@@ -70,6 +70,18 @@ def _data_ids(view, n, e0, make):
     return tabs[n]
 
 
+def _cur_ids(view, n, e0):
+    """pone wire (pb2): append's id table, which prepare() (PagedPStore._chunk_body, host, before the chunk) made current for this
+    chunk. append never uploads: inside P's chunk-trace capture an h2d is fatal, and a replay never runs append (a lazy refresh
+    would leave the captured chunk's ids)."""
+    tabs, cur = view.__dict__.get("_dids", {}), view.__dict__.get("_dcur", {})
+    assert n in tabs and cur.get(n) == int(e0), (
+        f"{type(view).__name__}.append at entry {e0} (rows {n}): id table not current (holds {cur.get(n)}); "
+        "the store's chunk() must run prepare() before the chunk"
+    )
+    return tabs[n]
+
+
 ROW_B = 512  # an fp8 pool row
 CALL_ROWS = 32768  # rows a gather call (its id list in L1: 128 KiB)
 KEY_STEP = 32  # key views in tile rows
@@ -415,6 +427,15 @@ class KVCache:
     def view(self, layer):
         return self.buf[int(layer)]
 
+    def prepare(self, lo, hi, S):
+        """pone wire (pb2): host, before a chunk of size ``S`` at [lo, hi) (PagedPStore._chunk_body): the append id tables made
+        current (PONE_STORE_IDS_DATA=1: one h2d a ratio when the start moves), so append issues no h2d."""
+        if not ids_data():
+            return
+        for r in sorted({int(SRC_RATIO[L]) for L in self.buf}):
+            n, e0 = int(S) // r, int(lo) // r
+            _data_ids(self, n, e0, lambda n=n, e0=e0: torch.arange(n) + e0)
+
     def append(self, layer, rows, e0):
         """``rows``: [1, 1, n, 512] bf16 ROW_MAJOR, the chunk's rows of source ``layer`` from entry ``e0`` (rows past the chunk's
         complete groups zero: they land on later entries, rewritten before they are read)."""
@@ -426,7 +447,7 @@ class KVCache:
         if (
             ids_data()
         ):  # (PONE_STORE_IDS_DATA=1, trace-ready: the start as device data (ids e0 + i, h2d in place), base 0)
-            ids = _data_ids(self, n, e0, lambda: torch.arange(n) + e0)
+            ids = _cur_ids(self, n, e0)
             scatter_lut(self.buf[layer], rows, ids, st._lut, n_cores=st._scatter_cores(), base_offset=0)
             return
         scatter_lut(self.buf[layer], rows, self._ids[n], st._lut, n_cores=st._scatter_cores(), base_offset=e0)
@@ -569,6 +590,8 @@ class KVCache:
                 if n > self.E[L]:
                     continue
                 z = ttnn.zeros([1, 1, n, ROW_B], dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=st.md)
+                if ids_data():  # (pone wire pb2: append reads a current table only)
+                    _data_ids(self, n, 0, lambda n=n: torch.arange(n))
                 self.append(L, z, 0)
                 st._free([z], keep=(self.buf[L],))
 
@@ -651,6 +674,23 @@ class BlockKeyCache:
     def view(self, layer):
         return self.buf[int(layer)]
 
+    def prepare(self, lo, hi, S):
+        """pone wire (pb2): host, before a chunk of size ``S`` at [lo, hi) (PagedPStore._chunk_body): each owner ratio's append id
+        table made current (one h2d when the tag moves), so append issues no h2d (a captured append bakes no write, a replay
+        reads this chunk's ids). A start off a tile row is left to append's refusal."""
+        b = self.store._bound()
+        for r in sorted({int(ix.ratio) for ix in self.store.owners.values()}):
+            n, e0 = int(S) // r, int(lo) // r
+            if n not in self._ids or e0 % 32:
+                continue
+            nv = int(hi) // r - e0
+            tag = (b.user, r, e0, n, nv)
+            if self._cur.get(n) != tag:
+                host = block_tile_ids(e0, n, nv, self.S, self.sp, r)
+                self.ttnn.copy_host_to_device_tensor(self.store._host(host, dims=(0, None)), self._ids[n])
+                self._cur[n] = tag
+                self.store.stats["h2d"] += 1
+
     def append(self, layer, tiles, e0, n_valid=None):
         from models.demos.blackhole.deepseek_v41_flash.tt.kx_raw_copy import row_copy_raw
 
@@ -665,11 +705,11 @@ class BlockKeyCache:
         nv = n if n_valid is None else int(n_valid)
         tag = (b.user, r, e0, n, nv)
         ids = self._ids[n]
-        if self._cur.get(n) != tag:
-            host = block_tile_ids(e0, n, nv, self.S, self.sp, r)
-            self.ttnn.copy_host_to_device_tensor(self.store._host(host, dims=(0, None)), ids)
-            self._cur[n] = tag
-            self.store.stats["h2d"] += 1
+        # (pone wire pb2: never an h2d here: prepare() made the table current before the chunk; see p_views._cur_ids)
+        assert self._cur.get(n) == tag, (
+            f"BlockKeyCache.append {tag}: id table not current (holds {self._cur.get(n)}); "
+            "the store's chunk() must run prepare() before the chunk"
+        )
         row_copy_raw(
             self.buf[layer], tiles, ids, int(ids.shape[-1]), base_offset=0, dst_page_b=BFP8_TILE, row_b=BFP8_TILE
         )

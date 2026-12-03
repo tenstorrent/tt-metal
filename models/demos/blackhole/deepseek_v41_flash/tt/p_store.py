@@ -704,6 +704,16 @@ class PagedPStore(Store):
         for r in (2, 1):
             self._lat_ids(r, S, lo, hi)
             self._key_ids(r, S, lo, hi)
+            if (
+                lat_once()
+            ):  # (store 12-03, coordinator: LAT_ONCE's table made current here too, so a later flip of that switch
+                # cannot upload inside a capture; write_latents then finds it current)
+                self._latx_ids(r, S, lo, hi)
+        # pone wire hunk (pb2): the views' append id tables made current here too (inside P's chunk-trace capture an h2d is
+        # fatal, and a replay never runs append); their appends only read them
+        for v in (self.kv_cache, self.key_block):
+            if v is not None:
+                v.prepare(lo, hi, S)
 
     def _latx_ids(self, r, S, lo, hi):
         """PONE_STORE_LAT_ONCE: the persistent [1, HDR + n] table of copy_offs: header word 0 = the chunk's first entry e0 (the view

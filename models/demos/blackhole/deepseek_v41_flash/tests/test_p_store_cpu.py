@@ -2118,6 +2118,48 @@ def test_lat_once_same_pool_and_views(fk, monkeypatch, ids_data):
     assert kinds.count("copy_offs") >= 16 and "paged_scatter_rows" not in kinds, sorted(set(kinds))
 
 
+@pytest.mark.parametrize("ids_data", ["0", "1"])
+def test_lat_once_table_prepared_in_chunk(fk, monkeypatch, ids_data):
+    """coordinator 12-03 (wire's pb2 audit): under PONE_STORE_LAT_ONCE=1 the latx id table is made current by the store's chunk(), so
+    the latents writes (inside P's chunk, a capture under traces) upload nothing (h2d counted at the copy)"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+    monkeypatch.setenv("DS41_STORE", "paged")
+    monkeypatch.setenv("PONE_STORE_LAT_ONCE", "1")
+    monkeypatch.setenv("PONE_STORE_IDS_DATA", ids_data)
+    monkeypatch.setattr(PS, "copy_offs", _fake_copy_offs(fk))
+    _fake_views(fk, monkeypatch)
+    U, b, S = 2, 5, 1024
+    d = _dmodel(fk, U, True, max_ctx=8192, head_pos=1024)
+    st = PS.PagedPStore(d, chunk_sizes=(S,))
+    kvc = PV.KVCache(st)
+    kvc.warm()
+    st.attach_kv_cache(kvc)
+    store_api.install(st)
+    st.bind(b, None, 0, 3 * S)
+    h2d = []
+    orig = fk.copy_host_to_device_tensor
+
+    def counted(host, dev):
+        h2d.append(tuple(dev.shape))
+        return orig(host, dev)
+
+    monkeypatch.setattr(fk, "copy_host_to_device_tensor", counted)
+    for lo in range(0, 3 * S, S):
+        st.chunk(lo, lo + S, S)
+        n0 = len(h2d)
+        for L in (2, 8, 14, 20):
+            r = PS.SRC_RATIO[L]
+            t = _rep(fk, _lat_rows(L, lo, lo + S, S, r), [1, 1, S // r, 512])
+            store_api.publish(("latents", L), t, lo, lo + S)
+            fk.deallocate(t)
+        assert len(h2d) == n0, (lo, h2d[n0:])  # (no upload inside the chunk's writes)
+    st.finish()
+    store_api.install(None)
+
+
 # ==================================================================================================== ST-3: the window carry from the rings
 def _fake_paged_gather_rows(fk, monkeypatch):
     """rel7's exact fp8 -> bf16 row gather (paged_ops.paged_gather_rows): out[i] = pool[ids[i]] (the fakes carry values), SKIP leaves"""
@@ -2684,3 +2726,145 @@ def test_ids_data_op_set_is_position_independent(fk, monkeypatch, head_pos):
         want = torch.cat([_key_rows(L, lo, lo + S, S, r)[: S // r] for lo in range(0, n_tok, S)])[:NH]
         got = ix.k_head.d[(mrow, 0)][u, 0, :NH]
         assert torch.equal(got, want), (L, "k_head rows wrong")
+
+
+# ==================================================================================================== pone wire pb2: view appends under P's chunk traces
+def _items_differ(a, b):
+    """(from wire's test file, ssinghal/pone-wire: the store items a traced pass got differently)"""
+    return sorted(nm for nm in a if any(not torch.equal(a[nm][k], b[nm][k]) for k in a[nm]))
+
+
+def _views_traced_pass(fk, monkeypatch, S, n_tok, traced, stale=False):
+    """One request through a store with both Phase B read views attached (KVCache + BlockKeyCache, PONE_STORE_IDS_DATA=1). ``traced``:
+    the views' appends under P's chunk traces, emulated: the first cont chunk is a capture (its views' device calls recorded with
+    the id buffers and runtime args a trace bakes; no h2d may happen inside it), the later full cont chunks are replays (append
+    never runs: the recorded calls re-run on the current chunk's rows; the store's own writes eager), the partial last chunk
+    eager. ``stale``: the replays skip the views' prepare (the lazy refresh before the fix: their tables keep the captured ids).
+    -> (views {name: {chip: tensor}}, h2d calls inside the chunks' writes, (captures, replays))"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+    kxm = sys.modules["models.demos.blackhole.deepseek_v41_flash.tt.kx_raw_copy"]
+    U, b = 2, 5
+    d = _dmodel(fk, U, True, max_ctx=8192, head_pos=1024)
+    st = PS.PagedPStore(d, chunk_sizes=(S,))
+    kvc, kb = PV.KVCache(st), PV.BlockKeyCache(st, S, 8192)
+    kvc.warm()
+    kb.warm()
+    st.attach_kv_cache(kvc)
+    st.attach_key_block(kb)
+    src = {}
+    for L in (2, 8, 14, 20):
+        r = PS.SRC_RATIO[L]
+        src[("latents", L)] = _rep(fk, torch.zeros(S // r, 8), [1, 1, S // r, 512])
+        src[("keys", L)] = _rep(fk, torch.zeros(S // r, 128), [1, 1, S // r, 128])
+    views = {id(t): ("kv", L) for L, t in kvc.buf.items()} | {id(t): ("kb", L) for L, t in kb.buf.items()}
+    lut0, rcr0 = PS.scatter_lut, kxm.row_copy_raw
+    app0 = {"kv": kvc.append, "kb": kb.append}
+    prep0 = {"kv": kvc.prepare, "kb": kb.prepare}
+    rec, h2d_in_writes, n_cap, n_rep = {}, 0, 0, 0
+
+    def recorder(fn):
+        def call(dst, src_t, *a, **k):
+            v = views.get(id(dst))
+            if v is not None:
+                rec[v] = (fn, dst, a, dict(k))
+            return fn(dst, src_t, *a, **k)
+
+        return call
+
+    def replayed(kind):
+        def app(layer, t, *_a, **_k):  # (a replay: the captured call, this chunk's rows; no host logic)
+            fn, dst, a, k = rec[(kind, int(layer))]
+            fn(dst, t, *a, **k)
+
+        return app
+
+    store_api.install(st)
+    st.bind(b, None, 0, n_tok)
+    for lo in range(0, n_tok, S):
+        hi = min(lo + S, n_tok)
+        full_cont = traced and lo > 0 and hi == lo + S and hi < n_tok
+        mode = ("replay" if rec else "capture") if full_cont else "eager"
+        if mode == "replay" and stale:
+            monkeypatch.setattr(kvc, "prepare", lambda *a: None)
+            monkeypatch.setattr(kb, "prepare", lambda *a: None)
+        st.chunk(lo, hi, S)
+        monkeypatch.setattr(kvc, "prepare", prep0["kv"])
+        monkeypatch.setattr(kb, "prepare", prep0["kb"])
+        for (kind, L), t in src.items():  # (P's compressor output for this chunk: new contents, same buffers)
+            r = PS.SRC_RATIO[L]
+            x = _lat_rows(L, lo, hi, S, r) if kind == "latents" else _key_rows(L, lo, hi, S, r)
+            for k in t.d:
+                t.d[k].copy_(x)
+        if mode == "capture":
+            monkeypatch.setattr(PS, "scatter_lut", recorder(lut0))
+            monkeypatch.setattr(kxm, "row_copy_raw", recorder(rcr0))
+        if mode == "replay":
+            monkeypatch.setattr(kvc, "append", replayed("kv"))
+            monkeypatch.setattr(kb, "append", replayed("kb"))
+        n0 = sum(1 for c in fk.calls if c[0] == "h2d")
+        for (kind, L), t in src.items():
+            assert store_api.publish((kind, L), t, lo, hi)
+        h2d_in_writes += sum(1 for c in fk.calls if c[0] == "h2d") - n0
+        monkeypatch.setattr(PS, "scatter_lut", lut0)
+        monkeypatch.setattr(kxm, "row_copy_raw", rcr0)
+        monkeypatch.setattr(kvc, "append", app0["kv"])
+        monkeypatch.setattr(kb, "append", app0["kb"])
+        n_cap += mode == "capture"
+        n_rep += mode == "replay"
+        if mode == "capture":
+            assert sorted(rec) == sorted(set(views.values())), sorted(rec)
+    st.finish()
+    store_api.install(None)
+    out = {f"kv{L}": t.d for L, t in kvc.buf.items()} | {f"kb{L}": t.d for L, t in kb.buf.items()}
+    out = {nm: {k: v.clone() for k, v in dd.items()} for nm, dd in out.items()}
+    return out, h2d_in_writes, (n_cap, n_rep)
+
+
+@pytest.mark.parametrize("arm", ["fixed", "stale"])
+def test_view_appends_trace_safe(fk, monkeypatch, arm):
+    """pone wire pb2 [M .32: TT_FATAL "Writes are not supported during trace capture", p_views._data_ids inside P's first chunk
+    capture]: with the Phase B views attached, the store's chunk() makes the views' append id tables current (prepare), so
+      - no h2d inside any chunk's writes (eager or captured);
+      - a replay (append never runs) reads this chunk's ids: traced views == eager views;
+      - stale (the replays' tables left at the captured chunk's ids, as the lazy refresh did): the views differ (the check bites);
+      - an append whose table is not current fails loudly."""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+    monkeypatch.setenv("DS41_STORE", "paged")
+    monkeypatch.setenv("PONE_STORE_KEYS", "bf16")
+    monkeypatch.setenv("PONE_STORE_IDS_DATA", "1")
+    monkeypatch.setenv("PONE_STORE_KEY_IDS", "refresh")
+    S, n_tok = 1024, 5 * 1024 + 640  # cold (eager), a cont capture, 3 cont replays, the partial last chunk (eager)
+    ref, h2d_eager, _ = _views_traced_pass(fk, monkeypatch, S, n_tok, traced=False)
+    got, h2d_traced, (n_cap, n_rep) = _views_traced_pass(fk, monkeypatch, S, n_tok, traced=True, stale=arm == "stale")
+    assert (h2d_eager, h2d_traced) == (0, 0)
+    assert (n_cap, n_rep) == (1, 3), (n_cap, n_rep)
+    bad = _items_differ(ref, got)
+    if arm == "stale":
+        assert bad and all(nm.startswith(("kv", "kb")) for nm in bad), bad
+        return
+    assert not bad, bad
+    # (an append whose table is not this chunk's: loud, never a silent upload)
+    d = _dmodel(fk, 2, True, max_ctx=8192, head_pos=1024)
+    st = PS.PagedPStore(d, chunk_sizes=(S,))
+    kvc, kb = PV.KVCache(st), PV.BlockKeyCache(st, S, 8192)
+    kvc.warm()
+    kb.warm()
+    st.attach_kv_cache(kvc)
+    st.attach_key_block(kb)
+    store_api.install(st)
+    st.bind(5, None, 0, 4 * S)
+    st.chunk(S, 2 * S, S)
+    rows = _rep(fk, torch.zeros(S // 2, 8), [1, 1, S // 2, 512])
+    with pytest.raises(AssertionError, match="not current"):
+        kvc.append(2, rows, 2 * S // 2)
+    tiles = fk._dev([1, 1, S // 2, 128], {k: torch.zeros(S // 2, 128) for k in fk._keys()}, "bfp8", "tile")
+    with pytest.raises(AssertionError, match="not current"):
+        kb.append(2, tiles, 2 * S // 2, S // 2)
+    st.finish()
+    store_api.install(None)

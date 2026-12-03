@@ -1210,6 +1210,9 @@ def test_p_store(mesh_device, device_params, monkeypatch):
                 mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
             )
             for e0 in range(0, kvcache.E[L] - n + 1, n):
+                kvcache.prepare(
+                    e0 * r, e0 * r + CHUNK, CHUNK
+                )  # (wire's pb2 fix: an append reads tables made current first)
                 kvcache.append(L, junk, e0)
             ttnn.deallocate(junk)
         for L in sorted(kblock.buf):
@@ -1226,6 +1229,7 @@ def test_p_store(mesh_device, device_params, monkeypatch):
                 ttnn.bfloat8_b,
             )
             for lo in range(0, NTOK, CHUNK):
+                kblock.prepare(lo, lo + CHUNK, CHUNK)
                 kblock.append(L, jt, lo // r, n)
             ttnn.deallocate(jt)
         store.finish()
