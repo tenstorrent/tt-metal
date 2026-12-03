@@ -222,3 +222,55 @@ DRAM bytes (output + 8/13 of R at ~400 GB/s; SFPU epilogue alone 46 µs), so R w
 and `block_k` 3 makes the walk pack-bound, 357 µs. Next: two-half line turns to halve the staging (about 2 rows, but a
 DRAM read on each turn's critical path). Not done because it changes the line stream every split-lines walk shares,
 for an estimated ~3 %.
+
+### [ ] Refinement 6 — Refuse a per-batch gate the way stock does
+
+**Type**: feature (validation)
+
+**Goal**: stock's own test `tests/ttnn/nightly/unit_tests/operations/experimental/test_minimal_matmul.py::test_fused_ternary_per_batch_gate_refused`
+calls the op with A (2, 1, 256, 512), B (512, 1024), a residual (2, 1, 256, 1024) and a gate (2, 1, 1, 1024), and expects
+`RuntimeError` matching `fused_ternary_input_b broadcasts over the rows only when every upper dim is 1`. The op refuses
+the call before any device work, as it must, but raises `ValueError` with its own text, so this stock test fails when the
+op stands in for the stock op (the other 37 stock tests that call it pass). Refuse a per-batch gate with a `RuntimeError`
+whose message contains stock's sentence above (keep the op's own explanation after it if useful). Leave every other
+refusal as it is. The translated test (`test_translated.py`) accepts `ValueError` or `RuntimeError` and keeps passing.
+No SUPPORTED change.
+
+**Done when**: that stock test passes with the op in place of `ttnn.experimental.dit_minimal_matmul_addcmul_fused`
+(monkeypatch the attribute in a unit test of the op's own that calls the stock test's exact operands and the
+`expect_error`-style check: `pytest.raises(RuntimeError, match="fused_ternary_input_b broadcasts over the rows only when every upper dim is 1")`),
+the translated refusal test still passes, and the golden suite is green.
+
+### [ ] Refinement 7 — Wan2.2 self-attention to_out: at or below stock's device time
+
+**Type**: perf
+
+**Goal**: the two Wan2.2 LOOSE_CASES, A (1, 1, 16384, 5120) and A (1, 1, 37824, 5120) @ B (5120, 2560) + bias (1, 2560),
+broadcast gate (1, 1, 1, 2560), residual (1, 1, M, 2560), bf16, HiFi2, `math_approx_mode=True`, fp32 DEST, packer_l1_acc,
+the model's native config, scalar 1.0, are the largest per-step time of every model call of this op (40 calls per
+denoising step), and they are the only model calls where the op is slower than stock. Same-process A/B of this run's
+final op against stock (stock called with the model's own config: M8 / K8 / N8 blocks, 2 x 2 subblocks, the 11 x 10
+grid), chips 0 and 1, 6 processes, 12 launches each, median of launches 2-12:
+
+| Case | op (us) | stock (us) | roofline (us) |
+|---|---|---|---|
+| Wan2.2 480p, M = 16384 | 1888 (1879-1892) | 1748 (1747-1834) | 2017 |
+| Wan2.2 720p, M = 37824 | 4174 (4169-4184) | 4717 median, 3968 best (3968-5112) | 4658 |
+
+Stock's time varies between processes; the op's does not. Stock's best runs reach about 81 % of the HiFi2 peak on these
+shapes, the op about 75 %. The suite's `achievable_ns` for the 720p case (5.03 ms) is a slow stock measurement: use the
+table above. Target: at or below **1748 us** (480p) and **3968 us** (720p).
+
+These are long-M, compute-bound walks (K = 160 tiles, N = 80 tiles; 512 and 1182 tile rows), the same regime as
+FLUX.2-dev M = 8192 (op 1253 us, stock 1486 us), where the op already wins. Start with the measured breakdown on both
+Wan cases: walk vs tail, a compute-only ablation of the walk (`ABLATE_DEFINES`), cores used, block and subblock shape,
+K-block count, operand bytes per core per K-block, and how many times B crosses the NoC. Compare with what stock's plan
+implies for the same call (8 x 8 output blocks of 2 x 2 subblocks over all 110 cores, K blocks of 8). Find what keeps the
+op's FPU below ~81 % (pack / handshake overhead per K-block, subblock shape, operand delivery exposure, the bias / gate
+epilogue, the 4-D folding) and fix that. No SUPPORTED change.
+
+**Done when**: measured device-ns on both Wan cases at or below the targets above, or the breakdown shows the op at its
+FPU floor for this shape (record the numbers in the changelog); the precision gate holds; the golden suite is green;
+bit-identical repeat calls still hold (`test_regression.py`); and no other LOOSE_CASE is slower beyond noise than its
+current time: FLUX.2-dev to_out 314 / 99 / 1253 us (M 2048 / 256 / 8192), FLUX.2-klein 100 / 46 / 380 us, Qwen-Image
+wo 404 us and w_down 1205 us.
