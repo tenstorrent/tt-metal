@@ -312,6 +312,10 @@ class RunTimeOptions {
     // Quasar interim path: dispatch cores from core descriptor YAML (Tensix grid) instead of soc dispatch-engine tiles.
     bool use_quasar_tensix_dispatch_cores = false;
 
+    // Quasar: dispatch engines signal workers over the NOC rather than through FDS (TT_METAL_DISABLE_FDS).
+    // Temporary, for ttsim: remove once ttsim supports FDS.
+    bool disable_fds = false;
+
     std::string noc_att_map_;
     bool noc_att_specified_ = false;
 
@@ -367,6 +371,10 @@ class RunTimeOptions {
     //   true    = force enable (TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=1)
     //   false   = force disable (TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=0)
     std::optional<bool> blackhole_dram_programmable_cores_override;
+
+    // The only Blackhole DRAM cores metal takes for its kernels, as (bank, noc) seats (TT_METAL_DRAM_KERNEL_SEATS).
+    // Empty: metal takes every DRAM core it can program.
+    std::vector<std::pair<uint32_t, uint32_t>> dram_kernel_seats;
 
     // Log kernels compilation commands
     bool log_kernels_compilation_commands = false;
@@ -493,8 +501,7 @@ class RunTimeOptions {
 
     static const TraceAllocationOptions& get_trace_allocation_options();
 
-    // Disable shared memory tracking for tt-smi
-    bool shm_tracking_disabled = false;
+    bool shm_tracking_disabled = true;
     bool shm_verbose = false;
 
     SanitizerSettings sanitizer_settings;
@@ -889,6 +896,8 @@ public:
         return std::filesystem::path(simulator).filename().string();
     }
     bool is_qsr_s1_simulator() const { return get_simulator_name().starts_with("emu-qsr-s1"); }
+    // UMD picks ttsim over RTL emulation by the .so extension.
+    bool is_ttsim_simulator() const { return get_simulator_enabled() && simulator_path.extension() == ".so"; }
 
     bool get_erisc_iram_enabled() const {
         // Disabled when debug tools are enabled due to IRAM size
@@ -900,6 +909,9 @@ public:
 
     // If this fallback is removed, should also remove dispatch_cores entry from core descriptor YAML files.
     bool get_use_quasar_tensix_dispatch_cores() const { return use_quasar_tensix_dispatch_cores; }
+
+    // Quasar: whether dispatch engines must signal workers over the NOC rather than through FDS (TT_METAL_DISABLE_FDS).
+    bool get_disable_fds() const { return disable_fds; }
 
     // Quasar ATT map selected for device NoC traffic (TT_METAL_NOC_ATT); nullopt = plain XY addressing.
     std::optional<std::string_view> get_noc_att_map() const {
@@ -939,6 +951,8 @@ public:
     std::optional<bool> get_blackhole_dram_programmable_cores_override() const {
         return blackhole_dram_programmable_cores_override;
     }
+
+    const std::vector<std::pair<uint32_t, uint32_t>>& get_dram_kernel_seats() const { return dram_kernel_seats; }
 
     bool is_custom_fabric_mesh_graph_desc_path_specified() const { return is_custom_fabric_mesh_graph_desc_path_set; }
     std::string get_custom_fabric_mesh_graph_desc_path() const { return custom_fabric_mesh_graph_desc_path; }

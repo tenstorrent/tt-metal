@@ -285,9 +285,9 @@ TRACED_PERF_MARGIN = 0.03
 UNTRACED_PERF_MARGIN = 0.05
 
 GLM_TRACED_BASELINE_CHUNK_TIMES_S = {
-    # GLM's MoE on the MoE block (ttnn.experimental.moe_block): CI run 44645427912 / job 135990820740
-    # (bh_sc1_high_power).
-    (78, 11, 10): [0.271, 0.263, 0.265, 0.261, 0.264, 0.264, 0.261, 0.260, 0.266, 0.267, 0.271],
+    # CI run 47040020059 / job 144029303051 (bh_sc1_high_power), ~11-13% faster per chunk than the
+    # previous baseline (CI run 44645427912, GLM's MoE moved onto ttnn.experimental.moe_block).
+    (78, 11, 10): [0.232, 0.229, 0.235, 0.233, 0.236, 0.235, 0.234, 0.235, 0.239, 0.239, 0.243],
 }
 # There is NO GLM_UNTRACED_BASELINE_CHUNK_TIMES_S, on purpose (way too many CI oscilations).
 

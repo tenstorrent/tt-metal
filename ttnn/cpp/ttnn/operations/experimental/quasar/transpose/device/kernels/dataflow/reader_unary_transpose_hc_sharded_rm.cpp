@@ -4,9 +4,10 @@
 
 // Metal 2.0 conversion (in place; this kernel is transpose-owned). The device-side NoC + local-copy
 // logic is unchanged; only the resource bindings move to the Metal 2.0 namespaces (dfb::/args::).
-// cb_in (dfb::cb_in) is the borrowed input shard and cb_out (dfb::cb_out) the borrowed output shard,
-// both accessed by L1 address. The variable-length per-core NoC-coordinate / stick-offset lists
-// arrive as positional runtime varargs (get_vararg); their counts are recovered from named args.
+// In the special case cb_in (dfb::cb_in) is the borrowed input shard and cb_out (dfb::cb_out) the borrowed output
+// shard, both accessed by L1 address; the generic path binds the two shards as tensors. The variable-length per-core
+// NoC-coordinate / stick-offset lists arrive as positional runtime varargs (get_vararg); their counts are recovered
+// from named args.
 
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
@@ -15,6 +16,7 @@
 #include "api/dataflow/endpoints.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
+#include "api/tensor/local_tensor_accessor.h"
 #include "experimental/kernel_args.h"
 
 // The CoreLocalMem/UnicastEndpoint NoC-with-state includes disrupt ADL for get_arg (it lives in
@@ -115,11 +117,13 @@ void kernel_main() {
     const uint32_t stick_size_bytes = W_size_bytes;
 
     Noc noc;
-    DataflowBuffer cb_in(dfb::cb_in);
-    DataflowBuffer cb_out(dfb::cb_out);
-
-    cb_out.reserve_back(num_sticks_per_core);
-    uint32_t l1_write_addr = cb_out.get_write_ptr();
+    // The only kernel on this path, so the shards are tensor bindings, not DFBs: a DM kernel at both ends of a DFB is
+    // a self-loop Gen2 rejects. Every input shard sits at this core's input address on its own core.
+    const LocalTensorAccessor<uint32_t> input_shard(tensor::input);
+    const LocalTensorAccessor<uint32_t> output_shard(tensor::output);
+    const uint32_t input_shard_addr =
+        static_cast<uint32_t>(local_mem::detail::AddressAccess::address(input_shard.local_mem()));
+    uint32_t l1_write_addr = static_cast<uint32_t>(local_mem::detail::AddressAccess::address(output_shard.local_mem()));
 
     uint32_t i_stick = start_id;
     for (uint32_t iter = 0; iter < num_sticks_per_core; ++iter) {
@@ -129,7 +133,7 @@ void kernel_main() {
         uint32_t worker_x_physical = get_vararg(shard_id);
         uint32_t worker_y_physical = get_vararg(num_cores + shard_id);
 
-        uint32_t l1_read_addr = cb_in.get_read_ptr() + stick_id_in_shard * stick_size_bytes;
+        uint32_t l1_read_addr = input_shard_addr + stick_id_in_shard * stick_size_bytes;
 
         CoreLocalMem<uint32_t> dst(l1_write_addr);
         noc.async_read(
@@ -157,7 +161,6 @@ void kernel_main() {
     }
 
     noc.async_read_barrier();
-    cb_out.push_back(num_sticks_per_core);
 
 #endif
 }
