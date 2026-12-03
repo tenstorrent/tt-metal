@@ -5,12 +5,17 @@
 #include <cstdint>
 
 #include "internal/mod_div_lib.h"
+#include "api/tile_constants.h"
 #include "api/compute/bcast.h"
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
 #include "api/compute/matmul.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/pack_untilize.h"
 #include "api/compute/tile_move_copy.h"
+#ifdef EPILOGUE_STATS
+#include "api/compute/eltwise_binary.h"
+#include "api/compute/reduce.h"
+#endif
 #include "api/compute/tilize.h"
 #include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
@@ -203,6 +208,156 @@ inline void reblock_and_untilize(
     interm_dfb.pop_front(num_tiles_in_row_of_subblocks);
 }
 
+#ifdef EPILOGUE_STATS
+// Epilogue stats: the column sums of x and of x * x of every output tile go to rows 0 of stats tiles col and
+// STATS_NTILES + col (packer L1 accumulation, in output tile order). Each reduce lands in its own dst tile, so the sums
+// are packer fp32 sums of single-tile reduces. The helpers leave L1 accumulation off; the matmul loop sets it again
+// before its next pack.
+
+// The scratch CB is reserved, pushed and popped whole on every use, so its pointers are back at page 0 each time and
+// the tile indices below never run past its end.
+
+// One tile of the core's last, partial tile row: rows at or past valid_rows (shard padding past the image) are masked
+// out first, so this tile runs its own mul / reduce inits.
+template <uint32_t out_cb, uint32_t scratch_pages>
+ALWI void epilogue_stats_masked_tile(uint32_t tile, uint32_t col) {
+    tile_regs_acquire();
+    reconfig_data_format(out_cb, STATS_MASK_CB);
+    mul_init(out_cb, STATS_MASK_CB);
+    mul_tiles(out_cb, STATS_MASK_CB, tile, 0, 0);
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_reconfig_data_format(STATS_SCRATCH_CB);
+    pack_reconfig_l1_acc(0);
+    cb_reserve_back(STATS_SCRATCH_CB, scratch_pages);
+    pack_tile(0, STATS_SCRATCH_CB);
+    cb_push_back(STATS_SCRATCH_CB, scratch_pages);
+    tile_regs_release();
+    cb_wait_front(STATS_SCRATCH_CB, scratch_pages);
+    tile_regs_acquire();
+    reconfig_data_format(STATS_SCRATCH_CB, STATS_SCALER_CB);
+    reduce_init<PoolType::SUM, ReduceDim::REDUCE_COL>(STATS_SCRATCH_CB, STATS_SCALER_CB, STATS_CB);
+    reduce_tile<PoolType::SUM, ReduceDim::REDUCE_COL>(STATS_SCRATCH_CB, STATS_SCALER_CB, 0, 0, 0);
+    reduce_uninit();
+    reconfig_data_format(STATS_SCRATCH_CB, STATS_SCRATCH_CB);
+    mul_init(STATS_SCRATCH_CB, STATS_SCRATCH_CB);
+    mul_tiles(STATS_SCRATCH_CB, STATS_SCRATCH_CB, 0, 0, 1);
+    cb_pop_front(STATS_SCRATCH_CB, scratch_pages);
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_reconfig_data_format(STATS_CB);
+    pack_reconfig_l1_acc(1);
+    pack_tile<true>(0, STATS_CB, col);
+    pack_reconfig_data_format(STATS_SCRATCH_CB);
+    pack_reconfig_l1_acc(0);
+    cb_reserve_back(STATS_SCRATCH_CB, scratch_pages);
+    pack_tile(1, STATS_SCRATCH_CB);
+    cb_push_back(STATS_SCRATCH_CB, scratch_pages);
+    tile_regs_release();
+    tile_regs_acquire();
+    cb_wait_front(STATS_SCRATCH_CB, scratch_pages);
+    reconfig_data_format(STATS_SCRATCH_CB, STATS_SCALER_CB);
+    reduce_init<PoolType::SUM, ReduceDim::REDUCE_COL>(STATS_SCRATCH_CB, STATS_SCALER_CB, STATS_CB);
+    reduce_tile<PoolType::SUM, ReduceDim::REDUCE_COL>(STATS_SCRATCH_CB, STATS_SCALER_CB, 0, 0, 0);
+    reduce_uninit();
+    cb_pop_front(STATS_SCRATCH_CB, scratch_pages);
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_reconfig_data_format(STATS_CB);
+    pack_reconfig_l1_acc(1);
+    pack_tile<true>(0, STATS_CB, STATS_NTILES + col);
+    tile_regs_release();
+    pack_reconfig_l1_acc(0);
+}
+
+// rows full tile rows of one subblock (row-major from tile0, sb_w wide): one mul init for all the squares, one reduce
+// init for both sums, one pack window per tile row (each window packs sb_w different stats tiles).
+template <uint32_t out_cb, uint32_t sb_w, uint32_t scratch_pages>
+ALWI void epilogue_stats_full_rows(uint32_t tile0, uint32_t rows, uint32_t col0) {
+    const uint32_t ntiles = rows * sb_w;
+    tile_regs_acquire();
+    reconfig_data_format(out_cb, out_cb);
+    mul_init(out_cb, out_cb);
+    for (uint32_t k = 0; k < ntiles; ++k) {
+        mul_tiles(out_cb, out_cb, tile0 + k, tile0 + k, k);
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_reconfig_data_format(STATS_SCRATCH_CB);
+    pack_reconfig_l1_acc(0);
+    cb_reserve_back(STATS_SCRATCH_CB, scratch_pages);
+    for (uint32_t k = 0; k < ntiles; ++k) {
+        pack_tile(k, STATS_SCRATCH_CB);
+    }
+    cb_push_back(STATS_SCRATCH_CB, scratch_pages);
+    tile_regs_release();
+
+    reconfig_data_format(out_cb, STATS_SCALER_CB);
+    reduce_init<PoolType::SUM, ReduceDim::REDUCE_COL>(out_cb, STATS_SCALER_CB, STATS_CB);
+    pack_reconfig_data_format(STATS_CB);
+    pack_reconfig_l1_acc(1);
+    for (uint32_t h = 0; h < rows; ++h) {
+        tile_regs_acquire();
+        for (uint32_t w = 0; w < sb_w; ++w) {
+            reduce_tile<PoolType::SUM, ReduceDim::REDUCE_COL>(out_cb, STATS_SCALER_CB, tile0 + h * sb_w + w, 0, w);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t w = 0; w < sb_w; ++w) {
+            pack_tile<true>(w, STATS_CB, col0 + w);
+        }
+        tile_regs_release();
+    }
+    cb_wait_front(STATS_SCRATCH_CB, scratch_pages);
+    reconfig_data_format_srca(out_cb, STATS_SCRATCH_CB);
+    for (uint32_t h = 0; h < rows; ++h) {
+        tile_regs_acquire();
+        for (uint32_t w = 0; w < sb_w; ++w) {
+            reduce_tile<PoolType::SUM, ReduceDim::REDUCE_COL>(STATS_SCRATCH_CB, STATS_SCALER_CB, h * sb_w + w, 0, w);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t w = 0; w < sb_w; ++w) {
+            pack_tile<true>(w, STATS_CB, STATS_NTILES + col0 + w);
+        }
+        tile_regs_release();
+    }
+    cb_pop_front(STATS_SCRATCH_CB, scratch_pages);
+    reduce_uninit();
+    pack_reconfig_l1_acc(0);
+}
+
+// The stats of one output block (num_sb_h x num_sb_w subblocks of sb_h x sb_w tiles, pushed subblock by subblock from
+// first_tile; the output CB is the core's whole shard, popped only after the kernel). Called once per block, so the
+// caller restores its own init once per block.
+template <uint32_t out_cb, uint32_t num_sb_h, uint32_t num_sb_w, uint32_t sb_h, uint32_t sb_w>
+ALWI void epilogue_stats_block(uint32_t first_tile, uint32_t col_base, uint32_t row_base, uint32_t valid_rows) {
+    constexpr uint32_t sb_tiles = sb_h * sb_w;
+    constexpr uint32_t scratch_pages = STATS_SCRATCH_PAGES;
+    cb_wait_front(out_cb, first_tile + num_sb_h * num_sb_w * sb_tiles);
+    const uint32_t valid_tile_rows = valid_rows / tt::constants::TILE_HEIGHT;
+    const bool has_partial_row = valid_rows % tt::constants::TILE_HEIGHT != 0;
+    for (uint32_t i = 0; i < num_sb_h; ++i) {
+        const uint32_t row0 = row_base + i * sb_h;
+        const uint32_t rows_left = valid_tile_rows > row0 ? valid_tile_rows - row0 : 0;
+        const uint32_t full_rows = rows_left < sb_h ? rows_left : sb_h;
+        const bool partial = has_partial_row && full_rows < sb_h && row0 + full_rows == valid_tile_rows;
+        for (uint32_t j = 0; j < num_sb_w; ++j) {
+            const uint32_t tile0 = first_tile + (i * num_sb_w + j) * sb_tiles;
+            const uint32_t col0 = col_base + j * sb_w;
+            if (full_rows > 0) {
+                epilogue_stats_full_rows<out_cb, sb_w, scratch_pages>(tile0, full_rows, col0);
+            }
+            if (partial) {
+                for (uint32_t w = 0; w < sb_w; ++w) {
+                    epilogue_stats_masked_tile<out_cb, scratch_pages>(tile0 + full_rows * sb_w + w, col0 + w);
+                }
+            }
+        }
+    }
+}
+#endif
+
 void kernel_main() {
     constexpr uint32_t in0_block_w = get_compile_time_arg_val(0);        // inner block size in tiles
     constexpr uint32_t in0_num_subblocks = get_compile_time_arg_val(1);  // outer row block size (in inner row blocks)
@@ -293,6 +448,15 @@ void kernel_main() {
     DataflowBuffer dfb_untilize_mode_out(untilize_mode_out_cb_id);
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(mm_in0_cb_id, in1_cb_id, out_cb_id);
+#ifdef EPILOGUE_STATS
+    // The only compute runtime arg with epilogue stats (the host keeps the output on the input cores, so there is no
+    // skip-compute arg): this core's output rows that are image pixels.
+    const uint32_t stats_valid_rows = get_arg_val<uint32_t>(0);
+    uint32_t stats_tiles_pushed = 0;
+    cb_reserve_back(STATS_CB, 2 * STATS_NTILES);
+    cb_wait_front(STATS_SCALER_CB, 1);
+    cb_wait_front(STATS_MASK_CB, 1);
+#endif
     matmul_block_init(mm_in0_cb_id, in1_cb_id, false, out_subblock_w, out_subblock_h, in0_block_w);
 #ifdef SFPU_OP_INIT_ACTIVATION
     SFPU_OP_INIT_ACTIVATION
@@ -497,6 +661,26 @@ void kernel_main() {
                     }  // for in1_num_subblocks
                     in0_index_subblock_offset += in0_subblock_num_tiles;
                 }
+#ifdef EPILOGUE_STATS
+                if constexpr (!fuse_bias && !untilize_out) {
+                    if (last_inner_dim_block) {
+                        epilogue_stats_block<
+                            out_cb_id,
+                            in0_num_subblocks,
+                            in1_num_subblocks,
+                            out_subblock_h,
+                            out_subblock_w>(
+                            stats_tiles_pushed,
+                            in1_block_w_i * in1_block_w,
+                            in0_block_h_i * in0_num_subblocks * out_subblock_h,
+                            stats_valid_rows);
+                        stats_tiles_pushed += out_block_num_tiles;
+                        reconfig_data_format(in1_cb_id, mm_in0_cb_id);
+                        matmul_block_init(mm_in0_cb_id, in1_cb_id, false, out_subblock_w, out_subblock_h, in0_block_w);
+                        pack_reconfig_data_format(mm_out_cb_id);
+                    }
+                }
+#endif
                 if constexpr (packer_l1_acc) {
                     const bool keep_partials =
                         last_inner_dim_block || (!fuse_bias && in0_block_w_i == in0_num_blocks_w - 2);
@@ -564,6 +748,23 @@ void kernel_main() {
                         in1_index_subblock_offset += out_subblock_w;
                     }  // for in1_num_subblocks
                 }  // in0_num_subblocks
+#ifdef EPILOGUE_STATS
+                if constexpr (!untilize_out) {
+                    epilogue_stats_block<
+                        out_cb_id,
+                        in0_num_subblocks,
+                        in1_num_subblocks,
+                        out_subblock_h,
+                        out_subblock_w>(
+                        stats_tiles_pushed,
+                        in1_block_w_i * in1_block_w,
+                        in0_block_h_i * in0_num_subblocks * out_subblock_h,
+                        stats_valid_rows);
+                    stats_tiles_pushed += out_block_num_tiles;
+                    reconfig_data_format(matmul_partials_cb, bias_cb_id);
+                    pack_reconfig_data_format(untilize_mode_out_cb_id);
+                }
+#endif
             }
             if constexpr (untilize_out) {
                 if constexpr (packer_l1_acc) {
@@ -617,4 +818,9 @@ void kernel_main() {
             dfb_bias.pop_front(bias_ntiles_w);
         }
     }
+#ifdef EPILOGUE_STATS
+    cb_pop_front(STATS_SCALER_CB, 1);
+    cb_pop_front(STATS_MASK_CB, 1);
+    cb_push_back(STATS_CB, 2 * STATS_NTILES);
+#endif
 }  // void kernel_main()
