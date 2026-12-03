@@ -55,7 +55,10 @@ def test_pone_runtime_trace(mesh_device, device_params, monkeypatch):
         monkeypatch.setenv(settings.env_name("ENGRAM_TABLE"), str(settings.table["ENGRAM_TABLE"].default))
     chunk = int(S.get("target.chunk"))
     cap = NCH * chunk
-    max_seq = int(os.environ.get("P_MAXSEQ", str(max(cap + chunk, 131072))))
+    max_seq = (
+        int(os.environ.get("P_MAXSEQ", "0")) or -(-max(cap + chunk, 131072) // chunk) * chunk
+    )  # (a whole number of chunks)
+    assert max_seq % chunk == 0, (max_seq, chunk)
     if os.environ.get("PT_ART"):
         S.data.setdefault("paths", {})["art"] = os.environ["PT_ART"]
     monkeypatch.setitem(S.data["target"], "seq", max_seq)
