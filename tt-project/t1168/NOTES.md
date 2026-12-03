@@ -29,6 +29,26 @@ change (no_push).
   10 minutes after its second clip. Likely end of the task 18:15, conservative 20:30.
 - No clip, pair, still read or note to sulphur yet. The steps under "Next run" are unchanged.
 
+## State (16:10, run 4300: chain a read)
+
+- Chain a ran as blx04 job 273 (14:32 submitted, 15:43 rendered, exit 0): cell mystic8-qkv-s44 has its clip,
+  `/home/smarton/fasth3/private/four-defaults/clips/v1tm025.oq-ex4s-10-f8-a-s44.mp4`. Proof ok for pairs
+  m8-qkv-s44 and m8-qkv-off-s44 (same start noise 3cf73970d8b8d41b, same weights, prompt, steps, seed, tree; job
+  273's `load_switches=` line has QKV hifi2 and the other three at their on values). The watcher posted the pair's
+  text at 15:48 (cut by `ttp notify` after 2,000 characters, at a sentence end after the verdict line).
+- Result, seed 44: to_qkv alone does nothing on ErosMax + Mystic 8 by RULE.txt (detail -10% / +6% mixed, static
+  -2% / +8% no difference, brightness small), +0.03 s a forward (+0.22 s a clip). The four off against to_qkv
+  alone: detail +9% / +18% (small), static +16% / -9% (small), +3.64 s a clip. The ends show no GAIN, so there is
+  nothing for to_qkv to carry.
+- Stills of both pairs read by this run (all six crops each); the reads are in `mkreads1168.py`, TABLE.txt and the
+  page; `own/read/m8-qkv-s44` and `own/read/m8-qkv-off-s44` written. By eye: to_qkv alone looks like the four on
+  (equally soft); the four off is crisper at frame 120 but its backdrop changes earlier and a flower fades in the
+  flower window at frames 124 to 127. Nobody watched motion.
+- Chain b is blx04 job 288 (submitted 15:46), third in line at 16:06 behind quad's running job 281 and FastH3's
+  286 and 287. Chains c, d and the optional e follow, each behind a line of 6 to 9 jobs: b about 16:35, c about
+  17:15, d about 17:55, e about 18:35; likely end of the task 19:15, conservative 21:00.
+- Not sent yet: the note to sulphur (one note, once seed 42 is read). `seq` and `own` of run 4259 are alive.
+
 ## Arms, jobs and pairs
 
 | chain | label | token | arm | cell |
