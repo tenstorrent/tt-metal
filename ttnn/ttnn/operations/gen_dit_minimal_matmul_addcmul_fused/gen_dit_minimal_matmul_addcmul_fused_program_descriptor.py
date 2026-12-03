@@ -1841,6 +1841,41 @@ def r1e_row_tail(geom: Geometry, block_n_tiles: int):
 # ---------------------------------------------------------------------------
 
 
+# Refinement 1: unpack_to_dest_mode has one entry per circular buffer index.
+NUM_CIRCULAR_BUFFERS = 64
+
+
+def epilogue_to_dest(fp32_dest_acc_en, residual, gate):
+    """(residual, gate) unpacked straight to DEST at fp32 (UnpackToDestFp32): a float32 operand under fp32 DEST, so the
+    SFPU Addcmul multiplies it at fp32 instead of the srcA / srcB tf32 truncation. Their CBs (cb_residual_tiles,
+    cb_gate_tiles / cb_gate_row) are only ever read by CopyTile, the one legal consumer of a tagged CB. A broadcast
+    gate on this path is materialized by the reader (row 0 replicated over the tile: GM_GATE_ROW_REPLICATE) and read
+    by CopyTile with the Row mapping instead of UnaryBcast<Row> (srcB)."""
+    fp32 = bool(fp32_dest_acc_en)
+    return fp32 and residual.dtype == ttnn.float32, fp32 and gate.dtype == ttnn.float32
+
+
+def _epilogue_compute_config(compute_config, residual_to_dest, gate_to_dest, gate_full):
+    """The compute config with the epilogue CBs that unpack to DEST tagged; the caller's object as-is (byte-identical
+    program) when none does."""
+    if not (residual_to_dest or gate_to_dest):
+        return compute_config
+    modes = [ttnn.UnpackToDestMode.Default] * NUM_CIRCULAR_BUFFERS
+    if residual_to_dest:
+        modes[CB_RESIDUAL_TILES] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    if gate_to_dest:
+        modes[CB_GATE_TILES if gate_full else CB_GATE_ROW] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    cfg = ttnn.ComputeConfigDescriptor(
+        math_fidelity=compute_config.math_fidelity,
+        fp32_dest_acc_en=compute_config.fp32_dest_acc_en,
+        dst_full_sync_en=compute_config.dst_full_sync_en,
+        math_approx_mode=compute_config.math_approx_mode,
+    )
+    cfg.bfp8_pack_precise = compute_config.bfp8_pack_precise
+    cfg.unpack_to_dest_mode = modes
+    return cfg
+
+
 def _cb(index, dtype, page_size, num_pages, core_ranges):
     return ttnn.CBDescriptor(
         total_size=num_pages * page_size,
@@ -2042,6 +2077,7 @@ def _build_program(tensors, compute_config, scalar_bits, device, geom, grid, blk
         act_mode=WRITER_ACT_LINE if split else WRITER_ACT_STREAM,
     )
     compute_ct = _compute_ct(geom, blk)
+    residual_to_dest, gate_to_dest = epilogue_to_dest(compute_config.fp32_dest_acc_en, residual, gate)
 
     writer_rt = ttnn.RuntimeArgs()
     compute_rt = ttnn.RuntimeArgs()
@@ -2134,8 +2170,13 @@ def _build_program(tensors, compute_config, scalar_bits, device, geom, grid, blk
         core_ranges=core_ranges,
         compile_time_args=compute_ct,
         runtime_args=compute_rt,
-        config=compute_config,
+        config=_epilogue_compute_config(compute_config, residual_to_dest, gate_to_dest, geom.gate_full),
     )
+    if gate_to_dest and not geom.gate_full:
+        # The broadcast gate row at fp32: the reader replicates row 0 over each tile, compute copies it to DEST.
+        for k in readers:
+            k.defines = list(k.defines) + [("GM_GATE_ROW_REPLICATE", "1")]
+        compute.defines = list(compute.defines) + [("GM_GATE_ROW_TO_DEST", "1")]
     descriptor = ttnn.ProgramDescriptor(kernels=[], semaphores=[], cbs=cbs)
     if split:
         _attach_split_lines(descriptor, readers, writer, grid, core_ranges, device)

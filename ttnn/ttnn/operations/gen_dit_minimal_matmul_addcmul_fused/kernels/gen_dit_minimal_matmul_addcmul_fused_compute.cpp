@@ -76,6 +76,16 @@ static_assert(!(weight_resident || act_resident) || num_k_blocks == 1);
 static_assert(!(weight_resident && act_resident));
 
 constexpr uint32_t block_tiles = block_m_tiles * block_n_tiles;
+// Refinement 1: a float32 broadcast gate under fp32 DEST arrives materialized (the reader replicated row 0 over each
+// tile) in cb_gate_row, tagged UnpackToDestFp32: CopyTile (Row mapping) lands it in DEST at fp32, where UnaryBcast<Row>
+// would read it through srcB (tf32). A float32 full gate / residual needs no kernel change: CopyTile of a tagged CB
+// unpacks straight to DEST (the host's epilogue_to_dest).
+#ifndef GM_GATE_ROW_TO_DEST
+#define GM_GATE_ROW_TO_DEST 0
+#endif
+constexpr bool gate_row_to_dest = GM_GATE_ROW_TO_DEST != 0;
+static_assert(!gate_row_to_dest || (!gate_full && DST_ACCUM_MODE));
+
 // Addcmul's DF selects the DEST rounding of its result (ckernel_sfpu_addcmul.h): the DEST width, not the output dtype.
 constexpr DataFormat addcmul_df = DST_ACCUM_MODE ? DataFormat::Float32 : DataFormat::Float16_b;
 
@@ -162,6 +172,14 @@ ALWI void addcmul_epilogue(
                 shape,
                 z_elem,
                 CopyTile<in_gate_tiles, Dst::D1>{gate_tiles_dfb},
+                CopyTile<in_residual, Dst::D2>{residual_dfb},
+                Ternary{scalar_bits},
+                Pack{out_dfb});
+        } else if constexpr (gate_row_to_dest) {
+            eltwise_chain(
+                shape,
+                z_elem,
+                CopyTile<in_gate_row, Dst::D1>{gate_row_dfb},  // the materialized row, Row mapping, fp32 to DEST
                 CopyTile<in_residual, Dst::D2>{residual_dfb},
                 Ternary{scalar_bits},
                 Pack{out_dfb});

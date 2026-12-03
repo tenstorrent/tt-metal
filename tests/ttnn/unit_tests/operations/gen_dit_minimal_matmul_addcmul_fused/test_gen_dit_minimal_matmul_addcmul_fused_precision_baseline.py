@@ -24,9 +24,9 @@ from ttnn.operations.gen_dit_minimal_matmul_addcmul_fused import gen_dit_minimal
 from eval.golden_tests.gen_dit_minimal_matmul_addcmul_fused.helpers import quantize, tolerance_for
 
 HIFI4, HIFI2, LOFI = ttnn.MathFidelity.HiFi4, ttnn.MathFidelity.HiFi2, ttnn.MathFidelity.LoFi
-BF16, BFP8, FP32 = ttnn.bfloat16, ttnn.bfloat8_b, ttnn.float32
+BF16, BFP8, BFP4, FP32 = ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b, ttnn.float32
 
-# id: (A, B, gate, bias?, scalar, A dtype, B / residual dtype, fidelity, fp32_dest_acc_en)
+# id: (A, B, gate, bias?, scalar, A dtype, B / residual dtype, fidelity, fp32_dest_acc_en[, gate dtype (default bf16)])
 CASES = {
     # small: one-K-block walk, broadcast gate
     "small_bcast": ((1, 256, 512), (512, 384), (1, 1, 384), False, -0.75, BF16, BF16, HIFI4, True),
@@ -44,6 +44,16 @@ CASES = {
     "fp32_full": ((1, 256, 1024), (1024, 384), (1, 256, 384), True, 0.5, FP32, FP32, HIFI4, True),
     # bfp8 weights + residual
     "bfp8_weights": ((1, 512, 1024), (1024, 512), (1, 1, 512), False, 1.0, BF16, BFP8, HIFI4, True),
+    # Refinement 1: gate dtypes. A float32 gate under fp32 DEST is multiplied at fp32 (UnpackToDestFp32; the broadcast
+    # row materialized as a replicated tile by the reader); fp32 operands also take the residual straight to DEST.
+    "fp32_gate_bcast": ((1, 256, 512), (512, 384), (1, 1, 384), True, -0.75, BF16, BF16, HIFI4, True, FP32),
+    "fp32_gate_full": ((1, 1024, 512), (512, 256), (1, 1024, 256), False, 2.0, BF16, BF16, HIFI4, True, FP32),
+    "fp32_all_bcast_gate": ((1, 256, 1024), (1024, 384), (1, 1, 384), True, 0.5, FP32, FP32, HIFI4, True, FP32),
+    "fp32_all_full_gate": ((1, 256, 1024), (1024, 384), (1, 256, 384), False, 0.5, FP32, FP32, HIFI4, True, FP32),
+    "fp32_gate_bcast_deep_k": ((1, 1, 64, 4096), (4096, 512), (1, 1, 1, 512), True, 1.0, BF16, BF16, HIFI4, True, FP32),
+    "fp32_gate_bcast_dest16": ((1, 256, 512), (512, 384), (1, 1, 384), False, -0.75, BF16, BF16, HIFI4, False, FP32),
+    "bfp8_gate_full": ((1, 1024, 512), (512, 256), (1, 1024, 256), True, 2.0, BF16, BF16, HIFI4, True, BFP8),
+    "bfp4_gate_bcast": ((1, 256, 512), (512, 384), (1, 1, 384), True, -0.75, BF16, BF16, HIFI4, True, BFP4),
 }
 
 
@@ -72,7 +82,8 @@ def _ratio_spread(got, ref):
 
 @pytest.mark.parametrize("case", list(CASES), ids=list(CASES))
 def test_precision_baseline(device, case):
-    a_shape, b_shape, g_shape, has_bias, scalar, a_dt, w_dt, fidelity, fp32_acc = CASES[case]
+    a_shape, b_shape, g_shape, has_bias, scalar, a_dt, w_dt, fidelity, fp32_acc, *rest = CASES[case]
+    g_dt = rest[0] if rest else BF16
     torch.manual_seed(0)
     k, n = b_shape[-2], b_shape[-1]
     A = torch.randn(a_shape)
@@ -88,7 +99,7 @@ def test_precision_baseline(device, case):
         to(W, w_dt),
         scalar,
         to(R, w_dt),
-        to(G, BF16),
+        to(G, g_dt),
         to(Z, w_dt) if has_bias else None,
         compute_kernel_config=ckc,
     )
@@ -98,7 +109,7 @@ def test_precision_baseline(device, case):
         quantize(W, w_dt),
         scalar,
         quantize(R, w_dt),
-        quantize(G, BF16),
+        quantize(G, g_dt),
         quantize(Z, w_dt) if has_bias else None,
     )
     assert list(got.shape) == list(ref.shape)

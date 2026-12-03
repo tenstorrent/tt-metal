@@ -157,6 +157,10 @@ namespace {
 // The residual / full-gate stream's NoC transaction id (1, 2: R1a prefetch / R1e / the line streams; 13, 14: the A
 // in-flight cap).
 #define GM_RES_TRID 11
+// Refinement 1: materialize the broadcast gate row as replicated tiles (a float32 gate under fp32 DEST; host gate).
+#ifndef GM_GATE_ROW_REPLICATE
+#define GM_GATE_ROW_REPLICATE 0
+#endif
 
 // Valid extent of a block starting at `start` inside a region of `valid` tiles (0 when the block lies
 // wholly in the padded tail of a ragged edge region: the grid-uniform R1a walk visits such blocks).
@@ -441,6 +445,29 @@ void kernel_main() {
     [[maybe_unused]] constexpr uint32_t tail_bias_bytes = has_bias ? row_bytes : 0;
     [[maybe_unused]] constexpr uint32_t tail_bytes = tail_bias_bytes + (gate_full ? 0 : gate_row_bytes);
     [[maybe_unused]] uint32_t row_tail_l1 = 0;  // R1e: the walk's rows in cb_weight_tiles' tail
+    // Refinement 1 (GM_GATE_ROW_REPLICATE, a float32 broadcast gate under fp32 DEST): materialize each gate tile of the
+    // row in cb_gate_row as row 0 replicated over all 32 rows, so compute copies it to DEST at fp32 (no srcB bcast).
+    // Local L1 -> L1 NoC copies, once per block: rows double inside the top faces (0, 1; 4 rounds), then the top half
+    // copies onto the bottom (faces 2, 3). Every copy of a round reads only rows earlier rounds completed.
+    [[maybe_unused]] auto replicate_gate_rows = [&](uint32_t l1, uint32_t tiles) {
+        constexpr uint32_t face_bytes = g_tile_bytes / 4;  // four 16 x 16 faces (float32 only: the host gates it)
+        constexpr uint32_t face_row_bytes = face_bytes / 16;
+        for (uint32_t rows = 1; rows < 16; rows *= 2) {
+            for (uint32_t t = 0; t < tiles; ++t) {
+                const uint32_t tile = l1 + t * g_tile_bytes;
+                for (uint32_t f = 0; f < 2; ++f) {
+                    const uint32_t face = tile + f * face_bytes;
+                    noc_async_read(get_noc_addr(face), face + rows * face_row_bytes, rows * face_row_bytes);
+                }
+            }
+            noc_async_read_barrier();
+        }
+        for (uint32_t t = 0; t < tiles; ++t) {
+            const uint32_t tile = l1 + t * g_tile_bytes;
+            noc_async_read(get_noc_addr(tile), tile + 2 * face_bytes, 2 * face_bytes);
+        }
+        noc_async_read_barrier();
+    };
     constexpr uint32_t act_block_bytes = act_block_tiles * a_tile_bytes;
 
     // ---- The epilogue rows: residual (+ full gate) tile rows, in the block's output column order ----
@@ -917,12 +944,18 @@ void kernel_main() {
                     noc_async_read(
                         get_noc_addr(row_tail_l1 + tail_bias_bytes), get_write_ptr(cb_gate_row), gate_row_bytes);
                     noc_async_read_barrier();
+                    if constexpr (GM_GATE_ROW_REPLICATE) {
+                        replicate_gate_rows(get_write_ptr(cb_gate_row), blk_cols);
+                    }
                     cb_push_back(cb_gate_row, row_tiles);
                 } else {
                     MaybeDeviceZoneScope("rd_row");
                     cb_reserve_back(cb_gate_row, row_tiles);
                     read_gate_row(get_write_ptr(cb_gate_row));
                     noc_async_read_barrier();
+                    if constexpr (GM_GATE_ROW_REPLICATE) {
+                        replicate_gate_rows(get_write_ptr(cb_gate_row), blk_cols);
+                    }
                     cb_push_back(cb_gate_row, row_tiles);
                 }
             }

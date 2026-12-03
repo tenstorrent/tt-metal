@@ -122,7 +122,42 @@ def _tags(geom, grid, blk):
 
 @pytest.mark.parametrize("case", list(CASES), ids=list(CASES))
 def test_regime(device, case):
+    _run_regime(device, case)
+
+
+# Refinement 1: the gate in every dtype on the regime paths that carry it differently -- the R1e B-tail row (bias then
+# gate, raw bytes, the two in different dtypes and the bfp tiles not a multiple of B's), the bank-local column map,
+# R1g, the R1a split lines, the multi-K-block walk. A float32 gate (fp32 DEST) takes the fp32-to-DEST path: the
+# broadcast row materialized by the reader, the full gate's CB unpacked straight to DEST.
+FP32, BFP8, BFP4 = ttnn.float32, ttnn.bfloat8_b, ttnn.bfloat4_b
+GATE_CASES = [
+    ("r1e_tall_bias_gate_tail", FP32, None),
+    ("r1e_tall_bias_gate_tail", BFP8, None),
+    ("r1e_tall_bias_gate_tail", BFP4, None),
+    ("r1e_tall_bias_gate_tail", FP32, BFP8),  # bias / B in bfp8 (1088 B tiles), the gate in fp32 after it
+    ("r1e_tall_bias_gate_tail", BFP4, BFP8),
+    ("r1e_tall_full_gate", FP32, None),
+    ("r1b_bank_prompt", FP32, None),
+    ("r1b_bank_full_gate", BFP8, None),
+    ("r1g_output_heavy", FP32, None),
+    ("r1a_split_lines", BFP4, None),
+    ("r1a_full_gate_deep_k", FP32, None),
+    ("r1a_multi_kblock_rows_lt_block", FP32, None),
+]
+
+
+@pytest.mark.parametrize(
+    "case,gate_dtype,wdt",
+    GATE_CASES,
+    ids=[f"{c}-gate_{str(g).split('.')[-1]}" + (f"-w_{str(w).split('.')[-1]}" if w else "") for c, g, w in GATE_CASES],
+)
+def test_regime_gate_dtype(device, case, gate_dtype, wdt):
+    _run_regime(device, case, gate_dtype=gate_dtype, wdt_override=wdt)
+
+
+def _run_regime(device, case, gate_dtype=ttnn.bfloat16, wdt_override=None):
     a_shape, b_shape, g_shape, has_bias, wdt, fid, want, rows_check = CASES[case]
+    wdt = wdt_override or wdt
     grid = device.compute_with_storage_grid_size()
     if grid.x < 8 or grid.y < 8:
         pytest.skip("regime plans are pinned for grids >= 8 x 8")
@@ -135,7 +170,7 @@ def test_regime(device, case):
     Z = torch.randn(1, n) * 0.5 if has_bias else None
     scalar = -0.75
     to = lambda t, dt: ttnn.from_torch(t, dtype=dt, layout=ttnn.TILE_LAYOUT, device=device)
-    tA, tB, tR, tG = to(A, ttnn.bfloat16), to(W, wdt), to(R, wdt), to(G, ttnn.bfloat16)
+    tA, tB, tR, tG = to(A, ttnn.bfloat16), to(W, wdt), to(R, wdt), to(G, gate_dtype)
     tZ = to(Z, wdt) if has_bias else None
     cfg = ttnn.ComputeConfigDescriptor(math_fidelity=fid, fp32_dest_acc_en=True, math_approx_mode=False)
 
@@ -155,7 +190,7 @@ def test_regime(device, case):
     y = quantize(A, ttnn.bfloat16).float() @ Wq
     if has_bias:
         y = y + quantize(Z, wdt).float()
-    g_ref = quantize(G, ttnn.bfloat16).float()
+    g_ref = quantize(G, gate_dtype).float()
     expected = Rq + scalar * y * (g_ref.reshape(n) if g_shape[0] == 1 else g_ref)
     check_output(
         out,
