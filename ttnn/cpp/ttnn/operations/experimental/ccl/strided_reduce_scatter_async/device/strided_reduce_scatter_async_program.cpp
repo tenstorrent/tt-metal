@@ -897,18 +897,19 @@ StridedReduceScatterProgramArtifacts build_ring_strided_reduce_scatter_async_pro
     auto worker_core_iter = sender_worker_core_range_set.ranges().cbegin();
     auto mux_core_iter = mux_core_range_set.ranges().cbegin();
     auto termination_master_core_iter = termination_master_core_ranges.cbegin();
+    // A 2-device pair splits the forwarding links between the two directions (the indices need not be dense).
+    std::vector<uint32_t> pair_links;
     if (pair_shared_neighbour) {
-        const auto pair_links = tt::tt_fabric::get_forwarding_link_indices(
-                                    *mesh_device,
-                                    mesh_device->get_fabric_node_id(sender_device_coord),
-                                    mesh_device->get_fabric_node_id(forward_coord.value()))
-                                    .size();
+        pair_links = tt::tt_fabric::get_forwarding_link_indices(
+            *mesh_device,
+            mesh_device->get_fabric_node_id(sender_device_coord),
+            mesh_device->get_fabric_node_id(forward_coord.value()));
         TT_FATAL(
-            2 * num_links <= pair_links,
+            2 * num_links <= pair_links.size(),
             "A 2-device ring pair runs each direction on its own links: num_links {} needs {} links, the pair has {}",
             num_links,
             2 * num_links,
-            pair_links);
+            pair_links.size());
     }
     for (uint32_t link = 0; link < num_links; link++) {
         for (uint32_t dir = 0; dir < num_directions_per_link; dir++) {
@@ -922,14 +923,19 @@ StridedReduceScatterProgramArtifacts build_ring_strided_reduce_scatter_async_pro
                 if (dir) {  // forward
                     const auto dst_node_id = mesh_device->get_fabric_node_id(forward_coord.value());
                     mux_rt_args = mux_kernel_config.get_fabric_mux_run_time_args(
-                        *mesh_device, src_node_id, dst_node_id, link, program, {mux_logical_core});
+                        *mesh_device,
+                        src_node_id,
+                        dst_node_id,
+                        pair_shared_neighbour ? pair_links[link] : link,
+                        program,
+                        {mux_logical_core});
                 } else {
                     const auto dst_node_id = mesh_device->get_fabric_node_id(backward_coord.value());
                     mux_rt_args = mux_kernel_config.get_fabric_mux_run_time_args(
                         *mesh_device,
                         src_node_id,
                         dst_node_id,
-                        pair_shared_neighbour ? link + num_links : link,
+                        pair_shared_neighbour ? pair_links[link + num_links] : link,
                         program,
                         {mux_logical_core});
                 }
