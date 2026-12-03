@@ -55,6 +55,48 @@ def key_of(start: int, end: int, chunk: int, n_chips: int, bsel: bool, last: boo
     return TraceKey(chunk, "cold" if start == 0 else "cont", bool(bsel), ring)
 
 
+def chunk_key(
+    chunk: int,
+    n_chips: int,
+    start: int,
+    run_end: int,
+    last,
+    bsel,
+    *,
+    acks: bool,
+    vis: bool,
+    gap_feed: bool,
+    keep_last_out: bool,
+    first_layer: int,
+    host_ids: bool,
+    dev_ids: bool,
+    trace_safe: bool,
+    engram_ok: bool,
+):
+    """(key, None) for a chunk the runtime replays from a trace (tt/runners/adapter.py ``_run``), else (None, reason):
+    every per-chunk input of the traced path must be device data written by the host half (ChunkScalars, the load-time
+    Engram inputs, the persistent ids input), and nothing of the chunk may outlive it (TRACE_SAFE's end_chunk inside).
+    """
+    for bad, why in (
+        (acks, "acks (per-layer sink / d2h)"),
+        (vis, "vision chunk"),
+        (gap_feed, "gapped bring-up subset"),
+        (keep_last_out, "keep_last_out (the caller takes the last output)"),
+        (first_layer != 0, "not from layer 0"),
+        (not host_ids, "no host ids (ENGRAM_DEVICE)"),
+        (dev_ids, "POS_DYNAMIC device ids"),
+        (not trace_safe, "TRACE_SAFE off"),
+        (not engram_ok, "Engram rows not in load-time inputs"),
+        (bsel is None, "block-select undecided"),
+    ):
+        if bad:
+            return None, why
+    key = key_of(start, run_end, chunk, n_chips, bool(bsel), last=last)
+    if key is None:
+        return None, "not a full continued / cold chunk, or the tail zone"
+    return key, None
+
+
 def kept(graph) -> list:
     """graph-capture nodes -> [(type, address, size)] allocated inside the span and not freed in it"""
     live = {}

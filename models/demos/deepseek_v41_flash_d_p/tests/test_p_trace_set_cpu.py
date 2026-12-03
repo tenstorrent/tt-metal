@@ -84,3 +84,34 @@ def test_capture_replay_kept_and_freeze(expect_error):
         ts.capture(PT.TraceKey(2048, "cold", False, 0), lambda: None, lambda: None)
     ts.release_all()
     assert ("release", 7) in log and not ts.traces
+
+
+def test_chunk_key_reasons():
+    ok = dict(
+        acks=False,
+        vis=False,
+        gap_feed=False,
+        keep_last_out=False,
+        first_layer=0,
+        host_ids=True,
+        dev_ids=False,
+        trace_safe=True,
+        engram_ok=True,
+    )
+    assert PT.chunk_key(5120, 32, 10240, 15360, False, False, **ok) == (PT.TraceKey(5120, "cont", False, -1), None)
+    assert PT.chunk_key(5120, 32, 0, 5120, False, True, **ok)[0] == PT.TraceKey(5120, "cold", True, -1)
+    for name, val, why in (
+        ("acks", True, "acks"),
+        ("vis", True, "vision"),
+        ("keep_last_out", True, "keep_last_out"),
+        ("first_layer", 20, "layer 0"),
+        ("host_ids", False, "host ids"),
+        ("dev_ids", True, "POS_DYNAMIC"),
+        ("trace_safe", False, "TRACE_SAFE"),
+        ("engram_ok", False, "Engram"),
+    ):
+        key, r = PT.chunk_key(5120, 32, 10240, 15360, False, False, **dict(ok, **{name: val}))
+        assert key is None and why in r, (name, r)
+    assert PT.chunk_key(5120, 32, 10240, 15360, False, None, **ok) == (None, "block-select undecided")
+    assert PT.chunk_key(5120, 32, 10240, 12000, False, False, **ok)[0] is None  # (partial)
+    assert PT.chunk_key(5120, 32, 10240, 15360, None, False, **ok)[0] is None  # (the tail zone: not told / every layer)
