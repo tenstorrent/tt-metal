@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <tt-metalium/mesh/allocator.hpp>
+#include "common/stable_hash.hpp"
 #include "impl/buffers/buffer_impl.hpp"
 #include <tt-metalium/workload/legacy/circular_buffer.hpp>
 #include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
@@ -325,8 +326,16 @@ KernelCompileDescriptor build_kernel_descriptor(
 
     KernelCompileDescriptor desc;
     desc.kernel_hash = kernel_hash;
-    desc.request.build_key = build_env.build_key();
-    desc.request.kernel_name = kernel->name() + "/" + std::to_string(kernel_hash);
+    // A compile server stays keyed by absolute paths (see get_server_build_key).
+    desc.request.build_key = build_env.build_env.get_server_build_key();
+    std::size_t server_kernel_hash = kernel_hash;
+    if (!build_env.build_env.path_roots().empty()) {
+        tt::StableHasher hasher;
+        hasher.update(static_cast<uint64_t>(kernel_hash));
+        hasher.update(kernel->compute_hash());
+        server_kernel_hash = hasher.digest();
+    }
+    desc.request.kernel_name = kernel->name() + "/" + std::to_string(server_kernel_hash);
     desc.request.gpp = build_env.build_env.get_gpp();
     static const bool preprocess_and_ship = std::getenv("TT_METAL_JIT_PREPROCESS") != nullptr;
     // Non-preprocess mode ships the generated source tree for the server to compile. In
@@ -3509,7 +3518,10 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
             "TT_METAL_JIT_SERVER_ENABLE is set but no compile-server endpoints are configured. "
             "Set TT_METAL_JIT_SERVER_ENDPOINTS or TT_METAL_JIT_SERVER_ENDPOINT.");
         RemoteCompileCoordinator coordinator(
-            std::move(endpoints), extract_context_id(device), device->build_id(), build_env.build_key());
+            std::move(endpoints),
+            extract_context_id(device),
+            device->build_id(),
+            build_env.build_env.get_server_build_key());
 
         static const bool preprocess_and_ship = std::getenv("TT_METAL_JIT_PREPROCESS") != nullptr;
         std::vector<std::pair<std::shared_ptr<Kernel>, JitBuildOptions>> submitted_kernels;
