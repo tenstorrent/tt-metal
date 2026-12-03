@@ -512,11 +512,42 @@ class CoreMultiHeadMoE(Module):
     def _fused_experts(self, x_all: ttnn.Tensor, wl: ttnn.Tensor, mask: ttnn.Tensor) -> ttnn.Tensor:
         """x_all [1, hl, n, d] bf16, wl [1, hl, n, ec] fp32 routing weights of this device's experts (0 off the
         top-k), mask = wl > 0 -> [1, hl, n, d] bf16: the sum over this device's experts of expert(x) * weight."""
+        check = EXPK_CHECK["calls"] > 0
+        out = self._fused_experts_impl(x_all, wl, mask, check)
+        if check and (EXPERT_KERNEL["on"] or COMBINE_KERNEL["on"]):
+            # diagnostic: the same call with the ttnn ops (fused op + post_combine_reduce), compared on host
+            flags = EXPERT_KERNEL["on"], COMBINE_KERNEL["on"]
+            EXPERT_KERNEL["on"] = COMBINE_KERNEL["on"] = False
+            try:
+                ref = self._fused_experts_impl(x_all, wl, mask, False)
+            finally:
+                EXPERT_KERNEL["on"], COMBINE_KERNEL["on"] = flags
+            res = {"x_nonfinite": 0, "kernel_nonfinite": 0, "op_nonfinite": 0, "max_diff": 0.0, "bad_tokens": []}
+            k = EXPK_CHECK["devices"]
+            for dev, (xa, a, b) in enumerate(zip(ttnn.get_device_tensors(x_all), ttnn.get_device_tensors(out),
+                                                 ttnn.get_device_tensors(ref))):  # fmt: skip
+                if dev >= k:
+                    break
+                xa, a, b = ttnn.to_torch(xa).float(), ttnn.to_torch(a).float(), ttnn.to_torch(b).float()
+                res["x_nonfinite"] += int((~torch.isfinite(xa)).sum())
+                res["kernel_nonfinite"] += int((~torch.isfinite(a)).sum())
+                res["op_nonfinite"] += int((~torch.isfinite(b)).sum())
+                ok = torch.isfinite(a) & torch.isfinite(b)
+                if ok.any():
+                    res["max_diff"] = max(res["max_diff"], float((a - b)[ok].abs().max()))
+                bad = torch.nonzero(~torch.isfinite(a).all(-1))  # [.., head, token] rows with non-finite outputs
+                if len(bad) and len(res["bad_tokens"]) < 8:
+                    res["bad_tokens"].append((dev, bad[:4].tolist(), int(len(bad))))
+            logger.info(f"EXPK CHECK kernels vs ops n={x_all.shape[2]}: {res}")
+            ttnn.deallocate(ref)
+        return out
+
+    def _fused_experts_impl(self, x_all: ttnn.Tensor, wl: ttnn.Tensor, mask: ttnn.Tensor, check: bool) -> ttnn.Tensor:
         lay, hl, d, ec = self.layout, self.local_heads, self.d, self.local_experts
         n = x_all.shape[2]
         rm = ttnn.ROW_MAJOR_LAYOUT
         rank, x_rm, x_row_index, counts = self._fused_inputs(x_all, mask)
-        if EXPK_CHECK["calls"] > 0:  # diagnostic (MAGI2_EXPK_CHECK=<calls>): the index tables vs the routing, on host
+        if check:  # diagnostic (MAGI2_EXPK_CHECK=<calls>): the index tables vs the routing, on host
             EXPK_CHECK["calls"] -= 1
             res = expert_kernel.check_index(wl, x_row_index, counts, hl, ec, n, EXPK_CHECK["devices"])
             logger.info(f"EXPK CHECK n={n}: {res}")
