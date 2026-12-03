@@ -39,6 +39,16 @@ columns = [
     "read_bpc",
 ] + patterns
 
+# Added after the pattern columns when the JSON holds EDC data (DRAM_TEST_EDC_CHECK=1).
+edc_columns = [
+    "temp_top_c",
+    "temp_bottom_c",
+    "corr_rd",
+    "corr_wr",
+    "uncorr_rd",
+    "uncorr_wr",
+]
+
 
 @dataclass
 class Bank:
@@ -125,7 +135,9 @@ def process_test(test: dict) -> Test:
     return Test(test["name"], test["name"].split("_")[1], test["status"] != "FAILED", chips)
 
 
-def prepare_rows(tests: list[Test]):
+def prepare_rows(tests: list[Test], edc: list[dict]):
+    # The EDC read is per (chip, GDDR module). A bank row takes the module with the same index as the bank.
+    edc_by_module = {(e["dev_id"], str(e["module"])): e for e in edc}
     rows = []
     for t in tests:
         for c in t.chips:
@@ -147,6 +159,20 @@ def prepare_rows(tests: list[Test]):
                 ]
 
                 row += ["FAIL" if bank.patterns.get(p, False) else "OK" for p in patterns]
+
+                if edc:
+                    e = edc_by_module.get((ch.id, b))
+                    if e is None:
+                        row += [""] * len(edc_columns)
+                    else:
+                        row += [
+                            f'{e["temp_top"]:.1f}',
+                            f'{e["temp_bottom"]:.1f}',
+                            e["corr_rd"],
+                            e["corr_wr"],
+                            e["uncorr_rd"],
+                            e["uncorr_wr"],
+                        ]
 
                 rows.append(row)
 
@@ -184,12 +210,14 @@ def main():
         data = json.load(f)
 
     # test_runner.py writes {"runs": [...], "edc": [...]}; older versions wrote a bare list of runs.
+    edc: list[dict] = []
     if isinstance(data, dict):
+        edc = data.get("edc", [])
         data = data["runs"]
 
     tests = [process_test(t) for t in data]
-    rows = prepare_rows(tests)
-    write_csv(outf, rows, columns)
+    rows = prepare_rows(tests, edc)
+    write_csv(outf, rows, columns + edc_columns if edc else columns)
 
 
 if __name__ == "__main__":
