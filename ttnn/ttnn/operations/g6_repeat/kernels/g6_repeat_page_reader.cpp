@@ -72,7 +72,7 @@ void kernel_main() {
                 for (uint32_t k = 0; k < n; ++k) {
                     if constexpr (x_page_bytes % 4 == 0) {
                         constexpr uint32_t words = x_page_bytes / 4;
-                        volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot);
+                        uint32_t* p = reinterpret_cast<uint32_t*>(slot);
                         for (uint32_t c = 1; c < rep_w; ++c) {
                             for (uint32_t e = 0; e < words; ++e) {
                                 p[c * words + e] = p[e];
@@ -80,7 +80,7 @@ void kernel_main() {
                         }
                     } else {
                         constexpr uint32_t halves = x_page_bytes / 2;
-                        volatile tt_l1_ptr uint16_t* p = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(slot);
+                        uint16_t* p = reinterpret_cast<uint16_t*>(slot);
                         for (uint32_t c = 1; c < rep_w; ++c) {
                             for (uint32_t e = 0; e < halves; ++e) {
                                 p[c * halves + e] = p[e];

@@ -64,7 +64,7 @@ No `Refinement` entry is filed. This is the full accounting, not an omission.
   (write only faces 0/1 when R ≤ 16), plus a co-tune of `REPEAT_BUFFER_DEPTH` / `block_width_tiles`.
   Measured headroom at a non-golden 300-tile shape: 5.3 µs against a ~1.8 µs DRAM-byte bound.
 
-### [ ] Refinement 1 — g6_repeat answers every ttnn.repeat call itself (no native fallback)
+### [x] Refinement 1 — g6_repeat answers every ttnn.repeat call itself (no native fallback)
 
 **Type**: feature
 
@@ -78,3 +78,4 @@ No `Refinement` entry is filed. This is the full accounting, not an omission.
 - The module has no fallback: `grep -n "ttnn\.repeat(" ttnn/ttnn/operations/g6_repeat/*.py` finds no call of the native op, and `NATIVE_FALLBACK` is gone.
 - ttnn's own unit tests that call `ttnn.repeat` pass with the shim that switches `ttnn.repeat` to `g6_repeat` and every call is answered by `g6_repeat` (the shim counts refusals; zero allowed).
 - The A/B against stock on the production scenarios shows no case that was faster before and is slower now; list the cases that tie or lose in the changelog.
+- **Outcome**: done. 614 ttnn.repeat calls of ttnn's unit tests answered by g6_repeat with the shim, 0 refused, 169 passed; golden 74/74; no fallback left. A/B: p1 1.74 vs 10.9 µs stock, every model-shaped case faster; ties/losses only on test-only shapes (changelog). Sharded placement (ttnn nightly tests only) not supported.

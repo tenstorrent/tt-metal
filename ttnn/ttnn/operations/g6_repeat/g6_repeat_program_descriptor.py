@@ -47,6 +47,9 @@ MAX_NUM_CORES = None
 PAGE_BUFFER_DEPTH = 2
 # page_replicate: upper bound on x pages per block; None means the L1 cap alone.
 MAX_PAGE_BLOCK = 8
+# tile_gather: upper bound on the row bands an out tile is split into (1, 2 or 4) to spread a
+# few out tiles over more cores; the plan uses the largest that keeps units <= cores.
+MAX_GATHER_ROW_PARTS = 4
 
 REGIME = "column_split_row_broadcast"
 REGIME_PAGES = "page_replicate"
@@ -172,6 +175,7 @@ def _cache_key(input_tensor, output_tensor, in_shape, reps):
         MAX_NUM_CORES,
         PAGE_BUFFER_DEPTH,
         MAX_PAGE_BLOCK,
+        MAX_GATHER_ROW_PARTS,
     )
 
 
@@ -469,7 +473,8 @@ class GatherPlan:
     regime: str
     num_cores: int
     all_cores: object
-    core_ranges: tuple  # ((CoreCoord, tile_first, tile_count), ...)
+    core_ranges: tuple  # ((CoreCoord, unit_first, unit_count), ...); unit = out tile * row_parts + band
+    row_parts: int
     outer: tuple  # merged ((D_k, R_k), ...) of the outer dims
     hw: tuple  # (H, W, H_out, W_out, Ht, Wt, Ht_out, Wt_out)
     page_size: int
@@ -491,11 +496,15 @@ def _make_gather_plan(input_tensor, in_shape, reps) -> GatherPlan:
     if len(merged) > MAX_PAGE_DIMS:
         raise ValueError(f"g6_repeat: {len(merged)} outer dims after merging exceed the kernel bound {MAX_PAGE_DIMS}")
     out_tiles = _prod(d * r for d, r in merged) * Ht_out * Wt_out
-    num_cores, all_cores, core_ranges = _grid_split(device, out_tiles)
+    is_bfp8 = int(input_tensor.dtype == ttnn.bfloat8_b)
+    grid = device.compute_with_storage_grid_size()
+    row_parts = 1
+    while not is_bfp8 and row_parts * 2 <= MAX_GATHER_ROW_PARTS and out_tiles * row_parts * 2 <= grid.x * grid.y:
+        row_parts *= 2
+    num_cores, all_cores, core_ranges = _grid_split(device, out_tiles * row_parts)
 
     page_size = int(input_tensor.buffer_aligned_page_size())
     align = max(int(ttnn.get_dram_alignment()), int(ttnn.get_l1_alignment()))
-    is_bfp8 = int(input_tensor.dtype == ttnn.bfloat8_b)
     if not is_bfp8 and _is_block_float(input_tensor.dtype):
         raise ValueError(f"g6_repeat: tile_gather does not rebuild {input_tensor.dtype} blocks")
     num_exp = 4 * face_h
@@ -505,6 +514,7 @@ def _make_gather_plan(input_tensor, in_shape, reps) -> GatherPlan:
         num_cores=num_cores,
         all_cores=all_cores,
         core_ranges=tuple(core_ranges),
+        row_parts=row_parts,
         outer=tuple(merged),
         hw=(H, W, H_out, W_out, Ht, Wt, Ht_out, Wt_out),
         page_size=page_size,
@@ -533,6 +543,7 @@ def _build_gather_descriptor(plan: GatherPlan, input_tensor, output_tensor) -> t
         plan.is_bfp8,
         len(plan.outer),
         plan.bfp_exp_bytes,
+        plan.row_parts,
     ]
     ct.extend(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
     ct.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
@@ -641,8 +652,9 @@ def plan_report(input_tensor, output_tensor, in_shape, reps) -> dict:
         "num_cores": plan.num_cores,
         "outer": plan.outer,
         "hw": plan.hw,
+        "row_parts": plan.row_parts,
         "cores": [
-            {"core": (core.x, core.y), "role": "gather", "tile_first": first, "tile_count": count}
+            {"core": (core.x, core.y), "role": "gather", "unit_first": first, "unit_count": count}
             for core, first, count in plan.core_ranges
         ],
     }

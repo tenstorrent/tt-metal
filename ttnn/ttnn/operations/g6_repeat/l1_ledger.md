@@ -45,3 +45,19 @@ Schema and audits: `.claude/references/l1-footprint-discipline.md`. Block axes a
 | Core-local NoC loopback | 8 x 960 = 7680 B | 8 x 30 = 240 copies, 30 per core |
 
 > Cheapest-traffic split considered: `out_tile_col` across cores — 0 cross-core bytes, x and out each crossing DRAM once. Implemented: `out_tile_col` across cores (regime 1). The implemented split **is** the cheapest. The only byte-level slack is x's 960 B of padding per page, which is kept in exchange for one read transaction per tile instead of two (perf lamp L3 in `op_design.md`).
+
+## Refinement 1: regimes page_replicate and tile_gather
+
+The row_broadcast rows above still describe regime 1 (now also: any outer reps and `reps[-1] > 1`
+when W is tile-aligned; `tensor_out_ht_tiles = prod(out[:-2]) * ceil(R / 32)`, `rows_to_fill = min(R, 32)`;
+the CB is unchanged). Only one regime's program runs per call, so the three CBs never coexist.
+
+| CB | Capacity (pages) | Live set | Axis accounting | Page format | Producer | Consumer | Lifetime | Shares with / why not |
+|----|------------------|----------|-----------------|-------------|----------|----------|----------|-----------------------|
+| `cb_pages` (page_replicate) | `PAGE_BUFFER_DEPTH * block_pages`, slot = `round_up(max(x page bytes, out page bytes), max(DRAM, L1 align))` | two blocks: one being read (and, ROW_MAJOR, widened), one being stored | `{x page: streams → block_pages per block; repetition: reuse → each slot stored to every out page of its units in the core's range; W (ROW_MAJOR): spans → whole widened stick}` | `x.dtype` (dataflow only) | `g6_repeat_page_reader` (NCRISC) | `g6_repeat_page_writer` (BRISC) | reserve → read → widen → push; wait → stores → `noc_async_writes_flushed` → pop | Packs into the destination: the slot holds the finished out page (the widened stick for ROW_MAJOR is built in place, no separate input CB). Depth 2 is the overlap of reads with stores. |
+| `cb_gather_scratch` (tile_gather) | 9 source slots + 2 out slots, slot = `round_up(page, max(DRAM, L1 align))` | the <= 3 x 3 x tiles an out tile draws from (a page cache keyed by x page) + the out tile being built + the one whose write is in flight | `{out tile: streams → 1 (or one row band of it, GATHER row_parts); x tiles: reuse → cached across consecutive out tiles}` | `x.dtype` | `g6_repeat_tile_gather` (one thread) | the same thread (NoC write source) | per unit: load missing sources → gather → store; out slot reused after the write flushed | One thread owns it as workspace. The source slots cannot alias the out slots: the gather reads sources while writing the out slot. |
+
+Symbols: `block_pages = min(max x pages per core, floor(L1_BUDGET_BYTES / (PAGE_BUFFER_DEPTH * slot)), MAX_PAGE_BLOCK = 8)`.
+Footprint: page_replicate `2 * 8 * 2048 = 32 KiB` (bf16 TILE), `64 KiB` (fp32 TILE); tile_gather `11 * slot` = 22.5 KiB (bf16) / 45 KiB (fp32 / int32).
+
+Data movement: page_replicate reads each x page once per core whose unit range touches it (`<= num_x_pages + num_cores` reads), writes each out page once. tile_gather reads at most 9 x tiles per out tile (cached across neighbours), writes each out page once (or once per row band).
