@@ -119,17 +119,31 @@ void kernel_main() {
 #endif
             const uint32_t* row = tile + (i >> 4) * 512 + (i & 15) * 16;
             uint32_t n = 0;
-            for (uint32_t e = 0; e < 32; ++e) {
-                const uint32_t bits = row[(e >> 4) * 256 + (e & 15)];
-                if (bits - 1u < 0x7F800000u) {  // routed: weight > 0
-                    const uint32_t r = (h * 32 + e) * IX_N + rank[e];
-                    rank[e] = rank[e] + 1;
-                    if (n < MAX_SLOTS && r < TABLE_ROWS) {
-                        rowsv[npairs] = r;
-                        tokv[npairs] = i;
-                        wbv[npairs] = bits;
-                        ++npairs;
-                        ++n;
+            // token i's 32 weights: experts 0-15 in one face row, 16-31 in the next face's; most are 0, so a face
+            // row is skipped when all its 16 words are 0 (same order and results as the per-expert test)
+            for (uint32_t half = 0; half < 2; ++half) {
+                const uint32_t* rw = row + half * 256;
+                uint32_t any = 0;
+#pragma GCC unroll 16
+                for (uint32_t q = 0; q < 16; ++q) {
+                    any |= rw[q];
+                }
+                if (any == 0) {
+                    continue;
+                }
+                for (uint32_t q = 0; q < 16; ++q) {
+                    const uint32_t bits = rw[q];
+                    if (bits - 1u < 0x7F800000u) {  // routed: weight > 0
+                        const uint32_t e = half * 16 + q;
+                        const uint32_t r = (h * 32 + e) * IX_N + rank[e];
+                        rank[e] = rank[e] + 1;
+                        if (n < MAX_SLOTS && r < TABLE_ROWS) {
+                            rowsv[npairs] = r;
+                            tokv[npairs] = i;
+                            wbv[npairs] = bits;
+                            ++npairs;
+                            ++n;
+                        }
                     }
                 }
             }
@@ -156,7 +170,11 @@ void kernel_main() {
             xs = xs >= x_lim ? xs - x_size : xs;
             const uint32_t j0 = t * 32;
             const uint32_t j1 = npairs < j0 + 32 ? npairs : j0 + 32;
+#if CDIAG & 8  // diagnostic: no y row reads
+            for (uint32_t j = j0; j < j0; ++j) {
+#else
             for (uint32_t j = j0; j < j1; ++j) {
+#endif
                 noc.async_read(y_acc, CoreLocalMem<uint32_t>(xs + (j - j0) * ROW_BYTES), ROW_BYTES,
                                {.page_id = rowsv[j]}, {});  // fmt: skip
             }
