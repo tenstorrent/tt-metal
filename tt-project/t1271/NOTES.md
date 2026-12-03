@@ -38,7 +38,9 @@ env only, no pipeline patch). Label v1td. Plan: 2p-w, 2p-c1, 2p-c2, 2e-w, 2e-c1,
   and rows-k.json with the verdict by RULE-DIP (4), pairs and crops in dip/k/pairs, dip/k/crops). Log
   state/runs/4621/waitpost1271.log, rc state/runs/4621/waitpost1271.rc. It queues on fasth3-cpu's lock behind vae1271
   and ktest1271.
-- retry_when: /home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/4621/waitpost1271.rc
+- retry_when of the 14:15 PST hand-off: `ttp detach --check .../state/runs/4621/chain1271.rc` (the chain's end, not
+  the waiter's: the waiter may sit behind vae1271 on the lock). At the wake, if waitpost1271.rc is not there yet:
+  see who holds the lock (ps of pids 2711414, 2871999, 3010945); post takes about 5 min once it has the lock.
 - k1271.py dry run on task 1260's clips (one pass 4 stands in for the candidate; not a result): `ttp detach ktest1271`
   pid 2871999, log state/runs/4621/ktest1271.log (ends "KTEST done"), output /home/smarton/fasth3/data/t1271/tmp/ktest.
   If it failed: fix k1271.py, tp-commit, rerun `fasth3-cpu bash tt-project/t1271/post1271.sh rows` and `look`.
