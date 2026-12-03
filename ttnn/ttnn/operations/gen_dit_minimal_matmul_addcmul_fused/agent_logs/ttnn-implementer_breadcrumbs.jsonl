@@ -1,0 +1,3 @@
+{"event":"test_run","result":"pass","detail":"acceptance 52/52 dev+prod; regimes 8/8; golden test_op 512 pass / 1536 xfail, loose+feature 72/9xf, regression+translated 46/4xf","ts":"2026-12-03T01:55:51+00:00"}
+{"event":"hypothesis","detail":"model calls operand-DM bound (compute-stubbed ~= baseline); always-on trailing-epilogue pricing drives tall splits to 4-row M-blocks re-delivering B","ts":"2026-12-03T01:55:51+00:00"}
+{"event":"fix_applied","detail":"PRICE_TRAILING_EPILOGUE=False (Wan480 2597->1934us, 720p 5872->4395, FLUX8192 1806->1358); BLOCK_K_FLOOR=4 (Qwen wo 655->523); R1A_PREFETCH_FALLBACK_RATIO=0.5 (klein2048 144->140)","ts":"2026-12-03T01:55:51+00:00"}
