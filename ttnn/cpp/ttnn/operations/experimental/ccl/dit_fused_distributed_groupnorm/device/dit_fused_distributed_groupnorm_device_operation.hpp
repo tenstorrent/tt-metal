@@ -10,11 +10,12 @@
 namespace ttnn::experimental::prim {
 
 // Single-program fused distributed GroupNorm for spatially sharded activations:
-//   PRE per-group (sum, sumsq, count)  →  fabric AG of stats sticks on
-//   cluster_axis  →  merge  →  POST (x-μ)*rsqrt(σ²+eps)*γ+β.
+//   PRE per-group Welford (mean, var)  →  fabric AG of stats sticks on
+//   cluster_axis  →  Chan merge  →  with second_cluster_axis, the same AG and
+//   merge on that axis  →  POST (x-μ)*rsqrt(σ²+eps)*γ+β.
 //
-// ring_size==1: local PRE+POST only (no fabric). ring_size>1: 1 worker + 1
-// forwarder, max_rounds=1, stick_bytes = num_groups * 16.
+// ring_size==1: local PRE+POST only (no fabric). ring_size>1: one fabric
+// forwarder per exchanged axis, max_rounds=1.
 struct DitFusedDistributedGroupnormDeviceOperation {
     using operation_attributes_t = DitFusedDistributedGroupnormParams;
     using tensor_args_t = DitFusedDistributedGroupnormInputs;
