@@ -304,8 +304,12 @@ SQ_X, SQ_OUT = 0, 16
 def row_sumsq(x: ttnn.Tensor) -> ttnn.Tensor:
     """sum over the last dim of x^2 in fp32 (one generic_op, kernels mhc_kernels/*sumsq*.cpp): x [..., R, W] bf16
     (TILE, interleaved, W a multiple of 32) -> [..., R, 1] fp32 in x's memory config. Exact fp32 SFPU arithmetic
-    (squares exact, sequential sums per column, then the 32 columns pairwise), unlike ttnn.sum's FPU reduce."""
-    assert x.dtype == ttnn.bfloat16 and x.layout == ttnn.TILE_LAYOUT and not x.memory_config().is_sharded()
+    (squares exact, sequential sums per column, then the 32 columns pairwise), unlike ttnn.sum's FPU reduce.
+    x may also be fp32 (the refiner's residual, a45): unpacked to dest exactly, the squares rounded to fp32 as
+    torch's x * x."""
+    f32 = x.dtype == ttnn.float32
+    assert x.dtype in (ttnn.bfloat16, ttnn.float32) and x.layout == ttnn.TILE_LAYOUT
+    assert not x.memory_config().is_sharded()
     w = x.padded_shape[-1]
     assert w % TILE == 0 and w == x.shape[-1], (x.shape, x.padded_shape)
     rows = 1
@@ -322,7 +326,7 @@ def row_sumsq(x: ttnn.Tensor) -> ttnn.Tensor:
                                          x.memory_config())  # fmt: skip
     io = [x, out]
     key = ("sumsq", id(device), rt, wt) + tuple(t.memory_config().buffer_type for t in io) + (
-        (("block", block),) if block > 8 else ())
+        (("block", block),) if block > 8 else ()) + ((("f32",),) if f32 else ())
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
@@ -337,10 +341,14 @@ def row_sumsq(x: ttnn.Tensor) -> ttnn.Tensor:
                 format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=page)],
             )
 
-        cbs = [cb(SQ_X, 2 * block, ttnn.bfloat16, BF16_TILE), cb(SQ_OUT, 2, ttnn.float32, F32_TILE)]
+        cbs = [cb(SQ_X, 2 * block, x.dtype, F32_TILE if f32 else BF16_TILE), cb(SQ_OUT, 2, ttnn.float32, F32_TILE)]
         reader_ct = [SQ_X, wt, block] + ttnn.TensorAccessorArgs(x).get_compile_time_args()
         writer_ct = [SQ_OUT, 1, 1] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
         compute_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+        if f32:
+            modes = [ttnn.UnpackToDestMode.Default] * 64
+            modes[SQ_X] = ttnn.UnpackToDestMode.UnpackToDestFp32
+            compute_cfg.unpack_to_dest_mode = modes
         kernels = [
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_sumsq.cpp"), core_ranges=cores,
                                   compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),

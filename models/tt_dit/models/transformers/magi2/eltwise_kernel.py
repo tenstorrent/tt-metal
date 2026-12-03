@@ -64,7 +64,8 @@ def norm_apply(x: ttnn.Tensor, rs: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttn
     parts = Q > 0 (a36 "pmss", with ss): `rs` is the pre mix's [1, 1, R, Q * 32] fp32 partial square sums (32 lanes
     per quarter row-tile, mhc_mix(ss_parts=Q)); summed in order and folded here (a different fp32 order than
     row_sumsq: not bit-identical)."""
-    _interleaved("x", x, ttnn.bfloat16)
+    xf32 = x.dtype == ttnn.float32  # a45: the refiner's fp32 residual (unpacked to dest exactly)
+    _interleaved("x", x, ttnn.float32 if xf32 else ttnn.bfloat16)
     _interleaved("rs", rs, ttnn.float32)
     _interleaved("wb", wb, ttnn.float32)
     assert dtype in (ttnn.bfloat16, ttnn.float32)
@@ -97,6 +98,8 @@ def norm_apply(x: ttnn.Tensor, rs: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttn
         from .mhc_mix import f32_bits
 
         key = key + (("ss", f32_bits(ss[0]), f32_bits(ss[1]), parts),)
+    if xf32:
+        key = key + (("xf32",),)
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
@@ -106,7 +109,7 @@ def norm_apply(x: ttnn.Tensor, rs: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttn
         wd = _work_defines(total, grid)
         out_page = BF16_TILE if dtype == ttnn.bfloat16 else F32_TILE
         cbs = [
-            _cb(cores, NA_X, 2 * batch, ttnn.bfloat16, BF16_TILE),
+            _cb(cores, NA_X, 2 * batch, x.dtype, F32_TILE if xf32 else BF16_TILE),
             _cb(cores, NA_RB, 2 * max(1, parts), ttnn.float32, F32_TILE),
             _cb(cores, NA_W, 2 * batch, ttnn.float32, F32_TILE),
             _cb(cores, NA_RAW, 8, ttnn.float32, F32_TILE),
@@ -131,7 +134,7 @@ def norm_apply(x: ttnn.Tensor, rs: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttn
             wdw = wd + [("WR_BATCH", str(batch))]
         compute_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
         modes = [ttnn.UnpackToDestMode.Default] * 64
-        for index in (NA_RB, NA_W, NA_RS):
+        for index in (NA_RB, NA_W, NA_RS) + ((NA_X,) if xf32 else ()):
             modes[index] = ttnn.UnpackToDestMode.UnpackToDestFp32
         compute_cfg.unpack_to_dest_mode = modes
         kernels = [

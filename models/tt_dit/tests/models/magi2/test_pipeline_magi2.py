@@ -1268,6 +1268,73 @@ def test_refiner_pass_time(mesh_device):
     assert finite
 
 
+def _refiner_switch(cfg: str) -> None:
+    """a45 refiner A/B configurations: '+'-joined tokens. base (all off), rf (MAGI2_RF fast layer), hpc<N> (q heads
+    per sparse_ring_sdpa call), mmrs (fused matmul + reduce-scatter)."""
+    from models.tt_dit.models.transformers.magi2 import layers_magi2 as lm
+    from models.tt_dit.models.transformers.magi2 import transformer_magi2_refiner as rm
+
+    toks = set(cfg.split("+"))
+    rm.RF["on"] = "rf" in toks
+    rm.RF["hpc"] = next((int(t[3:]) for t in toks if t.startswith("hpc")), 4)
+    rm.RF["mm"] = "mm" in toks
+    lm.MMRS["on"] = "mmrs" in toks
+
+
+@MESH
+@pytest.mark.timeout(1200)
+def test_refiner_ab(mesh_device):
+    """Same-job A/B of refiner configurations (MAGI2_RF_AB, comma-separated, see _refiner_switch; the first is the
+    reference) at MAGI2_SECONDS (default 10 s): per configuration one warm-up CFG pass, then MAGI2_AB_PASSES timed CFG
+    passes (cond + uncond), and the velocity's PCC / max diff vs the first configuration."""
+    configs = os.environ.get("MAGI2_RF_AB", "base,rf").split(",")
+    n_pass = int(os.environ.get("MAGI2_AB_PASSES", "2"))
+    seconds = float(os.environ.get("MAGI2_SECONDS", FULL_SECONDS))
+    pipe = Magi2Pipeline(mesh_device, _ckpt())
+    pipe.load_refiner(_refiner_cache())
+    model = pipe.refiner
+    (t_len, _, _), _ = pipe.latent_shape(seconds, WIDTH, HEIGHT)
+    thw = pipe.refiner_latent_shape(t_len)
+    gen = torch.Generator().manual_seed(SEED)
+    texts = [torch.randn(n, 5120, generator=gen) * 0.5 for n in TEXT_TOKENS]
+    tv = torch.randn(thw[0] * thw[1] * thw[2], pipe.config.z_dim, generator=gen)
+    seqs = [model.sequence(thw, n) for n in TEXT_TOKENS]
+    rows = [model.prepare_text(s, x) for s, x in zip(seqs, texts)]
+    logger.info(f"refiner A/B {configs} at {seconds} s: latent {thw}, tokens {[s.n for s in seqs]}, "
+                f"rows per device {seqs[0].rows.rows_per_shard}")  # fmt: skip
+
+    def cfg_pass():
+        t0 = time.time()
+        outs = [model(s, r, tv) for s, r in zip(seqs, rows)]
+        ttnn.synchronize_device(mesh_device)
+        return time.time() - t0, outs
+
+    results, ref_out = {}, None
+    for cfg in configs:
+        _refiner_switch(cfg)
+        first, outs = cfg_pass()
+        times = [cfg_pass()[0] for _ in range(n_pass)]
+        res = {"first_s": round(first, 3), "cfg_pass_s": [round(t, 3) for t in times],
+               "finite": all(bool(torch.isfinite(o).all()) for o in outs)}  # fmt: skip
+        if ref_out is None:
+            ref_out = outs
+        else:
+            for i, (a, b) in enumerate(zip(outs, ref_out)):
+                a, b = a.double().flatten(), b.double().flatten()
+                ac, bc = a - a.mean(), b - b.mean()
+                res[f"pcc{i}"] = round(float((ac @ bc) / (ac.norm() * bc.norm() + 1e-300)), 6)
+                res[f"maxdiff{i}"] = round(float((a - b).abs().max()), 4)
+        results[cfg] = res
+        logger.info(f"REFINER AB {cfg}: {json.dumps(res)}")
+    _refiner_switch("base")
+    out_dir = os.environ.get("MAGI2_OUTPUT", "magi2_output")
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, "refiner_ab.json"), "w") as f:
+        json.dump({"seconds": seconds, "latent_thw": list(thw), "results": results}, f, indent=1)
+    logger.info(f"REFINER AB SUMMARY {json.dumps(results)}")
+    assert all(r["finite"] for r in results.values())
+
+
 @MESH
 @pytest.mark.timeout(1200)
 def test_refiner_layer_profile(mesh_device):

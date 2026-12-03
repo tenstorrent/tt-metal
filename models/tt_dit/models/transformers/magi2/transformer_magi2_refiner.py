@@ -39,6 +39,7 @@ from .layers_magi2 import (
     sdpa_setup,
     split_heads,
     swiglu7,
+    swiglu7_halves,
     to_bf16,
     to_f32,
 )
@@ -53,6 +54,32 @@ NUM_LAYERS = 30
 BLOCK_SIZES, RADIUS = (8, 4, 4), (2, 2, 2)
 HEADS_PER_CALL = 4  # q heads per sparse_ring_sdpa call (RefinerAttention default); the routing is uploaded for that many
 WORKER_GRID = (8, 8)  # stage 1c: heads x blocks per shard must split evenly over the SDPA worker cores
+
+# a45 (stage 4): the refiner layer with fewer, fused ops, same math (lossless). MAGI2_RF=1 turns it on (default off
+# until measured); toggled by tests (same-job A/B). Parts:
+#  - pre-norms on the fp32 residual as row_sumsq + norm_apply generic_ops (exact fp32 SFPU sums; the ttnn rms chain
+#    of ~8 ops over [R, 4096] fp32 otherwise)
+#  - q / k / v head split by nlp_create_qkv_heads (GQA), q / k norm + RoPE as the preview's a36 qk_norm_rope (k
+#    repeated to the q heads first: per-row ops, the same values), head merge by nlp_concat_heads
+#  - the output gate as a36 gate_mul, swiglu7 as a36 swiglu7 (the preview's kernels, fp32 SFPU, bf16 out)
+#  - row-parallel linears through MeshLayout.linear_all_reduce (MMRS when MAGI2_MMRS=1)
+#  - "hpc": q heads per sparse_ring_sdpa call (MAGI2_RF_HPC, default 4 = two calls as before; 8 = one call)
+#  - "mm": the refiner's linears as tt_dit's minimal_matmul (layers_magi2._minimal_matmul; MAGI2_RF_MM=1)
+RF = {"on": os.environ.get("MAGI2_RF", "0") == "1", "hpc": int(os.environ.get("MAGI2_RF_HPC", "4")),
+      "mm": os.environ.get("MAGI2_RF_MM", "0") == "1"}  # fmt: skip
+
+
+def norm_bf16(norm: MultiModalityRMSNorm, x: ttnn.Tensor, masks) -> ttnn.Tensor:
+    """bf16(norm(x, masks)) for x [1, 1, R, C] fp32 or bf16 (a45): row_sumsq + norm_apply with the in-kernel
+    (ss / C + eps) and rsqrt (MultiModalityRMSNorm.exact's arithmetic, on fp32 inputs too)."""
+    from .eltwise_kernel import norm_apply
+    from .router_kernel import row_sumsq
+
+    mk = list(masks)[: norm.num_modality] if norm.num_modality > 1 else None
+    ss = row_sumsq(x)
+    out = norm_apply(x, ss, norm._weight_bcast(), mk, dtype=ttnn.bfloat16, ss=(1.0 / x.shape[-1], norm.eps))
+    ttnn.deallocate(ss)
+    return out
 
 
 class RefinerAttention(Module):
@@ -70,6 +97,8 @@ class RefinerAttention(Module):
                                      segments=[Q_HEADS * HEAD_DIM, KV_HEADS * HEAD_DIM, KV_HEADS * HEAD_DIM])  # fmt: skip
         self.linear_g = MagiLinear(HIDDEN, Q_HEADS, layout=layout, mode="col", num_modality=num_modality)
         self.linear_proj = MagiLinear(Q_HEADS * HEAD_DIM, HIDDEN, layout=layout, mode="row", num_modality=num_modality)
+        for lin in (self.linear_qkv, self.linear_g, self.linear_proj):
+            lin.mm_opts = RF
         self.q_norm = MultiModalityRMSNorm(HEAD_DIM, num_modality=num_modality, mesh_device=dev)
         self.k_norm = MultiModalityRMSNorm(HEAD_DIM, num_modality=num_modality, mesh_device=dev)
         expand = head_gate_expand(self.linear_g.local_out, HEAD_DIM, layout)
@@ -81,6 +110,8 @@ class RefinerAttention(Module):
 
     def forward(self, x, rope: PartialRope, masks, routing: dict, logical_n: int) -> ttnn.Tensor:
         """x [1, 1, R, 4096] (fp32 or bf16 residual) -> [1, 1, R, 4096] bf16."""
+        if RF["on"]:
+            return self.forward_fast(x, rope, masks, routing, logical_n)
         m = masks if self.num_modality > 1 else None
         x = to_bf16(self.pre_norm(x, m))
         g = self.linear_g(x, m)
@@ -108,6 +139,71 @@ class RefinerAttention(Module):
         out = to_bf16(ttnn.multiply(to_f32(merge_heads(out)), ttnn.sigmoid(gate)))
         return to_bf16(self.layout.all_reduce(self.linear_proj(out, m)))
 
+    def forward_fast(self, x, rope: PartialRope, masks, routing: dict, logical_n: int) -> ttnn.Tensor:
+        """`forward` with fewer ops (a45, RF): same dtypes and fp32 arithmetic."""
+        from . import a36_kernels as a36k
+
+        m = masks if self.num_modality > 1 else None
+        xn = norm_bf16(self.pre_norm, x, masks)
+        g = self.linear_g(xn, m)
+        qkv = self.linear_qkv(xn, m)
+        ttnn.deallocate(xn)
+        group = self.hq // self.hkv
+        q_h, k_h, v_h = ttnn.experimental.nlp_create_qkv_heads(qkv, num_heads=self.hq, num_kv_heads=self.hkv,
+                                                               transpose_k_heads=False)  # fmt: skip
+        ttnn.deallocate(qkv)
+        k_r = ttnn.repeat_interleave(k_h, group, dim=1) if group > 1 else k_h
+        v = ttnn.repeat_interleave(v_h, group, dim=1) if group > 1 else v_h
+        if group > 1:
+            ttnn.deallocate(k_h)
+            ttnn.deallocate(v_h)
+        q = k = None
+        if (a36k.A36.get("rf_qk", True) and m is None and self.q_norm.eps == self.k_norm.eps
+                and getattr(rope, "half", 0) % 16 == 0):  # fmt: skip
+            wq, wk = self.q_norm._weight_bcast(), self.k_norm._weight_bcast()
+            ref = lambda: (rope.apply(self.q_norm.exact(q_h, None), dtype=ttnn.bfloat16),  # noqa: E731
+                           rope.apply(self.k_norm.exact(k_r, None), dtype=ttnn.bfloat16))  # fmt: skip
+            got = a36k.checked("rf_qk", tuple(q_h.padded_shape), lambda: a36k.qk_norm_rope(
+                q_h, k_r, wq, wk, rope.cos, rope.sin_s, eps=self.q_norm.eps, half=rope.half), ref)  # fmt: skip
+            if got is not None:
+                q, k = got
+        if q is None:
+            q = rope.apply(self.q_norm.exact(q_h, m), dtype=ttnn.bfloat16)
+            k = rope.apply(self.k_norm.exact(k_r, m), dtype=ttnn.bfloat16)
+        ttnn.deallocate(q_h)
+        ttnn.deallocate(k_r)
+        r = q.shape[2]
+        hc = max(1, min(RF["hpc"], self.hq))
+        if "_by_heads" in routing:
+            by = routing["_by_heads"]
+            if hc not in by:
+                by[hc] = routing["_upload"](hc)
+            routing = by[hc]
+        outs = []
+        for a in range(0, self.hq, hc):
+            sl = (lambda t: ttnn.slice(t, [0, a, 0, 0], [1, a + hc, r, HEAD_DIM])) if hc < self.hq else (lambda t: t)
+            outs.append(refiner_window_attention(
+                sl(q), sl(k), sl(v), routing, ccl_manager=self.layout.ccl_manager, sp_axis=self.layout.sp_axis,
+                logical_n=logical_n, program_config=self.program_config, compute_kernel_config=self.sdpa_compute,
+                ccl_core_grid_offset=self.ccl_offset,
+            ))  # fmt: skip
+        for t in (q, k, v):
+            ttnn.deallocate(t)
+        att = outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=1)
+        out = ttnn.experimental.nlp_concat_heads(att)
+        ttnn.deallocate(att)
+        gate = ttnn.matmul(g, self.gate_expand, dtype=ttnn.float32, compute_kernel_config=self.compute)
+        ttnn.deallocate(g)
+        sigmoid = ttnn.UnaryWithParam(ttnn.UnaryOpType.SIGMOID)
+        ref = lambda: ttnn.multiply(to_f32(out), gate, input_tensor_b_activations=[sigmoid], dtype=ttnn.bfloat16)  # noqa: E731
+        got = None
+        if a36k.A36.get("rf_gate", True) and a36k._ok(out, ttnn.bfloat16) and a36k._ok(gate, ttnn.float32):
+            got = a36k.checked("rf_gate", tuple(out.padded_shape), lambda: a36k.gate_mul(out, gate), ref)
+        gated = got if got is not None else ref()
+        ttnn.deallocate(out)
+        ttnn.deallocate(gate)
+        return to_bf16(self.layout.linear_all_reduce(self.linear_proj, gated, m))
+
 
 class RefinerMLP(Module):
     """swiglu7 MLP, intermediate 10920 (2730 per device, zero-padded to 2752)."""
@@ -119,10 +215,18 @@ class RefinerMLP(Module):
         self.up_gate_proj = MagiLinear(HIDDEN, 2 * INTERMEDIATE, layout=layout, mode="col", num_modality=num_modality,
                                        segments=[INTERMEDIATE] * 2, out_perm=deinterleave_perm(2 * INTERMEDIATE))  # fmt: skip
         self.down_proj = MagiLinear(INTERMEDIATE, HIDDEN, layout=layout, mode="row", num_modality=num_modality)
+        self.up_gate_proj.mm_opts = self.down_proj.mm_opts = RF
 
     def forward(self, x, masks) -> ttnn.Tensor:
         """-> [1, 1, R, 4096] fp32 holding bf16 values (the reference's down_proj(..).to(float32))."""
         m = masks if self.num_modality > 1 else None
+        if RF["on"]:
+            xn = norm_bf16(self.pre_norm, x, masks)
+            h = self.up_gate_proj(xn, m)
+            ttnn.deallocate(xn)
+            s = swiglu7_halves(h)
+            ttnn.deallocate(h)
+            return to_f32(to_bf16(self.layout.linear_all_reduce(self.down_proj, s, m)))
         x = to_bf16(self.pre_norm(x, m))
         h = self.up_gate_proj(x, m)
         half = h.shape[-1] // 2
@@ -191,6 +295,9 @@ class RefinerSequence:
         row_modality[self.real] = modality[self.row_token]
         self.masks = modality_masks(row_modality, layout, extras=False)  # the preview's fused paths not validated here
         self.routing = self.rows.upload(layout.mesh_device, HEADS_PER_CALL, layout.sp_axis)
+        # a45: routings for other head counts per call, uploaded on first use (refiner_routing)
+        self.routing["_by_heads"] = {HEADS_PER_CALL: dict(self.routing)}
+        self.routing["_upload"] = lambda h: self.rows.upload(layout.mesh_device, h, layout.sp_axis)
         from ..minimax_h3.attention_minimax_h3 import vsa_k_chunk_size
 
         self.k_chunk = vsa_k_chunk_size(self.rows.rows_per_shard)
