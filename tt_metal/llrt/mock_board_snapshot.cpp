@@ -51,6 +51,8 @@ YAML::Node chip(uint32_t chip_id) { return at(at(snapshot(), "chips"), chip_id);
 
 }  // namespace
 
+bool captured() { return snapshot().IsMap(); }
+
 std::optional<std::string> board_name() {
     const YAML::Node node = at(at(snapshot(), "host"), "board_name");
     return present(node) ? std::optional<std::string>(node.as<std::string>()) : std::nullopt;

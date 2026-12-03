@@ -7,6 +7,7 @@
 #include <tt_stl/assert.hpp>
 
 #include "llrt/core_descriptor.hpp"
+#include "llrt/mock_board_snapshot.hpp"
 #include "impl/metal2_host_api/helpers.hpp"
 #include "impl/metal2_host_api/program_spec/validation/placement/placement.hpp"
 #include "impl/metal2_host_api/program_spec/validation/resource/resource.hpp"
@@ -28,14 +29,25 @@ auto get_arch(const Hal& hal) { return hal.get_arch(); }
 CoreCoord get_compute_grid_size(MetalContext& metal_ctx) {
     MetalEnvImpl& env_impl = MetalEnvAccessor(metal_ctx.get_env()).impl();
 
+    // Handle the mock device case (for cheap unit testing)
+    const bool is_mock = metal_ctx.get_cluster().get_target_device_type() == tt::TargetDevice::Mock;
+
+    // A default DispatchCoreConfig and 1 CQ is sufficient to look up the compute grid size
+    // from the YAML descriptor, and both are available in mock mode.
+    DispatchCoreConfig dispatch_core_config{};
+    uint8_t num_hw_cqs = 1;
     constexpr ChipId chip_id = 0;
 
-    // The dispatch config and number of CQs the devices were opened with, also on a mock: a mock opens with the same
-    // config as the board (ETH dispatch on N300, so an 8x8 grid), and the ops place work on the grid that config gives.
-    // A default config would give 8x7 on N300 and reject those programs.
-    auto& dispatch_mgr = metal_ctx.get_dispatch_core_manager();
-    const DispatchCoreConfig dispatch_core_config = dispatch_mgr.get_dispatch_core_config();
-    const uint8_t num_hw_cqs = dispatch_mgr.get_num_hw_cqs();
+    // But, best get the real dispatch_core_config and num_hw_cqs
+    // (Makes no difference now, but hardbaking that assumption could be brittle)
+    // A mock with a board snapshot (a cache warm for that board) opens with the board's dispatch config, which can
+    // give a different grid than the default (ETH dispatch on N300: 8x8, the default 8x7), so it validates like the
+    // board. A mock without one keeps the default.
+    if (!is_mock || tt::llrt::mock_board_snapshot::captured()) {
+        auto& dispatch_mgr = metal_ctx.get_dispatch_core_manager();
+        dispatch_core_config = dispatch_mgr.get_dispatch_core_config();
+        num_hw_cqs = dispatch_mgr.get_num_hw_cqs();
+    }
 
     // The compute_grid already accounts for the dispatch row/col
     // No need for dispatch-specific checks (and dispatch-specific error messages confuse users)
