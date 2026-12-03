@@ -87,6 +87,7 @@ void bind_minimal_matmul(nb::module_& mod) {
             - subblock_h: Sub-block height (M dimension) used by compute kernel within a block.
             - subblock_w: Sub-block width (N dimension) used by compute kernel within a block.
             - compute_with_storage_grid_size: Core grid (x, y) to run the op on.
+            - transpose_core_grid: Grid orientation, None (transpose when M > N), True or False.
 
             Required invariants:
             - All block/subblock sizes must be > 0.
