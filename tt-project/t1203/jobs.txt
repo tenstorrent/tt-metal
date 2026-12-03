@@ -1,0 +1,4 @@
+broker rows at 01:43 PST 12-03 (start, id, owner, run s, wait s, status, exit)
+03 01:35:58 377    👤 smarton          177.7s 3339.2s completed      0  bash /home/smarton/fasth3/tt-metal/tt-project/t1203/run1203e.sh 51a4e8
+03 00:59:26 372    👤 smarton          265.8s 2329.7s completed      0  bash /home/smarton/fasth3/tt-metal/tt-project/t1203/run1203e.sh 51a4e8
+03 00:54:41 371    👤 smarton          282.0s 2464.6s completed      0  bash /home/smarton/fasth3/tt-metal/tt-project/t1203/run1203.sh 51a4e80

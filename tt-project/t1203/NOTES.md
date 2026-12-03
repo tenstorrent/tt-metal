@@ -10,7 +10,8 @@ chain1203 or eros1203b may still submit (update of 00:46 PST).
 
 Report folder: X = /home/smarton/fasth3/private/lightx2v-served/chain4
   RULE.txt (written before any clip; sha256 6ba952f6...), CHAIN.txt (how serving chains clips against how this chain
-  does), REPORT-0030.txt (state at 00:15 PST, the lost time, the job list), CONCLUSION.txt (to write).
+  does), REPORT-0030.txt (state at 00:15 PST, the lost time, the job list), CONCLUSION.txt (written 02:00 PST 12-03,
+  run 4438: the task's answer; see "Run 4438" at the end).
 
 ## Jobs (blx04 broker)
   371  LightX2V chain, 4 clips, label lxhc      queued 00:13:37 PST   driver: detached `chain1203` (run 4413), after1203.sh
@@ -84,3 +85,34 @@ No chain job was in line before 00:13:38 PST: 16 submits were refused by the TTP
 - Job times so far (PST): 371 queued 00:13:37, ran 00:54:41-00:59:23 (282 s); 372 queued 00:20:36, ran
   00:59:26-01:03:52 (266 s); 377 queued 00:40:20.
 - The wake after it: steps 1-3 of "Next" above; X/read/flip.txt and the er-snap tiles are then already there.
+
+## Run 4438 (01:42-02:10 PST 12-03): both chains read, CONCLUSION.txt written, task done (no_push)
+- Job 377 (h3-10eros chain) ran 01:35:58-01:38:56 PST (178 s), exit 0. 3 jobs, 12.1 box-minutes in all. No device job
+  in this run; step 4 of "Next" (a chain on tt-metal main) was not run: the urgent order asked only for this pair.
+- Verdict by RULE.txt: no difference at the joins. No flash in either arm. Where the arms differ at a join h3-10eros
+  is the worse one: first frame 3.0-3.9 grey levels under the previous last frame as rendered (LightX2V 1.2-1.6); with
+  serving's pin it sinks 2.0-4.8 levels over the next 8 frames (LightX2V 0.5-1.1); static flicker about 1.5x
+  LightX2V's on lossless full-resolution frames. LightX2V's own: sharpness 1.44, 1.60, 1.68, 1.96x the first picture
+  at frame 120 over the four clips; near-repeated frames early in clips 1 and 3; the early face turn in clips 2 and 4
+  (h3-10eros makes the same turn at frame 8>9, softer).
+- Misses of the measure, said in CONCLUSION.txt, RULE.txt not touched: `compare` prints 'A worse' on the pin reading
+  (0.0 against 0.0) and on pin-x264 (ratio 0.7-0.8 against 0.5 although both are under 1 and the absolute join change
+  is equal); the x264 "24 after / 24 before" ratio of LightX2V's leaves (4.4, 2.7, 2.0) is mostly the encoder's low
+  floor: lossless it is 1.29, 1.39, 1.07.
+- New scripts (all through fasth3-cpu with python_env/bin/python; system python3 has no numpy):
+  look1203.sh (difference tiles at the joins, both arms: X/stills/cmp-<raw|pin>-join<k>-difftile.png),
+  look1203b.sh (window sheets cut from the x264 difference videos; carry the encoder's 4-frame pattern),
+  look1203c.py OUT [--pin] (lossless window sheets and X/read/windows-lossless.txt),
+  cad1203.py (flicker by frame mod 8 from the 336x192 readings: X/read/cadence.txt),
+  cad1203b.py (the same at full resolution from the lossless frames: X/read/cadence-fullres.txt).
+  Also X/read/luma-at-joins.txt (mean luma around each join, raw, pin, pin-x264) and t1203/jobs.txt (broker rows).
+- Serving's pin, read only: sulphur ltx_server/h3.py:1083-1112 `pin_first_frame`, called at h3.py:1466 (stream) and
+  h3.py:1528-1533; every H3 job with a start picture, every mode; skipped only by a test job's `test_pin`.
+- t1203/blx04-submit.sh still has no TTP_NO_DEVICE check: at 01:50 PST `ttp task FastH3 show 1203` listed no blx04
+  resource and this run's env had TTP_NO_DEVICE=1, so by the 00:46 PST update the check stays out. No detached chain
+  of this task is left that could submit (chain1203, eros1203b, finish1203 and post1203 have all ended).
+- Sent: ttp note (finding and paths), note for task #1205 (4-frame pulses, no mod-8 phase, near-repeated frames),
+  one normal ttp notify, `ttp obligation receipt o463`.
+- Not checked: sound, a chain on tt-metal main, a chain through a front door, a start frame decoded from the x264
+  stream, serving's stream filter on these clips (a CPU task of the coordinator's has the paths), which part of
+  h3-10eros's darker start and flicker is its LoFi matmuls (no A/B allowed here).
