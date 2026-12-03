@@ -220,8 +220,7 @@ FORCE_INLINE void compute_ht(
     }
     copy(cb_h_prev, cb_h_acc);  // Store the last row of this tile for the next iteration
 
-    // Make sure to remove the last hidden state
-    cb_h_prev_obj.wait_front(1);
+    // Remove the last hidden state; copy() above already waited for it and unpacked it.
     cb_h_prev_obj.pop_front(1);
 }
 
@@ -290,8 +289,15 @@ void kernel_main() {
 
     // The last row's hidden state stays in h_acc's memory; hand it to the writer through the aliased h_final.
     DataflowBuffer cb_h_final_obj(cb_h_final);
+    // On Quasar a pop must follow an unpack and a push must follow a pack (TEN-4746); the dummies touch no L1.
     cb_h_acc_obj.wait_front(num_chunks_per_row);
+#ifdef ARCH_QUASAR
+    dummy_unpack(cb_h_acc);
+#endif
     cb_h_acc_obj.pop_front(num_chunks_per_row);
     cb_h_final_obj.reserve_back(num_chunks_per_row);
+#ifdef ARCH_QUASAR
+    dummy_pack(cb_h_final);
+#endif
     cb_h_final_obj.push_back(num_chunks_per_row);
 }
