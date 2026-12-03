@@ -394,6 +394,7 @@ class TransformerBlock(Module):
                 dim=2,
                 mesh_axis=tp_axis,
                 use_hyperparams=True,
+                hyperparam_rows=self.row_capacity,
                 use_persistent_buffer=self.row_capacity is None,
             )
             spatial_ff = ttnn.squeeze(
