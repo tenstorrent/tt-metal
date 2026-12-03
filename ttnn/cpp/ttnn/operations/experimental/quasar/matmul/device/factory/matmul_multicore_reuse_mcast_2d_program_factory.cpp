@@ -10,12 +10,12 @@
 #include <utility>
 
 #include "hostdevcommon/common_values.hpp"
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/math.hpp>
-#include "tt-metalium/buffer_types.hpp"
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include "tt-metalium/memory/buffer/buffer_types.hpp"
 
 #include "ttnn/operations/eltwise/unary/common/unary_op_types.hpp"
 #include "ttnn/operations/compute_throttle_utils.hpp"
@@ -3288,13 +3288,23 @@ m2::KernelSpec make_compute_kernel(
         cta.insert({"row_broadcast_bias", row_broadcast_bias ? 1u : 0u});
     }
 
+    // The matmul compute reads every input it consumes (in0, in1, bias, transposed in0) through SrcA/SrcB.
+    // With 32-bit Dest, Metal 2.0 needs an explicit unpack mode for each Float32 one, so state UnpackToSrc
+    // (the TT-1.x default) for all of them. emplace keeps the existing intermed0 entry.
+    auto hw_config = compute_hw_config;
+    for (const auto& binding : dfb_bindings) {
+        if (binding.endpoint_type == m2::DFBEndpointType::CONSUMER) {
+            hw_config.unpack_modes.emplace(binding.dfb_spec_name, m2::UnpackMode::UnpackToSrc);
+        }
+    }
+
     return m2::KernelSpec{
         .unique_id = RO_COMPUTE_KERNEL,
         .source = std::filesystem::path(COMPUTE_KERNEL_PATH),
         .compiler_options = {.defines = to_m2_defines(mm_kernel_defines)},
         .dfb_bindings = std::move(dfb_bindings),
         .compile_time_args = std::move(cta),
-        .hw_config = compute_hw_config,
+        .hw_config = std::move(hw_config),
     };
 }
 
@@ -3831,6 +3841,18 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_in1_artifacts(
         .math_approx_mode = math_approx_mode,
         .fp32_dest_acc_en = fp32_dest_acc_en,
         .dst_full_sync_en = false});
+    // With a 32-bit DST every consumed 32-bit DFB needs an explicit unpack mode, and cb_intermed0 holds 32-bit
+    // partials under fp32 accumulation. UnpackToDest reloads them between K blocks without the TF32 rounding of
+    // SrcA; the kernel wraps the copy in tile_regs_borrow/return. A fused bias add reads the partials as an FPU
+    // SrcA operand, which UnpackToDest cannot feed, so with a bias they stay UnpackToSrc (TF32 reload) until the
+    // bias path reads an alias DFB like the WH/BH factories (#50250, #67010).
+    const bool interm0_is_32bit = interm0_data_format == tt::DataFormat::Float32 ||
+                                  interm0_data_format == tt::DataFormat::Int32 ||
+                                  interm0_data_format == tt::DataFormat::UInt32;
+    if (fp32_dest_acc_en && interm0_is_32bit) {
+        compute_hw_config.unpack_modes.emplace(
+            RO_INTERM0_DFB, bias_tensor.has_value() ? m2::UnpackMode::UnpackToSrc : m2::UnpackMode::UnpackToDest);
+    }
 
     // in1 reader uses the optimized reader noc; in0 the dram-write noc. (The legacy split-half
     // _other receivers ran on the opposite NOC for perf; the Metal 2.0 host API selects the NOC via

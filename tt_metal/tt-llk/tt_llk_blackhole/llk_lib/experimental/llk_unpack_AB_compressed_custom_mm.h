@@ -37,33 +37,33 @@ inline void _llk_unpack_AB_compressed_custom_mm_mop_config_()
         []
         {
             // Bfp8
-            TTI_UNPACR_NOP(SrcA, 0, 0, 0, 0, 1, 0, 0, p_unpacr_nop::CLR_SRC);
+            TTI_UNPACR_NOP(p_srcs::SrcA, 0, 0, 0, 0, 1, 0, 0, p_unpacr_nop::CLR_SRC);
             TTI_WRCFG(p_gpr_unpack::PERF_UNPACK_NUM_TILES_3, p_cfg::WRCFG_32b, THCON_SEC0_REG0_TileDescriptor_ADDR32);
             TTI_NOP;
-            TTI_UNPACR_COMMON(SrcA, 0b00000000, set_dvalid);
+            TTI_UNPACR_COMMON(p_srcs::SrcA, 0b00000000, set_dvalid);
             TTI_CFGSHIFTMASK(1, 3, 32 - 1, 0, 0, THCON_SEC0_REG3_Base_address_ADDR32);
             TTI_NOP;
-            TTI_UNPACR_COMMON(SrcB, 0b00010001, 0);
-            TTI_UNPACR_COMMON(SrcB, 0b00110100, set_dvalid);
+            TTI_UNPACR_COMMON(p_srcs::SrcB, 0b00010001, 0);
+            TTI_UNPACR_COMMON(p_srcs::SrcB, 0b00110100, set_dvalid);
             // Bfp4
-            TTI_UNPACR_NOP(SrcA, 0, 0, 0, 0, 1, 0, 0, p_unpacr_nop::CLR_SRC);
+            TTI_UNPACR_NOP(p_srcs::SrcA, 0, 0, 0, 0, 1, 0, 0, p_unpacr_nop::CLR_SRC);
             TTI_WRCFG(p_gpr_unpack::PERF_UNPACK_NUM_TILES_2, p_cfg::WRCFG_32b, THCON_SEC0_REG0_TileDescriptor_ADDR32);
             TTI_NOP;
-            TTI_UNPACR_COMMON(SrcA, 0b00000000, set_dvalid);
+            TTI_UNPACR_COMMON(p_srcs::SrcA, 0b00000000, set_dvalid);
             TTI_CFGSHIFTMASK(1, 3, 32 - 1, 0, 1, THCON_SEC0_REG3_Base_address_ADDR32);
             TTI_NOP;
-            TTI_UNPACR_COMMON(SrcB, 0b00010001, 0);
-            TTI_UNPACR_COMMON(SrcB, 0b00110100, set_dvalid);
+            TTI_UNPACR_COMMON(p_srcs::SrcB, 0b00010001, 0);
+            TTI_UNPACR_COMMON(p_srcs::SrcB, 0b00110100, set_dvalid);
             // Bfp2
-            TTI_UNPACR_NOP(SrcA, 0, 0, 0, 0, 1, 0, 0, p_unpacr_nop::CLR_SRC);
+            TTI_UNPACR_NOP(p_srcs::SrcA, 0, 0, 0, 0, 1, 0, 0, p_unpacr_nop::CLR_SRC);
             TTI_WRCFG(p_gpr_unpack::PERF_UNPACK_NUM_TILES_1, p_cfg::WRCFG_32b, THCON_SEC0_REG0_TileDescriptor_ADDR32);
             TTI_NOP;
-            TTI_UNPACR_COMMON(SrcA, 0b00000000, set_dvalid);
+            TTI_UNPACR_COMMON(p_srcs::SrcA, 0b00000000, set_dvalid);
             TTI_CFGSHIFTMASK(1, 3, 32 - 1, 0, 2, THCON_SEC0_REG3_Base_address_ADDR32);
             TTI_NOP;
-            TTI_UNPACR_COMMON(SrcB, 0b00010001, 0);
-            TTI_UNPACR_COMMON(SrcB, 0b00110100, set_dvalid);
-            TTI_UNPACR_NOP(SrcA, 0, 0, 0, 0, 1, 0, 0, p_unpacr_nop::CLR_SRC);
+            TTI_UNPACR_COMMON(p_srcs::SrcB, 0b00010001, 0);
+            TTI_UNPACR_COMMON(p_srcs::SrcB, 0b00110100, set_dvalid);
+            TTI_UNPACR_NOP(p_srcs::SrcA, 0, 0, 0, 0, 1, 0, 0, p_unpacr_nop::CLR_SRC);
         });
 }
 
@@ -102,8 +102,8 @@ inline void _llk_unpack_AB_compressed_custom_mm_init_(const std::uint32_t unpB_f
         // Zero both SrcB banks: only unpB_face_r_dim rows per face are unpacked, so the FPU multiplies zeros in the
         // rest (power only). One bank at a time: the first clear hands its bank to math, whose init gives it back,
         // and the second clear waits for that and zeroes the other bank.
-        TTI_UNPACR_NOP(SrcB, 0, 0, p_unpacr_nop::SET_DVALID, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, 0, p_unpacr_nop::CLR_SRC);
-        TTI_UNPACR_NOP(SrcB, 0, 0, 0, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, 0, p_unpacr_nop::CLR_SRC);
+        TTI_UNPACR_NOP(p_srcs::SrcB, 0, 0, p_unpacr_nop::SET_DVALID, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, 0, p_unpacr_nop::CLR_SRC);
+        TTI_UNPACR_NOP(p_srcs::SrcB, 0, 0, 0, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, 0, p_unpacr_nop::CLR_SRC);
     }
 
     TTI_SETADCZW(0b011, 0, 0, 0, 0, 0b1111);
@@ -153,15 +153,15 @@ constexpr std::uint32_t get_replay_insn_for_combo(const std::uint8_t combo)
     {
         if (use_b)
         {
-            return lltt::replay_insn(22, need_stall ? 3 : 2);
+            return TT_OP_REPLAY(22, need_stall ? 3 : 2, 0, 0);
         }
         else
         {
-            return need_stall ? lltt::replay_insn(24, 1) : TT_OP_NOP;
+            return need_stall ? TT_OP_REPLAY(24, 1, 0, 0) : TT_OP_NOP;
         }
     }
 
-    return lltt::replay_insn(start_idx + start_offset, replay_len);
+    return TT_OP_REPLAY(start_idx + start_offset, replay_len, 0, 0);
 }
 
 /**
@@ -290,7 +290,7 @@ inline void _llk_unpack_AB_compressed_custom_mm_(
     // The to/from bfp2 stall is encoded per tile only within a call; the first tile's prev format is a
     // metadata sentinel, not the last format of the previous call, so always end on the stall. It only has
     // to precede the next call's unpacks, so it goes after the SEMGET to keep it out of the context handshake.
-    TTI_UNPACR_NOP(SrcA, 0, 0, 0, 0, 1 /* Stall_Clr_Cntrl */, 0, 0, p_unpacr_nop::CLR_SRC);
+    TTI_UNPACR_NOP(p_srcs::SrcA, 0, 0, 0, 0, 1 /* Stall_Clr_Cntrl */, 0, 0, p_unpacr_nop::CLR_SRC);
 
     wait_for_next_context(1);
     reset_config_context();

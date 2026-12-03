@@ -31,6 +31,7 @@ properties that import lazily.
 from __future__ import annotations
 
 import importlib
+import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
@@ -92,6 +93,8 @@ class PrefillRunParams:
     mtp_decode_levels: int = 0
     # Chunks per forward, PREFILL_FORWARD_TOKENS_BUDGET // chunk_size.
     forward_chunks: int = 1
+    # Most media refs per forward in the first rank's H2D metadata, PREFILL_MEDIA_MAX_REFS; 0 = no media.
+    media_max_refs: int = 0
 
     @property
     def sp_factor(self) -> int:
@@ -152,6 +155,8 @@ class PrefillModelAdapter(ABC):
     # Stored drafter K layout used when comparing against half-split HF goldens.
     dflash_rope_convention: str = "interleaved"
     supports_mtp: bool = False
+    # The runtime's prefill_forward / prefill_chunk take media_refs on the first rank (PREFILL_MEDIA_MAX_REFS > 0).
+    supports_media: bool = False
     supports_tp_shard_kv: bool = False
     # Builds any missing TTNN weight-cache pieces from the HF checkpoint (PREFILL_HF_MODEL) at start-up.
     builds_missing_weight_cache: bool = False
@@ -160,7 +165,7 @@ class PrefillModelAdapter(ABC):
     supports_packed_forward: bool = False
     # With supports_packed_forward, whether prefill_forward also serves PREFILL_USE_TRACE=1 (it stages each chunk's
     # inputs before a trace replay) and PREFILL_LAYER_ACK_D2H=1 (it sends one 12-byte (slot, start, end) record per
-    # chunk per KV-writing layer, each chunk's records contiguous). Otherwise the runner refuses those at F > 1.
+    # chunk per KV-writing layer; chunks may interleave layer by layer). Otherwise the runner refuses those at F > 1.
     supports_packed_forward_trace: bool = False
     supports_packed_forward_d2h_acks: bool = False
     # With supports_packed_forward and passes_indexer_indices, whether prefill_forward takes a pipeline boundary's
@@ -242,6 +247,12 @@ class PrefillModelAdapter(ABC):
     def load_hf_config(self) -> "PretrainedConfig":
         """Load (and normalize) the HF config from PREFILL_HF_MODEL (falling back
         to ``hf_model_default``). The runner sets ``max_seq_len`` on the result."""
+
+    @property
+    def hf_model_path(self) -> str:
+        """The checkpoint this model serves from: PREFILL_HF_MODEL, else ``hf_model_default``. An adapter that
+        resolves its checkpoint another way overrides this with that precedence."""
+        return os.environ.get("PREFILL_HF_MODEL") or self.hf_model_default
 
     @property
     def default_sparse_kv_cache_format(self) -> Optional[object]:
