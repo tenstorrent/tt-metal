@@ -396,7 +396,7 @@ def fake_select_carry(ft):
     (rows, "natural", owned=True)"""
     sel_t = ft.from_torch(torch.zeros(1, 128, dtype=torch.int32), device=_MD())
 
-    def carry(wc, n, store, src):
+    def carry(wc, n, store, src, scratch=None):
         sel = PW.ring_select_ids(wc.ring, n, CHIPS)
         ft.copy_host_to_device_tensor(ft.from_torch(sel.reshape(1, 128).to(torch.int32)), sel_t)
         tl = ft.to_layout(wc.ring.t, ft.TILE_LAYOUT)
@@ -664,8 +664,9 @@ def test_carries_go_through_the_stores_final_carry(env, monkeypatch):
     base = set(ft.live)
     calls = []
 
-    def final_carry(wc, n, store, src):
+    def final_carry(wc, n, store, src, scratch=None):
         calls.append((n, store is st, src))
+        assert scratch is be.snap_scratch
         if n % 64 == 0:
             return keep, "snapshot", False
         rows, _, owned = fsc(wc, n, store, "auto")
@@ -696,6 +697,39 @@ def test_carries_go_through_the_stores_final_carry(env, monkeypatch):
     for u in (0, 1):
         pp.abort(u)
     assert set(ft.live) == base, f"leaked {sorted(set(ft.live) - base)}"
+
+
+def test_snapshot_at_n_scratch_and_final_only_snapshots(env, monkeypatch):
+    """PONE_STORE_SNAP_AT=n: the backend allocates the scratch at construction (before rel7's captures) and hands it to every final carry;
+    PONE_WIRE_SNAP_FINAL=1: a zone chunk that is not the final one runs with P's _snapshot replaced by a no-op, every other chunk with P's own
+    """
+    monkeypatch.setenv("PONE_STORE_SNAP_AT", "n")
+    monkeypatch.setenv("PONE_WIRE_SNAP_FINAL", "1")
+    ft, m, p, st, tl, be = mk()
+    assert be.snap_scratch is not None and be.snap_scratch.is_allocated() and be.snap_final
+    monkeypatch.setattr(
+        type(p.model), "_snapshot", lambda self, *a, **k: "p", raising=False
+    )  # (P's own: a method of the model's class)
+    seen = []
+    orig = p.runtime.prefill_chunk
+
+    def chunk(*a, **k):
+        seen.append((k["actual_start"], k["last"], p.model.__dict__.get("_snapshot") is PW._no_snapshot))
+        return orig(*a, **k)
+
+    p.runtime.prefill_chunk = chunk
+    got = []
+    fc = be._final_carry
+    be._final_carry = lambda wc, n, store, src, scratch=None: (
+        got.append(scratch is be.snap_scratch),
+        fc(wc, n, store, src),
+    )[1]
+    pp = pp_of(be)
+    n = 2 * CH + 2000  # (zone [n - 3072, n) spans the chunks at 5120 and 10240)
+    serve(pp, 1, "z", toks(9, n))
+    assert [(lo, last) for lo, last, _ in seen] == [(lo, last) for lo, _, last in PT.zone_plan(n, CH)]
+    assert [x for _, _, x in seen] == [False, True, False]  # (only the non-final zone chunk skips the snapshots)
+    assert p.model._snapshot() == "p" and got == [True] * NL and be.stats["snap_skipped_chunks"] == 1
 
 
 def test_second_request_while_one_is_in_prefill_is_refused(env, expect_error):

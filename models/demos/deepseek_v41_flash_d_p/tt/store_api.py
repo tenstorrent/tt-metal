@@ -184,7 +184,7 @@ def publish(role: tuple, rows_dev, lo: int, hi: int) -> bool:
 
 
 # ---- the carry hand-off's source (P side)
-CARRY_SOURCES = ("ring", "snapshot", "select", "auto")
+CARRY_SOURCES = ("ring", "snapshot", "select", "auto", "snapshot_n")  # (snapshot_n: pone wire's hunk below)
 
 
 def carry_source() -> str:
@@ -304,13 +304,82 @@ def select_carry(wc, n: int, store, warm: bool = False):
     return out
 
 
-def final_carry(wc, n: int, store, src: str | None = None):
+# ==== BEGIN pone wire hunk (wire 2026-12-03, coordinator-approved; for store's review at int3, state/pone_wire_to_store.md) ====
+# PONE ONLY (PONE_STORE_SNAP_AT=n, composed by pone_wire.compose_env under DSV41_PONE=1): the final carry for ANY n from P's served
+# snapshot at cap = n // 64 x 64 (the snapshot P writes on the request's last chunk) plus the rows [cap, n) from their owner chips: one
+# owner-only snapshot send (CHEAP_CCL's dynamic program) of the ring blocks at cap and cap + 32 into a persistent 128-row scratch, one page
+# copy of their first n - cap rows into carry rows [cap % 128, cap % 128 + n - cap). tt-d-gen's 2-node path keeps cap = n // 64 x 64.
+def snapshot_at_n() -> bool:
+    import os
+
+    return os.environ.get("PONE_STORE_SNAP_AT", "cap") == "n"
+
+
+def snapshot_n_serves(wc, n: int) -> bool:
+    """Can ``snapshot_n_carry`` serve [n - 128, n)? P's snapshot at cap = n // 64 x 64 is current and whole, and the owner-only send
+    exists (CHEAP_CCL=on, POS_DYNAMIC=on: one program for every block pattern). Host bookkeeping only."""
+    from .attention import snapshot_cap
+    from .page_copy import on as pos_dynamic
+
+    return (
+        wc.snap is not None
+        and wc.snap_cap == snapshot_cap(int(n))
+        and wc.snap_missing is None
+        and wc.tables.snapshot_send() is not None
+        and pos_dynamic()
+    )
+
+
+def snapshot_n_carry(wc, n: int, out, scratch, warm: bool = False):
+    """Window cache ``wc``'s rows [n - 128, n) in snapshot order (row k = the position p with p % 128 == k) into ``out`` (the store's
+    carry_buf) for any n. In that order the rows of [cap, n) sit at [cap % 128, cap % 128 + n - cap) (cap % 128 is 0 or 64, n - cap < 64)
+    and every other row is the snapshot's ([cap - 128, cap) at rows p % 128, the positions [n - 128, cap)). ``scratch``: a persistent
+    [1, 1, 128, 512] bf16 ROW_MAJOR tensor on every chip (allocated at boot). Nothing is allocated; the programs (the snapshot page copy,
+    the dynamic send into the scratch's geometry, the scratch page copy) depend on no position: ``warm`` builds them (junk rows).
+    -> ``out``."""
+    from .attention import RING, WINDOW, snapshot_cap
+    from .page_copy import page_copy
+
+    n = int(n)
+    cap = snapshot_cap(n)
+    d = n - cap
+    snapshot_carry(wc, cap, out, warm=warm)
+    if d <= 0 and not warm:
+        return out
+    ring = wc.ring
+    if not warm and not ring.holds(cap, n):
+        raise ValueError(f"snapshot_n_carry: the ring does not hold positions [{cap}, {n})")
+    send = wc.tables.snapshot_send()
+    if send is None:
+        raise ValueError("snapshot_n_carry: needs the owner-only snapshot send (CHEAP_CCL=on, a mesh)")
+    blocks = []
+    for b in range(4):
+        p = cap + 32 * b
+        if b < 2 and (warm or p < n):
+            o = ring.own[(p // 32) % len(ring.own)]
+            blocks.append(("local" if o is None else int(o), p % RING))
+        else:
+            blocks.append(("zero", 0))
+    send(ring.t, scratch, 0, blocks)
+    page_copy(scratch, out, 0, cap % WINDOW, 32 if warm else d)
+    return out
+
+
+# ==== END pone wire hunk ====
+
+
+def final_carry(wc, n: int, store, src: str | None = None, scratch=None):
     """The request's final carry of window cache ``wc`` at n for ``store.put_carry``: -> (rows, order, owned). ``owned``: True
     when the caller frees ``rows`` after put_carry (select / ring), False for the store's persistent buffer (snapshot).
+    (pone wire hunk: ``scratch`` + PONE_STORE_SNAP_AT=n -> auto takes ``snapshot_n_carry`` where the snapshot cannot serve n.)
     """
     src = carry_source() if src is None else src
     if src == "auto":
         src = "snapshot" if snapshot_serves(wc, n) else "select"
+        if src == "select" and scratch is not None and snapshot_at_n() and snapshot_n_serves(wc, n):  # (pone wire hunk)
+            src = "snapshot_n"
+    if src == "snapshot_n":  # (pone wire hunk)
+        return snapshot_n_carry(wc, n, store.carry_buf, scratch), "snapshot", False
     if src == "snapshot":
         return snapshot_carry(wc, n, store.carry_buf), "snapshot", False
     if src == "select":

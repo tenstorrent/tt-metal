@@ -84,6 +84,16 @@ def composed_flags(environ=None):
             "auto",
             "final carries from the store: snapshot page copy at n % 64 == 0, else the mesh select",
         ),
+        (
+            "PONE_STORE_SNAP_AT",
+            "n",
+            "the carry for any n from the snapshot + the owner's rows [cap, n) (no mesh select)",
+        ),
+        (
+            "PONE_WIRE_SNAP_FINAL",
+            "1",
+            "P writes the served snapshots on the request's final chunk only (not a zone chunk before)",
+        ),
         ("DSV41_PONE_SIZES", "5120", "Phase A: P runs its 5120 geometry only (pad rows masked)"),
         ("BRINGUP_CHUNK", "5120", "P's chunk"),
     ]
@@ -149,6 +159,12 @@ def check_env(environ=None, layers=None):
             bad.append(f"{name}={env.get(name)!r} (needs {want})")
     if env.get("DS41_ROPE_SRC") == "rel7" and env.get("DSV41_ROPE_SHARD", "1") != "0":
         bad.append("DS41_ROPE_SRC=rel7 needs DSV41_ROPE_SHARD=0")
+    if env.get("PONE_STORE_SNAP_AT") == "n" and (
+        env.get("DS41_POS_DYNAMIC") == "off" or env.get("DS41_CHEAP_CCL") == "legacy"
+    ):
+        bad.append(
+            "PONE_STORE_SNAP_AT=n needs DS41_POS_DYNAMIC=on and DS41_CHEAP_CCL=on (one owner-only send program for every pattern)"
+        )
     if env.get("PONE_STORE_CARRY_SRC") == "ring":
         bad.append(
             "PONE_STORE_CARRY_SRC=ring builds programs per cap pattern on the request path, after rel7's captures (F-S10)"
@@ -243,8 +259,21 @@ class PoneBackend:
         self.engram = (os.environ.get("PONE_WIRE_ENGRAM", "1") == "1") if engram is None else bool(engram)
         rows, cols = (int(v) for v in tuple(self.md.shape))
         self.chips = rows * cols
-        # the request's final carries: the store's (store_api.final_carry, PONE_STORE_CARRY_SRC; tests pass a stand-in)
+        # the request's final carries: the store's (store_api.final_carry, PONE_STORE_CARRY_SRC; tests pass a stand-in). PONE_STORE_SNAP_AT=n:
+        # the persistent 128-row scratch of store_api.snapshot_n_carry (allocated here, before rel7's captures)
         self._final_carry = carry
+        self.snap_scratch = None
+        if os.environ.get("PONE_STORE_SNAP_AT", "cap") == "n":
+            self.snap_scratch = tt.from_torch(
+                torch.zeros(1, 1, WINDOW, 512, dtype=torch.bfloat16),
+                dtype=tt.bfloat16,
+                layout=tt.ROW_MAJOR_LAYOUT,
+                device=self.md,
+                memory_config=tt.DRAM_MEMORY_CONFIG,
+                mesh_mapper=tt.ReplicateTensorToMesh(self.md),
+            )
+        # PONE_WIRE_SNAP_FINAL=1: P's served snapshots only on the request's final chunk (a zone chunk before it would write all 40, rewritten)
+        self.snap_final = os.environ.get("PONE_WIRE_SNAP_FINAL", "0") == "1"
         self.stats = dict(
             requests=0, chunks=0, zone_chunks=0, carries=0, aborts=0, host_ms_chunk=0.0, host_ms_final=0.0,
             inflight_wait_ms=0.0, first_wait_ms=0.0,
@@ -335,6 +364,11 @@ class PoneBackend:
         prev_s = store_api.install(self.store)
         prev_t = tail_api.install(self.tail) if self.tail is not None else None
         inp = None
+        # (PONE_WIRE_SNAP_FINAL: a zone chunk that is not the final one writes no served snapshot; the final chunk rewrites all of them)
+        no_snap = self.snap_final and last is None and not final and hasattr(self.p.model, "_snapshot")
+        if no_snap:
+            self.p.model._snapshot = _no_snapshot
+            self.stats["snap_skipped_chunks"] = self.stats.get("snap_skipped_chunks", 0) + 1
         try:
             self.store.chunk(lo, hi, self.csize)
             inp = self._input(ids, lo, hi)
@@ -357,6 +391,8 @@ class PoneBackend:
             self._drop_last_out()
             raise
         finally:
+            if no_snap:
+                self.p.model.__dict__.pop("_snapshot", None)
             if inp is not None:
                 tt.deallocate(inp)
             store_api.install(prev_s)
@@ -417,7 +453,7 @@ class PoneBackend:
         n = r.total
         for L in self.p.runtime.layer_ids:
             wc = st.window[L]
-            rows, order, owned = fc(wc, n, self.store, src)
+            rows, order, owned = fc(wc, n, self.store, src, scratch=self.snap_scratch)
             try:
                 self.store.put_carry(int(L), rows, n, order=order)
             finally:
@@ -548,6 +584,11 @@ class PoneBackend:
         finally:
             self.engram = eng
         return time.perf_counter() - t0
+
+
+def _no_snapshot(*a, **k):
+    """P's TtDS41Model._snapshot for a zone chunk that is not the request's final one (PONE_WIRE_SNAP_FINAL=1): no served snapshot"""
+    return None
 
 
 def inner_of(backend):
