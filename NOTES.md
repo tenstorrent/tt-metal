@@ -34,6 +34,13 @@ Job cap of the task: 8 (the chains count `*.ran` together). Worst case 7 used, 1
   --list /home/smarton/fasth3/data/t1187/vb/list.txt`, logs there) and background stability
   (`/home/smarton/fasth3/data/t1187/bg/rows.jsonl`, sheets in the result folder's `bg/`). About 25-30 min after the chains.
 - Wait probe: `tt-project/t1187/probe1187.sh` (0 once `after1187m` ended or a chain died without `.done`).
+- Run 4362 (20:11 PST 12-02): runs 4360 and 4362 were woken minutes after their hand-offs with the probe still at 1
+  (daemon.log: `wake gate: wake (fallback: Haiku gave no answer within a minute)`; the gate's model-free rule reads
+  only `ttp detach --check <rc>`, lock and checks/push probes, not a script). The wait is now a detached job,
+  `wait1187` (`tt-project/t1187/wait1187.sh`, root commit 693d8d6a6a54; log and rc in `tt-project/state/runs/4362/`):
+  it runs the probe once a minute, prints its line and ends 0 when the probe does. The hand-off's `retry_when` is
+  `ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/4362/wait1187.rc`.
+  Line at 20:11 PST: job 329 (task #1123) running; 330 (b), 331 (d), 332 (a) next; nothing rendered yet.
 
 `measure1187.py 44 numbers` was checked on the three earlier clips: it gives task #1177's numbers (cuts 114/114/104;
 windows 0.131/0.12, 0.126/0.115, 0.165/0.161; lowest sharpness share 0.912/0.891/0.791; fit of frame 8 0.858 x + 14.4
