@@ -515,21 +515,38 @@ class CoreMultiHeadMoE(Module):
         check = EXPK_CHECK["calls"] > 0
         out = self._fused_experts_impl(x_all, wl, mask, check)
         if check and (EXPERT_KERNEL["on"] or COMBINE_KERNEL["on"]):
-            # diagnostic: the same call with the ttnn ops (fused op + post_combine_reduce), compared on host
+            # diagnostic: the same call with the ttnn ops (fused op + post_combine_reduce), with one kernel at a
+            # time, and the kernel path again, each compared on host with the ops
             flags = EXPERT_KERNEL["on"], COMBINE_KERNEL["on"]
-            EXPERT_KERNEL["on"] = COMBINE_KERNEL["on"] = False
+            runs = {}
             try:
-                ref = self._fused_experts_impl(x_all, wl, mask, False)
+                for name, ek, ck in (("op", False, False), ("expk_only", True, False), ("combine_only", False, True),
+                                     ("kernels_again", True, True)):  # fmt: skip
+                    EXPERT_KERNEL["on"], COMBINE_KERNEL["on"] = ek, ck
+                    runs[name] = self._fused_experts_impl(x_all, wl, mask, False)
             finally:
                 EXPERT_KERNEL["on"], COMBINE_KERNEL["on"] = flags
-            res = {"x_nonfinite": 0, "kernel_nonfinite": 0, "op_nonfinite": 0, "max_diff": 0.0, "bad_tokens": []}
+            ref = runs.pop("op")
+            runs = {"kernels": out, **runs}
             k = EXPK_CHECK["devices"]
-            for dev, (xa, a, b) in enumerate(zip(ttnn.get_device_tensors(x_all), ttnn.get_device_tensors(out),
-                                                 ttnn.get_device_tensors(ref))):  # fmt: skip
+            xs = ttnn.get_device_tensors(x_all)
+            x_bad = sum(int((~torch.isfinite(ttnn.to_torch(xs[i]).float())).sum()) for i in range(min(k, len(xs))))
+            logger.info(f"EXPK CHECK x_all non-finite (first {k} devices) n={x_all.shape[2]}: {x_bad}")
+            for name, t in runs.items():
+                self._expk_compare(name, t, ref, k, x_all.shape[2])
+                if t is not out:
+                    ttnn.deallocate(t)
+            ttnn.deallocate(ref)
+        return out
+
+    @staticmethod
+    def _expk_compare(name: str, out: ttnn.Tensor, ref: ttnn.Tensor, k: int, n: int) -> None:
+        if True:
+            res = {"kernel_nonfinite": 0, "op_nonfinite": 0, "max_diff": 0.0, "bad_tokens": []}
+            for dev, (a, b) in enumerate(zip(ttnn.get_device_tensors(out), ttnn.get_device_tensors(ref))):
                 if dev >= k:
                     break
-                xa, a, b = ttnn.to_torch(xa).float(), ttnn.to_torch(a).float(), ttnn.to_torch(b).float()
-                res["x_nonfinite"] += int((~torch.isfinite(xa)).sum())
+                a, b = ttnn.to_torch(a).float(), ttnn.to_torch(b).float()
                 res["kernel_nonfinite"] += int((~torch.isfinite(a)).sum())
                 res["op_nonfinite"] += int((~torch.isfinite(b)).sum())
                 ok = torch.isfinite(a) & torch.isfinite(b)
@@ -548,9 +565,7 @@ class CoreMultiHeadMoE(Module):
                 bad = torch.nonzero(~torch.isfinite(a).all(-1))  # [.., head, token] rows with non-finite outputs
                 if len(bad) and len(res["bad_tokens"]) < 8:
                     res["bad_tokens"].append((dev, bad[:4].tolist(), int(len(bad))))
-            logger.info(f"EXPK CHECK kernels vs ops n={x_all.shape[2]}: {res}")
-            ttnn.deallocate(ref)
-        return out
+            logger.info(f"EXPK CHECK {name} vs ops n={n}: {res}")
 
     def _fused_experts_impl(self, x_all: ttnn.Tensor, wl: ttnn.Tensor, mask: ttnn.Tensor, check: bool) -> ttnn.Tensor:
         lay, hl, d, ec = self.layout, self.local_heads, self.d, self.local_experts
