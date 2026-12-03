@@ -20,11 +20,14 @@ extra=(); [ -z "${DRY:-}" ] || extra+=(--dry)
 [ -z "${NOISE_ONLY:-}" ] || extra+=(--noise-only)  # text state and start noise only: stops before forward 1
 START_GB=${START_GB:-150}; FLOOR_GB=${FLOOR_GB:-40}
 free_gb() { awk '/^MemAvailable/ { print int($2 / 1048576) }' /proc/meminfo; }
-others() {  # other references with the authors' code running on this host
-  local n=0 f
+others() {  # other references with the authors' code running on this host: processes whose own program is the
+  # reference venv's python (a wrapper shell that only names it in an argument is not one: on 12-03 15:19 PST one
+  # script of another task counted as 2 through its `sh -c` wrapper, and this run waited with 460 GB free)
+  local n=0 f a0
   for f in /proc/[0-9]*/cmdline; do
-    tr '\0' ' ' < "$f" 2>/dev/null | grep -q 'venv-ref/bin/pytho[n]' && n=$((n + 1))
-  done
+    a0=; IFS= read -r -d '' a0 < "$f" || true
+    case $a0 in */venv-ref/bin/python*) n=$((n + 1)) ;; esac
+  done 2>/dev/null
   echo $n
 }
 if [ -z "${DRY:-}" ]; then
