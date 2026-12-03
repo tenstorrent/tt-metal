@@ -10,7 +10,7 @@ import functools
 import gc
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional, Sequence
 
 import torch
 import ttml
@@ -116,6 +116,7 @@ def build_sampler(
     else:
         stop_token_ids, pad_token_id = stop_and_pad(model_source)
 
+    sampler_kwargs = {"temperature": 0.0, "top_k": 0, "top_p": 1.0, "seed": 0, **sampler_kwargs}
     worker = TTTRolloutSampler(
         mesh_device=mesh_device,
         model_source=model_source,
@@ -127,10 +128,6 @@ def build_sampler(
         pad_token_id=pad_token_id,
         completions_per_prompt=1,
         max_completion_length=max_seq_len // 2,
-        temperature=0.0,
-        top_k=0,
-        top_p=1.0,
-        seed=0,
         dummy_weights=dummy_weights,
         **sampler_kwargs,
     )
@@ -145,6 +142,7 @@ def open_sampler(
     max_seq_len: int = MAX_SEQ_LEN,
     model_source: str = MODEL_ID,
     instruct: bool = True,
+    mesh_shape: Optional[Sequence[int]] = None,
     **sampler_kwargs: Any,
 ):
     """Open the device, build a TTT sampler, and tear both down on exit.
@@ -159,7 +157,7 @@ def open_sampler(
     # supported for ETH dispatch core type"), so let ttnn pick the arch default
     # (WORKER + COL on BH).
     mesh_device = ttnn.open_mesh_device(
-        mesh_shape=ttnn.MeshShape(*device_config.mesh_shape),
+        mesh_shape=ttnn.MeshShape(*(mesh_shape or device_config.mesh_shape)),
         trace_region_size=_TRACE_REGION_SIZE,
     )
     sampler = None
@@ -213,7 +211,7 @@ def to_torch_2d(t):
 def generate_one(sampler, prompt_ids, *, max_new_tokens: int):
     """Single-prompt completion helper: return the generated token list.
 
-    Sampling params (temperature/top_k/top_p/seed) are baked into the worker at
+    Sampling params (temperature/top_k/top_p) are baked into the worker at
     construction; per-call overrides are not supported.
     """
     return sampler.generate_tokens([prompt_ids], max_new_tokens=max_new_tokens)[0]
