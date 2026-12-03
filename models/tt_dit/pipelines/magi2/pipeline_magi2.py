@@ -455,7 +455,21 @@ class Magi2Pipeline:
         post_wait, off, futures = 0.0, 0, []
         with ThreadPoolExecutor(max_workers=2) as pool:
             trim = os.environ.get("MAGI2_VAE_TRIM_OUT", "0") == "1"  # download only the kept frames
+            # MAGI2_VAE_PIPELINE=1: non-blocking reads; chunk i's download finishes on a host thread while chunk
+            # i + 1 is dispatched (kept frames only, row pages)
+            pipelined = os.environ.get("MAGI2_VAE_PIPELINE", "0") == "1"
+            finishes = []
+
+            def post(finish, out):
+                frames_uint8(finish(), out, p)
+
             for zc, is_first, lo, hi in calls:
+                if pipelined:
+                    finish = self.vae.start_async(zc, is_first_chunk=is_first, keep=(lo, hi))
+                    finishes.append(finish)
+                    futures.append(pool.submit(post, finish, video[off : off + hi - lo]))
+                    off += hi - lo
+                    continue
                 if trim:
                     y = self.vae(zc, is_first_chunk=is_first, raw=True, keep=(lo, hi))
                 else:

@@ -556,3 +556,41 @@ class TurboVAEDDecoder(Module):
             self.stats[k] = self.stats.get(k, 0.0) + v
         self.stats["calls"] = self.stats.get("calls", 0) + 1
         return y
+
+    def start_async(self, z_BCTHW: torch.Tensor, *, is_first_chunk: bool, keep: tuple | None = None):
+        """forward(raw=True, keep=keep) split in two: dispatches the chunk and a non-blocking read of its (sliced,
+        row-paged) output, returns `finish()` which waits for that read and returns the same raw bf16 tensor. The
+        caller can dispatch the next chunk before calling finish (from another thread), so the host side of each
+        download overlaps the next chunk's device work."""
+        pc = self.parallel_config
+        mesh_axes = [None, None, pc.height_parallel.mesh_axis, pc.width_parallel.mesh_axis, None]
+        x = conv_pad_in_channels(z_BCTHW.permute(0, 2, 3, 4, 1))
+        x, logical_h = conv_pad_height(x, pc.height_parallel.factor)
+        x, logical_w = conv_pad_width(x, pc.width_parallel.factor)
+        x_tt = tensor.from_torch(
+            x, device=self.mesh_device, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=self.dtype, mesh_axes=mesh_axes
+        )
+        y_tt, logical_h, logical_w = self.forward_device(x_tt, is_first_chunk, logical_h, logical_w)
+        b, t, h, w, _ = y_tt.shape
+        c = self.out_channels * self.patch_size**2
+        t_lo, t_hi = keep if keep is not None else (0, t)
+        y_tt = ttnn.slice(y_tt, [0, t_lo, 0, 0, 0], [b, t_hi, h, w, c])
+        y_tt = ttnn.reshape(y_tt, (b, t_hi - t_lo, h, w * c))
+        mesh_coords = list(y_tt.tensor_topology().mesh_coords())
+        host = y_tt.cpu(blocking=False)
+        event = ttnn.record_event(self.mesh_device, 0)
+        concat = [None, None]
+        concat[pc.height_parallel.mesh_axis], concat[pc.width_parallel.mesh_axis] = 2, 3
+
+        def finish() -> torch.Tensor:
+            ttnn.event_synchronize(event)
+            shards = ttnn.get_device_tensors(host)
+            shape = list(shards[0].shape)
+            trim = tuple(slice(0, d) for d in shape)
+            parts = [tensor._to_torch_zero_copy(s)[trim] for s in shards]
+            y = tensor._reassemble_2d(mesh_coords, parts, shape, tuple(self.mesh_device.shape), concat)
+            y = y.view(y.shape[0], y.shape[1], y.shape[2], -1, c)
+            return y[:, :, :logical_h, :logical_w]
+
+        finish.device_output = y_tt  # freed with `finish`, on the caller's thread, after the read
+        return finish
