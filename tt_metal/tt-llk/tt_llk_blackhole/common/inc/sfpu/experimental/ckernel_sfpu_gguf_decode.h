@@ -333,6 +333,7 @@ constexpr bool sfpu_gguf_decode_body_macro_stores()
 template <int FMT, int DELTA = 0>
 inline void sfpu_gguf_decode_group(const std::uint32_t dst_index, const std::uint32_t rows = 0)
 {
+    LLK_ASSERT(rows % gguf::page_tile_rows<FMT> == 0, "gguf decode: rows must be a multiple of page_tile_rows<FMT>");
     if constexpr (FMT == gguf::Q4_K || FMT == gguf::Q5_K)
     {
         sfpu_gguf_decode_start(dst_index, rows);
@@ -410,6 +411,7 @@ constexpr int group_pf32(const int i)
 template <int FMT, int DELTA>
 inline void sfpu_gguf_decode_group_copy(const std::uint32_t dst_index, const std::uint32_t rows = 0)
 {
+    LLK_ASSERT(rows % gguf::page_tile_rows<FMT> == 0, "gguf decode: rows must be a multiple of page_tile_rows<FMT>");
     using namespace gguf;
     if constexpr (group_scales<FMT>)
     {
@@ -464,8 +466,9 @@ inline void sfpu_gguf_decode_group_copy(const std::uint32_t dst_index, const std
  * @param dst_index: DEST tile of the output. The page must be in tile dst_index + 1 (unpacked to DEST as UInt32);
  *                   tile dst_index + 2 is scratch (the per-lane scales and offsets).
  * @param ti: The tile's index in its group of K tiles (page_layout<FMT>().group_tiles).
- * @param rows: DEST row offset of the page inside tile dst_index + 1 (several pages unpacked as one tile); the output
- *              tile and the scratch tile move with it.
+ * @param rows: DEST row offset of the page inside tile dst_index + 1 (several pages unpacked as one tile), a multiple
+ *              of ckernel::gguf::page_tile_rows<FMT> (IQ1_M, IQ4_XS, Q5_K, Q3_K: 64, so one page per tile); the
+ *              output tile and the scratch tile move with it.
  * @note Needs a 32-bit DEST and @ref sfpu_gguf_decode_init (Q4_K, Q5_K, Q3_K, Q2_K: and @ref sfpu_gguf_decode_group
  *       for the tile's group). Overwrites the programmable constants and may record into the replay buffer.
  */
@@ -473,6 +476,7 @@ template <int FMT, bool PARAMS = true, bool BODY = true, bool BESIDE_UNPACK = tr
 inline void sfpu_gguf_decode_tile(const std::uint32_t dst_index, const std::uint32_t ti, const std::uint32_t rows = 0)
 {
     using namespace gguf;
+    LLK_ASSERT(rows % gguf::page_tile_rows<FMT> == 0, "gguf decode: rows must be a multiple of page_tile_rows<FMT>");
     if constexpr (FMT == MXFP4 || FMT == Q1_0 || FMT == Q5_0 || FMT == Q5_1)
     {
         if (ti & 1)
