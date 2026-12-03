@@ -1,0 +1,7 @@
+ID=t1214-pf
+TASK=t1214
+CONFIG=t1214-s3-perforward
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1214
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1214/run1214.sh s3.d 570 ex4r-r-f49-b-s44,ex4r-r-f49-a-s44,ex4r-r-f49-f-s44
