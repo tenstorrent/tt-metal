@@ -115,8 +115,8 @@ tt::tt_metal::ProgramRunArgs rm_chunked_run_args(const Tensor& input, const Tens
     KernelRunArgs compute_run_args{.kernel = COMPUTE};
     uint32_t row_idx = 0;
     for (const auto& core : corerange_to_cores(split.all_cores, std::nullopt, true)) {
-        const uint32_t num_rows_for_core = split.core_group_1.contains(core) ? split.num_rows_per_core_group_1
-                                                                             : split.num_rows_per_core_group_2;
+        const uint32_t num_rows_for_core =
+            split.core_group_1.contains(core) ? split.num_rows_per_core_group_1 : split.num_rows_per_core_group_2;
         AddRuntimeArgsForNode(
             reader_run_args.runtime_arg_values, core, {{"num_rows", num_rows_for_core}, {"start_row_id", row_idx}});
         AddRuntimeArgsForNode(
