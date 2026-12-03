@@ -466,7 +466,7 @@ def test_p_store_time(mesh_device, device_params, monkeypatch):
     reps = max(3, int(os.environ.get("PSTORE_REPS", "3")))
     # store = the defaults (PONE_STORE_KEY_IDS=static, PONE_STORE_EMB_TILE=1, 64 scatter cores); store_max = scatter on the whole grid;
     # store_old = the key path before (exact key ids uploaded a chunk, RM embedding + to_layout), same boot
-    order = [(n, r_) for r_ in range(reps) for n in ("store", "noexp", "store_max", "store_old")]
+    order = [(n, r_) for r_ in range(reps) for n in ("store", "noexp", "store_max", "store_old", "store_ts")]
     order += [(n, r_) for r_ in range(reps) for n in ("store_synced", "noexp_synced")]
     for name0, rep in order:
         name = f"{name0}#{rep}"
@@ -478,6 +478,8 @@ def test_p_store_time(mesh_device, device_params, monkeypatch):
         monkeypatch.setenv("PONE_STORE_SCATTER_CORES", "max" if name0 == "store_max" else "64")
         monkeypatch.setenv("PONE_STORE_KEY_IDS", "refresh" if name0 == "store_old" else "static")
         monkeypatch.setenv("PONE_STORE_EMB_TILE", "0" if name0 == "store_old" else "1")
+        monkeypatch.setenv("DS41_TRACE_SAFE", "on" if name0 == "store_ts" else "off")  # (pone D1/D2/D4/D5 end_chunk: its cost)
+        settings.refresh()
         if name0.startswith("noexp"):
             monkeypatch.setenv("DS41_STORE", "slab")
             monkeypatch.setenv("P7_P_NOEXPORT", "1")
@@ -496,7 +498,7 @@ def test_p_store_time(mesh_device, device_params, monkeypatch):
         res["passes"][name] = tm
         logger.info(f"PSTORE_TIME {name}: {tm}")
     meds = {}
-    for name0 in ("store", "noexp", "store_max", "store_old", "store_synced", "noexp_synced"):
+    for name0 in ("store", "noexp", "store_max", "store_old", "store_ts", "store_synced", "noexp_synced"):
         v = sorted(res["passes"][f"{name0}#{r_}"]["ms_per_chunk"] for r_ in range(reps))
         meds[name0] = dict(median=v[len(v) // 2], reps=v)
     res["median_ms_per_chunk"] = meds
