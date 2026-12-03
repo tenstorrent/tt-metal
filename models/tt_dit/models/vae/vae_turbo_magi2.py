@@ -133,6 +133,15 @@ class TurboVAEDConv3d(LTXCausalConv3d):
             dtype=dtype,
         )
         self.compute_kernel_config = _hifi4(mesh_device)
+        if os.environ.get("MAGI2_LOW_PRECISION", "0") == "1" and os.environ.get("MAGI2_LP_VAE_FIDELITY", "HiFi2") != "HiFi4":
+            # low-precision configuration: the convs' matmuls at HiFi2 (or LoFi), fp32 accumulation kept
+            self.compute_kernel_config = ttnn.init_device_compute_kernel_config(
+                mesh_device.arch(),
+                math_fidelity=getattr(ttnn.MathFidelity, os.environ.get("MAGI2_LP_VAE_FIDELITY", "HiFi2")),
+                math_approx_mode=False,
+                fp32_dest_acc_en=True,
+                packer_l1_acc=False,
+            )
 
         key = (self.in_channels, self.out_channels, self.kernel_size)
         # Per-shape blockings (by the per-device input height, which tells the stage apart): the first entry's
