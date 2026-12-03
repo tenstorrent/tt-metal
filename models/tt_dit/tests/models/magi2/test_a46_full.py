@@ -187,6 +187,18 @@ def _switches(model):
     from models.tt_dit.models.transformers.magi2 import eltwise_kernel as ek
 
     sw["mixrows"] = (lambda on: ek.MIXROWS.update(on=on), lambda: dict(ek.MIXROWS))
+    # LP candidate: ring SDPA at LoFi instead of HiFi2 (lossy; measured under MAGI2_FULL_AB_LP only)
+    attns = [layer.attention for layer in model.block.layers]
+    dev = model.layout.mesh_device
+    mk = lambda f: ttnn.init_device_compute_kernel_config(dev.arch(), math_fidelity=f, math_approx_mode=False,  # noqa: E731
+                                                          fp32_dest_acc_en=False, packer_l1_acc=False)  # fmt: skip
+    sdpa_cfgs = {False: mk(ttnn.MathFidelity.HiFi2), True: mk(ttnn.MathFidelity.LoFi)}
+
+    def _sdpa_lofi(on):
+        for a in attns:
+            a.sdpa_compute = sdpa_cfgs[on]
+
+    sw["sdpalofi"] = (_sdpa_lofi, lambda: str(attns[0].sdpa_compute))
     if hasattr(lm, "MODSPLIT"):
         sw["modsplit"] = (lambda on: lm.MODSPLIT.update(on=on), lambda: dict(lm.MODSPLIT))
     return sw
@@ -225,13 +237,20 @@ def test_full_ab(mesh_device):
 
     step()
     switches, reps, summary = _switches(model), int(os.environ.get("MAGI2_AB_REPS", "3")), {}
-    lp = os.environ.get("MAGI2_FULL_AB_LP") == "1"
+    # "lp:<name>": measured in the low-precision configuration only (after the lossless ones)
+    lp = os.environ.get("MAGI2_FULL_AB_LP") == "1" or any(n.startswith("lp:") for n in names)
     for tag in ("lossless", "low_precision") if lp else ("lossless",):
         if tag == "low_precision":
             model.set_low_precision(**model.low_precision_env())
             model.prepare_expert_weights()
             step()
         for name in names:
+            if name.startswith("lp:"):
+                if tag != "low_precision":
+                    continue
+                name = name[3:]
+            elif tag == "low_precision" and os.environ.get("MAGI2_FULL_AB_LP") != "1":
+                continue
             if name not in switches:
                 summary[f"{tag}:{name}"] = "unknown switch"
                 continue
