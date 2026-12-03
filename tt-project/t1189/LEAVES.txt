@@ -1,0 +1,35 @@
+Task #1189: converted weight leaves, trees, kernel caches and records this task reuses. Keep them until task #1189 is done.
+Written 2026-12-02 19:25 PST, before the task's first device job. Later additions are appended with their time.
+
+Job 1 (forwards 2-4 from the authors' states, block rows; fix tree on ltx-rt 3159993419c8)
+  tree (read only)      /home/smarton/fasth3/data/t1161/tree-3516af546986
+  libraries             /home/smarton/fasth3/tt-metal/tt-project/worktrees/t889 (build_Release, ttnn)
+  weight leaves, through our own links under /home/smarton/fasth3/data/t1189/dit_cache/minimax-h3/:
+    /home/smarton/fasth3/data/t772/dit_cache/all/minimax-h3/transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16_97b775707bb5_x1.0/TP4_0_SP8_1_mesh4x8_bf16
+    /home/sulphur/tt_dit_cache/minimax-h3/minimax-h3/transformer_resident_adaln_minimax_h3_hyperflow_8step_v1.0_9297f4505bfd_x1.0/TP4_0_SP8_1_mesh4x8_bf16
+    /home/sulphur/tt_dit_cache/minimax-h3/minimax-h3/transformer_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16
+    /home/sulphur/tt_dit_cache/minimax-h3/minimax-h3/text_encoder/TP4_0_SP8_1_mesh4x8_bf16_FSDP
+    /home/sulphur/tt_dit_cache/minimax-h3/minimax-h3/vision_tower/TP4_0_SP8_1_mesh4x8_bf16_c219b85170ae1
+    /home/sulphur/tt_dit_cache/minimax-h3/minimax-h3/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3/TP1_0_mesh4x8_fp32
+    /home/smarton/fasth3/data/t828/dit_cache/minimax-h3/vae_decoder_t7_h16_w16_pxdenorm/TP1_0_mesh4x8_fp32_c42e2d98bd5de
+    /home/smarton/fasth3/data/t772/dit_cache/all/minimax-h3/vae_encoder_t1_h256_w256_taps1_pxnorm_bfloat16_cin40278e44/TP1_0_mesh4x8_fp32_c438824acc5c7
+  the same leaves as linked from /home/smarton/fasth3/data/t1124/dit_cache/minimax-h3/ (task 1161's jobs read them there)
+  kernel cache          /home/smarton/fasth3/data/t1124/jit (source of our copy /home/smarton/fasth3/data/t1189/jit)
+  the authors' states   /home/smarton/fasth3/data/t1124/ref-r3 (text c4 seed 42), /home/smarton/fasth3/data/t1124/ref-ex4-lx
+                        (hedgehog ex4 seed 44), /home/smarton/fasth3/data/t1124/ref-ex4-hf, /home/smarton/fasth3/data/t1124/venv-ref
+  rows on record        /home/smarton/fasth3/data/t1161/out/lx.d (jobs 255, 274, 301), /home/smarton/fasth3/data/t1161/cpu-force,
+                        /home/smarton/fasth3/data/t1124/out
+
+Full clips (the fix on the current ltx-rt head, libraries of the weekly main merge)
+  libraries             /home/smarton/fasth3/tt-metal/tt-project/worktrees/t1140-land (build_Release, ttnn)
+  weight leaves: the eight above, with the float32 start-frame encoder in place of the bfloat16 one:
+    /home/smarton/fasth3/data/t1165/dit_cache/minimax-h3/vae_encoder_t1_h256_w256_taps1_pxnorm_cin14c8c9dc/TP1_0_mesh4x8_fp32_cc8aae6680162
+    (also at /home/smarton/fasth3/data/t1136/dit_cache/minimax-h3/ and /home/smarton/fasth3/data/t1125/dit_cache/minimax-h3/)
+  kernel cache          /home/smarton/fasth3/data/t1165/jit or /home/smarton/fasth3/data/t1140/jit (source of our copy)
+  inputs                /home/smarton/fasth3/data/t1160/cases.json, /home/smarton/fasth3/data/t1160/frames
+  clips on record       /home/smarton/fasth3/data/t1160/out (ltx-rt 4e1ea29b1714 at tree defaults, jobs 253, 254, 256, 271)
+                        /home/smarton/fasth3/data/t1160/tree-4e1ea29b1714
+
+Ours (made by this task)
+  /home/smarton/fasth3/data/t1189/ (dit_cache links, jit copy, tree copies, out)
+  /home/smarton/fasth3/private/lightx2v-text-fwd1/settle/
