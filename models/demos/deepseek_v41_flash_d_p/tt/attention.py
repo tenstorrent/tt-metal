@@ -764,9 +764,13 @@ class WindowRing:
             r += take
         return pieces
 
-    def host_rows(self) -> list[torch.Tensor]:
-        """Every chip's ring [192, 512] (chip-linear), host."""
-        return [ttnn.to_torch(t).reshape(RING, self.width) for t in ttnn.get_device_tensors(self.t)]
+    def host_rows(self, chips=None):
+        """Every chip's ring [192, 512] (chip-linear), host: a list. ``chips`` (DS41F-0183 capture: read only the owners):
+        {chip: ring} of those chips only -- the other chips' copies are not read back."""
+        dts = ttnn.get_device_tensors(self.t)
+        if chips is None:
+            return [ttnn.to_torch(t).reshape(RING, self.width) for t in dts]
+        return {int(c): ttnn.to_torch(dts[int(c)]).reshape(RING, self.width) for c in sorted(set(chips))}
 
     def free(self) -> None:
         if self.t is not None and self.t.is_allocated():
@@ -1435,11 +1439,14 @@ class TtWindowCache:
         ring = self.ring
         if p1 <= p0 or ring.writer is not self and self.keep == "none" or not self.history:
             return out
-        shards = ring.host_rows()
-        for j in range(ring.BLOCKS):
+        # DS41F-0183: read back only the chips that own a needed block (None = every chip: chip 0), not all 32
+        # (20 layers x 32 chips = 640 reads of 192 KiB to keep 20 x 192 rows per captured chunk, +139 ms a capture)
+        need = [
+            j for j in range(ring.BLOCKS) if ring.pos[j] is not None and max(ring.pos[j], p0) < min(ring.vend[j], p1)
+        ]
+        shards = ring.host_rows(chips={ring.own[j] or 0 for j in need})
+        for j in need:
             q = ring.pos[j]
-            if q is None:
-                continue
             lo, hi = max(q, p0), min(ring.vend[j], p1)
             if lo < hi:
                 src = shards[ring.own[j] or 0]
