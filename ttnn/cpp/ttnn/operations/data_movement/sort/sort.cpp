@@ -3,8 +3,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "sort.hpp"
-
-#include <limits>
 #include "device/sort_device_operation.hpp"
 
 #include "ttnn/operations/core/core.hpp"
