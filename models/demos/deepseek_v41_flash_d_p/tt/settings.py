@@ -82,7 +82,11 @@ TABLE = {
     ),
     "DENSE_WEIGHTS": Setting(
         "bfp8",
-        ("bf16", "bfp8", "bfp4"),  # (p7demo: bfp4 = bfloat4_b for P-in-rel7's DRAM headroom; owner decision pending, PCC / evals measured by p7demo)
+        (
+            "bf16",
+            "bfp8",
+            "bfp4",
+        ),  # (p7demo: bfp4 = bfloat4_b for P-in-rel7's DRAM headroom; owner decision pending, PCC / evals measured by p7demo)
         "the device format of every dense weight the checkpoint stores in fp8 (e4m3 x ue8m0 per 32 x 32; tt/common.py:"
         "dense_dtype): attention wq_a | wkv (tt/q_a.py), wq_b / wo_a / wo_b (tt/attention.py), the indexer's wq_b "
         "(tt/indexer.py), the engram wkv (tt/engram_kv.py); the shared expert (tt/shared_expert.py) is bfp8 in the flat "
@@ -1471,6 +1475,38 @@ TABLE = {
         "Manager reads each entry where it points; no check there or in tt-metal's table refuses entries sharing an "
         "address). copy = the path before (P.39): each re-index layer has its own slab, written with layer 20's rows "
         "in the same chunk (~96 MiB a chip a slot at 1M on 8x4)",
+    ),
+    "DENSE_SRC": Setting(
+        "own",
+        ("own", "rel7"),
+        "pone Ph3 (relpf/pone/PLAN.md, track tail; default own until Phase 6): where the attention projections wq_b / "
+        "wo_a / wo_b of the layers in DENSE_SRC_LAYERS come from (tt/weight_source.py). own = P's own upload (the path "
+        "before, bit-identical). rel7 = rel7's resident decode tensors in the same process (identical column shards, "
+        "audit_share F4): those layers run P's TP projection path (ATTN_SP32_PROJ off for them only) with one zero "
+        "head in front of wo_a's input (rel7's wo_a has 512 zero rows first)",
+    ),
+    "DENSE_SRC_LAYERS": Setting(
+        "21-39",
+        None,
+        "pone Ph3: the layers DENSE_SRC applies to ('21-39', '0-39', '21,22', ...)",
+    ),
+    "EXPERTS_SRC": Setting(
+        "own",
+        ("own", "rel7"),
+        "pone Ph3 / D5 (user 2026-12-03: one shared routed-expert copy, rel7's ring-40 layout re-quantized d_mse): "
+        "own = P's laid-out copy (the path before). rel7 = the layers in EXPERTS_SRC_LAYERS read rel7's decode expert "
+        "weights in place, P loads none of its own (consumer: share track; refused at load until it lands)",
+    ),
+    "EXPERTS_SRC_LAYERS": Setting(
+        "0-39",
+        None,
+        "pone Ph3 / D5: the layers EXPERTS_SRC applies to",
+    ),
+    "ROPE_SRC": Setting(
+        "own",
+        ("own", "rel7"),
+        "pone Ph3 (audit_share S5): own = P's RoPE tables. rel7 = rel7's CompactRope tables (bit-identical values, "
+        "ROPE_SHARD=0 only): TODO, refused until the consumer lands",
     ),
     "WINDOW_RING_CORES": Setting(
         8,

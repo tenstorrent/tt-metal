@@ -59,7 +59,7 @@ import torch
 import ttnn
 from models.demos.common.bringup.reference.interface import Ctx, run_block
 
-from . import ccl, ffn_feed, history_gather, host_alloc, index_keys, lean
+from . import ccl, ffn_feed, history_gather, host_alloc, index_keys, lean, tail_api, weight_source  # (pone Ph3)
 from .attention import TtWindowAttention, TtWindowCache, WindowTables, attention_weights, snapshot_cap, window_keep
 from .ccl import dealloc
 from .collapse import TtHcCollapse
@@ -630,6 +630,7 @@ class TtDS41Block:
             self.compressor = TtCompressor(
                 mesh, compressor_weights(ck, i), cfg, r, model.compress_rope(r), model.tables, full_rows=self.sp32
             )
+            self.compressor.layer = i  # (pone Ph3: tail_api.proj_rows names the source)
         self.indexer = None
         if cfg.is_index_source(i):
             self.indexer = build_indexer(mesh, ck, cfg, i, model.max_seq, model.chunk, rope=rope, full_rows=self.sp32)
@@ -642,10 +643,13 @@ class TtDS41Block:
         else:
             self.attention = TtWindowAttention(mesh, cfg, w, rope, model.tables)
         if self.own:  # OWN_ROWS=on (P.23): attn_out stays on the chip's rows (no exit all_to_all)
-            assert self.attention.sp32, "OWN_ROWS needs ATTN_SP32_PROJ=on"
+            # (pone Ph3, DENSE_SRC=rel7: rel7's TP shards, the TP path writes the chip's own rows too)
+            assert self.attention.sp32 or self.attention.ext is not None, "OWN_ROWS needs ATTN_SP32_PROJ=on"
             self.attention.keep_rows = True
         if qr_bfp8:
-            assert self.attention.sp32 and self.attention.stock, "NORM_GEMM_DTYPE: q_resid prescaled needs _q_stock"
+            assert (
+                self.attention.sp32 or self.attention.ext is not None
+            ) and self.attention.stock, "NORM_GEMM_DTYPE: q_resid prescaled needs _q_stock"
             assert self.attention.scale == q_scale, (self.attention.scale, q_scale)
             self.attention.q_prescaled = True
         # engram
@@ -662,8 +666,17 @@ class TtDS41Block:
         elif settings.get("MOE_IMPL") == "block":  # (tt/MOE_BLOCK.md: one MoEBlock call in the experts step)
             from .moe_block_adapter import build_moe_block_layer
 
+            # pone Ph3 / D5 (EXPERTS_SRC=rel7): rel7's resident routed experts, read in place (share's consumer)
+            shared = weight_source.experts(i)
             self.moe_block = build_moe_block_layer(
-                mesh, ck, cfg, i, model.chunk, cache_dir=model.weight_cache, own_rows=self.own
+                mesh,
+                ck,
+                cfg,
+                i,
+                model.chunk,
+                cache_dir=model.weight_cache,
+                own_rows=self.own,
+                **({} if shared is None else {"shared": shared}),
             )
             self.router = self.experts = self.shared = None
         else:
@@ -1945,6 +1958,8 @@ class TtDS41Model:
         return DevH(streams, ttnn.clone(self.pre0, memory_config=DRAM))
 
     def layer(self, i: int, h: DevH, start: int, state: DS41DeviceState, end: int | None = None) -> DevH:
+        if tail_api._sink is not None:  # pone Ph3: the tail sink reads the block input (drafter taps)
+            tail_api.layer_in(i, h, start, end)
         out = self._layer(i, h, start, state, end)
         if self._hide_trigger is not None and i >= self._hide_trigger:  # HOST_HIDE=on (P.78): the held engram jobs
             self._submit_pending()

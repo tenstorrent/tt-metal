@@ -71,6 +71,7 @@ from ttnn.bringup.grouped_matmul_ttnn import supported as gmm_supported
 
 import ttnn
 
+from . import weight_source  # (pone Ph3)
 from . import ccl, host_alloc, lean
 from . import mm_configs as mm
 from .ccl import dealloc
@@ -1452,7 +1453,9 @@ class TtWindowAttention:
         self.h_l, self.g_l = self.heads // g.tp, self.groups // g.tp
         # ATTN_SP32_PROJ=on (P.9): the projections on the chip's own query rows with every head / group (module
         # docstring); built on ROPE_IMPL=on's stock rope path (off there: the path before P.9)
-        self.sp32 = settings.get("ATTN_SP32_PROJ") == "on" and rope.stock
+        # pone Ph3 (DENSE_SRC=rel7, tt/weight_source.py): rel7's resident TP column shards -> this layer's TP path
+        self.ext = w.get("rel7")
+        self.sp32 = settings.get("ATTN_SP32_PROJ") == "on" and rope.stock and self.ext is None
         if self.sp32:
             self.h_l, self.g_l = self.heads, self.groups
         # OWN_ROWS=on (P.23, tt/model.py sets it): attn_out stays the chip's own rows [1, 1, S/(SP TP), H] (the
@@ -1499,6 +1502,44 @@ class TtWindowAttention:
                 device=mesh,
                 memory_config=DRAM,
             )
+        self.lead, self.zero_head = 0, None
+        if self.ext is not None:
+            self._bind_rel7(mesh, self.ext)
+        else:
+            self._own_weights(mesh, w, wdim)
+        # the sink in sparse_sdpa's units (it multiplies by the op's scale, 1 here): every head on every chip
+        sink = w["attn_sink"].float().reshape(1, 1, 1, self.heads)
+        self.sink = _upload(mesh, sink, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
+
+    def _bind_rel7(self, mesh, ext: dict) -> None:
+        """pone Ph3 (DENSE_SRC=rel7): bind rel7's resident shards (never freed by P): wq_b [1, 1, q_lora, H/TP 512],
+        wo_a [1, 1, lead + hpg 512, rank] (``lead`` zero rows first: rel7's kv "head" slot), wo_b [1, 1, rank, hidden].
+        The TP path on an own-rows model (OWN_ROWS): q_resid gathered over TP in ``_q``, ``lead`` zero columns put in
+        front of wo_a's input in ``_out_proj`` (a load-time zero block), the wo_b partials reduce-scattered by row
+        blocks in ``_out_wo`` (the chip's own rows)."""
+        g = self.geo
+        assert self.stock and self.glue, "DENSE_SRC=rel7: P's TP path is built on ROPE_IMPL=on and ATTN_GLUE=on"
+        assert self.g_l == 1, f"DENSE_SRC=rel7: one wo_a group a chip (groups {self.groups}, TP {g.tp})"
+        self.wq_b, self.wo_a, self.wo_b = ext["wq_b"], ext["wo_a"], ext["wo_b"]
+        self.lead = int(ext["lead"])
+        q_cols = self.h_l * self.d
+        assert int(self.wq_b.shape[-1]) == q_cols, (tuple(self.wq_b.shape), q_cols)
+        assert int(self.wo_a.shape[-2]) == self.lead + self.hpg * self.d, (tuple(self.wo_a.shape), self.lead)
+        assert int(self.wo_a.shape[-1]) == self.rank and int(self.wo_b.shape[-2]) == self.rank, (
+            tuple(self.wo_a.shape),
+            tuple(self.wo_b.shape),
+        )
+        self.hidden = int(self.wo_b.shape[-1])
+        if self.lead:  # (load time: the zero block wo_a's leading rows read; bf16 zeros, exact in any GEMM dtype)
+            self.zero_head = ttnn.zeros(
+                [1, 1, g.chunk // g.sp, self.lead],
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh,
+                memory_config=DRAM,
+            )
+
+    def _own_weights(self, mesh, w: dict, wdim) -> None:
         perm = torch.arange(self.d) if self.stock else deinterleave_perm(self.d, self.rd)
         # wq_b [heads * 512, q_lora] -> each head's rope rows de-interleaved -> [q_lora, heads * 512], columns split
         # over TP (chip c: heads [c H/TP, (c+1) H/TP)); bf16 exact (e4m3 x 2^k)
@@ -1522,9 +1563,6 @@ class TtWindowAttention:
         wo_b_t = wo_b.t().reshape(1, 1, -1, wo_b.shape[0]).contiguous()
         self.wo_b = _upload(mesh, wo_b_t, dense_dtype(wo_b_t, "attn.wo_b"), ttnn.TILE_LAYOUT, wdim((None, 2)))
         self.hidden = wo_b.shape[0]
-        # the sink in sparse_sdpa's units (it multiplies by the op's scale, 1 here): every head on every chip
-        sink = w["attn_sink"].float().reshape(1, 1, 1, self.heads)
-        self.sink = _upload(mesh, sink, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
 
     # ------------------------------------------------------------------ parts
     def _reshard(self, t, in_dim, out_dim):
@@ -2028,7 +2066,14 @@ class TtWindowAttention:
             dealloc(qb)
             return q_rm
         if self.glue:
-            qb = self._q_stock(q_resid, cos, sin) if self.stock else self._q_glue(q_resid, cos, sin)
+            xr = q_resid
+            if self.ext is not None and self.geo.tp > 1 and q_resid.shape[-2] == self.geo.q_rows:
+                # pone Ph3 (DENSE_SRC=rel7) on an own-rows model (ATTN_SP32): the SP row's rows for the TP
+                # projection, gathered over TP in column order (= the SP block's natural order; a data move)
+                xr = ccl.all_gather(q_resid, 2, TP_AXIS)
+            qb = self._q_stock(xr, cos, sin) if self.stock else self._q_glue(xr, cos, sin)
+            if xr is not q_resid:
+                dealloc(xr)
             qa = self._reshard(qb, in_dim=1, out_dim=2)
             if qa is not qb:
                 dealloc(qb)
@@ -2204,6 +2249,15 @@ class TtWindowAttention:
         )
         dealloc(oq)
         og = ttnn.reshape(og, [1, self.g_l, rows, self.hpg * self.d], sub_core_grids=sub_cores(og))
+        if self.zero_head is not None:  # pone Ph3 (DENSE_SRC=rel7): rel7's wo_a reads ``lead`` zero columns first
+            assert self.g_l == 1 and int(self.zero_head.shape[-2]) == rows, (
+                self.g_l,
+                tuple(self.zero_head.shape),
+                rows,
+            )
+            oz = ttnn.concat([self.zero_head, og], dim=-1, memory_config=DRAM, sub_core_grids=sub_cores())
+            dealloc(og)
+            og = oz
         # GEMM_INPUTS (FIX.7): wo_a reads bfloat8_b, the reference's fp8 q-dq of the attention output before wo_a
         oa = gemm_input(og, host_alloc.out(self.mesh, "attn.oa", og.shape, gemm_dtype()))  # (HOST_ALLOC, P.15)
         if oa is not og:
@@ -2304,6 +2358,20 @@ class TtWindowAttention:
         dealloc(yq)
         if self.geo.tp == 1:
             return z
+        if self.keep_rows:  # pone Ph3 (DENSE_SRC=rel7) on an own-rows model (OWN_ROWS): the partials summed over TP by
+            # row blocks -> the chip's own rows [1, 1, S/(SP TP), H] (mesh column c: rows [c S/(SP TP), ..) of its SP
+            # block, cols_to_rows' split), in the residual's dtype
+            out = ccl.sum_rows(self.mesh, z)
+            if out is None:  # (the fork does not fit: the TP sum, then the chip's row block)
+                full = ccl.tp_sum(self.mesh, z)
+                out = ttnn.mesh_partition(full, dim=2, cluster_axis=TP_AXIS, memory_config=DRAM)
+                dealloc(full)
+            dealloc(z)
+            if out.dtype != act_dtype():
+                oc = ttnn.typecast(out, act_dtype(), memory_config=DRAM, sub_core_grids=sub_cores_tiled(out))
+                dealloc(out)
+                out = oc
+            return out
         if self.o_sum == "reduce_scatter":
             out = ttnn.reduce_scatter(z, dim=3, cluster_axis=TP_AXIS, memory_config=DRAM)
         else:
@@ -2352,6 +2420,9 @@ class TtWindowAttention:
 
 def attention_weights(ck, layer: int) -> dict:
     p = f"layers.{layer}.attn."
+    ext = weight_source.dense(layer)  # pone Ph3 (DENSE_SRC=rel7): rel7's resident shards, no checkpoint read of them
+    if ext is not None:
+        return {"rel7": ext, "attn_sink": ck.weight(p + "attn_sink", torch.float32)}
     return {
         "wq_b": ck.weight(p + "wq_b.weight", torch.float32),
         "wo_a": ck.weight(p + "wo_a.weight", torch.float32),

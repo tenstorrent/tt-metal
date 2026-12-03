@@ -1,0 +1,538 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""G0 (pone Ph3, track tail): CPU tests of tt/p_tail.py (P computes rel7's prefill outputs for decode) and P's tt/weight_source.py,
+no device, no ttnn import (a data-carrying, aliasing fake ttnn is passed to PTail; ttnn is never imported).
+
+  * zone_plan: the chunk grid with DECODER_SKIP=exact's flags covers [start, n), the zone = the chunks holding [n - R, n), the exactness
+    rule (zone start <= n - 2668 unless it starts at position 0), refusals (R too small, a resume whose zone starts at the request start);
+  * dense shards: rel7's transform (dense_host, = tt/attention.py DSV41Attention.__init__) vs P's TP shards (P tt/attention.py
+    _own_weights, mirrored here) per chip column: wq_b / wo_b equal, wo_a = [512 zero rows; P's rows], and the zero-head adapter
+    [0 | x] @ wo_a_rel7 == x @ wo_a_P;
+  * weight_source: layer lists, sources, the provider protocol, refusals;
+  * tap ids: every tap position selected by exactly the chip that holds it in P's own-rows layout (chunk 1024 .. 5120, a tap window over
+    two chunks); stash ids = tt/prefill_taps.py's row rule on the user's mesh row only;
+  * PTail end to end on a fake 4x8 mesh: taps written into the stash (user's row, all 8 columns, == the mean of the 4 streams in fp32 then
+    bf16, as rel7's own_rows), other users / rows untouched, tap_n == n; the first token = argmax of the head on P's row n - 1 (streams +
+    pre gathered from the holding chip); prev_cs of layers 2 / 8 / 14 updated on the user's row only; no temporary left alive, the
+    caller's tensors never freed (a full-range slice is a view in the fake).
+
+    cd <tree> && PYTHONPATH=<tree> pytest --noconftest -q models/demos/blackhole/deepseek_v41_flash/tests/test_p_tail_cpu.py
+"""
+
+import types
+
+import pytest
+import torch
+
+from models.demos.blackhole.deepseek_v41_flash.tt import p_tail as PT
+
+ROWS, COLS = 4, 8
+raises = pytest.raises  # allow-pytest.raises: run with --noconftest (CPU, no repo conftest fixtures)
+
+
+# ==================================================================================================== fake ttnn (data-carrying, aliasing)
+class _Buf:
+    n = 0
+
+    def __init__(self):
+        _Buf.n += 1
+        self.uid, self.alive = _Buf.n, True
+
+
+class _T:
+    def __init__(self, d, dtype, layout, buf=None, host=False, fake=None):
+        self.d, self.dtype, self.layout, self.host = d, dtype, layout, host
+        self.buf = buf or _Buf()
+        if fake is not None and not host:
+            fake.live[self.buf.uid] = self
+
+    @property
+    def shape(self):
+        return tuple(next(iter(self.d.values())).shape)
+
+    def is_allocated(self):
+        return self.buf.alive
+
+    def buffer_address(self):
+        return self.buf.uid
+
+
+def _bf(x):
+    return x.to(torch.bfloat16).to(torch.float32)
+
+
+class FakeTT(types.ModuleType):
+    ROW_MAJOR_LAYOUT, TILE_LAYOUT, DRAM_MEMORY_CONFIG = "rm", "tile", "dram"
+    uint32, int32, bfloat16, bfloat8_b, float32 = "u32", "i32", "bf16", "bfp8", "f32"
+
+    def __init__(self):
+        super().__init__("ttnn")
+        self.live = {}
+
+    def _keys(self):
+        return [(r, c) for r in range(ROWS) for c in range(COLS)]
+
+    def _new(self, d, dtype, layout, buf=None):
+        return _T(d, dtype, layout, buf=buf, fake=self)
+
+    def _need(self, *ts):
+        for t in ts:
+            if isinstance(t, _T):
+                assert t.is_allocated(), "read of a freed tensor"
+
+    @staticmethod
+    def _round(x, dtype):
+        return _bf(x) if dtype == "bf16" else x
+
+    # ---- construction
+    def ReplicateTensorToMesh(self, md):
+        return ("rep",)
+
+    def ShardTensor2dMesh(self, md, dims, mesh_shape):
+        return ("shard", tuple(dims))
+
+    def from_torch(self, x, dtype=None, layout=None, device=None, memory_config=None, mesh_mapper=None):
+        d = {}
+        for r, c in self._keys():
+            v = x.clone().float() if dtype not in ("u32", "i32") else x.clone().long()
+            if dtype == "u32":  # (an int32 host tensor uploaded as uint32: -1 is 0xFFFFFFFF on the device)
+                v = v & 0xFFFFFFFF
+            if mesh_mapper is not None and mesh_mapper[0] == "shard":
+                d0, d1 = mesh_mapper[1]
+                if d0 is not None:
+                    v = v.chunk(ROWS, dim=d0)[r]
+                if d1 is not None:
+                    v = v.chunk(COLS, dim=d1)[c]
+            d[(r, c)] = self._round(v.clone(), dtype)
+        if device is None:
+            return _T(d, dtype, layout, host=True)
+        return self._new(d, dtype, layout)
+
+    def copy_host_to_device_tensor(self, host, dev):
+        self._need(dev)
+        for k in dev.d:
+            assert dev.d[k].shape == host.d[k].shape
+            dev.d[k].copy_(host.d[k])
+
+    # ---- data ops
+    def slice(self, t, a, b):
+        self._need(t)
+        full = all(x == 0 for x in a) and tuple(b) == t.shape
+        idx = tuple(slice(x, y) for x, y in zip(a, b))
+        if full:  # (a view of its input, as ttnn's full-range slice)
+            return self._new({k: v[idx] for k, v in t.d.items()}, t.dtype, t.layout, buf=t.buf)
+        return self._new({k: v[idx].clone() for k, v in t.d.items()}, t.dtype, t.layout)
+
+    def typecast(self, t, dtype):
+        self._need(t)
+        return self._new({k: self._round(v.clone(), dtype) for k, v in t.d.items()}, dtype, t.layout)
+
+    def _bin(self, a, b, op, output_tensor=None):
+        self._need(a, b)
+        bd = b.d if isinstance(b, _T) else None
+        res = {k: self._round(op(v, bd[k] if bd is not None else b), a.dtype) for k, v in a.d.items()}
+        if output_tensor is not None:
+            self._need(output_tensor)
+            for k in output_tensor.d:
+                output_tensor.d[k].copy_(res[k])
+            return output_tensor
+        return self._new(res, a.dtype, a.layout)
+
+    def add(self, a, b, output_tensor=None):
+        return self._bin(a, b, lambda x, y: x + y, output_tensor)
+
+    def multiply(self, a, b, output_tensor=None):
+        return self._bin(a, b, lambda x, y: x * y, output_tensor)
+
+    def neg(self, a):
+        self._need(a)
+        return self._new({k: -v for k, v in a.d.items()}, a.dtype, a.layout)
+
+    def to_layout(self, t, layout):
+        self._need(t)
+        return self._new({k: v.clone() for k, v in t.d.items()}, t.dtype, layout)
+
+    def reshape(self, t, shape):
+        self._need(t)
+        return self._new({k: v.reshape(shape) for k, v in t.d.items()}, t.dtype, t.layout, buf=t.buf)
+
+    def concat(self, ts, dim):
+        self._need(*ts)
+        return self._new({k: torch.cat([t.d[k] for t in ts], dim=dim) for k in ts[0].d}, ts[0].dtype, ts[0].layout)
+
+    def embedding(self, ids, table, layout=None, dtype=None):
+        self._need(ids, table)
+        out = {}
+        for k in table.d:
+            tab = table.d[k].reshape(-1, table.d[k].shape[-1])
+            out[k] = tab[ids.d[k].reshape(-1).long()].reshape(1, -1, tab.shape[-1]).clone()
+        return self._new(out, dtype or table.dtype, layout or table.layout)
+
+    def repeat(self, t, reps):
+        self._need(t)
+        return self._new({k: v.repeat(*reps) for k, v in t.d.items()}, t.dtype, t.layout)
+
+    def copy(self, src, dst):
+        self._need(src, dst)
+        for k in dst.d:
+            dst.d[k].copy_(src.d[k].reshape(dst.d[k].shape))
+
+    def clone(self, t):
+        return self.to_layout(t, t.layout)
+
+    def deallocate(self, t):
+        assert t.is_allocated(), "double free"
+        t.buf.alive = False
+        self.live.pop(t.buf.uid, None)
+
+    def get_device_tensors(self, t):
+        return [_T({(0, 0): t.d[k]}, t.dtype, t.layout, host=True) for k in self._keys()]
+
+    def to_torch(self, t):
+        return t.d[(0, 0)]
+
+
+class FakeCC:
+    """the mesh collectives on the fake: gather over an axis (concat in axis order), allsum over every chip"""
+
+    SP, TP = 0, 1
+
+    def __init__(self, tt):
+        self.tt = tt
+
+    def gather(self, t, dim, axis):
+        self.tt._need(t)
+        out = {}
+        for r, c in t.d:
+            src = [t.d[(r, cc)] for cc in range(COLS)] if axis == self.TP else [t.d[(rr, c)] for rr in range(ROWS)]
+            out[(r, c)] = torch.cat(src, dim=dim)
+        return self.tt._new(out, t.dtype, t.layout)
+
+    def allsum(self, t):
+        self.tt._need(t)
+        tot = sum(v for v in t.d.values())
+        return self.tt._new({k: FakeTT._round(tot.clone(), t.dtype) for k in t.d}, t.dtype, t.layout)
+
+
+# ==================================================================================================== zone plan
+@pytest.mark.parametrize("chunk", [1024, 2048, 3072, 4096, 5120])
+@pytest.mark.parametrize(
+    "n", [1, 200, 2667, 2668, 3072, 3073, 5119, 5120, 5121, 9000, 10240 + 33, 65536 + 4095, 1048000]
+)
+def test_zone_plan(n, chunk):
+    R = 3072
+    plan = PT.zone_plan(n, chunk, R=R)
+    assert plan[0][0] == 0 and plan[-1][1] == n
+    assert all(plan[i][1] == plan[i + 1][0] for i in range(len(plan) - 1))
+    assert all(lo % chunk == 0 and hi - lo <= chunk for lo, hi, _ in plan)
+    z = max(0, n - R)
+    for lo, hi, last in plan:
+        assert (last is None) == (hi > z), (lo, hi, last, z)
+        assert last in (None, False)
+    zone = [lo for lo, _, last in plan if last is None]
+    assert zone and zone[0] <= z and (zone[0] == 0 or zone[0] <= n - 2668)
+    # the zone is contiguous to the end
+    assert all(last is None for _, _, last in plan[len(plan) - len(zone) :])
+
+
+def test_zone_plan_refusals():
+    with raises(ValueError, match="R .* too small|exact_rows"):
+        PT.zone_plan(20000, 1024, R=2048)  # zone start 17920 > 20000 - 2668
+    with raises(ValueError, match="TODO\\(Ph2\\)"):
+        PT.zone_plan(10000, 5120, R=3072, start=8192)  # a resume whose zone starts at the request's start
+    # a resume with the zone past the start: fine
+    plan = PT.zone_plan(30000, 5120, R=3072, start=8192)
+    assert plan[0] == (8192, 13312, False) and plan[-1][2] is None
+
+
+# ==================================================================================================== dense shards (F4) + adapter
+def _p_tp_shards(wq_b, wo_a, wo_b, heads, d, groups, rank, cols):
+    """P's TP path upload (tt/attention.py TtWindowAttention._own_weights, ROPE_IMPL=on: checkpoint order) split per chip column"""
+    wq_b_t = wq_b.float().view(heads, d, -1).reshape(heads * d, -1).t().reshape(1, 1, -1, heads * d)
+    wo_a_t = wo_a.float().view(groups, rank, -1).transpose(1, 2).unsqueeze(0)  # [1, G, hpg d, rank]
+    wo_b_t = wo_b.float().t().reshape(1, 1, -1, wo_b.shape[0])
+    return wq_b_t.chunk(cols, 3), wo_a_t.chunk(cols, 1), wo_b_t.chunk(cols, 2)
+
+
+def test_dense_shards_match_p_tp_path():
+    torch.manual_seed(0)
+    heads, d, groups, rank, q_lora, dim = 16, 64, 8, 32, 48, 96
+    bf = lambda *s: torch.randn(*s).bfloat16().float()  # noqa: E731
+    wq_b, wo_a, wo_b = bf(heads * d, q_lora), bf(groups * rank, heads * d // groups), bf(dim, groups * rank)
+    wq, wa, wb = PT.dense_host(wq_b, wo_a, wo_b, n_heads=heads, head_dim=d, groups=groups, rank=rank)
+    pq, pa, pb = _p_tp_shards(wq_b, wo_a, wo_b, heads, d, groups, rank, COLS)
+    for c, (dq, da, db) in enumerate(
+        zip(PT.chip_shards(wq, 3, COLS), PT.chip_shards(wa, 3, COLS), PT.chip_shards(wb, 2, COLS))
+    ):
+        assert torch.equal(dq, pq[c]), c
+        assert torch.equal(db, pb[c]), c
+        assert torch.equal(da[..., :d, :], torch.zeros_like(da[..., :d, :])), c  # rel7's lead rows: zero
+        assert torch.equal(da[..., d:, :], pa[c]), c
+        # the adapter: P's wo_a input with one zero head in front, times rel7's shard == P's own product
+        x = bf(1, 1, 40, heads // COLS * d)
+        xz = torch.cat([torch.zeros(1, 1, 40, d), x], dim=-1)
+        assert torch.allclose(xz @ da, x @ pa[c], rtol=0, atol=1e-4)
+
+
+# ==================================================================================================== weight_source
+def test_weight_source(monkeypatch):
+    from models.demos.deepseek_v41_flash_d_p.tt import weight_source as WS
+    from models.demos.deepseek_v41_flash_d_p.tt.settings import settings
+
+    settings.thaw()
+    assert WS.parse_layers("21-39") == frozenset(range(21, 40))
+    assert WS.parse_layers("0-3, 20") == frozenset([0, 1, 2, 3, 20]) and WS.parse_layers("") == frozenset()
+    for k in (
+        "DS41_DENSE_SRC",
+        "DS41_DENSE_SRC_LAYERS",
+        "DS41_EXPERTS_SRC",
+        "DS41_EXPERTS_SRC_LAYERS",
+        "DS41_ROPE_SRC",
+    ):
+        monkeypatch.delenv(k, raising=False)
+    prev = WS.install(None)
+    try:
+        assert all(WS.dense(i) is None and WS.experts(i) is None for i in range(40)) and WS.rope("yarn") is None
+        monkeypatch.setenv("DS41_DENSE_SRC", "rel7")
+        assert [WS.dense_source(i) for i in (0, 20, 21, 39)] == ["own", "own", "rel7", "rel7"]
+        with raises(RuntimeError, match="no rel7 weight provider"):
+            WS.dense(21)
+
+        class Prov:
+            def dense(self, L):
+                return {"wq_b": ("q", L), "wo_a": ("a", L), "wo_b": ("b", L), "lead": 512}
+
+            def experts(self, L):
+                return {"w0_w1": ("w01", L), "w2": ("w2", L)}
+
+        WS.install(Prov())
+        assert WS.dense(20) is None and WS.dense(22)["wq_b"] == ("q", 22) and WS.dense(22)["lead"] == 512
+        monkeypatch.setenv("DS41_DENSE_SRC_LAYERS", "21,22")
+        assert WS.dense(23) is None and WS.dense(21) is not None
+        monkeypatch.setenv("DS41_EXPERTS_SRC", "rel7")
+        assert all(WS.experts(i)["w2"] == ("w2", i) for i in (0, 20, 39))  # D5: every layer by default
+        monkeypatch.setenv("DS41_ROPE_SRC", "rel7")
+        with raises(NotImplementedError):
+            WS.rope("yarn")
+        with raises(ValueError):
+            monkeypatch.setenv("DS41_DENSE_SRC", "bogus")
+            WS.dense_source(21)
+    finally:
+        WS.install(prev)
+
+
+# ==================================================================================================== tap ids
+@pytest.mark.parametrize("chunk", [1024, 2048, 5120])
+@pytest.mark.parametrize("n_off", [1, 50, 127, 128, 129, 300])
+def test_tap_select_ids(chunk, n_off):
+    """every tap position in the chunk is selected by exactly the chip holding it (own rows: block r TP + c), at its local row"""
+    B = PT.own_block(chunk, ROWS, COLS)
+    for start in (0, chunk):
+        n = start + n_off  # the prompt ends n_off into the chunk at start (the taps may reach into the chunk before)
+        if n_off > chunk:
+            continue
+        for lo in sorted({start - chunk, start} - {-chunk}):
+            hi = lo + chunk
+            ids = PT.tap_select_ids(n, lo, min(hi, n), chunk, ROWS, COLS)
+            pos = torch.arange(n - 128, n)
+            inside = (pos >= max(lo, 0)) & (pos < min(hi, n))
+            if not bool(inside.any()):
+                assert ids is None
+                continue
+            for j in range(128):
+                holders = [(r, c) for r in range(ROWS) for c in range(COLS) if int(ids[r, c, j]) != B]
+                if not bool(inside[j]):
+                    assert holders == [], (j, holders)
+                    continue
+                o = int(pos[j]) - lo
+                q = o // B
+                assert holders == [(q // COLS, q % COLS)], (j, holders)
+                assert int(ids[q // COLS, q % COLS, j]) == o % B
+
+
+def test_tap_stash_ids_rule():
+    """stash row of piece c of position p of user (row r, ud) = 10 (ud 128 + p % 128) + c (tt/prefill_taps.py), user's mesh row only"""
+    U, n, user = 2, 1000, 5
+    ids = PT.tap_stash_ids(n, user, U, ROWS)
+    r, ud = user // U, user % U
+    assert (ids[[x for x in range(ROWS) if x != r]] == PT.SKIP).all()
+    row = ids[r].reshape(128, 10)
+    for j in range(128):
+        p = n - 128 + j
+        assert row[j].tolist() == [10 * (ud * 128 + p % 128) + c for c in range(10)]
+    short = PT.tap_stash_ids(40, 1, U, ROWS)[0].reshape(128, 10)
+    assert (short[:88] == PT.SKIP).all() and (short[88:] != PT.SKIP).all()
+
+
+# ==================================================================================================== PTail end to end on the fake mesh
+class _H:
+    def __init__(self, streams, pre):
+        self.streams, self.pre = streams, pre
+
+
+def _own(tt, X, chunk, dtype):
+    """natural rows [chunk, W] -> P's own rows on the fake mesh (chip (r, c) = block r TP + c)"""
+    B = chunk // (ROWS * COLS)
+    d = {
+        (r, c): tt._round(X[(r * COLS + c) * B : (r * COLS + c + 1) * B].reshape(1, 1, B, -1).clone(), dtype)
+        for r in range(ROWS)
+        for c in range(COLS)
+    }
+    return tt._new(d, dtype, "tile")
+
+
+def _sp_rows(tt, X, chunk):
+    """natural rows [chunk, W] -> the SP row layout replicated over TP (the compressor projection p)"""
+    S = chunk // ROWS
+    d = {(r, c): X[r * S : (r + 1) * S].reshape(1, 1, S, -1).clone() for r in range(ROWS) for c in range(COLS)}
+    return tt._new(d, "f32", "tile")
+
+
+class _Head:
+    """rel7's head on the fake: collapse (pre @ streams) -> logits = y @ Wv (full vocab on every chip: the sampler / gather are trivial)"""
+
+    def __init__(self, tt, D, V=97):
+        self.tt, self.Wv = tt, torch.randn(D, V)
+
+    def forward(self, streams, pre):
+        assert streams.shape == (1, 1, 4, streams.shape[-1]) and pre.shape == (1, 1, 1, 4), (streams.shape, pre.shape)
+        return self.tt._new(
+            {k: (pre.d[k][0, 0] @ streams.d[k][0, 0] @ self.Wv).reshape(1, 1, 1, -1) for k in streams.d}, "f32", "tile"
+        )
+
+    def sample_global(self, logits, mc, ccl):
+        return self.tt._new({k: v.reshape(-1).argmax().reshape(1, 1).float() for k, v in logits.d.items()}, "u32", "rm")
+
+    def gather_logits(self, logits):
+        return torch.stack([logits.d[(r, 0)].reshape(-1) for r in range(ROWS)])
+
+
+@pytest.mark.parametrize("chunk,n", [(5120, 5120 * 2 + 77), (1024, 1024 * 3 + 64), (2048, 2048 + 2048), (5120, 100)])
+def test_ptail_end_to_end(chunk, n):
+    torch.manual_seed(1)
+    tt = FakeTT()
+    cc = FakeCC(tt)
+    D, U, user = 1024, 2, 5  # (D small: 2 stash pieces a token; the logic is width-free)
+    pieces = D // PT.ROW_W
+    S10 = U * 128 * pieces
+    m = types.SimpleNamespace(md=types.SimpleNamespace(shape=(ROWS, COLS)), U=U, tap_n={}, mc=None, ccl=None)
+    m.sink = types.SimpleNamespace(
+        taps=types.SimpleNamespace(
+            Ud=U,
+            S10=S10,
+            stash=tt.from_torch(
+                torch.zeros(ROWS, 1, 3 * S10, PT.ROW_W),
+                dtype="bf16",
+                layout="rm",
+                device=1,
+                mesh_mapper=("shard", (0, None)),
+            ),
+        )
+    )
+    cs0 = torch.randn(1, 1, ROWS * U, 1024)
+    m.attns = {
+        L: types.SimpleNamespace(
+            prev_cs=tt.from_torch(cs0.clone(), dtype="f32", layout="tile", device=1, mesh_mapper=("shard", (2, None)))
+        )
+        for L in (2, 8, 14)
+    }
+    m.attns[20] = types.SimpleNamespace()
+    m.head = _Head(tt, D)
+    tail = PT.PTail(m, chunk, tt=tt, cc=cc, d_model=D)
+
+    def scatter(stash, src, ids, base_offset=0):
+        tt._need(stash, src, ids)
+        for k in stash.d:
+            for i, v in enumerate(ids.d[k].reshape(-1).tolist()):
+                if v != PT.SKIP:
+                    stash.d[k][0, 0, v + base_offset] = src.d[k][0, 0, i]
+
+    tail.scatter = scatter
+    persistent = set(tt.live)
+    # the request's natural-order data
+    streams = {L: _bf(torch.randn(-(-n // chunk) * chunk, 4 * D)) for L in PT.TAP_LAYERS}
+    last_streams = _bf(torch.randn(-(-n // chunk) * chunk, 4 * D))
+    pre = torch.randn(-(-n // chunk) * chunk, 24)
+    proj = {L: torch.randn(-(-n // chunk) * chunk, 1024) for L in (2, 8, 14)}
+    plan = PT.zone_plan(n, chunk, R=3072)
+    tail.bind(user, n)
+    out = None
+    for lo, hi, last in plan:
+        for L in (2, 8, 14):
+            p = _sp_rows(tt, proj[L][lo : lo + chunk], chunk)
+            tail.proj_rows(L, p, lo)
+            tt.deallocate(p)
+        for L in PT.TAP_LAYERS:
+            h = _H(_own(tt, streams[L][lo : lo + chunk], chunk, "bf16"), None) if last is None else object()
+            tail.layer_in(L, h, lo, hi)
+            if last is None:
+                assert h.streams.is_allocated()
+                tt.deallocate(h.streams)
+        if lo == plan[-1][0]:
+            out = _H(
+                _own(tt, last_streams[lo : lo + chunk], chunk, "bf16"), _own(tt, pre[lo : lo + chunk], chunk, "f32")
+            )
+    tok, row = tail.finish(out, plan[-1][0])
+    assert out.streams.is_allocated() and out.pre.is_allocated()  # (the caller's: never freed by the sink)
+    tt.deallocate(out.streams)
+    tt.deallocate(out.pre)
+    assert set(tt.live) == persistent, f"temporaries left: {len(set(tt.live) - persistent)}"
+    # ---- taps: the user's mesh row, all columns; nothing else written
+    r, ud = user // U, user % U
+    assert m.tap_n == {user: n}
+    for li, L in enumerate(PT.TAP_LAYERS):
+        x = streams[L]
+        for j in range(128):
+            p = n - 128 + j
+            if p < 0:
+                continue
+            want = _bf((((x[p, :D] + x[p, D : 2 * D]) + (x[p, 2 * D : 3 * D] + x[p, 3 * D :])) * 0.25))
+            base = li * S10 + pieces * (ud * 128 + p % 128)
+            for c in range(COLS):
+                got = tt.to_torch(tt.get_device_tensors(m.sink.taps.stash)[r * COLS + c])[
+                    0, 0, base : base + pieces
+                ].reshape(-1)
+                assert torch.equal(got, want), (li, j, c)
+    written = 0
+    for k, v in m.sink.taps.stash.d.items():
+        nz = v.abs().sum(-1).ne(0).sum().item()
+        if k[0] != r:
+            assert nz == 0, k
+        else:
+            written = max(written, nz)
+    assert written <= 3 * min(n, 128) * pieces
+    # ---- first token: the head on row n - 1 (streams + pre of the holding chip)
+    y = pre[n - 1, :4] @ last_streams[n - 1].reshape(4, D)
+    assert tok == int((y @ m.head.Wv).argmax()) and row is None
+    # ---- prev_cs: the user's row = the projection row n - 1, every other row unchanged
+    for L in (2, 8, 14):
+        for k, v in m.attns[L].prev_cs.d.items():
+            ref = cs0[0, 0, k[0] * U : (k[0] + 1) * U].clone()
+            if k[0] == r:
+                ref[ud] = proj[L][n - 1]
+            assert torch.equal(v[0, 0], ref), (L, k)
+    # ---- the buffers are zero again for the next request
+    assert all(float(b.d[(0, 0)].abs().sum()) == 0 for b in tail.tap_buf)
+
+
+def test_ptail_refuses_missing_prev_cs_row():
+    tt = FakeTT()
+    m = types.SimpleNamespace(md=types.SimpleNamespace(shape=(ROWS, COLS)), U=2, tap_n={}, mc=None, ccl=None, sink=None)
+    m.attns = {
+        2: types.SimpleNamespace(
+            prev_cs=tt.from_torch(
+                torch.zeros(1, 1, ROWS * 2, 1024),
+                dtype="f32",
+                layout="tile",
+                device=1,
+                mesh_mapper=("shard", (2, None)),
+            )
+        )
+    }
+    m.head = _Head(tt, 1024)
+    tail = PT.PTail(m, 1024, tt=tt, cc=FakeCC(tt), d_model=1024)
+    assert tail.tap_buf == [] and tail.cs_layers == (2,)
+    tail.bind(0, 1000)
+    out = _H(_own(tt, _bf(torch.randn(1024, 4096)), 1024, "bf16"), _own(tt, torch.randn(1024, 24), 1024, "f32"))
+    with raises(RuntimeError, match="no projection row of layer 2"):
+        tail.finish(out, 0)
