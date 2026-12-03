@@ -1,4 +1,4 @@
-Task 1252, step 1: which clip lengths and picture sizes the two-pass recipe takes (written 2026-12-03 11:40 PST)
+Task 1252, step 1: which clip lengths and picture sizes the two-pass recipe takes (written 2026-12-03 11:10 PST; an earlier copy of this line said 11:40 PST, a wrong guess: the commit is stamped 11:10 PST)
 
 Question (sulphur's note ca203fcad80790a4): with the recipe's five per-request keys set
 (MINIMAX_H3_SAMPLER=lcm, MINIMAX_H3_LOWRES_STEPS=8, MINIMAX_H3_LOWRES_SCALE=2/3, MINIMAX_H3_LOWRES_UPSCALE=learned,

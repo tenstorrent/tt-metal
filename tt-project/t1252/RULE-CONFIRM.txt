@@ -1,0 +1,63 @@
+Task 1252, RULE-CONFIRM: how each cell of the two-pass confirmation is read
+Written 2026-12-03 11:26 PST, before any clip of this task is rendered or opened. Never rewritten after a result;
+a later correction is added below a dated line, the text above it stays.
+
+CELLS (4): start picture and text job, for ErosMax (v1t) and Mystic 0.25 (v1tm025). One blx04 job per model, one
+model load; in it a warm-up clip then the read clip for each cell. Arm 2p: LCM, 8 forwards at 896x512, the learned
+upscaler, 3 refine forwards at 1344x768; 10 s (243 frames asked), seed 44. Start picture: hedgehog ex4
+(/home/smarton/fasth3/data/t1236/frames/ex4-first.png, 1344x768). Text job: the same prompt (cases.json "ex4",
+sha256 f5588a0c87f7...), no picture.
+Tree: the ltx-rt head 51a4e808fa4c set like the served commit 3159993419c8 (step 3 route (b): compiled sources
+differ between the two commits, so the served commit's Python cannot run on the build we have, and no new build is
+allowed): H3_VAE_ENCODER_BF16=1 at load plus serving's explicit load switches. Every row is labelled
+"head tree set like the served commit". No row of this task is a run of the served commit itself.
+
+PASS for a cell = all of
+  P1 the job ends with exit 0 and the clip's record has no error and no warning from the driver's own checks;
+  P2 the read clip's log shows the three stages: "low-res first stage: 8 of 8 forwards at latent 32x56", "learned
+     latent upscale", "refine pass: 3 forwards from sigma 0.813"; and 11 forwards ran (8 + 3);
+  P3 frames 0, 8, 24 and 120 of the export are a normal picture by look: no blank frame, no noise frame, no tile
+     seam (a straight line or brightness step on the 4x8 mesh grid or the upscaler's tiles), no doubled or torn
+     picture. The look is on full frames at native size and on a contact sheet. A text job's content is free (no
+     picture to match): only "a normal picture of the prompt's scene" is asked.
+MISS = any of P1-P3 fails; the failing line is quoted. A cell whose job died for a reason of the box (preempt, kill,
+device fault, broker timeout before the clip) is "not run", and may be repeated once in the third job.
+Warm-up clips are not read for P3; their records are used for the W line (what the second request compiled or
+re-traced: trace captures and program cache misses of the read clip, counted from the log; no time figure).
+
+START-PICTURE CELLS, also (reported beside task 1236's two-pass clip of the same model and seed, which ran the head
+tree with the float32 start-picture encode: clips/v1t-ex4s-10-f8-2p-s44.mp4 and v1tm025-ex4s-10-f8-2p-s44.mp4 in
+/home/smarton/fasth3/private/two-pass-erosmax/):
+  L  luma: mean Y of the frame minus mean Y of the start picture, grey levels, whole frame, frames 0, 8, 24, 120
+     (chat-run method.py's "mean", the number in task 1236's table: ErosMax -3.9 / -3.3 / -4.7 / -4.5,
+     Mystic 0.25 -4.2 / -4.0 / -4.8 / -4.1).
+  D  detail at two scales, at native 1344x768 on the Y plane (TV range scaled to 0..255), as task 1249's rule
+     defines them: hair(f) = mean of (Y - blur(Y, sigma 0.8))^2; edge(f) = mean of (blur(Y, 0.8) - blur(Y, 3.0))^2;
+     each as a share of the start picture's, frames 0, 8, 24, 120, whole frame and fur window (x 256..431,
+     y 464..639). Task 1236's two clips are measured by the same script (tt-project/t1252/measure1252.py) after
+     this rule is committed; their numbers are not known to me now. With crops of the fur window and of the sign
+     text window (1150,300,192) at the four frames, both clips side by side.
+  F  still-pixel flicker (method.py's "still"), beside task 1236's: ErosMax two-pass 0.308. Reported, not judged.
+  "same" = at every one of the four frames the luma offset is within 1.0 grey level of task 1236's clip, and every
+     hair and edge share (whole frame; fur window where the hedgehog is in it in both clips) is within 10% of task
+     1236's (ratio 0.90 to 1.10). Mystic: both of task 1236's Mystic clips leave the start framing, so frames 24
+     and 120 are read for "same" only if the framing of the two clips still matches by look; else frames 0 and 8.
+  "differs" = anything else; the rows that differ are named with direction and size (darker / lighter by N grey
+     levels, softer / sharper by N%). A start-picture cell that passes P1-P3 and differs is reported as
+     "pass, differs from the head clip: ..."; it is not a miss and it is not dropped. If the first frames are more
+     than 3 grey levels darker than task 1236's or the hair share at frame 0 or 8 is under 0.75 of task 1236's, the
+     line says "worse than the head clip at the start" in those words.
+  What a difference means: the two clips share the tree, the build, the weights, the noise and the switches, and
+  differ in the start-picture encode's number format (bfloat16 here as on the served commit, float32 in task
+  1236's). A difference is the effect of that one switch on this clip. It does not cover what no switch can set:
+  the compiled sources of the main merge between the commits, the load order (residency manager) and the tracing
+  self-copy; those are listed in CONFIRM.txt as not covered.
+
+TEXT CELLS, also: hair(f) and edge(f) as absolute values (whole frame, frames 0, 8, 24, 120) beside the same
+model's start-picture clip's absolute values, and the frame's mean Y. Reported, not judged: no conditioning picture.
+
+SOUND: the clip's sound is the first pass's. Reported: present or silent (RMS of the waveform). Not judged here.
+NOT RUN IN THIS CHECK: VBench (the first-pass numbers and the look only; said in the table), PSNR/PCC against a
+dense or CPU clip, other lengths or sizes, references, first+last frames, other seeds or scenes, the served
+commit's own compiled code. Export: x264 veryfast crf 17, yuv420p, TV-range tags, 24 fps, no sharpen, from the
+job's lossless frames, sound AAC 192k (the served stream recipe); all measures on that export.
