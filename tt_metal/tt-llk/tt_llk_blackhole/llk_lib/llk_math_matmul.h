@@ -43,7 +43,7 @@ extern std::uint32_t llk_assert_matmul_row_mop_rt_dim;
 inline void matmul_row_mop_set_next_tile_addrmod(const std::uint32_t ct_dim, const std::uint32_t rt_dim)
 {
     const bool reuse_a                   = ct_dim >= rt_dim;
-    const std::uint32_t dest_tile_stride = (reuse_a ? 1 : ct_dim) << DstTileSizeLog2[DstTileShape::Tile32x32];
+    const std::uint32_t dest_tile_stride = (reuse_a ? 1 : ct_dim) << DstTileSizeLog2[to_underlying(DstTileShape::Tile32x32)];
     LLK_ASSERT(dest_tile_stride <= DEST_INCR_MASK, "matmul row MOP: the DEST step to the next tile does not fit the dest increment");
     const addr_mod_t next_tile {
         .srca     = {.incr = 0, .clr = 1, .cr = 1},
