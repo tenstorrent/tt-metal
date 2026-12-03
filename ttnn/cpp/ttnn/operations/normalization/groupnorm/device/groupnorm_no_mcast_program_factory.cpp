@@ -1480,7 +1480,7 @@ tt::tt_metal::ProgramDescriptor GroupNormDeviceOperation::GroupNormNoMcastProgra
     desc.cbs.push_back(std::move(ex2pe_desc));
 
     // Welford row_stats_normalize: per-channel mean and 1/std rows for each of the core's tile columns.
-    if (use_welford && !fp32_sfpu_normalizer && num_channels_per_group < tile_width) {
+    if (groupnorm_uses_row_stats_cb(use_welford, fp32_sfpu_normalizer, num_channels_per_group, tile_width)) {
         constexpr uint32_t row_stats_cb_index = tt::CBIndex::c_1;
         desc.cbs.push_back(CBDescriptor{
             .total_size = 2 * per_core_Nt * single_tile_size,
