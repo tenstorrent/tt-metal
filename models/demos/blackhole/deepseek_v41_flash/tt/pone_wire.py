@@ -90,6 +90,11 @@ def composed_flags(environ=None):
             "first token / logits read non-blocking behind the head, one wait at the step's end",
         ),
         (
+            "PONE_STORE_IDS_DATA",
+            "1",
+            "every per-chunk value of the store's ops is device data; with it the k_head write is issued every chunk (23aa6ff85be)",
+        ),
+        (
             "PONE_WIRE_RING_LOADER",
             "1",
             "store ST-3: the resume carry loader built at boot (used only on a resume / switch)",
@@ -366,15 +371,19 @@ class PoneBackend:
 
     # ---- PBackend --------------------------------------------------------------------------------------------------------------------------
     def resume_ok(self):
-        """Phase A: P reads its own slab between chunks, so a start at h > 0 cannot read [0, h) from the store (ST-2 / ST-3): no hits."""
-        return False
+        """Phase A (default): P reads its own slab between chunks, so a start at h > 0 cannot read [0, h) from the store: no hits.
+        PONE_WIRE_RESUME=1 (Phase B: store's views + ST-3 carries + tail's row 6; default off): a request begins at the hit's h.
+        """
+        return os.environ.get("PONE_WIRE_RESUME", "0") == "1"
 
     def begin(self, user, rid, start, total, nocommit):
         u, start, total = int(user), int(start), int(total)
         if u in self.req:
             raise RuntimeError(f"pone wire: user {u} begins request {rid} while it holds request {self.req[u].rid}")
-        if start > 0:
-            # (a start the APC did not honour as a hit, or no APC: Phase A computes from 0; PPrefill re-plans a text request from 0 (A-10))
+        # (resume_ok: the request begins at the hit's h (the store bound at h, r.start = h for tail's zone_flag with carry_from, apc row 6);
+        # else a start > 0 the APC did not honour as a hit: Phase A computes from 0, PPrefill re-plans a text request from 0 (A-10))
+        h = start if (start > 0 and self.resume_ok()) else 0
+        if start > 0 and h == 0:
             self.log(f"pone wire: request {rid} on user {u} asked to start at {start}: Phase A computes it from 0")
         if not self.free_slots:
             busy = {b: r.rid for b, r in self.req.items()}
@@ -386,13 +395,13 @@ class PoneBackend:
             raise ValueError(f"pone wire: request {rid} has {total} tokens, P is built for {maxp} (P7_P_MAXSEQ)")
         slot = self.free_slots.pop(0)
         try:
-            self.store.bind(u, None, 0, total, True)
+            self.store.bind(u, None, h, total, True)
         except BaseException:
             self.free_slots.insert(0, slot)
             raise
-        self.req[u] = _Req(rid, slot, total, nocommit)
+        self.req[u] = _Req(rid, slot, total, nocommit, start=h)
         self.stats["requests"] += 1
-        return 0
+        return h
 
     def _ids(self, r, tokens):
         if r.ids is None:

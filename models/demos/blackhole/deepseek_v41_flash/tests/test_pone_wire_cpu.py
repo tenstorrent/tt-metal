@@ -469,6 +469,7 @@ def test_compose_env_off_and_on(env):
         and e["PONE_P_IND_FABRIC"] == "1"
         and e["PONE_P_IND_CARRY"] == "1"
         and e["PONE_STORE_KEY_IDS"] == "refresh"
+        and e["PONE_STORE_IDS_DATA"] == "1"
         and e["DS41_TP_WO_A_K0"] == "on"
         and e["PONE_TAIL_STAIR"] == "split"
         and e["PONE_WIRE_RING_LOADER"] == "1"
@@ -858,6 +859,32 @@ def test_resume_hooks_forward_to_p_and_part_b_sets_carry_from(env, monkeypatch, 
     assert seen[-1] == (0, 1024)
     with expect_error(RuntimeError, "bound to user"):
         be.put_carry(2, 21, "rows", 1024)
+
+
+def test_resume_at_h_keeps_the_start_and_zone_flag_needs_part_b(env, monkeypatch, expect_error):
+    """PONE_WIRE_RESUME=1 (Phase B): begin at a hit's h binds the store at h, returns h and the request starts at h; a short suffix
+    (< 2668) whose zone starts at h is refused by tail's zone_flag unless the decoder carry (part B) was restored at h (row 6,
+    PONE_TAIL_RESUME_B=1); Phase A (default) computes the same request from 0"""
+    monkeypatch.setenv("PONE_TAIL_RESUME_B", "1")
+    n, h = 2 * CH + 1000, 2 * CH
+    ft, m, p, st, tl, be = mk()
+    assert be.resume_ok() is False and be.begin(1, "a", h, n, False) == 0 and be.req[1].start == 0  # (Phase A: from 0)
+    be.drop(1)
+    monkeypatch.setenv("PONE_WIRE_RESUME", "1")
+    p.carry_restored = lambda store, slot, part, hh, layers, *rows: None
+    t = toks(7, n)
+    assert be.resume_ok() is True and be.begin(1, "b", h, n, False) == h
+    r = be.req[1]
+    assert (r.start, r.pos, st.binding.write_from) == (h, h, h)
+    with expect_error(
+        ValueError, "not restored"
+    ):  # (no part B carry: the zone at the request's start, suffix 1000 < 2668)
+        be.chunk(1, t, h, n, CH, True, None, False)
+    be.carry_restored(1, "B", h, list(range(20, NL)))
+    assert r.carry_b == h
+    be.chunk(1, t, h, n, CH, True, None, False)
+    assert p.runtime.calls[-1]["lo"] == h and p.runtime.calls[-1]["last"] is None
+    assert be.first([1], False)[1][0] == 1000 + n % 997
 
 
 def test_second_request_while_one_is_in_prefill_is_refused(env, expect_error):
