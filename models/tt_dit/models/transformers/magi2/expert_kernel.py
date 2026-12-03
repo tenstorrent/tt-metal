@@ -482,7 +482,7 @@ def poison_dest(device) -> None:
     after a kernel that does not clear it; the next kernel on each core starts with that dest."""
     grid = device.compute_with_storage_grid_size()
     cores = _all_cores(grid)
-    t = _u32(device, [32, 32])
+    t, t2 = _u32(device, [32, 32]), _u32(device, [32, 32])  # generic_op wants an input and an output
     cbs = [ttnn.CBDescriptor(total_size=F32_TILE, core_ranges=cores, format_descriptors=[
         ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.float32, page_size=F32_TILE)])]  # fmt: skip
     kernel = ttnn.KernelDescriptor(
@@ -491,5 +491,6 @@ def poison_dest(device) -> None:
         config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True))  # fmt: skip
     program = ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=cbs)
     program.custom_program_hash = 0x6D686399 << 32
-    ttnn.generic_op([t], program)
+    ttnn.generic_op([t, t2], program)
     ttnn.deallocate(t)
+    ttnn.deallocate(t2)
