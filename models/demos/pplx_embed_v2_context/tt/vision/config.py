@@ -151,7 +151,7 @@ class VisionPrecisionConfig:
     Attention: exact softmax from fp32-accumulating matmuls per image and query block (the text
     stack's `_attention_matmul` scheme); attn_score_budget_bytes caps one fp32 score block.
 
-    Tower-output PCC vs HF fp32 (measured, P2 work_log "precision sweep"):
+    Tower-output PCC vs HF fp32 (measured, P2 precision sweep):
       max_pixels / cat_640x480 / ocr_248x76 / dog_512
       all bf16 operands, ttnn LN        0.995531 / 0.999217 / 0.999298 / 0.999650
       fp32 attn + fp32 weights          0.998571 / 0.999006 / 0.998048 / 0.999559

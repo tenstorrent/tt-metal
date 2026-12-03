@@ -36,8 +36,9 @@ pytest models/demos/pplx_embed_v2_context/tests/pcc            # default suite (
 PPLX_LONG_CONTEXT=1 pytest models/demos/pplx_embed_v2_context/tests/pcc/test_model_long.py  # to 262144
 ```
 
-Accuracy vs HF fp32 (measured 2026-12-02; bar: cosine >= 0.99 per chunk / query / band, both for the
-projected float vectors and the int8 output). Details: [doc/full_model](doc/full_model/README.md).
+Accuracy of the functional bring-up (fp32 residual, bf16 weights, HiFi4) vs HF fp32 (bar: cosine >= 0.99 per chunk /
+query / band, both for the projected float vectors and the int8 output). The optimized text path's accuracy is in
+[Performance](#performance). Details: [doc/full_model](doc/full_model/README.md).
 
 | Case | min cos float | min cos int8 | int8 exact | ranking vs HF |
 |---|---|---|---|---|
@@ -47,6 +48,67 @@ projected float vectors and the int8 output). Details: [doc/full_model](doc/full
 | cross-modal: 5 queries vs 30 bands of 5 images | >= 0.99994 | >= 0.99983 | 0.76-0.82 | page ranking and top band identical; band pairs swapped only within HF gap <= 0.005 (8 of 2175, max gap 0.00102; doc/full_model) |
 | contextual documents 8192 / 32768 tokens | 0.999932 / 0.999234 | 0.999841 / 0.998674 | 0.75 / 0.61 | - |
 | contextual documents 131072 / 262144 tokens (200 / 404 chunks) | 0.997928 / 0.992868 | 0.997893 / 0.992716 | 0.49 / 0.48 | - |
+
+## Performance
+
+Text-only document embedding on one Blackhole p150 (the whole device, 12x10 worker grid; an 11x10 grid is also
+supported). Timed: the device forward from prepared device inputs, through trace replay, to
+`ttnn.synchronize_device`. Not timed: tokenization, input upload, readback. Inputs are contextual documents of
+several chunks each (HF `prepare_inputs`); every iteration uses freshly prepared inputs.
+
+| ISL | Batch | ms | tok/s | Target tok/s | Fraction of target | min cosine | mean cosine |
+|---|---|---|---|---|---|---|---|
+| 512 | 8 | 18.47 | 211,787 | 389,000 | 0.544 | 0.99683 | 0.99771 |
+| 512 | 16 | 30.85 | 253,729 | 380,000 | 0.668 | 0.99683 | 0.99770 |
+| 512 | 32 | 46.00 | 340,294 | 378,000 | 0.900 | 0.99557 | 0.99702 |
+| 1024 | 8 | 31.62 | 253,485 | 375,000 | 0.676 | 0.99620 | 0.99715 |
+| 1024 | 16 | 47.79 | 335,389 | 365,000 | 0.919 | 0.99527 | 0.99677 |
+| 1024 | 32 | 131.66 | 243,507 | 364,000 | 0.669 | 0.99732 | 0.99799 |
+| 2048 | 8 | 52.52 | 308,462 | 349,000 | 0.884 | 0.99632 | 0.99735 |
+| 2048 | 16 | 141.99 | 228,155 | 339,000 | 0.673 | 0.99723 | 0.99791 |
+| 2048 | 32 | 301.49 | 214,914 | 337,000 | 0.638 | 0.99710 | 0.99791 |
+
+tok/s counts valid (unpadded) tokens; the documents are about 4 % shorter than the nominal ISL. Cosine is vs HF fp32
+CPU, the worse of the projected float vectors and the int8 output, per chunk (min) and over all chunks (mean); a
+ragged batch of 8 documents (60-2000 tokens) gives min 0.99751, a batch of 32 documents of about 16 tokens gives
+min 0.99160. The fastest shapes are those with 16,384 rows (batch x padded length): above that the residual stream no
+longer fits in L1 and the fused add + RMSNorm prologues are off; below it the device is not filled.
+
+The targets are 80 % of an estimated pure math / DRAM roofline per shape (BFP8 weights, LoFi). They are estimates,
+not guarantees.
+
+Test status of this path: `tests/perf/bench.py` gates every shape at the embedding level (cosine >= 0.99 per chunk,
+mean >= 0.995). Several functional-stage tests in `tests/pcc` compare raw hidden states against HF fp32 with a PCC
+bar of 0.995 written for the fp32-residual bring-up; with the bf16 residual and bfp8 weights they measure 0.96-0.993
+(0.962 for the 128-token case) and 0.883 for one batch with a 77-token row, which is still under investigation.
+`test_text_model_chunked_equals_unchunked` (0.987 / 0.990 vs 0.9999) and `test_text_model_long` at 16k / 32k tokens
+(0.982 / 0.986) miss the same bar. The cross-modal and README ranking tests compare near-ties and flip between runs.
+
+Run (from the tt-metal root, with the python environment active):
+
+```bash
+python models/demos/pplx_embed_v2_context/tests/perf/bench.py                      # all configs, gate + score
+python models/demos/pplx_embed_v2_context/tests/perf/bench.py --configs 512x32 --no-ragged
+python models/demos/pplx_embed_v2_context/tests/perf/profile_forward.py --batch 16 --isl 512   # per-op device profile
+```
+
+`bench.py` builds the HF fp32 reference on CPU on its first run (a few minutes) and caches it under
+`PPLX_REF_CACHE_DIR` (default `~/.cache/pplx_embed_v2_context/reference`). `PPLX_TRACE=0` runs the forward eagerly
+(needed for per-op profiling).
+
+What makes it fast (design: [doc/perf](doc/perf/README.md)):
+
+- Precision policy: bf16 residual stream, bfp8 weights and mixer / MLP inputs, LoFi projections (HiFi2 where the
+  accuracy budget needs it), fp32 statistics and recurrence state.
+- Metal trace: one captured program sequence per input shape, replayed with persistent input buffers.
+- Gated DeltaNet on `ttnn.generic_op` kernels: fused causal conv + SiLU + q/k L2 norm, a fused chunked
+  recurrence, and a fused gated RMSNorm; gates computed in one pass over the input.
+- Fused qkv projection + q/k RMSNorm + RoPE in one program for the full-attention layers.
+- Fused residual add + RMSNorm, carried across layer boundaries.
+- Row-owning matmuls: each core owns whole tile rows of the activations and streams weight panels once, with
+  SwiGLU, add + RMSNorm and the attention sigmoid gate fused as epilogues.
+- Batched key-masked SDPA for the attention core at bench lengths, with padded lengths aligned to its chunking.
+- L1 placement of the residual stream and the embedding output where they fit.
 
 ## Status
 
@@ -77,9 +139,11 @@ tt/gated_deltanet.py        Gated DeltaNet prefill: causal conv + chunked delta 
 tt/mlp.py                   SiLU-gated MLP
 tt/decoder_layer.py         decoder layer, both kinds
 tt/text_model.py            text stack (embedding, 12 layers, final norm), host input prep / readback
+tests/perf/bench.py         throughput + accuracy bench (HF fp32 reference built on first use)
+tests/perf/profile_forward.py  per-op device profile of the text forward
 tests/pcc/                  PCC tests vs HF fp32 (real weights), determinism, fallback audit;
                             test_model*.py: end to end vs HF encode*
-doc/                        stage reports and the context contract
+doc/                        stage reports and the context contract; doc/perf: performance design
 demo/demo.py                README example + image retrieval on device (--hf: HF scores alongside)
 demo/embedding_model.py     TtPplxContextualEmbedder: HF API (encode, encode_queries, encode_images)
 ```

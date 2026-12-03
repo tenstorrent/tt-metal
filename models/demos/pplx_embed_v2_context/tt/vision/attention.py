@@ -8,7 +8,7 @@
   o_i = softmax(q_i k_i^T / 8) v_i             full attention within image i, none across images
   out = proj(o) (with bias)
 
-Exact-softmax attention from matmuls (the scheme of the text stack's `_attention_matmul`, P1b): per
+Exact-softmax attention from matmuls (the scheme of the text stack's `_attention_matmul`): per
 image and query block, fp32 scores q k^T, a -1e9 bias on the image's padded key rows, exp(s - rowmax),
 then one fp32-accumulating matmul against [v | 1] gives the softmax numerator and denominator.
 No [N, N] cross-image mask is materialized; each image only reads its own rows.
@@ -185,16 +185,16 @@ class VisionAttention(LightweightModule):
             qc_max = max(TILE, (p.attn_score_budget_bytes // (4 * nh * sp)) // TILE * TILE)
             for q0 in range(0, sp, qc_max):
                 q1 = min(q0 + qc_max, sp)
-                qbs = [rows(t, r0 + q0, r0 + q1) for t in q_parts]
+                q_blks = [rows(t, r0 + q0, r0 + q1) for t in q_parts]
                 sc = None
-                for i, qb in enumerate(qbs):
+                for i, q_blk in enumerate(q_blks):
                     for j, kb in enumerate(kbs):
-                        if i + j >= len(qbs):  # products below the parts' combined precision
+                        if i + j >= len(q_blks):  # products below the parts' combined precision
                             continue
-                        part = mm(qb, kb, transpose_b=True)
+                        part = mm(q_blk, kb, transpose_b=True)
                         sc = part if sc is None else add_into(sc, part)
-                for qb, src in zip(qbs, q_parts):
-                    free(qb, src)
+                for q_blk, src in zip(q_blks, q_parts):
+                    free(q_blk, src)
                 if bias is not None:
                     sc_b = ttnn.add(sc, bias, memory_config=dram)  # bias is an input: not freed
                     ttnn.deallocate(sc)

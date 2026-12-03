@@ -5,12 +5,17 @@
 
 Contract
   input : x [1, 1, N, hidden] TILE, activation dtype (bfloat16), N = B * S_pad packed rows.
-  output: [1, 1, N, hidden] TILE, `out_dtype` (the residual dtype, default float32).
+  output: [1, 1, N, hidden] TILE, `out_dtype` (the residual dtype, bfloat16 by default).
 Token-wise: padded rows produce values that the caller ignores.
+
+gate and up are one tile-pair-interleaved [gate|up] weight (bfloat8_b); silu(gate) * up is fused into that matmul
+(tt/mm_row.py row_matmul with the SwiGLU epilogue, or ttnn.experimental.minimal_matmul(fuse_swiglu=True) for shapes
+the row matmul does not take). The intermediate h is bfloat8_b; the down projection is LoFi.
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 import torch
@@ -18,14 +23,50 @@ import torch
 import ttnn
 from models.common.lazy_weight import LazyWeight
 from models.common.lightweightmodule import LightweightModule
-from models.demos.pplx_embed_v2_context.tt.config import PrecisionConfig, TextConfig
+from models.demos.pplx_embed_v2_context.tt import mm_config as mc
+from models.demos.pplx_embed_v2_context.tt import mm_row
+from models.demos.pplx_embed_v2_context.tt.config import TILE, PrecisionConfig, TextConfig
 from models.demos.pplx_embed_v2_context.tt.weights import linear_weight, require
+
+WEIGHT_DTYPE = ttnn.bfloat8_b
+H_DTYPE = ttnn.bfloat8_b  # SwiGLU output (written by gate/up, read by down; 117 MB in bf16 per layer at 16k rows)
+GATE_UP_FIDELITY = "hifi2"
+GATE_UP_LOFI_LAYERS = range(12)  # gate/up run LoFi in these layers
+DOWN_FIDELITY = "lofi"
+
+
+def _layer_of(prefix: str) -> int | None:
+    m = re.search(r"layers\.(\d+)\.", prefix or "")
+    return int(m.group(1)) if m else None
+
+
+def minimal_config(device, M: int, which: str, swiglu_fid: str | None = None):
+    """Tuned ttnn.experimental.minimal_matmul blocks for the bfloat8_b weights: swiglu (K 1024, N 7168) and down
+    (K 3584, N 1024). LoFi takes larger M blocks (8, 16, 4)."""
+    grid = device.compute_with_storage_grid_size()
+    if which == "swiglu":
+        lofi = (swiglu_fid or GATE_UP_FIDELITY) == "lofi"
+    else:
+        lofi = DOWN_FIDELITY == "lofi"
+    mb, kb, nb, sh, sw = (8, 16, 4, 1, 4) if lofi else ((4, 16, 4, 1, 4) if which == "swiglu" else (4, 8, 4, 1, 4))
+    return ttnn.MinimalMatmulConfig(
+        M_block_size=mb, K_block_size=kb, N_block_size=nb, subblock_h=sh, subblock_w=sw,
+        compute_with_storage_grid_size=grid,
+    )
+
+
+def swiglu_interleave(w_gate: torch.Tensor, w_up: torch.Tensor) -> torch.Tensor:
+    """HF gate/up [I, H] -> HF-layout [2I, H] whose transpose has tile-pair interleaved columns
+    [g_t0, u_t0, g_t1, u_t1, ...] (the minimal_matmul fuse_swiglu weight layout)."""
+    inter, hidden = w_gate.shape
+    g = w_gate.reshape(inter // TILE, TILE, hidden)
+    u = w_up.reshape(inter // TILE, TILE, hidden)
+    return torch.stack([g, u], dim=1).reshape(2 * inter, hidden)
 
 
 @dataclass
 class MLPConfig:
-    w_gate: LazyWeight
-    w_up: LazyWeight
+    w_gate_up: LazyWeight
     w_down: LazyWeight
     hidden_size: int
     intermediate_size: int
@@ -49,46 +90,86 @@ class MLP(LightweightModule):
         prefix="",
     ) -> "MLP":
         """state: the layer's `mlp.` substate (gate_proj/up_proj/down_proj)."""
-        dt = precision.weight_dtype
-
-        def lw(name):
-            return linear_weight(require(state, f"{name}.weight", prefix), device, dt, cache_dir, f"{prefix}{name}")
-
-        return cls(
+        fused = swiglu_interleave(require(state, "gate_proj.weight", prefix), require(state, "up_proj.weight", prefix))
+        inst = cls(
             MLPConfig(
-                w_gate=lw("gate_proj"),
-                w_up=lw("up_proj"),
-                w_down=lw("down_proj"),
+                w_gate_up=linear_weight(fused, device, WEIGHT_DTYPE, cache_dir, f"{prefix}gate_up_swiglu"),
+                w_down=linear_weight(
+                    require(state, "down_proj.weight", prefix), device, WEIGHT_DTYPE, cache_dir, f"{prefix}down_proj"
+                ),
                 hidden_size=cfg.hidden_size,
                 intermediate_size=cfg.intermediate_size,
                 precision=precision,
             )
         )
+        layer = _layer_of(prefix)
+        inst.gate_up_fidelity = "lofi" if layer is not None and layer in GATE_UP_LOFI_LAYERS else GATE_UP_FIDELITY
+        return inst
+
+    def _gate_up_fid(self) -> str:
+        """gate/up fidelity of this layer."""
+        return getattr(self, "gate_up_fidelity", None) or GATE_UP_FIDELITY
 
     def load_device_weights(self) -> None:
         if not self._loaded:
-            self.w_gate = self.config.w_gate.get_device_weight()
-            self.w_up = self.config.w_up.get_device_weight()
+            self.w_gate_up = self.config.w_gate_up.get_device_weight()
             self.w_down = self.config.w_down.get_device_weight()
             self._loaded = True
+
+    def _down(self, h: ttnn.Tensor, M: int, dev, out_dtype) -> ttnn.Tensor:
+        return ttnn.experimental.minimal_matmul(
+            h,
+            self.w_down,
+            config=minimal_config(dev, M, "down"),
+            compute_kernel_config=mc.ckc(DOWN_FIDELITY, True, True),
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            dtype=out_dtype,
+        )
 
     def forward(self, x: ttnn.Tensor, out_dtype: ttnn.DataType | None = None) -> ttnn.Tensor:
         self.load_device_weights()
         p = self.config.precision
-        dram = ttnn.DRAM_MEMORY_CONFIG
-        gate = ttnn.linear(x, self.w_gate, compute_kernel_config=p.matmul_ckc, memory_config=dram, dtype=ttnn.float32)
-        up = ttnn.linear(x, self.w_up, compute_kernel_config=p.matmul_ckc, memory_config=dram, dtype=ttnn.float32)
-        act = ttnn.silu(gate, memory_config=dram)
-        ttnn.deallocate(gate)
-        h = ttnn.multiply(act, up, memory_config=dram, dtype=p.activation_dtype)
-        ttnn.deallocate(act)
-        ttnn.deallocate(up)
-        out = ttnn.linear(
-            h,
-            self.w_down,
-            compute_kernel_config=p.matmul_ckc,
-            memory_config=dram,
-            dtype=out_dtype or p.residual_dtype,
-        )
+        out_dtype = out_dtype or p.residual_dtype
+        dev = x.device()
+        M, H, I = x.shape[-2], self.config.hidden_size, self.config.intermediate_size
+        if mm_row.use_row(dev, M, H, 2 * I, x.dtype, self.w_gate_up.dtype, False, swiglu=True):
+            h = mm_row.row_matmul(x, self.w_gate_up, out_dtype=H_DTYPE, fidelity=self._gate_up_fid(),
+                                  fp32_acc=False, swiglu=True)
+        else:
+            h = ttnn.experimental.minimal_matmul(
+                x,
+                self.w_gate_up,
+                fuse_swiglu=True,
+                config=minimal_config(dev, M, "swiglu", self._gate_up_fid()),
+                compute_kernel_config=mc.ckc(self._gate_up_fid(), False, True),
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                dtype=H_DTYPE,
+            )
+        out = self._down(h, M, dev, out_dtype)
         ttnn.deallocate(h)
+        return out
+
+    def can_addnorm(self, h: ttnn.Tensor, d: ttnn.Tensor, x_dtype) -> bool:
+        """forward_addnorm possible (SwiGLU row_matmul with the add+RMSNorm prologue)."""
+        if self.config.precision is None:
+            return False
+        self.load_device_weights()
+        M, H, I = h.shape[-2], self.config.hidden_size, self.config.intermediate_size
+        return mm_row.use_norm(h.device(), M, H, 2 * I, x_dtype, self.w_gate_up.dtype, False, True, h, d)
+
+    def forward_addnorm(self, h: ttnn.Tensor, d: ttnn.Tensor, norm, x_dtype, yres: ttnn.Tensor,
+                        out_dtype: ttnn.DataType | None = None) -> ttnn.Tensor:
+        """yres = h + d and mlp(norm(yres)) with the add + RMSNorm inside the SwiGLU row_matmul's prologue
+        (the normed x never goes to DRAM; yres may be h: in-place residual update). Returns the MLP output."""
+        self.load_device_weights()
+        p = self.config.precision
+        out_dtype = out_dtype or p.residual_dtype
+        dev = h.device()
+        M = h.shape[-2]
+        gamma = norm.gamma_for_prologue(mm_row.NORM_GAMMA_DTYPE)
+        hh = mm_row.row_matmul(None, self.w_gate_up, out_dtype=H_DTYPE, fidelity=self._gate_up_fid(),
+                               fp32_acc=False, swiglu=True,
+                               norm=dict(h=h, d=d, gamma=gamma, eps=norm.config.eps, x_dtype=x_dtype, yres=yres))
+        out = self._down(hh, M, dev, out_dtype)
+        ttnn.deallocate(hh)
         return out

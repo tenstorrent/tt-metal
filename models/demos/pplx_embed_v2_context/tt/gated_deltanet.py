@@ -11,15 +11,21 @@
   out = out_proj(rmsnorm(o) * weight * silu(z))    gated norm per 128-wide value head
 
 This is the encoder path: each call starts from a zero recurrent/conv state, no state is returned or
-kept. The recurrence runs on device in `ttnn.transformer.chunk_gated_delta_rule` (fp32 math and fp32
-output): kernel chunk 64 by default (rank-4 q/k/v, q/k L2-normalized with ttnn.rms_norm before the
-call), or chunk 32 (flat token-major q/k/v, in-kernel L2 norm), `PrecisionConfig.gdn_chunk`. The
-causal conv is a 4-tap FIR in fp32 over the sequence extended in front by K-1 rows.
+kept. Two paths:
 
-Token chunking (long context): `token_chunk` tokens per sequence per step; the recurrent state
-(fp32 [B, nv, dk, dv], `initial_state` / `output_final_state`) and the last K-1 conv inputs carry
-from one step to the next, so DRAM scales with the step and the output is bit-identical to the
-one-step run (measured at 8192, P1b work_log).
+  fused path (batch prefill, S_pad <= 8192, one step): gates generic_op (tt/gdn/gates.py), qkv + z
+  projections (one row-owning matmul), conv + SiLU + q/k L2 norm generic_op (tt/gdn/conv2.py), the
+  chunked recurrence (tt/gdn/rec.py, or `chunk_gated_delta_rule` for shapes the port does not cover),
+  fused gated norm (tt/gdn/gated_norm.py), out projection.
+  reference path (longer rows and token-chunked calls): ttnn ops in fp32 around
+  `ttnn.transformer.chunk_gated_delta_rule` (chunk 64: rank-4 q/k/v with q/k L2-normalized by
+  ttnn.rms_norm; chunk 32: flat q/k/v, in-kernel L2 norm; `PrecisionConfig.gdn_chunk`). The causal
+  conv is a 4-tap FIR in fp32 over the sequence extended in front by K-1 rows.
+
+Token chunking (long context, reference path): `token_chunk` tokens per sequence per step; the
+recurrent state (fp32 [B, nv, dk, dv], `initial_state` / `output_final_state`) and the last K-1 conv
+inputs carry from one step to the next, so DRAM scales with the step and the output is bit-identical
+to the one-step run.
 
 Padding: the recurrence and conv are causal, so right padding (tokenizer pads right; the stack pads
 each row to S_pad) never reaches a valid token. Padded rows produce don't-care outputs.
@@ -41,11 +47,43 @@ import ttnn
 from models.common.lazy_weight import LazyWeight
 from models.common.lightweightmodule import LightweightModule
 from models.demos.pplx_embed_v2_context.tt.chunking import concat_many
+from models.demos.pplx_embed_v2_context.tt.gdn.conv2 import GdnConv2
+from models.demos.pplx_embed_v2_context.tt.gdn.rec import GdnRec
+from models.demos.pplx_embed_v2_context.tt.gdn.gated_norm import GatedNorm
+from models.demos.pplx_embed_v2_context.tt.gdn.gates import GdnGates
+from models.demos.pplx_embed_v2_context.tt import mm_config as mc
 from models.demos.pplx_embed_v2_context.tt.config import PrecisionConfig, TextConfig
 from models.demos.pplx_embed_v2_context.tt.rms_norm import RMSNorm
 from models.demos.pplx_embed_v2_context.tt.weights import linear_weight, require, row_vector
 
 GDN_CHUNK = 32  # S_pad granularity; the flat-q/k/v (in-kernel L2 norm) path runs chunk 32 only
+
+
+V2_MAX_S = 8192  # longer rows (and token-chunked calls) take the reference path
+# heads per launch of the fused recurrence (the op's default is <= 24 per wave above 32 heads)
+V2_WAVE_HEADS = 32
+_PRIM = ttnn._ttnn.operations.transformer
+
+# Recurrence row folding: f consecutive rows run as one sequence of f*S tokens (g = -20 at each sequence's first token,
+# set by the gates kernel, resets the state there), f = the largest divisor of B with f*S <= V2_FOLD_LEN: fewer, longer
+# heads fill chunk_gated_delta_rule's producer/receiver pipelines better.
+V2_FOLD_LEN = 8192
+
+
+def gdn_fold(b: int, s: int) -> int:
+    if s >= V2_FOLD_LEN:
+        return 1
+    return max(f for f in range(1, b + 1) if b % f == 0 and f * s <= V2_FOLD_LEN)
+
+
+def _proj_fid(name, p, hifi2_names=()):
+    """Projection fidelity: the policy's (p.matmul_fidelity), except names in hifi2_names (per-layer policy, set by
+    DecoderLayer) and the out projection, which are at least HiFi2: it writes straight into the residual stream."""
+    if name in hifi2_names:
+        return ttnn.MathFidelity.HiFi2
+    if name == "out" and p.matmul_fidelity == ttnn.MathFidelity.LoFi:
+        return ttnn.MathFidelity.HiFi2
+    return p.matmul_fidelity
 
 
 def gdn_const_tiles(device, c: int) -> tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]:
@@ -85,6 +123,11 @@ class GatedDeltaNetConfig:
     conv_kernel: int
     hidden_size: int
     precision: PrecisionConfig
+    norm_eps: float = 1e-6
+    norm_w_torch: torch.Tensor | None = None  # raw gated-norm weight (host), for the fused generic_op norm
+    # host (w_ba [2*nv, hidden], dt_bias [nv], -exp(A_log) [nv]) for the fused gates generic_op (tt/gdn/gates.py)
+    gates_torch: tuple | None = None
+    conv_w_torch: torch.Tensor | None = None  # depthwise conv weight [conv_dim, 1, K] (host), for conv2 (tt/gdn/conv2.py)
 
     @property
     def key_dim(self) -> int:
@@ -156,6 +199,11 @@ class GatedDeltaNet(LightweightModule):
                 conv_kernel=cfg.linear_conv_kernel_dim,
                 hidden_size=cfg.hidden_size,
                 precision=precision,
+                norm_eps=cfg.rms_norm_eps,
+                norm_w_torch=require(state, "norm.weight", prefix).float().reshape(-1).clone(),
+                conv_w_torch=conv_w.float().clone(),
+                gates_torch=(ba.float().clone(), require(state, "dt_bias", prefix).float().reshape(-1).clone(),
+                             neg_exp_a.reshape(-1).clone()),
             )
         )
 
@@ -163,13 +211,30 @@ class GatedDeltaNet(LightweightModule):
         if not self._loaded:
             c = self.config
             self.w_qkvz = c.w_qkvz.get_device_weight()
+            # separate qkv [hidden, conv_dim] and z [hidden, value_dim] projection weights (device slices of w_qkvz,
+            # once at setup) so z is its own tensor (no slice copy for the gate / multiply)
+            self.w_qkv_only = ttnn.slice(self.w_qkvz, (0, 0, 0, 0), (1, 1, c.hidden_size, c.conv_dim))
+            self.w_z_only = ttnn.slice(self.w_qkvz, (0, 0, 0, c.conv_dim), (1, 1, c.hidden_size, c.conv_dim + c.value_dim))
             self.w_ba = c.w_ba.get_device_weight()
             self.w_out = c.w_out.get_device_weight()
             self.conv_taps = [t.get_device_weight() for t in c.conv_taps]
             self.neg_exp_a = c.neg_exp_a.get_device_weight()
             self.dt_bias = c.dt_bias.get_device_weight()
             c.norm.load_device_weights()
-            self.const_tiles = gdn_const_tiles(self.neg_exp_a.device(), self.chunk)
+            dev = self.neg_exp_a.device()
+            self.const_tiles = gdn_const_tiles(dev, self.chunk)
+            self.const_tiles32 = self.const_tiles if self.chunk == 32 else gdn_const_tiles(dev, 32)
+            self.gnorm = (
+                GatedNorm(dev, c.norm_w_torch, c.norm_eps, c.num_v_heads) if c.norm_w_torch is not None else None
+            )
+            self.gates = GdnGates(dev, *c.gates_torch, c.num_v_heads) if c.gates_torch is not None else None
+            self.conv2 = (
+                GdnConv2(dev, c.conv_w_torch, c.num_k_heads, c.head_k_dim, c.head_k_dim**-0.5)
+                if c.conv_w_torch is not None and c.num_k_heads == c.num_v_heads and c.head_k_dim == c.head_v_dim == 128
+                and c.conv_kernel == 4
+                else None
+            )
+            self.rec = GdnRec(dev) if self.conv2 is not None else None
             self._loaded = True
 
     def causal_conv_silu(
@@ -211,6 +276,26 @@ class GatedDeltaNet(LightweightModule):
         ttnn.deallocate(acc)
         return out, new_history
 
+    def dual_spec(self, x_dtype, b: int, s: int, token_chunk: int | None):
+        """The DUAL qkv + z row_matmul arguments (w, w2, out_dtype, fidelity) that forward() would run for this call,
+        or None when it would not (other path / dtypes). tt/decoder_layer.py runs DUAL with the residual add + input
+        RMSNorm in its prologue and passes the result as forward(pre=...)."""
+        self.load_device_weights()
+        p = self.config.precision
+        if not (token_chunk is None or token_chunk >= s) or not self._fused_ok(x_dtype, s):
+            return None
+        fq = _proj_fid("qkv", p, getattr(self, "proj_hifi2", ()))
+        fz = _proj_fid("z", p, getattr(self, "proj_hifi2", ()))
+        if fq != fz or self.w_z_only.dtype != self.w_qkv_only.dtype:
+            return None
+        return dict(w=self.w_qkv_only, w2=self.w_z_only, out_dtype=ttnn.bfloat8_b, fidelity=fq)
+
+    def _fused_ok(self, x_dtype, s: int) -> bool:
+        return (
+            s <= V2_MAX_S and s % 32 == 0 and self.conv2 is not None and self.gnorm is not None
+            and self.gates is not None and x_dtype in (ttnn.bfloat16, ttnn.bfloat8_b)
+        )
+
     def forward(
         self,
         x: ttnn.Tensor,
@@ -218,6 +303,8 @@ class GatedDeltaNet(LightweightModule):
         token_mask: ttnn.Tensor | None = None,
         out_dtype: ttnn.DataType | None = None,
         token_chunk: int | None = None,
+        seq_lens: tuple[int, ...] | None = None,
+        pre=None,
     ) -> ttnn.Tensor:
         """token_chunk: tokens per sequence processed per step (a multiple of 32; None = the whole
         sequence in one step). Chunks run in order; the recurrent state (fp32 [B, nv, dk, dv]) and the
@@ -234,6 +321,11 @@ class GatedDeltaNet(LightweightModule):
         if step < s and step % self.chunk:
             raise ValueError(f"token_chunk {token_chunk} must be a multiple of the GDN chunk {self.chunk}")
         starts = list(range(0, s, step))
+        if len(starts) == 1 and self._fused_ok(x.dtype, s):
+            return self._forward_fused(x, b, token_mask, out_dtype, pre=pre)
+        assert pre is None, "pre (DUAL qkv/z from decoder_layer) needs the fused path (dual_spec)"
+        if x.dtype == ttnn.bfloat8_b:  # the reference path reads bf16
+            x = ttnn.typecast(x, ttnn.bfloat16)
         if len(starts) == 1:
             return self._forward_chunk(x, b, token_mask, None, None, True, out_dtype)[0]
 
@@ -245,15 +337,99 @@ class GatedDeltaNet(LightweightModule):
             end = min(start + step, s)
             rows = b * (end - start)
             xc = ttnn.reshape(ttnn.slice(x4, (0, 0, start, 0), (1, b, end, c.hidden_size)), (1, 1, rows, c.hidden_size))
-            mc = None if m4 is None else ttnn.reshape(ttnn.slice(m4, (0, 0, start, 0), (1, b, end, 1)), (1, 1, rows, 1))
+            mk = None if m4 is None else ttnn.reshape(ttnn.slice(m4, (0, 0, start, 0), (1, b, end, 1)), (1, 1, rows, 1))
             last = end == s
-            out_c, new_state, new_history = self._forward_chunk(xc, b, mc, state, history, last, out_dtype)
-            for t in (xc, mc, state, history):
+            out_c, new_state, new_history = self._forward_chunk(xc, b, mk, state, history, last, out_dtype)
+            for t in (xc, mk, state, history):
                 if t is not None:
                     ttnn.deallocate(t)
             state, history = new_state, new_history
             outs.append(ttnn.reshape(out_c, (1, b, end - start, c.hidden_size)))
         return ttnn.reshape(concat_many(outs, dim=2), (1, 1, n, c.hidden_size))
+
+    def _forward_fused(self, x, b, token_mask, out_dtype, pre=None):
+        """Batch prefill, everything TILE, no fp32 row-major glue: gates (beta, g, masked x) -> qkv + z projections
+        (bfp8 out) -> conv2 (conv + SiLU + q/k norm, head-major q/k) -> chunked recurrence -> gated norm -> out_proj.
+        Row padding never reaches a valid token: conv2 resets its history at every sequence start and the folded
+        rows' g reset cuts the recurrence state."""
+        p = self.config.precision
+        n = x.shape[-2]
+        s = n // b
+        # the padded rows of x are zeroed in x itself (only row tiles with padding are rewritten); x is the decoder's
+        # normed input, deallocated right after the mixer (tt/decoder_layer.py), so nobody else reads it
+        fold = gdn_fold(b, s)
+        beta, g, _ = self.gates(x, b, s, token_mask, inplace=True, fold=fold)
+        fq, fz = _proj_fid("qkv", p, getattr(self, "proj_hifi2", ())), _proj_fid("z", p, getattr(self, "proj_hifi2", ()))
+        if pre is not None:
+            # qkv, z already computed by DUAL with the add+norm prologue (tt/decoder_layer.py); x here is that op's
+            # normed (and pad-masked) output, read only by the gates kernel
+            qkvz, zt = pre
+        elif fq == fz and mc.mm_row.use_dual(
+            x.device(), x.shape[-2], x.shape[-1], self.w_qkv_only.shape[-1], self.w_z_only.shape[-1], x.dtype,
+            self.w_qkv_only.dtype, True, fidelity=fq) and self.w_z_only.dtype == self.w_qkv_only.dtype:
+            # qkv + z in ONE row-owning matmul: x read once, one weight stream
+            qkvz, zt = mc.mm_row.row_matmul(x, self.w_qkv_only, w2=self.w_z_only, out_dtype=ttnn.bfloat8_b, fidelity=fq)
+        else:
+            # bfp8 qkv halves the write-bound projection's bytes and conv2's read; z only feeds the gated norm's gate
+            qkvz = mc.prefill_matmul(x, self.w_qkv_only, out_dtype=ttnn.bfloat8_b, fidelity=fq)
+            zt = mc.prefill_matmul(x, self.w_z_only, out_dtype=ttnn.bfloat8_b, fidelity=fz)
+        q, k, v = self.conv2(qkvz, b, s, fold)  # q/k head-major [b/f*nv, f*s/32, 32, dk] (normed), v [b/f, f*s, vd]
+        return self._fused_tail(q, k, v, beta, g, qkvz, zt, b, s, fold, out_dtype)
+
+    def _fused_tail(self, q, k, v, beta, g, qkvz, zt, b, s, fold, out_dtype):
+        """After conv2: recurrence (qk_norm off; waves as the public op splits them with the same program config),
+        the fused gated norm and the out projection."""
+        c = self.config
+        nv, dk, dv = c.num_v_heads, c.head_k_dim, c.head_v_dim
+        br, sr = b // fold, s * fold
+        g, beta = (ttnn.reshape(t, (br, sr, nv)) for t in (g, beta))
+        bh, nc = br * nv, sr // 32
+        eye, tril, ones, masks = self.const_tiles32
+        wave, pool = V2_WAVE_HEADS, None
+        if sr <= 512:  # few chunks per head: per-wave fill dominates -> bigger waves + a producer pool
+            wave, pool = 40, True
+        cfg = ttnn.ChunkGdnFusedProgramConfig(wave_heads=wave, producer_pool=pool)
+        nw = -(-bh // wave)
+        waves = [bh // nw + (1 if i < bh % nw else 0) for i in range(nw)]
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        s0 = ttnn.zeros((bh, dk, dv), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=q.device(), memory_config=dram)
+        kw = dict(
+            chunk_size=32, output_final_state=False, program_config=cfg, v_flat=True, HV=nv, qk_norm=False, scale=1.0,
+            qk_flat=False, Hk=0,
+        )
+        if len(waves) == 1 and bh <= 32 and self.rec is not None and self.rec.fits(bh, nc):
+            o, fs = self.rec(q, k, v, g, beta, eye, tril, ones, masks, s0, nv)  # o in bf16
+        elif len(waves) == 1:
+            o, fs = _PRIM.chunk_gdn_fused(q, k, v, g, beta, eye, tril, ones, masks, s0, **kw)
+        else:
+            o = ttnn.empty((bh, nc, 32, dv), ttnn.float32, ttnn.TILE_LAYOUT, q.device(), dram)
+            fs = ttnn.empty((bh, dk, dv), ttnn.float32, ttnn.TILE_LAYOUT, q.device(), dram)
+            off = 0
+            for w in waves:
+                _PRIM.chunk_gdn_fused(
+                    q, k, v, g, beta, eye, tril, ones, masks, s0, num_heads=w, head_offset=off, o_out=o,
+                    final_state_out=fs, **kw,
+                )
+                off += w
+        ttnn.deallocate(fs)
+        ttnn.deallocate(s0)
+        for t in (q, k, v, g, beta):
+            ttnn.deallocate(t)
+        o = ttnn.reshape(o, (bh, sr, dv))
+        gated = self.gnorm(o, zt, b, s, 0, ttnn.bfloat16, fold=fold)
+        ttnn.deallocate(o)
+        ttnn.deallocate(qkvz)
+        ttnn.deallocate(zt)
+        p = c.precision
+        if gated.dtype != p.activation_dtype:
+            gated = ttnn.typecast(gated, p.activation_dtype)
+        return self._out_proj(gated, out_dtype)
+
+    def _out_proj(self, gated, out_dtype):
+        p = self.config.precision
+        out = mc.prefill_matmul(gated, self.w_out, out_dtype=out_dtype or p.residual_dtype, fidelity=_proj_fid("out", p))
+        ttnn.deallocate(gated)
+        return out
 
     def _forward_chunk(
         self,

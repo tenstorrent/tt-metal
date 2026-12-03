@@ -36,6 +36,8 @@ Device forward (`forward`), no host op or torch call inside:
 
 from __future__ import annotations
 
+import dataclasses
+import os
 from dataclasses import dataclass, replace
 
 import torch
@@ -62,6 +64,59 @@ from models.demos.pplx_embed_v2_context.tt.vision.vision_model import VisionMode
 from models.demos.pplx_embed_v2_context.tt.weights import load_text_config, load_text_state_dict, resolve_snapshot
 
 TASKS = ("query", "document", "image")
+# Metal trace for text forwards. PPLX_TRACE=0 disables it (eager forward, e.g. for per-op profiling).
+TRACE_DEFAULT = os.environ.get("PPLX_TRACE", "1") != "0"
+
+
+def _walk_inputs(obj, prefix=""):
+    """(path, ttnn.Tensor) pairs and the hashable host-side signature of a per-call inputs dataclass tree."""
+    tensors, sig = [], []
+    for f in dataclasses.fields(obj):
+        v = getattr(obj, f.name)
+        path = prefix + f.name
+        if isinstance(v, ttnn.Tensor):
+            tensors.append((path, v))
+            sig.append((path, "T", tuple(v.shape), str(v.dtype), str(v.layout)))
+        elif isinstance(v, (list, tuple)) and v and all(isinstance(t, ttnn.Tensor) for t in v):
+            for i, t in enumerate(v):
+                tensors.append((f"{path}[{i}]", t))
+                sig.append((f"{path}[{i}]", "T", tuple(t.shape), str(t.dtype), str(t.layout)))
+        elif dataclasses.is_dataclass(v) and not isinstance(v, type):
+            t2, s2 = _walk_inputs(v, path + ".")
+            tensors += t2
+            sig += s2
+        else:
+            try:
+                hash(v)
+                sig.append((path, v))
+            except TypeError:
+                sig.append((path, repr(v)))
+    return tensors, tuple(sig)
+
+
+def _rebuild(obj, new, prefix=""):
+    """Copy of the dataclass tree with every device tensor replaced by new[path]."""
+    kw = {}
+    for f in dataclasses.fields(obj):
+        v = getattr(obj, f.name)
+        path = prefix + f.name
+        if isinstance(v, ttnn.Tensor):
+            kw[f.name] = new[path]
+        elif isinstance(v, (list, tuple)) and v and all(isinstance(t, ttnn.Tensor) for t in v):
+            kw[f.name] = type(v)(new[f"{path}[{i}]"] for i in range(len(v)))
+        elif dataclasses.is_dataclass(v) and not isinstance(v, type):
+            kw[f.name] = _rebuild(v, new, path + ".")
+    return replace(obj, **kw)
+
+
+@dataclass
+class _Trace:
+    trace_id: int
+    shape_key: tuple
+    inputs: "ModelInputs"  # persistent device inputs the trace reads
+    tensors: list  # their (path, tensor) list, in _walk_inputs order
+    outputs: tuple  # persistent device outputs the trace writes
+
 POSITION_STEPS = 2  # rotary table rows per position unit (half-step resolution)
 
 
@@ -98,6 +153,9 @@ def half_step_rope(cfg: TextConfig, device, max_positions: int) -> RotaryEmbeddi
             ),
             rotary_dim=cfg.rotary_dim,
             max_positions=rows,
+            # head_dim-wide permuted cos / signed sin built once per forward for the fused attention path
+            # (tt/rope.py widen_cos_sin, tt/qk_norm_rope.py).
+            wide_head_dim=cfg.head_dim,
         )
     )
 
@@ -178,6 +236,9 @@ class PplxContextualModelTT(LightweightModule):
         self.image_token_id = image_token_id
         self.precision = precision
         self.device = device
+        self.use_trace = TRACE_DEFAULT
+        self._traces: dict = {}
+        self._untraceable: set = set()
 
     @classmethod
     def from_pretrained(
@@ -292,7 +353,11 @@ class PplxContextualModelTT(LightweightModule):
         """Rows of embeds [1, 1, N, H] replaced by image feature rows per the merge plan (exact copy)."""
         width = embeds.shape[-1]
         e = ttnn.to_layout(embeds, ttnn.ROW_MAJOR_LAYOUT)
-        v = ttnn.to_layout(image, ttnn.ROW_MAJOR_LAYOUT)
+        # image rows in the text stream's dtype (concat needs one dtype)
+        img = image if image.dtype == embeds.dtype else ttnn.typecast(image, embeds.dtype)
+        v = ttnn.to_layout(img, ttnn.ROW_MAJOR_LAYOUT)
+        if img is not image:
+            ttnn.deallocate(img)
         parts = []
         for p in pieces:
             src = e if p.source == "text" else v
@@ -307,11 +372,82 @@ class PplxContextualModelTT(LightweightModule):
         ttnn.deallocate(merged)
         return out
 
+    # ---- trace ---------------------------------------------------------------------------------
+    def release_traces(self) -> None:
+        for tr in self._traces.values():
+            ttnn.release_trace(self.device, tr.trace_id)
+            for _, t in tr.tensors:
+                ttnn.deallocate(t)
+            for t in tr.outputs:
+                ttnn.deallocate(t)
+        self._traces = {}
+
+    def _capture(self, key, shape_key, inputs: ModelInputs, normalize: bool, return_projected: bool) -> None:
+        """Capture the forward on persistent copies of this call's inputs. Traces whose tensor shapes differ from
+        this one are released first: anything allocated after a capture (lazily created per-shape constants)
+        could sit in an older trace's freed intermediates and be overwritten by its replay. Traces of the same
+        shapes (e.g. the same batch with other chunk counts / lengths) share all such constants and coexist."""
+        if any(tr.shape_key != shape_key for tr in self._traces.values()):
+            self.release_traces()
+        tensors, _ = _walk_inputs(inputs)
+        pinned = {path: ttnn.clone(t, memory_config=t.memory_config()) for path, t in tensors}
+        pin_inputs = _rebuild(inputs, pinned)
+        pin_tensors, _ = _walk_inputs(pin_inputs)
+        tid = ttnn.begin_trace_capture(self.device, cq_id=0)
+        try:
+            out = self._forward_impl(pin_inputs, normalize, return_projected)
+        except Exception:
+            ttnn.end_trace_capture(self.device, tid, cq_id=0)
+            ttnn.release_trace(self.device, tid)
+            for _, t in pin_tensors:
+                ttnn.deallocate(t)
+            raise
+        ttnn.end_trace_capture(self.device, tid, cq_id=0)
+        outs = out if isinstance(out, tuple) else (out,)
+        self._traces[key] = _Trace(tid, shape_key, pin_inputs, pin_tensors, outs)
+
     def forward(
         self, inputs: ModelInputs, normalize: bool = False, return_projected: bool = False
     ) -> ttnn.Tensor | tuple[ttnn.Tensor, ttnn.Tensor]:
         """-> embeddings [1, B, C_pad, D] fp32 (int8 values, L2-normalized if normalize); with
-        return_projected also the unquantized projected vectors [1, B, C_pad, D] fp32."""
+        return_projected also the unquantized projected vectors [1, B, C_pad, D] fp32.
+
+        Text tasks run as a metal trace (self.use_trace): the first call with a new input signature (shapes and
+        host-side fields of ModelInputs) runs eagerly (compile + lazily created constants) and then captures a
+        trace on persistent copies of its inputs; later calls with that signature copy their inputs into those
+        buffers on device, replay the trace and return fresh copies of its outputs (nothing is reused across
+        calls: every replay recomputes everything from the copied inputs)."""
+        if not self.use_trace or inputs.task == "image" or inputs.vision is not None:
+            return self._forward_impl(inputs, normalize, return_projected)
+        tensors, sig = _walk_inputs(inputs)
+        key = (sig, normalize, return_projected)
+        shape_key = tuple(x for x in sig if len(x) > 2 and x[1] == "T")
+        tr = self._traces.get(key)
+        if tr is None:
+            out = self._forward_impl(inputs, normalize, return_projected)
+            if key not in self._untraceable:
+                try:
+                    self._capture(key, shape_key, inputs, normalize, return_projected)
+                except Exception as e:  # noqa: BLE001  (an op that cannot be traced: stay eager for this key)
+                    import traceback
+
+                    where = [
+                        f"{fs.filename.rsplit('/', 1)[-1]}:{fs.lineno} {fs.name}"
+                        for fs in traceback.extract_tb(e.__traceback__)
+                    ]
+                    print(f"[pplx] trace capture failed, eager for this signature: {type(e).__name__}: "
+                          f"{str(e).splitlines()[0][:160]} | at {where[-8:]}")
+                    self._untraceable.add(key)
+            return out
+        for (_, src), (_, dst) in zip(tensors, tr.tensors):
+            ttnn.copy(src, dst)
+        ttnn.execute_trace(self.device, tr.trace_id, cq_id=0, blocking=False)
+        outs = tuple(ttnn.clone(t, memory_config=ttnn.DRAM_MEMORY_CONFIG) for t in tr.outputs)
+        return outs if return_projected else outs[0]
+
+    def _forward_impl(
+        self, inputs: ModelInputs, normalize: bool = False, return_projected: bool = False
+    ) -> ttnn.Tensor | tuple[ttnn.Tensor, ttnn.Tensor]:
         self.load_device_weights()
         text = inputs.text
         h0 = None
@@ -321,8 +457,11 @@ class PplxContextualModelTT(LightweightModule):
             h0 = self.merge_image_features(embeds, image, inputs.merge)
             ttnn.deallocate(embeds)
             ttnn.deallocate(image)
-        cos, sin = self.rope(text.position_ids)
-        hidden = self.text_model(replace(text, cos=cos, sin=sin), hidden_states=h0)
+        # text rows with k * arange positions take the precomputed-table rope (TextModel.with_rope)
+        self.text_model.build_arange_rope(self.rope)
+        roped = self.text_model.with_rope(text, self.rope)
+        cos, sin = roped.cos, roped.sin
+        hidden = self.text_model(roped, hidden_states=h0)
         ttnn.deallocate(cos)
         ttnn.deallocate(sin)
         if h0 is not None:

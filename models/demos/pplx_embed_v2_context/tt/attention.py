@@ -12,21 +12,28 @@
 Padding / batching: every text module works on the packed layout [1, 1, N, hidden] with
 N = B * S_pad (row b*S_pad + t = token t of sequence b). Each valid token sees exactly the valid
 tokens of its own sequence (HF's bidirectional mask with key padding); padded rows' outputs are
-don't-care. No dense [S, S] mask is ever materialized. Two implementations (PrecisionConfig.attention_impl):
-  "matmul" (default): per sequence and query block, fp32 scores from a matmul, a -1e9 key-padding
-      bias row (TextInputs.key_bias), exp(s - rowmax), and one fp32-accumulating matmul against
-      [v | 1] that yields the softmax numerator and denominator (`_attention_matmul`). Precise at
-      262144 keys; DRAM per step bounded by attn_score_budget_bytes.
-  "sdpa": ONE windowed SDPA over the packed sequence, `cu_window_seqlens` = [0, L_0, S_pad,
-      S_pad + L_1, 2*S_pad, ...] (block diagonal). Its bf16 running statistics lose precision as the
-      number of key chunks grows (rel 1.26e-1 at 262144 keys on random inputs).
+don't-care. No dense [S, S] mask is ever materialized for the windowed core.
+
+Implementation
+  * q/k channels are permuted at load time so one full-width rotary op (or the fused kernel) applies the
+    partial RoPE; the permuted q/k norm weights and the softmax scale (1/16, a power of two: exact) are
+    folded into the norm gammas.
+  * qkv projection + head split + q/k RMSNorm + RoPE run in one generic_op (tt/qkv_nr.py) when the resident
+    rows fit L1, else projection + tt/qk_norm_rope.py.
+  * SDPA core: batched [B, H, S, D] SDPA for B > 1 and S_pad <= 2048 (key padding as an extra "bias channel"
+    tile per head up to S_pad 1024, else an additive mask); windowed SDPA over the packed rows otherwise
+    (`cu_window_seqlens` = [0, L_0, S_pad, S_pad + L_1, 2*S_pad, ...], block diagonal). Rows above
+    FAST_MAX_ROW use exact-softmax attention from fp32-accumulating matmuls (`_attention_matmul`), because
+    the SDPA kernel keeps bf16 running statistics.
+  * gate projection + sigmoid * attn + o projection run in one generic_op (tt/gated_proj.py) when the shape
+    fits, else row-owning / minimal matmuls.
 
 Contract
   forward(x, cos, sin, cu_window_seqlens, out_dtype=None, inputs=None)
-  x     : [1, 1, N, hidden] TILE bfloat16 (input_layernorm output).
-  cos/sin: [1, 1, N, rotary_dim] TILE bfloat16 (RotaryEmbedding.forward).
-  cu_window_seqlens: ttnn uint32 [W] ROW_MAJOR on device, as above (at most 1024 entries; "sdpa").
-  inputs: TextInputs (batch_size, s_pad, seq_lens, key_bias; "matmul").
+  x     : [1, 1, N, hidden] TILE (input_layernorm output).
+  cos/sin: [1, 1, N, rotary_dim] or head_dim-wide permuted tables (RotaryEmbedding).
+  cu_window_seqlens: ttnn uint32 [W] ROW_MAJOR on device, as above (at most 1024 entries).
+  inputs: TextInputs (batch_size, s_pad, seq_lens, key_bias).
   output: [1, 1, N, hidden] TILE, `out_dtype` (default: residual dtype).
 """
 
@@ -39,11 +46,39 @@ import torch
 import ttnn
 from models.common.lazy_weight import LazyWeight
 from models.common.lightweightmodule import LightweightModule
+from models.demos.pplx_embed_v2_context.tt import mm_config as mc
 from models.demos.pplx_embed_v2_context.tt.chunking import concat_many
 from models.demos.pplx_embed_v2_context.tt.config import TILE, PrecisionConfig, TextConfig
-from models.demos.pplx_embed_v2_context.tt.rms_norm import RMSNorm
-from models.demos.pplx_embed_v2_context.tt.rope import apply_rotary
+from models.demos.pplx_embed_v2_context.tt.fused_norm import make_gamma
+from models.demos.pplx_embed_v2_context.tt.gated_proj import gated_proj
+from models.demos.pplx_embed_v2_context.tt.gated_proj import plan as gated_plan
+from models.demos.pplx_embed_v2_context.tt.key_mask import key_mask
+from models.demos.pplx_embed_v2_context.tt.qk_norm_rope import qk_norm_rope
+from models.demos.pplx_embed_v2_context.tt.qkv_nr import plan as qkv_plan
+from models.demos.pplx_embed_v2_context.tt.qkv_nr import qkv_norm_rope
+from models.demos.pplx_embed_v2_context.tt.rope import wide_rope_permutation, widen_cos_sin
 from models.demos.pplx_embed_v2_context.tt.weights import linear_weight, require
+
+_FID_NAME = {
+    str(ttnn.MathFidelity.LoFi): "lofi",
+    str(ttnn.MathFidelity.HiFi2): "hifi2",
+    str(ttnn.MathFidelity.HiFi3): "hifi3",
+    str(ttnn.MathFidelity.HiFi4): "hifi4",
+}
+FAST_MAX_ROW = 8192  # rows (S_pad) above this use the exact matmul core
+MASK_CORE_MAX_ROW = 2048  # the batched (key-mask) core is used up to this S_pad
+
+Q_CHUNK = 256  # windowed core
+QKV_FUSE_FIDELITY = "hifi2"  # epilogue fidelity of the fused qkv + norm + RoPE kernel
+GATE_FUSE_MIN_ROWS_PER_CORE = 4  # tile rows per core below which the per-panel weight multicast dominates
+PAD_MAX_ROW = 1024  # largest S_pad that carries key padding as a bias-channel tile
+PAD_CHUNKS = (256, 256)  # (q, k) SDPA chunks of the bias route for S_pad > 512
+PAD_ATTN_WRITER_DEPTH = 16  # gated_proj: attn panels read ahead by the writer on the bias route
+FUSED_O_ATTN_WRITER_DEPTH = 6  # same, when the o projection is fused
+SDPA_LOFI_MAX_ROW = 1024  # the batched core runs LoFi up to this S_pad; windowed / long rows keep HiFi2
+GATE_PANEL_WIDTH = 4  # tiles per gate panel (bf16 DST)
+ATTN_DT = ttnn.bfloat8_b  # q/k/v into SDPA, gate, gated rows and mask: block float halves the K/V re-reads
+MASK_DT = ttnn.bfloat4_b
 
 
 def split_q_gate(q_proj_weight: torch.Tensor, num_heads: int, head_dim: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -57,11 +92,9 @@ def split_q_gate(q_proj_weight: torch.Tensor, num_heads: int, head_dim: int) -> 
 
 @dataclass
 class AttentionConfig:
-    w_qkv: LazyWeight  # [hidden, (nq + 2 nkv) * head_dim]  q | k | v
+    w_qkv: LazyWeight  # [hidden, (nq + 2 nkv) * head_dim]  q | k | v, q/k channels permuted
     w_gate: LazyWeight  # [hidden, nq * head_dim]
     w_o: LazyWeight  # [nq * head_dim, hidden]
-    q_norm: RMSNorm
-    k_norm: RMSNorm
     num_heads: int
     num_kv_heads: int
     head_dim: int
@@ -89,114 +122,406 @@ class GatedAttention(LightweightModule):
     ) -> "GatedAttention":
         """state: the layer's `self_attn.` substate."""
         dt = precision.weight_dtype
-        q_w, g_w = split_q_gate(require(state, "q_proj.weight", prefix), cfg.num_attention_heads, cfg.head_dim)
-        qkv_w = torch.cat([q_w, require(state, "k_proj.weight", prefix), require(state, "v_proj.weight", prefix)], 0)
+        d, nq, nkv = cfg.head_dim, cfg.num_attention_heads, cfg.num_key_value_heads
+        perm = wide_rope_permutation(d, cfg.rotary_dim)
+        q_w, g_w = split_q_gate(require(state, "q_proj.weight", prefix), nq, d)
+        q_w = q_w.reshape(nq, d, -1)[:, perm].reshape(nq * d, -1)
+        k_w = require(state, "k_proj.weight", prefix)
+        k_w = k_w.reshape(nkv, d, -1)[:, perm].reshape(nkv * d, -1)
+        qkv_w = torch.cat([q_w, k_w, require(state, "v_proj.weight", prefix)], 0)
 
-        def norm(name):
-            return RMSNorm.from_weight(
-                require(state, f"{name}.weight", prefix),
-                eps=cfg.rms_norm_eps,
-                zero_centered=True,
-                device=device,
-                precision=precision,
-                cache_dir=cache_dir,
-                name=f"{prefix}{name}",
-            )
-
-        return cls(
+        obj = cls(
             AttentionConfig(
-                w_qkv=linear_weight(qkv_w, device, dt, cache_dir, f"{prefix}qkv"),
+                w_qkv=linear_weight(qkv_w, device, dt, cache_dir, f"{prefix}qkv.wideperm"),
                 w_gate=linear_weight(g_w, device, dt, cache_dir, f"{prefix}gate"),
                 w_o=linear_weight(require(state, "o_proj.weight", prefix), device, dt, cache_dir, f"{prefix}o_proj"),
-                q_norm=norm("q_norm"),
-                k_norm=norm("k_norm"),
-                num_heads=cfg.num_attention_heads,
-                num_kv_heads=cfg.num_key_value_heads,
-                head_dim=cfg.head_dim,
+                num_heads=nq,
+                num_kv_heads=nkv,
+                head_dim=d,
                 rotary_dim=cfg.rotary_dim,
                 max_positions=cfg.max_position_embeddings,
                 hidden_size=cfg.hidden_size,
                 precision=precision,
             )
         )
+        # permuted HF q/k norm weights (for the fused qk_norm_rope gammas) and eps
+        obj.qk_norm_w = (require(state, "q_norm.weight", prefix)[perm], require(state, "k_norm.weight", prefix)[perm])
+        obj.eps = cfg.rms_norm_eps
+        return obj
 
     def load_device_weights(self) -> None:
-        if not self._loaded:
-            self.w_qkv = self.config.w_qkv.get_device_weight()
-            self.w_gate = self.config.w_gate.get_device_weight()
-            self.w_o = self.config.w_o.get_device_weight()
-            self.config.q_norm.load_device_weights()
-            self.config.k_norm.load_device_weights()
-            if self.config.precision.attention_impl == "matmul":
-                # ones column block appended to V so one matmul yields the softmax numerator and denominator
-                c = self.config
-                self.ones_col = ttnn.from_torch(
-                    torch.ones(1, c.num_kv_heads, c.max_positions, TILE),
-                    dtype=ttnn.bfloat16,
-                    layout=ttnn.TILE_LAYOUT,
-                    device=self.w_o.device(),
-                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                )
-            self._loaded = True
-
-    def forward(
-        self,
-        x: ttnn.Tensor,
-        cos: ttnn.Tensor,
-        sin: ttnn.Tensor,
-        cu_window_seqlens: ttnn.Tensor,
-        out_dtype: ttnn.DataType | None = None,
-        inputs=None,
-    ) -> ttnn.Tensor:
-        """inputs: the TextInputs of the call (batch_size, s_pad, seq_lens, key_bias); required by
-        attention_impl 'matmul', unused by 'sdpa' (which reads cu_window_seqlens)."""
-        self.load_device_weights()
+        if self._loaded:
+            return
         c = self.config
         p = c.precision
-        dram = ttnn.DRAM_MEMORY_CONFIG
+        self.w_qkv = c.w_qkv.get_device_weight()
+        dev = self.w_qkv.device()
+        self.gamma_q = make_gamma(self.qk_norm_w[0], dev, zero_centered=True)
+        # q gamma with the softmax scale folded in (SDPA then runs with scale 1.0 on the batched core)
+        self.gamma_q_scaled = make_gamma((self.qk_norm_w[0].float() + 1.0) * c.head_dim**-0.5, dev, zero_centered=False)
+        self.gamma_k = make_gamma(self.qk_norm_w[1], dev, zero_centered=True)
+        self.w_gate = c.w_gate.get_device_weight()
+        self.w_o = c.w_o.get_device_weight()
+        self.mm_fid = p.matmul_fidelity
+        self.mm_ckc = ttnn.WormholeComputeKernelConfig(
+            math_fidelity=self.mm_fid, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=True
+        )
+        # zeros [1, 1, 2048, 2048] for the batched core's key mask when the mask kernel is not used (built per
+        # forward by a device add + slice; ttnn.zeros inside the forward writes from host and breaks trace capture)
+        self.mask_zeros = ttnn.from_torch(
+            torch.zeros(1, 1, MASK_CORE_MAX_ROW, MASK_CORE_MAX_ROW),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=dev,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        # ones column block appended to V by the long-row core so one matmul yields numerator and denominator
+        self.ones_col = ttnn.from_torch(
+            torch.ones(1, c.num_kv_heads, c.max_positions, TILE),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=dev,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        self.sdpa_ckc = ttnn.WormholeComputeKernelConfig(
+            math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=False, packer_l1_acc=False
+        )
+        self.sdpa_ckc_lofi = ttnn.WormholeComputeKernelConfig(
+            math_fidelity=ttnn.MathFidelity.LoFi, math_approx_mode=False, fp32_dest_acc_en=False, packer_l1_acc=False
+        )
+        self._loaded = True
 
-        # q/k/v are bfloat16: the SDPA kernel accepts only bf16/bfp8/bfp4 inputs.
-        qkv = ttnn.linear(x, self.w_qkv, compute_kernel_config=p.matmul_ckc, memory_config=dram, dtype=ttnn.bfloat16)
-        q, k, v = ttnn.experimental.nlp_create_qkv_heads(
-            qkv, num_heads=c.num_heads, num_kv_heads=c.num_kv_heads, transpose_k_heads=False, memory_config=dram
-        )  # q [1, nq, N, D], k/v [1, nkv, N, D]
+    def forward(self, x, cos, sin, cu_window_seqlens, out_dtype=None, inputs=None):
+        self.load_device_weights()
+        c = self.config
+        own_cs = cos.shape[-1] != c.head_dim
+        if own_cs:
+            cos, sin = widen_cos_sin(cos, sin, c.head_dim, signed_sin=True)
+
+        long_rows = inputs is not None and inputs.s_pad > FAST_MAX_ROW
+        # softmax scale folded into q on the batched core only -> SDPA scale=1.0
+        self._q_prescaled = bool(not long_rows and self._mask_core(inputs))
+        gamma_q = self.gamma_q_scaled if self._q_prescaled else self.gamma_q
+        if self._qkv_fused_ok(x, cos, long_rows):
+            # bias channel: key padding as an extra tile per head instead of a mask
+            pad, own_kb = None, None
+            if self._pad_route(inputs) and self._gate_plan_ok(x):
+                kb = getattr(inputs, "attn_key_mask", None)
+                if kb is None or tuple(kb.shape) != (1, 1, x.shape[-2], TILE):
+                    kb = own_kb = self._pad_kb(inputs)
+                pad = (self._pad_cst(), kb)
+
+            q, k, v = qkv_norm_rope(
+                x,
+                self.w_qkv,
+                cos,
+                sin,
+                gamma_q,
+                self.gamma_k,
+                num_heads=c.num_heads,
+                num_kv_heads=c.num_kv_heads,
+                eps=self.eps,
+                out_dtype=ATTN_DT,
+                rows_per_batch=self._rows_per_batch(inputs),
+                mm_fid=_FID_NAME[str(self.mm_fid)],
+                fidelity=QKV_FUSE_FIDELITY,
+                pad=pad,
+            )
+            if own_kb is not None:
+                ttnn.deallocate(own_kb)
+            if own_cs:
+                ttnn.deallocate(cos)
+                ttnn.deallocate(sin)
+            return self._core_and_out(x, q, k, v, cu_window_seqlens, inputs, out_dtype, pad_on=pad is not None)
+        # long rows take the exact matmul core, which works on bf16 q/k/v (V is concatenated with a bf16 ones
+        # column for the softmax denominator)
+        qkv = self._linear(x, self.w_qkv, ATTN_DT if not long_rows else ttnn.bfloat16)
+        dt = ttnn.bfloat16 if long_rows else ATTN_DT
+        q, k, v = qk_norm_rope(
+            qkv,
+            cos,
+            sin,
+            gamma_q,
+            self.gamma_k,
+            num_heads=c.num_heads,
+            num_kv_heads=c.num_kv_heads,
+            eps=self.eps,
+            q_dtype=dt,
+            k_dtype=dt,
+            v_dtype=dt,
+            rows_per_batch=self._rows_per_batch(inputs),
+            fidelity="hifi4",
+            split="units",
+        )
         ttnn.deallocate(qkv)
+        if own_cs:
+            ttnn.deallocate(cos)
+            ttnn.deallocate(sin)
+        return self._core_and_out(x, q, k, v, cu_window_seqlens, inputs, out_dtype)
 
-        qn = c.q_norm(q)
-        ttnn.deallocate(q)
-        kn = c.k_norm(k)
-        ttnn.deallocate(k)
-        q = apply_rotary(qn, cos, sin, c.rotary_dim)
-        ttnn.deallocate(qn)
-        k = apply_rotary(kn, cos, sin, c.rotary_dim)
-        ttnn.deallocate(kn)
+    def _qkv_fused_ok(self, x, cos, long_rows) -> bool:
+        """The fused qkv + qk_norm_rope kernel applies (rows fit the CB budget)."""
+        if long_rows:
+            return False
+        c = self.config
+        return qkv_plan(x.device(), x.shape[-2], x.shape[-1], c.head_dim, x.dtype, self.w_qkv.dtype, cos.dtype, ATTN_DT) is not None
 
-        if p.attention_impl == "matmul":
-            if inputs is None:
-                raise ValueError("attention_impl='matmul' needs the TextInputs (row lengths, key bias)")
-            attn = self._attention_matmul(q, k, v, inputs)
-        elif p.attention_impl == "sdpa":
-            attn = self._attention_sdpa(q, k, v, cu_window_seqlens)
-        else:
-            raise ValueError(f"unknown attention_impl {p.attention_impl}")
+    def _gate_fused_ok(self, x, attn) -> bool:
+        """The fused gate projection + sigmoid gate applies (enough rows per core, matching shapes, fits L1)."""
+        m, n = x.shape[-2], self.w_gate.shape[-1]
+        if len(attn.shape) != 4 or attn.shape[0] != 1 or attn.shape[1] != 1 or attn.shape[-2] != m or attn.shape[-1] != n:
+            return False
+        g = x.device().compute_with_storage_grid_size()
+        if m // TILE < GATE_FUSE_MIN_ROWS_PER_CORE * g.x * g.y:
+            return False
+        return gated_plan(x.device(), m, x.shape[-1], n, x.dtype, self.w_gate.dtype, attn.dtype, ATTN_DT, GATE_PANEL_WIDTH) is not None
+
+    def _rows_per_batch(self, inputs):
+        """Batched q/k/v layout for the batched core (B > 1, rows within the SDPA range)."""
+        return inputs.s_pad if self._mask_core(inputs) else None
+
+    @staticmethod
+    def _auto_chunks(s_pad: int, batch: int):
+        """(q_chunk, k_chunk) of the batched core, or None -> windowed core.
+        The batched core reads the [B,1,S,S] mask per head and Q chunk; past 16384 packed rows the windowed
+        core is faster."""
+        if batch * s_pad > 16384:
+            return None
+        if s_pad <= 512 and s_pad % 128 == 0:
+            return 128, s_pad  # one K chunk: each core keeps its KV head's K/V across Q chunks
+        if s_pad <= 1024 and s_pad % 256 == 0:
+            return 256, 128
+        if s_pad <= MASK_CORE_MAX_ROW and s_pad % 256 == 0:
+            return 256, 256  # GQA K/V chains
+        return None
+
+    def _mask_core(self, inputs) -> bool:
+        if inputs is None or inputs.batch_size == 1 or inputs.s_pad > FAST_MAX_ROW:
+            return False
+        return self._auto_chunks(inputs.s_pad, inputs.batch_size) is not None
+
+    def shared_key_mask(self, inputs):
+        """Called once per forward by TextModel.forward: the mask every attention layer would build, or None."""
+        if inputs.key_bias is None or not self._mask_core(inputs):
+            return None
+        if self._pad_route(inputs):
+            return self._pad_kb(inputs)  # the bias-channel key tiles instead of a mask
+        return self._key_mask(inputs)
+
+    def _sdpa_ckc_b(self, s_pad):
+        return self.sdpa_ckc_lofi if s_pad <= SDPA_LOFI_MAX_ROW else self.sdpa_ckc
+
+    def _pad_route(self, inputs) -> bool:
+        """The bias channel applies (before the per-shape plan checks in forward)."""
+        if inputs is None or inputs.key_bias is None:
+            return False
+        if inputs.s_pad > PAD_MAX_ROW or not self._mask_core(inputs) or self._pad_chunks(inputs.s_pad) is None:
+            return False
+        g = inputs.key_bias.device().compute_with_storage_grid_size()
+        return (inputs.batch_size * inputs.s_pad) // TILE >= GATE_FUSE_MIN_ROWS_PER_CORE * g.x * g.y
+
+    def _pad_chunks(self, s_pad):
+        if s_pad <= 512:
+            return self._auto_chunks(s_pad, 2)
+        qc, kc = PAD_CHUNKS
+        return (qc, kc) if s_pad % qc == 0 and s_pad % kc == 0 else None
+
+    def _pad_cst(self):
+        """[1, 1, 64, 32] tiles: 0 = ones in col 0 (q pad), 1 = zeros (v pad)."""
+        if getattr(self, "pad_cst", None) is None:
+            t = torch.zeros(1, 1, 2 * TILE, TILE)
+            t[0, 0, :TILE, 0] = 1.0
+            self.pad_cst = ttnn.from_torch(
+                t, dtype=ATTN_DT, layout=ttnn.TILE_LAYOUT, device=self.w_o.device(), memory_config=ttnn.DRAM_MEMORY_CONFIG
+            )
+        return self.pad_cst
+
+    def _pad_kb(self, inputs):
+        """[1, 1, B * S_pad, 32] (q dtype): row = key position, col 0 = key bias (0 / -1e9), other cols 0."""
+        b, s_pad = inputs.batch_size, inputs.s_pad
+        t = ttnn.transpose(inputs.key_bias, -2, -1)  # [B, 1, S, 1]
+        t2 = ttnn.pad(t, [(0, 0), (0, 0), (0, 0), (0, TILE - 1)], 0.0)
+        t3 = ttnn.reshape(t2, (1, 1, b * s_pad, TILE))
+        kb = ttnn.typecast(t3, ATTN_DT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        # pad / reshape may return views of their input: free only after the typecast has read them
+        for tt_ in (t3, t2, t):
+            if tt_ is not kb and tt_.is_allocated():
+                ttnn.deallocate(tt_)
+        return kb
+
+    def _gate_plan_ok(self, x) -> bool:
+        pw = GATE_PANEL_WIDTH
+        m, n = x.shape[-2], self.w_gate.shape[-1]
+        return (
+            gated_plan(
+                x.device(), m, x.shape[-1], n, x.dtype, self.w_gate.dtype, ATTN_DT, ATTN_DT, pw,
+                na_depth=max(2, min(PAD_ATTN_WRITER_DEPTH, n // TILE // pw)),
+            )
+            is not None
+        )
+
+    def _key_mask(self, inputs):
+        """[B, 1, S, S] additive key-padding mask (block float) from TextInputs.key_bias [B, 1, 1, S]."""
+        s_pad = inputs.s_pad
+        if inputs.key_bias.dtype == ttnn.float32:
+            return key_mask(inputs.key_bias, s_pad, dtype=MASK_DT)
+        full = self.mask_zeros
+        zeros = full if s_pad == MASK_CORE_MAX_ROW else ttnn.slice(full, (0, 0, 0, 0), (1, 1, s_pad, s_pad))
+        mask = ttnn.add(zeros, inputs.key_bias, dtype=MASK_DT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        if zeros is not full:
+            ttnn.deallocate(zeros)
+        return mask
+
+    @staticmethod
+    def _k_chunk(inputs) -> int:
+        return 256 if inputs is not None and inputs.s_pad > 2048 else 128
+
+    def _core_and_out(self, x, q, k, v, cu_window_seqlens, inputs, out_dtype, pad_on=False):
+        c = self.config
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        if q.shape[0] > 1:  # batched layout
+            shared = getattr(inputs, "attn_key_mask", None)
+            if shared is not None and tuple(shared.shape)[-1] != inputs.s_pad:
+                shared = None  # the bias-channel kb tensor, not a mask
+            if pad_on:
+                mask = None
+                qc, kc = self._pad_chunks(inputs.s_pad)
+            else:
+                mask = shared if shared is not None else (self._key_mask(inputs) if inputs.key_bias is not None else None)
+                qc, kc = self._auto_chunks(inputs.s_pad, inputs.batch_size)
+            attn = ttnn.transformer.scaled_dot_product_attention(
+                q,
+                k,
+                v,
+                attn_mask=mask,
+                is_causal=False,
+                scale=1.0 if self._q_prescaled else c.head_dim**-0.5,
+                program_config=ttnn.SDPAProgramConfig(
+                    compute_with_storage_grid_size=q.device().compute_with_storage_grid_size(),
+                    q_chunk_size=qc,
+                    k_chunk_size=kc,
+                    exp_approx_mode=False,
+                ),
+                compute_kernel_config=self._sdpa_ckc_b(inputs.s_pad),
+                memory_config=dram,
+                output_concat_heads=True,
+            )  # [B, 1, S, nq * D]
+            if mask is not None and mask is not shared:
+                ttnn.deallocate(mask)
+            ttnn.deallocate(q)
+            ttnn.deallocate(k)
+            ttnn.deallocate(v)
+            b, _, s_rows, w = attn.shape
+            return self._gate_out(
+                x, ttnn.reshape(attn, (1, 1, b * s_rows, w)), out_dtype, ahd=c.head_dim // TILE if pad_on else 0
+            )
+
+        if inputs is not None and inputs.s_pad > FAST_MAX_ROW:
+            # long rows: the exact fp32 matmul core (bf16 SDPA statistics drift past ~8k keys)
+            core = self._attention_matmul(q, k, v, inputs)
+            ttnn.deallocate(q)
+            ttnn.deallocate(k)
+            ttnn.deallocate(v)
+            attn = ttnn.experimental.nlp_concat_heads(core, memory_config=dram)
+            ttnn.deallocate(core)
+            return self._gate_out(x, attn, out_dtype)
+
+        attn = ttnn.transformer.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            is_causal=False,
+            cu_window_seqlens=cu_window_seqlens,
+            scale=c.head_dim**-0.5,
+            program_config=ttnn.SDPAProgramConfig(
+                compute_with_storage_grid_size=q.device().compute_with_storage_grid_size(),
+                q_chunk_size=Q_CHUNK,
+                k_chunk_size=self._k_chunk(inputs),
+                exp_approx_mode=False,
+            ),
+            compute_kernel_config=self.sdpa_ckc,
+            memory_config=dram,
+            output_concat_heads=True,
+        )  # [1, 1, N, nq * D]
         ttnn.deallocate(q)
         ttnn.deallocate(k)
         ttnn.deallocate(v)
-        o = ttnn.experimental.nlp_concat_heads(attn, memory_config=dram)  # [1, 1, N, nq * D]
+        return self._gate_out(x, attn, out_dtype)
+
+    def _gate_out(self, x, attn, out_dtype, ahd=0):
+        c = self.config
+        p = c.precision
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        gdt = ATTN_DT
+        if ahd or self._gate_fused_ok(x, attn):
+            odt = out_dtype or p.residual_dtype
+            pw = GATE_PANEL_WIDTH
+            n = self.w_gate.shape[-1]
+            # the writer reads attn panels ahead on both routes when o is fused
+            aw = min(FUSED_O_ATTN_WRITER_DEPTH, n // TILE // pw)
+            if self.w_o.dtype == self.w_gate.dtype and gated_plan(
+                x.device(), x.shape[-2], x.shape[-1], n, x.dtype, self.w_gate.dtype, attn.dtype, gdt, pw,
+                na_depth=max(2, aw), o_dtype=odt, n2=self.w_o.shape[-1],
+            ) is not None:
+                out = gated_proj(
+                    x, self.w_gate, attn, out_dtype=gdt, mm_fid=_FID_NAME[str(self.mm_fid)], fp32=False,
+                    accurate=False, attn_head_tiles=ahd, attn_writer=aw, w_o=self.w_o, o_dtype=odt,
+                )
+                ttnn.deallocate(attn)
+                return out
+
+            gated = gated_proj(
+                x, self.w_gate, attn, out_dtype=gdt, mm_fid=_FID_NAME[str(self.mm_fid)], fp32=False, accurate=False,
+                attn_head_tiles=ahd, attn_writer=min(PAD_ATTN_WRITER_DEPTH, self.w_gate.shape[-1] // TILE // pw) if ahd else 0,
+            )
+            ttnn.deallocate(attn)
+            out = self._linear(gated, self.w_o, out_dtype or p.residual_dtype)
+            ttnn.deallocate(gated)
+            return out
+        sig = ttnn.UnaryWithParam(ttnn.UnaryOpType.SIGMOID)
+        m, kk, n = x.shape[-2], x.shape[-1], self.w_gate.shape[-1]
+        # gate projection without epilogue; the sigmoid is applied to the gate operand inside the multiply
+        if mc.mm_row.use_row(x.device(), m, kk, n, x.dtype, self.w_gate.dtype, True):
+            gate = mc.mm_row.row_matmul(x, self.w_gate, out_dtype=ATTN_DT, fidelity=self.mm_fid, fp32_acc=True)
+        else:
+            gate = ttnn.experimental.minimal_matmul(
+                x,
+                self.w_gate,
+                config=mc.minimal_block_config(x.device(), m, kk, n),
+                fused_activation=None,
+                compute_kernel_config=self.mm_ckc,
+                memory_config=dram,
+                dtype=ATTN_DT,
+            )
+        gated = ttnn.multiply(attn, gate, memory_config=dram, dtype=gdt, input_tensor_b_activations=[sig])
         ttnn.deallocate(attn)
-
-        gate = ttnn.linear(x, self.w_gate, compute_kernel_config=p.matmul_ckc, memory_config=dram, dtype=ttnn.float32)
-        gate_s = ttnn.sigmoid(gate, memory_config=dram)
         ttnn.deallocate(gate)
-        gated = ttnn.multiply(o, gate_s, memory_config=dram, dtype=p.activation_dtype)
-        ttnn.deallocate(o)
-        ttnn.deallocate(gate_s)
-
-        out = ttnn.linear(
-            gated, self.w_o, compute_kernel_config=p.matmul_ckc, memory_config=dram, dtype=out_dtype or p.residual_dtype
-        )
+        out = self._linear(gated, self.w_o, out_dtype or p.residual_dtype)
         ttnn.deallocate(gated)
         return out
+
+    def _linear(self, x, w, out_dtype):
+        """x [1, 1, M, K] @ w [K, N] with explicit tuned configs: row-owning matmul, minimal_matmul, 2D multicast."""
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        m, k, n = x.shape[-2], x.shape[-1], w.shape[-1]
+        if mc.mm_row.use_row(x.device(), m, k, n, x.dtype, w.dtype, True):
+            return mc.mm_row.row_matmul(x, w, out_dtype=out_dtype, fidelity=self.mm_fid, fp32_acc=True)
+        cfg = mc.minimal_block_config(x.device(), m, k, n, fidelity=self.mm_fid)
+        if cfg is not None:
+            return ttnn.experimental.minimal_matmul(
+                x, w, config=cfg, fused_activation=None, compute_kernel_config=self.mm_ckc, memory_config=dram,
+                dtype=out_dtype,
+            )
+        if k >= 2 * n:
+            return ttnn.experimental.minimal_matmul(
+                x, w, compute_kernel_config=self.mm_ckc, memory_config=dram, dtype=out_dtype
+            )
+        kw = mc.prefill_linear_kwargs(
+            x.device(), m, k, n, act_dtype=x.dtype, w_dtype=w.dtype, out_dtype=out_dtype,
+            fidelity=self.mm_fid, fp32_acc=True, fused_activation=None,
+        )
+        kw["compute_kernel_config"] = self.mm_ckc
+        return ttnn.linear(x, w, **kw)
 
     def _attention_matmul(self, q: ttnn.Tensor, k: ttnn.Tensor, v: ttnn.Tensor, inputs) -> ttnn.Tensor:
         """Exact-softmax attention from matmuls, fp32 scores and fp32 normalization, per query block.
@@ -207,7 +532,7 @@ class GatedAttention(LightweightModule):
           e   = exp(s - rowmax(s))         fp32
           [num | den] = e @ [v | 1]        fp32 accumulation; den is the softmax denominator
           o   = num / den
-        Unlike ttnn.softmax (row-sum error up to 3e-2 at 262144 keys, probe_attn2) and the SDPA kernel
+        Unlike ttnn.softmax (row-sum error up to 3e-2 at 262144 keys) and the SDPA kernel
         (bf16 running statistics), every reduction over keys is an fp32-accumulating matmul or an exact
         max. Qc is chosen so a score block stays under attn_score_budget_bytes. Host loop of device ops.
         q [1, nq, N, D], k/v [1, nkv, N, D] bf16 -> [1, nq, N, D] bf16.
@@ -248,13 +573,13 @@ class GatedAttention(LightweightModule):
             for q0 in range(0, s_pad, qc_max):
                 q1 = min(q0 + qc_max, s_pad)
                 whole = inputs.batch_size == 1 and q1 - q0 == s_pad
-                qb = qs if whole else ttnn.slice(qs, (0, 0, r0 + q0, 0), (1, nq, r0 + q1, d))
-                qg = ttnn.reshape(qb, (1, nkv, grp * (q1 - q0), d))
+                q_blk = qs if whole else ttnn.slice(qs, (0, 0, r0 + q0, 0), (1, nq, r0 + q1, d))
+                qg = ttnn.reshape(q_blk, (1, nkv, grp * (q1 - q0), d))
                 sc = ttnn.matmul(
                     qg, kb, transpose_b=True, dtype=ttnn.float32, compute_kernel_config=p.sdpa_ckc, memory_config=dram
                 )
                 if not whole:
-                    ttnn.deallocate(qb)
+                    ttnn.deallocate(q_blk)
                 if bias is not None:
                     sc_b = ttnn.add(sc, bias, memory_config=dram)
                     ttnn.deallocate(sc)
@@ -283,23 +608,3 @@ class GatedAttention(LightweightModule):
                 ttnn.deallocate(kb)
         ttnn.deallocate(qs)
         return concat_many(outs, dim=2)
-
-    def _attention_sdpa(self, q, k, v, cu_window_seqlens) -> ttnn.Tensor:
-        c = self.config
-        p = c.precision
-        return ttnn.transformer.scaled_dot_product_attention(
-            q,
-            k,
-            v,
-            is_causal=False,
-            cu_window_seqlens=cu_window_seqlens,
-            scale=c.head_dim**-0.5,
-            program_config=ttnn.SDPAProgramConfig(
-                compute_with_storage_grid_size=q.device().compute_with_storage_grid_size(),
-                q_chunk_size=p.sdpa_q_chunk,
-                k_chunk_size=p.sdpa_k_chunk,
-                exp_approx_mode=False,
-            ),
-            compute_kernel_config=p.sdpa_ckc,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )

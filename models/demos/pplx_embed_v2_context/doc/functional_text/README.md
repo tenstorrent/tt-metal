@@ -40,7 +40,7 @@ Padding semantics (match HF):
 ## Commands
 
 ```bash
-source /local/ttuser/gtobar/tt-ops/runs/pplx-embed-v2-context/env.sh
+source <env>   # tt-metal python_env, TT_METAL_HOME, PYTHONPATH
 pytest models/demos/pplx_embed_v2_context/tests/pcc -q          # 105 pass + 5 opt-in skips, ~2.5 min warm
 PPLX_LONG_CONTEXT=1 pytest models/demos/pplx_embed_v2_context/tests/pcc/test_text_model_long.py -q -s
 ```
@@ -53,7 +53,7 @@ The P1a sections below describe the P1a state (SDPA attention, GDN chunk 32); P1
 at the end) changed the defaults and re-measured the stack table.
 
 Measured 2026-12-02 with `-s` so the PCC lines are kept: `101 passed, 2 warnings in 31.52s`
-(log `$PPLX_RUN/p1a/logs/t_all_r2.log`; an earlier run without `-s` gave `101 passed in 49.62s`,
+(log the run log; an earlier run without `-s` gave `101 passed in 49.62s`,
 `t_all_r1.log`). Every number in the table below is copied from the `PCC ...` lines of `t_all_r2.log`.
 
 ## PCC vs HF fp32 (real weights, bar 0.995)
@@ -105,14 +105,14 @@ diff 0.0) at 2048 and at B2 333/128. Also bit-identical at 16384 and 32768 (diag
 ## Watcher
 
 `TT_METAL_WATCHER=10` run of the stack tests at 77, 511 and B2 333/128
-(log `$PPLX_RUN/p1a/logs/watcher_run.log`, watcher log under `$PPLX_RUN/p1a/watcher_logs`):
+(log the run log, watcher log under the run log):
 `4 passed, 8 deselected in 38.61s`, same PCC values as without the watcher (77: 0.998308, 511: 0.999692,
 B2: 0.999681, determinism max_diff 0), and 0 lines matching `error|assert|exception` in `watcher.log`.
 
 ## Precision
 
 Each layer alone is at 0.99999+, but the stack's error grows with sequence length. Measured
-attribution (diagnostics under `$PPLX_RUN/p1a/`):
+attribution (diagnostics under the run log):
 
 1. **SDPA accumulates in bf16 across K chunks.** `sdpa_program_factory.cpp` keeps the running output
    and softmax statistics in Float16_b. Kernel-only error on layer 1 at 8192 (vs exact attention on the
@@ -216,7 +216,7 @@ Expected to break or need change above 8192 (sizes for B = 1, S = 262144):
 
 Gates: stack PCC >= 0.995 and min over 64-token windows of cosine(mean-pooled TT, mean-pooled HF)
 >= 0.99. Per-token cosine is informational. TT time = one eager forward incl. first-run compile for
-that length (`test_text_model_long`, log `$PPLX_RUN/p1b/logs/t_long_r1.log`; P1a lengths from
+that length (`test_text_model_long`, log the run log; P1a lengths from
 `t_all_p1b_r1.log`). Peak DRAM = allocated DRAM sampled at every `ttnn.deallocate` during the forward
 (measured; a lower bound, op-internal temporaries are not sampled), of 31.83 GiB; 1.19 GiB of it is
 weights.
@@ -242,7 +242,7 @@ weights.
 262144 row: `PPLX_LONG_CONTEXT=1 pytest -q -s -p no:cacheprovider tests/pcc/test_text_model_long.py -k
 262144` (log `t_long_262k_final2.log`): fails only the window gate, on 1 of 4096 windows (tokens
 246912-246975; 3 windows are below 0.995). Supported to the window gate: 131072. See "What limits
-precision now" and work_log section 7.
+precision now".
 
 Determinism: bit-identical repeat at 65536 (`test_text_model_long_determinism`), 2048 and B2.
 Fallback audit (runtime recorder, now on the chunked path: B2 333/128 with token_chunk 128, so the GDN

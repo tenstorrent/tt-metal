@@ -32,6 +32,10 @@ import ttnn
 from models.demos.pplx_embed_v2_context.tt.config import HF_MODEL_ID, HF_REVISION
 from models.demos.pplx_embed_v2_context.tt.model import PplxContextualModelTT
 
+# ttnn.open_device kwargs for this model. The text forward runs as a metal trace (tt/model.py); its command
+# buffers live in the trace region.
+DEVICE_PARAMS = {"trace_region_size": 256 * 1024 * 1024}
+
 
 class HFInputPrep:
     """Runs HF's `prepare_inputs` / `prepare_images` (unchanged) without the HF model weights."""

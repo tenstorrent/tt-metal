@@ -128,62 +128,55 @@ class TextConfig:
                 raise ValueError(f"unknown layer type {t}")
 
 
-def _ckc(fidelity) -> ttnn.WormholeComputeKernelConfig:
+def _ckc(fidelity, packer_l1_acc: bool = False) -> ttnn.WormholeComputeKernelConfig:
     return ttnn.WormholeComputeKernelConfig(
         math_fidelity=fidelity,
         math_approx_mode=False,
         fp32_dest_acc_en=True,
-        packer_l1_acc=False,
+        packer_l1_acc=packer_l1_acc,
     )
 
 
 @dataclass
 class PrecisionConfig:
-    """Dtypes and fidelity of the functional text path.
+    """Dtypes and fidelity of the text path.
 
     residual_dtype: dtype of the residual stream between layers (and of the final output).
     activation_dtype: dtype of the activations fed to the projection matmuls.
-    weight_dtype: dtype of the projection weights.
-    q/k/v entering SDPA and the GDN kernel are always bfloat16 (both kernels only accept bf16 inputs).
+    weight_dtype: dtype of the projection weights (block float; HiFi2 projections, LoFi for the GDN and
+        attention projections).
+    q/k/v entering SDPA and the GDN kernel are bfloat16 or block float (both kernels only accept those).
 
-    sdpa_q_chunk / sdpa_k_chunk: SDPA keeps its running output and softmax statistics in bfloat16
-    between K chunks (sdpa_program_factory.cpp: im_df = Float16_b), so its error grows with the
-    number of K chunks. Measured on layer 1 at 8192 tokens (kernel output vs exact attention on the
-    same bf16 q/k/v): q128/k128 rel 1.21e-2, q64/k64 1.76e-2, q128/k256 8.0e-3, q32/k512 5.4e-3;
-    q64/k512 and k >= 1024 exceed L1 at head_dim 256. Hence q32/k512 when attention_impl = "sdpa".
-
-    attention_impl: "matmul" (default) = exact-softmax attention from fp32-accumulating matmuls per
-    query block (GatedAttention._attention_matmul); "sdpa" = the SDPA kernel. On random inputs vs exact
-    attention (probe_attn): SDPA q32/k512 rel 1.5e-2 at 32768 keys and 1.26e-1 at 262144; the matmul
-    path 1.7e-3 at 32768. Stack at 65536 (gdn_chunk 32): PCC 0.985064 -> 0.994856 (P1b work_log).
+    sdpa_fidelity: fidelity of the exact-softmax matmul attention used for rows above 8192 positions
+    (GatedAttention._attention_matmul). SDPA keeps its running output and softmax statistics in bfloat16
+    between K chunks, so its error grows with the number of K chunks (rel 1.26e-1 at 262144 keys on random
+    inputs); the matmul path reduces every sum over keys in fp32 (1.7e-3 at 32768).
     attn_score_budget_bytes: DRAM cap of one fp32 score block (sets the query block size).
 
     gdn_chunk: chunk_gated_delta_rule chunk size. 64 (default) halves the kernel's position-growing
-    error on slowly decaying heads (P1a probe); it runs the rank-4 path with q/k L2-normalized by
-    ttnn.rms_norm. 32 runs the flat path with the in-kernel norm. Stack at 65536: 0.985064 -> 0.987207;
-    with matmul attention 0.997854.
+    error on slowly decaying heads; it runs the rank-4 path with q/k L2-normalized by ttnn.rms_norm.
+    32 runs the flat path with the in-kernel norm.
     """
 
-    residual_dtype: ttnn.DataType = ttnn.float32
+    residual_dtype: ttnn.DataType = ttnn.bfloat16
     activation_dtype: ttnn.DataType = ttnn.bfloat16
-    weight_dtype: ttnn.DataType = ttnn.bfloat16
+    # Block-float projection weights; packer_l1_acc on for the projection matmuls (fp32 partials accumulate
+    # in L1 across K blocks instead of reloading through dest).
+    weight_dtype: ttnn.DataType = ttnn.bfloat8_b
     norm_weight_dtype: ttnn.DataType = ttnn.float32
-    matmul_fidelity: ttnn.MathFidelity = ttnn.MathFidelity.HiFi4
+    matmul_fidelity: ttnn.MathFidelity = ttnn.MathFidelity.LoFi
     sdpa_fidelity: ttnn.MathFidelity = ttnn.MathFidelity.HiFi4
     elementwise_fidelity: ttnn.MathFidelity = ttnn.MathFidelity.HiFi4
-    sdpa_q_chunk: int = 32
-    sdpa_k_chunk: int = 512
     # Long-context token chunking (TextModel.prepare_inputs default): GDN recurrence steps of this many
     # tokens (state + conv history carried) and MLP blocks of this many rows. Exact (see README).
     token_chunk: int | None = 16384
     gdn_chunk: int = 64
-    attention_impl: str = "matmul"
     attn_score_budget_bytes: int = 2 * 1024**3
     matmul_ckc: ttnn.WormholeComputeKernelConfig = field(init=False)
     sdpa_ckc: ttnn.WormholeComputeKernelConfig = field(init=False)
     norm_ckc: ttnn.WormholeComputeKernelConfig = field(init=False)
 
     def __post_init__(self):
-        self.matmul_ckc = _ckc(self.matmul_fidelity)
+        self.matmul_ckc = _ckc(self.matmul_fidelity, packer_l1_acc=True)
         self.sdpa_ckc = _ckc(self.sdpa_fidelity)
         self.norm_ckc = _ckc(self.elementwise_fidelity)

@@ -8,7 +8,7 @@
 
 Contract
   forward(h, inputs)
-  h     : [1, 1, N, hidden] TILE, residual dtype (float32 by default), packed rows N = B * S_pad.
+  h     : [1, 1, N, hidden] TILE, residual dtype (bfloat16 by default), packed rows N = B * S_pad.
   inputs: `TextInputs` (tt/text_model.py) with the per-call device tensors: batch_size,
           cos/sin (full-attention layers), cu_window_seqlens (full-attention layers),
           gdn_token_mask (GDN layers, None unless B > 1 with padding).
@@ -29,6 +29,26 @@ from models.demos.pplx_embed_v2_context.tt.gated_deltanet import GatedDeltaNet
 from models.demos.pplx_embed_v2_context.tt.mlp import MLP
 from models.demos.pplx_embed_v2_context.tt.rms_norm import RMSNorm
 from models.demos.pplx_embed_v2_context.tt.weights import require, substate
+
+
+# Per-core L1 budget (KB) of the residual stream. At 16k rows the largest static CB region ends ~1.30 MB into L1 and
+# the residual (allocated top-down from 1.5 MB) must stay below it: 16k rows x 1024 bf16 is 273 KB/core on a 12x10
+# worker grid but 298 KB/core on an 11x10 grid, where the stream stays in DRAM.
+RESID_L1_KB = 280
+# The L1 residual is used only for rows up to this padded length: longer rows run attention configs (k_chunk 256
+# windowed SDPA) whose CBs clash with it.
+RESID_L1_MAX_SPAD = 2048
+# GDN input projections (qkv, z) of these layers run at HiFi2 instead of the LoFi projection policy: tiny chunks
+# (1-2 tokens) are the most precision-sensitive inputs.
+GDN_PROJ_HIFI2_NAMES = ("qkv", "z")
+GDN_PROJ_HIFI2_LAYERS = {0, 2}
+
+
+class PendingAddNorm:
+    """Residual delta not yet added + the norm to apply (consumed by the next GDN layer's dual-matmul prologue)."""
+
+    def __init__(self, delta, norm, x_dtype):
+        self.delta, self.norm, self.x_dtype = delta, norm, x_dtype
 
 
 class DecoderLayer(LightweightModule):
@@ -59,6 +79,8 @@ class DecoderLayer(LightweightModule):
             mixer = GatedDeltaNet.from_state_dict(
                 substate(layer_state, "linear_attn"), cfg, device, precision, cache_dir, prefix + "linear_attn."
             )
+            if layer_idx in GDN_PROJ_HIFI2_LAYERS:
+                mixer.proj_hifi2 = GDN_PROJ_HIFI2_NAMES
         else:
             mixer = GatedAttention.from_state_dict(
                 substate(layer_state, "self_attn"), cfg, device, precision, cache_dir, prefix + "self_attn."
@@ -76,9 +98,47 @@ class DecoderLayer(LightweightModule):
             )
 
         mlp = MLP.from_state_dict(substate(layer_state, "mlp"), cfg, device, precision, cache_dir, prefix + "mlp.")
-        return cls(
+        layer = cls(
             layer_type, norm("input_layernorm"), mixer, norm("post_attention_layernorm"), mlp, precision, layer_idx
         )
+        if layer_type == "linear_attention":
+            layer.input_norm._gdn_layer = layer  # lets the previous layer defer its add+norm into this layer
+        return layer
+
+    def can_take_addnorm(self, h: ttnn.Tensor, d: ttnn.Tensor, x_dtype, inputs) -> bool:
+        """This GDN layer can run the residual add + its input norm in its dual-matmul prologue."""
+        if self.layer_type != "linear_attention" or not hasattr(self.mixer, "dual_spec"):
+            return False
+        from models.demos.pplx_embed_v2_context.tt import mm_row
+
+        n, b = h.shape[-2], inputs.batch_size
+        spec = self.mixer.dual_spec(x_dtype, b, n // b, inputs.token_chunk)
+        if spec is None or n % b:
+            return False
+        return mm_row.use_dual_norm(h.device(), n, h.shape[-1], spec["w"].shape[-1], spec["w2"].shape[-1], x_dtype,
+                                    spec["w"].dtype, True, h, d, fidelity=spec["fidelity"])
+
+    def _gdn_addnorm(self, h: ttnn.Tensor, pend: PendingAddNorm, inputs, free_input: bool):
+        """h + delta (in place into the residual when ours) and dual matmul of norm(h + delta) in one op; returns
+        (h2, n, (qkv, z)); n (normed, pad-masked, x_dtype) feeds the gates kernel."""
+        from models.demos.pplx_embed_v2_context.tt import mm_row
+
+        n_rows, b = h.shape[-2], inputs.batch_size
+        spec = self.mixer.dual_spec(pend.x_dtype, b, n_rows // b, inputs.token_chunk)
+        mc = self.residual_memory_config(h) if free_input else ttnn.DRAM_MEMORY_CONFIG
+        inplace = free_input and mc.buffer_type == h.memory_config().buffer_type
+        h2 = h if inplace else ttnn.allocate_tensor_on_device(h.shape, h.dtype, ttnn.TILE_LAYOUT, h.device(), mc)
+        n = ttnn.allocate_tensor_on_device(h.shape, pend.x_dtype, ttnn.TILE_LAYOUT, h.device(), ttnn.DRAM_MEMORY_CONFIG)
+        gamma = pend.norm.gamma_for_prologue(mm_row.NORM_GAMMA_DTYPE)
+        qkv, z = mm_row.row_matmul(
+            None, spec["w"], w2=spec["w2"], out_dtype=spec["out_dtype"], fidelity=spec["fidelity"],
+            norm=dict(h=h, d=pend.delta, gamma=gamma, eps=pend.norm.config.eps, x_dtype=pend.x_dtype, yres=h2,
+                      n_out=n, mask=inputs.gdn_token_mask),
+        )
+        ttnn.deallocate(pend.delta)
+        if free_input and h2 is not h:
+            ttnn.deallocate(h)
+        return h2, n, (qkv, z)
 
     def load_device_weights(self) -> None:
         self.input_norm.load_device_weights()
@@ -86,32 +146,148 @@ class DecoderLayer(LightweightModule):
         self.post_norm.load_device_weights()
         self.mlp.load_device_weights()
 
-    def mix(self, x: ttnn.Tensor, inputs) -> ttnn.Tensor:
+    def mix(self, x: ttnn.Tensor, inputs, pre=None) -> ttnn.Tensor:
         """Token mixer on the normed input x (bfloat16) -> residual dtype."""
         if self.layer_type == "linear_attention":
-            return self.mixer(x, inputs.batch_size, token_mask=inputs.gdn_token_mask, token_chunk=inputs.token_chunk)
+            # seq_lens lets the GDN path run the causal conv over all packed rows in one call
+            kw = dict(pre=pre) if pre is not None else {}
+            return self.mixer(
+                x,
+                inputs.batch_size,
+                token_mask=inputs.gdn_token_mask,
+                token_chunk=inputs.token_chunk,
+                seq_lens=inputs.seq_lens,
+                **kw,
+            )
         return self.mixer(x, inputs.cos, inputs.sin, inputs.cu_window_seqlens, inputs=inputs)
 
-    def _ffn_block(self, h2: ttnn.Tensor) -> ttnn.Tensor:
-        """h2 + mlp(post_norm(h2)) on a block of rows (token-wise)."""
+    def residual_memory_config(self, h: ttnn.Tensor) -> ttnn.MemoryConfig:
+        """The residual stream lives in L1 (interleaved) when one copy fits in RESID_L1_KB per core and the rows are
+        <= RESID_L1_MAX_SPAD long (set per call in forward). Every add / norm then reads and writes it from L1."""
+        budget = RESID_L1_KB * 1024
+        if not getattr(self, "_resid_l1_ok", True):
+            return ttnn.DRAM_MEMORY_CONFIG
+        g = h.device().compute_with_storage_grid_size()
+        per_core = h.shape[-2] * h.shape[-1] * (4 if h.dtype == ttnn.float32 else 2) / (g.x * g.y)
+        return ttnn.L1_MEMORY_CONFIG if per_core <= budget else ttnn.DRAM_MEMORY_CONFIG
+
+    def residual_memory_config_for(self, rows: int, s_pad: int, device) -> ttnn.MemoryConfig:
+        """residual_memory_config for a residual of `rows` rows (residual dtype, hidden width) before it exists."""
+        budget = RESID_L1_KB * 1024
+        if s_pad > RESID_L1_MAX_SPAD:
+            return ttnn.DRAM_MEMORY_CONFIG
+        g = device.compute_with_storage_grid_size()
+        per_core = rows * self.mlp.config.hidden_size * (4 if self.precision.residual_dtype == ttnn.float32 else 2) / (g.x * g.y)
+        return ttnn.L1_MEMORY_CONFIG if per_core <= budget else ttnn.DRAM_MEMORY_CONFIG
+
+    def _residual_add(self, h: ttnn.Tensor, delta: ttnn.Tensor, own_h: bool) -> ttnn.Tensor:
+        """h + delta in the residual dtype. When h is ours and already in L1 (see residual_memory_config) the add
+        runs in place (ttnn.add_), so only one L1 copy of the stream is ever live (two copies clash with the
+        larger ops' circular buffers). Returns the sum (h itself when in place)."""
+        p = self.precision
+        # Only an owned stream may move to / stay in L1: a non-owned add (the per-row-block FFN of the token_chunk
+        # path, whose blocks are then concatenated) would leave several L1 copies live.
+        mc = self.residual_memory_config(h) if own_h else ttnn.DRAM_MEMORY_CONFIG
+        if (
+            own_h
+            and mc.buffer_type == ttnn.BufferType.L1
+            and h.memory_config().buffer_type == ttnn.BufferType.L1
+            and h.dtype == p.residual_dtype
+            and delta.dtype == h.dtype
+            and tuple(delta.shape) == tuple(h.shape)
+        ):
+            ttnn.add_(h, delta)
+            return h
+        return ttnn.add(h, delta, memory_config=mc, dtype=p.residual_dtype)
+
+    def _ffn_block(self, h2: ttnn.Tensor, own: bool = False) -> ttnn.Tensor:
+        """h2 + mlp(post_norm(h2)) on a block of rows (token-wise); in place into h2 when own (see _residual_add)."""
         p = self.precision
         x = self.post_norm(h2, out_dtype=p.activation_dtype)
         f = self.mlp(x)
         ttnn.deallocate(x)
-        out = ttnn.add(h2, f, memory_config=ttnn.DRAM_MEMORY_CONFIG, dtype=p.residual_dtype)
+        out = self._residual_add(h2, f, own)
         ttnn.deallocate(f)
         return out
 
-    def forward(self, h: ttnn.Tensor, inputs, free_input: bool = False) -> ttnn.Tensor:
+    def _fused_add_norm(self, h: ttnn.Tensor, delta: ttnn.Tensor, norm, out_dtype, own_h: bool):
+        """(h + delta, norm(h + delta)) in one generic_op (RMSNorm.add_forward / tt/fused_norm.py), with
+        _residual_add's placement: the sum goes in place into h when h is ours and in L1, else to
+        residual_memory_config (L1 or DRAM). The normed output goes to DRAM."""
+        mc = self.residual_memory_config(h) if own_h else ttnn.DRAM_MEMORY_CONFIG
+        inplace = (
+            own_h and mc.buffer_type == ttnn.BufferType.L1 and h.memory_config().buffer_type == ttnn.BufferType.L1
+        )
+        return norm.add_forward(h, delta, out_dtype=out_dtype, y_inplace=inplace, y_memory_config=mc)
+
+    def _fusable(self, h: ttnn.Tensor, delta: ttnn.Tensor, inputs) -> bool:
         p = self.precision
-        dram = ttnn.DRAM_MEMORY_CONFIG
-        x = self.input_norm(h, out_dtype=p.activation_dtype)
-        m = self.mix(x, inputs)
+        return (
+            h.dtype == p.residual_dtype
+            and delta.dtype == p.residual_dtype
+            and tuple(delta.shape) == tuple(h.shape)
+            and (inputs.token_chunk is None or h.shape[-2] <= inputs.token_chunk)
+        )
+
+    def forward(
+        self, h: ttnn.Tensor, inputs, free_input: bool = False, x: ttnn.Tensor | None = None, next_norm=None,
+        next_dtype=None,
+    ):
+        """x = this layer's input_norm(h) when the previous layer already produced it (fused add+norm);
+        next_norm = the RMSNorm applied to this layer's output next (next layer's input_norm / the final norm):
+        when the fused path runs, returns (out, next_norm(out) in next_dtype) instead of out."""
+        p = self.precision
+        self._resid_l1_ok = getattr(inputs, "s_pad", 0) <= RESID_L1_MAX_SPAD
+        pre = None
+        if isinstance(x, PendingAddNorm):
+            # the previous layer's residual add + this layer's input norm inside the dual matmul's prologue
+            h, x, pre = self._gdn_addnorm(h, x, inputs, free_input)
+            free_input = True
+        if x is None:
+            x = self.input_norm(h, out_dtype=p.activation_dtype)
+        m = self.mix(x, inputs, pre=pre)
         ttnn.deallocate(x)
-        h2 = ttnn.add(h, m, memory_config=dram, dtype=p.residual_dtype)
+        if self._fusable(h, m, inputs):
+            x_dt = ttnn.bfloat8_b  # MLP input (post_attention_layernorm output)
+            if self.mlp.can_addnorm(h, m, x_dt):
+                # post_attention add+RMSNorm inside the SwiGLU row_matmul's prologue (no normed-x round trip,
+                # no separate add+norm program); the sum goes where _fused_add_norm would put it
+                mc = self.residual_memory_config(h) if free_input else ttnn.DRAM_MEMORY_CONFIG
+                inplace = free_input and mc.buffer_type == h.memory_config().buffer_type
+                h2 = h if inplace else ttnn.allocate_tensor_on_device(h.shape, h.dtype, ttnn.TILE_LAYOUT, h.device(), mc)
+                f = self.mlp.forward_addnorm(h, m, self.post_norm, x_dt, h2)
+                ttnn.deallocate(m)
+                if free_input and h2 is not h:
+                    ttnn.deallocate(h)
+            else:
+                h2, xn = self._fused_add_norm(h, m, self.post_norm, x_dt, own_h=free_input)
+                ttnn.deallocate(m)
+                if free_input and h2 is not h:
+                    ttnn.deallocate(h)
+                f = self.mlp(xn)
+                ttnn.deallocate(xn)
+            nxt = getattr(next_norm, "_gdn_layer", None) if next_norm is not None else None
+            if nxt is not None and self._fusable(h2, f, inputs) and nxt.can_take_addnorm(h2, f, next_dtype, inputs):
+                # hand the add + norm to the next GDN layer's dual-matmul prologue
+                return (h2, PendingAddNorm(f, next_norm, next_dtype))
+            if next_norm is not None and self._fusable(h2, f, inputs):
+                out, xn_next = self._fused_add_norm(h2, f, next_norm, next_dtype, own_h=True)
+                ret = (out, xn_next)
+            else:
+                out = self._residual_add(h2, f, own_h=True)
+                ret = out
+            ttnn.deallocate(f)
+            if out is not h2:
+                ttnn.deallocate(h2)
+            return ret
+        h2 = self._residual_add(h, m, own_h=free_input)
         ttnn.deallocate(m)
-        if free_input:
+        if free_input and h2 is not h:
             ttnn.deallocate(h)
-        out = map_row_blocks(self._ffn_block, h2, inputs.token_chunk)
-        ttnn.deallocate(h2)
+        if inputs.token_chunk is None or h2.shape[-2] <= inputs.token_chunk:
+            out = self._ffn_block(h2, own=True)
+        else:
+            out = map_row_blocks(self._ffn_block, h2, inputs.token_chunk)
+        if out is not h2:
+            ttnn.deallocate(h2)
         return out

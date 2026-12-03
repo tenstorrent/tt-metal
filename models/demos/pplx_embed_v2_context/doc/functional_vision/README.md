@@ -47,7 +47,7 @@ Images only: `t == 1` is required (the model's image path asserts frames == 1); 
 
 ## Precision
 
-Three measured facts drove the defaults (all in `work_log.md`):
+Three measured facts drove the defaults:
 
 1. Block 0 attention logits are huge: per-head max |q k^T / 8| of 2e4-5e4 in 9 of 12 heads and
    479027 in head 5 (dog_512). The softmax is then decided by score differences of a few units, so
@@ -81,7 +81,7 @@ Tower PCC by precision variant (measured, `probe_precision.py`):
 
 ## PCC vs HF fp32 (real weights, bar 0.995)
 
-Measured 2026-12-02, `pytest tests/pcc/test_vision_*.py -s` (log `$PPLX_RUN/p2/logs/t_vision_r2.log`,
+Measured 2026-12-02, `pytest tests/pcc/test_vision_*.py -s` (log the run log,
 41 passed in 21.94 s). Per-block: every block fed the HF block input, PCC of its output per image;
 "contribution" = PCC of (output - input), which the residual cannot hide. Tower: pixels -> merged
 1024-d tokens on device, per image. Token cos and pooled cos are informational (P3 gates pooled
@@ -147,7 +147,7 @@ first-run compiles of a new shape): 0.33 s at dog_512, 3.06 s at max_pixels.
 ## Commands
 
 ```bash
-source /local/ttuser/gtobar/tt-ops/runs/pplx-embed-v2-context/env.sh
+source <env>   # tt-metal python_env, TT_METAL_HOME, PYTHONPATH
 pytest models/demos/pplx_embed_v2_context/tests/pcc/test_vision_inputs.py \
        models/demos/pplx_embed_v2_context/tests/pcc/test_vision_modules.py \
        models/demos/pplx_embed_v2_context/tests/pcc/test_vision_tower.py -q -s   # 41 passed, ~22 s warm
@@ -172,4 +172,4 @@ opt-in.
   so many small images cost one dispatch group each.
 - Precision costs speed: the split-operand matmuls run 2 to 6 matmuls per projection and 6 score
   matmuls per attention block; performance work is deferred.
-- Not run: watcher (see work_log), trace, perf report.
+- Not run: watcher, trace, perf report.

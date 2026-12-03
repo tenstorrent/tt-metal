@@ -14,7 +14,8 @@ p < max_positions, computed with HF's exact fp32 arithmetic, stored bfloat16 ROW
 per-axis 0/1 channel masks.
 
 `RotaryEmbedding.forward(position_ids)`
-  input : position_ids, ttnn uint32 [3, N] ROW_MAJOR on device (axis-major: T, H, W rows),
+  input : position_ids, ttnn uint32 [3, N] ROW_MAJOR on device (axis-major: T, H, W rows), or [1, N] when the three
+          axes are identical (text; one gather),
           N = B * S_pad in the packed row order.
   output: (cos, sin), each ttnn [1, 1, N, rotary_dim] TILE bfloat16. Per channel the value is
           gathered from the axis that owns its frequency (device gather + mask + sum, no host op).
@@ -77,6 +78,9 @@ class RotaryEmbeddingConfig:
     axis_masks: LazyWeight
     rotary_dim: int
     max_positions: int
+    # When set, forward returns head_dim-wide cos / signed sin in the permuted channel order
+    # (widen_cos_sin(..., signed_sin=True)), built once per forward for all attention layers.
+    wide_head_dim: int | None = None
 
 
 class RotaryEmbedding(LightweightModule):
@@ -127,6 +131,11 @@ class RotaryEmbedding(LightweightModule):
 
     def _gather(self, position_ids: ttnn.Tensor, table: ttnn.Tensor) -> ttnn.Tensor:
         n = position_ids.shape[-1]
+        if position_ids.shape[0] == 1:
+            # one axis row = all three axes identical (text_model.build_text_inputs), so every channel reads the
+            # same position: one gather, no axis select / sum
+            out = ttnn.embedding(position_ids, table, layout=ttnn.TILE_LAYOUT)  # [1, N, rd]
+            return ttnn.reshape(out, (1, 1, n, self.config.rotary_dim))
         per_axis = ttnn.embedding(position_ids, table, layout=ttnn.TILE_LAYOUT)  # [3, N, rd]
         masked = ttnn.multiply(per_axis, self.axis_masks)  # keep each channel's own axis
         ttnn.deallocate(per_axis)
@@ -136,7 +145,13 @@ class RotaryEmbedding(LightweightModule):
 
     def forward(self, position_ids: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor]:
         self.load_device_weights()
-        return self._gather(position_ids, self.cos_table), self._gather(position_ids, self.sin_table)
+        cos, sin = self._gather(position_ids, self.cos_table), self._gather(position_ids, self.sin_table)
+        if self.config.wide_head_dim:
+            wcos, wsin = widen_cos_sin(cos, sin, self.config.wide_head_dim, signed_sin=True)
+            ttnn.deallocate(cos)
+            ttnn.deallocate(sin)
+            return wcos, wsin
+        return cos, sin
 
 
 def apply_rotary(x: ttnn.Tensor, cos: ttnn.Tensor, sin: ttnn.Tensor, rotary_dim: int) -> ttnn.Tensor:
@@ -165,3 +180,74 @@ def apply_rotary(x: ttnn.Tensor, cos: ttnn.Tensor, sin: ttnn.Tensor, rotary_dim:
     ttnn.deallocate(embedded)
     ttnn.deallocate(x_pass)
     return out
+
+
+# ---- full-width ("wide") RoPE for the fast attention path ----------------------------------------
+# The 64 rotary channels of a head are rotate-half pairs (i, i + 32), i < 32. Permuting the head's
+# channels (the same permutation for q and k, applied to the q/k projection rows and the q/k norm
+# weights, which leaves q.k unchanged) to put old channel 32 + i at 128 + i makes the pairs (j, j + 128),
+# i.e. a full-width rotate-half over head_dim = 256. With cos = 1 and sin = 0 on the pass-through
+# channels, one rotary_embedding_hf over the whole head is exactly the partial RoPE.
+#   new [0, 32) = old [0, 32); new [32, 128) = old [64, 160); new [128, 160) = old [32, 64);
+#   new [160, 256) = old [160, 256)
+
+
+def wide_rope_permutation(head_dim: int, rotary_dim: int) -> torch.Tensor:
+    """new channel j <- old channel perm[j] (one head)."""
+    half, mid = rotary_dim // 2, head_dim // 2
+    if head_dim < 2 * rotary_dim or half > mid:
+        raise ValueError("wide RoPE permutation needs head_dim >= 2 * rotary_dim")
+    rot_lo = torch.arange(0, half)
+    rot_hi = torch.arange(half, rotary_dim)
+    passes = torch.arange(rotary_dim, head_dim)
+    n_first = mid - half  # pass channels placed between the two rotary halves
+    return torch.cat([rot_lo, passes[:n_first], rot_hi, passes[n_first:]])
+
+
+def widen_cos_sin(
+    cos: ttnn.Tensor, sin: ttnn.Tensor, head_dim: int, signed_sin: bool = False
+) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+    """[1, 1, N, rotary_dim] cos/sin (cat(freqs, freqs) layout) -> [1, 1, N, head_dim] in the permuted
+    channel order of wide_rope_permutation (cos 1 / sin 0 on pass-through channels). signed_sin: sin is
+    negated on the first half of the head (the -x2 of rotate-half), for tt/qk_norm_rope.py."""
+    n, rd = cos.shape[-2], cos.shape[-1]
+    half, mid = rd // 2, head_dim // 2
+    gap = mid - half
+    # The pass-through fill comes from ttnn.pad (device op) instead of ttnn.full tensors: ttnn.full writes from
+    # host for small N, which breaks metal trace capture.
+    pad = [(0, 0), (0, 0), (0, 0), (0, gap)]
+    out = []
+    for t, fill, neg in ((cos, 1.0, False), (sin, 0.0, signed_sin)):
+        lo = ttnn.slice(t, (0, 0, 0, 0), (1, 1, n, half))
+        if neg:
+            lo_pos = lo
+            lo = ttnn.neg(lo_pos)
+            ttnn.deallocate(lo_pos)
+        hi = ttnn.slice(t, (0, 0, 0, half), (1, 1, n, rd))
+        lo_p = ttnn.pad(lo, pad, value=fill)
+        hi_p = ttnn.pad(hi, pad, value=fill)
+        ttnn.deallocate(lo)
+        ttnn.deallocate(hi)
+        out.append(ttnn.concat([lo_p, hi_p], dim=-1, memory_config=ttnn.DRAM_MEMORY_CONFIG))
+        ttnn.deallocate(lo_p)
+        ttnn.deallocate(hi_p)
+    return out[0], out[1]
+
+
+def narrow_cos_sin(cos: ttnn.Tensor, sin: ttnn.Tensor, rotary_dim: int) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+    """Inverse of widen_cos_sin(..., signed_sin=True): head_dim-wide permuted cos / signed sin ->
+    [1, 1, N, rotary_dim] cat(freqs, freqs) cos/sin (for the unpermuted GatedAttention paths)."""
+    n, d = cos.shape[-2], cos.shape[-1]
+    half, mid = rotary_dim // 2, d // 2
+    out = []
+    for t, neg in ((cos, False), (sin, True)):
+        lo = ttnn.slice(t, (0, 0, 0, 0), (1, 1, n, half))
+        hi = ttnn.slice(t, (0, 0, 0, mid), (1, 1, n, mid + half))
+        if neg:
+            lo_neg = lo
+            lo = ttnn.neg(lo_neg)
+            ttnn.deallocate(lo_neg)
+        out.append(ttnn.concat([lo, hi], dim=-1, memory_config=ttnn.DRAM_MEMORY_CONFIG))
+        ttnn.deallocate(lo)
+        ttnn.deallocate(hi)
+    return out[0], out[1]

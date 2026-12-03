@@ -29,6 +29,7 @@ class RMSNormConfig:
     dim: int
     eps: float
     precision: PrecisionConfig
+    gamma_src: torch.Tensor | None = None  # fp32 [dim] gamma (zero-centering folded) for the fused add+norm
 
 
 class RMSNorm(LightweightModule):
@@ -36,6 +37,7 @@ class RMSNorm(LightweightModule):
         super().__init__()
         self.config = config
         self.weight = None
+        self.gamma_fused = None
 
     @classmethod
     def from_weight(
@@ -57,23 +59,79 @@ class RMSNorm(LightweightModule):
             cache_dir=cache_dir,
             name=name,
         )
-        return cls(RMSNormConfig(weight=lazy, dim=weight.shape[-1], eps=eps, precision=precision))
+        g = weight.float() + 1.0 if zero_centered else weight.float()
+        return cls(RMSNormConfig(weight=lazy, dim=weight.shape[-1], eps=eps, precision=precision, gamma_src=g))
 
     def load_device_weights(self) -> None:
         if self.weight is None:
             self.weight = self.config.weight.get_device_weight()
 
-    def forward(self, x: ttnn.Tensor, out_dtype: ttnn.DataType | None = None) -> ttnn.Tensor:
+    def forward(self, x: ttnn.Tensor, out_dtype: ttnn.DataType | None = None, memory_config=None) -> ttnn.Tensor:
+        # memory_config (default DRAM) lets the decoder place the normed activations in L1.
         self.load_device_weights()
         y = ttnn.rms_norm(
             x,
             weight=self.weight,
             epsilon=self.config.eps,
             compute_kernel_config=self.config.precision.norm_ckc,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            memory_config=memory_config or ttnn.DRAM_MEMORY_CONFIG,
         )
         if out_dtype is not None and y.dtype != out_dtype:
             y32 = y
             y = ttnn.typecast(y32, out_dtype)
             ttnn.deallocate(y32)
         return y
+
+    def gamma_for_prologue(self, dtype=ttnn.float32):
+        """gamma [1, 1, 32, dim] (fp32 or bf16) for row_matmul's add+norm prologue (cached)."""
+        self.load_device_weights()
+        cache = self.__dict__.setdefault("_gamma_pro", {})
+        if dtype not in cache:
+            from models.demos.pplx_embed_v2_context.tt import fused_norm
+
+            if dtype == ttnn.bfloat16:
+                # host round-to-nearest (a device typecast of the fp32 gamma biases the prologue's rows by ~+0.3 %)
+                src = self.config.gamma_src.float()
+                g = ttnn.from_torch(src.reshape(1, 1, 1, -1).expand(1, 1, 32, src.shape[-1]).contiguous().bfloat16(),
+                                    dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.weight.device(),
+                                    memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            else:
+                g = fused_norm.make_gamma(self.config.gamma_src, self.weight.device(), zero_centered=False)
+                if dtype != ttnn.float32:
+                    g32 = g
+                    g = ttnn.typecast(g32, dtype)
+                    ttnn.deallocate(g32)
+            cache[dtype] = g
+        return cache[dtype]
+
+    def add_forward(
+        self, a: ttnn.Tensor, b: ttnn.Tensor, out_dtype: ttnn.DataType | None = None, y_inplace: bool = False,
+        y_memory_config=None, n_memory_config=None,  # n_memory_config: where n goes (default DRAM)
+    ):
+        """(y, n) = (a + b, rms_norm(a + b)); y in a's dtype (into a's buffer when y_inplace, else in
+        y_memory_config, default a's), n in out_dtype in DRAM. Fused generic_op when possible."""
+        self.load_device_weights()
+        if self.gamma_fused is None and self.config.gamma_src is not None:
+            from models.demos.pplx_embed_v2_context.tt import fused_norm
+
+            self.gamma_fused = fused_norm.make_gamma(self.config.gamma_src, self.weight.device(), zero_centered=False)
+        if (
+            self.gamma_fused is not None
+            and a.dtype == b.dtype
+            and a.layout == ttnn.TILE_LAYOUT
+            and b.layout == ttnn.TILE_LAYOUT
+            and tuple(a.padded_shape) == tuple(b.padded_shape)
+            and a.shape[-1] % 32 == 0
+        ):
+            from models.demos.pplx_embed_v2_context.tt import fused_norm
+
+            return fused_norm.add_rms_norm(
+                a, b, self.gamma_fused, eps=self.config.eps, norm_dtype=out_dtype or a.dtype,
+                memory_config=n_memory_config or ttnn.DRAM_MEMORY_CONFIG, y_inplace=y_inplace, y_memory_config=y_memory_config,
+            )
+        if y_inplace:
+            ttnn.add_(a, b)
+            y = a
+        else:
+            y = ttnn.add(a, b, memory_config=y_memory_config or a.memory_config(), dtype=a.dtype)
+        return y, self.forward(y, out_dtype=out_dtype)

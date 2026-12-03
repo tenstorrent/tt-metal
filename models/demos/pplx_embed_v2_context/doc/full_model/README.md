@@ -56,7 +56,7 @@ also returns the unquantized projected vectors.
    features enter the stack unrounded. `test_image_merge_plan_matches_masked_scatter` checks the
    plan against `masked_scatter` on a real 2-image batch.
 
-### Precision of the head (measured, `$PPLX_RUN/p3/probe_ops.py`)
+### Precision of the head (measured, the run log)
 
 - `ttnn.tanh` fp32: max abs error 1.2e-7; `ttnn.round(decimals=0)` rounds half to even like
   `torch.round` (0 mismatches incl. 0.5, 1.5, 2.5, -0.5, 126.5, -127.5); quantize chain exact on
@@ -75,7 +75,7 @@ Bar: both cosines >= 0.99. TT s = device forward time of the call (first call of
 program compile), HF s = HF CPU fp32 wall time of the same encode call. The page_800x1100 image is
 rendered from frozen text (`reference/page_800x1100.txt`: the words this folder's README put on the
 page at P3), so README edits no longer change the image, its HF cache keys or these numbers. The
-table holds the P3 final run (`$PPLX_RUN/p3/logs/suite_final.log`), whose page image is
+table holds the P3 final run (the run log), whose page image is
 pixel-identical to the frozen one (fingerprint 9959c646c285).
 
 | Case | vectors | min cos float | min cos int8 | int8 exact | max diff | ranking | TT s | HF s |
@@ -103,12 +103,12 @@ cosine of the text stack (inferred: the GDN kernel's position-growing error, P1b
 long documents were measured while device jobs ran on the same host (CPU contention); HF max RSS at
 262144: 32.8 GB.
 
-Re-check after rebasing onto main 97dc437ab8 (measured 2026-12-02, `$PPLX_RUN/p3r/logs/model_long.log`):
+Re-check after rebasing onto main 97dc437ab8 (measured 2026-12-02, the run log):
 min cos float / int8 = 0.999911 / 0.999846 (8192), 0.999384 / 0.998860 (32768), 0.996674 / 0.996000
 (131072, worst chunk [23530, 23570)), 0.995910 / 0.995721 (262144, worst chunk [149267, 149283)).
 The long documents are cut from a corpus that includes this repo's `tech_reports/*.md`
 (`reference/hf_reference._corpus_text`); main changed some of those files, so the 262144 document
-text differs from the one in the table above (its HF reference was regenerated; inferred from the
+text differs from the one in the table above (its HF reference was rebuilt; inferred from the
 cache miss and the changed files), while 8192-131072 reused the cached references.
 
 README scores (normalized int8, query "What drives scientific breakthroughs?"):
@@ -142,7 +142,7 @@ is noise. The unquantized projected float vectors also swap such pairs (6-7 of 2
 are not only int8 rounding, and identical order would need bit-identical vectors. Retrieval output
 (the page ranking and the best band) is gated exactly. A pair swapped with an HF gap above 0.005
 would be a real ranking error and fails the test (planted check: with the tolerance set to 0.0005,
-below the measured 0.00102, the test fails; at 0.005 it passes; `$PPLX_RUN/p3r/logs/planted_0p0005.log`
+below the measured 0.00102, the test fails; at 0.005 it passes; the run log
 and `restored_0p005.log`).
 
 The long documents cycle chunk sizes 16, 700, 32, 1500, 64, 300, 24, 3000, 48, 120, 2000, 40 tokens
@@ -155,7 +155,7 @@ The long documents cycle chunk sizes 16, 700, 32, 1500, 64, 300, 24, 3000, 48, 1
   conversions, for a padded 2-document batch and a 2-image batch.
 - Determinism (`test_model_determinism`): README documents and page_800x1100 twice in one process,
   int8 and projected vectors bit-identical.
-- Watcher (`TT_METAL_WATCHER=10`, `$PPLX_RUN/p3/watcher_e2e.py`, log `$PPLX_RUN/p3/logs/watcher_p3.log`,
+- Watcher (`TT_METAL_WATCHER=10`, the run log, log the run log,
   watcher log under `tt-cache/pplx_embed_v2_context/watcher_p3`): README documents + query, padded
   batch 2, 2-image batch, normalized output; min cos float 0.999974-0.999992; `watcher.log` 2245
   lines, 0 matching `error|assert|exception|hang|stuck`. Run with `gdn_chunk=32`: the default chunk-64
