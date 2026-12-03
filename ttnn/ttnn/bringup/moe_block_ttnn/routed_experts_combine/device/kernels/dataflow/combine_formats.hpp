@@ -193,6 +193,22 @@ static_assert(kMiscTaken + kMaxChips <= kMiscRelayCredit, "relay credits overlap
 static_assert(kMiscRelayCredit + 4 * kMaxRelayRings <= kMiscRelayConsumed, "relay arrays overlap");
 static_assert(kMiscRelayConsumed + kMaxRelayReturns <= kMiscRelayFins, "relay arrays overlap");
 static_assert(kMiscRelayFins < kMiscWords, "relay words past the block");
+// relay_diag (pone hang track; written by the port writer only with the diag option, for an L1 dump of a hang):
+//   420       the late flag clear (not zero_first): landed-looking slots it cleared (plausible descriptor, both flags)
+//   421 / 422 the first of them: j << 16 | slot, its word 0
+//   424..431  relay port: rhead[j] (slots taken per sub-ring this call)
+//   432..439  source port: rsent[k] (slots sent per relay ring this call)
+//   440..455  returning port: rret[m] (hop credits returned per entry this call)
+inline constexpr uint32_t kMiscRelayDiagWiped = 420;
+inline constexpr uint32_t kMiscRelayDiagFirstWiped = 421;
+inline constexpr uint32_t kMiscRelayDiagHead = 424;
+inline constexpr uint32_t kMiscRelayDiagSent = 432;
+inline constexpr uint32_t kMiscRelayDiagRet = 440;
+static_assert(kMiscRelayFins < kMiscRelayDiagWiped, "relay diag words overlap");
+static_assert(kMiscRelayDiagHead >= kMiscRelayDiagFirstWiped + 2, "relay diag words overlap");
+static_assert(kMiscRelayDiagHead + kMaxRelayInputs <= kMiscRelayDiagSent, "relay diag words overlap");
+static_assert(kMiscRelayDiagSent + kMaxRelayRings <= kMiscRelayDiagRet, "relay diag words overlap");
+static_assert(kMiscRelayDiagRet + kMaxRelayReturns <= kMiscWords, "relay diag words past the block");
 
 static_assert(kMiscPortLanded + kMaxWriters <= kMiscAccLandedOnPort, "landed arrays overlap");
 static_assert(kMiscAccLandedOnPort + kMaxWriters <= kMiscPlanScratch, "landed array overlaps the plan scratch");

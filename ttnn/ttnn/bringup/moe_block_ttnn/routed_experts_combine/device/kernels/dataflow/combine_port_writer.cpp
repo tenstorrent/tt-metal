@@ -148,6 +148,19 @@ constexpr uint32_t relay_rings_offset = get_named_compile_time_arg_val(combine_n
 constexpr uint32_t RDESC = combine_formats::relay_desc_offset(row_bytes);
 static_assert(!relay1d || (RDESC + combine_formats::kRelayDescBytes <= SLOT && RDESC % 16 == 0), "relay slot");
 static_assert(!relay1d || relay_depth >= 1, "relay depth");
+// pone hang track (combine_program.hpp; all off = today's kernel). zero_first: this core clears its relay slots' flags
+// before it counts in on the chip's zero gate. A source writes into a relay sub-ring here only after its own barrier,
+// which counts an increment from this chip; that increment comes from this chip's port facing the source (another
+// core: the relay port's own increments go to the second-leg line) and leaves only after the gate released, so after
+// the count-in. Clearing the flags later (after wait_released + conn.open, as without it) races with those writes: a
+// slot that lands first is wiped, its sub-ring's head never fills, its source finds the ring full - the 1-in-~50
+// request hang. Without the accumulators on the ports only (there the accumulator reader counts this core in).
+constexpr uint32_t relay_inputs_max = get_named_compile_time_arg_val(combine_names::kRelayInputsMax);
+constexpr bool relay_zero_first = relay1d && !combine_options::accumulators_on_ports &&
+                                  get_named_compile_time_arg_val(combine_names::kRelayZeroFirst) != 0;
+constexpr bool relay_diag = relay1d && get_named_compile_time_arg_val(combine_names::kRelayDiag) != 0;
+constexpr uint32_t relay_provoke_cycles =
+    relay1d ? get_named_compile_time_arg_val(combine_names::kRelayProvokeCycles) : 0;
 
 #ifdef COMBINE_ROLE_FUNCTION_NAME  // (one role of a two-role kernel: combine_port_or_accumulator_reader / _writer.cpp)
 void COMBINE_ROLE_FUNCTION_NAME() {
@@ -167,6 +180,14 @@ void kernel_main() {
     const uint32_t call = rec::next_call(bar_addr, BAR_SLOT);
     if constexpr (ZERO) {
         rec::zero_l1(area, RINGS);
+        if constexpr (relay_zero_first) {  // (every relay slot the arena holds at relay_rings_offset: before count_in)
+            for (uint32_t i = 0; i < relay_inputs_max * relay_depth; ++i) {
+                volatile tt_l1_ptr uint32_t* d =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(area + relay_rings_offset + i * SLOT + RDESC);
+                d[3] = 0;
+                d[7] = 0;
+            }
+        }
         rec::count_in(gate_x, gate_y, bar_addr);
     } else {
         rec::wait_released(bar_addr, call);  // (the accumulator's reader on this core zeroes it)
@@ -393,13 +414,40 @@ void kernel_main() {
         }
     };
     auto acc_on_ports_more = [&]() { return accumulators_on_ports && (hpushed < n_inj || wr_i < n_tok); };
-    if constexpr (relay1d) {  // (my relay slots read empty before any chip may write them: before my increments go out)
+    // (relay_diag: progress words in MISC, zeroed with the state block this call)
+    [[maybe_unused]] volatile tt_l1_ptr uint32_t* misc_diag =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(area + MISC);
+    // The late relay flag clear (without zero_first; see relay_zero_first above): my relay slots read empty before I
+    // relay. With relay_diag it counts the slots it finds landed (a plausible descriptor with both flags set: a write
+    // of this call wiped, or another op's leftovers that look like one)
+    [[maybe_unused]] auto relay_late_clear = [&]() {
+        uint32_t wiped = 0;
         for (uint32_t i = 0; i < n_inputs * relay_depth; ++i) {
             volatile tt_l1_ptr uint32_t* d =
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(area + relay_rings_offset + i * SLOT + RDESC);
+            if constexpr (relay_diag) {
+                if (d[3] == 1 && d[7] == 1) {
+                    const uint32_t w0 = d[0], kind = combine_formats::relay_desc_kind(w0),
+                                   bytes = combine_formats::relay_desc_bytes(w0);
+                    if ((kind == combine_formats::kRelayWrite && bytes > 0 && bytes <= row_bytes + 32) ||
+                        (kind == combine_formats::kRelayFin && bytes == 0)) {
+                        if (wiped++ == 0) {
+                            misc_diag[combine_formats::kMiscRelayDiagFirstWiped] =
+                                (i / relay_depth) << 16 | (i % relay_depth);
+                            misc_diag[combine_formats::kMiscRelayDiagFirstWiped + 1] = w0;
+                        }
+                    }
+                }
+            }
             d[3] = 0;
             d[7] = 0;
         }
+        if constexpr (relay_diag) {
+            misc_diag[combine_formats::kMiscRelayDiagWiped] = wiped;
+        }
+    };
+    if constexpr (relay1d && !relay_zero_first && relay_provoke_cycles == 0) {
+        relay_late_clear();  // (before my own barrier increments - which do not admit my relay inputs' sources)
     }
     {
         for (uint32_t i = 0; i < n_bt; ++i) {
@@ -420,6 +468,17 @@ void kernel_main() {
             invalidate_l1_cache();
         } while (static_cast<int32_t>(barrier_words[0] - target) < 0);
         barrier_words[1] = barrier_words[1] + 1;
+    }
+    if constexpr (relay_provoke_cycles > 0) {  // (test only: a relay port starts late; without zero_first it clears its
+                                               // flags only then - the hang's late clear, made certain)
+        if (n_inputs) {
+            const uint32_t t0 = get_timestamp_32b();
+            while (get_timestamp_32b() - t0 < relay_provoke_cycles) {
+            }
+            if constexpr (!relay_zero_first) {
+                relay_late_clear();
+            }
+        }
     }
 
     volatile tt_l1_ptr uint32_t* cred = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(area + CRED);
@@ -559,6 +618,9 @@ void kernel_main() {
             conn.send_current_slot_non_blocking(
                 staged, bytes + combine_formats::kRelayDescBytes, reinterpret_cast<uint32_t>(h));
             ++rsent[k];
+            if constexpr (relay_diag) {
+                misc_diag[combine_formats::kMiscRelayDiagSent + k] = rsent[k];
+            }
         } else {
             h->to_noc_unicast_write(NocUnicastCommandHeader{final_noc}, bytes);
             conn.wait_for_empty_write_slot();
@@ -605,6 +667,9 @@ void kernel_main() {
             d[3] = 0;
             d[7] = 0;
             ++rhead[j];
+            if constexpr (relay_diag) {
+                misc_diag[combine_formats::kMiscRelayDiagHead + j] = rhead[j];
+            }
             ++rpend[j];
             ++rpend_total;
             did = true;
@@ -643,6 +708,9 @@ void kernel_main() {
             ++sent;
             ++unflushed;
             rret[m] = v;
+            if constexpr (relay_diag) {
+                misc_diag[combine_formats::kMiscRelayDiagRet + m] = v;
+            }
             did = true;
         }
         return did;
@@ -836,6 +904,9 @@ void kernel_main() {
             to = relay_slot_noc(k);
             extra = combine_formats::kRelayDescBytes;
             ++rsent[k];
+            if constexpr (relay_diag) {
+                misc_diag[combine_formats::kMiscRelayDiagSent + k] = rsent[k];
+            }
         }
         for (uint32_t p = 0; p < row_pieces; ++p) {  // (the caller left room for all its headers: never a flush in
                                                      // here - it would shift the skip-ahead mask under the caller)
@@ -928,6 +999,9 @@ void kernel_main() {
             ++sent;
             ++unflushed;
             ++rsent[k];
+            if constexpr (relay_diag) {
+                misc_diag[combine_formats::kMiscRelayDiagSent + k] = rsent[k];
+            }
         }
         flush();
         for (bool open_ = true; open_;) {

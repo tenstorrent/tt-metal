@@ -111,6 +111,12 @@ inline constexpr const char* kPortRoleFirstRuntimeArg = "port_role_first_runtime
 // the 1D relay (relay1d): slots a relay sub-ring, the relay rings' arena offset on a port core
 inline constexpr const char* kRelayDepth = "relay_depth";
 inline constexpr const char* kRelayRingsOffset = "relay_rings_offset";
+// (pone hang track, combine_program.hpp: all 0 = today's kernel) the relay sub-rings a port core's arena holds at most,
+// relay flags cleared before the zero gate's count-in, relay progress words, a test-only late start of the relay
+inline constexpr const char* kRelayInputsMax = "relay_inputs_max";
+inline constexpr const char* kRelayZeroFirst = "relay_zero_first";
+inline constexpr const char* kRelayDiag = "relay_diag";
+inline constexpr const char* kRelayProvokeCycles = "relay_provoke_cycles";
 
 // ---- TensorAccessorArgs chains: the absolute compile-time arg index of the first arg ----
 inline constexpr const char* kPortReaderPlanAccessorFirstArg = "port_reader_plan_accessor_first_arg";
