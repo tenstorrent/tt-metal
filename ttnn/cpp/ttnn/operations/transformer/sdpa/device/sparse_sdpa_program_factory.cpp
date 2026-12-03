@@ -170,7 +170,8 @@ SparseLayout sparse_make_layout(
             c.total_size = q_tiles * d.vDHt * format.page_size;
         }
     }
-    TT_FATAL(d.paged_pool == 0 || layout.v_in_k, "sparse_sdpa paged_kv: V must be read in place from K (v_dim {})", d.v_dim);
+    TT_FATAL(
+        d.paged_pool == 0 || layout.v_in_k, "sparse_sdpa paged_kv: V must be read in place from K (v_dim {})", d.v_dim);
     if (!layout.v_in_k) {
         // Compute tilizes V beside K without a pack reconfigure (sparse_sdpa_compute.cpp produce_k_chunk).
         const auto format_of = [&](uint32_t id) {
@@ -403,8 +404,8 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan sparse_resolve_plan_for(
         q_rm_options.push_back(0);
     }
     for (uint32_t passes = 1; passes <= d.Sqt && !found; ++passes) {
-        // Passes split the head tile rows evenly: a padded last pass (H96 in two passes of two tile rows) left one row of
-        // the next token's second tile row non-finite.
+        // Passes split the head tile rows evenly: a padded last pass (H96 in two passes of two tile rows) left one row
+        // of the next token's second tile row non-finite.
         if (d.Sqt % passes != 0) {
             continue;
         }
@@ -715,8 +716,8 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     // FIFO (#67681's DQ_SLAB_GROUP). The default two-slab ring gives 1.
     uint32_t dq_slab_group = 1;
     if (d.fused_dequant) {
-        const uint32_t ring_slabs = plan.k_rm_rows == 0 ? ::sparse_sdpa::CB_DOUBLE_BUFFER_DEPTH
-                                                        : plan.k_rm_rows / tt::constants::TILE_HEIGHT;
+        const uint32_t ring_slabs =
+            plan.k_rm_rows == 0 ? ::sparse_sdpa::CB_DOUBLE_BUFFER_DEPTH : plan.k_rm_rows / tt::constants::TILE_HEIGHT;
         for (uint32_t g = std::min(Skt, ring_slabs / 2); g > 1; --g) {
             if (Skt % g == 0 && ring_slabs % g == 0) {
                 dq_slab_group = g;

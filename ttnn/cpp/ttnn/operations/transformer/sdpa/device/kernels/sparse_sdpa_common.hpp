@@ -195,7 +195,7 @@ enum : uint32_t {
     FUSED_DEQUANT,
     Q_TILES,
     PASSES,
-    FP32_STATE,  // the recipe's state maxima are FP32 tiles (BALANCED, ACCURATE), else BF16
+    FP32_STATE,    // the recipe's state maxima are FP32 tiles (BALANCED, ACCURATE), else BF16
     PAGED_POOL,    // as reader_ct_arg::PAGED_POOL
     PAGED_BLOCKS,  // as reader_ct_arg::PAGED_BLOCKS
     K_CHUNK,       // keys per gathered chunk (the paged gather's K^T layout)

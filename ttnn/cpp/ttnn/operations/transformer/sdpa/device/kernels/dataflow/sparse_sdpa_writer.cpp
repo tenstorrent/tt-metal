@@ -176,7 +176,11 @@ void kernel_main() {
                     const UnicastEndpoint local_l1;
                     for (uint32_t r = tt::constants::TILE_HEIGHT / 2; r < tt::constants::TILE_HEIGHT; ++r) {
                         noc.async_read(
-                            q, local_l1, q_row_bytes, {.page_id = (base + r) * S + tok}, {.addr = dst_l1 + r * q_row_bytes});
+                            q,
+                            local_l1,
+                            q_row_bytes,
+                            {.page_id = (base + r) * S + tok},
+                            {.addr = dst_l1 + r * q_row_bytes});
                     }
                     noc.async_read_barrier();
                 } else if constexpr (paged_pool != 0) {
