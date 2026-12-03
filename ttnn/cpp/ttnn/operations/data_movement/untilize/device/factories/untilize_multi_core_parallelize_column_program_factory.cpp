@@ -148,23 +148,15 @@ ttnn::device_operation::ProgramArtifacts UntilizeMultiCoreParallelizeColumnProgr
         .hw_config = std::move(compute_cfg),
     };
 
-    const bool full_present = !core_range.ranges().empty();
-    const bool cliff_present = !core_range_cliff.ranges().empty();
-
     ProgramSpec spec{
         .name = "untilize_multi_core_parallelize_column",
         .kernels = {reader_spec, writer_spec, compute_spec},
         .dataflow_buffers = {src0_dfb, out_dfb},
         .tensor_parameters = {input_param, output_param},
     };
-    if (full_present) {
-        spec.work_units.push_back(
-            WorkUnitSpec{.name = "wu_full", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = core_range});
-    }
-    if (cliff_present) {
-        spec.work_units.push_back(
-            WorkUnitSpec{.name = "wu_cliff", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = core_range_cliff});
-    }
+    // The full and cliff cores differ only in their runtime args.
+    spec.work_units.push_back(
+        WorkUnitSpec{.name = "wu", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = all_cores});
 
     // Per-core runtime args (name-first tables built from the legacy node-first loop).
     KernelRunArgs reader_run{.kernel = READER};
