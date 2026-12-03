@@ -104,3 +104,18 @@ No SUPPORTED change.
 
 - **What binds now.** Ablation shows the bound is the DRAM write stream, not the copy/fill split. Write-only (reads stubbed) is 22.5 µs. Read-only (writes stubbed) is 11.4 µs. Write-only does not move under cost or position weighting (22.7 µs). The write-only end-time skew (8 µs west, 25 µs east) is arbitration order, not per-core work. Writes on NoC0 cost 38 µs, so moving fills to the reader RISC or NoC0 is not viable. The remaining ~4 µs over the write-only floor is read/write interference in DRAM.
 - **What would be next, and why not here.** Next would be fewer write bytes in flight from congested positions, or DRAM-bank-aware write ordering, i.e. per-bank write queues. Neither is a load-balance change, and the write-only floor (22.5 µs) is already roughly the 22.19 µs roofline.
+
+### [ ] Refinement 4 — g6_pad answers every ttnn.pad call itself (no native fallback)
+
+**Type**: feature
+
+**Goal**: `g6_pad` must take every call that ttnn's own unit tests make to `ttnn.pad` and return what `ttnn.pad` returns (values, shape, padded shape, dtype, layout, memory config, tensor topology), with its own program(s), and never by running `ttnn.pad` or another native ttnn op. The first measurement (run r19, native fallback switched off) found 677 of 855 calls refused, in 42 different reasons; they are listed with their counts in `ttnn_unit_test_refusals.md` in this op's folder. Today the public `g6_pad` entry point only looks complete because it falls back to `ttnn.pad` when its strict entry point (`_g6_pad_strict`) refuses.
+
+**Task**: read `ttnn_unit_test_refusals.md` and ttnn's tests for the op (`tests/ttnn/unit_tests/operations/**/test_*pad*.py` and every other test that calls `ttnn.pad`), then widen the op until none of those calls is refused: every dtype, layout, rank, shape, memory placement (interleaved, sharded, DRAM, L1), argument and keyword form that ttnn's tests use. Widen SUPPORTED in the contract and the golden suite (cases that are expected refusals today become supported cases with bit-exact or tolerance checks as ttnn's tests do). Where ttnn returns a view or the input itself (no device program), return the same. Keep every case that is faster than stock faster than stock; a new path must be as fast as stock or faster on the production scenarios of the models, and the flagged perf case must not regress. Then remove the native fallback: the public `g6_pad` is the strict entry point (delete `NATIVE_FALLBACK`, `FALLBACK_CALLS` and the `ttnn.pad` call).
+
+**Done when**:
+- A new unit test `test_g6_pad_ttnn_calls.py` replays every call form of `ttnn_unit_test_refusals.md` (shape, dtype, layout, memory config, arguments) and compares with `ttnn.pad` run on the same input; it fails before the change and passes after.
+- The golden suite and the unit tests of `g6_pad` pass on healthy chips (reset the chips first).
+- The module has no fallback: `grep -n "ttnn\.pad(" ttnn/ttnn/operations/g6_pad/*.py` finds no call of the native op, and `NATIVE_FALLBACK` is gone.
+- ttnn's own unit tests that call `ttnn.pad` pass with the shim that switches `ttnn.pad` to `g6_pad` and every call is answered by `g6_pad` (the shim counts refusals; zero allowed).
+- The A/B against stock on the production scenarios shows no case that was faster before and is slower now; list the cases that tie or lose in the changelog.
