@@ -369,6 +369,15 @@ class PCollectives:
         return acc
 
 
+def spec_of(t) -> str:
+    """shape / dtype / layout / memory config of a device tensor (the program-cache tracker's report)."""
+    try:
+        mc = t.memory_config()
+    except Exception:  # noqa: BLE001  (a fake / host tensor)
+        mc = getattr(t, "mc", None)
+    return f"{tuple(int(x) for x in t.shape)} {t.dtype} {t.layout} {mc}"
+
+
 # ---------------------------------------------------------------------------------------------------------------------------- the sink
 class PTail:
     """P's tail sink (P tt/tail_api.py) on rel7's model ``m`` (DSV41Model: md, U, sink.taps, tap_n, head, mc, ccl, attns).
@@ -419,14 +428,28 @@ class PTail:
         self.stats = {}
         self.scatter = None  # (rel7's paged_ops.paged_scatter_rows; the CPU test's fake)
         self.page_copy = None  # (P's tt/page_copy.page_copy; the CPU test's fake)
+        self.probe = None  # (a test's hook: probe(label, [spec of the step's caller tensors]) after each sink step: program-cache tracking)
+
+    def _probe(self, label: str, *ts) -> None:
+        if self.probe is not None:
+            self.probe(label, [spec_of(t) for t in ts])
 
     # ---- host
-    def bind(self, user: int, n: int, want_logits: bool = False) -> None:
+    def bind(self, user: int, n: int, want_logits: bool = False, dry: bool = False) -> None:
         """Before the request's first chunk: decode user ``user`` (mesh row user // U), prompt length ``n`` (the first token is
-        sampled from position n - 1)."""
+        sampled from position n - 1). ``dry``: every op of a real request runs on P's real tensors but nothing is written (stash ids all
+        SKIP, the prev_cs mask all zero, tap_n untouched): the warm-up request before rel7's first capture builds every sink program with
+        the real tensors' specs (wire F-W2 / store F-S10; the integration's junk warm request)."""
         assert self.req is None, f"PTail: request {self.req} still bound"
         self.req = dict(
-            user=int(user), n=int(n), want_logits=bool(want_logits), taps_from=None, cs={}, sel=None, tap_chunks=0
+            user=int(user),
+            n=int(n),
+            want_logits=bool(want_logits),
+            taps_from=None,
+            cs={},
+            sel=None,
+            tap_chunks=0,
+            dry=bool(dry),
         )
         self.stats = dict(tap_rows=0, cs_rows=0)
 
@@ -481,6 +504,7 @@ class PTail:
         if not r.get("sel_any"):
             return
         self._tap_rows(li, h.streams)
+        self._probe("tap_rows", h.streams)
 
     def _tap_rows(self, li: int, streams) -> None:
         """mean over the 4 streams of the chip's own rows -> the tap rows it holds, selected (zero rows elsewhere) and summed over the mesh
@@ -512,6 +536,7 @@ class PTail:
             return
         row = self._row(p, pos, start, own=False)  # [1, 1, 1, 1024] fp32 on every chip
         self.tt.copy(row, self.cs_buf[layer])
+        self._probe("proj_row", p)
         self._free(row, keep=(p,))
         r["cs"][layer] = start
         self.stats["cs_rows"] += 1
@@ -563,7 +588,12 @@ class PTail:
         return self.page_copy
 
     def warm(
-        self, d_model: int | None = None, hc: int | None = None, pre_w: int = 24, cs_rows: int | None = None
+        self,
+        d_model: int | None = None,
+        hc: int | None = None,
+        pre_w: int = 24,
+        cs_rows: int | None = None,
+        like: dict | None = None,
     ) -> None:
         """Build every program of the sink before rel7's first capture (store F-S10): one finish-like pass on load-time-shaped dummies with
         nothing written (tap select ids all the zero row, stash ids all SKIP, prev_cs mask all zero: prev_cs * 1 + new * 0 = prev_cs),
@@ -572,13 +602,26 @@ class PTail:
         D, hc = self.D, self.hc
         dram, rep = tt.DRAM_MEMORY_CONFIG, tt.ReplicateTensorToMesh(md)
 
-        def dev(shape, dtype):
+        like = like or {}
+
+        def dev(shape, dtype, key=None):
+            t = like.get(
+                key
+            )  # (``like``: P's real tensors whose spec (shape, dtype, layout, memory config) the dummy copies)
+            if t is not None:
+                return tt.zeros(
+                    [int(x) for x in t.shape],
+                    dtype=t.dtype,
+                    layout=t.layout,
+                    device=md,
+                    memory_config=t.memory_config(),
+                )
             return tt.from_torch(
                 torch.zeros(shape), dtype=dtype, layout=tt.TILE_LAYOUT, device=md, memory_config=dram, mesh_mapper=rep
             )
 
-        streams = dev([1, 1, self.B, hc * D], tt.bfloat16)
-        pre = dev([1, 1, self.B, pre_w], tt.float32)
+        streams = dev([1, 1, self.B, hc * D], tt.bfloat16, "streams")
+        pre = dev([1, 1, self.B, pre_w], tt.float32, "pre")
         if self.tap_buf:
             host = tt.from_torch(
                 torch.full((self.rows, self.cols * TAP_ROWS), self.B, dtype=torch.int32),
@@ -614,7 +657,7 @@ class PTail:
         tok = self.m.head.sample_global(logits, self.m.mc, self.m.ccl)
         self._free(st, pr, st32, s4, p4, logits, tok)
         if self.cs_buf:
-            p = dev([1, 1, cs_rows or self.chunk // self.rows, self.cs_w], tt.float32)
+            p = dev([1, 1, cs_rows or self.chunk // self.rows, self.cs_w], tt.float32, "p")
             row = self._row(p, 0, 0, own=False)
             L0 = self.cs_layers[0]
             tt.copy(row, self.cs_buf[L0])
@@ -646,8 +689,11 @@ class PTail:
         tt, m = self.tt, self.m
         n, user = r["n"], r["user"]
         mrow = user // self.U
+        dry = r.get("dry", False)
         if self.tap_buf:
             ids = tap_stash_ids(n, user, self.taps.Ud, self.rows, self.D)
+            if dry:  # (a dry request writes no stash row)
+                ids = torch.full_like(ids, SKIP)
             idd = tt.from_torch(
                 ids.to(torch.int32),
                 dtype=tt.uint32,
@@ -667,17 +713,23 @@ class PTail:
                 scatter(self.taps.stash, rm, idd, base_offset=li * self.taps.S10)
                 self._free(rmt, rm)
             self._free(idd)
-            m.tap_n[user] = n
+            if not dry:
+                m.tap_n[user] = n
             self._zero_taps()
+            self._probe("taps_scatter")
         # first token: rel7's head on P's row n - 1 (the 4 streams + pre, the packed boundary of T1Bridge._put / audit F6)
         D, hc = self.D, self.hc
         st = self._row(last_out.streams, n - 1, last_start, own=True)  # [1, 1, 1, hc D]
+        self._probe("row_streams", last_out.streams)
         pr = self._row(last_out.pre, n - 1, last_start, own=True)  # [1, 1, 1, >= hc]
+        self._probe("row_pre", last_out.pre)
         st32 = tt.typecast(st, tt.float32) if st.dtype != tt.float32 else st
         streams = tt.reshape(st32, [1, 1, hc, D])
         pre = tt.slice(pr, [0, 0, 0, 0], [1, 1, 1, hc])
         logits = m.head.forward(streams, pre)
+        self._probe("head", streams, pre)
         tok_t = m.head.sample_global(logits, m.mc, m.ccl)
+        self._probe("sample", logits)
         devs = tt.get_device_tensors(tok_t)
         tok = int(tt.to_torch(devs[mrow * self.cols]).reshape(-1)[0])
         row = None
@@ -687,7 +739,7 @@ class PTail:
         # prev_cs of the ratio-2 sources on the user's row: masked update (rel7 prefill_handoff's rule)
         if self.cs_buf:
             mk = tt.from_torch(
-                prev_cs_mask(user, self.U, self.rows),
+                prev_cs_mask(user, self.U, self.rows) * (0.0 if dry else 1.0),
                 dtype=tt.float32,
                 layout=tt.TILE_LAYOUT,
                 device=self.md,
@@ -709,6 +761,7 @@ class PTail:
                 tt.copy(upd, pc)
                 self._free(new, a, b, upd, keep=(pc,))
             self._free(keep, mk)
+        self._probe("prev_cs")
         self.req = None
         return tok, row
 
@@ -725,6 +778,7 @@ def run_request(
     store=None,
     on_chunk=None,
     pad_id: int = 0xFFFFFFFF,
+    dry: bool = False,
 ):
     """One request through P's model directly (the harness path; the server path is PInProc): DECODER_SKIP=exact with the tail zone
     (zone_plan), the tail sink bound (taps / prev_cs during the chunks, the first token at the end). ``store``: the PagedPStore (bound by
@@ -736,7 +790,7 @@ def run_request(
     plan = zone_plan(n, C, exact_rows=p_model.exact_rows() if p_model.decoder else 2668)
     prev = tail_api.install(tail) if tail is not None else None
     if tail is not None:
-        tail.bind(user, n, want_logits)
+        tail.bind(user, n, want_logits, dry=dry)
     try:
         out, last_lo = None, plan[-1][0]
         for lo, hi, last in plan:
