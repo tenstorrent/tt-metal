@@ -174,6 +174,27 @@ class EltwiseBinaryReuseDestGolden(EltwiseBinaryGolden):
         check_source_layout(tile_count_in, geometry, dense_layout)
         tile_count_out = tile_count_in // inner_dim
 
+        # Only one operand per tile is streamed: the other register is fed by
+        # the Dest feedback, so staging both would pack half the tiles for
+        # nothing. Which one it is comes from the chain rather than from the
+        # mode, so the two cannot drift apart.
+        operands = (src_a, src_b)
+        staged = {
+            self.source(operand, tile): (operand, tile)
+            for tile in range(inner_dim)
+            for operand in range(len(operands))
+        }
+        for slot in chain.unread(list(staged)):
+            del staged[slot]
+        if len(staged) != inner_dim:
+            raise ValueError(
+                f"{type(self).__name__}'s chain reads "
+                f"{[str(slot) for slot in staged]} out of the "
+                f"{len(operands)} operands staged for each of {inner_dim} "
+                f"tiles. A reuse-dest chain takes exactly one operand per "
+                f"tile, the other side of the multiply being Dest itself."
+            )
+
         # bytearray, not a list: extending a list with one of these buffers
         # would build a Python int per output byte.
         packed = bytearray()
@@ -192,17 +213,18 @@ class EltwiseBinaryReuseDestGolden(EltwiseBinaryGolden):
                     )
                 }
             )
-            for tile in range(inner_dim):
+            for slot, (operand, tile) in staged.items():
                 index = (
                     block * input_tiles_in_block
                     + tile * output_tiles_in_block
                     + in_block
                 )
-                regs[self.source(0, tile)] = self._operand_tile(
-                    src_a, index, in_formats[0], geometry, tile_count_in
-                )
-                regs[self.source(1, tile)] = self._operand_tile(
-                    src_b, index, in_formats[1], geometry, tile_count_in
+                regs[slot] = self._operand_tile(
+                    operands[operand],
+                    index,
+                    in_formats[operand],
+                    geometry,
+                    tile_count_in,
                 )
             finished = chain.run(regs, trace=trace, block=out_tile)
             packed.extend(finished[Reg.OUT])

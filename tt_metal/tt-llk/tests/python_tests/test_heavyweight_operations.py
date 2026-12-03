@@ -260,6 +260,40 @@ def test_building_a_chain_does_not_warn_and_running_one_warns_once(monkeypatch):
     assert said == ["eltwise:elwmul"]
 
 
+def test_reuse_dest_stages_only_the_operand_its_chain_reads(monkeypatch):
+    """The other register is fed by the Dest feedback, so packing both wastes half.
+
+    `DEST_TO_SRCA` streams operand 1 and `DEST_TO_SRCB` streams operand 0, and
+    either way the seed is one more tile on top.
+    """
+    inner_dim = 4
+    for reuse_dest_type in EltwiseBinaryReuseDestType:
+        if reuse_dest_type is EltwiseBinaryReuseDestType.NONE:
+            continue
+        golden = EltwiseBinaryReuseDestGolden(
+            MathOperation.Elwmul,
+            MathFidelity.LoFi,
+            reuse_dest_type=reuse_dest_type,
+            arch=QUASAR,
+        )
+        packed = []
+        original = golden.blocks.pack_to_l1
+        monkeypatch.setattr(
+            golden.blocks,
+            "pack_to_l1",
+            lambda *a, **k: (packed.append(1), original(*a, **k))[1],
+        )
+        values = torch.arange(TILE * inner_dim, dtype=torch.float32) % 7 - 3
+        golden.run(
+            [values, values],
+            DataFormat.Float16_b,
+            DataFormat.Float16_b,
+            inner_dim=inner_dim,
+            dense_layout=True,
+        )
+        assert len(packed) == inner_dim + 1, reuse_dest_type
+
+
 # ---------------------------------------------------------------------------
 # Golden.l1_to_dest
 
