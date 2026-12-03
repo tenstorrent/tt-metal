@@ -525,7 +525,10 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     res["p_slab_equal"] = {
         L: bool(torch.equal(ref[L][0], got[L][0]) and torch.equal(ref[L][1], got[L][1])) for L in ref
     }
-    ok &= all(res["p_slab_equal"].values())
+    if not (
+        VIEW or KBLOCK
+    ):  # (the view / store keys change P's numerics on purpose (D2 / D3): its later slabs differ; PCC below)
+        ok &= all(res["p_slab_equal"].values())
     # ---- latents: pool == host fp8 of P's slab rows, bit-equal, every column of the user's mesh row
     lat = {}
     for L in sorted(ref):
