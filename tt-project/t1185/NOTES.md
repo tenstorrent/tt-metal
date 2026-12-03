@@ -164,7 +164,7 @@ HyperFlow 1.10 to 1.13-1.15. Luma on ltx-rt: HyperFlow 0.859 x + 13.8, LightX2V 
 - Detached jobs to keep until the chain ends: chain1185 and oblig1185 (run 4338), cpushare1185 (run 4352), wait1185
   (run 4357). Each ends by itself with the chain's rc file.
 
-## Run 4363 (12-02 20:09-20:40 PST): the chain ended with exit 3; the task ends with the sizing alone
+## Run 4363 (12-02 20:10-20:20 PST): the chain ended with exit 3; the task ends with the sizing alone
 
 - chain1185 ended 20:09 PST with exit 3 ("stop: time"): LightX2V's forward 1 at 1344x768, 39 frames took 4301.4 s of
   wall time (18:56:41 to 20:08:22 PST); 12 forwards + decodes + loads project to 16.23 h against 12 h. Peak memory of
