@@ -215,7 +215,8 @@ def dequantize(fmt: GgufFormat, blocks: np.ndarray) -> np.ndarray:
     """ggml's dequantization of (n, nb, block_bytes) blocks: (n, k) float32."""
     n, nb, _ = blocks.shape
     if fmt.name in ("Q1_0", "Q2_0"):
-        # Not in gguf-py: dequantize_row_q1_0 / dequantize_row_q2_0 of ggml-quants.c.
+        # Not in gguf-py: dequantize_row_q1_0 / dequantize_row_q2_0 of ggml's src/ggml-quants.c, as of ggml-org/ggml
+        # commit 421bdd0adeb5461f27ce3b884e80efcda11a78b8.
         d = np.ascontiguousarray(blocks[:, :, 0:2]).view(np.float16).astype(np.float32)
         qs = blocks[:, :, 2:]
         w = np.arange(fmt.block_elems)
