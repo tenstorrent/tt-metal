@@ -100,25 +100,47 @@ EXPK_SYNC = set(filter(None, os.environ.get("MAGI2_EXPK_SYNC", "").split(",")))
 NAN_WATCH = {"on": os.environ.get("MAGI2_NANWATCH", "0") == "1", "items": []}
 
 
-def _nonfinite_count(t: ttnn.Tensor) -> ttnn.Tensor:
+def _nonfinite_rows(t: ttnn.Tensor) -> ttnn.Tensor:
+    """[.., R, C] -> [1, 1, R', 1] fp32: per row (heads flattened into rows), the count of non-finite values."""
     t = t if t.layout == ttnn.TILE_LAYOUT else ttnn.to_layout(t, ttnn.TILE_LAYOUT)
     t = ttnn.reshape(t, [1, 1, t.shape[-2] * (t.shape[1] if len(t.shape) == 4 else 1), t.shape[-1]])
     bad = ttnn.typecast(ttnn.logical_not(ttnn.isfinite(t)), ttnn.float32)
-    return ttnn.sum(ttnn.sum(bad, dim=3, keepdim=True), dim=2, keepdim=True)
+    return ttnn.sum(bad, dim=3, keepdim=True)
+
+
+def _slots_per_row(mask: ttnn.Tensor) -> ttnn.Tensor:
+    """mask [1, hl, n, ec] -> [1, 1, hl * n, 1] fp32: this device's routed experts per (head, token)."""
+    m = ttnn.sum(ttnn.typecast(mask, ttnn.float32) if mask.dtype != ttnn.float32 else mask, dim=3, keepdim=True)
+    return ttnn.reshape(m, [1, 1, m.shape[1] * m.shape[2], 1])
 
 
 def nanwatch_report(label: str) -> None:
-    """Reads the counts kept since the last report (one host read per call kept), logs them, clears the list."""
+    """Reads the per-row flags kept since the last report, logs per call the devices with non-finite input rows /
+    output and, for the first bad calls, the bad rows (head, token) per device with their routed-slot counts."""
     items, NAN_WATCH["items"] = NAN_WATCH["items"], []
     if not items:
         return
-    rows = []
-    for i, (xb, ob) in enumerate(items):
-        get = lambda s: int(torch.cat([ttnn.to_torch(d).float().reshape(-1) for d in ttnn.get_device_tensors(s)]).gt(0).sum())  # noqa: E731
-        rows.append((i, get(xb), get(ob)))  # devices with non-finite input rows / output
-    first = next((r for r in rows if r[1] or r[2]), None)
-    logger.info(f"NANWATCH {label}: {len(rows)} MoE calls; first with non-finite (call, devices x, devices out): "
-                f"{first}; calls with non-finite output: {[r[0] for r in rows if r[2]][:12]}")  # fmt: skip
+    host = lambda s: [ttnn.to_torch(d).float().reshape(-1) for d in ttnn.get_device_tensors(s)]  # noqa: E731
+    summary, details = [], []
+    for i, (xr, orow, slots, n) in enumerate(items):
+        xs, os_ = host(xr), host(orow)
+        dx = [d for d, v in enumerate(xs) if v.gt(0).any()]
+        do = [d for d, v in enumerate(os_) if v.gt(0).any()]
+        summary.append((i, len(dx), len(do)))
+        if do and len(details) < 6:
+            sl = host(slots)
+            for d in do[:3]:
+                bad = torch.nonzero(os_[d].gt(0)).flatten()
+                hd, tk = (bad // n).tolist(), (bad % n).tolist()
+                details.append(dict(call=i, dev=d, bad_rows=int(len(bad)), x_bad_rows=int(xs[d].gt(0).sum()),
+                                    first=list(zip(hd[:8], tk[:8])), token_min=min(tk), token_max=max(tk),
+                                    slots=[int(sl[d][r]) for r in bad[:8].tolist()],
+                                    bad_rows_unrouted=int((sl[d][bad] == 0).sum()), n=n))  # fmt: skip
+    bad_calls = [s for s in summary if s[1] or s[2]]
+    logger.info(f"NANWATCH {label}: {len(summary)} MoE calls; (call, devices with non-finite x, devices with "
+                f"non-finite out): {bad_calls[:16]}")  # fmt: skip
+    for dd in details:
+        logger.info(f"NANWATCH {label} detail: {dd}")
 
 
 EXPK_CHECK = {"calls": int(os.environ.get("MAGI2_EXPK_CHECK", "0")),
@@ -549,7 +571,8 @@ class CoreMultiHeadMoE(Module):
         check = EXPK_CHECK["calls"] > 0
         out = self._fused_experts_impl(x_all, wl, mask, check)
         if NAN_WATCH["on"]:
-            NAN_WATCH["items"].append((_nonfinite_count(x_all), _nonfinite_count(out)))
+            NAN_WATCH["items"].append((_nonfinite_rows(x_all), _nonfinite_rows(out), _slots_per_row(mask),
+                                       x_all.shape[2]))  # fmt: skip
         if check and (EXPERT_KERNEL["on"] or COMBINE_KERNEL["on"]):
             # diagnostic: the same call with the ttnn ops (fused op + post_combine_reduce), with one kernel at a
             # time, and the kernel path again, each compared on host with the ops
