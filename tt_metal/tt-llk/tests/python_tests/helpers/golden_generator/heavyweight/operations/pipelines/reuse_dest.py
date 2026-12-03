@@ -3,7 +3,7 @@
 
 """Element-wise binary with Dest fed back in as an operand."""
 
-from typing import List, Optional, Sequence, Union
+from typing import TYPE_CHECKING, List, Optional, Sequence, Union
 
 import torch
 from helpers.format_config import DataFormat
@@ -18,6 +18,11 @@ from helpers.tile_constants import MAX_FACE_R_DIM, MAX_NUM_FACES
 from ..chain import Chain, Reg, Registers, StageRecord
 from ..golden import OpConfig, check_source_layout, is_l1_image
 from .eltwise import EltwiseBinaryGolden
+
+if TYPE_CHECKING:
+    # arch imports this module to build its table of pipelines, so the name is
+    # only borrowed for the annotation and never at run time.
+    from ..arch import ArchProfile
 
 
 class EltwiseBinaryReuseDestGolden(EltwiseBinaryGolden):
@@ -43,7 +48,7 @@ class EltwiseBinaryReuseDestGolden(EltwiseBinaryGolden):
         reuse_dest_type: EltwiseBinaryReuseDestType = (
             EltwiseBinaryReuseDestType.DEST_TO_SRCA
         ),
-        arch=None,
+        arch: Optional["ArchProfile"] = None,
         blocks=None,
     ):
         super().__init__(operation, math_fidelity, arch, blocks)

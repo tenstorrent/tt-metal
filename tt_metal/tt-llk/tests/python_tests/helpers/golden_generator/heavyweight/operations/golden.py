@@ -20,7 +20,17 @@ the architecture, then call it with tensors.
 """
 
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Callable,
+    Dict,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 import torch
 from helpers.data_format_inference import is_format_combination_outlier
@@ -36,6 +46,11 @@ from ..data_transfer_blocks.data_transfer_blocks import (
 )
 from ..data_transfer_blocks.l1_codec import datums_per_tile, tile_bytes_for
 from .chain import Chain, In, Reg, Registers, Slot, StageRecord, Step
+
+if TYPE_CHECKING:
+    # arch imports this module to build its table of pipelines, so the name is
+    # only borrowed for the annotation and never at run time.
+    from .arch import ArchProfile
 
 
 @dataclass
@@ -120,13 +135,17 @@ class Golden:
 
     op_name: str = "golden"
 
-    def __init__(self, arch=None, blocks: Optional[DataTransferBlocks] = None):
+    def __init__(
+        self,
+        arch: Optional["ArchProfile"] = None,
+        blocks: Optional[DataTransferBlocks] = None,
+    ):
         """Bind the architecture this golden runs on.
 
-        `arch` is an :class:`.arch.ArchProfile`, which says which blocks to use. Use one
-        of the factories in :mod:`.arch` rather than passing it by hand.
-        `blocks` overrides the profile's blocks, which a test uses to drive one
-        architecture's op through another's blocks.
+        `arch` says which blocks to use. Use one of the factories in
+        :mod:`.arch` rather than passing it by hand. `blocks` overrides the
+        profile's blocks, which a test uses to drive one architecture's op
+        through another's blocks.
         """
         if arch is None and blocks is None:
             raise TypeError(
@@ -135,6 +154,10 @@ class Golden:
             )
         self.arch = arch
         self.blocks = blocks if blocks is not None else arch.blocks()
+        #: The chain the most recent run built, and the format its Dest was
+        #: held in. Both are rewritten by every run and are there for a failing
+        #: test to print, so read them straight after the run that interests
+        #: you. A golden shared between two runs only remembers the second.
         self.last_chain: Optional[Chain] = None
         self.last_dest_format: Optional[DataFormat] = None
 

@@ -4,7 +4,7 @@
 """Element-wise binary operations."""
 
 from functools import partial
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import torch
 from helpers.format_config import DataFormat
@@ -12,6 +12,11 @@ from helpers.llk_params import MathFidelity, MathOperation
 
 from ..chain import Chain, Reg, Registers
 from ..golden import Golden, OpConfig
+
+if TYPE_CHECKING:
+    # arch imports this module to build its table of pipelines, so the name is
+    # only borrowed for the annotation and never at run time.
+    from ..arch import ArchProfile
 
 
 class EltwiseBinaryGolden(Golden):
@@ -26,7 +31,7 @@ class EltwiseBinaryGolden(Golden):
         self,
         operation: MathOperation = MathOperation.Elwadd,
         math_fidelity: MathFidelity = MathFidelity.HiFi4,
-        arch=None,
+        arch: Optional["ArchProfile"] = None,
         blocks=None,
     ):
         super().__init__(arch, blocks)

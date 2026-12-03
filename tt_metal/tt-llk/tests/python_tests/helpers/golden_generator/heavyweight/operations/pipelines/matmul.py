@@ -4,7 +4,7 @@
 """Matmul, the MVMUL family."""
 
 from functools import lru_cache, partial
-from typing import Dict, Tuple
+from typing import TYPE_CHECKING, Dict, Optional, Tuple
 
 import torch
 from helpers.format_config import DataFormat
@@ -70,6 +70,12 @@ def tilize_kwargs() -> dict:
     )
 
 
+if TYPE_CHECKING:
+    # arch imports this module to build its table of pipelines, so the name is
+    # only borrowed for the annotation and never at run time.
+    from ..arch import ArchProfile
+
+
 class MatmulGolden(Golden):
     """L1 -> SrcA, L1 -> SrcB -> product -> Dest -> L1.
 
@@ -115,7 +121,7 @@ class MatmulGolden(Golden):
     def __init__(
         self,
         math_fidelity: MathFidelity = MathFidelity.HiFi4,
-        arch=None,
+        arch: Optional["ArchProfile"] = None,
         blocks=None,
     ):
         super().__init__(arch, blocks)
