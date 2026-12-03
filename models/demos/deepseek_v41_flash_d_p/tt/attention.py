@@ -2280,7 +2280,9 @@ class TtWindowAttention:
         og = rope_chain(o_rm, co, so, self.rope.trans_inv, self.d - self.rd, output_dtype=odt, group_heads=self.hpg)
         dealloc(co)
         dealloc(so)
-        oa = self._reshard(og, in_dim=1, out_dim=2)  # [1, G/TP = 1, S/SP, hpg 512]
+        # (all_to_all_async_generic: in_dim = the dim concatenated, out_dim = the dim split, as _q's head -> rows reshard; g1tp_a's
+        # in_dim=1 / out_dim=2 concatenated the groups and split the rows: [1, 64, 20, ..], refused)
+        oa = self._reshard(og, in_dim=2, out_dim=1)  # [1, G/TP = 1, S/SP, hpg 512]
         if oa is not og:
             dealloc(og)
         rows = int(oa.shape[2])
