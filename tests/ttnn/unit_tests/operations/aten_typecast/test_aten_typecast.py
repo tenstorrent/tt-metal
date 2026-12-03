@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Acceptance test for aten_typecast — the Phase 0 spec (src and dst in {float32, bfloat16}).
+"""Acceptance test for aten_typecast — Phase 0 + Refinement 1 (src and dst in {float32, bfloat16, int32}).
 
 aten_typecast(x, *, src, dst, memory_config=None) is torch's x.to(dst) on a TILE tensor held in src's holder
 (float32 in FLOAT32; bfloat16, bool and float8_e4m3fn in BFLOAT16; the integers in INT32).
@@ -9,13 +9,18 @@ aten_typecast(x, *, src, dst, memory_config=None) is torch's x.to(dst) on a TILE
 The limit here is exact value equality. The golden suite's own check is exact too: eval/golden_tests/aten_typecast/
 helpers.py, check_exact. That helper has no TOLERANCES entry, because a conversion has one right value. So every
 comparison here is exact: floats must equal torch's values (any NaN matches any NaN and -0.0 equals +0.0, though the
-inputs here contain neither). The inputs are torch.randn values scaled by exact powers of two, so rounding is
-exercised in every binade. They are finite, normal and nonzero: never NaN, inf, -0.0 or subnormal.
+inputs here contain neither). The float -> float inputs are torch.randn values scaled by exact powers of two, so
+rounding is exercised in every binade. They are finite, normal and nonzero: never NaN, inf, -0.0 or subnormal.
+float -> int32 inputs are fractions of both signs in every binade up to 2^31, whose truncation fits int32 (outside it
+torch is undefined). int32 inputs cover every magnitude class of both signs plus the extremes +-2^31.
 
 Coverage:
-- every Phase 0 pair (float32 -> bfloat16, bfloat16 -> float32, and the two copies) over tile-aligned,
-  non-aligned, rank-1, multi-batch, prefill-sized and multi-block-per-core shapes;
+- all 9 pairs of {float32, bfloat16, int32}^2 over tile-aligned, non-aligned, rank-1, multi-batch, prefill-sized and
+  multi-block-per-core shapes;
 - round-half-to-even ties for float32 -> bfloat16, including the tie past bfloat16's largest value (-> inf);
+- int32 -> bfloat16's two roundings through float32 (257 -> 256, 2^24 + 2^16 + 1 -> 2^24) and int32 -> float32 ties
+  above 2^24, on one tile pair and on a shape with several DEST groups per block (the two SFPU typecasts' inits are
+  re-emitted per group); float -> int32 truncation toward zero; int32 -> int32 at +-2^31 (raw bits through DEST);
 - copies return a new buffer, and memory_config places the output;
 - contract violations raise ValueError; pairs outside SUPPORTED raise NotImplementedError. That check follows the
   op's SUPPORTED, so it stays valid as refinements add dtypes.
@@ -62,6 +67,16 @@ PHASE0_PAIRS = [
     ("float32", "float32"),
     ("bfloat16", "bfloat16"),
 ]
+# Refinement 1: int32 on either side. With the Phase 0 pairs, the whole {float32, bfloat16, int32}^2 square.
+R1_PAIRS = [
+    ("float32", "int32"),  # trunc
+    ("bfloat16", "int32"),  # trunc
+    ("int32", "float32"),  # i2f
+    ("int32", "bfloat16"),  # i2f + rne_bf16
+    ("int32", "int32"),  # copy of raw Int32 bits
+]
+PAIRS = PHASE0_PAIRS + R1_PAIRS
+INT32_MIN, INT32_MAX = -(2**31), 2**31 - 1
 
 SHAPES = [
     pytest.param((1, 1, 32, 32), id="single_tile"),
@@ -92,6 +107,41 @@ def make_float_input(shape, src: str) -> torch.Tensor:
     x = torch.randn(shape, dtype=torch.float32)
     scale = torch.exp2(torch.randint(-40, 41, shape).to(torch.float32))
     return (x * scale).to(TORCH_DTYPE[src])
+
+
+def _signs(shape) -> torch.Tensor:
+    return torch.where(torch.rand(shape) < 0.5, -1.0, 1.0).to(torch.float64)
+
+
+def make_float_to_int32_input(shape, src: str) -> torch.Tensor:
+    """Seeded fractions of both signs, magnitudes 2^U(-3, 31) (every binade), whose truncation fits int32."""
+    torch.manual_seed(42)
+    m = torch.exp2(torch.rand(shape, dtype=torch.float64) * 34 - 3)
+    x = (m * _signs(shape)).to(TORCH_DTYPE[src])
+    t = x.double().trunc()
+    return torch.where((t < INT32_MIN) | (t > INT32_MAX), torch.zeros_like(x), x)  # rounding to src can step past
+
+
+def make_int32_input(shape) -> torch.Tensor:
+    """Seeded integers of both signs, magnitudes floor(2^U(0, 31)) (bfloat16's ties above 2^8, float32's above 2^24),
+    with the extremes +-2^31 and a few ties first."""
+    torch.manual_seed(42)
+    mag = torch.exp2(torch.rand(shape, dtype=torch.float64) * 31).floor()
+    x = (mag * _signs(shape)).clamp(INT32_MIN, INT32_MAX).to(torch.int64).flatten()
+    edges = torch.tensor(
+        [INT32_MIN, INT32_MAX, 0, 1, -1, 257, -259, 2**24 + 1, 2**24 + 2**16 + 1], dtype=torch.int64
+    )
+    k = min(x.numel(), edges.numel())
+    x[:k] = edges[:k]
+    return x.reshape(shape).to(torch.int32)
+
+
+def make_input(shape, src: str, dst: str) -> torch.Tensor:
+    if src == "int32":
+        return make_int32_input(shape)
+    if dst == "int32":
+        return make_float_to_int32_input(shape, src)
+    return make_float_input(shape, src)
 
 
 def to_device(x: torch.Tensor, src: str, device, memory_config=None) -> ttnn.Tensor:
@@ -132,13 +182,13 @@ def assert_exact(out: ttnn.Tensor, x: torch.Tensor, dst: str) -> None:
     pytest.fail(f"{bad.numel()} of {expected.numel()} elements differ from torch: {shown}")
 
 
-# --- Phase 0 values --------------------------------------------------------------------------------------------------
+# --- values: the {float32, bfloat16, int32}^2 square -----------------------------------------------------------------
 
 
-@pytest.mark.parametrize("src,dst", PHASE0_PAIRS, ids=[f"{s}-{d}" for s, d in PHASE0_PAIRS])
+@pytest.mark.parametrize("src,dst", PAIRS, ids=[f"{s}-{d}" for s, d in PAIRS])
 @pytest.mark.parametrize("shape", SHAPES)
 def test_aten_typecast(device, shape, src, dst):
-    x = make_float_input(shape, src)
+    x = make_input(shape, src, dst)
     out = aten_typecast(to_device(x, src, device), src=src, dst=dst)
     assert_exact(out, x, dst)
 
@@ -165,10 +215,69 @@ def test_float32_to_bfloat16_rounds_half_to_even(device):
     assert_exact(out, x, "bfloat16")
 
 
-@pytest.mark.parametrize("dtype_name", ["float32", "bfloat16"])
+# Refinement 1 ties and edges. Each runs on one tile pair and on a shape where every core's block spans several DEST
+# groups (1024 tiles: ~10 per core, fp32 DEST holds 4), so per-group init re-emission is exercised.
+EDGE_SHAPES = [pytest.param((32, 64), id="two_tiles"), pytest.param((1, 1, 1024, 1024), id="multi_dest_group")]
+
+
+def _ints(values, shape) -> torch.Tensor:
+    assert all(INT32_MIN <= v <= INT32_MAX for v in values)
+    return _over(torch.tensor(values, dtype=torch.int64), shape).to(torch.int32)
+
+
+@pytest.mark.parametrize("shape", EDGE_SHAPES)
+def test_int32_to_bfloat16_rounds_twice_half_to_even(device, shape):
+    """torch rounds int32 -> float32 -> bfloat16, both to nearest even: 257 -> 256, 259 -> 260, and above 2^24 a value
+    just past a bfloat16 midpoint lands on it in float32 first (2^24 + 2^16 + 1 -> 2^24, not 2^24 + 2^17)."""
+    vals = [257, 259, -257, -259]
+    for k in (8, 9, 12, 15, 20, 23):
+        for m in (1, 3, 5, 255):
+            v = 2**k + m * 2 ** (k - 8)  # halfway between bfloat16 neighbours
+            vals += [v, v - 1, v + 1, -v]
+    for v in (2**24 + 2**16 + 1, 2**25 + 2**17 + 1, 2**30 + 2**22 + 2**6):
+        vals += [v, -v]
+    x = _ints(vals + [INT32_MAX, INT32_MIN, 0, 1, -1], shape)
+    out = aten_typecast(to_device(x, "int32", device), src="int32", dst="bfloat16")
+    assert_exact(out, x, "bfloat16")
+
+
+@pytest.mark.parametrize("shape", EDGE_SHAPES)
+def test_int32_to_float32_rounds_half_to_even(device, shape):
+    vals = []
+    for k in (24, 25, 30):
+        for m in (1, 3):
+            v = 2**k + m * 2 ** (k - 24)  # halfway between float32 neighbours
+            vals += [v, v - 1, v + 1, -v]
+    x = _ints(vals + [2**31 - 64, 2**31 - 65, INT32_MAX, INT32_MIN, -(2**31 - 64), 2**24 - 1], shape)
+    out = aten_typecast(to_device(x, "int32", device), src="int32", dst="float32")
+    assert_exact(out, x, "float32")
+
+
+@pytest.mark.parametrize("src", ["float32", "bfloat16"])
+@pytest.mark.parametrize("shape", EDGE_SHAPES)
+def test_float_to_int32_truncates_toward_zero(device, shape, src):
+    fr = [0.25, 0.5, 0.75, 0.999, 1.5, 2.5, 2.75, 127.5, 128.5, 2.0**22 + 0.5, 2.0**-100]
+    top = 2.0**31 - 128 if src == "float32" else 2.0**31 - 2.0**23  # the largest value below 2^31
+    vals = fr + [-v for v in fr] + [0.0, -0.0, top, -top, -(2.0**31)]
+    x = _over(torch.tensor(vals, dtype=torch.float64), shape).to(TORCH_DTYPE[src])
+    out = aten_typecast(to_device(x, src, device), src=src, dst="int32")
+    assert_exact(out, x, "int32")
+
+
+@pytest.mark.parametrize("shape", EDGE_SHAPES)
+def test_int32_copy_keeps_raw_bits(device, shape):
+    """int32 -> int32 is a copy of raw Int32 bits through DEST (UnpackToDestFp32): +-2^31 and bit patterns that are
+    NaN / inf / subnormal when read as float32 come back unchanged."""
+    vals = [INT32_MIN, INT32_MAX, -1, 0, 1, 0x7F800000, 0x7FC00001, -0x00800000, 0x00000001, 0x12345678, -0x12345678]
+    x = _ints(vals, shape)
+    out = aten_typecast(to_device(x, "int32", device), src="int32", dst="int32")
+    assert_exact(out, x, "int32")
+
+
+@pytest.mark.parametrize("dtype_name", ["float32", "bfloat16", "int32"])
 def test_copy_is_a_new_buffer(device, dtype_name):
     """src == dst is a copy into a freshly allocated output, never x itself."""
-    x = make_float_input((1, 1, 64, 64), dtype_name)
+    x = make_input((1, 1, 64, 64), dtype_name, dtype_name)
     tx = to_device(x, dtype_name, device)
     out = aten_typecast(tx, src=dtype_name, dst=dtype_name)
     assert out.buffer_address() != tx.buffer_address()
@@ -184,9 +293,9 @@ def test_default_output_placement_is_dram_interleaved(device):
     assert_exact(out, x, "bfloat16")
 
 
-@pytest.mark.parametrize("src,dst", [("bfloat16", "float32"), ("float32", "bfloat16")])
+@pytest.mark.parametrize("src,dst", [("bfloat16", "float32"), ("float32", "bfloat16"), ("int32", "bfloat16")])
 def test_memory_config_l1_interleaved(device, src, dst):
-    x = make_float_input((1, 1, 64, 256), src)
+    x = make_input((1, 1, 64, 256), src, dst)
     out = aten_typecast(to_device(x, src, device), src=src, dst=dst, memory_config=ttnn.L1_MEMORY_CONFIG)
     assert out.memory_config().buffer_type == ttnn.BufferType.L1
     assert out.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED

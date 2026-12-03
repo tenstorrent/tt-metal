@@ -57,7 +57,7 @@
 - **Golden baseline**: 8 / 35 cells passing (`supported_pass` 8, `xfail_expected` 27; 0 loud), per
   `verifier_results/verifier_report.json`. Exact (0 ULP) on every supported pair.
 
-### [ ] Refinement 1 — int32 source and destination
+### [x] Refinement 1 — int32 source and destination
 
 **Goal**: add `"int32"` to `SUPPORTED["src"]` and to `SUPPORTED["dst"]`. That claims the {float32, bfloat16, int32}²
 square, with these new recipes on the existing `convert_block` slot:

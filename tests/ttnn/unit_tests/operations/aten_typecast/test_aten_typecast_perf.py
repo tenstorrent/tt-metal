@@ -15,8 +15,8 @@ import ttnn
 
 from ttnn.operations.aten_typecast import aten_typecast
 
-_TORCH = {"float32": torch.float32, "bfloat16": torch.bfloat16}
-_TTNN = {"float32": ttnn.float32, "bfloat16": ttnn.bfloat16}
+_TORCH = {"float32": torch.float32, "bfloat16": torch.bfloat16, "int32": torch.int32}
+_TTNN = {"float32": ttnn.float32, "bfloat16": ttnn.bfloat16, "int32": ttnn.int32}
 
 # Only cells of more than 32 tiles are measured (eval/prompts/perf_rules.txt); the decode calls (1, 1, 1024) and
 # (1, 1, 16, 128) are 32 and 4 tiles, so they only have to pass the golden suite and are not timed here.
@@ -39,3 +39,30 @@ def test_aten_typecast_perf(device, shape, src, dst):
     out = aten_typecast(tx, src=src, dst=dst)
     ttnn.synchronize_device(device)
     assert torch.equal(ttnn.to_torch(out).reshape(shape), x.to(_TORCH[dst]))
+
+
+# Refinement 1 recipes (trunc, i2f, i2f + rne_bf16, int32 copy) at the golden pair-grid shape (2, 3, 64, 512), 192 tiles:
+# the "one R1 recipe" entry of the R3 / R5 no-regression guard set.
+R1_SHAPE = (2, 3, 64, 512)
+R1_DIRECTIONS = [
+    ("float32", "int32"),
+    ("bfloat16", "int32"),
+    ("int32", "float32"),
+    ("int32", "bfloat16"),
+    ("int32", "int32"),
+]
+
+
+@pytest.mark.parametrize("src,dst", R1_DIRECTIONS, ids=[f"{s}-{d}" for s, d in R1_DIRECTIONS])
+def test_aten_typecast_perf_int32(device, src, dst):
+    torch.manual_seed(0)
+    if src == "int32":
+        x = torch.randint(-(2**31), 2**31 - 1, R1_SHAPE, dtype=torch.int32)
+    else:
+        x = (torch.randn(R1_SHAPE, dtype=torch.float32) * 1000).to(_TORCH[src])
+    tx = ttnn.from_torch(
+        x, dtype=_TTNN[src], layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+    out = aten_typecast(tx, src=src, dst=dst)
+    ttnn.synchronize_device(device)
+    assert torch.equal(ttnn.to_torch(out).reshape(R1_SHAPE), x.to(_TORCH[dst]))

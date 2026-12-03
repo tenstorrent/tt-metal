@@ -39,18 +39,29 @@ NUM_CIRCULAR_BUFFERS = 64  # length of the per-CB unpack_to_dest_mode vector
 # So a new recipe is a new entry here plus one `if constexpr` branch in the kernel, and the numbers cannot drift.
 RECIPE_COPY = 0  # identity in DEST; unpack / pack formats do any (exact) widening
 RECIPE_RNE_BF16 = 1  # f32 -> bf16, round to nearest, ties to even, in DEST (the Float16_b pack is then exact)
+RECIPE_TRUNC = 2  # f32 / bf16 -> int32, toward zero, on the fp32 DEST value
+RECIPE_I2F = 3  # int32 -> f32, round to nearest even
+RECIPE_I2F_RNE_BF16 = 4  # int32 -> f32 -> bf16, torch's two roundings (never one direct Int32 -> Float16_b rounding)
 _RECIPE_IDS = {
     "copy": RECIPE_COPY,
     "rne_bf16": RECIPE_RNE_BF16,
+    "trunc": RECIPE_TRUNC,
+    "i2f": RECIPE_I2F,
+    "i2f_rne_bf16": RECIPE_I2F_RNE_BF16,
 }
 assert len(set(_RECIPE_IDS.values())) == len(_RECIPE_IDS), "aten_typecast: recipe ids must be distinct"
 
-# The one (src, dst) -> recipe table. Phase 0: the float32 / bfloat16 square.
+# The one (src, dst) -> recipe table: the {float32, bfloat16, int32} square (Phase 0 + Refinement 1).
 _RECIPE = {
     ("float32", "float32"): RECIPE_COPY,
     ("float32", "bfloat16"): RECIPE_RNE_BF16,
+    ("float32", "int32"): RECIPE_TRUNC,
     ("bfloat16", "float32"): RECIPE_COPY,
     ("bfloat16", "bfloat16"): RECIPE_COPY,
+    ("bfloat16", "int32"): RECIPE_TRUNC,
+    ("int32", "float32"): RECIPE_I2F,
+    ("int32", "bfloat16"): RECIPE_I2F_RNE_BF16,
+    ("int32", "int32"): RECIPE_COPY,  # raw Int32 bits: UnpackToDestFp32 into DEST, Int32 pack
 }
 
 
