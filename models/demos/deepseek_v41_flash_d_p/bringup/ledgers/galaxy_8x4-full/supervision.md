@@ -1791,3 +1791,7 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
 
 ## 02:47 UTC: final verification part 2 (8192, 40 layers) PASS (7e2e19856b2)
 - 6/6: 8192 accuracy vs reference (from 0 and last), cross-branch vs bt_cv1_8192 (default and CROSS_SKIP=decode), stateless, header tail, determinism. One shared load (32 min). Next: part 3 (5120 perf ladder steady + resumed, no-rebuild).
+
+## 02:57 UTC: final verification part 3 (5120 ladder, layers 0-20) PASS (4697cfebe4a)
+- steady / resumed tok/s vs CV.1 (pre-cleanup): 50k 78528/74508 (same/same), 128k 75740/71213 (-0.7%/-2.3%), 136k 73352/71724 (-2.4%/+0.7%), 256k 75294/71010 (+0.9%/+1.3%), 512k 69755/68011 (-3.1%/-0.8%), 768k 66494/63431 (+1.7%/-0.4%), 1M 65140/63350 (-1.4%/+1.5%). Mixed signs within +-3%: wall noise (several ms a chunk), no systematic change. no_rebuild PASS.
+- Host RAM: the resident runner holds 210 GB after the ladder (Python keeps it); available 95 GB. Past peaks 224-241 GB. Watching through part 4.
