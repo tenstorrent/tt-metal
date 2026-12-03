@@ -32,10 +32,13 @@ All times PST (logs print UTC; PST = UTC - 8 h). Run 4370 (`tt-project/state/run
 - Watcher `watch1188` reports the wait's progress model-free (o426), ends when `ref1188.rc` and `twin.done` exist.
 - Ledger: entry 7098 on blx04 (the data folder), until the task ends.
 
-## State at 21:10 PST 2026-12-02 (hand-off of run 4370: waiting)
+## State at 21:09 PST 2026-12-02 (hand-off of run 4370: waiting)
 
-- Reference: forward 8 of 49 at 21:00 PST (about 220 s a forward), MemAvailable 291 GB at 21:04 PST (another task's
-  base-H3 CPU pair has started; the floor guard has not fired, no `floor.stopped`). Expected end about 23:45 PST.
+- Reference: forward 10 of 49 at 21:08 PST (2473 s in; 220-257 s a forward), MemAvailable 282 GB (another task's
+  base-H3 CPU pair has started; the floor guard has not fired, no `floor.stopped`). Expected end between 23:45 PST
+  and 00:15 PST.
+- The wait's probe is `wake1188.sh` (exit 0 once `after1188` ended, the twin chain failed or the floor stopped the
+  reference). `result.json` of run 4370 is written: waiting.
 - Twin: blx04 job 345 still queued at 21:04 PST, third in the box's line (behind jobs 343 and 344 of tasks 1186 and
   1191, job 340 of another project running). 0 box-minutes used so far. `twin.done` not there yet.
 - `post1188.py` (from task 1166's post script, set to this task's rule) is written and passes its own check:
