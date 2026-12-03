@@ -82,7 +82,7 @@ def _fp4_ref(x):
 
 class FakeTTNN(types.ModuleType):
     ROW_MAJOR_LAYOUT, TILE_LAYOUT, DRAM_MEMORY_CONFIG = "rm", "tile", "dram"
-    uint32, int32, bfloat16, bfloat8_b, float32 = "u32", "i32", "bf16", "bfp8", "f32"
+    uint32, int32, bfloat16, bfloat8_b, float32, fp8_e4m3 = "u32", "i32", "bf16", "bfp8", "f32", "fp8"
 
     def __init__(self, md):
         super().__init__("ttnn")
@@ -199,6 +199,15 @@ def _unpages(p, shape):
 def _row_copy_raw(fk):
     def row_copy_raw(dst, src, ids, n, c0=0, base_offset=0, n_cores=64, g=8, dst_page_b=None, row_b=None):
         _need(dst, src, ids)
+        if dst.layout == "rm":  # (a raw row copy into the fp8 pool: rows as they are)
+            assert src.layout == "rm" and src.dtype == dst.dtype == "fp8" and int(ids.shape[-1]) >= c0 + n
+            for k in dst.d:
+                P, S = dst.d[k].reshape(-1, dst.d[k].shape[-1]), src.d[k].reshape(-1, src.d[k].shape[-1])
+                idv = ids.d[k].reshape(-1)[c0 : c0 + n].long()
+                m = idv != -1
+                P[idv[m] + int(base_offset)] = S[: idv.numel()][m]
+            fk.calls.append(("row_copy_raw_rm", n))
+            return
         assert dst_page_b == row_b == 1088 and dst.dtype == src.dtype == "bfp8" and dst.layout == src.layout == "tile"
         assert int(ids.shape[-1]) == n, (ids.shape, n)
         for k in dst.d:
@@ -556,17 +565,19 @@ def _rep(fk, x, shape):
     return fk._dev(shape, {k: x.clone() for k in fk._keys()}, "bf16", "rm")
 
 
+@pytest.mark.parametrize("lat_cast", ["off", "tile"])
 @pytest.mark.parametrize("key_ids", ["static", "refresh"])
 @pytest.mark.parametrize("cs", [True, False])
 @pytest.mark.parametrize("key_fmt", ["fp4", "bf16"])
 @pytest.mark.parametrize("S", [1024, 2048])
 @pytest.mark.parametrize("R", [128, 288])
-def test_paged_store_end_to_end(fk, monkeypatch, cs, key_fmt, S, R, key_ids):
+def test_paged_store_end_to_end(fk, monkeypatch, cs, key_fmt, S, R, key_ids, lat_cast):
     from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
     from models.demos.deepseek_v41_flash_d_p.tt import store_api
 
     monkeypatch.setenv("DS41_STORE", "paged")
     monkeypatch.setenv("PONE_STORE_KEY_IDS", key_ids)
+    monkeypatch.setenv("PONE_STORE_LAT_CAST", lat_cast)
     monkeypatch.setenv("PONE_STORE_EMB_TILE", "1" if key_ids == "static" else "0")
     U, b = 2, 5  # user 5 = mesh row 2, local user 1
     d = _dmodel(fk, U, cs, R=R)

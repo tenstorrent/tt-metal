@@ -427,11 +427,30 @@ class PagedPStore(Store):
         assert int(lo) >= b.write_from and int(hi) <= b.total, (lo, hi, b)
         assert int(rows_dev.shape[-1]) == 512, rows_dev.shape
         ids = self._lat_ids(r, n * r, lo, hi)
-        # (the fp8 conversion runs on scalar RISC code, ~6 us a row a core (paged_ops): PONE_STORE_SCATTER_CORES, default 64, spreads a chunk's
-        #  5120 / 2560 rows; DSV41_PF_SCATTER_CORES, when set, still overrides it inside paged_scatter_rows)
-        paged_scatter_rows(
-            self.pool.pool, rows_dev, ids, n_cores=self._scatter_cores(), base_offset=SRC_OFF[int(layer)]
-        )
+        cast = os.environ.get("PONE_STORE_LAT_CAST", "off")
+        if cast != "off" and self.pool.pool.dtype == self.ttnn.fp8_e4m3:
+            # PONE_STORE_LAT_CAST=rm|tile: bf16 -> fp8 e4m3 on the compute cores (ttnn.typecast; rm: on the rows as they
+            # are, tile: tilize -> cast -> untilize), then rel7's DMA-only raw row copy (512 B rows) through the same ids.
+            # Only valid where the cast is bit-exact with rel7's conversion (tests/test_p_store_fp8_micro.py decides).
+            from models.demos.blackhole.deepseek_v41_flash.tt.kx_raw_copy import row_copy_raw
+
+            ttnn, tmp = self.ttnn, []
+            if cast == "rm":
+                y = ttnn.typecast(rows_dev, ttnn.fp8_e4m3)
+            else:
+                t = ttnn.to_layout(rows_dev, ttnn.TILE_LAYOUT)
+                f = ttnn.typecast(t, ttnn.fp8_e4m3)
+                y = ttnn.to_layout(f, ttnn.ROW_MAJOR_LAYOUT)
+                tmp += [t, f]
+            tmp.append(y)
+            row_copy_raw(self.pool.pool, y, ids, n, base_offset=SRC_OFF[int(layer)])
+            self._free(tmp, keep=(rows_dev,))
+        else:
+            # (the fp8 conversion runs on scalar RISC code, ~6 us a row a core (paged_ops): PONE_STORE_SCATTER_CORES, default 64,
+            #  spreads a chunk's 5120 / 2560 rows; DSV41_PF_SCATTER_CORES, when set, still overrides it inside paged_scatter_rows)
+            paged_scatter_rows(
+                self.pool.pool, rows_dev, ids, n_cores=self._scatter_cores(), base_offset=SRC_OFF[int(layer)]
+            )
         self.stats["latent_writes"] += 1
 
     def _write_keys_body(self, layer, keys_dev, lo, hi):
