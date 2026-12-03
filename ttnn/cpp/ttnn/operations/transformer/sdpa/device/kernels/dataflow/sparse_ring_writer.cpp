@@ -194,7 +194,12 @@ void kernel_main() {
             }
             [[maybe_unused]] uint32_t n_exported = 0;
             for (uint32_t pos = pass_q_start; pos < pass_q_end; ++pos) {
-                const uint32_t q_flat = balance ? sparse_balance::unit_of(unit_table[1 + pos]) : pos;
+                // The reader's unit_at: the balance table, else the static permutation within each head.
+                constexpr uint32_t q_perm_stride = get_named_compile_time_arg_val("q_perm_stride");
+                const uint32_t q_flat = balance              ? sparse_balance::unit_of(unit_table[1 + pos])
+                                        : q_perm_stride == 1 ? pos
+                                                             : pos - pos % num_q_chunks +
+                                                                   (pos % num_q_chunks * q_perm_stride) % num_q_chunks;
                 const bool exported = balance_remote && sparse_balance::is_imported(unit_table[1 + pos]);
                 n_exported += exported ? 1u : 0u;
                 const auto decoded_q = decompose_global_q_index(q_flat, num_q_chunks, NH, use_zigzag_balancing);
