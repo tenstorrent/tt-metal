@@ -45,7 +45,6 @@ def _run(tmp_path, mock):
     (tmp_path / "pytest.ini").write_text("[pytest]\n")
     (tmp_path / "test_failing.py").write_text(FAILING_TEST if mock else FAILING_TEST_WITHOUT_A_DEVICE)
     env = dict(os.environ, TT_METAL_CACHE=str(tmp_path / "cache"))
-    env.pop("TT_METAL_MOCK_WARM", None)
     if mock:
         env["TT_METAL_MOCK_CLUSTER_DESC_PATH"] = str(N150)
     else:

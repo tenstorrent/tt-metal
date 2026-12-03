@@ -2,8 +2,8 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""Mock warm before the real run, in one pytest command. Loaded by the root conftest.py when TT_METAL_MOCK_WARM=1, or
-with -p tests.plugins.mock_warm_driver.
+"""Mock warm before the real run, in one pytest command. Opt in with -p tests.plugins.mock_warm_driver (in CI, through
+PYTEST_ADDOPTS for the legs that set mock_warm: true); without it nothing of this runs.
 
 Metal picks a real or a mock cluster once per process, so the warm runs in a child process. In the real pytest
 process, after collection and before the first test, the driver:
@@ -21,11 +21,10 @@ process, after collection and before the first test, the driver:
 The warm is best effort: a failed capture, a child that crashes or times out is logged, and the real run goes on.
 The capture never falls back to default board facts: without a capture there is no warm.
 
-Environment:
-  TT_METAL_MOCK_WARM=1                 load the driver (root conftest.py); 0 turns it off also when loaded with -p
-  TT_METAL_MOCK_WARM_DESCRIPTOR=<path> use this descriptor (its .snapshot.yaml beside it) instead of a capture
-  TT_METAL_MOCK_WARM_DIR=<dir>         the warm directory (default: generated/mock_warm/<time>_<pid> under the rootdir)
-  TT_METAL_MOCK_WARM_TIMEOUT=<s>       limit of the warm's tests (default 1200 s); then FINISH_GRACE_S for its build
+Options:
+  --mock-warm-descriptor=<path>  use this descriptor (its .snapshot.yaml beside it) instead of a capture
+  --mock-warm-dir=<dir>          the warm directory (default: generated/mock_warm/<time>_<pid> under the rootdir)
+  --mock-warm-timeout=<s>        limit of the warm's tests (default 1200 s); then FINISH_GRACE_S for its build
 Inert in a process that already runs on a mock, on a simulator, in a pytest-xdist worker, and with --collect-only.
 """
 
@@ -47,8 +46,6 @@ WARM_ARGS = [
     *("-p", "tests.plugins.mock_warm_driver", "-p", "tests.plugins.mock_warm", "-p", "no:cacheprovider"),
     *("--timeout=30", "--timeout-method=signal", "--assert=plain"),
 ]
-# In the warm process: the file of node ids it runs.
-NODE_IDS = "TT_METAL_MOCK_WARM_NODE_IDS"
 OPEN_FILES = 65536
 # After the warm's limit: how long the warm process may take to build what it queued before it is killed.
 FINISH_GRACE_S = 600
@@ -64,9 +61,16 @@ def _say(config, text):
         print(f"MOCK_WARM_DRIVER: {text}", flush=True)
 
 
+def pytest_addoption(parser):
+    group = parser.getgroup("mock warm", "kernel cache warm on a mock before the real run")
+    group.addoption("--mock-warm-descriptor", help="descriptor to warm on (its .snapshot.yaml beside it), no capture")
+    group.addoption("--mock-warm-dir", help="the warm directory (default generated/mock_warm/<time>_<pid>)")
+    group.addoption("--mock-warm-timeout", type=float, default=1200.0, help="limit of the warm's tests, s")
+    # Passed by the driver to its warm process, which runs only these tests.
+    group.addoption("--mock-warm-node-ids", help="(set by the driver) file of the node ids the warm process runs")
+
+
 def _inert_reason(config):
-    if os.environ.get("TT_METAL_MOCK_WARM") == "0":
-        return "TT_METAL_MOCK_WARM=0"
     if os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"):
         return "this process already runs on a mock"
     if os.environ.get("TT_METAL_SIMULATOR"):
@@ -80,10 +84,10 @@ def _inert_reason(config):
 
 def _capture(config, warm_dir):
     """The descriptor the warm runs on, with its .snapshot.yaml beside it; None when there is none."""
-    given = os.environ.get("TT_METAL_MOCK_WARM_DESCRIPTOR")
+    given = config.getoption("mock_warm_descriptor")
     if given:
         if not Path(given + ".snapshot.yaml").is_file():
-            _say(config, f"no {given}.snapshot.yaml beside TT_METAL_MOCK_WARM_DESCRIPTOR: no warm")
+            _say(config, f"no {given}.snapshot.yaml beside --mock-warm-descriptor: no warm")
             return None
         _say(config, f"descriptor given: {given} (no capture)")
         return given
@@ -119,15 +123,13 @@ def _raise_open_file_limit():
 def _run_warm(config, warm_dir, ids_file, descriptor):
     env = dict(os.environ)
     env["TT_METAL_MOCK_CLUSTER_DESC_PATH"] = descriptor
-    env["MOCK_WARM_TIMES"] = str(warm_dir / "mock_warm.json")
-    env[NODE_IDS] = str(ids_file)
+    env.pop("TT_VISIBLE_DEVICES", None)
     (warm_dir / "mock_warm.json").unlink(missing_ok=True)
-    for name in ("TT_VISIBLE_DEVICES", "TT_METAL_MOCK_WARM"):
-        env.pop(name, None)
     # The files, not the node ids: a node id the warm process does not collect leaves that test out, not the warm.
     files = sorted({line.split("::", 1)[0] for line in ids_file.read_text().splitlines()})
     command = [sys.executable, "-m", "pytest", *files, *WARM_ARGS, f"--junitxml={warm_dir / 'junit.xml'}"]
-    limit = float(os.environ.get("TT_METAL_MOCK_WARM_TIMEOUT", "1200"))
+    command += [f"--mock-warm-node-ids={ids_file}", f"--mock-warm-report={warm_dir / 'mock_warm.json'}"]
+    limit = config.getoption("mock_warm_timeout")
     _say(config, f"warm on the mock: {' '.join(command)}; log {warm_dir / 'warm.log'}; limit {limit:.0f} s")
     t0 = time.time()
     with open(warm_dir / "warm.log", "w") as log:
@@ -203,7 +205,7 @@ def _warm_mark(item):
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(session, config, items):
     """In the warm process: only the tests the real run collected."""
-    ids_file = os.environ.get(NODE_IDS)
+    ids_file = config.getoption("mock_warm_node_ids")
     if not ids_file:
         return
     wanted = set(Path(ids_file).read_text().splitlines())
@@ -229,7 +231,7 @@ def pytest_collection_modifyitems(session, config, items):
 @pytest.hookimpl(trylast=True)
 def pytest_collection_finish(session):
     config = session.config
-    if os.environ.get(NODE_IDS):
+    if config.getoption("mock_warm_node_ids"):
         return
     reason = _inert_reason(config)
     if reason is not None:
@@ -238,7 +240,7 @@ def pytest_collection_finish(session):
     if not session.items:
         return
     warm_dir = Path(
-        os.environ.get("TT_METAL_MOCK_WARM_DIR")
+        config.getoption("mock_warm_dir")
         or config.rootpath / "generated" / "mock_warm" / f"{time.strftime('%Y%m%d_%H%M%S')}_{os.getpid()}"
     )
     warm_dir.mkdir(parents=True, exist_ok=True)
