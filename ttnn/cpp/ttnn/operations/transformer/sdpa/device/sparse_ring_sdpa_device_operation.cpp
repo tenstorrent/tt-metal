@@ -345,7 +345,7 @@ void SparseRingSDPADeviceOperation::validate_on_program_cache_miss(
         n_blocks_pad,
         mask.logical_shape());
     const uint32_t nkc_local = tt::div_up(N_local_kv, args.get_k_chunk_size());
-    TT_FATAL(nkc_local <= 64, "SparseRingSDPA: at most 64 K pieces per shard ({} given)", nkc_local);
+    TT_FATAL(nkc_local <= 256, "SparseRingSDPA: at most 256 K pieces per shard ({} given)", nkc_local);
     if (tensor_args.logical_n_tensor.has_value()) {
         const auto& t = *tensor_args.logical_n_tensor;
         TT_FATAL(

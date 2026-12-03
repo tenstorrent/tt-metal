@@ -1087,9 +1087,12 @@ void sdpa_ring_resident(
     constexpr uint32_t kBlockTiles = get_named_compile_time_arg_val("block_tiles");
     constexpr uint32_t kBlocksPerPiece = Sk_chunk_t / kBlockTiles;
     constexpr uint32_t kBW = plan_block_words;
+    // Words of union piece bits per record (a45: was 2, at most 64 pieces per shard).
+    constexpr uint32_t kPW = get_named_compile_time_arg_val("plan_piece_words");
     static_assert(Sk_chunk_t % kBlockTiles == 0, "a piece holds whole blocks");
     static_assert(
-        kBW >= 1 && kBW + 3 <= plan_header_words, "the plan header holds the block words, the union bits and the flag");
+        kBW >= 1 && kBW + kPW + 1 <= plan_header_words,
+        "the plan header holds the block words, the union bits and the flag");
     static_assert(kBlocksPerPiece <= 255 && Sk_chunk_t <= 255, "run tables are byte-indexed");
 
     // CB capacities, as the program factory allocates them for resident Q: the score
@@ -1138,7 +1141,7 @@ void sdpa_ring_resident(
     // copy (kBW + 3 words per slot) would overflow the unpack and pack threads' stack (4 KB shared with their
     // globals). With a page per chunk (plan_rec_base == 0: a one-shard ring) each record is copied
     // and its page popped at once.
-    constexpr uint32_t kRec = kBW + 3;
+    constexpr uint32_t kRec = kBW + kPW + 1;
     constexpr bool kPlanInL1 = plan_rec_base != 0;
     [[maybe_unused]] uint32_t plan_copy[kPlanInL1 ? 1 : resident_slots * kRec];
     [[maybe_unused]] const volatile uint32_t* plan_l1 = nullptr;
@@ -1174,12 +1177,11 @@ void sdpa_ring_resident(
             return ((global_q_start + i) / num_q_chunks) % NH;
         }
     };
-    const auto union_lo = [&](uint32_t i) -> uint32_t { return plan_word(i, kBW); };
-    const auto union_hi = [&](uint32_t i) -> uint32_t { return plan_word(i, kBW + 1); };
     // The same in every record of the iteration.
-    [[maybe_unused]] const uint32_t do_pooled = n_res > 0 ? plan_word(0, kBW + 2) : 0u;
-    const auto bit = [](uint32_t lo, uint32_t hi, uint32_t k) -> bool {
-        return k < 32 ? ((lo >> k) & 1u) != 0 : ((hi >> (k - 32)) & 1u) != 0;
+    [[maybe_unused]] const uint32_t do_pooled = n_res > 0 ? plan_word(0, kBW + kPW) : 0u;
+    // Is piece k in chunk i's head-segment union?
+    const auto union_bit = [&](uint32_t i, uint32_t k) -> bool {
+        return ((plan_word(i, kBW + (k >> 5)) >> (k & 31)) & 1u) != 0;
     };
     // Does resident chunk i keep local block b (of this ring iteration's shard)?
     const auto block_kept = [&](uint32_t i, uint32_t b) -> bool {
@@ -1425,11 +1427,12 @@ void sdpa_ring_resident(
         // One head, so the reader's entries are this head's streamed pieces in k order. Step them two at a time when
         // neither is a masked tail piece, the pair does not wrap the K/V CB end and at most one of the two has
         // key-bias tiles (a step holds one piece's, contiguous in the CB); otherwise one at a time.
-        constexpr uint32_t kMaxPieces = 64;  // the union words' range
-        uint8_t ks[kMaxPieces];              // bytes: the compute threads' stack shares 4 KB with their globals
+        constexpr uint32_t kMaxPieces = 32 * kPW;  // the union words' range
+        static_assert(kMaxPieces <= 256, "piece ids are bytes");
+        uint8_t ks[kMaxPieces];  // bytes: the compute threads' stack shares 4 KB with their globals
         uint32_t n_ks = 0;
         for (uint32_t k = 0; k < num_local_k_chunks && n_ks < kMaxPieces; ++k) {
-            if (piece_live(k) && bit(union_lo(0), union_hi(0), k)) {
+            if (piece_live(k) && union_bit(0, k)) {
                 ks[n_ks++] = static_cast<uint8_t>(k);
             }
         }
@@ -1462,7 +1465,7 @@ void sdpa_ring_resident(
                     }
                 }
                 heads_done |= head_mask;
-                if (!bit(union_lo(i0), union_hi(i0), k)) {
+                if (!union_bit(i0, k)) {
                     continue;  // nobody on this head's chain needs the piece: nothing was pushed
                 }
                 const uint8_t k8 = static_cast<uint8_t>(k);
