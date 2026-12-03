@@ -143,6 +143,42 @@
   },
   "waiting": null
  },
+ "CC.1P": {
+  "attempts": 0,
+  "duration_s": 2004.1,
+  "history": [
+   {
+    "s": 2004.1,
+    "status": "PASS",
+    "t": "2026-12-03T10:42:11"
+   }
+  ],
+  "last_run": "2026-12-03T10:42:08",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/CC.1P.log",
+  "rc": 0,
+  "reason": [],
+  "stamp": {
+   "reused": [],
+   "units": {
+    "CC.1P#test_core_audit": "8618ef0921d53043",
+    "CC.1P#test_cross_branch": "6e04a437de2d4659",
+    "CC.1P#test_determinism": "84a1979be25a40e0",
+    "CC.1P#test_no_rebuild": "36898019b66b913f",
+    "CC.1P#test_packed_deep_sweep": "9ffc486a13d4cbe4",
+    "CC.1P#test_packed_fast_tier": "be42c2bf780b6a9a"
+   }
+  },
+  "started": "2026-12-03T10:08:44",
+  "status": "PASS",
+  "units": {
+   "CC.1P#test_core_audit": "PASS",
+   "CC.1P#test_cross_branch": "PASS",
+   "CC.1P#test_determinism": "PASS",
+   "CC.1P#test_no_rebuild": "PASS",
+   "CC.1P#test_packed_deep_sweep": "PASS",
+   "CC.1P#test_packed_fast_tier": "PASS"
+  }
+ },
  "CL.1": {
   "agent": {
    "defs": {

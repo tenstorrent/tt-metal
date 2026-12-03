@@ -1,0 +1,1266 @@
+{
+ "metrics": {
+  "cores_nonmatmul_capped_cc1_packed_tagentic_cc": {
+   "first": [],
+   "t": "2026-12-03T10:13:57",
+   "value": 0
+  },
+  "cores_nonmatmul_capped_outside_regions_cc1_packed_tagentic_cc": {
+   "first": [],
+   "t": "2026-12-03T10:13:57",
+   "value": 0
+  },
+  "cores_nonmatmul_in_regions_cc1_packed_tagentic_cc": {
+   "first": [
+    "attention bringup.ckv_bfp4_rows @ models/demos/deepseek_v41_flash_d_p/tt/history_gather.py:381 (120)",
+    "attention bringup.unpack_fp8_rows @ models/demos/deepseek_v41_flash_d_p/tt/index_keys.py:130 (110)",
+    "attention multiply (120)",
+    "indexer typecast (80)",
+    "indexer_bmax bringup.block_max_bf16 @ models/demos/deepseek_v41_flash_d_p/tt/indexer.py:438 (120)",
+    "indexer_gather bringup.block_gather @ models/demos/deepseek_v41_flash_d_p/tt/indexer.py:446 (120)",
+    "indexer_topk bringup.block_keys @ models/demos/deepseek_v41_flash_d_p/tt/indexer.py:449 (120)",
+    "indexer_topk bringup.topk_large_indices @ models/demos/deepseek_v41_flash_d_p/tt/indexer.py:109 (120)"
+   ],
+   "t": "2026-12-03T10:13:57",
+   "value": 8
+  },
+  "cores_over_cap_cc1_packed_tagentic_cc": {
+   "first": [],
+   "t": "2026-12-03T10:13:57",
+   "value": 0
+  },
+  "cores_unclassified_on_cap_cc1_packed_tagentic_cc": {
+   "first": [],
+   "t": "2026-12-03T10:13:57",
+   "value": 0
+  },
+  "cross_branch_compared_8192": {
+   "t": "2026-12-03T10:21:16",
+   "value": 91
+  },
+  "cross_branch_entries_8192": {
+   "t": "2026-12-03T10:21:16",
+   "value": 91
+  },
+  "cross_branch_mismatch_8192": {
+   "t": "2026-12-03T10:21:16",
+   "value": 86
+  },
+  "cross_branch_repeat_mismatch_8192": {
+   "t": "2026-12-03T10:21:16",
+   "value": 0
+  },
+  "determinism_chunk_max_abs_diff_code": {
+   "t": "2026-12-03T10:19:34",
+   "value": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  "determinism_chunk_max_abs_diff_novel": {
+   "t": "2026-12-03T10:19:31",
+   "value": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  "determinism_chunks": {
+   "t": "2026-12-03T10:19:34",
+   "value": 4
+  },
+  "determinism_elements_differ": {
+   "t": "2026-12-03T10:19:34",
+   "value": 0
+  },
+  "determinism_max_abs_diff": {
+   "t": "2026-12-03T10:19:34",
+   "value": 0.0
+  },
+  "determinism_max_abs_diff_code": {
+   "t": "2026-12-03T10:19:34",
+   "value": 0.0
+  },
+  "determinism_max_abs_diff_novel": {
+   "t": "2026-12-03T10:19:31",
+   "value": 0.0
+  },
+  "determinism_rows_code": {
+   "t": "2026-12-03T10:19:34",
+   "value": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  "determinism_rows_novel": {
+   "t": "2026-12-03T10:19:31",
+   "value": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  "determinism_runs": {
+   "t": "2026-12-03T10:19:34",
+   "value": 3
+  },
+  "determinism_s": {
+   "t": "2026-12-03T10:19:34",
+   "value": 102.5
+  },
+  "determinism_state_max_abs_diff": {
+   "t": "2026-12-03T10:19:34",
+   "value": 0.0
+  },
+  "gate_model_loads": {
+   "t": "2026-12-03T10:42:08",
+   "value": 2
+  },
+  "ids_uploads_per_chunk": {
+   "t": "2026-12-03T10:13:26",
+   "value": 0.0
+  },
+  "ids_uploads_per_chunk_tagentic_cc": {
+   "t": "2026-12-03T10:13:26",
+   "value": 0.0
+  },
+  "model_loads": {
+   "by": "CC.1P#test_determinism.0",
+   "ns": 1796293067156673166,
+   "pid": 871996,
+   "t": "2026-12-03T10:17:47",
+   "total": 1,
+   "value": 1
+  },
+  "model_loads_tagentic_cc": {
+   "by": "CC.1P#test_no_rebuild.0",
+   "ns": 1796292711293508045,
+   "pid": 815540,
+   "t": "2026-12-03T10:11:51",
+   "total": 1,
+   "value": 1
+  },
+  "model_shared": {
+   "t": "2026-12-03T10:19:37",
+   "value": 1
+  },
+  "model_shared_tagentic_cc": {
+   "t": "2026-12-03T10:24:37",
+   "value": 1
+  },
+  "no_rebuild_cache_entries_tagentic_cc": {
+   "t": "2026-12-03T10:13:26",
+   "value": 0
+  },
+  "no_rebuild_chunks_tagentic_cc": {
+   "t": "2026-12-03T10:13:26",
+   "value": 16
+  },
+  "no_rebuild_on_off_max_abs_diff_tagentic_cc": {
+   "t": "2026-12-03T10:13:37",
+   "value": 0.0
+  },
+  "no_rebuild_pass_lanes2x3k": {
+   "t": "2026-12-03T10:13:33",
+   "value": 1
+  },
+  "no_rebuild_pass_lanes2x3k_tagentic_cc": {
+   "t": "2026-12-03T10:13:33",
+   "value": 1
+  },
+  "no_rebuild_pass_lanes4x1600s": {
+   "t": "2026-12-03T10:13:29",
+   "value": 1
+  },
+  "no_rebuild_pass_lanes4x1600s_tagentic_cc": {
+   "t": "2026-12-03T10:13:29",
+   "value": 1
+  },
+  "no_rebuild_pass_lanes4x2k": {
+   "t": "2026-12-03T10:13:28",
+   "value": 1
+  },
+  "no_rebuild_pass_lanes4x2k_tagentic_cc": {
+   "t": "2026-12-03T10:13:28",
+   "value": 1
+  },
+  "no_rebuild_pass_lanes6mix": {
+   "t": "2026-12-03T10:13:30",
+   "value": 1
+  },
+  "no_rebuild_pass_lanes6mix_tagentic_cc": {
+   "t": "2026-12-03T10:13:30",
+   "value": 1
+  },
+  "no_rebuild_pass_lanes8mix": {
+   "t": "2026-12-03T10:13:35",
+   "value": 1
+  },
+  "no_rebuild_pass_lanes8mix_tagentic_cc": {
+   "t": "2026-12-03T10:13:35",
+   "value": 1
+  },
+  "no_rebuild_pass_lanes8x1k": {
+   "t": "2026-12-03T10:13:34",
+   "value": 1
+  },
+  "no_rebuild_pass_lanes8x1k_tagentic_cc": {
+   "t": "2026-12-03T10:13:34",
+   "value": 1
+  },
+  "no_rebuild_pass_one1600": {
+   "t": "2026-12-03T10:13:32",
+   "value": 1
+  },
+  "no_rebuild_pass_one1600_tagentic_cc": {
+   "t": "2026-12-03T10:13:32",
+   "value": 1
+  },
+  "no_rebuild_pass_one4k": {
+   "t": "2026-12-03T10:13:31",
+   "value": 1
+  },
+  "no_rebuild_pass_one4k_tagentic_cc": {
+   "t": "2026-12-03T10:13:31",
+   "value": 1
+  },
+  "no_rebuild_pass_single8192": {
+   "t": "2026-12-03T10:13:26",
+   "value": 1
+  },
+  "no_rebuild_pass_single8192_tagentic_cc": {
+   "t": "2026-12-03T10:13:26",
+   "value": 1
+  },
+  "no_rebuild_prepares_tagentic_cc": {
+   "t": "2026-12-03T10:13:26",
+   "value": 0
+  },
+  "no_rebuild_probe_lanes2x3k_tagentic_cc": {
+   "t": "2026-12-03T10:13:33",
+   "value": []
+  },
+  "no_rebuild_probe_lanes4x1600s_tagentic_cc": {
+   "t": "2026-12-03T10:13:29",
+   "value": []
+  },
+  "no_rebuild_probe_lanes4x2k_tagentic_cc": {
+   "t": "2026-12-03T10:13:28",
+   "value": []
+  },
+  "no_rebuild_probe_lanes6mix_tagentic_cc": {
+   "t": "2026-12-03T10:13:30",
+   "value": []
+  },
+  "no_rebuild_probe_lanes8mix_tagentic_cc": {
+   "t": "2026-12-03T10:13:35",
+   "value": []
+  },
+  "no_rebuild_probe_lanes8x1k_tagentic_cc": {
+   "t": "2026-12-03T10:13:34",
+   "value": []
+  },
+  "no_rebuild_probe_one1600_tagentic_cc": {
+   "t": "2026-12-03T10:13:32",
+   "value": []
+  },
+  "no_rebuild_probe_one4k_tagentic_cc": {
+   "t": "2026-12-03T10:13:31",
+   "value": []
+  },
+  "no_rebuild_probe_tagentic_cc": {
+   "t": "2026-12-03T10:13:26",
+   "value": []
+  },
+  "no_rebuild_rows_lanes2x3k_tagentic_cc": {
+   "t": "2026-12-03T10:13:33",
+   "value": [
+    {
+     "builds": 0,
+     "histories": [
+      239104,
+      393024
+     ],
+     "ids_uploads": 0,
+     "kind": "steady",
+     "prepared": 0,
+     "slots": [
+      15,
+      13
+     ]
+    },
+    {
+     "builds": 0,
+     "histories": [
+      781440,
+      12800
+     ],
+     "ids_uploads": 0,
+     "kind": "resumed",
+     "prepared": 0,
+     "slots": [
+      15,
+      11
+     ]
+    },
+    {
+     "builds": 0,
+     "histories": [
+      20096,
+      360832
+     ],
+     "ids_uploads": 0,
+     "kind": "steady",
+     "prepared": 0,
+     "slots": [
+      12,
+      18
+     ]
+    }
+   ]
+  },
+  "no_rebuild_rows_lanes4x1600s_tagentic_cc": {
+   "t": "2026-12-03T10:13:29",
+   "value": [
+    {
+     "builds": 0,
+     "histories": [
+      31680,
+      85760,
+      104576,
+      327552,
+      304704
+     ],
+     "ids_uploads": 0,
+     "kind": "steady",
+     "prepared": 0,
+     "slots": [
+      12,
+      16,
+      11,
+      14,
+      13
+     ]
+    },
+    {
+     "builds": 0,
+     "histories": [
+      157056,
+      61440,
+      13504,
+      137472,
+      42304
+     ],
+     "ids_uploads": 0,
+     "kind": "resumed",
+     "prepared": 0,
+     "slots": [
+      19,
+      15,
+      17,
+      11,
+      14
+     ]
+    },
+    {
+     "builds": 0,
+     "histories": [
+      12544,
+      272768,
+      329728,
+      46912,
+      212224
+     ],
+     "ids_uploads": 0,
+     "kind": "steady",
+     "prepared": 0,
+     "slots": [
+      11,
+      14,
+      16,
+      17,
+      12
+     ]
+    }
+   ]
+  },
+  "no_rebuild_rows_lanes4x2k_tagentic_cc": {
+   "t": "2026-12-03T10:13:28",
+   "value": [
+    {
+     "builds": 0,
+     "histories": [
+      6912,
+      69888,
+      34304,
+      191744
+     ],
+     "ids_uploads": 0,
+     "kind": "steady",
+     "prepared": 0,
+     "slots": [
+      11,
+      15,
+      12,
+      17
+     ]
+    },
+    {
+     "builds": 0,
+     "histories": [
+      82688,
+      184512,
+      506560,
+      110336
+     ],
+     "ids_uploads": 0,
+     "kind": "resumed",
+     "prepared": 0,
+     "slots": [
+      16,
+      17,
+      11,
+      13
+     ]
+    },
+    {
+     "builds": 0,
+     "histories": [
+      124672,
+      229824,
+      132224,
+      930496
+     ],
+     "ids_uploads": 0,
+     "kind": "steady",
+     "prepared": 0,
+     "slots": [
+      18,
+      11,
+      16,
+      14
+     ]
+    }
+   ]
+  },
+  "no_rebuild_rows_lanes6mix_tagentic_cc": {
+   "t": "2026-12-03T10:13:30",
+   "value": [
+    {
+     "builds": 0,
+     "histories": [
+      27584,
+      101376,
+      255552,
+      582784,
+      177856,
+      117568
+     ],
+     "ids_uploads": 0,
+     "kind": "steady",
+     "prepared": 0,
+     "slots": [
+      12,
+      17,
+      15,
+      16,
+      11,
+      19
+     ]
+    },
+    {
+     "builds": 0,
+     "histories": [
+      134848,
+      494336,
+      217216,
+      133952,
+      7488,
+      150080
+     ],
+     "ids_uploads": 0,
+     "kind": "resumed",
+     "prepared": 0,
+     "slots": [
+      18,
+      12,
+      15,
+      17,
+      14,
+      11
+     ]
+    },
+    {
+     "builds": 0,
+     "histories": [
+      6720,
+      192704,
+      244736,
+      100416,
+      171840,
+      92480
+     ],
+     "ids_uploads": 0,
+     "kind": "steady",
+     "prepared": 0,
+     "slots": [
+      11,
+      17,
+      16,
+      14,
+      18,
+      13
+     ]
+    }
+   ]
+  },
+  "no_rebuild_rows_lanes8mix_tagentic_cc": {
+   "t": "2026-12-03T10:13:35",
+   "value": [
+    {
+     "builds": 0,
+     "histories": [
+      250368,
+      67264,
+      64640,
+      6656,
+      119616,
+      507520,
+      924608,
+      29056
+     ],
+     "ids_uploads": 0,
+     "kind": "steady",
+     "prepared": 0,
+     "slots": [
+      15,
+      19,
+      18,
+      11,
+      16,
+      14,
+      17,
+      13
+     ]
+    },
+    {
+     "builds": 0,
+     "histories": [
+      110848,
+      98752,
+      246720,
+      313024,
+      968960,
+      32256,
+      190976,
+      311936
+     ],
+     "ids_uploads": 0,
+     "kind": "resumed",
+     "prepared": 0,
+     "slots": [
+      17,
+      16,
+      18,
+      12,
+      19,
+      11,
+      15,
+      13
+     ]
+    },
+    {
+     "builds": 0,
+     "histories": [
+      214784,
+      171584,
+      547712,
+      45696,
+      33536,
+      129792,
+      215168,
+      10240
+     ],
+     "ids_uploads": 0,
+     "kind": "steady",
+     "prepared": 0,
+     "slots": [
+      19,
+      11,
+      16,
+      12,
+      14,
+      17,
+      15,
+      18
+     ]
+    }
+   ]
+  },
+  "no_rebuild_rows_lanes8x1k_tagentic_cc": {
+   "t": "2026-12-03T10:13:34",
+   "value": [
+    {
+     "builds": 0,
+     "histories": [
+      49664,
+      80128,
+      139712,
+      570688,
+      174400,
+      151168,
+      295808,
+      100736
+     ],
+     "ids_uploads": 0,
+     "kind": "steady",
+     "prepared": 0,
+     "slots": [
+      14,
+      15,
+      19,
+      18,
+      17,
+      16,
+      13,
+      11
+     ]
+    },
+    {
+     "builds": 0,
+     "histories": [
+      34176,
+      176000,
+      17984,
+      196864,
+      243328,
+      47424,
+      124224,
+      187776
+     ],
+     "ids_uploads": 0,
+     "kind": "resumed",
+     "prepared": 0,
+     "slots": [
+      13,
+      11,
+      18,
+      15,
+      17,
+      12,
+      19,
+      14
+     ]
+    },
+    {
+     "builds": 0,
+     "histories": [
+      137024,
+      228928,
+      129216,
+      927296,
+      387136,
+      265984,
+      61376,
+      97536
+     ],
+     "ids_uploads": 0,
+     "kind": "steady",
+     "prepared": 0,
+     "slots": [
+      18,
+      19,
+      16,
+      17,
+      14,
+      13,
+      12,
+      15
+     ]
+    }
+   ]
+  },
+  "no_rebuild_rows_one1600_tagentic_cc": {
+   "t": "2026-12-03T10:13:32",
+   "value": [
+    {
+     "builds": 0,
+     "histories": [
+      122816
+     ],
+     "ids_uploads": 0,
+     "kind": "steady",
+     "prepared": 0,
+     "slots": [
+      18
+     ]
+    },
+    {
+     "builds": 0,
+     "histories": [
+      251328
+     ],
+     "ids_uploads": 0,
+     "kind": "resumed",
+     "prepared": 0,
+     "slots": [
+      12
+     ]
+    },
+    {
+     "builds": 0,
+     "histories": [
+      21632
+     ],
+     "ids_uploads": 0,
+     "kind": "steady",
+     "prepared": 0,
+     "slots": [
+      12
+     ]
+    }
+   ]
+  },
+  "no_rebuild_rows_one4k_tagentic_cc": {
+   "t": "2026-12-03T10:13:31",
+   "value": [
+    {
+     "builds": 0,
+     "histories": [
+      24000
+     ],
+     "ids_uploads": 0,
+     "kind": "steady",
+     "prepared": 0,
+     "slots": [
+      12
+     ]
+    },
+    {
+     "builds": 0,
+     "histories": [
+      50240
+     ],
+     "ids_uploads": 0,
+     "kind": "resumed",
+     "prepared": 0,
+     "slots": [
+      14
+     ]
+    },
+    {
+     "builds": 0,
+     "histories": [
+      804224
+     ],
+     "ids_uploads": 0,
+     "kind": "steady",
+     "prepared": 0,
+     "slots": [
+      16
+     ]
+    }
+   ]
+  },
+  "no_rebuild_rows_tagentic_cc": {
+   "t": "2026-12-03T10:13:26",
+   "value": [
+    {
+     "builds": 0,
+     "chunks": [
+      [
+       90112,
+       98304,
+       null
+      ],
+      [
+       98304,
+       106496,
+       null
+      ]
+     ],
+     "ids_uploads": 0,
+     "kind": "aligned",
+     "prepared": 0,
+     "slot": 1
+    },
+    {
+     "builds": 0,
+     "chunks": [
+      [
+       20160,
+       28352,
+       null
+      ],
+      [
+       28352,
+       36544,
+       null
+      ]
+     ],
+     "ids_uploads": 0,
+     "kind": "steady",
+     "prepared": 0,
+     "slot": 2
+    },
+    {
+     "builds": 0,
+     "chunks": [
+      [
+       525696,
+       533888,
+       null
+      ],
+      [
+       533888,
+       542080,
+       534016
+      ]
+     ],
+     "ids_uploads": 0,
+     "kind": "resumed",
+     "prepared": 0,
+     "slot": 3
+    },
+    {
+     "builds": 0,
+     "chunks": [
+      [
+       261312,
+       269504,
+       null
+      ],
+      [
+       269504,
+       269604,
+       null
+      ]
+     ],
+     "ids_uploads": 0,
+     "kind": "partial",
+     "prepared": 0,
+     "slot": 4
+    },
+    {
+     "builds": 0,
+     "chunks": [
+      [
+       111360,
+       119552,
+       null
+      ],
+      [
+       113664,
+       121843,
+       119552
+      ]
+     ],
+     "ids_uploads": 0,
+     "kind": "pulled",
+     "prepared": 0,
+     "slot": 5
+    },
+    {
+     "builds": 0,
+     "chunks": [
+      [
+       79488,
+       87680,
+       null
+      ],
+      [
+       87680,
+       87700,
+       null
+      ]
+     ],
+     "ids_uploads": 0,
+     "kind": "acks_only",
+     "prepared": 0,
+     "slot": 6
+    },
+    {
+     "builds": 0,
+     "chunks": [
+      [
+       220480,
+       228672,
+       null
+      ],
+      [
+       228672,
+       236864,
+       null
+      ]
+     ],
+     "ids_uploads": 0,
+     "kind": "steady",
+     "prepared": 0,
+     "slot": 7
+    },
+    {
+     "builds": 0,
+     "chunks": [
+      [
+       6336,
+       14528,
+       null
+      ],
+      [
+       14528,
+       19276,
+       null
+      ]
+     ],
+     "ids_uploads": 0,
+     "kind": "partial",
+     "prepared": 0,
+     "slot": 8
+    }
+   ]
+  },
+  "packed_deep_ack_mismatches_tagentic_cc": {
+   "t": "2026-12-03T10:41:49",
+   "value": 0
+  },
+  "packed_deep_bystander_mismatches_tagentic_cc": {
+   "t": "2026-12-03T10:41:49",
+   "value": 0
+  },
+  "packed_deep_compile_s_tagentic_cc": {
+   "t": "2026-12-03T10:41:49",
+   "value": 12.6
+  },
+  "packed_deep_fallback_mismatches_tagentic_cc": {
+   "t": "2026-12-03T10:41:49",
+   "value": 0
+  },
+  "packed_deep_grouped_ring_layers_tagentic_cc": {
+   "t": "2026-12-03T10:41:49",
+   "value": 3
+  },
+  "packed_deep_hide_regions_tagentic_cc": {
+   "t": "2026-12-03T10:41:49",
+   "value": 221
+  },
+  "packed_deep_long_pool_layers_tagentic_cc": {
+   "t": "2026-12-03T10:41:49",
+   "value": 0
+  },
+  "packed_deep_one_ring_layers_tagentic_cc": {
+   "t": "2026-12-03T10:41:49",
+   "value": 3
+  },
+  "packed_deep_output_max_abs_diff_tagentic_cc": {
+   "t": "2026-12-03T10:41:49",
+   "value": 0.0
+  },
+  "packed_deep_output_mismatches_tagentic_cc": {
+   "t": "2026-12-03T10:41:49",
+   "value": 0
+  },
+  "packed_deep_program_builds_after_warmup_tagentic_cc": {
+   "t": "2026-12-03T10:41:49",
+   "value": 0
+  },
+  "packed_deep_segments_tagentic_cc": {
+   "t": "2026-12-03T10:41:49",
+   "value": 484
+  },
+  "packed_deep_served_mismatches_tagentic_cc": {
+   "t": "2026-12-03T10:41:49",
+   "value": 0
+  },
+  "packed_deep_serving_calls_tagentic_cc": {
+   "t": "2026-12-03T10:41:49",
+   "value": 183
+  },
+  "packed_deep_sweep_s_tagentic_cc": {
+   "t": "2026-12-03T10:41:49",
+   "value": 1033.1
+  },
+  "packed_fallback_chunks_lanes2x3k": {
+   "t": "2026-12-03T10:13:33",
+   "value": 0
+  },
+  "packed_fallback_chunks_lanes2x3k_tagentic_cc": {
+   "t": "2026-12-03T10:13:33",
+   "value": 0
+  },
+  "packed_fallback_chunks_lanes4x1600s": {
+   "t": "2026-12-03T10:13:29",
+   "value": 0
+  },
+  "packed_fallback_chunks_lanes4x1600s_tagentic_cc": {
+   "t": "2026-12-03T10:13:29",
+   "value": 0
+  },
+  "packed_fallback_chunks_lanes4x2k": {
+   "t": "2026-12-03T10:13:28",
+   "value": 0
+  },
+  "packed_fallback_chunks_lanes4x2k_tagentic_cc": {
+   "t": "2026-12-03T10:13:28",
+   "value": 0
+  },
+  "packed_fallback_chunks_lanes6mix": {
+   "t": "2026-12-03T10:13:30",
+   "value": 0
+  },
+  "packed_fallback_chunks_lanes6mix_tagentic_cc": {
+   "t": "2026-12-03T10:13:30",
+   "value": 0
+  },
+  "packed_fallback_chunks_lanes8mix": {
+   "t": "2026-12-03T10:13:35",
+   "value": 0
+  },
+  "packed_fallback_chunks_lanes8mix_tagentic_cc": {
+   "t": "2026-12-03T10:13:35",
+   "value": 0
+  },
+  "packed_fallback_chunks_lanes8x1k": {
+   "t": "2026-12-03T10:13:34",
+   "value": 0
+  },
+  "packed_fallback_chunks_lanes8x1k_tagentic_cc": {
+   "t": "2026-12-03T10:13:34",
+   "value": 0
+  },
+  "packed_fallback_chunks_one1600": {
+   "t": "2026-12-03T10:13:32",
+   "value": 0
+  },
+  "packed_fallback_chunks_one1600_tagentic_cc": {
+   "t": "2026-12-03T10:13:32",
+   "value": 0
+  },
+  "packed_fallback_chunks_one4k": {
+   "t": "2026-12-03T10:13:31",
+   "value": 0
+  },
+  "packed_fallback_chunks_one4k_tagentic_cc": {
+   "t": "2026-12-03T10:13:31",
+   "value": 0
+  },
+  "packed_fast_ack_mismatches_tagentic_cc": {
+   "t": "2026-12-03T10:24:34",
+   "value": 0
+  },
+  "packed_fast_bystander_mismatches_tagentic_cc": {
+   "t": "2026-12-03T10:24:34",
+   "value": 0
+  },
+  "packed_fast_compile_s_tagentic_cc": {
+   "t": "2026-12-03T10:24:34",
+   "value": 53.0
+  },
+  "packed_fast_fallback_mismatches_tagentic_cc": {
+   "t": "2026-12-03T10:24:34",
+   "value": 0
+  },
+  "packed_fast_grouped_ring_layers_tagentic_cc": {
+   "t": "2026-12-03T10:24:34",
+   "value": 3
+  },
+  "packed_fast_hide_regions_tagentic_cc": {
+   "t": "2026-12-03T10:24:34",
+   "value": 30
+  },
+  "packed_fast_long_pool_layers_tagentic_cc": {
+   "t": "2026-12-03T10:24:34",
+   "value": 0
+  },
+  "packed_fast_one_ring_layers_tagentic_cc": {
+   "t": "2026-12-03T10:24:34",
+   "value": 3
+  },
+  "packed_fast_output_max_abs_diff_tagentic_cc": {
+   "t": "2026-12-03T10:24:33",
+   "value": 0.0
+  },
+  "packed_fast_output_mismatches_tagentic_cc": {
+   "t": "2026-12-03T10:24:33",
+   "value": 0
+  },
+  "packed_fast_program_builds_after_warmup_tagentic_cc": {
+   "t": "2026-12-03T10:24:34",
+   "value": 0
+  },
+  "packed_fast_segments_tagentic_cc": {
+   "t": "2026-12-03T10:24:34",
+   "value": 26
+  },
+  "packed_fast_served_mismatches_tagentic_cc": {
+   "t": "2026-12-03T10:24:33",
+   "value": 0
+  },
+  "packed_fast_serving_calls_tagentic_cc": {
+   "t": "2026-12-03T10:24:34",
+   "value": 31
+  },
+  "packed_fast_tier_s_tagentic_cc": {
+   "t": "2026-12-03T10:24:34",
+   "value": 196.0
+  },
+  "packed_ids_uploads_lanes2x3k_tagentic_cc": {
+   "t": "2026-12-03T10:13:33",
+   "value": 0.0
+  },
+  "packed_ids_uploads_lanes4x1600s_tagentic_cc": {
+   "t": "2026-12-03T10:13:29",
+   "value": 0.0
+  },
+  "packed_ids_uploads_lanes4x2k_tagentic_cc": {
+   "t": "2026-12-03T10:13:28",
+   "value": 0.0
+  },
+  "packed_ids_uploads_lanes6mix_tagentic_cc": {
+   "t": "2026-12-03T10:13:30",
+   "value": 0.0
+  },
+  "packed_ids_uploads_lanes8mix_tagentic_cc": {
+   "t": "2026-12-03T10:13:35",
+   "value": 0.0
+  },
+  "packed_ids_uploads_lanes8x1k_tagentic_cc": {
+   "t": "2026-12-03T10:13:34",
+   "value": 0.0
+  },
+  "packed_ids_uploads_one1600_tagentic_cc": {
+   "t": "2026-12-03T10:13:32",
+   "value": 0.0
+  },
+  "packed_ids_uploads_one4k_tagentic_cc": {
+   "t": "2026-12-03T10:13:31",
+   "value": 0.0
+  },
+  "pos_text_tagentic_cc": {
+   "n": 1076193,
+   "repeats": 1,
+   "sha256": "bffdee742ae2d1dffe91f6fde8388d87fc2d47c0cbbbff48a9e4d82d90340eaa",
+   "source": "38 sessions of claudecode_sample.parquet (nvidia/Open-SWE-Traces, CC-BY-4.0), slice 0, chat template",
+   "t": "2026-12-03T10:13:41",
+   "value": "agentic_cc"
+  },
+  "program_builds_after_warmup_lanes2x3k": {
+   "t": "2026-12-03T10:13:33",
+   "value": 0
+  },
+  "program_builds_after_warmup_lanes2x3k_tagentic_cc": {
+   "t": "2026-12-03T10:13:33",
+   "value": 0
+  },
+  "program_builds_after_warmup_lanes4x1600s": {
+   "t": "2026-12-03T10:13:29",
+   "value": 0
+  },
+  "program_builds_after_warmup_lanes4x1600s_tagentic_cc": {
+   "t": "2026-12-03T10:13:29",
+   "value": 0
+  },
+  "program_builds_after_warmup_lanes4x2k": {
+   "t": "2026-12-03T10:13:28",
+   "value": 0
+  },
+  "program_builds_after_warmup_lanes4x2k_tagentic_cc": {
+   "t": "2026-12-03T10:13:28",
+   "value": 0
+  },
+  "program_builds_after_warmup_lanes6mix": {
+   "t": "2026-12-03T10:13:30",
+   "value": 0
+  },
+  "program_builds_after_warmup_lanes6mix_tagentic_cc": {
+   "t": "2026-12-03T10:13:30",
+   "value": 0
+  },
+  "program_builds_after_warmup_lanes8mix": {
+   "t": "2026-12-03T10:13:35",
+   "value": 0
+  },
+  "program_builds_after_warmup_lanes8mix_tagentic_cc": {
+   "t": "2026-12-03T10:13:35",
+   "value": 0
+  },
+  "program_builds_after_warmup_lanes8x1k": {
+   "t": "2026-12-03T10:13:34",
+   "value": 0
+  },
+  "program_builds_after_warmup_lanes8x1k_tagentic_cc": {
+   "t": "2026-12-03T10:13:34",
+   "value": 0
+  },
+  "program_builds_after_warmup_one1600": {
+   "t": "2026-12-03T10:13:32",
+   "value": 0
+  },
+  "program_builds_after_warmup_one1600_tagentic_cc": {
+   "t": "2026-12-03T10:13:32",
+   "value": 0
+  },
+  "program_builds_after_warmup_one4k": {
+   "t": "2026-12-03T10:13:31",
+   "value": 0
+  },
+  "program_builds_after_warmup_one4k_tagentic_cc": {
+   "t": "2026-12-03T10:13:31",
+   "value": 0
+  },
+  "program_builds_after_warmup_serving": {
+   "t": "2026-12-03T10:13:26",
+   "value": 0
+  },
+  "program_builds_after_warmup_serving_tagentic_cc": {
+   "t": "2026-12-03T10:13:26",
+   "value": 0
+  },
+  "program_builds_after_warmup_single8192": {
+   "t": "2026-12-03T10:13:26",
+   "value": 0
+  },
+  "program_builds_after_warmup_single8192_tagentic_cc": {
+   "t": "2026-12-03T10:13:26",
+   "value": 0
+  },
+  "resident_first_chunk_s": {
+   "t": "2026-12-03T10:21:17",
+   "value": 1.89
+  },
+  "resident_first_chunk_s_tagentic_cc": {
+   "t": "2026-12-03T10:41:51",
+   "value": 2.88
+  },
+  "resident_model_loaded": {
+   "t": "2026-12-03T10:21:17",
+   "value": 0
+  },
+  "resident_model_loaded_tagentic_cc": {
+   "t": "2026-12-03T10:41:51",
+   "value": 0
+  },
+  "resident_model_s": {
+   "t": "2026-12-03T10:21:17",
+   "value": 0.9
+  },
+  "resident_model_s_tagentic_cc": {
+   "t": "2026-12-03T10:41:51",
+   "value": 1.42
+  },
+  "resident_request_first_chunk_s": {
+   "t": "2026-12-03T10:21:17",
+   "value": 297.39
+  },
+  "resident_request_first_chunk_s_tagentic_cc": {
+   "t": "2026-12-03T10:41:51",
+   "value": 597.93
+  }
+ },
+ "task": "CC.1P"
+}
