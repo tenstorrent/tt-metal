@@ -14,8 +14,8 @@ Here:
                  (D5: one shared copy; consumer = share track) and (TODO) the RoPE tables. ``standalone`` builds the dense shards from checkpoint
                  tensors with rel7's own transform (``dense_host``) for tests that have no rel7 model.
   zone_plan      P's chunk grid of a request with DECODER_SKIP=exact's flags: last=False outside the zone (layers 0-19 + layer 20's KV head),
-                 None inside it (every layer: 20-39 run, their windows truncated at the zone's first chunk). R = PONE_TAIL_R (default 3072,
-                 TODO(D4)); exact when the zone's first chunk starts at or before n - 2668 (P's exact_rows: 20 decoder layers x 127 + 128).
+                 None inside it (every layer: 20-39 run, their windows truncated at the zone's first chunk). R = PONE_TAIL_R (default 3072:
+                 D4, user 12-03); exact when the zone's first chunk starts at or before n - 2668 (P's exact_rows: 20 decoder layers x 127 + 128).
   PTail          P's tail sink (P tt/tail_api.py): ``bind`` a request; P's model calls ``layer_in`` (taps) and ``proj_rows`` (prev_cs) on the
                  chunks; ``finish(last_out)`` after the last chunk writes the taps into rel7's stash (m.sink.taps, tap_n), runs rel7's head on
                  P's row n - 1 (-> (token, logits row | None), rel7's prefill result format) and updates prev_cs on the user's row.
@@ -42,7 +42,7 @@ DEFAULT_R = 3072
 
 # ------------------------------------------------------------------------------------------------------------------------------------ zone
 def zone_rows() -> int:
-    """R: the prompt's last R tokens run layers 21-39 (PONE_TAIL_R, default 3072; TODO(D4): the zone the user picks)."""
+    """R: the prompt's last R tokens run layers 21-39 (PONE_TAIL_R, default 3072: D4, user 12-03; layer 20 KV-only outside the zone)."""
     return int(os.environ.get("PONE_TAIL_R", str(DEFAULT_R)))
 
 
@@ -143,7 +143,7 @@ def halo_exact(n: int, starts: dict, at: int, l20_window: bool = False) -> bool:
 def stair_search(
     n: int,
     tip: int | None = None,
-    shapes=(1024, 2048, 3072, 4096, 5120),
+    shapes=(1024, 2048, 3072, 5120),  # (P's legal, trace-compatible chunk shapes: coordinator 12-03)
     l20_window: bool = False,
     need_tip: bool = True,
 ):
