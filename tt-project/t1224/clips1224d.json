@@ -1,0 +1,8 @@
+[
+ {"name": "authors-cpu-hf8-39f", "what": "the authors' code on CPU, fp32, HyperFlow 8, start frame, 39 frames, seed 44, 1344x768 (task 1194)",
+  "picture": "/home/smarton/fasth3/data/t1185/inputs/ex4-first.png", "fit": "none", "w": 1344, "h": 768,
+  "png": "/home/smarton/fasth3/private/hyperflow-8fwd/cpu-1344/frames/cpu-hyperflow-8fwd"},
+ {"name": "twin-hf8-39f", "what": "its device twin: ltx-rt b6a77fd244e6, HyperFlow 8, the same start noise (blx04 job 349, task 1194)",
+  "picture": "/home/smarton/fasth3/data/t1194/out/hf/hf-ex4s-n39-f8-a-s44.start.png", "fit": "none", "w": 1344, "h": 768,
+  "yuv": "/home/smarton/fasth3/data/t1194/out/hf/hf-ex4s-n39-f8-a-s44.yuv"}
+]

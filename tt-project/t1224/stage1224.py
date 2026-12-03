@@ -5,6 +5,7 @@ python -I -B from another directory, through fasth3-cpu).
                           input of their vae.decode): latent 0 against the encoded picture, and the decode of latents
                           0-6 of two tiles as they are (m) and with latent 0 swapped for the CPU-encoded picture (y):
                           the split task 1136's stage_e.py makes for a device clip, made for the authors' clip.
+  stage1224.py hf OUT     the same for the authors' HyperFlow run at 1344x768, once task 1194's CPU clip exists.
   stage1224.py still OUT  the start picture as a 22-frame still through the authors' vae.encode (posterior mean) and
                           vae.decode with their own tiling, whole frame: OUT/still/%04d.png (rounded as their export
                           rounds), the mean grey level before and after, the two tile regions.
@@ -23,8 +24,9 @@ MODE, OUT = sys.argv[1], sys.argv[2]
 VAE = "/home/smarton/models/minimax-h3/vae"
 PIC = "/home/smarton/fasth3/data/t1185/inputs/ex4-first.png"  # the picture of the authors' run and of the twins
 REF = "/home/smarton/fasth3/private/hyperflow-8fwd/cpu-1344"
-LAT = REF + "/latents/cpu-lightx2v-4fwd/final-latents.pt"  # (1, 24, 12, 48, 84), not normalized
-PNG0 = REF + "/frames/cpu-lightx2v-4fwd/0000.png"
+RUNS = {"lx": ("LightX2V 4-forward", "cpu-lightx2v-4fwd"), "hf": ("HyperFlow 8-forward", "cpu-hyperflow-8fwd")}
+LAT = REF + "/latents/%s/final-latents.pt"  # (1, 24, 12, 48, 84), not normalized
+PNG0 = REF + "/frames/%s/0000.png"
 ENC = "/home/smarton/fasth3/data/t1224/stage-e/hf-ex4s-n39-f8-a-s44.cpu_enc.npz"  # CPU encode of PIC, one frame
 # the two tiles of task 1136's stage_e.py: (name, latent row, latent column, pixel rows, pixel columns)
 TILES = (("dark bottom-left", 32, 0, (592, 768), (0, 176)), ("bright top-right", 0, 68, (0, 160), (1152, 1344)))
@@ -72,13 +74,14 @@ def pixels(sample):
     return ((sample.float() * STD + MEAN) * 255.0)[0].permute(1, 2, 3, 0).numpy()
 
 
-def lx():
+def run():
+    label, sub = RUNS[MODE]
     pic = luma(np.asarray(Image.open(PIC).convert("RGB")))
-    png = luma(np.asarray(Image.open(PNG0).convert("RGB")))
-    lat = torch.load(LAT, map_location="cpu", weights_only=True).float()
+    png = luma(np.asarray(Image.open(PNG0 % sub).convert("RGB")))
+    lat = torch.load(LAT % sub, map_location="cpu", weights_only=True).float()
     enc = torch.from_numpy(np.load(ENC)["mean"]).float()
     lm, ls = stats()
-    say("== the authors' LightX2V 4-forward run on the CPU, 1344x768: final latents", list(lat.shape))
+    say("== the authors' %s run on the CPU, 1344x768: final latents" % label, list(lat.shape))
     a = ((enc[0, :, 0] - lm[:, 0]) / ls[:, 0]).double()
     for t in (0, 1, 2, 6):
         b = ((lat[0, :, t] - lm[:, 0]) / ls[:, 0]).double()
@@ -92,7 +95,7 @@ def lx():
         ys, xs = slice(ra - r0 * 16, rb - r0 * 16), slice(ca - q0 * 16, cb - q0 * 16)
         got = {}
         for arm, what in (("m", "the authors' own latents"), ("y", "latent 0 = the CPU-encoded picture")):
-            path = "%s/lx.r%dc%d.%s.npz" % (OUT, r0, q0, arm)
+            path = "%s/%s.r%dc%d.%s.npz" % (OUT, MODE, r0, q0, arm)
             if not os.path.exists(path):
                 z = lat[:, :, :7, r0:r0 + 16, q0:q0 + 16].clone()
                 if arm == "y":
@@ -106,7 +109,7 @@ def lx():
             "region; picture %.1f): the authors' frame %+.2f | this tile's decode of the authors' latents %+.2f | "
             "latent 0 = the CPU-encoded picture %+.2f" % (
                 name, ra, rb, ca, cb, p.mean(), (f - p).mean(), (got["m"] - p).mean(), (got["y"] - p).mean()))
-    say("done lx")
+    say("done " + MODE)
 
 
 def still():
@@ -146,4 +149,4 @@ def still():
     say("done still")
 
 
-{"lx": lx, "still": still}[MODE]()
+{"lx": run, "hf": run, "still": still}[MODE]()
