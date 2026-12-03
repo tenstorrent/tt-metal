@@ -64,11 +64,9 @@ inline void _llk_math_eltwise_binary_init_custom_(const std::uint32_t num_faces)
             (eltwise_binary_type == EltwiseBinaryType::ELWMUL),
         "eltwise_binary_type must be ELWADD, ELWSUB, or ELWMUL");
 
-    // Both fields of the word
-    hal::cfg::write<hal::cfg::Access::TensixCfgUnit>(
-        hal::cfg::set<hal::cfg::ClrDvalid::SrcA_Disable, hal::cfg::Sec::S0, 0>(), hal::cfg::set<hal::cfg::ClrDvalid::SrcB_Disable, hal::cfg::Sec::S0, 0>());
+    hal_lib::enable_src_dvalid_clear();
 
-    hal_lib::reset_counters_abd_f(); // math::reset_counters(p_setrwc::SET_ABD_F)
+    hal_lib::reset_counters_abd_f();
 
     // A preceding datacopy leaves the Src zero flag at keep; the FPU op needs the operand-driven value.
     ckernel::math::_configure_default_zero_flag_state_();
@@ -147,7 +145,6 @@ inline void _llk_math_bcast_cols_reuse_custom_(
     // Two faces make up one face-row; a full tile has two of them, a tiny tile one.
     const std::uint32_t num_face_rows = tensor_shape.num_faces_r_dim;
 
-    namespace cfg                   = hal::cfg;
     namespace eltwise_binary_custom = hal_lib::eltwise_binary_custom;
     namespace addr_mod              = hal_lib::addr_mod;
 
@@ -241,7 +238,6 @@ inline void _llk_math_sub_bcast_cols_reuse_custom_(
 /** @brief Initialises math state for cancellation-resistant column-broadcast subtraction. */
 inline void _llk_math_sub_bcast_cols_compensated_init_()
 {
-    namespace cfg      = hal::cfg;
     namespace addr_mod = hal_lib::addr_mod;
     constexpr addr_mod::Math step_rows {.srca = {.incr = 8}, .srcb = {.incr = 8}, .dest = {.incr = 8}};
     constexpr addr_mod::Math step_rows_srcb_back {.srca = {.incr = 8}, .srcb = {.incr = 0x3F & -8}, .dest = {.incr = 8}};
@@ -251,10 +247,8 @@ inline void _llk_math_sub_bcast_cols_compensated_init_()
     addr_mod::set<hal::AddressModifier::AddrMod5, step_rows_srcb_back>();
     addr_mod::set<hal::AddressModifier::AddrMod2, step_rows_srcb_next_face_row>();
     addr_mod::set<hal::AddressModifier::AddrMod4, hold>();
-    // Both fields of the word
-    hal::cfg::write<hal::cfg::Access::TensixCfgUnit>(
-        hal::cfg::set<hal::cfg::ClrDvalid::SrcA_Disable, hal::cfg::Sec::S0, 0>(), hal::cfg::set<hal::cfg::ClrDvalid::SrcB_Disable, hal::cfg::Sec::S0, 0>());
-    hal_lib::reset_counters_abd_f(); // math::reset_counters(p_setrwc::SET_ABD_F)
+    hal_lib::enable_src_dvalid_clear();
+    hal_lib::reset_counters_abd_f();
 }
 
 /**
