@@ -4,8 +4,10 @@
 """Stage-0 image-embedding splice on the device: the image rows plan_media_splice (media/plan.py) lays out per
 SP row, and the lookup and where that put them over the token embeddings at a chunk's image positions."""
 
+import itertools
 import math
 
+import numpy as np
 import torch
 
 import ttnn
@@ -23,7 +25,8 @@ class MediaSpliceBuffers:
 
     lookup and is_img are allocated once and refilled in place. Each height's staging table is allocated on first
     use and kept; refill writes each run of image rows straight from the fetched value into it, one region write
-    per run and chip of its SP row. The writes are queued in order with the device work, and their data is copied before refill returns.
+    per run and chip of its SP row. The writes are queued in order with the device work, and their data is copied
+    before refill returns.
 
     fixed_height: one staging table, allocated here, tall enough for any forward of s_total positions, so a trace
     can capture splice_media: refill then only writes into buffers that never move, and release_tables keeps it.
@@ -83,16 +86,20 @@ class MediaSpliceBuffers:
         return ttnn.from_torch(t, dtype=dtype, layout=layout, mesh_mapper=self._mapper(dims))
 
     def staging_for(self, height: int) -> ttnn.Tensor:
-        """The staging table of this height, allocated zeroed on first use. Runs start at slot 1, so row 0 stays
-        zero, and lookup never points above the slots a forward fills."""
+        """The staging table of this height, allocated on first use with only row 0 written (zeros): runs start at
+        slot 1, and lookup never points above the slots a forward fills."""
         staging = self._staging.get(height)
         if staging is None:
-            staging = self._staging[height] = self._to_device(
-                torch.zeros(self.sp, height, self.hidden, dtype=torch.bfloat16),
+            staging = self._staging[height] = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, height, self.hidden]),
                 ttnn.bfloat16,
                 ttnn.ROW_MAJOR_LAYOUT,
-                self._sp_only,
+                self._mesh_device,
+                ttnn.DRAM_MEMORY_CONFIG,
             )
+            zeros = np.zeros((1, self.hidden), np.uint16)
+            coords = itertools.product(*map(range, tuple(self._mesh_device.shape)))
+            ttnn.copy_host_to_device_tensor_regions(staging, [(ttnn.MeshCoordinate(*c), 0, zeros) for c in coords])
         return staging
 
     def release_tables(self) -> None:
@@ -109,8 +116,10 @@ class MediaSpliceBuffers:
         self.staging = self.staging_for(self._fixed_height or plan.height)
         writes = []
         for sp_row, slot, rows in plan.runs:
-            if rows.itemsize != 2 or rows.shape[1] != self.hidden:
-                raise ValueError(f"image rows must be 2-byte and {self.hidden} wide, got {rows.dtype} {rows.shape}")
+            if rows.dtype not in (np.uint16, np.int16) or rows.ndim != 2 or rows.shape[1] != self.hidden:
+                raise ValueError(
+                    f"image rows must be [n, {self.hidden}] bf16 bits (uint16 or int16), got {rows.dtype} {rows.shape}"
+                )
             for t in range(self.tp):
                 coord = [0, 0]
                 coord[self._sp_axis], coord[self.tp_axis] = sp_row, t
