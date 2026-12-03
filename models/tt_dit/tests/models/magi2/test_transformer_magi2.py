@@ -523,7 +523,7 @@ def test_expert_kernel_time(mesh_device):
         default = dict(expert_kernel.CFG)
         sweep = os.environ.get("MAGI2_EXPK_SWEEP", "")
         sweep_file = os.path.join(os.path.dirname(__file__), "expk_sweep.txt")  # overrides the variable if present
-        if os.path.exists(sweep_file):
+        if os.path.exists(sweep_file) and not sweep:  # a40: the variable wins when set
             with open(sweep_file) as f:
                 sweep = f.read().strip()
         # the default kernel's routed rows (device 0) and which rows are valid: a configuration's rows vs these
