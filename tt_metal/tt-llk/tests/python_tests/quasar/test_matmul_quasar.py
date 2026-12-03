@@ -270,19 +270,9 @@ def heavyweight_golden_applies(
 ):
     """Whether the heavyweight golden models this parametrization.
 
-    It is being adopted one slice at a time; everything it does not cover stays
-    on the existing golden, which keeps serving the whole sweep. The slice is
-    narrow on purpose -- a single 32x32 tile each way, no transpose, no MX, no
-    2x register format -- because those are the cases the heavyweight model has
-    been validated against silicon on.
-
-    The multi-tile exclusion is not cosmetic: a multi-tile matmul is a block
-    matmul over the inner dimension, which the heavyweight golden has no notion
-    of. It raises rather than returning something -- from
-    ``heavyweight ... MatmulGolden._as_tile`` at ``run`` time, when a register
-    turns out to hold more than one tile, not from ``build_chain``. (The
-    ``MatmulGolden`` imported in this file is the legacy one from
-    ``helpers.golden_generators``, which does serve the whole sweep.)
+    A single 32x32 tile each way, no transpose, no MX, no 2x register format:
+    the cases it has been validated against silicon on. Anything else stays on
+    the existing golden, which serves the whole sweep.
     """
     return (
         rt_dim == ct_dim == kt_dim == 1
@@ -477,9 +467,7 @@ def test_matmul(
         )
 
         if use_heavyweight:
-            # Takes and returns L1-layout stimuli, so it needs no tilize
-            # afterwards. Built directly, so it misses the run-mode swaps on
-            # get_golden_generator -- see should_compute_direct_golden.
+            # L1-layout in and out, so no tilize afterwards.
             if should_compute_direct_golden("the heavyweight matmul golden"):
                 generate_golden = get_golden(Op.Matmul, QUASAR, math_fidelity)
                 golden_tensor = generate_golden.run(
@@ -504,9 +492,7 @@ def test_matmul(
                 dest_acc=dest_acc,
             )
 
-        # The existing golden returns a logical matrix, so it needs laying out
-        # in tile order before it can be compared; the heavyweight one is
-        # already there.
+        # The existing golden returns a logical matrix, so lay it out in tile order.
         if not use_heavyweight and (
             output_tile_dimensions[0] < 16 and output_tile_dimensions[1] == 16
         ):

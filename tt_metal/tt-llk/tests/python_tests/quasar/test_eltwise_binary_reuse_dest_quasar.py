@@ -206,9 +206,7 @@ def test_eltwise_binary_reuse_dest_quasar(
     src_A_t = src_A_tilized.flatten()
     src_B_t = src_B_tilized.flatten()
 
-    # No MX pre-quantization: the stimuli and the golden go through the same
-    # packer, so they land on the same lattice by construction. Pre-quantizing
-    # with a different rounding rule and then packing would round twice.
+    # No MX pre-quantization: one packer for both, so pre-quantizing rounds twice.
 
     golden_dest = []
     # See should_compute_direct_golden: this golden is built directly, so the
@@ -299,10 +297,6 @@ def test_eltwise_binary_reuse_dest_quasar(
     # Verify results match golden
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
 
-    # assert, not pytest.fail: pytest.fail raises Failed rather than
-    # AssertionError, which gives llk_pytest_plugin.py only its generic "Error
-    # type: Failed" report and skips the --record-test-order pass-through. The
-    # message is still built only on failure, because `and` short-circuits.
     assert passed_test(
         golden_tensor, res_tensor, formats.output_format
     ), describe_mismatch(
@@ -316,9 +310,7 @@ def test_eltwise_binary_reuse_dest_quasar(
             f"tiles_in_block={output_tiles_in_block}"
         ),
         datums_per_tile=num_faces * face_r_dim * FACE_C_DIM,
-        # Every output in this sweep is Float16 or Float16_b, which have no
-        # lattice model, so the report falls back to absolute error and says
-        # so. Passed anyway for the MX-output variants that do need it.
+        # No lattice model for this sweep's outputs, but passed for MX variants.
         output_format=formats.output_format,
         chain=generate_golden.last_chain,
         dest=torch.cat(golden_dest) if golden_dest else None,

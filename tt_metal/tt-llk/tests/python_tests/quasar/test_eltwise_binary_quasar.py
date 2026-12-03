@@ -285,10 +285,7 @@ def test_eltwise_binary(
         tile_shape.total_tile_size() * num_tiles_per_accumulation
     )
 
-    # Only compute the golden where it will actually be read: a perf run
-    # returns after run(), and --compile-producer skips inside it. See
-    # should_compute_direct_golden for why this is decided here rather than by
-    # the get_golden_generator swap the registry-based tests get.
+    # Only where it will be read. See should_compute_direct_golden.
     # What the StimuliConfig below writes to L1: the tensors, unless the golden
     # has already packed them.
     stimuli_A, stimuli_B = src_A, src_B
@@ -311,8 +308,7 @@ def test_eltwise_binary(
             num_faces=num_faces,
             face_r_dim=tile_shape.face_r_dim,
             num_tiles_per_output=num_tiles_per_accumulation,
-            # No dense_layout: the operands are L1 images, which state their
-            # own layout, so there is no stimuli writer left to guess at.
+            # No dense_layout: L1 images state their own layout.
         )
 
     if is_perf and perf_report is None:

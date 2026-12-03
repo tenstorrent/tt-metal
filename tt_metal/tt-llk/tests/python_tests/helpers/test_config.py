@@ -120,16 +120,8 @@ class StimuliMode(Enum):
 def should_compute_direct_golden(subject: str = "this golden") -> bool:
     """Whether to compute a golden the test constructs itself, not via the registry.
 
-    ``get_golden_generator`` is the hook :meth:`TestConfig.setup_mode` swaps per
-    run mode, and a test that builds its golden directly misses it. The
-    heavyweight goldens must be built directly: ``register_golden`` instantiates
-    with ``cls()``, and they take their operation and fidelity at construction.
-
-    ``False`` under ``--compile-producer``, where the compile skip lands before
-    any golden is read. ``pytest.skip`` for the two cached-stimuli modes, which
-    cannot work without the proxy. Wrapping a directly-built golden would lift
-    that skip, but it would put a ``helpers.golden_generators`` import back into
-    the heavyweight path, and no in-tree flow runs those modes today.
+    ``False`` under ``--compile-producer``, and ``pytest.skip`` for the cached-stimuli
+    modes, which need the ``get_golden_generator`` swap a direct build misses.
     """
     if TestConfig.STIMULI_MODE != StimuliMode.INLINE:
         pytest.skip(

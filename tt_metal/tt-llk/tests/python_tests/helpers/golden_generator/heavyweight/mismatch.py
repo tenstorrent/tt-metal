@@ -1,16 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 
-"""The two things a golden failure needs that a value dump cannot give.
+"""A step-ranked mismatch table, the golden's pre-pack Dest, and the chain.
 
-``passed_test`` prints the failing tiles, which answers *where*. It cannot say
-*how badly*, because an MX tolerance is lattice steps relative to each
-element's own magnitude, so an absolute-error ranking is topped by large datums
-that pass. Nor can it say *where to look next*, which needs the device's own
-Dest.
-
-So this adds a step-ranked table, the golden's pre-pack Dest, and the chain that
-produced it. Use it alongside ``passed_test``, not instead of it.
+Use it alongside ``passed_test``, which answers *where* but cannot rank an MX
+failure, where the tolerance is lattice steps relative to each datum's own
+magnitude.
 """
 
 from typing import Optional, Sequence, Tuple
@@ -34,10 +29,9 @@ def lattice_step(
 ) -> Optional[Tuple[torch.Tensor, int]]:
     """``(step, max_steps)`` for an MX-float output, or ``None`` if unmodelled.
 
-    Delegates to :func:`helpers.utils.mxfp_local_step`, the same calculation
-    the comparator uses, so a datum this report calls a failure is one the
-    comparator rejects. Computing it here independently got the smallest E4M3
-    subnormal eight steps from zero, where the comparator has them adjacent.
+    Delegates to :func:`helpers.utils.mxfp_local_step`, the calculation the
+    comparator uses, so a datum this report calls a failure is one the
+    comparator rejects.
     """
     params = _MXFP_COMPARE_PARAMS.get(output_format)
     if params is None:
@@ -79,10 +73,7 @@ def describe_mismatch(
     if g.numel() != a.numel():
         return f"GOLDEN MISMATCH {context}\n  length {g.numel()} vs {a.numel()}"
 
-    # Non-finite datums follow passed_test: a NaN pair or two equal infinities
-    # match, anything else involving NaN or Inf is a mismatch. Left to the
-    # subtraction, NaN - x and inf - inf are NaN, which fails `err > 0`, so the
-    # report would count the actual failure as agreeing and rank finite noise.
+    # passed_test's rule. A bare subtraction would score a NaN pair as agreeing.
     matching_nonfinite = (torch.isnan(g) & torch.isnan(a)) | (
         torch.isinf(g) & torch.isinf(a) & (g == a)
     )
@@ -96,9 +87,7 @@ def describe_mismatch(
     )
     lattice = lattice_step(magnitude, output_format)
     if lattice:
-        # A step of 0 means the magnitude was 0, either both values zero, or a
-        # non-finite datum. Dividing would give NaN, and torch sorts NaN first
-        # descending, so keep the error as is: 0 for zeros, inf for a mismatch.
+        # Step 0 means magnitude 0. Dividing would give NaN, which sorts first.
         steps = err.clone()
         nonzero = lattice[0] > 0
         steps[nonzero] = err[nonzero] / lattice[0][nonzero]
@@ -107,10 +96,7 @@ def describe_mismatch(
     differ = err > 0
 
     lines = [f"GOLDEN MISMATCH  {context}".rstrip()]
-    # Differing is not failing. Most of what shows up here is within tolerance
-    # and is only listed because it is non-zero, so say which datums actually
-    # break the test, or the top of the table reads as the cause when it is
-    # noise.
+    # Differing is not failing, so say which datums break the test. Most pass.
     if lattice:
         max_steps = lattice[1]
         over = steps > max_steps
@@ -121,10 +107,6 @@ def describe_mismatch(
             f"   PCC {calculate_pcc(golden, actual):.9f}"
         )
     else:
-        # Same two gates passed_test applies, so "failures" here means the same
-        # thing it does: torch.isclose at the format's tolerance, then PCC.
-        # Without this the line counts every non-zero error, most of which pass,
-        # and the top of the table reads as the cause when it is noise.
         pcc = calculate_pcc(golden, actual)
         tolerance = tolerances.get(output_format) if output_format else None
         if tolerance is not None:
@@ -160,9 +142,7 @@ def describe_mismatch(
         if dest is not None and dest.numel() == g.numel()
         else None
     )
-    # Without a lattice model `steps` is just `err` again, so leave the column
-    # out rather than print a second copy of a number under a name it does not
-    # mean.
+    # Without a lattice model `steps` is just `err`, so leave the column out.
     lines.append(
         "  worst datums, by lattice steps:"
         if lattice
@@ -183,12 +163,7 @@ def describe_mismatch(
             + (f" {d[i].item():>14.7g}" if d is not None else "")
         )
 
-    # A device zero against a nonzero golden is the one case where the Dest
-    # value is decisive: hardware writes no denormal, so a golden Dest at or
-    # above the Dest format's smallest normal rules Dest flushing out. The floor
-    # has to come from that format. Using fp16's 2^-14 for a bf16 Dest calls
-    # everything below it "consistent with FTZ" when the golden Dest held it
-    # perfectly well and the loss was really in the pack.
+    # The floor comes from the Dest format, or a pack loss reads as Dest FTZ.
     floor = None
     if dest_format is not None:
         dtype = format_dict[dest_format]

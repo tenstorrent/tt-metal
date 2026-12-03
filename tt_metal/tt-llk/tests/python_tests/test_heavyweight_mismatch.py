@@ -3,10 +3,8 @@
 
 """Host-side guards for the heavyweight golden's mismatch report.
 
-No kernel, no device. The report has to agree with ``passed_test`` about which datums
-fail, or it ranks noise above the datum that actually broke the test. Non-finite values
-are where that is easiest to get wrong: NaN and ``inf - inf`` survive a subtraction as
-NaN, which compares false against everything.
+The report has to agree with ``passed_test`` about which datums fail, and
+non-finite values are where that is easiest to get wrong.
 """
 
 import math
