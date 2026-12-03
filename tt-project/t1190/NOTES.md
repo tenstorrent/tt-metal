@@ -121,7 +121,7 @@ embedder's share is taken out, op by op. CPU only, from the rows task 1161 saved
 - Authors' attention: `MiniMaxH3AttnProcessor` (line 160) and `MiniMaxH3Attention` (212) in the venv's
   `diffusers/models/transformers/transformer_minimax_h3.py`.
 
-## Read of the port's attention at the job's commit (19:40 PST 12-02; a reading, no run)
+## Read of the port's attention at the job's commit (19:36 PST 12-02; a reading, no run)
 
 - Job 274's switches (`tt-project/t1161/run1161.sh` lines 36-38): `MINIMAX_H3_AGMM_MODE=accurate` (fp32 dest
   accumulation on the pinned matmuls), `MINIMAX_H3_QKV_MM_FIDELITY=hifi4`, `MINIMAX_H3_SDPA_MM_FIDELITY=hifi4`,
