@@ -675,13 +675,13 @@ def _record_ulp_measurement(
         dropped(f"cannot write {_ULP_MEASURE_PATH}: {exc}")
 
 
-# Per-format params for _mxfp_block_aware_compare:
+# Per-format params for mxfp_block_aware_compare:
 # (mantissa_bits, max_steps, max_normal, min_subnormal).
 #   mantissa_bits of the SxEyMz element -> local step = 2^(floor(log2|v|) - mantissa_bits).
 #   max_steps = accepted adjacent-representable steps (same role as MxInt's
 #     max_ulp_steps). max_normal and min_subnormal define the element lattice
 #     used with each block's inferred E8M0 scale.
-_MXFP_COMPARE_PARAMS = {
+MXFP_COMPARE_PARAMS = {
     DataFormat.MxFp4: (1, 2, 6.0, 2.0**-1),  # E2M1
     DataFormat.MxFp8R: (2, 2, 57344.0, 2.0**-16),  # E5M2
     DataFormat.MxFp8P: (3, 2, 448.0, 2.0**-9),  # E4M3
@@ -754,7 +754,7 @@ def mxfp_local_step(
     return torch.where(safe, torch.maximum(local_ulp, block_min_ulp), local_ulp)
 
 
-def _mxfp_block_aware_compare(
+def mxfp_block_aware_compare(
     golden: torch.Tensor,
     result: torch.Tensor,
     mantissa_bits: int,
@@ -817,6 +817,11 @@ def result_tensor(res_from_L1, output_format: DataFormat, golden=None) -> torch.
             golden
         ), f"result has {len(res_from_L1)} datums, golden has {len(golden)}"
     return torch.tensor(res_from_L1, dtype=format_dict[output_format])
+
+
+#: The PCC gate for an output format with no block-float special case. A module
+#: constant so the mismatch report quotes the gate that actually ran.
+DEFAULT_PCC_THRESHOLD = 0.99
 
 
 def passed_test(
@@ -1021,14 +1026,14 @@ def passed_test(
         # Non-uniform float lattice (E2M1 / E5M2 / E4M3): per-element adjacency
         # check instead of a fixed ULP. Replaces the loose torch.isclose +
         # count fallback; per-format lattice parameters live in
-        # _MXFP_COMPARE_PARAMS.
+        # MXFP_COMPARE_PARAMS.
         (
             element_bits,
             max_steps,
             element_max_normal,
             element_min_subnormal,
-        ) = _MXFP_COMPARE_PARAMS[output_data_format]
-        is_valid = _mxfp_block_aware_compare(
+        ) = MXFP_COMPARE_PARAMS[output_data_format]
+        is_valid = mxfp_block_aware_compare(
             golden_tensor,
             res_tensor,
             mantissa_bits=element_bits,
@@ -1242,13 +1247,13 @@ def passed_test(
     else:
         logger.debug("PCC: {:.6f} | format={}", pcc, output_data_format.name)
 
-    target_pcc = 0.99
+    target_pcc = DEFAULT_PCC_THRESHOLD
     # Once we iterate L1-L1 more than once the loss in precision is accumulated because the result from the first run is transferred as input to the next run
     # We don't have a robust accuracy model to determine exact precision loss from each run and accumulate as such per test, so we use a heuristic
     #   - This reduction in precision occurs primarily when copying results from the first L1-to-L1 stage, and is further compounded when truncating
     #     values with less precision (Bfp8_b) and drops below 99% in that case
     if output_data_format == DataFormat.Bfp8_b:
-        target_pcc = pow(0.99, L1_to_L1_iterations)
+        target_pcc = pow(DEFAULT_PCC_THRESHOLD, L1_to_L1_iterations)
     elif output_data_format == DataFormat.Bfp4_b:
         target_pcc = 0.97
     elif output_data_format == DataFormat.Bfp2_b:

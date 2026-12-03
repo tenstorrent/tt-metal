@@ -15,7 +15,8 @@ from helpers.format_config import DataFormat
 from helpers.llk_params import format_dict
 from helpers.tile_constants import MAX_TILE_ELEMENTS
 from helpers.utils import (
-    _MXFP_COMPARE_PARAMS,
+    DEFAULT_PCC_THRESHOLD,
+    MXFP_COMPARE_PARAMS,
     calculate_pcc,
     mxfp_local_step,
     tolerances,
@@ -33,7 +34,7 @@ def lattice_step(
     comparator uses, so a datum this report calls a failure is one the
     comparator rejects.
     """
-    params = _MXFP_COMPARE_PARAMS.get(output_format)
+    params = MXFP_COMPARE_PARAMS.get(output_format)
     if params is None:
         return None
     mantissa_bits, max_steps, element_max_normal, element_min_subnormal = params
@@ -41,11 +42,6 @@ def lattice_step(
         magnitude, mantissa_bits, element_max_normal, element_min_subnormal
     )
     return step, max_steps
-
-
-#: ``passed_test``'s PCC gate for a format with no block-float special case.
-#: Mirrored rather than imported: it is a local in ``passed_test``.
-DEFAULT_PCC_THRESHOLD = 0.99
 
 
 def describe_mismatch(
@@ -81,7 +77,7 @@ def describe_mismatch(
     err = torch.where(matching_nonfinite, torch.zeros_like(err), err)
     err = torch.where(torch.isnan(err), torch.full_like(err, float("inf")), err)
     # The magnitude is zeroed for non-finite datums exactly as
-    # _mxfp_block_aware_compare does, so the per-block steps match its verdict.
+    # mxfp_block_aware_compare does, so the per-block steps match its verdict.
     magnitude = torch.nan_to_num(
         torch.maximum(g.abs(), a.abs()), nan=0.0, posinf=0.0, neginf=0.0
     )
@@ -142,6 +138,10 @@ def describe_mismatch(
         if dest is not None and dest.numel() == g.numel()
         else None
     )
+    if dest is not None and d is None:
+        lines.append(
+            f"  golden dest ignored: {dest.numel()} datums against {g.numel()} compared"
+        )
     # Without a lattice model `steps` is just `err`, so leave the column out.
     lines.append(
         "  worst datums, by lattice steps:"

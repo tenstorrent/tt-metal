@@ -26,8 +26,13 @@ class UnmodelledHardwareWarning(RuntimeWarning):
 
 
 #: Frames inside this package are internal plumbing. A warning raised in one of
-#: them is about something the caller outside the package asked for.
-_PACKAGE_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+#: them is about something the caller outside the package asked for. Public
+#: because a test legitimately needs the same boundary this module reasons about.
+PACKAGE_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+
+#: The whole heavyweight golden, one level further out. Not the blame boundary,
+#: which stops at the blocks, but the scope a rule about this package covers.
+HEAVYWEIGHT_ROOT = os.path.dirname(PACKAGE_ROOT)
 
 
 def caller_stacklevel() -> int:
@@ -49,7 +54,7 @@ def caller_stacklevel() -> int:
     # f_back is the frame that will call warnings.warn, which is level 1.
     frame, level = frame.f_back, 1
     while frame is not None:
-        if not os.path.realpath(frame.f_code.co_filename).startswith(_PACKAGE_ROOT):
+        if not os.path.realpath(frame.f_code.co_filename).startswith(PACKAGE_ROOT):
             return level
         frame, level = frame.f_back, level + 1
     return level

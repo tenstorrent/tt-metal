@@ -25,7 +25,8 @@ from helpers.golden_generator.heavyweight.data_transfer_blocks import (
 )
 from helpers.golden_generator.heavyweight.data_transfer_blocks.units import Fpu
 from helpers.golden_generator.heavyweight.data_transfer_blocks.units.warn import (
-    _PACKAGE_ROOT,
+    HEAVYWEIGHT_ROOT,
+    PACKAGE_ROOT,
 )
 from helpers.golden_generator.heavyweight.operations import (
     BLACKHOLE,
@@ -112,7 +113,7 @@ def test_warning_blames_the_caller(trigger):
     same depth, used a different number, so one of the two had to be wrong.
     """
     for origin in _origins(trigger):
-        assert not origin.startswith(_PACKAGE_ROOT), (
+        assert not origin.startswith(PACKAGE_ROOT), (
             f"warning blames {origin}, which is inside data_transfer_blocks/. "
             f"It should blame whoever asked. A stacklevel has gone stale; see "
             f"units/warn.py"
@@ -120,9 +121,13 @@ def test_warning_blames_the_caller(trigger):
 
 
 def test_no_hard_coded_stacklevel_comes_back():
-    """Every warn site computes who to blame rather than counting frames."""
+    """Every warn site computes who to blame rather than counting frames.
+
+    Over the whole heavyweight tree, not just the blocks: ``operations/`` and
+    ``mismatch.py`` are in the same package and could grow a ``warnings.warn``.
+    """
     offenders = []
-    for root, dirs, names in os.walk(_PACKAGE_ROOT):
+    for root, dirs, names in os.walk(HEAVYWEIGHT_ROOT):
         dirs[:] = [d for d in dirs if d != "__pycache__"]
         for name in names:
             if not name.endswith(".py"):
