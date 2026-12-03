@@ -5,7 +5,32 @@ clip; never rewritten). Working data: `/home/smarton/fasth3/data/t1123/` (ledger
 Tree: ltx-rt `2c54fa19e0ee180289df918657bcdc39161b0286` (copy `data/t1123/tree-2c54fa19e0ee`), build
 `637749d9365e50e6d6606036abca19e6577b39b5`.
 
-# RUN 4306 (written 16:44 PST 12-02): read this first, then the sections below
+# RUN 4319 (written 17:30 PST 12-02): read this first, then the sections below
+
+Woken with nothing new to read: 8 rows in clips/index.jsonl, all 8 read (run 4306); `seq1123w` alive (last log line
+17:13 PST); blx04 job 299 (row v1nlx, ErosMax full file + LightX2V 4) is first in the broker's line at 17:27 PST
+behind another tenant's job 297 (22 of its 25 min used). No clip was opened and no verdict changed in this run.
+
+- **New, so a wake finds the look made:** `lookfollow1123.sh <seq rc> v1nlx v1nhf` runs detached (`ttp detach
+  lookfollow1123`, pid 1868316, rc `state/runs/4319/lookfollow1123.rc`, log beside it). Model-free: when a row's
+  chain ended 0 with its clips exported (`chains/<row>.done` = 0 and `chains/<row>.exported`), it runs
+  `look1123a.py v1n` through fasth3-cpu from a scratch folder (about 8 min) and writes `chains/look-<row>.rc` (the
+  look's exit code, or `skipped: <why>`) and `chains/look-<row>.log`. Do not start the look by hand when that file
+  is there with 0.
+- **The wait:** `waitlook1123.sh <row> <seq rc> <follower rc>`: wakes on `chains/look-<row>.rc`, on the follower's
+  end, or on a silent `chains/seq.log` (30 min) while the sequence has not ended.
+- **At the wake for v1nlx** (`chains/look-v1nlx.rc` = 0): read `chains/look-v1nlx.log` (its `LOOKA v1n <case>` lines
+  name the sheets), open the sheets `crops/adapters/v1n-<case>-{A,B,own,frames}.png`, judge by RULE.txt beside the two
+  ends and beside ErosMax at full steps (task #1143's clips), add ARM v1nlx to TABLE.txt's ADAPTER ROWS (copy the
+  table to `/home/smarton/fasth3/data/t1123/TABLE.before-run<N>.txt` first), re-stamp NOT RENDERED YET, `ttp notify`,
+  obligation progress, a note to sulphur only for verdict `clean`. Then wait again with
+  `waitlook1123.sh v1nhf ...` (same two rc files). `skipped`: read `chains/v1nlx.results` and `chains/seq.log`,
+  quote the job log's last 20 lines and first error line before naming a cause.
+- **At the wake for v1nhf:** the same for ARM v1nhf; then the task is done with a follow-up for the two ErosMax +
+  Mystic 0.25 rows (v1nm025lx, v1nm025hf: 4 more jobs, 17 against the cap of 14).
+- Obligation progress on o408, o379, o426, o425, o423 at 17:3x PST (next by 19:30 PST).
+
+# RUN 4306 (written 16:44 PST 12-02)
 
 Woken by the probe: 8 rows in clips/index.jsonl, 6 read. All 8 are read now. Jobs: 10 of 14 submitted (160, 172, 183,
 194, 228, 242, 257, 268, 287, 299).
