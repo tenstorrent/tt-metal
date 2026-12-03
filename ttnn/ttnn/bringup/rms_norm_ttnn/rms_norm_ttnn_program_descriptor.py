@@ -3790,6 +3790,14 @@ def create_program_descriptor(
     # and a per-core band boundary is not expressible as one program-wide
     # PARTIAL_W anyway.  Every other scheme is unchanged.
     kernel_partial_w = 0 if plan.band else partial_w
+    if kernel_partial_w:
+        # CHANGELOG MN.1: the partial-width reduce (a partial scaler / 0-1 mask tile) used reduce API that main's
+        # kernel_lib does not have; the fork's kernels take tile-aligned widths only (the BAND scheme's zero-staged
+        # pad lanes need no mask and stay supported).
+        raise ValueError(
+            f"rms_norm_ttnn: the width {W} is not a multiple of {TILE_DIM}; the partial-width reduce was removed "
+            "(CHANGELOG MN.1)"
+        )
 
     # Scaler CB page count: one source of truth for the budget term, the CB
     # allocation and (via PARTIAL_W) the compute kernel's final pop.

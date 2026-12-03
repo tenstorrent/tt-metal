@@ -169,3 +169,15 @@ Source: none (new op), deepseek_v41_flash_d_p 4-bit compressed KV (owner 2026-10
   run_prepared) is removed; that route ran through it. The native C++ op is unchanged.
 - Needed by: none (tests that compared against it: deepseek_v41_flash_d_p tests/native/test_native_lowbit.py, tests/woa (NC.1 only)).
 - Files: generic/ (deleted), README.md, ckv_bfp4.py
+
+### MN.1: the packer address modes set in the kernel (deepseek_v41_flash_d_p MN.1, 2026-12-02)
+- What: `ckv_rows_pack::init` programs ADDR_MOD_0 (Z src +1), ADDR_MOD_1 (Y src +1, Y dst +1, Z src clear) and
+  ADDR_MOD_2 (Y src +1, Z src clear) itself (`configure_addrmod`) instead of calling the LLK's
+  `_llk_pack_untilize_configure_addrmod_`, whose slots the branch's cherry-pick of #59149 (PACR address modes) set to
+  these values and main sets differently (main: ADDR_MOD_0 no Z step, ADDR_MOD_1 Y src only). Same values, so the
+  same records. Both copies: this fork's `kernels/ckv_bfp4_compute.cpp` and the native op's
+  `ttnn/cpp/ttnn/operations/ckv_bfp4_rows/device/kernels/ckv_bfp4_compute.cpp`.
+- Why: OWNER 2026-12-02 (DS4.1 standalone: nothing of the branch's LLK edits; the LLK untouched).
+- Behaviour: bit-identical (the MN.1 gate's cross-branch check: 0 diffs).
+- Tests: the deepseek_v41_flash_d_p MN.1 gate on the 8x4.
+- Files: `kernels/ckv_bfp4_compute.cpp`, `ttnn/cpp/ttnn/operations/ckv_bfp4_rows/device/kernels/ckv_bfp4_compute.cpp`

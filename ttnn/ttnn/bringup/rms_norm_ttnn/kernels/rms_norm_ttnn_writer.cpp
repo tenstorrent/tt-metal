@@ -15,7 +15,7 @@
 //                       shard, one band (w_real_elems elements) per stick, at the
 //                       shard's own L1 stride.  Local L1, no DRAM traffic.
 //
-// The ROW_MAJOR path uses dataflow_kernel_lib::write_sticks_after_untilize,
+// The ROW_MAJOR path uses rms_norm_sticks::write_sticks_after_untilize (fork-local, CHANGELOG MN.1),
 // which is exactly the consumer contract of
 // compute_kernel_lib::untilize<WT_CHUNK>(rows): it waits WT_CHUNK tile-sized
 // pages per tile-row, writes only the VALID sticks (so trailing rows of a short
@@ -108,7 +108,7 @@
 // `_kernel_defines()` in the program descriptor for the one source of truth.
 #include "perf_instrumentation.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
-#include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers_dataflow.hpp"
+#include "rms_norm_sticks_local.hpp"
 
 namespace {
 constexpr uint32_t cb_output_tiles = 8;
@@ -457,7 +457,7 @@ void kernel_main() {
                     cb_pop_front(cb_output_sticks, WT_CHUNK);
                 } else {
                     const uint32_t row_bytes = (c + 1 == NUM_W_CHUNKS) ? LAST_CHUNK_ROW_BYTES : CHUNK_ROW_BYTES;
-                    dataflow_kernel_lib::write_sticks_after_untilize<cb_output_sticks>(
+                    rms_norm_sticks::write_sticks_after_untilize<cb_output_sticks>(
                         out_acc, sticks, row_bytes, stick_start, /*byte_offset_within_page=*/c * CHUNK_ROW_BYTES);
                 }
             } else {

@@ -314,3 +314,25 @@ Source: ai-generated (codegen, `dnijemcevic/rms_norm_replacement_run0` @ `31b0b1
 - `copy_tile_to_dst_init_short(cb)` -> `copy_init(cb)` (and `init_sfpu(icb, ocb)` / `copy_tile_init(cb)` ->
   `compute_kernel_hw_startup(icb, ocb); copy_init(icb)`): the new base removed the deprecated shims; same calls
   underneath, no behaviour change.
+
+### MN.1: standalone on main's kernel_lib (deepseek_v41_flash_d_p MN.1, 2026-12-02)
+- What: the kernels use nothing the llk_helper_library branch added to kernel_lib. (1) The AccumulateViaAdd reduce
+  (BulkWaitBulkPop, contiguous, REDUCE_ROW SUM, the cross-chunk fp32 carry with the CopySeedSfpuAdd / CopySeedPairs
+  reloads) is the fork's own `kernels/rms_norm_reduce_local.hpp` (`rms_norm_reduce::accumulate_via_add`, copied from
+  the branch's `detail::reduce_accumulate_via_add`: the same calls in the same order); `accumulate_reduce_block`
+  routes to it when REDUCE_ACC_VIA_ADD, else to main's `ckl::reduce<...>` with `Accumulate::at` (ReduceTile reads only
+  the chunk index; `at_last` / `with_reload` / the ReduceAlgorithm slot are gone). (2) `read_sticks_for_tilize` /
+  `write_sticks_after_untilize` (TILE granularity) are the fork's own `kernels/rms_norm_sticks_local.hpp`
+  (kernel_lib/tilize_helpers_dataflow.hpp is not on main). (3) The partial-width reduce is removed: the reader's
+  `prepare_reduce_mask` / `prepare_partial_reduce_scalers` branches and the compute's `ReducePartialScaler`; the
+  kernels static_assert PARTIAL_W == 0 and the Python descriptor raises ValueError for a width that is not a multiple
+  of 32 (the BAND scheme, whose pad lanes are zero-staged, still takes any width).
+- Why: OWNER 2026-12-02 (DS4.1 standalone: its forks depend on nothing the helper library added; kernel_lib and the
+  LLK untouched). DeepSeek-V4.1's norm widths are all multiples of 32.
+- Behaviour: bit-identical for tile-aligned widths (the gate's cross-branch check of MN.1: 0 diffs; determinism 0).
+  Not supported any more: a non-band call with W % 32 != 0 (kernel compile error / ValueError).
+- Tests: the deepseek_v41_flash_d_p MN.1 gate (cross-branch, determinism, contract) on the 8x4; fork regression
+  suites not run on the 8x4 (owner, MN.1).
+- Files: `kernels/rms_norm_reduce_local.hpp` (new), `kernels/rms_norm_sticks_local.hpp` (new),
+  `kernels/rms_norm_ttnn_compute.cpp`, `kernels/rms_norm_ttnn_reader.cpp`, `kernels/rms_norm_ttnn_writer.cpp`,
+  `rms_norm_ttnn_program_descriptor.py`

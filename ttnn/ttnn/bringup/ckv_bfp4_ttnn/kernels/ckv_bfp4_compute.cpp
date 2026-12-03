@@ -39,6 +39,7 @@
 #endif
 #ifdef TRISC_PACK
 #include "llk_pack_untilize.h"
+#include "ckernel_addrmod.h"
 #include "ckernel_template.h"
 
 namespace ckv_rows_pack {
@@ -48,11 +49,34 @@ using namespace ckernel::packer;
 constexpr uint32_t TILES = 16;                 // a band: 512 columns
 constexpr uint32_t ROW_BYTES = CKV_ROW_BYTES;  // a record
 
+// The packer address modes the record MOPs below need, set here rather than through the LLK's pack-untilize
+// addrmod setup (whose slots differ between LLK versions): ADDR_MOD_0 (every PACR but a row's last) steps the DEST
+// tile (Z); ADDR_MOD_1 (a row's last PACR) steps the face row (Y src) and the L1 row (Y dst) and clears Z;
+// ADDR_MOD_2 steps the face row and clears Z (kept so the packer state after init is what it was).
+inline void configure_addrmod() {
+    addr_mod_pack_t{
+        .y_src = {.incr = 0, .clr = 0},
+        .z_src = {.incr = 1, .clr = 0},
+    }
+        .set(ADDR_MOD_0);
+    addr_mod_pack_t{
+        .y_src = {.incr = 1, .clr = 0},
+        .y_dst = {.incr = 1, .clr = 0},
+        .z_src = {.incr = 0, .clr = 1},
+    }
+        .set(ADDR_MOD_1);
+    addr_mod_pack_t{
+        .y_src = {.incr = 1, .clr = 0},
+        .z_src = {.incr = 0, .clr = 1},
+    }
+        .set(ADDR_MOD_2);
+}
+
 // the packer reads one tile row per PACR (two interfaces: face halves) stepping Z over the band's tiles; the row's
 // last PACR closes the L1 stream (Last) and steps the face row and the L1 row (ADDR_MOD_1)
 inline void init(uint32_t src_bytes) {  // src_bytes: the packer's input datum size (its DEST addressing unit)
     TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::PACK);
-    _llk_pack_untilize_configure_addrmod_();
+    configure_addrmod();
     const uint32_t pacr = TT_OP_PACR(
         p_pacr::CFG_CTXT_0,
         p_pacr::NO_ROW_PAD_ZERO,

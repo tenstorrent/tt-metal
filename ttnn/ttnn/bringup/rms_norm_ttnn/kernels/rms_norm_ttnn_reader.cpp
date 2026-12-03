@@ -52,11 +52,11 @@
 //
 // Helper-usage notes
 // ------------------
-// * scaler CB          -> dataflow_kernel_lib::prepare_[partial_]reduce_scalers
-//                         (ReduceTile datapath) or prepare_reduce_mask
-//                         (AccumulateViaAdd datapath), pool-type-aware
-//                         overloads (PoolType::SUM, ReduceDim::REDUCE_ROW).
-// * ROW_MAJOR staging  -> dataflow_kernel_lib::read_sticks_for_tilize at TILE
+// * scaler CB          -> dataflow_kernel_lib::prepare_reduce_scaler (one full
+//                         1.0 tile on both datapaths; tile-aligned widths only,
+//                         CHANGELOG MN.1), PoolType::SUM, ReduceDim::REDUCE_ROW.
+// * ROW_MAJOR staging  -> rms_norm_sticks::read_sticks_for_tilize (fork-local,
+//                         rms_norm_sticks_local.hpp, CHANGELOG MN.1) at TILE
 //                         granularity, which is exactly the contract of
 //                         compute_kernel_lib::tilize<WT_CHUNK>(rows).
 // * TILE staging + per-channel reads are TensorAccessor + noc_async_read[_tile]:
@@ -107,7 +107,7 @@
 #include "perf_instrumentation.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
-#include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers_dataflow.hpp"
+#include "rms_norm_sticks_local.hpp"
 #ifdef RMS_PC_MCAST
 // ===========================================================================
 // PERF EXPERIMENT `per_channel_mcast_v2` -- EVERY line this experiment adds to the
@@ -263,7 +263,7 @@ FORCE_INLINE void stage_per_channel_chunk(const Acc& acc, uint32_t first_wt) {
             const uint32_t row_bytes = (remaining < CHUNK_BYTES) ? remaining : CHUNK_BYTES;
             uint32_t pushed = 0;
             if (row_bytes != 0) {
-                dataflow_kernel_lib::read_sticks_for_tilize<CB_STICKS>(
+                rms_norm_sticks::read_sticks_for_tilize<CB_STICKS>(
                     acc,
                     /*total_num_rows=*/1,
                     row_bytes,
@@ -739,34 +739,18 @@ void kernel_main() {
     // Value is exactly 1.0 everywhere; 1/W is applied in fp32 by the compute
     // finalize, never folded into a bf16 scaler (R4).
     //
-    //   ReduceTile       aligned : [full scaler]                   -> 1 tile
-    //                    partial : [full scaler, partial scaler]   -> 2 tiles
-    //   AccumulateViaAdd aligned : [scaler] (unused by the datapath, but keeps
-    //                              the boot SrcB format real)      -> 1 tile
-    //                    partial : [0/1 mask]                      -> 1 tile
+    //   ReduceTile       : [full scaler]                           -> 1 tile
+    //   AccumulateViaAdd : [scaler] (unused by the datapath, but keeps
+    //                      the boot SrcB format real)              -> 1 tile
+    //   (the partial-width scaler pair / 0-1 mask were removed in CHANGELOG MN.1)
     // The tile COUNT is the descriptor's SCALER_TILES, which the compute kernel
     // pops -- this branch must agree with it (asserted host-side).
     {
         MaybeDeviceZoneScope("reader_scaler_boot");
-        if constexpr (REDUCE_ACC_VIA_ADD != 0) {
-            if constexpr (PARTIAL_W != 0) {
-                // 0/1 mask in the row-0 broadcast layout AccumulateViaAdd's masked
-                // accumulating broadcast-mul consumes for the last width tile.
-                dataflow_kernel_lib::prepare_reduce_mask<cb_scaler, ckernel::ReduceDim::REDUCE_ROW>(PARTIAL_W);
-            } else {
-                dataflow_kernel_lib::
-                    prepare_reduce_scaler<cb_scaler, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>(1.0f);
-            }
-        } else if constexpr (PARTIAL_W != 0) {
-            dataflow_kernel_lib::prepare_partial_reduce_scalers<
-                cb_scaler,
-                ckernel::PoolType::SUM,
-                ckernel::ReduceDim::REDUCE_ROW,
-                PARTIAL_W>(1.0f);
-        } else {
-            dataflow_kernel_lib::
-                prepare_reduce_scaler<cb_scaler, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>(1.0f);
-        }
+        // Tile-aligned widths only (CHANGELOG MN.1): one full 1.0 scaler on both datapaths.
+        static_assert(PARTIAL_W == 0, "rms_norm_ttnn: the width must be a multiple of 32 (CHANGELOG MN.1)");
+        dataflow_kernel_lib::prepare_reduce_scaler<cb_scaler, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>(
+            1.0f);
     }
 
     // ---- boot: establish the pad-lane invariant on the RM staging rings ----
@@ -1464,13 +1448,13 @@ void kernel_main() {
                     }
                 }
                 const uint32_t row_bytes = (c + 1 == NUM_W_CHUNKS) ? LAST_CHUNK_ROW_BYTES : CHUNK_ROW_BYTES;
-                dataflow_kernel_lib::read_sticks_for_tilize<cb_input_sticks>(
+                rms_norm_sticks::read_sticks_for_tilize<cb_input_sticks>(
                     x_acc, sticks, row_bytes, stick_start, /*byte_offset_within_page=*/c * CHUNK_ROW_BYTES);
                 if constexpr (HAS_R) {
                     // Its own barrier: the helper owns its reserve/push, so the two
                     // RM streams cannot share one the way the TILE path's do.
                     const auto r_acc = TensorAccessor(residual_args, residual_addr);
-                    dataflow_kernel_lib::read_sticks_for_tilize<cb_residual_sticks>(
+                    rms_norm_sticks::read_sticks_for_tilize<cb_residual_sticks>(
                         r_acc, sticks, row_bytes, stick_start, /*byte_offset_within_page=*/c * CHUNK_ROW_BYTES);
                 }
             }

@@ -1762,3 +1762,6 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
 
 ## 23:29 UTC: C++ cleanup passed
 - CU.2 PASS (0ea660e2c27): 142 files, -13.2k lines (duplicate native ops, high_bw_all_gather fork, unreachable fork options); moe_tail kept (reachable). 5120 bit-identical vs the converged branch (91 compared), determinism 0, contract 0; REMOVED.md 45 lines. Next: its 8192 / batching check (CU.2P).
+
+## 23:46 UTC: C++ cleanup's 8192 / batching check passed
+- CU.2P PASS (04690a13b79): 8192 bit-identical, packed fast tier, strict no-rebuild, determinism. Cleanup done. Next: standalone DeepSeek (MN.1).

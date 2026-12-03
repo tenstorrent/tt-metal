@@ -5,7 +5,7 @@
 //
 //   w_split_block       ONCE, before block 0, fp32 W only: each fp32 W tile k of cb_weight is rewritten
 //                        in place (aliased cb_weight_split) into the exact bf16 pair [W_hi(k), W_lo(k)]
-//   project_block       bf16 W:  matmul_block helper: mix partial = X_blk @ W_slice -> cb_partial [mix rows]
+//   project_block       bf16 W:  matmul_block (compute API): mix partial = X_blk @ W_slice -> cb_partial [mix rows]
 //                        (in0 WaitAndRetainOnLastBlock, num_k_blocks = 1: the X block stays resident)
 //                        fp32 W:  project_sumsq_streamed: per K chunk (x_stream_chunks per row, as the reader
 //                        publishes them) X @ W_hi + X @ W_lo on the exactly reloaded fp32 running mix, and
@@ -86,7 +86,9 @@
 #include "api/compute/transpose_dest.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/dataflow/circular_buffer.h"
-#include "ttnn/cpp/ttnn/kernel_lib/matmul_block_helpers.hpp"
+#include "api/compute/compute_kernel_api.h"
+#include "api/compute/cb_api.h"
+#include "api/compute/matmul.h"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/chain.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
@@ -1398,19 +1400,31 @@ void kernel_main() {
                 cb_wait_front(cb_weight, core_k_tiles);
                 project_block_pieces<1>(extent, core_k_tiles, sb_h, v);
             } else {
-                matmul_block<
-                    false,
-                    false,
-                    LastBlockTarget::Out,
-                    OutputCBLayout::SubblockMajor,
-                    matmul_config::InitMode::Short,
-                    InputPolicy::WaitAndRetainOnLastBlock,
-                    InputPolicy::WaitAndRetainOnLastBlock>(
-                    x_buf,
-                    w_buf,
-                    partial_buf,
-                    partial_buf,
-                    MatmulBlockShape::of(extent / sb_h, 1, sb_h, 1, core_k_tiles, 1));
+                // One K block (the whole K slice), sub-blocks of sb_h x 1 output tiles, the X block and the W
+                // slice waited and kept (no pop): direct compute-API calls, the way the MoE kernels do their
+                // matmuls (CHANGELOG MN.1; the same calls in the same order as the kernel_lib matmul_block helper
+                // it replaces, so the bytes are unchanged).
+                reconfig_data_format(cb_weight, cb_x_resident);  // matmul: srca = in1, srcb = in0
+                PACK((pack_reconfig_data_format(cb_partial)));
+                ckernel::matmul_block_init(cb_x_resident, cb_weight, false, 1, sb_h, core_k_tiles);
+                x_buf.wait_front(extent * core_k_tiles);
+                w_buf.wait_front(core_k_tiles);
+                for (uint32_t s = 0; s < extent / sb_h; ++s) {
+                    tile_regs_acquire();
+                    uint32_t x_idx = s * sb_h * core_k_tiles;
+                    for (uint32_t k = 0; k < core_k_tiles; ++k) {
+                        ckernel::matmul_block(cb_x_resident, cb_weight, x_idx + k, k, 0, false, 1, sb_h, core_k_tiles);
+                    }
+                    tile_regs_commit();
+                    partial_buf.reserve_back(sb_h);
+                    tile_regs_wait();
+                    if constexpr (DST_ACCUM_MODE) {
+                        PACK((pack_reconfig_data_format(cb_partial)));
+                    }
+                    pack_block(0, cb_partial, sb_h);
+                    tile_regs_release();
+                    partial_buf.push_back(sb_h);
+                }
             }
         }
         if constexpr (x_grid_split || w_pieces == 1) {  // bf16 X / fp32 W: streamed with the projection

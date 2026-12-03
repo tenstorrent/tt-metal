@@ -130,17 +130,20 @@
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/core/optional.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp"
+#include "rms_norm_reduce_local.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
 
 namespace ckl = compute_kernel_lib;
 
 // `accumulate_reduce_block` lived in kernel_lib/streaming_reduce_helpers.hpp, which upstream
-// retired ("kernel_lib: drop the streaming-reduce wrappers"). It was a thin router over
-// reduce() + Accumulate; reinstated here verbatim so the call sites below are unchanged.
+// retired ("kernel_lib: drop the streaming-reduce wrappers"). It is a thin router over a reduce + the cross-chunk
+// carry; reinstated here so the call sites below are unchanged. CHANGELOG MN.1: the AccumulateViaAdd datapath is the
+// fork's own copy (rms_norm_reduce_local.hpp: main's kernel_lib has no AccumulateViaAdd); ReduceTile is main's
+// kernel_lib reduce() with Accumulate::at (it reads only the chunk index).
 namespace rms_norm_local {
-// THE CROSS-CHUNK CARRY STAYS fp32 (CHANGELOG 3).  reduce()'s default AccumulateViaAdd reload,
-// CopySeedPairs, folds an ODD chunk's leftover tile in with a DEST_TO_SRCB reuse add: that moves
+// THE CROSS-CHUNK CARRY STAYS fp32 (CHANGELOG 3).  The CopySeedPairs reload folds an ODD chunk's leftover tile in
+// with a DEST_TO_SRCB reuse add: that moves
 // the running sum reloaded from the fp32 accumulator CB (cb_row_stat / cb_sum_handoff) out of DEST
 // into srcB, which is programmed to the input CB's format (bf16), so at fp32_dest_acc_en=True every
 // carry was truncated to bf16.  Measured at MiMo's (5120, 4096) weight shape (3 chunks of 43
@@ -149,7 +152,7 @@ namespace rms_norm_local {
 // carry is never an FPU operand.  At fp32_dest_acc_en=False DEST itself is 16-bit and the reuse is
 // lossless, so that build keeps CopySeedPairs (and its program).
 constexpr auto CARRY_RELOAD =
-    DST_ACCUM_MODE ? ckl::AccumulateReloadMode::CopySeedSfpuAdd : ckl::AccumulateReloadMode::CopySeedPairs;
+    DST_ACCUM_MODE ? rms_norm_reduce::CarryReload::CopySeedSfpuAdd : rms_norm_reduce::CarryReload::CopySeedPairs;
 
 template <
     ckernel::PoolType pool,
@@ -160,29 +163,34 @@ template <
     ckl::ReduceInputPolicy in_policy = ckl::ReduceInputPolicy::WaitAndPopPerTile,
     ckl::ReduceDataFormatReconfigMode reconfig_mode = ckl::ReduceDataFormatReconfigMode::INPUT_AND_OUTPUT,
     ReduceFp32Mode fp32_mode = ReduceFp32Mode::Fast,
-    ckl::ReduceAlgorithm algorithm = ckl::ReduceAlgorithm::Auto,
+    bool acc_via_add = false,
     typename PostOp = ckl::NoOp>
 ALWI void accumulate_reduce_block(
-    ckl::ReduceInputBlockShape block_shape,
-    uint32_t b,
-    uint32_t num_blocks,
-    ckl::ReducePartialScaler partial,
-    PostOp post_op_final = PostOp{}) {
+    ckl::ReduceInputBlockShape block_shape, uint32_t b, uint32_t num_blocks, PostOp post_op_final = PostOp{}) {
     const bool is_last = (b + 1 == num_blocks);
-    if (is_last) {
-        ckl::reduce<pool, rdim, cb_in, cb_scaler, cb_acc, in_policy, reconfig_mode, fp32_mode, algorithm>(
-            block_shape,
-            ckl::ReduceInputMemoryLayout::contiguous(),
-            ckl::Accumulate::at_last(cb_acc, b).with_reload(CARRY_RELOAD),
-            post_op_final,
-            partial);
+    if constexpr (acc_via_add) {
+        static_assert(
+            pool == ckernel::PoolType::SUM && rdim == ckernel::ReduceDim::REDUCE_ROW &&
+                in_policy == ckl::ReduceInputPolicy::BulkWaitBulkPop,
+            "rms_norm_ttnn: the AccumulateViaAdd reduce is SUM / REDUCE_ROW / BulkWaitBulkPop");
+        constexpr bool reconfig_in = reconfig_mode == ckl::ReduceDataFormatReconfigMode::INPUT ||
+                                     reconfig_mode == ckl::ReduceDataFormatReconfigMode::INPUT_AND_OUTPUT;
+        constexpr bool reconfig_out = reconfig_mode == ckl::ReduceDataFormatReconfigMode::OUTPUT ||
+                                      reconfig_mode == ckl::ReduceDataFormatReconfigMode::INPUT_AND_OUTPUT;
+        const rms_norm_reduce::Carry carry{cb_acc, b, is_last, CARRY_RELOAD};
+        if (is_last) {
+            rms_norm_reduce::accumulate_via_add<cb_in, cb_acc, reconfig_in, reconfig_out>(
+                block_shape.rows, block_shape.cols, block_shape.batches, carry, post_op_final);
+        } else {
+            rms_norm_reduce::accumulate_via_add<cb_in, cb_acc, reconfig_in, reconfig_out>(
+                block_shape.rows, block_shape.cols, block_shape.batches, carry, ckl::NoOp{});
+        }
+    } else if (is_last) {
+        ckl::reduce<pool, rdim, cb_in, cb_scaler, cb_acc, in_policy, reconfig_mode, fp32_mode>(
+            block_shape, ckl::ReduceInputMemoryLayout::contiguous(), ckl::Accumulate::at(cb_acc, b), post_op_final);
     } else {
-        ckl::reduce<pool, rdim, cb_in, cb_scaler, cb_acc, in_policy, reconfig_mode, fp32_mode, algorithm>(
-            block_shape,
-            ckl::ReduceInputMemoryLayout::contiguous(),
-            ckl::Accumulate::at(cb_acc, b).with_reload(CARRY_RELOAD),
-            ckl::NoOp{},
-            ckl::ReducePartialScaler::none());
+        ckl::reduce<pool, rdim, cb_in, cb_scaler, cb_acc, in_policy, reconfig_mode, fp32_mode>(
+            block_shape, ckl::ReduceInputMemoryLayout::contiguous(), ckl::Accumulate::at(cb_acc, b), ckl::NoOp{});
     }
 }
 
@@ -262,8 +270,8 @@ ALWI void transform_in_place(uint32_t cb, Transform t) {
 // `recip_tile_first_column`.  It stays inside the finalize, which is this kernel's one
 // sanctioned raw-LLK site.
 #ifdef TRISC_MATH
-#include "ckernel_sfpu_sqrt.h"              // ckernel::sfpu::_calculate_sqrt_body_
-#include "ckernel_sfpu_binop_with_unary.h"  // ckernel::sfpu::Converter::as_float
+#include "ckernel_sfpu_sqrt.h"                    // ckernel::sfpu::_calculate_sqrt_body_
+#include "ckernel_sfpu_binop_with_unary.h"        // ckernel::sfpu::Converter::as_float
 #include "llk_math_eltwise_binary_sfpu_params.h"  // _llk_math_eltwise_binary_sfpu_params_ (PcRowBcast)
 
 template <int STRIDE, int ITERS>
@@ -832,33 +840,19 @@ void kernel_main() {
     //   WT_CHUNK*32 serial ones) and is also the faster path once the reduce dim
     //   spans >= 4 tiles (examples/reduce_block/report_reduced_sweep.md).
     constexpr bool ACC_VIA_ADD = (REDUCE_ACC_VIA_ADD != 0);
-    constexpr auto REDUCE_ALGO = ACC_VIA_ADD ? ckl::ReduceAlgorithm::AccumulateViaAdd : ckl::ReduceAlgorithm::Auto;
     // AccumulateViaAdd's cross-chunk Accumulate indexes a resident block, so it
     // is BulkWaitBulkPop-only (reduce_helpers_compute.inl static_assert). The
     // descriptor already couples the two knobs; assert it so a future flip of
     // REDUCE_BULK fails here instead of deep inside the library.
     static_assert(
         !ACC_VIA_ADD || REDUCE_BULK != 0,
-        "rms_norm_ttnn: ReduceAlgorithm::AccumulateViaAdd + Accumulate requires BulkWaitBulkPop (REDUCE_BULK == 1)");
+        "rms_norm_ttnn: the AccumulateViaAdd reduce + its carry requires BulkWaitBulkPop (REDUCE_BULK == 1)");
 
-    // Non-tile-aligned W: the two datapaths take DIFFERENT partial mechanisms.
-    //   ReduceTile       : reader emitted [full scaler, partial scaler]; route the
-    //                      partial one to the last width tile (pad lanes * 0).
-    //   AccumulateViaAdd : reader emitted a single 0/1 MASK tile at index 0; the
-    //                      last width tile folds in through a masked accumulating
-    //                      broadcast-mul, PARTIAL_W valid lanes.
-    // Both zero the pad lanes by multiplying them with an exact 0, so the reader's
-    // pad-lane invariant (no inf/NaN in padding) is what it always was.
-    //
-    // Under a cross-core width split only ONE core in the group holds the row's
-    // last width tile, so the choice is per-core (runtime `owns_last_w`).  A
-    // non-owning core takes none(), which is exactly right on BOTH datapaths:
-    // ReduceTile then uses cb_scaler tile 0 (the FULL 1.0 scaler) everywhere, and
-    // AccumulateViaAdd ignores cb_scaler entirely when there is no partial.
-    const auto PARTIAL_SCALER =
-        (PARTIAL_W == 0 || owns_last_w == 0)
-            ? ckl::ReducePartialScaler::none()
-            : (ACC_VIA_ADD ? ckl::ReducePartialScaler::only_partial() : ckl::ReducePartialScaler::with_partial());
+    // Tile-aligned widths only (CHANGELOG MN.1): the partial-width reduce (a partial scaler on ReduceTile, a 0/1
+    // mask on AccumulateViaAdd) needed reduce API main's kernel_lib does not have; the descriptor refuses
+    // W % 32 != 0, and every core's reduce reads cb_scaler tile 0 (the FULL 1.0 scaler) or nothing.
+    static_assert(PARTIAL_W == 0, "rms_norm_ttnn: the width must be a multiple of 32 (CHANGELOG MN.1)");
+    (void)owns_last_w;
     // RESIDENT holds x across both passes -> pass A must not pop it.
     constexpr auto PASS_A_POP = X_RESIDENT ? ckl::PopPolicy::None : ckl::PopPolicy::AtEnd;
 
@@ -1465,7 +1459,7 @@ void kernel_main() {
                 REDUCE_POLICY,
                 REDUCE_RECONFIG,
                 ReduceFp32Mode::Fast,
-                REDUCE_ALGO>(ckl::ReduceInputBlockShape::of(rows, X_SQUARED_WT), c, NUM_W_CHUNKS, PARTIAL_SCALER);
+                ACC_VIA_ADD>(ckl::ReduceInputBlockShape::of(rows, X_SQUARED_WT), c, NUM_W_CHUNKS);
         }
     };
 

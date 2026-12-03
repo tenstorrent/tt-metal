@@ -1,0 +1,59 @@
+{
+ "used": [
+  {
+   "id": "DS41-370",
+   "how": "kept ckv_bfp4_compute's tilize / pack-reconfig order untouched; only the packer ADDR_MOD setup in ckv_rows_pack::init was replaced (same slot values), so the CKV_ROWS_IN tilize path is unchanged",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-402",
+   "how": "ckv_bfp4_ttnn/kernels and the native op's ckv_bfp4_rows kernels are two copies: applied the addrmod change to both, not just the native one",
+   "traced": true,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "which forks/native ops use API that only the llk_helper_library branch adds (kernel_lib reduce AccumulateViaAdd / partial scalers, tilize_helpers_dataflow, matmul_block_helpers, the PACR pack-untilize addrmods); results/analysis_20261202/kernel_lib_audit.md had the reduce part but not the LLK addrmod dependency of ckv_bfp4",
+  "the stock pool header experimental_device_api.hpp (included by the sdpa fork) is migrated by the helper library onto kernel_lib/local_copy_helpers_dataflow.hpp; the names are the same on main"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no padding or inflated work: the changes replace helper calls by the same compute-API calls; the partial-width path was removed, not padded around (DS4.1 widths are multiples of 32)"
+  }
+ ],
+ "cited_only": [],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "MN.1",
+  "role": "fix",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-03T00:06:55",
+  "head": "04690a13b79",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MN.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MN.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/MN.1.fix.1.json",
+   "ttnn/cpp/ttnn/operations/ckv_bfp4_rows/device/kernels/ckv_bfp4_compute.cpp",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/ckv_bfp4_ttnn/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ckv_bfp4_ttnn/kernels/ckv_bfp4_compute.cpp",
+   "ttnn/ttnn/bringup/mhc_pre_ttnn/CHANGELOG.md",
+   "ttnn/ttnn/bringup/mhc_pre_ttnn/kernels/mhc_pre_compute.cpp",
+   "ttnn/ttnn/bringup/rms_norm_ttnn/CHANGELOG.md",
+   "ttnn/ttnn/bringup/rms_norm_ttnn/README.md",
+   "ttnn/ttnn/bringup/rms_norm_ttnn/kernels/rms_norm_reduce_local.hpp",
+   "ttnn/ttnn/bringup/rms_norm_ttnn/kernels/rms_norm_sticks_local.hpp",
+   "ttnn/ttnn/bringup/rms_norm_ttnn/kernels/rms_norm_ttnn_compute.cpp",
+   "ttnn/ttnn/bringup/rms_norm_ttnn/kernels/rms_norm_ttnn_reader.cpp",
+   "ttnn/ttnn/bringup/rms_norm_ttnn/kernels/rms_norm_ttnn_writer.cpp",
+   "ttnn/ttnn/bringup/rms_norm_ttnn/rms_norm_ttnn_program_descriptor.py"
+  ]
+ }
+}

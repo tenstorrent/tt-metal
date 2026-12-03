@@ -303,3 +303,16 @@ two perf-tournament rounds); its golden suite is `eval/golden_tests/mhc_pre` on 
 - `copy_tile_to_dst_init_short(cb)` -> `copy_init(cb)` (and `init_sfpu(icb, ocb)` / `copy_tile_init(cb)` ->
   `compute_kernel_hw_startup(icb, ocb); copy_init(icb)`): the new base removed the deprecated shims; same calls
   underneath, no behaviour change.
+
+### MN.1: no kernel_lib matmul_block helper (deepseek_v41_flash_d_p MN.1, 2026-12-02)
+- What: `project_block` (bf16 W, the X block at the front of cb_x_resident) calls the compute API directly, the way
+  the MoE block's kernels do their matmuls: reconfig_data_format(W, X), pack_reconfig_data_format(cb_partial),
+  `ckernel::matmul_block_init(X, W, false, 1, sb_h, K)`, wait the X block and the W slice (kept), then per sb_h x 1
+  sub-block `ckernel::matmul_block` over K, pack_block to cb_partial. These are the calls the kernel_lib
+  `compute_kernel_lib::matmul_block` helper made for this instantiation (num_k_blocks 1, SubblockMajor, Out, in0 / in1
+  WaitAndRetainOnLastBlock), in the same order. The helper's include (kernel_lib/matmul_block_helpers.hpp, not on
+  main) is replaced by api/compute/{compute_kernel_api,cb_api,matmul}.h.
+- Why: OWNER 2026-12-02 (DS4.1 standalone: no helper-library API; no copy of matmul_block_helpers).
+- Behaviour: bit-identical (the MN.1 gate's cross-branch check: 0 diffs). Cores: unchanged (no new matmul cores).
+- Tests: the deepseek_v41_flash_d_p MN.1 gate on the 8x4; fork regression suites not run on the 8x4 (owner, MN.1).
+- Files: `kernels/mhc_pre_compute.cpp`

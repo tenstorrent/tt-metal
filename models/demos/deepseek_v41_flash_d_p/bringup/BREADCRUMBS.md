@@ -2155,3 +2155,35 @@
 - No full model load for iteration: the checks were CPU-only (py_compile, ttnn import and binding checks, model
   imports). The gate runs the device units.
 - Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate CU.2 --spec $BRINGUP_SPEC --check`.
+
+## MN.1 (fix.1, 2026-12-02): DS4.1 standalone on main's kernel_lib and LLK
+
+- What moved where (kernel_lib/* and tt_metal LLK untouched):
+  - rms_norm_ttnn: the AccumulateViaAdd reduce subset (BulkWaitBulkPop, REDUCE_ROW SUM, cross-chunk fp32 carry with
+    CopySeedSfpuAdd / CopySeedPairs) from kernel_lib/reduce_helpers_compute.inl -> `kernels/rms_norm_reduce_local.hpp`
+    (`rms_norm_reduce::accumulate_via_add`); TILE `read_sticks_for_tilize` / `write_sticks_after_untilize` from
+    kernel_lib/tilize_helpers_dataflow.inl -> `kernels/rms_norm_sticks_local.hpp`. ReduceTile path = main's
+    `ckl::reduce<8 targs>(shape, layout, Accumulate::at(cb, b), post)`. Partial-width branch dropped (kernel
+    static_assert PARTIAL_W == 0, Python ValueError): every DS4.1 norm width is a multiple of 32.
+  - mhc_pre_ttnn: `compute_kernel_lib::matmul_block<...>` (one call, project_block) -> direct
+    `ckernel::matmul_block_init` / `ckernel::matmul_block` / `pack_block`, the same calls in the same order; include
+    kernel_lib/matmul_block_helpers.hpp -> api/compute/{compute_kernel_api,cb_api,matmul}.h.
+  - ckv_bfp4 (fork kernel and native op ckv_bfp4_rows kernel): `_llk_pack_untilize_configure_addrmod_()` (its slots
+    differ on main) -> local `ckv_rows_pack::configure_addrmod()` with the branch's ADDR_MOD_0/1/2 values.
+- (4) survey, every fork under ttnn/ttnn/bringup and the branch-added native ops (ckv_bfp4_rows, pair_pool,
+  unpack_fp8_rows, pack_fp8_rows, block_*, grouped_matmul, fabric_reduce_scatter): after the change no kernel or host
+  file names a symbol main's kernel_lib / LLK lacks (grep of the identifiers the 6 edited kernel_lib files add, the
+  branch-only kernel_lib files and the pack-untilize LLK additions; no `reduce<` call with > 8 template args). Left
+  as is, with the reason: the sdpa fork's sparse readers / writers include the stock
+  `operations/pool/device/kernels/experimental_device_api.hpp`, which the helper library migrated onto
+  kernel_lib/local_copy_helpers_dataflow.hpp; the names the fork uses (`experimental::read_with_state`, ...) are the
+  same on main (defined in that header there), so the fork depends on a stock header, not on the branch.
+  The other kernel_lib headers DS4.1 includes (mcast/, eltwise/, dest_helpers, l1_helpers, untilize_helpers,
+  reduce/tilize helpers' main API) are on main.
+- Bit identity: every change issues the same compute-API / LLK calls with the same arguments in the same order; the
+  gate's cross-branch check (0 diffs) and determinism (0) are the proof.
+- Rule 20: no per-chunk value touched (kernel internals only). Rule 18: no new matmul cores (mhc_pre's projection on
+  its existing cores).
+- Iteration: no op-level device run (owner: no fork suites on the 8x4); the gate's model-level checks need the full
+  model because they compare the whole model's records across branches.
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate MN.1 --spec $BRINGUP_SPEC --check`.

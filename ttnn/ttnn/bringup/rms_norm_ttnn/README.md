@@ -68,6 +68,9 @@ Precision only: per-step checks or a measured end-to-end gap (rule 7): none (fp3
 - pack_precise / bfp8_twin (P.21, 8x4, tests/unit/test_rms_norm_ttnn_twin.py): bit-identical to the typecasts they replace (3 + 3 shapes); the model's per-chunk savings in deepseek_v41_flash_d_p BREADCRUMBS P.21.
 
 ## Limits
+- Tile-aligned widths only (MN.1): W % 32 != 0 is refused (ValueError in the Python builder, a kernel static_assert in
+  the C++ factory) except on the BAND scheme. The kernels use only main's kernel_lib (the AccumulateViaAdd reduce and
+  the stick staging are fork-local headers).
 - At fp32 the statistic is TF32-grade: x^2 summed by an FPU reduce, r = y / x on the TF32 grid, bias +2.9e-4, rms 3.7e-4 vs fp64 (models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md DS41-44). Not a substitute for an exact fp32 RMS statistic.
 - The carry's reload keeps only tf32 precision; residue grows about 0.65e-4 per width chunk (CHANGELOG.md change 3).
 - `return_residual_sum` needs a TILE input and a residual; not in the Python builder.
