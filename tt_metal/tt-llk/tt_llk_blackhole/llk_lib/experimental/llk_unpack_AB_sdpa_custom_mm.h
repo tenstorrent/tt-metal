@@ -70,7 +70,7 @@ inline void _llk_unpack_AB_sdpa_custom_mm_(
         }
         sync::wait::stall<sync::StallTarget::Unpack, sync::StallCondition::RiscvAccessProcessed>();
         hal::unpack::Unpacker1.transfer<hal::unpack::Transfer {
-            .context = hal::unpack::Context::explicit_context(1, 0),
+            .context = hal::unpack::Context::explicit_context(1 /*configuration_context*/, 0 /*address_counter_context*/),
             .handoff = hal::unpack::SrcHandoff::FlipAndSetDataValid,
         }>();
         if constexpr (configure_mask_extent)

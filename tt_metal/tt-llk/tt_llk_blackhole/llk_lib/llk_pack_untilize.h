@@ -142,11 +142,10 @@ inline void _llk_pack_untilize_mop_config_(const std::uint32_t face_r_dim = FACE
     const std::uint32_t last_loop_op = packer.transfer(transfer);
 
     // After the inner loop finishes, update L1 address (replay). The "advance Dst face-row" is folded into the
-    // row-closing PACR's AddrMod (ADDR_MOD_1), so no INCADCXY end_op is needed. The explicit NOP second end op keeps
-    // production's MOP_CFG store (end_op1 = NOP) unchanged.
+    // row-closing PACR's AddrMod (ADDR_MOD_1), so no INCADCXY end_op is needed. The second end op stays a NOP.
     const auto config = hal::mop::loop(MOP_OUTER_LOOP, restore_w, hal::mop::loop(MOP_INNER_LOOP, next_tile, row), hal::replay::get_operation<l1_advance>())
                             .patch(hal::mop::last_outer, last_loop_op);
-    // The last-inner op is never issued with an outer count of 1 (HAL requires the patch to be skipped then).
+    // The expander issues last_inner only when the outer count (face_r_dim) is above 1, so it is patched only then.
     hal::mop::program(MOP_OUTER_LOOP > 1 ? config.patch(hal::mop::last_inner, last_loop_op) : config);
 }
 
