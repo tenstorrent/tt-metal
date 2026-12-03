@@ -1308,7 +1308,7 @@ def test_refiner_ab(mesh_device):
     # a queued job's list can be replaced by <stage>/workers/a45-refiner/ab_configs.txt (stage = MAGI2_OUTPUT/../..)
     ab_file = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(os.environ.get("MAGI2_OUTPUT", ".")))),
                            "workers", "a45-refiner", "ab_configs.txt")  # fmt: skip
-    if os.path.exists(ab_file):
+    if os.path.exists(ab_file) and os.environ.get("MAGI2_RF_AB_NOFILE") != "1":
         spec = open(ab_file).read().strip() or spec
     configs = re.split(r"[,:]", spec)
     n_pass = int(os.environ.get("MAGI2_AB_PASSES", "2"))
