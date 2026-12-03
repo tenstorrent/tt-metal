@@ -648,6 +648,7 @@ class PTail:
             rm = tt.reshape(rmt, [1, 1, TAP_ROWS * (D // ROW_W), ROW_W])
             scatter(self.taps.stash, rm, idd, base_offset=0)  # (all SKIP: nothing written)
             self._free(rmt, rm, idd)
+            self._zero_taps()  # (finish's in-place multiply by 0: the one program G2a's tracker saw built late, 12-03 g2a_c / g2a_d)
         st = self._row(streams, 0, 0, own=True)
         pr = self._row(pre, 0, 0, own=True)
         st32 = tt.typecast(st, tt.float32)

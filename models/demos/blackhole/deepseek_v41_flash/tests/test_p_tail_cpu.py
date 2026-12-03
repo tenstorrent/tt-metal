@@ -143,11 +143,15 @@ class FakeTT(types.ModuleType):
 
     def typecast(self, t, dtype):
         self._need(t)
+        self.sig.append(("typecast", t.shape, t.dtype, t.mc, dtype))
         return self._new({k: self._round(v.clone(), dtype) for k, v in t.d.items()}, dtype, t.layout)
 
-    def _bin(self, a, b, op, output_tensor=None):
+    def _bin(self, a, b, op, output_tensor=None, name="bin"):
         self._need(a, b)
         bd = b.d if isinstance(b, _T) else None
+        # (every device op records its signature: G2a g2a_d (12-03) found warm() never ran _zero_taps' in-place multiply by a scalar)
+        bsig = (b.shape, b.dtype, b.mc) if bd is not None else ("scalar",)
+        self.sig.append((name, a.shape, a.dtype, a.mc, bsig, output_tensor is not None))
         res = {k: self._round(op(v, bd[k] if bd is not None else b), a.dtype) for k, v in a.d.items()}
         if output_tensor is not None:
             self._need(output_tensor)
@@ -157,13 +161,14 @@ class FakeTT(types.ModuleType):
         return self._new(res, a.dtype, a.layout)
 
     def add(self, a, b, output_tensor=None):
-        return self._bin(a, b, lambda x, y: x + y, output_tensor)
+        return self._bin(a, b, lambda x, y: x + y, output_tensor, "add")
 
     def multiply(self, a, b, output_tensor=None):
-        return self._bin(a, b, lambda x, y: x * y, output_tensor)
+        return self._bin(a, b, lambda x, y: x * y, output_tensor, "multiply")
 
     def neg(self, a):
         self._need(a)
+        self.sig.append(("neg", a.shape, a.dtype, a.mc))
         return self._new({k: -v for k, v in a.d.items()}, a.dtype, a.layout)
 
     def to_layout(self, t, layout):
@@ -177,10 +182,12 @@ class FakeTT(types.ModuleType):
 
     def concat(self, ts, dim):
         self._need(*ts)
+        self.sig.append(("concat", tuple((t.shape, t.dtype, t.mc) for t in ts), dim))
         return self._new({k: torch.cat([t.d[k] for t in ts], dim=dim) for k in ts[0].d}, ts[0].dtype, ts[0].layout)
 
     def embedding(self, ids, table, layout=None, dtype=None):
         self._need(ids, table)
+        self.sig.append(("embedding", ids.shape, ids.dtype, ids.mc, table.shape, table.dtype, table.mc, layout, dtype))
         out = {}
         for k in table.d:
             tab = table.d[k].reshape(-1, table.d[k].shape[-1])
@@ -189,10 +196,12 @@ class FakeTT(types.ModuleType):
 
     def repeat(self, t, reps):
         self._need(t)
+        self.sig.append(("repeat", t.shape, t.dtype, t.mc, tuple(reps)))
         return self._new({k: v.repeat(*reps) for k, v in t.d.items()}, t.dtype, t.layout)
 
     def copy(self, src, dst):
         self._need(src, dst)
+        self.sig.append(("copy", src.shape, src.dtype, src.mc, dst.shape, dst.dtype, dst.mc))
         for k in dst.d:
             dst.d[k].copy_(src.d[k].reshape(dst.d[k].shape))
 
@@ -927,7 +936,8 @@ def _request_sigs(tt, tail, chunk, n, pre_mc, dry=False):
 def test_warm_covers_request_programs():
     """every op signature a real request issues (incl. the memory config of the caller tensors the sink reads) was issued by warm(like=...):
     nothing is built after rel7's first capture; plain warm() (DRAM dummies) MISSES a request whose pre sits elsewhere (the G2a tracker's
-    one late program, 12-03, was of this class: a caller tensor spec warm() did not copy)"""
+    one late program, 12-03; g2a_d named it: 'taps_scatter' step = finish's _zero_taps, an in-place multiply by a scalar warm() never ran,
+    caught here since the fake records every op's signature)"""
     chunk = 1024
     tt, tail, m = _sink_for_warm(chunk)
     req, _ = _request_sigs(tt, tail, chunk, 2 * chunk + 300, pre_mc="l1")
