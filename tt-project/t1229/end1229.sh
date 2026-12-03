@@ -51,12 +51,12 @@ else:
 freed = h.pop("freed_line"); h.pop("_what", None)
 h["status"] = "done"
 h["summary"] = (
-    f"The watch ended at {t}. Freed by this task: {freed}; the 130 G goal was not reached, because nothing more of ended "
-    f"tasks may go under the spec's rules (the rest is on the never-touch list or read by open tasks). "
+    f"The watch ended at {t}. Freed by this task: {freed}; the 130 G goal is met (62 G under the spec's rules, the rest "
+    f"on the coordinator's yes of 08:02 to 09:06 PST 12-03). "
     f"At the end /home on blx04 has {free} G free and the data folder holds {data} G; the submit check exits {rc}. "
-    f"Room for the resumed builds: {room}. The holders over 20 G outside the rules are listed in proposal_over_20g "
-    f"for the coordinator to decide. No pull request, no device job, no process stopped, nothing outside "
-    f"/home/smarton/fasth3/data removed. Notes: tt-project/t1229/NOTES.md.")
+    f"Room for the resumed builds: {room}. What is left to decide is listed in proposal_over_20g. "
+    f"No pull request, no device job, no process stopped; outside /home/smarton/fasth3/data only the approved build "
+    f"outputs of worktrees t767, t791 and t871 were removed. Notes: tt-project/t1229/NOTES.md.")
 h["metrics"].update(home_free_g_end=free, data_folder_g_end=data, submit_check_exit_end=rc)
 json.dump(h, open(out + ".new", "w"), indent=1)
 os.replace(out + ".new", out)

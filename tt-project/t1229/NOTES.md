@@ -463,3 +463,115 @@ writes `SHA256SUMS` again.
 Scripts of ended tasks that read the folder (they need the fetch first if run again): `tt-project/t1125/r2chain.sh`,
 `t1166/ref1166.sh`, `t1170/run1170.sh`, `t1176/run1176cpu.sh`, `t1182/run1182cpu.sh`, `t1188/ref1188.sh`.
 No open task's folder names it (`p8/check-t1125-comfy-models.txt`, `CHECK ok`).
+
+### The deletes of this run (all by literal absolute path, after ls, du, the grep of open tasks' folders, lsof)
+
+| path | by du | real (df gain) | time PST |
+|---|---|---|---|
+| /home/smarton/fasth3/data/t1125/comfy-models | 53.4 G | 53.0 G | 09:26:05 |
+| /home/smarton/fasth3/data/t1196/out | 17.1 G | 17.1 G | 09:26:17 |
+| /home/smarton/fasth3/data/t1189/out | 11.6 G | 11.4 G | 09:26:27 |
+| /home/smarton/fasth3/tt-metal/tt-project/worktrees/t767/build_Release | 2.2 G | 1.3 G | 09:30:45 |
+| /home/smarton/fasth3/tt-metal/tt-project/worktrees/t791/build_Release | 2.1 G | 1.2 G | 09:30:59 |
+| /home/smarton/fasth3/tt-metal/tt-project/worktrees/t871/build_Release | 2.1 G | 1.2 G | 09:31:15 |
+
+- /home free: 348.0 G (356,369 M) at 09:26:00 PST before, 433.1 G (443,488 M) at 09:31:18 PST after.
+  Freed this run: 85.1 G real (81.5 G in the data folder, 3.7 G of build outputs), 88.5 G by du.
+- No link under /home/smarton/fasth3/private/ pointed into t1196/out or t1189/out. Their small result files
+  (json, jsonl, logs; 0.7 M together) are copied to `p8/kept-t1196-out/` and `p8/kept-t1189-out/`.
+- The three worktrees keep a dangling `build -> build_Release` link; `./build_metal.sh` there brings the
+  build back. `data/t767/snap/base`, `data/t791` and `data/t871` hold links into the removed folders (snapshot
+  trees of those ended tasks themselves).
+- Machine change #6932 (data/t1125) edited: text and undo no longer name comfy-models. #7078 (data/t1189) and
+  #7106 (data/t1196) name the whole data folders, which stay: unchanged.
+
+Build-output step, skipped and why (`wtcheck1229.sh`, records `p8/wtcheck-*.txt`):
+- t764: queued task #925's `tt-project/t925/prep925.sh` and `run925.sh` run its binaries; `data/t871/snap/rt`
+  and `data/t900/snap/ltx` link into it.
+- t772: queued tasks #923, #924 and #890 run its binaries (`t923/run923.sh`, `merge923.sh`, `prep923.sh`,
+  `t924/run924.sh`, `prep924.sh`, `t890/run890.sh`).
+- t889: `tt-project/t1123/run1123.sh` and `run1123s.sh` (task #1197's queued job 464) run its binaries.
+- t512, t773, t840, t863, t873, t892, t897, t912, t913, t914, t960: no build output (only the tracked file
+  `build_metal.sh`, or an empty `build` folder).
+- 440 G free was not reachable with the approved folders (433.1 G reached). The second yes (t1135, t1156,
+  t1159, t1180, t1202) did not apply (free is above 372 G), and those five hold no build output anyway
+  (`build` is empty or missing; each worktree is 0.5 G).
+
+### The three folders that grew most since 07:55 PST (read only; `p8/du1-0938.tsv` against `p6/du-top.txt`)
+
+Same method both times: one `du -xm --max-depth=1` of the data folder (hard links counted once).
+
+| folder | 07:55 PST | 09:36 PST | grew | writer |
+|---|---|---|---|---|
+| data/t1243 | none (no folder at 08:06 PST) | 10.8 G | 10.8 G | task #1243 (queued): jobs 457 and 461 (`run1243.sh dl0`, `dl1`), 09:29 to 09:37 PST: 7.5 G kernel cache copy (`jit`), 2.9 G raw `.yuv` clips in `out/dl0`, `out/dl1` |
+| data/t1236 | 7.7 G | 14.4 G | 6.7 G | task #1236 (done since): jobs 445 and 453 (`run1236f.sh`): 18 raw `.yuv` clips, 6.3 G, in `out/v1t`, `out/v1tf`, `out/v1tm025` |
+| data/t1200 | 71.6 G | 75.1 G | 3.4 G | task #1200 (queued): jobs 452 (`runm1200.sh`) and 462 (`runo1200.sh`, running at 09:37 PST): raw `.yuv` clips in `out/s3hf.*` |
+
+- Next: data/t1227 +0.6 G (task #1227, job 456, failed exit 6: `out/lxd`).
+- Each raw clip is 359 M (10 s, 1344x768, lossless); a 4-clip job writes about 1.4 G. These are the open
+  tasks' own outputs: not touched. /home fell from 433.1 G (09:31 PST) to 427.0 G (09:38 PST) from them.
+- No worktree grew: no file written since 08:00 PST in any of the 44 folders under `tt-project/worktrees`
+  (`p8/newer-wt.tsv`; one small file in t1227). `private`: 0.8 G written since 08:00 PST. `cache-t923`,
+  `models`, `tt-project-artifacts`: nothing.
+- Shrunk since 07:55 PST: data/t1123 131.7 G to 67.5 G (task #1197 removed its own first leaf), data/t1205
+  51.8 G to 41.5 G (the seventh look's two deletes), and this run's three.
+
+### Worktrees under tt-project/worktrees: `du -sx` under `timeout 120` each (`p8/du-wt.tsv`, `p8/wt-readers.tsv`)
+
+44 folders, 89.9 G by du together. Ten largest:
+
+| worktree | size | task | who reads it |
+|---|---|---|---|
+| t1205-main | 7.0 G | #1205 failed | open task #1200 (`runm1200.sh`, `runtw1200.sh`) |
+| t1140-land | 6.9 G | #1140 done | open tasks #1194 (`prep1194.sh`, `run1194.sh`) and #1200 (`runo1200.sh`, `runtw1200.sh`) |
+| t901 | 6.8 G | #901 queued (open) | its own task |
+| t889 | 6.8 G | #889 done | task #1197's queued job 464 (`t1123/run1123s.sh`) |
+| t764 | 6.8 G | #764 done | queued task #925 (`prep925.sh`, `run925.sh`) |
+| t926 | 6.8 G | #926 queued (open) | its own task |
+| t772 | 6.8 G | #772 failed | queued tasks #890, #923, #924 |
+| t764b | 6.8 G | #764 done | no open task's folder names it |
+| t1203-main | 5.8 G | #1203 done | named in open task #1200's notes only |
+| t767 | 4.8 G | #767 failed | none (its build output went this run) |
+
+Then t791 4.7 G and t871 4.7 G (both done, no reader, build output gone). All others are 0.5 G each (a source
+tree, no build): t1180, t1189-land, t1242, t1202, t1156, t1227, t1224, t1205-review, t1205, t1159, t840, t960,
+t914, t908b, t897, t1135, t925, t924, t913, t912, t892, t890, t863, t811-land, t773run, t773, t764tip, t1124,
+t512; t916-review 0.06 G; t873 and `build` empty.
+
+Worktrees of tasks ended since 12-01: t1124 0.5 G, t1135 0.5 G, t1156 0.5 G, t1159 0.5 G, t1180 0.5 G,
+t1202 0.5 G, t1205 0.5 G (plus t1205-main 7.0 G with a 2.2 G build that open task #1200 runs, and
+t1205-review 0.5 G), t1242 0.5 G. None of the eight holds a build output of its own.
+
+Proposal (not approved, nothing done): what is left in the ended tasks' worktrees is the build's download
+cache `.cpmcache`, 3.4 G each and on disk only there (btrfs Exclusive): t767, t791, t871 and t764b, 13.8 G
+together, plus t764b/build_Release (1.0 G exclusive). A build's configure step downloads it again.
+
+### Bookkeeping
+
+- `ttp machines change close 6425` at 09:35 PST printed `closed machine change #6425 on exabox` (exit 0).
+- pid 2624153: gone at 09:35 PST (the ssh connection-sharing master of task #1205's run 4409 ended by
+  itself). `ttp detach --list` showed only this run's own `dupass8`. Nothing stopped, nothing killed.
+
+### Readings at the end of this run
+
+- /home free 427.0 G (437,268 M) at 09:39:42 PST; `fasth3-blx04-disk` exit 0.
+- Data folder 963.4 G (986,513 M) at 09:36 PST, 187 G under the 1150 G line.
+- A new weight leaf needs 372 G free: 55 G of room above it now. One more leaf (62 G) leaves about 365 G.
+
+### Look at done task #1236's data folder (09:43 PST; it ended during this run; 14.4 G)
+
+- `jit` (kernel cache copy, 7.5 G by du, 1.5 G on disk only there): deleted at 09:45:12 PST under the spec's
+  rule for JIT caches of ended tasks. No open task's script names data/t1236, nothing had it open. A tree's
+  first device job recompiles it. Machine change #7189 names the whole data folder, which stays: unchanged.
+- `out` (18 raw `.yuv` clips, 6.3 G): kept. All 18 have an exported clip in
+  /home/smarton/fasth3/private/two-pass-erosmax/clips/ and the measure rows are in `rows/` and `TABLE-2P.txt`
+  there, so it would pass the rule; but task #1236's proposed follow-up 11139 (the flicker step every 17
+  frames, "from frames already on disk") may read these lossless frames. It goes once that follow-up has
+  run or is dropped.
+- `tree-51a4e808fa4c` 0.2 G, `dit_cache` 0.2 G (links), `frames`, `tmp`: small, kept.
+- 1236 is added to `seen-ended.txt`, so the watch does not wake for it again.
+
+Totals of the task: 31 deletes, 190.4 G by du, about 148.7 G real (24 earlier: 94.4 G by du, 62.1 G real;
+this run 7: 96.0 G by du, 86.6 G real). The spec's 130 G is met.
+
+The watch goes on until 12:00 PST 12-03 (`wake1229.sh`, `end1229.sh`).

@@ -1,0 +1,228 @@
+{
+ "job": "335",
+ "label": "lx.d",
+ "name": "lx.d-c4-s42-off",
+ "token": "c4-s42-off",
+ "arm": "off",
+ "case": "c4",
+ "kind": "text",
+ "seed": 42,
+ "forwards": 4,
+ "video_shift": 6.0,
+ "audio_shift": 3.0,
+ "size": "448x256",
+ "frames": 124,
+ "prompt_sha256": "56e2aa09410d",
+ "prompt_chars": 1276,
+ "adapter": "/home/smarton/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors",
+ "noise": {
+  "reference": "ref-r3",
+  "video": "1ce751b6683944d7",
+  "audio": "4af7bae257739674",
+  "ref_video": "1ce751b6683944d7",
+  "ref_audio": "4af7bae257739674",
+  "result": "equal"
+ },
+ "noise_draws": 1,
+ "video_sigmas": [
+  1.0,
+  0.947368,
+  0.857143,
+  0.666667,
+  0.0
+ ],
+ "audio_sigmas": [
+  1.0,
+  0.9,
+  0.75,
+  0.5,
+  0.0
+ ],
+ "prompt_encode": {
+  "shape": [
+   1,
+   512,
+   5120
+  ],
+  "tokens": 270,
+  "copies": 1,
+  "fed": false
+ },
+ "refined": {
+  "shape": [
+   1,
+   1,
+   5120,
+   1344
+  ],
+  "copies": 4,
+  "prompt_len": 270,
+  "prompt_cap": 5120
+ },
+ "decode_geometry": [
+  37,
+  16,
+  28,
+  0
+ ],
+ "errors": {},
+ "host_time_embedding": false,
+ "timestep_shapes": [
+  [
+   1,
+   1,
+   3,
+   1
+  ],
+  [
+   1,
+   1,
+   3,
+   1
+  ],
+  [
+   1,
+   1,
+   3,
+   1
+  ],
+  [
+   1,
+   1,
+   3,
+   1
+  ]
+ ],
+ "authors": {
+  "rows": [
+   4144,
+   414
+  ],
+  "last_t": [
+   0.3333333134651184,
+   0.5
+  ],
+  "fits": [
+   [
+    0.052632,
+    0.0
+   ],
+   [
+    0.1,
+    0.0
+   ],
+   [
+    0.090226,
+    0.0
+   ],
+   [
+    0.15,
+    0.0
+   ],
+   [
+    0.190476,
+    0.0
+   ],
+   [
+    0.25,
+    0.0
+   ]
+  ],
+  "start_frame_rows_move": 0.0
+ },
+ "errs": [
+  {
+   "name": "lx.d-c4-s42-off",
+   "arm": "off",
+   "case": "c4",
+   "forward": 1,
+   "from_authors_state": true,
+   "video": 0.248707,
+   "video_update": 0.248153,
+   "video_set": 0.001664,
+   "audio": 0.091209,
+   "audio_update": 0.090155,
+   "audio_set": 0.001667
+  },
+  {
+   "name": "lx.d-c4-s42-off",
+   "arm": "off",
+   "case": "c4",
+   "forward": 2,
+   "from_authors_state": true,
+   "video": 0.220949,
+   "video_update": 0.220653,
+   "video_set": 0.001655,
+   "audio": 0.244038,
+   "audio_update": 0.244047,
+   "audio_set": 0.001649
+  },
+  {
+   "name": "lx.d-c4-s42-off",
+   "arm": "off",
+   "case": "c4",
+   "forward": 3,
+   "from_authors_state": true,
+   "video": 0.135307,
+   "video_update": 0.135237,
+   "video_set": 0.001656,
+   "audio": 0.143341,
+   "audio_update": 0.143308,
+   "audio_set": 0.001673
+  },
+  {
+   "name": "lx.d-c4-s42-off",
+   "arm": "off",
+   "case": "c4",
+   "forward": 4,
+   "from_authors_state": true,
+   "video": 0.069292,
+   "video_update": 0.0693,
+   "audio": 0.063059,
+   "audio_update": 0.063111
+  }
+ ],
+ "blocks": {
+  "passes": 0,
+  "kept": 0,
+  "seconds": 0.0
+ },
+ "render_s": 20.38,
+ "sol_schedule": "None",
+ "tree": "3516af546986d3aee8c0382327772f8d7982b7a5",
+ "pipeline": "MiniMaxH3TurboPipeline",
+ "switches": {
+  "H3_SOL_ATTN": "0",
+  "H3_VAE_DECODER_MM_FIDELITY": "HiFi4",
+  "LTX_TRACED": "1",
+  "MINIMAX_H3_ADALN_PRECOMPUTE": "0",
+  "MINIMAX_H3_AGMM_MODE": "accurate",
+  "MINIMAX_H3_DYNAMIC_LENGTH": "0",
+  "MINIMAX_H3_FF_UP_MM_FIDELITY": "hifi4",
+  "MINIMAX_H3_HOST_TEMB": "0",
+  "MINIMAX_H3_LOWRES_STEPS": "0",
+  "MINIMAX_H3_MODEL_PATH": "/home/smarton/models/minimax-h3",
+  "MINIMAX_H3_PROMPT_REUSE": "0",
+  "MINIMAX_H3_QKV_MM_FIDELITY": "hifi4",
+  "MINIMAX_H3_SDPA_MM_FIDELITY": "hifi4",
+  "MINIMAX_H3_STEP_CACHE": "0",
+  "MINIMAX_H3_WARMUP_SKIP_DECODE_WARM": "1",
+  "TT_DIT_CACHE_DIR": "/home/smarton/fasth3/data/t1189/dit_cache"
+ },
+ "lines": [
+  "encoding 270 presentation tokens on device",
+  "packed sequence 4828 -> bucket 18944, 2368 rows/device, 0 condition rows",
+  "denoise breakdown: preamble 1.1s (rope 0.0s) | first step 2.5s | steady 1.0s over 3 steps (349 ms/step)"
+ ],
+ "warnings": [],
+ "sampling_rate": 32000,
+ "fps": 24.0,
+ "raw": {
+  "shape": [
+   124,
+   384,
+   448
+  ],
+  "dtype": "uint8"
+ }
+}

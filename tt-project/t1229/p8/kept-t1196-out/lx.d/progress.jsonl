@@ -1,0 +1,16 @@
+{"at": "2026-12-03T05:58:55Z", "job": "352", "label": "lx.d", "name": "lx.d-c4-s42-arm0", "step": 1, "sigma": 0.0}
+{"at": "2026-12-03T05:58:55Z", "job": "352", "label": "lx.d", "name": "lx.d-c4-s42-arm0", "step": 2, "sigma": 0.05263155698776245}
+{"at": "2026-12-03T05:58:55Z", "job": "352", "label": "lx.d", "name": "lx.d-c4-s42-arm0", "step": 3, "sigma": 0.1428571343421936}
+{"at": "2026-12-03T05:58:56Z", "job": "352", "label": "lx.d", "name": "lx.d-c4-s42-arm0", "step": 4, "sigma": 0.3333333134651184}
+{"at": "2026-12-03T05:59:21Z", "job": "352", "label": "lx.d", "name": "lx.d-c4-s42-arm1", "step": 1, "sigma": 0.0}
+{"at": "2026-12-03T05:59:21Z", "job": "352", "label": "lx.d", "name": "lx.d-c4-s42-arm1", "step": 2, "sigma": 0.05263155698776245}
+{"at": "2026-12-03T05:59:22Z", "job": "352", "label": "lx.d", "name": "lx.d-c4-s42-arm1", "step": 3, "sigma": 0.1428571343421936}
+{"at": "2026-12-03T05:59:22Z", "job": "352", "label": "lx.d", "name": "lx.d-c4-s42-arm1", "step": 4, "sigma": 0.3333333134651184}
+{"at": "2026-12-03T05:59:39Z", "job": "352", "label": "lx.d", "name": "lx.d-c4-s42-arm2", "step": 1, "sigma": 0.0}
+{"at": "2026-12-03T05:59:39Z", "job": "352", "label": "lx.d", "name": "lx.d-c4-s42-arm2", "step": 2, "sigma": 0.05263155698776245}
+{"at": "2026-12-03T05:59:40Z", "job": "352", "label": "lx.d", "name": "lx.d-c4-s42-arm2", "step": 3, "sigma": 0.1428571343421936}
+{"at": "2026-12-03T05:59:40Z", "job": "352", "label": "lx.d", "name": "lx.d-c4-s42-arm2", "step": 4, "sigma": 0.3333333134651184}
+{"at": "2026-12-03T05:59:51Z", "job": "352", "label": "lx.d", "name": "lx.d-c4-s42-arm3", "step": 1, "sigma": 0.0}
+{"at": "2026-12-03T05:59:52Z", "job": "352", "label": "lx.d", "name": "lx.d-c4-s42-arm3", "step": 2, "sigma": 0.05263155698776245}
+{"at": "2026-12-03T05:59:52Z", "job": "352", "label": "lx.d", "name": "lx.d-c4-s42-arm3", "step": 3, "sigma": 0.1428571343421936}
+{"at": "2026-12-03T05:59:53Z", "job": "352", "label": "lx.d", "name": "lx.d-c4-s42-arm3", "step": 4, "sigma": 0.3333333134651184}
