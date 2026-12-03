@@ -863,6 +863,27 @@ def test_switch_halos_dropped_at_release_and_after_warm(env):
     assert dropped and set(dropped) == {7}  # (every warm request's release + once after the warm)
 
 
+def test_compose_env_installs_the_trace_overlap_logger(env, monkeypatch):
+    """PONE_TRACE_OVERLAP=log | strict (perf-trace §12): compose_env (before rel7's first capture) installs the scratch-overlap logger on
+    the process env only (pb7 [M .46]: nothing installed it); off / an explicit environ dict: never"""
+    from models.demos.deepseek_v41_flash_d_p.tt import trace_overlap
+
+    got = []
+    monkeypatch.setattr(trace_overlap, "install", lambda log=print: got.append("install") or True)
+    for k in [k for k, _, _ in PW.composed_flags({})]:
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("DSV41_PONE", "1")
+    monkeypatch.setenv("DSV41_ROPE_SHARD", "0")
+    monkeypatch.delenv("PONE_TRACE_OVERLAP", raising=False)
+    PW.compose_env(log=lambda s: None)
+    assert got == []
+    monkeypatch.setenv("PONE_TRACE_OVERLAP", "log")
+    PW.compose_env({"DSV41_PONE": "1", "PONE_TRACE_OVERLAP": "log"}, log=lambda s: None)  # (an explicit dict: no install)
+    assert got == []
+    PW.compose_env(log=lambda s: None)
+    assert got == ["install"]
+
+
 def test_park_unpark_round_robin_on_one_slot(env, monkeypatch, expect_error):
     """coordinator 12-03 ~17:45Z (sched's Phase B: rr, quantum, MAX_PARTIAL 0, one P slot): B's begin parks the partial A at its chunk end c
     (A's part-A window carries at c through the store = rel7's rings + the switch halos, the store's binding finished, the tail's empty

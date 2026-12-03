@@ -242,6 +242,12 @@ def compose_env(environ=None, log=print):
         log(f"pone wire: DSV41_PONE=1 composed {done}")
     if forced:
         log(f"pone wire: DSV41_PONE=1 (Phase A) overrides {forced} (old -> new)")
+    if environ is None and env.get("PONE_TRACE_OVERLAP", "off") in ("log", "strict"):
+        # (perf-trace §12's scratch-overlap logger wraps ttnn's trace entry points; compose_env runs before rel7's first capture, so every
+        # trace (rel7's and P's) is covered. pb7 [M .46]: nothing installed it and it logged nothing)
+        from models.demos.deepseek_v41_flash_d_p.tt import trace_overlap
+
+        trace_overlap.install(log=log)
     return done
 
 
