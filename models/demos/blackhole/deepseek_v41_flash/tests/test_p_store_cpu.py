@@ -1924,3 +1924,40 @@ def test_pad_positions_never_reach_the_store(fk, monkeypatch, ids_mode, n_tok):
             if ids_mode == "data":
                 assert all(x < last_tile_end for x in changed), (L, counts[L])
     print(f"PAD {ids_mode} n={n_tok}: {counts}")
+
+
+def _fake_copy_offs(fk):
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+
+    def copy_offs(dst, src, ids_hdr, n, base=0, n_cores=64, g=8, row_b=512):
+        _need(dst, src, ids_hdr)
+        assert int(ids_hdr.shape[-1]) == PS.HDR + int(n)
+        for k in dst.d:
+            w = ids_hdr.d[k].reshape(-1).long()
+            idv = w[PS.HDR : PS.HDR + n]
+            m = idv != -1
+            if not bool(m.any()):
+                continue
+            src0 = int(w[0])
+            D, S_ = dst.d[k].reshape(-1, dst.d[k].shape[-1]), src.d[k].reshape(-1, src.d[k].shape[-1])
+            D[idv[m] + int(base)] = S_[src0 + torch.arange(int(n))[m]]
+        fk.calls.append(("copy_offs", int(n)))
+
+    return copy_offs
+
+
+@pytest.mark.parametrize("ids_data", ["0", "1"])
+def test_lat_once_same_pool_and_views(fk, monkeypatch, ids_data):
+    """Fix 2 (PONE_STORE_LAT_ONCE=1): the latents converted once (the LUT scatter into the replicated view) and the pool filled by
+    copy_offs from the view (source start = the id table's header word, device data): the same pool rows and views as two
+    conversions (test_kv_cache_append_every_chip's checks), one scatter_lut + one copy_offs a write, no paged_scatter_rows
+    """
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+
+    monkeypatch.setenv("PONE_STORE_LAT_ONCE", "1")
+    monkeypatch.setenv("PONE_STORE_IDS_DATA", ids_data)
+    monkeypatch.setattr(PS, "copy_offs", _fake_copy_offs(fk))
+    fk.calls.clear()
+    test_kv_cache_append_every_chip(fk, monkeypatch, 1024)
+    kinds = [c[0] for c in fk.calls]
+    assert kinds.count("copy_offs") >= 16 and "paged_scatter_rows" not in kinds, sorted(set(kinds))

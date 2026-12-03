@@ -471,8 +471,17 @@ class KVCache:
             break  # (the sources share the piece's shapes)
 
     def warm(self):
-        """Every append program (each chunk size and ratio: zeros at entry 0), before rel7's first capture."""
+        """Every append program (each chunk size and ratio: zeros at entry 0) and, under PONE_STORE_LAT_ONCE, the pool copy from
+        the view (copy_offs, the store's latx tables as warm() left them: all SKIP, nothing moves), before rel7's first capture.
+        """
         ttnn, st = self.ttnn, self.store
+        from models.demos.blackhole.deepseek_v41_flash.tt import p_store as _ps
+
+        if _ps.lat_once():
+            for (kind, r, S), t in st._ids.items():
+                if kind == "latx":
+                    L = next(x for x, rr in SRC_RATIO.items() if rr == r)
+                    _ps.copy_offs(st.pool.pool, self.buf[L], t, int(S) // int(r), base=0, n_cores=st._scatter_cores())
         for L in self.buf:
             for n in sorted({int(S) // int(SRC_RATIO[L]) for S in st.sizes}):
                 if n > self.E[L]:

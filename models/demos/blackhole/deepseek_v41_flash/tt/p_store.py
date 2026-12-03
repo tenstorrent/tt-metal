@@ -296,6 +296,53 @@ class TraceGuard:
         return found
 
 
+HDR = 16  # (copy_offs: the id table's header words; word 0 = the source start row)
+
+
+def lat_once() -> bool:
+    """PONE_STORE_LAT_ONCE=1 (fix 2, default off; needs a KVCache attached): a latent write converts the chunk's rows to fp8 ONCE (the
+    LUT scatter into the replicated view) and fills the pool by a DMA-only raw copy from the view (copy_offs), instead of a second
+    conversion."""
+    return os.environ.get("PONE_STORE_LAT_ONCE", "0") == "1"
+
+
+def copy_offs(dst, src, ids_hdr, n, base=0, n_cores=64, g=8, row_b=512):
+    """dst[ids_hdr[HDR + i] + base] = src[ids_hdr[0] + i] for i < n (paged_kernels/row_copy_offs.cpp: bytes as they are; the source
+    start is device data, so a captured call replays right). ids_hdr uint32 [1, HDR + n] per device; one program per (n, cores).
+    """
+    import ttnn
+    from models.demos.blackhole.deepseek_v41_flash.tt.paged_ops import KDIR, _acc
+
+    md = dst.device()
+    NT = int(ids_hdr.shape[-1])
+    assert NT == HDR + int(n), (NT, n)
+    n_cores = max(1, min(int(n_cores), int(n)))
+    cores = [ttnn.CoreCoord(i % 8, i // 8) for i in range(n_cores)]
+    core_set = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
+    total = ((NT * 4 + 63) // 64) * 64 + g * int(row_b)
+    cb = ttnn.CBDescriptor(
+        total_size=total,
+        core_ranges=core_set,
+        format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.int32, page_size=total)],
+    )
+    ct = [int(n), n_cores, 0, int(row_b), g, HDR] + _acc(ids_hdr) + _acc(src) + _acc(dst)
+    rt = ttnn.RuntimeArgs()
+    for i, c in enumerate(cores):
+        rt[c.x][c.y] = [i]
+    k = ttnn.KernelDescriptor(
+        kernel_source=f"{KDIR}/row_copy_offs.cpp",
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=core_set,
+        compile_time_args=ct,
+        runtime_args=rt,
+        common_runtime_args=[ids_hdr.buffer_address(), src.buffer_address(), dst.buffer_address(), int(base)],
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    prog = ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[cb])
+    prog.custom_program_hash = (0x9B3 << 40) | (hash(tuple(ct)) & ((1 << 40) - 1))
+    return ttnn.generic_op([ids_hdr, src, dst], prog)
+
+
 # ---- the store ----------------------------------------------------------------------------------------------------------
 class PagedPStore(Store):
     """rel7's paged pool + decode key slabs + rings as P's store (write path, ST-1).
@@ -340,6 +387,7 @@ class PagedPStore(Store):
                 assert S % (r * 32) == 0, (S, r)
                 n = S // r
                 self._ids[("lat", r, S)] = self._alloc(n)
+                self._ids[("latx", r, S)] = self._alloc(HDR + n)  # (PONE_STORE_LAT_ONCE: [src0 | 15 x 0 | pool rows])
                 cs, nat = self._key_pages(r, n)
                 if cs:
                     self._ids[("kcs", r, S)] = self._alloc(cs)
@@ -509,6 +557,28 @@ class PagedPStore(Store):
             self._lat_ids(r, S, lo, hi)
             self._key_ids(r, S, lo, hi)
 
+    def _latx_ids(self, r, S, lo, hi):
+        """PONE_STORE_LAT_ONCE: the persistent [1, HDR + n] table of copy_offs: header word 0 = the chunk's first entry e0 (the view
+        row the copy starts at, on every mesh row), then the pool row of every entry (the user's mesh row; SKIP elsewhere).
+        """
+        b = self._bound()
+        n = S // r
+        e0 = int(lo) // r
+        nv = int(hi) // r - e0
+
+        def make():
+            per = mesh_rows_ids(pool_row_ids(self._pages, r, e0, n, nv), self.rows, b.row)
+            hdr = torch.zeros(self.rows, HDR, dtype=torch.int32)
+            hdr[:, 0] = e0
+            return torch.cat([hdr, per], dim=1)
+
+        key, tag = ("latx", r, S), (b.user, int(lo), int(hi))
+        if self._cur.get(key) != tag:
+            self.ttnn.copy_host_to_device_tensor(self._host(make(), dims=(0, None)), self._ids[key])
+            self._cur[key] = tag
+            self.stats["h2d"] += 1
+        return self._ids[key]
+
     def _lat_ids(self, r, S, lo, hi):
         b = self._bound()
         n = S // r
@@ -569,6 +639,21 @@ class PagedPStore(Store):
         n = int(rows_dev.shape[-2])
         assert int(lo) >= b.write_from and int(hi) <= b.total, (lo, hi, b)
         assert int(rows_dev.shape[-1]) == 512, rows_dev.shape
+        if lat_once() and self.kv_cache is not None and self._lut is not None:
+            # (fix 2: ONE conversion, the LUT scatter into the replicated view (every chip, e0 .. e0 + n), then the pool from the
+            # view by a DMA-only copy whose source start is device data (copy_offs: trace-safe); the same bytes as the scatter)
+            self.kv_cache.append(int(layer), rows_dev, int(lo) // r)
+            hdr = self._latx_ids(r, n * r, lo, hi)
+            copy_offs(
+                self.pool.pool,
+                self.kv_cache.view(int(layer)),
+                hdr,
+                n,
+                base=SRC_OFF[int(layer)],
+                n_cores=self._scatter_cores(),
+            )
+            self.stats["latent_writes"] += 1
+            return
         ids = self._lat_ids(r, n * r, lo, hi)
         cast = os.environ.get("PONE_STORE_LAT_CAST", "off")
         if cast != "off" and self.pool.pool.dtype == self.ttnn.fp8_e4m3:
