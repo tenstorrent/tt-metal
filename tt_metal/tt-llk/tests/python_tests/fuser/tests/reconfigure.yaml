@@ -1,3 +1,6 @@
+# skip_for_perf: profiler builds poison PACK_DONE, which a multi-stage fuser pipeline uses (tt-llk#1727).
+skip_for_perf: true
+
 # Three stages that each use different data formats, forcing the unpack, math,
 # and pack pipelines to reconfigure between every stage. Goes from Float16_b
 # through Float16 to Float32.

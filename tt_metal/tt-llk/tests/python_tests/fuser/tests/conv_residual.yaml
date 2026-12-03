@@ -1,3 +1,6 @@
+# skip_for_perf: profiler builds poison PACK_DONE, which a multi-stage fuser pipeline uses (tt-llk#1727).
+skip_for_perf: true
+
 # Convolution with residual add: models a ResNet skip connection.
 # Conv output is added element-wise to the skip input.
 
