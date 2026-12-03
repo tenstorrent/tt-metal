@@ -11,8 +11,10 @@ What the P prefill path in this process does for a request with images, the same
   * piece ends: a piece never ends inside an image span (``piece_end``: VisionBook only places spans that end at or before the piece's end; a piece cut
     inside a span is shortened to the grid boundary below the span; nothing to compute when that is not past its start). P chunks INSIDE a piece may split
     a span: ``chunk_vis`` slices the user's VisionSeq exactly as ``VisionSeq.window`` does;
-  * cache: an image request is bound ``nocommit`` (never resumed from the APC, never published) unless DSV41_APC_IMG_KEYS=1, which stays off for P; the
-    plugin's ``skip_reading_prefix_cache`` for multimodal requests stays (vLLM never reports a hit for them);
+  * cache (rel7 parity, coordinator 12-03): with image keys (DSV41_APC_IMG_KEYS=1, TT_MM_PREFIX_KEYS=1: rel7's catalog) an image request resumes at a
+    hit like text, the image identity in the block keys (apc track); the cached range is never recomputed, so its stripped pixels are not needed.
+    A hit P cannot honour while pixels were stripped is handed back (``prepare_step``'s rejected rows -> cancel_model_hit). Without image keys an
+    image request is bound ``nocommit`` (never resumed, never published) and the plugin skips vLLM's prefix cache for it;
   * Engram DEAD / zero rows and bias_vl: P's side, from the chunk's VisChunk.
 Pure host code: importable without a device (tests/test_p_vision_cpu.py).
 """
@@ -50,37 +52,32 @@ def is_image_request(mm_spans=None, pixel_values=None):
 
 
 def img_keys_on():
-    """``DSV41_P_IMG_KEYS=1`` (default 0; pone PLAN J: off): image requests on P keyed by image identifier. Deliberately NOT rel7's
-    DSV41_APC_IMG_KEYS / TT_MM_PREFIX_KEYS, which rel7's catalog env turns on (rel7 keys image prompts in its own caches).
+    """rel7's ``DSV41_APC_IMG_KEYS`` (its catalog: 1): image requests keyed by image identifier in the prefix cache (rel7 parity, pone PLAN J
+    final design: they resume at a hit like text, the image identity in the block keys - the apc track). 0: image requests served cold.
     """
-    return os.environ.get("DSV41_P_IMG_KEYS", "0") == "1"
+    return os.environ.get("DSV41_APC_IMG_KEYS", "0") == "1"
 
 
 def bind_policy(mm_spans=None, pixel_values=None):
-    """-> {"nocommit": bool, "may_resume": bool} for the request's binding in the paged store / APC. Image requests: nocommit and never resumed
-    (P serves them cold; their pieces still run on P), whatever rel7's DSV41_APC_IMG_KEYS says; DSV41_P_IMG_KEYS=1 (off) would key them instead.
-    """
+    """-> {"nocommit": bool, "may_resume": bool} for the request's binding in the paged store / APC. Image requests with image keys
+    (DSV41_APC_IMG_KEYS=1, rel7's catalog): commit and resume like text (keyed by image identifier and salt). Without image keys: nocommit and never
+    resumed (served cold). Text: commit and resume."""
     img = is_image_request(mm_spans, pixel_values)
     keyed = img and img_keys_on()
     return {"nocommit": img and not keyed, "may_resume": (not img) or keyed}
 
 
-def check_cold_image(p, start, spans, grids, live):
-    """P serves image requests cold. A NEW image request (``live`` False) that starts past 0, or whose pixels vLLM stripped (fewer images with
-    pixels than placeholder spans: the images inside vLLM's prefix hit), means vLLM read its prefix cache for an image request - P would recompute
-    from 0 without those pixels and answer without the images (the 10-31 bug). That needs the plugin's skip_reading_prefix_cache for multimodal
-    requests: TT_MM_PREFIX_KEYS=0 and TT_MM_PREFIX_CACHE=0. Raises ValueError (a configuration error, never served wrong).
+def needs_stripped_pixels(start, spans, grids, live):
+    """Would P compute an image position whose pixels vLLM did not send? vLLM strips the pixels of the images inside its prefix hit (the leading
+    spans: ``len(spans) - len(grids)`` of them; all of them when no pixels came). That is fine when P resumes at the hit (``start`` = the hit: the
+    cached range is never recomputed) and wrong when P computes from below the end of such a span (a lost hit recomputed from 0 would read the
+    placeholder ids: the 10-31 bug). Only a NEW request (``live`` False) is checked: vLLM hits happen at a request's start.
     """
-    if not spans or img_keys_on():
-        return
-    if live:  # (a request already in progress: its first piece was checked; vLLM hits only at a request's start)
-        return
+    if not spans or live:
+        return False
     n_px = 0 if grids is None else len(grids)
-    if int(start) > 0 or (grids is not None and n_px < len(spans)):
-        raise ValueError(
-            f"P vision: image request on user {p} starts at {start} with {n_px} of {len(spans)} images' pixels: vLLM served it a prefix hit, "
-            "but P serves image requests cold (set TT_MM_PREFIX_KEYS=0 and TT_MM_PREFIX_CACHE=0: the plugin's skip_reading_prefix_cache)"
-        )
+    stripped = sorted(spans)[: max(0, len(spans) - n_px)]
+    return any(int(o) + int(n) > int(start) for o, n, *_ in stripped)
 
 
 def tower_update(vbook, requests, mm_spans=None, mesh_device=None, p_inflight=False, sync=None):
@@ -117,20 +114,29 @@ def prepare_step(
     ``items`` [(user, tokens [>= end], start, end)] of the step; ``rows_mm`` [(pixel_values, grids) or (None, None)] per item (``_mm_row``);
     ``mm_spans`` {user: [(offset, length, identifier)]} (``_mm_spans``); ``salts`` [cache_salt or None] per item; ``hit_rows``: item indices that
     start on a prefix hit; ``live_users``: users with a request already in progress (their vision state stays).
+    ``items`` carry the EFFECTIVE starts (a prefix hit the store honours starts at the hit; a lost one at 0).
     -> (items with piece ends cut so no piece ends inside an image span, skipped item indices (nothing to compute before the image),
-        {user: VisionSeq} of the users with images so far). Raises when a request carries images and there is no tower (DSV41_VISION=0).
+        rejected item indices (a hit P cannot honour while vLLM stripped the pixels of images P would then compute: the caller cancels the model
+        hit - prefix_hooks.cancel_model_hit - and has the scheduler restart the request at 0 with all its pixels; never answered from placeholder
+        ids), {user: VisionSeq} of the users with images so far). Raises when a request carries images and there is no tower (DSV41_VISION=0).
     """
     items = list(items)
     if any(pv is not None for pv, _ in rows_mm) and vbook is None:
         raise ValueError("a request carries images but the server was started without image input (DSV41_VISION=1)")
-    skipped = set()
+    skipped, rejected = set(), set()
     if vbook is None:
-        return items, skipped, {}
+        return items, skipped, rejected, {}
     mm_spans = mm_spans or {}
     live_users = set(live_users)
     for i, (p, t, st, e) in enumerate(items):
         pv, gr = rows_mm[i]
-        check_cold_image(p, st, mm_spans.get(p), gr if pv is not None else None, p in live_users)
+        if needs_stripped_pixels(st, mm_spans.get(p), gr if pv is not None else None, p in live_users):
+            rejected.add(i)
+            if log is not None:
+                log(
+                    f"P vision: user {p} piece [{st}, {e}): images inside vLLM's prefix hit have no pixels and P would compute them: hit rejected"
+                )
+            continue
         if pv is None:
             continue
         cut = piece_end(mm_spans.get(p), e, align=align, tokens=t, grids=gr, vbook=vbook)
@@ -153,10 +159,10 @@ def prepare_step(
     reqs = [
         (p, t, e, rows_mm[i][0], rows_mm[i][1], st, None if salts is None else salts[i])
         for i, (p, t, st, e) in enumerate(items)
-        if i not in skipped
+        if i not in skipped and i not in rejected
     ]
     seqs = tower_update(vbook, reqs, mm_spans, mesh_device=mesh_device, p_inflight=p_inflight, sync=sync)
-    return items, skipped, {p: s for p, s in seqs.items() if s is not None}
+    return items, skipped, rejected, {p: s for p, s in seqs.items() if s is not None}
 
 
 def check_shared_ccl(vision, model):

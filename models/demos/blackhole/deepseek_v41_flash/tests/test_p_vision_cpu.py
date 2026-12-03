@@ -190,41 +190,43 @@ def test_chunk_past_the_seq_end_is_text():
 
 
 # ---------------------------------------------------------------------------------------------------- cache policy, keys, salt
-def test_image_requests_are_nocommit_and_never_resume(monkeypatch):
-    monkeypatch.delenv("DSV41_APC_IMG_KEYS", raising=False)
+def test_image_cache_policy_follows_rel7_image_keys(monkeypatch):
+    monkeypatch.delenv("DSV41_APC_IMG_KEYS", raising=False)  # (no image keys: image requests are served cold)
     assert PV.bind_policy([(5, 22, "A")]) == {"nocommit": True, "may_resume": False}
     assert PV.bind_policy(None, pixel_values=torch.zeros(1)) == {"nocommit": True, "may_resume": False}
     assert PV.bind_policy([]) == {"nocommit": False, "may_resume": True}
     assert PV.bind_policy(None) == {"nocommit": False, "may_resume": True}
     monkeypatch.setenv(
         "DSV41_APC_IMG_KEYS", "1"
-    )  # (rel7's catalog env turns it on: P's policy must not follow it - PLAN J)
-    monkeypatch.setenv("TT_MM_PREFIX_KEYS", "1")
-    assert PV.bind_policy([(5, 22, "A")]) == {"nocommit": True, "may_resume": False}
-    monkeypatch.setenv("DSV41_P_IMG_KEYS", "1")  # (P's own switch, off by default: keyed by image identifier)
+    )  # (rel7's catalog: keyed by image identifier, resumed like text - parity)
     assert PV.bind_policy([(5, 22, "A")]) == {"nocommit": False, "may_resume": True}
 
 
-def test_a_vllm_prefix_hit_on_an_image_request_is_refused(monkeypatch):
-    """the 10-31 bug on the P path: vLLM reads its prefix cache for an image request (TT_MM_PREFIX_KEYS=1), strips the pixels of the cached
-    images and starts past 0; P serves image requests cold, so it must refuse (never answer without the images)"""
-    monkeypatch.delenv("DSV41_P_IMG_KEYS", raising=False)
+def test_a_hit_p_cannot_honour_without_pixels_is_handed_back():
+    """the 10-31 bug on the P path: vLLM strips the pixels of the images inside its prefix hit. Resuming at the hit is fine (the cached range is never
+    recomputed); computing such an image (a lost hit recomputed from 0) must hand the hit back to the scheduler, never answer from placeholders
+    """
     toks, pv, grids, spans = _request()
+    (oa, la, _), (ob, lb, _) = spans
     vb = VisionBook(_FakeVision(), IMG, cache_images=0)
+    one_pv, one_gr = pv[8 * 8 :], torch.stack([torch.as_tensor(grids[1])])  # (image A stripped: B's pixels only)
 
-    def refused(items, rows, live=()):
-        try:
-            PV.prepare_step(vb, items, rows, {3: spans}, live_users=live)
-            return False
-        except ValueError:
-            return True
+    def run(items, rows, live=()):
+        out, skipped, rejected, seqs = PV.prepare_step(vb, items, rows, {3: spans}, live_users=live)
+        return rejected
 
-    one = pv[: 8 * 8]  # (image A's pixels only: B's stripped)
-    assert refused([(3, toks, 2048, 4096)], [(pv, grids)])  # (a hit start on a new request)
-    assert refused([(3, toks, 0, 4096)], [(one, torch.tensor([grids[0]]))])  # (pixels stripped)
-    assert refused([(3, toks, 4096, 6000)], [(None, None)])  # (every image inside the hit: no pixels at all)
-    assert not refused([(3, toks, 0, 2048)], [(pv, grids)])  # (cold: fine)
-    assert not refused([(3, toks, 2048, 4096)], [(None, None)], live=(3,))  # (a continuation piece: fine)
+    h = (oa + la) // 512 * 512 + 512  # (a hit past image A, before B)
+    assert run([(3, toks, h, h + 1024)], [(one_pv, one_gr)]) == set()  # (resumed at the hit: A's pixels not needed)
+    assert run([(3, toks, 0, 4096)], [(one_pv, one_gr)]) == {0}  # (the hit lost, recomputed from 0: A has no pixels)
+    assert (
+        run([(3, toks, ob + lb + 64, ob + lb + 512)], [(None, None)]) == set()
+    )  # (both images inside the honoured hit)
+    assert run([(3, toks, ob, ob + 512)], [(None, None)]) == {0}  # (B stripped but computed)
+    assert run([(3, toks, 0, 2048)], [(pv, grids)]) == set()  # (cold, all pixels)
+    assert run([(3, toks, 0, 2048)], [(one_pv, one_gr)], live=(3,)) == set()  # (a continuation piece: not a vLLM hit)
+    # a rejected row gets no tower work and stays out of the step
+    out, skipped, rejected, seqs = PV.prepare_step(vb, [(3, toks, 0, 4096)], [(one_pv, one_gr)], {3: spans})
+    assert rejected == {0} and seqs == {}
 
 
 def test_image_salt_separates_keys():
@@ -315,7 +317,7 @@ def test_prepare_step_cuts_runs_the_tower_after_the_sync_and_skips():
     vb = Book(_FakeVision(), IMG, cache_images=0)
     items = [(3, toks, 0, ob + 10), (5, text, 0, 2048)]  # (user 3's piece ends inside image B)
     rows = [(pv, grids), (None, None)]
-    out, skipped, seqs = PV.prepare_step(
+    out, skipped, rejected, seqs = PV.prepare_step(
         vb, items, rows, {3: spans, 5: []}, align=512, p_inflight=True, sync=lambda: log.append(("sync",))
     )
     assert log == [("sync",), ("tower", [3, 5])]
@@ -324,7 +326,7 @@ def test_prepare_step_cuts_runs_the_tower_after_the_sync_and_skips():
     # a piece with nothing before the image: skipped, no tower work for it
     log.clear()
     vb2 = Book(_FakeVision(), IMG, cache_images=0)
-    out, skipped, seqs = PV.prepare_step(
+    out, skipped, rejected, seqs = PV.prepare_step(
         vb2, [(3, toks, ob - 20, ob + 10)], [(pv, grids)], {3: spans}, align=512, live_users=(3,)
     )  # (a continuation piece)
     assert skipped == {0} and seqs == {} and log == []
@@ -338,7 +340,7 @@ def test_prepare_step_refuses_images_without_a_tower_and_drops_state_on_a_hit():
     except ValueError:
         refused = True
     assert refused
-    assert PV.prepare_step(None, [(3, toks, 0, 100)], [(None, None)]) == ([(3, toks, 0, 100)], set(), {})
+    assert PV.prepare_step(None, [(3, toks, 0, 100)], [(None, None)]) == ([(3, toks, 0, 100)], set(), set(), {})
     vb = VisionBook(_FakeVision(), IMG, cache_images=0)
     vb.update_many([(3, toks, toks.numel(), pv, grids, 0)], mm_spans={3: spans})
     assert vb.get(3) is not None
