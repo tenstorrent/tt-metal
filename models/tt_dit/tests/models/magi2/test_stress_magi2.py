@@ -269,7 +269,7 @@ def test_moe_kernels_repeat(mesh_device):
     x_all = layout.replicated(torch.randn(1, hl, N, d, generator=gen), dtype=ttnn.bfloat16)
     wl = layout.replicated(_zipf_routing(hl, N, e, ec, core.top_k, 1.2, gen))
     r = Routed(core, x_all, wl)
-    loads = ttnn.to_torch(ttnn.get_device_tensors(r.counts)[0]).reshape(-1)
+    loads = ttnn.to_torch(ttnn.get_device_tensors(r.counts)[0]).reshape(-1).to(torch.int64)
     logger.info(f"routing: rows {int(loads.sum())}, max load {int(loads.max())}, empty experts {int((loads == 0).sum())}")
     idx = expert_kernel.check_index(wl, r.x_row_index, r.counts, hl, ec, N)
     logger.info(f"STRESS INDEX CHECK (zipf 1.2): {idx}")
