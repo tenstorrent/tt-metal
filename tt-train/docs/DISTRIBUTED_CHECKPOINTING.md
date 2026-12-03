@@ -155,7 +155,8 @@ that no loading rank needs half of (one split over three or more ranks) is read 
 readers, which rank 0 elects; and a chunk that is its one destination shard, as in a same-world load, is read straight
 into that shard's host array. Otherwise each overlap is read as contiguous runs of a sub-box. The live model and
 optimizer are untouched until every check that needs no device has passed: keys, shapes, dtypes, layouts, optimizer
-param groups, the TP split of fused-looking weights, data file sizes, and the train state.
+param groups, the TP split of fused-looking weights, the declared segments of fused weights, data file sizes, and the
+train state.
 
 ---
 

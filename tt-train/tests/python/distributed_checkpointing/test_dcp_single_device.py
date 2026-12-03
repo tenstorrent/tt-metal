@@ -19,7 +19,7 @@ import weakref
 import numpy as np
 import pytest
 import ttnn
-from dcp_shards import assert_same_shards, assert_some_differ, model_shards, optimizer_shards
+from dcp_shards import assert_every_key_differs, assert_same_shards, assert_some_differ, model_shards, optimizer_shards
 from tp_block import make_adamw, train_step
 
 import ttml
@@ -27,6 +27,7 @@ import ttml.distributed_checkpointing as dcp
 from ttml.distributed_checkpointing import _load, _save
 from ttml.distributed_checkpointing._coordinator import Election, PlanPart, ResultPart
 from ttml.distributed_checkpointing._layouts import FusedSegments
+from ttml.distributed_checkpointing._state_dict import collect_model
 from ttml.modules import AbstractModuleBase, LinearLayer, Parameter
 
 pytestmark = [pytest.mark.requires_device, pytest.mark.timeout(900)]
@@ -93,7 +94,12 @@ def test_a_fused_weight_loads_only_into_the_segments_it_was_saved_with(tmp_path,
 
     same = _FusedKV(("k", "v"))
     same_opt = make_adamw(same.parameters())
+    # Two steps: this loss's gradient for the bias is a constant, so after one step its moments would already equal
+    # the saved ones and the comparison below could not tell whether the load placed them.
     train_step(same, same_opt, DIM, input_scale=0.5)
+    train_step(same, same_opt, DIM, input_scale=0.5)
+    assert_every_key_differs(model_shards(same.parameters()), model_shards(model.parameters()))
+    assert_every_key_differs(optimizer_shards(same_opt)[0], optimizer_shards(opt)[0])
     dcp.load(path, model=same, optimizer=same_opt)
     assert_same_shards(model_shards(same.parameters()), model_shards(model.parameters()))
     assert_same_shards(optimizer_shards(same_opt)[0], optimizer_shards(opt)[0])
@@ -137,6 +143,7 @@ def test_a_linear_layer_names_its_fused_segments_and_keeps_them_when_pickled(exp
     copy.__setstate__(state)
     assert copy.weight.checkpoint_layout == {"fused": (2, segments)}
     assert copy.bias.checkpoint_layout == {"fused": (3, segments)}
+    assert {lt.info.fused for lt in collect_model(copy)} == {FusedSegments(d, ("k", "v"), (DIM, DIM)) for d in (2, 3)}
     assert_same_shards(model_shards(copy.parameters()), model_shards(layer.parameters()))
 
 
