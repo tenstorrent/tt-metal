@@ -1,6 +1,8 @@
 """pone perf-trace G1 harness: P layers captured ONCE at one start and replayed at OTHER starts (the position-independence
 gate). Per layer subset n (TR_SUBSETS, e.g. 1,2,3,21: layers 0..n-1; a bisect: the first failing n names the layer):
-  1. one state for every start (sized for the largest), every start's eager output (WARM runs, the last kept on the host);
+  1. one state for every start (sized for the largest); every chunk at a gate start s follows its PREDECESSOR [s - chunk, s)
+     (eager, a request start there: the window truncated at s - chunk), as serving runs a continued chunk: its carry
+     from the ring the predecessor wrote; every start's eager output (WARM + 1 runs, the last kept on the host);
   2. capture at starts[0] (after SETTLE runs): the layer stack reading FIXED inputs (the embedding of the chunk, the
      Engram rows: persistent tensors), every per-chunk value from device data (PONE_P_TRACE=1: ChunkScalars, written by
      begin_chunk; the converted call sites);
@@ -94,17 +96,22 @@ def test_pone_trace2(mesh_device, device_params):
 
     g = torch.Generator().manual_seed(91)
     toks = {s: torch.randint(100, 120000, (chunk,), generator=g, dtype=torch.int64) for s in starts}
+    toks_prev = {s: torch.randint(100, 120000, (chunk,), generator=g, dtype=torch.int64) for s in starts}
     state = model.new_state(max(starts) + chunk)
     fixed = {}  # layer -> the captured Engram row tensor (persistent)
     live = {}  # this chunk's Engram rows (from begin_chunk)
 
     native = bool(getattr(model, "_engram_share", None))  # PONE_P_TRACE=1 + HOST_HIDE: load-time Engram inputs
 
-    def prepare(s):
+    def prepare(s, prev=False):
         """host half of a chunk at s: begin_chunk (Engram rows + chunk scalars); without the load-time Engram inputs
-        the rows are taken out of the model (and cloned from FIXED copies inside the capture)"""
-        model.steady_state(s)
-        begin_chunk(model, toks[s], s, last=False)
+        the rows are taken out of the model (and cloned from FIXED copies inside the capture). ``prev``: s is the
+        predecessor chunk of a gate start (its own tokens; a request start there: the window truncated at s)"""
+        model.steady_state(None)  # (the normal path: the carry from the ring the predecessor chunk wrote)
+        if prev:
+            model.begin_chunk(toks_prev[s + chunk], s, last=False, replay=True)
+        else:
+            begin_chunk(model, toks[s], s, last=False)
         if hasattr(model, "wait_engram"):
             model.wait_engram()
         if native:  # (the model's own take_engram_rows reads its load-time share buffers)
@@ -153,14 +160,26 @@ def test_pone_trace2(mesh_device, device_params):
                 h = h2
             return h
 
+        def run_prev(s):
+            """the predecessor chunk [s - chunk, s), eager: a continued chunk at s then reads its carry from the ring
+            [s - 128, s) this chunk wrote (the serving order), and the history it wrote"""
+            saved = dict(fixed)
+            fixed.clear()
+            prepare(s - chunk, prev=True)
+            hp = model.embed(toks_prev[s])
+            model.free(fwd(s - chunk, hp))
+            model.free(hp)
+            fixed.update(saved)
+
         try:
             # 1. eager reference per start
             ref, eager_ms = {}, {}
             for s in starts:
                 ws = []
                 for k in range(WARM + 1):
-                    prepare(s)
                     fixed.clear()
+                    run_prev(s)
+                    prepare(s)
                     h0 = model.embed(toks[s])
                     tw = time.time()
                     out = fwd(s, h0)
@@ -173,6 +192,7 @@ def test_pone_trace2(mesh_device, device_params):
                 eager_ms[s] = round(statistics.median(ws[1:]), 2)
             # 2. capture at starts[0]: fixed embedding + Engram rows (persistent copies of this chunk's)
             s0 = starts[0]
+            run_prev(s0)
             prepare(s0)
             h0f = model.embed(toks[s0])
             fixed.clear()
@@ -181,12 +201,16 @@ def test_pone_trace2(mesh_device, device_params):
             settle, quiet = 0, 0
             while quiet < SETTLE and settle < 40:
                 before = n_seen()
+                if settle:
+                    run_prev(s0)
+                    prepare(s0)
                 model.free(fwd(s0, h0f))
                 settle += 1
                 quiet = quiet + 1 if n_seen() == before else 0
+            run_prev(s0)
             ttnn.synchronize_device(md)
             t_0 = _mib(md, ttnn.BufferType.TRACE)
-            prepare(s0)  # (the chunk scalars of s0 again: the settle runs did not change them; host only)
+            prepare(s0)
             tid = ttnn.begin_trace_capture(md, cq_id=0)
             try:
                 tout = fwd(s0, h0f)
@@ -197,24 +221,17 @@ def test_pone_trace2(mesh_device, device_params):
             # 3. replay at every start
             eq, traced_ms = {}, {}
             for s in starts[1:] + [s0]:
-                # one eager chunk at s first: the state a chunk leaves for the next (each layer's kept window tail = the
-                # carry the next run reads, steady_state) is then s's own, as for ref[s] (WARM + 1 runs at s)
-                saved = dict(fixed)
-                fixed.clear()
-                prepare(s)
-                h0 = model.embed(toks[s])
-                model.free(fwd(s, h0))
-                model.free(h0)
-                fixed.update(saved)
-                prepare(s)
-                h0 = model.embed(toks[s])
-                ttnn.copy(h0.streams if hasattr(h0, "streams") else h0, h0f.streams if hasattr(h0f, "streams") else h0f)
-                model.free(h0)
-                if not native:
-                    for i, t in live.items():
-                        ttnn.copy(t, fixed[i])
                 ws = []
-                for k in range(RUNS):
+                for k in range(RUNS):  # (each replay after its own predecessor chunk: the ring holds s's carry)
+                    run_prev(s)
+                    prepare(s)
+                    h0 = model.embed(toks[s])
+                    ttnn.copy(h0.streams if hasattr(h0, "streams") else h0, h0f.streams if hasattr(h0f, "streams") else h0f)
+                    model.free(h0)
+                    if not native:
+                        for i, t in live.items():
+                            ttnn.copy(t, fixed[i])
+                    ttnn.synchronize_device(md)
                     tw = time.time()
                     ttnn.execute_trace(md, tid, cq_id=0, blocking=False)
                     ttnn.synchronize_device(md)
