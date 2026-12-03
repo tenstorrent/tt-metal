@@ -53,19 +53,38 @@ ttnn::device_operation::ProgramArtifacts SparseMatmulMultiCoreReuseMcast1DSpecFa
     const uint32_t batchA = operation_attributes.is_input_a_sparse ? 1u : get_batch_size(ashape);
 
     const auto nnz = operation_attributes.nnz;
-    // Compact output packs only the nnz active groups, in mask order. Detected as the device op and the
-    // ProgramDescriptor factory detect it: by shape, [1, nnz, M, N].
-    const bool compact_output =
-        nnz.has_value() &&
-        output.logical_shape() == ttnn::Shape{1U, nnz.value(), a.logical_shape()[-2], b.logical_shape()[-1]};
-    const McastIn0Sparsity sparsity_args{
-        .mask = sparsity.mesh_tensor(),
-        .batchB = batchB,
-        .num_batch_compute = nnz.value_or(static_cast<uint32_t>(sparsity.logical_volume())),
-        .get_batch_from_reader = !nnz.has_value(),
-        .bcast_A = !operation_attributes.is_input_a_sparse,
-        .compact_output = compact_output,
-    };
+    const bool bcast_A = !operation_attributes.is_input_a_sparse;
+    const McastIn0Sparsity sparsity_args = [&]() -> McastIn0Sparsity {
+        // Indexed/gather mode: `indices` lists the groups to compute, and the prefetcher streams exactly those,
+        // in list order (the device op queues it with an index-list selector over the same tensor). Every
+        // listed group is computed, into compact output slot i, so the kernels loop num_active times with no
+        // per-slot validity; the id list takes the sparsity slot, which no kernel reads as a mask in this mode.
+        if (const Tensor* indices = sparse_matmul_indices(operation_attributes, tensor_args)) {
+            const auto num_active = static_cast<uint32_t>(indices->logical_volume());
+            return {
+                .mask = indices->mesh_tensor(),
+                .batchB = batchB,
+                .num_batch_compute = num_active,
+                .get_batch_from_reader = false,
+                .bcast_A = bcast_A,
+                .compact_output = false,
+                .num_active = num_active,
+            };
+        }
+        // Compact output packs only the nnz active groups, in mask order. Detected as the device op and the
+        // ProgramDescriptor factory detect it: by shape, [1, nnz, M, N].
+        const bool compact_output =
+            nnz.has_value() &&
+            output.logical_shape() == ttnn::Shape{1U, nnz.value(), a.logical_shape()[-2], b.logical_shape()[-1]};
+        return {
+            .mask = sparsity.mesh_tensor(),
+            .batchB = batchB,
+            .num_batch_compute = nnz.value_or(static_cast<uint32_t>(sparsity.logical_volume())),
+            .get_batch_from_reader = !nnz.has_value(),
+            .bcast_A = bcast_A,
+            .compact_output = compact_output,
+        };
+    }();
 
     return reuse_mcast_1d_optimized_helpers::create_sparse_mcast_in0_artifacts(
         a,

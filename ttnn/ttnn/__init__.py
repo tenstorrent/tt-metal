@@ -634,6 +634,11 @@ experimental.rgb_to_yuv = rgb_to_yuv
 experimental.yuv_bt601_coefficients = yuv_bt601_coefficients
 experimental.yuv_bt709_coefficients = yuv_bt709_coefficients
 
+# Tensor prefetcher: how a queue_tensor_prefetcher_request selector picks a grouped weight's groups
+from ttnn._ttnn.operations.experimental import TensorPrefetcherSelectorMode
+
+experimental.TensorPrefetcherSelectorMode = TensorPrefetcherSelectorMode
+
 # Sparse KV dispatch: which of a requester's needed rows a dispatch sends
 from ttnn._ttnn.operations.experimental import SparseKvDispatchPart
 
