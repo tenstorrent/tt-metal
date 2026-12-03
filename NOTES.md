@@ -1,6 +1,7 @@
 # Task #1187 notes (Sulphur 3 at 50 steps: which speed defaults move the hedgehog cut)
 
-Rewritten 23:20 PST 2026-12-02 at the hand-off of run 4412 (first written in run 4344). Times are PST.
+Rewritten 23:20 PST 2026-12-02 at the hand-off of run 4412 (first written in run 4344); the resume section added
+04:42 PST 12-03 (run 4476). Times are PST.
 
 ## Verdict so far (run 4384): NO default change
 
@@ -41,6 +42,15 @@ Rewritten 23:20 PST 2026-12-02 at the hand-off of run 4412 (first written in run
     (`clips/s3-ex4s-10-f49-bq-s44.mp4`, 2.40 s a forward), NOT measured yet.
   - arms bf (FF up at HiFi4) and bx (SDPA at HiFi4): not rendered.
 - Box budget: jobs 330, 331, 332, 341, 355, 359 = 6 of 8 jobs, 35.0 of 60 box-minutes. bf and bx are the last two.
+
+## Resumed 04:39 PST 12-03 (run 4476): the order is answered, stage 2b runs
+
+- The probe passed 04:37 PST (`/home/smarton/fasth3/private/urgent-2698-answered` exists). Before the launch, read
+  only: blx04 broker up and not held, no live stream, the Sulphur 3 leaf and `out/s3.{b,bh,bq,d}` still there.
+- `stage2b-1187` launched detached 04:39 PST (log `tt-project/state/runs/4476/stage2b-1187.log`, rc beside it).
+  Chain c1187bf took up cancelled job 364 as "no try" and submits again once the job then running (414, another
+  project's) ends; t1200's job 417 is ahead in the line. Step 0 below is done: go on from step 1 when
+  `ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/4476/stage2b-1187.rc` passes.
 
 ## Next steps, in order
 
