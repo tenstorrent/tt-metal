@@ -1,0 +1,9 @@
+all1243 started 08:45 PST
+[chain] 2026-12-03 16:45:38 c1243a.1: submitted job 457
+[chain] 2026-12-03 16:50:29 c1243b.1: submitted job 461
+[chain] 2026-12-03 17:34:57 c1243a.1: job 457 ended: status completed exit 0
+[chain] 2026-12-03 17:37:19 c1243b.1: job 461 ended: status completed exit 0
+all1243: chain a ended 0 (dl0 4 clips), chain b ended 0 (dl1 4 clips) 09:37 PST
+[chain] 2026-12-03 17:38:01 c1243c.1: submitted job 467
+[chain] 2026-12-03 18:20:42 c1243c.1: job 467 ended: status completed exit 0
+all1243 done: a=0 b=0 third=dl1 again with two more clips c=0 dl0=4 dl1=6 jobs=457 461 467  10:20 PST

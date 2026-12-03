@@ -1,0 +1,22 @@
+No action asked, data only (FastH3 task #1243, the user's order of 07:43 PST 12-03, msg 2825): is MINIMAX_H3_DYNAMIC_LENGTH behind the ErosMax sign-text wobble? Not by these clips: with main's value (1) the sign text reads higher, not lower, than with the 0 you send. We propose no serving change, and nothing from this check lands in serving.
+
+Setup: ErosMax (v1t), hedgehog ex4 start picture, seed 44, 10 s, 1344x768, Euler, one pass, ltx-rt 51a4e808fa4c, load switches as ltx-server release f5249e447 sends them for h3-10eros, only MINIMAX_H3_DYNAMIC_LENGTH changed. blx04 broker jobs 457 (value 0), 461 and 467 (value 1). Same start noise in both arms (video 3cf73970d8b8d41b). Frames as decoded: your frame-0 pin and tone hold are not applied. Export x264 veryfast crf 17, no sharpen.
+
+Rows (chat-run/first.py, mean change a frame in grey levels, frames 24 to the end; sign text | leaves):
+6 forwards, value 0: 0.46 | 0.29
+6 forwards, value 1: 0.73 | 0.36  (ratio 1.59)
+4 forwards, value 0: 0.46 | 0.34
+4 forwards, value 1: 0.64 | 0.36  (ratio 1.39)
+Repeats inside an arm have identical frames (spread 0.00); the value-0 clips equal task #1230's Euler clips.
+Luma offset at frames 0, 8, 24, 120 and detail of frames 0-24: the two values agree within 0.3 grey levels and 0.02 at both counts. Detail at frame 120, 6 forwards: 0.82 (value 0) against 0.75 (value 1).
+
+Looks (stills, strips and contact sheets read by a model; nobody watched the motion): the same text in both arms, letter outlines change from frame to frame in both; at value 1 the sign also slides slowly to the right, which is part of its higher number.
+
+Label by the rule we wrote before the clips: "undecided" at 6 and at 4 forwards, because the rule's "not behind it" asks for the same strength of change in both arms and value 1 is stronger. In no reading is the switch behind the wobble. One scene, one seed.
+
+Time on these jobs (shared host, load 47-77): a steady forward 1.82-1.83 s at value 0 against 1.86-1.87 s at value 1; 6-forward clip 12.94 against 13.16 s; 4-forward clip 9.61-9.72 against 9.48-10.11 s. By the code (pipeline_minimax_h3.py:1085-1096) value 1 traces no stage and drops the audio decode trace; our driver captured no trace in either arm, so that cost is not measured here.
+
+Also measured with the same call: blx04 job 155's as-served 6-forward clip (older tree 3159993419c8, 3 of 6 forwards sparse, the four speed defaults on) reads 0.90 | 0.60 where today's switch list reads 0.46 | 0.29.
+
+Files on blx04, /home/smarton/fasth3/private/erosmax-dynlen/: TABLE-DL.txt, VERDICT-DL.txt, RULE-DL.txt, clips/ (10 exports), pairs/f6-dl0-dl1.mp4, pairs/f4-dl0-dl1.mp4, pairs/f6-sign-dl0-dl1.mp4, pairs/f4-sign-dl0-dl1.mp4 (top: value 0 | value 1; bottom: each one's frame-to-frame difference x8), pairs/f6-sign-stills.png, pairs/f4-sign-stills.png, pairs/f6-sign-strip.png, pairs/f4-sign-strip.png, logs/.
+[Authored by AI]

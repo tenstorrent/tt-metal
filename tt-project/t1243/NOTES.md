@@ -1,6 +1,6 @@
 # task #1243 notes (ErosMax sign-text wobble against MINIMAX_H3_DYNAMIC_LENGTH)
 
-State at 08:56 PST 2026-12-03.
+State at 10:44 PST 2026-12-03: finished (run 4566). Nothing runs, nothing waits.
 
 ## Done
 - RULE-DL.txt written and committed before any clip (26637b3d2b42).
@@ -11,28 +11,30 @@ State at 08:56 PST 2026-12-03.
 - Scripts: drive_t1243.py, run1243.sh, prep1243.sh, blx04-submit.sh, chain1243.sh, all1243.sh (the three jobs),
   post1243.sh (exports, measures, pairs, stills, table), look1243.py, rows1243.py, after1243.sh (waits, then post).
 
-## Running
-- Detached `chain1243` (run folder 4540, pid 2498231) = all1243.sh. It queued
-  blx04 job 457 = value 0 (label dl0) at 08:45 PST and blx04 job 461 = value 1 (label dl1) at 08:50 PST;
-  plan of each: 6 forwards, 4 forwards, then each again (-r2), from the same noise.
-  After both end it submits one third job (c1243c): dl0's rest if job 457 was cut by the clock (done-file 16),
-  else dl1 again with a third repeat. Never more than 3 jobs. It writes all1243.done when all ended.
-  Done-file values of a chain (c1243a.done ...): 0 plan kept; 16 cut by clock or preempt, part kept; 1 job failed;
-  99 device fault (a .safety_stop file: stop, no more jobs); 11 box not healthy for 8 h; 13 input check failed.
-- Detached `post1243` (pid 2673238) = after1243.sh: waits for all1243.done, then runs
-  `fasth3-cpu bash post1243.sh` (log: post1243.log here). No device.
+## Jobs (all ended)
+- blx04 job 457 = value 0 (label dl0), 4 clips, ended 09:35 PST; blx04 job 461 = value 1 (dl1), 4 clips, ended 09:37 PST;
+  blx04 job 467 = value 1 again in a new process, 2 more clips, ended 10:20 PST. Three jobs, the limit. No failed job.
+- post1243.sh made the exports, rows, pairs and TABLE-DL.txt (post1243.log, rc 0, about 10:29 PST).
 
-## Next step at the wake
-1. `cat all1243.done all1243.log`; for a failed job quote the last 20 lines and first error line of
-   /var/log/tt-device-broker/*_<id>.log before naming a cause.
-2. Read /home/smarton/fasth3/private/erosmax-dynlen/TABLE-DL.txt (if post1243.log shows no table, run
-   `tt-project/harness/bin/fasth3-cpu bash tt-project/t1243/post1243.sh` by hand).
-3. Look before quoting a number: pairs/f6-sign-stills.png, f6-sign-strip.png, f6-diff-mean.png (and f4-*), and
-   frames of pairs/f<N>-dl0-dl1.mp4 and f<N>-sign-dl0-dl1.mp4. Then the verdict per forwards count by RULE-DL.txt.
-4. Check the noise sha is the same in both arms (video 3cf73970d8b8d41b).
-5. Delete the lossless frames /home/smarton/fasth3/data/t1243/out/dl0/*.yuv and out/dl1/*.yuv once measured (look first).
-6. One `ttp note --to sulphur` (data only; no serving change proposed before the 11:00 PST demo; under 4,000 chars).
-7. `ttp obligation receipt o476 "<table path, pair paths>"`; hand-off lines V, F, L, C, S, Q, X.
+## Result (rows: /home/smarton/fasth3/private/erosmax-dynlen/TABLE-DL.txt; reading: VERDICT-DL.txt, copy here)
+- Same start noise in both arms at both counts (video 3cf73970d8b8d41b); repeats have identical frames; the value-0 clips
+  equal task #1230's.
+- Sign text (first.py): 6 forwards 0.46 (value 0) against 0.73 (value 1), ratio 1.59; 4 forwards 0.46 against 0.64,
+  ratio 1.39. Leaves 0.29/0.36 and 0.34/0.36. Luma and detail of frames 0-24 equal.
+- Looks (read by a model, nobody watched the motion): same text in both arms, outlines change in both; value 1 stronger
+  and the sign slides slowly to the right.
+- By RULE-DL.txt as written: not "behind it" at either count; the label is "undecided" at both, because the "not behind
+  it" clause "same kind and strength of change in both arms" is not met (value 1 is worse). The rule was not changed.
+- Cost on these jobs: +0.03-0.04 s a forward at value 1; 6-forward clip 12.94 against 13.16 s. No trace captured in
+  either arm, so the trace cost is from the code only.
+- The 0.90 (job 155, first.py, older tree and switch list) against 0.37-0.41 (task #1230's method.py rows; first.py reads
+  the same clips 0.44-0.46): squared in VERDICT-DL.txt.
+
+## Clean-up done
+- Lossless frames deleted; the data folder /home/smarton/fasth3/data/t1243 removed and ledger entry #7195 closed. The
+  jobs' logs and per-clip records were copied to /home/smarton/fasth3/private/erosmax-dynlen/logs/ first.
+- The output folder stays (ledger entry #7196, until 12-17).
+- One note to sulphur sent 10:43 PST (b74a46f8f5dfbd16; text in note-sulphur.txt): data only, no serving change proposed.
 
 ## For the hand-off's X line
 - Serving's frame-0 pin and tone hold (host side) were not applied; nobody watched the motion (stills and strips read by a model).

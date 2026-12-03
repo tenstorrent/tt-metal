@@ -1,0 +1,62 @@
+VERDICT-DL.txt of task #1243, written 2026-12-03 about 10:40 PST, after TABLE-DL.txt and after the looks. Read by RULE-DL.txt
+as written (commit 26637b3d2b42, 08:08 PST, not changed since). Rows: TABLE-DL.txt. Looks: pairs/.
+
+The pairs
+6 forwards and 4 forwards: both arms from the same start noise (video 3cf73970d8b8d41b, audio 2661cf4b2d127018), same tree
+(ltx-rt 51a4e808fa4c) and same switch list apart from MINIMAX_H3_DYNAMIC_LENGTH. The logs name the path: value 0 "denoise
+path: bucketed" (75,666 rows padded to 76,800), value 1 "denoise path: dynamic length" (padded to 75,776). Main's value is 1.
+Both are pairs. Repeat spread 0.00: this task's value-0 clips have the same frames as task #1230's, and every repeat inside
+an arm has the same frames as its first clip (also across two processes at value 1).
+
+Numbers (chat-run/first.py, sign text, grey levels a frame, frames 24 to the end)
+6 forwards: value 0 0.46, value 1 0.73, ratio 1.59, gap 0.27. Leaves 0.29 and 0.36.
+4 forwards: value 0 0.46, value 1 0.64, ratio 1.39, gap 0.18. Leaves 0.34 and 0.36.
+Value 1 is higher in every quarter of the clip (6 forwards 0.68-0.76 against 0.42-0.47; 4 forwards 0.63-0.66 against 0.45-0.48).
+
+Looks (stills f*-sign-stills.png at frames 24, 60, 120, 180, 240; strips f*-sign-strip.png; mean of the difference video
+f*-diff-mean.png; eight frames in a row f*-sign-frames100-107.png). Read by the worker, a model. Nobody watched the motion.
+- Both arms spell the same text at every still (GREEAPIL / GREANEID / HOMNEL / HOME): no change to other text in one arm only.
+- The letter outlines change from frame to frame in both arms, at 6 and at 4 forwards: the text wobbles in both crops.
+- At value 1 the change in the sign window is stronger, and the strips show the sign sliding slowly to the right through
+  the clip (slanted lines; a little less at 4 forwards). At value 0 the sign stays in place (straight lines). Part of
+  value 1's higher number is this slide, not letter wobble; the two were not separated by number.
+The number and the looks say the same thing: value 1 is not steadier than value 0.
+
+Verdict per forwards count
+"the switch is behind the wobble": no, at 6 and at 4 forwards. It needs ratio 0.70 or lower; the ratios are 1.59 and 1.39.
+"not behind it": two of its three conditions are met at both counts (ratio 0.90 or higher; the text wobbles in both
+    crops). The third, "the same kind and strength of change in both arms", is not: value 1 is stronger and adds the slide.
+"undecided": this is what the rule as written gives at 6 and at 4 forwards ("anything else"), for that one reason. The
+    rule has no line for "main's value is worse".
+What the data says without the label: switching MINIMAX_H3_DYNAMIC_LENGTH from 0 to main's value does not remove or
+reduce the sign-text wobble on this clip; the sign text reads 59% higher at 6 forwards and 39% higher at 4. Serving's
+value 0 is the steadier of the two here. What stays open is only whether value 1 is truly worse or just different: one
+scene, one seed.
+Against LightX2V (relayed 0.14-0.17, not re-measured): neither value comes near it (0.46 and 0.64-0.73).
+
+Coordinator's question (08:54 PST): is the gap between the two values larger than the spread between the existing
+as-served clips of the same request?
+6 forwards: no. Gap 0.27; the two existing clips read 0.46 (task #1230, today's serving list) and 0.90 (blx04 job 155,
+older tree 3159993419c8, 3 of 6 forwards sparse, the four speed defaults on): spread 0.44. Those two differ in settings,
+so that spread is not a repeat spread; clips repeated with the same settings are identical (0.00).
+4 forwards: only one existing clip (0.46), so no spread to compare with. Gap 0.18.
+
+The 0.90 against 0.37-0.50
+Same first.py call on every clip, same window, same request (ex4 start picture, seed 44, 10 s, 1344x768), 6 forwards:
+blx04 job 155's clip 0.90; task #1230's Euler clip 0.46 (8 forwards 0.44, 4 forwards 0.46, from task #1230's own
+first-v1t.txt). What differs between 0.90 and 0.46 is the tree and the switch list (3159993419c8 with 3 of 6 forwards
+sparse and the four speed defaults on, against 51a4e808fa4c with them off). Forwards, tool and region are the same.
+Export: the three files' x264 headers carry the same settings (crf 17, 1344x768, 243 frames); whether job 155's export
+ran a sharpen step is not in its records (turbo-sampler/TABLE.txt, CELLS.txt) and was not checked. Job 155's start
+noise hash was not compared with this task's.
+The 0.37-0.41 are task #1230's rows-v1t.txt, made with chat-run/method.py: sign text 0.38, 0.38, 0.40 and still pixels
+0.37, 0.38, 0.41 at 8, 6, 4 forwards. method.py removes the whole frame's mean step, first.py the window's own; on the
+same clip method.py reads 0.38 where first.py reads 0.46, and it reads job 155's clip 0.76.
+The chat's 0.42-0.50: task #1230's first.py rows for its Euler clips are 0.43-0.46 (first-v1t.txt), inside that range.
+No 0.50 row was found in task #1230's files; where the chat's upper end comes from was not traced.
+
+Where the records are (added 10:42 PST)
+The jobs' logs and per-clip records (run.log, renders.jsonl, setup.jsonl, one json per clip) are in logs/dl0 and logs/dl1
+of this folder. The lossless frames and the data folder /home/smarton/fasth3/data/t1243 (tree copy, kernel cache copy)
+were deleted after the measures and exports; TABLE-DL.txt's lines 50-58 still name paths there. blx04 broker jobs: 457
+(value 0), 461 and 467 (value 1).
