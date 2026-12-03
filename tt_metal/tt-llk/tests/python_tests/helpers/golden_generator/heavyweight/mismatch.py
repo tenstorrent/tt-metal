@@ -15,10 +15,10 @@ from helpers.format_config import DataFormat
 from helpers.llk_params import format_dict
 from helpers.tile_constants import MAX_TILE_ELEMENTS
 from helpers.utils import (
-    DEFAULT_PCC_THRESHOLD,
     MXFP_COMPARE_PARAMS,
     calculate_pcc,
     mxfp_local_step,
+    pcc_threshold,
     tolerances,
 )
 
@@ -115,7 +115,7 @@ def describe_mismatch(
                 f"{int(over.sum())} are outside atol={tolerance.atol} "
                 f"rtol={tolerance.rtol}. Those are the failures, the rest "
                 f"differ but pass"
-                f"   PCC {pcc:.9f} (threshold {DEFAULT_PCC_THRESHOLD})"
+                f"   PCC {pcc:.9f} (threshold {pcc_threshold(output_format)})"
             )
             lines.append(
                 f"  No lattice model for this output format, so the ranking "

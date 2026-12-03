@@ -15,9 +15,9 @@ import torch
 from helpers.format_config import DataFormat
 from helpers.golden_generator.heavyweight.mismatch import describe_mismatch
 from helpers.utils import (
-    DEFAULT_PCC_THRESHOLD,
     MXFP_COMPARE_PARAMS,
     mxfp_block_aware_compare,
+    pcc_threshold,
 )
 
 N = 64
@@ -106,7 +106,7 @@ def test_a_format_without_a_lattice_counts_the_datums_that_actually_fail():
     report, differ, over = _summary(golden, actual, output_format=DataFormat.Float16_b)
     assert (differ, over) == (2, 1)
     assert "atol=0.05" in report and "rtol=0.05" in report
-    assert f"threshold {DEFAULT_PCC_THRESHOLD}" in report
+    assert f"threshold {pcc_threshold(DataFormat.Float16_b)}" in report
 
 
 def test_the_no_lattice_branch_says_the_ranking_can_mislead():
@@ -173,3 +173,19 @@ def test_a_dest_of_the_wrong_length_says_so_instead_of_vanishing():
     )
     assert "golden dest ignored" in report
     assert f"{N // 2} datums against {N} compared" in report
+
+
+@pytest.mark.parametrize(
+    "output_format",
+    [DataFormat.Float16_b, DataFormat.Bfp8_b, DataFormat.Bfp4_b, DataFormat.Bfp2_b],
+    ids=lambda f: f.name,
+)
+def test_the_report_quotes_the_pcc_gate_that_actually_ran(output_format):
+    """Three formats do not take the default, and they are the block floats,
+    which is the branch this line sits in. Quoting 0.99 at someone debugging a
+    Bfp4_b disagreement points them at a gate that was never applied."""
+    golden = torch.ones(N, dtype=torch.bfloat16)
+    actual = golden.clone()
+    actual[0] = 2.0
+    report = describe_mismatch(golden, actual, output_format=output_format)
+    assert f"threshold {pcc_threshold(output_format)}" in report

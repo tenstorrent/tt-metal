@@ -819,9 +819,33 @@ def result_tensor(res_from_L1, output_format: DataFormat, golden=None) -> torch.
     return torch.tensor(res_from_L1, dtype=format_dict[output_format])
 
 
-#: The PCC gate for an output format with no block-float special case. A module
-#: constant so the mismatch report quotes the gate that actually ran.
+#: The PCC gate for an output format with no block-float special case.
 DEFAULT_PCC_THRESHOLD = 0.99
+
+
+def pcc_threshold(
+    output_data_format: DataFormat, L1_to_L1_iterations: int = 1
+) -> float:
+    """The PCC gate :func:`passed_test` applies to this output format.
+
+    A function rather than a constant because three formats do not take the
+    default, and they are exactly the ones a debugging aid is most likely to be
+    asked about. The mismatch report calls this so it can only ever quote the
+    gate that ran.
+
+    Iterating L1 to L1 more than once accumulates loss, since each run's result
+    is the next one's input. There is no accuracy model for that, so the
+    heuristic is to compound the gate, which bites hardest where the datum is
+    already truncated the most.
+    """
+    if output_data_format == DataFormat.Bfp8_b:
+        return pow(DEFAULT_PCC_THRESHOLD, L1_to_L1_iterations)
+    if output_data_format == DataFormat.Bfp4_b:
+        return 0.97
+    if output_data_format == DataFormat.Bfp2_b:
+        # Bfp2_b has only 1 mantissa bit, so precision is severely limited.
+        return 0.90
+    return DEFAULT_PCC_THRESHOLD
 
 
 def passed_test(
@@ -1247,19 +1271,7 @@ def passed_test(
     else:
         logger.debug("PCC: {:.6f} | format={}", pcc, output_data_format.name)
 
-    target_pcc = DEFAULT_PCC_THRESHOLD
-    # Once we iterate L1-L1 more than once the loss in precision is accumulated because the result from the first run is transferred as input to the next run
-    # We don't have a robust accuracy model to determine exact precision loss from each run and accumulate as such per test, so we use a heuristic
-    #   - This reduction in precision occurs primarily when copying results from the first L1-to-L1 stage, and is further compounded when truncating
-    #     values with less precision (Bfp8_b) and drops below 99% in that case
-    if output_data_format == DataFormat.Bfp8_b:
-        target_pcc = pow(DEFAULT_PCC_THRESHOLD, L1_to_L1_iterations)
-    elif output_data_format == DataFormat.Bfp4_b:
-        target_pcc = 0.97
-    elif output_data_format == DataFormat.Bfp2_b:
-        target_pcc = (
-            0.90  # Bfp2_b has only 1 mantissa bit; precision is severely limited
-        )
+    target_pcc = pcc_threshold(output_data_format, L1_to_L1_iterations)
 
     if custom_pcc_threshold is not None:
         logger.info(
