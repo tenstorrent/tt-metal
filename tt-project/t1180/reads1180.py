@@ -14,7 +14,9 @@ DIMS = ("subject_consistency", "background_consistency", "imaging_quality", "mot
 
 
 def vbench():
-    """Per dimension: both arms' two seeds, their means, and the rule's 'worse' test for arm A."""
+    """Per dimension: both arms' two seeds, their means, and the rule's 'worse' test for arm A.
+
+    Returns the page's lines, the dimensions arm A is worse on and {dimension: (mean A, mean B)} of the scored ones."""
     got = {}
     for log in sorted(VB.glob("*.log")):
         for line in log.read_text().splitlines():
@@ -24,7 +26,7 @@ def vbench():
                 for dim in DIMS:
                     if dim in row:
                         got[(dim, arm, seed)] = row[dim]
-    lines, worse = [], []
+    lines, worse, means = [], [], {}
     for dim in DIMS:
         cells = [got.get((dim, arm, seed)) for arm in "ab" for seed in ("s42", "s44")]
         if None in cells:
@@ -32,19 +34,20 @@ def vbench():
             continue
         a42, a44, b42, b44 = cells
         mean_a, mean_b = (a42 + a44) / 2, (b42 + b44) / 2
+        means[dim] = (mean_a, mean_b)
         margin = max(0.01, abs(b42 - b44))
         is_worse = mean_a < mean_b - margin
         if is_worse:
             worse.append(dim)
         lines.append(f"{dim}: A (ddds) {a42:.4f} / {a44:.4f}, mean {mean_a:.4f}; B (dddd) {b42:.4f} / {b44:.4f}, mean {mean_b:.4f}; "
                      f"margin {margin:.4f}: A {'worse' if is_worse else 'not worse'}")
-    return lines, worse
+    return lines, worse, means
 
 
 def main():
     landing = sys.argv[1] if len(sys.argv) > 1 else "The landing is pending."
     default_job = sys.argv[2] if len(sys.argv) > 2 else "The default-path job is pending."
-    vb_lines, worse = vbench()
+    vb_lines, worse, _ = vbench()
     vb = ("VBench of both arms (seeds 42 / 44; reported beside, by the rule's section 6; A is 'worse' when its two-seed mean is under B's "
           "by more than the larger of 0.01 and the gap between B's own two seeds):\n  " + "\n  ".join(vb_lines)
           + ("\n  Worse on: " + ", ".join(worse) + "." if worse else "\n  Arm A is worse on no scored dimension."))
