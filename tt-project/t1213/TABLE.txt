@@ -100,3 +100,42 @@ smallest place counts: places are n mod 8 = 1 2 3 4 5 6 7 0
  What they say: at 448x256 (15 groups) no period stands out in any clip, CPU or twin (eta2 at period 8 is 0.01-0.11,
  no higher than at 6, 7, 9, 10). In L1 the last two frames of a group are both under the group's median in 4 of 4
  groups on both sides, but with 38 changes period 8 does not stand out against 9 or 10 (0.42 against 0.31, 0.41).
+
+================================================================================================================
+Added 2026-12-03 12:58 PST by task 1267 (follow-up 10704 of task 1213): the HyperFlow pair at 1344x768.
+The rule file and every row above are unchanged; this block only adds the pair that was "not a pair" above.
+ H1 HyperFlow 1344x768, 39 frames, start frame (hedgehog ex4), seed 44, 8 forwards
+    CPU  /home/smarton/fasth3/data/t1185/cpu-hf/frames/%04d.png   (task 1194; the authors' code, torch CPU fp32)
+    twin /home/smarton/fasth3/data/t1194/out/hf/hf-ex4s-n39-f8-a-s44.yuv   (blx04 job 349, ltx-rt b6a77fd244e6, all forwards dense)
+    Start noise: the twin's record says "equal" to the CPU run's saved noise (the HyperFlow and LightX2V CPU runs
+    saved the same three noise files, same sha256).
+ Same measure (cadence.py) and same export (export.sh) as the rows above; .x264 = the served export of that side.
+
+clip                 fr grp median  median of d by n mod 8 (0..7)                        R    R7    R9  low at    reading
+H1.cpu               39   4   1.02   0.72  1.50  2.24  1.05  0.74  0.67  0.86  0.57   0.25  0.44  0.34  7,5       uneven
+H1.cpu.x264          39   4   0.83   0.64  1.28  1.97  0.92  0.69  0.56  0.78  0.46   0.23  0.40  0.31  7,5       uneven
+H1.twin              39   4   1.09   0.78  1.68  2.28  1.18  0.86  0.70  1.07  0.64   0.28  0.45  0.38  7,5       uneven
+H1.twin.x264         39   4   0.91   0.69  1.43  2.00  1.05  0.80  0.61  0.84  0.53   0.26  0.45  0.34  7,5       uneven
+
+H1, change into each frame (d[n]), CPU against twin; one group of 8 per block:
+ n         1     2     3     4     5     6     7     8
+ CPU    2.51  2.46  2.30  1.87  1.67  0.86  0.67  1.00
+ twin   2.41  2.41  2.37  2.08  1.94  1.07  0.79  1.10
+ n         9    10    11    12    13    14    15    16
+ CPU    1.50  1.95  0.82  0.51  0.67  0.86  0.46  0.42
+ twin   1.68  2.02  0.76  0.40  0.68  0.97  0.50  0.45
+ n        17    18    19    20    21    22    23    24
+ CPU    0.95  2.24  2.21  2.41  2.48  4.60  2.75  2.34
+ twin   0.95  2.28  2.23  2.54  2.49  4.86  2.95  2.46
+ n        25    26    27    28    29    30    31    32
+ CPU    1.77  2.55  1.05  0.74  0.64  1.19  0.42  0.45
+ twin   1.85  2.74  1.18  0.86  0.70  1.14  0.44  0.42
+ n        33    34    35    36    37    38
+ CPU    0.24  1.03  0.78  0.34  0.36  0.39
+ twin   0.27  1.08  0.84  0.35  0.36  0.39
+ correlation of the two series: 0.996
+ correlation of the two lines of 8 medians: 0.993
+
+ Reading by the rule above: both sides are uneven (R 0.25 CPU, 0.28 twin), weakest at the same places (n mod 8 =
+ 7 and 5), on the lossless frames and on the served export. The authors' code on CPU shows the same cadence as our
+ device from the same noise, as L1 showed for LightX2V. 39 frames give under 4 whole groups: thin, as L1 is.
