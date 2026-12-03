@@ -434,7 +434,8 @@ def test_refiner_window_attention(mesh_device, latent, n_tail, blocks_per_shard,
 
 # The preview DiT's attention at the test size (1 s, 896x512): cond 7,211 tokens (7,424 padded, 928 rows per device),
 # uncond 7,622 (7,680, 960 rows); 24 heads over TP 4 (6 per device), sequence over 8.
-PERF_CASES = {"cond": (7211, 7424), "uncond": (7622, 7680)}
+PERF_CASES = {"cond": (7211, 7424), "uncond": (7622, 7680),  # test size (1 s)
+              "full_cond": (57612, 57856), "full_uncond": (58023, 58112)}  # full size (10 s); fmt: skip
 # label -> (kind, q chunk, k chunk, reserve, case, heads); kinds: ring = ring_attention_with_sink (the model's op),
 # local = plain SDPA of the local Q rows against the whole (replicated) K / V, no ring: the compute floor of the grid;
 # ag = all-gather of K and V over the ring axis alone: the transport floor.
@@ -539,11 +540,16 @@ def test_ring_sdpa_perf(mesh_device):
     sp, tp = tuple(mesh_device.shape)[SP_AXIS], tuple(mesh_device.shape)[TP_AXIS]
     scale = HEAD_DIM**-0.5
     gen = torch.Generator().manual_seed(6)
-    inputs = {}
-    for case, (tokens, padded) in PERF_CASES.items():
-        q, k, v = (torch.nn.functional.pad(t, (0, 0, 0, padded - tokens)).unsqueeze(0)
-                   for t in _attention_inputs("structured", 24, 24, tokens, gen))  # fmt: skip
-        inputs[case] = (q, k, v, tokens)
+    class _Inputs(dict):  # made on first use (the full-size cases are large)
+        def __missing__(self, case):
+            tokens, padded = PERF_CASES[case]
+            g = torch.Generator().manual_seed(6 + list(PERF_CASES).index(case))
+            q, k, v = (torch.nn.functional.pad(t, (0, 0, 0, padded - tokens)).unsqueeze(0)
+                       for t in _attention_inputs("structured", 24, 24, tokens, g))  # fmt: skip
+            self[case] = (q, k, v, tokens)
+            return self[case]
+
+    inputs = _Inputs()
     sinks = CHECKPOINT_SINKS
     ccl_manager = CCLManager(mesh_device=mesh_device, num_links=NUM_LINKS, topology=ttnn.Topology.Ring)
     axes = [None, TP_AXIS, SP_AXIS, None]
@@ -573,16 +579,18 @@ def test_ring_sdpa_perf(mesh_device):
         return managers[links]
 
     def variant(label):
-        """PERF_VARIANTS entry, or parsed from ring|local_q<q>k<k>[_w<width>][_p<pack>][_l<links>][_col][_unc][_h<heads>]."""
+        """PERF_VARIANTS entry, or parsed from
+        ring|local_q<q>k<k>[_w<width>][_p<pack>][_l<links>][_col][_full][_unc][_h<heads>] (full: the full-size case)."""
         if label in PERF_VARIANTS:
             return PERF_VARIANTS[label]
-        m = re.fullmatch(r"(ring|local)_q(\d+)k(\d+)((?:_(?:w\d+|p\d+|l\d+|col|unc|h\d+))*)", label)
+        m = re.fullmatch(r"(ring|local)_q(\d+)k(\d+)((?:_(?:w\d+|p\d+|l\d+|col|full|unc|h\d+))*)", label)
         assert m, f"unknown SDPA perf label {label}"
         parts = [p for p in m[4].split("_") if p]
         opts = {{"w": "width", "p": "pack", "l": "links"}[p[0]]: int(p[1:]) for p in parts if p[0] in "wpl"}
         heads = next((int(p[1:]) for p in parts if p[0] == "h"), 24)
         reserve = "none" if m[1] == "local" else ("column" if "col" in parts else "row")
-        return (m[1], int(m[2]), int(m[3]), reserve, "uncond" if "unc" in parts else "cond", heads, opts)
+        case = ("full_" if "full" in parts else "") + ("uncond" if "unc" in parts else "cond")
+        return (m[1], int(m[2]), int(m[3]), reserve, case, heads, opts)
 
     results, base_out = {}, {}
     for label in labels:
