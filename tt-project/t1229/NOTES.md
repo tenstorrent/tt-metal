@@ -193,10 +193,10 @@ On a wake:
 - Before 12:00 PST `end1229.sh` changes nothing and exits 3, so the two wakes below reach a standard run.
   A run that deletes more updates `freed_line`, the `deletes` cell and the freed metrics in
   `handoff-base.json` and commits it.
-- "repeat step 2" (needs a standard run): out dir `p3` (`p2` is the 05:57 PST inventory; copy its
-  `links-all.tsv` and `names.done` or rebuild them); open tasks into `p3/open-ids.txt` from
+- "repeat step 2" (needs a standard run): out dir `p4` (`p3` is the 07:05 PST look; copy its
+  `links-all.tsv` and `names.done` or rebuild them); open tasks into `p4/open-ids.txt` from
   `ttp task FastH3 list --all`; for each newly ended task's JIT caches, weight leaves and lossless frame dumps,
-  largest first: `bash tt-project/t1229/check1229.sh tt-project/t1229/p3 <absolute path>` must end
+  largest first: `bash tt-project/t1229/check1229.sh tt-project/t1229/p4 <absolute path>` must end
   `CHECK ok`, `lsof +D` empty, `ls` and `du` with the rm in one block, the rm with the typed-out path, then
   `tt-project/t1206/log1206.sh` and a tp-commit of `tt-project/t1147/deleted.log`. Then add the ids looked at
   to `seen-ended.txt`. The spec's never-list and the tasks #1224 and #1226 inputs (kept clips and frames of
