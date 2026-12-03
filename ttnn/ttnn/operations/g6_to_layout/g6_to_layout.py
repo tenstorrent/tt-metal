@@ -160,6 +160,23 @@ def _axes_of(scenario):
     return axes
 
 
+def _stock_errors(input_tensor, layout, memory_config):
+    """The calls stock ttnn.to_layout answers with an error, answered with the same error (ttnn's own tests expect it,
+    xfail strict). A TILE -> ROW_MAJOR call whose input carries tile padding goes through untilize_with_unpadding, which
+    refuses an interleaved input with a sharded output."""
+    if layout != ttnn.ROW_MAJOR_LAYOUT or memory_config is None or not _on_device(input_tensor):
+        return
+    if memory_config.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED:
+        return
+    if input_tensor.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
+        return
+    if tuple(input_tensor.shape) != tuple(input_tensor.padded_shape):
+        raise RuntimeError(
+            "g6_to_layout: Output memory config layout must be INTERLEAVED (as stock ttnn.to_layout: "
+            "untilize_with_unpadding does not support interleaved-input -> sharded-output)"
+        )
+
+
 def validate(input_tensor, layout, *, dtype=None, memory_config=None):
     if layout not in (ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT):
         raise ValueError(f"g6_to_layout: target layout {layout} is neither ROW_MAJOR_LAYOUT nor TILE_LAYOUT")
@@ -168,6 +185,8 @@ def validate(input_tensor, layout, *, dtype=None, memory_config=None):
         return
     if layout == ttnn.ROW_MAJOR_LAYOUT and dtype in BLOCK_FLOAT:
         raise ValueError(f"g6_to_layout: dtype {dtype} has no ROW_MAJOR_LAYOUT form")
+
+    _stock_errors(input_tensor, layout, memory_config)
 
     axes = _axes_of(_scenario(input_tensor, layout, dtype, memory_config))
     for axis, allowed in SUPPORTED.items():
