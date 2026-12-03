@@ -3,7 +3,7 @@
 # post1230.sh <label> [nosend]: CPU only, after a blx04 job of task 1230. From the lossless frames in
 # /home/smarton/fasth3/data/t1230/out/<label>: the served export of each clip (x264 veryfast crf 17, no sharpen), the
 # chat-run tools' numbers against the start picture, RULE.txt (ii)'s figures, the same-noise pairs and still sheets under
-# /home/smarton/fasth3/private/lcm-erosmax/, then the rows as a `ttp note` and a `ttp notify` starting 'LCM rows:'.
+# /home/smarton/fasth3/private/lcm-erosmax/, then the rows as a `ttp note` (no notify since message id 2802).
 # Numbers only: the verdict words wait for the look at the stills. Run it as tt-project/harness/bin/fasth3-cpu bash post1230.sh <label>.
 set -o pipefail
 L=$1; SEND=${2:-send}
@@ -57,8 +57,6 @@ head=$(sed -n '5,$p' $X/rows/rows-$L.txt | sed '/^$/,$d')
 ttp note "task #1230 rows, $M, blx04 ($(now)). Frame 0 as rendered, no serving pin; served export (x264 veryfast crf 17, no sharpen) of the lossless frames; numbers only, the look at the stills comes next. arm | luma offset f0 f8 f24 f120 | gain | detail f0 f8 f24 f120 | flicker still; sign text; leaves
 $head
 Pairs: $X/pairs/, stills: $X/stills/, all rows and times: $X/rows/rows-$L.txt"
-ttp notify --severity normal "LCM rows: $M on blx04, hedgehog ex4, seed 44, 10 s, 1344x768, the same start noise for each Euler and LCM pair. Frame 0 as rendered, no serving pin (do not read it against the as-served frame 0). Measured on the served export (x264 veryfast crf 17, no sharpen) of the lossless frames. Numbers only, I look at the stills next.
-arm | luma offset f0 f8 f24 f120 | detail f0 f8 f24 f120 | flicker (still pixels)
-$(cat $X/rows/notify-$L.txt)
-Pairs (Euler left, LCM right): $X/pairs/  stills: $X/stills/  rows and times: $X/rows/rows-$L.txt"
+# No notify from here since the user's message id 2802 (06:28 PST 12-03): the LCM rows are a low-priority record; one
+# notify at low goes out from the worker when the rows are in.
 ttp progress report result --key "rows-$L" "$M rows measured and sent: $X/rows/rows-$L.txt" || true
