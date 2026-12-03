@@ -9,12 +9,16 @@
 //      - Buffer 1: 8 tiles of bfloat16 from DRAM
 //   2. Main phase: TRISC compute and active-ETH DRAM streaming run concurrently.
 //      An optional BRISC kernel synchronizes TRISC launch across worker cores.
+//      Fast dispatch cannot program active-ETH cores, so the ETH streaming kernel
+//      is its own program: it is launched once by slow dispatch before the first
+//      compute enqueue and runs for the whole stress phase.
 //   No CB dependencies between DRAM streaming and compute.
 
 #include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -37,6 +41,7 @@
 #include "multi_device_fixture.hpp"
 #include "tt_metal/tt_metal/eth/eth_test_common.hpp"
 #include "impl/buffers/buffer_impl.hpp"
+#include "impl/program/slow_dispatch.hpp"
 #include "impl/dispatch/host_device_transfer.hpp"
 #include "impl/context/metal_context.hpp"
 #include "llrt/tt_cluster.hpp"
@@ -89,14 +94,16 @@ struct MaxUtilConfig {
     // Passed to the compute kernel as compile-time arg 5.
     uint32_t fpu_utilization_pct = 92;
 
-    // ETH DRAM streaming fields (filled by setup_eth_stream_config before build_program).
+    // ETH DRAM streaming fields (filled by setup_eth_stream_config before build_eth_program).
     uint32_t eth_dram_buffer_addr = 0;  // DRAM src base address for ETH streaming
     uint32_t eth_pages_per_bank = 0;    // pages per bank read per iteration
     uint32_t eth_l1_staging_addr = 0;   // ETH L1 unreserved base (64-byte header, first 16 bytes = timing scratch)
     // DRAM read transaction size. Larger values generally amortize NOC command
     // overhead better; Blackhole supports bursts up to 16 KiB.
     uint32_t eth_page_size = 1024;
-    // ETH loop count: 8x fewer loops than compute to match kernel duration.
+    // ETH loop count for the whole run. Per compute enqueue it is 8x fewer loops
+    // than compute to match kernel duration; the single ETH launch covers all
+    // num_iterations enqueues.
     uint32_t eth_num_wl_loops = 0;  // set by setup_eth_stream_config
 
     // DRAM utilization target percentage [1, 100].
@@ -369,13 +376,20 @@ static shared_ptr<Buffer> setup_eth_stream_config(IDevice* device, MaxUtilConfig
 
     cfg.eth_pages_per_bank = (eth_l1_size - kEthL1StagingHeaderBytes) / page_size_bytes;
 
-    // ETH kernel runs 8x fewer loops than the compute kernel to match duration.
-    // Also scale by utilization percentage to match the compute kernel duration.
+    // Per compute enqueue, the ETH kernel runs 8x fewer loops than the compute kernel to match
+    // duration, scaled by utilization percentage. The ETH program is launched once, so it runs
+    // that many loops for every enqueue of the main program.
     const uint32_t eth_max_util_loops = std::max(1u, cfg.num_wl_loops / 8);
-    cfg.eth_num_wl_loops = std::max(
-        1u,
-        static_cast<uint32_t>(
-            static_cast<uint64_t>(eth_max_util_loops) * static_cast<uint64_t>(cfg.eth_dram_util_pct) / 100));
+    const uint64_t eth_loops_per_enqueue = std::max<uint64_t>(
+        1, static_cast<uint64_t>(eth_max_util_loops) * static_cast<uint64_t>(cfg.eth_dram_util_pct) / 100);
+    const uint64_t eth_total_loops = eth_loops_per_enqueue * cfg.num_iterations;
+    TT_FATAL(
+        eth_total_loops <= std::numeric_limits<uint32_t>::max(),
+        "ETH DRAM streaming loop count {} ({} enqueues x {} loops) does not fit in 32 bits",
+        eth_total_loops,
+        cfg.num_iterations,
+        eth_loops_per_enqueue);
+    cfg.eth_num_wl_loops = static_cast<uint32_t>(eth_total_loops);
 
     cfg.eth_noc_wait_cycles = dram_pct_to_noc_wait_cycles(cfg.eth_dram_util_pct);
     const uint32_t matched_dram_pct = nearest_calibration_pct(kDramUtilToCyclesMap, cfg.eth_dram_util_pct);
@@ -712,57 +726,95 @@ static Program build_program(distributed::MeshDevice& mesh_device, IDevice* devi
         }
     }
 
-    // -- ETH DRAM streaming kernel (one active core per bank) --
-    // Guard: skip when setup_eth_stream_config was not called.
-    if (cfg.eth_dram_buffer_addr != 0) {
-        auto assignments = assign_eth_cores_to_banks(device);
-        if (!assignments.empty()) {
-            std::set<CoreRange> eth_ranges;
-            for (const auto& [core, bank_id] : assignments) {
-                eth_ranges.insert(CoreRange(core, core));
-            }
+    return program;
+}
 
-            EthernetConfig eth_cfg{
-                .eth_mode = Eth::SENDER,
-                .noc = NOC::NOC_0,
-                .processor = DataMovementProcessor::RISCV_0,
-                .compile_args =
-                    {
-                        cfg.eth_num_wl_loops,
-                        cfg.eth_pages_per_bank,
-                        cfg.eth_page_size,
-                        cfg.eth_noc_wait_cycles,  // 3: noc_wait_cycles (0 = max DRAM util)
-                    },
-            };
-            eth_test_common::set_arch_specific_eth_config(eth_cfg);
-            auto eth_kernel = CreateKernel(
-                program, "tests/didt/max_util_workload/kernels/eth_dram_reader.cpp", CoreRangeSet(eth_ranges), eth_cfg);
+// ---------------------------------------------------------------------------
+// build_eth_program – constructs the ETH DRAM streaming program (one active
+//   ETH core per bank).
+//
+// Fast dispatch cannot program active-ETH cores, so this is a separate program
+// from build_program and is launched by slow dispatch. Returns nullopt when
+// setup_eth_stream_config found no active ETH cores.
+// ---------------------------------------------------------------------------
 
-            for (uint32_t stream = 0; stream < assignments.size(); ++stream) {
-                const auto& [core, bank_id] = assignments[stream];
-                // Spread concurrent read requests across VCs, matching the
-                // DRAM bandwidth microbenchmark's contention-avoidance strategy.
-                const uint32_t read_vc = stream & 0x3;
-                SetRuntimeArgs(
-                    program, eth_kernel, core, {cfg.eth_dram_buffer_addr, cfg.eth_l1_staging_addr, bank_id, read_vc});
-            }
+static std::optional<Program> build_eth_program(
+    distributed::MeshDevice& mesh_device, IDevice* device, const MaxUtilConfig& cfg) {
+    if (cfg.eth_dram_buffer_addr == 0) {
+        return std::nullopt;
+    }
+    auto assignments = assign_eth_cores_to_banks(device);
+    if (assignments.empty()) {
+        return std::nullopt;
+    }
 
-            log_info(
-                LogTest,
-                "ETH DRAM streaming: {} bank streams, {} enqueues × {} inner iterations "
-                "(compute loops={}, base ratio=1/8, scaled by DRAM utilization), "
-                "{} pages/bank × {} B/page ({}KB)",
-                assignments.size(),
-                cfg.num_iterations,
+    Program program = CreateProgram(mesh_device);
+
+    std::set<CoreRange> eth_ranges;
+    for (const auto& [core, bank_id] : assignments) {
+        eth_ranges.insert(CoreRange(core, core));
+    }
+
+    EthernetConfig eth_cfg{
+        .eth_mode = Eth::SENDER,
+        .noc = NOC::NOC_0,
+        .processor = DataMovementProcessor::RISCV_0,
+        .compile_args =
+            {
                 cfg.eth_num_wl_loops,
-                cfg.num_wl_loops,
                 cfg.eth_pages_per_bank,
                 cfg.eth_page_size,
-                cfg.eth_page_size / 1024);
-        }
+                cfg.eth_noc_wait_cycles,  // 3: noc_wait_cycles (0 = max DRAM util)
+            },
+    };
+    eth_test_common::set_arch_specific_eth_config(eth_cfg);
+    auto eth_kernel = CreateKernel(
+        program, "tests/didt/max_util_workload/kernels/eth_dram_reader.cpp", CoreRangeSet(eth_ranges), eth_cfg);
+
+    for (uint32_t stream = 0; stream < assignments.size(); ++stream) {
+        const auto& [core, bank_id] = assignments[stream];
+        // Spread concurrent read requests across VCs, matching the
+        // DRAM bandwidth microbenchmark's contention-avoidance strategy.
+        const uint32_t read_vc = stream & 0x3;
+        SetRuntimeArgs(
+            program, eth_kernel, core, {cfg.eth_dram_buffer_addr, cfg.eth_l1_staging_addr, bank_id, read_vc});
+    }
+
+    log_info(
+        LogTest,
+        "ETH DRAM streaming: {} bank streams, one launch × {} inner iterations covering {} compute enqueues "
+        "(compute loops={}, base ratio=1/8, scaled by DRAM utilization), "
+        "{} pages/bank × {} B/page ({}KB)",
+        assignments.size(),
+        cfg.eth_num_wl_loops,
+        cfg.num_iterations,
+        cfg.num_wl_loops,
+        cfg.eth_pages_per_bank,
+        cfg.eth_page_size,
+        cfg.eth_page_size / 1024);
+    if (cfg.num_slow_wl_loops > 0) {
+        log_warning(
+            LogTest,
+            "ETH DRAM streaming is one continuous run: it does not pause during the slow-cos phases of the "
+            "duty cycle and can finish before the compute enqueues do");
     }
 
     return program;
+}
+
+/// Starts the ETH DRAM streaming program. Slow dispatch is forced because fast
+/// dispatch cannot program active-ETH cores; the program touches no core that
+/// fast dispatch owns. Does not wait: pair with wait_eth_program.
+static void launch_eth_program(IDevice* device, std::optional<Program>& eth_program) {
+    if (eth_program.has_value()) {
+        slow_dispatch::LaunchProgramAsync(*device, *eth_program, /*force_slow_dispatch=*/true);
+    }
+}
+
+static void wait_eth_program(IDevice* device, const std::optional<Program>& eth_program) {
+    if (eth_program.has_value()) {
+        slow_dispatch::WaitProgramDone(*device, *eth_program);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1091,8 +1143,9 @@ static bool run_single_device(const shared_ptr<distributed::MeshDevice>& mesh_de
 
     log_info(LogTest, "Pre-fill phase complete");
 
-    // Set up ETH DRAM streaming (active ETH cores only); keep buffer alive until Finish.
+    // Set up ETH DRAM streaming (active ETH cores only); keep buffer alive until the ETH program is done.
     auto eth_dram_buf = setup_eth_stream_config(device, cfg);
+    auto eth_program = build_eth_program(*mesh_device, device, cfg);
 
     // Phase 2: Build and run main program, optionally interleaved with slow cos.
     auto mesh_workload = distributed::MeshWorkload();
@@ -1106,6 +1159,7 @@ static bool run_single_device(const shared_ptr<distributed::MeshDevice>& mesh_de
             LogTest, "Duty-cycle interleave: slow cos loops={} between each max-util dispatch", cfg.num_slow_wl_loops);
     }
 
+    launch_eth_program(device, eth_program);
     for (uint32_t i = 0; i < cfg.num_iterations; ++i) {
         bool is_last = (i == cfg.num_iterations - 1);
         if (has_slow_wl) {
@@ -1117,6 +1171,7 @@ static bool run_single_device(const shared_ptr<distributed::MeshDevice>& mesh_de
         }
     }
     distributed::Finish(cq);
+    wait_eth_program(device, eth_program);
 
     bool valid_compute_output = validate_compute_output(device, cfg);
     log_output_hashes(device, cfg);
@@ -1157,6 +1212,7 @@ static bool run_all_devices(
         IDevice* device;
         MaxUtilConfig cfg;
         shared_ptr<Buffer> eth_dram_buffer;
+        std::optional<Program> eth_program;
         std::unique_ptr<distributed::MeshWorkload> main_workload;
         std::unique_ptr<distributed::MeshWorkload> slow_workload;
     };
@@ -1180,6 +1236,7 @@ static bool run_all_devices(
         log_info(LogTest, "Pre-fill complete: device={}", device->id());
 
         auto eth_dram_buffer = setup_eth_stream_config(device, cfg);
+        auto eth_program = build_eth_program(*mesh_device, device, cfg);
         auto main_workload = std::make_unique<distributed::MeshWorkload>();
         main_workload->add_program(target, build_program(*mesh_device, device, cfg));
         std::unique_ptr<distributed::MeshWorkload> slow_workload;
@@ -1188,12 +1245,22 @@ static bool run_all_devices(
             slow_workload->add_program(target, build_slow_cos_program(*mesh_device, cfg));
         }
         runs.push_back(DeviceRun{
-            mesh_device, device, cfg, std::move(eth_dram_buffer), std::move(main_workload), std::move(slow_workload)});
+            mesh_device,
+            device,
+            cfg,
+            std::move(eth_dram_buffer),
+            std::move(eth_program),
+            std::move(main_workload),
+            std::move(slow_workload)});
         log_info(LogTest, "Main program ready: device={}", device->id());
     }
 
     if (num_slow_wl_loops > 0) {
         log_info(LogTest, "Duty-cycle interleave active: slow cos between each max-util dispatch");
+    }
+
+    for (auto& run : runs) {
+        launch_eth_program(run.device, run.eth_program);
     }
 
     for (uint32_t i = 0; i < num_iterations; ++i) {
@@ -1216,6 +1283,9 @@ static bool run_all_devices(
     }
     for (auto& run : runs) {
         distributed::Finish(run.mesh_device->mesh_command_queue());
+    }
+    for (auto& run : runs) {
+        wait_eth_program(run.device, run.eth_program);
     }
 
     // Report FPU utilization and per-ETH-core DRAM bandwidth for every device.

@@ -89,11 +89,12 @@ void write_program_config(
     metal_ctx.get_cluster().write_core(device_id, core, data, addr);
 }
 
-// Returns true iff the program has kernels and every core it targets is a DRAM programmable core.
-// Such programs (e.g. the persistent tensor-prefetcher DRISC senders) are disjoint from the FD
-// worker grid and dispatch column, so launching them via slow dispatch does not perturb an active
-// FD session. Used to scope the force-slow-dispatch guard in LaunchProgramAsync.
-bool program_targets_only_dram_cores(const Program& program, const Hal& hal) {
+// Returns true iff the program has kernels and every core it targets is a DRAM or active-ETH programmable
+// core. Fast dispatch programs neither core type, so such programs (e.g. the persistent tensor-prefetcher
+// DRISC senders, or an active-ETH test kernel) are disjoint from the FD worker grid and dispatch column,
+// and launching them via slow dispatch does not perturb an active FD session. Used to scope the
+// force-slow-dispatch guard in LaunchProgramAsync.
+bool program_targets_no_fd_cores(const Program& program, const Hal& hal) {
     const auto& logical_cores_used_in_program = program.impl().logical_cores();
     bool has_any_core = false;
     for (uint32_t programmable_core_type_index = 0; programmable_core_type_index < logical_cores_used_in_program.size();
@@ -102,7 +103,8 @@ bool program_targets_only_dram_cores(const Program& program, const Hal& hal) {
             continue;
         }
         has_any_core = true;
-        if (hal.get_programmable_core_type(programmable_core_type_index) != HalProgrammableCoreType::DRAM) {
+        const auto core_type = hal.get_programmable_core_type(programmable_core_type_index);
+        if (core_type != HalProgrammableCoreType::DRAM && core_type != HalProgrammableCoreType::ACTIVE_ETH) {
             return false;
         }
     }
@@ -474,13 +476,13 @@ void LaunchProgramAsync(
         const bool rt_done = dm->is_rt_profiler_device_init_complete(device.id());
         // Scope the service bypass to this device
         const bool service_active = !metal_ctx.get_service_core_manager().claimed_cores(device.id()).empty();
-        // DRAM-only programs (e.g. the persistent tensor-prefetcher DRISC senders) run on the DRAM
-        // programmable cores, which are disjoint from the FD worker grid and dispatch column. Launching
-        // them via slow dispatch does not touch FD-owned cores or the FD pipeline, so it is safe to mix
-        // with an active FD session regardless of profiler init state.
-        const bool dram_only = program_targets_only_dram_cores(program, metal_ctx.hal());
+        // Programs that only target DRAM or active-ETH programmable cores (e.g. the persistent
+        // tensor-prefetcher DRISC senders) are disjoint from the FD worker grid and dispatch column.
+        // Launching them via slow dispatch does not touch FD-owned cores or the FD pipeline, so it is
+        // safe to mix with an active FD session regardless of profiler init state.
+        const bool no_fd_cores = program_targets_no_fd_cores(program, metal_ctx.hal());
         TT_ASSERT(
-            !(fd_active && rt_done) || service_active || dram_only,
+            !(fd_active && rt_done) || service_active || no_fd_cores,
             "Cannot force slow dispatch while fast dispatch firmware is active and real-time profiler init has "
             "completed on this device.");
     }
