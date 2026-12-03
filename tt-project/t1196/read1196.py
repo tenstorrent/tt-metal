@@ -23,6 +23,7 @@ ap.add_argument("--label", default="lx.d")
 ap.add_argument("--left274", default="/home/smarton/fasth3/data/t1190/cpu-left/left.json")
 ap.add_argument("--rule", default=str(P / "RULE.txt"))
 ap.add_argument("--out", default="")
+ap.add_argument("--verdicts", default="", help="write the per-arm verdicts of (a) here as json (stage1196.sh reads it)")
 a = ap.parse_args()
 
 RATIO, FLOOR = 2.0, 0.005
@@ -174,6 +175,10 @@ for arm, what in ARMS.items():
     if r["refused"] and not r["rec"]:
         out(f"  {arm}: not runnable on the device; no verdict.")
         continue
+    if v["a1"] is False and v["a2"] is None:
+        out(f"  {arm} ({what}): MISSES (a) on (a) 1 alone. Attention above the margin: {', '.join(v['a1_miss'])}."
+            f" Largest D / A over (a) 1's rows: {worst[arm]:.2f}. ({v['a2_read']} of {len(BLOCKS)} blocks of 30 to 49 read: (a) 2 is not needed.)")
+        continue
     if v["a1"] is None or v["a2"] is None:
         open_arms.append(arm)
         out(f"  {arm}: not decided (attention read for {v['a1_read']} of {len(ATT)} blocks, {v['a2_read']} of {len(BLOCKS)} blocks of 30 to 49 read).")
@@ -238,6 +243,8 @@ if ex:
 out("NOT CHECKED")
 out("  Blocks 2 to 29 of arms 1 to 3 (not read again unless an arm passes); attention's op rows exist for blocks 1, 2, 13, 25,")
 out("  37, 49 and 50 only; one clip, one seed, forward 1 only; the arms ran with job 274's switches (every optimization off).")
+if a.verdicts:
+    Path(a.verdicts).write_text(json.dumps({"verdicts": verdicts, "worst": worst, "passing": passing, "open": open_arms}, indent=1))
 text = "\n".join(lines) + "\n"
 if a.out:
     tmp = Path(a.out + ".tmp")

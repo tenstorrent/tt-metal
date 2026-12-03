@@ -3,8 +3,8 @@
   python -I rows1196.py     writes /home/smarton/fasth3/data/t1196/cpu-left/rows.json
 
 forward1: task 1161's whole-forward figure per arm (post1161.py forward1: forward 1's update of the rows against the
-authors' r3, rms of the difference over the rms of r3's update), and job 274's as a check of this copy (0.2487 video,
-0.0912 audio). same_as_274: whether arm 0's rows equal job 274's file by file. from_arm0: how far each other arm's rows
+authors' r3, rms of the difference over the rms of r3's update), and job 274's as a check of this copy (0.2351 video,
+0.0803 audio: BLOCKS.txt, the row with the authors' embeddings). same_as_274: whether arm 0's rows equal job 274's file by file. from_arm0: how far each other arm's rows
 are from arm 0's (rms of the difference over the rms of arm 0's), block outputs and the forward's output."""
 import json
 from pathlib import Path
@@ -55,8 +55,8 @@ if "arm0" in have:
             differ[p.name] = f"shape {list(a.shape)} against {list(b.shape)}"
         elif not torch.equal(a.float(), b.float()):
             differ[p.name] = rel(a.float(), b.float())
-    for name in (".fwd.pt", ".afwd.pt"):
-        a, b = load(Path(str(stems["arm0"]) + name)), load(Path(str(stem274) + name))
+    for name in (".fwd.pt", ".afwd.pt"):  # a list: the rows after each of the 4 forwards
+        a, b = (torch.stack(load(Path(str(s) + name))) for s in (stems["arm0"], stem274))
         n += 1
         if not torch.equal(a.float(), b.float()):
             differ[name] = rel(a.float(), b.float())
@@ -68,8 +68,8 @@ if "arm0" in have:
             p, q = d / f"b{k:02d}.pt", d0 / f"b{k:02d}.pt"
             if p.exists() and q.exists():
                 row[f"b{k:02d}"] = rel(load(p).float(), load(q).float())
-        for name in (".fwd.pt", ".afwd.pt"):
-            row[name] = rel(load(Path(str(stems[arm]) + name)).float(), load(Path(str(stems["arm0"]) + name)).float())
+        for name in (".fwd.pt", ".afwd.pt"):  # forward 1's rows only
+            row[name] = rel(load(Path(str(stems[arm]) + name))[0].float(), load(Path(str(stems["arm0"]) + name))[0].float())
         out["from_arm0"][arm] = row
 (W / "cpu-left").mkdir(parents=True, exist_ok=True)
 (W / "cpu-left/rows.json.tmp").write_text(json.dumps(out, indent=1) + "\n")
