@@ -130,14 +130,15 @@ def prepare_weights(w_gate: ttnn.Tensor, w_up: ttnn.Tensor, w_down_t: ttnn.Tenso
 
 
 def routed_experts(x_rm: ttnn.Tensor, x_row_index: ttnn.Tensor, counts: ttnn.Tensor, gu: ttnn.Tensor,
-                   dn: ttnn.Tensor, n: int, groups: int, fidelity=None) -> ttnn.Tensor:  # fmt: skip
+                   dn: ttnn.Tensor, n: int, groups: int, fidelity=None, act=None) -> ttnn.Tensor:  # fmt: skip
     """x_rm [rows, d] bf16 row-major, x_row_index [1, groups * n] uint32 row-major, counts [1, groups] uint32
     row-major, gu / dn from prepare_weights (bf16, or bfloat8_b in the low-precision configuration) -> y
     [groups * n, d] bf16 row-major in DRAM (region g at g * n). `fidelity`: the matmuls' math fidelity (default
-    HiFi4, lossless; lower only in the low-precision configuration)."""
+    HiFi4, lossless; lower only in the low-precision configuration). `act`: the SwiGLU activation variant (CFG
+    "act"; None = the configured one; 2 = approximate exp, low-precision configuration only)."""
     d = x_rm.shape[-1]
     inter = dn.shape[0] // groups
-    c = cfg()
+    c = cfg() if act is None else {**cfg(), "act": act}
     nb, mt_max, xrows, wcost, il = gu.shape[-1] // (2 * TILE), c["mt"], c["xrows"], c["wcost"], c["il"]
     fidelity = ttnn.MathFidelity.HiFi4 if fidelity is None else fidelity
     assert x_rm.dtype == ttnn.bfloat16 and x_rm.layout == ttnn.ROW_MAJOR_LAYOUT, (x_rm.dtype, x_rm.layout)
