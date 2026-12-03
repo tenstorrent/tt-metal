@@ -180,6 +180,9 @@ def gate_mul(out: ttnn.Tensor, gate: ttnn.Tensor) -> ttnn.Tensor:
 QK_X, QK_CS, QK_W, QK_RS, QK_N, QK_NR, QK_ROT, QK_Z, QK_OUT = 0, 1, 2, 3, 4, 5, 6, 7, 16
 
 
+QK_DIAG = {"v": 0}  # a42 timing diagnostics of qk_norm_rope (tests only; wrong results): see compute_a36_qknr.cpp
+
+
 def qk_norm_rope(q: ttnn.Tensor, k: ttnn.Tensor, wq: ttnn.Tensor, wk: ttnn.Tensor, cos: ttnn.Tensor,
                  sin_s: ttnn.Tensor, *, eps: float, half: int) -> tuple[ttnn.Tensor, ttnn.Tensor]:  # fmt: skip
     """rope.apply(norm.exact(x), dtype=bf16) for x = q (weight wq) and k (wk) in one op (one-modality norms, RoPE with
@@ -202,13 +205,14 @@ def qk_norm_rope(q: ttnn.Tensor, k: ttnn.Tensor, wq: ttnn.Tensor, wk: ttnn.Tenso
                                                    q.memory_config())  # fmt: skip
     oq, ok = alloc(), alloc()
     io = [q, k, wq, wk, cos, sin_s, oq, ok]
-    key = ("qknr", id(device), ut, rtm, half, f32_bits(eps)) + tuple(t.memory_config().buffer_type for t in io)
+    key = ("qknr", id(device), ut, rtm, half, f32_bits(eps)) + tuple(t.memory_config().buffer_type for t in io) + (
+        (("diag", QK_DIAG["v"]),) if QK_DIAG["v"] else ())
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
         total = 2 * ut
         _, cores = _plan(total, grid)
-        wd = _work_defines(total, grid)
+        wd = _work_defines(total, grid) + ([("QK_DIAG", str(QK_DIAG["v"]))] if QK_DIAG["v"] else [])
         f = lambda i, n: _cb(cores, i, n, ttnn.float32, F32_TILE)  # noqa: E731
         cbs = [_cb(cores, QK_X, 8, ttnn.bfloat16, BF16_TILE), f(QK_CS, 16), f(QK_W, 8), f(QK_RS, 1), f(QK_N, 4),
                f(QK_NR, 4), f(QK_ROT, 4), f(QK_Z, 1), _cb(cores, QK_OUT, 2, ttnn.bfloat16, BF16_TILE)]  # fmt: skip

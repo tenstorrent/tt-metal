@@ -74,6 +74,12 @@ void kernel_main() {
         // ---- row sum of squares (compute_sumsq.cpp, WT = 4, BLOCK = 4)
         cbx.wait_front(DT);
         tile_regs_acquire();
+#ifndef QK_DIAG
+#define QK_DIAG 0  // a42 timing diagnostics (wrong results): 1 no sum of squares / fold, 2 no RoPE math, 4 no norm math
+#endif
+        if (QK_DIAG & 1) {
+            copy_from(CB_X, 0, D_ACC);
+        } else
         for (uint32_t b = 0; b < DT; ++b) {
             copy_from(CB_X, b, D_X);
             if (b == 0) {
@@ -84,6 +90,7 @@ void kernel_main() {
                 addcmul_tile<DataFormat::Float32>(D_ACC, D_X, D_X, D_ACC, ONE);
             }
         }
+        if (!(QK_DIAG & 1)) {
         transpose_dest_init<true, true>();
         transpose_dest<true, true>(D_ACC);
         copy_dest_values_init();
@@ -113,6 +120,7 @@ void kernel_main() {
         add_unary_tile(D_ACC, EPS_BITS);
         rsqrt_tile_init();
         rsqrt_tile<RsqrtMode::Default>(D_ACC);
+        }
         tile_regs_commit();
         tile_regs_wait();
         cbrs.reserve_back(1);
@@ -125,6 +133,7 @@ void kernel_main() {
         for (uint32_t c = 0; c < DT; ++c) {
             tile_regs_acquire();
             copy_from(CB_X, c, 0);
+            if (!(QK_DIAG & 4)) {
             reconfig_data_format_srca(CB_RS);
             unary_bcast_init<BroadcastType::COL>(CB_RS);
             unary_bcast<BroadcastType::COL>(CB_RS, 0, 1);
@@ -134,6 +143,7 @@ void kernel_main() {
             copy_from(CB_W, w_off + c, 1);
             mul_binary_tile_init();
             mul_binary_tile(0, 1, 0);
+            }
             tile_regs_commit();
             tile_regs_wait();
             cbn.reserve_back(1);
@@ -154,6 +164,7 @@ void kernel_main() {
         for (uint32_t c = 0; c < DT; ++c) {
             tile_regs_acquire();
             copy_from(CB_N, c, 0);
+            if (!(QK_DIAG & 2)) {
             copy_from(CB_CS, c, 2);
             mul_binary_tile_init();
             mul_binary_tile(0, 2, 0);
@@ -163,6 +174,7 @@ void kernel_main() {
             mul_binary_tile(1, 2, 1);
             add_binary_tile_init();
             add_binary_tile(0, 1, 0);
+            }
             typecast_tile_init<TC_FP32, TC_BF16>();
             typecast_tile<TC_FP32, TC_BF16>(0);
             tile_regs_commit();

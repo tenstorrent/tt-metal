@@ -2845,6 +2845,26 @@ def test_a42_dm(mesh_device):
         results[name] = r
         logger.info(f"A42 {name}: {r}")
 
+    # qk_norm_rope timing diagnostics (928 rows, 6 heads; wrong results)
+    def raw4(a, dtype):
+        return ttnn.from_torch(a, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=mesh_device,
+                               mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))  # fmt: skip
+
+    qq = raw4(torch.randn(1, 6, 928, 128, generator=gen).bfloat16(), ttnn.bfloat16)
+    kk = raw4(torch.randn(1, 6, 928, 128, generator=gen).bfloat16(), ttnn.bfloat16)
+    wq4 = raw4((1 + torch.randn(1, 1, 1, 128, generator=gen) * 0.2).expand(1, 1, 32, 128).contiguous(), ttnn.float32)
+    ang = torch.rand(928, 48, generator=gen) * 6.28
+    cos4 = raw4(torch.cat([ang.cos(), ang.cos(), torch.ones(928, 32)], -1).view(1, 1, 928, 128), ttnn.float32)
+    sin4 = raw4(torch.cat([-ang.sin(), ang.sin(), torch.zeros(928, 32)], -1).view(1, 1, 928, 128), ttnn.float32)
+    tq = {}
+    for dg in (0, 1, 2, 4, 8, 15):
+        a36k.QK_DIAG["v"] = dg
+        try:
+            tq[f"diag{dg}"] = _traced_ms(mesh_device, lambda: a36k.qk_norm_rope(qq, kk, wq4, wq4, cos4, sin4, eps=1e-6,
+                                                                                half=48))  # fmt: skip
+        finally:
+            a36k.QK_DIAG["v"] = 0
+    logger.info(f"A42 qk_diag[928]: {tq}")
     for rows in (928, 1888):
         xs = dev(torch.randn(rows, n4 * c, generator=gen) * torch.exp(torch.randn(rows, 1, generator=gen) * 2))
         ys = dev(torch.randn(rows, c, generator=gen) * 4)

@@ -102,7 +102,10 @@ void kernel_main() {
         cbrot.reserve_back(DT);
         const uint32_t src = get_read_ptr(cb_nr);
         const uint32_t dst = get_write_ptr(cb_rot);
-        for (uint32_t f = 0; f < 2 * DT; ++f) {  // destination face column: tile f / 2, faces (f % 2, 2 + f % 2)
+#ifndef QK_DIAG
+#define QK_DIAG 0  // a42 timing diagnostics (wrong results): 8 no rotation copies
+#endif
+        for (uint32_t f = 0; f < ((QK_DIAG & 8) ? 0u : 2 * DT); ++f) {  // destination face column: tile f / 2, faces (f % 2, 2 + f % 2)
             const uint32_t dc = f >> 1, dw = f & 1;
             for (uint32_t h = 0; h < 2; ++h) {
                 const uint32_t d_addr = dst + dc * FP + (2 * h + dw) * FACE;
