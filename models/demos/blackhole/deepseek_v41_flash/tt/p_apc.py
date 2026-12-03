@@ -600,18 +600,29 @@ class PoneApc(APM.PagedApc):
             m.md, self.parts, {"A": self.sizes["halo_a"], "B": self.sizes["halo_b"]}, lanes=(1, int(m.U))
         )
         self.ks.warm()
-        own = carry_like is None
-        if own:
-            carry_like = ttnn.zeros(
-                [1, 1, WINDOW, HALO_W],
+        temps = []
+
+        def tmp(lanes):  # (a tensor of the halo layout: the programs depend on the layout, not on the buffer)
+            t = ttnn.zeros(
+                [lanes, 1, WINDOW, HALO_W],
                 dtype=ttnn.bfloat16,
                 layout=ttnn.ROW_MAJOR_LAYOUT,
                 device=m.md,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
+            temps.append(t)
+            return t
+
         try:
+            if carry_like is None:
+                carry_like = tmp(1)
             allL = [L for p in self.hs.layers.values() for L in p]
             by = {1: {L: carry_like for L in allL}}
+            if (
+                halo_dst is None and allL
+            ):  # (the store's halos not passed (rel7's apc_paged_build()): warm the restore on one of the same layout)
+                t_u = tmp(int(m.U))
+                halo_dst = {L: t_u for L in allL}
             if halo_dst is not None:
                 by[int(m.U)] = halo_dst
             self.hs.warm(by)
@@ -620,8 +631,8 @@ class PoneApc(APM.PagedApc):
                     rebuild_head(ix, {}, 0, self._head_ids)  # (compile + the persistent ids tensor; all SKIP)
         finally:
             ttnn.synchronize_device(m.md)
-            if own:
-                ttnn.deallocate(carry_like)
+            for t in temps:
+                ttnn.deallocate(t)
         kb = self.ks.bytes_per_chip()
         hb = self.hs.bytes_per_chip()
         self.log(

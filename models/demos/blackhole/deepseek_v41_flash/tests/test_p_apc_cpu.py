@@ -552,6 +552,29 @@ def test_build_warms_every_program_and_frees_its_temporaries(fk):
     assert tuple(pa.hs.store["A"].shape) == (16 * 4, 1, 128, 512) and "B" not in pa.hs.store
 
 
+def test_build_without_store_halos_still_warms_the_restore(fk):
+    """rel7's apc_paged_build() calls build() with no arguments: the restore program (lanes U) is warmed on a temporary of the same layout,
+    freed before build returns"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_apc as PA
+
+    m = FakeModel(fk)
+    pa = PA.PoneApc(m, log=m.log)
+    pa.install()
+    live0 = set(fk.live)
+    pa.build()
+    assert sorted(c for c in fk.calls if c[0] == "halo_rows") == sorted(
+        [("halo_rows", d, ln) for d in ("save", "restore") for ln in (1, U)]
+    )
+    mine = {
+        t.buf.uid
+        for t in list(pa.ks.store.values())
+        + list(pa.ks.tab.values())
+        + list(pa.hs.store.values())
+        + list(pa.hs.tabs.values())
+    }
+    assert set(fk.live) - live0 == mine
+
+
 def test_positions(expect_error):
     from models.demos.blackhole.deepseek_v41_flash.tt import p_apc as PA
 

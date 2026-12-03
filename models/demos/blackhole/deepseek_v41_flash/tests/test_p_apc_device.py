@@ -218,7 +218,11 @@ def test_p_apc_ops(mesh_device):
             # head: B's entries [0, n) in natural order, from B's (= A's) k_cache entries
             n = n_head_ent[L]
             # (entry e = local row e // cols on column e % cols: interleave the columns' rows)
-            nat = torch.stack([before[L][(ROW, c)][a_lane, 0] for c in range(C_)], dim=1).reshape(-1, 128)[:n] if n else None
+            nat = (
+                torch.stack([before[L][(ROW, c)][a_lane, 0] for c in range(C_)], dim=1).reshape(-1, 128)[:n]
+                if n
+                else None
+            )
             for c in (0, 2, 5):
                 now = dev(ix.k_head, ROW, c)
                 exp = head_before[L][(ROW, c)].clone()
@@ -238,7 +242,9 @@ def test_p_apc_ops(mesh_device):
                     bad.append(f"halo L{L} col {c}")
         res["bad"] = bad[:40]
         res["ok"] = not bad and not errs
-        logger.info(f"PAPC_RESULT ok={res['ok']} bad={len(bad)} trace_replays={nrep[0]} trace_errors={len(errs)} {bad[:6]}")
+        logger.info(
+            f"PAPC_RESULT ok={res['ok']} bad={len(bad)} trace_replays={nrep[0]} trace_errors={len(errs)} {bad[:6]}"
+        )
         before = head_before = None
     if not mock:
         # ---- latency (synced, median of REPS)
@@ -253,7 +259,9 @@ def test_p_apc_ops(mesh_device):
         t[f"halo_restore_{NLAY}L"] = ms(lambda: hs.run("A", "restore", U, {B: hslot}, halo_dst), md)
         res["ms"] = {k: {"median": round(v[0], 3), "reps": [round(x, 3) for x in v[1]]} for k, v in t.items()}
         for k, v in t.items():
-            logger.info(f"PAPC_TIME {ID} {k} median {v[0]:.3f} ms (synced, {len(v[1])} reps: {[round(x, 2) for x in v[1]]})")
+            logger.info(
+                f"PAPC_TIME {ID} {k} median {v[0]:.3f} ms (synced, {len(v[1])} reps: {[round(x, 2) for x in v[1]]})"
+            )
     os.makedirs(OUT, exist_ok=True)
     with open(os.path.join(OUT, f"papc_{ID}.json"), "w") as f:
         json.dump(res, f, indent=1)
