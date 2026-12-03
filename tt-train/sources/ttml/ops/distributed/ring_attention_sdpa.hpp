@@ -46,8 +46,8 @@ namespace ttml::ops::distributed {
  *             Costs 2 * (cp_size - 2) K-sized tensors per device, held until this node's backward has run.
  *             The memory-efficient runner holds them for one block at a time; the default runner holds every
  *             layer's.
- * @param cp_sharding How the sequence is split over the CP axis; nullopt takes the ParallelismContext's.
- *             ZigZag requires mask_type Causal, S_local % 64 == 0, and tokens in zig-zag order.
+ * The CP sharding is the ParallelismContext's (ContextParallelConfig::sharding), the same one RoPE and the token order
+ * use. ZigZag requires mask_type Causal, S_local % 64 == 0, and tokens in zig-zag order.
  * @return Attention output tensor (B, H, S_local, D)
  *
  * Note: KV is passed in the ring (rather than Q) because in GQA, num_groups << num_heads,
@@ -59,7 +59,22 @@ autograd::TensorPtr ring_attention_sdpa(
     const autograd::TensorPtr& value,
     const std::optional<autograd::TensorPtr>& mask = std::nullopt,
     const ttml::metal::AttentionMaskType mask_type = ttml::metal::AttentionMaskType::Causal,
-    std::optional<bool> reuse_forward_kv = std::nullopt,
-    std::optional<core::distributed::CpSharding> cp_sharding = std::nullopt);
+    std::optional<bool> reuse_forward_kv = std::nullopt);
+
+namespace detail {
+
+// ring_attention_sdpa with the CP sharding given per call, for tests and benchmarks that run both shardings in one
+// process. RoPE and the token order still follow the ParallelismContext, so the inputs must already be in this
+// sharding's order.
+autograd::TensorPtr ring_attention_sdpa(
+    const autograd::TensorPtr& query,
+    const autograd::TensorPtr& key,
+    const autograd::TensorPtr& value,
+    const std::optional<autograd::TensorPtr>& mask,
+    ttml::metal::AttentionMaskType mask_type,
+    std::optional<bool> reuse_forward_kv,
+    core::distributed::CpSharding cp_sharding);
+
+}  // namespace detail
 
 }  // namespace ttml::ops::distributed

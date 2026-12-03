@@ -121,12 +121,12 @@ RingGrads ring_backward_step0(
 
 // Adds step 0's grads to the FP32 sum of the other steps' and rounds once to each input's dtype.
 void apply_ring_grads(const RingTensors& tensors, const RingGrads& accum, const RingGrads& step0) {
-    tensors.query->add_grad(ttnn::typecast(
-        ttnn::add(accum.query, ttnn::typecast(step0.query, kFp32)), tensors.query->get_value().dtype()));
+    tensors.query->add_grad(
+        ttnn::typecast(ttnn::add(accum.query, ttnn::typecast(step0.query, kFp32)), tensors.query->get_value().dtype()));
     tensors.key->add_grad(
         ttnn::typecast(ttnn::add(accum.key, ttnn::typecast(step0.key, kFp32)), tensors.key->get_value().dtype()));
-    tensors.value->add_grad(ttnn::typecast(
-        ttnn::add(accum.value, ttnn::typecast(step0.value, kFp32)), tensors.value->get_value().dtype()));
+    tensors.value->add_grad(
+        ttnn::typecast(ttnn::add(accum.value, ttnn::typecast(step0.value, kFp32)), tensors.value->get_value().dtype()));
 }
 
 // What the contiguous backward keeps from the forward.
@@ -611,6 +611,8 @@ void warn_once_if_unbalanced(const RingSpec& ring, AttentionMaskType mask_type) 
 
 }  // namespace
 
+namespace detail {
+
 autograd::TensorPtr ring_attention_sdpa(
     const autograd::TensorPtr& query,
     const autograd::TensorPtr& key,
@@ -618,7 +620,7 @@ autograd::TensorPtr ring_attention_sdpa(
     const std::optional<autograd::TensorPtr>& mask,
     const AttentionMaskType mask_type,
     const std::optional<bool> reuse_forward_kv_requested,
-    const std::optional<core::distributed::CpSharding> cp_sharding) {
+    const core::distributed::CpSharding cp_sharding) {
     if (!autograd::ctx().is_parallelism_context_initialized() ||
         !autograd::ctx().get_parallelism_context().is_cp_enabled()) {
         return ttml::ops::scaled_dot_product_attention(query, key, value, mask);
@@ -637,7 +639,7 @@ autograd::TensorPtr ring_attention_sdpa(
         mask_type != AttentionMaskType::Arbitrary,
         "Arbitrary attention mask is not supported in CP mode, use None or Causal");
 
-    switch (cp_sharding.value_or(pctx.get_cp_config().sharding)) {
+    switch (cp_sharding) {
         case core::distributed::CpSharding::Contiguous:
             warn_once_if_unbalanced(ring, mask_type);
             return ring_attention_sdpa_contiguous(query, key, value, ring, mask_type, reuse_forward_kv);
@@ -648,6 +650,22 @@ autograd::TensorPtr ring_attention_sdpa(
             return ring_attention_sdpa_zigzag(query, key, value, ring, reuse_forward_kv);
     }
     TT_THROW("Unknown CP sharding");
+}
+
+}  // namespace detail
+
+autograd::TensorPtr ring_attention_sdpa(
+    const autograd::TensorPtr& query,
+    const autograd::TensorPtr& key,
+    const autograd::TensorPtr& value,
+    const std::optional<autograd::TensorPtr>& mask,
+    const AttentionMaskType mask_type,
+    const std::optional<bool> reuse_forward_kv) {
+    auto& ctx = autograd::ctx();
+    const auto sharding = ctx.is_parallelism_context_initialized() && ctx.get_parallelism_context().is_cp_enabled()
+                              ? ctx.get_parallelism_context().get_cp_config().sharding
+                              : core::distributed::CpSharding::Contiguous;
+    return detail::ring_attention_sdpa(query, key, value, mask, mask_type, reuse_forward_kv, sharding);
 }
 
 }  // namespace ttml::ops::distributed

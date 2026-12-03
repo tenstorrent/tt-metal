@@ -179,7 +179,7 @@ static void TestRingAttention(
 
     // No explicit mask tensor: the op rejects one in CP mode; causal masking comes from
     // mask_type and is generated on device.
-    run.output = ops::distributed::ring_attention_sdpa(
+    run.output = ops::distributed::detail::ring_attention_sdpa(
         run.query_tensor,
         run.key_tensor,
         run.value_tensor,
@@ -323,7 +323,7 @@ static void ExpectReuseMatchesReshiftBitExact(
         auto query = autograd::create_tensor(to_device(inputs[0]), /* requires_grad */ true);
         auto key = autograd::create_tensor(to_device(inputs[1]), /* requires_grad */ true);
         auto value = autograd::create_tensor(to_device(inputs[2]), /* requires_grad */ true);
-        auto output = ops::distributed::ring_attention_sdpa(
+        auto output = ops::distributed::detail::ring_attention_sdpa(
             query,
             key,
             value,
@@ -430,7 +430,7 @@ TEST_F(Mesh1x2RingSDPATest, ZigZagRejectsUnsupportedCalls) {
             core::from_xtensor<float, ttnn::DataType::BFLOAT16>(data, device, ttnn::Layout::TILE, mapper.get()));
     };
     const auto call = [](const autograd::TensorPtr& x, ttml::metal::AttentionMaskType mask_type) {
-        ops::distributed::ring_attention_sdpa(
+        ops::distributed::detail::ring_attention_sdpa(
             x,
             x,
             x,
