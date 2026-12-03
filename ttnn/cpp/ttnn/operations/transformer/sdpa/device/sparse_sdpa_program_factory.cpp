@@ -705,6 +705,21 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     compute_args.emplace_back("q_via_k_rm", plan.q_rm_rows == 0 ? 1u : 0u);
     compute_args.emplace_back("k_step_staged", k_step_rows > k_chunk ? 1u : 0u);
     compute_args.emplace_back("k_paged", d.paged_pool != 0 ? 1u : 0u);
+    // Fused dequant: K slabs reconstructed per init, the largest divisor of a chunk's slabs that fills at most half of
+    // the K row ring (and divides it), so the reader gathers into the other half meanwhile and a group never wraps the
+    // FIFO (#67681's DQ_SLAB_GROUP). The default two-slab ring gives 1.
+    uint32_t dq_slab_group = 1;
+    if (d.fused_dequant) {
+        const uint32_t ring_slabs = plan.k_rm_rows == 0 ? ::sparse_sdpa::CB_DOUBLE_BUFFER_DEPTH
+                                                        : plan.k_rm_rows / tt::constants::TILE_HEIGHT;
+        for (uint32_t g = std::min(Skt, ring_slabs / 2); g > 1; --g) {
+            if (Skt % g == 0 && ring_slabs % g == 0) {
+                dq_slab_group = g;
+                break;
+            }
+        }
+    }
+    compute_args.emplace_back("dq_slab_group", dq_slab_group);
     auto compute_desc = make_kernel("compute/sparse_sdpa_compute.cpp", {}, layout.compute.config);
     compute_desc.named_compile_time_args = std::move(compute_args);
     compute_desc.defines = layout.compute.defines;

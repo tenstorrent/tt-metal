@@ -68,6 +68,9 @@ constexpr bool q_via_k_rm = get_named_compile_time_arg_val("q_via_k_rm") != 0;
 constexpr bool k_step_staged = get_named_compile_time_arg_val("k_step_staged") != 0;
 // Paged TILE cache (SparsePagedKV): the reader gathers K's tiles straight into the K CB (no K rows to tilize).
 constexpr bool k_paged = get_named_compile_time_arg_val("k_paged") != 0;
+// Fused dequant: 32-row K slabs reconstructed per init (the host's choice: divides a chunk's slabs and half the K row
+// ring, so the reader gathers into the other half meanwhile and a group never wraps the FIFO).
+constexpr uint32_t dq_slab_group = get_named_compile_time_arg_val("dq_slab_group");
 static_assert(!k_paged || (v_in_k && !scaled_kv && k_tiles == gather_tiles), "paged K: one chunk per step, V in K");
 static_assert(recipe::ring && recipe::ring_mask == 0 && !recipe::ring_stream_state, "the host's sparse recipe");
 static_assert(!split_k || passes == 1, "split-K merges one pass per token");
@@ -170,19 +173,44 @@ SPARSE_STAGE void produce_k_chunk(uint32_t rows) {
         constexpr uint32_t rope_offset_16b =
             (latent_width + scale_bytes) / sparse_sdpa::PACKED_FIELD_ADDRESS_UNIT_BYTES;
         static_assert(!scaled_kv || v_in_k, "scaled KV reads V in place");
-        for (uint32_t row_tile = 0; row_tile < rows; ++row_tile) {
-            CircularBuffer(cb::k_rm).wait_front(tt::constants::TILE_HEIGHT);
-            CircularBuffer(cb::k_scale).wait_front(scale_blocks);
-            if constexpr (fused_dequant) {
-                sparse_sdpa::fused_dequant::latent_slab<
+        if constexpr (fused_dequant) {
+            static_assert(dq_slab_group >= 1 && gather_tiles % dq_slab_group == 0);
+            constexpr uint32_t rope_slab_units =
+                tt::constants::TILE_HEIGHT * packed_row_bytes / sparse_sdpa::PACKED_FIELD_ADDRESS_UNIT_BYTES;
+            for (uint32_t row_tile = 0; row_tile < rows; row_tile += dq_slab_group) {
+                CircularBuffer(cb::k_rm).wait_front(dq_slab_group * tt::constants::TILE_HEIGHT);
+                CircularBuffer(cb::k_scale).wait_front(dq_slab_group * scale_blocks);
+                sparse_sdpa::fused_dequant::latent_slabs<
                     cb::k_rm,
                     cb::k_scale,
                     k,
                     latent_physical_ct,
                     scale_blocks,
                     tiles_per_scale_block,
-                    k_tiles>(row_tile);
-            } else {
+                    k_tiles>(row_tile, dq_slab_group);
+                CircularBuffer(cb::k_scale).pop_front(dq_slab_group * scale_blocks);
+                // The group's RoPE fields with one tilize init: cb::k_rope_rm is a format-only BF16 view of the packed
+                // slabs whose UNPACK read pointer is derived from the owner's per slab.
+                reconfig_data_format_srca(cb::k_rope_rm);
+                pack_reconfig_data_format(k);
+                tilize_init(cb::k_rope_rm, rope_physical_ct, k);
+                for (uint32_t slab = 0; slab < dq_slab_group; ++slab) {
+                    UNPACK(get_local_cb_interface(cb::k_rope_rm).fifo_rd_ptr =
+                               get_local_cb_interface(cb::k_rm).fifo_rd_ptr + slab * rope_slab_units +
+                               rope_offset_16b;);
+                    tilize_slab_strided<cb::k_rope_rm, k>(
+                        rope_tiles, 0, vd_tiles * k_tiles + row_tile + slab, k_tiles);
+                }
+                UNPACK(get_local_cb_interface(cb::k_rope_rm).fifo_rd_ptr =
+                           get_local_cb_interface(cb::k_rm).fifo_rd_ptr;);
+                tilize_uninit(cb::k_rope_rm, k);
+                CircularBuffer(cb::k_rm).pop_front(dq_slab_group * tt::constants::TILE_HEIGHT);
+            }
+        } else {
+        for (uint32_t row_tile = 0; row_tile < rows; ++row_tile) {
+            CircularBuffer(cb::k_rm).wait_front(tt::constants::TILE_HEIGHT);
+            CircularBuffer(cb::k_scale).wait_front(scale_blocks);
+            {
                 // Two passes: tilize the FP8 latent (BF16, exact), then multiply by the FP32 row scales.
                 reconfig_data_format_srca(cb::k_rm);
                 pack_reconfig_data_format(cb::k_latent);
@@ -224,6 +252,7 @@ SPARSE_STAGE void produce_k_chunk(uint32_t rows) {
             UNPACK(get_local_cb_interface(cb::k_rope_rm).fifo_rd_ptr = saved_rd_ptr;);
             tilize_uninit(cb::k_rope_rm, k);
             CircularBuffer(cb::k_rm).pop_front(tt::constants::TILE_HEIGHT);
+        }
         }
     } else {
         // BF16 or FP8 rows, d_tiles wide (a step-staged short step's zero rows too).
