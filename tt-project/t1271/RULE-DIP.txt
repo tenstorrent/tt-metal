@@ -1,0 +1,65 @@
+RULE-DIP.txt - task #1271 (FastH3): the cause of the two-pass head dip in frames 2-6 after the start frame
+Written 2026-12-03 13:40 PST, before any saved clip, table of clip measures or frame of tasks 1236, 1249, 1252 and
+1260 was opened by this task. Known at this time: only the figures in this task's spec (task 1249: every split dips
+in frames 2-5, one pass 4 does not; task 1260: 4+2 pulse +1.3, +4.3, +6.8, +7.7 px, one pass 4 +0.6, -0.9, -1.4,
+-1.4 px) and the clips' file names. This file is not rewritten after a clip is opened; anything added later is a
+dated paragraph at the end.
+
+(0) FILES AND WINDOWS
+- Every measure is on the saved export (x264 veryfast crf 17, no sharpen), decoded with ffmpeg
+  `-vf scale=flags=accurate_rnd+full_chroma_int`. Luma is the TV-range Y plane mapped to 0..255 (measure1260.py's luma()).
+- Head window: x 240..463, y 328..535 (224 x 208 px), RULE-CHAIN.txt's. It is used only on clips of case ex4
+  (the hedgehog picture); a clip of another picture (ex1) is not read for the dip.
+- Hair band, edge band, sign-text window, leaves window and the flicker number are measure1260.py's, unchanged.
+
+(1) THE HEAD MEASURES OF ONE CLIP (frames 0-12)
+ pulse (RULE-CHAIN.txt h3, unchanged): for t = 1..12 the whole-pixel shift (dx, dy), each within -24..24 px, at which
+    the head window of the clip's frame 0, moved by (dx, dy), best matches frame t; move[t] = sqrt(dx^2 + dy^2);
+    pulse = (largest move[t], t = 1..6) - (smallest move[t], t = 7..12). 3 px or more counts as a dip.
+ peak: the largest move[t] over t = 1..6, its frame and its (dx, dy).
+ head luma curve: Lh[t] = mean luma of the window in frame t - mean luma of the window in the clip's start picture.
+ head detail curve: hair-band energy and edge-band energy of the window in frame t over the start picture's, t = 0..12.
+
+(2) 'HAS THE DIP', FOR A SAVED 8 SMALL + 3 FULL START-PICTURE CLIP
+ The twin is the one-pass clip of the same model file, picture, seed and case with 8 forwards (if there is none, the
+ saved one-pass clip with the nearest number of forwards, named).
+ yes: the 8+3 clip's pulse is 3 px or more and the twin's is under 3 px or at least 2 px smaller.
+ both show it: both are 3 px or more and within 2 px of each other (not a fault of the two-pass recipe).
+ no: the 8+3 clip's pulse is under 3 px.
+ The line names each clip read (ErosMax, Mystic 0.25, other seeds or the first+last-frame case if saved) with its
+ pulse and its twin's; when they disagree, it says for which the dip is there. 'clips not on disk' when neither the
+ ErosMax nor the Mystic 8+3 export can be read.
+
+(3) SCALING
+ The arms are listed with small forwards, full forwards, pulse and peak: task 1249's 4+2, 3+3, 6+2 (first+last-frame
+ clips) and the saved 8+3 clips, each beside its one-pass twin. 'scales with X' (X = small forwards, full forwards, or
+ the share of the full pass) is said only when the pulse is ordered by X over every arm of one case kind and the two
+ ends differ by 2 px or more; otherwise the line says 'no clear scaling over N arms' and gives the pulses.
+
+(4) THE CANDIDATE (at most one, at most 2 blx04 jobs)
+ Test: one job, same noise, a chain of two clips (c1 from ex4-first.png, c2 from the same arm's c1 last frame; the
+ last picture ex4-last.png on both), ErosMax v1t, 10 s, 1344x768, seed 44: 4+2 as it is, and 4+2 with the candidate.
+ void: the same-job 4+2 does not dip (its pulse is under 3 px on c2). Nothing is concluded then.
+ gone (the candidate holds): on c1 and on c2 the candidate's pulse is under 3 px, and
+   - flicker no worse than 4+2's: sign-text and leaves flicker of the candidate over the same-job 4+2's is under 1.15
+     on each clip (task 1249's word 'worse' starts at 1.15);
+   - no new fault: head hair share at frames 2, 4 and 8 at least 0.90 x 4+2's; whole-frame luma of frame 0 against
+     the start picture not more than 2.0 grey levels further from 0 than 4+2's; last frame against the last picture
+     not more than 1.0 dB under 4+2's; the pair's colour and difference videos show no flash, step or blur that 4+2
+     does not show.
+ reduced, not gone: the pulse falls but is 3 px or more on a clip. This is a miss.
+ misses: any line above fails; the failing line and its numbers are named. No second candidate.
+
+(5) THE DARKENING AT A JOIN (saved chain clips of blx04 job 488; whole frame and head window, grey levels)
+ For join k = 2, 3, 4 of each arm:
+ total T = luma(clip k frame 0) - luma(clip k-1 last frame), both from the exports.
+ grab G = luma(clip k's saved start picture, the png the job fed) - luma(clip k-1 last frame from the export). The png
+   was made from the lossless frames, which are deleted, so G holds the grab's colour conversion and what x264 changed
+   in that frame together. Beside it: the same frame grabbed again from the export with ffmpeg's plain conversion and
+   with the accurate flags, each against the png.
+ VAE V = luma(frame 0 of decode(encode(start picture))) - luma(start picture), the H3 video VAE alone on CPU in
+   fp32, no sampler. If the CPU VAE cannot be run in this task's time, V is 'not run' and falls into the rest.
+ rest R = T - G - V: the sampler and the model at the start frame, the device VAE's difference from CPU, the export.
+ For clip 1 the same with ex4-first.png as the start picture (T = luma(frame 0) - luma(picture), G = 0).
+ The line gives the three shares per arm as a mean over the joins, or 'not separable from saved files' naming what
+ is missing.
