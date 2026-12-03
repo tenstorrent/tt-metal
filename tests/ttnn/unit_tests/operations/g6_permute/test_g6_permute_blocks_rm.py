@@ -19,7 +19,6 @@ import pytest
 import torch
 import ttnn
 
-from ttnn.operations._op_contract import ExcludedCell
 from ttnn.operations.g6_permute import g6_permute, g6_permute_plan
 
 op_module = importlib.import_module("ttnn.operations.g6_permute.g6_permute")
@@ -178,10 +177,11 @@ def test_plan_reports_gather_regime(device, monkeypatch):
     ],
     ids=["tile_rank6", "row_major_rank4"],
 )
-def test_cells_without_regime_are_excluded(shape, layout, dims, device, expect_error):
-    ttnn_input = _to_device(_randn(shape), device, layout=layout)
-    with expect_error(ExcludedCell, ""):
-        g6_permute(ttnn_input, dims)
+def test_cells_without_regime_take_generic(shape, layout, dims, device):
+    """Refinement 7: cells without a production regime are answered by the generic regimes."""
+    torch_input = _randn(shape)
+    ttnn_input = _to_device(torch_input, device, layout=layout)
+    _assert_bit_exact(ttnn.to_torch(g6_permute(ttnn_input, dims)), torch.permute(torch_input, dims).contiguous())
 
 
 def test_repeat_call_reuses_program(device):

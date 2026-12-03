@@ -203,3 +203,26 @@ Panoptic p4 `[1,128,256,32]` in L1: 8192 + 8192 + 4096 B of CBs + 19456 B of out
 | `out` | 1, `C` writes of `width · 2` B per unit | each output value is transposed once and written once, by the unit that owns its `w` | 0 |
 
 p4 (`block_w` = 64): 32768 reads of 64 B and 16384 writes of 128 B, 2 MiB each way. Core-local: tilize, transpose and pack-untilize on the Tensix engine; no RISC-V touches a value.
+
+## CB ledger (generic regimes, Refinement 7: `page_copy`, `rm_block_transpose`, `tile_gather`)
+
+Every CB page carries `SLACK_BYTES = 64` B so the kernels can start it on a 64-B boundary (Blackhole DRAM reads need local ≡ remote mod 64). Knobs in `g6_permute_generic.py` (single source; `knob_key()` is in the cache key).
+
+| CB | Capacity (pages) | Live set | Axis accounting | Page format | Producer | Consumer | Lifetime | Shares with / why not |
+|----|------------------|----------|-----------------|-------------|----------|----------|----------|-----------------------|
+| `cb_stage` (0), page_copy | `STAGE_DEPTH` = 2 pages of `pages_per_block · slot_bytes + 64`; `pages_per_block = min(units_g1, PAGE_COPY_BLOCK_BYTES / slot_bytes)`, `slot_bytes = roundup(page, 64)` | 2: the reader loads block k+1 while the writer stores block k | `{page: spans → pages_per_block}` | input dtype; dataflow only, no DEST | reader | writer | whole program | Only buffer of the regime: pages go from their slot straight to the output (pack into destination) |
+| `cb_stage` (0), rm_block_transpose | 2 pages of `Kb · in_row + 64`, `in_row = roundup(Wb · es, 64)`, `Kb · in_row ≤ RM_STAGE_BYTES` (64 KiB) | 2 (reader k+1 / writer k) | `{k: spans → Kb; w: spans → Wb}` | input dtype | reader | writer | whole program | Cannot alias the scratch: the writer transposes from this page into the scratch, both live at once |
+| `cb_scratch` (1), rm_block_transpose | 1 page of `Wb · out_row + 64`, `out_row = roundup(Kb · es, 64)`, `≤ RM_SCRATCH_BYTES` (128 KiB) | 1: writer-private (no push / pop); `noc_async_writes_flushed` before it is refilled | `{w: spans → Wb; k: spans → Kb}` | input dtype | writer | writer (NoC writes) | whole program | The transposed rows must outlive the stage page (popped before the writes drain), so they cannot be packed into the stage in place (shape differs: Kb × Wb vs Wb × Kb rows of 64-B pitch) |
+| `cb_stage` (0), tile_gather | 2 pages of `stage + 64`: kind 2 one tile; kind 3 32 tiles; kind 4 1024 rows × 128 B = 128 KiB | 2 | kind 3: `{e: spans → 32 tiles}`; kind 4: `{a: 32, b: 32, w: 32 (two face rows)}` | input dtype | reader | writer | whole program | As above: the gather reads the stage while writing the scratch |
+| `cb_scratch` (1), tile_gather | 1 page of `nT_max · tile_bytes + 64` (kind 2: 1 tile, kinds 3 / 4: 32 tiles) | 1, writer-private | `{t: spans → 32 output tiles}` | input dtype | writer | writer (NoC writes) | whole program | Output tiles of a block are complete only after every staged input is read; no output CB is needed beyond this |
+
+Largest per-core footprint: tile_gather kind 3 in float32 / int32: `2 · (32 · 4096 + 64) + (32 · 4096 + 64) ≈ 384 KiB`; kind 4: `2 · (128 KiB + 64) + 128 KiB ≈ 384 KiB`; rm_block_transpose ≤ `2 · 64 KiB + 128 KiB`; page_copy ≤ `2 · 64 KiB`.
+
+## Data-movement budget (generic regimes)
+
+| Regime | Input crossings | Output crossings | Notes |
+|--------|-----------------|------------------|-------|
+| page_copy | 1 (whole pages) | 1 (whole pages) | one read and one write per page |
+| rm_block_transpose | 1 (each element read once, partial sticks of ≤ Wb) | 1 (each element written once, partial sticks of ≤ Kb) | transactions = (#input sticks) · ceil(W / Wb) reads, (#output sticks) · ceil(K / Kb) writes |
+| tile_gather kind 2 / 3 | 1 (whole tiles, padding included) | 1 (whole tiles, padding written) | a staged tile serves 1 (kind 2) or 32 (kind 3) output tiles |
+| tile_gather kind 4 | 1 (each live tile row read once, two 16-element face rows) | 1 (whole tiles) | 2 read transactions per 32 elements |

@@ -27,7 +27,6 @@ from eval.golden_tests.g6_permute.helpers import (
     make_input,
 )
 from models.common.utility_functions import comp_pcc
-from ttnn.operations._op_contract import ExcludedCell
 from ttnn.operations.g6_permute import g6_permute, g6_permute_plan
 
 op_module = importlib.import_module("ttnn.operations.g6_permute.g6_permute")
@@ -173,13 +172,20 @@ def test_plan_reports_regime(device):
     ],
     ids=["bf16_tile_nhwc", "bf8_rows", "bf8_blocks"],
 )
-def test_cells_without_regime_are_excluded(dtype, dims, shape, device, expect_error):
+def test_cells_without_regime_take_generic(dtype, dims, shape, device):
+    """Refinement 7: cells without a production regime are answered by the generic regimes (tile_gather)."""
     torch_input = torch.randn(shape).to(torch.bfloat16)
     ttnn_input = ttnn.from_torch(
         torch_input, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
     )
-    with expect_error(ExcludedCell, ""):
-        g6_permute(ttnn_input, dims)
+    expected = torch.permute(ttnn.to_torch(ttnn_input).to(torch.float32), dims)
+    actual = ttnn.to_torch(g6_permute(ttnn_input, dims)).to(torch.float32)
+    assert list(actual.shape) == list(expected.shape)
+    if dtype == ttnn.bfloat16:
+        assert torch.equal(actual, expected)
+    else:
+        passing, pcc = comp_pcc(expected, actual, 0.999)
+        assert passing, pcc
 
 
 def test_repeat_call_reuses_program(device):

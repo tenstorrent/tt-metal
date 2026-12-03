@@ -147,7 +147,7 @@ Keep the Refinement 5 FLUX trid fix (writer resets `noc_async_write_set_trid(0)`
 
 **Outcome**: F73 26.4 → 23.2 µs (−12 %, direct gather: the writer gathers from the reader's bank-staged slots, dropping the reader's compact copy); F74 82.9 → 80.1–81.5 µs, P44 7.7 µs, no case slower. F73 is now read-bound: 8 MiB of 64 B DRAM slots alone take 19.1 µs; the remaining ~4 µs is the last block's gather plus trailing group writes (writing earlier slows the other cores' reads: `WRITE_BEFORE_LAST_BLOCK` and smaller write groups both measured slower and are parked). Next: split the last block's gather across NCRISC and BRISC, or a smaller final block (≤ ~2 µs). Qwen cases (≤ 16 tiles) are below the 32-tile perf-measurement line and were not targeted; P53 untouched.
 
-### [ ] Refinement 7 — g6_permute answers every ttnn.permute call itself (no native fallback)
+### [x] Refinement 7 — g6_permute answers every ttnn.permute call itself (no native fallback)
 
 **Type**: feature
 
