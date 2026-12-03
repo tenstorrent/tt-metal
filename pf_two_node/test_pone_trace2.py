@@ -102,6 +102,8 @@ def test_pone_trace2(mesh_device, device_params):
     live = {}  # this chunk's Engram rows (from begin_chunk)
 
     native = bool(getattr(model, "_engram_share", None))  # PONE_P_TRACE=1 + HOST_HIDE: load-time Engram inputs
+    trace_safe = settings.get("TRACE_SAFE") == "on" and hasattr(model, "end_chunk")
+    hdr["trace_safe"] = trace_safe
 
     def prepare(s, prev=False):
         """host half of a chunk at s: begin_chunk (Engram rows + chunk scalars); without the load-time Engram inputs
@@ -158,6 +160,8 @@ def test_pone_trace2(mesh_device, device_params):
                 if h is not h0:
                     model.free(h)
                 h = h2
+            if trace_safe:  # (store's TRACE_SAFE D1-D5, as the runtime ends every chunk: the kept window tail into its
+                model.end_chunk(state)  # persistent buffer, memos freed; inside the capture when the chunk is captured)
             return h
 
         def run_prev(s):
