@@ -325,7 +325,8 @@ void SliceTileProgramFactory::override_runtime_arguments(
         // The hash leaves the rows out, so the counts, start tiles and dims may
         // differ from the miss's.
         auto [all_cores, run_args] = slice_tile_run_args(args, tensor_args, output);
-        cached_program.program.update_program_run_args(run_args, ttnn::device_operation::program_args_validation_mode());
+        cached_program.program.update_program_run_args(
+            run_args, ttnn::device_operation::program_args_validation_mode());
         return;
     }
     auto& run_args = cached_program.shared_variables.run_args;
