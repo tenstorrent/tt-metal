@@ -558,9 +558,10 @@ class SizeCappedStore(SharedBufferStore):
 
     def __init__(self, embs: dict, cap: int):
         super().__init__(embs)
-        self.cap = cap
+        self.cap, self.batch_sizes = cap, []
 
     def fetch_batch(self, requests) -> list:
+        self.batch_sizes.append(len(requests))
         if sum(len(value) for value in Store.fetch_batch(self, requests)) > self.cap:
             raise StoreUnavailable("registering a read buffer")
         return super().fetch_batch(requests)
@@ -585,6 +586,7 @@ def test_a_batch_too_large_to_read_reads_each_image_alone():
     TtPrefillRuntime._media_splice(runtime, chunks, refs)
 
     assert failed == []
+    assert store.batch_sizes == [2, 1, 1, 2, 1, 1], "the batch, a probe per image, the retry, a read per image"
     u16 = lambda r: embs[r.media_key].view(torch.int16).numpy().view(np.uint16)
     want = [run.rows for run in plan_media_splice(refs, chunks, u16, sp, chunk // sp).runs]
     assert len(got) == len(want) and all(np.array_equal(g, w) for g, w in zip(got, want))
@@ -632,8 +634,8 @@ class DownStore(SizeCappedStore):
     [
         (1, False, 1 << 40, 2, [StoreUnreachable] * 3),  # the batch and its one retry
         (3, True, 1 << 40, 3, [Missing, StoreUnreachable, StoreUnreachable]),  # the probe after one that missed
-        # Too large to read together twice, 6 clean probes, then the second read alone.
-        (10, False, media_format.stored_nbytes(20, HIDDEN), 10, [None, StoreUnreachable, StoreUnreachable]),
+        # Too large to read together twice, 3 clean probes, then the second read alone.
+        (7, False, media_format.stored_nbytes(20, HIDDEN), 7, [None, StoreUnreachable, StoreUnreachable]),
     ],
     ids=["batch", "probe", "read_alone"],
 )
