@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <optional>
 #include <vector>
 
 #include "ttnn/tensor/tensor.hpp"
@@ -19,7 +20,8 @@ namespace ttnn::experimental::deepseek::mla {
 //                                                    rope on each head's trailing rope_dim channels
 //   kv_cache[cache_pos] = [s_kv * c * kv_gamma | rope(k_rope)]
 //
-// Returns {q [1, 1, 1, heads * qk_head_dim], q_a [1, 1, 1, q_lora]} (q_a unnormalized: the DSA indexer's query
+// Returns {q [1, 1, 1, heads * qk_head_dim], q_a [1, 1, 1, q_lora]}, see qkv_decode_nanobind.cpp for the per-head q
+// tiles and the fused DSA indexer outputs (q_a unnormalized: the DSA indexer's query
 // is wq_b(q_resid), and its top-k does not change under q_resid's positive RMSNorm scale).
 //
 // RoPE rotates each interleaved pair (x_2p, x_2p+1) in place. HF's apply_rotary_pos_emb_interleave returns the same
@@ -40,6 +42,19 @@ std::vector<ttnn::Tensor> qkv_decode(
     uint32_t rope_dim,
     uint32_t num_heads,
     uint32_t qk_head_dim,
-    float epsilon);
+    float epsilon,
+    bool precomputed_qkv_a = false,
+    bool q_heads_tiled = false,
+    const std::optional<ttnn::Tensor>& q_nope_out = std::nullopt,
+    const std::optional<ttnn::Tensor>& q_rope_out = std::nullopt,
+    const std::optional<ttnn::Tensor>& idx_wq_b = std::nullopt,
+    uint32_t idx_q_heads = 0,
+    uint32_t idx_head_dim = 0,
+    const std::optional<ttnn::Tensor>& idx_k_norm = std::nullopt,
+    const std::optional<ttnn::Tensor>& idx_key_cache = std::nullopt,
+    const std::optional<ttnn::Tensor>& idx_page_table = std::nullopt,
+    const std::optional<ttnn::Tensor>& idx_w_out = std::nullopt,
+    uint32_t idx_w_heads = 0,
+    float idx_k_eps = 1e-6F);
 
 }  // namespace ttnn::experimental::deepseek::mla

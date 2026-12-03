@@ -35,6 +35,7 @@ N_LAYERS = int(os.environ.get("GLM53_PROFILE_LAYERS", 3))
 POS = int(os.environ.get("GLM53_PROFILE_POS", 128))  # first step's position (> index_topk: sparse selection)
 STEPS = int(os.environ.get("GLM53_PROFILE_STEPS", 4))
 MAX_SEQ = int(os.environ.get("GLM53_PROFILE_MAX_SEQ", 4096))
+TP = int(os.environ.get("GLM53_PROFILE_TP", 4))  # 4: a 1 x 4 row stage, 8: an 8 x 1 column stage
 
 
 def main():
@@ -45,7 +46,7 @@ def main():
     headers = shard_headers(SNAPSHOT)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_2D)
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(8, 4))
-    dev = mesh.create_submesh(ttnn.MeshShape(1, 4), ttnn.MeshCoordinate(0, 0))
+    dev = mesh.create_submesh(ttnn.MeshShape(*((1, 4) if TP == 4 else (8, 1))), ttnn.MeshCoordinate(0, 0))
     ctx = TPContext(dev)
     st = GLM53DecodeStage(
         ctx,

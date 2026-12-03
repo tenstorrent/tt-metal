@@ -29,7 +29,20 @@ std::vector<ttnn::Tensor> qkv_decode(
     uint32_t rope_dim,
     uint32_t num_heads,
     uint32_t qk_head_dim,
-    float epsilon) {
+    float epsilon,
+    bool precomputed_qkv_a,
+    bool q_heads_tiled,
+    const std::optional<ttnn::Tensor>& q_nope_out,
+    const std::optional<ttnn::Tensor>& q_rope_out,
+    const std::optional<ttnn::Tensor>& idx_wq_b,
+    uint32_t idx_q_heads,
+    uint32_t idx_head_dim,
+    const std::optional<ttnn::Tensor>& idx_k_norm,
+    const std::optional<ttnn::Tensor>& idx_key_cache,
+    const std::optional<ttnn::Tensor>& idx_page_table,
+    const std::optional<ttnn::Tensor>& idx_w_out,
+    uint32_t idx_w_heads,
+    float idx_k_eps) {
     using namespace ttnn::operations::experimental::deepseek::mla::qkv_decode;
     return ttnn::prim::mla_qkv_decode(
         operation_attributes_t{
@@ -38,7 +51,14 @@ std::vector<ttnn::Tensor> qkv_decode(
             .rope_dim = rope_dim,
             .num_heads = num_heads,
             .qk_head_dim = qk_head_dim,
-            .epsilon = epsilon},
+            .epsilon = epsilon,
+            .precomputed_qkv_a = precomputed_qkv_a,
+            .q_heads_tiled = q_heads_tiled,
+            .idx_q_heads = idx_q_heads,
+            .idx_head_dim = idx_head_dim,
+            .idx_key = idx_key_cache.has_value(),
+            .idx_w_heads = idx_w_heads,
+            .idx_k_eps = idx_k_eps},
         tensor_args_t{
             .x = x,
             .w_qkv_a = w_qkv_a,
@@ -48,7 +68,14 @@ std::vector<ttnn::Tensor> qkv_decode(
             .sin = sin,
             .trans_mat = trans_mat,
             .kv_cache = kv_cache,
-            .cache_pos = cache_pos});
+            .cache_pos = cache_pos,
+            .idx_wq_b = idx_wq_b,
+            .idx_k_norm = idx_k_norm,
+            .idx_key_cache = idx_key_cache,
+            .idx_page_table = idx_page_table,
+            .idx_w_out = idx_w_out,
+            .q_nope_out = q_nope_out,
+            .q_rope_out = q_rope_out});
 }
 
 }  // namespace ttnn::experimental::deepseek::mla

@@ -75,6 +75,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("csv", nargs="?", type=Path)
     ap.add_argument("--device", type=int)
+    ap.add_argument("--skip-first", action="store_true", help="drop step 0 (one-time per-step setup, compile)")
     ap.add_argument("--show-layers", default="0", help="layers whose ops to list: comma list or all")
     args = ap.parse_args()
     path = args.csv or latest_report()
@@ -93,6 +94,8 @@ def main():
 
     dev = args.device if args.device is not None else min(per_dev)
     d = per_dev[dev]
+    if args.skip_first:
+        d = d[d["step"] > d["step"].min()].copy()
     n = d["step"].nunique()
     d["us"] = d[KERNEL] / 1e3
     print(f"\n== device {dev}, mean of {n} steps ==")

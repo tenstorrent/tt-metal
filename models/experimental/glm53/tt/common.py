@@ -205,6 +205,23 @@ def decode_mm_ds(ctx, x: ttnn.Tensor, w_ds: ttnn.Tensor, n: int, dtype=ttnn.bflo
     DRAM interleaved (the logical N: the bank padding is dropped)."""
     k = x.shape[-1]
     key = (k, w_ds.shape[-1], n)
+    decode_mm_ds_config(ctx, k, w_ds, n)
+    in_mem, out_mem, pc = _DS_CFG[key]
+    resident = x.memory_config() == in_mem  # already the activation spec (e.g. a norm wrote it there)
+    xs = x if resident else ttnn.to_memory_config(x, in_mem)
+    y = ttnn.matmul(
+        xs, w_ds, dtype=dtype, compute_kernel_config=ckc or ctx.hifi2, memory_config=out_mem, program_config=pc
+    )
+    if not resident:
+        ttnn.deallocate(xs)
+    out = ttnn.to_memory_config(y, DRAM)
+    ttnn.deallocate(y)
+    return out
+
+
+def decode_mm_ds_config(ctx, k: int, w_ds: ttnn.Tensor, n: int) -> None:
+    """Builds (once) decode_mm_ds's (activation spec, output spec, program config) for [k] x w_ds -> n."""
+    key = (k, w_ds.shape[-1], n)
     if key not in _DS_CFG:
         banks = _dram_banks(ctx)
         padded = -(-n // (TILE * banks)) * TILE * banks
@@ -226,15 +243,6 @@ def decode_mm_ds(ctx, x: ttnn.Tensor, w_ds: ttnn.Tensor, n: int, dtype=ttnn.bflo
             fused_activation=None,
         )
         _DS_CFG[key] = (shard(k), shard(padded), pc)
-    in_mem, out_mem, pc = _DS_CFG[key]
-    xs = ttnn.to_memory_config(x, in_mem)
-    y = ttnn.matmul(
-        xs, w_ds, dtype=dtype, compute_kernel_config=ckc or ctx.hifi2, memory_config=out_mem, program_config=pc
-    )
-    ttnn.deallocate(xs)
-    out = ttnn.to_memory_config(y, DRAM)
-    ttnn.deallocate(y)
-    return out
 
 
 # ---- the decode step's residual row (after DeepSeek V4.1's decode layout) ----

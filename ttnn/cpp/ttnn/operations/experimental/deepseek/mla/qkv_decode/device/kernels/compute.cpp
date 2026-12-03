@@ -6,6 +6,9 @@
 // phase 2   q:  s_q = rsqrt(sum(q_a^2) / q_lora + eps); each of this core's q tiles = s_q * (q_a @ w_q_b column),
 //               RoPE on a head's trailing rope tiles.
 //           kv: s_kv over the latent; a latent tile = s_kv * (c * gamma), a rope tile = RoPE(k_rope).
+//           indexer query tiles (after q's): as q's, RoPE on each head's leading rope tiles.
+//           indexer key: mean = row 0 of (sum_t k_t @ ONES) / d, kc = k - mean, rstd = rsqrt(kc . kc / d + eps),
+//               a tile = (kc * rstd) * weight + bias, RoPE'd when it is one of the leading rope tiles.
 // Phase-2 tiles are 32x32 with the data in row 0 (the reader's layout): every product, sum and RoPE below keeps row
 // 0's result a function of row 0 alone, so the other rows (whatever they hold) never reach the outputs. Every switch
 // between the 1x32 and 32x32 tiles, or between CB formats, reconfigures the packer's tile dims too
@@ -29,7 +32,8 @@
 namespace {
 constexpr uint32_t CB_X = 0, CB_W1 = 1, CB_P1_OUT = 2, CB_QA = 4, CB_WQB = 5, CB_SCALE_Q = 6, CB_MM = 7, CB_TMP = 8,
                    CB_ROT = 9, CB_A = 10, CB_B = 11, CB_CS = 12, CB_TRANS = 13, CB_Q_OUT = 14, CB_KV = 15,
-                   CB_GAMMA = 16, CB_SCALE_KV = 17, CB_KV_OUT = 18;
+                   CB_GAMMA = 16, CB_SCALE_KV = 17, CB_KV_OUT = 18, CB_IK = 20, CB_IKN = 21, CB_ONES = 22, CB_MEAN = 23,
+                   CB_KC = 24, CB_SCALE_IK = 25, CB_IK_OUT = 26;
 
 // scale_cb[0][0] = rsqrt(sum over tiles [0, count) of src's row 0 squared * inv_n + eps), as matmul(src, src^T)
 // accumulated: (src @ src^T)[0][0] is row 0's dot product with itself.
@@ -72,23 +76,28 @@ ALWI void scale_tile(uint32_t src, uint32_t idx, uint32_t scale_cb, uint32_t out
     out.push_back(1);
 }
 
-// out_cb += op(a[ia], b[ib]) for an elementwise mul / add.
-template <bool is_mul>
+// out_cb += op(a[ia], b[ib]) for an elementwise mul / add / sub.
+enum class Bin { Mul, Add, Sub };
+template <Bin op>
 ALWI void binary_tile(uint32_t a, uint32_t ia, uint32_t b, uint32_t ib, uint32_t out_cb) {
     CircularBuffer out(out_cb);
     reconfig_full_operand(a, b);
     pack_reconfig_data_format<true>(out_cb);
-    if constexpr (is_mul) {
+    if constexpr (op == Bin::Mul) {
         mul_init(a, b);
-    } else {
+    } else if constexpr (op == Bin::Add) {
         add_init(a, b);
+    } else {
+        sub_init(a, b);
     }
     out.reserve_back(1);
     tile_regs_acquire();
-    if constexpr (is_mul) {
+    if constexpr (op == Bin::Mul) {
         mul_tiles(a, b, ia, ib, 0);
-    } else {
+    } else if constexpr (op == Bin::Add) {
         add_tiles(a, b, ia, ib, 0);
+    } else {
+        sub_tiles(a, b, ia, ib, 0);
     }
     tile_regs_commit();
     tile_regs_wait();
@@ -114,13 +123,13 @@ ALWI void rope_tile(uint32_t src, uint32_t idx, uint32_t r, uint32_t out_cb) {
     tile_regs_release();
     rot.push_back(1);
 
-    binary_tile<true>(src, idx, CB_CS, r, CB_A);
+    binary_tile<Bin::Mul>(src, idx, CB_CS, r, CB_A);
     rot.wait_front(1);
-    binary_tile<true>(CB_ROT, 0, CB_CS, rope_t + r, CB_B);
+    binary_tile<Bin::Mul>(CB_ROT, 0, CB_CS, rope_t + r, CB_B);
     rot.pop_front(1);
     ca.wait_front(1);
     cb.wait_front(1);
-    binary_tile<false>(CB_A, 0, CB_B, 0, out_cb);
+    binary_tile<Bin::Add>(CB_A, 0, CB_B, 0, out_cb);
     ca.pop_front(1);
     cb.pop_front(1);
 }
@@ -139,6 +148,14 @@ void kernel_main() {
     constexpr uint32_t inv_q_bits = get_named_compile_time_arg_val("inv_q_bits");
     constexpr uint32_t inv_kv_bits = get_named_compile_time_arg_val("inv_kv_bits");
     constexpr uint32_t eps_bits = get_named_compile_time_arg_val("eps_bits");
+    constexpr uint32_t q_tiles = get_named_compile_time_arg_val("q_tiles");
+    // 1 without an indexer query (never used then; keeps the modulo below defined)
+    constexpr uint32_t idx_head_t =
+        get_named_compile_time_arg_val("idx_head_t") > 0 ? get_named_compile_time_arg_val("idx_head_t") : 1;
+    constexpr uint32_t ik_t = get_named_compile_time_arg_val("ik_t");
+    constexpr uint32_t max_ik = get_named_compile_time_arg_val("max_ik");
+    constexpr uint32_t inv_ik_bits = get_named_compile_time_arg_val("inv_ik_bits");
+    constexpr uint32_t ik_eps_bits = get_named_compile_time_arg_val("ik_eps_bits");
 
     uint32_t arg = 0;
     const uint32_t num_p1 = get_arg_val<uint32_t>(arg++);
@@ -149,6 +166,11 @@ void kernel_main() {
     uint32_t kv[max_kv];
     for (uint32_t s = 0; s < max_kv; ++s) {
         kv[s] = get_arg_val<uint32_t>(arg++);
+    }
+    const uint32_t num_ik = get_arg_val<uint32_t>(arg++);
+    uint32_t ik[max_ik];
+    for (uint32_t s = 0; s < max_ik; ++s) {
+        ik[s] = get_arg_val<uint32_t>(arg++);
     }
 
     CircularBuffer cb_x(CB_X), cb_w1(CB_W1), cb_p1(CB_P1_OUT), cb_qa(CB_QA), cb_wqb(CB_WQB), cb_sq(CB_SCALE_Q),
@@ -180,7 +202,7 @@ void kernel_main() {
         cb_x.pop_front(k_tiles);
     }
 
-    if (num_q == 0 && num_kv == 0) {
+    if (num_q == 0 && num_kv == 0 && num_ik == 0) {
         return;
     }
     cb_cs.wait_front(2 * rope_t);
@@ -213,11 +235,22 @@ void kernel_main() {
         cb_sq.wait_front(1);
         cb_mm.wait_front(num_q);
         for (uint32_t j = 0; j < num_q; ++j) {
-            const uint32_t in_head = (q_first + j) % head_t;
-            if (in_head + rope_t >= head_t) {
+            const uint32_t g = q_first + j;
+            // q: RoPE on each head's trailing rope tiles; the indexer query: on each head's leading ones
+            bool rope = false;
+            uint32_t r = 0;
+            if (g < q_tiles) {
+                const uint32_t in_head = g % head_t;
+                rope = in_head + rope_t >= head_t;
+                r = in_head + rope_t - head_t;
+            } else {
+                r = (g - q_tiles) % idx_head_t;
+                rope = r < rope_t;
+            }
+            if (rope) {
                 scale_tile(CB_MM, j, CB_SCALE_Q, CB_TMP);
                 cb_tmp.wait_front(1);
-                rope_tile<rope_t>(CB_TMP, 0, in_head + rope_t - head_t, CB_Q_OUT);
+                rope_tile<rope_t>(CB_TMP, 0, r, CB_Q_OUT);
                 cb_tmp.pop_front(1);
             } else {
                 scale_tile(CB_MM, j, CB_SCALE_Q, CB_Q_OUT);
@@ -245,7 +278,7 @@ void kernel_main() {
         for (uint32_t s = 0; s < num_kv; ++s) {
             const uint32_t v = kv[s];
             if (v < kv_lora_t) {
-                binary_tile<true>(CB_KV, v, CB_GAMMA, g++, CB_TMP);
+                binary_tile<Bin::Mul>(CB_KV, v, CB_GAMMA, g++, CB_TMP);
                 cb_tmp.wait_front(1);
                 scale_tile(CB_TMP, 0, CB_SCALE_KV, CB_KV_OUT);
                 cb_tmp.pop_front(1);
@@ -258,6 +291,64 @@ void kernel_main() {
             cb_skv.pop_front(1);
         }
         cb_kv.pop_front(kv_t);
+    }
+
+    // ---- phase 2: the indexer key (LayerNorm, then RoPE on the leading rope tiles) ----
+    if constexpr (ik_t > 0) {
+        if (num_ik > 0) {
+            CircularBuffer cb_ik(CB_IK), cb_ikn(CB_IKN), cb_ones(CB_ONES), cb_mean(CB_MEAN), cb_kc(CB_KC),
+                cb_sik(CB_SCALE_IK), cb_a(CB_A);
+            cb_ik.wait_front(ik_t);
+            cb_ones.wait_front(1);
+            // mean: row 0 of sum_t k_t @ ONES is the row's sum in every column
+            reconfig_full_operand(CB_ONES, CB_IK);
+            pack_reconfig_data_format<true>(CB_MEAN);
+            matmul_init(CB_IK, CB_ONES, /*transpose=*/0);
+            cb_mean.reserve_back(1);
+            tile_regs_acquire();
+            for (uint32_t u = 0; u < ik_t; ++u) {
+                matmul_tiles(CB_IK, CB_ONES, u, 0, 0);
+            }
+            binop_with_scalar_tile_init();
+            mul_unary_tile(0, inv_ik_bits);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(0, CB_MEAN);
+            tile_regs_release();
+            cb_mean.push_back(1);
+            cb_mean.wait_front(1);
+            for (uint32_t u = 0; u < ik_t; ++u) {
+                binary_tile<Bin::Sub>(CB_IK, u, CB_MEAN, 0, CB_KC);
+            }
+            cb_mean.pop_front(1);
+            cb_kc.wait_front(ik_t);
+            rms_scale<ik_t>(CB_KC, CB_SCALE_IK, inv_ik_bits, ik_eps_bits);
+            cb_sik.wait_front(1);
+            cb_ikn.wait_front(2 * ik_t);
+            for (uint32_t s = 0; s < num_ik; ++s) {
+                const uint32_t u = ik[s];
+                scale_tile(CB_KC, u, CB_SCALE_IK, CB_TMP);
+                cb_tmp.wait_front(1);
+                binary_tile<Bin::Mul>(CB_TMP, 0, CB_IKN, u, CB_A);
+                cb_tmp.pop_front(1);
+                cb_a.wait_front(1);
+                if (u < rope_t) {
+                    binary_tile<Bin::Add>(CB_A, 0, CB_IKN, ik_t + u, CB_TMP);
+                    cb_a.pop_front(1);
+                    cb_tmp.wait_front(1);
+                    rope_tile<rope_t>(CB_TMP, 0, u, CB_IK_OUT);
+                    cb_tmp.pop_front(1);
+                } else {
+                    binary_tile<Bin::Add>(CB_A, 0, CB_IKN, ik_t + u, CB_IK_OUT);
+                    cb_a.pop_front(1);
+                }
+            }
+            cb_ikn.pop_front(2 * ik_t);
+            cb_sik.pop_front(1);
+            cb_kc.pop_front(ik_t);
+            cb_ones.pop_front(1);
+            cb_ik.pop_front(ik_t);
+        }
     }
 
     cb_cs.pop_front(2 * rope_t);

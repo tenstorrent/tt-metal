@@ -85,6 +85,8 @@
 #include "ttnn/operations/experimental/deepseek/width_sharded_all_reduce/width_sharded_all_reduce_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek/sharded_rmsnorm/sharded_rmsnorm_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek/flash_mqa_decode/flash_mqa_decode_nanobind.hpp"
+#include "ttnn/operations/experimental/deepseek/all_gather_for_matmul/all_gather_for_matmul_nanobind.hpp"
+#include "ttnn/operations/experimental/transformer/fused_partial_rope/fused_partial_rope_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/fused_experts_prefill/fused_experts_prefill_nanobind.hpp"
 #include "ttnn/operations/experimental/indexer_score/indexer_score_nanobind.hpp"
 #include "ttnn/operations/experimental/gemma4/sliding_ring_sdpa/sliding_ring_sdpa_nanobind.hpp"
@@ -255,6 +257,8 @@ void py_module(nb::module_& mod) {
     deepseek::detail::bind_width_sharded_all_reduce(mod);
     deepseek::detail::bind_sharded_rmsnorm(mod);
     deepseek::detail::bind_flash_mqa_decode(mod);
+    deepseek::detail::bind_all_gather_for_matmul(mod);
+    transformer::bind_fused_partial_rope(mod);
     topk_large_indices::detail::bind_topk_large_indices(mod);
     topk_router_gpt::detail::bind_topk_router_gpt(mod);
     deepseek::mla::detail::bind_matmul_wo(mod);
