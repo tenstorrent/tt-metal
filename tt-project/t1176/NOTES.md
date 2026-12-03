@@ -2,7 +2,7 @@
 
 Times are PST (logs are UTC; PST = UTC - 8 h). Say ErosMax, never Turbo, for `/home/sulphur/models/v1/v1t.safetensors`.
 
-## State at 17:10 PST 12-02 (run 4308): DONE. Nothing of this task is running; no further device job.
+## State at 16:58 PST 12-02 (run 4308): DONE. Nothing of this task is running; no further device job.
 
 What ran
 - ComfyUI (commit 89f6f3d5e3c6, fp32, CPU, the file's own RoPE frequencies), forward 1 of text scene c4 on its saved
@@ -33,14 +33,15 @@ Result
    t1170's notes and in DIFF.txt's section of task #1170 is wrong; the new DIFF.txt block says so.
 
 Written
-- `/home/smarton/fasth3/private/turbo-sampler/DIFF.txt`: block CHECKED BY TASK #1176 appended (earlier bytes equal).
+- `/home/smarton/fasth3/private/turbo-sampler/DIFF.txt`: block CHECKED BY TASK #1176 appended 16:50 PST 12-02 (earlier
+  bytes equal). Commit e5d8bbcf337e holds the tables and scripts here; o423 progress and receipt filed 16:54 PST.
 - `/home/smarton/fasth3/private/turbo-sampler/CELLS.txt`: header, cell 4 (a passage appended) and the NOT RUN line.
 - `/home/smarton/fasth3/private/turbo-sampler/TABLE.txt`: a short block appended.
 - `/home/smarton/fasth3/private/turbo-sampler/reference/blocks-f1-c4.txt`, `blocks-f1-c4-features.txt` (copies of
   `blocks-a.txt`, `blocks-a-features.txt` here).
 
 Disk (`/home/smarton/fasth3/data/t1176`, 2.7 G left of 9.4 G; ledger entry 7026 on blx04, ends 2026-12-09 15:33 PST)
-- Removed 17:05 PST 12-02: `out/v1t.rb/v1t.rb-c4r-r-f8-x-s42.2.blocks` (bit-equal to run 1) and `comfy/b00.npy` ..
+- Removed 16:51 PST 12-02: `out/v1t.rb/v1t.rb-c4r-r-f8-x-s42.2.blocks` (bit-equal to run 1) and `comfy/b00.npy` ..
   `b49.npy` (they come back with `run1176cpu.sh`, 32 CPU-minutes).
 - Kept for the proposed step: `out/v1t.rb/v1t.rb-c4r-r-f8-x-s42.1.blocks` (`in.all.pt`, `b00.pt`..`b49.pt`,
   `b49.all.pt`; 2.5 G), `comfy/in.npy`, `comfy/layout.json`, the records and logs.
