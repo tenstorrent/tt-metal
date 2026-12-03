@@ -186,12 +186,16 @@ void reassign_dram_interface_cores_for_blackhole(
     }
 }
 
-// Moves a Blackhole DRAM interface worker that an earlier bank already holds to the nearest worker row
-// in its column that no earlier bank holds, preferring the row below on a tie. Rows 0 and 1 hold no
-// Tensix on Blackhole, so an endpoint there gets the worker on row 2, the same worker as an endpoint on
-// row 2 of that column. The SYS-4948 relocated endpoints put NOC1 on both rows in the east column.
-// Callers take one core per bank, so two banks must not share one.
-void separate_colliding_dram_interface_cores_for_blackhole(
+// Moves a DRAM interface worker that an earlier bank already holds to the nearest worker row in its
+// column that no earlier bank holds, preferring the row below on a tie. Callers take one core per bank,
+// so two banks must not share one. The per-arch reassignments collide in these cases:
+// - Wormhole: banks displaced by harvested rows can all take the same free row, each shifted right by one
+//   column less than the one before. When COL dispatch reserves the column the first shift lands on, that
+//   bank steps left onto the column the next shift lands on.
+// - Blackhole: rows 0 and 1 hold no Tensix, so an endpoint there gets the worker on row 2, the same worker
+//   as an endpoint on row 2 of that column. The SYS-4948 relocated endpoints put NOC1 on both rows in the
+//   east column.
+void separate_colliding_dram_interface_cores(
     std::vector<CoreCoord>& dram_interface_workers, const std::vector<uint32_t>& worker_phy_y) {
     for (size_t bank = 0; bank < dram_interface_workers.size(); ++bank) {
         const auto held_by_earlier_bank = [&](const CoreCoord& core) {
@@ -315,7 +319,7 @@ std::vector<CoreCoord> get_optimal_dram_to_physical_worker_assignment(
 
     if (arch == ARCH::WORMHOLE_B0) {
         // Reassign worker cores based on harvesting and non-worker columns (e.g. dispatch) for WH.
-        return reassign_dram_interface_cores_for_wormhole(
+        std::vector<CoreCoord> reassigned_workers = reassign_dram_interface_cores_for_wormhole(
             non_worker_rows,
             non_worker_cols,
             dram_interface_workers,
@@ -323,6 +327,8 @@ std::vector<CoreCoord> get_optimal_dram_to_physical_worker_assignment(
             max_worker_y_physical,
             min_worker_y_physical,
             full_grid_size_x);
+        separate_colliding_dram_interface_cores(reassigned_workers, worker_phy_y);
+        return reassigned_workers;
     }
     if (arch == ARCH::BLACKHOLE) {
         // Reassign worker cores based on harvesting for BH.
@@ -334,7 +340,7 @@ std::vector<CoreCoord> get_optimal_dram_to_physical_worker_assignment(
             }
         }
         reassign_dram_interface_cores_for_blackhole(non_worker_cols, dram_interface_workers, full_grid_size_x);
-        separate_colliding_dram_interface_cores_for_blackhole(dram_interface_workers, worker_phy_y);
+        separate_colliding_dram_interface_cores(dram_interface_workers, worker_phy_y);
         return dram_interface_workers;
     }
     TT_THROW("Invalid Arch Name specified");
