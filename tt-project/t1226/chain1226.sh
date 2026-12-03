@@ -12,8 +12,9 @@
 set -eo pipefail
 D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t1226; P=/home/smarton/fasth3/tt-metal/tt-project
 N=${1:?name}; LABEL=${2:?label}; PLAN=${3:?plan}; OPT=${4:--}; MAXJOBS=${5:-2}
-# The task's cap is 4 jobs (40 box-minutes at 600 s each: the spec's limit), counted over every chain's .ran file.
-CAP=4
+# The task's cap is 6 jobs (50 box-minutes: the coordinator's update of 05:00 PST; it was 4 and 40), counted over every
+# chain's .ran file.
+CAP=6
 SHA=${T1226_SHA:-$(cat $R/tree-51a4e808fa4c/COMMIT)}; RUN=${T1226_RUN:-run1226.sh}; TREE=${T1226_TREE:-"ltx-rt commit"}
 export FH_URGENT_TASK=t1226
 source $P/harness/templates/chain/chainlib.sh

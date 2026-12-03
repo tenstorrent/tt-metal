@@ -1,5 +1,6 @@
 """drive_t1226.py: task #1226's start-frame clips of one model (label) in one blx04 job, lossless frames out
 Task #1226's copy of task #1205's drive_t1205.py (project root commit 7af26d75549d), names 1205 -> 1226. What differs:
+a chain token may carry a second seed list (s2_<arm>-k<clip>: seed 143 + k, its own chain; update of 05:00 PST),
 a chain token may carry its case (ex6_<arm>-k<clip>: first picture frames/ex6-first.png, prompt cases.json's ex6; none = ex4),
 clip numbers go to 16, the first picture that match_tone and level_detail aim at is the token's case's, and the arm
 mlev080 (match, then level 0.80) is added. Nothing else is changed: the grab, the export recipe and the records are 1205's.
@@ -271,14 +272,15 @@ def clip_of(token):
     # a label lxhv (remedy candidates, head as served, one load) may add -lcm (the LCM sampler for this clip), -v<shift x 10>
     # (another video shift for this clip) and 8 forwards
     if LABEL.startswith("lxhc"):  # the chain of order o469: <arm>-k<clip number> (ARMS)
-        m = re.fullmatch(r"(?:(ex\d)_)?([a-z]+\d*)-k(1[0-6]|[1-9])", token)
-        assert m and m.group(2) in ARMS, f"plan token {token!r}: [<case>_]<arm>-k<1..16>, arms {sorted(ARMS)}"
-        case, arm, k, what = m.group(1) or "ex4", m.group(2), int(m.group(3)), ARMS[m.group(2)]
-        pre = f"{m.group(1)}_" if m.group(1) else ""
+        m = re.fullmatch(r"(?:(ex\d)_)?(?:(s2)_)?([a-z]+\d*)-k(1[0-6]|[1-9])", token)
+        assert m and m.group(3) in ARMS, f"plan token {token!r}: [<case>_][s2_]<arm>-k<1..16>, arms {sorted(ARMS)}"
+        case, arm, k, what = m.group(1) or "ex4", m.group(3), int(m.group(4)), ARMS[m.group(3)]
+        pre = "".join(f"{g}_" for g in (m.group(1), m.group(2)) if g)
+        base = 143 if m.group(2) else 43  # s2_: the second seed list (144 upward), a chain of its own
         assert k > 1 or not what.get("fed_back_only"), f"token {token}: arm {arm} starts at clip 2 (from arm a's clip 1)"
         source = None if k == 1 else f"{LABEL}-{pre}{'a' if what.get('fed_back_only') and k == 2 else arm}-k{k - 1}"
         return {"name": f"{LABEL}-{token}", "token": token, "case": case, "dur": 10, "frames": 243, "forwards": what.get("forwards", ADAPTERS[MODEL][2]),
-                "mode": "a", "seed": 43 + k, "source": source, "variant": {"sampler": None, "video_shift": what.get("video_shift")},
+                "mode": "a", "seed": base + k, "source": source, "variant": {"sampler": None, "video_shift": what.get("video_shift")},
                 "chain": {"arm": arm, "k": k, **what}}
     m = re.fullmatch(r"ex4s-n(\d+)-f(\d+)-([ae])-s(\d+)(?:-(lcm))?(?:-v(\d+))?", token)
     assert m, f"plan token {token!r}"

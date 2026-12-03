@@ -39,6 +39,8 @@ CHAINS = {
                     "label": "C  second picture (ex6), the pick"},
     "ex4-mlev080": {"case": "ex4", "n": 16, "arm": "mlev080", "first": "lxhc-a-k1", "stem": "lxhc-mlev080",
                     "label": "D  hedgehog (ex4), target 0.80"},
+    "ex4-s2-mlev085": {"case": "ex4", "n": 8, "arm": "mlev085", "first": "lxhc-s2_a-k1", "stem": "lxhc-s2_mlev085",
+                       "label": "E  hedgehog (ex4), the pick, second seed list (144-151)"},
 }
 # static-background windows (x, y, side) of the 1344x768 frame: ex4's are flick.py's; ex6's are the stone wall right of the
 # window frame and the far slope at the left edge (chosen on the first picture, before any clip)
