@@ -40,6 +40,25 @@ if os.environ.get("PONE_TRACE_OVERLAP", "off") != "off":
             return _tov_exec(*a, **k)
 
         ttnn.execute_trace = _tov_execute
+if os.environ.get("DSV41_TRACE_ID_LOG", "0") == "1":
+    # (sched's trackgate, diagnosis only, default off: which component captured each trace id, one line per capture: "P-chunk" = P's
+    #  chunk traces (p_trace_set), "P" = another capture under deepseek_v41_flash_d_p/, "rel7" = the rest)
+    import traceback as _tb_tid
+
+    _tid_end = ttnn.end_trace_capture
+
+    def _tid_end_log(device, tid, *a, **k):
+        r_ = _tid_end(device, tid, *a, **k)
+        files = [f.filename for f in _tb_tid.extract_stack()[:-1]]
+        own = (
+            "P-chunk"
+            if any(f.endswith("p_trace_set.py") for f in files)
+            else ("P" if any("deepseek_v41_flash_d_p/" in f for f in files) else "rel7")
+        )
+        print(f"TRACE-ID-LOG captured {tid} by {own}", flush=True)
+        return r_
+
+    ttnn.end_trace_capture = _tid_end_log
 from models.demos.blackhole.deepseek_v41_flash.tt import prefill_single as _PS
 from models.demos.blackhole.deepseek_v41_flash.tt import trace_dump as _TD  # noqa: E402
 from models.demos.blackhole.deepseek_v41_flash.tt.h2d import h2d, recording, replay
