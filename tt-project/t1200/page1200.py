@@ -5,7 +5,7 @@ usage: python -I page1200.py ROW=CLIPNAME=LABEL [ROW=CLIPNAME=LABEL ...]
   ROW is the read's row name (read1200.sh), CLIPNAME the clip's file name in the result folder.
 It shows main's clip (job 334) and ours with every change off (job 343, bit-identical to job 226's) from task 1186's
 folder beside each new clip, each with its frame-difference video, then each row's sheets, then TABLE.txt and, when
-they exist, CONCLUSION.txt and PROPOSAL.txt. It writes index.html by renaming a temp file over it; deletes nothing.
+they exist, CONCLUSION.txt and PROPOSAL.txt, and the authors'-code sheet and table. It writes index.html by renaming a temp file over it; deletes nothing.
 """
 import html
 import os
@@ -44,7 +44,8 @@ def main():
     h = ["<!doctype html><meta charset='utf-8'><title>Sulphur 3 + HyperFlow 8: what dissolves the banner</title>",
          f"<style>{STYLE}</style>",
          "<h2>Sulphur 3 + HyperFlow 8 (8 forwards), hedgehog start picture, seed 44, 1344x768, 10 s: what dissolves the green banner</h2>",
-         "<p>Every clip is one request from one start noise (job 226's). Under each clip is its frame-difference video "
+         "<p>Every seed-44 clip is one request from one start noise (job 226's); rows e42 and d42 are the second seed (42), "
+         "from a start noise of their own, equal on both. Under each clip is its frame-difference video "
          "(|frame n - frame n-1| x8). An AI read numbers, stills and crops; nobody watched the motion and the sound was "
          "not listened to. Files: <a href='RULE.txt'>RULE.txt</a> (written before the first clip), "
          "<a href='TABLE.txt'>TABLE.txt</a>, <a href='read/'>read/</a>, <a href='tcrop/'>tcrop/</a>.</p>",
@@ -64,6 +65,11 @@ def main():
         crops = sorted(f for f in os.listdir(os.path.join(OUT, "tcrop")) if f.startswith(f"{row}-banner-") and f.endswith(".jpg"))
         if crops:
             h.append("<p><small>temporal crops (8 frames a strip): " + " ".join(f"<a href='tcrop/{e(c)}'>{e(c)}</a>" for c in crops) + "</small></p>")
+    tw = "tcrop/read/tw-sheet-authors.jpg"
+    if os.path.exists(os.path.join(OUT, tw)):
+        h.append("<h3>The authors' code on CPU beside main and ours (448x256, 22 frames, one start noise)</h3>"
+                 f"<p><small>frames 0, 7, 14, 21 of the three legs</small><br><a href='{tw}'><img src='{tw}'></a></p>")
+    h.append(text("authors-vs-device-f8.txt"))
     h.append(text("TABLE.txt"))
     tmp = os.path.join(OUT, "index.html.tmp")
     with open(tmp, "w", encoding="utf-8") as f:

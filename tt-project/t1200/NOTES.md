@@ -415,3 +415,54 @@ Next model run (when `sh tt-project/t1200/wait-end.sh` exits 0):
 
 Next model run (when `sh tt-project/t1200/wait-end.sh` exits 0): the list under 'Run 4537' above, unchanged;
 e42's read is above, so only d42 and authors-vs-device.txt are left to read.
+
+## Run 4578 (11:14-12:05 PST 12-03): final read, texts, page, leaf delete, hand-off
+
+Woken when `wait-end.sh` passed (chain b ended 11:13 PST). All renders are done: 9 blx04 jobs of 10
+(417 leaf, 422 lm, 435 f1, 441 f2, 442 f3, 452 e42, 462 d42, 468 twm, 475 two). No job was submitted in this run.
+
+- Update 11:26 PST (order o479, user msg #2867), user's words (verbatim): "Confirmed for the record: your
+  dynamic-length result closes that lead, no change to serving's value. And you can pass everything without my
+  word!" What changed here for it: no further blx04 job from this task; PROPOSAL.txt and the follow-ups propose
+  no change to serving's MINIMAX_H3_DYNAMIC_LENGTH.
+- Job 475 ('two' twin, ours all-off) has broker status 'failed, exit 6', but the render is whole and kept. Log
+  `/var/log/tt-device-broker/2026-12-03_182634_475.log` ends: "T1200 kept s3hf-ex4-f22-f8-two-s44: 8 forwards,
+  start noise equal", "1 passed", "T1200 two: pytest rc 0 ok 0 records 1 states 8 done yes stopped",
+  "T1200_PYTEST_FAIL rc=0 first error:" (empty), "T1200_EXIT=6". No error line. Cause: my guard at
+  runtw1200.sh:103 (`grep -aqE '[0-9]+ (failed|error|skipped)'`) matched ltx-rt's cache line "... 0 failed".
+  Not resubmitted. Fix (match pytest's summary line only) is a named follow-up.
+- Forward 8 of the authors' run: cmp1200.py had the Euler step's sign wrong and left forward 8 out. New
+  `cmp8_1200.py` builds the authors' state after forward 8 from forward 8's saved input and output with
+  x[k+1] = x[k] - (sigma[k+1] - sigma[k]) * v[k] (forwards 1-7 worst relative error 5.68e-08; matches the
+  decode's saved input to 3.30e-08 after a scale and shift per latent channel). Output:
+  `/home/smarton/fasth3/private/sulphur3/hf8-cause/authors-vs-device-f8.{json,txt}`. cmp1200.py is left as it
+  was (its fix is a named follow-up); its `authors-vs-device.txt` covers forwards 1-7 only.
+- Section 5 reading: 'mixed'. rel main / ours after forwards 1-8: 0.00238/0.00238, 0.00292/0.00294,
+  0.00355/0.00352, 0.00465/0.00475, 0.00847/0.00837, 0.01735/0.01581, 0.03259/0.02839, 0.05265/0.04349. Ours
+  lower at 5 of 8 (3, 5, 6, 7, 8), 0.826 times main's after forward 8. Sound tokens: main nearer at all 8.
+- `twsheet1200.py`: stills sheet of the three legs at frames 0, 7, 14, 21
+  (`.../hf8-cause/tcrop/read/tw-sheet-authors.jpg`); its yuv range was fixed to BT.601 limited. An AI looked: same
+  scene and lettering in all three, no banner change in this short clip.
+- Seed 42 (jobs 452, 462): section 6 reads 'anything else: described, not counted'. Both legs keep the
+  'Greenfield Home & Ganden' lettering to the end, with a slow drift; mids main 164 / 220, ours 149 / 197;
+  frame-difference banner windows 2.3 to 3.2 (x8) against 7.6 to 8.6 in seed 44's flips.
+- Final files (11:50 PST): TABLE.txt, CONCLUSION.txt, PROPOSAL.txt, index.html in
+  `/home/smarton/fasth3/private/sulphur3/hf8-cause/`. RULE.txt unchanged (sha256 0565f001f748...).
+  Conclusion: 'a setting', two of them, each alone enough: MINIMAX_H3_DYNAMIC_LENGTH=0 (job 435) and the matmul
+  fidelity group at hifi4 (job 442). Ruled out: code with no switch (job 422 bit-equal to main's job 334) and
+  matmul mode accurate alone (job 441 bit-equal to job 422).
+- page1200.py: the intro now says rows e42 and d42 have their own start noise; the page adds the authors' sheet
+  and authors-vs-device-f8.txt. Page call (from `/home/smarton/fasth3/data/t1200/tmp`, `python_env/bin/python -I`):
+  page1200.py "lm=...lm-s44.mp4=..." "f1=..." "f2=..." "f3=..." "e42=s3hf-ex4s-10-f8-e-s42.mp4=..."
+  "d42=s3hf-ex4s-10-f8-d42-s42.mp4=...".
+- Leaf delete, 11:50 PST 12-03:
+  `/home/smarton/fasth3/data/t1200/dit_cache-main-s3hf/minimax-h3/transformer_resident_adaln_minimax_h3_hyperflow_8step_v1.0_9297f4505bfd_x1.0`
+  (a directory of mine, written by job 417, 63 G by du) and my symlink to it under
+  `/home/smarton/fasth3/data/t1200/dit_cache-ours-s3hf/minimax-h3/`. Before: all my detached jobs ended
+  (`ttp detach --list`), `lsof +D` clean, none of t1239, t1243, t1244, t1236, t1197, t1227, t1194, t1224 names
+  it. /home free 472 G before, 534 G after: 62 G freed. Kept: `data/t1200/jit-ours` (t1243/prep1243.sh:14 reads
+  it), jit-main, out, ref, frames, clips, pages, .npy. The other entries of the two cache folders are links into
+  other tasks' caches and were not touched.
+- Third and last notify queued (only what was new). Obligation o425: progress filed for this task's part.
+
+Nothing is left to run. Follow-ups are named in the hand-off, none started.

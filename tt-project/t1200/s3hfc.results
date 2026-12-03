@@ -32,3 +32,7 @@ e42.1 job=452 status=completed exit=0 rc=0 box=blx04 result kept 08:57 PST
 e42: kept (/home/smarton/fasth3/data/t1200/out/s3hf.e42/s3hf-ex4s-10-f8-e-s42.json) 08:57 PST
 s3hf.e42: clip /home/smarton/fasth3/private/sulphur3/hf8-cause/s3hf-ex4s-10-f8-e-s42.mp4, banner banner-l lowest pcc 0.247 at frame 242, under 0.5 for good from 164; banner-r lowest pcc 0.443 at frame 242, under 0.5 for good from 220 08:58 PST
 d42: gates passed: jobs so far 6, box time used 1694 s, budget 570 s 08:58 PST
+d42.1 job=462 status=completed exit=0 rc=0 box=blx04 result kept 09:40 PST
+d42: kept (/home/smarton/fasth3/data/t1200/out/s3hf.d42/s3hf-ex4s-10-f8-d42-s42.json) 09:40 PST
+s3hf.d42: clip /home/smarton/fasth3/private/sulphur3/hf8-cause/s3hf-ex4s-10-f8-d42-s42.mp4, banner banner-l lowest pcc 0.235 at frame 242, under 0.5 for good from 149; banner-r lowest pcc 0.423 at frame 240, under 0.5 for good from 197 09:40 PST
+chain a done fail=0 jobs of the task=7 box time 1900 s, /home 427 G free 09:40 PST

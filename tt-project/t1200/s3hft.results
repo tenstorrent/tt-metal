@@ -1,0 +1,11 @@
+chain a ended (its exit 0); like-main branch by the numbers 'stays'; jobs of the task so far 0, box time 0 s 09:41 PST
+first-forward compare: not run by this chain (branch 'stays': it is for a like-main clip that still changes) 09:41 PST
+the authors' start noise is there (/home/smarton/fasth3/data/t1200/ref/ex4-s44-f22) 09:41 PST
+twm: gates passed: jobs so far 0, box time used 0 s, budget 570 s 09:41 PST
+twm.1 job=468 status=completed exit=0 rc=0 box=blx04 result kept 10:25 PST
+twm: kept (/home/smarton/fasth3/data/t1200/out/s3hf.twm/s3hf-ex4-f22-f8-twm-s44.json) 10:25 PST
+two: gates passed: jobs so far 8, box time used 2201 s, budget 570 s 10:26 PST
+two.1 job=475 status=failed exit=6 rc=1 box=blx04 result kept 11:13 PST
+two: kept (/home/smarton/fasth3/data/t1200/out/s3hf.two/s3hf-ex4-f22-f8-two-s44.json) 11:13 PST
+compare (authors' states against the twins): cmp1200.py rc 0; /home/smarton/fasth3/private/sulphur3/hf8-cause/authors-vs-device.txt /home/smarton/fasth3/private/sulphur3/hf8-cause/main-vs-ours-states-tw.txt  11:13 PST
+chain b done fail=0 jobs of the task=9 box time 2345 s, /home 433 G free 11:13 PST

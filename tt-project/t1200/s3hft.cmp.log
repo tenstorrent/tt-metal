@@ -1,0 +1,50 @@
+The authors' code on CPU (fp32) against the two device legs, from one start noise: the latents after every forward.
+reference: /home/smarton/fasth3/data/t1200/ref/ex4-s44-f22; complete: yes
+authors' layout: rows of shape [1, 896, 96], the video at rows from 112, channel first in a row (forward 0's input against the saved noise: relative error 0.00e+00)
+main: /home/smarton/fasth3/data/t1200/out/s3hf.twm/s3hf-ex4-f22-f8-twm-s44; start noise equal; this script's rows of the noise equal the driver's (264a462852e9df2c / 264a462852e9df2c)
+ours: /home/smarton/fasth3/data/t1200/out/s3hf.two/s3hf-ex4-f22-f8-two-s44; start noise equal; this script's rows of the noise equal the driver's (264a462852e9df2c / 264a462852e9df2c)
+authors' states: after forward k = the saved input of forward k+1; after forward 8: not made: the saved states do not follow a plain Euler step, or forward 8's files are missing (Euler check over 7 forwards, worst relative error 0.9181236657823008)
+
+VIDEO latents (real rows only)
+forward  sigma after                        main                        ours  closer
+                              PCC    rel. error           PCC    rel. error
+      1       0.9939      0.999997       0.00238      0.999997       0.00238  main
+      2       0.9843      0.999996       0.00292      0.999996       0.00294  main
+      3       0.9661      0.999994       0.00355      0.999994       0.00352  ours
+      4       0.9231      0.999990       0.00465      0.999989       0.00475  main
+      5       0.8349      0.999965       0.00847      0.999965       0.00837  ours
+      6       0.6969      0.999850       0.01735      0.999876       0.01581  ours
+      7       0.4688      0.999480       0.03259      0.999618       0.02839  ours
+
+AUDIO latents (74 rows of 32; state 8: not made: the saved states do not follow a plain Euler step, or forward 8's files are missing)
+forward  sigma after                        main                        ours  closer
+                              PCC    rel. error           PCC    rel. error
+      1       0.9761      0.999996       0.00267      0.999996       0.00276  main
+      2       0.9400      0.999994       0.00350      0.999992       0.00402  main
+      3       0.8768      0.999985       0.00549      0.999983       0.00594  main
+      4       0.7500      0.999909       0.01350      0.999891       0.01483  main
+      5       0.5584      0.998028       0.06281      0.996970       0.07784  main
+      6       0.3650      0.970483       0.24302      0.966203       0.25982  main
+      7       0.1807      0.905642       0.43562      0.895746       0.45738  main
+
+closer to the authors' video states: main at 3 of 7 forwards, ours at 4 of 7 forwards; after forward 7: ours; after forward 1 (the one compare from the authors' own input): main
+First pass only (numbers on latents, not on pictures): what the clips show is judged on the pictures.
+
+tt-metal main against our branch, the video latents after every forward (448x256, 22 frames, the authors' start noise; 784 real rows of 96).
+main: /home/smarton/fasth3/data/t1200/out/s3hf.twm/s3hf-ex4-f22-f8-twm-s44 (commit ef845e9eb28a, job 468); ours: /home/smarton/fasth3/data/t1200/out/s3hf.two/s3hf-ex4-f22-f8-two-s44 (commit 51a4e808fa4c, job 475)
+start noise (first 16 of sha256, video / audio): main 264a462852e9df2c / 68fdac8e1afc6f19; ours 264a462852e9df2c / 68fdac8e1afc6f19; equal: yes
+ours' switches: {'H3_SOL_ATTN': '0', 'H3_VAE_DECODER_MM_FIDELITY': 'HiFi4', 'H3_VAE_ENCODER_BF16': '1', 'LTX_TRACED': '1', 'MINIMAX_H3_ADALN_PRECOMPUTE': '0', 'MINIMAX_H3_AGMM_MODE': 'accurate', 'MINIMAX_H3_DYNAMIC_LENGTH': '0', 'MINIMAX_H3_FF_UP_MM_FIDELITY': 'hifi4', 'MINIMAX_H3_LOWRES_STEPS': '0', 'MINIMAX_H3_MODEL_PATH': '/home/smarton/models/sulphur-3/h3-layout', 'MINIMAX_H3_QKV_MM_FIDELITY': 'hifi4', 'MINIMAX_H3_SDPA_MM_FIDELITY': 'hifi4', 'MINIMAX_H3_STEP_CACHE': '0', 'MINIMAX_H3_WARMUP_SKIP_DECODE_WARM': '1', 'TT_DIT_CACHE_DIR': '/home/smarton/fasth3/data/t1200/dit_cache-ours-s3hf'}
+forward  sigma after           PCC    rel. error  largest difference
+      1       0.9939      1.000000       0.00084              0.0156
+      2       0.9843      0.999999       0.00135              0.0156
+      3       0.9661      0.999998       0.00195              0.0312
+      4       0.9231      0.999994       0.00342              0.0371
+      5       0.8349      0.999973       0.00732              0.1084
+      6       0.6969      0.999876       0.01573              0.2344
+      7       0.4688      0.999537       0.03042              0.4688
+      8       0.0000      0.998682       0.05126              1.0391
+relative error by latent frame after forward 1 (frame 0 first; one latent frame is about 8 picture frames): 0.001 0.001 0.001 0.001 0.001 0.001 0.001
+relative error by latent frame after forward 8 (frame 0 first; one latent frame is about 8 picture frames): 0.014 0.035 0.049 0.057 0.059 0.060 0.064
+First pass only (numbers on latents): a difference after forward 1 is the two trees' transformer on one input; later ones add what each tree made of its own earlier states.
+
+main against ours (1344x768, 243 frames, job 226's start noise): left out, main has no states
