@@ -56,6 +56,7 @@ from ._state_dict import (
     collect_model,
     collect_optimizer,
     is_structural_scalar,
+    only_trainable,
     rank_record,
     reshard_fsdp_modules,
 )
@@ -299,8 +300,13 @@ def save(
     threads: int | None = None,
     max_inflight_bytes: int = 4 << 30,
     overwrite: bool = False,
+    trainable_only: bool = False,
 ) -> SaveResult:
     """Write ``model`` and ``optimizer`` to the directory ``ckpt_dir``.
+
+    With ``trainable_only``, the model's parameters that do not require a gradient are left out: a LoRA run saves its
+    adapters (and their optimizer state) instead of rewriting the frozen base it loads from elsewhere. ``load`` restores
+    such a checkpoint with ``trainable_only`` too.
 
     ``header`` is any JSON-encodable dict (the step, the config, ...), returned by ``load``. ``scheduler`` and
     ``dataloader`` are saved through their ``get_state_dict`` (JSON only; ``load`` hands their ``set_state_dict`` the
@@ -354,10 +360,11 @@ def save(
 
     def collect():
         reshard_fsdp_modules(model)
-        live: list[LiveTensor] = collect_model(model)
+        live_model = collect_model(model)
+        live: list[LiveTensor] = only_trainable(live_model) if trainable_only else live_model
         scalars: dict = {}
         if optimizer is not None:
-            state_live, scalars = collect_optimizer(optimizer, live)
+            state_live, scalars = collect_optimizer(optimizer, live_model)
             live.extend(state_live)
         record = RankRecord.from_json(rank_record(rank, world_rank))
         hashes = [
@@ -376,6 +383,7 @@ def save(
     stats["collect_s"] = time.perf_counter() - t0
     group.agree("the checkpoint directory", crc31(ckpt_dir), shown=ckpt_dir)
     group.agree("overwrite", int(bool(overwrite)), shown=bool(overwrite))
+    group.agree("trainable_only", int(bool(trainable_only)), shown=bool(trainable_only))
     # The index holds one copy of the optimizer's scalars, rank 0's; a rank whose optimizer differs (or that has none)
     # would load rank 0's steps and learning rates without a word. A param group's member list is per rank (a rank of
     # a multi-mesh world holds its own parameters) and is merged instead.
