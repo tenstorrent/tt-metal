@@ -1,0 +1,79 @@
+Task #1187 rule. Written 19:12 PST 2026-12-02, before this task rendered or opened any clip, still, crop or page.
+
+What this task had read when it wrote this: task #1177's numbers for the three seed-44 clips that exist (cut at
+frame 114 on tt-metal main and with the seven off, at 104 with the tree's defaults; their flicker, sharpness and
+luma lines), the logs and records of jobs 142, 156, 163, 175, 176 (switches, hashes, times), and the code. It had
+opened no picture of any clip. This file is not rewritten after a clip is opened; its sha256 is in RULE.sha256.
+
+The clips: Sulphur 3 (/home/smarton/models/sulphur-3/s3.safetensors), 50 steps (49 forwards), hedgehog start frame
+(case ex4), 10 s at 1344x768, 243 frames. No ErosMax or Mystic clip is rendered, read or measured.
+
+Arms. All new arms are rendered on today's ltx-rt tip b6a77fd244e6, not on the tree of jobs 142 and 156
+(b6a097564b9a): since those jobs the tree's start-frame encoder went from bfloat16 to float32 by default
+(07d96d4d2f21) and the weekly merge of main landed (0a817e50a13a), so a clip of the old tree is not a fair
+reference for a clip of the tip. The seven speed defaults themselves are unchanged for this file.
+  a   the tree's defaults: no switch set
+  b   the four off, the other three at the tree's defaults. "Off" is what the tree's own off path builds
+      (policy.py PRUNED_SPEED_DEFAULTS_OFF, the path a default change would take): MINIMAX_H3_AGMM_MODE=accurate and
+      MINIMAX_H3_QKV_MM_FIDELITY, MINIMAX_H3_FF_UP_MM_FIDELITY, MINIMAX_H3_SDPA_MM_FIDELITY = hifi2
+  bs  b and MINIMAX_H3_STEP_CACHE=0        (rendered only if b is not the same as d on seed 44)
+  bp  b and MINIMAX_H3_ADALN_PRECOMPUTE=0  (the same)
+  bv  b and H3_VAE_DECODER_MM_FIDELITY=HiFi4 (the same)
+  d   the seven off exactly as job 142 set them: MINIMAX_H3_AGMM_MODE=accurate, the three matmul switches hifi4,
+      MINIMAX_H3_STEP_CACHE=0, MINIMAX_H3_ADALN_PRECOMPUTE=0, H3_VAE_DECODER_MM_FIDELITY=HiFi4
+  t   the default path on the landing head: no switch set (only if the rule says change)
+Start noise: seed 44 must hash to video 3cf73970d8b8d41b, audio 2661cf4b2d127018 (jobs 142, 156, 163); seed 42 to
+video 8373e3a61427c5c3, audio 349daab088c9b032 (job 175). An arm whose record shows another hash is void.
+
+"Same" is task #1177's look A, its five lines copied here unchanged. In each comparison below the arm under test
+stands in the place of "the defaults arm" and the reference in the place of "the disabled arm".
+
+  "Looks the same" holds only if all of these hold, on the clips and on the crops both:
+  1. Same content: the same subject, layout, colours and camera path at frames 0, 24, 60, 120, 200, 242, and
+     a scene cut (if any) in both arms within 3 frames of each other. A cut in one arm only, or cuts more
+     than 3 frames apart, is a miss ("content differs"), whatever the other numbers say.
+  2. Flicker on still windows (first.py; hedgehog: sign text 1150,300,192 and leaves 0,270,192): the defaults
+     arm is at most 0.20 grey levels a frame, or at most 0.05 above the disabled arm. Above 0.30 is shimmer.
+  3. Sharpness of frames 0-24 as a share of the start picture's (hedgehog) or of the clip's own frames 48-72
+     (alley, no start picture): the lowest share of the defaults arm is no more than 0.10 below the disabled
+     arm's.
+  4. Brightness: mean luma of the defaults arm stays within 4 grey levels of the disabled arm's at frames 0,
+     8, 24, 120; and the luma-fit gain of frame 8 within 0.03 and its offset within 2 of the disabled arm's.
+  5. Temporal crops (256 px region, 8 consecutive frames, 4x, same region in both arms) and the alley face
+     crops: no tile seams, no blocks, no boiling texture in the defaults arm that the disabled arm lacks.
+     Seen in the crops is enough for a miss, even with numbers inside 2-4.
+
+  Any miss: the answer is "not the same", naming which line missed. All hold: "the same".
+
+Measures are on the served export (x264 veryfast crf 17, no sharpen, from the lossless frames), with the tools in
+/home/smarton/chat-run and the same windows and cut detector as tasks #1140 and #1177. The still windows are read up
+to the clip's first cut, as there.
+
+Which set (seed 44). The reference is arm d of the tip.
+  - b is the same as d: the candidate set is the four.
+  - b is not the same as d: bs, bp, bv are rendered, one more switch off at a time; the candidate is the smallest
+    set whose arm is the same as d. If none of them is, there is no candidate.
+Second seed (seed 42, the same start frame; another start-frame case only if seed 42 has no still region to read):
+a, the candidate arm and d from one start noise. The candidate arm against d decides; a against d says whether this
+seed shows the difference too, and is reported, not a condition.
+
+The default changes only if ALL of these hold:
+  A. the candidate arm is the same as arm d on seed 44;
+  B. the candidate arm is the same as arm d on seed 42;
+  C. arm d of the tip on seed 44 is the same as tt-metal main's clip of job 163 (main in the reference's place),
+     so that "the tree's default renders what main renders" still stands on today's tree. Job 142's clip (the seven
+     off on the old tree) is set beside it in the table; it is no condition.
+  D. the candidate is the four, or a set the change can turn off for this file through policy.py in the way of
+     4e1ea29b1714. A set that needs another kind of change is a proposal.
+Then, on the landing head, arm t on seed 44 must show the candidate defaults off in its record and be the same as
+arm d on seed 44. If it is not, the change is not landed.
+
+Anything else is no change. It goes back to the user as a proposal: playable side-by-side pairs (reference left,
+arm right, labelled, about 1280 px wide) and a table per seed, with the line that missed.
+
+First pass and the rest of the verdict lines, reported beside the rule and never a way round a miss: PSNR of each
+arm against arm d on the export, the latent hash (two arms with one hash are one clip), VBench of each arm not worse
+than arm d's, and the background-stability measure. The hedgehog's camera stands still, so its background-stability
+number counts only as "no worse than arm d"; a cell that swims does not land.
+The seconds a forward that each job's own log prints are copied beside each arm. No speed is measured.
+Who looks: an AI reads the numbers, the stills and the crops. Nobody watches motion unless the user plays the pairs.
