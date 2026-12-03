@@ -3,6 +3,9 @@
 Read this file alone after a compact. Times are PST.
 
 ## State (update at each step)
+- 2026-12-03 15:08 step 2 started: chain1277 runs detached (ttp detach, pid 2962256 at the start); first job 527
+  (h3.d) submitted 15:08 PST, queue place 3. NEXT: when tt-project/t1277/chain1277.done exists, read
+  chain1277.results, then step 3 (see 'Next steps' at the end of this file).
 - 2026-12-03 15:00 step 1 done: rule written before any clip exists (no job submitted yet).
   RULE-STILL.txt: /home/smarton/fasth3/private/full-steps/plants-still/RULE-STILL.txt
   sha256 c36233efb2dc41f4cd61128198229067424d07809b17649ab187f5e115bb0052 (103 lines, made read-only)
@@ -35,4 +38,30 @@ Each clip record carries noise_sha256 (video and audio). Expect video 4e80fa05c9
 shape (t1143's alley clips); the three records must be equal.
 
 ## Jobs (id, arm, box-minutes)
-(none yet)
+- Route: tt-project/t1277/chain1277.sh (detached as chain1277; rerun unchanged after a reboot, it adopts the
+  recorded job) -> blx04-submit.sh (t1143's, plus the line rule: exit 75 while a task-1253 job is queued or
+  running or the job list cannot be read) -> device-lint.sh -> ttp lock blx04-device -> broker, preemptable, 600 s.
+  Job script run1277.sh (t1143's run1143.sh with t1277 paths; budget 570 s) and drive_t1277.py (drive_t1143.py with
+  the plan token 'still' added). Arms in order h3.d, v1n.d, v1nm025.d; plan still-10-f49-d-s6; at most 4 started
+  jobs (chain1277.ran); a job cut by its clock, a preempt or a kill is retried while a job is left.
+- Files the chain writes in tt-project/t1277 (left untracked while it runs; commit them once chain1277.done
+  exists): chain1277.state, .log, .ran, .results, .done, spec-<label>.txt.
+- Output: /home/smarton/fasth3/data/t1277/out/<label>/<model>-still-10-f49-d-s6.{yuv,json,aud.npy}, renders.jsonl,
+  done|stopped, run.log. cases.json sha256 e191e4d6efb73d504bdc4cd3d5dc0c8427d0210d57a2f4ef9104373bed7ee417.
+  Kernel cache: data/t1277/jit-tip (reflink copy of data/t1140/jit-tip). Ledger entry on blx04: #7237.
+- Before the submit (15:07 PST): fasth3-box-health blx04 ok (broker up, device not held), ttp occupancy blx04
+  --step test free, change list read (no hold on FastH3 device jobs), no task-1253 job queued or running
+  (its jobs 520 and 522 had completed).
+- job 527: h3.d (base H3 full), submitted 15:08 PST. LINE note posted 15:08:32 PST: ahead of it job 524 running
+  (quad), job 525 queued (sulphur), job 526 queued (FastH3 t1261); no job of task 1253 queued or running.
+
+## Next steps (after the chain ends)
+1. chain1277.results and data/t1277/out/*/ : which clips are kept; box-minutes per job from the broker's RECENT
+   list (RUNTIME column) or /var/log/tt-device-broker/*_<id>.log; failed job: last 20 log lines + first error line.
+2. noise_sha256 equal in the three clip records (expected video 4e80fa05c9671667 / audio fa2e445e20600562 prefix).
+3. post1277.py (fasth3-cpu, python -I): export -> frame 120 + boxcheck pictures -> BOXES-STILL.json (sha256 into
+   this file BEFORE any residual) -> camera check, measures, nulls, detail rows -> difference videos, sheets ->
+   TABLE-STILL.txt, index.html in /home/smarton/fasth3/private/full-steps/plants-still/.
+4. Verdict per arm by RULE-STILL.txt; hand-off message V/T/R/J/P/X; cells h3-full-still, erosmax-full-still,
+   erosmax-mystic025-still; cells_unrunnable sulphur3-still (no converted weight leaf; a leaf build is excluded).
+5. tp-commit the chain files and notes; tp-commit --check lists none of ours; no_push set; no follow-up render.
