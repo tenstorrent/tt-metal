@@ -276,6 +276,7 @@ set(HW_JIT_API_HEADERS
     inc/internal/prefetcher_pipe_init.h
     inc/internal/prefetcher_pipe_dram_sender.h
     inc/internal/cross_node_dfb_interface.h
+    inc/internal/crt1.h
     inc/internal/firmware_common.h
     inc/internal/llk_metadata.h
     inc/internal/mod_div_lib.h

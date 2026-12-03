@@ -277,7 +277,7 @@ runtime:
     wh_llmbox: 25
     bh_p150b_civ2: 214
     bh_p300: 69
-    bh_p150b_civ2_viommu: 11
+    bh_p150b_civ2_viommu: 16
     bh_p100a_civ2_viommu: 79
     bh_loudbox: 20
     wh_galaxy: 39
@@ -331,6 +331,7 @@ llk:
     bh_p150: 40
     bh_p150b_civ2_viommu: 110
     bh_p100: 40
+    sim_quasar: 50
   e2e:
     wh_n150_civ2: 1800
     bh_p150b_civ2: 1800
