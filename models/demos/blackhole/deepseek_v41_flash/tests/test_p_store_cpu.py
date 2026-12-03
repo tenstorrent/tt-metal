@@ -177,7 +177,7 @@ class FakeTTNN(types.ModuleType):
         _need(ids, tab)
         assert len(tab.shape) == 2 and tab.layout == "rm"
         d = {k: tab.d[k][ids.d[k].reshape(-1).long()].reshape(1, -1, tab.d[k].shape[-1]) for k in tab.d}
-        return self._dev([1, int(ids.shape[-1]), int(tab.shape[-1])], d, tab.dtype, "rm")
+        return self._dev([1, int(ids.shape[-1]), int(tab.shape[-1])], d, tab.dtype, "tile" if layout == "tile" else "rm")
 
     def fp4(self, t):
         _need(t)
@@ -208,8 +208,9 @@ def _row_copy_raw(fk):
             if not bool(m.any()):
                 continue
             dp = _pages(dst.d[k])  # (a copy: written back below)
-            assert int(idv[m].max()) < dp.shape[0], "page outside the slab"
-            dp[idv[m]] = sp[: idv.numel()][m]
+            dst_ids = idv[m] + int(base_offset)  # (the kernel adds base_offset to every non-SKIP id)
+            assert int(dst_ids.max()) < dp.shape[0], "page outside the slab"
+            dp[dst_ids] = sp[: idv.numel()][m]
             dst.d[k].copy_(_unpages(dp, dst.d[k].shape))
         fk.calls.append(("row_copy_raw", n))
 
@@ -358,7 +359,7 @@ def test_mesh_rows_ids_skip_other_rows():
     assert torch.equal(m[2], torch.arange(10, dtype=torch.int32)) and bool((m[[0, 1, 3]] == -1).all())
 
 
-def _sim_keys(ix, u, chunks, keys_all, cols):
+def _sim_keys(ix, u, chunks, keys_all, cols, static=False):
     """Apply key_plan's ids for each chunk to host slabs: column-sharded k_cache [cols][UD, NL, 128], k_head [UD, NH, 128] (or natural k_cache)."""
     from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
 
@@ -370,12 +371,14 @@ def _sim_keys(ix, u, chunks, keys_all, cols):
         n, e0, nv = S // r, lo // r, hi // r - lo // r
         rows = torch.zeros(n, 128)
         rows[:nv] = keys_all[e0 : e0 + nv]
-        plan = PS.key_plan(ix, u, e0, n, nv, cols)
+        plan = PS.key_plan(ix, u, e0, n, nv, cols, static=static)
 
-        def copy(dst, src_rows, ids):
+        def copy(dst, src_rows, tab):
+            ids, base = tab
             m = ids != -1
             dp = _pages(dst)
-            dp[ids[m]] = _pages(src_rows)[m]
+            assert int((ids[m] + base).max()) < dp.shape[0], "page outside the slab"
+            dp[ids[m] + base] = _pages(src_rows)[m]
             dst.copy_(_unpages(dp, dst.shape))
 
         if plan["cs"] is not None:
@@ -405,10 +408,11 @@ def _ix(ratio, cs, UD, max_ctx, head_pos=1024, cols=COLS):
     )
 
 
+@pytest.mark.parametrize("static", [False, True])
 @pytest.mark.parametrize("ratio", [1, 2])
 @pytest.mark.parametrize("cs", [True, False])
 @pytest.mark.parametrize("S", [1024, 2048, 3072, 5120])
-def test_key_slab_layout_matches_rel7(ratio, cs, S):
+def test_key_slab_layout_matches_rel7(ratio, cs, S, static):
     """a prompt of n tokens in chunks of S (last one partial) -> rel7's load_keys layout: cs slab [u, 0, j] on column c = entry j * cols + c,
     head slab entries [0, n_head) in order; no write outside user u's rows"""
     n_tok = 3 * S + 1536 + 64  # (a partial, 64-aligned last chunk)
@@ -418,7 +422,7 @@ def test_key_slab_layout_matches_rel7(ratio, cs, S):
     g = torch.Generator().manual_seed(S + ratio)
     keys_all = torch.randn(E, 128, generator=g)
     chunks = [(lo, min(lo + S, n_tok), S) for lo in range(0, n_tok, S)]
-    kc, kh = _sim_keys(ix, u, chunks, keys_all, COLS)
+    kc, kh = _sim_keys(ix, u, chunks, keys_all, COLS, static=static)
     if cs:
         NL = ix.k_cache.shape[2]
         full = torch.zeros(NL * COLS, 128)
@@ -452,9 +456,10 @@ def test_key_plan_last_user_end_of_slab():
     ix = _ix(1, True, 2, 8192)
     NL = ix.k_cache.shape[2]
     e0 = (NL * COLS - 1024) // (32 * COLS) * (32 * COLS)
-    plan = PS.key_plan(ix, 1, e0, 1024, NL * COLS - e0, COLS)
-    v = plan["cs"][plan["cs"] >= 0]
-    assert int(v.max()) // 4 < 2 * (NL // 32)
+    for static in (False, True):  # (static: the last chunk would pass the slab end -> exact ids, base 0)
+        ids, base = PS.key_plan(ix, 1, e0, 1024, NL * COLS - e0, COLS, static=static)["cs"]
+        v = ids[ids >= 0] + base
+        assert int(v.max()) // 4 < 2 * (NL // 32)
     with pytest.raises(AssertionError, match="past the user's slab end"):
         PS.tile_row_ids(10, 2 * (NL // 32) - 3, 5, 2 * (NL // 32))
 
@@ -550,15 +555,18 @@ def _rep(fk, x, shape):
     return fk._dev(shape, {k: x.clone() for k in fk._keys()}, "bf16", "rm")
 
 
+@pytest.mark.parametrize("key_ids", ["static", "refresh"])
 @pytest.mark.parametrize("cs", [True, False])
 @pytest.mark.parametrize("key_fmt", ["fp4", "bf16"])
 @pytest.mark.parametrize("S", [1024, 2048])
 @pytest.mark.parametrize("R", [128, 288])
-def test_paged_store_end_to_end(fk, monkeypatch, cs, key_fmt, S, R):
+def test_paged_store_end_to_end(fk, monkeypatch, cs, key_fmt, S, R, key_ids):
     from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
     from models.demos.deepseek_v41_flash_d_p.tt import store_api
 
     monkeypatch.setenv("DS41_STORE", "paged")
+    monkeypatch.setenv("PONE_STORE_KEY_IDS", key_ids)
+    monkeypatch.setenv("PONE_STORE_EMB_TILE", "1" if key_ids == "static" else "0")
     U, b = 2, 5  # user 5 = mesh row 2, local user 1
     d = _dmodel(fk, U, cs, R=R)
     _fragment(d.pool, [x for x in range(ROWS * U) if x != b], {x: 900 + 311 * x for x in range(ROWS * U)}, seed=3)
@@ -703,7 +711,7 @@ def test_paged_store_ids_refreshed_once_a_chunk(fk, monkeypatch):
     d = _dmodel(fk, 2, True)
     st = PS.PagedPStore(d, chunk_sizes=(1024,))
     st.bind(0, None, 0, 4096)
-    n0 = st.stats["h2d"]
+    n0 = st.stats["h2d"]  # (the first chunk uploads every table: the static key lists once a mesh row)
     st.chunk(0, 1024, 1024)
     per_chunk = st.stats["h2d"] - n0
     assert per_chunk == 2 * 3  # (lat, k_cache, k_head) x 2 ratios
@@ -712,6 +720,11 @@ def test_paged_store_ids_refreshed_once_a_chunk(fk, monkeypatch):
         st.write_latents(L, _rep(fk, torch.zeros(1024 // r, 8), [1, 1, 1024 // r, 512]), 0, 1024)
         st.write_keys(L, _rep(fk, torch.zeros(1024 // r, 128), [1, 1, 1024 // r, 128]), 0, 1024)
     assert st.stats["h2d"] - n0 == per_chunk
+    # PONE_STORE_KEY_IDS=static (default): past the head slab, a chunk uploads only its 2 latent id lists (the key lists are static)
+    st.chunk(1024, 2048, 1024)  # (both ratios straddle their head slab's end here: exact head ids)
+    n1 = st.stats["h2d"]
+    st.chunk(2048, 3072, 1024)
+    assert st.stats["h2d"] - n1 == 2
 
 
 # ==================================================================================================== the driver (PInProc.store_steps)

@@ -419,7 +419,9 @@ def test_p_store_time(mesh_device, device_params, monkeypatch):
     # (user rule 2026-12-03: median of >= 3 reps; pipelined = no per-chunk sync (compute_s / chunks, one sync after the chunks), synced =
     #  P7_P_CHUNK_TIMES=1 (a sync after every chunk: the chunk's device time alone, median over the chunks of a rep))
     reps = max(3, int(os.environ.get("PSTORE_REPS", "3")))
-    order = [(n, r_) for r_ in range(reps) for n in ("store", "noexp", "store_sc16")]
+    # store = the defaults (PONE_STORE_KEY_IDS=static, PONE_STORE_EMB_TILE=1, 64 scatter cores); store_max = scatter on the whole grid;
+    # store_old = the key path before (exact key ids uploaded a chunk, RM embedding + to_layout), same boot
+    order = [(n, r_) for r_ in range(reps) for n in ("store", "noexp", "store_max", "store_old")]
     order += [(n, r_) for r_ in range(reps) for n in ("store_synced", "noexp_synced")]
     for name0, rep in order:
         name = f"{name0}#{rep}"
@@ -428,7 +430,9 @@ def test_p_store_time(mesh_device, device_params, monkeypatch):
             monkeypatch.setenv("P7_P_CHUNK_TIMES", "1")
         else:
             monkeypatch.delenv("P7_P_CHUNK_TIMES", raising=False)
-        monkeypatch.setenv("PONE_STORE_SCATTER_CORES", "16" if name0 == "store_sc16" else "64")
+        monkeypatch.setenv("PONE_STORE_SCATTER_CORES", "max" if name0 == "store_max" else "64")
+        monkeypatch.setenv("PONE_STORE_KEY_IDS", "refresh" if name0 == "store_old" else "static")
+        monkeypatch.setenv("PONE_STORE_EMB_TILE", "0" if name0 == "store_old" else "1")
         if name0.startswith("noexp"):
             monkeypatch.setenv("DS41_STORE", "slab")
             monkeypatch.setenv("P7_P_NOEXPORT", "1")
@@ -447,7 +451,7 @@ def test_p_store_time(mesh_device, device_params, monkeypatch):
         res["passes"][name] = tm
         logger.info(f"PSTORE_TIME {name}: {tm}")
     meds = {}
-    for name0 in ("store", "noexp", "store_sc16", "store_synced", "noexp_synced"):
+    for name0 in ("store", "noexp", "store_max", "store_old", "store_synced", "noexp_synced"):
         v = sorted(res["passes"][f"{name0}#{r_}"]["ms_per_chunk"] for r_ in range(reps))
         meds[name0] = dict(median=v[len(v) // 2], reps=v)
     res["median_ms_per_chunk"] = meds

@@ -127,14 +127,25 @@ def ring_ids(end: int, ring_rows: int) -> tuple[torch.Tensor, torch.Tensor]:
     return car, zero
 
 
-def key_plan(ix, u: int, e0: int, n_rows: int, n_valid: int, cols: int) -> dict:
-    """Where a chunk's keys go in owner ``ix``'s slabs for local user ``u`` (host): {"cs": tile ids or None (the
-    column-sharded slab), "nat": tile ids or None (an unsharded k_cache, or the cs head slab k_head while e0 < n_head),
-    "target_nat": "k_cache" | "k_head" | None}; ids int64 [tile pages of the source]. Asserts the alignment the copies
-    need: a cs slab takes starts at multiples of 32 x cols entries (32 x cols x r tokens: 512 at ratio 2, 256 at 1)."""
+def key_plan(ix, u: int, e0: int, n_rows: int, n_valid: int, cols: int, static: bool = False) -> dict:
+    """Where a chunk's keys go in owner ``ix``'s slabs for local user ``u`` (host): {"cs": (ids, base) or None (the
+    column-sharded slab), "nat": (ids, base) or None (an unsharded k_cache, or the cs head slab k_head while e0 < n_head),
+    "target_nat": "k_cache" | "k_head" | None}; ids int64 [tile pages of the source], base = the page offset the copy adds.
+    ``static`` (PONE_STORE_KEY_IDS=static): when every source tile row lands inside the user's slab (head) region, the ids
+    are the static list 0 .. pages - 1 and the chunk's position is the base (``row_copy_raw``'s runtime base_offset: no id
+    upload a chunk); the rows past the chunk's complete groups (zeros) then land on the user's own later entries, which
+    nothing reads before they are written. Else (a chunk at the region's end, or static off) the exact ids with SKIP past
+    the valid rows, base 0. Asserts the alignment the copies need: a cs slab takes starts at multiples of 32 x cols entries
+    (32 x cols x r tokens: 512 at ratio 2, 256 at 1)."""
     plan = {"cs": None, "nat": None, "target_nat": None}
     UD, NL = int(ix.k_cache.shape[0]), int(ix.k_cache.shape[2])
     assert 0 <= int(u) < UD, (u, UD)
+
+    def table(nt_src, tr0, nt_valid, tr_end):
+        if static and tr0 + nt_src <= tr_end:
+            return tile_row_ids(nt_src, 0, nt_src), tr0 * TILES_W
+        return tile_row_ids(nt_src, tr0, nt_valid, tr_end), 0
+
     if ix.cs:
         assert e0 % (32 * cols) == 0, (
             f"column-sharded key slab: the chunk's first entry {e0} must be a multiple of 32 x {cols} "
@@ -142,18 +153,16 @@ def key_plan(ix, u: int, e0: int, n_rows: int, n_valid: int, cols: int) -> dict:
         )
         assert n_rows % (32 * cols) == 0, (n_rows, cols)
         nt_valid = -(-int(n_valid) // (32 * cols))
-        plan["cs"] = tile_row_ids(
-            n_rows // cols // 32, u * (NL // 32) + e0 // cols // 32, nt_valid, (u + 1) * (NL // 32)
-        )
+        plan["cs"] = table(n_rows // cols // 32, u * (NL // 32) + e0 // cols // 32, nt_valid, (u + 1) * (NL // 32))
         NH = int(ix.n_head)
         if ix.k_head is not None and e0 < NH:
             nv = -(-min(int(n_valid), NH - e0) // 32)
-            plan["nat"] = tile_row_ids(n_rows // 32, u * (NH // 32) + e0 // 32, nv, (u + 1) * (NH // 32))
+            plan["nat"] = table(n_rows // 32, u * (NH // 32) + e0 // 32, nv, (u + 1) * (NH // 32))
             plan["target_nat"] = "k_head"
         return plan
     assert e0 % 32 == 0, f"key slab: the chunk's first entry {e0} must be a multiple of 32"
     nv = -(-min(int(n_valid), NL - e0) // 32)
-    plan["nat"] = tile_row_ids(n_rows // 32, u * (NL // 32) + e0 // 32, nv, (u + 1) * (NL // 32))
+    plan["nat"] = table(n_rows // 32, u * (NL // 32) + e0 // 32, nv, (u + 1) * (NL // 32))
     plan["target_nat"] = "k_cache"
     return plan
 
@@ -236,9 +245,13 @@ class PagedPStore(Store):
                 nat = n // 32 * TILES_W
         return cs, nat
 
-    @staticmethod
-    def _scatter_cores():
-        return int(os.environ.get("PONE_STORE_SCATTER_CORES", "64"))
+    def _scatter_cores(self):
+        """PONE_STORE_SCATTER_CORES: a count, or "max" = the compute grid (paged_scatter_rows lays > 64 cores out over its width)"""
+        v = os.environ.get("PONE_STORE_SCATTER_CORES", "64")
+        if v == "max":
+            g = self.md.compute_with_storage_grid_size()
+            return int(g.x) * int(g.y)
+        return int(v)
 
     def _alloc(self, n):
         ttnn = self.ttnn
@@ -331,12 +344,28 @@ class PagedPStore(Store):
         tag = (b.user, int(lo), int(hi))
         plan = self._plans.get((r, S))
         if plan is None or plan[0] != tag:  # (host math once a chunk and ratio; the owners of a ratio share it)
-            plan = self._plans[(r, S)] = (tag, key_plan(owners[0], b.user % self.U, e0, n, nv, self.cols))
+            kp = key_plan(owners[0], b.user % self.U, e0, n, nv, self.cols, static=self._key_ids_static())
+            plan = self._plans[(r, S)] = (tag, kp)
         plan = plan[1]
         out = {"target_nat": plan["target_nat"]}
-        out["cs"] = None if plan["cs"] is None else self._refresh(("kcs", r, S), lambda: plan["cs"], tag)
-        out["nat"] = None if plan["nat"] is None else self._refresh(("knat", r, S), lambda: plan["nat"], tag)
+        for name, kind in (("cs", "kcs"), ("nat", "knat")):
+            if plan[name] is None:
+                out[name] = None
+                continue
+            ids, base = plan[name]
+            # a static list is the same for every chunk of the mesh row: uploaded once (bind / a switch back from exact ids)
+            t = ("static", b.row) if base or self._is_static(ids) else tag
+            out[name] = (self._refresh((kind, r, S), lambda ids=ids: ids, t), base)
         return out
+
+    @staticmethod
+    def _key_ids_static():
+        return os.environ.get("PONE_STORE_KEY_IDS", "static") == "static"
+
+    @staticmethod
+    def _is_static(ids):
+        v = ids.reshape(-1)
+        return bool(torch.equal(v, torch.arange(v.numel(), dtype=v.dtype)))
 
     def _write_latents_body(self, layer, rows_dev, lo, hi):
         from models.demos.blackhole.deepseek_v41_flash.tt.paged_ops import paged_scatter_rows
@@ -373,17 +402,21 @@ class PagedPStore(Store):
         ttnn = self.ttnn
         tmp = []
         if tabs["cs"] is not None:
+            ids, base = tabs["cs"]
             tab2 = ttnn.reshape(keys_dev, [n, KEY_DIM])
-            emb = ttnn.embedding(
-                self._emb[n], tab2, layout=ttnn.ROW_MAJOR_LAYOUT
-            )  # [1, n / cols, 128] this column's rows
+            # [1, n / cols, 128] this column's rows; PONE_STORE_EMB_TILE (default 1): written as tiles by the embedding itself
+            lay = ttnn.TILE_LAYOUT if os.environ.get("PONE_STORE_EMB_TILE", "1") == "1" else ttnn.ROW_MAJOR_LAYOUT
+            emb = ttnn.embedding(self._emb[n], tab2, layout=lay)
             tmp += [tab2, emb]
             src = self._key_tiles(ttnn.reshape(emb, [1, 1, n // self.cols, KEY_DIM]), tmp)
-            row_copy_raw(ix.k_cache, src, tabs["cs"], int(tabs["cs"].shape[-1]), dst_page_b=BFP8_TILE, row_b=BFP8_TILE)
+            row_copy_raw(
+                ix.k_cache, src, ids, int(ids.shape[-1]), base_offset=base, dst_page_b=BFP8_TILE, row_b=BFP8_TILE
+            )
         if tabs["nat"] is not None:
+            ids, base = tabs["nat"]
             src = self._key_tiles(keys_dev, tmp)
             dst = ix.k_head if tabs["target_nat"] == "k_head" else ix.k_cache
-            row_copy_raw(dst, src, tabs["nat"], int(tabs["nat"].shape[-1]), dst_page_b=BFP8_TILE, row_b=BFP8_TILE)
+            row_copy_raw(dst, src, ids, int(ids.shape[-1]), base_offset=base, dst_page_b=BFP8_TILE, row_b=BFP8_TILE)
         self._free(tmp, keep=(keys_dev,))
 
     def warm(self):
@@ -408,7 +441,7 @@ class PagedPStore(Store):
                     keys = ttnn.zeros([1, 1, n, KEY_DIM], dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.md)
                     tmp.append(keys)
                     ix = owners[0]
-                    tabs = {"cs": self._ids.get(("kcs", r, S)), "nat": self._ids.get(("knat", r, S))}
+                    tabs = {k: (self._ids[(kind, r, S)], 0) if (kind, r, S) in self._ids else None for k, kind in (("cs", "kcs"), ("nat", "knat"))}
                     tabs["target_nat"] = "k_head" if ix.cs else "k_cache"
                     if ix.cs and ix.k_head is None:
                         tabs["nat"] = None
@@ -422,7 +455,7 @@ class PagedPStore(Store):
     def _key_tiles(self, rows_rm, tmp):
         """[1, 1, m, 128] bf16 ROW_MAJOR -> bfloat8_b TILE (fp4 first under key_fmt fp4); temporaries into ``tmp``."""
         ttnn = self.ttnn
-        t = ttnn.to_layout(rows_rm, ttnn.TILE_LAYOUT)
+        t = rows_rm if rows_rm.layout == ttnn.TILE_LAYOUT else ttnn.to_layout(rows_rm, ttnn.TILE_LAYOUT)
         tmp += [rows_rm, t]
         if self.key_fmt == "fp4":
             from models.demos.blackhole.deepseek_v41_flash.tt import pf_fp4
