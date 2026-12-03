@@ -35,6 +35,25 @@ def _base_lines(repo: Path, rel: str, base: str | None) -> set[str]:
     return {ln.strip() for ln in r.stdout.splitlines()} if r.returncode == 0 else set()
 
 
+def _copy_origin_lines(repo: Path, rel: str, base: str) -> set[str]:
+    """F329: a new file in a model namespace folder (ttnn/ttnn/bringup/<ns>/...) is usually a copy (fork_op.py --from):
+    the lines of every file of the same name at ``base`` under ttnn/ttnn/bringup or ttnn/cpp/ttnn/operations, so a read
+    the original already had is not a new switch (the copy carries it forward, as F106 treats a line already at base).
+    """
+    name = Path(rel).name
+    r = subprocess.run(
+        ["git", "ls-tree", "-r", "--name-only", base, "--", FORKS, "ttnn/cpp/ttnn/operations/"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+    )
+    out: set[str] = set()
+    for src in r.stdout.splitlines() if r.returncode == 0 else []:
+        if Path(src).name == name and src != rel:
+            out |= _base_lines(repo, src, base)
+    return out
+
+
 def violations(
     repo: Path, model_dir: str, files: list[str], base: str | None = "HEAD", imports: list[str] | None = None
 ) -> list[str]:
@@ -58,6 +77,8 @@ def violations(
         had = _base_lines(repo, rel, base) if (in_fork or hooks) else set()
         for ref in (imports or []) if in_fork else []:
             had |= _base_lines(repo, rel, ref)
+        if in_fork and base and not had:
+            had = _copy_origin_lines(repo, rel, base)
         for n, line in enumerate(p.read_text(errors="replace").splitlines(), 1):
             if not ENV_READ.search(line) or line.lstrip().startswith(("#", "//", "*")):
                 continue

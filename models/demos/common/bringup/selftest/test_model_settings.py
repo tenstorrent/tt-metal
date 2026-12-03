@@ -198,3 +198,24 @@ def test_lint_skips_committed_env_reads_in_hooks_but_not_in_tt(tmp_path):
     (tmp_path / hooks).write_text("import os\nenv = os.environ\nx = os.getenv('NEW')\n")
     got = violations(tmp_path, MD, [hooks, model])
     assert sorted(v.split(": ")[0] for v in got) == sorted([f"{hooks}:3", f"{model}:2"])
+
+
+def test_lint_carries_a_copied_forks_old_env_reads_into_its_namespace_copy(tmp_path):
+    """F329: a file copied into a model namespace folder (fork_op.py --from) keeps the original's env reads without a
+    refusal; a read the copy adds is still refused."""
+    import subprocess
+
+    def git(*a):
+        subprocess.run(["git", *a], cwd=tmp_path, check=True, capture_output=True)
+
+    src = tmp_path / "ttnn/ttnn/bringup/op_ttnn/device/plan.cpp"
+    src.parent.mkdir(parents=True)
+    src.write_text('if (std::getenv("OP_EMULE") != nullptr) { simple(); }\n')
+    git("init", "-q")
+    git("-c", "user.email=t@t", "-c", "user.name=t", "add", ".")
+    git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "legacy fork")
+    dst = tmp_path / "ttnn/ttnn/bringup/ds41/op/device/plan.cpp"
+    dst.parent.mkdir(parents=True)
+    dst.write_text('if (std::getenv("OP_EMULE") != nullptr) { simple(); }\nint k = atoi(std::getenv("OP_NEW"));\n')
+    got = violations(tmp_path, MD, ["ttnn/ttnn/bringup/ds41/op/device/plan.cpp"])
+    assert len(got) == 1 and got[0].startswith("ttnn/ttnn/bringup/ds41/op/device/plan.cpp:2:"), got

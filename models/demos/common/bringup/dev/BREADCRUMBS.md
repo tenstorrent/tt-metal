@@ -3173,3 +3173,12 @@ folder, and every op it forks, copies to extend or copies to use as-is is create
 - The op lint asked for a README / INDEX entry for ds41/common (shared kernel headers). `<ns>/common` and `<ns>/host`
   (host helpers) are not ops (testing/ops_lint.py NOT_OPS, changed_folders).
 - Selftest: test_fork_scope.py (retire allowed / refused, shared folders skipped).
+
+## F329 (2026-12-03): a namespace copy carries its original's env reads
+
+- DS.3 (DeepSeek's ds41 batch B2-B5) passed every gate unit, then the settings lint flagged 7 env reads in the copies
+  (a test-mesh override, an emulator check, a trace diagnostic): lines the original forks already had, new only
+  because the file is new at its ds41 path. A new file under ttnn/ttnn/bringup/<ns>/ now counts every line of the
+  same-named files at base under ttnn/ttnn/bringup and ttnn/cpp/ttnn/operations as already there (testing/settings_lint.py
+  `_copy_origin_lines`); a read the copy adds is still refused.
+- Selftest: test_model_settings.py::test_lint_carries_a_copied_forks_old_env_reads_into_its_namespace_copy.
