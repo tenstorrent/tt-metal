@@ -1225,6 +1225,19 @@ class BlockIndex:
         return req.plan if req is not None and req.state == "planned" else None
 
     @_locked
+    def record_at(self, req_id, end):
+        """the halo record of the block ending at ``end`` that request ``req_id`` holds (its own commit or its plan path): -> (halo_a, halo_b,
+        b_zone) or None (no such block / not held). Read-only (pone's park / unpark: PoneApc.snapshot / park_plan)"""
+        req = self._reqs.get(req_id)
+        if req is None or int(end) % self.chunk:
+            return None
+        i = int(end) // self.chunk
+        for blk in req.held:
+            if blk.idx == i and blk.state == "live":
+                return blk.halo_a, blk.halo_b, blk.b_zone
+        return None
+
+    @_locked
     def reserved_all(self):
         """set of the global users reserved for a hit (planned, not bound yet): a model that places other requests must not claim them"""
         return set(self._reserved)
