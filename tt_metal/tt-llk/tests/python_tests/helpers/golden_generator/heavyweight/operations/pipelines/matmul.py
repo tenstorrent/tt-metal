@@ -36,15 +36,11 @@ K_FACES = DEFAULT_TILE_R_DIM // K_FACE_DIM
 
 @lru_cache(maxsize=None)
 def _face_order_permutation() -> Tuple[torch.Tensor, torch.Tensor]:
-    """The index permutations between face order and logical row-major order.
+    """``(to_logical, to_face_order)``, each the inverse of the other.
 
-    The tilize helpers are pure rearrangements, but they finish by casting to
-    the dtype of the ``stimuli_format`` they were given, and there is no
-    ``DataFormat`` wide enough for an integer matmul's accumulator. Running an
-    ``arange`` through them instead captures the rearrangement on its own, and
-    the data is then reordered by indexing, which cannot change its type.
-
-    Returns ``(to_logical, to_face_order)``, the inverse of each other.
+    Captured by running an ``arange`` through the tilize helpers rather than the
+    data, because they cast to the ``stimuli_format``'s dtype and no
+    ``DataFormat`` is wide enough for an integer matmul's accumulator.
     """
     index = torch.arange(TILE_DATUMS)
     to_logical = untilize_block(

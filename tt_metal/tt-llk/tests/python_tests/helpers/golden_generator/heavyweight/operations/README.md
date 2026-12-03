@@ -258,13 +258,6 @@ Dest slot.
 | `accumulate` | Add to Dest's existing contents instead of replacing, and **round to Dest precision on every pass** — the FPU has an accumulate-enable bit, not a wide accumulator. The step's trace name gains `+=`, and `into` joins `reads`. |
 | `name` | Trace label. Defaults to the operation's name, which is right for the step that *is* the operation; pass it where a chain has a second src-to-Dest step that is something else — the datacopy seeding a reuse-dest chain, or matmul's per-phase, per-K-face writes. |
 
-> **Closed.** This used to degrade silently: the step read Dest through
-> `regs.get(into)`, which returns `None` rather than raising, and `reads` did not
-> name `into`, so an accumulating step placed before anything wrote Dest became a
-> plain replace with a plausible result. It now adds `into` to `reads` when
-> accumulating and subscripts `regs[into]`, so `dry_run` sees the dependency and
-> a too-early accumulate raises.
-
 ### Running
 
 #### `run(stimuli, in_formats, out_format, *, dest_acc=False, dest_format=None, num_faces=4, face_r_dim=16, num_tiles_per_output=1, trace=None, **pack_effects)`
@@ -357,7 +350,7 @@ in Dest. The only difference is that the partial product is a *matrix* product.
 | Member | Notes |
 |---|---|
 | `OPERAND_REGISTERS` | Which src register each stimulus lands in, in argument order. `("srcB", "srcA")` on every architecture. |
-| `models_fidelity(cfg)` | The FPU's answer for this input format: its split has to be modelled, and the datums have to be floats. `False` → the product is exact at every fidelity, and it warns. |
+| `models_fidelity(cfg)` | The FPU's answer for this input format: its split has to be modelled, and the datums have to be floats. All three architectures model it, so `False` means an integer input, where the exact product is what the device gives too. |
 | `_product(srcA, srcB, geometry, k_face)` | The one place operand order lives, so a subclass inverting it overrides neither `apply` nor `partial_product`. `k_face` picks the 16-wide slice of the inner dimension. Arranges the two registers into matrices and hands them to `blocks.fpu_sum_of_products`. |
 | `K_FACES` | How many MVMULs cover one tile's inner dimension — 2, since SrcA's face is 16×16. One Dest write each. |
 
@@ -414,20 +407,14 @@ def _product(self, srcA, srcB): return srcB @ srcA     # Dest = SrcB @ SrcA
 ```
 
 Both halves are load-bearing and must agree. Either one alone transposes the
-result into something wrong everywhere but still plausible-looking:
+result into something wrong everywhere but still plausible-looking.
 
-> This was a live bug until it was caught by cross-checking against the
-> lightweight golden: the two disagreed on 1018/1024 datums purely because
-> `stimuli[0]` was being routed to SrcA.
-
-Flipping *both* is a no-op on the numbers, which is why the base class carried
-the wrong routing harmlessly for a while: with `("srcA", "srcB")` and
-`srcA @ srcB` the product is still `arg0 @ arg1`. It only becomes a real bug once
-an architecture defines an asymmetric `mantissa_split`, because the split is
-indexed by *register* — so the SrcA penalty would be charged to the wrong
-operand. Wormhole and Blackhole hit exactly that: they split `(4, 6)` and their
-multiplier reaches only 9 of SrcA's 10 mantissa bits, so routing an operand to
-the wrong register would charge it the wrong penalty.
+Flipping *both* is a no-op on the numbers, so a wrong routing paired with a
+wrong order hides itself: with `("srcA", "srcB")` and `srcA @ srcB` the product
+is still `arg0 @ arg1`. It stops hiding as soon as the `mantissa_split` is
+asymmetric, because the split is indexed by *register*, so the SrcA penalty
+lands on the wrong operand. Wormhole and Blackhole are that case: they split
+`(4, 6)` and their multiplier reaches only 9 of SrcA's 10 mantissa bits.
 
 ### Cross-validation against the lightweight golden
 

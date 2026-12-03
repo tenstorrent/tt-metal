@@ -389,7 +389,6 @@ Known gaps, each raising an explicit error rather than guessing:
 | Gap | Behaviour |
 |---|---|
 | No L1 codec for `Tf32` (all) or `Bfp8` (WH/BH) | `supports()` is False; the error says it is a model gap, not a hardware limit |
-| No mantissa split on WH/BH | A multiply there is computed exactly and **warns** — wrong at every fidelity, HiFi4 included |
 | No SFPU unit | Nothing models the SFPU yet |
 | Stochastic rounding | Device-seeded; the golden returns round-to-nearest and warns. Compare with PCC |
 | Multi-tile sub-1024-datum layout | Refused unless `dense_layout=True` — the golden cannot tell which stimuli writer was used |

@@ -300,7 +300,8 @@ class Golden:
     ) -> Step:
         """Seed Dest straight from an L1 buffer, bypassing the src registers.
 
-        Not shared with :meth:`_l1_to_register`
+        Not shared with :meth:`_l1_to_register`, whose third argument is a src
+        format where this one takes the Dest format.
         """
         l1_format = cfg.in_formats[index]
 

@@ -117,13 +117,11 @@ class EltwiseBinaryGolden(Golden):
         )
 
     def apply(self, regs: Registers) -> torch.Tensor:
-        """The whole operation in one FPU step, where it does not split.
+        """The whole operation in one FPU step, the step that does not split.
 
-        Add and subtract always come here, and a multiply only where the
-        architecture's split is not modelled, in which case the FPU returns the
-        exact product at every fidelity, LoFi included, since LoFi is one
-        phase and not zero. Where the split *is* modelled, as on Quasar, a
-        multiply goes through :meth:`partial_product` and never arrives here.
+        Add and subtract always come here, and so does any multiply the FPU
+        does not decompose, which today means an integer one. A float multiply
+        goes through :meth:`partial_product` on all three architectures.
         """
         return self.blocks.fpu_elementwise(
             self.operation, regs[Reg.SRC_A], regs[Reg.SRC_B]

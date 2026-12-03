@@ -49,10 +49,7 @@ class ArchProfile:
     #: The data-transfer blocks for this architecture. A callable, because the
     #: blocks are constructed per golden rather than shared.
     #:
-    #: This and a name are all that is left: everything else an operation used
-    #: to be told about the architecture turned out to belong to a unit behind
-    #: this field. The FPU's per-phase mantissa split was the last of them.
-    #: An operation asks for it through the blocks' ``fpu_*`` methods rather
+    #: An operation reaches a unit through the blocks' ``fpu_*`` methods rather
     #: than holding the unit, so the units stay private to that package.
     blocks: Callable[[], DataTransferBlocks]
 
