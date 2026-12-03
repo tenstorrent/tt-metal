@@ -214,7 +214,6 @@ def noc_check(ttnn, torch, mesh, chips, wall_s, nb, beat, seed=0x5EED):
 
 
 WHY = "after the end reset's glx_reset"
-NAME = "C9"
 
 
 def nocwalk_lines(r, chips):
@@ -235,8 +234,8 @@ def nocwalk_lines(r, chips):
             for e in c["examples"]
         )
         out.append(
-            f"NUMERIC FAIL {m['name']} (tray {m.get('tray') or '?'}) chip "
-            f"{m.get('dev')} [{NAME.lower()}]: NOC data check {WHY}: ASIC {asic_of(m.get('pci')) or '?'}, {c['bad']} bad words, "
+            f"NUMERIC FAIL {m['name']} chip "
+            f"{m.get('dev')}: NOC data check {WHY}: ASIC {asic_of(m.get('pci')) or '?'}, {c['bad']} bad words, "
             f"{c['unfinished']} destinations unfinished, NOC0 {c['noc_bad'][0]} / NOC1 {c['noc_bad'][1]} failing "
             f"core-destinations; first: {ex}"
         )

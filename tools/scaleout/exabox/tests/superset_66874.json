@@ -1,6 +1,16 @@
 {
  "carried": {
   "entries": {
+   "tools/scaleout/exabox/health_check_test_suite/diag/fabric_open.py": {
+    "calls": [
+     "import noc_walk",
+     "noc_walk.noc_check(",
+     "noc_walk_lines(ttnn, torch, m, a.noc_wall_s)"
+    ],
+    "names": [
+     "noc_walk_lines"
+    ]
+   },
    "tools/scaleout/exabox/health_check_test_suite/galaxy/chunk_load.py": {
     "calls": [
      "TopUp(",

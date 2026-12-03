@@ -52,7 +52,9 @@ class NocWalkLines(unittest.TestCase):
     def test_one_chip_flagged(self):
         out = noc_walk.nocwalk_lines(row(chips={5: chip(bad=2, examples=[EX])}), CHIPS)
         self.assertEqual(len(out), 2)
-        self.assertTrue(out[0].startswith(f"NUMERIC FAIL {CHIPS[5]['name']} (tray 1) chip 5"))
+        self.assertTrue(out[0].startswith(f"NUMERIC FAIL {CHIPS[5]['name']} chip 5:"))
+        self.assertNotIn("(tray", out[0])
+        self.assertNotIn("[c9]", out[0])
         self.assertIn("NOC data check", out[0])
         self.assertTrue(out[1].startswith("NUMERIC NOCWALK "))
 
