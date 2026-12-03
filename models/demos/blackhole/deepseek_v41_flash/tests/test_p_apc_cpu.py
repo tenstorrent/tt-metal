@@ -1353,6 +1353,72 @@ def test_stats_line_and_idle_check(fk, monkeypatch):
     _all_refs_zero(pa)
 
 
+# ==================================================================================================== live records under eviction pressure (wire F-W14)
+@pytest.mark.parametrize("protect", [True, False])
+def test_live_request_records_survive_halo_pressure(fk, monkeypatch, protect):
+    """a live request (user 0, decoding: still bound) keeps its halo records while released requests on its row churn the halo store; its
+    preempt-resume / next turn then hits its own tip. PONE_APC_PROTECT_LIVE=0 (the mutation): the LRU evicts them and the hit is lost
+    """
+    monkeypatch.setenv("DSV41_APC_PAGED_HALO_A", "5")
+    monkeypatch.setenv("PONE_APC_PROTECT_LIVE", "1" if protect else "0")
+    m, pa, p, be = _mk(fk)
+    assert pa.idx.protect_live == protect
+    tl = _toks(90, 6000)  # (records at 5120 (chunk end) and 5632 (tip))
+    _request(be, m, 0, "live", tl, 0)
+    for k in range(4):  # (pressure: 4 released prompts of 2 records each on user 1, same row)
+        _request(be, m, 1, f"p{k}", _toks(91 + k, 6000), 0)
+        _abort(be, m, 1)
+    ev = pa.idx.stats()["ev_halo_a"]
+    assert ev >= 4, ev
+    t2 = np.concatenate([tl, _toks(99, 700)])
+    hit, _ = pa.hook.plan_hit("resume", t2, len(t2))
+    if protect:
+        assert hit == 5632, hit  # (its own tip: the records were never evicted)
+    else:
+        assert hit < 5632, hit  # (the mutation: lost to the churn)
+    if hit:
+        user = pa.idx.reservation("resume").user
+        _request(be, m, user, "resume", t2, hit)
+        _abort(be, m, user)
+    _abort(be, m, 0)
+    _all_refs_zero(pa)
+
+
+def test_all_records_live_falls_back_to_the_oldest(fk, monkeypatch):
+    """every halo slot of the row held by live requests: a new record does not deadlock or fail; it evicts the OLDEST live record (the fallback),
+    the newer ones (the tips) stay; refs back to 0 after the releases"""
+    monkeypatch.setenv("DSV41_APC_PAGED_HALO_A", "4")
+    m, pa, p, be = _mk(fk)
+    assert pa.idx.protect_live
+    tl = _toks(95, 6000)  # (user 0: 2 records, 5120 + 5632, live)
+    _request(be, m, 0, "a", tl, 0)
+    row = pa.idx._rows[0]
+    first_a = [b for b in row.a_lru.values()]
+    assert len(first_a) == 2 and all(b.refs > 0 for b in first_a)
+    tb = _toks(96, 12000)  # (user 1, live: records 5120, 10240, tip 11776 -> the 4 slots run out at its third)
+    _request(be, m, 1, "b", tb, 0)
+    assert pa.idx.stats()["ev_halo_a"] == 1
+    assert first_a[0].halo_a < 0 and first_a[1].halo_a >= 0  # (the oldest live record went; a's tip stayed)
+    assert len(row.a_lru) == 4 and not row.free_a
+    # (every record pinned by a pending hit as well: no victim at all -> the allocation returns no slot (the block is published without a
+    # record), it never blocks or raises; white-box on the allocator, pins restored)
+    for b in row.a_lru.values():
+        b.halo_pins += 1
+    assert pa.idx._alloc_halo_a(0) == -1 and len(row.a_lru) == 4
+    for b in row.a_lru.values():
+        b.halo_pins -= 1
+    t2 = np.concatenate([tl, _toks(97, 700)])
+    # (a's next turn still hits its tip: user 0 and 1 are busy, no free user on row 0: no hit planned there; release b first)
+    _abort(be, m, 1)
+    hit, _ = pa.hook.plan_hit("a2", t2, len(t2))
+    assert hit == 5632, hit
+    user = pa.idx.reservation("a2").user
+    _request(be, m, user, "a2", t2, hit)
+    for u in {0, 1, user}:
+        _abort(be, m, u)
+    _all_refs_zero(pa)
+
+
 def test_head_rebuild_warms_every_lane_and_frees_its_temporaries(monkeypatch):
     """warm-up (no users) slices EVERY lane (the slice program's hash holds its start [u, ...]: a lane first sliced after rel7's capture built its program
     then, the tracker's 2 buffers in g1_ar / g1_c); a real call slices only its lane; nothing but the persistent ids tensor outlives a call
