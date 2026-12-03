@@ -383,8 +383,10 @@ def test_preview_pass_time(mesh_device):
         sdpa_default = (attns[0].program_config, attns[0].sdpa_compute, attns[0].ccl_offset)
         for n in ab_names.replace("+", ",").split(","):
             if n.startswith("sdpa_q") and "k" in n[6:]:
-                qc, kc = (int(v) for v in n[6:].split("k"))
-                alt = sdpa_setup(attns[0].layout.mesh_device, q_chunk=qc, k_chunk=kc, reserve="row")
+                # a trailing "c": the CCL cores in a column (worker grid x-1 by y) instead of a row
+                qc, kc = (int(v) for v in n[6:].rstrip("c").split("k"))
+                reserve = "column" if n.endswith("c") else "row"
+                alt = sdpa_setup(attns[0].layout.mesh_device, q_chunk=qc, k_chunk=kc, reserve=reserve)
 
                 def _set_sdpa(on, alt=alt):
                     for a in attns:

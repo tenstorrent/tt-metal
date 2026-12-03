@@ -419,3 +419,152 @@ def test_refiner_window_attention(mesh_device, latent, n_tail, blocks_per_shard,
 
     _check(f"refiner_window_attention[{name}]", out[:, rows], expected, pcc=ATTN_PCC, rmse=ATTN_RMSE,
            asserted=asserted, windows=len(windows), sp=sp, lowered=True)  # fmt: skip
+
+
+# ---------------------------------------------------------------- ring attention speed (stage 4)
+
+# The preview DiT's attention at the test size (1 s, 896x512): cond 7,211 tokens (7,424 padded, 928 rows per device),
+# uncond 7,622 (7,680, 960 rows); 24 heads over TP 4 (6 per device), sequence over 8.
+PERF_CASES = {"cond": (7211, 7424), "uncond": (7622, 7680)}
+# label -> (kind, q chunk, k chunk, reserve, case, heads); kinds: ring = ring_attention_with_sink (the model's op),
+# local = plain SDPA of the local Q rows against the whole (replicated) K / V, no ring: the compute floor of the grid;
+# ag = all-gather of K and V over the ring axis alone: the transport floor.
+PERF_VARIANTS = {
+    "ring_q128k256": ("ring", 128, 256, "row", "cond", 24),
+    "ring_q64k256": ("ring", 64, 256, "row", "cond", 24),
+    "ring_q32k256": ("ring", 32, 256, "row", "cond", 24),
+    "ring_q64k128": ("ring", 64, 128, "row", "cond", 24),
+    "ring_q128k128": ("ring", 128, 128, "row", "cond", 24),
+    "ring_q128k512": ("ring", 128, 512, "row", "cond", 24),
+    "ring_q256k512": ("ring", 256, 512, "row", "cond", 24),
+    "ring_q128k256_col": ("ring", 128, 256, "column", "cond", 24),
+    "ring_q64k256_col": ("ring", 64, 256, "column", "cond", 24),
+    "ring_q128k256_unc": ("ring", 128, 256, "row", "uncond", 24),
+    "ring_q128k256_h48": ("ring", 128, 256, "row", "cond", 48),
+    "ring_q64k256_h48": ("ring", 64, 256, "row", "cond", 48),
+    "local_q128k256": ("local", 128, 256, "none", "cond", 24),
+    "local_q64k256": ("local", 64, 256, "none", "cond", 24),
+    "local_q256k512": ("local", 256, 512, "none", "cond", 24),
+    "ag_kv": ("ag", 0, 0, "row", "cond", 24),
+}
+
+
+def _timed(mesh_device, fn, n: int, trace: bool) -> float:
+    """Microseconds per call of `fn` (returns a tensor or a tuple of tensors): `n` calls captured in one trace and
+    replayed (min of 3 replays), or untraced with one synchronize at the end."""
+    import time
+
+    def drop(o):
+        for t in o if isinstance(o, (tuple, list)) else (o,):
+            if isinstance(t, ttnn.Tensor) and t.is_allocated():
+                ttnn.deallocate(t)
+
+    for _ in range(2):
+        drop(fn())
+    ttnn.synchronize_device(mesh_device)
+    times = []
+    if trace:
+        tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+        outs = [fn() for _ in range(n)]
+        ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
+        ttnn.synchronize_device(mesh_device)
+        for _ in range(3):
+            t0 = time.perf_counter()
+            ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=False)
+            ttnn.synchronize_device(mesh_device)
+            times.append(time.perf_counter() - t0)
+        ttnn.release_trace(mesh_device, tid)
+        for o in outs:
+            drop(o)
+    else:
+        for _ in range(2):
+            t0 = time.perf_counter()
+            outs = [fn() for _ in range(n)]
+            ttnn.synchronize_device(mesh_device)
+            times.append(time.perf_counter() - t0)
+            for o in outs:
+                drop(o)
+    return min(times) / n * 1e6
+
+
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params"),
+    [pytest.param((4, 8), {**ring_params_8k_req_exact_devices, "l1_small_size": 32768, "trace_region_size": 64_000_000},
+                  id="4x8")],  # fmt: skip
+    indirect=True,
+)
+def test_ring_sdpa_perf(mesh_device):
+    """Time per call of the preview's ring attention at the test size for several program configs (MAGI2_SDPA_SWEEP:
+    comma-separated labels of PERF_VARIANTS, default all), against the plain-SDPA compute floor and the K / V
+    all-gather alone. MAGI2_SDPA_TRACE=0: untraced (the profiler run). Outputs of ring variants vs the first ring
+    variant of the same case and heads: PCC (online-softmax order only)."""
+    trace = os.environ.get("MAGI2_SDPA_TRACE", "1") == "1"
+    n = int(os.environ.get("MAGI2_SDPA_ITERS", "10"))
+    labels = [s for s in os.environ.get("MAGI2_SDPA_SWEEP", ",".join(PERF_VARIANTS)).split(",") if s]
+    sp, tp = tuple(mesh_device.shape)[SP_AXIS], tuple(mesh_device.shape)[TP_AXIS]
+    scale = HEAD_DIM**-0.5
+    gen = torch.Generator().manual_seed(6)
+    inputs = {}
+    for case, (tokens, padded) in PERF_CASES.items():
+        q, k, v = (torch.nn.functional.pad(t, (0, 0, 0, padded - tokens)).unsqueeze(0)
+                   for t in _attention_inputs("structured", 24, 24, tokens, gen))  # fmt: skip
+        inputs[case] = (q, k, v, tokens)
+    sinks = CHECKPOINT_SINKS
+    ccl_manager = CCLManager(mesh_device=mesh_device, num_links=NUM_LINKS, topology=ttnn.Topology.Ring)
+    axes = [None, TP_AXIS, SP_AXIS, None]
+    dev = {}  # (case, heads) -> device tensors
+
+    def device_inputs(case, heads):
+        if (case, heads) not in dev:
+            q, k, v, _ = inputs[case]
+            rep = heads // 24
+            q, k, v = (t.repeat(1, rep, 1, 1) for t in (q, k, v))
+            tq, tk, tv = (tensor.from_torch(t, device=mesh_device, mesh_axes=axes) for t in (q, k, v))
+            full = [tensor.from_torch(t, device=mesh_device, mesh_axes=[None, TP_AXIS, None, None]) for t in (k, v)]
+            sink = ops.sink_tensor(sinks.repeat(rep), scale, mesh_device, TP_AXIS)
+            dev[(case, heads)] = (tq, tk, tv, full, sink)
+        return dev[(case, heads)]
+
+    results, base_out = {}, {}
+    for label in labels:
+        kind, qc, kc, reserve, case, heads = PERF_VARIANTS[label]
+        tq, tk, tv, (fk, fv), sink = device_inputs(case, heads)
+        tokens = inputs[case][3]
+        grid = mesh_device.compute_with_storage_grid_size()
+        if kind == "ring":
+            program_config, compute, _, offset = _sdpa_setup(mesh_device, qc, kc, reserve, "hifi2")
+            fn = lambda: ops.ring_attention_with_sink(
+                tq, tk, tv, sink, ccl_manager=ccl_manager, sp_axis=SP_AXIS, logical_n=tokens, scale=scale,
+                program_config=program_config, compute_kernel_config=compute, ccl_core_grid_offset=offset,
+            )  # fmt: skip
+        elif kind == "local":
+            program_config, compute, _, _ = _sdpa_setup(mesh_device, qc, kc, "row", "hifi2", (grid.x, grid.y))
+            fn = lambda: ttnn.transformer.scaled_dot_product_attention(
+                tq, fk, fv, is_causal=False, scale=scale, program_config=program_config, compute_kernel_config=compute
+            )  # fmt: skip
+        else:
+            fn = lambda: (
+                ccl_manager.all_gather(tk, dim=2, mesh_axis=SP_AXIS, use_hyperparams=False, use_persistent_buffer=True),
+                ccl_manager.all_gather(tv, dim=2, mesh_axis=SP_AXIS, use_hyperparams=False, use_persistent_buffer=True),
+            )  # fmt: skip
+        try:
+            us = _timed(mesh_device, fn, n, trace)
+        except Exception as e:  # noqa: BLE001 - a config the op refuses: recorded, the sweep goes on
+            logger.warning(f"SDPA_PERF {label}: failed: {type(e).__name__}: {str(e).splitlines()[0][:300]}")
+            results[label] = None
+            continue
+        flops = 4 * heads // tp * (inputs[case][3] / sp) * tokens * HEAD_DIM
+        detail = ""
+        if kind == "ring":
+            out = tensor.to_torch(fn(), mesh_axes=axes).float()[:, :, :tokens]
+            key = (case, heads)
+            if key not in base_out:
+                base_out[key] = (label, out)
+            else:
+                pcc, rmse = _metrics(out, base_out[key][1])
+                detail = f", vs {base_out[key][0]}: PCC {pcc:.7f}, RMSE/std {rmse:.2e}"
+        results[label] = us
+        logger.info(f"SDPA_PERF {label}: {us:.1f} us per call, {flops / us / 1e6:.1f} TFLOP/s per device "
+                    f"({kind}, q {qc} k {kc}, {reserve}, {case}, {heads} heads{', traced' if trace else ''}){detail}")  # fmt: skip
+        _record(name=f"sdpa_perf[{label}]", metric="us_per_call", value=us, threshold=None, passed=True, asserted=False)
+    logger.info(f"SDPA_PERF summary: {json.dumps({k: (round(v, 1) if v else None) for k, v in results.items()})}")
