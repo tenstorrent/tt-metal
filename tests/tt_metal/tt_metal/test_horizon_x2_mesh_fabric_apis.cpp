@@ -404,37 +404,53 @@ void HorizonConnectionManagerCommon(
 // ── Unicast write ─────────────────────────────────────────────────────────────
 
 TEST_F(HorizonX2MeshFabricApiFixture, HorizonX2MeshUnicastWriteStateless) {
-    HorizonFabricUnicastCommon(*devices_[0], *devices_[1], 0, 1, NOC_UNICAST_WRITE, false);
+    for (auto [src, dst] : {std::pair{0, 1}, std::pair{1, 0}}) {
+        HorizonFabricUnicastCommon(*devices_[src], *devices_[dst], src, dst, NOC_UNICAST_WRITE, false);
+    }
 }
 
 TEST_F(HorizonX2MeshFabricApiFixture, HorizonX2MeshUnicastWriteStateful) {
-    HorizonFabricUnicastCommon(*devices_[0], *devices_[1], 0, 1, NOC_UNICAST_WRITE, true);
+    for (auto [src, dst] : {std::pair{0, 1}, std::pair{1, 0}}) {
+        HorizonFabricUnicastCommon(*devices_[src], *devices_[dst], src, dst, NOC_UNICAST_WRITE, true);
+    }
 }
 
 // ── Scatter write ─────────────────────────────────────────────────────────────
 
 TEST_F(HorizonX2MeshFabricApiFixture, HorizonX2MeshScatterWriteStateless) {
-    HorizonFabricUnicastCommon(*devices_[0], *devices_[1], 0, 1, NOC_UNICAST_SCATTER_WRITE, false);
+    for (auto [src, dst] : {std::pair{0, 1}, std::pair{1, 0}}) {
+        HorizonFabricUnicastCommon(*devices_[src], *devices_[dst], src, dst, NOC_UNICAST_SCATTER_WRITE, false);
+    }
 }
 
 TEST_F(HorizonX2MeshFabricApiFixture, HorizonX2MeshScatterWriteStateful) {
-    HorizonFabricUnicastCommon(*devices_[0], *devices_[1], 0, 1, NOC_UNICAST_SCATTER_WRITE, true);
+    for (auto [src, dst] : {std::pair{0, 1}, std::pair{1, 0}}) {
+        HorizonFabricUnicastCommon(*devices_[src], *devices_[dst], src, dst, NOC_UNICAST_SCATTER_WRITE, true);
+    }
 }
 
 // ── Connection Manager ────────────────────────────────────────────────────────
 
 TEST_F(HorizonX2MeshFabricApiFixture, HorizonX2MeshConnectionManagerUnicastWrite) {
-    HorizonConnectionManagerCommon(*devices_[0], *devices_[1], 0, 1, NOC_UNICAST_WRITE, false);
+    for (auto [src, dst] : {std::pair{0, 1}, std::pair{1, 0}}) {
+        HorizonConnectionManagerCommon(*devices_[src], *devices_[dst], src, dst, NOC_UNICAST_WRITE, false);
+    }
 }
 
 TEST_F(HorizonX2MeshFabricApiFixture, HorizonX2MeshConnectionManagerUnicastWriteStateful) {
-    HorizonConnectionManagerCommon(*devices_[0], *devices_[1], 0, 1, NOC_UNICAST_WRITE, true);
+    for (auto [src, dst] : {std::pair{0, 1}, std::pair{1, 0}}) {
+        HorizonConnectionManagerCommon(*devices_[src], *devices_[dst], src, dst, NOC_UNICAST_WRITE, true);
+    }
 }
 
 TEST_F(HorizonX2MeshFabricApiFixture, HorizonX2MeshConnectionManagerScatterWriteStateless) {
-    HorizonConnectionManagerCommon(*devices_[0], *devices_[1], 0, 1, NOC_UNICAST_SCATTER_WRITE, false);
+    for (auto [src, dst] : {std::pair{0, 1}, std::pair{1, 0}}) {
+        HorizonConnectionManagerCommon(*devices_[src], *devices_[dst], src, dst, NOC_UNICAST_SCATTER_WRITE, false);
+    }
 }
 
 TEST_F(HorizonX2MeshFabricApiFixture, HorizonX2MeshConnectionManagerScatterWriteStateful) {
-    HorizonConnectionManagerCommon(*devices_[0], *devices_[1], 0, 1, NOC_UNICAST_SCATTER_WRITE, true);
+    for (auto [src, dst] : {std::pair{0, 1}, std::pair{1, 0}}) {
+        HorizonConnectionManagerCommon(*devices_[src], *devices_[dst], src, dst, NOC_UNICAST_SCATTER_WRITE, true);
+    }
 }
