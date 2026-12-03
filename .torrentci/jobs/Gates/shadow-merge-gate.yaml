@@ -26,3 +26,7 @@ dashboards:
       - job: ttnn-basic-p150b-asan
         when:
           changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
+      # build-tsan.
+      - job: tsan-build
+        when:
+          changed: [any-code, image]
