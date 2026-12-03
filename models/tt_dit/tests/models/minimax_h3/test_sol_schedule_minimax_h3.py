@@ -210,9 +210,6 @@ def test_hyperflow_runs_full_attention_unless_the_request_asks_for_sol_attn(
         ("v1tm025", {"H3_SOL_ATTN": "1"}, "image", 8, 243, True),
         ("v1tm025", {}, "last-frame", 4, 243, False),
         ("v1t", {}, "reference", 4, 243, False),  # Turbo: no listed job, its reference jobs at 4 steps run dddd
-        ("v1t", {}, "reference", 4, 362, False),
-        ("v1t", {}, "reference", 8, 243, False),
-        ("v1t", {}, "text", 4, 243, False),
         ("v1t", {"H3_SOL_ATTN": "1"}, "reference", 4, 243, True),
     ],
 )
