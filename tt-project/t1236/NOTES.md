@@ -114,3 +114,9 @@
   0.982 / 0.987 / 0.785; Mystic 0.959 / 0.954 / 0.780 against 0.950 / 0.950 / 0.771. motion_smoothness (ErosMax) still runs
   (after1236e); its line lands in rows-v1t.txt.
 - Follow-up job 453 was pending in blx04's queue.
+- For the final hand-off: the two-pass arm reads "removed" by the rule only by 0.001, so name the default-on change as a
+  `followups` entry only if the follow-up cells agree: settings MINIMAX_H3_SAMPLER=lcm, MINIMAX_H3_LOWRES_STEPS=8,
+  MINIMAX_H3_LOWRES_SCALE=2/3, MINIMAX_H3_REFINE_STEPS=3, MINIMAX_H3_LOWRES_UPSCALE=learned and the load-time
+  MINIMAX_H3_LOWRES_UPSCALER file; cells: ErosMax start-picture jobs; off switch: MINIMAX_H3_LOWRES_STEPS unset; cost
+  +1.12 s a clip, soft first 3 frames; nothing lands in serving before the 11:00 PST demo (user msg 2825).
+- Obligation o475: receipt recorded 08:34 PST. Run 4517 handed off `waiting` on after1236f (rows-v1tf.txt).
