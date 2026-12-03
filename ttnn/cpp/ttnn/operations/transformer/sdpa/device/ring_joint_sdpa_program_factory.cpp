@@ -2564,9 +2564,9 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     tt::DataFormat im_df =
         tt::DataFormat::Float16_b;  // Keep most intermediates in bf16 to save L1; opt-in fp32 per-CB below.
     tt::DataFormat stats_df = im_df;
-    // Use fp32 precision for cb_sum_A/B when fp32 accumulation is enabled so
-    // the running softmax denominator doesn't lose precision with K-iter rounding.
-    tt::DataFormat sum_df = fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
+    // fp32 running sums under fp32 dest, except on the streaming path: it unpacks them with the bf16 out_im setup.
+    tt::DataFormat sum_df =
+        (fp32_dest_acc_en && !streaming_fp32_dest) ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
     // Use fp32 precision for cb_qk_im when fp32 accumulation is enabled so operations on QK retain precision. The
     // streaming kernel's pack/unpack reconfigs assume a bf16 score block, so streaming_fp32_dest keeps it bf16.
     tt::DataFormat qk_im_df =
