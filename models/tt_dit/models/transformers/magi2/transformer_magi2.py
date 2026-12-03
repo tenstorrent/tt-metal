@@ -140,7 +140,20 @@ MOE_KCAT = {"on": os.environ.get("MAGI2_MOE_KCAT", "1") != "0"}
 # projection, pre-norm sum of squares) as local partials summed over TP in fp32 (MeshLayout.tp_sum); the normalised
 # sublayer input all-gathered (bf16) for the column-parallel linears; the row-parallel outputs stay reduce-scattered
 # (no all-gather). Only fp32 summation orders change (lossless). Opt-in MAGI2_COLSPLIT=1; "on" toggled by the A/B.
-COLSPLIT = {"on": os.environ.get("MAGI2_COLSPLIT", "0") == "1"}
+# a31: "fin": the mHC statistics' TP sum inside the stats kernels' finish (mhc_stats._finish_tp: one all-gather of the
+# unfolded [R, (1 + W) tiles] fp32 partials, then the finish with the TP partials as chunks) instead of two tp_sum (2
+# all-gathers, 8 slices, 6 adds); "norm_local": a27's pre-norm on the local columns (row sum of squares by tp_sum,
+# then the normalised input all-gathered); off (default): the mix output all-gathered (bf16, exact) and the sublayer's
+# own pre-norm on it, as the replicated path (no third collective round, bit-identical norm input).
+COLSPLIT = {"on": os.environ.get("MAGI2_COLSPLIT", "0") == "1",
+            "fin": os.environ.get("MAGI2_COLSPLIT_FIN", "1") == "1",
+            "norm_local": os.environ.get("MAGI2_COLSPLIT_NORM", "0") == "1",
+            # with "fin": the post mix's stats partials gathered as they are (K in 2 chunks, no per-device partial
+            # finish): 0 never, 1 when 2 chunks still fill most cores (the CFG pass' rows), 2 always
+            "direct": int(os.environ.get("MAGI2_COLSPLIT_DIRECT", "0")),
+            # on in traced passes only (Magi2PreviewTransformer._block_traced), whatever "on" is
+            "traced": os.environ.get("MAGI2_COLSPLIT_TRACED", "0") == "1"}  # fmt: skip
+COLSPLIT_DEFAULTS = dict(COLSPLIT)
 ROPE_DIMS = 96
 MM_LAYERS = (0, 1, 38, 39)
 MOE_LAYERS = range(2, 38)
@@ -1586,7 +1599,11 @@ class PreviewLayer(Module):
         else:
             if LAYERFUSE["on"] and LAYERFUSE["stats"] and s.dtype == ttnn.bfloat16 and not s.memory_config().is_sharded():
                 try:
-                    ss, p = mhc_stats(s, phi_f)  # both in one split-K pass over the streams
+                    if local and COLSPLIT["fin"]:  # summed over TP inside (one small all-gather)
+                        ss, p = mhc_stats(s, phi_f, gather=self.layout.tp_gather_cols)
+                        local = False
+                    else:
+                        ss, p = mhc_stats(s, phi_f)  # both in one split-K pass over the streams
                 except Exception as e:  # noqa: BLE001 - any rejection falls back to the separate ops
                     LAYERFUSE["stats"] = False
                     logger.warning(f"mhc_stats failed, using row_sumsq + matmul: {type(e).__name__}: {e}")
@@ -1776,7 +1793,10 @@ class PreviewLayer(Module):
                 try:
                     # the post mix and the next _h's statistics of the new streams in one pass (mhc_post_stats)
                     phi_f = layer._phi_local(phi) if local else layer._phi_folded(phi)
-                    s_new, ss, p = mhc_post_stats(s, h_res, y, hp, phi_f, post_off=n, n=n)
+                    fin = local and COLSPLIT["fin"]  # summed over TP inside (one small all-gather)
+                    s_new, ss, p = mhc_post_stats(s, h_res, y, hp, phi_f, post_off=n, n=n,
+                                                  gather=self.layout.tp_gather_cols if fin else None,
+                                                  direct=COLSPLIT["direct"])  # fmt: skip
                     shape_key = tuple(s.padded_shape)
                     if shape_key not in _POST_CHECKED:  # once per shape: the new streams bitwise as mhc_mix's
                         ref = mhc_mix(s, h_res, n, y=y, post=hp, n_out=n, post_off=n)
@@ -1787,7 +1807,7 @@ class PreviewLayer(Module):
                         if not same:
                             LAYERFUSE["post"] = False
                             return ref
-                    if local:
+                    if local and not fin:
                         ss, p = self.layout.tp_sum(ss), self.layout.tp_sum(p)
                     layer._stats = (s_new, phi, ss, p)
                     return s_new
@@ -1823,19 +1843,23 @@ class PreviewLayer(Module):
         squares summed over TP), the normalised input all-gathered over TP (bf16, exact) for the column-parallel
         linears, the row-parallel output left reduce-scattered (layout.rs_only)."""
         lay = self.layout
-        nrm = sub.pre_norm
-        xn = nrm.colsplit(x, masks if nrm.num_modality > 1 else None, lay, dtype=ttnn.bfloat16)
-        ttnn.deallocate(x)
         from .layers_magi2 import CCL_HYPER
 
+        normed = COLSPLIT["norm_local"]
+        if normed:
+            nrm = sub.pre_norm
+            xn = nrm.colsplit(x, masks if nrm.num_modality > 1 else None, lay, dtype=ttnn.bfloat16)
+            ttnn.deallocate(x)
+        else:  # the mix output gathered, the sublayer's own pre-norm on it (the replicated path's input, bitwise)
+            xn = x
         x_full = lay.ccl_manager.all_gather(xn, dim=3, mesh_axis=lay.tp_axis, use_hyperparams=CCL_HYPER["on"])
         ttnn.deallocate(xn)
         lay.rs_only = True
         try:
             if sub is self.attention:
-                out = sub(x_full, rope, masks, logical_n, normed=True)
+                out = sub(x_full, rope, masks, logical_n, normed=normed)
             else:
-                out = sub(x_full, masks, normed=True)
+                out = sub(x_full, masks, normed=normed)
         finally:
             lay.rs_only = False
         assert out.shape[-1] * lay.tp == HIDDEN, f"sublayer output not reduce-scattered: {out.shape}"
@@ -2275,12 +2299,24 @@ class Magi2PreviewTransformer(Module):
             return None
         # fused-expert layers have no plan (no loads to read back): only the speculative ones key and return loads
         spec_moes = [m for m in moes if not m.fused_experts]
-        sig = (id(seq), n, tuple(m.spec[n]["serial"] for m in spec_moes), COLSPLIT["on"])
+        sig = (id(seq), n, tuple(m.spec[n]["serial"] for m in spec_moes), tuple(COLSPLIT.items()))
         if self._tracer is None or self._tracer_sig != sig:
             self.release_trace()
 
             def run(x):
-                s = self.block(x, seq.rope, seq.masks, logical_n)
+                # COLSPLIT["traced"]: the column-split residual in traced passes only (it saves device time, but adds
+                # small collectives whose host dispatch an untraced pass pays: a31, job 251805)
+                was = COLSPLIT["on"]
+                forced = COLSPLIT["traced"] and not was
+                if forced:
+                    COLSPLIT["on"] = True
+                try:
+                    s = self.block(x, seq.rope, seq.masks, logical_n)
+                finally:
+                    if forced:
+                        if not COLSPLIT["on"]:  # it failed and fell back (warning): not again
+                            COLSPLIT["traced"] = False
+                        COLSPLIT["on"] = was
                 loads = []
                 for m in spec_moes:
                     loads.append(m.pending[-1][1])

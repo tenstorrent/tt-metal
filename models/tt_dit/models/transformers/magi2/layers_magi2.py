@@ -236,6 +236,11 @@ class MeshLayout:
         ttnn.deallocate(g)
         return acc
 
+    def tp_gather_cols(self, x: ttnn.Tensor) -> ttnn.Tensor:
+        """All-gather over the tensor-parallel axis along the last dim (data movement; device t's x at columns
+        t * W ...): the fp32 statistics partials of mhc_stats._finish_tp."""
+        return self.ccl_manager.all_gather(x, dim=3, mesh_axis=self.tp_axis, use_hyperparams=False)
+
     def cols_local(self, s: ttnn.Tensor, n: int) -> ttnn.Tensor:
         """[1, 1, R, n * C] (n streams side by side, the same on every TP device) -> [1, 1, R, n * C / tp]: device t
         keeps columns t * C / tp ... of each stream, streams side by side (local slices, no fabric)."""
