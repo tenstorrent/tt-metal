@@ -168,9 +168,14 @@ def test_vae_chunk_profile(mesh_device):
     t_len = int(os.environ.get("MAGI2_PROF_VAE_T", 9))
     pipe = Magi2Pipeline(mesh_device, _ckpt())
     pipe.load_vae()
+    pipe.load_audio_decoder()  # whole mesh (MAGI2_AUDIO_CHUNKED default): profiled after the VAE chunk
     z = torch.randn(1, 48, t_len, VAE_H, VAE_W, generator=torch.Generator().manual_seed(0))
-    for i in range(2):
+    a = torch.randn(1, AUDIO_FRAMES, 64, generator=torch.Generator().manual_seed(1))
+    for i in range(2):  # identical halves (PROF_PARTS=2): VAE chunk, then the audio decode
         t0 = time.time()
-        pipe.vae(z, is_first_chunk=False)
+        pipe.vae(z, is_first_chunk=False, raw=True)
         ttnn.synchronize_device(mesh_device)
-        logger.info(f"VAE chunk call {i}: {time.time() - t0:.2f} s")
+        t1 = time.time()
+        pipe.decode_audio(a)
+        ttnn.synchronize_device(mesh_device)
+        logger.info(f"profile pass {i}: VAE chunk {t1 - t0:.2f} s, audio {time.time() - t1:.2f} s")

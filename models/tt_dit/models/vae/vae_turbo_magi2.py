@@ -501,10 +501,13 @@ class TurboVAEDDecoder(Module):
         x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
         return self.conv_out(x, logical_h, logical_w), logical_h, logical_w
 
-    def forward(self, z_BCTHW: torch.Tensor, *, is_first_chunk: bool = True, raw: bool = False) -> torch.Tensor:
+    def forward(
+        self, z_BCTHW: torch.Tensor, *, is_first_chunk: bool = True, raw: bool = False, keep: tuple | None = None
+    ) -> torch.Tensor:
         """One decoder call (one sliding-window chunk) on a de-normalised latent; returns float32 (B, 3, T', H, W).
         `raw`: the device output as downloaded instead, bf16 (B, T', H / 2, W / 2, 12), still patchified (for
-        frames_uint8, which turns it into frames without float32 copies of the whole clip)."""
+        frames_uint8, which turns it into frames without float32 copies of the whole clip). `keep` (lo, hi): only
+        those output frames are downloaded (with the 12-channel slice)."""
         pc = self.parallel_config
         mesh_axes = [None, None, pc.height_parallel.mesh_axis, pc.width_parallel.mesh_axis, None]
         t0 = time.time()
@@ -522,7 +525,9 @@ class TurboVAEDDecoder(Module):
             # only the valid channels (12 of the 32 conv_out writes) go to the host: same values, 2.7x fewer bytes
             b, t, h, w, _ = y_tt.shape
             c = self.out_channels * self.patch_size**2
-            y_tt = ttnn.slice(y_tt, [0, 0, 0, 0, 0], [b, t, h, w, c])
+            t_lo, t_hi = keep if keep is not None else (0, t)
+            y_tt = ttnn.slice(y_tt, [0, t_lo, 0, 0, 0], [b, t_hi, h, w, c])
+            t = t_hi - t_lo
             if os.environ.get("MAGI2_VAE_WIDE_OUT", "0") == "1":
                 # one page per image row (w * c values) instead of one per pixel: the download is page-bound
                 y_tt = ttnn.reshape(y_tt, (b, t, h, w * c))
@@ -530,7 +535,10 @@ class TurboVAEDDecoder(Module):
             ttnn.synchronize_device(self.mesh_device)
         t2 = time.time()
 
-        y = tensor.to_torch(y_tt, mesh_axes=mesh_axes[: len(y_tt.shape)])
+        if os.environ.get("MAGI2_VAE_DL_SPLIT") == "1":  # timing: device -> host shards, then the composition
+            y_tt = ttnn.from_device(y_tt)
+            self.stats["dl_device_s"] = self.stats.get("dl_device_s", 0.0) + time.time() - t2
+        y = tensor.to_torch(y_tt, mesh_axes=mesh_axes[: len(y_tt.shape)], composer_device=self.mesh_device)
         if y.dim() == 4:  # wide download: (B, T, H, W * c) -> (B, T, H, W, c)
             y = y.view(y.shape[0], y.shape[1], y.shape[2], -1, self.out_channels * self.patch_size**2)
         t3 = time.time()

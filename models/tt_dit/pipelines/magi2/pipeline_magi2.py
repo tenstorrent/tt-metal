@@ -454,9 +454,13 @@ class Magi2Pipeline:
         video = torch.empty(total, h, w, self.vae.out_channels, dtype=torch.uint8)
         post_wait, off, futures = 0.0, 0, []
         with ThreadPoolExecutor(max_workers=2) as pool:
+            trim = os.environ.get("MAGI2_VAE_TRIM_OUT", "0") == "1"  # download only the kept frames
             for zc, is_first, lo, hi in calls:
-                y = self.vae(zc, is_first_chunk=is_first, raw=True)
-                futures.append(pool.submit(frames_uint8, y[:, lo:hi], video[off : off + hi - lo], p))
+                if trim:
+                    y = self.vae(zc, is_first_chunk=is_first, raw=True, keep=(lo, hi))
+                else:
+                    y = self.vae(zc, is_first_chunk=is_first, raw=True)[:, lo:hi]
+                futures.append(pool.submit(frames_uint8, y, video[off : off + hi - lo], p))
                 off += hi - lo
             t1 = time.time()
             for f in futures:
