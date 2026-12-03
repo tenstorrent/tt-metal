@@ -80,9 +80,9 @@
   0.72 at latent 32x56; upscaler 0.297; pass 2: 2.44, 1.96, 1.84; sound 0.39; decode 1.28), two-pass warm-up 57.65 s
   (cold upscaler 35.9 s). No warnings; timed clips have 0 program cache misses; warm-up and timed latents equal.
 
-## State at 08:45 PST 12-03 (run 4517): both ordered pairs measured, table written, notify queued, follow-up launched
+## State at 08:31 PST 12-03 (run 4517): both ordered pairs measured, table written, notify queued, follow-up launched
 - Jobs 444 (ErosMax, 8 clips) and 445 (Mystic, 4 clips) completed exit 0; post steps exit 0 (08:18, 08:20 PST).
-- /home/smarton/fasth3/private/two-pass-erosmax/TABLE-2P.txt written 08:35 PST with every required line. Key rows:
+- /home/smarton/fasth3/private/two-pass-erosmax/TABLE-2P.txt written 08:25 PST with every required line. Key rows:
   C: two-pass 14.05 s against 12.93 s as served (6 forwards; +1.12 s), 16.88 s (8), 9.27 s (4); Mystic 14.05 against
   16.95 s. W: sign text 0.273 against 0.455 as served, unrounded R 0.5992 (rows/unrounded.txt, unrounded1236.py):
   "removed" by the rule's line by 0.001, R 0.614 against 8 forwards; conditions a, b, c hold on stills, crops and time
@@ -92,8 +92,8 @@
 - VBench at 08:25 PST: only the one-pass rows (v1t eu: subject 0.982, background 0.987, imaging 0.785; v1tm025 eu:
   0.950, 0.950, 0.771). after1236e / after1236m still score the two-pass rows (and motion_smoothness for v1t); their
   second lines land in rows-v1t.txt / rows-v1tm025.txt. TABLE-2P.txt's verdict line says "still being scored".
-- `ttp notify --severity normal "Two-pass: ..."` sent 08:38 PST (queued: it goes out when the run ends).
-- Follow-up (rule (vi)) launched 08:40 PST: `ttp detach chain1236f` (label v1tf, one blx04 job, 6 clips: seed2, scene2,
+- `ttp notify --severity normal "Two-pass: ..."` sent 08:27 PST (queued: it goes out when the run ends).
+- Follow-up (rule (vi)) launched 08:28 PST (blx04 job 453 submitted 08:28:45): `ttp detach chain1236f` (label v1tf, one blx04 job, 6 clips: seed2, scene2,
   first-last, each 6-forward one pass + two-pass) and `ttp detach after1236f` (post1236f.sh, then one line in
   tt-project/t1236/rows-v1tf.txt). rc files tt-project/state/runs/4517/{chain1236f,after1236f}.rc. Jobs used so far: 2
   of 6 (about 8 box-minutes of 60).
@@ -106,3 +106,11 @@
    (rule (ii) a, b, c). Add the cells and the VBench two-pass rows (rows/vbench/*.log) to TABLE-2P.txt under FOLLOW-UP.
 3. Commit rows-*.txt, post-*.log, vb-*, chain1236f.* with tp-commit once their writers ended; `tp-commit --check`;
    result.json `done` with the C, W, D, P, M, X lines and the cells.
+
+## Correction and state at 08:32 PST
+- The section above first carried times 10-15 minutes ahead of the host clock (commit 87483bea683f's message too says
+  08:45 PST; it was 08:31 PST). The times above are now the clock's.
+- VBench fast rows are in for both arms and in TABLE-2P.txt: ErosMax two-pass 0.981 / 0.987 / 0.788 against one pass
+  0.982 / 0.987 / 0.785; Mystic 0.959 / 0.954 / 0.780 against 0.950 / 0.950 / 0.771. motion_smoothness (ErosMax) still runs
+  (after1236e); its line lands in rows-v1t.txt.
+- Follow-up job 453 was pending in blx04's queue.
