@@ -150,12 +150,12 @@ uint64_t l1_cb_budget(const tt::tt_metal::IDevice* device, const tt::tt_metal::B
 // Formats of the input / gamma / beta.
 Formats formats_of(const Tensor& input, const std::optional<Tensor>& gamma, const std::optional<Tensor>& beta);
 
-// Memoized on the inputs, returned by reference (stable for the process). Throws PlanNotImplemented when no
-// feasible plan exists; TT_FATAL on a broken invariant.
-const Plan& solve_plan(const PlanInputs& inputs);
+// Memoized on the inputs (a bounded LRU), returned by value. Throws PlanNotImplemented when no feasible plan exists;
+// TT_FATAL on a broken invariant.
+Plan solve_plan(const PlanInputs& inputs);
 
-// solve_plan, or nullptr where it throws PlanNotImplemented (a refusal is not memoized, so it is solved again).
-const Plan* try_solve_plan(const PlanInputs& inputs);
+// solve_plan, or nullopt where it throws PlanNotImplemented (a refusal is not memoized, so it is solved again).
+std::optional<Plan> try_solve_plan(const PlanInputs& inputs);
 
 // Whether a sharded input's statistic unit holds more than MAX_GROUP_LANES groups (one tile row of group lanes), which
 // the sharded solve refuses. Throws the sharded refusals the solve raises before that check.

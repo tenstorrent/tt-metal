@@ -348,7 +348,7 @@ ttsl::hash::hash_t GroupNormDeviceOperation::compute_program_hash(
     // The plan is solved against the free L1 the entry measured; the key holds the plan, never the budget (l1_budget,
     // footprint and K_max are left out: they change no program). eps is left out too: override_runtime_arguments
     // re-applies it (compute EPS_BITS).
-    const planner::Plan& p = planner::solve_plan(plan_inputs(attrs, t));
+    const planner::Plan p = planner::solve_plan(plan_inputs(attrs, t));
     auto hash = tt::tt_metal::operation::hash_operation<GroupNormDeviceOperation>(
         attrs.num_groups,
         attrs.in_place,

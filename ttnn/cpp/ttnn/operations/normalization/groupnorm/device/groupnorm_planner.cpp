@@ -822,10 +822,12 @@ Formats formats_of(const Tensor& input, const std::optional<Tensor>& gamma, cons
     return f;
 }
 
-const Plan& solve_plan(const PlanInputs& inputs) {
-    // Memo of solved plans, most recently used first, so a steady loop finds its plan at the front however many L1
-    // budgets the process has seen. std::list keeps every returned reference stable for the life of the process
-    // (splice moves nodes, it does not copy them). The solve is scalar: no work split, core range or CB here.
+Plan solve_plan(const PlanInputs& inputs) {
+    // Memo of solved plans, most recently used first, so a steady loop finds its plan at the front. The key holds the
+    // free-L1 budget in bytes, which moves with every allocation pattern, so a long process meets an open-ended set of
+    // keys: past MEMO_CAP the least recently used entry goes (a re-solve recomputes the same plan). Plans are returned
+    // by value, so eviction never invalidates a caller's plan. The solve is scalar: no work split, core range or CB.
+    constexpr size_t MEMO_CAP = 64;
     static std::mutex mutex;
     static std::list<std::pair<PlanInputs, Plan>> memo;
     const auto find_and_promote = [&]() -> const Plan* {
@@ -849,15 +851,18 @@ const Plan& solve_plan(const PlanInputs& inputs) {
     if (const Plan* cached = find_and_promote(); cached != nullptr) {
         return *cached;
     }
-    memo.emplace_front(inputs, std::move(plan));
-    return memo.front().second;
+    memo.emplace_front(inputs, plan);
+    if (memo.size() > MEMO_CAP) {
+        memo.pop_back();
+    }
+    return plan;
 }
 
-const Plan* try_solve_plan(const PlanInputs& inputs) {
+std::optional<Plan> try_solve_plan(const PlanInputs& inputs) {
     try {
-        return &solve_plan(inputs);
+        return solve_plan(inputs);
     } catch (const PlanNotImplemented&) {
-        return nullptr;
+        return std::nullopt;
     }
 }
 

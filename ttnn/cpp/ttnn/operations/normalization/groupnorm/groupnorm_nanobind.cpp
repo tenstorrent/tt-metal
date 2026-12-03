@@ -70,7 +70,7 @@ nb::dict plan_group_norm(
         plan_in.shard_h = plan_in.shard_w = plan_in.shard_x0 = plan_in.shard_y0 = 0;
         plan_in.shard_bw = plan_in.shard_bh = plan_in.shard_num_cores = 0;
     }
-    const gn::planner::Plan& plan = gn::planner::solve_plan(plan_in);
+    const gn::planner::Plan plan = gn::planner::solve_plan(plan_in);
 
     nb::dict out;
     out["N"] = plan.N;

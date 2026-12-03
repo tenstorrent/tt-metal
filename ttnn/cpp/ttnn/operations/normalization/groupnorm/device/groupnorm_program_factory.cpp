@@ -142,7 +142,7 @@ ProgramDescriptor GroupNormProgramFactory::create_descriptor(
     const Tensor& input = t.input;
     auto* device = input.device();
     const planner::PlanInputs inputs = plan_inputs(attrs, t);
-    const planner::Plan& plan = planner::solve_plan(inputs);
+    const planner::Plan plan = planner::solve_plan(inputs);
     const std::vector<planner::CoreWork> work = planner::distribute_work(plan, inputs);
     const auto& fmt = plan.fmt;
     TT_FATAL(output.dtype() == input.dtype(), "group_norm: output dtype must be the input dtype");
