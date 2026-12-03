@@ -1,0 +1,3 @@
+[chain] 2026-12-03 01:43:27 s2030.1: adopting job 307 submitted by an earlier driver
+[chain] 2026-12-03 02:06:02 s2030.1: job 307 ended: status completed exit 0
+progress on o426 recorded for task #1183; the daemon files it within 5 min (only if this task owns o426)

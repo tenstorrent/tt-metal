@@ -1,0 +1,167 @@
+== refs (2026-12-02 18:06 PST)
+C50: /home/smarton/fasth3/private/erosmax-full-ref/steps-20-30/clips/v1n-ex4s-10-f49-d-s44.mp4 (sha256 1452b89a939e0b51, as in task 1143's index; rendered 2026-12-02 06:12 PST, job 159)
+E: /home/smarton/fasth3/private/erosmax-full-ref/steps-20-30/clips/h3-ex4s-10-f49-d-s44.mp4 (sha256 41be834aff069208, as in task 1143's index; rendered 2026-12-02 10:56 PST, job 231)
+== export (2026-12-02 18:06 PST)
+S20: exported /home/smarton/fasth3/private/erosmax-full-ref/steps-20-30/clips/v1n-ex4s-10-f19-d-s44.mp4 (243 frames, crc32 1a62d0e8 checked)
+S20: notify rc 0 queued for the user: it is sent when this run ends; say so in the hand-off 
+S20: ttp note task #1183 clip: ErosMax full (v1n), 20 steps (19 forwards), blx04 job 307, device time 67.246 s: /home/smarton/fasth3/private/erosmax-full-ref/steps-20-30/clips/v1n-ex4s-10-f19-d-s44.mp4 (not yet measured or read) rc 0 
+S20: ttp progress report rc 0 
+S30: exported /home/smarton/fasth3/private/erosmax-full-ref/steps-20-30/clips/v1n-ex4s-10-f29-d-s44.mp4 (243 frames, crc32 07d8e78e checked)
+S30: notify rc 0 queued for the user: it is sent when this run ends; say so in the hand-off 
+S30: ttp note task #1183 clip: ErosMax full (v1n), 30 steps (29 forwards), blx04 job 307, device time 69.574 s: /home/smarton/fasth3/private/erosmax-full-ref/steps-20-30/clips/v1n-ex4s-10-f29-d-s44.mp4 (not yet measured or read) rc 0 
+S30: ttp progress report rc 0 
+== proof (2026-12-02 18:06 PST)
+S20 ok   model file v1n: record weights sha256 df4ddb87d1a361f3, load record transformer_file /home/sulphur/models/v1/v1n.safetensors
+S20 ok   start noise of task 1143's hedgehog clips: [{'video': '3cf73970d8b8d41b', 'audio': '2661cf4b2d127018'}]; C50 [{'video': '3cf73970d8b8d41b', 'audio': '2661cf4b2d127018'}]; E [{'video': '3cf73970d8b8d41b', 'audio': '2661cf4b2d127018'}]
+S20 ok   19 forwards asked and run, every one dense: asked 19 (num_inference_steps 20), timed 19, pattern ddddddddddddddddddd
+S20 ok   the sigma list is shift 12 (video) and 3 (audio) on linspace(1, 0, steps): 20 video values, largest difference 4.761904761840796e-06; 20 audio values, largest difference 4.838709677268405e-06; shifts in the record 12.0/3.0; video list [1.0, 0.99539, 0.99029, 0.98462, 0.97826, 0.9711, 0.96296, 0.95364, 0.94286, 0.93023, 0.91525, 0.8972, 0.875, 0.84706, 0.81081, 0.7619, 0.69231, 0.58537, 0.4, 0.0]
+S20 ok   no guidance: one forward a step (19 timed for 20 steps); the tree's pipeline has no guider: "is guidance-distilled: one forward per step, no unconditional branch, no guider."
+S20 ok   the load_switches line: the four switches off, step cache off: job log /var/log/tt-device-broker/2026-12-03_012515_307.log: SHA=4e1ea29b1714b0c15ccbcf8f19fb4981a3c03b08 plan=ex4s-10-f19-d-s44,ex4s-10-f29-d-s44 opt= adapter='' load_switches=MINIMAX_H3_ADALN_PRECOMPUTE=0 MINIMAX_H3_AGMM_MODE=accurate MINIMAX_H3_FF_UP_MM_FIDELITY=HiFi2 MINIMAX_H3_QKV_MM_FIDELITY=HiFi2 MINIMAX_H3_SDPA_MM_FIDELITY=HiFi2 MINIMAX_H3_STEP_CACHE=0
+S20 ok   the four as applied at load: load record applied {"agmm_pins": "False", "use_fused_agmm": "True", "ff1_fidelity": "MathFidelity.HiFi2", "ff1_pin_fidelity": "None", "qkv_fidelity": "MathFidelity.HiFi2", "sdpa_fidelity": "MathFidelity.HiFi2"}
+S20 ok   step cache off in the record: step_cache_env '0', step_cache_log []
+S20 ok   no low-res step, full attention: lowres_forwards 0, arm_env {"H3_SOL_ATTN": "0", "MINIMAX_H3_LOWRES_STEPS": "0"}, sol_schedule None, attention_log []
+S20 ok   no driver warning: warnings []
+S20 ok   size, length and seed of task 1143's hedgehog clips: 1344x768, 243 frames, seed 44, prompt sha256 f5588a0c87f7
+S30 ok   model file v1n: record weights sha256 df4ddb87d1a361f3, load record transformer_file /home/sulphur/models/v1/v1n.safetensors
+S30 ok   start noise of task 1143's hedgehog clips: [{'video': '3cf73970d8b8d41b', 'audio': '2661cf4b2d127018'}]; C50 [{'video': '3cf73970d8b8d41b', 'audio': '2661cf4b2d127018'}]; E [{'video': '3cf73970d8b8d41b', 'audio': '2661cf4b2d127018'}]
+S30 ok   29 forwards asked and run, every one dense: asked 29 (num_inference_steps 30), timed 29, pattern ddddddddddddddddddddddddddddd
+S30 ok   the sigma list is shift 12 (video) and 3 (audio) on linspace(1, 0, steps): 30 video values, largest difference 4.969325153370008e-06; 30 audio values, largest difference 5.064935064802434e-06; shifts in the record 12.0/3.0; video list [1.0, 0.99703, 0.99387, 0.99048, 0.98684, 0.98294, 0.97872, 0.97417, 0.96923, 0.96386, 0.95798, 0.95154, 0.94444, 0.93659, 0.92784, 0.91803, 0.90698, 0.89441, 0.88, 0.86331, 0.84375, 0.82051, 0.79245, 0.75789, 0.71429, 0.65753, 0.58065, 0.47059, 0.3, 0.0]
+S30 ok   no guidance: one forward a step (29 timed for 30 steps); the tree's pipeline has no guider: "is guidance-distilled: one forward per step, no unconditional branch, no guider."
+S30 ok   the load_switches line: the four switches off, step cache off: job log /var/log/tt-device-broker/2026-12-03_012515_307.log: SHA=4e1ea29b1714b0c15ccbcf8f19fb4981a3c03b08 plan=ex4s-10-f19-d-s44,ex4s-10-f29-d-s44 opt= adapter='' load_switches=MINIMAX_H3_ADALN_PRECOMPUTE=0 MINIMAX_H3_AGMM_MODE=accurate MINIMAX_H3_FF_UP_MM_FIDELITY=HiFi2 MINIMAX_H3_QKV_MM_FIDELITY=HiFi2 MINIMAX_H3_SDPA_MM_FIDELITY=HiFi2 MINIMAX_H3_STEP_CACHE=0
+S30 ok   the four as applied at load: load record applied {"agmm_pins": "False", "use_fused_agmm": "True", "ff1_fidelity": "MathFidelity.HiFi2", "ff1_pin_fidelity": "None", "qkv_fidelity": "MathFidelity.HiFi2", "sdpa_fidelity": "MathFidelity.HiFi2"}
+S30 ok   step cache off in the record: step_cache_env '0', step_cache_log []
+S30 ok   no low-res step, full attention: lowres_forwards 0, arm_env {"H3_SOL_ATTN": "0", "MINIMAX_H3_LOWRES_STEPS": "0"}, sol_schedule None, attention_log []
+S30 ok   no driver warning: warnings []
+S30 ok   size, length and seed of task 1143's hedgehog clips: 1344x768, 243 frames, seed 44, prompt sha256 f5588a0c87f7
+== measure (2026-12-02 18:06 PST)
+method.py: rc 0, 4 lines -> measure/method.txt
+dark.py: rc 0, 24 lines -> measure/dark.txt
+first.py: rc 0, 4 lines -> measure/first.txt
+shares: ['S20', 'S30', 'C50', 'E']; largest difference from method.py's whole-frame numbers 0.0005
+== diff (2026-12-02 18:08 PST)
+S20: /home/smarton/fasth3/private/erosmax-full-ref/steps-20-30/diff/diff-v1n-ex4s-10-f19-d-s44.mp4
+S30: /home/smarton/fasth3/private/erosmax-full-ref/steps-20-30/diff/diff-v1n-ex4s-10-f29-d-s44.mp4
+== crops (2026-12-02 18:08 PST)
+crops W1 frame 8: ['S20 ErosMax full 20 steps, frame 8', 'S30 ErosMax full 30 steps, frame 8', 'C50 ErosMax full 50 steps, frame 8', 'E base H3 full, frame 8', 'the start picture']
+crops W1 frame 24: ['S20 ErosMax full 20 steps, frame 24', 'S30 ErosMax full 30 steps, frame 24', 'C50 ErosMax full 50 steps, frame 24', 'E base H3 full, frame 24', 'the start picture']
+crops W2 frame 8: ['S20 ErosMax full 20 steps, frame 8', 'S30 ErosMax full 30 steps, frame 8', 'C50 ErosMax full 50 steps, frame 8', 'E base H3 full, frame 8', 'the start picture']
+crops W2 frame 24: ['S20 ErosMax full 20 steps, frame 24', 'S30 ErosMax full 30 steps, frame 24', 'C50 ErosMax full 50 steps, frame 24', 'E base H3 full, frame 24', 'the start picture']
+== tcrops (2026-12-02 18:08 PST)
+tcrops T1 from frame 24: ['S20', 'S30', 'C50', 'E']
+tcrops T1 from frame 120: ['S20', 'S30', 'C50', 'E']
+tcrops T2 from frame 24: ['S20', 'S30', 'C50', 'E']
+tcrops T2 from frame 120: ['S20', 'S30', 'C50', 'E']
+== table (2026-12-02 18:08 PST)
+Task 1183: ErosMax full (v1n) at 20 and 30 steps on the hedgehog start frame, beside its 50-step clip and base H3 full
+start frame ex4 (hedgehog), seed 44, 1344x768, 243 frames (10 s), the start noise of task 1143's hedgehog clips, Euler, shifts 12/3,
+no guidance, full attention, the four matmul switches off, step cache off, no low-res step; all measured on the served-recipe export
+(x264 veryfast crf 17, no sharpen) by the same code in the same run
+rule: /home/smarton/fasth3/private/erosmax-full-ref/steps-20-30/RULE.txt (written before any clip of this task existed)
+
+sharpness as a share of the start picture's own (variance of the Laplacian; 1.00 = as sharp as the picture)
+                                 S20     S30     C50       E
+whole frame            f0       0.90    0.89    0.86    1.16  rule frame
+whole frame            f1       0.85    0.84    0.82    1.11
+whole frame            f2       0.84    0.84    0.82    1.10
+whole frame            f3       0.83    0.82    0.80    1.12
+whole frame            f4       0.85    0.85    0.82    1.19
+whole frame            f6       0.85    0.85    0.82    1.24
+whole frame            f8       0.86    0.86    0.83    1.26  rule frame
+whole frame            f12      0.86    0.85    0.82    1.27
+whole frame            f16      0.86    0.85    0.82    1.24  rule frame
+whole frame            f24      0.88    0.82    0.79    1.22  rule frame
+whole frame            f120     0.95    0.94    0.85    1.64
+W1 store sign text     f0       1.30    1.28    1.22    1.45  rule frame
+W1 store sign text     f1       1.28    1.26    1.20    1.44
+W1 store sign text     f2       1.27    1.25    1.20    1.44
+W1 store sign text     f3       1.28    1.25    1.20    1.44
+W1 store sign text     f4       1.29    1.26    1.21    1.45
+W1 store sign text     f6       1.27    1.25    1.20    1.44
+W1 store sign text     f8       1.28    1.25    1.20    1.45  rule frame
+W1 store sign text     f12      1.27    1.23    1.19    1.45
+W1 store sign text     f16      1.26    1.22    1.19    1.44  rule frame
+W1 store sign text     f24      1.25    1.21    1.17    1.47  rule frame
+W1 store sign text     f120     1.20    1.13    1.06    1.50
+W2 hedgehog face/spine f0       0.94    0.90    0.86    1.13
+W2 hedgehog face/spine f1       0.71    0.68    0.64    0.83
+W2 hedgehog face/spine f2       0.67    0.64    0.63    0.79
+W2 hedgehog face/spine f3       0.55    0.55    0.53    0.84
+W2 hedgehog face/spine f4       0.62    0.63    0.62    1.18
+W2 hedgehog face/spine f6       0.64    0.64    0.60    1.53
+W2 hedgehog face/spine f8       0.69    0.70    0.66    1.65
+W2 hedgehog face/spine f12      0.77    0.75    0.70    1.68
+W2 hedgehog face/spine f16      0.71    0.71    0.67    1.56
+W2 hedgehog face/spine f24      0.91    0.63    0.58    1.35
+W2 hedgehog face/spine f120     1.01    1.04    0.86    2.84
+W3 rabbit and price si f0       0.90    0.90    0.87    1.13
+W3 rabbit and price si f1       0.89    0.88    0.86    1.12
+W3 rabbit and price si f2       0.88    0.88    0.86    1.12
+W3 rabbit and price si f3       0.89    0.88    0.86    1.12
+W3 rabbit and price si f4       0.89    0.88    0.86    1.13
+W3 rabbit and price si f6       0.89    0.87    0.85    1.12
+W3 rabbit and price si f8       0.89    0.87    0.85    1.12
+W3 rabbit and price si f12      0.89    0.86    0.84    1.11
+W3 rabbit and price si f16      0.89    0.86    0.84    1.11
+W3 rabbit and price si f24      0.86    0.78    0.76    1.04
+W3 rabbit and price si f120     0.98    0.93    0.84    1.23
+
+the rule's number lines (line c, the crops, is read by eye and stands in CONCLUSION.txt)
+  S20 line a (whole frame: S_S20(f) >= S_E(f) - 0.15 at frames 0, 8, 16, 24): f0 -0.26, f8 -0.40, f16 -0.39, f24 -0.35: does not hold (fails at frames 8 and 24: the SOFT line's number part)
+  S20 line b (inside W1: S_S20(f) >= S_E(f) - 0.15 at frames 0, 8, 16, 24): f0 -0.15, f8 -0.17, f16 -0.18, f24 -0.21: does not hold
+  S20 against C50 (reported, not a rule line), whole frame: f0 +0.04, f8 +0.03, f16 +0.04, f24 +0.09
+  S30 line a (whole frame: S_S30(f) >= S_E(f) - 0.15 at frames 0, 8, 16, 24): f0 -0.27, f8 -0.40, f16 -0.40, f24 -0.41: does not hold (fails at frames 8 and 24: the SOFT line's number part)
+  S30 line b (inside W1: S_S30(f) >= S_E(f) - 0.15 at frames 0, 8, 16, 24): f0 -0.18, f8 -0.21, f16 -0.22, f24 -0.26: does not hold
+  S30 against C50 (reported, not a rule line), whole frame: f0 +0.03, f8 +0.03, f16 +0.03, f24 +0.03
+
+named apart (never changing the verdict)
+static regions, change per frame in grey levels (method.py: frames 24..end, the frame's mean step removed):
+  S20: sign text (1150,300,192) 0.157, leaves (0,270,192) 0.148, all still pixels 0.303, still share 0.78; against E's: sign text x1.34, leaves x1.53 (over 1.5 times E's)
+  S30: sign text (1150,300,192) 0.148, leaves (0,270,192) 0.139, all still pixels 0.288, still share 0.78; against E's: sign text x1.26, leaves x1.43
+  C50: sign text (1150,300,192) 0.127, leaves (0,270,192) 0.122, all still pixels 0.295, still share 0.79; against E's: sign text x1.09, leaves x1.26
+  E: sign text (1150,300,192) 0.117, leaves (0,270,192) 0.097, all still pixels 0.200, still share 0.78
+luma fit Y = a*Ypic + b on still pixels (method.py), and the mean level against the picture's:
+  S20: f0 a 1.014 b -4.7 (mean -3.0); f8 a 1.018 b -6.1 (mean -4.1); f24 a 1.024 b -8.1 (mean -5.2); f120 a 1.033 b -9.8 (mean -7.1): more than 0.05 or 5 levels from E's at frames [24]
+  S30: f0 a 1.010 b -3.3 (mean -2.1); f8 a 1.009 b -3.2 (mean -2.3); f24 a 1.012 b -4.5 (mean -3.9); f120 a 1.021 b -6.4 (mean -5.8): within 0.05 and 5 levels of E's at frames 8, 24, 120
+  C50: f0 a 1.001 b -1.7 (mean -1.6); f8 a 1.001 b -1.7 (mean -1.8); f24 a 1.003 b -2.2 (mean -2.8); f120 a 1.013 b -4.1 (mean -4.5): within 0.05 and 5 levels of E's at frames 8, 24, 120
+  E: f0 a 1.006 b -1.4 (mean -0.6); f8 a 1.006 b -1.3 (mean +0.1); f24 a 1.014 b -2.2 (mean -0.3); f120 a 1.036 b -5.0 (mean -2.2)
+sharpness at frame 120, whole frame: S20 0.95, S30 0.94, C50 0.85, E 1.64
+
+the clips
+S20: ErosMax full (v1n), 20 steps (19 forwards); code our tree, ltx-rt 4e1ea29b1714; attention full, pattern dddddd... (19 forwards), schedule None; load switches: MINIMAX_H3_ADALN_PRECOMPUTE=0 MINIMAX_H3_AGMM_MODE=accurate MINIMAX_H3_FF_UP_MM_FIDELITY=HiFi2 MINIMAX_H3_QKV_MM_FIDELITY=HiFi2 MINIMAX_H3_SDPA_MM_FIDELITY=HiFi2 MINIMAX_H3_STEP_CACHE=0; step cache env '0'; low-res forwards 0; rendered 2026-12-02 18:06 PST on blx04, job 307; device time 67.246 s (from the job record; denoising 48.496 s)
+S30: ErosMax full (v1n), 30 steps (29 forwards); code our tree, ltx-rt 4e1ea29b1714; attention full, pattern dddddd... (29 forwards), schedule None; load switches: MINIMAX_H3_ADALN_PRECOMPUTE=0 MINIMAX_H3_AGMM_MODE=accurate MINIMAX_H3_FF_UP_MM_FIDELITY=HiFi2 MINIMAX_H3_QKV_MM_FIDELITY=HiFi2 MINIMAX_H3_SDPA_MM_FIDELITY=HiFi2 MINIMAX_H3_STEP_CACHE=0; step cache env '0'; low-res forwards 0; rendered 2026-12-02 18:06 PST on blx04, job 307; device time 69.574 s (from the job record; denoising 67.368 s)
+C50: ErosMax full (v1n), 50 steps (49 forwards), task 1143's clip; code our tree, ltx-rt b6a097564b9a; attention full, pattern dddddd... (49 forwards), schedule None; load switches: MINIMAX_H3_ADALN_PRECOMPUTE=0 MINIMAX_H3_AGMM_MODE=accurate MINIMAX_H3_FF_UP_MM_FIDELITY=HiFi2 MINIMAX_H3_QKV_MM_FIDELITY=HiFi2 MINIMAX_H3_SDPA_MM_FIDELITY=HiFi2 MINIMAX_H3_STEP_CACHE=0; step cache env '0'; low-res forwards 0; rendered 2026-12-02 06:12 PST on blx04, job 159; device time 123.071 s (from the job record; denoising 113.649 s)
+E: base H3 full, 50 steps (49 forwards), task 1143's clip: the yardstick; code our tree, ltx-rt b6a097564b9a; attention full, pattern dddddd... (49 forwards), schedule None; load switches: MINIMAX_H3_ADALN_PRECOMPUTE=0 MINIMAX_H3_AGMM_MODE=accurate MINIMAX_H3_FF_UP_MM_FIDELITY=HiFi2 MINIMAX_H3_QKV_MM_FIDELITY=HiFi2 MINIMAX_H3_SDPA_MM_FIDELITY=HiFi2 MINIMAX_H3_STEP_CACHE=0; step cache env '0'; low-res forwards 0; rendered 2026-12-02 10:56 PST on blx04, job 231; device time 121.231 s (from the job record; denoising 113.908 s)
+
+S20 validity: all pass (job 307)
+  ok   model file v1n: record weights sha256 df4ddb87d1a361f3, load record transformer_file /home/sulphur/models/v1/v1n.safetensors
+  ok   start noise of task 1143's hedgehog clips: [{'video': '3cf73970d8b8d41b', 'audio': '2661cf4b2d127018'}]; C50 [{'video': '3cf73970d8b8d41b', 'audio': '2661cf4b2d127018'}]; E [{'video': '3cf73970d8b8d41b', 'audio': '2661cf4b2d127018'}]
+  ok   19 forwards asked and run, every one dense: asked 19 (num_inference_steps 20), timed 19, pattern ddddddddddddddddddd
+  ok   the sigma list is shift 12 (video) and 3 (audio) on linspace(1, 0, steps): 20 video values, largest difference 4.761904761840796e-06; 20 audio values, largest difference 4.838709677268405e-06; shifts in the record 12.0/3.0; video list [1.0, 0.99539, 0.99029, 0.98462, 0.97826, 0.9711, 0.96296, 0.95364, 0.94286, 0.93023, 0.91525, 0.8972, 0.875, 0.84706, 0.81081, 0.7619, 0.69231, 0.58537, 0.4, 0.0]
+  ok   no guidance: one forward a step (19 timed for 20 steps); the tree's pipeline has no guider: "is guidance-distilled: one forward per step, no unconditional branch, no guider."
+  ok   the load_switches line: the four switches off, step cache off: job log /var/log/tt-device-broker/2026-12-03_012515_307.log: SHA=4e1ea29b1714b0c15ccbcf8f19fb4981a3c03b08 plan=ex4s-10-f19-d-s44,ex4s-10-f29-d-s44 opt= adapter='' load_switches=MINIMAX_H3_ADALN_PRECOMPUTE=0 MINIMAX_H3_AGMM_MODE=accurate MINIMAX_H3_FF_UP_MM_FIDELITY=HiFi2 MINIMAX_H3_QKV_MM_FIDELITY=HiFi2 MINIMAX_H3_SDPA_MM_FIDELITY=HiFi2 MINIMAX_H3_STEP_CACHE=0
+  ok   the four as applied at load: load record applied {"agmm_pins": "False", "use_fused_agmm": "True", "ff1_fidelity": "MathFidelity.HiFi2", "ff1_pin_fidelity": "None", "qkv_fidelity": "MathFidelity.HiFi2", "sdpa_fidelity": "MathFidelity.HiFi2"}
+  ok   step cache off in the record: step_cache_env '0', step_cache_log []
+  ok   no low-res step, full attention: lowres_forwards 0, arm_env {"H3_SOL_ATTN": "0", "MINIMAX_H3_LOWRES_STEPS": "0"}, sol_schedule None, attention_log []
+  ok   no driver warning: warnings []
+  ok   size, length and seed of task 1143's hedgehog clips: 1344x768, 243 frames, seed 44, prompt sha256 f5588a0c87f7
+
+S30 validity: all pass (job 307)
+  ok   model file v1n: record weights sha256 df4ddb87d1a361f3, load record transformer_file /home/sulphur/models/v1/v1n.safetensors
+  ok   start noise of task 1143's hedgehog clips: [{'video': '3cf73970d8b8d41b', 'audio': '2661cf4b2d127018'}]; C50 [{'video': '3cf73970d8b8d41b', 'audio': '2661cf4b2d127018'}]; E [{'video': '3cf73970d8b8d41b', 'audio': '2661cf4b2d127018'}]
+  ok   29 forwards asked and run, every one dense: asked 29 (num_inference_steps 30), timed 29, pattern ddddddddddddddddddddddddddddd
+  ok   the sigma list is shift 12 (video) and 3 (audio) on linspace(1, 0, steps): 30 video values, largest difference 4.969325153370008e-06; 30 audio values, largest difference 5.064935064802434e-06; shifts in the record 12.0/3.0; video list [1.0, 0.99703, 0.99387, 0.99048, 0.98684, 0.98294, 0.97872, 0.97417, 0.96923, 0.96386, 0.95798, 0.95154, 0.94444, 0.93659, 0.92784, 0.91803, 0.90698, 0.89441, 0.88, 0.86331, 0.84375, 0.82051, 0.79245, 0.75789, 0.71429, 0.65753, 0.58065, 0.47059, 0.3, 0.0]
+  ok   no guidance: one forward a step (29 timed for 30 steps); the tree's pipeline has no guider: "is guidance-distilled: one forward per step, no unconditional branch, no guider."
+  ok   the load_switches line: the four switches off, step cache off: job log /var/log/tt-device-broker/2026-12-03_012515_307.log: SHA=4e1ea29b1714b0c15ccbcf8f19fb4981a3c03b08 plan=ex4s-10-f19-d-s44,ex4s-10-f29-d-s44 opt= adapter='' load_switches=MINIMAX_H3_ADALN_PRECOMPUTE=0 MINIMAX_H3_AGMM_MODE=accurate MINIMAX_H3_FF_UP_MM_FIDELITY=HiFi2 MINIMAX_H3_QKV_MM_FIDELITY=HiFi2 MINIMAX_H3_SDPA_MM_FIDELITY=HiFi2 MINIMAX_H3_STEP_CACHE=0
+  ok   the four as applied at load: load record applied {"agmm_pins": "False", "use_fused_agmm": "True", "ff1_fidelity": "MathFidelity.HiFi2", "ff1_pin_fidelity": "None", "qkv_fidelity": "MathFidelity.HiFi2", "sdpa_fidelity": "MathFidelity.HiFi2"}
+  ok   step cache off in the record: step_cache_env '0', step_cache_log []
+  ok   no low-res step, full attention: lowres_forwards 0, arm_env {"H3_SOL_ATTN": "0", "MINIMAX_H3_LOWRES_STEPS": "0"}, sol_schedule None, attention_log []
+  ok   no driver warning: warnings []
+  ok   size, length and seed of task 1143's hedgehog clips: 1344x768, 243 frames, seed 44, prompt sha256 f5588a0c87f7
+
+tools: /home/smarton/chat-run/method.py, dark.py, first.py (their full output: measure/method.json, measure/dark.txt, measure/first.txt);
+own window shares: measure/shares.json (largest difference from method.py's whole-frame numbers 0.0005)
+first pass (PSNR, PCC): none, by the rule
+
+missing: nothing
+== page (2026-12-02 18:08 PST)
+page: /home/smarton/fasth3/private/erosmax-full-ref/steps-20-30/index.html (['S20', 'S30', 'C50', 'E'])
