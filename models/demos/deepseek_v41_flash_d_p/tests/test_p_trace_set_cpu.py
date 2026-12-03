@@ -142,3 +142,13 @@ def test_host_book_keeps_its_slot_state():
     book = AD._HostBook(st, [], 5120, 10240)
     book.stop()
     assert book.slot_state is st
+
+
+def test_vis_rows_only_image_chunks():
+    """P_VIS: an installed VisionP alone no longer makes a chunk eager (the 12-03 vm1 mock: capture_traces got
+    {'vision chunk': 14}, no trace); only a chunk whose begin set up image rows (cur: host or device path) is eager"""
+    V = types.SimpleNamespace(cur=None)
+    assert PT.vis_rows(None) is False and PT.vis_rows(V) is False
+    assert PT.vis_rows(types.SimpleNamespace(cur=("dev", 160, [])))
+    assert PT.vis_rows(types.SimpleNamespace(cur=(160, object(), object())))
+    assert PT.vis_rows(object()) is False  # (no ``cur``: not a VisionP)

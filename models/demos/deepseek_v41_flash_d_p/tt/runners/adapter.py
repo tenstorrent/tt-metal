@@ -327,7 +327,7 @@ class DS41PrefillRuntime:
     def _ptrace_key(self, st, start, run_end, last, sink, d2h, V, ids, dev_ids):
         """The chunk's trace key, or None (eager; the reason counted in ``ptrace_why``)."""
         from .. import store_api
-        from ..p_trace_set import chunk_key
+        from ..p_trace_set import chunk_key, vis_rows
         from ..settings import settings
 
         model = self.model
@@ -343,7 +343,7 @@ class DS41PrefillRuntime:
             last,
             bsel,
             acks=sink is not None or d2h is not None,
-            vis=V is not None,
+            vis=vis_rows(V),  # (P_VIS: only a chunk with image rows; text chunks under an installed VisionP replay)
             gap_feed=self.gap_feed is not None,
             keep_last_out=bool(getattr(self, "keep_last_out", False)),
             first_layer=int(self.layer_ids[0]) if self.layer_ids else -1,
