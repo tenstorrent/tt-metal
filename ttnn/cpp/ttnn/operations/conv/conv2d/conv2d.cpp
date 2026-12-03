@@ -612,7 +612,8 @@ public:
             conv_config.shard_layout.value(),
             compute_config,
             conv_config,
-            sliced_input_tensor_memory_config);
+            sliced_input_tensor_memory_config,
+            epilogue_stats.has_value());
 
         log_trace(
             tt::LogOp,
@@ -724,6 +725,15 @@ public:
                 .dev_pad_right = padding_n4[3]};
         }
 
+        const uint32_t output_slice_width = std::get<1>(output_slice_end) - std::get<1>(output_slice_start);
+        TT_FATAL(
+            !epilogue_stats.has_value() || conv_config.output_layout != Layout::TILE ||
+                output_slice_width % tt::constants::TILE_WIDTH == 0 ||
+                (input_slice_height == std::get<0>(input_shape) && input_slice_width == std::get<1>(input_shape)),
+            "conv2d epilogue_stats: a DRAM slice of {} output columns is rounded up to whole tiles, and the rounded "
+            "columns would be summed; use slices of a multiple of {} columns",
+            output_slice_width,
+            tt::constants::TILE_WIDTH);
         auto conv2d_result = conv2d_L1(
             sliced_input_tensor,
             weight_tensor,

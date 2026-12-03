@@ -235,7 +235,8 @@ core_count_and_size calculate_L1_usage_for_conv_op(
     TensorMemoryLayout shard_layout,
     DeviceComputeKernelConfig compute_config,
     const Conv2dConfig& conv_config_in,
-    const std::optional<ttnn::MemoryConfig>& _halo_input_memory_config = std::nullopt);
+    const std::optional<ttnn::MemoryConfig>& _halo_input_memory_config = std::nullopt,
+    bool epilogue_stats = false);
 
 Conv2dConfig determine_conv_config_for_auto_shard(
     const Conv2dConfig& conv_config_,

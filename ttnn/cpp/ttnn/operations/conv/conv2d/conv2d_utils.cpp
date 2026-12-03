@@ -1066,7 +1066,8 @@ core_count_and_size calculate_L1_usage_for_conv_op(
     TensorMemoryLayout shard_layout,
     DeviceComputeKernelConfig compute_config,
     const Conv2dConfig& conv_config_in,
-    const std::optional<ttnn::MemoryConfig>& _halo_input_memory_config) {
+    const std::optional<ttnn::MemoryConfig>& _halo_input_memory_config,
+    bool epilogue_stats) {
     Conv2dConfig conv_config = conv_config_in;
     conv_config.shard_layout = shard_layout;
 
@@ -1157,7 +1158,10 @@ core_count_and_size calculate_L1_usage_for_conv_op(
         output_width,
         enable_bias,
         conv_is_1d_depthwise,
-        in_channels_padded);
+        in_channels_padded,
+        false,
+        std::nullopt,
+        epilogue_stats);
 
     auto halo_input_memory_config = _halo_input_memory_config.has_value()
                                         ? _halo_input_memory_config.value()
