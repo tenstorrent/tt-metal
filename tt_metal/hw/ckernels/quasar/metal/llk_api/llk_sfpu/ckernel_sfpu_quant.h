@@ -356,7 +356,10 @@ inline void quant_family(
     LLK_ASSERT(
         quant_assert_replay_len[static_cast<std::uint32_t>(OP)] == len,
         "quant_family: OUTPUT_FORMAT / INT8_INPUT disagree with quant_family_init");
-    constexpr auto A_FORMAT = (OP == QuantVariant::Quant) ? p_sfpu::sfpmem::FP32 : p_sfpu::sfpmem::INT32;
+    // An int8 input reaches Dest as a UInt8 datum (Quasar unpacks UInt8 L1 only to UInt8), so it loads as UINT8.
+    constexpr auto A_FORMAT = (OP == QuantVariant::Quant) ? p_sfpu::sfpmem::FP32
+                              : INT8_INPUT                ? p_sfpu::sfpmem::UINT8
+                                                          : p_sfpu::sfpmem::INT32;
     constexpr auto OUT_FORMAT = (OP == QuantVariant::Dequant) ? p_sfpu::sfpmem::FP32 : p_sfpu::sfpmem::INT32;
 
     constexpr std::uint32_t tile_stride = 1U << trisc::get_dest_tile_size_log2(TILE_SHAPE);

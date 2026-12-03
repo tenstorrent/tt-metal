@@ -1638,22 +1638,35 @@ def _run_quant_api_words(
     """Run *binary_op* on (in0, in1) tile pairs of raw 32-bit words; return the result words.
 
     Each pair is one Dest block laid out by *tile_indices*; the result tile of every block is
-    packed as *pack_format* (default: *output_format*, the Dest result encoding).
+    packed as *pack_format* (default: *output_format*, the Dest result encoding). An int8-input
+    op gets operand A as real UInt8 bytes (the low byte of each word) in buffer_A and the fp32
+    scales in buffer_B, each unpacked to Dest in its own format.
     """
     pack_format = output_format if pack_format is None else pack_format
     pairs = in0_words.size // MAX_TILE_ELEMENTS
     assert pairs * MAX_TILE_ELEMENTS == in0_words.size == in1_words.size
-    blocks = []
-    for p in range(pairs):
-        sl = slice(p * MAX_TILE_ELEMENTS, (p + 1) * MAX_TILE_ELEMENTS)
-        block, tiles_per_block = _stage_binary_operands(
-            torch.from_numpy(in0_words[sl].astype(np.int32)),
-            torch.from_numpy(in1_words[sl].astype(np.int32)),
-            tile_indices,
-            torch.int32,
-        )
-        blocks.append(block)
-    buffer_A = torch.cat(blocks)
+    int8_in = binary_op in _QAPI_INT8_IN
+    if int8_in:
+        tiles_per_block = max(tile_indices) + 1
+        buffer_A = torch.from_numpy((np.asarray(in0_words) & 0xFF).astype(np.uint8))
+        buffer_B = torch.from_numpy(_qapi_bits_f32(in1_words))
+        stimuli_formats = (DataFormat.UInt8, DataFormat.Float32)
+        tile_count_A = tile_count_B = pairs
+    else:
+        blocks = []
+        for p in range(pairs):
+            sl = slice(p * MAX_TILE_ELEMENTS, (p + 1) * MAX_TILE_ELEMENTS)
+            block, tiles_per_block = _stage_binary_operands(
+                torch.from_numpy(in0_words[sl].astype(np.int32)),
+                torch.from_numpy(in1_words[sl].astype(np.int32)),
+                tile_indices,
+                torch.int32,
+            )
+            blocks.append(block)
+        buffer_A = torch.cat(blocks)
+        buffer_B = buffer_A[:MAX_TILE_ELEMENTS]  # dummy (unused by kernel)
+        stimuli_formats = (DataFormat.Int32, DataFormat.Int32)
+        tile_count_A, tile_count_B = pairs * tiles_per_block, 1
     tile_cnt = pairs * tiles_per_block
     src0_idx, src1_idx, dst_idx = tile_indices
     num_faces = MAX_NUM_FACES
@@ -1685,12 +1698,12 @@ def _run_quant_api_words(
         ],
         "variant_stimuli": StimuliConfig(
             buffer_A,
-            DataFormat.Int32,
-            buffer_A[:MAX_TILE_ELEMENTS],  # dummy buffer_B (unused by kernel)
-            DataFormat.Int32,
+            stimuli_formats[0],
+            buffer_B,
+            stimuli_formats[1],
             pack_format,
-            tile_count_A=tile_cnt,
-            tile_count_B=1,
+            tile_count_A=tile_count_A,
+            tile_count_B=tile_count_B,
             tile_count_res=pairs,
             num_faces=num_faces,
             twos_complement=True,  # raw 32-bit identity staging
@@ -1709,6 +1722,9 @@ def _run_quant_api_words(
     fc.pack_dst = pack_format
     fc.pack_S_src = output_format
     fc.pack_S_dst = pack_format
+    if int8_in:
+        fc.unpack_A_src = fc.unpack_A_dst = DataFormat.UInt8
+        fc.unpack_B_src = fc.unpack_B_dst = DataFormat.Float32
 
     res = configuration.run().result
     if pack_format == DataFormat.Float32:
