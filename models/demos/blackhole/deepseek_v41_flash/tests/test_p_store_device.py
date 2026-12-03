@@ -45,12 +45,18 @@ RING = int(os.environ.get("PSTORE_RING", "288"))
 HEAD_POS = int(
     os.environ.get("PSTORE_HEAD_POS", "4096")
 )  # (small: the later chunks skip the head slab, as past 32k in production)
+KBLOCK = os.environ.get("PSTORE_KEYBLOCK", "0") == "1"  # ST2-P3: run B's indexer reads the store's block-cyclic keys
+VIEW = (
+    os.environ.get("PSTORE_VIEW", "0") == "1"
+)  # pone ST-2: run B reads the history from the store's KV view (HISTORY_SRC=view)
 TRACE = (
     os.environ.get("PSTORE_TRACE", "0") == "1"
 )  # pone D7 gate: needs TT_METAL_TRACE_ALLOC_TRACKING=1 in the process env
-CSRC = os.environ.get("PONE_STORE_CARRY_SRC", "ring")  # the carry hand-off's source (tt/store_api.carry_source)
+# the final carry's source (tt/store_api.carry_source; the store's default auto: the snapshot where it serves n, else the exact select)
+CSRC = os.environ.get("PONE_STORE_CARRY_SRC") or "auto"
 ID = f"{'trace-' if TRACE else ''}L{'-'.join(map(str, LAYERS))}-{R_}x{C_}-{CHUNK}-n{NTOK}-{MODE}-{os.environ.get('PONE_STORE_KEYS', 'fp4')}"
-ID += "-csnap" if CSRC == "snapshot" else ""
+ID += {"snapshot": "-csnap", "auto": "-cauto", "select": "-csel"}.get(CSRC, "")
+ID += ("-view" if VIEW else "") + ("-kblock" if KBLOCK else "")
 PAD_ID = 0xFFFFFFFF
 
 
@@ -203,7 +209,7 @@ def _chunks():
     return [(lo, min(lo + CHUNK, NTOK)) for lo in range(0, NTOK, CHUNK)]
 
 
-def _run(model, tokens, state, store=None, guard=None, replay=None):
+def _run(model, tokens, state, store=None, guard=None, replay=None, outs=None):
     """P's chunks [0, NTOK) through LAYERS (the adapter's per-chunk sequence: begin_chunk, embed, layers with the chunk's end,
     TRACE_SAFE's end_chunk). ``guard`` (pone D7): tracked ids checked after each chunk; ``replay``: rel7's stand-in trace
     replayed between chunks (as rel7's decode runs between P's chunks)."""
@@ -223,6 +229,9 @@ def _run(model, tokens, state, store=None, guard=None, replay=None):
             h2 = model.layer(i, h, lo, state, end=hi)
             model.free(h)
             h = h2
+        if outs is not None:  # (the last layer's output, two chips' rows: run A vs run B, HISTORY_SRC=view)
+            ht = getattr(h, "streams", h)  # (P's block boundary DevH: its mHC streams; else the tensor itself)
+            outs.append([ttnn.to_torch(ttnn.get_device_tensors(ht)[k]).float() for k in (0, R_ * C_ - 1)])
         model.free(h)
         if settings.get("TRACE_SAFE") == "on":
             model.end_chunk(state)
@@ -272,6 +281,30 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     d = _D(mesh_device)
     store = PS.PagedPStore(d, chunk_sizes=(CHUNK,))  # (persistent id tables: before any capture)
     store.warm()  # (every write program built with SKIP ids, nothing written: before any capture)
+    kvcache = None
+    if VIEW:  # (the replicated KV view, D1 (a): persistent + warmed before any capture)
+        from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PVK
+
+        kvcache = PVK.KVCache(store)
+        kvcache.warm()
+    kblock = None
+    if (
+        KBLOCK and d.index_owner
+    ):  # (ST2-P3: P's grid = the model's chunk, its max_seq; persistent + warmed before any capture)
+        from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PVB
+
+        kblock = PVB.BlockKeyCache(store, CHUNK, MAXSEQ)
+        kblock.warm()
+    kcache = None
+    if os.environ.get("PONE_KEYVIEW", "cache") == "cache" and d.index_owner:
+        # (the key view cache, F-S10: its buffers and every program (appends per chunk size, the load per user) before any capture)
+        from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV0
+        from models.demos.deepseek_v41_flash_d_p.tt import ccl as pccl0
+        from models.demos.deepseek_v41_flash_d_p.tt.common import SP_AXIS as SP0
+        from models.demos.deepseek_v41_flash_d_p.tt.common import TP_AXIS as TP0
+
+        kcache = PV0.KeyCache(store, lambda t, dim, axis: pccl0.all_gather(t, dim, TP0 if axis == 1 else SP0))
+        kcache.warm()
     g = torch.Generator().manual_seed(4321)
     tokens = torch.randint(100, 120000, (NTOK,), generator=g, dtype=torch.int64)
     mrow, u = USER // U, USER % U
@@ -280,7 +313,8 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         monkeypatch.setenv("DS41_STORE", "slab")
         settings.refresh()  # (P's load froze the settings: HOST_GLUE snapshot)
         sa = model.new_state(MAXSEQ)
-        _run(model, tokens, sa)
+        outs_a = []
+        _run(model, tokens, sa, outs=outs_a)
         ref = _slab_bytes(sa)
         sa.free()
     # ---- run B: the store
@@ -298,6 +332,17 @@ def test_p_store(mesh_device, device_params, monkeypatch):
 
         store.write_keys = write_keys
     prev = store_api.install(store)
+    store.attach_key_cache(kcache)  # (run B's key writes append to the view)
+    store.attach_kv_cache(kvcache)  # (run B's latent writes append to the KV view; HISTORY_SRC=view reads it)
+    store.attach_key_block(
+        kblock
+    )  # (run B's key writes place rel7's keys in P's block layout; INDEX_K_SOURCE=store reads it)
+    if KBLOCK:
+        monkeypatch.setenv("DS41_INDEX_K_SOURCE", "store")
+        settings.refresh()
+    if VIEW:
+        monkeypatch.setenv("DS41_HISTORY_SRC", "view")
+        settings.refresh()
     if TRACE:  # (TRACE_SAFE at the state's build: its window caches allocate their persistent carry buffers then)
         monkeypatch.setenv("DS41_TRACE_SAFE", "on")
         settings.refresh()
@@ -306,10 +351,12 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     if TRACE:  # ---- pone D7 gate: a stand-in for rel7's traces, captured after everything persistent exists
         from models.demos.blackhole.deepseek_v41_flash.tt.p_store import TraceGuard
 
-        if (
-            CSRC == "snapshot"
-        ):  # (the carry hand-off's page copy built before the capture; it writes the store's own buffer)
+        # (the final carry's programs built before the capture: the snapshot's page copy (into the store's own buffer) and the
+        # select (ring gather + embedding, its output freed))
+        if CSRC in ("snapshot", "auto"):
             store_api.snapshot_carry(sb.window[LAYERS[0]], 0, store.carry_buf, warm=True)
+        if CSRC in ("select", "auto"):
+            ttnn.deallocate(store_api.select_carry(sb.window[LAYERS[0]], 0, store, warm=True))
         x_in = ttnn.from_torch(
             torch.ones(1, 1, 32, 32), device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT
         )
@@ -338,7 +385,19 @@ def test_p_store(mesh_device, device_params, monkeypatch):
 
     store.bind(USER, None, 0, NTOK)
     t1 = time.time()
-    _run(model, tokens, sb, store=store, guard=guard, replay=replay)
+    outs_b = []
+    _run(model, tokens, sb, store=store, guard=guard, replay=replay, outs=outs_b)
+    if (
+        MODE != "mock"
+    ):  # (P's last-layer output, run B vs run A: bit-equal with the slab history; HISTORY_SRC=view: PCC, D2's fp8)
+        pa = []
+        for a, bb in zip(outs_a, outs_b):
+            for x, y in zip(a, bb):
+                pa.append(float(torch.corrcoef(torch.stack([x.reshape(-1), y.reshape(-1)]))[0, 1]))
+        res["p_out_b_vs_a"] = dict(
+            pcc_min=round(min(pa), 6),
+            bit_equal=all(torch.equal(x, y) for a, bb in zip(outs_a, outs_b) for x, y in zip(a, bb)),
+        )
     carries = {}
     cdiag = (
         []
@@ -371,18 +430,18 @@ def test_p_store(mesh_device, device_params, monkeypatch):
                 tail_keep=tail is not None and tail[1] is wc._keep_buf,
                 pending=getattr(wc, "_pending", None) is not None,
             )
-        c = store_api.snapshot_carry(wc, NTOK, store.carry_buf) if CSRC == "snapshot" else wc.carry(NTOK)
+        c, corder, cowned = store_api.final_carry(wc, NTOK, store, CSRC)
         if guard is not None:
             d1 = guard.snapshot()
             path["alive_after_carry"] = sorted(set(d1[tid]) - set(d0[tid]))
             path["c_addr"] = c.buffer_address() if c.is_allocated() else None
         if MODE != "mock":
             x = _dev(c, 0, 0).reshape(128, 512).to(torch.bfloat16)
-            if CSRC == "snapshot":  # (natural order: row i = position NTOK - 128 + i, at snapshot row p % 128)
+            if corder == "snapshot":  # (natural order: row i = position NTOK - 128 + i, at snapshot row p % 128)
                 x = x[torch.arange(NTOK - 128, NTOK) % 128]
             carries[L] = x
-        store.put_carry(L, c, NTOK, order="snapshot" if CSRC == "snapshot" else "natural")
-        if CSRC != "snapshot" and c is not wc.tables.zero_carry and c.is_allocated():
+        store.put_carry(L, c, NTOK, order=corder)
+        if cowned and c is not wc.tables.zero_carry and c.is_allocated():
             ttnn.deallocate(c)
         if guard is not None:
             import gc
@@ -428,19 +487,25 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         res["probe_new_program"] = probe
         logger.info(f"PSTORE {ID}: probe {probe}")
     model.sync()
+    ok_carry_src = True
     if (
-        CSRC == "snapshot" and MODE != "mock"
-    ):  # (the snapshot's rows == the ring path's, natural order; after the last replay)
+        MODE != "mock"
+    ):  # (the final carries == the ring's rows [n - 128, n) read on the host from their owner chips, any n)
         eq = {}
         for L in LAYERS:
-            c = sb.window[L].carry(NTOK)
-            eq[L] = bool(torch.equal(_dev(c, 0, 0).reshape(128, 512).to(torch.bfloat16), carries[L]))
-            if c is not sb.window[L].tables.zero_carry and c.is_allocated():
-                ttnn.deallocate(c)
-        res["carry_snapshot_eq_ring"] = eq
+            want = sb.window[L]._ring_natural(NTOK - 128, NTOK).to(torch.bfloat16)
+            eq[L] = bool(torch.equal(carries[L][max(0, 128 - NTOK) :], want[max(0, 128 - NTOK) :]))
+        res["carry_eq_ring_host"] = eq
         ok_carry_src = all(eq.values())
-    else:
-        ok_carry_src = True
+        if NTOK % 64 == 0 and CSRC in ("snapshot", "auto"):  # (aligned: also == the ring path's; after the last replay)
+            eq2 = {}
+            for L in LAYERS:
+                c = sb.window[L].carry(NTOK)
+                eq2[L] = bool(torch.equal(_dev(c, 0, 0).reshape(128, 512).to(torch.bfloat16), carries[L]))
+                if c is not sb.window[L].tables.zero_carry and c.is_allocated():
+                    ttnn.deallocate(c)
+            res["carry_snapshot_eq_ring"] = eq2
+            ok_carry_src &= all(eq2.values())
     res["run_b_s"] = round(time.time() - t1, 2)
     res["store"] = store.finish()
     store_api.install(prev)
@@ -460,7 +525,10 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     res["p_slab_equal"] = {
         L: bool(torch.equal(ref[L][0], got[L][0]) and torch.equal(ref[L][1], got[L][1])) for L in ref
     }
-    ok &= all(res["p_slab_equal"].values())
+    if not (
+        VIEW or KBLOCK
+    ):  # (the view / store keys change P's numerics on purpose (D2 / D3): its later slabs differ; PCC below)
+        ok &= all(res["p_slab_equal"].values())
     # ---- latents: pool == host fp8 of P's slab rows, bit-equal, every column of the user's mesh row
     lat = {}
     for L in sorted(ref):
@@ -476,7 +544,7 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     res["latents"] = lat
     # ---- keys
     fmt = os.environ.get("PONE_STORE_KEYS", "fp4")
-    keys = {}
+    keys, devs = {}, {}
     for L, ix in d.index_owner.items():
         r = ix.ratio
         E = NTOK // r
@@ -496,6 +564,7 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         head_eq = bool(torch.equal(kh[u, 0, :m], dev[:m]))
         others_zero = all(bool((kc[c][[x for x in range(U) if x != u]] == 0).all()) for c in range(C_))
         other_rows_zero = all(bool((_dev(ix.k_cache, rr, 0).float() == 0).all()) for rr in range(R_) if rr != mrow)
+        devs[L] = dev
         keys[L] = dict(
             entries=E,
             pcc_vs_format=round(_pcc(dev, emu), 6),
@@ -512,6 +581,25 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         if fmt == "bf16":
             ok &= keys[L]["pcc_vs_zc"] >= 0.999
     res["keys"] = keys
+    if (
+        kblock is not None
+    ):  # (ST2-P3: the block cache == rel7's slab keys (the fp4 emulation exactly) at P's served-key places)
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_views import block_rows
+
+        kbchk = {}
+        for L, ix in d.index_owner.items():
+            r = int(ix.ratio)
+            E = NTOK // r
+            q, row = block_rows(torch.arange(E), CHUNK, R_, r)
+            good = True
+            for qq in range(R_):
+                got_b = _dev(kblock.view(L), qq, C_ - 1).float().reshape(-1, 128)
+                m = q == qq
+                good &= bool(torch.equal(got_b[row[m]], devs[L][m]))
+            kbchk[L] = good
+        res["key_block_equal_slab"] = kbchk
+        res["key_block_crows"] = {L: int(v) for L, v in kblock.crows.items()}
+        ok &= all(kbchk.values())
     # ---- rings
     rings = {}
     for L, x in carries.items():
@@ -559,6 +647,16 @@ def test_p_store(mesh_device, device_params, monkeypatch):
                 kt = kyv.build(L, nn)
                 v[f"key_view_{nn}_equal"] = bool(torch.equal(_dev(kt, mrow, 0).float().reshape(-1, 128)[:nn], nat[:nn]))
                 ttnn.deallocate(kt)
+            if (
+                kcache is not None
+            ):  # (the appended view, then the view rebuilt from the slab: both == the slab's keys, natural order)
+                for tag in ("key_cache_equal", "key_cache_load_equal"):
+                    if tag == "key_cache_load_equal":
+                        kcache.load(L)
+                    v[tag] = all(
+                        bool(torch.equal(_dev(kcache.view(L), mrow, c).float().reshape(-1, 128)[:E], nat[:E]))
+                        for c in (0, C_ - 1)
+                    )
         views[L] = v
         ok &= all(x for k, x in v.items() if k != "kv_rows")
     store.finish()
@@ -569,11 +667,15 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     # ---- latency (user rule 2026-12-03): PSTORE_REPS (>= 3) reps of each mode, PIPELINED (no per-chunk sync, one sync at the end of the
     # request), wall ms a chunk = request wall / chunks; a fresh state each rep, the store re-bound (no key capture: the timed path)
     store.write_keys = orig
+    store.attach_key_cache(None)  # (latency rows comparable with the runs before the key view cache)
     reps = max(3, int(os.environ.get("PSTORE_REPS", "3")))
     lat_ms = {"slab": [], "paged": []}
     for _ in range(reps):
         for mode in ("slab", "paged"):
             monkeypatch.setenv("DS41_STORE", mode)
+            # (PSTORE_VIEW: the paged reps read the history from the KV view (its appends stay attached), the slab reps as before)
+            monkeypatch.setenv("DS41_HISTORY_SRC", "view" if VIEW and mode == "paged" else "slab")
+            monkeypatch.setenv("DS41_INDEX_K_SOURCE", "store" if KBLOCK and mode == "paged" else "served")
             settings.refresh()
             st_ = model.new_state(MAXSEQ)
             if mode == "paged":
@@ -593,11 +695,23 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     )
     res["store_overhead_pct"] = round(100.0 * (med["paged"] - med["slab"]) / med["slab"], 2)
     ok &= ok_carry_src
+    if (
+        VIEW or KBLOCK
+    ) and "p_out_b_vs_a" in res:  # (D2's fp8 history vs P's bfp4 records: no gross issue; the benchmark is the bar)
+        ok &= res["p_out_b_vs_a"]["pcc_min"] >= float(os.environ.get("PSTORE_VIEW_PCC", "0.95"))
     if TRACE:
         ok &= res["trace"]["leaks"] == 0 and not res["trace"]["replay_errors"]
     res["ok"] = bool(ok)
     json.dump(res, open(os.path.join(OUT, f"pstore_{ID}.json"), "w"), indent=1, default=str)
     logger.info(f"PSTORE_RESULT {ID}: ok={ok} {json.dumps(res, default=str)}")
+    if kcache is not None:
+        kcache.free()
+    if kvcache is not None:
+        store.attach_kv_cache(None)
+        kvcache.free()
+    if kblock is not None:
+        store.attach_key_block(None)
+        kblock.free()
     store.free()
     assert ok, res
 

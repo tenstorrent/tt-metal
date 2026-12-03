@@ -52,6 +52,10 @@ KEY_DIM = 128
 BFP8_TILE = 1088  # bytes of one 32 x 32 bfloat8_b tile page
 TILES_W = KEY_DIM // 32
 SKIP = -1  # 0xFFFFFFFF as int32 (uint32 on the device): the kernels leave that row / page alone
+# perf-trace's chunk scalar table (state/pone_trace_to_store.md, store's reply (a)): the store's words 32-63
+SRC_ORDER = (2, 8, 14, 20)
+W_VIEW_N, W_KEYS_N, W_KEY_BASE, W_CACHE_BASE, W_USER, W_ROW = 32, 36, 40, 48, 50, 51
+SKIP_U32 = 0xFFFFFFFF
 WINDOW = 128
 
 
@@ -348,6 +352,13 @@ class PagedPStore(Store):
         self._ids[("ringz", 0, 0)] = self._alloc(R)
         # (the carry hand-off's source buffer: P copies a layer's snapshot rows here, store_api.snapshot_carry; persistent,
         # made before any capture)
+        # (the final carry's select ids, store_api.select_carry: persistent, made before any capture; h2d when they change)
+        self._sel = self._alloc(WINDOW)
+        self._sel_cur = None
+        self.key_cache = None  # (PONE_KEYVIEW=cache: attach_key_cache)
+        self.kv_cache = None  # (D1 (a): attach_kv_cache)
+        self.key_block = None  # (ST2-P3: attach_key_block)
+        self.scalars = None  # (perf-trace's chunk scalar table: attach_scalars)
         self.carry_buf = ttnn.allocate_tensor_on_device(
             ttnn.Shape([1, 1, WINDOW, 512]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.md, ttnn.DRAM_MEMORY_CONFIG
         )
@@ -555,6 +566,8 @@ class PagedPStore(Store):
             paged_scatter_rows(
                 self.pool.pool, rows_dev, ids, n_cores=self._scatter_cores(), base_offset=SRC_OFF[int(layer)]
             )
+        if self.kv_cache is not None:  # (D1 (a): the replicated view, appended in the same pass, p_views.KVCache)
+            self.kv_cache.append(int(layer), rows_dev, int(lo) // r)
         self.stats["latent_writes"] += 1
 
     def _write_keys_body(self, layer, keys_dev, lo, hi):
@@ -568,11 +581,98 @@ class PagedPStore(Store):
         r = SRC_RATIO[int(layer)]
         n = int(keys_dev.shape[-2])
         assert int(keys_dev.shape[-1]) == KEY_DIM and int(lo) >= b.write_from, (keys_dev.shape, lo, b)
-        self._key_ops(ix, keys_dev, n, self._key_ids(r, n * r, lo, hi))
+        # (the key views appended in the same pass: PONE_KEYVIEW=cache's natural KeyCache, ST2-P3's BlockKeyCache)
+        kc, kb = self.key_cache, self.key_block
+        e0, nv = int(lo) // r, int(hi) // r - int(lo) // r
+
+        def app(t):
+            if kc is not None:
+                kc.append(int(layer), t, e0)
+            if kb is not None:
+                kb.append(int(layer), t, e0, nv)
+
+        self._key_ops(ix, keys_dev, n, self._key_ids(r, n * r, lo, hi), append=app if (kc or kb) is not None else None)
         self.stats["key_writes"] += 1
 
-    def _key_ops(self, ix, keys_dev, n, tabs):
-        """The device ops of a key write with the given id tables (``write_keys``; ``warm`` with all-SKIP tables)."""
+    def select_ids(self, sel):
+        """The persistent select id table (uint32 [1, 128], every chip the same: the ring gather is replicated) holding ``sel``
+        (int64 [128], store_api.ring_select_ids): h2d only when it changes. -> the device table."""
+        key = tuple(int(v) for v in sel)
+        if key != self._sel_cur:
+            host = self._host(sel.reshape(1, -1).expand(self.rows, -1).contiguous(), dims=(0, None))
+            self.ttnn.copy_host_to_device_tensor(host, self._sel)
+            self._sel_cur = key
+            self.stats["h2d"] += 1
+        return self._sel
+
+    def attach_scalars(self, table):
+        """perf-trace's chunk scalar table (uint32 [1, 64] on the device, allocated by P's load before rel7's capture): the store's
+        kernels will read their per-chunk values from words 32-63 (``scalar_words``) once perf-trace's ``pone_word`` header lands.
+        """
+        self.scalars = table
+
+    def scalar_words(self, lo, hi, chunk_size):
+        """The store's 32 words (table words 32-63) for the bound request's chunk [lo, hi) of ``chunk_size``: host only (perf-trace
+        merges them into its one h2d a chunk). word - 32:
+          0-3    KVView entries n of source SRC_ORDER[i]: hi // r (the entries complete by the chunk's end)
+          4-7    key entries of that source (0: no index owner)
+          8-15   (cs, nat) key write base of that source's owner: KC-1's base_offset (tile pages) when the static ids apply,
+                 SKIP_U32 when the chunk needs exact ids (a chunk at the slab / head end) or the slab is not written
+          16-17  KeyCache append base, ratio 2 / ratio 1: (lo / r) / 32 x 4 tile pages
+          18-19  the local user, the mesh row;  20-31  0 (reserved)"""
+        b = self._bound()
+        lo, hi, S = int(lo), int(hi), int(chunk_size)
+        w = [0] * 32
+        for i, L in enumerate(SRC_ORDER):
+            r = SRC_RATIO[L]
+            w[i] = hi // r
+            ix = self.owners.get(L)
+            if ix is None:
+                w[8 + 2 * i] = w[9 + 2 * i] = SKIP_U32
+                continue
+            w[4 + i] = hi // r
+            e0 = lo // r
+            kp = key_plan(ix, b.user % self.U, e0, S // r, hi // r - e0, self.cols, static=True)
+            for j, name in enumerate(("cs", "nat")):
+                v = kp[name]
+                w[8 + 2 * i + j] = int(v[1]) if v is not None and self._is_static(v[0]) else SKIP_U32
+        for j, r in enumerate((2, 1)):
+            w[16 + j] = (lo // r) // 32 * TILES_W
+        w[18], w[19] = b.user % self.U, int(b.row)
+        return w
+
+    def attach_kv_cache(self, kc):
+        """p_views.KVCache (D1 (a)): every latent write also appends the chunk's rows to the source's replicated fp8 view.
+        None: off."""
+        self.kv_cache = kc
+
+    def kv_view(self, layer, lo=0, hi=None):
+        """The KV source ``layer``'s replicated natural-order fp8 view (entries [0, n) current: P's attention reads rows < n by
+        its top-k ids). TODO(D1 rebuild): a resume needs KVCache.rebuild first."""
+        assert self.kv_cache is not None, "kv_view: no KVCache attached (attach_kv_cache)"
+        return self.kv_cache.view(int(layer))
+
+    def key_view(self, layer, lo=0, hi=None):
+        """The index owner ``layer``'s natural-order bfp8 key view (KeyCache)."""
+        assert self.key_cache is not None, "key_view: no KeyCache attached (attach_key_cache)"
+        return self.key_cache.view(int(layer))
+
+    def attach_key_block(self, kb):
+        """p_views.BlockKeyCache (ST2-P3, INDEX_K_SOURCE=store): every key write also places the chunk's tiles in P's block-cyclic
+        layout. None: off."""
+        self.key_block = kb
+
+    def key_block_view(self, layer):
+        assert self.key_block is not None, "key_block_view: no BlockKeyCache attached (attach_key_block)"
+        return self.key_block.view(int(layer))
+
+    def attach_key_cache(self, kc):
+        """p_views.KeyCache (PONE_KEYVIEW=cache): every key write also appends the chunk's tiles to the owner's view. None: off."""
+        self.key_cache = kc
+
+    def _key_ops(self, ix, keys_dev, n, tabs, append=None):
+        """The device ops of a key write with the given id tables (``write_keys``; ``warm`` with all-SKIP tables). ``append``:
+        called with the chunk's natural-order bfp8 tiles before they are freed (the key view cache)."""
         from models.demos.blackhole.deepseek_v41_flash.tt.kx_raw_copy import row_copy_raw
 
         ttnn = self.ttnn
@@ -588,11 +688,14 @@ class PagedPStore(Store):
             row_copy_raw(
                 ix.k_cache, src, ids, int(ids.shape[-1]), base_offset=base, dst_page_b=BFP8_TILE, row_b=BFP8_TILE
             )
+        nat = None
         if tabs["nat"] is not None:
             ids, base = tabs["nat"]
-            src = self._key_tiles(keys_dev, tmp)
+            src = nat = self._key_tiles(keys_dev, tmp)
             dst = ix.k_head if tabs["target_nat"] == "k_head" else ix.k_cache
             row_copy_raw(dst, src, ids, int(ids.shape[-1]), base_offset=base, dst_page_b=BFP8_TILE, row_b=BFP8_TILE)
+        if append is not None:  # (the natural-order tiles: the head write's, else made here)
+            append(nat if nat is not None else self._key_tiles(keys_dev, tmp))
         self._free(tmp, keep=(keys_dev,))
 
     def warm(self):
@@ -722,7 +825,7 @@ class PagedPStore(Store):
         for t in (
             list(self._ids.values())
             + list(self._emb.values())
-            + [self._zeros, self.carry_buf]
+            + [self._zeros, self.carry_buf, self._sel]
             + ([self._lut] if self._lut is not None else [])
         ):
             if t.is_allocated():

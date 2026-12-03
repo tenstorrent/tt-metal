@@ -80,6 +80,8 @@ _ROUTED_PACKING = {
     "down_first_columns": "col0s",
     "down_weight_region_tiles": "wd_rot_tiles",
 }
+# the plan dict keys FlatLayoutOptions.ring_source added (pone share; flat_routed_expert_nanobind.cpp as_dict)
+_RING_PLAN_KEYS = ("ring_source", "gate_up_core_pairs", "ring_w2_rows_per_expert", "ring_bank_rows_per_expert")
 
 
 def _mb():
@@ -284,7 +286,11 @@ class TtMoEBlockV2Layer:
         prefix = self._prefix()
         if prefix is None:
             return None
-        key = hashlib.sha1(repr((sorted(lay.items()), "nk", str(self.dtypes.routed_weights))).encode()).hexdigest()[:12]
+        # (pone int2: the plan keys the share track's ring_source added are left out of the key when ring_source is off,
+        # so the default (own layout) path keeps pone-int1's cache files instead of rebuilding every layer from the
+        # checkpoint; ring mode reads rel7's tensors and caches nothing)
+        items = lay.items() if lay.get("ring_source") else [(k, v) for k, v in lay.items() if k not in _RING_PLAN_KEYS]
+        key = hashlib.sha1(repr((sorted(items), "nk", str(self.dtypes.routed_weights))).encode()).hexdigest()[:12]
         return {n: Path(f"{prefix}.moe_blk.{key}.{n}.tensorbin") for n in ("w_gu", "w_d")}
 
     def _main_cache_paths(self, blk, lay):

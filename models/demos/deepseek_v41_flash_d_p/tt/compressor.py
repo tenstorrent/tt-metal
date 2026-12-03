@@ -66,8 +66,9 @@ import torch
 import ttnn
 
 from . import tail_api  # (pone Ph3)
-from . import ccl, cores, history_gather, host_alloc, index_keys, store_api
+from . import ccl, cores, history_gather, host_alloc, index_keys
 from . import mm_configs as mm
+from . import store_api
 from .ccl import dealloc
 from .common import DRAM, SP_AXIS, TP_AXIS, attn_compute_config, bf16_activations, cast, tp_sum
 from .cores import from_torch, max_grid, sub_cores, sub_cores_tiled, to_rm
@@ -235,11 +236,11 @@ def index_k_source() -> str:
     decoded per chunk into a shared buffer, tt/index_keys.py; no private copy) needs INDEX_K_SERVED=fp8_row192 and
     INDEX_K_FORMAT=bfp8 (the ring scores bfloat8_b keys); otherwise "private" (INDEX_K_COPY's copy, logged once)."""
     want = settings.get("INDEX_K_SOURCE")
-    if want != "served":
+    if want not in ("served", "store"):
         return want
     fmt, served = settings.get("INDEX_K_FORMAT"), settings.get("INDEX_K_SERVED")
     if fmt == "bfp8" and served == "fp8_row192":
-        return "served"
+        return want
     if ("source", fmt, served) not in _COPY_NOTED:
         _COPY_NOTED.add(("source", fmt, served))
         from loguru import logger
@@ -516,7 +517,7 @@ class TtServedRows:
         self.k8 = None  # INDEX_K_COPY=bfp8 (P.41): the private bfloat8_b copy in place of the bf16 slab
         # INDEX_K_SOURCE=served (P.76): no private copy at all; the indexer decodes the served rows into the shared
         # buffer of (crows, key_layer) (tt/index_keys.py); ``serial`` tells caches apart in that buffer's record
-        self.k_served = fp8 and index_k_source() == "served"
+        self.k_served = fp8 and index_k_source() in ("served", "store")  # (store: P's own writes as served, ST2-P3)
         self.key_layer = layer
         self.serial = index_keys.new_serial()
         self.store_role = None  # pone ST-1 (STORE=paged): ("latents" | "keys", KV source), set by TtCompressCaches

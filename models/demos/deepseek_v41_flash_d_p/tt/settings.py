@@ -82,7 +82,11 @@ TABLE = {
     ),
     "DENSE_WEIGHTS": Setting(
         "bfp8",
-        ("bf16", "bfp8", "bfp4"),  # (p7demo: bfp4 = bfloat4_b for P-in-rel7's DRAM headroom; owner decision pending, PCC / evals measured by p7demo)
+        (
+            "bf16",
+            "bfp8",
+            "bfp4",
+        ),  # (p7demo: bfp4 = bfloat4_b for P-in-rel7's DRAM headroom; owner decision pending, PCC / evals measured by p7demo)
         "the device format of every dense weight the checkpoint stores in fp8 (e4m3 x ue8m0 per 32 x 32; tt/common.py:"
         "dense_dtype): attention wq_a | wkv (tt/q_a.py), wq_b / wo_a / wo_b (tt/attention.py), the indexer's wq_b "
         "(tt/indexer.py), the engram wkv (tt/engram_kv.py); the shared expert (tt/shared_expert.py) is bfp8 in the flat "
@@ -1120,7 +1124,7 @@ TABLE = {
     ),
     "INDEX_K_SOURCE": Setting(
         "served",
-        ("served", "private"),
+        ("served", "private", "store"),
         "P.76 (OWNER 2026-11-18, item 3 of the slot-state page): what the prefill indexer scores. served = ONLY the "
         "served state: Blaze decode's 192-byte index rows (INDEX_K_SERVED=fp8_row192) of [0, the chunk's end) decoded "
         "each chunk (ttnn.bringup.unpack_fp8_rows: e4m3 x scale, nearest even onto bfloat8_b) into a persistent "
@@ -1129,7 +1133,10 @@ TABLE = {
         "history gather), the chunk's own W blocks at the indexer. Correct whatever wrote the slot's history (a store "
         "load, a d2p pull, a reused slot). The keys scored are bfp8(fp8(key)). Needs INDEX_K_SERVED=fp8_row192 and "
         "INDEX_K_FORMAT=bfp8 (else falls back to private). private = the path before P.76: the private copy "
-        "INDEX_K_COPY picks (P.41 k8), written by this process only",
+        "INDEX_K_COPY picks (P.41 k8), written by this process only. store = pone ST2-P3 (D1 (a) / D3, track store): the "
+        "ring score reads the installed store's block-cyclic key cache (rel7's tt/p_views.BlockKeyCache: rel7's key values "
+        "bfp8(fp4(k)), P's served-key layout by position, appended by every chunk's key write, persistent); P's own key "
+        "writes as served (no private copy). Needs STORE=paged with a BlockKeyCache attached",
     ),
     "INDEX_Q_FORMAT": Setting(
         "bfp4",
@@ -1480,6 +1487,16 @@ TABLE = {
         "also the installed store (rel7's tt/p_store.PagedPStore: the user's pages of rel7's paged pool through the page "
         "table, rel7's decode key slabs k_cache / k_head; on the device, no host read-back, no sync). ST-1 writes only: "
         "P still reads its own slab",
+    ),
+    "HISTORY_SRC": Setting(
+        "slab",
+        ("slab", "view"),
+        "pone ST-2 (relpf/pone/DECISIONS.md D1 (a) / D2; track store): where a compressed layer's sparse attention reads its KV "
+        "source's history. slab = P's own served slab through the history gather (the path before). view = the installed "
+        "store's replicated natural-order fp8 view of the source (rel7's tt/p_views.KVCache, appended by every chunk's latent "
+        "write before the attention, rel7's own conversion: the pool's bytes), read by the sdpa fork's FP8_E4M3 kv_window mode "
+        "beside the bf16 window, the top-k ids as table rows (no history gather, no id remap). Needs STORE=paged with a KVCache "
+        "attached and STATIC_TABLES=off",
     ),
     "TRACE_SAFE": Setting(
         "off",
