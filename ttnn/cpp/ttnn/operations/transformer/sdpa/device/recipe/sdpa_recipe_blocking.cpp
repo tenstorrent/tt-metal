@@ -286,8 +286,8 @@ double block_compute(
     const double scores = r * k;
     // Math engine: the matmuls; the fused chunk's one-phase m_ref inner step, or the reduce path's row max and S - m;
     // the FP32 recipes' denominator matmul and O = O * c + PV; the additive mask. The SFPU exps share the engine.
-    double fpu = kFpuCyclesPerPhase * (work.qk_phases * scores * d + work.pv_phases * r * k * v +
-                                       work.denominator_phases * scores);
+    double fpu = kFpuCyclesPerPhase *
+                 (work.qk_phases * scores * d + work.pv_phases * r * k * v + work.denominator_phases * scores);
     fpu += fused ? kFpuCyclesPerPhase * scores : scores * (kFpuReduceCycles + kFpuEltwiseCycles);
     fpu += fp32 ? 2 * kFpuEltwiseCycles * r * v : 0.0;
     fpu += masked ? kFpuEltwiseCycles * scores : 0.0;
@@ -296,8 +296,8 @@ double block_compute(
     const double math = fpu + sfpu + kDestHandoffCycles * subblocks;
     // Pack thread: it issues the exps, then packs per score tile P and the row sums (reduce path: S as well; FP32: S
     // and P, ACCURATE also S - m by L1 accumulation) and per row the FP32 O update.
-    const double score_bytes = fp32 ? (policy.selection.recipe == Recipe::D ? 3 : 2) * state
-                                    : 2 * kBf16Tile + (fused ? 0 : kBf16Tile);
+    const double score_bytes =
+        fp32 ? (policy.selection.recipe == Recipe::D ? 3 : 2) * state : 2 * kBf16Tile + (fused ? 0 : kBf16Tile);
     double pack =
         sfpu + (scores * score_bytes + r * v * kFp32Tile) / kPackBytesPerCycle + kDestHandoffCycles * subblocks;
     if (policy.selection.recipe == Recipe::E && fused) {
@@ -661,11 +661,10 @@ std::vector<RecipeBlocking> blocking_candidates(const RecipeBlockingProblem& p, 
                         const double shared_read = read_cycles(arch, kv.tiles, kv_page, share < 1.0 ? 16 : barrier);
                         const double edge_read = read_cycles(arch, kv.tiles, kv_page, barrier);
                         // Windowed segments (unknown on the host) cost every K chunk.
-                        const auto chunks =
-                            p.causal || p.sliding_window > 0
-                                ? key_range_chunks(p, qt, kt)
-                                : std::vector<std::pair<uint32_t, uint32_t>>(
-                                      jobs_per_head, {div_up(p.k_rows, k_chunk), 0u});
+                        const auto chunks = p.causal || p.sliding_window > 0
+                                                ? key_range_chunks(p, qt, kt)
+                                                : std::vector<std::pair<uint32_t, uint32_t>>(
+                                                      jobs_per_head, {div_up(p.k_rows, k_chunk), 0u});
                         auto work = [&](bool fused) {
                             const double full_block = block(fused);
                             // An edge chunk takes the additive mask on the reduce path.
@@ -777,7 +776,8 @@ std::vector<RecipeBlocking> blocking_candidates(const RecipeBlockingProblem& p, 
     auto rank = [q_total](const RecipeBlocking& c) {
         const int64_t q = c.q_chunk_size;
         const int64_t padding = static_cast<int64_t>(div_up(q_total, c.q_chunk_size)) * q - q_total;
-        return std::make_tuple(c.cost, -static_cast<int64_t>(c.k_chunk_size), padding, -q, -static_cast<int64_t>(c.grid.x));
+        return std::make_tuple(
+            c.cost, -static_cast<int64_t>(c.k_chunk_size), padding, -q, -static_cast<int64_t>(c.grid.x));
     };
     std::stable_sort(candidates.begin(), candidates.end(), [&](const RecipeBlocking& a, const RecipeBlocking& b) {
         return rank(a) < rank(b);
