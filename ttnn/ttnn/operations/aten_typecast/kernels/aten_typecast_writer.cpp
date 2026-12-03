@@ -29,7 +29,9 @@ void kernel_main() {
     const uint32_t out_addr = get_arg_val<uint32_t>(0);
     const uint32_t num_blocks = get_arg_val<uint32_t>(1);
     const uint32_t block_tiles = get_arg_val<uint32_t>(2);
-    aten_typecast::PageWalk walk(3);
+    constexpr uint32_t walk_group = get_named_compile_time_arg_val("walk_group");
+    constexpr uint32_t walk_skip = get_named_compile_time_arg_val("walk_skip");
+    aten_typecast::PageWalk<walk_group, walk_skip> walk(3);
 
     const auto out_accessor = TensorAccessor(out_args, out_addr, out_page_bytes);
 

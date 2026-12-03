@@ -287,7 +287,8 @@ def walk_offset(core_index: int, tiles_per_core: int, core_tiles: int, num_banks
 def core_segments(num_tiles: int, tiles_per_core: int, num_cores: int, num_banks: int, group: int) -> tuple:
     """Each range's page walk and its pages per DRAM bank, (walk, pages_per_bank) for k = 0 .. num_cores - 1. The walk
     words are the kernels' PageWalk runtime args (kernels/aten_typecast_page_walk.hpp):
-    (seg0_page, seg0_count, seg0_run_pos, seg1_page, seg1_count, seg1_run_pos, group, skip).
+    (seg0_page, seg0_count, seg0_run_pos, seg1_page, seg1_count, seg1_run_pos); its group and skip = nb - group are
+    the kernels' compile-time args (walk_ct_args).
 
     Page p of an interleaved buffer sits on bank p % nb. The pages are ordered by bank group (`group` consecutive banks,
     group | nb): group 0's pages ascending (p % nb in [0, group)), then group 1's, ...; range k is positions
@@ -326,9 +327,14 @@ def core_segments(num_tiles: int, tiles_per_core: int, num_cores: int, num_banks
             assert g + 1 < num_groups and c1 <= count[g + 1], "aten_typecast: a range spans more than two bank groups"
             segs = ((page(g, j), c0, j % group), (page(g + 1, 0), c1, 0))
             per_bank = {**banks(g, j, c0), **banks(g + 1, 0, c1)}
-        walk = (*segs[0], *segs[1], group, nb - group)
+        walk = (*segs[0], *segs[1])
         out.append((walk, tuple(per_bank.get(b, 0) for b in range(nb))))
     return tuple(out)
+
+
+def walk_ct_args(num_banks: int, group: int) -> list:
+    """The PageWalk's core-uniform compile-time args (reader and writer): its bank group and the pages it skips."""
+    return [("walk_group", group), ("walk_skip", num_banks - group)]
 
 
 def range_group(order: str, anchor_xs: tuple, num_tiles: int, tiles_per_core: int, dram_input: bool) -> int:
@@ -440,6 +446,7 @@ def create_program_descriptor(x: ttnn.Tensor, out: ttnn.Tensor, recipe: int) -> 
         kernel_source=str(KERNEL_DIR / "aten_typecast_reader.cpp"),
         core_ranges=core_set,
         compile_time_args=reader_ct,
+        named_compile_time_args=walk_ct_args(num_dram_banks, group),
         runtime_args=reader_rt,
         config=ttnn.ReaderConfigDescriptor(),
     )
@@ -450,6 +457,7 @@ def create_program_descriptor(x: ttnn.Tensor, out: ttnn.Tensor, recipe: int) -> 
         kernel_source=str(KERNEL_DIR / "aten_typecast_writer.cpp"),
         core_ranges=core_set,
         compile_time_args=writer_ct,
+        named_compile_time_args=walk_ct_args(num_dram_banks, group),
         runtime_args=writer_rt,
         config=ttnn.WriterConfigDescriptor(),
     )

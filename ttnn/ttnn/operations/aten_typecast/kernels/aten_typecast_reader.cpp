@@ -43,7 +43,9 @@ void kernel_main() {
     const uint32_t block_tiles = get_arg_val<uint32_t>(2);
     const uint32_t cb_blocks = get_arg_val<uint32_t>(3);
     const uint32_t read_depth = get_arg_val<uint32_t>(4);
-    aten_typecast::PageWalk walk(5);
+    constexpr uint32_t walk_group = get_named_compile_time_arg_val("walk_group");
+    constexpr uint32_t walk_skip = get_named_compile_time_arg_val("walk_skip");
+    aten_typecast::PageWalk<walk_group, walk_skip> walk(5);
     ASSERT(read_depth >= 1 && read_depth <= NOC_MAX_TRANSACTION_ID && read_depth <= cb_blocks);
     ASSERT(block_tiles <= NOC_MAX_TRANSACTION_ID_COUNT);
 
