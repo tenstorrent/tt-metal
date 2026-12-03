@@ -30,7 +30,8 @@
 //     = h_tile_bytes, NCC = gate_up_core_count, DATA_SEM = gate_up_data_sem, GO_SEM = go_sem, HBUF = h_buffers,
 //     XARR_SEM = x_arrived_sem, X_SLOTS = x_ring_blocks, NP = gate_up_tile_pairs, h_gather_sem_1 / _2 (the GATH ids
 //     of h buffers 1, 2), X_PIECES = x_chain_pieces (the x arrival semaphore counts pieces), NUM_E = local_experts
-// RT: 0 the grant counter's sem id here, 1 column group CG, 2 NH (chain heads of the group), 3 the GATH sem id, 4
+// RT: 0 the grant counter's sem id here, 1 column group CG (ring_source: the first h tile), 2 NH (chain heads of the
+//     group), 3 the GATH sem id, 4
 //     h_all address, 5.. the expert_schedule.hpp args. Common args: the NH head xy
 #include "../../../common/kernels/moe_block_args.hpp"
 #include <stdint.h>
@@ -66,9 +67,10 @@ void kernel_main() {
     constexpr uint32_t units_per_core = flat_options::gate_up_units;
     constexpr uint32_t h_tiles_per_core =
         units ? flat_options::gate_up_units_h_tiles : pairs_per_core;  // h tiles a row
-    // h: NCC cores x NP K-tiles (or x units / 2), MT rows
-    constexpr uint32_t h_all_tiles =
-        units ? gate_up_core_count * units_per_core * row_tiles / 2 : gate_up_core_count * pairs_per_core * row_tiles;
+    // h: NCC cores x NP K-tiles (or x units / 2), MT rows (ring_source: the ring cores' 2 / 1 pairs, all I tiles)
+    constexpr uint32_t h_all_tiles = flat_options::ring_source ? flat_options::intermediate_tiles * row_tiles
+                                     : units                   ? gate_up_core_count * units_per_core * row_tiles / 2
+                                                               : gate_up_core_count * pairs_per_core * row_tiles;
     static_assert(!units || (gate_up_core_count * units_per_core) % 2 == 0);
     static_assert(!units || h_tile_bytes == 2048 || h_tile_bytes == 1088, "16-column units: bf16 or bfp8 h tiles");
     auto write_h = [](uint32_t src, uint64_t dst, uint32_t bytes) {
@@ -184,10 +186,13 @@ void kernel_main() {
                         half(h_tiles_per_core - 1, 0);
                     }
                 } else {
-                    // Down cores keep h K-tile-major ([K][rows]): this core's NP K-tiles are one run.
+                    // Down cores keep h K-tile-major ([K][rows]): this core's NP K-tiles are one run (ring_source:
+                    // RT 1 is the run's first h tile, the ring core's first column)
+                    const uint32_t first_h_tile =
+                        flat_options::ring_source ? column_group : column_group * pairs_per_core;
                     write_h(
                         src,
-                        bc_h + dst + column_group * pairs_per_core * row_tiles * h_tile_bytes,
+                        bc_h + dst + first_h_tile * row_tiles * h_tile_bytes,
                         pairs_per_core * row_tiles * h_tile_bytes);
                 }
             }

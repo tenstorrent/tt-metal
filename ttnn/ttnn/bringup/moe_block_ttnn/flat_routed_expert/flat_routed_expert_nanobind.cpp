@@ -61,6 +61,10 @@ nb::dict plan_dict(const FlatRoutedExpertPlan& p) {
     d["down_h_buffers"] = p.down_h_buffers;
     d["gate_up_block_pieces"] = p.gate_up_block_pieces;
     d["down_chains"] = p.down_chains;
+    d["ring_source"] = p.ring_source;  // (bring-up, pone share)
+    d["gate_up_core_pairs"] = p.gate_up_core_pairs;
+    d["ring_w2_rows_per_expert"] = p.ring_w2_rows_per_expert;
+    d["ring_bank_rows_per_expert"] = p.ring_bank_rows_per_expert;
     d["arena_bytes"] = p.arena_tiles * 2048;
     d["static_l1_bytes"] = p.static_l1_bytes;
     d["coordinator_cores"] = cores(p.coordinator_cores);
@@ -87,6 +91,8 @@ void bind_flat_routed_expert(nb::module_& mod) {
             weights_nk (bool): (bring-up) the weights laid out from nn.Linear's [N, K] matrices.
             x_min_piece_bytes (int): (bring-up) the x snake's cut-through pieces: 0 = the source's (4 when aligned),
                 > 0 = the most of 4 / 2 / 1 of at least this many bytes each (8192: Marko Staletovic's 1e2ab798da1).
+            ring_source (int): (bring-up, pone share) the routed weights are rel7's moe_compute ring tensors of this
+                many ring cores, read in place (bfp4 [K, N] tiles, HEIGHT_SHARDED over the DRAM banks); 0 = off.
     )doc")
         .def(
             "__init__",
@@ -95,25 +101,29 @@ void bind_flat_routed_expert(nb::module_& mod) {
                bool x_bf16,
                bool h_bf16,
                bool weights_nk,
-               uint32_t x_min_piece_bytes) {
+               uint32_t x_min_piece_bytes,
+               uint32_t ring_source) {
                 new (self) FlatLayoutOptions{
                     .arena_bytes = arena_bytes,
                     .x_bf16 = x_bf16,
                     .h_bf16 = h_bf16,
                     .weights_nk = weights_nk,
-                    .x_min_piece_bytes = x_min_piece_bytes};
+                    .x_min_piece_bytes = x_min_piece_bytes,
+                    .ring_source = ring_source};
             },
             nb::kw_only(),
             nb::arg("arena_bytes") = -1,
             nb::arg("x_bf16") = false,
             nb::arg("h_bf16") = false,
             nb::arg("weights_nk") = false,
-            nb::arg("x_min_piece_bytes") = 0)
+            nb::arg("x_min_piece_bytes") = 0,
+            nb::arg("ring_source") = 0)
         .def_rw("arena_bytes", &FlatLayoutOptions::arena_bytes)
         .def_rw("x_bf16", &FlatLayoutOptions::x_bf16)
         .def_rw("h_bf16", &FlatLayoutOptions::h_bf16)
         .def_rw("weights_nk", &FlatLayoutOptions::weights_nk)
         .def_rw("x_min_piece_bytes", &FlatLayoutOptions::x_min_piece_bytes)
+        .def_rw("ring_source", &FlatLayoutOptions::ring_source)
         .def("key", &FlatLayoutOptions::key)
         .def("__repr__", [](const FlatLayoutOptions& o) { return "FlatLayoutOptions(" + o.str() + ")"; })
         .def("__eq__", [](const FlatLayoutOptions& a, const FlatLayoutOptions& b) { return a == b; });
