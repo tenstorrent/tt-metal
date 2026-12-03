@@ -411,9 +411,16 @@ class PagedPStore(Store):
         v = ids.reshape(-1)
         return bool(torch.equal(v, torch.arange(v.numel(), dtype=v.dtype)))
 
+    @staticmethod
+    def _skip(kind):
+        """PONE_STORE_SKIP=keys|latents (TIMING ONLY, never a serving setting: the store then misses that half): the cost split"""
+        return kind in os.environ.get("PONE_STORE_SKIP", "").split(",")
+
     def _write_latents_body(self, layer, rows_dev, lo, hi):
         from models.demos.blackhole.deepseek_v41_flash.tt.paged_ops import paged_scatter_rows
 
+        if self._skip("latents"):
+            return
         b = self._bound()
         r = SRC_RATIO[int(layer)]
         n = int(rows_dev.shape[-2])
@@ -428,6 +435,8 @@ class PagedPStore(Store):
         self.stats["latent_writes"] += 1
 
     def _write_keys_body(self, layer, keys_dev, lo, hi):
+        if self._skip("keys"):
+            return
         b = self._bound()
         ix = self.owners.get(int(layer))
         if ix is None:  # (no decode key slab for this source: the indexer is off)
