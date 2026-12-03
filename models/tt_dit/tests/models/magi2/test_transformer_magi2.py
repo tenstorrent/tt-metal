@@ -522,10 +522,19 @@ def test_expert_kernel_time(mesh_device):
         if os.path.exists(sweep_file):
             with open(sweep_file) as f:
                 sweep = f.read().strip()
+        # the default kernel's routed rows (device 0) and which rows are valid: a configuration's rows vs these
+        y_ref = first(core._routed_rows(x_rm, x_row_index, counts, n)).reshape(-1, d)
+        cnt0 = first(counts).flatten().long()
+        valid = torch.zeros(y_ref.shape[0], dtype=torch.bool)
+        for g in range(cnt0.numel()):
+            valid[g * n : g * n + int(cnt0[g])] = True
         for spec in [c for c in sweep.split("/") if c]:
             expert_kernel.CFG.update({k: int(v) for k, v in (kv.split("=") for kv in spec.split("+"))})
             try:
                 y = core._routed_rows(x_rm, x_row_index, counts, n)
+                y_s = first(y).reshape(-1, d)
+                res[f"rows_bitwise[{spec}]"] = bool(torch.equal(y_s[valid], y_ref[valid]))
+                res[f"rows_maxdiff[{spec}]"] = (y_s[valid].float() - y_ref[valid].float()).abs().max().item()
                 ttnn.deallocate(y)
                 ttnn.synchronize_device(mesh_device)
                 t0 = time.time()

@@ -160,7 +160,99 @@ void kernel_main() {
         cbx.wait_front(X_MAX);
 
         cbpart.reserve_back(P_MAX);
-#if EX_IL
+#if EX_IL == 2
+        // a35 IL2: the gate / up of block j + 1 and the down of block j alternate per dest acquire (row tile m: gate /
+        // up acquire s, down acquire s, ...), so the pack thread's SwiGLU of one acquire runs while the math thread
+        // does the next acquire's down matmul. Both matmuls are ct 4 x rt 1 on bf16 operands into the fp32 dest: one
+        // matmul init, no unpack / math reconfiguration between them (the unpacker's kt_dim GPR is used only for
+        // rt > ct). Only the packer switches (hidden: bf16, no accumulation; partials: fp32, L1 accumulation for j >
+        // 0), on the pack thread after its own packs drained. Same operations and order per output as EX_IL 0.
+        uint32_t pk = 0xFFFFFFFFu;  // the packer's current target: 0 hidden, 1 + acc partials (same on all threads)
+        auto pack_to_h = [&]() {
+            if (pk != 0) {
+                drain_packer();
+                pack_reconfig_data_format(cb_h);
+                PACK((llk_pack_reconfig_l1_acc(0)));
+                pk = 0;
+            }
+        };
+        auto pack_to_part = [&](uint32_t j) {
+            const uint32_t want = j == 0 ? 1 : 2;
+            if (pk != want) {
+                drain_packer();
+                pack_reconfig_data_format(cb_part);
+                PACK((llk_pack_reconfig_l1_acc(j == 0 ? 0 : 1)));
+                pk = want;
+            }
+        };
+        auto gu_acq = [&](uint32_t m, uint32_t s) {
+            tile_regs_acquire();
+            EX_MM(cb_x, cb_gu, m * DT, 4 * s, 0, 0, 4, 1, DT, DT, GU_W);
+            tile_regs_commit();
+            tile_regs_wait();
+#if EX_ACT
+            PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
+            PACK((swiglu_act(0, 1, 0)));
+            PACK((swiglu_act(2, 3, 2)));
+            PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
+#endif
+            pack_tile<true>(0, cb_h, m * NB + 2 * s);
+            pack_tile<true>(2, cb_h, m * NB + 2 * s + 1);
+            tile_regs_release();
+        };
+        auto dn_acq = [&](uint32_t m, uint32_t c) {
+            tile_regs_acquire();
+            EX_MM(cb_h, cb_dn, m * NB, c, 0, 0, DN_CT, 1, NB, NB, DT);
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t i = 0; i < DN_CT; ++i) {
+                pack_tile<true>(i, cb_part, m * DT + c + i);
+            }
+            tile_regs_release();
+        };
+        reconfig_data_format(cb_gu, cb_x);
+        matmul_block_init<EX_ROWMOP != 0>(cb_x, cb_gu, 0, 4, 1, DT);
+        cbgu.wait_front(GU_TILES);
+        cbh.reserve_back(H_MAX);
+        pack_to_h();
+        for (uint32_t m = 0; m < mt; ++m) {
+            for (uint32_t s = 0; s < NB / 2; ++s) {
+                gu_acq(m, s);
+            }
+        }
+        cbh.push_back(H_MAX);
+        cbgu.pop_front(GU_TILES);
+        constexpr uint32_t GU_ACQ = NB / 2, DN_ACQ = DT / DN_CT;
+        constexpr uint32_t STEPS = GU_ACQ > DN_ACQ ? GU_ACQ : DN_ACQ;
+        for (uint32_t j = 0; j < EX_J; ++j) {
+            const bool next = j + 1 < EX_J;
+            cbdn.wait_front(DN_TILES);
+            cbh.wait_front(H_MAX);
+            if (next) {
+                cbgu.wait_front(GU_TILES);
+                cbh.reserve_back(H_MAX);
+            }
+            for (uint32_t m = 0; m < mt; ++m) {
+                for (uint32_t q = 0; q < STEPS; ++q) {
+                    if (next && q < GU_ACQ) {
+                        pack_to_h();
+                        gu_acq(m, q);
+                    }
+                    if (q < DN_ACQ) {
+                        pack_to_part(j);
+                        dn_acq(m, q * DN_CT);
+                    }
+                }
+            }
+            drain_packer();  // the partials' accumulating packs land before the next block's
+            if (next) {
+                cbh.push_back(H_MAX);
+                cbgu.pop_front(GU_TILES);
+            }
+            cbh.pop_front(H_MAX);
+            cbdn.pop_front(DN_TILES);
+        }
+#elif EX_IL
         // Interleaved: per row tile, gate / up of block j + 1 (SwiGLU on the pack thread) then the down of block j
         // (math only), so the pack thread's SFPU work overlaps matmuls. cb_h holds two blocks.
         auto gate_up = [&](uint32_t m) {
