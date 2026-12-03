@@ -373,7 +373,7 @@ def test_transformer_profile(
         tt_model,
         get_torch_state_dict=torch_model.state_dict,
         model_name=os.path.basename(model_name),
-        subfolder="transformer",
+        subfolder=Flux2Transformer.WEIGHT_CACHE_SUBFOLDER,
         parallel_config=parallel_config,
         mesh_shape=tuple(mesh_device.shape),
         is_fsdp=fsdp,
