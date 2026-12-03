@@ -154,15 +154,16 @@ def _finish(part: ttnn.Tensor, ss: ttnn.Tensor, p: ttnn.Tensor, rt: int, nq: int
 
 
 def mhc_post_stats(s: ttnn.Tensor, h_res: ttnn.Tensor, y: ttnn.Tensor, post: ttnn.Tensor, phi: ttnn.Tensor, *,
-                   post_off: int, n: int = 4, fma: bool = False,
-                   pair: bool = False) -> tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]:  # fmt: skip
+                   post_off: int, n: int = 4, fma: bool = False, pair: bool = False,
+                   defer: bool = False) -> tuple:  # fmt: skip
     """The mHC post mix s'_o = sum_i h_res[o, i] s_i + h_post[o] y (as mhc_mix(s, h_res, n, y=y, post=post, n_out=n,
     post_off=post_off), bit-identical) and mhc_stats(s', phi), the new streams read once. `fma`: the mix terms as
     mhc_mix mode 3 (one SFPU addcmul per term after the first; bit-identical by construction). `pair` (a36, n = 4):
     True: two output streams per dest acquire with the stream tiles unpacked once per pair, mode 3 arithmetic;
     "v2": the whole mix of a column tile as one SFPI pass (magi_post_v2_sfpu.hpp), mode 0's order.
     s [1, 1, R, n*C] bf16, h_res [.., R, n*n] bf16, y [1, 1, R, C] bf16, post [.., R, >= post_off + n] bf16 (one tile
-    wide), phi [n*C, W] fp32 -> (s' bf16 like s, ss [1, 1, R, 1] fp32, p [1, 1, R, W] fp32)."""
+    wide), phi [n*C, W] fp32 -> (s' bf16 like s, ss [1, 1, R, 1] fp32, p [1, 1, R, W] fp32). defer (a36
+    "fincoef"): (s', PendingStats, None), the finish op not run."""
     for name, t in (("s", s), ("h_res", h_res), ("y", y), ("post", post)):
         assert t.dtype == ttnn.bfloat16 and t.layout == ttnn.TILE_LAYOUT, name
         assert not t.memory_config().is_sharded(), name
@@ -233,8 +234,93 @@ def mhc_post_stats(s: ttnn.Tensor, h_res: ttnn.Tensor, y: ttnn.Tensor, post: ttn
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
     program.custom_program_hash = phash
     out = ttnn.generic_op(io, program)
+    if defer:
+        return out, PendingStats(part, ss, p, rt, nq, wt), None
     _finish(part, ss, p, rt, nq, wt)
     return out, ss, p
+
+
+class PendingStats:
+    """mhc_post_stats(defer=True)'s statistics before the finish op (a36 "fincoef"): the partials; `finish()` runs
+    the finish op once and gives (ss, p); mhc_fincoef finishes them inside mhc_coef's pass instead."""
+
+    def __init__(self, part, ss, p, rt, nq, wt):
+        self.part, self.ss, self.p, self.rt, self.nq, self.wt = part, ss, p, rt, nq, wt
+        self.done = False
+
+    def finish(self):
+        if not self.done:
+            _finish(self.part, self.ss, self.p, self.rt, self.nq, self.wt)
+            self.done = True
+        return self.ss, self.p
+
+    def release(self):
+        if not self.done:
+            ttnn.deallocate(self.part)
+            self.done = True
+
+
+def mhc_fincoef(pend: PendingStats, consts: ttnn.Tensor, res: bool = False):
+    """a36 "fincoef": mhc_coef(*pend.finish(), consts, res) as ONE op: the finish op's partial sums / lane fold and
+    the coefficient pass per row tile in one kernel, ss / p through L1 (bit-identical). One projection tile only."""
+    part, ss, p = pend.part, pend.ss, pend.p
+    assert pend.wt == 1 and not pend.done, (pend.wt, pend.done)
+    nc = COEF_RES_CONSTS if res else COEF_CONSTS
+    assert consts.padded_shape[-1] == nc * TILE, consts.padded_shape
+    device, mem = p.device(), p.memory_config()
+    h = ttnn.allocate_tensor_on_device(p.shape, ttnn.float32, ttnn.TILE_LAYOUT, device, mem)
+    hp = ttnn.allocate_tensor_on_device(p.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, mem)
+    hr = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, p.shape[-2], TILE]), ttnn.float32, ttnn.TILE_LAYOUT, device,
+                                        mem) if res else None  # fmt: skip
+    outs = (h, hp, hr) if res else (h, hp)
+    rt, nq = pend.rt, pend.nq
+    key = ("fincoef", id(device), rt, nq, res) + tuple(t.memory_config().buffer_type for t in (part, consts) + outs)
+    hit = _PROGRAMS.get(key)
+    if hit is None:
+        grid = device.compute_with_storage_grid_size()
+        _, cores = _plan(rt, grid)
+        wd = _work_defines(rt, grid)
+        cbs = [_cb(CB_FP, 4, ttnn.float32, F32_TILE, cores), _cb(CB_CC, nc, ttnn.float32, F32_TILE, cores),
+               _cb(CB_FIN, 2, ttnn.float32, F32_TILE, cores), _cb(CB_CRS, 2, ttnn.float32, F32_TILE, cores),
+               _cb(CB_CH, 2, ttnn.float32, F32_TILE, cores), _cb(CB_CHP, 2, ttnn.bfloat16, BF16_TILE, cores)]  # fmt: skip
+        if res:
+            cbs.append(_cb(CB_CHR, 2, ttnn.float32, F32_TILE, cores))
+            wd = wd + [("COEF_RES", "1")]
+        reader_ct = [CB_FP, CB_CC, nq, 2, nc]
+        for t in (part, consts):
+            reader_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
+        writer_ct = [CB_CH, CB_CHP] + ([CB_CHR] if res else []) + ttnn.TensorAccessorArgs(h).get_compile_time_args()
+        writer_ct += ttnn.TensorAccessorArgs(hp).get_compile_time_args()
+        if res:
+            writer_ct += ttnn.TensorAccessorArgs(hr).get_compile_time_args()
+        cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+        cfg.dst_full_sync_en = True
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        for idx in (CB_FP, CB_CC, CB_FIN, CB_CRS):
+            modes[idx] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cfg.unpack_to_dest_mode = modes
+        compute_ct = [CB_FP, CB_CC, CB_FIN, CB_CRS, CB_CH, CB_CHP, nq, nc] + ([CB_CHR] if res else [])
+        kernels = [
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_a36_fincoef.cpp"), core_ranges=cores,
+                                  compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
+                                  common_runtime_args=[0, 0], config=ttnn.ReaderConfigDescriptor(), defines=wd),
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_coef.cpp"), core_ranges=cores,
+                                  compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
+                                  common_runtime_args=[0, 0] + ([0] if res else []),
+                                  config=ttnn.WriterConfigDescriptor(), defines=wd),
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "compute_a36_fincoef.cpp"), core_ranges=cores,
+                                  compile_time_args=compute_ct, runtime_args=ttnn.RuntimeArgs(), config=cfg,
+                                  defines=wd),
+        ]  # fmt: skip
+        phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686345 << 32)
+        hit = _PROGRAMS[key] = (kernels, cbs, phash)
+    kernels, cbs, phash = hit
+    kernels[0].common_runtime_args = [part.buffer_address(), consts.buffer_address()]
+    kernels[1].common_runtime_args = [t.buffer_address() for t in outs]
+    program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    program.custom_program_hash = phash
+    ttnn.generic_op([part, consts, *outs], program)
+    return outs
 
 
 HR_X, HR_C, HR_ONE, HR_K, HR_RAW, HR_M0R, HR_M0C, HR_MX, HR_AMM, HR_ACP, HR_OUT = 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 16
@@ -326,6 +412,7 @@ def coef_consts(device_put, inv_dim: float, eps: float, scale, bias, factor) -> 
 
 
 CB_CHR = 18
+CB_FP, CB_FIN = 3, 4  # a36 fincoef: the partials, the finished ss / p (CB_CIN, CB_CC, CB_CRS: 0, 1, 2)
 COEF_RES_CONSTS = 7
 
 

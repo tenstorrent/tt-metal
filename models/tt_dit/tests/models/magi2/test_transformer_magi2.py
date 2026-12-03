@@ -2188,6 +2188,16 @@ def test_a36_kernels(mesh_device):
             cmp(f"postv2[{rows},w{wcols}]",
                 lambda: mhc_post_stats(xs, res4, ys, hps, phi, post_off=n4, n=n4, pair="v2"),
                 lambda: mhc_post_stats(xs, res4, ys, hps, phi, post_off=n4, n=n4))
+        # fincoef: the post-stats finish + coefficient pass (res) in one op vs the finish op + mhc_coef
+        from models.tt_dit.models.transformers.magi2.mhc_stats import mhc_fincoef
+
+        phi24 = dev(torch.randn(n4 * c, 24, generator=gen) / 100, ttnn.float32)
+        _, pend, _ = mhc_post_stats(xs, res4, ys, hps, phi24, post_off=n4, n=n4, defer=True)
+        fc_fast = mhc_fincoef(pend, c7, True)
+        fc_ref = mhc_coef(*pend.finish(), c7, res=True)
+        same = [a36k.bitwise(a_, b_) for a_, b_ in zip(fc_fast, fc_ref)]
+        results[f"fincoef[{rows}]"] = dict(bitwise=all(same), each=same)
+        logger.info(f"A36 fincoef[{rows}]: {results[f'fincoef[{rows}]']}")
         # pmss: the pre mix with partial square sums (mix output bitwise), the norm from them (close, not bitwise)
         from models.tt_dit.models.transformers.magi2.mhc_mix import mhc_mix, mhc_mix_ss
 

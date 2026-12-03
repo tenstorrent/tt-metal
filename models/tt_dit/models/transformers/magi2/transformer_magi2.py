@@ -58,7 +58,8 @@ from .layers_magi2 import (
 from . import a36_kernels as a36k
 from . import mhc_mix as mix_mod
 from .mhc_mix import mhc_mix
-from .mhc_stats import coef_consts, coef_res_consts, hres_consts, mhc_coef, mhc_hres, mhc_post_stats, mhc_stats
+from .mhc_stats import (PendingStats, coef_consts, coef_res_consts, hres_consts, mhc_coef, mhc_fincoef, mhc_hres,
+                        mhc_post_stats, mhc_stats)  # fmt: skip
 from .ops_magi2 import MHCSinkhorn, ring_attention_with_sink, sink_tensor
 from .router_kernel import router_logits as router_kernel_logits
 from . import expert_kernel
@@ -1629,8 +1630,15 @@ class PreviewLayer(Module):
         phi_f = self._phi_folded(phi)
         ss = p = None
         hit, self._stats = self._stats, None
+        if hit is not None and isinstance(hit[2], PendingStats) and not (hit[0] is s and hit[1] is phi):
+            hit[2].release()
         if hit is not None and hit[0] is s and hit[1] is phi:
             ss, p = hit[2], hit[3]  # from the post mix that made s (mhc_post_stats)
+            if isinstance(ss, PendingStats):  # a36 fincoef: the finish op inside the coefficient pass
+                got = self._fincoef(ss, phi)
+                if got is not None:
+                    return got
+                ss, p = ss.finish()
         elif LAYERFUSE["on"] and LAYERFUSE["stats"] and s.dtype == ttnn.bfloat16 and not s.memory_config().is_sharded():
             try:
                 ss, p = mhc_stats(s, phi_f)  # both in one split-K pass over the streams
@@ -1744,6 +1752,29 @@ class PreviewLayer(Module):
             LAYERFUSE["coef"] = False
             logger.warning(f"mhc_coef failed, using the ttnn ops: {type(e).__name__}: {e}")
             return None
+
+    def _fincoef(self, pend: PendingStats, phi: Parameter) -> ttnn.Tensor | None:
+        """a36 "fincoef": _coef_fused's h / hp (/ hr) from mhc_post_stats' unfinished partials in one op
+        (mhc_fincoef), once the coefficient pass is set up and checked for this shape; checked bitwise against the
+        finish op + mhc_coef once. None: not used (the caller finishes the partials)."""
+        norm = self.mhc_norm
+        if not (norm.num_modality == 1 and LAYERFUSE["on"] and LAYERFUSE["coef"] and self.fused_mix and MHC_COEF["on"]
+                and pend.wt == 1):  # fmt: skip
+            return None
+        where = "attn" if phi is self.mhc_phi_fused_attn else "mlp"
+        res = a36k.A36["coefres"] and self.fused_mix and not (LAYERFUSE["on"] and LAYERFUSE["hres"])
+        consts = self.affine[where].get("coef_res_consts" if res else "coef_consts")
+        key = tuple(pend.p.padded_shape)
+        if consts is None or not _COEF_CHECKED.get(key, False):
+            return None
+        got = a36k.checked("fincoef", key + (res,), lambda: mhc_fincoef(pend, consts, res),
+                           lambda: mhc_coef(*pend.finish(), consts, res=res))  # fmt: skip
+        if got is None:
+            return None
+        pend.release()
+        self._coef_hp = (got[0], where, got[1])
+        self._coef_hr = (got[0], where, got[2]) if res else None
+        return got[0]
 
     def _h_res_fused(self, h: ttnn.Tensor, where: str) -> ttnn.Tensor | None:
         """h_res = bf16(MHCSinkhorn(h[:, 8:24])) by mhc_hres (one generic_op instead of slice, pad, multiply, add, max,
@@ -1890,8 +1921,9 @@ class PreviewLayer(Module):
                     pair = True
                 try:
                     # the post mix and the next _h's statistics of the new streams in one pass (mhc_post_stats)
+                    defer = bool(a36k.A36["fincoef"]) and layer.mhc_norm.num_modality == 1 and phi.data.shape[-1] <= 32
                     s_new, ss, p = mhc_post_stats(s, h_res, y, hp, layer._phi_folded(phi), post_off=n, n=n, fma=fma,
-                                                  pair=pair)  # fmt: skip
+                                                  pair=pair, defer=defer)  # fmt: skip
                     shape_key = (tuple(s.padded_shape), fma) + (("v2",) if pair == "v2" else ("pair",) if pair else ())
                     if shape_key not in _POST_CHECKED:  # once per shape: the new streams bitwise as mhc_mix's mode 0
                         ref = mhc_mix(s, h_res, n, y=y, post=hp, mode=0, n_out=n, post_off=n)
