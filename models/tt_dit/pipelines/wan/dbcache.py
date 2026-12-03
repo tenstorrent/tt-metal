@@ -220,6 +220,30 @@ class ExpertCacheRunner:
             self.prev_fn_norm[branch] = norm
         return norm
 
+    # ------------------------------------------------------------------ cache decision
+    def _decide_branch(self, branch: int, sums_1B12: ttnn.Tensor) -> tuple[bool, float | None, str, float | None]:
+        """Whether ``branch`` reuses its cached residual this step.
+
+        Returns ``(use_cache, cur_norm, decision, diff)``: ``decision`` is the gate's answer, and on a dynamic one
+        ``diff`` is the relative L1 diff of the Fn residual, read back with ``cur_norm`` (sum|fn|, None if not read).
+        """
+        ctx = self.context
+        decision = ctx.gate(branch)
+        if decision != "dynamic":
+            return decision == "cache", None, decision, None
+        diff_sum, cur_norm = self.read_sums(sums_1B12)
+        prev_norm = self._prev_norm(branch)
+        diff = diff_sum / prev_norm if prev_norm > 0.0 else float("inf")
+        return ctx.decide(branch, diff), cur_norm, decision, diff
+
+    def _record_computed(
+        self, branch: int, fn_residual: ttnn.Tensor, cur_norm: float | None, bn_residual: ttnn.Tensor
+    ) -> None:
+        """Keep the residuals of a step in which ``branch`` computed the middle blocks."""
+        ttnn.copy(fn_residual, self.prev_fn_residual[branch])
+        self.prev_fn_norm[branch] = cur_norm  # None if not read this step -> computed lazily
+        self.forecasters[branch].update(bn_residual, self.context.current_step)
+
     def _tick(self, key: str, t0: float) -> float:
         """Profiling helper: synchronize, record elapsed since ``t0`` under ``key``, return now."""
         if not self.profile_enabled:
@@ -305,16 +329,7 @@ class ExpertCacheRunner:
 
             t0 = self._tick("head", t0)
 
-            decision = ctx.gate(branch)
-            diff = None
-            cur_norm: float | None = None
-            if decision == "dynamic":
-                diff_sum, cur_norm = self.read_sums(sums_1B12)
-                prev_norm = self._prev_norm(branch)
-                diff = diff_sum / prev_norm if prev_norm > 0.0 else float("inf")
-                use_cache = ctx.decide(branch, diff)
-            else:
-                use_cache = decision == "cache"
+            use_cache, cur_norm, decision, diff = self._decide_branch(branch, sums_1B12)
             t0 = self._tick("decide", t0)
 
             forecaster = self.forecasters[branch]
@@ -334,9 +349,7 @@ class ExpertCacheRunner:
                     num_bn_blocks=cfg.Bn_compute_blocks,
                     traced=traced,
                 )
-                ttnn.copy(fn_residual, self.prev_fn_residual[branch])
-                self.prev_fn_norm[branch] = cur_norm  # None if not read this step -> computed lazily
-                forecaster.update(bn_residual, ctx.current_step)
+                self._record_computed(branch, fn_residual, cur_norm, bn_residual)
                 ctx.add_computed_step(branch)
                 t0 = self._tick("body", t0)
 

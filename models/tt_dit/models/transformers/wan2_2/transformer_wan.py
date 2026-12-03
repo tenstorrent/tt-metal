@@ -650,6 +650,10 @@ class WanTransformer3DModel(Module):
                 rope_sin=rope_sin_1HND,
                 trans_mat=trans_mat,
             )
+        return self._project_out(spatial_1BND, temb_11BD, gather_output=gather_output)
+
+    def _project_out(self, spatial_1BND: ttnn.Tensor, temb_11BD: ttnn.Tensor, *, gather_output: bool) -> ttnn.Tensor:
+        """Output norm and projection of the last block's output (+ optional SP gather)."""
         scale_shift_1BSD = self.scale_shift_table.data + temb_11BD
         shift_11BD, scale_11BD = ttnn.chunk(scale_shift_1BSD, 2, -2)
 
@@ -809,15 +813,20 @@ class WanTransformer3DModel(Module):
         if valid_11N1 is not None:
             fn_residual_1BND = ttnn.multiply(fn_residual_1BND, valid_11N1)
 
+        sums_1B12 = self._fn_residual_sums(fn_residual_1BND, prev_fn_residual_1BND)
+
+        return spatial_1BND, fn_residual_1BND, sums_1B12, temb_11BD, timestep_proj_1BTD
+
+    @staticmethod
+    def _fn_residual_sums(fn_residual_1BND: ttnn.Tensor, prev_fn_residual_1BND: ttnn.Tensor) -> ttnn.Tensor:
+        """The packed partial sums of `cache_head`: [sum(|fn_residual - prev_fn_residual|), sum(|fn_residual|)]."""
         diff_1BND = ttnn.abs(ttnn.subtract(fn_residual_1BND, prev_fn_residual_1BND))
         diff_sum_1B11 = ttnn.sum(diff_1BND, dim=[2, 3], keepdim=True)
         ttnn.deallocate(diff_1BND)
         abs_1BND = ttnn.abs(fn_residual_1BND)
         cur_sum_1B11 = ttnn.sum(abs_1BND, dim=[2, 3], keepdim=True)
         ttnn.deallocate(abs_1BND)
-        sums_1B12 = ttnn.concat([diff_sum_1B11, cur_sum_1B11], dim=3)
-
-        return spatial_1BND, fn_residual_1BND, sums_1B12, temb_11BD, timestep_proj_1BTD
+        return ttnn.concat([diff_sum_1B11, cur_sum_1B11], dim=3)
 
     def cache_body(
         self,
@@ -877,28 +886,7 @@ class WanTransformer3DModel(Module):
                 trans_mat,
             )
 
-        scale_shift_1BSD = self.scale_shift_table.data + temb_11BD
-        shift_11BD, scale_11BD = ttnn.chunk(scale_shift_1BSD, 2, -2)
-
-        spatial_norm_1BND = self.norm_out(
-            spatial_1BND, dynamic_weight=(1 + scale_11BD), dynamic_bias=shift_11BD, dtype=ttnn.float32
-        )
-
-        if self.parallel_config.tensor_parallel.factor > 1:
-            spatial_norm_1BND = self.ccl_manager.all_gather_persistent_buffer(
-                spatial_norm_1BND, dim=3, mesh_axis=self.parallel_config.tensor_parallel.mesh_axis
-            )
-
-        spatial_1BNI = self.proj_out(
-            spatial_norm_1BND, compute_kernel_config=self.hifi4_compute_kernel_config, dtype=self.output_dtype
-        )
-
-        if gather_output:
-            spatial_1BNI = self.ccl_manager.all_gather_persistent_buffer(
-                spatial_1BNI, dim=2, mesh_axis=self.parallel_config.sequence_parallel.mesh_axis
-            )
-
-        return spatial_1BNI
+        return self._project_out(spatial_1BND, temb_11BD, gather_output=gather_output)
 
 
 class WanCheckpoint:
