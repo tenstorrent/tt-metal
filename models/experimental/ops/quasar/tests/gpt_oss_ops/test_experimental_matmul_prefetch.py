@@ -66,7 +66,68 @@ def test_experimental_matmul_prefetch_no_program_config(ttnn_mesh_device, monkey
         layout=ttnn.TILE_LAYOUT,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
-    output = prefetch.experimental_matmul(activation, weight, dtype=ttnn.bfloat16, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    output = prefetch.experimental_matmul(
+        activation, weight, dtype=ttnn.bfloat16, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
     got = ttnn.to_torch(output).float().reshape(m, n)
     expected = pt_act[0, 0].float() @ pt_weight.float()
     assert _pcc(got, expected) > 0.99
+
+
+@G.with_default_mesh()
+@pytest.mark.parametrize("m", [32, 128], ids=["decode_m32", "prefill_m128"])
+def test_experimental_linear_prefetch_bias(ttnn_mesh_device, monkeypatch, prefetch_cleanup, m):
+    """``experimental_linear`` with a bias, the router shape, at a decode and a prefill row count."""
+    _require_two_node_prefetcher(ttnn_mesh_device)
+    monkeypatch.setenv("PREFETCH_WITH_EXPERIMENTAL_MATMUL", "1")
+    torch.manual_seed(5)
+    k, n = 64, 128
+    pt_act = torch.randn(1, 1, m, k)
+    pt_weight = torch.randn(k, n)
+    pt_bias = torch.randn(1, n)
+
+    def to_device(t):
+        return ttnn.from_torch(
+            t,
+            device=ttnn_mesh_device,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
+    output = prefetch.experimental_linear(
+        to_device(pt_act),
+        to_device(pt_weight),
+        bias=to_device(pt_bias),
+        dtype=ttnn.bfloat16,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    got = ttnn.to_torch(output).float().reshape(m, n)
+    expected = pt_act[0, 0].float() @ pt_weight.float() + pt_bias.float()
+    assert _pcc(got, expected) > 0.99
+
+
+@G.with_default_mesh()
+def test_experimental_matmul_prefetch_unsupported_width_falls_back(ttnn_mesh_device, monkeypatch, prefetch_cleanup):
+    """A weight whose N cannot split over two nodes stays on the ordinary op and still matches."""
+    _require_two_node_prefetcher(ttnn_mesh_device)
+    monkeypatch.setenv("PREFETCH_WITH_EXPERIMENTAL_MATMUL", "1")
+    torch.manual_seed(6)
+    m, k, n = 32, 64, 32
+    pt_act = torch.randn(1, 1, m, k)
+    pt_weight = torch.randn(k, n)
+
+    def to_device(t):
+        return ttnn.from_torch(
+            t,
+            device=ttnn_mesh_device,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
+    output = prefetch.experimental_matmul(
+        to_device(pt_act), to_device(pt_weight), dtype=ttnn.bfloat16, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+    got = ttnn.to_torch(output).float().reshape(m, n)
+    assert _pcc(got, pt_act[0, 0].float() @ pt_weight.float()) > 0.99

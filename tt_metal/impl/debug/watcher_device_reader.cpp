@@ -1471,10 +1471,13 @@ std::unordered_set<uint32_t> WatcherDeviceReader::Core::DumpTileCountersWithRema
     auto claim_neo_tc = [&](uint32_t client_id, uint32_t tc_id) {
         // Bypass dump only scans NEO overlay TC banks (tc_id < 16 per Neo). Tensix-only TCs
         // (>= 16) are not in that scan, so they need no skip entry.
-        if (client_id < overlay::NEO_0 || tc_id >= dfb::NUM_TENSIX_TILE_COUNTERS_FOR_DM) {
+        if (tc_id >= dfb::NUM_TENSIX_TILE_COUNTERS_FOR_DM) {
             return;
         }
-        uint32_t neo_id = client_id - overlay::NEO_0;
+        // An overlay-side client (id < NEO_0) names the same counter as the Neo client NEO_0 apart from it, which
+        // the bypass dump reads. Skip that Neo view too: simulators refuse a host read of the view a pair does not
+        // claim, and its value would not mean anything.
+        uint32_t neo_id = client_id >= overlay::NEO_0 ? client_id - overlay::NEO_0 : client_id;
         remapped_tc_keys.insert(neo_id * dfb::NUM_TENSIX_TILE_COUNTERS_FOR_DM + tc_id);
     };
 
