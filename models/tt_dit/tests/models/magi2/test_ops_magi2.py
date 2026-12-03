@@ -750,6 +750,22 @@ def test_ccl_perf(mesh_device):
             num_links=ccl.num_links, topology=ccl.topology, cluster_axis=axis, use_broadcast=bool(o.get("bc")), **params,
         )  # fmt: skip
 
+    def rs2(ccl, x, axis, o):  # ttnn.reduce_scatter (tiled intermediate, op-owned semaphores)
+        params = {}
+        for k, name in (("rw", "num_workers_per_link"), ("rc", "chunks_per_sync"), ("rb", "num_buffers_per_channel")):
+            if k in o:
+                params[name] = o[k]
+        return ttnn.reduce_scatter(x, CCL_AXIS_DIM[axis], cluster_axis=axis, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                                   num_links=ccl.num_links, topology=ccl.reduce_scatter_topology, **params)  # fmt: skip
+
+    def ag2(ccl, x, axis, o):  # ttnn.all_gather
+        params = {}
+        for k, name in (("aw", "num_workers_per_link"), ("ac", "chunks_per_sync"), ("ab", "num_buffers_per_channel")):
+            if k in o:
+                params[name] = o[k]
+        return ttnn.all_gather(x, CCL_AXIS_DIM[axis], cluster_axis=axis, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                               num_links=ccl.num_links, topology=ccl.topology, **params)  # fmt: skip
+
     def direct(x, axis, o):
         return ttnn.experimental.reduce_scatter_minimal_direct(
             x, CCL_AXIS_DIM[axis], cluster_axis=axis, num_links=o.get("l", NUM_LINKS),
@@ -766,6 +782,16 @@ def test_ccl_perf(mesh_device):
             ccl = manager(o.get("l", NUM_LINKS), bool(o.get("lin")))
             if impl == "rsag":
                 fn = lambda: ag(ccl, rs(ccl, x, axis, o), axis, o)  # noqa: E731
+            elif impl == "rsag2":
+                fn = lambda: ag2(ccl, rs2(ccl, x, axis, o), axis, o)  # noqa: E731
+            elif impl == "rs2ag":
+                fn = lambda: ag(ccl, rs2(ccl, x, axis, o), axis, o)  # noqa: E731
+            elif impl == "rsag2b":
+                fn = lambda: ag2(ccl, rs(ccl, x, axis, o), axis, o)  # noqa: E731
+            elif impl == "rs2":
+                fn = lambda: rs2(ccl, x, axis, o)  # noqa: E731
+            elif impl == "ag2":
+                fn = lambda: ag2(ccl, x, axis, o)  # noqa: E731
             elif impl == "rs":
                 fn = lambda: rs(ccl, x, axis, o)  # noqa: E731
             elif impl == "ag":
