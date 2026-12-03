@@ -28,7 +28,11 @@ struct H2DStreamServiceDescriptor {
     // global_dtype is serialized as a raw DataType ordinal, so the bump forces a version mismatch (hard error)
     // between old/new processes instead of an old peer decoding ordinal 9 as INVALID rather than INT8.
     // v3: the MX formats were added to DataType at ordinals 10-17, moving INVALID 10->18.
-    static constexpr uint32_t kVersion = 3;
+    // dnij port (DS41F-0183, tt-blaze): stamped 2 so OUR deployed tt-d-gen (linked against tt-metal-v41-main, kVersion
+    // 2, a hard TT_FATAL on any other value) can attach to this runner's prefill H2D service. Safe for that service
+    // only because its global_dtype is UINT32 (ordinal 2 in both enums) and the .fbs / connector state / socket.h are
+    // identical; a v2 reader would misread an MX dtype. Revert (to 3) when tt-d-gen is rebuilt on a v3 tt-metal.
+    static constexpr uint32_t kVersion = 2;
 
     // Source-tensor spec snapshot. Limited to ROW_MAJOR / DRAM-interleaved today.
     tt::tt_metal::Shape global_shape;
