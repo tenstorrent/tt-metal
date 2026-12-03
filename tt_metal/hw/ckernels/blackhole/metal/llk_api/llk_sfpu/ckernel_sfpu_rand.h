@@ -102,7 +102,8 @@ inline void rand_row() {
     // LREG0 and writes LREG5, independently of SFPMAD's LREG6 result. The
     // speculative prime after the final row is harmless.
     begin_mix_uint32_mul24();
-    // DEFAULT stores FP32 with 32-bit Dest, else the 16-bit format implied by SrcB.
+    // DEFAULT stores FP32 with 32-bit Dest, else BF16: BH never programs the SrcB
+    // format, so a Float16 tile needs a 32-bit Dest.
     TTI_SFPSTORE(p_sfpu::LREG6, InstrModLoadStore::DEFAULT, ADDR_MOD_6, 0);
 }
 
