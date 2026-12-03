@@ -1,0 +1,7 @@
+ID=t1176-a
+TASK=t1176
+CONFIG=t1176-v1t.rb
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1176
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1176/run1176.sh 3159993419c835d11bfd3161d1c3a7cc22552e8c v1t.rb 570 c4r-r-f8-x-s42.1,c4r-r-f8-x-s42.2 -
