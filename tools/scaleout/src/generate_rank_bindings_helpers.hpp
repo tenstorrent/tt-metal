@@ -338,7 +338,9 @@ inline void write_rankfile(
         log_info(tt::LogFabric, "Rankfile binds each rank to its own cores");
     } else if (!host_cores.empty()) {
         log_info(
-            tt::LogFabric, "Rankfile leaves ranks unbound: a host has fewer than {} usable cores per rank", kMinCoresPerRank);
+            tt::LogFabric,
+            "Rankfile leaves ranks unbound: a host has fewer than {} usable cores per rank",
+            kMinCoresPerRank);
     }
 
     for (std::size_t i = 0; i < sorted_bindings.size(); ++i) {
