@@ -66,27 +66,118 @@ variable is set.
 | variable | default directory | what the serving form reads there | made by |
 |---|---|---|---|
 | `HY4_HF_MODEL` | | the checkpoint: the decode side's attention, indexer, router, norm and head weights are converted from it at every build (no cache of converted decode weights is read) | |
-| `HY4_MOE_STREAMS` | `moe` | the dense FFN of layer 0 only (`layer0/tp32`): with shared layers every MoE layer is read in the shared order | `fused/moe/prepare.py` |
-| `HY4_SHARED_STREAMS` | `moe_shared` | every MoE layer (1 .. 77) in the shared order, gate \| up and down: layers 1 .. 45 once for both programs, 46 .. 77 for the decode side | `fused/moe/prepare.py --order shared --kinds gate_up down --split tp8g4` |
-| `HY4_MTP_SHARED_STREAMS` | `moe_mtp_shared` | the draft layer's experts in the shared order (5.3 GB) | `prepare_mtp_shared.py` here |
-| `HY4_MTP_TABLE_DIR` | `mtp` | the draft layer's token table, `mtp_token_table_bf16.v2.pt` (1.48 GB), with a stamp of the embedding and the layer it was made from | the build itself: made from the checkpoint when the file is missing or its stamp is another (about 15 s on 8 cores) |
-| `HY4_MLP2_PRE_TABLE` | `pre_table.pt` here | the pick counts behind `HY4_MLP2_PRE=6` | `pre_table.py` here |
-| `PREFILL_TTNN_CACHE` | `$HY4_HOST_ROOT/hy4/prefill-cache/weights` | the prefill stack's converted weights (`hy4_preview_bh_32dev/8x4_tp32` under it). The stack's MTP level (`HY4_PROMPT_ENTRIES=1`) keeps its own files BESIDE that root, in `hy4_mtp_ttnn_cache_mlafmt2` of the root's parent (`TT_GLM53_MTP_TTNN_CACHE` names another place), and writes them when they are missing: that place has to be writable | the prefill stack, at its first build |
+| `HY4_MOE_STREAMS` | `moe` | the dense FFN of layer 0 only (`layer0/tp32`, 0.38 GB): with shared layers every MoE layer is read in the shared order | `fused/moe/prepare.py --layers 0 --split tp32` |
+| `HY4_SHARED_STREAMS` | `moe_shared` | every MoE layer (1 .. 77) in the shared order, gate \| up and down (`layer<N>/tp8g4`, 5.6 GB a layer, 432 GB): layers 1 .. 45 once for both programs, 46 .. 77 for the decode side | `fused/moe/prepare.py --order shared --kinds gate_up down --split tp8g4` |
+| `HY4_MTP_SHARED_STREAMS` | `moe_mtp_shared` | the draft layer's experts in the shared order (`layer78/tp8g4`, 5.6 GB) | `prepare_mtp_shared.py` here |
+| `HY4_MTP_TABLE_DIR` | `mtp` | the draft layer's token table, `mtp_token_table_bf16.v2.pt` (1.48 GB), with a stamp of the embedding and the layer it was made from | the build itself: made from the checkpoint when the file is missing or its stamp is another (33 s in the one log of it) |
+| `HY4_MLP2_PRE_TABLE` | `pre_table.pt` here | the pick counts behind `HY4_MLP2_PRE=6` (81 KB) | `pre_table.py` here |
+| `PREFILL_TTNN_CACHE` | `$HY4_HOST_ROOT/hy4/prefill-cache/weights` | the prefill stack's converted weights (`hy4_preview_bh_32dev/8x4_tp32` under it, 446 GB). The stack's MTP level (`HY4_PROMPT_ENTRIES=1`) keeps its own files BESIDE that root, in `hy4_mtp_ttnn_cache_mlafmt2` of the root's parent (0.15 GB; `TT_GLM53_MTP_TTNN_CACHE` names another place): "The prefill stack's two caches" below | the prefill stack, at its first build |
 
 Not read by this form, although older launchers set them: `HY4_DECODE_WEIGHT_CACHE` (the cache of the earlier
 decode model in `tt/model.py`; the fused model has none) and `HY4_MTP_STREAMS` (the draft layer's files in the
 other container: a model WITHOUT shared layers reads them).
 
 The shared-order files of the draft layer are what a model with `draft_steps` and shared layers cannot be built
-without (host only, the simulated mesh):
-
-    TT_METAL_MOCK_CLUSTER_DESC_PATH=tt_metal/third_party/umd/tests/cluster_descriptor_examples/blackhole_galaxy.yaml \
-        python models/experimental/hy4_preview/fused/serve/agentx/prepare_mtp_shared.py \
-        $HY4_HOST_ROOT/hy4/kernel/weights/moe_mtp_shared
+without ("Making the expert files" has the command).
 
 `HY4_PROMPT_ENTRIES=1` (in `r30.env`) is a switch, not a file: the prefill stack also writes the draft layer's
-entries of a prompt, so drafts are right from the first decode pass behind a prefill. Point `PREFILL_TTNN_CACHE` at
-a root built with it.
+entries of a prompt, so drafts are right from the first decode pass behind a prefill. It changes what the prefill
+stack's root has to hold ("The prefill stack's two caches").
+
+### Making the expert files
+All three tools run on the host alone: on the simulated mesh (`TT_METAL_MOCK_CLUSTER_DESC_PATH` set; they refuse to
+run without it, since ttnn's host tensor conversion would open the board), with this tree and the build's `ttnn` on
+`PYTHONPATH` and the checkpoint in `HY4_HF_MODEL`. The descriptor is a file of the UMD submodule: a checkout
+without its submodules takes the build tree's.
+
+    export TT_METAL_MOCK_CLUSTER_DESC_PATH=<build>/tt_metal/third_party/umd/tests/cluster_descriptor_examples/blackhole_galaxy.yaml
+    export HY4_HF_MODEL=<checkpoint>
+    W=$HY4_HOST_ROOT/hy4/kernel/weights
+    # layer 0, the dense FFN (HY4_MOE_STREAMS)
+    python -m models.experimental.hy4_preview.fused.moe.prepare --layers 0 --split tp32 --out $W/moe
+    # MoE layers 1 .. 77 in the shared order (HY4_SHARED_STREAMS); --layers takes one layer or several
+    python -m models.experimental.hy4_preview.fused.moe.prepare --layers $(seq 1 77) --split tp8g4 --order shared \
+        --kinds gate_up down --out $W/moe_shared
+    # the draft layer in the shared order (HY4_MTP_SHARED_STREAMS)
+    python models/experimental/hy4_preview/fused/serve/agentx/prepare_mtp_shared.py $W/moe_mtp_shared
+
+Each layer's directory gets `manifest.json` (`manifest.shared.json` in the shared order) with the container's stamp;
+the build compares the stamp before it loads a layer.
+
+What was run, and what the times are of:
+
+| files | size on our host | time | what the time is |
+|---|---|---|---|
+| layer 0 (`moe/layer0`) | 382,247,700 B | 4.7 s | the tool's own figure for the layer (`mk5_prepare_tp32.log`) |
+| layers 1 .. 77, shared order (`moe_shared`) | 431,640,513,619 B (5,605,711,872 B of tensors a layer) | 36.5 to 100.6 s a layer, 5,185 s summed | the tool's figure a layer (`g50s_prepare_shared_0.log`, `_1`, `_2`): three processes side by side, each taking every third layer, with 1,701, 1,745 and 1,739 s of layer time; the logs carry no start time, their last lines are 44 s apart |
+| the draft layer, shared order (`moe_mtp_shared`) | 5,605,724,999 B | 21.5 s | the tool's figure (`g50e_r5_mtp_shared.log`) |
+| the token table (`mtp/mtp_token_table_bf16.v2.pt`) | 1,484,785,830 B | 33 s | the build's own line, in a job at low priority on four cores (`g50v3_rev1i_eng6_mock.log`); the only log of it |
+| `pre_table.pt` | 81,449 B | | in this directory |
+| the prefill stack's root | 446,103,571,046 B | 1,877 s | the stack's build in a start that converted layers 5 .. 77 into the root (`e2e_bd_L78_P31_tp32.log`, 2026-11-25, on the board); 118 s with one layer's attention weights missing (`e2e_bd_L78_P31_tp32_b.log`). A start on an EMPTY root was not timed |
+| the MTP level's directory beside it | 151,086,720 B | | written by the first start with the level, not timed apart |
+
+About 885 GB in all beside the checkpoint (1,560,018,399,506 B). The serving lives' root was a directory of links
+into the root of the earlier runs plus 49 files, 5.8 GB, of its own (the rest of layer 77, the final norm and
+`ihc_head.pt`: with the level the last layer runs whole); the 446 GB count what the links lead to.
+
+The three command lines above were run as written on 2026-12-03, each into an empty directory on the simulated
+mesh: layer 0 (6.6 s), layer 1 of the shared order alone (33.2 s) and the draft layer (33.0 s). In every case the
+64 tensor files are equal in every byte to the ones the runs of record loaded, and only the manifest differs (it
+holds the times). The other 76 layers of the shared order were made on 2026-11-26 by the same command line, one
+layer a call (the logs above); `$(seq 1 77)` in ONE call, as written here, was not run.
+
+### When a file is missing
+- `$HY4_MOE_STREAMS/layer0`, `$HY4_SHARED_STREAMS` or `$HY4_MTP_SHARED_STREAMS` is not a directory: `serve_r30.sh`
+  names it and exits with status 2 before the server is started. With `HY4_MLP2_PRE` on and no file at
+  `HY4_MLP2_PRE_TABLE` it does the same.
+- The script looks at the directories, not into them. A layer that is missing inside one, or files of another
+  container, end the build with the assertion of the stamp (`<directory> holds another ... container than this
+  run reads`).
+- A launch that does not go through `serve_r30.sh` has none of these checks: there the pre-fetch table's absence is
+  `torch.load`'s FileNotFoundError inside the build.
+- No token table, or one of another checkpoint: the build makes it (the table above) and says why the kept file was
+  not used; `HY4_MTP_TABLE_DIR` has to be writable then.
+- Nothing under `PREFILL_TTNN_CACHE`: the next section.
+
+### The prefill stack's two caches
+The stack checks its root category by category and converts what is missing from the checkpoint into it
+(`tt_prefill_runtime.py`: "TTNN weight cache at ... is missing ...; building it from the checkpoint"), so the root
+has to be writable whenever something is missing, and the first start pays for the conversion (the table above).
+With the root complete the log says "TTNN weight cache complete at ...; loading from disk".
+
+A root built WITHOUT `HY4_PROMPT_ENTRIES=1` lacks most of layer 77: without the level the stack's last layer only
+fills its KV slot (`prefill_bridge.py`: `kv_only_last_layer` is off with the level). By the code such a root is
+completed from the checkpoint at the first start with the switch, as any incomplete root is; a start of this
+launch on a root of that kind was not tried.
+
+The MTP level's directory is different. EVERY start of the four lives we looked at (`g50e_serve_r28.log`,
+`g50e_serve_r29.log`, `g50e_serve_r30.log`, `g50v3_L78_b.log`) logs, once for each of the two prefill stacks,
+"MTP weight cache incomplete at .../hy4_mtp_ttnn_cache_mlafmt2/...; building it from <checkpoint>": the level is
+built without its attention's output side and without its MoE, and the check of that form looks for a file the
+directory never gets ("TTNN cache missing: layer_78.mla.kv_a_layernorm"). So the level's weights are read from the
+checkpoint at every start, not only when the directory is empty (in r30's log the line of the level's build
+follows within 25 ms; the level's share of the start is not timed apart). The six files in the directory are those
+of the first start (2026-11-26) and no later start added or changed one. The directory was writable in every one of
+these starts; a start with it read-only was not tried.
+
+### The kernels' cache
+`serve_engine_board.sh` and `serve_vllm.sh` set `TT_METAL_CACHE` (`$HY4_HOST_ROOT/hy4/kernel/jit-cache`): tt-metal
+keeps the compiled kernels there and takes them from there at the next start. A directory that does not outlive the
+server means every kernel is compiled again at every start. We have not timed a start on an empty one.
+
+### The same files under tt-inference-server
+The model's entry in tt-inference-server (tenstorrent/tt-inference-server#5654) names the same variables relative to
+its TT cache directory:
+
+| variable | under the TT cache |
+|---|---|
+| `HY4_MOE_STREAMS` | `weights/moe` |
+| `HY4_SHARED_STREAMS` | `weights/moe_shared` |
+| `HY4_MTP_SHARED_STREAMS` | `weights/moe_mtp_shared` |
+| `HY4_MLP2_PRE_TABLE` | `weights/mlp2/popular.pt` (a copy of `pre_table.pt`) |
+| `HY4_MTP_TABLE_DIR` | `weights/mtp` |
+| `PREFILL_TTNN_CACHE` | `prefill-cache/weights` |
+| `TT_METAL_CACHE` | `kernel-cache` |
 
 ### The pre-fetch table (optional)
 `HY4_MLP2_PRE=6` lets every chip fetch 6 expert slots before the router has run; `pre_table.pt` says which experts

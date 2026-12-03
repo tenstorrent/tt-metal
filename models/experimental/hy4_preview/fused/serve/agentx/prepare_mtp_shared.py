@@ -8,7 +8,7 @@ of the decode side in the shared order, the MTP layer's too, so DecodeModel(mtp=
 expert_order="shared" ($HY4_MTP_SHARED_STREAMS). fused/mtp weights.py prepare_experts writes the same layer in the
 other container (format 1, $HY4_MTP_STREAMS).
 
-Host only, on the simulated mesh (no board); about 5.3 GB:
+Host only, on the simulated mesh (no board); 5.6 GB (5.22 GiB):
 
     TT_METAL_MOCK_CLUSTER_DESC_PATH=tt_metal/third_party/umd/tests/cluster_descriptor_examples/blackhole_galaxy.yaml \
         python models/experimental/hy4_preview/fused/serve/agentx/prepare_mtp_shared.py [out]

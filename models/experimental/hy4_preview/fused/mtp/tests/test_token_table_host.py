@@ -103,6 +103,8 @@ def test_a_file_that_is_not_this_table_is_made_again(tmp_path, what):
     elif what == "cut short":
         path.write_bytes(path.read_bytes()[:1000])
     elif what == "a pickle with code":
+        # (SAST: a pickle with code, written on purpose: the loader reads with weights_only=True and must not run it)
+        # bearer:disable python_lang_avoid_pickle
         path.write_bytes(pickle.dumps({"stamp": BI.table_stamp(parts, emb), "table": Runs(str(marker))}))
     else:
         torch.save({"stamp": BI.table_stamp(parts, emb), "table": good[:-1].clone()}, path)
