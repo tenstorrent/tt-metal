@@ -33,8 +33,19 @@ INPUT_TAGGERS = {}
 # 2. SUPPORTED
 # ---------------------------------------------------------------------------
 
+# The kernel copies whole tile pages as stored (page size from
+# buffer_aligned_page_size()), so every tiled dtype moves the same way.
 SUPPORTED = {
-    "dtype": [ttnn.bfloat8_b],
+    "dtype": [
+        ttnn.bfloat8_b,
+        ttnn.bfloat4_b,
+        ttnn.bfloat16,
+        ttnn.float32,
+        ttnn.uint8,
+        ttnn.uint16,
+        ttnn.uint32,
+        ttnn.int32,
+    ],
     "layout": [ttnn.TILE_LAYOUT],
 }
 
@@ -139,17 +150,43 @@ def _check_inputs(input_tensor, memory_config):
 _last_plan = None
 
 
-def _g6_reshard_strict(input_tensor: ttnn.Tensor, memory_config: ttnn.MemoryConfig) -> ttnn.Tensor:
+def g6_reshard(
+    input_tensor: ttnn.Tensor,
+    memory_config: ttnn.MemoryConfig = None,
+    output_tensor: ttnn.Tensor = None,
+    *,
+    output_memory_config: ttnn.MemoryConfig = None,
+) -> ttnn.Tensor:
+    """ttnn.reshard's call forms: (input_tensor, output_memory_config, output_tensor=None);
+    the placement may be passed positionally, as memory_config= or as output_memory_config=."""
+    if memory_config is not None and output_memory_config is not None:
+        raise TypeError("g6_reshard: pass the placement once (memory_config or output_memory_config)")
+    if memory_config is None:
+        memory_config = output_memory_config
+    if memory_config is None:
+        if output_tensor is None:
+            raise TypeError("g6_reshard: missing the output memory config")
+        memory_config = output_tensor.memory_config()
+
     validate(input_tensor, memory_config)
     _check_inputs(input_tensor, memory_config)
 
-    output_tensor = ttnn.allocate_tensor_on_device(
-        input_tensor.shape,
-        input_tensor.dtype,
-        input_tensor.layout,
-        input_tensor.device(),
-        memory_config,
-    )
+    if output_tensor is None:
+        output_tensor = ttnn.allocate_tensor_on_device(
+            input_tensor.shape,
+            input_tensor.dtype,
+            input_tensor.layout,
+            input_tensor.device(),
+            memory_config,
+        )
+    else:
+        if (
+            output_tensor.memory_config() != memory_config
+            or list(output_tensor.shape) != list(input_tensor.shape)
+            or output_tensor.dtype != input_tensor.dtype
+            or output_tensor.layout != input_tensor.layout
+        ):
+            raise ValueError("g6_reshard: output_tensor must match input_tensor and the output memory config")
     if output_tensor.buffer_aligned_page_size() != input_tensor.buffer_aligned_page_size():
         raise RuntimeError("g6_reshard: input and output tile slots differ in size")
 
@@ -168,37 +205,10 @@ def dump_roles(input_tensor, memory_config):
     return describe_plan(input_tensor, memory_config)["roles"]
 
 
-# --- native fallback (2026-12-03) ---
-import functools as _functools
-
-from ttnn.operations._op_contract import ExcludedCell as _ExcludedCell, UnsupportedAxisValue as _UnsupportedAxisValue
-
-# True: a call this op cannot take (refused before any program is built: unsupported dtype, layout, rank, placement, an argument it does not
-# have, ...) runs ttnn's own reshard and returns what ttnn returns, so the op takes every call ttnn takes. False: the strict contract of the
-# golden suite, a refusal raises (the golden suites and the unit tests of this op set it).
-NATIVE_FALLBACK = True
-FALLBACK_CALLS = 0  # calls that ran ttnn's own op
-_FALLBACK_ERRORS = (_ExcludedCell, _UnsupportedAxisValue, ValueError, TypeError, NotImplementedError, AttributeError, KeyError, IndexError)
-
-def _prefer_native(args, kwargs):
-    return False
-
-
-@_functools.wraps(_g6_reshard_strict)
-def g6_reshard(*args, **kwargs):
-    global FALLBACK_CALLS
-    if not NATIVE_FALLBACK:
-        return _g6_reshard_strict(*args, **kwargs)
-    if _prefer_native(args, kwargs):
-        FALLBACK_CALLS += 1
-        return ttnn.reshard(*args, **kwargs)
-    try:
-        return _g6_reshard_strict(*args, **kwargs)
-    except _FALLBACK_ERRORS:
-        FALLBACK_CALLS += 1
-        return ttnn.reshard(*args, **kwargs)
-    except RuntimeError as exc:  # a refusal of this op's own validation, raised before any program is built
-        if not str(exc).startswith("g6_"):
-            raise
-        FALLBACK_CALLS += 1
-        return ttnn.reshard(*args, **kwargs)
+def __getattr__(name):
+    # The native fallback is gone (Refinement 3): every call runs this op's own
+    # program or raises. The golden conftest still saves and restores the old
+    # switch by name, so the removed name reads as "off" instead of raising.
+    if name == "NATIVE_FALLBACK":
+        return False
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

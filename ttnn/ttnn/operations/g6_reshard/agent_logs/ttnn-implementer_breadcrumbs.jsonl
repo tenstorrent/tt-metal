@@ -1,0 +1,1 @@
+{"event":"test_run","status":"pass","tests":"test_g6_reshard_ttnn_calls.py + test_g6_reshard.py 19/19; test_core.py::test_reshard_conv shim answered=2 refused=0; golden -k P or I3 12/12","ts":"2026-12-03T23:52:27+01:00"}

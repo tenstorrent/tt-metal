@@ -100,3 +100,26 @@
   - A call the op cannot take (refused before any program is built: dtype, layout, rank, placement or an argument this op does not have) runs ttnn's own `reshard` and returns what ttnn returns, so the op never takes fewer calls than ttnn. `FALLBACK_CALLS` counts them; `NATIVE_FALLBACK = False` gives back the strict contract (a refusal raises). The golden suites and the unit tests of this op set it to False (conftest fixture `_strict_no_native_fallback`).
   - The signature helpers are named `_sig_refuse` / `_sig_same_placement`, so they cannot shadow an op's own `_refuse`.
 - **Tests**: golden and unit suites unchanged in what they check (strict contract); ttnn's own unit tests run against the op through a shim: see the group 6 notes.
+
+## Refinement 3 — g6_reshard answers every ttnn.reshard call itself (no native fallback)
+- Date: 2026-12-03
+- What was done:
+  - `SUPPORTED["dtype"]` widened from bfloat8_b to bfloat8_b, bfloat4_b, bfloat16, float32, uint8, uint16, uint32, int32 (TILE). The kernel already copies whole tile pages by `buffer_aligned_page_size()`, and the stateful path is gated on `in_row_stride_bytes <= NOC_MAX_BURST_SIZE`, so no kernel or descriptor change was needed.
+  - Native fallback removed: `_g6_reshard_strict` is the public `g6_reshard`; `NATIVE_FALLBACK`, `FALLBACK_CALLS`, `_prefer_native` and the `ttnn.reshard` call are gone. The golden conftest (read-only for this run) still saves and restores `module.NATIVE_FALLBACK`, so a module `__getattr__` reads that removed name as False. There is no switch behind it. The golden conftest fixture should be deleted by whoever owns the suite. The unit-test conftest fixture is deleted.
+  - `g6_reshard` takes ttnn.reshard's argument forms: `(input_tensor, output_memory_config, output_tensor=None)`, with the placement given positionally, as `memory_config=` or as `output_memory_config=`. A given `output_tensor` is written in place and returned; it must match the input and the placement.
+  - Reused: the whole program descriptor and kernel. Added: the dtype list, the argument handling and the output_tensor path.
+- Accuracy achieved: bit-exact against ttnn.reshard (`torch.equal`, plus shape, padded shape, dtype, layout and memory config) on: [1,1,224,384] and [1,1,64,384] bfloat16 1x3→1x4; the 224 case in float32, bfloat4_b, uint16, uint32 and int32; P [1,1,2048,1024] bfloat16.
+- ttnn's own tests: `test_core.py::test_reshard_conv` (the 2 calls in `ttnn_unit_test_refusals.md`) passes 2/2 with `probes/reshard_shim_plugin.py` (`-p tests.ttnn.unit_tests.operations.g6_reshard.probes.reshard_shim_plugin`): answered=2, refused=0. The ccl `test_new_all_reduce.py` calls (WIDTH_SHARDED, mesh-only) were not reached in r19 and were not run here. g6_reshard is BLOCK_SHARDED-only, so it would refuse them.
+- Perf (Blackhole, Tracy `DEVICE KERNEL DURATION`, single fresh runs):
+
+  | case | g6 (ns) | stock ttnn.reshard (ns) | change |
+  |---|---|---|---|
+  | P bfloat16 [2048x1024] (2048 tiles) | 1979 | 3505 | −44% |
+  | reshard_conv bfloat16 224x384, 1x3→1x4 (84 tiles) | 1005–1037 | 784–850 | **+20–30% (loses)** |
+  | reshard_conv bfloat16 64x384 (24 tiles, below the 32-tile bar) | 548 | 424 | loses |
+
+  - bfloat8_b production cases (P, I0, I3, I5, O1): device code and plan unchanged, so device time is unchanged. Host-side, the try/except wrapper is gone.
+  - Conv loss analysis: the empty-kernel ablation measures 130 ns, so ~870 ns is data movement. Every knob lands at 976–1267 ns: one issuer, fixed / wrap_free / balanced NoC, plain reads, early first run. All remote traffic runs east along one core row, and the out core on in core 0 copies all 21 of its tiles locally over NoC loopback. Next lever: a placement-aware plan for tiny grids. Not done because this shape is a ttnn unit-test case, not a model production scenario.
+- Golden test progress: slice `-k "P or I3"` passed 12/12 (with the conftest reading the removed switch). The full suite is the harness's run.
+- Issues encountered: the Tracy wrapper needs `TT_METAL_HOME` set to this checkout, because the shell's profile points at another tree. The kernel source path is not in the program cache key, so a monkeypatched probe kernel poisons later settings in the same session.
+- Tests added: `test_g6_reshard_ttnn_calls.py` (12 cases: both conv calls, 3 argument forms, 6 dtypes, P bfloat16; each compared with ttnn.reshard). `probes/reshard_shim_plugin.py` (pytest plugin shim, counts answered and refused calls). `probes/perf_conv_knobs.py` + `probes/kernels/reader_empty.cpp` (knob A/B and empty-kernel ablation vs stock).

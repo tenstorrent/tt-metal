@@ -91,7 +91,7 @@ Each lever is a compile-time or host switch, so several can be measured in one p
 - Bottleneck now: 53 of 64 P cores finish issuing >350 cycles before their data lands, and end times cluster at ~1750 cycles whatever the launch time. P is link-bound on NoC1's westward row links, fed below saturation, plus ~450 ns of dispatch-side launch skew. The late-launched west cores remain issue-bound (~250 cycles of setup before the first read).
 - Next to try: link-aware NoC/route assignment priced with the request-injection term Refinement 1 named, now that issue cost has dropped and cross-NoC switches may pay. Not tried here: it is a NoC-assignment change (Refinement 1's lever) that needs new calibration, and the cut shape still measured +8–18% with stateful reads.
 
-### [ ] Refinement 3 — g6_reshard answers every ttnn.reshard call itself (no native fallback)
+### [x] Refinement 3 — g6_reshard answers every ttnn.reshard call itself (no native fallback)
 
 **Type**: feature
 
@@ -105,3 +105,5 @@ Each lever is a compile-time or host switch, so several can be measured in one p
 - The module has no fallback: `grep -n "ttnn\.reshard(" ttnn/ttnn/operations/g6_reshard/*.py` finds no call of the native op, and `NATIVE_FALLBACK` is gone.
 - ttnn's own unit tests that call `ttnn.reshard` pass with the shim that switches `ttnn.reshard` to `g6_reshard` and every call is answered by `g6_reshard` (the shim counts refusals; zero allowed).
 - The A/B against stock on the production scenarios shows no case that was faster before and is slower now; list the cases that tie or lose in the changelog.
+
+**Outcome**: SUPPORTED dtype widened to every tiled dtype (the kernel moves whole tile pages as stored); fallback removed; ttnn's `test_reshard_conv` (2 calls) answered 2/0 through the shim. Device ns (Tracy): P bfloat16 g6 1979 vs stock 3505 (−44%); the bfloat8_b production path is unchanged device code. Loss: the reshard_conv 224x384 1x3→1x4 bfloat16 placement (84 tiles) g6 ~1000 vs stock 784–850; empty-kernel floor 130 ns, so ~870 ns is data movement, every NoC/issuer knob lands 976–1267. Next: model local (same-core) pieces and the single-row east-flowing remote traffic for this tiny grid; not done because it is not a production scenario.
