@@ -75,6 +75,9 @@ def sumsq(x: ttnn.Tensor) -> ttnn.Tensor:
 _MM_ENV = os.environ.get("MAGI2_MM", "1")
 MM = {"narrow": _MM_ENV in ("1", "narrow"), "wide": _MM_ENV in ("1", "wide")}
 _MM_BAD: set = set()  # shapes a config was rejected for (auto config from then on)
+# Low-precision configuration (MAGI2_LP_MM=1, set_low_precision): the MM blockings for bf8 weights too (off: ttnn's
+# auto config for bf8 weights, see `matmul`)
+MM_BF8 = {"on": False}
 _TILE_BYTES = {ttnn.bfloat16: 2048, ttnn.float32: 4096, ttnn.bfloat8_b: 1088}
 _NARROW_L1 = 640 << 10  # CB budget per core of a narrow config
 # Row-parallel linears and their reduce-scatter as one fused op (MeshLayout.linear_all_reduce, tt_dit's v2.3 MMRS rule
@@ -147,7 +150,7 @@ def matmul(x: ttnn.Tensor, w: ttnn.Tensor, *, compute, dtype, bias: ttnn.Tensor 
     w_flat = all(d == 1 for d in ws[:-2])
     # bf8 weights (low-precision configuration only) keep ttnn's auto config: with the MM blockings the LP audio
     # drifted from lossless (one-step cond audio PCC 0.983 vs 0.996 with MAGI2_MM=0, jobs 250192 / 250257)
-    if (bias is None and w_flat and w.dtype != ttnn.bfloat8_b and x.layout == ttnn.TILE_LAYOUT
+    if (bias is None and w_flat and (w.dtype != ttnn.bfloat8_b or MM_BF8["on"]) and x.layout == ttnn.TILE_LAYOUT
             and not x.memory_config().is_sharded()):  # fmt: skip
         kind = "narrow" if n_t <= 4 else "wide"
         key = (kind, tuple(xs), tuple(ws), x.dtype, w.dtype, dtype)

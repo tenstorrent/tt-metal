@@ -26,7 +26,7 @@ import ttnn
 from .mhc_mix import KERNEL_DIR, TILE
 
 CB_XRM, CB_GU, CB_DN, CB_X, CB_H, CB_PART, CB_PLAN, CB_CNT, CB_IDX, CB_OUT = 0, 1, 2, 3, 4, 5, 6, 7, 8, 16
-BF16_TILE, F32_TILE = TILE * TILE * 2, TILE * TILE * 4
+BF16_TILE, F32_TILE, BF8_TILE = TILE * TILE * 2, TILE * TILE * 4, TILE * TILE + 64
 # nb: hidden tiles per weight block; mt: row tiles per unit (L1 bound); xrows: x tile-rows the reader may stage ahead
 CFG = {
     "nb": int(os.environ.get("MAGI2_EXPK_NB", "4")),
@@ -45,10 +45,11 @@ def _layouts(tensors) -> str:
 
 
 def prepare_weights(w_gate: ttnn.Tensor, w_up: ttnn.Tensor, w_down_t: ttnn.Tensor, groups: int, d: int, inter: int,
-                    nb: int | None = None) -> tuple[ttnn.Tensor, ttnn.Tensor]:  # fmt: skip
+                    nb: int | None = None, dtype=ttnn.bfloat16) -> tuple[ttnn.Tensor, ttnn.Tensor]:  # fmt: skip
     """Row-major [.., groups * d, inter] gate / up / down-transposed weights (per device) -> the kernel's layout:
     gu TILE [groups * J * d, 2 * nb * 32]: row tile (g * J + j) * (d / 32) + k, column tiles gate, up of hidden tile
-    j * nb + 0, then of j * nb + 1, ...; dn TILE [groups * inter, d] (down, hidden rows)."""
+    j * nb + 0, then of j * nb + 1, ...; dn TILE [groups * inter, d] (down, hidden rows). `dtype`: bfloat16, or
+    bfloat8_b (low-precision configuration: half the weight bytes)."""
     nb = nb or CFG["nb"]
     ht = inter // TILE
     assert ht % nb == 0 and nb % 2 == 0, (inter, nb)
@@ -61,26 +62,38 @@ def prepare_weights(w_gate: ttnn.Tensor, w_up: ttnn.Tensor, w_down_t: ttnn.Tenso
     gu = ttnn.to_layout(ttnn.reshape(gu, [groups * j * d, nb * 2 * TILE]), ttnn.TILE_LAYOUT)
     dn = ttnn.to_layout(ttnn.reshape(w_down_t, [groups, d, inter]), ttnn.TILE_LAYOUT)
     dn = ttnn.reshape(ttnn.transpose(dn, -2, -1), [groups * inter, d])
+    if dtype != ttnn.bfloat16:
+        gu8, dn8 = ttnn.typecast(gu, dtype), ttnn.typecast(dn, dtype)
+        ttnn.deallocate(gu)
+        ttnn.deallocate(dn)
+        gu, dn = gu8, dn8
     return gu, dn
 
 
 def routed_experts(x_rm: ttnn.Tensor, x_row_index: ttnn.Tensor, counts: ttnn.Tensor, gu: ttnn.Tensor,
-                   dn: ttnn.Tensor, n: int, groups: int) -> ttnn.Tensor:  # fmt: skip
+                   dn: ttnn.Tensor, n: int, groups: int, fidelity=None) -> ttnn.Tensor:  # fmt: skip
     """x_rm [rows, d] bf16 row-major, x_row_index [1, groups * n] uint32 row-major, counts [1, groups] uint32
-    row-major, gu / dn from prepare_weights -> y [groups * n, d] bf16 row-major in DRAM (region g at g * n)."""
+    row-major, gu / dn from prepare_weights (bf16, or bfloat8_b in the low-precision configuration) -> y
+    [groups * n, d] bf16 row-major in DRAM (region g at g * n). `fidelity`: the matmuls' math fidelity (default
+    HiFi4, lossless; lower only in the low-precision configuration)."""
     d = x_rm.shape[-1]
     inter = dn.shape[0] // groups
     nb, mt_max, xrows, wcost, il = gu.shape[-1] // (2 * TILE), CFG["mt"], CFG["xrows"], CFG["wcost"], CFG["il"]
+    fidelity = ttnn.MathFidelity.HiFi4 if fidelity is None else fidelity
     assert x_rm.dtype == ttnn.bfloat16 and x_rm.layout == ttnn.ROW_MAJOR_LAYOUT, (x_rm.dtype, x_rm.layout)
-    assert gu.dtype == ttnn.bfloat16 and dn.dtype == ttnn.bfloat16
+    assert gu.dtype == dn.dtype and gu.dtype in (ttnn.bfloat16, ttnn.bfloat8_b), (gu.dtype, dn.dtype)
     assert d % TILE == 0 and inter % (TILE * nb) == 0
     device = x_rm.device()
     y = ttnn.allocate_tensor_on_device(ttnn.Shape([groups * n, d]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, device,
                                        ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
     io = [x_rm, x_row_index, counts, gu, dn, y]
-    # The accessors' compile-time args depend on each tensor's memory config: part of the key and the program hash
+    # The accessors' compile-time args depend on each tensor's memory config: part of the key and the program hash.
+    # Weight dtype and fidelity are appended only when not the lossless ones (the lossless key / hash as before).
+    lp = () if (gu.dtype, fidelity) == (ttnn.bfloat16, ttnn.MathFidelity.HiFi4) else (str(gu.dtype), str(fidelity))
     key = (id(device), groups, n, d, inter, nb, mt_max, x_rm.shape[0], xrows, wcost, il, CFG["noact"], _layouts(io))
-    kernels, cbs, phash = _PROGRAMS.get(key) or _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il)
+    key += lp
+    kernels, cbs, phash = _PROGRAMS.get(key) or _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il,
+                                                        fidelity)  # fmt: skip
     kernels[0].common_runtime_args = [t.buffer_address() for t in io[:5]]
     kernels[1].common_runtime_args = [y.buffer_address()]
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
@@ -319,8 +332,10 @@ def combine_idx(y: ttnn.Tensor, wl: ttnn.Tensor, tables, slots: int) -> ttnn.Ten
     return ttnn.generic_op(io, program)
 
 
-def _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il):
+def _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il, fidelity):
     x_rm, x_row_index, counts, gu, dn, y = io
+    wdt = gu.dtype
+    w_tile = BF8_TILE if wdt == ttnn.bfloat8_b else BF16_TILE
     device = x_rm.device()
     grid = device.compute_with_storage_grid_size()
     ncores = grid.x * grid.y
@@ -331,7 +346,7 @@ def _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il):
         ("EX_G", str(groups)), ("EX_N", str(n)), ("EX_DT", str(dt)), ("EX_NB", str(nb)), ("EX_J", str(ht // nb)),
         ("EX_MTMAX", str(mt_max)), ("EX_NCORES", str(ncores)), ("EX_GRID_Y", str(grid.y)),
         ("EX_PLAN_CAP", str(plan_cap)), ("EX_IDX_BYTES", str(groups * n * 4)), ("EX_WCOST", str(wcost)), ("EX_IL", str(il)), ("EX_NOACT", str(CFG["noact"])),
-        ("EX_XN", str(x_rm.shape[0])),
+        ("EX_XN", str(x_rm.shape[0])), ("EX_WTILE", str(w_tile)),
     ]  # fmt: skip
 
     def cb(index, pages, dtype, page):
@@ -347,8 +362,8 @@ def _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il):
     gu_tiles, dn_tiles = dt * 2 * nb, nb * dt
     cbs = [
         cb(CB_XRM, xrows * dt, ttnn.bfloat16, BF16_TILE),
-        cb(CB_GU, 2 * gu_tiles, ttnn.bfloat16, BF16_TILE),
-        cb(CB_DN, 2 * dn_tiles, ttnn.bfloat16, BF16_TILE),
+        cb(CB_GU, 2 * gu_tiles, wdt, w_tile),
+        cb(CB_DN, 2 * dn_tiles, wdt, w_tile),
         cb(CB_X, mt_max * dt, ttnn.bfloat16, BF16_TILE),
         cb(CB_H, (2 if il else 1) * mt_max * nb, ttnn.bfloat16, BF16_TILE),
         cb(CB_PART, mt_max * dt, ttnn.float32, F32_TILE),
@@ -362,7 +377,7 @@ def _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il):
     reader_ct += acc(gu) + acc(dn)
     writer_ct = [CB_OUT, CB_PLAN] + acc(y)
     compute_ct = [CB_XRM, CB_GU, CB_DN, CB_X, CB_H, CB_PART, CB_OUT, CB_PLAN]
-    compute_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+    compute_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, fp32_dest_acc_en=True)
     modes = [ttnn.UnpackToDestMode.Default] * 64
     modes[CB_PART] = ttnn.UnpackToDestMode.UnpackToDestFp32  # fp32 partials straight to dest (no tf32 srcA)
     compute_cfg.unpack_to_dest_mode = modes

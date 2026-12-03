@@ -37,7 +37,7 @@ void kernel_main() {
     constexpr auto dn_args = TensorAccessorArgs<gu_args.next_compile_time_args_offset()>();
 
     constexpr uint32_t ROW_BYTES = EX_DT * 32 * 2;  // one bf16 row of x / y
-    constexpr uint32_t TILE_BYTES = 32 * 32 * 2;
+    constexpr uint32_t TILE_BYTES = EX_WTILE;  // weight tile: bf16 2048, bfloat8_b 1088 (low-precision configuration)
     constexpr uint32_t GU_TILES = EX_DT * 2 * EX_NB;
     constexpr uint32_t DN_TILES = EX_NB * EX_DT;
     constexpr uint32_t HT = EX_NB * EX_J;  // hidden tiles

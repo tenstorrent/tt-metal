@@ -457,6 +457,9 @@ class CoreMultiHeadMoE(Module):
         self.fused_experts = os.environ.get("MAGI2_FUSED_EXPERTS", "1") == "1"
         # low-precision configuration: the fused op's fast mode (LoFi, bf16 DEST, bf8 x / hidden); None = precise
         self.fused_compute = None
+        # low-precision configuration: routed experts on the expert kernel (bf8 weights as bf8_experts) at this
+        # fidelity instead of the fused op; None = the fused op (as before)
+        self.lp_expk_fidelity = None
         self._fused_w: list[list[ttnn.Tensor]] | None = None
         self._expk_w: tuple[ttnn.Tensor, ttnn.Tensor] | None = None  # expert kernel weights (_expk_weights)
 
@@ -522,16 +525,31 @@ class CoreMultiHeadMoE(Module):
 
     def _expk_weights(self) -> tuple[ttnn.Tensor, ttnn.Tensor]:
         """The expert kernel's gate / up (interleaved, hidden-blocked) and down weights (expert_kernel.prepare_weights),
-        made once."""
-        if self._expk_w is not None and self._expk_w[0].shape[-1] != 64 * expert_kernel.CFG["nb"]:
-            for t in self._expk_w:  # made for another hidden block size
+        made once (bfloat8_b with bf8_experts)."""
+        dtype = ttnn.bfloat8_b if self.bf8_experts else ttnn.bfloat16
+        if self._expk_w is not None and (self._expk_w[0].shape[-1] != 64 * expert_kernel.CFG["nb"]
+                                         or self._expk_w[0].dtype != dtype):  # fmt: skip
+            for t in self._expk_w:  # made for another hidden block size / dtype
                 ttnn.deallocate(t)
             self._expk_w = None
+        if self._fused_w is not None:  # the fused op's copy (an earlier low-precision setting): DRAM
+            for ws in self._fused_w:
+                for t in ws:
+                    ttnn.deallocate(t)
+            self._fused_w = None
         if self._expk_w is None:
             hl, ec, d, inter = self.local_heads, self.local_experts, self.d, self.inter
             self._expk_w = expert_kernel.prepare_weights(self.w_gate.data, self.w_up.data, self.w_down_t.data,
-                                                         hl * ec, d, inter)  # fmt: skip
+                                                         hl * ec, d, inter, dtype=dtype)  # fmt: skip
         return self._expk_w
+
+    def _use_expk(self) -> bool:
+        """Routed experts on the expert kernel: lossless (precise, bf16), or the low-precision configuration with
+        lp_expk_fidelity set (also with MAGI2_EXPERT_KERNEL=0, which then sets the lossless path only); else the
+        fused op."""
+        if self.lp_expk_fidelity is not None:
+            return True
+        return EXPERT_KERNEL["on"] and self.fused_compute is None and not self.bf8_experts
 
     @staticmethod
     def _activation_swiglu_oai():
@@ -583,9 +601,14 @@ class CoreMultiHeadMoE(Module):
         """The routed expert rows [g_count * n, d] bf16 row-major (region g at g * n): the expert kernel, or the fused
         op (also in the low-precision configuration)."""
         g_count = self.local_heads * self.local_experts
-        if EXPERT_KERNEL["on"] and self.fused_compute is None and not self.bf8_experts:
+        if self._use_expk():
             gu, dn = self._expk_weights()
-            return expert_kernel.routed_experts(x_rm, x_row_index, counts, gu, dn, n, g_count)
+            return expert_kernel.routed_experts(x_rm, x_row_index, counts, gu, dn, n, g_count,
+                                                fidelity=self.lp_expk_fidelity)  # fmt: skip
+        if self._expk_w is not None:  # the expert kernel's copy (an earlier setting): DRAM
+            for t in self._expk_w:
+                ttnn.deallocate(t)
+            self._expk_w = None
         idx_table, offsets = self._fused_consts(n)[:2]
         w_g, w_u, w_d = self._fused_weights()
         return ttnn.experimental.deepseek_prefill.unified_routed_expert_moe(
@@ -1005,8 +1028,7 @@ class CoreMultiHeadMoE(Module):
         transfer, no new persistent tensor): it can run inside a captured trace. The fused-expert path has no host
         transfer at all: traceable once its weights and per-n constants exist (made by an untraced call)."""
         if self.fused_experts:
-            expk = EXPERT_KERNEL["on"] and self.fused_compute is None and not self.bf8_experts
-            weights = self._expk_w if expk else self._fused_w
+            weights = self._expk_w if self._use_expk() else self._fused_w
             return weights is not None and ("fused_consts", n) in self._consts
         st = self.spec.get(n)
         return (self.speculate and st is not None and self.ranked is not None and st["order"] is self.ranked["order"]
@@ -1412,6 +1434,7 @@ class MultiHeadMoELayer(Module):
         self.shared_expert_fc2 = MagiLinear(shared, HIDDEN, layout=layout, mode="row")
         self.modality_specific_shared_expert_fc2 = MagiLinear(shared, HIDDEN, layout=layout, mode="row", num_modality=3)
         self.swiglu_kw: dict = {}  # low-precision configuration: swiglu7_halves' dtype / f32 (shared experts)
+        self.lp_kcat = False  # low-precision configuration: the MoE output K-concat (MOE_KCAT) with bf8 weights too
 
     def _swiglu(self, h: ttnn.Tensor) -> ttnn.Tensor:
         if FAST_SUBLAYERS:
@@ -1427,7 +1450,8 @@ class MultiHeadMoELayer(Module):
         lins = (self.merge_linear, self.shared_expert_fc2, self.modality_specific_shared_expert_fc2)
         return (MOE_KCAT["on"] and MOE_SUM_AR["on"] and FAST_SUBLAYERS and lm.ELTWISE["on"] and masks is not None
                 and len(masks) >= 3 and self.modality_specific_shared_expert_fc2.uses_kcat(masks)
-                and all(lin.weight.data.dtype == ttnn.bfloat16 for lin in lins))  # fmt: skip
+                and (all(lin.weight.data.dtype == ttnn.bfloat16 for lin in lins)
+                     or (self.lp_kcat and all(lin.weight.data.dtype == ttnn.bfloat8_b for lin in lins))))  # fmt: skip
 
     def _sum_weight(self) -> ttnn.Tensor:
         """[merge; shared fc2; modality fc2 (K-concatenated)] stacked along K: [768 + 320 + 3 * 320, 3072] per device,
@@ -2240,12 +2264,12 @@ class Magi2PreviewTransformer(Module):
         """The expert kernel's gate / up and down weights of every MoE layer (CoreMultiHeadMoE._expk_weights), made
         now and followed by one device sync, instead of on each layer's first call: the first denoising step then
         does no weight preparation in front of the kernels (MAGI2_EXPK_PREBUILD=0: on the first call, as before).
-        Returns the number of layers prepared."""
-        if os.environ.get("MAGI2_EXPK_PREBUILD", "1") == "0" or not EXPERT_KERNEL["on"]:
+        Returns the number of layers prepared. Also for the low-precision configuration on the expert kernel (bf8)."""
+        if os.environ.get("MAGI2_EXPK_PREBUILD", "1") == "0":
             return 0
         count = 0
         for module in self._all_modules():
-            if isinstance(module, CoreMultiHeadMoE) and module.fused_compute is None and not module.bf8_experts:
+            if isinstance(module, CoreMultiHeadMoE) and module._use_expk():
                 module._expk_weights()
                 count += 1
         if count:
@@ -2401,12 +2425,15 @@ class Magi2PreviewTransformer(Module):
                     router_matmul=get("ROUTER", "1") == "1", expert_fidelity=fid("EXPERT_FIDELITY", "LoFi"),
                     fused=get("FUSED", "1") == "1", fused_norm=opt("FUSED_NORM"), fused_qk=opt("FUSED_QK", "0"),
                     bf16_swiglu=get("BF16_SWIGLU", "0") == "1",
-                    bf8_hidden=get("BF8_HIDDEN", "0") == "1", sdpa_fidelity=fid("SDPA"))  # fmt: skip
+                    bf8_hidden=get("BF8_HIDDEN", "0") == "1", sdpa_fidelity=fid("SDPA"),
+                    expk_fidelity=fid("EXPK", "HiFi4") if get("EXPK", "HiFi4") != "0" else None,
+                    moe_kcat=get("KCAT", "1") == "1", mm_bf8=get("MM", "0") == "1")  # fmt: skip
 
     def set_low_precision(self, *, fidelity=ttnn.MathFidelity.HiFi2, bf8_weights: bool = True,
                           router_matmul: bool = False, expert_fidelity=None, fused: bool = False, fused_norm=None,
                           fused_qk=None, bf16_swiglu: bool = False, bf8_hidden: bool = False,
-                          sdpa_fidelity=None) -> None:  # fmt: skip
+                          sdpa_fidelity=None, expk_fidelity=None, moe_kcat: bool = False,
+                          mm_bf8: bool = False) -> None:  # fmt: skip
         """The lossy low-precision configuration (separate from the lossless default): the bf16 linears (attention,
         MLP, MoE split / merge / shared experts) and the routed experts at `fidelity` (fp32 accumulation kept), their
         weights in bfloat8_b. Router, mHC, norms, RoPE, adapters (fp32) and attention stay as they are, unless:
@@ -2418,7 +2445,13 @@ class Magi2PreviewTransformer(Module):
         `fused_norm` / `fused_qk`: either part alone (None = `fused`);
         `bf16_swiglu`: dense MLP / shared expert swiglu math in bf16 (no fp32 typecast);
         `bf8_hidden`: dense MLP / shared expert swiglu outputs (the down projections' inputs) in bfloat8_b;
-        `sdpa_fidelity`: attention at this fidelity (default HiFi2).
+        `sdpa_fidelity`: attention at this fidelity (default HiFi2);
+        `expk_fidelity`: the routed experts on the expert kernel (expert_kernel.py, bf8 weights with `bf8_weights`,
+        fp32 dest / partials) at this fidelity instead of the fused op (`expert_fidelity` then applies to the
+        tiered path only). MAGI2_LP_EXPK=HiFi4 (default; HiFi2 / LoFi no faster) / HiFi2 / LoFi,
+        0 = the fused op; `moe_kcat`: the MoE output linears as one K-concatenated matmul (MOE_KCAT) with bf8 weights
+        too (MAGI2_LP_KCAT=1, default);
+        `mm_bf8`: the MM matmul blockings for bf8 weights too (MAGI2_LP_MM; process-wide, off when LP is off).
         May be called again with other settings (bf8 weights, once set, stay bf8)."""
         dev = self.layout.mesh_device
         expert_fidelity = fidelity if expert_fidelity is None else expert_fidelity  # (LoFi is 0: no `or`)
@@ -2432,6 +2465,9 @@ class Magi2PreviewTransformer(Module):
         sdpa_cfg = mk(sdpa_fidelity, False)
         swiglu_kw = {"dtype": ttnn.bfloat8_b if bf8_hidden else ttnn.bfloat16, "f32": not bf16_swiglu}
         self.release_trace()  # captured with the previous settings
+        from . import layers_magi2 as lm
+
+        lm.MM_BF8["on"] = mm_bf8
 
         def walk(m):
             yield m
@@ -2455,6 +2491,7 @@ class Magi2PreviewTransformer(Module):
                     mod._drop_fused()
                 mod.expert_compute, mod.bf8_experts, mod.router_matmul = expert_cfg, bf8_weights, router_matmul
                 mod.fused_compute = fused_cfg
+                mod.lp_expk_fidelity = expk_fidelity
             elif isinstance(mod, MultiModalityRMSNorm):
                 mod.lp_fused = fused_norm
             elif isinstance(mod, PreviewAttention):
@@ -2462,10 +2499,14 @@ class Magi2PreviewTransformer(Module):
                 mod.sdpa_compute = sdpa_cfg
             elif isinstance(mod, (PreviewMLP, MultiHeadMoELayer)):
                 mod.swiglu_kw = swiglu_kw
+                if isinstance(mod, MultiHeadMoELayer):
+                    mod.lp_kcat = moe_kcat
         self.low_precision = {"fidelity": str(fidelity), "bf8_weights": bf8_weights, "router_matmul": router_matmul,
                               "expert_fidelity": str(expert_fidelity), "fused_experts_fast": fused_cfg is not None,
                               "fused_norm": fused_norm, "fused_qk": fused_qk, "bf16_swiglu": bf16_swiglu, "bf8_hidden": bf8_hidden,
-                              "sdpa_fidelity": str(sdpa_fidelity)}  # fmt: skip
+                              "sdpa_fidelity": str(sdpa_fidelity),
+                              "expk_fidelity": None if expk_fidelity is None else str(expk_fidelity),
+                              "moe_kcat": moe_kcat, "mm_bf8": mm_bf8}  # fmt: skip
         logger.info(f"preview DiT low-precision configuration: {self.low_precision}")
 
     def moes(self) -> list[CoreMultiHeadMoE]:
