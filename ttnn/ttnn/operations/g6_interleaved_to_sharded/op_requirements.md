@@ -126,3 +126,18 @@ No SUPPORTED change.
 - **`bank_stagger`.** Built, measured flat/worse, parked at False.
 - **What binds now.** Per-RISC issue at ~44 ns/read (CPU: address math + NIU register writes; the poll is only ~5 ns/read), plus one DRAM round trip, plus launch skew.
 - **Next to try.** Blend the even and contention weights; the 1x8 column is 985 ns against 912 ns for an even split. Not done because it does not move p1, whose split is 3/2 either way.
+
+### [ ] Refinement 3 — g6_interleaved_to_sharded answers every ttnn.interleaved_to_sharded call itself (no native fallback)
+
+**Type**: feature
+
+**Goal**: `g6_interleaved_to_sharded` must take every call that ttnn's own unit tests make to `ttnn.interleaved_to_sharded` and return what `ttnn.interleaved_to_sharded` returns (values, shape, padded shape, dtype, layout, memory config, tensor topology), with its own program(s), and never by running `ttnn.interleaved_to_sharded` or another native ttnn op. The first measurement (run r19, native fallback switched off) found 447 of 447 calls refused, in 15 different reasons; they are listed with their counts in `ttnn_unit_test_refusals.md` in this op's folder. Today the public `g6_interleaved_to_sharded` entry point only looks complete because it falls back to `ttnn.interleaved_to_sharded` when its strict entry point (`_g6_interleaved_to_sharded_strict`) refuses.
+
+**Task**: read `ttnn_unit_test_refusals.md` and ttnn's tests for the op (`tests/ttnn/unit_tests/operations/**/test_*interleaved_to_sharded*.py` and every other test that calls `ttnn.interleaved_to_sharded`), then widen the op until none of those calls is refused: every dtype, layout, rank, shape, memory placement (interleaved, sharded, DRAM, L1), argument and keyword form that ttnn's tests use. Widen SUPPORTED in the contract and the golden suite (cases that are expected refusals today become supported cases with bit-exact or tolerance checks as ttnn's tests do). Where ttnn returns a view or the input itself (no device program), return the same. Keep every case that is faster than stock faster than stock; a new path must be as fast as stock or faster on the production scenarios of the models, and the flagged perf case must not regress. Then remove the native fallback: the public `g6_interleaved_to_sharded` is the strict entry point (delete `NATIVE_FALLBACK`, `FALLBACK_CALLS` and the `ttnn.interleaved_to_sharded` call).
+
+**Done when**:
+- A new unit test `test_g6_interleaved_to_sharded_ttnn_calls.py` replays every call form of `ttnn_unit_test_refusals.md` (shape, dtype, layout, memory config, arguments) and compares with `ttnn.interleaved_to_sharded` run on the same input; it fails before the change and passes after.
+- The golden suite and the unit tests of `g6_interleaved_to_sharded` pass on healthy chips (reset the chips first).
+- The module has no fallback: `grep -n "ttnn\.interleaved_to_sharded(" ttnn/ttnn/operations/g6_interleaved_to_sharded/*.py` finds no call of the native op, and `NATIVE_FALLBACK` is gone.
+- ttnn's own unit tests that call `ttnn.interleaved_to_sharded` pass with the shim that switches `ttnn.interleaved_to_sharded` to `g6_interleaved_to_sharded` and every call is answered by `g6_interleaved_to_sharded` (the shim counts refusals; zero allowed).
+- The A/B against stock on the production scenarios shows no case that was faster before and is slower now; list the cases that tie or lose in the changelog.
