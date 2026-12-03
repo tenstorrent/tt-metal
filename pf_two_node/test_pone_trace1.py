@@ -125,9 +125,15 @@ def test_pone_trace1(mesh_device, device_params):
             def fwd():
                 if getattr(state, "memo", None) is not None:
                     state.memo.clear()
+                model.steady_state(
+                    start
+                )  # (host only: every run takes the kept-tail carry path, as test_pone_time's runs)
                 h = h0
                 for i in sub:
                     h2 = model.layer(i, h, start, state)
+                    if not isinstance(getattr(h2, "streams", h2), ttnn.Tensor):  # decode skip: layer 20 = KV head only
+                        model.free(h2) if hasattr(h2, "tensors") else None
+                        continue  # (a Skipped marker: keep the last real output)
                     if h is not h0:
                         model.free(h)
                     h = h2
