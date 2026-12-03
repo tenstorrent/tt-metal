@@ -203,13 +203,8 @@ ttnn::device_operation::ProgramArtifacts TypecastProgramFactory::create_program_
     };
 
     Group<KernelSpec> kernels = {reader, writer, compute};
-    Group<WorkUnitSpec> work_units;
-    work_units.push_back(
-        WorkUnitSpec{.name = "typecast_group_1", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = core_group_1});
-    if (!core_group_2.ranges().empty()) {
-        work_units.push_back(WorkUnitSpec{
-            .name = "typecast_group_2", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = core_group_2});
-    }
+    Group<WorkUnitSpec> work_units = {
+        WorkUnitSpec{.name = "typecast", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = all_cores}};
 
     // Convert CoreRangeSet to vector of cores in the correct order
     // Use row_wise=true for row-major layout to match row distribution, false for tile layout
