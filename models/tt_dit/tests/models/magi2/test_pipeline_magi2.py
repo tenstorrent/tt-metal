@@ -708,6 +708,64 @@ def test_preview_layer_profile(mesh_device):
 
 @MESH
 @pytest.mark.timeout(900)
+def test_sdpa_ab_step_time(mesh_device):
+    """Same-job A/B of the ring SDPA config: one CFG step (cond + uncond in one pass, untraced) at each clip length in
+    MAGI2_AB_SECONDS (default "1,10": test and full size), real weights, random text features; the fixed config
+    (MAGI2_SDPA unset: 128 / 256) vs auto (sdpa_auto_chunks, k MAGI2_AB_SDPA_K, default 512), off / on / off.
+    Outputs on vs off: PCC and max diff. Writes sdpa_ab.json."""
+    pipe = Magi2Pipeline(mesh_device, _ckpt())
+    pipe.load_transformer(os.environ.get("MAGI2_DIT_CACHE"))
+    model, cfg = pipe.transformer, pipe.config
+    model.speculate, model.trace = False, False
+    attns = [layer.attention for layer in model.block.layers]
+    k_auto = int(os.environ.get("MAGI2_AB_SDPA_K", "512"))
+
+    def set_auto(on):
+        for a in attns:
+            a.sdpa_auto, a.sdpa_auto_k, a._sdpa_configs = on, k_auto, {}
+
+    summary = {}
+    for seconds in [float(s) for s in os.environ.get("MAGI2_AB_SECONDS", "1,10").split(",") if s]:
+        (t_len, h, w), n_audio = pipe.latent_shape(seconds, WIDTH, HEIGHT)
+        gen = torch.Generator().manual_seed(SEED)
+        texts = [torch.randn(n, 5120, generator=gen) * 0.5 for n in TEXT_TOKENS]
+        tv = torch.randn(t_len * h * w, cfg.z_dim, generator=gen)
+        ta = torch.randn(n_audio, cfg.audio_channels, generator=gen)
+        seqs = [model.sequence((t_len, h, w), n_audio, n) for n in TEXT_TOKENS]
+        rows = [model.prepare_text(s, x) for s, x in zip(seqs, texts)]
+        pair, pair_rows = PreviewSequencePair(*seqs), model.pair_text_rows(rows)
+
+        def step():
+            t0 = time.time()
+            out = model.forward_cfg(pair, pair_rows, tv, ta, 500.0)
+            ttnn.synchronize_device(mesh_device)
+            return time.time() - t0, out
+
+        res, outs = {"tokens": [s.n for s in seqs], "off": [], "on": []}, {}
+        for on in (False, True, False):
+            set_auto(on)
+            step()  # compile
+            res["on" if on else "off"] += [step()[0] for _ in range(2)]
+            outs.setdefault(on, [tuple(t.clone() for t in o) for o in step()[1]])
+            if on:
+                res["configs"] = {r: [pc.q_chunk_size, pc.k_chunk_size, str(pc.compute_with_storage_grid_size)]
+                                  for r, (pc, _) in attns[0]._sdpa_configs.items()}  # fmt: skip
+        res["pcc_on_vs_off"] = [round(_pcc(a, b), 7) for o1, o2 in zip(outs[True], outs[False]) for a, b in zip(o1, o2)]
+        res["max_diff_on_vs_off"] = [float((a - b).abs().max()) for o1, o2 in zip(outs[True], outs[False])
+                                     for a, b in zip(o1, o2)]  # fmt: skip
+        res["off_min_s"], res["on_min_s"] = min(res["off"]), min(res["on"])
+        summary[str(seconds)] = res
+        logger.info(f"SDPA AB {seconds} s {json.dumps(res, default=str)}")
+    set_auto(False)
+    out_dir = os.environ.get("MAGI2_OUTPUT", "magi2_output")
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, "sdpa_ab.json"), "w") as f:
+        json.dump(summary, f, indent=1, default=str)
+    logger.info(f"SDPA AB SUMMARY {json.dumps(summary, default=str)}")
+
+
+@MESH
+@pytest.mark.timeout(900)
 def test_text_encoder_time(mesh_device):
     """Text encoder load (from its weight cache) and encode time for the test prompts: part of the pipeline test's
     time budget."""
