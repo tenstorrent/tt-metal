@@ -4,11 +4,14 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <iterator>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -19,6 +22,7 @@
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/data_formats/data_format.hpp>
 #include "distributed/mesh_device_impl.hpp"
+#include "common/core_assignment.hpp"
 #include "impl/context/metal_context.hpp"
 #include "impl/context/metal_env_impl.hpp"
 #include "llrt/tt_cluster.hpp"
@@ -127,6 +131,80 @@ TEST_P(OptimalDramWorkers, ReturnsOneValidWorkerPerDramBank) {
     for (auto& [_, dev] : devs) {
         dev->close();
         dev.reset();
+    }
+}
+
+// Wormhole's NOC0 grid (wormhole_b0_80_arch.yaml): DRAM in columns 0 and 5, Tensix in columns 1-4 and 6-9
+// on rows 1-5 and 7-11.
+constexpr uint32_t kWormholeGridX = 10;
+constexpr uint32_t kWormholeGridY = 12;
+const std::vector<uint32_t> kWormholeWorkerX = {1, 2, 3, 4, 6, 7, 8, 9};
+const std::vector<uint32_t> kWormholeWorkerY = {1, 2, 3, 4, 5, 7, 8, 9, 10, 11};
+// The dram_views worker endpoints, one per bank. Both NOCs use the same subchannel.
+const std::vector<CoreCoord> kWormholeDramEndpoints = {
+    {0, 11}, {0, 1}, {0, 5}, {0, 7}, {5, 1}, {5, 11}, {5, 2}, {5, 9}, {5, 8}, {5, 3}, {5, 5}, {5, 7}};
+
+// COL dispatch reserves column 9. With rows 7 and 8 harvested, banks 8 and 11 both move to the free row 4
+// and both land on column 8. Bank 11 takes the nearest free row of that column instead.
+TEST(TensixOptimalDramWorkers, WormholeColDispatchBanksShiftedOntoOneWorkerGetDistinctWorkers) {
+    const std::vector<uint32_t> worker_x = {1, 2, 3, 4, 6, 7, 8};
+    const std::vector<uint32_t> worker_y = {1, 2, 3, 4, 5, 9, 10, 11};
+    const std::vector<CoreCoord> expected_workers = {
+        {1, 11}, {1, 1}, {1, 5}, {4, 2}, {6, 1}, {6, 11}, {6, 2}, {6, 9}, {8, 4}, {6, 3}, {6, 5}, {8, 5}};
+    EXPECT_EQ(
+        get_optimal_dram_to_physical_worker_assignment(
+            ARCH::WORMHOLE_B0, kWormholeDramEndpoints, kWormholeGridX, kWormholeGridY, worker_x, worker_y),
+        expected_workers);
+}
+
+// Every harvest of up to two Tensix rows, with no dispatch cores, a COL dispatch column, or a ROW dispatch row.
+TEST(TensixOptimalDramWorkers, WormholeHarvestsGiveEachBankItsOwnWorker) {
+    std::vector<std::vector<uint32_t>> harvests = {{}};
+    for (size_t i = 0; i < kWormholeWorkerY.size(); ++i) {
+        harvests.push_back({kWormholeWorkerY[i]});
+        for (size_t j = i + 1; j < kWormholeWorkerY.size(); ++j) {
+            harvests.push_back({kWormholeWorkerY[i], kWormholeWorkerY[j]});
+        }
+    }
+    struct Dispatch {
+        const char* name;
+        bool reserves_last_column;
+        bool reserves_last_row;
+    };
+    const std::vector<Dispatch> dispatches = {{"none", false, false}, {"COL", true, false}, {"ROW", false, true}};
+    for (const std::vector<uint32_t>& harvested_rows : harvests) {
+        std::vector<uint32_t> unharvested_y;
+        std::copy_if(
+            kWormholeWorkerY.begin(), kWormholeWorkerY.end(), std::back_inserter(unharvested_y), [&](uint32_t y) {
+                return std::find(harvested_rows.begin(), harvested_rows.end(), y) == harvested_rows.end();
+            });
+        for (const Dispatch& dispatch : dispatches) {
+            std::vector<uint32_t> worker_x = kWormholeWorkerX;
+            std::vector<uint32_t> worker_y = unharvested_y;
+            if (dispatch.reserves_last_column) {
+                worker_x.pop_back();
+            }
+            if (dispatch.reserves_last_row) {
+                worker_y.pop_back();
+            }
+            std::string harvested_names;
+            for (const uint32_t y : harvested_rows) {
+                harvested_names += " " + std::to_string(y);
+            }
+            SCOPED_TRACE("harvested rows:" + harvested_names + ", dispatch " + dispatch.name);
+
+            const std::vector<CoreCoord> workers = get_optimal_dram_to_physical_worker_assignment(
+                ARCH::WORMHOLE_B0, kWormholeDramEndpoints, kWormholeGridX, kWormholeGridY, worker_x, worker_y);
+            ASSERT_EQ(workers.size(), kWormholeDramEndpoints.size());
+            EXPECT_EQ(std::set<CoreCoord>(workers.begin(), workers.end()).size(), workers.size())
+                << "two DRAM banks share an optimal worker core";
+            for (const CoreCoord& worker : workers) {
+                EXPECT_NE(std::find(worker_x.begin(), worker_x.end(), worker.x), worker_x.end())
+                    << "worker (" << worker.x << ", " << worker.y << ") is off the worker columns";
+                EXPECT_NE(std::find(worker_y.begin(), worker_y.end(), worker.y), worker_y.end())
+                    << "worker (" << worker.x << ", " << worker.y << ") is off the worker rows";
+            }
+        }
     }
 }
 
