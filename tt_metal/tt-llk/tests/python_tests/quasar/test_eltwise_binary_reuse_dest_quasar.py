@@ -9,6 +9,7 @@ from helpers.constraints import (
     REUSE_DEST_MATH_OPS,
     get_valid_math_fidelities,
 )
+from helpers.data_format_inference import infer_unpack_out
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generator.heavyweight.mismatch import describe_mismatch
 from helpers.golden_generator.heavyweight.operations import (
@@ -227,6 +228,12 @@ def test_eltwise_binary_reuse_dest_quasar(
             [src_A_t, src_B_t],
             formats.input_format,
             formats.output_format,
+            # A Float32 input does not name its own register family, so the
+            # golden refuses to guess it. Read it off the same rule the kernel
+            # was configured from rather than restating the answer here.
+            dest_format=infer_unpack_out(
+                formats.input_format, formats.output_format, DestAccumulation.No
+            ),
             inner_dim=inner_dim,
             output_tiles_in_block=output_tiles_in_block,
             num_faces=num_faces,
