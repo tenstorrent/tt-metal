@@ -180,7 +180,19 @@ def test_pone_runtime_trace(mesh_device, device_params, monkeypatch):
         rec["t1_ms"] = w_t1
         rec["t1_equal"] = same(t1, e2)
         t2, w_t2 = request("T2")
-        rec["host_state_vs_eager"] = HD.diff(h_e2, host_state())
+        h_t2 = host_state()
+        rec["host_state_vs_eager"] = HD.diff(h_e2, h_t2)
+        full = HD.diff(h_e2, h_t2, limit=100000)["first"]
+        os.makedirs(OUT, exist_ok=True)
+        with open(os.path.join(OUT, "host_state_diff.json"), "w") as f:
+            json.dump(full, f, indent=0)
+        import re as _re
+
+        pat = {}
+        for k in full:  # (the diff's patterns: layer / index numbers folded)
+            pk = _re.sub(r"\[\d+\]", "[*]", k)
+            pat[pk] = pat.get(pk, 0) + 1
+        rec["host_state_diff_patterns"] = pat
         rec["traced_ms"] = w_t2
         rec["t2_equal"] = same(t2, e2)
         t3, rec["traced_pipelined_ms"], rec["traced_host_ms"] = pipelined("T3")
