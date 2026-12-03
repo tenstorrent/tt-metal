@@ -58,6 +58,7 @@ from models.experimental.llama32_1b_quasar.tensor_utils import (
     zeros_like_paged_cache,
 )
 from models.experimental.llama32_1b_quasar.utility_functions import is_blackhole, is_quasar, linear, nearest_32
+from models.common.sdpa_precision import sdpa_precision_for
 
 # =============================================================================
 # Constants
@@ -561,6 +562,7 @@ class Attention1D(LightweightModule):
                 page_table_tensor=page_table,
                 chunk_start_idx=chunk_start_idx,
                 compute_kernel_config=cfg.sdpa_prefill_compute_kernel_cfg,
+                precision=sdpa_precision_for(cfg.sdpa_prefill_compute_kernel_cfg),
                 program_config=cfg.prefill_sdpa_prg_config(seq_len, chunk_start_idx),
             )
         else:
@@ -575,6 +577,7 @@ class Attention1D(LightweightModule):
                 sliding_window_size=cfg.sliding_window,
                 scale=cfg.scale,
                 compute_kernel_config=cfg.sdpa_prefill_compute_kernel_cfg,
+                precision=sdpa_precision_for(cfg.sdpa_prefill_compute_kernel_cfg),
                 program_config=cfg.prefill_sdpa_prg_config(per_user_seq_len, None),
             )
 
