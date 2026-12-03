@@ -74,7 +74,7 @@ What the result means:
 - Job 226's clip: banner-l mid 129 (min pcc 0.35), banner-r mid 125 (min 0.19); frame difference (x8) in the
   banner windows 1.4 before, 6.7-7.2 at frames 100-160, 1.4 after. Base H3 + HyperFlow: no mid, 0.8-1.2 throughout.
 
-## Result (run 4385, 22:20 PST 2026-12-02): the task is finished, nothing runs
+## Result (run 4385, 21:50 PST 2026-12-02): the task is finished, nothing runs
 
 - Jobs: 323 (the leaf job on main, ended at its time guard as planned, 19:42 PST), 334 (main's clip, 20:35 PST),
   343 (our leg on today's head b6a77fd244e6, 21:30 PST). 3 of the 4 allowed. Read done 21:32 PST.
@@ -90,10 +90,13 @@ What the result means:
   (main) and `s3hf-ex4s-10-f8-d2-s44.mp4` (ours, today's head), `diff/`, `read/`, `tcrop/`.
 - VBench of main's clip: `/home/smarton/fasth3/data/t1186/vb/s3hf-ex4s-10-f8-e-s44.log` (0.9832 / 0.9909 / 0.7894);
   ours and base H3 + HyperFlow from task 1177's logs.
-- Removed at hand-off (literal paths, looked at first): the 63 G weight leaf under `dit_cache-main-s3hf`, the link to
-  it under `dit_cache-ours-s3hf`, both `.yuv` files, and this task's own copies `jit-main`, `jit-ours` and
-  `tree-b6a77fd244e6`. The data folder is 40 M now (records, logs, sound, VBench log). Ledger entries on blx04: 7054
-  (data folder) and 7055 (result folder).
+- Removed at hand-off, 21:44-21:47 PST (literal paths, looked at first; all three jobs and both chains had ended):
+  the 63 G weight leaf under `dit_cache-main-s3hf`, the link to it under `dit_cache-ours-s3hf`, both `.yuv` files
+  (the spec's order), and this task's own copies `jit-main`, `jit-ours` and `tree-b6a77fd244e6`. The coordinator's
+  update of 21:47 PST (delete the leaf and only that, log each delete) reached this run after these removals; each
+  is logged in `tt-project/t1147/deleted.log`. `/home` free: 471 G before, 532 G after the leaf and the frames,
+  534 G after the rest. The data folder is 40 M now (records, logs, sound, `.npy`, VBench log). Ledger entries on
+  blx04: 7054 (data folder) and 7055 (result folder).
 - Proposed, not started: one blx04 job with our branch set like main where a switch exists (dynamic length on,
   attention mode balanced, matmul fidelities at main's, the rest off) from the same start noise, read by the same
   rule; then flip back one at a time, or compare the first forward's output between the trees. A second seed, and a
