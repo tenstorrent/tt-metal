@@ -40,7 +40,6 @@ on:
           - all
           - bh-lb-disaggregated-prefill-perf
           - bh-qb2-disaggregated-prefill-d2d-socket-sync
-          - bh-qb2-ttnn-all-to-all-matmul
       build-type:
         required: false
         type: choice
