@@ -224,6 +224,30 @@ def _struct_mask_on():
 
 
 @_register_mm
+def _idle_park_on():
+    """DSV41_IDLE_POS_NEG=1 (default off; read per call): rows NOT in a verify call that belong to a prompt in progress (the plugin's chunked prefill, ``inprog.parked()``)
+    run the verify block at their parked position ``end`` (like the plain decode step, vllm_state.build_decode_inputs), not at position 0. At base 0 the block's
+    KV writes land on positions 0..k of that user's ALREADY PREFILLED pages / key slab / ring / Engram row (pone audit-base E2 [M a2b8L0]); at ``end`` they land on
+    positions >= end, which the prompt's next prefill window rewrites. Rows of users that are neither live nor in progress keep base 0 (their own idle pages).
+    """
+    return os.environ.get("DSV41_IDLE_POS_NEG", "0") == "1"
+
+
+def park_idle_rows(base, live_rows, parked, row_of=None):
+    """In place: base[row] = parked end for every in-progress user whose runner row is not live in this call. ``live_rows``: runner rows in the call; ``parked``:
+    {physical user: end}; ``row_of``: {physical user: runner row} of a bucket runner (None = identity). -> list of (user, row, end) parked.
+    """
+    out = []
+    live = {int(r) for r in live_rows}
+    for p, end in (parked or {}).items():
+        r = int(p) if row_of is None else row_of.get(int(p))
+        if r is None or r in live or r >= int(base.shape[0]):
+            continue
+        base[r] = int(end)
+        out.append((int(p), r, int(end)))
+    return out
+
+
 class DeepseekV41ForCausalLM(SupportsMultiModal):
     """tt-vllm-plugin model class (see the module docstring)."""
 
@@ -2385,6 +2409,8 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
             X[rr] = tokens[ii].long().clamp(min=0)
             base[rr] = torch.tensor([x[2] for x in rows])
             force[rr] = torch.tensor([-1.0 if x[4] > 0 else 0.0 for x in rows])
+        if _idle_park_on() and getattr(self, "inprog", None) is not None:
+            park_idle_rows(base, [x[3] for x in rows], self.inprog.parked(), row_of)
         if lazy_kk is not None:
             LZ.fill_block(X, [x[:4] for x in rows if x[1] in lz_users], self.spec_drafts, nv_l, n)
         trimmed = [
@@ -2835,6 +2861,8 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
                 X[p, 0] = int(last[i])
                 X[p, 1:] = ids[i, :kv].long()
                 base[p] = int(nn[p])
+            if _idle_park_on() and getattr(self, "inprog", None) is not None:
+                park_idle_rows(base, [p for _, p in offer], self.inprog.parked())
             hostopt.PF.submit(runner, X, base)
         except Exception as e:  # noqa: BLE001  (an optimisation hint must never fail the step)
             hostopt.PF.st["err"] += 1
