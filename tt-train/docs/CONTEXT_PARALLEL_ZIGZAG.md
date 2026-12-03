@@ -92,19 +92,10 @@ What each device does at each ring step, N = 4 (`cross` = Q chunk 1 × K/V chunk
 Per device, the attention work becomes N/2 full-block units instead of up to N - 1/2 on the busiest contiguous device,
 so the compute-bound ceiling on the attention speedup is (2N - 1) / N: 1.5x at CP2, 1.88x at CP8.
 
-### 2.2 Pieces
-
-| Piece | Change |
-|---|---|
-| CP sharding setting | `core::distributed::CpSharding {Contiguous, ZigZag}` in `ContextParallelConfig::sharding` (next to `reuse_forward_kv`); `cp_global_position` maps a device-order slot to its global position; `validate_cp_sequence_length` checks `S % (2N) == 0` for ZigZag. |
-| RoPE | `build_rope_params` builds each device's sin/cos rows at the global positions of the tokens it holds. Contiguous is the identity, so its tables do not change. |
-| Ring SDPA chunk list | `ring_sdpa_fw` / `ring_sdpa_bw` take a list of chunks and a `RingLoadBalancing {None, ZigZag}` mode. `get_ring_step_work(device, step)` returns `{execute, mask, chunk}`; each device's program descriptor binds `chunks[work.chunk]`, and a cache hit rebinds by list position. Outputs are caller-owned. No SDPA kernel change. |
-| Zig-zag ring attention | `ring_attention_sdpa_zigzag`, chosen by a switch on the ParallelismContext's sharding; tests and the benchmark set it per call through `detail::ring_attention_sdpa`. nano_gpt reorders every sample's tokens and targets once into zig-zag order before sharding. Pipeline-parallel Llama rejects ZigZag. |
-
-### 2.3 Why two calls per step
+### 2.2 Why two calls per step
 
 ttml's SDPA kernels need Sq == Sk, so one call cannot cover "Q full × K/V half". Two half × half calls cover the two
-visible blocks with the existing kernels. One call per step needs a kernel change (see §6).
+visible blocks with the existing kernels. One call per step needs a kernel change.
 
 ## 3. Costs
 
@@ -116,72 +107,22 @@ visible blocks with the existing kernels. One call per step needs a kernel chang
 | Extra device memory while a layer runs | none | half-size buffers for the cross and the two chunk calls: outputs and intermediates in the forward, dQ/dK/dV in the backward |
 
 Each extra call is one program per mesh coordinate, so at small local sequences the extra host dispatch can exceed the
-balance gain (see §4 for where that happens).
+balance gain (see §4).
 
-## 4. Results
+## 4. When it wins
 
-Setup: BH Galaxy. Op level: `ring_attention_benchmark`, one attention layer
-fw+bw, 8 q / 2 kv heads per device, head dim 128, 1 warm-up and 5 timed iterations, median, forward K/V kept for
-the backward (`--reuse-forward-kv`). Model level: Llama-8B dimensions (32 layers, 32 q / 8 kv heads, vocab 32000), random init, batch 1,
-`memory_efficient` runner, TP4, `cp_reuse_forward_kv: true`, 20 steps, mean step time of steps 2-20.
+One attention layer fw+bw on a BH Galaxy (8 q / 2 kv heads per device, head dim 128, forward K/V kept for the
+backward):
 
-### 4.1 Op level (one attention layer fw+bw, ms)
+- From about 2k tokens per device, zig-zag is faster, and the gain grows with the local sequence. At CP8: 1.29x at
+  16k, 1.52x at 32k, 1.69x at 64k, 1.76x at 128k, against a ceiling of 1.88x.
+- With 1k tokens per device (CP8, 8k), contiguous is faster: each step is too short to hide the extra dispatches (§3).
+- A Llama-8B training step at CP8 x TP4 takes 21% less time at 16k and 38% less at 64k, and is slower at 8k.
 
-BH Galaxy; CP2 and CP4 on 1x2 / 1x4 submeshes, CP8 on the 8x4 mesh (CP8 x TP4 replicas).
-
-| CP | S | S_local | contiguous fw / bw | zig-zag fw / bw | fw+bw change | speedup |
-|---|---|---|---|---|---|---|
-| 2 | 8k | 4k | 10.54 / 27.88 | 7.85 / 21.72 | -23.0% | 1.30x |
-| 2 | 16k | 8k | 38.33 / 97.07 | 26.98 / 69.57 | -28.7% | 1.40x |
-| 2 | 32k | 16k | 146.07 / 366.10 | 100.17 / 252.91 | -31.1% | 1.45x |
-| 4 | 16k | 4k | 23.72 / 63.09 | 15.76 / 44.71 | -30.3% | 1.44x |
-| 4 | 32k | 8k | 86.55 / 222.53 | 54.14 / 142.02 | -36.5% | 1.58x |
-| 4 | 64k | 16k | 331.45 / 843.44 | 200.86 / 511.05 | -39.4% | 1.65x |
-| 8 | 16k | 2k | 15.18 / 43.11 | 15.86 / 29.25 | -22.6% | 1.29x |
-| 8 | 32k | 4k | 51.02 / 136.28 | 32.07 / 91.51 | -34.0% | 1.52x |
-| 8 | 64k | 8k | 188.20 / 488.02 | 109.30 / 290.10 | -40.9% | 1.69x |
-| 8 | 128k | 16k | 726.23 / 1870.46 | 408.67 / 1063.72 | -43.3% | 1.76x |
-
-Short local sequences are slower: with 1k tokens per device (CP8, 8k) zig-zag takes 36.3 ms against 20.5 ms
-  contiguous, because each step is too short to hide the doubled SDPA dispatches (§3). From 2k tokens per device
-  (CP8, 16k) zig-zag wins.
-
-### 4.2 Model level (Llama-8B training step, ms)
-
-| Mesh | S | contiguous | zig-zag | change | max \|Δ loss\| over 20 steps |
-|---|---|---|---|---|---|
-| CP2 x TP4 (2x4 submesh) | 8k | 2800.0 | 2438.7 | -12.9% | 0.031 |
-| CP2 x TP4 (2x4 submesh) | 16k | 7716.0 | 6191.1 | -19.8% | 0.031 |
-| CP8 x TP4 (8x4) | 16k | 3180.5 | 2522.6 | -20.7% | 0.016 |
-| CP8 x TP4 (8x4) | 32k | 9152.6 | 6201.5 | -32.2% | 0.016 |
-| CP8 x TP4 (8x4) | 64k | 29160.7 | 18238.6 | -37.5% | 0.016 |
-
-- Losses match over 20 steps: the largest per-step difference is one bf16 step of the printed loss at about 6.5
-  (mean difference <= 0.007), from the different rounding of the two attention paths.
-- As at op level, short local sequences are slower: at CP8 x TP4, 8k (1k tokens per device) the step takes 1944.6 ms
-  against 1310.2 ms contiguous.
-
-## 5. Tests
-
-| Test | What it checks | CP |
-|---|---|---|
-| `CpShardingTest` (host) | identity for Contiguous; hand-written ZigZag layouts at CP2/CP4; every position once; length guard; yaml names; pipeline-parallel rejection | — |
-| `Mesh1x2ZigZagRopeTest` | each device's RoPE rows equal the full table at its tokens' global positions; length guard | 2 |
-| `RingSDPAScheduleTest` (host) | zig-zag work tables, balance, step-0 and causal-mask guards | 2-8 |
-| `RingSDPAChunkTest` | per-device chunk binding fw/bw on cache miss and hit; contiguous skipped devices keep caller outputs; caller buffers keep their topology; validation | 2, 4, 8 |
-| `Mesh1x2RingSDPATest` | ring attention fw+bw vs host SDPA, contiguous (default re-shift) and zig-zag, GQA zig-zag, reuse vs re-shift bit-exact, zig-zag guards | 2 |
-| `SystemMeshRingSDPATest` | zig-zag fw+bw with re-shifted and kept K/V, zig-zag GQA at head dim 128 (8 q / 2 kv heads), contiguous fw+bw, zig-zag reuse vs re-shift bit-exact; skips below CP4, the smallest size where a device switches chunk and the backward re-shifts more than once | 4, 8 |
-| `GalaxyRingSDPATest` | contiguous fw+bw on an 8x4 Galaxy (CP8 x TP4), reuse vs re-shift bit-exact; zig-zag at CP8 runs in `SystemMeshRingSDPATest` on the same leg | 8 |
-
-## 6. Limits and follow-ups
+## 5. Limits
 
 - Causal attention only; a non-causal mask with ZigZag is rejected.
 - The local sequence must split into two tile-aligned halves (S_local % 64 == 0), and S % (2N) == 0.
 - The data loader must deliver tokens in zig-zag order; nano_gpt does. The Python trainers have no binding for the
   setting yet.
-- Not with pipeline parallelism.
-- Follow-ups:
-  - one program per device range instead of per mesh coordinate, to cut host dispatch at small local sequences;
-  - one merge per zig-zag step for both chunks (needs the ring op to write both chunks into one buffer);
-  - no per-step resets of unassigned buffers (the ring op writes zeros / -inf for the chunk a device skips);
-  - one SDPA call per step with Sq != Sk support.
+- Not tested with pipeline parallelism.
