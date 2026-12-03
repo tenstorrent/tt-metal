@@ -164,3 +164,10 @@ in the scratch frames the fade already uses. No time was measured.
 - State at hand-off: nothing landed, nothing pushed, no device job, no note to sulphur. The branch
   `ttp/t1278-fix-the-device-s-8-bit-chunk-join-puts-t` holds the one code commit; it must not go to ltx-rt
   without the decision in "Proposal".
+
+## Checks (read 15:49 PST)
+- `ttp checks --detach` on `7a2733604bfa`: 4 checks passed (push-branch-code-only, ltx-unit-tests, ltx-ref-tests,
+  h3-host-tests), exit 0. The rerun of the 3 added tests was SKIPPED, not passed: the checks collect none of them,
+  because `tt-project/harness/checks/h3-host-tests.sh` does not list `test_temporal_stream_minimax_h3.py`
+  (follow-up in the hand-off). The 27 tests of that file were run by exact id in step 3a.
+- Hand-off: done, nothing landed, `no_push`; result.json in run 4643.
