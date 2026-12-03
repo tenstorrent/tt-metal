@@ -11,7 +11,10 @@ from tests.didt.didt_chip import pick_submesh
 from tests.didt.op_test_base import OpTestBase, OpParameter, get_mesh_grid_size
 import ttnn
 from models.common.utility_functions import skip_for_blackhole, is_blackhole
-from models.demos.stable_diffusion_xl_base.tests.test_common import SDXL_L1_SMALL_SIZE
+
+# SDXL_L1_SMALL_SIZE of models/demos/stable_diffusion_xl_base/tests/test_common.py. Not imported: that module pulls in
+# transformers, which the exabox-tools image the health check runs in does not have.
+SDXL_L1_SMALL_SIZE = 32000
 
 NUM_DEVICES = ttnn.distributed.get_num_devices()
 MESH_X = NUM_DEVICES if NUM_DEVICES <= 8 else 8

@@ -174,7 +174,14 @@ def host() -> str:
 
 
 def repo_commit(repo: Path = REPO) -> str:
-    out = subprocess.run(["git", "rev-parse", "--short=11", "HEAD"], cwd=repo, capture_output=True, text=True)
+    # The exabox-tools image ships the tree without .git or a git binary: the run is then "unknown", not a crash.
+    # The timeout keeps a git stalled on a slow shared checkout from holding up the run before it starts.
+    try:
+        out = subprocess.run(
+            ["git", "rev-parse", "--short=11", "HEAD"], cwd=repo, capture_output=True, text=True, timeout=30
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
     return out.stdout.strip() or "unknown"
 
 

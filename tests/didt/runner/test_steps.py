@@ -245,6 +245,18 @@ def test_hang_reads_triage_csv(tmp_path):
     assert s["fallbacks"][0]["status"] == "PASS"
 
 
+def test_repo_commit_without_git_is_unknown(tmp_path, monkeypatch):
+    # The exabox-tools image has neither a git binary nor .git; the run dir is still named.
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert steps_mod.repo_commit(tmp_path) == "unknown"
+
+
+def test_repo_commit_without_a_repo_is_unknown(tmp_path, monkeypatch):
+    # git on PATH but the tree has no .git: git exits non-zero, which is "unknown" too, not an exception.
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
+    assert steps_mod.repo_commit(tmp_path) == "unknown"
+
+
 def test_env_without_python_env_keeps_callers_python(tmp_path, monkeypatch):
     # The exabox-tools image has no python_env: tests and triage run on the image venv already on PATH.
     monkeypatch.setenv("PATH", "/opt/venv/bin:/usr/bin")
