@@ -445,6 +445,64 @@ def test_moe_router_routing(mesh_device):
 
 @GALAXY
 @pytest.mark.timeout(900)
+def test_moe_chain_first_calls(mesh_device):
+    """The pipeline's first step as far as the MoE goes: MAGI2_STRESS_LAYERS (6) separate CoreMultiHeadMoE layers
+    (own device weights, expert-kernel weights made on their first call) run back to back with no host sync, each
+    layer's output (scaled) feeding the next, kernels on, all first calls; then the same chain warm, and with the
+    ttnn ops. Every layer's output is compared after the chain (finite, cold == warm bitwise, vs ops)."""
+    from models.tt_dit.utils import tensor
+
+    layout = _layout(mesh_device)
+    gen = torch.Generator().manual_seed(2024)
+    h, e = 12, 256
+    nl = int(os.environ.get("MAGI2_STRESS_LAYERS", "6"))
+    cores = []
+    for i in range(nl):
+        bias = torch.stack([-0.4 * torch.log(torch.randperm(e, generator=gen).float() + 1.0) for _ in range(h)])
+        cores.append(_core(layout, gen, bias=bias.reshape(-1)))
+    d = cores[0].d
+    n_tok = 7211 + 7622
+    x = torch.zeros(1, 1, N, h * d)
+    x[0, 0, :n_tok] = torch.randn(n_tok, h * d, generator=gen)
+    x0 = tensor.from_torch(x, device=mesh_device, dtype=ttnn.bfloat16, mesh_axes=[None, None, SP_AXIS, TP_AXIS])
+
+    def chain():
+        outs, cur = [], x0
+        for core in cores:
+            o = core.forward(cur)
+            outs.append(o)
+            cur = ttnn.add(x0, ttnn.multiply(o, 0.5))
+        return outs
+
+    ttnn.synchronize_device(mesh_device)
+    cold = chain()  # first calls: weights prepared, programs built, no sync
+    ttnn.synchronize_device(mesh_device)
+    warm = chain()
+    flags = tm.EXPERT_KERNEL["on"], tm.COMBINE_KERNEL["on"]
+    tm.EXPERT_KERNEL["on"] = tm.COMBINE_KERNEL["on"] = False
+    try:
+        ops = chain()
+    finally:
+        tm.EXPERT_KERNEL["on"], tm.COMBINE_KERNEL["on"] = flags
+    fails = []
+    for i in range(nl):
+        c, w, o = _host_all(cold[i]), _host_all(warm[i]), _host_all(ops[i])
+        nf_c = sum(int((~torch.isfinite(t)).sum()) for t in c)
+        nf_w = sum(int((~torch.isfinite(t)).sum()) for t in w)
+        cw = sum(int((a != b).sum()) for a, b in zip(c, w))
+        cc = torch.cat([t.flatten() for t in c]), torch.cat([t.flatten() for t in o])
+        ok = torch.isfinite(cc[0])
+        pcc = torch.corrcoef(torch.stack([cc[0][ok], cc[1][ok]]))[0, 1].item() if ok.sum() > 1 else 0.0
+        logger.info(f"STRESS CHAIN layer {i}: non-finite cold {nf_c} warm {nf_w}; cold != warm elements {cw}; "
+                    f"cold vs ops PCC {pcc:.6f}")  # fmt: skip
+        if nf_c or nf_w or cw or pcc < 0.999:
+            fails.append((i, nf_c, nf_w, cw, pcc))
+    logger.info(f"STRESS SUMMARY [moe_chain {VARIANT}]: {nl} layers, failing {fails}")
+    assert not fails, fails
+
+
+@GALAXY
+@pytest.mark.timeout(900)
 def test_moe_kernels_memcfg(mesh_device):
     """Same routing, the expert kernel's counts alternately in DRAM and L1 (same shapes: one Python program key
     without the memory configs; x_row_index is one 5.7 MB row-major page, too big for an L1 bank): outputs must equal
