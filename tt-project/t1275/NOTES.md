@@ -42,9 +42,9 @@ Where our code sets it (ltx-rt 51a4e808fa4c, models/tt_dit/pipelines/minimax_h3/
 ## Decisions
 - Arm S runs at video shift 6.0 / audio 3.0: the 768p value of the FL2VA siblings. No source gives it for the
   reference file; the hand-off says so under C and X.
-- Tree for S, H and the twin: /home/smarton/fasth3/data/t1227/tree-51a4e808fa4c (job 477's). ltx-rt's tip
-  68ead95632ea is one commit ahead and touches only the two-pass latent upscaler; staying on 51a4e808fa4c keeps
-  S a one-change pair against job 477.
+- Tree for S, H and the twin: commit 51a4e808fa4c (job 477's), this task's own copy
+  /home/smarton/fasth3/data/t1275/tree-51a4e808fa4c. ltx-rt's tip 68ead95632ea is one commit ahead and touches
+  only the two-pass latent upscaler; staying on 51a4e808fa4c keeps S a one-change pair against job 477.
 - Twin: the two 'set like main' lists differ in one item. Job 422's line (t1200/runo1200.sh, arm lm) has
   MINIMAX_H3_DYNAMIC_LENGTH=1 because main ran dynamic on that t2va request; main's job 514 ran
   dynamic_length=False, bucket_denoise=False (exact 52206 rows) by kwargs. The twin matches job 514: kwargs
@@ -106,8 +106,53 @@ cache-hit guard covers only transformer* folders).
 - Job B, label twin: plan fp-d, T1275_MAIN=1, job 514's environment + the set-like-main switches.
 - Job C: main at its default, if it can fit one 600 s job and box-minutes remain.
 
+## Data copies (15:00)
+/home/smarton/fasth3/data/t1275 (ledger #7235 on blx04, undo `rm -rf /home/smarton/fasth3/data/t1275`, ends
+2026-12-09 14:46 PST): tree-51a4e808fa4c, dit_cache (own minimax-h3 folder; the transformer leaf is a real folder
+of 534 links), jit, tree-main-ef845e9eb28a, dit_cache-main, jit-main, frames, cases.json, tmp, out. Reflink copies or
+links of task 1227's and 1257's; nothing is written into theirs.
+
+## Findings for job C (main at its default), from main's tree ef845e9eb28a
+- Main's Blackhole 4x8 preset: dynamic_length True, encoder_dynamic_length True, bucket_denoise True, trace_audio
+  True. Its dynamic default yields when the caller pins trace_denoise, bucket_denoise or bucket_ladder: job 514
+  passed bucket_denoise=False, so it ran eager, exact 52206 rows, non-dynamic, non-FSDP.
+- With dynamic length on and task ref2va, `_resolve_dit_fsdp` (pipeline_minimax_h3.py:284-295) gives FSDP, and the
+  weight mode (:1645) is `resident_adaln_fsdp_...`: subfolder
+  transformer_ref_resident_adaln_fsdp_minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16_e470d3043fb3_x1.0.
+  That LightX2V leaf exists nowhere on this box (serving's cache has only HyperFlow's FSDP leaf).
+- `cache.load_model` (utils/cache.py:61-155): no complete leaf -> converts from the safetensors in memory; it writes
+  the leaf only `if create_cache`. Job C's load hook passes create_cache=False for the transformer: converted in
+  memory, nothing written.
+- The text encoder is always built with is_fsdp=True (:947-956, :1925-1930): the same leaf
+  text_encoder/TP4_0_SP8_1_mesh4x8_bf16_FSDP with or without dynamic length.
+- Time: converting a transformer leaf took 214 s (task 1197), 325 s (1108), 351 s (1160, in memory), 280-446 s
+  (1109). Job 514 with a prebuilt leaf took about 187 s in all. So job C may not fit 600 s; if it is cut, line M
+  says 'started, not finished inside 600 s' with the log's last lines. No fourth job.
+- Job C's driver keeps job 514's kwargs except bucket_denoise=False: warmup=False and trace_audio=False stay (the
+  audio decode does not touch video pixels); said under X.
+
+## Other findings
+- The step cache is off for the adapter's ref2va pipeline unless MINIMAX_H3_STEP_CACHE is set, so S then H in one
+  process carry nothing over.
+- ltx-rt 51a4e808fa4c names the leaf the same way (`_dit_weight_mode`, pipeline_minimax_h3.py:2027,
+  pipeline_minimax_h3_turbo.py:187) and resolves FSDP the same way (:354-368): with job 514's kwargs the twin asks
+  for the existing non-FSDP leaf.
+
+## Static windows for rule 3 (picked 15:20 on job 477's clip, before any clip of this task exists)
+windows1275.py on /home/smarton/fasth3/data/t1227/out/lxd/lxd-fp-d-s44.yuv (sha256 abf31e4a2b4f...), lossless luma:
+96x96 windows on a 48-pixel grid; among those with texture (spatial std, five frames) at or above the median
+26.55, the two with the lowest mean absolute change between neighbouring frames, centres 300 pixels or more apart.
+- window A: x 432, y 48, 96x96: change 0.721 a frame, texture 45.5
+- window B: x 48, y 96, 96x96: change 0.752 a frame, texture 27.2
+- whole frame: 2.91 a frame. File: windows.json. The rule's measure runs on the crf 17 exports of both clips.
+
+## Plan: one chain, three jobs at most
+chain1275.sh: job A -> rows1275 (five-frame luma of A's clips from crf 17 exports, appended here and committed)
+-> job B -> job C only if A + B leave room inside 30 box-minutes. Each job once; the chain stops at the first job
+that ends non-zero.
+
 ## Jobs
 (none yet)
 
 ## Next step
-Build the t1275 copies (submit script with the 1253 line rule, driver, run script, chain), CPU checks, submit job A.
+Build the t1275 copies (submit script with the 1253 line rule, driver, run script, chain), CPU checks, launch.

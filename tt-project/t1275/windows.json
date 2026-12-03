@@ -1,0 +1,26 @@
+{
+ "clip": "/home/smarton/fasth3/data/t1227/out/lxd/lxd-fp-d-s44.yuv",
+ "clip_sha256": "abf31e4a2b4f1be951cd7885ccfd4ab93b930f85a0ae33c9b85d24883b0a2bb6",
+ "frames": "lossless yuv420p luma",
+ "windows_tried": 405,
+ "texture_median": 26.55,
+ "clip_change_whole_frame": 2.91,
+ "windows": [
+  {
+   "x": 432,
+   "y": 48,
+   "w": 96,
+   "h": 96,
+   "change": 0.721,
+   "texture": 45.5333
+  },
+  {
+   "x": 48,
+   "y": 96,
+   "w": 96,
+   "h": 96,
+   "change": 0.7517,
+   "texture": 27.1814
+  }
+ ]
+}
