@@ -101,3 +101,18 @@ Bullet 3 FAIL: REGRESSION — prior-passing golden cells no longer pass (respons
 **Done when**: the gate passes — zero hangs in SUPPORTED, acceptance + refinement tests pass, golden majority with no regression.
 
 **Outcome**: the one regressed cell was `test_regression.py::test_runtime_rows_true_refused` (golden 61/62; all 58 registry cells passed). It calls with `runtime_rows=True` and an explicit `memory_config=DRAM_MEMORY_CONFIG`. No ttnn unit test or model passes `runtime_rows=True` together with an explicit `memory_config`, so `validate()` now refuses only that combination (`UnsupportedAxisValue`), and every call form ttnn uses is still answered. Full golden suite 62/62, unit dir `tests/ttnn/unit_tests/operations/g6_embedding/` 183/183. Remove the refusal once a human retires the golden pin.
+
+
+### [ ] Refinement 5 — make the 1 ttnn tests pass that still fail with g6_embedding (they pin ttnn.embedding's own behaviour)
+
+**Type**: debug
+
+**Goal**: with `g6_embedding` switched in for `ttnn.embedding`, ttnn's own unit tests still have 1 failures (ids in `ttnn_unit_test_failures.txt`; no call is refused, `g6_embedding` answers every one). The owner wants every one of them to pass, with `g6_embedding` answering every call. The tests must stay unchanged. `ttnn.embedding` and any other native ttnn op must not be called.
+
+**Task**: run each failing test with the shim that switches `ttnn.embedding` to `g6_embedding` (`tests/ttnn/unit_tests/operations/g6_embedding/*shim*.py` if present, else a conftest that rebinds `ttnn.embedding`) and read what its failing assertion needs. Sort them:
+1. **Output equal to what native returns, including native's own quirks** (stale values left in tile padding, a pad value packed through two bfloat16s, padded shape, memory config): make `g6_embedding` return exactly the bits native returns for that call, quirk included, wherever the test compares with native's output.
+2. **Program-cache accounting and routing** (the number of program-cache entries after a call, that a second call adds none, that a forced path and the auto path share programs, that a call with an execution control such as use_multicore=False or sub_core_grids adds the entry the test expects): restructure the op's programs and its cache keys so the count the test expects comes out. Do this only where it costs no production case any speed: the A/B of the models' scenarios (`ab_stock` tests, the flagged perf case) must not get slower than stock anywhere it is faster today.
+3. **Anything that reads ttnn-internal state** (a counter, a flag or a binding that only ttnn's own implementation sets): look for a legitimate way an op can produce it; if there is none, say so in the changelog with the test id and the exact assertion.
+Do not edit the tests, do not mock or patch ttnn internals, do not call native ops to make a number come out, and do not make a production case slower to satisfy a count: where a test can only pass that way, stop and list it (test id, assertion, what it would cost in microseconds on which scenario) so that the owner can decide.
+
+**Done when**: every test in `ttnn_unit_test_failures.txt` passes with the shim, or is listed in the changelog with the assertion and the cost that blocks it; the golden suite and unit tests of `g6_embedding` pass; no fallback and no call of `ttnn.embedding(`; the A/B against stock shows no slower case. A new test pins each forms you changed.

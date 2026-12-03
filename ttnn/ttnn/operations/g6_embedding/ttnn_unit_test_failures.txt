@@ -1,0 +1,2 @@
+tests/ttnn/unit_tests/operations/data_movement/test_embedding.py::test_embedding_fused_dynamic_table_rows_flat_cache[tile_table-hidden_embedding_dim=32]
+tests/ttnn/unit_tests/operations/data_movement/test_embedding.py::test_embedding_fused_dynamic_table_rows_flat_cache[tile_table-hidden_embedding_dim=96]
