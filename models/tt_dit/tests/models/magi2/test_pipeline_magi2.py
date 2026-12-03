@@ -1383,14 +1383,33 @@ def test_refiner_layer_profile(mesh_device):
     logger.info(f"refiner profile {seconds} s: latent {thw}, tokens {seq.n}, rows per device "
                 f"{seq.rows.rows_per_shard}, k chunk {seq.k_chunk}")  # fmt: skip
     order = [2, 1]
+    # configurations to profile in turn (a45, _refiner_switch tokens): MAGI2_PROF_CFGS or
+    # <stage>/workers/a45-refiner/prof_configs.txt, default base
+    spec = os.environ.get("MAGI2_PROF_CFGS", "base")
+    cfg_file = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(os.environ.get("MAGI2_OUTPUT", ".")))),
+                            "workers", "a45-refiner", "prof_configs.txt")  # fmt: skip
+    if os.path.exists(cfg_file):
+        spec = open(cfg_file).read().strip() or spec
+    from models.tt_dit.models.transformers.magi2 import refiner_rows as rr
+    from models.tt_dit.models.transformers.magi2 import transformer_magi2_refiner as rm
+
+    h_rs = None
 
     def call(i, tag=None):
+        nonlocal h_rs
         ttnn.synchronize_device(mesh_device)
         ttnn.ReadDeviceProfiler(mesh_device)
         if tag:
             signpost(f"{tag}_start")
         t0 = time.time()
-        out = model.layers[i](h0, seq.rope, seq.masks, seq.routing, seq.rows.padded_len)
+        if rm.RF["rows"]:
+            if h_rs is None:
+                rseq = seq._rows = rr.RowSeq(seq)
+                h_rs = (rseq, ttnn.multiply(model.pre_adapter.video_embedder(rseq.upload(x), dtype=ttnn.float32),
+                                            rseq.masks[0]))  # fmt: skip
+            out = rr.layer_forward_rows(model.layers[i], h_rs[1], seq, h_rs[0], rm.RF)
+        else:
+            out = model.layers[i](h0, seq.rope, seq.masks, seq.routing, seq.rows.padded_len)
         ttnn.synchronize_device(mesh_device)
         ms = 1000 * (time.time() - t0)
         if tag:
@@ -1399,11 +1418,18 @@ def test_refiner_layer_profile(mesh_device):
         ttnn.deallocate(out)
         return ms
 
-    warm = [call(i) for i in order]
-    logger.info(f"refiner warm-up layers {order}: {[round(t, 1) for t in warm]} ms")
-    time.sleep(1.0)
-    prof = [call(i, f"rlayer{i}") for i in order]
-    logger.info(f"PROFILED refiner layers {order}: {[round(t, 1) for t in prof]} ms (synchronized)")
+    for cfg in re.split(r"[,:]", spec):
+        _refiner_switch(cfg)
+        try:
+            warm = [call(i) for i in order]
+        except Exception:  # noqa: BLE001 - the other configurations still get profiled
+            logger.exception(f"refiner profile {cfg} failed")
+            continue
+        logger.info(f"refiner {cfg} warm-up layers {order}: {[round(t, 1) for t in warm]} ms")
+        time.sleep(1.0)
+        prof = [call(i, f"{cfg}_rlayer{i}") for i in order]
+        logger.info(f"PROFILED refiner {cfg} layers {order}: {[round(t, 1) for t in prof]} ms (synchronized)")
+    _refiner_switch("base")
 
 
 @MESH
