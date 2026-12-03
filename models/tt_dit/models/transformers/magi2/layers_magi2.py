@@ -92,7 +92,7 @@ MMRS = {"on": os.environ.get("MAGI2_MMRS", "0") == "1"}
 # a46: multi-modality linears with the video weight on every row and the K-concatenated matmul only on the tail
 # row-tiles that hold audio / text rows (MagiLinear._modsplit), for >= min_rows rows. MAGI2_MODSPLIT=1 (opt-in until
 # measured).
-MODSPLIT = {"on": os.environ.get("MAGI2_MODSPLIT", "0") == "1", "min_rows": 4096}
+MODSPLIT = {"on": os.environ.get("MAGI2_MODSPLIT", "1") != "0", "min_rows": 4096}
 # The all-gathers of the TP all-reduce and of the MoE rows with tt_dit's row-count hyperparameters (more workers per
 # link, chunked syncs) instead of the op defaults: no gain (job 251199) with the old reduce-scatter; with
 # ttnn.reduce_scatter (CCL_OPS rs) on by default (a38): TP all-reduce 235 -> 218 us traced at 1888 rows (shared host),
@@ -205,7 +205,21 @@ def _wide_config(x: ttnn.Tensor, w: ttnn.Tensor, dtype):
 # ("mc2d", out_block_h, in0_block_w) = the 2D multicast with output blocks. Same fidelity / fp32 accumulation; the K
 # blocking (accumulation order) may differ. MAGI2_MM_BIG=0: off.
 MM_BIG = {"on": os.environ.get("MAGI2_MM_BIG", "1") != "0", "min_rows": 4096}
-MM_BIG_CFG: dict[tuple, tuple] = {}
+_BF = ("DataType.BFLOAT16",) * 3
+MM_BIG_CFG: dict[tuple, tuple] = {  # job 254109 (b04u08, 160 W): ms current -> chosen, 14,496 rows
+    (288, 128, *_BF): ("mm", 12, 10, 8, 8, 8, 2, 2),  # dense up_gate K-concat 22.2 -> 8.0
+    (96, 128, *_BF): ("mm", 12, 10, 8, 8, 8, 2, 2),  # dense up_gate, video rows (MODSPLIT): not swept
+    (288, 1, *_BF): ("mm", 12, 10, 8, 8, 1, 1, 1),  # dense linear_g K-concat 1.20 -> 0.92
+    (96, 1, *_BF): ("mm", 12, 10, 16, 8, 1, 4, 1),  # linear_g 0.44 -> 0.38
+    (96, 72, *_BF): ("mm", 12, 10, 8, 8, 8, 2, 2),  # MoE-layer qkv 1.76 -> 1.70
+    (72, 96, *_BF): ("mm", 12, 10, 8, 8, 8, 2, 2),  # dense proj K-concat 1.83 -> 1.72
+    (192, 96, *_BF): ("mm", 12, 10, 8, 8, 8, 2, 2),  # dense down K-concat 4.20 -> 3.98
+    (96, 24, *_BF): ("mm", 12, 10, 16, 8, 4, 1, 4),  # MoE split 0.98 -> 0.69
+    (96, 20, *_BF): ("mm", 12, 10, 8, 8, 8, 2, 2),  # shared fc1 0.95 -> 0.50
+    (288, 20, *_BF): ("mm", 12, 10, 8, 8, 8, 2, 2),  # modality fc1 K-concat 2.60 -> 1.23
+    (64, 96, *_BF): ("mm", 12, 10, 8, 8, 8, 2, 2),  # MoE output K-concat 1.76 -> 1.63
+    (384, 2, *(("DataType.FLOAT32",) * 3)): ("mm", 12, 10, 8, 8, 2, 2, 2),  # post-adapter fp32 2.99 -> 2.30
+}
 
 
 def _big_matmul(x: ttnn.Tensor, w: ttnn.Tensor, compute, dtype):

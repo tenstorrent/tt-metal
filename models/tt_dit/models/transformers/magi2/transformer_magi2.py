@@ -278,7 +278,11 @@ COLSPLIT = {"on": os.environ.get("MAGI2_COLSPLIT", "0") == "1",
             # finish): 0 never, 1 when 2 chunks still fill most cores (the CFG pass' rows), 2 always
             "direct": int(os.environ.get("MAGI2_COLSPLIT_DIRECT", "0")),
             # on in traced passes only (Magi2PreviewTransformer._block_traced), whatever "on" is
-            "traced": os.environ.get("MAGI2_COLSPLIT_TRACED", "0") == "1"}  # fmt: skip
+            "traced": os.environ.get("MAGI2_COLSPLIT_TRACED", "0") == "1",
+            # a46: on (whatever "on" says) for >= min_rows rows per device: at the 10 s clip (14,496 rows) the
+            # column split saves the mHC bytes (job 254109: CFG step 2.991 -> 2.843 s, PCC 0.9995); at the 1 s test
+            # size its collectives cost more (a27 / a31). MAGI2_COLSPLIT_ROWS=0: off.
+            "min_rows": int(os.environ.get("MAGI2_COLSPLIT_ROWS", "4096"))}  # fmt: skip
 COLSPLIT_DEFAULTS = dict(COLSPLIT)
 ROPE_DIMS = 96
 MM_LAYERS = (0, 1, 38, 39)
@@ -2560,7 +2564,8 @@ class PreviewBlock(Module):
 
     def forward(self, s, rope, masks, logical_n):
         layers = list(self.layers)
-        if COLSPLIT["on"] and layers and all(layer.colsplit_ok() for layer in layers):
+        big = 0 < COLSPLIT.get("min_rows", 0) <= s.padded_shape[-2]
+        if (COLSPLIT["on"] or big) and layers and all(layer.colsplit_ok() for layer in layers):
             lay = layers[0].layout
             try:
                 x = lay.cols_local(s, MHC_STREAMS)
@@ -2569,6 +2574,7 @@ class PreviewBlock(Module):
                 return lay.cols_full(x, MHC_STREAMS)
             except Exception as e:  # noqa: BLE001 - any rejection: the replicated residual from then on (rerun)
                 COLSPLIT["on"] = False
+                COLSPLIT["min_rows"] = 0
                 lay.rs_only = False
                 for layer in layers:
                     layer._stats = None

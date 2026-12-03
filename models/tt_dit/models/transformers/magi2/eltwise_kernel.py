@@ -33,7 +33,7 @@ WROW = {"on": os.environ.get("MAGI2_NORM_WROW", "1") != "0"}
 # runs by NoC copies (a46_runs.hpp) in norm_apply and mask_kcat, instead of word loops on the reader. At full size the
 # word loops made those ops ~3.5x slower on the 4 devices holding the audio / text rows, and every other device waited
 # for them at the next collective. Data movement only (bit-identical). MAGI2_MIXROWS=0: the word loops.
-MIXROWS = {"on": os.environ.get("MAGI2_MIXROWS", "0") == "1"}
+MIXROWS = {"on": os.environ.get("MAGI2_MIXROWS", "1") != "0"}
 KC_OUT, KC_RAW = 16, 0
 
 _PROGRAMS: dict[tuple, tuple] = {}

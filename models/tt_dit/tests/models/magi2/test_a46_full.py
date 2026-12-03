@@ -97,8 +97,8 @@ def test_mm_sweep_full(mesh_device):
     from models.tt_dit.models.transformers.magi2.transformer_magi2 import Magi2PreviewTransformer
 
     cache = os.environ.get("MAGI2_DIT_CACHE")
-    if not cache:
-        pytest.skip("set MAGI2_DIT_CACHE")
+    if not cache or os.environ.get("MAGI2_MM_SWEEP", "0") != "1":
+        pytest.skip("set MAGI2_DIT_CACHE and MAGI2_MM_SWEEP=1")
     seconds = float(os.environ.get("MAGI2_SECONDS", FULL_SECONDS))
     pipe = Magi2Pipeline(mesh_device, _ckpt())
     model = Magi2PreviewTransformer(pipe.layout, num_layers=int(os.environ.get("MAGI2_PROF_LAYERS", "4")))
@@ -179,8 +179,9 @@ def _switches(model):
     from models.tt_dit.models.transformers.magi2 import transformer_magi2 as tm
 
     sw = {}
-    cs_def = {**{k: v for k, v in tm.COLSPLIT_DEFAULTS.items() if k != "on"}, "traced": False}
-    sw["colsplit"] = (lambda on: tm.COLSPLIT.update(on=on, **cs_def),
+    cs_def = {**{k: v for k, v in tm.COLSPLIT_DEFAULTS.items() if k not in ("on", "min_rows")}, "traced": False}
+    rows_def = tm.COLSPLIT_DEFAULTS.get("min_rows", 0) or 4096
+    sw["colsplit"] = (lambda on: tm.COLSPLIT.update(on=on, min_rows=rows_def if on else 0, **cs_def),
                       lambda: [dict(tm.COLSPLIT), all(layer.colsplit_ok() for layer in model.block.layers)])  # fmt: skip
     if hasattr(lm, "MM_BIG"):
         sw["mmbig"] = (lambda on: lm.MM_BIG.update(on=on), lambda: [dict(lm.MM_BIG), sorted(map(str, lm._MM_BAD))[:4]])
@@ -199,6 +200,8 @@ def _switches(model):
             a.sdpa_compute = sdpa_cfgs[on]
 
     sw["sdpalofi"] = (_sdpa_lofi, lambda: str(attns[0].sdpa_compute))
+    group = [k for k in ("mmbig", "mixrows", "modsplit", "colsplit") if k in sw]
+    sw["a46all"] = (lambda on: [sw[k][0](on) for k in group], lambda: [sw[k][1]() for k in group])
     if hasattr(lm, "MODSPLIT"):
         sw["modsplit"] = (lambda on: lm.MODSPLIT.update(on=on), lambda: dict(lm.MODSPLIT))
     return sw
@@ -273,7 +276,7 @@ def test_full_ab(mesh_device):
             except Exception as e:  # noqa: BLE001 - recorded
                 res["error"] = f"{type(e).__name__}: {e}"
             res["after"] = state()
-            setter(False)
+            setter(name not in ("sdpalofi",))  # back to the default (a46's items: on; LP candidates: off)
             summary[f"{tag}:{name}"] = res
             logger.info(f"FULL AB {tag} {name}: {json.dumps(res, default=str)}")
     out_dir = os.environ.get("MAGI2_OUTPUT", "magi2_output")
