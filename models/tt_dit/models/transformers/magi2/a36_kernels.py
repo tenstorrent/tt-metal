@@ -30,7 +30,9 @@ ALL_SET = ("swiglu", "gate", "qk", "coefres", "router2", "postv2", "router4")
 # nrs: MultiModalityRMSNorm.exact's (ss / dim + eps) and rsqrt inside norm_apply; hsk: MHCSinkhorn.from_affine's max,
 # subtract, exp, Sinkhorn steps, slice and bf16 typecast as one op (mhc_mix.mhc_sinkhorn_steps(logits=True))
 # skq: hsk's Sinkhorn kernel on half token-tiles (SFPU on one face, twice the cores; mhc_mix.mhc_sinkhorn_steps)
-NEW_SET = ("nrs", "hsk", "skq")
+# pmss: the pre mix also makes its output's partial row sums of squares, the pre-norm folds them (no row_sumsq; not
+# bit-identical: another fp32 summation order, checked close)
+NEW_SET = ("nrs", "hsk", "skq", "pmss")
 A36 = {k: os.environ.get(f"MAGI2_A36_{k.upper()}", "1" if _ALL and k in ALL_SET else "0") == "1"
        for k in ALL_SET + NEW_SET + ("postpair", "dm")}  # fmt: skip
 CHECKED: dict = {}  # (name, shape key) -> bitwise equal to the ttnn chain on the first call
@@ -213,9 +215,26 @@ def bitwise(a: ttnn.Tensor, b: ttnn.Tensor) -> bool:
     return bool((x.contiguous().view(view) == y.contiguous().view(view)).all())
 
 
-def checked(name: str, key, fast, ref) -> ttnn.Tensor | tuple | None:
-    """fast() once checked bitwise against ref() on the first call per (name, key); None (and A36[name] off for good)
-    on a mismatch or an exception. ref's result is returned on that first call when they differ."""
+def close_enough(a: ttnn.Tensor, b: ttnn.Tensor) -> tuple[bool, dict]:
+    """Device 0's shards of a and b: same shape, max |a - b| <= max |b| / 128 (a bf16 ulp of the largest value) and
+    PCC >= 0.99999 (for kernels that only reorder an fp32 sum)."""
+    import torch
+
+    x, y = (ttnn.to_torch(ttnn.get_device_tensors(t)[0]).double() for t in (a, b))
+    if list(x.shape) != list(y.shape):
+        return False, {"shape": [list(x.shape), list(y.shape)]}
+    d = (x - y).abs()
+    xc, yc = x.flatten() - x.mean(), y.flatten() - y.mean()
+    pcc = float((xc @ yc) / ((xc.norm() * yc.norm()) + 1e-300))
+    stats = {"max_diff": float(d.max()), "max_ref": float(y.abs().max()), "frac_diff": float((d > 0).double().mean()),
+             "pcc": pcc}  # fmt: skip
+    return bool(torch.isfinite(x).all()) and stats["max_diff"] <= stats["max_ref"] / 128 and pcc >= 0.99999, stats
+
+
+def checked(name: str, key, fast, ref, close: bool = False) -> ttnn.Tensor | tuple | None:
+    """fast() once checked bitwise (close: close_enough) against ref() on the first call per (name, key); None (and
+    A36[name] off for good) on a mismatch or an exception. ref's result is returned on that first call when they
+    differ."""
     from loguru import logger
 
     ck = (name, key)
@@ -228,9 +247,14 @@ def checked(name: str, key, fast, ref) -> ttnn.Tensor | tuple | None:
     if ck not in CHECKED:
         want = ref()
         pairs = list(zip(got, want)) if isinstance(got, tuple) else [(got, want)]
-        same = all(bitwise(a, b) for a, b in pairs)
+        if close:
+            res = [close_enough(a, b) for a, b in pairs]
+            same = all(ok for ok, _ in res)
+            logger.info(f"a36 {name} self-check {key}: close {same} {[s for _, s in res]}")
+        else:
+            same = all(bitwise(a, b) for a, b in pairs)
+            logger.info(f"a36 {name} self-check {key}: bitwise {same}")
         CHECKED[ck] = same
-        logger.info(f"a36 {name} self-check {key}: bitwise {same}")
         if not same:
             A36[name] = False
             return want

@@ -1753,7 +1753,9 @@ class PreviewLayer(Module):
         if self.fused_mix and MHC_COEF["on"]:
             try:
                 hp = self._hp(h, where)
-                out = mhc_mix(s, hp, MHC_STREAMS, n_out=1)
+                out = self._pre_ss(s, hp) if a36k.A36["pmss"] else None
+                if out is None:
+                    out = mhc_mix(s, hp, MHC_STREAMS, n_out=1)
                 self._hp_cache = (where, h, hp)
                 return out
             except Exception as e:  # noqa: BLE001 - falls back to the per-coefficient ops
@@ -1770,6 +1772,34 @@ class PreviewLayer(Module):
             term = ttnn.multiply(self._stream(s, i), col)
             out = term if out is None else ttnn.add(out, term)
         return to_bf16(out)
+
+    def _pre_ss(self, s: ttnn.Tensor, hp: ttnn.Tensor) -> ttnn.Tensor | None:
+        """a36 "pmss": the pre mix that also leaves its output's partial row sums of squares for the sublayer's
+        pre-norm (layers_magi2.PRE_SS, read by MultiModalityRMSNorm.exact). The mix output checked bitwise against
+        mhc_mix once per shape. None: not used."""
+        from . import layers_magi2 as lm
+        from .mhc_mix import mhc_mix_ss
+
+        ct = HIDDEN // 32
+        q = next((k for k in (4, 3, 2, 1) if ct % k == 0), 1)
+        try:
+            out, parts = mhc_mix_ss(s, hp, MHC_STREAMS, q)
+        except Exception as e:  # noqa: BLE001 - the plain mix from then on
+            a36k.A36["pmss"] = False
+            logger.warning(f"a36 pmss failed, using mhc_mix: {type(e).__name__}: {e}")
+            return None
+        ck = ("pmss", ("x", tuple(s.padded_shape)))
+        if ck not in a36k.CHECKED:
+            ref = mhc_mix(s, hp, MHC_STREAMS, n_out=1)
+            same = a36k.bitwise(out, ref)
+            a36k.CHECKED[ck] = same
+            logger.info(f"a36 pmss pre mix self-check {ck[1]}: bitwise {same}")
+            if not same:
+                a36k.A36["pmss"] = False
+                return ref
+        lm.PRE_SS.clear()
+        lm.PRE_SS[id(out)] = (out, parts, q)
+        return out
 
     def _stats_target(self, where: str):
         """(layer, phi) of the _h that reads this sublayer's post-mix output: this layer's MLP one after attention,

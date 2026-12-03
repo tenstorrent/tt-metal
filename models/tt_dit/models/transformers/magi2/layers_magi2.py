@@ -54,6 +54,11 @@ def _eltwise_failed(what: str, e: Exception) -> None:
     logger.warning(f"eltwise kernel {what} failed, using the ttnn ops: {type(e).__name__}: {e}")
 
 
+# a36 "pmss": id(x) -> (x, partial square sums, q) of the pre mix that made x (transformer_magi2.PreviewLayer._pre),
+# read by the next MultiModalityRMSNorm.exact of x; at most one entry
+PRE_SS: dict = {}
+
+
 def sumsq(x: ttnn.Tensor) -> ttnn.Tensor:
     """sum(x^2) over the last dim, keepdim, fp32."""
     if SUMSQ["on"] and x.dtype == ttnn.bfloat16 and x.layout == ttnn.TILE_LAYOUT and not x.memory_config().is_sharded():
@@ -364,10 +369,24 @@ class MultiModalityRMSNorm(Module):
     def exact(self, x: ttnn.Tensor, masks=None, *, dtype=None) -> ttnn.Tensor:
         """`forward` (rounded to `dtype`) in fewer ops with the same fp32 math: +eps as an output activation of the
         mean, the weight rows sliced once, the rounding in the last multiply. x [..., dim] -> same shape."""
-        global _ADD_ACT_OK
+        from . import a36_kernels as a36k
+
+        hit = PRE_SS.pop(id(x), None)
+        if (hit is not None and hit[0] is x and a36k.A36["pmss"] and x.dtype == ttnn.bfloat16 and _eltwise_ok(x)
+                and (self.num_modality == 1 or masks is not None)):  # fmt: skip
+            # a36 "pmss": the row sums of squares from the pre mix's partials (no row_sumsq), the multiply / rsqrt
+            # in norm_apply; another fp32 summation order: checked close (not bitwise) once per shape
+            from .eltwise_kernel import norm_apply
+
+            mk = list(masks)[: self.num_modality] if self.num_modality > 1 else None
+            fast = lambda: norm_apply(x, hit[1], self._weight_bcast(), mk, dtype=dtype or ttnn.float32,  # noqa: E731
+                                      ss=(1.0 / x.shape[-1], self.eps), parts=hit[2])  # fmt: skip
+            got = a36k.checked("pmss", (tuple(x.padded_shape), self.num_modality, dtype), fast,
+                               lambda: self._exact_tail(x, sumsq(x), masks, dtype), close=True)  # fmt: skip
+            if got is not None:
+                return got
         x_in = x
         ss = sumsq(x)
-        from . import a36_kernels as a36k
 
         if (a36k.A36["nrs"] and x_in.dtype == ttnn.bfloat16 and _eltwise_ok(x_in) and SUMSQ["on"]
                 and ss.dtype == ttnn.float32 and (self.num_modality == 1 or masks is not None)):  # fmt: skip

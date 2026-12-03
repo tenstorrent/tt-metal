@@ -21,6 +21,7 @@
 #include "api/compute/eltwise_unary/addcmul.h"
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
 #include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/reconfig_data_format.h"
 #include "api/dataflow/circular_buffer.h"
 
 namespace {
@@ -139,8 +140,22 @@ void kernel_main() {
     // this core's positions: the column-major deal of MHC_TOTAL over MHC_NCORES cores (defines; no runtime args)
     const uint32_t core_i = get_absolute_logical_x() * MHC_GRID_Y + get_absolute_logical_y();
     constexpr uint32_t BASE = MHC_TOTAL / MHC_NCORES, REM = MHC_TOTAL % MHC_NCORES;
+#ifdef MHC_UNIT
+    // a36 "pmss": the deal is over units of MHC_UNIT consecutive positions (a quarter row-tile); each unit also yields
+    // the fp32 partial row sums of squares of its rounded outputs (32 lanes, compute_sumsq.cpp's first stage: the
+    // first square by an SFPU multiply, the rest acc + x * x by addcmul), packed to CB_PART after its last position
+    const uint32_t num_pos = (BASE + (core_i < REM ? 1 : 0)) * MHC_UNIT;
+    const uint32_t start_pos = (core_i * BASE + (core_i < REM ? core_i : REM)) * MHC_UNIT;
+    constexpr uint32_t CB_SS = MHC_CB_SS, CB_PART = MHC_CB_PART, D_SQ = 3;
+    constexpr uint32_t ONE_F = 0x3F800000u;
+    CircularBuffer cbss(CB_SS), cbpart(CB_PART);
+#else
     const uint32_t num_pos = BASE + (core_i < REM ? 1 : 0);
     const uint32_t start_pos = core_i * BASE + (core_i < REM ? core_i : REM);
+#endif
+#if defined(MHC_UNIT) && (MHC_MODE == 1 || MHC_MODE == 2)
+#error "MHC_UNIT (a36 pmss) needs the SFPU modes 0 / 3 (dest slot 3 holds the square sums)"
+#endif
 
     CircularBuffer cbx(CB_X), cby(CB_Y), cbcol(CB_COL), cbb(CB_BCAST), cbo(CB_OUT);
 
@@ -160,6 +175,10 @@ void kernel_main() {
                 cbb.pop_front(N_COEF);
             }
             cbcol.wait_front(N_COEF);
+#ifdef MHC_UNIT
+            reconfig_data_format_srca(CB_COL);
+            pack_reconfig_data_format(CB_BCAST);
+#endif
             unary_bcast_init<BroadcastType::COL>(CB_COL);
             for (uint32_t k = 0; k < N_COEF; ++k) {
                 tile_regs_acquire();
@@ -183,6 +202,44 @@ void kernel_main() {
         if constexpr (HAS_Y) {
             cby.wait_front(1);
         }
+#ifdef MHC_UNIT
+        {  // N_OUT == 1, modes 0 / 3
+            const uint32_t k = (p - start_pos) % MHC_UNIT;
+            if (k != 0 || p != start_pos) {  // the square-sum copies below switched srcA to fp32 / unpack-to-dest
+                reconfig_data_format_srca(CB_X);
+                copy_init(CB_X);
+            }
+            tile_regs_acquire();
+            output_o(0);
+            if (k == 0) {
+                mul_binary_tile_init();
+                mul_binary_tile(D_ACC, D_ACC, D_SQ);
+            } else {
+                cbss.wait_front(1);
+                reconfig_data_format_srca(CB_SS);
+                copy_init(CB_SS);
+                copy_tile(CB_SS, 0, D_SQ);
+                addcmul_tile_init();
+                addcmul_tile<DataFormat::Float32>(D_SQ, D_ACC, D_ACC, D_SQ, ONE_F);
+            }
+            tile_regs_commit();
+            if (k != 0) {
+                cbss.pop_front(1);
+            }
+            tile_regs_wait();
+            cbo.reserve_back(1);
+            pack_reconfig_data_format(CB_OUT);
+            pack_tile(D_ACC, CB_OUT);
+            cbo.push_back(1);
+            const uint32_t sq_cb = k + 1 == MHC_UNIT ? CB_PART : CB_SS;
+            CircularBuffer cbsq(sq_cb);
+            cbsq.reserve_back(1);
+            pack_reconfig_data_format(sq_cb);
+            pack_tile(D_SQ, sq_cb);
+            cbsq.push_back(1);
+            tile_regs_release();
+        }
+#else
         for (uint32_t o = 0; o < N_OUT; ++o) {
             tile_regs_acquire();
             output_o(o);
@@ -193,6 +250,7 @@ void kernel_main() {
             cbo.push_back(1);
             tile_regs_release();
         }
+#endif
         cbx.pop_front(N);
         if constexpr (HAS_Y) {
             cby.pop_front(1);

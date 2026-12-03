@@ -104,7 +104,15 @@ void kernel_main() {
         const uint32_t c = p - r * Ct;
 
         if (r != cur_r) {
+#if NA_PART
+            // a36 "pmss": the NA_PART partial square-sum tiles of row-tile r (pages r * NA_PART + q) to the compute
+            cbrb.reserve_back(NA_PART);
+            for (uint32_t q = 0; q < NA_PART; ++q) {
+                noc.async_read(s_rs, cbrb, FP, {.page_id = r * NA_PART + q}, {.offset_bytes = q * FP});
+            }
+#else
             noc.async_read(s_rs, cbraw, FP, {.page_id = r}, {.offset_bytes = S_RS * FP});
+#endif
             if constexpr (has_masks) {
                 const uint32_t rm = r % RTM;
                 noc.async_read(s_m0, cbraw, FP, {.page_id = rm}, {.offset_bytes = (S_MASK + 0) * FP});
@@ -137,6 +145,9 @@ void kernel_main() {
             } else {
                 ucode = 0;
             }
+#if NA_PART
+            cbrb.push_back(NA_PART);
+#else
             // rs broadcast over the columns
             cbrb.reserve_back(1);
             volatile tt_l1_ptr uint32_t* rs = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(raw + S_RS * FP);
@@ -150,6 +161,7 @@ void kernel_main() {
                 }
             }
             cbrb.push_back(1);
+#endif
 #if NA_WROW
             cbflag.reserve_back(1);
             *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_flag)) = ucode == 0xFF ? 1 : 0;

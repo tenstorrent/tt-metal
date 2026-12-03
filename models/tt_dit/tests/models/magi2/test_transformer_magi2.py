@@ -2152,6 +2152,20 @@ def test_a36_kernels(mesh_device):
             cmp(f"postv2[{rows},w{wcols}]",
                 lambda: mhc_post_stats(xs, res4, ys, hps, phi, post_off=n4, n=n4, pair="v2"),
                 lambda: mhc_post_stats(xs, res4, ys, hps, phi, post_off=n4, n=n4))
+        # pmss: the pre mix with partial square sums (mix output bitwise), the norm from them (close, not bitwise)
+        from models.tt_dit.models.transformers.magi2.mhc_mix import mhc_mix, mhc_mix_ss
+
+        hpre = dev(torch.rand(rows, 24, generator=gen) * 2)
+        cmp(f"pmss_mix[{rows}]", lambda: mhc_mix_ss(xs, hpre, n4, 4)[0], lambda: mhc_mix(xs, hpre, n4, n_out=1))
+        xm, pm = mhc_mix_ss(xs, hpre, n4, 4)
+        nfast = ek.norm_apply(xm, pm, wr, None, dtype=ttnn.bfloat16, ss=(1.0 / 3072, 1e-6), parts=4)
+        nref = ek.norm_apply(xm, ttnn.rsqrt(ttnn.multiply(lm.sumsq(xm), 1.0 / 3072, activations=act)), wr, None,
+                             dtype=ttnn.bfloat16)  # fmt: skip
+        ok, st = a36k.close_enough(nfast, nref)
+        results[f"pmss_norm[{rows}]"] = dict(
+            bitwise=ok, close=st, ms_ttnn=timed(lambda: (mhc_mix(xs, hpre, n4, n_out=1), lm.sumsq(xm))),
+            ms_a36=timed(lambda: mhc_mix_ss(xs, hpre, n4, 4)))  # fmt: skip
+        logger.info(f"A36 pmss_norm[{rows}]: {results[f'pmss_norm[{rows}]']}")
         # data-movement batching ("dm"): norm_apply (pre-norm width, one modality) and row_sumsq, on vs off
         xn = dev(torch.randn(rows, c, generator=gen) * 3)
         wn = dev((1 + torch.randn(c, generator=gen) * 0.1).view(1, c).expand(32, c).contiguous(), ttnn.float32)

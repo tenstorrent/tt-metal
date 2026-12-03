@@ -22,6 +22,11 @@
 #include "api/compute/eltwise_unary/typecast.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
+#if NA_PART
+#include "api/compute/transpose_dest.h"
+#include "api/compute/copy_dest_rows.h"
+#include "api/compute/copy_dest_values.h"
+#endif
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/reconfig_data_format.h"
@@ -46,6 +51,40 @@ constexpr uint32_t CB_RS = get_compile_time_arg_val(9);
 constexpr uint32_t CB_R = CB_RS;
 #else
 constexpr uint32_t CB_R = CB_RB;
+#endif
+
+#if NA_PART
+// compute_sumsq.cpp's lane fold of D_ACC (dest slot 2 as scratch): column 0 = the sum over the 32 columns
+FORCE_INLINE void add_scratch() {
+    add_binary_tile_init();
+    add_binary_tile(D_ACC, 2, D_ACC);
+}
+FORCE_INLINE void fold_lanes() {
+    constexpr uint32_t D_T = 2;
+    transpose_dest_init<true, true>();
+    transpose_dest<true, true>(D_ACC);
+    copy_dest_values_init();
+    for (uint32_t band = 0; band < 4; ++band) {
+        copy_dest_rows(D_T, band, D_ACC, band + 4);  // rows 16-31 -> 0-15
+    }
+    add_scratch();
+    copy_dest_values_init();
+    copy_dest_rows(D_T, 0, D_ACC, 2);  // rows 8-15 -> 0-7
+    copy_dest_rows(D_T, 1, D_ACC, 3);
+    add_scratch();
+    copy_dest_values_init();
+    copy_dest_rows(D_T, 0, D_ACC, 1);  // rows 4-7 -> 0-3
+    add_scratch();
+    copy_dest_values_init();
+    copy_dest_row(D_T, 0, D_ACC, 2);  // rows 2-3 -> 0-1
+    copy_dest_row(D_T, 1, D_ACC, 3);
+    add_scratch();
+    copy_dest_values_init();
+    copy_dest_row(D_T, 0, D_ACC, 1);  // row 1 -> 0
+    add_scratch();
+    transpose_dest_init<true, true>();
+    transpose_dest<true, true>(D_ACC);
+}
 #endif
 
 FORCE_INLINE void round_to_bf16() {
@@ -103,8 +142,38 @@ void kernel_main() {
                 cbf.pop_front(1);
 #endif
             }
+#if NA_PART
+            // a36 "pmss": CB_RB brings the NA_PART partial square-sum tiles of this row-tile (32 lanes each, from the
+            // pre mix); summed in order, the lanes folded as compute_sumsq.cpp (column 0 = the row's sum of squares)
+            cbrb.wait_front(NA_PART);
+            tile_regs_acquire();
+            reconfig_data_format_srca(CB_RB);
+            copy_init(CB_RB);
+            copy_tile(CB_RB, 0, D_ACC);
+            for (uint32_t q = 1; q < NA_PART; ++q) {
+                copy_init(CB_RB);
+                copy_tile(CB_RB, q, D_OP);
+                add_binary_tile_init();
+                add_binary_tile(D_ACC, D_OP, D_ACC);
+            }
+            fold_lanes();
+            binop_with_scalar_tile_init();
+            mul_unary_tile(D_ACC, INV_BITS);
+            add_unary_tile(D_ACC, EPS_BITS);
+            rsqrt_tile_init();
+            rsqrt_tile<RsqrtMode::Default>(D_ACC);
+            tile_regs_commit();
+            cbrb.pop_front(NA_PART);
+            tile_regs_wait();
+            cbrs.reserve_back(1);
+            pack_reconfig_data_format(CB_RS);
+            pack_tile(D_ACC, CB_RS);
+            pack_reconfig_data_format(CB_OUT);
+            cbrs.push_back(1);
+            tile_regs_release();
+            cbrs.wait_front(1);
+#elif NA_SS
             cbrb.wait_front(1);
-#if NA_SS
             tile_regs_acquire();
             reconfig_data_format_srca(CB_RB);
             copy_init(CB_RB);
@@ -124,6 +193,8 @@ void kernel_main() {
             cbrs.push_back(1);
             tile_regs_release();
             cbrs.wait_front(1);
+#else
+            cbrb.wait_front(1);
 #endif
 #if NA_WROW
             cbf.wait_front(1);
@@ -138,8 +209,14 @@ void kernel_main() {
         copy_init(CB_X);
         copy_tile(CB_X, 0, D_ACC);
         reconfig_data_format_srca(CB_R);
+#if NA_PART  // rs in column 0 only: broadcast over the columns (exact fp32 unpack-to-dest broadcast)
+        unary_bcast_init<BroadcastType::COL>(CB_R);
+        unary_bcast<BroadcastType::COL>(CB_R, 0, D_OP);
+        unary_bcast_uninit<BroadcastType::COL>(CB_R);
+#else
         copy_init(CB_R);
         copy_tile(CB_R, 0, D_OP);
+#endif
         mul_binary_tile_init();
         mul_binary_tile(D_ACC, D_OP, D_ACC);
         if (mixed) {

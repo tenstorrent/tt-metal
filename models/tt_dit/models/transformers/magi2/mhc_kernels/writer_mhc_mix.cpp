@@ -13,8 +13,19 @@ void kernel_main() {
     const uint32_t out_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t core_i = get_absolute_logical_x() * MHC_GRID_Y + get_absolute_logical_y();
     constexpr uint32_t BASE = MHC_TOTAL / MHC_NCORES, REM = MHC_TOTAL % MHC_NCORES;
+#ifdef MHC_UNIT
+    // a36 "pmss": the deal is over units of MHC_UNIT consecutive positions; after a unit's last position its partial
+    // square-sum tile (CB MHC_CB_PART, fp32) goes to page unit of the partials tensor (common arg 1)
+    const uint32_t num_pos = (BASE + (core_i < REM ? 1 : 0)) * MHC_UNIT;
+    const uint32_t start_pos = (core_i * BASE + (core_i < REM ? core_i : REM)) * MHC_UNIT;
+    constexpr auto part_args = TensorAccessorArgs<MHC_PART_ARGS>();
+    const auto s_part = TensorAccessor(part_args, get_common_arg_val<uint32_t>(1));
+    CircularBuffer cbpart(MHC_CB_PART);
+    const uint32_t part_page = get_local_cb_interface(MHC_CB_PART).fifo_page_size;
+#else
     const uint32_t num_pos = BASE + (core_i < REM ? 1 : 0);
     const uint32_t start_pos = core_i * BASE + (core_i < REM ? core_i : REM);
+#endif
 
     constexpr uint32_t cb_out = get_compile_time_arg_val(0);
     constexpr uint32_t n_out = get_compile_time_arg_val(1);
@@ -56,6 +67,14 @@ void kernel_main() {
         }
         noc.async_write_barrier();
         cbo.pop_front(n_out);
+#ifdef MHC_UNIT
+        if ((p + 1) % MHC_UNIT == 0) {
+            cbpart.wait_front(1);
+            noc.async_write(cbpart, s_part, part_page, {.offset_bytes = 0}, {.page_id = p / MHC_UNIT});
+            noc.async_write_barrier();
+            cbpart.pop_front(1);
+        }
+#endif
     }
 #endif
 }

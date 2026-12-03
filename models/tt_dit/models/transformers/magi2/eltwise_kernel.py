@@ -55,16 +55,20 @@ def _rows(t: ttnn.Tensor) -> int:
 
 
 def norm_apply(x: ttnn.Tensor, rs: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttnn.Tensor] | None,
-               dtype=ttnn.bfloat16, ss: tuple[float, float] | None = None) -> ttnn.Tensor:  # fmt: skip
+               dtype=ttnn.bfloat16, ss: tuple[float, float] | None = None, parts: int = 0) -> ttnn.Tensor:  # fmt: skip
     """x [..., R, C] bf16, rs [..., R, 1] fp32 (rsqrt(mean(x^2) + eps), column 0), wb [1, 1, 32 * M, C] fp32 (tile
     row k: modality k's weight (1 + w) in all 32 rows), masks: M fp32 [1, 1, Rm, 1] 0/1 row masks (row t of x uses
     mask row t mod Rm), None with M = 1 -> round((x * rs) * w_row) [..., R, C] in `dtype` (bf16 or fp32), x's memory
     config. ss = (1 / dim, eps) (a36 "nrs"): `rs` holds the row sums of squares and the kernel makes
-    rsqrt(ss * (1 / dim) + eps) itself, once per row-tile (the SFPU ops of exact's multiply + rsqrt)."""
+    rsqrt(ss * (1 / dim) + eps) itself, once per row-tile (the SFPU ops of exact's multiply + rsqrt).
+    parts = Q > 0 (a36 "pmss", with ss): `rs` is the pre mix's [1, 1, R, Q * 32] fp32 partial square sums (32 lanes
+    per quarter row-tile, mhc_mix(ss_parts=Q)); summed in order and folded here (a different fp32 order than
+    row_sumsq: not bit-identical)."""
     _interleaved("x", x, ttnn.bfloat16)
     _interleaved("rs", rs, ttnn.float32)
     _interleaved("wb", wb, ttnn.float32)
     assert dtype in (ttnn.bfloat16, ttnn.float32)
+    assert not parts or ss is not None
     C = x.padded_shape[-1]
     assert C == x.shape[-1] and C % TILE == 0, x.shape
     M = wb.padded_shape[-2] // TILE
@@ -72,7 +76,8 @@ def norm_apply(x: ttnn.Tensor, rs: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttn
     assert (masks is None) == (M == 1) or (masks is not None and len(masks) == M), (M, masks is None)
     has_masks = masks is not None
     rows = _rows(x)
-    assert rows % TILE == 0 and _rows(rs) == rows and rs.padded_shape[-1] == TILE, (x.padded_shape, rs.padded_shape)
+    assert rows % TILE == 0 and _rows(rs) == rows and rs.padded_shape[-1] == TILE * max(1, parts), (
+        x.padded_shape, rs.padded_shape)  # fmt: skip
     mlist = list(masks) if has_masks else [rs]
     for i, m in enumerate(mlist if has_masks else []):
         _interleaved(f"mask{i}", m, ttnn.float32)
@@ -91,7 +96,7 @@ def norm_apply(x: ttnn.Tensor, rs: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttn
     if ss is not None:
         from .mhc_mix import f32_bits
 
-        key = key + (("ss", f32_bits(ss[0]), f32_bits(ss[1])),)
+        key = key + (("ss", f32_bits(ss[0]), f32_bits(ss[1]), parts),)
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
@@ -102,7 +107,7 @@ def norm_apply(x: ttnn.Tensor, rs: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttn
         out_page = BF16_TILE if dtype == ttnn.bfloat16 else F32_TILE
         cbs = [
             _cb(cores, NA_X, 2 * batch, ttnn.bfloat16, BF16_TILE),
-            _cb(cores, NA_RB, 2, ttnn.float32, F32_TILE),
+            _cb(cores, NA_RB, 2 * max(1, parts), ttnn.float32, F32_TILE),
             _cb(cores, NA_W, 2 * batch, ttnn.float32, F32_TILE),
             _cb(cores, NA_RAW, 8, ttnn.float32, F32_TILE),
             _cb(cores, NA_FLAG, 2, ttnn.uint32, 32),
@@ -119,7 +124,7 @@ def norm_apply(x: ttnn.Tensor, rs: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttn
 
             compute_ct += [f32_bits(ss[0]), f32_bits(ss[1]), NA_RS]
             cbs.append(_cb(cores, NA_RS, 1, ttnn.float32, F32_TILE))
-            nd = nd + [("NA_SS", "1")]
+            nd = nd + [("NA_SS", "1")] + ([("NA_PART", str(parts))] if parts else [])
         wdw = wd
         if batch > 1:
             nd = nd + [("NA_BATCH", str(batch))]
