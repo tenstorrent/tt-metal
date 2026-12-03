@@ -469,5 +469,8 @@ class Flux2Transformer(Module):
             self.norm_out(ttnn.unsqueeze(spatial, 0), dynamic_weight=norm_out_scale, dynamic_bias=norm_out_shift), 0
         )
 
-        spatial = self._ccl_manager.all_gather(spatial, dim=-1, mesh_axis=self._tp_axis, use_hyperparams=True)
+        # Hyperparameters for the row capacity, so every size takes the same program.
+        spatial = self._ccl_manager.all_gather(
+            spatial, dim=-1, mesh_axis=self._tp_axis, use_hyperparams=True, hyperparam_rows=self._row_capacity
+        )
         return self.proj_out(spatial)
