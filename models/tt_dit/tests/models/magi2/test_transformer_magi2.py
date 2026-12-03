@@ -652,7 +652,9 @@ def test_expert_dest_poison(mesh_device):
     dest (as a kernel that does not clear it would); the routed part run right after it must give the same output as
     without (bit-identical, finite). Cases: poison before the routed part (index kernels, combine_idx), before the
     combine_idx only, before the routed part with the row-index combine (EXPIDX off), and the low-precision path
-    (bf8 experts: unified_routed_expert_moe + combine). Asserted with CFG dzero=1 (default); dzero=0 reported."""
+    (bf8 experts: unified_routed_expert_moe + combine). Poison kinds: dest, L1 from the CB base (unwritten L1 the
+    kernels might read), both. Asserted for the default kernels ("fixed"); "legacy" (dzero, fence, czero, inval all 0)
+    reported."""
     layout = _layout(mesh_device)
     core = tm.CoreMultiHeadMoE(layout)
     h, e, d, inter, hl, ec = core.num_heads, core.num_experts, core.d, core.inter, core.local_heads, core.local_experts
@@ -672,12 +674,17 @@ def test_expert_dest_poison(mesh_device):
     slots = min(core.top_k, ec)
     saved = (dict(expert_kernel.CFG), tm.EXPIDX["on"], core.bf8_experts)
 
-    def combine_only(poison):
+    kind = {"dest": True, "l1": False}
+
+    def poison():
+        expert_kernel.poison_dest(mesh_device, dest=kind["dest"], l1=kind["l1"])
+
+    def combine_only(p):
         xri, counts, tables = expert_kernel.routing_index(wl)
         x_rm = ttnn.to_layout(ttnn.reshape(x_all, [hl * n, d]), ttnn.ROW_MAJOR_LAYOUT)
         y = core._routed_rows(x_rm, xri, counts, n)
-        if poison:
-            expert_kernel.poison_dest(mesh_device)
+        if p:
+            poison()
         return expert_kernel.combine_idx(y, wl, tables, slots)
 
     cases = {
@@ -688,8 +695,10 @@ def test_expert_dest_poison(mesh_device):
     }
     res = {}
     try:
-        for dzero in (1, 0):
-            expert_kernel.CFG["dzero"] = dzero
+        legacy = {"dzero": 0, "fence": 0, "czero": 0, "inval": 0}
+        for cname, kname in [(c, k) for c in ("fixed", "legacy") for k in ("dest", "l1", "both")]:
+            expert_kernel.CFG.update(saved[0] if cname == "fixed" else legacy)
+            kind.update(dest=kname != "l1", l1=kname != "dest")
             for name, (expidx, bf8, fn) in cases.items():
                 tm.EXPIDX["on"] = expidx
                 if core.bf8_experts != bf8:
@@ -699,16 +708,17 @@ def test_expert_dest_poison(mesh_device):
                 bad, nonfinite, maxdiff = 0, 0, 0.0
                 for _ in range(3):
                     if name != "idx_combine":
-                        expert_kernel.poison_dest(mesh_device)
+                        poison()
                     out = devs(fn(True) if name == "idx_combine" else fn(None))
                     bad += sum(int(not torch.equal(a, b)) for a, b in zip(out, ref))
                     nonfinite += sum(int((~torch.isfinite(a)).any(-1).sum()) for a in out)
                     fin = [torch.isfinite(a) & torch.isfinite(b) for a, b in zip(out, ref)]
                     maxdiff = max([maxdiff] + [float((a - b)[f].abs().max()) for a, b, f in zip(out, ref, fin)])
-                res[f"dzero={dzero} {name}"] = {"devices_differing": bad, "nonfinite_rows": nonfinite, "calls": 3,
-                                                "max_diff_finite": maxdiff,
+                tag = f"{cname} poison={kname} {name}"
+                res[tag] = {"devices_differing": bad, "nonfinite_rows": nonfinite, "calls": 3,
+                                                "max_diff_finite": maxdiff, "l1_bytes": expert_kernel._POISON_L1.get(id(mesh_device)),
                                                 "ref_finite": all(bool(torch.isfinite(a).all()) for a in ref)}  # fmt: skip
-                logger.info(f"EXPERT DEST POISON dzero={dzero} {name}: {res[f'dzero={dzero} {name}']}")
+                logger.info(f"EXPERT DEST POISON {tag}: {res[tag]}")
     finally:
         expert_kernel.CFG.clear()
         expert_kernel.CFG.update(saved[0])
@@ -718,7 +728,7 @@ def test_expert_dest_poison(mesh_device):
             core.bf8_experts = saved[2]
     logger.info(f"EXPERT DEST POISON {res}")
     for k, r in res.items():
-        if k.startswith("dzero=1") and not k.endswith("lowprec_all"):  # the unified op's kernel is not ours
+        if k.startswith("fixed") and not k.endswith("lowprec_all"):  # the unified op's kernel is not ours
             assert r["devices_differing"] == 0 and r["nonfinite_rows"] == 0 and r["ref_finite"], (k, res)
 
 

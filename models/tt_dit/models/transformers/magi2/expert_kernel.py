@@ -477,20 +477,43 @@ def _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il, c):
     return _PROGRAMS[key]
 
 
-def poison_dest(device) -> None:
+_POISON_L1 = {}  # device id -> CB bytes that fit
+
+
+def poison_dest(device, dest: bool = True, l1: bool = False) -> None:
     """Test only (a35): every core's dest register file left full of NaN (mhc_kernels/compute_dest_poison.cpp), as
-    after a kernel that does not clear it; the next kernel on each core starts with that dest."""
+    after a kernel that does not clear it, and / or (l1) the core's L1 from the CB base up (as far as a CB fits) filled
+    with NaN bits (reader_l1_poison.cpp), as unwritten L1 after earlier kernels may be; the next kernel on each core
+    starts with that dest / L1."""
     grid = device.compute_with_storage_grid_size()
     cores = _all_cores(grid)
     t, t2 = _u32(device, [32, 32]), _u32(device, [32, 32])  # generic_op wants an input and an output
-    cbs = [ttnn.CBDescriptor(total_size=F32_TILE, core_ranges=cores, format_descriptors=[
-        ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.float32, page_size=F32_TILE)])]  # fmt: skip
-    kernel = ttnn.KernelDescriptor(
-        kernel_source=os.path.join(KERNEL_DIR, "compute_dest_poison.cpp"), core_ranges=cores, compile_time_args=[0],
-        runtime_args=ttnn.RuntimeArgs(),
-        config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True))  # fmt: skip
-    program = ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=cbs)
-    program.custom_program_hash = 0x6D686399 << 32
-    ttnn.generic_op([t, t2], program)
+    sizes = [_POISON_L1[id(device)]] if id(device) in _POISON_L1 else [s * 1024 for s in (1400, 1300, 1200, 1100,
+                                                                                            1000, 900, 800, 600)]
+    for size in sizes if l1 else [F32_TILE]:
+        cbs = [ttnn.CBDescriptor(total_size=size, core_ranges=cores, format_descriptors=[
+            ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.float32, page_size=size)])]  # fmt: skip
+        kernels = []
+        if dest:
+            kernels.append(ttnn.KernelDescriptor(
+                kernel_source=os.path.join(KERNEL_DIR, "compute_dest_poison.cpp"), core_ranges=cores,
+                compile_time_args=[0], runtime_args=ttnn.RuntimeArgs(),
+                config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)))  # fmt: skip
+        if l1:
+            kernels.append(ttnn.KernelDescriptor(
+                kernel_source=os.path.join(KERNEL_DIR, "reader_l1_poison.cpp"), core_ranges=cores,
+                compile_time_args=[0, size // 4], runtime_args=ttnn.RuntimeArgs(),
+                config=ttnn.ReaderConfigDescriptor()))  # fmt: skip
+        program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+        program.custom_program_hash = (0x6D686399 << 32) | (size << 2) | (int(dest) << 1) | int(l1)
+        try:
+            ttnn.generic_op([t, t2], program)
+        except Exception:  # noqa: BLE001  CB too large for this device's free L1: try a smaller one
+            if size == sizes[-1]:
+                raise
+            continue
+        if l1:
+            _POISON_L1[id(device)] = size
+        break
     ttnn.deallocate(t)
     ttnn.deallocate(t2)
