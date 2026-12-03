@@ -6,7 +6,8 @@ into TILE bytes) in C++ (tt/csrc/engram_host.cpp), bit for bit (tests/test_engra
 process needs neither numba nor a short GIL switch interval: each call releases the GIL once for all its work and
 runs it on a persistent pool of std::threads (``threads`` a call). Same signatures and results as the numba
 functions: ``ngram_hashes``, ``tile_rows_chips``, ``tile_rows``, ``pack_rows``, ``pack_into``; plus
-``hash_tile_chips``, HOST_HIDE's whole job of a layer (hash, then the gather into every chip's share) in one call.
+``hash_tile_chips``, HOST_HIDE's whole job of a layer (hash, then the gather into every chip's share) in one call;
+``fill_job`` / ``fill_job_raw`` (the packed table / rel7's raw table of ENGRAM_TABLE=shared) TtEngramRows.fill_tp's job.
 
 Built on first use with torch.utils.cpp_extension.load (g++ -O3, no ttnn / CMake build; cached under
 $TORCH_EXTENSIONS_DIR or ~/.cache/torch_extensions, rebuilt when the source changes; ``build()`` warms it).
@@ -272,6 +273,107 @@ def fill_job(
 
 
 _OUTS = {}  # id(outs tuple) -> (the tuple, its addresses): the staging views are made once a layer
+
+
+def fill_job_raw(
+    hasher,
+    layer: int,
+    ids: torch.Tensor,
+    tail: torch.Tensor,
+    weight,
+    scale,
+    outs: tuple,
+    q: int,
+    threads=None,
+    valid: int | None = None,
+    want_tail: torch.Tensor | None = None,
+    fast: bool = True,
+):
+    """``fill_job`` for ENGRAM_TABLE=shared (pone Engram sharing): the table is rel7's raw checkpoint bytes, weight (e4m3) [N, dim]
+    and scale (e8m0) [N, dim / 32] uint8 tensors (rows contiguous, any row stride), not P's packed rows. ONE C++ call: the same
+    valid / tail / hash / range check, then each row gathered and packed to bfloat8_b straight into every chip's TILE bytes:
+    the bytes ``fill_job`` writes from ``pack_into`` of the same table (tests/test_engram_shared_cpu.py), without the
+    torch gather, the [S, slots, 256] intermediate and the per-chip tile_bytes. -> (new tail, {"hash": ms, "lookup_pack": ms}).
+    ``fast`` (default): each 16-value group packed by one max + one lookup a byte (FastPack in the C++, the same bytes; False:
+    the resident build's pack16, for the test of both forms).
+    """
+    from models.demos.deepseek_v41_flash_d_p.reference.ngram import DEAD
+
+    from .engram_bfp8 import _BYTE, _EXP, _GAPS, _ZERO
+
+    global _TABLES
+    if ids.dtype not in (torch.int64, torch.int32) or not ids.is_contiguous() or ids.dim() != 1:
+        ids = ids.reshape(-1).long().contiguous()
+    assert tail.dtype == torch.int64 and tail.is_contiguous() and tail.numel() == hasher.tail_len, (
+        tail.dtype,
+        tail.shape,
+    )
+    if want_tail is not None:
+        assert want_tail.dtype == torch.int64 and want_tail.is_contiguous() and want_tail.numel() == hasher.tail_len
+    for t in (weight, scale):
+        assert isinstance(t, torch.Tensor) and t.device.type == "cpu" and t.dtype == torch.uint8 and t.dim() == 2, (
+            type(t),
+            getattr(t, "dtype", None),
+        )
+        assert t.stride(1) == 1, t.stride()
+    n_rows, dim = weight.shape
+    assert scale.shape[0] == n_rows and dim % 16 == 0 and dim % scale.shape[1] == 0, (weight.shape, scale.shape)
+    assert (dim // scale.shape[1]) % 16 == 0, (dim, scale.shape)  # (a 16-value group never straddles two scales)
+    slots = hasher.tail_len * hasher.n_heads
+    s = ids.numel()
+    assert len(outs) * q >= s, (len(outs), q, s)
+    key = ("raw", id(outs))
+    ptrs = _OUTS.get(key)
+    if ptrs is None or ptrs[0] is not outs:
+        nbytes = q * slots * dim * 17 // 16
+        assert q % 32 == 0 and (slots * dim // 16) % 2 == 0, (q, slots, dim)
+        for o in outs:
+            assert (o.numel() if isinstance(o, torch.Tensor) else o.size) == nbytes, (nbytes,)
+        ptrs = _OUTS[key] = (outs, [_ptr(o, np.uint8, writable=True) for o in outs])
+    if _TABLES is None:
+        _TABLES = (np.ascontiguousarray(_EXP.int().numpy()), np.ascontiguousarray(_ZERO.numpy()), _BYTE.numpy().copy())
+    et, zt, bt = _TABLES
+    assert bt.shape[1] == _GAPS
+    tmap, mult, primes, offsets = _hash_consts(hasher, layer)
+    new_tail = np.empty(hasher.tail_len, dtype=np.int64)
+    n_valid, bad_ids, bad_rows, tail_ok, hash_us, tile_us = build().engram_job_raw(
+        ids.data_ptr(),
+        ids.dtype == torch.int32,
+        s,
+        -1 if valid is None else int(valid),
+        tail.data_ptr(),
+        0 if want_tail is None else want_tail.data_ptr(),
+        new_tail.ctypes.data,
+        tmap.ctypes.data,
+        mult.ctypes.data,
+        primes.ctypes.data,
+        offsets.ctypes.data,
+        hasher.tail_len,
+        int(tmap.shape[0]),
+        hasher.max_ngram_size,
+        hasher.n_heads,
+        int(hasher.pad_id),
+        int(DEAD),
+        weight.data_ptr(),
+        weight.stride(0),
+        scale.data_ptr(),
+        scale.stride(0),
+        n_rows,
+        dim,
+        scale.shape[1],
+        et.ctypes.data,
+        zt.ctypes.data,
+        bt.ctypes.data,
+        _GAPS,
+        ptrs[1],
+        int(q),
+        _threads(threads),
+        bool(fast),
+    )
+    assert bad_ids == 0, f"token id outside the vocabulary ({bad_ids} reads)"
+    assert bad_rows == 0, f"engram row out of range ({bad_rows} ids)"
+    assert tail_ok, (layer, new_tail, want_tail)
+    return new_tail, {"hash": hash_us / 1e3, "lookup_pack": tile_us / 1e3}
 
 
 def _pack(w, s, exps, e_stride, mags, m_stride, threads):

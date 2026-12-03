@@ -319,6 +319,14 @@ class TtEngramRows:
             p = self._packed = p.result()
         return p
 
+    def _raw_job(self) -> bool:
+        """ENGRAM_TABLE=shared with the C++ host path and ENGRAM_SHARED_JOB=one: fill_tp / the prepack job are one fill_job_raw call."""
+        return (
+            self.mode == "shared"
+            and settings.get("ENGRAM_HOST_IMPL") == "cpp"
+            and settings.get("ENGRAM_SHARED_JOB") == "one"
+        )
+
     def table_bytes(self):
         """(weight, scale) uint8: rel7's shared table (ENGRAM_TABLE=shared, read now: it may have moved into RAM since the last
         chunk), else this layer's own."""
@@ -332,6 +340,14 @@ class TtEngramRows:
         weight, scale = self.table_bytes()
         flat = ids.reshape(-1)
         n = flat.numel()
+        dead = (
+            flat < 0
+        )  # (-1: an image position, P_VIS: a zero row, as the packed gather's; packs to exponent 0, magnitudes 0)
+        if n and bool(dead.any()):
+            assert int(flat.min()) >= -1, "engram row out of range"
+            w, s = self.gather(flat.clamp(min=0))
+            w[dead], s[dead] = 0, 0
+            return w, s
         assert int(flat.min()) >= 0 and int(flat.max()) < self.table.num_rows, "engram row out of range"
         order = torch.argsort(flat)  # sorted reads: neighbouring rows share pages
         sids = flat[order]
@@ -654,6 +670,22 @@ class TtEngramRows:
         prepack_submit of exactly these tokens and tail leaves only the upload."""
         times = {}
         t0 = time.perf_counter()
+        if self._raw_job() and self._pre is None:
+            # ENGRAM_TABLE=shared, ENGRAM_SHARED_JOB=one: the same one-call job over rel7's raw table (gather + pack + tile fused)
+            from .engram_host_cpp import fill_job_raw
+
+            q = tokens.numel() // int(self.mesh.get_num_devices())
+            host, views, outs = self._staging_tp(q)
+            w, sc = self.table_bytes()
+            t0b = time.perf_counter()
+            _, t = fill_job_raw(
+                self.hasher, self.layer, tokens, tail, w, sc, outs, q, threads or self.threads, valid, want_tail
+            )
+            times.update(build_wait=(t0b - t0) * 1e3, **t)
+            t0 = time.perf_counter()
+            _COPY_TO_DEVICE(host, dev)  # (GIL released for the copy)
+            times["upload"] = (time.perf_counter() - t0) * 1e3
+            return times
         if self._packed is not None and settings.get("ENGRAM_HOST_IMPL") == "cpp":
             # ENGRAM_HOST_IMPL=cpp: the whole host job in ONE C++ call (valid prefix, tail check, hash, range check,
             # gather into every chip's share), no torch operation around it: the GIL is taken back once after it and
@@ -725,6 +757,16 @@ class TtEngramRows:
             times.update(
                 build_wait=(t0b - t0) * 1e3, hash=(t1 - t0b) * 1e3, lookup_pack=(time.perf_counter() - t1) * 1e3
             )
+        elif self._raw_job():  # (ENGRAM_PREPACK's job with ENGRAM_SHARED_JOB=one: the one-call raw job into this slot)
+            from .engram_host_cpp import fill_job_raw
+
+            w, sc = self.table_bytes()
+            t0b = time.perf_counter()
+            nt, t = fill_job_raw(
+                self.hasher, self.layer, ids, tail.long().contiguous(), w, sc, outs, q, threads or self.threads, valid
+            )
+            new_tail = torch.from_numpy(nt)
+            times.update(build_wait=(t0b - t0) * 1e3, **t)
         else:
             exps, mags, new_tail = self.host_bfp8(tokens, tail, valid, times, threads=threads, fast=True)
             t1 = time.perf_counter()

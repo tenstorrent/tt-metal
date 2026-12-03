@@ -8,6 +8,7 @@ DS41DeviceState.note_tokens with a shared tail source (one history): the shared 
 
 import types
 
+import numpy as np
 import pytest
 import torch
 
@@ -199,4 +200,176 @@ def test_prepack_hit_uploads_the_same_bytes_and_a_miss_recomputes(env, monkeypat
     assert miss.get("prepack_miss") == 1.0 and all(torch.equal(a, b) for a, b in zip(ups[-1], want))
     r.prepack_submit(pool, tok.clone(), torch.tensor([3, -1, 8]))  # (another tail)
     assert r.fill_tp("dev", tok, tail).get("prepack_miss") == 1.0
+    pool.shutdown()
+
+
+# ------------------------------------------------------------------ ENGRAM_SHARED_JOB=one: the one-call raw-table job (C++)
+def _raw_hasher(seed=4, sentinel=True):
+    """an EngramHasher with small synthetic constants (rows < N) and, like vision_p.enable_engram_sentinel, an image sentinel id
+    whose compressed id is DEAD (its positions read zero rows)"""
+    from models.demos.deepseek_v41_flash_d_p.reference.ngram import DEAD, EngramHasher
+
+    g = torch.Generator().manual_seed(seed)
+    m, h = 4, 8
+    tm = torch.randint(0, 50_000, (V + 1,), generator=g)
+    if sentinel:
+        tm[V] = DEAD
+    primes = torch.randint(100, 170, (2, m - 1, h), generator=g)
+    offsets = torch.cat([torch.zeros(2, 1, dtype=torch.int64), primes.view(2, -1)[:, :-1].cumsum(-1)], -1)
+    assert int((offsets + primes.view(2, -1)).max()) <= N
+    return EngramHasher(
+        layer_ids=(1, 14),
+        max_ngram_size=m,
+        n_heads=h,
+        token_map=tm,
+        pad_id=2,
+        multipliers=torch.randint(1, 2**61, (2, m), generator=g) * 2 + 1,
+        primes=primes,
+        offsets=offsets,
+    )
+
+
+def _strided_table(seed=0, wild=False):
+    """the table's bytes in wider rows (any row stride: rel7's tensors are views). ``wild``: every scale byte 0..254 (tiny scales: the
+    fast pack's fallback), groups of only +-0, groups of tiny subnormals next to large values"""
+    t = _table(seed)
+    if wild:
+        g = torch.Generator().manual_seed(seed + 77)
+        t.scale = torch.randint(0, 255, (N, DIM // 32), generator=g, dtype=torch.int64).to(torch.uint8)
+        t.scale[::7] = torch.randint(0, 9, (len(range(0, N, 7)), DIM // 32), generator=g, dtype=torch.int64).to(
+            torch.uint8
+        )
+        t.weight[::5, :16] = 0
+        t.weight[1::5, 16:32] = 0x80  # (-0)
+        t.weight[2::5, 32:48] = torch.randint(0, 8, (len(range(2, N, 5)), 16), generator=g, dtype=torch.int64).to(
+            torch.uint8
+        )
+    wb = torch.zeros(N, DIM + 40, dtype=torch.uint8)
+    sb = torch.zeros(N, DIM // 32 + 5, dtype=torch.uint8)
+    wb[:, 24 : 24 + DIM], sb[:, 3 : 3 + DIM // 32] = t.weight, t.scale
+    return t, wb[:, 24 : 24 + DIM], sb[:, 3 : 3 + DIM // 32]
+
+
+def _packed_np(table):
+    """the resident packed table as resident_bfp8 builds it: the numba pack (the C++ pack's reference; the pure-torch
+    pack_rows_torch differs only where a group's largest exponent + scale is < 0, scale bytes < 9: it wraps where numba clamps at 0)
+    """
+    e, m = EB.pack_rows(table.weight, table.scale, threads=4)
+    return torch.cat([e.view(N, 16), m.view(N, DIM)], 1).contiguous().numpy()
+
+
+@pytest.mark.parametrize(
+    "threads,fast,wild", [(1, True, False), (8, True, False), (8, False, False), (8, True, True), (3, False, True)]
+)
+def test_fill_job_raw_equals_fill_job_over_the_packed_table(threads, fast, wild):
+    """fill_job_raw (rel7's raw bytes, gather + pack + tile fused) == fill_job over the packed table: every chip's bytes and the
+    new tail; engine pad ends the valid prefix; image positions (DEAD) read zero rows; int32 ids; explicit valid; a fresh tail;
+    strided table rows; a wrong want_tail raises"""
+    from models.demos.deepseek_v41_flash_d_p.tt import engram_host_cpp as cpp
+
+    hs = _raw_hasher()
+    t, w, sc = _strided_table(wild=wild)
+    packed = _packed_np(t)
+    chips, q = 4, 160
+    s = chips * q
+    g = torch.Generator().manual_seed(11)
+    ids = torch.randint(0, V, (s,), generator=g)
+    img = ids.clone()
+    img[100:164] = V  # (an image span: DEAD rows)
+    img[300] = V
+    padded = img.clone()
+    padded[s - 77 :] = 0xFFFFFFFF
+    short = ids.clone()
+    short[2:] = -1  # (2 real tokens: valid < tail_len)
+    tail = hs.token_map[torch.tensor([7, 8, 9])].clone()
+    cases = [
+        (ids, tail, None),
+        (img, tail, None),
+        (padded, tail, None),
+        (short, hs.new_tail(), None),
+        (img.to(torch.int32), hs.new_tail(), None),
+        (img, tail, 333),
+        (ids, tail, 0),
+    ]
+    for c, (tok, tl, valid) in enumerate(cases):
+        outs_a = tuple(np.full(q * 24 * DIM * 17 // 16, 0xA5, dtype=np.uint8) for _ in range(chips))
+        outs_b = tuple(np.full(q * 24 * DIM * 17 // 16, 0x5A, dtype=np.uint8) for _ in range(chips))
+        ta, _ = cpp.fill_job(hs, 1, tok, tl, packed, outs_a, q, threads, valid)
+        tb, times = cpp.fill_job_raw(hs, 1, tok, tl, w, sc, outs_b, q, threads, valid, fast=fast)
+        assert all(np.array_equal(a, b) for a, b in zip(outs_a, outs_b)), c
+        assert np.array_equal(ta, tb), (c, ta, tb)
+        assert set(times) == {"hash", "lookup_pack"}
+        cpp.fill_job_raw(
+            hs, 1, tok, tl, w, sc, outs_b, q, threads, valid, want_tail=torch.from_numpy(ta)
+        )  # (the check passes)
+    outs = tuple(np.zeros(q * 24 * DIM * 17 // 16, dtype=np.uint8) for _ in range(chips))
+    with pytest.raises(AssertionError):  # allow-pytest.raises: host error, G0
+        cpp.fill_job_raw(hs, 1, ids, tail, w, sc, outs, q, threads, want_tail=hs.new_tail())
+    # a table too small for the hashed rows: refused before any byte is written
+    small_w, small_s = w[: N // 8], sc[: N // 8]
+    before = [o.copy() for o in outs]
+    with pytest.raises(AssertionError, match="out of range"):  # allow-pytest.raises: host error, G0
+        cpp.fill_job_raw(hs, 1, ids, tail, small_w, small_s, outs, q, threads)
+    assert all(np.array_equal(a, b) for a, b in zip(before, outs))
+
+
+def _cpp_rows(monkeypatch, table, hs):
+    """a shared-mode TtEngramRows over a real (synthetic) EngramHasher, HOST_HIDE's TP staging faked as in _tp_rows"""
+    r = E.TtEngramRows(None, hs, table, LAYER, mode="shared", threads=4, rows_format="bfp8")
+    r.mesh = _Mesh()
+    bufs = {}
+
+    def staging(q, slot=0):
+        if (q, slot) not in bufs:
+            nbytes = q * r.width * 17 // 16
+            views = [torch.zeros(nbytes, dtype=torch.uint8) for _ in range(4)]
+            bufs[(q, slot)] = (("host", slot), views, tuple(v.numpy() for v in views))
+        return bufs[(q, slot)]
+
+    monkeypatch.setattr(r, "_staging_tp", staging)
+    ups = []
+    monkeypatch.setattr(
+        E, "_COPY_TO_DEVICE", lambda host, dev: ups.append([v.clone() for v in bufs[(160, host[1])][1]])
+    )
+    return r, ups
+
+
+def test_fill_tp_one_call_equals_split_and_prepack(env, monkeypatch):
+    """TtEngramRows.fill_tp with ENGRAM_SHARED_JOB=one (one C++ call) == split (torch gather + pack_rows + tile_bytes, the es arms'
+    path; its gather now gives image positions zero rows) == the resident packed table's bytes; the prepack job uses the one call
+    too and a hit uploads the same bytes; the timers are the packed path's (hash, lookup_pack, upload)"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.setenv("DS41_ENGRAM_HOST_IMPL", "cpp")
+    hs = _raw_hasher()
+    t, w, sc = _strided_table()
+    E.install_shared(lambda layer: (w, sc))
+    r, ups = _cpp_rows(monkeypatch, t, hs)
+    g = torch.Generator().manual_seed(6)
+    tok = torch.randint(0, V, (640,), generator=g)
+    tok[200:260] = V  # (an image span)
+    tok[-17:] = 0xFFFFFFFF
+    tail = hs.token_map[torch.tensor([3, 4, 5])].clone()
+    monkeypatch.setenv("DS41_ENGRAM_SHARED_JOB", "one")
+    assert r._raw_job()
+    one = r.fill_tp("dev", tok, tail)
+    want = ups[-1]
+    assert {"hash", "lookup_pack", "upload"} <= set(one) and "pack" not in one
+    monkeypatch.setenv("DS41_ENGRAM_SHARED_JOB", "split")
+    assert not r._raw_job()
+    split = r.fill_tp("dev", tok, tail)
+    assert "pack" in split and all(torch.equal(a, b) for a, b in zip(ups[-1], want))
+    # the resident packed table's bytes (the eb arms' path)
+    from models.demos.deepseek_v41_flash_d_p.tt import engram_host_cpp as cpp
+
+    outs = tuple(np.zeros(160 * 24 * DIM * 17 // 16, dtype=np.uint8) for _ in range(4))
+    cpp.fill_job(hs, LAYER, tok, tail, _packed_np(t), outs, 160, 4)
+    assert all(np.array_equal(a.numpy(), b) for a, b in zip(want, outs))
+    # prepack with the one call: a hit only uploads, same bytes
+    monkeypatch.setenv("DS41_ENGRAM_SHARED_JOB", "one")
+    pool = ThreadPoolExecutor(1)
+    r.prepack_submit(pool, tok.clone(), tail.clone())
+    hit = r.fill_tp("dev", tok, tail)
+    assert hit.get("prepacked") == 1.0 and "pre_lookup_pack" in hit
+    assert all(torch.equal(a, b) for a, b in zip(ups[-1], want))
     pool.shutdown()

@@ -970,6 +970,16 @@ TABLE = {
         "exactly those tokens and tail only uploads (other tokens / tail: a miss, recomputed). Same function, same bytes. The A/B of "
         "12-03 (es): SHARE costs +35 % P chunk wall without it (host-bound: the raw-table gather + pack)",
     ),
+    "ENGRAM_SHARED_JOB": Setting(
+        "one",
+        ("one", "split"),
+        "pone Engram sharing (tail 12-03; ENGRAM_TABLE=shared with ENGRAM_HOST_IMPL=cpp, HOST_HIDE's TP rows): how a layer's host job "
+        "reads rel7's raw table. one = ONE C++ call (tt/engram_host_cpp.fill_job_raw): valid / tail / hash as fill_job, then each row "
+        "gathered and packed to bfloat8_b straight into every chip's TILE bytes (the bytes of fill_job over the packed table, "
+        "tests/test_engram_shared_cpu.py). split = the 12-03 es arms' path: the torch gather, pack_rows, then tile_bytes per chip "
+        "(es2 [M] per layer a chunk: lookup ~12 ms + pack ~30 ms vs the packed table's ~3 ms lookup_pack). ENGRAM_PREPACK's job "
+        "uses the same choice",
+    ),
     "ENGRAM_ASYNC": Setting(
         "on",
         ("on", "off"),
