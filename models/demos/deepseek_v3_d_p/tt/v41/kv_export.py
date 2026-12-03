@@ -362,17 +362,53 @@ def _write_entry_rows(exp, attn, b, e0, n, rows, k8, *, ratio, ent, idx):
         # 1024-row blocks (e0 and n are chunk multiples: >= 2048 at ratio 2); each chip's part lands at c * S2 + e0 / 2
         S2 = exp.max_seq_len // ratio // 2
         ic = index_split_chunk()
-        assert e0 % (2 * ic) == 0 and n % (2 * ic) == 0, (e0, n, ic)
-        ent_c, idx_c = _chip_major(rows, 8), _chip_major(k8, ic)
+        # dnij port (DS41F-0183): a 5,120-token chunk at ratio 2 is e0 = 2560 k, n = 2560 -- not a multiple of 2 x ic (1024
+        # with V41_EXPORT_IDX_SHARD=64), which the two-half key write below needs (it asserted here). Such a chunk's keys go
+        # out one ic-row block at a time (_write_idx_blocks); an aligned chunk keeps the two writes (same ops as before).
+        # The entries' 8-row interleave only needs e0 and n on 16 rows.
+        assert e0 % 16 == 0 and n % 16 == 0, (e0, n)
+        aligned = e0 % (2 * ic) == 0 and n % (2 * ic) == 0
+        ent_c = _chip_major(rows, 8)
+        idx_c = _chip_major(k8, ic) if aligned else None
         for c in range(2):
             er = ttnn.slice(ent_c, [c, 0, 0, 0], [c + 1, 1, n // 2, HEAD_DIM])
             attn._write_rm(ent, er, b, c * S2 + e0 // 2)
             ttnn.deallocate(er)
-            kr = ttnn.slice(idx_c, [c, 0, 0, 0], [c + 1, 1, n // 2, INDEX_HEAD_DIM])
-            ttnn.kv_cache.fill_cache_for_user_(idx, kr, b, update_idx=c * S2 + e0 // 2)
-            ttnn.deallocate(kr)
+            if aligned:
+                kr = ttnn.slice(idx_c, [c, 0, 0, 0], [c + 1, 1, n // 2, INDEX_HEAD_DIM])
+                ttnn.kv_cache.fill_cache_for_user_(idx, kr, b, update_idx=c * S2 + e0 // 2)
+                ttnn.deallocate(kr)
         ttnn.deallocate(ent_c)
-        ttnn.deallocate(idx_c)
+        if aligned:
+            ttnn.deallocate(idx_c)
+        else:
+            _write_idx_blocks(idx, k8, b, e0, n, ic, S2)
+
+
+def idx_block_writes(e0: int, n: int, ic: int, S2: int) -> list:
+    """dnij port (DS41F-0183): the (k8 rows [lo, hi), export row) writes of index keys [e0, e0 + n) under the ring's index split:
+    key w sits on chip (w // ic) % 2 at local row (w // (2 ic)) ic + w % ic (tt-blaze kv_migration.local_extent_rows: block j
+    of ic rows to chip j % 2), i.e. export row chip x S2 + local. The range is cut at every ic-row block boundary: each piece is
+    one chip's contiguous rows. Device-free (the host test checks it against the ring's map row by row)."""
+    assert e0 % TILE == 0 and n % TILE == 0 and ic % TILE == 0, (e0, n, ic)
+    out, w = [], int(e0)
+    while w < e0 + n:
+        stop = min((w // ic + 1) * ic, e0 + n)
+        chip, local = (w // ic) % 2, (w // (2 * ic)) * ic + w % ic
+        out.append((w - e0, stop - e0, chip * S2 + local))
+        w = stop
+    return out
+
+
+def _write_idx_blocks(idx, k8, b, e0, n, ic, S2):
+    """dnij port (DS41F-0183): index keys [e0, e0 + n) (``k8`` [1, 1, n, 128] bfp8 TILE, not consumed) into export batch ``b``,
+    one ic-row block piece at a time (``idx_block_writes``): the CP2 key write for an e0 / n that are not 2 x ic aligned.
+    """
+    for lo, hi, row in idx_block_writes(e0, n, ic, S2):
+        piece = k8 if (lo, hi) == (0, n) else ttnn.slice(k8, [0, 0, lo, 0], [1, 1, hi, INDEX_HEAD_DIM])
+        ttnn.kv_cache.fill_cache_for_user_(idx, piece, b, update_idx=row)
+        if piece is not k8:
+            ttnn.deallocate(piece)
 
 
 # ---- prefill-side prefix reuse (H1, V41_PREFILL_PREFIX_REUSE=1, tt/v41/prefix_reuse.py; plan: v41ax_logs/prefill_reuse_design.md) --
