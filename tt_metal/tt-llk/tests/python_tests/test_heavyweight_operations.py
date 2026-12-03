@@ -586,10 +586,42 @@ def test_matmul_fidelity_changes_the_answer():
 def test_datacopy_round_trips_its_input(arch):
     """The only test that runs DataCopyGolden's own chain, so the architectures
     `_VALIDATED_ON` claims for it are the ones this is parametrized over."""
-    out = DataCopyGolden(arch=arch).run(
+    golden = DataCopyGolden(arch=arch)
+    out = golden.run(
         [torch.full((TILE,), 1.5)], DataFormat.Float16_b, DataFormat.Float16_b
     )
     assert out.flatten().tolist() == [1.5] * TILE
+    # The other half of the branch below: a 16-bit input does go through SrcA.
+    assert [step.name for step in golden.last_chain] == [
+        "l1_to_srcA(in0)",
+        "datacopy",
+        "dest_to_l1(out)",
+    ]
+
+
+@pytest.mark.parametrize(
+    "arch", [QUASAR, BLACKHOLE, WORMHOLE], ids=["Quasar", "Blackhole", "Wormhole"]
+)
+@pytest.mark.parametrize(
+    "l1_format", [DataFormat.Float32, DataFormat.Int32], ids=["Float32", "Int32"]
+)
+def test_a_32_bit_datacopy_at_dest_acc_bypasses_the_src_register(arch, l1_format):
+    """`unpacks_to_dest` says a 32-bit input at dest_acc=Yes goes straight to
+    Dest. Routed through SrcA instead, a Float32 loses the 13 mantissa bits the
+    src family cannot hold and an Int32 is refused, so a valid config raises.
+    """
+    values = (
+        torch.full((TILE,), 1.0 + 2**-20)
+        if l1_format is DataFormat.Float32
+        else torch.full((TILE,), 123456789, dtype=torch.int32)
+    )
+    golden = DataCopyGolden(arch=arch)
+    out = golden.run([values], l1_format, l1_format, dest_acc=True)
+    assert [step.name for step in golden.last_chain] == [
+        "l1_to_dest(in0)",
+        "dest_to_l1(out)",
+    ]
+    assert out.flatten().float().tolist() == values.flatten().float().tolist()
 
 
 def test_a_second_operand_a_chain_never_reads_is_refused():
