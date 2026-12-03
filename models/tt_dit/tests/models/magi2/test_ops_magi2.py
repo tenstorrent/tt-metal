@@ -869,7 +869,10 @@ def test_router_sfpi(mesh_device):
 
     h, d, e = 3, 256, 256
     gen = torch.Generator().manual_seed(5)
-    gate = tensor.from_torch(torch.randn(h, d, e, generator=gen) / 16, device=mesh_device, dtype=ttnn.float32)
+    tp = tuple(mesh_device.shape)[TP_AXIS]
+    # a different gate per TP device (heads over TP, as in the model): checks the compact-g per-device placement
+    gate = tensor.from_torch(torch.randn(tp * h, d, e, generator=gen) / 16, device=mesh_device, dtype=ttnn.float32,
+                             mesh_axes=[TP_AXIS, None, None])  # fmt: skip
     bias = tensor.from_torch(torch.randn(1, h, 1, e, generator=gen) * 0.01, device=mesh_device, dtype=ttnn.float32)
     ok = True
     if os.environ.get("MAGI2_ROUTER_DIAG") == "1":  # timing only: SFPI kernel without SFPU / unpacks / both
@@ -903,7 +906,9 @@ def test_router_sfpi(mesh_device):
                         logger.warning(f"A38 router {mode} failed: {type(e).__name__}: {str(e)[:2000]}")
                         ok = False
                         continue
-                    outs[mode] = [tensor.to_torch(t) for t in (o if isinstance(o, tuple) else (o,))]
+                    # every device's output (the gate differs over TP)
+                    outs[mode] = [ttnn.to_torch(dt) for t in (o if isinstance(o, tuple) else (o,))
+                                  for dt in ttnn.get_device_tensors(t)]  # fmt: skip
                     ttnn.synchronize_device(mesh_device)
                     t0 = time.perf_counter()
                     for _ in range(10):
