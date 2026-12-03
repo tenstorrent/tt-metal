@@ -1,0 +1,7 @@
+tests/ttnn/unit_tests/operations/data_movement/test_pad.py::test_pad_auto_routes_to_codegen[falcon7b_decode_c]
+tests/ttnn/unit_tests/operations/data_movement/test_pad.py::test_pad_auto_routes_to_codegen[hw_partial_fp32]
+tests/ttnn/unit_tests/operations/data_movement/test_pad.py::test_pad_codegen_auto_keeps_execution_controls_on_native[single_core]
+tests/ttnn/unit_tests/operations/data_movement/test_pad.py::test_pad_codegen_auto_keeps_execution_controls_on_native[sub_core_grids]
+tests/ttnn/unit_tests/operations/data_movement/test_pad.py::test_pad_codegen_declines_input_padded_past_tile_grid
+tests/ttnn/unit_tests/operations/data_movement/test_pad.py::test_pad_rm_small_to_large_width[value=0-shape=(1, 1, 1, 1985)-padding=((0, 0), (0, 0), (0, 0), (49290, 0))-torch_padding=(49290, 0, 0, 0, 0, 0, 0, 0)-use_multicore=False]
+tests/ttnn/unit_tests/operations/data_movement/test_pad.py::test_pad_with_program_cache[layout=Layout.TILE-dtype=DataType.BFLOAT8_B-value=1-padding=((0, 1), (0, 32), (0, 32))-torch_padding=(0, 32, 0, 32, 0, 1)-w=224-h=224-c=3-n=16]
