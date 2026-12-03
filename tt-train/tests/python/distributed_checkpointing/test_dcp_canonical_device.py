@@ -104,7 +104,7 @@ def test_the_host_read_of_a_checkpoint_matches_the_live_model(tp_mesh, tmp_path)
         np.testing.assert_array_equal(saved[name].view(np.uint16), live[name].view(np.uint16), err_msg=name)
 
 
-def test_trainable_only_saves_and_loads_only_what_is_trained(tp_mesh, tmp_path):
+def test_trainable_only_saves_and_loads_only_what_is_trained(tp_mesh, tmp_path, expect_error):
     model = _Fused()
     params = model.parameters()
     frozen = [n for n in params if "qkv" in n or "head" in n]
@@ -123,7 +123,7 @@ def test_trainable_only_saves_and_loads_only_what_is_trained(tp_mesh, tmp_path):
     saved = {n: _as_float(a) for n, a in dcp.canonical_parameters(model, names=trained)}
     frozen_before = {n: _as_float(a) for n, a in dcp.canonical_parameters(model, names=frozen)}
     train_step(model, optimizer, DIM)  # moves the trained parameters away from the checkpoint
-    with pytest.raises(dcp.MissingKeyError):  # without the flag, the frozen parameters are missing
+    with expect_error(dcp.MissingKeyError, "have no entry in the checkpoint"):  # without the flag, the frozen ones
         dcp.load(ckpt, model=model, optimizer=optimizer)
     dcp.load(ckpt, model=model, optimizer=optimizer, trainable_only=True)
     for name, array in dcp.canonical_parameters(model, names=trained):

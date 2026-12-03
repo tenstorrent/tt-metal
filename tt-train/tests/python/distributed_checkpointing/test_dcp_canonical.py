@@ -12,7 +12,6 @@ weight sharded over TP, a padded vocab weight whose padding must not come back, 
 from types import SimpleNamespace
 
 import numpy as np
-import pytest
 from dcp_oracle import R, S, FakeCheckpoint, arange, device_global, world
 
 import ttml.distributed_checkpointing as dcp
@@ -153,6 +152,6 @@ def test_only_trainable_keeps_trained_parameters_and_every_buffer():
     assert only_trainable([frozen, trained, buffer]) == [trained, buffer]
 
 
-def test_only_trainable_refuses_a_model_with_nothing_to_train():
-    with pytest.raises(CheckpointError, match="requires a gradient"):
+def test_only_trainable_refuses_a_model_with_nothing_to_train(expect_error):
+    with expect_error(CheckpointError, "requires a gradient"):
         only_trainable([_live("param", False), _live("buffer")])
