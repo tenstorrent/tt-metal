@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from models.demos.gemma4.tt.attention import SPEC_RING_HEADROOM_ENV, bounded_ring_modulo
+from models.demos.gemma4.tt.attention import SPEC_RING_HEADROOM_ENV, Gemma4Attention, bounded_ring_modulo
 from models.demos.gemma4.tt.attention.prefill import (
     _bounded_ring_tail_blocks,
     _owner_lane_device_index,
@@ -822,3 +822,20 @@ def test_request_owned_tails_stay_within_the_tail_pool(monkeypatch):
     assert released == [second], f"released {released}; expected only the second request's tail {second}"
     assert list(generator._g4_tail_gen_by_owner) == [1, 33], f"owners kept: {list(generator._g4_tail_gen_by_owner)}"
     assert third not in released and first not in released, f"a recent request's tail was released: {released}"
+
+
+@pytest.mark.parametrize("release", [{"req_key": 7}, {}, {"clear_persistent": True}], ids=["one_key", "all", "hard"])
+def test_releasing_a_sliding_tail_drops_its_end(release):
+    """A released tail's recorded end goes with it.
+
+    An evicted owner restarts its generation, so its next chunk reuses the same tail key; a stale end would then
+    describe a tail the ring rebuild did not produce.
+    """
+    attn = object.__new__(Gemma4Attention)
+    attn.config = SimpleNamespace(sliding_prefill_tail_persistent=None)
+    attn._sliding_tails_by_key = {7: None, 8: None}
+    attn._tail_pool_map = {7: 0, 8: 1}
+    attn._sliding_tail_ends = {7: 130, 8: 256}
+    attn._release_sliding_prefill_tail(**release)
+    expected = {8: 256} if "req_key" in release else {}
+    assert attn._sliding_tail_ends == expected, f"ends after release {release}: {attn._sliding_tail_ends}"
