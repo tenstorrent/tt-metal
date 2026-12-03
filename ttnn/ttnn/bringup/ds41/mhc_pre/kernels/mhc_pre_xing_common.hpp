@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 // SPDX-License-Identifier: Apache-2.0
 
-// mhc_pre_xing (ttnn.bringup.ds41.mhc_pre): shared work walk + tile layouts (reader, writer and compute).
+// mhc_pre (ttnn.bringup.ds41.mhc_pre): shared work walk + tile layouts (reader, writer and compute).
 //
 // A core owns the contiguous unit range [start, start + count). With streams, a unit is one y column tile
 // (token tile-row r, column tile c), r-major, Ct = C / 32 units per row; without streams a unit is one token

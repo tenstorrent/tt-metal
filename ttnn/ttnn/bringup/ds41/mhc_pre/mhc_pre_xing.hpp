@@ -51,7 +51,7 @@ std::tuple<std::optional<Tensor>, std::optional<Tensor>> mhc_pre_xing(
     const std::optional<Tensor>& y_output = std::nullopt,
     std::optional<tt::tt_metal::CoreCoord> max_grid = std::nullopt);
 
-// ttnn.bringup.ds41.mhc_pre_pack: the row mhc_pre_xing reduces, from the caller's partial projection. `mix` (..., T,
+// ttnn.bringup.ds41.mhc_pre_pack: the row mhc_pre reduces, from the caller's partial projection. `mix` (..., T,
 // 32) fp32 (partial x @ fn^T in columns 0 .. n(n+2)-1, zero elsewhere) and the local streams (..., T, n*C) fp32 -> mix
 // with column n (n + 2) = sum over the row of streams^2 (exact fp32, SFPU), one pass over the streams.
 // Engram mode (engram_keys and engram_weight given, mix None; deepseek_v41_flash_d_p P.14): a separate program, one

@@ -101,7 +101,7 @@ MhcPostStatsDeviceOperation::spec_return_value_t MhcPostStatsDeviceOperation::co
     const auto p = mhc_post_stats_plan(t, attrs.max_grid);
     specs.emplace_back(
         ttnn::Shape({1, 1, p.row_tiles * TILE_HW, p.blocks * TILE_HW}), layout(DataType::FLOAT32));  // scratch
-    if (attrs.collapse) {  // P.34: hc (..., T, n (n + 2)) fp32 and y (..., T, C) in X's dtype (mhc_pre_xing's specs)
+    if (attrs.collapse) {  // P.34: hc (..., T, n (n + 2)) fp32 and y (..., T, C) in X's dtype (mhc_pre's specs)
         dims.back() = p.n * (p.n + 2);
         specs.emplace_back(ttnn::Shape(dims), layout(DataType::FLOAT32));
         dims.back() = t.input.logical_shape()[-1];

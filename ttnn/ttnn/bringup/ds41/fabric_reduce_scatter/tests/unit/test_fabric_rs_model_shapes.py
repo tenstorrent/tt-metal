@@ -8,7 +8,7 @@ mesh (a snake line, a snake ring). Per chip [1, 1, 5120, 4096] bf16 partials (a 
 Device time per variant from the program real-time profiler: per call, each chip's summed program durations, the
 busiest chip, median of RS_CALLS calls (the two-stage variant is one "call" of both programs).
 
-  scripts/run_safe_pytest.sh --run-all ttnn/ttnn/bringup/fabric_reduce_scatter_ttnn/tests/unit/test_fabric_rs_model_shapes.py -s
+  scripts/run_safe_pytest.sh --run-all ttnn/ttnn/bringup/ds41/fabric_reduce_scatter/tests/unit/test_fabric_rs_model_shapes.py -s
 
 RS_TRACE=1 also times a traced replay of each variant (no host dispatch). RS_PAYLOAD (router payload bytes, default 8192 as the GLM spec), RS_ROWS (default 5120), RS_LINKS (default 2, the model's GLM_MOE_LINKS), RS_CALLS (default 20)."""
 

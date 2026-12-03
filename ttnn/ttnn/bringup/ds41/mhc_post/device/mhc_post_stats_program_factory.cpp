@@ -92,7 +92,7 @@ constexpr uint32_t FEED_READER_KERNEL = 3, FEED_SENDER_KERNEL = 4;
 
 uint32_t f32_bits(double v) { return std::bit_cast<uint32_t>(static_cast<float>(v)); }
 
-// The hc step's scalars in mhc_pre_xing's order (mhc_pre_xing_program_factory.cpp scalar_args; clamp unused: 0).
+// The hc step's scalars in mhc_pre's order (mhc_pre_xing_program_factory.cpp scalar_args; clamp unused: 0).
 std::vector<uint32_t> hc_scalar_args(const MhcPostStatsParams& p, uint32_t n) {
     std::vector<uint32_t> a = {
         f32_bits(p.hc_scale[0]),

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 // SPDX-License-Identifier: Apache-2.0
 
-// mhc_pre_xing_pack engram compute (host: device/mhc_engram_pack_program_factory.cpp). Per unit (stream i, column
+// mhc_pre_pack engram compute (host: device/mhc_engram_pack_program_factory.cpp). Per unit (stream i, column
 // block g, token tile-row r; mhc_engram_pack_common.hpp), one DEST window (full sync): per column tile c, h_i[r, c] ->
 // DEST 3, k_i[r, c] -> DEST 4, the weight tile (the weight row on all 32 rows) -> DEST 5 (UnpackToDestFp32, exact);
 // SFPU lane-wise fp32: DEST 0 += (h w) k (the product h w rounded, then one fused multiply-add), DEST 1 += h h,

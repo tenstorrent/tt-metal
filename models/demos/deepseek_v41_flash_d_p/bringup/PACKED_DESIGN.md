@@ -128,7 +128,7 @@ words, at least 32: 32 at 6 segments), so the G1 ask becomes "48 words after eac
 buffer sized by the cap follows it (carry blocks, ring slots, scratch tails / rings, key buffers and sdpa lanes, the
 snapshot multi's arrival counters, the owned send's and the gather engine's entry slots, GluedRows pieces, the history
 tail buffer, the derive's outputs and ChipRows table slots); the native derive / glued ids / glued send kernels take
-it from the bring-up forks ttnn.bringup.chunk_program / layer_send (a plan option; 6 = the source programs). Warm-up
+it from the bring-up forks ttnn.bringup.ds41.chunk_program / layer_send (a plan option; 6 = the source programs). Warm-up
 (runtime.compile) runs segment counts 1..8 (warm_glued_chunks); a chunk of more than 8 segments raises.
 
 Contents: 1 geometry and the key fact, 2 the descriptor, 3 per-chunk quantities, 4 non-row-local ops, 5 attention and
@@ -231,7 +231,7 @@ REF = test_packed_reference.py, W = test_packed_walls.py.
 |---|---|---|---|
 | sparse_sdpa / window sdpa (attention.py `_sdpa`, sparse_attention.py) | per query over [carry 128 | own rows] + top-k history rows | per chip, its lane's table (section 5); no row reads another lane (`causal_mask`) | OR lane equivalence |
 | window carry / neighbour send (window_send.py) | chip q's last 128 rows -> chip q + 1 | not across a lane boundary (section 3) | OR |
-| indexer score (ttnn.bringup.ring_indexer_score_dsa) | ring over SP of the slot's key shares; per query causal lens | per chip its lane's keys and causal offsets (section 5) | OR |
+| indexer score (ttnn.bringup.ds41.ring_indexer_score) | ring over SP of the slot's key shares; per query causal lens | per chip its lane's keys and causal offsets (section 5) | OR |
 | top-k (topk_large_indices, candidates) | per query row; ties split by core count (DS41-286) | per row; width = the lane's key count, -inf past it; core count unchanged (no sub-device change of compute cores) | OR, determinism |
 | compressor groups (ratio-2 pairs) | pairs of rows, never straddle a chip / a 32-aligned start | lanes are 2048-aligned: never straddle a lane | CPU |
 | MoE planning / dispatch / combine (moe_block, fused head, TtK3TokenSplitMoE) | combine snap 2^-19: order-free sums (MOE_BLOCK.md D7); planner deterministic | **PB.4 first check**: a token's result must not depend on per-expert counts (arena capacity / overflow paths, split rows, program config by load). Pad rows: excluded from dispatch (weight 0 / no expert) so padded lanes cost no expert work and do not move the planner | OR (MoE block alone with permuted / companion rows), determinism |
@@ -269,7 +269,7 @@ v1 misses the 122 ms bar by the projection (121-145 ms). It is the correctness r
 
 **v2 (PB.3H / PB.4 tasks, the target path): one call a layer, per-chip arguments.**
 - sparse_sdpa: one call; chip q reads its lane's table. The 4 gathered tables live in 4 buffers (DS41-290: the stock
-  gather cannot write a region of a bigger buffer); the sdpa fork (ttnn/ttnn/bringup/sdpa) takes up to 4 table
+  gather cannot write a region of a bigger buffer); the sparse_sdpa fork (ttnn/ttnn/bringup/ds41/sparse_sdpa) takes up to 4 table
   tensors and a per-chip table index (runtime arg; the program is per device already). Indices unchanged (no offset).
   Removes the +8-10 ms loop.
 - indexer: one ring call; each SP row carries the 4 slots' key shares around the ring, each chip scores its lane's

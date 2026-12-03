@@ -90,8 +90,8 @@ void bind_sdpa(nb::module_& mod) {
                 output dtype).
             kv_window (ttnn.Tensor, optional): kv_format ROW_BFP4 only (bring-up fork option): [1, 1, Tw, K_DIM] bf16
                 ROW_MAJOR rows read by the first k_chunk of each index row; kv then holds bfloat4_b row records
-                [B, 1, T, 320] uint8 (K_DIM 512; ttnn.bringup.ckv_bfp4) read by the rest. Or [1, 1, Tw, 576] uint8
-                bfloat8_b row records (ttnn.bringup.ckv_bfp4(dtype=ttnn.bfloat8_b)), read into bfloat8_b K tiles.
+                [B, 1, T, 320] uint8 (K_DIM 512; ttnn.bringup.ds41.ckv_bfp4) read by the rest. Or [1, 1, Tw, 576] uint8
+                bfloat8_b row records (ttnn.bringup.ds41.ckv_bfp4(dtype=ttnn.bfloat8_b)), read into bfloat8_b K tiles.
                 kv_format ROW_BFP8 (fork option, a window-only layer): kv [1, 1, T, 576] uint8 bfloat8_b row records,
                 TOPK == k_chunk_size, no kv_window.
             max_grid (ttnn.CoreCoord, optional): bring-up fork option, default None (the worker grid as above). The

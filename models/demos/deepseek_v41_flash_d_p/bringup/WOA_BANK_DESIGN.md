@@ -42,7 +42,7 @@ Compute: 4096 FLOP / cycle a core at LoFi, HiFi2 = 32 cycles a 32x32x32 tile pro
   TILE, memory_config=DRAM = ttnn.DRAM_MEMORY_CONFIG (INTERLEAVED), ReplicateTensorToMesh)` (ATTN_SP32_PROJ=on: every
   group on all 32 chips). 8 x 128 x 32 = 32768 bfp8 tiles of 1088 B = 35.65 MB a layer a chip. Converted at every load
   (no disk cache).
-- Call: attention.py `_out_wo` (~2275-2297): `ttnn.bringup.grouped_matmul(oa [1, 8, rows, 4096] bfp8, self.wo_a,
+- Call: attention.py `_out_wo` (~2275-2297): `ttnn.bringup.ds41.grouped_matmul(oa [1, 8, rows, 4096] bfp8, self.wo_a,
   dtype=bfp8, compute_kernel_config=ckc (ATTN_FIDELITY: HiFi2, fp32 DEST), output_tensor=host_alloc buffer,
   max_grid=max_grid() (11 x 10, MAX_WORKER_CORES 110), block_w, depth, rt)` when ATTN_ROOFLINE and `supported`.
   Knobs: `mm.gmm_knobs` (mm_configs.py:672): at 256 rows GMM256 (MM_TUNED256=on, default) `(block_w 2, depth 2, rt 1)`;
@@ -162,7 +162,7 @@ rows**, max(91.4, 72.8) = **91.4 us at 256 rows**, DRAM-bound both; realistic 10
 59.6 us best, 29.0 / 36.7 us realistic; x 20 calls: 1.00 / 1.19 ms best, 0.58 / 0.73 ms realistic a chunk. At 256
 rows the compute floor is 80 % of the DRAM floor: the bound is tight to compute.
 
-## 6. Options of ttnn.bringup.grouped_matmul and the fork tests
+## 6. Options of ttnn.bringup.ds41.grouped_matmul and the fork tests
 
 Extend the fork (constraint 3), defaults = today's behaviour:
 - `w_layout=None` (default: today's interleaved path, unchanged) | a `BankLayout` from the new

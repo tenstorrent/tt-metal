@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// mhc_pre_xing_pack engram mode: kernels/mhc_engram_pack_{reader,writer,compute}.cpp (plan:
+// mhc_pre_pack engram mode: kernels/mhc_engram_pack_{reader,writer,compute}.cpp (plan:
 // mhc_engram_pack_device_operation.cpp). Per unit (stream i, column block g, token tile-row r) one DEST window
 // accumulates h w k, h^2, k^2 lane-wise over the block's column tiles (fp32 SFPU); the writer re-lays the three
 // accumulators coefficient-major, the compute sums their 32 column slots, the writer puts the three totals in columns

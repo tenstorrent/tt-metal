@@ -165,16 +165,16 @@ for _i, (_name, _scale, _base) in enumerate(_DS41_COEF):
 
 # deepseek_v41_flash_d_p O.1: one case per captured call (scaled 2x2 run, ladder rung last: T 1024 rows a chip, the
 # chip's 2560 of 5120 hidden columns of each of the 4 bf16 streams; MHC_FUSED, GLUE_FOLD, BF16_ACTIVATIONS on):
-#   coef  tt/mhc.py:TtHcMixes.fused: mhc_pre_xing(row [1, 2, T, 32] = the TP group's fp32 partial rows gathered on dim 1
+#   coef  tt/mhc.py:TtHcMixes.fused: mhc_pre(row [1, 2, T, 32] = the TP group's fp32 partial rows gathered on dim 1
 #         (partials=2, summed in the op), bf16 streams, collapse_pre = the pending pre [T, 24]) -> (hc, y), deepseek
 #         math, norm_eps 1e-20, hc_eps 1e-6, 20 Sinkhorn iterations, no clamp arguments. One call per layer and
 #         sublayer (attn_hc / ffn_hc of the 8 scaled layers): they differ only in the layer's hc scale [3] / base [24],
 #         passed by value, so each case carries its call's scalars as captured. The partial rows are random (two halves
 #         of a random full-width projection, as the other coef cases), the streams random bf16, collapse_pre U(0, 1).
-#   pack  tt/mhc.py:partial_row: mhc_pre_xing_pack(mix row [T, 32] fp32, bf16 streams) (column 24 = sum x^2).
-#   engram  tt/engram_add.py: mhc_pre_xing_pack(None, h bf16, engram_keys bf16 [T, 5 x 2560], engram_weight fp32
+#   pack  tt/mhc.py:partial_row: mhc_pre_pack(mix row [T, 32] fp32, bf16 streams) (column 24 = sum x^2).
+#   engram  tt/engram_add.py: mhc_pre_pack(None, h bf16, engram_keys bf16 [T, 5 x 2560], engram_weight fp32
 #         [32, 4 x 2560]) -> [dot_i | sum h_i^2 | sum k_i^2 | 0].
-# Run by test_mhc_pre_xing_ds41. Limits (F139): noise_limit at the declared formats per output (hc, y, the sums);
+# Run by tests/test_mhc_pre.py::test_mhc_pre_ds41. Limits (F139): noise_limit at the declared formats per output (hc, y, the sums);
 # the sums' formats run accumulates in one fp32 running sum per row (reference.running_sum, the op's accumulator).
 _DS41_O1 = {
     "model": "deepseek_v41_flash_d_p",

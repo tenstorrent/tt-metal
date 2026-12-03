@@ -5,7 +5,7 @@
 made by the COMPUTE kernel (a row reduce of each masked score tile) must be byte-identical to the writer path's
 (block_keys 8, fp32 block_max_out, folded to blocks of 32 and narrowed to bf16, the PB.BM chain) and to torch's max of
 the same call's plain bf16 scores, on every chip, at several starts; the scores themselves are unchanged (bit for bit);
-blocks past kv_len / 32 keep the buffer's prior bytes (512-byte pages of 8 blocks: [Sq / 32 x NB / 8, 256]); ttnn.bringup.block_max_bf16(strip_major=True) turns the
+blocks past kv_len / 32 keep the buffer's prior bytes (512-byte pages of 8 blocks: [Sq / 32 x NB / 8, 256]); ttnn.bringup.ds41.block_max_bf16(strip_major=True) turns the
 strip-major output into [Sq, NB] with the same bytes. Geometry from the mesh (SP ring on axis 0, TP query sub-shard on
 axis 1, block-cyclic key cache, natural query blocks), so ``check_block_max_compute(mesh)`` also runs on the model's
 resident mesh (the model's tests/perf/test_fbm_probe.py). Refusals: block_max_compute without block_keys 32, with a pin,
@@ -128,7 +128,7 @@ def check_block_max_compute(
         bm_dev = _put(
             mesh, torch.zeros(1, 1, sq, nb), ttnn.ReplicateTensorToMesh(mesh), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT
         )
-        ttnn.bringup.block_max_bf16(strip, strip_major=True, n=nbv, output_tensor=bm_dev)
+        ttnn.bringup.ds41.block_max_bf16(strip, strip_major=True, n=nbv, output_tensor=bm_dev)
         got_c, got_s, got_8, got_bm = (
             chips(outc, sq, t),
             chips(strip, sq // 32, nb * 32),

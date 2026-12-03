@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 """bf16 streams (deepseek_v41_flash_d_p P.20, the GPU code's bf16 residual streams) through ttnn.bringup.ds41.mhc_pre
-(collapse with coefficients / collapse_pre / coefficients_given) and mhc_pre_xing_pack (sum of squares; engram mode
+(collapse with coefficients / collapse_pre / coefficients_given) and mhc_pre_pack (sum of squares; engram mode
 with bf16 keys).
 
 The bf16 tiles are unpacked to the fp32 DEST exactly, so every sum is the fp32 program's on the same values. Per chip

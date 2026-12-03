@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 // SPDX-License-Identifier: Apache-2.0
 
-// mhc_pre_xing_pack engram mode (host: device/mhc_engram_pack_program_factory.cpp): the unit walk and the tile
+// mhc_pre_pack engram mode (host: device/mhc_engram_pack_program_factory.cpp): the unit walk and the tile
 // layouts shared by its reader, writer and compute. Unit u: bu = u / RT (stream i = bu / G, column block g = bu % G),
 // token tile-row r = u % RT; columns [g B, g B + valid) of stream i, valid = min(B, Ct - g B).
 // Tile layouts: row-major rc_index; coefficient-major slot_index (vector k, lane l; lane l of vector k = token row l

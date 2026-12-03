@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""ttnn.bringup.ds41.mhc_pre(..., hc_output=, y_output=) and mhc_pre_xing_pack(..., output_tensor=)
+"""ttnn.bringup.ds41.mhc_pre(..., hc_output=, y_output=) and mhc_pre_pack(..., output_tensor=)
 (deepseek_v41_flash_d_p P.16): the op writes the caller's buffers instead of allocating its outputs. On the whole box
 (FABRIC_2D), random per-chip inputs, DeepSeek-V4.1's call (deepseek=True, collapse_pre, fp32 and bf16 streams):
   * hc and y are byte-identical on every chip to the same call without the options, and live in the given buffers;

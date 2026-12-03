@@ -72,7 +72,7 @@ One row per compressed position, uint8:
 
 - A pad row (a group past the prompt's end) is all zero, its scale too.
 - Made on the device: the stock `ttnn.experimental.deepseek_prefill.per_token_cast_to_fp8(x,
-  round_scale_to_power_of_two=False)`, then `ttnn.bringup.pack_fp8_rows`. Byte-exact with that stock cast, which is what
+  round_scale_to_power_of_two=False)`, then `ttnn.bringup.ds41.pack_fp8_rows`. Byte-exact with that stock cast, which is what
   tt-blaze's own test `test_dsa_indexer_direct_k_cache_update.py` checks its writer against.
 - The cast takes the chunk's bf16 keys as they are: fp8(key), the stock cast of the bf16 key (P.44,
   `INDEX_K_SERVED_FROM=bf16`, the default). The indexer's own bfp8 copy (P.41) is rounded from the same bf16 rows and

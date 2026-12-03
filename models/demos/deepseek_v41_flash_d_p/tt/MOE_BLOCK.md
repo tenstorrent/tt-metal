@@ -1,9 +1,9 @@
 # DeepSeek-V4.1's MoE layer: Marko's MoE block (the only MoE path)
 
 Since CL.1 (OWNER 2026-12-01) the model has ONE MoE path: settings `MOE_IMPL=block`, `MOE_HEAD=fused`,
-`MOE_BLOCK_SRC=block`, each with that single value. The block is Marko Staletovic's MoE block as merged in his stack
-(`models/demos/moe_block/tt/moe_block.py` MoEBlock: moe_head, sparse 2D dispatch, routed experts + combine in one
-program, moe_tail) on this branch's fork of its ops, `ttnn.bringup.moe_block` (`ttnn/ttnn/bringup/moe_block_ttnn`).
+`MOE_BLOCK_SRC=block`, each with that single value. The block is Marko Staletovic's MoE block as merged in his stack,
+in this model's own copy (`tt/moe_block/moe_block.py` MoEBlock: moe_head, sparse 2D dispatch, routed experts + combine
+in one program, moe_tail) on the model's fork of its ops, `ttnn.bringup.ds41.moe_block` (`ttnn/ttnn/bringup/ds41/moe_block`).
 The model side is `tt/moe_block_v2_adapter.py` (its module docstring lists what is this model's).
 
 Deleted in CL.1 (history in git, this file before CL.1 and `bringup/BREADCRUMBS*.md`): the flat steps (tt/router.py,

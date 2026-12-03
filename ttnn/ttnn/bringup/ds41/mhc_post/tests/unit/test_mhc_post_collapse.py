@@ -8,7 +8,7 @@ deepseek=True, collapse_pre=P, ...) computes from the op's own outputs.
 
 On the whole box (FABRIC_2D), random per-chip inputs, DeepSeek-V4.1's call (bf16 F and streams, the packed mixes with
 post_col / comb_col, the model's grid cap when the box is a Galaxy):
-  * X' and stats bit-identical to the call without collapse_pre; hc and y bit-identical to mhc_pre_xing on them;
+  * X' and stats bit-identical to the call without collapse_pre; hc and y bit-identical to mhc_pre on them;
   * the pre given as the packed mixes themselves (the model's call: post = comb = collapse_pre) and as its own tensor;
   * a second call with other scalars / inputs into given hc / y buffers (a program-cache hit: the scalars and
     addresses are runtime args) matches its own reference; the buffers' marker contents are overwritten;
@@ -87,7 +87,7 @@ def _inputs(mesh, T, C, seed):
 
 
 def _reference(f, x, md, pre, wd, hc, cfg, grid):
-    """The path POST_COLLAPSE=off: mhc_post(stats_weight=) then mhc_pre_xing(stats, X', collapse_pre=pre)."""
+    """The path POST_COLLAPSE=off: mhc_post(stats_weight=) then mhc_pre(stats, X', collapse_pre=pre)."""
     x1, s1 = ttnn.bringup.ds41.mhc_post(
         f, x, md, md, stats_weight=wd, compute_kernel_config=cfg, post_col=N, comb_col=2 * N, max_grid=grid
     )

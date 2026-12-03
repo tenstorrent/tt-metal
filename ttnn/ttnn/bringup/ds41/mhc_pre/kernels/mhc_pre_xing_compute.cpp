@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 // SPDX-License-Identifier: Apache-2.0
 
-// mhc_pre_xing compute: the Xing4.0 mHC coefficients from an all-reduced mix row, and the collapse.
+// mhc_pre compute: the Xing4.0 mHC coefficients from an all-reduced mix row, and the collapse.
 //
 // Coefficient stage (compute_coef), one coefficient-major tile per token tile-row (the writer's scatter of the
 // row [mix 0..n(n+2)-1 | sum x^2]; lane = token):

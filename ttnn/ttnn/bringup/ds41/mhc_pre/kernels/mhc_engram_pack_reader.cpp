@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 // SPDX-License-Identifier: Apache-2.0
 
-// mhc_pre_xing_pack engram reader (NCRISC, NoC 0). Per unit (mhc_engram_pack_common.hpp): when the (stream, block)
+// mhc_pre_pack engram reader (NCRISC, NoC 0). Per unit (mhc_engram_pack_common.hpp): when the (stream, block)
 // changes, the weight block (B tiles: weight page i Ct + g B + c) -> cb_w; then the unit's h / k tiles in one batch
 // (h_i[r, c] at slot 2c, k_i[r, c] at 2c + 1; one barrier) -> cb_in, always 2 B slots so indices never wrap. Root
 // phase: wait until the n G partials of every rooted row have landed, then read them in unit order -> cb_part.

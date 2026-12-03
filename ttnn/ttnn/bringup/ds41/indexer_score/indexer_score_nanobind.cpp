@@ -186,7 +186,7 @@ void bind_indexer_score(nb::module_& mod) {
                 a multiple of 8), the compute kernel max-reduces each score tile's rows on the FPU (one block = one
                 key tile): the 64 bytes at ((s * NB) + b) * 64 hold the max of query rows 32 s .. 32 s + 31's written
                 bf16 scores in keys [32 b, 32 b + 32), for the tiles each call writes; the rest untouched. Exact. No
-                block_max_pin / block_bias. ttnn.bringup.block_max_bf16(strip_major=True) turns it into [Sq, NB].
+                block_max_pin / block_bias. ttnn.bringup.ds41.block_max_bf16(strip_major=True) turns it into [Sq, NB].
 
         Returns: score [B, 1, Sq, T] bf16 row-major; future/pad columns -inf.
         )doc",

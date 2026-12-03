@@ -6,7 +6,7 @@ AND the collapse y = sum_i collapse_pre_i x_i (a given pre, the previous sublaye
 
 Checks per chip (random per-device inputs on the whole box, FABRIC_2D):
   * hc is bit-identical to the plain coefficient call (same row, no streams);
-  * y is bit-identical to mhc_pre_xing(collapse_pre, streams, coefficients_given=True) (the same SFPU collapse) and
+  * y is bit-identical to mhc_pre(collapse_pre, streams, coefficients_given=True) (the same SFPU collapse) and
     within 1e-6 of the float64 reference sum_i pre_i x_i;
   * negative control: y is far from the collapse with the pre just computed (the option is not ignored);
   * a collapse_pre of 32 columns (only 0..n-1 read) gives the same y;

@@ -97,7 +97,7 @@ def running_sum(t):
 
 
 def engram_pack(h, k, w, n, running=False):
-    """mhc_pre_xing_pack engram mode, h (..., T, n*C), keys k (..., T, >= n*C; columns 0..n*C-1 read), w (n*C,) ->
+    """mhc_pre_pack engram mode, h (..., T, n*C), keys k (..., T, >= n*C; columns 0..n*C-1 read), w (n*C,) ->
     (..., T, 32) in h's dtype = [sum_c h_i w_i k_i | sum_c h_i^2 | sum_c k_i^2 | 0 ...] per stream i. ``running``:
     each sum as one running accumulator (running_sum) instead of torch's."""
     C = h.shape[-1] // n

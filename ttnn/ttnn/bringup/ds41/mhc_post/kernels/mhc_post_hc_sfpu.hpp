@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // mhc_post collapse option (deepseek_v41_flash_d_p P.34, define MHC_POST_COLLAPSE): the next mHC step's work that
-// mhc_pre_xing(deepseek=True, collapse_pre=) did, done inside the stats pass. The SFPU bodies are copies of
+// mhc_pre(deepseek=True, collapse_pre=) did, done inside the stats pass. The SFPU bodies are copies of
 // ttnn/ttnn/bringup/ds41/mhc_pre/kernels/mhc_pre_xing_compute.cpp (ymix, and coefficients + sinkhorn with
 // MHC_XING_DEEPSEEK), line for line, so the results are bit-identical to that op; only where the scalars come from
-// differs: common runtime args from RT0 (mhc_pre_xing: per-core args from 2), in mhc_pre_xing's scalar order: a_pre,
+// differs: common runtime args from RT0 (mhc_pre: per-core args from 2), in mhc_pre's scalar order: a_pre,
 // a_post, a_res, inv_nc, norm_eps, hc_eps, lo, hi, iters, then the n (n + 2) biases. Keep the two in step.
 //   ymix:          DEST 0 = the pre-block tile (slot 8 i + b, lane l = pre_i of token row 4 b + (l >> 3)), DEST 1..n
 //                  = X'_i[c] -> DEST 1 = sum_i pre_i X'_i (one fp32 multiply, then fused multiply-adds in i order).

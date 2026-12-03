@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 // SPDX-License-Identifier: Apache-2.0
 
-// mhc_pre_xing writer (BRISC, NoC 1): the layout moves of the coefficient stage and the output writes.
+// mhc_pre writer (BRISC, NoC 1): the layout moves of the coefficient stage and the output writes.
 // Per segment (token tile-row r):
 //   compute_coef: cb_row (row-major [mix 24 | sum x^2]) -> coefficient-major tile -> cb_soa; the finished
 //                 coefficient-major [pre | post | comb] tile (cb_soa_out) -> the row-major hc stage (columns 24..31

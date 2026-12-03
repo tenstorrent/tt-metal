@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 // SPDX-License-Identifier: Apache-2.0
 
-// mhc_pre_xing reader (NCRISC, NoC 0). Per segment (token tile-row r): the row tile r of the coefficient source
+// mhc_pre reader (NCRISC, NoC 0). Per segment (token tile-row r): the row tile r of the coefficient source
 // (the all-reduced [mix 24 | sum x^2 | 0..] row, or the finished [pre | post | comb] row) -> cb_row; with streams,
 // then per y column c of the segment the n stream tiles X_i[r, c] -> cb_x (one push of n tiles per column).
 // pack_stats: per token tile-row r, the partial mix tile r -> cb_row, then all n*Ct stream tiles of row r in order,

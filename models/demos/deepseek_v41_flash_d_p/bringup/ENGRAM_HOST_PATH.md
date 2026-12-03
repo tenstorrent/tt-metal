@@ -265,7 +265,7 @@ dequant via the lookup-table trick, or host dequant first? (3) next-chunk prefet
   collided last time).
 - Settings: the engram settings go in their own block in `tt/settings.py` (both sessions append settings there).
 - Ownership: the 2x2 owns `tt/engram.py`, `tt/engram_kv.py`, `reference/weights.py`; the Galaxy owns `tt/ccl.py`,
-  `models/demos/moe_block`, the RoPE and reduce-scatter forks. A `tt/model.py` change is named in its commit message.
+  `tt/moe_block` (was models/demos/moe_block), the RoPE and reduce-scatter forks. A `tt/model.py` change is named in its commit message.
 - Git: `git fetch && git rebase origin/dnijemcevic/model_bringup` before every push; never force; small commits.
 - After pulling the Galaxy's picks, the 2x2 re-runs its own gates: they change shared paths (CCL, MoE block) it runs.
 - The real combined saving exists only after the port, measured on the Galaxy: an engram worker competes for CPU and

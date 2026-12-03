@@ -40,7 +40,7 @@ namespace ttnn::operations::bringup::ds41::mhc_post_ttnn {
 
 // ttnn.bringup.ds41.mhc_post(..., stats_weight=W) (deepseek_v41_flash_d_p P.14): the mix above AND, from the same pass,
 // the next hc step's partial row stats (..., T, 32) fp32 = [X' @ W | ...] with column n (n + 2) = sum_c X'^2
-// (= mhc_pre_xing_pack(X' @ W, X')). W (..., n*C, 32) fp32 TILE (leading dims 1). Needs fp32 F / X, n <= 4.
+// (= mhc_pre_pack(X' @ W, X')). W (..., n*C, 32) fp32 TILE (leading dims 1). Needs fp32 F / X, n <= 4.
 std::tuple<Tensor, Tensor> mhc_post_with_stats(
     const Tensor& input_tensor,
     const Tensor& residual,

@@ -239,7 +239,7 @@ Byte-exact reference: the stock `ttnn.experimental.deepseek_prefill.per_token_ca
 round_scale_to_power_of_two=False)` packed [e4m3 | scale | zeros] (tt-blaze 8223e7f9963e
 tests/blaze/micro_ops/dsa/test_dsa_indexer_direct_k_cache_update.py:75-118 checks bytes 0..131 against it;
 `_quantize_scaled_keys` is the torch recipe). The model encodes on the device: the chunk's server-order bf16 key rows
--> tiled -> that stock cast -> `ttnn.bringup.pack_fp8_rows` (tt/compressor.py `fp8_rows`) -> update_padded_kv_cache.
+-> tiled -> that stock cast -> `ttnn.bringup.ds41.pack_fp8_rows` (tt/compressor.py `fp8_rows`) -> update_padded_kv_cache.
 Under INDEX_K_COPY=bfp8 (P.41) the cast is applied, since P.44 (`INDEX_K_SERVED_FROM=bf16`, the default), to the
 chunk's bf16 keys as they are, the tiled rows the bfp8 scoring copy is rounded from: the served row is fp8(key), the
 stock cast of the bf16 key, which is what tt-blaze's writer test compares its writer with. `INDEX_K_SERVED_FROM=bfp8`

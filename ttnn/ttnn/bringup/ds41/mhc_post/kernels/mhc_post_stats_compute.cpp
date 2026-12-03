@@ -21,9 +21,9 @@
 // Root phase: per rooted row, its NB partials (cb_part, block order) summed in fp32 on the SFPU -> cb_fin.
 // MHC_POST_COLLAPSE (P.34, bf16 X): after a unit's columns, per column c one DEST window: DEST 0 = the unit's pre-block
 //   tile (cb_pb, UnpackToDestFp32), DEST 1..n = the bf16 X'_k[c] just packed to cb_xs (exact in the fp32 DEST), ymix
-//   -> DEST 1 -> cb_y (bf16: the packer's one rounding) = mhc_pre_xing(collapse_pre=)'s y of the bf16 X'. Root phase:
+//   -> DEST 1 -> cb_y (bf16: the packer's one rounding) = mhc_pre(collapse_pre=)'s y of the bf16 X'. Root phase:
 //   after each row's sum, its coefficient-major copy (cb_hsoa, from the writer) -> coefficients + Sinkhorn (DeepSeek)
-//   -> cb_hsoa_out = mhc_pre_xing(deepseek=True)'s hc of that row (kernels/mhc_post_hc_sfpu.hpp).
+//   -> cb_hsoa_out = mhc_pre(deepseek=True)'s hc of that row (kernels/mhc_post_hc_sfpu.hpp).
 // MHC_POST_NORM (P.35, with the collapse): the unit's bf16 y tiles stay in cb_y (sized for every unit of the core);
 //   after them, one DEST window sums their squares lane-wise (exact bf16 values in the fp32 DEST, column order) and
 //   folds each row's 32 columns to 8 (lane-wise adds of the 4 vectors sharing its lanes) -> cb_nsq; the writer turns
@@ -566,7 +566,7 @@ ALWI void build_coefficient_tiles() {
 #endif
 
 #ifdef MHC_POST_COLLAPSE
-// The next step's hc of a rooted row (mhc_pre_xing(deepseek=True)'s coefficient stage on the summed row): its
+// The next step's hc of a rooted row (mhc_pre(deepseek=True)'s coefficient stage on the summed row): its
 // coefficient-major copy (cb_hsoa front) -> cb_hsoa_out.
 ALWI void hc_row() {
     cb_wait_front(cb_hsoa, 1);
@@ -669,7 +669,7 @@ void kernel_main() {
                 cb_pop_front(cb_in, n + 1);
                 cb_pop_front(cb_f, 1);
 
-                // this column's y = sum_k pre_k X'_k of the bf16 X' just packed (mhc_pre_xing's ymix)
+                // this column's y = sum_k pre_k X'_k of the bf16 X' just packed (mhc_pre's ymix)
                 cb_wait_front(cb_xs, (c + 1) * n);
                 tile_regs_acquire();
                 reconfig_data_format_srca(cb_pb);
@@ -769,7 +769,7 @@ void kernel_main() {
         cb_pop_front(cb_cf, 2 * cf);
 
 #ifdef MHC_POST_COLLAPSE
-        // the next step's collapse of the unit's bf16 X' columns: y = sum_k pre_k X'_k (mhc_pre_xing's ymix)
+        // the next step's collapse of the unit's bf16 X' columns: y = sum_k pre_k X'_k (mhc_pre's ymix)
         cb_wait_front(cb_xs, n * bw);
         cb_wait_front(cb_pb, 1);
         cb_reserve_back(cb_y, bw);

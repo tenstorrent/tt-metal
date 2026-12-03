@@ -79,14 +79,15 @@ enum class SparseKVFormat : uint8_t {
 //
 // kv_format ROW_BFP4 (bring-up fork option, deepseek_v41_flash_d_p 4-bit compressed KV): kv is [B,1,T,320] uint8
 // ROW_MAJOR bfloat4_b row records (K_DIM 512: the 32 shared exponents twice, then 256 bytes of nibbles; written by
-// ttnn.bringup.ckv_bfp4) and kv_window [1,1,Tw,K_DIM] bf16 ROW_MAJOR. The index list is [window k_chunk | top-k]: its
-// first k_chunk ids index kv_window (valid ids first, a sentinel tail), the rest index kv (their own sentinel tail;
+// ttnn.bringup.ds41.ckv_bfp4) and kv_window [1,1,Tw,K_DIM] bf16 ROW_MAJOR. The index list is [window k_chunk | top-k]:
+// its first k_chunk ids index kv_window (valid ids first, a sentinel tail), the rest index kv (their own sentinel tail;
 // none valid is allowed). A top-k chunk's rows are gathered by plain NoC reads into a row-major bfloat4_b block
 // (exponents | nibbles) that the unpacker turns into bfloat4_b K tiles (one UNPACR a face row, datacopy, pack): no
 // data-movement RISC byte work, no scale multiply; the window chunk is tilized in bf16 as with BF16. bf16 q only; K_DIM
 // 512; not with block_cyclic or high_precision. kv_window may instead be [1,1,Tw,576] uint8 bfloat8_b row records (the
-// 32 shared exponents twice, then 512 sign-magnitude bytes; ttnn.bringup.ckv_bfp4(dtype=bfloat8_b)): the window chunk
-// is then read like the top-k chunks into bfloat8_b K tiles.
+// 32 shared exponents twice, then 512 sign-magnitude bytes; ttnn.bringup.ds41.ckv_bfp4(dtype=bfloat8_b)): the window
+// chunk is then read like the top-k chunks into bfloat8_b K tiles.
+//
 // kv_format ROW_BFP8 (bring-up fork option, a window-only layer): kv is [1,1,T,576] uint8 bfloat8_b row records, the
 // index list is the window only (TOPK == k_chunk); read as the bfloat8_b window above.
 //

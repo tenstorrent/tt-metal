@@ -24,7 +24,7 @@ namespace ttnn::operations::bringup::ds41::mhc_post_ttnn {
 // the same pass over the new streams X', this chip's partial row of the next mHC hc step:
 //     stats[t, :]          = X'[t, :] @ W            (W (n*C, 32) fp32: the chip's slice of hc_fn^T, FPU matmul)
 //     stats[t, n (n + 2)]  = sum_c X'[t, c]^2         (exact fp32 on the SFPU; replaces that column of X' @ W)
-// = mhc_pre_xing_pack(X' @ W, X'). A separate program (kernels mhc_post_stats_*): the op without stats_weight builds
+// = mhc_pre_pack(X' @ W, X'). A separate program (kernels mhc_post_stats_*): the op without stats_weight builds
 // the program it always did.
 struct MhcPostStatsParams {
     tt::tt_metal::ComputeConfigDescriptor compute_config;
@@ -36,9 +36,9 @@ struct MhcPostStatsParams {
     std::optional<tt::tt_metal::CoreCoord> max_grid = std::nullopt;
     // Fork option collapse_pre (deepseek_v41_flash_d_p P.34, POST_COLLAPSE; false = off: every program, arg and hash as
     // before): the same pass also writes the next mHC step's inputs, y = sum_i pre_i X'_i (the collapse with the given
-    // pre, tensor_args.collapse_pre columns 0..n-1; mhc_pre_xing(collapse_pre=)'s arithmetic on the bf16 X') and, on
+    // pre, tensor_args.collapse_pre columns 0..n-1; mhc_pre(collapse_pre=)'s arithmetic on the bf16 X') and, on
     // each row's root after the partials' sum, that step's hc = DeepSeek's coefficients + Sinkhorn of the stats row
-    // (mhc_pre_xing(deepseek=True)'s arithmetic). The scalars are runtime args patched on every call (not hashed).
+    // (mhc_pre(deepseek=True)'s arithmetic). The scalars are runtime args patched on every call (not hashed).
     bool collapse = false;
     std::array<double, 3> hc_scale{};
     std::vector<double> hc_base;  // n (n + 2)

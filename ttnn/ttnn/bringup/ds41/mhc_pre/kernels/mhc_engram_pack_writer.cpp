@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 // SPDX-License-Identifier: Apache-2.0
 
-// mhc_pre_xing_pack engram writer (BRISC, NoC 1). Per unit (mhc_engram_pack_common.hpp): the compute's three
+// mhc_pre_pack engram writer (BRISC, NoC 1). Per unit (mhc_engram_pack_common.hpp): the compute's three
 // lane-wise accumulators (cb_acc: sum h w k, sum h^2, sum k^2) -> coefficient-major (cb_soa, lane = token row); their
 // row totals (cb_soa_out, slot 0 of each) -> columns i, n + i, 2n + i of a zero row tile (cb_stage) -> scratch page
 // r (n G) + bu, then one semaphore increment on row r's root core. Root phase: each rooted row's sum (cb_fin) -> the

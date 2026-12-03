@@ -449,7 +449,7 @@ P.26 perf (galaxy 8x4, attempt 1, 2026-11-01): a 16-bit window KV switch + contr
   it needs a bf16 key option, add it"): a bf16 ROW_MAJOR region is read by the existing bf16 row reader (one 1 KiB row a
   page, interleaved over the banks, so one NoC read per row is the layout's densest read; DS41-182 for why not TILE
   layout): compressed layers via the fork's ROW_BFP4 `kv_window` (bf16 rows, the pre-P.18 bf16 kv_window path);
-  window-only layers via `ttnn.bringup.sparse_sdpa(kv_format=BF16, max_grid=...)` (the source program with every fork
+  window-only layers via `ttnn.bringup.ds41.sparse_sdpa(kv_format=BF16, max_grid=...)` (the source program with every fork
   option off) instead of stock `ttnn.transformer.sparse_sdpa`, because the stock op takes no core cap (rule 18); the
   old `bf16` path keeps its stock call, unchanged.
 - **Memory a chip** (bytes of the allocated buffers, tt/perf_window_tiles.py on the 8x4): region per layer bfp8_tiles
@@ -634,7 +634,7 @@ What changed:
   (`L<layer>.<impl>.<hash>`), so each value has its own cache files.
 - `tt/moe_block_adapter.py`: the bfp4-only assert removed; `block_dtypes()` takes the op's dtypes
   (`MoEDtypes.routed_weights` / `routed_down_weights`).
-- `models/demos/moe_block/moe_block.py` (shared): `MoEDtypes.routed_down_weights` (None = routed_weights);
+- `tt/moe_block/moe_block.py` (DS41's copy since DS.4): `MoEDtypes.routed_down_weights` (None = routed_weights);
   RoutedExperts keeps the bfp4-only rule for the block's own packing and checks a caller's op against MoEDtypes;
   TokenExchange.build sets K3_WDTYPE to the op's wdtype while K3 builds its placeholder flat op (DS41-197) and
   checks the placement keys (down, rdn, relays, coords, arena_tiles, ...) equal; other models (bfp4, no caller op)
@@ -1008,14 +1008,14 @@ twice (the q_isl check and the causal geometry): the fork option covers both. Mo
 Re-run: `DS41_DECODER_SKIP=replay128 DS41_ENGRAM_TABLE=resident scripts/run_safe_pytest.sh --run-all --no-precompile
 models/demos/deepseek_v41_flash_d_p/tests/bringup/test_short_turn.py -s` (exact: DS41_DECODER_SKIP=exact);
 `BRINGUP_TEST_MESH=8x4 scripts/run_safe_pytest.sh --run-all
-ttnn/ttnn/bringup/indexer_score/tests/unit/test_natural_query_rows.py`; `measure --task P.31`.
+ttnn/ttnn/bringup/ds41/indexer_score/tests/unit/test_natural_query_rows.py`; `measure --task P.31`.
 OV-3: nothing padded to get around a limit (the tail chunk is the smallest whole-tile SPMD chunk; its rows past
 actual_end are the model's usual pad). OV-23: one Python-built op added (TailSend), prepared (prepare_program /
 run_prepared, one program a pattern; host time not separated). OV-25: no fork suite run; only the new fork test.
 
 ## Two MoE blocks (two chunk sizes) on one mesh: the second's persistent L1 lands inside the first's arenas
 
-DS41-202 (P.31). An MoEBlock (models/demos/moe_block) keeps persistent words at the top of L1 (semaphores, mailboxes,
+DS41-202 (P.31). An MoEBlock (tt/moe_block/moe_block.py) keeps persistent words at the top of L1 (semaphores, mailboxes,
 the exchange's words) and bakes two per-call arenas into its kernels: the fused head's and the exchange's (the
 exchange's = the largest contiguous L1 left less a reserve, tt_k3_token_split_moe.py). A second block (the decoder
 tail's, 1024 tokens) built after the main one puts its words below the main block's, i.e. inside the main block's
@@ -1198,20 +1198,20 @@ DS41-209: see "Golden rows before the cut (DS41-209)" in the next section (P.33 
 ## P.34 POST_COLLAPSE (perf, 8x4, 2026-11-06)
 - **What**: setting POST_COLLAPSE (default on). A residual whose mhc_post already emits the next hc step's stats row now
   also writes that step's inputs: ffn_hc's from attn_residual, the next layer's attn_hc's from ffn_residual, an engram
-  layer's attn_hc's from the engram add. Fork option `ttnn.bringup.mhc_post(collapse_pre=, hc_scale=, hc_base=,
+  layer's attn_hc's from the engram add. Fork option `ttnn.bringup.ds41.mhc_post(collapse_pre=, hc_scale=, hc_base=,
   hc_norm_width=, hc_norm_eps=, hc_eps=, hc_sinkhorn_iters=, hc_output=, y_output=)` returns (X', stats, hc, y).
   - y = sum_k pre_k X'_k. Per column, one DEST window after the mix: the pre-block tile plus the bf16 X' tiles already
-    in cb_xs for the matmul, mhc_pre_xing's ymix, then packed to bf16.
+    in cb_xs for the matmul, mhc_pre's ymix, then packed to bf16.
   - hc = DeepSeek's coefficients + Sinkhorn of the summed stats row, on the row's root core.
   - The SFPU bodies are copied line for line from mhc_pre_xing_compute.cpp into kernels/mhc_post_hc_sfpu.hpp; keep the
     two in step.
   - The pre is the residual's own mixes (DS41-3), columns 0..3. Pinned site buffers are reused
     (fork.ffn_hc.y; fork.attn_hc.hc / .y; DS41-174), so no new allocation.
   - DevH.stats carries (hc, y) instead of a row. attn_hc / ffn_hc take a tuple as finished; layer 0 and any attn_hc
-    without an emitted row keep mhc_pre_xing.
+    without an emitted row keep mhc_pre.
   - Conditions: MHC_FUSED, OWN_ROWS, BF16_ACTIVATIONS, GLUE_FOLD on and HC_SINKHORN=sfpu_fp32
     (tt/model.py:post_collapse). Otherwise the old path runs.
-- **Removed a chunk** (40 layers, layer 0's attn_hc and both engram layers' attn_hc counted): 79 mhc_pre_xing
+- **Removed a chunk** (40 layers, layer 0's attn_hc and both engram layers' attn_hc counted): 79 mhc_pre
   launches. 40 are ffn_hc. 39 are attn_hc of layers 1..39: 37 from ffn_residual, 2 from engram_add (layers 1 and 14).
   Each launch re-read [160, 4 x 5120] bf16 a chip (6.5 MB) and wrote hc + y.
   - Added per mhc_post call: one DEST window a column (5 tile copies from L1, ymix), the y write (1.6 MB), one Sinkhorn
@@ -1219,7 +1219,7 @@ DS41-209: see "Golden rows before the cut (DS41-209)" in the next section (P.33 
   - X.3 numbers: attn_hc 2.66 + ffn_hc 2.46 ms device and 3.13 + 4.54 ms host a chunk, almost all of it these calls.
     The orchestrator's A/B (51200 / 512000) gives the measured before / after.
 - **Bit identity**: tests/unit/test_mhc_post_collapse.py (8x4, 8 passed). X', stats, hc and y are byte-equal to
-  mhc_post(stats_weight=) + mhc_pre_xing(stats, X', deepseek=True, collapse_pre=). Covered:
+  mhc_post(stats_weight=) + mhc_pre(stats, X', deepseek=True, collapse_pre=). Covered:
   - shapes [160, 5120], [640, 1280], [64, 640];
   - the 11 x 10 grid;
   - the pre as the packed mixes and as its own tensor;
@@ -1233,7 +1233,7 @@ DS41-209: see "Golden rows before the cut (DS41-209)" in the next section (P.33 
   0.17737. host_transfers_per_layer 0. chunk_wall 183.2 ms, but spread 278.7 ms (a noisy host); the first run of the
   same kernels gave 172.9 ms, spread 8.2. The layer errors are identical in both runs.
 - **Not run** (brief): the off side, the profiles, the gate. The orchestrator measures off / on at 51200 and 512000.
-- **Re-run**: `scripts/run_safe_pytest.sh --run-all ttnn/ttnn/bringup/mhc_post_ttnn/tests/unit/test_mhc_post_collapse.py`;
+- **Re-run**: `scripts/run_safe_pytest.sh --run-all ttnn/ttnn/bringup/ds41/mhc_post/tests/unit/test_mhc_post_collapse.py`;
   `python -m models.demos.common.bringup.orchestrator measure --spec <spec> --task P.34`.
 
 ## The combine's snapped fp32 sum is order-free only below 2^24 q = 32; routed sums reach 21376
@@ -1594,7 +1594,7 @@ are indicative; the clean marks are the measure.
 
 What is left (~13 ms): the host needs ~22 ms to launch embed, layers 0-2 and the P.75 / P.76 prefetches (~4 ms in
 take_engram_rows) for ~14 ms of device work. Layer 2 (the first KV / index source) alone takes 107 launches, 10.2 ms
-(ttnn.bringup.topk_large_indices 1.9 ms host in one call there, < 0.11 ms in layers 8 / 14). After layer 3 the host
+(ttnn.bringup.ds41.topk_large_indices 1.9 ms host in one call there, < 0.11 ms in layers 8 / 14). After layer 3 the host
 (~2 ms a layer) leads the device (~4 ms a layer) and the device never idles again. Next levers: host cost of the
 source layers' indexer / compressor launches, or a trace of the layers after the rows (blocked by the per-start host
 values P.21 lists).
@@ -1768,7 +1768,7 @@ How it was localized (P1.1 fix attempt 3). Every probe used the resident model (
 - Per-layer digests of the layer outputs: chunk 0 is always exact. In chunk 1 the first layer that differs is a
   re-index layer (24 or 28), with 1-3 rows at first, then about 254 more rows a layer.
 - Per-op digests (every ttnn / ttnn.bringup op output, layers 24-27): every op up to the MoE is exact.
-  ttnn.bringup.moe_block.moe_head's counts / plan / route_words / routing_rows differ on 1-6 rows, while its shared
+  ttnn.bringup.ds41.moe_block.moe_head's counts / plan / route_words / routing_rows differ on 1-6 rows, while its shared
   expert output is exact.
 - moe_head called 3 times on the same inputs (syncs between): call 1 differs from calls 2 and 3, which agree. Only in
   layers 24 / 28 / 32 / 36. With 3 calls the model is bit-identical.

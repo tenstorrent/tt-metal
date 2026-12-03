@@ -2,11 +2,11 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 """ttnn.bringup.ds41.mhc_post(..., stats_weight=W) (deepseek_v41_flash_d_p P.14): the residual mix and, from the same pass,
-the next mHC hc step's partial row stats = mhc_pre_xing_pack(X' @ W, X').
+the next mHC hc step's partial row stats = mhc_pre_pack(X' @ W, X').
 
 Per chip (random per-device inputs, the whole box, FABRIC_2D):
   * X' is bit-identical to mhc_post without stats_weight;
-  * stats vs the unfused path on the device (ttnn.matmul(X', W) + mhc_pre_xing_pack): columns 0..n(n+2)-1 within
+  * stats vs the unfused path on the device (ttnn.matmul(X', W) + mhc_pre_pack): columns 0..n(n+2)-1 within
     1e-6 rel L2 (fp32 sums in another order; the per-product TF32 / srcA truncation is the same), the sum of squares
     within 1e-6;
   * stats vs float64 (X' from the device): the projection within the FPU's TF32 level (3e-3), the sum of squares

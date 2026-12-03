@@ -22,13 +22,13 @@ the mesh (AI-generated, codegen run 1045; DS41's entries of the source fork, ren
 
 ## Consider it instead of
 - `mhc_pre`: the composite hc chain (`ttnn.rms_norm` statistic + `ttnn.matmul` + sigmoid / exp / Sinkhorn op loop) plus a separate collapse (`ttnn.mul` + `ttnn.add` over streams): use when the whole n*C row is on one chip.
-- `mhc_pre_xing_pack` + mesh reduce + `mhc_pre_xing`: the same chains when the projection is split over TP chips; also instead of `ttnn.experimental.deepseek_prefill.mhc_split_sinkhorn` (FPU, TF32-grade) for DeepSeek-V4 coefficients (`deepseek=True`).
-- `mhc_pre_xing_pack(n=1)` alone: instead of `ttnn.rms_norm_pre_all_gather` / a `ttnn.pow` + `ttnn.sum` chain for an exact fp32 per-chip sum of x^2.
-- `mhc_pre_xing(..., collapse_pre=)`: instead of a coefficient call plus a separate collapse (`ttnn.multiply` +
-  `ttnn.addcmul` chain, or a second `mhc_pre_xing(coefficients_given=True)`) when the collapse uses another pre.
-- `mhc_pre_xing_pack` engram mode: instead of `ttnn.multiply` + `ttnn.slice` + `ttnn.sum` chains for per-stream dot
+- `mhc_pre_pack` + mesh reduce + `mhc_pre`: the same chains when the projection is split over TP chips; also instead of `ttnn.experimental.deepseek_prefill.mhc_split_sinkhorn` (FPU, TF32-grade) for DeepSeek-V4 coefficients (`deepseek=True`).
+- `mhc_pre_pack(n=1)` alone: instead of `ttnn.rms_norm_pre_all_gather` / a `ttnn.pow` + `ttnn.sum` chain for an exact fp32 per-chip sum of x^2.
+- `mhc_pre(..., collapse_pre=)`: instead of a coefficient call plus a separate collapse (`ttnn.multiply` +
+  `ttnn.addcmul` chain, or a second `mhc_pre(coefficients_given=True)`) when the collapse uses another pre.
+- `mhc_pre_pack` engram mode: instead of `ttnn.multiply` + `ttnn.slice` + `ttnn.sum` chains for per-stream dot
   products and sums of squares (DeepSeek-V4 engram gates).
-- `mhc_pre_xing_pack` engram mode with `engram_gate_eps`: also instead of the gate chain after the sums (`ttnn.slice`,
+- `mhc_pre_pack` engram mode with `engram_gate_eps`: also instead of the gate chain after the sums (`ttnn.slice`,
   `ttnn.multiply` / `ttnn.add` / `ttnn.rsqrt`, `ttnn.abs`, `ttnn.maximum`, `ttnn.sqrt`, `ttnn.neg` / `ttnn.ltz` /
   `ttnn.where`, `ttnn.sigmoid`); feed the gates to `mhc_post(post_col=3n)`.
 
@@ -42,44 +42,42 @@ whole grid). mhc_pre_pack: `n` (4), `engram_keys` / `engram_weight` (None), `out
 ## Measured
 - `engram_gate_eps` (P.24, 8x4 Galaxy, tests/unit/test_engram_pack.py): gates bit-identical to the device op chain (0 ulp, T160 C5120 / T640 C1024 / T64 C256 n2), worst rel vs float64 1.8e-6; columns 0 .. 3n-1 byte-equal to the option-off row. Device time not measured by the agent (the orchestrator's A/B).
 
-- Output buffers (P.16, 8x4): mhc_pre_xing 126.9 -> 84.4 us of host a call (8x4, 80 calls a chunk); mhc_pre_xing_pack 110 -> 105 us (3 calls, not given buffers by the model).
+- Output buffers (P.16, 8x4): mhc_pre 126.9 -> 84.4 us of host a call (8x4, 80 calls a chunk); mhc_pre_pack 110 -> 105 us (3 calls, not given buffers by the model).
 - `mhc_pre` C++ host side, GLM-5.3 shape (T 5120, n*C 16384, bf16 X and W): host 2.037 -> 0.043 ms per call, wall 2.067 -> 0.597 ms per call vs the Python builder (CHANGELOG.md change 2).
 - `mhc_pre` device kernel time, Blackhole p150, bf16 X / fp32 W, after perf round 2: 640x7168 123.8 us, 640x1792 43.0 us, 1280x4096 137.8 us (changelog.md, Perf 2 table).
 - `mhc_pre` vs composite, fp32, 640x7168: 382 us vs 2396 us (changelog.md, Phase 0).
 - `mhc_pre` glm53 model cases (2x2, s1280 per chip, nc 16384, bf16): y rel L2 0.00167, post <= 2.2e-5, comb <= 3.9e-5, pcc >= 0.9999986 (tests/cases.py).
-- `mhc_pre_xing_pack` + `mhc_pre_xing`, xing40 4x2, 1280 rows per chip: hc step 977 -> 353 us (pack 106, mhc_pre_xing 21), collapse 548 -> 134 us; vs float64 rel L2 <= 1.1e-7 (CHANGELOG.md change 4).
-- `mhc_pre_xing(deepseek=True)`, 2x2, 1024 rows per chip: coefficients vs CPU fp32 Sinkhorn rel 6.5e-8..7.6e-8 (source `mhc_split_sinkhorn` 5.9e-4..1.2e-3); 0.031 ms vs 0.45 ms for rsqrt chain + source kernel + concat (CHANGELOG.md change 7).
-- `mhc_pre_xing_pack`, [1024, 10240] fp32 per chip: sum x^2 rel 4.7e-7 (bf16-valued) / 1.0e-7 (fp32 mantissas), 0.119 ms incl. the mix row (models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md, RMS statistic note).
+- `mhc_pre_pack` + `mhc_pre`, xing40 4x2, 1280 rows per chip: hc step 977 -> 353 us (pack 106, mhc_pre 21), collapse 548 -> 134 us; vs float64 rel L2 <= 1.1e-7 (CHANGELOG.md change 4).
+- `mhc_pre(deepseek=True)`, 2x2, 1024 rows per chip: coefficients vs CPU fp32 Sinkhorn rel 6.5e-8..7.6e-8 (source `mhc_split_sinkhorn` 5.9e-4..1.2e-3); 0.031 ms vs 0.45 ms for rsqrt chain + source kernel + concat (CHANGELOG.md change 7).
+- `mhc_pre_pack`, [1024, 10240] fp32 per chip: sum x^2 rel 4.7e-7 (bf16-valued) / 1.0e-7 (fp32 mantissas), 0.119 ms incl. the mix row (models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md, RMS statistic note).
 - Regression after change 7: model cases 103 passed; unit + golden 321 passed / 1 skipped (CHANGELOG.md change 7).
-- `mhc_pre_xing(partials=)`, deepseek_v41_flash_d_p P.19 (2x2, [1024, 32] fp32 rows, TP 2): bit-identical to the ttnn.add-summed row (tests/unit/test_xing_partials.py); one fabric all_gather instead of typecast + bf16 reduce-scatter + gather + typecast: attn_hc + ffn_hc host 10.8 -> 3.7 ms, device 4.02 -> 4.21 ms a chunk.
-- `mhc_pre_xing(collapse_pre=)`, 2x2 p150, [1024, 4 x 2560] fp32 a chip (wall, 30 synced calls): 0.164 ms vs coefficients 0.028 + the multiply / addcmul collapse 0.765 ms; y bit-identical to the coefficients_given collapse, 4e-8 vs float64; deepseek_v41_flash_d_p attn / ffn_collapse 5.0 + 5.0 -> 0 ms a chunk (CHANGELOG.md change 8).
-- `mhc_pre_xing_pack` engram mode, 2x2, h [1024, 4 x 2560], k [1024, 5 x 2560] fp32: 0.424 ms vs 2.51 ms for the multiply / slice / ttnn.sum chain; every column <= 1.4e-7 vs float64 sums; deepseek_v41_flash_d_p engram_add 7.0 -> 1.78 ms a chunk with mhc_post's identity-comb add (CHANGELOG.md change 9).
+- `mhc_pre(partials=)`, deepseek_v41_flash_d_p P.19 (2x2, [1024, 32] fp32 rows, TP 2): bit-identical to the ttnn.add-summed row (tests/unit/test_mhc_pre_partials.py); one fabric all_gather instead of typecast + bf16 reduce-scatter + gather + typecast: attn_hc + ffn_hc host 10.8 -> 3.7 ms, device 4.02 -> 4.21 ms a chunk.
+- `mhc_pre(collapse_pre=)`, 2x2 p150, [1024, 4 x 2560] fp32 a chip (wall, 30 synced calls): 0.164 ms vs coefficients 0.028 + the multiply / addcmul collapse 0.765 ms; y bit-identical to the coefficients_given collapse, 4e-8 vs float64; deepseek_v41_flash_d_p attn / ffn_collapse 5.0 + 5.0 -> 0 ms a chunk (CHANGELOG.md change 8).
+- `mhc_pre_pack` engram mode, 2x2, h [1024, 4 x 2560], k [1024, 5 x 2560] fp32: 0.424 ms vs 2.51 ms for the multiply / slice / ttnn.sum chain; every column <= 1.4e-7 vs float64 sums; deepseek_v41_flash_d_p engram_add 7.0 -> 1.78 ms a chunk with mhc_post's identity-comb add (CHANGELOG.md change 9).
 - Regression after changes 8-9: unit + golden 332 passed / 1 skipped (= 321 / 1 + 11 new), model cases 103 passed.
 - bf16 streams (CHANGELOG 11), deepseek_v41_flash_d_p P.20 (2x2, chunk 53248-55296, plain profile, BF16_ACTIVATIONS on vs off): attn_hc 2.65 -> 1.75 ms, ffn_hc 1.57 -> 1.12, engram_add 1.79 -> 1.34 ms a chunk; pack / engram rows bit-identical to the fp32 call on the same values, y = one nearest rounding of the fp32 y (tests/unit/test_xing_bf16_streams.py).
 
 ## Limits
 - `engram_gate_eps`: only when the C columns are the whole hidden (gates of TP partial sums would be wrong; the op cannot see it); n <= 4 (4n columns in a tile row).
 - `mhc_pre`: TILE only; X / W fp32 or bf16; fp32 DEST required (HiFi4 only declared); n(n+2)+1 <= 32 (n <= 4); C % 32 == 0; rank 2..4; outputs always DRAM interleaved. No memory-placement check on inputs; only DRAM interleaved tested.
-- `mhc_pre_xing` / `_pack`: every tensor fp32 TILE DRAM interleaved (the streams and the engram keys also bf16, the keys in the streams' dtype), rank 2..4, n 1..4, row last dim exactly 32.
+- `mhc_pre` / `_pack`: every tensor fp32 TILE DRAM interleaved (the streams and the engram keys also bf16, the keys in the streams' dtype), rank 2..4, n 1..4, row last dim exactly 32.
 - `deepseek=True` with `coefficients_given=True` refused.
 - `collapse_pre`: fp32 TILE DRAM, last dim n..32, leading dims as the input's.
 - Engram mode: fp32 TILE DRAM only; one row's partials (n x column groups) <= 64; DRAM-bound at ~0.42 ms for the shape above (two DM batches of 2 B tiles a unit; the weight blocks add a few % reads).
-- deepseek_v41_flash_d_p model cases (tests/xing_cases.py, O.1): its 16 coefficient calls (partials, collapse_pre, bf16 streams) and its bf16 / engram `mhc_pre_xing_pack` calls; the n=1 pack of `tt/norm.py` (NORM_IMPL off only) has none.
+- deepseek_v41_flash_d_p model cases (tests/cases.py, O.1): its 16 coefficient calls (partials, collapse_pre, bf16 streams) and its bf16 / engram `mhc_pre_pack` calls; the n=1 pack of `tt/norm.py` (NORM_IMPL off only) has none.
 - Known test failures: none recorded.
 
 ## How to call
 ```python
-y, post, comb = ttnn.bringup.ds41.mhc_pre(x, w, b, scale=(a_pre, a_post, a_res), sinkhorn_iters=20, eps=hc_eps,
-                                     norm_eps=norm_eps)  # glm53_flash_d_p/tt/mhc_fused.py
 packed = ttnn.bringup.ds41.mhc_pre_pack(mix, x, n=4)
 red = ttnn.all_reduce(packed, cluster_axis=1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 hc, _ = ttnn.bringup.ds41.mhc_pre(red, None, scale=s3, base=b24, norm_width=float(4 * H), n=4, norm_eps=1e-6,
-                                  hc_eps=1e-6, sinkhorn_iters=20)  # xing40_a4b_d_p/tt/mhc.py
+                                  hc_eps=1e-6, sinkhorn_iters=20)  # the coefficients alone
 hc, y = ttnn.bringup.ds41.mhc_pre(red, x, scale=s3, base=b24, norm_width=float(4 * H), n=4, deepseek=True,
                                   collapse_pre=pending_mixes)  # deepseek_v41_flash_d_p/tt/mhc.py:TtHcMixes.fused
 row = ttnn.bringup.ds41.mhc_pre_pack(None, h, n=4, engram_keys=kv, engram_weight=w32)  # .../tt/engram_add.py
 ```
-Tests: `tests/test_mhc_pre_ttnn.py` + `tests/cases.py` (mhc_pre model cases), `tests/test_mhc_pre_xing.py` + `tests/xing_cases.py` (xing / pack / deepseek cases), `tests/unit/` (unit suite, C++ parity; `test_xing_collapse_pre.py`, `test_engram_pack.py` for changes 8-9), `tests/golden/` (eval golden suite).
+Tests: `tests/test_mhc_pre.py` + `tests/cases.py` (deepseek_v41_flash_d_p's coefficient / pack / engram cases), `tests/unit/` (unit suite; `test_mhc_pre_collapse_pre.py`, `test_engram_pack.py` for changes 8-9, `test_mhc_pre_partials.py`).
 
 ## Used by
 deepseek_v41_flash_d_p only (moved / copied into ttnn/ttnn/bringup/ds41 by DS.3).
