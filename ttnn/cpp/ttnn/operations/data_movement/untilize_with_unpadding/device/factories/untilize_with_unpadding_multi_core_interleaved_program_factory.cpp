@@ -183,12 +183,13 @@ bool untilize_with_unpadding_interleaved_is_shape_free(
     // because all cores' runtime args are rebuilt, and it leaves cores idle
     // when there is less than one block per core. This is why the mode is
     // opt-in. The writer's vararg count (MCI_MAX_WRITER_RUNS) holds only while
-    // the unpadding is in the last two dims.
+    // the unpadding is in the last two dims, and the block count assumes
+    // 32-row tiles.
     const auto& padded_shape = input.padded_shape();
     const auto& end = operation_attributes.output_tensor_end;
     if (!operation_attributes.runtime_shapes || input.is_sharded() ||
-        operation_attributes.output_mem_config.is_sharded() || padded_shape.rank() > 4 ||
-        end.rank() != padded_shape.rank()) {
+        operation_attributes.output_mem_config.is_sharded() || input.tensor_spec().tile() != tt::tt_metal::Tile() ||
+        padded_shape.rank() > 4 || end.rank() != padded_shape.rank()) {
         return false;
     }
     for (int i = 0; i + 2 < static_cast<int>(padded_shape.rank()); ++i) {
