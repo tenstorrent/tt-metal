@@ -84,3 +84,40 @@ Rule written before any clip: `RULE-EXT.txt` (04:33 PST 12-03, sha256 3a00bdcc82
    the proposal if A and C hold (and E, where rendered, passes); else the rows and what fails. Demo 11:00 PST: do not
    hold the note long for E; if E is not rendered, say the second seed list is not run.
 5. `ttp obligation receipt o473`, commit chain files with tp-commit, result.json (first lines P, Q, T, L, S, X).
+
+## State at 06:25 PST 12-03 (run 4501)
+- VERDICT by RULE-EXT.txt: HOLDS is false. A (ex4, 16 clips) passes clauses 1-4. C (the pick on ex6) misses 1 (last/first
+  1.52), 2 (spread -12.2%, under 24 -8.7 points, over 232 -6.0 points) and 3 (clips 4 and 8 pale and soft by the look;
+  first pass: frames 0-24 under 0.8 at clips 2, 4, 5, 6, 8, middle frame at 1, 2, 4, 5, 8), passes 4 (joins 1.22-1.38
+  against 1.89). B (as served on ex6) runs away in tone (saturation 119 -> 138, under 24 9.2 -> 17.6%), stays sharp.
+  Rows: `<report>/t1226/rows-all.txt` (sha256 dcbc5a5b976c2e06...; rule lines 38-43 A, 69-75 B, 101-106 C).
+- Why C fails (from each clip json's `start_picture.match` / `.level`, no arm isolates it): the ex6 stream changes scene
+  every clip (mountains at the end of clips 1, 3, 5, 7; the stone building at 2, 4, 6, 8). The match pulls each fed-back
+  picture to the first picture's tone: mean moved by up to +25.6 levels, colour gain 0.73-1.41 (ex4 clips 9-16: at most
+  3.7 levels, 0.94-0.99). The soft clips 4 and 8 are the two with the largest lift (+25.6, +20.3 levels) and neither was
+  levelled (detail gain 1.00): on this picture the tone match, not the levelling, makes the soft clips.
+- Jobs: 418, 423 (chain1226a, 2 of 6 jobs, 12.1 of 50 box-minutes). Job 429 (arm E) was queued 05:52 PST and cancelled in
+  the queue by me at 06:13 PST for the coordinator's update of 06:10 PST (the LCM order, message id 2779, goes first: no
+  new blx04 job while `/home/smarton/fasth3/private/urgent-2779-rows-out` is absent). A cancelled-in-queue job is no try.
+- Arm E waiter: `run-e-wait.sh`, detached as `chain1226e2` (run 4501): waits for that file (60 s loop, bound 8 h, exit 8
+  if the bound is reached), then `run-e.sh 14400` (chain1226.sh adopts job 429 as cancelled, submits `chain1226e.2`,
+  export, rows to `<report>/t1226/rows-e.txt`, sheets `sheets/t1226-ex4-s2-mlev085-*`). Exit 0 = rows and sheets made;
+  3-7 = run-e.sh's failure cases; 8 = the file never came.
+  Log and rc: `tt-project/state/runs/4501/chain1226e2.{log,rc}`.
+- Fold DONE at 06:20 PST: REPORT.md (line 3, line P's pick statement and 'Limits of this evidence', 'shown nowhere',
+  section N with C's block and the E line) and STATE.txt. Dated copies from before: `REPORT-1226-0527.md`,
+  `STATE-1226-0527.txt`. Fold script: `/home/smarton/fasth3/data/t1226/tmp/fold_c.py`.
+- Note to sulphur DONE: 1162c6873c651d75 (reply to fd77ed7fa3f37dac), text in `note-sulphur-2.txt`: no proposal, the rows
+  and what fails, the pair paths, 'second seed list not run yet'.
+- o473: receipt filed at 06:23 PST. The ONE notify went out at 05:14 PST (run 4472); none since, none to send.
+- Commits: c8816ed9eba1 (chain a's records, job 429, the waiter), then this file and the note text.
+
+## Next step (the wake after `chain1226e2.rc` exists)
+1. rc 0: read `<report>/t1226/rows-e.txt`; look at `sheets/t1226-ex4-s2-mlev085-*` (clips 1 and 8, the joins); judge by
+   `RULE-EXT-E.txt` (clauses 1-4, N = 8, join limit 2.01).
+2. Replace in REPORT.md section N the E line, in line P's limits 'A second seed list on ex4 is not rendered yet', in
+   'shown nowhere' the 'a second seed list (waits on blx04)' item, and in STATE.txt the 'not run by anyone' item and
+   'Limits' (dated copies first). The verdict on the proposal does not change with E: C fails.
+3. One short line to sulphur (`ttp note --reply 1162c6873c651d75`) with E's row, since the note said it was not run.
+4. Commit `chain1226e.*` with tp-commit, `tp-commit --check`, result.json done (first lines P, Q, T, L, S, X).
+5. rc 8 (the file never came) or 3-7: say so; arm E goes to a follow-up, the answer stands without it.

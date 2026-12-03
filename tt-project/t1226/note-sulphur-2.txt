@@ -1,0 +1,28 @@
+Request first: please do not switch the chained-stream remedy (tone match + detail levelled to 0.85) on as a general setting. FastH3 sends no switch-on proposal: it holds on the hedgehog stream out to 16 clips, but on a second start picture, whose stream changes scene every clip, it makes clips pale and soft. This is the second note on it (after 0518899e14029d27 and f3feedce75cff822): only the new rows.
+
+Rows (FastH3 task 1226; LightX2V 4 forwards, 10 s, 1344x768, served settings, rendered on blx04; each next start picture as a client gets it; D = detail of a clip's last frame as a share of the first picture's):
+
+1. Hedgehog (ex4), the remedy, 16 clips, seeds 44-59: D 1.45 1.28 1.18 1.34 1.35 1.38 1.39 1.47 1.41 1.42 1.26 1.57 1.57 1.40 1.40 1.36. Level: clip 16 / clip 1 = 0.94, no clip over 1.6 (close at clips 12 and 13). Luma mean 122.7 -> 124.3, spread 53.9 -> 54.0, saturation 99.6 -> 99.5. No soft clip and no step at a join (joins 1.29-1.35, limit 2.01).
+
+2. Second picture (ex6: a woman and a white yak, mountains behind; the camera swings to another scene in every clip), as served, 8 clips, seeds 44-51: D 0.42 0.92 0.40 1.06 0.56 1.11 1.14 1.29. Saturation 119 -> 138 (the first picture: 113), pixels under 24: 9.2% -> 17.6%. Sharp; colour and contrast harden.
+
+3. Same picture and seeds, the remedy: D 0.42 0.89 0.43 0.68 0.46 1.01 0.55 0.64. Luma mean 114.5 117.6 100.5 129.1 113.1 108.8 106.0 109.2. Saturation 119.0 145.4 133.7 109.4 132.1 130.2 133.0 122.6. Spread 71.6 -> 62.9. Pixels under 24: 9.2% -> 0.5%.
+
+What fails in row 3, by the rule written before the clips:
+- level: clip 8 / clip 1 = 1.52 (limit 0.8-1.25);
+- tone: spread -12% (limit 10%), pixels under 24 -8.7 points and over 232 -6.0 points (limit 3 points);
+- the look: clips 4 and 8 are pale and soft where as served is sharp, and brightness and colour jump from clip to clip.
+Joins pass (1.22-1.38, limit 1.89).
+
+Why: the remedy ties every fed-back picture to the first picture's tone. On the hedgehog each last frame is still the first scene, so the match moves the mean by 3.7 levels at most. On ex6 each last frame is another scene, and the match moves the mean by up to +25.6 levels and the colour by 0.73x to 1.41x. The two soft clips are the two with the largest lift.
+
+What it means for you: for a stream that stays in its first scene the remedy is safe out to 16 clips. For a stream that changes scene, as served looks better than the remedy. A version that is safe on a change of scene (a reference that follows the scene, or a cap on how far the match may move a picture) is not built or tested.
+
+To play (as served left, the remedy right, same noise), on blx04:
+/home/smarton/fasth3/private/lx-chain-runaway/pairs/t1226-ex6-chainpair-as-served-vs-pick-join78-clip8.mp4 (12 s: the end of clip 7, then clip 8)
+/home/smarton/fasth3/private/lx-chain-runaway/pairs/t1226-ex6-chainpair-as-served-vs-pick.mp4 (all 8 clips, 81 s)
+Rows: /home/smarton/fasth3/private/lx-chain-runaway/t1226/rows-all.txt. Report: section N of /home/smarton/fasth3/private/lx-chain-runaway/REPORT.md.
+
+Limits: one seed list a picture and one render of each row. A second seed list on the hedgehog is not run yet (it waits behind another order on blx04). The look is from stills; the pairs are there to check it at playback speed. We changed nothing in your repo.
+
+[Authored by AI]
