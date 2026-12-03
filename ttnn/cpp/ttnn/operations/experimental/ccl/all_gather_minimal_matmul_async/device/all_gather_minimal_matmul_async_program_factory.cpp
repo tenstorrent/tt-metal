@@ -471,41 +471,26 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory_helper(
             N_block_tiles);
     }
 
-    // Grouped N split: group A = the chunks before the last, group B = the SwiGLU (last) chunk. Each of the
-    // in1_parallel_axis_cores N cores gets A_pc tiles of A and B_pc of B, laid out per core as a virtual range
-    // [A part | B part] (N_tiles_per_core = A_pc + B_pc); the kernels map virtual -> physical columns (grp_phys_n).
+    // Fabric2D / TorusXY: the kernels route by fabric node (chip, mesh) with HybridMeshPacketHeader instead of
+    // by hop count. get_forward_backward_line_unicast_configuration already returns (mesh, chip) on 2D.
+    const bool fabric_2d = tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(*device));
+    // Grouped N split (swiglu_last_chunk): per core, the N range is virtual, [A part | B part]; the kernels map it to
+    // the physical columns (grp_phys_n).
     const bool grouped_n = swiglu_last_chunk;
-    uint32_t grp_a_tiles = 0, grp_a_pc = 0, grp_b_pc = 0;
+    ttnn::experimental::prim::AgmmGroupedNSplit grp;
     if (grouped_n) {
-        TT_FATAL(transpose_core_grid, "swiglu_last_chunk needs the transposed core grid (M > N or force_transpose)");
-        for (uint32_t c = 0; c + 1 < N_chunks; c++) {
-            grp_a_tiles += chunk_sizes[c] / tt::constants::TILE_WIDTH;
-        }
-        const uint32_t grp_b_tiles = chunk_sizes.back() / tt::constants::TILE_WIDTH;
-        TT_FATAL(
-            padded_N_tiles == N_tiles && grp_a_tiles % in1_parallel_axis_cores == 0 &&
-                grp_b_tiles % in1_parallel_axis_cores == 0,
-            "swiglu_last_chunk: group widths A {} / B {} tiles must split evenly over the {} N cores",
-            grp_a_tiles,
-            grp_b_tiles,
-            in1_parallel_axis_cores);
-        grp_a_pc = grp_a_tiles / in1_parallel_axis_cores;
-        grp_b_pc = grp_b_tiles / in1_parallel_axis_cores;
-        TT_FATAL(
-            N_block_tiles % 2 == 0 && grp_a_pc % N_block_tiles == 0 && grp_b_pc % N_block_tiles == 0 &&
-                N_tiles_per_core == grp_a_pc + grp_b_pc,
-            "swiglu_last_chunk: N_block {} must be even and divide both per-core group widths A {} / B {}",
+        grp = ttnn::experimental::prim::agmm_grouped_n_split(
+            chunk_sizes,
+            transpose_core_grid,
+            fabric_2d,
+            mcast,
+            M_tiles,
+            M_block_tiles,
             N_block_tiles,
-            grp_a_pc,
-            grp_b_pc);
-        for (uint32_t c = 0; c + 1 < N_chunks; c++) {
-            TT_FATAL(
-                (chunk_sizes[c] / tt::constants::TILE_WIDTH) % N_block_tiles == 0,
-                "swiglu_last_chunk: chunk {} width must be a multiple of N_block {}",
-                c,
-                N_block_tiles);
-        }
+            in0_parallel_axis_cores,
+            in1_parallel_axis_cores);
     }
+    const auto [grp_a_tiles, grp_a_pc, grp_b_pc] = grp;
 
     log_debug(tt::LogOp, "N_tiles_per_core: {}", N_tiles_per_core);
     log_debug(tt::LogOp, "N_blocks_per_core: {}", N_blocks_per_core);
@@ -532,10 +517,6 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory_helper(
     // SwiGLU writes half the N tiles per block (one per gate/up pair); the intermediate
     // still holds the full (2N) block.
     uint32_t out_cb_num_tiles = fuse_swiglu ? (out_block_num_tiles / 2) : out_block_num_tiles;  // single-buffered
-    // Fabric2D / TorusXY: the kernels route by fabric node (chip, mesh) with HybridMeshPacketHeader instead of
-    // by hop count. get_forward_backward_line_unicast_configuration already returns (mesh, chip) on 2D.
-    const bool fabric_2d = tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(*device));
-    TT_FATAL(!(grouped_n && (fabric_2d || mcast)), "swiglu_last_chunk is proven on the 1D fabric unicast path only");
     // Fabric2D Linear: the 1D path's one-way ring (each rank sends to rank - 1, rank 0 to the last rank), routed by
     // fabric node. The two ends of the line reach each other through it (linear_far_end_coord).
     const bool linear_2d = fabric_2d && topology == ttnn::ccl::Topology::Linear;
@@ -550,13 +531,6 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory_helper(
         ttnn::experimental::prim::agmm_single_m_block(M_tiles, M_block_tiles, in0_parallel_axis_cores)) {
         out_cb_num_tiles = N_block_tiles;
     }
-    // A SwiGLU (B) block takes half an output block, an A block a whole one read contiguously: an odd B block count
-    // per core leaves the next M block's first A block reading past the end of the one-block output buffer.
-    TT_FATAL(
-        !grouped_n || (grp_b_pc / N_block_tiles) % 2 == 0 ||
-            ttnn::experimental::prim::agmm_single_m_block(M_tiles, M_block_tiles, in0_parallel_axis_cores),
-        "swiglu_last_chunk: {} SwiGLU blocks per core (odd) need a single M block per core",
-        grp_b_pc / N_block_tiles);
     uint32_t interm_cb_num_tiles = out_block_num_tiles;                                         // not double buffered
     uint32_t in2_cb_num_tiles = in2_block_num_tiles;                                            // not double buffered
 
@@ -1989,6 +1963,52 @@ namespace ttnn::experimental::prim {
 std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t> default_block_sizes(
     uint32_t M, uint32_t K, uint32_t N, bool fp32_dest_acc_en) {
     return ::detail::determine_default_block_sizes(M, K, N, fp32_dest_acc_en);
+}
+
+AgmmGroupedNSplit agmm_grouped_n_split(
+    const std::vector<uint32_t>& chunk_sizes,
+    bool transpose_core_grid,
+    bool fabric_2d,
+    bool mcast,
+    uint32_t M_tiles,
+    uint32_t M_block_tiles,
+    uint32_t N_block_tiles,
+    uint32_t in0_parallel_axis_cores,
+    uint32_t in1_parallel_axis_cores) {
+    TT_FATAL(transpose_core_grid, "swiglu_last_chunk needs the transposed core grid (M > N or force_transpose)");
+    TT_FATAL(!(fabric_2d || mcast), "swiglu_last_chunk is proven on the 1D fabric unicast path only");
+    AgmmGroupedNSplit split;
+    for (size_t c = 0; c + 1 < chunk_sizes.size(); c++) {
+        TT_FATAL(
+            (chunk_sizes[c] / tt::constants::TILE_WIDTH) % N_block_tiles == 0,
+            "swiglu_last_chunk: chunk {} width must be a multiple of N_block {}",
+            c,
+            N_block_tiles);
+        split.a_tiles += chunk_sizes[c] / tt::constants::TILE_WIDTH;
+    }
+    const uint32_t b_tiles = chunk_sizes.back() / tt::constants::TILE_WIDTH;
+    TT_FATAL(
+        split.a_tiles % in1_parallel_axis_cores == 0 && b_tiles % in1_parallel_axis_cores == 0,
+        "swiglu_last_chunk: group widths A {} / B {} tiles must split evenly over the {} N cores",
+        split.a_tiles,
+        b_tiles,
+        in1_parallel_axis_cores);
+    split.a_per_core = split.a_tiles / in1_parallel_axis_cores;
+    split.b_per_core = b_tiles / in1_parallel_axis_cores;
+    TT_FATAL(
+        N_block_tiles % 2 == 0 && split.a_per_core % N_block_tiles == 0 && split.b_per_core % N_block_tiles == 0,
+        "swiglu_last_chunk: N_block {} must be even and divide both per-core group widths A {} / B {}",
+        N_block_tiles,
+        split.a_per_core,
+        split.b_per_core);
+    // A SwiGLU (B) block takes half an output block, an A block a whole one read contiguously: an odd B block count
+    // per core leaves the next M block's first A block reading past the end of the one-block output buffer.
+    TT_FATAL(
+        (split.b_per_core / N_block_tiles) % 2 == 0 ||
+            agmm_single_m_block(M_tiles, M_block_tiles, in0_parallel_axis_cores),
+        "swiglu_last_chunk: {} SwiGLU blocks per core (odd) need a single M block per core",
+        split.b_per_core / N_block_tiles);
+    return split;
 }
 
 tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory(

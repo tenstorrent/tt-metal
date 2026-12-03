@@ -292,19 +292,6 @@ void AllGatherMinimalMatmulAsyncOp::validate_on_program_cache_miss(
             "chunks, FSDP fusion, use_mcast or the transposed core grid.");
     }
 
-    if (attributes.fuse_swiglu) {
-        TT_FATAL(
-            !attributes.fused_activation.has_value() && !attributes.fused_ternary_scalar.has_value(),
-            "all_gather_minimal_matmul_async fuse_swiglu is mutually exclusive with fused_activation / ternary");
-        TT_FATAL(attributes.chunks == 1, "all_gather_minimal_matmul_async fuse_swiglu does not yet support chunks > 1");
-        TT_FATAL(
-            N % (2 * tt::constants::TILE_WIDTH) == 0,
-            "all_gather_minimal_matmul_async fuse_swiglu requires weight width N={} to be a multiple of "
-            "2*TILE_WIDTH={}",
-            N,
-            2 * tt::constants::TILE_WIDTH);
-    }
-
     if (attributes.swiglu_last_chunk) {
         TT_FATAL(attributes.chunks >= 2, "swiglu_last_chunk needs at least 2 chunks, got {}", attributes.chunks);
         TT_FATAL(
@@ -316,6 +303,19 @@ void AllGatherMinimalMatmulAsyncOp::validate_on_program_cache_miss(
             attributes.chunk_sizes.size() == static_cast<size_t>(attributes.chunks) &&
                 attributes.chunk_sizes.back() % (2 * tt::constants::TILE_WIDTH) == 0,
             "swiglu_last_chunk needs explicit chunk_sizes with an even tile count for the SwiGLU chunk");
+    }
+
+    if (attributes.fuse_swiglu) {
+        TT_FATAL(
+            !attributes.fused_activation.has_value() && !attributes.fused_ternary_scalar.has_value(),
+            "all_gather_minimal_matmul_async fuse_swiglu is mutually exclusive with fused_activation / ternary");
+        TT_FATAL(attributes.chunks == 1, "all_gather_minimal_matmul_async fuse_swiglu does not yet support chunks > 1");
+        TT_FATAL(
+            N % (2 * tt::constants::TILE_WIDTH) == 0,
+            "all_gather_minimal_matmul_async fuse_swiglu requires weight width N={} to be a multiple of "
+            "2*TILE_WIDTH={}",
+            N,
+            2 * tt::constants::TILE_WIDTH);
     }
 
     // FSDP fusion validation
@@ -544,6 +544,37 @@ void AllGatherMinimalMatmulAsyncOp::validate_on_program_cache_miss(
         const uint32_t max_dest_volume = get_dest_reg_count(attributes.compute_kernel_config);
         TT_FATAL(
             cfg.subblock_h * cfg.subblock_w <= max_dest_volume, "subblock_h * subblock_w must be <= max_dest_volume");
+    }
+
+    if (attributes.swiglu_last_chunk) {
+        // The grouped N split's layout, on the grid and blocks the program will use (as in compute_program_hash).
+        const uint32_t M_padded = agmm_m(attributes, act_tensor);
+        const uint32_t N_padded = agmm_n(attributes, weight_tensor);
+        uint32_t M_block_tiles = 0, N_block_tiles = 0;
+        if (attributes.config.has_value()) {
+            M_block_tiles = attributes.config->M_block_size;
+            N_block_tiles = attributes.config->N_block_size;
+        } else {
+            const bool fp32_dest_acc_en = std::get<2>(
+                get_compute_kernel_config_args(act_tensor.device()->arch(), attributes.compute_kernel_config));
+            const uint32_t K = agmm_k_per_device(attributes, act_tensor) * attributes.ring_size;
+            std::tie(M_block_tiles, std::ignore, N_block_tiles, std::ignore, std::ignore) =
+                default_block_sizes(M_padded, K, N_padded, fp32_dest_acc_en);
+        }
+        const auto grid = attributes.config.has_value() ? attributes.config->compute_with_storage_grid_size
+                                                        : act_tensor.device()->compute_with_storage_grid_size();
+        const bool fabric_2d = tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(*act_tensor.device()));
+        const bool transposed = resolve_transpose_core_grid(attributes, M_padded, N_padded, fabric_2d);
+        agmm_grouped_n_split(
+            attributes.chunk_sizes,
+            transposed,
+            fabric_2d,
+            attributes.use_mcast,
+            M_padded / TILE_HEIGHT,
+            M_block_tiles,
+            N_block_tiles,
+            transposed ? grid.x : grid.y,
+            transposed ? grid.y : grid.x);
     }
 }
 

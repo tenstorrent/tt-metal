@@ -67,7 +67,7 @@ struct AllGatherMinimalMatmulAsyncParams {
     // The last chunk gets the fused SwiGLU epilogue: its weight columns are tile-pair-interleaved [gate|up] and its
     // output is half as wide. The chunks before it form N group A, it forms group B, and each N core computes an
     // equal share of both (grouped N split).
-    bool swiglu_last_chunk;
+    bool swiglu_last_chunk = false;
 
     // Gather in1 instead of in0. The caller passes the whole in0, [M, K], and a shard of in1, [K / ring_size, N], and
     // gets in0 @ gathered(in1), [M, N]. Inside the op the two tensors trade places: input_tensor, the one the op

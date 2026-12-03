@@ -17,11 +17,6 @@ import ttnn
 from tt_py_test_utils_common.utility_functions import is_wormhole_b0
 
 from models.common.utility_functions import comp_pcc
-from models.tt_dit.tests.models.wan2_2.test_all_gather_minimal_matmul_async import (
-    create_fabric_router_config,
-    create_global_semaphores,
-    make_ag_buffers,
-)
 from models.tt_dit.utils.tensor import prepare_for_fused_swiglu
 
 TILE = 32
@@ -31,17 +26,23 @@ SWIGLU_OUT = 1152  # per device; the SwiGLU chunk's weight is twice as wide
 CORE_GRID = ttnn.CoreCoord(12, 9)  # transposed: 9 N cores, 8 tiles of each group per core
 
 
+def router_config(max_payload_size):
+    config = ttnn._ttnn.fabric.FabricRouterConfig()
+    config.max_packet_payload_size_bytes = max_payload_size
+    return config
+
+
 @pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True, ids=["4x8"])
 @pytest.mark.parametrize(
     "device_params",
     [
         {
             "fabric_config": ttnn.FabricConfig.FABRIC_1D_RING,
-            "fabric_router_config": create_fabric_router_config(4096),
+            "fabric_router_config": router_config(4096),
         },
         {
             "fabric_config": ttnn.FabricConfig.FABRIC_2D_TORUS_XY,
-            "fabric_router_config": create_fabric_router_config(4096),
+            "fabric_router_config": router_config(4096),
         },
     ],
     indirect=True,
@@ -79,7 +80,7 @@ def test_all_gather_minimal_matmul_swiglu_last_chunk(mesh_device, expect_error):
     tt_w_both = ttnn.concat([tt_w_plain, tt_w_swiglu], dim=-1)
 
     ccl_cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(11, 8))})
-    ag_buffer = make_ag_buffers(mesh_device, m_local, K, ttnn.bfloat16, 1)[0]
+    ag_buffer = shard(torch.zeros(m_local, K), [None, None])
     compute_config = ttnn.init_device_compute_kernel_config(
         mesh_device.arch(),
         math_fidelity=ttnn.MathFidelity.HiFi2,
@@ -103,7 +104,7 @@ def test_all_gather_minimal_matmul_swiglu_last_chunk(mesh_device, expect_error):
             config=config,
             compute_kernel_config=compute_config,
             persistent_output_buffer=ag_buffer,
-            multi_device_global_semaphore=create_global_semaphores(mesh_device, tp * sp, ccl_cores, 0),
+            multi_device_global_semaphore=[ttnn.create_global_semaphore(mesh_device, ccl_cores, 0) for _ in range(2)],
             num_links=2,
             topology=ttnn.Topology.Ring,
             cluster_axis=cluster_axis,
@@ -115,8 +116,7 @@ def test_all_gather_minimal_matmul_swiglu_last_chunk(mesh_device, expect_error):
     plain_sizes = [PLAIN_CHUNK] * 3
     fused_args = dict(chunks=4, chunk_sizes=plain_sizes + [2 * SWIGLU_OUT], swiglu_last_chunk=True)
     if ttnn.get_fabric_config() == ttnn.FabricConfig.FABRIC_2D_TORUS_XY:
-        # the transposed-grid check refuses first; the grouped split's own check refuses once that one is lifted
-        with expect_error(RuntimeError, "transposed grid is not ported to Fabric2D|1D fabric unicast path only"):
+        with expect_error(RuntimeError, "the transposed grid is not ported to Fabric2D"):
             agmm(tt_w_both, **fused_args)
         return
 
@@ -167,6 +167,10 @@ def test_all_gather_minimal_matmul_swiglu_last_chunk(mesh_device, expect_error):
         agmm(tt_w_both, swiglu_last_chunk=True)
     with expect_error(RuntimeError, "1D fabric unicast path only"):
         agmm(tt_w_both, use_mcast=True, **fused_args)
+    with expect_error(RuntimeError, "needs the transposed core grid"):
+        agmm(tt_w_both, transpose_core_grid=False, **fused_args)
+    with expect_error(RuntimeError, "does not combine with fuse_swiglu"):
+        agmm(tt_w_both, fuse_swiglu=True, **fused_args)
     # one SwiGLU block per core (odd) with several M blocks per core would read past the output buffer: refused
     several_m_blocks = ttnn.MinimalMatmulConfig(
         M_block_size=1,
