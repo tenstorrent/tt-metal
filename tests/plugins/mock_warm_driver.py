@@ -36,6 +36,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from xml.etree import ElementTree
 
 import pytest
 
@@ -62,6 +63,8 @@ NODE_IDS = "TT_METAL_MOCK_WARM_NODE_IDS"
 OPEN_FILES = 65536
 # After the warm's limit: how long the warm process may take to build what it queued before it is killed.
 FINISH_GRACE_S = 600
+# How many of a failed warm's errors the job log names.
+ERRORS_SHOWN = 20
 
 
 def _say(config, text):
@@ -177,6 +180,29 @@ def _run_warm(config, warm_dir, ids_file, descriptor):
     except (OSError, ValueError):
         summary = "; no warm summary (the batched build did not run)"
     _say(config, f"warm {ended} in {time.time() - t0:.1f} s{summary}")
+    if process.returncode != 0:
+        _say_errors(config, warm_dir / "junit.xml")
+
+
+def _say_errors(config, junit):
+    """The warm's failures outside test bodies (the plugin catches those in bodies): setup, teardown, collection. They
+    go to the job log because the warm directory is not uploaded: it holds the board capture."""
+    try:
+        cases = ElementTree.parse(junit).getroot().iter("testcase")
+    except (OSError, ElementTree.ParseError) as error:
+        _say(config, f"no warm junit to name its errors ({error!r})")
+        return
+    errors = []
+    for case in cases:
+        for outcome in case:
+            if outcome.tag in ("error", "failure"):
+                message = (outcome.get("message") or outcome.text or "").strip().splitlines()
+                name = f"{case.get('classname', '')}::{case.get('name', '')}"
+                errors.append(f"{outcome.tag} {name}: {message[0][:200] if message else ''}")
+    for line in errors[:ERRORS_SHOWN]:
+        _say(config, f"warm {line}")
+    if len(errors) > ERRORS_SHOWN:
+        _say(config, f"warm: {len(errors) - ERRORS_SHOWN} more in {junit}")
 
 
 @pytest.hookimpl(trylast=True)
