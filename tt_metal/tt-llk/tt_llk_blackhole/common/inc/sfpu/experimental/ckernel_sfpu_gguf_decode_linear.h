@@ -17,8 +17,6 @@ namespace ckernel::sfpu
 namespace gguf
 {
 
-using namespace ckernel::gguf;
-
 template <int FMT>
 constexpr bool q40_params = FMT == Q8_0 || FMT == Q4_0 || FMT == Q5_0 || FMT == Q4_1 || FMT == Q5_1;
 
@@ -142,7 +140,7 @@ sfpi_inline void q3_group()
         gstore<DELTA>(w0 + 1, q3_word<0, 2>(r1, r2));
         gstore<DELTA>(w0 + 2, q3_word<4, 4>(r0, r2));
         gstore<DELTA>(w0 + 3, q3_word<4, 6>(r1, r2));
-        sfpi::dst_reg[w1 + 0].mode<sfpi::DataLayout::U32>() = r3;  // row 3, until the transpose below is done
+        sfpi::dst_reg[w1 + 0].mode<sfpi::DataLayout::U32>() = r3; // row 3, until the transpose below is done
         vUInt q0, q1, q2, q3;
         rep4<FMT>(1, a, q0, q1, q2, q3);
         const vUInt l0 = ldu(w1 + 0);
@@ -389,7 +387,7 @@ sfpi_inline void macro_init_linear()
     TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_LOWER, ((mad0 + 1) << 8) | simple);
     TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_UPPER, (store << 8) | round);
     TTI_SFPCONFIG(0, 5, 0);
-    TTI_SFPCONFIG(CYC ? 0 : 0xF00, 8, sfpi::SFPCONFIG_MOD1_ARG_IMM); // stores as sfpi's
+    TTI_SFPCONFIG(CYC ? MACRO_MISC_DELAY_CYCLES : MACRO_MISC_DELAY_INSTRS, MACRO_MISC_CONFIG, sfpi::SFPCONFIG_MOD1_ARG_IMM); // stores as sfpi's
     TTI_SFPNOP;
 }
 
@@ -411,19 +409,24 @@ sfpi_inline void k4_ldf(const unsigned r, const int a, const int b, const int F)
     TTI_SFPLOAD(r, 0, ADDR_MOD_7, 2 * pf32_idx<FMT>(F, b, a));
 }
 
+// SFPSHFT immediates that take tile index TI's 6-bit scale or min field (byte TI % 4 of a group word) to bits 0..5:
+// left to bits 26..31, then right by 26 (the 12-bit immediate's two's complement: negative = right).
+template <int TI>
+constexpr unsigned k4_shl = 26 - 8 * (TI % 4);
+constexpr unsigned K4_SHR = static_cast<unsigned>(-26) & 0xFFFu;
+
 template <int TI>
 sfpi_inline void k4_codes(const unsigned r0, const unsigned n)
 {
-    constexpr unsigned shl = 26 - 8 * (TI % 4), shr = static_cast<unsigned>(-26) & 0xFFFu;
 #pragma GCC unroll 4
     for (unsigned r = r0; r < r0 + n; r++)
     {
-        TTI_SFPSHFT(shl, r, r, SHIFT_IMM_OF_C);
+        TTI_SFPSHFT(k4_shl<TI>, r, r, SHIFT_IMM_OF_C);
     }
 #pragma GCC unroll 4
     for (unsigned r = r0; r < r0 + n; r++)
     {
-        TTI_SFPSHFT(shr, r, r, SHIFT_IMM_OF_C);
+        TTI_SFPSHFT(K4_SHR, r, r, SHIFT_IMM_OF_C);
     }
 #pragma GCC unroll 4
     for (unsigned r = r0; r < r0 + n; r++)
@@ -468,12 +471,11 @@ sfpi_inline void k4_params_regs()
     TTI_SFPMUL(3, 1, p_sfpu::LCONST_0, 1, 1);
     k4_ld<TI>(2, 1, 1, 0);
     k4_ld<TI>(3, 1, 1, 1);
-    constexpr unsigned shl = 26 - 8 * (TI % 4), shr = static_cast<unsigned>(-26) & 0xFFFu;
-    TTI_SFPSHFT(shl, 2, 2, SHIFT_IMM_OF_C);
-    TTI_SFPSHFT(shl, 3, 3, SHIFT_IMM_OF_C);
+    TTI_SFPSHFT(k4_shl<TI>, 2, 2, SHIFT_IMM_OF_C);
+    TTI_SFPSHFT(k4_shl<TI>, 3, 3, SHIFT_IMM_OF_C);
     TTI_SFPSTORE(0, 0, ADDR_MOD_7, 2 * (PS + pidx(1, 0, 0)));
-    TTI_SFPSHFT(shr, 2, 2, SHIFT_IMM_OF_C);
-    TTI_SFPSHFT(shr, 3, 3, SHIFT_IMM_OF_C);
+    TTI_SFPSHFT(K4_SHR, 2, 2, SHIFT_IMM_OF_C);
+    TTI_SFPSHFT(K4_SHR, 3, 3, SHIFT_IMM_OF_C);
     k4_ldf(0, 1, 1, 0);
     TTI_SFPCAST(2, 2, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
     TTI_SFPMUL(0, 2, p_sfpu::LCONST_0, 2, 0);
@@ -497,7 +499,6 @@ sfpi_inline void k4_params_regs()
 template <int TI>
 sfpi_inline void k5_params()
 {
-    constexpr unsigned shl = 26 - 8 * (TI % 4), shr = static_cast<unsigned>(-26) & 0xFFFu;
 #pragma GCC unroll 2
     for (int a = 0; a < 2; a++)
     {
@@ -512,12 +513,12 @@ sfpi_inline void k5_params()
 #pragma GCC unroll 4
         for (unsigned r = 0; r < 4; r++)
         {
-            TTI_SFPSHFT(shl, r, r, SHIFT_IMM_OF_C);
+            TTI_SFPSHFT(k4_shl<TI>, r, r, SHIFT_IMM_OF_C);
         }
 #pragma GCC unroll 4
         for (unsigned r = 0; r < 4; r++)
         {
-            TTI_SFPSHFT(shr, r, r, SHIFT_IMM_OF_C);
+            TTI_SFPSHFT(K4_SHR, r, r, SHIFT_IMM_OF_C);
         }
 #pragma GCC unroll 4
         for (unsigned r = 0; r < 4; r++)
