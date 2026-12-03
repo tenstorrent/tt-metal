@@ -875,7 +875,7 @@ def test_router_sfpi(mesh_device):
     if os.environ.get("MAGI2_ROUTER_DIAG") == "1":  # timing only: SFPI kernel without SFPU / unpacks / both
         x = tensor.from_torch(torch.randn(1, h, 1888, d, generator=gen), device=mesh_device, dtype=ttnn.bfloat16)
         for pair in (True, 4):
-            for diag in (0, 2, 3, 4):
+            for diag in (0, 2, 3, 4, 5):
                 rk.SFPI.update(on=True, compact=False, diag=diag, dmb=True)
                 fn = lambda: rk.router_logits(x, gate, 16, pair=pair)  # noqa: E731
                 fn()

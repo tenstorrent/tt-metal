@@ -109,6 +109,9 @@ void kernel_main() {
                 const uint32_t m = m0 + s;
                 const uint32_t j = lane + LANES * m;
                 const uint32_t jr = j & 31;
+#if defined(RT_DIAG) && RT_DIAG == 4
+                if (false)  // timing diagnostic: no source building
+#endif
                 for (uint32_t k = 0; k < 2; ++k) {
                     volatile tt_l1_ptr uint32_t* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
                         raw_base + (k * DT + (j >> 5)) * page) + ((jr >> 4) * 2) * 256 + (jr & 15) * 16;
