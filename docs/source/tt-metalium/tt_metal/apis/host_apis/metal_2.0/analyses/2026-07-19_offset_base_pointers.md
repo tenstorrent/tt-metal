@@ -16,7 +16,7 @@ So any legacy op that produces an *offset* base pointer is a porting considerati
 
 | Type | Source | Ops-team action before port? | Priority |
 |---|---|---|---|
-| **1** | Offset pointer passed as an arg, used **raw** | **Yes** — mechanical (move the offset into the kernel) | routine |
+| **1** | Offset pointer passed as an arg, used **raw** | **Yes** — address through a Device 2.0 view that takes the offset | routine |
 | **2** | Offset pointer passed as an arg, used in a **`TensorAccessor`** | **⚠ Needs design discussion** — not mechanical | **flag early** |
 | **3** | Offset **borrowed-memory CB** (`address_offset`) | No — Python ops, out of current scope | framework note |
 | **4** | In-place op **`MeshTensor` offset trick** (`narrow`) | **No action** — ports correctly | none |
@@ -33,7 +33,7 @@ So any legacy op that produces an *offset* base pointer is a porting considerati
 
 **How to recognize it.** An address-valued RTA whose value is `…->address()` with host arithmetic folded in (often via a local variable a few lines away), consumed on-device as a raw bank/NoC address.
 
-**Remedy (ops team, before porting — straightforward).** Pass the **base** (which becomes a `TensorBinding`) and the **offset as a separate scalar** runtime arg; move the addition into the kernel. The offset must be deterministic from cache-miss inputs (attrs / tensor args / mesh coords) — for all ops below it is (shard/bank/head geometry), so the fix is a mechanical arg-split, no design decision.
+**Remedy (ops team, before porting — routine).** *(Revised 2026-12-03: the original bare split into base and offset args leaves a raw base, a Case 2 GATE now that #61451 removed `get_bank_base_address`.)* Take the offset out of the address arg and address the tensor through the Device 2.0 view that matches how the kernel addresses it, with the offset as the view's `.offset_bytes`: `BankView` for a bank id + offset, `ShardView` for a shard on another core, the accessor itself for a page (Device 2.0 migration guide, [by bank](../../../kernel_apis/data_movement/device_api_migration_guide.md#addressing-a-tensor-by-bank) and [by page or shard](../../../kernel_apis/data_movement/device_api_migration_guide.md#addressing-a-tensor-by-page-or-shard)). The base then reaches the kernel only through a `TensorAccessor`. The offset must be deterministic from cache-miss inputs (attrs / tensor args / mesh coords) — for all ops below it is (shard/bank/head geometry), so no design decision is needed. Precedent: #61494 moved ttnn's bank-direct kernels from `AllocatorBank` to `BankView`.
 
 | op | factory | argument | offset expression | caveat |
 |---|---|---|---|---|
@@ -41,7 +41,7 @@ So any legacy op that produces an *offset* base pointer is a porting considerati
 | `nlp_create_qkv_heads` | `experimental/transformer/`<br>`nlp_create_qkv_heads/device/`<br>`nlp_create_qkv_heads_program_factory.cpp` | reader RTA — `q_start_addr`,<br>`kv_base_addr`, `kv_start_addr`<br>writer RTA — `q_start_addr`,<br>`v_base_addr`, `v_start_addr` | `<q/k/v base>`<br>`+ head_start_idx · head_size` | fused-QKV path only; the separate-KV path passes clean bases |
 | `nlp_create_qkv_heads_boltz` | `experimental/transformer/`<br>`nlp_create_qkv_heads_boltz/device/`<br>`nlp_create_qkv_heads_boltz_program_factory.cpp` | reader RTA — `q_start_addr`,<br>`kv_base_addr`, `kv_start_addr`<br>writer RTA — `q_start_addr`,<br>`v_base_addr`, `v_start_addr` | `<q/k/v base>`<br>`+ head_start_idx · head_size` | same as `nlp_create_qkv_heads` |
 
-*Notes.* `roll`'s own **DRAM_RM mode already passes base + offset separately** — the target shape exists in the same file. The `nlp_create_qkv_heads` offsets are conditional on the **fused-QKV** path (`read_from_input_tensor_kv == false`); the separate-KV path passes a clean base.
+*Notes.* `roll` (as of 2026-12-03): #63798 took the offsets out of both DRAM modes' address args, so the fold is gone, but the kernel still uses the bases raw through `AllocatorBank`. The remaining step is `BankView`, which #61494 listed as its `roll` follow-up. The `nlp_create_qkv_heads` offsets are conditional on the **fused-QKV** path (`read_from_input_tensor_kv == false`); the separate-KV path passes a clean base.
 
 ---
 
@@ -52,7 +52,7 @@ So any legacy op that produces an *offset* base pointer is a porting considerati
 **How to recognize it.** An offset address (`…->address() + <offset>`) in an RTA whose receiving kernel constructs `TensorAccessor(args, that_addr, …)`.
 
 **Remedy — needs exploration and discussion (NOT mechanical).** Moving one addition into the kernel does not suffice. Options to weigh (per design discussion; unresolved):
-- The affected variants are all **row-major**; if the RM path is seldom-used / unoptimized, the ops team may be willing to **rejigger** it to a base-binding + kernel-side offset (as the Type-1 ops do), possibly at a perf cost.
+- The affected variants are all **row-major**; if the RM path is seldom-used / unoptimized, the ops team may be willing to **rejigger** it to a base binding with the offset applied through the accessor (`.offset_bytes`), not added to a raw base (a Case 2 GATE), possibly at a perf cost.
 - Confirm the offset-into-accessor pattern **isn't already buggy** (worth a spot check).
 - A first-class **tensor-view / sub-region** binding feature (thought-experiment `MeshTensorView`) — but the RM fit is awkward.
 
