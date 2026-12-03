@@ -887,6 +887,32 @@ def test_resume_at_h_keeps_the_start_and_zone_flag_needs_part_b(env, monkeypatch
     assert be.first([1], False)[1][0] == 1000 + n % 997
 
 
+def test_phase_b_composition_and_resume_ok_from_the_store(env, monkeypatch, expect_error):
+    """PONE_WIRE_RESUME=1 composes Phase B (store views, store keys, the store's resume switch, switch halos, tail's resumed zone);
+    resume_ok also asks the store (both views attached); without PONE_STORE_IDS_DATA the composition is refused"""
+    e = {"DSV41_PONE": "1", "DSV41_ROPE_SHARD": "0", "PONE_WIRE_RESUME": "1"}
+    PW.compose_env(e, log=lambda s: None)
+    assert (e["DS41_HISTORY_SRC"], e["DS41_INDEX_K_SOURCE"], e["PONE_STORE_RESUME"], e["PONE_STORE_SWITCH_HALO"], e["PONE_TAIL_RESUME_B"]) == (
+        "view", "store", "1", "1", "1")  # fmt: skip
+    assert PW.check_env(e)
+    e2 = {"DSV41_PONE": "1"}
+    PW.compose_env(e2, log=lambda s: None)
+    assert "DS41_HISTORY_SRC" not in e2 and "PONE_STORE_RESUME" not in e2  # (Phase A: none of it)
+    e3 = {"DSV41_PONE": "1", "DSV41_ROPE_SHARD": "0", "PONE_WIRE_RESUME": "1", "PONE_STORE_IDS_DATA": "0"}
+    PW.compose_env(e3, log=lambda s: None)
+    with expect_error(ValueError, "PONE_STORE_IDS_DATA"):
+        PW.check_env(e3)
+    ft, m, p, st, tl, be = mk()
+    monkeypatch.setenv("PONE_WIRE_RESUME", "1")
+    st.resume_ok = lambda: False
+    assert (
+        be.resume_ok() is False and be.begin(1, "a", CH, 3 * CH, False) == 0
+    )  # (the store's views are not ready: from 0)
+    be.drop(1)
+    st.resume_ok = lambda: True
+    assert be.resume_ok() is True and be.begin(1, "b", CH, 3 * CH, False) == CH
+
+
 def test_second_request_while_one_is_in_prefill_is_refused(env, expect_error):
     ft, m, p, st, tl, be = mk()
     pp = pp_of(be)

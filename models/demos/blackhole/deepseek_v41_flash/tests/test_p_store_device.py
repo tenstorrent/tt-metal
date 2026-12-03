@@ -678,6 +678,29 @@ def test_p_store(mesh_device, device_params, monkeypatch):
             ra, rd = sr.window[L].ring, sdv.window[L].ring
             same_book = (ra.pos, ra.vend, ra.own) == (rd.pos, rd.vend, rd.own) and sdv.window[L].carry_ready(h)
             rl[L] = dict(rows=same_rows, bookkeeping=bool(same_book))
+            if (
+                not same_rows
+            ):  # (diagnosis: the device rows vs the host decode of the ring's actual bytes, exact and subnormal-flushed)
+                ra_rows = a[0][rows].float()
+                rd_rows = bb[0][rows].float()
+                Rr = int(store.pool.ring_rows)
+                attns = getattr(store.d, "attns", None)
+                slot = int(attns[int(L)].ring_slot) if attns is not None else int(L)
+                base = int(store.pool.ring_base(slot)) + (USER % store.U) * Rr
+                pool8 = _fp8_dev_bytes(mesh_device, d.pool.pool, mrow).reshape(-1, 512)
+                byt = pool8[torch.tensor([base + p % Rr for p in range(h - 128, h)])]
+                exact = byt.view(torch.float8_e4m3fn).to(torch.float32)
+                sub = ((byt & 0x78) == 0) & ((byt & 0x07) != 0)
+                flush = exact.clone()
+                flush[sub] = 0.0
+                rl[L]["diag"] = dict(
+                    rows_differ=int((ra_rows != rd_rows).any(dim=1).sum()),
+                    max_abs=float((ra_rows - rd_rows).abs().max()),
+                    dev_eq_exact_decode=bool(torch.equal(rd_rows, exact)),
+                    dev_eq_flush_decode=bool(torch.equal(rd_rows, flush)),
+                    host_ref_eq_exact_decode=bool(torch.equal(ra_rows, exact)),
+                    subnormal_codes=int(sub.sum()),
+                )
         # (the exact arm, coordinator 12-03: the bf16 rows themselves (an APC hit's restored halo records) -> load_rows, vs load_host of
         # the same bf16 rows: no fp8 anywhere; a third state)
         sx, sxr = model.new_state(MAXSEQ), model.new_state(MAXSEQ)
@@ -702,14 +725,35 @@ def test_p_store(mesh_device, device_params, monkeypatch):
             shalo is not None
         ):  # (a switch away (run B's final carries saved) and back: P's ring rows == run B's own (cold) ring rows)
             sw = model.new_state(MAXSEQ)
-            swr = {}
+            swr, swr_diag = {}, {}
             for L in LAYERS:
                 sw.window[L].load_ring_device(h, lambda rt, L=L: shalo.load(USER, L, h, rt))
                 model.sync()
                 a, bb = sb.window[L].ring.host_rows(), sw.window[L].ring.host_rows()
                 rows = torch.tensor([p % 192 for p in range(h - 128, h)])
-                swr[L] = all(bool(torch.equal(a[k][rows], bb[k][rows])) for k in (0, R_ * C_ - 1))
+                # (cold reference OWNER-aware: a ring block one chip owns (P's write_own) is valid only on that chip, so the cold
+                # rows are _ring_natural's (each block from its owner's copy), not chip 0's / the last chip's raw rows)
+                cold_nat = sb.window[L]._ring_natural(h - 128, h).to(torch.bfloat16)
+                swr[L] = all(bool(torch.equal(bb[k][rows].to(torch.bfloat16), cold_nat)) for k in (0, R_ * C_ - 1))
+                if not swr[
+                    L
+                ]:  # (diagnosis: the saved slot vs the carry rows, the loaded rows vs the carry, cold vs the carry)
+                    nat = carries[L].float()
+                    sl = ttnn.to_torch(ttnn.get_device_tensors(shalo.buf)[0]).float().reshape(-1, 512)
+                    base = shalo._base(USER, L)
+                    slot_rows = sl[base : base + 128]
+                    loaded = bb[0][rows].float()
+                    cold = a[0][rows].float()
+                    swr_diag[L] = dict(
+                        slot_eq_carry=bool(torch.equal(slot_rows, nat)),
+                        slot_rows_differ=int((slot_rows != nat).any(dim=1).sum()),
+                        loaded_eq_carry=bool(torch.equal(loaded, nat)),
+                        loaded_eq_slot=bool(torch.equal(loaded, slot_rows)),
+                        cold_eq_carry=bool(torch.equal(cold, nat)),
+                        cold_rows_differ_from_carry=int((cold != nat).any(dim=1).sum()),
+                    )
             res["switch_back_eq_cold"] = {str(k): v for k, v in swr.items()}
+            res["switch_diag"] = {str(k): v for k, v in swr_diag.items()}
             ex.update({f"switch{k}": v for k, v in swr.items()})
             sw.free()
         sx.free()

@@ -149,6 +149,28 @@ def composed_flags(environ=None):
             "the store's key ids written per chunk into persistent tables (read by address in a replay)",
         ),
     ]
+    if env.get("PONE_WIRE_RESUME", "0") == "1":
+        # Phase B (D1 (a)): P reads the store's replicated views (no slab history), a request may begin at an APC hit's h (store ST-2 / ST-3,
+        # tail row 6, apc's resume contract); the views are built at boot (build_backend)
+        out += [
+            ("DS41_HISTORY_SRC", "view", "Phase B: P's compressed layers read the store's KV view (KVCache)"),
+            (
+                "DS41_INDEX_K_SOURCE",
+                "store",
+                "Phase B: P's indexer reads the store's block-cyclic key cache (BlockKeyCache)",
+            ),
+            ("PONE_STORE_RESUME", "1", "Phase B: the store answers resume_ok (both views attached, gathers set)"),
+            (
+                "PONE_STORE_SWITCH_HALO",
+                "1",
+                "Phase B: exact user switches, per-user bf16 switch halos (store g1_switch4)",
+            ),
+            (
+                "PONE_TAIL_RESUME_B",
+                "1",
+                "Phase B: a resumed zone at the request's start reads the restored decoder carry (tail row 6)",
+            ),
+        ]
     if env.get("DSV41_APC_PAGED", "0") == "1":
         out.append(
             ("DSV41_PONE_APC", "1", "the paged APC on P's state (tt/p_apc.py); rel7's PagedApc expects rel7's prefill")
@@ -217,6 +239,8 @@ def check_env(environ=None, layers=None):
         bad.append(
             "PONE_STORE_SNAP_AT=n needs DS41_POS_DYNAMIC=on and DS41_CHEAP_CCL=on (one owner-only send program for every pattern)"
         )
+    if env.get("PONE_WIRE_RESUME") == "1" and env.get("PONE_STORE_IDS_DATA") != "1":
+        bad.append("PONE_WIRE_RESUME=1 (Phase B) needs PONE_STORE_IDS_DATA=1 (the store's trace-ready ids)")
     if env.get("PONE_STORE_CARRY_SRC") == "ring":
         bad.append(
             "PONE_STORE_CARRY_SRC=ring builds programs per cap pattern on the request path, after rel7's captures (F-S10)"
@@ -372,9 +396,13 @@ class PoneBackend:
     # ---- PBackend --------------------------------------------------------------------------------------------------------------------------
     def resume_ok(self):
         """Phase A (default): P reads its own slab between chunks, so a start at h > 0 cannot read [0, h) from the store: no hits.
-        PONE_WIRE_RESUME=1 (Phase B: store's views + ST-3 carries + tail's row 6; default off): a request begins at the hit's h.
+        PONE_WIRE_RESUME=1 (Phase B: store's views + ST-3 carries + tail's row 6; default off): a request begins at the hit's h, when the
+        store says so too (both views attached with their gathers, PONE_STORE_RESUME=1).
         """
-        return os.environ.get("PONE_WIRE_RESUME", "0") == "1"
+        if os.environ.get("PONE_WIRE_RESUME", "0") != "1":
+            return False
+        ok = getattr(self.store, "resume_ok", None)
+        return bool(ok()) if callable(ok) else True
 
     def begin(self, user, rid, start, total, nocommit):
         u, start, total = int(user), int(start), int(total)
@@ -918,6 +946,24 @@ def build_backend(m, vision_install=None, log=print):
     tail = PT.PTail(m, p.chunk)
     store = PS.PagedPStore(m, chunk_sizes=(p.chunk,))
     store.warm()
+    if os.environ.get("PONE_WIRE_RESUME", "0") == "1":
+        # (Phase B: the store's read views, built + warmed (incl. the rebuild at a resume's bind) before rel7's captures; store's recipe,
+        # state/pone_store_to_apc.md 12:41Z)
+        from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+        from models.demos.deepseek_v41_flash_d_p.tt import ccl as PCCL
+        from models.demos.deepseek_v41_flash_d_p.tt.common import SP_AXIS, TP_AXIS
+
+        kvc = PV.KVCache(store)
+        kvc.set_broadcast(lambda t: PCCL.all_gather(t, 2, SP_AXIS))
+        kvc.warm()
+        kvc.warm_rebuild()
+        store.attach_kv_cache(kvc)
+        kb = PV.BlockKeyCache(store, p.chunk, max_seq)
+        kb.set_gathers(lambda t: PCCL.all_gather(t, 2, TP_AXIS), lambda t: PCCL.all_gather(t, 2, SP_AXIS))
+        kb.warm()
+        kb.warm_rebuild()
+        store.attach_key_block(kb)
+        log(f"pone wire: Phase B store views attached (KVCache + BlockKeyCache); store resume_ok {store.resume_ok()}")
     if os.environ.get("PONE_WIRE_RING_LOADER", "0") == "1" and hasattr(store, "attach_ring_loader"):
         # (store ST-3: P's window carry at a resume point from the user's rings on device; buffers + programs here, before rel7's captures)
         from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
