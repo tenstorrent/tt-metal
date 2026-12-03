@@ -82,7 +82,7 @@ def _fp4_ref(x):
 
 class FakeTTNN(types.ModuleType):
     ROW_MAJOR_LAYOUT, TILE_LAYOUT, DRAM_MEMORY_CONFIG = "rm", "tile", "dram"
-    uint32, int32, bfloat16, bfloat8_b, float32, fp8_e4m3 = "u32", "i32", "bf16", "bfp8", "f32", "fp8"
+    uint32, int32, bfloat16, bfloat8_b, float32, fp8_e4m3, uint8 = "u32", "i32", "bf16", "bfp8", "f32", "fp8", "u8"
 
     def __init__(self, md):
         super().__init__("ttnn")
@@ -261,6 +261,15 @@ def fk(monkeypatch):
         monkeypatch.setitem(sys.modules, f"models.demos.blackhole.deepseek_v41_flash.tt.{name}", mod)
         monkeypatch.setattr(dtt, name, mod, raising=False)
     monkeypatch.delenv("DS41_STORE", raising=False)
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PSm
+
+    def scatter_lut(pool, src, row_ids, lut, n_cores=64, base_offset=0):  # (the LUT kernel's semantics: = the converting scatter)
+        _need(lut)
+        assert int(lut.shape[-1]) == 32768
+        t.calls.append(("scatter_lut", int(src.shape[-2])))
+        return po.paged_scatter_rows(pool, src, row_ids, n_cores=n_cores, base_offset=base_offset)
+
+    monkeypatch.setattr(PSm, "scatter_lut", scatter_lut)
     from models.demos.deepseek_v41_flash_d_p.tt import store_api
 
     monkeypatch.setattr(store_api, "_ACTIVE", [None])
@@ -565,7 +574,7 @@ def _rep(fk, x, shape):
     return fk._dev(shape, {k: x.clone() for k in fk._keys()}, "bf16", "rm")
 
 
-@pytest.mark.parametrize("lat_cast", ["off", "rm"])
+@pytest.mark.parametrize("lat_cast", ["off", "rm", "lut"])
 @pytest.mark.parametrize("key_ids", ["static", "refresh"])
 @pytest.mark.parametrize("cs", [True, False])
 @pytest.mark.parametrize("key_fmt", ["fp4", "bf16"])
@@ -577,7 +586,8 @@ def test_paged_store_end_to_end(fk, monkeypatch, cs, key_fmt, S, R, key_ids, lat
 
     monkeypatch.setenv("DS41_STORE", "paged")
     monkeypatch.setenv("PONE_STORE_KEY_IDS", key_ids)
-    monkeypatch.setenv("PONE_STORE_LAT_CAST", lat_cast)
+    monkeypatch.setenv("PONE_STORE_LAT_CAST", lat_cast if lat_cast != "lut" else "off")
+    monkeypatch.setenv("PONE_STORE_LAT_KERNEL", "lut" if lat_cast == "lut" else "stock")
     monkeypatch.setenv("PONE_STORE_EMB_TILE", "1" if key_ids == "static" else "0")
     U, b = 2, 5  # user 5 = mesh row 2, local user 1
     d = _dmodel(fk, U, cs, R=R)
@@ -685,7 +695,8 @@ def test_paged_store_warm_writes_nothing(fk, monkeypatch, cs):
     n_calls = len(fk.calls)
     st.warm()
     kinds = [c[0] for c in fk.calls[n_calls:]]
-    assert kinds.count("scatter") == 2 * 2 + 2 and kinds.count("row_copy_raw") >= 2 * 2  # (2 sizes x 2 ratios, + rings)
+    # (2 sizes x 2 ratios, each with both latent kernels (the fake LUT kernel scatters too), + 2 ring scatters)
+    assert kinds.count("scatter_lut") == 2 * 2 and kinds.count("scatter") == 2 * 2 * 2 + 2 and kinds.count("row_copy_raw") >= 2 * 2
     assert set(fk.live) == alive  # (no temporary left)
     for k, t in fk.live.items():
         if t.dtype in ("fp8", "bfp8"):
@@ -912,3 +923,39 @@ def test_inproc_store_guard_and_warm(fk, monkeypatch):
     assert calls == ["b", "rid 1 chunk [0, 1024)", "b", "rid 1 chunk [1024, 2048)"]
     tm = P.warm_store(st, user=4, n_chunks=1)
     assert tm["chunks"] == 2 and 4 not in d.pool.allocs[2].pages  # (released)
+
+
+# ==================================================================================================== the LUT latent kernel
+def test_fp8_lut15_is_rel7_conversion_on_all_patterns():
+    """row_scatter_lut.cpp's e4m3(b) = lut[b & 0x7FFF] | ((b >> 8) & 0x80) equals rel7's conversion (zc_emit's copy of
+    row_scatter.cpp's bf16_to_e4m3) on every one of the 65,536 bf16 patterns"""
+    import numpy as np
+
+    from models.demos.blackhole.deepseek_v41_flash.tt.p_store import fp8_lut15
+    from pf_two_node.zc_emit import bf16_to_e4m3_np
+
+    lut = fp8_lut15().numpy().astype(np.uint32)
+    b = np.arange(65536, dtype=np.uint32)
+    got = (lut[b & 0x7FFF] | ((b >> 8) & 0x80)).astype(np.uint8)
+    assert lut.shape == (32768,) and np.array_equal(got, bf16_to_e4m3_np(b))
+
+
+def test_lut_kernel_word_packing_matches_rel7_bytes():
+    """row_to_fp8_lut's word loop (in place: word i <- 4 values from words 2i, 2i + 1) emulated on rows of random bf16 patterns
+    gives zc_emit.bf16_to_fp8_bytes of the row (the pool bytes rel7's converting scatter writes)"""
+    import numpy as np
+
+    from models.demos.blackhole.deepseek_v41_flash.tt.p_store import fp8_lut15
+    from pf_two_node.zc_emit import bf16_to_fp8_bytes
+
+    lut = fp8_lut15().numpy().astype(np.uint32)
+    rng = np.random.default_rng(5)
+    rows = rng.integers(0, 65536, size=(64, 512), dtype=np.uint32).astype(np.uint16)
+    for row in rows:
+        w = row.view(np.uint32).copy()  # 256 words, little endian (bf16 j in the low half of word j // 2 when j even)
+        e = lambda h: int(lut[h & 0x7FFF]) | ((int(h) >> 8) & 0x80)  # noqa: E731
+        for i in range(128):
+            a, bb = int(w[2 * i]), int(w[2 * i + 1])
+            w[i] = e(a & 0xFFFF) | (e(a >> 16) << 8) | (e(bb & 0xFFFF) << 16) | (e(bb >> 16) << 24)
+        got = w[:128].view(np.uint8)
+        assert np.array_equal(got, bf16_to_fp8_bytes(row)), "packing differs"

@@ -167,6 +167,59 @@ def key_plan(ix, u: int, e0: int, n_rows: int, n_valid: int, cols: int, static: 
     return plan
 
 
+# ---- the LUT latent scatter (PONE_STORE_LAT_KERNEL=lut) -------------------------------------------------------------------
+def fp8_lut15() -> torch.Tensor:
+    """uint8 [32768]: rel7's bf16 -> fp8 e4m3 conversion of every bf16 MAGNITUDE pattern (sign 0), from pf_two_node/zc_emit's
+    copy of row_scatter.cpp's bf16_to_e4m3 (equal on all 65,536 patterns [M pfdec]). The conversion is sign | f(magnitude)
+    for every pattern, so e4m3(b) = lut[b & 0x7FFF] | ((b >> 8) & 0x80) (G0: all patterns)."""
+    import numpy as np
+
+    from pf_two_node.zc_emit import bf16_to_e4m3_np
+
+    return torch.from_numpy(bf16_to_e4m3_np(np.arange(32768, dtype=np.uint32)).astype(np.uint8))
+
+
+def scatter_lut(pool, src, row_ids, lut, n_cores=64, base_offset=0):
+    """In place: pool[row_ids[i] + base_offset] = e4m3(src[i]) through the 32 KiB table ``lut`` (paged_kernels/row_scatter_lut.cpp):
+    rel7's paged_scatter_rows into an fp8 pool with the conversion as table lookups instead of row_scatter.cpp's branchy
+    bf16_to_e4m3 (fp8_micro [M .32]: that conversion is ~0.25 us a row on 64 cores, the store's whole per-chunk overhead).
+    Same bytes by construction. src: bf16 ROW_MAJOR [.., N, 512]; row_ids: uint32 [1, N] (0xFFFFFFFF = skip); lut: uint8 [1, 32768]."""
+    import ttnn
+
+    from models.demos.blackhole.deepseek_v41_flash.tt.paged_ops import KDIR, _acc
+
+    md = pool.device()
+    N = int(src.shape[-2])
+    assert src.dtype == ttnn.bfloat16 and src.layout == ttnn.ROW_MAJOR_LAYOUT and row_ids.dtype == ttnn.uint32
+    assert pool.dtype == ttnn.fp8_e4m3 and lut.dtype == ttnn.uint8 and int(lut.shape[-1]) == 32768
+    n_cores = max(1, min(int(n_cores), N))
+    gx = 8 if n_cores <= 64 else int(md.compute_with_storage_grid_size().x)
+    cores = [ttnn.CoreCoord(i % gx, i // gx) for i in range(n_cores)]
+    core_set = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
+    total = ((N * 4 + 63) // 64) * 64 + 8 * 1024 + 32768  # ids + 8 rows in flight + the table
+    cb = ttnn.CBDescriptor(
+        total_size=total,
+        core_ranges=core_set,
+        format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.int32, page_size=total)],
+    )
+    ct = [N, n_cores, 0] + _acc(src) + _acc(row_ids) + _acc(lut) + _acc(pool)
+    rt = ttnn.RuntimeArgs()
+    for i, c in enumerate(cores):
+        rt[c.x][c.y] = [i]
+    k = ttnn.KernelDescriptor(
+        kernel_source=f"{KDIR}/row_scatter_lut.cpp",
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=core_set,
+        compile_time_args=ct,
+        runtime_args=rt,
+        common_runtime_args=[src.buffer_address(), row_ids.buffer_address(), lut.buffer_address(), pool.buffer_address(), int(base_offset)],
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    prog = ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[cb])
+    prog.custom_program_hash = (0x9B1 << 40) | (hash(tuple(ct)) & ((1 << 40) - 1))
+    return ttnn.generic_op([src, row_ids, lut, pool], prog)
+
+
 # ---- pone D7: the per-chunk trace guard ------------------------------------------------------------------------------------
 class TraceGuard:
     """pone D7 (DS41_P_TRACE_GUARD=1, tests / gates): around each P chunk, the buffers the allocation tracker
@@ -272,6 +325,16 @@ class PagedPStore(Store):
             device=self.md,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
+        self._lut = None  # (PONE_STORE_LAT_KERNEL=lut: the 32 KiB conversion table, persistent, made before any capture)
+        if self.pool.pool.dtype == ttnn.fp8_e4m3:
+            self._lut = ttnn.from_torch(
+                fp8_lut15().reshape(1, -1),
+                device=self.md,
+                dtype=ttnn.uint8,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.md),
+            )
         self.stats.update(h2d=0, key_skipped=0, host_ms_chunk=0.0, host_ms_latents=0.0, host_ms_keys=0.0, host_ms_carry=0.0)
 
     # ---- device helpers
@@ -445,6 +508,8 @@ class PagedPStore(Store):
             tmp.append(y)
             row_copy_raw(self.pool.pool, y, ids, n, base_offset=SRC_OFF[int(layer)])
             self._free(tmp, keep=(rows_dev,))
+        elif self._lut is not None and os.environ.get("PONE_STORE_LAT_KERNEL", "stock") == "lut":
+            scatter_lut(self.pool.pool, rows_dev, ids, self._lut, n_cores=self._scatter_cores(), base_offset=SRC_OFF[int(layer)])
         else:
             # (the fp8 conversion runs on scalar RISC code, ~6 us a row a core (paged_ops): PONE_STORE_SCATTER_CORES, default 64,
             #  spreads a chunk's 5120 / 2560 rows; DSV41_PF_SCATTER_CORES, when set, still overrides it inside paged_scatter_rows)
@@ -508,6 +573,8 @@ class PagedPStore(Store):
                 rows = ttnn.zeros([1, 1, n, 512], dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.md)
                 tmp.append(rows)
                 paged_scatter_rows(self.pool.pool, rows, self._ids[("lat", r, S)], n_cores=self._scatter_cores(), base_offset=0)
+                if self._lut is not None:  # (both latent kernels warm: PONE_STORE_LAT_KERNEL may switch per call)
+                    scatter_lut(self.pool.pool, rows, self._ids[("lat", r, S)], self._lut, n_cores=self._scatter_cores())
                 owners = [ix for ix in self.owners.values() if int(ix.ratio) == r]
                 if owners:
                     keys = ttnn.zeros([1, 1, n, KEY_DIM], dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.md)
@@ -596,7 +663,7 @@ class PagedPStore(Store):
 
     def free(self):
         """The store's persistent tensors (process end / tests)."""
-        for t in list(self._ids.values()) + list(self._emb.values()) + [self._zeros]:
+        for t in list(self._ids.values()) + list(self._emb.values()) + [self._zeros] + ([self._lut] if self._lut is not None else []):
             if t.is_allocated():
                 self.ttnn.deallocate(t)
         self._ids, self._emb = {}, {}
