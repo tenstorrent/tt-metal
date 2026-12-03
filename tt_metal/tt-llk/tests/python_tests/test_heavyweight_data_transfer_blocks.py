@@ -613,6 +613,22 @@ def test_stochastic_rounding_warns_rather_than_pretending_to_reproduce_it():
         QUASAR.dest_to_l1(dest, DataFormat.Float16_b, DataFormat.Float16_b)
 
 
+# Exactly half an ULP of Float16_b above 1.0, so the two tie rules disagree on
+# it and nothing else in the tile does.
+BF16_TIE = 1.0 + 2**-8
+
+
+def test_a_pack_that_rounds_an_unmeasured_tie_says_so():
+    """The packer rounds to Dest precision for a caller that skipped Dest, so
+    it holds the same unknown the FPU does and has to warn on the same datum."""
+    tile = torch.full((TILE,), BF16_TIE)
+    with pytest.warns(UnmodelledHardwareWarning, match="landed exactly on a tie"):
+        WORMHOLE.dest_to_l1(tile, DataFormat.Float16_b, DataFormat.Float16_b)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        QUASAR.dest_to_l1(tile, DataFormat.Float16_b, DataFormat.Float16_b)
+
+
 # An integer Dest narrows by saturation, not by wrapping. A plain torch cast
 # gives 200 -> -56 for Int8, and a float beyond int32's range casts to an
 # undefined value; the hardware clamps instead.
@@ -653,6 +669,23 @@ def test_non_finite_into_an_integer_dest_is_not_undefined(value, expected):
     before the clamp rather than left to torch."""
     got = to_dest_storage(torch.tensor([value]), DataFormat.Int8)
     assert got.item() == expected
+
+
+# dest_acc widens an 8-bit integer input to a 32-bit Dest, so the src tensor is
+# int8 while the bounds are Int32's. clamp applies them in the tensor's own
+# dtype and raises on one it cannot name, so the widening has to come first.
+@pytest.mark.parametrize(
+    "blocks", [QUASAR, BLACKHOLE, WORMHOLE], ids=["Quasar", "Blackhole", "Wormhole"]
+)
+@pytest.mark.parametrize(
+    "l1_format", [DataFormat.Int8, DataFormat.UInt8], ids=["Int8", "UInt8"]
+)
+def test_a_narrow_integer_src_reaches_a_wide_dest(blocks, l1_format):
+    l1 = blocks.pack_to_l1(_tile_of(100.0), l1_format)
+    src = blocks.l1_to_srcA(l1, l1_format)
+    dest_format = blocks.dest_format_for(l1_format, DestAccumulation.Yes)
+    assert dest_format is DataFormat.Int32
+    assert blocks.src_to_dest(src, dest_format)[0].item() == 100
 
 
 # An integer Dest accumulates exactly on the device. float32 holds integers
