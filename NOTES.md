@@ -111,3 +111,26 @@ Next steps on the wake (`ttp detach --check .../state/runs/4453/chainr.rc` passe
 4. Final table to the chat (result.json `message`, one `ttp notify`) and to sulphur (`ttp note --reply fd77ed7fa3f37dac`,
    under 4,000 characters, `[Authored by AI]`), then `touch /home/smarton/fasth3/private/urgent-2698-answered`, then
    `ttp obligation receipt` for o463, o465, o469, o471. result.json `done` with `no_push`.
+
+## State 04:19 PST 12-03 (run 4469, woken by the spec's update "two findings from task 1216"; job 411 still queued)
+
+Done in this run (no device job; counts unchanged: 5 of 18 jobs, 27.4 box-minutes before 411):
+- The grab: checked task #1216's finding on my own chain clips. `repro/meas/chain-grab.txt` (default grab against
+  `-vf scale=flags=accurate_rnd+full_chroma_int`, frame 242 of each kept client.mp4: 1.23-1.33 grey levels of mean luma
+  lower each hop) and `repro/meas/chain-grab-cols.txt` (D and spread unmoved, saturation +1.0-1.5, under-24 share
+  +0.2-0.6 points). Scratch scripts: `/home/smarton/fasth3/data/t1205/tmp/{grabcheck,grabd}.py`. The driver's grab is
+  NOT changed (same conversion in every arm, as ordered).
+- `repro/chaininterim.py` has a GRAB block, arm d labelled "8 forwards, LightX2V adapter (served 4); not HyperFlow",
+  and the HyperFlow line says serving's 8 forwards is HyperFlow (task #1215's read) = task #1216's row.
+  `repro/PROPOSAL.txt` has a THE GRAB section and the same 8-forwards lines. No verdict rests on luma mean.
+- Sulphur: note 29ab018b3ad9cb9d (reply to fd77ed7fa3f37dac) with the flags line; text
+  `/home/smarton/fasth3/data/t1205/tmp/msg/sulphur2.txt`. `ttp note --reply` refuses a second reply whose body names
+  only fd77ed7fa3f37dac within 24 h (upstream._repeat): the final note must name my earlier notes
+  (7c498bc9d5ab3198, 29ab018b3ad9cb9d) in its body, or no note id, and not fd77ed7fa3f37dac.
+- Obligation progress posted 04:17 PST for o463, o465, o469, o471 (its text says 04:25 PST: my slip, the
+  clock read 04:17).
+- Run 4453's stamps above (04:18, 04:19 PST) were also ahead of the clock: job 411 went in at 04:06:07 PST and this
+  run was already at work by 04:15 PST.
+
+Next steps: unchanged, steps 1-4 of the section above, once chainr.rc exists. In the final table to the chat and to
+sulphur keep the grab line (which conversion, net of 1.3 a hop) and the arm d / HyperFlow wording.
