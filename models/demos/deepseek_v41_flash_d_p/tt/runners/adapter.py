@@ -284,8 +284,10 @@ class DS41PrefillRuntime:
         if run_end <= start:  # nothing below cap in this chunk: only every layer's snapshot at cap, then the acks
             self._acks_only(st, slot, start, end, run_end, sink, d2h, metadata_msg)
             return
-        if model.skip_mode == "decode":  # P.51: the decoder never runs in prefill (decode runs [P, N) itself)
-            last = False
+        if model.skip_mode == "decode" and not getattr(
+            self, "t1_last", False
+        ):  # P.51: the decoder never runs in prefill (decode runs [P, N) itself)
+            last = False  # (P1D T1, P_ONLY_PREFILL.md: t1_last=True lets the caller run layer 20 in full on the replay-zone chunks)
         if model.engram_on():  # P.87 (ENGRAM_DEVICE=on): the lookup and the embedding read the device ids: no readback
             ids = None
             model.begin_chunk(None, start, last=last, write_start=write_start, device_ids=inp, valid=run_end - start)
@@ -320,7 +322,12 @@ class DS41PrefillRuntime:
                 ttnn.synchronize_device(self.mesh_device)
                 g = self.config.first_layer_idx + k
                 sink.layers_completed(g, g + 1, slot, start, end)
-        model.free(h)
+        if getattr(
+            self, "keep_last_out", False
+        ):  # (P1D T1: the caller takes the last layer's output, DevH, and frees it)
+            self.last_out = h
+        else:
+            model.free(h)
 
     def _acks_only(self, st, slot, start, end, cap, sink, d2h, metadata_msg) -> None:
         """PREFILL_END=cap (P.49), a chunk with no position below cap (the request's last chunk, its whole range in

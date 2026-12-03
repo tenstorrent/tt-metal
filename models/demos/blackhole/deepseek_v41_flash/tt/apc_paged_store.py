@@ -273,6 +273,29 @@ def key_load(store, ltab, slab, users, nrb):
     )
 
 
+def key_save_hist(slab, ltab, store, users, nrb):
+    """store[ltab[u][i]] = slab history chunk block i of user u up to the first SKIP (IN PLACE; the inverse of ``key_load``, same table layout). For the
+    import of a prefix restored from a P node (two-node / P-in-rel7: PagedApc.import_prefix). Ported from pf2x/next-boot (kernel paged_kernels/key_save_hist.cpp).
+    """
+    NP = nrb * 4
+    DP = (int(slab.shape[2]) // 32) * 4
+    K = int(store.shape[0])
+    NBMAX = int(ltab.shape[-1])
+    MAXI = (DP - NP) // NP
+    ct = [NP, DP, TILE_BYTES, 0, K, NBMAX, MAXI] + _acc(slab) + _acc(ltab) + _acc(store)
+    cores = [ttnn.CoreCoord(u, 0) for u in range(users)]
+    _one(
+        cores,
+        NBMAX * 4 + NP * TILE_BYTES,
+        ct,
+        [[u] for u in range(users)],
+        "key_save_hist.cpp",
+        [slab.buffer_address(), ltab.buffer_address(), store.buffer_address()],
+        [slab, ltab, store],
+        0x9C4,
+    )
+
+
 def halo_copy(tab, store, halos, users, direction, ncores=8):
     """direction 'save': store[slot tab[u], layer l] = halos[l][u]; 'restore': halos[l][u] = store[slot tab[u], layer l]; users with tab[u] == SKIP are untouched (IN PLACE).
     halos: list of NL tensors [U,1,128,512] bf16 tile, store [K * NL, 1, 128, 512] bf16 tile, tab [rows*U, 32] uint32 RM.
@@ -327,6 +350,11 @@ class KeyStore:
     def load(self, slabs):
         for n, g in self.geom.items():
             key_load(self.store[n], self.ltab, slabs[n], self.U, g.nrb)
+
+    def save_hist(self, slabs):
+        """slabs: {owner: key slab tensor}; the table is ``ltab`` (``set_load``): store slots of the history chunk blocks 0, 1, ... of every user (P-state import)"""
+        for n, g in self.geom.items():
+            key_save_hist(slabs[n], self.ltab, self.store[n], self.U, g.nrb)
 
     def warm(self, slabs):
         """compile both programs with all-SKIP tables (before the first trace capture); touches no data"""

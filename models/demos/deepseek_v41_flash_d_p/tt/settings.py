@@ -82,7 +82,7 @@ TABLE = {
     ),
     "DENSE_WEIGHTS": Setting(
         "bfp8",
-        ("bf16", "bfp8"),
+        ("bf16", "bfp8", "bfp4"),  # (p7demo: bfp4 = bfloat4_b for P-in-rel7's DRAM headroom; owner decision pending, PCC / evals measured by p7demo)
         "the device format of every dense weight the checkpoint stores in fp8 (e4m3 x ue8m0 per 32 x 32; tt/common.py:"
         "dense_dtype): attention wq_a | wkv (tt/q_a.py), wq_b / wo_a / wo_b (tt/attention.py), the indexer's wq_b "
         "(tt/indexer.py), the engram wkv (tt/engram_kv.py); the shared expert (tt/shared_expert.py) is bfp8 in the flat "

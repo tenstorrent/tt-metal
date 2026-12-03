@@ -59,7 +59,9 @@ def page_blocks(lat, n_tokens, first_token=0, page_tokens=PAGE_TOKENS, sources=S
         a = np.asarray(lat[src], dtype=np.uint8).reshape(-1, row_bytes)
         per = page_tokens // r
         e0 = first_token // r
-        n_ent = min(n_tokens // r - e0, a.shape[0])  # complete groups only (the partial group is D's lat_buf, shipped separately)
+        n_ent = min(
+            n_tokens // r - e0, a.shape[0]
+        )  # complete groups only (the partial group is D's lat_buf, shipped separately)
         off = row_offset(s_pos, page_tokens, ratios)
         for k in range(k1 - k0):
             lo, hi = k * per, min((k + 1) * per, n_ent)
@@ -77,7 +79,9 @@ def write_blocks(pool, page_table_row, k0, blocks, page_tokens=PAGE_TOKENS, rati
     return pool
 
 
-def scatter_reference(pool, page_table_row, lat, n_tokens, first_token=0, page_tokens=PAGE_TOKENS, ratios=RATIOS, sources=SOURCES):
+def scatter_reference(
+    pool, page_table_row, lat, n_tokens, first_token=0, page_tokens=PAGE_TOKENS, ratios=RATIOS, sources=SOURCES
+):
     """REFERENCE of D's addressing (kv_paged.PageLayout.phys_rows): every real entry row written at its physical row."""
     rpp = rows_per_page(page_tokens, ratios)
     pt = np.asarray(page_table_row, dtype=np.int64)
@@ -117,7 +121,9 @@ def _e4m3_to_f32_formula(u8):
     s = np.where(u & 0x80, -1.0, 1.0).astype(np.float32)
     e = (u >> 3) & 0xF
     m = (u & 0x7).astype(np.float32)
-    val = np.where(e == 0, m / 8.0 * 2.0**-6, (1.0 + m / 8.0) * np.exp2(e.astype(np.float32) - 7.0)).astype(np.float32)
+    val = np.where(e == 0, m / 8.0 * 2.0**-6, (1.0 + m / 8.0) * np.exp2(e.astype(np.float32) - 7.0)).astype(
+        np.float32
+    )
     val = np.where((e == 0xF) & ((u & 0x7) == 0x7), np.nan, val)
     return s * val
 
@@ -204,7 +210,9 @@ class PageAssembler:
     def feed(self, src, entry0, rows):
         rows = np.asarray(rows, dtype=np.uint8).reshape(-1, self.rb)
         if entry0 != self.e_next[src]:
-            raise ValueError(f"source {src}: rows start at entry {entry0}, expected {self.e_next[src]} (rows must arrive in order, without gaps)")
+            raise ValueError(
+                f"source {src}: rows start at entry {entry0}, expected {self.e_next[src]} (rows must arrive in order, without gaps)"
+            )
         if rows.shape[0]:
             self.buf[src].append(rows)
             self.e_next[src] += rows.shape[0]
@@ -243,7 +251,8 @@ class PageAssembler:
 def bf16_to_e4m3_np(bits):
     """COPY of D's own conversion (pfdec, branch ssinghal/dsv4p1-zc-writer tt/two_node_zc_writer.py:bf16_to_e4m3_np = paged_kernels/row_scatter.cpp bf16_to_e4m3; matches D's
     device kernel on all 65,536 bf16 patterns [M pfdec .46]): uint16 bf16 bit patterns (any shape) -> uint8 e4m3fn bytes: RNE, saturating at 448 (0x7E), inf -> +-0x7E,
-    NaN -> +-0x7F, bf16 subnormals (exponent 0) -> +-0, e4m3 subnormals by shift with RNE. (torch's float8_e4m3fn cast differs: out-of-range -> NaN, not saturation.)"""
+    NaN -> +-0x7F, bf16 subnormals (exponent 0) -> +-0, e4m3 subnormals by shift with RNE. (torch's float8_e4m3fn cast differs: out-of-range -> NaN, not saturation.)
+    """
     b = np.asarray(bits, dtype=np.uint32)
     sign = (b >> 8) & 0x80
     e = (b >> 7) & 0xFF
@@ -288,13 +297,28 @@ def bf16_to_fp8_bytes(bf16_u8):
 class ZcExporter:
     """P_ZC exporter (same call interface as export.Exporter for the worker thread): ``on_layer_ack(layer, cs, ce, pre)`` with ``pre`` = {cfg: bytes} from TtnnReader.finalize
     (cfg 1/3 bf16 latents of layers 2/8/14 and 20, cfg 2/4 row192 keys), the read ranges cut at ceil32(n); entries are kept up to the complete groups of n.
-    Emits v2 records: PAGE (fp8 page blocks, streamed), KEYCOL (bf16 slab columns), and at ``window(rings)``: HALO + RING of every layer at n. ``send(frame)`` as Exporter."""
+    Emits v2 records: PAGE (fp8 page blocks, streamed), KEYCOL (bf16 slab columns), and at ``window(rings)``: HALO + RING of every layer at n. ``send(frame)`` as Exporter.
+    """
 
     LAT_CFG = {2: 1, 8: 1, 14: 1, 20: 3}
     KEY_CFG = {2: 2, 8: 2, 14: 2, 20: 4}
     RATIO = {2: 2, 8: 2, 14: 2, 20: 1}
 
-    def __init__(self, rid, n, ship_from, send, cols=8, ring_rows=128, pack_rec=None, pack_json=None, crc=True, geom=None):
+    def __init__(
+        self,
+        rid,
+        n,
+        ship_from,
+        send,
+        cols=8,
+        ring_rows=128,
+        pack_rec=None,
+        pack_json=None,
+        crc=True,
+        geom=None,
+        dev_pages=False,
+        dev_windows=False,
+    ):
         """geom: D's HELLO_ACK "zc" dict (key_cols, ring_rows, page_tokens, sources, ratios, tap_rows, taps, ...): every layout parameter comes from D (B=16 and B=32 entries
         differ); the explicit cols / ring_rows arguments are the fallback when geom lacks them."""
         from . import frames as Fr
@@ -306,7 +330,15 @@ class ZcExporter:
         self.ratios = tuple(g.get("ratios", RATIOS))
         cols, ring_rows = int(g.get("key_cols", cols)), int(g.get("ring_rows", ring_rows))
         assert ship_from % self.P == 0, f"ship_from {ship_from} must be page aligned ({self.P})"
-        self.rid, self.n, self.sf, self.send, self.cols, self.ring_rows, self.crc = rid, int(n), int(ship_from), send, int(cols), int(ring_rows), crc
+        self.rid, self.n, self.sf, self.send, self.cols, self.ring_rows, self.crc = (
+            rid,
+            int(n),
+            int(ship_from),
+            send,
+            int(cols),
+            int(ring_rows),
+            crc,
+        )
         self.F = Fr
         self.pages = PageAssembler(self.sf, page_tokens=self.P, sources=self.sources, ratios=self.ratios)
         self.seq = 0
@@ -316,6 +348,10 @@ class ZcExporter:
         self.cap = self.n  # (the worker / tests read it)
         self.send_s = 0.0
         self.t_first = None
+        self.dev_pages = bool(
+            dev_pages
+        )  # (P1D S1: the pages went to D's pool on the device: no PAGE records, latents ignored)
+        self.dev_windows = bool(dev_windows)  # (P1D S1c: halos + rings go to D on the device: no HALO / RING records)
 
     def _frame(self, body):
         # REQ_END digest per "cfg:layer:rsv" = crc32 of the record bodies in POSITION order (D's ZcAssembler.digest); P emits pages and each key column's rows ascending
@@ -350,7 +386,7 @@ class ZcExporter:
         r = self.RATIO[layer]
         e0 = cs // r
         e_end = self.n // r  # complete groups only
-        lat = pre.get(self.LAT_CFG[layer])
+        lat = None if self.dev_pages else pre.get(self.LAT_CFG[layer])
         if lat:
             rows = np.frombuffer(bytes(lat), dtype=np.uint8).reshape(-1, 2 * HEAD)  # bf16 rows of 512
             keep = max(0, min(rows.shape[0], e_end - e0))
@@ -362,11 +398,15 @@ class ZcExporter:
         if keys:
             kr = np.frombuffer(bytes(keys), dtype=np.uint8).reshape(-1, 192)
             keep = max(0, min(kr.shape[0], e_end - e0))
-            per = max(1, (MAX_KEYCOL_BYTES) // (2 * KEY_DIM))  # (pf2X 11-30: a column of a long state in ONE record exceeded frames.MAX_PAYLOAD (8 MiB) -> split by rows)
+            per = max(
+                1, (MAX_KEYCOL_BYTES) // (2 * KEY_DIM)
+            )  # (pf2X 11-30: a column of a long state in ONE record exceeded frames.MAX_PAYLOAD (8 MiB) -> split by rows)
             for c, (row0, arr) in enumerate(key_columns(kr[:keep], self.cols, e0)):
                 for a in range(0, arr.shape[0], per):
                     part = arr[a : a + per]
-                    self._frame(rec(CFG_KEYCOL, layer, row0 + a, part.shape[0], 2 * KEY_DIM, self.seq, part.tobytes(), rsv=c))
+                    self._frame(
+                        rec(CFG_KEYCOL, layer, row0 + a, part.shape[0], 2 * KEY_DIM, self.seq, part.tobytes(), rsv=c)
+                    )
                     self.counts["keyrows"] += part.shape[0]
 
     def _dump(self, layer, bf16_rows, fp8_rows):
@@ -391,9 +431,18 @@ class ZcExporter:
     def window(self, rings):
         """rings: {layer: [128, 512] bf16 tensor/array (ring_host(n) layout, slot p % 128)} of every window layer: HALO (bf16, position order) + RING (fp8, slot order) at n;
         then the last partial page."""
-        self._emit_pages(self.pages.flush(self.n))
+        if not self.dev_pages:
+            self._emit_pages(self.pages.flush(self.n))
+        if self.dev_windows:
+            return
         for L, ring in sorted(rings.items()):
-            bits = np.asarray(ring.contiguous().view(__import__("torch").int16).numpy() if hasattr(ring, "contiguous") else ring).reshape(WIN, HEAD).astype(np.int16)
+            bits = (
+                np.asarray(
+                    ring.contiguous().view(__import__("torch").int16).numpy() if hasattr(ring, "contiguous") else ring
+                )
+                .reshape(WIN, HEAD)
+                .astype(np.int16)
+            )
             h = halo_at(bits, self.n)
             self._frame(rec(CFG_HALO, L, self.n, WIN, 2 * HEAD, self.seq, h.tobytes()))
             slots = ring_slots(bits, self.n, self.ring_rows)
@@ -407,10 +456,20 @@ class ZcExporter:
 
         if not res:
             return
-        tap_layers = tuple(self.geom.get("tap_layers", self.geom.get("taps", S.TAP_LAYERS)))  # (D's HELLO_ACK: tap_layers, tap_rows_per_pos = 10 rows of 512 per position; the window is 128 positions)
-        taps = S.taps_slots(res["taps"], self.n, tap_layers=tap_layers, tap_rows=S.TAP_ROWS) if len(res.get("taps", {})) == len(tap_layers) else None
+        tap_layers = tuple(
+            self.geom.get("tap_layers", self.geom.get("taps", S.TAP_LAYERS))
+        )  # (D's HELLO_ACK: tap_layers, tap_rows_per_pos = 10 rows of 512 per position; the window is 128 positions)
+        taps = (
+            S.taps_slots(res["taps"], self.n, tap_layers=tap_layers, tap_rows=S.TAP_ROWS)
+            if len(res.get("taps", {})) == len(tap_layers)
+            else None
+        )
         hb = S.headin_bytes(*res["headin"]) if "headin" in res else None
-        recs = S.s3_records(self.n, taps, hb, res.get("prevcs", {}), self.seq, tap_layers=tap_layers) if taps is not None else []
+        recs = (
+            S.s3_records(self.n, taps, hb, res.get("prevcs", {}), self.seq, tap_layers=tap_layers)
+            if taps is not None
+            else []
+        )
         for r in recs:
             self._frame(r)
         self.counts["s3"] = len(recs)
@@ -418,13 +477,30 @@ class ZcExporter:
     def halo_m(self, rings, m):
         """no-tail + P_ZC_HALO_M: {layer: ring_host(m)} of every window layer -> HALOM records (halo at m, bf16, position order) for D's import of [0, m)"""
         for L, ring in sorted(rings.items()):
-            bits = np.asarray(ring.contiguous().view(__import__("torch").int16).numpy() if hasattr(ring, "contiguous") else ring).reshape(WIN, HEAD).astype(np.int16)
+            bits = (
+                np.asarray(
+                    ring.contiguous().view(__import__("torch").int16).numpy() if hasattr(ring, "contiguous") else ring
+                )
+                .reshape(WIN, HEAD)
+                .astype(np.int16)
+            )
             self._frame(rec(CFG_HALOM, L, int(m), WIN, 2 * HEAD, self.seq, halo_at(bits, int(m)).tobytes()))
             self.counts["halo_m"] = self.counts.get("halo_m", 0) + 1
         self.m = int(m)
 
     def end_payload(self, timing=None):
-        return {"request_id": self.rid, "cap": self.n, **({"halo_m": self.m} if getattr(self, "m", None) else {}), "ship_from": self.sf, "zc": 1, "digest": {k: f"{v & 0xFFFFFFFF:08x}" for k, v in sorted(self.digests.items())}, "zc_counts": dict(self.counts), "total_frames": self.total_frames, "total_bytes": self.total_bytes, "timing": timing or {}}
+        return {
+            "request_id": self.rid,
+            "cap": self.n,
+            **({"halo_m": self.m} if getattr(self, "m", None) else {}),
+            "ship_from": self.sf,
+            "zc": 1,
+            "digest": {k: f"{v & 0xFFFFFFFF:08x}" for k, v in sorted(self.digests.items())},
+            "zc_counts": dict(self.counts),
+            "total_frames": self.total_frames,
+            "total_bytes": self.total_bytes,
+            "timing": timing or {},
+        }
 
 
 class ZcCheck:
@@ -438,7 +514,13 @@ class ZcCheck:
         cols, ring_rows = int(g.get("key_cols", cols)), int(g.get("ring_rows", ring_rows))
         self.P = int(g.get("page_tokens", PAGE_TOKENS))
         self.OWNERS = {s: r for s, r in zip(g.get("sources", SOURCES), g.get("ratios", RATIOS))}
-        self.n, self.sf, self.cols, self.rr, self.layers = int(n), int(ship_from), int(cols), int(ring_rows), tuple(layers)
+        self.n, self.sf, self.cols, self.rr, self.layers = (
+            int(n),
+            int(ship_from),
+            int(cols),
+            int(ring_rows),
+            tuple(layers),
+        )
         self.k0, self.k1 = self.sf // self.P, -(-self.n // self.P)
         self.pages, self.keys, self.halo, self.ring = set(), {}, set(), set()
         self.bytes = 0

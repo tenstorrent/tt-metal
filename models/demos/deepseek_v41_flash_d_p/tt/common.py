@@ -149,8 +149,17 @@ def dense_dtype(w: torch.Tensor, label: str):
     so a value more than 3 binades under its group's largest loses bits. ``w`` is the tensor as it will be uploaded
     (its last dim is the one bfp8 groups); with bfp8 the per-matrix change is logged (values changed, ||dW|| / ||W||)
     and kept in BFP8_STATS."""
-    if settings.get("DENSE_WEIGHTS") != "bfp8":
+    mode = settings.get("DENSE_WEIGHTS")
+    if mode not in ("bfp8", "bfp4"):
         return ttnn.bfloat16
+    if mode == "bfp4":  # (p7demo: 3 magnitude bits under one exponent per 16 values; the per-matrix change is not logged here)
+        return ttnn.bfloat4_b
+    import os as _os
+
+    sel = {x.strip() for x in _os.environ.get("P7_DENSE_BFP4", "").split(",") if x.strip()}
+    if label in sel:  # (p7demo: bfloat4_b only for the listed matrices, e.g. attn.wo_b; the others stay bfp8)
+        logger.info(f"DENSE_BFP4 (P7_DENSE_BFP4) {label}")
+        return ttnn.bfloat4_b
     wf = w.float()
     d = bfp8_roundtrip(wf).reshape(wf.shape).sub_(wf)
     layer = _LOADING["layer"]
