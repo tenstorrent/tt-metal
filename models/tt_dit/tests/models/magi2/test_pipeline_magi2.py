@@ -488,6 +488,8 @@ def test_preview_pass_time(mesh_device):
 
         switches["a42"] = (lambda on: (_a36(list(a36_mod.A42_SET), on), rk42.SFPI.update(gres=on)),
                            lambda: (a36_state(), rk42.SFPI["gres"]))  # fmt: skip
+        # "a42x": a42's bit-identical candidates that are each below the 1 % bar, together (on top of the defaults)
+        switches["a42x"] = (lambda on: _a36(["postrot", "skmx", "pfuse", "qkrm"], on), a36_state)
         # "a36new": the three of a36's second round together (nrs, hsk, skq)
         switches["a36new"] = (lambda on: _a36(list(a36_mod.NEW_SET), on), a36_state)
         # "a36all": every a36 kernel to turn on (ALL_SET + NEW_SET) vs none
