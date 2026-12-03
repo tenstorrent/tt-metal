@@ -121,11 +121,15 @@ static inline uint32_t dram_feistel_permute(uint32_t x, uint32_t half_width_bits
 
     // 4 rounds. More rounds mix the bits more.
     for (uint32_t round = 0u; round < 4u; ++round) {
-        // Mix the right half with the key and a different value for each round.
-        // 0x9E3779B9 comes from the golden ratio. It spreads bits well.
+        // Use the golden-ratio constant to distinguish rounds, then a nonlinear
+        // MurmurHash3 finalizer so key bits do not collapse through a linear xorshift.
         uint32_t mix = r ^ key ^ (round * 0x9E3779B9u);
-        // Round function F: one xorshift step scrambles the bits.
-        const uint32_t f = dram_xorshift32_step(mix);
+        mix ^= mix >> 16u;
+        mix *= 0x85EBCA6Bu;
+        mix ^= mix >> 13u;
+        mix *= 0xC2B2AE35u;
+        mix ^= mix >> 16u;
+        const uint32_t f = mix;
         // Feistel round: the old right half becomes the new left half.
         // The new right half is the old left half XOR F, cut to half_width_bits bits.
         // A round can be undone (r = new_l, l = new_r ^ F(new_l)), so no two inputs give the same output.
