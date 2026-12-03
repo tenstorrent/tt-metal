@@ -40,9 +40,9 @@ constexpr uint32_t kClusterAxis = 1;
 constexpr uint32_t kCalls = 4;
 constexpr uint32_t kTile = tt::constants::TILE_HEIGHT;
 
-class MinimalMatmulReduceScatterAsyncTest : public ttml::test_utils::MeshFixture {
+class MinimalMatmulRowReduceScatterAsyncTest : public ttml::test_utils::MeshFixture {
 protected:
-    MinimalMatmulReduceScatterAsyncTest() : MeshFixture(tt::tt_metal::distributed::MeshShape(1, 4)) {
+    MinimalMatmulRowReduceScatterAsyncTest() : MeshFixture(tt::tt_metal::distributed::MeshShape(1, 4)) {
     }
 
     void SetUp() override {
@@ -116,14 +116,14 @@ struct Problem {
 };
 
 std::vector<std::array<uint32_t, 2>> spot_tiles(const Shape& s, uint32_t ring_size) {
-    const uint32_t slice_tiles = s.M / kTile / ring_size;
+    const uint32_t stripe_tiles = s.M / kTile / ring_size;
     const uint32_t n_tiles = s.N / kTile;
     const uint32_t columns = std::min<uint32_t>(n_tiles, 8);
     std::vector<std::array<uint32_t, 2>> tiles;
-    for (uint32_t slice = 0; slice < ring_size; ++slice) {
-        for (const uint32_t r : {0U, slice_tiles / 2, slice_tiles - 1}) {
+    for (uint32_t stripe = 0; stripe < ring_size; ++stripe) {
+        for (const uint32_t r : {0U, stripe_tiles / 2, stripe_tiles - 1}) {
             for (uint32_t j = 0; j < columns; ++j) {
-                tiles.push_back({(slice * slice_tiles) + r, ((2 * j) + 1) * n_tiles / (2 * columns)});
+                tiles.push_back({(stripe * stripe_tiles) + r, ((2 * j) + 1) * n_tiles / (2 * columns)});
             }
         }
     }
@@ -193,23 +193,23 @@ double pcc(const xt::xarray<float>& a, const xt::xarray<float>& b) {
     return xt::sum(da * db)() / std::sqrt(xt::sum(da * da)() * xt::sum(db * db)());
 }
 
-xt::xarray<float> gather_slices(const Problem& p, const ttnn::Tensor& out) {
+xt::xarray<float> gather_stripes(const Problem& p, const ttnn::Tensor& out) {
     const auto& s = p.shape;
     const uint32_t rows = s.M / p.ring_size;
     xt::xarray<float> y = xt::zeros<float>({s.M, s.N});
     const auto device_tensors = ttnn::distributed::get_device_tensors(out);
     EXPECT_EQ(device_tensors.size(), p.ring_size);
     for (uint32_t d = 0; d < device_tensors.size(); ++d) {
-        xt::xarray<float> slice = ttml::core::to_xtensor(device_tensors[d]);
-        EXPECT_EQ(slice.size(), static_cast<size_t>(rows) * s.N);
-        slice.reshape({rows, s.N});
-        xt::view(y, xt::range(d * rows, (d + 1) * rows), xt::all()) = slice;
+        xt::xarray<float> stripe = ttml::core::to_xtensor(device_tensors[d]);
+        EXPECT_EQ(stripe.size(), static_cast<size_t>(rows) * s.N);
+        stripe.reshape({rows, s.N});
+        xt::view(y, xt::range(d * rows, (d + 1) * rows), xt::all()) = stripe;
     }
     return y;
 }
 
 void expect_close(const Problem& p, const ttnn::Tensor& out) {
-    const xt::xarray<float> got = checked_part(p, gather_slices(p, out));
+    const xt::xarray<float> got = checked_part(p, gather_stripes(p, out));
     ASSERT_EQ(p.y.shape(), got.shape());
     const double corr = pcc(p.y, got);
     const double rel = ttml::test_utils::relative_l2(got, p.y);
@@ -269,7 +269,7 @@ ttnn::Tensor call_op(
     const ttnn::Tensor& buffer,
     const std::vector<tt::tt_metal::GlobalSemaphore>& semaphores,
     const RunOptions& opt) {
-    return ttml::metal::minimal_matmul_reduce_scatter_async(
+    return ttml::metal::minimal_matmul_row_reduce_scatter_async(
         in.x,
         in.w,
         buffer,
@@ -315,13 +315,13 @@ uint32_t ring_size() {
 }
 }  // namespace
 
-TEST_F(MinimalMatmulReduceScatterAsyncTest, Smoke) {
+TEST_F(MinimalMatmulRowReduceScatterAsyncTest, Smoke) {
     const Problem p = make_problem({512, 64, 128}, ring_size());
     const DeviceInputs in = upload(p, false);
     run(p, in, RunOptions{.num_links = 1, .num_calls = 1});
 }
 
-TEST_F(MinimalMatmulReduceScatterAsyncTest, TinyShapes) {
+TEST_F(MinimalMatmulRowReduceScatterAsyncTest, TinyShapes) {
     for (const uint32_t M : {128U, 512U}) {
         for (const uint32_t K : {32U, 288U}) {
             for (const uint32_t N : {32U, 320U}) {
@@ -340,7 +340,7 @@ TEST_F(MinimalMatmulReduceScatterAsyncTest, TinyShapes) {
     }
 }
 
-TEST_F(MinimalMatmulReduceScatterAsyncTest, BothRings) {
+TEST_F(MinimalMatmulRowReduceScatterAsyncTest, BothRings) {
     const std::array<std::pair<Shape, Block>, 4> cases = {{
         {{512, 64, 384}, {2, 2, 1, 1, 1}},
         {{512, 64, 704}, {2, 2, 1, 1, 1}},
@@ -361,7 +361,7 @@ TEST_F(MinimalMatmulReduceScatterAsyncTest, BothRings) {
     }
 }
 
-TEST_F(MinimalMatmulReduceScatterAsyncTest, Small) {
+TEST_F(MinimalMatmulRowReduceScatterAsyncTest, Small) {
     const Problem p = make_problem({1024, 512, 1024}, ring_size());
     const std::array<std::optional<Block>, 4> blocks = {
         std::nullopt, Block{4, 4, 4, 2, 2}, Block{2, 8, 6, 1, 3}, Block{4, 4, 2, 2, 1}};
@@ -383,7 +383,7 @@ TEST_F(MinimalMatmulReduceScatterAsyncTest, Small) {
     }
 }
 
-TEST_F(MinimalMatmulReduceScatterAsyncTest, RowsNotMultipleOfBlocks) {
+TEST_F(MinimalMatmulRowReduceScatterAsyncTest, RowsNotMultipleOfBlocks) {
     for (const Shape& s : {Shape{8320, 256, 640}, Shape{1664, 160, 352}}) {
         const Problem p = make_problem(s, ring_size());
         for (const bool transpose_b : {false, true}) {
@@ -402,7 +402,7 @@ TEST_F(MinimalMatmulReduceScatterAsyncTest, RowsNotMultipleOfBlocks) {
     }
 }
 
-TEST_F(MinimalMatmulReduceScatterAsyncTest, SenderOnEveryColumnOfTheSinkRow) {
+TEST_F(MinimalMatmulRowReduceScatterAsyncTest, SenderOnEveryColumnOfTheSinkRow) {
     const ttnn::CoreCoord device_grid = ttml::autograd::ctx().get_device().compute_with_storage_grid_size();
     const ttnn::CoreCoord grid{4, device_grid.y};
     for (const Shape& s :
@@ -420,7 +420,7 @@ TEST_F(MinimalMatmulReduceScatterAsyncTest, SenderOnEveryColumnOfTheSinkRow) {
     }
 }
 
-TEST_F(MinimalMatmulReduceScatterAsyncTest, SharedSemaphoresAcrossShapes) {
+TEST_F(MinimalMatmulRowReduceScatterAsyncTest, SharedSemaphoresAcrossShapes) {
     auto* device = &ttml::autograd::ctx().get_device();
     const std::array<Shape, 3> shapes = {{{512, 512, 1024}, {1024, 256, 512}, {512, 1024, 2048}}};
     struct Layer {
@@ -450,7 +450,7 @@ TEST_F(MinimalMatmulReduceScatterAsyncTest, SharedSemaphoresAcrossShapes) {
     }
 }
 
-TEST_F(MinimalMatmulReduceScatterAsyncTest, ProgramCacheHitWithOtherBuffersAndSemaphores) {
+TEST_F(MinimalMatmulRowReduceScatterAsyncTest, ProgramCacheHitWithOtherBuffersAndSemaphores) {
     auto* device = &ttml::autograd::ctx().get_device();
     device->clear_program_cache();
     const Shape s{1024, 512, 1024};
@@ -475,7 +475,7 @@ TEST_F(MinimalMatmulReduceScatterAsyncTest, ProgramCacheHitWithOtherBuffersAndSe
     }
 }
 
-TEST_F(MinimalMatmulReduceScatterAsyncTest, TransposeATinyShapes) {
+TEST_F(MinimalMatmulRowReduceScatterAsyncTest, TransposeATinyShapes) {
     for (const uint32_t M : {128U, 512U}) {
         for (const uint32_t K : {32U, 288U}) {
             for (const uint32_t N : {32U, 320U}) {
@@ -495,7 +495,7 @@ TEST_F(MinimalMatmulReduceScatterAsyncTest, TransposeATinyShapes) {
     }
 }
 
-TEST_F(MinimalMatmulReduceScatterAsyncTest, TransposeASmall) {
+TEST_F(MinimalMatmulRowReduceScatterAsyncTest, TransposeASmall) {
     const Problem p = make_problem({1024, 512, 1024}, ring_size(), false, true);
     const std::array<std::optional<Block>, 4> blocks = {
         std::nullopt, Block{4, 4, 4, 2, 2}, Block{2, 8, 6, 1, 3}, Block{4, 4, 2, 2, 1}};
@@ -517,7 +517,7 @@ TEST_F(MinimalMatmulReduceScatterAsyncTest, TransposeASmall) {
     }
 }
 
-TEST_F(MinimalMatmulReduceScatterAsyncTest, TransposeARowsNotMultipleOfBlocks) {
+TEST_F(MinimalMatmulRowReduceScatterAsyncTest, TransposeARowsNotMultipleOfBlocks) {
     for (const Shape& s : {Shape{8320, 256, 640}, Shape{1664, 160, 352}}) {
         const Problem p = make_problem(s, ring_size(), false, true);
         const DeviceInputs in = upload(p, false);
@@ -530,7 +530,7 @@ TEST_F(MinimalMatmulReduceScatterAsyncTest, TransposeARowsNotMultipleOfBlocks) {
     }
 }
 
-TEST_F(MinimalMatmulReduceScatterAsyncTest, TransposeABothRings) {
+TEST_F(MinimalMatmulRowReduceScatterAsyncTest, TransposeABothRings) {
     const std::array<std::pair<Shape, Block>, 3> cases = {{
         {{512, 64, 704}, {2, 2, 1, 1, 1}},
         {{1024, 256, 2048}, {4, 4, 2, 2, 1}},
@@ -547,14 +547,14 @@ TEST_F(MinimalMatmulReduceScatterAsyncTest, TransposeABothRings) {
     }
 }
 
-TEST_F(MinimalMatmulReduceScatterAsyncTest, TransposeATakesRowsFromLastDim) {
+TEST_F(MinimalMatmulRowReduceScatterAsyncTest, TransposeATakesRowsFromLastDim) {
     auto* device = &ttml::autograd::ctx().get_device();
     const auto x = ttml::core::zeros(ttnn::Shape({512, 96}), device);
     const auto w = ttml::core::zeros(ttnn::Shape({512, 64}), device);
     const auto semaphores = make_semaphores(device);
     const auto buffer = ttml::core::zeros(ttnn::Shape({96, 64}), device);
     try {
-        (void)ttml::metal::minimal_matmul_reduce_scatter_async(
+        (void)ttml::metal::minimal_matmul_row_reduce_scatter_async(
             x, w, buffer, semaphores, kClusterAxis, 1U, std::nullopt, std::nullopt, std::nullopt, std::nullopt, true);
         ADD_FAILURE() << "expected a validation error";
     } catch (const std::exception& e) {
@@ -562,7 +562,7 @@ TEST_F(MinimalMatmulReduceScatterAsyncTest, TransposeATakesRowsFromLastDim) {
     }
 }
 
-TEST_F(MinimalMatmulReduceScatterAsyncTest, TransposeAProgramCache) {
+TEST_F(MinimalMatmulRowReduceScatterAsyncTest, TransposeAProgramCache) {
     auto* device = &ttml::autograd::ctx().get_device();
     device->clear_program_cache();
     const Shape s{512, 512, 1024};
@@ -601,15 +601,15 @@ const LargeCase kLargeCases[] = {
     {"FsdpW2Dw_4096x8192x11008", {4096, 8192, 11008}, false, true},
 };
 
-class MinimalMatmulReduceScatterAsyncLargeTest : public MinimalMatmulReduceScatterAsyncTest,
-                                                 public ::testing::WithParamInterface<LargeCase> {};
+class MinimalMatmulRowReduceScatterAsyncLargeTest : public MinimalMatmulRowReduceScatterAsyncTest,
+                                                    public ::testing::WithParamInterface<LargeCase> {};
 
 std::string CaseName(const ::testing::TestParamInfo<LargeCase>& info) {
     return info.param.name;
 }
 }  // namespace
 
-TEST_P(MinimalMatmulReduceScatterAsyncLargeTest, MatchesReference) {
+TEST_P(MinimalMatmulRowReduceScatterAsyncLargeTest, MatchesReference) {
     const LargeCase& c = GetParam();
     auto* device = &ttml::autograd::ctx().get_device();
     const Problem p = make_problem(c.shape, ring_size(), true, c.transpose_a);
@@ -628,4 +628,4 @@ TEST_P(MinimalMatmulReduceScatterAsyncLargeTest, MatchesReference) {
 }
 
 INSTANTIATE_TEST_SUITE_P(
-    LongSequences, MinimalMatmulReduceScatterAsyncLargeTest, ::testing::ValuesIn(kLargeCases), CaseName);
+    LongSequences, MinimalMatmulRowReduceScatterAsyncLargeTest, ::testing::ValuesIn(kLargeCases), CaseName);

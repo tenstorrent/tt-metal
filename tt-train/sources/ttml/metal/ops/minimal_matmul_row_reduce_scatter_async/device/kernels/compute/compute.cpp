@@ -9,8 +9,9 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/transpose.h"
 #include "api/dataflow/circular_buffer.h"
-#include "tt-train/sources/ttml/metal/ops/minimal_matmul_reduce_scatter_async/device/kernels/minimal_matmul_reduce_scatter_async_utils.hpp"
+#include "tt-train/sources/ttml/metal/ops/minimal_matmul_row_reduce_scatter_async/device/kernels/minimal_matmul_row_reduce_scatter_async_utils.hpp"
 
+// Copies only the real tiles of a partial block
 void copy_and_pack_block(
     uint32_t in_cb, uint32_t out_cb, uint32_t M_block_tiles, uint32_t N_block_tiles, uint32_t rows, uint32_t cols) {
     CircularBuffer cb_out(out_cb);
@@ -33,6 +34,8 @@ void copy_and_pack_block(
     }
 }
 
+// Adds the running sum that came from the previous device to the block's partials and packs the result in the output
+// format.
 void add_and_pack_block(
     uint32_t in_cb,
     uint32_t incoming_cb,
@@ -65,11 +68,14 @@ void add_and_pack_block(
     cb_incoming.pop_front(M_block_tiles * N_block_tiles);
 }
 
+// transpose_a on an in0 injector: in0 comes from a [K, M] tensor, so every tile of a block is transposed inside before
+// the matmul. The first `tiles` tiles of the block are real. The transposed block goes to a CB of its own, from which
+// the data mover also forwards it down the chain.
 void transpose_in0_block(uint32_t in_cb, uint32_t out_cb, uint32_t in1_cb, uint32_t tiles, uint32_t block_tiles) {
     constexpr uint32_t tiles_per_dst = 4;
     CircularBuffer cb_in(in_cb);
     CircularBuffer cb_out(out_cb);
-    PACK((llk_pack_reconfig_l1_acc(0)));
+    pack_reconfig_l1_acc(0);  // the matmul's partials accumulate in L1; this copy must not
     reconfig_data_format_srca(in1_cb, in_cb);
     pack_reconfig_data_format(out_cb);
     transpose_init(in_cb);
@@ -108,6 +114,7 @@ void matmul_blocks(
 
     for (uint32_t M_start = 0; M_start < M_block_tiles; M_start += subblock_h) {
         const uint32_t rows = std::min(subblock_h, M_block_tiles - M_start);
+        // A short last subblock gets its own init instead of padding the block.
         if (rows != subblock_h) {
             matmul_block_init(in0_cb, in1_cb, transpose_b, subblock_w, rows, K_block_tiles);
         }
@@ -153,21 +160,23 @@ void kernel_main() {
     constexpr uint32_t N_blocks = get_compile_time_arg_val(5);
     constexpr uint32_t subblock_h = get_compile_time_arg_val(6);
     constexpr uint32_t subblock_w = get_compile_time_arg_val(7);
-    constexpr uint32_t m_piece = get_compile_time_arg_val(8);
+    constexpr uint32_t m_piece_tiles = get_compile_time_arg_val(8);
     constexpr uint32_t n_width = get_compile_time_arg_val(9);
     constexpr uint32_t ring_size = get_compile_time_arg_val(10);
     constexpr bool transpose_b = get_compile_time_arg_val(11) == 1;
+    // If we as a core do the transpose (transpose_a is on and the core is an in0 injector). The other cores of the
+    // chain get in0 already transposed.
     constexpr bool transposes_in0 = get_compile_time_arg_val(12) == 1;
 
     constexpr uint32_t in0_cb = tt::CBIndex::c_0;
     constexpr uint32_t in1_cb = tt::CBIndex::c_1;
     constexpr uint32_t out_cb = tt::CBIndex::c_2;
     constexpr uint32_t intermediate_cb = tt::CBIndex::c_3;
-    constexpr uint32_t incoming_cb = tt::CBIndex::c_5;
-    constexpr uint32_t mm_in0_cb = transposes_in0 ? tt::CBIndex::c_7 : in0_cb;
+    constexpr uint32_t incoming_cb = tt::CBIndex::c_5;  // the previous device's running sum for the block
+    constexpr uint32_t mm_in0_cb = transposes_in0 ? tt::CBIndex::c_7 : in0_cb;  // where the matmul takes in0 from
 
     CircularBuffer cb_in0(mm_in0_cb);
-    CircularBuffer cb_transposed_ready(tt::CBIndex::c_8);
+    CircularBuffer cb_transposed_ready(tt::CBIndex::c_8);  // one token per transposed block, for the data mover
     CircularBuffer cb_in1(in1_cb);
     CircularBuffer cb_out(out_cb);
     CircularBuffer cb_intermediate(intermediate_cb);
@@ -181,29 +190,32 @@ void kernel_main() {
 
     for (uint32_t step = 0; step < ring_size; step++) {
         for (uint32_t mb = 0; mb < M_blocks; mb++) {
-            const uint32_t current_M_block_tiles = mmrs::balanced_span(mb, m_piece, M_blocks).size;
+            const uint32_t current_M_block_tiles = mmrs::balanced_span(mb, m_piece_tiles, M_blocks).size;
             const uint32_t current_subblock_h = std::min(current_M_block_tiles, subblock_h);
 
             for (uint32_t nb = 0; nb < N_blocks; nb++) {
                 const uint32_t current_N_block_tiles = mmrs::n_block(nb, n_width, N_blocks).size;
                 const uint32_t current_subblock_w = std::min(current_N_block_tiles, subblock_w);
 
-                reconfig_data_format(in1_cb, mm_in0_cb);
+                reconfig_data_format(in1_cb, mm_in0_cb);  // the copy-out left the unpackers set up for itself
                 pack_reconfig_data_format(intermediate_cb);
                 matmul_block_init(
                     mm_in0_cb, in1_cb, transpose_b, current_subblock_w, current_subblock_h, K_block_tiles);
                 cb_intermediate.reserve_back(out_block_num_tiles);
                 for (uint32_t k_block = 0; k_block < K_num_blocks; k_block++) {
                     if constexpr (transposes_in0) {
+                        // The token is free once the data mover has forwarded the previous transposed block, whose
+                        // place in the CB this one takes.
                         cb_transposed_ready.reserve_back(1);
                         transpose_in0_block(
                             in0_cb, mm_in0_cb, in1_cb, current_M_block_tiles * K_block_tiles, in0_block_num_tiles);
                         cb_transposed_ready.push_back(1);
+                        // Back to the matmul's packer and unpacker state.
                         pack_reconfig_data_format(intermediate_cb);
                         matmul_block_init(
                             mm_in0_cb, in1_cb, transpose_b, current_subblock_w, current_subblock_h, K_block_tiles);
                         if (k_block > 0) {
-                            PACK((llk_pack_reconfig_l1_acc(1)));
+                            pack_reconfig_l1_acc(1);
                         }
                     }
                     cb_in0.wait_front(in0_block_num_tiles);
@@ -222,14 +234,16 @@ void kernel_main() {
 
                     cb_in0.pop_front(in0_block_num_tiles);
                     cb_in1.pop_front(in1_block_num_tiles);
-                    if (k_block == 0) {
-                        PACK((llk_pack_reconfig_l1_acc(1)));
+                    if (k_block == 0) {  // later K blocks accumulate in L1
+                        pack_reconfig_l1_acc(1);
                     }
                 }
 
                 cb_intermediate.push_back(out_block_num_tiles);
-                PACK((llk_pack_reconfig_l1_acc(0)));
+                pack_reconfig_l1_acc(0);
 
+                // Partials are in the accumulation format. The first ring step copies them out in the output format and
+                // every later step adds the running sum the previous device sent for the block.
                 cb_out.reserve_back(out_block_num_tiles);
                 cb_intermediate.wait_front(out_block_num_tiles);
                 if (step == 0) {

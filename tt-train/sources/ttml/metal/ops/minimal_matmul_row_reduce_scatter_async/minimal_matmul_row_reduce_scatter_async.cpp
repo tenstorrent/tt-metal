@@ -2,12 +2,12 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "minimal_matmul_reduce_scatter_async.hpp"
+#include "minimal_matmul_row_reduce_scatter_async.hpp"
 
-#include "device/minimal_matmul_reduce_scatter_async_device_operation.hpp"
+#include "device/minimal_matmul_row_reduce_scatter_async_device_operation.hpp"
 
 namespace ttml::metal {
-ttnn::Tensor minimal_matmul_reduce_scatter_async(
+ttnn::Tensor minimal_matmul_row_reduce_scatter_async(
     const ttnn::Tensor& input_tensor,
     const ttnn::Tensor& weight_tensor,
     const ttnn::Tensor& persistent_buffer,
@@ -21,7 +21,7 @@ ttnn::Tensor minimal_matmul_reduce_scatter_async(
     bool transpose_a,
     bool transpose_b,
     bool bidirectional) {
-    return ttnn::prim::ttml_minimal_matmul_reduce_scatter_async(
+    return ttnn::prim::ttml_minimal_matmul_row_reduce_scatter_async(
         input_tensor,
         weight_tensor,
         persistent_buffer,

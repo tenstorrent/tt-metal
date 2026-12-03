@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "minimal_matmul_reduce_scatter_async_device_operation.hpp"
+#include "minimal_matmul_row_reduce_scatter_async_device_operation.hpp"
 
 #include <algorithm>
 #include <tt-metalium/constants.hpp>
@@ -15,9 +15,9 @@
 using namespace tt::constants;
 using namespace tt::tt_metal;
 
-namespace ttml::metal::ops::minimal_matmul_reduce_scatter_async {
+namespace ttml::metal::ops::minimal_matmul_row_reduce_scatter_async {
 namespace {
-constexpr std::string_view kOp = "minimal_matmul_reduce_scatter_async";
+constexpr std::string_view kOp = "minimal_matmul_row_reduce_scatter_async";
 
 void check_leading_dims_are_one(const ttnn::Shape& shape, std::string_view name) {
     for (int i = 0; i < static_cast<int>(shape.rank()) - 2; ++i) {
@@ -79,13 +79,13 @@ void validate_config(
 }
 }  // namespace
 
-MinimalMatmulReduceScatterAsyncDeviceOperation::program_factory_t
-MinimalMatmulReduceScatterAsyncDeviceOperation::select_program_factory(
+MinimalMatmulRowReduceScatterAsyncDeviceOperation::program_factory_t
+MinimalMatmulRowReduceScatterAsyncDeviceOperation::select_program_factory(
     const operation_attributes_t&, const tensor_args_t&) {
-    return MinimalMatmulReduceScatterAsyncProgramFactory{};
+    return MinimalMatmulRowReduceScatterAsyncProgramFactory{};
 }
 
-void MinimalMatmulReduceScatterAsyncDeviceOperation::validate_on_program_cache_miss(
+void MinimalMatmulRowReduceScatterAsyncDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& attrs, const tensor_args_t& tensor_args) {
     const auto& x = tensor_args.input_tensor;
     const auto& w = tensor_args.weight_tensor;
@@ -116,6 +116,7 @@ void MinimalMatmulReduceScatterAsyncDeviceOperation::validate_on_program_cache_m
     check_leading_dims_are_one(w_shape, "weight");
     check_leading_dims_are_one(buffer_shape, "persistent_buffer");
 
+    // The first operand is stored [M, K], or [K, M] with transpose_a; the second [K, N], or [N, K] with transpose_b.
     const int n_dim = attrs.transpose_b ? -2 : -1;
     const int k_dim = attrs.transpose_b ? -1 : -2;
     const uint32_t M = x_shape[attrs.transpose_a ? -1 : -2];
@@ -140,11 +141,12 @@ void MinimalMatmulReduceScatterAsyncDeviceOperation::validate_on_program_cache_m
         "fabric router channel; pass bidirectional=false");
     TT_FATAL(
         M % (attrs.ring_size * TILE_HEIGHT) == 0,
-        "M ({}) must be a multiple of ring_size * {} = {}, so every device keeps a tile-aligned slice of rows",
+        "M ({}) must be a multiple of ring_size * {} = {}, so every device keeps a tile-aligned stripe of rows",
         M,
         TILE_HEIGHT,
         attrs.ring_size * TILE_HEIGHT);
     TT_FATAL(N % TILE_WIDTH == 0, "N ({}) must be a multiple of {}", N, TILE_WIDTH);
+    // The buffer holds the whole product: every stripe's running sum passes through each device on its way.
     TT_FATAL(
         buffer_shape[-2] == M && buffer_shape[-1] == N,
         "persistent_buffer must hold the full [M, N] = [{}, {}] product, got [{}, {}]",
@@ -173,6 +175,7 @@ void MinimalMatmulReduceScatterAsyncDeviceOperation::validate_on_program_cache_m
             all_cores.str());
     }
     TT_FATAL(attrs.num_links >= 1, "num_links must be >= 1, got {}.", attrs.num_links);
+    // The senders run on the sink row's free data movers, one core each.
     const ttnn::CoreCoord matmul_grid =
         attrs.config.has_value() ? attrs.config->compute_with_storage_grid_size : device_grid;
     TT_FATAL(
@@ -200,10 +203,11 @@ void MinimalMatmulReduceScatterAsyncDeviceOperation::validate_on_program_cache_m
     }
 }
 
-MinimalMatmulReduceScatterAsyncDeviceOperation::spec_return_value_t
-MinimalMatmulReduceScatterAsyncDeviceOperation::compute_output_specs(
+MinimalMatmulRowReduceScatterAsyncDeviceOperation::spec_return_value_t
+MinimalMatmulRowReduceScatterAsyncDeviceOperation::compute_output_specs(
     const operation_attributes_t& attrs, const tensor_args_t& tensor_args) {
     const auto& x = tensor_args.input_tensor;
+    // [.., M / ring_size, N]: each device keeps its own stripe of the summed rows.
     ttnn::Shape output_shape(x.logical_shape());
     output_shape[-2] = x.logical_shape()[attrs.transpose_a ? -1 : -2] / attrs.ring_size;
     output_shape[-1] = tensor_args.weight_tensor.logical_shape()[attrs.transpose_b ? -2 : -1];
@@ -212,15 +216,15 @@ MinimalMatmulReduceScatterAsyncDeviceOperation::compute_output_specs(
     return TensorSpec(output_shape, TensorLayout(dtype, PageConfig(Layout::TILE), memory_config));
 }
 
-MinimalMatmulReduceScatterAsyncDeviceOperation::tensor_return_value_t
-MinimalMatmulReduceScatterAsyncDeviceOperation::create_output_tensors(
+MinimalMatmulRowReduceScatterAsyncDeviceOperation::tensor_return_value_t
+MinimalMatmulRowReduceScatterAsyncDeviceOperation::create_output_tensors(
     const operation_attributes_t& attrs, const tensor_args_t& tensor_args) {
     return ttnn::create_device_tensor(compute_output_specs(attrs, tensor_args), tensor_args.input_tensor.device());
 }
-}  // namespace ttml::metal::ops::minimal_matmul_reduce_scatter_async
+}  // namespace ttml::metal::ops::minimal_matmul_row_reduce_scatter_async
 
 namespace ttnn::prim {
-ttnn::Tensor ttml_minimal_matmul_reduce_scatter_async(
+ttnn::Tensor ttml_minimal_matmul_row_reduce_scatter_async(
     const ttnn::Tensor& input_tensor,
     const ttnn::Tensor& weight_tensor,
     const ttnn::Tensor& persistent_buffer,
@@ -235,17 +239,11 @@ ttnn::Tensor ttml_minimal_matmul_reduce_scatter_async(
     bool transpose_b,
     bool bidirectional) {
     using OperationType =
-        ttml::metal::ops::minimal_matmul_reduce_scatter_async::MinimalMatmulReduceScatterAsyncDeviceOperation;
+        ttml::metal::ops::minimal_matmul_row_reduce_scatter_async::MinimalMatmulRowReduceScatterAsyncDeviceOperation;
     auto* device = input_tensor.device();
-    const auto& mesh_shape = device->shape();
-    TT_FATAL(
-        !cluster_axis.has_value() || cluster_axis.value() < mesh_shape.dims(),
-        "cluster_axis ({}) must be < the mesh rank ({})",
-        cluster_axis.value_or(0),
-        mesh_shape.dims());
-    const uint32_t ring_size =
-        cluster_axis.has_value() ? mesh_shape[cluster_axis.value()] : static_cast<uint32_t>(device->num_devices());
+    const uint32_t ring_size = ttnn::ccl::get_topological_dimension(input_tensor, cluster_axis);
     const uint32_t num_directions = bidirectional ? 2 : 1;
+    // By default every link of the axis, as far as one row of the matmul grid has a core for each link's senders.
     uint32_t links = num_links.value_or(0);
     if (!num_links.has_value()) {
         const ttnn::CoreCoord grid =
