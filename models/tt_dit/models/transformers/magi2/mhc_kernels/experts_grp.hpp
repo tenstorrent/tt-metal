@@ -52,6 +52,7 @@ FORCE_INLINE void setup(
     volatile tt_l1_ptr uint32_t* plan, uint32_t units, volatile tt_l1_ptr uint32_t* all, uint32_t nall, uint32_t me) {
     volatile tt_l1_ptr uint32_t* gi = plan + kBase;
     int32_t first_shared[2] = {-1, -1};
+    (void)move_unit;
     for (uint32_t u = 0; u < units; ++u) {
         const uint32_t g = plan[1 + u * 4];
         volatile tt_l1_ptr uint32_t* info = gi + u * kW;
@@ -59,36 +60,39 @@ FORCE_INLINE void setup(
         info[1] = 0;
         uint32_t i0 = 0;
         while (i0 < nall && (all[i0] & 0xFF) != g) ++i0;
-        uint32_t i1 = i0, pos = nall;
-        bool multi = false;
+        // a40 (time4): sharing among every piece chained the cores (a core in two groups waits for both: the start
+        // and end cores of hot experts linked all groups, 8 ms at Zipf 0). Only pieces that are their core's only
+        // piece share (members of no other group); the edge pieces read on their own.
+        const auto only = [&](uint32_t i) {
+            const uint32_t core = (all[i] >> 8) & 0xFF;
+            return ((all[i] >> 16) & 1) && !((all[i] >> 17) & 1) && (i + 1 >= nall || ((all[i + 1] >> 8) & 0xFF) != core);
+        };
+        uint32_t i1 = i0, mine = 0xFFFFFFFFu, n_only = 0;
         while (i1 < nall && (all[i1] & 0xFF) == g) {
-            multi = multi || ((all[i1] >> 17) & 1);
-            if (((all[i1] >> 8) & 0xFF) == me) pos = i1;
+            if (only(i1)) {
+                if (((all[i1] >> 8) & 0xFF) == me) mine = n_only;
+                ++n_only;
+            }
             ++i1;
         }
-        if (multi || i1 - i0 < 2 || pos == nall) continue;
+        if (mine == 0xFFFFFFFFu || n_only < 2) continue;
         constexpr uint32_t G = EX_GRP > 0 ? EX_GRP : 1;
-        const uint32_t c0 = i0 + (pos - i0) / G * G;
-        const uint32_t c1 = c0 + G < i1 ? c0 + G : i1;
+        // n_only members in chunks of up to G, sizes balanced (ceil(n / G) chunks)
+        const uint32_t chunks = (n_only + G - 1) / G;
+        const uint32_t ch = mine * chunks / n_only;
+        const uint32_t c0 = (ch * n_only + chunks - 1) / chunks, c1 = ((ch + 1) * n_only + chunks - 1) / chunks;
         if (c1 - c0 < 2) continue;
         info[0] = c1 - c0;
-        info[1] = pos - c0;
-        for (uint32_t i = c0; i < c1; ++i) {
-            info[2 + i - c0] = ((all[i] >> 8) & 0xFF) | ((((all[i] >> 16) & 1) ? 0u : 1u) << 16);
-        }
-        const uint32_t set = info[2 + pos - c0] >> 16;
-        if (first_shared[set] < 0) first_shared[set] = u;
-    }
-    uint32_t to = 0;
-    for (uint32_t s = 0; s < 2; ++s) {
-        if (first_shared[s] >= 0) {
-            if (static_cast<uint32_t>(first_shared[s]) > to) {
-                move_unit(plan, first_shared[s], to);
-                if (s == 0 && first_shared[1] >= 0 && first_shared[1] < first_shared[0]) ++first_shared[1];
+        info[1] = mine - c0;
+        uint32_t m = 0;
+        for (uint32_t i = i0; i < i1; ++i) {
+            if (only(i)) {
+                if (m >= c0 && m < c1) info[2 + m - c0] = (all[i] >> 8) & 0xFF;  // set 0
+                ++m;
             }
-            ++to;
         }
     }
+    (void)first_shared;  // a shared unit is its core's only unit: no reordering
 }
 
 // one weight block of tiles [page0, page0 + tiles) into cb, shared with the unit's group (info: plan words of the
