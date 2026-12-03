@@ -350,17 +350,17 @@ def test_vis_head(mesh_device, device_params):
             spans_.append([p_, p_ + 1])
     host_rows = torch.zeros(int(m.sum()), H, dtype=torch.bfloat16)
     dkeys, drel, images = [], [], []
-    for j, (a, b) in enumerate(spans_):
-        k = b - a
-        types = (
+    for j, (sa, sb) in enumerate(spans_):
+        k = sb - sa
+        kinds = (
             [VP.DELIM_START] + list(range(k - 2)) + [VP.DELIM_END]
             if k >= 3
             else ([VP.DELIM_START, VP.DELIM_END] if k == 2 else [0])
         )
-        nal = sum(1 for t in types if t >= 0)
+        nal = sum(1 for t in kinds if t >= 0)
         al = torch.randn(max(nal, 1), H, generator=gd).to(torch.bfloat16)
         images.append((f"img{j}", al, nal))
-        for t in types:
+        for t in kinds:
             dkeys.append(f"img{j}")
             drel.append(t)
     al_of = {k_: a_ for k_, a_, _ in images}
