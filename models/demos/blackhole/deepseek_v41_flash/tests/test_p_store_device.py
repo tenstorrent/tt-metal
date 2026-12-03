@@ -236,15 +236,13 @@ def _run(model, tokens, state, store=None, guard=None, replay=None, outs=None):
             ht = getattr(h, "streams", h)  # (P's block boundary DevH: its mHC streams; else the tensor itself)
             # (only rows of positions < hi: a partial last chunk's later rows are pad, their outputs undefined (they read view /
             # key rows past n); a chip's rows: its mesh row's W = CHUNK / R_ positions from lo + q W, q = the chip's mesh row)
-            W = CHUNK // R_
+            # (P's rows per chip m = x.shape[-2] in chip-linear position order: chip k = r TP + c holds positions lo + k m ..)
             keep = []
             for k in (0, R_ * C_ - 1):
                 x = ttnn.to_torch(ttnn.get_device_tensors(ht)[k]).float()
-                q = k // C_
-                nv = max(0, min(W, hi - (lo + q * W)))
-                if int(x.shape[-2]) == W:
-                    x = x[..., :nv, :]
-                keep.append(x)
+                m = int(x.shape[-2])
+                nv = max(0, min(m, hi - (lo + k * m)))
+                keep.append(x[..., :nv, :])
             outs.append(keep)
         model.free(h)
         if settings.get("TRACE_SAFE") == "on":
