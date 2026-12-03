@@ -69,6 +69,7 @@ def _shape_blockings() -> dict:
     if spec is None:
         return _SHAPE_BLOCKINGS if os.environ.get("MAGI2_VAE_SHAPE_BLK", "0") == "1" else {}
     table = {}
+    spec = spec.replace("/", ";").replace(".", ",")  # sbatch --export splits on commas: "." and "/" also accepted
     for item in filter(None, spec.split(";")):
         lhs, rhs = item.split("=")
         conv, h = lhs.split("@") if "@" in lhs else (lhs, "0")
