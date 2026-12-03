@@ -45,6 +45,19 @@ MODE = os.environ.get("TAILG2_MODE", "device")
 OUT = os.environ.get("TAILG2_OUT", os.environ.get("TAILG1_OUT", "/tmp"))
 REPS = int(os.environ.get("TAILG2_REPS", "3"))
 PCC_MIN = float(os.environ.get("TAILG2_PCC", "0.999"))
+# T-stair step 0 (PONE_TAIL_STAIR=split): also run the rel7 arm on the split grid (one zone chunk) and compare it with the uniform grid's
+# result (the last 128 rows are exact in both: logits / taps / prev_cs) + its latency
+SPLIT_AB = os.environ.get("TAILG2_SPLIT_AB", "0") == "1"
+# T-stair step 0, H1 / H2 (coordinator 12-03 10:3xZ): is split vs uniform's PCC gap P's grid noise (H1) or a partial non-last chunk's state
+# (H2)? TAILG2_PROBE_ONLY=1: after load / warm / the dry request, each n once per grid of TAILG2_PROBE_GRIDS (uniform, split) on the rel7
+# arm, the outputs of layers TAILG2_SPLIT_PROBE (default 1,19) read back per position: per-position error between the grids (H2: big
+# right after the cut, decaying; H1: small, flat), + the result rows (logits, taps, prev_cs, layer 19's last 1024 rows) saved to
+# TAILG2_SAVE_DIR for the cross-run compare (another chunk size: BRINGUP_CHUNK=3072). Tokens per n from seed 1357 + n (the same in
+# every run). No gate: diagnostics only.
+PROBE_ONLY = os.environ.get("TAILG2_PROBE_ONLY", "0") == "1"
+PROBE_LAYERS = [int(v) for v in os.environ.get("TAILG2_SPLIT_PROBE", "1,19").split(",") if v.strip()]
+PROBE_GRIDS = [v for v in os.environ.get("TAILG2_PROBE_GRIDS", "uniform,split").split(",") if v.strip()]
+SAVE_DIR = os.environ.get("TAILG2_SAVE_DIR", "")
 
 
 def _pcc(a, b) -> float:
@@ -258,6 +271,14 @@ def test_tail_g2(mesh_device, monkeypatch):
         monkeypatch.setattr(ttnn, "to_torch", lambda t, *a, **k: torch.zeros([int(x) for x in t.shape]))
         for n in NS:
             request("rel7", n, torch.randint(100, 120000, (n,), generator=g, dtype=torch.int64), want_logits=False)
+            if SPLIT_AB:  # (the split grid's programs: its partial non-zone chunk)
+                monkeypatch.setenv("PONE_TAIL_STAIR", "split")
+                try:
+                    request(
+                        "rel7", n, torch.randint(100, 120000, (n,), generator=g, dtype=torch.int64), want_logits=False
+                    )
+                finally:
+                    monkeypatch.delenv("PONE_TAIL_STAIR", raising=False)
         res["result"] = "BUILD_OK"
         logger.info(f"TAILG2_RESULT {rid}: BUILD_OK (mock)")
         json.dump(res, open(os.path.join(OUT, f"tail_g2_{rid}.json"), "w"), indent=1, default=str)
@@ -272,6 +293,13 @@ def test_tail_g2(mesh_device, monkeypatch):
     )
     sink_new.update(n=0, calls=0, steps=[])
     assert m.tap_n.get(USER) is None, "a dry request wrote tap_n"
+    if PROBE_ONLY:
+        _probe_grids(PT, model, request, stash_rows, cs_rows, chunk, res, rid, monkeypatch)
+        res["sink_new_programs_after_warm"] = {k: sink_new[k] for k in ("n", "calls", "steps")}
+        res["result"] = "PROBE_DONE"
+        logger.info(f"TAILG2_RESULT {rid}: PROBE_DONE (sink programs after warm: {sink_new['n']})")
+        json.dump(res, open(os.path.join(OUT, f"tail_g2_{rid}.json"), "w"), indent=1, default=str)
+        return
     ok, per = True, {}
     for n in NS:
         tokens = torch.randint(100, 120000, (n,), generator=g, dtype=torch.int64)
@@ -287,6 +315,44 @@ def test_tail_g2(mesh_device, monkeypatch):
                 zone_chunk_ms=med([v for x in lat for v in x["times"]["zone"]]),
                 other_chunk_ms=med([v for x in lat for v in x["times"]["other"]]) if lat[0]["times"]["other"] else None,
                 walls=[round(x["wall"], 2) for x in lat],
+            )
+        if SPLIT_AB:  # (the split grid, rel7 arm; the uniform grid's rel7 result is the reference)
+            monkeypatch.setenv("PONE_TAIL_STAIR", "split")
+            try:
+                r = request("rel7", n, tokens)
+                sp = dict(r, taps=stash_rows(n), cs=cs_rows(), tap_n=m.tap_n.get(USER))
+                lat = [request("rel7", n, tokens, timed=True) for _ in range(REPS)]
+            finally:
+                monkeypatch.delenv("PONE_TAIL_STAIR", raising=False)
+            med = lambda xs: round(sorted(xs)[len(xs) // 2], 3)  # noqa: E731
+            u = out["rel7"]
+            split_rec = dict(
+                plan=[(lo, hi, last) for lo, hi, last in sp["plan"]],
+                tok_equal=sp["tok"] == u["tok"],
+                logits_pcc=round(_pcc(u["row"], sp["row"]), 6),
+                logits_bit_equal=bool(torch.equal(u["row"], sp["row"])),
+                taps_pcc=[
+                    round(min(_pcc(u["taps"][c][li], sp["taps"][c][li]) for c in range(cols)), 6) for li in range(3)
+                ],
+                taps_bit_equal_frac=float((u["taps"][0] == sp["taps"][0]).float().mean()),
+                prev_cs_equal={L: bool(torch.equal(u["cs"][L], sp["cs"][L])) for L in u["cs"]},
+                tap_n=sp["tap_n"],
+                lat=dict(
+                    wall_ms=med([x["wall"] for x in lat]),
+                    finish_ms=med([x["fin"] for x in lat]),
+                    zone_chunk_ms=med([v for x in lat for v in x["times"]["zone"]]),
+                    other_chunk_ms=med([v for x in lat for v in x["times"]["other"]])
+                    if lat[0]["times"]["other"]
+                    else None,
+                    walls=[round(x["wall"], 2) for x in lat],
+                ),
+            )
+            split_rec["ok"] = (
+                split_rec["logits_pcc"] >= PCC_MIN
+                and min(split_rec["taps_pcc"]) >= PCC_MIN
+                and split_rec["tap_n"] == n
+                and all(split_rec["prev_cs_equal"].values())
+                and sum(1 for *_, last in split_rec["plan"] if last is None) == 1
             )
         b, a = out["rel7"], out["own"]
         rec = dict(
@@ -313,6 +379,9 @@ def test_tail_g2(mesh_device, monkeypatch):
             and all(rec["prev_cs_equal"].values())
             and all(rec["prev_cs_set"].values())
         )
+        if SPLIT_AB:
+            rec["split"] = split_rec
+            good = good and split_rec["ok"]
         rec["ok"] = good
         ok &= good
         per[str(n)] = rec
@@ -326,3 +395,94 @@ def test_tail_g2(mesh_device, monkeypatch):
     logger.info(f"TAILG2_RESULT {rid}: {res['result']}")
     json.dump(res, open(os.path.join(OUT, f"tail_g2_{rid}.json"), "w"), indent=1, default=str)
     assert ok, per
+
+
+def _probe_grids(PT, model, request, stash_rows, cs_rows, chunk, res, rid, monkeypatch):
+    """TAILG2_PROBE_ONLY: per n and grid, the rel7 arm once with the outputs of PROBE_LAYERS read back per position (layer wrapper around
+    model.layer); per layer the per-position difference between the first two grids; results saved for the cross-run compare.
+    """
+    cap = {"on": False, "rows": {}}
+    orig = model.layer
+
+    def layer_cap(i, h, start, st_, end=None):
+        out = orig(i, h, start, st_, end=end)
+        if cap["on"] and i in PROBE_LAYERS and hasattr(out, "streams"):
+            hi = start + chunk if end is None else int(end)
+            cap["rows"][(i, int(start))] = model.to_host(out)[: hi - start].to(torch.bfloat16)
+        return out
+
+    monkeypatch.setattr(model, "layer", layer_cap)
+    out = {}
+    try:
+        for n in NS:
+            tokens = torch.randint(
+                100, 120000, (n,), generator=torch.Generator().manual_seed(1357 + n), dtype=torch.int64
+            )
+            got = {}
+            for grid in PROBE_GRIDS:
+                if grid == "split":
+                    monkeypatch.setenv("PONE_TAIL_STAIR", "split")
+                else:
+                    monkeypatch.delenv("PONE_TAIL_STAIR", raising=False)
+                cap.update(on=True, rows={})
+                try:
+                    r = request("rel7", n, tokens)
+                finally:
+                    cap["on"] = False
+                    monkeypatch.delenv("PONE_TAIL_STAIR", raising=False)
+                full = {}
+                for L in PROBE_LAYERS:
+                    parts = sorted((lo, t) for (i, lo), t in cap["rows"].items() if i == L)
+                    full[L] = torch.cat([t for _, t in parts], dim=0)[:n]
+                got[grid] = dict(
+                    plan=[(lo, hi, last) for lo, hi, last in r["plan"]],
+                    tok=r["tok"],
+                    row=r["row"],
+                    taps=stash_rows(n)[0],
+                    cs=cs_rows(),
+                    layers=full,
+                )
+                if SAVE_DIR:
+                    os.makedirs(SAVE_DIR, exist_ok=True)
+                    torch.save(
+                        dict(
+                            plan=got[grid]["plan"],
+                            tok=r["tok"],
+                            row=r["row"],
+                            taps=got[grid]["taps"],
+                            cs=got[grid]["cs"],
+                            l19_last1024=full[max(PROBE_LAYERS)][max(0, n - 1024) :].clone(),
+                            chunk=chunk,
+                        ),
+                        os.path.join(SAVE_DIR, f"probe_{chunk}_{grid}_n{n}.pt"),
+                    )
+            rec = {g: dict(plan=v["plan"], tok=v["tok"]) for g, v in got.items()}
+            if len(PROBE_GRIDS) >= 2:
+                a, b = got[PROBE_GRIDS[0]], got[PROBE_GRIDS[1]]
+                cut = b["plan"][-1][0]
+                rec["cut"] = cut
+                rec["logits_pcc"] = round(_pcc(a["row"], b["row"]), 6)
+                rec["taps_pcc"] = [round(_pcc(a["taps"][li], b["taps"][li]), 6) for li in range(3)]
+                rec["prev_cs_pcc"] = {L: round(_pcc(a["cs"][L], b["cs"][L]), 8) for L in a["cs"]}
+                for L in PROBE_LAYERS:
+                    x, y = a["layers"][L].float(), b["layers"][L].float()
+                    d = (x - y).abs().amax(-1)
+                    nz = (d > 0).nonzero()
+                    bins = {}
+                    for lo in range(0, n, 256):
+                        hi = min(lo + 256, n)
+                        den = x[lo:hi].norm().clamp_min(1e-30)
+                        bins[lo] = float((x[lo:hi] - y[lo:hi]).norm() / den)
+                    rec[f"L{L}"] = dict(
+                        first_diff=int(nz[0]) if nz.numel() else None,
+                        rows_diff=int(nz.numel()),
+                        max_abs=float(d.max()),
+                        rel_by_256=bins,
+                        rel_cut_0_256=bins.get(cut // 256 * 256),
+                        rel_last_256=bins[max(bins)],
+                    )
+            out[str(n)] = rec
+            logger.info(f"TAILG2 {rid} probe n={n}: {json.dumps(rec, default=str)}")
+    finally:
+        monkeypatch.setattr(model, "layer", orig)
+    res["probe"] = out

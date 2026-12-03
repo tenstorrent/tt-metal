@@ -105,6 +105,16 @@ def composed_flags(environ=None):
         ("DSV41_PONE_SIZES", "5120", "Phase A: P runs its 5120 geometry only (pad rows masked)"),
         ("BRINGUP_CHUNK", "5120", "P's chunk"),
         (
+            "DS41_TP_OUT_CHAIN",
+            "bfp8",
+            "tail T-tp: the attention output's rope chain on own rows, bfp8 on the wire (bit-identical)",
+        ),
+        (
+            "PONE_TAIL_STAIR",
+            "split",
+            "tail T-stair step 0: a zone spanning two chunks becomes one (cut at floor512(n - R))",
+        ),
+        (
             "PONE_P_TRACE_RUN",
             "1",
             "P's non-zone 5120 chunks replay traces (perf-trace; captured after rel7's last capture)",
@@ -218,25 +228,33 @@ def ring_select_ids(ring, n, chips):
     return store_api.ring_select_ids(ring, n, chips)
 
 
+def zone_plan(total, R, start=0, chunk=5120):
+    """the request's P chunks [(lo, hi, last)] = tail's ``p_tail.zone_plan`` (it reads PONE_TAIL_STAIR per call: split = a zone that would
+    span two chunks is one, the chunk before it ends at floor512(n - R)); ``last``: None = a zone chunk (every layer), False = layers 0-19
+    + layer 20's KV head. Raises when the zone is not exact (zone_plan's rule)."""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_tail as PT
+
+    return PT.zone_plan(int(total), int(chunk), R=int(R), start=int(start))
+
+
 def zone_flag(lo, hi, total, R, start=0, chunk=5120):
-    """P's begin_chunk ``last`` for chunk [lo, hi) of a request of ``total`` tokens computed from ``start`` on P's ``chunk`` grid (tail
-    p_tail.zone_plan): None = a zone chunk (every layer), False = layers 0-19 + layer 20's KV head. On the zone's first chunk, raises
-    when it is not exact (zone_plan's rule: it must start at 0 or at or before total - 2668)."""
-    lo, hi, total, start = int(lo), int(hi), int(total), int(start)
-    z = max(start, total - int(R))
-    if hi <= z:
-        return False
-    first = start + (z - start) // int(chunk) * int(chunk)
-    if lo == first and first > 0 and first > total - EXACT_ROWS:
-        if first == start:
-            raise ValueError(
-                f"pone wire: a request starting at {start} with {total} tokens has its tail zone at its start: the decoder layers' "
-                "carry before it is not restored (TODO(Ph2): HaloStore halos of layers 20-39)"
-            )
-        raise ValueError(
-            f"pone wire: tail zone first chunk {first} > n - {EXACT_ROWS} = {total - EXACT_ROWS} (R {R} too small)"
-        )
-    return None
+    """P's begin_chunk ``last`` for chunk [lo, hi) of a request of ``total`` tokens computed from ``start``: the zone_plan chunk starting at
+    ``lo``; a chunk that is not one of the plan's (another end, e.g. an unclipped piece across a split cut) raises."""
+    lo, hi = int(lo), int(hi)
+    for a, b, last in zone_plan(total, R, start=start, chunk=chunk):
+        if a == lo:
+            if b != hi:
+                raise ValueError(
+                    f"pone wire: chunk [{lo}, {hi}) of a {total}-token request is not on the zone plan (it has [{a}, {b}); "
+                    "PONE_TAIL_STAIR=split needs the piece before the zone clipped at floor512(n - R))"
+                )
+            return last
+    raise ValueError(f"pone wire: chunk [{lo}, {hi}) of a {total}-token request starts off the zone plan grid")
+
+
+def piece_ends(total, R, start=0, chunk=5120):
+    """the ends of the request's prefill pieces when the caller cuts them (the demo; the plugin clips its own): the zone plan's chunk ends"""
+    return [b for _, b, _ in zone_plan(total, R, start=start, chunk=chunk)]
 
 
 # ---- the inner backend -----------------------------------------------------------------------------------------------------------------------
@@ -593,6 +611,9 @@ class PoneBackend:
         2560,  # a cold partial zone chunk (the whole request in the zone)
         6000,  # a cold full zone chunk, then a continued partial one
     )
+    SPLIT_WARM = (
+        10317  # (PONE_TAIL_STAIR=split: [0, 5120) / [5120, 7168) a partial non-zone chunk / [7168, 10317) the zone)
+    )
 
     # ---- P's chunk traces (perf-trace, ssinghal/pone-trace; PONE_P_TRACE_RUN=1, composed) ----------------------------------------------
     TRACE_REQUEST = None  # (None: 3 full chunks + half of one = cold [0, c) and continued [c, 2c) non-zone chunks; the zone / final eager)
@@ -655,7 +676,11 @@ class PoneBackend:
         before rel7's first capture. Nothing is published. -> seconds."""
         t0 = time.perf_counter()
         m = self.m
-        sizes = self.WARM_REQUESTS if sizes is None else sizes
+        if sizes is None:
+            from models.demos.blackhole.deepseek_v41_flash.tt import p_tail as PT
+
+            # (PONE_TAIL_STAIR=split: + a request whose cut chunk is a partial non-zone chunk, programs no other grid builds; tail 12:43Z)
+            sizes = self.WARM_REQUESTS + ((self.SPLIT_WARM,) if PT.stair_mode() == "split" else ())
         eng = self.engram
         self.engram = False
         try:
@@ -665,8 +690,12 @@ class PoneBackend:
                 ids = torch.full((n,), 100 + k, dtype=torch.long)
                 self.begin(user, None, 0, n, True)
                 lo = 0
-                while lo < n:
-                    hi = min(lo + self.csize, n)
+                for hi in (
+                    piece_ends(n, self.R, chunk=self.csize)
+                    if self.decoder
+                    else range(self.csize, n + self.csize, self.csize)
+                ):
+                    hi = min(hi, n)
                     self.chunk(user, ids, lo, hi, self.csize, hi == n, None, k % 2 == 1)
                     lo = hi
                 self.first([user], False)

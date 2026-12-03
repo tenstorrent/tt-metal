@@ -304,6 +304,219 @@ def test_zone_plan_refusals():
     assert plan[0] == (8192, 13312, False) and plan[-1][2] is None
 
 
+@pytest.mark.parametrize("start", [0, 8192])
+@pytest.mark.parametrize("chunk", [4096, 5120])
+def test_zone_plan_split(chunk, start):
+    """T-stair step 0 (PONE_TAIL_STAIR=split): a zone that would span two chunks becomes one. The second-to-last chunk ends at
+    cut = floor512(n - R) and the zone chunk is [cut, n). The chunk count is unchanged, every chunk end but n stays on the APC's 512 grid,
+    and the windows are exact at n and at the tip (apc's 'zone' rule). A one-chunk zone is left as it is."""
+    R, two = 3072, 0
+    for n in range(start + 2669, start + 4 * chunk + 700, 37):
+        base = PT.zone_plan(n, chunk, R=R, start=start, split=False)
+        plan = PT.zone_plan(n, chunk, R=R, start=start, split=True)
+        assert plan[0][0] == start and plan[-1][1] == n
+        assert all(plan[i][1] == plan[i + 1][0] for i in range(len(plan) - 1))
+        assert all(lo % 32 == 0 and 0 < hi - lo <= chunk for lo, hi, _ in plan)
+        assert all(hi % 512 == 0 for _, hi, _ in plan[:-1]), plan  # (APC records at chunk ends)
+        assert len(plan) == len(base), (n, base, plan)
+        zone = [(lo, hi) for lo, hi, last in plan if last is None]
+        assert all(last is False for _, _, last in plan[:-1]) and len(zone) == 1 and zone[0][1] == n, (n, plan)
+        zs = zone[0][0]
+        assert zs <= max(start, n - R) and (zs == start or zs <= n - 2668), (n, plan)
+        nbz = sum(1 for _, _, last in base if last is None)
+        if nbz == 1:
+            assert plan == base
+        else:
+            two += 1
+            assert zs == max(base[-2][0], (n - R) // 512 * 512), (n, base, plan)
+        starts = {L: zs for L in range(20, 40)}
+        if zs > start:  # (a zone at the request's start has every row: nothing to check)
+            r = PT.tail_exact(n, starts)
+            assert r["window_rows"] and r["taps"] and r["last128"], (n, plan)
+            assert PT.halo_exact(n, starts, PT.tip_of(n)), (n, plan)  # (apc's B halo at the tip)
+    assert two > 0
+
+
+@pytest.mark.parametrize("chunk", [5120, 3072])
+def test_zone_plan_resume_b(chunk, monkeypatch):
+    """apc's resume contract row 6: a request resumed at h (a multiple of 512, h <= n - 128) with n - h < the exact rows refuses today
+    (TODO(Ph2): the zone would start at h with its decoder windows truncated there). With PONE_TAIL_RESUME_B=1 and the decoder carry
+    restored at h (carry_from=h) the zone starts at h, every chunk from h runs the decoder, and everything decode, the drafter and the
+    APC's next record read is exact (the exactness model with the carry at h). The switch off: the refusal as before."""
+    monkeypatch.delenv("PONE_TAIL_STAIR", raising=False)
+    for h in (512, 8192, 65536):
+        for n in (h + 128, h + 1000, h + 2667, h + 2668, h + 5000, h + 9000):
+            monkeypatch.delenv("PONE_TAIL_RESUME_B", raising=False)
+            if n - h < 2668:
+                with raises(ValueError, match="TODO\\(Ph2\\)"):
+                    PT.zone_plan(n, chunk, R=3072, start=h, carry_from=h)  # (switch off: carry_from ignored)
+            monkeypatch.setenv("PONE_TAIL_RESUME_B", "1")
+            plan = PT.zone_plan(n, chunk, R=3072, start=h, carry_from=h)
+            assert plan[0][0] == h and plan[-1][1] == n
+            assert all(plan[i][1] == plan[i + 1][0] for i in range(len(plan) - 1))
+            zs = next(lo for lo, _, last in plan if last is None)
+            assert zs == max(h, next(lo for lo, hi, _ in plan if hi > n - 3072)), (h, n, plan)
+            starts = {L: zs for L in range(20, 40)}
+            r = PT.tail_exact(n, starts, carry_at=h)
+            assert r["window_rows"] and r["taps"] and r["last128"] and r["first_token"], (h, n, plan, r["e"][39])
+            assert PT.halo_exact(n, starts, PT.tip_of(n), carry_at=h), (h, n, plan)
+            if zs == h:  # (the carry makes every decoder layer exact right from h)
+                assert PT.exact_from(n, starts, carry_at=h)[39] == h
+            with raises(ValueError, match="restored at"):
+                PT.zone_plan(n, chunk, R=3072, start=h, carry_from=h + 512)
+    monkeypatch.delenv("PONE_TAIL_RESUME_B", raising=False)
+
+
+def _toy_layers(n_enc, n_dec, D, seed):
+    g = torch.Generator().manual_seed(seed)
+    return [torch.randn(D, D, generator=g, dtype=torch.float64) * 0.7 for _ in range(n_enc + n_dec)]
+
+
+def _toy_layer(W, x, lo, carry=None, win=PT.WIN):
+    """One toy layer with P's window semantics on positions [lo, lo + len(x)): y[p] = x[p] + tanh(mean(window rows) @ W), the window
+    [p - win + 1, p] cut at lo unless ``carry`` (the restored rows [lo - win, lo)) is given. The same window contents give the same bits
+    (a direct sum over an unfolded window, never a running sum)."""
+    D = x.shape[1]
+    pre = carry if carry is not None else torch.zeros(win, D, dtype=x.dtype)
+    have = torch.ones(win, dtype=x.dtype) if carry is not None else torch.zeros(win, dtype=x.dtype)
+    xa = torch.cat([pre[-(win - 1) :], x])  # [win - 1 + S, D]
+    va = torch.cat([have[-(win - 1) :], torch.ones(x.shape[0], dtype=x.dtype)])
+    ws = xa.unfold(0, win, 1).contiguous().sum(-1)  # [S, D]
+    cnt = va.unfold(0, win, 1).sum(-1).unsqueeze(-1)
+    return x + torch.tanh((ws / cnt) @ W)
+
+
+def _toy_run(Ws, n_enc, x0, start, zs, carries=None):
+    """A request [start, n) on the toy: encoder layers on every row from start (carry A when ``carries``), decoder layers from the zone
+    start zs (DECODER_SKIP=exact: windows cut at zs, or the restored carry B there when zs == start and ``carries``). -> {layer: rows}
+    of every layer's INPUT (index = layer) and the final output, positions from start (decoder layers: from zs, padded with NaN).
+    """
+    n = start + x0.shape[0]
+    ins, x = {}, x0
+    for i, W in enumerate(Ws):
+        if i == n_enc:  # (the zone: decoder rows from zs)
+            x = x[zs - start :]
+        lo = start if i < n_enc else zs
+        ins[i] = x
+        c = carries[i] if (carries is not None and lo == start) else None
+        x = _toy_layer(W, x, lo, carry=c)
+    ins[len(Ws)] = x
+    return ins, n
+
+
+@pytest.mark.parametrize("h,suffix", [(8192, 700), (8192, 2600), (16384, 1500)])
+def test_resume_b_toy_equals_cold(h, suffix, monkeypatch):
+    """apc's resume contract row 6 on a toy with P's window semantics (4 encoder + 20 decoder layers, window 128, float64): the prompt's
+    reference (every layer on every row from 0) vs (a) the cold request (D4's zone), (b) a resume at h with carry A and B restored (the
+    reference's layer inputs at [h - 128, h): what the APC's exact halo records hold), (c) a resume at h with B NOT restored (today's
+    truncation at h). (b)'s zone starts at h (zone_plan with carry_from) and its zone's window input at h IS the cold run's / the
+    reference's: every decoder output from h on equals the reference bit for bit, as does (a) on the last 128 rows; (c) differs there.
+    """
+    monkeypatch.delenv("PONE_TAIL_STAIR", raising=False)
+    monkeypatch.setenv("PONE_TAIL_RESUME_B", "1")
+    n_enc, n_dec, D, C = 4, 20, 4, 5120
+    Ws = _toy_layers(n_enc, n_dec, D, seed=h + suffix)
+    n = h + suffix
+    x0 = torch.randn(n, D, generator=torch.Generator().manual_seed(n), dtype=torch.float64)
+    ref, _ = _toy_run(Ws, n_enc, x0, 0, 0)  # (every layer from 0: the truth)
+    # (a) cold, D4's zone (start 0)
+    plan_a = PT.zone_plan(n, C, R=3072)
+    za = next(lo for lo, _, last in plan_a if last is None)
+    cold, _ = _toy_run(Ws, n_enc, x0, 0, za)
+    out = len(Ws)
+    assert torch.equal(cold[out][-128:], ref[out][-128:])  # (D4: exact on the last 128 rows)
+    # (b) resume at h, carries A and B = the reference's inputs at [h - 128, h)
+    plan_b = PT.zone_plan(n, C, R=3072, start=h, carry_from=h)
+    zb = next(lo for lo, _, last in plan_b if last is None)
+    assert zb == h  # (suffix < R: the zone is the whole resumed request)
+    carries = {i: ref[i][h - 128 : h] for i in range(len(Ws))}
+    res, _ = _toy_run(Ws, n_enc, x0[h:], h, zb, carries=carries)
+    for i in range(n_enc, len(Ws)):  # (the zone's window input at h: the restored carry == the reference's rows)
+        assert torch.equal(carries[i], ref[i][h - 128 : h])
+    for i in range(n_enc, out + 1):  # (every decoder layer's rows from h on, and the output)
+        assert torch.equal(res[i], ref[i][h:]), i
+    assert torch.equal(res[out][-128:], cold[out][-128:])  # (resumed == cold on what decode / the first token read)
+    # (c) resume at h without B (the decoder windows cut at h): inexact where the switch would matter
+    carries_a = {i: c for i, c in carries.items() if i < n_enc}
+    trunc_a, _ = _toy_run(
+        Ws[:n_enc], n_enc, x0[h:], h, h, carries=carries_a
+    )  # (encoder with carry A only: its output is exact)
+    assert torch.equal(trunc_a[n_enc], ref[n_enc][h:])
+    x = trunc_a[n_enc]
+    for i in range(n_enc, len(Ws)):
+        x = _toy_layer(Ws[i], x, h)  # (no carry B: cut at h)
+    if (
+        suffix <= 1500
+    ):  # (near 2668 the cut reaches the last rows only through ~20 window edges, ~(1/128)^k each: below float64's
+        # resolution on the toy, so the bits agree although the rule counts them inexact)
+        assert not torch.equal(x[-128:], ref[out][-128:])
+    monkeypatch.delenv("PONE_TAIL_RESUME_B", raising=False)
+
+
+@pytest.mark.parametrize("start", [0, 8192])
+@pytest.mark.parametrize("chunk", [4096, 5120])
+def test_zone_flag_matches_zone_plan(chunk, start, monkeypatch):
+    """zone_flag (the per-chunk rule for a grid someone else cuts: the server's pieces) gives zone_plan's flags on zone_plan's own grids
+    (uniform and split), refuses where zone_plan refuses, and accepts a resume's zone at its start with carry_from (row 6).
+    """
+    monkeypatch.delenv("PONE_TAIL_STAIR", raising=False)
+    monkeypatch.delenv("PONE_TAIL_RESUME_B", raising=False)
+    R = 3072
+    for n in range(start + 300, start + 4 * chunk + 700, 61):
+        for split in (False, True):
+            try:
+                plan = PT.zone_plan(n, chunk, R=R, start=start, split=split)
+            except ValueError:
+                first = start  # (the only refusal reachable here: the zone at the request's start, n - start < the exact rows)
+                with raises(ValueError, match="TODO\\(Ph2\\)"):
+                    PT.zone_flag(first, min(first + chunk, n), n, R=R, start=start)
+                monkeypatch.setenv("PONE_TAIL_RESUME_B", "1")
+                assert PT.zone_flag(first, min(first + chunk, n), n, R=R, start=start, carry_from=start) is None
+                monkeypatch.delenv("PONE_TAIL_RESUME_B", raising=False)
+                continue
+            for lo, hi, last in plan:
+                assert PT.zone_flag(lo, hi, n, R=R, start=start) == last, (n, split, plan, lo)
+
+
+@pytest.mark.parametrize("start", [0, 8192])
+@pytest.mark.parametrize("chunk", [4096, 5120])
+def test_piece_end_gives_the_split_grid(chunk, start, monkeypatch):
+    """The server's step pieces with piece_end (a scheduler that takes chunk tokens a step, clipped by piece_end): split on -> exactly
+    zone_plan(split=True)'s grid (one zone chunk where the uniform grid has two), every end but n on the 512 grid; split off -> the uniform
+    grid."""
+    monkeypatch.delenv("PONE_TAIL_STAIR", raising=False)
+    R, two = 3072, 0
+    for n in range(start + 2669, start + 4 * chunk + 700, 37):
+        for split in (False, True):
+            pieces, pos = [], start
+            while pos < n:
+                e = PT.piece_end(pos, min(pos + chunk, n), n, chunk, R=R, start=start, split=split)
+                assert pos < e <= min(pos + chunk, n)
+                pieces.append((pos, e))
+                pos = e
+            plan = PT.zone_plan(n, chunk, R=R, start=start, split=split)
+            assert pieces == [(lo, hi) for lo, hi, _ in plan], (n, split, pieces, plan)
+            flags = [PT.zone_flag(lo, hi, n, R=R, start=start) for lo, hi in pieces]
+            if split:
+                assert flags.count(None) == 1 and flags[-1] is None, (n, pieces, flags)
+                assert all(hi % 512 == 0 for _, hi in pieces[:-1])
+            else:
+                two += flags.count(None) == 2
+    assert two > 0
+
+
+def test_stair_mode_env(monkeypatch):
+    monkeypatch.delenv("PONE_TAIL_STAIR", raising=False)
+    n = 5120 + 77
+    assert PT.stair_mode() == "off" and PT.zone_plan(n, 5120) == PT.zone_plan(n, 5120, split=False)
+    monkeypatch.setenv("PONE_TAIL_STAIR", "split")
+    assert PT.stair_mode() == "split" and PT.zone_plan(n, 5120) == PT.zone_plan(n, 5120, split=True)
+    assert PT.zone_plan(n, 5120) != PT.zone_plan(n, 5120, split=False)
+    monkeypatch.setenv("PONE_TAIL_STAIR", "1")  # (the staircase proper: not built, refused loudly)
+    with raises(NotImplementedError, match="PONE_TAIL_STAIR"):
+        PT.zone_plan(n, 5120)
+
+
 # ==================================================================================================== dense shards (F4) + adapter
 def _p_tp_shards(wq_b, wo_a, wo_b, heads, d, groups, rank, cols):
     """P's TP path upload (tt/attention.py TtWindowAttention._own_weights, ROPE_IMPL=on: checkpoint order) split per chip column"""
@@ -469,8 +682,19 @@ class _Head:
 
 
 @pytest.mark.parametrize("defer", [False, True])
-@pytest.mark.parametrize("chunk,n", [(5120, 5120 * 2 + 77), (1024, 1024 * 3 + 64), (2048, 2048 + 2048), (5120, 100)])
-def test_ptail_end_to_end(chunk, n, defer, monkeypatch):
+@pytest.mark.parametrize(
+    "chunk,n,split",
+    [
+        (5120, 5120 * 2 + 77, False),
+        (1024, 1024 * 3 + 64, False),
+        (2048, 2048 + 2048, False),
+        (5120, 100, False),
+        (5120, 5120 * 2 + 77, True),  # (T-stair step 0: the zone [7168, 10317) after a short chunk [5120, 7168))
+        (5120, 12017, True),
+        (4096, 9000, True),
+    ],
+)
+def test_ptail_end_to_end(chunk, n, split, defer, monkeypatch):
     # (defer: DSV41_PONE_DEFER_READ=1, pone wire: the first token / logits read non-blocking, resolved by PendingFirst.result())
     monkeypatch.setenv("DSV41_PONE_DEFER_READ", "1" if defer else "0")
     torch.manual_seed(1)
@@ -519,11 +743,13 @@ def test_ptail_end_to_end(chunk, n, defer, monkeypatch):
     tail.page_copy = fake_page_copy(tt)
     persistent = set(tt.live)
     # the request's natural-order data
-    streams = {L: _bf(torch.randn(-(-n // chunk) * chunk, 4 * D)) for L in PT.TAP_LAYERS}
-    last_streams = _bf(torch.randn(-(-n // chunk) * chunk, 4 * D))
-    pre = torch.randn(-(-n // chunk) * chunk, 24)
-    proj = {L: torch.randn(-(-n // chunk) * chunk, 1024) for L in (2, 8, 14)}
-    plan = PT.zone_plan(n, chunk, R=3072)
+    S = -(-n // chunk) * chunk + chunk  # (a split grid's chunks start off the chunk grid: rows to lo + chunk)
+    streams = {L: _bf(torch.randn(S, 4 * D)) for L in PT.TAP_LAYERS}
+    last_streams = _bf(torch.randn(S, 4 * D))
+    pre = torch.randn(S, 24)
+    proj = {L: torch.randn(S, 1024) for L in (2, 8, 14)}
+    plan = PT.zone_plan(n, chunk, R=3072, split=split)
+    assert not split or sum(1 for *_, last in plan if last is None) == 1
     tail.bind(user, n, want_logits=defer)
     out = None
     for lo, hi, last in plan:

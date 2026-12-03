@@ -470,8 +470,8 @@ def test_compose_env_off_and_on(env):
         and e["PONE_P_IND_CARRY"] == "1"
         and e["PONE_STORE_KEY_IDS"] == "refresh"
         and e["DS41_TP_WO_A_K0"] == "on"
-        and "DS41_TP_OUT_CHAIN" not in e
-        and "PONE_TAIL_STAIR" not in e
+        and e["PONE_TAIL_STAIR"] == "split"
+        and e["DS41_TP_OUT_CHAIN"] == "bfp8"
         and e["DSV41_PONE_DEFER_READ"] == "1"
     )
     assert e["DS41_HISTORY_GATHER"] == "full" and "DS41_HISTORY_GATHER" not in got  # (an explicit value wins)
@@ -783,6 +783,48 @@ def test_capture_traces_runs_one_junk_request_while_capturing_then_freezes(env):
     )
     assert be.capture_traces(7) is None  # (frozen: once a process)
     assert set(ft.live) == base and m.released == [7]
+
+
+@pytest.mark.parametrize("n", [10317, 12017, 2 * CH + 77, 17920, 6000, 100])
+def test_split_stair_grid_through_pprefill(env, monkeypatch, expect_error, n):
+    """PONE_TAIL_STAIR=split (composed): the pieces cut at the zone plan's ends (piece_ends: the demo; the plugin clips its own) reach P as
+    the plan's chunks with the plan's flags (one zone chunk; the chunk before it a partial non-zone one ending at floor512(n - R)); the
+    rings at n are exact; a piece across the cut raises"""
+    monkeypatch.setenv("PONE_TAIL_STAIR", "split")
+    ft, m, p, st, tl, be = mk()
+    base = set(ft.live)
+    pp = pp_of(be)
+    t = toks(n, n)
+    plan = PT.zone_plan(n, CH)
+    assert PW.piece_ends(n, PT.zone_rows()) == [b for _, b, _ in plan]
+    lo = 0
+    for hi in PW.piece_ends(n, PT.zone_rows()):
+        out = pp.run([(2, t, lo, hi)], {2: n}, {2: hi == n}, {2: "s"}, None, False)
+        lo = hi
+    assert out[2][0] == 1000 + n % 997
+    assert [(c["lo"], c["hi"], c["last"]) for c in p.runtime.calls] == plan
+    assert sum(1 for *_, last in plan if last is None) == 1
+    for L in range(NL):
+        end, rows = st.carry[(2, L)]
+        for i in range(128):
+            if n - 128 + i >= 0:
+                assert torch.equal(rows[i], wval(L, n - 128 + i)), (L, i)
+    pp.abort(2)
+    assert set(ft.live) == base
+    if n == 10317:  # (an unclipped piece [5120, 10240) across the cut at 7168)
+        pp.run([(2, t, 0, CH)], {2: n}, {2: False}, {2: "u"}, None, False)
+        with expect_error(ValueError, "not on the zone plan"):
+            pp.run([(2, t, CH, 2 * CH)], {2: n}, {2: False}, {2: "u"}, None, False)
+
+
+def test_warm_runs_a_split_plan_request_when_split_is_on(env, monkeypatch):
+    monkeypatch.setenv("PONE_TAIL_STAIR", "split")
+    ft, m, p, st, tl, be = mk()
+    be.warm(7)
+    got = [(c["lo"], c["hi"], c["last"]) for c in p.runtime.calls]
+    want = PT.zone_plan(10317, CH)
+    assert want == [(0, CH, False), (CH, 7168, False), (7168, 10317, None)]
+    assert got[-3:] == want
 
 
 def test_second_request_while_one_is_in_prefill_is_refused(env, expect_error):
