@@ -4,8 +4,10 @@ gate). Per layer subset n (TR_SUBSETS, e.g. 1,2,3,21: layers 0..n-1; a bisect: t
   2. capture at starts[0] (after SETTLE runs): the layer stack reading FIXED inputs (the embedding of the chunk, the
      Engram rows: persistent tensors), every per-chunk value from device data (PONE_P_TRACE=1: ChunkScalars, written by
      begin_chunk; the converted call sites);
-  3. per other start (and starts[0] again): begin_chunk (host: Engram rows, chunk scalars), the chunk's embedding and
-     Engram rows copied into the fixed inputs, execute_trace -> output == that start's eager output (torch.equal)?
+  3. per other start (and starts[0] again): one eager chunk at it (the carry state a chunk leaves is then that start's
+     own, as for its reference), then begin_chunk (host: Engram rows, chunk scalars), the chunk's embedding (and, without
+     the load-time Engram inputs, its rows) copied into the fixed inputs, execute_trace x RUNS -> the last output == that
+     start's eager output (torch.equal)?
 Measures [M]: eager vs traced synced ms (median), per-start bit-equality, trace MiB/bank. 'PONE_TRACE2 {json}' lines.
 Env: TR_NLAYERS, TR_SUBSETS, TR_STARTS (>= 3, one class: e.g. chunk-aligned continued), TR_WARM, TR_RUNS, PT_ART, BRINGUP_CHUNK."""
 
@@ -195,6 +197,15 @@ def test_pone_trace2(mesh_device, device_params):
             # 3. replay at every start
             eq, traced_ms = {}, {}
             for s in starts[1:] + [s0]:
+                # one eager chunk at s first: the state a chunk leaves for the next (each layer's kept window tail = the
+                # carry the next run reads, steady_state) is then s's own, as for ref[s] (WARM + 1 runs at s)
+                saved = dict(fixed)
+                fixed.clear()
+                prepare(s)
+                h0 = model.embed(toks[s])
+                model.free(fwd(s, h0))
+                model.free(h0)
+                fixed.update(saved)
                 prepare(s)
                 h0 = model.embed(toks[s])
                 ttnn.copy(h0.streams if hasattr(h0, "streams") else h0, h0f.streams if hasattr(h0f, "streams") else h0f)
