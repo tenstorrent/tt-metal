@@ -1278,6 +1278,7 @@ def _refiner_switch(cfg: str) -> None:
     rm.RF["on"] = "rf" in toks
     rm.RF["hpc"] = next((int(t[3:]) for t in toks if t.startswith("hpc")), 4)
     rm.RF["mm"] = "mm" in toks
+    rm.RF["addss"] = "addss" in toks
     lm.MMRS["on"] = "mmrs" in toks
 
 

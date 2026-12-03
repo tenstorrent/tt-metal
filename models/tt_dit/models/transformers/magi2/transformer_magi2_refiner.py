@@ -69,6 +69,33 @@ RF = {"on": os.environ.get("MAGI2_RF", "0") == "1", "hpc": int(os.environ.get("M
       "mm": os.environ.get("MAGI2_RF_MM", "0") == "1"}  # fmt: skip
 
 
+RF["addss"] = os.environ.get("MAGI2_RF_ADDSS", "0") == "1"
+# a45 "addss": id(h) -> (h, ss) of the residual add that made h (rf_kernels.add_sumsq), read by the next norm_bf16 of
+# h; at most one entry
+_SS: dict = {}
+
+
+def residual_add(x: ttnn.Tensor, d: ttnn.Tensor) -> ttnn.Tensor:
+    """x (fp32) + d (bf16) in fp32; with RF "addss" as rf_kernels.add_sumsq (the sum and the next norm's row sums of
+    squares in one pass, self-checked bitwise against add + row_sumsq once per shape)."""
+    from . import a36_kernels as a36k
+
+    if RF["addss"] and a36k.A36.get("rf_addss", True) and x.dtype == ttnn.float32 and d.dtype == ttnn.bfloat16:
+        from .rf_kernels import add_sumsq
+        from .router_kernel import row_sumsq
+
+        def ref():
+            h = ttnn.add(x, to_f32(d))
+            return h, row_sumsq(h)
+
+        got = a36k.checked("rf_addss", tuple(x.padded_shape), lambda: add_sumsq(x, d), ref)
+        if got is not None:
+            _SS.clear()
+            _SS[id(got[0])] = got
+            return got[0]
+    return ttnn.add(to_f32(x), to_f32(d))
+
+
 def norm_bf16(norm: MultiModalityRMSNorm, x: ttnn.Tensor, masks) -> ttnn.Tensor:
     """bf16(norm(x, masks)) for x [1, 1, R, C] fp32 or bf16 (a45): row_sumsq + norm_apply with the in-kernel
     (ss / C + eps) and rsqrt (MultiModalityRMSNorm.exact's arithmetic, on fp32 inputs too)."""
@@ -76,7 +103,8 @@ def norm_bf16(norm: MultiModalityRMSNorm, x: ttnn.Tensor, masks) -> ttnn.Tensor:
     from .router_kernel import row_sumsq
 
     mk = list(masks)[: norm.num_modality] if norm.num_modality > 1 else None
-    ss = row_sumsq(x)
+    hit = _SS.pop(id(x), None)
+    ss = hit[1] if hit is not None and hit[0] is x else row_sumsq(x)
     out = norm_apply(x, ss, norm._weight_bcast(), mk, dtype=ttnn.bfloat16, ss=(1.0 / x.shape[-1], norm.eps))
     ttnn.deallocate(ss)
     return out
@@ -226,7 +254,7 @@ class RefinerMLP(Module):
             ttnn.deallocate(xn)
             s = swiglu7_halves(h)
             ttnn.deallocate(h)
-            return to_f32(to_bf16(self.layout.linear_all_reduce(self.down_proj, s, m)))
+            return to_bf16(self.layout.linear_all_reduce(self.down_proj, s, m))  # bf16: RefinerLayer widens it
         x = to_bf16(self.pre_norm(x, m))
         h = self.up_gate_proj(x, m)
         half = h.shape[-1] // 2
@@ -248,6 +276,17 @@ class RefinerLayer(Module):
     def forward(self, x, rope, masks, routing, logical_n) -> ttnn.Tensor:
         """x [1, 1, R, 4096] bf16 (layer 0 input) or fp32 -> fp32."""
         attn = self.attention(x, rope, masks, routing, logical_n)
+        if RF["on"]:
+            if x.dtype == ttnn.bfloat16:  # layer 0: bf16 + bf16 stays bf16 in torch
+                h = to_f32(to_bf16(ttnn.add(to_f32(x), to_f32(attn))))
+            else:
+                h = residual_add(x, attn)
+            ttnn.deallocate(attn)
+            d = self.mlp(h, masks)
+            out = residual_add(h, d)
+            ttnn.deallocate(d)
+            ttnn.deallocate(h)
+            return out
         h = ttnn.add(to_f32(x), to_f32(attn))
         if x.dtype == ttnn.bfloat16:  # bf16 + bf16 stays bf16 in torch
             h = to_f32(to_bf16(h))
