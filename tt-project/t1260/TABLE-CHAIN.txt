@@ -85,7 +85,8 @@ L. LAST FRAME AGAINST ITS LAST PICTURE (PSNR, luma offset in grey levels)
 WHAT THIS MEANS
  4+2 is better than one pass 4 on flicker, on the last frame and on the join frame itself, and it costs the same
  time. It fails on one thing: the head moves down and softens in the first quarter second after each join,
- about as deep at every join (21 px) and a frame earlier in clips 3 and 4. A viewer of a stream would see the hedgehog nod at every join.
+ about as deep at every join (21 px) and a frame earlier in clips 3 and 4. A viewer of a stream would see the
+ hedgehog nod at every join.
  Task 1249 found the same dip on single clips (frames 2-5); the chain does not cure it.
 
 NOT KNOWN
