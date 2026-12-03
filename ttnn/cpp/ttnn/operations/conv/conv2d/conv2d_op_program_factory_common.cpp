@@ -359,8 +359,8 @@ std::vector<CBInfo> get_cb_info(
         .is_globally_allocated = true,
         .data_format = conv_input_df});
 
-    // Epilogue stats: the sum and sum of squares rows of each output tile column, the reduce scaler, the masked
-    // tile and its square, and the row mask of a core's last, partial tile row.
+    // Epilogue stats: the sum and sum of squares rows of each output tile column, the reduce scaler, the squares
+    // of one output subblock (or a masked tile and its square), and the row mask of a core's last, partial tile row.
     const uint32_t fp32_tile_size = tt::tile_size(tt::DataFormat::Float32);
     const uint32_t bf16_tile_size = tt::tile_size(tt::DataFormat::Float16_b);
     cb_info.emplace_back(CBInfo{
@@ -375,7 +375,8 @@ std::vector<CBInfo> get_cb_info(
         .data_format = tt::DataFormat::Float16_b});
     cb_info.emplace_back(CBInfo{
         .name = Conv2dCb::STATS_SCRATCH,
-        .num_pages = epilogue_stats ? 2u : 0u,
+        .num_pages =
+            epilogue_stats ? std::max(2u, block_config.out_subblock_h_ntiles * block_config.out_subblock_w_ntiles) : 0u,
         .page_size = fp32_tile_size,
         .data_format = tt::DataFormat::Float32});
     cb_info.emplace_back(CBInfo{
