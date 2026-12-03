@@ -117,6 +117,13 @@ void kernel_main() {
     constexpr auto kvw_args =
         TensorAccessorArgs<idx_args.next_compile_time_args_offset(), idx_args.next_common_runtime_args_offset()>();
     const auto kvw = TensorAccessor(kvw_args, get_common_arg_val<uint32_t>(sparse_sdpa::reader_common_arg::END));
+#ifdef SPARSE_SDPA_KV_WINDOW_FP8
+    // KV_WINDOW_FP8 (fork option): kv = FP8_E4M3 rows (chunks >= 1, K_DIM bytes a row) into their own row CB;
+    // kv_elem_bytes / k_row_bytes are the bf16 window's
+    experimental::CB kf_cb(
+        get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::END + sparse_sdpa::kv_window_fp8_ct_arg::CB_KF_RM));
+    constexpr uint32_t kf_row_bytes = k_dim;
+#endif
 #endif
     // Reader-internal scratch for one token's index row (reserved once, reused).
     idx_cb.reserve_back(1);
@@ -299,6 +306,61 @@ void kernel_main() {
                 }
                 k_cb.push_back(k_chunk);
 #endif
+            }
+#elif defined(SPARSE_SDPA_KV_WINDOW) && defined(SPARSE_SDPA_KV_WINDOW_FP8)
+            // chunk 0: the window's bf16 rows (kv_window, its own sentinel tail) -> cb_k_rm; chunks >= 1: the fp8 kv
+            // rows -> cb_kf_rm (K_DIM bytes a row); compute tilizes both into the bf16 K tiles. Split over both NoCs as
+            // the plain path (the writer gathers rows [0, half) of the same reserved block).
+            const uint32_t valid = chunk == 0 ? nv0 : ((nv - base) < k_chunk ? (nv - base) : k_chunk);
+            if (chunk == 0) {
+                k_cb.reserve_back(k_chunk);
+                const uint32_t k_write_ptr = k_cb.get_write_ptr();
+                const uint32_t half = valid >> 1;
+                kreq_cb.reserve_back(1);
+                {
+                    volatile tt_l1_ptr uint32_t* request =
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(kreq_cb.get_write_ptr());
+                    request[sparse_sdpa::gather_request::BASE] = base;
+                    request[sparse_sdpa::gather_request::SPLIT] = half;
+                    request[sparse_sdpa::gather_request::IS_LAST] = chunk == n_active - 1;
+                    request[sparse_sdpa::gather_request::DST_L1] = k_write_ptr;
+                    request[sparse_sdpa::gather_request::KIND] = sparse_sdpa::gather_request::KIND_WINDOW;
+                }
+                kreq_cb.push_back(1);
+                sparse_sdpa::trid_ring_gather<false, 1, 1, 0, 0, sparse_sdpa::K_TRID_RING>(
+                    noc, kvw, k_write_ptr, idx_ptr, base, half, valid, k_row_bytes, 0);
+                kack_cb.wait_front(1);
+                kack_cb.pop_front(1);
+                if (valid < k_chunk) {
+                    noc.async_write_zeros(k_cb, (k_chunk - valid) * k_row_bytes, {.offset_bytes = valid * k_row_bytes});
+                    noc.write_zeros_l1_barrier();
+                }
+                k_cb.push_back(k_chunk);
+            } else {
+                kf_cb.reserve_back(k_chunk);
+                const uint32_t kf_write_ptr = kf_cb.get_write_ptr();
+                const uint32_t half = valid >> 1;
+                kreq_cb.reserve_back(1);
+                {
+                    volatile tt_l1_ptr uint32_t* request =
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(kreq_cb.get_write_ptr());
+                    request[sparse_sdpa::gather_request::BASE] = base;
+                    request[sparse_sdpa::gather_request::SPLIT] = half;
+                    request[sparse_sdpa::gather_request::IS_LAST] = chunk == n_active - 1;
+                    request[sparse_sdpa::gather_request::DST_L1] = kf_write_ptr;
+                    request[sparse_sdpa::gather_request::KIND] = sparse_sdpa::gather_request::KIND_BFP4;
+                }
+                kreq_cb.push_back(1);
+                sparse_sdpa::trid_ring_gather<false, 1, 1, 0, 0, sparse_sdpa::K_TRID_RING>(
+                    noc, kv, kf_write_ptr, idx_ptr, base, half, valid, kf_row_bytes, kv_batch_page_offset);
+                kack_cb.wait_front(1);
+                kack_cb.pop_front(1);
+                if (valid < k_chunk) {
+                    noc.async_write_zeros(
+                        kf_cb, (k_chunk - valid) * kf_row_bytes, {.offset_bytes = valid * kf_row_bytes});
+                    noc.write_zeros_l1_barrier();
+                }
+                kf_cb.push_back(k_chunk);
             }
 #elif defined(SPARSE_SDPA_KV_WINDOW)
             // chunk 0: the window's bf16 rows (kv_window, its own sentinel tail), chunks >= 1: the bf16 kv rows; both

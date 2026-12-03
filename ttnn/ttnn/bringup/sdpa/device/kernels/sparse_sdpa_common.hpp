@@ -203,7 +203,8 @@ enum : uint32_t {
 }  // namespace compute_ct_arg
 
 // The index list is [window k_chunk | top-k], each part with its own sentinel tail, chunk 0 read from kv_window:
-// ROW_BFP4 (bfloat4_b records after the window) and KV_WINDOW (BF16 kv rows after a bf16 window; fork option).
+// ROW_BFP4 (bfloat4_b records after the window) and KV_WINDOW (BF16 kv rows after a bf16 window; fork option; with
+// KV_WINDOW_FP8: FP8_E4M3 kv rows after the bf16 window).
 #if defined(SPARSE_SDPA_ROW_BFP4) || defined(SPARSE_SDPA_KV_WINDOW)
 #define SPARSE_SDPA_SPLIT_WINDOW 1
 #endif
@@ -214,12 +215,23 @@ enum : uint32_t {
 namespace row_bfp4_ct_arg {
 enum : uint32_t { CB_K4_RM = 0, CB_K4, K_CHUNK, CB_K4_REC, COUNT, CB_K8_RM = COUNT, CB_K8, COUNT_BFP8 };
 }
+// SPARSE_SDPA_KV_WINDOW_FP8 (fork option, with SPARSE_SDPA_KV_WINDOW; pone kern D2): an FP8_E4M3 kv (the history rows,
+// K_DIM bytes a row) after a bf16 kv_window. The top-k chunks are gathered into their own row CB (cb_kf_rm, fp8) and
+// tilized from there into the same bf16 K tiles as the window chunk (fp8 -> bf16 is exact). One extra compile-time arg
+// after the END of each block (reader / writer / compute): that CB's id.
+namespace kv_window_fp8_ct_arg {
+enum : uint32_t { CB_KF_RM = 0, COUNT };
+}
 #if defined(SPARSE_SDPA_ROW_BFP4) && defined(SPARSE_SDPA_WINDOW_BFP8)
 constexpr uint32_t ROW_BFP4_CT_COUNT = row_bfp4_ct_arg::COUNT_BFP8;
 constexpr uint32_t ROW_BFP4_COMMON_COUNT = 1;  // the window's address, after each kernel's fixed common args
 #elif defined(SPARSE_SDPA_ROW_BFP4)
 constexpr uint32_t ROW_BFP4_CT_COUNT = row_bfp4_ct_arg::COUNT;
 constexpr uint32_t ROW_BFP4_COMMON_COUNT = 1;  // the kv_window address, after each kernel's fixed common args
+#elif defined(SPARSE_SDPA_KV_WINDOW) && defined(SPARSE_SDPA_KV_WINDOW_FP8)
+// FP8_E4M3 kv + a bf16 kv_window: the fp8 row CB's id, the window's address after the common args
+constexpr uint32_t ROW_BFP4_CT_COUNT = kv_window_fp8_ct_arg::COUNT;
+constexpr uint32_t ROW_BFP4_COMMON_COUNT = 1;
 #elif defined(SPARSE_SDPA_KV_WINDOW)
 // BF16 kv + a bf16 kv_window (fork option): no extra compile-time args, the window's address after the common args
 constexpr uint32_t ROW_BFP4_CT_COUNT = 0;

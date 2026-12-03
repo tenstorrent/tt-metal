@@ -53,7 +53,11 @@ enum SparseCB : uint32_t {
     cb_k8_rm,           // bfloat8_b window only: the window chunk's staging block [exponents | bytes]
     cb_k8,              // bfloat8_b window only: the window chunk's K as bfloat8_b tiles [Skt, DHt]
     cb_k4_rec,          // ROW_BFP4 only: scratch for a chunk's whole row records (one DRAM read a row)
-    cb_count
+    cb_count,
+    // KV_WINDOW_FP8 only (FP8_E4M3 kv + a bf16 kv_window): the top-k chunk's fp8 rows (row-major, K_DIM bytes a row),
+    // tilized into the bf16 cb_k_in. ROW_BFP4's staging id: the two modes are exclusive, and the tilize helper takes
+    // CB ids < 32 only.
+    cb_kf_rm = cb_k4_rm,
 };
 
 tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::create_descriptor(
@@ -88,9 +92,15 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     const bool window_bfp8 = window != nullptr && window->dtype() == DataType::UINT8;
     // bfloat8_b window blocks (32 consecutive rows a page): two NoC reads a block instead of two a row
     const bool window_blocks = window_bfp8 && window->logical_shape()[-1] == ::sparse_sdpa::window_block_bytes(k_dim);
-    const uint32_t kv_elem_bytes = window_bfp8 ? 2u : row_bfp4 ? window->element_size() : t.kv.element_size();
+    // KV_WINDOW_FP8 (fork option, pone kern D2): FP8_E4M3 kv rows (chunks >= 1) after a bf16 kv_window (chunk 0). The
+    // window owns the plain path's cb_k_rm / k_row_bytes (bf16) and the bf16 cb_k_in; the fp8 rows land in their own
+    // row CB (cb_kf_rm, UnpackToDestFp32) and are tilized into the same bf16 cb_k_in (exact)
+    const bool kv_window_fp8 = !row_bfp4 && t.kv_window.has_value() && t.kv.dtype() == DataType::FP8_E4M3;
+    const uint32_t kv_elem_bytes = window_bfp8                   ? 2u
+                                   : (row_bfp4 || kv_window_fp8) ? window->element_size()
+                                                                 : t.kv.element_size();
     // KV_WINDOW (fork option): BF16 kv rows after a bf16 kv_window (chunk 0); the plain path's CBs for both, the
-    // window's accessor and address where ROW_BFP4 puts them (SPARSE_SDPA_KV_WINDOW)
+    // window's accessor and address where ROW_BFP4 puts them (SPARSE_SDPA_KV_WINDOW). Also set with KV_WINDOW_FP8.
     const bool kv_window_bf16 = !row_bfp4 && t.kv_window.has_value();
     const Tensor* split_window = row_bfp4 ? window : (kv_window_bf16 ? &t.kv_window.value() : nullptr);
 
@@ -108,9 +118,9 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     // For fp8 K, cb_k_in is bfp8_b (fp8->bfp8 is near-lossless): it halves cb_k_in's L1 footprint vs bf16
     // and both matmuls read it directly (the HW within-face transpose works on block-float). The compute
     // kernel restores the bf16 unpack srcA / pack formats after each per-chunk K tilize (see comments there).
-    const tt::DataFormat native_kv_df =
-        window_bfp8 ? tt::DataFormat::Float16_b
-                    : tt::tt_metal::datatype_to_dataformat_converter(row_bfp4 ? window->dtype() : t.kv.dtype());
+    const tt::DataFormat native_kv_df = window_bfp8 ? tt::DataFormat::Float16_b
+                                                    : tt::tt_metal::datatype_to_dataformat_converter(
+                                                          (row_bfp4 || kv_window_fp8) ? window->dtype() : t.kv.dtype());
     const bool kv_storage_is_fp8 = native_kv_df == tt::DataFormat::Fp8_e4m3;
     const bool plain_kv_is_fp8 = !scaled_kv && kv_storage_is_fp8;
     // When K arrives as fp8, tilize it into bfp8_b cb_k_in (fp8->bfp8 is near-lossless, PCC 0.99998) to
@@ -230,6 +240,9 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
            tt::DataFormat::Bfp8_b);
         cb(cb_k8, tt::tile_size(tt::DataFormat::Bfp8_b), Skt * DHt, tt::DataFormat::Bfp8_b);
     }
+    if (kv_window_fp8) {  // a top-k chunk's fp8 rows (K_DIM bytes each), as the plain FP8 path's cb_k_rm
+        cb(cb_kf_rm, k_dim * t.kv.element_size(), k_chunk, tt::DataFormat::Fp8_e4m3);
+    }
 
     if (use_attention_sink) {
         cb(cb_attention_sink, tile_bytes, Sqt, bf);
@@ -279,6 +292,11 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     if (row_bfp4) {
         reader_ct.insert(reader_ct.end(), row_bfp4_ct.begin(), row_bfp4_ct.end());
     }
+    // KV_WINDOW_FP8: the fp8 row CB's id (kv_window_fp8_ct_arg order; reader / writer / compute)
+    const std::vector<uint32_t> kv_window_fp8_ct = {cb_kf_rm};
+    if (kv_window_fp8) {
+        reader_ct.insert(reader_ct.end(), kv_window_fp8_ct.begin(), kv_window_fp8_ct.end());
+    }
     // kv (the K cache) uses a RUNTIME tensor shape: its T dimension (the cache length) is passed as common
     // runtime args, NOT compile-time args, so changing T reuses the same program (no recompile). q/indices
     // stay compile-time — their dims define the program. The accessor's runtime metadata is the same on
@@ -303,6 +321,9 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
         "sparse_sdpa writer compile-time argument layout is out of sync");
     if (row_bfp4) {
         writer_ct.insert(writer_ct.end(), row_bfp4_ct.begin(), row_bfp4_ct.end());
+    }
+    if (kv_window_fp8) {
+        writer_ct.insert(writer_ct.end(), kv_window_fp8_ct.begin(), kv_window_fp8_ct.end());
     }
     std::vector<uint32_t> writer_crt;
     tt::tt_metal::TensorAccessorArgs(output.buffer()).append_to(writer_ct, writer_crt);
@@ -393,6 +414,9 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
         compute_ct.push_back(cb_k8);
         compute_ct.push_back(cb_k8_rm);
     }
+    if (kv_window_fp8) {
+        compute_ct.insert(compute_ct.end(), kv_window_fp8_ct.begin(), kv_window_fp8_ct.end());
+    }
 
     tt::tt_metal::KernelDescriptor compute_desc;
     compute_desc.kernel_source = kdir + "compute/sparse_sdpa_compute.cpp";
@@ -425,6 +449,9 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     if (kv_window_bf16) {
         for (auto* k : {&reader_desc, &writer_desc, &compute_desc}) {
             k->defines.emplace_back("SPARSE_SDPA_KV_WINDOW", "1");
+            if (kv_window_fp8) {
+                k->defines.emplace_back("SPARSE_SDPA_KV_WINDOW_FP8", "1");
+            }
         }
     }
     // fp8 inputs must unpack into a 32-bit dest (fp8 -> fp32 in DEST, then packed to bfp8 cb_*_in).
@@ -432,6 +459,9 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
         NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
     if (kv_storage_is_fp8) {
         unpack_to_dest_mode[cb_k_rm] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+    }
+    if (kv_window_fp8) {  // the fp8 top-k rows (cb_k_rm holds the bf16 window there)
+        unpack_to_dest_mode[cb_kf_rm] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
     }
     if (q_is_fp8) {
         unpack_to_dest_mode[cb_q_rm] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
