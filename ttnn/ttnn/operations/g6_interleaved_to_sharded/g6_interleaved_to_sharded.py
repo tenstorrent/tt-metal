@@ -57,24 +57,19 @@ def tag_out_scheme(inputs, axes):
     return inputs[0]["out_memory"]["scheme"]
 
 
-def tag_in_buffer(inputs, axes):
-    return inputs[0].get("in_memory", {}).get("buffer", "dram")
-
-
-def tag_out_buffer(inputs, axes):
-    return inputs[0]["out_memory"].get("buffer", "l1")
-
-
-def tag_dtype_change(inputs, axes):
-    """none: output dtype = input dtype; float_cast: between bfloat16 / float32 / bfloat8_b (TILE)."""
-    out_dtype = inputs[0].get("output_dtype")
-    if out_dtype is None or out_dtype == inputs[0]["dtype"]:
+# Buffer placement (DRAM / L1 in and out) is not a registry axis: every value is supported, and an
+# extra tagger would rename every golden cell id. The dtype change is checked in validate() below.
+def _dtype_change(scenario):
+    """none: output dtype = input dtype; float_cast: between bfloat16 / float32 / bfloat8_b."""
+    out_dtype = scenario.get("output_dtype")
+    if out_dtype is None or out_dtype == scenario["dtype"]:
         return "none"
-    if inputs[0]["dtype"] in _FLOAT_DTYPES and out_dtype in _FLOAT_DTYPES:
+    if scenario["dtype"] in _FLOAT_DTYPES and out_dtype in _FLOAT_DTYPES:
         return "float_cast"
     return "other_cast"
 
 
+_SUPPORTED_DTYPE_CHANGES = ("none", "float_cast")
 _FLOAT_DTYPES = (ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b)
 
 INPUT_TAGGERS = {
@@ -83,9 +78,6 @@ INPUT_TAGGERS = {
     "rank": tag_rank,
     "alignment": tag_alignment,
     "out_scheme": tag_out_scheme,
-    "in_buffer": tag_in_buffer,
-    "out_buffer": tag_out_buffer,
-    "dtype_change": tag_dtype_change,
 }
 
 
@@ -100,9 +92,6 @@ SUPPORTED = {
     "rank": [1, 2, 3, 4, 5],
     "alignment": ["tile_aligned", "h_non_aligned", "w_non_aligned"],
     "out_scheme": ["width_sharded", "height_sharded", "block_sharded"],
-    "in_buffer": ["dram", "l1"],
-    "out_buffer": ["l1", "dram"],
-    "dtype_change": ["none", "float_cast"],
 }
 
 
@@ -247,6 +236,12 @@ def validate(input_tensor, memory_config, output_dtype=None):
     for axis, allowed in SUPPORTED.items():
         if axes[axis] not in allowed:
             raise UnsupportedAxisValue(f"g6_interleaved_to_sharded: {axis}={axes[axis]!r} not in SUPPORTED {allowed}")
+
+    change = _dtype_change(inputs[0])
+    if change not in _SUPPORTED_DTYPE_CHANGES:
+        raise UnsupportedAxisValue(
+            f"g6_interleaved_to_sharded: dtype change {inputs[0]['dtype']} -> {output_dtype} ({change}) not supported"
+        )
 
     for cell in EXCLUSIONS:
         if all(axes.get(key) == value for key, value in cell.items()):

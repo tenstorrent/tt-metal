@@ -143,3 +143,18 @@ No SUPPORTED change.
 - The A/B against stock on the production scenarios shows no case that was faster before and is slower now; list the cases that tie or lose in the changelog.
 
 **Outcome**: fallback removed; owner-fetch (TILE → L1 height/width/block) + new gather path (dtype change, ROW_MAJOR, DRAM shards). 104-case replay vs ttnn green; ttnn's own tests through the shim: 734 calls, 0 refusals. A/B vs stock: every case faster (p1 736 vs 1439 ns; worst 0.92x on block 512x512 L1).
+
+
+### [x] Refinement 3b — g6_interleaved_to_sharded answers every ttnn.interleaved_to_sharded call itself (no native fallback) (debug: fix gate violations)
+
+**Goal**: fix the hard violation from Refinement 3 so the completion gate's three bullets hold.
+
+**Verifier notes** (mechanical, from the harness completion gate):
+
+```
+Bullet 3 FAIL: REGRESSION — prior-passing golden cells no longer pass (responsible cells 6/6). A prior-passing cell that failed, hung, or never ran (suite hung before reaching it) is a regression.
+```
+
+**Done when**: the gate passes — zero hangs in SUPPORTED, acceptance + refinement tests pass, golden majority with no regression.
+
+**Outcome**: the 6 "regressed" golden cells were renamed, not broken: the three registry axes Refinement 3 added (`in_buffer`, `out_buffer`, `dtype_change`) entered every golden parametrize id, so the phase-0 ids never ran. The axes left INPUT_TAGGERS/SUPPORTED (every buffer placement is supported; the dtype-change refusal is now an inline check in validate()); golden ids equal phase 0 again, 13/13 pass, unit dir 315 pass.

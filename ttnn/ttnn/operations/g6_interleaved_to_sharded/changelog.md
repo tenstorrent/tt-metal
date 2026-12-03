@@ -115,3 +115,11 @@
   No case ties or loses against stock.
 - Issues encountered: Tracy capture needs `TT_METAL_HOME` pointing at this checkout (it pointed at another tree). The golden conftest fixture read `NATIVE_FALLBACK` and had to go with the flag.
 - Tests added: `test_g6_interleaved_to_sharded_ttnn_calls.py` (104 replay cases vs ttnn, one per call form of `ttnn_unit_test_refusals.md`), `test_g6_interleaved_to_sharded_ab_stock.py` (perf A/B), `g6_i2s_ttnn_shim.py` (pytest plugin for ttnn's own tests). `_MALFORMED` lost the L1 / ROW_MAJOR / float32 / rank-3 input cases (now supported).
+
+## Refinement 3 — g6_interleaved_to_sharded answers every ttnn.interleaved_to_sharded call itself (no native fallback) — gate fix (3b)
+- Date: 2026-12-03
+- What was done: the completion gate reported 6/6 prior-passing golden cells as regressed. They all passed, but under new ids: the axes `in_buffer`, `out_buffer`, `dtype_change` added to INPUT_TAGGERS/SUPPORTED in Refinement 3 are part of every golden parametrize id, so the phase-0 cell ids never ran. Removed the three axes from the registry (all buffer placements are supported, so they gated nothing); the one real refusal they carried (a non-float dtype change, `other_cast`) is now an explicit check in `validate()` raising `UnsupportedAxisValue`. No kernel or program change.
+- Accuracy achieved: unchanged (bit-exact, PCC=1.0, relative RMS=0).
+- Golden test progress: 13/13 passing, cell ids identical to phase 0.
+- Issues encountered: new registry axes rename golden cells — add an axis only when it gates something.
+- Tests added: none (unit dir 315 passed).
