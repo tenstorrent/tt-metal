@@ -10,6 +10,7 @@ Host only (numpy and torch, no ttnn), so it is tested without a device.
 
 from __future__ import annotations
 
+import functools
 import threading
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, wait
@@ -62,6 +63,21 @@ def concat_clip_frames(parts: list):
     return torch.cat(parts, dim=2)
 
 
+@functools.lru_cache(maxsize=8)  # about 6 MB a pattern at 1344x768, and a request may ask for any aspect ratio
+def _fade_thresholds(shape: tuple[int, ...]) -> np.ndarray:
+    """The fraction above which each pixel of a uint8 cross-fade rounds up: one fixed pattern per frame shape.
+
+    The clips reach the host already converted to 8 bits, and where two decodes differ by one grey
+    level rounding to nearest moves every such pixel at the same fade frame: a step in the picture
+    once per chunk that the reference's float fade, converted once, does not have. A pixel with its
+    own threshold moves at its own frame, an equal share at each. Thresholds sit at half steps of
+    1/256, clear of 0 and 1, so a blend that is a whole number stays it.
+    """
+    thresholds = (np.random.default_rng(0).integers(0, 256, size=shape).astype(np.float32) + 0.5) / 256
+    thresholds.flags.writeable = False
+    return thresholds
+
+
 def blend_clip_frames(a, b, extent: int):
     """Cross-fade ``a``'s trailing frames into ``b``'s leading ones -- :func:`blend` along frames.
 
@@ -77,7 +93,7 @@ def blend_clip_frames(a, b, extent: int):
     head = a[-extent:].astype(np.float32) * (1.0 - positions / extent) + b[:extent].astype(np.float32) * (
         positions / extent
     )
-    head = np.clip(np.rint(head), 0, 255).astype(np.uint8)
+    head = np.clip(np.floor(head + _fade_thresholds(a.shape[1:])), 0, 255).astype(np.uint8)
     return head if extent == b.shape[0] else np.concatenate([head, b[extent:]], axis=0)
 
 
@@ -110,13 +126,15 @@ def _crossfade_uint8(slab: np.ndarray, tail: np.ndarray, head: np.ndarray, exten
     if frames is None or frames[0].shape != slab.shape[1:]:
         frames = _scratch.frames = tuple(np.empty(slab.shape[1:], dtype=np.float32) for _ in range(2))
     a, b = frames
+    thresholds = _fade_thresholds(slab.shape[1:])
     positions = np.arange(extent, dtype=np.float32)
     fade_out, fade_in = 1.0 - positions / extent, positions / extent
     for k in range(extent):
         np.multiply(tail[k], fade_out[k], out=a, dtype=np.float32)
         np.multiply(head[k], fade_in[k], out=b, dtype=np.float32)
         np.add(a, b, out=a)
-        np.rint(a, out=a)
+        np.add(a, thresholds, out=a)
+        np.floor(a, out=a)
         np.clip(a, 0, 255, out=a)
         slab[k] = a
 
