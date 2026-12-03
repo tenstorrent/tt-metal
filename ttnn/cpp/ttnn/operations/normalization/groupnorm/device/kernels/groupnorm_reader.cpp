@@ -7,6 +7,8 @@
 // Once per kernel, after block 0's last pass-1 push: group map and the affine map ring zeroed by NoC writes (one
 // tile from MEM_ZEROS, then whole-tile self-copies of it), then the map's one-hot halfword stores. On unit roots,
 // MEM_ZEROS writes over cb_group_shift at the first pilot step (only its row 0 is rewritten per block).
+// GN_MAP_ALIASED (sharded): the group map is the start of the affine map ring, so the affine maps are built only after
+// compute pops the map (its one collapse) and the map's ones are zeroed again.
 // Per block (one unit = image n, channel slice s, rows [row_start, row_start + rows_core)):
 //   pilot : image row 0 of the slice -> staging -> cb_pilot_rows (row 0: -k, k the shift of each lane's group;
 //           pass 1 accumulates x + (-k)) and, on the unit root, cb_group_shift (lane g = +k of group g, row 0
@@ -237,6 +239,15 @@ void kernel_main() {
         IN_BFP8 ? (IN_TILE_BYTES == BFP8_EXP_BYTES + 1024 && !IS_RM && !SHARDED) : (IN_ELEM == 2 || IN_ELEM == 4),
         "bf16 or Float32 input, or bfloat8_b TILE interleaved");
     static_assert(AFF_ELEM == 2 || AFF_ELEM == 4, "bf16 or Float32 affine maps");
+    // GN_MAP_ALIASED: the group map shares cb_gamma_rows' first W bf16 tiles (planner Plan::map_aliased). A define, so
+    // other binaries are unchanged.
+#ifdef GN_MAP_ALIASED
+    constexpr bool MAP_ALIASED = true;
+#else
+    constexpr bool MAP_ALIASED = false;
+#endif
+    static_assert(
+        !MAP_ALIASED || (SHARDED && HAS_GAMMA), "the group map is aliased onto a sharded core's gamma map only");
     static_assert(!AFF_BFP8 || (AFF_TILE && AFF_ELEM == 2), "bfloat8_b gamma / beta: TILE, decoded into bf16 maps");
     static_assert(
         !SHARDED || ((IN_ELEM == 2 || F32_IN) && !AFF_TILE),
@@ -377,6 +388,27 @@ void kernel_main() {
         });
         cb_push_back(cb_group_map, W);
     };
+
+#ifdef GN_MAP_ALIASED
+    // Wait until compute pops the group map, then put its ones back to zero, so the gamma / beta maps built over the
+    // same bytes have zeros off their own positions. The map CB spans the whole cb_gamma_rows allocation, so waiting
+    // for W free pages would not wait at all: wait for every page.
+    auto release_map = [&](uint32_t l0, uint32_t off0, uint32_t vc) {
+        MaybeDeviceZoneScope("r_map_release");
+        constexpr uint32_t AMAP_TILES = (HAS_BETA ? 2 : 1) * W;
+        constexpr uint32_t MAP_CB_PAGES = AMAP_TILES * AMAP_TILE_BYTES / BF16_TILE_BYTES;
+        cb_reserve_back(cb_group_map, MAP_CB_PAGES);
+        volatile tt_l1_ptr uint16_t* map = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_gamma_rows));
+        for_each_run(l0, off0, vc, [&](uint32_t v, uint32_t ve, uint32_t lane, uint32_t) {
+            const uint32_t r = v & 31;
+            volatile tt_l1_ptr uint16_t* p =
+                map + (v >> 5) * 1024 + ((r >> 4) * 2 + (lane >> 4)) * 256 + (r & 15) * 16 + (lane & 15);
+            for (uint32_t i = 0, n = ve - v; i < n; ++i) {
+                p[i * 16] = 0;
+            }
+        });
+    };
+#endif
 
     // ---------------- Shift rows from kv: lane v -> k of its group lane ----------------
     // cb_pilot_rows (bf16): -k (sign bit flipped: exact), the srcB operand of pass 1's x + (-k), a row broadcast:
@@ -715,6 +747,9 @@ void kernel_main() {
         // build instead of in front of the affine build.
         issue_affine_reads(sh_xs, sh_vc);
         build_map(sh_l0, sh_off0, sh_vc);
+#ifdef GN_MAP_ALIASED
+        release_map(sh_l0, sh_off0, sh_vc);
+#endif
         build_affine(sh_xs, sh_l0, sh_off0, sh_vc);
 
         if constexpr (IS_RM && !OPS) {

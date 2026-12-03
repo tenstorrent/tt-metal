@@ -147,6 +147,9 @@ ProgramDescriptor GroupNormProgramFactory::create_descriptor(
     const auto& fmt = plan.fmt;
     TT_FATAL(output.dtype() == input.dtype(), "group_norm: output dtype must be the input dtype");
     TT_FATAL(!plan.in_place || output.buffer() == input.buffer(), "group_norm: in place writes the input");
+    TT_FATAL(
+        !plan.map_aliased || (plan.sharded && plan.has_gamma && plan.NSEG == 1),
+        "group_norm: the group map is aliased onto the gamma map only on a sharded core with one image segment");
 
     const uint32_t W = plan.W, T = plan.T, R = plan.R, h = plan.h;
     const bool is_rm = plan.is_rm, sharded = plan.sharded;
@@ -210,7 +213,9 @@ ProgramDescriptor GroupNormProgramFactory::create_descriptor(
         W * F32_TILE_BYTES,
         cores,
         {{cb::SUMSQ_ACC, {f32_df, F32_TILE_BYTES}}, {cb::CHAN_WORK, {f32_df, F32_TILE_BYTES}}}));
-    desc.cbs.push_back(plain_cb(W * BF16_TILE_BYTES, cores, {{cb::GROUP_MAP, {bf16_df, BF16_TILE_BYTES}}}));
+    if (!plan.map_aliased) {
+        desc.cbs.push_back(plain_cb(W * BF16_TILE_BYTES, cores, {{cb::GROUP_MAP, {bf16_df, BF16_TILE_BYTES}}}));
+    }
     // SFPU shift: the pilot rows hold a Float32 k (compute copies them to DEST; planner::pilot_tile_bytes).
     const uint32_t pilot_tile = planner::pilot_tile_bytes(plan.sfpu_shift);
     desc.cbs.push_back(
@@ -218,10 +223,19 @@ ProgramDescriptor GroupNormProgramFactory::create_descriptor(
     desc.cbs.push_back(plain_cb(BF16_TILE_BYTES, cores, {{cb::NEG_ONE, {bf16_df, BF16_TILE_BYTES}}}));
     desc.cbs.push_back(plain_cb(F32_TILE_BYTES, cores, {{cb::GROUP_SHIFT, {f32_df, F32_TILE_BYTES}}}));
     if (hg != 0) {
-        desc.cbs.push_back(plain_cb(
+        CBDescriptor gamma_rows = plain_cb(
             (hg + hb) * W * fmt.amap_tile,
             cores,
-            {{cb::GAMMA_ROWS, {datatype_to_dataformat_converter(fmt.amap_dtype), fmt.amap_tile}}}));
+            {{cb::GAMMA_ROWS, {datatype_to_dataformat_converter(fmt.amap_dtype), fmt.amap_tile}}});
+        if (plan.map_aliased) {
+            // The group map over the first W bf16 tiles (amap_tile >= BF16_TILE_BYTES, so they fit). The kernels
+            // hand the bytes over (GN_MAP_ALIASED): the reader builds the gamma / beta maps after compute pops the map.
+            gamma_rows.format_descriptors.push_back(CBFormatDescriptor{
+                .buffer_index = static_cast<uint8_t>(cb::GROUP_MAP),
+                .data_format = bf16_df,
+                .page_size = BF16_TILE_BYTES});
+        }
+        desc.cbs.push_back(std::move(gamma_rows));
     }
     desc.cbs.push_back(plain_cb(2 * NSEG * F32_TILE_BYTES, cores, {{cb::LOCAL_PARTIALS, {f32_df, F32_TILE_BYTES}}}));
     desc.cbs.push_back(
@@ -451,6 +465,10 @@ ProgramDescriptor GroupNormProgramFactory::create_descriptor(
         k.compile_time_args = reader_ct;
         k.config = DataMovementConfigDescriptor{
             .processor = DataMovementProcessor::RISCV_1, .noc = sw != 0 ? NOC::NOC_1 : NOC::NOC_0};
+        // Defines, not compile-time args (as GN_PAD_HR): plans without the alias keep their kernel binaries.
+        if (plan.map_aliased) {
+            k.defines.emplace_back("GN_MAP_ALIASED", "1");
+        }
         reader_kernels.push_back(std::move(k));
     }
     std::vector<KernelDescriptor> writer_kernels;
@@ -504,6 +522,9 @@ ProgramDescriptor GroupNormProgramFactory::create_descriptor(
         // binaries are unchanged.
         if (plan.pad_hr != 0) {
             k.defines.emplace_back("GN_PAD_HR", std::to_string(plan.pad_hr));
+        }
+        if (plan.map_aliased) {
+            k.defines.emplace_back("GN_MAP_ALIASED", "1");
         }
         compute_kernels.push_back(std::move(k));
     }

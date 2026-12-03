@@ -399,7 +399,8 @@ ttsl::hash::hash_t GroupNormDeviceOperation::compute_program_hash(
         p.gather_rows,
         p.exact_moments,
         p.sfpu_shift,
-        p.in_depth);
+        p.in_depth,
+        p.map_aliased);
     return hash;
 }
 

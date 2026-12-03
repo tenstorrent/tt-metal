@@ -186,6 +186,14 @@ constexpr uint32_t OP_PAD_END = gn_args::OP_PAD_END;
 constexpr uint32_t PAD_HR = GN_PAD_HR;
 static_assert(PAD_HR < 32, "PAD_HR: valid rows of a partial tile row");
 static_assert(PAD_HR == 0 || (SHARDED && OPS && !IS_RM), "pad rows are excluded on the TILE sharded ops path only");
+// The group map shares cb_gamma_rows' first bytes (planner Plan::map_aliased): popped right after its only read, the
+// collapse, so the reader can build the gamma / beta maps over it. A define, so other binaries are unchanged.
+#ifdef GN_MAP_ALIASED
+constexpr bool MAP_ALIASED = true;
+#else
+constexpr bool MAP_ALIASED = false;
+#endif
+static_assert(!MAP_ALIASED || (SHARDED && HAS_GAMMA), "the group map is aliased onto a sharded core's gamma map only");
 constexpr uint32_t T = CHUNK_HT * W;
 // Tiles per DEST window of the pass-2 chain a*x - b': each element runs over the whole window, so its FPU init is paid
 // once per window, not per tile. The chain clamps it to DEST.
@@ -1311,9 +1319,9 @@ ALWI void normalize_untilize_chunk(uint32_t rows_valid, bool centred) {
     cb_pop_front(x_cb, T);
 }
 
-// Collapse: [1 x W] per-channel row x the map [W x 1] (in1, resident, never popped) -> one tile. The matmul keeps
-// rows apart, so the sums row adds the channel lanes' hi values and row PARTIAL_LO_ROW their lo values; the
-// post-compute re-splits the sums row for the root's tf32 sender sum (split_hi_lo_vector), or (GATHER_ROWS == 1)
+// Collapse: [1 x W] per-channel row x the map [W x 1] (in1, resident; popped only by MAP_ALIASED) -> one tile. The
+// matmul keeps rows apart, so the sums row adds the channel lanes' hi values and row PARTIAL_LO_ROW their lo values;
+// the post-compute re-splits the sums row for the root's tf32 sender sum (split_hi_lo_vector), or (GATHER_ROWS == 1)
 // folds the lo row back into it; without EXACT_MOMENTS the row is the plain fp32 sum of tf32 lanes (no post-compute).
 ALWI void collapse_with_map(CircularBuffer& in0, CircularBuffer& map, CircularBuffer& out) {
     matmul_block<
@@ -1575,6 +1583,9 @@ void kernel_main() {
                 }
             }
             cb_pop_front(cb_input_tiles, ring_tiles);
+            if constexpr (MAP_ALIASED) {
+                cb_pop_front(cb_group_map, W);  // every segment has collapsed: the reader may overwrite the map
+            }
             // cb_pilot_rows stays: the centred normalize reads -k in pass 2 (popped at the end).
         }
         if constexpr (IS_ROOT) {
@@ -1702,6 +1713,11 @@ void kernel_main() {
             // [1 x W] per-channel row x [W x 1] map -> one tile; row 0 holds the G_core group lanes.
             collapse_with_map(chan_scale_cb, map_cb, local_partials_cb);
             collapse_with_map(chan_work_cb, map_cb, local_partials_cb);
+        }
+        if constexpr (MAP_ALIASED) {
+            // A sharded core runs one block, so this is the map's last read. Popped before the pre-tilize below,
+            // which waits on the reader's pass-2 credits, and the reader issues those only after it has seen this pop.
+            cb_pop_front(cb_group_map, W);
         }
 
         // RM stall shadow: tilize the first pass-2 re-read chunk before blocking on the combine.

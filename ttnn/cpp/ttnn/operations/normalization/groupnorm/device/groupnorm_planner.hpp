@@ -116,6 +116,10 @@ struct Plan {
     // TILE sharded with H*W % 32 != 0: the valid rows of an image's last tile row (compute GN_PAD_HR), else 0. The
     // shard geometry walks the padded rows ceil(HW / 32) * 32; HW stays the logical count the statistics divide by.
     uint32_t pad_hr = 0;
+    // Sharded, with gamma or beta, one image segment per core: the group map shares the first W bf16 tiles of
+    // cb_gamma_rows. Compute reads the map at its one collapse and pops it; the reader then clears the map's ones and
+    // builds the gamma / beta maps there. Only planned when no plan with a separate group map fits L1.
+    bool map_aliased = false;
     Formats fmt;
 };
 

@@ -87,6 +87,7 @@ struct Footprint {
     int64_t NU = 1, NSEG = 1, pilot_cols = 1;
     int64_t in_depth = D_IN;
     bool sfpu_shift = false;
+    bool map_aliased = false;  // Plan::map_aliased: the group map takes no L1 of its own
 };
 
 int64_t footprint_bytes(const Footprint& f, const Formats& fmt) {
@@ -103,7 +104,7 @@ int64_t footprint_bytes(const Footprint& f, const Formats& fmt) {
         ring = gn_input_ring_pages(f.T, f.K_alloc, f.stream, f.is_rm, f.in_depth);
     }
     const int64_t in_pages = ((f.is_rm && !f.sharded) ? D_RM * f.T : 0) + ring + f.stage_pages;
-    const int64_t bf16_pages = 1 + f.W;  // -1, group map
+    const int64_t bf16_pages = 1 + (f.map_aliased ? 0 : f.W);  // -1, group map
     const int64_t pilot_bytes = f.W * pilot_tile_bytes(f.sfpu_shift);
     const int64_t amap_pages = f.W * (hg + hb);
     const int64_t out_ring = f.sharded ? 0 : (D_OUT * f.T * fmt.in_tile) + OUT_SEQ_BYTES;
@@ -534,7 +535,7 @@ ShardGeom shard_geom(const PlanInputs& in, bool stop_at_lanes = false) {
     return s;
 }
 
-Plan plan_sharded(const PlanInputs& in, int64_t gather_rows, bool sfpu_shift) {
+Plan plan_sharded(const PlanInputs& in, int64_t gather_rows, bool sfpu_shift, bool map_aliased) {
     const ShardGeom s = shard_geom(in);
     const auto& fmt = in.fmt;
     const int64_t R = tt::div_up(gather_rows * s.unit_cores, GN_TILE_DIM);
@@ -554,6 +555,7 @@ Plan plan_sharded(const PlanInputs& in, int64_t gather_rows, bool sfpu_shift) {
     common.NSEG = s.NSEG;
     common.pilot_cols = s.cl_cols;
     common.sfpu_shift = sfpu_shift;
+    common.map_aliased = map_aliased;
     const bool col_mask = s.is_rm && s.vcols.back() < s.sw;
 
     int64_t h_ops = 0, max_ring_rows = 0, stage_pages_rm = 0, fp_ops = 0;
@@ -684,15 +686,30 @@ Plan plan_sharded(const PlanInputs& in, int64_t gather_rows, bool sfpu_shift) {
     p.pilot_cols = static_cast<uint32_t>(s.cl_cols);
     p.fmt = fmt;
     p.gather_rows = static_cast<uint32_t>(gather_rows);
+    p.map_aliased = map_aliased;
     return p;
 }
 
-Plan plan_for(const PlanInputs& in, int64_t gather_rows, int64_t in_depth, bool sfpu_shift) {
+Plan plan_for(const PlanInputs& in, int64_t gather_rows, int64_t in_depth, bool sfpu_shift, bool map_aliased) {
     if (in.sharded) {
         TT_FATAL(!in.out_l1, "group_norm: a sharded input's output keeps the input's shard spec");
-        return plan_sharded(in, gather_rows, sfpu_shift);
+        return plan_sharded(in, gather_rows, sfpu_shift, map_aliased);
     }
+    TT_FATAL(!map_aliased, "group_norm: the group map is aliased on sharded inputs only");
     return plan_interleaved(in, gather_rows, in_depth, sfpu_shift);
+}
+
+// Plan::map_aliased needs a gamma / beta map to share and exactly one collapse before the reader builds that map: a
+// sharded core with one image segment. A geometry the sharded solve refuses is not eligible (the solve raises it).
+bool map_alias_eligible(const PlanInputs& in) {
+    if (!in.sharded || !in.has_gamma) {
+        return false;
+    }
+    try {
+        return shard_geom(in).NSEG == 1;
+    } catch (const PlanNotImplemented&) {
+        return false;
+    }
 }
 
 Plan solve_uncached(const PlanInputs& in) {
@@ -715,17 +732,27 @@ Plan solve_uncached(const PlanInputs& in) {
     if (exact) {
         shifts = in.sharded ? std::vector<bool>{true} : std::vector<bool>{true, false};
     }
-    for (size_t s = 0; s < shifts.size(); ++s) {
-        for (size_t d = 0; d < depths.size(); ++d) {
-            for (size_t i = 0; i < choices.size(); ++i) {
-                try {
-                    Plan p = plan_for(in, choices[i], depths[d], shifts[s]);
-                    p.exact_moments = exact;
-                    p.sfpu_shift = shifts[s];
-                    return p;
-                } catch (const PlanNotImplemented&) {
-                    if (s + 1 == shifts.size() && d + 1 == depths.size() && i + 1 == choices.size()) {
-                        throw;
+    // Last resort, after every choice above: the group map aliased onto cb_gamma_rows saves W bf16 tiles, at the cost
+    // of building the gamma / beta maps only after the collapse. Shapes that plan without it keep their plan;
+    // ineligible shapes raise the same refusal as without it.
+    std::vector<bool> aliases{false};
+    if (map_alias_eligible(in)) {
+        aliases.push_back(true);
+    }
+    for (size_t a = 0; a < aliases.size(); ++a) {
+        for (size_t s = 0; s < shifts.size(); ++s) {
+            for (size_t d = 0; d < depths.size(); ++d) {
+                for (size_t i = 0; i < choices.size(); ++i) {
+                    try {
+                        Plan p = plan_for(in, choices[i], depths[d], shifts[s], aliases[a]);
+                        p.exact_moments = exact;
+                        p.sfpu_shift = shifts[s];
+                        return p;
+                    } catch (const PlanNotImplemented&) {
+                        if (a + 1 == aliases.size() && s + 1 == shifts.size() && d + 1 == depths.size() &&
+                            i + 1 == choices.size()) {
+                            throw;
+                        }
                     }
                 }
             }

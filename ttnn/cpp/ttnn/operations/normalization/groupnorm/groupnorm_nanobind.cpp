@@ -124,6 +124,7 @@ nb::dict plan_group_norm(
     out["sfpu_shift"] = plan.sfpu_shift;
     out["in_depth"] = plan.in_depth;
     out["pad_hr"] = plan.pad_hr;
+    out["map_aliased"] = plan.map_aliased;
     // Whether the call runs the interleaved op on a DRAM copy of its sharded input (the plan above is that run's).
     out["sharded_fallback"] = call.sharded_fallback.has_value();
     return out;
