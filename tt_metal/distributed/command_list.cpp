@@ -375,40 +375,45 @@ void record_prefetcher_pipe_words(
     const Hal& hal,
     const std::vector<std::pair<size_t, const detail::PrefetcherPipeBindingSnapshot*>>& bindings) {
     const auto& program = *captured.trace_node.program;
-    const auto& per_core_pipes = program.get_per_core_prefetcher_pipes();
-    auto identities_on = [&](const CoreRange& cores, uint8_t prefetcher_pipe_id) {
-        std::set<experimental::PrefetcherPipeIdentity> identities;
-        for (const CoreCoord& core : cores) {
-            const auto it = per_core_pipes.find(core);
-            if (it == per_core_pipes.end()) {
+    std::unordered_map<std::string, std::pair<size_t, const detail::PrefetcherPipeBindingSnapshot*>> listed_by_param;
+    for (const auto& [index, binding] : bindings) {
+        listed_by_param.emplace(*binding->param_name, std::pair{index, binding});
+    }
+    auto param_cores_on_slot = [&](const auto& param, uint8_t prefetcher_pipe_id) {
+        CoreRangeSet owned;
+        for (const auto& slot_cores : param.slots) {
+            if (slot_cores.prefetcher_pipe_id != prefetcher_pipe_id) {
                 continue;
             }
-            for (const auto& participant : it->second) {
-                if (participant.prefetcher_pipe_id == prefetcher_pipe_id && participant.is_bound()) {
-                    identities.insert(participant.pipe_identity);
-                }
+            owned = owned.merge(slot_cores.sender_role ? param.bound_pipe_key.sender_cores : slot_cores.cores);
+            if (slot_cores.binds_extra_cores) {
+                owned = owned.merge(program.get_prefetcher_pipe_slot(prefetcher_pipe_id).extra_cores);
             }
         }
-        return identities;
+        return owned;
     };
-    // The word serving the pipes bound to slot prefetcher_pipe_id on cores, or nullopt if none is one of bindings.
+    const auto all_param_names = program.get_registered_prefetcher_pipe_parameter_names();
+    // The word serving slot prefetcher_pipe_id on cores, or nullopt if no listed parameter owns any core there.
     auto make_word = [&](const CoreRange& cores, uint8_t prefetcher_pipe_id, detail::PrefetcherPipeAddress address)
         -> std::optional<std::pair<detail::PrefetcherPipeWord, const detail::PrefetcherPipeBindingSnapshot*>> {
-        const auto identities = identities_on(cores, prefetcher_pipe_id);
         detail::PrefetcherPipeWord word{.address = address};
         const detail::PrefetcherPipeBindingSnapshot* owner = nullptr;
-        std::set<experimental::PrefetcherPipeIdentity> listed;
-        for (const auto& [index, binding] : bindings) {
-            if (identities.contains(binding->identity)) {
-                word.owners.push_back(index);
-                listed.insert(binding->identity);
-                owner = binding;
+        for (const std::string& param_name : all_param_names) {
+            const auto* param = program.get_prefetcher_pipe_parameter(param_name);
+            if (param == nullptr || !param->is_bound() ||
+                !param_cores_on_slot(*param, prefetcher_pipe_id).intersects(cores)) {
+                continue;
+            }
+            if (const auto it = listed_by_param.find(param_name); it != listed_by_param.end()) {
+                word.owners.push_back(it->second.first);
+                owner = it->second.second;
+            } else {
+                word.has_unlisted_owner = true;
             }
         }
         if (owner == nullptr) {
             return std::nullopt;
         }
-        word.has_unlisted_owner = listed.size() != identities.size();
         return std::pair{std::move(word), owner};
     };
 
