@@ -152,7 +152,10 @@ embedder's share is taken out, op by op. CPU only, from the rows task 1161 saved
   feed-forward at level in all seven blocks with op rows). Largest D / A: block 37 audio rows, 0.0382 / 0.0075 = 5.06.
 - conclusion: 'a port difference in attention of block 37 (proposal attached)'.
 - Written this run in `/home/smarton/fasth3/private/lightx2v-text-fwd1/blocks-left/`:
-  `CONCLUSION.txt` (sha256 f339b425...484a1) and `PROPOSAL-attention.txt` (sha256 80750e2c...776a; proposed only).
+  `CONCLUSION.txt` (sha256 83bf6c35485ded181c7794db4de3d556c79f8cb794d03a8e71e29935e4d5a27a) and
+  `PROPOSAL-attention.txt` (sha256 a7409d0dc0171ec6dfa9657c077850c7a872ed3dfc9f71e74ecf7c8469a60367; proposed only). Final wording 20:29 PST.
+- Hand-off: `tt-project/state/runs/4367/result.json` (status done; order o413: progress filed, no receipt, since the
+  port difference is not fixed).
 - Listed only: the device's attention is about 1% small (gain 0.984 to 0.995 on 19 of 20 rows) and scatters 3 to 5
   times more than the authors' bf16; correlation 0.9992 or more in blocks 1 to 49. Reads as a precision setting.
 - Code reading added this run (no run): on the 4x8 mesh the sequence factor is 8 (`pipeline_minimax_h3.py` line
