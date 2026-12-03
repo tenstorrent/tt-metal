@@ -42,8 +42,8 @@ struct KernelBuildJob {
 enum class QueuedBuildState : uint8_t { NotListed, Listed, Building, Built, Failed, Dropped };
 
 struct QueuedBuildsResult {
-    size_t built = 0;    // kernels the queue built: a compiler or a linker ran for the job
-    size_t present = 0;  // jobs that found their kernel built: up to date on disk, or built by this process meanwhile
+    size_t built = 0;    // jobs the stage built (a binary found up to date on disk is reused, as in any build)
+    size_t present = 0;  // jobs whose kernel this process had built meanwhile, for a program that needed it
     size_t failed = 0;   // builds that threw: the program that needs the kernel builds it again and reports
     size_t dropped = 0;  // not built: an input was gone, another thread was building it, or the caller asked
     // "<kernel name>: <first line of the error>" for each failed build.
