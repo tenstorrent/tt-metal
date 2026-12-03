@@ -1,0 +1,18 @@
+CHECK /home/smarton/fasth3/data/t1196/jit at 2026-12-03 01:06:48 PST, /home free 345741 M
+drwxrwxr-x 1 smarton smarton 96 2026-12-03 05:15 /home/smarton/fasth3/data/t1196/jit
+tt-metal-cache
+tt-metal-cache13535927564808533182
+du: 5970M; files 38958; hard-linked files 0
+btrfs (total exclusive shared, bytes): 6200578048  6200578048           0  /home/smarton/fasth3/data/t1196/jit
+-- lines of open tasks' files naming t1196 (this task's own left out):
+/home/smarton/fasth3/tt-metal/tt-project/t1197/NOTES.md:65:- `tp-commit --check` lists `tt-project/t1196/rows1196.py`: task #1196's file, not mine, not touched.
+/home/smarton/fasth3/tt-metal/tt-project/t1188/NOTES.md:84:- Cause, from the logs: task 1196's CPU read (`tt-project/t1196/fwd1196.py`, pid 3941512) started at 22:13:29 PST
+   (2 lines in all; 0 name t1196/jit itself)
+-- symlinks into it: 0 in the scan of 12-03 01:06:30 PST, 0 made since (depth 4)
+-- processes naming it: none
+-- open files under it: none
+-- running or queued FastH3 broker jobs:   1  377         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1203/run1203e
+  2  378         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1205/run1205.
+   job of task 1203: files naming t1196/jit: none; variables set to /home/smarton/fasth3/data/t1196: none
+   job of task 1205: files naming t1196/jit: none; variables set to /home/smarton/fasth3/data/t1196: none
+CHECK ok: /home/smarton/fasth3/data/t1196/jit

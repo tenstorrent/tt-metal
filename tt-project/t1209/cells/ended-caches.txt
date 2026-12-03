@@ -1,0 +1,1 @@
+nothing free to delete: at 01:05 and 01:12 PST 12-03 task #1187 was queued and task #1188 running (the Sulphur 3 copies stay; both together hold at most 38.6 G), task #1203 was open and tasks #925 and #926 queued (t807's v1t cache stays)

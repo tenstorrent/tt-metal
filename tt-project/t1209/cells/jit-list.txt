@@ -1,0 +1,1 @@
+done: the four JIT caches of the coordinator's list deleted 01:07-01:08 PST 12-03, one at a time, each checked, logged and committed: t1196/jit (5.8 G by du, Exclusive 5.8 G), t1122/jit-main (2.6 G, 2.5 G), t1104/jit (6.4 G, 1.2 G; t1104/port kept), t1168/jit (4.2 G, 0.3 G); 19.0 G by du, 9.8 G btrfs Exclusive; /home 337.6 G -> 346.8 G free

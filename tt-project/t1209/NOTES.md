@@ -17,7 +17,12 @@ Read this first on a wake. Times are PST, 2026-12-03.
   2. The marker exists or 06:00 PST has come, and /home is under 372 G free: do not delete (the task has
      ended); write the done hand-off by hand, saying the 372 G line is broken, with a follow-up for the next pass.
   3. end1209.sh failed (exit 4, its last line says why): fix it or write the hand-off by hand.
-- Step 3 deletes so far: none.
+- Step 3 deletes so far (run 4432, 01:06-01:12 PST): the four JIT caches of list (a) and, by the emergency rule,
+  the HyperFlow leaf of task #1197 under data/t1123. /home 337.6 G free at 01:06 PST, 408.4 G at 01:12 PST.
+  Details under "Step 3 deletes". List (a) is used up; list (b) is not free yet.
+- A next wake under 372 G before 06:00 PST: first list (b) if its tasks have ended, else the emergency rule
+  again, in this order: the LightX2V leaf of dit_cache-v1nm025 (62.1 G), then h3-layout (61.7 G); one item,
+  only as much as reaches 372 G; one more `ttp notify` (normal) for it. Use out dir `p2`.
 
 ## Step 1: the two Sulphur 3 copies already share their bytes
 
@@ -76,9 +81,10 @@ running and tasks #925 and #926 are queued and link t807 through t828 (t807's v1
    needs_review (#1206 counted 73 at 23:19 PST).
 2. `tt-project/t1206/names1206.sh $O t1196 t1122 t1104 t1168` (adds the tokens of list (b) or (c) only when they
    are candidates). It writes links-all.tsv, names-*.txt and names.done.
-3. For each path, in the order of list (a): `tt-project/t1206/check1206.sh $O <path> > $O/check-<name>.txt`;
-   it must end `CHECK ok: <path>` (it treats task 1206 as its own task: read the printed lines of open tasks
-   by eye). Read `df --output=avail -BM /home/smarton/fasth3/data` and the time, `rm -rf` the literal absolute
+3. For each path, in the order of list (a): `tt-project/t1209/check1209.sh $O <path> > $O/check-<name>.txt`
+   (a copy of check1206.sh that leaves out task 1209's own files instead of task 1206's; check1206.sh itself
+   ends `CHECK STOP` here because this task's notes name the paths); it must end `CHECK ok: <path>`. Read the
+   printed lines of open tasks by eye: for a t1123 item only files of task #1197 may name t1123. Read `df --output=avail -BM /home/smarton/fasth3/data` and the time, `rm -rf` the literal absolute
    path (typed out, no variable), read df and the time again, then
    `tt-project/t1206/log1206.sh $O/check-<name>.txt <path> "<date time PST>" <free M before> <time before>
    <free M after> <time after> "task #1209 step 3a: <why>"` and
@@ -106,4 +112,35 @@ t1202, open tasks' data folders, all that tasks #1203, #1204, #1205 wrote, and e
 
 ## Step 3 deletes
 
-None so far.
+Run 4432 woke at 01:04 PST with /home at 339 G free. Why the room fell with no delete of ours: data/t1203 grew
+from 0.5 G (00:14 PST) to 45.7 G (01:06 PST) and data/t1205 from 13.9 G to 18.6 G. Tasks #1203, #1204 and
+#1205 were open the whole time; no marker file. Records: `p1/` (open-ids.txt with 92 open tasks, names-*.txt,
+links-*.txt with 0 symlinks, one check-*.txt a delete, each ending `CHECK ok`), `tt-project/t1147/deleted.log`.
+
+| time PST | path | G by du | btrfs Exclusive G | /home free G before | after | commit |
+|---|---|---|---|---|---|---|
+| 01:07:06 | /home/smarton/fasth3/data/t1196/jit | 5.8 | 5.8 | 337.6 | 343.3 | f9b9be7a158d |
+| 01:07:30 | /home/smarton/fasth3/data/t1122/jit-main | 2.6 | 2.5 | 343.2 | 345.4 | 93013117e348 |
+| 01:07:54 | /home/smarton/fasth3/data/t1104/jit (t1104/port kept) | 6.4 | 1.2 | 345.4 | 346.5 | d22fd19fb323 |
+| 01:08:12 | /home/smarton/fasth3/data/t1168/jit | 4.2 | 0.3 | 346.5 | 346.8 | 234ac1bb3c04 |
+| 01:11:52 | /home/smarton/fasth3/data/t1123/dit_cache-v1nm025/minimax-h3/transformer_resident_adaln_minimax_h3_hyperflow_8step_v1.0_9297f4505bfd_x1.0 | 62.1 | 62.1 | 346.2 | 408.4 | e54585fe78cb, bf14acbf7c8b |
+
+- List (a): 19.0 G by du, 9.8 G btrfs Exclusive, 9.2 G by df. It is used up.
+- List (b), read at 01:05 and 01:12 PST: nothing free. Task #1187 is queued and task #1188 running (the Sulphur 3
+  copies stay; both together hold at most 38.6 G). Task #1203 is open and tasks #925, #926 are queued (t807 stays).
+- Emergency (c), one item: /home was at 346.2 G after (a) and (b), under 372 G, with tasks #1203 (queued),
+  #1204 and #1205 (running) open. Before the delete: `ttp detach --list` and the run folders of task #1197
+  (4380, 4389, 4411, 4415) show no live detached job (seq1197, look1197, chain1197lx, look1197lx ended 137,
+  wait1197lx 0), `ps` shows no process naming t1123 or t1197, the broker had job 375 (another project) running
+  and jobs 377 (task #1203) and 378 (task #1205) queued, none of task #1197, and neither job names t1123. The 22
+  lines of open tasks' files that name t1123 are all in task #1197's own files (wait1197.sh, NOTES.md).
+  One leaf reaches 372 G, so only one was removed. The two leaves cost task #1197 the same; the HyperFlow one
+  went because tonight's urgent orders are LightX2V.
+- What task #1197 must rebuild: the HyperFlow (8 forwards) leaf of row v1nm025hf. Its notes plan for it (R2: "A
+  leaf gone: that row needs 2 jobs again (the first writes the leaf and ends exit 7)"), so the row takes 2 blx04
+  jobs instead of 1. Kept: the LightX2V leaf (62.1 G), the base h3-layout/v1nm025 (61.7 G), the small folders in
+  dit_cache-v1nm025/minimax-h3 (audio decoder, text encoder, VAE, vision tower), clips, results.
+- One `ttp notify` (normal) sent for the emergency delete (queued at 01:12 PST, goes out when run 4432 ends).
+- No entry in blx04's change ledger: like the earlier passes, deletes in the project's data folder are recorded
+  in deleted.log (the t1123 data is covered by ledger entries #6925 and #6951; no undo was run).
+- After: /home 408.4 G free at 01:12:46 PST (floor 300 G, new-leaf line 372 G, step 3 target 400 G reached).
