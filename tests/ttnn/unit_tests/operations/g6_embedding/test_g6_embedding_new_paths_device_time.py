@@ -37,6 +37,14 @@ CASES = [
     pytest.param((2, 4736), 4096, 1344, {}, {"layout": TILE, "runtime_rows": True}, id="runtime_rows_2x4736_d1344"),
     pytest.param((1, 4096), 1184, 96, {"weight_layout": TILE}, {"layout": TILE}, id="tile_table_1x4096_d96"),
     pytest.param((1, 64), 256, 8224, {}, {"layout": TILE}, id="d8224_1x64"),
+    # Refinement 5: the call form of ttnn's test_embedding_fused_dynamic_table_rows_flat_cache[tile_table-*] at
+    # its warm point (148 * 32 * 8 table rows). Stock runs it as two programs (untilize + embedding).
+    pytest.param(
+        (1, 4096), 37888, 96, {"weight_layout": TILE}, {"layout": TILE, "runtime_rows": True}, id="h3_tile_table_d96"
+    ),
+    pytest.param(
+        (1, 4096), 37888, 32, {"weight_layout": TILE}, {"layout": TILE, "runtime_rows": True}, id="h3_tile_table_d32"
+    ),
 ]
 
 

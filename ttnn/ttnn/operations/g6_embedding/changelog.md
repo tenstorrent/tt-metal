@@ -437,3 +437,32 @@ tile writes; their justification is in the reader and writer kernel heads and in
 - Golden test progress: 62/62 passing (full suite, plain mode)
 - Issues encountered: this is a conflict between the golden pin and the refinement goal. The pin is read-only to this run, so the combination stays refused until a human retires the pin.
 - Tests added: none (the golden regression test pins the behaviour). Unit dir 183/183 passing.
+
+## Refinement 5 — make the 1 ttnn tests pass that still fail with g6_embedding (they pin ttnn.embedding's own behaviour)
+- Date: 2026-12-03
+- What was done: ran the failing ids with `ttnn_embedding_shim.py` and sorted them. Both ids are one test,
+  category 2 (program-cache accounting), and blocked by the mandatory one-native-dispatch rule. No op change.
+  - Test ids: `tests/ttnn/unit_tests/operations/data_movement/test_embedding.py::test_embedding_fused_dynamic_table_rows_flat_cache[tile_table-hidden_embedding_dim=96]`
+    and `[tile_table-hidden_embedding_dim=32]`.
+  - Assertion: `assert device.num_program_cache_entries() == (2 if weights_layout == ttnn.TILE_LAYOUT else 1)`
+    → `assert 1 == 2`. The `assert_program_cache_flat` part passes: every table row count hits g6's one program.
+  - Why it is blocked: stock runs a TILE table as two programs (untilize, then embedding). g6 untilizes the table
+    inside its one gather program. One dispatch per call adds at most one entry, and every later call must hit,
+    so 2 entries needs a second dispatch per call. Adding a cache entry with no dispatch would fake the count.
+    The run rules forbid both.
+  - What passing would cost (device ns, warm call, table = 148*32*8 rows × D, index [1, 4096], runtime_rows=True):
+
+    | D | g6 (1 program) | stock untilize | stock embedding | stock total |
+    |---|---|---|---|---|
+    | 96 | 56267 | 43276 | 12715 | 55991 |
+    | 32 | 21280 | 19103 | 11413 | 30516 |
+
+    A split g6 would add one more dispatch per call (host enqueue plus a program launch). On this form g6 now
+    ties stock (D=96) or beats it by 30 % (D=32). The owner decides whether to retire the 2-entry assertion
+    or allow a second dispatch.
+- Accuracy achieved: unchanged; bit-exact on the pinned form (D = 96, 32; 5 table row counts).
+- Golden test progress: unchanged (62/62 at Refinement 4b); no op code touched, so not re-run.
+- Issues encountered: the test cannot pass under the one-dispatch rule (above).
+- Tests added: `test_g6_embedding_ttnn_calls.py::test_runtime_rows_tile_table_is_one_program[96,32]` (one program
+  for every table row count, bit-exact). Cases `h3_tile_table_d96` / `h3_tile_table_d32` in
+  `test_g6_embedding_new_paths_device_time.py` give the cost numbers above.
