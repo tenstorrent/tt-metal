@@ -86,7 +86,7 @@ class TestJudgeOpen(unittest.TestCase):
         self.assertEqual(end_open.open_timeout_chips(out, root), [format_bdf("0000:43:00.0")])
 
     def test_fabric_open_chip_label_maps_through_the_same_gap_numbering(self):
-        import fabric_open
+        from diag import fabric_open
 
         root = self.aux / "gap"
         for minor, bdf in ((0, "0000:41:00.0"), (2, "0000:42:00.0"), (3, "0000:43:00.0")):
@@ -213,7 +213,7 @@ class TestFabricOpenPatterns(unittest.TestCase):
             import torch
         except ImportError:
             self.skipTest("no torch")
-        import fabric_open
+        from diag import fabric_open
 
         self.torch, self.fo = torch, fabric_open
 

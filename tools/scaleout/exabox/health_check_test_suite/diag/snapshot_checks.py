@@ -26,6 +26,7 @@ from .galaxy import (
     parse_bdf_physical,
 )
 from .model import FAIL, PASS, SKIP, WARN, Check, Phase
+from .naming import blamed, chip
 
 # Check names the verdict's rows match on.
 PCIE_ENUM_COUNT = "pcie_enum_count"
@@ -88,6 +89,138 @@ def detect_board_rev(devs: list[dict]) -> tuple[str | None, dict[str, list[str]]
     return None, dict(per_rev)
 
 
+def pcie_enum_check(devs: list[dict], name: str = PCIE_ENUM_COUNT) -> Check:
+    """All 32 chips present in the snapshot's device list; on a short count, the slots that did not show up
+    (set diff against the full 32-BDF Galaxy 6U topology). Also run on the post-test snapshot."""
+    n = len(devs)
+    actual_bdfs = sorted((d.get("board_info") or {}).get("bus_id", "") for d in devs)
+    missing_bdfs_enum = sorted(set(EXPECTED_BDFS) - set(actual_bdfs))
+    enum_details = f"{n}/{EXPECTED_CHIP_COUNT} chips enumerated"
+    if missing_bdfs_enum:
+        enum_details += "; missing: " + ", ".join(format_bdf(b) for b in missing_bdfs_enum)
+    return Check(
+        name=name,
+        status=PASS if n == EXPECTED_CHIP_COUNT else FAIL,
+        details=enum_details,
+        data={
+            "actual": n,
+            "expected": EXPECTED_CHIP_COUNT,
+            "missing_bdfs": missing_bdfs_enum,
+            "missing": [chip(b) for b in missing_bdfs_enum],
+            "blamed_chips": blamed(missing_bdfs_enum),
+            "actual_bdfs": actual_bdfs,
+        },
+        ip="pcie",
+        parts=_parts(missing_bdfs_enum),
+    )
+
+
+# Plausible range of each tt-smi telemetry reading; anything else (the 65535 and 0xFFFF sentinels, 0, negative,
+# text) is garbage and is never judged.
+PLAUSIBLE = {
+    "asic_temperature": (1.0, 150.0),
+    "power": (1.0, 1000.0),
+    "current": (1.0, 2000.0),
+    "voltage": (0.3, 1.5),
+}
+# C8 WARN thresholds: max temperature, power, current and min vcore.
+C8_TEMP_C, C8_POWER_W, C8_CURRENT_A, C8_VCORE_V = 75.0, 320.0, 400.0, 0.66
+
+
+def _reading(d: dict, key: str) -> float | None:
+    """The chip's telemetry value for ``key``, or None when missing or implausible."""
+    try:
+        v = float(d.get("telemetry", {}).get(key))
+    except (TypeError, ValueError):
+        return None
+    lo, hi = PLAUSIBLE[key]
+    return v if lo <= v <= hi else None
+
+
+def _thermal_and_telemetry(devs: list[dict], phase: Phase) -> None:
+    """``asic_thermal_precheck`` (FAIL at a chip's thermal limit, WARN within 20 C of it) and ``c8_telemetry`` (WARN)."""
+    # 14. ASIC thermal pre-check (JSON only). Each chip is judged against its own
+    # thm_limit (110 °C when missing): FAIL at or over it, WARN within 20 °C below it.
+    # Readings outside 1-150 °C are torn reads and are ignored.
+    temps, ignored, limits = [], [], {}
+    for d in devs:
+        tel = d.get("telemetry", {})
+        bdf = d["board_info"]["bus_id"]
+        # a reading that is there but implausible is ignored (per reading, as the C8 check does)
+        ignored += [
+            {"bdf": bdf, **chip(bdf), "reading": k}
+            for k in PLAUSIBLE
+            if tel.get(k) is not None and _reading(d, k) is None
+        ]
+        t = _reading(d, "asic_temperature")
+        if t is None:
+            continue
+        try:
+            lim = float(d.get("limits", {}).get("thm_limit", 110))
+        except (ValueError, TypeError):
+            lim = 110.0
+        temps.append((bdf, t))
+        limits[bdf] = lim
+    if temps or ignored:
+        hottest_bdf, hottest_t = max(temps, key=lambda x: x[1]) if temps else (None, None)
+        over = [b for b, t in temps if t >= limits[b]]
+        warm = [b for b, t in temps if limits[b] - 20 <= t < limits[b]]
+        status = FAIL if over else WARN if warm else PASS
+        hot = dict(temps)
+        notes = [f"{format_bdf(b)} {hot[b]:.1f}°C at limit {limits[b]:g}°C" for b in over + warm]
+        notes = notes or ["no chip within 20°C of its limit"]
+        if ignored:
+            notes.append(f"{len(ignored)} implausible readings ignored")
+        phase.add(
+            Check(
+                name=ASIC_THERMAL_PRECHECK,
+                status=status,
+                details="; ".join(notes),
+                data={
+                    "hottest_chip": hottest_bdf,
+                    "hottest_temp_c": hottest_t,
+                    "thm_limit_c": limits.get(hottest_bdf),
+                    "all_temps_c": hot,
+                    "over": over,
+                    "warm": warm,
+                    "blamed_chips": blamed(over + warm),
+                    "ignored": ignored,
+                },
+                ip="thermal",
+                console_visible=bool(over or warm),
+                parts=_parts(over + warm),
+            )
+        )
+
+    # C8 telemetry: WARN on a hot, high-power, high-current or low-vcore reading; implausible readings are ignored.
+    rows = []
+    for d in devs:
+        bdf = d["board_info"]["bus_id"]
+        rows.append({"bdf": bdf, **{k: _reading(d, k) for k in PLAUSIBLE}})
+    flagged = [
+        {"bdf": r["bdf"], **chip(r["bdf"]), "why": why}
+        for r in rows
+        for why in (
+            *(["temperature"] if (r["asic_temperature"] or 0) >= C8_TEMP_C else []),
+            *(["power"] if (r["power"] or 0) >= C8_POWER_W else []),
+            *(["current"] if (r["current"] or 0) >= C8_CURRENT_A else []),
+            *(["vcore"] if r["voltage"] is not None and r["voltage"] < C8_VCORE_V else []),
+        )
+    ]
+    c8_ignored = [{"bdf": r["bdf"], "reading": k} for r in rows for k in PLAUSIBLE if r[k] is None]
+    phase.add(
+        Check(
+            name="c8_telemetry",
+            status=WARN if flagged else PASS,
+            details="; ".join(f"{format_bdf(f['bdf'])} {f['why']}" for f in flagged)
+            or f"temperature, power, current and vcore in range on {len(rows)} chips",
+            data={"flagged": flagged, "ignored": c8_ignored},
+            ip="asic",
+            parts=_parts(f["bdf"] for f in flagged),
+        )
+    )
+
+
 def validate_snapshot(snap: dict, phase: Phase) -> str | None:
     """Run all snapshot checks. Returns the detected board revision
     ('RevA/B', 'RevC') or None if indeterminate, so the caller can record it
@@ -99,26 +232,7 @@ def validate_snapshot(snap: dict, phase: Phase) -> str | None:
     # show up (set diff against the full 32-BDF Galaxy 6U topology). Helps ops
     # localise the missing chip(s) without manual cross-referencing.
     n = len(devs)
-    actual_bdfs = sorted((d.get("board_info") or {}).get("bus_id", "") for d in devs)
-    missing_bdfs_enum = sorted(set(EXPECTED_BDFS) - set(actual_bdfs))
-    enum_details = f"{n}/{EXPECTED_CHIP_COUNT} chips enumerated"
-    if missing_bdfs_enum:
-        enum_details += "; missing: " + ", ".join(format_bdf(b) for b in missing_bdfs_enum)
-    phase.add(
-        Check(
-            name=PCIE_ENUM_COUNT,
-            status=PASS if n == EXPECTED_CHIP_COUNT else FAIL,
-            details=enum_details,
-            data={
-                "actual": n,
-                "expected": EXPECTED_CHIP_COUNT,
-                "missing_bdfs": missing_bdfs_enum,
-                "actual_bdfs": actual_bdfs,
-            },
-            ip="pcie",
-            parts=_parts(missing_bdfs_enum),
-        )
-    )
+    phase.add(pcie_enum_check(devs))
     if n == 0:
         return None  # nothing else we can check
 
@@ -768,57 +882,7 @@ def validate_snapshot(snap: dict, phase: Phase) -> str | None:
             )
         )
 
-    # 14. ASIC thermal pre-check (JSON only). Each chip is judged against its own
-    # thm_limit (110 °C when missing): FAIL at or over it, WARN within 20 °C below it.
-    # Readings outside 1-150 °C are torn reads and are ignored.
-    temps, ignored, limits = [], [], {}
-    for d in devs:
-        t = d.get("telemetry", {}).get("asic_temperature")
-        if t is None:
-            continue
-        bdf = d["board_info"]["bus_id"]
-        try:
-            t = float(t)
-        except (ValueError, TypeError):
-            ignored.append(bdf)
-            continue
-        if not 1 <= t <= 150:
-            ignored.append(bdf)
-            continue
-        try:
-            lim = float(d.get("limits", {}).get("thm_limit", 110))
-        except (ValueError, TypeError):
-            lim = 110.0
-        temps.append((bdf, t))
-        limits[bdf] = lim
-    if temps or ignored:
-        hottest_bdf, hottest_t = max(temps, key=lambda x: x[1]) if temps else ("", None)
-        over = [b for b, t in temps if t >= limits[b]]
-        warm = [b for b, t in temps if limits[b] - 20 <= t < limits[b]]
-        status = FAIL if over else WARN if warm else PASS
-        hot = dict(temps)
-        notes = [f"{b} {hot[b]:.1f}°C at limit {limits[b]:g}°C" for b in over + warm]
-        notes = notes or ["no chip within 20°C of its limit"]
-        if ignored:
-            notes.append(f"{len(ignored)} implausible readings ignored")
-        phase.add(
-            Check(
-                name=ASIC_THERMAL_PRECHECK,
-                status=status,
-                details="; ".join(notes),
-                data={
-                    "hottest_chip": hottest_bdf,
-                    "hottest_temp_c": hottest_t,
-                    "thm_limit_c": limits.get(hottest_bdf),
-                    "all_temps_c": hot,
-                    "over": over,
-                    "warm": warm,
-                    "ignored": ignored,
-                },
-                ip="thermal",
-                console_visible=False,
-                parts=_parts(over + warm),
-            )
-        )
+    # 14. ASIC thermal pre-check and C8 telemetry (JSON only).
+    _thermal_and_telemetry(devs, phase)
 
     return rev

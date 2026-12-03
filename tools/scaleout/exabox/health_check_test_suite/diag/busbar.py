@@ -24,7 +24,7 @@ from typing import Callable
 from . import sensors
 from .captures import SEL_POWER_RE, _read, capture_events, poll_hsc
 from .common import SUITE_DIR, call_hook, kill_process_group, log, run_group
-from .device_tests import PYTESTS, resolve_pytest
+from .device_tests import resolve_pytest
 from .end_open import FAIL_LINE
 from .eth_status import resolve_triage_python, sysfs_chip_bdfs
 from .galaxy import format_bdf
@@ -74,11 +74,25 @@ LOG_LEVEL = re.compile(r"\| *(info|warning|debug|trace) *\|", re.I)  # a logged 
 _ALLGATHER = "tests/ttnn/unit_tests/operations/ccl/blackhole_CI/galaxy/galaxy_nightly/test_all_gather_minimal_matmul_fabric2d_bh.py"
 
 
+DIDT_RUNNER_CONFIG = Path("tests/didt/runner_configs/daily.json")  # the DIDT runner's config (device_tests DIDT_RUNNERS)
+DIDT_NODE = "tests/didt/test_minimal_matmul.py::test_minimal_matmul[blackhole-bf16_HiFi2-galaxy]"
+
+
+def _didt_node(tt_metal: Path) -> str:
+    """The pytest node the DIDT runner's nd:minimal step runs (bf16_HiFi2 matmul on the whole galaxy), or DIDT_NODE."""
+    try:
+        steps = json.loads((tt_metal / DIDT_RUNNER_CONFIG).read_text())["steps"]
+        return next(st["ids"][0] for st in steps if st["key"] == "nd:minimal")
+    except (OSError, ValueError, KeyError, IndexError, StopIteration, TypeError):
+        return DIDT_NODE
+
+
 def _didt(tt_metal: Path, s: int) -> tuple[list[str], dict]:
-    # About 14 iterations a second; one determinism check at each end keeps the load a burst.
+    # The DIDT runner's matmul, sized to *s* seconds here (it resets the galaxy and runs its own iteration count, so
+    # the runner itself is not run): about 14 iterations a second; one determinism check at each end keeps it a burst.
     n = max(51, s * 14)
-    args = [PYTESTS["didt_matmul_galaxy"]["target"], "-k", "galaxy and bf16_HiFi2", "--didt-workload-iterations"]
-    args += [str(n), "--determinism-check-interval", str(n - 1), "-s", "--timeout", str(s + BRINGUP_S)]
+    args = [_didt_node(tt_metal), "--didt-workload-iterations", str(n), "--determinism-check-interval", str(n - 1)]
+    args += ["-s", "--timeout", str(s + BRINGUP_S)]
     path = os.pathsep.join(filter(None, [str(SUITE_DIR), os.environ.get("PYTHONPATH")]))
     return [resolve_pytest(tt_metal) or "pytest", *args, "-p", "diag.xchip"], {"PYTHONPATH": path}
 
@@ -367,7 +381,8 @@ def run_busbar(
     runs its program from ``gdir`` (the caller's stage config galaxy_dir, else galaxy/)."""
     if dry_run:
         for st in steps:
-            _add(phase, BUSBAR + st.name, SKIP, f"(dry) {st.load} {st.load_s} s")
+            data = {**({"argv": list(st.argv)} if st.argv else {}), **({"env": dict(st.env)} if st.env else {})}
+            _add(phase, BUSBAR + st.name, SKIP, f"(dry) {st.load} {st.load_s} s", data=data)
         return
     check_last_boot(phase)
     logs_dir.mkdir(parents=True, exist_ok=True)
@@ -427,7 +442,7 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdi
         LEG_FILE.write_text(json.dumps({"leg": st.name, "boot_id": boot0, "t": t0, "until": until}))
         log_path = logs_dir / f"busbar_{st.name}.log"
         peak.clear()
-        name = hook_load(st.load)
+        name, proc = hook_load(st.load), None
         if name:
             if not hook:
                 _add(phase, BUSBAR + st.name, SKIP, f"no --hook: the {st.load} load is the hook's")
@@ -462,6 +477,8 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdi
                 text += "".join(ln + "\n" for ln in extra)
             part_fails = [ln.strip() for ln in text.splitlines() if FAIL_LINE.search(ln)]
         data = {"load": st.load, "seconds": round(time.time() - t0)}
+        if proc is not None:
+            data["rc"] = proc.returncode
         rec = poll.steps.get(st.name, sensors.PollStep())
         for (t, a), amps in sorted(rec.peak_a.items()):  # per HSC: peak current and lowest VIN
             vin = rec.vin_min.get((t, a))

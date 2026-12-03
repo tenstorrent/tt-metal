@@ -9,7 +9,7 @@ from __future__ import annotations
 import time
 from dataclasses import asdict
 from pathlib import Path
-from typing import Mapping, Sequence
+from typing import Callable, Mapping, Sequence
 
 from .common import print_phase_summary
 from .device_tests import run_tests
@@ -64,11 +64,13 @@ def run_retest(
     boots: Mapping[str, int] | None = None,
     gate: str | None = None,
     hook: str | None = None,
+    around_reset: Callable[[Callable[[], object]], object] = lambda reset: reset(),
 ) -> list[Phase]:
     """Reruns the `names` that passed on the first boot on more boots. A test runs on boots[test] boots in all
     (DEFAULT_BOOTS when absent), counting the first run. Round k resets with reset_flag (through the reset gate and
-    hook), takes and validates a snapshot, then reruns every test that wants more than k boots. Rounds stop at a reset
-    that leaves the unit degraded or that the gate refuses, and after a round whose snapshot or tests failed.
+    hook, and around_reset, which is handed the reset to run), takes and validates a snapshot, then reruns every test
+    that wants more than k boots. Rounds stop at a reset that leaves the unit degraded or that the gate refuses, and
+    after a round whose snapshot or tests failed.
 
     Returns the post-reset snapshot phases in order, named snapshot_after_* so normalize_health_report() judges the
     run on the last."""
@@ -98,8 +100,9 @@ def run_retest(
         round_names = tuple(n for n in passed if wanted[n] > k)
         before = len(phase.checks)
         # Own dir per round: keeps the pre-test reset_1_* log and the earlier rounds'.
-        reset_loop(
-            tt_smi, (reset_flag,), phase, dry_run, logs_dir=logs_dir / _numbered("retest", k), gate=gate, hook=hook
+        retest_logs = logs_dir / _numbered("retest", k)
+        around_reset(
+            lambda: reset_loop(tt_smi, (reset_flag,), phase, dry_run, logs_dir=retest_logs, gate=gate, hook=hook)
         )
         reset_checks = phase.checks[before:]
         if k > 1:

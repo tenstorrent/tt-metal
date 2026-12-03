@@ -7,22 +7,23 @@ add, move or drop a step in one.
 
 The phases always run in the same order, fixed in diag_runner.run_diag():
 
-    snapshot -> resets -> tests -> retest -> busbar -> pcie_aer -> post_test_resets -> tray_power -> triage -> eth_status -> qsfp_tests -> sys_triage
-        -> erisc_debug
+    snapshot -> resets -> tests -> retest -> busbar -> links -> post_test_resets -> tray_power -> triage -> eth_status -> qsfp_tests -> sys_triage
+        -> erisc_debug -> pcie_aer
 
 The order is load-bearing (the triage probes, the ETH status read, the QSFP
 collector, sys-triage and the ERISC debug dump all open every chip, so they must
 not overlap the tests, and must come after a discrete reset; see the comments on
 each field below), so a tier does not reorder phases. It only picks what each
 one does. A phase a tier leaves empty is still in the report, as a SKIP that
-names the tier — except retest and post_test_resets, whose phases are left out
-of the report when there is nothing to run.
+names the tier — except retest, post_test_resets and pcie_aer, whose phases are
+left out of the report when there is nothing to run.
 
 Where the steps a tier can name are defined:
 
     resets, post_test_resets,
     retest_reset              tt-smi flags: "-glx_reset"
-    tests, retest             TESTS (gtest), BENCHES (mem_bench) and PYTESTS (pytest) in diag/device_tests.py
+    tests, retest             TESTS (gtest), BENCHES (mem_bench), PYTESTS (pytest) and DIDT_RUNNERS
+                              (tests/didt/didt_runner.py) in diag/device_tests.py
     triage                    TRIAGE_TOOLS in diag/triage.py
 
 A name that isn't defined there fails at import, so a typo stops
@@ -44,7 +45,7 @@ from dataclasses import dataclass, replace
 from typing import NamedTuple
 
 from diag.busbar import GALAXY_DIR, LOADS, READBACKS, hook_load, part_ok
-from diag.device_tests import BENCHES, PYTESTS, TESTS
+from diag.device_tests import BENCHES, DIDT_RUNNERS, PYTESTS, TESTS
 from diag.resets import RESET_FLAGS
 from diag.triage import TRIAGE_TOOLS
 
@@ -54,7 +55,9 @@ class Tier:
     # Pre-test reset loop, in order. Each reset is followed by a rescan, a chip recount and a revalidated snapshot.
     resets: tuple[str, ...] = ()
 
-    # Device tests, in order: names from TESTS / BENCHES / PYTESTS.
+    # Device tests, in order: names from TESTS / BENCHES / PYTESTS, then DIDT_RUNNERS. The DIDT runner resets the
+    # galaxy before each of its attempts, so it follows the gtests and pytests, which see the unit as the pre-test
+    # resets left it.
     tests: tuple[str, ...] = ()
 
     # The firmware reads (diag/firmware.py), one check before the tests: SPI boot-fs checksums and ETH mailboxes.
@@ -108,7 +111,10 @@ class Tier:
     # worth most on a unit that has not been reset since it misbehaved.
     sys_triage: bool = False
 
-    # Diff each chip's and its root port's PCIe AER counters across the run.
+    # Judge the new PCIe AER errors per chip: over the tests and the load before the post-test reset (pcie_aer_diff,
+    # each chip's and its root port's counters, diag/aer.py read_aer), and over the whole run (pcie_aer_delta, diag/aer.py
+    # AerWindow), from after the pre-test resets to the end, across each later reset. Both in one pcie_aer phase, after
+    # the last one; left out of the report when there is no window to judge (a dry run).
     aer_diff: bool = False
 
     # The bus-bar stage (diag/busbar.py), BUSBAR_STEPS[load_mode], after the tests; "" runs none.
@@ -332,7 +338,8 @@ _WEEKLY = Tier(
         "noc_integrity",
         "pcie_read",
         "pcie_write",
-        "didt_matmul_galaxy",
+        "fabric_all_gather_matmul_galaxy",
+        "didt_runner_weekly",
     ),
     retest=("gddr_full", "gddr_act_c3", "eth_link_up", "eth_bandwidth", "eth_data_integrity", "gddr_retention"),
     eth_after_reset=True,
@@ -364,10 +371,11 @@ TIERS: dict[str, Tier] = {
         sys_triage=True,
         erisc_debug=True,
     ),
-    # The scheduled run.
+    # The scheduled run. The DIDT runner goes last: it resets the galaxy before each of its attempts, so the gtests
+    # still see the unit as the pre-test resets left it.
     "daily": Tier(
         resets=("-glx_reset", "-glx_reset"),
-        tests=("gddr_fast", "eth_link_up", "eth_bandwidth", "pcie_read", "pcie_write"),
+        tests=("gddr_fast", "eth_link_up", "eth_bandwidth", "pcie_read", "pcie_write", "didt_runner_daily"),
         eth_after_reset=True,
         post_test_resets=("-glx_reset",),
         triage=("host_side", "device_side"),
@@ -377,15 +385,19 @@ TIERS: dict[str, Tier] = {
         firmware_reads=True,
         erisc_debug=True,
     ),
-    # daily, with every test and the full GDDR pattern set.
+    # daily, with every test, the full GDDR pattern set, the DIDT runner's weekly
+    # config and the galaxy load at plain length.
     "weekly": _WEEKLY,
-    # weekly with gddr_act_all (superset of gddr_act_c3) + sys-triage, for a unit
-    # with an issue: its logs go straight on the DIIM ticket.
+    # weekly with gddr_act_all (superset of gddr_act_c3) and the galaxy load at
+    # full length, plus the AER errors over the run, the ETH status read and the
+    # sys-triage bundle: everything, for a unit with an issue, so the run's logs
+    # can go straight on its DIIM ticket.
     "full": replace(
         _WEEKLY,
         tests=tuple("gddr_act_all" if t == "gddr_act_c3" else t for t in _WEEKLY.tests),
         retest=tuple("gddr_act_all" if t == "gddr_act_c3" else t for t in _WEEKLY.retest),
         sys_triage=True,
+        eth_status=True,
         load_mode="full",
     ),
     # Data collection before a BMC reboot. No resets and no tests: a reset
@@ -422,27 +434,37 @@ DEPRECATED_TIER_ALIASES: dict[str, str] = {
 STEPS = tuple(dict.fromkeys(s.name for steps in BUSBAR_STEPS.values() for s in steps))
 
 
-def select_tests(tier: Tier, only: str) -> tuple[Tier, tuple[str, ...]]:
+def select_tests(tier: Tier, only: str, steps: tuple[Step, ...] | None = None) -> tuple[Tier, tuple[str, ...]]:
     """*tier* cut down to the tests named in *only* (comma-separated; --tests), and the bus-bar steps to run.
 
-    A name is one of the tier's tests or, when the tier loads the chips (load_mode), one bus-bar step as its check is
-    named (busbar_<step>, e.g. busbar_burst1); "busbar" is every step. A name the tier does not run is a ValueError
-    that lists what it does run. Naming no bus-bar step turns the bus-bar stage off (load_mode "")."""
+    A name is one of the tier's tests, "links" (its links stage) or, when the tier loads the chips (load_mode), one
+    bus-bar step as its check is named (busbar_<step>, e.g. busbar_burst1, or busbar_heavy of a stage config's parts); "busbar" is every step. The
+    steps are the tier's own unless the caller's *steps* (stage config busbar_steps) replace them. A name the tier does
+    not run is a ValueError that lists what it does run. Naming no bus-bar step turns the bus-bar stage off (load_mode
+    ""). The retest keeps only the picked tests' runs."""
     names = [n for n in only.replace(" ", "").split(",") if n]
-    own = tuple(s.name for s in BUSBAR_STEPS[tier.load_mode]) if tier.load_mode else ()
-    steps = ("busbar", *(f"busbar_{s}" for s in own)) if own else ()
+    own = tuple(s.name for s in (steps or BUSBAR_STEPS[tier.load_mode])) if tier.load_mode else ()
+    named = ("busbar", *(f"busbar_{s}" for s in own)) if own else ()
     fw = ("firmware_reads",) if tier.firmware_reads else ()
-    bad = [n for n in names if n not in tier.tests and n not in steps and n not in fw]
+    pairs = ("links",) if tier.links else ()
+    bad = [n for n in names if n not in tier.tests and n not in named and n not in fw and n not in pairs]
     if bad or not names:
         raise ValueError(
             f"--tests {only!r}: {', '.join(bad) or 'no test named'} not in this tier; "
-            f"it runs: {', '.join((*fw, *tier.tests, *steps)) or 'no tests'}"
+            f"it runs: {', '.join((*fw, *tier.tests, *named, *pairs)) or 'no tests'}"
         )
     picked = tuple(s for s in own if "busbar" in names or f"busbar_{s}" in names)
     tests = tuple(t for t in tier.tests if t in names)
+    retest = tuple(t for t in tier.retest if t in tests)
     return (
         replace(
-            tier, tests=tests, load_mode=tier.load_mode if picked else "", firmware_reads="firmware_reads" in names
+            tier,
+            tests=tests,
+            retest=retest,
+            retest_boots=tuple((t, n) for t, n in tier.retest_boots if t in retest),
+            load_mode=tier.load_mode if picked else "",
+            links=tier.links and "links" in names,
+            firmware_reads="firmware_reads" in names,
         ),
         picked,
     )
@@ -488,7 +510,14 @@ def _validate() -> None:
         problems += [
             f"{name}: unknown post-test reset flag {f!r}" for f in tier.post_test_resets if f not in RESET_FLAGS
         ]
-        problems += [f"{name}: unknown test {t!r}" for t in tier.tests if t not in {**TESTS, **BENCHES, **PYTESTS}]
+        problems += [
+            f"{name}: unknown test {t!r}"
+            for t in tier.tests
+            if t not in {**TESTS, **BENCHES, **PYTESTS, **DIDT_RUNNERS}
+        ]
+        didt = tuple(t for t in tier.tests if t in DIDT_RUNNERS)
+        if didt and tier.tests[-len(didt) :] != didt:
+            problems.append(f"{name}: the DIDT runner follows the other device tests")
         problems += [f"{name}: retest {t!r} is not in its tests" for t in tier.retest if t not in tier.tests]
         problems += [
             f"{name}: retest_boots {t!r} is not in its retest" for t, _ in tier.retest_boots if t not in tier.retest
@@ -499,7 +528,7 @@ def _validate() -> None:
         problems += [f"{name}: unknown triage tool {t!r}" for t in tier.triage if t not in TRIAGE_TOOLS]
         if tier.eth_summary and not tier.eth_status:
             problems.append(f"{name}: eth_summary needs eth_status")
-        if tier.load_mode and tier.load_mode not in BUSBAR_STEPS:
+        if tier.load_mode not in ("", *BUSBAR_STEPS):
             problems.append(f"{name}: unknown load_mode {tier.load_mode!r}")
     problems += [
         f"{old}: alias for unknown tier {new!r}" for old, new in DEPRECATED_TIER_ALIASES.items() if new not in TIERS

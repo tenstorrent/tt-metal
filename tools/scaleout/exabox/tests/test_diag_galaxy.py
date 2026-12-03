@@ -19,7 +19,7 @@ SUITE_DIR = TESTS_DIR.parent / "health_check_test_suite"
 sys.path.insert(0, str(SUITE_DIR))
 
 from diag import resets  # noqa: E402
-from diag.aer import AerWindow, aer_check, aer_new, read_aer  # noqa: E402
+from diag.aer import AerWindow, aer_check, aer_new, read_aer_totals  # noqa: E402
 from diag.galaxy import TRAY_TO_UBB_NIBBLE, expected_bdf  # noqa: E402
 from diag.model import FAIL, PASS, SKIP, WARN, Phase  # noqa: E402
 from diag.naming import chip  # noqa: E402
@@ -157,12 +157,12 @@ class TestAer(unittest.TestCase):
             root = Path(t)
             self._sysfs(root, "0000:02:00.0", corr=3, nonfatal=0, fatal=1)
             self._sysfs(root, "0000:05:00.0", vendor="0x8086", corr=9)
-            self.assertEqual(read_aer(root), {"0000:02:00.0": {"corr": 3, "nonfatal": 0, "fatal": 1}})
+            self.assertEqual(read_aer_totals(root), {"0000:02:00.0": {"corr": 3, "nonfatal": 0, "fatal": 1}})
 
     def test_unreadable_counter_is_left_out(self):
         with tempfile.TemporaryDirectory() as t:
             self._sysfs(Path(t), "0000:02:00.0", corr=3)
-            self.assertEqual(read_aer(Path(t)), {"0000:02:00.0": {"corr": 3}})
+            self.assertEqual(read_aer_totals(Path(t)), {"0000:02:00.0": {"corr": 3}})
 
     def test_no_change_passes(self):
         a = {"0000:02:00.0": {"corr": 5, "nonfatal": 0, "fatal": 0}}

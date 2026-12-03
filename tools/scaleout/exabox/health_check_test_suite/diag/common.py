@@ -75,14 +75,18 @@ def run_group(
             f.write(f"{e}\n")
             return "fail", None
     deadline = time.monotonic() + timeout_s
-    while p.poll() is None:
-        if stop.is_set():
-            kill_process_group(p, grace_s)
-            return "stopped", p
-        if time.monotonic() > deadline:
-            return "hang", p
-        tick()
-        stop.wait(1)
+    try:
+        while p.poll() is None:
+            if stop.is_set():
+                kill_process_group(p, grace_s)
+                return "stopped", p
+            if time.monotonic() > deadline:
+                return "hang", p
+            tick()
+            stop.wait(1)
+    except BaseException:  # an interrupt or a failing tick: nothing of the command keeps running
+        kill_process_group(p, grace_s)
+        raise
     return ("ok" if p.returncode == 0 else "fail"), p
 
 

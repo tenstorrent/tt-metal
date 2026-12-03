@@ -75,11 +75,19 @@ log = logging.getLogger(__name__)
 # key is loaded — dispatch on this. Default preserves the Slurm behavior.
 LAUNCH_MODES = ("slurm", "orchestration")
 
-# Expiry kills the suite before it writes diag_report.json, so these sit well
-# above a clean run: weekly runs the GDDR ACT screen twice (~21 min), and a
-# clean full run measured 66 min. The bus-bar stage adds about 30 min weekly and 55 min full.
+# Expiry kills the suite before it writes diag_report.json, so these sit above
+# the worst case, not a clean run. Each of daily, weekly and full runs the DIDT
+# runner, which may use its whole step timeout (45 min daily, 120 min weekly and
+# full, +2 min grace) when its fallbacks or a VF sweep run, then the galaxy load
+# at smoke, plain or full length (~1, 19 or 56 min of bus-bar steps, plus ~10 min
+# of mesh open, compile and the links test), and a fault in it adds the links
+# sweep (300 s cap). weekly's other steps take ~51 min (the GDDR ACT screen runs
+# twice, ~21 min; gddr_retention over 5 boots ~5.5 min; triage and the QSFP phase
+# ~7 min each); full adds ~30 min of GDDR ACT patterns. daily fits in ~45 min on a
+# healthy unit. The deprecated names map to daily (light, medium) and weekly
+# (deploy).
 DEFAULT_TIMEOUT_MINUTES = 30
-TIER_TIMEOUT_MINUTES = {"daily": 45, "weekly": 105, "deploy": 105, "full": 175}
+TIER_TIMEOUT_MINUTES = {"daily": 120, "light": 120, "medium": 120, "weekly": 240, "deploy": 240, "full": 300}
 
 
 # ---------------------------------------------------------------------------
@@ -147,7 +155,10 @@ def parse_args() -> argparse.Namespace:
         "--timeout-minutes",
         type=int,
         default=None,
-        help=f"Timeout for the diag run (default: {TIER_TIMEOUT_MINUTES} by tier, else {DEFAULT_TIMEOUT_MINUTES})",
+        help=(
+            f"Timeout for the diag run. Default: daily {TIER_TIMEOUT_MINUTES['daily']}, weekly "
+            f"{TIER_TIMEOUT_MINUTES['weekly']}, full {TIER_TIMEOUT_MINUTES['full']}, else {DEFAULT_TIMEOUT_MINUTES}."
+        ),
     )
     p.add_argument(
         "--telemetry-port",

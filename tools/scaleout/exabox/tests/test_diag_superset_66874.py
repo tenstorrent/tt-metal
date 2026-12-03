@@ -1,0 +1,94 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""Nothing lost: every function, class, constant, CLI option and test name that the integration branch this one
+absorbed (the 66874 line) had in its files is still in the merged tree, or is listed in tests/superset_66874.json with
+the name that now covers it and, where it is a check, the test that proves it.
+
+The manifest is frozen data (CI has no ref to the other branch). Delete a name from the tree and this fails."""
+
+from __future__ import annotations
+
+import ast
+import json
+import re
+import unittest
+from pathlib import Path
+
+EXABOX = Path(__file__).resolve().parents[1]
+REPO = EXABOX.parents[2]
+DATA = json.loads((Path(__file__).parent / "superset_66874.json").read_text())
+ROOTS = (EXABOX, REPO / "tests/ttnn/unit_tests/operations/ccl/blackhole_CI/galaxy")
+OPT_RE = re.compile(r"""["'](--[a-z][a-z0-9-]+)["']""")
+KINDS = {"relocated", "test_renamed", "not_a_check"}
+
+
+def _scan() -> tuple[set[str], set[str], set[str]]:
+    names: set[str] = set()
+    opts: set[str] = set()
+    tests: set[str] = set()
+    for root in ROOTS:
+        for p in root.rglob("*"):
+            if "__pycache__" in p.parts or not p.is_file() or p.suffix not in (".py", ".sh"):
+                continue
+            text = p.read_text(errors="ignore")
+            opts |= set(OPT_RE.findall(text))
+            if p.suffix != ".py":
+                continue
+            try:
+                tree = ast.parse(text)
+            except SyntaxError:
+                continue
+            for n in ast.walk(tree):
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    names.add(n.name)
+                    if n.name.startswith("test"):
+                        tests.add(n.name)
+                elif isinstance(n, ast.Assign):
+                    names |= {t.id for t in n.targets if isinstance(t, ast.Name)}
+                elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name):
+                    names.add(n.target.id)
+    return names, opts, tests
+
+
+NAMES, OPTS, TESTS = _scan()
+
+
+def _missing() -> list[str]:
+    out = []
+    for path, v in DATA["files"].items():
+        out += [f"{path}::{n}" for n in v["names"] if n not in NAMES]
+        out += [f"{path}::{o}" for o in v["options"] if o not in OPTS]
+    return out
+
+
+class TestNothingLost(unittest.TestCase):
+    def test_every_name_and_option_is_still_there_or_covered(self):
+        gone = [m for m in _missing() if m not in DATA["covered"]]
+        self.assertEqual(gone, [], "in the absorbed line but neither here nor covered: " + ", ".join(gone))
+
+    def test_every_covered_entry_is_still_needed(self):
+        stale = [k for k in DATA["covered"] if k not in set(_missing())]
+        self.assertEqual(stale, [], "listed as covered but present again: remove from the manifest")
+
+    def test_every_cover_names_something_that_exists_and_a_test_that_proves_it(self):
+        bad = []
+        for key, c in sorted(DATA["covered"].items()):
+            if c["kind"] not in KINDS:
+                bad.append(f"{key}: kind {c['kind']}")
+            if c["by"] not in NAMES and c["by"] not in OPTS:
+                bad.append(f"{key}: covering name {c['by']} not in the tree")
+            if c["kind"] == "not_a_check":
+                if not c["why"]:
+                    bad.append(f"{key}: not_a_check needs a reason")
+            elif c["test"] not in TESTS:
+                bad.append(f"{key}: proving test {c['test']} not in the tests")
+        self.assertEqual(bad, [])
+
+    def test_the_manifest_is_not_empty(self):
+        self.assertGreater(sum(len(v["names"]) for v in DATA["files"].values()), 1000)
+
+
+if __name__ == "__main__":
+    unittest.main()

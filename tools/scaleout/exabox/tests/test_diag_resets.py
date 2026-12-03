@@ -161,6 +161,18 @@ class TestResetLoop(unittest.TestCase):
         self.assertEqual(self.calls, [])
         self.assertEqual([c.status for c in self._loop(("-glx_reset",), gate="true").checks], [PASS])
 
+    def test_cpld_banner_is_not_a_warning(self):
+        def fake_run(cmd, dry_run=False, **kw):
+            banner = "CPLD FW v1.16 or higher is required to use tt-smi -r on Galaxy systems."
+            return subprocess.CompletedProcess(cmd, 0, stdout=banner, stderr="")
+
+        with mock.patch.object(resets, "run", fake_run), contextlib.redirect_stdout(io.StringIO()):
+            phase = Phase(name="reset_loop")
+            resets.reset_loop("tt-smi", ("-glx_reset",), phase, dry_run=False, sys_root=self.root)
+        phase.rollup()
+        self.assertEqual([c.status for c in phase.checks], [PASS])
+        self.assertEqual(phase.status, PASS)
+
     def _lose_then_return(self):
         """A reset hook for fake_run: the first reset drops tray 3, the next brings it back."""
         lost = []

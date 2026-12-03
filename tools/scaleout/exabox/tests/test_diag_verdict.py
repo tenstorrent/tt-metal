@@ -103,7 +103,7 @@ CASES = {
     ),
     "F16": (check("end_fabric", details="fabric open hung: no exit in 370 s, killed"), "end_fabric.log"),
     "F18": (check("busbar_numeric", data={"vdd_min_mv": {CHIP: 760}}, parts=[CHIP]), "board"),
-    "F19": (check("didt_matmul_galaxy_after_reset", parts=[CHIP]), "vdd_min to 760 mV"),
+    "F19": (check("didt_runner_daily_after_reset", parts=[CHIP]), "vdd_min to 760 mV"),
     "F20": (check("busbar_numeric", data={"aiclk_mhz": {CHIP: 1350}, "vdd_min_mv": {CHIP: 700}}), "vdd_min to 760 mV"),
     "F21": (check("gddr_act_c3", parts=[CHIP]), "replace UBB2's board"),
     "F22": (check("gddr_dbi_fw", WARN, "FW bundle 19.16.0.0 is older than 19.17.1"), "flash firmware 19.17.1"),
@@ -568,7 +568,7 @@ class TestEndOpen(unittest.TestCase):
 
     def test_a_numeric_row_prints_the_pinpoint_where_line(self):
         pin = f"NUMERIC-PINPOINT {CHIP} tray 2 component=dram hits 3/5 (split core (1,2); detail)"
-        c = check("didt_matmul_galaxy_after_reset", parts=[CHIP], data={"pinpoint": [pin]})
+        c = check("didt_runner_daily_after_reset", parts=[CHIP], data={"pinpoint": [pin]})
         lines = verdict_lines(report(phase("busbar", c)))
         self.assertIn(f"  Where: {pin.removeprefix('NUMERIC-PINPOINT ')}", lines)
 

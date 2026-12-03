@@ -155,6 +155,12 @@ def env(name):
     )
 
 
+def minutes(name):
+    s = SHAPES[name]
+    ch = [float(x) for x in s["chunks"].split(",")]
+    return sum(ch) + len(ch) * s["gap"] / 60.0
+
+
 def main(argv):
     if argv and argv[0] == "list":
         for n in ORDER:

@@ -39,6 +39,16 @@ def tray_of(bdf):  # tray 1-4 from the PCI bus byte
     return {0x00: "1", 0x40: "2", 0xC0: "3", 0x80: "4"}.get(bus & 0xF0, "?")
 
 
+def same_bdf(x, y):
+    """Two PCI addresses are the same device, with or without the 0000: domain: '41:00.0' is '0000:41:00.0'."""
+
+    def full(b):
+        b = str(b or "").strip().lower()
+        return b if b.count(":") == 2 else f"0000:{b}"
+
+    return bool(x and y) and full(x) == full(y)
+
+
 def missing_module_warn(e, chips):
     """An exalens init that fails on a missing python module gets one loud WARN (stderr) naming
     the module and the chip(s), so a hang capture without NOC state is never only a JSON init_error. Returns the module.
@@ -57,7 +67,7 @@ def missing_module_warn(e, chips):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--noc", type=int, choices=[0, 1], help="NOC to read through (required without --code; --code: 0)")
-    ap.add_argument("--bdf", default="0000:02:00.0", help="target chip PCI BDF")
+    ap.add_argument("--bdf", default="0000:02:00.0", help="target chip PCI BDF (the 0000: domain is optional)")
     ap.add_argument("--unique-id", default="10714525003553276259", help="target chip unique id (decimal)")
     ap.add_argument("--all", action="store_true", help="probe every chip, not only the target")
     ap.add_argument("--out", help="JSON result file (required without --code)")
@@ -115,10 +125,7 @@ def main():
     devices = list(ctx.devices.values())
 
     def is_target(dev):
-        return (
-            bdf_of.get(int(dev.id), "").lower().endswith(a.bdf.lower().split(":", 1)[-1])
-            or str(getattr(dev, "unique_id", "")) == a.unique_id
-        )
+        return same_bdf(bdf_of.get(int(dev.id)), a.bdf) or str(getattr(dev, "unique_id", "")) == a.unique_id
 
     devices.sort(key=lambda d: (not is_target(d), int(d.id)))
     for dev in devices:
