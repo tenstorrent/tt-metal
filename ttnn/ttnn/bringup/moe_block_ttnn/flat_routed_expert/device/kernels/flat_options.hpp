@@ -144,4 +144,13 @@ constexpr uint32_t combine_handoff_arg = get_named_compile_time_arg_val("combine
 constexpr bool reports_to_combine = combine_report_arg != 0;
 constexpr bool hands_y_to_combine = combine_handoff_arg != 0;
 
+// ---- (bring-up, pone share) FlatLayoutOptions.ring_source: rel7's moe_compute ring tensors read in place ----
+// ring cores (0: the plan's own weight layout). Then a gate/up core's runtime arg 1 is its first h tile (not its column
+// group), its weight K-blocks are runs of rel7's stored 4-tile rows (gate_up_weight_read.hpp's expert stride), and a
+// down core reads two ring cores' w2 streams (4 hidden tiles each) and takes their h tiles through each stream's K
+// table (down_weight_reader.cpp, down_compute.cpp)
+constexpr uint32_t ring_source = get_named_compile_time_arg_val("ring_source");
+// ring_source: w2's stored 4-tile rows per (ring core, expert) (the K tiles padded to whole 7-row blocks)
+constexpr uint32_t ring_w2_rows = get_named_compile_time_arg_val("ring_w2_rows");
+
 }  // namespace flat_options

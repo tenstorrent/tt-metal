@@ -72,6 +72,19 @@ def ring_cache_suffix(fmt=None):
     return f"_r{r}" if r else ""
 
 
+def quant_cache_suffix():
+    """(pone share, default off) DSV41_MOE_QUANT=mse: the routed experts re-quantized with a least-squares shared exponent
+    per 16-value group along the output dim ("d_mse": rel7's layout, bytes and kernels; each group's exponent the max or
+    one below, whichever has the smaller squared error) - its own cache key, the directories written by the share track's
+    host tool (relpf/pone/share/dmse_requant.py), never built here."""
+    q = os.environ.get("DSV41_MOE_QUANT", "")
+    if q in ("", "rne"):
+        return ""
+    if q != "mse":
+        raise ValueError(f"DSV41_MOE_QUANT={q}: '' / rne (ttnn's packer) or mse")
+    return "_qmse"
+
+
 def expert_cache_dir(layer_id: int, fmt=None):
     """Directory of the packed + quantized routed-expert tensors (see TTMoEDecode ``weight_cache_dir``); None = off."""
     from models.demos.blackhole.deepseek_v41_flash.tt import moe_place
@@ -80,7 +93,10 @@ def expert_cache_dir(layer_id: int, fmt=None):
         WEIGHT_CACHE
     )  # the packed tensors are in DEVICE order: a placement (DSV41_MOE_PLACE) keys the directory by its permutation
     return (
-        os.path.join(WEIGHT_CACHE, f"layer_{layer_id}{moe_place.cache_suffix(layer_id)}{ring_cache_suffix(fmt)}")
+        os.path.join(
+            WEIGHT_CACHE,
+            f"layer_{layer_id}{moe_place.cache_suffix(layer_id)}{ring_cache_suffix(fmt)}{quant_cache_suffix()}",
+        )
         if WEIGHT_CACHE and WEIGHT_CACHE != "0"
         else None
     )
@@ -112,6 +128,13 @@ def load_moe_layer(layer_id: int, dtype=torch.bfloat16, ckpt_dir=CKPT_DIR, exper
     warm = (
         experts is None and _expert_cache_warm(layer_id, layer_fmt.fmt(layer_id))
     ) or not load_experts  # packed experts are cached: skip the 384-expert dequant
+    if quant_cache_suffix() and experts is None and load_experts and not warm:
+        # (DSV41_MOE_QUANT=mse: the d_mse tensors come from the share track's host re-quantizer only - a cold build here
+        # would write ttnn's RNE packing under the mse key)
+        raise RuntimeError(
+            f"DSV41_MOE_QUANT=mse: no d_mse cache for layer {layer_id} at {expert_cache_dir(layer_id, layer_fmt.fmt(layer_id))}"
+            " (write it with relpf/pone/share/dmse_requant.py)"
+        )
     ids = [] if warm else (list(range(NUM_ROUTED)) if experts is None else list(experts))
     w0 = w1 = w2 = None
     if not warm:

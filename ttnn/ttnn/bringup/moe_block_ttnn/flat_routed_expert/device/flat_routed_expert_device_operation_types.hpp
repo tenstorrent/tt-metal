@@ -41,6 +41,15 @@ struct FlatLayoutOptions {
     // many bytes (8192: Marko Staletovic's 1e2ab798da1). Same math, only the forwarding granularity changes. Default 0
     // (= the source's program).
     uint32_t x_min_piece_bytes = 0;
+    // (bring-up, pone share track: P reads rel7's routed experts in place) the routed weights are rel7's moe_compute
+    // ring tensors of this many ring cores (MOE_COMPUTE_RING; ttnn.experimental.prepare_w0_w1 /
+    // w2_tensor_for_moe_compute
+    // + get_weight_mem_configs: bfp4 [K32, N32] tiles, HEIGHT_SHARDED over the DRAM banks, shard s = ring cores
+    // [s C / banks, (s + 1) C / banks)), not the plan's own bank layout. One gate/up core a ring core (its whole
+    // gate / up tile pairs: 2 or 1), its weight blocks read in place (expert stride + K-block stride); C / 2 down cores
+    // of two ring cores' w2 streams each, their h tiles through a per-stream K table (the ring-rotated K order). 0: off
+    // (the plan's own layout, the source's program). Ring 40 at DeepSeek-V4.1-Flash dims only.
+    uint32_t ring_source = 0;
 
     // the tile bytes of x / h in these formats
     uint32_t x_tile() const { return x_bf16 ? 2048u : 1088u; }
