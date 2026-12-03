@@ -169,7 +169,9 @@ class EltwiseBinaryReuseDestGolden(EltwiseBinaryGolden):
         check_source_layout(flat_a.numel() // per_tile, geometry, dense_layout)
         tile_count_out = flat_a.numel() // (per_tile * inner_dim)
 
-        packed: List[int] = []
+        # bytearray, not a list: extending a list with one of these buffers
+        # would build a Python int per output byte.
+        packed = bytearray()
         for out_tile in range(tile_count_out):
             block = out_tile // output_tiles_in_block
             in_block = out_tile % output_tiles_in_block

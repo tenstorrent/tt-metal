@@ -421,7 +421,7 @@ class Golden:
 
     def _tile_to_l1(
         self, values: torch.Tensor, index: int, fmt: DataFormat, geometry: Dict
-    ) -> List[int]:
+    ) -> bytearray:
         """Tile `index` of `values`, packed the way the harness writes L1."""
         per_tile = datums_per_tile(**geometry)
         chunk = values.reshape(-1)[index * per_tile : (index + 1) * per_tile]
