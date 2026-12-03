@@ -27,7 +27,7 @@ CORE_GRID = ttnn.CoreCoord(12, 9)  # transposed: 9 N cores, 8 tiles of each grou
 
 
 def router_config(max_payload_size):
-    config = ttnn._ttnn.fabric.FabricRouterConfig()
+    config = ttnn.FabricRouterConfig()
     config.max_packet_payload_size_bytes = max_payload_size
     return config
 
