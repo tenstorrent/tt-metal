@@ -1033,7 +1033,10 @@ def test_sparse_sdpa_head_passes_low_l1(device):
     shape = [1, 1, grid.x * grid.y * 120 * 32, 32]
     mem = ttnn.create_sharded_memory_config(shape, ttnn.CoreGrid(y=grid.y, x=grid.x), ttnn.ShardStrategy.HEIGHT)
     blocker = ttnn.from_torch(
-        torch.zeros(shape, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device,
+        torch.zeros(shape, dtype=torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
         memory_config=mem,
     )
     try:

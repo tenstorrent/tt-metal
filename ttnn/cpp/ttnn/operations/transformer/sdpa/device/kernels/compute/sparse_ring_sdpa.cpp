@@ -98,7 +98,7 @@ constexpr uint32_t cb_balance = get_named_compile_time_arg_val("cb_balance");
 // One region of the state banks per slot.
 // CB 9: per Q row, O (a changed group's chunk PV goes to the step-sized scratch, recipe::pv_scratch_cb).
 constexpr uint32_t kOutRegionTiles = Sq_chunk_t * vDHt * sdpa_out_stride;
-constexpr uint32_t kSumRegionTiles = Sq_chunk_t;             // CB 13, and the maxima in CB 10
+constexpr uint32_t kSumRegionTiles = Sq_chunk_t;  // CB 13, and the maxima in CB 10
 constexpr uint32_t q_chunk_tiles = Sq_chunk_t * DHt;
 constexpr uint32_t kt_entry_tiles = DHt * Sk_chunk_t;
 constexpr uint32_t v_entry_tiles = Sk_chunk_t * vDHt;
@@ -409,8 +409,8 @@ SPARSE_RING_COLD void pooled_slot_step(uint32_t i, bool partial_tiles) {
 }
 }  // namespace
 
-// Size-optimized, as the ring joint wrapper's (ring_joint_sdpa.cpp): the per-step work is in the recipe step; the pooled
-// bias build was 176 B over the kernel config buffer at the kernel's level (kept_only, Blackhole, SFPI 8.4).
+// Size-optimized, as the ring joint wrapper's (ring_joint_sdpa.cpp): the per-step work is in the recipe step; the
+// pooled bias build was 176 B over the kernel config buffer at the kernel's level (kept_only, Blackhole, SFPI 8.4).
 __attribute__((optimize("Os"))) void kernel_main() {
     uint32_t argidx = 0;
     // With load balancing, replaced by positions in the core's unit table.

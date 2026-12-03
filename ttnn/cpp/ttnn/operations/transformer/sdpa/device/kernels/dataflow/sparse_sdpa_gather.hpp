@@ -160,10 +160,11 @@ FORCE_INLINE void paged_pool_gather(
     }
 }
 
-// Zero key rows [valid, k_tiles * 32) of a gathered paged chunk in the K^T layout, and every pool below `valid` that the
-// gather skipped (a sentinel or an id past the user's blocks): masked keys must be finite (zeros).
+// Zero key rows [valid, k_tiles * 32) of a gathered paged chunk in the K^T layout, and every pool below `valid` that
+// the gather skipped (a sentinel or an id past the user's blocks): masked keys must be finite (zeros).
 template <uint32_t pool, uint32_t d_tiles, uint32_t k_tiles, uint32_t blocks_per_seq>
-FORCE_INLINE void paged_zero_rows(uint32_t dst_l1, volatile tt_l1_ptr uint32_t* idx_ptr, uint32_t base, uint32_t valid) {
+FORCE_INLINE void paged_zero_rows(
+    uint32_t dst_l1, volatile tt_l1_ptr uint32_t* idx_ptr, uint32_t base, uint32_t valid) {
     constexpr uint32_t tile_words = tt::constants::TILE_HW / 2;
     constexpr uint32_t face_words = tt::constants::FACE_HW / 2;
     constexpr uint32_t row_words = tt::constants::FACE_WIDTH / 2;

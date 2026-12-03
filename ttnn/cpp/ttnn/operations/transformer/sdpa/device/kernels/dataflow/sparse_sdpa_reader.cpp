@@ -79,8 +79,8 @@ void kernel_main() {
     constexpr uint32_t latent_width = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::LATENT_WIDTH);
     constexpr uint32_t packed_row_bytes = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::PACKED_ROW_BYTES);
     static_assert(!scaled_kv || stage_chunks == 1);
-    // Paged TILE cache (SparsePagedKV): the gather writes the chunk's tiles straight into the recipe K CB (no row CB, no
-    // tilize), one chunk per step.
+    // Paged TILE cache (SparsePagedKV): the gather writes the chunk's tiles straight into the recipe K CB (no row CB,
+    // no tilize), one chunk per step.
     constexpr uint32_t paged_pool = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::PAGED_POOL);
     constexpr uint32_t paged_blocks = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::PAGED_BLOCKS);
     static_assert(paged_pool == 0 || (!scaled_kv && stage_chunks == 1 && !block_cyclic));
@@ -138,9 +138,9 @@ void kernel_main() {
         }
         // Q rows [t0, t0 + n) of pass `pass` (rows past the token's H heads are zeros) into the reserved Q CB space.
         // Q is [1,H,S,K_DIM] row-major: row (h,tok) = page h*S+tok.
-        // `split`: the core's first Q fetch, which every core issues at once and compute waits on: the writer reads rows
-        // [16, 32) of each real tile row on its NoC (an IS_Q request) while this reads rows [0, 16); returns the request
-        // count (acked after the read barrier). Later fetches run ahead of compute here alone.
+        // `split`: the core's first Q fetch, which every core issues at once and compute waits on: the writer reads
+        // rows [16, 32) of each real tile row on its NoC (an IS_Q request) while this reads rows [0, 16); returns the
+        // request count (acked after the read barrier). Later fetches run ahead of compute here alone.
         auto read_q_rows = [&](uint32_t pass, uint32_t t0, uint32_t n, bool split = false) {
             uint32_t requests = 0;
             for (uint32_t t = 0; t < n; ++t) {
