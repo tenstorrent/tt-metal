@@ -9,7 +9,11 @@
 # Launch: ttp detach --idle-ok "waits on the blx04 broker" <name> -- bash chain1160.sh <name> <label> <plan> ...
 set -eo pipefail
 D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t1160; P=/home/smarton/fasth3/tt-metal/tt-project
-N=${1:?name}; LABEL=${2:?label}; PLAN=${3:?plan}; OPT=${4:--}; MAXJOBS=${5:-2}; CAP=6
+N=${1:?name}; LABEL=${2:?label}; PLAN=${3:?plan}; OPT=${4:--}; MAXJOBS=${5:-2}
+# The task's cap is 6 jobs. T1160_CAP=7 was set once, by hand, at 17:32 PST 2026-12-02, to take up job 302: the line
+# below that looks for our script's lines missed the broker's "[HH:MM:SS] [stdout] " prefix, read job 290 (a real try,
+# cut by its own timeout after 565 s) as dropped from the line and submitted job 302 before the cap could count 290.
+CAP=${T1160_CAP:-6}
 SHA=${T1160_SHA:-$(cat $R/tree-4e1ea29b1714/COMMIT)}; RUN=${T1160_RUN:-run1160.sh}; TREE=${T1160_TREE:-"ltx-rt commit"}
 export FH_URGENT_TASK=t1160
 source $P/harness/templates/chain/chainlib.sh
@@ -64,8 +68,9 @@ while :; do
       continue
     fi
     if [ "$CHAIN_JOB_STATUS" = expired ]; then say "$N.$k job=$CHAIN_JOB_ID expired in the queue with a host reboot (no try)"; continue; fi
-    # ended with no line of our run script in its log and no device fault: it never started (dropped from the line)
-    if [ "$CHAIN_JOB_EXIT" != 0 ] && [ -n "$CHAIN_JOB_ID" ] && [ $nostart -lt 3 ] && ! { [ -n "$L" ] && grep -aqE "^(LABEL=|T1160)|$FAULTS" "$L"; }; then
+    # ended with no line of our run script in its log and no device fault: it never started (dropped from the line).
+    # The broker log prefixes each line of ours with "[HH:MM:SS] [stdout] ".
+    if [ "$CHAIN_JOB_EXIT" != 0 ] && [ -n "$CHAIN_JOB_ID" ] && [ $nostart -lt 3 ] && ! { [ -n "$L" ] && grep -aqE "(^|\\] )(LABEL=|T1160)|$FAULTS" "$L"; }; then
       nostart=$((nostart + 1))
       say "$N.$k job=$CHAIN_JOB_ID ended ${CHAIN_JOB_STATUS:-unknown} before our script ran (dropped from the line; no try, $nostart of 3)"
       sleep 120; continue
