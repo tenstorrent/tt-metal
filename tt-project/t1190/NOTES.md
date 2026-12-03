@@ -142,3 +142,23 @@ embedder's share is taken out, op by op. CPU only, from the rows task 1161 saved
   gate, with two extra arms: fp32 accumulation in the attention op, `to_out` at HiFi4. Unit test: block 1's
   attention on job 274's saved norm1 rows against the authors' fp32 attention must be within 2.0 x the authors'
   bf16 figure (video rows 0.0073); today it is 0.0368.
+
+## Result (run 4367, 20:24 PST 12-02): the task is finished
+
+- left1190 rc 0 (50 blocks, `left.json` complete), post1190 rc 0: `BLOCKS-2.txt` written 20:13 PST, RULE.txt unchanged
+  (sha256 352392b4...2db4).
+- By the rule: stop condition not met, 31 of 50 blocks above the margin (block 1; 10 of blocks 2-29, each on one
+  kind of row; all 20 of blocks 30-49; block 50 at level). The op: attention (blocks 1, 37, 49 above; norm1, norm2,
+  feed-forward at level in all seven blocks with op rows). Largest D / A: block 37 audio rows, 0.0382 / 0.0075 = 5.06.
+- conclusion: 'a port difference in attention of block 37 (proposal attached)'.
+- Written this run in `/home/smarton/fasth3/private/lightx2v-text-fwd1/blocks-left/`:
+  `CONCLUSION.txt` (sha256 f339b425...484a1) and `PROPOSAL-attention.txt` (sha256 80750e2c...776a; proposed only).
+- Listed only: the device's attention is about 1% small (gain 0.984 to 0.995 on 19 of 20 rows) and scatters 3 to 5
+  times more than the authors' bf16; correlation 0.9992 or more in blocks 1 to 49. Reads as a precision setting.
+- Code reading added this run (no run): on the 4x8 mesh the sequence factor is 8 (`pipeline_minimax_h3.py` line
+  1060), so `use_exp_ring_sdpa` (needs 32) was off and job 274 took the ring joint SDPA path, which
+  `MINIMAX_H3_SDPA_MM_FIDELITY=hifi4` reaches. `to_out` has no switch: HiFi2 with `math_approx_mode=True`. So
+  BLOCKS-2.txt's header "HiFi4 matmuls" is wrong for `to_out`; corrected in CONCLUSION.txt, the table not rewritten.
+- Not measured: which setting inside attention; what a fix does to the forward's 15.0% (authors' bf16 10.9%);
+  whether any of it is visible.
+- Nothing is left to run for this task. The proposed device job and fix are a follow-up in the hand-off, not started.
