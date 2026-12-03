@@ -87,22 +87,28 @@ Rewritten 23:20 PST 2026-12-02 at the hand-off of run 4412 (first written in run
 - `stage2b-1187` was scoring at 06:09 PST (bh s44 first, then bh s42, bq, bf, bx; then bgstab over 10 pairs).
   `tp-commit --check` lists none of ours (only t1226's). The chain's measure recorded progress on o425 and o426.
 
-## Next steps, in order (all model work left is step 2-5)
+## Run 4503, 06:20 PST 12-03: the last step is a script
 
-1. `ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/4476/stage2b-1187.rc` passes; the log
-   ends `STAGE2 done:`; `AFTER1187 score done fail=...` says 0 (a failed clip: read its `vb/*.log`).
-2. From another folder: `python3 -I /home/smarton/fasth3/tt-metal/tt-project/t1187/table1187.py`; read TABLE.txt's
-   VBench and background rows of bh, bq, bf, bx; put them in CONCLUSION.txt ("Beside the rule", header) and in
-   MESSAGE-draft.md (`SCORE_LINES`). Reported, not judged: no verdict changes.
-3. Receipts: `ttp obligation receipt o425 "<evidence>" --milestone s3-cut-seeds`; o426: receipt or progress
-   (the full-steps baseline: seven-off and bh render one latent; no default landed, a proposal).
-4. Cleanup: the land worktree `/home/smarton/fasth3/data/t1187/land` (branch `ttp/t1187-land`, landed as
-   51a4e808fa4c) may go with `git worktree remove` if clean; ledger #7072 (data folder, ends 12-09) stays open
-   while the folder stays, #7073 is the kept result folder; `tp-commit --check`.
-5. result.json `done` with `message` = MESSAGE-draft.md, `no_push` (only notes beyond the landed commit), cells,
-   follow-ups: (a) the proposal as the user's decision (bh pick, bq cheaper; per-file fidelity in policy.py, CPU
-   test, default-path device job, a second start-frame case with a still region first); (b) why the tip's
-   seven-off differs from job 142 and main in the leaves window (07d96d4d2f21, 0a817e50a13a).
+The waiting hand-off of run 4495 was not taken: its `on_pass_cmd` only rebuilt TABLE.txt and wrote no hand-off.
+Now the whole rest is model-free: `tt-project/t1187/finish1187.sh` (project root, commit 312638259965) runs
+`final1187.py`, which rebuilds TABLE.txt, puts the VBench and background rows of the arms into CONCLUSION.txt
+("Beside the rule", lines "- The later arms ...") and into the chat message (`MESSAGE-1187.md`, the `SCORE_LINES`
+line), and writes the final `done` hand-off (`HANDOFF-1187.json`) to `$TTP_RESULT`. A row that was not scored is
+named as such with the chain's rc, the log's first error line and its last 20 lines; the rows are reported beside
+the rule, so no verdict depends on them. Tested twice on the partial rows (safe to repeat), then CONCLUSION.txt
+was put back (`/home/smarton/fasth3/data/t1187/CONCLUSION.before-final.txt` is the copy from before).
+`MESSAGE-draft.md` and `HANDOFF-draft.json` here are the same texts as the two files in the task folder.
+
+Done in this run: receipt o425 (`--milestone s3-cut-seeds`), progress o426 (`--milestone` is refused on a
+progress line), `tp-commit --check` lists nothing.
+
+## Next steps
+
+1. The daemon runs `finish1187.sh` once `ttp detach --check .../runs/4476/stage2b-1187.rc` passes. Nothing else
+   is left. A wake by hand: `TTP_RESULT="$TTP_RUN_DIR/result.json" tt-project/t1187/finish1187.sh`, then read the
+   message's score table.
+2. Left as it is: the land worktree `/home/smarton/fasth3/data/t1187/land` (branch `ttp/t1187-land`, landed as
+   51a4e808fa4c); ledger #7072 (data folder, ends 12-09) and #7073 (the kept result folder).
 
 ## Not to forget
 
