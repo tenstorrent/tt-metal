@@ -25,14 +25,18 @@ void bind_fused_recurrent_gated_delta_rule(nb::module_& mod) {
         "FusedRecurrentGdnProgramConfig",
         R"doc(Geometry of ttnn.transformer.fused_recurrent_gated_delta_rule: how the (batch, value head) work is cut
         into units and placed on the grid. A unit is one V-slice of one head; a head split into NV slices runs on
-        NV cores, and its results are bit-identical to the unsplit head's. A field left None is chosen by the op:
-        it splits a head in four while the units take at most 72 cores, in two while they fit the grid, and not at
-        all otherwise. This build runs one unit per core.
+        NV cores, and its results are bit-identical to the unsplit head's. The units are balanced over the cores,
+        and a core runs its units one after the other, so a call with more units than cores runs too; the results
+        do not depend on the placement either. A field left None is chosen by the op: it takes the slices per head
+        with the lowest time by its cost model (at K = V = 128: a head in four while the units take at most 72
+        cores, in two while they fit the grid, and whole otherwise), and it spreads the units over as many cores
+        as the grid has.
 
         Keyword Args:
             num_slices (int, optional): NV, the V-slices per head: 1, 2 or 4, a divisor of V / 32 (V / 32 / NV tile
                 columns per unit).
-            units_per_core (int, optional): the most units (b, hv, V-slice) a core runs. This build accepts 1.)doc")
+            units_per_core (int, optional): the most units (b, hv, V-slice) a core runs: the call takes
+                ceil(units / units_per_core) cores, which must fit the grid.)doc")
         .def(
             nb::init<std::optional<uint32_t>, std::optional<uint32_t>>(),
             nb::kw_only(),
@@ -59,6 +63,10 @@ void bind_fused_recurrent_gated_delta_rule(nb::module_& mod) {
         .def_ro("num_cores", &FusedRecurrentGdnGeometry::num_cores, "C, the cores the call uses")
         .def_ro("num_units", &FusedRecurrentGdnGeometry::num_units, "N = B * HV * NV")
         .def_ro("grid_y", &FusedRecurrentGdnGeometry::grid_y)
+        .def_ro(
+            "predicted_time_ns",
+            &FusedRecurrentGdnGeometry::predicted_time_ns,
+            "the cost model's estimate of the program's device time, in ns")
         .def(
             "core_units",
             &FusedRecurrentGdnGeometry::core_units,
@@ -82,9 +90,17 @@ void bind_fused_recurrent_gated_delta_rule(nb::module_& mod) {
            uint32_t value_dim,
            const tt::tt_metal::CoreCoord& grid_size,
            uint32_t num_tokens,
+           std::optional<uint32_t> key_dim,
            const std::optional<FusedRecurrentGdnProgramConfig>& program_config) {
             return ttnn::transformer::resolve_fused_recurrent_gdn_geometry(
-                batch_size, num_value_heads, value_dim, num_tokens, grid_size.x, grid_size.y, program_config);
+                batch_size,
+                num_value_heads,
+                key_dim.value_or(value_dim),
+                value_dim,
+                num_tokens,
+                grid_size.x,
+                grid_size.y,
+                program_config);
         },
         nb::kw_only(),
         nb::arg("batch_size"),
@@ -92,10 +108,11 @@ void bind_fused_recurrent_gated_delta_rule(nb::module_& mod) {
         nb::arg("value_dim"),
         nb::arg("grid_size"),
         nb::arg("num_tokens") = 1,
+        nb::arg("key_dim") = nb::none(),
         nb::arg("program_config") = nb::none(),
         R"doc(The geometry ttnn.transformer.fused_recurrent_gated_delta_rule uses for a call of these shapes on a
         compute grid of `grid_size` (device.compute_with_storage_grid_size()), with the program config's rules
-        checked. Host only: no device is touched.
+        checked, and the cost model's estimate of the program's device time. Host only: no device is touched.
 
         Keyword Args:
             batch_size (int): B.
@@ -103,6 +120,7 @@ void bind_fused_recurrent_gated_delta_rule(nb::module_& mod) {
             value_dim (int): V, a multiple of 32.
             grid_size (ttnn.CoreCoord): the compute grid.
             num_tokens (int): T. Default 1.
+            key_dim (int, optional): K, a multiple of 32. Default value_dim. It enters the time estimate only.
             program_config (ttnn.transformer.FusedRecurrentGdnProgramConfig, optional): as the op takes it.
 
         Returns:
@@ -112,8 +130,8 @@ void bind_fused_recurrent_gated_delta_rule(nb::module_& mod) {
         R"doc(
         Fused recurrent Gated Delta Rule (flash-linear-attention `fused_recurrent_gated_delta_rule`): the per-token
         recurrence of gated-DeltaNet decode (T = 1) and speculative verify (T = K + 1), one program per call, the
-        state carried on-core across the T tokens. One Tensix core per unit, a unit being one V-slice of a (batch
-        row, value head); program_config.num_slices sets the slices per head.
+        state carried on-core across the T tokens. The work is cut into units, a unit being one V-slice of a (batch
+        row, value head), and the units are balanced over the cores (program_config).
 
         Per token t and value head hv, which reads key head hv // (HV // H), with S the fp32 state [K, V]::
 
@@ -175,7 +193,8 @@ void bind_fused_recurrent_gated_delta_rule(nb::module_& mod) {
         common runtime arguments and nothing else is launched. The per-head state pool and the in-kernel gates
         are later keyword additions.
 
-        Limits of this build: B*HV*num_slices must fit the compute grid (one unit per core); T is at most 32 per call;
+        Limits of this build: T is at most 32 per call; the batch is not bound by the grid (with more units than
+        cores a core runs several, one after the other, and the time grows with the state bytes moved);
         every tensor but the ring's block index is TILE and interleaved, in plain 32x32 tiles (not transposed) with the
         default tile padding. Every combination rule is checked in a fixed order, so a wrong call fails on its own
         message: HV a multiple of H; K and V multiples of 32; q, k and v of one dtype; initial_state [Bs >= B, HV, K,

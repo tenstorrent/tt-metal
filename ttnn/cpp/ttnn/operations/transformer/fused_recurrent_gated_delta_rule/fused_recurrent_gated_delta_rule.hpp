@@ -16,8 +16,9 @@ namespace ttnn::transformer {
 /**
  * Fused recurrent Gated Delta Rule forward (flash-linear-attention `fused_recurrent_gated_delta_rule`): the
  * per-token recurrence of gated-DeltaNet decode (T = 1) and speculative verify (T = K + 1), one program per call,
- * the state carried on-core across the T tokens. One Tensix core per unit, a unit being one V-slice of a (b, hv)
- * head (program_config; the op splits a head in four, in two or not at all, and the bits do not depend on it).
+ * the state carried on-core across the T tokens. The work is cut into units, a unit being one V-slice of a (b, hv)
+ * head, balanced over the cores; a core runs its units one after the other, so any batch runs (program_config; the
+ * bits do not depend on the geometry).
  *
  * Per token t and value head hv, which reads key head hv // (HV // H), with S the fp32 state [K, V]:
  *   q̂ = q / sqrt(sum(q²) + ε), k̂ = k / sqrt(sum(k²) + ε)   with use_qk_l2norm_in_kernel (ε = 1e-6 inside the root),
