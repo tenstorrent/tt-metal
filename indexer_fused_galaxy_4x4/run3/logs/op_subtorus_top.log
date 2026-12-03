@@ -1,0 +1,219 @@
+===== indexer_fused 4x4 subtorus: TT_VISIBLE_DEVICES=2,3,6,7,10,11,14,15,18,19,22,23,26,27,30,31
+2026-12-03 10:19:47.050 | DEBUG    | ttnn:<module>:45 - Initial ttnn.CONFIG:
+Config{cache_path=/home/malimpic/.cache/ttnn,model_cache_path=/home/malimpic/.cache/ttnn/models,tmp_dir=/tmp/ttnn,enable_model_cache=false,enable_fast_runtime_mode=true,validate_program_args=false,throw_exception_on_fallback=false,enable_logging=false,enable_graph_report=false,enable_graph_python_stack_traces=false,enable_detailed_buffer_report=false,enable_detailed_tensor_report=false,enable_comparison_mode=false,comparison_mode_should_raise_exception=false,comparison_mode_pcc=0.9999,root_report_path=generated/ttnn/reports,report_name=std::nullopt,strict_ccl_topology=false,verify_replicated_shards_on_dump=true,matmul_model_config=false,matmul_model_path=,std::nullopt}
+
+HOST-CLOCK: governor schedutil; uclamp_min 1024 on 68/68 threads
+============================= test session starts ==============================
+platform linux -- Python 3.10.22, pytest-9.0.3, pluggy-1.7.0 -- /opt/venv/bin/python3
+cachedir: .pytest_cache
+benchmark: 5.2.3 (defaults: timer=time.perf_counter disable_gc=False min_rounds=5 min_time=0.000005 max_time=1.0 calibration_precision=10 warmup=False warmup_iterations=100000)
+rootdir: /tmp/malimpic/tt-metal-glx4x4
+configfile: pytest.ini
+plugins: anyio-4.16.0, repeat-0.9.4, cov-7.0.0, benchmark-5.2.3, timeout-2.4.0, dash-2.15.0, github-actions-annotate-failures-0.3.0, split-0.11.0
+timeout: 600.0s
+timeout method: signal
+timeout func_only: False
+collecting ... 2026-12-03 10:19:47.209 | WARNING  | tests.ttnn.conftest:pytest_collection_modifyitems:34 - Fast Runtime Mode is ON. Skipping tests tagged with @pytest.mark.requires_fast_runtime_mode_off
+collected 22 items
+
+tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4_ring_refused[subtorus-FABRIC_2D_TORUS_X-kimi_k3_1-sp1-ring] 2026-12-03 10:19:47.211 | info     |          Device | Opening user mode device driver (tt_cluster.cpp:258)
+2026-12-03 10:19:47.211 | info     |             UMD | Cluster constructor started. (cluster.cpp:446)
+2026-12-03 10:19:47.242 | info     |             UMD | Creating TopologyDiscovery for architecture: blackhole (topology_discovery.cpp:145)
+2026-12-03 10:19:47.242 | info     |             UMD | Starting topology discovery. (topology_discovery.cpp:162)
+2026-12-03 10:19:47.291 | info     |             UMD | Established firmware bundle version: 19.16.0 (topology_discovery.cpp:686)
+2026-12-03 10:19:47.294 | info     |             UMD | Completed topology discovery. (topology_discovery.cpp:167)
+2026-12-03 10:19:47.324 | warning  |             UMD | Board 0x47331831011 has 16 chips, but expected 32 chips for board type ubb_blackhole. (cluster_descriptor.cpp:1413)
+2026-12-03 10:19:47.333 | info     |             UMD | Opening local chip ids/PCIe ids: {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}/[2, 3, 6, 7, 10, 11, 14, 15, 26, 27, 30, 31, 18, 19, 22, 23] and remote chip ids {} (cluster.cpp:186)
+2026-12-03 10:19:47.364 | info     |             UMD | IOMMU: enabled (cluster.cpp:160)
+2026-12-03 10:19:47.364 | info     |             UMD | KMD version: 2.11.0 (cluster.cpp:163)
+2026-12-03 10:19:47.364 | info     |             UMD | Cluster constructor completed. (cluster.cpp:908)
+2026-12-03 10:19:47.377 | info     |             UMD | Starting devices in cluster (cluster.cpp:1509)
+2026-12-03 10:19:49.424 | info     |             UMD | Starting devices in cluster completed. (cluster.cpp:1518)
+2026-12-03 10:19:49.440 | info     |     Distributed | Using custom mesh graph descriptor: /tmp/malimpic/tt-metal-glx4x4/models/demos/deepseek_v3_d_p/experimental_descriptors/single_bh_galaxy_subtorus_xy4_graph_descriptor.textproto (metal_env.cpp:612)
+2026-12-03 10:19:49.464 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:19:49.464 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:19:49.464 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:19:49.464 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:19:49.788 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:19:49.788 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:19:49.788 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:19:49.788 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:19:49.831 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-03 10:19:49.831 | info     |          Fabric | mesh 0 shape 4x4: axis topologies derived as Y=LINE X=RING (control_plane.cpp:2700)
+2026-12-03 10:20:00.660 | info     |           Metal | Fabric initialized on 16 devices (fabric_firmware_initializer.cpp:614)
+2026-12-03 10:20:00.660 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_2D_TORUS_X (fabric_firmware_initializer.cpp:364)
+2026-12-03 10:20:04.981 | INFO     | conftest:expect_error_:982 - [EXPECTED_ERROR BEGIN] ValueError message="topology=Ring needs a fabric that wraps the TP axis"
+2026-12-03 10:20:04.981 | INFO     | conftest:expect_error_:987 - [EXPECTED_ERROR END] ValueError message="topology=Ring needs a fabric that wraps the TP axis"
+PASSED
+tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_X-kimi_k3_1-sp0-linear] 2026-12-03 10:20:05.052 | info     |     Distributed | Using custom mesh graph descriptor: /tmp/malimpic/tt-metal-glx4x4/models/demos/deepseek_v3_d_p/experimental_descriptors/single_bh_galaxy_subtorus_xy4_graph_descriptor.textproto (metal_env.cpp:612)
+2026-12-03 10:20:05.074 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:20:05.074 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:20:05.074 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:20:05.074 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:20:05.516 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:20:05.516 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:20:05.516 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:20:05.516 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:20:05.529 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-03 10:20:05.529 | info     |          Fabric | mesh 0 shape 4x4: axis topologies derived as Y=LINE X=RING (control_plane.cpp:2700)
+2026-12-03 10:20:05.599 | info     |           Metal | Fabric initialized on 16 devices (fabric_firmware_initializer.cpp:614)
+2026-12-03 10:20:05.599 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_2D_TORUS_X (fabric_firmware_initializer.cpp:364)
+2026-12-03 10:20:10.274 | INFO     | tests.ttnn.unit_tests.operations.experimental.indexer_fused.galaxy.test_indexer_fused_galaxy_4x4_bh:test_galaxy_4x4:129 - INDEXER-FUSED-PERF galaxy 4x4 subtorus FABRIC_2D_TORUS_X sp0 tp-linear kimi_k3_1: median 34.24 us over 10 replays (min 32.94, max 34.82)
+PASSED
+tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_X-kimi_k3_1-sp0-ring] 2026-12-03 10:20:11.689 | INFO     | tests.ttnn.unit_tests.operations.experimental.indexer_fused.galaxy.test_indexer_fused_galaxy_4x4_bh:test_galaxy_4x4:129 - INDEXER-FUSED-PERF galaxy 4x4 subtorus FABRIC_2D_TORUS_X sp0 tp-ring kimi_k3_1: median 30.02 us over 10 replays (min 29.42, max 30.64)
+PASSED
+tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_X-kimi_k3_1-sp1-linear] 2026-12-03 10:20:13.054 | INFO     | tests.ttnn.unit_tests.operations.experimental.indexer_fused.galaxy.test_indexer_fused_galaxy_4x4_bh:test_galaxy_4x4:129 - INDEXER-FUSED-PERF galaxy 4x4 subtorus FABRIC_2D_TORUS_X sp1 tp-linear kimi_k3_1: median 34.13 us over 10 replays (min 33.01, max 38.00)
+PASSED
+tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_X-glm_5_3-sp0-linear] 2026-12-03 10:20:13.135 | info     |     Distributed | Using custom mesh graph descriptor: /tmp/malimpic/tt-metal-glx4x4/models/demos/deepseek_v3_d_p/experimental_descriptors/single_bh_galaxy_subtorus_xy4_graph_descriptor.textproto (metal_env.cpp:612)
+2026-12-03 10:20:13.159 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:20:13.159 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:20:13.159 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:20:13.159 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:20:13.599 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:20:13.599 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:20:13.599 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:20:13.599 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:20:13.608 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-03 10:20:13.608 | info     |          Fabric | mesh 0 shape 4x4: axis topologies derived as Y=LINE X=RING (control_plane.cpp:2700)
+2026-12-03 10:20:23.080 | info     |           Metal | Fabric initialized on 16 devices (fabric_firmware_initializer.cpp:614)
+2026-12-03 10:20:23.080 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_2D_TORUS_X (fabric_firmware_initializer.cpp:364)
+2026-12-03 10:20:27.734 | INFO     | tests.ttnn.unit_tests.operations.experimental.indexer_fused.galaxy.test_indexer_fused_galaxy_4x4_bh:test_galaxy_4x4:129 - INDEXER-FUSED-PERF galaxy 4x4 subtorus FABRIC_2D_TORUS_X sp0 tp-linear glm_5_3: median 51.16 us over 10 replays (min 50.75, max 52.60)
+PASSED
+tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_X-glm_5_3-sp0-ring] 2026-12-03 10:20:29.173 | INFO     | tests.ttnn.unit_tests.operations.experimental.indexer_fused.galaxy.test_indexer_fused_galaxy_4x4_bh:test_galaxy_4x4:129 - INDEXER-FUSED-PERF galaxy 4x4 subtorus FABRIC_2D_TORUS_X sp0 tp-ring glm_5_3: median 51.31 us over 10 replays (min 51.00, max 52.53)
+PASSED
+tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_X-glm_5_3-sp1-linear] 2026-12-03 10:20:30.562 | INFO     | tests.ttnn.unit_tests.operations.experimental.indexer_fused.galaxy.test_indexer_fused_galaxy_4x4_bh:test_galaxy_4x4:129 - INDEXER-FUSED-PERF galaxy 4x4 subtorus FABRIC_2D_TORUS_X sp1 tp-linear glm_5_3: median 51.39 us over 10 replays (min 51.08, max 52.89)
+PASSED
+tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_XY-kimi_k3_1-sp0-linear] 2026-12-03 10:20:30.644 | info     |           Metal | Fabric config changed from FabricConfig::FABRIC_2D_TORUS_X to FabricConfig::FABRIC_2D_TORUS_XY, reinitializing control plane (metal_env.cpp:495)
+2026-12-03 10:20:30.644 | info     |     Distributed | Using custom mesh graph descriptor: /tmp/malimpic/tt-metal-glx4x4/models/demos/deepseek_v3_d_p/experimental_descriptors/single_bh_galaxy_subtorus_xy4_graph_descriptor.textproto (metal_env.cpp:612)
+2026-12-03 10:20:30.668 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:20:30.668 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:20:30.668 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:20:30.668 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:20:31.111 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:20:31.111 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:20:31.111 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:20:31.111 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:20:31.121 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-03 10:20:31.121 | info     |          Fabric | mesh 0 shape 4x4: axis topologies derived as Y=RING X=RING (control_plane.cpp:2700)
+2026-12-03 10:20:37.078 | info     |           Metal | Fabric initialized on 16 devices (fabric_firmware_initializer.cpp:614)
+2026-12-03 10:20:37.078 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_2D_TORUS_XY (fabric_firmware_initializer.cpp:364)
+2026-12-03 10:20:41.668 | INFO     | tests.ttnn.unit_tests.operations.experimental.indexer_fused.galaxy.test_indexer_fused_galaxy_4x4_bh:test_galaxy_4x4:129 - INDEXER-FUSED-PERF galaxy 4x4 subtorus FABRIC_2D_TORUS_XY sp0 tp-linear kimi_k3_1: median 34.00 us over 10 replays (min 33.24, max 35.11)
+PASSED
+tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_XY-kimi_k3_1-sp0-ring] 2026-12-03 10:20:43.047 | INFO     | tests.ttnn.unit_tests.operations.experimental.indexer_fused.galaxy.test_indexer_fused_galaxy_4x4_bh:test_galaxy_4x4:129 - INDEXER-FUSED-PERF galaxy 4x4 subtorus FABRIC_2D_TORUS_XY sp0 tp-ring kimi_k3_1: median 29.92 us over 10 replays (min 29.20, max 30.97)
+PASSED
+tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_XY-kimi_k3_1-sp1-linear] 2026-12-03 10:20:44.409 | INFO     | tests.ttnn.unit_tests.operations.experimental.indexer_fused.galaxy.test_indexer_fused_galaxy_4x4_bh:test_galaxy_4x4:129 - INDEXER-FUSED-PERF galaxy 4x4 subtorus FABRIC_2D_TORUS_XY sp1 tp-linear kimi_k3_1: median 35.03 us over 10 replays (min 33.69, max 39.14)
+PASSED
+tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_XY-kimi_k3_1-sp1-ring] 2026-12-03 10:20:45.761 | INFO     | tests.ttnn.unit_tests.operations.experimental.indexer_fused.galaxy.test_indexer_fused_galaxy_4x4_bh:test_galaxy_4x4:129 - INDEXER-FUSED-PERF galaxy 4x4 subtorus FABRIC_2D_TORUS_XY sp1 tp-ring kimi_k3_1: median 30.20 us over 10 replays (min 29.41, max 32.39)
+PASSED
+tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_XY-glm_5_3-sp0-linear] 2026-12-03 10:20:45.837 | info     |     Distributed | Using custom mesh graph descriptor: /tmp/malimpic/tt-metal-glx4x4/models/demos/deepseek_v3_d_p/experimental_descriptors/single_bh_galaxy_subtorus_xy4_graph_descriptor.textproto (metal_env.cpp:612)
+2026-12-03 10:20:45.861 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:20:45.861 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:20:45.861 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:20:45.861 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:20:46.309 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:20:46.309 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:20:46.309 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:20:46.309 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:20:46.319 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-03 10:20:46.319 | info     |          Fabric | mesh 0 shape 4x4: axis topologies derived as Y=RING X=RING (control_plane.cpp:2700)
+2026-12-03 10:20:52.780 | info     |           Metal | Fabric initialized on 16 devices (fabric_firmware_initializer.cpp:614)
+2026-12-03 10:20:52.780 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_2D_TORUS_XY (fabric_firmware_initializer.cpp:364)
+2026-12-03 10:20:57.463 | INFO     | tests.ttnn.unit_tests.operations.experimental.indexer_fused.galaxy.test_indexer_fused_galaxy_4x4_bh:test_galaxy_4x4:129 - INDEXER-FUSED-PERF galaxy 4x4 subtorus FABRIC_2D_TORUS_XY sp0 tp-linear glm_5_3: median 51.23 us over 10 replays (min 50.95, max 51.59)
+PASSED
+tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_XY-glm_5_3-sp0-ring] 2026-12-03 10:20:58.895 | INFO     | tests.ttnn.unit_tests.operations.experimental.indexer_fused.galaxy.test_indexer_fused_galaxy_4x4_bh:test_galaxy_4x4:129 - INDEXER-FUSED-PERF galaxy 4x4 subtorus FABRIC_2D_TORUS_XY sp0 tp-ring glm_5_3: median 51.20 us over 10 replays (min 50.88, max 51.58)
+PASSED
+tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_XY-glm_5_3-sp1-linear] 2026-12-03 10:21:00.306 | INFO     | tests.ttnn.unit_tests.operations.experimental.indexer_fused.galaxy.test_indexer_fused_galaxy_4x4_bh:test_galaxy_4x4:129 - INDEXER-FUSED-PERF galaxy 4x4 subtorus FABRIC_2D_TORUS_XY sp1 tp-linear glm_5_3: median 51.34 us over 10 replays (min 50.80, max 52.20)
+PASSED
+tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_XY-glm_5_3-sp1-ring] 2026-12-03 10:21:01.728 | INFO     | tests.ttnn.unit_tests.operations.experimental.indexer_fused.galaxy.test_indexer_fused_galaxy_4x4_bh:test_galaxy_4x4:129 - INDEXER-FUSED-PERF galaxy 4x4 subtorus FABRIC_2D_TORUS_XY sp1 tp-ring glm_5_3: median 51.23 us over 10 replays (min 50.95, max 51.57)
+PASSED
+tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4_ring_refused[subtorus-FABRIC_2D_TORUS_Y-kimi_k3_1-sp0-ring] 2026-12-03 10:21:01.806 | info     |           Metal | Fabric config changed from FabricConfig::FABRIC_2D_TORUS_XY to FabricConfig::FABRIC_2D_TORUS_Y, reinitializing control plane (metal_env.cpp:495)
+2026-12-03 10:21:01.806 | info     |     Distributed | Using custom mesh graph descriptor: /tmp/malimpic/tt-metal-glx4x4/models/demos/deepseek_v3_d_p/experimental_descriptors/single_bh_galaxy_subtorus_xy4_graph_descriptor.textproto (metal_env.cpp:612)
+2026-12-03 10:21:01.831 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:21:01.831 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:21:01.831 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:21:01.831 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:21:02.276 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:21:02.276 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:21:02.276 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:21:02.276 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:21:02.287 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-03 10:21:02.287 | info     |          Fabric | mesh 0 shape 4x4: axis topologies derived as Y=RING X=LINE (control_plane.cpp:2700)
+2026-12-03 10:21:06.709 | info     |           Metal | Fabric initialized on 16 devices (fabric_firmware_initializer.cpp:614)
+2026-12-03 10:21:06.709 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_2D_TORUS_Y (fabric_firmware_initializer.cpp:364)
+2026-12-03 10:21:10.781 | INFO     | conftest:expect_error_:982 - [EXPECTED_ERROR BEGIN] ValueError message="topology=Ring needs a fabric that wraps the TP axis"
+2026-12-03 10:21:10.781 | INFO     | conftest:expect_error_:987 - [EXPECTED_ERROR END] ValueError message="topology=Ring needs a fabric that wraps the TP axis"
+PASSED
+tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_Y-kimi_k3_1-sp0-linear] 2026-12-03 10:21:10.848 | info     |     Distributed | Using custom mesh graph descriptor: /tmp/malimpic/tt-metal-glx4x4/models/demos/deepseek_v3_d_p/experimental_descriptors/single_bh_galaxy_subtorus_xy4_graph_descriptor.textproto (metal_env.cpp:612)
+2026-12-03 10:21:10.872 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:21:10.872 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:21:10.872 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:21:10.872 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:21:11.319 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:21:11.319 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:21:11.319 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:21:11.320 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:21:11.329 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-03 10:21:11.329 | info     |          Fabric | mesh 0 shape 4x4: axis topologies derived as Y=RING X=LINE (control_plane.cpp:2700)
+2026-12-03 10:21:11.398 | info     |           Metal | Fabric initialized on 16 devices (fabric_firmware_initializer.cpp:614)
+2026-12-03 10:21:11.399 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_2D_TORUS_Y (fabric_firmware_initializer.cpp:364)
+2026-12-03 10:21:16.035 | INFO     | tests.ttnn.unit_tests.operations.experimental.indexer_fused.galaxy.test_indexer_fused_galaxy_4x4_bh:test_galaxy_4x4:129 - INDEXER-FUSED-PERF galaxy 4x4 subtorus FABRIC_2D_TORUS_Y sp0 tp-linear kimi_k3_1: median 33.14 us over 10 replays (min 31.90, max 34.72)
+PASSED
+tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_Y-kimi_k3_1-sp1-linear] 2026-12-03 10:21:17.368 | INFO     | tests.ttnn.unit_tests.operations.experimental.indexer_fused.galaxy.test_indexer_fused_galaxy_4x4_bh:test_galaxy_4x4:129 - INDEXER-FUSED-PERF galaxy 4x4 subtorus FABRIC_2D_TORUS_Y sp1 tp-linear kimi_k3_1: median 35.30 us over 10 replays (min 33.51, max 39.23)
+PASSED
+tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_Y-kimi_k3_1-sp1-ring] 2026-12-03 10:21:18.664 | INFO     | tests.ttnn.unit_tests.operations.experimental.indexer_fused.galaxy.test_indexer_fused_galaxy_4x4_bh:test_galaxy_4x4:129 - INDEXER-FUSED-PERF galaxy 4x4 subtorus FABRIC_2D_TORUS_Y sp1 tp-ring kimi_k3_1: median 30.05 us over 10 replays (min 29.27, max 32.07)
+PASSED
+tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_Y-glm_5_3-sp0-linear] 2026-12-03 10:21:18.740 | info     |     Distributed | Using custom mesh graph descriptor: /tmp/malimpic/tt-metal-glx4x4/models/demos/deepseek_v3_d_p/experimental_descriptors/single_bh_galaxy_subtorus_xy4_graph_descriptor.textproto (metal_env.cpp:612)
+2026-12-03 10:21:18.765 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:21:18.765 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:21:18.765 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:21:18.765 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:21:19.224 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:21:19.224 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:21:19.224 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:21:19.224 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-03 10:21:19.234 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-03 10:21:19.234 | info     |          Fabric | mesh 0 shape 4x4: axis topologies derived as Y=RING X=LINE (control_plane.cpp:2700)
+2026-12-03 10:21:24.862 | info     |           Metal | Fabric initialized on 16 devices (fabric_firmware_initializer.cpp:614)
+2026-12-03 10:21:24.862 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_2D_TORUS_Y (fabric_firmware_initializer.cpp:364)
+2026-12-03 10:21:29.556 | INFO     | tests.ttnn.unit_tests.operations.experimental.indexer_fused.galaxy.test_indexer_fused_galaxy_4x4_bh:test_galaxy_4x4:129 - INDEXER-FUSED-PERF galaxy 4x4 subtorus FABRIC_2D_TORUS_Y sp0 tp-linear glm_5_3: median 51.21 us over 10 replays (min 50.99, max 52.05)
+PASSED
+tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_Y-glm_5_3-sp1-linear] 2026-12-03 10:21:30.978 | INFO     | tests.ttnn.unit_tests.operations.experimental.indexer_fused.galaxy.test_indexer_fused_galaxy_4x4_bh:test_galaxy_4x4:129 - INDEXER-FUSED-PERF galaxy 4x4 subtorus FABRIC_2D_TORUS_Y sp1 tp-linear glm_5_3: median 51.52 us over 10 replays (min 51.04, max 52.60)
+PASSED
+tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_Y-glm_5_3-sp1-ring] 2026-12-03 10:21:32.394 | INFO     | tests.ttnn.unit_tests.operations.experimental.indexer_fused.galaxy.test_indexer_fused_galaxy_4x4_bh:test_galaxy_4x4:129 - INDEXER-FUSED-PERF galaxy 4x4 subtorus FABRIC_2D_TORUS_Y sp1 tp-ring glm_5_3: median 51.35 us over 10 replays (min 51.17, max 52.15)
+PASSED
+
+- generated xml file: /tmp/malimpic/tt-metal-glx4x4/generated/test_reports/most_recent_tests.xml -
+============================= slowest 25 durations =============================
+17.40s setup    tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4_ring_refused[subtorus-FABRIC_2D_TORUS_X-kimi_k3_1-sp1-ring]
+13.25s setup    tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_X-glm_5_3-sp0-linear]
+10.25s setup    tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_XY-glm_5_3-sp0-linear]
+9.74s setup    tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_XY-kimi_k3_1-sp0-linear]
+9.43s setup    tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_Y-glm_5_3-sp0-linear]
+8.80s setup    tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4_ring_refused[subtorus-FABRIC_2D_TORUS_Y-kimi_k3_1-sp0-ring]
+3.85s setup    tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_Y-kimi_k3_1-sp0-linear]
+3.85s setup    tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_X-kimi_k3_1-sp0-linear]
+1.47s call     tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_Y-glm_5_3-sp0-linear]
+1.46s call     tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_X-kimi_k3_1-sp0-linear]
+1.45s call     tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_XY-glm_5_3-sp0-linear]
+1.43s call     tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_X-glm_5_3-sp0-ring]
+1.43s call     tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_XY-glm_5_3-sp0-ring]
+1.42s call     tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_X-glm_5_3-sp0-linear]
+1.42s call     tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_Y-glm_5_3-sp1-linear]
+1.42s call     tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_XY-glm_5_3-sp1-ring]
+1.41s call     tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_XY-glm_5_3-sp1-linear]
+1.41s call     tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_Y-kimi_k3_1-sp0-linear]
+1.41s call     tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_Y-glm_5_3-sp1-ring]
+1.40s call     tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_X-kimi_k3_1-sp0-ring]
+1.40s call     tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_X-glm_5_3-sp1-linear]
+1.38s call     tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_XY-kimi_k3_1-sp0-ring]
+1.37s call     tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_X-kimi_k3_1-sp1-linear]
+1.36s call     tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_XY-kimi_k3_1-sp1-linear]
+1.36s call     tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py::test_galaxy_4x4[subtorus-FABRIC_2D_TORUS_XY-kimi_k3_1-sp0-linear]
+======================== 22 passed in 105.30s (0:01:45) ========================
+2026-12-03 10:21:33.209 | info     |    BuildKernels | JIT cache stats: 130/826 hits (15.7%) [130 cached, 3476 build-once dedup, 0 merged artifacts, 0 merged genfiles] (build_cache_telemetry.cpp:386)
+2026-12-03 10:21:33.209 | info     |    BuildKernels | JIT telemetry: 43 registered TelemetryTokens (build_cache_telemetry.cpp:599)
+2026-12-03 10:21:33.342 | info     |          Device | Closing user mode device drivers (tt_cluster.cpp:610)
+2026-12-03 10:21:33.342 | info     |             UMD | Closing devices in cluster (cluster.cpp:1523)
+2026-12-03 10:21:34.830 | info     |             UMD | Closing devices in cluster completed. (cluster.cpp:1533)
+2026-12-03 10:21:34.831 | info     |             UMD | Cluster destructor started. (cluster.cpp:1244)
+2026-12-03 10:21:34.831 | info     |             UMD | Cluster destructor completed. (cluster.cpp:1257)

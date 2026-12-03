@@ -1,0 +1,6 @@
+op tray bottom exit 0
+op tray top exit 0
+op subtorus top exit 0
+layer tray bottom glm_5_3 fused exit 0
+layer tray top kimi_k3_1 fused exit 0
+layer subtorus fused exit 0
