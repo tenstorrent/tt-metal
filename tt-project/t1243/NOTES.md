@@ -39,3 +39,11 @@ State at 08:56 PST 2026-12-03.
 - The driver holds no audio trace, so what a flip to 1 costs serving in warm traces (its audio decode trace is dropped under
   dynamic length: pipeline_minimax_h3.py:1085-1096) comes from the code, not from these jobs.
 - The serving boxes' own environment was not read (no ssh there); the value 0 is from ltx-server's release code.
+
+## Coordinator update 08:54 PST (acked)
+- Context from task #1200: on Sulphur 3 + HyperFlow 8 the banner is lost with the switch at 0 alone and also with the matmul
+  group at hifi4 alone, so that scene may tip on any small numeric change. Read our pair by RULE-DL.txt as written; no arm,
+  no clip beyond the spec.
+- In the S or X line: is the sign-text gap between the two values larger than the spread between the existing as-served
+  clips of the same request measured in step 2? 6 forwards: task #1230's 0.46 and job 155's 0.90 (older switch list:
+  3 of 6 forwards sparse, the four speed defaults on); 4 forwards: only one clip (0.46), say so.
