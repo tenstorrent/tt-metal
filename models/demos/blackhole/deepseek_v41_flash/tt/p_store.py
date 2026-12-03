@@ -429,8 +429,8 @@ class PagedPStore(Store):
         ids = self._lat_ids(r, n * r, lo, hi)
         cast = os.environ.get("PONE_STORE_LAT_CAST", "off")
         if cast != "off" and self.pool.pool.dtype == self.ttnn.fp8_e4m3:
-            # PONE_STORE_LAT_CAST=rm|tile: bf16 -> fp8 e4m3 on the compute cores (ttnn.typecast; rm: on the rows as they
-            # are, tile: tilize -> cast -> untilize), then rel7's DMA-only raw row copy (512 B rows) through the same ids.
+            # PONE_STORE_LAT_CAST=rm: bf16 -> fp8 e4m3 on the compute cores (ttnn.typecast on the rows as they are; FP8_E4M3
+            # exists only ROW_MAJOR [M .32], "tile" raises), then rel7's DMA-only raw row copy (512 B rows) through the same ids.
             # Only valid where the cast is bit-exact with rel7's conversion (tests/test_p_store_fp8_micro.py decides).
             from models.demos.blackhole.deepseek_v41_flash.tt.kx_raw_copy import row_copy_raw
 

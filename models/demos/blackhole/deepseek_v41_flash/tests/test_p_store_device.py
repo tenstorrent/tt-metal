@@ -495,7 +495,7 @@ def test_p_store_time(mesh_device, device_params, monkeypatch):
         # (TRACE_SAFE: the boot's value (DS41_TRACE_SAFE at the state build, its keep buffers allocated then); store_ts flips it)
         flip = {"on": "off", "off": "on"}[boot_ts]
         monkeypatch.setenv("PONE_STORE_SKIP", {"store_nokeys": "keys", "store_nolat": "latents"}.get(name0, ""))  # (timing split)
-        monkeypatch.setenv("PONE_STORE_LAT_CAST", os.environ.get("PSTORE_CAST", "tile") if name0 == "store_cast" else "off")
+        monkeypatch.setenv("PONE_STORE_LAT_CAST", os.environ.get("PSTORE_CAST", "rm") if name0 == "store_cast" else "off")
         monkeypatch.setenv("DS41_TRACE_SAFE", flip if name0 == "store_ts" else boot_ts)
         settings.refresh()
         if name0.startswith("noexp"):

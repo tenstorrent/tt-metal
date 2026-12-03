@@ -57,13 +57,22 @@ def _rep(md, x, dtype, layout):
 
 
 def _bytes(t):
-    """the fp8 bytes of device 0's shard (to_torch may hand back float8_e4m3fn, uint8, or float values of them)"""
-    h = ttnn.to_torch(ttnn.get_device_tensors(t)[0]).contiguous()
-    if h.dtype == torch.uint8:
-        return h.reshape(-1)
-    if h.dtype == torch.float8_e4m3fn:
-        return h.view(torch.uint8).reshape(-1)
-    return h.float().to(torch.float8_e4m3fn).view(torch.uint8).reshape(-1)  # (exact for fp8 values; NaN -> 0x7f)
+    """the fp8 bytes of device 0's shard. ttnn cannot to_torch an FP8_E4M3 tensor ([M .32]: 'FP8_E4M3 single-device to_torch
+    is not supported'): the rows are copied byte for byte (rel7's DMA-only row_copy_raw, 512 B rows) into a uint8 tensor first."""
+    from models.demos.blackhole.deepseek_v41_flash.tt.kx_raw_copy import row_copy_raw
+
+    md = t.device()
+    n = 1
+    for v in list(t.shape)[:-1]:
+        n *= int(v)
+    w = int(t.shape[-1])
+    u8 = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, n, w]), ttnn.uint8, ttnn.ROW_MAJOR_LAYOUT, md, ttnn.DRAM_MEMORY_CONFIG)
+    ids = _rep(md, torch.arange(n, dtype=torch.int32).reshape(1, n), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+    row_copy_raw(u8, ttnn.reshape(t, [1, 1, n, w]), ids, n)
+    h = ttnn.to_torch(ttnn.get_device_tensors(u8)[0]).contiguous().reshape(-1).to(torch.uint8)
+    ttnn.deallocate(u8)
+    ttnn.deallocate(ids)
+    return h
 
 
 def _to_fp8(md, x_rm, path):
@@ -90,7 +99,7 @@ def test_p_store_fp8_micro(mesh_device):
     pat = torch.arange(65536, dtype=torch.int32).to(torch.int16).view(torch.bfloat16).reshape(1, 1, 128, 512)
     x = _rep(md, pat, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
     ok_paths = []
-    for path in ("rm", "tile"):
+    for path in ("rm",):  # (tile: [M .32] 'Only ROW_MAJOR layout is supported for FP8_E4M3 dtype')
         try:
             y, tmp = _to_fp8(md, x, path)
             got = _bytes(y)

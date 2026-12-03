@@ -565,7 +565,7 @@ def _rep(fk, x, shape):
     return fk._dev(shape, {k: x.clone() for k in fk._keys()}, "bf16", "rm")
 
 
-@pytest.mark.parametrize("lat_cast", ["off", "tile"])
+@pytest.mark.parametrize("lat_cast", ["off", "rm"])
 @pytest.mark.parametrize("key_ids", ["static", "refresh"])
 @pytest.mark.parametrize("cs", [True, False])
 @pytest.mark.parametrize("key_fmt", ["fp4", "bf16"])
