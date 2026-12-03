@@ -118,7 +118,7 @@ The golden suite ran in four chunks (each under the 10-minute tool cap) with `ev
 - `test_regression.py` + `test_translated.py`.
 
 The results were merged into `generated/verifier/merged/`, and `python3 -m eval.verify_supported` was run on the merged
-results. The JSON copy is in this directory as `verifier_report.json`.
+results. A compact copy (summary, every non-pass category in full, xfail counts per axis group) is in this directory as `verifier_report.json`; the full 1.5 MB report is over the repo's 500 KB file limit.
 
 - supported_pass: **617** (512 cartesian + 72 loose / feature + 33 translated tests)
 - xfail_expected: **1549**
