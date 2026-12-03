@@ -2108,5 +2108,25 @@ def test_a36_kernels(mesh_device):
             return h_, hp_, lm.to_bf16(sk(ttnn.slice(h_, [0, 0, 0, 2 * n4], [1, 1, r_, 2 * n4 + n4 * n4]), fused=True))
 
         cmp(f"coefres[{rows}]", res_fast, res_ref)
+        # router logits, two expert tiles per unit: x [1, 3, rows, 256] bf16, gate [3, 256, 256] fp32
+        from models.tt_dit.models.transformers.magi2.router_kernel import router_logits
+
+        xh = dev(torch.randn(1, 3, rows, 256, generator=gen))
+        gt = ttnn.from_torch(torch.randn(3, 256, 256, generator=gen) / 16, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
+                             device=mesh_device, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))  # fmt: skip
+        cmp(f"router2[{rows}]", lambda: router_logits(xh, gt, 16, pair=True), lambda: router_logits(xh, gt, 16))
+        # post mix + stats, two outputs per dest acquire vs the default (streams, ss, p)
+        from models.tt_dit.models.transformers.magi2.mhc_stats import mhc_post_stats
+
+        c = tm.HIDDEN
+        xs = dev(torch.randn(rows, n4 * c, generator=gen) * torch.exp(torch.randn(rows, 1, generator=gen) * 2))
+        ys = dev(torch.randn(rows, c, generator=gen) * 4)
+        hps = dev(torch.rand(rows, 24, generator=gen) * 2)
+        res4 = dev(torch.rand(rows, 16, generator=gen) ** 3 - 0.1)
+        for wcols in (24, 96):
+            phi = dev(torch.randn(n4 * c, wcols, generator=gen) / 100, ttnn.float32)
+            cmp(f"postpair[{rows},w{wcols}]",
+                lambda: mhc_post_stats(xs, res4, ys, hps, phi, post_off=n4, n=n4, pair=True),
+                lambda: mhc_post_stats(xs, res4, ys, hps, phi, post_off=n4, n=n4))
     for name, r in results.items():
         assert r["bitwise"], (name, r)

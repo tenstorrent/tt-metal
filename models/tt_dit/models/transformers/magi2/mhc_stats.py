@@ -154,10 +154,12 @@ def _finish(part: ttnn.Tensor, ss: ttnn.Tensor, p: ttnn.Tensor, rt: int, nq: int
 
 
 def mhc_post_stats(s: ttnn.Tensor, h_res: ttnn.Tensor, y: ttnn.Tensor, post: ttnn.Tensor, phi: ttnn.Tensor, *,
-                   post_off: int, n: int = 4, fma: bool = False) -> tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]:  # fmt: skip
+                   post_off: int, n: int = 4, fma: bool = False,
+                   pair: bool = False) -> tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]:  # fmt: skip
     """The mHC post mix s'_o = sum_i h_res[o, i] s_i + h_post[o] y (as mhc_mix(s, h_res, n, y=y, post=post, n_out=n,
     post_off=post_off), bit-identical) and mhc_stats(s', phi), the new streams read once. `fma`: the mix terms as
-    mhc_mix mode 3 (one SFPU addcmul per term after the first; bit-identical by construction).
+    mhc_mix mode 3 (one SFPU addcmul per term after the first; bit-identical by construction). `pair` (a36, n = 4):
+    two output streams per dest acquire with the stream tiles unpacked once per pair, mode 3 arithmetic.
     s [1, 1, R, n*C] bf16, h_res [.., R, n*n] bf16, y [1, 1, R, C] bf16, post [.., R, >= post_off + n] bf16 (one tile
     wide), phi [n*C, W] fp32 -> (s' bf16 like s, ss [1, 1, R, 1] fp32, p [1, 1, R, W] fp32)."""
     for name, t in (("s", s), ("h_res", h_res), ("y", y), ("post", post)):
@@ -181,13 +183,16 @@ def mhc_post_stats(s: ttnn.Tensor, h_res: ttnn.Tensor, y: ttnn.Tensor, post: ttn
     part, ss, p = _alloc_out(s, phi, nq, wt)
     io = [s, y, h_res, post, phi, part, out]
     key = ("post_stats", id(device), rt, ct, n, wt, post_off) + tuple(t.memory_config().buffer_type for t in io)
+    pair = pair and n == 4
     if fma:
         key += ("fma",)
+    if pair:
+        key += ("pair",)
     hit = _PROGRAMS.get(key)
     if hit is None:
         _, cores = _plan(nq * j, grid)
         wd = [("MHC_GRID_Y", str(grid.y))]
-        cwd = wd + [("MHC_FMA", str(int(bool(fma))))]
+        cwd = wd + [("MHC_FMA", str(int(bool(fma)))), ("MHC_PAIR", str(int(pair)))]
         n_coef = n * n + n
         cbs = [_cb(CB_X, 2 * n, ttnn.bfloat16, BF16_TILE, cores), _cb(CB_Y, 2, ttnn.bfloat16, BF16_TILE, cores),
                _cb(CB_RAW, 2, ttnn.bfloat16, BF16_TILE, cores), _cb(CB_COL, n_coef, ttnn.bfloat16, BF16_TILE, cores),
@@ -202,6 +207,8 @@ def mhc_post_stats(s: ttnn.Tensor, h_res: ttnn.Tensor, y: ttnn.Tensor, post: ttn
         writer_ct += ttnn.TensorAccessorArgs(out).get_compile_time_args() + ttnn.TensorAccessorArgs(part).get_compile_time_args()
         compute_ct = [CB_X, CB_Y, CB_COL, CB_PHI2, CB_SN, CB_OUT2, CB_PART, n, cc, wt, rt, j, CB_BCAST]
         compute_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+        if pair:
+            compute_cfg.dst_full_sync_en = True  # 8 fp32 dest slots
         kernels = [
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_mhc_post_stats.cpp"),
                                   core_ranges=cores, compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),

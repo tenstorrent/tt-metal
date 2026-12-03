@@ -1128,6 +1128,13 @@ class CoreMultiHeadMoE(Module):
             return out
         if self.router_kernel:
             try:
+                if a36k.A36["router2"]:  # a36: two expert tiles per unit (bit-identical), self-checked once
+                    g = self.gate.data
+                    got = a36k.checked("router2", tuple(x_heads.padded_shape),
+                                       lambda: router_kernel_logits(x_heads, g, self.router_lanes, pair=True),
+                                       lambda: router_kernel_logits(x_heads, g, self.router_lanes))  # fmt: skip
+                    if got is not None:
+                        return got
                 return router_kernel_logits(x_heads, self.gate.data, self.router_lanes)
             except Exception as e:  # noqa: BLE001 - any rejection falls back to the ttnn ops
                 self.router_kernel = False
@@ -1794,10 +1801,13 @@ class PreviewLayer(Module):
             if target is not None and LAYERFUSE["post"]:
                 layer, phi = target
                 fma = bool(mix_mod.MIX["fma"]) and 3 not in mix_mod._BAD_MODES
+                pair = (bool(a36k.A36["postpair"]) and n == 4
+                        and _POST_CHECKED.get((tuple(s.padded_shape), fma, "pair"), True))  # fmt: skip
                 try:
                     # the post mix and the next _h's statistics of the new streams in one pass (mhc_post_stats)
-                    s_new, ss, p = mhc_post_stats(s, h_res, y, hp, layer._phi_folded(phi), post_off=n, n=n, fma=fma)
-                    shape_key = (tuple(s.padded_shape), fma)
+                    s_new, ss, p = mhc_post_stats(s, h_res, y, hp, layer._phi_folded(phi), post_off=n, n=n, fma=fma,
+                                                  pair=pair)  # fmt: skip
+                    shape_key = (tuple(s.padded_shape), fma) + (("pair",) if pair else ())
                     if shape_key not in _POST_CHECKED:  # once per shape: the new streams bitwise as mhc_mix's mode 0
                         ref = mhc_mix(s, h_res, n, y=y, post=hp, mode=0, n_out=n, post_off=n)
                         dev = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[0])  # noqa: E731
@@ -1805,7 +1815,9 @@ class PreviewLayer(Module):
                         _POST_CHECKED[shape_key] = same
                         logger.info(f"mhc_post_stats self-check {shape_key}: bitwise equal to mhc_mix: {same}")
                         if not same:
-                            if fma:
+                            if pair:
+                                a36k.A36["postpair"] = False  # the pair variant only
+                            elif fma:
                                 mix_mod.MIX["fma"] = False  # the fused multiply-adds only; post_stats stays on
                             else:
                                 LAYERFUSE["post"] = False
@@ -1813,7 +1825,9 @@ class PreviewLayer(Module):
                     layer._stats = (s_new, phi, ss, p)
                     return s_new
                 except Exception as e:  # noqa: BLE001 - any rejection falls back to the mix (+ mhc_stats in _h)
-                    if fma:  # e.g. the MHC_FMA build: post_stats without it from the next call on
+                    if pair:  # a36: the pair variant off from then on
+                        a36k.A36["postpair"] = False
+                    elif fma:  # e.g. the MHC_FMA build: post_stats without it from the next call on
                         mix_mod.MIX["fma"] = False
                         mix_mod._BAD_MODES.add(3)
                     else:

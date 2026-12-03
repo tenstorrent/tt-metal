@@ -47,6 +47,10 @@ constexpr uint32_t BF16 = static_cast<uint32_t>(DataFormat::Float16_b);
 constexpr uint32_t ONE = 0x3F800000u;
 constexpr uint32_t D_ACC = 0, D_X = 1;
 constexpr uint32_t D_COEF = 1, D_OPND = 2;
+#if MHC_PAIR
+static_assert(N == 4, "MHC_PAIR: 4 streams (8 dest slots)");
+constexpr uint32_t P_X = 0, P_Y = 4, P_C = 5, P_ACC = 6;
+#endif
 
 #if MHC_FMA
 // compute_mhc_mix.cpp mode 3, verbatim: mode 0 with each later term acc + c * x as one SFPU addcmul (c, x bf16: the
@@ -127,6 +131,42 @@ void kernel_main() {
         for (uint32_t cl = 0; cl < CC; ++cl) {
             cbx.wait_front(N);
             cby.wait_front(1);
+#if MHC_PAIR
+            // a36: two output streams per dest acquire (full sync, 8 fp32 slots): the N stream tiles and y unpacked
+            // once per pair instead of once per output; each output as mode 3 (bit-identical to mode 0)
+            for (uint32_t o0 = 0; o0 < N; o0 += 2) {
+                tile_regs_acquire();
+                for (uint32_t i = 0; i < N; ++i) {
+                    copy_tile(CB_X, i, P_X + i);
+                }
+                copy_tile(CB_Y, 0, P_Y);
+                for (uint32_t oo = 0; oo < 2; ++oo) {
+                    const uint32_t o = o0 + oo, acc = P_ACC + oo;
+                    copy_tile(CB_BCAST, o * N, P_C);
+                    mul_binary_tile_init();
+                    mul_binary_tile(P_C, P_X, acc);
+                    for (uint32_t i = 1; i < N; ++i) {
+                        copy_tile(CB_BCAST, o * N + i, P_C);
+                        addcmul_tile_init();
+                        addcmul_tile<DataFormat::Float32>(acc, P_C, P_X + i, acc, ONE);
+                    }
+                    copy_tile(CB_BCAST, N_COMB + o, P_C);
+                    addcmul_tile_init();
+                    addcmul_tile<DataFormat::Float32>(acc, P_C, P_Y, acc, ONE);
+                    typecast_tile_init<F32, BF16>();
+                    typecast_tile<F32, BF16>(acc);
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                cbo.reserve_back(2);
+                pack_tile(P_ACC, CB_OUT);
+                pack_tile(P_ACC + 1, CB_OUT);
+                cbo.push_back(2);
+                pack_tile<true>(P_ACC, CB_SN, o0 * CC + cl);
+                pack_tile<true>(P_ACC + 1, CB_SN, (o0 + 1) * CC + cl);
+                tile_regs_release();
+            }
+#else
             for (uint32_t o = 0; o < N; ++o) {
                 tile_regs_acquire();
                 output_o(o);
@@ -138,6 +178,7 @@ void kernel_main() {
                 pack_tile<true>(D_ACC, CB_SN, o * CC + cl);
                 tile_regs_release();
             }
+#endif
             cbx.pop_front(N);
             cby.pop_front(1);
         }
