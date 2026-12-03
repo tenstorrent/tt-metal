@@ -3,6 +3,19 @@
 Read this file alone after a compact. Times are PST.
 
 ## State (update at each step)
+- 2026-12-03 15:28 step 3 prepared while job 527 waits in the queue (no clip on disk yet, data/t1277/out/ empty):
+  tt-project/t1277/post1277.py written and self-tested on made-up frames only (see 'Post script' below).
+  RULE AMENDMENT written 15:24 PST, BEFORE ANY CLIP EXISTED (job 527 queued at place 3, out/ empty):
+  /home/smarton/fasth3/private/full-steps/plants-still/RULE-STILL-AMEND-1.txt
+  sha256 2a005eaac6a37b5e4e189f237913b2480b49f1eeb1acc3de95d211f79a2cbfa1 (read-only). RULE-STILL.txt is unchanged.
+  Why: the self-test on a made-up, perfectly still scene with frame noise gave 'camera moved': plants1273.py's
+  fit() reports 'ended' only when its last step is under 0.002 px within 30 iterations, and with frame noise the
+  iteration circles by 0.01-0.06 px. That flag is a tolerance of the solver, not a statement about the camera.
+  What it adds (section 3 only): a fit that has not ended counts as ended when it has settled: four more single
+  iterations (1/2-size level, no prior) each move under 0.25 px at the frame corner and in shift, and all results
+  stay inside the bounds (|q-1| <= 0.005, |ex|, |ey| <= 2.0). Neither ended nor settled: 'camera moved'.
+  The table gives both counts and both camera verdicts (as first written / amended); section 8 uses the amended
+  one; where they differ the table and the hand-off say so.
 - 2026-12-03 15:08 step 2 started: chain1277 runs detached (ttp detach, pid 2962256 at the start); first job 527
   (h3.d) submitted 15:08 PST, queue place 3. NEXT: when tt-project/t1277/chain1277.done exists, read
   chain1277.results, then step 3 (see 'Next steps' at the end of this file).
@@ -54,6 +67,26 @@ shape (t1143's alley clips); the three records must be equal.
   (its jobs 520 and 522 had completed).
 - job 527: h3.d (base H3 full), submitted 15:08 PST. LINE note posted 15:08:32 PST: ahead of it job 524 running
   (quad), job 525 queued (sulphur), job 526 queued (FastH3 t1261); no job of task 1253 queued or running.
+
+## Post script (tt-project/t1277/post1277.py; reuses tt-project/t1273/plants1273.py unchanged)
+Run from the project root: tt-project/harness/bin/fasth3-cpu ./python_env/bin/python -I tt-project/t1277/post1277.py <step>
+- export: checks each record (seed 6, 50 steps, token, crc32 of the frames), encodes clips/<arm>-still-10-f49-d-s6.mp4
+  (x264 veryfast crf 17, no sharpen, from the lossless frames) and clips/diff-<...>.mp4 (each frame minus the one
+  before, abs per colour channel, x8); writes clips.json with equal_noise / equal_prompt.
+- boxes: proposes the plants box per arm on frame 120 -> boxes-proposed.json, boxcheck-<arm>.png (96-px grid).
+  crop ARM X0 Y0 W H ZOOM: zoomed piece of frame 120 (to place the face box).
+- box-notes.json in this folder (by eye, frame 120 only):
+  {"who": "...", "<arm>": {"plants": [x0,y0,192], "wall": [x0,y0,192] or null, "face": [x0,y0,64] or null, "note": "..."}}
+  then 'boxes' again (draws them), then 'freeze' -> BOXES-STILL.json + .sha256 (sha256 into this file BEFORE 'measure').
+- measure: camera check (both verdicts), plants / wall / null rows, detail rows, sheets/sheet-<arm>.png,
+  sheets/strip-<arm>.png, detail-crops.png, rows.json. Prints no flicker figure: the look comes first.
+- look.json in this folder, written after looking at the sheets and before 'table':
+  {"who": "...", "when": "...", "arms": {"h3": {"leaves": "speckle|none|unclear", "note": "..."},
+   "v1n": {"leaves": "...", "against_base": "more|alike|less|unclear", "note": "..."}, "v1nm025": {...}}}
+- table -> TABLE-STILL.txt, verdicts.json. page -> index.html.
+- Self-test (made-up frames only, 15:26 PST, rc 0): fixed picture + frame noise gives rho 0.866 as it must; the
+  repeated-frame null gives B2 0.000 (so the 0.5 floor sets N); the export smooths frame noise (made-up sigma 2
+  reads as change 0.47); the whole route export -> page runs. Self-test folder removed.
 
 ## Next steps (after the chain ends)
 1. chain1277.results and data/t1277/out/*/ : which clips are kept; box-minutes per job from the broker's RECENT
