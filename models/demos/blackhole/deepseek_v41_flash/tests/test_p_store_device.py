@@ -230,7 +230,8 @@ def _run(model, tokens, state, store=None, guard=None, replay=None, outs=None):
             model.free(h)
             h = h2
         if outs is not None:  # (the last layer's output, two chips' rows: run A vs run B, HISTORY_SRC=view)
-            outs.append([ttnn.to_torch(ttnn.get_device_tensors(h)[k]).float() for k in (0, R_ * C_ - 1)])
+            ht = getattr(h, "streams", h)  # (P's block boundary DevH: its mHC streams; else the tensor itself)
+            outs.append([ttnn.to_torch(ttnn.get_device_tensors(ht)[k]).float() for k in (0, R_ * C_ - 1)])
         model.free(h)
         if settings.get("TRACE_SAFE") == "on":
             model.end_chunk(state)
