@@ -587,9 +587,23 @@ def test_ring_sdpa_perf(mesh_device):
 
     def variant(label):
         """PERF_VARIANTS entry, or parsed from
-        ring|local_q<q>k<k>[_w<width>][_p<pack>][_l<links>][_col][_full][_unc][_h<heads>] (full: the full-size case)."""
+        ring|local_q<q>k<k>[_w<width>][_p<pack>][_l<links>][_col][_full][_unc][_h<heads>] (full: the full-size case),
+        exp_q<q>k<k>_c<columns>_r<rows>[_n<workers per link>][_b<buffers>][_fix][_full][_unc] (a43: exp_ring_joint
+        SDPA, no sink; _fix: + the sink applied from its LSE on device) or agx_w<workers>_b<buffers>_c<chunks per
+        sync>[_full][_unc] (a43: the K / V all-gather with these hyperparameters)."""
         if label in PERF_VARIANTS:
             return PERF_VARIANTS[label]
+        m = re.fullmatch(r"exp_q(\d+)k(\d+)_c(\d+)_r(\d+)((?:_(?:n\d+|b\d+|fix|full|unc))*)", label)
+        if m:
+            parts = [p for p in m[5].split("_") if p]
+            opts = {"cols": int(m[3]), "rows": int(m[4]), "fix": "fix" in parts}
+            opts.update({{"n": "workers", "b": "buffers"}[p[0]]: int(p[1:]) for p in parts if p[0] in "nb"})
+            case = ("full_" if "full" in parts else "") + ("uncond" if "unc" in parts else "cond")
+            return ("exp", int(m[1]), int(m[2]), "none", case, 24, opts)
+        m = re.fullmatch(r"agx_w(\d+)_b(\d+)_c(\d+)((?:_(?:full|unc))*)", label)
+        if m:
+            case = ("full_" if "full" in m[4] else "") + ("uncond" if "unc" in m[4] else "cond")
+            return ("agx", 0, 0, "row", case, 24, {"workers": int(m[1]), "buffers": int(m[2]), "chunks": int(m[3])})
         m = re.fullmatch(r"(ring|local)_q(\d+)k(\d+)((?:_(?:w\d+|p\d+|l\d+|col|full|unc|h\d+))*)", label)
         assert m, f"unknown SDPA perf label {label}"
         parts = [p for p in m[4].split("_") if p]
@@ -626,6 +640,69 @@ def test_ring_sdpa_perf(mesh_device):
             fn = lambda: ttnn.transformer.scaled_dot_product_attention(
                 tq, fk, fv, is_causal=False, scale=scale, program_config=program_config, compute_kernel_config=compute
             )  # fmt: skip
+        elif kind == "exp":
+            program_config, compute, _, _ = _sdpa_setup(mesh_device, qc, kc, "row", "hifi2",
+                                                         (opts["cols"] + 1, opts["rows"]))  # fmt: skip
+            raw_sink = (sinks.repeat(heads // 24) if heads > 24 else sinks).float()
+            sink_dev = tensor.from_torch(raw_sink.view(1, -1, 1, 1), device=mesh_device,
+                                         mesh_axes=[None, TP_AXIS, None, None])  # fmt: skip
+            exp_call = lambda: ttnn.transformer.exp_ring_joint_scaled_dot_product_attention(
+                tq, tk, tv, persistent_output_buffer_k=ccl_manager.get_ag_ping_pong_buffer(tk.shape, 2, SP_AXIS),
+                persistent_output_buffer_v=ccl_manager.get_ag_ping_pong_buffer(tv.shape, 2, SP_AXIS),
+                joint_strategy="rear", logical_n=tokens, program_config=program_config, scale=scale,
+                compute_kernel_config=compute, dim=2,
+                multi_device_global_semaphore=ccl_manager.get_exp_ring_ping_pong_semaphore(SP_AXIS),
+                num_links=ccl_manager.num_links, cluster_axis=SP_AXIS, mesh_device=mesh_device,
+                topology=ccl_manager.topology, subdevice_id=ccl_manager.ccl_sub_device_id,
+                num_workers_per_link=opts.get("workers", max(1, opts["rows"] // 2)),
+                num_buffers_per_channel=opts.get("buffers", 32),
+            )  # fmt: skip
+
+            def exp_fn(fix=opts["fix"]):
+                out, joint, lse = exp_call()
+                if joint is not None and joint.is_allocated():
+                    ttnn.deallocate(joint)
+                if not fix:
+                    ttnn.deallocate(lse)
+                    return out
+                # sink: out * S / (S + e^s) = out * sigmoid(lse - s), lse = log S of the scaled logits
+                w = ttnn.sigmoid(ttnn.subtract(lse, sink_dev))
+                ttnn.deallocate(lse)
+                fixed = ttnn.multiply(out, w, dtype=ttnn.bfloat16)
+                ttnn.deallocate(w)
+                ttnn.deallocate(out)
+                return fixed
+
+            fn = exp_fn
+            try:  # LSE layout / meaning, once per label: host-side sink fix vs the ring op with the sink
+                out, _, lse = exp_call()
+                o = tensor.to_torch(out, mesh_axes=axes).float()[:, :, :tokens]
+                l = tensor.to_torch(lse, mesh_axes=axes).float()
+                logger.info(f"SDPA_PERF {label}: lse shape {list(lse.shape)} (device), {list(l.shape)} (host), "
+                            f"sample {l[0, 0, :3, :2].tolist()}")  # fmt: skip
+                key = (case, heads)
+                if key in base_out:
+                    ref_o = base_out[key][1]
+                    s = raw_sink.view(1, -1, 1, 1)
+                    for name, lv in (("lse", l[..., :tokens, :1]), ("lse*scale", l[..., :tokens, :1] * scale)):
+                        fixed = o * torch.sigmoid(lv - s)
+                        pcc, rmse = _metrics(fixed, ref_o)
+                        logger.info(f"SDPA_PERF {label}: host fix with {name}: vs {base_out[key][0]}: PCC {pcc:.7f}, "
+                                    f"RMSE/std {rmse:.2e}")  # fmt: skip
+                    pcc, rmse = _metrics(o, ref_o)
+                    logger.info(f"SDPA_PERF {label}: no fix vs {base_out[key][0]}: PCC {pcc:.7f}, RMSE/std {rmse:.2e}")
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"SDPA_PERF {label}: lse check failed: {type(e).__name__}: {str(e).splitlines()[0][:300]}")
+        elif kind == "agx":
+            ag_kw = dict(num_workers_per_link=opts["workers"], num_buffers_per_channel=opts["buffers"],
+                         chunks_per_sync=opts["chunks"])  # fmt: skip
+            fn = lambda: tuple(
+                ttnn.experimental.all_gather_async(
+                    t, persistent_output_buffer=ccl_manager.get_ag_ping_pong_buffer(t.shape, 2, SP_AXIS), dim=2,
+                    multi_device_global_semaphore=ccl_manager.get_ag_ping_pong_semaphore(SP_AXIS),
+                    num_links=ccl_manager.num_links, topology=ccl_manager.topology, cluster_axis=SP_AXIS, **ag_kw)
+                for t in (tk, tv)
+            ) and ()  # fmt: skip
         else:
             # returns nothing: the outputs are the manager's persistent buffers, which the timer must not free
             fn = lambda: (
