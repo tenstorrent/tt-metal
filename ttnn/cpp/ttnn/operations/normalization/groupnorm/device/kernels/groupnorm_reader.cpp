@@ -443,8 +443,9 @@ void kernel_main() {
             cb_reserve_back(cb_group_shift, 1);
             const uint32_t gs = get_write_ptr(cb_group_shift);
             if (blk == 0) {
-                // Compute forms -k on every row as (-1 tile) x [k row; zeros], so rows 1..31 must be zero
-                // (once: only row 0 is rewritten per block) and nothing is replicated. NoC writes from
+                // Without EXACT_MOMENTS, compute forms -k on every row as (-1 tile) x [k row; zeros]; with it, compute
+                // copies the tile to DEST as is. Rows 1..31 must be zero (once: only row 0 is rewritten per block)
+                // and nothing is replicated. NoC writes from
                 // MEM_ZEROS, as in build_map (no gamma / beta read is in flight yet).
                 noc_async_write_one_packet_set_state(get_noc_addr(gs), MEM_ZEROS_SIZE);
                 for (uint32_t off = 0; off < F32_TILE_BYTES; off += MEM_ZEROS_SIZE) {

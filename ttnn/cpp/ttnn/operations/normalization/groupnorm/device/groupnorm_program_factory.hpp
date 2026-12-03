@@ -39,12 +39,11 @@ struct GroupNormProgramFactory {
 
 // The cache entry: one program per mesh range from create_descriptor (the program does not depend on the
 // coordinate), with what a hit writes found once at creation.
-//   create_mesh_workload       cache miss: builds each range's program and keeps its per-core address / EPS_BITS
-//                              argument objects and its shard-backed CB handles.
-//   override_runtime_arguments cache hit: builds the call's values (the reader IN / GAMMA / BETA / OUT_ADDR and
-//                              writer OUT_ADDR slots, compute EPS_BITS, the shard-backed CBs' buffers) and writes a
-//                              program only when they differ from what its last completed hit wrote; the key pins
-//                              every other slot.
+//   create_mesh_workload       cache miss: builds each range's program and keeps every placed core's runtime-argument
+//                              objects (by role: reader, writer, compute) and its shard-backed CB handles.
+//   override_runtime_arguments cache hit: writes the call's values into every program, unconditionally: the reader
+//                              IN / GAMMA / BETA / OUT_ADDR and writer OUT_ADDR slots, compute EPS_BITS, and the
+//                              shard-backed CBs re-pointed at the call's buffers. The key pins every other slot.
 struct GroupNormMeshWorkloadFactory {
     using descriptor_factory_t = GroupNormProgramFactory;
 

@@ -94,7 +94,7 @@ constexpr uint32_t cb_input_keep = gn_args::cb::INPUT_KEEP;
 constexpr uint32_t cb_input_f32 = gn_args::cb::INPUT_F32;
 constexpr uint32_t cb_output_tiles = gn_args::cb::OUTPUT_TILES;
 constexpr uint32_t cb_neg_one =
-    gn_args::cb::NEG_ONE;  // constant -1 (bf16, compute-generated once): the root finalize's in0 (-k, -S)
+    gn_args::cb::NEG_ONE;  // constant -1 (bf16, compute-generated once): the root finalize's in0 (-k, -S), FPU path
 constexpr uint32_t cb_sum_acc = gn_args::cb::SUM_ACC;
 constexpr uint32_t cb_sumsq_acc = gn_args::cb::SUMSQ_ACC;
 constexpr uint32_t cb_chan_scale = gn_args::cb::CHAN_SCALE;
