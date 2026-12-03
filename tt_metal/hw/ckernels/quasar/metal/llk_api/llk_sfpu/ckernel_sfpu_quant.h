@@ -164,13 +164,25 @@ inline constexpr std::uint32_t quant_replay_len() {
     }
 }
 
-// Body length each OP's last quant_family_init recorded, so quant_family can assert it replays that length:
-// an init and a calculate_* that disagree on the Int8 output or int8 input would replay one slot too few or
-// too many. Only LLK_ASSERT_BLOCK writes it and LLK_ASSERT reads it, like llk_assert_fp32_dest_acc_en.
+// Key of the body a quant_family_init records: its length plus which input and output fixup it holds. The
+// length alone misses swaps of same-size fixups (int8-input SFPXOR vs input cast, Int8-output SFPXOR vs
+// output cast). UInt8 and Int32 output record the same body, so they share a key.
+template <QuantVariant OP, bool SIGN_MAGNITUDE_FORMAT, DataFormat OUTPUT_FORMAT, bool INT8_INPUT>
+inline constexpr std::uint32_t quant_body_key() {
+    return quant_replay_len<OP, SIGN_MAGNITUDE_FORMAT, OUTPUT_FORMAT, INT8_INPUT>() |
+           (static_cast<std::uint32_t>(INT8_INPUT) << 8) |
+           (static_cast<std::uint32_t>(quant_casts_input<OP, SIGN_MAGNITUDE_FORMAT, OUTPUT_FORMAT, INT8_INPUT>())
+            << 9) |
+           (static_cast<std::uint32_t>(OUTPUT_FORMAT == DataFormat::Int8) << 10) |
+           (static_cast<std::uint32_t>(quant_casts_output<OP, SIGN_MAGNITUDE_FORMAT, OUTPUT_FORMAT>()) << 11);
+}
+
+// Body key each OP's last quant_family_init recorded, so quant_family can assert it replays that body.
+// Only LLK_ASSERT_BLOCK writes it and LLK_ASSERT reads it, like llk_assert_fp32_dest_acc_en.
 #ifdef ENABLE_LLK_ASSERT
-inline std::uint32_t quant_assert_replay_len[3] = {};
+inline std::uint32_t quant_assert_body_key[3] = {};
 #else
-extern std::uint32_t quant_assert_replay_len[3];
+extern std::uint32_t quant_assert_body_key[3];
 #endif
 
 __attribute__((always_inline)) inline void _quant_load_imm32_(const std::uint32_t lreg, const std::uint32_t bits) {
@@ -214,8 +226,8 @@ __attribute__((always_inline)) inline void _rne_clamp_init_() {
     }
 }
 
-// Four-instruction clamp of the biased fp32 value in LREG0 down to a two's-complement int8.
-// BIAS_NEG_LREG holds -bits(t). LREG4 holds the lower bound; LREG3 absorbs the swap write-back.
+// Four-instruction clamp of the biased fp32 value in LREG0 to the OUTPUT_FORMAT range _rne_clamp_init_ set.
+// BIAS_NEG_LREG holds -bits(t) (+128 for Int8). LREG4 holds the lower bound; LREG3 absorbs the swap write-back.
 // The copy does not read the add's result, so it occupies the TEN-4581 shadow before the first
 // swap. No NOP follows a swap: SFPSWAP stalls the next SFPU op itself (TEN-4581).
 template <std::uint32_t BIAS_NEG_LREG>
@@ -292,7 +304,9 @@ inline void quant_family_init(const std::uint32_t zero_point, const std::uint32_
 
     constexpr std::uint32_t slot = quant_replay_slot<OP>();
     constexpr std::uint32_t len = quant_replay_len<OP, SIGN_MAGNITUDE_FORMAT, OUTPUT_FORMAT, INT8_INPUT>();
-    LLK_ASSERT_BLOCK(quant_assert_replay_len[static_cast<std::uint32_t>(OP)] = len);
+    [[maybe_unused]] constexpr std::uint32_t body_key =
+        quant_body_key<OP, SIGN_MAGNITUDE_FORMAT, OUTPUT_FORMAT, INT8_INPUT>();
+    LLK_ASSERT_BLOCK(quant_assert_body_key[static_cast<std::uint32_t>(OP)] = body_key);
     load_replay_buf<slot, len, /*exec_while_loading=*/false>([] {
         if constexpr (INT8_INPUT) {
             TTI_SFPXOR(p_sfpu::LREG7, p_sfpu::LREG0);  // e = byte ^ 0x80 = x + 128
@@ -353,9 +367,11 @@ inline void quant_family(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     constexpr std::uint32_t slot = quant_replay_slot<OP>();
     constexpr std::uint32_t len = quant_replay_len<OP, SIGN_MAGNITUDE_FORMAT, OUTPUT_FORMAT, INT8_INPUT>();
+    [[maybe_unused]] constexpr std::uint32_t body_key =
+        quant_body_key<OP, SIGN_MAGNITUDE_FORMAT, OUTPUT_FORMAT, INT8_INPUT>();
     LLK_ASSERT(
-        quant_assert_replay_len[static_cast<std::uint32_t>(OP)] == len,
-        "quant_family: OUTPUT_FORMAT / INT8_INPUT disagree with quant_family_init");
+        quant_assert_body_key[static_cast<std::uint32_t>(OP)] == body_key,
+        "quant_family: SIGN_MAGNITUDE_FORMAT / OUTPUT_FORMAT / INT8_INPUT disagree with quant_family_init");
     // An int8 input reaches Dest as a UInt8 datum (Quasar unpacks UInt8 L1 only to UInt8), so it loads as UINT8.
     constexpr auto A_FORMAT = (OP == QuantVariant::Quant) ? p_sfpu::sfpmem::FP32
                               : INT8_INPUT                ? p_sfpu::sfpmem::UINT8
