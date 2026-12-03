@@ -75,6 +75,17 @@ log = logging.getLogger(__name__)
 # key is loaded — dispatch on this. Default preserves the Slurm behavior.
 LAUNCH_MODES = ("slurm", "orchestration")
 
+# Expiry kills the suite before it writes diag_report.json, so these sit above
+# the worst case, not a clean run: weekly's other steps take ~51 min (the GDDR
+# ACT screen runs twice, ~21 min; gddr_retention over 5 boots ~5.5 min; triage
+# and the QSFP phase ~7 min each), and
+# didt_runner_weekly may use its whole 120 min step timeout (+2 min grace) on
+# a unit whose ND chips get a VF sweep. full adds ~30 min of GDDR ACT patterns.
+# daily fits in 30 min on a healthy unit (didt_runner_daily ~7 min); the extra time is needed only when the
+# DIDT screen finds a bad node and its fallbacks (a throttled rerun, then each failing chip alone) run.
+DEFAULT_TIMEOUT_MINUTES = 30
+TIER_TIMEOUT_MINUTES = {"daily": 60, "weekly": 180, "deploy": 180, "full": 210}
+
 
 # ---------------------------------------------------------------------------
 # Argument parsing
@@ -130,7 +141,12 @@ def parse_args() -> argparse.Namespace:
         default="",
         help="tt-metal repo root (defaults to $TT_METAL_HOME / the diag suite's own default).",
     )
-    p.add_argument("--timeout-minutes", type=int, default=30, help="Timeout for the diag run")
+    p.add_argument(
+        "--timeout-minutes",
+        type=int,
+        default=None,
+        help=f"Timeout for the diag run (default: {TIER_TIMEOUT_MINUTES} by tier, else {DEFAULT_TIMEOUT_MINUTES})",
+    )
     p.add_argument(
         "--telemetry-port",
         type=int,
@@ -334,7 +350,7 @@ def main() -> int:
     log_dir = args.log_dir
     slurm_job_id = os.environ.get("SLURM_JOB_ID", "unknown")
     log_file = Path(log_dir) / f"{node}-{slurm_job_id}.log"
-    timeout_seconds = args.timeout_minutes * 60
+    timeout_seconds = (args.timeout_minutes or TIER_TIMEOUT_MINUTES.get(args.tier, DEFAULT_TIMEOUT_MINUTES)) * 60
 
     launch_mode = args.launch_mode
     jira_bearer_token = load_jira_secrets(log_dir, launch_mode)

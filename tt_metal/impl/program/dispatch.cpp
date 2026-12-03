@@ -7,15 +7,15 @@
 #include "tt_metal/impl/program/dispatch.hpp"
 #include "tt_metal/impl/program/sub_device_setup_batch.hpp"
 
-#include <mesh_workload.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 #include <cstddef>
 #include <cstring>
 #include <span>
-#include <sub_device_types.hpp>
+#include <tt-metalium/mesh/sub_device_types.hpp>
 #include "tt_metal/tools/profiler/tracy_debug_zones.hpp"
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/mesh_command_queue.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/execution/mesh_command_queue.hpp>
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
@@ -33,14 +33,14 @@
 #include <random>
 
 #include <tt_stl/assert.hpp>
-#include "buffer.hpp"
-#include "circular_buffer.hpp"
+#include "tt-metalium/memory/buffer/buffer.hpp"
+#include "tt-metalium/workload/legacy/circular_buffer.hpp"
 #include "impl/buffers/circular_buffer.hpp"
-#include "circular_buffer_constants.h"
+#include "tt-metalium/workload/legacy/circular_buffer_constants.h"
 #include "impl/dataflow_buffer/cross_node_dfb.hpp"
 #include "impl/dataflow_buffer/prefetcher_pipe.hpp"
-#include <tt-metalium/core_coord.hpp>
-#include "device.hpp"
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include "tt-metalium/mesh/legacy/device.hpp"
 #include "impl/device/device_impl.hpp"
 #include "dispatch/device_command.hpp"
 #include "impl/context/metal_context.hpp"
@@ -48,13 +48,13 @@
 #include "dispatch/kernels/cq_commands.hpp"
 #include "dispatch/launch_message_ring_buffer_state.hpp"
 #include "dispatch/dispatch_settings.hpp"
-#include <tt-metalium/hal_types.hpp>
-#include "math.hpp"
-#include "mesh_device.hpp"
+#include <tt-metalium/vocabulary/hal_types.hpp>
+#include "tt-metalium/utils/math.hpp"
+#include "tt-metalium/mesh/mesh_device.hpp"
 #include "distributed/mesh_device_impl.hpp"
 #include "program_device_map.hpp"
-#include "tt-metalium/program.hpp"
-#include "runtime_args_data.hpp"
+#include "tt-metalium/workload/program.hpp"
+#include "tt-metalium/workload/legacy/runtime_args_data.hpp"
 #include "impl/buffers/semaphore.hpp"
 #include <tt_stl/span.hpp>
 #include <tt_stl/strong_type.hpp>
@@ -620,9 +620,8 @@ uint32_t finalize_kernel_bins(
     uint32_t& kernel_text_offset,
     uint32_t& kernel_text_size) {
     MetalContext& metal_ctx = MetalContext::instance(extract_context_id(device));
-    // Emule and Quasar mock don't have real binaries, skip finalization.
-    const auto target = metal_ctx.get_cluster().get_target_device_type();
-    if (target == tt::TargetDevice::Emule || (target == tt::TargetDevice::Mock && device->arch() == tt::ARCH::QUASAR)) {
+    // Emule doesn't have real binaries, skip finalization.
+    if (metal_ctx.get_cluster().get_target_device_type() == tt::TargetDevice::Emule) {
         kernel_text_offset = base_offset;
         kernel_text_size = 0;
         return base_offset;
