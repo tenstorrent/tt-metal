@@ -240,9 +240,8 @@ UntilizeWithUnpaddingMultiCoreInterleavedProgramFactory::create_program_artifact
     auto [ncores, all_cores, core_range, core_range_cliff, nblocks_per_core, nblocks_per_core_cliff] =
         ttnn::split_blocks_for_tilize(available_grid, mci_num_blocks(input));
 
-    const uint32_t element_size = a.dtype() == DataType::BFLOAT8_B || tt::tt_metal::is_mx(a.dtype())
-                                      ? output.element_size()
-                                      : a.element_size();
+    const uint32_t element_size =
+        a.dtype() == DataType::BFLOAT8_B || tt::tt_metal::is_mx(a.dtype()) ? output.element_size() : a.element_size();
     const uint32_t unpadded_row_size_bytes = output_shape[-1] * element_size;
 
     TT_ASSERT(output.is_allocated(), "Output buffer should be allocated on device!");
