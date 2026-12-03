@@ -908,10 +908,16 @@ class Loop:
         self.sim_version = (self.checkout / s["version_file"]).read_text().strip()
         if self.args.sim_dir:  # an existing install (CI's setup-ttsim) is used as is; keep a copy to undo agent edits
             pinned = read_text(self.sim_dir / "ttsim-version").strip()
-            if pinned and pinned != self.sim_version:
-                raise Infra(
-                    f"the simulator in {self.sim_dir} is ttsim {pinned}, but the tested tree pins {self.sim_version}"
-                )
+            if pinned and pinned != self.sim_version:  # another version is fine if it is at least sim.min_version
+                least = str(s.get("min_version") or self.sim_version)
+                if not version_at_least(pinned, least):
+                    raise Infra(
+                        f"the simulator in {self.sim_dir} is ttsim {pinned}, but the loop needs ttsim {least} or later"
+                    )
+                note = f"This run used ttsim {pinned} from {self.sim_dir}; the tested tree pins {self.sim_version}."
+                self.notes.append(note)
+                self.log(note)
+                self.sim_version = pinned
             self.sim_bytes = {
                 p: p.read_bytes()
                 for p in (self.sim_dir / "libttsim.so", self.sim_dir / "soc_descriptor.yaml")

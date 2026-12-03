@@ -44,6 +44,7 @@ build:
   - build_Release/_deps
 sim:
   version_file: tt_metal/ttsim-version
+  min_version: v1.17.0  # with --sim-dir (CI), the oldest ttsim the loop runs on when the tested tree pins another one
   lib: libttsim_qsr.so
   url: https://github.com/tenstorrent/ttsim/releases/download/{version}/{lib}
   soc_descriptor: tt_metal/soc_descriptors/quasar_32_arch_ttsim.yaml

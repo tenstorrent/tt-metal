@@ -262,7 +262,7 @@ jobs:
           echo "RUN_DIR=$LOOP_ROOT/runs/$GITHUB_RUN_ID" >> "$GITHUB_ENV"
           mkdir -p "$LOOP_ROOT/runs" "$RUNNER_TEMP/ttsim" "$RUNNER_TEMP/dfb-tool"
           mv "$GITHUB_WORKSPACE/sim/"* "$RUNNER_TEMP/ttsim/"
-          # The loop stops if main has moved to another ttsim version since this checkout.
+          # The loop runs on this version even if main pins another one, but not below sim.min_version.
           cp "$GITHUB_WORKSPACE/tt_metal/ttsim-version" "$RUNNER_TEMP/ttsim/ttsim-version"
           cp -r "$GITHUB_WORKSPACE/.github/dfb-repair/." "$RUNNER_TEMP/dfb-tool/"
           # The loop and its agent work in their own clone, never in this workspace, which the runner reuses. It holds
