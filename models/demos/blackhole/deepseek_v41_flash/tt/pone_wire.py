@@ -458,7 +458,7 @@ class PoneBackend:
             raise ValueError(f"pone wire: request {rid} has {total} tokens, P is built for {maxp} (P7_P_MAXSEQ)")
         slot = self.free_slots.pop(0)
         try:
-            self.store.bind(u, None, h, total, True)
+            self._bind_store(u, h, total, rid)
         except BaseException:
             self.free_slots.insert(0, slot)
             raise
@@ -763,6 +763,15 @@ class PoneBackend:
         self.stats["host_ms_park"] = self.stats.get("host_ms_park", 0.0) + 1e3 * (time.perf_counter() - t0)
         self.log(f"pone wire: parked user {u} (request {r.rid}) at {r.pos} of {r.total}")
 
+    def _bind_store(self, u, h, total, rid):
+        """the store's binding of user u's request (store fa884eed7fc): tag = the request id on EVERY bind (its first and each unpark / resume),
+        so its switch halos load only for the same request; a store without tags (Phase A fakes) is bound as before"""
+        import inspect
+
+        if "tag" in inspect.signature(self.store.bind).parameters:
+            return self.store.bind(u, None, int(h), int(total), True, tag=rid)
+        return self.store.bind(u, None, int(h), int(total), True)
+
     def _part_a(self):
         """the layers with a window carry at a chunk end outside the zone (p_apc.part_layers "A", the built ones; every built layer without
         P's decoder): what a park saves and an unpark loads (the decoder layers run only in the zone, their carry there is masked)"""
@@ -786,7 +795,7 @@ class PoneBackend:
         self.parked.pop(u)
         slot = self.free_slots.pop(0)
         try:
-            self.store.bind(u, None, r.pos, r.total, True)
+            self._bind_store(u, r.pos, r.total, r.rid)
         except BaseException:
             self.free_slots.insert(0, slot)
             self.parked[u] = r
@@ -1016,7 +1025,7 @@ class PoneBackend:
                 if n > int(self.p.runtime.config.max_seq_len):
                     continue
                 ids = torch.full((n,), 100 + k, dtype=torch.long)
-                self.begin(user, None, 0, n, True)
+                self.begin(user, f"pone-wire-warm-{k}", 0, n, True)  # (a request id: the store's halo tag, the park / unpark warm)
                 lo = 0
                 for hi in (
                     piece_ends(n, self.R, chunk=self.csize)

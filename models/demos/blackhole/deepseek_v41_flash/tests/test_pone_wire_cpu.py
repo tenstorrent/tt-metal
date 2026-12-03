@@ -253,10 +253,11 @@ class FakeStore:
         self.carry = {}  # (user, layer) -> (end, rows [128, W] of chip 0)
         self.log = []
 
-    def bind(self, user, row, write_from, total, in_zone=False):
+    def bind(self, user, row, write_from, total, in_zone=False, tag=None):
         assert self.binding is None, f"already bound to {self.binding}"
         self.binding = store_api.Binding(user, user // 2 if row is None else row, write_from, total, in_zone)
         self.log.append(("bind", user, total))
+        self.tags = getattr(self, "tags", []) + [(int(user), int(write_from), tag)]
         return self.binding
 
     def chunk(self, lo, hi, S):
@@ -907,6 +908,7 @@ def test_park_unpark_round_robin_on_one_slot(env, monkeypatch, expect_error):
     a1 = plan[1][0]  # (A parked at its first piece end, by B's begin)
     assert [(u, L, e) for u, L, e in puts if u == 1 and e == a1] == [(1, L, a1) for L in part_a]  # (part A only at the park)
     assert ("seed", 0, a1) in calls and ("load", 0, "A", a1, part_a, None) in calls
+    assert (1, 0, "A") in st.tags and (1, a1, "A") in st.tags  # (store fa884eed7fc: the request id as the halo tag on every bind)
     assert be.stats["resume_eager_chunks"] >= 2 * 2
     assert not any(k[0] in (1, 2) for k in sh.held)  # (released: their halos gone)
     # an abort of a parked request: its halos go, its parked state goes
