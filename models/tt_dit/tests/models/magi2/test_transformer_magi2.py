@@ -2856,6 +2856,10 @@ def test_a42_dm(mesh_device):
             phi = dev(torch.randn(n4 * c, wcols, generator=gen) / 100, ttnn.float32)
             post = lambda **kw: mhc_post_stats(xs, res4, ys, hps, phi, post_off=n4, n=n4, **kw)  # noqa: E731
             cmp(f"postrb[{rows},w{wcols}]", lambda: post(rbatch=True), lambda: post(), time_ref=True)
+            cmp(f"postrm[{rows},w{wcols}]", lambda: post(rmajor=True), lambda: post())
+            # the model's fincoef path: deferred partials, compared before the finish
+            cmp(f"postrm_defer[{rows},w{wcols}]", lambda: post(rmajor=True, defer=True)[1].part,
+                lambda: post(defer=True)[1].part)
     # rgc4: router2 with 4 steps per SFPI pass (accumulators in LREGs), alone and with rgres
     from models.tt_dit.models.transformers.magi2 import router_kernel as rk
 

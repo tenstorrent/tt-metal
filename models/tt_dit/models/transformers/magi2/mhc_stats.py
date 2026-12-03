@@ -179,7 +179,7 @@ def _finish(part: ttnn.Tensor, ss: ttnn.Tensor, p: ttnn.Tensor, rt: int, nq: int
 def mhc_post_stats(s: ttnn.Tensor, h_res: ttnn.Tensor, y: ttnn.Tensor, post: ttnn.Tensor, phi: ttnn.Tensor, *,
                    post_off: int, n: int = 4, fma: bool = False, gather=None, direct: int = 0,
                    pair: bool = False, defer: bool = False, deep: bool = False,
-                   v3ss: bool = False, rbatch: bool = False) -> tuple:  # fmt: skip
+                   v3ss: bool = False, rbatch: bool = False, rmajor: bool = False) -> tuple:  # fmt: skip
     """The mHC post mix s'_o = sum_i h_res[o, i] s_i + h_post[o] y (as mhc_mix(s, h_res, n, y=y, post=post, n_out=n,
     post_off=post_off), bit-identical) and mhc_stats(s', phi), the new streams read once. `fma`: the mix terms as
     mhc_mix mode 3 (one SFPU addcmul per term after the first; bit-identical by construction). `pair` (a36, n = 4):
@@ -238,18 +238,27 @@ def mhc_post_stats(s: ttnn.Tensor, h_res: ttnn.Tensor, y: ttnn.Tensor, post: ttn
     v3ss = bool(v3ss) and kc == 16 and n == 4  # a42: the sum of squares as SFPI passes (16 tiles per unit)
     if v3ss:
         key += ("v3ss",)
+    # a42 "postrm": units (row tile, chunk) dealt row-major over the cores (coefficient setup once per row tile); one
+    # projection tile only (each unit's phi chunk resident: units per core x KC tiles)
+    rmajor = bool(rmajor) and wt == 1 and not (v2 or v3 or pair or rbatch or deep)
+    units = rt * nq
+    upc = -(-units // ncores)
+    if rmajor:
+        key += ("rmajor",)
     hit = _PROGRAMS.get(key)
     if hit is None:
-        _, cores = _plan(nq * j, grid)
+        _, cores = _plan(units if rmajor else nq * j, grid)
         wd = [("MHC_GRID_Y", str(grid.y))] + ([("MHC_V2", "1")] if v2 else []) + ([("MHC_V3", "1")] if v3 else []) + (
-            [("MHC_PRB", "1")] if rbatch else [])
+            [("MHC_PRB", "1")] if rbatch else []) + (
+            [("MHC_RMAJOR", "1"), ("MHC_NQ", str(nq))] + _work_defines(units, grid)[:2] if rmajor else [])
         cwd = wd + [("MHC_FMA", str(int(bool(fma)))), ("MHC_PAIR", str(int(pair)))] + (
             [("MHC_V3SS", "1")] if v3ss else [])
         n_coef = n * n + n
         cbs = [_cb(CB_X, depth * n, ttnn.bfloat16, BF16_TILE, cores),
                _cb(CB_Y, depth, ttnn.bfloat16, BF16_TILE, cores),
                _cb(CB_RAW, 2, ttnn.bfloat16, BF16_TILE, cores), _cb(CB_COL, n_coef, ttnn.bfloat16, BF16_TILE, cores),
-               _cb(CB_PHI2, kc * wt, ttnn.float32, F32_TILE, cores), _cb(CB_SN, kc, ttnn.bfloat16, BF16_TILE, cores),
+               _cb(CB_PHI2, kc * wt * (upc if rmajor else 1), ttnn.float32, F32_TILE, cores),
+               _cb(CB_SN, kc, ttnn.bfloat16, BF16_TILE, cores),
                _cb(CB_OUT2, 2 * n * (cc if rbatch else 1), ttnn.bfloat16, BF16_TILE, cores),
                _cb(CB_PART, 2 * (1 + wt), ttnn.float32, F32_TILE, cores),
                _cb(CB_BCAST, n_coef, ttnn.bfloat16, BF16_TILE, cores)]  # fmt: skip

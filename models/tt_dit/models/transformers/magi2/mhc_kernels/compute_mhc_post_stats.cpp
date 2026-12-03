@@ -119,8 +119,27 @@ void kernel_main() {
 
     CircularBuffer cbx(CB_X), cby(CB_Y), cbcol(CB_COL), cbphi(CB_PHI), cbsn(CB_SN), cbo(CB_OUT), cbp(CB_PART),
         cbb(CB_BCAST);
+#if MHC_RMAJOR
+    // a42 "postrm": units u = r * NQ + q dealt in order over the cores (consecutive chunks of a row on one core), the
+    // row's coefficient broadcasts made once per row tile, each unit's phi chunk at its own slot of CB_PHI (s * KC *
+    // WT). The same per-unit arithmetic (the same partials, bit-identical)
+    static_assert(!MHC_V3 && !MHC_V2 && !MHC_PAIR, "MHC_RMAJOR: the mode 0 / 3 mix");
+    constexpr uint32_t UBASE = MHC_TOTAL / MHC_NCORES, UREM = MHC_TOTAL % MHC_NCORES;
+    const uint32_t ucount = UBASE + (core_i < UREM ? 1 : 0);
+    const uint32_t ustart = core_i * UBASE + (core_i < UREM ? core_i : UREM);
+    (void)j;
+    cbphi.wait_front(ucount * KC * WT);
+    uint32_t cur_r = 0xFFFFFFFFu;
+    for (uint32_t s = 0; s < ucount; ++s) {
+        const uint32_t r = (ustart + s) / MHC_NQ;
+        const bool newrow = r != cur_r;
+        const uint32_t phi_off = s * KC * WT;
+#else
     cbphi.wait_front(KC * WT);
     for (uint32_t r = j; r < RT; r += J) {
+        constexpr bool newrow = true;
+        constexpr uint32_t phi_off = 0;
+#endif
 #if MHC_V3
         // a42 "postv3": CB_COL holds 6 compact coefficient tiles per row tile (h_res rows 0, 1, h_post 0 / 1, h_res rows
         // 2, 3, h_post 2 / 3; reader_mhc_post_stats.cpp); per column tile two SFPI passes of two outputs each
@@ -202,21 +221,30 @@ void kernel_main() {
         cbcol.pop_front(1);
 #else
         // the coefficient column tiles broadcast across the columns (exact: bf16 values), as compute_mhc_mix.cpp
-        cbcol.wait_front(N_COEF);
-        unary_bcast_init<BroadcastType::COL>(CB_COL);
-        for (uint32_t k = 0; k < N_COEF; ++k) {
-            tile_regs_acquire();
-            unary_bcast<BroadcastType::COL>(CB_COL, k, D_ACC);
-            tile_regs_commit();
-            tile_regs_wait();
-            cbb.reserve_back(1);
-            pack_tile(D_ACC, CB_BCAST);
-            cbb.push_back(1);
-            tile_regs_release();
+        // (a42 MHC_RMAJOR: once per row tile, kept while the core's units stay on that row)
+        if (newrow) {
+#if MHC_RMAJOR
+            if (cur_r != 0xFFFFFFFFu) {
+                cbb.pop_front(N_COEF);
+            }
+            cur_r = r;
+#endif
+            cbcol.wait_front(N_COEF);
+            unary_bcast_init<BroadcastType::COL>(CB_COL);
+            for (uint32_t k = 0; k < N_COEF; ++k) {
+                tile_regs_acquire();
+                unary_bcast<BroadcastType::COL>(CB_COL, k, D_ACC);
+                tile_regs_commit();
+                tile_regs_wait();
+                cbb.reserve_back(1);
+                pack_tile(D_ACC, CB_BCAST);
+                cbb.push_back(1);
+                tile_regs_release();
+            }
+            unary_bcast_uninit<BroadcastType::COL>(CB_COL);
+            cbcol.pop_front(N_COEF);
+            cbb.wait_front(N_COEF);
         }
-        unary_bcast_uninit<BroadcastType::COL>(CB_COL);
-        cbcol.pop_front(N_COEF);
-        cbb.wait_front(N_COEF);
         copy_init(CB_X);
         cbsn.reserve_back(KC);
         for (uint32_t cl = 0; cl < CC; ++cl) {
@@ -274,7 +302,9 @@ void kernel_main() {
             cby.pop_front(1);
         }
         cbsn.push_back(KC);
+#if !MHC_RMAJOR
         cbb.pop_front(N_COEF);
+#endif
 #endif
 
         // statistics of the unit's new tiles (compute_mhc_stats.cpp)
@@ -325,7 +355,7 @@ void kernel_main() {
         matmul_init(CB_SN, CB_PHI);
         for (uint32_t k = 0; k < KC; ++k) {
             for (uint32_t w = 0; w < WT; ++w) {
-                matmul_tiles(CB_SN, CB_PHI, k, k * WT + w, w);
+                matmul_tiles(CB_SN, CB_PHI, k, phi_off + k * WT + w, w);
             }
         }
         tile_regs_commit();
@@ -339,5 +369,12 @@ void kernel_main() {
         cbp.push_back(1 + WT);
         cbsn.pop_front(KC);
     }
+#if MHC_RMAJOR
+    if (cur_r != 0xFFFFFFFFu) {
+        cbb.pop_front(N_COEF);
+    }
+    cbphi.pop_front(ucount * KC * WT);
+#else
     cbphi.pop_front(KC * WT);
+#endif
 }

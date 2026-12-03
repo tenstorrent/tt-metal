@@ -57,7 +57,8 @@ NEW_SET = ("nrs", "hsk", "skq", "rtw", "emb", "rte", "fincoef", "coef3")
 # postrb: mhc_post_stats' unit reads / writes under one barrier each (a42dm1: bitwise, 0.266 -> 0.253 ms at 928 rows,
 # 0.474 -> 0.453 at 1888)
 A42_SET = ("presk", "prev3", "postrb")
-A42_OFF = ("postv3", "postdeep", "postv3ss")
+# postrm (opt-in until measured): mhc_post_stats' units dealt row-major (coefficient setup once per row tile per core)
+A42_OFF = ("postv3", "postdeep", "postv3ss", "postrm")
 _A42 = os.environ.get("MAGI2_A42", "0") == "1"
 A36 = {k: os.environ.get(f"MAGI2_A36_{k.upper()}",
                          "1" if (_ALL and k in ALL_SET + NEW_SET) or (_A42 and k in A42_SET) else "0") == "1"
