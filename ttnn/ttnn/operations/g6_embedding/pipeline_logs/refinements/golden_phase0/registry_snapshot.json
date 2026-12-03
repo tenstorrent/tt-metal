@@ -12,10 +12,12 @@
       "h_non_aligned"
     ],
     "output_layout": [
-      "TILE"
+      "TILE",
+      "ROW_MAJOR"
     ],
     "runtime_rows": [
-      false
+      false,
+      true
     ]
   },
   "exclusions": [],
