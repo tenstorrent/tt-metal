@@ -349,3 +349,61 @@ def unpack_fp8_rows(
     pp = _prepared_unpack(rows, out, ncores, max_grid)
     ttnn.bringup.run_prepared(pp, [rows, out], [batch * r + row_lo, nb, out_row0 // 32 * (VALUES // 32), nb, nb])
     return out
+
+
+# ---------------------------------------------------------------------------------------- indirect values (pone perf-trace)
+_UNPACK_IND: dict = {}  # (mesh, shapes, memory configs, max_grid) -> (mesh, prepared, ncores)
+
+
+def _ind_parts(v) -> tuple:
+    """an int (a constant: word 0 times 0, plus v) or an indirect value with .spec / .mul / .add (deepseek_v41_flash_d_p
+    tt/indirect.Ind: ((table[word] >> shift) * mul) + add) -> (spec, (mul, add)) for run_prepared"""
+    if hasattr(v, "spec"):
+        return int(v.spec), (int(v.mul), int(v.add))
+    return 0, (0, int(v) & 0xFFFFFFFF)
+
+
+def unpack_fp8_rows_indirect(rows, out, table, *, src_page0, nbands, out_page0, max_grid=None):
+    """unpack_fp8_rows (whole_grid=True) with its per-run values read on the device from the chunk scalar table ``table``
+    (uint32 [1, 64] DRAM, replicated; pone perf-trace Blocker 1): ``src_page0`` (= batch R + row_lo: the first source
+    row page), ``nbands`` (= (row_hi - row_lo) / 32) and ``out_page0`` (= out_row0 / 32 x 4: the first output tile),
+    each an int (a constant) or an indirect value (.spec / .mul / .add). The reader / writer resolve theirs at kernel
+    start, the compute kernel reads nbands from the page the reader stages. One program per geometry on the whole grid
+    (cores past the band count idle), separate from the direct one. No host range checks / skip: nbands = 0 decodes
+    nothing. Returns ``out``."""
+    assert (
+        rows.dtype == ttnn.uint8 and rows.layout == ttnn.ROW_MAJOR_LAYOUT and rows.shape[-1] == ROW_BYTES
+    ), f"unpack_fp8_rows_indirect: rows must be uint8 ROW_MAJOR [.., {ROW_BYTES}], got {rows.dtype} {rows.layout}"
+    assert (
+        out.dtype == ttnn.bfloat8_b and out.layout == ttnn.TILE_LAYOUT and out.shape[-1] == VALUES
+    ), f"unpack_fp8_rows_indirect: out must be bfloat8_b TILE [.., {VALUES}], got {out.dtype} {out.layout}"
+    assert rows.memory_config().buffer_type == ttnn.BufferType.DRAM, "unpack_fp8_rows_indirect: rows must be in DRAM"
+    _interleaved_dram(out, "out")
+    mesh = rows.device()
+    gx, gy = _grid(mesh, max_grid)
+    ncores = gx * gy
+    key = (
+        mesh.id(),
+        tuple(rows.shape[i] for i in range(len(rows.shape))),
+        tuple(out.shape[i] for i in range(len(out.shape))),
+        str(rows.memory_config()),
+        str(out.memory_config()),
+        _mg_key(max_grid),
+    )
+    io = [rows, out, table]
+    hit = _UNPACK_IND.get(key)
+    if hit is None or hit[0] is not mesh:
+        desc = unpack_program(rows, out, ncores, max_grid)
+        shape = mesh.shape
+        md = ttnn.MeshProgramDescriptor()
+        md[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(0, 0), ttnn.MeshCoordinate(shape[0] - 1, shape[1] - 1))] = desc
+        pp = ttnn.bringup.prepare_program(
+            md, io, _UNPACK_SLOTS, indirect=list(range(len(_UNPACK_SLOTS))), scalar_table=2
+        )
+        # (the two common addresses, every core's 5 specs, the table address in the 3 kernels, 5 (mul, add))
+        want = 2 + ncores * len(_UNPACK_SLOTS) + 3 + 2 * len(_UNPACK_SLOTS)
+        assert pp.patch_count == want, f"unpack_fp8_rows_indirect: {pp.patch_count} patched slots, {want} expected"
+        hit = _UNPACK_IND[key] = (mesh, pp, ncores)
+    parts = [_ind_parts(v) for v in (src_page0, nbands, out_page0, nbands, nbands)]
+    ttnn.bringup.run_prepared(hit[1], io, [s for s, _ in parts], affine=[a for _, a in parts])
+    return out

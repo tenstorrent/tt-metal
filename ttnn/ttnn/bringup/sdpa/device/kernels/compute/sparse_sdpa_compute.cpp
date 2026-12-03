@@ -299,6 +299,12 @@ void kernel_main() {
     constexpr uint32_t cb_k8_rm = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::END + 3);
 #endif
 #endif
+#if defined(SPARSE_SDPA_KV_WINDOW) && defined(SPARSE_SDPA_KV_WINDOW_FP8)
+    // KV_WINDOW_FP8 (fork option): chunks >= 1 arrive as FP8_E4M3 rows in their own row CB (UnpackToDestFp32), tilized
+    // into the same bf16 cb_k_in as the window chunk (fp8 -> fp32 DEST -> bf16: exact)
+    constexpr uint32_t cb_kf_rm =
+        get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::END + sparse_sdpa::kv_window_fp8_ct_arg::CB_KF_RM);
+#endif
     constexpr uint32_t cb_neginf = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::CB_NEGINF);
     constexpr uint32_t cb_mask_part = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::CB_MASK_PART);
     constexpr uint32_t cb_scale = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::CB_SCALE);
@@ -465,6 +471,13 @@ void kernel_main() {
                 if (bfp4_chunk) {
                     row_bfp4_to_tiles<DHt * tt::constants::TILE_WIDTH, Skt, DHt>(cb_k4_rm, cb_k4, cb_k_in);
                 } else
+#endif
+#if defined(SPARSE_SDPA_KV_WINDOW) && defined(SPARSE_SDPA_KV_WINDOW_FP8)
+                    // (ROW_BFP4 and KV_WINDOW are exclusive) a top-k chunk: its fp8 rows -> the bf16 K tiles
+                    if (chunk > 0) {
+                        compute_kernel_lib::tilize<DHt, cb_kf_rm, cb_k_in>(
+                            /*num_blocks=*/Skt, /*total_input_pages=*/Skt * tt::constants::TILE_HEIGHT);
+                    } else
 #endif
                     compute_kernel_lib::tilize<DHt, cb_k_rm, cb_k_in>(
                         /*num_blocks=*/Skt, /*total_input_pages=*/Skt * tt::constants::TILE_HEIGHT);

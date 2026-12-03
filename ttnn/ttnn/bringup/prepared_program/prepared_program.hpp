@@ -59,6 +59,11 @@ struct Prepared {
     std::vector<std::vector<std::vector<uint32_t>>> rt_of_io, crt_of_io;
     size_t n_io = 0;
     size_t n_values = 0;  // (value_slots option: the values each run passes)
+    // (indirect option, pone perf-trace Blocker 1: kernels/pp_scalars.hpp) the value slots whose run value is a word
+    // spec (word | shift << 16) of the scalar table io tensor `table_io`; each has a per-run (mul, add) in two common
+    // runtime args prepare() appends: internal value slots n_values + 2 j, + 2 j + 1 (j = position in `indirect`)
+    std::vector<uint32_t> indirect;
+    int table_io = -1;
     ttsl::hash::hash_t hash = 0;
 
     // the mesh program covering coord (desc.mesh_programs index), or -1
@@ -78,16 +83,27 @@ struct ValueSlot {
 
 // Records the patches from the descriptor and the io tensors it was built against (see the contract above).
 // value_slots (default none: the behaviour before the option) adds the per-run values.
+// indirect (default none: the behaviour before the option): value slots read from the scalar table io tensor
+// io_tensors[scalar_table] (uint32 [.., 64] ROW_MAJOR DRAM interleaved, one 256 B page) by the kernels
+// (kernels/pp_scalars.hpp). For every kernel holding such a slot, prepare() adds the defines PP_SCALARS, PP_IND_N,
+// PP_IND_ARGS, PP_IND_CBASE, PP_TABLE_CB (+ PP_TABLE_STAGE on the data-movement kernel that stages the page for a
+// compute kernel), appends [table address, (mul, add) per indirect arg] to its common runtime args, and adds a
+// 256 B scratch CB on those kernels' cores. Refused: a compute kernel's slot with no data-movement kernel covering its
+// cores, two compute kernels with indirect slots, an inline kernel source without PP_RESOLVE_SCALARS.
 std::shared_ptr<const Prepared> prepare(
     tt::tt_metal::experimental::MeshProgramDescriptor desc,
     const std::vector<Tensor>& io_tensors,
-    const std::vector<ValueSlot>& value_slots = {});
+    const std::vector<ValueSlot>& value_slots = {},
+    const std::vector<uint32_t>& indirect = {},
+    int scalar_table = -1);
 
 // Dispatches the prepared program on these io tensors (the output is the last, as generic_op); `values` holds one
-// value per value slot (prepared.n_values; none by default).
+// value per value slot (prepared.n_values; none by default); an indirect slot's value is a word spec (word | shift <<
+// 16, word < 64, shift < 32). `affine` (indirect option): one (mul, add) per indirect slot, or none for (1, 0).
 Tensor run(
     const std::shared_ptr<const Prepared>& prepared,
     const std::vector<Tensor>& io_tensors,
-    const std::vector<uint32_t>& values = {});
+    const std::vector<uint32_t>& values = {},
+    const std::vector<std::pair<uint32_t, uint32_t>>& affine = {});
 
 }  // namespace ttnn::operations::bringup::prepared_program

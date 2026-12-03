@@ -200,6 +200,15 @@ void kernel_main() {
                     noc, kvw, dst_l1, idx_ptr, base, 0, split, k_row_bytes, 0);
 #endif
             }
+#elif defined(SPARSE_SDPA_KV_WINDOW) && defined(SPARSE_SDPA_KV_WINDOW_FP8)
+            // the bf16 window rows (k_row_bytes) or the FP8_E4M3 kv rows (K_DIM bytes a row), into the reader's block
+            if (kind == sparse_sdpa::gather_request::KIND_WINDOW) {
+                sparse_sdpa::trid_ring_gather<false, 1, 1, 0, 0, sparse_sdpa::K_TRID_RING>(
+                    noc, kvw, dst_l1, idx_ptr, base, 0, split, k_row_bytes, 0);
+            } else {
+                sparse_sdpa::trid_ring_gather<false, 1, 1, 0, 0, sparse_sdpa::K_TRID_RING>(
+                    noc, kv, dst_l1, idx_ptr, base, 0, split, k_dim, kv_batch_page_offset);
+            }
 #elif defined(SPARSE_SDPA_KV_WINDOW)
             if (kind == sparse_sdpa::gather_request::KIND_WINDOW) {
                 sparse_sdpa::trid_ring_gather<false, 1, 1, 0, 0, sparse_sdpa::K_TRID_RING>(

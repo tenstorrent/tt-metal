@@ -26,6 +26,7 @@
 #endif
 #include "ckv_round_bfp4.hpp"
 #include "ckv_share.hpp"
+#include "ttnn/ttnn/bringup/prepared_program/device/kernels/pp_scalars.hpp"
 
 #ifndef CKV_MBITS
 #define CKV_MBITS 3
@@ -176,10 +177,11 @@ inline void uninit(uint32_t src_bytes) {
 #endif
 
 void kernel_main() {
+    PP_RESOLVE_SCALARS();  // (indirect values: nb from the page the reader stages; empty otherwise)
 #if defined(CKV_ROWS_IN)  // (ckv_bfp4_rows, MB.4: common [nb], a per-run value; the split as ckv_share)
     uint32_t band0, n_bands;
     {
-        const uint32_t nb = get_common_arg_val<uint32_t>(0);
+        const uint32_t nb = PP_CARG(0);  // (= get_common_arg_val(0) unless indirect)
         ckv_share(nb / CKV_ROWS_NC, nb % CKV_ROWS_NC, CKV_ROWS_GX, band0, n_bands);
     }
 #elif defined(CKV_COMMON_GX)  // (option compact: common [per, extra])

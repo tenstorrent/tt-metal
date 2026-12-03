@@ -10,8 +10,10 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "ckv_share.hpp"
+#include "ttnn/ttnn/bringup/prepared_program/device/kernels/pp_scalars.hpp"
 
 void kernel_main() {
+    PP_RESOLVE_SCALARS();  // (indirect values: nb / row0 from the chunk scalar table; empty otherwise)
 #if defined(CKV_ROWS_IN)  // (ckv_bfp4_rows, MB.4: common [rows, nb, row0], nb and row0 per-run values; the split as
                           // ckv_share)
     const uint32_t rows_addr = get_common_arg_val<uint32_t>(0);

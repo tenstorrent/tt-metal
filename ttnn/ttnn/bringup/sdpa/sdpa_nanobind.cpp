@@ -455,7 +455,9 @@ void bind_sdpa(nb::module_& mod) {
                 [B, 1, T, 320] uint8 (K_DIM 512; ttnn.bringup.ckv_bfp4) read by the rest. Or [1, 1, Tw, 576] uint8
                 bfloat8_b row records (ttnn.bringup.ckv_bfp4(dtype=ttnn.bfloat8_b)), read into bfloat8_b K tiles.
                 kv_format ROW_BFP8 (fork option, a window-only layer): kv [1, 1, T, 576] uint8 bfloat8_b row records,
-                TOPK == k_chunk_size, no kv_window.
+                TOPK == k_chunk_size, no kv_window. kv_format BF16 (KV_WINDOW) or FP8_E4M3 (KV_WINDOW_FP8): a bf16
+                [1, 1, Tw, K_DIM] kv_window with the same [window k_chunk | top-k] lists; the top-k part reads kv's
+                bf16 or fp8_e4m3 rows (fp8 tilized to bf16 K tiles, exact). bf16 q, TOPK > k_chunk_size.
             max_grid (ttnn.CoreCoord, optional): bring-up fork option, default None (the device's whole compute
                 grid). The op runs on the rectangle (0, 0) .. (max_grid.x - 1, max_grid.y - 1) of it (a Galaxy's
                 110-core cap, deepseek_v41_flash_d_p FIX.15).
