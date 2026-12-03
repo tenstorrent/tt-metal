@@ -139,9 +139,36 @@ def test_pone_store_trace(mesh_device, device_params, monkeypatch):
         print(f"PONE_STRACE pass {name} {wall} ms a chunk (prefill_store {tm})", flush=True)
         return sn, wall
 
+    def bits(x):  # (bit patterns: NaN rows, e.g. never-written fp8 pool rows, compare equal to themselves)
+        x = x.contiguous()
+        return (
+            x.view({2: torch.int16, 4: torch.int32, 8: torch.int64}[x.element_size()]) if x.is_floating_point() else x
+        )
+
     def diff(a, b):
-        bad = sorted(k for k in a if k not in b or not torch.equal(a[k], b[k]))
-        return dict(equal=not bad, differ=bad[:20], n=len(a))
+        bad = sorted(k for k in a if k not in b or a[k].shape != b[k].shape or not torch.equal(bits(a[k]), bits(b[k])))
+        out = dict(equal=not bad, differ=bad[:20], n=len(a))
+        nan = {
+            k: int(torch.isnan(v).sum()) for k, v in a.items() if v.is_floating_point() and bool(torch.isnan(v).any())
+        }
+        if nan:
+            out["nan_elems"] = nan  # (bitwise compare: NaNs count as equal when their bits are)
+        if bad:
+            out["n_bits_differ"] = {
+                k: int((bits(a[k]) != bits(b[k])).sum()) for k in bad[:20] if k in b and a[k].shape == b[k].shape
+            }
+        if (
+            "store_rings" in bad and a["store_rings"].shape == b["store_rings"].shape
+        ):  # (which column / ring slot / row)
+            R_ = int(d.pool.ring_rows)
+            rows = (bits(a["store_rings"]) != bits(b["store_rings"])).any(-1).nonzero().tolist()
+            out["store_rings_rows"] = dict(
+                n=len(rows),
+                slots=sorted({r // R_ for _, r in rows}),
+                cols=sorted({c for c, _ in rows}),
+                first=[(c, r // R_, r % R_) for c, r in rows[:12]],
+            )
+        return out
 
     rec = dict(hdr)
     arms = [a for a in os.environ.get("ST_ARMS", "").split(",") if a]
