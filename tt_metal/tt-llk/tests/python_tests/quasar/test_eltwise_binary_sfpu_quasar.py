@@ -30,9 +30,11 @@ from helpers.param_config import (
     generate_quasar_sfpu_format_variants,
     input_output_formats,
     parametrize,
+    quasar_sfpu_dest_acc_modes,
     quasar_sfpu_fpu_route_variants,
     resolve_quasar_sfpu_variant,
     runtime,
+    unique_quasar_sfpu_formats,
 )
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
@@ -104,6 +106,7 @@ def _stage_binary_operands(op0_flat, op1_flat, tile_indices, dtype):
 
 def _sfpu_binary_block_golden(
     formats,
+    dest_acc,
     input_dimensions,
     tile_indices,
     mathop,
@@ -128,6 +131,13 @@ def _sfpu_binary_block_golden(
             broadcast_type, src1_tile, formats.input_format
         ).to(golden_input.dtype)
 
+    # A Float32 output keeps the fp32 quotient the SFPU leaves in a 32-bit Dest, so the golden
+    # models the Dest; without it a 16-bit input rounds the result to BF16 first. The other
+    # outputs keep the input-format golden (their 0/0 lane would change).
+    dest_model = {}
+    if formats.output_format == DataFormat.Float32:
+        dest_model = dict(dest_acc=dest_acc, output_format=formats.output_format)
+
     generate_golden = get_golden_generator(BinarySFPUGolden)
     golden_full = generate_golden(
         mathop,
@@ -138,6 +148,7 @@ def _sfpu_binary_block_golden(
         32,
         input_dimensions,
         formats.input_format,
+        **dest_model,
     ).flatten()
     dst_start = dst_idx * MAX_TILE_ELEMENTS
     golden_tensor = golden_full[dst_start : dst_start + MAX_TILE_ELEMENTS].to(
@@ -190,6 +201,7 @@ def _run_sfpu_binary_llk_golden(
     for _ in range(num_blocks):
         src_A, tile_cnt_A, src_B, golden_tensor = _sfpu_binary_block_golden(
             formats,
+            dest_acc,
             input_dimensions,
             tile_indices,
             mathop,
@@ -278,7 +290,18 @@ def _run_sfpu_binary_llk_golden(
         golden_tensor, res_tensor, formats.output_format, max_ulp=max_ulp
     )
 
-    if broadcast_type != BroadcastType.None_ and mathop != MathOperation.SfpuElwmul:
+    # The FPU route with a 32-bit Dest copies SrcA into Dest as ELWADD with a zeroed SrcB, so
+    # -0.0 becomes +0.0 (-0 + +0) before the SFPU sees it.
+    datacopy_adds_zero = (
+        format_variant is not None
+        and format_variant.uses_fpu
+        and dest_acc == DestAccumulation.Yes
+    )
+    if (
+        broadcast_type != BroadcastType.None_
+        and mathop != MathOperation.SfpuElwmul
+        and not datacopy_adds_zero
+    ):
         # isclose ignores the sign of zero. MUL is skipped: SFPMUL adds +0.0, so
         # x * -0.0 is +0.0 on hardware (as for the plain binary MUL).
         zero = golden_tensor == 0
@@ -516,9 +539,29 @@ def _approx_modes_for_mathop(mathop):
     return [ApproximationMode.No]
 
 
+# One route per format pair and Dest mode: Float16_b with a 32-bit Dest and the
+# Float16_b/Float32 mixes are not folded into the Float32 rows, because WH/BH time them and
+# perf reuses these sweeps. The FPU route where Unpack-to-Dest is also valid is not in the
+# sweep, and neither is fp32 unpacked into a 16-bit Dest (ttsim does not implement it).
+_FLOAT_ROUTE_VARIANTS = [
+    variant
+    for variant in generate_quasar_sfpu_format_variants(
+        MathOperation.SfpuElwadd,
+        input_output_formats([DataFormat.Float16_b, DataFormat.Float32]),
+        full_format_route_sweep=True,
+    )
+    if not variant.unpacks_fp32_into_16bit_dest
+]
+_BCAST_ROUTE_VARIANTS = [
+    variant
+    for variant in _FLOAT_ROUTE_VARIANTS
+    if variant.formats.input_format == variant.formats.output_format
+]
+
+
 FLOAT_SWEEP = dict(
-    formats=[variant.formats for variant in _FLOAT_VARIANTS],
-    dest_acc=_dest_acc_for_float_formats,
+    formats=unique_quasar_sfpu_formats(_FLOAT_ROUTE_VARIANTS),
+    dest_acc=lambda formats: quasar_sfpu_dest_acc_modes(_FLOAT_ROUTE_VARIANTS, formats),
     mathop=_FLOAT_MATHOPS,
     approx_mode=_approx_modes_for_mathop,
 )
@@ -740,8 +783,8 @@ def test_eltwise_binary_sfpu_dest_depth_quasar(format_variant, mathop, num_block
 # Broadcast float ops (add, sub, mul) with src1 col 0 (COL) or row 0 (ROW).
 # ===========================================================================
 BCAST_SWEEP = dict(
-    formats=[variant.formats for variant in _FLOAT_VARIANTS],
-    dest_acc=_dest_acc_for_float_formats,
+    formats=unique_quasar_sfpu_formats(_BCAST_ROUTE_VARIANTS),
+    dest_acc=lambda formats: quasar_sfpu_dest_acc_modes(_BCAST_ROUTE_VARIANTS, formats),
     mathop=[
         MathOperation.SfpuElwadd,
         MathOperation.SfpuElwsub,
