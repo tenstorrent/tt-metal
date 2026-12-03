@@ -134,10 +134,9 @@ def warm_zero_padding(ctx: VaeContext) -> None:
 
 
 def _all_gather_tokens(ctx: VaeContext, x: ttnn.Tensor) -> ttnn.Tensor:
-    """All-gather a token sequence [N, 1, T, C] over the H and W axes into [N,
-    1, T
-    * h * w, C], in mesh order rather than image order. It does nothing when
-      both factors are 1."""
+    """All-gather a token sequence [N, 1, T, C] over the H and W axes into
+    [N, 1, T * h * w, C], in mesh order rather than image order. It does
+    nothing when both factors are 1."""
     if ctx.h_factor <= 1 and ctx.w_factor <= 1:
         return x
     assert ctx.ccl_manager is not None
