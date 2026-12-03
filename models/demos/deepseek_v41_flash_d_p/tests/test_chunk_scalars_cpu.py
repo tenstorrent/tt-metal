@@ -229,3 +229,43 @@ def test_pow2_ratio():
             start = S >> k
             assert CS.pow2_ratio(S, start) == (k if S else 0)
             assert ((S >> (5 + k)) * 16) == (start // 32) * 16
+
+
+def test_indirect_values_with_kerns_ind(monkeypatch):
+    """chunk_scalars.indirect_values + kern's tt/indirect.py (loaded as one package, a fake ttnn): words filled per chunk,
+    Ind values only when the table holds exactly the call's host values"""
+    import importlib
+
+    tt_dir = os.path.join(os.path.dirname(__file__), "..", "tt")
+    if not os.path.exists(os.path.join(tt_dir, "indirect.py")):
+        pytest.skip("kern's tt/indirect.py not in this tree")
+    pkg = types.ModuleType("ptt")
+    pkg.__path__ = [tt_dir]
+    monkeypatch.setitem(sys.modules, "ptt", pkg)
+    log = []
+    monkeypatch.setitem(sys.modules, "ttnn", _fake_ttnn(log))
+    CSP = importlib.import_module("ptt.chunk_scalars")
+    IND = importlib.import_module("ptt.indirect")
+    monkeypatch.setenv("PONE_P_TRACE", "1")
+    mesh = object()
+    cs = CSP.instance(mesh)
+    assert IND.table(mesh) is cs.table  # (registered at construction)
+    fn = lambda c: CSP.ring_pieces(c, 160, 32)  # noqa: E731
+    monkeypatch.delenv("PONE_P_IND_FABRIC", raising=False)
+    cs.begin_chunk(10240, 5120)
+    assert CSP.indirect_values(mesh, "ring_pieces", fn, CSP.ring_pieces(cs.ctx, 160, 32)) is None  # (flag off)
+    monkeypatch.setenv("PONE_P_IND_FABRIC", "1")
+    host = CSP.ring_pieces(cs.ctx, 160, 32)
+    assert CSP.indirect_values(mesh, "ring_pieces", fn, host) is None  # (first ask: registered, not yet written)
+    cs.begin_chunk(128000, 5120)
+    host = CSP.ring_pieces(cs.ctx, 160, 32)
+    iv = CSP.indirect_values(mesh, "ring_pieces", fn, host)
+    assert [v.value(cs.words) for v in iv] == host and iv[0].word == CSP.P_FREE
+    assert CSP.indirect_values(mesh, "ring_pieces", fn, [0] * 12) is None  # (the table holds other values: direct)
+    # a context a function refuses (snap codes of a partial chunk: the snapshot is not all this chunk's) fills zeros
+    snap = lambda c: CSP.snap_codes(c, 32)  # noqa: E731
+    assert CSP.indirect_values(mesh, "snap_codes", snap, [1, 2]) is None  # (registers the words)
+    cs.begin_chunk(4096, 1024, end=4100)
+    b = CSP.P_FREE + 12
+    assert cs.words[b : b + 2] == [0, 0] and cs.words[0] == 4096
+    CSP._BY_MESH.clear()

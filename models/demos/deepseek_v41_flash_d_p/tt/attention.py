@@ -503,6 +503,32 @@ def cheap_snapshot() -> bool:
     return settings.get("CHEAP_CCL") == "on"
 
 
+def _ring_pieces_ind(mesh, g, pieces):
+    """pone perf-trace: the fused window write's ring pieces as kern's Ind values of P's words "ring_pieces"
+    (tt/chunk_scalars.ring_pieces of the chunk context), or None (direct)"""
+    from . import chunk_scalars
+
+    vals = [int(v) for p in pieces for v in p]
+    vals += [0] * (3 * chunk_scalars.RING_PIECES - len(vals))
+    iv = chunk_scalars.indirect_values(
+        mesh, "ring_pieces", lambda c, q=g.q_rows, n=g.n: chunk_scalars.ring_pieces(c, q, n), vals
+    )
+    return None if iv is None else [tuple(iv[3 * j : 3 * j + 3]) for j in range(chunk_scalars.RING_PIECES)]
+
+
+def _snap_codes_ind(mesh, g, send, blocks):
+    """pone perf-trace: the snapshot send's (rrp, cp) as kern's Ind values of P's words "snap_codes"
+    (tt/chunk_scalars.snap_codes), or None (direct)"""
+    from . import chunk_scalars
+
+    if not hasattr(send, "call_ind"):
+        return None
+    kv = int(settings.get("KV_BLOCK_SIZE"))
+    return chunk_scalars.indirect_values(
+        mesh, "snap_codes", lambda c, q=g.q_rows, b=kv: chunk_scalars.snap_codes(c, q, b), list(send.packed(blocks))
+    )
+
+
 def window_keep() -> str:
     """WINDOW_KV_KEEP (P.32, P.42): snapshot128 | full | ring | none."""
     return settings.get("WINDOW_KV_KEEP")
@@ -1145,7 +1171,11 @@ class TtWindowCache:
                     o = ring.own[(p // 32) % ring.BLOCKS]
                     blocks.append(("local" if o is None else int(o), p % RING))
             snap = self.snap
-            send(ring.t, snap.tensor, snap.batch * snap.rows, blocks)
+            iv = _snap_codes_ind(self.mesh, self.geo, send, blocks)  # pone perf-trace (PONE_P_IND_FABRIC): None = direct
+            if iv is not None:
+                send.call_ind(ring.t, snap.tensor, snap.batch * snap.rows, iv[0], iv[1])
+            else:
+                send(ring.t, snap.tensor, snap.batch * snap.rows, blocks)
             self.snap_cap = cap
             return
         rows = self._snapshot_rows(cap, lo, src.ring) if lo < cap else self.tables.zero_carry
@@ -1826,7 +1856,11 @@ class TtWindowAttention:
         # 4. the neighbour send; the last chip keeps its own last rows: the next chunk's carry when this one is whole
         if fused is not None:  # ATTN_FUSE=on (P.64): + the region rows and the ring pieces, from the untilized rows
             orm, pieces = fused
-            tables.send.fused(self.region, cache.rtail, orm, cache.ring.t, pieces)
+            iv = _ring_pieces_ind(self.mesh, g, pieces)  # pone perf-trace (PONE_P_IND_FABRIC): None = direct
+            if iv is not None:
+                tables.send.fused_ind(self.region, cache.rtail, orm, cache.ring.t, iv)
+            else:
+                tables.send.fused(self.region, cache.rtail, orm, cache.ring.t, pieces)
             dealloc(orm)
         else:
             tables.send(self.region, cache.rtail)

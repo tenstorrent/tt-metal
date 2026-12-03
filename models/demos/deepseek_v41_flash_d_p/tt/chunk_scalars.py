@@ -186,6 +186,34 @@ def snap_codes(ctx: dict, q_rows: int, kv_block: int = 64) -> list:
     return [rrp, cp]
 
 
+def fabric_on() -> bool:
+    """PONE_P_IND_FABRIC=1 (bring-up, default off even under PONE_P_TRACE until its device gate): the window ring pieces and
+    the snapshot codes from named words (kern's WindowSend.fused_ind / SnapshotSend.call_ind)"""
+    return os.environ.get("PONE_P_IND_FABRIC", "0") == "1"
+
+
+def indirect_values(mesh, name: str, fn, host_vals: list):
+    """kern's Ind for each of ``host_vals`` from P's named words ``name`` (``fn(ctx)`` fills them every chunk), or None:
+    the call site keeps its direct values (off, no chunk context, words already frozen, or the table does not hold exactly
+    ``host_vals``: the word function does not model this call; checked on every eager call)"""
+    if not fabric_on():
+        return None
+    try:
+        from . import indirect
+    except ImportError:
+        return None
+    cs = instance(mesh)
+    if not indirect.on() or cs is None or cs.ctx is None:
+        return None
+    try:
+        base = cs.words_for(name, len(host_vals), fn)
+    except RuntimeError:  # (frozen: a range first asked after the captures)
+        return None
+    if [int(v) for v in host_vals] != cs.words[base : base + len(host_vals)]:
+        return None
+    return [indirect.Ind(base + i) for i in range(len(host_vals))]
+
+
 class ChunkScalars:
     """the device side of one mesh: ``table`` + named [1, 1] scalars (allocated at load, written by ``begin_chunk``)"""
 
@@ -291,7 +319,10 @@ class ChunkScalars:
         ctx = ctx_of(start, chunk, end, run_end, slot)
         words = words_of(ctx, extra, store_words)
         for name, (base, n, fn) in self._ext.items():
-            vals = [int(v) for v in fn(ctx)]
+            try:
+                vals = [int(v) for v in fn(ctx)]
+            except ValueError:  # (a context the function does not model: zeros; the call site compares, then goes direct)
+                vals = [0] * n
             if len(vals) != n:
                 raise ValueError(f"chunk words {name!r}: {len(vals)} values, {n} expected")
             words[base : base + n] = vals
