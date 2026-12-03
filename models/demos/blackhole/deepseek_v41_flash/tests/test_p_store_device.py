@@ -234,7 +234,18 @@ def _run(model, tokens, state, store=None, guard=None, replay=None, outs=None):
             h = h2
         if outs is not None:  # (the last layer's output, two chips' rows: run A vs run B, HISTORY_SRC=view)
             ht = getattr(h, "streams", h)  # (P's block boundary DevH: its mHC streams; else the tensor itself)
-            outs.append([ttnn.to_torch(ttnn.get_device_tensors(ht)[k]).float() for k in (0, R_ * C_ - 1)])
+            # (only rows of positions < hi: a partial last chunk's later rows are pad, their outputs undefined (they read view /
+            # key rows past n); a chip's rows: its mesh row's W = CHUNK / R_ positions from lo + q W, q = the chip's mesh row)
+            W = CHUNK // R_
+            keep = []
+            for k in (0, R_ * C_ - 1):
+                x = ttnn.to_torch(ttnn.get_device_tensors(ht)[k]).float()
+                q = k // C_
+                nv = max(0, min(W, hi - (lo + q * W)))
+                if int(x.shape[-2]) == W:
+                    x = x[..., :nv, :]
+                keep.append(x)
+            outs.append(keep)
         model.free(h)
         if settings.get("TRACE_SAFE") == "on":
             model.end_chunk(state)
@@ -348,6 +359,7 @@ def test_p_store(mesh_device, device_params, monkeypatch):
                 float(torch.corrcoef(torch.stack([x.reshape(-1), y.reshape(-1)]))[0, 1])
                 for a, bb in zip(outs_a0, outs_a)
                 for x, y in zip(a, bb)
+                if x.numel()
             ]
             res["run_a_after_warm_vs_before"] = dict(
                 bit_equal=all(torch.equal(x, y) for a, bb in zip(outs_a0, outs_a) for x, y in zip(a, bb)),
@@ -433,6 +445,8 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         pa = []
         for a, bb in zip(outs_a, outs_b):
             for x, y in zip(a, bb):
+                if x.numel() == 0:  # (a chip whose rows are all pad in a partial last chunk)
+                    continue
                 pa.append(float(torch.corrcoef(torch.stack([x.reshape(-1), y.reshape(-1)]))[0, 1]))
         res["p_out_b_vs_a"] = dict(
             pcc_min=round(min(pa), 6),
@@ -441,8 +455,8 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         res["p_out_pcc_per_chunk_chip"] = [
             round(x, 6) for x in pa
         ]  # (chunk-major: chunk0 chip0, chunk0 last chip, chunk1 ..)
-        res["p_out_a_absmax"] = [round(float(x.abs().max()), 4) for a in outs_a for x in a]
-        res["p_out_b_absmax"] = [round(float(y.abs().max()), 4) for bb in outs_b for y in bb]
+        res["p_out_a_absmax"] = [round(float(x.abs().max()), 4) for a in outs_a for x in a if x.numel()]
+        res["p_out_b_absmax"] = [round(float(y.abs().max()), 4) for bb in outs_b for y in bb if y.numel()]
     carries = {}
     cdiag = (
         []
