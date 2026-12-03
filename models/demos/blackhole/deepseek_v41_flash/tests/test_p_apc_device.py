@@ -172,7 +172,7 @@ def test_p_apc_ops(mesh_device):
             ttnn.execute_trace(md, tid, cq_id=0, blocking=True)
             nrep[0] += 1
         except RuntimeError as e:
-            errs.append(f"{what}: {str(e)[:1500]}")
+            errs.append(f"{what}: {str(e)[:8000]}")
 
     a_lane, b_lane = 1 % U, (U - 1)
     A, B = ROW * U + a_lane, ROW * U + b_lane
@@ -190,8 +190,20 @@ def test_p_apc_ops(mesh_device):
     ks.run("load", {B: (0, slots[:nb])})
     replay("key load")
     n_head_ent = {L: min(ix.n_head, nb * 512 // ix.ratio) for L, ix in owners.items()}
+    diag = os.environ.get("PAPC_DIAG", "0") == "1"
+
+    def live_ids():
+        try:
+            from ttnn._ttnn.operations.trace import get_all_unsafe_tracked_ids
+
+            return sorted(get_all_unsafe_tracked_ids())
+        except Exception as e:  # noqa: BLE001
+            return f"n/a ({e!r})"
+
     for L, ix in owners.items():
         PA.rebuild_head(ix, {b_lane: [ROW]}, n_head_ent[L], head_ids)
+        if diag:
+            logger.info(f"PAPC_DIAG after rebuild_head L{L} (ratio {ix.ratio}): unsafe tracked ids {live_ids()}")
     replay("head rebuild")
     hslot = rng.randrange(KH)
     hs.run("A", "save", 1, {ROW: hslot}, carries)
@@ -384,7 +396,7 @@ def test_p_apc_xrow_ops(mesh_device):
             ttnn.execute_trace(md, tid, cq_id=0, blocking=True)
             nrep[0] += 1
         except RuntimeError as e:
-            errs.append(f"{what}: {str(e)[:1500]}")
+            errs.append(f"{what}: {str(e)[:8000]}")
 
     pairs = list(zip(src_slots, dst_slots))
     xr.move_latents(XSRC, XDST, ps, pd)
