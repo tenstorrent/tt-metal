@@ -15,11 +15,15 @@ from loguru import logger
 
 try:
     from tt_llk_perf import metrics as _mc
+    from tt_llk_perf import riscv_metrics as _riscv_metrics
+    from tt_llk_perf import riscv_pmc as _riscv_pmc
     from tt_llk_perf.headers import counter_type_names, num_neos
 except ModuleNotFoundError:
     # A source tree puts the repo root and tools/ on PYTHONPATH; the package lives under tt-llk.
     sys.path.append(str(Path(__file__).resolve().parents[2] / "tt_metal" / "tt-llk" / "tools" / "python"))
     from tt_llk_perf import metrics as _mc
+    from tt_llk_perf import riscv_metrics as _riscv_metrics
+    from tt_llk_perf import riscv_pmc as _riscv_pmc
     from tt_llk_perf.headers import counter_type_names, num_neos
 
 OpDict = Dict[str, Any]
@@ -229,6 +233,135 @@ def extract_perf_counters(events: List[Any]) -> Optional[pd.DataFrame]:
     except (KeyError, TypeError, AttributeError) as e:
         logger.exception("Failed to extract perf counter events: %s", e)
     return None
+
+
+# The counters are 32-bit deltas; the wall clock ticks about once per core cycle, so a window this long has wrapped.
+RISCV_PMC_WRAP_TICKS = 1 << 32
+
+
+def decode_riscv_pmc_markers(rows: List[Dict[str, Any]], device_arch: str) -> Optional[pd.DataFrame]:
+    """One row per core launch from the RISC-V monitor markers of a device log; tt_llk_perf/riscv_pmc.py has the
+    marker layout.
+
+    Each row is a dict with device_id (the PCIe slot column), run_host_id, core_x, core_y, risc_type, marker_id,
+    record_time and data. A mesh op gives every chip one run_host_id, so launches are keyed by device too. The streams
+    of a core are paired in time order, so a stream cut short by a full profiler buffer yields fewer rows.
+
+    Rows that also carry zone_name and type (the zone columns of the device log) give each launch its enclosing zone:
+    the latest *-KERNEL (or *-FW) zone start of the same core before the markers. A launch whose zone is
+    RISCV_PMC_WRAP_TICKS or longer has wrapped its 32-bit deltas, so its counts and metrics read None and wrapped is
+    True; wrapped is None when no zone is available. The window column says what the deltas cover: kernel, or launch
+    on Quasar DM0, which runs no kernel.
+    """
+    all_ids = _riscv_pmc.MARKER_IDS + _riscv_pmc.UPPER_MARKER_IDS
+    streams: Dict[Tuple, Dict[int, List[Tuple[int, int]]]] = {}
+    zone_starts: Dict[Tuple, List[Tuple[int, bool]]] = {}
+    for row in rows:
+        key = (row["device_id"], row["run_host_id"], row["core_x"], row["core_y"], row["risc_type"])
+        zone = str(row.get("zone_name") or "")
+        if row.get("type") == "ZONE_START" and zone.endswith(("-KERNEL", "-FW")):
+            zone_starts.setdefault(key, []).append((int(row["record_time"]), zone.endswith("-KERNEL")))
+            continue
+        marker_id = row.get("marker_id")
+        if marker_id is None or int(marker_id) not in all_ids:
+            continue
+        marker_id = int(marker_id)
+        streams.setdefault(key, {i: [] for i in all_ids})[marker_id].append((int(row["record_time"]), int(row["data"])))
+    out = []
+    for (device_id, run_host_id, core_x, core_y, risc_type), by_id in streams.items():
+        starts = sorted(zone_starts.get((device_id, run_host_id, core_x, core_y, risc_type), []))
+        kind = _riscv_pmc.core_kind(device_arch, risc_type)
+        if kind is None:
+            continue
+        counts, cycles, events = (sorted(by_id[i]) for i in _riscv_pmc.MARKER_IDS)
+        counts_upper, events_upper = (sorted(by_id[i]) for i in _riscv_pmc.UPPER_MARKER_IDS)
+        for n, ((time, c), (_, y), (_, e)) in enumerate(zip(counts, cycles, events)):
+            cu = counts_upper[n][1] if n < len(counts_upper) else 0
+            eu = events_upper[n][1] if n < len(events_upper) else 0
+            launch = _riscv_pmc.unpack_launch(c, y, e, cu, eu)
+            decoded = _riscv_pmc.decode_launch(device_arch, kind, launch)
+            before = [s for s in starts if s[0] <= time]
+            # A kernel zone start is the tighter bound, so it wins over the firmware zone that encloses it.
+            zone_start = max((s for s in before if s[1]), default=None, key=lambda s: s[0]) or max(
+                before, default=None, key=lambda s: s[0]
+            )
+            wrapped = None if zone_start is None else time - zone_start[0] >= RISCV_PMC_WRAP_TICKS
+            metrics = {k: (None if wrapped else v) for k, v in decoded["metrics"].items()}
+            out.append(
+                {
+                    "device_id": device_id,
+                    "run_host_id": run_host_id,
+                    "core_x": core_x,
+                    "core_y": core_y,
+                    "risc_type": risc_type,
+                    "record time": time,
+                    "window": "launch" if risc_type == "QUASAR_DM0" else "kernel",
+                    "wrapped": wrapped,
+                    "event3": decoded["event3"],
+                    "event4": decoded["event4"],
+                    **{k: decoded[k] for k in ("event5", "event6") if k in decoded},
+                    **{
+                        f"count{i}": None if wrapped else getattr(launch, f"pmc{i}")
+                        for i in ((3, 4, 5, 6) if "event5" in decoded else (3, 4))
+                    },
+                    "mcycle": None if wrapped else decoded["mcycle"],
+                    "minstret": None if wrapped else decoded["minstret"],
+                    **metrics,
+                }
+            )
+    return pd.DataFrame(out) if out else None
+
+
+RISCV_PMC_REPORT_NAME = "riscv_pmc_report.csv"
+RISCV_PMC_REPORT_IDS = ("device_id", "run_host_id", "core_x", "core_y", "risc_type", "window", "wrapped")
+RISCV_PMC_REPORT_RAW = ("mcycle", "minstret", "event3", "event4", "event5", "event6")
+
+
+def write_riscv_pmc_report(device_log_path: Path, out_folder: Path) -> Optional[Path]:
+    """Write RISCV_PMC_REPORT_NAME next to the ops report: one row per launch and core, from the device log's RISC-V
+    monitor markers. Returns None and writes nothing when the log has none."""
+    device_log_path = Path(device_log_path)
+    if not device_log_path.is_file():
+        return None
+    with device_log_path.open() as f:
+        arch = f.readline().split(",")[0].replace("ARCH:", "").strip()
+    log = pd.read_csv(device_log_path, skiprows=1, skipinitialspace=True, na_filter=False)
+    is_marker = (log["type"] == "TS_DATA") & log["timer_id"].isin(_riscv_pmc.MARKER_IDS + _riscv_pmc.UPPER_MARKER_IDS)
+    if not is_marker.any():
+        return None
+    is_zone = (log["type"] == "ZONE_START") & log["zone name"].str.endswith(("-KERNEL", "-FW"))
+    rows = [
+        {
+            "device_id": r["PCIe slot"],
+            "run_host_id": r["run host ID"],
+            "core_x": r["core_x"],
+            "core_y": r["core_y"],
+            "risc_type": r["RISC processor type"],
+            "marker_id": r["timer_id"],
+            "record_time": r["time[cycles since reset]"],
+            "data": r["data"],
+            "zone_name": r["zone name"],
+            "type": r["type"],
+        }
+        for _, r in log[is_marker | is_zone].iterrows()
+    ]
+    df = decode_riscv_pmc_markers(rows, arch)
+    if df is None:
+        return None
+    # Ratio metrics get " (ratio)" and rates " (%)", like the Tensix counter columns of the ops report.
+    metrics = {
+        k: _riscv_metrics.riscv_metric_label(k) + (" (ratio)" if _riscv_metrics.riscv_is_ratio_key(k) else " (%)")
+        for k in df.columns
+        if k.startswith(_riscv_metrics.RISCV_PREFIX)
+    }
+    counts = [c for c in df.columns if c.startswith("count")]
+    columns = [c for c in RISCV_PMC_REPORT_IDS + RISCV_PMC_REPORT_RAW if c in df.columns] + counts + list(metrics)
+    names = {"device_id": "device", "run_host_id": "run host id", "core_x": "core x", "core_y": "core y"}
+    df = df[columns].rename(columns={**names, "risc_type": "RISC", **metrics})
+    out_path = Path(out_folder) / RISCV_PMC_REPORT_NAME
+    df.to_csv(out_path, index=False)
+    logger.info(f"RISC-V PMC report generated at: {out_path}")
+    return out_path
 
 
 def print_counter_statistics_summary(perf_counter_df: pd.DataFrame, device_id: int) -> None:
