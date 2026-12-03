@@ -18,8 +18,8 @@ $R/bin/fasth3-box-health blx04
 ttp occupancy blx04 --step test >/dev/null || { echo "blx04 held by a live stream"; exit 75; }
 ! [ -n "$(grep -lsa 'state/window[0-9]*/hold_windo[w]\.sh' /proc/[0-9]*/cmdline 2>/dev/null | head -1)" ] || { echo "blx04: a window of sulphur's is open (hold_window.sh runs): a queued job would be cancelled"; exit 75; }
 st=$(tt-device-mcp status 2>/dev/null) || { echo "no broker status"; exit 75; }
-q=$(printf '%s\n' "$st" | awk '/^QUEUED/ { q = 1; next } /^RECENT/ { q = 0 } q' | grep -cE 'tt-project/t(1249|1252|1253|1260)/' || true)
-[ "$q" = 0 ] || { echo "line rule: $q queued job(s) of tasks 1249, 1252, 1253 or 1260 go first"; exit 75; }
+q=$(printf '%s\n' "$st" | awk '/^(RUNNING|QUEUED)/ { q = 1; next } /^RECENT/ { q = 0 } q' | grep -cE 'tt-project/t(1249|1252|1253|1260)/' || true)
+[ "$q" = 0 ] || { echo "line rule: $q queued or running job(s) of tasks 1249, 1252, 1253 or 1260 go first"; exit 75; }
 LINT_CAP=$CAP $R/templates/device-lint.sh g15blx04 --workdir "$WD" --env "$ENV" --timeout "$TO" ${NEEDS:+--needs "$NEEDS"} "$TASK" $CMD
 out=$(cd "$WD" && ttp lock blx04-device -- $R/bin/fasth3-blx04-locked-run "$CMD" -w "$WD" -e "$ENV" -t "$TO" --preemptable 2>&1) && rc=0 || rc=$?
 echo "$out"; [ $rc = 0 ] || exit $rc
