@@ -70,6 +70,8 @@ RF = {"on": os.environ.get("MAGI2_RF", "0") == "1", "hpc": int(os.environ.get("M
 
 
 RF["addss"] = os.environ.get("MAGI2_RF_ADDSS", "0") == "1"
+# a45 "rows": the row-split layout (refiner_rows.py: rows over TP too, full weights, all-to-all around attention)
+RF["rows"] = os.environ.get("MAGI2_RF_ROWS", "0") == "1"
 # a45 "addss": id(h) -> (h, ss) of the residual add that made h (rf_kernels.add_sumsq), read by the next norm_bf16 of
 # h; at most one entry
 _SS: dict = {}
@@ -180,6 +182,23 @@ class RefinerAttention(Module):
         q_h, k_h, v_h = ttnn.experimental.nlp_create_qkv_heads(qkv, num_heads=self.hq, num_kv_heads=self.hkv,
                                                                transpose_k_heads=False)  # fmt: skip
         ttnn.deallocate(qkv)
+        att = self.attend_heads(q_h, k_h, v_h, rope, masks, routing, logical_n)
+        out = ttnn.experimental.nlp_concat_heads(att)
+        ttnn.deallocate(att)
+        gate = ttnn.matmul(g, self.gate_expand, dtype=ttnn.float32, compute_kernel_config=self.compute)
+        ttnn.deallocate(g)
+        gated = self.gate_out(out, gate)
+        ttnn.deallocate(out)
+        ttnn.deallocate(gate)
+        return to_bf16(self.layout.linear_all_reduce(self.linear_proj, gated, m))
+
+    def attend_heads(self, q_h, k_h, v_h, rope: PartialRope, masks, routing: dict, logical_n: int) -> ttnn.Tensor:
+        """q_h [1, hq, R, D], k_h / v_h [1, hkv, R, D] bf16 (raw projections, SP rows) -> attention [1, hq, R, D]
+        bf16: kv heads repeated to the q heads, q / k norm + RoPE (a36 qk_norm_rope where it applies), window SDPA."""
+        from . import a36_kernels as a36k
+
+        m = masks if self.num_modality > 1 else None
+        group = self.hq // self.hkv
         k_r = ttnn.repeat_interleave(k_h, group, dim=1) if group > 1 else k_h
         v = ttnn.repeat_interleave(v_h, group, dim=1) if group > 1 else v_h
         if group > 1:
@@ -217,20 +236,19 @@ class RefinerAttention(Module):
             ))  # fmt: skip
         for t in (q, k, v):
             ttnn.deallocate(t)
-        att = outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=1)
-        out = ttnn.experimental.nlp_concat_heads(att)
-        ttnn.deallocate(att)
-        gate = ttnn.matmul(g, self.gate_expand, dtype=ttnn.float32, compute_kernel_config=self.compute)
-        ttnn.deallocate(g)
+        return outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=1)
+
+    @staticmethod
+    def gate_out(out: ttnn.Tensor, gate: ttnn.Tensor) -> ttnn.Tensor:
+        """bf16(out * sigmoid(gate)) (out bf16, gate fp32), a36 gate_mul where it applies."""
+        from . import a36_kernels as a36k
+
         sigmoid = ttnn.UnaryWithParam(ttnn.UnaryOpType.SIGMOID)
         ref = lambda: ttnn.multiply(to_f32(out), gate, input_tensor_b_activations=[sigmoid], dtype=ttnn.bfloat16)  # noqa: E731
         got = None
         if a36k.A36.get("rf_gate", True) and a36k._ok(out, ttnn.bfloat16) and a36k._ok(gate, ttnn.float32):
             got = a36k.checked("rf_gate", tuple(out.padded_shape), lambda: a36k.gate_mul(out, gate), ref)
-        gated = got if got is not None else ref()
-        ttnn.deallocate(out)
-        ttnn.deallocate(gate)
-        return to_bf16(self.layout.linear_all_reduce(self.linear_proj, gated, m))
+        return got if got is not None else ref()
 
 
 class RefinerMLP(Module):
@@ -443,11 +461,19 @@ class Magi2RefinerTransformer(Module):
         x = torch.zeros(seq.n, self.pre_adapter.channels[2])
         x[seq.n_video :, : text_feat.shape[-1]] = text_feat.float()
         out = self.pre_adapter.text_embedder(seq.to_device(x), dtype=ttnn.float32)
-        return ttnn.multiply(out, seq.masks[2])
+        rows = ttnn.multiply(out, seq.masks[2])
+        if not hasattr(seq, "_text_feat"):
+            seq._text_feat = {}
+        seq._text_feat[id(rows)] = text_feat  # a45 row-split layout: its text rows are made from the features
+        return rows
 
     def forward(self, seq: RefinerSequence, text_rows: ttnn.Tensor, video_tokens: torch.Tensor) -> torch.Tensor:
         """video_tokens [T*H*W, 48] host fp32 in raster (t, h, w) order -> velocity [T*H*W, 48] fp32 on host."""
         self._set_k_chunk(seq.k_chunk)
+        if RF["rows"]:
+            from .refiner_rows import model_forward_rows
+
+            return model_forward_rows(self, seq, text_rows, video_tokens, RF)
         nv = seq.n_video
         x = torch.zeros(seq.n, self.pre_adapter.channels[0])
         x[:nv, : video_tokens.shape[-1]] = video_tokens.float()[seq.video_order]

@@ -1,0 +1,245 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""MAGI-2 refiner, row-split layout (stage 4, a45; `RF["rows"]`, MAGI2_RF_ROWS=1).
+
+The TP layout (transformer_magi2_refiner) keeps every sequence-parallel shard's 65,536 rows on all 4 tensor-parallel
+devices: the fp32 residual, the norms, residual adds and every elementwise op run 4x redundantly, and the two
+row-parallel linears per layer end in an all-reduce of [65,536, 4096] bf16 (1.6 GB of fabric traffic per layer and
+device).
+
+Here the shard's rows are split over the TP devices too (16,384 rows each, device t holding rows t * 16,384 ... of
+its shard): the norms, residual adds, swiglu and all linears run on a device's own rows with the full weights
+(replicated, rebuilt once from the TP shards), no all-reduce. Only attention needs heads over TP: q / k / v go
+row-split -> head-split by one all-to-all each over the TP axis (rows concatenated in device order: the shard's row
+order), the attention output back by one all-to-all. FLOPs per device are the same; elementwise bytes / 4; fabric
+traffic ~0.35 GB per layer and device instead of 1.6 GB. The math is the TP layout's minus its TP partial sums (the
+linears' K sums are no longer split over devices and rounded to bf16 per part before the all-reduce: closer to the
+reference).
+"""
+
+from __future__ import annotations
+
+import torch
+
+import ttnn
+
+from ....utils import tensor
+from .layers_magi2 import matmul, select_rows, swiglu7_halves, to_bf16, to_f32
+
+HEAD_DIM = 128
+
+
+# ---------------------------------------------------------------- row-split tensors
+
+
+def rs_axes(layout) -> list:
+    axes = [None, None, None, None]
+    axes[0], axes[2] = layout.tp_axis, layout.sp_axis
+    return axes
+
+
+def rs_upload(layout, host: torch.Tensor, dtype=ttnn.float32) -> ttnn.Tensor:
+    """host [P, C] in device row order (P = sp * rows per shard) -> device [1, 1, P / (sp * tp), C]: device (t, s)
+    holds rows s * P / sp + t * P / (sp * tp) ..."""
+    sp, tp = layout.sp, layout.tp
+    p, c = host.shape
+    rq = p // (sp * tp)
+    x = host.reshape(sp, tp, rq, c).permute(1, 0, 2, 3).reshape(tp, 1, sp * rq, c).contiguous()
+    return tensor.from_torch(x, device=layout.mesh_device, dtype=dtype, mesh_axes=rs_axes(layout))
+
+
+def rs_download(layout, t: ttnn.Tensor) -> torch.Tensor:
+    sp, tp = layout.sp, layout.tp
+    y = tensor.to_torch(t, mesh_axes=rs_axes(layout))  # [tp, 1, sp * rq, C]
+    rq, c = y.shape[2] // sp, y.shape[-1]
+    return y.reshape(tp, sp, rq, c).permute(1, 0, 2, 3).reshape(sp * tp * rq, c)
+
+
+class RowSeq:
+    """Row-split companions of a RefinerSequence (modality masks; text rows per prompt), built on first use."""
+
+    def __init__(self, seq):
+        self.seq = seq
+        lay = seq.layout
+        modality = torch.tensor([0] * seq.n_video + [2] * seq.n_text)
+        row_mod = torch.full((seq.rows.padded_len,), -1)
+        row_mod[seq.real] = modality[seq.row_token]
+        host = [(row_mod == m).float().view(-1, 1) for m in range(3)]
+        self.masks = [rs_upload(lay, h, ttnn.float32) for h in host]
+        self.text: dict = {}
+
+    def upload(self, x_tokens: torch.Tensor, dtype=ttnn.float32) -> ttnn.Tensor:
+        """[n, C] in refiner token order -> row-split device rows."""
+        return rs_upload(self.seq.layout, self.seq.to_rows(x_tokens), dtype)
+
+    def download(self, t: ttnn.Tensor) -> torch.Tensor:
+        """row-split device rows -> [n, C] in refiner token order."""
+        seq = self.seq
+        flat = rs_download(seq.layout, t).float()
+        out = torch.zeros(seq.n, flat.shape[-1])
+        out[seq.row_token] = flat[seq.real_rows]
+        return out
+
+
+def all_to_all(layout, x: ttnn.Tensor, *, in_dim: int, out_dim: int) -> ttnn.Tensor:
+    """Over the TP axis: x split in tp chunks along `out_dim`, chunk u to device u, the received chunks concatenated
+    along `in_dim` in device order."""
+    ccl = layout.ccl_manager
+    return ttnn.experimental.all_to_all_async_generic(
+        x, in_dim=in_dim, out_dim=out_dim, num_links=ccl.num_links, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        topology=ccl.topology, cluster_axis=layout.tp_axis,
+    )  # fmt: skip
+
+
+# ---------------------------------------------------------------- full weights from the TP shards
+
+
+def _gather(layout, w: ttnn.Tensor, dim: int) -> ttnn.Tensor:
+    """A TP-sharded 2D weight [K, N] -> its TP ranks' copies concatenated along `dim` (2 or 3 of [1, 1, K, N]), on
+    every device (an all-gather over the TP axis: data movement)."""
+    w4 = ttnn.reshape(w, [1, 1, w.shape[-2], w.shape[-1]])
+    return layout.ccl_manager.all_gather(w4, dim=dim, mesh_axis=layout.tp_axis, use_hyperparams=False)
+
+
+def _col_full(layout, w: ttnn.Tensor, m: int, seg_local: list[int], seg_keep: list[int]) -> ttnn.Tensor:
+    """Col-parallel shards [in, M * local_out] (local_out = segments side by side, each zero-padded) -> [1, 1, in,
+    M * out] with each segment's TP parts concatenated in rank order (keeping seg_keep columns of each local
+    segment), on device (all-gather, slices, concat: exact copies)."""
+    g = _gather(layout, w, 3)  # [1, 1, in, tp * M * local_out]
+    k, local = g.shape[2], sum(seg_local)
+    pieces = []
+    for mi in range(m):
+        off = 0
+        for width, keep in zip(seg_local, seg_keep):
+            for t in range(layout.tp):
+                c0 = (t * m + mi) * local + off
+                pieces.append(ttnn.slice(g, [0, 0, 0, c0], [1, 1, k, c0 + keep]))
+            off += width
+    out = ttnn.concat(pieces, dim=3)
+    for p in pieces:
+        ttnn.deallocate(p)
+    ttnn.deallocate(g)
+    return out
+
+
+class RowWeights:
+    """One RefinerLayer's weights for the row-split layout: replicated bf16 [1, 1, K, N] made on device from the TP
+    shards (fp32 norms reused as they are)."""
+
+    def __init__(self, layer):
+        att, mlp = layer.attention, layer.mlp
+        lay = att.layout
+        self.m = att.num_modality
+        hq, hkv = att.hq, att.hkv
+        q_l, kv_l = hq * HEAD_DIM, hkv * HEAD_DIM
+        self.qkv = _col_full(lay, att.linear_qkv.weight.data, self.m, [q_l, kv_l, kv_l], [q_l, kv_l, kv_l])
+        gl = att.linear_g.local_out  # 32: hq real gate columns per rank, zero padding after (kept: tile-aligned)
+        self.g = _col_full(lay, att.linear_g.weight.data, self.m, [gl], [gl])
+        self.proj = _gather(lay, att.linear_proj.weight.data, 2)
+        half = mlp.up_gate_proj.local_out // 2
+        self.up_gate = _col_full(lay, mlp.up_gate_proj.weight.data, self.m, [half, half], [half, half])
+        self.down = _gather(lay, mlp.down_proj.weight.data, 2)
+        self.heads = hq * lay.tp
+        self.kv_heads = hkv * lay.tp
+        # gate columns t * gl + j (j < hq) -> head t * hq + j's 128 columns; zero rows for the padding columns
+        e = torch.zeros(lay.tp * gl, self.heads * HEAD_DIM)
+        for t in range(lay.tp):
+            for j in range(hq):
+                h = t * hq + j
+                e[t * gl + j, h * HEAD_DIM : (h + 1) * HEAD_DIM] = 1.0
+        self.expand = lay.replicated(e.view(1, 1, lay.tp * gl, self.heads * HEAD_DIM), dtype=ttnn.bfloat16)
+        self.compute = att.compute
+
+
+def _linear(rw: RowWeights, x: ttnn.Tensor, w: ttnn.Tensor, masks, *, minimal: bool) -> ttnn.Tensor:
+    """x @ w, bf16 out; several modalities: each row its own modality's columns (fp32 select, then bf16)."""
+    if rw.m == 1:
+        return matmul(x, w, compute=rw.compute, dtype=ttnn.bfloat16, minimal=minimal)
+    y = matmul(x, w, compute=rw.compute, dtype=ttnn.float32, minimal=minimal)
+    n = w.shape[-1] // rw.m
+    r = y.shape[2]
+    parts = [ttnn.slice(y, [0, 0, 0, i * n], [1, 1, r, (i + 1) * n]) for i in range(rw.m)]
+    out = ttnn.typecast(select_rows(parts, masks), ttnn.bfloat16)
+    ttnn.deallocate(y)
+    return out
+
+
+def layer_forward_rows(layer, x: ttnn.Tensor, seq, rseq: RowSeq, rf: dict) -> ttnn.Tensor:
+    """RefinerLayer.forward in the row-split layout: x [1, 1, R / tp, 4096] (bf16 for layer 0, else fp32) -> fp32."""
+    from . import transformer_magi2_refiner as rm
+
+    att, mlp = layer.attention, layer.mlp
+    lay = att.layout
+    rw = getattr(layer, "_rows_w", None)
+    if rw is None:
+        rw = layer._rows_w = RowWeights(layer)
+    mm = bool(rf.get("mm"))
+    masks = rseq.masks
+    # attention
+    xn = rm.norm_bf16(att.pre_norm, x, masks)
+    g = _linear(rw, xn, rw.g, masks, minimal=False)
+    qkv = _linear(rw, xn, rw.qkv, masks, minimal=mm)
+    ttnn.deallocate(xn)
+    q_r, k_r, v_r = ttnn.experimental.nlp_create_qkv_heads(qkv, num_heads=rw.heads, num_kv_heads=rw.kv_heads,
+                                                           transpose_k_heads=False)  # fmt: skip
+    ttnn.deallocate(qkv)
+    q_h, k_h, v_h = (all_to_all(lay, t, in_dim=2, out_dim=1) for t in (q_r, k_r, v_r))
+    for t in (q_r, k_r, v_r):
+        ttnn.deallocate(t)
+    att_out = att.attend_heads(q_h, k_h, v_h, seq.rope, seq.masks, seq.routing, seq.rows.padded_len)
+    o_r = all_to_all(lay, att_out, in_dim=1, out_dim=2)
+    ttnn.deallocate(att_out)
+    out = ttnn.experimental.nlp_concat_heads(o_r)
+    ttnn.deallocate(o_r)
+    gate = ttnn.matmul(g, rw.expand, dtype=ttnn.float32, compute_kernel_config=rw.compute)
+    ttnn.deallocate(g)
+    gated = att.gate_out(out, gate)
+    ttnn.deallocate(out)
+    ttnn.deallocate(gate)
+    a = _linear(rw, gated, rw.proj, masks, minimal=mm)
+    ttnn.deallocate(gated)
+    if x.dtype == ttnn.bfloat16:  # layer 0: bf16 + bf16 stays bf16 in torch
+        h = to_f32(to_bf16(ttnn.add(to_f32(x), to_f32(a))))
+    else:
+        h = rm.residual_add(x, a)
+    ttnn.deallocate(a)
+    # MLP
+    xn = rm.norm_bf16(mlp.pre_norm, h, masks)
+    u = _linear(rw, xn, rw.up_gate, masks, minimal=mm)
+    ttnn.deallocate(xn)
+    s = swiglu7_halves(u)
+    ttnn.deallocate(u)
+    d = _linear(rw, s, rw.down, masks, minimal=mm)
+    ttnn.deallocate(s)
+    out = rm.residual_add(h, d)
+    ttnn.deallocate(d)
+    ttnn.deallocate(h)
+    return out
+
+
+def model_forward_rows(model, seq, text_rows: ttnn.Tensor, video_tokens: torch.Tensor, rf: dict) -> torch.Tensor:
+    """Magi2RefinerTransformer.forward in the row-split layout (the text rows rebuilt row-split from the prompt
+    features prepare_text kept on `seq`)."""
+    rseq = getattr(seq, "_rows", None)
+    if rseq is None:
+        rseq = seq._rows = RowSeq(seq)
+    key = id(text_rows)
+    if key not in rseq.text:
+        feat = seq._text_feat[key]
+        xt = torch.zeros(seq.n, model.pre_adapter.channels[2])
+        xt[seq.n_video :, : feat.shape[-1]] = feat.float()
+        out = model.pre_adapter.text_embedder(rseq.upload(xt), dtype=ttnn.float32)
+        rseq.text[key] = ttnn.multiply(out, rseq.masks[2])
+    nv = seq.n_video
+    x = torch.zeros(seq.n, model.pre_adapter.channels[0])
+    x[:nv, : video_tokens.shape[-1]] = video_tokens.float()[seq.video_order]
+    v = model.pre_adapter.video_embedder(rseq.upload(x), dtype=ttnn.float32)
+    h = to_bf16(ttnn.add(ttnn.multiply(v, rseq.masks[0]), rseq.text[key]))
+    for layer in model.layers:
+        h = layer_forward_rows(layer, h, seq, rseq, rf)
+    out = rseq.download(model.post_adapter(h, rseq.masks))
+    video = torch.empty(nv, 48)
+    video[seq.video_order] = out[:nv, :48]
+    return video

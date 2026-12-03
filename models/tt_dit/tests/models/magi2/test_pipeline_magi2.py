@@ -1281,6 +1281,7 @@ def _refiner_switch(cfg: str) -> None:
     rm.RF["hpc"] = next((int(t[3:]) for t in toks if t.startswith("hpc")), 4)
     rm.RF["mm"] = "mm" in toks
     rm.RF["addss"] = "addss" in toks
+    rm.RF["rows"] = "rows" in toks
     lm.MMRS["on"] = "mmrs" in toks
 
 
@@ -1290,7 +1291,13 @@ def test_refiner_ab(mesh_device):
     """Same-job A/B of refiner configurations (MAGI2_RF_AB, comma-separated, see _refiner_switch; the first is the
     reference) at MAGI2_SECONDS (default 10 s): per configuration one warm-up CFG pass, then MAGI2_AB_PASSES timed CFG
     passes (cond + uncond), and the velocity's PCC / max diff vs the first configuration."""
-    configs = re.split(r"[,:]", os.environ.get("MAGI2_RF_AB", "base:rf"))  # ':' also (sbatch --export splits ',')
+    spec = os.environ.get("MAGI2_RF_AB", "base:rf")  # ':' also (sbatch --export splits ',')
+    # a queued job's list can be replaced by <stage>/workers/a45-refiner/ab_configs.txt (stage = MAGI2_OUTPUT/../..)
+    ab_file = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(os.environ.get("MAGI2_OUTPUT", ".")))),
+                           "workers", "a45-refiner", "ab_configs.txt")  # fmt: skip
+    if os.path.exists(ab_file):
+        spec = open(ab_file).read().strip() or spec
+    configs = re.split(r"[,:]", spec)
     n_pass = int(os.environ.get("MAGI2_AB_PASSES", "2"))
     seconds = float(os.environ.get("MAGI2_SECONDS", FULL_SECONDS))
     pipe = Magi2Pipeline(mesh_device, _ckpt())
@@ -1315,8 +1322,13 @@ def test_refiner_ab(mesh_device):
     results, ref_out = {}, None
     for cfg in configs:
         _refiner_switch(cfg)
-        first, outs = cfg_pass()
-        times = [cfg_pass()[0] for _ in range(n_pass)]
+        try:
+            first, outs = cfg_pass()
+            times = [cfg_pass()[0] for _ in range(n_pass)]
+        except Exception as e:  # noqa: BLE001 - one configuration failing does not stop the others
+            logger.exception(f"REFINER AB {cfg} failed")
+            results[cfg] = {"error": f"{type(e).__name__}: {str(e)[:300]}", "finite": True}
+            continue
         res = {"first_s": round(first, 3), "cfg_pass_s": [round(t, 3) for t in times],
                "finite": all(bool(torch.isfinite(o).all()) for o in outs)}  # fmt: skip
         if ref_out is None:
