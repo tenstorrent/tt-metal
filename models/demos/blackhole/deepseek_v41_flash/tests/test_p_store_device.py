@@ -271,6 +271,8 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     if TRACE:  # ---- pone D7 gate: a stand-in for rel7's traces, captured after everything persistent exists
         from models.demos.blackhole.deepseek_v41_flash.tt.p_store import TraceGuard
         x_in = ttnn.from_torch(torch.ones(1, 1, 32, 32), device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+        y_w = ttnn.multiply(ttnn.add(x_in, x_in), 0.5)  # (warm the stand-in's programs: no program build inside a capture)
+        ttnn.deallocate(y_w)
         model.sync()
         tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
         y_tr = ttnn.multiply(ttnn.add(x_in, x_in), 0.5)
