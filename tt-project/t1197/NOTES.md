@@ -50,7 +50,7 @@ Done:
   - `chain1197lx` (pid 3730453): `env TASKNO=1197 OBS="o408 o423" CLIPNOTIFY=0 bash t1123/chain1123s.sh v1nm025lx
     v1nm025lx.d alley-10-f4-d-s6,ex4s-10-f4-d-s44 - 3` (3 = one retry after a preempt; the row has used 1 job). Its
     submit of `v1nm025lx.2` is refused while job 357 waits ("at most one of its jobs waits at a time") and is retried
-    every 300 s, up to 40 times: it goes in once 357 runs.
+    every 60 s, up to 1000 times (chain1123s.sh line 19): it goes in once 357 runs.
   - `look1197lx` (pid 3756346): `lookfollow1123.sh <runs/4389/chain1197lx.rc> v1nm025lx` (the look when the row ends 0).
   - Still alive from run 4380: `seq1197` (pgid 1905444; it drives row v1nm025hf, job 357) and `look1197` (pgid
     1935862; it makes the look when row v1nm025hf ends 0; that look shows both arms if lx's clips are there).
