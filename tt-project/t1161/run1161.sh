@@ -23,10 +23,10 @@ LEAF=transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16_97b77
 source /home/smarton/fasth3/tt-metal/python_env/bin/activate || die "no python_env"
 unset CI SLURM_JOB_ID LTX_TRACED
 for v in $(env | grep -oE '^(H3_|MINIMAX_H3_|TT_DIT_|LTX_EXPORT_)[A-Za-z0-9_]*'); do unset "$v"; done
-NEED="$D/drive_t1161.py $S/c4-prompt.txt $S/ref-r3/text-state.pt $S/ref-r3/noise-video.pt $S/ref-r3/noise-audio.pt $ADAPTER
+NEED="$D/drive_t1161.py $S/c4-prompt.txt $S/ex4-prompt.txt $S/ex4-first-448x256.png $S/ref-ex4-lx/noise-video.pt $S/ref-r3/text-state.pt $S/ref-r3/noise-video.pt $S/ref-r3/noise-audio.pt $ADAPTER
   $M/transformer/diffusion_pytorch_model.safetensors.index.json $M/text_encoder $M/vae $M/audio_vae $M/tokenizer"
 mkdir -p $R/tmp || die "cannot write under $R"
-B=$P/worktrees/t889; BUILD=$(cat $P/t889/COMMIT.build 2>/dev/null); W=$S/tree-${SHA:0:12}; E=$S/dit_cache/minimax-h3
+B=$P/worktrees/t889; BUILD=$(cat $P/t889/COMMIT.build 2>/dev/null); W=$R/tree-${SHA:0:12}; [ -d $W ] || W=$S/tree-${SHA:0:12}; E=$S/dit_cache/minimax-h3
 [ "$(cat $W/COMMIT 2>/dev/null)" = "$SHA" ] || die "no tree of $SHA at $W"
 [ -n "$BUILD" ] || die "no build commit of worktrees/t889"
 git -C $B diff --quiet "$SHA" -- ttnn tt_metal || die "the build worktree's ttnn or tt_metal differs from $SHA"

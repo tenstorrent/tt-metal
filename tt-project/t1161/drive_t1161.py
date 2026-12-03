@@ -31,6 +31,7 @@ import pytest
 from loguru import logger
 
 import torch
+from PIL import Image
 
 import ttnn
 from models.tt_dit.models.transformers.minimax_h3.transformer_block_minimax_h3 import MiniMaxH3TransformerBlock
@@ -51,6 +52,7 @@ VIDEO_SHIFT, AUDIO_SHIFT, FORWARDS = 6.0, 3.0, 4
 WIDTH, HEIGHT, FRAMES = 448, 256, 124
 D = Path("/home/smarton/fasth3/data/t1124")
 REF = D / "ref-r3"
+REFS = {"c4": REF, "ex4": D / "ref-ex4-lx"}
 TIMES = ROOT / "times.json"
 KEEP = ("packed sequence", "adaLN tables", "attention: ", "ignored", "low-res", "lowres", "LoFi", "fidelity", "turbo adapter",
         "step cache", "skipped", "canvas", "Sol", "presentation tokens", "prompt encode")
@@ -60,9 +62,11 @@ STAGES = (0, 1, 12, 24, 36, 48, 49)  # the blocks whose norm1 output, rows after
 
 
 def clip_of(token):
-    m = re.fullmatch(r"c4-s42-(own|auth|blk)", token)
-    assert m and LABEL == "lx.d", f"plan token {token!r} under {LABEL}"
-    return {"name": f"{LABEL}-{token}", "token": token, "arm": m.group(1), "seed": 42, "prompt": (D / "c4-prompt.txt").read_text().strip()}
+    m = re.fullmatch(r"(c4-s42|ex4-s44)-(own|auth|blk|fix)", token)  # fix: own encode on a tree with the host time embedding
+    assert m and LABEL == "lx.d" and (m.group(1) == "c4-s42" or m.group(2) not in FED), f"plan token {token!r} under {LABEL}"
+    case, seed = m.group(1).split("-s")
+    return {"name": f"{LABEL}-{token}", "token": token, "arm": m.group(2), "seed": int(seed), "case": case, "ref": REFS[case],
+            "prompt": (D / f"{case}-prompt.txt").read_text().strip(), "image": D / "ex4-first-448x256.png" if case == "ex4" else None}
 
 
 def plan():
@@ -211,15 +215,23 @@ def _sha(x):
     return hashlib.sha256(x.float().contiguous().numpy().tobytes()).hexdigest()[:16]
 
 
-def _same_noise(out, patch_size):
+def _same_noise(out, patch_size, ref):
     """The request's start noise is the reference's saved one: checked, and replaced when it differs."""
     cond, video, audio = out
-    rv = pm.patchify_video_latents(torch.load(REF / "noise-video.pt", weights_only=True).float(), patch_size)
-    ra = torch.load(REF / "noise-audio.pt", weights_only=True).float()
-    assert rv.shape == video.shape and ra.shape == audio.shape, f"noise layouts {list(rv.shape)} {list(video.shape)} {list(ra.shape)} {list(audio.shape)}"
+    rv = pm.patchify_video_latents(torch.load(ref / "noise-video.pt", weights_only=True).float(), patch_size)
+    ra = torch.load(ref / "noise-audio.pt", weights_only=True).float()
+    if rv.shape != video.shape or ra.shape != audio.shape:
+        return out, {"reference": ref.name, "result": f"layouts differ {list(rv.shape)} {list(video.shape)} {list(ra.shape)} {list(audio.shape)}"}
+    assert True, f"noise layouts {list(rv.shape)} {list(video.shape)} {list(ra.shape)} {list(audio.shape)}"
     equal = torch.equal(rv, video.float()) and torch.equal(ra, audio.float())
-    note = {"reference": REF.name, "video": _sha(video), "audio": _sha(audio), "ref_video": _sha(rv), "ref_audio": _sha(ra),
+    note = {"reference": ref.name, "video": _sha(video), "audio": _sha(audio), "ref_video": _sha(rv), "ref_audio": _sha(ra),
             "result": "equal" if equal else "replaced by the reference's"}
+    if (ref / "noise-condition.pt").exists():  # the start frame's noise, as task 1124's driver feeds it
+        rc = pm.patchify_video_latents(torch.load(ref / "noise-condition.pt", weights_only=True).float(), patch_size)
+        fits = isinstance(cond, torch.Tensor) and rc.numel() == cond.numel()
+        note["condition"] = "no layout match" if not fits else "equal" if torch.equal(rc.reshape(cond.shape), cond.float()) else "replaced"
+        if note["condition"] == "replaced":
+            cond = rc.reshape(cond.shape).to(cond.dtype)
     return (cond, rv.to(video.dtype), ra.to(audio.dtype)), note
 
 
@@ -243,7 +255,8 @@ def _render(pipeline, c, req):
 
     sink = logger.add(lambda m: lines.append(m.record["message"][:300]) if any(k in m.record["message"] for k in KEEP) else None, level="INFO")
     try:
-        out = pipeline(c["prompt"], seed=c["seed"], on_event=on_event, num_frames=FRAMES, height=HEIGHT, width=WIDTH, num_inference_steps=FORWARDS + 1)
+        image = {"image": Image.open(c["image"]).convert("RGB")} if c["image"] else {}
+        out = pipeline(c["prompt"], seed=c["seed"], on_event=on_event, num_frames=FRAMES, height=HEIGHT, width=WIDTH, num_inference_steps=FORWARDS + 1, **image)
         video = out.video
         video = video.result() if hasattr(video, "result") else video
         frames = np.ascontiguousarray(video)
@@ -252,7 +265,7 @@ def _render(pipeline, c, req):
     end = time.perf_counter()
     noise = req.get("noise", {})
     rec = {
-        "name": name, "token": c["token"], "arm": c["arm"], "case": "c4", "kind": "text", "seed": c["seed"], "forwards": len(steps),
+        "name": name, "token": c["token"], "arm": c["arm"], "case": c["case"], "kind": "start frame" if c["image"] else "text", "seed": c["seed"], "forwards": len(steps),
         "video_shift": VIDEO_SHIFT, "audio_shift": AUDIO_SHIFT, "size": f"{WIDTH}x{HEIGHT}", "frames": FRAMES,
         "prompt_sha256": hashlib.sha256(c["prompt"].encode()).hexdigest()[:12], "prompt_chars": len(c["prompt"]), "adapter": LORA,
         "noise": noise, "noise_draws": req.get("draws", 0), "video_sigmas": req.get("video_sigmas"), "audio_sigmas": req.get("audio_sigmas"),
@@ -263,7 +276,7 @@ def _render(pipeline, c, req):
         "pipeline": type(pipeline).__name__, "switches": _switches(), "lines": lines[:60],
         "warnings": [w for w in (None if len(steps) == FORWARDS else f"{len(steps)} forwards",
                                  None if noise.get("result") in ("equal", "replaced by the reference's") else f"noise: {noise.get('result')}",
-                                 None if c["arm"] == "own" or (req.get("prompt") or {}).get("fed") else "the authors' embeddings were not fed",
+                                 None if c["arm"] not in FED or (req.get("prompt") or {}).get("fed") else "the authors' embeddings were not fed",
                                  None if c["arm"] != "blk" or (req.get("blk") or {}).get("kept") == BLOCKS + 3 + 3 * len(STAGES)
                                  else f"block dumps kept: {(req.get('blk') or {}).get('kept')}") if w],
         "sampling_rate": int(out.sampling_rate), "fps": float(out.fps), "raw": {"shape": list(frames.shape), "dtype": str(frames.dtype)},
@@ -279,6 +292,19 @@ def _render(pipeline, c, req):
     os.replace(tmp, ROOT / f"{name}.json")  # the record marks the clip as kept
     logger.info(f"T1161 clip {name}: {rec['render_s']} s, {len(steps)} forwards, noise {noise.get('result')}, prompt {rec['prompt_encode']}, warnings {rec['warnings'] or 'none'}, errors {rec['errors'] or 'none'}")
     return end - t
+
+
+def _embedder_dump(pipeline):
+    """The device's own time embedder at the text clip's first timestep (0.0), op by op: what the host's replaces."""
+    try:
+        tr = pipeline._transformer
+        proj = tr.time_proj(ttnn.from_torch(torch.zeros(1, 1, 1, 1), device=pipeline.mesh_device, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT))
+        hidden = tr.time_embedder.linear_1(proj)
+        act = ttnn.silu(hidden)
+        torch.save({"proj": _host_tensor(proj), "linear_1": _host_tensor(hidden), "silu": _host_tensor(act),
+                    "linear_2": _host_tensor(tr.time_embedder.linear_2(act))}, ROOT / f"{LABEL}-embedder-t0.pt")
+    except Exception as e:  # noqa: BLE001
+        (ROOT / f"{LABEL}-embedder-t0.err").write_text(f"{type(e).__name__}: {e}\n")
 
 
 def _run(mesh_device):
@@ -302,7 +328,7 @@ def _run(mesh_device):
         req["draws"] = req.get("draws", 0) + 1
         if req["draws"] > 1 or "clip" not in req:  # only the request's first draw is the start noise
             return out
-        out, req["noise"] = _same_noise(out, kw["patch_size"])
+        out, req["noise"] = _same_noise(out, kw["patch_size"], req["clip"]["ref"])
         return out
 
     def build(num_inference_steps):
@@ -370,6 +396,8 @@ def _run(mesh_device):
             clip_s = _render(pipeline, c, req)
             rendered += 1
             TIMES.write_text(json.dumps(_times() | {"clip_s" if rendered > 1 else "first_clip_s": round(clip_s, 1)}) + "\n")
+        if any(c["arm"] == "fix" for c in todo):
+            _embedder_dump(pipeline)
     finally:
         pm.draw_request_latents = draw0
         MiniMaxH3Transformer3DModel.prepare_static_sources = static0

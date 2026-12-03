@@ -9,7 +9,7 @@
 set -eo pipefail
 D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t1161; P=/home/smarton/fasth3/tt-metal/tt-project
 N=${1:?name}; LABEL=${2:?label}; PLAN=${3:?plan}; MAXJOBS=${4:-3}; CAP=3
-SHA=$(cat /home/smarton/fasth3/data/t1124/tree-3159993419c8/COMMIT); RUN=run1161.sh; TREE="ltx-rt"; MEM=60
+SHA=${T1161_SHA:-$(cat /home/smarton/fasth3/data/t1124/tree-3159993419c8/COMMIT)}; RUN=run1161.sh; TREE="ltx-rt"; MEM=60
 export FH_URGENT_TASK=t1161
 source $P/harness/templates/chain/chainlib.sh
 M=$D/$N.done; rm -f "$M"
