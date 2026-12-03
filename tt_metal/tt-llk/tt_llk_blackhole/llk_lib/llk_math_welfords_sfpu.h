@@ -74,9 +74,7 @@ inline void _llk_math_welfords_sfpu_reinit_(const std::uint32_t num_faces, const
     eltwise_unary_configure_addrmod<DataCopyType::A2D>(dst_format);
     eltwise_unary_configure_mop<DataCopyType::A2D, is_fp32_dest_acc_en>(
         p_mova2d::MOV_8_ROWS, 16, ckernel::tensor_shape_from_num_faces(ckernel::MAX_FACE_R_DIM, num_faces), dst_format);
-    // The word holds both SrcA and SrcB disables.
-    hal::cfg::write<hal::cfg::Access::TensixCfgUnit>(
-        hal::cfg::set<hal::cfg::ClrDvalid::SrcA_Disable, hal::cfg::Sec::S0, 0>(), hal::cfg::set<hal::cfg::ClrDvalid::SrcB_Disable, hal::cfg::Sec::S0, 0>());
+    hal_lib::enable_src_dvalid_clear();
     hal_lib::reset_counters_abd_f();
 }
 

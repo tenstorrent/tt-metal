@@ -298,8 +298,9 @@ inline void transpose_dest_configure_addrmod()
 /**
  * @brief Build the transpose MOP, recording the per-face MOVD2B/TRNSPSRCB/MOVB2D-MOVB2A sequence into the replay buffer.
  *
- * The 32-bit path records a 16-instruction replay buffer and drives it with a ckernel_template; the non-32-bit path
- * records a 15-instruction replay buffer and assembles a ckernel_unpack_template that runs the seven per-face steps.
+ * The 32-bit path records a 16-instruction replay buffer and drives it with a Template 1 MOP (mop::loop); the
+ * non-32-bit path records a 15-instruction replay buffer and runs the seven per-face steps with a Template 0 MOP
+ * (mop::foreach_mask_bit).
  *
  * @tparam transpose_of_faces: Also transpose the arrangement of faces, not just elements within a face.
  * @tparam is_32bit: True for 32-bit datums (records the format-switching transpose sequence).
@@ -422,8 +423,8 @@ inline void transpose_dest_configure_mop()
             hal::fpu::MatrixUnit.operation().transfer<hal_lib::transpose_dest::transposed_rows_12_15_to_dest<hal::AddressModifier::AddrMod3>>(); // dst += 32
         constexpr std::uint32_t EFGHIJKLMNO = replay::get_operation<replay::BufferRange {20, 11}>();
 
-        // The following MOP config simply runs the above 7 instructions in order (when executed with zmask 0b10):
-        // ckernel_unpack_template(true, true, EFGHIJKLM, EFGHI, ABCDEFG, P, /* skip A */ Q, /* B */ IJKL, /* skip B */ EFGHIJKLMNO)
+        // The following MOP config simply runs the above 7 instructions in order (when executed with zmask 0b10).
+        // Template 0 slots: A0..A3 = EFGHIJKLM, EFGHI, ABCDEFG, P; B = IJKL; skip A = Q; skip B = EFGHIJKLMNO.
         mop::program(mop::foreach_mask_bit(mop::if_clear(EFGHIJKLM, EFGHI, ABCDEFG, P, IJKL), mop::otherwise(Q, EFGHIJKLMNO)));
     }
 }
@@ -442,9 +443,7 @@ inline void _llk_math_transpose_dest_init_()
     transpose_dest_configure_mop<transpose_of_faces, is_32bit>();
 
     namespace cfg = hal::cfg;
-    // Both fields of the word
-    cfg::write<cfg::Access::TensixCfgUnit>(
-        cfg::set<cfg::ClrDvalid::SrcA_Disable, cfg::Sec::S0, 0>(), cfg::set<cfg::ClrDvalid::SrcB_Disable, cfg::Sec::S0, 0>());
+    hal_lib::enable_src_dvalid_clear();
 }
 
 /**
