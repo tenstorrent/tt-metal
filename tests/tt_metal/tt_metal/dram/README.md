@@ -2241,13 +2241,13 @@ Covers row 41, `MimirPrefetcher.PrefetchOnePagePerSessionLocal0To1`, which faile
 
 The test fails when the sender kernel on CCE 0 loses one 32-bit store into its own stage slot. The sender copies each page in two loops (`deliver_chunk` in `tt_metal/impl/buffers/kernels/tensor_prefetcher_cce.cpp`): GDDR into a stage slot in its own TL1 through the uncached alias (`cce_gddr_read`), then the stage slot into the receiver's FIFO. In the failing runs one word of stage slot 0 kept what it held before the session, and the second loop forwarded it. The receiver and the test report the bad word correctly. The loop is in the runtime kernel, so every prefetch route shares it.
 
-Emulator runs on 2026-11-24, `mimir_1x1`, sessions soc-zebu-04 and soc-zebu-03, the case alone in its process, with a temporary probe that is not in the tree. The probe read the tensor's GDDR page, stage slot 0 on CCE 0 (TL1 0x190600) and the FIFO on CCE 1 (TL1 0x8c580) from the host after each prefetcher session, could fill the stage slot and FIFO with a poison pattern before a session, could insert host operations between Queue and Stop, and could run 8 sessions per process instead of 2. Four failures in about 916 sessions, about 1 in 230 sessions or 4e-6 per word:
+Emulator runs on 2026-11-24, `mimir_1x1`, sessions soc-zebu-04 and soc-zebu-03, the case alone in its process, with a temporary probe that is not in the tree. The probe read the tensor's GDDR page, stage slot 0 on CCE 0 (TL1 0x190600) and the FIFO on CCE 1 (TL1 0x8c580) from the host after each prefetcher session, could fill the stage slot and FIFO with a poison pattern before a session, could insert host operations after the Queue call and before Stop, and could run 8 sessions per process instead of 2. Four failures in about 916 sessions, about 1 in 230 sessions or 4e-6 per word:
 
 | Log | Host traffic | Session, word | GDDR page | Stage slot word |
 |---|---|---|---|---|
 | `b_059_m1` | unchanged | 1, 244 | correct | the previous tensor's word 244 |
 | `c_001_m2` | unchanged, stage slot and FIFO poisoned first | 1, 244 | correct | poison |
-| `h_018_m9` | 30 host reads of CCE 1 TL1 inserted before Stop, no host read of the stage slot or FIFO | 5, 268 | not read | the previous tensor's word 268, decoded from the receiver status |
+| `h_018_m9` | 30 host reads of CCE 1 TL1 inserted before Stop, all of them ahead of the request's first write to the sender (see "What sets the timing"), no host read of the stage slot or FIFO | 5, 268 | not read | the previous tensor's word 268, decoded from the receiver status |
 | `i_003_m10` | 150 host reads of CCE 1 TL1 with 10 ms pauses inserted before Stop, poisoned first | 2, 944 | correct | poison |
 
 What the runs rule out:
@@ -2260,19 +2260,46 @@ The 2026-11-19 failure (request 0, word 256, read as 0 twice) fits by inference 
 
 Not established:
 
-- Why the store is lost, and whether the cause is CCE RTL or the emulator. Not separated: the store dropped below the hart, the store faulting and being skipped, or the store never issued. No CCE RTL for the hart's uncached store path was read, and the emulator's AXI transactor and memory model are not mounted on the host the tests run from. The CCE firmware trap handler's action on a store access fault was not read.
-- What sets the timing. With unchanged host traffic the three failures fell at words 244 to 256 of 1024, across seeds, sessions and emulator hosts. With host operations inserted before Stop the word moved (268 and 944), so the position follows timing and not an address. By source the host's Stop sequence overlaps the copy: 66 single-word writes into the sender's request ring and `bytes_sent`, then GO_MSG polls with no sleep. The failures may coincide with a point in that sequence, but an elapsed-time event fits as well, and the two shifted failures do not give one scale (0.8 and 4.7 words per inserted operation).
+- Why the store is lost, and whether the cause is CCE RTL or the emulator. A read of the firmware and the RTL on 2026-11-30 (below) found no path that loses the store, but it did not reach the emulator's model of the TL1 memory macro. Not separated: the store dropped in a part that was not read, or the store never issued.
+- What sets the timing. With unchanged host traffic the three failures fell at words 244 to 256 of 1024, across seeds, sessions and emulator hosts. Only `i_003_m10` (word 944) shows the position moving with inserted host operations, which points to timing and not an address; its emulator trace was not checked. `h_018_m9` (word 268) does not show it: `queue_tensor` hands the request to a worker thread, and the emulator command trace of the failing session has all 30 inserted reads ahead of the first write into the sender's control region, so the reads did not overlap the copy. By source the host's Stop sequence overlaps the copy: 66 single-word writes into the sender's request ring and `bytes_sent`, then GO_MSG polls with no sleep. The failures may coincide with a point in that sequence, but an elapsed-time event fits as well. In the emulator traces of three of the four failures the lost store falls within about 1 µs of emulated time of the end of that write burst, and `h_018_m9` misses it by about 44 words; this was worked out once from the traces and not re-derived.
 - Whether host accesses to the sender's TL1 matter. Host reads and writes of an unused stage slot, write-then-read pairs, GO_MSG polls and zero writes during the copy gave no loss in about 108 sessions. At the base rate that predicts about 0.5 failures, and those runs also moved Stop past the copy, so they show nothing either way.
 - Whether the `cce_gddr_read` loop alone can lose a word or the prefetcher's host traffic is needed. The other passing cases that use the loop move too few words to tell.
 - `mimir_2x_package` and the D2D routes were not run.
 
 This is not the read-after-write race in grendelemulation `docs/dx/cce-readback-of-own-write-races-write-commit.md`: there a re-read returns the right value within microseconds and nothing is lost, and here the host read the stale word seconds later.
 
+### Firmware and RTL read, 2026-11-30
+
+Done by reading only, with no emulator runs. RTL at the commits the emulator model pins: mimir_soc a27f2e41, soc/cce efb9194f, z_tt_cce_chipyard be3e2ad7, pulp axi 95f88d69, hw-t6-l1 54cb528b. Whether the emulator build used the same hw-t6-l1 commit was not checked.
+
+Which store is lost. The stage slot base 0x190600 is a multiple of 16 and every lost index (244, 244, 256, 268, 944, and 256 on 2026-11-19) is a multiple of 4, so the lost store is always bytes 0 to 3 of a 16-byte TL1 memory word: the first of the four stores the loop makes into that word. The other 12 bytes were correct. The lost words are in different banks (address bits [5:4] are 1, 0, 3 and 0), so no one bank is involved.
+
+Ruled out by reading:
+
+- The store faulting and being skipped. The CCE firmware installs no trap handler (`drisc.cc` and `drisck.cc` do not call `setup_isr_csrs()`), and a denied bus response on Rocket's uncached store path raises the bus-error unit and does not trap. The reset value of `mtvec` is not in this repository.
+- Loop unrolling. The compiled loop is one `lw` and one `sw` per iteration (the cached sender ELF built from the 2026-11-19 snapshot, not the probe binary).
+- The shared L2, the snoop master and GREN-1691. The uncached alias bypasses L2.
+- MIM-631. A 32-bit store cannot reach its trigger, and it drops no write.
+- Wrong read data in the memory's read-modify-write. It would corrupt the other 12 bytes.
+- The path from the hart to the TL1 wrapper (Rocket DCache, the two TileLink width widgets, `TLToAXI4_2`, `axi_to_mem_interleaved`, `mimir_tl1_wrap.sv`). Nothing on it treats bytes 0 to 3 differently from the rest, the AXI address and data beats are queued together or not at all, and a store is not acknowledged without a write request with a non-zero strobe. Host writes and hart writes use separate ports up to the L1 memory. The crossbars, buffers and FIFO fixers on the path were taken as pass-throughs by name and not read.
+
+Read, with no loss path found (one read, medium confidence, not cross-checked):
+
+- The L1 memory (`tt_mimir_l1_wrap2.sv`, which instantiates `tt_disp_eng_l1_wrap.sv` with `MIMIR_L1_CFG`). A write of under 16 bytes is a read followed by a write-back about 4 cycles later. A busy bit blocks other grants to that sub-bank for those cycles; there is no address compare and no forwarding. The write is acknowledged before the write-back, so a dropped write-back would return no error, as seen. Mimir's `BANK_AT_MAP` differs from the dispatch-engine config (`tt_mimir_l1_cfg.svh:86`); the effect found is that the hart's partial write can be stalled by a host write granted in the same lane and cycle, not issued twice or dropped. This assumes address hashing is off; its register values are not known.
+
+Not read:
+
+- The emulator's TL1 memory macro wrapper (`tt_mem_wrap_2x2048x128_sp_nomask_...` under `/proj_soc/zebu`). The emulator build defines `TT_EMULATION` and `USE_VERILOG_MEM_ARRAY`, and the RTL's one-hot check on the bank port select is compiled out of it.
+- The internals of the pass-through blocks named above, and `axi_to_mem_split` on the host write path.
+
 Proposed steps, none done yet:
 
 1. Have the sender kernel read the stage slot back after the first loop and record the index and cycle count of each stale word, so every loss is caught and timed.
 2. Compare about 1000 sessions each with Stop issued as now and with Stop held until the sender reports the copy done.
-3. Read the firmware trap handler and the CCE RTL path of a hart's uncached store, or raise it with the CCE designers with the logs.
+3. After a failure, read the CCE bus-error unit. If it is empty, a write hidden by a zeroed strobe is ruled out.
+4. Move the stage slot base by 4 bytes and see whether the lost store stays on the first store into a 16-byte word.
+5. Rerun with the emulator's `pc_mon` and `ddr_mon` monitors on, and with triggers on a non-one-hot bank port select and on two atomic requests in one lane of the L1 memory.
+6. Read the emulator's TL1 memory macro wrapper, or raise the loss with the CCE designers with the logs.
 
 Logs, the probe diff (`temp_probe.diff`) and the loop scripts are in `/localdev/sagarwal/mimir_prefetch_flake_2026-11-24/`.
 
