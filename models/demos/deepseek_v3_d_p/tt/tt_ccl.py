@@ -72,6 +72,7 @@ def clear_tt_ccl_cache():
     """Release registered sparse-MLA managers, then clear the cache (for testing)."""
     for tt_ccl in _tt_ccl_cache.values():
         tt_ccl.release_sparse_mla_overlap_manager()
+        tt_ccl.release_all_to_all_matmul_resources()
         if tt_ccl.sparse_kv_dispatch_planner is not None:
             tt_ccl.sparse_kv_dispatch_planner.release()
     _tt_ccl_cache.clear()
@@ -254,9 +255,10 @@ class TT_CCL:
 
     def get_all_to_all_matmul_resources(self, x, weight, max_scratch_bytes, **kwargs):
         """ttnn.experimental.all_to_all_matmul_resources for a call with these arguments, made on its first use and
-        shared by every layer (their calls run one after another). Raises, on every call with these arguments, what the
-        op raised when making them, or ValueError if their landing scratch takes more than max_scratch_bytes of L1 per
-        core: it stays allocated between calls, out of every other op's circular buffer space."""
+        shared by every layer (their calls run one after another). Their landing scratch stays in L1 between calls, out
+        of every other op's circular buffer space, so the scratch of all signatures together is held to
+        max_scratch_bytes per core. Raises, on every call with these arguments, ValueError if their scratch would pass
+        that, or what the op raised when making them."""
         ckc = kwargs.get("compute_kernel_config")
         key = (
             tuple(x.shape),
@@ -270,19 +272,38 @@ class TT_CCL:
         if key not in self.all_to_all_matmul_resources:
             try:
                 entry = ttnn.experimental.all_to_all_matmul_resources(x, weight, **kwargs)
-                if entry.scratch is not None:
-                    rows, cols = entry.scratch.memory_config().shard_spec.shape
-                    if (scratch_bytes := rows * cols * entry.scratch.element_size()) > max_scratch_bytes:
-                        entry = ValueError(
-                            f"its landing scratch takes {scratch_bytes} B of L1 per core, over {max_scratch_bytes} B"
-                        )
             except (NotImplementedError, ValueError, RuntimeError) as e:
-                entry = e
+                entry = (type(e), str(e))
+            else:
+                scratch_bytes = self._all_to_all_matmul_scratch_bytes(entry)
+                held = sum(map(self._all_to_all_matmul_scratch_bytes, self.all_to_all_matmul_resources.values()))
+                if held + scratch_bytes > max_scratch_bytes:
+                    ttnn.deallocate(entry.scratch)
+                    entry = (
+                        ValueError,
+                        f"its landing scratch takes {scratch_bytes} B of L1 per core; with the {held} B already held, "
+                        f"over {max_scratch_bytes} B",
+                    )
             self.all_to_all_matmul_resources[key] = entry
         entry = self.all_to_all_matmul_resources[key]
-        if isinstance(entry, Exception):
-            raise entry
+        if isinstance(entry, tuple):
+            error, message = entry
+            raise error(message)
         return entry
+
+    @staticmethod
+    def _all_to_all_matmul_scratch_bytes(entry):
+        if isinstance(entry, tuple) or entry.scratch is None:
+            return 0
+        rows, cols = entry.scratch.memory_config().shard_spec.shape
+        return rows * cols * entry.scratch.element_size()
+
+    def release_all_to_all_matmul_resources(self):
+        """Frees every all_to_all_matmul landing scratch; the next call of each signature makes its resources again."""
+        for entry in self.all_to_all_matmul_resources.values():
+            if not isinstance(entry, tuple) and entry.scratch is not None:
+                ttnn.deallocate(entry.scratch)
+        self.all_to_all_matmul_resources.clear()
 
     def get_combine_overlap_semaphores(self, combine_axis: int):
         """fwd_arrived, final_arrived and expert_go, then combine's channel counters, for

@@ -40,7 +40,7 @@ from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import num_full_indexer_layers, rotate_index_keys
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup, interleaved_to_halfsplit_perm
 from models.demos.deepseek_v3_d_p.tt.mla.utils import blockcyclic_positions, rotated_chip_positions
-from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
+from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl, per_axis_topology
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS_PER_CHIP
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
     MlaKvCacheFormat,
@@ -1086,6 +1086,8 @@ def test_sparse_mla_a2amm_ab(
         return all_to_all_matmul(*args, **kwargs)
 
     monkeypatch.setattr(ttnn.experimental, "all_to_all_matmul", counted)
+    # Earlier cases on a reused mesh may hold the scratch budget with their call signatures.
+    get_tt_ccl(mesh_device).release_all_to_all_matmul_resources()
     outputs = {}
     for path in ("chain", "fused"):
         monkeypatch.setattr(mla_module, "MLA_A2AMM", path == "fused")
