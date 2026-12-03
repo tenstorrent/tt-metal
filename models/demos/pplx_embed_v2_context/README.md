@@ -56,6 +56,25 @@ supported). Timed: the device forward from prepared device inputs, through trace
 `ttnn.synchronize_device`. Not timed: tokenization, input upload, readback. Inputs are contextual documents of
 several chunks each (HF `prepare_inputs`); every iteration uses freshly prepared inputs.
 
+All numbers below are measured on a Blackhole p150, not estimated; only the "Target" column is an estimate.
+
+Measured with the bring-up's own benchmark `tests/perf/perf.py` (commit af586409750a on the bring-up branch: B rows of
+512 random token ids, task "query", one trace of the whole text path, average of 10 trace replays after 3 warmups,
+traced output checked equal to the eager output). This model traces its own forward, so run the script with
+`PPLX_TRACE=0` to let it capture the trace:
+
+| ISL 512 | perf.py avg latency | tok/s (B x 512) | Bring-up, same script and device |
+|---|---|---|---|
+| B8 | 18.02 ms | 227,328 | 221.4 ms |
+| B16 | 30.18 ms | 271,418 | 434.1 ms |
+| B32 | 45.25 ms | 362,086 | 1036.5 ms |
+
+```bash
+PPLX_TRACE=0 pytest models/demos/pplx_embed_v2_context/tests/perf/perf.py::test_perf -s   # perf.py from the bring-up branch
+```
+
+Measured with `tests/perf/bench.py` (real-text contextual documents, every shape gated against HF fp32):
+
 | ISL | Batch | ms | tok/s | Target tok/s | Fraction of target | min cosine | mean cosine |
 |---|---|---|---|---|---|---|---|
 | 512 | 8 | 18.47 | 211,787 | 389,000 | 0.544 | 0.99683 | 0.99771 |
