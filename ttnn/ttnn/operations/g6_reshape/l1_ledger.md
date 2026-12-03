@@ -26,6 +26,7 @@ block per mover at a few KB per core.
 | `cb_src_stage_m1` | as m0 | as m0 | as m0 | as m0 | mover 1 | mover 1 | as m0 | cannot share with any m0 buffer: the two movers run concurrently on disjoint atom ranges |
 | `cb_dst_image_m1` | as m0 | as m0 | as m0 | as m0 | mover 1 | mover 1 | as m0 | as above (concurrent with mover 0) |
 | `cb_move_plan_m1` | as m0 | as m0 | as m0 | as m0 | mover 1 | mover 1 | as m0 | as above (concurrent with mover 0) |
+| `cb_pad_m0` / `cb_pad_m1` (Refinement 7, ids 6 / 7) | 1 page of 192 B (`PAD_CB_BYTES`), only when a copy fills tile padding with `pad_value` | the pad pattern: two 64-B phase windows + 64 B of alignment slack (each pad write sources the window at its destination's phase mod 64) | `{half: one face-row piece at a time, movers: one per mover}` | raw words (uint32 CB format) | mover m (CPU fill once) | mover m (NoC write source) | the whole program (epilogue only) | could alias the staging CB after the last block, but the store-direct path still writes from staging at that point; 192 B does not justify a flush |
 
 ### Symbol table
 

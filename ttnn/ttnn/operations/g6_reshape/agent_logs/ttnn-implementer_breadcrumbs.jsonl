@@ -1,0 +1,1 @@
+{"event":"test_run","status":"pass","tests":"g6_reshape unit (ttnn_calls 98+5, model forms, golden 65/65); ttnn tests via shim: 0 refusals of 565 ids","notes":"relabel/prefix views become copies (no Python padded-shape view API); trid hygiene dirty at device open (chip state)","ts":"2026-12-03T20:33:14+01:00"}

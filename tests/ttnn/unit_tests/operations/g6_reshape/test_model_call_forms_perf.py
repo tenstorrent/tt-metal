@@ -110,6 +110,8 @@ R7_PERF_FORMS = [
     )
 ]
 R7_PERF_FORMS += [
+    # The flagged perf case (golden LOOSE_CASES[0], Qwen #529): must not regress.
+    ("flagged-dram-int32-4096", (1, 4096), I32, RM, ttnn.DRAM_MEMORY_CONFIG, [[4096, 1]], {}),
     # Qwen3.8-27B's relabel views (test_model_call_forms): native launches no program, g6_reshape copies.
     (
         "qwen-relabel-16x32to1",

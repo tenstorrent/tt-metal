@@ -271,7 +271,7 @@ element-run permute. Bit-exact on 23 shapes x 3 value kinds (69/69, extremes 2^�
 knob (bf8) removes the 2-atoms-per-core max. Remaining: 2048x24 is RISC-V-bound in the gather and requant
 (~0.6 IPC). Next: one plan entry per piece, or TRISC unpack / pack conversion.
 
-### [ ] Refinement 7 — g6_reshape answers every ttnn.reshape call itself (no native fallback)
+### [~] Refinement 7 — g6_reshape answers every ttnn.reshape call itself (no native fallback)
 
 **Type**: feature
 
@@ -285,3 +285,33 @@ knob (bf8) removes the 2-atoms-per-core max. Remaining: 2048x24 is RISC-V-bound 
 - The module has no fallback: `grep -n "ttnn\.reshape(" ttnn/ttnn/operations/g6_reshape/*.py` finds no call of the native op, and `NATIVE_FALLBACK` is gone.
 - ttnn's own unit tests that call `ttnn.reshape` pass with the shim that switches `ttnn.reshape` to `g6_reshape` and every call is answered by `g6_reshape` (the shim counts refusals; zero allowed).
 - The A/B against stock on the production scenarios shows no case that was faster before and is slower now; list the cases that tie or lose in the changelog.
+
+**Outcome**:
+- What landed:
+  - Fallback gone: no `ttnn.reshape(` call, no `NATIVE_FALLBACK`.
+  - The shim run of the 565 r19 ttnn test ids gives **0 refusals** (r19: 273).
+  - `test_g6_reshape_ttnn_calls.py` matches native bit for bit on 98 forms.
+  - Golden 65/65 (6 new cells; the rank-5 target is now supported).
+  - Unit suites green, except `test_flux_noc_trid_hygiene` (0/41). Its trid-0 counters are dirty at device open on this chip, before any g6 code.
+- Not met, characterized:
+  - (a) Native's zero-program **relabel / prefix views**: three-argument relabels whose logical volume changes, and `ttnn.Shape` volume shrinks. g6_reshape copies them in one program. Python has no API for a view with a different logical volume or padded shape: `ttnn.view` keeps the volume, TensorSpec has no padded shape, and `ttnn.experimental.view` runs native reshape's checks.
+    - This loses to stock on Qwen's relabels: `(1,3872,1536)` 57.5 µs, `(16,32,1536)` 9.0 µs. Before, these tied through the fallback.
+    - It also fails `test_reshape_codegen_view_on_larger_buffer`, which asserts the view's buffer address.
+  - (b) 33 other `test_reshape_codegen` tests assert native's own program-cache routing (`_force_codegen` then `ttnn.reshape` must hit one cache entry). No non-native implementation passes them. Their values match.
+- Next lever: 7a below.
+
+### [ ] Refinement 7a — zero-program relabel / prefix views (a padded-shape view binding)
+
+**Type**: feature
+
+**Goal**: where native ttnn.reshape returns a view whose logical volume (or padded shape) differs from its input's, g6_reshape must return the same view with no program. Instead it now copies the buffer's first pages: `mode` "relabel" / "prefix" in `g6_reshape.py`, a raw page copy through the RM mover. Examples:
+- Qwen's `reshape(x[16,32,1536], (16,1,1536), (16,32,1536))` and `(1,3872,1536) -> (1,3844,1536)`;
+- test_matmul's `padded_shape=` relabels;
+- `reshape(x, ttnn.Shape(smaller))`.
+
+**Lever**: a metadata-only view with an explicit padded shape, reachable from Python without native reshape. For example, a `ttnn.view(input_tensor, logical_shape, padded_shape)` overload on the existing `PerformView`: about 10 lines in `ttnn/cpp/ttnn/operations/data_movement/view/view_nanobind.cpp` and `view.hpp/.cpp`. The board has the toolchain (`/localdev/pmilojevic/toolchain/bin/ninja`, generator Ninja), but `ninja -C build` first re-runs CMake (globbed directories changed since the 2026-11-27 build), so budget a reconfigure plus an incremental build of `_ttnn.so`.
+
+**Done when**:
+- Every three-argument relabel and Shape-typed prefix form in `test_model_call_forms.py` / `test_g6_reshape_ttnn_calls.py` launches no program and shares the input's buffer.
+- `test_reshape_codegen_view_on_larger_buffer`'s view half passes through the shim.
+- The A/B shows the Qwen relabels at 0 programs (tie with stock).

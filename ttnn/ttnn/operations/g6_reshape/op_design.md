@@ -327,3 +327,29 @@ Helpers considered and rejected:
   - It writes 16-byte face exponent rows.
   - Atom = one face band (16 rows), so exponent rows are never shared between movers.
   - Partial-face-row bfloat8_b moves re-quantize in native and are refused (Refinement 6c).
+
+## Refinement 7 — full ttnn.reshape surface, no native fallback
+
+- **Entry point**: `g6_reshape(x, shape, padded_shape=None, *, memory_config, pad_value, reshape_tile_mode,
+  sub_core_grids, skip_padding_fill, recreate_mapping_tensor)`. `_validate` returns `(out_shape, mode)`:
+  - `plain`: volume-preserving.
+  - `relabel`: three-argument relabel of the padded buffer.
+  - `prefix`: a `ttnn.Shape` that shrinks the volume.
+- **Dispatch order**:
+  1. host tensors: on the host;
+  2. zero volume: view or empty tensor;
+  3. native view rule (with memory_config terms): `ttnn.view`;
+  4. else one generic_op.
+- **Copy geometry**:
+  - `plain`: the input is read as its own shape.
+  - `relabel` / `prefix` in TILE: a raw copy of the output's page count through rm_page_runs (rows = pages).
+  - `relabel` / `prefix` in ROW_MAJOR: the input is read as the output's (natural) padded geometry.
+- **Placement**: any input / output pair of DRAM / L1 × interleaved / height / width / block. Tile path:
+  TensorAccessor on both sides, with the alignment the max of DRAM and both buffers. RM path: alignment the max of
+  the two buffers; per-page writes (`kPerPage`) when the output is sharded or less aligned; width / block-sharded
+  sides are planned as rows of their page width.
+- **Core set**: `_grid_cores(device, sub_core_grids)`, row-major. Plans hold the core list; `_core_range_set`
+  merges it into ranges.
+- **pad_value**: the tile mover's pad epilogue (compile-time `kPad`), owned per (atom, half). See l1_ledger
+  `cb_pad_m*`.
+- **L1**: plans over `L1_CHECK_BYTES` per core are re-fitted to the space below the lowest live L1 buffer.

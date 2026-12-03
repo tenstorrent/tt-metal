@@ -569,3 +569,88 @@ No raw LLK was graduated. Both graduated paths use the dataflow_api NoC calls an
   - A call the op cannot take (refused before any program is built: dtype, layout, rank, placement or an argument this op does not have) runs ttnn's own `reshape` and returns what ttnn returns, so the op never takes fewer calls than ttnn. `FALLBACK_CALLS` counts them; `NATIVE_FALLBACK = False` gives back the strict contract (a refusal raises). The golden suites and the unit tests of this op set it to False (conftest fixture `_strict_no_native_fallback`).
   - The signature helpers are named `_sig_refuse` / `_sig_same_placement`, so they cannot shadow an op's own `_refuse`.
 - **Tests**: golden and unit suites unchanged in what they check (strict contract); ttnn's own unit tests run against the op through a shim: see the group 6 notes.
+
+## Refinement 7 — g6_reshape answers every ttnn.reshape call itself (no native fallback)
+- Date: 2026-12-03
+- What was done:
+  - **Fallback removed.** The public `g6_reshape` is the strict op. `NATIVE_FALLBACK`, `FALLBACK_CALLS`, `_g6_reshape_strict` and every `ttnn.reshape(` call are gone. That includes the Refinement 6 relabel path, which ran native reshape's metadata path. The unit and golden conftests lost their `_strict_no_native_fallback` fixture.
+  - **ttnn.reshape's signature.** Three overloads: `(x, shape)`, `(x, shape, padded_shape)` (padded_shape positional or keyword), and `ttnn.Shape` or list shapes. Keywords: `memory_config`, `pad_value`, `reshape_tile_mode`, `sub_core_grids`, `skip_padding_fill`, `recreate_mapping_tensor`.
+  - **Native's shape rules**, probed black-box (probe_030, probe_033, probe_034):
+    - Any rank, zero-sized dims, one `-1`.
+    - A `ttnn.Shape` may shrink the volume when the last dim is kept (TILE: tile-multiple heights). That is native's "prefix" view of the buffer's first elements.
+    - Invalid calls raise RuntimeError with native's messages: overflow, two `-1`, volume mismatch, "different volumes".
+  - **New inputs:**
+    - Host tensors are reshaped on the host. TILE keeps native's host rule: when the padded shape is kept, the padded buffer is relabelled.
+    - Zero-element tensors: `ttnn.view` where it applies, else an empty tensor that keeps the input's topology.
+    - `uint16`.
+    - DRAM-sharded inputs.
+    - ROW_MAJOR sharded inputs and outputs (height / width / block).
+  - **Output placement.**
+    - `memory_config` is honoured: native's view-vs-copy rule, including "same shape + different config = copy".
+    - ROW_MAJOR sharded copies take native's derived placement (probe_031): `native_sharded_output_config(..., layout)` works in elements for ROW_MAJOR, and rank 2 carries the ND flag.
+  - **sub_core_grids.** Plans take a core list (`_grid_cores`, `_core_range_set`) instead of `grid_x`.
+  - **pad_value (tile mover).** A pad epilogue: each mover writes the padding columns of its own (atom, half) units' rows and, for an image's last atom, the padding rows. Each pad byte's DRAM word stays with its owning mover. The source is a 192-B per-mover `cb_pad` holding the pattern, 64-B phase-matched. Compile-time off otherwise, so the existing programs are byte-identical.
+  - **Relabel / prefix "views".** Native returns a zero-program view whose logical volume (and padded shape) differs from the input's. Python cannot build that: `ttnn.view` keeps the logical volume, TensorSpec has no padded shape, and `ttnn.experimental.view` runs native reshape's checks. g6_reshape copies the buffer's first pages instead, in one program:
+    - TILE: a raw page copy through the ROW_MAJOR mover's page runs. Any tile shape or dtype; the output keeps the input's tile (`(16, 32)` tiles in test_matmul).
+    - ROW_MAJOR: the row path reading the output's geometry.
+    - The output keeps the input's topology and placement. Bytes, padding included, equal native's view.
+  - **ROW_MAJOR per-page mode.** `rm_row_gather` now writes one write per output page, of its exact valid bytes, when the output is sharded or its alignment is below the plan's (mixed DRAM / L1). The plan alignment is now the larger of the two buffers'. Width / block-sharded ROW_MAJOR tensors are planned as rows of their page width: same stream, same page ids.
+  - **L1 safety.** A plan whose per-core CBs exceed 64 KiB is checked against the lowest live L1 buffer (`ttnn.get_memory_view`) and re-fitted to it. This fixes a CB/L1 clash under an L1 hog on one core.
+  - **Non-32x32 tiles.** Plain copies of non-32x32 tiles are refused: the tile movers assume 32x32 tiles. Views use the tile's own height.
+  - Reused:
+    - the tile mover (output placement and padding were the only gaps);
+    - rm_page_runs (raw page copies);
+    - rm_row_gather's linear fold (per-page groups are a bank stride no page reaches);
+    - `native_sharded_output_config` (layout unit).
+  - Added:
+    - the pad epilogue;
+    - kPerPage (RM kernel compile-time arg 24);
+    - the host, zero, prefix and relabel paths;
+    - `test_g6_reshape_ttnn_calls.py`.
+- Accuracy achieved: bit-exact vs native on every form (values, shape, padded shape, dtype, layout, tile, memory config, topology; padded bytes where native defines them: pad_value fills, relabel / prefix). The 98 ttnn call forms (`test_g6_reshape_ttnn_calls.py`) all match.
+- Golden test progress: 65/65. The 39 production cells pass, plus 6 new Refinement 7 cells: uint16 TILE / RM, rank 5 and rank 5 -> 6. `test_validation_errors[rank5]` was an expected refusal; native takes it as a view, so it is now `test_rank5_target_is_supported`.
+- ttnn's own tests through the shim (fallback off, 565 r19 ids): **0 refusals** (r19: 273 of 635 calls refused).
+  - test_reshape.py: 301/301.
+  - Every other file: 223/223.
+  - test_reshape_codegen.py: 2/41. The 39 failures assert native internals after the values match: program-cache reuse between native `_force_codegen` and `ttnn.reshape`, and a native view's buffer address. See `ttnn_unit_test_refusals.md`.
+- A/B vs stock, device ns, second call, same profiler session, BH 110 cores (`test_model_call_forms_perf.py`, op-id spans joined on GLOBAL CALL COUNT):
+  - Unchanged Refinement 6 forms: equal to their Refinement 6 numbers (e.g. bf8 2048x24: 13890 vs 13953). Flagged `[1,4096]->[4096,1]` int32 DRAM: 1874 vs native 366664.
+  - New copy paths faster than stock:
+
+    | Form | Ratio |
+    |---|---|
+    | pad_value rank1 / h50 | 0.34 / 0.33 |
+    | block-sharded memory_config | 0.49 |
+    | width-sharded TILE / RM | 0.82 / 0.15 |
+    | RM height-sharded copy | 0.19 |
+    | DRAM->L1 RM / TILE | 0.47 / 0.22 |
+    | L1->DRAM RM | 0.95 |
+    | sub_core_grids tile_rows / rm_split | 0.92 / 0.86 |
+    | rank-6 RM | 0.83 |
+
+  - **Lose vs stock:**
+    - **Relabel / prefix**, where native is a zero-program view and g6 copies:
+      - Qwen `(16,32,1536)->(16,1,1536)`: 8990 ns.
+      - Qwen `(1,3872,1536)->(1,3844,1536)`: 57471 ns (DRAM-bound, 11.9 MB each way).
+      - test_matmul relabels: 812-904 ns.
+      - prefix forms: 1305-3692 ns.
+      - This is the Qwen production regression this refinement costs (it was a tie). Refinement 7a.
+    - **Walk-bound W-halving / doubling tile copies.** The same class Refinement 6 recorded:
+      - sub_core_grids LCM fp32 (21 cores): 6.0x.
+      - one-core 96->160 fp32: 14x.
+      - uint16 `(1,1,2048,64)->(1,1,4096,32)`: 3.9x.
+      - rank-6 TILE `(2888,49,96)` element-run: 1.2x.
+    - **Identity copy into another placement** (8 tiles): 1.9x, 1.7 vs 0.9 µs.
+  - Ties (within noise, < 32 tiles): l1-rm-bf16-64x64 1.01, dram-rm-bf16-32x64 1.05, dram-rm-bf16-7x96 1.08, unchanged from Refinement 6.
+- Issues encountered:
+  - Native's host TILE reshape is not torch's reshape: it relabels the padded buffer.
+  - Native's rank-1 TILE tensors pad to `[32, W]`: pad_value fills 31 rows.
+  - The relabel copy first dropped custom tiles, which broke test_matmul tile-16. It is now a raw page copy that keeps the tile.
+  - `test_flux_noc_trid_hygiene.py` fails 41/41 on this chip before any g6 call. trid-0 counters on cores (0..2, 0) are non-zero right after device open (probe_038: no g6 code). This is chip / firmware state, not this op.
+  - No Python API builds a view whose logical volume differs (see 7a). The C++ build would need a CMake re-run.
+- Tests added:
+  - `test_g6_reshape_ttnn_calls.py`: 98 forms vs ttnn.reshape, 5 error forms, a native view-on-larger-buffer input.
+  - `test_g6_reshape.py::test_rank_above_4`.
+  - `test_model_call_forms.py`: relabel forms are now copies, compared byte for byte with native's view; hs-rm-copy moved to FORMS.
+  - `test_model_call_forms_perf.py::test_ab_r7_native_vs_g6`: 25 A/B forms, plus op-id span recording on both A/B tests.
+  - Golden: 6 cells and `test_rank5_target_is_supported`.

@@ -15,7 +15,10 @@ block stores as one write per bank); ROW_MAJOR calls whose two row sizes are mul
 rm_page_runs (whole output pages moved by NoC alone). Refinement 6: inputs may be DRAM / L1 interleaved or L1
 height / width / block sharded (Refinement 6b: TILE sharded copies take native's output shard placement), bfloat8_b (views, whole-face-row copies and re-quantizing
 element-run copies, Refinement 6c), and the
-three-argument form reshape(x, shape, padded_shape). Design: op_design.md; L1 accounting: l1_ledger.md.
+three-argument form reshape(x, shape, padded_shape). Refinement 7: ttnn.reshape's whole call surface (host tensors, any
+rank, zero-sized dims, uint16, memory_config, sub_core_grids, pad_value, DRAM / ROW_MAJOR sharding), with no native
+fallback; relabel / prefix "views" that change the logical volume are copied (no Python API builds such a view).
+Design: op_design.md; L1 accounting: l1_ledger.md.
 """
 
 from __future__ import annotations
