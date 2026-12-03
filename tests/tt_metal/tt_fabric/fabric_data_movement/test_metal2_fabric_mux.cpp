@@ -144,7 +144,8 @@ std::optional<NeighbourPairForTest> FindNeighbourPairForTest(BaseFabricFixture* 
 }
 
 // A ProgramSpec with `mux` and one RISCV_0 kernel "client" on kClientNodes, built from `source`, that binds `mux` as
-// fabric_mux::<version>::to_receiver.
+// fabric_mux::<version>::to_receiver. The client also has the per-node arg client_index, so its mux args do not start
+// at its first runtime arg.
 ProgramSpec MakeClientsSpecForTest(const char* source, FabricMuxSpec mux) {
     using namespace tt::tt_metal;
     KernelSpec client{
@@ -160,6 +161,7 @@ ProgramSpec MakeClientsSpecForTest(const char* source, FabricMuxSpec mux) {
     };
     client.advanced_options.fabric_mux_bindings = {
         FabricMuxBinding{.fabric_mux_spec_name = mux.unique_id, .accessor_name = "to_receiver"}};
+    client.runtime_arg_schema.runtime_arg_names = {"client_index"};
     client.runtime_arg_schema.common_runtime_arg_names = {"sem_addr", "dst_noc_x", "dst_noc_y", "increments"};
     ProgramSpec spec;
     spec.name = "metal2_fabric_mux_clients";
@@ -170,13 +172,20 @@ ProgramSpec MakeClientsSpecForTest(const char* source, FabricMuxSpec mux) {
     return spec;
 }
 
-// The clients' run args: each client up()s `sem` kIncrements times on kReceiverNode of the receiver's chip.
+// The clients' run args: each client up()s `sem` kIncrements times on kReceiverNode of the receiver's chip. The
+// client_index of each client is its position in kClientNodes.
 tt::tt_metal::ProgramRunArgs MakeClientsRunArgsForTest(const NeighbourPairForTest& pair, const GlobalSemaphore& sem) {
     using namespace tt::tt_metal;
     const CoreCoord dst_virtual = pair.dst_device->worker_core_from_logical_core(kReceiverNode);
+    ProgramRunArgs::KernelRunArgs::RuntimeArgValues per_node_args;
+    uint32_t client_index = 0;
+    for (const CoreCoord& node : corerange_to_cores(CoreRangeSet(kClientNodes))) {
+        AddRuntimeArgsForNode(per_node_args, node, {{"client_index", client_index++}});
+    }
     ProgramRunArgs args;
     args.kernel_run_args.push_back(ProgramRunArgs::KernelRunArgs{
         .kernel = KernelSpecName{"client"},
+        .runtime_arg_values = std::move(per_node_args),
         .common_runtime_arg_values =
             {{"sem_addr", static_cast<uint32_t>(sem.address())},
              {"dst_noc_x", static_cast<uint32_t>(dst_virtual.x)},
