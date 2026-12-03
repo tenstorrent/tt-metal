@@ -54,7 +54,8 @@ class Knobs:
     # No per-core (unique) RT args: each core derives its shard index from its logical coordinate and
     # the shard grid's ranges (common RT args) and computes its lane geometry on device. Per-call
     # dispatch writes unique RT args core by core, so this trims launch cost on wide grids.
-    # Single lane only; the host falls back to per-core args when the core-order formula does not
+    # With two lanes each instance derives its own half (CT lane id). The host falls back to
+    # per-core args when the core-order formula does not
     # reproduce the allocator's (see _derived_ranges). False -> Phase 0 per-core RT args.
     derive_core_args: bool = False
 
@@ -81,9 +82,19 @@ L1_OUTPUT_MIN_PAGES = 512
 # output_dtype path: one writer lane (the single consumer of cb_converted), shard-grid-derived args.
 CONVERT_KNOBS = Knobs(derive_core_args=DERIVE_CORE_ARGS)
 
+# ROW_MAJOR input (Refinement 4): one small segment write per shard row, so the store is bound by the
+# RISC's per-write issue cost, not by NoC bandwidth: a second write lane (NCRISC on NoC0, the other
+# half of each shard's rows, derived on device) nearly halves it, while dual_noc's per-write NoC
+# switch costs more than it buys. Measured, group_norm block-sharded (1,1,2048,640) 64 cores -> L1:
+# lanes2 6456 ns vs one lane 8863 ns vs one lane + dual_noc/stagger (the L1 plan) 15066 ns; native
+# 9822 ns. -> DRAM: 16806 vs 18430 ns; native 18803 ns.
+ROW_MAJOR_KNOBS = Knobs(writer_lanes=2, derive_core_args=DERIVE_CORE_ARGS)
 
-def select_knobs(output_buffer_type, num_pages):
+
+def select_knobs(output_buffer_type, num_pages, row_major=False):
     """Host predicate: the plan for this call (reported via last_plan(), part of the cache key)."""
+    if row_major:
+        return ROW_MAJOR_KNOBS
     if output_buffer_type == ttnn.BufferType.L1 and num_pages >= L1_OUTPUT_MIN_PAGES:
         return L1_OUTPUT_KNOBS
     return AUTO_DEFAULT_KNOBS
@@ -237,10 +248,11 @@ def _lane_rt_args(geo, rect, knobs, num_banks, out_page_size, src_row_bytes, in_
 def _derived_ranges(geo, cores, knobs):
     """Common RT-arg tail [num_ranges, (x0, y0, x1, y1, k_base)*] for derive_core_args, or None.
 
-    None when the mode does not apply (two lanes) or the kernel's coordinate -> shard formula does
-    not reproduce the allocator's shard -> core order (then the per-core RT args are used).
+    None when the mode is off or the kernel's coordinate -> shard formula does not reproduce the
+    allocator's shard -> core order (then the per-core RT args are used). With two lanes each kernel
+    instance derives its own sub-rectangle of the shard (the same split as ``_lane_rects``).
     Block sharding derives (i, j) from the offset in the grid's bounding box (one range)."""
-    if not knobs.derive_core_args or knobs.writer_lanes != 1:
+    if not knobs.derive_core_args:
         return None
     if geo["scheme"] == SCHEME_BLOCK:
         ranges = list(geo["grid"].ranges())
@@ -373,7 +385,7 @@ def build_program_descriptor(input_tensor, output_tensor, knobs: Knobs = DEFAULT
             ttnn.KernelDescriptor(
                 kernel_source=WRITER_KERNEL,
                 core_ranges=grid,
-                compile_time_args=ct_args,
+                compile_time_args=ct_args + [knobs.writer_lanes, lane],
                 runtime_args=lane_rt[lane],
                 common_runtime_args=[output_tensor.buffer_address()] + (common_tail or []),
                 config=_lane_config(lane, knobs),
@@ -382,6 +394,7 @@ def build_program_descriptor(input_tensor, output_tensor, knobs: Knobs = DEFAULT
     extra_cbs = []
     if convert:
         assert knobs.writer_lanes == 1, "the convert path has one writer lane (single cb_converted consumer)"
+        assert not knobs.bank_stagger, "the convert path streams in slot order (no stagger rotation)"
         kernels.append(
             ttnn.KernelDescriptor(
                 kernel_source=CONVERT_KERNEL,

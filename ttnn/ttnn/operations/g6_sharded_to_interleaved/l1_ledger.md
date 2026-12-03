@@ -6,7 +6,9 @@ Block axes (from `op_design.md` Blocking Model): `tile_row` (`block_rows`), `til
 |----|------------------|----------|-----------------|-------------|----------|----------|----------|-----------------------|
 | `cb_input_shard` | `shard_row_tiles * shard_col_tiles` — globally allocated ON the input's shard buffer (`cb_descriptor_from_sharded_tensor`); **0 bytes of new L1** | the whole shard (every slot is resident before launch and read in place) | `{tile_row: spans → block_rows ≤ shard_row_tiles, tile_col: spans → block_cols ≤ shard_col_tiles, shard axis: spans → 1 block}` | input dtype (Float16_b / Bfp8_b); dataflow-only payload, never passes DEST | host placement (pre-resident shard) | writer | whole program | Shares the input tensor's own allocation (zero-copy alias); no other CB exists to share with. Capacity = live set (no gap). |
 
-No other CB. No compute kernel; no DEST use (`fp32_dest_acc_en` not applicable).
+| `cb_converted` (Refinement 4; only when `output_dtype` differs from the input dtype, TILE) | `shard_slots` = `shard_row_tiles * shard_col_tiles` pages of the OUTPUT tile size | the whole shard in the output format (compute packs it while the writer streams behind) | `{tile_row: spans, tile_col: spans, shard axis: 1 block}` | output dtype | convert compute kernel (`copy` helper) | writer (per-slot wait, one pop at the end) | whole program | Cannot alias `cb_input_shard`: a different page size and format, and the input must stay intact. Sizing it to the whole shard (not 2 pages) keeps the compute from ever blocking on the writer and leaves the convert path one block operation. Its cost is the shard in the output format (e.g. 4 KB per fp32 tile). It does not exist on the copy path. |
+
+No other CB. The copy path has no compute kernel and no DEST use. The convert path uses a fp16b DEST for a bf16 output (to reproduce ttnn's truncation) and a fp32 DEST otherwise.
 
 ## Symbol table
 

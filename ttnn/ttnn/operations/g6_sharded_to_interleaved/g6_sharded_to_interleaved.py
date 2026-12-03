@@ -136,6 +136,11 @@ def _structural_checks(input_tensor, memory_config, output_dtype):
             raise ValueError(f"{_OP}: tile shape {tuple(tile)} is not {TILE}x{TILE}")
         if spec.shape[0] % TILE != 0 or spec.shape[1] % TILE != 0:
             raise ValueError(f"{_OP}: shard shape {tuple(spec.shape)} is not a whole number of {TILE}x{TILE} tiles")
+        logical, padded = tuple(input_tensor.shape), tuple(input_tensor.padded_shape)
+        tile_rounded = logical[:-2] + tuple(-(-d // TILE) * TILE for d in logical[-2:])
+        if len(logical) >= 2 and padded != tile_rounded:
+            # The output is allocated from the logical shape: its padded shape is the tile-rounded one.
+            raise ValueError(f"{_OP}: TILE input padded to {padded} beyond its tile-rounded shape {tile_rounded}")
     else:
         if tuple(input_tensor.padded_shape)[:-1] != tuple(input_tensor.shape)[:-1]:
             raise ValueError(f"{_OP}: a ROW_MAJOR input padded beyond its rows is not supported")
@@ -257,7 +262,7 @@ def g6_sharded_to_interleaved(
             num_pages = 1
             for d in padded[:-1]:
                 num_pages *= d
-        _knobs = select_knobs(memory_config.buffer_type, num_pages)
+        _knobs = select_knobs(memory_config.buffer_type, num_pages, input_tensor.layout == ttnn.ROW_MAJOR_LAYOUT)
         if convert:
             _knobs = CONVERT_KNOBS
 

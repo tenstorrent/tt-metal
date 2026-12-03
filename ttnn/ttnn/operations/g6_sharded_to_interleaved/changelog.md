@@ -89,3 +89,49 @@
   - A call the op cannot take (refused before any program is built: dtype, layout, rank, placement or an argument this op does not have) runs ttnn's own `sharded_to_interleaved` and returns what ttnn returns, so the op never takes fewer calls than ttnn. `FALLBACK_CALLS` counts them; `NATIVE_FALLBACK = False` gives back the strict contract (a refusal raises). The golden suites and the unit tests of this op set it to False (conftest fixture `_strict_no_native_fallback`).
   - The signature helpers are named `_sig_refuse` / `_sig_same_placement`, so they cannot shadow an op's own `_refuse`.
 - **Tests**: golden and unit suites unchanged in what they check (strict contract); ttnn's own unit tests run against the op through a shim: see the group 6 notes.
+
+## Refinement 4 — g6_sharded_to_interleaved answers every ttnn.sharded_to_interleaved call itself (no native fallback)
+- Date: 2026-12-03
+- What was done:
+  - **Native fallback removed.** The public `g6_sharded_to_interleaved(input_tensor, memory_config=None, output_dtype=None)` is the strict entry point: `NATIVE_FALLBACK`, `FALLBACK_CALLS` and every `ttnn.sharded_to_interleaved` call are gone, and so is the `_strict_no_native_fallback` fixture in both conftests (unit + golden). `memory_config` defaults to DRAM interleaved; `output_dtype` works positionally or by keyword, as ttnn's does.
+  - **One writer walk for every layout and scheme** (Reused: the owner-writes kernel, its zero-copy `cb_input_shard`, the knobs and the derive-core-args path. Added: a *unit* abstraction plus a row-major segment write). A unit is a tile (TILE) or a stick and element (ROW_MAJOR). Each shard (i, j) is a clamped rectangle (row0, col0, rows, cols).
+    - TILE writes one full page per unit.
+    - ROW_MAJOR writes one contiguous segment per shard row, `cols*elem` bytes at byte offset `col0*elem` into output page `row0 + r`. The interleaved page is the logical row, so the shard-width padding is dropped exactly as ttnn drops it (`noc_async_write_page(page, acc, src, seg_bytes, dst_offset)`, with the accessor on the output's *aligned* page size).
+    - The schemes differ only in how a core finds (i, j). Height and width use the k-th core of the grid walk, as before. Block uses the core's offset in the single-range grid, with shard row i along y for ROW_MAJOR orientation and along x for COL_MAJOR (verified against native, including the oob case whose grid has spare columns).
+  - **FLOAT32** (and any other dtype) is a page-size change only. SUPPORTED now covers bf16, bf8b, bf4b, fp32, uint8/16/32 and int32, on TILE and ROW_MAJOR, height/width/block sharded.
+  - **output_dtype conversion** (TILE): new compute kernel `g6_sharded_to_interleaved_convert.cpp`. It runs one `compute_kernel_lib::copy` block operation over the resident shard into a new CB `cb_converted`, which holds the shard in the output format. The writer pushes `cb_input_shard` once at launch and stores each slot as soon as it is packed (a streamed wait per slot).
+    - Bit-exactness against ttnn depends on the DEST format: a bf16 output needs an fp16b DEST, because ttnn's result is the *truncated* fp32→bf16 value and an fp32 DEST would round to nearest. Every other output packs from fp32 DEST (`_convert_fp32_dest`).
+  - **Two writer lanes derived on device.** `derive_core_args` now also covers `writer_lanes=2`: each kernel instance (CT `lane`) takes its `_lane_rects` half on device, so it still needs no per-core RT args.
+  - **New plan `ROW_MAJOR_KNOBS` = two lanes + derive** for ROW_MAJOR inputs. The RM store is bound by per-write issue cost (one small segment per row), so the second RISC nearly halves it. `dual_noc` (part of the L1 plan) *hurts* RM: group_norm → L1 took 15.0 µs with it vs 8.9 µs on one plain lane.
+  - The TILE plans are unchanged (p1/p2 auto plans: same knobs, same kernel path under `if constexpr`).
+- Accuracy achieved: exact (bit-identical to `ttnn.sharded_to_interleaved` on values, shape, padded shape, dtype, layout and memory config) on every replayed call form; PCC=1.0, relative RMS=0.
+- Golden test progress: 6/6 `test_op` cells (2 production + 4 new: RM height wide-shard → DRAM, RM block column-major 8x8 → L1, FP32 width → DRAM, TILE block → DRAM) + 15/15 loose/regression. TARGET widened with dtype `float32`, layout `ROW_MAJOR`, in_scheme `block_sharded`; helpers learn `block_sharded`, float32 and the layout-aware output contract (an RM output's padded shape equals its logical shape).
+- ttnn's own unit tests via the shim (`g6_s2i_shim.py`, `-p tests.ttnn.unit_tests.operations.g6_sharded_to_interleaved.g6_s2i_shim`):
+  - Files: test_sharded_to_interleaved_oob, test_core::test_bh_alignment_i2s, test_matmul_fp32_partials_reload, test_concatenate_heads, test_group_norm::test_group_norm_with_block_sharded_v2_8x8_grid and test_experimental.
+  - Result: 82 passed, 34 skipped, **0 refusals**.
+  - Not exercised on this board: test_comparison_mode_context's s2i case needs fast-runtime-mode off, and test_tilize_with_val_padding's sharded case is `skip_for_blackhole`. Both call forms are replayed in the new unit test instead.
+- Perf A/B against stock (device kernel ns, in-process device profiler, median of 10 calls; Tracy tools are not built in this checkout):
+  - Production scenarios (TILE plans untouched), kernel g6 vs native:
+    - p1: 1279.5 vs 2019.5.
+    - p2 → DRAM: 1453 vs 1496.5.
+    - p2 → L1: 988.5 vs 1009 (median of 3 runs).
+  - Production trace replay (ns/op) is unchanged from Refinement 3: p1 2594–2624, p2 2110–2167, p2 → L1 1626–1702.
+  - New paths, kernel g6 vs native:
+    - RM height 320x32 on 16 cores: 966 vs 1507.
+    - RM 5280x16 on 1 core: 78.7 µs vs 172.5 µs.
+    - RM wide-shard: 915 vs 1465.
+    - RM block group_norm 2048x640 → L1: 4764 vs 9833.
+    - RM block 8192x320: 17.6 µs vs 38.1 µs.
+    - TILE block: 1496 vs 1540.
+    - fp32 width 1280 tiles: 17.9 µs vs 18.2 µs.
+    - Convert fp32 → bf8b (4 tiles, 1 core): 1009.5 vs 1009.
+    - Convert bf16 → fp32 block: 5536 vs 6187.
+  - **Ties** (within noise): TILE height bf16 5632x256 on 22 cores (10784 vs 10775), fp32 width (−1.5%), TILE block (−3%) and the 4-tile convert. **Losses**: none.
+  - Before the two levers above, the first cut lost on RM block → L1 (1.54×) and on the 4-tile convert (+9%). The two-lane derived RM plan and the streamed convert wait fixed both.
+- Issues encountered:
+  - The shim's call count is twice the number of calls, because the up-front precompile collect pass also runs the test bodies.
+  - A TILE input whose padded shape exceeds the tile-rounded logical shape is refused, as is a ROW_MAJOR width/block shard narrower than the row whose width is not a multiple of 16 B. No ttnn test makes either call. The output is allocated from the logical shape, and a sub-16-byte segment offset is not NoC-aligned.
+- Tests added:
+  - `test_g6_sharded_to_interleaved_ttnn_calls.py` (36 cases) replays every call form against `ttnn.sharded_to_interleaved`.
+  - `g6_s2i_shim.py` is the pytest plugin that runs ttnn's tests through the op and counts refusals.
+  - Golden INPUTS gained 4 cells.

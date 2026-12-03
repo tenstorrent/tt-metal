@@ -94,7 +94,7 @@ Cross-check against the catalog in `ttnn/ttnn/operations/examples/master.md` for
 
 **Outcome**: p1 replay **5886 → 2594–2601 ns/op** (−56%); kernel 1306 → 1285.5 ns (no regression), FW 2267 → 2253.5 ns. Guards: p2 → DRAM replay 2860 → 2102–2108 ns/op (kernel 1464.5 → 1455), p2 → L1 2816–2859 → 1624–1631 ns/op (kernel 994.5 → 991). Gate exact, golden 17/17. Lever: new knob `Knobs.derive_core_args`, on in every auto plan. The kernel gets **zero** per-core RT args (was 7). Each core finds its shard index from `get_absolute_logical_x/y()` and the shard grid's ranges, which go as common RT args and are cached with the build. It then derives its rectangle (ragged last shard clamped), first page, stagger slot and block split on device. The host checks that the coordinate → shard formula reproduces `corerange_to_cores` order and falls back to per-core args otherwise, and also for `writer_lanes=2`. Only the output address is patched per call; grid and orientation stay in the cache key and hash. The per-core unique-RT-arg writes were the dominant per-call dispatch cost: one write per core. Now replay ≈ FW duration + ~350 ns, so what remains is the kernel itself plus launch skew and the FW launch/teardown of 103 cores (FW − kernel ≈ 970 ns on p1). Next would be shrinking the remaining per-core launch (CB config and launch message are already multicast per range) or the DM_DYNAMIC_NOC fixed cost. Neither was tried here: they are outside this heading's RT-arg scope, and the replay floor now tracks FW duration.
 
-### [ ] Refinement 4 — g6_sharded_to_interleaved answers every ttnn.sharded_to_interleaved call itself (no native fallback)
+### [x] Refinement 4 — g6_sharded_to_interleaved answers every ttnn.sharded_to_interleaved call itself (no native fallback)
 
 **Type**: feature
 
@@ -108,3 +108,10 @@ Cross-check against the catalog in `ttnn/ttnn/operations/examples/master.md` for
 - The module has no fallback: `grep -n "ttnn\.sharded_to_interleaved(" ttnn/ttnn/operations/g6_sharded_to_interleaved/*.py` finds no call of the native op, and `NATIVE_FALLBACK` is gone.
 - ttnn's own unit tests that call `ttnn.sharded_to_interleaved` pass with the shim that switches `ttnn.sharded_to_interleaved` to `g6_sharded_to_interleaved` and every call is answered by `g6_sharded_to_interleaved` (the shim counts refusals; zero allowed).
 - The A/B against stock on the production scenarios shows no case that was faster before and is slower now; list the cases that tie or lose in the changelog.
+
+**Outcome**:
+- The fallback is gone. The ttnn call forms (ROW_MAJOR, FLOAT32, BLOCK_SHARDED, `output_dtype`, `memory_config` omitted or keyword) are answered bit-exactly by one owner-writes program, with an added convert compute kernel only when `output_dtype` differs.
+- ttnn's own s2i tests through the shim: 82 passed, 0 refusals. Unit dir and golden suite (6 cells + 15 loose/regression) green.
+- Production kernels are unchanged (p1 1279.5 ns vs native 2019.5; p2 1453 vs 1496.5; p2 → L1 988.5 vs 1009) and replay matches Refinement 3.
+- New RM paths are about 2× faster than native via the two-lane derived plan. TILE fp32, block and height forms tie with native; no case loses.
+- Next would be a second lane for the bandwidth-bound TILE fp32 / block DRAM forms. Not tried because they already tie native, and the RM measurements show a lane only pays where the per-write issue cost binds.
