@@ -21,6 +21,8 @@ REPO = EXABOX.parents[2]
 DATA = json.loads((Path(__file__).parent / "superset_66874.json").read_text())
 ROOTS = (EXABOX, REPO / "tests/ttnn/unit_tests/operations/ccl/blackhole_CI/galaxy")
 OPT_RE = re.compile(r"""["'](--[a-z][a-z0-9-]+)["']""")
+# Files whose options are checked in the file itself: a runner option that moved to another file is not the runner's.
+OWN_PARSER_FILES = ("health_check_test_suite/diag_runner.py", "galaxy/chunk_load.py", "galaxy/chunk_sched.py")
 KINDS = {"relocated", "test_renamed", "not_a_check"}
 
 
@@ -55,11 +57,21 @@ def _scan() -> tuple[set[str], set[str], set[str]]:
 NAMES, OPTS, TESTS = _scan()
 
 
+REPO_ROOT = EXABOX.parents[2]
+
+
+def _own_opts(path: str) -> set[str] | None:
+    """The options quoted in the file itself, None when that file is gone (its options are then looked for anywhere)."""
+    f = REPO_ROOT / path
+    return set(OPT_RE.findall(f.read_text(errors="ignore"))) if f.is_file() else None
+
+
 def _missing() -> list[str]:
     out = []
     for path, v in DATA["files"].items():
         out += [f"{path}::{n}" for n in v["names"] if n not in NAMES]
-        out += [f"{path}::{o}" for o in v["options"] if o not in OPTS]
+        own = _own_opts(path) if path.endswith(OWN_PARSER_FILES) else None
+        out += [f"{path}::{o}" for o in v["options"] if o not in (OPTS if own is None else own)]
     return out
 
 

@@ -253,6 +253,7 @@ def run(
     qc=None,
     pre_s=0.0,
     warm_s=0.0,
+    pre_done=None,
     after=None,
     fast=None,
     hang_stop=False,
@@ -262,7 +263,8 @@ def run(
     per-chip dict; row(**kw) writes a row; extra(k), if given, is the chunk row's "load" (chunk_load.py: heavy op,
     run-ahead, checks, fallbacks). qc, if given (quiet_clock.QuietClock): each quiet counts from every chip
     at <= 800 MHz, and each chunk after a quiet starts with every chip asked for its busy clock, its clocks in the start
-    row. pre_s: the pre-ramp before chunk 1 (module doc). after(k), if given, runs after chunk k's verify row and before its quiet, never inside a burst (for
+    row. pre_s: the pre-ramp before chunk 1 (module doc); pre_done(start, end)'s dict goes in its end row as
+    "topup". after(k), if given, runs after chunk k's verify row and before its quiet, never inside a burst (for
     chunk_load.py's G3 readback). fast, if given (FastPoll), starts its window with each chunk's start row. Returns launches done.
     """
     gate = gate or Gate()
@@ -276,10 +278,12 @@ def run(
         p0 = clock()
         p1 = None
         n = 0
+        top = None
         row(event="preramp", k=-1, start=round(p0, 3), pre_s=pre_s, warm_s=warm_s)
         for lap, secs in enumerate((pre_s, warm_s)):
             if lap:
                 p1 = clock()
+                top = pre_done(p0, p1) if pre_done else None
             end = clock() + secs
             while clock() < end and not stop():
                 beat(f"launch {i}")
@@ -294,6 +298,7 @@ def run(
             end=round(clock(), 3),
             measured=[round(p0, 3), round(p1 if p1 is not None else clock(), 3)],
             launches=n,
+            **({"topup": top} if top is not None else {}),
         )
         quieted = False
     for k, chunk_s in enumerate(chunks_s):
@@ -1098,6 +1103,25 @@ def timing_text(t):
     )
 
 
+def topup_text(t):
+    """The pre-ramp's top-up (chunk_load.py's TopUp.info()): which chips got more heavy ops per burst, and why."""
+    if not isinstance(t, dict):
+        return "top-up not run"
+    if t.get("why"):
+        return f"top-up off: {t['why']}"
+    if not t.get("chips"):
+        return f"top-up: none needed ({t.get('at_limit', '?')}/{t.get('measured', '?')} chips at their power or current limit)"
+    f = lambda v: "?" if v is None else f"{v:.0f}"  # noqa: E731
+    return (
+        f"top-up on {len(t['chips'])} chip(s) below their limit ({t.get('at_limit', '?')}/{t.get('measured', '?')} at it), "
+        f"{t.get('op', 'heavy matmul')} per {t.get('steps', '?')}-op burst: "
+        + ", ".join(
+            f"{c['bdf']} (tray {c.get('tray') or '?'}) +{c['extra']} at {f(c.get('power_w'))}/{f(c.get('tdp_w'))} W"
+            for c in t["chips"]
+        )
+    )
+
+
 def load_line(r, n, power, quiet=None, psu=None, telem=None):
     """One LOAD line per chunk row: the trays' summed kW at the step
     (the first 10 s after the quiet), the chunk mean and the idle just before, from the BMC tray power poll; TFLOP/s per
@@ -1152,6 +1176,8 @@ def load_line(r, n, power, quiet=None, psu=None, telem=None):
         s += f", {ld['run_ahead']}"
     if ld.get("concurrent"):
         s += f", {ld['concurrent']}"
+    if ld.get("topup"):  # more heavy ops on the chips the pre-ramp found below their limit
+        s += f", {ld['topup']}"
     if ld.get("checks") is not None:
         s += f", {ld['checks']} numeric checks ({ld.get('checks_per_launch', '?')} per launch)"
     if ld.get("heavy_blocks"):  # minimal_matmul on smaller blocks that fit L1: still minimal_matmul, no fallback
@@ -1239,10 +1265,13 @@ def report(rows, power=None, psu=None, telem=None, fast=None):
             else:  # too long for one line (4x8): the head, then one line per tray
                 out.append(head + "; chips by tray:")
                 out += [f"CHUNK WARN part {p} off, {t}: {b}" for t, b in trays]
-        elif r.get("event") == "preramp_end":  # the uncounted full-load pre-ramp
+        elif r.get("event") == "preramp_end":  # the uncounted full-load pre-ramp and the top-up it chose
             out.append(
                 f"PRERAMP before chunk 1/{n} (not counted): {hms(r['start'])}-{hms(r['end'])}, "
-                f"{r['end'] - r['start']:.0f} s, {r.get('launches', 0)} launches" + pw(r)
+                f"{r['end'] - r['start']:.0f} s, {r.get('launches', 0)} launches"
+                + pw(r)
+                + "; "
+                + topup_text(r.get("topup"))
             )
     out += psu_drops(psu or [], rows, n)
     chips = numeric(rows)

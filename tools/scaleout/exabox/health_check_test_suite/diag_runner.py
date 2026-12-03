@@ -88,7 +88,7 @@ from diag.sys_triage import SYS_TRIAGE_BIN, run_sys_triage  # noqa: E402
 from diag.triage import TRIAGE_DIR_ENV, TRIAGE_SUBDIR, default_triage_dir, run_triage  # noqa: E402
 from diag.verdict import attribute_causes, verdict_lines  # noqa: E402
 from tiers import (
-    BUSBAR_STEPS,
+    default_steps,
     DEPRECATED_TIER_ALIASES,
     STEPS,
     TIERS,
@@ -96,6 +96,35 @@ from tiers import (
     select_tests,
     stage_config,
 )  # noqa: E402
+
+
+# The bus-bar parts' knobs as options (the former galaxy-load options): option, busbar_parts knob, type, what it sets.
+BUSBAR_CLI_KNOBS = (
+    ("--heavy-s", "heavy_s", int, "seconds of DIDT ops"),
+    ("--heavy-n", "heavy_n", int, "heavy ops per launch"),
+    ("--heavy-x-s", "x_s", int, "seconds at the end that also run the extra DIDT ops"),
+    ("--burst-gap-ms", "gap_ms", int, "pause after each burst of heavy ops, ms"),
+    ("--trays", "trays", str, "load only these trays, 1-4 comma-separated"),
+)
+
+
+def _cli_knobs(args) -> dict:
+    return {k: getattr(args, k) for _, k, _, _ in BUSBAR_CLI_KNOBS if getattr(args, k, None) is not None}
+
+
+def _with_cli_knobs(args, chosen) -> str:
+    """The stage config text with the bus-bar knob options merged into its busbar_parts (the tier's own mode when it
+    names none); the options need a tier with a bus-bar load and no busbar_steps of the caller's."""
+    cfg = json.loads(args.stage_config.read_text()) if args.stage_config else {}
+    knobs = _cli_knobs(args)
+    if knobs:
+        bp = cfg.get("busbar_parts") or chosen.load_mode
+        if not chosen.load_mode or "busbar_steps" in cfg or not bp:
+            raise ValueError(
+                f"{', '.join(o for o, k, _, _ in BUSBAR_CLI_KNOBS if k in knobs)}: need a tier with a bus-bar load and no busbar_steps"
+            )
+        cfg["busbar_parts"] = {**({"mode": bp} if isinstance(bp, str) else bp), **knobs}
+    return json.dumps(cfg)
 
 
 def build_diag_arg_parser() -> argparse.ArgumentParser:
@@ -247,6 +276,8 @@ def build_diag_arg_parser() -> argparse.ArgumentParser:
         metavar="FILE",
         help="A JSON object of the caller's knobs, each optional (HEALTH_CHECK.md, Stage config).",
     )
+    for opt, knob, typ, what in BUSBAR_CLI_KNOBS:
+        ap.add_argument(opt, dest=knob, type=typ, metavar="V", help=f"The bus-bar parts' {what} (busbar_parts knob {knob}).")
     ap.add_argument("--output", type=Path, default=Path("diag_report.json"))
     ap.add_argument("--snapshot-out", type=Path, default=Path("/tmp/diag_snapshot.json"))
     return ap
@@ -464,7 +495,7 @@ def run_diag(
         own = (stage_config or {}).get("busbar_steps")
         plan, picked = select_tests(plan, tests, own)
         if picked:
-            full = own or BUSBAR_STEPS[plan.load_mode]
+            full = own or default_steps(plan.load_mode)
             busbar_steps = tuple(s for s in full if s.name in picked)
         log(f"--tests: running {', '.join(plan.tests) or 'no tests'}")
     if stage_order is not None:
@@ -718,7 +749,7 @@ def run_diag(
         else:
             _start("busbar")
             steps = (
-                busbar_steps if busbar_steps is not None else cfg.get("busbar_steps") or BUSBAR_STEPS[plan.load_mode]
+                busbar_steps if busbar_steps is not None else cfg.get("busbar_steps") or default_steps(plan.load_mode)
             )
             _guarded(
                 busbar_phase,
@@ -1030,11 +1061,11 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _exit_on_sigterm)
     ap = build_diag_arg_parser()
     args = ap.parse_args()
+    chosen = TIERS[DEPRECATED_TIER_ALIASES.get(args.tier, args.tier)]
     try:
-        cfg = stage_config(args.stage_config.read_text()) if args.stage_config else None
+        cfg = stage_config(_with_cli_knobs(args, chosen)) if args.stage_config or _cli_knobs(args) else None
     except (OSError, ValueError) as e:
         ap.error(str(e))
-    chosen = TIERS[DEPRECATED_TIER_ALIASES.get(args.tier, args.tier)]
     if args.stage_order is not None:
         try:
             chosen = select_stages(chosen, args.stage_order)

@@ -99,9 +99,22 @@ class TestGtestGrading(unittest.TestCase):
         self.assertTrue(check.details.startswith("not run: skipped: fast dispatch to active ethernet"), check.details)
         self.assertIn("passed=0 failed=0 skipped=1", check.details)
 
+    def test_a_target_where_nothing_ran_is_fail_not_warn(self):
+        import tempfile
+        from diag.device_tests import grade
+
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "x.log"
+            log.write_text("")
+            for rc in (0, 1, 4, 5):  # gtest: no test matched; pytest: rc 5 nothing collected, rc 4 conftest import
+                status, details = grade(rc, 0, 0, log, "d")
+                self.assertEqual(status, FAIL, rc)
+                self.assertTrue(details.startswith("not run: no test matched"), details)
+            self.assertEqual(grade(0, 3, 0, log, "d")[0], PASS)
+
     def test_a_suite_setup_that_throws_is_not_run(self):
         check = self.run_fake(["eth_link_up"], TT_MESH_GRAPH_DESC_PATH="")["eth_link_up"]
-        self.assertEqual(check.status, WARN)
+        self.assertEqual(check.status, FAIL)
         self.assertTrue(check.details.startswith("not run: suite setup failed: Resource busy"), check.details)
 
 
@@ -156,7 +169,7 @@ class TestPytestResult(unittest.TestCase):
 
     def test_a_conftest_that_fails_to_import_is_not_run(self):
         check, _ = self.run_fake(write_result=False, NO_NUMPY="1")
-        self.assertEqual(check.status, WARN)
+        self.assertEqual(check.status, FAIL)
         self.assertTrue(check.details.startswith("not run: ModuleNotFoundError: No module named 'numpy'"))
         self.assertEqual(check.parts, [])
 

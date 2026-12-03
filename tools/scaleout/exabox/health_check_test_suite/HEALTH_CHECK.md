@@ -239,8 +239,7 @@ get the single-Galaxy `TT_MESH_GRAPH_DESC_PATH` unless set: without it every tes
 
 A gtest check passes only if at least one of its test cases passed, as a pytest
 check does. A run that passed and failed nothing (no match, all skipped, suite
-setup or conftest failed) is `not run: <reason>` with the counts: a WARN, but a FAIL
-for a gtest run whose tests all skipped. The verdict names no fault or part for it.
+setup or conftest failed) is `not run: <reason>` with the counts, a FAIL (nothing was tested). The verdict names no part for it.
 A test that started and never ended counts as failed.
 
 `weekly`/`full` add `eth_data_integrity` (DRAM data sent over every link, compared
@@ -366,7 +365,7 @@ pytest invocations themselves are `TESTS` / `BENCHES` / `PYTESTS` in `diag/devic
 ## Bus-bar stage
 
 After the tests, `daily`, `weekly` and `full` run `diag/busbar.py`, the steps of `BUSBAR_STEPS[load_mode]` in
-`tiers.py` (smoke ~0.5 min, plain ~22 min, full ~46 min; same loads, different lengths): metal's didt max-util and
+`tiers.py`, then the five parts of `tiers.parts_plan(load_mode)` (named `part_<name>`; `tiers.default_steps`). The steps alone take smoke ~0.5 min, plain ~22 min, full ~46 min; the parts add ~1.2, ~19.4 and ~56.8 min (totals ~1.7, ~41, ~102 min; same loads, different lengths). Metal's didt max-util and
 didt matmul (the `diag.xchip` plugin names a chip whose output differs from the rest), the all-gather matmul, PCIe
 bandwidth, and the power virus through `--hook` (else a SKIP). The bricks are read once at idle (under 12.1 V is a
 WARN); a thread polls the tray HSCs every 2 s under the shared I2C lock (a trip not set before the stage is a FAIL).
@@ -403,7 +402,7 @@ the run before any stage (`tiers.stage_config`):
   link fault (`busbar_link_fault`, F12) when its `rows.jsonl` chunk-end verify names CCL parts (`h3`, `h3-ref`) alone,
   every chunk's bad parts joined per chip, or a CCL or hang error is in the part's own last 40 log lines (before the
   readbacks); a chip that fails a chip-local part is not one, and a part that fails otherwise keeps `busbar_<name>`.
-- `busbar_parts`: `smoke`, `plain` or `full`, instead of `busbar_steps`: the tier's steps become the five parts of
+- `busbar_parts`: `smoke`, `plain` or `full` (the tier's own mode when `--heavy-s`, `--heavy-n`, `--heavy-x-s`, `--burst-gap-ms` or `--trays` set its knobs from the command line), instead of `busbar_steps`: the tier's steps become the five parts of
   `tiers.parts_plan` for that mode (`qb`, `mix`, `step`, `heavy`, `code`); or an object of that `mode` and
   `tiers.PART_KNOBS` (lengths, ops, trays, order with the hook steps' bare names and their `hook_s` seconds). Each part step writes
   `busbar_<name>.json` (`ok`, `hung`, `link_fault`, `fails`) before its `after` hook call.

@@ -34,6 +34,7 @@ sys.path.insert(0, str(SUITE_DIR))
 from diag import resets  # noqa: E402
 from tiers import (
     BUSBAR_STEPS,
+    default_steps,
     DEPRECATED_TIER_ALIASES,
     STEPS,
     TIERS,
@@ -577,7 +578,7 @@ class TestStageConfig(unittest.TestCase):
         self.assertEqual(run_busbar.call_args.args[1], (Step("mu", 5, "max_util", 60),))
         with mock.patch.object(diag_runner, "run_busbar") as run_busbar:
             run_weekly()
-        self.assertEqual(run_busbar.call_args.args[1], diag_runner.BUSBAR_STEPS[TIERS["weekly"].load_mode])
+        self.assertEqual(run_busbar.call_args.args[1], default_steps(TIERS["weekly"].load_mode))
 
     def test_live_end_delay_sleeps_end_delay_s(self):
         import diag_runner
@@ -755,11 +756,24 @@ class TestSelectTests(unittest.TestCase):
         self.assertIn("not in this tier", str(cm.exception))
 
     def test_another_modes_bus_bar_step_is_refused(self):
-        cross = next(s for s in STEPS if s not in [x.name for x in BUSBAR_STEPS["smoke"]])
+        cross = next(s for s in STEPS if s not in [x.name for x in default_steps("smoke")])
         with self.assertRaises(ValueError) as cm:
             select_tests(TIERS["daily"], f"busbar_{cross}")
         self.assertIn("not in this tier", str(cm.exception))
         self.assertNotIn(f"busbar_{cross}", str(cm.exception).split("it runs:")[1])
+
+    def test_every_loaded_tier_runs_the_galaxy_parts_by_default(self):
+        from tiers import PARTS, parts_plan
+
+        for name, tier in TIERS.items():
+            if not tier.load_mode:
+                continue
+            steps = default_steps(tier.load_mode)
+            self.assertEqual(steps[: len(BUSBAR_STEPS[tier.load_mode])], BUSBAR_STEPS[tier.load_mode])
+            self.assertEqual([s.name for s in steps[-len(PARTS) :]], [f"part_{p}" for p in PARTS], name)
+            self.assertEqual([s.argv for s in steps[-len(PARTS) :]], [s.argv for s in parts_plan(tier.load_mode)])
+            _, picked = select_tests(tier, "busbar_part_mix")
+            self.assertEqual([s for s in picked], ["part_mix"])
 
 
 if __name__ == "__main__":

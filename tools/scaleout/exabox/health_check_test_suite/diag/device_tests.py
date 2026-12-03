@@ -215,7 +215,7 @@ def fault_parts(lines) -> tuple[list[str], list[str]]:
 
 
 def grade(rc: int, passed: int, failed: int, log_path: Path, details: str) -> tuple[str, str]:
-    """PASS, FAIL, or WARN "not run" (why, from its log) if it passed and failed nothing."""
+    """PASS or FAIL; a target where nothing passed or failed is a FAIL "not run" (why, from its log): nothing was tested."""
     if passed or failed or rc not in (0, 1, 4, 5):
         return (PASS if rc == 0 and not failed else FAIL), details
     try:
@@ -229,7 +229,7 @@ def grade(rc: int, passed: int, failed: int, log_path: Path, details: str) -> tu
             reasons.append(f"skipped: {msg or line}")
         elif line.startswith("E   "):
             reasons.append(line[4:].strip())
-    return WARN, f"not run: {(reasons or ['no test matched'])[0]} {details}"
+    return FAIL, f"not run: {(reasons or ['no test matched'])[0]} {details}"
 
 
 def name_faults(log_path: Path, details: str, data: dict, hits=()) -> tuple[str, list[str]]:
@@ -649,8 +649,6 @@ def run_tests(
             f"filter={filt} rc={rc} dur={dt:.1f}s passed={passed} failed={failed} skipped={skipped} log={log_path}"
         )
         status, details = grade(rc, passed, failed, log_path, details)
-        if details.startswith("not run: skipped:"):
-            status = FAIL  # nothing was tested; the verdict blames no part for a test that did not run
         suffix = f"({dt:.1f}s)"
         if status != PASS:
             suffix += f"  passed={passed} failed={failed} skipped={skipped}"

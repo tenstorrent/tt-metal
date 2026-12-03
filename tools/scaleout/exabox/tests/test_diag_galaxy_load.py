@@ -576,7 +576,7 @@ class TestLinks(unittest.TestCase):
         def fake_busbar(tt_metal, steps, phase, bmc, hook, dry_run, logs_dir, gdir=None, **over):
             got["order"].append("busbar")
             got["steps"] = tuple(s.name for s in steps)
-            got["mode"] = next((m for m, own in tiers.BUSBAR_STEPS.items() if all(s in own for s in steps)), None)
+            got["mode"] = next((m for m in tiers.BUSBAR_STEPS if all(s in tiers.default_steps(m) for s in steps)), None)
             if busbar_stub:
                 return busbar_stub(phase)
             name = busbar.BUSBAR_LINK_FAULT if busbar_fails else "busbar_qb"
@@ -1001,7 +1001,7 @@ class TestLinks(unittest.TestCase):
 
     # covered by: tiers.select_tests (bus-bar steps are named by the tier's own: busbar_<step>, busbar for all)
     def test_tests_filter_runs_only_the_named_tests(self):
-        names = lambda mode: tuple(s.name for s in tiers.BUSBAR_STEPS[mode])  # noqa: E731
+        names = lambda mode: tuple(s.name for s in tiers.default_steps(mode))  # noqa: E731
         got = self._run_load("weekly", tests="links")
         self.assertEqual(got["order"], ["links"])
         got = self._run_load("weekly", tests="busbar_burst1")

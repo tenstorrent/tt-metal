@@ -326,6 +326,13 @@ def parts_plan(mode: str, **over) -> tuple[Step, ...]:
     return tuple(by.get(m) or Step(m, q, f"hook:{m}", ov.get("hook_s", {}).get(m, 0)) for m in order)
 
 
+def default_steps(mode: str) -> tuple[Step, ...]:
+    """The bus-bar steps a tier runs by default: BUSBAR_STEPS[mode], then the galaxy programs' parts of parts_plan(mode)
+    (named part_<name>, as `step` is also a BUSBAR_STEPS name). A caller's stage config busbar_steps/busbar_parts
+    replaces them."""
+    return (*BUSBAR_STEPS[mode], *(s._replace(name=f"part_{s.name}") for s in parts_plan(mode)))
+
+
 _WEEKLY = Tier(
     resets=("-glx_reset", "-glx_reset", "-glx_reset"),
     tests=(
@@ -431,7 +438,7 @@ DEPRECATED_TIER_ALIASES: dict[str, str] = {
 }
 
 # every bus-bar step name the tiers can run (the union of BUSBAR_STEPS' Step names)
-STEPS = tuple(dict.fromkeys(s.name for steps in BUSBAR_STEPS.values() for s in steps))
+STEPS = tuple(dict.fromkeys(s.name for m in BUSBAR_STEPS for s in default_steps(m)))
 
 
 def select_tests(tier: Tier, only: str, steps: tuple[Step, ...] | None = None) -> tuple[Tier, tuple[str, ...]]:
@@ -443,7 +450,7 @@ def select_tests(tier: Tier, only: str, steps: tuple[Step, ...] | None = None) -
     not run is a ValueError that lists what it does run. Naming no bus-bar step turns the bus-bar stage off (load_mode
     ""). The retest keeps only the picked tests' runs."""
     names = [n for n in only.replace(" ", "").split(",") if n]
-    own = tuple(s.name for s in (steps or BUSBAR_STEPS[tier.load_mode])) if tier.load_mode else ()
+    own = tuple(s.name for s in (steps or default_steps(tier.load_mode))) if tier.load_mode else ()
     named = ("busbar", *(f"busbar_{s}" for s in own)) if own else ()
     fw = ("firmware_reads",) if tier.firmware_reads else ()
     pairs = ("links",) if tier.links else ()

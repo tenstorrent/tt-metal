@@ -96,89 +96,35 @@
    "test": "test_sweep_reset_says_why_it_skips",
    "why": "the reset before the links sweep is diag_runner._links_reset"
   },
-  "tools/scaleout/exabox/health_check_test_suite/galaxy/chunk_load.py::--topup-gain": {
-   "by": "HEAVY_OPS",
-   "kind": "not_a_check",
-   "test": null,
-   "why": "load top-up (raise the load toward a power target) and test-only TRAY_INJECT readbacks; 67606 keeps the fixed load, no re-tuning; none of these judges a chip"
-  },
-  "tools/scaleout/exabox/health_check_test_suite/galaxy/chunk_load.py::--topup-limits": {
-   "by": "HEAVY_OPS",
-   "kind": "not_a_check",
-   "test": null,
-   "why": "load top-up (raise the load toward a power target) and test-only TRAY_INJECT readbacks; 67606 keeps the fixed load, no re-tuning; none of these judges a chip"
-  },
-  "tools/scaleout/exabox/health_check_test_suite/galaxy/chunk_load.py::--topup-telem": {
-   "by": "HEAVY_OPS",
-   "kind": "not_a_check",
-   "test": null,
-   "why": "load top-up (raise the load toward a power target) and test-only TRAY_INJECT readbacks; 67606 keeps the fixed load, no re-tuning; none of these judges a chip"
-  },
-  "tools/scaleout/exabox/health_check_test_suite/galaxy/chunk_load.py::TU": {
-   "by": "HEAVY_OPS",
-   "kind": "not_a_check",
-   "test": null,
-   "why": "load top-up (raise the load toward a power target) and test-only TRAY_INJECT readbacks; 67606 keeps the fixed load, no re-tuning; none of these judges a chip"
-  },
-  "tools/scaleout/exabox/health_check_test_suite/galaxy/chunk_load.py::TopUp": {
-   "by": "HEAVY_OPS",
-   "kind": "not_a_check",
-   "test": null,
-   "why": "load top-up (raise the load toward a power target) and test-only TRAY_INJECT readbacks; 67606 keeps the fixed load, no re-tuning; none of these judges a chip"
-  },
-  "tools/scaleout/exabox/health_check_test_suite/galaxy/chunk_load.py::coord": {
-   "by": "HEAVY_OPS",
-   "kind": "not_a_check",
-   "test": null,
-   "why": "load top-up (raise the load toward a power target) and test-only TRAY_INJECT readbacks; 67606 keeps the fixed load, no re-tuning; none of these judges a chip"
-  },
-  "tools/scaleout/exabox/health_check_test_suite/galaxy/chunk_load.py::flops": {
-   "by": "HEAVY_OPS",
-   "kind": "not_a_check",
-   "test": null,
-   "why": "load top-up (raise the load toward a power target) and test-only TRAY_INJECT readbacks; 67606 keeps the fixed load, no re-tuning; none of these judges a chip"
-  },
   "tools/scaleout/exabox/health_check_test_suite/galaxy/chunk_load.py::inj_check": {
    "by": "HEAVY_OPS",
    "kind": "not_a_check",
    "test": null,
-   "why": "load top-up (raise the load toward a power target) and test-only TRAY_INJECT readbacks; 67606 keeps the fixed load, no re-tuning; none of these judges a chip"
+   "why": "test-only TRAY_INJECT readbacks; none of these judges a chip"
   },
   "tools/scaleout/exabox/health_check_test_suite/galaxy/chunk_load.py::inj_loc": {
    "by": "HEAVY_OPS",
    "kind": "not_a_check",
    "test": null,
-   "why": "load top-up (raise the load toward a power target) and test-only TRAY_INJECT readbacks; 67606 keeps the fixed load, no re-tuning; none of these judges a chip"
+   "why": "test-only TRAY_INJECT readbacks; none of these judges a chip"
   },
   "tools/scaleout/exabox/health_check_test_suite/galaxy/chunk_load.py::inj_rc": {
    "by": "HEAVY_OPS",
    "kind": "not_a_check",
    "test": null,
-   "why": "load top-up (raise the load toward a power target) and test-only TRAY_INJECT readbacks; 67606 keeps the fixed load, no re-tuning; none of these judges a chip"
+   "why": "test-only TRAY_INJECT readbacks; none of these judges a chip"
   },
   "tools/scaleout/exabox/health_check_test_suite/galaxy/chunk_load.py::inj_read": {
    "by": "HEAVY_OPS",
    "kind": "not_a_check",
    "test": null,
-   "why": "load top-up (raise the load toward a power target) and test-only TRAY_INJECT readbacks; 67606 keeps the fixed load, no re-tuning; none of these judges a chip"
-  },
-  "tools/scaleout/exabox/health_check_test_suite/galaxy/chunk_load.py::quiesce": {
-   "by": "HEAVY_OPS",
-   "kind": "not_a_check",
-   "test": null,
-   "why": "load top-up (raise the load toward a power target) and test-only TRAY_INJECT readbacks; 67606 keeps the fixed load, no re-tuning; none of these judges a chip"
+   "why": "test-only TRAY_INJECT readbacks; none of these judges a chip"
   },
   "tools/scaleout/exabox/health_check_test_suite/galaxy/chunk_sched.py::kw_why_line": {
    "by": "report",
    "kind": "not_a_check",
    "test": null,
-   "why": "report text for the top-up; no top-up in 67606"
-  },
-  "tools/scaleout/exabox/health_check_test_suite/galaxy/chunk_sched.py::topup_text": {
-   "by": "report",
-   "kind": "not_a_check",
-   "test": null,
-   "why": "report text for the top-up; no top-up in 67606"
+   "why": "explanation text under a LOAD line when a chunk's box kW is under 12 (power-limit ceiling or stall); it judges no chip, and the bus-bar stage sets CHUNK_KW_TARGET=0 (kW is not its target)"
   },
   "tools/scaleout/exabox/health_check_test_suite/galaxy/code_readback.py::_inject": {
    "by": "want",
@@ -761,8 +707,12 @@
     "--bmc-ip",
     "--bmc-password",
     "--bmc-user",
+    "--burst-gap-ms",
     "--dry-run",
     "--erisc-elf-dir",
+    "--heavy-n",
+    "--heavy-s",
+    "--heavy-x-s",
     "--input-snapshot",
     "--output",
     "--qsfp-descriptor",
@@ -779,6 +729,7 @@
     "--sys-triage-path",
     "--tests",
     "--tier",
+    "--trays",
     "--triage-dir",
     "--triage-gating",
     "--tt-metal-path",
