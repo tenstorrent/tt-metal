@@ -1,0 +1,26 @@
+Task #1187: weight-cache leaves (written 19:10 PST 2026-12-02, before any job)
+
+Reused, read only, through one link each under /home/smarton/fasth3/data/t1187/dit_cache/minimax-h3/ (the link's own
+folder is ours, so lock files land there, never in the owner's folder):
+  /home/sulphur/tt_dit_cache/minimax-h3/minimax-h3/text_encoder/TP4_0_SP8_1_mesh4x8_bf16_FSDP
+  /home/sulphur/tt_dit_cache/minimax-h3/minimax-h3/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3/TP1_0_mesh4x8_fp32
+  /home/sulphur/tt_dit_cache/minimax-h3/minimax-h3/vision_tower/TP4_0_SP8_1_mesh4x8_bf16_c219b85170ae1
+  /home/smarton/fasth3/data/t828/dit_cache/minimax-h3/vae_decoder_t7_h16_w16_pxdenorm/TP1_0_mesh4x8_fp32_c42e2d98bd5de
+
+Reused by copy (237 M, 167 files; its owners are task data folders that end 2026-12-04, so a link could break mid-task):
+  /home/smarton/fasth3/data/t1183/dit_cache/minimax-h3/vae_encoder_t1_h256_w256_taps1_pxnorm_cin14c8c9dc/TP1_0_mesh4x8_fp32_cc8aae6680162
+  -> /home/smarton/fasth3/data/t1187/dit_cache/minimax-h3/vae_encoder_t1_h256_w256_taps1_pxnorm_cin14c8c9dc/TP1_0_mesh4x8_fp32_cc8aae6680162
+  This is the float32 start-frame encoder ltx-rt runs by default since 07d96d4d2f21. Jobs 142 and 156 ran the
+  bfloat16 one (vae_encoder_t1_h256_w256_taps1_pxnorm_bfloat16_cin40278e44), which today's tip no longer loads.
+
+No leaf to reuse for the Sulphur 3 transformer: a find (depth 4) under /home/smarton/fasth3/data and
+/home/sulphur/tt_dit_cache for comfy_pruned_s3* found none (task #1140's was removed at its hand-off). So this task
+builds ONE new leaf, in its first job, by the tree's own load path:
+  /home/smarton/fasth3/data/t1187/dit_cache/minimax-h3/comfy_pruned_s3_40225724328_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16
+  (62-63 G; from /home/smarton/models/sulphur-3/s3.safetensors, 40225724328 bytes; removed at this task's hand-off).
+The four matmul switches, the step cache, AdaLN precompute and the VAE decoder fidelity are read at build or request
+time, not when the weights are converted, so every arm of this task reads this one leaf.
+
+Not a weight leaf, also reused by copy: the kernel cache /home/smarton/fasth3/data/t1140/jit-tip (the build
+e73131f2687c of tt-project/worktrees/t1140-land, whose ttnn and tt_metal sources equal today's ltx-rt tip
+b6a77fd244e6) -> /home/smarton/fasth3/data/t1187/jit-tip.
