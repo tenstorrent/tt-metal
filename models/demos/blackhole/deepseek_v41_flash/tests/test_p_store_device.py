@@ -263,7 +263,9 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     store_api.install(prev)
     srcs = [L for L in (2, 8, 14, 20) if L in LAYERS]
     nch = len(_chunks())
-    assert res["store"]["latent_writes"] == len(srcs) * nch and res["store"]["key_writes"] == len(srcs) * nch, res["store"]
+    assert res["store"]["latent_writes"] == len(srcs) * nch and res["store"]["key_writes"] == len(srcs) * nch, res[
+        "store"
+    ]
     logger.info(f"PSTORE {ID}: run B done ({res['run_b_s']} s), store {res['store']}")
     if MODE == "mock":
         logger.info(f"PSTORE_RESULT {ID}: BUILD_OK (mock: every program of P + the store built and enqueued)")
@@ -341,10 +343,36 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         rings[L] = eq
         ok &= eq == C_
     res["rings_bit_equal_cols"] = rings
+    sb.free()
+    # ---- latency (user rule 2026-12-03): PSTORE_REPS (>= 3) reps of each mode, PIPELINED (no per-chunk sync, one sync at the end of the
+    # request), wall ms a chunk = request wall / chunks; a fresh state each rep, the store re-bound (no key capture: the timed path)
+    store.write_keys = orig
+    reps = max(3, int(os.environ.get("PSTORE_REPS", "3")))
+    lat_ms = {"slab": [], "paged": []}
+    for _ in range(reps):
+        for mode in ("slab", "paged"):
+            monkeypatch.setenv("DS41_STORE", mode)
+            settings.refresh()
+            st_ = model.new_state(MAXSEQ)
+            if mode == "paged":
+                store_api.install(store)
+                store.bind(USER, None, 0, NTOK)
+            model.sync()
+            t = time.perf_counter()
+            _run(model, tokens, st_, store=store if mode == "paged" else None)  # (ends with model.sync())
+            lat_ms[mode].append(1e3 * (time.perf_counter() - t) / len(_chunks()))
+            if mode == "paged":
+                store.finish()
+                store_api.install(None)
+            st_.free()
+    med = {k: round(sorted(v)[len(v) // 2], 2) for k, v in lat_ms.items()}
+    res["latency_ms_per_chunk_pipelined"] = dict(
+        median=med, reps={k: [round(x, 2) for x in v] for k, v in lat_ms.items()}
+    )
+    res["store_overhead_pct"] = round(100.0 * (med["paged"] - med["slab"]) / med["slab"], 2)
     res["ok"] = bool(ok)
     json.dump(res, open(os.path.join(OUT, f"pstore_{ID}.json"), "w"), indent=1, default=str)
     logger.info(f"PSTORE_RESULT {ID}: ok={ok} {json.dumps(res, default=str)}")
-    sb.free()
     store.free()
     assert ok, res
 
@@ -357,14 +385,17 @@ GEOM = os.environ.get("P7_GEOM", "/mnt/tt-data/ssinghal/dsv4-logs/program/relpf/
 
 
 @pytest.mark.parametrize(
-    "mesh_device, device_params", [pytest.param((R_, C_), _params(), id=f"time-{R_}x{C_}")], indirect=["mesh_device", "device_params"]
+    "mesh_device, device_params",
+    [pytest.param((R_, C_), _params(), id=f"time-{R_}x{C_}")],
+    indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.timeout(7200)
 def test_p_store_time(mesh_device, device_params, monkeypatch):
     """PInProc (P7_P_LAYERS, default 21 under DS41_DECODER_SKIP=decode) on prompt u<PSTORE_TUSER> at cap = floor512(n - 2560), one boot:
     'store' = prefill_store (DS41_STORE=paged: the store's writes, no export, no per-chunk sync, ids from the request), 'noexp' = today's driver
     with P7_P_NOEXPORT=1 + ids from the request (audit-p H1 'both' = 73.1 ms/chunk [M]): the difference is the store's per-chunk cost.
-    The rel7 side is standalone (pool + production-layout key slabs at TMAXSEQ, one user); P7_P_PASSES-like order store, noexp, store."""
+    The rel7 side is standalone (pool + production-layout key slabs at TMAXSEQ, one user); P7_P_PASSES-like order store, noexp, store.
+    """
     from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
     from models.demos.deepseek_v41_flash_d_p.tt.settings import settings
     from pf_two_node.p7_inproc import PInProc
@@ -383,9 +414,20 @@ def test_p_store_time(mesh_device, device_params, monkeypatch):
     warm = min(cap, 3 * P.chunk)
     t = P.prefill_store(7399, ids[: warm + 1], warm, store, user=USER)
     logger.info(f"PSTORE_TIME warm-up {t}")
-    for name in ("store", "noexp", "store_sc16", "store2"):
-        monkeypatch.setenv("PONE_STORE_SCATTER_CORES", "16" if name == "store_sc16" else "64")
-        if name == "noexp":
+    # (user rule 2026-12-03: median of >= 3 reps; pipelined = no per-chunk sync (compute_s / chunks, one sync after the chunks), synced =
+    #  P7_P_CHUNK_TIMES=1 (a sync after every chunk: the chunk's device time alone, median over the chunks of a rep))
+    reps = max(3, int(os.environ.get("PSTORE_REPS", "3")))
+    order = [(n, r_) for r_ in range(reps) for n in ("store", "noexp", "store_sc16")]
+    order += [(n, r_) for r_ in range(reps) for n in ("store_synced", "noexp_synced")]
+    for name0, rep in order:
+        name = f"{name0}#{rep}"
+        synced = name0.endswith("_synced")
+        if synced:
+            monkeypatch.setenv("P7_P_CHUNK_TIMES", "1")
+        else:
+            monkeypatch.delenv("P7_P_CHUNK_TIMES", raising=False)
+        monkeypatch.setenv("PONE_STORE_SCATTER_CORES", "16" if name0 == "store_sc16" else "64")
+        if name0.startswith("noexp"):
             monkeypatch.setenv("DS41_STORE", "slab")
             monkeypatch.setenv("P7_P_NOEXPORT", "1")
             settings.refresh()
@@ -395,9 +437,19 @@ def test_p_store_time(mesh_device, device_params, monkeypatch):
             settings.refresh()
         else:
             tm = P.prefill_store(7400, ids[: cap + 1], cap, store, user=USER)
-        tm["ms_per_chunk"] = round(1e3 * tm["compute_s"] / tm["chunks"], 2)
+        if synced:
+            cm = sorted(tm["chunk_ms"])
+            tm["ms_per_chunk"] = round(cm[len(cm) // 2], 2)  # (median chunk, synced)
+        else:
+            tm["ms_per_chunk"] = round(1e3 * tm["compute_s"] / tm["chunks"], 2)
         res["passes"][name] = tm
         logger.info(f"PSTORE_TIME {name}: {tm}")
+    meds = {}
+    for name0 in ("store", "noexp", "store_sc16", "store_synced", "noexp_synced"):
+        v = sorted(res["passes"][f"{name0}#{r_}"]["ms_per_chunk"] for r_ in range(reps))
+        meds[name0] = dict(median=v[len(v) // 2], reps=v)
+    res["median_ms_per_chunk"] = meds
     json.dump(res, open(os.path.join(OUT, f"pstore_time_u{TUSER}.json"), "w"), indent=1, default=str)
-    logger.info(f"PSTORE_TIME_RESULT {json.dumps({k: v['ms_per_chunk'] for k, v in res['passes'].items()})} chunks {res['passes']['store']['chunks']}")
+    res_s = json.dumps({k: v["median"] for k, v in meds.items()})
+    logger.info(f"PSTORE_TIME_RESULT {res_s} chunks {res['passes']['store#0']['chunks']}")
     store.free()
