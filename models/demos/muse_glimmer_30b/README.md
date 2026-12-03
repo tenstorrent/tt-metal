@@ -109,7 +109,7 @@ MESH_DEVICE=P300x2 pytest models/demos/muse_glimmer_30b/demo/text_demo.py -k "te
 
 ### Batch 1 (demo)
 
-`test_muse_glimmer_dflash`, 128 new tokens, warm kernel cache. Sampled: temperature 1.0, top-p 0.95, top-k 64 (the checkpoint's generation config). Accepted = tokens per verify round (at most 16). Plain decode is the batch 1 table above.
+`test_muse_glimmer_dflash`, 128 new tokens, warm kernel cache, 4 chips of a QB2 at 160 W (`TT_METAL_TDP_LIMIT_WATTS=160`), trace on, times are host wall clock of the demo (TTFT = first prefill call, tok/s/user from the second verify round on). Greedy is argmax; sampled uses the demo's default seed 0 for the host RNG. Sampled: temperature 1.0, top-p 0.95, top-k 64 (the checkpoint's generation config). Accepted = tokens per verify round (at most 16). Plain decode is the batch 1 table above.
 
 | ISL | TTFT (s) | Greedy tok/s/user | Greedy accepted | Sampled tok/s/user | Sampled accepted | Plain decode tok/s/user |
 |---|---|---|---|---|---|---|
