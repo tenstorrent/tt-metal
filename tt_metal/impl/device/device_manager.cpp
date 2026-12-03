@@ -272,10 +272,9 @@ void DeviceManager::open_devices(const std::vector<ChipId>& device_ids) {
     // May be called again below
     env_impl_.initialize_fabric_config();
 
-    // A mock turns fabric on for dispatch like the board does, so the router and op kernels it builds match the
-    // board's. Emulated devices don't support fabric operations.
-    const bool is_emulated = env_impl_.get_cluster().get_target_device_type() == tt::TargetDevice::Emule;
-    if (any_remote_devices && !is_emulated) {
+    // Mock devices don't support fabric operations
+    bool is_mock = env_impl_.get_cluster().is_mock_or_emulated();
+    if (any_remote_devices && !is_mock) {
         auto fabric_config = ctx_.get_fabric_config();
         if (fabric_config == tt::tt_fabric::FabricConfig::DISABLED) {
             // Keeps an already-published system mesh. set_fabric_config would drop it.
