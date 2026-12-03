@@ -454,6 +454,16 @@ def _clears_capture(fn):
     return run
 
 
+def overall_status(report: dict) -> str:
+    """FAIL, else WARN, else PASS over the phases that gate. A stage that could not run (a setup error, a SKIP) is
+    never a PASS."""
+    gating = [p for p in report["phases"].values() if p.get("gates", True)]
+    if FAIL in [p["status"] for p in gating]:
+        return FAIL
+    setup = any((c.get("data") or {}).get("setup_error") for p in gating for c in p["checks"])
+    return WARN if setup or WARN in [p["status"] for p in gating] else PASS
+
+
 @_clears_capture
 def run_diag(
     tier: str,
@@ -1047,13 +1057,7 @@ def run_diag(
     # and still prints, so its findings are as visible as anyone else's — it
     # simply has no vote, which is the one honest way to carry a tool whose
     # findings are worth recording before they are worth acting on.
-    statuses = [p["status"] for p in report["phases"].values() if p.get("gates", True)]
-    if FAIL in statuses:
-        report["overall_status"] = FAIL
-    elif WARN in statuses:
-        report["overall_status"] = WARN
-    else:
-        report["overall_status"] = PASS
+    report["overall_status"] = overall_status(report)
 
     attribute_causes(report, power_causes)
     report["verdict"] = verdict_lines(report, sorted(resets.KNOWN_DROPPED))

@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import asdict
 from pathlib import Path
 from unittest import mock
 
@@ -381,6 +382,16 @@ class TestRunnerWiring(unittest.TestCase):
         ):
             run_weekly(stage_config=stage_config(cfg))
         return seen
+
+    def test_a_setup_error_is_not_an_overall_pass(self):
+        from diag.model import setup_error
+        from diag_runner import overall_status
+
+        def report(*checks):
+            return {"phases": {"busbar": {"status": "SKIP", "gates": True, "checks": [asdict(c) for c in checks]}}}
+
+        self.assertEqual(overall_status(report(setup_error("busbar_burst1", "didt could not run"))), "WARN")
+        self.assertEqual(overall_status(report()), "PASS")
 
     def test_a_failed_bus_bar_link_check_arms_the_sweep(self):
         for name, fault in (("busbar_link_fault", True), ("busbar_hang", True), ("busbar_uv", False)):

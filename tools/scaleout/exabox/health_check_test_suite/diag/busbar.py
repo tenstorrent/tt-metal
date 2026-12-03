@@ -72,7 +72,7 @@ HANG_ERR = re.compile(r"device timeout|potential hang detected", re.I)
 # A step that could not run for want of a part of the install (an option or test the runtime lacks, a kernel build error).
 SETUP_ERR = re.compile(
     r"unrecognized arguments: [^\n]*|ERROR: (?:file or directory )?not found: [^\n]*"
-    r"|fatal error: [^\n]*No such file or directory|Failed to (?:build|compile)[^\n]*",
+    r"|fatal error: [^\n]*No such file or directory|Failed to (?:build|compile)[^\n]*|No module named [^\n]*",
     re.I,
 )
 LOG_LEVEL = re.compile(r"\| *(info|warning|debug|trace) *\|", re.I)  # a logged line, not an error
@@ -530,7 +530,7 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdi
             _add(phase, BUSBAR + st.name, WARN, f"stopped by SIGTERM at {st.name}")
             call_hook(hook, "after", st.name, "stopped", logs_dir, False, tt_metal)
             break
-        gap = None if name else setup_gap(cmd, proc, text)  # a hook's load has no command of ours
+        gap = None if name or status == "ok" else setup_gap(cmd, proc, text)  # a hook's load has no command of ours
         bad, fault = {} if gap else numeric_faults(text, bdfs), False
         if gap:
             why = f"{st.load} could not run: {gap}"

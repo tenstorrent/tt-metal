@@ -621,7 +621,9 @@ def verdict_lines(report: dict, known_dropped: Collection[int] = ()) -> list[str
     captures = report["phases"].get("captures", {}).get("checks", [])
     lines += [f"Evidence: {_one_line(c, 200)}" for c in captures if c["status"] == WARN]
     lines += setup
-    lines += _tray_lines(list(faults.values()), known_dropped, unread, incomplete, ran)
+    lines += _tray_lines(
+        list(faults.values()), known_dropped, unread, incomplete + ["a setup-error stage"] * bool(setup), ran
+    )
 
     n_fail = sum(c["status"] == FAIL for c in faults.values())
     if n_fail:

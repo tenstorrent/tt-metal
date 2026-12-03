@@ -421,12 +421,18 @@ class TestStage(BusbarCase):
             ("pytest: error: unrecognized arguments: --didt-workload-iterations 51", "--didt-workload-iterations"),
             ("ERROR: file or directory not found: tests/ttnn/test_all_gather_fabric2d.py", "test_all_gather_fabric2d"),
             ("fatal error: fabric/kernels/router_init.hpp: No such file or directory", "router_init.hpp"),
+            ("ModuleNotFoundError: No module named 'ttnn'", "ttnn"),
         ):
             with self.subTest(out=out):
                 self.loads["didt"] = f"print({out!r}); raise SystemExit(4)"
                 _, by = self.run_stage(STEPS[:1])
                 self.assertEqual((by["busbar_burst1"].status, by["busbar_burst1"].ip), (SKIP, "other"))
                 self.assertIn(named, by["busbar_burst1"].data["setup_error"])
+
+    def test_a_step_that_ended_ok_is_never_a_setup_error(self):
+        self.loads["didt"] = "print('Failed to compile a spare kernel, retrying')"
+        _, by = self.run_stage(STEPS[:1])
+        self.assertEqual(by["busbar_burst1"].status, PASS)
 
     def test_new_sel_power_line_is_a_power_fail(self):
         orig = busbar._after_step
