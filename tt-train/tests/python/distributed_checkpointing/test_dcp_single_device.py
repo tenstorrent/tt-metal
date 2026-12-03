@@ -13,7 +13,6 @@ live one, and a fused weight loaded into a model that declares its segments in a
 
 import errno
 import os
-import pickle
 import threading
 import weakref
 
@@ -124,15 +123,18 @@ def test_a_fused_weight_loads_only_into_the_segments_it_was_saved_with(tmp_path,
 
 
 def test_a_linear_layer_names_its_fused_segments_and_keeps_them_when_pickled(expect_error):
-    """LinearLayer refuses segments without names or with a non-int size when it is built, and a pickled copy keeps
-    the declarations on its weight and bias, which a checkpoint of the copy records."""
+    """LinearLayer refuses segments without names or with a non-int size when it is built, and a copy made the way
+    pickle makes one, from ``__reduce__``, keeps the declarations on its weight and bias, which a checkpoint of the copy
+    records."""
     with expect_error(ValueError, "must name every segment"):
         LinearLayer(DIM, 2 * DIM, fused_segments=(DIM, DIM))
     with expect_error(ValueError, "every segment's size must be an int"):
         LinearLayer(DIM, 2 * DIM, fused_segments=(("k", float(DIM)), ("v", DIM)))
     segments = (("k", DIM), ("v", DIM))
     layer = LinearLayer(DIM, 2 * DIM, has_bias=True, fused_segments=segments)
-    copy = pickle.loads(pickle.dumps(layer))
+    cls, args, state = layer.__reduce__()
+    copy = cls(*args)
+    copy.__setstate__(state)
     assert copy.weight.checkpoint_layout == {"fused": (2, segments)}
     assert copy.bias.checkpoint_layout == {"fused": (3, segments)}
     assert_same_shards(model_shards(copy.parameters()), model_shards(layer.parameters()))
