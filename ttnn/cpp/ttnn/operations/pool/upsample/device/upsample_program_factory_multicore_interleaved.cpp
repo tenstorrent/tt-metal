@@ -210,11 +210,8 @@ ttnn::device_operation::ProgramArtifacts UpsampleMultiCoreInterleavedProgramFact
         spec.dataflow_buffers.push_back(std::move(*out_dfb));
     }
 
-    // WorkUnitSpecs must have disjoint target_nodes, so a shared READER/WRITER can't sit in one
-    // WorkUnitSpec spanning all_cores while COMPUTE sits in another over a sub-range of the same
-    // cores. Row-major (no compute) needs only one WU over all_cores; tiled lists READER, WRITER
-    // and the shared COMPUTE in each per-group WU — their combined placement (the union of the
-    // WUs they appear in) is still all_cores.
+    // One work unit over all_cores, since the core groups differ only in their runtime args.
+    // Row-major has no compute kernel.
     if (!is_tiled_layout) {
         spec.work_units.push_back(metal2::WorkUnitSpec{
             .name = "main",
@@ -241,20 +238,11 @@ ttnn::device_operation::ProgramArtifacts UpsampleMultiCoreInterleavedProgramFact
             .runtime_arg_schema = {.runtime_arg_names = {"per_core_block_cnt"}},
             .hw_config = metal2::ComputeHardwareConfig{},
         });
-        if (core_group_1.num_cores() > 0) {
-            spec.work_units.push_back(metal2::WorkUnitSpec{
-                .name = "wu_g1",
-                .kernels = {READER, WRITER, COMPUTE},
-                .target_nodes = core_group_1,
-            });
-        }
-        if (core_group_2.num_cores() > 0) {
-            spec.work_units.push_back(metal2::WorkUnitSpec{
-                .name = "wu_g2",
-                .kernels = {READER, WRITER, COMPUTE},
-                .target_nodes = core_group_2,
-            });
-        }
+        spec.work_units.push_back(metal2::WorkUnitSpec{
+            .name = "main",
+            .kernels = {READER, WRITER, COMPUTE},
+            .target_nodes = all_cores,
+        });
     }
 
     // Per-core runtime args
