@@ -420,9 +420,12 @@ class SharedRopeTable(RopeTable):
 
         rows = length // sp
         out = []
+        from . import chunk_scalars
+
+        sv = chunk_scalars.start_ind(self.mesh, start, 0, 1, start)  # pone perf-trace: the table's start (None: direct)
         for t in (self.cos, self.sin):
             if pos_dynamic():  # (one page a position: mesh row r takes [start + r rows, ..))
-                rm = pages_of(t, start, rows, [1, 1, rows, self.width], sp_stride=rows)
+                rm = pages_of(t, start if sv is None else sv, rows, [1, 1, rows, self.width], sp_stride=rows)
             else:
                 sl = ttnn.slice(t, [start, 0], [start + length, self.width], memory_config=DRAM)
                 s4 = ttnn.reshape(sl, [1, 1, length, self.width])
