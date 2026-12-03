@@ -86,7 +86,16 @@ void kernel_main() {
     constexpr uint32_t kReadLanes = get_compile_time_arg_val(27);
     constexpr uint32_t kReadGapBytes = get_compile_time_arg_val(28);
     static_assert(kReadLanes >= 1 && (kReadLanes == 1 || !kBfp8), "read lanes: not with bfloat8_b");
-    constexpr auto in_args = TensorAccessorArgs<29>();
+    // Refinement 7, pad_value: after its moves, each mover fills the tile padding of the (atom, face-column half) units
+    // it owns with kPadWord (the pad value's bit pattern, twice for 2-byte elements): the padding columns of its atoms'
+    // rows and, for the last atom of an output image, the padding rows of that tile row. Every padding byte then
+    // shares its DRAM word only with bytes its own mover writes (the atom is the word-ownership unit). cb_pad holds
+    // the pattern, 64-B phase-matched to each destination.
+    constexpr bool kPad = get_compile_time_arg_val(29) != 0;
+    constexpr uint32_t kPadWord = get_compile_time_arg_val(30);
+    constexpr uint32_t cb_pad = get_compile_time_arg_val(31);
+    static_assert(!kPad || !kBfp8, "pad_value: not with bfloat8_b");
+    constexpr auto in_args = TensorAccessorArgs<32>();
     constexpr auto out_args = TensorAccessorArgs<in_args.next_compile_time_args_offset()>();
 
     constexpr uint32_t kFaceRowBytes = kFace * kElem;
@@ -121,6 +130,49 @@ void kernel_main() {
 
     const uint32_t stage_cb_base = get_write_ptr(cb_stage);
     const uint32_t image_cb_base = get_write_ptr(cb_image);
+
+    auto pad_fill = [&]() {
+        if constexpr (kPad) {
+            constexpr uint32_t kPhase = 64;
+            const uint32_t pad_base = (get_write_ptr(cb_pad) + kPhase - 1) & ~(kPhase - 1);
+            volatile tt_l1_ptr uint32_t* pattern = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(pad_base);
+            for (uint32_t i = 0; i < 2 * kPhase / 4; ++i) {
+                pattern[i] = kPadWord;
+            }
+            // Elements [from, kFace) of the face-row of output row r (of image b) in tile column tc, face column half.
+            auto pad_piece = [&](uint32_t b, uint32_t r, uint32_t tc, uint32_t half, uint32_t from) {
+                const uint32_t page = (b * kHtOut + r / kTile) * kWtOut + tc;
+                const uint32_t rr = r % kTile;
+                const uint32_t face = 2 * (rr / kFace) + half;
+                const uint64_t dst =
+                    out.get_noc_addr(page, face * kFaceBytes + (rr % kFace) * kFaceRowBytes + from * kElem, noc);
+                const uint32_t src = pad_base + (static_cast<uint32_t>(dst) & (kPhase - 1));
+                noc_async_write(src, dst, (kFace - from) * kElem, noc);
+            };
+            constexpr uint32_t kPaddedRows = kHtOut * kTile;
+            for (uint32_t a = atom_begin; a < atom_end; ++a) {
+                const uint32_t tc = a / kAtomsPerCol;
+                const uint32_t q = a % kAtomsPerCol;
+                const uint32_t b = q / kAtomsPerImage;
+                const uint32_t r0 = (q % kAtomsPerImage) * kAtomRows;
+                const uint32_t r1 = min_u32(r0 + kAtomRows, kHOut);
+                for (uint32_t half = half_lo; half < half_hi; ++half) {
+                    const uint32_t col0 = kTile * tc + kFace * half;
+                    const uint32_t valid = kWOut > col0 ? min_u32(kWOut - col0, kFace) : 0;
+                    if (valid < kFace) {
+                        for (uint32_t r = r0; r < r1; ++r) {
+                            pad_piece(b, r, tc, half, valid);
+                        }
+                    }
+                    if (r1 == kHOut) {
+                        for (uint32_t r = kHOut; r < kPaddedRows; ++r) {
+                            pad_piece(b, r, tc, half, 0);
+                        }
+                    }
+                }
+            }
+        }
+    };
 
     if constexpr (kStoreDirect) {
         static_assert(
@@ -232,6 +284,7 @@ void kernel_main() {
             stage_slot = stage_slot + 1 == kStageDepth ? 0 : stage_slot + 1;
         }
         {
+            pad_fill();
             DeviceZoneScopedN("g6.drain");
             noc_async_write_barrier(noc);
         }
@@ -640,6 +693,7 @@ void kernel_main() {
     }
 
     {
+        pad_fill();
         DeviceZoneScopedN("g6.drain");
         noc_async_write_barrier(noc);
     }
