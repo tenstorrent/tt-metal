@@ -54,7 +54,7 @@ SFPI = {"on": os.environ.get("MAGI2_ROUTER_SFPI", "1") in ("1", "compact"),
         "gc": os.environ.get("MAGI2_ROUTER_GC", "1") == "1",
         # "xb16" (MAGI2_ROUTER_XB16=1, with "gc"): the x broadcast sources as bf16 tiles (exact widening in the dest)
         "xb16": os.environ.get("MAGI2_ROUTER_XB16", "1") == "1"}  # fmt: skip
-_GC: dict = {}  # id(gate) -> (gate, compact tensor)
+_GC: dict = {}  # (id(gate), lanes) -> (gate, compact tensor)
 
 
 def _g_compact(gate: ttnn.Tensor, lanes: int) -> ttnn.Tensor:
@@ -66,7 +66,7 @@ def _g_compact(gate: ttnn.Tensor, lanes: int) -> ttnn.Tensor:
     (q // 8) * 256 + ((q % 8) // 2 * 4 + i) * 16 + 2 c + q % 2 (magi_router_sfpu.hpp)."""
     import torch
 
-    hit = _GC.get(id(gate))
+    hit = _GC.get((id(gate), lanes))
     if hit is not None and hit[0] is gate:
         return hit[1]
     mesh = gate.device()
@@ -89,7 +89,7 @@ def _g_compact(gate: ttnn.Tensor, lanes: int) -> ttnn.Tensor:
     full = torch.cat(parts)
     gc = ttnn.from_torch(full, dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
                          memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0))  # fmt: skip
-    _GC[id(gate)] = (gate, gc)
+    _GC[(id(gate), lanes)] = (gate, gc)
     return gc
 
 
