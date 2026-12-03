@@ -325,6 +325,7 @@ class DS41PrefillRuntime:
 
     def _ptrace_key(self, st, start, run_end, last, sink, d2h, V, ids, dev_ids):
         """The chunk's trace key, or None (eager; the reason counted in ``ptrace_why``)."""
+        from .. import store_api
         from ..p_trace_set import chunk_key
         from ..settings import settings
 
@@ -353,6 +354,7 @@ class DS41PrefillRuntime:
                 not any(getattr(b, "engram_kv", None) is not None for b in model.blocks.values())
                 or bool(getattr(model, "_engram_share", None))
             ),
+            store_plan=store_api.chunk_plan(start),
         )
         if key is None:
             self.ptrace_why[why] = self.ptrace_why.get(why, 0) + 1

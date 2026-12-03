@@ -113,5 +113,18 @@ def test_chunk_key_reasons():
         key, r = PT.chunk_key(5120, 32, 10240, 15360, False, False, **dict(ok, **{name: val}))
         assert key is None and why in r, (name, r)
     assert PT.chunk_key(5120, 32, 10240, 15360, False, None, **ok) == (None, "block-select undecided")
+    # §11: the store's write plan is part of the key (no replay across a plan change); None = not traceable
+    plan = (5120, (2, (True, True, "k_head")), (1, (True, False, None)))
+    key, r = PT.chunk_key(5120, 32, 10240, 15360, False, False, store_plan=plan, **ok)
+    assert r is None and key == PT.TraceKey(5120, "cont", False, -1, plan)
+    assert (
+        key
+        != PT.chunk_key(
+            5120, 32, 15360, 20480, False, False, store_plan=plan[:2] + ((1, (True, True, "k_head")),), **ok
+        )[0]
+    )
+    key, r = PT.chunk_key(5120, 32, 10240, 15360, False, False, store_plan=None, **ok)
+    assert key is None and "store writes not trace-ready" in r
+    assert PT.chunk_key(5120, 32, 0, 5120, False, False, store_plan=("paused",), **ok)[0].store == ("paused",)
     assert PT.chunk_key(5120, 32, 10240, 12000, False, False, **ok)[0] is None  # (partial)
     assert PT.chunk_key(5120, 32, 10240, 15360, None, False, **ok)[0] is None  # (the tail zone: not told / every layer)

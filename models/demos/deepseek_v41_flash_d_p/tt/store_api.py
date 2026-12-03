@@ -92,6 +92,12 @@ class Store:
         self.binding = None
         return out
 
+    def trace_plan(self, start=None):
+        """The current chunk's write plan (after ``chunk``) as a hashable signature for P's chunk trace keys (no replay
+        crosses a plan change), or None: the writes take host values a capture would bake (the chunk runs eager).
+        Backends that are trace-ready override it; the base is not."""
+        return None
+
     # ---- writes
     def write_latents(self, layer: int, rows_dev, lo: int, hi: int) -> None:
         raise NotImplementedError(self.name)
@@ -163,6 +169,19 @@ def install(store: Store | None) -> Store | None:
 
 def active() -> Store | None:
     return _ACTIVE[0]
+
+
+def chunk_plan(start=None):
+    """pone perf-trace: what P's chunk trace key carries for the store's writes of the chunk about to run. () = no store
+    writes (STORE=slab); ("paused",) = the chunk publishes nothing (``paused``: a trace captured there has no store ops);
+    the installed store's ``trace_plan(start)`` otherwise; None = not traceable (no store installed, host-baked writes, or
+    the store's tables are not for the chunk at ``start``: ``Store.chunk`` must run before P's chunk)."""
+    if mode() != "paged":
+        return ()
+    if _PAUSED[0]:
+        return ("paused",)
+    st = _ACTIVE[0]
+    return None if st is None else st.trace_plan(start)
 
 
 def publish(role: tuple, rows_dev, lo: int, hi: int) -> bool:
