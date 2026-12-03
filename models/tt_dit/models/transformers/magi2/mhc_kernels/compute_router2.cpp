@@ -24,6 +24,10 @@
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
 #endif
 #include "api/compute/compute_kernel_hw_startup.h"
+#if RT_SFPI
+#include "api/compute/eltwise_unary/sfpu_split_includes.h"
+#include "magi_router_sfpu.hpp"
+#endif
 #include "api/dataflow/circular_buffer.h"
 
 namespace {
@@ -75,6 +79,17 @@ void kernel_main() {
                 unary_bcast<BroadcastType::ROW>(CB_GB, 1, D_G1);
                 cbx.pop_front(GR);
                 cbg.pop_front(2);
+#if RT_SFPI
+                // a38: every accumulator of the unit in one SFPI pass (magi_router_sfpu.hpp), same arithmetic
+                MATH((SFPU_UNARY_INIT(unused)));
+                if (m == 0) {
+                    MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+                        DST_SYNC_MODE, DST_ACCUM_MODE, magi_router_first, 0, VectorMode::RC_custom)));
+                } else {
+                    MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+                        DST_SYNC_MODE, DST_ACCUM_MODE, magi_router_mad, 0, VectorMode::RC_custom)));
+                }
+#else
                 if (m == 0) {
                     mul_binary_tile_init();
                     for (uint32_t ri = 0; ri < GR; ++ri) {
@@ -88,6 +103,7 @@ void kernel_main() {
                         addcmul_tile<DataFormat::Float32>(D_A + 2 * ri + 1, D_X + ri, D_G1, D_A + 2 * ri + 1, ONE);
                     }
                 }
+#endif
             }
             tile_regs_commit();
             tile_regs_wait();

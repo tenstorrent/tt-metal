@@ -1,0 +1,58 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// MAGI-2 router logits (compute_router2.cpp with RT_SFPI, a38): one step of every output tile of a unit in ONE SFPI
+// pass instead of 2 * GR mul_binary_tile / addcmul_tile calls (each reloading its two operand tiles plane by plane).
+// Bit-identical: the first step is the same SFPU multiply x * g as mul_binary_tile (fp32 dest: in0 * in1, no
+// rounding step), the later ones the same single SFPMAD acc + x * g as addcmul_tile(acc, x, g, acc, 1.0)
+// ((1.0 * x) * g + acc: 1.0 * x is x).
+// DST (fp32, full sync, 32 SFPU planes per tile): slot 0 / 1 = g of expert tiles 0 / 1 (ROW broadcast: every row
+// g[j, 0..31]), 2 (/ 3) = x of row tile 0 (/ 1) (COLUMN broadcast: every column x[0..31, j]), 4 + 2 ri + k = the
+// accumulator of row tile ri, expert tile k. Plane p = (2 fr + fc) * 8 + 2 band + par covers tile rows
+// 16 fr + 4 band + (0..3) and columns 16 fc + 2 c + par (c = 0..7) (magi_post_v2_sfpu.hpp), so a ROW-broadcast tile
+// has 4 distinct planes (fc, par: plane 8 fc + par) and a COLUMN-broadcast tile 8 (fr, band: plane 16 fr + 2 band):
+// each operand plane is loaded once per (fc, par) / (fr, band) and serves every accumulator plane it meets.
+#pragma once
+
+#ifdef TRISC_MATH
+#include "sfpi.h"
+
+namespace ckernel::sfpu {
+
+namespace mrt {
+constexpr int PT = 32;
+}  // namespace mrt
+
+template <int GR, bool FIRST>
+inline void magi_router_step_t() {
+    using namespace mrt;
+#pragma GCC unroll 4
+    for (int fcp = 0; fcp < 4; ++fcp) {
+        const int fc = fcp >> 1, par = fcp & 1;
+        const sfpi::vFloat g0 = sfpi::dst_reg[0 * PT + 8 * fc + par];
+        const sfpi::vFloat g1 = sfpi::dst_reg[1 * PT + 8 * fc + par];
+#pragma GCC unroll 8
+        for (int frb = 0; frb < 8; ++frb) {
+            const int fr = frb >> 2, band = frb & 3;
+            const int p = (2 * fr + fc) * 8 + 2 * band + par;
+#pragma GCC unroll 2
+            for (int ri = 0; ri < GR; ++ri) {
+                const sfpi::vFloat xv = sfpi::dst_reg[(2 + ri) * PT + 16 * fr + 2 * band];
+                if constexpr (FIRST) {
+                    sfpi::dst_reg[(4 + 2 * ri) * PT + p] = xv * g0;
+                    sfpi::dst_reg[(5 + 2 * ri) * PT + p] = xv * g1;
+                } else {
+                    sfpi::dst_reg[(4 + 2 * ri) * PT + p] = xv * g0 + sfpi::dst_reg[(4 + 2 * ri) * PT + p];
+                    sfpi::dst_reg[(5 + 2 * ri) * PT + p] = xv * g1 + sfpi::dst_reg[(5 + 2 * ri) * PT + p];
+                }
+            }
+        }
+    }
+}
+
+inline void magi_router_first() { magi_router_step_t<RT_GR, true>(); }
+inline void magi_router_mad() { magi_router_step_t<RT_GR, false>(); }
+
+}  // namespace ckernel::sfpu
+#endif  // TRISC_MATH

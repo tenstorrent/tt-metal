@@ -33,6 +33,10 @@ CB_LANE = 4
 
 
 CB_BIAS, CB_OUT2 = 5, 17
+# a38: the pair kernels' per-step products as one SFPI pass over all accumulators of a unit (mhc_kernels/
+# magi_router_sfpu.hpp) instead of 2 x rows mul_binary_tile / addcmul_tile calls; the same SFPU multiply / SFPMAD per
+# element in the same order (bit-identical). MAGI2_ROUTER_SFPI=1; toggled by the pass test's A/B ("rsfpi").
+SFPI = {"on": os.environ.get("MAGI2_ROUTER_SFPI", "0") == "1"}
 
 
 def router_logits(x_heads: ttnn.Tensor, gate: ttnn.Tensor, lanes: int = 16, pair: bool = False,
@@ -66,11 +70,12 @@ def router_logits(x_heads: ttnn.Tensor, gate: ttnn.Tensor, lanes: int = 16, pair
         out2 = ttnn.allocate_tensor_on_device(ttnn.Shape([1, h, r, e]), ttnn.float32, ttnn.TILE_LAYOUT, device,
                                               ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
         io = [x_heads, gate, bias, out, out2]
+    sfpi = pair and SFPI["on"]
     key = (id(device), h, rp, d, e, lanes) + tuple(t.memory_config().buffer_type for t in io) + (
-        (("pair", gr),) if pair else ()) + ((("epi",),) if bias is not None else ())
+        (("pair", gr),) if pair else ()) + ((("epi",),) if bias is not None else ()) + ((("sfpi",),) if sfpi else ())
     if pair:
         kernels, cbs, phash = _PROGRAMS.get(key) or _build2(key, x_heads, gate, out, h, rp, d, e, lanes, gr,
-                                                            bias=bias, out2=out2)  # fmt: skip
+                                                            bias=bias, out2=out2, sfpi=sfpi)  # fmt: skip
     else:
         kernels, cbs, phash = _PROGRAMS.get(key) or _build(key, x_heads, gate, out, h, rp, d, e, lanes)
     kernels[0].common_runtime_args = [gate.buffer_address()] + ([bias.buffer_address()] if bias is not None else [])
@@ -132,7 +137,7 @@ def _build(key, x, gate, out, h, rp, d, e, lanes):
     return _PROGRAMS[key]
 
 
-def _build2(key, x, gate, out, h, rp, d, e, lanes, gr=1, bias=None, out2=None):
+def _build2(key, x, gate, out, h, rp, d, e, lanes, gr=1, bias=None, out2=None, sfpi=False):
     """router_logits(pair=True): unit = (head, row-tile, expert-tile pair); gr = 2 (pair=4): two row tiles.
     bias / out2 (a36 "rte"): the sigmoid + bias epilogue (RT_EPI)."""
     device = x.device()
@@ -143,7 +148,7 @@ def _build2(key, x, gate, out, h, rp, d, e, lanes, gr=1, bias=None, out2=None):
     _, cores = _plan(total, grid)
     ncores = min(total, grid.x * grid.y)
     wd = [("RT_TOTAL", str(total)), ("RT_NCORES", str(ncores)), ("RT_GRID_Y", str(grid.y)), ("RT_GR", str(gr)),
-          ("RT_ROWS", str(rt))]  # fmt: skip
+          ("RT_ROWS", str(rt))] + ([("RT_SFPI", "1")] if sfpi else [])  # fmt: skip
 
     def cb(index, tiles, dtype, page):
         return ttnn.CBDescriptor(
@@ -189,7 +194,7 @@ def _build2(key, x, gate, out, h, rp, d, e, lanes, gr=1, bias=None, out2=None):
                               compile_time_args=compute_ct, runtime_args=ttnn.RuntimeArgs(), config=compute_cfg,
                               defines=wd),
     ]  # fmt: skip
-    phash = zlib.crc32(repr(("magi2_router2", gr) + key[1:]).encode()) | (0x6D686342 << 32)
+    phash = zlib.crc32(repr(("magi2_router2", gr, sfpi) + key[1:]).encode()) | (0x6D686342 << 32)
     _PROGRAMS[key] = (kernels, cbs, phash)
     return _PROGRAMS[key]
 

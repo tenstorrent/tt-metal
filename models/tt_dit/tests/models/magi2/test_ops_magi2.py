@@ -852,3 +852,46 @@ def test_ccl_perf(mesh_device):
         results[label] = us
         logger.info(f"CCL_PERF {label}: {us:.1f} us per call{' traced' if trace else ''}, untraced {us_u:.1f}{detail}")
     logger.info(f"CCL_PERF summary: {json.dumps({k: (round(v, 1) if v else None) for k, v in results.items()})}")
+
+
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params"),
+    [pytest.param((4, 8), ring_params_8k_req_exact_devices, id="4x8")],
+    indirect=True,
+)
+def test_router_sfpi(mesh_device):
+    """a38: router logits pair kernels (router2 / router4, with and without the a36 sigmoid + bias epilogue) with the
+    per-step products as one SFPI pass (router_kernel.SFPI) vs the tile calls: bit-identical outputs, time per call
+    (untraced, 10 calls) at 928 and 1888 rows per device."""
+    import time
+
+    from models.tt_dit.models.transformers.magi2 import router_kernel as rk
+
+    h, d, e = 3, 256, 256
+    gen = torch.Generator().manual_seed(5)
+    gate = tensor.from_torch(torch.randn(h, d, e, generator=gen) / 16, device=mesh_device, dtype=ttnn.float32)
+    bias = tensor.from_torch(torch.randn(1, h, 1, e, generator=gen) * 0.01, device=mesh_device, dtype=ttnn.float32)
+    ok = True
+    for rows in (928, 1888):
+        x = tensor.from_torch(torch.randn(1, h, rows, d, generator=gen), device=mesh_device, dtype=ttnn.bfloat16)
+        for pair in (True, 4):
+            for b in (None, bias):
+                res, outs = {}, {}
+                for on in (False, True):
+                    rk.SFPI["on"] = on
+                    fn = lambda: rk.router_logits(x, gate, 16, pair=pair, bias=b)  # noqa: E731
+                    o = fn()
+                    outs[on] = [tensor.to_torch(t) for t in (o if isinstance(o, tuple) else (o,))]
+                    ttnn.synchronize_device(mesh_device)
+                    t0 = time.perf_counter()
+                    for _ in range(10):
+                        fn()
+                    ttnn.synchronize_device(mesh_device)
+                    res[on] = (time.perf_counter() - t0) * 1e5
+                same = all(torch.equal(a, c) for a, c in zip(outs[False], outs[True]))
+                diff = max((a - c).abs().max().item() for a, c in zip(outs[False], outs[True]))
+                ok = ok and same
+                logger.info(f"A38 router sfpi rows {rows} pair {pair} epi {b is not None}: bitwise {same} "
+                            f"(max diff {diff:.3g}), us per call off {res[False]:.1f} on {res[True]:.1f}")  # fmt: skip
+    rk.SFPI["on"] = False
+    assert ok
