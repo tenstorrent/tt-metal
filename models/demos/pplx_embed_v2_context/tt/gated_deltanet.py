@@ -42,6 +42,7 @@ from models.common.lazy_weight import LazyWeight
 from models.common.lightweightmodule import LightweightModule
 from models.demos.pplx_embed_v2_context.tt.chunking import concat_many
 from models.demos.pplx_embed_v2_context.tt.config import PrecisionConfig, TextConfig
+from models.demos.pplx_embed_v2_context.tt.custom_ops.causal_conv1d_silu import op as conv_kernel
 from models.demos.pplx_embed_v2_context.tt.rms_norm import RMSNorm
 from models.demos.pplx_embed_v2_context.tt.weights import linear_weight, require, row_vector
 
@@ -170,6 +171,8 @@ class GatedDeltaNet(LightweightModule):
             self.dt_bias = c.dt_bias.get_device_weight()
             c.norm.load_device_weights()
             self.const_tiles = gdn_const_tiles(self.neg_exp_a.device(), self.chunk)
+            if c.precision.gdn_conv_kernel:
+                self.conv_tap_tiles = conv_kernel.tap_tiles(self.conv_taps)
             self._loaded = True
 
     def causal_conv_silu(
@@ -181,7 +184,11 @@ class GatedDeltaNet(LightweightModule):
         conv inputs, [1, B, K-1, C] fp32 ROW_MAJOR. The chunk is extended in front by the history (or
         K-1 zero rows, a row-major pad), then the K shifted slices times their per-channel taps are
         accumulated in fp32. Returns (silu(conv), this chunk's last K-1 inputs if keep_history else None).
+        PrecisionConfig.gdn_conv_kernel: a zero-history step that keeps no history runs the model-local
+        causal_conv1d_silu op instead (bit-identical result, one pass in TILE layout).
         """
+        if self.config.precision.gdn_conv_kernel and history is None and not keep_history and conv_kernel.supported(x):
+            return conv_kernel.causal_conv1d_silu(x, self.conv_tap_tiles), None
         _, b, s, ch = x.shape
         k = self.config.conv_kernel
         dram = ttnn.DRAM_MEMORY_CONFIG

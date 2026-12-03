@@ -27,6 +27,7 @@ import torch
 
 import ttnn
 from models.demos.pplx_embed_v2_context.tt.config import PrecisionConfig
+from models.demos.pplx_embed_v2_context.tt.fast_config import fast_s512
 
 SEQ_LEN = 512
 BATCH_SIZES = (8, 16, 32)
@@ -38,6 +39,7 @@ PAD_MIN, PAD_MAX = 64, 512
 
 CONFIGS = {
     "default": lambda: PrecisionConfig(),
+    "fast": fast_s512,
 }
 
 

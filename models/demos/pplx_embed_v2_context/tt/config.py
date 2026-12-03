@@ -162,6 +162,12 @@ class PrecisionConfig:
     error on slowly decaying heads (P1a probe); it runs the rank-4 path with q/k L2-normalized by
     ttnn.rms_norm. 32 runs the flat path with the in-kernel norm. Stack at 65536: 0.985064 -> 0.987207;
     with matmul attention 0.997854.
+
+    gdn_conv_kernel: False (default) = the GDN causal conv + silu as stock ttnn ops (untilize, pad, 4
+    shifted slices, tilize, fp32 multiply/add, silu); True = the model-local generic_op
+    tt/custom_ops/causal_conv1d_silu (one pass in TILE layout, same SFPU fp32 arithmetic in the same
+    order: bit-identical to the stock path in its standalone harness). Used only for a step that starts
+    a sequence and keeps no conv history (one token chunk); other steps keep the stock path.
     """
 
     residual_dtype: ttnn.DataType = ttnn.float32
@@ -179,6 +185,7 @@ class PrecisionConfig:
     gdn_chunk: int = 64
     attention_impl: str = "matmul"
     attn_score_budget_bytes: int = 2 * 1024**3
+    gdn_conv_kernel: bool = False
     matmul_ckc: ttnn.WormholeComputeKernelConfig = field(init=False)
     sdpa_ckc: ttnn.WormholeComputeKernelConfig = field(init=False)
     norm_ckc: ttnn.WormholeComputeKernelConfig = field(init=False)
