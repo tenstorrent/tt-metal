@@ -96,12 +96,17 @@ def test_pone_trace2(mesh_device, device_params):
     fixed = {}  # layer -> the captured Engram row tensor (persistent)
     live = {}  # this chunk's Engram rows (from begin_chunk)
 
+    native = bool(getattr(model, "_engram_share", None))  # PONE_P_TRACE=1 + HOST_HIDE: load-time Engram inputs
+
     def prepare(s):
-        """host half of a chunk at s: begin_chunk (Engram rows + chunk scalars), the rows taken out of the model"""
+        """host half of a chunk at s: begin_chunk (Engram rows + chunk scalars); without the load-time Engram inputs
+        the rows are taken out of the model (and cloned from FIXED copies inside the capture)"""
         model.steady_state(s)
         begin_chunk(model, toks[s], s, last=False)
         if hasattr(model, "wait_engram"):
             model.wait_engram()
+        if native:  # (the model's own take_engram_rows reads its load-time share buffers)
+            return
         for t in live.values():  # (the previous chunk's rows: consumed by now)
             if t.is_allocated():
                 ttnn.deallocate(t)
@@ -124,7 +129,9 @@ def test_pone_trace2(mesh_device, device_params):
         ttnn.deallocate(t)
         return out
 
-    model.take_engram_rows = take
+    if not native:
+        model.take_engram_rows = take
+    hdr["engram_inputs"] = "load-time share buffers" if native else "fixed clones (test)"
 
     for nsub in SUBSETS:
         sub = layers[:nsub]
@@ -167,7 +174,8 @@ def test_pone_trace2(mesh_device, device_params):
             prepare(s0)
             h0f = model.embed(toks[s0])
             fixed.clear()
-            fixed.update({i: ttnn.clone(t, memory_config=DRAM) for i, t in live.items()})
+            if not native:
+                fixed.update({i: ttnn.clone(t, memory_config=DRAM) for i, t in live.items()})
             settle, quiet = 0, 0
             while quiet < SETTLE and settle < 40:
                 before = n_seen()
@@ -191,8 +199,9 @@ def test_pone_trace2(mesh_device, device_params):
                 h0 = model.embed(toks[s])
                 ttnn.copy(h0.streams if hasattr(h0, "streams") else h0, h0f.streams if hasattr(h0f, "streams") else h0f)
                 model.free(h0)
-                for i, t in live.items():
-                    ttnn.copy(t, fixed[i])
+                if not native:
+                    for i, t in live.items():
+                        ttnn.copy(t, fixed[i])
                 ws = []
                 for k in range(RUNS):
                     tw = time.time()
