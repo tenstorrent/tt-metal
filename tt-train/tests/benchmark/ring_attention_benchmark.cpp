@@ -90,7 +90,7 @@ RunResult run_sharding(
         tt::tt_metal::distributed::Synchronize(*device, std::nullopt);
         tt::tt_metal::op_profiler::tracy_message(fmt::format("`TT_SIGNPOST: {}_s{}_fw_it{}`", name, seq, iter));
         const auto t0 = std::chrono::steady_clock::now();
-        auto out = ops::distributed::ring_attention_sdpa(
+        auto out = ops::distributed::detail::ring_attention_sdpa(
             q,
             k,
             v,
