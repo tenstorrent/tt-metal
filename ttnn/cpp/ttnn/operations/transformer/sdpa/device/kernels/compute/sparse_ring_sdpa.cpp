@@ -124,49 +124,29 @@ static_assert(stack_slots == 1 || kBlockTiles % 2 == 0, "stacked blocks align wi
 
 // A piece's step: the fused chunk over the stacked window (every step continues its states, and a piece is never
 // masked additively). The reduce path is not instantiated for the stacked chunk (its code grows with the Q chunk);
-// a fresh group's redo inside the fused chunk is its first chunk. Size-optimized on UNPACK and PACK (kernel config
-// buffer). Then the step's O and l pushes are released (the bytes stay in place).
+// a fresh group's redo inside the fused chunk is its first chunk. Size-optimized on every thread (kernel config buffer:
+// with the load-balance runtime args, MATH at the kernel's level put the 10s / 15s sparse programs 480 B over). Then
+// the step's O and l pushes are released (the bytes stay in place).
 __attribute__((noinline)) void sparse_ring_fused_step(RecipeAccumulatorState& state) {
     recipe_arm_score_exp<scale_fp32>();
-    if constexpr (recipe::unpack_thread || recipe::pack_thread) {
-        recipe_cold_step::fused_os::sdpa_fused_chunk<
-            kStepRows,
-            Sk_chunk_t,
-            DHt,
-            vDHt,
-            scale_fp32,
-            recipe::qk_w,
-            recipe::pv_w,
-            q,
-            k,
-            v,
-            qk,
-            identity_scale,
-            exp_max_diff,
-            col_identity,
-            recip_scratch,
-            out,
-            true>(state.prev, state.cur, false, false);
-    } else {
-        recipe_cold_step::fused_plain::sdpa_fused_chunk<
-            kStepRows,
-            Sk_chunk_t,
-            DHt,
-            vDHt,
-            scale_fp32,
-            recipe::qk_w,
-            recipe::pv_w,
-            q,
-            k,
-            v,
-            qk,
-            identity_scale,
-            exp_max_diff,
-            col_identity,
-            recip_scratch,
-            out,
-            true>(state.prev, state.cur, false, false);
-    }
+    recipe_cold_step::fused_os::sdpa_fused_chunk<
+        kStepRows,
+        Sk_chunk_t,
+        DHt,
+        vDHt,
+        scale_fp32,
+        recipe::qk_w,
+        recipe::pv_w,
+        q,
+        k,
+        v,
+        qk,
+        identity_scale,
+        exp_max_diff,
+        col_identity,
+        recip_scratch,
+        out,
+        true>(state.prev, state.cur, false, false);
     sdpa_cb_pop_front_out_of_line(state.cur.out, kStepRows * vDHt * sdpa_out_stride);
     sdpa_cb_pop_front_out_of_line(state.cur.sum, kStepRows);
 }
