@@ -99,6 +99,10 @@ the rule, so no verdict depends on them. Tested twice on the partial rows (safe 
 was put back (`/home/smarton/fasth3/data/t1187/CONCLUSION.before-final.txt` is the copy from before).
 `MESSAGE-draft.md` and `HANDOFF-draft.json` here are the same texts as the two files in the task folder.
 
+06:22 PST: the message's three commit ids are links now (root commit 451c3e8f1135, here 296e6f784331). The
+harness's own dry-run check (`ttp.onpassdry.check`) on `finish1187.sh` says ok. The chain was still scoring
+(bf, then bx, then 5 background rows), so run 4503 hands off `waiting` with `on_pass_cmd` = `finish1187.sh`.
+
 Done in this run: receipt o425 (`--milestone s3-cut-seeds`), progress o426 (`--milestone` is refused on a
 progress line), `tp-commit --check` lists nothing.
 
