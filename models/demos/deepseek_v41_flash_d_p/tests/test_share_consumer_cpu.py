@@ -165,6 +165,39 @@ def test_shared_binds_rel7_tensors(A, monkeypatch):
     assert any(k[-1] == 40 for k in A._BLOCKS), "the block key carries the ring"
 
 
+def _perm_default(layer):
+    """rel7's moe_place.p_router_perm with no placement (the default, sequential layout)."""
+    import os
+
+    spec = importlib.util.spec_from_file_location(
+        "moe_place_share_g0_default",
+        Path(__file__).resolve().parents[2] / "blackhole/deepseek_v41_flash/tt/moe_place.py",
+    )
+    mp = importlib.util.module_from_spec(spec)
+    saved = os.environ.pop("DSV41_MOE_PLACE", None)
+    try:
+        spec.loader.exec_module(mp)
+        return mp.p_router_perm(layer)
+    finally:
+        if saved is not None:
+            os.environ["DSV41_MOE_PLACE"] = saved
+
+
+def test_shared_default_placement_is_p_own_order(A, monkeypatch):
+    """Default placement (no DSV41_MOE_PLACE): rel7's perm is P's own ExpertMapping order, so the router rows are the
+    ones P's own-layout layer uses (no relabel at all)."""
+    from models.demos.deepseek_v41_flash_d_p.tt.moe_block_adapter import expert_permutation
+
+    perm = _perm_default(7)
+    own = expert_permutation(4, 8, 12).tolist()
+    assert perm == own
+    shared = {"w0_w1": "W01", "w2": "W2", "perm": perm, "ring": 40, "fmt": "d_mse", "layer": 7}
+    layer, rec, calls = _layer(A, monkeypatch, shared)
+    assert calls["routed"] == 0 and layer.perm.tolist() == own and layer.ring == 40
+    layer_own, _, _ = _layer(A, monkeypatch, None)
+    assert layer_own.perm.tolist() == layer.perm.tolist()
+
+
 def test_default_path_unchanged(A, monkeypatch):
     layer, rec, calls = _layer(A, monkeypatch, None)
     assert calls["routed"] == 1 and layer.ring == 0
