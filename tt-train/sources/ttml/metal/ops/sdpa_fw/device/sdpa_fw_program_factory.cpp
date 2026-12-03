@@ -8,12 +8,12 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <memory>
 #include <optional>
 #include <tt-metalium/data_formats/bfloat16.hpp>
-#include <memory>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <tt-metalium/workload/legacy/workload_descriptor.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/workload/legacy/workload_descriptor.hpp>
 #include <vector>
 
 #include "metal/common/program_utils.hpp"
@@ -90,7 +90,9 @@ void assign_per_core_runtime_args(
     writer_addresses[kWriterArgScratch] = scratch_buffer;
 
     for_each_core(
-        static_cast<uint32_t>(per_core_units.size()), num_cores_y, [&](const tt::tt_metal::CoreCoord& core, uint32_t i) {
+        static_cast<uint32_t>(per_core_units.size()),
+        num_cores_y,
+        [&](const tt::tt_metal::CoreCoord& core, uint32_t i) {
             const auto& units = per_core_units[i];
             std::vector<uint32_t> work_args{static_cast<uint32_t>(units.size())};
             for (const auto& unit : units) {
@@ -487,7 +489,8 @@ tt::tt_metal::WorkloadDescriptor SDPAForwardProgramFactory::create_workload_desc
         workload.buffers.push_back(tt::tt_metal::WorkloadBuffer{.owner = std::move(owner), .buffer = buffer});
     }
     for (const auto& range : tensor_coords.ranges()) {
-        workload.programs.push_back(tt::tt_metal::WorkloadDescriptor::PerCoordProgram{.range = range, .descriptor = desc});
+        workload.programs.push_back(
+            tt::tt_metal::WorkloadDescriptor::PerCoordProgram{.range = range, .descriptor = desc});
     }
     return workload;
 }
