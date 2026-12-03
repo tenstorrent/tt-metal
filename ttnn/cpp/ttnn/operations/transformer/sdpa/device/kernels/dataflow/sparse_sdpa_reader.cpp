@@ -173,6 +173,7 @@ void kernel_main() {
                     noc.async_read_barrier();
                     sparse_sdpa::sample_picks<topk>(idx_ptr, slot);
                 }
+                sparse_sdpa::stores_processed(scratch);  // slot[0] is stored last
                 noc_async_write(
                     scratch,
                     core0 | (meta + (core / sparse_sdpa::tuning::SAMPLER_STRIDE) * ks::SLOT_BYTES),
@@ -203,6 +204,7 @@ void kernel_main() {
                 sparse_sdpa::wait_sem_at_least(get_semaphore(ks::WRITER_SEMAPHORE_ID), 1);
                 // For the writer, which builds its coordinates after LIVE.
                 *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta + ks::scratch_offset(stage_num_cores)) = xy_l1;
+                sparse_sdpa::stores_processed(meta + ks::scratch_offset(stage_num_cores));
                 sparse_sdpa::inc_remote_sem(core0, ks::STAGED_SEMAPHORE_ID);
                 const uint32_t live_l1 = get_semaphore(ks::LIVE_SEMAPHORE_ID);
                 if (core == 0) {

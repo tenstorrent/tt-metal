@@ -70,7 +70,8 @@ struct Pow2ScaleTable {
     }
 };
 
-// A row with a scale that is not a power of two (the scaled-FP8 cast makes none): the exact conversion, out of line.
+// A row with a scale that is not a power of two (the scaled-FP8 cast makes none): the exact conversion, out of line,
+// reading the row's scale words from L1 again.
 template <uint32_t ScaleBlocks>
 __attribute__((cold, noinline)) void scatter_fp16_scales_exact(
     const uint32_t* words, volatile tt_l1_ptr uint16_t* scale_tiles, uint32_t tile_row_offset) {
@@ -101,7 +102,8 @@ FORCE_INLINE void scatter_packed_row(
     const uint32_t tile_row_offset = scale_row_offset<ScaleBlocks>(row);
     if constexpr (FusedDequant) {
         if ((mantissas & FP32_MANTISSA_MASK) != 0) [[unlikely]] {
-            scatter_fp16_scales_exact<ScaleBlocks>(words, scale_tiles, tile_row_offset);
+            // From L1 again, not words: taking words' address would keep them out of registers on the hot path.
+            scatter_fp16_scales_exact<ScaleBlocks>(row_scales, scale_tiles, tile_row_offset);
             return;
         }
 #pragma GCC unroll 8
@@ -350,6 +352,15 @@ FORCE_INLINE uint64_t stage_mcast_addr(uint32_t l1) {
     return noc_index == 0 ? get_noc_multicast_addr(x0, y0, x1, y1, l1) : get_noc_multicast_addr(x1, y1, x0, y0, l1);
 }
 
+// Call between this RISC's stores to L1 and the NoC transfer or signal that depends on them. The NoC can read the old
+// bytes while the stores still wait at the L1 port; a fence does not wait for that. A load of the last store's address
+// is processed after it (and after every earlier L1 store of this RISC), and consuming its result holds the next
+// instruction until it returns (Blackhole MemoryOrdering.md, "Instructing the NoC").
+FORCE_INLINE void stores_processed(uint32_t last_store_l1) {
+    uint32_t v = *reinterpret_cast<const volatile tt_l1_ptr uint8_t*>(last_store_l1);
+    asm volatile("mv %0, %0" : "+r"(v)::"memory");
+}
+
 // Write `bytes` at `l1` to the same address on every staging core, this one included: one multicast when the cores
 // form a rectangle (Rect != 0; linked: another multicast to them follows), else unicasts, waited for.
 template <uint32_t NumCores, uint32_t Rect>
@@ -364,9 +375,10 @@ __attribute__((noinline)) void broadcast(uint32_t l1, uint32_t bytes, bool linke
     }
 }
 
-// Core 0: write the staged block list on every staging core, ahead of the PLAN semaphore.
+// Core 0: write the staged block list (staged > 0) on every staging core, ahead of the PLAN semaphore.
 template <uint32_t NumCores, uint32_t Rect>
 FORCE_INLINE void broadcast_plan(uint32_t list_l1, uint32_t staged, const uint32_t* coord) {
+    stores_processed(list_l1 + (staged - 1) * sizeof(uint16_t));
     broadcast<NumCores, Rect>(list_l1, (staged * 2 + 15) / 16 * 16, true, coord);
 }
 
@@ -374,6 +386,7 @@ FORCE_INLINE void broadcast_plan(uint32_t list_l1, uint32_t staged, const uint32
 template <uint32_t NumCores, uint32_t Rect>
 FORCE_INLINE void broadcast_value(uint32_t sem_l1, uint32_t value, const uint32_t* coord) {
     *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_l1) = value;
+    stores_processed(sem_l1);
     broadcast<NumCores, Rect>(sem_l1, sizeof(uint32_t), false, coord);
 }
 
