@@ -1,15 +1,15 @@
 {
  "_what": "static part of task 1229's final hand-off; end1229.sh adds status, summary and the end readings. A run that deletes more updates freed_line and the freed metrics here.",
- "freed_line": "84.1 G by du, about 54.5 G real, in 22 deletes",
+ "freed_line": "94.4 G by du, about 62.1 G real, in 24 deletes",
  "no_push": "clean-up and notes only",
  "outcome": "kept",
  "cells": {
-  "inventory": "done: first inventory 05:05 PST 12-03 (tt-project/t1229/p1), second 05:57 PST for the urgent update (tt-project/t1229/p2); third look 07:05 PST at the tasks ended since (tt-project/t1229/p3); fourth look 07:25 PST with the candidate list of the 07:28 PST order (tt-project/t1229/p4); fifth look 07:38 PST at done task #1226's folder (tt-project/t1229/p5); sixth look 07:55 PST when /home fell under 330 G (tt-project/t1229/p6): nothing deletable, the 'blx04 disk:' notify sent",
-  "deletes": "done as far as the rules allow: 22 deletes, 84.1 G by du, about 54.5 G real; the 130 G goal was not reached; the proposal for the rest is in NOTES.md (last section) and in proposal_over_20g",
+  "inventory": "done: first inventory 05:05 PST 12-03 (tt-project/t1229/p1), second 05:57 PST for the urgent update (tt-project/t1229/p2); third look 07:05 PST at the tasks ended since (tt-project/t1229/p3); fourth look 07:25 PST with the candidate list of the 07:28 PST order (tt-project/t1229/p4); fifth look 07:38 PST at done task #1226's folder (tt-project/t1229/p5); sixth look 07:55 PST when /home fell under 330 G (tt-project/t1229/p6): nothing deletable, the 'blx04 disk:' notify sent; seventh look 08:03 PST for the 07:45 PST room rule (tt-project/t1229/p7): t1205/jit-main and t1205/jit-s pass it",
+  "deletes": "done as far as the rules allow: 24 deletes, 94.4 G by du, about 62.1 G real (the last two at 08:06 PST 12-03 under the 07:45 PST room rule: t1205/jit-main and t1205/jit-s); the 130 G goal was not reached; the proposal for the rest is in NOTES.md (seventh look) and in proposal_over_20g",
   "watch": "done: kept until 12:00 PST 12-03 by wake1229.sh; the end read is in NOTES.md 'End of the watch'"
  },
  "proposal_over_20g": [
-  "07:40 PST proposal for the about 62 G task #1197's second leaf misses (unchanged at 08:00 PST, when /home had 306 G free and the leaf was 66 G short, or 0-4 G short once task #1197's first leaf is removed), cheapest rebuild first: t1205/jit-main + t1205/jit-s 7.6 G real (failed task #1205; t1205/jit stays, tasks #1226 and #1227 copy from it) | t1196/out 17.1 G + t1189/out 11.6 G (row dumps of done tasks #1196, #1189; no reader) | t1125/comfy-models 53.4 G (done task #1125; never-list, a download rebuilds it)",
+  "08:12 PST proposal (what the 07:45 PST room rule does not cover; /home 300.3 G free, task #1197's second leaf about 72 G short, about 10 G short once its first leaf is removed): t1125/comfy-models 53.4 G (done task #1125; never-list, model files; no reader; one Hugging Face download) | t1205/out 32.2 G (failed task #1205; queued task #1224 reads it) | t1196/out 17.1 G + t1189/out 11.6 G (row dumps of done tasks #1196, #1189; no reader; tables kept) | t1136/out 5.8 G (done task #1136; only copy)",
   "t1060/dit_cache 114.1 G | task #1060 done | never-list; base H3 LightX2V and HyperFlow leaves that tasks #1200 (open) and #1205 (failed) link to | one device job a leaf",
   "shared/v1tm025 + shared/v1nm025 77.2 G | never-list; the ErosMax + Mystic leaves task #1230 reads | one device job each",
   "t772/dit_cache 66.8 G | task #772 failed | never-list; about 28 folders link in (open tasks #1200 and #1226 and failed task #1205 among them) | one device job a leaf",
@@ -30,17 +30,21 @@
   "tt-project/t1229/p3/",
   "tt-project/t1229/p4/",
   "tt-project/t1229/p5/",
+  "tt-project/t1229/p6/",
+  "tt-project/t1229/p7/",
   "tt-project/t1229/wake1229.sh",
   "tt-project/t1229/end1229.sh",
   "tt-project/t1147/deleted.log"
  ],
  "metrics": {
-  "freed_by_du_g": 84.1,
-  "freed_real_g": 54.5,
-  "deletes": 22,
+  "freed_by_du_g": 94.4,
+  "freed_real_g": 62.1,
+  "deletes": 24,
   "goal_g": 130,
   "home_free_g_low_0604_pst": 345.1,
-  "notify_sent": 0
+  "notify_sent": 1,
+  "home_free_g_low_0806_pst": 298.9,
+  "notify_sent_pst": "08:00 12-03"
  },
  "tried": [
   {
@@ -72,6 +76,11 @@
    "title": "fifth look (07:34 PST wake): data of done task #1226 (21.0 G)",
    "outcome": "kept",
    "result": "t1226/jit deleted: 7.1 G by du, 1.1 G real (a reflink copy of t1205/jit); t1226/out/lxhc (12.1 G real) kept: follow-up 11048 of task #1226 names it as input and the report folder links to its clips"
+  },
+  {
+   "title": "07:45 PST room rule applied to the sixth look's candidates (08:03 PST)",
+   "outcome": "kept",
+   "result": "2 deletes, 10.3 G by du, 7.6 G real (t1205/jit-main, t1205/jit-s); nothing else passes"
   }
  ],
  "context_gaps": [

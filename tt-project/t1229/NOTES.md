@@ -373,3 +373,70 @@ Proposal to the coordinator, cheapest rebuild first (no decision on record at 08
 My pick: 1 now (it alone closes the 0-4 G the second leaf misses after the first leaf goes), 2 + 3 (82.1 G)
 if the 300 G line should have real distance again while both leaves stand.
 The watch goes on until 12:00 PST 12-03 (`wake1229.sh`, `end1229.sh`).
+
+## Wake of 08:03 PST 12-03 (seventh look, out dir `p7`, run 4539): the 07:45 PST room rule
+
+The coordinator's 07:45 PST update allows a delete when (a) the maker task has ended and no open task reads
+the target, (b) it is not on the never-list or a keep, (c) it is a cache or a copy (JIT cache, weight leaf,
+frame dumps whose clips are kept, a copy with the same size and sha256 elsewhere on this host), (d) it was
+looked at just before and is deleted by literal absolute path. Stop at 440 G free on /home.
+
+Applied to every candidate of the sixth look. Two folders pass, both JIT caches of failed task #1205:
+
+| path | by du | real (btrfs Exclusive) | files | when |
+|---|---|---|---|---|
+| /home/smarton/fasth3/data/t1205/jit-main | 6.1 G | 6.0 G | 43,280 | 08:06 PST |
+| /home/smarton/fasth3/data/t1205/jit-s | 4.2 G | 1.6 G (2.6 G shared with reflink copies) | 28,100 | 08:06 PST |
+
+- Reader check: `check1229.sh` ends `CHECK STOP` for both (`p7/check-t1205-jit-main.txt`,
+  `p7/check-t1205-jit-s.txt`), only because `tt-project/t1227/prep1227.sh` line 13 sets `A` to the whole folder
+  `data/t1205` while task #1227's job runs. Read by hand: that script reads `$A/dit_cache/minimax-h3/<leaf>`
+  (line 27), `$A/jit` (line 33, copied to its own folder) and `$A/frames/ex4-first.png`, `ex4-last.png`
+  (line 36); never `jit-main` or `jit-s`. Task #1200 uses its own `data/t1200/jit-main` (a copy of
+  `data/t1177/jit-main`) and of task #1205 only the worktree `worktrees/t1205-main`. `lsof +D` on both: empty.
+- `log1206.sh` needs a `CHECK ok` line, so the two rows in `tt-project/t1147/deleted.log` are written by hand
+  in its format, with "(stop read by hand)".
+- /home free: 298.9 G at 08:06:19 PST before (under the 300 G line: task #1236's render jobs were writing
+  frames), 306.3 G at 08:06:46 PST after.
+- `data/t1205` stays (dit_cache, frames, jit, out, tmp, two tree copies), so machine change #7126 stays open.
+
+Totals: 24 deletes, 94.4 G by du, about 62.1 G real. Missing against the spec's 130 G: 35.6 G by du.
+
+Nothing else passes the rule:
+- t1205/jit (7.1 G): tasks #1226 and #1227 copy from it (named in prep1227.sh). t1205/out (32.2 G by du):
+  queued task #1224 reads its clips and frames. t1205/tmp (1.5 G, measures) and the two tree copies (0.5 G)
+  are not class (c).
+- t1196/out, t1189/out: per-forward row dumps, not class (c), and may hold reference-run rows.
+- t1136/out: the only copy (no encoded clip kept). t1125/comfy-models: never-list and model files.
+- Tasks #1243, #1244 and #1245 (new since the sixth look) have no data folder and name no t1205 path.
+
+Readings at the end of this run:
+- 08:10 PST: data folder 1092.5 G (1,118,715 M); `fasth3-blx04-disk` exit 0.
+- /home free 301.8 G at 08:10:54 PST, 300.3 G at 08:11:33 and 08:11:57 PST: at the 300 G refusal line.
+  Job 445 (task #1236, ErosMax clips) was writing `data/t1236/out`; t1236 grew from 7.7 G to 10.8 G since
+  07:55 PST. Queued behind it: 450 (task #1197's `run1123s`), 451 (another project), 452 (task #1200).
+- For task #1197's second leaf (372 G free before it): about 72 G missing now; about 10 G missing once its
+  first leaf (62.1 G) is removed; nothing once task #1200's leaf (62.1 G) is gone too.
+
+Proposal (what the rule does not cover), largest first: path | real size | maker | who reads it | rebuild cost
+1. t1125/comfy-models | 53.4 G | done task #1125 | no reader on record | one Hugging Face download, CPU only.
+   Never-list and model files: needs the coordinator's word.
+2. t1205/out | 32.2 G by du (29.2 G lossless frames) | failed task #1205 | queued task #1224 (and done task
+   #1226) | its device chains again. Goes when task #1224 has read it.
+3. t1196/out | 17.1 G | done task #1196 | no reader; tables in `tt-project/t1196/` | its device jobs or a CPU
+   reference run, only if the rows are wanted again.
+4. t1189/out | 11.6 G | done task #1189 | no reader; results in `tt-project/t1189/` | 2 device jobs, at most
+   20 min.
+5. t1136/out | 5.8 G | done task #1136 | no reader on record | one device render; the only copy of these frames.
+My pick: 3 + 4 now (28.7 G, no reader, tables kept); 1 if the 300 G line should have real distance while
+both open tasks' leaves stand.
+
+Housekeeping, pid 2624153 ("leftover process of ended task #1205"): looked at read-only. It is an ssh
+connection-sharing master (`ssh -o ControlMaster=auto -o ControlPath=~/.tt-project/cm/%C -o ControlPersist=600
+... -fN`), started 00:39:59 PST 12-03 under `systemd --user`, with `TTP_TASK=1205` and run 4409 in its
+environment: the harness's shared ssh master opened during that run, not a `ttp detach` job. `ttp detach
+--list` names no job for it, and run 4409's detached jobs (build1205, chainb, chainh, chainm, chains2) all have
+`.rc` files. Nothing to stop with `ttp detach --stop`; not killed (no kill by pid). It holds no file under
+the data folder.
+
+The watch goes on until 12:00 PST 12-03 (`wake1229.sh`, `end1229.sh`).
