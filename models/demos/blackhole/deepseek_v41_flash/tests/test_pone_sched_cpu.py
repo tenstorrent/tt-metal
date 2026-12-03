@@ -794,3 +794,41 @@ def test_keyed_image_requests_commit_like_text(monkeypatch):
     _call(a, [(0, "K", _tok(3000, 10), 0, 3000)], mm={"pv": ["px"], "spans": [[(100, 500, "img")]]})
     p = a.slots.physical(0)
     assert a.pp.lc.state(p) == PD.DECODE and not a.pp.lc.life(p).nocommit
+
+
+def test_rejected_image_row_restarts_from_zero(monkeypatch):
+    """vis 7d7eab69ec8: a new image request on a vLLM hit P cannot honour comes back as ``rejected``: the row computes nothing, returns 0 and the plugin's
+    restart hook gets its request id (the scheduler then preempts it and re-admits it from 0 with every image); without the hook / request ids: a loud failure
+    """
+    import sys
+
+    monkeypatch.setenv("DSV41_PONE_IMAGES", "1")
+    asked = []
+
+    class PV(_FakePV):
+        def prepare_step(self, vbook, items, rows_mm, *a, **k):
+            out, skipped, seqs = super().prepare_step(vbook, items, rows_mm, *a, **k)
+            return out, skipped, {0}, seqs  # (row 0 rejected)
+
+    pv = PV()
+    _with_fake_pv(monkeypatch, pv)
+    monkeypatch.setitem(sys.modules, "vllm_tt_plugin", SimpleNamespace())
+    monkeypatch.setitem(
+        sys.modules, "vllm_tt_plugin.prefix_hooks", SimpleNamespace(request_restart_from_zero=asked.append)
+    )
+    a = FakeAdapter()
+    a.pp.chunk_vis = pv.chunk_vis
+    t = _tok(6000, 11)
+    out = _call(
+        a,
+        [(0, "IMG", t, 4096, 6000), (1, "TXT", _tok(3000, 12), 0, 3000)],
+        mm={"pv": ["px", None], "spans": [IMG_SPAN, []]},
+    )
+    p_img, p_txt = a.slots.physical(0), a.slots.physical(1)
+    assert asked == ["IMG"] and out.tolist() == [0, 100 + p_txt]
+    assert a.pp.lc.state(p_img) == PD.FREE and not [c for c in a.be.calls if c[0] == "chunk" and c[1] == p_img]
+    a.release_request(0)  # (the plugin preempts IMG: release_request of its slot)
+    assert p_img not in a.slots.live
+    monkeypatch.setitem(sys.modules, "vllm_tt_plugin.prefix_hooks", SimpleNamespace())  # (a plugin without the hook)
+    with pytest.raises(ValueError, match="restart hook"):  # allow-pytest.raises: CPU test with --noconftest
+        _call(a, [(2, "IMG2", t, 4096, 6000)], mm={"pv": ["px"], "spans": [IMG_SPAN]})

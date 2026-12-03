@@ -609,6 +609,32 @@ def _resume_from_own_blocks(gen, i, rid, toks, total, st):
     return plan.user, int(plan.hit_tokens)
 
 
+def _request_restarts(rejected, request_ids, phys):
+    """the rows ``p_vision.prepare_step`` rejected -> the plugin restarts their requests from position 0 (``prefix_hooks.request_restart_from_zero``). A loud
+    failure when the plugin has no such hook or the call carries no request ids (the row cannot be served correctly). -> the row indices.
+    """
+    rejected = set(rejected or ())
+    if not rejected:
+        return set()
+    try:
+        from vllm_tt_plugin.prefix_hooks import request_restart_from_zero
+    except ImportError as e:
+        raise ValueError(
+            f"pone: image rows {sorted(rejected)} need a restart from 0 and the plugin has no restart hook"
+        ) from e
+    for i in sorted(rejected):
+        rid = request_ids[i] if request_ids is not None and i < len(request_ids) else None
+        if rid is None:
+            raise ValueError(
+                f"pone: image row {i} needs a restart from 0 and the call carries no request id (prefill_request_ids)"
+            )
+        request_restart_from_zero(rid)
+        gen_log(
+            f"pone: request {rid} (user {phys[i]}): vLLM's prefix hit hides images P would compute: restarted from position 0 with every image"
+        )
+    return rejected
+
+
 def place(gen, toks, starts, ends, empty_slots, request_ids=None, totals=None):
     """users of the rows of one P-only prefill call: a continuation keeps the user its request is bound to (by request id, else by the token prefix the tracker recorded); a new request
     on a reserved APC hit takes the reserved user; any other new request claims a free user that no hit reserved. -> (phys, starts, hit rows) with the effective starts (a continuation
@@ -729,7 +755,7 @@ def prefill_forward(
     phys, eff, hits = place(gen, toks, starts, ends, [int(s) for s in empty_slots], request_ids, totals)
     items = [PItem(phys[i], toks[i], eff[i], ends[i]) for i in range(N)]
     total_map = {phys[i]: (totals[i] if totals is not None else ends[i]) for i in range(N)}
-    vis_map, skipped, noc_users = None, set(), None
+    vis_map, skipped, noc_users, restart = None, set(), None, set()
     if images_enabled() and (img_rows or getattr(gen, "vbook", None) is not None):
         # (the vision track's module, ssinghal/pone-vis)
         from models.demos.blackhole.deepseek_v41_flash.tt import p_vision as PV
@@ -747,14 +773,11 @@ def prefill_forward(
             sync=gen.pp.drain,
             log=gen_log,
         )
-        # (items, skipped, seqs); the vision track's work in progress adds ``rejected`` rows before seqs (a vLLM prefix hit on a new image request P cannot
-        # serve: the 10-31 bug). TODO(vis, state/pone_sched_to_vis.md): the agreed caller action; until then such a row fails loudly
+        # (items, skipped, seqs), or (items, skipped, rejected, seqs) since vis 7d7eab69ec8: ``rejected`` = a new image request on a vLLM prefix hit
+        # P cannot honour (vLLM stripped the pixels of images P would compute: the 10-31 bug). Such a row computes nothing; the plugin restarts the
+        # request from position 0 with every image (``prefix_hooks.request_restart_from_zero``; coordinator 12-03, state/pone_sched_to_vis.md)
         cut, skipped, seqs = got[0], got[1], got[-1]
-        rejected = got[2] if len(got) == 4 else set()
-        if rejected:
-            raise ValueError(
-                f"pone: image rows {sorted(rejected)} start on a vLLM prefix hit P cannot serve (images are served cold: TT_MM_PREFIX_KEYS=0)"
-            )
+        restart = _request_restarts(got[2] if len(got) == 4 else set(), request_ids, phys)
         items = [PItem(p, t, st, e, None if e >= ends[i] else ends[i]) for i, (p, t, st, e) in enumerate(cut)]
         vis_map = {phys[i]: seqs.get(phys[i]) for i in img_rows}
         vis_map.update({p: q for p, q in seqs.items() if p in phys})
@@ -791,11 +814,13 @@ def prefill_forward(
                 gen._mm_salt(mm, i),
                 request_ids[i] if request_ids is not None and i < len(request_ids) else None,
             )
-    run = [it for i, it in enumerate(items) if i not in skipped]
+    run = [it for i, it in enumerate(items) if i not in skipped and i not in restart]
     if run:
         res = gen.pp.run(run, total_map, final_map, rid_map, vis_map, want_logits, nocommit=noc_users)
     else:
-        res, gen.pp.last = {}, {"skipped": len(skipped)}
+        res, gen.pp.last = {}, {"skipped": len(skipped), "restart": len(restart)}
+    for i in restart:  # (nothing computed; the plugin drops this row's token and preempts the request)
+        res[phys[i]] = (0, None)
     # skipped pieces: nothing computed (the plugin discards the token of a non-final piece; vLLM's next piece starts at its end)
     for i in skipped:
         p = phys[i]
@@ -803,7 +828,7 @@ def prefill_forward(
         if gen.pp.lc.state(p) in (BOUND, PREFILL):
             gen.pp.bump(p, ends[i])
     for i, p in enumerate(phys):
-        if i in skipped:
+        if i in skipped or i in restart:
             continue
         gen.book.set_prompt(p, toks[i, : items[i].end].reshape(-1))
         gen.inprog.update(
