@@ -86,7 +86,8 @@ struct RingJointSDPAParams {
         bool dynamic_local_n = false,
         bool output_concat_heads = false,
         bool v_heads_in_row = false,
-        ttnn::operations::transformer::SDPAPrecision precision = ttnn::operations::transformer::SDPAPrecision::STANDARD) :
+        ttnn::operations::transformer::SDPAPrecision precision =
+            ttnn::operations::transformer::SDPAPrecision::STANDARD) :
         joint_strategy(std::move(joint_strategy)),
         scale(scale),
         is_causal(is_causal),
