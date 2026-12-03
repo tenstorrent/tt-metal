@@ -84,3 +84,21 @@ Spec cells not run under the one-comparison bound: four-off, length, rung-pair, 
   (the look, the rule, the page row, maybe the deciding job). So: NO on_pass_cmd. The wake runs the post script itself:
   tt-project/harness/bin/fasth3-cpu bash tt-project/t1257/post1257.sh   (first step of NEXT WAKE above, before TABLE.txt)
 - 13:38 PST: job 514 still first in the queue, not started. Chain m1 still runs detached (rc file: state/runs/4617/m1.rc).
+
+## Run 4629 (14:04 PST 12-03): RESULT, same as main
+- Job 514 (blx04, main ef845e9eb28a) ended completed, exit 0, 1 clip kept (1 passed); job 1 of 2, job 2 not needed and not run.
+- RULE.sha256 checked before the post script: d375cfcd1007... = RULE.txt, unchanged.
+- post1257.sh ran (fasth3-cpu). By RULE.txt, on the x264 veryfast crf 17 exports: SAME AS MAIN.
+  mean luma at frames 0/40/79/120/157: ours 75.7/80.4/79.1/79.2/79.1; main 76.6/81.4/80.0/80.4/80.5 (largest difference 1.4);
+  clip mean ours 79.2, main 80.4. Both low by the level line (more than 20 under 125.05); 0 frames under 0.85 x frame 0 on both.
+  Start noise equal by hash on both sides; both 4 forwards (num_inference_steps 5), shifts 12 / 3.
+- Support (not the verdict): PSNR-Y between the exports 23.6 dB mean (lowest 20.4), PCC-Y 0.913 mean (lowest 0.824): same scene,
+  details differ. Our arm was not set like main, so this pixel difference is 'not decided', not 'our device path'.
+  Main's frame 0 against the first picture: PSNR-Y 13.16 (ours 13.22); main lossless y0 76.6, last 80.38 (t1227's scripts).
+- Look (sheet.png, ours top, main bottom): same framing and level on both, no seams or artifacts on either.
+- Records: TABLE.txt and rows.json copied here; clips under /home/smarton/fasth3/data/t1257/out/{main-fp-d,cmp}.
+- Page: /home/smarton/fasth3/private/lx-ref-dark/index.html has the section "Against tt-metal main", the table row
+  main-fp-d and the arm section (clips/main-fp-d-s44.mp4, clips/pair-main-fp-d.mp4, look/sheet-main-fp-d.png).
+- No code change. Open (X): model's own or the device path main and ltx-rt share (no CPU reference at this size);
+  main's dynamic-length + FSDP line not run (no leaf); the pixel difference to main with our arm set like main (the job 2 template).
+- Done: tp-commit of this file, TABLE.txt, rows.json; o413 progress; hand-off done, no_push.

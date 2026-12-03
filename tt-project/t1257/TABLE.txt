@@ -1,0 +1,9 @@
+task 1257, the one comparison, by RULE.txt (measures on the x264 veryfast crf 17 exports): same as main
+noise same on both sides: True (main's draw {'condition': 'bb5ae374fa281492', 'video': '3a79a1344335e8ff', 'audio': '8ec790e85d6999d8'})
+mean luma at frames 0/40/79/120/157: ours 75.7/80.4/79.1/79.2/79.1; main 76.6/81.4/80.0/80.4/80.5
+abs difference at those frames: 1.0/1.0/1.0/1.2/1.4; clip mean ours 79.2, main 80.4, difference 1.2 (rule: 10 or less at each and in the mean)
+lowest frame: ours 75.7 at 0, main 76.6 at 0; frames under 0.85 x frame 0: ours 0, main 0
+low by the level line (clip mean more than 20 under 125.05): ours True, main True
+support: lossless frames at 0/40/79/120/157: ours 75.6/80.3/78.8/79.1/78.9; main 76.6/81.3/79.8/80.3/80.4; PSNR(Y) mean 23.6 dB, min 20.4; PCC(Y) mean 0.913, min 0.824
+load line, ours: ltx-rt 51a4e808fa4c, blx04 job 477 (task 1227 arm fp-d): MINIMAX_H3_DYNAMIC_LENGTH=0 (bucketed, 52206 rows padded to rung 55296); MINIMAX_H3_AGMM_MODE, _QKV_MM_FIDELITY, _FF_UP_MM_FIDELITY, _SDPA_MM_FIDELITY not set (the tree's defaults); preset lightx2v-ref, every forward dense; VAE encoder float32. Not set like main.
+load line, main: tree ef845e9eb28a, blx04 job 514, weight mode resident_adaln_minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16_e470d3043fb3_x1.0, dynamic_length=False, bucket_denoise=False, agmm_mode=AgmmMode.BALANCED, dit_fsdp=False; switches set in the job: {"MINIMAX_H3_MODEL_PATH": "/home/smarton/models/minimax-h3", "TT_DIT_CACHE_DIR": "/home/smarton/fasth3/data/t1257/dit_cache-main"}

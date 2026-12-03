@@ -1,0 +1,112 @@
+{
+ "verdict": "same as main",
+ "noise_same": true,
+ "frames": {
+  "ours": 158,
+  "main": 158
+ },
+ "pick": [
+  0,
+  40,
+  79,
+  120,
+  157
+ ],
+ "ours": [
+  75.67,
+  80.39,
+  79.05,
+  79.18,
+  79.06
+ ],
+ "main": [
+  76.63,
+  81.4,
+  80.05,
+  80.36,
+  80.5
+ ],
+ "abs_diff": [
+  0.96,
+  1.0,
+  1.0,
+  1.18,
+  1.44
+ ],
+ "clip_mean": {
+  "ours": 79.23,
+  "main": 80.4,
+  "abs_diff": 1.16
+ },
+ "lowest": {
+  "ours": [
+   75.67,
+   0
+  ],
+  "main": [
+   76.63,
+   0
+  ]
+ },
+ "low_by_level_line": {
+  "ours": true,
+  "main": true
+ },
+ "under_0.85_of_frame0": {
+  "ours": 0,
+  "main": 0
+ },
+ "lossless": {
+  "ours": [
+   75.64,
+   80.3,
+   78.84,
+   79.08,
+   78.94
+  ],
+  "main": [
+   76.6,
+   81.31,
+   79.84,
+   80.27,
+   80.38
+  ],
+  "clip_mean": [
+   79.06,
+   80.23
+  ]
+ },
+ "psnr_y_db": {
+  "mean": 23.62,
+  "min": 20.43
+ },
+ "pcc_y": {
+  "mean": 0.9129,
+  "min": 0.8239
+ },
+ "main_job": "514",
+ "main_tree": "ef845e9eb28a370e7f7c19f3cba6dd46803dddc5",
+ "main_noise": {
+  "condition": "bb5ae374fa281492",
+  "video": "3a79a1344335e8ff",
+  "audio": "8ec790e85d6999d8"
+ },
+ "main_frames_sha256": "971f5508ef7c7b7c",
+ "main_load_line": {
+  "dit_weight_mode": "resident_adaln_minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16_e470d3043fb3_x1.0",
+  "attrs": {
+   "dynamic_length": false,
+   "bucket_denoise": false,
+   "agmm_mode": "AgmmMode.BALANCED",
+   "dit_fsdp": false,
+   "trace_denoise": false,
+   "video_shift": 12.0,
+   "audio_shift": 3.0
+  },
+  "switches": {
+   "MINIMAX_H3_MODEL_PATH": "/home/smarton/models/minimax-h3",
+   "TT_DIT_CACHE_DIR": "/home/smarton/fasth3/data/t1257/dit_cache-main"
+  }
+ },
+ "ours_load_line": "ltx-rt 51a4e808fa4c, blx04 job 477 (task 1227 arm fp-d): MINIMAX_H3_DYNAMIC_LENGTH=0 (bucketed, 52206 rows padded to rung 55296); MINIMAX_H3_AGMM_MODE, _QKV_MM_FIDELITY, _FF_UP_MM_FIDELITY, _SDPA_MM_FIDELITY not set (the tree's defaults); preset lightx2v-ref, every forward dense; VAE encoder float32. Not set like main."
+}
