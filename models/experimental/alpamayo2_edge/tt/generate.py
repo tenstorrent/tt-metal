@@ -25,11 +25,17 @@ from models.tt_dit.encoders.transformer import MAX_CHUNK_SIZE
 from models.tt_dit.utils import tensor
 
 
+# Fills each row's ids after its first anchor, as upstream's `generated_ids`; no token has this id.
+PAST_ANCHOR = -1
+
+
 @dataclass
 class CotResult:
-    tokens: torch.Tensor  # [B, T] generated ids; the last step is the latest row's anchor
+    # [B, T] generated ids, `PAST_ANCHOR` after each row's first anchor; the last column is the latest row's anchor.
+    tokens: torch.Tensor
     offsets: torch.Tensor  # [B] prompt length + index of each row's first anchor + 1
-    logits: torch.Tensor | None  # [B, T, V] fp32 raw logits that tokens[:, t] was drawn from
+    # [B, T, V] fp32 raw logits each step drew from; past a row's anchor, those of the id it decoded and cached.
+    logits: torch.Tensor | None
     # The B-sample cache, positioned at the largest offset; owned by the caller, who deallocates it. The expert writes
     # its action rows past that prefix, so the LM cannot decode from it after the flow. None once released.
     cache: AlpamayoCache | None
@@ -44,10 +50,15 @@ def _supported_batch(batch: int) -> bool:
     return 0 < batch <= MAX_SAMPLES and (batch < 8 or batch % 8 == 0)
 
 
+def _out_of_vocab(ids: torch.Tensor, vocab: int) -> bool:
+    return ids.numel() > 0 and bool((ids.min() < 0) | (ids.max() >= vocab))
+
+
 def check_generation_args(
     inp: ModelInputs,
     *,
     tokens: TokenIds,
+    vocab: int,
     image_rows: int,
     num_samples: int,
     max_new_tokens: int,
@@ -56,10 +67,24 @@ def check_generation_args(
     """Raises `ValueError` on arguments `generate_cot` cannot run, before any device work.
 
     Args:
+        vocab: The LM's vocabulary size.
         image_rows: Rows of vision embeddings the prompt's image tokens take, in order.
     """
-    if inp.input_ids.shape[0] != 1 or not bool(inp.attention_mask.all()):
+    if inp.input_ids.ndim != 2 or inp.input_ids.shape[0] != 1 or not bool(inp.attention_mask.all()):
         msg = "generation takes a single unpadded prompt"
+        raise ValueError(msg)
+    prompt_len = inp.input_ids.shape[1]
+    if tuple(inp.position_ids.shape) != (3, 1, prompt_len):
+        msg = f"position_ids must be [3, 1, {prompt_len}] for the prompt, got {list(inp.position_ids.shape)}"
+        raise ValueError(msg)
+    # The device embedding has no bounds check, and a negative id wraps when cast to uint32.
+    if _out_of_vocab(inp.input_ids, vocab):
+        ids = inp.input_ids
+        msg = f"input_ids must be in [0, {vocab}), got ids from {int(ids.min())} to {int(ids.max())}"
+        raise ValueError(msg)
+    patch_rows = int(inp.image_grid_thw.prod(-1).sum())
+    if inp.patches.shape[0] != patch_rows:
+        msg = f"{inp.patches.shape[0]} patch rows for image grids of {patch_rows} patches"
         raise ValueError(msg)
     if not _supported_batch(num_samples):
         msg = f"num_samples must be in [1, 8) or a multiple of 8 up to {MAX_SAMPLES}, got {num_samples}"
@@ -67,9 +92,13 @@ def check_generation_args(
     if max_new_tokens < 1:
         msg = f"max_new_tokens must be positive, got {max_new_tokens}"
         raise ValueError(msg)
-    if forced is not None and forced.shape[0] != num_samples:
-        msg = f"forced CoT has {forced.shape[0]} rows for {num_samples} samples"
-        raise ValueError(msg)
+    if forced is not None:
+        if forced.ndim != 2 or forced.shape[0] != num_samples:
+            msg = f"forced CoT must be [num_samples={num_samples}, T], got {list(forced.shape)}"
+            raise ValueError(msg)
+        if _out_of_vocab(forced, vocab):
+            msg = f"forced CoT ids must be in [0, {vocab}), got ids from {int(forced.min())} to {int(forced.max())}"
+            raise ValueError(msg)
     # The device embedding scatters the vision rows into the image tokens without a bounds check.
     image_tokens = int((inp.input_ids == tokens.image).sum())
     if image_tokens != image_rows:
@@ -78,7 +107,7 @@ def check_generation_args(
     # The decode rotates each new token at cache position + rope_deltas with a 1D table, which continues the
     # prompt's M-RoPE only when the prompt's last token sits at S - 1 + rope_deltas on all three axes.
     last = inp.position_ids[:, 0, -1]
-    if not bool((last == inp.input_ids.shape[1] - 1 + inp.rope_deltas[0, 0]).all()):
+    if not bool((last == prompt_len - 1 + inp.rope_deltas[0, 0]).all()):
         msg = f"the prompt's last M-RoPE positions {last.tolist()} do not continue as S - 1 + rope_deltas"
         raise ValueError(msg)
 
@@ -111,6 +140,10 @@ def generate_cot(
         max_new_tokens: Most tokens generated per row; an anchor drawn on the last one is still cached.
         return_logits: Keeps the raw logits of every step.
 
+    Returns:
+        The ids up to each row's first anchor, `PAST_ANCHOR` after it. The cache holds the ids each row decoded past
+        its anchor while it waited for the latest one; `CotResult.offsets` keeps the expert from attending to them.
+
     Raises:
         ValueError: Anything `check_generation_args` rejects, a `cache` too small for the padded prompt and
             `max_new_tokens`, or a row with no anchor after `max_new_tokens` tokens or at the end of `forced`.
@@ -119,6 +152,7 @@ def generate_cot(
         check_generation_args(
             inp,
             tokens=tokens,
+            vocab=lm.config.vocab_size,
             image_rows=vision_embeds.shape[0],
             num_samples=num_samples,
             max_new_tokens=max_new_tokens,
@@ -194,8 +228,10 @@ def generate_cot(
             # Every row has its anchor, and the last one was drawn on the final step: it is the latest anchor.
             decode(uncached)
 
+        # The cache keeps the ids a row decoded past its anchor while it waited for the others; the expert masks them.
+        past_anchor = torch.arange(generated.shape[1]) >= (offsets - prompt_len)[:, None]
         return CotResult(
-            tokens=generated,
+            tokens=generated.masked_fill(past_anchor, PAST_ANCHOR),
             offsets=offsets,
             logits=torch.stack(kept_logits, dim=1) if return_logits else None,
             cache=cache,

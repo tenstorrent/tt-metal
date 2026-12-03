@@ -2,8 +2,10 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""Host-side CoT generation loop against a scripted language model: stop logic, anchor caching, sampling; and the
-cache sizing."""
+"""Host-side CoT generation loop against a scripted language model: stop logic, anchor caching, the ids past each
+row's anchor, sampling and the argument checks; and the cache sizing."""
+
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -11,7 +13,8 @@ import torch
 import ttnn
 from models.experimental.alpamayo2_edge.common.inputs import ModelInputs
 from models.experimental.alpamayo2_edge.tt.utils import round_up
-from models.experimental.alpamayo2_edge.tt.generate import CotResult, generate_cot
+from models.experimental.alpamayo2_edge.tt.generate import PAST_ANCHOR, CotResult, generate_cot
+from models.experimental.alpamayo2_edge.tt.model import Alpamayo2EdgeTT
 from models.experimental.alpamayo2_edge.tt.text import AlpamayoCache
 
 PROMPT = 10
@@ -60,6 +63,7 @@ class FakeLM:
 
     def __init__(self, vocab: int, script: list[list[int]]) -> None:
         self.vocab = vocab
+        self.config = SimpleNamespace(vocab_size=vocab)
         self.script = script
         self.decoded: list[list[int]] = []
         self.rope_offsets: list[list[int]] = []
@@ -90,6 +94,10 @@ class FakeLM:
 
 def _generate(cfg, lm, **kwargs) -> CotResult:
     return generate_cot(lm, _inputs(), NO_IMAGES, tokens=cfg.tokens, cache=FakeCache(), **kwargs)
+
+
+def _assert_no_device_work(lm: FakeLM) -> None:
+    assert not lm.returned and not lm.decoded, "the check runs before the prefill"
 
 
 def test_stop_one_step_after_anchor(cfg):
@@ -131,7 +139,8 @@ def test_rows_wait_for_the_latest_anchor(cfg):
     )
     assert prefill_cache.deallocated and not cot.cache.deallocated
 
-    assert torch.equal(cot.tokens, forced)
+    # Row 0 decodes past its anchor until row 1 has one; those ids come back as PAST_ANCHOR.
+    assert cot.tokens.tolist() == [[TEXT[0], anchor, PAST_ANCHOR, PAST_ANCHOR], forced[1].tolist()]
     assert cot.offsets.tolist() == [PROMPT + 2, PROMPT + 4]
     assert lm.decoded == forced.T.tolist()
     assert lm.rope_offsets == [[ROPE_DELTA, ROPE_DELTA]] * 4
@@ -175,7 +184,7 @@ def test_image_token_mismatch_raises(cfg, expect_error):
     lm = FakeLM(cfg.text.vocab, [[TEXT[0]]])
     with expect_error(ValueError, "0 image tokens for 4 vision embeddings"):
         generate_cot(lm, _inputs(), torch.zeros(4, 2048), tokens=cfg.tokens, cache=FakeCache())
-    assert not lm.returned, "the check runs before the prefill"
+    _assert_no_device_work(lm)
 
 
 def test_inconsistent_rope_deltas_raise(cfg, expect_error):
@@ -185,7 +194,79 @@ def test_inconsistent_rope_deltas_raise(cfg, expect_error):
     inputs.rope_deltas = inputs.rope_deltas + 1
     with expect_error(ValueError, "do not continue as S - 1 \\+ rope_deltas"):
         generate_cot(lm, inputs, NO_IMAGES, tokens=cfg.tokens, cache=FakeCache())
-    assert not lm.returned, "the check runs before the prefill"
+    _assert_no_device_work(lm)
+
+
+@pytest.mark.parametrize("shape", [(4,), (1, 4), (2, 2, 4)])
+def test_forced_cot_of_wrong_shape_raises(cfg, shape, expect_error):
+    lm = FakeLM(cfg.text.vocab, [[TEXT[0]]])
+    with expect_error(ValueError, r"forced CoT must be \[num_samples=2, T\]"):
+        _generate(cfg, lm, num_samples=2, forced=torch.full(shape, TEXT[0]))
+    _assert_no_device_work(lm)
+
+
+@pytest.mark.parametrize("bad_id", [-1, "vocab"])
+def test_forced_cot_outside_vocab_raises(cfg, bad_id, expect_error):
+    bad_id = cfg.text.vocab if bad_id == "vocab" else bad_id
+    lm = FakeLM(cfg.text.vocab, [[TEXT[0]]])
+    with expect_error(ValueError, "forced CoT ids must be in"):
+        _generate(cfg, lm, forced=torch.tensor([[TEXT[0], bad_id, cfg.tokens.future_start]]))
+    _assert_no_device_work(lm)
+
+
+@pytest.mark.parametrize("bad_id", [-1, "vocab"])
+def test_prompt_outside_vocab_raises(cfg, bad_id, expect_error):
+    """A negative id wraps when cast to uint32, and the device embedding does not bounds-check."""
+    bad_id = cfg.text.vocab if bad_id == "vocab" else bad_id
+    lm = FakeLM(cfg.text.vocab, [[TEXT[0]]])
+    inputs = _inputs()
+    inputs.input_ids[0, 3] = bad_id
+    with expect_error(ValueError, "input_ids must be in"):
+        generate_cot(lm, inputs, NO_IMAGES, tokens=cfg.tokens, cache=FakeCache())
+    _assert_no_device_work(lm)
+
+
+@pytest.mark.parametrize("shape", [(3, PROMPT), (3, 1, PROMPT - 1), (1, 1, PROMPT)])
+def test_position_ids_of_wrong_shape_raise(cfg, shape, expect_error):
+    lm = FakeLM(cfg.text.vocab, [[TEXT[0]]])
+    inputs = _inputs()
+    inputs.position_ids = torch.zeros(shape, dtype=torch.int64)
+    with expect_error(ValueError, rf"position_ids must be \[3, 1, {PROMPT}\]"):
+        generate_cot(lm, inputs, NO_IMAGES, tokens=cfg.tokens, cache=FakeCache())
+    _assert_no_device_work(lm)
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_prompt_not_single_raises(cfg, batched, expect_error):
+    lm = FakeLM(cfg.text.vocab, [[TEXT[0]]])
+    inputs = _inputs()
+    inputs.input_ids = inputs.input_ids.expand(2, -1) if batched else inputs.input_ids[0]
+    with expect_error(ValueError, "generation takes a single unpadded prompt"):
+        generate_cot(lm, inputs, NO_IMAGES, tokens=cfg.tokens, cache=FakeCache())
+    _assert_no_device_work(lm)
+
+
+def test_patches_not_matching_the_grids_raise(cfg, expect_error):
+    lm = FakeLM(cfg.text.vocab, [[TEXT[0]]])
+    inputs = _inputs()
+    inputs.patches = torch.zeros(4, 768)
+    with expect_error(ValueError, "4 patch rows for image grids of 0 patches"):
+        generate_cot(lm, inputs, NO_IMAGES, tokens=cfg.tokens, cache=FakeCache())
+    _assert_no_device_work(lm)
+
+
+def test_run_checks_before_the_vision_tower(cfg, expect_error):
+    """`run` expands a 1-D forced CoT to every sample and checks it before encoding the images."""
+
+    class FailingVision:
+        def forward(self, *args, **kwargs):
+            raise AssertionError("the vision tower ran before the arguments were checked")
+
+    lm = FakeLM(cfg.text.vocab, [[TEXT[0]]])
+    model = Alpamayo2EdgeTT(cfg, vision=FailingVision(), lm=lm, action=None)
+    with expect_error(ValueError, "forced CoT ids must be in"):
+        model.run(_inputs(), num_samples=2, forced_cot=torch.tensor([TEXT[0], -1, cfg.tokens.future_start]))
+    _assert_no_device_work(lm)
 
 
 @pytest.mark.parametrize("prompt", [3236, 3200, 3256, 3329])

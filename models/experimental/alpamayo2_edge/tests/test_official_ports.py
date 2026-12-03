@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """The host code ported from the official package against the official model's capture: CoT sampling, the action
-in-proj's Fourier features, the Euler integrator, the expert's positions and the action decoder."""
+in-proj's Fourier features, the Euler integrator, the expert's positions and mask, and the action decoder."""
 
 import pytest
 import torch
@@ -12,6 +12,7 @@ from models.experimental.alpamayo2_edge.common.action import (
     action_features,
     action_to_traj,
     euler_sample,
+    expert_mask,
     expert_position_ids,
 )
 from models.experimental.alpamayo2_edge.common.sampling import process_logits, sample
@@ -56,6 +57,19 @@ def test_expert_position_ids_match_official(cfg, sample_inputs, official):
     rope_deltas = sample_inputs.rope_deltas.repeat_interleave(batch, dim=0)
     positions = expert_position_ids(official["offsets"], rope_deltas, cfg.action.n_waypoints)
     assert torch.equal(captured, positions.expand(3, -1, -1))
+
+
+def test_expert_frame_keeps_each_rows_offset():
+    """The capture forces one CoT on every row; rows whose anchors differ each get their own mask and positions."""
+    offsets, rope_deltas, prefix, n = torch.tensor([3297, 3384]), torch.tensor([[-80], [-80]]), 3392, 64
+    mask = expert_mask(offsets, prefix, n)
+    blocked = torch.finfo(mask.dtype).min
+    for row, offset in enumerate(offsets.tolist()):
+        assert (mask[row, :, :, :offset] == 0).all()
+        assert (mask[row, :, :, offset:prefix] == blocked).all()
+        assert (mask[row, :, :, prefix:] == 0).all()
+    positions = expert_position_ids(offsets, rope_deltas, n)
+    assert torch.equal(positions, offsets[:, None] + rope_deltas + torch.arange(n))
 
 
 def test_action_to_traj_matches_official(cfg, sample_inputs, official):
