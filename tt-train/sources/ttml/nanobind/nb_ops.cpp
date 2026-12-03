@@ -566,7 +566,10 @@ void py_module(nb::module_& m) {
             &ttml::ops::concat,
             nb::arg("tensors"),
             nb::arg("dim"),
-            "Concatenate rank-4 tensors along dim; backward slices the gradient back to each input.");
+            "Concatenate tensors of matching rank (>= 1) along dim (negative dim counts from the end); backward "
+            "slices the gradient back to each input that requires grad. On a device mesh, concat works per shard: a "
+            "Shard(dim) result keeps its Shard(dim) label, so gathering yields per-shard interleaving "
+            "([A_0|B_0|A_1|B_1...]); gather first for a global concat along a sharded dim.");
         py_reshape.def(
             "slice",
             &ttml::ops::slice,
@@ -574,7 +577,10 @@ void py_module(nb::module_& m) {
             nb::arg("dim"),
             nb::arg("start"),
             nb::arg("end"),
-            "Elements [start, end) along dim; backward zero-fills the rest of the input's gradient.");
+            "Elements [start, end) of a tensor (rank >= 1) along dim (negative dim counts from the end; negative "
+            "start/end are not supported and raise ValueError); backward zero-pads the gradient back to the input's "
+            "shape. On a device mesh, slice works per shard: a Shard(dim) result keeps its Shard(dim) label, so "
+            "gathering yields per-shard interleaving; gather first for a global slice along a sharded dim.");
     }
 
     {

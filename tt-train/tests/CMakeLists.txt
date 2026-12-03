@@ -69,6 +69,7 @@ set(SOURCES
     ops/distributed/ring_attention_merge_test.cpp
     ops/distributed/mesh_workload_cache_hit_test.cpp
     ops/distributed/gumbel_sample_mesh_test.cpp
+    ops/distributed/concat_slice_mesh_test.cpp
     ops/distributed/moe_ep_mesh_test.cpp
     ops/distributed/vocab_parallel_cross_entropy_loss_test.cpp
     ops/linear_op_test.cpp
