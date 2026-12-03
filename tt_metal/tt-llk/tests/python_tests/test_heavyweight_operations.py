@@ -88,9 +88,14 @@ def test_float32_input_keeps_the_8_bit_exponent_range_otherwise(out_format, kwar
 def test_the_float32_src_family_matches_the_harness(arch):
     """The golden reads the family off Dest and the harness reads it off the
     output format. Two rules for one question, so they have to agree or the
-    golden unpacks at a precision the device never used."""
+    golden unpacks at a precision the device never used.
+
+    The 16-bit Dest is the half worth spelling out. A Float32 input does not
+    name its own family there, so left to derive one the golden refuses and
+    every one of those rows is skipped rather than compared.
+    """
     golden = EltwiseBinaryGolden(MathOperation.Elwadd, MathFidelity.LoFi, arch=arch)
-    checked = 0
+    checked = {DestAccumulation.No: 0, DestAccumulation.Yes: 0}
     for out_format, dest_acc in itertools.product(
         (
             DataFormat.Float32,
@@ -100,6 +105,13 @@ def test_the_float32_src_family_matches_the_harness(arch):
         ),
         (DestAccumulation.No, DestAccumulation.Yes),
     ):
+        dest_format = None
+        if dest_acc is DestAccumulation.No:
+            dest_format = (
+                DataFormat.Float16
+                if out_format is DataFormat.Float16
+                else DataFormat.Float16_b
+            )
         try:
             _, cfg = golden._make_config(
                 DataFormat.Float32,
@@ -107,7 +119,7 @@ def test_the_float32_src_family_matches_the_harness(arch):
                 operands=2,
                 geometry=dict(num_faces=4, face_r_dim=16),
                 tiles_per_output=1,
-                dest_format=None,
+                dest_format=dest_format,
                 dest_acc=dest_acc,
                 pack_effects={},
             )
@@ -116,8 +128,10 @@ def test_the_float32_src_family_matches_the_harness(arch):
         assert golden._default_src_format(cfg, 0) is infer_unpack_out(
             DataFormat.Float32, out_format, dest_acc
         ), f"{arch.name} {out_format} dest_acc={dest_acc}"
-        checked += 1
-    assert checked, "no configuration was reachable, so this checked nothing"
+        checked[dest_acc] += 1
+    assert all(
+        checked.values()
+    ), f"{checked} on {arch.name}, so one Dest width went unchecked"
 
 
 # ---------------------------------------------------------------------------
