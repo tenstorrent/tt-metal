@@ -1,0 +1,1238 @@
+#1238	queued	light	Class-fix link for correction #2802 (a relayed new order read as a repeat)	starts when user msg #1371 (the study pause): harness class-fix tasks wait on the user's marker
+#1237	running	standard	PR 66680: finish bringing main into its branch (continues #1225, whose run ended clean but was never closed out)
+#1236	running	standard	ErosMax one pass against the card's two-pass recipe on blx04: cost per 10 s clip and the sign-text wobble
+#1235	running	standard	Two-pass recipe for ErosMax/Mystic: cost per 10 s clip and sign-text flicker from existing logs and clips (read-only)
+#1234	done	standard	Daemon reap stall: 3 finished runs unreaped for 41 min (reap_runs overruns its 30 s step on run 4479's end): find the cause and clear it
+#1233	queued	standard	harness: link correction #2779 (relayed LCM sampler order flagged as a repeat of message 971) to its class fix	starts when safety: the user's pause (user msg #1371: at most 4 workers, only on landing work); class-fix harness tasks wait on the user's restart marker, like tasks…
+#1232	done	standard	o466 receipt: the three checks of message id 2710 with their evidence files, every cell reported (read only)
+#1231	done	standard	question: LCM sampler on ErosMax and Mystic, from code and records: first+last frames and references at 4 forwards, time per step, warm traces, and our ErosMax loop against the card's ComfyUI workflow
+#1230	running	standard	ErosMax (4, 6, 8 forwards) and Mystic (8) on the hedgehog start-picture clip, Euler against LCM from the same noise on blx04; then LCM at 4 forwards with first+last frames and with a reference
+#1229	running	standard	blx04 data folder, sixth pass: free room for the resumed weight builds (data folder 1081 G against the 1150 G refusal line, /home 388 G free)
+#1228	done	standard	question: task 1205's final hand-off for the chat: its rule's verdict on the pick, the note to sulphur, the 29-against-23 grey level reconcile (read only)
+#1227	running	standard	LightX2V reference-mode clip with two anchored pictures goes dark in the middle (ex4, blx04 job 411): find the cause
+#1226	running	standard	Chained LightX2V stream remedy (tone match, then detail levelled to 0.85): 16 clips and a second start picture on blx04, fold the rows into the chain report, then the proposal to sulphur
+#1225	failed	standard	PR 66680 (draft, FastH3's own): merge tt-metal main into its branch to clear the stale-base CI failure, CPU checks
+#1224	queued	standard	Find and fix the 2 grey level drop at a render's first frame on base H3 (HyperFlow 8 and LightX2V 4)
+#1223	done	standard	Review #1221: PR 66861 (draft, FastH3's own): merge tt-metal main into its branch and resolve the one doc conflict, CPU checks
+#1222	done	standard	question: third read of the chained LightX2V stream target for the chat (the levelling arm's blx04 rows, by 04:15 PST)
+#1221	done	standard	PR 66861 (draft, FastH3's own): merge tt-metal main into its branch and resolve the one doc conflict, CPU checks
+#1220	done	standard	continue: fold task 1205's and task 1216's rows, the remaining flicker rows and the pairs into the #1215 table and settle the pick
+#1219	done	standard	question: second read of the chained LightX2V stream target for the chat (first rows of ours, about 03:35 PST)
+#1218	done	standard	Read-only, 02:40 PST: what is in hand on the chained-stream detail target for the 03:00 PST chat message (message id 2747)
+#1217	queued	standard	harness: link correction #2747 (relayed re-target of the LightX2V remedy, tagged as a repeat of message 971), correction #2698, correction #2706, correction #2710 to their class fix; one upstream note	starts when user msg #1371 (study pause: at most 4 workers, only on landing work); class-fix harness tasks wait on the user's restart marker; safety: the user's pause
+#1216	done	standard	HyperFlow 8 on base H3 in an 8-clip start-frame chain on blx04: does its detail run away clip over clip the way LightX2V's does
+#1215	done	standard	LightX2V runs away in sharpness along a chained stream (Jared's shimmering and glitching, reproduced): find the smallest serving-side remedy that keeps 8 chained clips level
+#1214	done	standard	Sulphur 3 at 50 steps: per-forward device check against ComfyUI's kept forwards (where the twin parts from the reference)
+#1213	done	standard	Read-only: is the uneven 8-frame cadence LightX2V's own? Cadence by n mod 8 on the authors'-code CPU clips against their device twins (existing clips only)
+#1212	done	standard	Read-only, 02:20 PST: state of the LightX2V order for the 02:45 PST chat update (remedy candidates, the chain's h3-10eros half, the stream check)
+#1211	done	standard	LightX2V streams: does serving's stream filter, encode or join handling turn the uneven 8-frame cadence into ghosting or flashes? CPU-only, on clips that exist, with a pair and one note to sulphur
+#1210	done	standard	Read-only: the figures in the three LightX2V tasks' interim reports (weights, cadence, chain) for the chat's second message
+#1209	done	standard	blx04 data folder, fifth pass: share the bytes of the two Sulphur 3 cache copies, then free room for tonight's urgent LightX2V jobs when /home is under 372 G free (after task 1206)
+#1208	done	standard	PR 66861: whose branch it is, its head branch name and the files that conflict with main (read only)
+#1207	queued	standard	harness: class fix for correction #2698, correction #2700, correction #2706 (relayed urgent LightX2V orders flagged as repeats): looks and pairs cover the input shapes serving runs, and a served-quali	starts when user msg #1371 (study pause): class-fix harness tasks wait on it; safety: the user's pause
+#1206	done	standard	blx04 data folder, fourth pass: commit the delete log, free room from finished tasks' JIT caches and freed weight caches so the urgent LightX2V jobs keep their room (after task 1198)
+#1205	failed	standard	LightX2V first+last-frame job (ex4, seed 44, 10 s, 1344x768): reproduce the pops at frames 8k+1 on blx04 as served and on tt-metal main from the same noise, bisect the difference, fix on ltx-rt or pro
+#1204	done	standard	LightX2V on base H3: is the adapter still fused on the host in fp32 with stochastic rounding (PR 62888) on every serving path? Name the commit, compare tensors on the cold-load and swap paths, fix the
+#1203	done	standard	LightX2V glitchy, flashy, shimmering in first+last-frame stream clips (Jared, demo 12-03 11:00 PST): are the served merged weights the PR 62888 host fuse; device pair against main; chained clips; fix 
+#1202	done	standard	Host float32 time embedding on base H3: why the text clip's forward 3 audio rows end 1.06 points further with the fix (CPU first), then the fix, the rule's job again, the look and landing or a proposa
+#1201	done	standard	Two small chores: tell sulphur that 51a4e808fa4c is on ltx-rt (unless task 1187 already did), and one read of blx04's line for jobs 350, 352, 353, 355
+#1200	running	standard	Sulphur 3 + HyperFlow 8: name what in our branch dissolves the banner that tt-metal main keeps (ltx-rt set like main from job 226's start noise, then flip or first-forward compare; authors' code on CP
+#1199	done	standard	Landing completeness of finished tasks 1165 and 1140: record task 1165's landed commit in its task record, and say whether task 1140's branch holds code that is not on ltx-rt (read only, no push)
+#1198	done	standard	blx04 data folder, third pass: free room from finished tasks' weight caches once /home is under 450 G free (after task 1147)
+#1197	running	standard	ErosMax full + Mystic 0.25 on LightX2V (4 forwards) and on HyperFlow (8): the two rows task 1123 left, then the note to sulphur with every stack's verdict
+#1196	done	standard	LightX2V forward 1 on base H3: attention's precision arms on the device (one blx04 job, four arms), then the fix with its clip look if an arm passes
+#1195	queued	standard	Mystic fuses (v1tm, v1tm025), reference jobs: Sol on the last forward against every forward dense on a still shot from one start noise; take out each tree-default entry that is not clean	starts when user msg #2334 (base models first): a Sol pair on the Mystic fuses is variant work that the exceptions of message ids 2377, 2382, 2385 and 2483 do not name…
+#1194	queued	standard	Authors' code on CPU at 1344x768, 39 frames, resumed from task 1185's saved forward (cap 20 h), with 39-frame device twins: is LightX2V's frame-24 sharpening the adapters' own?
+#1193	cancelled	light	Review #1180: ErosMax low-step file (v1t), reference jobs at 4 forwards: Sol on the last forward against all dense from one start noise, then take the entry out of the tree default unless the pair is
+#1192	done	standard	[daily-review] Disable daily-review: the project is stopped (user #394/#395, decision 2026-10-27 says to keep it off after final summar
+#1191	done	standard	ErosMax 8 (v1t), second seed: does to_qkv at hifi2 alone keep its static-region gain at seed 42? Three one-clip blx04 jobs, pairs, one note to sulphur
+#1190	done	standard	LightX2V forward 1 on base H3: what is left in the device blocks without the time embedder's share, op by op from block 1 (CPU only, saved rows)
+#1189	done	standard	Host float32 time embedding on base H3 (task 1161's fix): the authors' states into forwards 2-4 with the fix off and on, the look on LightX2V 4 and HyperFlow 8, then land or propose (blx04, at most 5 
+#1188	done	standard	Sulphur 3 at 50 steps: authors'-code CPU reference (ComfyUI, 22 frames, 448x256) and one device twin
+#1187	done	standard	Sulphur 3 at 50 steps: which speed defaults move the hedgehog cut (tree defaults cut at frame 104, main at 114), a second seed, then the tree default with its test and landing
+#1186	done	standard	Sulphur 3 + HyperFlow 8 on tt-metal main from job 226's start noise: is the banner change the model's own or ours (blx04, at most 4 jobs)
+#1185	done	standard	LightX2V against HyperFlow at 1344x768 with the authors' code on CPU: is the frame-24 sharpness gap the adapters' own (CPU only, 25 frames, sized first)
+#1184	done	light	Review #1151: Float32 H3 VAE encoder on the landed ltx-rt head: device run on LightX2V 4 and HyperFlow 8, gain guard in the device test, end-frame and reference requests, ltx-rt beside tt-metal main f
+#1183	done	standard	ErosMax full (v1n) at 20 and 30 steps on the hedgehog start frame: does a shorter recipe give a sharp full-steps baseline?
+#1182	done	standard	ErosMax low-step file, text scene forward 1: ComfyUI on the device's text rows (CPU only): text encode or blocks?
+#1181	queued	standard	The 6 s step-cache entry of Mystic full 0.75 (v1nm): remove it if no box serves the file, check it against every step if one does	starts 12:51 PST
+#1180	done	standard	ErosMax low-step file (v1t), reference jobs at 4 forwards: Sol on the last forward against all dense from one start noise, then take the entry out of the tree default unless the pair is clean
+#1179	done	standard	Run 4294 of task 1178 (read-only umd-pin question): did it write outside its folders? Read the run's record, change nothing
+#1178	done	standard	ltx-rt's umd submodule pin (d89e5207) is not on GitHub's tt-umd: which commit set it, whose it is, the smallest fix (read only, git)
+#1177	done	standard	Sulphur 3 on H3, what task 1140 left: inventory, Sulphur 3 + HyperFlow 8, full steps three ways on hedgehog and alley, the 1344x768 brightening on main
+#1176	done	standard	ErosMax low-step file, text scene forward 1: block-by-block compare, device against ComfyUI (one CPU forward, one blx04 job)
+#1175	done	standard	blx04 broker line, one read about 15:10 PST 12-02: where the reference job of task 1165 and the Sulphur 3 + HyperFlow 8 job of task 1140 stand, with end estimates (order o439, due 16:30 PST)
+#1174	done	standard	Order of 06:13 PST 12-02, item 2: list the six four-off pairs from files (clips, numbers, face crops), read only
+#1173	done	standard	One read after FastH3's blx04 submit hold ends (14:30 PST 12-02): every waiting chain, the broker's line, the disk check
+#1172	done	standard	blx04 data folder: free room before FastH3's 14:30 PST submits and name what grew since 12:50 PST 12-02 (1219 G of the 1300 G line)
+#1171	done	standard	blx04 broker-fix window: answer sulphur's withdraw request (note 8f910b37ed548f71) with the state of FastH3's line, withdraw a FastH3 job only if one still waits, quote the disk read
+#1170	done	standard	ErosMax low-step file, text scene audio at forwards 1-4: ComfyUI against ComfyUI under our RoPE frequencies (CPU only)
+#1169	done	standard	blx04 broker-fix window: send FastH3's reply to sulphur (task #1167's run could only draft it), move our submit hold's expiry to 14:30 PST, give the switch values for to_qkv alone
+#1168	done	standard	Low-step files, second look: ErosMax + Mystic 8 with to_qkv alone and on a second seed, and ErosMax 8 with to_qkv and ring attention off together
+#1167	done	light	blx04 broker-fix window, second read: answer sulphur's reply (FastH3 cancels no job), name the 12:32 PST landing, acknowledge one echo
+#1166	done	standard	Why ErosMax full (v1n) is soft at 50 steps on a start frame: a short ComfyUI CPU reference and its device twin
+#1165	done	standard	ErosMax low-step file's four-off default: one reference-job device run on the landed default path, CPU tests for the two untested switches and the hand-over, comment trims (review task #1156's finding
+#1164	done	standard	blx04 broker-fix window 13:00-14:00 PST 12-02: write FastH3's own submit hold file at 12:20 PST and tell sulphur
+#1163	done	standard	Harness: FastH3's own cap on its jobs waiting in blx04's line from 8 to 12, script and test together (qwait-1123-own)
+#1162	done	standard	ErosMax low-step file, text scene: the device fed ComfyUI's own input at every forward (one 448x256 blx04 job, four off)
+#1161	done	standard	LightX2V text clip on base H3: forward 1's velocity is 25% rms off the authors' code on main and ltx-rt alike: split prompt embeddings from block numerics, fix what differs
+#1160	done	standard	LightX2V sharper than HyperFlow at frame 120 at 1344x768 on base H3: split clip length from picture size (pairs on ltx-rt, then tt-metal main)
+#1159	done	standard	continue: the 6 s step-cache entries of the 50-step ErosMax builds (v1n, v1nm, v1nm025) against every step
+#1158	done	light	Task #1135's result files: correction lines for the mixed luma fit and the repeated forwards, two script notes (from its review)
+#1157	done	standard	ErosMax low-step file against ComfyUI on the text scene: read the reference job task #1125 left running, and list where each of its 14 cells was answered
+#1156	done	light	Independent review of task #1125's two landed commits (9d86674d8c1c, 946933ca6e94): the low-step ErosMax file's new tree defaults, and whether device job 187 ran the landed code
+#1155	done	standard	Fix the ponytail lane's findings on #1140
+#1154	done	standard	Review #1140: Sulphur 3 (SulphurAI) bring-up on H3: fetch and verify s3.safetensors, layout and loader, low-step files, then full steps, LightX2V 4 and HyperFlow 8 clips by the model accuracy method
+#1153	done	standard	Review #1140: Sulphur 3 (SulphurAI) bring-up on H3: fetch and verify s3.safetensors, layout and loader, low-step files, then full steps, LightX2V 4 and HyperFlow 8 clips by the model accuracy method
+#1152	queued	standard	Harness: class fix for correction #2483: an arm labelled every-change-off is checked against its job record, layout-triggered speed defaults included	starts when safety: the user's pause (user msg #1371: at most 4 workers, only on landing work); a harness class fix is no landing work, like tasks #1126, #1130, #1133 and…
+#1151	done	standard	Float32 H3 VAE encoder on the landed ltx-rt head: device run on LightX2V 4 and HyperFlow 8, gain guard in the device test, end-frame and reference requests, ltx-rt beside tt-metal main from the same s
+#1150	done	standard	Four ComfyUI-layout speed defaults off against as served: ErosMax + Mystic at 8 forwards, the one-at-a-time split, cost from job logs, switches for sulphur
+#1149	done	standard	Review #1140: Sulphur 3 (SulphurAI) bring-up on H3: fetch and verify s3.safetensors, layout and loader, low-step files, then full steps, LightX2V 4 and HyperFlow 8 clips by the model accuracy method
+#1148	done	light	Review #1136: Darkening from frame 0 on LightX2V 4 and HyperFlow 8 start-frame clips (base H3, main and ltx-rt alike): bisect the port on CPU, fix on ltx-rt, report for main
+#1147	done	standard	blx04 data folder near FastH3's own 1150 G line again (submits refused 04:40-04:58 PST 12-02): free room from finished tasks' regenerable files (second pass after task 1141)
+#1146	done	standard	Review #1131: LightX2V on ltx-rt against main, hedgehog start frame ex4 seed 44: which of our switches triples the change on the static background? Bisect, fix, land
+#1145	done	standard	Harness: the ltx-rt push checks run the two LightX2V default test files (test_sol_schedule_minimax_h3.py, test_minimax_h3_adapter_settings.py)
+#1144	queued	standard	Harness: FastH3's blx04 disk gate must not pass when its size scan times out (keep the last good figure)	starts when safety: the user's pause (user msg #1371: at most 4 workers, only on landing work). A harness fix no landing needs tonight: the data folder was at 964 G of…
+#1143	done	standard	Full steps as the quality baseline: Mystic full (v1nm025) and ErosMax raw (v1n) as the tree runs them against our speed defaults disabled, alley seed 6 and hedgehog seed 44, base H3 full beside; then 
+#1142	queued	light	harness: link correction #2385 (relayed order for full-steps baselines of the finetunes, tagged as a repeat of message 971) to its class fix	starts when user msg #1371 (study pause: at most 4 workers, only on landing work); class-fix harness tasks wait on the user's restart marker; safety: the user's pause
+#1141	done	standard	blx04 data folder: free room for tonight's Sulphur 3 and variant renders (regenerable caches of finished tasks only; the rest as a list)
+#1140	done	standard	Sulphur 3 (SulphurAI) bring-up on H3: fetch and verify s3.safetensors, layout and loader, low-step files, then full steps, LightX2V 4 and HyperFlow 8 clips by the model accuracy method
+#1139	queued	light	harness: link correction #2377 (relayed order on the sulphur variants as stackable Eros and Mystic options, tagged a repeat of message 971) to its class fix	starts when safety: the user's pause (user msg #1371: ship, don't study; class-fix harness tasks wait for it)
+#1138	done	standard	Answers from files and code: is sulphur's 4-step or 8-step model LightX2V's or HyperFlow's, can those adapters go onto 10Eros-Max, and do the variants still run the defaults HyperFlow lost
+#1137	queued	light	harness: link correction #2375 (relayed order on first-frame blur, sharpness and darkening of LightX2V and HyperFlow, tagged a repeat of message 971) to its class fix	starts when safety: the user's pause (user msg #1371: at most 4 workers, only on landing work); a harness link task is no landing work
+#1136	done	standard	Darkening from frame 0 on LightX2V 4 and HyperFlow 8 start-frame clips (base H3, main and ltx-rt alike): bisect the port on CPU, fix on ltx-rt, report for main
+#1135	done	standard	HyperFlow and LightX2V on base H3: does our bf16 adapter merge lose or distort the adapter? CPU numbers, a small A/B, a small fix if it does
+#1134	queued	standard	harness: class fix for correction #2337 - pair tables take each clip's attention mode from its job record, never typed	starts when safety: the user's pause (user msg #1371: at most 4 workers, only on landing work); class-fix harness tasks wait on it like #1126, #1130 and #1133
+#1133	queued	standard	Class fix for correction #2332, correction #2334: base models are proved first; a user's list of checks becomes ledger rows with owners	starts when safety: the user's pause (user msg #1371: only landing work takes a worker); a harness class fix is no landing work
+#1132	done	standard	HyperFlow and LightX2V on base H3: files and model setup checked against the official repos (sha256, configs, adapter header)
+#1131	done	standard	LightX2V on ltx-rt against main, hedgehog start frame ex4 seed 44: which of our switches triples the change on the static background? Bisect, fix, land
+#1130	queued	standard	Class fix for correction #2323, correction #2327, correction #2328, correction #2329: compare orders get an owner the turn they arrive; a reference is code that is not ours	starts when safety: the user's pause (user msg #1371: at most 4 workers, only on landing work); a harness class fix is no landing work
+#1129	done	standard	HyperFlow leaves SOL_DEFAULT_ON and LOWRES_DEFAULTS on ltx-rt (its own small commit)
+#1128	done	standard	continue: missing cells of #1110 Does the fp32 torch reference with the Mystic 0.25 weights repaint the background? ex4 start-frame case on the host CPU, beside the device clip at the same length and
+#1127	done	standard	correction #2312: mark the shimmer readings of HyperFlow and 10Eros-Max as withdrawn in the fine-noise tables and READMEs
+#1126	queued	standard	Class fix for correction #2312, correction #2316: a shimmer measure is no verdict until it reads the user's verdicts right; every claim carries temporal crops and a served-default row	starts when user msg #1371 (study pause: at most 4 workers, only on landing work); class-fix harness tasks wait on the user's restart marker; safety: the user's pause
+#1125	done	standard	10Eros-Max Turbo at 8 forwards: the card's sampler and steps against ours (FastVideo's PDD student, ComfyUI, Chili's job records), then the fix on ltx-rt
+#1124	done	standard	HyperFlow at 8 forwards rendered correctly: our loop against the authors' code and ComfyUI (sampler, (t, r) per forward, grid, adapter scale), a same-noise reference clip, then the fix on ltx-rt
+#1123	done	standard	10Eros-Max and Mystic on LightX2V at 4 forwards, then on the HyperFlow adapter at 8: pairs with crops on cases ex1-ex4, files and settings for sulphur
+#1122	done	standard	Served default (Sol-Attn on) against all dense from the same start noise: HyperFlow 8, 10Eros-Max Turbo 8 and LightX2V 4 on c4 text and ex4 start frame; clips folder posted at once
+#1121	done	standard	continue: missing cells of #1119 continue: missing cells of #1108 Is the shimmer on tt-metal main? Mystic 0.25 hedgehog seed 42 and alley seed 6 at 4 and 8 dense forwards on main's tip, beside the ltx
+#1120	done	standard	continue: missing cells of #1117 continue: missing cells of #1109 Background repaint on ex4 start-frame clips: Turbo 8 and Mystic 8, all dense and Sol, on ltx-rt (seeds 42-44), with bgkept checked aga
+#1119	done	standard	continue: missing cells of #1108 Is the shimmer on tt-metal main? Mystic 0.25 hedgehog seed 42 and alley seed 6 at 4 and 8 dense forwards on main's tip, beside the ltx-rt rows (a measure and a look)
+#1118	done	standard	[daily-review] Disable daily-review: the project is stopped (user #394/#395, decision 2026-10-27 says to keep it off after final summar
+#1117	done	standard	continue: missing cells of #1109 Background repaint on ex4 start-frame clips: Turbo 8 and Mystic 8, all dense and Sol, on ltx-rt (seeds 42-44), with bgkept checked against stills first (a measure and
+#1116	queued	standard	harness: link correction #2263 (relayed order for start and last frame with reference pictures, flagged as a repeated request) to its class fix	starts when user msg #1371 (study pause: at most 4 workers, only on landing work); class-fix harness tasks wait on the user's restart marker; safety: the user's pause
+#1115	done	standard	H3 ref2va: a reference picture can be the start or the last frame (anchor first|last), Mystic first; strips, then an opt-in landing on ltx-rt
+#1114	done	standard	blx04 submit gate: let a FastH3 task keep up to 3 jobs and FastH3 up to 8 jobs waiting in the broker's queue
+#1113	done	standard	Free about 140 G in the FastH3 data folder on blx04 from finished tasks' re-creatable caches (two pre-delete checks, literal paths)
+#1112	done	standard	Mystic repaint: attention-only against MLP-only tensor pick, case ex4 seed 42, two clips on the blx04 broker
+#1111	done	standard	How is the Mystic add-on fused in our tree and in the served file, against what its own card or workflow says? (file names, strength, blocks, order against the Turbo merge)
+#1110	done	standard	Does the fp32 torch reference with the Mystic 0.25 weights repaint the background? ex4 start-frame case on the host CPU, beside the device clip at the same length and size (a measure and a look)
+#1109	done	standard	Background repaint on ex4 start-frame clips: Turbo 8 and Mystic 8, all dense and Sol, on ltx-rt (seeds 42-44), with bgkept checked against stills first (a measure and a look)
+#1108	done	standard	Is the shimmer on tt-metal main? Mystic 0.25 hedgehog seed 42 and alley seed 6 at 4 and 8 dense forwards on main's tip, beside the ltx-rt rows (a measure and a look)
+#1107	queued	standard	Harness: the exabox-conn watcher keeps one episode per outage (no new issue on every run)	starts when held by the user's study pause: only landing work runs, at most 4 workers (user msg #1371)
+#1106	done	standard	H3 two-pass: the device latent upscaler accepts first-pass latent heights that do not split over the mesh rows (30x40 for 1024x768, 26x46 for 1344x768), opt-in on ltx-rt
+#1105	done	standard	H3 shortened two-pass with the device upscaler as one request: time and 5-seed shimmer check at 1344x768, then 1024x768 (a measure and a look)
+#1104	done	standard	H3 two-pass: the learned latent upscaler on the device (ttnn port, device time, parity with the host, shimmer check on hedgehog and alley), opt-in on ltx-rt
+#1103	done	standard	rerun: PR 66680 Tier 1 dit-common [wh_n150] on head a428516beb69
+#1102	done	standard	H3 pipeline: the two-pass recipe as one opt-in request (low-res first pass, plain latent upscale, short second pass) on ltx-rt
+#1101	done	standard	Two-pass short recipe for stream clips: 4 first-pass forwards at 640x480 and 896x512, second pass at 3 and 2 forwards, plain and learned upscale (Mystic 0.25, blx04)
+#1100	done	standard	Two-pass follow-up: stream-clip time estimates, three-clip alley folder, one alley clip with the workflow's 640x480 first pass (Mystic 0.25, blx04)
+#1099	done	standard	Prompt check of the finished start + last frame shimmer tables: which prompt text each clip was sent, sheet content in mid-clip frames, which tables stand (message id 2142)
+#1098	done	standard	Time all dense with a low-res first forward and VAE tile overlap 32 at 1344x768 (Lddd), so all dense fits the 9.3 s line; the same at 1024x768 toward 7 s for answers
+#1097	done	standard	PR 66680: one Tier 1 dit-common run on head a428516beb69
+#1096	done	standard	PR 66680: bring the description up to head a428516beb69 and read every check run of the head
+#1095	queued	standard	harness: class fix for correction #2109 (a relayed two-pass order tagged as a repeat of message 971): model card line on every quality spec, with a lint	starts when safety: the user's pause (user msg #1371: at most 4 workers, only on landing work); a harness class fix is not landing work
+#1094	done	standard	Two-pass recipe from the 10Eros-Max card: low-res first pass, learned latent upscaler, 3 lcm forwards at denoise 0.3; fp32 reference and blx04, against Chili on shimmer and fur band
+#1093	done	light	premise check for #1091: Video decode: keep the host blend buffers between decodes so no serving box pays page faults each clip (f102: 0.5-0.9 s a clip), same pixels, on by default on ltx-rt
+#1092	done	standard	Bug hunt, confirming step: base H3 against 10Eros-Max Turbo on whole-frame fine flicker (CPU-only pairs first; then Turbo at 49 forwards and base H3 at 8 and 24 forwards)
+#1091	done	standard	Video decode: keep the host blend buffers between decodes so no serving box pays page faults each clip (f102: 0.5-0.9 s a clip), same pixels, on by default on ltx-rt
+#1090	done	standard	Review #1005: Draft PR 66680: one last Tier 1 minimax-h3 CI run once main's Memory Test passes again
+#1089	done	standard	Draft PR 66703: dispatch the one last Tier 1 minimax-h3 run on its published head aee545deaf5a, wait and report
+#1088	queued	standard	Class fix for correction #2086: playable clips for the user's look use the served export recipe, and a new page's base clip is checked on shimmer against the last clip the user accepted	starts when safety: the user's pause (user msg #1371: at most 4 workers, only on landing work); a harness class fix is not landing work
+#1087	done	standard	Shimmer first: re-export tonight's stream clips (dense-steps, cuts, lowres-frames) from lossless frames with the served stream recipe (x264 veryfast crf 17, no sharpen), and where the VAE tile overlap
+#1086	done	standard	Shimmer first: 4 forwards all dense against ddds on Mystic start + last-frame stream clips at 1344x768 and 1024x768, and 6 forwards all dense at 1024x768 (timed, shimmer_p90, background, shelf-plant w
+#1085	done	standard	Review #934: Draft PR 66703: one last Tier 1 minimax-h3 CI run once main's Memory Test passes again
+#1084	queued	standard	Class fix for correction #2073, correction #2074: a cut's hit condition on the asker's real traffic is confirmed, or every figure is given with and without it; a relayed answer that arrives late is ch	starts when user msg #1371 (study pause: only landing work runs, at most 4 workers); class-fix harness tasks wait on the user's restart marker; safety: the user's pause
+#1083	done	standard	Streaming: served-tree move sheet for the ltx-rt tip ad0eadcc6592 and why box f102 holds the stream clip 6-8% longer than f302, from records only (no box moved, no run or login on serving boxes)
+#1082	done	standard	Streaming: the passing cuts measured together on the Mystic stream clip (one low-res forward, VAE overlap 32, prompt reuse at 10 s; one dense forward and overlap 32 at 4 s)
+#1081	done	standard	Default-on proposal: VAE tile overlap 32 on Mystic stream clips, after a wider seed check
+#1080	done	standard	[daily-review] Disable daily-review: the project is stopped (user #394/#395, decision 2026-10-27 says to keep it off after final summar
+#1079	done	standard	bug hunt: render sweep of the model-call inputs never varied (text handling, shift, base H3, frame spacing, start-noise generator), marks by RULE.txt
+#1078	cancelled	standard	Fix the ponytail lane's findings on #1071
+#1077	done	standard	Review #1071: ltx-rt: reuse the prompt encoding when an H3 stream clip repeats its prompt and frames (0.37 s a clip, sized)
+#1076	done	standard	Review #1072: ltx-rt: low-res first forwards on start-frame and start+last-frame H3 jobs (opt-in per-request switch for stream clips)
+#1075	cancelled	standard	[daily-review] Disable daily-review: the project is stopped (user #394/#395, decision 2026-10-27 says to keep it off after final summar
+#1074	done	standard	continue: #1073 marks table on the 162 hedgehog renders on record (width first), verdict by RULE.txt
+#1073	done	standard	bug hunt: does any setting of ours draw Chili's larger, darker hedgehog (CPU only, clips on record)
+#1072	done	standard	ltx-rt: low-res first forwards on start-frame and start+last-frame H3 jobs (opt-in per-request switch for stream clips)
+#1071	done	standard	ltx-rt: reuse the prompt encoding when an H3 stream clip repeats its prompt and frames (0.37 s a clip, sized)
+#1070	done	standard	ltx-rt: per-request count of dense forwards for Sol (a job switch beside H3_SOL_DENSE_JOB, no re-trace)
+#1069	queued	standard	harness: link correction #2011 (relayed streaming order flagged as a repeat) to its class fix	starts when user msg #1371 (study pause): class-fix harness tasks wait on it; safety: the user's pause
+#1068	done	standard	bug hunt: size-matched fur check on clips on record (CPU only, no render)
+#1067	done	standard	Streaming: can clip N's VAE and audio decode overlap clip N+1's forwards on one box (from the code)
+#1066	done	standard	Streaming cuts: low-res first forwards, 8 forwards with Sol, VAE switches on Mystic start+last-frame clips
+#1065	done	standard	Streaming: measured split of the Mystic start+last-frame clip (10 s, 4 s) and fewer dense forwards
+#1064	done	standard	Chili's pipeline: read what Chili runs between prompt and file, then one device arm per difference
+#1063	cancelled	standard	continue: missing cells of #1048 Slow-camera switch table: 10Eros-Max v1.0 Turbo and Mystic 0.25 at 8 forwards, Euler and LCM on served and exact math, cases 4 and 1 at seeds 42 and 43; shimmer median
+#1062	done	standard	10Eros-Max recipe audit: our weight conversion and sampler settings against ComfyUI-native and HyperFlow, then one device arm per difference
+#1061	queued	standard	Class fix for correction #1948, correction #1953, correction #1956: bisect where a visible artifact is absent, with a measure checked on the user's examples, before mitigation arms; every wake digest 	starts when user msg #1371: class-fix harness work is no landing work and waits on the user's study pause (safety: the user's pause)
+#1060	done	standard	Bug hunt row 2: the same models from a tt-metal main build on blx04, main against ltx-rt (PSNR, fine-noise measures)
+#1059	done	standard	Bug hunt row 1: HyperFlow 8 steps and LightX2V straight from ltx-rt, fine-noise measures on the hedgehog slow-camera case
+#1058	queued	standard	Class fix for correction #1905: a quality table of a served model starts from the served default cell and names each row's attention mode and box tree	starts when user msg #1371 (study pause: at most 4 workers, only on landing work); a harness class fix is not landing work, and the finding itself is applied to the…
+#1057	done	standard	Same-resolution refine pass as an opt-in switch for 10Eros-Max v1.0 Turbo and Mystic 0.25: Mystic rows beside Chili, playable pairs, land on ltx-rt
+#1056	queued	standard	Class fix for correction #1875: a shimmer or quality table names its export (path, preset, crf, sharpen) and compares arms at one export only	starts when user msg #1371 (study pause: at most 4 workers, only on landing work); a harness class fix is not landing work, and the finding itself is applied to the…
+#1055	cancelled	standard	continue #1051: LCM switch: refuse weights with PDD heads, test both refusals, raise before the step cache is allocated
+#1054	done	standard	Review #1039: LCM sampler for 10Eros-Max v1 Turbo and Mystic 0.25: check against ComfyUI's sample_lcm, measure against Euler on the still-camera cases, land as default at 6 and 8 forwards with a switc
+#1053	cancelled	standard	throughput: budget.max_parallel_workers waits over threshold; budget.max_parallel_workers not raised
+#1052	done	standard	continue: missing cells of #1045 Same-resolution refine pass for 10Eros-Max v1.0 Turbo: 8+3 and 6+3 forwards at 1344x768, no upscaler, Euler and LCM, slow-camera cases; shimmer median, worst tenth and
+#1051	done	standard	LCM switch: refuse weights with PDD heads, test both refusals, raise before the step cache is allocated
+#1050	queued	standard	Class fix for correction #1862, correction #1863: a comparison against a reference starts from the reference's own recipe and its like-for-like arm	starts when user msg #1371 (study pause: at most 4 workers, only on landing work); a harness class fix is not landing work, and the findings themselves are applied to the…
+#1049	done	standard	Mystic 0.25 against Chili's Mystic: how ours is built (LoRA file, strength, merge order, matmul settings) and whether strength 0.15 or 0.2 removes the extra shimmer over Turbo, slow-camera cases
+#1048	done	standard	Slow-camera switch table: 10Eros-Max v1.0 Turbo and Mystic 0.25 at 8 forwards, Euler and LCM on served and exact math, cases 4 and 1 at seeds 42 and 43; shimmer median, worst tenth and spike height be
+#1047	cancelled	standard	throughput: worker_slots waits over threshold; budget.max_parallel_workers not raised
+#1046	done	standard	Base 50-step H3 step cache, the 6 s start-frame cell: verdict on 20 camera pairs, default only if it holds, playable pairs, note to sulphur (o174)
+#1045	done	standard	Same-resolution refine pass for 10Eros-Max v1.0 Turbo: 8+3 and 6+3 forwards at 1344x768, no upscaler, Euler and LCM, slow-camera cases; shimmer median, worst tenth and spike height beside Chili
+#1044	done	standard	throughput: worker_slots waits over threshold; budget.max_parallel_workers not raised
+#1043	done	standard	Review #1039: LCM sampler for 10Eros-Max v1 Turbo and Mystic 0.25: check against ComfyUI's sample_lcm, measure against Euler on the still-camera cases, land as default at 6 and 8 forwards with a switc
+#1042	queued	standard	Harness: correction #1837 - independent steps of an urgent order start side by side; a one-job measure is timed from device minutes plus the queue	starts when the user's study pause (user msg #1371: only landing work runs; at most 4 workers); a harness class fix is not landing work
+#1041	done	standard	Playable side-by-side pairs for the user's look at the base H3 step cache (10 s text, 20 camera seeds)
+#1040	queued	standard	Class fix for correction #1829: a lead in our own rows gets its confirm-and-land task the turn it is posted	starts when user msg #1371 (Ship, don't study: at most 4 workers, only on landing work); it starts when the user restarts study work
+#1039	done	standard	LCM sampler for 10Eros-Max v1 Turbo and Mystic 0.25: check against ComfyUI's sample_lcm, measure against Euler on the still-camera cases, land as default at 6 and 8 forwards with a switch back
+#1038	queued	standard	Class fix for correction #1795: a measure is compared only between like clips (pixel size, export encode), and a relayed retraction reaches specs, memory and chat in the same turn	starts when held by the user's study pause (user msg #1371: only landing work runs)
+#1037	done	standard	Card two-pass in its real form on 10Eros-Max v1.0 Turbo: the workflow's learned latent upscaler on host (only if it runs as published), LCM passes, fresh noise; seeds 6, 15, 7
+#1036	done	standard	Single-pass sweep at 1344x768 on 10Eros-Max v1.0 Turbo 10 s: seeds 6, 15, 7; 8 and 12 forwards, shift 12 and 6, exact against served math, Euler against LCM
+#1035	done	standard	continue: missing cells of #1030 Dense path exactness: list every approximation active in the 10Eros-Max v1.0 Turbo dense arm, render seed 6 with all at their most exact, then the step ladder (4, 8, c
+#1034	queued	standard	Class fix for correction #1773, correction #1774: card rows for reference arms, and a re-ranked suspect list reaches the running tasks the same turn	starts when user msg #1371 (study pause: at most 4 workers, only on landing work)
+#1033	done	standard	Card two-pass workflow on 10Eros-Max v1.0 Turbo: 896x512 first pass, low-res handoff, short full-size pass (arms 6+2, 5+3, 3+1, 2+2)
+#1032	queued	standard	Class fix (correction #1761, correction #1763): a relayed reorder reaches running device chains in the same turn; a reference arm's step count is checked against the model card	starts when held by the user's study pause (user msg #1371: at most 4 workers, only on landing work); the orders themselves are applied to the running tasks already
+#1031	queued	standard	Class fix (correction #1743, correction #1747): after a host reboot, urgent chains are checked and the chat told; a look's reference arm needs a parity record	starts when held by the user's study pause (user msg #1371: at most 4 workers, only on landing work)
+#1030	done	standard	Dense path exactness: list every approximation active in the 10Eros-Max v1.0 Turbo dense arm, render seed 6 with all at their most exact, then the step ladder (4, 8, card steps) on seed 6 and old case
+#1029	done	standard	Reference parity of the device dense path: 10Eros-Max v1.0 Turbo text clip, seed 6, torch reference against device with the same starting noise (yes or no)
+#1028	done	standard	[daily-review] Disable daily-review: the project is stopped (user #394/#395, decision 2026-10-27 says to keep it off after final summar
+#1027	queued	standard	Harness: an urgent render reuses an existing driver, is queued first and sized from device minutes (correction #1734)	starts when held by the user's pause on non-landing work (user msg #1371: at most 4 workers, only on landing work)
+#1026	done	standard	Render the old test cases (4 prompts x seeds 42-44 x arms D, F, T, S) for the low-res first-2 look, on a copy of task 1022's driver
+#1025	done	standard	Mystic Turbo 0.25 on a t2va pipeline: blind drink-can look, dense against Sol, at 8 and 4 steps; a failing cell comes out of the t2va default
+#1024	queued	standard	correction #1701: a look's pass/miss rule is fixed before the result; a miss goes to the user with playable pairs, never a landing under a rewritten rule	starts when user msg #1371 (only landing work runs, at most 4 workers): the rule itself is in worker memory now; the lint waits for the user's restart of study work
+#1023	done	light	Review #1022: Low-res first 2 forwards (2/3) for 10Eros-Max v1.0 Turbo 10 s text at 4 steps: watch seeds 1, 7, 8, 16, second blind pass, one Sol job, land the default if it holds
+#1022	done	standard	Low-res first 2 forwards (2/3) for 10Eros-Max v1.0 Turbo 10 s text at 4 steps: watch seeds 1, 7, 8, 16, second blind pass, one Sol job, land the default if it holds
+#1021	queued	standard	Harness: reference arm proved dense in quality specs (correction #1656)	starts when held by the user's study pause (user msg #1371: 'Ship, don't study'): a harness class fix that no landing needs today; task 1020's spec already carries the…
+#1020	done	standard	20-seed check of the low-res first steps default against dense full-resolution steps: 10Eros-Max v1.0 Turbo 10 s text at 4 steps (o93)
+#1019	done	standard	Finish the tt-project template upgrade
+#1018	done	standard	Device run of the default path on the landed head 1bdbeebd963: 10Eros-Max v1.0 Turbo 10 s text at 4 steps (o93)
+#1017	done	standard	blx04 submit gate: admit by rank, then the chain refused longest (o225)
+#1016	done	standard	Scoring lists go to exabox CPUs at once: queue behind running jobs, hand over lists stuck on blx04's 4 places
+#1015	done	standard	blx04 data folder: hard-link the finished tasks' kernel-cache copies (from #1010)
+#1014	done	standard	LightX2V 10 s text LoFi default (c5ee48578d76): read motion smoothness on 5 seeds (from #1003)
+#1013	done	standard	20-seed check of the 10 s step cache on 10Eros-Max Non-Turbo (start-frame and text), default on per cell that holds
+#1012	queued	light	Terminal-Bench pre-flight: docker compose plugin missing for the bench this project owns	starts when user msg #1371: only landing work runs until the user restarts study work; the bench is no landing
+#1011	queued	standard	Class fix for correction #1613: a small-sample miss on a large gain gets a 20-seed check; no cell ordering when all cells are cheap to render	starts when user msg #1371: only landing work runs until the user restarts study work; this class fix is no landing
+#1010	done	standard	blx04 data folder near its 800 G limit: free room without losing results
+#1009	done	standard	[daily-review] Disable daily-review: the project is stopped (user #394/#395, decision 2026-10-27 says to keep it off after final summar
+#1008	done	standard	Non-Turbo step cache 6 s defaults: score the camera-motion clips, remove a cell that softens (o174)
+#1007	done	standard	Sol on 15 s Mystic clips: rows against dense per job kind, then the in-tree default to 15 s where it holds (o93)
+#1006	done	standard	Sol on the full-resolution step after the low-res steps: 10Eros-Max v1.0 Turbo 10 s text at 4 steps, on by default if its verdict holds
+#1005	done	standard	Draft PR 66680: one last Tier 1 minimax-h3 CI run once main's Memory Test passes again
+#1004	queued	standard	fasth3-landed-watch: one stable key with episodes instead of a key per commit	starts when user msg #1371: only landing work runs ('Cut spend: run at most 4 workers, only on landing work.'); this harness clean-up is no landing work (safety: the…
+#1003	done	standard	LightX2V image jobs: LoFi ring attention matmuls on by default (image jobs only, both trace sets kept), land; then settle the 10 s text cell on 5 seeds
+#1002	queued	standard	Class fix for correction #1574: a passing, reversible default lands at once; a tentative remark is no hold	starts when user msg #1371: only landing work takes a worker until the user restarts study work
+#1001	done	standard	Low-res first 3 of 4 steps on by default for 10Eros-Max v1.0 Turbo 10 s text at 4 steps, then land
+#1000	queued	standard	Class fix for correction #1552: ask the other side for its numbers before a spec orders a diagnostic it is already measuring	starts when user msg #1371: only landing work takes a worker until the user restarts study work
+#999	done	standard	LightX2V image jobs: cut the host-side image set-up so the 10 s first-and-last-frame clip is under 10 s (same output), then land
+#998	done	standard	Take the low-res first steps default for HyperFlow 6 s text out of ltx-rt in its own commit (background rule), then land
+#997	done	standard	continue: land Sol by default for Mystic text and image 4-step jobs (ready), then the 8-step and Turbo 6 s cells that pass VBench (#979 rows 2-7)
+#996	cancelled	standard	throughput: budget.max_parallel_workers waits over threshold; budget.max_parallel_workers not raised
+#995	done	standard	Review #979: Sol on Mystic and 10Eros-Max reference jobs: quality verdict per cell, on by default where it passes, commits to sulphur (o176)
+#994	done	standard	throughput: review_sweep, resource:blx04, budget.max_parallel_workers waits over threshold; not raised
+#993	done	standard	Fix the ponytail lane's findings on #914
+#992	queued	standard	Review #901: Sparse ring attention: keep each layer's plan across steps when the mask is held (plan cache; o93; follow-up of task 872)	starts when user msg #1371: 'Only work that lands in serving within a day counts.' The plan cache (#901) is a study row held on the user's pause, so its review waits with…
+#991	queued	standard	Harness: background-stability line lint for speed-default landings (correction #1532)	starts when user msg #1371: only landing work takes a worker; the rule itself is already applied by a standing memory entry and by spec lines on every open landing task
+#990	done	standard	Background stability of the low-res and Sol defaults against dense on the same seeds, beside the speed (tool, sheet and table)
+#989	queued	standard	Fix the ponytail lane's findings on #960	starts when user msg #1371: at most 4 workers, only on landing work; this is a test-only clean-up of commits already on ltx-rt (6a722c89c07, b8c2bb48649) and gates no…
+#988	cancelled	standard	10Eros-Max v1t 10 s text Sol at tau 1.97 by default: carry ad4804c33efe onto the tip, warm-up covers the cell, one blx04 job, land alone (o93)
+#987	done	standard	Review #914: H3 VAE decode: tile overlap 32 and LoFi decoder matmuls - quality verdict, then on by default where they pass
+#986	done	standard	FastH3 scoring route: cancel 3 dead exabox scoring jobs, qualify an idle node for CPU scoring, local fallback, quick rows first
+#985	done	standard	10Eros-Max 10 s at 4 forwards: first 2 forwards low-res on by default (5-seed check passed), land alone (o176)
+#984	done	standard	continue: exabox /data listing and clean-up of FastH3 output folders (low priority, 22.3 M slots free)
+#983	done	standard	continue: 50-step H3 step cache: 10 s verdict over 5 seeds, the 10 s default if it passes, the 6 s keyframe cell, notes to sulphur (o174, o93)
+#982	done	standard	Review #927: 50-step H3 step cache: device check on the landed head, 10 s quality, on by default where it passes, preset to sulphur (o93)
+#981	done	standard	Review #932: Step cache on 10Eros-Max Non-Turbo (50 steps, sulphur's 'Full steps'): careful threshold, quality checks, on by default where it holds (o93)
+#980	done	light	Review #974: LightX2V image jobs under realtime: one dense Sol step and the pre-step set-up cost, on by default for image jobs where it passes (o176)
+#979	done	standard	Sol on Mystic and 10Eros-Max reference jobs: quality verdict per cell, on by default where it passes, commits to sulphur (o176)
+#978	done	light	Review #972: continue: LightX2V reference cells (h3-fast-r2v) dense against Sol d2 at 6 s and 10 s, each on by default alone when it passes (o93)
+#977	done	standard	continue: 10Eros-Max 10 s text cell runs Sol at tau 1.97 with the pooled term off by default (o93, follow-up 6292)
+#976	queued	standard	Re-planned review of task 791's row-parallel to_out: read job 076, one arm-pair per job, verdict, landing with the switch not on	starts when user msg #1371: 'Only work that lands in serving within a day counts.' The switch is not on by default and no landing in serving needs it; the user's pause on…
+#975	done	standard	blx04: bring the FastH3 data folder under 740 G so landing jobs are not refused (rebuildable files of finished tasks only) (o176)
+#974	done	standard	LightX2V image jobs under realtime: one dense Sol step and the pre-step set-up cost, on by default for image jobs where it passes (o176)
+#973	done	standard	continue: land #962 low-res warm-up (device proof with a job shape that fits 600 s, then push)
+#972	done	standard	continue: LightX2V reference cells (h3-fast-r2v) dense against Sol d2 at 6 s and 10 s, each on by default alone when it passes (o93)
+#971	done	standard	Re-review #958: Review #908: Sol on by default for HyperFlow: 3-dense-step check at 6 s and 10 s, then the default and sulphur's preset
+#970	done	standard	Fix review #958: Sol on by default for HyperFlow: 3-dense-step check at 6 s and 10 s, then the default and sulphur's preset
+#969	done	light	Review #960: Land Mystic's Sol preset and the 10 s Sol default on ltx-rt after the Sol L1 fix, then the 12-shape one-worker check for F3
+#968	queued	standard	Push checks run the MiniMax H3 unit tests under models/tt_dit/tests/unit (review 947, finding 2)	starts when user msg #1371: only landing work takes a worker; no landing needs this check change
+#967	done	standard	Re-review #947: Review #906: H3 ref2va set-up: cut the token refiner's 0.63 s of host time per request (o93)
+#966	done	standard	Fix review #947: H3 ref2va set-up: cut the token refiner's 0.63 s of host time per request (o93)
+#965	cancelled	standard	Fix the ponytail lane's findings on #946
+#964	cancelled	standard	continue #960: Land Mystic's Sol preset and the 10 s Sol default on ltx-rt after the Sol L1 fix, then the 12-shape one-w
+#963	done	standard	HyperFlow Sol 10 s image: read its VBench when the scoring ends and apply the rule (cell stays on, or goes off in its own commit)
+#962	done	standard	H3 warm-up covers the default-on low-res first-step cells, so their first served request compiles nothing
+#961	done	standard	Re-review #954: Review #900: 10Eros-Max Sol at 10% kept on 10 s clips, with and without the pooled term: switch, step times, quality verdict (o93)
+#960	done	standard	Land Mystic's Sol preset and the 10 s Sol default on ltx-rt after the Sol L1 fix, then the 12-shape one-worker check for F3
+#959	done	standard	Land the 50-step H3 step cache on ltx-rt: rebase the reviewed head, first device check, push (o174)
+#958	superseded	standard	Review #908: Sol on by default for HyperFlow: 3-dense-step check at 6 s and 10 s, then the default and sulphur's preset
+#957	done	standard	Review #939: continue: #903 H3 VAE readback: read the device check, the before/after table, review and landing
+#956	done	standard	Harness: correction #1423: the change-size check never refuses an urgent landing; each commit of ours is posted the minute it is on ltx-rt
+#955	done	standard	Review #884: low-res first steps on by default per cell (10Eros-Max 6 s at 4 forwards; HyperFlow 6 s and 10 s): review, one e2e, land each cell's commit alone
+#954	superseded	standard	Review #900: 10Eros-Max Sol at 10% kept on 10 s clips, with and without the pooled term: switch, step times, quality verdict (o93)
+#953	cancelled	standard	continue: #884 file the o166 receipt once the review has landed it
+#952	queued	light	Review #913: H3 VAE decode: same-output cuts (matmul blocking, head split and LayerNorm, stitch mode, audio beside video)	starts when Paused by the user, user msg #1371: 'Only work that lands in serving within a day counts.' Task 913 found nothing to land (no same-output VAE cut saves time…
+#951	done	standard	continue: #875 low-res first steps, finish the 10Eros-Max 10 s 4-forward VBench verdict (o93, o166)
+#950	queued	standard	Harness: correction #1382, correction #1388, correction #1392: a turn lists newer user messages first and applies a relayed order in full that turn	starts when user msg #1371: 'run at most 4 workers, only on landing work'; a harness task no landing needs waits for the user's word
+#949	cancelled	standard	continue: missing cells of #893 Verdict: 10Eros-Max at 4 forwards against 8 forwards, 6 s and 10 s, 5 seeds (o93; the gap table's largest cut)
+#948	queued	standard	continue: #893 4-forward verdict on 10Eros-Max, relaunch after the 23:15 PST reboot, 10 s first	starts when Paused by the user, user msg #1371 (about 21:05 PST 11-27): 'Only work that lands in serving within a day counts.' The 4-against-8-forwards verdict lands…
+#947	superseded	light	Review #906: H3 ref2va set-up: cut the token refiner's 0.63 s of host time per request (o93)
+#946	done	standard	continue: missing cells of #900 10Eros-Max Sol at 10% kept on 10 s clips, with and without the pooled term: switch, step times, quality verdict (o93)
+#945	done	standard	Review #821: LightX2V Sol d2: 10 s rows and VBench verdict, then default-on for LightX2V only if both pass
+#944	done	standard	Review #917: PR 66680 (H3 denoise draft to main): fix its 3 failed checks, keep it conflict-free
+#943	done	standard	Exabox: free FastH3's own old build trees on /data (115,114 file slots left) and list our pending jobs
+#942	queued	standard	Harness: sort work by what reaches serving; served-commit lag check (correction #1371, correction #1377, correction #1380)	starts when user msg #1371: 'run at most 4 workers, only on landing work'; a harness chore no landing needs waits for the user's word, not a clock
+#941	done	standard	LightX2V Sol on by default, one cell at a time: 6 s now, 10 s once its two motion rows are in (o93)
+#940	done	standard	Step cache on Mystic Full once sulphur adds it: speed, quality verdict, default on where it holds (o174)
+#939	done	standard	continue: #903 H3 VAE readback: read the device check, the before/after table, review and landing
+#938	cancelled	standard	[daily-review] Disable daily-review: the project is stopped (user #394/#395, decision 2026-10-27 says to keep it off after final summar
+#937	queued	standard	waste: cut coordinator wakes over the limit ($514.61 in 24 h)	starts when user msg #1371: 'run at most 4 workers, only on landing work'; a harness chore no landing needs waits for the user's word, not a clock
+#936	queued	standard	Harness: class fix for correction #1346: a gain accepted on one model is sized and queued for every served model of its kind in the same turn	starts when user msg #1371: 'run at most 4 workers, only on landing work'; a harness chore no landing needs waits for the user's word, not a clock
+#935	queued	standard	Harness: device job scripts must not cut python's exit after a passed test (each cut costs blx04 a reset)	starts when user msg #1371: 'run at most 4 workers, only on landing work'; the coordinator starts it at once if task 889 finds a FastH3 job caused blx04's 23:15 PST power…
+#934	done	standard	Draft PR 66703: one last Tier 1 minimax-h3 CI run once main's Memory Test passes again
+#933	done	standard	10Eros-Max Sol past 6 s: a dense-step schedule that keeps served audio level at 10 s and longer, and the default checked on keyframe and 4-forward stream requests (o93, o169)
+#932	done	standard	Step cache on 10Eros-Max Non-Turbo (50 steps, sulphur's 'Full steps'): careful threshold, quality checks, on by default where it holds (o93)
+#931	queued	standard	Review #912: continue: per-step marks for the K/Q wait floor (0.79 ms a call) in the sparse op	starts when Paused by the user, user msg #1371 (about 21:05 PST 11-27): 'Pause the VAE port, the missing-time search and further profiling tables unless they directly…
+#930	done	standard	Re-review #921: Review #880: Ship the Sol preset that keeps audio level with dense (o93, message id 1248)
+#929	done	standard	Fix review #921: Ship the Sol preset that keeps audio level with dense (o93, message id 1248)
+#928	queued	standard	Harness: class fix for correction #1320, correction #1332: a gap left gets its search task, an order's own check is run not asked, cells land one by one	starts when Paused by the user, user msg #1371 (about 21:05 PST 11-27): 'run at most 4 workers, only on landing work.' A harness class fix that no landing needs; held on…
+#927	done	standard	50-step H3 step cache: device check on the landed head, 10 s quality, on by default where it passes, preset to sulphur (o93)
+#926	queued	standard	Sparse ring attention: plan per head on the head's own cores and tune the fixed-split exit, to cut the K/Q wait and the uneven chip load (o93, o167)	starts when Paused by user msg #1371 ('Only work that lands in serving within a day counts.'): per-head planning is a measurement line with no landing ready, held until…
+#925	queued	standard	Find the 0.7-1.0 s missing to 3.7 s beyond today's cut list: text encode, set-up, host gaps, first-step extra (o93)	starts when Paused by the user, user msg #1371 (about 21:05 PST 11-27): 'Pause the VAE port, the missing-time search and further profiling tables unless they directly…
+#924	queued	standard	Port Sol-H3-VAE's decoder to the 4x8 Blackhole mesh behind a switch (o93; VAE decode toward 0.4 s)	starts when Paused by user msg #1371 ('Pause the VAE port, the missing-time search and further profiling tables unless they directly gate that goal.'): held until the…
+#923	queued	standard	FastH3 Preview with NVIDIA's exact Sol settings: 10 s like-for-like time and quality check (o93)	starts when Paused by the user, user msg #1371 (about 21:05 PST 11-27): 'Only work that lands in serving within a day counts.' 'run at most 4 workers, only on landing…
+#922	done	standard	Harness: blx04 submits go by rank (landing checks first), not by retry luck
+#921	superseded	standard	Review #880: Ship the Sol preset that keeps audio level with dense (o93, message id 1248)
+#920	done	standard	Re-review #911: Review #774: Step cache (First Block Cache) for 50-step MiniMax H3 (user #971/#975): NVIDIA's largest published H3 gain
+#919	done	standard	Fix review #911: Step cache (First Block Cache) for 50-step MiniMax H3 (user #971/#975): NVIDIA's largest published H3 gain
+#918	done	light	premise check for #916: LightX2V (full H3) at 10 s: LoFi ring attention matmuls with Sol - speed and quality, on by default if it passes
+#917	done	standard	PR 66680 (H3 denoise draft to main): fix its 3 failed checks, keep it conflict-free
+#916	done	standard	LightX2V (full H3) at 10 s: LoFi ring attention matmuls with Sol - speed and quality, on by default if it passes
+#915	queued	standard	Sol-H3-VAE (NVIDIA's distilled H3 decoder): CPU reference decode, quality first pass and a 32-chip port plan	starts when qwait-915-own: paused by the user, user msg #1371 (about 21:05 PST 11-27): 'Pause the VAE port, the missing-time search and further profiling tables unless…
+#914	done	standard	H3 VAE decode: tile overlap 32 and LoFi decoder matmuls - quality verdict, then on by default where they pass
+#913	done	standard	H3 VAE decode: same-output cuts (matmul blocking, head split and LayerNorm, stitch mode, audio beside video)
+#912	done	standard	continue: per-step marks for the K/Q wait floor (0.79 ms a call) in the sparse op
+#911	superseded	standard	Review #774: Step cache (First Block Cache) for 50-step MiniMax H3 (user #971/#975): NVIDIA's largest published H3 gain
+#910	done	standard	continue: free more of FastH3's inodes on exabox if /data stays short
+#909	done	standard	correction #1295: a 'behind the switch' exception ends when its open condition is answered; default-on lint, urgent-first blx04 submits, exabox move check
+#908	done	standard	Sol on by default for HyperFlow: 3-dense-step check at 6 s and 10 s, then the default and sulphur's preset
+#907	done	standard	Gap-table rows: every row gets a started owner at once and measured rows update the table (correction #1281); merge harness task 881's branch by hand (correction #1248)
+#906	done	standard	H3 ref2va set-up: cut the token refiner's 0.63 s of host time per request (o93)
+#905	queued	standard	Sparse ring attention: check the load model on a device, then deal a head's work evenly per K/V piece (cut B2; o93)	starts when Study row paused by user msg #1371 ('Only work that lands in serving within a day counts.'); held on the user's marker.
+#904	queued	standard	Sparse ring attention: cheaper member-table build in the compute kernel (cut C1; o93)	starts when Study row paused by user msg #1371 ('Only work that lands in serving within a day counts.'); held on the user's marker.
+#903	done	standard	H3 VAE readback: find and reuse the host memory behind the 0.18-0.42 s readback wait and the slow first decode (o93; follow-up of task 864)
+#902	cancelled	standard	10Eros-Max Sol audio: 3 and 4 dense steps on more sound-event prompts through sulphur's export (o93; follow-up of task 863)
+#901	queued	standard	Sparse ring attention: keep each layer's plan across steps when the mask is held (plan cache; o93; follow-up of task 872)	starts when qwait-901-own: paused by the user, user msg #1371 (about 21:05 PST 11-27): 'Ship, don't study.' 'Only work that lands in serving within a day counts.' The…
+#900	done	standard	10Eros-Max Sol at 10% kept on 10 s clips, with and without the pooled term: switch, step times, quality verdict (o93)
+#899	done	standard	Correct the gap table's NVIDIA row from the repo and set NVIDIA's settings beside ours; add the results since 16:30 PST (o93)
+#898	done	standard	Re-review #888: Review #864: H3 VAE decode: join the decoded chunks through reused buffers, bit-identical, land on ltx-rt (o93; about 0.5 s per served request)
+#897	done	standard	Fix review #888: H3 VAE decode: join the decoded chunks through reused buffers, bit-identical, land on ltx-rt (o93; about 0.5 s per served request)
+#896	changes_needed	light	Re-review #887: Review #847: continue: folded #806 items not done in #808 (the small-kernel profile, the exabox all-ones node pre-check)
+#895	done	standard	Fix review #887: continue: folded #806 items not done in #808 (the small-kernel profile, the exabox all-ones node pre-check)
+#894	done	standard	Size the H3 VAE decode gap on the 10 s clip: 1.35 s against the 0.4 s the 3.7 s target needs (o93)
+#893	done	standard	Verdict: 10Eros-Max at 4 forwards against 8 forwards, 6 s and 10 s, 5 seeds (o93; the gap table's largest cut)
+#892	done	standard	Sparse ring attention: start each core on its home rows before the swap lands (cut D; o93)
+#891	done	standard	Profile marks inside the sparse ring balance kernel: is the unit-table wait planning or transfer (o93; follow-up of task 872)
+#890	queued	standard	A/B at 10 s: Sol against held masks against a host-delay control, held clips scored (o93; open point of task 872)	starts when Paused by the user, user msg #1371 (about 21:05 PST 11-27): 'Ship, don't study.' Held masks measured no saving per clip (14.61 s against 14.01 s); nothing…
+#889	done	standard	Review #871: Land main's #66705 (faster pooled-entry bias) and the row-max cut on ltx-rt for the sparse ring attention call (o93)
+#888	superseded	standard	Review #864: H3 VAE decode: join the decoded chunks through reused buffers, bit-identical, land on ltx-rt (o93; about 0.5 s per served request)
+#887	failed	standard	Review #847: continue: folded #806 items not done in #808 (the small-kernel profile, the exabox all-ones node pre-check)
+#886	done	standard	Push check h3-host-tests.sh: skip, not fail, on main-based H3 PR branches (review #846)
+#885	done	standard	Passed cells get their default-on landing and hand-over queued when the result is reported (correction #1254)
+#884	done	standard	Low-res first steps on by default where they passed: 10Eros-Max 6 s and HyperFlow, with the preset for sulphur (o93, message id 1254)
+#883	done	standard	Review #865: H3 set-up before the first forward: write only new AdaLN table rows, and time and cut the ref2va set-up (o93)
+#882	queued	standard	Trim the worker prompt to within 1.5x of its template (39 KB against 24 KB)	starts when user msg #1371: 'run at most 4 workers, only on landing work'; a harness chore no landing needs waits for the user's word, not a clock
+#881	done	standard	Speed results state the gap to the user's target and the cuts that close it (correction #1248)
+#880	done	standard	Ship the Sol preset that keeps audio level with dense (o93, message id 1248)
+#879	done	standard	Gap table: which cuts close the gap to NVIDIA's 3.7 s, seconds per clip each (o93, message id 1248)
+#878	done	standard	Exabox: free inodes under FastH3's /data folder, then pre-check the idle nodes task 849 did not test
+#877	done	standard	Exabox and scoring queue fixes from task 849's hand-off: lock per remote call, auto-move of a pending job, first-come scoring places
+#876	done	standard	After an outage that stopped every worker: real outage times from run records and a resume list of open orders (correction #1238)
+#875	done	standard	Low-res first steps: 5-seed look and VBench on LightX2V, standard H3, HyperFlow and the 10 s 10Eros-Max cells (o93)
+#874	done	standard	Size two cuts of the sparse ring call on CPU: balance by steps (B) and member tables (C) (o93)
+#873	done	standard	Profile the sparse ring call with the cross-chip row-block swap off (cut D): can compute overlap the K/Q wait (o162, o93)
+#872	done	standard	Reconcile the sparse call's 2.3 ms mask pass with the mask-reuse test's 0 ms, name the sync waits' barrier, size a plan cache (o162)
+#871	done	standard	Land main's #66705 (faster pooled-entry bias) and the row-max cut on ltx-rt for the sparse ring attention call (o93)
+#870	done	standard	Class fix for correction #1221: profile buckets are checked against earlier A/B results of the same stage before they are reported
+#869	done	standard	Size a TT VSA attention path (64-token cubes, coarse block selection, kernel cost at 10% kept, memory fit) beside the sparse ring and head-parallel options: can it beat Sol on TT (o93)
+#868	failed	standard	Review #840: Sparse ring attention call: device profile breakdown, then size a sparse ring and a head-parallel layout (o93, message id 1160)
+#867	done	light	continue: finish the VBench motion scores of #807's v1.0 clips and amend the verdicts
+#866	done	standard	FastH3 A/B timing jobs: run arms as blocks, drop the first clip, report set-up and decode parts apart (from #851)
+#865	done	standard	H3 set-up before the first forward: write only new AdaLN table rows, and time and cut the ref2va set-up (o93)
+#864	done	standard	H3 VAE decode: join the decoded chunks through reused buffers, bit-identical, land on ltx-rt (o93; about 0.5 s per served request)
+#863	done	standard	10Eros-Max Sol audio: why sound events weaken (3 dense steps, no sinks, latents saved) and speech/music prompts through sulphur's export (o152, o157)
+#862	done	standard	Pin FastH3 builds and CPU test runs on blx04 to cores 16-31 and 48-63 (sulphur note f5228188213c22ce)
+#861	done	standard	Re-review #855: Review #790: NVIDIA's sparse-trained 4-step H3 checkpoint on TT (o93, plan #775 task D; continues #781): FastH3 Preview v1 VSA-DataFree, quality and e2e at 4 forwards
+#860	done	standard	Fix review #855: NVIDIA's sparse-trained 4-step H3 checkpoint on TT (o93, plan #775 task D; continues #781): FastH3 Preview v1 VSA-DataFree, quality and e2e at 4 forwards
+#859	done	standard	Re-review #852: Review #769: 10Eros-Max non-attention matmuls (user #971): Blackhole balanced AGMM pins, then LoFi FF up and to_qkv at 8 steps
+#858	done	standard	Fix review #852: 10Eros-Max non-attention matmuls (user #971): Blackhole balanced AGMM pins, then LoFi FF up and to_qkv at 8 steps
+#857	done	standard	Land #769's matmul gains on ltx-rt: balanced pins and LoFi FF up/to_qkv for 10Eros-Max (o93)
+#856	done	standard	Review #848: Low-res first steps on H3: apply re-review #836's test cuts on current ltx-rt (narrow fix of #835's change)
+#855	superseded	standard	Review #790: NVIDIA's sparse-trained 4-step H3 checkpoint on TT (o93, plan #775 task D; continues #781): FastH3 Preview v1 VSA-DataFree, quality and e2e at 4 forwards
+#854	done	standard	Check and ack three upstream fixes for FastH3 (notes 71cf256f840c452d, d7b0dc44d015f2ec, 36cb7852316df554)
+#853	done	standard	H3 Sol and low-res clips are quieter than dense: uniform level drop or lost sound events (o152)
+#852	superseded	standard	Review #769: 10Eros-Max non-attention matmuls (user #971): Blackhole balanced AGMM pins, then LoFi FF up and to_qkv at 8 steps
+#851	done	standard	H3 clips: set-up before a stage's first forward (0.7-1.6 s in 8-forward clips) and the VAE decode spread - real cost or measurement effect (o93)
+#850	done	standard	Quality verdicts: audio is judged by its own quality, not similarity to dense (correction #1179)
+#849	done	standard	Exabox throughput: add healthy nodes up to four, scoring yields to device jobs, and the two uncompared VBench dimensions
+#848	done	standard	Low-res first steps on H3: apply re-review #836's test cuts on current ltx-rt (narrow fix of #835's change)
+#847	done	standard	continue: folded #806 items not done in #808 (the small-kernel profile, the exabox all-ones node pre-check)
+#846	done	standard	Review #834: Babysit draft PR 66680: current title and description, then CI on the merged head
+#845	done	standard	Review #833: Babysit draft PR 66703: review #825's two small follow-ups, then CI on the merged head
+#844	done	standard	Repack the shared tt-metal repo and prune finished tasks' worktrees (slow run ends)
+#843	done	standard	Add the MiniMax H3 host-only tests to the push checks
+#842	done	standard	CI on draft PR 66703's final head: publish 1b93111a0417, PR Gate and Tier 1 minimax-h3, triaged
+#841	done	standard	Charter note: a line of ordered work never closes on a total alone (correction #1160)
+#840	done	standard	Sparse ring attention call: device profile breakdown, then size a sparse ring and a head-parallel layout (o93, message id 1160)
+#839	done	standard	Reword the docstring of fasth3-verdict-lint so it no longer echoes the retired PSNR rule (correction #1143)
+#838	cancelled	standard	Re-review #831: Review #820: Sparse ring SDPA at 10 s: redesign to remove the fixed floor (second K/V pass and the gather gate)
+#837	done	standard	Fix review #831: Sparse ring SDPA at 10 s: redesign to remove the fixed floor (second K/V pass and the gather gate)
+#836	failed	standard	Re-review #827: Review #789: Low-res first steps on H3 alone (o93, plan #775 task E; continues #780): first forwards at 672x384, x2 latent upscale, the rest at 1344x768 sparse
+#835	done	standard	Fix review #827: Low-res first steps on H3 alone (o93, plan #775 task E; continues #780): first forwards at 672x384, x2 latent upscale, the rest at 1344x768 sparse
+#834	done	standard	Babysit draft PR 66680: current title and description, then CI on the merged head
+#833	done	standard	Babysit draft PR 66703: review #825's two small follow-ups, then CI on the merged head
+#832	done	standard	Low-res first steps: clean timed row on 10Eros-Max, rows on HyperFlow, LightX2V and standard H3, and the VBench verdict (from #789; o93, o130)
+#831	failed	standard	Review #820: Sparse ring SDPA at 10 s: redesign to remove the fixed floor (second K/V pass and the gather gate)
+#830	done	standard	Daemon reap overruns: finished runs 3094, 3097 and 3101 were quarantined; find FastH3's share and fix it
+#829	done	standard	correction #1143: quality verdicts are VBench plus a look, never PSNR alone; a spec line and a check for it
+#828	done	standard	Side-by-side sheet for the user's look: dense vs Sol on 10Eros-Max v1.0 and HyperFlow, 6 s and 10 s, with VBench (message id 1143)
+#827	failed	standard	Review #789: Low-res first steps on H3 alone (o93, plan #775 task E; continues #780): first forwards at 672x384, x2 latent upscale, the rest at 1344x768 sparse
+#826	done	standard	Review #797: PR 66680: merge current main into its branch (4 conflict hunks), re-test, hand to review
+#825	done	standard	Review #798: PR 66703: merge current main into its branch (1 conflict hunk), re-test, hand to review
+#824	done	standard	Re-review #813: Review #792: H3 VAE decode and the stages outside the steps (o93, plan #775 task C; continues #783): several units per chip per call, tile overlap, encode and audio overlap
+#823	done	standard	Fix review #813: H3 VAE decode and the stages outside the steps (o93, plan #775 task C; continues #783): several units per chip per call, tile overlap, encode and audio overlap
+#822	done	standard	Sol on H3 in serving: per-bucket Sol state with a run-time packed length, and a device test of warm-up with Sol on
+#821	done	standard	LightX2V Sol d2: 10 s rows and VBench verdict, then default-on for LightX2V only if both pass
+#820	done	standard	Sparse ring SDPA at 10 s: redesign to remove the fixed floor (second K/V pass and the gather gate)
+#819	done	standard	continue: fasth3-score --exabox: FastH3 scoring as CPU-only Slurm jobs on exabox (order o135, message id 1108)
+#818	done	standard	correction #1120: all FastH3 exabox ssh over one shared connection; outage messages name the failing hop with evidence
+#817	failed	standard	throughput: worker_slots waits over threshold; budget.max_parallel_workers not raised
+#816	done	standard	Exabox login route: health check with no fix step, so tasks wait on a probe instead of burning runs
+#815	done	standard	Shared scoring command: 4 at a time on blx04, the rest as exabox CPU jobs (correction #1108)
+#814	done	standard	Daemon step sweep_unreviewed overruns its 30 s budget: find the slow call and the host's process churn
+#813	superseded	standard	Review #792: H3 VAE decode and the stages outside the steps (o93, plan #775 task C; continues #783): several units per chip per call, tile overlap, encode and audio overlap
+#812	done	standard	Push checks: LTX trace-reload failures on the push branch block H3 landings
+#811	done	light	Review #794: Sol 10 s repeatability fix (K-gather barrier): 158-frame check, review, land
+#810	done	standard	Check three upstream fixes shipped in tt-project 0.2.1624 and close their notes
+#809	failed	standard	Review #791: row-parallel to_out for MiniMax H3 (MINIMAX_H3_TO_OUT_ROW_PARALLEL, default off): whole-clip rows at 6 s and 10 s, quality, landing after #769
+#808	done	standard	Low-res first steps: the published learned H3 x2 latent upscaler in place of trilinear, and the card's low-res-pass shape (o130; from #803)
+#807	done	standard	10Eros-Max: the model card's sparsity arms (card13, card10, wf10) beside dense and d1, on the v1.0 checkpoint sulphur serves (o130; from #803)
+#806	done	standard	continue: zone FF up's un-zoned math-thread time and profile the small step kernels (task #791)
+#805	done	standard	Class fix for correction #1075: plans and research for a named model read its model card as served
+#804	done	standard	blx04 disk check before the submit, in one place, and free unused FastH3 cache space
+#803	done	standard	10Eros-Max card settings (message id 1075): what its sparsity numbers mean, arm definitions for task #772, and whether Sol-H3's x2 latent upscaler can be used
+#802	done	standard	Link the class fixes for correction #1064 and five earlier corrections; charter note on how a class fix is read
+#801	done	standard	Harness: merge task 799's work by hand, users-first helper as a priority rule, upstream note on the tick scan
+#800	done	standard	Exabox: fill the H3 weight caches in one prepare job, then the first 6 s clip and the batched-job recipe
+#799	done	standard	Class fixes for messages 1050 and 1027: numbers that reconcile, batched device jobs, limits with the user's cite
+#798	done	standard	PR 66703: merge current main into its branch (1 conflict hunk), re-test, hand to review
+#797	done	standard	PR 66680: merge current main into its branch (4 conflict hunks), re-test, hand to review
+#796	done	standard	Push check health: 7 unit-test failures on the base seen by review #786: where they come from and what H3 landings need
+#795	done	standard	Charter-note rules: no spend ask on ordered work, check announced starts, restart route for a task stopped by an obligation drop (correction msg 1021)
+#794	done	standard	Sol at 10 s: two runs of one seed differ (found by #773): find the cause in the per-call pre-pass and fix it, or hand #772 the noise floor (o93)
+#793	done	standard	Same-clip scoreboard for the 3.7 s target (o93, plan #775 task A; continues #784): 4-forward rows with stage lines at 10 s, 6 s and 5 s, plus h3 and h3-lightx2v
+#792	done	standard	H3 VAE decode and the stages outside the steps (o93, plan #775 task C; continues #783): several units per chip per call, tile overlap, encode and audio overlap
+#791	done	standard	H3 non-attention step time beyond #769 (o93, plan #775 task B; continues #782): zone profile of the four cross-chip matmuls, to_out and FF down, fused norm kernels
+#790	done	standard	NVIDIA's sparse-trained 4-step H3 checkpoint on TT (o93, plan #775 task D; continues #781): FastH3 Preview v1 VSA-DataFree, quality and e2e at 4 forwards
+#789	done	standard	Low-res first steps on H3 alone (o93, plan #775 task E; continues #780): first forwards at 672x384, x2 latent upscale, the rest at 1344x768 sparse
+#788	done	standard	PR check fasth3-pr-anon-watch: alert on failed or missing CI, conflicts, unanswered comments, quiet PRs and a PR leaving draft (msg 1024)
+#787	done	standard	PR babysit sweep: state and next step for every open FastH3 PR, act on PR 66680 and PR 56035 (msg 1024)
+#786	done	light	Review #773: Sol mask reuse across calls and steps, or fixed per-model masks, on H3 (user #971/#975): remove the per-call pre-pass cost
+#785	done	standard	Charter note: queue an urgent plan's follow-ups in the turn it ends
+#784	cancelled	standard	Same-clip scoreboard for the 3.7 s target (user #975, plan #775 task A): 4-forward rows with stage lines at 10 s, 6 s and 5 s, plus h3 and h3-lightx2v
+#783	cancelled	standard	H3 VAE decode and the stages outside the steps (user #971/#975, plan #775 task C): several units per chip per call, tile overlap, encode and audio overlap
+#782	cancelled	standard	H3 non-attention step time beyond #769 (user #971/#975, plan #775 task B): zone profile of the four cross-chip matmuls, to_out and FF down, fused norm kernels
+#781	cancelled	standard	NVIDIA's sparse-trained 4-step H3 checkpoint on TT (user #975, plan #775 task D): FastH3 Preview v1 VSA-DataFree, quality and e2e at 4 forwards
+#780	cancelled	standard	Low-res first steps on H3 alone (user #971/#975, plan #775 task E): first forwards at 672x384, x2 latent upscale, the rest at 1344x768 sparse
+#779	done	light	Harness: class fix for correction #978, correction #990 and correction #999: charter note on vendor claims, the user's target and stop orders
+#778	done	standard	Exabox as a second device box for the H3 speed work (user #971, msg #993): stage 10Eros-Max, smoke-test by sbatch, hand over a submit wrapper
+#777	done	standard	continue: #764 Sol on 10Eros: 6 s rows, tau sweep split, o93 gap receipt
+#776	done	light	upstream: likely-correction detector: flag a relayed order whose model differs from the pin on record; a new stop order or added scope is not a correction (FastH3 #975, #978, #990)
+#775	done	standard	E2E gap plan to NVIDIA's 3.7 s (user #975, relayed #990): whole-clip budget, non-attention and galaxy-only levers ranked by seconds saved
+#774	done	standard	Step cache (First Block Cache) for 50-step MiniMax H3 (user #971/#975): NVIDIA's largest published H3 gain
+#773	done	standard	Sol mask reuse across calls and steps, or fixed per-model masks, on H3 (user #971/#975): remove the per-call pre-pass cost
+#772	failed	standard	Sol on H3 as served (user #971/#975): dense-step and layer schedule, quality gate on 5 seeds, default-on per model that passes
+#771	done	standard	[daily-review] Disable daily-review: the project is stopped (user #394/#395, decision 2026-10-27 says to keep it off after final summar
+#770	done	standard	waste: cut coordinator wakes over the limit ($20.28 in 24 h)
+#769	done	standard	10Eros-Max non-attention matmuls (user #971): Blackhole balanced AGMM pins, then LoFi FF up and to_qkv at 8 steps
+#768	done	standard	Token grouping for Sol (user #971/#975): reorder H3 tokens into 3D cubes per shard so kept blocks cluster
+#767	failed	standard	Sparse ring SDPA kernel efficiency (user #971/#975): cost that follows kept blocks only, on H3's 10 s shape
+#766	done	standard	Fable plan for attention speed (user #975): NVIDIA's published sparse-attention gains as per-model targets; check and re-rank the Opus plan #763 and #765
+#765	done	standard	Idle gaps and CCL matmuls in 10Eros-Max 8-step denoise (user #971): where the non-attention time goes, ranked fixes
+#764	done	standard	SOL gap on 10Eros (user #971): why sparse ring attention gives 0.99x at 10 s on 10Eros vs 1.21x on HyperFlow; measure and fix on blx04
+#763	done	standard	Attention speed plan (user #971): how NVIDIA sparse attention (SOL, SVG2, STA, VSA, Radial, SpargeAttn) skips work, how ours does, ranked TT candidates with sized gains
+#762	done	standard	[daily-review] Disable daily-review: the project is stopped (user #394/#395, decision 2026-10-27 says to keep it off after final summar
+#761	done	standard	[daily-review] Disable daily-review: the project is stopped (user #394/#395, decision 2026-10-27 says to keep it off after final summar
+#760	done	standard	[daily-review] Disable daily-review: the project is stopped (user #394/#395, decision 2026-10-27 says to keep it off after final summar
+#759	done	standard	Review #756: PR 66861: fast-forward its branch to fix fdee1aa99e3 and update the body
+#758	done	standard	Review #757: PR 66680: merge main into its branch to rerun CI (check-doc lost its runner)
+#757	done	deep	PR 66680: merge main into its branch to rerun CI (check-doc lost its runner)
+#756	done	light	PR 66861: fast-forward its branch to fix fdee1aa99e3 and update the body
+#755	done	light	Re-review #753: Review #752: continue #745: confirm the MINIMAX_H3_SDPA_MM_FIDELITY draft PR to main and answer note 667d6d56e349e11e
+#754	done	standard	Fix review #753: continue #745: confirm the MINIMAX_H3_SDPA_MM_FIDELITY draft PR to main and answer note 667d6d56e349e11e
+#753	superseded	standard	Review #752: continue #745: confirm the MINIMAX_H3_SDPA_MM_FIDELITY draft PR to main and answer note 667d6d56e349e11e
+#752	done	light	continue #745: confirm the MINIMAX_H3_SDPA_MM_FIDELITY draft PR to main and answer note 667d6d56e349e11e
+#751	done	standard	[daily-review] Disable daily-review: the project is stopped (user #394/#395, decision 2026-10-27 says to keep it off after final summar
+#750	done	standard	waste: cut runs past the per-task limit ($5.56 in 24 h)
+#749	done	standard	[daily-review] Disable daily-review: the project is stopped (user #394/#395, decision 2026-10-27 says to keep it off after final summar
+#748	done	standard	10Eros H3 phase 2 (o80): size the ring-attention compute vs ring-transfer split and the VAE decode, go/no-go per lever
+#747	done	standard	[daily-review] Disable daily-review: the project is stopped (user #394/#395, decision 2026-10-27 says to keep it off after final summar
+#746	done	standard	waste: cut cancelled or superseded work ($104.63 in 24 h)
+#745	cancelled	light	continue: #730 draft PR to main (H3 ring matmul fidelity flag + 10Eros LoFi default): confirm the queued branch publish and draft PR once the user's Mac is back
+#744	done	standard	Review #731: 10Eros H3 LoFi ring default (f7838db0744), then land it on ltx-rt stacked on the 8-thread torch cap 2aa2c934a83 (o80)
+#743	cancelled	standard	Review #720: 10Eros H3: make LoFi ring matmuls the default on ltx-rt (#707 verdict: passes)
+#742	done	standard	fasth3-pr-anon-watch: one stable key for PR read failures (noisy watcher fix)
+#741	done	standard	Health coverage: count fasth3-pr-anon-watch as the health check for the open PRs it watches
+#740	cancelled	standard	10Eros fl2v: confirm on production that the 8-thread torch cap ends the slow host mode (read-only, after #725 lands and sulphur deploys)
+#739	done	standard	Review #735: Draft PR 66680 (H3 denoise preamble reuse, main): triage the one failed CI check on head 735eb910ff5 and fix it if the change caused it (user #494)
+#738	failed	light	Re-review #734: Review #729: 10Eros H3 fl2v: find and fix why host stages are 1.4 s slower per clip in some jobs (o80, user #796)
+#737	done	standard	Fix review #734: 10Eros H3 fl2v: find and fix why host stages are 1.4 s slower per clip in some jobs (o80, user #796)
+#736	done	standard	fasth3-pr-anon-watch: also watch PRs 66518, 66680 and 66703, and report CI check-run counts per head
+#735	done	standard	Draft PR 66680 (H3 denoise preamble reuse, main): triage the one failed CI check on head 735eb910ff5 and fix it if the change caused it (user #494)
+#734	failed	light	Review #729: 10Eros H3 fl2v: find and fix why host stages are 1.4 s slower per clip in some jobs (o80, user #796)
+#733	done	light	Re-review #728: Review #721: 10Eros H3: LoFi A/B for the FF up and to_qkv matmuls (follow-up 3529 from #700), judged against hifi2
+#732	done	standard	Fix review #728: 10Eros H3: LoFi A/B for the FF up and to_qkv matmuls (follow-up 3529 from #700), judged against hifi2
+#731	done	standard	10Eros H3 ref2v: LoFi ring quality check, then land the LoFi default (fixes review #725's finding on #720)
+#730	cancelled	standard	Draft PR to tt-metal main: MiniMax H3 ring-attention matmul fidelity flag and the LoFi default for pruned (10Eros) H3 (port of ltx-rt, user #494)
+#729	done	standard	10Eros H3 fl2v: find and fix why host stages are 1.4 s slower per clip in some jobs (o80, user #796)
+#728	superseded	standard	Review #721: 10Eros H3: LoFi A/B for the FF up and to_qkv matmuls (follow-up 3529 from #700), judged against hifi2
+#727	done	standard	Review #726: Draft PR to tt-metal main: MiniMax H3 caps torch at 8 threads in the pipeline call (port of ltx-rt 2aa2c934a83, user #494)
+#726	done	standard	Draft PR to tt-metal main: MiniMax H3 caps torch at 8 threads in the pipeline call (port of ltx-rt 2aa2c934a83, user #494)
+#725	cancelled	standard	Review #720 and land it on ltx-rt stacked on the 8-thread torch cap 2aa2c934a83: one blx06 e2e on the exact head
+#724	done	standard	Review #719: Deliver reviewed fix 735eb910ff5 to draft PR 66680 and post its updated body (user #494)
+#723	done	light	Review #722: 10Eros H3 torch 8-thread cap: fix the crashed compare of blx06 job 882 and judge it (finishes #716)
+#722	done	standard	10Eros H3 torch 8-thread cap: fix the crashed compare of blx06 job 882 and judge it (finishes #716)
+#721	done	standard	10Eros H3: LoFi A/B for the FF up and to_qkv matmuls (follow-up 3529 from #700), judged against hifi2
+#720	done	standard	10Eros H3: make LoFi ring matmuls the default on ltx-rt (#707 verdict: passes)
+#719	done	standard	Deliver reviewed fix 735eb910ff5 to draft PR 66680 and post its updated body (user #494)
+#718	done	light	Re-review #715: Review #711: draft PR to tt-metal main: H3 denoise preamble reuse (user #494)
+#717	done	standard	Fix review #715: draft PR to tt-metal main: H3 denoise preamble reuse (user #494)
+#716	cancelled	standard	10Eros H3: run the request's host torch work on 8 threads, one blx06 job (continues #714)
+#715	superseded	standard	Review #711: draft PR to tt-metal main: H3 denoise preamble reuse (user #494)
+#714	done	standard	10Eros H3: find what makes the denoise preamble's host steps 10x slower on some requests (blx06)
+#713	done	standard	Land #701's preamble cache on ltx-rt: rebase onto 62b9774ca86, one e2e on blx06, plain ttp push (continues review #703; owns o83)
+#712	done	standard	10Eros H3 preamble reuse: hit on same-shape requests whatever the prompt token count (bit-identical, on by default)
+#711	done	standard	draft PR to tt-metal main: H3 denoise preamble reuse (user #494)
+#710	done	light	Review #706: fix the 63 unit tests that fail on origin/ltx-rt since ae97d320939
+#709	done	standard	Re-review #705: Review #702: 10Eros H3: ring-attention QK/PV matmuls at LoFi behind MINIMAX_H3_SDPA_MM_FIDELITY, with a same-seed A/B
+#708	done	standard	Fix review #705: 10Eros H3: ring-attention QK/PV matmuls at LoFi behind MINIMAX_H3_SDPA_MM_FIDELITY, with a same-seed A/B
+#707	done	standard	10Eros H3 LoFi ring matmuls: VBench on 5 seeds, an audio check, then the default decision
+#706	done	standard	fix the 63 unit tests that fail on origin/ltx-rt since ae97d320939
+#705	superseded	light	Review #702: 10Eros H3: ring-attention QK/PV matmuls at LoFi behind MINIMAX_H3_SDPA_MM_FIDELITY, with a same-seed A/B
+#704	done	standard	10Eros H3 A/B drivers: find why blx06 jobs 757 and 760 fail ('video conditioning rows changed'), fix, restart chain701 and chain702
+#703	cancelled	standard	Review #701: 10Eros H3 preamble cache (80f95488283): chain701 byte-compare evidence, one standard e2e, land on ltx-rt
+#702	done	standard	10Eros H3: ring-attention QK/PV matmuls at LoFi behind MINIMAX_H3_SDPA_MM_FIDELITY, with a same-seed A/B
+#701	done	standard	10Eros H3: cache the denoise preamble by request shape (bit-identical, on by default)
+#700	done	standard	10Eros H3 profile analysis from blx06 job 702's captured data: per-op breakdown, ranked candidates, skill-report verdict (o80, no device jobs)
+#699	done	standard	[daily-review] Disable daily-review: the project is stopped (user #394/#395, decision 2026-10-27 says to keep it off after final summar
+#698	done	standard	waste: cut failed tasks ($7.22 in 24 h)
+#697	done	standard	10Eros H3 as sulphur serves it: streaming-profiler baseline and ranked optimization candidates (user #796, phase 1)
+#696	done	standard	Harness: scope FastH3 enforcement of the stop and #335 pause so user #796's 10Eros profiling work is not refused
+#695	done	standard	Review #694: Publish reviewed head 21a218435514 onto draft PR 66518 (LTX_VAE_FOLD_D2S) and post its updated body
+#694	done	standard	Publish reviewed head 21a218435514 onto draft PR 66518 (LTX_VAE_FOLD_D2S) and post its updated body
+#693	done	standard	Re-review #691: Review #689: PR-2b-d2s: own draft PR from main for LTX_VAE_FOLD_D2S (conv3d depth-to-space fold)
+#692	done	standard	Fix review #691: PR-2b-d2s: own draft PR from main for LTX_VAE_FOLD_D2S (conv3d depth-to-space fold)
+#691	superseded	standard	Review #689: PR-2b-d2s: own draft PR from main for LTX_VAE_FOLD_D2S (conv3d depth-to-space fold)
+#690	done	standard	Review #688: Fix review #687: PR-2b (65295) ponytail cuts, plus one full lean pass so the next review converges
+#689	done	standard	PR-2b-d2s: own draft PR from main for LTX_VAE_FOLD_D2S (conv3d depth-to-space fold)
+#688	done	standard	Fix review #687: PR-2b (65295) ponytail cuts, plus one full lean pass so the next review converges
+#687	failed	standard	Re-review #685: Review #675: PR-2b (65295) second lean pass: drop FUSE_UNPATCH, keep FUSE_RESIDUAL, move FOLD_D2S out (ponytail)
+#686	done	standard	Fix review #685: PR-2b (65295) second lean pass: drop FUSE_UNPATCH, keep FUSE_RESIDUAL, move FOLD_D2S out (ponytail)
+#685	failed	standard	Review #675: PR-2b (65295) second lean pass: drop FUSE_UNPATCH, keep FUSE_RESIDUAL, move FOLD_D2S out (ponytail)
+#684	done	standard	Re-review #682: Review #674: PR-2a (65294) second lean pass: flags per device evidence, replace the fake-mesh test (ponytail)
+#683	done	standard	Fix review #682: PR-2a (65294) second lean pass: flags per device evidence, replace the fake-mesh test (ponytail)
+#682	superseded	standard	Review #674: PR-2a (65294) second lean pass: flags per device evidence, replace the fake-mesh test (ponytail)
+#681	done	standard	Re-review #679: Review #676: PR-2c (65339) second lean pass: one encode loop, one flag (ponytail)
+#680	done	standard	Fix review #679: PR-2c (65339) second lean pass: one encode loop, one flag (ponytail)
+#679	superseded	standard	Review #676: PR-2c (65339) second lean pass: one encode loop, one flag (ponytail)
+#678	done	standard	Review #673: PR 60209 second lean pass and current description (ponytail)
+#677	done	standard	Review #672: PR-3 (65293) second lean pass: drop the env-parsing test file (ponytail)
+#676	done	standard	PR-2c (65339) second lean pass: one encode loop, one flag (ponytail)
+#675	done	standard	PR-2b (65295) second lean pass: drop FUSE_UNPATCH, keep FUSE_RESIDUAL, move FOLD_D2S out (ponytail)
+#674	done	standard	PR-2a (65294) second lean pass: flags per device evidence, replace the fake-mesh test (ponytail)
+#673	done	standard	PR 60209 second lean pass and current description (ponytail)
+#672	done	standard	PR-3 (65293) second lean pass: drop the env-parsing test file (ponytail)
+#671	done	standard	Re-review #668: Review #667: PR 60209 readiness: replace the brittle rope source-slicing test and cut tests the change doesn't need (ponytail lean review)
+#670	done	standard	Fix review #668: PR 60209 readiness: replace the brittle rope source-slicing test and cut tests the change doesn't need (ponytail lean review)
+#669	done	standard	Review #666: PR-3 (65293) readiness: cut the experiment test harness (ponytail lean review); publish and update the PR text
+#668	superseded	standard	Review #667: PR 60209 readiness: replace the brittle rope source-slicing test and cut tests the change doesn't need (ponytail lean review)
+#667	done	standard	PR 60209 readiness: replace the brittle rope source-slicing test and cut tests the change doesn't need (ponytail lean review)
+#666	done	standard	PR-3 (65293) readiness: cut the experiment test harness and anything else the change doesn't need (ponytail lean review)
+#665	done	standard	[daily-review] Disable daily-review: the project is stopped (user #394/#395, decision 2026-10-27 says to keep it off after final summar
+#664	done	standard	[daily-review] Disable daily-review: the project is stopped (user #394/#395, decision 2026-10-27 says to keep it off after final summar
+#663	done	standard	waste: cut coordinator wakes over the limit ($1.62 in 24 h)
+#662	done	standard	Finish the tt-project template upgrade
+#661	done	standard	[daily-review] Disable daily-review: the project is stopped (user #394/#395, decision 2026-10-27 says to keep it off after final summar
+#660	done	standard	Review #659: H3 traced audio decode: recover when the prepared audio CCL buffer was replaced (fix #647 on ltx-rt)
+#659	done	standard	H3 traced audio decode: recover when the prepared audio CCL buffer was replaced (fix #647 on ltx-rt)
+#658	done	standard	[daily-review] Disable daily-review: the project is stopped (user #394/#395, decision 2026-10-27 says to keep it off after final summar
+#657	done	standard	waste: cut runs past the per-task limit ($38.66 in 24 h)
+#656	done	standard	Review #650: Find why LTX traced replay (gen 1) is noise on a bh 2x4 submesh (follow-up of #645)
+#655	done	standard	Review #647: Fix H3 traced audio decode after a full release_traces() on ltx-rt (sulphur's audio-trace guard path)
+#654	done	standard	Review #648: Redesign FastH3's H3 AdaLN table speed-up for current ltx-rt, device-test it and land it on by default (user #636)
+#653	done	standard	Re-review #651: Review #646: PR-2b (65295): port #645's conv3d fused-residual fit fallback onto the PR branch (user #628)
+#652	done	standard	Fix review #651: PR-2b (65295): port #645's conv3d fused-residual fit fallback onto the PR branch (user #628)
+#651	superseded	standard	Review #646: PR-2b (65295): port #645's conv3d fused-residual fit fallback onto the PR branch (user #628)
+#650	done	standard	Find why LTX traced replay (gen 1) is noise on a bh 2x4 submesh (follow-up of #645)
+#649	done	standard	Review #645: Fix ltx-rt conv3d crash on bh 2x4: fall back from the fused residual epilogue when it does not fit L1
+#648	done	standard	Redesign FastH3's H3 AdaLN table speed-up for current ltx-rt, device-test it and land it on by default (user #636)
+#647	done	standard	Fix H3 traced audio decode after a full release_traces() on ltx-rt (sulphur's audio-trace guard path)
+#646	done	standard	PR-2b (65295): port #645's conv3d fused-residual fit fallback onto the PR branch (user #628)
+#645	done	standard	Fix ltx-rt conv3d crash on bh 2x4: fall back from the fused residual epilogue when it does not fit L1
+#644	done	standard	Review #636: Land FastH3's H3 Turbo extras on ltx-rt on top of sulphur's main merge, device-tested and on
+#643	done	standard	Review #641: land FastH3's LTX improvements on ltx-rt (eeb47d52b6f), device-tested and on
+#642	done	light	upstream: pre-push leak scan reads all history when no remote tip is local (new branch on a repo with >2000 branches)
+#641	done	standard	continue: missing cells of #634 Land FastH3's reviewed LTX improvements on origin/ltx-rt (18 ltx-rt-next-496 commits + t509 YUV export), new defaults off, CPU-only
+#640	done	standard	[daily-review] Disable daily-review: the project is stopped (user #394/#395, decision 2026-10-27 says to keep it off after final summar
+#639	cancelled	standard	waste: cut runs past the per-task limit ($5.57 in 24 h)
+#638	done	standard	Update project tools still enforcing a changed Restrictions item
+#637	done	standard	Update project tools still enforcing a changed Restrictions item
+#636	done	standard	Land FastH3's H3 Turbo extras on ltx-rt on top of sulphur's main merge, device-tested and on
+#635	done	standard	Land the H3 Turbo pipeline default-off on origin/ltx-rt (from d4494e2c1a1), CPU-only
+#634	done	standard	Land FastH3's reviewed LTX improvements on origin/ltx-rt (18 ltx-rt-next-496 commits + t509 YUV export), new defaults off, CPU-only
+#633	done	standard	Retitle draft PR 65295 (PR-2b) to name all three conv VAE options (user #494 readiness)
+#632	cancelled	standard	Read GitHub state of draft PRs 65295 (PR-2b) and 65339 (PR-2c) over the Mac route for their out-of-draft asks (user #494)
+#631	done	standard	Review #630: Draft PR-2c to main: port the export-worker YUV assembly (LTX_ASYNC_EXPORT + LTX_AUDIO_OVERLAP) as default-off opt-ins (user #494)
+#630	done	standard	Draft PR-2c to main: port the export-worker YUV assembly (LTX_ASYNC_EXPORT + LTX_AUDIO_OVERLAP) as default-off opt-ins (user #494)
+#629	done	standard	Draft PR-2c to main: port the t372 YUV-assembly commits (5cf825b01ea, 7f7497e0de2) as a default-off opt-in if they need no PR-1 code (user #494)
+#628	done	standard	Review #624: Draft PR-2b part 3 to main: port the conv3d residual epilogue (LTX_VAE_FUSE_RESIDUAL) as a default-off opt-in on PR 65295 (user #494)
+#627	done	standard	Re-review #625: Review #622: Draft PR-2b part 2 to main: port the remaining t372 conv VAE fusions as default-off opt-ins on PR 65295 (user #494)
+#626	done	standard	Fix review #625: Draft PR-2b part 2 to main: port the remaining t372 conv VAE fusions as default-off opt-ins on PR 65295 (user #494)
+#625	superseded	standard	Review #622: Draft PR-2b part 2 to main: port the remaining t372 conv VAE fusions as default-off opt-ins on PR 65295 (user #494)
+#624	done	standard	Draft PR-2b part 3 to main: port the conv3d residual epilogue (LTX_VAE_FUSE_RESIDUAL) as a default-off opt-in on PR 65295 (user #494)
+#623	done	standard	Review #620: Move PR-3 (65293) head to reviewed fix 8eee167c9f1; read CI, comments and description of PRs 65293 and 65294 (user #494)
+#622	done	standard	Draft PR-2b part 2 to main: port the remaining t372 conv VAE fusions as default-off opt-ins on PR 65295 (user #494)
+#621	done	standard	Review #619: Draft PR-2b to main: port the t372 conv VAE fusions as default-off opt-ins (user #494)
+#620	done	standard	Move PR-3 (65293) head to reviewed fix 8eee167c9f1; read CI, comments and description of PRs 65293 and 65294 (user #494)
+#619	done	standard	Draft PR-2b to main: port the t372 conv VAE fusions as default-off opt-ins (user #494)
+#618	done	standard	Review #610: Draft PR-2 to main: port conv VAE trims and fusions as default-off opt-ins (user #494)
+#617	done	standard	Read draft PR 65292's CI, comments and description; delete the 22 merged FastH3 origin branches (user #494, #473)
+#616	done	standard	Re-review #614: Review #611: Draft PR-3 to main: fused RMSNorm+AdaLN opt-in plus latent-stats flag, both default off (user #494)
+#615	done	standard	Fix review #614: Draft PR-3 to main: fused RMSNorm+AdaLN opt-in plus latent-stats flag, both default off (user #494)
+#614	superseded	standard	Review #611: Draft PR-3 to main: fused RMSNorm+AdaLN opt-in plus latent-stats flag, both default off (user #494)
+#613	done	standard	Review #609: Draft PR to main: port PR-1 of #608's speed-gain split (user #494)
+#612	done	standard	Update project tools still enforcing a changed Restrictions item
+#611	done	standard	Draft PR-3 to main: fused RMSNorm+AdaLN opt-in plus latent-stats flag, both default off (user #494)
+#610	done	standard	Draft PR-2 to main: port conv VAE trims and fusions as default-off opt-ins (user #494)
+#609	done	standard	Draft PR to main: port PR-1 of #608's speed-gain split (user #494)
+#608	done	standard	Inventory speed gains main lacks and plan their draft PRs to main (user #494)
+#607	done	standard	[daily-review] Disable daily-review: the project is stopped (user #394/#395, decision 2026-10-27 says to keep it off after final summar
+#606	done	standard	[daily-review] Disable daily-review: the project is stopped (user #394/#395, decision 2026-10-27 says to keep it off after final summar
+#605	done	standard	Consolidate FastH3 git branches and worktrees (user #473): prune pushed branches, archive local-only ones as tags
+#604	done	standard	[daily-review] Disable daily-review: the project is stopped (user #394/#395, decision 2026-10-27 says to keep it off after final summar
+#603	done	standard	PR 56035: retitle to match the post-merge change and report merge state (user #445)
+#602	done	standard	[daily-review] Disable daily-review: the project is stopped (user #394/#395, decision 2026-10-27 says to keep it off after final summar
+#601	cancelled	standard	Fix schedule pr-watch: it failed twice in a row
+#600	done	standard	[daily-review] Disable daily-review: the project is stopped (user #394/#395, decision 2026-10-27 says to keep it off after final summar
+#599	done	standard	Review #598: PR 56035 fix round for review #597: restore main's AGMM key order, correct description and comment, tag two earlier AI replies (user #445)
+#598	done	standard	PR 56035 fix round for review #597: restore main's AGMM key order, correct description and comment, tag two earlier AI replies (user #445)
+#597	failed	standard	Review: PR 56035 readiness work (main merged in as 66adebebed6, conflict resolution, description), user #445
+#596	done	standard	PR 56035 readiness (user #445), continued in a fresh worktree: CI status, fixes, review replies, status report
+#595	cancelled	standard	PR 56035 readiness (user #445): merge current main, fix conflicts and CI, answer review comments
+#594	done	standard	[daily-review] Disable daily-review: the project is stopped (user #394/#395, decision 2026-10-27 says to keep it off after final summar
+#593	done	standard	Review #592: PR 60209 readiness: merge today's origin/main into ttp/ltx23-main-pr again (CONFLICTING since 2026-11-06 ~18:40 PST)
+#592	done	standard	PR 60209 readiness: merge today's origin/main into ttp/ltx23-main-pr again (CONFLICTING since 2026-11-06 ~18:40 PST)
+#591	done	standard	Review #589: PR 60209 readiness: merge today's origin/main into ttp/ltx23-main-pr (CONFLICTING since 2026-11-06 03:00 PST)
+#590	done	standard	[daily-review] Disable daily-review: the project is stopped (user #394/#395, decision 2026-10-27 says to keep it off after final summar
+#589	done	standard	PR 60209 readiness: merge today's origin/main into ttp/ltx23-main-pr (CONFLICTING since 2026-11-06 03:00 PST)
+#588	done	standard	[daily-review] Disable daily-review: the project is stopped (user #394/#395, decision 2026-10-27 says to keep it off after final summar
+#587	done	light	PR 60209 readiness: confirm pr-watch clean, open comments and description on head 8320e547935 for the ask (user #410, promises o4/o5)
+#586	done	light	PR 60209 readiness: watch GitHub CI on head 8320e547935 and triage failures (user #410, promise o4)
+#585	done	standard	Review PR 60209 merged head 8320e547935 (independent readiness review, user #410)
+#584	done	standard	continue: #581 PR 60209 readiness: publish merged head 8320e547935 and refresh the description
+#583	failed	standard	continue: publish #581's merged PR 60209 head
+#582	done	standard	Fix FastH3 push check 2 for main-based trees (python_env ttnn lacks ttnn.comparison), so PR 60209's merged head can be published
+#581	failed	standard	PR 60209 readiness: merge origin/main into ttp/ltx23-main-pr, resolve the 7 conflicts, CPU-only checks, push to the draft PR, refresh its description (user #410)
+#580	done	light	List the user's open PRs and triage draft PR 60209 for merge readiness (user #410, read-only)
+#579	done	standard	[daily-review] Disable daily-review: the project is stopped (user #394/#395, decision 2026-10-27 says to keep it off after final summar
+#578	done	standard	[daily-review] Off while the project is stopped (user #394/#395); the decision of 2026-10-27 said to disable it once summary #574 was d
+#577	done	standard	[daily-review] Off while the project is stopped (user #394/#395); the final summary #574 was delivered 10-27.
+#576	cancelled	standard	[daily-review] The final summary #574 was delivered in chat c149eb9 (message #401), so the project stays stopped (user #394/#395). The
+#575	done	standard	Review #511: t507 device A/B: LTX25_S2_ANCESTRAL off vs on (seed 0), then default-off opt-in to ltx-rt
+#574	done	standard	Final FastH3 summary for the user after #503/#511 finish (user #394/#395)
+#573	done	light	harness: add blx06 to fasth3-box-health (read-only broker/lock/outage probe)
+#572	done	light	Tell trays FastH3 dropped hold dc07f63d; ask tt-buddy which LTX env and caps it wants on blx04/blx06
+#571	done	standard	harness: stop tasks leaving tt-project edits uncommitted in the root tt-metal checkout
+#570	done	light	Clean the project root checkout: tt-project/t554/blx04-submit.sh left modified after #568/#569
+#569	done	light	Ask trays whether galaxy hold dc07f63d still covers blx04/blx06 and which LTX env they validated
+#568	done	light	Record user #385 'backup done': create state/user-backup-done and fix project files that say the #360 device stop still holds
+#567	done	light	Answer user #384: FastH3's best measured e2e time per model/shape (LTX-2.3, LTX-2.5, H3/FastH3), from records only
+#566	failed	standard	Review #503: continue: t498 Gemma-4 encoder A/B on blx01/blx03, then make it default and land on ltx-rt
+#565	done	standard	[daily-review] Assess progress, spend, quality and harness friction; propose at most 5 improvements. [2026-10-19 #542: every 72h (was 1
+#564	done	light	harness: verify upstream 0.2.500 progress-stall exemption for user-* pause probes and ack note cf05905db73354f4
+#563	done	light	harness: verify upstream 0.2.496 coordinator-pause sweep skip and ack note 3c3926750e98ecc2
+#562	done	light	harness: upstream note — progress stall detector should exempt user-* pause probes
+#561	done	light	harness: verify upstream 0.2.482 model-free blocker_sweep skip and ack note 211f3cba97341123
+#560	done	light	Reply to sulphur reminder note 1cb1fdf67db44c31 (fp ddfc6c7ee5bc240c): Turbo landing on ltx-rt held by user #335 pause
+#559	done	light	harness: replace stale g14blx03 probes on #503/#511, add a local-copy search rule, cheaper blocker sweeps
+#558	done	standard	[daily-review] Assess progress, spend, quality and harness friction; propose at most 5 improvements. [2026-10-19 #542: every 72h (was 1
+#557	done	light	Ask sulphur (HF owner) for a readable copy of the gated LTX-2.5 conv VAE on blx04
+#556	cancelled	light	blx06 (no device): check for an existing Hugging Face login that can read the gated LTX-2.5 conv VAE, fetch it to blx04 if so
+#555	done	light	harness: verify upstream `ttp issues close` (0.2.426) and ack note 50809b1ab5359094
+#554	done	standard	blx04 setup (no device): build tt-metal and fetch LTX-2.5 and Gemma-3 weights
+#553	done	light	harness: register blx04 in the machine registry; add a CLI path to close daemon issues
+#552	done	light	Restore dropped tracked files in task worktrees after the blx04 restore
+#551	done	light	harness: re-enable the exabox heal check when the backup hold ends
+#550	done	standard	harness: point fasth3-box-health and host references at blx04 (g15blx04)
+#549	done	standard	Post-migration check on blx04: repo, branches, worktrees and work lost after the 10-19 backup
+#548	done	standard	[daily-review] Assess progress, spend, quality and harness friction; propose at most 5 improvements. [2026-10-19 #542: every 72h (was 1
+#547	done	light	Reply to ltx-rt note af4b5a9d3df6af50: FastH3 device-work hold receipt
+#546	done	light	Relay user #360 to all tt-project projects: stop device work, backup of blx02 only
+#545	done	light	Reply to sulphur note 5ac637e0d17d5a74: FastH3 speed commits for ltx-rt held by user pause #335; VSA rejected
+#544	done	light	Reply to sulphur note f29771a04fbac7b7: ltx-rt landing of FastH3 speed work still held
+#543	done	light	harness: restore daily-review to every 1d once work resumes
+#542	done	light	harness: slow daily-review while all work is held; confirm or regress 4 shipped upstream fixes
+#541	done	standard	[daily-review] Assess progress, spend, quality and harness friction; propose at most 5 improvements.
+#540	done	standard	Re-review #537: Review #498: LTX-2.5: switch to the Aug-17 Gemma-4 text encoder (HF rev 1b92891ced+) and A/B it
+#539	done	standard	Fix review #537: LTX-2.5: switch to the Aug-17 Gemma-4 text encoder (HF rev 1b92891ced+) and A/B it
+#538	cancelled	standard	Review #503: continue: t498 Gemma-4 encoder A/B on blx01/blx03, then make it default and land on ltx-rt
+#537	failed	standard	Review #498: LTX-2.5: switch to the Aug-17 Gemma-4 text encoder (HF rev 1b92891ced+) and A/B it
+#536	done	light	Reply to sulphur note 8de6a6afb0f62648: H3 Turbo landing on ltx-rt still held (#335 pause)
+#535	cancelled	light	project: before the trays galaxy-hold backstop lifts, extend it or get trays' or the user's release
+#534	done	light	harness: confirm the 4 shipped upstream fixes and ack them
+#533	done	light	harness: upstream: blocker sweep should skip holds already watched by a model-free probe
+#532	done	standard	[daily-review] Assess progress, spend, quality and harness friction; propose at most 5 improvements.
+#531	cancelled	standard	Land H3 Turbo pipeline (pipeline_minimax_h3_turbo.py + imports) default-off on origin/ltx-rt for sulphur, after optimization resumes
+#530	done	light	Reply to sulphur note ddfc6c7e: H3 turbo pipeline landing on ltx-rt is held pending the user's exception
+#529	done	light	harness: confirm upstream quiet gate (0.2.384) works in FastH3, then ack note 986f0118f8146707
+#528	done	standard	Finish the tt-project template upgrade
+#527	cancelled	light	harness: check coordinator cache hit rate 24 h after a329b63 is live
+#526	done	standard	harness: skip routine coordinator turns while every task and box is held
+#525	done	standard	harness: find the real cause of the coordinator cache drop (37% 24 h vs 60% 7 d)
+#524	done	standard	[daily-review] Assess progress, spend, quality and harness friction; propose at most 5 improvements.
+#523	done	light	harness: apply #522 memory consolidation plan (65 -> ~41 entries)
+#522	done	light	harness: propose FastH3 memory consolidation (65 entries, over budget)
+#521	done	light	Withdraw FastH3's queued device jobs from blx03/blx01 brokers and exabox; stop resubmitting drivers (trays hold, msg #344)
+#520	done	standard	Finish the tt-project template upgrade
+#519	cancelled	light	harness: verify #518 cache fix after 24 h
+#518	done	standard	harness: restore coordinator cache hit rate (51% -> >60%)
+#517	done	standard	harness: blocker sweep skips user-pause holds and time deferrals; #502 as start_when
+#516	done	standard	[daily-review] Assess progress, spend, quality and harness friction; propose at most 5 improvements.
+#515	done	light	cleanup: back up t158 and t313 tips to new ttp/* branches; remove the t158 worktree
+#514	done	light	cleanup: remove finished tasks' worktrees (#158, #313, #336, #477, #479) once their branches are verified pushed
+#513	done	standard	Self-fix: heal check fasth3-health-g15blx02 failing
+#512	cancelled	standard	Deliver t509 (YUV export default + wide_rows fix) to draft PR 60209 after re-review #510
+#511	cancelled	standard	t507 device A/B: LTX25_S2_ANCESTRAL off vs on (seed 0), then default-off opt-in to ltx-rt
+#510	done	standard	Re-review #505: Review t447 for PR 60209: on-device YUV export default-on + wide_rows T>32 fix
+#509	done	standard	Fix review #505: PR 60209: on-device YUV export default with wide_rows fix for T>32 (blx01 A/B)
+#508	done	standard	Triage upstream PR 53633 conv3d blockings and the input-reuse lead for the LTX 4x8 1080p decoder
+#507	done	standard	LTX-2.5: opt-in Stage-2 ancestral Euler to match Lightricks (LTX25_S2_ANCESTRAL, default off)
+#506	done	standard	#194 CLASSIFICATION v2: fold in device evidence and resolve items 8, 9, 11, 12 by code reading
+#505	failed	standard	Review t447 for PR 60209: on-device YUV export default-on + wide_rows T>32 fix
+#504	done	standard	Plan: CPU-only next steps for #194 (LTX-2.3 draft PR) and #228 (LTX-2.5 conv VAE decode) while all boxes are down
+#503	done	standard	continue: t498 Gemma-4 encoder A/B on blx01/blx03, then make it default and land on ltx-rt
+#502	cancelled	light	harness: re-enable fasth3-health-blx01 heal check (with ping_host/ping_peer) once blx01 is back from its outage
+#501	done	light	harness: confirm upstream 0.2.330 fixes (heal ping_host, ttp detach --resumable), ack both notes, register blx01 outage
+#500	done	light	harness: verify upstream 0.2.323 probe validation fix and ack note 2fe6ee6b0eed1231
+#499	done	standard	Inventory all Hugging Face updates for the LTX stack (2.3, 2.5, FastH3/Turbo) and hand the deploy list to sulphur
+#498	done	standard	LTX-2.5: switch to the Aug-17 Gemma-4 text encoder (HF rev 1b92891ced+) and A/B it
+#497	done	standard	Answer user #311: is our LTX-2.5 pipeline using the improved LTX-2.5 text encoder?
+#496	cancelled	standard	Push all reviewed project improvements to origin ltx-rt (refresh ltx-rt-next onto current ltx-rt, smoke-test, fast-forward push)
+#495	done	light	cleanup: t479 build tree and dump dirs on blx01 /var/tmp/fasth3/t479
+#494	done	standard	Review #479: continue: t476 Turbo SLA 0.85 on real data, find and fix the colored-noise output (blx01)
+#493	cancelled	standard	Self-fix: heal check fasth3-health-blx01 failing
+#492	done	standard	harness: reboot-resumable device chain drivers (state file + adopt job id)
+#491	done	light	harness: fasth3-box-health blx03/g15blx02 must report not-ready while the broker is mid-recovery
+#490	done	standard	[daily-review] Assess progress, spend, quality and harness friction; propose at most 5 improvements.
+#489	done	light	harness: fix broken end_when probe on the blx01-device pause (bash here-string under /bin/sh)
+#488	done	standard	Self-fix: heal check fasth3-health-blx01 failing
+#487	done	standard	Answer user #302: fastest H3 and LTX-2.5 times vs main, from existing evidence
+#486	done	standard	Self-fix: heal check fasth3-health-blx01 failing
+#485	done	light	harness: confirm upstream fix 24ee6c444d8bee15 (kept_off inherits no_push via continues) and ack it
+#484	done	light	harness: review specs for notes/measurement-only FastH3 branches must be review-only (no push to ttp/t48-ltx25-integrated)
+#483	done	standard	Review #481: continue: t478 bundle gate 1 build + microbench on blx01
+#482	cancelled	standard	Turbo: profile RingJointSDPA chunk sizes/program config and K/V ring overlap in the 10 s block (blx01)
+#481	done	standard	continue: t478 bundle gate 1 build + microbench on blx01
+#480	done	standard	continue: t477 build, Step 1 profile, pack-SwiGLU A/B on blx01
+#479	done	standard	continue: t476 Turbo SLA 0.85 on real data, find and fix the colored-noise output (blx01)
+#478	done	standard	Turbo: bit-identical upstream perf bundle, gated by the one-layer microbench (blx01)
+#477	done	standard	Turbo: per-op profile of one 10 s block, then port #59325 pack-thread SwiGLU into AG+MM ff1 (blx01)
+#476	done	standard	Turbo: SLA 0.85 on real data, find and fix the colored-noise output (blx01)
+#475	done	standard	Plan: next FastH3 Turbo speed steps after ring-joint SDPA LoFi default-on (from #465 plan)
+#474	done	standard	Re-review #472: Review #471: Turbo: make ring-joint SDPA LoFi default-on
+#473	done	light	Fix review #472: Turbo: make ring-joint SDPA LoFi default-on
+#472	failed	standard	Review #471: Turbo: make ring-joint SDPA LoFi default-on
+#471	done	light	Turbo: make ring-joint SDPA LoFi default-on
+#470	done	standard	Review #469: Publish #465 plan branch to origin (no PR)
+#469	done	light	Publish #465 plan branch to origin (no PR)
+#468	done	standard	continue: t466 Turbo ring-joint SDPA LoFi e2e A/B on blx01 with a local, throttled weights copy
+#467	done	light	Archive uncommitted hand-off scripts in worktrees t212, t222, t241, t262, t363, then retire those worktrees
+#466	cancelled	standard	Turbo: ring-joint SDPA LoFi matmul fidelity (upstream #58223), opt-in, A/B on 4x8
+#465	done	standard	Plan next FastH3 Turbo speed steps from #460 timings
+#464	done	standard	Review #460: Integrate FastH3 Turbo gains on one branch, time 10 s and 6 s 1080p vs t397 (blx01)
+#463	done	light	Clean up blx01 MiniMax-H3 copy and h3hf caches after Turbo work ends
+#462	done	standard	harness: go/no-go rule before a debug chain's second continuation; fix missing coordinator cache telemetry
+#461	done	light	Bring blx01 /var/tmp/fasth3 back within its disk cap (~410 GB vs 150 GB)
+#460	done	standard	Integrate FastH3 Turbo gains on one branch, time 10 s and 6 s 1080p vs t397 (blx01)
+#459	done	standard	[daily-review] Assess progress, spend, quality and harness friction; propose at most 5 improvements.
+#458	done	standard	harness: stop fasth3-health-* heal checks paging the user about known or paused outages
+#457	done	standard	continue: #456 SLA/VSA ~19 dB floor, vsa_sdpa numerics on real data (blx01)
+#456	done	standard	continue: #455 SLA mode fix, real-layer replay (blx01)
+#455	done	standard	continue: #454 SLA mode fix, isolate device side (blx01)
+#454	done	standard	Fix FastH3 Turbo SLA attention mode against a torch reference, then seed-0 A/B on blx01
+#453	done	standard	Investigate why VSA-0.9 gives no per-step speedup and degrades FastH3 Turbo (blx01)
+#452	done	standard	continue: #417 Turbo-SLA vs VSA A/B on exabox
+#451	done	light	cleanup: delete #421's leftover blx01 data (precomputed AdaLN cache, t421 tree, t400 if unused)
+#450	done	standard	Review #421: FastH3 Turbo: host AdaLN precompute for the fixed 4-step v1.0 schedule, off/on A/B seeds 0-4 (blx01)
+#449	done	standard	continue: #416 VSA port - fix recip_tile_init kernel API, rerun attention PCC on blx01
+#448	done	standard	Audit g15blx02 host reboots (4 in 24 h): are FastH3 workers (#416/#421) causing them? Read-only
+#447	done	standard	PR 60209: on-device YUV export default with wide_rows fix for T>32 (blx01 A/B)
+#446	done	standard	LTX-2.3 YUV export A/B on PR 60209 head (quality + VAE row, blx01)
+#445	done	standard	Decide whether t48's LTX-2.3 VAE decode gain belongs in PR 60209 (classification check, no PR changes)
+#444	done	standard	LTX-2.3 full bf8 quality: 5-seed bf8 vs bf16 check (blx01)
+#443	done	standard	Review #442: Publish reviewed t420 device-upscale fix (0be01d61f87) onto its branch
+#442	done	light	Publish reviewed t420 device-upscale fix (0be01d61f87) onto its branch
+#441	done	standard	Review #438: Fast-forward FastH3 Turbo v1.0 branch with the tile-row AdaLN gather port (cherry-pick of 12aff07c462)
+#440	done	standard	Re-review #437: Review #426: t420 device upscale blx01 jobs (cold fill, then A/B)
+#439	done	standard	Fix review #437: FastH3 Turbo: device upscale 768p -> 1080p (code first, then one A/B on blx01)
+#438	done	light	Fast-forward FastH3 Turbo v1.0 branch with the tile-row AdaLN gather port (cherry-pick of 12aff07c462)
+#437	failed	standard	Review #426: t420 device upscale blx01 jobs (cold fill, then A/B)
+#436	cancelled	light	Land t422 tile-row AdaLN port (12aff07c462) on the FastH3 Turbo lineage branch
+#435	done	standard	LTX-2.3 8+3 stage timings: 16-bit vs 8-bit weights, standard e2e script, vs the user's 8-bit PR's expected gain (blx01)
+#434	done	light	Answer sulphur #715: ref2v Turbo adapter status and recommended Turbo v1.0 serving SHA
+#433	done	standard	Review #430: measure: real old-vs-new A/B for the #427 VAE blend rewrite, then correct reported numbers (blx01)
+#432	done	light	Deploy updated device-lint (lint.sh) to blx03 runner once blx03 is back
+#431	done	standard	harness: device-lint refuses setsid self-re-exec in broker job scripts and warns on ambiguous -k
+#430	done	standard	measure: real old-vs-new A/B for the #427 VAE blend rewrite, then correct reported numbers (blx01)
+#429	done	standard	Review #427: Cut the FastH3 VAE decode's off-device blend time (~0.43 s of 1.48 s, 5 s yuv420)
+#428	done	standard	LTX-2.3 8+3 e2e A/B: main vs ttp/t48-ltx25-integrated, then main vs PR 60209 head, standard e2e script unmodified (blx01)
+#427	done	standard	Cut the FastH3 VAE decode's off-device blend time (~0.43 s of 1.48 s, 5 s yuv420)
+#426	done	standard	t420 device upscale blx01 jobs (cold fill, then A/B)
+#425	done	standard	Review #424: Publish #399's local-only vocoder tpad-mask fix branch
+#424	done	light	Publish #399's local-only vocoder tpad-mask fix branch
+#423	done	standard	Trace the FastH3 video VAE decode waves (blx01)
+#422	done	standard	Port upstream #58676 (tile-row AdaLN gather) to the FastH3 Turbo branch, bit-identity A/B (blx01)
+#421	done	standard	FastH3 Turbo: host AdaLN precompute for the fixed 4-step v1.0 schedule, off/on A/B seeds 0-4 (blx01)
+#420	done	standard	FastH3 Turbo: device upscale 768p -> 1080p (code first, then one A/B on blx01)
+#419	done	light	Re-check the g15blx02-device pause (read-only)
+#418	done	light	Harness: close stale high alert 259 (fasth3-health-blx03)
+#417	done	standard	Turbo-SLA LoRA with an SLA-exact sparse mode, A/B against VSA on v1.0 (blx01)
+#416	done	standard	continue: #409 VSA port - compile, attention PCC, 10 s dense-vs-VSA-0.9 A/B on blx01
+#415	done	standard	[daily-review] Assess progress, spend, quality and harness friction; propose at most 5 improvements.
+#414	done	standard	Survey: optimizations other video DiTs use that fit FastH3 Turbo on TT hardware
+#413	done	standard	Upstream tt-metal scan: changes on main worth integrating into the FastH3 Turbo lineage
+#412	done	standard	Plan: FastH3 Turbo parallel work list (CPU/code tasks that need no box, plus blx01 device-job order)
+#411	done	standard	AdaLN precompute: host numerics check (no device)
+#410	done	standard	Shorten the FastH3 VAE decode output path (blx01)
+#409	done	standard	Port VSA sparse attention into the FastH3 Turbo lineage, A/B at 10 s (blx01)
+#408	done	standard	FastH3 Turbo v1.0 baseline at 10 s and 6 s (blx01)
+#407	done	standard	Plan: FastH3 next steps after #400 (precomputed AdaLN default?) and status of the #194 LTX-2.3 draft PR
+#406	done	light	Reply to sulphur #685: FastH3 blx01 job layout (A/B pair per job, 400 s warm deadline)
+#405	done	light	Harness: fasth3-health-blx03 heal check should treat blx03's trays #364 hardware outage as a known outage, not something to self-fix
+#404	done	light	Harness: review and commit #402's uncommitted fasth3-box-health paused-lock change and project.json home_timezone_from line
+#403	done	light	Heal checks: don't page the user about a box whose FastH3 device resource is paused or unused
+#402	done	standard	Self-fix: heal check fasth3-health-g15blx02 failing
+#401	done	light	blx03: delete cache/tt-metal-cache-ltx23 if no open task uses LTX-2.3 there
+#400	done	standard	FastH3 precomputed AdaLN: 5-seed visual check and repeated timing before making it default (follow-up of #399)
+#399	done	standard	t288: fix vocoder tpad-mask built during audio trace capture, then rerun the precomputed-AdaLN on arm on blx01
+#398	done	light	blx01: confirm the run376 sweep is fully stopped, disable the script, reply to tt-buddy #317
+#397	done	standard	FastH3: Turbo v1.0 adapter on t2va seeds 0-3 (ghost-fox check)
+#396	done	standard	FastH3: check how the Turbo 4-step adapter is applied (double fox on t2va seeds 4 and 0)
+#395	done	standard	FastH3: is the t2va seed-4 double fox from the Turbo adapter, the model or the TT port? (follow-up of #394)
+#394	done	standard	FastH3: switch the baseline to the matched fox keyframe and check the t2va ghost fox on more seeds
+#393	done	standard	Review #391: t288: fix the 3-step warm pass for the fixed-grid hyperflow adapter
+#392	done	light	cleanup: blx01 FastH3 staging copy once #288/#330 are done
+#391	done	standard	t288: fix the 3-step warm pass for the fixed-grid hyperflow adapter
+#390	done	light	harness: fasth3-box-health treats the broker's post-job health-gate hold as busy, not down
+#389	cancelled	standard	Self-fix: heal check fasth3-health-blx03 failing
+#388	done	standard	FastH3: stage #288/#330 on blx01 while blx03 is out (follow-up of #387)
+#387	done	light	project: decide where FastH3 #288/#330 can run while blx03 is out
+#386	done	light	harness: look for existing credentials before an access ask
+#385	done	light	harness: add heal checks naming blx01, blx03, g15blx02 and exabox
+#384	done	light	project: close the LTX-2.5 conv VAE track with a milestone report
+#383	done	standard	[daily-review] Assess progress, spend, quality and harness friction; propose at most 5 improvements.
+#382	done	standard	Review #380: conv3d: refuse vol2col blockings that overrun the CB ring in the program factory
+#381	done	light	t376 cleanup: archive sweep logs, then remove /var/tmp/fasth3/t376 on blx01
+#380	done	standard	conv3d: refuse vol2col blockings that overrun the CB ring in the program factory
+#379	done	standard	Review #376: conv VAE: blocking sweep of the 4x8 1080p decoder layers #363 did not sweep
+#378	done	light	t372 PLAN: record what happens to the norm+SiLU fold now that the #374 row ring is rejected (CPU-only note)
+#377	done	standard	Review #374: conv VAE: conv3d vol2col input reuse in the reader (design + one-layer prototype)
+#376	done	standard	conv VAE: blocking sweep of the 4x8 1080p decoder layers #363 did not sweep
+#375	done	standard	conv VAE: faster fused norm+SiLU (LayerNorm) in the LTX-2.5 decoder
+#374	done	standard	conv VAE: conv3d vol2col input reuse in the reader (design + one-layer prototype)
+#373	done	standard	conv VAE: measure and cut the non-device tail of the LTX-2.5 VAE decode (YUV readback + host scatter)
+#372	done	standard	Plan the next LTX-2.5 conv VAE decode optimizations after #362/#363/#365/#366 (CPU-only analysis)
+#371	done	standard	Review #370: Land s1_res halo sweep-list entry (commit a7a8a4762a3) on ttp/t48-ltx25-integrated, fresh task with no PR-branch label
+#370	done	light	Land s1_res halo sweep-list entry (commit a7a8a4762a3) on ttp/t48-ltx25-integrated, fresh task with no PR-branch label
+#369	cancelled	light	Land the s1_res halo sweep-list entry on the t48 push branch (redo of #368, without a PR-branch label)
+#368	cancelled	light	Land the s1_res halo sweep-list entry on t48 (follow-up of #367)
+#367	done	standard	Review #363: Conv VAE: per-layer conv3d blocking sweep for the T_out_block=1 layers (follow-up of #349)
+#366	done	standard	Confirm conv VAE fused YUV default in a standard LTX-2.5 e2e run (follow-up of #365)
+#365	done	standard	Conv VAE: make the #362 unpatch fusion reach the default LTX-2.5 e2e path (follow-up of #364)
+#364	done	standard	Review #362: Conv VAE: fuse conv_out 4x4 unpatchify into the conv3d writer (follow-up of #349)
+#363	done	standard	Conv VAE: per-layer conv3d blocking sweep for the T_out_block=1 layers (follow-up of #349)
+#362	done	standard	Conv VAE: fuse conv_out 4x4 unpatchify into the conv3d writer (follow-up of #349)
+#361	done	light	Check that the blx03 readiness probe tt-project/t288/probe_blx03.sh exists and reports blx03 correctly
+#360	done	standard	Re-review #358: Review #357: Force-push rebased PR 60209 branch (2981ef5d2a9) and update its body, keeping it draft (continues #343)
+#359	done	light	Fix review #358: Force-push rebased PR 60209 branch (2981ef5d2a9) and update its body, keeping it draft (continues #343)
+#358	failed	standard	Review #357: Force-push rebased PR 60209 branch (2981ef5d2a9) and update its body, keeping it draft (continues #343)
+#357	done	light	Force-push rebased PR 60209 branch (2981ef5d2a9) and update its body, keeping it draft (continues #343)
+#356	done	standard	Review #355: t288: cover the trace guard's implicit 16:9 canvas and its __call__ wiring (follow-up of #354)
+#355	done	light	t288: cover the trace guard's implicit 16:9 canvas and its __call__ wiring (follow-up of #354)
+#354	done	standard	Review #352: minimax-h3: device-free unit tests and trace guard for warm_canvases/warm_rungs (follow-up of #350)
+#353	done	standard	Review #345: test_conv3d_residual: assert exact and cover partial edge blocks (follow-up of #341)
+#352	done	light	minimax-h3: device-free unit tests and trace guard for warm_canvases/warm_rungs (follow-up of #350)
+#351	done	standard	Review #350: Cut the FastH3 Turbo e2e test's warm work so the #288 AdaLN A/B fits the 600 s device-job cap (no device)
+#350	done	standard	Cut the FastH3 Turbo e2e test's warm work so the #288 AdaLN A/B fits the 600 s device-job cap (no device)
+#349	done	standard	Profile conv VAE decode per layer on 4x8 at 1080p/145f, on blx01 (continues #334, moved off blx03)
+#348	done	light	Move tt-project/t330/NOTES.md out of the project root checkout onto a pushed branch
+#347	done	light	blx01: keep one copy of the LTX-2.5 conv VAE (follow-up of #346)
+#346	done	standard	Review #337: Fetch the LTX-2.5 conv VAE (and x2 upscaler if it differs) with the user's HF login on blx01, wire it into t48, validate on 4x8 (user #235)
+#345	done	light	test_conv3d_residual: assert exact and cover partial edge blocks (follow-up of #341)
+#344	done	light	harness: commit the project.json push_checks and home_timezone lines
+#343	cancelled	standard	Rebase the #194 draft PR branch (PR 60209) on current main and rerun the 8+3 A/B
+#342	done	light	Tell trays (ttp note --to trays) the blx01 quiet window FastH3 grants for trays #357
+#341	done	standard	Review #339: Conv VAE residual add in conv3d epilogue (#336 lever b)
+#340	done	light	blx03: delete the incomplete LTX-2.5 conv VAE .part and copy the verified file over from blx01 (user #243)
+#339	done	standard	Conv VAE residual add in conv3d epilogue (#336 lever b)
+#338	done	light	t332 FINDINGS: mark lever 2 (conv fidelity) rejected by #335
+#337	done	standard	Fetch the LTX-2.5 conv VAE (and x2 upscaler if it differs) with the user's HF login on blx01, wire it into t48, validate on 4x8 (user #235)
+#336	done	standard	Fold depth-to-space into conv3d output and residual add into conv3d epilogue, LTX conv VAE (follow-up of #332)
+#335	done	standard	A/B HiFi2 (and LoFi) conv fidelity for LTX conv VAE decode, quality-gated (follow-up of #332)
+#334	cancelled	standard	Profile conv VAE decode per layer on 4x8 at 1080p/145f (follow-up of #332)
+#333	done	standard	LTX-2.5 e2e timing with conv VAE in the HF-recommended setup, standard e2e script (user #228)
+#332	done	standard	LTX-2.5 recommended setup from Hugging Face + conv VAE optimization plan (user #228)
+#331	cancelled	standard	Gap report: what LTX 2.3 / LTX 2.5 / H3-FastH3 project work is missing from origin/ltx-rt, and what pushing each would take
+#330	done	standard	FastH3 swirl check: matched-input t2va fox run on blx03 (follow-up of #329)
+#329	done	light	Check white swirl streaks in FastH3 baseline output (follow-up of #314)
+#328	cancelled	standard	FastH3 baseline rerun at full AICLK on blx03 (follow-up of #314)
+#327	done	light	Check blx01 footprint after #293 cleanup (t293 dirs, t301/tmp)
+#326	cancelled	standard	Unclamped LTX 8+3 main vs t48 pair at full clock (follow-up of #293)
+#325	done	light	Push blx03 t48 (b4c2b9f9d66) and t220 (d791f4e9497) HEADs to origin, then remove those worktrees (follow-up of #323)
+#324	done	light	Delete blx03 model caches no open task needs (dit-h3hf, tt-metal-cache-h3hf, dit-ltx23) after the FastH3 and LTX-2.3 device tasks finish
+#323	done	light	Trim blx03 leftovers now: old detached worktrees t133a/t133b/t134/t48, t220 and finished tasks' small output dirs (follow-up of #322)
+#322	done	light	Trim blx03 /var/tmp/fasth3 footprint (511G) to what live tasks need
+#321	done	light	harness: status-poll-only wakes run at light tier
+#320	done	light	harness: device-job failure diagnosis must quote the log tail
+#319	done	standard	harness: model-free g15blx02 clean recheck probe
+#318	done	light	Make blx03 eligible for #305/#293 at full clock (READY marker after health check)
+#317	done	standard	[daily-review] Assess progress, spend, quality and harness friction; propose at most 5 improvements.
+#316	done	light	Recheck g15blx02 clean after 2026-10-11 03:39 UTC (follow-up of #312)
+#315	cancelled	standard	Headline LTX-2.3 8+3 timing of new ltx-rt f6547442b30 at full clock (follow-up of #313)
+#314	done	standard	FastH3 baseline on 4x8 (blx03), retry: fix t10/t5 test selector, split cold cache fill under 600 s, then timing + reference video
+#313	done	standard	Build ttp/ltx-rt-next: origin/ltx-rt + all project LTX gains (from t48), for the user's ltx-server test
+#312	done	light	Recheck g15blx02 clean after 2026-10-10 04:18 UTC (follow-up of #304)
+#311	done	standard	Finish the tt-project template upgrade
+#310	done	light	Deploy #309 device lint to blx03 runner
+#309	done	standard	harness: preflight lint for broker device scripts (setsid/trap, /mnt reads, df check, cold-JIT -t)
+#308	done	standard	Open the #194 draft PR (ttp/ltx23-main-pr -> tenstorrent/tt-metal main) once #305 confirms the gain
+#307	done	standard	[daily-review] Assess progress, spend, quality and harness friction; propose at most 5 improvements.
+#306	done	light	Clean up t301 builds/JIT caches on blx01 after the repeat A/B
+#305	done	standard	Repeat t301 A/B (main vs ttp/ltx23-main-pr, LTX-2.3 8+3 standard e2e, blx01) to confirm -0.17 s and find the missing ~0.2 s (follow-up of #301)
+#304	done	light	Recheck g15blx02 clean after 2026-10-09 21:17 UTC (follow-up of #239)
+#303	done	standard	Review #295: Revert t48 LTX S2 default to 3 steps (8+3), per user #190
+#302	done	light	Bring the /home project footprint on g15blx02 back under the 100 GB cap (currently ~102 GB)
+#301	done	standard	Standard e2e 8+3 on 4x8: ttp/ltx23-main-pr vs origin/main (validation for #194 draft PR)
+#300	done	standard	Answer user #202: which #194 PR gains change the time the standard LTX e2e test reports (export not timed, D2H timed)
+#299	done	light	Answer user: how much faster is the ultrafast x264 mp4 export, and does it matter once export is pipelined?
+#298	done	standard	Continue #297: minimal LTX-2.3 main PR branch: ultrafast export, parallel AAC, audio traces, build check
+#297	done	standard	Build minimal main-based LTX-2.3 branch with the bit-identical + quality-neutral t48 gains on by default (user #194, from #296)
+#296	done	standard	Classify ltx-rt/t48 LTX-2.3 speed gains vs main: bit-identical, quality-neutral or degrading (user #194)
+#295	done	standard	Revert t48 LTX S2 default to 3 steps (8+3), per user #190
+#294	done	standard	Answer user: what explains t48's LTX speedup over main, and can it all go into ltx-rt plus a draft PR on main (feasibility only)
+#293	done	standard	Back-to-back LTX e2e 8+3 on 4x8: our best (t48) vs main, warm timing tables verbatim
+#292	done	standard	Answer user: scp commands for the LTX 8+2 vs 8+3 videos, how big the quality gap is, and why Lightricks uses 3 stage-2 steps
+#291	done	standard	Answer user: step counts behind #283's 4.6 s LTX e2e number, what ltx-server runs, and how it differs from main
+#290	done	light	Clean up blx01 /var/tmp/fasth3: delete t220/cache/dit-ltx23 and cache/dit-h3hf after #286 (follow-up of #283)
+#289	done	standard	URGENT: free blx01 root fs, cut /var/tmp/fasth3 from ~584 GB to under 150 GB (supersedes #255)
+#288	failed	standard	Device A/B: precomputed vs on-device AdaLN, FastH3 HyperFlow 8-step (follow-up of #287)
+#287	done	standard	Wire precomputed AdaLN into MiniMaxH3TurboPipeline and land on ttp/fasth3-hyperflow (follow-up of #285)
+#286	failed	standard	FastH3 baseline on 4x8: hyperflow-turbo branch e2e timing + reference video (blx03)
+#285	done	standard	Port precomputed AdaLN 8a4f14aa744 onto ttp/fasth3-hyperflow (follow-up of #284)
+#284	done	standard	A: integrate hyperflow-turbo onto ltx-rt FastH3 branch ttp/fasth3-hyperflow
+#283	done	standard	Run the standard LTX e2e test script at 16-bit and 8-bit on 4x8; quote the timing tables verbatim
+#282	done	standard	Plan: refocus on FastH3 (fasth3 fl2v) + inventory improvement branches from user's Slack thread
+#281	done	standard	Review #276: R1e: DiffVAE stage-5 NA reader takes phased K/V straight from band+halo buffers (drop rebrick+halo copies) (follow-up of #264)
+#280	done	standard	Review #279: test: run test_edge_order_is_bit_identical on device (full mesh + submesh) and assert default is on (follow-up of #278)
+#279	done	standard	test: run test_edge_order_is_bit_identical on device (full mesh + submesh) and assert default is on (follow-up of #278)
+#278	done	standard	Review #277: Make DIFFVAE_NA_EDGE_ORDER the default and land it on t48 (follow-up of #274)
+#277	done	standard	Make DIFFVAE_NA_EDGE_ORDER the default and land it on t48 (follow-up of #274)
+#276	done	standard	R1e: DiffVAE stage-5 NA reader takes phased K/V straight from band+halo buffers (drop rebrick+halo copies) (follow-up of #264)
+#275	cancelled	standard	R2c: profile DiffVAE det stages 2-4 to find the remaining ~0.2 s (follow-up of #273)
+#274	done	standard	R1d: DiffVAE NA reader: cut per-tile NOC issue cost (bigger multi-tile reads, brick-contiguous K/V) (follow-up of #263)
+#273	done	standard	R2b: DiffVAE det stages 2-4 split for odd H/4 shards (follow-up of #261)
+#272	cancelled	standard	neighborhood_sdpa: make kv_ring_mode a pure function of hashed inputs (stale program cache, follow-up of #271)
+#271	done	standard	Review #252: neighborhood_sdpa: hash query_chunk_bricks (stale program cache, same class as #247)
+#270	done	standard	Review #269: Preserve t267 NOTES.md section (closing #253 notes-only), then allow t267 worktree removal
+#269	done	light	Preserve t267 NOTES.md section (closing #253 notes-only), then allow t267 worktree removal
+#268	done	standard	Re-review #266: Review #253: DiffVAE next lever: profile stage-5 and try fused stage-5 blocks or conv/norm path (follow-up of #249)
+#267	done	standard	Fix review #266: DiffVAE next lever: profile stage-5 and try fused stage-5 blocks or conv/norm path (follow-up of #249)
+#266	failed	standard	Review #253: DiffVAE next lever: profile stage-5 and try fused stage-5 blocks or conv/norm path (follow-up of #249)
+#265	done	standard	Finish the tt-project template upgrade
+#264	done	standard	R1c: remove DiffVAE stage-5 K/V halo exchange + rebrick (42 ms/block) (follow-up of #262)
+#263	done	standard	R1b: widen DiffVAE NA K/V L1 ring (BF8 / K-only / smaller CBs) (follow-up of #260)
+#262	failed	standard	R3: fused DiffVAE stage-5 block (non-NA parts)
+#261	done	standard	R2: DiffVAE det stages 1-4 on all 32 chips, glue removed
+#260	done	standard	R1: NA K/V L1 ring in neighborhood_sdpa (DiffVAE stage 5)
+#259	done	light	harness: lint remote device drivers before launch
+#258	done	light	harness: ttp push --own must not fail notes-only branches on 'no tests collected'
+#257	done	standard	DiffVAE <1 s roofline re-plan before more single levers
+#256	done	standard	[daily-review] Assess progress, spend, quality and harness friction; propose at most 5 improvements.
+#255	cancelled	light	Clean up blx01 /var/tmp/fasth3/t220 LTX-2.3 caches (follow-up of #251)
+#254	done	light	Partial VBench on LTX-2.3 8-bit 5-seed outputs (follow-up of #251)
+#253	done	standard	DiffVAE next lever: profile stage-5 and try fused stage-5 blocks or conv/norm path (follow-up of #249)
+#252	done	standard	neighborhood_sdpa: hash query_chunk_bricks (stale program cache, same class as #247)
+#251	done	standard	Continue #220 on blx01: LTX-2.3 (the 2.3 model itself) 8-bit e2e time, 4x8 1080p 6s, 5 seeds, per-stage timings (blx03 skipped after 2 tray-2 drops per config)
+#250	done	standard	Review #247: neighborhood_sdpa: hash compute_kernel_config in compute_program_hash (fix stale program-cache bug found by #245)
+#249	done	standard	DiffVAE next lever toward <1 s after NA approx-exp (follow-up of #246)
+#248	done	light	Push notes branch ttp/t246-notes to origin and remove the t244 worktree
+#247	done	standard	neighborhood_sdpa: hash compute_kernel_config in compute_program_hash (fix stale program-cache bug found by #245)
+#246	done	standard	Rerun #244 DiffVAE NA approx-exp / LoFi A/B with one arm per process (the #244 A/B was invalid because of program-cache reuse)
+#245	failed	standard	Review #244: DiffVAE A/B of DIFFVAE_NA_APPROX_EXP=1 and DIFFVAE_NA_FIDELITY=lofi on t48 @34a571c5f47 (follow-up of #243)
+#244	done	standard	DiffVAE A/B of DIFFVAE_NA_APPROX_EXP=1 and DIFFVAE_NA_FIDELITY=lofi on t48 @34a571c5f47 (follow-up of #243)
+#243	done	standard	t242 device A/B of DIFFVAE_S5_PACKED_LANES on blx01 (follow-up of #242)
+#242	done	standard	DiffVAE next lever: fused stage-5 blocks / NA tile narrowing (follow-up of #241)
+#241	done	standard	DiffVAE next lever: overlapped uint8 pull + decode tracing (follow-up of #240)
+#240	done	standard	DiffVAE next lever toward <1 s after S5_LEAN (follow-up of #238)
+#239	done	light	Recheck g15blx02 clean for 24 h since the 2026-10-07 21:22 UTC tray-1 drop (follow-up of #176)
+#238	done	standard	DiffVAE next cut toward <1 s: pick and implement the next lever from t-diffvae/PLAN.md (after S5_2D + key phase)
+#237	done	standard	Review #235: DiffVAE NA key phase: 5-seed visuals/VBench, decide default (follow-up of #232)
+#236	done	standard	Review #234: Re-pin stale test_choose_sharded_brick_regression cases (follow-up of #232)
+#235	done	standard	DiffVAE NA key phase: 5-seed visuals/VBench, decide default (follow-up of #232)
+#234	done	light	Re-pin stale test_choose_sharded_brick_regression cases (follow-up of #232)
+#233	done	standard	Review #231: DiffVAE S5_2D default: decide from config gna_stride, not env (follow-up of #230)
+#232	done	standard	DiffVAE key-phase K/V brick grid: build, tests and 4x8 device A/B (follow-up of #228)
+#231	done	light	DiffVAE S5_2D default: decide from config gna_stride, not env (follow-up of #230)
+#230	done	standard	Review #229: Make DIFFVAE_S5_2D=1 the default on t48 (follow-up of #225); commit t225 NOTES.md
+#229	done	light	Make DIFFVAE_S5_2D=1 the default on t48 (follow-up of #225); commit t225 NOTES.md
+#228	done	standard	DiffVAE key-phase K/V brick grid (opt-in env) + device A/B (follow-up of #227)
+#227	done	standard	DiffVAE next PLAN.md step after C4 (fused blocks / overlapped uint8 pull / tracing) toward <1 s
+#226	done	light	Fix stale brick pin test and t222 stage_tree artifact; guard GNA_STRIDE+S5_2D combo (follow-up of #224)
+#225	done	standard	DiffVAE 2-D split: quality check of production device-noise output (follow-up of #224)
+#224	done	standard	Review #222: Device-test and land the DiffVAE stage-5 2-D split (follow-up of #219)
+#223	done	light	Move uncommitted tt-project/t209/NOTES.md from main checkout onto ttp/t209-h3-e2e and push
+#222	done	standard	Device-test and land the DiffVAE stage-5 2-D split (follow-up of #219)
+#221	done	standard	Answer user #156: LTX-2.3 (the 2.3 model itself) 16-bit (bf16) e2e time, 4x8 1080p 6s, 5 seeds, per-stage timings (after #220's 8-bit run)
+#220	failed	standard	Answer user #148/#151: LTX-2.3 (the 2.3 model itself) 8-bit e2e time, 4x8 1080p 6s, 5 seeds, per-stage timings
+#219	done	standard	C4: DiffVAE stage-5 2-D split + NA tile narrowing on t48 (next PLAN.md step after C1)
+#218	done	standard	Review #212: C1: port t11/t23/t25 DiffVAE optimizations onto t48
+#217	cancelled	standard	Answer user #148: LTX 2.5 e2e time with the 2.3 conv VAE and 8-bit (4x8 1080p 6s)
+#216	done	standard	Device A/B: DiffVAE stage-5 GNA stride (2,4,4) vs 1 on 4x8, 5 seeds (follow-up of #215)
+#215	done	standard	C3: CPU quality study of GNA stride on DiffVAE stage 5
+#214	done	standard	M1: save 5-seed LTX 2.5 latents and fixed-noise unoptimized DiffVAE reference decodes
+#213	done	standard	C2: CPU tile-sparsity calculator for NA bricks/chunks/strides
+#212	done	standard	C1: port t11/t23/t25 DiffVAE optimizations onto t48
+#211	done	standard	Give the user scp commands for one LTX 2.5 video decoded with both the 2.3 conv VAE and the 2.5 DiffVAE (same latents, prompt and seed)
+#210	done	standard	Plan: get the LTX-2.5 NA DiffVAE decode (1080p 145f, 4x8) from ~11.8 s to under 1 s
+#209	done	standard	H3 (fasth3 fl2v) e2e 10s video run with per-stage timings, any ready blx
+#208	done	standard	LTX 2.5 e2e 4x8 1080p 6s run with per-stage timings (t48 HEAD defaults, one broker job, blx01)
+#207	done	standard	Answer: which VAE does the LTX 2.5 pipeline on t48 use (2.3 VAE swapped in, or 2.5 VAE optimized incl. neighborhood attention)?
+#206	done	light	Push ttp/t152 branch to origin and clean up its worktree (follow-up of #152/#204)
+#205	done	light	cleanup: t127/t119 leftovers (push t119 branch, remove blx01 t127 dir and t119 worktree)
+#204	done	standard	continue: t155 PCC check + j2 (64,128,7,4,4) on blx01
+#203	done	standard	Review #202: fix: LTX_AUDIO_OVERLAP=1 crashes with the DiffVAE decoder (unexpected defer_yuv kwarg)
+#202	done	light	fix: LTX_AUDIO_OVERLAP=1 crashes with the DiffVAE decoder (unexpected defer_yuv kwarg)
+#201	done	standard	Review #183: Prototype audio decode overlapped with VAE decode (opt-in), A/B on 4x8 1080p 6s
+#200	done	standard	S1 6-step alternative schedule (keeps high-sigma steps) stacked on S2x2, 4x8 e2e A/B
+#199	done	standard	Review #198: docs: update stale 8+3 step count in README_euler_tail.md to 8+2
+#198	done	light	docs: update stale 8+3 step count in README_euler_tail.md to 8+2
+#197	done	standard	Review #195: Make LTX_S2_SIGMAS 2-step the t48 default and record a new 5-seed reference
+#196	done	standard	Review #194: LTX_TIME_STAGES: sync after S1 so per-stage timing splits stay honest without per-step blocking
+#195	done	standard	Make LTX_S2_SIGMAS 2-step the t48 default and record a new 5-seed reference
+#194	done	light	LTX_TIME_STAGES: sync after S1 so per-stage timing splits stay honest without per-step blocking
+#193	done	standard	Review #188: Exact host and step-boundary trims on t48 (LTX_LATENT_STATS off, host syncs)
+#192	done	standard	Review #189: Denoise PLAN task 4: replicated audio weights in the LTX-2.5 DiT audio blocks (opt-in), with DRAM log and 4x8 1080p 6s A/B
+#191	done	light	Preserve #134's local-only SDPA cherry-pick branch (check t48 has it, else push a backup branch)
+#190	done	standard	Finish the tt-project template upgrade
+#189	done	standard	Denoise PLAN task 4: replicated audio weights in the LTX-2.5 DiT audio blocks (opt-in), with DRAM log and 4x8 1080p 6s A/B
+#188	done	standard	Exact host and step-boundary trims on t48 (LTX_LATENT_STATS off, host syncs)
+#187	done	standard	CPU checks: BH 4x8 ethernet links per neighbor (num_links 4) and DRAM headroom for replicated audio weights
+#186	done	standard	S1 step cut 8->6 on LTX 2.5 (config A/B, 4x8 e2e)
+#185	done	standard	S2 step cut 3->2 on LTX 2.5 (config A/B, 4x8 e2e)
+#184	done	light	Archive t134/t141 notes, push fasth3-opt, remove t134/t141 worktrees on g15blx02 (follow-ups of #165)
+#183	done	standard	Prototype audio decode overlapped with VAE decode (opt-in), A/B on 4x8 1080p 6s
+#182	done	light	Time the x264 encode of a 145-frame 1088x1920 clip on blx01 (CPU only, no device)
+#181	done	standard	Plan: cut LTX-2.5 denoise (S1+S2 ~4.3 s) toward the 5.0 s stretch target
+#180	done	standard	harness: device-job tasks start at standard tier; skip model wakes while a waiting task's probe still fails
+#179	done	standard	Is audio decode on the e2e critical path? (CPU, logs only)
+#178	done	light	Milestone notify: 7 s goal met (5.67 s on blx01); video, still frame, stage times and the 5.0 s stretch target
+#177	cancelled	standard	Confirm t48 f6b806516cc warm 4x8 1080p 6s e2e on the goal box g15blx02 (5 seeds, one broker job)
+#176	done	light	Check whether g15blx02 has been clean for 24 h (no tray drop or host reboot since the 10-06 23:00 pause)
+#175	done	light	Tidy the blx03 runner queue: archive the obsolete parked specs and fix #135's never-firing probe
+#174	done	standard	[daily-review] Assess progress, spend, quality and harness friction; propose at most 5 improvements.
+#173	done	standard	Review #154: t48 cleanup step 3: removal commit of the 39 archived notes/tmp files (follow-up of #150)
+#172	cancelled	light	Clean up blx01 /var/tmp/fasth3/t170 eval-pack outputs (follow-up of #170)
+#171	done	standard	5-seed 4x8 1080p e2e confirm on blx01 after #170, else an idle exabox dit node or blx03; never g15blx02 (continues #142)
+#170	done	standard	Eval pack (t95/t164) on blx01, else an idle exabox dit node: g15blx02 tray 1 dropped the baseline twice (follow-up of #164)
+#169	done	standard	Review #168: ltx_eval: refuse to score clips whose prompt or seed differ (sidecar metadata)
+#168	done	standard	ltx_eval: refuse to score clips whose prompt or seed differ (sidecar metadata)
+#167	done	standard	harness: size blx03 runner and remote driver device timeouts within the user's 600 s reservation cap
+#166	done	standard	Cut LTX-2.5 4x8 fresh-process warmup under the 600 s reservation cap (follow-up of #142)
+#165	done	light	g15blx02 footprint cleanup after #161/#142: build_Release, done-task worktrees, push fasth3-opt archive commit (follow-ups of #162)
+#164	done	deep	Continue #140: t95 eval pack on a ready 4x8 box (g15blx02 after #162 trim, else blx01 after #142)
+#163	done	standard	Reconcile contradictory ref_dv145 PCC for bit-identical t48 seed-0 outputs (CPU-only)
+#162	done	standard	Trim project footprint in ~/fasth3 on g15blx02 below 100 GB cap (follow-up of #158)
+#161	cancelled	standard	Get current FastH3 (fl2v) numbers: last known H3 timings plus a fresh 10s 1080p and 6s measurement
+#160	cancelled	standard	Find idle (2h+) dit exabox nodes and prepare one for LTX-2.5 4x8 batch jobs
+#159	done	standard	Prepare blx01 for LTX-2.5 4x8 project jobs (everything under /var/tmp/fasth3)
+#158	done	standard	Prepare g15blx02 for LTX-2.5 4x8 project jobs and run one warm 1080p seed-0 e2e there
+#157	cancelled	light	Park t140 4x8 jobs in the blx03 runner queue and restart the runner for the queued 2x4 component jobs
+#156	done	light	Check ~/fasth3/t48 build on blx03 matches its HEAD bf7db12a14 (read-only provenance for #140/#142)
+#155	done	standard	Device check: t152 conv3d vol2col_rm CB-sizing fix on (64,128,5,4,4) then (64,128,7,4,4), blx03 2x4 submesh
+#154	done	standard	t48 cleanup step 3: removal commit of the 39 archived notes/tmp files (follow-up of #150)
+#153	done	standard	harness: deploy the blx03 serial runner and switch worker.md to it (follow-up of #145)
+#152	done	standard	Fix conv3d vol2col_rm CB sizing for unaligned blocks over 64 patches (off-device code)
+#151	done	standard	Device-check t149 conv3d vol2col straddle guard on blx03 (one short job)
+#150	done	standard	t48 cleanup steps 0-2: notes archive branch and move tmp/blx03 scripts into the harness (follow-up of #146)
+#149	done	standard	Root-cause Cin64/Cout128 conv3d hang off device, extend the guard, audit LTX _BLOCKINGS
+#148	done	standard	CPU-only fast-motion and export-preset quality check on #142's 5 clips
+#147	cancelled	standard	After the eval pack: make the winning knobs t48 defaults (follow-up of #140)
+#146	done	standard	harness: keep task notes and tmp/ drivers off the t48 integration branch
+#145	done	standard	harness: one serial blx03 device-job runner instead of one detached driver per task
+#144	done	light	Analyze whether tray-2 drops correlate with our full-mesh warmup (CPU and logs only, before #142)
+#143	done	standard	[daily-review] Assess progress, spend, quality and harness friction; propose at most 5 improvements.
+#142	cancelled	deep	Retry t141 5-seed 4x8 e2e confirm of 6.238 s once tray 2 is stable (continues #141)
+#141	failed	standard	Confirm 6.238 s warm e2e with a 5-seed 4x8 run plus partial VBench on blx03
+#140	failed	standard	Run the t95 eval pack as separate full 4x8 1080p jobs on blx03 (one config per job) after the e2e pair
+#139	done	light	Lookup: best FastH3 (fl2v) generation time achieved before H3 work stopped (length, wall time, stage times)
+#138	done	standard	Run the user-approved 4x8 LTX-2.5 1080p e2e twice back to back on blx03 (warm second run)
+#137	done	light	Lookup: per-stage timing breakdown of the last measured LTX 2.5 e2e run (8.76 s, 4x8, 2026-09-30) (off-device)
+#136	cancelled	standard	Run #134 LTX_SDPA_MM_LOFI A/B on blx03 2x4 (after device clearance)
+#135	done	standard	Run t133 BH NoC MID-skip A/B on blx03 (after device clearance)
+#134	done	deep	Cherry-pick SDPA chain #57979->#58032->#58223 with an opt-in LoFi ring SDPA knob (off-device)
+#133	done	standard	Cherry-pick #56023 (BH NoC MID-register skip) onto t48 (off-device)
+#132	done	standard	Upstream tt-metal scan since 2026-09-30 for conv3d, ring SDPA, matmul, CCL perf changes (off-device)
+#131	done	standard	[daily-review] Assess progress, spend, quality and harness friction; propose at most 5 improvements.
+#130	done	light	Remove hostfmax clamp and EXIT-trap restore from blx03 driver scripts
+#129	done	standard	Finish the tt-project template upgrade
+#128	done	standard	Read-only diagnosis of the 2026-10-04 18:15 blx03 chip drop during job 978
+#127	done	standard	Resume t119 conv3d blocking re-time after device clearance (continues #119)
+#126	done	standard	Finish the tt-project template upgrade
+#125	done	light	Fold t121 VAE reference check into t48 (off-device)
+#124	done	standard	Off-device: triage the 20 non-_ref LTX CPU test failures on t48
+#123	done	standard	harness: let tasks fast-forward the shared integration branch
+#122	done	standard	Confirm job-484 hang cause with guarded t48 build (bisect combos 141-150)
+#121	done	standard	VAE A/B harness: compare every arm against a fixed reference decode, with seam-column PSNR
+#120	done	standard	[daily-review] Assess progress, spend, quality and harness friction; propose at most 5 improvements.
+#119	cancelled	standard	Re-time 5 re-picked LTX conv3d blockings + seam PSNR check (2x4 submesh)
+#118	done	light	Rebuild t48 on blx03 at 64571a953b2 (conv3d TT_FATAL guard), off-device
+#117	done	standard	t48: replace 5 non-fitting LTX conv3d blockings and land TT_FATAL guard (off-device)
+#116	done	light	Off-device: audit accepted conv3d blockings and halo sweep winners with prefetch_shard_fits()
+#115	done	standard	Off-device: triage conv3d hang in t114 combos 141-150 (C_in_block=64) and prep bisect + bug report
+#114	cancelled	standard	Sweep conv3d blockings for 1080p per-chip shapes (4x8 split) on a blx03 2x4 submesh
+#113	done	light	Fold t100 conv3d blockings into t48
+#112	done	light	t93 PLAN: mark task 3 (fused NP+conv3d) dropped
+#111	done	standard	Denoise host-overhead cut: prompt staging and S1->S2 handoff
+#110	done	standard	2x4 block A/B: gate fold forward + norm-AdaLN stacked on t48 tip
+#109	done	light	Fast-forward t48 to a9898c4c850 (t107 test fix)
+#108	done	light	Sync blx03 ~/fasth3/t48 to t48 tip (off-device, no device jobs)
+#107	done	light	Fix pre-existing test_denoise_trims v2a_skip_default_on failure on t48
+#106	done	light	harness: blx03 device waits survive g15blx02 reboots
+#105	done	standard	Explain conv3d 308->360 ms increase (t61 job 029 vs #96)
+#104	done	light	10-minute 4x8 e2e smoke job of t48, ready to launch (do not submit)
+#103	done	standard	E2E time budget for t48 at 1080p/145f to re-rank work
+#102	done	light	Fold LTX_VAE_EXACT_SHARD into t48 (opt-in) and add exact_shard arm to 4x8 eval pack
+#101	done	standard	[daily-review] Assess progress, spend, quality and harness friction; propose at most 5 improvements.
+#100	done	standard	t93-5: re-sweep conv3d blockings for the halo-only reader
+#99	done	standard	t93-4: fold resnet residual add into next RMSNorm (opt-in)
+#98	failed	deep	t93-3: port fused neighbor_pad+conv3d onto t48 halo-only path (build off-device first)
+#97	done	deep	t93-2: exact-shard rebalance after s0 upsample in LTX conv VAE decoder
+#96	done	standard	t93-1: rebaseline t48 conv VAE decode on 2x4 with production blocking override
+#95	done	light	Fast-forward t48 to 3c2bfff2a7c and build one launchable 4x8 eval branch
+#94	done	light	Land LTX_VAE_CONV_FIDELITY on t48 (opt-in) and add LoFi arm to t86 eval pack
+#93	done	standard	Plan next LTX conv VAE decode cuts beyond folds (off-device analysis)
+#92	done	light	Remove duplicate _warmup_encode definition in pipeline_ltx.py
+#91	done	standard	Fix ref-encoder warmup skipped on early image-encoder warm path; land test shim refresh on t48
+#90	done	light	Fix false-alarm health gate in blx03 detached driver template
+#89	done	light	Make LTX_VAE_HALO_ONLY the default on t48 (off-device)
+#88	done	light	Fix stale decode-tracer assert in test_prompt_device_handoff.py
+#87	done	standard	2x4 check of LTX_VIDEO_VAE_TRACE (traced conv VAE decode) on blx03
+#86	done	standard	Off-device: 5-seed 4x8 eval pack for non-exact wins + traced-VAE stage timer
+#85	done	standard	Small exact denoise trims (V2A pad-mask MUL, batched AdaLN adds, AGMM K=2048)
+#84	done	standard	VAE conv3d precision A/B: LoFi and bf8 weights on 2x4
+#83	done	standard	Profile and cut LTX audio decode on the critical path
+#82	done	standard	Cherry-pick BH SFPU constant hoists #58179+#58217, verify bit-exact on 2x4
+#81	done	standard	LTX ring SDPA exp_approx_mode A/B (LTX_SDPA_EXP_APPROX) on 2x4
+#80	done	standard	Plan next LTX-2.5 speed wins that fit 2x4-submesh and off-device limits
+#79	done	standard	t78 A/B: LTX_VAE_HALO_ONLY on blx03 2x4 submesh
+#78	done	standard	conv3d halo-only input for LTX VAE decode (off-device code)
+#77	done	standard	t76 A/B: batched neighbor_pad local copy on blx03 2x4
+#76	done	standard	Cut VAE conv-decode neighbor-pad and LN/t-concat overhead (off-device code, then ready a 2x4 A/B)
+#75	done	standard	Short 2x4 component check of t48 tip a613d669eef on blx03 (conv decode with all default folds)
+#74	done	light	Build t48 on blx03 before its next device run (CPU-only setup)
+#73	done	light	Cherry-pick gate fold (80882b291c2) onto t48 as opt-in (off-device)
+#72	done	standard	Land #60 W-mask fold as default on t48 integrated branch (off-device)
+#71	done	standard	Review t48 integrated branch (off-device)
+#70	done	standard	Device check of LTX_FUSE_GATE_ON_DEVICE block on blx03 2x4 submesh
+#69	done	light	Land #66 fold-time-pad default (d432db76c69) onto t48 integrated branch (off-device)
+#68	done	light	Cherry-pick dcc0aa0a57d (LTX_CONV3D_BLOCKING_MESH override) onto t48 integrated branch (off-device)
+#67	done	light	Integrate t40 Gemma trace-capture fix into t48 integrated branch (off-device)
+#66	done	light	Make LTX_VAE_FOLD_TIME_PAD default on t48 integrated branch (off-device)
+#65	done	light	Run #60 W-mask fold A/B on blx03 2x4 submesh
+#64	done	light	Doc update: device stop procedure + hostfmax is not a guard (off-device)
+#63	done	standard	Read-only diagnosis of blx03 drop at ~07:22 after broker job 000 (#46 arm 0)
+#62	done	light	Run #58 unpatch A/B on blx03 2x4 submesh
+#61	done	light	Short blx03 2x4 conv-decode profile with LTX_CONV3D_BLOCKING_MESH=4,8 (t48)
+#60	done	deep	Fold per-conv pad-mask MUL and temporal concat into neighbor_pad_async (off-device prototype)
+#59	done	light	Profiling override: 2x4 submesh uses production 4x8 conv3d blockings (off-device)
+#58	done	standard	Fix LTX decode output path: drop 139 ms width-1 reshape + 55 ms permute (off-device)
+#57	done	standard	Single short blx03 job: rerun #43 profile with full mesh + create_submesh(2,4)
+#56	done	light	Push t48 fix commits (65dd8677ca5) to origin/ttp/t48-ltx25-integrated (retry with runnable push_checks)
+#55	done	light	Pre-PR cleanup of t48 branch (off-device)
+#54	failed	standard	Push t48 fix commits (65dd8677ca5) to origin/ttp/t48-ltx25-integrated
+#53	cancelled	standard	Review integrated LTX-2.5 branch ttp/t48-ltx25-integrated (+ t52 test fix)
+#52	done	light	Fix stale gemma import paths in LTX unit tests
+#51	done	standard	Off-device S1/S2 denoise profile review to pick next >=0.2s win
+#50	done	light	harness: prune kept worktrees of finished tasks
+#49	done	light	harness: harden blx03 submit.sh against duplicate submits and bare 2x4 opens
+#48	done	standard	Integrate all LTX-2.5 wins on one branch with a ready-to-run e2e job
+#47	done	standard	[daily-review] Assess progress, spend, quality and harness friction; propose at most 5 improvements.
+#46	done	light	Run #44 fold A/B (LTX_VAE_FOLD_TIME_PAD) on blx03 2x4 submesh
+#45	done	light	Clean up #43 files on blx03 when reachable
+#44	done	standard	Off-device: prototype conv VAE decode op cuts (temporal pad fold, drop untilizes)
+#43	cancelled	standard	Profile LTX-2.5 conv VAE decode op breakdown on a blx03 2x4 submesh
+#42	done	light	Evidence note for the platform team: chip drops during full-mesh LTX runs on g15blx02 and blx03
+#41	failed	standard	Sparse/windowed S2 video self-attention for LTX-2.5 (CPU prototype, then A/B on blx03)
+#40	done	standard	Cut Gemma text encode for new prompts on LTX-2.5 (1.91s -> <0.5s)
+#39	cancelled	light	blx03: copy Gemma-3-12B to /var/tmp/fasth3 and move LTX-2.5 caches off /home
+#38	done	light	Check and trim project disk footprint on blx03 (~/fasth3 is 90 GB)
+#37	cancelled	standard	S2 prompt reuse A/B on blx03 (reuse=0 vs reuse=1)
+#36	done	standard	Set up lean LTX-2.5 build + DiT cache on blx03 (g14blx03) under ~/fasth3
+#35	done	standard	URGENT: cut project disk use on /home to <100 GB
+#34	cancelled	light	E2E check of S2 prompt reuse (5d993cd2f7c) after device pause lifts
+#33	done	light	Correlate project broker jobs with g15blx02 chip drops/reboots today
+#32	done	standard	Ring-joint SDPA on LTX-2.5 denoise: re-sweep ring chunk sizes + prototype V2A split-K
+#31	done	standard	Try PR #57395 BH SDPA set on LTX-2.5 DiT denoise
+#30	done	light	Refresh tt-metal upstream scan for LTX/VAE/DiT denoise perf changes since last scan
+#29	done	light	Measure export_async overlap in a back-to-back generate loop (t24 branch)
+#28	cancelled	light	Wire export_async into the LTX serving loop (t24 branch line)
+#27	done	standard	Overlap VAE output readback/encode with audio decode and VAE chunks (after #18)
+#26	done	standard	Fix LTX-2.5 DiT cache key instability, then finish t10 baseline runs
+#25	done	standard	DiffVAE: confirm fused-qkv default + quality-check KV bf8 and S5 MLP LoFi
+#24	done	standard	Overlap mp4 export with the next job (after t13)
+#23	done	standard	Finish t11: extract DiffVAE A/B numbers and settle the halo-tiles experiment
+#22	done	standard	Continue LTX-2.5 denoise optimization (from #14): write up plan + land first win
+#21	done	light	Harness: stop losing long worker runs while waiting on broker/builds
+#20	done	standard	Wire conv decoder as main LTX-2.5 decode path + e2e 1080p 6s timing
+#19	done	standard	Repeat conv vs DiffVAE A/B on real LTX-2.5 latents (seeds 0,1,2)
+#18	done	standard	Prototype zero-copy readback + async host stitch for LTX VAE decode (idea from PR #55595)
+#17	done	standard	Re-sweep conv3d block shapes for LTX-2.5 decoder on ltx-rt port
+#16	done	standard	Baseline LTX 2.5 5-seed reference clips for the quality harness
+#15	done	light	Scan recent tt-metal upstream for LTX/VAE/conv3d/attention perf changes
+#14	cancelled	deep	LTX-2.5 denoise (S1+S2 ~4.8s) optimization plan + first wins
+#13	done	standard	Cut mp4 export (0.70s) and first-replay encode/export spikes on ltx-rt pipeline
+#12	done	standard	Compare LTX-2.5 conv VAE decoder vs DiffVAE: identity + quality
+#11	done	deep	DiffVAE NA decoder: profile + optimization plan (1080p 6s)
+#10	failed	standard	T2 Port LTX-2.5 onto ltx-rt and measure baseline
+#9	done	light	Clone tenstorrent/skills and list plugin folders
+#8	done	standard	LTX 2.5 quality harness (PCC/PSNR + partial VBench + frame export)
+#7	done	standard	LTX 2.5 baseline: 1080p 6s end-to-end timing + per-stage breakdown
+#6	done	deep	LTX 2.5 knowledge sweep + optimization plan (1080p 6s <7s)
+#5	cancelled	standard	Integrate PR #58512 denoise opts + trace/device-side scheduler on 4x8 (default steps)
+#4	cancelled	standard	Finish FastH3 fl2v baseline (continue after build)
+#3	cancelled	standard	Set up quality evaluation harness
+#2	done	standard	Survey video-diffusion acceleration techniques
+#1	done	standard	Baseline FastH3 fl2v on g15blx02

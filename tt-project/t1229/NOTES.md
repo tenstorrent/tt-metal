@@ -207,3 +207,27 @@ On a wake:
   "repeat step 2"; if /home is still under 330 G after it, one
   `ttp notify --severity normal "blx04 disk: ..."` with the figure; then `touch tt-project/t1229/low-seen`
   and commit it.
+
+## Wake of 07:03 PST 12-03 (third look, out dir `p3`)
+
+The probe had passed while /home was under 372 G free: tasks #1187 and #1214 had ended since the inventory and
+hold data (t1187 6.0 G, t1214 0.9 G). At 07:05 PST /home had 384.0 G free. Nothing was deleted:
+- `t1187/jit-tip` (4.7 G by du; 1.1 G on disk only there, 3.6 G shared with reflink copies): the check stops
+  (`p3/check-t1187-jit-tip.txt`). Queued task #1194's `tt-project/t1194/prep1194.sh` line 44 names it as its first
+  JIT source (it falls back to `t1140/jit-tip`). An open task's file names it as an input, so it stays.
+- `t1187/dit_cache` and `t1214/dit_cache` (0.2 G each: text encoder, vision tower, VAE and audio decoder parts;
+  the Sulphur 3 leaf itself is gone): btrfs Exclusive 0, every byte is shared with other copies; a delete frees
+  nothing.
+- The rest is not one of the allowed classes: t1187's two tree copies (`land` 0.6 G, `tree-b6a77fd244e6`
+  0.3 G), its clips and scores (`out`, `vb`, `sent`, `bg`); t1214's `tmp/selftest` (0.4 G of per-forward
+  measure files) and `out` (0.2 G). The two `frames` folders hold one start picture each.
+- Ids 1187 and 1214 are in `seen-ended.txt` now, so the probe does not wake for them again.
+
+Changed since the 05:57 PST inventory: task #1205 is failed (it was open). Its folder holds 53.1 G: `out`
+32.9 G (29.9 G lossless frames; tasks #1224 and #1226 read its clips) and three JIT caches 17.8 G (`jit` 7.3 G,
+`jit-main` 6.3 G, `jit-s` 4.3 G). Failed is not done or cancelled, so the folder stays under the spec's rules;
+the JIT caches are the next room if the coordinator says so (a tree's first device job recompiles each).
+`handoff-base.json` carries this line.
+
+The 06:10 PST update on tracked files: `tt-project/t1147/deleted.log` was this task's change (the two 06:04 PST
+rows) and is committed; `tp-commit --check` at 07:04 PST lists only files of tasks #1226 and #1230.

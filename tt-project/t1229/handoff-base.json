@@ -4,19 +4,19 @@
  "no_push": "clean-up and notes only",
  "outcome": "kept",
  "cells": {
-  "inventory": "done: first inventory 05:05 PST 12-03 (tt-project/t1229/p1), second 05:57 PST for the urgent update (tt-project/t1229/p2)",
+  "inventory": "done: first inventory 05:05 PST 12-03 (tt-project/t1229/p1), second 05:57 PST for the urgent update (tt-project/t1229/p2); third look 07:05 PST at the tasks ended since (tt-project/t1229/p3)",
   "deletes": "done as far as the rules allow: 9 deletes, 72.8 G by du, about 49.2 G real; the 130 G goal was not reached; step 4's proposal is in NOTES.md and in proposal_over_20g",
   "watch": "done: kept until 12:00 PST 12-03 by wake1229.sh; the end read is in NOTES.md 'End of the watch'"
  },
  "proposal_over_20g": [
-  "t1060/dit_cache 114.1 G | task #1060 done | never-list; base H3 LightX2V and HyperFlow leaves that open tasks #1200 and #1205 link to | one device job a leaf",
+  "t1060/dit_cache 114.1 G | task #1060 done | never-list; base H3 LightX2V and HyperFlow leaves that tasks #1200 (open) and #1205 (failed) link to | one device job a leaf",
   "shared/v1tm025 + shared/v1nm025 77.2 G | never-list; the ErosMax + Mystic leaves task #1230 reads | one device job each",
-  "t772/dit_cache 66.8 G | task #772 failed | never-list; about 28 folders link in (open tasks #1200, #1205, #1226 among them) | one device job a leaf",
+  "t772/dit_cache 66.8 G | task #772 failed | never-list; about 28 folders link in (open tasks #1200 and #1226 and failed task #1205 among them) | one device job a leaf",
   "ltx25 66.2 G | LTX work, stopped | not ours to change under the LTX stop",
   "t1200/dit_cache-main-s3hf 62.1 G | task #1200 open | its owner removes it when its main-tree renders end",
   "t1123/h3-layout 61.7 G | task #1123 done | task #1197 builds its leaves from it | CPU conversion from the model files",
   "t1125/comfy-models 53.4 G | task #1125 done | never-list and the coordinator's keep word of 01:41 PST 12-03 | one Hugging Face download, CPU only",
-  "t1205/out 31.4 G | task #1205 open | 29.9 G lossless frames; tasks #1224 and #1226 read its clips",
+  "t1205 53.1 G (out 32.9 G, three JIT caches 17.8 G) | task #1205 failed (it was open at the 05:57 PST inventory; not done or cancelled, so its folder stays) | out holds 29.9 G lossless frames, and tasks #1224 and #1226 read its clips; the JIT caches (jit 7.3 G, jit-main 6.3 G, jit-s 4.3 G) are recompiled by a tree's first device job and would go under the rules once the task is done or cancelled",
   "t875/jit 27.9 G | never-list; queued task #925 copies from it | recompiled by a tree's first device job",
   "t498/text_encoders 24.5 G | LTX; hard-linked with ltx25/text_encoders",
   "gemma-3-12b-it 22.7 G | never-list | gated download",
@@ -26,6 +26,7 @@
   "tt-project/t1229/NOTES.md",
   "tt-project/t1229/p1/",
   "tt-project/t1229/p2/",
+  "tt-project/t1229/p3/",
   "tt-project/t1229/wake1229.sh",
   "tt-project/t1229/end1229.sh",
   "tt-project/t1147/deleted.log"
@@ -53,6 +54,11 @@
    "title": "watch wakes once under 330 G instead of 300 G",
    "outcome": "kept",
    "result": "wake1229.sh changed and tested (exit 1 at 385 G free)"
+  },
+  {
+   "title": "third look (07:05 PST wake): data of tasks #1187 and #1214, ended since the inventory",
+   "outcome": "rejected",
+   "result": "nothing deleted: t1187/jit-tip (4.7 G by du, 1.1 G on disk only there) is the first JIT source of queued task #1194's prep1194.sh; the two dit_cache remnants (0.2 G each) share all their bytes with other copies; the rest is trees, clips and measure files"
   }
  ],
  "context_gaps": [

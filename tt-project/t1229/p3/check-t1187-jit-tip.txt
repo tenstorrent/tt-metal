@@ -1,0 +1,23 @@
+CHECK /home/smarton/fasth3/data/t1187/jit-tip at 2026-12-03 07:05:47 PST, /home free 384102 M
+drwxrwxr-x 1 smarton smarton 96 2026-12-02 16:59 /home/smarton/fasth3/data/t1187/jit-tip
+tt-metal-cache
+tt-metal-cache13535927564808533182
+du: 4846M; files 32295; hard-linked files 0
+btrfs (total exclusive shared, bytes): 5033074688  1163866112  3869208576  /home/smarton/fasth3/data/t1187/jit-tip
+-- lines of open tasks' files naming t1187 (this task's own left out):
+/home/smarton/fasth3/tt-metal/tt-project/t1194/prep1194.sh:44:  J=$Q/t1187/jit-tip; [ -d $J ] || J=$Q/t1140/jit-tip
+   (1 lines in all; 1 name t1187/jit-tip itself)
+   NAMED: /home/smarton/fasth3/tt-metal/tt-project/t1194/prep1194.sh:44:  J=$Q/t1187/jit-tip; [ -d $J ] || J=$Q/t1140/jit-tip
+-- symlinks into it: 0 in the scan of 12-03 06:00:32 PST, 0 made since (depth 4)
+-- processes naming it: none
+-- open files under it: none
+-- running or queued FastH3 broker jobs:   433         👤 smarton  1m56s    [PREEMPTABLE 10min] bash /home/smarton/fasth3/tt-metal/tt-project/t1230/run1230.
+  1  434         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1227/run1227.
+  2  435         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1200/runo1200
+  3  436         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1230/run1230.
+  4  438         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1226/run1226.
+   job of task 1200: files naming t1187/jit-tip: none; variables set to /home/smarton/fasth3/data/t1187: none
+   job of task 1226: files naming t1187/jit-tip: none; variables set to /home/smarton/fasth3/data/t1187: none
+   job of task 1227: files naming t1187/jit-tip: none; variables set to /home/smarton/fasth3/data/t1187: none
+   job of task 1230: files naming t1187/jit-tip: none; variables set to /home/smarton/fasth3/data/t1187: none
+CHECK STOP: /home/smarton/fasth3/data/t1187/jit-tip is named
