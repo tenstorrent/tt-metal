@@ -469,7 +469,36 @@ class PagedPStore(Store):
         self.pool.sync_page_table()
         self._pages = user_page_row(self.pool, user)
         self._cur, self._plans = {}, {}  # (the id tables hold another request's rows)
+        if int(write_from) > 0:  # (a resume at h: the views of [0, h) rebuilt from the store before P's first chunk)
+            self.rebuild_views(int(write_from))
         return b
+
+    def rebuild_views(self, h):
+        """D1 (a) at bind (an APC resume at h / a user switch): every attached view rebuilt for entries [0, h / r) from rel7's state
+        (KVCache from the pool, BlockKeyCache from the key slabs; KeyCache, the natural-order test view, by its load); each in fixed-
+        shape pieces, eager (outside P's chunk traces), its programs warmed before rel7's capture (warm_rebuild)."""
+        if self.kv_cache is not None:
+            for L in sorted(self.kv_cache.buf):
+                self.kv_cache.rebuild(L, h)
+        if self.key_block is not None:
+            for L in sorted(self.key_block.buf):
+                self.key_block.rebuild(L, h)
+        if self.key_cache is not None:
+            for L in sorted(self.key_cache.buf):
+                self.key_cache.load(L)
+        self.stats["rebuilds"] = self.stats.get("rebuilds", 0) + 1
+
+    def resume_ok(self):
+        """Can P start a request at h > 0 from this store (an APC hit)? The store's side: both read views attached with their mesh
+        gathers set (rebuild at bind). P's side still needs ST-3 (the window carry at h from rel7's rings) and the tail's carried
+        compressor state: until those land this answers True only under PONE_STORE_RESUME=1 (apc's G1 experiments)."""
+        ready = (
+            self.kv_cache is not None
+            and self.key_block is not None
+            and getattr(self.kv_cache, "_bcast", None) is not None
+            and getattr(self.key_block, "_g_sp", None) is not None
+        )
+        return bool(ready and os.environ.get("PONE_STORE_RESUME", "0") == "1")
 
     def _chunk_body(self, lo, hi, chunk_size):
         """Host, before the chunk runs: its id tables (one h2d each; the writes find them current)."""

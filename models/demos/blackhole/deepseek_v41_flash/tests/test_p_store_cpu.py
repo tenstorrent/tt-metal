@@ -217,12 +217,15 @@ def _row_copy_raw(fk):
     def row_copy_raw(dst, src, ids, n, c0=0, base_offset=0, n_cores=64, g=8, dst_page_b=None, row_b=None):
         _need(dst, src, ids)
         if dst.layout == "rm":  # (a raw row copy into the fp8 pool: rows as they are)
-            assert src.layout == "rm" and src.dtype == dst.dtype == "fp8" and int(ids.shape[-1]) >= c0 + n
+            # (raw bytes: an fp8 pool / view and a uint8 staging are the same 512 B rows)
+            assert src.layout == "rm" and {src.dtype, dst.dtype} <= {"fp8", "u8"} and int(ids.shape[-1]) >= c0 + n
             for k in dst.d:
                 P, S = dst.d[k].reshape(-1, dst.d[k].shape[-1]), src.d[k].reshape(-1, src.d[k].shape[-1])
                 idv = ids.d[k].reshape(-1)[c0 : c0 + n].long()
                 m = idv != -1
-                P[idv[m] + int(base_offset)] = S[: idv.numel()][m]
+                P[idv[m] + int(base_offset)] = S[c0 : c0 + idv.numel()][
+                    m
+                ]  # (the kernel: dst[ids[c0 + i] + base] = src[c0 + i])
             fk.calls.append(("row_copy_raw_rm", n))
             return
         assert dst_page_b == row_b == 1088 and dst.dtype == src.dtype == "bfp8" and dst.layout == src.layout == "tile"
@@ -236,7 +239,7 @@ def _row_copy_raw(fk):
             dp = _pages(dst.d[k])  # (a copy: written back below)
             dst_ids = idv[m] + int(base_offset)  # (the kernel adds base_offset to every non-SKIP id)
             assert int(dst_ids.max()) < dp.shape[0], "page outside the slab"
-            dp[dst_ids] = sp[: idv.numel()][m]
+            dp[dst_ids] = sp[c0 : c0 + idv.numel()][m]
             dst.d[k].copy_(_unpages(dp, dst.d[k].shape))
         fk.calls.append(("row_copy_raw", n))
 
@@ -1110,9 +1113,21 @@ def test_key_natural_ids_invert_rel7_column_layout(cols):
 def _fake_views(fk, monkeypatch):
     from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
 
-    def gather_raw(pool, ids, out, n, c0=0, base_row=0, n_cores=64, g=8):
+    def gather_raw(pool, ids, out, n, c0=0, base_row=0, n_cores=64, g=8, n_max=None, row_b=512):
         _need(pool, ids, out)
         assert c0 % 16 == 0
+        if int(row_b) == 1088:  # (bfloat8_b tile pages: out page c0 + i = pool page ids[c0 + i] + base_row)
+            for k in out.d:
+                idv = ids.d[k].reshape(-1)[c0 : c0 + n].long()
+                m = idv != -1
+                if not bool(m.any()):
+                    continue
+                op, pp = _pages(out.d[k]), _pages(pool.d[k])
+                pg = torch.arange(c0, c0 + n)[m]
+                op[pg] = pp[idv[m] + base_row]
+                out.d[k].copy_(_unpages(op, out.d[k].shape))
+            fk.calls.append(("gather_raw_tiles", n, c0))
+            return
         for k in out.d:
             idv = ids.d[k].reshape(-1)[c0 : c0 + n].long()
             m = idv != -1
@@ -1593,9 +1608,7 @@ def test_kv_cache_append_every_chip(fk, monkeypatch, S):
         for c in range(COLS):
             assert torch.equal(d.pool.pool.d[(mrow, c)][rows], w), (L, c)
     st.finish()
-    with pytest.raises(NotImplementedError, match="Phase B"):
-        kvc.rebuild(2)
-    kvc.free()
+    kvc.free()  # (the rebuild at bind: test_kv_cache_rebuild_at_bind)
 
 
 # ==================================================================================================== ST2-P3: the block-cyclic key cache
@@ -1692,4 +1705,152 @@ def test_block_key_cache_mixed_chunks(fk, monkeypatch, plan):
     with pytest.raises(NotImplementedError, match="boundary-tile"):
         st.bind(b, None, 0, n_tok)
         kb.append(2, fk._dev([1, 1, 512, 128], {k: torch.zeros(512, 128) for k in fk._keys()}, "bfp8", "tile"), 16)
+    st.finish()
+
+
+def _fake_bcast_sp(fk):
+    """the gather over the mesh rows (SP, dim 2): every chip gets the column's row blocks in mesh-row order"""
+
+    def bcast(t):
+        _need(t)
+        d = {
+            (r, c): torch.cat([t.d[(rr, c)].reshape(-1, t.d[(rr, c)].shape[-1]) for rr in range(ROWS)], dim=0)
+            for r, c in t.d
+        }
+        shape = list(t.shape)
+        shape[2] *= ROWS
+        return fk._dev(shape, {k: v.reshape(*shape[:-1], v.shape[-1]) for k, v in d.items()}, t.dtype, t.layout)
+
+    return bcast
+
+
+@pytest.mark.parametrize("h", [1024, 3 * 1024, 7 * 1024 + 512])
+def test_kv_cache_rebuild_at_bind(fk, monkeypatch, h):
+    """A resume at h: KVCache.rebuild(L, h) rebuilds entries [0, h / r) of every source's view from the pool (the user's mesh row)
+    and replicates them to every chip == what the appends of the cold request wrote; in pieces (PIECE shrunk to force several);
+    nothing stays allocated; warm_rebuild builds the same programs without moving anything."""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+    monkeypatch.setenv("DS41_STORE", "paged")
+    _fake_views(fk, monkeypatch)
+    U, b, S = 2, 5, 1024
+    d = _dmodel(fk, U, True, max_ctx=8192, head_pos=1024)
+    st = PS.PagedPStore(d, chunk_sizes=(S,))
+    kvc = PV.KVCache(st)
+    monkeypatch.setattr(PV.KVCache, "PIECE", 512)
+    kvc.set_broadcast(_fake_bcast_sp(fk))
+    kvc.warm()
+    kvc.warm_rebuild()
+    st.attach_kv_cache(kvc)
+    n_tok = 8 * S
+    store_api.install(st)
+    st.bind(b, None, 0, n_tok)
+    for lo in range(0, n_tok, S):
+        st.chunk(lo, lo + S, S)
+        for L in (2, 8, 14, 20):
+            r = PS.SRC_RATIO[L]
+            t = _rep(fk, _lat_rows(L, lo, lo + S, S, r), [1, 1, S // r, 512])
+            store_api.publish(("latents", L), t, lo, lo + S)
+            fk.deallocate(t)
+    st.finish()
+    want = {L: kvc.view(L).d[(0, 0)].reshape(-1, 8).clone() for L in (2, 8, 14, 20)}
+    for L in (2, 8, 14, 20):
+        for k in kvc.view(L).d:
+            kvc.view(L).d[k].fill_(SENT)
+    live = set(fk.live)
+    st.bind(b, None, h, n_tok)  # (the resume)
+    for L in (2, 8, 14, 20):
+        kvc.rebuild(L, h)
+    assert set(fk.live) == live
+    for L in (2, 8, 14, 20):
+        E = h // PS.SRC_RATIO[L]
+        for k in kvc.view(L).d:
+            got = kvc.view(L).d[k].reshape(-1, 8)
+            assert torch.equal(got[:E], want[L][:E]), (L, k)
+            assert bool((got[E:] == SENT).all()), (L, k)  # (nothing past h written)
+    st.finish()
+
+
+@pytest.mark.parametrize("h", [1024, 3072, 6144 + 512])
+def test_block_key_cache_rebuild_at_bind(fk, monkeypatch, h):
+    """A resume at h: BlockKeyCache.rebuild(L, h) rebuilds entries [0, h / r) of every owner's block cache from rel7's column-sharded
+    key slab (the user's mesh row), gathered over the columns, broadcast over the rows, each SP row's entries at P's places == what
+    the cold request's appends wrote, on every chip; nothing stays allocated"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+    monkeypatch.setenv("DS41_STORE", "paged")
+    monkeypatch.setenv("PONE_STORE_KEYS", "bf16")
+    all_gather = _fake_views(fk, monkeypatch)
+    U, b, S, S_g = 2, 5, 1024, 1024
+    d = _dmodel(fk, U, True, max_ctx=8192, head_pos=1024)
+    st = PS.PagedPStore(d, chunk_sizes=(S,))
+    kb = PV.BlockKeyCache(st, S_g, 8192)
+    kb.set_gathers(lambda t: all_gather(t, 2, 1), _fake_bcast_sp(fk))
+    kb.warm()
+    kb.warm_rebuild()
+    st.attach_key_block(kb)
+    n_tok = 8 * S
+    store_api.install(st)
+    st.bind(b, None, 0, n_tok)
+    for lo in range(0, n_tok, S):
+        st.chunk(lo, lo + S, S)
+        for L in (2, 8, 14, 20):
+            r = PS.SRC_RATIO[L]
+            t = _rep(fk, _key_rows(L, lo, lo + S, S, r), [1, 1, S // r, 128])
+            store_api.publish(("keys", L), t, lo, lo + S)
+            fk.deallocate(t)
+    st.finish()
+    want = {L: {k: v.clone() for k, v in kb.view(L).d.items()} for L in kb.buf}
+    for L in kb.buf:
+        for k in kb.view(L).d:
+            kb.view(L).d[k].fill_(SENT)
+    live = set(fk.live)
+    st.bind(b, None, h, n_tok)
+    for L in kb.buf:
+        kb.rebuild(L, h)
+    assert set(fk.live) == live
+    for L in kb.buf:
+        r = PS.SRC_RATIO[L]
+        E = h // r
+        q, row = PV.block_rows(torch.arange(E), S_g, ROWS, r)
+        for k in kb.view(L).d:
+            got, w = kb.view(L).d[k].reshape(-1, 128), want[L][k].reshape(-1, 128)
+            rows = row[q == k[0]]
+            assert torch.equal(got[rows], w[rows]), (L, k)
+    st.finish()
+
+
+def test_bind_at_h_rebuilds_views_and_resume_gate(fk, monkeypatch):
+    """bind(write_from = h > 0) rebuilds every attached view before P's first chunk; resume_ok() needs both read views with their
+    gathers set and PONE_STORE_RESUME=1 (P's ST-3 / tail state pending)"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+
+    monkeypatch.setenv("DS41_STORE", "paged")
+    all_gather = _fake_views(fk, monkeypatch)
+    d = _dmodel(fk, 2, True, max_ctx=8192, head_pos=1024)
+    st = PS.PagedPStore(d, chunk_sizes=(1024,))
+    assert not st.resume_ok()
+    kvc, kb = PV.KVCache(st), PV.BlockKeyCache(st, 1024, 8192)
+    st.attach_kv_cache(kvc)
+    st.attach_key_block(kb)
+    monkeypatch.setenv("PONE_STORE_RESUME", "1")
+    assert not st.resume_ok()  # (no gathers yet)
+    kvc.set_broadcast(_fake_bcast_sp(fk))
+    kb.set_gathers(lambda t: all_gather(t, 2, 1), _fake_bcast_sp(fk))
+    assert st.resume_ok()
+    monkeypatch.setenv("PONE_STORE_RESUME", "0")
+    assert not st.resume_ok()
+    calls = []
+    monkeypatch.setattr(kvc, "rebuild", lambda L, h: calls.append(("kv", L, h)))
+    monkeypatch.setattr(kb, "rebuild", lambda L, h: calls.append(("kb", L, h)))
+    st.bind(5, None, 0, 4096)
+    st.finish()
+    assert calls == []  # (a cold request: the appends fill the views)
+    st.bind(5, None, 2048, 4096)
+    assert sorted(calls) == sorted([("kv", L, 2048) for L in (2, 8, 14, 20)] + [("kb", L, 2048) for L in kb.buf])
     st.finish()
