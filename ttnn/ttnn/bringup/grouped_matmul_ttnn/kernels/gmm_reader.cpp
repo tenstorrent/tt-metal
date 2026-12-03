@@ -19,6 +19,9 @@
 #include "api/dataflow/dataflow_api.h"
 
 constexpr uint32_t WAIT_LIMIT = 1u << 26;
+#ifndef GMM_W_K0T
+#define GMM_W_K0T 0
+#endif
 
 FORCE_INLINE void wait_ge(volatile tt_l1_ptr uint32_t* p, uint32_t v) {
     for (uint32_t i = 0; i < WAIT_LIMIT; ++i) {
@@ -68,7 +71,8 @@ void kernel_main() {
         *valid = 1;  // (the source word of the VALID multicast)
     }
     const uint32_t x_row0 = g * MT * KT;
-    const uint32_t w_row0 = g * KT * NT + n0;
+    // (GMM_W_K0T: the weight's first row tiles of each group skipped, w [1, G, K0 + K, N]; 0 = none)
+    const uint32_t w_row0 = g * (KT + GMM_W_K0T) * NT + GMM_W_K0T * NT + n0;
 
     for (uint32_t kb = 0; kb < NBLK; ++kb) {
         cb_reserve_back(CB_IN0, IN0_PAGES);

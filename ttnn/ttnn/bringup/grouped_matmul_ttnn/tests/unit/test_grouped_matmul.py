@@ -103,3 +103,41 @@ def check_refuses(mesh):
     w = (1, 12, 256, 64)
     assert not supported(x, w, ttnn.bfloat8_b, ttnn.bfloat8_b, ttnn.bfloat8_b, mesh, ttnn.CoreCoord(11, 10))
     assert not supported((1, 2, 64, 256), (1, 2, 128, 64), ttnn.bfloat8_b, ttnn.bfloat8_b, ttnn.bfloat8_b, mesh)
+
+
+# (block widths dividing k0 / 32 too: the zero-head form then groups the real products into the same K blocks)
+@pytest.mark.parametrize("G,M,K,N,k0,bw,depth", [(1, 1280, 4096, 1024, 512, 4, 2), (2, 96, 512, 352, 64, 2, 3)])
+def test_grouped_matmul_w_k0(mesh, G, M, K, N, k0, bw, depth):
+    check_w_k0(mesh, G, M, K, N, k0, bw, depth)
+
+
+def check_w_k0(mesh, G, M, K, N, k0, bw=None, depth=2):
+    """w_k0 (pone T-tp, TP_WO_A_K0): x [1, G, M, K] @ w [1, G, k0 + K, N] skipping w's first k0 rows == the same call on
+    w[:, :, k0:] (bit for bit) == the call on [zeros(k0) | x] @ w (the zero-head form it replaces: bit for bit with an fp32
+    DEST, the zero products adding exact zeros)."""
+    g = torch.Generator().manual_seed(G * 11 + M)
+    xt = torch.randn(1, G, M, K, generator=g)
+    wt = torch.randn(1, G, k0 + K, N, generator=g) / K**0.5
+    wt[:, :, :k0] = 0  # (rel7's wo_a: zero rows first)
+    x, w = _dev(xt, mesh, ttnn.bfloat8_b), _dev(wt, mesh, ttnn.bfloat8_b)
+    ckc = _ckc(mesh)
+    kw = dict(dtype=ttnn.bfloat8_b, compute_kernel_config=ckc, max_grid=ttnn.CoreCoord(11, 10), block_w=bw, depth=depth)
+    assert supported(
+        tuple(x.shape), tuple(w.shape), x.dtype, w.dtype, ttnn.bfloat8_b, mesh, ttnn.CoreCoord(11, 10), bw, k0
+    )
+    assert not supported(
+        tuple(x.shape), tuple(w.shape), x.dtype, w.dtype, ttnn.bfloat8_b, mesh, ttnn.CoreCoord(11, 10), bw
+    )
+    y = ttnn.bringup.grouped_matmul(x, w, w_k0=k0, **kw)
+    w_tail = _dev(wt[:, :, k0:], mesh, ttnn.bfloat8_b)
+    ref = ttnn.bringup.grouped_matmul(x, w_tail, **kw)
+    assert torch.equal(_chip(y), _chip(ref))
+    xz = _dev(torch.cat([torch.zeros(1, G, M, k0), xt], dim=-1), mesh, ttnn.bfloat8_b)
+    zero_head = ttnn.bringup.grouped_matmul(xz, w, **kw)
+    print(
+        f"[gmm w_k0] G{G} M{M} K{K} k0 {k0}: == w[k0:] bit for bit; vs the zero-head form max|d| "
+        f"{float((_chip(y) - _chip(zero_head)).abs().max()):.3e}"
+    )
+    assert torch.equal(_chip(y), _chip(zero_head))
+    for i in range(1, len(ttnn.get_device_tensors(y))):
+        assert torch.equal(_chip(y, i), _chip(y))

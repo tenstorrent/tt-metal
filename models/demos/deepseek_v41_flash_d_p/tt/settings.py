@@ -1540,6 +1540,29 @@ TABLE = {
         "pone Ph3 (audit_share S5): own = P's RoPE tables. rel7 = rel7's CompactRope tables (bit-identical values, "
         "ROPE_SHARD=0 only): TODO, refused until the consumer lands",
     ),
+    "TP_Q_CHAIN": Setting(
+        "off",
+        ("off", "on"),
+        "pone Ph3 T-tp (DENSE_SRC=rel7 layers, ROPE_CHAINS=on): the TP path's q as ONE rope chain call reading the heads "
+        "in place from wq_b's output (ttnn.bringup.rotary_embedding_indexed input_heads, TILE out; bit-identical to "
+        "nlp_create_q_heads_split + rope_stock, the fork's test) before the head -> rows reshard. off = the path before",
+    ),
+    "TP_OUT_CHAIN": Setting(
+        "off",
+        ("off", "bf16", "bfp8"),
+        "pone Ph3 T-tp (DENSE_SRC=rel7 layers, ROPE_CHAINS=on): the TP path's attention output as sp32's ONE rope chain "
+        "call on the chip's own rows (inverse rope, the heads of each wo_a group side by side, in this dtype) BEFORE the "
+        "rows -> groups reshard of wo_a's input, in place of to_layout -> reshard -> rope_stock -> nlp_concat_heads -> "
+        "typecast after it. bfp8 = wo_a's GEMM dtype (half the reshard bytes; bit-identical values, the fork's chain "
+        "test); bf16 = the reshard in bf16, cast after. off = the path before",
+    ),
+    "TP_WO_A_K0": Setting(
+        "off",
+        ("off", "on"),
+        "pone Ph3 T-tp (DENSE_SRC=rel7 layers): wo_a's grouped_matmul skips rel7's ``lead`` zero rows of the weight "
+        "(w_k0) instead of a zero head concatenated in front of its input: K 4608 -> 4096, no concat (the stock matmul "
+        "fallback keeps the concat). off = the zero head",
+    ),
     "WINDOW_RING_CORES": Setting(
         8,
         None,

@@ -456,6 +456,11 @@ def test_compose_env_off_and_on(env):
         and e["DSV41_PONE_SIZES"] == "5120"
         and e["BRINGUP_HF"] == "/ckpt"
         and e["PONE_STORE_CARRY_SRC"] == "auto"
+        and e["PONE_STORE_SNAP_AT"] == "n"
+        and e["DS41_TP_Q_CHAIN"] == "on"
+        and e["DS41_TP_WO_A_K0"] == "on"
+        and "DS41_TP_OUT_CHAIN" not in e
+        and "PONE_TAIL_STAIR" not in e
         and e["DSV41_PONE_DEFER_READ"] == "1"
     )
     assert e["DS41_HISTORY_GATHER"] == "full" and "DS41_HISTORY_GATHER" not in got  # (an explicit value wins)

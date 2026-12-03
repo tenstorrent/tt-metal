@@ -67,6 +67,16 @@ def composed_flags(environ=None):
         ("DS41_DECODER_SKIP", "exact", "layers 20-39 run on the zone chunks only (tail F-T1, D4)"),
         ("DS41_PREFILL_END", "end", "P computes through n - 1 (first token, taps)"),
         ("DS41_DENSE_SRC", "rel7", "layers 21-39 on rel7's dense shards (tail T3)"),
+        (
+            "DS41_TP_Q_CHAIN",
+            "on",
+            "tail T-tp: q in one rope-chain call on the rel7-dense TP path (bit-identical, -0.13 ms/layer)",
+        ),
+        (
+            "DS41_TP_WO_A_K0",
+            "on",
+            "tail T-tp: wo_a reads rel7's weight from row 512, no zero-head concat (bit-identical, ~-0.15 ms/layer)",
+        ),
         ("DS41_EXPERTS_SRC", "rel7", "ONE routed-expert copy: rel7's ring tensors (D5, share S1)"),
         ("DS41_ROPE_SRC", rope, "rel7's compact rope tables (tail T11; only with DSV41_ROPE_SHARD=0)"),
         ("DS41_HISTORY_GATHER", "rows_axes", "P's history gather on FABRIC_1D_RING (pfab)"),

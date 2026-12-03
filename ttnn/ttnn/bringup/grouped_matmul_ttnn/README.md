@@ -23,8 +23,11 @@ Always dispatched as a prepared program (ttnn.bringup.prepare_program / run_prep
 - `block_w` (default the widest of 32, 16, 8, 4, 2, 1 that fits 1 MB of L1): K tiles a block.
 - `depth` (default 2): K blocks of x and of w buffered a core.
 - `rt` (default 1): row tiles a DST block (rt x PN tiles; full-sync DEST when it exceeds half of DEST).
-- `supported(x_shape, w_shape, x_dtype, w_dtype, out_dtype, device, max_grid=None, block_w=None)`: whether a call has a
-  layout (cached).
+- `w_k0` (default 0, a multiple of 32): w is [1, G, w_k0 + K, N] and its first w_k0 rows of each group are skipped in
+  place (y[g] = x[g] @ w[g, w_k0:]; a reader define, so the w_k0 = 0 kernel is unchanged). For a weight with leading rows
+  the input has no columns for (deepseek_v41_flash pone T-tp: rel7's wo_a, 512 zero rows first).
+- `supported(x_shape, w_shape, x_dtype, w_dtype, out_dtype, device, max_grid=None, block_w=None, w_k0=0)`: whether a
+  call has a layout (cached).
 
 ## Measured
 - 8x4 Galaxy, wo_a of deepseek_v41_flash_d_p (8 x [160, 4096] @ [4096, 1024] bfloat8_b in / out, 88 cores), slowest
