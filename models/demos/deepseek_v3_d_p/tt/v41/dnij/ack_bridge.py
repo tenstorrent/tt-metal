@@ -417,6 +417,7 @@ class AckBridge:
         self._thread = None
         self._stall_logged_for = None
         self._stopped = False
+        self._logged_retired = 0  # chunks retired at the last progress line
 
     def pump(self, max_records: int = LCQR_CAPACITY) -> int:
         """Drain up to ``max_records`` records, inject what became contiguous; returns the records taken."""
@@ -439,6 +440,13 @@ class AckBridge:
                 logger.error(f"[ack-bridge] STOPPED: {e}; open {self.seq.snapshot()}; no more acks will be injected")
                 raise
             self.counter.inject(delta)
+            if self.seq.retired > self._logged_retired:  # one line per pump that retired chunks (T4: did acks flow?)
+                logger.info(
+                    f"[ack-bridge] {self.seq.retired - self._logged_retired} chunk(s) retired ({self.seq.retired} "
+                    f"total, {self.counter.injected} acks, {self.seq.open_chunks} open), worst lag so far "
+                    f"{self.max_lag_ns / 1e6:.2f} ms"
+                )
+                self._logged_retired = self.seq.retired
             return n
 
     def _watch_stall(self) -> None:
