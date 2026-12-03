@@ -394,6 +394,33 @@ def test_wormhole_promotes_the_outlier_combination_to_a_32_bit_dest():
     assert out_qs.flatten()[0].item() == 2.0
 
 
+@pytest.mark.parametrize("arch", [WORMHOLE, BLACKHOLE], ids=["Wormhole", "Blackhole"])
+def test_the_promotion_blames_itself_not_the_caller_s_dest_acc(arch):
+    """The promotion runs before the Dest format is resolved, so without this
+    the caller who passed dest_acc=False is told to pass dest_acc=False."""
+    a = torch.ones(TILE)
+    golden = EltwiseBinaryGolden(MathOperation.Elwadd, MathFidelity.LoFi, arch=arch)
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="promotes to dest_acc=Yes"
+    ):  # allow-pytest.raises: host-only test
+        golden.run(
+            [a, a],
+            DataFormat.Float16_b,
+            DataFormat.Float16,
+            dest_acc=False,
+            dest_format=DataFormat.Float16_b,
+        )
+    # A 32-bit dest_format matches what the promotion runs, so it is accepted.
+    golden.run(
+        [a, a],
+        DataFormat.Float16_b,
+        DataFormat.Float16,
+        dest_acc=False,
+        dest_format=DataFormat.Float32,
+    )
+    assert golden.last_dest_format is DataFormat.Float32
+
+
 def test_dry_run_catches_a_step_reading_a_register_nothing_wrote():
     golden = MatmulGolden(MathFidelity.LoFi, arch=QUASAR)
     chain = golden.build_chain(_config(golden, 2))

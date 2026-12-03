@@ -381,6 +381,28 @@ class Golden:
             return True
         return as_dest_acc(dest_acc)
 
+    def _check_promoted_dest_format(
+        self,
+        in_format: DataFormat,
+        out_format: DataFormat,
+        dest_format: DataFormat,
+    ) -> None:
+        """Blame the promotion, not a dest_acc the caller never passed.
+
+        Without this, resolve_dest_format sees the promoted dest_acc and tells
+        a caller who passed False to pass False.
+        """
+        if dest_format in DEST_32_BIT_FORMATS:
+            return
+        raise ValueError(
+            f"a {in_format} input with a {out_format} output is the "
+            f"combination TestConfig promotes to dest_acc=Yes, so the device "
+            f"runs a 32-bit Dest even though this call passed dest_acc=False. "
+            f"dest_format={dest_format} is 16-bit, so it is not the Dest that "
+            f"runs. Pass a 32-bit dest_format, or leave it as None to derive "
+            f"one."
+        )
+
     def _make_config(
         self,
         in_formats: Union[DataFormat, Sequence[DataFormat]],
@@ -405,7 +427,10 @@ class Golden:
         if isinstance(in_formats, DataFormat):
             in_formats = [in_formats] * operands
         in_formats = list(in_formats)
+        asked_for = as_dest_acc(dest_acc)
         dest_acc = self._promote_dest_acc(in_formats[0], out_format, dest_acc)
+        if dest_acc and not asked_for and dest_format is not None:
+            self._check_promoted_dest_format(in_formats[0], out_format, dest_format)
         cfg = OpConfig(
             in_formats=in_formats,
             out_format=out_format,
