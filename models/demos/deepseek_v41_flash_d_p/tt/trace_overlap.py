@@ -33,15 +33,22 @@ def mode() -> str:
 
 
 def _op_of(graph, idx: int) -> str:
-    """the op a graph node belongs to: the nearest function_start before it at a lower stacking level"""
-    lvl = int(graph[idx].get("stacking_level", 0) or 0) if isinstance(graph[idx], dict) else 0
+    """the op chain a graph node belongs to, outermost first ("ttnn::slice > tt::tt_metal::create_device_tensor"): the enclosing
+    function_start nodes found walking back, each at a lower stacking level than the last (at most 4)"""
+    node = graph[idx] if isinstance(graph[idx], dict) else {}
+    want = int(node.get("stacking_level", 0) or 0)
+    chain = []
     for j in range(idx - 1, -1, -1):
         n = graph[j]
         if not isinstance(n, dict) or n.get("node_type") != "function_start":
             continue
-        if int(n.get("stacking_level", 0) or 0) <= lvl:
-            return str(n.get("params", {}).get("name", "?"))
-    return "?"
+        lvl = int(n.get("stacking_level", 0) or 0)
+        if lvl <= want and (not chain or lvl < want):
+            chain.append(str(n.get("params", {}).get("name", "?")))
+            want = lvl
+            if lvl <= 0:
+                break
+    return " > ".join(reversed(chain[:4])) if chain else "?"
 
 
 def scratch_of(graph) -> list:

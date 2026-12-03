@@ -56,6 +56,13 @@ def test_scratch_is_allocated_and_freed_inside():
         ("DRAM", 1000, 1256, "ttnn::matmul"),
         ("L1", 2000, 2512, "ttnn::add"),
     ]
+    g2 = [
+        _op("ttnn::slice", 0),
+        _op("tt::tt_metal::create_device_tensor", 1),
+        dict(_alloc(7000, 64), stacking_level=2),
+        _free(7000),
+    ]
+    assert TO.scratch_of(g2)[0]["op"] == "ttnn::slice > tt::tt_metal::create_device_tensor"
 
 
 def test_blocks_and_overlaps():
