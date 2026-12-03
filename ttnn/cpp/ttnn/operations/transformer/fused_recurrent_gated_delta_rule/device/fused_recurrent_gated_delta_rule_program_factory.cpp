@@ -60,6 +60,8 @@ tt::tt_metal::ProgramDescriptor FusedRecurrentGatedDeltaRuleProgramFactory::crea
     const uint32_t kvs = Kt * Vs;  // the state tiles of one unit
     const uint32_t N = BH * NV;
     const uint32_t C = attrs.num_cores;
+    // The shared q and k of the first token (kernels/fused_recurrent_gdn_cb.hpp).
+    const bool share_qk = gdn_decode_units::shares_first_qk(N, C, NV);
     const uint32_t has_state = in.initial_state.has_value() ? 1u : 0u;  // else the reader builds a zero state
     const uint32_t in_bf16 = in.q.dtype() == tt::tt_metal::DataType::BFLOAT16 ? 1u : 0u;
     const uint32_t g_bf16 = in.g.dtype() == tt::tt_metal::DataType::BFLOAT16 ? 1u : 0u;
@@ -165,6 +167,10 @@ tt::tt_metal::ProgramDescriptor FusedRecurrentGatedDeltaRuleProgramFactory::crea
             .format_descriptors = {{CBFormatDescriptor{
                 .buffer_index = static_cast<uint8_t>(cb::raw64), .data_format = fmt, .page_size = raw_bytes}}}});
     }
+    if (share_qk) {
+        desc.semaphores.push_back(SemaphoreDescriptor{
+            .id = cb::share_semaphore, .core_type = tt::CoreType::WORKER, .core_ranges = cores, .initial_value = 0});
+    }
     if (ring) {
         const tt::DataFormat idx_fmt = datatype_to_dataformat_converter(in.initial_state_block_idx->dtype());
         desc.cbs.push_back(CBDescriptor{
@@ -198,7 +204,18 @@ tt::tt_metal::ProgramDescriptor FusedRecurrentGatedDeltaRuleProgramFactory::crea
     std::memcpy(&scale_bits, &attrs.scale, sizeof(scale_bits));
 
     std::vector<uint32_t> reader_ct = {
-        Kt, Vt, use_blk_idx, has_state, in_bf16, g_bf16, b_bf16, attrs.H, attrs.HV, attrs.HV / attrs.H, NV};
+        Kt,
+        Vt,
+        use_blk_idx,
+        has_state,
+        in_bf16,
+        g_bf16,
+        b_bf16,
+        attrs.H,
+        attrs.HV,
+        attrs.HV / attrs.H,
+        NV,
+        share_qk ? 1u : 0u};
     TensorAccessorArgs(*in.q.buffer()).append_to(reader_ct);
     TensorAccessorArgs(*in.k.buffer()).append_to(reader_ct);
     TensorAccessorArgs(*in.v.buffer()).append_to(reader_ct);
@@ -267,6 +284,13 @@ tt::tt_metal::ProgramDescriptor FusedRecurrentGatedDeltaRuleProgramFactory::crea
     // index with, and the unit map's N and C.
     reader.emplace_common_runtime_args(
         {T, q_buf, k_buf, v_buf, g_buf, beta_buf, s0_buf, blk_buf, blk_page_bytes, BH, grid_y, N, C});
+    if (share_qk) {
+        // The NoC coordinates of the cores, in core order: the slices of a head address each other with them.
+        for (uint32_t c = 0; c < C; c++) {
+            const CoreCoord noc_core = device->worker_core_from_logical_core(CoreCoord{c / grid_y, c % grid_y});
+            reader.emplace_common_runtime_args({static_cast<uint32_t>(noc_core.x | (noc_core.y << 8))});
+        }
+    }
     writer.emplace_common_runtime_args({T, o_buf, st_buf, BH, grid_y, N, C});
     compute.emplace_common_runtime_args({T, scale_bits, N, C, grid_y});
 

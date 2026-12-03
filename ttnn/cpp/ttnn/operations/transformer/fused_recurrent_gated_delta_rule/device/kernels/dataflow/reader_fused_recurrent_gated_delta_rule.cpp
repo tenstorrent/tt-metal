@@ -11,6 +11,9 @@
 // the token CBs two tokens, so the reader lands the next unit's state and first token while the compute runs this
 // unit.
 //
+// The shared q and k of the first token (every unit on its own core, a head in several slices): slice 0 reads them
+// from DRAM and the head's other slices read them from slice 0's tiles. See ../fused_recurrent_gdn_cb.hpp.
+//
 // Source layout: the layer's own tensors, TILE, interleaved, 32x32 tiles of bf16 or fp32.
 //   q, k [B, T, H, K]: head kh's row of token (b, t) is row kh % 32 of tile row kh / 32; the page of its ki-th K
 //        tile is ((b*T + t) * ceil(H/32) + kh/32) * Kt + ki. Core (b, hv) reads key head kh = hv / (HV / H) (GQA).
@@ -77,8 +80,9 @@ void kernel_main() {
     constexpr uint32_t G = get_compile_time_arg_val(9);    // HV / H
     constexpr uint32_t NV = get_compile_time_arg_val(10);  // V-slices per head
     constexpr uint32_t Vs = Vt / NV;                       // the unit's V tile columns
+    constexpr bool share = get_compile_time_arg_val(11) != 0;  // the shared q and k of the first token
 
-    constexpr auto q_a = TensorAccessorArgs<11>();
+    constexpr auto q_a = TensorAccessorArgs<12>();
     constexpr auto k_a = TensorAccessorArgs<q_a.next_compile_time_args_offset()>();
     constexpr auto v_a = TensorAccessorArgs<k_a.next_compile_time_args_offset()>();
     constexpr auto g_a = TensorAccessorArgs<v_a.next_compile_time_args_offset()>();
@@ -94,7 +98,7 @@ void kernel_main() {
     const uint32_t b_addr = get_common_arg_val<uint32_t>(5);
     const uint32_t s0_addr = get_common_arg_val<uint32_t>(6);
     // 7 = block-index buffer address (0 when absent), 8 = its aligned page size, 9 = BH, 10 = the grid stride,
-    // 11 = N and 12 = C of the unit map.
+    // 11 = N and 12 = C of the unit map; with the shared q and k, 13 + c = the NoC x | y << 8 of core c.
     const uint32_t grid_y = get_common_arg_val<uint32_t>(10);
     const uint32_t core = get_absolute_logical_x() * grid_y + get_absolute_logical_y();
     const auto units =
@@ -125,6 +129,7 @@ void kernel_main() {
     constexpr uint32_t HV_t = (HV + 31u) / 32u;
     const uint32_t T_t = (T + 31u) / 32u;
     uint32_t h = 0, b = 0, v_col0 = 0;
+    uint32_t slice = 0;
     uint32_t kr = 0, kpr = 0;  // q, k: row within the tile, tile row
     uint32_t vr = 0, vpr = 0;  // v
     uint32_t gr = 0, gpr = 0;  // g, beta: the column of (t, hv)
@@ -138,6 +143,7 @@ void kernel_main() {
         kr = kh % 32u, kpr = kh / 32u;
         vr = hv % 32u, vpr = hv / 32u;
         gr = hv % 32u, gpr = hv / 32u;
+        slice = unit.s;
     };
 
     Noc noc;
@@ -228,7 +234,8 @@ void kernel_main() {
                 {.offset_bytes = dst_off});
         }
     };
-    auto issue_token_reads = [&](uint32_t t) {
+    // with_qk = false: the q and k rows come from slice 0 of the head (the shared q and k).
+    auto issue_token_reads = [&](uint32_t t, bool with_qk = true) {
         const uint32_t bt = b * T + t;
         const uint32_t qk_page0 = (bt * H_t + kpr) * Kt;
         const uint32_t v_page0 = (bt * HV_t + vpr) * Vt + v_col0;
@@ -239,7 +246,7 @@ void kernel_main() {
         cb_g.reserve_back(1);
         cb_b.reserve_back(1);
         // qk16[ki]: row 0 = k (faces 0 and 1), row 2 = q.
-        for (uint32_t ki = 0; ki < Kt; ki++) {
+        for (uint32_t ki = 0; with_qk && ki < Kt; ki++) {
             const uint32_t page = qk_page0 + ki;
             const uint32_t dst = ki * tb16;
             read_row(k_acc, page, kr, 0, cb_qk, dst + cb::off_16x32(0, 0), raw_k + ki * 2);
@@ -316,7 +323,20 @@ void kernel_main() {
     // Call after the reads of issue_token_reads have landed (a NoC read barrier). Two push groups, so the compute's
     // constants pass (qk16, qcol32, gcol32, bcol16) starts while v16 and kT16, which only the vector and update passes
     // read, are still being built.
-    auto finish_token = [&](uint32_t t) {
+    // The landed bf16 q and k rows, widened into the token's qk16 tiles.
+    [[maybe_unused]] auto widen_qk = [&]() {
+        const uint32_t qk_base = cb_qk.get_write_ptr();
+        for (uint32_t ki = 0; ki < Kt; ki++) {
+            tt_l1_ptr uint32_t* qk = reinterpret_cast<tt_l1_ptr uint32_t*>(qk_base + ki * tb16);
+            widen_row(raw_k + ki * 2, kr, qk + cb::off_16x32(0, 0) / 4);
+            widen_row(raw_k + ki * 2 + 1, kr, qk + cb::off_16x32(0, 1) / 4);
+            widen_row(raw_q + ki * 2, kr, qk + cb::off_16x32(2, 0) / 4);
+            widen_row(raw_q + ki * 2 + 1, kr, qk + cb::off_16x32(2, 1) / 4);
+        }
+        compiler_fence();
+    };
+    // qk_ready: the qk16 tiles hold fp32 rows already (the shared q and k).
+    auto finish_token = [&](uint32_t t, bool qk_ready = false) {
         compiler_fence();
         // The token's tiles, taken before the first group's pushes move the write pointers on.
         const uint32_t qk_base = cb_qk.get_write_ptr();
@@ -324,14 +344,9 @@ void kernel_main() {
         const uint32_t qc_base = cb_qc.get_write_ptr();
         const uint32_t v_base = cb_v.get_write_ptr();
         if constexpr (in_bf16) {
-            for (uint32_t ki = 0; ki < Kt; ki++) {
-                tt_l1_ptr uint32_t* qk = reinterpret_cast<tt_l1_ptr uint32_t*>(qk_base + ki * tb16);
-                widen_row(raw_k + ki * 2, kr, qk + cb::off_16x32(0, 0) / 4);
-                widen_row(raw_k + ki * 2 + 1, kr, qk + cb::off_16x32(0, 1) / 4);
-                widen_row(raw_q + ki * 2, kr, qk + cb::off_16x32(2, 0) / 4);
-                widen_row(raw_q + ki * 2 + 1, kr, qk + cb::off_16x32(2, 1) / 4);
+            if (!qk_ready) {
+                widen_qk();
             }
-            compiler_fence();
         }
         // Column tiles from the landed rows: qcol32[ki] column 0 = q (here), kT16[ki] column 0 = k (the second
         // group). Element c of face f of the row tile is column 16f + c, i.e. row 16f + c of the column tiles.
@@ -407,6 +422,35 @@ void kernel_main() {
         cb_kT.push_back(Kt);
     };
 
+    // ---- the shared q and k of the first token -------------------------------------------------------------------
+    // The semaphore of this core, and the NoC address of one on another core of the head.
+    [[maybe_unused]] volatile tt_l1_ptr uint32_t* share_sem = nullptr;
+    if constexpr (share) {
+        share_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(cb::share_semaphore));
+    }
+    [[maybe_unused]] auto core_noc_addr = [&](uint32_t c, uint32_t addr) {
+        const uint32_t xy = get_common_arg_val<uint32_t>(13 + c);
+        return get_noc_addr(xy & 0xFFu, xy >> 8, addr);
+    };
+    // Slice 0, once its q and k rows are in its qk16 tiles as fp32: count them on the head's other slices.
+    [[maybe_unused]] auto offer_qk = [&]() {
+        for (uint32_t j = 1; j < NV; j++) {
+            noc_semaphore_inc(core_noc_addr(core + j, reinterpret_cast<uint32_t>(share_sem)), 1);
+        }
+    };
+    // Another slice: wait for slice 0's count, then read the rows of its qk16 tiles into this core's. Every core has
+    // the token's tiles at the same address.
+    [[maybe_unused]] auto take_qk = [&]() {
+        noc_semaphore_wait_min(share_sem, 1);
+        noc_async_read_set_trid(tok_trid);
+        const uint32_t qk = cb_qk.get_write_ptr();
+        for (uint32_t ki = 0; ki < Kt; ki++) {
+            noc_async_read(core_noc_addr(core - slice, qk + ki * tb16), qk + ki * tb16, cb::qk16_rows_bytes);
+        }
+    };
+    // Slice 0 keeps token 0's qk16 tiles until every other slice of the head has counted back.
+    [[maybe_unused]] auto wait_qk_taken = [&]() { noc_semaphore_wait_min(share_sem, NV - 1); };
+
     // ---- per unit: the initial state S and token 0, then tokens 1.. ----------------------------------------------
     // Token 0's rows go out first, then the unit's kvs state tiles in column order (tile (i, j) of the slice at CB slot
     // i*Vs + j, read from the head's tile (i, v_col0 + j)), each
@@ -450,7 +494,7 @@ void kernel_main() {
             ASSERT(s0_block % BH == h && s0_block < T * BH);
         }
         noc_async_read_set_trid(tok_trid);
-        issue_token_reads(0);
+        issue_token_reads(0, !share || slice == 0);
         if constexpr (has_state) {
             for (uint32_t j = 0; j < Vs; j++) {
                 noc_async_read_set_trid(col_trid(j));
@@ -474,9 +518,25 @@ void kernel_main() {
                 fill_paddings();  // the local copies land during the DRAM reads' latency
             }
         }
+        if constexpr (share) {
+            if (slice == 0) {
+                noc.async_read_barrier<NocOptions::TXN_ID>({.trid = tok_trid});
+                if constexpr (in_bf16) {
+                    widen_qk();
+                }
+                offer_qk();
+            } else {
+                take_qk();
+            }
+        }
         noc_async_read_set_trid(0);  // the later tokens' reads carry the default id and use the plain barrier
         noc.async_read_barrier<NocOptions::TXN_ID>({.trid = tok_trid});
-        finish_token(0);
+        if constexpr (share) {
+            if (slice != 0) {
+                noc_semaphore_inc(core_noc_addr(core - slice, reinterpret_cast<uint32_t>(share_sem)), 1);
+            }
+        }
+        finish_token(0, share);
         if constexpr (has_state) {
             for (uint32_t j = 0; j < Vs; j++) {
                 noc.async_read_barrier<NocOptions::TXN_ID>({.trid = col_trid(j)});
@@ -489,9 +549,22 @@ void kernel_main() {
 
         // tokens 1..
         for (uint32_t t = 1; t < T; t++) {
+            if constexpr (share) {
+                if (t == 2 && slice == 0) {
+                    wait_qk_taken();  // token 2 lands in token 0's tiles
+                }
+            }
             issue_token_reads(t);
             noc.async_read_barrier();
             finish_token(t);
         }
+    }
+    if constexpr (share) {
+        // The semaphore is back at zero for the next launch, with every count of this one in.
+        if (slice == 0) {
+            wait_qk_taken();
+        }
+        noc_async_atomic_barrier();
+        noc_semaphore_set(share_sem, 0);
     }
 }
