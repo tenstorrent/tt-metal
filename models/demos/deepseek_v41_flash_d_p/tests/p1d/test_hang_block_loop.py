@@ -1,8 +1,8 @@
 # pone hang track (relpf/pone/audit_hang.md): P's prefill MoE block (moe_head -> sparse_dispatch_2d ->
 # routed_experts_combine -> moe_tail; DeepSeek-V4.1-Flash dims, random weights, as test_pfab_block.py) run in a loop on
 # 4x8 FABRIC_1D_RING at p7demo's settings, to count combine relay hangs per call and to A/B the relay fix
-# (DS41_COMBINE_RELAY_ZERO_FIRST=1). One block call = one routed_experts_combine call; a P request of 186k tokens is
-# 37 chunks x 21 layers = 777 of them.
+# (DS41_COMBINE_RELAY_ZERO_FIRST, default on since 2026-12-03; =0 = the old late clear). One block call = one
+# routed_experts_combine call; a P request of 186k tokens is 37 chunks x 20 MoE layers (decode skip) = ~740 of them.
 # Env:
 #   PFAB_MESH 4x8 | PFAB_FAB 1d_ring | PFAB_SP 0 | PFAB_CHUNK 5120   (as test_pfab_block.py)
 #   HANG_PAYLOAD 5184     fabric payload (p7demo / P-in-rel7)

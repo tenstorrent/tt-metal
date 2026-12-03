@@ -598,7 +598,11 @@ std::shared_ptr<const CombinePlan> make_combine_plan(
                 const char* e = std::getenv(name);
                 return e != nullptr && std::string(e) == "1";
             };
-            plan->relay_zero_first = on("DS41_COMBINE_RELAY_ZERO_FIRST");
+            // (default ON since 2026-12-03 [M .30 provoke A/B, .45 P soak 210/210]; =0 restores the old late clear)
+            {
+                const char* z = std::getenv("DS41_COMBINE_RELAY_ZERO_FIRST");
+                plan->relay_zero_first = z == nullptr || *z == '\0' || std::string(z) != "0";
+            }
             plan->relay_diag = on("DS41_COMBINE_RELAY_DIAG");
             if (const char* e = std::getenv("DS41_COMBINE_RELAY_PROVOKE_US"); e != nullptr && *e != '\0') {
                 plan->relay_provoke_cycles =
