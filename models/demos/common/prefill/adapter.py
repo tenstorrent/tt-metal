@@ -427,6 +427,9 @@ ADAPTER_PATHS = {
     # Bring-up models (dnijemcevic/model_bringup)
     # DeepSeek-V4.1-Flash (layer subset, scaled on a 2x2 BH mesh): CSA window / compressed sparse attention, engram, mHC.
     "deepseek_v41_flash_d_p": "models.demos.deepseek_v41_flash_d_p.tt.runners.adapter:DS41PrefillAdapter",
+    # dnij port (DS41F-0183): the same model publishing OUR decode ring's KV contract (tt/v41/kv_export.py) -- the 3-config
+    # V41KvExport table, CP2 -- instead of its own 5-config contract; slot-word bit 28 drives DS41_DECODER_SKIP=exact.
+    "deepseek_v41_flash_dnij": "models.demos.deepseek_v3_d_p.tt.v41.dnij.adapter:DS41DnijPortAdapter",
     # Xing4.0-29B-A4B: dense MLA + mHC 4-stream residual + 64-expert top-4 MoE; 4x2 BH mesh (SP 4 x TP 2).
     "xing40_a4b_d_p": "models.demos.xing40_a4b_d_p.tt.runners.adapter:XingPrefillAdapter",
     # MiMo-V2.6-Flash-RL: full + sliding-window (sink) GQA, QK 192 / V 128, 256-expert top-8 MoE; 1x4 BH mesh.
