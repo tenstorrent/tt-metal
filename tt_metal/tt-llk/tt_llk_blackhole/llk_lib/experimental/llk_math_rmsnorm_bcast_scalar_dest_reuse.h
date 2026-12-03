@@ -8,7 +8,6 @@
 
 #include "ckernel_include.h"
 #include "ckernel_ops.h"
-#include "ckernel_template.h"
 #include "cmath_common.h"
 #include "hal/cfg.h"
 #include "hal/fpu.h"
@@ -23,8 +22,6 @@ using namespace ckernel;
 
 namespace hal_lib::rmsnorm
 {
-namespace cfg = hal::cfg;
-
 // TT_OP_ELW{ADD,SUB,MUL}(clear_dvalid, acc_to_dest, SRCB_BCAST_ALL, addr_mod, 0). acc_to_dest is a runtime argument
 // of the MOP config, as in production.
 template <EltwiseBinaryType eltwise_binary_type, hal::fpu::SourceRelease release, hal::AddressModifier addr_mod>
@@ -231,7 +228,6 @@ inline void _llk_math_rmsnorm_bcast_scalar_dest_reuse_(std::uint32_t src_index, 
 template <EltwiseBinaryType eltwise_binary_type, MathFidelity math_fidelity>
 inline void rmsnorm_bcast_scalar_dest_reuse_configure_addrmod(const std::uint32_t num_faces)
 {
-    namespace cfg                              = hal::cfg;
     namespace addr_mod                         = hal_lib::addr_mod;
     constexpr bool high_fidelity               = is_high_fidelity(math_fidelity);
     constexpr std::uint32_t fidelity_increment = high_fidelity ? 1 : 0;
@@ -296,9 +292,7 @@ inline void _llk_math_rmsnorm_bcast_scalar_dest_reuse_init_(const std::uint32_t 
         rmsnorm_bcast_scalar_dest_reuse_configure_mop<eltwise_binary_type, num_tiles, math_fidelity>(num_faces, acc_to_dest);
     }
 
-    // Both fields of the word
-    cfg::write<cfg::Access::TensixCfgUnit>(
-        cfg::set<cfg::ClrDvalid::SrcA_Disable, cfg::Sec::S0, 0>(), cfg::set<cfg::ClrDvalid::SrcB_Disable, cfg::Sec::S0, 0>());
+    hal_lib::enable_src_dvalid_clear();
 
     hal_lib::reset_counters_abd_f(); // math::reset_counters(p_setrwc::SET_ABD_F)
 
