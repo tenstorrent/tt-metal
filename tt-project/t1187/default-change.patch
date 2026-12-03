@@ -1,0 +1,67 @@
+diff --git a/models/tt_dit/pipelines/minimax_h3/policy.py b/models/tt_dit/pipelines/minimax_h3/policy.py
+index 5e0deb982e0e..a271d28b5e52 100644
+--- a/models/tt_dit/pipelines/minimax_h3/policy.py
++++ b/models/tt_dit/pipelines/minimax_h3/policy.py
+@@ -133,8 +133,10 @@ SOL_DEFAULT_ON_WEIGHTS = {"v1t": (), "v1tm": _MYSTIC_FUSES, "v1tm025": _MYSTIC_F
+ #: all-gather pins and the LoFi to_qkv, FF up and ring attention matmuls) unless their flags ask: the low-step ErosMax
+ #: file (`v1t`), which with them drifts from ComfyUI's own fp32 run of the file, and the 50-step builds (`v1n`, and
+ #: `v1nm` and `v1nm025` with the MysticXXX LoRA fused in), the full-steps baseline the low-step files are judged
+-#: against.
+-PRUNED_SPEED_DEFAULTS_OFF = ("v1t", "v1n", "v1nm", "v1nm025")
++#: against. SulphurAI's Sulphur 3 as published (`s3`) is one more full-steps baseline: at 50 steps its clip follows
++#: tt-metal main's without them and not with them. The stem is all that is matched, so a step adapter merged over
++#: that file is built the same way; Sulphur 3 as a regular H3 folder names no file and never had them.
++PRUNED_SPEED_DEFAULTS_OFF = ("v1t", "v1n", "v1nm", "v1nm025", "s3")
+ 
+ #: The default on a ref2va pipeline, which serves text, image and reference jobs: per weights, the longest clip
+ #: (frames) of each job kind and denoise step count that runs Sol-Attn with `H3_SOL_ATTN` unset. A job with no entry
+diff --git a/models/tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py b/models/tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py
+index b3a0cc8c156d..a3c385462849 100644
+--- a/models/tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py
++++ b/models/tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py
+@@ -6,6 +6,8 @@
+ the pipeline can pack, and the text budget must sit exactly inside the prompt arena cap."""
+ 
+ import hashlib
++from pathlib import Path
++from unittest.mock import MagicMock
+ 
+ import pytest
+ import torch
+@@ -17,6 +19,7 @@ from ....encoders.qwen3vl.model_qwen3vl import dynamic_length_warm_rows, prompt_
+ from ....models.vae.minimax_h3.vae_minimax_h3 import DEFAULT_TILE_OVERLAP, DEFAULT_TILE_SIZE, split_tiles
+ from ....pipelines.minimax_h3 import packing as p
+ from ....pipelines.minimax_h3 import packing_ref2va as rp
++from ....pipelines.minimax_h3 import pipeline_minimax_h3 as pm
+ from ....pipelines.minimax_h3 import policy
+ from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
+     MINIMAX_H3_BUCKET_LADDER,
+@@ -28,6 +31,7 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
+     select_bucket,
+     validate_bucket_ladder,
+ )
++from ....pipelines.minimax_h3.pipeline_minimax_h3_turbo import MiniMaxH3TurboPipeline
+ 
+ 
+ @pytest.mark.parametrize("aspect", policy.MINIMAX_H3_ASPECT_RATIOS)
+@@ -246,6 +250,20 @@ def test_step_cache_default_is_the_listed_weights_at_their_checked_lengths(monke
+     assert default(transformer_file=mystic_full) == ""
+ 
+ 
++@pytest.mark.parametrize("pipeline_class", [MiniMaxH3Pipeline, MiniMaxH3TurboPipeline])
++def test_sulphur_3s_published_file_is_built_without_the_pruned_speed_defaults(monkeypatch, pipeline_class):
++    """Sulphur 3's published file is known by its stem alone, so it is built as a full checkpoint is at its own 50
++    steps (the base pipeline) and under a step adapter merged over the file (the Turbo pipeline). The same weights
++    under another name keep the pruned defaults."""
++    monkeypatch.setattr(pm, "MiniMaxH3Transformer3DModel", lambda **kwargs: kwargs)
++    built = {}
++    for stem in ("s3", "s3-copy"):
++        pipeline = MagicMock(transformer_file=Path(f"/models/sulphur-3/{stem}.safetensors"), _adaln_t_table=None)
++        pipeline.transformer_config = {"patch_size": [1, 2, 2], "num_layers": 1}
++        built[stem] = pipeline_class._build_transformer(pipeline)["pruned_speed_defaults"]
++    assert built == {"s3": False, "s3-copy": True}
++
++
+ @pytest.mark.parametrize("duration_s", policy.MINIMAX_H3_DURATIONS_S)
+ def test_served_duration_aligns_to_encodable_frame_count(duration_s):
+     frames = policy.align_num_frames(duration_s * p.MINIMAX_H3_FPS)
