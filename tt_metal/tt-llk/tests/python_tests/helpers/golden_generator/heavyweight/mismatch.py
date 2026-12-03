@@ -213,6 +213,6 @@ def describe_mismatch(
     if chain is not None:
         lines.append(f"  golden chain: {chain}")
     if trace:
-        lines.append("  trace (all blocks, index restarts per output tile):")
+        lines.append("  trace (bN is the block, step index restarts in each):")
         lines.extend(f"    {record}" for record in trace)
     return "\n".join(lines)
