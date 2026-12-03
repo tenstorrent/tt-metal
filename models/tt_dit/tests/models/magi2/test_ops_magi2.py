@@ -510,7 +510,8 @@ def test_ring_sdpa_perf(mesh_device):
     variant of the same case and heads: PCC (online-softmax order only)."""
     trace = os.environ.get("MAGI2_SDPA_TRACE", "1") == "1"
     n = int(os.environ.get("MAGI2_SDPA_ITERS", "10"))
-    labels = [s for s in os.environ.get("MAGI2_SDPA_SWEEP", ",".join(PERF_VARIANTS)).split(",") if s]
+    # "," or "+" separated ("+" passes through sbatch --export)
+    labels = [s for s in os.environ.get("MAGI2_SDPA_SWEEP", ",".join(PERF_VARIANTS)).replace("+", ",").split(",") if s]
     sp, tp = tuple(mesh_device.shape)[SP_AXIS], tuple(mesh_device.shape)[TP_AXIS]
     scale = HEAD_DIM**-0.5
     gen = torch.Generator().manual_seed(6)
