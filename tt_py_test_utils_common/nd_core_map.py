@@ -14,13 +14,15 @@ Two kinds of map, chosen by what the test declares to OpTestBase:
                        (1D matmul with interleaved output), instead of block (r, c) -> core (c, r)
     nd_core_transpose  optional: block (r, c) -> core (r, c), for ops that put M on cores_x
                        (2D matmul with transpose_mcast)
-  per-tile owner tables, built from the op's own work split (SDPA, binary_ng, sharded outputs):
+  per-tile owner tables, built from the op's own work split (SDPA, binary_ng, sharded and sliced conv2d outputs):
     see "Per-tile owner tables" below
 
 Reading the pattern: in a 2D multicast matmul one input is forwarded core to core along each row
 and the other down each column. So a single failing core points at that core, while a run of
 cores along one row or column can also be a bad forwarding hop into the run on that axis.
 """
+
+import re
 
 import torch
 
@@ -273,7 +275,7 @@ def classify(cores, grid=None):
 # --- Per-tile owner tables ------------------------------------------------------------------------------------------
 #
 # For outputs whose core assignment is not one rectangular block per core (SDPA's (batch, head, q-chunk) split,
-# contiguous tile ranges that wrap across rows, sharded outputs), the mapping is an explicit table:
+# contiguous tile ranges that wrap across rows, sharded and sliced conv outputs), the mapping is an explicit table:
 #
 #   owner[tr, tc] = index into `cores` of the core that computed and wrote output tile (tr, tc), or -1 for none
 #
@@ -418,3 +420,87 @@ def owner_sharded(shape, layout, shard_shape, grid, orientation_row_major):
     cols = (torch.arange(cols_t, dtype=torch.int64) * TILE).unsqueeze(0).expand(rows_t, cols_t)
     idx, cores = shard_owner_index(rows, cols, layout, shard_shape, grid, orientation_row_major)
     return idx.contiguous(), cores
+
+
+def owner_conv_slices(shape, out_h, out_w, slices):
+    """conv2d run in DRAM slices (op_slicing.cpp): each slice computes the output box n in [n0, n1), h in [h0, h1),
+    w in [w0, w1) into its own sharded L1 tensor (local row = ((n - n0) * (h1 - h0) + (h - h0)) * (w1 - w0) + (w - w0)),
+    which slice_write copies from the same cores into the DRAM output.
+    `slices` = [(n0, n1, h0, h1, w0, w1, layout, shard_shape, grid, row_major)], as recorded from that call's graph
+    capture. The output's rows are (n * out_h + h) * out_w + w.
+
+    The table is in whole tiles, so every tile row must lie in one slice and one shard: out_w, slice widths, width
+    offsets and shard shapes must be multiples of 32. Otherwise this raises rather than credit a whole tile to the
+    core holding its first row."""
+    if out_w % TILE:
+        raise ValueError(f"output width {out_w} is not a multiple of {TILE}; a tile row would span two image rows")
+    for n0, n1, h0, h1, w0, w1, layout, shard_shape, *_ in slices:
+        if w0 % TILE or (w1 - w0) % TILE:
+            raise ValueError(f"slice w {w0}-{w1} is not tile aligned; a tile row would span two slices")
+        if shard_shape[0] % TILE or shard_shape[1] % TILE:
+            raise ValueError(f"slice shard shape {shard_shape} is not tile aligned")
+    rows_t, cols_t, *_ = physical_tile_grid(shape)
+    r = torch.arange(rows_t, dtype=torch.int64) * TILE
+    image = out_h * out_w
+    n, rem = r // image, r % image
+    h, w = rem // out_w, rem % out_w
+    cols = (torch.arange(cols_t, dtype=torch.int64) * TILE).unsqueeze(0).expand(rows_t, cols_t)
+    owner = torch.full((rows_t, cols_t), -1, dtype=torch.int64)
+    index = {}
+    for n0, n1, h0, h1, w0, w1, layout, shard_shape, grid, row_major in slices:
+        inside = (n >= n0) & (n < n1) & (h >= h0) & (h < h1) & (w >= w0) & (w < w1)
+        if not inside.any():
+            continue
+        local = (((n - n0) * (h1 - h0) + (h - h0)) * (w1 - w0) + (w - w0)).unsqueeze(1).expand(rows_t, cols_t)
+        idx, cores = shard_owner_index(local, cols, layout, shard_shape, grid, row_major)
+        remap = torch.tensor([index.setdefault(c, len(index)) for c in cores] + [-1], dtype=torch.int64)
+        mask = inside.unsqueeze(1).expand(rows_t, cols_t)
+        owner[mask] = remap[idx[mask]]
+    all_cores = [None] * len(index)
+    for c, i in index.items():
+        all_cores[i] = c
+    return owner, all_cores
+
+
+_SHARD_RE = re.compile(
+    r"memory_layout=TensorMemoryLayout::(HEIGHT|WIDTH|BLOCK)_SHARDED[^)]*?shard_spec=ShardSpec\{grid=(\[.*?\]), "
+    r"shape=\[(\d+), (\d+)\], orientation=ShardOrientation::(ROW_MAJOR|COL_MAJOR)\}"
+)
+# One core range as the capture prints it: {"start":{"x":0,"y":0},"end":{"x":7,"y":9}. The printed list is not
+# valid JSON (a closing brace short per range), so the ranges are read with this pattern instead of a JSON parser.
+_RANGE_RE = re.compile(r'"start":\{"x":(\d+),"y":(\d+)\},"end":\{"x":(\d+),"y":(\d+)\}')
+_SHAPE_RE = re.compile(r"Shape\(\[([0-9, ]+)\]\)")
+
+
+def _shard_from_text(text):
+    """(layout, (shard h, shard w), [((x0, y0), (x1, y1))], row_major) of the first sharded memory config in text."""
+    m = _SHARD_RE.search(text)
+    if m is None:
+        raise ValueError("no sharded memory config in the captured arguments")
+    grid = [((int(a), int(b)), (int(c), int(d))) for a, b, c, d in _RANGE_RE.findall(m.group(2))]
+    if not grid:
+        raise ValueError(f"no core range in shard grid {m.group(2)!r}")
+    return m.group(1), (int(m.group(3)), int(m.group(4))), grid, m.group(5) == "ROW_MAJOR"
+
+
+def conv_slices_from_graph(graph):
+    """Slices of one conv2d call from its RunMode.NORMAL graph capture, in run order:
+    [(n0, n1, h0, h1, w0, w1, layout, shard_shape, grid, row_major)] with n/h/w the NHWC output range each slice writes
+    (SliceWriteDeviceOperation begins/ends) and the shard spec of that slice's conv output (slice_write's input,
+    written from the cores holding it). A conv run in one piece and moved to DRAM by ShardedToInterleaved after the
+    conv gives one entry with n0 = ... = w1 = None (the whole output). An empty list when neither appears."""
+    starts = sorted((n for n in graph if n.get("node_type") == "function_start"), key=lambda n: n.get("counter", 0))
+    slices, after_conv = [], False
+    for n in starts:
+        name = (n.get("params") or {}).get("name", "")
+        args = [str(a) for a in (n.get("arguments") or [])]
+        if name == "Conv2dDeviceOperation":
+            after_conv = True
+        elif name == "SliceWriteDeviceOperation" and after_conv and len(args) >= 2:
+            begins, ends = ([int(v) for v in m.split(",")] for m in _SHAPE_RE.findall(args[0])[:2])
+            layout, shard, grid, row_major = _shard_from_text(args[1])
+            slices.append((begins[0], ends[0], begins[1], ends[1], begins[2], ends[2], layout, shard, grid, row_major))
+        elif name == "ShardedToInterleavedDeviceOperation" and after_conv and len(args) >= 2 and not slices:
+            layout, shard, grid, row_major = _shard_from_text(args[1])
+            slices.append((None, None, None, None, None, None, layout, shard, grid, row_major))
+    return slices
