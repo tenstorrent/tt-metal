@@ -231,6 +231,7 @@ class ChunkScalars:
         self._one = {}  # key -> (tensor, value function)
         self._ext = {}  # name -> (first word, count, value function -> list of count ints): P's named ranges
         self._ext_next = [lo for lo, _ in _RANGES]  # (the next free word of each range)
+        self._store_fn = None  # the store's words 32-63 of a chunk context (attach_store), or None (zeros)
         self.words = [0] * WORDS
         self.ctx = None  # the context of the last begin_chunk (call sites check their start against it)
         self.frozen = False  # set by the trace harness after the captures: no new scalar may be allocated
@@ -292,6 +293,11 @@ class ChunkScalars:
                 return base
         raise ValueError(f"chunk words {name!r}: {count} more do not fit (free {self._ext_next}, ranges {_RANGES})")
 
+    def attach_store(self, fn) -> None:
+        """the store's 32 words (32-63: view extents, key write bases, ring base; state/pone_store_to_trace.md) of every
+        chunk from now on: ``fn(ctx)`` -> 32 ints (None detaches); begin_chunk's explicit store_words win"""
+        self._store_fn = fn
+
     def scalar(self, key):
         return self._one[key][0]
 
@@ -317,6 +323,8 @@ class ChunkScalars:
     def begin_chunk(self, start, chunk, end=None, run_end=None, slot=0, extra=None, store_words=None) -> list:
         """before a P chunk (eager or replay): the table and every declared scalar for this chunk, CQ0-ordered"""
         ctx = ctx_of(start, chunk, end, run_end, slot)
+        if store_words is None and self._store_fn is not None:
+            store_words = self._store_fn(ctx)
         words = words_of(ctx, extra, store_words)
         for name, (base, n, fn) in self._ext.items():
             try:

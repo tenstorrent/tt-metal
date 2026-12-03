@@ -269,3 +269,19 @@ def test_indirect_values_with_kerns_ind(monkeypatch):
     b = CSP.P_FREE + 12
     assert cs.words[b : b + 2] == [0, 0] and cs.words[0] == 4096
     CSP._BY_MESH.clear()
+
+
+def test_attach_store_fills_words_32_63(monkeypatch):
+    log = []
+    monkeypatch.setitem(sys.modules, "ttnn", _fake_ttnn(log))
+    monkeypatch.setenv("PONE_P_TRACE", "1")
+    CS._BY_MESH.clear()
+    cs = CS.instance(object())
+    cs.attach_store(lambda c: [c["start"] // 2] + [7] * 31)
+    w = cs.begin_chunk(10240, 5120)
+    assert w[CS.STORE_FIRST] == 5120 and w[CS.STORE_FIRST + 1 : CS.STORE_END] == [7] * 31 and w[0] == 10240
+    w = cs.begin_chunk(15360, 5120, store_words=[1] * 32)  # (explicit words win)
+    assert w[CS.STORE_FIRST : CS.STORE_END] == [1] * 32
+    cs.attach_store(None)
+    assert cs.begin_chunk(20480, 5120)[CS.STORE_FIRST : CS.STORE_END] == [0] * 32
+    CS._BY_MESH.clear()
