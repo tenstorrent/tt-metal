@@ -263,13 +263,13 @@ def test_p_store(mesh_device, device_params, monkeypatch):
 
         store.write_keys = write_keys
     prev = store_api.install(store)
+    if TRACE:  # (TRACE_SAFE at the state's build: its window caches allocate their persistent carry buffers then)
+        monkeypatch.setenv("DS41_TRACE_SAFE", "on")
+        settings.refresh()
     sb = model.new_state(MAXSEQ)  # (P's slot state exists before rel7's captures, as the engine caches do)
     guard = replay = None
     if TRACE:  # ---- pone D7 gate: a stand-in for rel7's traces, captured after everything persistent exists
         from models.demos.blackhole.deepseek_v41_flash.tt.p_store import TraceGuard
-
-        monkeypatch.setenv("DS41_TRACE_SAFE", "on")
-        settings.refresh()
         x_in = ttnn.from_torch(torch.ones(1, 1, 32, 32), device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
         model.sync()
         tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
@@ -474,6 +474,8 @@ def test_p_store_time(mesh_device, device_params, monkeypatch):
     # (user rule 2026-12-03: median of >= 3 reps; pipelined = no per-chunk sync (compute_s / chunks, one sync after the chunks), synced =
     #  P7_P_CHUNK_TIMES=1 (a sync after every chunk: the chunk's device time alone, median over the chunks of a rep))
     reps = max(3, int(os.environ.get("PSTORE_REPS", "3")))
+    boot_ts = os.environ.get("DS41_TRACE_SAFE", "off")
+    res["trace_safe_boot"] = boot_ts
     # store = the defaults (PONE_STORE_KEY_IDS=static, PONE_STORE_EMB_TILE=1, 64 scatter cores); store_max = scatter on the whole grid;
     # store_old = the key path before (exact key ids uploaded a chunk, RM embedding + to_layout), same boot
     order = [(n, r_) for r_ in range(reps) for n in ("store", "noexp", "store_max", "store_old", "store_ts")]
@@ -488,7 +490,9 @@ def test_p_store_time(mesh_device, device_params, monkeypatch):
         monkeypatch.setenv("PONE_STORE_SCATTER_CORES", "max" if name0 == "store_max" else "64")
         monkeypatch.setenv("PONE_STORE_KEY_IDS", "refresh" if name0 == "store_old" else "static")
         monkeypatch.setenv("PONE_STORE_EMB_TILE", "0" if name0 == "store_old" else "1")
-        monkeypatch.setenv("DS41_TRACE_SAFE", "on" if name0 == "store_ts" else "off")  # (pone D1/D2/D4/D5 end_chunk: its cost)
+        # (TRACE_SAFE: the boot's value (DS41_TRACE_SAFE at the state build, its keep buffers allocated then); store_ts flips it)
+        flip = {"on": "off", "off": "on"}[boot_ts]
+        monkeypatch.setenv("DS41_TRACE_SAFE", flip if name0 == "store_ts" else boot_ts)
         settings.refresh()
         if name0.startswith("noexp"):
             monkeypatch.setenv("DS41_STORE", "slab")
