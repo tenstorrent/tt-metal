@@ -45,9 +45,11 @@ ttnn::Tensor scaled_dot_product_attention(
     /// where a (q chunk, k chunk) block of the mask has a visible entry; the other blocks are skipped.
     const std::optional<ttnn::Tensor>& attn_mask_block_map = std::nullopt,
     /// The kernels take the Q and K sequence lengths at run time, so a new
-    /// length reuses the compiled kernels. It requires a non-causal call
-    /// without a mask, window, sink or output_concat_heads, and with
-    /// fp32_dest_acc_en=True.
+    /// length reuses the compiled kernels. It requires a non-causal, non-MLA
+    /// call without a mask, a mask block map, paging, chunks, a sink, windows,
+    /// output_concat_heads or a sharded output, and with fp32_dest_acc_en=True.
+    /// It turns off Q-head crossing and K/V multicast and always applies the
+    /// padding mask.
     bool runtime_seq_len = false);
 
 /// Chunked SDPA over paged K/V: one Q chunk per call, K/V in paged layout.
