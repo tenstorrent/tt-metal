@@ -535,6 +535,12 @@ def _ring_pieces_ind(mesh, g, pieces):
     return None if iv is None else [tuple(iv[3 * j : 3 * j + 3]) for j in range(chunk_scalars.RING_PIECES)]
 
 
+def _capturing() -> bool:
+    from .p_trace_set import capturing
+
+    return capturing()
+
+
 def ring_carry_fixed_on() -> bool:
     """pone F-S10 (wire pb6: _ring_carry's ring slices / owner-run slices / concat, offsets by position and owner chip, built at serve
     time after rel7's capture): DS41_RING_CARRY_FIXED=1 (default) = the direct carry read as ONE fixed-shape program set (ring_carry_ids)
@@ -721,6 +727,12 @@ class WindowRing:
             if not (r == 0 and take == rows)
         ]
 
+    @staticmethod
+    def write_pieces(rows: int) -> list[tuple[int, int]]:
+        """Every (ring slot, rows take) ``put`` can slice_write from a [.., rows, width] source: slot a multiple of 32 below RING, take a
+        multiple of 32 with take <= rows and slot + take <= RING (plan cuts at the wrap)"""
+        return [(slot, take) for slot in range(0, RING, 32) for take in range(32, min(int(rows), RING - slot) + 1, 32)]
+
     def warm_slices(self, rows: int) -> int:
         """pone F-S10 (wire pb5: slice @ put, bounds by ring slot / chip piece, built at a resumed chunk's start after rel7's
         capture): build every ``slice_pieces(rows)`` slice of a [1, 1, rows, width] source once per process, at load
@@ -738,6 +750,26 @@ class WindowRing:
             )
             dealloc(piece)
             n += 1
+        # (sched g4b_b8_44f: put's slice_write into the ring is keyed by its piece's rows and the ring bounds too: every (slot, take) a
+        #  32-aligned piece of <= rows rows can have, into a scratch ring)
+        scratch = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, RING, self.width]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.mesh, DRAM
+        )
+        for slot, take in self.write_pieces(int(rows)):
+            piece = (
+                src
+                if take == int(rows)
+                else ttnn.slice(
+                    src, [0, 0, 0, 0], [1, 1, take, self.width], memory_config=DRAM, sub_core_grids=self.cores
+                )
+            )
+            ttnn.bringup.slice_write(
+                piece, scratch, [0, 0, slot, 0], [1, 1, slot + take, self.width], [1, 1, 1, 1], max_grid=self.grid
+            )
+            if piece is not src:
+                dealloc(piece)
+            n += 1
+        dealloc(scratch)
         dealloc(src)
         WindowRing._WARMED.add(key)
         return n
@@ -1210,11 +1242,14 @@ class TtWindowCache:
                 f"{[p for p in ring.pos if p is not None]}, last write ending at {ring.end}); begin_chunk truncates the "
                 "window at such a start under DECODER_SKIP=exact / replay128 and refuses it under off"
             )
+        if ring_carry_fixed_on() and not _capturing():
+            # (pone F-S10: every carry read outside a P trace capture takes the fixed-shape path: the direct read AND the gather-run
+            #  path behind the page copies (sched g4b_b8_44f: its owner-run slices / concat at an eager resume chunk's write_own and at
+            #  APC's halo taps). A capture keeps the path below: its offsets are baked into the trace per key.)
+            return self._ring_carry_fixed(ring, start, lo)
         local = _ring_carry_ind(
             self.mesh, ring, start, n, self.WIDTH
         )  # pone perf-trace (PONE_P_IND_FABRIC): None = direct
-        if local is None and ring_carry_fixed_on():
-            return self._ring_carry_fixed(ring, start, lo)
         pieces, p = [], (start if local is not None else p0)
         while p < start:  # (the ring rows in position order: one or two slices, the wrap)
             slot = p % RING

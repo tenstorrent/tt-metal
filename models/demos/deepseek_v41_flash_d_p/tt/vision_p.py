@@ -849,6 +849,9 @@ class VisionP:
             int(wave_slots if wave_slots is not None else os.environ.get("P_VIS_WAVE_SLOTS", "4")), max(AL_BUCKETS)
         )
         vision.wave_sink = self.wave_sink
+        t_w = time.perf_counter()
+        self.warm_device()  # (pone F-S10: the device path's programs now, before rel7's captures)
+        self.log(f"P_VIS: device path programs warmed in {time.perf_counter() - t_w:.1f} s")
         self.log(
             f"P_VIS: device path on ({len(self._slots)} wave slots of {self.slot_rows} rows, "
             f"{len(self._slots) * self.slot_rows * (self.dim // self.tp) * 2 / 2**20:.1f} MiB a chip; aligner buckets {self.al_buckets})"
@@ -1016,24 +1019,15 @@ class VisionP:
                 self.prefetch(vc)
         return out
 
-    def warm(self):
-        """compile the override's programs for every (chunk, bucket) on junk embeddings (no request state touched);
-        call before rel7's first capture. The head path needs no warm-up: the feeder's code is the same program."""
+    def warm_device(self) -> bool:
+        """the device path's programs (wave_sink's pad per aligner bucket + its fixed ops, _override_dev's index slices and embeddings of every
+        chunk size) on junk rows, no request state left (the slots freed). Runs inside ``warm`` when the tower is attached, and at the end of
+        ``attach_tower`` (pone F-S10, sched g4b_b8_44f: the attach came after ``warm``, so these programs were built at the first image
+        request, after rel7's captures). -> False before the attach."""
+        if self.delim4 is None or not self._slots:
+            return False
         ttnn = self.ttnn
-        w = self.dim // self.tp
-        t0 = time.perf_counter()
-        for W in self.ov:
-            for kb in self.ov[W][2]:
-                e = ttnn.from_torch(
-                    torch.zeros(self.sp, W, self.dim, dtype=torch.bfloat16),
-                    dtype=ttnn.bfloat16,
-                    layout=ttnn.TILE_LAYOUT,
-                    device=self.mesh,
-                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                    mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, 2)),
-                )
-                ttnn.deallocate(self._override(e, W, kb))
-        for nt_pad in self.al_buckets if (self.delim4 is not None and self._slots) else ():  # (every aligner bucket)
+        for nt_pad in self.al_buckets:  # (every aligner bucket)
             dummy = ttnn.from_torch(
                 torch.zeros(self.sp, 1, nt_pad, self.dim, dtype=torch.bfloat16),
                 dtype=ttnn.bfloat16,
@@ -1057,6 +1051,28 @@ class VisionP:
                 pairs = [(self._slots[sl], 1 + k) for k in range(MAX_WAVES)]  # (every slice of the fused index)
                 ttnn.deallocate(self._override_dev(e, W, pairs))
             self.free_slots()
+        self.stats["wave_slot_used"] = 0
+        ttnn.synchronize_device(self.mesh)
+        return True
+
+    def warm(self):
+        """compile the override's programs for every (chunk, bucket) on junk embeddings (no request state touched);
+        call before rel7's first capture. The head path needs no warm-up: the feeder's code is the same program."""
+        ttnn = self.ttnn
+        w = self.dim // self.tp
+        t0 = time.perf_counter()
+        for W in self.ov:
+            for kb in self.ov[W][2]:
+                e = ttnn.from_torch(
+                    torch.zeros(self.sp, W, self.dim, dtype=torch.bfloat16),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=self.mesh,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, 2)),
+                )
+                ttnn.deallocate(self._override(e, W, kb))
+        self.warm_device()
         self.stats["wave_slot_used"] = 0
         if self.cq_up is not None:  # (the event pair on both queues)
             ttnn.wait_for_event(0, ttnn.record_event(self.mesh, self.cq_up))

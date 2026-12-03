@@ -515,6 +515,40 @@ class DSV41Vision:
                 self._upload_wave(imgs, n_pad, nt_pad)
                 ttnn.deallocate(self._run(n_pad, nt_pad))
                 ttnn.synchronize_device(self.md)
+        if os.environ.get("DSV41_VISION_WARM_ALIGN_ALL", "1") == "1":
+            self.warm_aligner_pairs()
+
+    def aligner_pairs(self):
+        """Every (patch bucket, aligner bucket) an image can give: up to the thinnest image's tokens (1 x (n_pad - 1) patches -> ceil(n / 3)
+        tokens), capped at the largest aligner bucket. pone F-S10 (sched g4b_b8_44f): the aligner's row gather (ttnn.embedding of the
+        3x3 index over the trunk output) is keyed by both, and warm_pairs' (the square aspect + 2) left an image of another aspect ratio
+        building it at request time, after the captures."""
+        out = []
+        for n_pad in VIT_BUCKETS:
+            hi = _bucket(min(AL_BUCKETS[-1], -(-(n_pad - 1) // self.a.ratio)), AL_BUCKETS, TILE)
+            out += [(n_pad, b) for b in AL_BUCKETS if b <= hi or b in self.warm_pairs(n_pad)]
+        return out
+
+    def warm_aligner_pairs(self):
+        """The aligner's programs (the row gather and its ~10 ops) of every ``aligner_pairs`` pair on a zero trunk output (the trunk is not
+        rerun: cheap), the gather indices zeroed first (in range for every bucket). -> pairs run"""
+        R, r2 = self.rows, self.a.ratio**2
+        for nt_pad in AL_BUCKETS:
+            ttnn.copy_host_to_device_tensor(
+                self._host_rows(torch.zeros(R, nt_pad * r2, dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT),
+                self.in_nt[nt_pad],
+            )
+        pairs = self.aligner_pairs()
+        for n_pad in VIT_BUCKETS:
+            xr = ttnn.from_torch(
+                torch.zeros(n_pad, self.a.vdim, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=self.md, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(self.md),
+            )  # fmt: skip
+            for _, nt_pad in [p for p in pairs if p[0] == n_pad]:
+                ttnn.deallocate(self._aligner_dev(xr, n_pad, nt_pad))
+            ttnn.deallocate(xr)
+        ttnn.synchronize_device(self.md)
+        return len(pairs)
 
     def capture_traces(self):
         """Capture the ViT trunk as one trace per patch bucket up to ``TRACE_MAX`` patches: AFTER every other trace of the process was captured and every persistent tensor allocated (the inputs, weights and the CCL
