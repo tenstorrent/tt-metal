@@ -785,17 +785,64 @@ class TtCandidateIndexer(TtIndexer):
         if t not in self._cols:
             self._cols[t] = _upload(self.mesh, torch.arange(nb, dtype=torch.float32).reshape(1, 1, 1, nb), ttnn.float32)
 
+    # pone F-S10 (wire pb5): the short-history candidates (kv_len / 8 < ctopk) took a slice / typecast / pad of width nbv: 5 device
+    # programs per history length, built at serve time after rel7's capture. CAND_SHORT_FIXED (default on): the long path's fixed-shape
+    # ops (the whole block-max buffer, valid_length = nbv: one program set for every length). topk_large_indices' valid_length below k
+    # (the fork documents a short valid prefix as -inf lanes -> 0xFFFFFFFF) is untested in its own suite, so the first short call of the
+    # process also runs the padded path and compares the candidate SETS per row (with nbv < k every finite block is selected, so the
+    # sets must be equal; the order within a row is free, the consumer masks by membership); a difference -> the padded path for the
+    # rest of the process, logged (correct, but programs per length again). _SHORT_OK: None = unchecked, True / False = the verdict.
+    _SHORT_OK = [None]
+
+    def _short_fixed(self, bm) -> bool:
+        return (
+            os.environ.get("DS41_CAND_SHORT_FIXED", "1") == "1"
+            and settings.get("INDEX_TOPK_OP") == "fork"
+            and TtCandidateIndexer._SHORT_OK[0] is not False
+            and int(bm.shape[-1]) >= self.ctopk
+        )
+
+    def _check_short(self, bm, nbv: int, out) -> bool:
+        """the one-time device check of the fixed-shape short path (see _SHORT_OK): candidate sets per row == the padded path's"""
+        ref = self._candidates_padded(bm, nbv)
+        sentinel = 0xFFFFFFFF
+        ok = True
+        for a, b in zip(ttnn.get_device_tensors(out), ttnn.get_device_tensors(ref)):
+            x = ttnn.to_torch(a).reshape(-1, self.ctopk).long() & sentinel
+            y = ttnn.to_torch(b).reshape(-1, self.ctopk).long() & sentinel
+            if not torch.equal(torch.sort(x, dim=-1).values, torch.sort(y, dim=-1).values):
+                ok = False
+                break
+        dealloc(ref)
+        TtCandidateIndexer._SHORT_OK[0] = ok
+        print(
+            f"indexer: CAND_SHORT_FIXED check at {nbv} blocks (< k {self.ctopk}): "
+            + (
+                "candidate sets equal: the fixed-shape path"
+                if ok
+                else "SETS DIFFER: the padded path for this process (F-S10 programs per length)"
+            )
+        )
+        return ok
+
     def _candidates_glue(self, kv_len: int, t: int) -> ttnn.Tensor:
         """INDEXER_GLUE=on (P.16): the candidate pool from the block maxes the score op wrote (its block epilogue:
         max over each block's 8 bf16 scores as fp32, +inf at each query's own block; the old path's pin was +1e30
         in bf16: the same selection) -> bf16 (exact) -> top ctopk blocks of the first kv_len / 8."""
         nbv = kv_len // self.block
         bm = self._bmax[t]
-        if nbv >= self.ctopk:
+        if nbv >= self.ctopk or self._short_fixed(bm):
             rm = cores.typecast(bm, ttnn.bfloat16, memory_config=DRAM)
             out = topk_large_indices(rm, k=self.ctopk, valid_length=nbv)
             dealloc(rm)
+            if nbv < self.ctopk and TtCandidateIndexer._SHORT_OK[0] is None and not self._check_short(bm, nbv, out):
+                dealloc(out)
+                return self._candidates_padded(bm, nbv)
             return out
+        return self._candidates_padded(bm, nbv)
+
+    def _candidates_padded(self, bm, nbv: int) -> ttnn.Tensor:
+        """the short-history path before F-S10: slice the first nbv block maxes, bf16, pad with -inf to ctopk, top ctopk"""
         sl = ttnn.slice(
             bm, [0, 0, 0, 0], [1, 1, self.sq, nbv], memory_config=DRAM, sub_core_grids=sub_cores(bm)
         )  # fewer blocks than k: pad -inf
