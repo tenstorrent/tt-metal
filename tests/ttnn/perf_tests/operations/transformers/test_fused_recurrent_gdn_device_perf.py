@@ -74,18 +74,18 @@ class Expected:
     ops_per_call: int
 
 
-# Blackhole, Release build with the profiler. Taken on a P100 on 2026-11-30 with the op as on #67726 (one program per
-# call); the first run on the CI runner class may move them within the margin or beyond, and then sets them.
+# Blackhole P150b, Release build with the profiler. Taken on the device-perf CI runner on 2026-12-03, with the op as
+# on main (one program per call). On a P100 b8_hv12_t1 takes 41.88, which is outside the margin.
 EXPECTED_BLACKHOLE = {
-    "b1_hv12_t1": Expected(program_us=18.23, chain_us=18.23, ops_per_call=1),
-    "b1_hv12_t1_bf16_norm": Expected(program_us=21.27, chain_us=21.27, ops_per_call=1),
-    "b8_hv12_t1": Expected(program_us=41.88, chain_us=41.88, ops_per_call=1),
-    "b1_hv6_t1": Expected(program_us=14.99, chain_us=14.99, ops_per_call=1),
-    "b1_hv32_t1": Expected(program_us=23.81, chain_us=23.81, ops_per_call=1),
-    "b1_hv24_t1": Expected(program_us=21.57, chain_us=21.57, ops_per_call=1),
-    "b1_hv12_t4": Expected(program_us=44.63, chain_us=44.63, ops_per_call=1),
-    "b1_hv12_t8": Expected(program_us=78.92, chain_us=78.92, ops_per_call=1),
-    "b1_hv12_t12": Expected(program_us=113.10, chain_us=113.10, ops_per_call=1),
+    "b1_hv12_t1": Expected(program_us=18.18, chain_us=18.18, ops_per_call=1),
+    "b1_hv12_t1_bf16_norm": Expected(program_us=21.18, chain_us=21.18, ops_per_call=1),
+    "b8_hv12_t1": Expected(program_us=38.96, chain_us=38.96, ops_per_call=1),
+    "b1_hv6_t1": Expected(program_us=15.00, chain_us=15.00, ops_per_call=1),
+    "b1_hv32_t1": Expected(program_us=23.67, chain_us=23.67, ops_per_call=1),
+    "b1_hv24_t1": Expected(program_us=22.42, chain_us=22.42, ops_per_call=1),
+    "b1_hv12_t4": Expected(program_us=44.64, chain_us=44.64, ops_per_call=1),
+    "b1_hv12_t8": Expected(program_us=79.02, chain_us=79.02, ops_per_call=1),
+    "b1_hv12_t12": Expected(program_us=113.35, chain_us=113.35, ops_per_call=1),
 }
 
 
