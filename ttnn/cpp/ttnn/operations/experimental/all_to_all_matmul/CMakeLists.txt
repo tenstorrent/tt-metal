@@ -33,7 +33,14 @@ target_sources(
         ${TTNN_OP_EXPERIMENTAL_ALL_TO_ALL_MATMUL_SRCS}
 )
 
-target_link_libraries(ttnn_op_experimental_all_to_all_matmul PRIVATE TT::Metalium PUBLIC TTNN::Core)
+target_link_libraries(
+    ttnn_op_experimental_all_to_all_matmul
+    PRIVATE
+        TT::Metalium
+        TTNN::Ops::CCL
+    PUBLIC
+        TTNN::Core
+)
 
 install(
     TARGETS
