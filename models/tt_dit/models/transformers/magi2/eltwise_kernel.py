@@ -338,3 +338,40 @@ def mask_kcat(x: ttnn.Tensor, masks: list[ttnn.Tensor]) -> ttnn.Tensor:
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
     program.custom_program_hash = phash
     return ttnn.generic_op(io, program)
+
+
+def patch_rows(dst: ttnn.Tensor, src: ttnn.Tensor, n0: int, d0: int, d1: int) -> ttnn.Tensor:
+    """a46: in place, dst's row-tiles d0 .. d0 + n0 - 1 = src's row-tiles 0 .. n0 - 1 and dst's row-tiles d1 .. =
+    src's row-tiles n0 .. (both [1, 1, R, C], same dtype, tiled, interleaved, same C). Returns dst."""
+    assert src.dtype == dst.dtype and src.layout == ttnn.TILE_LAYOUT and dst.layout == ttnn.TILE_LAYOUT
+    assert not src.memory_config().is_sharded() and not dst.memory_config().is_sharded()
+    C = dst.padded_shape[-1]
+    assert src.padded_shape[-1] == C and list(src.padded_shape)[:2] == [1, 1] and list(dst.padded_shape)[:2] == [1, 1]
+    ct, rts = C // TILE, src.padded_shape[-2] // TILE
+    page = {ttnn.bfloat16: BF16_TILE, ttnn.float32: F32_TILE}[dst.dtype]
+    device = dst.device()
+    batch = 8
+    key = ("patch_rows", id(device), ct, rts, n0, d0, d1, str(dst.dtype)) + tuple(
+        t.memory_config().buffer_type for t in [src, dst])
+    hit = _PROGRAMS.get(key)
+    if hit is None:
+        grid = device.compute_with_storage_grid_size()
+        total = rts * ct
+        _, cores = _plan(total, grid)
+        wd = _work_defines(total, grid)
+        cbs = [_cb(cores, KC_RAW, batch, dst.dtype, page)]
+        ct_args = [KC_RAW, ct, n0, d0, d1, batch]
+        for t in (src, dst):
+            ct_args += ttnn.TensorAccessorArgs(t).get_compile_time_args()
+        kernels = [
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "a46_patch_rows.cpp"), core_ranges=cores,
+                                  compile_time_args=ct_args, runtime_args=ttnn.RuntimeArgs(),
+                                  common_runtime_args=[0, 0], config=ttnn.ReaderConfigDescriptor(), defines=wd),
+        ]  # fmt: skip
+        phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686346 << 32)
+        hit = _PROGRAMS[key] = (kernels, cbs, phash)
+    kernels, cbs, phash = hit
+    kernels[0].common_runtime_args = [src.buffer_address(), dst.buffer_address()]
+    program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    program.custom_program_hash = phash
+    return ttnn.generic_op([src, dst], program)

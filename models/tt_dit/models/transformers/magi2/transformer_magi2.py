@@ -2648,6 +2648,9 @@ class PreviewSequencePair:
         self.segments = [(0, r0, first.n), (r0, r0 + r1, second.n)]
         cat = lambda a, b: ttnn.concat([a, b], dim=2)  # noqa: E731  (per device: its rows of each)
         self.masks = ModalityMasks(cat(a, b) for a, b in zip(first.masks, second.masks))
+        t0, t1 = getattr(first.masks, "tail", None), getattr(second.masks, "tail", None)
+        if t0 and t1:  # a46 (MODSPLIT): each sequence's tail row-tiles, the second's after the first's rows
+            self.masks.tail = [t0[0], (r0 // 32 + t1[0][0], r0 // 32 + t1[0][1])]
         if getattr(first.masks, "onehot", None) is not None and getattr(second.masks, "onehot", None) is not None:
             self.masks.onehot = cat(first.masks.onehot, second.masks.onehot)
         if getattr(first.masks, "bf16", None) is not None and getattr(second.masks, "bf16", None) is not None:
