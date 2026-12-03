@@ -1,0 +1,76 @@
+RULE-1244.txt  --  task #1244, written 08:15 PST 2026-12-03, before the CPU step and before any new clip.
+Not rewritten after a result. A later remark goes below the last line, dated, and changes no clause.
+
+0. WHAT IS REUSED
+tt-project/t1226/RULE-EXT.txt is reused unchanged (sha256 3a00bdcc82063ad5bd46ddd64c819f99f4c14207d945f6fdbb1d42d54dbcb5e5):
+clause 1 LEVEL, 2 TONE (RULE-TONE.txt clause g), 3 VISIBLY SOFT, 4 JOINS (limit ex4 2.01, ex6 1.89), 5 control.
+Measures as there: D = detail of a frame as a share of the stream's first picture's (tt-project/t1215/stat8.py), tone
+columns by tt-project/t1220/tone1220.py, on the served export (x264 veryfast crf 17, no sharpen) made from our own
+lossless blx04 frames.
+
+Chains of this task (base H3 + LightX2V as served, 4 forwards, pin as sent, 10 s, 1344x768):
+  F = ex6, the new arm, clips 1-8, seeds 44-51. Clip 1 is task #1226's as-served clip 1 (lxhc-ex6_a-k1), so F starts
+      from the same noise and the same fed-back frame as task #1226's chains B (as served) and C (its pick).
+  G = ex4, the new arm, clips 1-8, seeds 44-51. Clip 1 is the as-served clip 1 (lxhc-a-k1), the same as task #1205's
+      as-served chain and pick chain.
+Controls come from the records and are not rendered again: B and C (ex6), task #1205's as-served and pick chains (ex4).
+
+S. HOW A STREAM THAT CHANGES SCENE IS READ (ex6; any chain whose last frames do not all show one scene)
+Why: D and the tone columns compare a last frame with the stream's first picture or with clip 1's last frame. When the
+frames show different scenes the comparison mixes content with drift: on B the mountains read D 0.42 at clip 1 and
+the stone building 0.92 at clip 2, before any drift could build up.
+S1 scene labels. Each clip's last frame gets a label by look at its still (what the frame shows: "mountains",
+   "building", ...), set before a number of the new chain is read against a clause. A frame caught between two scenes
+   is "mixed" and stays out of the per-scene reads (reported). B and C alternate: mountains at clips 1, 3, 5, 7, the
+   building at 2, 4, 6, 8; if F's stills show another pattern the labels follow F's stills and this is said.
+S2 LEVEL on such a stream: for every scene that ends at least two clips, the last such clip's D within 0.8 .. 1.25 of
+   the first such clip's D; and no clip above 1.6 (as written). The clause passes only if every such scene passes.
+   The as-written figure (clip 8 against clip 1) is reported beside it and not judged. A scene whose two clips are
+   fewer than 4 clips apart is reported as a short read. No scene ends two clips: clause 1 is not readable and the
+   chain cannot be said to hold.
+S3 TONE on such a stream: clause (g)'s bands (luma mean within 8 levels, spread within 10%, saturation within 10%,
+   shares under 24 and over 232 within 3 points each; raw luma, net of the grab beside it) between the first and the
+   last clip of every scene that ends at least two clips. Passes only if every such scene passes. The as-written
+   figure (clip 1 to clip 8) is reported beside it and not judged.
+S4 VISIBLY SOFT: as written, by look at the stills (whole frame and 1:1 crops). The first-pass flags of clause 3 mix
+   content with detail here, so they only order the look; one flag is added: a clip whose last-frame D is under 0.8
+   of the first clip of the same scene. A flagged clip is looked at beside B's clip of the same number (same noise).
+   The look decides, and who looked (a model, at stills; nobody at the motion unless said) is written with it.
+S5 JOINS: as written (ex6 limit 1.89).
+The per-scene read applied to the rows on record, as a check of the read itself (these are old rows, not results of
+the new arm): B mountains 0.42 0.40 0.56 1.14 (last/first 2.71), building 0.92 1.06 1.11 1.29 (1.40): level NO, as
+its look says (it runs away). C mountains 0.42 0.43 0.46 0.55 (1.31), building 0.89 0.68 1.01 0.64 (0.72): level NO,
+and its soft clips 4 and 8 are the building's 0.68 and 0.64.
+
+HOLDS = F passes 1 (as S2), 2 (as S3), 3 (as S4) and 4, and G passes 1, 2, 3 and 4 as written in RULE-EXT.txt (ex4
+does not change scene; if G's stills show that it does, G is read as F is). A miss is reported with its numbers,
+never rounded into a pass. The proposal goes to sulphur only if both hold; else the rows and what fails.
+
+C. THE CPU STEP (step 2), ITS CANDIDATES AND ITS GO CHECK, fixed before it runs
+All candidates keep the rest of task #1226's pick: the treatment is on the conditioning picture of a fed-back frame
+only, the frame-0 pin stays the picture as sent, and after the tone step the detail is levelled to 0.85 of the first
+picture's (sigma 3; it only lowers).
+  (0) full match: the pick as it is (the arm that failed on ex6). Shown for comparison.
+  (a) capped match: the pick's tone match with its three corrections clamped: mean offset to -5 .. +5 levels, luma
+      gain to 0.9 .. 1.1, colour gain to 0.9 .. 1.1. Where no clamp bites it is the pick, pixel for pixel.
+  (b1) previous reference: the full match, but to the start picture (as sent) of the clip whose last frame is fed
+      back, not to the first picture.
+  (b2) reset when far: if the full match to the current reference would need more than the cap of (a) on any of the
+      three, no tone match on that hop and this frame (as sent) becomes the reference; else the full match.
+Frames: every kept fed-back frame of ex6 (B: lxhc-ex6_a-k1..k7.client.png; C: lxhc-ex6_mlev085-k2..k7.client.png) and,
+for the carry-over, of ex4 (task #1205: lxhc-a-k1.client.png and lxhc-mlev085-k2..k7.client.png).
+A candidate FITS when both are true:
+  F1 (ex6, it does not do what made C's clips soft): on every kept ex6 fed-back frame the picture it would feed to
+     the model stays inside clause (g)'s bands of the frame as fed back: luma mean within 8 levels, spread within
+     10%, saturation within 10%, shares under 24 and over 232 within 3 points each. (Read on the picture after the
+     tone step, before the levelling: the levelling is the pick's own and is not what is tested.)
+  F2 (ex4, the result on record carries over): on every kept ex4 fed-back frame of task #1205's pick chain the
+     picture it would feed differs from the pick's kept start picture by at most 1 level of mean luma, 1% of spread
+     and 1% of saturation.
+The CPU step cannot run the loop (a treated picture changes the next clip), so FITS is a go check, not a result.
+Size order, smallest first: (a), (b2), (b1). (a) changes only how far an existing step may go: no new state, no new
+decision, and it moves smoothly with the input. (b2) adds a decision that switches the tone step off and a reference
+that changes during the stream. (b1) needs a new reference picture on every hop.
+PICK = the smallest candidate that fits. No candidate fits: no device job, and this is the hand-off.
+If the pick misses on ex6 after its render and another candidate fits, that candidate may be rendered on ex6 inside
+the task's cap (4 blx04 jobs, 40 box-minutes in all), and on ex4 only if it holds on ex6; whether it was is said.
