@@ -4,7 +4,7 @@
 """PACKED=on (PB.3, owner 2026-11-19; bringup/PACKED_DESIGN.md): the packed chunk on the device.
 
 A packed chunk holds up to GLUED_SEGS segments, each continuing its own slot. The token-wise steps of a layer (engram,
-mHC, norms, the MoE, the residuals) run once over all rows, exactly as today. PB.9G (OWNER 2026-11-21, PACKED_CHIPS=on):
+mHC, norms, the MoE, the residuals) run once over all rows, exactly as today. PB.9G (OWNER 2026-11-21):
 every packed chunk runs on CHIP-ALIGNED LANES (tt/packed.GluedChunk(align = rows a chip): each segment owns whole
 chips) and its attention steps (q_a, kv, compressor, indexer, attention) run ONCE a layer over every segment
 (tt/packed_glued.GluedCall: each chip at its own segment's positions, slot caches and history; per-chunk tables
@@ -12,8 +12,8 @@ derived on the device from the chunk header, tt/glued_derive.py). A lone segment
 today's chunk, bit for bit. Per segment the model's per-chunk fields (``FIELDS``: write_start, skip / snapshot flags,
 the prefetch markers) and its active slot state are switched in (``enter`` / ``leave``), and each segment >= 1 reads
 its own history-gather and index-key buffers (``bind``: all segments' buffers resident at once, owner 2026-11-19),
-bound to the segment's slot caches for this chunk only. PACKED_CHIPS=off: PB.9X's back-to-back glued layout through
-the same one call. The fixed 2048-row lanes (PB.3's lane moves) and path (b) (PB.7's per-segment row moves) are
+bound to the segment's slot caches for this chunk only. PB.9X's back-to-back glued layout (PACKED_CHIPS=off, CU.3:
+bringup/REMOVED.md), the fixed 2048-row lanes (PB.3's lane moves) and path (b) (PB.7's per-segment row moves) are
 removed: a chunk the one call cannot run raises.
 """
 
@@ -46,12 +46,6 @@ def glued_on() -> bool:
     return settings.get("PACKED_GLUED") == "on"
 
 
-def chips_on() -> bool:
-    """PB.9G PACKED_CHIPS=on (its only value since CU.1, which removed PB.9X's back-to-back glued layout): every
-    packed chunk on chip-aligned lanes (each segment owns whole chips; tt/packed.GluedChunk(align = rows a chip))."""
-    return True
-
-
 STATS = {"onecall": 0, "trivial": 0, "fallback": 0}  # PB.9G: packed chunks by path since load (fallback: none exists;
 # a chunk the one call cannot run raises, so it stays 0: the walls / no-rebuild record it as packed_fallback_chunks*)
 CHIP_ROWS = [0]  # rows a chip of the loaded model's chunk (TtDS41Model: chunk / (SP TP)); as_run_desc's default
@@ -66,20 +60,20 @@ def chip_rows(desc, mesh=None) -> int:
 
 
 def as_run_desc(desc, mesh=None):
-    """The descriptor a chunk runs as. PB.9G (OWNER 2026-11-21): every packed chunk is a glued chunk; with
-    PACKED_CHIPS=on its segments sit on chip-aligned lanes (each segment its own whole chips, starts and lengths
-    multiples of the rows a chip, its last chip padded; GluedChunk.align), off: back to back (PB.9X). A fixed-lane header
+    """The descriptor a chunk runs as. PB.9G (OWNER 2026-11-21): every packed chunk is a glued chunk on chip-aligned
+    lanes (each segment its own whole chips, starts and lengths multiples of the rows a chip, its last chip padded;
+    GluedChunk.align). A fixed-lane header
     (tt/packed.ChunkDescriptor) with more than one lane is the glued chunk of its live segments in lane order (the
     fixed 2048-row lane path is removed); a one-lane header is today's single-request chunk."""
     if getattr(desc, "glued", False):
         assert glued_on(), "a glued chunk needs PACKED_GLUED=on"
-        return desc.aligned(chip_rows(desc, mesh) if chips_on() else 0)
+        return desc.aligned(chip_rows(desc, mesh))
     if desc.lanes > 1:
         if not glued_on():
             raise ValueError(
                 "PB.9G: the fixed 2048-row lane path is removed; a packed header runs as a glued chunk (PACKED_GLUED=on)"
             )
-        g = desc.as_glued(settings.get("PREFILL_END"), align=chip_rows(desc, mesh) if chips_on() else 0)
+        g = desc.as_glued(settings.get("PREFILL_END"), align=chip_rows(desc, mesh))
         return desc if g is None else g
     return desc
 
@@ -193,13 +187,9 @@ class MoEPadSpan:
 
 
 def moe_pad_on() -> bool:
-    """PACKED_MOE=on (call-time, bringup/hooks.py batch_call_settings), on the MoE block that takes a padded chunk
-    (MOE_IMPL=block, MOE_BLOCK_SRC=block: tt/moe_block_v2_adapter; the other MoE paths run every row as off)."""
-    return (
-        settings.get("PACKED_MOE") == "on"
-        and settings.get("MOE_IMPL") == "block"
-        and settings.get("MOE_BLOCK_SRC") == "block"
-    )
+    """PACKED_MOE=on (call-time, bringup/hooks.py batch_call_settings): the MoE block takes a padded chunk
+    (tt/moe_block_v2_adapter, the model's only MoE path since CL.1)."""
+    return settings.get("PACKED_MOE") == "on"
 
 
 class PackedChunk:
@@ -420,16 +410,14 @@ def warm_glued_chunks(chunk: int, slots: list, max_seq: int, mesh=None, replay: 
     PB.6L's range-gather pieces of the longest histories), an encoder replay (PB.9G: in the one call). So: for every
     segment count n, a chunk of fresh requests and one of continued requests (histories of 2 (k + 1) chunks), the last
     segment 17 rows short; continued chunks whose segments are all replays (write_start = start + 128); exact ones
-    near the slot's end; a chunk with a 1-token and an idle segment. PACKED_CHIPS=on: every segment on whole chips
+    near the slot's end; a chunk with a 1-token and an idle segment. Every segment on whole chips
     (lengths up to its share of the chips). ``slots``: distinct serving slots (as many as GLUED_MAX, else fewer counts).
     Each chunk's segments fit ``max_seq`` (else the chunk is skipped)."""
     from .packed import GLUED_MAX, GluedChunk, Segment
 
     out = []
-    align = chip_rows(GluedChunk(chunk, (Segment(0, 0, 1),)), mesh) if chips_on() else 0
-    n_max = min(GLUED_MAX, len(slots))
-    if align:
-        n_max = min(n_max, chunk // align)
+    align = chip_rows(GluedChunk(chunk, (Segment(0, 0, 1),)), mesh)
+    n_max = min(GLUED_MAX, len(slots), chunk // align)
     far = (max_seq - 2 * chunk) // 64 * 64  # (the longest histories: PB.6L's range-gather pieces start there)
     hs = ("fresh", "cont", "replay") if replay else ("fresh", "cont")  # (replay: DECODER_SKIP=decode only)
     kinds = [(n, h, odd) for n in range(1, n_max + 1) for h in hs for odd in (True,)]

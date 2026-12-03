@@ -63,9 +63,7 @@ class TtWindowKv:
         self.k0, self.k1 = proj.cols["wkv"]
         width = self.k1 - self.k0
         assert kv_norm.numel() == width and rope.half * 2 == rope_dim, (kv_norm.shape, width, rope.half, rope_dim)
-        # ROPE_IMPL=on (P.17): checkpoint order, kv_norm writing the bf16 the stock rope reads
-        self.stock = rope.stock
-        assert self.stock
+        # ROPE_IMPL (P.17): checkpoint order, kv_norm writing the bf16 the stock rope reads
         self.norm = TtDistributedRmsNorm(mesh, kv_norm.float(), eps, split=False, dtype=ttnn.bfloat16)
 
     def from_proj(self, p: ttnn.Tensor, start: int) -> ttnn.Tensor:

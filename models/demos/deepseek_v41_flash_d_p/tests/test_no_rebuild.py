@@ -97,7 +97,7 @@ KINDS = ("aligned", "steady", "resumed", "partial", "pulled", "acks_only", "stea
 # PB.9C: the packed paths' pool (slots SLOTS .. SLOTS + PACKED_SLOTS - 1: compile's glued warm-up takes 0..5, the single
 # draws 1..8, the on / off comparison 9, 10)
 PACKED_SLOTS = 9
-# PB.9G (chip-aligned lanes, PACKED_CHIPS=on): one path a layout; every chunk runs the one-call glued path
+# PB.9G (chip-aligned lanes): one path a layout; every chunk runs the one-call glued path
 PACKED_PATHS = (
     ("lanes4x2k", (2048,) * 4),  # four 2048-token requests, 8 chips each
     ("lanes4x1600s", (1600,) * 4 + (1024,)),  # four 1600 (7 chips each) + a 1024-row split piece (4 chips)
@@ -429,7 +429,7 @@ def _packed_path(runtime, kv, mesh, text, path: str, lens, hi: int) -> dict:
                     "ids_uploads": uploads.n - v0,
                 }
                 rows.append(row)
-                print(f"NO_REBUILD {path} (PACKED_CHIPS={settings.get('PACKED_CHIPS')}) {row}", flush=True)
+                print(f"NO_REBUILD {path} {row}", flush=True)
         pb.print(f"no_rebuild {path}")
         builds = (cache_entries(mesh) - e0) + (pc.n - p0)
     ok = int(builds == 0)
@@ -440,8 +440,8 @@ def _packed_path(runtime, kv, mesh, text, path: str, lens, hi: int) -> dict:
     metrics.record(f"no_rebuild_rows_{path}", rows)
     metrics.record(f"no_rebuild_probe_{path}", pb.summary(20))
     print(
-        f"NO_REBUILD {path}: {'PASS' if ok else 'FAIL'} ({builds} builds after warm-up in {nch} fresh chunks; "
-        f"PACKED_CHIPS={settings.get('PACKED_CHIPS')}); probe {pb.summary(8)}",
+        f"NO_REBUILD {path}: {'PASS' if ok else 'FAIL'} ({builds} builds after warm-up in {nch} fresh chunks); "
+        f"probe {pb.summary(8)}",
         flush=True,
     )
     return {"builds": int(builds), "pass": ok, "rows": rows}

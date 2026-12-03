@@ -37,17 +37,7 @@ import ttnn
 from . import ccl, host_alloc
 from . import mm_configs as mm
 from .ccl import dealloc
-from .common import (
-    DRAM,
-    TP_AXIS,
-    act_dtype,
-    attn_compute_config,
-    bf16_activations,
-    dense_dtype,
-    gemm_dtype,
-    gemm_input,
-    tp_sum,
-)
+from .common import DRAM, TP_AXIS, act_dtype, attn_compute_config, dense_dtype, gemm_dtype, gemm_input, tp_sum
 from .cores import from_torch
 from .norm import TtDistributedRmsNorm
 
@@ -113,7 +103,7 @@ class TtAttnInProj:
         )
         # BF16_ACTIVATIONS=on (P.20): the exchanged [wq_a | wkv] output stays bf16 (the GPU code's fp8 GEMM writes
         # bf16); q_norm / kv_norm read it in place
-        out = tp_sum(self.mesh, part, fp32=not bf16_activations())
+        out = tp_sum(self.mesh, part, fp32=False)
         dealloc(part)
         return out
 

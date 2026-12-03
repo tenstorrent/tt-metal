@@ -276,7 +276,7 @@ def test_dram(mesh_device):
         "layers": len(layers),
         "mesh": list(mesh.shape),
         "per_chip_source": dram.source,
-        "settings": {k: settings.get(k) for k in ("EXPERTS_IMPL", "MOE_IMPL", "ENGRAM_TABLE", "WINDOW_KV_FORMAT")},
+        "settings": {k: settings.get(k) for k in ("EXPERTS_IMPL", "ENGRAM_TABLE", "WINDOW_KV_FORMAT")},
     }
     print(f"[dram] {rec}")
     b0 = dram.max()

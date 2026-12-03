@@ -13,7 +13,6 @@ compute config, scale 1, k_chunk 128, 11 x 10 max_grid), random inputs from fixe
     kvw_bf16      a compressed layer: BF16 history + bf16 kv_window (KV_WINDOW), [window 128 | top-k 512] lists
     row_bfp4      ROW_BFP4 history records (ttnn.bringup.ckv_bfp4) + bf16 kv_window
     lanes_map     ROW_BFP4 + kv_lanes (4 lanes, chip c reads lane c % 4) + kv_lane_map_runtime (PB.9G)
-    lanes_rows    ROW_BFP4 + kv_lanes + kv_lane_rows (each chip's query rows split over two lanes, PB.7B)
 Partial windows (the first query rows of a chunk at start < 128) and top-k sentinel tails of every length class are
 in every list. Checks: every chip vs a float64 torch golden on the values the device reads (the bfp4-rounded history
 for ROW_BFP4), metric sdpa_rel_<form> (rel L2, worst chip; a sanity bound, not a gate); 3 calls bit-identical
@@ -50,7 +49,6 @@ BATCH_ITEM_VARS = ("SDPA_DUMP", "SDPA_BASE", "SDPA_REPS", "SDPA_FORMS", "SDPA_RO
 K_DIM, WIN, TOPK_TOTAL, KC = 512, 128, 640, 128
 HIST = 8192  # history rows of the table (any count: interleaved kv keeps T out of the program key)
 LANES = 4
-KV_ROWS_WORDS = 17
 SANITY_REL = 0.05  # garbage detector only (bf16 attention lands ~0.003-0.01 from float64)
 
 
@@ -115,7 +113,7 @@ def test_sdpa_resync(mesh_device):
     from models.demos.deepseek_v41_flash_d_p.tt.cores import max_grid
 
     assert SDPA_K_CHUNK == KC
-    forms = os.environ.get("SDPA_FORMS", "win_bf16,kvw_bf16,row_bfp4,lanes_map,lanes_rows").split(",")
+    forms = os.environ.get("SDPA_FORMS", "win_bf16,kvw_bf16,row_bfp4,lanes_map").split(",")
     layers = batch.run_layers(S, list(S.layers()), last_chunk=False)
     model = batch.device_model(S, mesh_device, layers, lm_head=False)
     mesh = model.mesh
@@ -169,11 +167,6 @@ def test_sdpa_resync(mesh_device):
         ttnn.deallocate(tiles)
         recs.append(rec)
     lane_of_chip = [c % LANES for c in range(n)]
-    half = S_rows // 2
-    lane_rows = []
-    for c in range(n):  # rows [0, half) read lane (c + 1) % 4, [half, S) lane (c + 2) % 4
-        w = [2, half, (c + 1) % LANES, S_rows, (c + 2) % LANES]
-        lane_rows += w + [0] * (KV_ROWS_WORDS - len(w))
 
     common = dict(scale=1.0, k_chunk_size=KC, compute_kernel_config=att.ckc, attention_sink=att.sink, max_grid=mg)
     BF16, ROW_BFP4 = ttnn.bringup.SparseKVFormat.BF16, ttnn.bringup.SparseKVFormat.ROW_BFP4
@@ -195,18 +188,6 @@ def test_sdpa_resync(mesh_device):
             kv_lane_map_runtime=True,
             **common,
         ),
-        "lanes_rows": lambda: ttnn.bringup.sparse_sdpa(
-            tq,
-            recs[0],
-            tit,
-            K_DIM,
-            kv_format=ROW_BFP4,
-            kv_window=tr,
-            kv_lanes=list(recs),
-            kv_lane_of_chip=lane_of_chip,
-            kv_lane_rows=lane_rows,
-            **common,
-        ),
     }
 
     def golden_for(form: str, chip: int):
@@ -216,11 +197,8 @@ def test_sdpa_resync(mesh_device):
             return _golden(q, region, hists[0], idx_t, sink)
         if form == "row_bfp4":
             return _golden(q, region, rounded[0], idx_t, sink)
-        if form == "lanes_map":
-            return _golden(q, region, rounded[lane_of_chip[chip]], idx_t, sink)
-        a = _golden(q[:, :, :half], region, rounded[(chip + 1) % LANES], idx_t[:, :, :half], sink)
-        b = _golden(q[:, :, half:], region, rounded[(chip + 2) % LANES], idx_t[:, :, half:], sink)
-        return torch.cat([a, b], 2)
+        assert form == "lanes_map", form
+        return _golden(q, region, rounded[lane_of_chip[chip]], idx_t, sink)
 
     reps = int(os.environ.get("SDPA_REPS", "8"))
     hashes: dict[str, str] = {}

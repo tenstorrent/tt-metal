@@ -168,17 +168,9 @@ def _has_lane_kv() -> bool:
 LANE_KV = [_has_lane_kv()]  # (a list: tests may switch it off for the copy path)
 
 
-def _has_map_runtime() -> bool:
-    """The sdpa fork's kv_lane_map_runtime option is built (PB.9G)."""
-    return "kv_lane_map_runtime" in (getattr(ttnn.bringup.sparse_sdpa, "__doc__", "") or "")
-
-
-def sdpa_lanes(
-    att, q_rm, bufs: list, lane_of_chip: list, index, window, lane_rows=None, map_runtime: bool = False
-) -> ttnn.Tensor:
-    """TtSparseAttention._sdpa's ROW_BFP4 + kv_window call (HISTORY_FORMAT=bfp4) with the fork's kv_lanes (PB.7B
-    ``lane_rows``: the fork's kv_lane_rows, each query row its own lane; PB.9G ``map_runtime``: the fork's
-    kv_lane_map_runtime, the lane map a runtime value: chip-aligned lanes, one segment a chip)."""
+def sdpa_lanes(att, q_rm, bufs: list, lane_of_chip: list, index, window) -> ttnn.Tensor:
+    """TtSparseAttention._sdpa's ROW_BFP4 + kv_window call (HISTORY_FORMAT=bfp4) with the fork's kv_lanes and (PB.9G)
+    kv_lane_map_runtime: the lane map a runtime value (chip-aligned lanes, one segment a chip)."""
     from .attention import SDPA_K_CHUNK
     from .cores import max_grid
 
@@ -197,8 +189,7 @@ def sdpa_lanes(
         max_grid=max_grid(),
         kv_lanes=list(bufs),
         kv_lane_of_chip=[int(v) for v in lane_of_chip],
-        **({} if lane_rows is None else {"kv_lane_rows": [int(v) for v in lane_rows]}),
-        **({"kv_lane_map_runtime": True} if map_runtime else {}),
+        kv_lane_map_runtime=True,
     )
 
 

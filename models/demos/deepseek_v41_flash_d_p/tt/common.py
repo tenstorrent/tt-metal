@@ -47,35 +47,15 @@ def gemm_input(x: ttnn.Tensor, out: ttnn.Tensor | None = None) -> ttnn.Tensor:
     return cast(x, gemm_dtype(), out)
 
 
-def bf16_activations() -> bool:
-    """BF16_ACTIVATIONS (P.20): the activations DeepSeek's GPU code keeps in bf16 are bf16 on the device (the only
-    path since CU.1, which removed the switch and its fp32 side)."""
-    return True
-
-
 def stream_dtype() -> ttnn.DataType:
-    """The mHC residual streams' dtype (block boundary, h_mid): bf16 under BF16_ACTIVATIONS=on, else fp32."""
-    return ttnn.bfloat16 if bf16_activations() else ttnn.float32
+    """The mHC residual streams' dtype (block boundary, h_mid): bf16 (BF16_ACTIVATIONS, P.20)."""
+    return ttnn.bfloat16
 
 
 def act_dtype() -> ttnn.DataType:
-    """The dtype of an activation the GPU code holds in bf16 (collapse, attn_norm, q_resid, projection outputs)."""
-    return ttnn.bfloat16 if bf16_activations() else ttnn.float32
-
-
-def attn_sp32() -> bool:
-    """Setting ATTN_SP32 (P.10, option A): the attention input steps (attn_norm, q_a, kv, compressor, indexer gates)
-    on the chip's own S/(SP TP) rows with whole hidden rows. Built on ATTN_SP32_PROJ=on, ROPE_IMPL=on and
-    NORM_IMPL=on (the stock rope, the fork norm). The only path since CU.1 (the switches removed)."""
-    return True
-
-
-def own_rows() -> bool:
-    """Setting OWN_ROWS (P.23): the residual / mHC streams on each chip's own S/(SP TP) rows with the whole hidden
-    [1, 1, S/(SP TP), 4 x H]. Built on ATTN_SP32 (the attention on those rows), MHC_FUSED and GLUE_FOLD (the fused mHC
-    programs) and the block MoE with its fused head (MoEOptions residual 'owners'). The only path since CU.1 (the
-    switches removed)."""
-    return True
+    """The dtype of an activation the GPU code holds in bf16 (collapse, attn_norm, q_resid, projection outputs):
+    bf16 (BF16_ACTIVATIONS, P.20)."""
+    return ttnn.bfloat16
 
 
 def cols_to_rows(mesh, t: ttnn.Tensor) -> ttnn.Tensor:
@@ -186,24 +166,12 @@ def fpu_weight(w: torch.Tensor) -> torch.Tensor:
     return torch.where(torch.isfinite(w), r.view(torch.float32), w)
 
 
-def tp_sum(mesh, t: ttnn.Tensor, how: str | None = None, exact: bool = False, fp32: bool = True) -> ttnn.Tensor:
-    """Sum ``t`` ([1, 1, R, W], fp32 TILE) over the TP axis, the result replicated on every chip of the row. Does not
-    consume ``t``. gather_add: the exact fp32 sum, bit-identical on every chip (K-30), by tt/ccl.py:tp_sum (CCL_IMPL
-    stock: all_gather on dim 1 + the TP slices added in mesh-column order on the SFPU; fabric: the bring-up fabric
-    reduce-scatter with its exact SFPU add + fabric all_gather). all_reduce: one CCL (FPU, ~TF32). ``exact``: never the
-    bf16 reduce-scatter of CCL_IMPL=fabric_bf16 (tt/ccl.py:tp_sum). ``fp32`` False: that bf16 reduce-scatter's result
-    stays bf16 (P.20)."""
+def tp_sum(mesh, t: ttnn.Tensor, exact: bool = False, fp32: bool = True) -> ttnn.Tensor:
+    """Sum ``t`` ([1, 1, R, W], fp32 TILE) over the TP axis, the result replicated on every chip of the row, by
+    tt/ccl.py:tp_sum (the bf16 fabric reduce-scatter + gather, or the exact gather_add where the fork does not fit).
+    Does not consume ``t``. ``exact``: never the bf16 reduce-scatter (tt/ccl.py:tp_sum). ``fp32`` False: that bf16
+    reduce-scatter's result stays bf16 (P.20)."""
     tp = mesh.shape[TP_AXIS]
     if tp == 1:
         return ttnn.clone(t, memory_config=DRAM)
-    assert how in (None, "gather_add"), how  # (HC_TP_SUM=all_reduce removed in CU.1)
     return ccl.tp_sum(mesh, t, exact=exact, fp32=fp32)
-
-
-def sum_cols(mesh, t: ttnn.Tensor, fp32: bool = True) -> ttnn.Tensor:
-    """The exact fp32 sum of ``t`` ([1, 1, R, H] fp32 TILE) over the TP axis, kept as the chip's hidden columns
-    [1, 1, R, H/TP] (the gather_add of ATTN_O_SUM / EXPERTS_SUM; tt/ccl.py:sum_cols). Does not consume ``t``.
-    ``fp32`` False (ATTN_GLUE=on, P.15): the bf16 reduce-scatter's result is returned as is (no cast to fp32)."""
-    if mesh.shape[TP_AXIS] == 1:
-        return ttnn.clone(t, memory_config=DRAM)
-    return ccl.sum_cols(mesh, t, fp32=fp32)

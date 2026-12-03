@@ -9,29 +9,14 @@ all fp32:
     gate_n = sigmoid(copysign(sqrt(max(|dot_n|, 1e-6)), dot_n))
     out_n = h_n + gate_n value                         the pending pre (DS41-3) passes through unchanged
 
-Per chip (r, c): the streams h [1, 1, S/SP, 4 x H/TP] fp32 (tt/layout.py, stream-major), engram_kv
-[1, 1, S/SP, 5 x H/TP] fp32 (tt/engram_kv.py: chip column c's hidden slice of the 4 keys and the value, so no reshard)
-and the pending pre [1, 1, S/SP, 4] (row-split, replicated over TP). Composition:
-
-    ttnn.multiply (fp32, SFPU)    h_n * w_n * key_n, h_n^2, key_n^2 over the chip's H/TP columns (w_n: the chip's
-                                  slice of q_weight * k_weight, fp32, built at load; bf16 x bf16 is fp32-exact)
-    ttnn.sum(dim=-1)              the 12 partial row sums; on fp32 with fp32_dest_acc_en this is the accurate SFPU
-                                  reduce (generic_reductions_nanobind.hpp: fast_and_approximate_mode=False), not the
-                                  FPU's TF32 read (K-30)
-    tt/common.py:tp_sum           [S/SP, 12] all_gather over axis 1 + SFPU ttnn.add in mesh-column order (exact fp32,
-                                  K-30; bit-identical on every chip of the row)
-    rsqrt / multiply / abs / maximum / sqrt / where(ltz) / sigmoid    the gate [S/SP, 4] (fp32 SFPU)
-    ttnn.addcmul                  h_n + value * gate_n per stream (fp32), then concat -> the new streams
-
-Output: (streams [1, 1, S/SP, 4 x H/TP] fp32, the pending pre as given). No host work in __call__; the only collective
-is the [S/SP, 12] fp32 exchange (plan.md swa_engram).
-
-MHC_FUSED=on (P.14): the 12 partial sums come from ONE ttnn.bringup.mhc_pre_xing_pack engram pass over h and the keys
-(exact fp32 SFPU; the weight row stored on 32 rows at load) as a tile-aligned [S/SP, 32] row, exchanged exactly
-(tp_sum exact=True), and the add is ONE ttnn.bringup.mhc_post(value, h, post=gate, comb=I) (X'_n = gate_n value + h_n:
-the identity comb's zero terms add exact zeros, so each output is round(h_n + round(gate_n value)), the addcmul's
-arithmetic), replacing the 4 h slices, 4 gate slices, 4 addcmul and the concat; the identity [S/SP, 16] is built at
-load (``rows``) or once per row count.
+Per chip (r, c): the streams h [1, 1, S/SP, 4 x H/TP] (tt/layout.py, stream-major), engram_kv [1, 1, S/SP,
+5 x H/TP] (tt/engram_kv.py: chip column c's hidden slice of the 4 keys and the value, so no reshard) and the pending
+pre (row-split, replicated over TP). MHC_FUSED (P.14): the 12 partial sums come from ONE
+ttnn.bringup.mhc_pre_xing_pack engram pass over h and the keys (exact fp32 SFPU; the weight row stored on 32 rows at
+load) as a tile-aligned [S/SP, 32] row, exchanged exactly (tp_sum exact=True), and the add is ONE
+ttnn.bringup.mhc_post(value, h, post=gate, comb=I) (X'_n = gate_n value + h_n: the identity comb's zero terms add
+exact zeros, so each output is round(h_n + round(gate_n value))); the identity [S/SP, 16] is built at load
+(``rows``) or once per row count. No host work in __call__.
 
 TINY_KERNELS=on (P.24, with OWN_ROWS=on: the pass's sums are the whole rows'): the pass also computes the gates (fork
 option engram_gate_eps: the _gate_math steps on the SFPU, bit-identical to the chain) into columns 12..15 of its row,
@@ -45,8 +30,8 @@ import torch
 import ttnn
 
 from .ccl import dealloc
-from .common import DRAM, TP_AXIS, compute_config, tp_sum
-from .cores import from_torch, max_grid
+from .common import DRAM, TP_AXIS, tp_sum
+from .cores import from_torch, init_caps, max_grid
 from .cores import maximum as cores_maximum
 from .cores import nonmm_grid, sub_cores, sub_cores_tiled
 from .layout import HC, row_split_to_device, streams_cols_to_chip_major
@@ -79,35 +64,25 @@ class TtEngramAdd:
         self.eps = float(eps)
         self.inv_h = 1.0 / float(hidden)
         self.inv_sqrt_h = float(hidden) ** -0.5
-        self.ckc = compute_config(mesh)
+        init_caps(mesh)  # (the mesh's core cap for sub_cores() / max_grid(), FIX.15)
         wt = (q_weight.float() * k_weight.float()).reshape(1, HC * hidden)  # the reference's fp32 product
         wt = streams_cols_to_chip_major(wt, hidden, tp)  # chip column c's [4 x H/TP] block (stream-major)
         dims = ((None, 3) if TP_AXIS == 1 else (3, None)) if not self.own_rows else (None, None)
-        self.weight = from_torch(
-            wt.reshape(1, 1, 1, HC * hidden).contiguous(),
+        # the engram mode of mhc_pre_xing_pack reads the weight row on all 32 rows of a tile
+        self.weight32 = from_torch(
+            wt.reshape(1, 1, 1, HC * hidden).expand(1, 1, 32, HC * hidden).contiguous(),
             dtype=ttnn.float32,
             layout=ttnn.TILE_LAYOUT,
             device=mesh,
             memory_config=DRAM,
             mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=tuple(mesh.shape), dims=dims),
         )
-        self.fused = True  # (MHC_FUSED=on, its only value since CU.1)
-        self.weight32 = None
-        if self.fused:  # the engram mode of mhc_pre_xing_pack reads the weight row on all 32 rows of a tile
-            self.weight32 = from_torch(
-                wt.reshape(1, 1, 1, HC * hidden).expand(1, 1, 32, HC * hidden).contiguous(),
-                dtype=ttnn.float32,
-                layout=ttnn.TILE_LAYOUT,
-                device=mesh,
-                memory_config=DRAM,
-                mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=tuple(mesh.shape), dims=dims),
-            )
         # TINY_KERNELS=on (P.24, OWN_ROWS: the pass's sums are the whole rows' sums): the engram pass also writes the
         # gates (mhc_pre_xing_pack engram_gate_eps) into columns 3n .. 4n-1 of its row; mhc_post reads them there
-        self.tiny = self.fused and self.own_rows
+        self.tiny = self.own_rows
         self.gate_col = GATE_COL if self.tiny else 0
         self._eye = {}  # rows per chip -> identity comb [1, 1, rows, 16] fp32 (row-split, TP-replicated)
-        if self.fused and rows:
+        if rows:
             self.eye(rows)
 
     def eye(self, rows: int) -> ttnn.Tensor:
@@ -119,11 +94,6 @@ class TtEngramAdd:
             e = torch.eye(HC, dtype=torch.float32).reshape(1, HC * HC).expand(rows * sp, HC * HC)
             t = self._eye[rows] = row_split_to_device(self.mesh, e.contiguous())  # (replicated over TP: any rows)
         return t
-
-    def _rowsum(self, t: ttnn.Tensor) -> ttnn.Tensor:
-        return ttnn.sum(
-            t, dim=-1, keepdim=True, compute_kernel_config=self.ckc, memory_config=DRAM, sub_core_grids=sub_cores(t)
-        )
 
     def _partials_fused(self, h: ttnn.Tensor, kv: ttnn.Tensor) -> ttnn.Tensor:
         """MHC_FUSED=on: the 12 exact partial sums [dot 0..3 | sum h^2 | sum k^2] of this chip's columns in ONE
@@ -139,8 +109,8 @@ class TtEngramAdd:
 
     def gates(self, h: ttnn.Tensor, kv: ttnn.Tensor) -> ttnn.Tensor:
         """[1, 1, R, 4] fp32 gate per stream, replicated over TP."""
-        rows, w = h.shape[-2], self.w
-        if self.fused and self.tiny:  # TINY_KERNELS=on (P.24): the gates from the engram pass itself (columns 12..15)
+        rows = h.shape[-2]
+        if self.tiny:  # TINY_KERNELS=on (P.24): the gates from the engram pass itself (columns 12..15)
             return ttnn.bringup.mhc_pre_xing_pack(
                 None,
                 h,
@@ -150,45 +120,7 @@ class TtEngramAdd:
                 max_grid=max_grid(),
                 engram_gate_eps=self.eps,
             )
-        if self.fused:
-            return self._gate_math(self._partials_fused(h, kv), rows)
-        hw = ttnn.multiply(
-            h, self.weight, dtype=ttnn.float32, memory_config=DRAM, sub_core_grids=sub_cores(h)
-        )  # h * (q_w k_w), all 4 streams
-        cols = []  # [dot_0..3 | ss_h 0..3 | ss_k 0..3] partials, each [R, 1]
-        sq_h, sq_k = [], []
-        for n in range(HC):
-            hn = ttnn.slice(
-                h, [0, 0, 0, n * w], [1, 1, rows, (n + 1) * w], memory_config=DRAM, sub_core_grids=sub_cores(h)
-            )
-            kn = ttnn.slice(
-                kv, [0, 0, 0, n * w], [1, 1, rows, (n + 1) * w], memory_config=DRAM, sub_core_grids=sub_cores(kv)
-            )
-            hwn = ttnn.slice(
-                hw, [0, 0, 0, n * w], [1, 1, rows, (n + 1) * w], memory_config=DRAM, sub_core_grids=sub_cores(hw)
-            )
-            p = ttnn.multiply(hwn, kn, dtype=ttnn.float32, memory_config=DRAM, sub_core_grids=sub_cores(hwn))
-            dealloc(hwn)
-            cols.append(self._rowsum(p))
-            dealloc(p)
-            p = ttnn.multiply(hn, hn, dtype=ttnn.float32, memory_config=DRAM, sub_core_grids=sub_cores(hn))
-            sq_h.append(self._rowsum(p))
-            dealloc(p)
-            p = ttnn.multiply(kn, kn, dtype=ttnn.float32, memory_config=DRAM, sub_core_grids=sub_cores(kn))
-            sq_k.append(self._rowsum(p))
-            dealloc(p)
-            dealloc(hn)
-            dealloc(kn)
-        dealloc(hw)
-        parts = cols + sq_h + sq_k
-        part = ttnn.concat(parts, dim=-1, memory_config=DRAM, sub_core_grids=sub_cores(parts))  # [1, 1, R, 12]
-        for t in parts:
-            dealloc(t)
-        if self.own_rows:
-            return self._gate_math(part, rows)
-        full = tp_sum(self.mesh, part)
-        dealloc(part)
-        return self._gate_math(full, rows)
+        return self._gate_math(self._partials_fused(h, kv), rows)
 
     def _gate_math(self, full: ttnn.Tensor, rows: int) -> ttnn.Tensor:
         """The gates from the exchanged partials [1, 1, R, >= 12] (consumed)."""
@@ -242,7 +174,6 @@ class TtEngramAdd:
         the pending pre, which attn_hc collapses with: DS41-3)."""
         # h bf16: BF16_ACTIVATIONS=on (P.20, MHC_FUSED=on): bf16 streams and keys, the gate sums fp32 on their exact
         # values (the fork's engram pass), the new streams bf16 (mhc_post: one rounding of the fp32 h + g v)
-        assert h.dtype == ttnn.float32 or self.fused, "bf16 streams need MHC_FUSED=on"
         rows, w = h.shape[-2], self.w
         assert h.shape[-1] == HC * w and kv.shape[-1] == (HC + 1) * w and kv.shape[-2] == rows, (h.shape, kv.shape)
         kv32 = (
@@ -256,67 +187,51 @@ class TtEngramAdd:
         )
         if kv32 is not kv:
             dealloc(kv32)
-        if self.fused:
-            row = None
-            if (
-                hc is not None
-                and collapse
-                and pre is not None
-                and pre.shape[-1] == HC * (HC + 2)
-                and h.dtype == ttnn.bfloat16
-                and value.dtype == ttnn.bfloat16
-            ):  # POST_COLLAPSE=on: the same pass also makes attn_hc's (hc, y)
-                out, srow, hcn, yn = ttnn.bringup.mhc_post(
-                    value,
-                    h,
-                    gate,
-                    self.eye(rows),
-                    stats_weight=hc.fn_t,
-                    compute_kernel_config=hc.post_cfg,
-                    post_col=self.gate_col,
-                    max_grid=max_grid(),
-                    **hc.collapse_kwargs(pre, rows, w, h.dtype),
-                )
-                dealloc(srow)
-                row = hc.collapse_outputs(hcn, yn)
-            elif hc is not None:  # X'_n = gate_n value + h_n, and attn_hc's partial row of X'
-                out, row = ttnn.bringup.mhc_post(
-                    value,
-                    h,
-                    gate,
-                    self.eye(rows),
-                    stats_weight=hc.fn_t,
-                    compute_kernel_config=hc.post_cfg,
-                    post_col=self.gate_col,
-                    max_grid=max_grid(),
-                )
-            else:
-                out = ttnn.bringup.mhc_post(
-                    value,
-                    h,
-                    gate,
-                    self.eye(rows),
-                    post_col=self.gate_col,
-                    max_grid=nonmm_grid(),  # P1.6d: no matmul (no stats)
-                )  # X'_n = gate_n value + h_n
-            dealloc(value)
-            dealloc(gate)
-            return out, pre, row
-        outs = []
-        for n in range(HC):
-            hn = ttnn.slice(
-                h, [0, 0, 0, n * w], [1, 1, rows, (n + 1) * w], memory_config=DRAM, sub_core_grids=sub_cores(h)
+        row = None
+        if (
+            hc is not None
+            and collapse
+            and pre is not None
+            and pre.shape[-1] == HC * (HC + 2)
+            and h.dtype == ttnn.bfloat16
+            and value.dtype == ttnn.bfloat16
+        ):  # POST_COLLAPSE=on: the same pass also makes attn_hc's (hc, y)
+            out, srow, hcn, yn = ttnn.bringup.mhc_post(
+                value,
+                h,
+                gate,
+                self.eye(rows),
+                stats_weight=hc.fn_t,
+                compute_kernel_config=hc.post_cfg,
+                post_col=self.gate_col,
+                max_grid=max_grid(),
+                **hc.collapse_kwargs(pre, rows, w, h.dtype),
             )
-            g = ttnn.slice(gate, [0, 0, 0, n], [1, 1, rows, n + 1], memory_config=DRAM, sub_core_grids=sub_cores(gate))
-            outs.append(ttnn.addcmul(hn, value, g, memory_config=DRAM))
-            dealloc(hn)
-            dealloc(g)
+            dealloc(srow)
+            row = hc.collapse_outputs(hcn, yn)
+        elif hc is not None:  # X'_n = gate_n value + h_n, and attn_hc's partial row of X'
+            out, row = ttnn.bringup.mhc_post(
+                value,
+                h,
+                gate,
+                self.eye(rows),
+                stats_weight=hc.fn_t,
+                compute_kernel_config=hc.post_cfg,
+                post_col=self.gate_col,
+                max_grid=max_grid(),
+            )
+        else:
+            out = ttnn.bringup.mhc_post(
+                value,
+                h,
+                gate,
+                self.eye(rows),
+                post_col=self.gate_col,
+                max_grid=nonmm_grid(),  # P1.6d: no matmul (no stats)
+            )  # X'_n = gate_n value + h_n
         dealloc(value)
         dealloc(gate)
-        out = ttnn.concat(outs, dim=-1, memory_config=DRAM, sub_core_grids=sub_cores(outs))
-        for t in outs:
-            dealloc(t)
-        return out, pre, None
+        return out, pre, row
 
 
 def build_engram_add(mesh, ck, cfg, layer: int, rows: int | None = None, own_rows: bool = False) -> TtEngramAdd:

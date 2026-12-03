@@ -71,10 +71,10 @@ _importlib.import_module(__package__ + ".history_gather")
 from . import ccl, cores, history_gather, host_alloc, index_keys
 from . import mm_configs as mm
 from .ccl import dealloc
-from .common import DRAM, SP_AXIS, TP_AXIS, attn_compute_config, bf16_activations, cast, tp_sum
+from .common import DRAM, SP_AXIS, TP_AXIS, attn_compute_config, cast, tp_sum
 from .cores import dm_grid, from_torch, max_grid, slice_write, sub_cores, sub_cores_tiled, to_rm, to_tile
 from .norm import TtDistributedRmsNorm
-from .rope import GluedStarts, RowsMemo, glued_slices, indexer_glue, pair_table, rope_stock, rot_mats
+from .rope import GluedStarts, RowsMemo, glued_slices, pair_table, rope_stock, rot_mats
 from .served import CacheSlab, alloc_served
 from .settings import settings
 
@@ -107,14 +107,14 @@ class CompressRope:
         rot = rope_table(freqs.float(), torch.arange(j) * ratio)  # complex64 [J, R/2]
         self.mesh, self.rows_max, self.half, self.ratio = mesh, j, freqs.numel(), ratio
         assert self.half % 32 == 0, f"rope half width {self.half} is not a tile multiple"
-        self.stock = True  # ROPE_IMPL=on (P.17): [J, R] bf16 pair tables for tt/rope.rope_stock (the only path, CU.1)
+        # ROPE_IMPL (P.17): [J, R] bf16 pair tables for tt/rope.rope_stock
         c2, s2 = pair_table(rot)
         self.width = 2 * self.half
         self.cos = _upload(mesh, c2.reshape(1, 1, j, self.width), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
         self.sin = _upload(mesh, s2.reshape(1, 1, j, self.width), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
         self.trans, _ = rot_mats(mesh)
         self.pairs = None
-        self.memo = RowsMemo(indexer_glue())  # INDEXER_GLUE=on (P.16): once per (g0, n) for every source layer
+        self.memo = RowsMemo()  # INDEXER_GLUE (P.16): once per (g0, n) for every source layer
 
     def free(self, *ts) -> None:
         """Release rows from ``rows``: freed unless memoized (INDEXER_GLUE=on)."""
@@ -1128,9 +1128,7 @@ class TtCompressor:
         self.full_rows = full_rows
         self.hd, self.idx = cfg.head_dim, cfg.index_dim
         assert ratio in (1, 2), ratio
-        # ROPE_IMPL=on (P.17): every weight in checkpoint order (the stock rope reads interleaved pairs)
-        self.stock = rope.stock
-        assert self.stock
+        # ROPE_IMPL (P.17): every weight in checkpoint order (the stock rope reads interleaved pairs)
         perm, permk = torch.arange(self.hd), torch.arange(self.idx)
         tp = mesh.shape[TP_AXIS]
         self.ckc = attn_compute_config(mesh)  # [wkv | wgate] and wk: ATTN_FIDELITY (P.7)
@@ -1145,16 +1143,12 @@ class TtCompressor:
         self.proj_w = _upload(mesh, w_t.reshape(1, 1, hidden, -1), ttnn.bfloat16, ttnn.TILE_LAYOUT, dims)
         # BF16_ACTIVATIONS=on (P.20, ROPE_IMPL=on): the normed latent written bf16 (the GPU code's norm(kv.to(dtype))),
         # read as is by the rope (ckv) and by wk, which writes bf16 too (the GPU code's bf16 wk)
-        self.bf16 = bf16_activations() and self.stock
-        self.norm = TtDistributedRmsNorm(
-            mesh, w["norm"].float()[perm], cfg.eps, split=False, dtype=ttnn.bfloat16 if self.bf16 else None
-        )
+        self.norm = TtDistributedRmsNorm(mesh, w["norm"].float()[perm], cfg.eps, split=False, dtype=ttnn.bfloat16)
         wk = w["wk"].float()[permk][:, perm].t().contiguous()  # [512 (latent, de-interleaved), 128]
         assert torch.equal(wk.bfloat16().float(), wk), "wk must be bf16-exact (as stored)"
         self.wk = _upload(mesh, wk.reshape(1, 1, self.hd, self.idx), ttnn.bfloat16, ttnn.TILE_LAYOUT)
         # ROPE_IMPL=on: k_norm writes the bf16 the stock rope reads (its last multiply's packer rounds once)
         self.k_norm = TtDistributedRmsNorm(mesh, w["k_norm"].float()[permk], cfg.eps, split=False, dtype=ttnn.bfloat16)
-        self.glue_partial = indexer_glue()  # P.16 (tt/ccl.tp_sum)
         self.pool_site = None  # TINY_KERNELS (P.24): pair_pool's load-time output site (tt/host_alloc.reserve_forks)
 
     def _mm(self, a: ttnn.Tensor, b: ttnn.Tensor, dtype=ttnn.float32) -> ttnn.Tensor:
@@ -1218,7 +1212,7 @@ class TtCompressor:
         else:
             # INDEXER_GLUE=on (P.16): the TP partial written in the CCL's partial dtype (bf16 under fabric_bf16: the
             # RS's input, q_a's choice, P.6), not fp32 + a typecast in tt/ccl.py
-            pdt = ccl.partial_dtype(self.mesh) if self.glue_partial else ttnn.float32
+            pdt = ccl.partial_dtype(self.mesh)
             part = self._mm(x, self.proj_w, dtype=pdt)
             p = tp_sum(self.mesh, part)
             dealloc(part)
@@ -1240,7 +1234,7 @@ class TtCompressor:
         ckv = rope_stock(lb, cos, sin, self.rope.trans)
         if lb is not latent:
             dealloc(lb)
-        kp = self._mm(latent, self.wk, dtype=ttnn.bfloat16 if self.bf16 else ttnn.float32)
+        kp = self._mm(latent, self.wk, dtype=ttnn.bfloat16)
         dealloc(latent)
         kn = self.k_norm(kp)
         dealloc(kp)

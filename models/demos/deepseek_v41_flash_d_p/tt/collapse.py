@@ -36,16 +36,15 @@ class TtHcCollapse:
     """Call with (streams [1, 1, R, n x w] fp32 or bf16, pre [1, 1, R, >= n] fp32); returns [1, 1, R, w] in the
     streams' dtype (bf16 streams: BF16_ACTIVATIONS=on, P.20). Consumes neither input."""
 
-    def __init__(self, n: int = HC, fused: bool | None = None):
+    def __init__(self, n: int = HC):
         self.n = n
-        self.fused = True if fused is None else bool(fused)  # (MHC_FUSED=on, its only value since CU.1)
 
     def __call__(self, x: ttnn.Tensor, pre: ttnn.Tensor) -> ttnn.Tensor:
         assert x.dtype in (ttnn.float32, ttnn.bfloat16) and pre.dtype == ttnn.float32, (x.dtype, pre.dtype)
         rows, w = x.shape[-2], x.shape[-1] // self.n
         assert x.shape[-1] == self.n * w and pre.shape[-1] >= self.n and pre.shape[-2] == rows, (x.shape, pre.shape)
         ng = self.n * (self.n + 2)
-        if self.fused and pre.shape[-1] == ng:
+        if pre.shape[-1] == ng:  # (the fused mixes' pre, MHC_FUSED's only form since CU.1)
             _, y = ttnn.bringup.mhc_pre_xing(pre, x, n=self.n, coefficients_given=True, max_grid=nonmm_grid())
             return y
         if x.dtype == ttnn.bfloat16:

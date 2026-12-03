@@ -32,7 +32,7 @@ from ttnn.bringup.grouped_matmul_ttnn import bank
 import ttnn
 from models.demos.common.bringup.core.metrics import record
 from models.demos.common.bringup.testing.harness import mesh_parametrize
-from models.demos.deepseek_v41_flash_d_p.tests.woa.test_woa_probe import _chips, _maxdiff, _rep, time_us
+from models.demos.deepseek_v41_flash_d_p.tests.woa.probe_common import _chips, _maxdiff, _rep, time_us
 from models.demos.deepseek_v41_flash_d_p.tt import mm_configs as mm
 from models.demos.deepseek_v41_flash_d_p.tt.common import act_dtype, attn_compute_config, gemm_dtype
 from models.demos.deepseek_v41_flash_d_p.tt.cores import max_grid

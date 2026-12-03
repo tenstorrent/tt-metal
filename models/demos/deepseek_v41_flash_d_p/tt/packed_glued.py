@@ -21,27 +21,23 @@ a per-ROW one:
                      its segment's carry block, ascending (today's lists, mapped)
     compressor       once; each segment's served writes through server-order index rows offset by its model row
                      ((d + off) mod S: the rows path (b)'s move put first), every segment in one row gather (PB.3K)
-    indexer          per-chip lanes of the one-call ring (ring_indexer_score_dsa lane_rows = R: each chip its own lane)
-                     in PASSES: pass p = each chip's p-th segment; a pass's segments in calls of <= 4 key buffers of
-                     one capacity (DS41-328); a chip whose pass segment starts inside it scores its query / gate /
-                     block-bias rows rolled so that segment's first row is row 0 (its lane start = that row's
-                     position: every causal offset >= 0); each call's top-k (per-chip valid length) and candidate pool
-                     copied back to the segment's rows (ChipRows) of one buffer of every row
-    sparse_sdpa      kv_lanes (each chip a lane buffer) in the same passes: pass p's rows read their segment's history
-                     buffer, the other rows only their window keys (their top-k part sentinel); pass outputs copied
-                     onto pass 0's rows of their segment (ChipRows)
+    indexer          per-chip lanes of the one-call ring (ring_indexer_score_dsa lane_rows = R: each chip its own lane);
+                     PACKED_GLUED_DYNAMIC=off: the segments in calls of <= MAX_BUFS key buffers of one capacity
+                     (DS41-328), each call's top-k and candidate pool copied back to the segment's rows (ChipRows);
+                     on: ONE call (lane_ranges), the copies by the derive's piece tables
+    sparse_sdpa      kv_lanes (each chip a lane buffer), the lane map a runtime value: ONE call
 
 Every row computes exactly the bytes path (b) computes for it (same keys in the same order, same scores, same top-k
 inputs and valid lengths, same served rows): the oracle (tests/packed/test_glued_oracle.py) with the switch on is
-bit-identical. PB.9G (OWNER 2026-11-21, PACKED_CHIPS=on, the shipped value): every packed chunk runs here on
+bit-identical. PB.9G (OWNER 2026-11-21): every packed chunk runs here on
 CHIP-ALIGNED LANES (tt/packed.GluedChunk(align = rows a chip): each segment owns whole chips from a chip's row 0), so
 every per-row argument above is a per-chip one: one pass, the ring's lane ranges one a chip, no phase rolls or keep
 copies (identity piece tables), sparse_sdpa by kv_lanes with the lane map a runtime value (sdpa fork
 kv_lane_map_runtime); encoder replay segments run here too (their served writes from write_start, ``_srv`` and the
 derive's srv rows; their window carry class 0). PB.7's path (b) and the fixed-lane path are removed: a chunk this path
 does not take (PREFILL_END=end, a box with fewer than 128 rows a chip, more than GLUED_SEGS segments, a replay without
-DECODER_SKIP=decode) raises (``glued_call_ok``). PACKED_CHIPS=off: PB.9X's back-to-back layout (a chip may hold rows of
-two segments: the passes, ChipRows and kv_lane_rows below).
+DECODER_SKIP=decode) raises (``glued_call_ok``). CU.3 removed PB.9X's back-to-back layout (PACKED_CHIPS=off: phase
+rolls, several passes a layer, kv_lane_rows; bringup/REMOVED.md).
 
 Per-chip tables (row pieces, index lists, keep masks, served-write index rows) are constants of the chunk's descriptor
 (the chunk header), made on the host and uploaded once a descriptor (cached), as PB.3A's per-tuple constants.
@@ -63,7 +59,6 @@ from .packed import GLUED_MAX
 from .packed_onecall import (
     ONE_RING,
     OneCall,
-    _has_map_runtime,
     _kbuf,
     _out,
     _own_extent,
@@ -81,17 +76,6 @@ RING_PIECES = 4  # ring pieces a segment (tt/window_send.RING_PIECES)
 MAX_PIECES = 8  # ChipRows: row pieces a table
 TABLE_WORDS = 32  # ChipRows: words a table (count + 3 x MAX_PIECES)
 N_TABLES = 64  # ChipRows: tables a chunk
-
-
-KV_ROWS_MAX = 8  # sparse_sdpa kv_lane_rows: row ranges a chip (the fork's KV_ROWS_MAX)
-
-
-def _has_lane_rows() -> bool:
-    """The sdpa fork's kv_lane_rows option is built (ttnn.bringup.sparse_sdpa's binding names it)."""
-    return "kv_lane_rows" in (getattr(ttnn.bringup.sparse_sdpa, "__doc__", "") or "")
-
-
-LANE_ROWS = [_has_lane_rows()]  # (a list: tests may switch it off for the passes)
 
 
 def _max_bufs() -> int:
@@ -142,8 +126,8 @@ def glued_call_ok(model, desc, segs: list) -> str | None:
         return "fewer than 128 rows a chip"
     if not ONE_RING[0]:
         return "the indexer fork's lanes ring is not built"
-    if getattr(desc, "align", 0) and int(desc.align) != model.chunk // (sp * tp):
-        return f"chip-aligned lanes of {desc.align} rows on a mesh of {model.chunk // (sp * tp)} rows a chip"
+    if int(getattr(desc, "align", 0)) != model.chunk // (sp * tp):  # (CU.3: chip-aligned lanes only)
+        return f"chip-aligned lanes of {getattr(desc, 'align', 0)} rows on a mesh of {model.chunk // (sp * tp)} rows a chip"
     for r in segs:
         if r.seg.replay and getattr(model, "skip_mode", None) != "decode":
             return "an encoder replay segment needs DECODER_SKIP=decode"
@@ -156,8 +140,8 @@ def glued_call_ok(model, desc, segs: list) -> str | None:
 class GluedGeo:
     """The rows of a glued chunk on a mesh: chip q (chip-linear r TP + c) holds model rows [q R, (q + 1) R); segment j
     (``segs[j]``, a computing tt/packed_device.SegRun, desc order) holds model rows [off[j], off[j] + rows[j]).
-    ``chip[q]`` = [(j, a, b)]: segment j's rows on chip q are its local rows [a, b), in row order; pass p of chip q =
-    its p-th entry."""
+    ``chip[q]`` = [(j, a, b)]: segment j's rows on chip q are its local rows [a, b) (chip-aligned lanes: at most one
+    entry a chip, from its row 0)."""
 
     def __init__(self, mesh, desc, segs: list):
         self.mesh = mesh
@@ -177,9 +161,10 @@ class GluedGeo:
                 self.chip[q].append((j, a, b))
         self.passes = max(1, max(len(c) for c in self.chip))
         self.align = int(getattr(desc, "align", 0))
-        if self.align:  # PB.9G (chip-aligned lanes): every chip holds at most one segment, from its first row
-            assert self.passes == 1, self.chip
-            assert all(o % self.R == 0 for o in self.off), (self.off, self.R)
+        # PB.9G (chip-aligned lanes, the only layout since CU.3): every chip holds at most one segment, from its row 0
+        assert self.align == self.R, f"chip-aligned lanes only (align {self.align}, {self.R} rows a chip)"
+        assert self.passes == 1, self.chip
+        assert all(o % self.R == 0 for o in self.off), (self.off, self.R)
         pieces = []  # (the rope rows of every model row in order: a segment's computed rows at its positions; pad rows
         # (PB.9G: a segment's last chip past its rows, an idle segment's chip; the tail) at positions 0.., never read)
         by_lane = {int(r.lane): (int(r.start), k) for r, k in zip(segs, self.rows)}
@@ -187,7 +172,7 @@ class GluedGeo:
             st, n = by_lane.get(k, (0, 0))
             if n:
                 pieces.append((st, n))
-            pad = (desc.ext(k) - n) if self.align else 0
+            pad = desc.ext(k) - n
             if pad:
                 pieces.append((0, pad))
         if self.used < self.chunk:
@@ -402,7 +387,7 @@ class ChipTables:
 class ChipRows:
     """One program: pages of ``src`` -> ``dst`` by a per-chip table of row pieces (ChipTables), every block (the dims
     before the rows) alike. Data movement only, COPY_CORES a chip. Not on the shipped path (PACKED_GLUED_DYNAMIC=off
-    or a phased pass, NC.7 BREADCRUMBS): P1.8 runs its descriptor through main's ttnn.generic_op (built a call, the
+    with several ring calls a layer, NC.7 BREADCRUMBS): P1.8 runs its descriptor through main's ttnn.generic_op (built a call, the
     table offset and byte count in its runtime args; the program cache keys its structure only)."""
 
     def __init__(self, mesh, src: ttnn.Tensor, dst: ttnn.Tensor, cst: ttnn.Tensor):
@@ -721,9 +706,9 @@ def _chip_u32(mesh, values: tuple) -> ttnn.Tensor:
 
 class Call:
     """One ring call of a glued layer's indexer: pass ``p``, segments ``js`` (<= MAX_BUFS, one key capacity), per chip
-    its segment (``assign``), its rows [a, b) of it (None: a filler chip, rows not kept) and the roll."""
+    its segment (``assign``), its rows [a, b) of it (None: a filler chip, rows not kept)."""
 
-    def __init__(self, geo: GluedGeo, p: int, js: list, roll: bool = True):
+    def __init__(self, geo: GluedGeo, p: int, js: list):
         self.p, self.js = p, list(js)
         self.assign, self.rows = [], []
         for q in range(geo.n):
@@ -734,61 +719,16 @@ class Call:
             else:
                 self.assign.append(self.js[0])
                 self.rows.append(None)
-        # (roll False, PB.7C: the ring scored every row in place, lane_ranges; no rolled query copies)
-        self.roll = roll and any(r is not None and r[0] > 0 for r in self.rows)
         self.starts = [
             (geo.position(j, q, rw[0]) if rw is not None else int(geo.segs[j].start))
             for q, (j, rw) in enumerate(zip(self.assign, self.rows))
         ]
         self.buf = [self.js.index(j) for j in self.assign]
 
-    def roll_pieces(self, R: int) -> list:
-        """Per chip: its rows rolled up by its segment's first local row (identity where none)."""
-        out = []
-        for rw in self.rows:
-            a = rw[0] if rw is not None else 0
-            out.append([(a, 0, R - a), (0, R - a, a)] if a else [(0, 0, R)])
-        return out
-
-    def phases(self, geo: GluedGeo) -> list:
-        """Per chip c: the rows of the call's scores (rolled or not) rolled by c, (i + c) mod R, put each row of its
-        segment at the chip row it has when its segment runs alone (row r of a segment at chip row r mod R): the
-        top-k splits a chip's last rows over core pairs and a tie's order follows that split (DS41-286 / DS41-342),
-        so a row's top-k must run at its alone chip row."""
-        R = geo.R
-        out = []
-        for j, rw in zip(self.assign, self.rows):
-            if rw is None:
-                out.append(0)
-                continue
-            a_roll = rw[0] if self.roll else 0
-            out.append((a_roll - geo.off[j]) % R)
-        return out
-
-    def phase_pieces(self, geo: GluedGeo) -> list:
-        R = geo.R
-        return [([(0, c, R - c), (R - c, 0, c)] if c else [(0, 0, R)]) for c in self.phases(geo)]
-
-    def keep_pieces(self, geo: GluedGeo, phased: bool) -> list:
-        """Per chip: the call's top-k rows of its segment -> the segment's own rows [a, b) (``phased``: the top-k rows
-        at the alone chip rows (g - off) mod R, a wrap in two pieces; else at the scores' rows)."""
-        R = geo.R
-        out = []
-        for j, rw in zip(self.assign, self.rows):
-            if rw is None:
-                out.append([])
-                continue
-            a, b = rw
-            if not phased:
-                out.append([((0 if self.roll else a), a, b - a)])
-                continue
-            t = (a - geo.off[j]) % R
-            first = min(b - a, R - t)
-            ps = [(t, a, first)]
-            if first < b - a:
-                ps.append((0, a + first, b - a - first))
-            out.append(ps)
-        return out
+    def keep_pieces(self) -> list:
+        """Per chip: the call's top-k rows of its segment -> the segment's own rows [a, b) (chip-aligned lanes: the
+        top-k rows are the scores' rows, every row at its alone chip row)."""
+        return [([] if rw is None else [(rw[0], rw[0], rw[1] - rw[0])]) for rw in self.rows]
 
 
 # ---------------------------------------------------------------------------------------------- the chunk
@@ -817,7 +757,7 @@ class GluedCall(OneCall):
         # chip: segment 0's, the lane the sdpa's map gives it); off: every lane's history to every chip
         from . import history_gather
 
-        self.owned = bool(self.geo.align) and history_gather.owned_on()
+        self.owned = history_gather.owned_on()
         self.keys = None
         if self.owned:
             chip_seg = [(e[0] if e is not None else 0) for e in (self.geo.entry(q, 0) for q in range(self.geo.n))]
@@ -838,10 +778,7 @@ class GluedCall(OneCall):
         if STATS["chunks"] == 1:
             from loguru import logger
 
-            logger.info(
-                f"PACKED_GLUED_ONECALL=on: one attention call a layer over glued rows {self.geo.off} "
-                f"({self.geo.passes} passes)"
-            )
+            logger.info(f"PACKED_GLUED_ONECALL=on: one attention call a layer over glued rows {self.geo.off}")
 
     @property
     def tables(self) -> ChipTables:
@@ -1015,26 +952,25 @@ class GluedCall(OneCall):
 
     # ------------------------------------------------------------------ indexer
     def _plan(self, kind, caps: list, keys: list) -> list:
-        """The layer's ring calls: per pass its segments grouped by (capacity, key), <= MAX_BUFS a call."""
+        """The layer's ring calls: its segments grouped by (capacity, key), <= MAX_BUFS a call."""
         ck = (kind, tuple(caps), tuple(keys))
         hit = self._calls.get(ck)
         if hit is not None:
             return hit
         g = self.geo
         calls = []
-        for p in range(g.passes):
-            order = []
-            for q in range(g.n):
-                e = g.entry(q, p)
-                if e is not None and e[0] not in order:
-                    order.append(e[0])
-            groups: dict = {}
-            for j in order:
-                groups.setdefault((caps[j], keys[j]), []).append(j)
-            for js in groups.values():
-                mb = MAX_BUFS[0]
-                for c0 in range(0, len(js), mb):
-                    calls.append(Call(g, p, js[c0 : c0 + mb]))
+        order = []
+        for q in range(g.n):
+            e = g.entry(q, 0)
+            if e is not None and e[0] not in order:
+                order.append(e[0])
+        groups: dict = {}
+        for j in order:
+            groups.setdefault((caps[j], keys[j]), []).append(j)
+        for js in groups.values():
+            mb = MAX_BUFS[0]
+            for c0 in range(0, len(js), mb):
+                calls.append(Call(g, 0, js[c0 : c0 + mb]))
         self._calls[ck] = calls
         return calls
 
@@ -1044,7 +980,6 @@ class GluedCall(OneCall):
         if dynamic_on() and RANGES[0] and dyn("ranges"):
             return self._index_dynamic(block, x, qr, pre)
         ix, i, cfg = block.indexer, block.layer, block.cfg
-        assert ix.glue, "PACKED_ATTN_ONECALL=on: INDEXER_GLUE=on"
         assert ix.tp == 1 or ix.local, "PACKED_ATTN_ONECALL=on: INDEXER_TOPK_LOCAL=on"
         if pre is None:
             ix.qr_twin = block.q_a.twin_out if block.q_a.twin else None
@@ -1084,33 +1019,21 @@ class GluedCall(OneCall):
             dealloc(brm)
             assert len(set(caps)) == 1, "PACKED_GLUED_ONECALL: re-index layers over one key capacity"
         calls = self._plan(("index", type(ix).__name__), caps, keys)
-        R = g.R
         top_all, cands_all = None, None
         for ci, c in enumerate(calls):
             t = caps[c.js[0]]
             profiler.signpost("indexer" if ci == 0 else "indexer_pass")  # (PB.7B: the calls after the first)
-            if c.roll:
-                rk = ("roll", ci, c.p, tuple(c.js))
-                qc, wc = self._like(q), self._like(w)
-                self._rows(q, qc, rk, c.roll_pieces(R))
-                self._rows(w, wc, rk, c.roll_pieces(R))
-                bc = None
-                if bias_full is not None:
-                    bc = self._like(bias_full)
-                    self._rows(bias_full, bc, rk, c.roll_pieces(R))
-            else:
-                qc, wc, bc = q, w, bias_full
             ep = {}
             if cand:
                 ep = dict(block_keys=ix.block, block_max_out=ix._bmax[t], block_max_pin=True)
             elif reidx:
-                ep = dict(block_keys=ix.block, block_bias=bc)
+                ep = dict(block_keys=ix.block, block_bias=bias_full)
             clens = [lens[j] for j in c.assign]
             first = segs[c.js[0]]
             logits = ttnn.bringup.ring_indexer_score_dsa(
-                qc,
+                q,
                 ix._kbuf[t],
-                wc,
+                w,
                 k_locals[c.js[0]],
                 ix.ccl.get_and_cycle_ag_semaphore_handles(cluster_axis=SP_AXIS),
                 cluster_axis=SP_AXIS,
@@ -1126,7 +1049,7 @@ class GluedCall(OneCall):
                 block_cyclic_chunk_local=ix.key_rows,
                 natural_query_blocks=True,
                 natural_query_rows=0 if ix.key_rows == ix.w_rows else ix.w_rows,
-                lane_rows=R,
+                lane_rows=g.R,
                 lane_starts=[int(v) for v in c.starts],
                 lane_kv_lens=[int(v) for v in clens],
                 lane_buffer=[int(v) for v in c.buf],
@@ -1135,25 +1058,7 @@ class GluedCall(OneCall):
                 **ep,
                 **_own_extent(),
             )
-            if c.roll:
-                dealloc(qc)
-                dealloc(wc)
-                if bc is not None:
-                    dealloc(bc)
-            # (each row's top-k at its alone chip row: DS41-342)
-            phased = any(c.phases(g))
-            pk_ = ("phase", ci, c.p, tuple(c.js), c.roll)
-
-            def at_phase(t_in, cols):
-                if not phased:
-                    return t_in
-                profiler.signpost("indexer_phase")  # (PB.7B: the scores to their alone chip rows, DS41-342)
-                out_ = self._like(t_in)
-                self._rows(t_in, out_, pk_, c.phase_pieces(g), cbytes=cols)
-                dealloc(t_in)
-                profiler.signpost("indexer" if ci == 0 else "indexer_pass")
-                return out_
-
+            # (chip-aligned lanes: every row's top-k runs at its alone chip row already, DS41-342)
             cc = None
             if cand:
                 from . import cores
@@ -1161,7 +1066,7 @@ class GluedCall(OneCall):
                 short = keys[c.js[0]]
                 bm = ix._bmax[t]
                 if short is None:
-                    rm = at_phase(cores.typecast(bm, ttnn.bfloat16, memory_config=DRAM), None)
+                    rm = cores.typecast(bm, ttnn.bfloat16, memory_config=DRAM)
                     cc = topk_large_indices(
                         rm, k=ix.ctopk, valid_length_tensor=_chip_u32(mesh, tuple(nbv[j] for j in c.assign))
                     )
@@ -1173,13 +1078,10 @@ class GluedCall(OneCall):
                     rm = cores.typecast(sl, ttnn.bfloat16, memory_config=DRAM)
                     if sl.buffer_address() != bm.buffer_address():
                         dealloc(sl)
-                    padded = at_phase(
-                        ttnn.pad(rm, [(0, 0), (0, 0), (0, 0), (0, ix.ctopk - short)], value=float("-inf")), None
-                    )
+                    padded = ttnn.pad(rm, [(0, 0), (0, 0), (0, 0), (0, ix.ctopk - short)], value=float("-inf"))
                     dealloc(rm)
                     cc = topk_large_indices(padded, k=ix.ctopk)
                     dealloc(padded)
-            logits = at_phase(logits, max(clens) * 2)
             vl = _chip_u32(mesh, tuple(clens))
             got = {}
 
@@ -1193,14 +1095,14 @@ class GluedCall(OneCall):
                 topk_step(None)
             tc = got["top"]
             dealloc(logits)
-            kk = ("keep", ci, c.p, tuple(c.js), c.roll, phased)
-            direct = ci == 0 and not c.roll and not phased  # (the call's rows are the chunk's rows already)
+            kk = ("keep", ci, c.p, tuple(c.js))
+            direct = ci == 0  # (the call's rows are the chunk's rows already)
             if top_all is None and direct:
                 top_all = tc
             else:
                 if top_all is None:
                     top_all = self._like(tc)
-                self._rows(tc, top_all, kk, c.keep_pieces(g, phased))
+                self._rows(tc, top_all, kk, c.keep_pieces())
                 dealloc(tc)
             if cc is not None:
                 if cands_all is None and direct:
@@ -1208,7 +1110,7 @@ class GluedCall(OneCall):
                 else:
                     if cands_all is None:
                         cands_all = self._like(cc)
-                    self._rows(cc, cands_all, kk, c.keep_pieces(g, phased))
+                    self._rows(cc, cands_all, kk, c.keep_pieces())
                     dealloc(cc)
         STATS["max_calls"] = max(STATS.get("max_calls", 0), len(calls))  # (PB.7C: ring calls this layer)
         if bias_full is not None:
@@ -1259,24 +1161,11 @@ class GluedCall(OneCall):
             )
         return c
 
-    def _cand_cap(self, ix, nbv: tuple) -> ttnn.Tensor:
-        """[SP, TP, 1, ctopk] bf16 TILE per chip: +inf on its first nbv columns, -inf after (min() with it = the
-        short candidate pool's -inf pad at a fixed width: TtCandidateIndexer._candidates_glue's padded values)."""
-        g = self.geo
-
-        def make():
-            c = torch.arange(ix.ctopk).view(1, -1)
-            v = torch.tensor([int(x) for x in nbv]).view(-1, 1)
-            t = torch.where(c < v, float("inf"), float("-inf")).view(g.sp, g.tp, 1, ix.ctopk)
-            return _upload(g.mesh, t, ttnn.bfloat16, ttnn.TILE_LAYOUT, (0, 1))
-
-        return _gconst(g.mesh, "ccap", (int(ix.ctopk), tuple(int(x) for x in nbv)), make)
-
     def _index_dynamic(self, block, x: ttnn.Tensor, qr: ttnn.Tensor, pre=None) -> None:
         """PACKED_GLUED_DYNAMIC=on (PB.7C): the layer's indexer scores in ONE ring call (lane_ranges: each chip its
         segments' row ranges, each at its own positions, key buffer and kv_len; runtime args, no program a layout),
-        then per pass p (each chip's p-th segment) its top-k at its alone chip rows (DS41-342) with each chip's own
-        valid length, copied back to the segment's rows."""
+        then its top-k (every row at its alone chip row on chip-aligned lanes, DS41-342) with each chip's own valid
+        length."""
         from . import cores
         from .indexer import (
             BSEL_BLOCK,
@@ -1289,7 +1178,6 @@ class GluedCall(OneCall):
         )
 
         ix, i, cfg = block.indexer, block.layer, block.cfg
-        assert ix.glue, "PACKED_ATTN_ONECALL=on: INDEXER_GLUE=on"
         assert ix.tp == 1 or ix.local, "PACKED_ATTN_ONECALL=on: INDEXER_TOPK_LOCAL=on"
         if pre is None:
             ix.qr_twin = block.q_a.twin_out if block.q_a.twin else None
@@ -1392,14 +1280,9 @@ class GluedCall(OneCall):
             # them launches a device op (no candidate pool's typecast, the derive's idx tables already made this chunk
             # by the begin program, pass 0 needs no phase copy): one engine launch and sub-device switch for both
             then = None
-            if self.hide.merge_on() and not cand and self.dv is not None and g.passes > 0:
+            if self.hide.merge_on() and not cand:
                 ip = (int(ix.chunk), int(ix.ratio), int(t), BSEL_BLOCK if bsel else 1, 0, False)
-                js0 = []
-                for qq in range(g.n):
-                    e0 = g.entry(qq, 0)
-                    if e0 is not None and e0[0] not in js0:
-                        js0.append(e0[0])
-                if self.dv._ran.get(("idx", ip)) == () and not any(Call(g, 0, js0, roll=False).phases(g)):
+                if self.dv._ran.get(("idx", ip)) == ():
                     then = ("topk", i)
             logits = self.hide.score(i, [score_step], then=then)
         else:
@@ -1410,136 +1293,64 @@ class GluedCall(OneCall):
         bm32 = None
         if cand:
             bm32 = cores.typecast(ix._bmax[t], ttnn.bfloat16, memory_config=DRAM)
-        dv, douts, tabs = self.dv, None, None
-        if dv is not None:  # (attempt 3: valid lengths, caps and piece tables of every pass, derived from the header)
-            from .glued_derive import slot
+        # (PB.7C attempt 3: valid lengths, caps and piece tables derived from the header; chip-aligned lanes: one
+        # pass, every row's top-k at its alone chip row)
+        from .glued_derive import slot
 
-            iparams = (int(ix.chunk), int(ix.ratio), int(t), int(ix.block) if cand else BSEL_BLOCK if bsel else 1)
-            iparams += (int(ix.ctopk) if cand else 0, bool(cand))
-            douts = dv.run("idx", iparams)
-            tabs = douts[-1]
-            assert g.passes <= GLUED_SEGS, g.passes
-        top_all, cands_all = None, None
-        for p in range(g.passes):
-            js = []
-            for qq in range(g.n):
-                e = g.entry(qq, p)
-                if e is not None and e[0] not in js:
-                    js.append(e[0])
-            c = Call(g, p, js, roll=False)
-            phased = any(c.phases(g))
-            pk_ = ("dphase", p)
-            if p:
-                profiler.signpost("indexer_pass")
+        dv = self.dv
+        iparams = (int(ix.chunk), int(ix.ratio), int(t), int(ix.block) if cand else BSEL_BLOCK if bsel else 1)
+        iparams += (int(ix.ctopk) if cand else 0, bool(cand))
+        douts = dv.run("idx", iparams)
+        tabs = douts[-1]
+        c = Call(g, 0, list(dict.fromkeys(e[0] for e in (g.entry(qq, 0) for qq in range(g.n)) if e is not None)))
+        vl = douts[0]  # (each chip's valid length: its segment's; a chip without one reads its first tile only)
+        vlb = douts[GLUED_SEGS] if bsel else None  # (each chip's valid length in blocks: the derived lens / BSEL_BLOCK)
+        got = {}
 
-            def at_phase(t_in, cols, keep_in=True):
-                if not phased:
-                    return t_in
-                profiler.signpost("indexer_phase")
-                out_ = self._like(t_in)
-                if dv is not None:
-                    _rows_in_rows(t_in, out_, tabs, slot("phase", p), cbytes=cols)
-                else:
-                    self._rows(t_in, out_, pk_, c.phase_pieces(g), cbytes=cols)
-                if not keep_in:
-                    dealloc(t_in)
-                profiler.signpost("indexer_pass" if p else "indexer")
-                return out_
+        def topk_step(_):
+            if vlb is not None:
+                got["top"] = ix.block_topk(logits, t, n_tensor=vlb, keys_vl=vl)
+            else:
+                profiler.signpost("indexer_topk")  # (PB.BM: the top-k its own section, on and off alike)
+                got["top"] = topk_large_indices(logits, k=ix.topk, valid_length_tensor=vl)
+            profiler.signpost("indexer")
+            return got["top"]
 
-            # (each chip's valid length: its pass-p segment's; a chip without one reads its first tile only)
-            clens = [lens[j] if rw is not None else 32 for j, rw in zip(c.assign, c.rows)]
-            lg = at_phase(logits, max(clens) * 2)
-            vl = douts[p] if dv is not None else _chip_u32(mesh, tuple(clens))
-            got = {}
-
-            vlb = None
-            if bsel:  # (each chip's valid length in blocks: the derived lens / BSEL_BLOCK)
-                vlb = (
-                    douts[GLUED_SEGS + p] if dv is not None else _chip_u32(mesh, tuple(v // BSEL_BLOCK for v in clens))
+        if self.hide is not None:
+            self.hide.topk(i, [topk_step])
+        else:
+            topk_step(None)
+        top_all, cands_all = got["top"], None
+        if cand:  # the candidate pool: long pools (nbv >= ctopk) by valid length, short ones -inf padded
+            real = [rw is not None for rw in c.rows]
+            cn = [nbv[j] for j in c.assign]
+            parts = []
+            if any(r_ and v >= ix.ctopk for r_, v in zip(real, cn)):
+                parts.append((topk_large_indices(bm32, k=ix.ctopk, valid_length_tensor=douts[GLUED_SEGS]), True))
+            if any(r_ and v < ix.ctopk for r_, v in zip(real, cn)):
+                # (TtCandidateIndexer._candidates_glue's padded pool at a fixed width: the first ctopk block
+                # maxes, each chip's columns from its nbv on -inf: min() with a per-chip cap row)
+                sl = ttnn.slice(
+                    bm32, [0, 0, 0, 0], [1, 1, ix.sq, ix.ctopk], memory_config=DRAM, sub_core_grids=sub_cores(bm32)
                 )
-
-            def topk_step(_, lg=lg, vl=vl, vlb=vlb):
-                if vlb is not None:
-                    bcols = -(-(max(clens) // BSEL_BLOCK * 2) // 64) * 64
-                    got["top"] = ix.block_topk(
-                        lg, t, n_tensor=vlb, phase=(lambda b: at_phase(b, bcols)) if phased else None, keys_vl=vl
-                    )
-                else:
-                    profiler.signpost("indexer_topk")  # (PB.BM: the top-k its own section, on and off alike)
-                    got["top"] = topk_large_indices(lg, k=ix.topk, valid_length_tensor=vl)
-                profiler.signpost("indexer_pass" if p else "indexer")
-                return got["top"]
-
-            if self.hide is not None and p == 0:
-                self.hide.topk(i, [topk_step])
-            else:
-                topk_step(None)
-            tc = got["top"]
-            if lg is not logits:
-                dealloc(lg)
-            kk = ("dkeep", p, phased)
-            direct = p == 0 and not phased
-            if top_all is None and direct:
-                top_all = tc
-            else:
-                if top_all is None:
-                    top_all = self._like(tc)
-                if dv is not None:
-                    _rows_in_rows(tc, top_all, tabs, slot("keep", p, phased))
-                else:
-                    self._rows(tc, top_all, kk, c.keep_pieces(g, phased))
-                dealloc(tc)
-            if cand:  # the candidate pool: long pools (nbv >= ctopk) by valid length, short ones -inf padded
-                real = [rw is not None for rw in c.rows]
-                cn = [nbv[j] for j in c.assign]
-                parts = []
-                if any(r_ and v >= ix.ctopk for r_, v in zip(real, cn)):
-                    rm = at_phase(bm32, None)
-                    vlc = (
-                        douts[GLUED_SEGS + p]
-                        if dv is not None
-                        else _chip_u32(mesh, tuple(v if r_ and v >= ix.ctopk else ix.ctopk for r_, v in zip(real, cn)))
-                    )
-                    parts.append((topk_large_indices(rm, k=ix.ctopk, valid_length_tensor=vlc), True))
-                    if rm is not bm32:
-                        dealloc(rm)
-                if any(r_ and v < ix.ctopk for r_, v in zip(real, cn)):
-                    # (TtCandidateIndexer._candidates_glue's padded pool at a fixed width: the first ctopk block
-                    # maxes, each chip's columns from its nbv on -inf: min() with a per-chip cap row)
-                    sl = ttnn.slice(
-                        bm32, [0, 0, 0, 0], [1, 1, ix.sq, ix.ctopk], memory_config=DRAM, sub_core_grids=sub_cores(bm32)
-                    )
-                    tl = ttnn.to_layout(sl, ttnn.TILE_LAYOUT, memory_config=DRAM, sub_core_grids=sub_cores(sl))
-                    if tl is not sl:
-                        dealloc(sl)
-                    cap = (
-                        douts[2 * GLUED_SEGS + p]
-                        if dv is not None
-                        else self._cand_cap(ix, tuple(v if r_ and v < ix.ctopk else 0 for r_, v in zip(real, cn)))
-                    )
-                    mn = ttnn.minimum(tl, cap, memory_config=DRAM)
-                    dealloc(tl)
-                    rmn = to_rm(mn, memory_config=DRAM)
-                    if rmn is not mn:
-                        dealloc(mn)
-                    rm = at_phase(rmn, None, keep_in=False)
-                    parts.append((topk_large_indices(rm, k=ix.ctopk), False))
-                    dealloc(rm)
-                for cc, long_ in parts:
-                    pieces = [
-                        (ps if (r_ and (v >= ix.ctopk) == long_) else [])
-                        for ps, r_, v in zip(c.keep_pieces(g, phased), real, cn)
-                    ]
-                    if cands_all is None and direct and len(parts) == 1:
-                        cands_all = cc
-                        continue
-                    if cands_all is None:
-                        cands_all = self._like(cc)
-                    if dv is not None:
-                        _rows_in_rows(cc, cands_all, tabs, slot("cand", p, phased, long_))
-                    else:
-                        self._rows(cc, cands_all, kk + (long_,), pieces)
-                    dealloc(cc)
+                tl = ttnn.to_layout(sl, ttnn.TILE_LAYOUT, memory_config=DRAM, sub_core_grids=sub_cores(sl))
+                if tl is not sl:
+                    dealloc(sl)
+                mn = ttnn.minimum(tl, douts[2 * GLUED_SEGS], memory_config=DRAM)
+                dealloc(tl)
+                rm = to_rm(mn, memory_config=DRAM)
+                if rm is not mn:
+                    dealloc(mn)
+                parts.append((topk_large_indices(rm, k=ix.ctopk), False))
+                dealloc(rm)
+            for cc, long_ in parts:
+                if cands_all is None and len(parts) == 1:
+                    cands_all = cc
+                    continue
+                if cands_all is None:
+                    cands_all = self._like(cc)
+                _rows_in_rows(cc, cands_all, tabs, slot("cand", 0, long_))
+                dealloc(cc)
         dealloc(logits)
         if bm32 is not None:
             dealloc(bm32)
@@ -1611,7 +1422,6 @@ class GluedCall(OneCall):
 
     def _write_own_glued(self, cache, own_rm, start: int, end: int, j: int, ring_carry: bool = True) -> list:
         """OneCall._write_own for segment j's rows wherever they are (chip q's local rows [a, b))."""
-        from . import lean
 
         gg = self.geo
         assert cache.ring is not None and start % 32 == 0 and start < end, (start, end)
@@ -1621,11 +1431,10 @@ class GluedCall(OneCall):
         else:
             cache._free_pending()
         pieces = []
-        pin = True
-        if lean.ON[0]:
-            pin = cache.pin is not None and max(start, cache.pin_at - WINDOW, 0) < min(
-                start + gg.rows[j], cache.pin_at, -(-int(end) // 32) * 32
-            )
+        # LEAN_PY (P.66): no per-chip _pin_put call when the chunk's rows miss the pin's span
+        pin = cache.pin is not None and max(start, cache.pin_at - WINDOW, 0) < min(
+            start + gg.rows[j], cache.pin_at, -(-int(end) // 32) * 32
+        )
         for q in range(gg.n):
             ent = [e for e in gg.chip[q] if e[0] == j]
             if not ent:
@@ -1739,105 +1548,19 @@ class GluedCall(OneCall):
             index = ttnn.concat([win, rows], dim=-1, memory_config=DRAM, sub_core_grids=sub_cores())
             dealloc(rows)
             self.memo[ikey] = index
-        if g.align and _has_map_runtime():  # PB.9G (chip-aligned lanes): one segment a chip: kv_lanes, the lane map
-            # a runtime value (sdpa fork kv_lane_map_runtime): ONE call, no per-row ranges, no program a layout
-            loc0 = [(g.entry(q, 0)[0] if g.entry(q, 0) is not None else 0) for q in range(g.n)]
-            lbufs = list(bufs) + [bufs[0]] * (GLUED_SEGS - len(bufs))  # (a fixed lane count: no program a count)
-            profiler.signpost("attention")
-
-            def sdpa_chips(q_rm):
-                o = sdpa_lanes(att, q_rm, lbufs, loc0, index, region, map_runtime=True)
-                dealloc(q_rm)
-                return o
-
-            out = self._phase(i, lambda _: att._q(qr, cos, sin), sdpa_chips, lambda o: _out(att, o, cos, sin))
-            att.rope.free(cos, sin)
-            return out
-        rows_map = self._lane_rows() if LANE_ROWS[0] else None
-        if rows_map is not None:  # (the sdpa fork's kv_lane_rows: every row its segment's history, ONE call)
-            loc0 = [(g.entry(q, 0)[0] if g.entry(q, 0) is not None else 0) for q in range(g.n)]
-            profiler.signpost("attention")
-
-            # (PB.7C: GLUED_SEGS lane tensors always, the first again as padding: no program a segment count)
-            lbufs = list(bufs) + ([bufs[0]] * (GLUED_SEGS - len(bufs)) if dyn("lanes") else [])
-
-            def sdpa_rows(q_rm):
-                o = sdpa_lanes(att, q_rm, lbufs, loc0, index, region, lane_rows=rows_map)
-                dealloc(q_rm)
-                return o
-
-            out = self._phase(i, lambda _: att._q(qr, cos, sin), sdpa_rows, lambda o: _out(att, o, cos, sin))
-            att.rope.free(cos, sin)
-            return out
-        same = len({tuple(b.shape) for b in bufs}) == 1
-        plans = []  # per pass: (lane of every chip, its index)
-        for p in range(g.passes):
-            loc = []
-            for q in range(g.n):
-                e = g.entry(q, p)
-                loc.append(e[0] if e is not None else 0)
-            if p == 0 and same:
-                plans.append((loc, index))
-                continue
-            pkey = ("gidx", ikey, p)
-            ip = self.memo.get(pkey)
-            if ip is None:  # (the pass's rows keep their lists, every other row its window keys only)
-                win = self._region_index(classes)
-                ip = ttnn.concat(
-                    [win, self._sent(win, int(index.shape[-1]) - WINDOW)],
-                    dim=-1,
-                    memory_config=DRAM,
-                    sub_core_grids=sub_cores(),
-                )
-                self._rows(index, ip, ("pass", p), self._pass_pieces(p))
-                self.memo[pkey] = ip
-            plans.append((loc, ip))
+        # PB.9G (chip-aligned lanes): one segment a chip: kv_lanes, the lane map a runtime value (sdpa fork
+        # kv_lane_map_runtime): ONE call, no per-row ranges, no program a layout
+        loc0 = [(g.entry(q, 0)[0] if g.entry(q, 0) is not None else 0) for q in range(g.n)]
+        lbufs = list(bufs) + [bufs[0]] * (GLUED_SEGS - len(bufs))  # (a fixed lane count: no program a count)
         profiler.signpost("attention")
 
-        def sdpa(q_rm):
-            o = None
-            for p, (loc, ip) in enumerate(plans):
-                if p:
-                    profiler.signpost("attn_pass")  # (PB.7B: a chip's second segment's rows)
-                op = sdpa_lanes(att, q_rm, bufs, loc, ip, region)
-                if o is None:
-                    o = op
-                    continue
-                self._rows(op, o, ("pass", p), self._pass_pieces(p))
-                dealloc(op)
-            if len(plans) > 1:
-                profiler.signpost("attention")
+        def sdpa_chips(q_rm):
+            o = sdpa_lanes(att, q_rm, lbufs, loc0, index, region)
             dealloc(q_rm)
             return o
 
-        out = self._phase(i, lambda _: att._q(qr, cos, sin), sdpa, lambda o: _out(att, o, cos, sin))
+        out = self._phase(i, lambda _: att._q(qr, cos, sin), sdpa_chips, lambda o: _out(att, o, cos, sin))
         att.rope.free(cos, sin)
-        return out
-
-    def _lane_rows(self) -> list | None:
-        """sparse_sdpa kv_lane_rows: per chip [n, (row end, segment) x KV_ROWS_MAX] (the last range to the chip's end;
-        a pad-only chip: segment 0), None when a chip holds more than KV_ROWS_MAX segments."""
-        g = self.geo
-        out = []
-        for q in range(g.n):
-            ps = g.chip[q]
-            if len(ps) > KV_ROWS_MAX:
-                return None
-            w = [len(ps)] if ps else [1]
-            if not ps:
-                w += [g.R, 0]
-            for k, (j, a, b) in enumerate(ps):
-                w += [g.R if k == len(ps) - 1 else b, j]
-            w += [0] * (1 + 2 * KV_ROWS_MAX - len(w))
-            out += w
-        return out
-
-    def _pass_pieces(self, p: int) -> list:
-        """Per chip: its pass-p segment's rows (in place)."""
-        out = []
-        for q in range(self.geo.n):
-            e = self.geo.entry(q, p)
-            out.append([] if e is None else [(e[1], e[1], e[2] - e[1])])
         return out
 
 

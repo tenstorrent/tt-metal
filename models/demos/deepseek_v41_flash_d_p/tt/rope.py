@@ -30,18 +30,6 @@ from .common import DRAM, SP_AXIS, TP_AXIS
 from .cores import from_torch, rope_grid, sub_cores
 
 
-def glue() -> bool:
-    """ATTN_GLUE=on (P.15): the attention / RoPE glue folded into ops (``PairPerm``, nlp_create_q_heads_split,
-    the bf16 output path; tt/settings.py). The only path since CU.1."""
-    return True
-
-
-def stock() -> bool:
-    """ROPE_IMPL=on (P.17): every RoPE site through one stock rotary_embedding_indexed call (``rope_stock``) on bf16
-    heads in the checkpoint's (interleaved) order. The only path since CU.1."""
-    return True
-
-
 def rot_mats(mesh) -> tuple[ttnn.Tensor, ttnn.Tensor]:
     """ROPE_IMPL=on: the rotation trans-mat of the Meta pair order (x @ T = (-x_odd, x_even) per pair) and its
     transpose (the inverse rotation, rope(..., inverse=True)): [1, 1, 32, 32] bf16 TILE, replicated, load time."""
@@ -159,12 +147,6 @@ def rope_chain(x, cos, sin, trans, rotary_offset: int, out=None, **chain) -> ttn
     return out if out is not None else r
 
 
-def indexer_glue() -> bool:
-    """INDEXER_GLUE=on (P.16): the indexer / shared-source glue folded into ops or computed once per chunk (the
-    rope rows memo here, tt/sparse_attention.ChunkMemo, the score op's block max / bias; tt/settings.py)."""
-    return True  # (the only path since CU.1)
-
-
 class GluedStarts(tuple):
     """PB.7B (PACKED_GLUED_ONECALL=on, tt/packed_glued.py): the model rows of a glued chunk as pieces ((start, rows),
     ...) in row order (each segment's computed rows at its own positions, then the tail pad at positions 0..), passed
@@ -210,13 +192,10 @@ class RowsMemo:
     re-run or another slot recomputes them). Callers release what they got through ``free`` (never
     ``ttnn.deallocate``): memoized tensors stay."""
 
-    def __init__(self, on: bool):
-        self.on = on
+    def __init__(self):
         self._d: dict = {}
 
     def get(self, key, make):
-        if not self.on:
-            return make()
         hit = self._d.get(key)
         if hit is not None and all(t.is_allocated() for t in hit):
             return hit
@@ -259,13 +238,13 @@ class RopeTable:
                 mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
             )
 
-        self.stock = stock()  # ROPE_IMPL=on (P.17): [max_seq, R] bf16 pair tables for rope_stock (the only path, CU.1)
+        # ROPE_IMPL (P.17): [max_seq, R] bf16 pair tables for rope_stock
         c2, s2 = pair_table(rot)
         self.width, self.dtype = 2 * self.half, ttnn.bfloat16
         self.cos, self.sin = dev(c2, ttnn.bfloat16), dev(s2, ttnn.bfloat16)
         self.trans, self.trans_inv = rot_mats(mesh)
         self.pairs = None
-        self.memo = RowsMemo(indexer_glue())  # INDEXER_GLUE=on (P.16): the rows once per (start, length)
+        self.memo = RowsMemo()  # INDEXER_GLUE (P.16): the rows once per (start, length)
 
     def free(self, *ts) -> None:
         """Release rows from ``rows``: freed unless memoized (INDEXER_GLUE=on)."""

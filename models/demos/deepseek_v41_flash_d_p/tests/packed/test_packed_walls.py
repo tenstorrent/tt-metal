@@ -69,7 +69,7 @@ segment at p - 2048) untimed first as the cases do, program-cache misses allowed
 draws, WALLS_FRESH_RUNS timed (each run again right after: the warm-repeated number), WALLS_FRESH_PROF profiled,
 WALLS_FRESH_PROBE more under the build probe (the ops that built).
 PB.9C (OWNER 2026-11-21, the performance LADDER): LADDER_POS=<histories> runs the ladder instead of the cases
-(tests/packed/ladder_common.py): PB.9G (chip-aligned lanes, PACKED_CHIPS): LADDER_CASES=4x2k (path lanes4x2k: four
+(tests/packed/ladder_common.py): PB.9G (chip-aligned lanes): LADDER_CASES=4x2k (path lanes4x2k: four
 2048-token requests, 8 chips each), 4x1600s (path lanes4x1600s: four 1600-token requests, 7 chips each, + a 1024-row
 split piece, 4 chips), 4x1792s (PB.LAD, path lanes4x1792s: four 1792-token requests, 7 whole chips each, + the
 5th request's first 1024 tokens, 4 chips: 8192 real tokens, no pad row; packed_fallback_chunks_<path> recorded, 0: no fallback exists), every
@@ -998,7 +998,7 @@ def _ladder_dram_probe(mesh, model, full: list, kv, nslots: int, runtime, capaci
 def _ladder(mesh, layers, monkeypatch) -> None:
     """PB.9C / PB.9G: the packed ladder (tests/packed/ladder_common.packed_ladder) through the serving runtime's slots
     (adapter.build_runtime through the model's one load path; its KV cache of one slot a segment at the walls'
-    capacity). PB.9G (chip-aligned lanes, PACKED_CHIPS=on): LADDER_CASES 4x2k (path lanes4x2k: four 2048-token
+    capacity). PB.9G (chip-aligned lanes): LADDER_CASES 4x2k (path lanes4x2k: four 2048-token
     requests, 8 chips each) and 4x1600s (path lanes4x1600s: four 1600-token requests, 7 chips each, + the 5th request's
     first 1024 rows, 4 chips: a split piece); PB.LAD: 4x1792s (path lanes4x1792s: four 1792-token requests, 7 whole
     chips each, + the 5th request's first 1024 tokens, 4 chips: 8192 real tokens, no pad row); every chunk runs the
@@ -1019,7 +1019,6 @@ def _ladder(mesh, layers, monkeypatch) -> None:
         "2x4k",
         "6x1k3",
     }, f"test_packed_walls' ladder runs 4x2k / 4x1600s / 4x1792s / 8x1k / 1x8k / 2x4k / 6x1k3 (got {cases})"
-    chips = settings.get("PACKED_CHIPS")
     deploy = int(S.get("deploy.seq") or S.get("target.seq"))
     cap = _cap(deploy)
     want = max(cap, int(S.data["target"]["seq"]))
@@ -1040,7 +1039,7 @@ def _ladder(mesh, layers, monkeypatch) -> None:
         for case in cases:
             path = f"lanes{case}"
             lens = L.CASES[case]
-            print(f"LADDER {path}: PACKED_CHIPS={chips}, histories {pos}, {len(lens)} slots at {want}", flush=True)
+            print(f"LADDER {path}: chip-aligned lanes, histories {pos}, {len(lens)} slots at {want}", flush=True)
             PD.STATS["fallback"] = 0
             with packed("on"), _pc.switch("PACKED_GLUED", "on"):
                 rows = L.packed_ladder(
@@ -1071,7 +1070,7 @@ def _ladder(mesh, layers, monkeypatch) -> None:
                 "2x4k": "two 4096-token segments (16 chips each, PK8.1 host-vs-segments), each at history h",
                 "6x1k3": "six segments 1536 / 1536 / 1280 x 4 (6 / 6 / 5 x 4 chips, PK8.1 host-vs-segments), each at h",
             }[case]
-            L.ladder_table(path, f"{what} (chip-aligned lanes, PACKED_CHIPS={chips})", rows)
+            L.ladder_table(path, f"{what} (chip-aligned lanes)", rows)
             all_rows += rows
     finally:
         for key in [k for k in runtime._states if k[0] == id(kv)]:

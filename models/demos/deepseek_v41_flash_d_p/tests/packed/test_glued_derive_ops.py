@@ -3,13 +3,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """PB.7C attempt 3: tt/glued_derive's device-derived per-chunk tables == the host functions they replace, op level.
 
-Random glued chunks (tt/packed.GluedChunk.fill over AgentX-like requests, plus hand cases: two segments meeting inside
-a chip at every tile-row offset, 1-token segments, an idle segment (cap <= start), six segments, a used-rows == chunk
-chunk). For each: the header from the engine input (tt/packed_device.make_input with PACKED_GLUED_DYNAMIC=on: ids +
+Random glued chunks on chip-aligned lanes (tt/packed.GluedChunk.fill(align = rows a chip) over AgentX-like requests,
+plus hand cases: 1-chip, 1-token, idle, padded and replay segments, six and eight segments, a used-rows == chunk chunk;
+CU.3 removed the back-to-back layout's cases with the layout). For each: the header from the engine input (tt/packed_device.make_input with PACKED_GLUED_DYNAMIC=on: ids +
 header, one upload) and from the fallback header upload; every output read back and compared exactly with
 GluedGeo.keep_rows / region_lists (no mask and a random mask), the MoE end words (tt/packed.real_prefix), the compressed
 keep, per pass the valid lengths / candidate valid lengths / candidate caps and the ChipRows piece tables (Call's
-phase / keep pieces), and the server-order rows of random segment lists (WindowGeometry.server_rows + off). The held
+keep pieces), and the server-order rows of random segment lists (WindowGeometry.server_rows + off). The held
 model gives the mesh and its indexers' parameters only (no layer runs).
 
     <the walls env> scripts/run_safe_pytest.sh --run-all --no-precompile \\
@@ -36,26 +36,6 @@ def _cases(chunk: int, R: int, rnd: random.Random) -> list:
     from models.demos.deepseek_v41_flash_d_p.tt.packed import GluedChunk, Segment
 
     out = []
-    # two segments meeting inside chip 1 at every tile-row offset, the second fresh / continuing
-    for t in range(1, R // 32):
-        a = R + 32 * t  # (segment 1's rows: cap(end) - start = a, so segment 2 starts at chip 1's row 32 t)
-        s1 = 4096 + (32 if a % 64 else 0)
-        out.append(GluedChunk(chunk, (Segment(1, s1, s1 + a + 5), Segment(2, 0, 2048))))
-        out.append(GluedChunk(chunk, (Segment(1, s1, s1 + a), Segment(2, 8192 * 3, 8192 * 3 + 3000))))
-    # 1-token and idle segments, six segments, a full chunk
-    out.append(GluedChunk(chunk, (Segment(1, 128, 129), Segment(2, 64, 64 + 700), Segment(3, 0, 1))))
-    out.append(GluedChunk(chunk, (Segment(1, 1024, 1024 + 64 * 7 + 5), Segment(2, 300032, 300032 + 1250))))
-    out.append(GluedChunk(chunk, tuple(Segment(10 + k, 64 * k * 37, 64 * k * 37 + 1300) for k in range(6))))
-    out.append(GluedChunk(chunk, (Segment(1, 139264, 139264 + chunk),)))
-    # AgentX-like fills
-    for _ in range(12):
-        reqs = []
-        for k in range(rnd.randint(1, 9)):
-            h = rnd.choice([0, 64, 4096, 61440, 139264, 307200, 546816]) // 64 * 64
-            n = rnd.choice([1, 31, 33, 64, 640, 1600, 2900, 5900])
-            reqs.append(Segment(20 + k, h, h + n))
-        c, _ = GluedChunk.fill(chunk, reqs)
-        out.append(c)
     # PB.9G: chip-aligned lanes (align = R): 1-chip, 1-token, idle, padded, split, replay segments, AgentX-like fills
     A = R
     out.append(
@@ -67,10 +47,7 @@ def _cases(chunk: int, R: int, rnd: random.Random) -> list:
     out.append(GluedChunk(chunk, (Segment(1, 139264, 139264 + chunk),), align=A))
     from models.demos.deepseek_v41_flash_d_p.tt.packed import GLUED_MAX
 
-    if (
-        GLUED_MAX >= 8 and chunk >= 8192
-    ):  # PK8.1: eight segments back to back, and chip-aligned (8 x 1024; 8 mixed incl. a replay)
-        out.append(GluedChunk(chunk, tuple(Segment(40 + k, 64 * k * 41, 64 * k * 41 + 900 + 7 * k) for k in range(8))))
+    if GLUED_MAX >= 8 and chunk >= 8192:  # PK8.1: eight segments chip-aligned (8 x 1024; 8 mixed incl. a replay)
         out.append(GluedChunk(chunk, tuple(Segment(50 + k, 139264, 139264 + 1024) for k in range(8)), align=A))
         mix = (200, 1, 1024, 777, 40, 1500, 256, 1000)
         segs = [Segment(60 + k, 4096 * k, 4096 * k + n) for k, n in enumerate(mix)]
@@ -122,7 +99,7 @@ def test_glued_derive_ops(mesh_device, monkeypatch):
     cix = next((ix for ix in ixs if isinstance(ix, TtCandidateIndexer)), None)
     pix = next((ix for ix in ixs if ix is not None), None)
     assert pix is not None
-    dvs = {0: Derive(mesh, chunk, 64), R: Derive(mesh, chunk, 64, R)}  # (PB.9G: back to back / chip-aligned)
+    dv = Derive(mesh, chunk, 64, R)  # (PB.9G: chip-aligned lanes)
     comp = ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=(sp, tp), dims=(0, 1))
 
     def host(t):
@@ -138,11 +115,9 @@ def test_glued_derive_ops(mesh_device, monkeypatch):
         if not segs:
             continue
         g = GluedGeo(mesh, desc, segs)
-        dv = dvs[int(desc.align)]
-        chips = "on" if desc.align else "off"
         for src in ("input", "upload"):
             if src == "input":
-                with switch("PACKED_GLUED_DYNAMIC", "on"), switch("PACKED_CHIPS", chips):
+                with switch("PACKED_GLUED_DYNAMIC", "on"):
                     ids = [list(range(s.length)) for _, s in desc.live()]
                     inp = make_input(mesh, desc, ids)
                 dv.begin(desc, inp)
@@ -217,21 +192,18 @@ def test_glued_derive_ops(mesh_device, monkeypatch):
                     def at(t):
                         return tabs[:, t * TABLE_WORDS : (t + 1) * TABLE_WORDS]
 
+                    exp = {}
                     if js:
-                        c = Call(g, p, js, roll=False)
-                        exp = {slot("phase", p): words(c.phase_pieces(g))}
-                        for ph in (False, True):
-                            kp = c.keep_pieces(g, ph)
-                            exp[slot("keep", p, ph)] = words(kp)
-                            if cand:
-                                for lg in (False, True):
-                                    pcs = [
-                                        (ps if (e is not None and (nbv[e[0]] >= ix.ctopk) == lg) else [])
-                                        for ps, e in zip(kp, ent)
-                                    ]
-                                    exp[slot("cand", p, ph, lg)] = words(pcs)
-                    else:
-                        exp = {slot("phase", p): words([[(0, 0, R)]] * n)}
+                        c = Call(g, p, js)
+                        kp = c.keep_pieces()
+                        exp[slot("keep", p)] = words(kp)
+                        if cand:
+                            for lg in (False, True):
+                                pcs = [
+                                    (ps if (e is not None and (nbv[e[0]] >= ix.ctopk) == lg) else [])
+                                    for ps, e in zip(kp, ent)
+                                ]
+                                exp[slot("cand", p, lg)] = words(pcs)
                     for t, w in exp.items():
                         if not torch.equal(at(t), w):
                             q = int((at(t) != w).any(-1).nonzero()[0])
@@ -252,9 +224,7 @@ def test_glued_derive_ops(mesh_device, monkeypatch):
             dv.end()
             if inp is not None:
                 ttnn.deallocate(inp)
-    print(
-        f"DERIVE {len(cases)} cases x 2 header sources: {len(bad)} mismatches; runs {[d.stats for d in dvs.values()]}"
-    )
+    print(f"DERIVE {len(cases)} cases x 2 header sources: {len(bad)} mismatches; runs {dv.stats}")
     for b in bad[:40]:
         print("DERIVE BAD", b)
     assert not bad, f"{len(bad)} derived tables differ from the host's"

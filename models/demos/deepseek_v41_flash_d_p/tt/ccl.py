@@ -1,34 +1,24 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""The model's cross-chip collectives behind one switch, CCL_IMPL (tt/settings.py; P.5):
+"""The model's cross-chip collectives (CCL_IMPL=fabric_bf16, P.5 / P.6: the only path since CU.1):
 
-    stock   ttnn.all_gather; the exact TP partial sums as all_gather + SFPU ttnn.add in mesh-column order (K-30), the
-            hidden-split ones (ATTN_O_SUM / EXPERTS_SUM gather_add) then ttnn.mesh_partition to the chip's columns.
-    fabric  the fabric collectives: ttnn.experimental.high_bw_all_gather (stock; the link-rate program of the retired
-            fork ttnn.bringup.fabric_all_gather, #61387; preallocated output, caller-owned L1_SMALL semaphores) and
-            the bring-up fork ttnn.bringup.fabric_reduce_scatter(exact_fp32_add=True) (each add one IEEE fp32 rounding on the SFPU):
-            sum_cols = ONE reduce-scatter over the TP axis by column blocks (dim 3: the chip's [S/SP, H/TP] slice
-            of the sum, no full sum and no mesh_partition); tp_sum = a reduce-scatter by column blocks + a fabric
-            all_gather of the columns (the sum replicated, bit-identical on every chip of the row; TP_SUM_BLOCKS=rows:
-            row blocks, whose add order depends on the row's place in the chunk on TP > 2, DS41-128).
+    all_gather  ttnn.experimental.high_bw_all_gather (stock; the link-rate program of the retired fork
+            ttnn.bringup.fabric_all_gather, #61387; preallocated output, caller-owned L1_SMALL semaphores) where its
+            contract fits (`_fits`), else ttnn.all_gather (a ROW_MAJOR gather of the innermost dim, a non-DRAM-
+            interleaved input, a TILE gather of a dim that is not tile-aligned; its composite path on the capped grid).
+    tp_sum / sum_rows  the TP partial sums (Marko Staletovic's GLM-5.3 choice, glm53_flash_d_p/tt/common.py:
+            scatter_rows): typecast to bf16 (or written bf16 by the producer, partial_dtype) and reduced by the
+            bring-up fork ttnn.bringup.fabric_reduce_scatter's default FPU add (bf16 in, bf16 out); tp_sum = a reduce-scatter by column
+            blocks + an all_gather of the columns (TP_SUM_BLOCKS=rows: row blocks, DS41-128); sum_rows = the row
+            blocks only. Lossy: one bf16 rounding of each partial and of the sum. The sums the fork does not take
+            (norm sum of squares [S/SP, 1], [S/SP, 32] rows over TP > 1 with column blocks) are the exact fp32
+            gather_add (all_gather on dim 1 + the TP slices added in mesh-column order on the SFPU, K-30). tp_sum(
+            exact=True) (the engram gate partials of a column-split engram_add, the component harness's): never the
+            bf16 reduce-scatter; the fork's exact_fp32_add reduce-scatter (each add one IEEE fp32 rounding on the SFPU)
+            where it fits (TP_SUM_BLOCKS=rows), else gather_add.
 
-    fabric_bf16  (P.6, owner comparison: Marko Staletovic's GLM-5.3 choice, glm53_flash_d_p/tt/common.py:scatter_rows,
-            GLM_SCATTER_OP=fabric_bf16) fabric, but the TP partial sums that go through the reduce-scatter (sum_cols:
-            ATTN_O_SUM / EXPERTS_SUM; tp_sum: HC_TP_SUM's tile-aligned ones: mHC mixes, q_a, compressor, indexer
-            gates) are typecast to bf16 and reduced by fabric_reduce_scatter's default FPU add (bf16 in, bf16 out),
-            tp_sum's row gather in bf16 too, then typecast back to fp32 for the consumers. Lossy: one bf16 rounding of
-            each partial and of the sum. The sums the fork does not take (norm sum of squares [S/SP, 1], engram gates
-            [S/SP, 12]) stay the exact fp32 gather_add.
-
-A group of 2 (TP = 2: 2x2, 2x4 rows) adds a + b once: bit-identical to the stock gather_add. With TP = 4 (Galaxy) the
-fabric line adds in its own order (own + upstream partials), still one exact fp32 rounding per add.
-
-Not on the fabric ops (they stay as under stock): the head <-> seq all_to_all
-(ttnn.experimental.all_to_all_async_generic; no bring-up fork), and any gather high_bw_all_gather's contract refuses
-(`_fits`, then ttnn.all_gather: a ROW_MAJOR gather of the innermost dim, a non-DRAM-interleaved input, a TILE gather of
-a dim that is not tile-aligned). The optional reduce_scatter / all_reduce
-values of ATTN_O_SUM / EXPERTS_SUM / HC_TP_SUM (the FPU CCLs) are stock ttnn in both modes."""
+Not on the fabric ops: the head <-> seq all_to_all (ttnn.experimental.all_to_all_async_generic; no bring-up fork)."""
 
 from __future__ import annotations
 
@@ -105,36 +95,20 @@ def dealloc(t: ttnn.Tensor) -> None:
 
 
 def configure() -> None:
-    """Model load: bind ``dealloc`` to the setting's value."""
-    _DEALLOC[0] = ttnn._ttnn.operations.core.deallocate if glue_fold() else ttnn.deallocate
+    """Model load: ``dealloc`` through the binding (GLUE_FOLD, P.19)."""
+    _DEALLOC[0] = ttnn._ttnn.operations.core.deallocate
 
 
 def glue_fold() -> bool:
-    """GLUE_FOLD=on (P.19): fabric_reduce_scatter with program_hash (and the other folds of tt/settings.py)."""
-    return True  # (the only path since CU.1)
-
-
-def prepared() -> bool:
-    """GENERIC_OP_PREPARED (P.1; removed in CU.1, on its only value): the fork's prepared=True (retired in the fork,
-    P1.8: accepted, only its refusals kept)."""
+    """GLUE_FOLD (P.19), the only path since CU.1. Read only by tt/moe_block_v2_adapter.py (MoE code, left as is)."""
     return True
 
 
-def fabric() -> bool:
-    """The bring-up fabric forks (CCL_IMPL fabric or fabric_bf16)."""
-    return True  # (CCL_IMPL=fabric_bf16, the only value since CU.1)
-
-
-def bf16_sums() -> bool:
-    """CCL_IMPL=fabric_bf16: the reduce-scattered TP partial sums in bf16 (P.6)."""
-    return True  # (CCL_IMPL=fabric_bf16, the only value since CU.1)
-
-
 def partial_dtype(mesh) -> ttnn.DataType:
-    """The dtype a producer writes a TP partial in when the sum is sum_cols / tp_sum's gather_add path: bf16 under
-    CCL_IMPL=fabric_bf16 on a split TP axis (the producer's packer rounds its fp32 DEST to bf16 once, the rounding the
-    typecast would do, without the typecast's DRAM round trip: [1024, 5120] 0.071 ms), else fp32."""
-    return ttnn.bfloat16 if bf16_sums() and mesh.shape[TP_AXIS] > 1 else ttnn.float32
+    """The dtype a producer writes a TP partial in when the sum is tp_sum's / sum_rows' reduce-scatter: bf16 on a
+    split TP axis (the producer's packer rounds its fp32 DEST to bf16 once, the rounding the typecast would do,
+    without the typecast's DRAM round trip: [1024, 5120] 0.071 ms), else fp32."""
+    return ttnn.bfloat16 if mesh.shape[TP_AXIS] > 1 else ttnn.float32
 
 
 def _rs_bf16(mesh, t: ttnn.Tensor, dim: int) -> ttnn.Tensor:
@@ -151,8 +125,8 @@ def _rs_bf16(mesh, t: ttnn.Tensor, dim: int) -> ttnn.Tensor:
         num_links=rs_links(mesh),
         dim=dim,
         cache_descriptors=True,
-        program_hash=glue_fold(),
-        prepared=prepared(),
+        program_hash=True,
+        prepared=True,
     )
     if tb is not t:
         dealloc(tb)
@@ -197,7 +171,7 @@ def _sems(mesh, axis: int):
 def rs_links(mesh, axis: int = TP_AXIS) -> int:
     """fabric_reduce_scatter's link count on ``axis``: the fewest usable fabric links between any two neighbours of
     the axis (read from the mesh, so it fits every box), capped at half the DRAM banks (the op gives each link two
-    final cores with a bank set each). 2x2 BH: 4 links (sum_cols [1024, 5120] fp32: 0.150 ms vs 0.235 at 2)."""
+    final cores with a bank set each). 2x2 BH: 4 links ([1024, 5120] fp32 dim 3: 0.150 ms vs 0.235 at 2)."""
     hit = _RS_LINKS.get((id(mesh), axis))
     if hit is not None and hit[0] is mesh:
         return hit[1]
@@ -222,9 +196,7 @@ def rs_links(mesh, axis: int = TP_AXIS) -> int:
 def setup(mesh) -> None:
     """Load time (agent rule 5): high_bw_all_gather's semaphores and fabric_reduce_scatter's plan and counters on the TP
     axis (the partial sums' axis), so that no forward pass creates a semaphore or synchronizes the mesh.
-    Idempotent; nothing under stock."""
-    if not fabric():
-        return
+    Idempotent."""
     from ttnn.bringup.fabric_reduce_scatter_ttnn import prepare
 
     for axis in range(len(tuple(mesh.shape))):  # (one pair per axis, DS41-216)
@@ -254,10 +226,10 @@ def all_gather(
     t: ttnn.Tensor, dim: int, cluster_axis: int, out: ttnn.Tensor | None = None, site: str | None = None
 ) -> ttnn.Tensor:
     """ttnn.all_gather(t, dim, cluster_axis) into DRAM (a data move, exact), on ttnn.experimental.high_bw_all_gather
-    when CCL_IMPL=fabric and its contract fits. Does not consume ``t``. ``site`` (HOST_ALLOC=on, P.15): the site's load-time output when one
+    when its contract fits. Does not consume ``t``. ``site`` (HOST_ALLOC=on, P.15): the site's load-time output when one
     was reserved for this output spec (``reserve``; the result is then that buffer, which ``dealloc`` skips)."""
     mesh = t.device()
-    if not fabric() or not _fits(t, dim):
+    if not _fits(t, dim):
         if _composite_uncapped(t, dim):  # (P.73, DS41-289: stock's composite would run on 120 cores)
             return _composite_capped(t, dim, cluster_axis)
         return ttnn.all_gather(t, dim=dim, cluster_axis=cluster_axis, memory_config=DRAM)
@@ -327,7 +299,7 @@ def _gather_add(mesh, t: ttnn.Tensor) -> ttnn.Tensor:
 def _rs_ok(t: ttnn.Tensor, dim: int, g: int) -> bool:
     s = list(t.shape)
     mc = t.memory_config()
-    ok_dtype = t.dtype == ttnn.float32 or (t.dtype == ttnn.bfloat16 and bf16_sums())
+    ok_dtype = t.dtype in (ttnn.float32, ttnn.bfloat16)
     if t.layout != ttnn.TILE_LAYOUT or not ok_dtype or s[0] != 1 or s[1] != 1:
         return False
     if mc.buffer_type != ttnn.BufferType.DRAM or mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
@@ -341,26 +313,24 @@ def _rs_ok(t: ttnn.Tensor, dim: int, g: int) -> bool:
 
 def tp_sum(mesh, t: ttnn.Tensor, exact: bool = False, fp32: bool = True) -> ttnn.Tensor:
     """The exact fp32 sum of ``t`` ([1, 1, R, W] fp32 TILE) over the TP axis, replicated on every chip of the row,
-    bit-identical across them. Does not consume ``t``. stock: _gather_add. fabric: fabric_reduce_scatter of column
-    blocks (exact SFPU add) -> high_bw_all_gather of the columns (TP_SUM_BLOCKS=rows: row blocks and rows); when the
-    split dim is not a multiple of 32 TP (the norms' [S/SP, 1] sum of squares, the [S/SP, 32] mHC row),
-    _gather_add on the fabric gather (mesh-column order). Column blocks or the gather: every row adds in the same
-    order wherever the chunk starts (DS41-128). fabric_bf16 (P.6): the
-    RS (FPU add) and the row gather in bf16, the result typecast to fp32; ``t`` may be bf16 (partial_dtype).
-    ``exact`` (an fp32 ``t``): the exact fp32 sum under fabric_bf16 too (the engram gate partials, MHC_FUSED=on: the
-    [S/SP, 32] row the fork writes is tile-aligned, where the old [S/SP, 12] row was not and stayed exact).
-    ``fp32`` False (BF16_ACTIVATIONS=on, P.20): the fabric_bf16 path's bf16 result as it is (no typecast back; the
-    consumer reads bf16); the other paths return fp32 either way."""
+    bit-identical across them. Does not consume ``t``. fabric_reduce_scatter of column blocks (TP_SUM_BLOCKS=rows:
+    row blocks) -> high_bw_all_gather; the RS (FPU add) and the gather in bf16 (P.6), the result typecast to fp32;
+    ``t`` may be bf16 (partial_dtype). When the split dim is not a multiple of 32 TP (the norms' [S/SP, 1] sum of
+    squares, the [S/SP, 32] mHC row): _gather_add (mesh-column order). Column blocks or the gather: every row adds in
+    the same order wherever the chunk starts (DS41-128). ``exact`` (an fp32 ``t``; the engram gate partials of a
+    column-split engram_add): never the bf16 RS; the exact fp32 RS (exact_fp32_add, SFPU) + an fp32 gather.
+    ``fp32`` False (BF16_ACTIVATIONS, P.20): the bf16 result as it is (no typecast back; the consumer reads bf16);
+    the other paths return fp32 either way."""
     tp = mesh.shape[TP_AXIS]
     # TP_SUM_BLOCKS=cols (K.1, DS41-128): column blocks, so a row's add order never depends on its row in the chunk
     dim = 3 if settings.get("TP_SUM_BLOCKS") == "cols" else 2
-    if not fabric() or not _rs_ok(t, dim, tp):
+    if not _rs_ok(t, dim, tp):
         tf = _exact_input(t)
         out = _gather_add(mesh, tf)
         if tf is not t:
             dealloc(tf)
         return out
-    if bf16_sums() and not exact:  # CCL_IMPL=fabric_bf16: RS and gather in bf16, back to fp32 (P.6)
+    if not exact:  # RS and gather in bf16, back to fp32 (P.6)
         part = _rs_bf16(mesh, t, dim)
         out = all_gather(part, dim, TP_AXIS)
         dealloc(part)
@@ -372,8 +342,8 @@ def tp_sum(mesh, t: ttnn.Tensor, exact: bool = False, fp32: bool = True) -> ttnn
         dim=dim,
         exact_fp32_add=True,
         cache_descriptors=True,
-        program_hash=glue_fold(),
-        prepared=prepared(),
+        program_hash=True,
+        prepared=True,
     )
     out = all_gather(part, dim, TP_AXIS)
     dealloc(part)
@@ -383,51 +353,10 @@ def tp_sum(mesh, t: ttnn.Tensor, exact: bool = False, fp32: bool = True) -> ttnn
 def sum_rows(mesh, t: ttnn.Tensor) -> ttnn.Tensor | None:
     """INDEXER_GLUE=on (P.16): the sum of ``t`` ([1, 1, R, W] TILE partials) over the TP axis, only the chip's row
     block [1, 1, R/TP, W] (mesh column c: rows [c R/TP, (c+1) R/TP), what tp_sum + mesh_partition(dim 2) keep): ONE
-    fabric_reduce_scatter by row blocks, no row gather. fabric_bf16: the bf16 RS (FPU add) of bf16 / fp32 partials,
-    bf16 out, the same values tp_sum's bf16 path gathers; fabric: the exact fp32 RS. None when the fork does not fit
-    (stock, untiled rows): the caller takes tp_sum + mesh_partition. Does not consume ``t``."""
+    bf16 fabric_reduce_scatter (FPU add) by row blocks of bf16 / fp32 partials, bf16 out, the same values tp_sum's
+    bf16 path gathers; no row gather. None when the fork does not fit (untiled rows): the caller takes tp_sum +
+    mesh_partition. Does not consume ``t``."""
     tp = mesh.shape[TP_AXIS]
-    if tp == 1 or not fabric() or not _rs_ok(t, 2, tp):
+    if tp == 1 or not _rs_ok(t, 2, tp):
         return None
-    if bf16_sums():
-        return _rs_bf16(mesh, t, 2)
-    return ttnn.bringup.fabric_reduce_scatter(
-        t,
-        cluster_axis=TP_AXIS,
-        num_links=rs_links(mesh),
-        dim=2,
-        exact_fp32_add=True,
-        cache_descriptors=True,
-        program_hash=glue_fold(),
-        prepared=prepared(),
-    )
-
-
-def sum_cols(mesh, t: ttnn.Tensor, fp32: bool = True) -> ttnn.Tensor:
-    """The exact fp32 sum of ``t`` ([1, 1, R, H] fp32 TILE) over the TP axis, the chip's hidden columns
-    [1, 1, R, H/TP] (mesh column c: [c H/TP, (c+1) H/TP)). Does not consume ``t``. stock: _gather_add +
-    mesh_partition. fabric: ONE fabric_reduce_scatter by column blocks (dim 3, exact SFPU add). fabric_bf16 (P.6):
-    the same RS in bf16 (FPU add), the result typecast to fp32 (mhc_post takes fp32); ``t`` may be bf16. ``fp32``
-    False (ATTN_GLUE=on, P.15): that bf16 result as is (the caller's consumer takes bf16)."""
-    tp = mesh.shape[TP_AXIS]
-    if fabric() and _rs_ok(t, 3, tp) and bf16_sums():  # CCL_IMPL=fabric_bf16 (P.6)
-        out = _rs_bf16(mesh, t, 3)
-        return _to_fp32(out) if fp32 else out
-    if fabric() and _rs_ok(t, 3, tp):
-        return ttnn.bringup.fabric_reduce_scatter(
-            t,
-            cluster_axis=TP_AXIS,
-            num_links=rs_links(mesh),
-            dim=3,
-            exact_fp32_add=True,
-            cache_descriptors=True,
-            program_hash=glue_fold(),
-            prepared=prepared(),
-        )
-    tf = _exact_input(t)
-    full = _gather_add(mesh, tf)
-    if tf is not t:
-        dealloc(tf)
-    out = ttnn.mesh_partition(full, dim=3, cluster_axis=TP_AXIS, memory_config=DRAM)
-    dealloc(full)
-    return out
+    return _rs_bf16(mesh, t, 2)

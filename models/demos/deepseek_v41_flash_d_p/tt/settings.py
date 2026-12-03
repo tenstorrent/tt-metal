@@ -281,45 +281,13 @@ TABLE = {
         "the normalized row rounded once to bf16 by the last multiply's packer, so the row all-gather moves half the "
         "bytes; the router (bf16 x @ bf16 gate) and the experts / shared expert read it as is (no conversion op)",
     ),
-    "MOE_IMPL": Setting(
-        "block",
-        ("block",),
-        "the MoE layer (tt/MOE_BLOCK.md). block = Marko Staletovic's MoE block with its fused head on the torus (OWNER "
-        "DECISION 2026-10-28, FIX.6: 8x4 FABRIC_2D_TORUS_XY, one 5120-token chunk, 40 layers, device 219.5 / 233.9 / "
-        "237.5 / 249.1 / 284.4 ms at context 0 / 50k / 100k / 200k / 500k vs the flat steps' 308.1 / 314.6 / 323.3 / "
-        "338.0 / 375.7). The only value since CL.1 (OWNER 2026-12-01): the flat steps (router, flat routed experts + "
-        "weighted combine, shared expert, moe_add) and their code are deleted",
-    ),
-    "MOE_HEAD": Setting(
-        "fused",
-        ("fused",),
-        "the MoE block's head: Marko Staletovic's fused head (owner decision 2026-10-27, after the 2x2 A/B - device "
-        "61.97 vs 66.9 ms a chunk for the ops head): one program a chip - x gathered over TP on its ports (ffn_norm then "
-        "does not gather), the shared expert, the router (logits HiFi3, fp32 sums, sqrt(softplus), + bias, top 6, "
-        "weights / sum x 1.5), the routing exchange, the combine planner and dispatch prep. The only value since CL.1 "
-        "(OWNER 2026-12-01: the ops head went with the carried block)",
-    ),
     "COMBINE_SPLIT": Setting(
         "on",
         ("on", "off"),
         "FIX.23 (DS41-235, P.50): the combine's order-free sum, named in the determinism gate's metric "
-        "(tests/test_determinism.py). The shipped block (MOE_BLOCK_SRC=block) does not read it: its combine's int32 "
+        "(tests/test_determinism.py). The shipped block (Marko's MoE block, tt/moe_block_v2_adapter.py) does not read it: its combine's int32 "
         "snap (q 2^-15, order-free to 65536) replaced it; the main block that read it was deleted in CL.1 (OWNER "
         "2026-12-01)",
-    ),
-    "MOE_BLOCK_SRC": Setting(
-        "block",
-        ("block",),
-        "which MoE block runs the layer (owner 2026-11-18): block = Marko's block as merged in his stack "
-        "(mstaletovic/moe-block-65124-split-rows + moe-block-int32-snap: models/demos/moe_block/tt/moe_block.py MoEBlock "
-        "- moe_head, sparse dispatch, routed experts + combine, moe_tail) on this branch's fork of its ops "
-        "ttnn.bringup.moe_block (ttnn/ttnn/bringup/moe_block_ttnn; tt/moe_block_v2_adapter.py): weights_nk, the core "
-        "cap, EXPERT_X_PIECES and OWN_ROWS / FFN_FEED / LEAN_PY / replay128; its combine's int32 snap (q 2^-15, "
-        "order-free to 65536); the shared expert's x / h in bf16; the fabric payload by MOE_BLOCK_SPLIT_ROWS. Its routed "
-        "weights: <expert cache>.moe_blk.<plan>.{w_gu,w_d}.tensorbin, else the deleted main block's "
-        ".moe_main.<plan> files where its flat plan laid them out the same (a read-only alias, "
-        "tt/moe_block_v2_adapter._MAIN_ALIAS). The only value since CL.1 (OWNER 2026-12-01: the carried and main "
-        "blocks are deleted)",
     ),
     "MOE_BLOCK_SPLIT_ROWS": Setting(
         "on",
@@ -928,17 +896,6 @@ TABLE = {
         ("2", "1"),
         "PB.HG (PACKED_HIST_OWNED=on, tt/owned_gather.py): fabric links (port cores) a direction of the owned history "
         "send (1 + 4 x links cores in the gather column; 2: 9 of the Galaxy's 10). Load-time (the sender's programs)",
-    ),
-    "PACKED_CHIPS": Setting(
-        "on",
-        ("on",),
-        "PB.9G (OWNER 2026-11-21: chip-aligned lanes; the only value since CU.1, which removed off = PB.9X's back-to-back "
-        "glued layout: bringup/REMOVED.md; the switch stays because the packed gates' tests read it: "
-        "tests/test_no_rebuild.py, tests/packed/test_packed_fast_tier.py, tests/packed/test_packed_walls.py). With "
-        "PACKED=on and PACKED_GLUED=on every packed chunk runs the one-call glued path (tt/packed_glued.py) on "
-        "chip-aligned lanes: rows of two requests never share a chip; each segment owns a contiguous run of whole chips "
-        "(starts and lengths multiples of the rows a chip, chunk / (SP TP) = 256 on the 8x4; its last chip padded; "
-        "tt/packed.GluedChunk align); engine rows = model rows",
     ),
     "PACKED_SEGS_MAX": Setting(
         8,

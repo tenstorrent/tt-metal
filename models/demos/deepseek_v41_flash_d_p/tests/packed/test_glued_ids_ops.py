@@ -104,16 +104,14 @@ def test_glued_ids_ops(mesh_device, monkeypatch):
     bad, n_ok, builds, preps = [], 0, 0, 0
     pc = PrepCount()
     lays = _layouts(chunk, chunk // (sp * tp), rnd)
-    runs = [("off", ci, d) for ci, d in enumerate(lays)] + [("on", ci, d) for ci, d in enumerate(lays)]
     with switch("PACKED", "on"), switch("PACKED_GLUED", "on"), switch("PACKED_GLUED_DYNAMIC", "on"), switch(
         "POS_DYNAMIC", "on"
     ):
-        for chips, ci, desc in runs:  # (PB.9G: PACKED_CHIPS off = back to back, on = chip-aligned lanes)
+        for ci, desc in enumerate(lays):  # (PB.9G: every layout as chip-aligned lanes, the only layout since CU.3)
             try:
-                with switch("PACKED_CHIPS", chips):
-                    rd = as_run_desc(desc, mesh)
-                    inp = make_input(mesh, desc, _ids(desc, vmax))
-            except AssertionError:  # (a back-to-back layout whose segments need more chips than the chunk has)
+                rd = as_run_desc(desc, mesh)
+                inp = make_input(mesh, desc, _ids(desc, vmax))
+            except AssertionError:  # (a layout whose segments need more chips than the chunk has)
                 continue
             assert getattr(rd, "glued", False), desc
             e0, p0 = cache_entries(mesh), pc.n
@@ -124,8 +122,7 @@ def test_glued_ids_ops(mesh_device, monkeypatch):
                 e1 = cache_entries(mesh)
                 builds += 0 if e0 is None or e1 is None else e1 - e0
                 preps += pc.n - p0
-            with switch("PACKED_CHIPS", chips):
-                want = ids_from_input(mesh, inp, rd).clamp(0, vmax)  # (the host path: model rows, PAD -> vocab - 1)
+            want = ids_from_input(mesh, inp, rd).clamp(0, vmax)  # (the host path: model rows, PAD -> vocab - 1)
             got_dev = ttnn.get_device_tensors(dev)
             for r in range(sp):
                 for c in range(tp):

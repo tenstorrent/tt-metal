@@ -17,28 +17,22 @@ permuted on the host to the chip's stream-column order, padded to 32 output colu
 mantissa bits HiFi4 multiplies of in1, DS41-42) and the exact partial sum of
 squares (ttnn.bringup.mhc_pre_xing_pack, SFPU fp32) in column 24 of the same [S/SP, 32] row; one exchange over axis 1
 (all_gather + ttnn.add, exact, K-30; tt/common.py:tp_sum) completes both. Then, on every chip of the row (the
-output is replicated over TP), setting HC_SINKHORN:
-  sfpu_fp32 (default) = ttnn.bringup.mhc_pre_xing(deepseek=True): one program from the exchanged row, mixes x
-    rsqrt(sum / 4H + norm_eps), the sigmoids and the Sinkhorn in DeepSeek's order (reference/kernels.py:sinkhorn_split)
-    lane-wise fp32 on the SFPU (FIX.4);
-  fpu = the composed rsqrt chain, then ttnn.experimental.deepseek_prefill.mhc_split_sinkhorn (DeepSeek-V4's kernel,
-    K-20; logits capped at 80 instead of the row max), whose FPU steps read fp32 at TF32 (DS41-40).
+output is replicated over TP), ttnn.bringup.mhc_pre_xing(deepseek=True): one program from the exchanged row, mixes x
+rsqrt(sum / 4H + norm_eps), the sigmoids and the Sinkhorn in DeepSeek's order (reference/kernels.py:sinkhorn_split)
+lane-wise fp32 on the SFPU (FIX.4).
 """
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 import torch
 
 import ttnn
-from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import build_consts
 
 from . import ccl, host_alloc
 from . import mm_configs as mm
 from .ccl import dealloc
 from .common import DRAM, TP_AXIS, compute_config, fpu_weight, tp_sum
-from .cores import from_torch, nonmm_grid, sub_cores
+from .cores import from_torch, nonmm_grid
 from .layout import HC, streams_cols_to_chip_major
 from .settings import settings
 
@@ -74,7 +68,6 @@ class TtHcMixes:
         tp = 1 if self.rows else mesh.shape[1]
         assert hidden % (tp * 32) == 0, f"hidden {hidden} does not split into tiles over TP {tp}"
         self.mesh, self.hidden = mesh, hidden
-        self.inv_n = 1.0 / float(HC * hidden)
         self.norm_eps, self.hc_eps, self.iters = float(norm_eps), float(hc_eps), int(iters)
         self.ckc = compute_config(mesh)
         # MHC_FUSED=on: the residual's mhc_post(stats_weight=fn_t) multiplies x' @ fn^T at the same fidelity (fp32 DEST)
@@ -97,24 +90,9 @@ class TtHcMixes:
                 mesh, mesh_shape=tuple(mesh.shape), dims=(None, None if self.rows else 2)
             ),
         )
-        self.sinkhorn = "sfpu_fp32"  # (HC_SINKHORN: fpu removed in CU.1)
-        self.gather = ccl.glue_fold()  # GLUE_FOLD=on (P.19): the fused step's exchange as one all_gather
-        # sfpu_fp32: the fork's scalars (runtime args of one program shared by every layer; fp32 values, exact)
+        # the fork's scalars (runtime args of one program shared by every layer; fp32 values, exact)
         self.scale = [float(v) for v in scale.float().reshape(-1)]
         self.base = [float(v) for v in base.float().reshape(-1)]
-        self.consts = None
-        if self.sinkhorn == "sfpu_fp32":
-            return
-        # fpu: the Sinkhorn kernel's constants (SEL_pre / post / comb with the scales folded in, the bases, RB / CB).
-        consts = build_consts(SimpleNamespace(n=HC), scale.float().reshape(-1), base.float().reshape(-1))
-        self.consts = from_torch(
-            consts.reshape(8, W, W).contiguous(),
-            dtype=ttnn.float32,
-            layout=ttnn.TILE_LAYOUT,
-            device=mesh,
-            memory_config=DRAM,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
-        )
 
     def partial_row(self, x: ttnn.Tensor) -> ttnn.Tensor:
         """This chip's partial row [1, 1, R, 32]: x @ fn^T (its hidden slice) in columns 0..23, its sum of x^2 in
@@ -185,15 +163,14 @@ class TtHcMixes:
         one exchange and ONE ttnn.bringup.mhc_pre_xing(collapse_pre=pre) program. ``row``: this chip's partial row
         when the previous residual already emitted it (mhc_post stats); None = compute it here (matmul + pack).
         Consumes ``row``, not x / pre."""
-        assert self.sinkhorn == "sfpu_fp32", "MHC_FUSED=on needs HC_SINKHORN=sfpu_fp32"
         if row is None:
             row = self.partial_row(x)
         tp = self.mesh.shape[TP_AXIS]
         partials = {}
         if self.rows:  # OWN_ROWS=on (P.23): the chip's row is the whole row (full-K fp32 sums), nothing to exchange
             red = row
-        elif self.gather and tp > 1:
-            # GLUE_FOLD=on (P.19): ONE all_gather of the chips' fp32 rows over TP -> [1, TP, R, 32]; mhc_pre_xing adds
+        elif tp > 1:
+            # GLUE_FOLD (P.19): ONE all_gather of the chips' fp32 rows over TP -> [1, TP, R, 32]; mhc_pre_xing adds
             # them in mesh-column order on the SFPU (exact fp32: _gather_add's sum; no bf16 RS, no casts)
             red = ccl.all_gather(row, 1, TP_AXIS, site="mhc.row")  # (HOST_ALLOC: load-time output)
             partials = {"partials": tp}
@@ -227,7 +204,6 @@ class TtHcMixes:
         return (hc if hco is None else hco), (y if yo is None else yo)
 
     def __call__(self, x: ttnn.Tensor) -> ttnn.Tensor:
-        rows = x.shape[-2]
         mix = mm.matmul(
             x, self.fn_t, site="hc.fn", dtype=ttnn.float32, compute_kernel_config=self.ckc, memory_config=DRAM
         )
@@ -240,42 +216,21 @@ class TtHcMixes:
         else:
             red = tp_sum(self.mesh, packed)
             dealloc(packed)
-        if self.sinkhorn == "sfpu_fp32":
-            hc, _ = ttnn.bringup.mhc_pre_xing(
-                red,
-                None,
-                scale=self.scale,
-                base=self.base,
-                norm_width=float(HC * self.hidden),
-                n=HC,
-                norm_eps=self.norm_eps,
-                hc_eps=self.hc_eps,
-                sinkhorn_iters=self.iters,
-                deepseek=True,
-                max_grid=nonmm_grid(),
-            )
-            dealloc(red)
-            return hc
-        ss = ttnn.slice(red, [0, 0, 0, SS_COL], [1, 1, rows, SS_COL + 1], sub_core_grids=sub_cores(red))
-        ms = ttnn.multiply(ss, self.inv_n, dtype=ttnn.float32, sub_core_grids=sub_cores(ss))
-        dealloc(ss)
-        t = ttnn.add(ms, self.norm_eps, dtype=ttnn.float32, sub_core_grids=sub_cores(ms))
-        dealloc(ms)
-        rs = ttnn.rsqrt(t, sub_core_grids=sub_cores(t))
-        dealloc(t)
-        mixes = ttnn.multiply(
-            red, rs, dtype=ttnn.float32, memory_config=DRAM, sub_core_grids=sub_cores(red)
-        )  # column 24 is ignored below
-        dealloc(red)
-        dealloc(rs)
-        pre, post, comb = ttnn.experimental.deepseek_prefill.mhc_split_sinkhorn(
-            mixes, self.consts, HC, self.iters, self.hc_eps
+        hc, _ = ttnn.bringup.mhc_pre_xing(
+            red,
+            None,
+            scale=self.scale,
+            base=self.base,
+            norm_width=float(HC * self.hidden),
+            n=HC,
+            norm_eps=self.norm_eps,
+            hc_eps=self.hc_eps,
+            sinkhorn_iters=self.iters,
+            deepseek=True,
+            max_grid=nonmm_grid(),
         )
-        dealloc(mixes)
-        out = ttnn.concat([pre, post, comb], dim=-1, memory_config=DRAM, sub_core_grids=sub_cores())
-        for t_ in (pre, post, comb):
-            dealloc(t_)
-        return ttnn.reshape(out, [1, 1, rows, NG], sub_core_grids=sub_cores(out))
+        dealloc(red)
+        return hc
 
 
 def build_hc(mesh, ck, cfg, layer: int, step: str, rows: bool = False) -> TtHcMixes:

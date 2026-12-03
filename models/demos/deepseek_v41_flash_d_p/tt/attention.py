@@ -66,23 +66,12 @@ from ttnn.bringup.grouped_matmul_ttnn import supported as gmm_supported
 
 import ttnn
 
-from . import ccl, host_alloc, lean
+from . import ccl, host_alloc
 from . import mm_configs as mm
 from .ccl import dealloc
-from .common import (
-    DRAM,
-    SP_AXIS,
-    TP_AXIS,
-    act_dtype,
-    attn_compute_config,
-    bf16_activations,
-    dense_dtype,
-    gemm_dtype,
-    gemm_input,
-    sum_cols,
-)
+from .common import DRAM, SP_AXIS, TP_AXIS, act_dtype, attn_compute_config, dense_dtype, gemm_dtype, gemm_input
 from .cores import dm_grid, from_torch, max_grid, slice_write, sub_cores, to_rm
-from .rope import RopeTable, glue, rope_chain
+from .rope import RopeTable, rope_chain
 from .served import CacheSlab, DeviceScalars, alloc_served
 from .settings import settings
 
@@ -214,11 +203,11 @@ def wqb_layout(mesh, shape, rows: int) -> "gmm_bank.BankLayout":
     return lay
 
 
-def wqb_bank_ok(mesh, shape, rows: int, sp32: bool) -> bool:
+def wqb_bank_ok(mesh, shape, rows: int) -> bool:
     """Whether this load's wq_b can take the G = 1 bank path (MB.QB, agent rule 15: a per-box condition read at load):
-    ATTN_SP32_PROJ (every column on every chip), a swept row count (mm_configs.WQB_BANK_KNOBS: 160 / 256 rows a chip)
-    and a layout on the chip's matmul-capped grid. Otherwise WQB_BANK is moot and the interleaved call runs."""
-    if not sp32 or mm.wqb_bank_knobs(rows) is None:
+    a swept row count (mm_configs.WQB_BANK_KNOBS: 160 / 256 rows a chip) and a layout on the chip's matmul-capped
+    grid. Otherwise WQB_BANK is moot and the interleaved call runs."""
+    if mm.wqb_bank_knobs(rows) is None:
         return False
     try:
         wqb_layout(mesh, shape, rows)
@@ -301,18 +290,19 @@ class WindowTables:
         self.zero_carry = _upload(mesh, torch.zeros(1, 1, WINDOW, 512), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
         self._scalars = {}
         self._rings = {}  # WINDOW_KV_KEEP=none (P.32): {layer: the working WindowRing every slot's cache shares}
-        self._snap_buf = None  # WINDOW_KV_KEEP=snapshot128 (P.42): the snapshot gather's load-time output
         self._snap_send = None  # CHEAP_CCL=on (P.65): the snapshot's prepared broadcast (tt/snapshot_send.py)
-        # GLUE_FOLD=on (P.19): the server-order index row of the latest start, sliced once for every cache write of
+        # GLUE_FOLD (P.19): the server-order index row of the latest start, sliced once for every cache write of
         # the chunk (window caches, compressed caches); the device scalars memoized likewise (tt/served.DeviceScalars)
-        self.fold = True  # (GLUE_FOLD=on, its only value since CU.1)
         self._srv_row = None  # (k, [1, 1, 1, W] uint32)
         self._blocks = None  # WINDOW_KV_FORMAT=bfp8_blocks: the window region every layer writes in turn
         # CKV_PACK_BEFORE_GATHER=on (P.11), load time (agent rule 5; allocated here, not mid-forward, DS41-146): per SP
         # row block size n (W: window rows, compressed rows at ratio 1; W / 2: ratio 2) the chunk-relative row index
         # of the SP row's own rows (the pad mask) and the packed buffers, {(kind, n): (local, gathered)}: "rows" =
         # bfloat4_b row records (compressed KV), "blocks" = bfloat8_b window blocks of 32 rows
-        self._sp_iota, self._packed, self._carry = {}, {}, None
+        self._sp_iota, self._packed = {}, {}
+        # bfp8_blocks with packed gathers: the window cache keeps the chunk's last 4 blocks as the next chunk's carry
+        # (TtWindowCache._tail_buf)
+        self.keeps_tail = False
         # WINDOW_KV_FORMAT=bfp8_tiles (P.18), load time: the region index lists, the chip's own rows' pad-mask iota,
         # the SP row's iota for the served write's mask (``mask_local``) and the neighbour send
         self.region_index, self._chip_iota, self.send = None, None, None
@@ -360,20 +350,7 @@ class WindowTables:
                     self._packed[("rows", n)] = self._pair(n, ROW_BFP4_BYTES)
             if self.blocks_on:
                 self._packed[("blocks", g.w)] = self._pair(g.w // 32, WINDOW_BLOCK_BYTES)
-                # the carry read from the served cache (WINDOW_KV_KEEP=full's carry_owner, gather_carry: removed in
-                # CU.1): each chip's 4 carry blocks, over TP, over the mesh (chip-linear r TP + c). Still allocated: its
-                # presence (carry_local) selects the cache's kept-tail block buffer (_tail_buf)
-                c = WINDOW // 32
-                self._carry = [
-                    ttnn.zeros(
-                        [1, 1, k * c, WINDOW_BLOCK_BYTES],
-                        dtype=ttnn.uint8,
-                        layout=ttnn.ROW_MAJOR_LAYOUT,
-                        device=mesh,
-                        memory_config=DRAM,
-                    )
-                    for k in (1, g.tp, g.n)
-                ]
+                self.keeps_tail = True
 
     def _pair(self, pages: int, width: int) -> tuple[ttnn.Tensor, ttnn.Tensor]:
         """(local [1, 1, pages, width], gathered [1, 1, SP pages, width]) uint8 ROW_MAJOR (load time)."""
@@ -421,10 +398,6 @@ class WindowTables:
 
     def is_kept(self, t: ttnn.Tensor) -> bool:
         return any(t is pair[1] for pair in self._packed.values())
-
-    def carry_local(self) -> ttnn.Tensor | None:
-        """The local carry block buffer [1, 1, 4, WINDOW_BLOCK_BYTES] (None: not built)."""
-        return self._carry[0] if self._carry is not None else None
 
     def window_blocks(self) -> ttnn.Tensor:
         """WINDOW_KV_FORMAT=bfp8_blocks: the window region [carry 128 | chunk S] as bfloat8_b blocks of 32 rows,
@@ -497,30 +470,14 @@ class WindowTables:
             out[cls] = _upload(self.mesh, ids.to(torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, (0, 1))
         return out
 
-    def snapshot_gather_buf(self) -> tuple:
-        """WINDOW_KV_KEEP=snapshot128 (P.42): the outputs of the snapshot's ring gathers, bf16 ROW_MAJOR, allocated once
-        at load time (the first snapshot cache) and shared by every layer and slot: [1, 1, TP x 192, 512] (over TP) and
-        [1, 1, N x 192, 512] (then over SP: every chip's ring, chip-linear); None for an axis of size 1. Reused by
-        every call: under CCL_IMPL=fabric the gather's ready fence keeps a chip from writing a peer's buffer before the
-        peer started that gather (so after its previous slices of it), sound with each axis on its own semaphore pair
-        (tt/ccl._sems, DS41-216)."""
-        if self._snap_buf is None:
-            g = self.geo
-            alloc = lambda rows: ttnn.allocate_tensor_on_device(
-                ttnn.Shape([1, 1, rows, 512]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.mesh, DRAM
-            )
-            # (the TP gather's output, then the SP gather's: chip-linear r TP + c, chip q's ring at rows q 192)
-            self._snap_buf = (alloc(g.tp * RING) if g.tp > 1 else None, alloc(g.n * RING) if g.sp > 1 else None)
-        return self._snap_buf
-
     def snapshot_send(self, index: int = 0):
         """CHEAP_CCL=on (P.65): the window snapshot's one-program broadcast (tt/snapshot_send.SnapshotSend), made at
-        load time (the first snapshot cache); None on one chip or under CHEAP_CCL=legacy. ``index`` (PB.3, PACKED=on:
+        load time (the first snapshot cache); a mesh of one chip has none (CU.3: no snapshot path there). ``index``
+        (PB.3, PACKED=on:
         the segment's place among a layer's snapshots): its own instance (own arrival semaphores), since back-to-back
         sends of different owners would share the per-block arrival counters (an increment of the next send's tree
         taken for this one's: DS41-324); 0 is today's."""
-        if self.geo.n < 2 or not cheap_snapshot():
-            return None
+        assert self.geo.n > 1, "the window snapshot broadcast needs a mesh of 2 chips or more"
         if index:
             sends = self.__dict__.setdefault("_snap_sends", {})
             if index not in sends:
@@ -544,7 +501,7 @@ class WindowTables:
     def scalars(self, step: int, n: int) -> DeviceScalars:
         """Load-time device values 0, step, .., (n - 1) step (tt/served.DeviceScalars), shared by every cache."""
         if (step, n) not in self._scalars:
-            self._scalars[(step, n)] = DeviceScalars(self.mesh, [step * k for k in range(n)], memo=self.fold)
+            self._scalars[(step, n)] = DeviceScalars(self.mesh, [step * k for k in range(n)], memo=True)
         return self._scalars[(step, n)]
 
     def srv_row(self, k: int) -> ttnn.Tensor:
@@ -565,10 +522,9 @@ class WindowTables:
                 memory_config=DRAM,
                 sub_core_grids=sub_cores(self.srv),
             )
-        if self.fold:
-            if hit is not None:
-                dealloc(hit[1])
-            self._srv_row = (k, idx)
+        if hit is not None:
+            dealloc(hit[1])
+        self._srv_row = (k, idx)
         return idx
 
     def release_srv(self, idx: ttnn.Tensor) -> None:
@@ -578,11 +534,6 @@ class WindowTables:
 
 RING = WINDOW + 64  # WINDOW_KV_KEEP=ring (P.32): rows kept a layer, the window + the server's kv_block_size
 SNAP = WINDOW  # WINDOW_KV_KEEP=snapshot128 (P.42): rows of the served window snapshot a layer (position p at p % 128)
-
-
-def cheap_snapshot() -> bool:
-    """CHEAP_CCL (P.65): on = the window snapshot as one prepared fabric broadcast (tt/snapshot_send.py)."""
-    return True  # (CHEAP_CCL=on, its only value since CU.1)
 
 
 def window_keep() -> str:
@@ -759,8 +710,7 @@ class TtWindowCache:
             assert (slab.rows, slab.width) == (SNAP, self.WIDTH), (slab.rows, slab.width)
             self.snap, slab = slab, None
             self.ring_owned, self.ring = True, WindowRing(mesh, self.WIDTH)
-            if tables.snapshot_send() is None:  # (load time: CHEAP_CCL=on gathers nothing, P.65)
-                tables.snapshot_gather_buf()
+            tables.snapshot_send()  # (load time: the snapshot's broadcast, P.65)
             if self.max_seq - g.chunk > 0:
                 self.pin, self.pin_at = WindowRing(mesh, self.WIDTH), self.max_seq - g.chunk
         else:
@@ -798,7 +748,7 @@ class TtWindowCache:
                 device=mesh,
                 memory_config=DRAM,
             )
-        if tables.carry_local() is not None:
+        if tables.keeps_tail:
             self._tail_buf = ttnn.zeros(
                 [1, 1, WINDOW // 32, WINDOW_BLOCK_BYTES],
                 dtype=ttnn.uint8,
@@ -958,11 +908,10 @@ class TtWindowCache:
         self._before_ring_write(start)
         q_rows = g.q_rows
         pieces = []
-        pin = True
-        if lean.ON[0]:  # LEAN_PY=on (P.66): no per-chip _pin_put call when the chunk's rows miss the pin's span
-            pin = self.pin is not None and max(start, self.pin_at - WINDOW, 0) < min(
-                start + g.n * q_rows, self.pin_at, -(-int(end) // 32) * 32
-            )
+        # LEAN_PY (P.66): no per-chip _pin_put call when the chunk's rows miss the pin's span
+        pin = self.pin is not None and max(start, self.pin_at - WINDOW, 0) < min(
+            start + g.n * q_rows, self.pin_at, -(-int(end) // 32) * 32
+        )
         for q in range(g.n):
             a, b = max(lo - start, q * q_rows), min(hi - start, (q + 1) * q_rows)
             if a < b:
@@ -1191,10 +1140,8 @@ class TtWindowCache:
     def write_snapshot(self, end: int, src: "TtWindowCache | None" = None, send: int = 0, batch=None) -> None:
         """The served snapshot after a chunk ending at ``end`` (device ops only; after the layer's window write, before
         its ack): position p at row p % 128 for p in [cap - 128, cap), cap = snapshot_cap(end), read from the ring
-        (``_snapshot_rows``: blocks held by one chip gathered from it, so every chip holds the same bytes); rows of no
-        position < cap (cap < 128) zero; rows of p >= cap never written. One stock-path write of the 128 rows
-        (ttnn.bringup.update_padded_kv_cache, start 0: every chip the same rows; slice_write takes no sharded output),
-        on the ring's small grid (WINDOW_RING_CORES). Rows the ring does not hold (a window truncated
+        by one broadcast program (tt/snapshot_send.SnapshotSend: each block from the chip that holds it, so every chip
+        holds the same bytes); rows of no position < cap (cap < 128) zero; rows of p >= cap never written. Rows the ring does not hold (a window truncated
         at a replay start, DECODER_SKIP=replay128 / exact) are zero (noted in ``snap_missing``).
         ``src`` (P.43, SKIP_TAIL_START=cap): the cache whose ring holds the rows, when not this one: DECODER_SKIP=
         replay128's decoder tail (the tail state's window cache of this layer, written by the tail's chunk; its ring
@@ -1211,99 +1158,22 @@ class TtWindowCache:
             lo -= 32
         self.snap_missing = (max(0, cap - SNAP), lo) if lo > max(0, cap - SNAP) else None
         send = self.tables.snapshot_send(send)
-        if send is not None:  # CHEAP_CCL=on (P.65): one prepared program, the owner's rows only (tt/snapshot_send.py)
-            ring = src.ring
-            blocks = []
-            for k0 in range(0, SNAP, 32):
-                p = cap - SNAP + ((k0 - cap) % SNAP)  # (as _snapshot_rows: the position at snapshot rows [k0, k0 + 32))
-                if p < lo:
-                    blocks.append(("zero", 0))
-                else:
-                    o = ring.own[(p // 32) % ring.BLOCKS]
-                    blocks.append(("local" if o is None else int(o), p % RING))
-            snap = self.snap
-            if batch is not None:
-                batch.append((send, ring.t, snap.tensor, snap.batch * snap.rows, blocks))
-            else:
-                send(ring.t, snap.tensor, snap.batch * snap.rows, blocks)
-            self.snap_cap = cap
-            return
-        rows = self._snapshot_rows(cap, lo, src.ring) if lo < cap else self.tables.zero_carry
-        # every chip writes the same 128 rows at local row 0 of its (slot, layer) slab: kv_actual_global 0 is the
-        # uniform per-device offset 0 on every SP row (and TP column: no tp_axis); the input is replicated
-        snap = self.snap
-        ttnn.bringup.update_padded_kv_cache(
-            snap.tensor,
-            rows,
-            slot_idx=snap.slot,
-            layer_idx=snap.row,
-            num_layers=snap.layers,
-            kv_actual_global=0,
-            cluster_axis=SP_AXIS,
-            max_grid=self.ring.grid,
-        )
-        if rows is not self.tables.zero_carry:
-            dealloc(rows)
-        self.snap_cap = cap
-
-    def _snapshot_rows(self, cap: int, lo: int, ring: "WindowRing | None" = None) -> ttnn.Tensor:
-        """[1, 1, 128, 512] bf16 ROW_MAJOR, replicated, in SNAPSHOT order: row k = position p with p % 128 == k for p in
-        [lo, cap) (lo 32-aligned, the ring holds [lo, cap)), zeros elsewhere. Read from the ring (position p at ring row
-        p % 192); when a block is held by one chip (``write_own``), every chip's whole ring gathered over the mesh in
-        the model's all_gathers (tt/ccl.all_gather, TP then SP) into the load-time buffers
-        (``WindowTables.snapshot_gather_buf``; chip q's ring
-        at rows [q 192, (q + 1) 192)), the owner's rows taken. The 32-row pieces sliced straight into snapshot row order
-        (contiguous ones merged) and concatenated: no rotation, no layout change, no intermediate before the gather.
-        Small ops on the ring's grid (WINDOW_RING_CORES). ``ring``: the ring read (default this cache's; P.43: the
-        decoder tail's)."""
-        ring = self.ring if ring is None else ring
-        cores = ring.cores
-        owners = {q: ring.own[(q // 32) % ring.BLOCKS] for q in range(lo, cap, 32)}
-        src, stride = ring.t, 0  # (position p of owner q: src row q stride + p % 192)
-        temps = []
-        if any(o is not None for o in owners.values()):
-            # (the model's gathers (CCL_IMPL), TP then SP, into the load-time outputs; under fabric each axis on its
-            # own semaphore pair (tt/ccl._sems, DS41-216: one pair for both axes left wrong rows on whole TP columns).
-            # A gather that takes no output (CCL_IMPL=stock) returns a tensor of its own, freed below.)
-            tp_out, sp_out = self.tables.snapshot_gather_buf()
-            src, stride = ring.t, RING
-            for out, axis in ((tp_out, TP_AXIS), (sp_out, SP_AXIS)):
-                if out is not None:
-                    got = ccl.all_gather(src, 2, axis, out=out)
-                    if got.buffer_address() != out.buffer_address():
-                        temps.append(got)
-                        src = got
-                    else:
-                        src = out
-        runs = []  # (src row, rows) or (None, rows) for zeros, in snapshot row order
+        # CHEAP_CCL (P.65): one prepared program, the owner's rows only (tt/snapshot_send.py)
+        ring = src.ring
+        blocks = []
         for k0 in range(0, SNAP, 32):
-            p = cap - SNAP + ((k0 - cap) % SNAP)  # the position of [cap - 128, cap) at snapshot rows [k0, k0 + 32)
-            piece = (None, 32) if p < lo else ((owners[p] or 0) * stride + p % RING, 32)
-            last = runs[-1] if runs else None
-            if last is not None and piece[0] is None and last[0] is None:
-                runs[-1] = (None, last[1] + 32)
-            elif last is not None and None not in (piece[0], last[0]) and last[0] + last[1] == piece[0]:
-                runs[-1] = (last[0], last[1] + 32)
+            p = cap - SNAP + ((k0 - cap) % SNAP)  # the position at snapshot rows [k0, k0 + 32)
+            if p < lo:
+                blocks.append(("zero", 0))
             else:
-                runs.append(piece)
-        parts = []
-        for r0, m in runs:  # (never a full-range slice: the sources have >= 192 rows, K-1)
-            if r0 is None:
-                z = self.tables.zero_carry
-                parts.append(ttnn.slice(z, [0, 0, 0, 0], [1, 1, m, self.WIDTH], sub_core_grids=sub_cores(z)))
-            else:
-                parts.append(
-                    ttnn.slice(src, [0, 0, r0, 0], [1, 1, r0 + m, self.WIDTH], memory_config=DRAM, sub_core_grids=cores)
-                )
-        if len(parts) == 1:
-            out = parts[0]
+                o = ring.own[(p // 32) % ring.BLOCKS]
+                blocks.append(("local" if o is None else int(o), p % RING))
+        snap = self.snap
+        if batch is not None:
+            batch.append((send, ring.t, snap.tensor, snap.batch * snap.rows, blocks))
         else:
-            out = ttnn.concat(parts, dim=2, memory_config=DRAM, sub_core_grids=cores)
-            for t in parts:
-                dealloc(t)
-        for t in temps:
-            dealloc(t)
-        return out
+            send(ring.t, snap.tensor, snap.batch * snap.rows, blocks)
+        self.snap_cap = cap
 
     def snapshot_host(self) -> torch.Tensor:
         """The served snapshot [128, 512] bf16 of every chip (chip-linear list), host (tests)."""
@@ -1449,32 +1319,20 @@ class TtWindowAttention:
         self.groups, self.rank = cfg.o_groups, cfg.o_lora_rank
         assert cfg.window == WINDOW and self.d == TtWindowCache.WIDTH, (cfg.window, self.d)
         assert self.heads % g.tp == 0 and self.groups % g.tp == 0, (self.heads, self.groups, g.tp)
-        self.h_l, self.g_l = self.heads // g.tp, self.groups // g.tp
-        # ATTN_SP32_PROJ=on (P.9): the projections on the chip's own query rows with every head / group (module
-        # docstring); built on ROPE_IMPL=on's stock rope path (off there: the path before P.9)
-        self.sp32 = rope.stock  # (ATTN_SP32_PROJ=on, its only value since CU.1)
-        if self.sp32:
-            self.h_l, self.g_l = self.heads, self.groups
+        # ATTN_SP32_PROJ (P.9): the projections on the chip's own query rows with every head / group (module
+        # docstring); every weight replicated
+        self.h_l, self.g_l = self.heads, self.groups
         # OWN_ROWS=on (P.23, tt/model.py sets it): attn_out stays the chip's own rows [1, 1, S/(SP TP), H] (the
         # residual's layout then): no exit all_to_all
         self.keep_rows = False
-
-        def wdim(d):  # sp32: every weight replicated
-            return None if self.sp32 else d
-
         self.hpg = self.heads // self.groups  # heads per wo_a group
         self.ckc = attn_compute_config(mesh)  # wq_b, sparse_sdpa, wo_a, wo_b: ATTN_FIDELITY (P.7)
         self.scale = self.d**-0.5
         # NORM_GEMM_DTYPE=on (P.21, tt/model.py): q_resid arrives as wq_b's bfloat8_b input with the scale folded in
         self.q_prescaled = False
         assert self.heads % 32 == 0, f"sparse_sdpa needs a multiple of 32 heads per chip ({self.heads} after reshard)"
-        self.o_sum = "gather_add"  # (ATTN_O_SUM, its only value since CU.1)
-        self.fold = True  # P.19: window-path glue (_table) (GLUE_FOLD=on, its only value since CU.1)
-        # ATTN_GLUE=on / ROPE_IMPL=on (P.15 / P.17; their only values since CU.1): q / output through the rope chain
-        # (tt/rope.rope_chain), every weight in checkpoint order, the table read as stored (interleaved)
-        self.glue = glue()
-        self.stock = rope.stock
-        assert self.glue and self.stock
+        # ATTN_GLUE / ROPE_IMPL (P.15 / P.17): q / output through the rope chain (tt/rope.rope_chain), every weight in
+        # checkpoint order, the table read as stored (interleaved)
         self.INTERLEAVED = True  # the table as stored (no per-chunk transform of the window rows)
         # WINDOW_KV_FORMAT=bfp8_blocks (DS41-150): the window region as bfloat8_b blocks, rows as stored
         self.win8 = tables.blocks_on  # (P.31: the tables' path, WINDOW_KV_FORMAT but where a chip owns < 128 rows)
@@ -1507,18 +1365,17 @@ class TtWindowAttention:
         self.wq_b = self.wq_b_bank = self.wqb_layout = None
         # MB.QB (rule 15): the bank path only where this box's rows a chip have a swept layout (wqb_bank_ok); else the
         # interleaved copy whatever WQB_BANK says
-        self.wqb_bank_ok = wqb_bank_ok(mesh, self.wq_b_shape, self.geo.q_rows, self.sp32)
+        self.wqb_bank_ok = wqb_bank_ok(mesh, self.wq_b_shape, self.geo.q_rows)
         if not self.wqb_bank_ok and settings.get("WQB_BANK") == "on" and not _WQB_NOTED:
             _WQB_NOTED.append(True)
             print(
                 f"WQB_BANK=on: no wq_b bank layout at {self.geo.q_rows} rows a chip on this mesh "
-                f"({tuple(mesh.shape)}, sp32 {self.sp32}): the interleaved call (mm_configs.WQB_BANK_KNOBS)",
+                f"({tuple(mesh.shape)}): the interleaved call (mm_configs.WQB_BANK_KNOBS)",
                 flush=True,
             )
         for kind in self._wqb_kinds(wqb_load_kinds()):
             self._wqb_attach(kind, wq_b_t)
-        # wo_a [groups * rank, hpg * 512] -> [1, groups, hpg * 512, rank], groups split over TP; bf16-exact
-        self._woa_perm = perm
+        # wo_a [groups * rank, hpg * 512] -> [1, groups, hpg * 512, rank]; bf16-exact
         wo_a_t = self._woa_host(w["wo_a"])
         self.wo_a_shape = tuple(int(v) for v in wo_a_t.shape)  # (the logical [1, G, K, N], whichever copy is loaded)
         self.wo_a_dtype = dense_dtype(wo_a_t, "attn.wo_a")
@@ -1531,7 +1388,7 @@ class TtWindowAttention:
         wo_b = w["wo_b"].float()
         assert torch.equal(wo_b.bfloat16().float(), wo_b), "wo_b must be bf16-exact"
         wo_b_t = wo_b.t().reshape(1, 1, -1, wo_b.shape[0]).contiguous()
-        self.wo_b = _upload(mesh, wo_b_t, dense_dtype(wo_b_t, "attn.wo_b"), ttnn.TILE_LAYOUT, wdim((None, 2)))
+        self.wo_b = _upload(mesh, wo_b_t, dense_dtype(wo_b_t, "attn.wo_b"), ttnn.TILE_LAYOUT)
         self.hidden = wo_b.shape[0]
         # the sink in sparse_sdpa's units (it multiplies by the op's scale, 1 here): every head on every chip
         sink = w["attn_sink"].float().reshape(1, 1, 1, self.heads)
@@ -1546,16 +1403,12 @@ class TtWindowAttention:
         return wq_b.t().reshape(1, 1, -1, self.heads * self.d).contiguous()
 
     def _wqb_attach(self, kind: str, wq_b_t: torch.Tensor) -> None:
-        """Upload one wq_b copy: "interleaved" (today's: DRAM interleaved, columns split over TP unless sp32) or "bank"
-        (WQB_BANK=on: grouped_matmul_ttnn/bank.py's G = 1 WIDTH_SHARDED per-bank copy, replicated: needs
-        ATTN_SP32_PROJ)."""
+        """Upload one wq_b copy (replicated, ATTN_SP32_PROJ): "interleaved" (DRAM interleaved) or "bank" (WQB_BANK=on:
+        grouped_matmul_ttnn/bank.py's G = 1 WIDTH_SHARDED per-bank copy)."""
         if kind == "interleaved":
-            dims = None if self.sp32 else (None, 3)
-            self.wq_b = _upload(self.mesh, wq_b_t, self.wq_b_dtype, ttnn.TILE_LAYOUT, dims)
+            self.wq_b = _upload(self.mesh, wq_b_t, self.wq_b_dtype, ttnn.TILE_LAYOUT)
             return
         assert kind == "bank", kind
-        if not self.sp32:
-            raise RuntimeError("WQB_BANK=on needs ATTN_SP32_PROJ=on (every wq_b column on every chip, replicated)")
         lay = wqb_layout(self.mesh, self.wq_b_shape, self.geo.q_rows)
         # (bank.upload: the plain host TILE conversion, then the sharded placement: today's bfp8 bytes, DS41-392)
         self.wq_b_bank = gmm_bank.upload(wq_b_t, lay, self.mesh, self.wq_b_dtype)
@@ -1617,19 +1470,12 @@ class TtWindowAttention:
         """The checkpoint's wo_a [groups * rank, hpg * 512] -> the uploaded [1, groups, hpg * 512, rank] (host)."""
         wo_a = raw.float().view(self.groups, self.rank, -1)
         assert torch.equal(wo_a.bfloat16().float(), wo_a), "wo_a must be bf16-exact"
-        if (
-            self.glue and not self.stock
-        ):  # each head's input columns in the order the bf16 output writes: [nope | re | ro]
-            perm = self._woa_perm
-            wo_a = wo_a.view(self.groups, self.rank, self.hpg, self.d)[..., perm].reshape(self.groups, self.rank, -1)
         return wo_a.transpose(1, 2).unsqueeze(0).contiguous()
 
     def _woa_attach(self, kind: str, wo_a_t: torch.Tensor) -> None:
         """Upload the wo_a copy: "bank" (WOA_BANK=on: grouped_matmul_ttnn/bank.py's WIDTH_SHARDED per-bank copy,
-        replicated: needs ATTN_SP32_PROJ; CU.1 removed the interleaved copy)."""
+        replicated; CU.1 removed the interleaved copy)."""
         assert kind == "bank", kind
-        if not self.sp32:
-            raise RuntimeError("WOA_BANK=on needs ATTN_SP32_PROJ=on (every wo_a group on every chip, replicated)")
         lay = woa_layout(self.mesh, self.wo_a_shape)
         # (bank.upload: the plain host TILE conversion, then the sharded placement: today's bfp8 bytes, DS41-392)
         self.wo_a_bank = gmm_bank.upload(wo_a_t, lay, self.mesh, self.wo_a_dtype)
@@ -1646,7 +1492,7 @@ class TtWindowAttention:
     def _rope_rows(self, start: int, length: int):
         """cos / sin of the chunk's positions as the projections read them: the chip row's S/SP rows, or the chip's
         own S/(SP TP) query rows under ATTN_SP32_PROJ=on (P.9). Release with ``self.rope.free``."""
-        return self.rope.rows(start, length, tp_split=self.sp32 and self.geo.tp > 1)
+        return self.rope.rows(start, length, tp_split=self.geo.tp > 1)
 
     def _window_rows(self, kv: ttnn.Tensor, start: int, end: int, cache: TtWindowCache, blocks: bool = False):
         """Writes the chunk's rows into the cache; returns (carry [1, 1, 128, 512], kv_rm [1, 1, S, 512]) bf16
@@ -1662,7 +1508,7 @@ class TtWindowAttention:
             if full is not kv:
                 dealloc(full)
             full = nxt
-        if self.fold and end - start == g.chunk:  # GLUE_FOLD=on (P.19): no pad rows, the mask would multiply by 1
+        if end - start == g.chunk:  # GLUE_FOLD (P.19): no pad rows, the mask would multiply by 1
             masked = full
         else:
             keep = ttnn.lt(  # (FIX.36: capped, rule 18)
@@ -1906,10 +1752,7 @@ class TtWindowAttention:
     def _release_window(self, carry, kv_rm, cache: TtWindowCache, start: int, end: int) -> None:
         if carry is not self.tables.zero_carry:
             dealloc(carry)
-        if self.fold:  # GLUE_FOLD=on (P.19): the rows stay as the next chunk's carry source
-            cache.keep_rows(kv_rm, start, end)
-        else:
-            dealloc(kv_rm)
+        cache.keep_rows(kv_rm, start, end)  # GLUE_FOLD (P.19): the rows stay as the next chunk's carry source
 
     def _table(self, kv: ttnn.Tensor, start: int, end: int, cache: TtWindowCache) -> ttnn.Tensor:
         """Writes the chunk's rows into the cache; returns the sparse table [1, 1, 128 + S, 512] bf16 ROW_MAJOR
@@ -1960,7 +1803,6 @@ class TtWindowAttention:
         # the chip's own rows). ROPE_CHAINS=on (P.22): ONE fork call reads each head straight from wq_b's output (tile
         # columns 16 h .. 16 h + 15), ropes its tail and writes sparse_sdpa's ROW_MAJOR q (no split, no untilize).
         # CU.1 removed the other paths (ROPE_CHAINS / ATTN_SP32_PROJ / ATTN_GLUE / ROPE_IMPL off).
-        assert self.sp32
         xr = q_resid
         if self.geo.tp > 1 and q_resid.shape[-2] != self.geo.q_rows:
             xr = ttnn.mesh_partition(q_resid, dim=2, cluster_axis=TP_AXIS, memory_config=DRAM)
@@ -2054,7 +1896,6 @@ class TtWindowAttention:
     def _out(self, o_rm: ttnn.Tensor, cos: ttnn.Tensor, sin: ttnn.Tensor) -> ttnn.Tensor:
         """sparse_sdpa output [1, H, S/(SP TP), 512] bf16 ROW_MAJOR -> attn_out [1, 1, S/SP, H/TP] (fp32; bf16 under
         ATTN_GLUE=on with CCL_IMPL=fabric_bf16)."""
-        assert self.sp32
         # ROPE_CHAINS=on (P.22): ONE fork call reads sparse_sdpa's ROW_MAJOR output, applies the inverse rope and
         # writes wo_a's input: the heads of a wo_a group side by side, in its GEMM dtype (bfloat8_b packed as
         # ttnn.typecast packs it; no to_layout, nlp_concat_heads or typecast)
@@ -2078,7 +1919,7 @@ class TtWindowAttention:
         ``_out_proj``)."""
         # BF16_ACTIVATIONS=on (P.20): wo_a writes bf16 (the GPU code's bf16 einsum), no cast after it; GEMM_INPUTS=bfp8
         # (FIX.7): it writes wo_b's input as bfloat8_b (the reference's fp8 act quant of wo_b's input) directly
-        ydt = gemm_dtype() if (self.glue and bf16_activations()) else ttnn.float32
+        ydt = gemm_dtype()
         grid = max_grid()
         bw, depth, rt = mm.gmm_knobs(oa.shape, self.wo_a_shape)  # (PB.MM256: GMM256 under MM_TUNED256=on)
         # WOA_BANK=on (WA.3; its only value since CU.1, with ATTN_ROOFLINE=True and WOA_BANK_ONE_GROUP=True): the
@@ -2110,44 +1951,26 @@ class TtWindowAttention:
         yq = gemm_input(y)  # (P1.4: wo_a wrote the concatenated [1, 1, S/SP, G/TP rank])
         if yq is not y:
             dealloc(y)
-        if self.sp32:
-            # ATTN_SP32_PROJ=on (P.9): the whole sum over K here: wo_b writes the GPU code's bf16 output of the chip's
-            # rows [1, 1, S/(SP TP), H]; ONE all_to_all over TP (split H, concat rows) -> [1, 1, S/SP, H/TP]
-            # LEAN_PY=on (P.66, OWN_ROWS): the attention output into one load-time buffer for every layer (read by this
-            # layer's attn_residual only, which the next layer's wo_b is queued after; the block's free skips it)
-            zo = (
-                host_alloc.mm_out(self.mesh, "attn.wo_b_out", yq, self.wo_b, act_dtype())
-                if self.keep_rows and lean.ON[0]
-                else None
-            )
-            z = mm.linear(
-                yq,
-                self.wo_b,
-                site="attn.wo_b",
-                dtype=act_dtype(),
-                compute_kernel_config=self.ckc,
-                memory_config=DRAM,
-                out=zo,
-            )
-            dealloc(yq)
-            if self.keep_rows:  # OWN_ROWS=on (P.23): the residual rests on these rows
-                return z
-            out = self._reshard(z, in_dim=2, out_dim=3)  # concat rows (in_dim), split H (out_dim)
-            if out is not z:
-                dealloc(z)
-            return out
-        # CCL_IMPL=fabric_bf16 (P.6): the partial written in bf16 for the bf16 reduce-scatter (tt/ccl.py:partial_dtype)
-        zdt = ccl.partial_dtype(self.mesh) if self.o_sum == "gather_add" else ttnn.float32
-        z = mm.linear(yq, self.wo_b, site="attn.wo_b", dtype=zdt, compute_kernel_config=self.ckc, memory_config=DRAM)
+        # ATTN_SP32_PROJ (P.9): the whole sum over K here: wo_b writes the GPU code's bf16 output of the chip's rows
+        # [1, 1, S/(SP TP), H]; ONE all_to_all over TP (split H, concat rows) -> [1, 1, S/SP, H/TP]
+        # LEAN_PY (P.66, OWN_ROWS): the attention output into one load-time buffer for every layer (read by this
+        # layer's attn_residual only, which the next layer's wo_b is queued after; the block's free skips it)
+        zo = host_alloc.mm_out(self.mesh, "attn.wo_b_out", yq, self.wo_b, act_dtype()) if self.keep_rows else None
+        z = mm.linear(
+            yq,
+            self.wo_b,
+            site="attn.wo_b",
+            dtype=act_dtype(),
+            compute_kernel_config=self.ckc,
+            memory_config=DRAM,
+            out=zo,
+        )
         dealloc(yq)
-        if self.geo.tp == 1:
+        if self.keep_rows:  # OWN_ROWS (P.23): the residual rests on these rows
             return z
-        if self.o_sum == "reduce_scatter":
-            out = ttnn.reduce_scatter(z, dim=3, cluster_axis=TP_AXIS, memory_config=DRAM)
-        else:
-            # ATTN_GLUE=on: the bf16 reduce-scatter's result as is (tt/residual.py casts only where it needs fp32)
-            out = sum_cols(self.mesh, z, fp32=not self.glue)
-        dealloc(z)
+        out = self._reshard(z, in_dim=2, out_dim=3)  # concat rows (in_dim), split H (out_dim)
+        if out is not z:
+            dealloc(z)
         return out
 
     def chunk_of(self, rows: int) -> int:

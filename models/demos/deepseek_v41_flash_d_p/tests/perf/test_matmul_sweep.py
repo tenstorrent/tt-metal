@@ -870,13 +870,17 @@ def _sweep_one(mesh, grid, call, budget) -> dict:
 
 
 def _sweep_gmm(mesh, grid, call, budget) -> dict:
-    """PB.MM256: ttnn.bringup.grouped_matmul (the attention's wo_a, x [1, G, M, K] @ w [1, G, K, N]): its knobs block_w
-    (K tiles a block), depth (K blocks buffered) and rt (row tiles a DST block) on the call's own grid cap, vs today's
-    (WO_A_GMM_BLOCK_W / WO_A_GMM_DEPTH, rt 1). Kept: deterministic, every chip equal, bit-identical to today's output;
-    the fastest (> 1 % over today) is the GMM256 entry."""
+    """PB.MM256: ttnn.bringup.grouped_matmul (the attention's wo_a, x [1, G, M, K] @ w [1, G, K, N]) on its bank path
+    as the model calls it (CU.3: the op takes w_layout only since CU.2; the weight placed by bank.upload on the model's
+    wo_a layout, tt/attention.woa_layout = bank.plan with WOA_BANK_SHAPE / WOA_BANK_CORES on the matmul-capped grid;
+    w_inflight / x_ahead the model's, mm.woa_bank_knobs): its knobs block_w (K tiles a block), depth (K blocks
+    buffered) and rt (row tiles a DST block), vs today's (mm.gmm_knobs' block_w / rt, mm.woa_bank_knobs' depth). Kept:
+    deterministic, every chip equal, bit-identical to today's output; the fastest (> 1 % over today) is the GMM256
+    entry."""
+    from ttnn.bringup.grouped_matmul_ttnn import bank as gmm_bank
     from ttnn.bringup.grouped_matmul_ttnn import supported
 
-    from models.demos.deepseek_v41_flash_d_p.tt.settings import settings as _s
+    from models.demos.deepseek_v41_flash_d_p.tt.attention import woa_layout
 
     a_shape, b_shape = call["a"], call["b"]
     adt, bdt, odt = DT[call["a_dtype"]], DT[call["b_dtype"]], DT[call["out_dtype"]]
@@ -890,12 +894,18 @@ def _sweep_gmm(mesh, grid, call, budget) -> dict:
     K = a_shape[-1]
     x = _rep(mesh, torch.randn(*a_shape), adt)
     x2 = _rep(mesh, torch.randn(*a_shape), adt)
-    w = _rep(mesh, torch.randn(*b_shape) / K**0.5, bdt)
-    truth = _chip0(x) @ _chip0(w)  # (MB.9 WIDE: per group, float64 on the device's rounded inputs)
+    wt = torch.randn(*b_shape) / K**0.5
+    lay = woa_layout(mesh, b_shape)
+    w = gmm_bank.upload(wt, lay, mesh, bdt)
+    wr = _rep(mesh, wt, bdt)  # (the same bfp8 bytes, interleaved: the float64 truth's rounded weight)
+    truth = _chip0(x) @ _chip0(wr)  # (MB.9 WIDE: per group, float64 on the device's rounded inputs)
+    ttnn.deallocate(wr)
+    bw0, _, rt0 = mm.gmm_knobs(tuple(a_shape), tuple(b_shape))
+    d0, wi, xa = mm.woa_bank_knobs(a_shape)
     Mt = a_shape[-2] // 32
     nt = b_shape[-1] // 32
     pn_max = -(-nt // min(grid.x, nt))  # (column tiles of the widest core: rt x pn_max tiles in DEST, at most 8)
-    cur_knobs = (int(_s.get("WO_A_GMM_BLOCK_W")), int(_s.get("WO_A_GMM_DEPTH")), 1)
+    cur_knobs = (int(bw0), int(d0), int(rt0))
     knobs = [cur_knobs]
     for bw in (cur_knobs[0],) if ASSOC else (1, 2, 4, 8, 16, 32):  # (block_w sets the L1-acc summation order)
         if (K // 32) % bw or not supported(tuple(a_shape), tuple(b_shape), adt, bdt, odt, mesh, grid, bw):
@@ -908,7 +918,18 @@ def _sweep_gmm(mesh, grid, call, budget) -> dict:
     def fn_of(k, t=None):
         bw, depth, rt = k
         return lambda t=x: ttnn.bringup.grouped_matmul(
-            t, w, dtype=odt, compute_kernel_config=ckc, max_grid=grid, block_w=bw, depth=depth, rt=rt
+            t,
+            w,
+            w_layout=lay,
+            dtype=odt,
+            compute_kernel_config=ckc,
+            max_grid=grid,
+            block_w=bw,
+            depth=depth,
+            rt=rt,
+            w_inflight=wi,
+            x_ahead=xa,
+            one_group=True,
         )
 
     ok, cur_h = [], None

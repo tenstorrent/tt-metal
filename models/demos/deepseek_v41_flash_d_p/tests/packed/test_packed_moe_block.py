@@ -155,9 +155,6 @@ def test_packed_moe_block(mesh_device):
     assert int(S.data["target"]["chunk"]) == CHUNK, "run with BRINGUP_CHUNK=8192 (the load's chunk)"
     model = S.hooks().device_model(mesh_device, S, list(S.layers()), lm_head=False)
     assert model.chunk == CHUNK, model.chunk
-    from models.demos.deepseek_v41_flash_d_p.tt.settings import settings
-
-    assert settings.get("MOE_IMPL") == "block" and settings.get("MOE_BLOCK_SRC") == "block", "the shipped MoE block"
     layers = _layers(model)
     rows = _rows(int(model.cfg.dim))
     worst, bad, ms = 0.0, [], {}

@@ -230,8 +230,8 @@ ProgramDescriptor glued_rows(
 }
 
 // ----------------------------------------------------------------------------------------------- glued ids reorder
-// GLUED_IDS consts: [W, SP, vocab - 1, header words, block, cap, align(, segment slots: PK8.1)]; io [input (gathered
-// unless align), dst]. (CU.2: IDS_REORDER, the single chunk's ids_reorder.cpp, removed: NATIVE_FUSIONS=off only.)
+// GLUED_IDS consts: [W, SP, vocab - 1, header words, block, cap, align (> 0)(, segment slots: PK8.1)]; io [input,
+// dst]. (CU.2: IDS_REORDER, the single chunk's ids_reorder.cpp, removed: NATIVE_FUSIONS=off only.)
 ProgramDescriptor ids(
     const ChunkPlan& p,
     const std::vector<Tensor>& io,
@@ -241,8 +241,10 @@ ProgramDescriptor ids(
     const auto& k = p.consts;
     const CoreRangeSet crs = rect(0, 0, 0, 0);
     ProgramDescriptor prog;
-    const uint32_t w = k.at(0), sp = k.at(1), hdr = k.at(3), align = k.at(6);
-    const uint32_t size = 64 + (4 * (((align != 0u ? 1 : sp) * (w + hdr)) + w));
+    const uint32_t w = k.at(0), hdr = k.at(3), align = k.at(6);
+    TT_FATAL(
+        align != 0u, "chunk_program GLUED_IDS: chip-aligned lanes only (align 0, the back-to-back layout, removed)");
+    const uint32_t size = 64 + (4 * ((w + hdr) + w));
     prog.cbs.push_back(byte_cb(size, crs));
     // PK8.1 option (GLUED_IDS): consts[7] segment slots (a define; absent: the kernel's 6)
     const bool nseg_opt = k.size() > 7;
@@ -263,7 +265,7 @@ ProgramDescriptor ids(
 }
 
 // --------------------------------------------------------------------------------------------------------- derive
-// consts: [chunk, SP, TP, R, block, align(, segment slots, header bytes: PK8.1)]; groups: the sections, each
+// consts: [chunk, SP, TP, R, block, align (= R)(, segment slots, header bytes: PK8.1)]; groups: the sections, each
 //   [code (0 keep, 1 region, 2 ckeep, 3 idx, 4 srv), cand, bsel, ckeep_fast, cores, a0..a5, outputs, first output io,
 //    values, first value]
 // io [header, the sections' outputs]; values [header byte offset, the sections' values]. Every section runs the
@@ -277,6 +279,7 @@ ProgramDescriptor derive(
     std::vector<SlotRef>& slots) {
     const auto& k = p.consts;
     const uint32_t chunk = k.at(0), sp = k.at(1), tp = k.at(2), R = k.at(3), block = k.at(4), align = k.at(5);
+    TT_FATAL(align == R, "chunk_program derive: chip-aligned lanes only (align {} vs {} rows a chip)", align, R);
     // PK8.1 option: consts[6] segment slots, consts[7] header bytes read (absent: the kernel's 6 / 128)
     const bool nseg_opt = k.size() > 7;
     const uint32_t hdr_bytes = nseg_opt ? k.at(7) : 128;

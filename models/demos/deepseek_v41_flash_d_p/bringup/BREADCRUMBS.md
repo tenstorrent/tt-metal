@@ -2256,3 +2256,30 @@
   cold_mid_end / follow_block / follow_tile / pulled_back 0 failures each; snapshot compared for all 40 layers at
   every turn's cap; golden coverage n/a printed for 32 window layers (no golden row in range) in the first three and
   for index layers 24/28/32/36 in all four. FIX.48#test_determinism not run here (brief: VF.1 only on the device).
+
+## CU.3 (fix.1, 2026-12-03): dead arms deleted, single-valued switches folded (OWNER "I don't need dead code")
+- Deleted (one row each in bringup/REMOVED.md, last commit c2b9d61951b): mhc fpu Sinkhorn + TP gather; norm off
+  branch; residual addcmul / unfolded arms; engram_add non-fused arms; common tp_sum(how) / bf16_activations /
+  attn_sp32 / own_rows / sum_cols; ccl prepared / fabric / bf16_sums / sum_cols and the stock arms; lean set_mode;
+  CHEAP_CCL legacy snapshot gather (_snapshot_rows etc.); WindowTables._carry (now `keeps_tail`); attention _out_wo
+  non-sp32 / glue arms; indexer candidates_of / bias_of; rope / compressor / kv / q_a stock arms; packed_glued's
+  back-to-back layout (rolls, phases, passes, rows_map, kv_lane_rows); chips_on; GluedIdsReorder's gather; Settings
+  PACKED_CHIPS, MOE_IMPL, MOE_HEAD, MOE_BLOCK_SRC. C++: sdpa fork kv_lane_rows; chunk_program derive ALIGN_ROWS 0 +
+  phase tables, glued_ids ALIGN 0. One rebuild (+ an incremental one after clang-format).
+- Kept on purpose: the exact fabric_reduce_scatter (`tp_sum(exact=True)`): the component harness builds engram_add
+  with own_rows=False and TP_SUM_BLOCKS=rows takes it. The MoE adapter is untouched (owner), so `lean.ON`,
+  `ccl.glue_fold()` and EXPERTS_PRECISION stay. WINDOW_KV_KEEP / PREFILL_END stay (frozen caches.py, DS41-461).
+  WO_A_GMM_DEPTH stays (free-valued; mm.gmm_knobs still returns it, the bank path uses mm.woa_bank_knobs' depth).
+  tt/packed.py's GluedChunk align-0 host arms stay (host descriptor; as_run_desc always aligns).
+- Reachability: under chip-aligned lanes GluedGeo has one pass and off % R == 0, so Call.roll is False and every
+  phase 0; _index_dynamic runs only with PACKED_GLUED_DYNAMIC=on, where self.dv is set; the derive's phased tables
+  equal the plain ones. ChipRows keep copies stay (several ring calls a layer on the static path).
+- Broken tests: tests/woa/test_woa_probe.py deleted (WA.2 step 0, decided; helpers -> tests/woa/probe_common.py for
+  test_qbob_bank_probe); tests/packed/test_chunk8192_ops.py deleted (PB.2, decided; imported a fork test CU.2
+  deleted); tests/perf/test_matmul_sweep.py `_sweep_gmm` ported to bank.upload on tt/attention.woa_layout (bank.plan)
+  with w_layout / one_group and the model's woa_bank_knobs; it imports and lists its 4 tests on the CPU.
+- Rule 20: no per-chunk value changed path; the glued ids input is each mesh row's own page (as before under align),
+  the derive tables are device data from the chunk header, the sdpa lane map a runtime arg (kv_lane_map_runtime).
+- Core map: no op added; sparse_sdpa keeps max_grid 11 x 10 (110 cores run its matmuls); the derive / glued ids
+  programs are data movement only.
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate CU.3 --spec $BRINGUP_SPEC --check`.

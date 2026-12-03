@@ -21,12 +21,12 @@ Resting layout between steps (components.yaml header, tt/layout.py): per chip (r
 
 Rows are the chunk's natural blocks: mesh row r holds positions [start + r S/SP, start + (r + 1) S/SP).
 
-ATTN_SP32=on (P.10, the default): attn_norm, q_resid and kv are the chip's own rows with whole hidden rows instead,
+ATTN_SP32 (P.10): attn_norm, q_resid and kv are the chip's own rows with whole hidden rows instead,
 [1, 1, S/(SP TP), H | 1280 | 512] (mesh column c: rows [c S/(SP TP), (c+1) S/(SP TP)) of its row block, the rows
 sparse_sdpa reads): one all_to_all of attn_in over TP before a local attn_norm (tt/common.cols_to_rows); the
 attention's exit all_to_all (ATTN_SP32_PROJ, P.9) returns to the hidden split.
 
-OWN_ROWS=on (P.23, the default; tt/common.own_rows): the whole residual rests on those rows. Per chip (r, c), rows
+OWN_ROWS (P.23): the whole residual rests on those rows. Per chip (r, c), rows
 [(r TP + c) S/(SP TP), (r TP + c + 1) S/(SP TP)) with every column (tt/layout.own_rows_to_device):
 
     block boundary / h_mid         streams [1, 1, S/(SP TP), 4 x H] (stream-major) + the pending pre [.., 24] fp32
@@ -61,22 +61,11 @@ from models.demos.common.bringup.reference.interface import Ctx, run_block
 
 # DS41-311 (PB.HG): the package attribute fresh after a runner reload
 importlib.import_module(__package__ + ".history_gather")
-from . import ccl, ffn_feed, history_gather, host_alloc, index_keys, lean, single_gather
+from . import ccl, ffn_feed, history_gather, host_alloc, index_keys, single_gather
 from .attention import TtWindowAttention, TtWindowCache, WindowTables, attention_weights, snapshot_cap, window_keep
 from .ccl import dealloc
 from .collapse import TtHcCollapse
-from .common import (
-    DRAM,
-    SP_AXIS,
-    TP_AXIS,
-    act_dtype,
-    attn_sp32,
-    bf16_activations,
-    cols_to_rows,
-    own_rows,
-    set_load_layer,
-    stream_dtype,
-)
+from .common import DRAM, SP_AXIS, TP_AXIS, act_dtype, cols_to_rows, set_load_layer, stream_dtype
 from .compressor import (
     CompressRope,
     TtCompressCaches,
@@ -86,29 +75,20 @@ from .compressor import (
     reindex_alias,
     reindex_layers,
 )
-from .cores import dm_grid, from_torch, init_caps, sub_cores, sub_cores_tiled
+from .cores import dm_grid, from_torch, init_caps, sub_cores
 from .engram import TtEngramRows
 from .engram_add import build_engram_add
 from .engram_kv import build_engram_kv
 from .experts import pinned_upload
 from .indexer import TtCandidateIndexer, TtReindexer, build_indexer, topk_local
 from .kv import TtWindowKv, attn_in_weights, rope_freqs
-from .layout import (
-    HC,
-    hidden_split_to_host,
-    own_rows_to_device,
-    own_rows_to_host,
-    row_split_to_device,
-    row_split_to_host,
-    streams_to_device,
-    streams_to_host,
-)
+from .layout import HC, own_rows_to_device, own_rows_to_host, row_split_to_host
 from .mhc import NG, build_hc
 from .norm import TtDistributedRmsNorm, build_norm
 from .page_copy import ServerIds
 from .q_a import TtAttnInProj, TtQa
 from .residual import build_residual
-from .rope import RopeTable, indexer_glue
+from .rope import RopeTable
 from .settings import settings
 from .sparse_attention import ChunkMemo, SparseIndexTables, TtSparseAttention
 
@@ -200,16 +180,11 @@ def _tensors(v) -> list:
 
 
 def _free(v, protect: set[int] = frozenset()) -> None:
-    if lean.ON[0]:  # LEAN_PY=on (P.66): a load-time tensor (ccl._KEEP) is skipped before the pybind is_allocated query
-        keep = ccl._KEEP
-        for t in _tensors(v):
-            i = id(t)
-            if i not in protect and i not in keep and t.is_allocated():
-                dealloc(t)
-        return
+    keep = ccl._KEEP  # LEAN_PY (P.66): a load-time tensor (ccl._KEEP) is skipped before the pybind is_allocated query
     for t in _tensors(v):
-        if id(t) not in protect and t.is_allocated():
-            dealloc(t)  # GLUE_FOLD=on (P.19): the binding itself (tt/ccl.py:dealloc)
+        i = id(t)
+        if i not in protect and i not in keep and t.is_allocated():
+            dealloc(t)
 
 
 def _ids_to_host(t: ttnn.Tensor, mesh, per_chip: bool = False) -> torch.Tensor:
@@ -506,20 +481,14 @@ class TtDS41Block:
         self.kv_src, self.idx_src = cfg.kv_source_of(i), cfg.index_source_of(i)
         rope = model.rope(r)
         p = f"layers.{i}."
-        # OWN_ROWS=on (P.23): the residual / mHC streams on the chip's own S/(SP TP) rows, whole hidden
-        self.own = model.own
-        # mHC, norms, residuals
-        self.attn_hc = build_hc(mesh, ck, cfg, i, "attn_hc", rows=self.own)
-        self.ffn_hc = build_hc(mesh, ck, cfg, i, "ffn_hc", rows=self.own)
-        self.collapse = TtHcCollapse(n=cfg.hc)
-        self.fused = model.fused  # MHC_FUSED=on (P.14): hc + collapse in one program, residuals emit the next hc row
+        # OWN_ROWS (P.23): the residual / mHC streams on the chip's own S/(SP TP) rows, whole hidden; mHC, norms,
+        # residuals. MHC_FUSED (P.14): hc + collapse in one program, residuals emit the next hc row
+        self.attn_hc = build_hc(mesh, ck, cfg, i, "attn_hc", rows=True)
+        self.ffn_hc = build_hc(mesh, ck, cfg, i, "ffn_hc", rows=True)
         # POST_COLLAPSE=on (P.34): those residuals also emit that hc step's hc and collapsed y (no mhc_pre_xing there)
         self.post_collapse = model.post_collapse
-        self.fold = ccl.glue_fold()  # GLUE_FOLD=on (P.19)
-        # ATTN_SP32=on (P.10): attn_norm, q_a, kv, compressor and the indexer gates on the chip's own S/(SP TP) rows
-        # with whole hidden rows (one all_to_all of attn_in over TP, then local); the attention projections already
-        # run there (ATTN_SP32_PROJ=on, P.9)
-        self.sp32 = attn_sp32()
+        # ATTN_SP32 (P.10): attn_norm, q_a, kv, compressor and the indexer gates on the chip's own S/(SP TP) rows
+        # with whole hidden rows; the attention projections already run there (ATTN_SP32_PROJ, P.9)
         # NORM_GEMM_DTYPE=on (P.21): q_norm writes wq_b's bfloat8_b input (one rounding from fp32 DEST, fork option
         # pack_precise, the softmax scale in its gamma) when the attention alone reads q_resid; with an indexer, q_norm
         # writes bf16 + the indexer's bfp8 q_resid (bfp8_twin). The chip-rows path only (ATTN_SP32). attn_norm stays
@@ -529,16 +498,12 @@ class TtDS41Block:
         for st in self.steps:
             for n in st.inputs:
                 readers.setdefault(n, set()).add(st.name)
-        self.norm_gemm = settings.get("NORM_GEMM_DTYPE") == "on" and self.sp32 and settings.get("GEMM_INPUTS") == "bfp8"
+        self.norm_gemm = settings.get("NORM_GEMM_DTYPE") == "on" and settings.get("GEMM_INPUTS") == "bfp8"
         qr_bfp8 = self.norm_gemm and readers.get("q_resid", set()) <= {"attention"}
         qr_twin = self.norm_gemm and readers.get("q_resid", set()) == {"attention", "indexer"}
-        self.attn_norm = build_norm(mesh, ck, cfg, i, "attn_norm", rows=self.sp32)
-        # (the MoE block's fused head gathers x over TP itself - ffn_norm keeps the column split)
-        fused_head = True
-        if self.own:  # OWN_ROWS=on (P.23): a local norm of the chip's own whole rows (the MoE's owner rows)
-            self.ffn_norm = build_norm(mesh, ck, cfg, i, "ffn_norm", gather=False, rows=True)
-        else:
-            self.ffn_norm = build_norm(mesh, ck, cfg, i, "ffn_norm", gather=False if fused_head else None)
+        self.attn_norm = build_norm(mesh, ck, cfg, i, "attn_norm", rows=True)
+        # OWN_ROWS (P.23): a local norm of the chip's own whole rows (the MoE's owner rows)
+        self.ffn_norm = build_norm(mesh, ck, cfg, i, "ffn_norm", gather=False, rows=True)
         self.attn_res = build_residual(cfg)
         self.ffn_res = build_residual(cfg, step="ffn_residual")
         # NORM_IN_MHC=on (P.35): the pass that writes an hc step's collapsed y (POST_COLLAPSE) writes its norm (whole
@@ -548,7 +513,7 @@ class TtDS41Block:
             if getattr(model, "norm_in_mhc", False) and not norm.split and norm.out_dtype == ttnn.bfloat16:
                 hc.norm = norm
         # attention input: one fused [wq_a | wkv] projection for q_a and kv
-        proj = TtAttnInProj(mesh, attn_in_weights(ck, cfg, i), full_rows=self.sp32)
+        proj = TtAttnInProj(mesh, attn_in_weights(ck, cfg, i), full_rows=True)
         q_scale = float(cfg.head_dim) ** -0.5  # (the attention's softmax scale, TtWindowAttention.scale)
         self.q_a = TtQa(
             mesh,
@@ -564,11 +529,11 @@ class TtDS41Block:
         self.compressor = None
         if cfg.is_kv_source(i) and tail_of is None:
             self.compressor = TtCompressor(
-                mesh, compressor_weights(ck, i), cfg, r, model.compress_rope(r), model.tables, full_rows=self.sp32
+                mesh, compressor_weights(ck, i), cfg, r, model.compress_rope(r), model.tables, full_rows=True
             )
         self.indexer = None
         if cfg.is_index_source(i):
-            self.indexer = build_indexer(mesh, ck, cfg, i, model.max_seq, model.chunk, rope=rope, full_rows=self.sp32)
+            self.indexer = build_indexer(mesh, ck, cfg, i, model.max_seq, model.chunk, rope=rope, full_rows=True)
             self.indexer.local = topk_local()  # INDEXER_TOPK_LOCAL=on (P.8): no TP gather of the top-k
             if tail_of is not None:  # (P.31: the served index keys are in the main chunk's block-cyclic layout)
                 self.indexer.key_rows = tail_of.chunk // tail_of.sp
@@ -577,18 +542,15 @@ class TtDS41Block:
             self.attention = TtSparseAttention(mesh, cfg, w, rope, model.tables, model.sparse_tables())
         else:
             self.attention = TtWindowAttention(mesh, cfg, w, rope, model.tables)
-        if self.own:  # OWN_ROWS=on (P.23): attn_out stays on the chip's rows (no exit all_to_all)
-            assert self.attention.sp32, "OWN_ROWS needs ATTN_SP32_PROJ=on"
-            self.attention.keep_rows = True
+        self.attention.keep_rows = True  # OWN_ROWS (P.23): attn_out stays on the chip's rows (no exit all_to_all)
         if qr_bfp8:
-            assert self.attention.sp32 and self.attention.stock, "NORM_GEMM_DTYPE: q_resid prescaled needs _q_stock"
             assert self.attention.scale == q_scale, (self.attention.scale, q_scale)
             self.attention.q_prescaled = True
         # engram
         self.engram_kv = self.engram_add = None
         if cfg.is_engram(i):
-            self.engram_kv = build_engram_kv(mesh, ck, cfg, i, own_rows=self.own)
-            self.engram_add = build_engram_add(mesh, ck, cfg, i, rows=model.rows, own_rows=self.own)
+            self.engram_kv = build_engram_kv(mesh, ck, cfg, i, own_rows=True)
+            self.engram_add = build_engram_add(mesh, ck, cfg, i, rows=model.rows, own_rows=True)
         # MoE
         self.moe_block = None
         if tail_of is not None:  # (P.31: the main block's MoE layer at the tail chunk, its weights shared)
@@ -597,7 +559,7 @@ class TtDS41Block:
             from .moe_block_v2_adapter import build_moe_block_v2_layer
 
             self.moe_block = build_moe_block_v2_layer(
-                mesh, ck, cfg, i, model.chunk, cache_dir=model.weight_cache, own_rows=self.own
+                mesh, ck, cfg, i, model.chunk, cache_dir=model.weight_cache, own_rows=True
             )
         self.router = self.experts = self.shared = None
         # FFN_FEED=on (P.36): ffn_hc's pass (attn_residual's mhc_post) also writes the head's input on the TP peers
@@ -611,16 +573,6 @@ class TtDS41Block:
         ):
             self.moe_block.feed_buffer()  # (allocated at load: no buffer born inside a forward, DS41-146)
             self.ffn_hc.feed = self._ffn_feed_kwargs
-        # NORM_INTO_MOE=on (P.21): ffn_norm (the column split, bf16, the fork) writes the MoE block's own x and its
-        # bfloat8_b xq (bfp8_twin) in one program; the fused head reads both in place
-        self.norm_into_moe = (
-            not self.own  # (OWN_ROWS: the head's TP all_to_all writes its x; ffn_norm writes its load-time site)
-            and self.moe_block is not None
-            and fused_head
-            and self.ffn_norm.impl == "on"
-            and self.ffn_norm.out_dtype == ttnn.bfloat16
-        )
-        self._moe_xq_ready = False
         self.fns = self._fns()
         # boundaries freed after their last reader (never "in": the caller owns it; never "out")
         last = {}
@@ -653,26 +605,12 @@ class TtDS41Block:
 
         def engram_add(ctx, x, kv):
             # MHC_FUSED=on: the add's mhc_post pass also emits this layer's attn_hc partial row (P.14)
-            s, pre, row = self.engram_add.add(
-                x.streams, kv, x.pre, hc=self.attn_hc if self.fused else None, collapse=self.post_collapse
-            )
+            s, pre, row = self.engram_add.add(x.streams, kv, x.pre, hc=self.attn_hc, collapse=self.post_collapse)
             return DevH(s, pre, stats=(i, row) if row is not None else None)
-
-        def attn_hc(ctx, x):
-            return self.attn_hc(x.streams)
-
-        def attn_collapse(ctx, x):
-            return self.collapse(x.streams, x.pre)
 
         def attn_norm(ctx, x):
             if ctx.extra.pop("attn_normed", False):  # NORM_IN_MHC=on (P.35): attn_hc's pass wrote the norm
                 return x
-            if self.sp32 and not self.own:  # ATTN_SP32=on (P.10): [S/SP, H/TP] -> the chip's rows, a local norm
-                xr = cols_to_rows(self.mesh, x)
-                y = self.attn_norm(xr)
-                if xr is not x:
-                    dealloc(xr)
-                return y
             return self.attn_norm(x)
 
         def q_a(ctx, x):
@@ -730,25 +668,9 @@ class TtDS41Block:
                 )
             return self.attention(qr, kvt, start, end, st.window[i], ckv, top)
 
-        def attn_residual(ctx, x, mix, y):
-            return self.attn_res(x.streams, mix, y)
-
-        def ffn_hc(ctx, h):
-            return self.ffn_hc(h)
-
-        def ffn_collapse(ctx, h, mix):
-            return self.collapse(h, mix)
-
         def ffn_norm(ctx, x):
             if ctx.extra.pop("ffn_normed", False):  # NORM_IN_MHC=on (P.35): ffn_hc's pass wrote the norm
-                self._moe_xq_ready = False
                 return x
-            if self.norm_into_moe:  # (P.21: into the block's buffers; pinned, the block frees nothing of them)
-                xb, xq = self.moe_block.input_buffers()
-                if xb is not None and tuple(xb.shape) == tuple(x.shape) and xb.dtype == ttnn.bfloat16:
-                    self._moe_xq_ready = xq is not None
-                    return self.ffn_norm(x, out=xb, twin=xq)
-            self._moe_xq_ready = False
             return self.ffn_norm(x)
 
         # the MoE block (tt/moe_block_v2_adapter.py): the step names stay; the experts step runs the whole MoE layer
@@ -758,14 +680,13 @@ class TtDS41Block:
             return Keep()
 
         def experts(ctx, x, routing):
-            ready, self._moe_xq_ready = self._moe_xq_ready, False
             # PB.4 (PACKED_MOE=on): a packed chunk's pad rows out of the dispatch (packed_device.MoEPadSpan)
             pk = ctx.extra.get("packed")
             span = None if pk is None else pk.moe_span
             kw = {} if span is None else {"span": span}
             if ctx.extra.pop("ffn_fed", False):  # FFN_FEED=on (P.36): attn_residual's pass wrote the head's x
-                return self.moe_block(x, xq_ready=ready, fed=True, **kw)
-            return self.moe_block(x, xq_ready=ready, **kw)
+                return self.moe_block(x, fed=True, **kw)
+            return self.moe_block(x, **kw)
 
         def shared_expert(ctx, x):
             return Keep()
@@ -773,58 +694,53 @@ class TtDS41Block:
         def moe_add(ctx, a, b):
             return a
 
+        # MHC_FUSED (P.14): the hc steps compute their coefficients and collapse the streams with the given pre
+        # in one program (tt/mhc.py:TtHcMixes.fused); the collapse steps hand that output on. attn_hc collapses x
+        # with the pending pre (the previous ffn_hc's whole mixes), ffn_hc h_mid with attn_hc's mixes (DS41-3).
+        def attn_hc(ctx, x):
+            row = x.take_stats(i)
+            normed = isinstance(row, tuple) and self.attn_hc.norm is not None  # NORM_IN_MHC=on (P.35)
+            if isinstance(row, tuple):  # POST_COLLAPSE=on (P.34): the previous residual's pass made them
+                hc, y = row
+            else:
+                hc, y = self.attn_hc.fused(x.streams, x.pre, row=row)
+            ctx.extra["attn_in"] = y
+            ctx.extra["attn_normed"] = normed
+            ctx.extra["attn_mix"] = hc  # ffn_hc's collapse pre (freed by the block after ffn_collapse)
+            return hc
+
+        def attn_collapse(ctx, x):
+            return ctx.extra.pop("attn_in")
+
+        def attn_residual(ctx, x, mix, y):
+            out, row = self.attn_res.fused(x.streams, mix, y, self.ffn_hc, collapse=self.post_collapse)
+            if row is not None:
+                ctx.extra["ffn_row"] = row
+            return out
+
+        def ffn_hc(ctx, h):
+            row = ctx.extra.pop("ffn_row", None)
+            normed = isinstance(row, tuple) and self.ffn_hc.norm is not None  # NORM_IN_MHC=on (P.35)
+            if isinstance(row, tuple):  # POST_COLLAPSE=on (P.34): attn_residual's pass made them
+                hc, y = row
+            else:
+                hc, y = self.ffn_hc.fused(h, ctx.extra["attn_mix"], row=row)
+            ctx.extra["ffn_in"] = y
+            ctx.extra["ffn_normed"] = normed
+            ctx.extra["ffn_fed"] = normed and self.ffn_hc.fed  # FFN_FEED=on (P.36): the head's input is written
+            self.ffn_hc.fed = False
+            return hc
+
+        def ffn_collapse(ctx, h, mix):
+            ctx.extra.pop("attn_mix", None)
+            return ctx.extra.pop("ffn_in")
+
         def ffn_residual(ctx, h, mix, y):
-            o, pre = self.ffn_res(h, mix, y)
-            return DevH(o, pre)
-
-        if self.fused:
-            # MHC_FUSED=on (P.14): the hc steps compute their coefficients and collapse the streams with the given pre
-            # in one program (tt/mhc.py:TtHcMixes.fused); the collapse steps hand that output on. attn_hc collapses x
-            # with the pending pre (the previous ffn_hc's whole mixes), ffn_hc h_mid with attn_hc's mixes (DS41-3).
-            def attn_hc(ctx, x):  # noqa: F811
-                row = x.take_stats(i)
-                normed = isinstance(row, tuple) and self.attn_hc.norm is not None  # NORM_IN_MHC=on (P.35)
-                if isinstance(row, tuple):  # POST_COLLAPSE=on (P.34): the previous residual's pass made them
-                    hc, y = row
-                else:
-                    hc, y = self.attn_hc.fused(x.streams, x.pre, row=row)
-                ctx.extra["attn_in"] = y
-                ctx.extra["attn_normed"] = normed
-                ctx.extra["attn_mix"] = hc  # ffn_hc's collapse pre (freed by the block after ffn_collapse)
-                return hc
-
-            def attn_collapse(ctx, x):  # noqa: F811
-                return ctx.extra.pop("attn_in")
-
-            def attn_residual(ctx, x, mix, y):  # noqa: F811
-                out, row = self.attn_res.fused(x.streams, mix, y, self.ffn_hc, collapse=self.post_collapse)
-                if row is not None:
-                    ctx.extra["ffn_row"] = row
-                return out
-
-            def ffn_hc(ctx, h):  # noqa: F811
-                row = ctx.extra.pop("ffn_row", None)
-                normed = isinstance(row, tuple) and self.ffn_hc.norm is not None  # NORM_IN_MHC=on (P.35)
-                if isinstance(row, tuple):  # POST_COLLAPSE=on (P.34): attn_residual's pass made them
-                    hc, y = row
-                else:
-                    hc, y = self.ffn_hc.fused(h, ctx.extra["attn_mix"], row=row)
-                ctx.extra["ffn_in"] = y
-                ctx.extra["ffn_normed"] = normed
-                ctx.extra["ffn_fed"] = normed and self.ffn_hc.fed  # FFN_FEED=on (P.36): the head's input is written
-                self.ffn_hc.fed = False
-                return hc
-
-            def ffn_collapse(ctx, h, mix):  # noqa: F811
-                ctx.extra.pop("attn_mix", None)
-                return ctx.extra.pop("ffn_in")
-
-            def ffn_residual(ctx, h, mix, y):  # noqa: F811
-                nxt = self.model.next_hc(i)
-                out, row = self.ffn_res.fused(
-                    h, mix, y, nxt.attn_hc if nxt is not None else None, collapse=self.post_collapse
-                )
-                return DevH(out, mix, stats=(nxt.layer, row) if row is not None else None)
+            nxt = self.model.next_hc(i)
+            out, row = self.ffn_res.fused(
+                h, mix, y, nxt.attn_hc if nxt is not None else None, collapse=self.post_collapse
+            )
+            return DevH(out, mix, stats=(nxt.layer, row) if row is not None else None)
 
         table = dict(
             engram_rows=engram_rows,
@@ -860,7 +776,7 @@ class TtDS41Block:
         the later layers read, written into the served caches as in the full block), the same modules and the same
         ctx; nothing else of the layer runs (no window KV, indexer, attention, MoE). Does not consume ``h``."""
         assert self.compressor is not None and not self.cfg.is_engram(self.layer), self.layer
-        rows = h.streams.shape[-2] * self.mesh.shape[SP_AXIS] * (self.mesh.shape[TP_AXIS] if self.own else 1)
+        rows = h.streams.shape[-2] * self.mesh.shape[SP_AXIS] * self.mesh.shape[TP_AXIS]
         assert rows == self.model.chunk, f"chunk of {rows} rows; the model was built for {self.model.chunk}"
         end = start + rows if end is None else int(end)
         if self.model.write_from(start) >= end:  # DECODER_SKIP=decode (P.51): a chunk wholly below global_write_start
@@ -892,7 +808,7 @@ class TtDS41Block:
         return SKIPPED
 
     def __call__(self, h: DevH, start: int, state: DS41DeviceState, end: int | None = None) -> DevH:
-        rows = h.streams.shape[-2] * self.mesh.shape[SP_AXIS] * (self.mesh.shape[TP_AXIS] if self.own else 1)
+        rows = h.streams.shape[-2] * self.mesh.shape[SP_AXIS] * self.mesh.shape[TP_AXIS]
         assert rows == self.model.chunk, f"chunk of {rows} rows; the model was built for {self.model.chunk}"
         end = start + rows if end is None else int(end)
         ctx = Ctx(self.layer, start, rows, state, extra={"end": end})
@@ -901,38 +817,13 @@ class TtDS41Block:
         # could hand its id to a new tensor, which _free would then skip (a deallocate fewer, at random: FIX.5)
         held = h.tensors()
         protect = {id(t) for t in held}
-        if lean.ON[0]:  # LEAN_PY=on (P.66): the step wrappers built once (_lean_overrides)
-            self._protect = protect
-            try:
-                out = run_block(self.steps, _no_cpu, ctx, h, overrides=self._lean_overrides())
-            finally:
-                self._protect = _NO_IDS
-            del held
-            if state.memo is not None:
-                for slot in self.model.memo_last.get(self.layer, ()):
-                    state.memo.drop(slot)
-            return out
-
-        def wrap(step, fn):
-            dead = self.dead[step.name]
-
-            def run(c, *args):
-                out = fn(c, *args)
-                keep = protect | {id(t) for t in _tensors(out)}
-                inputs = dict(zip(step.inputs, args))
-                for n in dead:
-                    _free(inputs[n], keep)
-                return out
-
-            return run
-
-        overrides = {s.name: wrap(s, self.fns[s.name]) for s in self.steps}
-
-        def no_cpu(name):
-            raise AssertionError(f"layer {self.layer}: step {name} has no device module (all-device model)")
-
-        out = run_block(self.steps, no_cpu, ctx, h, overrides=overrides)
-        del held  # protect's ids were valid for the whole block
+        # LEAN_PY (P.66): the step wrappers built once (_lean_overrides)
+        self._protect = protect
+        try:
+            out = run_block(self.steps, _no_cpu, ctx, h, overrides=self._lean_overrides())
+        finally:
+            self._protect = _NO_IDS
+        del held
         if state.memo is not None:  # INDEXER_GLUE=on (P.16): slots whose last reader of the chunk was this layer
             for slot in self.model.memo_last.get(self.layer, ()):
                 state.memo.drop(slot)
@@ -944,7 +835,7 @@ class TtDS41Block:
         over all rows (the same step functions and freeing as __call__'s LEAN_PY path), the attention steps (q_a, kv,
         compressor, indexer, attention) once per segment at q_a's place (PackedChunk.attention), their output handed
         to attn_residual as attn_out."""
-        rows = h.streams.shape[-2] * self.mesh.shape[SP_AXIS] * (self.mesh.shape[TP_AXIS] if self.own else 1)
+        rows = h.streams.shape[-2] * self.mesh.shape[SP_AXIS] * self.mesh.shape[TP_AXIS]
         assert rows == self.model.chunk, f"chunk of {rows} rows; the model was built for {self.model.chunk}"
         r0 = pk.segs[0]
         ctx = Ctx(self.layer, r0.start, rows, r0.state, extra={"end": r0.run_end, "packed": pk})
@@ -991,7 +882,7 @@ class TtDS41Block:
         """PB.3: kv_only over a packed chunk: attn_hc, attn_collapse, attn_norm once over all rows, the compressor per
         segment (PackedChunk.compress_only). Does not consume ``h``."""
         assert self.compressor is not None and not self.cfg.is_engram(self.layer), self.layer
-        rows = h.streams.shape[-2] * self.mesh.shape[SP_AXIS] * (self.mesh.shape[TP_AXIS] if self.own else 1)
+        rows = h.streams.shape[-2] * self.mesh.shape[SP_AXIS] * self.mesh.shape[TP_AXIS]
         assert rows == self.model.chunk, (rows, self.model.chunk)
         r0 = pk.segs[0]
         ctx = Ctx(self.layer, r0.start, rows, r0.state, extra={"end": r0.run_end})
@@ -1091,18 +982,13 @@ class TtDS41Model:
         from . import packed_device as _pd
 
         _pd.CHIP_ROWS[0] = self.chunk // (self.sp * self.tp)  # PB.9G: chip-aligned lanes' rows a chip (as_run_desc)
-        self.fused = True  # P.14 (MHC_FUSED=on, its only value since CU.1)
-        self.own = own_rows()  # OWN_ROWS (P.23): the streams on each chip's own S/(SP TP) rows, whole hidden
-        self.rows = self.chunk // (self.sp * self.tp if self.own else self.sp)  # the streams' rows a chip
-        # POST_COLLAPSE=on (P.34): the fork's collapse needs bf16 streams, whole rows on a chip (the row's sums whole:
-        # OWN_ROWS) and the SFPU Sinkhorn of mhc_pre_xing; otherwise the path before (setting text)
-        self.post_collapse = (
-            settings.get("POST_COLLAPSE") == "on" and self.fused and self.own and bf16_activations() and ccl.glue_fold()
-        )
+        # OWN_ROWS (P.23): the streams on each chip's own S/(SP TP) rows, whole hidden
+        self.rows = self.chunk // (self.sp * self.tp)  # the streams' rows a chip
+        # POST_COLLAPSE=on (P.34): the fork's collapse of the bf16 streams' whole rows (OWN_ROWS), the SFPU Sinkhorn
+        self.post_collapse = settings.get("POST_COLLAPSE") == "on"
         # NORM_IN_MHC=on (P.35): those passes also normalize the collapsed y (the norm's weight and eps; tt/mhc.py)
         self.norm_in_mhc = self.post_collapse and settings.get("NORM_IN_MHC") == "on"
         ccl.configure()  # GLUE_FOLD=on (P.19): tt/ccl.py:dealloc through the binding
-        lean.configure()  # LEAN_PY (P.66): the trimmed per-layer glue
         for i in self.layers:
             missing = [j for j in cfg.sources(i) if j not in self.layers]
             assert not missing, f"layer {i} reads the state of layers {missing}, which are not loaded"
@@ -1187,7 +1073,7 @@ class TtDS41Model:
         # layer 0's pending pre: one-hot on stream 0 (reference first_block_input), [S/SP, 4] fp32, cloned per chunk
         # (MHC_FUSED=on: [S/SP, 24], the width of the mixes the boundary carries; only columns 0..3 are read)
         rows = self.rows
-        self.pre_w = NG if self.fused else HC
+        self.pre_w = NG
         pre0 = torch.zeros(1, 1, self.chunk, self.pre_w)
         pre0[..., 0] = 1.0
         self.pre0 = self._rows_to_device(pre0.reshape(self.chunk, self.pre_w))
@@ -1195,7 +1081,7 @@ class TtDS41Model:
         self.final_collapse = TtHcCollapse(n=cfg.hc)  # MHC_FUSED=on: mhc_pre_xing(coefficients_given=True)
         # BF16_ACTIVATIONS=on (P.20): the final norm writes bf16 (the GPU code's RMSNorm .to(dtype))
         self.final_norm_mod = TtDistributedRmsNorm(
-            mesh, ck.weight("norm.weight", torch.float32), cfg.eps, split=not self.own, dtype=act_dtype()
+            mesh, ck.weight("norm.weight", torch.float32), cfg.eps, split=False, dtype=act_dtype()
         )  # (OWN_ROWS: the chip's own whole rows, a local norm)
         self.head_w = ck.weight("head.weight", torch.float32) if lm_head else None
         self.blocks = {}
@@ -1242,7 +1128,6 @@ class TtDS41Model:
         self.tail, self.tail_chunk, self._tail_mode, self._tail_at = None, 0, False, None
         self.tail_load_seconds = 0.0
         if self.replay:
-            assert self.own, "DECODER_SKIP=replay128: the tail's input moves on the chips' own rows (OWN_ROWS=on)"
             unit = 32 * self.sp * self.tp  # one tile row a chip
             keys = max(
                 [
@@ -1254,33 +1139,31 @@ class TtDS41Model:
             )  # (TtIndexer: a chunk scores at least top-k keys)
             self.tail_chunk = -(-keys // unit) * unit
             assert cfg.window <= self.tail_chunk <= self.chunk, (cfg.window, self.tail_chunk, self.chunk)
-        # INDEXER_GLUE=on (P.16): the shared tensors of a chunk (tt/sparse_attention.ChunkMemo) and the last loaded
-        # layer that reads each: {layer: [slots dropped after it]}; None = off
-        self.memo_last = None
-        if indexer_glue():
-            last = {}
-            for i in self.layers:
-                if cfg.ratio(i):
-                    last[("comp", cfg.kv_source_of(i))] = i
-                    last[("index", cfg.index_source_of(i))] = i
-                if cfg.is_index_source(i):
-                    last[("keys", cfg.kv_source_of(i))] = i
-            self.memo_last = {}
-            for slot, i in last.items():
-                self.memo_last.setdefault(i, []).append(slot)
+        # INDEXER_GLUE (P.16): the shared tensors of a chunk (tt/sparse_attention.ChunkMemo) and the last loaded
+        # layer that reads each: {layer: [slots dropped after it]}
+        last = {}
+        for i in self.layers:
+            if cfg.ratio(i):
+                last[("comp", cfg.kv_source_of(i))] = i
+                last[("index", cfg.index_source_of(i))] = i
+            if cfg.is_index_source(i):
+                last[("keys", cfg.kv_source_of(i))] = i
+        self.memo_last = {}
+        for slot, i in last.items():
+            self.memo_last.setdefault(i, []).append(slot)
         host_alloc.reserve_sites(self)  # HOST_ALLOC=on (P.15): the in-step gathers' outputs, at load time (DS41-146)
         host_alloc.reserve_forks(self)  # FORK_OUT_BUFFERS=on (P.16): the forks' in-layer outputs, at load time
         self.load_seconds = time.time() - t0
 
     def _rows_to_device(self, x: torch.Tensor) -> ttnn.Tensor:
-        """Host [S, W] -> the boundary's row layout: own rows (OWN_ROWS) or the row split, fp32 (harness / load)."""
-        return own_rows_to_device(self.mesh, x) if self.own else row_split_to_device(self.mesh, x)
+        """Host [S, W] -> the boundary's row layout: own rows (OWN_ROWS), fp32 (harness / load)."""
+        return own_rows_to_device(self.mesh, x)
 
     def next_hc(self, i: int):
         """MHC_FUSED=on: the block whose attn_hc reads layer i's output streams as they are (the next layer, loaded
         and consecutive, without an engram add first), else None (then nothing is emitted for it)."""
         b = self.blocks.get(i + 1)
-        if not self.fused or b is None or self.cfg.is_engram(i + 1):
+        if b is None or self.cfg.is_engram(i + 1):
             return None
         return b
 
@@ -1671,7 +1554,6 @@ class TtDS41Model:
         from .packed_device import FIELDS, PackedChunk, SegRun
 
         assert self.tail_of is None and not self.replay, "PACKED=on: no decoder tail"
-        assert self.own, "PACKED=on moves the chips' own rows (OWN_ROWS=on)"
         assert int(desc.chunk) == self.chunk, (desc.chunk, self.chunk)
         self.end_packed()
         self.wait_engram()  # (a job of the last chunk whose layer did not run)
@@ -1807,11 +1689,9 @@ class TtDS41Model:
             assert isinstance(h, Skipped), f"layer {i}: DECODER_SKIP skips it on this chunk"
             return h
         out = self.blocks[i].packed(h, pk) if segs else h
-        # PB.9G (PACKED_CHIPS=on): every segment's snapshot of the layer in ONE program (SnapshotSend.multi; one
-        # arrival counter a (segment, block)); off: each its own broadcast instance (back-to-back sends, DS41-324)
-        from .packed_device import chips_on
-
-        batch = [] if (chips_on() and not pk.trivial) else None
+        # PB.9G (chip-aligned lanes): every segment's snapshot of the layer in ONE program (SnapshotSend.multi; one
+        # arrival counter a (segment, block)); a trivial chunk: its own send
+        batch = None if pk.trivial else []
         for j, r in enumerate(segs):
             pk.enter(r)
             self._snapshot(i, r.start, r.state, r.run_end, send=j, batch=batch)
@@ -1921,7 +1801,7 @@ class TtDS41Model:
         if full is None or t.shape[-2] == full.shape[-2]:
             return t
         # HOST_HIDE=on (P.78): each chip's 1 / TP share gathered over TP (rows, dim 2) into the layer's load-time buffer
-        if ccl.fabric() and ccl._fits(t, 2):
+        if ccl._fits(t, 2):
             ccl.all_gather(t, 2, TP_AXIS, out=full)  # (high_bw_all_gather into ``full``: hand back that very object)
             dealloc(t)
             return full
@@ -1982,25 +1862,18 @@ class TtDS41Model:
     def _embed_rest(self, e) -> DevH:
         rows, w = self.chunk // self.sp, self.cfg.dim // self.tp
         e4 = ttnn.reshape(e, [1, 1, rows, w], sub_core_grids=sub_cores(e))
-        if self.own:  # OWN_ROWS=on (P.23): the chip's own rows, whole hidden (one all_to_all over TP a chunk)
-            er = cols_to_rows(self.mesh, e4)
-            if er is not e4:
-                dealloc(e4)  # (a view of e's buffer, K-1: e goes with it)
-                if e.is_allocated():
-                    dealloc(e)
-                e = e4 = er
-        if stream_dtype() == ttnn.bfloat16:  # BF16_ACTIVATIONS=on (P.20): the bf16 embedding rows as they are
-            streams = ttnn.concat([e4] * HC, dim=-1, memory_config=DRAM, sub_core_grids=sub_cores())
-            dealloc(e4)
+        # OWN_ROWS (P.23): the chip's own rows, whole hidden (one all_to_all over TP a chunk)
+        er = cols_to_rows(self.mesh, e4)
+        if er is not e4:
+            dealloc(e4)  # (a view of e's buffer, K-1: e goes with it)
             if e.is_allocated():
                 dealloc(e)
-            return DevH(streams, ttnn.clone(self.pre0, memory_config=DRAM))
-        ef = ttnn.typecast(e4, ttnn.float32, memory_config=DRAM, sub_core_grids=sub_cores_tiled(e4))
-        dealloc(e4)  # a view of e's buffer (K-1): then e is freed with it
+            e = e4 = er
+        # BF16_ACTIVATIONS (P.20): the bf16 embedding rows as they are
+        streams = ttnn.concat([e4] * HC, dim=-1, memory_config=DRAM, sub_core_grids=sub_cores())
+        dealloc(e4)
         if e.is_allocated():
             dealloc(e)
-        streams = ttnn.concat([ef] * HC, dim=-1, memory_config=DRAM, sub_core_grids=sub_cores())
-        dealloc(ef)
         return DevH(streams, ttnn.clone(self.pre0, memory_config=DRAM))
 
     def layer(self, i: int, h: DevH, start: int, state: DS41DeviceState, end: int | None = None) -> DevH:
@@ -2103,11 +1976,10 @@ class TtDS41Model:
         pre = h[:, HC * hidden :].float()
         if self.pre_w > HC:  # MHC_FUSED=on: the boundary's pre is [S, 24] wide (columns 4.. unread)
             pre = torch.nn.functional.pad(pre, (0, self.pre_w - HC))
-        if self.own:  # OWN_ROWS=on (P.23): the chip's own rows, every column
-            return DevH(
-                own_rows_to_device(self.mesh, h[:, : HC * hidden], stream_dtype()), own_rows_to_device(self.mesh, pre)
-            )
-        return DevH(streams_to_device(self.mesh, h, hidden), row_split_to_device(self.mesh, pre))
+        # OWN_ROWS (P.23): the chip's own rows, every column
+        return DevH(
+            own_rows_to_device(self.mesh, h[:, : HC * hidden], stream_dtype()), own_rows_to_device(self.mesh, pre)
+        )
 
     def to_host(self, h) -> torch.Tensor:
         """DevH -> the reference's packed [S, 4H + 4]; a hidden-split tensor (the final norm) -> [S, H]. DECODER_SKIP=
@@ -2117,15 +1989,11 @@ class TtDS41Model:
             return self.tail.to_host(h.t)
         if isinstance(h, TailH):
             return self.tail.to_host(DevH(h.streams, h.pre))
-        if self.own:  # OWN_ROWS=on (P.23): every tensor is the chips' own rows, concatenated in chip order
-            if isinstance(h, DevH):
-                s = own_rows_to_host(self.mesh, h.streams).float()
-                return torch.cat([s, own_rows_to_host(self.mesh, h.pre, HC).float()], dim=-1)
-            return own_rows_to_host(self.mesh, h).float()
+        # OWN_ROWS (P.23): every tensor is the chips' own rows, concatenated in chip order
         if isinstance(h, DevH):
-            s = streams_to_host(self.mesh, h.streams, self.cfg.dim).float()
-            return torch.cat([s, row_split_to_host(self.mesh, h.pre, HC).float()], dim=-1)
-        return hidden_split_to_host(self.mesh, h).float()
+            s = own_rows_to_host(self.mesh, h.streams).float()
+            return torch.cat([s, own_rows_to_host(self.mesh, h.pre, HC).float()], dim=-1)
+        return own_rows_to_host(self.mesh, h).float()
 
     def logits(self, hidden, rows) -> torch.Tensor:
         assert self.head_w is not None, "built without the LM head"

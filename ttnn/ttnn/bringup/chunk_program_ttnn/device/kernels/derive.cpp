@@ -43,9 +43,8 @@ constexpr auto cap0_args = x_args;
 constexpr auto tab_args = x_args;
 constexpr uint32_t HPAGE = HPAGE_BYTES;
 
-#ifndef ALIGN_ROWS
-#define ALIGN_ROWS 0
-#endif
+// PB.9G: rows a chip of chip-aligned lanes (CU.3: the only layout; the back-to-back layout, ALIGN_ROWS 0, is removed)
+static_assert(ALIGN_ROWS > 0, "derive: ALIGN_ROWS (rows a chip of chip-aligned lanes) is required");
 
 struct Seg {
     uint32_t start, rows, off, lane, gws;
@@ -80,8 +79,7 @@ void kernel_main() {
         const uint32_t rows = cap > st ? cap - st : 0;
         // PB.9G (ALIGN_ROWS = rows a chip): a segment owns whole chips (its length rounded up, at least one chip)
         const uint32_t len = en > st ? en - st : 1;
-        constexpr uint32_t AR = ALIGN_ROWS ? ALIGN_ROWS : 1;  // (no division by a zero constant)
-        const uint32_t ext = ALIGN_ROWS ? (len + AR - 1) / AR * AR : rows;
+        const uint32_t ext = (len + ALIGN_ROWS - 1) / ALIGN_ROWS * ALIGN_ROWS;
         if (rows) {
             s[ns].start = st;
             s[ns].rows = rows;
@@ -282,7 +280,8 @@ void kernel_main() {
             }
 #endif
         }
-        // the ChipRows piece tables (tt/glued_derive.slot): [count, (source row, destination row, rows) x count]
+        // the ChipRows piece tables (tt/glued_derive.slot): [count, (source row, destination row, rows) x count];
+        // chip-aligned lanes: every row's top-k at its own row (no phase rolls, CU.3)
         zero_words(buf, 64 * 32);
         auto put = [&](uint32_t t, uint32_t np, const uint32_t* w) {
             volatile tt_l1_ptr uint32_t* tb = u + t * 32;
@@ -295,37 +294,14 @@ void kernel_main() {
             const bool e = p < ne;
             const uint32_t j = e ? ej[p] : 0;
             const uint32_t a = e ? ea[p] : 0, b = e ? eb[p] : 0;
-            const uint32_t offr = e ? s[j].off % R : 0;
-            uint32_t w[6];
-            const uint32_t c = e ? (R - offr) % R : 0;
-            if (c) {
-                w[0] = 0;
-                w[1] = c;
-                w[2] = R - c;
-                w[3] = R - c;
-                w[4] = 0;
-                w[5] = c;
-                put(p, 2, w);
-            } else {
-                w[0] = 0;
-                w[1] = 0;
-                w[2] = R;
-                put(p, 1, w);
-            }
             uint32_t k0[3] = {a, a, b - a};
-            const uint32_t t = (a + R - offr) % R;
-            const uint32_t first = (b - a) < (R - t) ? (b - a) : (R - t);
-            uint32_t k1[6] = {t, a, first, 0, a + first, b - a - first};
-            const uint32_t n1 = first < b - a ? 2 : 1;
             if (e) {
                 put(NSEG + p, 1, k0);
-                put(2 * NSEG + p, n1, k1);
             }
 #if D_CAND
             if (e) {
                 const uint32_t L = nbv[j] >= A4 ? 1 : 0;
                 put(3 * NSEG + 2 * NSEG * L + p, 1, k0);
-                put(3 * NSEG + 2 * NSEG * L + NSEG + p, n1, k1);
             }
 #endif
         }

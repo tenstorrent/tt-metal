@@ -6,29 +6,13 @@ RMSNorm) on the SP x TP mesh, fp32 throughout:
 
     out [S, H] = w * (x * rsqrt(mean(x^2) + eps))          eps = norm_eps (1e-20)
 
-Per chip (r, c) the input is the chip's rows and hidden columns [1, 1, S/SP, H/TP] fp32 TILE (tt/collapse.py output);
-the output has the same split. Composition (all fp32 on the SFPU, so every product and sum is an exact fp32 operation;
-K-30: the FPU, which rms_norm_pre/post_all_gather use, reads fp32 at about TF32; K-12: those ops also leave junk in the
-stats tile on an fp32 input):
+Per chip (r, c) the input is the chip's rows and hidden columns [1, 1, S/SP, H/TP] TILE (tt/collapse.py output);
+the output has the same split. ffn_norm (``gather=True``) adds one all_gather (dim 3, cluster_axis 1; a data move,
+exact) of the output -> [1, 1, S/SP, H] per chip, replicated over the mesh row: the router reads these whole rows,
+and ``quant(y)`` (y in the experts' input dtype, a cast at most) gives the x the shared and the routed experts both
+read, computed once per layer. No host work in __call__.
 
-    ttnn.bringup.mhc_pre_xing_pack(n=1)   the chip's exact sum x^2 over its H/TP columns -> column 3 of a [S/SP, 32]
-                                          row (the op overwrites that column of the ``mix`` it is given; any fp32
-                                          [S/SP, 32] tile does, so x's first 32 columns serve, no per-call constant)
-    slice column 3 -> tt/common.py:tp_sum all_gather over axis 1 + ttnn.add in mesh-column order (exact, bit-identical
-                                          on every chip of the row)
-    x (1/H) + eps -> ttnn.rsqrt           [S/SP, 1]
-    x * rstd ([S/SP, 1] column broadcast) * w ([1, H/TP] row broadcast; the chip's slice of w, fp32, built at load)
-
-The fp8 linears that read the output (q_a / kv) cast it to bf16 (the released fp8_linear's act quant is not
-emulated, agent rule 17); the compressor and the indexer's weights_proj read this fp32 output as is.
-
-ffn_norm (``gather=True``) adds one ttnn.all_gather (dim 3, cluster_axis 1; a data move, exact) of the fp32 output
--> [1, 1, S/SP, H] fp32 per chip, replicated over the mesh row: the router reads these whole rows unquantized, and
-``quant(y)`` (y in the experts' input dtype, a cast at most) gives the x the shared and the routed experts both
-read, computed once per layer.
-No host work in __call__.
-
-NORM_IMPL=on (P.18, the default; tt/settings.py): every norm is ttnn.bringup.rms_norm at the fork's normal settings
+P.18: every norm is ttnn.bringup.rms_norm at the fork's normal settings
 (HiFi4, fp32 DEST), one call per norm on the rows (fork CHANGELOG 6 options):
 
     column-split (attn_norm / ffn_norm / final norm):
@@ -52,12 +36,9 @@ import ttnn
 
 from . import ccl, host_alloc
 from .ccl import dealloc
-from .common import DRAM, TP_AXIS, act_dtype, cast, fp32_acc, tp_sum
-from .cores import from_torch, max_grid, nonmm_grid, sub_cores
+from .common import DRAM, TP_AXIS, act_dtype, cast, fp32_acc
+from .cores import from_torch, max_grid
 from .settings import settings
-
-PACK_N = 1  # mhc_pre_xing_pack with one "stream": the sum of squares lands in column n (n + 2) = 3
-SS_COL = PACK_N * (PACK_N + 2)
 
 
 class TtDistributedRmsNorm:
@@ -80,15 +61,13 @@ class TtDistributedRmsNorm:
             # BF16_ACTIVATIONS=on (P.20): attn_norm, q_norm, the compressor norm and the final norm write bf16 too
             assert not gather, "gather norms take FFN_NORM_DTYPE"
             self.out_dtype = dtype
-        self.inv_h = 1.0 / float(hidden)
         # NORM_GEMM_DTYPE=on (P.21): a bfloat8_b output packed in one rounding (fork option pack_precise)
         self.pack_precise = self.out_dtype == ttnn.bfloat8_b
         # FORK_OUT_BUFFERS=on (P.16): the site whose load-time outputs this norm writes (tt/host_alloc.reserve_forks
         # names it; None = the op allocates)
         self.site = None
         self._stats_widths: dict = {}
-        self.impl = "on"  # P.18: ttnn.bringup.rms_norm (NORM_IMPL: the fp32 SFPU composition, off, removed in CU.1)
-        # the fork's normal settings: HiFi4 (its default), fp32 DEST (the statistic; FP32_ACC needed), exact SFPU
+        # P.18: ttnn.bringup.rms_norm at the fork's normal settings: HiFi4 (its default), fp32 DEST (the statistic; FP32_ACC needed), exact SFPU
         self.ckc = ttnn.init_device_compute_kernel_config(
             mesh.arch(),
             math_fidelity=ttnn.MathFidelity.HiFi4,
@@ -108,33 +87,8 @@ class TtDistributedRmsNorm:
             mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=tuple(mesh.shape), dims=dims),
         )
 
-    def rstd(self, x: ttnn.Tensor) -> ttnn.Tensor:
-        """[1, 1, R, H/TP] fp32 -> rsqrt(mean over the full row of x^2 + eps) [1, 1, R, 1] fp32, replicated over TP."""
-        rows = x.shape[-2]
-        mix = ttnn.slice(x, [0, 0, 0, 0], [1, 1, rows, 32], memory_config=DRAM, sub_core_grids=sub_cores(x))
-        packed = ttnn.bringup.mhc_pre_xing_pack(
-            mix, x, n=PACK_N, max_grid=nonmm_grid()
-        )  # P1.6d: no matmul, one token row a unit
-        dealloc(mix)
-        part = ttnn.slice(
-            packed, [0, 0, 0, SS_COL], [1, 1, rows, SS_COL + 1], memory_config=DRAM, sub_core_grids=sub_cores(packed)
-        )
-        dealloc(packed)
-        if self.split:
-            ss = tp_sum(self.mesh, part)
-            dealloc(part)
-        else:
-            ss = part
-        ms = ttnn.multiply(ss, self.inv_h, dtype=ttnn.float32, memory_config=DRAM, sub_core_grids=sub_cores(ss))
-        dealloc(ss)
-        t = ttnn.add(ms, self.eps, dtype=ttnn.float32, memory_config=DRAM, sub_core_grids=sub_cores(ms))
-        dealloc(ms)
-        rs = ttnn.rsqrt(t, memory_config=DRAM, sub_core_grids=sub_cores(t))
-        dealloc(t)
-        return rs
-
     def _fork(self, x: ttnn.Tensor, window=None, out=None, twin=None) -> ttnn.Tensor:
-        """NORM_IMPL=on (P.18): the norm through ttnn.bringup.rms_norm (module docstring). ``window`` (split=False
+        """P.18: the norm through ttnn.bringup.rms_norm (module docstring). ``window`` (split=False
         only): normalize x's columns [c0, c1) in place of a slice. ``out`` (P.21): the caller's output buffer (the
         result is ``out`` itself); ``twin`` (P.21, bf16 output): a bfloat8_b buffer the op also writes with
         typecast(output, bfloat8_b)'s values (fork option bfp8_twin)."""
@@ -196,33 +150,9 @@ class TtDistributedRmsNorm:
         return w
 
     def __call__(self, x: ttnn.Tensor, window=None, out=None, twin=None) -> ttnn.Tensor:
-        if self.impl == "on":
-            width = (window[1] - window[0]) if window is not None else x.shape[-1]
-            assert width * self.tp == self.hidden, (x.shape, window, self.hidden)
-            return self._fork(x, window, out=out, twin=twin)
-        assert out is None and twin is None, "out / twin need NORM_IMPL=on (the fork)"
-        if window is not None:  # off (the P.17 path): the caller's slice, here
-            rows = x.shape[-2]
-            xs = ttnn.slice(
-                x, [0, 0, 0, window[0]], [1, 1, rows, window[1]], memory_config=DRAM, sub_core_grids=sub_cores(x)
-            )
-            y = self(xs)
-            dealloc(xs)
-            return y
-        assert x.dtype == ttnn.float32, f"NORM_IMPL=off takes fp32 rows ({x.dtype}; BF16_ACTIVATIONS=on needs on)"
-        assert x.shape[-1] * self.tp == self.hidden, (x.shape, self.hidden)
-        rs = self.rstd(x)
-        xn = ttnn.multiply(x, rs, dtype=ttnn.float32, memory_config=DRAM, sub_core_grids=sub_cores(x))
-        dealloc(rs)
-        y = ttnn.multiply(xn, self.weight, dtype=self.out_dtype, memory_config=DRAM, sub_core_grids=sub_cores(xn))
-        dealloc(xn)
-        if not self.gather:
-            return y
-        # ffn_norm: whole token rows on every chip of the mesh row (router, dispatch, shared expert); chip column c's
-        # slice lands at columns [c H/TP, (c+1) H/TP) (mesh-column order), so the rows are the reference's.
-        full = ccl.all_gather(y, 3, TP_AXIS)
-        dealloc(y)
-        return full
+        width = (window[1] - window[0]) if window is not None else x.shape[-1]
+        assert width * self.tp == self.hidden, (x.shape, window, self.hidden)
+        return self._fork(x, window, out=out, twin=twin)
 
     @staticmethod
     def quant(y: ttnn.Tensor, dtype=ttnn.bfloat16) -> ttnn.Tensor:

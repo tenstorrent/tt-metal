@@ -1820,3 +1820,8 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
 - 8x1k                76.7 79.3 79.3 76.3 72.2 66.0 62.8 / 76.7 72.8 75.6 76.1 72.0 66.1 63.3
 - single 8192 (normal path, VF.4's unit reused: same code) 91.3 86.8 89.3 87.4 80.5 74.7 72.4 / 87.6 86.4 87.7 84.3 81.7 73.8 71.2
 Next: PL.2 (5120 single), CU.3, CU.3P.
+
+## 04:50 UTC: PL.2 PASS (e521d7fb624): one 5120 request a 5120 chunk, layers 0-20
+- steady / resumed tok/s at 50k 128k 136k 256k 512k 768k 1M: 78.5 75.1 75.2 74.2 71.9 66.8 65.1 / 73.5 71.6 71.4 71.0 68.3 63.8 63.7 (k).
+- First try failed on setup: the framework's determinism unit loaded the resident runner with DECODER_SKIP=off and the ladder (DS41_DECODER_SKIP=decode, load-time) ran on that held model. Classified framework; stopped the runner (RAM avail 274 -> 290 GB), re-ran the ladder unit alone (RAM 290 -> 289 GB), --continue committed. OPEN framework item: the resident runner must not serve a request whose load-time env (DS41_DECODER_SKIP) differs from the held model's.
+- Next: CU.3 (dead code), CU.3P.

@@ -732,3 +732,21 @@ Build fixes after fork_op.py (no behaviour change):
 - Needed by: deepseek_v41_flash_d_p P1.6b (OWNER 2026-11-30 Phase 1 step 6)
 - Files: every merged file under `device/`, `sdpa_nanobind.cpp`, `sparse_sdpa.{cpp,hpp}`, the 18 new files above,
   `sources.cmake` (sparse_ring sources), README.md (sync SHA)
+
+### kv_lane_rows removed (CU.3)
+- What: sparse_sdpa's `kv_lane_rows` option (PB.7B: each query row its own lane's kv, per-core row-range runtime args,
+  define SPARSE_SDPA_KV_ROWS) is removed: the argument (sparse_sdpa.{hpp,cpp}, sdpa_nanobind.cpp), the lanes op's
+  `lane_rows` attribute, row-arg builder, descriptor / override patching and hash arm
+  (device/sparse_sdpa_lanes_device_operation.{hpp,cpp}), and the reader's / writer's `kv_row_address` and per-token kv
+  accessor (device/kernels/dataflow/sparse_sdpa_{reader,writer}.cpp: the `#ifndef SPARSE_SDPA_KV_ROWS` accessor is
+  now unconditional, the compiled kernels without the define are unchanged). `kv_lanes`, `kv_lane_of_chip` and
+  `kv_lane_map_runtime` are unchanged (their program hashes are the same values as before).
+- Why: OWNER 2026-12-03 ("I don't need dead code"): only deepseek_v41_flash_d_p's back-to-back glued layout
+  (PACKED_CHIPS=off, removed in CU.1) called it; no other model or fork test uses it. Restore: `git show
+  c2b9d61951b:<path>` (models/demos/deepseek_v41_flash_d_p/bringup/REMOVED.md).
+- Checks: the model's CU.3 gate and CU.3P (the packed paths call kv_lanes + kv_lane_map_runtime); the model's
+  tests/test_sdpa_resync.py drops its lanes_rows form. Fork regression suites not run (CU.3 rule: none on the 8x4).
+- Needed by: deepseek_v41_flash_d_p CU.3
+- Files: sparse_sdpa.cpp, sparse_sdpa.hpp, sdpa_nanobind.cpp, device/sparse_sdpa_lanes_device_operation.cpp,
+  device/sparse_sdpa_lanes_device_operation.hpp, device/kernels/dataflow/sparse_sdpa_reader.cpp,
+  device/kernels/dataflow/sparse_sdpa_writer.cpp, README.md, ../INDEX.md

@@ -263,44 +263,28 @@ class GluedIdsReorder:
     """PB.9X (OV-69): a glued chunk's engine input (uint32 [SP, 1, W + HDR_WORDS]: each mesh row's engine-order ids,
     segments back to back, then the chunk header, tt/packed_device.make_input) -> each chip's MODEL-row embedding ids
     [1, W] (segment k's computed rows [start, run_end) at model row lane_off(k), tt/packed.GluedChunk.model_ids), ON THE
-    DEVICE: one SP all_gather of the input + a one-core kernel that derives every segment's engine / model offsets from
-    the header (no per-chunk value from the host). Pad rows and ids past the vocabulary -> vocab - 1 (the host path's
+    DEVICE: a one-core kernel that derives every segment's engine / model offsets from the header (no per-chunk value
+    from the host; chip-aligned lanes: engine row = model row, each mesh row reads its own input page). Pad rows and ids past the vocabulary -> vocab - 1 (the host path's
     clamp, tt/model._host_emb_ids). One prepared program for every layout (a PREFILL_END value)."""
 
-    def __init__(self, mesh, chunk: int, vocab: int, hdr: int, block: int, align: int = 0):
+    def __init__(self, mesh, chunk: int, vocab: int, hdr: int, block: int, align: int):
         self.mesh = mesh
-        self.align = int(align)  # PB.9G: chip-aligned lanes (engine row = model row: no gather)
+        self.align = int(align)  # PB.9G: chip-aligned lanes (engine row = model row: no gather; CU.3: the only layout)
+        assert self.align > 0, "GluedIdsReorder: chip-aligned lanes only (the back-to-back layout is removed)"
         self.sp, self.tp = int(mesh.shape[SP_AXIS]), int(mesh.shape[TP_AXIS])
         self.chunk, self.w = int(chunk), int(chunk) // int(mesh.shape[SP_AXIS])
         assert self.w * self.sp == self.chunk and self.w % 32 == 0, (chunk, self.sp)
         self.vmax, self.hdr, self.block = int(vocab) - 1, int(hdr), int(block)
-        self._gat = None
         self._nplans = {}  # NC.7: cap -> the native plan
-
-    def _gather(self, inp: ttnn.Tensor) -> ttnn.Tensor:
-        from . import ccl
-
-        if self.sp == 1:
-            return inp
-        if self._gat is None:
-            self._gat = ttnn.allocate_tensor_on_device(
-                ttnn.Shape([self.sp, 1, self.w + self.hdr]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self.mesh, DRAM
-            )
-            ccl._KEEP.add(id(self._gat))
-        res = ccl.all_gather(inp, 0, SP_AXIS, out=self._gat)
-        if res.buffer_address() != self._gat.buffer_address():  # (the stock fallback: a fresh tensor)
-            return res
-        return self._gat
 
     def __call__(self, inp: ttnn.Tensor, cap: bool) -> ttnn.Tensor:
         """inp [SP, 1, W + HDR] uint32 (the engine's, a mesh row each; not consumed) -> [1, W] uint32 ROW_MAJOR DRAM a
         chip (a new tensor: the caller frees it)."""
         assert int(inp.shape[-1]) == self.w + self.hdr and inp.dtype == ttnn.uint32, (inp.shape, inp.dtype)
-        src = inp if self.align else self._gather(inp)
         out = ttnn.allocate_tensor_on_device(
             ttnn.Shape([1, self.w]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self.mesh, DRAM
         )
-        io = [src, out]
+        io = [inp, out]
         if getattr(self, "_nplans", None) is None:  # (DS41-353: a held instance from before a reload)
             self._nplans = {}
         plan = self._nplans.get(bool(cap))
@@ -312,6 +296,4 @@ class GluedIdsReorder:
                 ct.append(GLUED_MAX)
             plan = self._nplans[bool(cap)] = native_plan(self.mesh, K_GLUED_IDS, ct)
         ttnn.bringup.chunk_program(io, plan, [])
-        if src is not self._gat and src is not inp:
-            ttnn.deallocate(src)
         return out

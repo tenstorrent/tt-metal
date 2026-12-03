@@ -20,7 +20,7 @@ writes a persistent output (allocated once, pinned). A program's cache key holds
     idx     per pass p < GLUED_SEGS: the top-k valid length of each chip ([1, 1, 1, 1] uint32), and for the candidate
             indexer the pool's valid length and its -inf cap row ([1, 1, 1, ctopk] bf16 TILE); for a plain indexer's block
             pre-selection (PB.BM, INDEXER_BLOCK_SELECT: block A3 > 1) its valid length in blocks; the ChipRows piece
-            tables of the passes (phase rolls, keeps, candidate keeps; GluedCall._index_dynamic's Call pieces) in one
+            tables (keeps, candidate keeps; GluedCall._index_dynamic's Call pieces) in one
             [1, 1, 1, N_TABLES x TABLE_WORDS] uint32 page a chip, at fixed table slots (``slot``)
     srv     the server-order index rows of the segments that write ((d + off) mod S: GluedCall._srv), concatenated
             ([1, 1, 1, n W] uint32 a chip, its SP row's; per-run values: which segments)
@@ -73,17 +73,15 @@ def _bsel(params: tuple) -> bool:
     return len(params) >= 6 and not bool(params[5]) and int(params[3]) > 1
 
 
-def slot(kind: str, p: int, phased: bool = False, long_: bool = False) -> int:
-    """The ChipRows table slot of the idx program's piece tables: 'phase' (pass p's rows rolled to the alone chip
-    rows), 'keep' (pass p's top-k rows -> its segment's rows; phased or not), 'cand' (the candidate pool's keep rows of
-    the chips whose pool is long / short)."""
+def slot(kind: str, p: int, long_: bool = False) -> int:
+    """The ChipRows table slot of the idx program's piece tables: 'keep' (pass p's top-k rows -> its segment's rows),
+    'cand' (the candidate pool's keep rows of the chips whose pool is long / short). Chip-aligned lanes: no phase
+    tables (CU.3 removed them with the back-to-back layout; the slots kept their places)."""
     S = GLUED_SEGS  # (PK8.1: the derive kernel's slots follow its segment count; 6: the slots before)
-    if kind == "phase":
-        return p
     if kind == "keep":
-        return S + S * int(phased) + p
+        return S + p
     assert kind == "cand", kind
-    return 3 * S + 2 * S * int(long_) + S * int(phased) + p
+    return 3 * S + 2 * S * int(long_) + p
 
 
 def header_words(desc) -> list:
@@ -115,15 +113,16 @@ def _twin(okey: tuple):
 class Derive:
     """The per-chunk derive programs of a mesh (persistent outputs; ``begin`` a chunk, then each output on first use)."""
 
-    def __init__(self, mesh, chunk: int, block: int, align: int = 0):
+    def __init__(self, mesh, chunk: int, block: int, align: int):
         self.mesh = mesh
-        self.align = int(align)  # PB.9G: rows a chip of chip-aligned lanes (0: back to back)
+        self.align = int(align)  # PB.9G: rows a chip of chip-aligned lanes (CU.3: the only layout)
         self.sp, self.tp = int(mesh.shape[SP_AXIS]), int(mesh.shape[TP_AXIS])
         self.n = self.sp * self.tp
         self.chunk, self.block = int(chunk), int(block)
         self.R = self.chunk // self.n
         self.W = self.chunk // self.sp
         assert self.R % 32 == 0 and self.R >= WINDOW, (self.chunk, self.n)
+        assert self.align == self.R, f"glued_derive: chip-aligned lanes only (align {self.align}, {self.R} rows a chip)"
         self._outs: dict = {}
         self.hdr = None  # (tensor, byte offset) of this chunk's header
         self._up = None  # (the fallback upload of this chunk's header)
@@ -288,7 +287,7 @@ class Derive:
 _BY: dict = {}
 
 
-def derive(mesh, chunk: int, block: int, align: int = 0) -> Derive:
+def derive(mesh, chunk: int, block: int, align: int) -> Derive:
     key = (id(mesh), int(chunk), int(block), int(align))
     hit = _BY.get(key)
     if hit is None or hit.mesh is not mesh:

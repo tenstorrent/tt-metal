@@ -513,7 +513,7 @@ class DS41PrefillRuntime:
         end and global_write_start; the engine input in lane-natural order). Every served layer is acked once per
         segment (host sink: sink.layers_completed(g, g + 1, slot, start, end) for each segment after the layer's
         sync; D2H: one outbound_socket_service_sync a segment). PACKED=off refuses (prefill_chunk is today's path).
-        PB.9G (PACKED_GLUED=on, PACKED_CHIPS=on: the shipped switches): every packed chunk runs the one-call glued path
+        PB.9G (PACKED_GLUED=on, the shipped switch): every packed chunk runs the one-call glued path
         on chip-aligned lanes (each segment its own whole chips), a ChunkDescriptor as its live segments' glued chunk
         (its engine input the run layout's, tt/packed_device.make_input); the embedding ids are made on the device from
         the input's header (tt/packed_device.glued_dev_ids: no second upload). A chunk the one call cannot run raises.
@@ -524,9 +524,8 @@ class DS41PrefillRuntime:
             raise ValueError("prefill_packed needs PACKED=on (PACKED=off: prefill_chunk, one request a chunk)")
         c, m = self.config.chunk_size, self.config.max_seq_len
         assert int(descriptor.chunk) == c, (descriptor.chunk, c)
-        # PB.9G: every packed chunk runs the one-call glued path on chip-aligned lanes (PACKED_CHIPS=on; off: PB.9X's
-        # back-to-back layout); a fixed-lane header is the glued chunk of its live segments (its engine input the run
-        # layout's: tt/packed_device.make_input)
+        # PB.9G: every packed chunk runs the one-call glued path on chip-aligned lanes; a fixed-lane header is the
+        # glued chunk of its live segments (its engine input the run layout's: tt/packed_device.make_input)
         run_desc = as_run_desc(descriptor, self.mesh_device)
         if routed(descriptor, run_desc):
             descriptor = run_desc

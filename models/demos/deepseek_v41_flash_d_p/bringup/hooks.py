@@ -629,7 +629,9 @@ def _indexer_host_fn(mesh, module, cfg, layer, tables):
     from models.demos.deepseek_v41_flash_d_p.tt.layout import hidden_split_to_device, row_split_to_device
 
     r, hd = module.ratio, cfg.head_dim
-    reindex = hasattr(module, "bias_of")
+    from models.demos.deepseek_v41_flash_d_p.tt.indexer import TtCandidateIndexer, TtReindexer
+
+    reindex = isinstance(module, TtReindexer)
     kv_src, cand_src = cfg.kv_source_of(layer), cfg.cand_source
 
     def _source(ctx, j, name, a, b):
@@ -686,7 +688,7 @@ def _indexer_host_fn(mesh, module, cfg, layer, tables):
             od = module(xd, qd, start, cache, cd)
             if own_cd:
                 ttnn.deallocate(cd)
-        elif hasattr(module, "candidates_of"):  # the candidate source (layer 20): top-k + the candidate pool
+        elif isinstance(module, TtCandidateIndexer):  # the candidate source (layer 20): top-k + the candidate pool
             od, cands = module.forward(xd, qd, start, cache)
         else:
             od = module(xd, qd, start, cache)
@@ -1132,7 +1134,7 @@ def batch_call_settings(env=None) -> tuple:
     # PACKED_ATTN_ONECALL (PB.3A), PACKED_MOE (PB.4), PACKED_GATHER_HIDE (PB.3H), PACKED_HOST_FAST (PB.3K),
     # PACKED_LANE_BALANCE (PB.3M), PACKED_LONG_HIDE (PB.6L), PACKED_GLUED (PB.7), PACKED_GLUED_ONECALL (PB.7B),
     # PACKED_GLUED_DYNAMIC (PB.7C); POS_DYNAMIC (MB.2: both paths exist in one load, page copies vs slices;
-    # batch_call_apply refreshes it in a load-time snapshot); PACKED_CHIPS (on only; refreshed like POS_DYNAMIC);
+    # batch_call_apply refreshes it in a load-time snapshot);
     # PACKED_WARM_CONT1 (PB.FX: runtime.compile's packed warm-up set, read per compile call); INDEXER_BLOCK_SELECT /
     # _MIN / _MIN_PACKED (PB.BM: read per indexer call, refreshed like POS_DYNAMIC); MM_TUNED256 (PB.MM256: the 8192
     # chunk's re-swept matmul configs, tt/mm_configs.py, read per call, refreshed like POS_DYNAMIC)
@@ -1149,7 +1151,6 @@ def batch_call_settings(env=None) -> tuple:
         "PACKED_GLUED_ONECALL",
         "PACKED_GLUED_DYNAMIC",
         "POS_DYNAMIC",
-        "PACKED_CHIPS",
         "PACKED_WARM_CONT1",
         "INDEXER_BLOCK_SELECT",
         "INDEXER_BLOCK_SELECT_MIN",
@@ -1166,7 +1167,6 @@ def batch_call_apply(model) -> None:
 
     if _settings.snap is not None:  # MB.2: a call-time switch the load's snapshot froze (DS41-314: only this one)
         _settings.snap["POS_DYNAMIC"] = _settings._read("POS_DYNAMIC")
-        _settings.snap["PACKED_CHIPS"] = _settings._read("PACKED_CHIPS")  # PB.9G: likewise
         _settings.snap["INDEXER_BLOCK_SELECT"] = _settings._read("INDEXER_BLOCK_SELECT")  # PB.BM: likewise
         _settings.snap["INDEXER_BLOCK_SELECT_MIN"] = _settings._read("INDEXER_BLOCK_SELECT_MIN")  # PB.BM: likewise
         _settings.snap["INDEXER_BLOCK_SELECT_MIN_PACKED"] = _settings._read("INDEXER_BLOCK_SELECT_MIN_PACKED")

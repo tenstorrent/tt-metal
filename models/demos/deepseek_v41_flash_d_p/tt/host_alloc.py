@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import ttnn
 
-from . import ccl, lean
+from . import ccl
 from .cores import worker_grid
 from .settings import settings
 
@@ -59,42 +59,35 @@ def norm_stats_width(mesh, rows: int, cols: int) -> int:
 
 def reserve_sites(model) -> None:
     """Load time (TtDS41Model's constructor): the persistent outputs of the in-step gathers for the model's chunk."""
-    if not on() or not ccl.fabric():
+    if not on():
         return
-    mesh, cfg = model.mesh, model.cfg
+    mesh = model.mesh
     sp, tp = tuple(mesh.shape)
     if tp == 1:
         return
     rows = model.chunk // sp  # the chip's rows of the chunk (S/SP)
-    f32, bf16, tile = ttnn.float32, ttnn.bfloat16, ttnn.TILE_LAYOUT
-    if not getattr(model, "own", False):  # (OWN_ROWS, P.23: no mHC row exchange, no split norm in the layers)
-        # mHC row exchange (MHC_FUSED=on, GLUE_FOLD=on): the chips' fp32 partial rows [1, 1, S/SP, 32] gathered on dim 1
-        ccl.reserve(mesh, "mhc.row", [1, tp, rows, 32], f32, tile)
-        # the column-split norms' partial sums of squares [1, 1, S/SP, 32 B] gathered on dim 3
-        w = norm_stats_width(mesh, rows, cfg.dim // tp)
-        ccl.reserve(mesh, "norm.stats", [1, 1, rows, w * tp], f32, tile)
+    bf16, tile = ttnn.bfloat16, ttnn.TILE_LAYOUT
+    # (OWN_ROWS, P.23: no mHC row exchange, no split norm in the layers)
     # the attention's window kv rows (ATTN_SP32=on: the chip's own S/(SP TP) rows) gathered over TP to the SP row's W
     ccl.reserve(mesh, "attn.kv_tp", [1, 1, rows, 512], bf16, tile)
     _reserve_attention(model)
-    # LEAN_PY=on (P.66): the block MoE's output on the chip's own rows (OWN_ROWS; tt/common.own_rows),
-    # read by the layer's ffn_residual only
-    if lean_on() and getattr(model, "own", False):
-        if any(getattr(b, "moe_block", None) is not None for b in model.blocks.values()):
-            ccl.reserve(mesh, "moe.out", [1, 1, model.rows, model.cfg.dim], bf16, tile)
+    # LEAN_PY (P.66): the block MoE's output on the chip's own rows (OWN_ROWS), read by the layer's ffn_residual only
+    if any(getattr(b, "moe_block", None) is not None for b in model.blocks.values()):
+        ccl.reserve(mesh, "moe.out", [1, 1, model.rows, model.cfg.dim], bf16, tile)
 
 
 def _reserve_attention(model) -> None:
     """The attention's fixed-shape intermediates (ATTN_SP32_PROJ / ATTN_SP32 on: the chip's own S/(SP TP) query rows),
     each read and freed inside its step (tt/attention.py _q_stock / _out_proj, tt/q_a.py): one load-time output a
     site for every layer, written in place (output_tensor / optional_output_tensor). Shapes from a block's weights."""
-    from .common import act_dtype, bf16_activations, gemm_dtype
+    from .common import act_dtype, gemm_dtype
 
     mesh = model.mesh
     blk = next((b for b in model.blocks.values() if getattr(b, "attention", None) is not None), None)
     if blk is None:
         return
     att, proj = blk.attention, blk.q_a.proj
-    if not (att.sp32 and proj.full_rows):
+    if not proj.full_rows:
         return
     q = model.tables.geo.q_rows
     gdt, tile = gemm_dtype(), ttnn.TILE_LAYOUT
@@ -108,11 +101,10 @@ def _reserve_attention(model) -> None:
     ccl.reserve(mesh, "attn.qb", [1, 1, q, int(att.wq_b_shape[-1])], ttnn.bfloat16, tile)  # (WQB_BANK: either copy)
     # _out_proj: the grouped heads as wo_a's input, wo_a's output
     ccl.reserve(mesh, "attn.oa", [1, att.g_l, q, att.hpg * att.d], gdt, tile)
-    ydt = gdt if (att.glue and bf16_activations()) else ttnn.float32
-    ccl.reserve(mesh, "attn.wo_a", [1, att.g_l, q, int(att.wo_a_shape[-1])], ydt, tile)  # (WOA_BANK: either copy)
-    if att.glue:  # P1.4: grouped_matmul's concat_out ([1, 1, q, G/TP rank], the wo_a step picks it per call)
-        ccl.reserve(mesh, "attn.wo_a", [1, 1, q, att.g_l * int(att.wo_a_shape[-1])], ydt, tile)
-    if lean_on() and att.keep_rows:  # LEAN_PY=on (P.66, OWN_ROWS): wo_b's output, the attention output
+    ccl.reserve(mesh, "attn.wo_a", [1, att.g_l, q, int(att.wo_a_shape[-1])], gdt, tile)  # (WOA_BANK: either copy)
+    # P1.4: grouped_matmul's concat_out ([1, 1, q, G/TP rank], the wo_a step picks it per call)
+    ccl.reserve(mesh, "attn.wo_a", [1, 1, q, att.g_l * int(att.wo_a_shape[-1])], gdt, tile)
+    if att.keep_rows:  # LEAN_PY (P.66, OWN_ROWS): wo_b's output, the attention output
         ccl.reserve(mesh, "attn.wo_b_out", [1, 1, q, int(att.wo_b.shape[-1])], act_dtype(), tile)
     # (CU.1: _window_packed's carry from the served cache, attn.carry_rows / attn.carry_mine, went with WINDOW_KV_KEEP=full)
 
@@ -162,11 +154,6 @@ FORK_MISSES: dict = {}  # site -> calls whose output spec had no load-time buffe
 _POST_MAX_COLS, _POST_UNIT_COST, _POST_MAX_PARTIALS = 8, 4, 64
 
 
-def lean_on() -> bool:
-    """LEAN_PY=on (P.66) at load: the extra load-time outputs of the trimmed glue are reserved (legacy: none)."""
-    return True  # (LEAN_PY=on, its only value since CU.1)
-
-
 def forks_on() -> bool:
     return settings.get("FORK_OUT_BUFFERS") == "on"
 
@@ -191,7 +178,7 @@ def fork_out(mesh, site: str | None, shape, dtype):
     hit = _FORKS.get(id(mesh))
     if hit is None or hit[0] is not mesh:
         return None
-    if type(shape) is tuple and lean.ON[0]:  # LEAN_PY=on (P.66): a tuple of ints as it is (no generator)
+    if type(shape) is tuple:  # LEAN_PY (P.66): a tuple of ints as it is (no generator)
         t = hit[1].get((site, shape, dtype))
     else:
         t = hit[1].get((site, tuple(int(d) for d in shape), dtype))
@@ -227,11 +214,8 @@ def reserve_forks(model) -> None:
 
     mesh, cfg = model.mesh, model.cfg
     sp, tp = tuple(mesh.shape)
-    rows = model.chunk // sp  # S/SP: the streams' rows
-    hid = cfg.dim // tp  # H/TP: a stream's columns on a chip
     q = model.tables.geo.q_rows  # S/(SP TP): the chip's own rows (ATTN_SP32)
-    if getattr(model, "own", False):  # OWN_ROWS (P.23): the streams on the chip's own rows, whole hidden
-        rows, hid = model.rows, cfg.dim
+    rows, hid = model.rows, cfg.dim  # OWN_ROWS (P.23): the streams on the chip's own rows, whole hidden
     f32, bf16 = ttnn.float32, ttnn.bfloat16
     pool_rows = model.chunk // sp // 2  # TINY_KERNELS (P.24): the compressor's pooled rows (S/SP / 2, ratio 2)
     for blk in model.blocks.values():
@@ -242,33 +226,30 @@ def reserve_forks(model) -> None:
             _reserve_fork(mesh, comp.pool_site, [1, 1, pool_rows, comp.hd], f32)
         # mHC (MHC_FUSED=on): attn_hc's hc lives to ffn_collapse, both collapses' y to their norm; ffn_hc's hc is the
         # next layer's pending pre (allocates)
-        if getattr(blk, "fused", False):
-            blk.attn_hc.out_sites = ("fork.attn_hc.hc", "fork.attn_hc.y")
-            blk.ffn_hc.out_sites = (None, "fork.ffn_hc.y")
-            _reserve_fork(mesh, "fork.attn_hc.hc", [1, 1, rows, cfg.hc * (cfg.hc + 2)], f32)
-            for s in ("fork.attn_hc.y", "fork.ffn_hc.y"):
-                _reserve_fork(mesh, s, [1, 1, rows, hid], stream_dtype())
-            # the residuals' mhc_post(stats_weight=): attn_residual's row is read by this layer's ffn_hc (ffn's row
-            # by the next layer: allocates); the partials scratch is dead when the op ends (one for both)
-            blk.attn_res.out_sites = ("fork.post.row", "fork.post.scratch")
-            blk.ffn_res.out_sites = (None, "fork.post.scratch")
-            _reserve_fork(mesh, "fork.post.row", [1, 1, rows, 32], f32)
-            _reserve_fork(mesh, "fork.post.scratch", post_scratch_shape(mesh, rows, hid), f32)
-            if lean_on():  # LEAN_PY=on (P.66): ffn_residual's collapse-path stats row (read by nothing)
-                blk.ffn_res.dead_row_site = "fork.post.dead_row"
-                _reserve_fork(mesh, "fork.post.dead_row", [1, 1, rows, 32], f32)
-        # the norms: attn_norm (the chip's rows under ATTN_SP32, else the column split), q_norm / kv_norm on the
-        # projection's rows, ffn_norm (column split: the stats and the output)
-        sp32 = getattr(blk, "sp32", False)
-        _name_norm(mesh, blk.attn_norm, "fork.attn_norm", q if sp32 else rows)
+        blk.attn_hc.out_sites = ("fork.attn_hc.hc", "fork.attn_hc.y")
+        blk.ffn_hc.out_sites = (None, "fork.ffn_hc.y")
+        _reserve_fork(mesh, "fork.attn_hc.hc", [1, 1, rows, cfg.hc * (cfg.hc + 2)], f32)
+        for s in ("fork.attn_hc.y", "fork.ffn_hc.y"):
+            _reserve_fork(mesh, s, [1, 1, rows, hid], stream_dtype())
+        # the residuals' mhc_post(stats_weight=): attn_residual's row is read by this layer's ffn_hc (ffn's row
+        # by the next layer: allocates); the partials scratch is dead when the op ends (one for both)
+        blk.attn_res.out_sites = ("fork.post.row", "fork.post.scratch")
+        blk.ffn_res.out_sites = (None, "fork.post.scratch")
+        _reserve_fork(mesh, "fork.post.row", [1, 1, rows, 32], f32)
+        _reserve_fork(mesh, "fork.post.scratch", post_scratch_shape(mesh, rows, hid), f32)
+        # LEAN_PY (P.66): ffn_residual's collapse-path stats row (read by nothing)
+        blk.ffn_res.dead_row_site = "fork.post.dead_row"
+        _reserve_fork(mesh, "fork.post.dead_row", [1, 1, rows, 32], f32)
+        # the norms: attn_norm (the chip's rows, ATTN_SP32), q_norm / kv_norm on the projection's rows, ffn_norm (the
+        # chip's own rows, OWN_ROWS)
+        _name_norm(mesh, blk.attn_norm, "fork.attn_norm", q)
         prow = q if blk.q_a.proj.full_rows else rows
         _name_norm(mesh, blk.q_a.norm, "fork.q_norm", prow)
         _name_norm(mesh, blk.kv.norm, "fork.kv_norm", prow)
         _name_norm(mesh, blk.ffn_norm, "fork.ffn_norm", rows)  # (OWN_ROWS: the own rows, whole hidden)
         # RoPE: kv (the window rows; to_layout / gathered copies are what the cache keeps), q and the output's inverse
-        if blk.kv.stock:
-            blk.kv.rope_site = "fork.rope.kv"
-            _reserve_fork(mesh, "fork.rope.kv", [1, 1, prow, blk.kv.k1 - blk.kv.k0], bf16)
+        blk.kv.rope_site = "fork.rope.kv"
+        _reserve_fork(mesh, "fork.rope.kv", [1, 1, prow, blk.kv.k1 - blk.kv.k0], bf16)
         # (P.22 ROPE_CHAINS, the only path since CU.1: the q / output chains write sparse_sdpa's q and attn.oa, no rope
         # outputs to keep)
 
@@ -276,8 +257,6 @@ def reserve_forks(model) -> None:
 def _name_norm(mesh, norm, site: str, rows: int) -> None:
     """A TtDistributedRmsNorm's site and its load-time outputs (NORM_IMPL=on): [1, 1, rows, width] in its out dtype;
     a column-split norm also its stats [1, 1, rows, 32 B] (fp32)."""
-    if norm.impl != "on":
-        return
     width = norm.hidden // norm.tp
     norm.site = site
     _reserve_fork(mesh, site, [1, 1, rows, width], norm.out_dtype)

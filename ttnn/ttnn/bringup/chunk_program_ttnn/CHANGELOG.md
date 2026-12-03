@@ -38,3 +38,19 @@ Mechanical fork changes (fork_op.py; by hand: the free functions moved from `nam
 - Files: chunk_program.cpp, chunk_program.hpp, device/chunk_program_device_operation.cpp,
   device/chunk_program_device_operation_types.hpp, device/chunk_program_program_factory.cpp,
   device/chunk_program_program_factory.hpp, device/kernels/derive.cpp, device/kernels/ids_reorder.cpp (deleted)
+
+### Chip-aligned lanes only: align 0 and the phase tables removed (CU.3)
+- What: (1) derive.cpp: `ALIGN_ROWS` is required (`static_assert > 0`); the back-to-back extents (`ALIGN_ROWS ? .. :
+  rows`) and the idx section's phase tables (slot p) and phased keep / candidate-keep tables (slots 2 nseg + p,
+  3 nseg + 2 nseg long + nseg + p) are removed: only the keep and candidate-keep tables are written (the slots the
+  model reads keep their places). The factory refuses a derive plan whose align is not R. (2) glued_ids.cpp: `ALIGN`
+  is required (`static_assert > 0`); the gathered-input arm (NR = SP pages, the engine row by `(e / W) (W + HDR)`)
+  is removed: each mesh row reads its own input page. The factory refuses align 0; its CB size is the align arm's.
+- Why: OWNER 2026-12-03 ("I don't need dead code"): only PACKED_CHIPS=off (PB.9X's back-to-back glued layout, removed
+  in CU.1) reached them; on chip-aligned lanes every phase is 0 and the phased tables equal the plain ones. Restore:
+  `git show c2b9d61951b:<path>` (models/demos/deepseek_v41_flash_d_p/bringup/REMOVED.md).
+- Checks: the model's CU.3 gate (cross-branch 0 diffs, determinism, contract) and CU.3P (8192 cross-branch, packed
+  fast tier, strict no-rebuild, deep sweep); tests/packed/test_glued_derive_ops.py / test_glued_ids_ops.py now cover
+  chip-aligned layouts only. Fork regression suites not run (CU.3 rule: none on the 8x4).
+- Needed by: deepseek_v41_flash_d_p CU.3
+- Files: device/kernels/derive.cpp, device/kernels/glued_ids.cpp, device/chunk_program_program_factory.cpp

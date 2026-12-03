@@ -64,8 +64,8 @@ from . import ccl, cores, index_keys
 from . import mm_configs as mm
 from .ccl import dealloc
 from .common import DRAM, SP_AXIS, TP_AXIS, attn_compute_config, dense_dtype, gemm_dtype, gemm_input, tp_sum
-from .cores import dm_grid, from_torch, in_region, max_grid, mm_cores, sub_cores, sub_cores_tiled, to_rm
-from .rope import RopeTable, indexer_glue, rope_chain
+from .cores import dm_grid, from_torch, in_region, max_grid, mm_cores, sub_cores, sub_cores_tiled
+from .rope import RopeTable, rope_chain
 from .settings import settings
 
 # INDEX_K_FORMAT -> the dtype the ring scores the index keys in (and its gathered-key buffer's)
@@ -258,9 +258,7 @@ class TtIndexer:
         assert rope.half * 2 == self.rd, (rope.half, self.rd)
         self.ckc = attn_compute_config(mesh)  # weights_proj, wq_b: ATTN_FIDELITY (P.7)
         # wq_b [nh * hd, q_lora] -> W^T [q_lora, nh * hd], every head's rope rows de-interleaved; replicated
-        # ROPE_IMPL=on (P.17): checkpoint order (the stock rope reads interleaved pairs)
-        self.stock = rope.stock
-        assert self.stock
+        # ROPE_IMPL (P.17): checkpoint order (the stock rope reads interleaved pairs)
         perm = torch.arange(self.hd)
         wq = w["wq_b"].float()
         q_lora = wq.shape[1]
@@ -296,7 +294,6 @@ class TtIndexer:
         )
         self.score_ckc = attn_compute_config(mesh)  # the ring score: ATTN_FIDELITY (P.7)
         self._kbuf = {}  # compressed capacity T -> the ring's persistent gathered-key buffer [1, 1, T, hd]
-        self.glue = indexer_glue()  # INDEXER_GLUE=on (P.16)
         self._memo = None  # (tt/sparse_attention.ChunkMemo, KV source layer): ``share``
         self.local = False  # INDEXER_TOPK_LOCAL=on (P.8): the top-k not gathered over TP (tt/model.py sets it)
         # INDEX_K_FORMAT / INDEX_Q_FORMAT=bfp4 (DS41-150): keys and query rounded to bfloat4_b before the score;
@@ -467,12 +464,11 @@ class TtIndexer:
                 compute_kernel_config=self.ckc,
                 memory_config=DRAM,
             )
-        rs = self.glue
-        pdt = ccl.partial_dtype(self.mesh) if rs else ttnn.float32
+        pdt = ccl.partial_dtype(self.mesh)
         part = mm.linear(
             x, self.wproj, site="indexer.weights_proj", dtype=pdt, compute_kernel_config=self.ckc, memory_config=DRAM
         )
-        sub = ccl.sum_rows(self.mesh, part) if rs else None
+        sub = ccl.sum_rows(self.mesh, part)
         if sub is not None:
             dealloc(part)
             if sub.dtype == ttnn.bfloat16:
@@ -628,30 +624,21 @@ def _same(a: ttnn.Tensor, b: ttnn.Tensor) -> bool:
     return a.buffer_address() == b.buffer_address()
 
 
-BIG = 1.0e30  # the pinned block's score boost: above any real score, finite (0 x BIG = 0 off the pin), bf16-exact
-
-
 class TtCandidateIndexer(TtIndexer):
     """indexer step of the candidate-source layer (dec_candidate, layer 20: ratio 1, its own index keys). As TtIndexer
     (top 512 over every visible key: layer 20 itself is not restricted to candidates), plus the candidate pool
     (reference/ds41_ref.py:select_candidate_blocks) from the same scores, per chip:
 
-        block score  max over each block of ``block`` (8) key positions: the scores sliced to kv_len, padded with -inf
-                     to a multiple of 32 blocks, 8 strided slices (step 8) folded by ttnn.maximum (exact; bf16)
-        pin          the block of the query's own (newest) position, (start + r W + c Sq + i) // 8, gets + BIG: fp32
-                     integer ops on a load-time row-position column and block-column iota (exact below 2^24), eq,
-                     x BIG, added (-inf + 0 stays -inf: entirely future blocks stay out)
+        block score  max over each block of ``block`` (8) key positions, +inf at each query's own (newest) block:
+                     INDEXER_GLUE (P.16), the score op itself (ttnn.bringup ring_indexer_score_dsa's block epilogue:
+                     block_keys 8, block_max_out = a load-time [1, 1, Sq, ceil32(T / 8)] fp32 buffer, block_max_pin),
+                     then a bf16 cast (exact)
         top blocks   topk_large_indices(k = candidate_topk_blocks (2048), the block row padded with -inf to k) ->
                      [1, 1, Sq, 2048] uint32 block ids, descending score, 0xFFFFFFFF = none (-inf: no visible key)
 
     ``forward`` returns (top-k [1, 1, W, 512] uint32 gathered over TP, candidates [1, 1, Sq, 2048] uint32 of the chip's
     own query rows, not gathered: the dec_reindex layers 24-36 score the same rows of the same chunk). The order
-    within a row is free (index sets; ties: bf16 scores, K-42).
-
-    INDEXER_GLUE=on (P.16): the block max and the pin come out of the score op itself (ttnn.bringup
-    ring_indexer_score_dsa's block epilogue: block_keys 8, block_max_out = a load-time [1, 1, Sq, ceil32(T / 8)] fp32
-    buffer, block_max_pin = +inf at each query's own block), then a bf16 cast (exact) and the same top blocks: the
-    same candidate sets as the slices + maximum + pin ops."""
+    within a row is free (index sets; ties: bf16 scores, K-42)."""
 
     def __init__(self, mesh, w, cfg, ratio: int, rope: RopeTable, chunk: int, full_rows: bool = False):
         super().__init__(mesh, w, cfg, ratio, rope, chunk, full_rows=full_rows)
@@ -666,26 +653,23 @@ class TtCandidateIndexer(TtIndexer):
         ).view(1, 1, sq)
         dims = (0, 1) if SP_AXIS == 0 else (1, 0)
         self.row_pos = _upload(mesh, rows.float().reshape(sp, tp, sq, 1), ttnn.float32, dims=dims)  # [1, 1, Sq, 1]
-        self._cols = {}  # capacity T -> block-column iota [1, 1, 1, ceil32(T / block)] fp32
-        self._bmax = {}  # INDEXER_GLUE=on: capacity T -> the score op's block-max buffer [1, 1, Sq, ceil32(T / 8)] fp32
+        self._bmax = (
+            {}
+        )  # INDEXER_GLUE (P.16): capacity T -> the score op's block-max buffer [1, 1, Sq, ceil32(T / 8)] fp32
 
     def setup(self, cache) -> None:
         super().setup(cache)
         t = self._capacity(cache)
         nb = -(-(t // self.block) // 32) * 32
-        if self.glue:
-            if t not in self._bmax:  # written by every call's score op (block_max_out), read by the top blocks
-                # (zeros, PB.7C: a column no call wrote yet is finite: PACKED_GLUED_DYNAMIC's short pool min())
-                self._bmax[t] = ttnn.zeros(
-                    [1, 1, self.sq, nb],
-                    dtype=ttnn.float32,
-                    layout=ttnn.ROW_MAJOR_LAYOUT,
-                    device=self.mesh,
-                    memory_config=DRAM,
-                )
-            return
-        if t not in self._cols:
-            self._cols[t] = _upload(self.mesh, torch.arange(nb, dtype=torch.float32).reshape(1, 1, 1, nb), ttnn.float32)
+        if t not in self._bmax:  # written by every call's score op (block_max_out), read by the top blocks
+            # (zeros, PB.7C: a column no call wrote yet is finite: PACKED_GLUED_DYNAMIC's short pool min())
+            self._bmax[t] = ttnn.zeros(
+                [1, 1, self.sq, nb],
+                dtype=ttnn.float32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=self.mesh,
+                memory_config=DRAM,
+            )
 
     def _candidates_glue(self, kv_len: int, t: int) -> ttnn.Tensor:
         """INDEXER_GLUE=on (P.16): the candidate pool from the block maxes the score op wrote (its block epilogue:
@@ -710,80 +694,12 @@ class TtCandidateIndexer(TtIndexer):
         dealloc(padded)
         return out
 
-    def candidates_of(self, logits: ttnn.Tensor, kv_len: int, start: int, t: int) -> ttnn.Tensor:
-        """The chip's candidate blocks [1, 1, Sq, ctopk] uint32 from its scores (does not consume them)."""
-        b = self.block
-        nb = -(-(kv_len // b) // 32) * 32  # block columns, tile-aligned
-        sq = self.sq
-        lg = ttnn.slice(
-            logits, [0, 0, 0, 0], [1, 1, sq, kv_len], memory_config=DRAM, sub_core_grids=sub_cores(logits)
-        )  # logits itself if kv_len == T
-        if nb * b > kv_len:
-            padded = ttnn.pad(lg, [(0, 0), (0, 0), (0, 0), (0, nb * b - kv_len)], value=float("-inf"))
-            if not _same(lg, logits):  # K-1: a full-range slice returns its input's buffer
-                dealloc(lg)
-            lg = padded
-        acc = None
-        for i in range(b):  # block max: column j of slice i = score j b + i
-            part = ttnn.slice(
-                lg, [0, 0, 0, i], [1, 1, sq, nb * b], [1, 1, 1, b], memory_config=DRAM, sub_core_grids=sub_cores(lg)
-            )
-            if acc is None:
-                acc = part
-                continue
-            nxt = cores.maximum(acc, part, memory_config=DRAM)
-            dealloc(acc)
-            dealloc(part)
-            acc = nxt
-        if not _same(lg, logits):
-            dealloc(lg)
-        blk = ttnn.to_layout(
-            acc, ttnn.TILE_LAYOUT, memory_config=DRAM, sub_core_grids=sub_cores(acc)
-        )  # [1, 1, Sq, nb] bf16
-        if not _same(blk, acc):  # K-1
-            dealloc(acc)
-        # pin: block (start + row offset) // b of every query row
-        pos = ttnn.add(self.row_pos, float(start), memory_config=DRAM, sub_core_grids=sub_cores(self.row_pos))
-        pin = ttnn.floor(
-            ttnn.multiply(pos, 1.0 / b, memory_config=DRAM, sub_core_grids=sub_cores(pos)),
-            memory_config=DRAM,
-            sub_core_grids=sub_cores(pos),
-        )  # b a power of two
-        dealloc(pos)
-        cols = ttnn.slice(self._cols[t], [0, 0, 0, 0], [1, 1, 1, nb], memory_config=DRAM, sub_core_grids=sub_cores())
-        hit = ttnn.eq(  # [1, 1, Sq, nb] 1 at the pinned block (FIX.36: capped, rule 18)
-            cols, pin, dtype=ttnn.float32, memory_config=DRAM, sub_core_grids=sub_cores(pin)
-        )
-        dealloc(pin)
-        if not _same(cols, self._cols[t]):  # K-1: never free the load-time iota
-            dealloc(cols)
-        boost = ttnn.multiply(hit, BIG, dtype=ttnn.bfloat16, memory_config=DRAM, sub_core_grids=sub_cores(hit))
-        dealloc(hit)
-        pinned = ttnn.add(blk, boost, dtype=ttnn.bfloat16, memory_config=DRAM, sub_core_grids=sub_cores(blk))
-        for u in (blk, boost):
-            dealloc(u)
-        rm = to_rm(pinned, memory_config=DRAM)
-        if not _same(rm, pinned):
-            dealloc(pinned)
-        if nb < self.ctopk:  # fewer blocks than k: the rest are none (-inf -> 0xFFFFFFFF)
-            padded = ttnn.pad(rm, [(0, 0), (0, 0), (0, 0), (0, self.ctopk - nb)], value=float("-inf"))
-            dealloc(rm)
-            rm = padded
-        out = topk_large_indices(rm, k=self.ctopk)
-        dealloc(rm)
-        return out
-
     def forward(self, x: ttnn.Tensor, qr: ttnn.Tensor, start: int, cache) -> tuple[ttnn.Tensor, ttnn.Tensor]:
-        if self.glue:  # INDEXER_GLUE=on (P.16): the block maxes come out of the score op (fork block epilogue)
-            t = self._capacity(cache)
-            ep = dict(block_keys=self.block, block_max_out=self._bmax[t], block_max_pin=True)
-            logits, kv_len = self.scores(x, qr, start, cache, **ep)
-            cands = self._candidates_glue(kv_len, t)
-            out = self.topk_of(logits, kv_len)
-            dealloc(logits)
-            return out, cands
-        logits, kv_len = self.scores(x, qr, start, cache)
-        cands = self.candidates_of(logits, kv_len, start, self._capacity(cache))
+        # INDEXER_GLUE (P.16): the block maxes come out of the score op (fork block epilogue)
+        t = self._capacity(cache)
+        ep = dict(block_keys=self.block, block_max_out=self._bmax[t], block_max_pin=True)
+        logits, kv_len = self.scores(x, qr, start, cache, **ep)
+        cands = self._candidates_glue(kv_len, t)
         out = self.topk_of(logits, kv_len)
         dealloc(logits)
         return out, cands
@@ -827,63 +743,28 @@ class TtReindexer(TtIndexer):
         super().setup(cache)
         t = self._capacity(cache)
         if t not in self._neg:
-            # 32-byte ROW_MAJOR pages; INDEXER_GLUE=on: 64-byte (the score op reads the bias in DRAM-aligned windows)
-            al = 32 if self.glue else 16
-            nb = -(-(t // self.block) // al) * al
+            # INDEXER_GLUE (P.16): 64-byte ROW_MAJOR pages (the score op reads the bias in DRAM-aligned windows)
+            nb = -(-(t // self.block) // 32) * 32
             self._neg[t] = _upload(
                 self.mesh, torch.full((1, 1, self.sq, nb), float("-inf")), ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT
             )
-
-    def bias_of(self, cands: ttnn.Tensor, kv_len: int, t: int) -> ttnn.Tensor:
-        """The chip's candidate bias [1, 1, Sq, kv_len] bf16 ROW_MAJOR (0 on candidate keys, -inf elsewhere)."""
-        b, sq = self.block, self.sq
-        nb = -(-(kv_len // b) // 16) * 16
-        neg = self._neg[t]
-        base = ttnn.slice(neg, [0, 0, 0, 0], [1, 1, sq, nb], memory_config=DRAM, sub_core_grids=sub_cores(neg))
-        blk = ttnn.scatter(
-            base, -1, cands, self.src, memory_config=DRAM, sub_core_grids=sub_cores(base)
-        )  # does not write its input
-        if not _same(base, neg):  # K-1 / DS41-52: never free the load-time row
-            dealloc(base)
-        full = ttnn.repeat_interleave(blk, b, dim=-1, memory_config=DRAM)  # [1, 1, Sq, nb b]
-        dealloc(blk)
-        if nb * b == kv_len:
-            return full
-        out = ttnn.slice(full, [0, 0, 0, 0], [1, 1, sq, kv_len], memory_config=DRAM, sub_core_grids=sub_cores(full))
-        dealloc(full)
-        return out
 
     def __call__(self, x: ttnn.Tensor, qr: ttnn.Tensor, start: int, cache, cands: ttnn.Tensor) -> ttnn.Tensor:
         """attn_norm, q_resid as TtIndexer; ``cands`` the candidate source's pool of the chip's Sq query rows
         [1, 1, Sq, 2048] uint32 ROW_MAJOR (read, not consumed) -> top-k [1, 1, W, 512] uint32, gathered over TP."""
         t = self._capacity(cache)
-        if self.glue:  # INDEXER_GLUE=on (P.16): the score op applies the block bias itself (fork block epilogue)
-            brm = ttnn.scatter(
-                self._neg[t], -1, cands, self.src, memory_config=DRAM, sub_core_grids=sub_cores()
-            )  # [1, 1, Sq, NB]: 0 / -inf
-            bias = ttnn.to_layout(
-                brm, ttnn.TILE_LAYOUT, memory_config=DRAM, sub_core_grids=sub_cores(brm)
-            )  # the op reads it by tiles
-            dealloc(brm)
-            logits, kv_len = self.scores(x, qr, start, cache, block_keys=self.block, block_bias=bias)
-            dealloc(bias)
-            out = self.topk_of(logits, kv_len)
-            dealloc(logits)
-            return out
-        logits, kv_len = self.scores(x, qr, start, cache)
-        lg = ttnn.slice(
-            logits, [0, 0, 0, 0], [1, 1, self.sq, kv_len], memory_config=DRAM, sub_core_grids=sub_cores(logits)
-        )
-        bias = self.bias_of(cands, kv_len, t)
-        masked = ttnn.add(
-            lg, bias, memory_config=DRAM, sub_core_grids=sub_cores(lg)
-        )  # ROW_MAJOR bf16 [1, 1, Sq, kv_len]
-        if not _same(lg, logits):  # K-1 / DS41-52: a full-range slice is a wrapper over the scores' buffer
-            dealloc(lg)
+        # INDEXER_GLUE (P.16): the score op applies the block bias itself (fork block epilogue)
+        brm = ttnn.scatter(
+            self._neg[t], -1, cands, self.src, memory_config=DRAM, sub_core_grids=sub_cores()
+        )  # [1, 1, Sq, NB]: 0 / -inf
+        bias = ttnn.to_layout(
+            brm, ttnn.TILE_LAYOUT, memory_config=DRAM, sub_core_grids=sub_cores(brm)
+        )  # the op reads it by tiles
+        dealloc(brm)
+        logits, kv_len = self.scores(x, qr, start, cache, block_keys=self.block, block_bias=bias)
         dealloc(bias)
+        out = self.topk_of(logits, kv_len)
         dealloc(logits)
-        out = self.topk_of(masked, kv_len)
-        dealloc(masked)
         return out
 
 

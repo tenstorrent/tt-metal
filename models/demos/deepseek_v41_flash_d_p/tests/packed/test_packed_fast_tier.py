@@ -140,7 +140,7 @@ def run_tier(
 
     t_start = time.time()
     assert int(S.data["target"]["chunk"]) == CHUNK, "run with BRINGUP_CHUNK=8192 (the gate's packed load)"
-    for k in ("PACKED", "PACKED_GLUED", "PACKED_CHIPS", "PACKED_GLUED_DYNAMIC", "POS_DYNAMIC"):
+    for k in ("PACKED", "PACKED_GLUED", "PACKED_GLUED_DYNAMIC", "POS_DYNAMIC"):
         assert settings.get(k) == "on", f"{k}={settings.get(k)}: the shipped packed path needs it on"
     text = Golden.for_rung(S, "s56320").tokens().reshape(-1).long()
     bench = _ic.Bench(mesh_device, S, max_seq, slots)
