@@ -44,6 +44,17 @@ void kernel_main() {
     const auto dn_acc = TensorAccessor(dn_args, get_common_arg_val<uint32_t>(2), TILE_BYTES);
     CircularBuffer cbdn(cb_dn);
     const uint32_t me_dn = get_absolute_logical_x() * EX_GRID_Y + get_absolute_logical_y();
+#if EX_DUO
+    static_assert(DN_TILES % 2 == 0, "DUO splits a down block in halves");
+    constexpr uint32_t DN_HALF = DN_TILES / 2;
+    const uint32_t rank = me_dn & 1;
+    const uint32_t px = get_arg_val<uint32_t>(0), py = get_arg_val<uint32_t>(1);
+    const uint32_t sem_free = get_semaphore(2), sem_arr = get_semaphore(3);
+    const uint64_t partner_free = get_noc_addr(px, py, sem_free), partner_arr = get_noc_addr(px, py, sem_arr);
+    volatile tt_l1_ptr uint32_t* free_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_free);
+    volatile tt_l1_ptr uint32_t* arr_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_arr);
+    uint32_t blocks = 0;
+#endif
 #endif
 #if EX_STAMP
     const uint32_t t_plan_seen = get_timestamp_32b();
@@ -67,7 +78,28 @@ void kernel_main() {
                 uint32_t jj = j + jr;
                 jj = jj < EX_J ? jj : jj - EX_J;
                 cbdn.reserve_back(DN_TILES);
-#if !(EX_DIAG & 1)
+#if EX_DUO
+                // a39 DUO: this core reads its half of the block, sends it to the partner (same slot address), and
+                // gets the other half from it (semaphores 2 / 3: partner's slot free / its half landed in ours)
+                {
+                    const uint32_t slot = cbdn.get_write_ptr();
+                    noc_semaphore_inc(partner_free, 1);
+                    const uint32_t h0 = rank * DN_HALF;
+                    const uint32_t dn_page = (g * HT + jj * EX_NB) * EX_DT + h0;
+                    for (uint32_t i = 0; i < DN_HALF; ++i) {
+                        noc.async_read(dn_acc, cbdn, TILE_BYTES, {.page_id = dn_page + i},
+                                       {.offset_bytes = (h0 + i) * TILE_BYTES});
+                    }
+                    noc.async_read_barrier();
+                    ++blocks;
+                    noc_semaphore_wait_min(free_ptr, blocks);
+                    const uint32_t src = slot + h0 * TILE_BYTES;
+                    noc_async_write(src, get_noc_addr(px, py, src), DN_HALF * TILE_BYTES);
+                    noc_async_write_barrier();
+                    noc_semaphore_inc(partner_arr, 1);
+                    noc_semaphore_wait_min(arr_ptr, blocks);
+                }
+#elif !(EX_DIAG & 1)
                 const uint32_t dn_page = (g * HT + jj * EX_NB) * EX_DT;
                 for (uint32_t i = 0; i < DN_TILES; ++i) {
                     noc.async_read(dn_acc, cbdn, TILE_BYTES, {.page_id = dn_page + i}, {.offset_bytes = i * TILE_BYTES});

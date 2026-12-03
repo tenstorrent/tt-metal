@@ -77,7 +77,28 @@ void kernel_main() {
 #endif
     cbplan.reserve_back(1);
     volatile tt_l1_ptr uint32_t* plan = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbplan.get_write_ptr());
-#if EX_DIAG & 4  // diagnostic: plan only
+#if EX_DUO
+    // a39 DUO: cores me and me ^ 1 are a pair (deal core me / 2); each runs its half of every pair unit's row tiles
+    // (rank 0 the first ceil(mt / 2), rank 1 the rest; possibly none) and reads half of each weight block
+    const uint32_t rank = me & 1;
+    uint32_t units = 0;
+    if ((me >> 1) < EX_DEAL_CORES) {
+        units = experts_plan::make_plan(
+            counts, EX_G, EX_N, EX_UNIT_TILES, EX_WCOST, EX_DEAL_CORES, me >> 1, plan + 1);
+    }
+    for (uint32_t u = 0; u < units; ++u) {
+        volatile tt_l1_ptr uint32_t* p = plan + 1 + u * experts_plan::kUnitWords;
+        const uint32_t mt = p[2], rows = p[3], m0 = (mt + 1) >> 1;
+        if (rank == 0) {
+            p[2] = m0;
+            p[3] = rows < m0 * 32 ? rows : m0 * 32;
+        } else {
+            p[1] = p[1] + m0 * 32;
+            p[2] = mt - m0;
+            p[3] = rows > m0 * 32 ? rows - m0 * 32 : 0;
+        }
+    }
+#elif EX_DIAG & 4  // diagnostic: plan only
     const uint32_t units = 0 * experts_plan::make_plan(counts, EX_G, EX_N, EX_MTMAX, EX_WCOST, EX_NCORES, deal_me, plan + 1);
 #else
     const uint32_t units = experts_plan::make_plan(counts, EX_G, EX_N, EX_MTMAX, EX_WCOST, EX_NCORES, deal_me, plan + 1);
@@ -101,6 +122,37 @@ void kernel_main() {
 #else
     constexpr uint32_t gu_rot = 0, dn_rot = 0;
 #endif
+#if EX_DUO
+    (void)deal_me;
+    // the partner's NoC coordinates (runtime args); semaphores 0 / 1: the partner's gate / up slot free / its half
+    // landed in ours, counted per block
+    const uint32_t px = get_arg_val<uint32_t>(0), py = get_arg_val<uint32_t>(1);
+    const uint32_t sem_free = get_semaphore(0), sem_arr = get_semaphore(1);
+    const uint64_t partner_free = get_noc_addr(px, py, sem_free), partner_arr = get_noc_addr(px, py, sem_arr);
+    volatile tt_l1_ptr uint32_t* free_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_free);
+    volatile tt_l1_ptr uint32_t* arr_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_arr);
+    constexpr uint32_t GU_HALF = GU_TILES / 2;
+    uint32_t blocks = 0;
+    auto read_block = [&](uint32_t g, uint32_t j) {
+        cbgu.reserve_back(GU_TILES);
+        const uint32_t slot = cbgu.get_write_ptr();
+        noc_semaphore_inc(partner_free, 1);  // our slot for this block is free: the partner may write its half
+        const uint32_t h0 = rank * GU_HALF;
+        const uint32_t gu_page = (g * EX_J + j) * GU_TILES + h0;
+        for (uint32_t i = 0; i < GU_HALF; ++i) {
+            noc.async_read(gu_acc, cbgu, TILE_BYTES, {.page_id = gu_page + i}, {.offset_bytes = (h0 + i) * TILE_BYTES});
+        }
+        noc.async_read_barrier();
+        ++blocks;
+        noc_semaphore_wait_min(free_ptr, blocks);  // the partner's slot (same address) is free
+        const uint32_t src = slot + h0 * TILE_BYTES;
+        noc_async_write(src, get_noc_addr(px, py, src), GU_HALF * TILE_BYTES);
+        noc_async_write_barrier();
+        noc_semaphore_inc(partner_arr, 1);
+        noc_semaphore_wait_min(arr_ptr, blocks);  // the partner's half landed in our slot
+        cbgu.push_back(GU_TILES);
+    };
+#else
     auto read_block = [&](uint32_t g, uint32_t j) {
         cbgu.reserve_back(GU_TILES);
 #if !EX_DNW  // EX_DNW: the writer reads the down weights
@@ -128,6 +180,7 @@ void kernel_main() {
         cbdn.push_back(DN_TILES);
 #endif
     };
+#endif
 
     for (uint32_t u = 0; u < units; ++u) {
         volatile tt_l1_ptr uint32_t* unit = plan + 1 + u * experts_plan::kUnitWords;
@@ -147,8 +200,10 @@ void kernel_main() {
         if (start + nbytes > EX_IDX_BYTES) {
             nbytes = EX_IDX_BYTES - start;
         }
-        noc.async_read(idx_acc, CoreLocalMem<uint32_t>(idx_l1), nbytes, {.page_id = 0, .offset_bytes = start}, {});
-        noc.async_read_barrier();
+        if (rows > 0) {  // (DUO: a core's half of a pair unit may be empty)
+            noc.async_read(idx_acc, CoreLocalMem<uint32_t>(idx_l1), nbytes, {.page_id = 0, .offset_bytes = start}, {});
+            noc.async_read_barrier();
+        }
 #if EX_INVAL
         invalidate_l1_cache();  // the ids: same L1 page as the previous unit's
 #endif

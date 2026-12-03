@@ -48,6 +48,10 @@ CFG = {
     # k > 0: the deal picks weight cost 0 or wcost per call by k * (most row tiles on a core) + units (experts_plan)
     "wauto": int(os.environ.get("MAGI2_EXPK_WAUTO", "0")),
     "gallop": int(os.environ.get("MAGI2_EXPK_GALLOP", "0")),  # 1: the deal's budget search gallops up from its bound
+    # a39 DUO (needs dnw): the deal over core pairs; the two cores of a pair split each unit's row tiles and share its
+    # weight reads (each reads half of every block from DRAM and sends it to the other): the rows balance like a
+    # zero weight cost deal at the DRAM traffic of whole experts. Same rows (bit-identical)
+    "duo": int(os.environ.get("MAGI2_EXPK_DUO", "0")),
     "cpipe": int(os.environ.get("MAGI2_EXPK_CPIPE", "0")),  # 1: combine_idx with the pipelined reader (same values)
     "cdense": int(os.environ.get("MAGI2_EXPK_CDENSE", "0")),  # 1: combine_idx as W @ (densely packed routed rows)
     # 1 (default): invalidate the Blackhole RISC L1 cache before reading NoC-written counts / ids (a35's NaN fix);
@@ -151,13 +155,13 @@ def routed_experts(x_rm: ttnn.Tensor, x_row_index: ttnn.Tensor, counts: ttnn.Ten
     lp = () if (gu.dtype, fidelity) == (ttnn.bfloat16, ttnn.MathFidelity.HiFi4) else (str(gu.dtype), str(fidelity))
     key = (id(device), groups, n, d, inter, nb, mt_max, x_rm.shape[0], xrows, wcost, il, c["noact"], c["diag"],
            c["stamp"], c["act"], c["rowmop"], c["wbuf"], c["rot"], c["jrot"], c["scatter"], c["dnw"], c["actmath"], c["wauto"], c["gallop"], c["inval"], c["fence"], c["dzero"], _layouts(io))  # fmt: skip
-    key += lp
-    kernels, cbs, phash = _PROGRAMS.get(key) or _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il, c,
-                                                        fidelity)  # fmt: skip
+    key += lp + (("duo",) if c["duo"] else ())
+    kernels, cbs, phash, sems = _PROGRAMS.get(key) or _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost,
+                                                              il, c, fidelity)  # fmt: skip
     kernels[0].common_runtime_args = [t.buffer_address() for t in io[:5]]
     kernels[1].common_runtime_args = [y.buffer_address(), stamp.buffer_address() if stamp is not None else 0,
                                       dn.buffer_address()]  # fmt: skip
-    program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
     program.custom_program_hash = phash
     return ttnn.generic_op(io, program)
 
@@ -435,8 +439,24 @@ def _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il, c, fideli
         ("EX_XN", str(x_rm.shape[0])), ("EX_WTILE", str(w_tile)), ("EX_DIAG", str(c["diag"])), ("EX_ACTFN", str(c["act"])), ("EX_ROWMOP", str(c["rowmop"])), ("EX_STAMP", "1" if stamp is not None else "0"),
         ("EX_ROT", str(c["rot"])), ("EX_JROT", str(c["jrot"])), ("EX_DNW", str(c["dnw"])),
         ("EX_ACTMATH", str(c["actmath"])), ("EX_WAUTO", str(c["wauto"])), ("EX_GALLOP", str(c["gallop"])), ("EX_INVAL", str(c["inval"])), ("EX_FENCE", str(c["fence"])),
-        ("EX_DZERO", str(c["dzero"])),
+        ("EX_DZERO", str(c["dzero"])), ("EX_DUO", str(int(bool(c["duo"])))),
     ]  # fmt: skip
+    sems, reader_rt, writer_rt = [], ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    if c["duo"]:
+        # a39 DUO: core me = x * grid.y + y pairs with me ^ 1 (the same column when grid.y is even); 0 / 1 gate / up,
+        # 2 / 3 down: the partner's slot free / its half landed. Both cores of a pair run the same units in the same
+        # block order (no jrot / scatter; the writer reads the down weights)
+        assert c["dnw"] and not c["jrot"] and not c["scatter"] and not c["diag"], "duo: dnw 1, jrot / scatter / diag 0"
+        assert (nb * dt) % 2 == 0
+        sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in range(4)]
+        for me in range(ncores):
+            x, y = divmod(me, grid.y)
+            pm = me ^ 1
+            if pm >= ncores:  # odd core count: the last core has no partner (and no units)
+                pm = me
+            p = device.worker_core_from_logical_core(ttnn.CoreCoord(pm // grid.y, pm % grid.y))
+            reader_rt[x][y] = [p.x, p.y]
+            writer_rt[x][y] = [p.x, p.y]
     if c["scatter"]:
         import math
 
@@ -481,10 +501,10 @@ def _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il, c, fideli
     compute_cfg.unpack_to_dest_mode = modes
     kernels = [
         ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_experts.cpp"), core_ranges=cores,
-                              compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
+                              compile_time_args=reader_ct, runtime_args=reader_rt,
                               common_runtime_args=[0] * 5, config=ttnn.ReaderConfigDescriptor(), defines=defines),
         ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_experts.cpp"), core_ranges=cores,
-                              compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
+                              compile_time_args=writer_ct, runtime_args=writer_rt,
                               common_runtime_args=[0] * 3,
                               config=ttnn.WriterConfigDescriptor(), defines=defines),
         ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "compute_experts.cpp"), core_ranges=cores,
@@ -492,7 +512,7 @@ def _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il, c, fideli
                               defines=defines),
     ]  # fmt: skip
     phash = zlib.crc32(repr(("magi2_experts",) + key[1:]).encode()) | (0x6D686322 << 32)
-    _PROGRAMS[key] = (kernels, cbs, phash)
+    _PROGRAMS[key] = (kernels, cbs, phash, sems)
     return _PROGRAMS[key]
 
 

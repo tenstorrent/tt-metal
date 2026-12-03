@@ -17,6 +17,20 @@
 
 #include <cstdint>
 
+#ifndef EX_DUO
+#define EX_DUO 0
+#endif
+// EX_DUO (a39): the deal runs over core pairs (deal cores EX_NCORES / 2); a pair's unit holds up to 2 EX_MTMAX row
+// tiles, split between the two cores, which share the unit's weight reads (each reads half a block, sends it to the
+// other). Deal row tiles per unit / deal cores:
+#if EX_DUO
+#define EX_UNIT_TILES (2 * EX_MTMAX)
+#define EX_DEAL_CORES (EX_NCORES / 2)
+#else
+#define EX_UNIT_TILES EX_MTMAX
+#define EX_DEAL_CORES EX_NCORES
+#endif
+
 namespace experts_plan {
 
 constexpr uint32_t kUnitWords = 4;  // g, first row (in the expert's region), row tiles, valid rows
@@ -40,7 +54,7 @@ uint32_t deal(
     uint32_t core_tiles = 0, tiles_max = 0, units_all = 0;
     // a piece of k row tiles runs as ceil(k / mt_max) units, each reading the expert's weights once
     // (mt_max == EX_MTMAX: the compile-time value, so the division is by a constant; the deal runs ~12 times)
-    const auto cost = [&](uint32_t k) { return k + wcost * ((k + EX_MTMAX - 1) / EX_MTMAX); };
+    const auto cost = [&](uint32_t k) { return k + wcost * ((k + EX_UNIT_TILES - 1) / EX_UNIT_TILES); };
     for (uint32_t g = 0; g < num_experts; ++g) {
         uint32_t t = tiles[g];
         uint32_t off = 0;
@@ -62,8 +76,8 @@ uint32_t deal(
                 }
 #if EX_GALLOP
                 if constexpr (!record) {
-                    if (core >= EX_NCORES) {  // a piece needs core index EX_NCORES: does not fit, stop here
-                        return EX_NCORES + 1;
+                    if (core >= EX_DEAL_CORES) {  // a piece needs core index EX_NCORES: does not fit, stop here
+                        return EX_DEAL_CORES + 1;
                     }
                 }
 #endif
@@ -92,7 +106,7 @@ uint32_t deal(
             if constexpr (!record) {
                 core_tiles += take;
                 tiles_max = core_tiles > tiles_max ? core_tiles : tiles_max;
-                units_all += (take + EX_MTMAX - 1) / EX_MTMAX;
+                units_all += (take + EX_UNIT_TILES - 1) / EX_UNIT_TILES;
             }
             off += take;
             t -= take;
