@@ -117,6 +117,10 @@ FORCE_INLINE void fabric_unicast_noc_unicast_write_with_state(
     if constexpr (has_flag(UpdateMask, UnicastWriteUpdateMask::PayloadSize)) {
         packet_header->payload_size_bytes = packet_size_bytes;
     }
+    ASSERT(
+        (packet_header->command_fields.unicast_write.noc_address & HORIZON_ATT_OFFSET_MASK) +
+            packet_header->payload_size_bytes <=
+        (1u << 20));
     const uint64_t flat = horizon_detail::resolve_destination_flat_address(
         packet_header->command_fields.unicast_write.noc_address,
         static_cast<uint8_t>(packet_header->dst_start_chip_id),
@@ -244,6 +248,8 @@ FORCE_INLINE void fabric_unicast_noc_scatter_write(
         const uint16_t chunk_size = (i < static_cast<uint8_t>(chunk_count - 1))
                                         ? noc_unicast_scatter_command_header.chunk_size[i]
                                         : static_cast<uint16_t>(size - src_offset);
+        ASSERT(
+            (noc_unicast_scatter_command_header.noc_address[i] & HORIZON_ATT_OFFSET_MASK) + chunk_size <= (1u << 20));
         const uint64_t flat = horizon_detail::resolve_destination_flat_address(
             noc_unicast_scatter_command_header.noc_address[i], dst_dev_id, dst_mesh_id);
         noc_async_write(src_addr + src_offset, flat, chunk_size);
@@ -375,6 +381,10 @@ FORCE_INLINE void fabric_unicast_noc_scatter_write_with_state(
         const uint16_t chunk_size = (i < static_cast<uint8_t>(n - 1))
                                         ? packet_header->command_fields.unicast_scatter_write.chunk_size[i]
                                         : static_cast<uint16_t>(total - src_offset);
+        ASSERT(
+            (packet_header->command_fields.unicast_scatter_write.noc_address[i] & HORIZON_ATT_OFFSET_MASK) +
+                chunk_size <=
+            (1u << 20));
         const uint64_t flat = horizon_detail::resolve_destination_flat_address(
             packet_header->command_fields.unicast_scatter_write.noc_address[i], dev_id, mesh_id);
         noc_async_write(src_addr + src_offset, flat, chunk_size);
