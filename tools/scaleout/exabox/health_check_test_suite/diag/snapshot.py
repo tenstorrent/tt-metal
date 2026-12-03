@@ -97,8 +97,8 @@ def parse_fru_print(text: str) -> list[dict]:
     return devices
 
 
-def collect_fru_info(phase: Phase, dry_run: bool) -> None:
-    """Capture the BMC FRU inventory (`ipmitool fru print`) into the report.
+def collect_fru_info(phase: Phase, dry_run: bool) -> str | None:
+    """Capture the BMC FRU inventory (`ipmitool fru print`) into the report; return the raw text when captured.
 
     Store-only forensics — board/product part numbers, serials, and mfg dates
     for correlating failures with specific hardware units. Never degrades the
@@ -113,10 +113,10 @@ def collect_fru_info(phase: Phase, dry_run: bool) -> None:
         cp = run(cmd, dry_run=dry_run, capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired) as e:
         phase.add(Check(name="host_fru_info", status=SKIP, details=f"ipmitool unavailable: {e!r}", ip="other"))
-        return
+        return None
     if dry_run:
         phase.add(Check(name="host_fru_info", status=SKIP, details=f"(dry) {' '.join(cmd)}", ip="other"))
-        return
+        return None
     if cp.returncode != 0:
         first_err = ((cp.stderr or cp.stdout or "").strip().splitlines() or ["no output"])[0]
         phase.add(
@@ -127,11 +127,11 @@ def collect_fru_info(phase: Phase, dry_run: bool) -> None:
                 ip="other",
             )
         )
-        return
+        return None
     devices = parse_fru_print(cp.stdout)
     if not devices:
         phase.add(Check(name="host_fru_info", status=SKIP, details="no FRU devices parsed from output", ip="other"))
-        return
+        return None
     # UBB board serials are the tray serials used for hardware-swap tracking —
     # surface them in the details; full field set is in data.devices.
     ubb_serials = [
@@ -154,3 +154,4 @@ def collect_fru_info(phase: Phase, dry_run: bool) -> None:
             ip="other",
         )
     )
+    return cp.stdout
