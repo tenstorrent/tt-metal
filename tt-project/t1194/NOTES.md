@@ -53,3 +53,25 @@ Run 4375 (first run), started 20:41 PST 12-02. Run folder: /home/smarton/fasth3/
 - 12-02 22:10 PST, chain1194 (no model): LightX2V 4 forwards forward 2 of 4 ended (4130 s; this process at most 139.1 GB, lowest host memory available in it 114.0 GB). Projected end of the whole chain: 16.59 h of the 20 h cap (go).
 - 12-02 23:15 PST, chain1194 (no model): LightX2V 4 forwards forward 3 of 4 ended (3903 s; this process at most 139.1 GB, lowest host memory available in it 63.9 GB). Projected end of the whole chain: 16.19 h of the 20 h cap (go).
 - 12-03 00:42 PST, chain1194 (no model): LightX2V 4 forwards forward 4 of 4 ended (5214 s; this process at most 139.1 GB, lowest host memory available in it 63.9 GB). Projected end of the whole chain: 17.25 h of the 20 h cap (go).
+- 12-03 01:55 PST, worker (run 4436, wake 1): LightX2V's CPU clip read alone and the one notify of step 3 sent.
+  - Read (lossless frames, whole frame, share of the start picture's own, frames 0 / 8 / 24): CPU 1.17 / 1.34 / 1.33,
+    39-frame device twin (blx04 job 350) 1.15 / 1.33 / 1.32; served export 1.07 / 1.21 / 1.21 against 1.05 / 1.20 / 1.21;
+    sign text 1.04 / 1.07 / 1.07 against 1.04 / 1.06 / 1.07; leaves 1.21 / 1.45 / 1.43 against 1.22 / 1.41 / 1.43.
+    Rule's LightX2V-alone line: Sc = 1.328 >= 1.10, "the authors' code sharpens LightX2V beyond the start picture at
+    frame 24"; all three outcomes stay open until HyperFlow's CPU clip exists. Rule file hash unchanged (696f8224...).
+  - Checks of the read on the real frames: 39 lossless frames, the export is h264 1344x768 39 frames; the lossless, png
+    and served rows agree in order; first.py's own soft row (frame 0 at 0.88 of the later frames) matches 1.17 / 1.33;
+    stills at frame 24 (CPU and twin) are whole pictures of the scene. An AI read stills and 4x crops (leaves f0 and
+    f24, sign text f24, stills f24): CPU and twin look alike; nobody watched motion.
+  - Twins: both ran before the 23:01 PST steer (job 349 HyperFlow 153.6 s, job 350 LightX2V 144.0 s; 2 of 5 jobs, about
+    5 of the 45 box-minutes). load_switches line empty in both logs (tree defaults); records: all forwards dense
+    (dddd / dddddddd), no low-res forward, no Sol schedule, no step cache; on by default: use_fused_agmm True, FF1 and
+    QKV fidelity HiFi2. Start noise "equal" in both records.
+  - Steer of 23:01 PST 12-02 (message id 2698) read: no blx04 job of this task is queued or pending, none is submitted
+    until /home/smarton/fasth3/private/urgent-2698-answered exists. tt-metal main twins (only if the rule's outcomes
+    disagree) wait on that probe too.
+  - The notify text is over 2000 characters: the alert is cut after a whole sentence and points to
+    tt-project/state/runs/4436/notify.jsonl; the full text is also the hand-off's message.
+  - HyperFlow's 8 forwards started 01:37 PST 12-03; projected end of the chain 17.46 h of the 20 h cap = about
+    14:26 PST 12-03 (at the latest 16:58 PST). Next wake: wake 2 above, on
+    `ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/4375/wait1194end.rc`.
