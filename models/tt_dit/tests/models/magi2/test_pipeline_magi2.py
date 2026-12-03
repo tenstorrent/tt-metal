@@ -1414,6 +1414,99 @@ def test_refiner_ab(mesh_device):
 
 @MESH
 @pytest.mark.timeout(1500)
+def test_refiner_attn_bench(mesh_device):
+    """a45: the refiner's window attention (sparse_ring_sdpa) alone at MAGI2_SECONDS (default 10 s), random q / k / v
+    (cond sequence's geometry), per variant in MAGI2_ATTN_VARIANTS / <stage>/workers/a45-refiner/attn_variants.txt
+    (';'-separated, each 'k=v,...': h heads per call, gx / gy worker grid, bm blocks-per-shard multiple, kc K chunk,
+    qbp q_blocks_per_pass): time per call and PCC vs the first variant (outputs compared in token order)."""
+    import math
+
+    from models.tt_dit.models.transformers.magi2.layers_magi2 import sdpa_setup
+    from models.tt_dit.models.transformers.magi2.ops_magi2 import SPARSE_BLOCK, RefinerWindowLayout
+    from models.tt_dit.utils import tensor
+    from models.tt_dit.models.transformers.magi2.reference_magi2 import RefinerWindowGeometry
+    from models.tt_dit.models.transformers.magi2.transformer_magi2_refiner import BLOCK_SIZES, RADIUS
+
+    seconds = float(os.environ.get("MAGI2_SECONDS", FULL_SECONDS))
+    pipe = Magi2Pipeline(mesh_device, _ckpt())
+    lay = pipe.layout
+    (t_len, _, _), _ = pipe.latent_shape(seconds, WIDTH, HEIGHT)
+    thw = pipe.refiner_latent_shape(t_len)
+    g = RefinerWindowGeometry(tuple(thw), BLOCK_SIZES, RADIUS, TEXT_TOKENS[0])
+    spec = os.environ.get("MAGI2_ATTN_VARIANTS", "h=4,gx=8,gy=8,bm=8")
+    vf = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(os.environ.get("MAGI2_OUTPUT", ".")))),
+                      "workers", "a45-refiner", "attn_variants.txt")  # fmt: skip
+    if os.path.exists(vf):
+        spec = open(vf).read().strip() or spec
+    variants = [dict(kv.split("=") for kv in v.split(",")) for v in spec.split(";") if v.strip()]
+    gen = torch.Generator().manual_seed(SEED)
+    H = 8
+    q_t, k_t, v_t = (torch.randn(H, g.n_tokens, HEAD_DIM_T, generator=gen) * s for s in (1.0, 1.0, 1.0))
+    ccl = lay.ccl_manager
+    ref, results = None, []
+    for var in variants:
+        h, gx, gy = int(var.get("h", 4)), int(var.get("gx", 8)), int(var.get("gy", 8))
+        bm = int(var.get("bm", 8))
+        natural = RefinerWindowLayout(g, lay.sp).bps
+        rows = RefinerWindowLayout(g, lay.sp, blocks_per_shard=bm * math.ceil(natural / bm))
+        kc = int(var.get("kc", 0)) or max(SPARSE_BLOCK, math.ceil(rows.rows_per_shard / 64 / 64) * 64)
+        qbp = int(var["qbp"]) if "qbp" in var else None
+        tag = ",".join(f"{a}={b}" for a, b in var.items())
+        try:
+            routing = rows.upload(mesh_device, h, lay.sp_axis)
+            pc, comp, off = sdpa_setup(mesh_device, q_chunk=SPARSE_BLOCK, k_chunk=kc, reserve="column", worker=(gx, gy))
+            dev = []
+            for t in (q_t, k_t, v_t):
+                host = rows.to_rows(t[:h].to(torch.bfloat16))  # [sp, h, rps, D]
+                dev.append(tensor.from_torch(host.reshape(1, lay.sp * h, rows.rows_per_shard, HEAD_DIM_T)
+                                             .reshape(lay.sp, h, rows.rows_per_shard, HEAD_DIM_T), device=mesh_device,
+                                             dtype=ttnn.bfloat16, mesh_axes=[lay.sp_axis, None, None, None]))  # fmt: skip
+            kw = dict(persistent_output_buffer_k=ccl.get_ag_ping_pong_buffer(dev[1].shape, 2, lay.sp_axis,
+                                                                              dtype=ttnn.bfloat16),
+                      persistent_output_buffer_v=ccl.get_ag_ping_pong_buffer(dev[2].shape, 2, lay.sp_axis,
+                                                                              dtype=ttnn.bfloat16),
+                      logical_n=rows.padded_len, program_config=pc, compute_kernel_config=comp, dim=2,
+                      multi_device_global_semaphore=ccl.get_ag_ping_pong_semaphore(lay.sp_axis),
+                      num_links=ccl.num_links, cluster_axis=lay.sp_axis, mesh_device=mesh_device,
+                      topology=ccl.topology, subdevice_id=ccl.ccl_sub_device_id, ccl_core_grid_offset=off,
+                      use_column_major_ccl=True, block_counts=routing["block_counts"])  # fmt: skip
+            if qbp is not None:
+                kw["q_blocks_per_pass"] = qbp
+            call = lambda: ttnn.transformer.sparse_ring_sdpa(dev[0], dev[1], dev[2], routing["block_mask"], **kw)  # noqa: E731
+            out = call()
+            ttnn.synchronize_device(mesh_device)
+            times = []
+            for _ in range(3):
+                t0 = time.time()
+                o2 = call()
+                ttnn.synchronize_device(mesh_device)
+                times.append(time.time() - t0)
+                ttnn.deallocate(o2)
+            y = tensor.to_torch(out, mesh_axes=[lay.sp_axis, None, None, None]).float()  # [sp, h, rps, D]
+            y = rows.from_rows(y)  # [h, n, D]
+            res = {"variant": tag, "kc": kc, "bps": rows.bps, "ms": [round(1000 * t, 1) for t in times]}
+            if ref is None:
+                ref = y
+            else:
+                hh = min(ref.shape[0], y.shape[0])
+                a, b = y[:hh].double().flatten(), ref[:hh].double().flatten()
+                ac, bc = a - a.mean(), b - b.mean()
+                res["pcc"] = round(float((ac @ bc) / (ac.norm() * bc.norm())), 6)
+            for t in dev + [out]:
+                ttnn.deallocate(t)
+        except Exception as e:  # noqa: BLE001
+            logger.exception(f"ATTN BENCH {tag} failed")
+            res = {"variant": tag, "error": f"{type(e).__name__}: {str(e)[:400]}"}
+        results.append(res)
+        logger.info(f"ATTN BENCH {json.dumps(res)}")
+    logger.info(f"ATTN BENCH SUMMARY {json.dumps(results)}")
+
+
+HEAD_DIM_T = 128
+
+
+@MESH
+@pytest.mark.timeout(1500)
 def test_refiner_op_times(mesh_device):
     """Without tracy (a45 diagnosis): one warm refiner layer (single-modality layer 2 of a 3-layer model, cond
     sequence) at MAGI2_SECONDS (default 10 s), every ttnn op synchronized and timed on the host, summed per op name;
