@@ -17,6 +17,7 @@ Activations are (B, T, C) ROW_MAJOR on one device; the input is replicated on a 
 
 from __future__ import annotations
 
+import os
 import re
 from typing import Sequence
 
@@ -100,9 +101,12 @@ class OobleckDecoderBlock(Module):
         assert stride % 2 == 0, f"odd stride {stride} needs padding ceil(stride / 2) != (k - stride) // 2"
         common = dict(mesh_device=mesh_device, dtype=dtype)
         self.act = SnakeBeta(in_channels, alpha_logscale=True, **common)
+        # MAGI2_AUDIO_POLYPHASE=1: the transposed conv as one conv over the input with stride x the output channels
+        # (no zero-stuffed input, ~5x less work; same weights, the zero products dropped)
         self.up = ConvTranspose1dViaConv3d(
-            in_channels, out_channels, kernel_size=2 * stride, stride=stride, split_mode=split_mode, **common
-        )
+            in_channels, out_channels, kernel_size=2 * stride, stride=stride, split_mode=split_mode,
+            polyphase=os.environ.get("MAGI2_AUDIO_POLYPHASE", "1") == "1", **common  # 2.13 -> 1.81 s, identical (254179)
+        )  # fmt: skip
         self.res = ModuleList(
             OobleckResidualUnit(out_channels, dilation=d, split_mode=split_mode, **common) for d in (1, 3, 9)
         )
