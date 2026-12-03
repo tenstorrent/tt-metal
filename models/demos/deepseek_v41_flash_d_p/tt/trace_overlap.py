@@ -218,7 +218,7 @@ def install(ttnn=None, log=print) -> bool:
 
     def execute_trace(device, tid, *a, **k):
         sc = _STATE["scratch"].get((id(device), str(tid)))
-        if sc and not _STATE.get("disabled"):
+        if (sc or _STATE.get("kept", {}).get((id(device), str(tid)))) and not _STATE.get("disabled"):
             try:  # (a device without memory views, or a probe that fails: the check is off, the run goes on; said once)
                 if _STATE["probe"] is None and not probe(ttnn, device):
                     raise RuntimeError("probe: a DRAM buffer's address is in no allocated block (base offset wrong)")
@@ -228,12 +228,16 @@ def install(ttnn=None, log=print) -> bool:
                 log(f"PONE_TRACE_OVERLAP disabled: {_STATE['disabled']}")
                 return execute(device, tid, *a, **k)
             _STATE["checks"] += 1
-            hits = overlaps(sc, blocks)
-            own = {(x["type"], x["lo"], x["hi"]) for x in _STATE.get("kept", {}).get((id(device), str(tid)), ())}
-            if (
-                own
-            ):  # (a block that IS one of this capture's kept buffers: the trace's own memory, reported as PONE_TRACE_KEPT)
-                hits = [(sx, b) for sx, b in hits if (sx["type"], b[0], b[1]) not in own]
+            # (the trace writes its kept buffers' ranges too: they count as its footprint; a block that is exactly one of them is
+            # taken to be that buffer, still alive (its own memory, reported once as PONE_TRACE_KEPT); any other block over them is a
+            # hazard like one over the scratch)
+            kept = _STATE.get("kept", {}).get((id(device), str(tid)), ())
+            own = {(x["type"], x["lo"], x["hi"]) for x in kept}
+            hits = [
+                (sx, b)
+                for sx, b in overlaps(list(sc or ()) + list(kept), blocks)
+                if (sx["type"], b[0], b[1]) not in own
+            ]
             if hits:
                 report(tid, sc, hits, log)
                 if mode() == "strict":

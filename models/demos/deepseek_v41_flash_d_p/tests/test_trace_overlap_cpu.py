@@ -206,3 +206,16 @@ def test_kept_buffers_reported_not_counted_as_hazards(monkeypatch):
     t.blocks["DRAM"] = [(1000, 2024), (3000, 3100)]  # (+ a post-capture block over the scratch [1000, 5096))
     t.execute_trace(dev, tid)
     assert TO.summary()["overlaps"] == 1
+
+
+def test_a_block_over_a_kept_range_that_is_not_the_kept_buffer_is_a_hazard(monkeypatch):
+    """a kept buffer freed after its capture leaves an address the trace still writes: a different block there is a hazard"""
+    t, dev = _FakeTtnn(), object()
+    monkeypatch.setenv("PONE_TRACE_OVERLAP", "log")
+    TO.install(t, log=lambda *a: None)
+    tid = t.begin_trace_capture(dev)
+    t._graph += [_alloc(1000, 1024)]  # (kept: never freed in the span)
+    t.end_trace_capture(dev, tid)
+    t.blocks["DRAM"] = [(1000, 1512)]  # (the kept buffer is gone; another, smaller block sits on its range)
+    t.execute_trace(dev, tid)
+    assert TO.summary()["overlaps"] == 1
