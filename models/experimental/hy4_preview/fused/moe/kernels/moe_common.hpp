@@ -28,6 +28,34 @@
 #define HY4_SPIN_LIMIT 10000000u
 #endif
 
+// Probe "trail" (program.py; HY4_TRAIL: the L1 address of 16 host-zeroed words on every core): a data-movement RISC
+// leaves where it is by a plain local store, for a dump of L1 after a launch that did not end. Words 0..3 the
+// BRISC's (0: its last mark), 4..7 the NCRISC's (4: its last mark). Never used from a compute thread.
+#ifdef HY4_TRAIL
+#define HY4_MARK(word, value) (*reinterpret_cast<volatile uint32_t*>(HY4_TRAIL + 4 * (word)) = (value))
+#else
+#define HY4_MARK(word, value)
+#endif
+
+// HY4_PLAIN_EARLY = n (program.py plain_early; defined on a chip that has plain slots): the n plain slots are the
+// union's FIRST slots, not its last, so which core streams and computes them is known before the router has run:
+// their weights leave DRAM from the launch on and their gate|up partial sums are computed as soon as x is on the
+// chip, both before the release. `fp` is then the number of plain slots, otherwise the first plain slot.
+// HY4_PRE_SLOTS = N >= n (program.py pre_slots): the union's first N slots are fixed before the router has run: the n
+// plain slots, then N - n GUESSED routed experts (local ids in the common runtime arguments of the hub and of the
+// gate|up streamer, from HY4_PRE_ARG on). Gate|up core j of every bank streams and computes early slot j as above.
+// A guess that no row picked stays in the union as a slot with weight 0 in every row (its bit in the meta page's
+// META_DEAD word): the finisher turns its partial sums into zero activation tiles, the down cores neither read nor
+// multiply for it. A guess that was picked has only its hand-over and its down product left after the release.
+#ifdef HY4_PLAIN_EARLY
+#ifndef HY4_PRE_SLOTS
+#define HY4_PRE_SLOTS HY4_PLAIN_EARLY
+#endif
+#define HY4_IS_PLAIN(slot, fp) ((slot) + 1 <= (fp))
+#else
+#define HY4_IS_PLAIN(slot, fp) ((slot) >= (fp))
+#endif
+
 namespace hy4moe {
 
 // Hand-over words: 16 uint32 per core in a host-zeroed L1 buffer at the same address on every core (HY4_SYNC, a
@@ -40,6 +68,8 @@ constexpr uint32_t SEM_LOCAL = 1;   // BRISC -> NCRISC of the same core: the con
 constexpr uint32_t SEM_X = 2;       // hub -> every core: x is in place (the router cores start on it)
 constexpr uint32_t SEM_SCORES = 3;  // router cores -> hub: score tiles delivered
 constexpr uint32_t SEM_OUT = 4;     // down cores -> the core that holds the output buffer: output tiles written
+// (HY4_PLAIN_EARLY, a gate|up core; word 5 is a router core's SEM_CUT_GO, router_pick.hpp: other cores)
+constexpr uint32_t SEM_PRE = 5;  // BRISC -> NCRISC of the same core: x is in place (1) or never came (2)
 // Words 8.. of the same buffer are the core's constants, written by the host (program.py): they are not runtime
 // arguments, because arguments that differ from core to core are dispatched core by core at every launch.
 constexpr uint32_t CFG_BANK = 8;   // the core's DRAM bank
@@ -57,6 +87,7 @@ constexpr uint32_t MAX_SLOTS = 80;   // 64 routed (8 rows x 8 picks) and up to 1
 constexpr uint32_t MAX_UNITS = 640;  // slots x P
 constexpr uint32_t META_IDS = 2;
 constexpr uint32_t META_N_PLAIN = 252;
+constexpr uint32_t META_DEAD = 254;  // (HY4_PRE_SLOTS) uint16, bit s: early slot s is a guess that no row picked
 constexpr uint32_t META_W = 256;
 constexpr uint32_t META_CTR_ACT = META_W + ROWS * MAX_SLOTS * 2;
 constexpr uint32_t META_CTR_PART = META_CTR_ACT + MAX_SLOTS * 4;

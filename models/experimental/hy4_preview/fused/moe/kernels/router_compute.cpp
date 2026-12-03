@@ -36,6 +36,16 @@ void kernel_main() {
     MATH(go = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     PACK(go = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     if (go == 0) {
+#ifdef ROUTER_DRAIN  // (program.py router_prefetch) the reader streams whatever happens: take its blocks so that it
+                     // ends
+        for (uint32_t k0 = 0; k0 < x_tiles; k0 += kb) {
+            cb_wait_front(cb_w, kb);
+            cb_pop_front(cb_w, kb);
+        }
+#endif
+#ifdef HY4_END_MARKS  // (test only) the unpack thread ended without a start word: the core's sync word 13
+        UNPACK((*reinterpret_cast<volatile uint32_t*>(HY4_SYNC + 4 * 13) = 0xE0D10000u | x_tiles));
+#endif
         return;
     }
 
@@ -56,4 +66,7 @@ void kernel_main() {
     pack_tile(0, cb_out);
     tile_regs_release();
     cb_push_back(cb_out, 1);
+#ifdef HY4_END_MARKS  // (test only) the unpack thread ended after the matmul
+    UNPACK((*reinterpret_cast<volatile uint32_t*>(HY4_SYNC + 4 * 13) = 0xE0D20000u | x_tiles));
+#endif
 }
