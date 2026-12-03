@@ -64,7 +64,9 @@ SFPI = {"on": os.environ.get("MAGI2_ROUTER_SFPI", "1") in ("1", "compact"),
         "gc4": os.environ.get("MAGI2_ROUTER_GC4", "0") == "1",
         # a42 timing diagnostics of the gc kernels (wrong results; tests only): bit mask 1 no SFPU, 2 no x broadcast
         # unpacks, 4 no x source building (writer)
-        "diagb": 0}  # fmt: skip
+        "diagb": 0,
+        # "xsb4" (a42, MAGI2_ROUTER_XSB4=1, with gc): the x sources of a 4-step chunk in one CB transaction
+        "xsb4": os.environ.get("MAGI2_ROUTER_XSB4", "0") == "1"}  # fmt: skip
 _GC: dict = {}  # (id(gate), lanes) -> (gate, compact tensor)
 
 
@@ -146,7 +148,8 @@ def router_logits(x_heads: ttnn.Tensor, gate: ttnn.Tensor, lanes: int = 16, pair
         (("dmb",),) if pair and SFPI["dmb"] else ()) + ((("b4",),) if sfpi is True and SFPI["b4"] else ()) + (
         (("gres",),) if gc is not None and SFPI["gres"] and gr == 1 else ()) + (
         (("gc4",),) if gc is not None and SFPI["gc4"] and gr == 1 else ()) + (
-        (("diagb", int(SFPI["diagb"])),) if gc is not None and SFPI["diagb"] else ())
+        (("diagb", int(SFPI["diagb"])),) if gc is not None and SFPI["diagb"] else ()) + (
+        (("xsb4",),) if gc is not None and SFPI["xsb4"] and gr == 1 else ())
     if pair:
         kernels, cbs, phash = _PROGRAMS.get(key) or _build2(key, x_heads, gate, out, h, rp, d, e, lanes, gr,
                                                             bias=bias, out2=out2, sfpi=sfpi, gc=gc)  # fmt: skip
@@ -279,6 +282,8 @@ def _build2(key, x, gate, out, h, rp, d, e, lanes, gr=1, bias=None, out2=None, s
         for item in key:
             if isinstance(item, tuple) and item[:1] == ("diagb",):
                 wd.append(("RT_DIAGB", str(item[1])))
+        if ("xsb4",) in key:
+            wd.append(("RT_XSB4", "1"))
         reader_ct += ttnn.TensorAccessorArgs(gc).get_compile_time_args()
     compute_ct = [CB_GB, CB_XB, CB_OUT, dt, lanes, CB_LANE, log_lanes]
     compute_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)

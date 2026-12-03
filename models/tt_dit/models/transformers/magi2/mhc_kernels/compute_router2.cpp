@@ -202,18 +202,28 @@ void kernel_main() {
                 }
                 if (false)
 #endif
+#ifndef RT_XSB4
+#define RT_XSB4 0
+#endif
+#if RT_XSB4
+                cbx.wait_front(4 * GR);  // a42: the chunk's x sources in one CB transaction (writer SB = 4)
+#endif
                 for (uint32_t s = 0; s < 4; ++s) {
+#if !RT_XSB4
                     cbx.wait_front(GR);
+#endif
 #ifndef RT_DIAGB
 #define RT_DIAGB 0  // a42 timing diagnostics (wrong results): 1 no SFPU, 2 no x broadcast unpacks
 #endif
                     if (!(RT_DIAGB & 2)) {
                         unary_bcast_init<BroadcastType::COL>(CB_XB);
                         for (uint32_t ri = 0; ri < GR; ++ri) {
-                            unary_bcast<BroadcastType::COL>(CB_XB, ri, 1 + ri);
+                            unary_bcast<BroadcastType::COL>(CB_XB, (RT_XSB4 ? s * GR : 0) + ri, 1 + ri);
                         }
                     }
+#if !RT_XSB4
                     cbx.pop_front(GR);
+#endif
                     if (!(RT_DIAGB & 1)) {
                         MATH((SFPU_UNARY_INIT(unused)));
                     }
@@ -235,6 +245,9 @@ void kernel_main() {
                             DST_SYNC_MODE, DST_ACCUM_MODE, magi_router_gc_3, 0, VectorMode::RC_custom)));
                     }
                 }
+#if RT_XSB4
+                cbx.pop_front(4 * GR);
+#endif
 #if !RT_GRES
                 cbg.pop_front(1);
 #endif

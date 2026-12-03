@@ -2956,6 +2956,16 @@ def test_a42_dm(mesh_device):
                 finally:
                     rk.SFPI.update(old)
             logger.info(f"A42 router_diag[{rows}]: {t}")
+
+        def run_x(xsb4, gres, xh=xh):
+            old = dict(rk.SFPI)
+            rk.SFPI.update(xsb4=xsb4, gres=gres)
+            try:
+                return rk.router_logits(xh, gate, 16, pair=True, bias=bias)
+            finally:
+                rk.SFPI.update(old)
+
+        cmp(f"rxsb4[{rows}]", lambda: run_x(True, True), lambda: run_x(False, True), time_ref=True)
     for name, r in results.items():
         assert r["bitwise"], (name, r)
 

@@ -124,7 +124,10 @@ void kernel_main() {
 #define RT_B4 0
 #endif
         // RT_B4 (a38): 4 steps per reserve / push (tile s * GR + ri)
-        constexpr uint32_t SB = RT_B4 ? 4 : 1;
+#ifndef RT_XSB4
+#define RT_XSB4 0  // a42: 4 steps per reserve / push with the RT_GC compute kernel (it waits for a chunk at once)
+#endif
+        constexpr uint32_t SB = (RT_B4 || RT_XSB4) ? 4 : 1;
         for (uint32_t lane = 0; lane < LANES; ++lane) {
             for (uint32_t m0 = 0; m0 < STEPS; m0 += SB) {
               cbxb.reserve_back(SB * GR);
