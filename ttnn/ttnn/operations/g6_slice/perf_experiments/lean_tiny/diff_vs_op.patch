@@ -1,0 +1,464 @@
+--- real/g6_slice.py
++++ exp/g6_slice.py
+@@ -37,7 +37,7 @@
+ # c713. None -> the L1 bound alone.
+ STICK_BLOCK_BYTES_CAP = 16 * 1024
+ CB_DEPTH = 2  # blocks resident in cb_slice_pages: fetch of k+1 overlaps store of k
+-MAX_CORES = None  # None -> the full compute-with-storage grid
++MAX_CORES = int(os.environ["G6L_MAX_CORES"]) if os.environ.get("G6L_MAX_CORES") else None  # lean_tiny: env override
+ # --- Refinement 3 perf levers (master.md); each default is the byte-identical plain path -----------
+ # trid_double_issue: blocks the reader keeps in flight under per-transaction-id barriers (0 = one full
+ # barrier per block). cb_slice_pages deepens to READ_TRIDS + 1 blocks so the writer keeps one block.
+@@ -71,6 +71,39 @@
+ # Stage zones (G6_ZONE in g6_slice_runs.hpp): off in the default (timed) build, on for a breakdown.
+ # Env G6_SLICE_ZONES=1 turns them on too. G6_SLICE_DEFINES="A=1,B" adds kernel defines (ablation only).
+ ZONES = False
++# --- lean_tiny experiment knobs (env, read per process) ----------------------------------------------------
++# G6L_WHOLE=1: whole_page routing - a TILE slice whose row AND column begins are tile-aligned copies whole
++#   tiles (page_copy, no narrow-last-column runs); rows/cols past the logical end land in output padding.
++# G6L_LEAN=<mode>: cores holding <= G6L_LEAN_MAX pages run ONE fused kernel (read -> barrier -> write ->
++#   barrier, no CB handshake, no second kernel). mode: nc0 (NCRISC/NoC0), nc1, br0 (BRISC/NoC0), br1. off = "".
++# G6L_RAW=1: the lean kernel computes bank addresses by hand (no TensorAccessor).
++WHOLE_PAGE = os.environ.get("G6L_WHOLE", "0") == "1"
++LEAN_MODE = os.environ.get("G6L_LEAN", "")
++LEAN_MAX_PAGES = int(os.environ.get("G6L_LEAN_MAX", "8"))
++LEAN_RAW = os.environ.get("G6L_RAW", "0") == "1"
++# G6L_L1OWN=out|in: L1-interleaved page_copy with <= one page per L1 bank: run each page on the core that OWNS
++#   its output page (out: read straight into the output page, no write) or its input page (in: write straight
++#   from the input page, no read). One NoC hop instead of two.
++L1OWN = os.environ.get("G6L_L1OWN", "")
++# G6L_STREAM=1: multi-page lean cores store page k as soon as its read lands (per-page transaction ids).
++LEAN_STREAM = os.environ.get("G6L_STREAM", "0") == "1"
++# G6L_LEAN=auto: <= LEAN_AUTO_ONE_NOC cores -> nc0 (everything on NoC0); more cores -> dyn (writes on NoC1).
++LEAN_AUTO_ONE_NOC = int(os.environ.get("G6L_AUTO_CORES", "2"))
++_L1_OWNER = {}
++
++
++def _l1_owner_cores(input_tensor):
++    """Interleaved L1 page q sits on bank q % num_banks; returns [logical core of bank slot k] (k = q % nb)."""
++    device = input_tensor.device()
++    if device.id() not in _L1_OWNER:
++        nb = ttnn.get_memory_view(device, ttnn.BufferType.L1).num_banks
++        addr = input_tensor.buffer_address()
++        pages = [p for p in ttnn._ttnn.reports.get_buffer_pages(device) if p.address == addr]
++        table = {}
++        for p in pages:
++            table.setdefault(p.page_index % nb, (p.core_x, p.core_y))
++        _L1_OWNER[device.id()] = [table.get(k) for k in range(nb)]
++    return _L1_OWNER[device.id()]
+ 
+ 
+ def _kernel_defines():
+@@ -346,7 +379,7 @@
+         return "page_copy" if b4[2] % TILE == 0 and m4[2] % TILE == 0 else "block_rows"
+     if b4[3] % TILE != 0:
+         return "col_realign"
+-    if b4[2] % TILE == 0 and m4[2] % TILE == 0:
++    if b4[2] % TILE == 0 and (m4[2] % TILE == 0 or WHOLE_PAGE):
+         return "page_copy"
+     return "row_runs"
+ 
+@@ -375,6 +408,19 @@
+             assignment.append((core, start, per_core))
+             start += per_core
+     assert start == total_out_pages, (start, total_out_pages)
++    order = os.environ.get("G6L_CORE_ORDER", "")
++    if order:
++        # lean_tiny probe: re-place the same ranges on a chosen core order.
++        if order == "edge":  # rows 0 and gy-1 first, alternating, columns ascending
++            cores = [(x, y) for x in range(grid.x) for y in (0, grid.y - 1)]
++        elif order == "edge_spread":  # rows 0 / gy-1, columns spread out
++            xs = sorted(range(grid.x), key=lambda x: (x % 2, x))
++            cores = [(x, y) for x in xs for y in (0, grid.y - 1)]
++        else:
++            raise ValueError(order)
++        cores += [(x, y) for y in range(1, grid.y - 1) for x in range(grid.x)]
++        assignment = [(ttnn.CoreCoord(*cores[k]), st, pg) for k, (_, st, pg) in enumerate(assignment)]
++        all_cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in assignment])
+     return grid, num_cores, all_cores, assignment, pages_1
+ 
+ 
+@@ -545,7 +591,55 @@
+             input_tensor, (rank, slice_dim, out_shape[slice_dim]), sticks, n4, tensor_in_ht_tiles, tensor_in_wt_tiles
+         )
+ 
++    l1own = ""
++    stick_ok = not sticks or stick_byte_offset % STICK_SLOT_ALIGN_BYTES == 0
++    if (
++        L1OWN
++        and LEAN_MODE != ""
++        and memory == "l1_interleaved"
++        and regime in ("page_copy", "stick_copy")
++        and stick_ok
++        and device_begin is None
++    ):
++        owners = _l1_owner_cores(input_tensor)
++        nb = len(owners)
++        if total_out_pages <= nb * LEAN_MAX_PAGES and None not in owners:
++            # Every output page runs on the core owning its output page (out) or its input page (in).
++            l1own = L1OWN
++            pages_per_image = tensor_out_ht_tiles * tensor_out_wt_tiles
++            per_core = {}
++            for page in range(total_out_pages):
++                image = page // pages_per_image
++                o0, o1 = image // m4[1], image % m4[1]
++                th, tw = (page // tensor_out_wt_tiles) % tensor_out_ht_tiles, page % tensor_out_wt_tiles
++                q = (
++                    ((b4[0] + o0) * n4[1] + b4[1] + o1) * tensor_in_ht_tiles + first_input_tile_row + th
++                ) * tensor_in_wt_tiles + first_input_tile_col + tw
++                per_core.setdefault(owners[(page if L1OWN == "out" else q) % nb], []).append((q, page))
++            if max(len(v) for v in per_core.values()) > LEAN_MAX_PAGES:
++                l1own = ""
++            else:
++                assignment = [(ttnn.CoreCoord(*xy), pairs, len(pairs), 0) for xy, pairs in per_core.items()]
++                all_cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _, _ in assignment])
++                num_cores = len(assignment)
++                core_pages_max = max(len(v) for v in per_core.values())
++    lean = (
++        LEAN_MODE != ""
++        and regime in ("page_copy", "stick_copy")
++        and not sharded
++        and device_begin is None
++        and segments is None
++        and core_pages_max <= LEAN_MAX_PAGES
++    )
++    lean_mode = LEAN_MODE
++    if lean_mode == "auto":
++        lean_mode = "nc0" if (num_cores <= LEAN_AUTO_ONE_NOC or l1own) else "dyn"
+     return {
++        "lean": lean_mode if lean else "",
++        "lean_stream": LEAN_STREAM and core_pages_max <= 15,
++        "lean_raw": LEAN_RAW,
++        "l1own": l1own,
++        "whole_page": WHOLE_PAGE,
+         "regime": regime,
+         "sticks": sticks,
+         "sharded": sharded,
+@@ -622,6 +716,7 @@
+ # ---------------------------------------------------------------------------
+ 
+ _PLAN_CACHE = {}
++_SCAN_K = 0
+ 
+ 
+ def _cache_key(input_tensor, starts, begins, out_shape, slice_dim, num_devices):
+@@ -651,6 +746,13 @@
+         AFFINE_SPREAD_CORES,
+         L1_BUDGET_BYTES,
+         tuple(_kernel_defines()),
++        WHOLE_PAGE,
++        LEAN_MODE,
++        LEAN_MAX_PAGES,
++        LEAN_RAW,
++        L1OWN,
++        LEAN_STREAM,
++        LEAN_AUTO_ONE_NOC,
+         slice_dim,
+         num_devices,
+     )
+@@ -674,6 +776,20 @@
+     )
+ 
+     key = _cache_key(input_tensor, starts, begins, out_shape, slice_dim, num_devices)
++    if os.environ.get("G6L_CORE_SCAN") == "1":
++        # lean_tiny probe: launch k runs the (single-core) plan on logical core k mod grid, no plan cache.
++        global _SCAN_K
++        plan = _plan(input_tensor, begins, out_shape, _canonical_slice_dim(input_tensor, starts, slice_dim))
++        gx, gy = plan["grid"]
++        k = _SCAN_K % (gx * gy)
++        _SCAN_K += 1
++        core = ttnn.CoreCoord(k % gx, k // gx)
++        assert len(plan["assignment"]) == 1
++        _, start, pages, shard = plan["assignment"][0]
++        plan["assignment"] = [(core, start, pages, shard)]
++        plan["all_cores"] = ttnn.CoreRangeSet([ttnn.CoreRange(core, core)])
++        descriptor, _ = create_program_descriptor(input_tensor, output_tensor, plan, starts)
++        return ttnn.generic_op([input_tensor, output_tensor], descriptor)
+     cached = _PLAN_CACHE.get(key)
+     if cached is None:
+         plan = _plan(input_tensor, begins, out_shape, _canonical_slice_dim(input_tensor, starts, slice_dim))
+--- real/g6_slice_program_descriptor.py
++++ exp/g6_slice_program_descriptor.py
+@@ -68,6 +68,8 @@
+ 
+ def create_program_descriptor(input_tensor, output_tensor, plan, starts=None):
+     """Returns (descriptor, patch_address)."""
++    if plan.get("lean"):
++        return _create_lean_descriptor(input_tensor, output_tensor, plan)
+     n4, b4, m4 = plan["n4"], plan["b4"], plan["m4"]
+     page_bytes = plan["page_bytes"]
+     block_pages = plan["block_pages"]
+@@ -91,6 +93,8 @@
+     # The last tile column's right face half (cols 16..31) holds no logical column: leave it unmoved.
+     # col_realign chooses its face halves from the column offset instead.
+     left_half_last_col = int(not w_shift and not block_rows and cols_last_tile_col <= FACE_DIM)
++    if plan["whole_page"] and regime == "page_copy":
++        left_half_last_col = 0  # whole_page: whole tiles, padding columns land in output padding
+     if input_tensor.dtype in (ttnn.bfloat8_b, ttnn.bfloat4_b):
+         left_half_last_col = 0  # shared exponents: block formats move whole tiles / whole face rows
+ 
+@@ -243,3 +247,91 @@
+     kernels[WRITER_KERNEL_INDEX] = writer
+     descriptor = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+     return descriptor, _patch_address
++
++
++# ---------------------------------------------------------------------------------------------------------
++# lean_tiny: one fused kernel per core (read -> barrier -> [stick realign] -> write -> barrier).
++# ---------------------------------------------------------------------------------------------------------
++LEAN_X_ADDR_SLOT = 0
++LEAN_OUT_ADDR_SLOT = 1
++
++
++def _lean_patch_address(descriptor, input_tensor, output_tensor, starts):
++    common = descriptor.kernels[0].common_runtime_args
++    common[LEAN_X_ADDR_SLOT] = input_tensor.buffer_address()
++    common[LEAN_OUT_ADDR_SLOT] = output_tensor.buffer_address()
++
++
++_LEAN_CONFIG = {
++    "nc0": (ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.NOC_0),
++    "nc1": (ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.NOC_1),
++    "br0": (ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_0),
++    "br1": (ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_1),
++    "dyn": (ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.NOC_0),  # + DM_DYNAMIC_NOC, writes on NoC1
++    "dynb": (ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_0),
++}
++
++
++def _create_lean_descriptor(input_tensor, output_tensor, plan):
++    n4, b4, m4 = plan["n4"], plan["b4"], plan["m4"]
++    page_bytes = plan["page_bytes"]
++    sticks = int(plan["sticks"])
++    all_cores = plan["all_cores"]
++    in_ht, in_wt = plan["tensor_in_ht_tiles"], plan["tensor_in_wt_tiles"]
++    out_ht, out_wt = plan["tensor_out_ht_tiles"], plan["tensor_out_wt_tiles"]
++    core_pages_max = max(pages for _, _, pages, _ in plan["assignment"])
++    cbs = [_cb(CB_SLICE_PAGES, core_pages_max, page_bytes, input_tensor.dtype, all_cores)]
++    raw = int(plan["lean_raw"])
++    ct = [
++        CB_SLICE_PAGES,
++        page_bytes,
++        in_ht,
++        in_wt,
++        n4[1],
++        out_ht,
++        out_wt,
++        m4[1],
++        sticks,
++        plan["x_page_bytes"],
++        output_tensor.buffer_aligned_page_size(),
++        plan["stick_bytes"],
++        raw,
++        int(input_tensor.memory_config().buffer_type == ttnn.BufferType.DRAM),
++        int(output_tensor.memory_config().buffer_type == ttnn.BufferType.DRAM),
++        {"": 0, "out": 1, "in": 2}[plan.get("l1own", "")],
++        1 if plan["lean"] in ("dyn", "dynb") else 0xFF,
++        int(plan.get("lean_stream", False)),
++    ]
++    ct.extend(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
++    ct.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
++    common = [input_tensor.buffer_address(), output_tensor.buffer_address(), plan["stick_byte_offset"]]
++    pages_per_image = out_ht * out_wt
++    rt = ttnn.RuntimeArgs()
++    for core, start, pages, _ in plan["assignment"]:
++        if plan.get("l1own"):
++            # start = [(input page, output page), ...] of this owner core
++            rt[core.x][core.y] = [pages] + [v for pair in start for v in pair]
++            continue
++        image = start // pages_per_image
++        o0, o1 = image // m4[1], image % m4[1]
++        th, tw = (start // out_wt) % out_ht, start % out_wt
++        in_page = (
++            ((b4[0] + o0) * n4[1] + b4[1] + o1) * in_ht + plan["first_input_tile_row"] + th
++        ) * in_wt + plan["first_input_tile_col"] + tw
++        rt[core.x][core.y] = [pages, start, in_page, o1, th, tw]
++    processor, noc = _LEAN_CONFIG[plan["lean"]]
++    kernel = ttnn.KernelDescriptor(
++        kernel_source=str(KERNEL_DIR / "g6_slice_lean.cpp"),
++        core_ranges=all_cores,
++        compile_time_args=ct,
++        runtime_args=rt,
++        common_runtime_args=common,
++        defines=plan["defines"],
++        config=ttnn.DataMovementConfigDescriptor(
++            processor=processor,
++            noc=noc,
++            noc_mode=ttnn.NOC_MODE.DM_DYNAMIC_NOC if plan["lean"] in ("dyn", "dynb") else ttnn.NOC_MODE.DM_DEDICATED_NOC,
++        ),
++    )
++    descriptor = ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=cbs)
++    return descriptor, _lean_patch_address
+--- /dev/null
++++ exp/kernels/g6_slice_lean.cpp
+@@ -0,0 +1,170 @@
++// SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
++// SPDX-License-Identifier: Apache-2.0
++
++// g6_slice lean kernel (lean_tiny experiment): ONE data-movement kernel per core for cores that move
++// only a few whole pages (page_copy tiles or stick_copy sticks, interleaved, host-list begins).
++//
++//   issue every read of the core's pages into L1 scratch -> one read barrier -> [stick realign]
++//   -> issue every write -> one write barrier.
++//
++// No CB handshake (the scratch CB is plain L1, never reserved/pushed), no second kernel: the fixed
++// reader->writer chain (reserve, push, wait, flush, pop, a second RISC's launch) is what dominates a
++// 1-page core. Raw NoC calls; no kernel_lib dataflow helper does "gather N pages, then scatter them"
++// on one RISC (the bypassed pattern is the reader/writer CB pair of the op itself).
++
++#include "api/dataflow/dataflow_api.h"
++#include "ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp"
++#include "g6_slice_runs.hpp"
++
++void kernel_main() {
++    constexpr uint32_t cb_scratch = get_compile_time_arg_val(0);
++    constexpr uint32_t page_bytes = get_compile_time_arg_val(1);  // tile page, or stick staging slot
++    constexpr uint32_t in_ht = get_compile_time_arg_val(2);
++    constexpr uint32_t in_wt = get_compile_time_arg_val(3);
++    constexpr uint32_t in_lead1 = get_compile_time_arg_val(4);
++    constexpr uint32_t out_ht = get_compile_time_arg_val(5);
++    constexpr uint32_t out_wt = get_compile_time_arg_val(6);
++    constexpr uint32_t out_lead1 = get_compile_time_arg_val(7);
++    constexpr bool STICKS = get_compile_time_arg_val(8) != 0;
++    constexpr uint32_t x_page_bytes = get_compile_time_arg_val(9);
++    constexpr uint32_t out_page_bytes = get_compile_time_arg_val(10);
++    constexpr uint32_t stick_bytes = get_compile_time_arg_val(11);
++    constexpr bool RAW = get_compile_time_arg_val(12) != 0;
++    constexpr bool X_DRAM = get_compile_time_arg_val(13) != 0;
++    constexpr bool OUT_DRAM = get_compile_time_arg_val(14) != 0;
++    // L1OWN: 1 = this core owns the output page (read straight into it, no write); 2 = it owns the input
++    // page (write straight from it, no read). One page per core.
++    constexpr uint32_t L1OWN = get_compile_time_arg_val(15);
++    // WRITE_NOC: 0xFF = the kernel's own NoC; else the writes (and their barrier) go on that NoC (the kernel
++    // runs in DM_DYNAMIC_NOC mode): reads on NoC0, writes on NoC1, as the two-kernel reader/writer split.
++    constexpr uint32_t WRITE_NOC_ARG = get_compile_time_arg_val(16);
++    constexpr uint8_t wnoc = WRITE_NOC_ARG == 0xFF ? noc_index : uint8_t(WRITE_NOC_ARG);
++    // STREAM: multi-page cores tag page p's read with trid p + 1 and store page p as soon as it lands.
++    constexpr bool STREAM = get_compile_time_arg_val(17) != 0;
++    constexpr auto x_args = TensorAccessorArgs<18>();
++    constexpr auto out_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
++    constexpr uint32_t xfer_bytes = STICKS ? stick_bytes : page_bytes;
++
++    const uint32_t x_addr = get_common_arg_val<uint32_t>(0);
++    const uint32_t out_addr = get_common_arg_val<uint32_t>(1);
++    const uint32_t stick_byte_offset = get_common_arg_val<uint32_t>(2);
++
++    const uint32_t core_pages = get_arg_val<uint32_t>(0);
++    const uint32_t out_start = get_arg_val<uint32_t>(1);
++
++    const uint32_t base = get_write_ptr(cb_scratch);
++    const uint32_t read_land = STICKS ? g6_slice::stick_read_land(stick_byte_offset, base) : 0;
++    const uint32_t write_land = STICKS ? g6_slice::stick_write_land(stick_byte_offset, base) : 0;
++    const uint32_t src_offset = STICKS ? stick_byte_offset : 0;
++
++    auto x_noc = [&](uint32_t page) -> uint64_t {
++        if constexpr (RAW) {
++            constexpr uint32_t banks = X_DRAM ? NUM_DRAM_BANKS : NUM_L1_BANKS;
++            return get_noc_addr_from_bank_id<X_DRAM>(
++                page % banks, x_addr + (page / banks) * x_page_bytes + src_offset);
++        } else {
++            const auto x = TensorAccessor(x_args, x_addr, x_page_bytes);
++            return x.get_noc_addr(page, src_offset);
++        }
++    };
++    auto out_noc = [&](uint32_t page) -> uint64_t {
++        if constexpr (RAW) {
++            constexpr uint32_t banks = OUT_DRAM ? NUM_DRAM_BANKS : NUM_L1_BANKS;
++            return get_noc_addr_from_bank_id<OUT_DRAM>(
++                page % banks, out_addr + (page / banks) * out_page_bytes, wnoc);
++        } else {
++            const auto out = TensorAccessor(out_args, out_addr, out_page_bytes);
++            return out.get_noc_addr(page, 0, wnoc);
++        }
++    };
++
++#if defined(LEAN_STOP) && LEAN_STOP == 1
++    return;  // ablation: args + scratch pointer only
++#endif
++    if constexpr (L1OWN != 0) {
++        // Runtime args: n, then n (input page, output page) pairs. The low 32 bits of a NoC address are the
++        // L1 address on that core: here, this core (the host placed every pair on the page's owner core).
++        for (uint32_t i = 0; i < core_pages; ++i) {
++            const uint32_t in_page = get_arg_val<uint32_t>(1 + 2 * i);
++            const uint32_t out_page = get_arg_val<uint32_t>(2 + 2 * i);
++            if constexpr (L1OWN == 1) {
++                noc_async_read<xfer_bytes>(x_noc(in_page), uint32_t(out_noc(out_page)), xfer_bytes);
++            } else {
++                noc_async_write<xfer_bytes>(uint32_t(x_noc(in_page)), out_noc(out_page), xfer_bytes, wnoc);
++            }
++        }
++        if constexpr (L1OWN == 1) {
++            noc_async_read_barrier();
++        } else {
++            noc_async_write_barrier(wnoc);
++        }
++        return;
++    }
++    if (core_pages == 1) {
++        // The common tiny case: no walk at all.
++        noc_async_read<xfer_bytes>(x_noc(get_arg_val<uint32_t>(2)), base + read_land, xfer_bytes);
++#if defined(LEAN_STOP) && LEAN_STOP == 2
++        return;  // ablation: read issued, no barrier
++#endif
++        noc_async_read_barrier();
++#if defined(LEAN_STOP) && LEAN_STOP == 3
++        return;  // ablation: read landed, no write
++#endif
++        if constexpr (STICKS) {
++            if (read_land != write_land) {
++                g6_slice::shift_bytes_down(base + read_land, read_land - write_land, stick_bytes);
++            }
++        }
++        noc_async_write<xfer_bytes>(base + write_land, out_noc(out_start), xfer_bytes, wnoc);
++#if defined(LEAN_STOP) && LEAN_STOP == 4
++        return;  // ablation: write issued, no barrier
++#endif
++        noc_async_write_barrier(wnoc);
++        return;
++    }
++
++    g6_slice::OutPageWalk<in_ht, in_wt, in_lead1, out_ht, out_wt, out_lead1> walk;
++    walk.in_page = get_arg_val<uint32_t>(2);
++    walk.o1 = get_arg_val<uint32_t>(3);
++    walk.th = get_arg_val<uint32_t>(4);
++    walk.tw = get_arg_val<uint32_t>(5);
++    if constexpr (STREAM && !STICKS) {
++        const Noc noc;
++        uint32_t slot = base;
++        for (uint32_t p = 0; p < core_pages; ++p) {
++            dataflow_kernel_lib::set_read_trid(noc, p + 1);
++            noc_async_read<xfer_bytes>(x_noc(walk.in_page), slot, xfer_bytes);
++            slot += page_bytes;
++            walk.advance();
++        }
++        dataflow_kernel_lib::set_read_trid(noc, 0);
++        slot = base;
++        for (uint32_t p = 0; p < core_pages; ++p) {
++            dataflow_kernel_lib::async_read_barrier_with_trid(noc, p + 1);
++            noc_async_write<xfer_bytes>(slot, out_noc(out_start + p), xfer_bytes, wnoc);
++            slot += page_bytes;
++        }
++        noc_async_write_barrier(wnoc);
++        return;
++    }
++    uint32_t slot = base;
++    for (uint32_t p = 0; p < core_pages; ++p) {
++        noc_async_read<xfer_bytes>(x_noc(walk.in_page), slot + read_land, xfer_bytes);
++        slot += page_bytes;
++        walk.advance();
++    }
++    noc_async_read_barrier();
++    if constexpr (STICKS) {
++        if (read_land != write_land) {
++            for (uint32_t p = 0, s = base + read_land; p < core_pages; ++p, s += page_bytes) {
++                g6_slice::shift_bytes_down(s, read_land - write_land, stick_bytes);
++            }
++        }
++    }
++    slot = base + write_land;
++    for (uint32_t p = 0; p < core_pages; ++p) {
++        noc_async_write<xfer_bytes>(slot, out_noc(out_start + p), xfer_bytes, wnoc);
++        slot += page_bytes;
++    }
++    noc_async_write_barrier(wnoc);
++}

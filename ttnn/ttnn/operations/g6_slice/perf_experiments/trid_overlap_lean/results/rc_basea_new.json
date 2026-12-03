@@ -1,0 +1,26 @@
+{
+"p1330": {
+"median": 37913.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p942": {
+"median": 37987.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1495": {
+"median": 8734.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1162": {
+"median": 5074.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+}
+}

@@ -1,0 +1,303 @@
+smoke_l1352_rh_wh: side=stock op=['SliceDeviceOperation'] launches=12 first=1381.0 median_2..N=1304.0 min=1284.0 cores=['64']
+smoke_l1352_rh_wh: side=new op=['GenericOpDeviceOperation'] launches=12 first=1201.0 median_2..N=1177.0 min=1140.0 cores=['64']
+smoke_l1352_rh_wh: new/stock=0.903 speedup(stock/new)=1.108
+lead_l1352_base_1: side=stock op=['SliceDeviceOperation'] launches=12 first=1339.0 median_2..N=1309.0 min=1281.0 cores=['64']
+lead_l1352_base_1: side=new op=['GenericOpDeviceOperation'] launches=12 first=1416.0 median_2..N=1308.0 min=1264.0 cores=['64']
+lead_l1352_base_1: new/stock=0.999 speedup(stock/new)=1.001
+lead_l1352_rh_wh_1: side=stock op=['SliceDeviceOperation'] launches=12 first=1316.0 median_2..N=1312.0 min=1287.0 cores=['64']
+lead_l1352_rh_wh_1: side=new op=['GenericOpDeviceOperation'] launches=12 first=1182.0 median_2..N=1170.0 min=1135.0 cores=['64']
+lead_l1352_rh_wh_1: new/stock=0.892 speedup(stock/new)=1.121
+lead_l1352_rh_ww_1: side=stock op=['SliceDeviceOperation'] launches=12 first=1375.0 median_2..N=1306.0 min=1256.0 cores=['64']
+lead_l1352_rh_ww_1: side=new op=['GenericOpDeviceOperation'] launches=12 first=1334.0 median_2..N=1186.0 min=1127.0 cores=['64']
+lead_l1352_rh_ww_1: new/stock=0.908 speedup(stock/new)=1.101
+lead_l1352_rw_wh_1: side=stock op=['SliceDeviceOperation'] launches=12 first=1354.0 median_2..N=1319.0 min=1284.0 cores=['64']
+lead_l1352_rw_wh_1: side=new op=['GenericOpDeviceOperation'] launches=12 first=1312.0 median_2..N=1311.0 min=1252.0 cores=['64']
+lead_l1352_rw_wh_1: new/stock=0.994 speedup(stock/new)=1.006
+lead_l1352_r3_w3_1: side=stock op=['SliceDeviceOperation'] launches=12 first=1392.0 median_2..N=1321.0 min=1296.0 cores=['64']
+lead_l1352_r3_w3_1: side=new op=['GenericOpDeviceOperation'] launches=12 first=1260.0 median_2..N=1146.0 min=1109.0 cores=['64']
+lead_l1352_r3_w3_1: new/stock=0.868 speedup(stock/new)=1.153
+lead_l1352_r3_ww_2: side=stock op=['SliceDeviceOperation'] launches=12 first=1363.0 median_2..N=1324.0 min=1291.0 cores=['64']
+lead_l1352_r3_ww_2: side=new op=['GenericOpDeviceOperation'] launches=12 first=1238.0 median_2..N=1183.0 min=1143.0 cores=['64']
+lead_l1352_r3_ww_2: new/stock=0.894 speedup(stock/new)=1.119
+lead_l1352_rh_w3_2: side=stock op=['SliceDeviceOperation'] launches=12 first=1333.0 median_2..N=1308.0 min=1274.0 cores=['64']
+lead_l1352_rh_w3_2: side=new op=['GenericOpDeviceOperation'] launches=12 first=1175.0 median_2..N=1176.0 min=1137.0 cores=['64']
+lead_l1352_rh_w3_2: new/stock=0.899 speedup(stock/new)=1.112
+lead_l1352_r3_w3_2: side=stock op=['SliceDeviceOperation'] launches=12 first=1327.0 median_2..N=1310.0 min=1270.0 cores=['64']
+lead_l1352_r3_w3_2: side=new op=['GenericOpDeviceOperation'] launches=12 first=1138.0 median_2..N=1151.0 min=1113.0 cores=['64']
+lead_l1352_r3_w3_2: new/stock=0.879 speedup(stock/new)=1.138
+lead_l1352_rw_wh_2: side=stock op=['SliceDeviceOperation'] launches=12 first=1332.0 median_2..N=1336.0 min=1279.0 cores=['64']
+lead_l1352_rw_wh_2: side=new op=['GenericOpDeviceOperation'] launches=12 first=1290.0 median_2..N=1287.0 min=1238.0 cores=['64']
+lead_l1352_rw_wh_2: new/stock=0.963 speedup(stock/new)=1.038
+lead_l1352_rh_ww_2: side=stock op=['SliceDeviceOperation'] launches=12 first=1336.0 median_2..N=1316.0 min=1286.0 cores=['64']
+lead_l1352_rh_ww_2: side=new op=['GenericOpDeviceOperation'] launches=12 first=1164.0 median_2..N=1196.0 min=1150.0 cores=['64']
+lead_l1352_rh_ww_2: new/stock=0.909 speedup(stock/new)=1.100
+lead_l1352_rh_wh_2: side=stock op=['SliceDeviceOperation'] launches=12 first=1353.0 median_2..N=1316.0 min=1279.0 cores=['64']
+lead_l1352_rh_wh_2: side=new op=['GenericOpDeviceOperation'] launches=12 first=1202.0 median_2..N=1182.0 min=1133.0 cores=['64']
+lead_l1352_rh_wh_2: new/stock=0.898 speedup(stock/new)=1.113
+lead_l1352_base_2: side=stock op=['SliceDeviceOperation'] launches=12 first=1324.0 median_2..N=1308.0 min=1296.0 cores=['64']
+lead_l1352_base_2: side=new op=['GenericOpDeviceOperation'] launches=12 first=1318.0 median_2..N=1318.0 min=1268.0 cores=['64']
+lead_l1352_base_2: new/stock=1.008 speedup(stock/new)=0.992
+lead_l1352_base_3: side=stock op=['SliceDeviceOperation'] launches=12 first=1327.0 median_2..N=1341.0 min=1279.0 cores=['64']
+lead_l1352_base_3: side=new op=['GenericOpDeviceOperation'] launches=12 first=1307.0 median_2..N=1335.0 min=1270.0 cores=['64']
+lead_l1352_base_3: new/stock=0.996 speedup(stock/new)=1.004
+lead_l1352_rh_wh_3: side=stock op=['SliceDeviceOperation'] launches=12 first=1336.0 median_2..N=1345.0 min=1281.0 cores=['64']
+lead_l1352_rh_wh_3: side=new op=['GenericOpDeviceOperation'] launches=12 first=1247.0 median_2..N=1194.0 min=1165.0 cores=['64']
+lead_l1352_rh_wh_3: new/stock=0.888 speedup(stock/new)=1.126
+lead_l1352_rh_ww_3: side=stock op=['SliceDeviceOperation'] launches=12 first=1310.0 median_2..N=1319.0 min=1286.0 cores=['64']
+lead_l1352_rh_ww_3: side=new op=['GenericOpDeviceOperation'] launches=12 first=1217.0 median_2..N=1188.0 min=1154.0 cores=['64']
+lead_l1352_rh_ww_3: new/stock=0.901 speedup(stock/new)=1.110
+lead_l1352_rw_wh_3: side=stock op=['SliceDeviceOperation'] launches=12 first=1335.0 median_2..N=1295.0 min=1266.0 cores=['64']
+lead_l1352_rw_wh_3: side=new op=['GenericOpDeviceOperation'] launches=12 first=1291.0 median_2..N=1319.0 min=1292.0 cores=['64']
+lead_l1352_rw_wh_3: new/stock=1.019 speedup(stock/new)=0.982
+lead_l1352_r3_w3_3: side=stock op=['SliceDeviceOperation'] launches=12 first=1436.0 median_2..N=1304.0 min=1280.0 cores=['64']
+lead_l1352_r3_w3_3: side=new op=['GenericOpDeviceOperation'] launches=12 first=1155.0 median_2..N=1147.0 min=1104.0 cores=['64']
+lead_l1352_r3_w3_3: new/stock=0.880 speedup(stock/new)=1.137
+lead_l1352_rh_w3_3: side=stock op=['SliceDeviceOperation'] launches=12 first=1340.0 median_2..N=1331.0 min=1302.0 cores=['64']
+lead_l1352_rh_w3_3: side=new op=['GenericOpDeviceOperation'] launches=12 first=1155.0 median_2..N=1170.0 min=1127.0 cores=['64']
+lead_l1352_rh_w3_3: new/stock=0.879 speedup(stock/new)=1.138
+lead_l1352_r3_ww_3: side=stock op=['SliceDeviceOperation'] launches=12 first=1407.0 median_2..N=1307.0 min=1280.0 cores=['64']
+lead_l1352_r3_ww_3: side=new op=['GenericOpDeviceOperation'] launches=12 first=1215.0 median_2..N=1190.0 min=1161.0 cores=['64']
+lead_l1352_r3_ww_3: new/stock=0.910 speedup(stock/new)=1.098
+lead_l1352_r3_ww_1: side=stock op=['SliceDeviceOperation'] launches=12 first=1373.0 median_2..N=1301.0 min=1284.0 cores=['64']
+lead_l1352_r3_ww_1: side=new op=['GenericOpDeviceOperation'] launches=12 first=1199.0 median_2..N=1169.0 min=1138.0 cores=['64']
+lead_l1352_r3_ww_1: new/stock=0.899 speedup(stock/new)=1.113
+lead_l1352_rh_w3_1: side=stock op=['SliceDeviceOperation'] launches=12 first=1321.0 median_2..N=1310.0 min=1281.0 cores=['64']
+lead_l1352_rh_w3_1: side=new op=['GenericOpDeviceOperation'] launches=12 first=1224.0 median_2..N=1159.0 min=1123.0 cores=['64']
+lead_l1352_rh_w3_1: new/stock=0.885 speedup(stock/new)=1.130
+lead_w834_base_1: side=stock op=['SliceDeviceOperation'] launches=12 first=2291.0 median_2..N=2218.0 min=2145.0 cores=['120']
+lead_w834_base_1: side=new op=['GenericOpDeviceOperation'] launches=12 first=2187.0 median_2..N=2239.0 min=2107.0 cores=['120']
+lead_w834_base_1: new/stock=1.009 speedup(stock/new)=0.991
+lead_w834_r3_w3_1: side=stock op=['SliceDeviceOperation'] launches=12 first=2403.0 median_2..N=2220.0 min=2151.0 cores=['120']
+lead_w834_r3_w3_1: side=new op=['GenericOpDeviceOperation'] launches=12 first=1755.0 median_2..N=1729.0 min=1690.0 cores=['120']
+lead_w834_r3_w3_1: new/stock=0.779 speedup(stock/new)=1.284
+lead_w834_rh_wh_1: side=stock op=['SliceDeviceOperation'] launches=12 first=2379.0 median_2..N=2247.0 min=2172.0 cores=['120']
+lead_w834_rh_wh_1: side=new op=['GenericOpDeviceOperation'] launches=12 first=1679.0 median_2..N=1627.0 min=1563.0 cores=['120']
+lead_w834_rh_wh_1: new/stock=0.724 speedup(stock/new)=1.381
+lead_w834_rh_w3_1: side=stock op=['SliceDeviceOperation'] launches=12 first=2234.0 median_2..N=2238.0 min=2101.0 cores=['120']
+lead_w834_rh_w3_1: side=new op=['GenericOpDeviceOperation'] launches=12 first=1827.0 median_2..N=1689.0 min=1584.0 cores=['120']
+lead_w834_rh_w3_1: new/stock=0.755 speedup(stock/new)=1.325
+lead_w834_rh_w3_2: side=stock op=['SliceDeviceOperation'] launches=12 first=2313.0 median_2..N=2265.0 min=2153.0 cores=['120']
+lead_w834_rh_w3_2: side=new op=['GenericOpDeviceOperation'] launches=12 first=1740.0 median_2..N=1721.0 min=1644.0 cores=['120']
+lead_w834_rh_w3_2: new/stock=0.760 speedup(stock/new)=1.316
+lead_w834_rh_wh_2: side=stock op=['SliceDeviceOperation'] launches=12 first=2298.0 median_2..N=2273.0 min=2176.0 cores=['120']
+lead_w834_rh_wh_2: side=new op=['GenericOpDeviceOperation'] launches=12 first=1673.0 median_2..N=1603.0 min=1556.0 cores=['120']
+lead_w834_rh_wh_2: new/stock=0.705 speedup(stock/new)=1.418
+lead_w834_r3_w3_2: side=stock op=['SliceDeviceOperation'] launches=12 first=2250.0 median_2..N=2268.0 min=2143.0 cores=['120']
+lead_w834_r3_w3_2: side=new op=['GenericOpDeviceOperation'] launches=12 first=1904.0 median_2..N=1750.0 min=1644.0 cores=['120']
+lead_w834_r3_w3_2: new/stock=0.772 speedup(stock/new)=1.296
+lead_w834_base_2: side=stock op=['SliceDeviceOperation'] launches=12 first=2339.0 median_2..N=2207.0 min=2131.0 cores=['120']
+lead_w834_base_2: side=new op=['GenericOpDeviceOperation'] launches=12 first=2254.0 median_2..N=2266.0 min=2122.0 cores=['120']
+lead_w834_base_2: new/stock=1.027 speedup(stock/new)=0.974
+lead_w834_base_3: side=stock op=['SliceDeviceOperation'] launches=12 first=2266.0 median_2..N=2249.0 min=2122.0 cores=['120']
+lead_w834_base_3: side=new op=['GenericOpDeviceOperation'] launches=12 first=2181.0 median_2..N=2280.0 min=2140.0 cores=['120']
+lead_w834_base_3: new/stock=1.014 speedup(stock/new)=0.986
+lead_w834_r3_w3_3: side=stock op=['SliceDeviceOperation'] launches=12 first=2304.0 median_2..N=2293.0 min=2130.0 cores=['120']
+lead_w834_r3_w3_3: side=new op=['GenericOpDeviceOperation'] launches=12 first=1725.0 median_2..N=1736.0 min=1688.0 cores=['120']
+lead_w834_r3_w3_3: new/stock=0.757 speedup(stock/new)=1.321
+lead_w834_rh_wh_3: side=stock op=['SliceDeviceOperation'] launches=12 first=2347.0 median_2..N=2249.0 min=2122.0 cores=['120']
+lead_w834_rh_wh_3: side=new op=['GenericOpDeviceOperation'] launches=12 first=1619.0 median_2..N=1621.0 min=1524.0 cores=['120']
+lead_w834_rh_wh_3: new/stock=0.721 speedup(stock/new)=1.387
+lead_w834_rh_w3_3: side=stock op=['SliceDeviceOperation'] launches=12 first=2337.0 median_2..N=2240.0 min=2166.0 cores=['120']
+lead_w834_rh_w3_3: side=new op=['GenericOpDeviceOperation'] launches=12 first=1786.0 median_2..N=1693.0 min=1540.0 cores=['120']
+lead_w834_rh_w3_3: new/stock=0.756 speedup(stock/new)=1.323
+scope_l1352_base_1: side=stock op=['SliceDeviceOperation'] launches=12 first=1349.0 median_2..N=1319.0 min=1287.0 cores=['64']
+scope_l1352_base_1: side=new op=['GenericOpDeviceOperation'] launches=12 first=1393.0 median_2..N=1310.0 min=1258.0 cores=['64']
+scope_l1352_base_1: new/stock=0.993 speedup(stock/new)=1.007
+scope_l1352_r3_w3_1: side=stock op=['SliceDeviceOperation'] launches=12 first=1331.0 median_2..N=1299.0 min=1291.0 cores=['64']
+scope_l1352_r3_w3_1: side=new op=['GenericOpDeviceOperation'] launches=12 first=1168.0 median_2..N=1154.0 min=1123.0 cores=['64']
+scope_l1352_r3_w3_1: new/stock=0.888 speedup(stock/new)=1.126
+scope_l1352_rh_wh_1: side=stock op=['SliceDeviceOperation'] launches=12 first=1333.0 median_2..N=1309.0 min=1273.0 cores=['64']
+scope_l1352_rh_wh_1: side=new op=['GenericOpDeviceOperation'] launches=12 first=1213.0 median_2..N=1231.0 min=1190.0 cores=['64']
+scope_l1352_rh_wh_1: new/stock=0.940 speedup(stock/new)=1.063
+scope_l1352_rh_w3_1: side=stock op=['SliceDeviceOperation'] launches=12 first=1350.0 median_2..N=1309.0 min=1293.0 cores=['64']
+scope_l1352_rh_w3_1: side=new op=['GenericOpDeviceOperation'] launches=12 first=1258.0 median_2..N=1227.0 min=1171.0 cores=['64']
+scope_l1352_rh_w3_1: new/stock=0.937 speedup(stock/new)=1.067
+scope_w834_base_1: side=stock op=['SliceDeviceOperation'] launches=12 first=2790.0 median_2..N=2755.0 min=2601.0 cores=['110']
+scope_w834_base_1: side=new op=['GenericOpDeviceOperation'] launches=12 first=2278.0 median_2..N=2220.0 min=2098.0 cores=['110']
+scope_w834_base_1: new/stock=0.806 speedup(stock/new)=1.241
+scope_w834_r3_w3_1: side=stock op=['SliceDeviceOperation'] launches=12 first=2710.0 median_2..N=2727.0 min=2675.0 cores=['110']
+scope_w834_r3_w3_1: side=new op=['GenericOpDeviceOperation'] launches=12 first=1941.0 median_2..N=1804.0 min=1695.0 cores=['110']
+scope_w834_r3_w3_1: new/stock=0.662 speedup(stock/new)=1.512
+scope_w834_rh_wh_1: side=stock op=['SliceDeviceOperation'] launches=12 first=2637.0 median_2..N=2751.0 min=2636.0 cores=['110']
+scope_w834_rh_wh_1: side=new op=['GenericOpDeviceOperation'] launches=12 first=1724.0 median_2..N=1719.0 min=1572.0 cores=['110']
+scope_w834_rh_wh_1: new/stock=0.625 speedup(stock/new)=1.600
+scope_w834_rh_w3_1: side=stock op=['SliceDeviceOperation'] launches=12 first=2744.0 median_2..N=2754.0 min=2570.0 cores=['110']
+scope_w834_rh_w3_1: side=new op=['GenericOpDeviceOperation'] launches=12 first=1792.0 median_2..N=1790.0 min=1713.0 cores=['110']
+scope_w834_rh_w3_1: new/stock=0.650 speedup(stock/new)=1.539
+scope_l1352_rh_w3_2: side=stock op=['SliceDeviceOperation'] launches=12 first=1384.0 median_2..N=1307.0 min=1283.0 cores=['64']
+scope_l1352_rh_w3_2: side=new op=['GenericOpDeviceOperation'] launches=12 first=1227.0 median_2..N=1231.0 min=1154.0 cores=['64']
+scope_l1352_rh_w3_2: new/stock=0.942 speedup(stock/new)=1.062
+scope_l1352_rh_wh_2: side=stock op=['SliceDeviceOperation'] launches=12 first=1325.0 median_2..N=1330.0 min=1285.0 cores=['64']
+scope_l1352_rh_wh_2: side=new op=['GenericOpDeviceOperation'] launches=12 first=1268.0 median_2..N=1219.0 min=1186.0 cores=['64']
+scope_l1352_rh_wh_2: new/stock=0.917 speedup(stock/new)=1.091
+scope_l1352_r3_w3_2: side=stock op=['SliceDeviceOperation'] launches=12 first=1437.0 median_2..N=1339.0 min=1281.0 cores=['64']
+scope_l1352_r3_w3_2: side=new op=['GenericOpDeviceOperation'] launches=12 first=1149.0 median_2..N=1183.0 min=1116.0 cores=['64']
+scope_l1352_r3_w3_2: new/stock=0.883 speedup(stock/new)=1.132
+scope_l1352_base_2: side=stock op=['SliceDeviceOperation'] launches=12 first=1353.0 median_2..N=1325.0 min=1290.0 cores=['64']
+scope_l1352_base_2: side=new op=['GenericOpDeviceOperation'] launches=12 first=1276.0 median_2..N=1317.0 min=1260.0 cores=['64']
+scope_l1352_base_2: new/stock=0.994 speedup(stock/new)=1.006
+scope_w834_rh_w3_2: side=stock op=['SliceDeviceOperation'] launches=12 first=2731.0 median_2..N=2708.0 min=2633.0 cores=['110']
+scope_w834_rh_w3_2: side=new op=['GenericOpDeviceOperation'] launches=12 first=1761.0 median_2..N=1799.0 min=1613.0 cores=['110']
+scope_w834_rh_w3_2: new/stock=0.664 speedup(stock/new)=1.505
+scope_w834_rh_wh_2: side=stock op=['SliceDeviceOperation'] launches=12 first=2758.0 median_2..N=2710.0 min=2634.0 cores=['110']
+scope_w834_rh_wh_2: side=new op=['GenericOpDeviceOperation'] launches=12 first=1776.0 median_2..N=1700.0 min=1599.0 cores=['110']
+scope_w834_rh_wh_2: new/stock=0.627 speedup(stock/new)=1.594
+scope_w834_r3_w3_2: side=stock op=['SliceDeviceOperation'] launches=12 first=2660.0 median_2..N=2740.0 min=2642.0 cores=['110']
+scope_w834_r3_w3_2: side=new op=['GenericOpDeviceOperation'] launches=12 first=1754.0 median_2..N=1786.0 min=1714.0 cores=['110']
+scope_w834_r3_w3_2: new/stock=0.652 speedup(stock/new)=1.534
+scope_w834_base_2: side=stock op=['SliceDeviceOperation'] launches=12 first=2843.0 median_2..N=2723.0 min=2593.0 cores=['110']
+scope_w834_base_2: side=new op=['GenericOpDeviceOperation'] launches=12 first=2238.0 median_2..N=2235.0 min=2062.0 cores=['110']
+scope_w834_base_2: new/stock=0.821 speedup(stock/new)=1.218
+scope_l1352_base_3: side=stock op=['SliceDeviceOperation'] launches=12 first=1304.0 median_2..N=1310.0 min=1283.0 cores=['64']
+scope_l1352_base_3: side=new op=['GenericOpDeviceOperation'] launches=12 first=1274.0 median_2..N=1319.0 min=1236.0 cores=['64']
+scope_l1352_base_3: new/stock=1.007 speedup(stock/new)=0.993
+scope_l1352_r3_w3_3: side=stock op=['SliceDeviceOperation'] launches=12 first=1349.0 median_2..N=1313.0 min=1289.0 cores=['64']
+scope_l1352_r3_w3_3: side=new op=['GenericOpDeviceOperation'] launches=12 first=1159.0 median_2..N=1175.0 min=1108.0 cores=['64']
+scope_l1352_r3_w3_3: new/stock=0.895 speedup(stock/new)=1.117
+scope_l1352_rh_wh_3: side=stock op=['SliceDeviceOperation'] launches=12 first=1344.0 median_2..N=1310.0 min=1282.0 cores=['64']
+scope_l1352_rh_wh_3: side=new op=['GenericOpDeviceOperation'] launches=12 first=1269.0 median_2..N=1227.0 min=1185.0 cores=['64']
+scope_l1352_rh_wh_3: new/stock=0.937 speedup(stock/new)=1.068
+scope_l1352_rh_w3_3: side=stock op=['SliceDeviceOperation'] launches=12 first=1327.0 median_2..N=1319.0 min=1276.0 cores=['64']
+scope_l1352_rh_w3_3: side=new op=['GenericOpDeviceOperation'] launches=12 first=1224.0 median_2..N=1196.0 min=1121.0 cores=['64']
+scope_l1352_rh_w3_3: new/stock=0.907 speedup(stock/new)=1.103
+scope_w834_base_3: side=stock op=['SliceDeviceOperation'] launches=12 first=2612.0 median_2..N=2767.0 min=2655.0 cores=['110']
+scope_w834_base_3: side=new op=['GenericOpDeviceOperation'] launches=12 first=2228.0 median_2..N=2218.0 min=2109.0 cores=['110']
+scope_w834_base_3: new/stock=0.802 speedup(stock/new)=1.248
+scope_w834_r3_w3_3: side=stock op=['SliceDeviceOperation'] launches=12 first=2733.0 median_2..N=2742.0 min=2612.0 cores=['110']
+scope_w834_r3_w3_3: side=new op=['GenericOpDeviceOperation'] launches=12 first=1826.0 median_2..N=1816.0 min=1801.0 cores=['110']
+scope_w834_r3_w3_3: new/stock=0.662 speedup(stock/new)=1.510
+scope_w834_rh_wh_3: side=stock op=['SliceDeviceOperation'] launches=12 first=2633.0 median_2..N=2678.0 min=2627.0 cores=['110']
+scope_w834_rh_wh_3: side=new op=['GenericOpDeviceOperation'] launches=12 first=1667.0 median_2..N=1716.0 min=1635.0 cores=['110']
+scope_w834_rh_wh_3: new/stock=0.641 speedup(stock/new)=1.561
+scope_w834_rh_w3_3: side=stock op=['SliceDeviceOperation'] launches=12 first=2715.0 median_2..N=2716.0 min=2591.0 cores=['110']
+scope_w834_rh_w3_3: side=new op=['GenericOpDeviceOperation'] launches=12 first=1750.0 median_2..N=1793.0 min=1687.0 cores=['110']
+scope_w834_rh_w3_3: new/stock=0.660 speedup(stock/new)=1.515
+lead_l1352_r3_wh_1: side=stock op=['SliceDeviceOperation'] launches=12 first=1396.0 median_2..N=1302.0 min=1281.0 cores=['64']
+lead_l1352_r3_wh_1: side=new op=['GenericOpDeviceOperation'] launches=12 first=1182.0 median_2..N=1158.0 min=1133.0 cores=['64']
+lead_l1352_r3_wh_1: new/stock=0.889 speedup(stock/new)=1.124
+lead_w834_r3_wh_1: side=stock op=['SliceDeviceOperation'] launches=12 first=2263.0 median_2..N=2230.0 min=2064.0 cores=['120']
+lead_w834_r3_wh_1: side=new op=['GenericOpDeviceOperation'] launches=12 first=1681.0 median_2..N=1635.0 min=1596.0 cores=['120']
+lead_w834_r3_wh_1: new/stock=0.733 speedup(stock/new)=1.364
+lead_l1352_r3_wh_2: side=stock op=['SliceDeviceOperation'] launches=12 first=1325.0 median_2..N=1309.0 min=1290.0 cores=['64']
+lead_l1352_r3_wh_2: side=new op=['GenericOpDeviceOperation'] launches=12 first=1171.0 median_2..N=1159.0 min=1139.0 cores=['64']
+lead_l1352_r3_wh_2: new/stock=0.885 speedup(stock/new)=1.129
+lead_w834_r3_wh_2: side=stock op=['SliceDeviceOperation'] launches=12 first=2253.0 median_2..N=2259.0 min=2148.0 cores=['120']
+lead_w834_r3_wh_2: side=new op=['GenericOpDeviceOperation'] launches=12 first=1679.0 median_2..N=1632.0 min=1488.0 cores=['120']
+lead_w834_r3_wh_2: new/stock=0.722 speedup(stock/new)=1.384
+lead_l1352_r3_wh_3: side=stock op=['SliceDeviceOperation'] launches=12 first=1325.0 median_2..N=1307.0 min=1284.0 cores=['64']
+lead_l1352_r3_wh_3: side=new op=['GenericOpDeviceOperation'] launches=12 first=1176.0 median_2..N=1155.0 min=1124.0 cores=['64']
+lead_l1352_r3_wh_3: new/stock=0.884 speedup(stock/new)=1.132
+lead_w834_r3_wh_3: side=stock op=['SliceDeviceOperation'] launches=12 first=2286.0 median_2..N=2209.0 min=2139.0 cores=['120']
+lead_w834_r3_wh_3: side=new op=['GenericOpDeviceOperation'] launches=12 first=1668.0 median_2..N=1639.0 min=1501.0 cores=['120']
+lead_w834_r3_wh_3: new/stock=0.742 speedup(stock/new)=1.348
+scope_l1352_r3_wh_1: side=stock op=['SliceDeviceOperation'] launches=12 first=1361.0 median_2..N=1306.0 min=1288.0 cores=['64']
+scope_l1352_r3_wh_1: side=new op=['GenericOpDeviceOperation'] launches=12 first=1213.0 median_2..N=1178.0 min=1146.0 cores=['64']
+scope_l1352_r3_wh_1: new/stock=0.902 speedup(stock/new)=1.109
+scope_w834_r3_wh_1: side=stock op=['SliceDeviceOperation'] launches=12 first=2676.0 median_2..N=2707.0 min=2624.0 cores=['110']
+scope_w834_r3_wh_1: side=new op=['GenericOpDeviceOperation'] launches=12 first=1762.0 median_2..N=1698.0 min=1652.0 cores=['110']
+scope_w834_r3_wh_1: new/stock=0.627 speedup(stock/new)=1.594
+scope_l1352_r3_wh_2: side=stock op=['SliceDeviceOperation'] launches=12 first=1330.0 median_2..N=1303.0 min=1274.0 cores=['64']
+scope_l1352_r3_wh_2: side=new op=['GenericOpDeviceOperation'] launches=12 first=1231.0 median_2..N=1200.0 min=1150.0 cores=['64']
+scope_l1352_r3_wh_2: new/stock=0.921 speedup(stock/new)=1.086
+scope_w834_r3_wh_2: side=stock op=['SliceDeviceOperation'] launches=12 first=2716.0 median_2..N=2703.0 min=2594.0 cores=['110']
+scope_w834_r3_wh_2: side=new op=['GenericOpDeviceOperation'] launches=12 first=1558.0 median_2..N=1664.0 min=1547.0 cores=['110']
+scope_w834_r3_wh_2: new/stock=0.616 speedup(stock/new)=1.624
+scope_l1352_r3_wh_3: side=stock op=['SliceDeviceOperation'] launches=12 first=1410.0 median_2..N=1322.0 min=1276.0 cores=['64']
+scope_l1352_r3_wh_3: side=new op=['GenericOpDeviceOperation'] launches=12 first=1218.0 median_2..N=1190.0 min=1153.0 cores=['64']
+scope_l1352_r3_wh_3: new/stock=0.900 speedup(stock/new)=1.111
+scope_w834_r3_wh_3: side=stock op=['SliceDeviceOperation'] launches=12 first=2691.0 median_2..N=2744.0 min=2639.0 cores=['110']
+scope_w834_r3_wh_3: side=new op=['GenericOpDeviceOperation'] launches=12 first=1695.0 median_2..N=1688.0 min=1644.0 cores=['110']
+scope_w834_r3_wh_3: new/stock=0.615 speedup(stock/new)=1.626
+lead_w1353_base_d: side=stock op=['SliceDeviceOperation'] launches=12 first=1616.0 median_2..N=1610.0 min=1591.0 cores=['64']
+lead_w1353_base_d: side=new op=['GenericOpDeviceOperation'] launches=12 first=1326.0 median_2..N=1338.0 min=1290.0 cores=['64']
+lead_w1353_base_d: new/stock=0.831 speedup(stock/new)=1.203
+lead_w1353_r3_wh_d: side=stock op=['SliceDeviceOperation'] launches=12 first=1627.0 median_2..N=1613.0 min=1581.0 cores=['64']
+lead_w1353_r3_wh_d: side=new op=['GenericOpDeviceOperation'] launches=12 first=1244.0 median_2..N=1223.0 min=1198.0 cores=['64']
+lead_w1353_r3_wh_d: new/stock=0.758 speedup(stock/new)=1.319
+lead_w1063_base_d: side=stock op=['SliceDeviceOperation'] launches=12 first=1333.0 median_2..N=1291.0 min=1262.0 cores=['64']
+lead_w1063_base_d: side=new op=['GenericOpDeviceOperation'] launches=12 first=1123.0 median_2..N=1096.0 min=1074.0 cores=['64']
+lead_w1063_base_d: new/stock=0.849 speedup(stock/new)=1.178
+lead_w1063_r3_wh_d: side=stock op=['SliceDeviceOperation'] launches=12 first=1347.0 median_2..N=1288.0 min=1273.0 cores=['64']
+lead_w1063_r3_wh_d: side=new op=['GenericOpDeviceOperation'] launches=12 first=1126.0 median_2..N=1110.0 min=1098.0 cores=['64']
+lead_w1063_r3_wh_d: new/stock=0.862 speedup(stock/new)=1.160
+lead_l1547_base_d: side=stock op=['SliceDeviceOperation'] launches=12 first=1532.0 median_2..N=1508.0 min=1465.0 cores=['108']
+lead_l1547_base_d: side=new op=['GenericOpDeviceOperation'] launches=12 first=1454.0 median_2..N=1473.0 min=1424.0 cores=['108']
+lead_l1547_base_d: new/stock=0.977 speedup(stock/new)=1.024
+lead_l1547_r3_wh_d: side=stock op=['SliceDeviceOperation'] launches=12 first=1610.0 median_2..N=1545.0 min=1482.0 cores=['108']
+lead_l1547_r3_wh_d: side=new op=['GenericOpDeviceOperation'] launches=12 first=1436.0 median_2..N=1475.0 min=1437.0 cores=['108']
+lead_l1547_r3_wh_d: new/stock=0.955 speedup(stock/new)=1.047
+lead_w1598_base_d: side=stock op=['SliceDeviceOperation'] launches=12 first=2039.0 median_2..N=1941.0 min=1881.0 cores=['60']
+lead_w1598_base_d: side=new op=['GenericOpDeviceOperation'] launches=12 first=2022.0 median_2..N=1922.0 min=1862.0 cores=['60']
+lead_w1598_base_d: new/stock=0.990 speedup(stock/new)=1.010
+lead_w1598_r3_wh_d: side=stock op=['SliceDeviceOperation'] launches=12 first=2124.0 median_2..N=1971.0 min=1901.0 cores=['60']
+lead_w1598_r3_wh_d: side=new op=['GenericOpDeviceOperation'] launches=12 first=2116.0 median_2..N=1913.0 min=1860.0 cores=['60']
+lead_w1598_r3_wh_d: new/stock=0.971 speedup(stock/new)=1.030
+lead_p1332_base_d: side=stock op=['SliceDeviceOperation'] launches=12 first=1629.0 median_2..N=1507.0 min=1450.0 cores=['36']
+lead_p1332_base_d: side=new op=['GenericOpDeviceOperation'] launches=12 first=1305.0 median_2..N=1267.0 min=1196.0 cores=['36']
+lead_p1332_base_d: new/stock=0.841 speedup(stock/new)=1.189
+lead_p1332_r3_wh_d: side=stock op=['SliceDeviceOperation'] launches=12 first=1451.0 median_2..N=1544.0 min=1479.0 cores=['36']
+lead_p1332_r3_wh_d: side=new op=['GenericOpDeviceOperation'] launches=12 first=1172.0 median_2..N=1061.0 min=1039.0 cores=['36']
+lead_p1332_r3_wh_d: new/stock=0.687 speedup(stock/new)=1.455
+lead_p1693_base_d: side=stock op=['SliceDeviceOperation'] launches=12 first=5779.0 median_2..N=5336.0 min=5217.0 cores=['120']
+lead_p1693_base_d: side=new op=['GenericOpDeviceOperation'] launches=12 first=3282.0 median_2..N=3203.0 min=2779.0 cores=['120']
+lead_p1693_base_d: new/stock=0.600 speedup(stock/new)=1.666
+lead_p1693_r3_wh_d: side=stock op=['SliceDeviceOperation'] launches=12 first=5487.0 median_2..N=5328.0 min=5190.0 cores=['120']
+lead_p1693_r3_wh_d: side=new op=['GenericOpDeviceOperation'] launches=12 first=2982.0 median_2..N=3277.0 min=2978.0 cores=['120']
+lead_p1693_r3_wh_d: new/stock=0.615 speedup(stock/new)=1.626
+lead_p1874_base_d: side=stock op=['SliceDeviceOperation'] launches=12 first=2898.0 median_2..N=2836.0 min=2591.0 cores=['120']
+lead_p1874_base_d: side=new op=['GenericOpDeviceOperation'] launches=12 first=2213.0 median_2..N=2329.0 min=2139.0 cores=['120']
+lead_p1874_base_d: new/stock=0.821 speedup(stock/new)=1.218
+lead_p1874_r3_wh_d: side=stock op=['SliceDeviceOperation'] launches=12 first=2751.0 median_2..N=2873.0 min=2596.0 cores=['120']
+lead_p1874_r3_wh_d: side=new op=['GenericOpDeviceOperation'] launches=12 first=1703.0 median_2..N=1747.0 min=1514.0 cores=['120']
+lead_p1874_r3_wh_d: new/stock=0.608 speedup(stock/new)=1.645
+lead_p1478_base_d: side=stock op=['SliceDeviceOperation'] launches=12 first=744.0 median_2..N=716.0 min=710.0 cores=['1']
+lead_p1478_base_d: side=new op=['GenericOpDeviceOperation'] launches=12 first=638.0 median_2..N=636.0 min=630.0 cores=['1']
+lead_p1478_base_d: new/stock=0.888 speedup(stock/new)=1.126
+lead_p1478_r3_wh_d: side=stock op=['SliceDeviceOperation'] launches=12 first=741.0 median_2..N=716.0 min=710.0 cores=['1']
+lead_p1478_r3_wh_d: side=new op=['GenericOpDeviceOperation'] launches=12 first=632.0 median_2..N=618.0 min=616.0 cores=['1']
+lead_p1478_r3_wh_d: new/stock=0.863 speedup(stock/new)=1.159
+lead_p182_base_d: side=stock op=['SliceDeviceOperation'] launches=12 first=899.0 median_2..N=892.0 min=876.0 cores=['7']
+lead_p182_base_d: side=new op=['GenericOpDeviceOperation'] launches=12 first=950.0 median_2..N=827.0 min=794.0 cores=['7']
+lead_p182_base_d: new/stock=0.927 speedup(stock/new)=1.079
+lead_p182_r3_wh_d: side=stock op=['SliceDeviceOperation'] launches=12 first=898.0 median_2..N=900.0 min=883.0 cores=['7']
+lead_p182_r3_wh_d: side=new op=['GenericOpDeviceOperation'] launches=12 first=1014.0 median_2..N=844.0 min=834.0 cores=['7']
+lead_p182_r3_wh_d: new/stock=0.938 speedup(stock/new)=1.066
+lead_p1940_base_d: side=stock op=['SliceDeviceOperation'] launches=12 first=715.0 median_2..N=706.0 min=684.0 cores=['1']
+lead_p1940_base_d: side=new op=['GenericOpDeviceOperation'] launches=12 first=330.0 median_2..N=327.0 min=327.0 cores=['1']
+lead_p1940_base_d: new/stock=0.463 speedup(stock/new)=2.159
+lead_p1940_r3_wh_d: side=stock op=['SliceDeviceOperation'] launches=12 first=714.0 median_2..N=707.0 min=682.0 cores=['1']
+lead_p1940_r3_wh_d: side=new op=['GenericOpDeviceOperation'] launches=12 first=329.0 median_2..N=327.0 min=327.0 cores=['1']
+lead_p1940_r3_wh_d: new/stock=0.463 speedup(stock/new)=2.162
+lead_p1424_base_d: side=stock op=['SliceDeviceOperation'] launches=12 first=969.0 median_2..N=954.0 min=930.0 cores=['8']
+lead_p1424_base_d: side=new op=['GenericOpDeviceOperation'] launches=12 first=916.0 median_2..N=841.0 min=780.0 cores=['8']
+lead_p1424_base_d: new/stock=0.882 speedup(stock/new)=1.134
+lead_p1424_r3_wh_d: side=stock op=['SliceDeviceOperation'] launches=12 first=953.0 median_2..N=950.0 min=930.0 cores=['8']
+lead_p1424_r3_wh_d: side=new op=['GenericOpDeviceOperation'] launches=12 first=967.0 median_2..N=824.0 min=809.0 cores=['8']
+lead_p1424_r3_wh_d: new/stock=0.867 speedup(stock/new)=1.153
+lead_p182_r3_wh_2: side=stock op=['SliceDeviceOperation'] launches=12 first=916.0 median_2..N=903.0 min=882.0 cores=['7']
+lead_p182_r3_wh_2: side=new op=['GenericOpDeviceOperation'] launches=12 first=1001.0 median_2..N=837.0 min=827.0 cores=['7']
+lead_p182_r3_wh_2: new/stock=0.927 speedup(stock/new)=1.079
+lead_p182_base_2: side=stock op=['SliceDeviceOperation'] launches=12 first=916.0 median_2..N=893.0 min=884.0 cores=['7']
+lead_p182_base_2: side=new op=['GenericOpDeviceOperation'] launches=12 first=910.0 median_2..N=828.0 min=800.0 cores=['7']
+lead_p182_base_2: new/stock=0.927 speedup(stock/new)=1.079
+lead_p182_base_3: side=stock op=['SliceDeviceOperation'] launches=12 first=920.0 median_2..N=895.0 min=881.0 cores=['7']
+lead_p182_base_3: side=new op=['GenericOpDeviceOperation'] launches=12 first=976.0 median_2..N=830.0 min=783.0 cores=['7']
+lead_p182_base_3: new/stock=0.927 speedup(stock/new)=1.078
+lead_p182_r3_wh_3: side=stock op=['SliceDeviceOperation'] launches=12 first=911.0 median_2..N=896.0 min=886.0 cores=['7']
+lead_p182_r3_wh_3: side=new op=['GenericOpDeviceOperation'] launches=12 first=1005.0 median_2..N=833.0 min=801.0 cores=['7']
+lead_p182_r3_wh_3: new/stock=0.930 speedup(stock/new)=1.076
+lead_l1352_grad_g: side=stock op=['SliceDeviceOperation'] launches=12 first=1319.0 median_2..N=1310.0 min=1279.0 cores=['64']
+lead_l1352_grad_g: side=new op=['GenericOpDeviceOperation'] launches=12 first=1181.0 median_2..N=1156.0 min=1136.0 cores=['64']
+lead_l1352_grad_g: new/stock=0.882 speedup(stock/new)=1.133
+lead_w834_grad_g: side=stock op=['SliceDeviceOperation'] launches=12 first=2290.0 median_2..N=2211.0 min=2101.0 cores=['120']
+lead_w834_grad_g: side=new op=['GenericOpDeviceOperation'] launches=12 first=1692.0 median_2..N=1625.0 min=1605.0 cores=['120']
+lead_w834_grad_g: new/stock=0.735 speedup(stock/new)=1.361
+lead_p1332_grad_g: side=stock op=['SliceDeviceOperation'] launches=12 first=1456.0 median_2..N=1525.0 min=1505.0 cores=['36']
+lead_p1332_grad_g: side=new op=['GenericOpDeviceOperation'] launches=12 first=1160.0 median_2..N=1076.0 min=1035.0 cores=['36']
+lead_p1332_grad_g: new/stock=0.706 speedup(stock/new)=1.417
+lead_p182_grad_g: side=stock op=['SliceDeviceOperation'] launches=12 first=944.0 median_2..N=892.0 min=873.0 cores=['7']
+lead_p182_grad_g: side=new op=['GenericOpDeviceOperation'] launches=12 first=942.0 median_2..N=830.0 min=794.0 cores=['7']
+lead_p182_grad_g: new/stock=0.930 speedup(stock/new)=1.075
+lead_p1478_grad_g: side=stock op=['SliceDeviceOperation'] launches=12 first=740.0 median_2..N=716.0 min=712.0 cores=['1']
+lead_p1478_grad_g: side=new op=['GenericOpDeviceOperation'] launches=12 first=623.0 median_2..N=618.0 min=616.0 cores=['1']
+lead_p1478_grad_g: new/stock=0.863 speedup(stock/new)=1.159

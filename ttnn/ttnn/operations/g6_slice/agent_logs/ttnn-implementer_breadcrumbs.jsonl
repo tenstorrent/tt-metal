@@ -1,1 +1,0 @@
-{"event":"test_run","status":"pass","tests":"test_g6_zero_program_forms.py 28/28 (23/28 fail before), unit 76/76, golden slice 11/11, zp_probe slice 148/148 + to_memory_config 47/47 at 0 programs","ts":"2026-12-01T10:38:55+01:00"}

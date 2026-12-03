@@ -1,0 +1,535 @@
+--- g6_slice.py	2026-11-29 02:13:17.947134044 +0100
++++ perf_experiments/write_noc_balance/exp/g6_slice.py	2026-11-29 15:49:12.919388532 +0100
+@@ -802,6 +802,8 @@
+         WHOLE_PAGE_LAST_COL,
+         WHOLE_PAGE_GUARD,
+         tuple(_kernel_defines()),
++        os.environ.get("G6X_POLICY", "base"),
++        os.environ.get("G6X_DYN", "0"),
+         slice_dim,
+         num_devices,
+     )
+--- g6_slice_program_descriptor.py	2026-11-29 02:34:46.714250214 +0100
++++ perf_experiments/write_noc_balance/exp/g6_slice_program_descriptor.py	2026-11-29 15:50:13.870933465 +0100
+@@ -8,10 +8,60 @@
+ rewrites only the two buffer-address slots (`patch_address`).
+ """
+
++import os
+ from pathlib import Path
+
+ import ttnn
+
++# write_noc_balance experiment: per-core NoC policy. A core in the "swapped" group reads on NoC1 and writes on
++# NoC0; the others read on NoC0 and write on NoC1 (the op's default). Env G6X_POLICY picks the group.
++G6X_POLICY = os.environ.get("G6X_POLICY", "base")
++# G6X_DYN=1: one reader + one writer (one lean kernel) in DM_DYNAMIC_NOC mode, NoC per core as a runtime arg,
++# instead of two kernel groups with dedicated NoCs.
++G6X_DYN = os.environ.get("G6X_DYN", "0") == "1"
++
++
++# Recommended policy (kmod3g64): in programs with >= G6X_MIN_CORES cores, every 3rd core of the assignment order
++# reads on NoC1 and writes on NoC0. Fewer cores: every core on the default NoCs (one kernel group, base program).
++G6X_MIN_CORES = 64
++
++
++def _swapped(x, y, k, gx, gy, n=None):
++    p = G6X_POLICY
++    if p == "kmod3g64":
++        return n is not None and n >= G6X_MIN_CORES and k % 3 == 0
++    if p == "base":
++        return False
++    if p == "samesplit":  # control: two kernel groups (k % 3), both on the default NoCs
++        return k % 3 == 0
++    if p == "swap":
++        return True
++    if p == "col":
++        return x % 2 == 1
++    if p == "row":
++        return y % 2 == 1
++    if p == "checker":
++        return (x + y) % 2 == 1
++    if p == "k2":
++        return k % 2 == 1
++    if p == "xeast":
++        return x >= gx // 2
++    if p == "xwest":
++        return x < gx // 2
++    if p == "ysouth":
++        return y >= gy // 2
++    if p == "ynorth":
++        return y < gy // 2
++    if p.startswith("xset:"):  # xset:1,3,5 -> those logical columns swapped
++        return x in {int(v) for v in p[5:].split("_")}
++    if p.startswith("kmod:"):  # kmod:4 -> every 4th core in assignment order
++        return k % int(p[5:]) == 0
++    if p.startswith("xymod:"):  # xymod:4 -> (x + 2y) % 4 == 0, a diagonal lattice of 1/4 of the grid
++        return (x + 2 * y) % int(p[6:]) == 0
++    if p.startswith("yset:"):
++        return y in {int(v) for v in p[5:].split("_")}
++    raise ValueError(f"G6X_POLICY={p!r}")
++
+ KERNEL_DIR = Path(__file__).parent / "kernels"
+
+ FACE_DIM = 16  # face height/width of a 32x32 tile (g6_slice::FACE_DIM in g6_slice_runs.hpp)
+@@ -207,11 +257,12 @@
+
+
+ def _patch_address(descriptor, input_tensor, output_tensor, starts):
+-    reader_common = descriptor.kernels[READER_KERNEL_INDEX].common_runtime_args
+-    reader_common[READER_X_ADDR_SLOT] = input_tensor.buffer_address()
+-    if isinstance(starts, ttnn.Tensor):
+-        reader_common[READER_STARTS_ADDR_SLOT] = starts.buffer_address()
+-    descriptor.kernels[WRITER_KERNEL_INDEX].common_runtime_args[WRITER_OUT_ADDR_SLOT] = output_tensor.buffer_address()
++    for ri in range(READER_KERNEL_INDEX, len(descriptor.kernels), 2):
++        reader_common = descriptor.kernels[ri].common_runtime_args
++        reader_common[READER_X_ADDR_SLOT] = input_tensor.buffer_address()
++        if isinstance(starts, ttnn.Tensor):
++            reader_common[READER_STARTS_ADDR_SLOT] = starts.buffer_address()
++        descriptor.kernels[ri + 1].common_runtime_args[WRITER_OUT_ADDR_SLOT] = output_tensor.buffer_address()
+     if input_tensor.memory_config().is_sharded():
+         # The shard CBs are the last two: rebind them to this call's buffers.
+         cbs = descriptor.cbs
+@@ -357,8 +408,8 @@
+     reader_common_rt.extend(reader_runs)
+     writer_common_rt.extend(writer_runs)
+
+-    reader_rt = ttnn.RuntimeArgs()
+-    writer_rt = ttnn.RuntimeArgs()
++    grid = input_tensor.device().compute_with_storage_grid_size()
++    groups = {False: [ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), []], True: [ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), []]}
+     # The walk's tile-column extent: the output width, or one shard's width (shard_gather, where shard k
+     # covers output tile columns [k * shard_wt, (k + 1) * shard_wt) of every tile row).
+     walk_wt = plan["shard_wt"]
+@@ -373,6 +424,9 @@
+         o0, o1, th, tw = coord(core_start_page)
+         col_base = shard * walk_wt
+         rot = (k * plan["stagger_stride"]) % block_pages  # bank_stagger: first page issued in each block
++        g = groups[_swapped(core.x, core.y, k, grid.x, grid.y, len(plan["assignment"]))]
++        reader_rt, writer_rt = g[0], g[1]
++        g[2].append(core)
+         reader_rt[core.x][core.y] = [core_pages, o0, o1, th, tw, col_base, shard, rot]
+         writer_rt[core.x][core.y] = [core_start_page, core_pages, th, tw, col_base, rot]
+         if affine:
+@@ -382,28 +436,59 @@
+             reader_rt[core.x][core.y].extend([seg1_pages, s0, s1, sth, stw])
+             writer_rt[core.x][core.y].extend([seg1_pages, seg2_page, sth, stw])
+
+-    reader = ttnn.KernelDescriptor(
+-        kernel_source=str(KERNEL_DIR / "g6_slice_reader.cpp"),
+-        core_ranges=all_cores,
+-        compile_time_args=reader_ct_args,
+-        runtime_args=reader_rt,
+-        common_runtime_args=reader_common_rt,
+-        defines=plan["defines"],
+-        config=_dm_config(ttnn.DataMovementProcessor.RISCV_1, plan["swap_nocs"]),
+-    )
+-    writer = ttnn.KernelDescriptor(
+-        kernel_source=str(KERNEL_DIR / "g6_slice_writer.cpp"),
+-        core_ranges=all_cores,
+-        compile_time_args=writer_ct_args,
+-        runtime_args=writer_rt,
+-        common_runtime_args=writer_common_rt,
+-        defines=plan["defines"],
+-        config=_dm_config(ttnn.DataMovementProcessor.RISCV_0, plan["swap_nocs"]),
+-    )
+-
+-    kernels = [None, None]
+-    kernels[READER_KERNEL_INDEX] = reader
+-    kernels[WRITER_KERNEL_INDEX] = writer
++    if G6X_DYN:
++        merged = [ttnn.RuntimeArgs(), ttnn.RuntimeArgs()]
++        for swap in (False, True):
++            for core in groups[swap][2]:
++                merged[0][core.x][core.y] = list(groups[swap][0][core.x][core.y]) + [1 if swap else 0]
++                merged[1][core.x][core.y] = list(groups[swap][1][core.x][core.y]) + [0 if swap else 1]
++        defines = list(plan["defines"]) + [("G6X_DYN", "1")]
++        kernels = [
++            ttnn.KernelDescriptor(
++                kernel_source=str(KERNEL_DIR / name),
++                core_ranges=all_cores,
++                compile_time_args=ct,
++                runtime_args=rt,
++                common_runtime_args=list(common),
++                defines=defines,
++                config=ttnn.DataMovementConfigDescriptor(
++                    processor=proc, noc=noc, noc_mode=ttnn.NOC_MODE.DM_DYNAMIC_NOC
++                ),
++            )
++            for name, ct, rt, common, proc, noc in (
++                ("g6_slice_reader.cpp", reader_ct_args, merged[0], reader_common_rt, ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.NOC_0),
++                ("g6_slice_writer.cpp", writer_ct_args, merged[1], writer_common_rt, ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_1),
++            )
++        ]
++        return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs), _patch_address
++    kernels = []
++    for swap in (False, True):
++        reader_rt, writer_rt, cores = groups[swap]
++        if not cores:
++            continue
++        ranges = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
++        kernels.append(
++            ttnn.KernelDescriptor(
++                kernel_source=str(KERNEL_DIR / "g6_slice_reader.cpp"),
++                core_ranges=ranges,
++                compile_time_args=reader_ct_args,
++                runtime_args=reader_rt,
++                common_runtime_args=list(reader_common_rt),
++                defines=plan["defines"],
++                config=_dm_config(ttnn.DataMovementProcessor.RISCV_1, swap and G6X_POLICY != "samesplit"),
++            )
++        )
++        kernels.append(
++            ttnn.KernelDescriptor(
++                kernel_source=str(KERNEL_DIR / "g6_slice_writer.cpp"),
++                core_ranges=ranges,
++                compile_time_args=writer_ct_args,
++                runtime_args=writer_rt,
++                common_runtime_args=list(writer_common_rt),
++                defines=plan["defines"],
++                config=_dm_config(ttnn.DataMovementProcessor.RISCV_0, swap and G6X_POLICY != "samesplit"),
++            )
++        )
+     descriptor = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+     return descriptor, _patch_address
+
+@@ -416,9 +501,10 @@
+
+
+ def _lean_patch_address(descriptor, input_tensor, output_tensor, starts):
+-    common = descriptor.kernels[0].common_runtime_args
+-    common[LEAN_X_ADDR_SLOT] = input_tensor.buffer_address()
+-    common[LEAN_OUT_ADDR_SLOT] = output_tensor.buffer_address()
++    for kd in descriptor.kernels:
++        common = kd.common_runtime_args
++        common[LEAN_X_ADDR_SLOT] = input_tensor.buffer_address()
++        common[LEAN_OUT_ADDR_SLOT] = output_tensor.buffer_address()
+
+
+ def _create_lean_descriptor(input_tensor, output_tensor, plan):
+@@ -447,13 +533,18 @@
+         plan["stick_bytes"],
+         int(l1_own),
+         1 if split_noc else 0xFF,  # WRITE_NOC: writes on NoC1 in dynamic NoC mode, else the kernel's NoC
++        0xFF,  # READ_NOC (write_noc_balance): the kernel's NoC
+     ]
+-    ct.extend(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
+-    ct.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
++    ct_tail = list(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
++    ct_tail.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
+     common = [input_tensor.buffer_address(), output_tensor.buffer_address(), plan["stick_byte_offset"]]
+     pages_per_image = out_ht * out_wt
+-    rt = ttnn.RuntimeArgs()
+-    for core, start, pages, _ in plan["assignment"]:
++    grid = input_tensor.device().compute_with_storage_grid_size()
++    groups = {False: [ttnn.RuntimeArgs(), []], True: [ttnn.RuntimeArgs(), []]}
++    for k, (core, start, pages, _) in enumerate(plan["assignment"]):
++        g = groups[split_noc and _swapped(core.x, core.y, k, grid.x, grid.y, len(plan["assignment"]))]
++        g[1].append(core)
++        rt = g[0]
+         if l1_own:
+             # start = [(input page, output page), ...] of this owner core
+             rt[core.x][core.y] = [pages] + [v for pair in start for v in pair]
+@@ -467,18 +558,37 @@
+             + tw
+         )
+         rt[core.x][core.y] = [pages, start, in_page, o1, th, tw]
+-    kernel = ttnn.KernelDescriptor(
+-        kernel_source=str(KERNEL_DIR / "g6_slice_lean.cpp"),
+-        core_ranges=all_cores,
+-        compile_time_args=ct,
+-        runtime_args=rt,
+-        common_runtime_args=common,
+-        defines=plan["defines"],
+-        config=ttnn.DataMovementConfigDescriptor(
+-            processor=ttnn.DataMovementProcessor.RISCV_1,
+-            noc=ttnn.NOC.NOC_0,
+-            noc_mode=ttnn.NOC_MODE.DM_DYNAMIC_NOC if split_noc else ttnn.NOC_MODE.DM_DEDICATED_NOC,
+-        ),
+-    )
+-    descriptor = ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=cbs)
++        if G6X_DYN and split_noc:
++            sw = groups[True] is g
++            rt[core.x][core.y] = [pages, start, in_page, o1, th, tw, 1 if sw else 0, 0 if sw else 1]
++    if G6X_DYN and split_noc:
++        merged = ttnn.RuntimeArgs()
++        for swap in (False, True):
++            for core in groups[swap][1]:
++                merged[core.x][core.y] = list(groups[swap][0][core.x][core.y])
++        groups = {False: [merged, groups[False][1] + groups[True][1]], True: [None, []]}
++    kernels = []
++    for swap in (False, True):
++        rt, cores = groups[swap]
++        if not cores:
++            continue
++        ct_g = list(ct)
++        if swap and G6X_POLICY != "samesplit":
++            ct_g[-2], ct_g[-1] = 0, 1  # writes NoC0, reads NoC1
++        kernels.append(
++            ttnn.KernelDescriptor(
++                kernel_source=str(KERNEL_DIR / "g6_slice_lean.cpp"),
++                core_ranges=ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores]),
++                compile_time_args=ct_g + ct_tail,
++                runtime_args=rt,
++                common_runtime_args=list(common),
++                defines=list(plan["defines"]) + ([("G6X_DYN", "1")] if G6X_DYN and split_noc else []),
++                config=ttnn.DataMovementConfigDescriptor(
++                    processor=ttnn.DataMovementProcessor.RISCV_1,
++                    noc=ttnn.NOC.NOC_0,
++                    noc_mode=ttnn.NOC_MODE.DM_DYNAMIC_NOC if split_noc else ttnn.NOC_MODE.DM_DEDICATED_NOC,
++                ),
++            )
++        )
++    descriptor = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+     return descriptor, _lean_patch_address
+--- kernels/g6_slice_reader.cpp	2026-11-29 15:14:46.377524970 +0100
++++ perf_experiments/write_noc_balance/exp/kernels/g6_slice_reader.cpp	2026-11-29 15:48:53.415536668 +0100
+@@ -163,6 +163,13 @@
+         stick_byte_offset += quanta * begin_unit_bytes;
+     }
+
++#ifdef G6X_DYN
++    // write_noc_balance: per-core read NoC (last per-core runtime arg), kernel in DM_DYNAMIC_NOC mode.
++    static_assert(read_trids == 0, "G6X_DYN: trid ring not ported");
++    const uint8_t rnoc = uint8_t(get_arg_val<uint32_t>(AFFINE ? 13 : 8));
++#else
++    constexpr uint8_t rnoc = noc_index;
++#endif
+     // NoC address of byte `offset` of input tile `tile`: this core's own shard in place, else the accessor.
+     auto src_addr = [&](uint32_t tile, uint32_t offset) -> uint64_t {
+         if constexpr (SHARDED) {
+@@ -170,10 +177,10 @@
+             const uint32_t shard = tc / walk_wt;
+             if (shard == my_shard) {
+                 const uint32_t local_tile = (tile / tensor_in_wt_tiles) * walk_wt + tc - shard * walk_wt;
+-                return get_noc_addr(x_shard_l1 + local_tile * page_bytes + offset);
++                return get_noc_addr(x_shard_l1 + local_tile * page_bytes + offset, rnoc);
+             }
+         }
+-        return x.get_noc_addr(tile, offset);
++        return x.get_noc_addr(tile, offset, rnoc);
+     };
+     // Output tile column of the walk position (shard_gather: a partial last shard has padding columns).
+     auto out_col = [&](const Walk& w) { return col_base + w.tw; };
+@@ -193,7 +200,7 @@
+                 have_lower = true;
+             }
+             noc_async_read<page_bytes>(
+-                (run.src_tile ? lower : upper) + run.src_offset, page_l1 + run.dst_offset, run.bytes);
++                (run.src_tile ? lower : upper) + run.src_offset, page_l1 + run.dst_offset, run.bytes, rnoc);
+         }
+     };
+
+@@ -225,12 +232,13 @@
+             // padding column of a partial last shard: nothing to move
+         } else if constexpr (STICKS) {
+             // Exactly the selected bytes of the input stick, never the whole stick.
+-            noc_async_read<page_bytes>(x.get_noc_addr(w.in_page, stick_byte_offset), page_l1 + stick_land, stick_bytes);
++            noc_async_read<page_bytes>(
++                x.get_noc_addr(w.in_page, stick_byte_offset, rnoc), page_l1 + stick_land, stick_bytes, rnoc);
+         } else if constexpr (BLOCK_ROWS) {
+-            noc_async_read<page_bytes>(src_addr(w.in_page, 0), page_l1, page_bytes);
++            noc_async_read<page_bytes>(src_addr(w.in_page, 0), page_l1, page_bytes, rnoc);
+             if ((w.last_tile_row() ? rows_last_tile_row : g6_slice::TILE_DIM) + row_offset_in_tile >
+                 g6_slice::TILE_DIM) {
+-                noc_async_read<page_bytes>(src_addr(w.in_page + tensor_in_wt_tiles, 0), right_page_l1, page_bytes);
++                noc_async_read<page_bytes>(src_addr(w.in_page + tensor_in_wt_tiles, 0), right_page_l1, page_bytes, rnoc);
+             }
+         } else if (LEFT_HALF_LAST_COL && last_col) {
+             issue_runs(w.last_tile_row() ? fetch_last_narrow : fetch_full_narrow, w.in_page, page_l1);
+@@ -242,7 +250,7 @@
+                 }
+             }
+         } else {
+-            noc_async_read<page_bytes>(src_addr(w.in_page, 0), page_l1, page_bytes);
++            noc_async_read<page_bytes>(src_addr(w.in_page, 0), page_l1, page_bytes, rnoc);
+         }
+     };
+     // Pages [p0, p1) of a block, walking `w` forward from page p0's position.
+@@ -255,7 +263,7 @@
+             uint32_t run_pages = 0;
+             for (uint32_t p = p0; p < p1; ++p) {
+                 if (run_pages != 0 && w.in_page != run_page + run_pages * page_stride) {
+-                    noc_async_read(x.get_noc_addr(run_page), run_l1, run_pages * page_bytes);
++                    noc_async_read(x.get_noc_addr(run_page, 0, rnoc), run_l1, run_pages * page_bytes, rnoc);
+                     run_l1 += run_pages * page_bytes;
+                     run_page = w.in_page;
+                     run_pages = 0;
+@@ -264,7 +272,7 @@
+                 w.advance();
+             }
+             if (run_pages != 0) {
+-                noc_async_read(x.get_noc_addr(run_page), run_l1, run_pages * page_bytes);
++                noc_async_read(x.get_noc_addr(run_page, 0, rnoc), run_l1, run_pages * page_bytes, rnoc);
+             }
+         } else {
+             for (uint32_t p = p0; p < p1; ++p) {
+@@ -362,10 +370,12 @@
+             if constexpr (BLOCK_ROWS) {
+                 block_head = walk;
+             }
++#ifndef G6X_NOREAD
+             fetch_block(block_l1, right_l1, pages_this_block);
++#endif
+             {
+                 G6_ZONE("G6_READ_BARRIER");
+-                noc_async_read_barrier();
++                noc_async_read_barrier(rnoc);
+             }
+             // Runs after the barrier, which invalidates the L1 cache for these loads.
+             finish_block(block_l1, right_l1, pages_this_block);
+--- kernels/g6_slice_writer.cpp	2026-11-29 15:14:46.377524970 +0100
++++ perf_experiments/write_noc_balance/exp/kernels/g6_slice_writer.cpp	2026-11-29 15:48:49.291567990 +0100
+@@ -90,6 +90,12 @@
+     }
+
+     const auto out = TensorAccessor(out_args, out_addr, out_page_bytes);
++#ifdef G6X_DYN
++    // write_noc_balance: per-core write NoC (last per-core runtime arg), kernel in DM_DYNAMIC_NOC mode.
++    const uint8_t wnoc = uint8_t(get_arg_val<uint32_t>(AFFINE ? 10 : 6));
++#else
++    constexpr uint8_t wnoc = noc_index;
++#endif
+     // stick_copy: where the reader left each stick's selection inside its slot (write-aligned).
+     [[maybe_unused]] const uint32_t stick_land =
+         STICKS ? g6_slice::stick_write_land(stick_byte_offset, get_read_ptr(cb_slice_pages)) : 0;
+@@ -107,9 +113,9 @@
+     // NoC address of byte `offset` of output page `page` (shard_gather: page = index in this core's shard).
+     auto dst_addr = [&](uint32_t page, uint32_t offset) -> uint64_t {
+         if constexpr (SHARDED) {
+-            return get_noc_addr(out_shard_l1 + page * page_bytes + offset);
++            return get_noc_addr(out_shard_l1 + page * page_bytes + offset, wnoc);
+         } else {
+-            return out.get_noc_addr(page, offset);
++            return out.get_noc_addr(page, offset, wnoc);
+         }
+     };
+     auto issue_runs = [&](const auto& runs, uint32_t page_l1, uint32_t page) {
+@@ -117,7 +123,7 @@
+ #pragma GCC unroll 8
+         for (uint32_t r = 0; r < runs.count; ++r) {
+             const g6_slice::ByteRun run = runs.runs[r];
+-            noc_async_write<page_bytes>(page_l1 + run.src_offset, base + run.dst_offset, run.bytes);
++            noc_async_write<page_bytes>(page_l1 + run.src_offset, base + run.dst_offset, run.bytes, wnoc);
+         }
+     };
+
+@@ -133,12 +139,12 @@
+             } else if constexpr (ROW_RUNS) {
+                 issue_runs(last_row ? store_last : store_full, page_l1, q.out_page);
+             } else {
+-                noc_async_write<page_bytes>(page_l1, dst_addr(q.out_page, 0), page_bytes);
++                noc_async_write<page_bytes>(page_l1, dst_addr(q.out_page, 0), page_bytes, wnoc);
+             }
+         } else if constexpr (STICKS) {
+-            noc_async_write<page_bytes>(page_l1 + stick_land, out.get_noc_addr(q.out_page), stick_bytes);
++            noc_async_write<page_bytes>(page_l1 + stick_land, out.get_noc_addr(q.out_page, 0, wnoc), stick_bytes, wnoc);
+         } else {
+-            noc_async_write<page_bytes>(page_l1, out.get_noc_addr(q.out_page), page_bytes);
++            noc_async_write<page_bytes>(page_l1, out.get_noc_addr(q.out_page, 0, wnoc), page_bytes, wnoc);
+         }
+     };
+     auto store_pages = [&](WritePos& q, uint32_t p0, uint32_t p1, uint32_t block_l1) {
+@@ -149,7 +155,7 @@
+             uint32_t run_pages = 0;
+             for (uint32_t p = p0; p < p1; ++p) {
+                 if (run_pages != 0 && q.out_page != run_page + run_pages * page_stride) {
+-                    noc_async_write(run_l1, out.get_noc_addr(run_page), run_pages * page_bytes);
++                    noc_async_write(run_l1, out.get_noc_addr(run_page, 0, wnoc), run_pages * page_bytes, wnoc);
+                     run_l1 += run_pages * page_bytes;
+                     run_page = q.out_page;
+                     run_pages = 0;
+@@ -158,7 +164,7 @@
+                 q.advance();
+             }
+             if (run_pages != 0) {
+-                noc_async_write(run_l1, out.get_noc_addr(run_page), run_pages * page_bytes);
++                noc_async_write(run_l1, out.get_noc_addr(run_page, 0, wnoc), run_pages * page_bytes, wnoc);
+             }
+         } else {
+             for (uint32_t p = p0; p < p1; ++p) {
+@@ -192,17 +198,19 @@
+                 store_pages(pos, r, n, block_l1);  // pos ends past page n - 1
+                 store_pages(head, 0, r, block_l1);
+             } else {
++#ifndef G6X_NOWRITE
+                 store_pages(pos, 0, pages_this_block, block_l1);
++#endif
+             }
+         }
+         {
+             // The reader refills this slot after the pop: the writes must have left L1 first.
+             G6_ZONE("G6_WRITE_FLUSH");
+-            noc_async_writes_flushed();
++            noc_async_writes_flushed(wnoc);
+         }
+         cb_pop_front(cb_slice_pages, block_pages);
+     }
+
+     G6_ZONE("G6_WRITE_BARRIER");
+-    noc_async_write_barrier();
++    noc_async_write_barrier(wnoc);
+ }
+--- kernels/g6_slice_lean.cpp	2026-11-29 15:14:46.373525004 +0100
++++ perf_experiments/write_noc_balance/exp/kernels/g6_slice_lean.cpp	2026-11-29 15:49:12.911388593 +0100
+@@ -37,8 +37,17 @@
+     constexpr uint32_t stick_bytes = get_compile_time_arg_val(11);
+     constexpr bool L1_OWN = get_compile_time_arg_val(12) != 0;
+     constexpr uint32_t WRITE_NOC_ARG = get_compile_time_arg_val(13);
++    // write_noc_balance experiment: the read NoC (0xFF = the kernel's own NoC).
++    constexpr uint32_t READ_NOC_ARG = get_compile_time_arg_val(14);
++#ifdef G6X_DYN
++    // per-core NoCs as runtime args 6 (read) and 7 (write); split_noc programs only.
++    const uint8_t rnoc = uint8_t(get_arg_val<uint32_t>(6));
++    const uint8_t wnoc = uint8_t(get_arg_val<uint32_t>(7));
++#else
+     constexpr uint8_t wnoc = WRITE_NOC_ARG == 0xFF ? noc_index : uint8_t(WRITE_NOC_ARG);
+-    constexpr auto x_args = TensorAccessorArgs<14>();
++    constexpr uint8_t rnoc = READ_NOC_ARG == 0xFF ? noc_index : uint8_t(READ_NOC_ARG);
++#endif
++    constexpr auto x_args = TensorAccessorArgs<15>();
+     constexpr auto out_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
+     constexpr uint32_t xfer_bytes = STICKS ? stick_bytes : page_bytes;
+
+@@ -76,8 +85,10 @@
+     {
+         G6_ZONE("G6_LEAN_READ_ISSUE");
+         if (core_pages == 1) {
++#ifndef G6X_NOREAD
+             noc_async_read<xfer_bytes>(
+-                x.get_noc_addr(get_arg_val<uint32_t>(2), src_offset), base + read_land, xfer_bytes);
++                x.get_noc_addr(get_arg_val<uint32_t>(2), src_offset, rnoc), base + read_land, xfer_bytes, rnoc);
++#endif
+         } else {
+             g6_slice::OutPageWalk<in_ht, in_wt, in_lead1, out_ht, out_wt, out_lead1> walk;
+             walk.in_page = get_arg_val<uint32_t>(2);
+@@ -86,7 +97,9 @@
+             walk.tw = get_arg_val<uint32_t>(5);
+             uint32_t slot = base + read_land;
+             for (uint32_t p = 0; p < core_pages; ++p) {
+-                noc_async_read<xfer_bytes>(x.get_noc_addr(walk.in_page, src_offset), slot, xfer_bytes);
++#ifndef G6X_NOREAD
++                noc_async_read<xfer_bytes>(x.get_noc_addr(walk.in_page, src_offset, rnoc), slot, xfer_bytes, rnoc);
++#endif
+                 slot += page_bytes;
+                 walk.advance();
+             }
+@@ -94,7 +107,7 @@
+     }
+     {
+         G6_ZONE("G6_LEAN_READ_BARRIER");
+-        noc_async_read_barrier();
++        noc_async_read_barrier(rnoc);
+     }
+     if constexpr (STICKS) {
+         // Runs after the barrier, which invalidates the L1 cache for these loads.
+@@ -109,7 +122,9 @@
+         G6_ZONE("G6_LEAN_WRITE_ISSUE");
+         uint32_t slot = base + write_land;
+         for (uint32_t p = 0; p < core_pages; ++p) {
++#ifndef G6X_NOWRITE
+             noc_async_write<xfer_bytes>(slot, out.get_noc_addr(out_start + p, 0, wnoc), xfer_bytes, wnoc);
++#endif
+             slot += page_bytes;
+         }
+     }

@@ -197,6 +197,11 @@ def _noc_groups(plan):
     """noc_mix: assignment index k -> NoC group (True = swapped: reads NoC1, writes NoC0). One core in `period`,
     chosen by position (x + skew * y) so the pattern is the same on 11- and 12-wide grids (Perf 3)."""
     period, phase, skew = plan["noc_mix_period"], plan["noc_mix_phase"], plan["noc_mix_row_skew"]
+    pattern = plan.get("noc_mix_pattern", "diag")
+    if pattern == "rows":  # whole rows swap: a few contiguous core ranges, so one launch is cheap (host-clock probe)
+        return [period != 0 and core.y % period == phase for core, _, _, _ in plan["assignment"]]
+    if pattern == "cols":
+        return [period != 0 and core.x % period == phase for core, _, _, _ in plan["assignment"]]
     return [period != 0 and (core.x + skew * core.y) % period == phase for core, _, _, _ in plan["assignment"]]
 
 

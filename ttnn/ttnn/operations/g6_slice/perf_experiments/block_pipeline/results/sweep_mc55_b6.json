@@ -1,0 +1,20 @@
+{
+"p12": {
+"median": 4289.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1930": {
+"median": 2109.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1929": {
+"median": 1781.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+}
+}

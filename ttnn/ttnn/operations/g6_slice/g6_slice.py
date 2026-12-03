@@ -173,6 +173,14 @@ NOC_MIX_MIN_CORES = 64
 # 12-wide grid k % 3 swaps whole columns (x = 2, 5, 8, 11), which on 1-page-per-core column slices puts every read
 # of some DRAM banks on NoC1 (1547: out_wt 6 -> banks 4 and 7). The skew keeps the 11x10 pattern on every width.
 NOC_MIX_ROW_SKEW = 2
+# Which cores swap: "diag" (the Perf 3 diagonal), "rows" (y % period == phase) or "cols" (x % period == phase). The
+# pattern decides how many core ranges the launch has to write (about 0.8 us each, every launch).
+NOC_MIX_PATTERN = "diag"
+# A program whose output is smaller than NOC_MIX_MIN_BYTES runs one kernel group on the default NoCs: the mix puts every third core
+# in a second kernel group, up to 76 single-core ranges, and a launch writes about 0.8 us per range, so a short program waits 60 us
+# behind it in a replayed trace (the Qwen3.8-27B decode step ran 4.4 % slower on the host clock). 16 MiB is about 100 us of kernel
+# time on the full grid (measured: 4 MiB 28 us, 16 MiB 99 us, 256 MiB 1.2 ms), long enough to hide the launch.
+NOC_MIX_MIN_BYTES = 16 * 1024 * 1024
 
 
 def _l1_owner_cores(input_tensor):
@@ -738,10 +746,13 @@ def _plan(input_tensor, begins, out_shape, slice_dim=None):
         # noc_mix: every period-th core runs on the swapped NoC pair (0 = one kernel group, default NoCs). Lean
         # programs on one NoC (<= 2 cores) and the L1-owner path (reads only) have no write stream to balance.
         "noc_mix_period": NOC_MIX_PERIOD
-        if num_cores >= NOC_MIX_MIN_CORES and not (lean and lean != "split_noc")
+        if num_cores >= NOC_MIX_MIN_CORES
+        and total_out_pages * (stick_bytes if sticks else page_bytes) >= NOC_MIX_MIN_BYTES
+        and not (lean and lean != "split_noc")
         else 0,
         "noc_mix_phase": NOC_MIX_PHASE,
         "noc_mix_row_skew": NOC_MIX_ROW_SKEW,
+        "noc_mix_pattern": NOC_MIX_PATTERN,
         "lean_narrow_col": LEAN_NARROW_COL,
         "lean_short_row": LEAN_SHORT_ROW,
         "lean_face_trim_max_few": LEAN_FACE_TRIM_MAX_FEW,
@@ -847,6 +858,8 @@ def _cache_key(input_tensor, starts, begins, out_shape, slice_dim, num_devices):
         NOC_MIX_PHASE,
         NOC_MIX_MIN_CORES,
         NOC_MIX_ROW_SKEW,
+        NOC_MIX_PATTERN,
+        NOC_MIX_MIN_BYTES,
         WHOLE_PAGE_ROWS,
         WHOLE_PAGE_LAST_COL,
         WHOLE_PAGE_GUARD,
@@ -879,7 +892,7 @@ def stock_slice_is_identity(input_tensor, starts, ends, steps=None):
     return all(s == 1 for s in steps_) and all(b == 0 for b in starts) and ends == shape
 
 
-def g6_slice(input_tensor, starts, ends, steps=None, *, slice_dim=None, num_devices=None):
+def _g6_slice_impl(input_tensor, starts, ends, steps=None, *, slice_dim=None, num_devices=None):
     """Return x[starts:ends:steps] (PyTorch semantics) in x's dtype, layout and placement."""
     begins, out_shape = validate(input_tensor, starts, ends, steps, slice_dim=slice_dim, num_devices=num_devices)
 
@@ -906,3 +919,65 @@ def g6_slice(input_tensor, starts, ends, steps=None, *, slice_dim=None, num_devi
         patch_address(descriptor, input_tensor, output_tensor, starts)
 
     return ttnn.generic_op([input_tensor, output_tensor], descriptor)
+
+
+# --- ttnn call signature (2026-12-03) ---
+
+def _sig_refuse(op, **given):
+    """ValueError for every argument given a value that is not its default and that this op cannot honour."""
+    bad = {k: v for k, v in given.items() if v is not None}
+    if bad:
+        raise ValueError(f"%s: {', '.join(bad)} not supported (ttnn takes them; this op keeps the input's placement and dtype)" % op)
+
+
+def _sig_same_placement(op, input_tensor, memory_config):
+    """memory_config None or equal to the input's: the placement every one of this op's programs writes."""
+    if memory_config is not None and memory_config != input_tensor.memory_config():
+        raise ValueError(f"{op}: memory_config {memory_config} differs from the input's {input_tensor.memory_config()}: not supported")
+
+def _g6_slice_strict(input_tensor, starts=None, ends=None, steps=None, *, slice_start=None, slice_end=None, slice_step=None, slice_dim=None,
+             num_devices=None, memory_config=None, output_tensor=None, pad_value=None, sub_core_grids=None):
+    starts = slice_start if starts is None else starts
+    ends = slice_end if ends is None else ends
+    steps = slice_step if steps is None else steps
+    _sig_same_placement("g6_slice", input_tensor, memory_config)
+    _sig_refuse("g6_slice", output_tensor=output_tensor, pad_value=pad_value, sub_core_grids=sub_core_grids)
+    return _g6_slice_impl(input_tensor, starts, ends, steps, slice_dim=slice_dim, num_devices=num_devices)
+
+
+# --- native fallback (2026-12-03) ---
+import functools as _functools
+
+from ttnn.operations._op_contract import ExcludedCell as _ExcludedCell, UnsupportedAxisValue as _UnsupportedAxisValue
+
+# True: a call this op cannot take (refused before any program is built: unsupported dtype, layout, rank, placement, an argument it does not
+# have, ...) runs ttnn's own slice and returns what ttnn returns, so the op takes every call ttnn takes. False: the strict contract of the
+# golden suite, a refusal raises (the golden suites and the unit tests of this op set it).
+NATIVE_FALLBACK = True
+FALLBACK_CALLS = 0  # calls that ran ttnn's own op
+_FALLBACK_ERRORS = (_ExcludedCell, _UnsupportedAxisValue, ValueError, TypeError, NotImplementedError, AttributeError, KeyError, IndexError)
+
+def _prefer_native(args, kwargs):
+    """ttnn.slice with tensor-valued starts / ends / steps (device tensors) is not a call this op takes."""
+    values = list(args[1:4]) + [kwargs.get(k) for k in ("starts", "ends", "steps", "slice_start", "slice_end", "slice_step")]
+    return any(isinstance(v, ttnn.Tensor) for v in values)
+
+
+@_functools.wraps(_g6_slice_strict)
+def g6_slice(*args, **kwargs):
+    global FALLBACK_CALLS
+    if not NATIVE_FALLBACK:
+        return _g6_slice_strict(*args, **kwargs)
+    if _prefer_native(args, kwargs):
+        FALLBACK_CALLS += 1
+        return ttnn.slice(*args, **kwargs)
+    try:
+        return _g6_slice_strict(*args, **kwargs)
+    except _FALLBACK_ERRORS:
+        FALLBACK_CALLS += 1
+        return ttnn.slice(*args, **kwargs)
+    except RuntimeError as exc:  # a refusal of this op's own validation, raised before any program is built
+        if not str(exc).startswith("g6_"):
+            raise
+        FALLBACK_CALLS += 1
+        return ttnn.slice(*args, **kwargs)

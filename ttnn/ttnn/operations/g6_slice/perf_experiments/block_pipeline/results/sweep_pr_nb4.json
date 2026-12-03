@@ -1,0 +1,356 @@
+{
+"p12": {
+"median": 4164.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p13": {
+"median": 4238.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p917": {
+"median": 49824.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p939": {
+"median": 28392.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1474": {
+"median": 4528.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1929": {
+"median": 1712.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1928": {
+"median": 1710.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1473": {
+"median": 2830.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1930": {
+"median": 2057.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1968": {
+"median": 3296.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1157": {
+"median": 3547.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1599": {
+"median": 3453.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1495": {
+"median": 10136.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1702": {
+"median": 4855.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1427": {
+"median": 6544.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1219": {
+"median": 2559.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1524": {
+"median": 15559.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1614": {
+"median": 5331.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1523": {
+"median": 12090.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p932": {
+"median": 23476.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1154": {
+"median": 28658.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1571": {
+"median": 15628.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p942": {
+"median": 37046.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p921": {
+"median": 46075.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p950": {
+"median": 42423.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p935": {
+"median": 31041.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1390": {
+"median": 9930.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1721": {
+"median": 2300.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p820": {
+"median": 8582.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1860": {
+"median": 8495.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1574": {
+"median": 12676.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1904": {
+"median": 12487.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p822": {
+"median": 45615.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1862": {
+"median": 49881.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1863": {
+"median": 34552.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p175": {
+"median": 7667.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1889": {
+"median": 4996.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p223": {
+"median": 10707.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1527": {
+"median": 11502.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1576": {
+"median": 20296.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1588": {
+"median": 25132.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1906": {
+"median": 20196.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1919": {
+"median": 25180.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1908": {
+"median": 43187.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1735": {
+"median": 4037.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1736": {
+"median": 6218.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1496": {
+"median": 20398.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1172": {
+"median": 7126.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p912": {
+"median": 57989.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p914": {
+"median": 55887.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p929": {
+"median": 39110.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p958": {
+"median": 49161.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1328": {
+"median": 13734.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1333": {
+"median": 17527.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1240": {
+"median": 30476.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1321": {
+"median": 39127.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1085": {
+"median": 3656.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1087": {
+"median": 35401.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p705": {
+"median": 8084.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+}
+}

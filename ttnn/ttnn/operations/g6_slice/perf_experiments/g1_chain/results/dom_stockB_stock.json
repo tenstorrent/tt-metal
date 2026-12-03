@@ -1,0 +1,68 @@
+{
+"p1353": {
+"median": 1636.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1157": {
+"median": 3630.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1895": {
+"median": 3387.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1478": {
+"median": 732.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1454": {
+"median": 819.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p857": {
+"median": 913.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1929": {
+"median": 1360.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p959": {
+"median": 9364.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1968": {
+"median": 3419.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p958": {
+"median": 50642.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1355": {
+"median": 56247.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+}
+}

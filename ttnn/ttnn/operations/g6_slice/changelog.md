@@ -565,3 +565,29 @@ The two-kernel noc_mix group is host-only (kernel NoC config) and uses no new ra
 - Golden test progress: g6_slice 1348/1348 passed + 1 xfail (strided, not in SUPPORTED); g6_to_memory_config 205/205 — full suites, no hang
 - Issues encountered: device-time model runs (Qwen, FLUX, PDL) still not run in this session (see Refinement 6 Outcome).
 - Tests added: none (unit dirs g6_slice + g6_to_memory_config: 456/456)
+
+## Launch cost in a replayed trace (2026-12-03)
+- Finding: the Qwen3.8-27B demo replays its prefill and decode as traces; with the 22 g6 ops in place its decode ran 4.4 % slower on the host
+  clock (364 against 380 tokens/s) although the device kernel time of the replaced calls fell. tt-metal writes the launch data once per core
+  range of a program, about 0.8 us per range, at every launch, and a short program waits for it (DEVICE KERNEL DURATION does not see it).
+- Cause here: the noc_mix (Perf 2 / 3) puts every third core in a second kernel group: 74 + 36 cores, 76 single-core ranges. A [16,12,128,128] float32
+  slice costs 66 us per call in a trace against 5.7 us for ttnn.slice (host-clock probe, 16 calls per trace, replayed); 492 of 1,139 production forms
+  were slower than ttnn's by more than 10 %, 25.5 ms of excess for one call of each.
+- Change: `NOC_MIX_MIN_BYTES` = 16 MiB (about 100 us of kernel time on the full grid; the knob is in the cache key): a program whose output is smaller
+  runs one kernel group on the default NoCs. 99 % of the production cases are smaller. `NOC_MIX_PATTERN` ("diag", the Perf 3 diagonal; "rows" or
+  "cols") selects the swapped cores of the programs that keep the mix; "rows" (7 ranges) measured 78 cases behind stock, so "diag" stays.
+- Replayed trace, 90 forms (30 of the slower and the rest): ttnn 465 us, before 3,996 us, now 449 us (the mix off). Qwen demo decode: 364 tokens/s before,
+  381.7 now (stock 380.1).
+- Device time (A/B against stock, 1,310 production scenarios, same session): 1,271 faster, 39 slower (before: 1,306 and 4). The worst is 0.949x (Q1968
+  3.31 -> 3.49 us), the median of the 39 is 0.976x, together they cost 8.8 us. They are the cases the mix made faster than stock by a few percent
+  (one core in three on the other NoCs adds capacity to the DRAM write stream); the cost of the launch is 60 us per call in a trace. 4 MiB and
+  64 MiB as the threshold: 38 and 37 slower. Accepted by the owner: every case faster than stock is given up for 39 short cases (2.9 %).
+- New test: test_g6_slice_launch_cost.py (three Qwen slices within 1.5x + 8 us of ttnn's).
+
+## ttnn call signature and native fallback (2026-12-03)
+- **Date**: 2026-12-03
+- **What was done**: `g6_slice` now takes every call form ttnn.slice takes (same positional and keyword arguments). The generated entry point is kept as `_g6_slice_strict`; the public `g6_slice` wraps it.
+  - A call the op cannot take (refused before any program is built: dtype, layout, rank, placement or an argument this op does not have) runs ttnn's own `slice` and returns what ttnn returns, so the op never takes fewer calls than ttnn. `FALLBACK_CALLS` counts them; `NATIVE_FALLBACK = False` gives back the strict contract (a refusal raises). The golden suites and the unit tests of this op set it to False (conftest fixture `_strict_no_native_fallback`).
+  - The signature helpers are named `_sig_refuse` / `_sig_same_placement`, so they cannot shadow an op's own `_refuse`.
+  - Slices whose start/end/step are tensors run ttnn's own slice (`_prefer_native`).
+- **Tests**: golden and unit suites unchanged in what they check (strict contract); ttnn's own unit tests run against the op through a shim: see the group 6 notes.

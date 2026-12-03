@@ -1,0 +1,128 @@
+--- g6_slice.py	2026-11-28 21:46:36.372135303 +0100
++++ perf_experiments/core_split/exp/g6_slice.py	2026-11-28 22:50:42.935899669 +0100
+@@ -72,6 +72,27 @@
+ # Env G6_SLICE_ZONES=1 turns them on too. G6_SLICE_DEFINES="A=1,B" adds kernel defines (ablation only).
+ ZONES = False
+
++# --- core_split (perf experiment, env knobs read at call time; defaults = the real op's path) ------------
++# G6CS_MAX_CORES   hard cap on cores (0 = grid)
++# G6CS_MIN_PAGES   pages-per-core floor: cores = min(grid, ceil(pages / floor))
++# G6CS_MIN_BYTES   bytes-per-core floor on page bytes: cores = min(grid, ceil(pages * page_bytes / floor))
++# G6CS_ROW_WISE    1 row-major core order (default), 0 column-major
++# G6CS_SPREAD      1: the n cores are spread evenly over the grid order instead of the first n
++# G6CS_WP_ROWS     1: whole_page rows (row begin tile-aligned -> page_copy even if the row extent is not)
++def _env_int(name, default):
++    return int(os.environ.get(name, str(default)))
++
++
++def _cs_knobs():
++    return (
++        _env_int("G6CS_MAX_CORES", 0),
++        _env_int("G6CS_MIN_PAGES", 1),
++        _env_int("G6CS_MIN_BYTES", 0),
++        _env_int("G6CS_ROW_WISE", 1),
++        _env_int("G6CS_SPREAD", 0),
++        _env_int("G6CS_WP_ROWS", 0),
++    )
++
+
+ def _kernel_defines():
+     defines = []
+@@ -343,10 +364,11 @@
+         # bytes re-composed on the RISC (block_rows). Column shifts are EXCLUSIONS (validate()).
+         if b4[3] % TILE != 0 or m4[3] % TILE != 0:
+             raise ValueError("g6_slice: block-format column selections must be tile-aligned")
+-        return "page_copy" if b4[2] % TILE == 0 and m4[2] % TILE == 0 else "block_rows"
++        rows_whole = b4[2] % TILE == 0 and (_cs_knobs()[5] or m4[2] % TILE == 0)
++        return "page_copy" if rows_whole else "block_rows"
+     if b4[3] % TILE != 0:
+         return "col_realign"
+-    if b4[2] % TILE == 0 and m4[2] % TILE == 0:
++    if b4[2] % TILE == 0 and (_cs_knobs()[5] or m4[2] % TILE == 0):
+         return "page_copy"
+     return "row_runs"
+
+@@ -359,19 +381,45 @@
+     return grid, ttnn.num_cores_to_corerangeset(max_cores, grid, True)
+
+
+-def _split(device, total_out_pages):
+-    grid, limited = _core_grid(device)
+-    if limited is None:
+-        split = ttnn.split_work_to_cores(grid, total_out_pages, row_wise=SPLIT_ROW_WISE)
++def _target_cores(grid_cores, total_out_pages, page_bytes):
++    max_cores, min_pages, min_bytes, _, _, _ = _cs_knobs()
++    n = grid_cores
++    if max_cores > 0:
++        n = min(n, max_cores)
++    if min_pages > 1:
++        n = min(n, math.ceil(total_out_pages / min_pages))
++    if min_bytes > 0:
++        n = min(n, math.ceil(total_out_pages * page_bytes / min_bytes))
++    return max(1, n)
++
++
++def _split(device, total_out_pages, page_bytes=2048):
++    grid = device.compute_with_storage_grid_size()
++    _, _, _, row_wise_knob, spread, _ = _cs_knobs()
++    row_wise = bool(row_wise_knob) and SPLIT_ROW_WISE
++    grid_cores = grid.x * grid.y
++    n = _target_cores(grid_cores, total_out_pages, page_bytes)
++    if n >= grid_cores:
++        split = ttnn.split_work_to_cores(grid, total_out_pages, row_wise=row_wise)
+     else:
+-        split = ttnn.split_work_to_cores(limited, total_out_pages, row_wise=SPLIT_ROW_WISE)
++        full = ttnn.corerange_to_cores(
++            ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))]),
++            None,
++            row_wise,
++        )
++        if spread:
++            picked = [full[(i * grid_cores) // n] for i in range(n)]
++        else:
++            picked = full[:n]
++        limited = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in picked])
++        split = ttnn.split_work_to_cores(limited, total_out_pages, row_wise=row_wise)
+     num_cores, all_cores, group_1, group_2, pages_1, pages_2 = split
+     assignment = []  # (core, core_start_page, core_pages)
+     start = 0
+     for group, per_core in ((group_1, pages_1), (group_2, pages_2)):
+         if per_core == 0:
+             continue
+-        for core in ttnn.corerange_to_cores(group, None, SPLIT_ROW_WISE):
++        for core in ttnn.corerange_to_cores(group, None, row_wise):
+             assignment.append((core, start, per_core))
+             start += per_core
+     assert start == total_out_pages, (start, total_out_pages)
+@@ -496,7 +544,7 @@
+         grid = device.compute_with_storage_grid_size()
+         num_cores = len(assignment)
+     else:
+-        grid, num_cores, all_cores, assignment, core_pages_max = _split(device, total_out_pages)
++        grid, num_cores, all_cores, assignment, core_pages_max = _split(device, total_out_pages, page_bytes)
+         assignment = [(core, start, pages, 0) for core, start, pages in assignment]
+         out_l1_bytes_per_core = 0  # out in DRAM
+         if BANK_AFFINITY and memory == "dram_interleaved" and not sticks and slice_dim is None:
+@@ -651,6 +699,8 @@
+         AFFINE_SPREAD_CORES,
+         L1_BUDGET_BYTES,
+         tuple(_kernel_defines()),
++        _cs_knobs(),
++        os.environ.get("G6CS_WP_COL", "0"),
+         slice_dim,
+         num_devices,
+     )
+--- g6_slice_program_descriptor.py	2026-11-28 21:46:36.372135303 +0100
++++ perf_experiments/core_split/exp/g6_slice_program_descriptor.py	2026-11-28 22:50:42.935899669 +0100
+@@ -90,7 +90,11 @@
+
+     # The last tile column's right face half (cols 16..31) holds no logical column: leave it unmoved.
+     # col_realign chooses its face halves from the column offset instead.
+-    left_half_last_col = int(not w_shift and not block_rows and cols_last_tile_col <= FACE_DIM)
++    # core_split experiment: G6CS_WP_COL=1 copies the narrow last tile column whole (whole_page variant).
++    import os
++
++    wp_col = os.environ.get("G6CS_WP_COL", "0") == "1"
++    left_half_last_col = int(not wp_col and not w_shift and not block_rows and cols_last_tile_col <= FACE_DIM)
+     if input_tensor.dtype in (ttnn.bfloat8_b, ttnn.bfloat4_b):
+         left_half_last_col = 0  # shared exponents: block formats move whole tiles / whole face rows

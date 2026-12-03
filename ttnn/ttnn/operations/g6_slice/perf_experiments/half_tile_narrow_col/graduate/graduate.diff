@@ -1,0 +1,99 @@
+--- kernels/g6_slice_lean.cpp	2026-11-29 19:38:51.457198425 +0100
++++ perf_experiments/half_tile_narrow_col/graduate/kernels/g6_slice_lean.cpp	2026-11-29 23:10:29.810364896 +0100
+@@ -19,6 +19,12 @@
+ // mode and reads / writes (and their barriers) go on the given NoCs: reads NoC0 / writes NoC1, as the two-kernel
+ // split (one NoC for both regressed many-core programs: 916 8667 -> 12601 ns, 1474 2979 -> 4727), and on the
+ // noc_mix group (Perf 2, one core in 3 of a >= 64-core program) reads NoC1 / writes NoC0: 1895 3424 -> 3127 ns.
++//
++// NARROW_COL (Perf 3, perf_experiments/half_tile_narrow_col): the last output tile column holds <= 16 columns (16/32-bit
++// TILE): only faces 0 and 2 carry data, faces 1 and 3 land in output padding. Its pages are read as faces 0..2 (ONE
++// 3/4-tile read) and written as faces 0 and 2 (two face writes). These programs are DRAM-bank-bound on reads (the
++// column hits a few banks): BH 12x10, ns: 1352 1318 -> 1158, 834 2266 -> 1635. Two face reads tie on 834 and lose
++// 2 % on 1352 (request count); a whole write loses 6 % on 834 (bytes).
+
+ #include "api/dataflow/dataflow_api.h"
+ #include "g6_slice_runs.hpp"
+@@ -41,9 +47,12 @@
+     constexpr uint8_t wnoc = WRITE_NOC_ARG == 0xFF ? noc_index : uint8_t(WRITE_NOC_ARG);
+     constexpr uint32_t READ_NOC_ARG = get_compile_time_arg_val(14);
+     constexpr uint8_t rnoc = READ_NOC_ARG == 0xFF ? noc_index : uint8_t(READ_NOC_ARG);
+-    constexpr auto x_args = TensorAccessorArgs<15>();
++    constexpr bool NARROW_COL = get_compile_time_arg_val(15) != 0;
++    constexpr auto x_args = TensorAccessorArgs<16>();
+     constexpr auto out_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
+     constexpr uint32_t xfer_bytes = STICKS ? stick_bytes : page_bytes;
++    constexpr uint32_t face_bytes = page_bytes / 4;
++    constexpr bool NARROW_ALL = out_wt == 1;  // every output page is in the narrow last column
+
+     const uint32_t x_addr = get_common_arg_val<uint32_t>(0);
+     const uint32_t out_addr = get_common_arg_val<uint32_t>(1);
+@@ -78,9 +87,15 @@
+
+     {
+         G6_ZONE("G6_LEAN_READ_ISSUE");
++        auto read_page = [&](uint32_t in_page, uint32_t slot, bool narrow) {
++            if (NARROW_COL && narrow) {
++                noc_async_read<3 * face_bytes>(x.get_noc_addr(in_page, 0, rnoc), slot, 3 * face_bytes, rnoc);
++            } else {
++                noc_async_read<xfer_bytes>(x.get_noc_addr(in_page, src_offset, rnoc), slot, xfer_bytes, rnoc);
++            }
++        };
+         if (core_pages == 1) {
+-            noc_async_read<xfer_bytes>(
+-                x.get_noc_addr(get_arg_val<uint32_t>(2), src_offset, rnoc), base + read_land, xfer_bytes, rnoc);
++            read_page(get_arg_val<uint32_t>(2), base + read_land, NARROW_ALL || get_arg_val<uint32_t>(5) == out_wt - 1);
+         } else {
+             g6_slice::OutPageWalk<in_ht, in_wt, in_lead1, out_ht, out_wt, out_lead1> walk;
+             walk.in_page = get_arg_val<uint32_t>(2);
+@@ -89,7 +104,7 @@
+             walk.tw = get_arg_val<uint32_t>(5);
+             uint32_t slot = base + read_land;
+             for (uint32_t p = 0; p < core_pages; ++p) {
+-                noc_async_read<xfer_bytes>(x.get_noc_addr(walk.in_page, src_offset, rnoc), slot, xfer_bytes, rnoc);
++                read_page(walk.in_page, slot, NARROW_ALL || walk.last_tile_col());
+                 slot += page_bytes;
+                 walk.advance();
+             }
+@@ -112,7 +127,14 @@
+         G6_ZONE("G6_LEAN_WRITE_ISSUE");
+         uint32_t slot = base + write_land;
+         for (uint32_t p = 0; p < core_pages; ++p) {
+-            noc_async_write<xfer_bytes>(slot, out.get_noc_addr(out_start + p, 0, wnoc), xfer_bytes, wnoc);
++            const uint32_t out_page = out_start + p;
++            if (NARROW_COL && (NARROW_ALL || out_page % out_wt == out_wt - 1)) {
++                noc_async_write<face_bytes>(slot, out.get_noc_addr(out_page, 0, wnoc), face_bytes, wnoc);
++                noc_async_write<face_bytes>(
++                    slot + 2 * face_bytes, out.get_noc_addr(out_page, 2 * face_bytes, wnoc), face_bytes, wnoc);
++            } else {
++                noc_async_write<xfer_bytes>(slot, out.get_noc_addr(out_page, 0, wnoc), xfer_bytes, wnoc);
++            }
+             slot += page_bytes;
+         }
+     }
+--- g6_slice_program_descriptor.py	2026-11-29 22:31:34.995493244 +0100
++++ perf_experiments/half_tile_narrow_col/graduate/g6_slice_program_descriptor.py	2026-11-29 23:10:29.810364896 +0100
+@@ -465,6 +465,13 @@
+     l1_own = plan["l1_own"]
+     split_noc = plan["lean"] == "split_noc"
+     core_pages_max = max(pages for _, _, pages, _ in plan["assignment"])
++    # NARROW_COL (Perf 3): a last output tile column of <= 16 columns moves faces 0..2 in, faces 0 and 2 out.
++    narrow_col = (
++        not l1_own
++        and plan["regime"] == "page_copy"
++        and input_tensor.dtype not in (ttnn.bfloat8_b, ttnn.bfloat4_b)
++        and plan["cols_last_tile_col"] <= FACE_DIM
++    )
+     # Plain L1 scratch (never reserved / pushed); the L1-owner path reads straight into the output page.
+     cbs = [] if l1_own else [_cb(CB_SLICE_PAGES, core_pages_max, page_bytes, input_tensor.dtype, all_cores)]
+     ct = [
+@@ -509,8 +516,9 @@
+         if swapped not in groups:
+             continue
+         cores = all_cores if all(g == swapped for g in groups) else _group_cores(plan, groups, swapped)
+-        # [WRITE_NOC (ct 13), READ_NOC (ct 14)]
++        # [WRITE_NOC (ct 13), READ_NOC (ct 14), NARROW_COL (ct 15)]
+         nocs = ([0, 1] if swapped else [1, 0]) if split_noc else [0xFF, 0xFF]
++        nocs.append(int(narrow_col))
+         kernels.append(
+             ttnn.KernelDescriptor(
+                 kernel_source=str(KERNEL_DIR / "g6_slice_lean.cpp"),
