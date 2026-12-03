@@ -200,6 +200,10 @@ class TtUNet:
             # hold, so the final conv runs as a DRAM matmul of the same weights.
             # On a mesh the parameters are replicated, one copy per device; any copy serves.
             final = configs.final_conv
+            # The linear's [HW, C] output matches the full grid's [C, HW] only with one channel.
+            assert (
+                final.out_channels == 1
+            ), f"Reduced-grid final conv supports 1 output channel, got {final.out_channels}"
             replicate = ttnn.ReplicateTensorToMesh(device)
             weight = ttnn.to_torch(ttnn.get_device_tensors(final.weight)[0])
             weight = weight.reshape(final.out_channels, final.in_channels).T.contiguous()
