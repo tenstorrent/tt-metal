@@ -5,6 +5,7 @@ layer 0's embedding made once (a fixed input); WARM untraced runs; SETTLE runs u
 descriptor; capture; RUNS replays. Measures [M]: untraced vs traced wall (synced, median), replay == untraced (torch.equal of the
 last layer's streams), trace region MiB/bank (ttnn BufferType.TRACE) and the DRAM held after the capture.
 TR_SAVE / TR_CMP (dirs): save the eager output per (chunk, start, layers) / compare against a saved one (bit-equal, max abs).
+TR_LAYERS: an explicit layer list (one layer per kind, e.g. 0,1,2,3,14,20) instead of 0..TR_NLAYERS-1.
 Env: TR_NLAYERS (3: layers 0..2 = window-only 0, engram 1, the first KV / index source 2), TR_STARTS (chunk,131072-ish), TR_WARM (6),
 TR_RUNS (8), TR_REGION (bytes, 400 MiB a device), PT_ART, BRINGUP_CHUNK. -> 'PONE_TRACE {json}' lines + PT_OUT/pone_trace.jsonl."""
 
@@ -68,12 +69,12 @@ def test_pone_trace1(mesh_device, device_params):
     if os.environ.get("PT_ART"):
         paths["art"] = os.environ["PT_ART"]
     S.data["target"]["seq"] = max(int(S.data["target"]["seq"]), max(starts) + 2 * chunk)
-    layers = list(range(NL))
+    layers = [int(v) for v in os.environ["TR_LAYERS"].split(",")] if os.environ.get("TR_LAYERS") else list(range(NL))
     t0 = time.time()
     model = S.hooks().device_model(md, S, layers, lm_head=False)
     hdr = dict(
         chunk=chunk,
-        layers=f"0..{NL - 1}",
+        layers=",".join(str(i) for i in layers),
         skip=settings.get("DECODER_SKIP"),
         load_s=round(time.time() - t0, 1),
         dram_after_load=_mib(md, ttnn.BufferType.DRAM),
@@ -89,7 +90,7 @@ def test_pone_trace1(mesh_device, device_params):
 
     g = torch.Generator().manual_seed(77)
     for start, nsub in [(a, b) for a in starts for b in SUBSETS]:
-        rec = dict(hdr, start=start, captured_layers=f"0..{nsub - 1}")
+        rec = dict(hdr, start=start, captured_layers=",".join(str(i) for i in layers[:nsub]))
         sub = layers[:nsub]
         try:
             state = model.new_state(start + chunk)
