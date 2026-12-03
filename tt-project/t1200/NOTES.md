@@ -189,7 +189,7 @@ start TABLE.txt and index.html. Then wait on chain b (`ttp detach --check` on it
 blx04 jobs 2 of 10 (417 done, 9.2 box-minutes; 422 in line), flips 0 of 3, first-forward compares 0 of 2,
 notifies 0 of 3.
 
-## Run 4492 (05:10 to 06:05 PST 12-03)
+## Run 4492 (05:10 to 05:58 PST 12-03)
 
 - Hold for the message id 2779 order (LCM on blx04): `blx04-submit.sh` exits 75 while
   `/home/smarton/fasth3/private/urgent-2779-rows-out` is absent (commit 5a5cad2e7684). Both chains retry a refused
@@ -216,11 +216,11 @@ notifies 0 of 3.
   `DONE`. It holds the task's one fasth3-cpu place until it ends: the flip clips' exports queue behind it.
 - Result folder now: RULE.txt, TABLE.txt (rows main, all-off, like-main; flips 'waiting'), index.html, the like-main
   clip, `read/lm-*`, `tcrop/`, `diff/`.
-- One `ttp notify` (normal) sent at 05:55 PST: code with no switch ruled out. Obligation o425 progress 05:55 PST.
+- One `ttp notify` (normal) sent at about 05:55 PST: code with no switch ruled out. Obligation o425 progress about 05:55 PST.
 - Chain a is at flip f1 ("gates passed: jobs so far 2, box time used 733 s"), its submit refused by the hold.
   After the flips it runs the second seed (e42 main, d42 ours all-off), then chain b runs the twins.
 
-Caps used (06:00 PST): blx04 jobs 2 of 10 (417 and 422, 733 s = 12.2 box-minutes of 90), flips 0 of 3,
+Caps used (05:58 PST): blx04 jobs 2 of 10 (417 and 422, 733 s = 12.2 box-minutes of 90), flips 0 of 3,
 first-forward compares 0 of 2 (none needed: the like-main clip is main's), notifies 1 of 3.
 /home free: 350 G at 05:55 PST.
 
