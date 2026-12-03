@@ -233,6 +233,29 @@ class TestVerdict(unittest.TestCase):
             ["Final verdict: INCOMPLETE (not a fault): eth_status did not finish", "Repair recommendation: none"],
         )
 
+    def test_a_setup_error_is_loud_but_not_a_fault_and_never_a_pass(self):
+        gap = Check(
+            name="mem_bench",
+            status=SKIP,
+            details="setup error: mem_bench is not built",
+            ip="pcie",
+            data={"setup_error": "mem_bench is not built"},
+        )
+        lines = verdict_lines(
+            report(phase("snapshot", check("dram_status", PASS, "ok", ip="gddr")), phase("bench", gap))
+        )
+        self.assertIn(
+            "Setup error: mem_bench: mem_bench is not built (the stage did not run; no fault of the unit)", lines
+        )
+        self.assertFalse([l for l in lines if l.startswith(("  Cause", "  Repair", "Fault"))])
+        self.assertEqual(
+            lines[-2:],
+            [
+                "Final verdict: INCOMPLETE (not a fault): 1 stage(s) could not run (setup error)",
+                "Repair recommendation: none",
+            ],
+        )
+
     def test_warn_only(self):
         lines = verdict_lines(report(phase("snapshot", check("asic_thermal_precheck", WARN, "hot", ip="thermal"))))
         self.assertEqual(lines[-2], "Final verdict: WARN: 1 warning(s)")

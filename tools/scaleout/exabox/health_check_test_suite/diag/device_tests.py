@@ -22,7 +22,7 @@ from typing import Sequence
 
 from .common import emit_result, emit_running, log
 from .galaxy import format_link_end, name_chips
-from .model import FAIL, PASS, SKIP, WARN, Check, Phase
+from .model import FAIL, PASS, SKIP, WARN, Check, Phase, setup_error
 
 # tt-metal deployment test binary candidate paths relative to repo root.
 # build_metal.sh defaults to build_Release/; raw cmake invocations often use build/.
@@ -680,8 +680,9 @@ def run_bench(
     """Run one BENCHES entry; PASS if no benchmark errored. Records GB/s per benchmark."""
     filt = BENCHES[test]
     if binary is None and not dry_run:
-        details = f"none of {MEM_BENCH_CANDIDATES} found under {tt_metal}"
-        phase.add(Check(name=name, status=FAIL, details=details, ip="pcie"))
+        phase.add(
+            setup_error(name, f"mem_bench is not built: none of {MEM_BENCH_CANDIDATES} found under {tt_metal}", "pcie")
+        )
         return
     log_path = logs_dir / f"{name}.log"
     out_path = logs_dir / f"{name}.json"

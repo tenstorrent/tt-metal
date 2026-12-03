@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import tempfile
@@ -142,6 +143,22 @@ class TestPairTest(unittest.TestCase):
         self.assertEqual(len(run.started), 6)
         self.assertEqual(run.indices["01:00.0-02:00.0"], [0, 1])
         self.assertEqual(run.indices["03:00.0-04:00.0"], [2, 3])
+
+    def test_a_kernel_build_error_is_a_setup_error_not_a_link_fault(self):
+        build = "fatal error: tt_metal/fabric/hw/inc/router_init.hpp: No such file or directory"
+
+        def start(d, lab, idx, seconds, tt_metal):
+            (d / f"{lab}.log").write_text(build)
+            return FakeProc(1)
+
+        phase = Phase(name="links")
+        with mock.patch.object(links, "_start_pair", start):
+            failed = pair_test(phase, self.out, LINKS_PAIR, 10, disc(), Path("/tt"), sys_root=self.sys)
+        c = phase.checks[0]
+        self.assertFalse(failed)
+        self.assertEqual((c.status, c.parts, c.cause, c.repair), (SKIP, [], "", ""))
+        self.assertIn("router_init.hpp", c.data["setup_error"])
+        self.assertEqual(c.data["failed"], [])
 
     def test_a_data_mismatch_fails_naming_the_pair_and_both_chips(self):
         c, failed, _ = self.run_pairs({"02:00.0-03:00.0": 4})
@@ -305,17 +322,29 @@ class TestRunLinks(unittest.TestCase):
 
 
 class TestStartPair(unittest.TestCase):
-    def test_pair_starts_in_the_tt_metal_root(self):
-        """Loads start with cwd = the tt-metal root, as busbar's loads do through common.run_group."""
-        out, tt_metal = Path(tempfile.mkdtemp()), Path("/fake/tt-metal")
-        with mock.patch.object(links.subprocess, "Popen") as popen, mock.patch.object(
-            links, "resolve_triage_python", return_value="/fake/python"
-        ):
+    def start(self, env, tt_metal):
+        out = Path(tempfile.mkdtemp())
+        with mock.patch.dict(os.environ, env), mock.patch.object(links.subprocess, "Popen") as popen:
             links._start_pair(out, "p0", [3, 5], 10, tt_metal)
-        kw = popen.call_args.kwargs
-        self.assertEqual(kw["cwd"], str(tt_metal))
+        return popen.call_args
+
+    def test_pair_runs_from_the_wheel_not_the_tree_without_kernel_sources(self):
+        """As 66874 did: this python, cwd = galaxy/, the wheel's own kernels; a tree with no kernel sources is unused."""
+        tree = Path(tempfile.mkdtemp())  # a checkout with no router_init.hpp anywhere
+        call = self.start({"TT_METAL_HOME": str(tree), "TT_METAL_RUNTIME_ROOT": str(tree)}, tree)
+        kw, argv = call.kwargs, call.args[0]
+        self.assertEqual(list(tree.rglob("router_init.hpp")), [])
+        self.assertEqual(kw["cwd"], str(links.GALAXY_DIR))
+        self.assertEqual(argv[0], sys.executable)
+        self.assertEqual(Path(argv[1]), links.GALAXY_DIR / "fabric_repro.py")
+        self.assertNotIn("TT_METAL_HOME", kw["env"])
+        self.assertNotIn("TT_METAL_RUNTIME_ROOT", kw["env"])
         self.assertEqual(kw["env"]["TT_VISIBLE_DEVICES"], "3,5")
-        self.assertTrue(popen.call_args.args[0][1].endswith("fabric_repro.py"))
+
+    def test_an_installed_runtime_root_is_kept(self):
+        tree, wheel = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())
+        env = self.start({"TT_METAL_RUNTIME_ROOT": str(wheel)}, tree).kwargs["env"]
+        self.assertEqual(env["TT_METAL_RUNTIME_ROOT"], str(wheel))
 
 
 class TestRunnerWiring(unittest.TestCase):

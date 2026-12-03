@@ -28,7 +28,7 @@ from .device_tests import resolve_pytest
 from .end_open import FAIL_LINE
 from .eth_status import resolve_triage_python, sysfs_chip_bdfs
 from .galaxy import format_bdf
-from .model import FAIL, PASS, SKIP, WARN, Check, Phase
+from .model import FAIL, PASS, SKIP, WARN, Check, Phase, setup_error
 from .resets import recount_chips
 
 # Checks this stage emits; a step's own check is BUSBAR + its step name.
@@ -69,6 +69,12 @@ CCL_ERR = re.compile(
     re.I,
 )
 HANG_ERR = re.compile(r"device timeout|potential hang detected", re.I)
+# A step that could not run for want of a part of the install (an option or test the runtime lacks, a kernel build error).
+SETUP_ERR = re.compile(
+    r"unrecognized arguments: [^\n]*|ERROR: (?:file or directory )?not found: [^\n]*"
+    r"|fatal error: [^\n]*No such file or directory|Failed to (?:build|compile)[^\n]*",
+    re.I,
+)
 LOG_LEVEL = re.compile(r"\| *(info|warning|debug|trace) *\|", re.I)  # a logged line, not an error
 
 _ALLGATHER = "tests/ttnn/unit_tests/operations/ccl/blackhole_CI/galaxy/galaxy_nightly/test_all_gather_minimal_matmul_fabric2d_bh.py"
@@ -134,6 +140,18 @@ def hook_load(load: str) -> str | None:
 
 
 IP_BY_LOAD = {"pcie_bw": "pcie", "allgather": "eth"}
+
+
+def setup_gap(cmd: list[str], proc, text: str) -> str | None:
+    """Why a step could not run for want of a part of the install (a binary not built, a program that did not start, a pytest
+    option or test the runtime lacks, a kernel build error), else None."""
+    exe = Path(cmd[0])
+    if exe.is_absolute() and not exe.exists():
+        return f"{exe.name} is not built ({exe})"
+    if proc is None:
+        return f"{exe.name} did not start: {(text.strip().splitlines() or ['no output'])[-1][:200]}"
+    m = SETUP_ERR.search(text)
+    return m.group(0)[:200] if m else None
 
 
 def part_ok(argv, gdir: Path | None = None) -> bool:
@@ -350,16 +368,20 @@ def boot_time() -> float:
     return time.time() - float(Path("/proc/uptime").read_text().split()[0])
 
 
-def check_last_boot(phase: Phase) -> None:
-    """A leg file left by another boot that started before the leg's end: the host rebooted during that leg (FAIL).
-    A later boot: a killed run left the file or the host stayed off past the leg's end (WARN)."""
+def check_last_boot(phase: Phase, logs_dir: Path) -> None:
+    """A leg file left by another boot that started before the leg's end: the host rebooted during that leg. It is a FAIL
+    only when this run (logs_dir) wrote the leg; a leg of an earlier run is reported as carried over (WARN). A later
+    boot: a killed run left the file or the host stayed off past the leg's end (WARN)."""
     try:
         leg = json.loads(LEG_FILE.read_text())
     except (OSError, ValueError):
         return
     if leg.get("boot_id") and leg["boot_id"] != boot_id():
         name = leg.get("leg", "?")
-        if boot_time() <= leg.get("until", float("inf")):
+        if leg.get("run") != str(logs_dir):
+            why = f"host rebooted during {name} of an earlier run (carried over, not this run's power virus); see SEL"
+            _add(phase, BUSBAR_REBOOT, WARN, why, data=leg, ip="other")
+        elif boot_time() <= leg.get("until", float("inf")):
             why = f"host rebooted during {name} -> POWER: PSU/feed, see SEL"
             _add(phase, BUSBAR_REBOOT, FAIL, why, data=leg, ip="other", cause="POWER")
         else:
@@ -388,7 +410,7 @@ def run_busbar(
             data = {**({"argv": list(st.argv)} if st.argv else {}), **({"env": dict(st.env)} if st.env else {})}
             _add(phase, BUSBAR + st.name, SKIP, f"(dry) {st.load} {st.load_s} s", data=data)
         return
-    check_last_boot(phase)
+    check_last_boot(phase, logs_dir)
     logs_dir.mkdir(parents=True, exist_ok=True)
     stop = threading.Event()
     old = None
@@ -448,7 +470,9 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdi
         poll.step = st.name
         t0 = time.time()
         until = t0 + st.load_s + BRINGUP_S + HANG_GRACE_S + BOOT_S
-        LEG_FILE.write_text(json.dumps({"leg": st.name, "boot_id": boot0, "t": t0, "until": until}))
+        LEG_FILE.write_text(
+            json.dumps({"leg": st.name, "run": str(logs_dir), "boot_id": boot0, "t": t0, "until": until})
+        )
         log_path = logs_dir / f"busbar_{st.name}.log"
         peak.clear()
         name, proc = hook_load(st.load), None
@@ -506,8 +530,12 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdi
             _add(phase, BUSBAR + st.name, WARN, f"stopped by SIGTERM at {st.name}")
             call_hook(hook, "after", st.name, "stopped", logs_dir, False, tt_metal)
             break
-        bad, fault = numeric_faults(text, bdfs), False
-        if bad:
+        gap = None if name else setup_gap(cmd, proc, text)  # a hook's load has no command of ours
+        bad, fault = {} if gap else numeric_faults(text, bdfs), False
+        if gap:
+            why = f"{st.load} could not run: {gap}"
+            phase.add(setup_error(BUSBAR + st.name, why, **data))
+        elif bad:
             # The clock the load ran at and the stored vdd_min say whether a vdd_min raise can still fix it.
             vmin = stored_vdd_min()
             data["aiclk_mhz"] = {b: peak[b] for b in bad if b in peak}

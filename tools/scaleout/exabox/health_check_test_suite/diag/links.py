@@ -18,15 +18,16 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Callable
 
-from .busbar import GALAXY_DIR, STOP_GRACE_S
+from .busbar import GALAXY_DIR, SETUP_ERR, STOP_GRACE_S
 from .common import emit_result, emit_running, kill_process_group, log
 from .eth_status import resolve_triage_python
 from .galaxy import format_bdf
-from .model import FAIL, PASS, SKIP, Check, Phase
+from .model import FAIL, PASS, SETUP_ERROR, SKIP, Check, Phase
 from .naming import chip, link_end
 
 LINKS_PAIR, LINKS_SWEEP = "links_pair", "links_sweep"
@@ -126,12 +127,17 @@ def _start_pair(d: Path, lab: str, idx: list[int], seconds: int, tt_metal: Path)
     """The 2-chip all-gather of the chips at UMD indices *idx*, logging to <d>/<lab>.log."""
     # A whole-box TT_MESH_GRAPH_DESC_PATH (torus-cabled units) would replace the pair's own discovered 2-chip topology.
     env = {k: v for k, v in os.environ.items() if k != "TT_MESH_GRAPH_DESC_PATH"}
+    # The pair runs from the installed wheel or the bundle, as the suite itself does: this python, cwd = galaxy/, and
+    # the wheel's own kernels. A source tree's sources (a checkout without the fabric router headers) never JIT-build it.
+    for k in ("TT_METAL_HOME", "TT_METAL_RUNTIME_ROOT"):
+        if Path(env.get(k, "/")).resolve() == tt_metal.resolve():
+            del env[k]
     env.update(TT_VISIBLE_DEVICES=",".join(map(str, idx)), TT_METAL_OPERATION_TIMEOUT_SECONDS=str(OP_TIMEOUT_S))
-    argv = [resolve_triage_python(tt_metal), str(GALAXY_DIR / "fabric_repro.py"), "--n", "2", "--seconds", str(seconds)]
+    argv = [sys.executable, str(GALAXY_DIR / "fabric_repro.py"), "--n", "2", "--seconds", str(seconds)]
     argv += ["--rows", str(d / f"{lab}.rows"), "--beat", str(d / f"{lab}.beat"), "--label", lab]
     with open(d / f"{lab}.log", "w") as f:
         return subprocess.Popen(
-            argv, stdout=f, stderr=subprocess.STDOUT, env=env, cwd=str(tt_metal), start_new_session=True
+            argv, stdout=f, stderr=subprocess.STDOUT, env=env, cwd=str(GALAXY_DIR), start_new_session=True
         )
 
 
@@ -158,7 +164,14 @@ def _round(d: Path, r: list, disc: dict, seconds: int, tt_metal: Path, sys_root:
             if rc is None:
                 failed.append({**fail, "why": "hung"})
             elif rc:
-                failed.append({**fail, "why": "data mismatch" if rc == DATA_MISMATCH_RC else f"rc {rc}"})
+                # A kernel build error or a missing option is a gap in the install, not a fault of the pair's links.
+                m = (
+                    None
+                    if rc == DATA_MISMATCH_RC
+                    else SETUP_ERR.search((d / f"{fail['pair']}.log").read_text(errors="replace"))
+                )
+                why = "data mismatch" if rc == DATA_MISMATCH_RC else f"rc {rc}"
+                failed.append({**fail, "why": why, **({"setup": m.group(0)[:200]} if m else {})})
     finally:
         for _, p in jobs:
             if p.poll() is None:
@@ -209,10 +222,14 @@ def pair_test(
         how = "reseat, then replace, the QSFP-DD cable" if qsfp else "the trace ports point at the tray board"
         return f"{f['pair']} (channels {','.join(map(str, f['channels']))}): {f['why']}; fix: {how}"
 
+    setup = sorted({f["setup"] for f in failed if "setup" in f})
+    failed = [f for f in failed if "setup" not in f]
     what = "; ".join(fix(f) for f in failed)
+    if setup:
+        what = "; ".join(filter(None, (what, f"setup error: {setup[0]}: the pairs could not run")))
     if missed:
         what = "; ".join(filter(None, (what, f"{len(missed)} of {n} pairs not reached in the {cap_s:g} s cap")))
-    status = FAIL if failed else SKIP if missed or not n else PASS
+    status = FAIL if failed else SKIP if missed or setup or not n else PASS
     parts = sorted({format_bdf(b) for f in failed for b in f["chips"]})
     emit_result(name, status, suffix=f"({time.monotonic() - start:.1f}s, {n} pairs)")
     phase.add(
@@ -223,6 +240,7 @@ def pair_test(
             details=what[:400]
             or (f"{n} linked pairs, {len(rounds)} rounds" if n else "UMD found no linked chip pair: no link tested"),
             data={
+                **({SETUP_ERROR: setup[0]} if setup else {}),
                 "pairs": n,
                 "rounds": len(rounds),
                 "failed": failed,

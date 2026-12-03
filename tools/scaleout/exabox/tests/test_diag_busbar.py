@@ -388,10 +388,45 @@ class TestStage(BusbarCase):
             (1, (WARN, "host booted after chunk25m's window; see SEL")),  # booted after it
         ):
             with self.subTest(until=until):
-                leg = {"leg": "chunk25m", "boot_id": "boot-old", **({} if until is None else {"until": until})}
-                (self.dir / "leg.json").write_text(json.dumps(leg))
+                leg = {"leg": "chunk25m", "run": str(self.dir / "logs"), "boot_id": "boot-old"}
+                (self.dir / "leg.json").write_text(json.dumps({**leg, **({} if until is None else {"until": until})}))
                 c = self.run_stage(STEPS)[1]["busbar_reboot"]
                 self.assertEqual((c.status, c.details), want)
+
+    def test_a_leg_of_an_earlier_run_is_carried_over_not_this_runs_reboot(self):
+        for run in (str(self.dir / "earlier-logs"), None):  # another run's leg, and a leg that names no run
+            with self.subTest(run=run):
+                leg = {"leg": "pv", "boot_id": "boot-old", "until": time.time() + 3600, **({"run": run} if run else {})}
+                (self.dir / "leg.json").write_text(json.dumps(leg))
+                c = self.run_stage(STEPS)[1]["busbar_reboot"]
+                self.assertEqual(c.status, WARN)
+                self.assertIn("rebooted during pv of an earlier run (carried over", c.details)
+                self.assertNotIn("POWER", c.details + c.cause)
+
+    def test_a_missing_tool_is_a_setup_error_not_a_hardware_fail(self):
+        gone = str(self.dir / "build_Release" / "unit_tests_didt_max_util")
+        for step, load, cmd in (
+            (STEPS[1], "max_util", [gone, "--gtest_filter=x"]),  # a binary not built
+            (Step("pcie1", 0, "pcie_bw", 1), "pcie_bw", [gone]),
+        ):
+            with self.subTest(load=load), mock.patch.dict(busbar.LOADS, {load: lambda *_, c=cmd: (c, {})}):
+                phase, by = self.run_stage((step,))
+                c = by["busbar_" + step.name]
+                self.assertEqual((c.status, c.cause, c.repair), (SKIP, "", ""))
+                self.assertIn("unit_tests_didt_max_util is not built", c.data["setup_error"])
+                self.assertNotIn("busbar_numeric", by)
+
+    def test_a_pytest_usage_error_or_a_kernel_build_error_is_a_setup_error(self):
+        for out, named in (
+            ("pytest: error: unrecognized arguments: --didt-workload-iterations 51", "--didt-workload-iterations"),
+            ("ERROR: file or directory not found: tests/ttnn/test_all_gather_fabric2d.py", "test_all_gather_fabric2d"),
+            ("fatal error: fabric/kernels/router_init.hpp: No such file or directory", "router_init.hpp"),
+        ):
+            with self.subTest(out=out):
+                self.loads["didt"] = f"print({out!r}); raise SystemExit(4)"
+                _, by = self.run_stage(STEPS[:1])
+                self.assertEqual((by["busbar_burst1"].status, by["busbar_burst1"].ip), (SKIP, "other"))
+                self.assertIn(named, by["busbar_burst1"].data["setup_error"])
 
     def test_new_sel_power_line_is_a_power_fail(self):
         orig = busbar._after_step
@@ -566,7 +601,7 @@ class TestStage(BusbarCase):
         self.assertEqual(busbar.chunk_of(self.dir / "none.jsonl"), {})
 
     def test_a_boot_exactly_at_the_legs_end_is_still_during_it(self):
-        leg = {"leg": "chunk25m", "boot_id": "boot-old", "until": 1_000_000.0}
+        leg = {"leg": "chunk25m", "run": str(self.dir / "logs"), "boot_id": "boot-old", "until": 1_000_000.0}
         (self.dir / "leg.json").write_text(json.dumps(leg))
         with mock.patch.object(busbar, "boot_time", lambda: 1_000_000.0):
             c = self.run_stage(STEPS)[1]["busbar_reboot"]

@@ -248,13 +248,14 @@ class TestMemBench(unittest.TestCase):
         self.assertEqual(check.status, FAIL)
         self.assertIn("no device", check.details)
 
-    def test_missing_binary_fails(self):
+    def test_missing_binary_is_a_setup_error_not_a_pcie_fail(self):
         with tempfile.TemporaryDirectory() as tmp:
             phase = Phase(name="tests")
             with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                 run_tests(Path(tmp), ["pcie_write"], phase, dry_run=False, logs_dir=Path(tmp) / "logs")
-        self.assertEqual(phase.checks[0].status, FAIL)
-        self.assertIn("mem_bench", phase.checks[0].details)
+        check = phase.checks[0]
+        self.assertEqual((check.status, check.cause, check.repair), (SKIP, "", ""))
+        self.assertIn("mem_bench is not built", check.data["setup_error"])
 
 
 # A pytest that reports the variable a PYTESTS entry sets, then passes.

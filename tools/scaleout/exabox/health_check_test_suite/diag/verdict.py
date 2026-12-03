@@ -43,7 +43,7 @@ from .eth_status import ETH_STATUS
 from .eth_summary import _one_line
 from .galaxy import format_bdf, name_chips, parse_bdf_physical
 from .links import LINKS_PAIR, LINKS_SWEEP
-from .model import FAIL, SKIP, WARN
+from .model import FAIL, SETUP_ERROR, SKIP, WARN
 from .resets import POST_RESET_STATE_STABLE, POST_TEST_RESET_OK, RECOUNT, RESET
 from .retest import RETEST_RESET_OK
 from .sensors import TRAY_POWER, TrayCause
@@ -540,7 +540,7 @@ def verdict_lines(report: dict, known_dropped: Collection[int] = ()) -> list[str
     found it named, at most CAP per tray, FAILs first), the Evidence lines, one line per tray, the final verdict
     (INCOMPLETE when a gating phase errored or an HSC was not read and nothing failed) and the repairs. A fault only
     on a known dropped tray is not reported."""
-    faults, stages, times, incomplete, unread, ran = {}, {}, Counter(), [], set(), False
+    faults, stages, times, incomplete, unread, ran, setup = {}, {}, Counter(), [], set(), False, []
     for name, phase in report["phases"].items():
         if not phase.get("gates", True):
             continue
@@ -549,6 +549,8 @@ def verdict_lines(report: dict, known_dropped: Collection[int] = ()) -> list[str
             incomplete.append(name)
         for c in phase["checks"]:
             ran |= c["status"] != SKIP
+            if reason := (c.get("data") or {}).get(SETUP_ERROR):
+                setup.append(f"Setup error: {c['name']}: {reason} (the stage did not run; no fault of the unit)")
             if c["name"] == TRAY_POWER and (c["status"] == SKIP or HSC_UNREAD in c["details"]):
                 unread |= set(_trays(c)) or set(TRAYS)
             if error and c["details"] == error:
@@ -618,6 +620,7 @@ def verdict_lines(report: dict, known_dropped: Collection[int] = ()) -> list[str
 
     captures = report["phases"].get("captures", {}).get("checks", [])
     lines += [f"Evidence: {_one_line(c, 200)}" for c in captures if c["status"] == WARN]
+    lines += setup
     lines += _tray_lines(list(faults.values()), known_dropped, unread, incomplete, ran)
 
     n_fail = sum(c["status"] == FAIL for c in faults.values())
@@ -625,8 +628,9 @@ def verdict_lines(report: dict, known_dropped: Collection[int] = ()) -> list[str
         by = ", ".join(f"{k} {by_cause[k]}" for k in CAUSES if by_cause[k])
         final = f"FAIL: {n_fail} fault(s)" + (f" ({by})" if by else "")
         final += f", {len(faults) - n_fail} warning(s)" if len(faults) > n_fail else ""
-    elif incomplete or unread:
+    elif incomplete or unread or setup:
         why = [f"{', '.join(incomplete)} did not finish"] * bool(incomplete) + ["HSC not read"] * bool(unread)
+        why += [f"{len(setup)} stage(s) could not run (setup error)"] * bool(setup)
         final = f"INCOMPLETE (not a fault): {', '.join(why)}"
     elif not ran:
         final = "NOT RUN: no check ran"
