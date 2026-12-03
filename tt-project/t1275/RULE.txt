@@ -1,0 +1,42 @@
+Task 1275 rule, written 2026-12-03 14:47 PST, before any clip of this task was rendered or opened. Never rewritten.
+
+Question: does the low level of ex4's LightX2V plain-reference clip at 1344x768 x 158 frames follow the video shift
+(a value that differs from the model card), is it tied to full size, or neither; and does ltx-rt set like tt-metal
+main give main's pixels on this request?
+
+Clips (all: case ex4, both pictures as two plain references, base H3 + the LightX2V reference adapter
+minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16, sha256 e470d3043fb3, 4 forwards, strength 1.0, seed 44, tree ltx-rt
+51a4e808fa4c, blx04):
+ our shift = task 1227's arm fp-d, blx04 job 477: 1344x768 x 158, shifts 12.0 / 3.0 (already rendered).
+ arm S     = 1344x768 x 158 at video shift 6.0 / audio 3.0, the same start noise as job 477 (noise sha256 equal;
+             if not equal, the pair is 'not comparable', said so under X).
+ arm H     = 896x512 x 158 at shifts 12.0 / 3.0 (its own start noise: the latent size differs).
+ twin      = 1344x768 x 158 at 12.0 / 3.0 with ltx-rt set like main, the start noise of main's blx04 job 514.
+
+Measure: mean luma (Y of yuv420p, whole frame, 0-255) per frame, on the served-recipe export of each clip (x264
+veryfast crf 17, no sharpen, made from the lossless frames), decoded back to frames. Frames read: 0, 40, 79, 120,
+157 ('the five frames'), plus the clip mean over all 158 frames. The pictures' mean luma is 125.05.
+
+1. Task 1257's level rule, unchanged: between two clips a gap over 10 grey levels at any of the five frames, or in
+   the clip mean, counts ('differs'); 10 or less at each and in the mean is 'same level'. A clip is 'low' by 1257's
+   level line when its clip mean is more than 20 grey levels under 125.05.
+2. Added here: an arm 'holds the level' when the mean of its luma at the five frames is within 10 grey levels of
+   what these pictures give at 448x256, 113 to 116 (that is, 103 or more; above 126 is said apart); 'low' otherwise.
+3. Arm S only, each row 'not worse than our shift, by number and by crops':
+   detail  : hair scale and edge scale at native size, as a ratio to the conditioning picture, at frames 0, 8, 24
+             and 120. Not worse = S's ratio is no more than 10% (of the our-shift ratio) under the our-shift clip's
+             at each of the four frames, for both scales, AND the crops at those frames show no loss the numbers miss.
+   flicker : still-pixel change per frame (mean absolute luma change between neighbouring frames) on two static
+             windows, picked on the our-shift clip before S is opened. Not worse = S's mean over the clip is no
+             more than 10% above the our-shift clip's on each window, AND the difference video shows no flashing.
+   If numbers and crops disagree, the row is 'not settled' and both are shown.
+4. Verdict for S: 'S holds the level' needs rule 2. S is returned as a proposal only if it holds the level and both
+   rows of rule 3 are 'not worse'. Otherwise the result is reported as it is; no further arm.
+5. Verdict for H: 'holds the level' or 'low' by rule 2.
+6. Reading: S holds and H low -> the level follows the shift. H holds and S low -> tied to full size (with 448x256
+   holding). Both hold -> both move it. Both low -> neither: not the shift, and already low at 896x512.
+7. Twin against main (task 1257's post script): 'equal' only if the lossless frames are bit-identical (frames
+   sha256 equal); else PSNR-Y, PCC and the five-frame luma are given and rule 1 says 'same level' or 'differs'.
+
+Supporting only: per-frame curves, PSNR and PCC between S and the our-shift clip, side-by-side and difference videos.
+A first-pass miss is reported, never dropped.
