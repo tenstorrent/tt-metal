@@ -91,12 +91,21 @@ def test_rm_row_bcast_mixed_dtype(device, a_dtype, b_dtype, width, bcast_b):
 
 
 def test_rm_row_bcast_program_cache_reuse(device):
-    # One cached program serves several shapes, including a broadcast page above the cache capacity.
+    # The program is keyed on the broadcast page's cache bucket (page rounded up to a power of two, or none above the
+    # 16 KiB cap), so shapes in one bucket share a program and each new bucket adds exactly one.
     device.disable_and_clear_program_cache()
     device.enable_program_cache()
-    for i, (width, height) in enumerate([(1000, 64), (4096, 33), (9000, 40), (33, 300), (1000, 65)]):
-        _run(device, (1, 1, height, width), (1, 1, 1, width), ttnn.bfloat16, ttnn.bfloat16)
-        if i == 0:
-            entries = device.num_program_cache_entries()
-            assert entries > 0, "The first call must populate the program cache"
-        assert device.num_program_cache_entries() == entries, "Every shape must reuse the cached program"
+    groups = [
+        [(1000, 64), (1000, 65), (1020, 33), (960, 40)],  # bf16 pages of 1920-2040 bytes: the 2048-byte bucket
+        [(9000, 40), (9100, 33)],  # pages above the cap: no L1 buffer, DRAM path
+    ]
+    entries = None
+    for group in groups:
+        before = device.num_program_cache_entries()
+        for width, height in group:
+            _run(device, (1, 1, height, width), (1, 1, 1, width), ttnn.bfloat16, ttnn.bfloat16)
+        after = device.num_program_cache_entries()
+        assert after > before, "A new bucket must add a program"
+        if entries is None:
+            entries = after - before
+        assert after - before == entries, "Shapes in one bucket must reuse one program"
