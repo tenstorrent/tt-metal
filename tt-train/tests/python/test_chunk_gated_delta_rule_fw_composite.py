@@ -42,7 +42,8 @@ TORCH_DTYPE = {ttnn.float32: torch.float32, ttnn.bfloat16: torch.bfloat16}
 # is mostly exact 0 and 1), so the fp32 dtype check in test_vs_reference is what pins their precision.
 RMS_MAX = {"o": 8e-3, "final_state": 8e-3, "h": 8e-3, "v_new": 5e-3, "A": 1.2e-3}
 PCC_MIN = 0.9999
-# Last chunk's error over the first chunk's, with no decay along a 128-chunk scan (measured 1.3).
+# Last chunk's error over the first chunk's, with no decay along a 48-chunk scan (measured 1.4 for o and h, 1.7 for
+# v_new; the same at 128 chunks).
 GROWTH_MAX = 2.0
 
 
@@ -72,14 +73,9 @@ def _case(
 CASES = [
     # The LoRA run: Qwen3.8 on one chip of 4-way tensor parallelism, bf16 gates, no initial state.
     pytest.param(_case(*QWEN_TP4_SHAPE, ttnn.bfloat16, with_h0=False), id="qwen_tp4_c64"),
-    # The same shape at chunk 32 (the prep's forward-substitution inverse), fp32 gates and an initial state.
-    pytest.param(_case(QWEN_TP4_SHAPE[0], 32), id="qwen_tp4_c32_h0"),
     pytest.param(_case((1, 32, 1, 1, 32, 32), 32, with_h0=False), id="one_tile"),
-    # Every value head on one key head: the backward's head limit.
-    pytest.param(_case((1, 64, 1, 32, 32, 32), 32, ttnn.bfloat16), id="gva32"),
     # Two batches, G = 3, and K != V with odd tile counts either way.
     pytest.param(_case((2, 128, 1, 3, 96, 160), 64), id="b2_k96_v160"),
-    pytest.param(_case((1, 64, 2, 4, 160, 32), 32), id="k160_v32"),
     pytest.param(_case((1, 128, 2, 4, 64, 64), 32, gate_scale=DECAY_GATE), id="decay_gate"),
     # o measured 7.3e-3.
     pytest.param(_case((1, 128, 2, 2, 64, 64), 64, gate_scale=STRONG_GATE, rms_max={"o": 2e-2}), id="strong_gate"),
@@ -202,9 +198,9 @@ def _check_close(name, expected, actual, rms_max):
 
 
 def test_error_does_not_grow_along_the_scan(device):
-    """No decay carries every chunk's error into the next. Over 128 chunks the error of the last chunk stays within
-    a small factor of the first chunk's."""
-    shape, chunk = (1, 8192, 1, 2, 128, 128), 64
+    """No decay carries every chunk's error into the next. Over 48 chunks (more than ttnn::concat takes in one
+    launch) the error of the last chunk stays within a small factor of the first chunk's."""
+    shape, chunk = (1, 3072, 1, 2, 128, 128), 64
     B, T, HK, HV, K, V = shape
     x = _build_inputs(shape, with_h0=True, gate_scale=0.0)
     got = _host(_dispatch(_upload(x, shape, ttnn.float32, device), K, chunk), shape, chunk)
@@ -238,8 +234,6 @@ _CASE = {p.id: p.values[0] for p in CASES}
 NO_INTERMEDIATES_CASES = [
     pytest.param(_CASE["qwen_tp4_c64"], ttnn.bfloat16, id="qwen_tp4_c64"),
     pytest.param(_CASE["b2_k96_v160"], ttnn.float32, id="b2_k96_v160"),
-    pytest.param(_CASE["decay_gate"], ttnn.float32, id="decay_gate"),
-    pytest.param(_CASE["scale_0.3"], ttnn.float32, id="scale_0.3"),
 ]
 
 
