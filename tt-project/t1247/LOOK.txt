@@ -1,0 +1,60 @@
+# Task #1247, the look of RULE.txt S4 / d1 on chain G (reset when far) beside chain B (as served), ex6, 8 clips.
+# Written 10:55 PST 2026-12-03. An AI read stills; nobody watched the motion.
+# Stills: /home/smarton/fasth3/private/lx-chain-runaway/t1247/sheets/ (t1247-cN-whole.jpg at 672x384 and t1247-cN-crop.jpg
+# at 1:1, the middle of the frame; each clip's last frame and middle frame, B on the left, G on the right; same clip
+# number means same seed, and from clip 3 on the two chains no longer show the same content).
+# The scene labels of chain G were written before any of its numbers: labels-g.txt (commit 19fa7fb84361).
+
+First pass of S4 (it only orders the look; share of B's mean D over frames 0-24 / last-frame D as a share of the
+scene's first clip; default conversion, the accurate one is the same to within 0.01):
+  clip 2  1.00 / 1.00
+  clip 3  0.78 (under 0.8) / 0.84
+  clip 4  0.95 / 1.08
+  clip 5  0.74 (under 0.8) / 1.05
+  clip 6  0.75 (under 0.8) / 1.21
+  clip 7  0.75 (under 0.8) / 1.43
+  clip 8  0.59 (under 0.8) / 0.97
+So the first pass names clips 3, 5, 6, 7 and 8, each on its first 25 frames, none on its last frame.
+
+The look, clip by clip (last frame and middle frame, whole and 1:1):
+  clip 2  G's export is byte-identical to B's (sha256 42f46490f6ff...674be): the guard reset on the hop and the start
+          picture's detail was under the level target, so nothing was changed. Not soft.
+  clip 3  B and G show the same shots. G's face, braid, yak fur and blanket embroidery are about as sharp as B's at
+          1:1; the far slopes are soft in both. Not visibly soft.
+  clip 4  G about as sharp as B (face, braid, stone wall, blanket). G's saddle is a smooth leather one where B has
+          embroidered black cloth: other content, which lowers D. Not visibly soft.
+  clip 5  The compositions differ a little. G's face, braid and pack straps are sharp at 1:1; the yak's fur in G's
+          middle frame is slightly smoother than B's and still shows texture. Not visibly soft.
+  clip 6  The compositions differ (G shows a leather saddle). G's face, braid, pack and tassels are sharp at 1:1; the
+          yak's fur in G's last frame is a little smoother than B's. Not visibly soft.
+  clip 7  G's last frame is sharp (face, pack, mountains). In G's middle frame the yak's fur and the stone wall behind
+          are somewhat smoother than B's, while the woman's face, braid and pack are as sharp. The closest case of the
+          seven; read as not visibly soft.
+  clip 8  G's face, braid, leather saddle, blanket and yak fur are sharp at 1:1. B's black embroidered cloth carries
+          more fine pattern than G's leather saddle: content, not blur. Not visibly soft.
+
+Extra stills, added after the look because the first pass named frames 0-24 and S4 reads only last and middle frames
+(no clause of RULE.txt reads them; they are extra evidence): frame 12 of clips 3, 5, 6, 7 and 8, B beside G, whole and
+1:1 (t1247-early-f12-whole.jpg, t1247-early-f12-crop.jpg).
+  clip 3  nearly the same shot in B and G; G's blanket embroidery, face and braid about as sharp as B's.
+  clip 5  other compositions (B a black embroidered cloth, G a painted leather saddle); G's face, braid, fur and
+          blanket crisp.
+  clip 6  G's face, braid and pack straps sharp; B's picture is harsher (stronger fine contrast).
+  clip 7  B harsher and more contrasty on face and pack; G sharp, with a leather saddle.
+  clip 8  B's face looks harsh, with shiny skin; G's face is clean and sharp, the pack's label readable.
+No G frame at frame 12 reads as visibly soft. Where G's D over frames 0-24 is under 0.8 of B's, two things are in the
+number that are not blur: the start pictures of clips 3, 5 and 7 were levelled to 0.85 by design (from 1.09, 1.18 and
+1.32), and B's own detail runs up along the chain (B's last-frame D 1.14 at clip 7 and 1.29 at clip 8).
+
+d1 (RULE.txt d): no ex6 clip of chain G reads as visibly soft beside B's clip of the same number. Clip 7's middle frame
+    is the closest case.
+d2 (RULE.txt d): cited, not run again: task #1244's record that reset when far feeds the pick's start picture on 7 of 7
+    kept ex4 frames (identical). This task's driver reproduces it on the kept frames: 0 resets of 7 on ex4 (cpu1247.txt).
+So the guard's pass line is met. By the rule's own words that says only that the pick with the guard did no visible harm
+on this chain that changes scene. It is not a remedy: on this chain the guard reset on 7 of 7 hops, so no tone match ran
+at all; the mountains scene still misses S2 (last/first 1.43) and S3; clip 8's D is 2.13 times clip 1's.
+
+Limits of this look: stills only, read by an AI; nobody watched the motion. One chain, one start picture, one seed
+list. Each scene has 4 clips. Content of B and G differs from clip 3 on, so a clip-by-clip comparison compares other
+pictures. The pair video with the change-from-the-frame-before panels was rendered and checked for size, length and
+frame count; its motion was not watched.

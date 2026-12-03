@@ -1,0 +1,139 @@
+first picture /home/smarton/chat-int/deploy/monitor/mode_matrix_inputs/ex6/first.jpg: luma 125.3 spread 72.7 sat 113.4 under24 7.3% over232 7.5%
+
+===== conversion: default (ffmpeg default, as the rows on record) =====
+join limit: 1.5 x chain B's median join (1.26) = 1.89 under this conversion; on record 1.89
+
+chain B, as served (8 clips)
+ clip scene      D last  D mid  D 0-24  join   luma  spread   sat  under24 over232
+  1   mountains    0.42   0.64   0.94    nan  114.5   71.6  119.0    9.2%    9.6%
+  2   building     0.92   0.78   0.50   1.28  111.7   66.4  143.2   11.4%    1.9%
+  3   mountains    0.40   1.11   1.23   1.33  104.7   74.7  142.9   11.8%    3.2%
+  4   building     1.06   1.08   0.52   1.22  110.6   65.0  133.7   13.9%    0.2%
+  5   mountains    0.56   0.98   1.18   1.30  100.9   69.4  141.7   17.4%    3.1%
+  6   building     1.11   1.00   0.69   1.22  103.0   71.2  138.6   21.2%    0.7%
+  7   mountains    1.14   1.32   1.22   1.26  104.3   74.7  136.6   20.3%    3.1%
+  8   building     1.29   1.45   1.18   1.23  110.0   71.3  137.7   17.6%    1.5%
+ S2 no clip above 1.6: highest D last 1.29 (clip 8) -> ok
+ clip 8 against clip 1 (reported, not judged): 3.05
+ scene mountains (clips [1, 3, 5, 7]): D last 0.42 0.40 0.56 1.14; S2 last/first 2.72 -> MISS; S3 tone clip 1 -> 7: MISS luma -10.1; sat x1.15; under24 +11.1pt; over232 -6.5pt
+ scene building (clips [2, 4, 6, 8]): D last 0.92 1.06 1.11 1.29; S2 last/first 1.39 -> MISS; S3 tone clip 2 -> 8: MISS under24 +6.2pt
+ S5 joins into clips [2, 3, 4, 5, 6, 7, 8]: 1.28 1.33 1.22 1.30 1.22 1.26 1.23; over 1.89: none; over 1.89: none
+
+chain C, the pick (mlev085) (8 clips)
+ clip scene      D last  D mid  D 0-24  join   luma  spread   sat  under24 over232
+  1   mountains    0.42   0.64   0.94    nan  114.5   71.6  119.0    9.2%    9.6%
+  2   building     0.89   0.79   0.50   1.30  117.6   62.8  145.4    8.1%    1.6%
+  3   mountains    0.43   0.88   0.97   1.38  100.5   78.7  133.7   14.9%    9.6%
+  4   building     0.68   0.72   0.47   1.23  129.1   58.8  109.4    4.4%    0.8%
+  5   mountains    0.46   0.80   0.79   1.36  113.1   70.6  132.1   13.5%    7.1%
+  6   building     1.01   0.92   0.61   1.22  108.8   74.0  130.2   19.4%    3.1%
+  7   mountains    0.55   0.81   0.92   1.27  106.0   74.0  133.0   15.6%    6.1%
+  8   building     0.64   0.74   0.61   1.31  109.2   62.9  122.6    0.5%    3.6%
+ S2 no clip above 1.6: highest D last 1.01 (clip 6) -> ok
+ clip 8 against clip 1 (reported, not judged): 1.52
+ scene mountains (clips [1, 3, 5, 7]): D last 0.42 0.43 0.46 0.55; S2 last/first 1.30 -> MISS; S3 tone clip 1 -> 7: MISS luma -8.5; sat x1.12; under24 +6.4pt; over232 -3.4pt
+ scene building (clips [2, 4, 6, 8]): D last 0.89 0.68 1.01 0.64; S2 last/first 0.72 -> MISS; S3 tone clip 2 -> 8: MISS luma -8.3; sat x0.84; under24 -7.6pt
+ S5 joins into clips [2, 3, 4, 5, 6, 7, 8]: 1.30 1.38 1.23 1.36 1.22 1.27 1.31; over 1.89: none; over 1.89: none
+ S4 first pass (orders the look only):
+   clip 1: 0-24 1.00 of B's, last 1.00 of the scene's first
+   clip 2: 0-24 1.02 of B's, last 1.00 of the scene's first
+   clip 3: 0-24 0.79 of B's <0.8, last 1.03 of the scene's first
+   clip 4: 0-24 0.90 of B's, last 0.76 of the scene's first <0.8
+   clip 5: 0-24 0.67 of B's <0.8, last 1.10 of the scene's first
+   clip 6: 0-24 0.89 of B's, last 1.13 of the scene's first
+   clip 7: 0-24 0.75 of B's <0.8, last 1.30 of the scene's first
+   clip 8: 0-24 0.51 of B's <0.8, last 0.72 of the scene's first <0.8
+
+chain G, reset when far (mrlev085) (8 clips)
+ clip scene      D last  D mid  D 0-24  join   luma  spread   sat  under24 over232
+  1   mountains    0.42   0.64   0.94    nan  114.5   71.6  119.0    9.2%    9.6%
+  2   building     0.92   0.78   0.50   1.28  111.7   66.4  143.2   11.4%    1.9%
+  3   mountains    0.35   0.88   0.96   1.33  103.4   75.1  148.9   12.7%    4.7%
+  4   building     1.00   0.98   0.50   1.21  109.8   62.0  132.0   13.1%    0.1%
+  5   mountains    0.44   0.68   0.88   1.31  102.0   64.8  153.7   12.2%    1.8%
+  6   building     1.11   0.88   0.52   1.23  112.5   64.5  143.0   12.8%    0.6%
+  7   mountains    0.60   0.89   0.91   1.30  102.9   67.9  148.8   16.9%    1.4%
+  8   building     0.90   1.18   0.69   1.24  106.1   61.9  147.3   11.9%    0.2%
+ S2 no clip above 1.6: highest D last 1.11 (clip 6) -> ok
+ clip 8 against clip 1 (reported, not judged): 2.13
+ scene mountains (clips [1, 3, 5, 7]): D last 0.42 0.35 0.44 0.60; S2 last/first 1.43 -> MISS; S3 tone clip 1 -> 7: MISS luma -11.5; sat x1.25; under24 +7.7pt; over232 -8.1pt
+ scene building (clips [2, 4, 6, 8]): D last 0.92 1.00 1.11 0.90; S2 last/first 0.97 -> ok; S3 tone clip 2 -> 8: ok
+ S5 joins into clips [2, 3, 4, 5, 6, 7, 8]: 1.28 1.33 1.21 1.31 1.23 1.30 1.24; over 1.89: none; over 1.89: none
+ S4 first pass (orders the look only):
+   clip 1: 0-24 1.00 of B's, last 1.00 of the scene's first
+   clip 2: 0-24 1.00 of B's, last 1.00 of the scene's first
+   clip 3: 0-24 0.78 of B's <0.8, last 0.84 of the scene's first
+   clip 4: 0-24 0.95 of B's, last 1.08 of the scene's first
+   clip 5: 0-24 0.74 of B's <0.8, last 1.05 of the scene's first
+   clip 6: 0-24 0.75 of B's <0.8, last 1.21 of the scene's first
+   clip 7: 0-24 0.75 of B's <0.8, last 1.43 of the scene's first
+   clip 8: 0-24 0.59 of B's <0.8, last 0.97 of the scene's first
+
+===== conversion: accurate (-vf scale=flags=accurate_rnd+full_chroma_int) =====
+join limit: 1.5 x chain B's median join (1.26) = 1.89 under this conversion; on record 1.89
+
+chain B, as served (8 clips)
+ clip scene      D last  D mid  D 0-24  join   luma  spread   sat  under24 over232
+  1   mountains    0.42   0.64   0.94    nan  115.8   71.6  117.3    8.9%   10.0%
+  2   building     0.92   0.78   0.49   1.28  113.0   66.5  141.6   11.0%    2.3%
+  3   mountains    0.40   1.11   1.23   1.33  105.9   74.8  141.6   11.3%    3.7%
+  4   building     1.06   1.08   0.52   1.22  111.9   65.1  133.1   13.6%    0.3%
+  5   mountains    0.56   0.98   1.18   1.30  102.2   69.5  140.6   17.0%    3.5%
+  6   building     1.11   1.00   0.69   1.21  104.3   71.4  137.9   20.8%    0.9%
+  7   mountains    1.14   1.32   1.22   1.26  105.5   74.8  135.8   19.9%    3.4%
+  8   building     1.29   1.45   1.18   1.23  111.2   71.5  137.2   17.3%    1.7%
+ S2 no clip above 1.6: highest D last 1.29 (clip 8) -> ok
+ clip 8 against clip 1 (reported, not judged): 3.05
+ scene mountains (clips [1, 3, 5, 7]): D last 0.42 0.40 0.56 1.14; S2 last/first 2.71 -> MISS; S3 tone clip 1 -> 7: MISS luma -10.2; sat x1.16; under24 +10.9pt; over232 -6.6pt
+ scene building (clips [2, 4, 6, 8]): D last 0.92 1.06 1.11 1.29; S2 last/first 1.40 -> MISS; S3 tone clip 2 -> 8: MISS under24 +6.3pt
+ S5 joins into clips [2, 3, 4, 5, 6, 7, 8]: 1.28 1.33 1.22 1.30 1.21 1.26 1.23; over 1.89: none; over 1.89: none
+
+chain C, the pick (mlev085) (8 clips)
+ clip scene      D last  D mid  D 0-24  join   luma  spread   sat  under24 over232
+  1   mountains    0.42   0.64   0.94    nan  115.8   71.6  117.3    8.9%   10.0%
+  2   building     0.89   0.79   0.50   1.29  118.9   62.8  144.0    7.8%    1.9%
+  3   mountains    0.43   0.88   0.97   1.38  101.7   78.8  132.4   14.2%   10.3%
+  4   building     0.68   0.72   0.47   1.23  130.4   58.8  108.2    3.9%    1.0%
+  5   mountains    0.46   0.80   0.79   1.35  114.3   70.7  131.3   13.2%    7.3%
+  6   building     1.01   0.92   0.61   1.21  110.0   74.2  129.1   18.9%    3.2%
+  7   mountains    0.55   0.81   0.92   1.27  107.2   74.0  131.0   14.8%    6.5%
+  8   building     0.64   0.74   0.61   1.31  110.5   62.9  121.5    0.3%    3.8%
+ S2 no clip above 1.6: highest D last 1.01 (clip 6) -> ok
+ clip 8 against clip 1 (reported, not judged): 1.52
+ scene mountains (clips [1, 3, 5, 7]): D last 0.42 0.43 0.46 0.55; S2 last/first 1.30 -> MISS; S3 tone clip 1 -> 7: MISS luma -8.5; sat x1.12; under24 +5.9pt; over232 -3.4pt
+ scene building (clips [2, 4, 6, 8]): D last 0.89 0.68 1.01 0.64; S2 last/first 0.72 -> MISS; S3 tone clip 2 -> 8: MISS luma -8.3; sat x0.84; under24 -7.5pt
+ S5 joins into clips [2, 3, 4, 5, 6, 7, 8]: 1.29 1.38 1.23 1.35 1.21 1.27 1.31; over 1.89: none; over 1.89: none
+ S4 first pass (orders the look only):
+   clip 1: 0-24 1.00 of B's, last 1.00 of the scene's first
+   clip 2: 0-24 1.02 of B's, last 1.00 of the scene's first
+   clip 3: 0-24 0.79 of B's <0.8, last 1.03 of the scene's first
+   clip 4: 0-24 0.90 of B's, last 0.76 of the scene's first <0.8
+   clip 5: 0-24 0.67 of B's <0.8, last 1.10 of the scene's first
+   clip 6: 0-24 0.89 of B's, last 1.13 of the scene's first
+   clip 7: 0-24 0.75 of B's <0.8, last 1.30 of the scene's first
+   clip 8: 0-24 0.51 of B's <0.8, last 0.72 of the scene's first <0.8
+
+chain G, reset when far (mrlev085) (8 clips)
+ clip scene      D last  D mid  D 0-24  join   luma  spread   sat  under24 over232
+  1   mountains    0.42   0.64   0.94    nan  115.8   71.6  117.3    8.9%   10.0%
+  2   building     0.92   0.78   0.49   1.28  113.0   66.5  141.6   11.0%    2.3%
+  3   mountains    0.35   0.88   0.96   1.33  104.6   75.2  147.5   12.1%    5.3%
+  4   building     1.00   0.98   0.50   1.21  111.0   62.2  131.5   12.8%    0.1%
+  5   mountains    0.44   0.68   0.88   1.31  103.2   64.9  152.4   11.9%    2.1%
+  6   building     1.11   0.88   0.52   1.23  113.8   64.7  142.0   12.4%    0.8%
+  7   mountains    0.60   0.89   0.91   1.30  104.2   68.1  147.7   16.5%    1.6%
+  8   building     0.90   1.18   0.69   1.24  107.3   62.0  146.4   11.6%    0.3%
+ S2 no clip above 1.6: highest D last 1.11 (clip 6) -> ok
+ clip 8 against clip 1 (reported, not judged): 2.13
+ scene mountains (clips [1, 3, 5, 7]): D last 0.42 0.35 0.44 0.60; S2 last/first 1.43 -> MISS; S3 tone clip 1 -> 7: MISS luma -11.6; sat x1.26; under24 +7.5pt; over232 -8.4pt
+ scene building (clips [2, 4, 6, 8]): D last 0.92 1.00 1.11 0.90; S2 last/first 0.97 -> ok; S3 tone clip 2 -> 8: ok
+ S5 joins into clips [2, 3, 4, 5, 6, 7, 8]: 1.28 1.33 1.21 1.31 1.23 1.30 1.24; over 1.89: none; over 1.89: none
+ S4 first pass (orders the look only):
+   clip 1: 0-24 1.00 of B's, last 1.00 of the scene's first
+   clip 2: 0-24 1.00 of B's, last 1.00 of the scene's first
+   clip 3: 0-24 0.78 of B's <0.8, last 0.84 of the scene's first
+   clip 4: 0-24 0.95 of B's, last 1.08 of the scene's first
+   clip 5: 0-24 0.74 of B's <0.8, last 1.05 of the scene's first
+   clip 6: 0-24 0.75 of B's <0.8, last 1.21 of the scene's first
+   clip 7: 0-24 0.75 of B's <0.8, last 1.43 of the scene's first
+   clip 8: 0-24 0.59 of B's <0.8, last 0.97 of the scene's first

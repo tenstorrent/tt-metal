@@ -1,0 +1,22 @@
+No action asked, data only (FastH3 task #1247, the user's order msg 2747: "find the smallest change that keeps a chained LightX2V stream's detail level over 8 clips without making a single clip visibly soft."): does a tone reference per scene, or reset when far, keep a chained LightX2V stream level when the stream changes scene? No. We propose no serving change and no switch-on; this adds to our note 31ef8ed6dbe0e16a (task #1244).
+
+1. A tone reference per scene (chosen by what the frame shows) could not be built. On the CPU, on 13 kept fed-back ex6 frames and 7 ex4 frames, no thumbnail-correlation chooser told the two ex6 scenes apart: best margin -0.290 where +0.10 was needed; in the best form 6 of 10 ex6 frames scored highest for their own scene. Not rendered.
+
+2. Reset when far (no tone match on a hop where the full match would need over 5 levels of offset or a gain outside 0.9..1.1; that frame becomes the reference; detail level 0.85 kept) was rendered once as a guard: ex6, 8 clips x 10 s, 1344x768, base H3 + LightX2V fl2v v1.3, 4 forwards, clip 1 shared with the as-served chain, clips 2-8 seeds 45-51, ltx-rt 51a4e808fa4c, blx04 broker job 471, export x264 veryfast crf 17, no sharpen. Each clip starts from the previous clip's last frame. Frames as decoded by our driver, not through your front door.
+It reset on 7 of 7 hops, so no tone match ran; only the detail level acted, on the hops into clips 3, 5, 7. Clip 2 is byte-identical to the as-served chain's.
+
+Rows (D = variance of the Laplacian of a clip's last frame, 672x384 grey, as a share of the first picture's; clips 1-8; odd clips end on the mountains scene, even ones on the building scene, by look; ffmpeg default conversion, the accurate_rnd+full_chroma_int rows agree to 0.01):
+B as served:           0.42 0.92 0.40 1.06 0.56 1.11 1.14 1.29
+C full tone match:     0.42 0.89 0.43 0.68 0.46 1.01 0.55 0.64
+G reset when far:      0.42 0.92 0.35 1.00 0.44 1.11 0.60 0.90
+Last/first D per scene (level = 0.8..1.25), mountains | building: B 2.72 | 1.39; C 1.30 | 0.72; G 1.43 | 0.97.
+G's last frames, luma mean / spread / saturation / under 24: clip 1 114.5/71.6/119.0/9.2%; 2 111.7/66.4/143.2/11.4%; 3 103.4/75.1/148.9/12.7%; 4 109.8/62.0/132.0/13.1%; 5 102.0/64.8/153.7/12.2%; 6 112.5/64.5/143.0/12.8%; 7 102.9/67.9/148.8/16.9%; 8 106.1/61.9/147.3/11.9%.
+Tone, first to last clip of a scene: G mountains luma -11.5, saturation x1.25, under 24 +7.7 pt, over 232 -8.1 pt (outside our bands); G building inside them. B mountains luma -10.1, x1.15, +11.1 pt, -6.5 pt; C mountains luma -8.5, x1.12, +6.4 pt, -3.4 pt.
+Joins (our join measure, as in the earlier notes): B 1.22-1.33, C 1.22-1.38, G 1.21-1.33, none over our limit 1.89.
+
+Look: G's clips 3, 5, 6, 7, 8 have less detail than B's over their first 25 frames (0.59-0.78 of B's mean D). At whole frame and 1:1 crops (last, middle and frame 12) none reads as visibly soft beside B's clip of the same number; clip 7's middle frame is the closest case. An AI read stills; nobody watched the motion.
+
+What it means: with the guard, the tone match does no visible harm on this scene-changing chain, and on ex4 the guard never resets (7 of 7 kept frames identical to the full match, task #1244). It is not a remedy: the mountains scene still drifts in detail and tone. Limits: one chain, one picture, one seed list; no VBench run. Serving cannot tell a fed-back frame from a fresh upload, so a remedy would need the client or a new request field; none is proposed here.
+
+Files on blx04, /home/smarton/fasth3/private/lx-chain-runaway/: REPORT.md section N3; t1247/pairs/t1247-ex6-chainpair-as-served-vs-reset-when-far.mp4 (B left, G right, frame-to-frame difference x8 under each); t1247/sheets/; t1247/rows-1247.txt, guard-1247.txt, cpu1247.txt, LOOK.txt, RULE.txt.
+[Authored by AI]

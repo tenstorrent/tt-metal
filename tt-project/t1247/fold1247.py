@@ -10,6 +10,7 @@ mlev085; read only), all on their client exports (x264 veryfast crf 17, no sharp
   table         rows.json + labels.txt + labels-g.txt -> the rows by scene (S2, S3, S5, S4's first pass), printed
   guard         what the guard did on each hop of chain G, from the clips' own records
   sheets        per clip of G: last and middle frame beside B's clip of the same number, whole and 1:1 (S4's look)
+  early         frame 12 of clips 3, 5, 6, 7, 8, B beside G (extra stills after the look; no clause reads them)
   pair          as served (B, left) against G (right), all 8 clips, the change from the frame before under each
 Measure (RULE.txt c): D = variance of the 4-neighbour Laplacian of the grey frame at 672x384 as a share of the first
 start picture's (tt-project/t1215/stat8.py's lap and reference); tone = tt-project/t1220/tone1220.py's formulas."""
@@ -270,6 +271,17 @@ def sheets():
         grid([tile(fr[c, n], f"{c} clip {k} {name[n]} 1:1", box=mid) for c, n in order], 2, OUT / "sheets" / f"t1247-c{k}-crop.jpg")
 
 
+def early(ks=(3, 5, 6, 7, 8), n=12):
+    """Added after the look of S4 (which reads last and middle frames): frame n of the clips S4's first pass named on
+    frames 0-24, B beside G, whole and 1:1. Extra stills, no clause of RULE.txt reads them."""
+    (OUT / "sheets").mkdir(parents=True, exist_ok=True)
+    mid = (336, 192, 1008, 576)
+    fr = {(c, k): grab(clip(c, k), n=n) for k in ks for c in "BG"}
+    order = [(c, k) for k in ks for c in "BG"]
+    grid([tile(fr[c, k], f"{c} clip {k} frame {n}", size=(672, 384)) for c, k in order], 2, OUT / "sheets" / f"t1247-early-f{n}-whole.jpg")
+    grid([tile(fr[c, k], f"{c} clip {k} frame {n} 1:1", box=mid) for c, k in order], 2, OUT / "sheets" / f"t1247-early-f{n}-crop.jpg")
+
+
 def side(inputs, label, tag):  # tt-project/t1226/fold1226.py's side: colour on top, the change from the frame before x 8 under it
     text = lambda t: f"drawtext=fontfile={FONT}:text='{t}  %{{n}}':x=6:y=4:fontsize=16:fontcolor=white:box=1:boxcolor=black@0.4"
     return ("".join(inputs) + f"concat=n={len(inputs)}:v=1,scale=640:366,format=yuv420p,split=3[{tag}t][{tag}x][{tag}y];"
@@ -299,5 +311,5 @@ def pair(ks=None):
 
 if __name__ == "__main__":
     what, args = sys.argv[1], sys.argv[2:]
-    {"export": export, "measure": lambda: measure(args), "table": show, "guard": guard, "lasts": lambda: lasts(args), "sheets": sheets,
+    {"export": export, "measure": lambda: measure(args), "table": show, "guard": guard, "lasts": lambda: lasts(args), "sheets": sheets, "early": early,
      "pair": lambda: pair([int(a) for a in args])}[what]()
