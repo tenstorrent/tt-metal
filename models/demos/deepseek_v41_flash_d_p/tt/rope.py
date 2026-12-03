@@ -222,6 +222,14 @@ class RowsMemo:
     def mine(self, t: ttnn.Tensor) -> bool:
         return any(t is u for v in self._d.values() for u in v)
 
+    def clear(self) -> None:
+        """pone D5 (TRACE_SAFE=on, TtDS41Model.end_chunk): every memoized row goes (recomputed next chunk)."""
+        for v in self._d.values():
+            for t in v:
+                if t.is_allocated():
+                    dealloc(t)
+        self._d = {}
+
     def free(self, *ts) -> None:
         for t in ts:
             if not self.mine(t):

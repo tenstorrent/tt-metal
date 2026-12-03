@@ -237,6 +237,16 @@ class DeviceScalars:
         if self._memo is None or not any(t is u for u in self._memo.values()):
             dealloc(t)
 
+    def clear_memo(self) -> None:
+        """pone D1 (TRACE_SAFE=on, TtDS41Model.end_chunk): the memoized values go at the chunk's end (sliced again next
+        chunk: the same words); none outlives the chunk, so none is read after a replay of rel7's traces."""
+        if self._memo is None:
+            return
+        while self._memo:
+            t = self._memo.popitem(last=False)[1]
+            if t.is_allocated():
+                dealloc(t)
+
 
 def sp_tp(mesh) -> tuple[int, int]:
     return mesh.shape[SP_AXIS], mesh.shape[TP_AXIS]

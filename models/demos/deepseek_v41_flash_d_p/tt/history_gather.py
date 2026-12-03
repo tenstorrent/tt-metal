@@ -379,6 +379,15 @@ def _axes_free(st: dict) -> None:
             st[k] = None
 
 
+def end_chunk() -> None:
+    """pone D4 (TRACE_SAFE=on, TtDS41Model.end_chunk): the per-length gather buffers (made again whenever the history
+    length m changes, i.e. every chunk) go at the chunk's end instead of at the next chunk's first gather."""
+    for _mesh, st in _AXES.values():
+        _axes_free(st)
+        st["m"] = None
+        st.pop("owner", None)
+
+
 def gather_axes(ckv_cache, n: int, start: int) -> tuple["Held", int]:
     """P1D (HISTORY_GATHER=rows_axes, HISTORY_FORMAT=bfp4, ROWS_AXES_BUFFERS=persistent): ``pack_own`` + the TP / SP
     record gathers into PERSISTENT buffers (one set a mesh, sized for this history's m = n rounded to 32; remade only

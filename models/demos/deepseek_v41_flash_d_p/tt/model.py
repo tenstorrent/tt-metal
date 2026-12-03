@@ -1595,6 +1595,34 @@ class TtDS41Model:
         st.cut = start if any(v is not None for v in cut.values()) else None
 
     # ------------------------------------------------------------------ SKIP_TAIL_START (P.43)
+    def end_chunk(self, state: "DS41DeviceState | None" = None) -> None:
+        """pone D1 / D2 / D4 / D5 (TRACE_SAFE=on; the runtime calls it after each chunk): nothing the chunk allocated
+        stays alive past it. In rel7's process rel7 replays its traces between P's chunks, and a buffer allocated after a
+        capture and kept across a replay may be overwritten by it. Released here and rebuilt next chunk from persistent
+        state (the same values: bit-identical): the DeviceScalars memos and the kept srv_row (D1, D2), the RoPE row memos
+        (D5), the top-k / candidate stores and the ChunkMemo (D5), every window cache's kept tail / pending carry (D5),
+        the history gather's per-length buffers (D4), the chunk's reordered ids."""
+        st = state if state is not None else self.state
+        self.tables.end_chunk()
+        for r in [*self._rope.values(), *self._crope.values()]:
+            r.memo.clear()
+        history_gather.end_chunk()
+        if isinstance(self._emb_ids, ttnn.Tensor) and self._emb_ids.is_allocated():
+            dealloc(self._emb_ids)
+        self._emb_ids = None
+        if st is None:
+            return
+        if st.memo is not None:
+            st.memo.clear()
+        if not self.deep:  # (DEEP_LAYERS=tail reads the previous chunk's top-k / pool: not with TRACE_SAFE)
+            for store in (st.topk, st.cands):
+                for d in store.values():
+                    for t in d.values():
+                        _free(t)
+                    d.clear()
+        for c in st.window.values():
+            c.end_chunk()
+
     def write_from(self, start: int) -> int:
         """DECODER_SKIP=decode (P.51): the first position of the chunk at ``start`` whose history-cache rows are written
         (begin_chunk's write_start when above ``start``, else ``start``)."""

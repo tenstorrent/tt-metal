@@ -1472,6 +1472,25 @@ TABLE = {
         "address). copy = the path before (P.39): each re-index layer has its own slab, written with layer 20's rows "
         "in the same chunk (~96 MiB a chip a slot at 1M on 8x4)",
     ),
+    "STORE": Setting(
+        "slab",
+        ("slab", "paged"),
+        "pone Ph1 ST-1 (relpf/pone/PLAN.md, track store; default slab until Phase 6): where a chunk's compressed-KV rows "
+        "and index keys go (tt/store_api.py). slab = P's own served slabs only (the path before, bit-identical). paged = "
+        "also the installed store (rel7's tt/p_store.PagedPStore: the user's pages of rel7's paged pool through the page "
+        "table, rel7's decode key slabs k_cache / k_head; on the device, no host read-back, no sync). ST-1 writes only: "
+        "P still reads its own slab",
+    ),
+    "TRACE_SAFE": Setting(
+        "off",
+        ("off", "on"),
+        "pone trace-order rows D1 / D2 / D4 / D5 (relpf/pone/audit_mem.md section D; track store): on = the runtime ends every "
+        "chunk with TtDS41Model.end_chunk, which frees everything the chunk allocated that would otherwise stay alive to a "
+        "later chunk (DeviceScalars memos, the kept srv_row, RoPE row memos, top-k / candidate stores, ChunkMemo, window "
+        "tails / pending carries, the history gather's per-length buffers). Needed in rel7's process, where rel7 replays "
+        "its traces between P's chunks: a buffer allocated after a capture and alive at a replay can be overwritten by it. "
+        "Values are rebuilt from persistent state: bit-identical. off = the path before",
+    ),
     "WINDOW_RING_CORES": Setting(
         8,
         None,

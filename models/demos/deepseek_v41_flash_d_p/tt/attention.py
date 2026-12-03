@@ -493,6 +493,15 @@ class WindowTables:
         if self._srv_row is None or idx is not self._srv_row[1]:
             dealloc(idx)
 
+    def end_chunk(self) -> None:
+        """pone D1 / D2 (TRACE_SAFE=on): the DeviceScalars memos and the kept srv_row go at the chunk's end."""
+        for sc in self._scalars.values():
+            sc.clear_memo()
+        if self._srv_row is not None:
+            if self._srv_row[1].is_allocated():
+                dealloc(self._srv_row[1])
+            self._srv_row = None
+
 
 RING = WINDOW + 64  # WINDOW_KV_KEEP=ring (P.32): rows kept a layer, the window + the server's kv_block_size
 SNAP = WINDOW  # WINDOW_KV_KEEP=snapshot128 (P.42): rows of the served window snapshot a layer (position p at p % 128)
@@ -693,6 +702,16 @@ class TtWindowCache:
         # whole: the next chunk's carry is their last 128 rows (one slice instead of the cache read). Dropped by any
         # other write (another start, a host load) and by free().
         self._tail = None
+        # pone D5 (TRACE_SAFE=on): the kept tail's last 128 rows, copied at the chunk's end into this persistent buffer
+        # (allocated here, before rel7's first capture) so no chunk allocation outlives the chunk and the next chunk's
+        # carry is still one copy, not a cache gather
+        self._keep_buf = None
+        from .settings import settings as _settings
+
+        if _settings.get("TRACE_SAFE") == "on":
+            self._keep_buf = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, 1, WINDOW, self.WIDTH]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh, DRAM
+            )
         # CKV_PACK_BEFORE_GATHER=on (P.11): the previous chunk's last 128 rows as its 4 bfloat8_b window blocks (next
         # start, [1, 1, 4, WINDOW_BLOCK_BYTES] uint8) when it was whole: the next chunk's carry blocks as they are
         self._tail_blocks = None
@@ -863,11 +882,28 @@ class TtWindowCache:
         if self._tail is not None:  # (GLUE_FOLD, bf16 table: rows of the forward's own; re-keyed, never allocated)
             self._tail = (start, self._tail[1])
 
+    def end_chunk(self) -> None:
+        """pone D5 (TRACE_SAFE=on): the kept tail rows (GLUE_FOLD: the next chunk's carry source, [1, 1, S, 512] allocated
+        in the chunk) are reduced to their last 128 rows in the persistent ``_keep_buf`` (one page copy) and freed; a
+        pending carry goes. Without the buffer the tail is dropped (the next chunk reads its carry from the cache: the
+        same rows). Either way nothing allocated in the chunk outlives it."""
+        tr = self._tail
+        if tr is not None and self._keep_buf is not None and tr[1] is not self._keep_buf and tr[1].is_allocated():
+            from .page_copy import page_copy
+
+            s_rows = int(tr[1].shape[-2])
+            page_copy(tr[1], self._keep_buf, s_rows - WINDOW, 0, WINDOW)
+            dealloc(tr[1])
+            self._tail = (tr[0], self._keep_buf)
+        elif tr is not None and tr[1] is not self._keep_buf:
+            self._drop_tail()
+        self._free_pending()
+
     def _drop_tail(self) -> None:
         self._tail_blocks = None  # (its buffer is the cache's own, kept)
         self.rtail_end = None  # (likewise)
         if self._tail is not None:
-            if self._tail[1].is_allocated():
+            if self._tail[1] is not self._keep_buf and self._tail[1].is_allocated():  # (pone D5: the keep buffer stays)
                 dealloc(self._tail[1])
             self._tail = None
 
@@ -1272,6 +1308,8 @@ class TtWindowCache:
             self._pending = None
             return pend[1]
         tail = self._tail
+        if tail is not None and tail[0] == start and n == WINDOW and tail[1] is self._keep_buf:
+            return ttnn.clone(self._keep_buf, memory_config=DRAM)  # (pone D5: the caller frees what it gets)
         if tail is not None and tail[0] == start and n == WINDOW:  # GLUE_FOLD=on: the previous chunk's last rows
             s = tail[1].shape[-2]
             return ttnn.slice(
@@ -1409,6 +1447,9 @@ class TtWindowCache:
     def free(self) -> None:
         """Frees the tensor only when it is the cache's own (never the engine's)."""
         self._drop_tail()
+        if self._keep_buf is not None and self._keep_buf.is_allocated():
+            dealloc(self._keep_buf)
+        self._keep_buf = None
         self.missing = None
         if self._tail_buf is not None and self._tail_buf.is_allocated():
             dealloc(self._tail_buf)

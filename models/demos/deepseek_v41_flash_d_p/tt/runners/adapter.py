@@ -328,6 +328,10 @@ class DS41PrefillRuntime:
             self.last_out = h
         else:
             model.free(h)
+        from ..settings import settings
+
+        if settings.get("TRACE_SAFE") == "on":  # pone D1/D2/D4/D5: nothing of the chunk outlives it (rel7 replays in between)
+            model.end_chunk(st)
 
     def _acks_only(self, st, slot, start, end, cap, sink, d2h, metadata_msg) -> None:
         """PREFILL_END=cap (P.49), a chunk with no position below cap (the request's last chunk, its whole range in
