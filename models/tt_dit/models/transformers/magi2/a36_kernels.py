@@ -37,7 +37,8 @@ ALL_SET = ("swiglu", "gate", "qk", "coefres", "router2", "postv2", "router4")
 # which after 40 layers' routing gave PCC 0.986 vs off in the pass, and no measurable gain
 # rte: route()'s sigmoid and bias add in the router kernel's epilogue (router2 / router4)
 # fincoef: the post-stats finish op and the coefficient pass (mhc_coef) as one op (mhc_stats.mhc_fincoef)
-NEW_SET = ("nrs", "hsk", "skq", "rtw", "emb", "rte", "fincoef")
+# coef3: the coefficient pass (and coefres) on the multi-modality layers too (select_rows in the kernel)
+NEW_SET = ("nrs", "hsk", "skq", "rtw", "emb", "rte", "fincoef", "coef3")
 A36 = {k: os.environ.get(f"MAGI2_A36_{k.upper()}", "1" if _ALL and k in ALL_SET else "0") == "1"
        for k in ALL_SET + NEW_SET + ("postpair", "dm", "pmss")}  # fmt: skip
 CHECKED: dict = {}  # (name, shape key) -> bitwise equal to the ttnn chain on the first call

@@ -431,38 +431,49 @@ def coef_res_consts(device_put, inv_dim: float, eps: float, scale, bias, factor,
     return device_put(t.view(1, 1, 32, COEF_RES_CONSTS * TILE))
 
 
-def mhc_coef(ss: ttnn.Tensor, p: ttnn.Tensor, consts: ttnn.Tensor, res: bool = False):
+def mhc_coef(ss: ttnn.Tensor, p: ttnn.Tensor, consts: ttnn.Tensor, res: bool = False, masks=None, width: int = 0):
     """PreviewLayer._h's tail and _hp in one generic_op: ss [1, 1, R, 1] fp32, p [1, 1, R, W <= 32] fp32 ->
     (h = p * rsqrt(ss / dim + eps) fp32, hp = bf16(sigmoid(h * scale + bias) * factor)), both [1, 1, R, W].
     res (a36; consts from coef_res_consts): also hr [1, 1, R, 32] fp32 = MHCSinkhorn's logits pad(h[:, 8:24]) *
-    res_scale + res_bias (columns 16-31 zero): (h, hp, hr)."""
-    for t in (ss, p, consts):
+    res_scale + res_bias (columns 16-31 zero): (h, hp, hr).
+    masks (a36 "coef3"): M fp32 [1, 1, R, 1] 0/1 row masks; p [1, 1, R, M * 32] holds one block per modality and the
+    kernel first selects as select_rows (sum_m p_m * mask_m, the same fp32 ops); h / hp [1, 1, R, width]."""
+    nm = len(masks) if masks is not None else 0
+    for t in (ss, p, consts) + tuple(masks or ()):
         assert t.dtype == ttnn.float32 and t.layout == ttnn.TILE_LAYOUT and not t.memory_config().is_sharded()
     rp = p.padded_shape[-2]
-    assert p.padded_shape[-1] == TILE and ss.padded_shape[-2] == rp and rp % TILE == 0, (p.padded_shape, ss.padded_shape)
+    assert p.padded_shape[-1] == TILE * max(1, nm) and ss.padded_shape[-2] == rp and rp % TILE == 0, (
+        p.padded_shape, ss.padded_shape)  # fmt: skip
+    assert nm in (0, 1, 2, 3) and all(m.padded_shape[-2] == rp for m in masks or ()), nm
     nc = COEF_RES_CONSTS if res else COEF_CONSTS
     assert consts.padded_shape[-1] == nc * TILE, consts.padded_shape
     device, mem = p.device(), p.memory_config()
-    h = ttnn.allocate_tensor_on_device(p.shape, ttnn.float32, ttnn.TILE_LAYOUT, device, mem)
-    hp = ttnn.allocate_tensor_on_device(p.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, mem)
+    oshape = ttnn.Shape([1, 1, p.shape[-2], width]) if nm else p.shape
+    h = ttnn.allocate_tensor_on_device(oshape, ttnn.float32, ttnn.TILE_LAYOUT, device, mem)
+    hp = ttnn.allocate_tensor_on_device(oshape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, mem)
     hr = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, p.shape[-2], TILE]), ttnn.float32, ttnn.TILE_LAYOUT, device,
                                         mem) if res else None  # fmt: skip
     outs = (h, hp, hr) if res else (h, hp)
     rt = rp // TILE
-    key = ("coef", id(device), rt) + tuple(t.memory_config().buffer_type for t in (ss, p, consts) + outs)
+    mlist = (list(masks) * 3)[:3] if nm else []
+    key = ("coef", id(device), rt) + tuple(t.memory_config().buffer_type for t in (ss, p, consts) + outs) + (
+        (("sel", nm),) if nm else ())
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
         _, cores = _plan(rt, grid)
         wd = _work_defines(rt, grid)
-        cbs = [_cb(CB_CIN, 4, ttnn.float32, F32_TILE, cores), _cb(CB_CC, nc, ttnn.float32, F32_TILE, cores),
+        cbs = [_cb(CB_CIN, 2 * (1 + 2 * nm) if nm else 4, ttnn.float32, F32_TILE, cores),
+               _cb(CB_CC, nc, ttnn.float32, F32_TILE, cores),
                _cb(CB_CRS, 2, ttnn.float32, F32_TILE, cores), _cb(CB_CH, 2, ttnn.float32, F32_TILE, cores),
                _cb(CB_CHP, 2, ttnn.bfloat16, BF16_TILE, cores)]  # fmt: skip
         if res:
             cbs.append(_cb(CB_CHR, 2, ttnn.float32, F32_TILE, cores))
             wd = wd + [("COEF_RES", "1")]
+        if nm:
+            wd = wd + [("COEF_SEL", str(nm))]
         reader_ct = [CB_CIN, CB_CC, nc]
-        for t in (ss, p, consts):
+        for t in (ss, p, consts) + tuple(mlist):
             reader_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
         writer_ct = [CB_CH, CB_CHP] + ([CB_CHR] if res else []) + ttnn.TensorAccessorArgs(h).get_compile_time_args()
         writer_ct += ttnn.TensorAccessorArgs(hp).get_compile_time_args()
@@ -477,7 +488,8 @@ def mhc_coef(ss: ttnn.Tensor, p: ttnn.Tensor, consts: ttnn.Tensor, res: bool = F
         kernels = [
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_mhc_coef.cpp"), core_ranges=cores,
                                   compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
-                                  common_runtime_args=[0, 0, 0], config=ttnn.ReaderConfigDescriptor(), defines=wd),
+                                  common_runtime_args=[0] * (6 if nm else 3), config=ttnn.ReaderConfigDescriptor(),
+                                  defines=wd),
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_coef.cpp"), core_ranges=cores,
                                   compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
                                   common_runtime_args=[0, 0] + ([0] if res else []),
@@ -489,9 +501,10 @@ def mhc_coef(ss: ttnn.Tensor, p: ttnn.Tensor, consts: ttnn.Tensor, res: bool = F
         phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | ((0x6D686344 if res else 0x6D686314) << 32)
         hit = _PROGRAMS[key] = (kernels, cbs, phash)
     kernels, cbs, phash = hit
-    kernels[0].common_runtime_args = [ss.buffer_address(), p.buffer_address(), consts.buffer_address()]
+    kernels[0].common_runtime_args = [ss.buffer_address(), p.buffer_address(), consts.buffer_address()] + [
+        m.buffer_address() for m in mlist]
     kernels[1].common_runtime_args = [t.buffer_address() for t in outs]
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
     program.custom_program_hash = phash
-    ttnn.generic_op([ss, p, consts, *outs], program)
+    ttnn.generic_op([ss, p, consts, *mlist[:nm], *outs], program)
     return outs

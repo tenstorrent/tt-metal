@@ -38,6 +38,33 @@ void kernel_main() {
     }
     noc.async_read_barrier();
     cbc.push_back(NC);
+#if COEF_SEL
+    // a36 "coef3": p holds COEF_SEL modality blocks (one tile each, pages r * COEF_SEL + m) and the masks follow
+    // (fp32 [R, 1], common args 3 ...): CB_IN = ss, p_0 .. p_{M-1}, mask_0 .. mask_{M-1} per row tile
+    constexpr uint32_t M = COEF_SEL;
+    constexpr auto m0_args = TensorAccessorArgs<c_args.next_compile_time_args_offset()>();
+    constexpr auto m1_args = TensorAccessorArgs<m0_args.next_compile_time_args_offset()>();
+    constexpr auto m2_args = TensorAccessorArgs<m1_args.next_compile_time_args_offset()>();
+    const auto s_m0 = TensorAccessor(m0_args, get_common_arg_val<uint32_t>(3));
+    const auto s_m1 = TensorAccessor(m1_args, get_common_arg_val<uint32_t>(4));
+    const auto s_m2 = TensorAccessor(m2_args, get_common_arg_val<uint32_t>(5));
+    for (uint32_t r = start; r < start + count; ++r) {
+        cbin.reserve_back(1 + 2 * M);
+        noc.async_read(s_ss, cbin, page, {.page_id = r}, {.offset_bytes = 0});
+        for (uint32_t m = 0; m < M; ++m) {
+            noc.async_read(s_p, cbin, page, {.page_id = r * M + m}, {.offset_bytes = (1 + m) * page});
+        }
+        noc.async_read(s_m0, cbin, page, {.page_id = r}, {.offset_bytes = (1 + M) * page});
+        if constexpr (M > 1) {
+            noc.async_read(s_m1, cbin, page, {.page_id = r}, {.offset_bytes = (2 + M) * page});
+        }
+        if constexpr (M > 2) {
+            noc.async_read(s_m2, cbin, page, {.page_id = r}, {.offset_bytes = (3 + M) * page});
+        }
+        noc.async_read_barrier();
+        cbin.push_back(1 + 2 * M);
+    }
+#else
     for (uint32_t r = start; r < start + count; ++r) {
         cbin.reserve_back(2);
         noc.async_read(s_ss, cbin, page, {.page_id = r}, {.offset_bytes = 0});
@@ -45,4 +72,5 @@ void kernel_main() {
         noc.async_read_barrier();
         cbin.push_back(2);
     }
+#endif
 }

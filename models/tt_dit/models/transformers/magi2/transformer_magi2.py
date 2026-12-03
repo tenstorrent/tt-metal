@@ -1648,9 +1648,11 @@ class PreviewLayer(Module):
         if ss is None:
             ss = sumsq(s)
             p = matmul(s, phi_f, dtype=ttnn.float32, compute=self.compute)
-        if norm.num_modality == 1 and LAYERFUSE["on"] and LAYERFUSE["coef"] and self.fused_mix and MHC_COEF["on"]:
+        sel = (norm.num_modality > 1 and a36k.A36["coef3"] and masks is not None
+               and p.padded_shape[-1] == 32 * norm.num_modality)  # fmt: skip
+        if (norm.num_modality == 1 or sel) and LAYERFUSE["on"] and LAYERFUSE["coef"] and self.fused_mix and MHC_COEF["on"]:
             where = "attn" if phi is self.mhc_phi_fused_attn else "mlp"
-            got = self._coef_fused(ss, p, where)
+            got = self._coef_fused(ss, p, where, list(masks)[: norm.num_modality] if sel else None)
             if got is not None:
                 return got
         ms = ttnn.multiply(ss, 1.0 / norm.dim)
@@ -1689,10 +1691,23 @@ class PreviewLayer(Module):
             hit = self.affine[where]["rows"] = tuple(self.layout.replicated(t) for t in (scale, bias, factor))
         return hit
 
-    def _coef_fused(self, ss: ttnn.Tensor, p: ttnn.Tensor, where: str) -> ttnn.Tensor | None:
+    def _coef_fused(self, ss: ttnn.Tensor, p: ttnn.Tensor, where: str, masks=None) -> ttnn.Tensor | None:
         """h and hp by mhc_coef (one generic_op instead of _h's 4 tail ops and _hp's 5); hp kept for _hp. On the first
-        call per shape, checked bitwise against the ttnn ops (switched off for good if they differ). None: not used."""
+        call per shape, checked bitwise against the ttnn ops (switched off for good if they differ). None: not used.
+        masks (a36 "coef3", multi-modality layers): p holds one block per modality, selected in the kernel."""
         norm = self.mhc_norm
+        nw = self.mhc_phi_fused_attn.data.shape[-1]
+        sel = dict(masks=masks, width=nw) if masks is not None else {}
+
+        def off(e=None):  # a failure switches off coef3 only (multi-modality), else the whole coefficient pass
+            if masks is not None:
+                a36k.A36["coef3"] = False
+            else:
+                LAYERFUSE["coef"] = False
+            if e is not None:
+                logger.warning(f"mhc_coef{' (coef3)' if masks is not None else ''} failed, using the ttnn ops: "
+                               f"{type(e).__name__}: {e}")  # fmt: skip
+
         try:
             consts = self.affine[where].get("coef_consts")
             if consts is None:
@@ -1722,35 +1737,42 @@ class PreviewLayer(Module):
                         rc = self.affine[where]["coef_res_consts"] = coef_res_consts(
                             self.layout.replicated, 1.0 / norm.dim, norm.eps, scale, bias, factor, sk.scale,
                             host(sk.bias)[: n * n], off=2 * n)  # fmt: skip
-                    h, hp, hr = mhc_coef(ss, p, rc, res=True)
+                    h, hp, hr = mhc_coef(ss, p, rc, res=True, **sel)
                 except Exception as e:  # noqa: BLE001 - the plain coefficient pass from then on
+                    if masks is not None:
+                        raise
                     a36k.A36["coefres"] = False
                     hr = None
                     logger.warning(f"a36 coefres failed, using mhc_coef: {type(e).__name__}: {e}")
             if hr is None:
-                h, hp = mhc_coef(ss, p, consts)
-            key = tuple(p.padded_shape)
+                h, hp = mhc_coef(ss, p, consts, **sel)
+            key = tuple(p.padded_shape) + (("sel",) if masks is not None else ())
             if key not in _COEF_CHECKED:
                 rs = ttnn.rsqrt(ttnn.add(ttnn.multiply(ss, 1.0 / norm.dim), norm.eps))
-                h_ref = ttnn.multiply(p, rs)
+                if masks is not None:
+                    r = p.shape[2]
+                    p_sel = select_rows([ttnn.slice(p, [0, 0, 0, 32 * m], [1, 1, r, 32 * m + nw])
+                                         for m in range(len(masks))], masks)  # fmt: skip
+                    h_ref = ttnn.multiply(p_sel, rs)
+                else:
+                    h_ref = ttnn.multiply(p, rs)
                 sc, bi, fa = self._coef_rows(where)
                 hp_ref = to_bf16(ttnn.multiply(ttnn.sigmoid(ttnn.add(ttnn.multiply(h_ref, sc), bi)), fa))
                 dev = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[0])  # noqa: E731
-                r, w_ = p.shape[2], p.shape[-1]
+                r, w_ = p.shape[2], (nw if masks is not None else p.shape[-1])
                 same_h = bool((dev(h).float()[..., :r, :w_].view(torch.int32) ==
                                dev(h_ref).float()[..., :r, :w_].view(torch.int32)).all())  # fmt: skip
                 same_hp = bool((dev(hp)[..., :r, :w_].view(torch.int16) == dev(hp_ref)[..., :r, :w_].view(torch.int16)).all())
                 _COEF_CHECKED[key] = same_h and same_hp
                 logger.info(f"mhc_coef self-check {key}: h bitwise {same_h}, hp bitwise {same_hp}")
             if not _COEF_CHECKED[key]:
-                LAYERFUSE["coef"] = False
+                off()
                 return None
             self._coef_hp = (h, where, hp)
             self._coef_hr = (h, where, hr) if hr is not None else None
             return h
         except Exception as e:  # noqa: BLE001 - any rejection: the ttnn ops
-            LAYERFUSE["coef"] = False
-            logger.warning(f"mhc_coef failed, using the ttnn ops: {type(e).__name__}: {e}")
+            off(e)
             return None
 
     def _fincoef(self, pend: PendingStats, phi: Parameter) -> ttnn.Tensor | None:

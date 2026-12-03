@@ -2198,6 +2198,17 @@ def test_a36_kernels(mesh_device):
         same = [a36k.bitwise(a_, b_) for a_, b_ in zip(fc_fast, fc_ref)]
         results[f"fincoef[{rows}]"] = dict(bitwise=all(same), each=same)
         logger.info(f"A36 fincoef[{rows}]: {results[f'fincoef[{rows}]']}")
+        # coef3: the multi-modality coefficient pass (select_rows of the 3 projection blocks in the kernel, res)
+        modc = torch.randint(-1, 3, (rows,), generator=gen)
+        mkc = [dev((modc == k).float().view(rows, 1), ttnn.float32) for k in range(3)]
+        p3 = dev(torch.randn(rows, 96, generator=gen) * 30, ttnn.float32)
+
+        def coef3_ref():
+            sel_ = lm.select_rows([ttnn.slice(p3, [0, 0, 0, 32 * m_], [1, 1, rows, 32 * m_ + 24]) for m_ in range(3)],
+                                  mkc)  # fmt: skip
+            return mhc_coef(ss, sel_, c7, res=True)
+
+        cmp(f"coef3[{rows}]", lambda: mhc_coef(ss, p3, c7, res=True, masks=mkc, width=24), coef3_ref)
         # pmss: the pre mix with partial square sums (mix output bitwise), the norm from them (close, not bitwise)
         from models.tt_dit.models.transformers.magi2.mhc_mix import mhc_mix, mhc_mix_ss
 
