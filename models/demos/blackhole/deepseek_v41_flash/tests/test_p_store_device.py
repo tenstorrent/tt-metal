@@ -284,6 +284,16 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     d = _D(mesh_device)
     store = PS.PagedPStore(d, chunk_sizes=(CHUNK,))  # (persistent id tables: before any capture)
     store.warm()  # (every write program built with SKIP ids, nothing written: before any capture)
+    outs_a0 = None
+    if (
+        REBUILD and MODE != "mock"
+    ):  # (coordinator 12-03: a run A BEFORE the rebuild warm-up's gathers: CCL state vs the views)
+        monkeypatch.setenv("DS41_STORE", "slab")
+        settings.refresh()
+        sa0 = model.new_state(MAXSEQ)
+        outs_a0 = []
+        _run(model, tokens, sa0, outs=outs_a0)
+        sa0.free()
     kvcache = None
     if VIEW:  # (the replicated KV view, D1 (a): persistent + warmed before any capture)
         from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PVK
@@ -331,6 +341,20 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         sa = model.new_state(MAXSEQ)
         outs_a = []
         _run(model, tokens, sa, outs=outs_a)
+        if (
+            outs_a0 is not None
+        ):  # (run A after the rebuild warm-up vs run A before it: the same slab path, bit-equal unless CCL state broke)
+            p0 = [
+                float(torch.corrcoef(torch.stack([x.reshape(-1), y.reshape(-1)]))[0, 1])
+                for a, bb in zip(outs_a0, outs_a)
+                for x, y in zip(a, bb)
+            ]
+            res["run_a_after_warm_vs_before"] = dict(
+                bit_equal=all(torch.equal(x, y) for a, bb in zip(outs_a0, outs_a) for x, y in zip(a, bb)),
+                pcc_min=round(min(p0), 6),
+                per_chunk_chip=[round(x, 6) for x in p0],
+            )
+            logger.info(f"PSTORE {ID}: run A after the rebuild warm-up vs before: {res['run_a_after_warm_vs_before']}")
         ref = _slab_bytes(sa)
         sa.free()
     # ---- run B: the store
