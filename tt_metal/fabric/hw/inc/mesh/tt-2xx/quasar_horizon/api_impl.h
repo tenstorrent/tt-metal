@@ -244,6 +244,7 @@ FORCE_INLINE void fabric_unicast_noc_scatter_write(
     [[maybe_unused]] auto* _ph = packet_header;
     uint32_t src_offset = 0;
     const uint8_t chunk_count = noc_unicast_scatter_command_header.chunk_count;
+    ASSERT(chunk_count >= NOC_SCATTER_WRITE_MIN_CHUNKS && chunk_count <= NOC_SCATTER_WRITE_MAX_CHUNKS);
     for (uint8_t i = 0; i < chunk_count; ++i) {
         const uint16_t chunk_size = (i < static_cast<uint8_t>(chunk_count - 1))
                                         ? noc_unicast_scatter_command_header.chunk_size[i]
@@ -355,6 +356,13 @@ FORCE_INLINE void fabric_unicast_noc_scatter_write_with_state(
     CommandHeaderT noc_unicast_scatter_command_header,
     uint16_t packet_size_bytes) {
     [[maybe_unused]] auto* _ci = client_interface;
+    if constexpr (
+        has_flag(UpdateMask, UnicastScatterWriteUpdateMask::DstAddrs) ||
+        has_flag(UpdateMask, UnicastScatterWriteUpdateMask::ChunkSizes)) {
+        ASSERT(
+            noc_unicast_scatter_command_header.chunk_count >= NOC_SCATTER_WRITE_MIN_CHUNKS &&
+            noc_unicast_scatter_command_header.chunk_count <= NOC_SCATTER_WRITE_MAX_CHUNKS);
+    }
     if constexpr (has_flag(UpdateMask, UnicastScatterWriteUpdateMask::DstAddrs)) {
         packet_header->command_fields.unicast_scatter_write.chunk_count =
             noc_unicast_scatter_command_header.chunk_count;
@@ -362,15 +370,34 @@ FORCE_INLINE void fabric_unicast_noc_scatter_write_with_state(
             packet_header->command_fields.unicast_scatter_write.noc_address[i] =
                 noc_unicast_scatter_command_header.noc_address[i];
         }
+        for (uint8_t i = noc_unicast_scatter_command_header.chunk_count; i < NOC_SCATTER_WRITE_MAX_CHUNKS; ++i) {
+            packet_header->command_fields.unicast_scatter_write.noc_address[i] = 0;
+        }
     }
     if constexpr (has_flag(UpdateMask, UnicastScatterWriteUpdateMask::ChunkSizes)) {
-        for (uint8_t i = 0; i < static_cast<uint8_t>(noc_unicast_scatter_command_header.chunk_count - 1); ++i) {
-            packet_header->command_fields.unicast_scatter_write.chunk_size[i] =
-                noc_unicast_scatter_command_header.chunk_size[i];
+        [[maybe_unused]] size_t accumulated = 0;
+        const uint8_t chunk_size_count = static_cast<uint8_t>(noc_unicast_scatter_command_header.chunk_count - 1);
+        for (uint8_t i = 0; i < chunk_size_count; ++i) {
+            uint16_t chunk = noc_unicast_scatter_command_header.chunk_size[i];
+            ASSERT(chunk > 0);
+            accumulated += chunk;
+            packet_header->command_fields.unicast_scatter_write.chunk_size[i] = chunk;
+        }
+        if constexpr (has_flag(UpdateMask, UnicastScatterWriteUpdateMask::PayloadSize)) {
+            ASSERT(accumulated < packet_size_bytes);
+        }
+        for (uint8_t i = chunk_size_count; i < NOC_SCATTER_WRITE_MAX_CHUNKS - 1; ++i) {
+            packet_header->command_fields.unicast_scatter_write.chunk_size[i] = 0;
         }
     }
     if constexpr (has_flag(UpdateMask, UnicastScatterWriteUpdateMask::PayloadSize)) {
         packet_header->payload_size_bytes = packet_size_bytes;
+    }
+    if constexpr (
+        has_flag(UpdateMask, UnicastScatterWriteUpdateMask::DstAddrs) ||
+        has_flag(UpdateMask, UnicastScatterWriteUpdateMask::ChunkSizes)) {
+        packet_header->command_fields.unicast_scatter_write.chunk_encoding =
+            expand_encoding_to_all_chunks(NocScatterWriteChunkEncoding::CHUNK_ENCODING_UNICAST_WRITE);
     }
     const uint8_t n = packet_header->command_fields.unicast_scatter_write.chunk_count;
     const uint8_t dev_id = static_cast<uint8_t>(packet_header->dst_start_chip_id);
@@ -417,19 +444,46 @@ FORCE_INLINE void fabric_unicast_noc_scatter_write_set_state(
     packet_header->dst_start_chip_id = dst_dev_id;
     packet_header->dst_start_mesh_id = dst_mesh_id;
     packet_header->noc_send_type = tt::tt_fabric::NOC_UNICAST_SCATTER_WRITE;
+    if constexpr (
+        has_flag(UpdateMask, UnicastScatterWriteUpdateMask::DstAddrs) ||
+        has_flag(UpdateMask, UnicastScatterWriteUpdateMask::ChunkSizes)) {
+        ASSERT(
+            command_header.chunk_count >= NOC_SCATTER_WRITE_MIN_CHUNKS &&
+            command_header.chunk_count <= NOC_SCATTER_WRITE_MAX_CHUNKS);
+    }
     if constexpr (has_flag(UpdateMask, UnicastScatterWriteUpdateMask::DstAddrs)) {
         packet_header->command_fields.unicast_scatter_write.chunk_count = command_header.chunk_count;
         for (uint8_t i = 0; i < command_header.chunk_count; ++i) {
             packet_header->command_fields.unicast_scatter_write.noc_address[i] = command_header.noc_address[i];
         }
+        for (uint8_t i = command_header.chunk_count; i < NOC_SCATTER_WRITE_MAX_CHUNKS; ++i) {
+            packet_header->command_fields.unicast_scatter_write.noc_address[i] = 0;
+        }
     }
     if constexpr (has_flag(UpdateMask, UnicastScatterWriteUpdateMask::ChunkSizes)) {
-        for (uint8_t i = 0; i < static_cast<uint8_t>(command_header.chunk_count - 1); ++i) {
-            packet_header->command_fields.unicast_scatter_write.chunk_size[i] = command_header.chunk_size[i];
+        [[maybe_unused]] size_t accumulated = 0;
+        const uint8_t chunk_size_count = static_cast<uint8_t>(command_header.chunk_count - 1);
+        for (uint8_t i = 0; i < chunk_size_count; ++i) {
+            uint16_t chunk = command_header.chunk_size[i];
+            ASSERT(chunk > 0);
+            accumulated += chunk;
+            packet_header->command_fields.unicast_scatter_write.chunk_size[i] = chunk;
+        }
+        if constexpr (has_flag(UpdateMask, UnicastScatterWriteUpdateMask::PayloadSize)) {
+            ASSERT(accumulated < packet_size_bytes);
+        }
+        for (uint8_t i = chunk_size_count; i < NOC_SCATTER_WRITE_MAX_CHUNKS - 1; ++i) {
+            packet_header->command_fields.unicast_scatter_write.chunk_size[i] = 0;
         }
     }
     if constexpr (has_flag(UpdateMask, UnicastScatterWriteUpdateMask::PayloadSize)) {
         packet_header->payload_size_bytes = packet_size_bytes;
+    }
+    if constexpr (
+        has_flag(UpdateMask, UnicastScatterWriteUpdateMask::DstAddrs) ||
+        has_flag(UpdateMask, UnicastScatterWriteUpdateMask::ChunkSizes)) {
+        packet_header->command_fields.unicast_scatter_write.chunk_encoding =
+            expand_encoding_to_all_chunks(NocScatterWriteChunkEncoding::CHUNK_ENCODING_UNICAST_WRITE);
     }
 }
 
