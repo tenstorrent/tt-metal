@@ -816,6 +816,17 @@ def test_preview_layer_profile(mesh_device):
         profiled_forward("cs_")
         logger.info(f"PROFILED colsplit {dict(tm_mod.COLSPLIT)}")
         tm_mod.COLSPLIT.update(saved)
+    # MAGI2_PROF_LP=1: the same window again in the low-precision configuration (MAGI2_LP_* / MAGI2_LP_SPEC), lp_layer*
+    # (PROF_WINDOWS="layer1 layer2 lp_layer1 lp_layer2")
+    if os.environ.get("MAGI2_PROF_LP") == "1":
+        model.set_low_precision(**model.low_precision_env())
+        model(seq, rows, tv, ta, 500.0)  # compile / bf8 expert weights
+        model(seq, rows, tv, ta, 500.0)
+        ttnn.synchronize_device(mesh_device)
+        ttnn.ReadDeviceProfiler(mesh_device)
+        time.sleep(1.0)
+        profiled_forward("lp_")
+        logger.info(f"PROFILED low precision {model.low_precision}")
 
 
 @MESH
