@@ -57,3 +57,18 @@ The 2:1 cadence would put a perf refinement after the generality refinements. No
 - `eval/prompts/perf_rules.txt` says to "measure only cells of more than 32 tiles … this overrides any other instruction". Every g6_fill cell is at most 16 tiles, the PERF FOCUS `[512]` (`LOOSE_CASES[0]`) included.
 - A perf refinement without a measurable device-ns gate is not a refinement.
 - verification_report.md (H3, Recommendations) records the conflict with the PERF FOCUS flag and the levers that are ready to file if the eval owners exempt this op from the threshold.
+
+### [ ] Refinement 2 — g6_fill answers every ttnn.fill call itself (no native fallback)
+
+**Type**: feature
+
+**Goal**: `g6_fill` must take every call that ttnn's own unit tests make to `ttnn.fill` and return what `ttnn.fill` returns (values, shape, padded shape, dtype, layout, memory config, tensor topology), with its own program(s), and never by running `ttnn.fill` or another native ttnn op. The first measurement (run r19, native fallback switched off) found 26 of 26 calls refused, in 1 different reasons; they are listed with their counts in `ttnn_unit_test_refusals.md` in this op's folder. Today the public `g6_fill` entry point only looks complete because it falls back to `ttnn.fill` when its strict entry point (`_g6_fill_strict`) refuses.
+
+**Task**: read `ttnn_unit_test_refusals.md` and ttnn's tests for the op (`tests/ttnn/unit_tests/operations/**/test_*fill*.py` and every other test that calls `ttnn.fill`), then widen the op until none of those calls is refused: every dtype, layout, rank, shape, memory placement (interleaved, sharded, DRAM, L1), argument and keyword form that ttnn's tests use. Widen SUPPORTED in the contract and the golden suite (cases that are expected refusals today become supported cases with bit-exact or tolerance checks as ttnn's tests do). Where ttnn returns a view or the input itself (no device program), return the same. Keep every case that is faster than stock faster than stock; a new path must be as fast as stock or faster on the production scenarios of the models, and the flagged perf case must not regress. Then remove the native fallback: the public `g6_fill` is the strict entry point (delete `NATIVE_FALLBACK`, `FALLBACK_CALLS` and the `ttnn.fill` call).
+
+**Done when**:
+- A new unit test `test_g6_fill_ttnn_calls.py` replays every call form of `ttnn_unit_test_refusals.md` (shape, dtype, layout, memory config, arguments) and compares with `ttnn.fill` run on the same input; it fails before the change and passes after.
+- The golden suite and the unit tests of `g6_fill` pass on healthy chips (reset the chips first).
+- The module has no fallback: `grep -n "ttnn\.fill(" ttnn/ttnn/operations/g6_fill/*.py` finds no call of the native op, and `NATIVE_FALLBACK` is gone.
+- ttnn's own unit tests that call `ttnn.fill` pass with the shim that switches `ttnn.fill` to `g6_fill` and every call is answered by `g6_fill` (the shim counts refusals; zero allowed).
+- The A/B against stock on the production scenarios shows no case that was faster before and is slower now; list the cases that tie or lose in the changelog.
