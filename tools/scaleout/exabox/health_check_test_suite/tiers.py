@@ -579,7 +579,7 @@ def stage_config(text: str) -> dict:
         bp = cfg.pop("busbar_parts")
         mode, knobs = (bp, {}) if isinstance(bp, str) else (bp.get("mode"), bp) if isinstance(bp, dict) else (None, {})
         if mode == "smoke":
-            cfg["smoke"] = True
+            cfg.setdefault("smoke", True)
         if "busbar_steps" in cfg or not isinstance(mode, str) or mode not in BUSBAR_STEPS:
             bad.append(
                 f"busbar_parts (one of {', '.join(BUSBAR_STEPS)}, or an object of its mode and knobs; not with busbar_steps)"

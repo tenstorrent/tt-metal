@@ -70,7 +70,12 @@ from ub0_repro import heavy_dram_bytes, heavy_op  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--rows-n", type=int, default=4)
-ap.add_argument("--calib-reps", type=int, default=3, help="synchronized launches per part in the rate calibration (the minimum is kept)")
+ap.add_argument(
+    "--calib-reps",
+    type=int,
+    default=3,
+    help="synchronized launches per part in the rate calibration (the minimum is kept)",
+)
 ap.add_argument("--cols-n", type=int, default=8)
 SCHED, GAP = cs.schedule()  # the ramp, or FLEET_CHUNK_MIN / FLEET_GAP_S
 ap.add_argument(

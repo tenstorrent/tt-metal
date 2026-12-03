@@ -82,7 +82,9 @@ class BusbarCase(SensorCase):
         phase = Phase(name="busbar")
         pin = getattr(self, "pinpoint", [])
         with mock.patch.object(busbar, "numeric_pinpoint", lambda *a, **k: pin):  # the pinpoint opens the devices
-            busbar.run_busbar(self.dir, steps, phase, sensors.Bmc(), hook, False, self.dir / "logs", self.sys, 0.02, **kw)
+            busbar.run_busbar(
+                self.dir, steps, phase, sensors.Bmc(), hook, False, self.dir / "logs", self.sys, 0.02, **kw
+            )
         return phase, {c.name: c for c in phase.checks}
 
 
