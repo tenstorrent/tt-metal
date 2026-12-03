@@ -41,6 +41,7 @@ from helpers.test_variant_parameters import (
     DEST_SYNC,
     LOOP_FACTOR,
     MATH_FIDELITY,
+    MATMUL_KERNEL_BROADCAST,
     MATMUL_RECONFIG_AFTER_INIT,
     NUM_FACES,
     PERF_RUN_TYPE,
@@ -229,6 +230,44 @@ def test_matmul_unpack_step(formats, in1_format, dims, reconfig_after_init):
     sentinel are checked. With reconfig_after_init, the init runs while the tile-size GPRs still hold
     another op's tile size and a srca/srcb reconfig between it and the execute sets the real ones.
     """
+    _run_matmul_unpack_step(formats, in1_format, dims, reconfig_after_init, (0, 0))
+
+
+@blackhole_only
+@parametrize(
+    formats=input_output_formats([DataFormat.Float16_b]),
+    in1_format=[DataFormat.Float16_b, DataFormat.Bfp8_b],
+    dims=[(4, 1, 3), (1, 4, 3), (2, 3, 2)],
+    kernel_broadcast=[(1, 0), (0, 1)],
+)
+def test_matmul_unpack_step_kernel_broadcast(
+    formats, in1_format, dims, kernel_broadcast
+):
+    """test_matmul_unpack_step with kernel_broadcast_a or kernel_broadcast_b set to 1.
+
+    The broadcast operand is read from its tile 0 for every tile of the block: on its streamed path
+    the MOP leaves its base alone and the execute replays a pre-MOP sequence with no step load, on
+    its reused path the execute wraps the tile index. Both reuse_a and !reuse_a are run for each.
+    """
+    _run_matmul_unpack_step(formats, in1_format, dims, False, kernel_broadcast)
+
+
+def _broadcast_tile_0(src, dimensions, data_format):
+    """Operand stimulus with every 32x32 tile replaced by its tile 0.
+
+    Bfp8_b stimuli are already in tile order (the golden untilizes them); the others are row-major.
+    """
+    rows, cols = dimensions
+    tile_cnt = (rows // TILE_DIM) * (cols // TILE_DIM)
+    if data_format == DataFormat.Bfp8_b:
+        return src.flatten()[: TILE_DIM * TILE_DIM].repeat(tile_cnt)
+    tile_0 = src.reshape(rows, cols)[:TILE_DIM, :TILE_DIM]
+    return tile_0.repeat(rows // TILE_DIM, cols // TILE_DIM).flatten()
+
+
+def _run_matmul_unpack_step(
+    formats, in1_format, dims, reconfig_after_init, kernel_broadcast
+):
     formats = InputOutputFormat(formats.input, formats.output, in1_format)
     ct_dim, rt_dim, kt_dim = dims
     math_fidelity = MathFidelity.LoFi
@@ -246,9 +285,18 @@ def test_matmul_unpack_step(formats, in1_format, dims, reconfig_after_init):
         spec_B=spec,
     )
     matmul_dims = generate_tile_dims((input_A_dimensions, input_B_dimensions))
+    kernel_broadcast_a, kernel_broadcast_b = kernel_broadcast
     golden_tensor = get_golden_generator(MatmulGolden)(
-        src_A,
-        src_B,
+        (
+            _broadcast_tile_0(src_A, input_A_dimensions, formats.input_format)
+            if kernel_broadcast_a == 1
+            else src_A
+        ),
+        (
+            _broadcast_tile_0(src_B, input_B_dimensions, formats.input_format_B)
+            if kernel_broadcast_b == 1
+            else src_B
+        ),
         formats.output_format,
         math_fidelity,
         input_A_dimensions=input_A_dimensions,
@@ -275,6 +323,7 @@ def test_matmul_unpack_step(formats, in1_format, dims, reconfig_after_init):
             DEST_SYNC(),
             THROTTLE_LEVEL(),
             MATMUL_RECONFIG_AFTER_INIT(reconfig_after_init),
+            MATMUL_KERNEL_BROADCAST(kernel_broadcast_a, kernel_broadcast_b),
         ],
         runtimes=[
             NUM_FACES(),

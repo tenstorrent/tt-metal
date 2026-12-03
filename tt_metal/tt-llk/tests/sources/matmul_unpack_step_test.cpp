@@ -9,6 +9,8 @@
 //     registers are filled with the garbage another op (8-bit tilize, custom_mm) would leave there, and with
 //     MATMUL_RECONFIG_AFTER_INIT the tile sizes only become right through a srca/srcb reconfig between the init
 //     and the execute;
+//   - with MATMUL_KERNEL_BROADCAST_A/B == 1, that operand is read from its tile 0 throughout: the MOP leaves its
+//     base alone and the execute replays a pre-MOP sequence without its step load;
 //   - the MOP must not round-trip through an unpack GPR (RDCFG -> ADDDMAREG -> WRCFG races on RDCFG): TMP0 is
 //     seeded with a sentinel after the init and read back after the last MOP.
 //
@@ -85,17 +87,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     TTI_WRCFG(p_gpr_unpack::TMP0, p_cfg::WRCFG_32b, SCRATCH_SEC1_val_ADDR32);
     TTI_NOP;
 
-    _llk_unpack_AB_matmul_init_<>(
-        0 /* transpose */,
-        CT_DIM,
-        RT_DIM,
-        KT_DIM,
-        FACE_R_DIM,
-        FACE_R_DIM,
-        num_faces_B,
-        num_faces_A,
-        false /* unpA_partial_face */,
-        false /* unpB_partial_face */);
+    _llk_unpack_AB_matmul_init_<MATMUL_KERNEL_BROADCAST_A, MATMUL_KERNEL_BROADCAST_B>(
+        0 /*transpose*/, CT_DIM, RT_DIM, KT_DIM, FACE_R_DIM, FACE_R_DIM, num_faces_B, num_faces_A, false /*unpA_partial_face*/, false /*unpB_partial_face*/);
 
     if constexpr (MATMUL_RECONFIG_AFTER_INIT)
     {
@@ -111,15 +104,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     for (std::uint32_t j = 0; j < KT_DIM; j++)
     {
-        _llk_unpack_AB_matmul_<>(
+        _llk_unpack_AB_matmul_<MATMUL_KERNEL_BROADCAST_A, MATMUL_KERNEL_BROADCAST_B>(
             L1_ADDRESS(buffer_A[0]),
             L1_ADDRESS(buffer_B[0]),
             j,
             j * CT_DIM,
             TILE_SIZE_UNPACK_A,
             TILE_SIZE_UNPACK_B,
-            false /* unpA_partial_face */,
-            false /* unpB_partial_face */,
+            false /*unpA_partial_face*/,
+            false /*unpB_partial_face*/,
             CT_DIM,
             RT_DIM,
             KT_DIM);
@@ -153,13 +146,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
     _llk_math_matmul_init_<MATH_FIDELITY, THROTTLE_LEVEL>(
-        TILE_R_DIM, TILE_C_DIM, TILE_R_DIM, TILE_C_DIM, false /* partial face */, 0 /* transpose */, CT_DIM, RT_DIM);
+        TILE_R_DIM, TILE_C_DIM, TILE_R_DIM, TILE_C_DIM, false /*partial_face*/, 0 /*transpose*/, CT_DIM, RT_DIM);
     _llk_math_pack_sync_init_<dest_sync, is_fp32_dest_acc_en>();
 
     _llk_math_wait_for_dest_available_<dest_sync>();
     for (std::uint32_t j = 0; j < KT_DIM; j++)
     {
-        _llk_math_matmul_<MATH_FIDELITY, THROTTLE_LEVEL>(0 /* dest_index */, CT_DIM, RT_DIM);
+        _llk_math_matmul_<MATH_FIDELITY, THROTTLE_LEVEL>(0 /*dest_index*/, CT_DIM, RT_DIM);
     }
     _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
 
@@ -187,7 +180,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 
     _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(formats.pack_src, formats.pack_dst, TILE_SIZE_PACK);
-    _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(formats.pack_dst);
+    _llk_pack_init_wrapper_<PackMode::Default, false /*zero_output*/>(formats.pack_dst);
     _llk_pack_dest_init_<dest_sync, is_fp32_dest_acc_en>();
 
     _llk_packer_wait_for_math_done_();

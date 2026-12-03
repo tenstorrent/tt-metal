@@ -19,23 +19,30 @@ using namespace ckernel;
 using namespace ckernel::unpacker;
 
 // Instruction counts of the step loads below, which _llk_unpack_AB_matmul_mop_config_ records in the replay buffer.
+// Each must equal the number of instructions its helper issues, or every MOP REPLAY window shifts.
 constexpr std::uint32_t MATMUL_SRCA_STEP_LOAD_LEN = 2;
 constexpr std::uint32_t MATMUL_SRCB_STEP_LOAD_LEN = 3;
+// The STALLWAIT(STALL_UNPACK, TRISC_CFG) recorded after the step load, ahead of the MOP body.
+constexpr std::uint32_t MATMUL_TRISC_CFG_STALL_LEN = 1;
 
 /**
  * @brief Replay-buffer length of the sequence _llk_unpack_AB_matmul_ issues before each MOP: the streamed
  * operand's step load (none under kernel broadcast of that operand) and the unpack stall on TRISC config writes.
+ *
+ * @tparam kernel_broadcast_a: Tile count to wrap operand A around for kernel broadcast (0 = disabled).
+ * @tparam kernel_broadcast_b: Tile count to wrap operand B around for kernel broadcast (0 = disabled).
+ * @tparam reuse_a: Whether operand A is reused and operand B (SrcA) streamed (ct_dim >= rt_dim).
  */
 template <std::uint32_t kernel_broadcast_a, std::uint32_t kernel_broadcast_b, bool reuse_a>
 constexpr std::uint32_t _llk_unpack_AB_matmul_pre_mop_len_()
 {
     if constexpr (reuse_a)
     {
-        return (kernel_broadcast_b == 1 ? 0 : MATMUL_SRCA_STEP_LOAD_LEN) + 1;
+        return (kernel_broadcast_b == 1 ? 0 : MATMUL_SRCA_STEP_LOAD_LEN) + MATMUL_TRISC_CFG_STALL_LEN;
     }
     else
     {
-        return (kernel_broadcast_a == 1 ? 0 : MATMUL_SRCB_STEP_LOAD_LEN) + 1;
+        return (kernel_broadcast_a == 1 ? 0 : MATMUL_SRCB_STEP_LOAD_LEN) + MATMUL_TRISC_CFG_STALL_LEN;
     }
 }
 
@@ -44,6 +51,7 @@ constexpr std::uint32_t _llk_unpack_AB_matmul_pre_mop_len_()
  *
  * The matmul MOP advances the streamed SrcA base with CFGSHIFTMASK (base += SCRATCH_SEC0), so the step
  * is taken from TILE_SIZE_A as it is when this runs. @ref _llk_unpack_AB_matmul_ replays this before each MOP.
+ * @note Must issue exactly MATMUL_SRCA_STEP_LOAD_LEN instructions.
  */
 inline void _llk_unpack_AB_matmul_load_srca_step_()
 {
@@ -57,6 +65,7 @@ inline void _llk_unpack_AB_matmul_load_srca_step_()
  * The matmul MOP advances the streamed SrcB base with CFGSHIFTMASK (base += SCRATCH_SEC1), so the step
  * is taken from TILE_SIZE_B and KT_DIM as they are when this runs. @ref _llk_unpack_AB_matmul_ replays this
  * before each MOP.
+ * @note Must issue exactly MATMUL_SRCB_STEP_LOAD_LEN instructions.
  */
 inline void _llk_unpack_AB_matmul_load_srcb_step_()
 {
@@ -121,7 +130,7 @@ inline void _llk_unpack_AB_matmul_mop_config_(
                 {
                     _llk_unpack_AB_matmul_load_srca_step_();
                 }
-                // Stall unpacker until pending CFG writes from Trisc have completed
+                // Stall unpacker until pending CFG writes from Trisc have completed (MATMUL_TRISC_CFG_STALL_LEN instructions)
                 TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
 
                 if (unpA_partial_face)
@@ -248,7 +257,7 @@ inline void _llk_unpack_AB_matmul_mop_config_(
                 {
                     _llk_unpack_AB_matmul_load_srcb_step_();
                 }
-                // Stall unpacker until pending CFG writes from Trisc have completed
+                // Stall unpacker until pending CFG writes from Trisc have completed (MATMUL_TRISC_CFG_STALL_LEN instructions)
                 TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
 
                 if (unpB_partial_face)
@@ -545,11 +554,19 @@ inline void _llk_unpack_AB_matmul_(
         // MOP, not only the first, measured faster on Blackhole for calls with more than one MOP.
         if (reuse_a)
         {
-            TTI_REPLAY(0, (_llk_unpack_AB_matmul_pre_mop_len_<kernel_broadcast_a, kernel_broadcast_b, true>()), 0, 0);
+            TTI_REPLAY(
+                0 /*start_idx*/,
+                (_llk_unpack_AB_matmul_pre_mop_len_<kernel_broadcast_a, kernel_broadcast_b, true>()) /*len*/,
+                0 /*execute_while_loading*/,
+                0 /*load_mode*/);
         }
         else
         {
-            TTI_REPLAY(0, (_llk_unpack_AB_matmul_pre_mop_len_<kernel_broadcast_a, kernel_broadcast_b, false>()), 0, 0);
+            TTI_REPLAY(
+                0 /*start_idx*/,
+                (_llk_unpack_AB_matmul_pre_mop_len_<kernel_broadcast_a, kernel_broadcast_b, false>()) /*len*/,
+                0 /*execute_while_loading*/,
+                0 /*load_mode*/);
         }
 
         if (reuse_a)
