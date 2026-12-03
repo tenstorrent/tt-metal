@@ -727,16 +727,17 @@ public:
 
         // Width slices are whole tiles except the last, so a sliced conv sums rounded columns only when its output
         // width is ragged; checked on every slice, so the first one refuses before any slice runs.
-        const uint32_t output_width = std::get<1>(calculate_output_image_size(
+        const auto [output_height, output_width] = calculate_output_image_size(
             std::array<uint32_t, 2>{std::get<0>(input_shape), std::get<1>(input_shape)},
             kernel_size,
             stride,
             padding_n4,
-            dilation));
+            dilation);
+        const bool whole_output =
+            output_slice_start == IOShape{0, 0} && output_slice_end == IOShape{output_height, output_width};
         TT_FATAL(
             !epilogue_stats.has_value() || conv_config.output_layout != Layout::TILE ||
-                output_width % tt::constants::TILE_WIDTH == 0 ||
-                (input_slice_height == std::get<0>(input_shape) && input_slice_width == std::get<1>(input_shape)),
+                output_width % tt::constants::TILE_WIDTH == 0 || whole_output,
             "conv2d epilogue_stats: a sliced conv with {} output columns rounds its slices up to whole tiles and "
             "would sum the rounded columns; use an output width that is a multiple of {}",
             output_width,
