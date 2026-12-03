@@ -171,6 +171,10 @@ class _HostBook:
         self.calls = []  # (layer, ring attr or None, method, args)
         self.assign = {}  # (layer, attr) -> value relative to s0, or None
         self.versions = {}  # (src, cache attr) -> delta
+        # the kept tails (TtWindowCache._tail_blocks / _tail: (end position, a persistent buffer)): their positions relative to the
+        # chunk, re-keyed after a replay, else the next chunk's _kept() reads the capture's position (a different trace key, §11)
+        self.tails = {}  # (layer, attr) -> None (dropped) or (position - s0, the persistent buffer)
+        self._tails = []
         self._wrapped = []
         self._before = {}
         for i in layers:
@@ -185,6 +189,7 @@ class _HostBook:
                     self._wrap(r, "plan", i, rn)
             for a in ("rtail_end", "snap_cap"):
                 self._before[(i, a)] = getattr(c, a, None)
+            self._tails.append(i)
         self._vbefore = {}
         for src, cc in getattr(st, "compress", {}).items():
             for a in ("ckv", "index_k"):
@@ -221,6 +226,17 @@ class _HostBook:
             d = int(getattr(getattr(st.compress[src], a), "version")) - v0
             if d:
                 self.versions[(src, a)] = d
+        for i in self._tails:
+            c = st.window[i]
+            for a in ("_tail_blocks", "_tail"):
+                v = getattr(c, a, None)
+                persistent = (getattr(c, "_tail_buf", None), getattr(c, "_keep_buf", None))
+                if v is None:
+                    self.tails[(i, a)] = None
+                elif any(v[1] is b for b in persistent if b is not None):
+                    self.tails[(i, a)] = (int(v[0]) - self.s0, v[1])
+                else:  # (a chunk-allocated tail: never re-keyed; the next chunk reads its carry from the cache)
+                    self.tails[(i, a)] = None
         self._st = None
 
     _POS = {"plan": (1, 3), "skip": (0, 1), "computed": (0, 1), "_after_ring_write": (0,)}
@@ -240,6 +256,8 @@ class _HostBook:
         for (src, a), dv in self.versions.items():
             x = getattr(st.compress[src], a)
             x.version += dv
+        for (i, a), v in self.tails.items():
+            setattr(st.window[i], a, None if v is None else (v[0] + int(start), v[1]))
         model._kpf_start = None  # (P.76: consumed at the chunk's first engram wait)
         eng = getattr(model, "_engram_dev", None)
         share = getattr(model, "_engram_share", None) or {}

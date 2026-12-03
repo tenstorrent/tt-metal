@@ -138,7 +138,18 @@ def test_pone_store_trace(mesh_device, device_params, monkeypatch):
                 out[f"ring{i}"] = ttnn.to_torch(ttnn.get_device_tensors(r.t)[0]).clone()
         return out
 
+    chunk_keys = []  # (the trace key each chunk got: start -> its window carry pattern / class)
+    _key_of = rt._ptrace_key
+
+    def _rec_key(st_, start, *a, **k):
+        key = _key_of(st_, start, *a, **k)
+        chunk_keys.append((int(start), None if key is None else f"{key.kind}/{key.ring}/{key.bsel}/{key.win}"))
+        return key
+
+    rt._ptrace_key = _rec_key
+
     def run(name, rid):
+        chunk_keys.clear()
         tw = time.time()
         tm = P.prefill_store(rid, ids[: cap + 1], cap, store, user=user, size=size)
         ttnn.synchronize_device(md)
@@ -146,7 +157,7 @@ def test_pone_store_trace(mesh_device, device_params, monkeypatch):
         sn = snap()
         store.pool.release(int(user))
         store.pool.sync_page_table()
-        print(f"PONE_STRACE pass {name} {wall} ms a chunk (prefill_store {tm})", flush=True)
+        print(f"PONE_STRACE pass {name} {wall} ms a chunk (prefill_store {tm}); keys {chunk_keys}", flush=True)
         return sn, wall
 
     def bits(x):  # (bit patterns: NaN rows, e.g. never-written fp8 pool rows, compare equal to themselves)
@@ -296,7 +307,9 @@ def test_pone_store_trace(mesh_device, device_params, monkeypatch):
         import traceback
 
         rec["error"] = f"{type(e).__name__}: {str(e)[:800]}"
-        print("PONE_STRACE traceback\n" + "".join(traceback.format_exc().splitlines(keepends=True)[-60:]), flush=True)
+        tb = traceback.format_exc().splitlines(keepends=True)
+        print("PONE_STRACE traceback (head)\n" + "".join(tb[:40]), flush=True)
+        print("PONE_STRACE traceback\n" + "".join(tb[-60:]), flush=True)
     rec["trace_overlap"] = TOV.summary()
     print(f"PONE_STRACE {json.dumps(rec)}", flush=True)
     os.makedirs(OUT, exist_ok=True)

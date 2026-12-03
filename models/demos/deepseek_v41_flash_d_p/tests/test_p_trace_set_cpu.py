@@ -232,3 +232,42 @@ def test_runtime_size_lanes_swap_and_restore(expect_error):
         with rt.as_size(3072):
             pass
     assert rt._lane is None and rt.model == "m5120"
+
+
+def test_host_book_rekeys_kept_tails():
+    """§11 (chain_m1_46b st_lsave1024 [M .46]: at 1024 a cont chunk after a replay saw its kept tail at the capture's position, so
+    _win_sig gave a new key whose 'carry from the cache' programs were never warmed: TT_FATAL in the capture). The host book
+    re-keys TtWindowCache._tail_blocks / _tail (persistent buffers only) to the replay's chunk end; a chunk-allocated tail is
+    dropped (the next chunk reads its carry from the cache)"""
+    import types
+
+    from models.demos.deepseek_v41_flash_d_p.tt.runners import adapter as AD
+
+    tb, kb, tmp = object(), object(), object()
+
+    def cache():
+        return types.SimpleNamespace(
+            skip=lambda *a: None,
+            computed=lambda *a: None,
+            _after_ring_write=lambda *a: None,
+            ring=None,
+            pin=None,
+            rtail_end=None,
+            snap_cap=None,
+            _tail_blocks=None,
+            _tail=None,
+            _tail_buf=tb,
+            _keep_buf=kb,
+        )
+
+    st = types.SimpleNamespace(window={0: cache(), 1: cache()}, compress={})
+    book = AD._HostBook(st, [0, 1], 5120, 10240)
+    st.window[0]._tail_blocks, st.window[0]._tail = (10240, tb), (10240, kb)  # (the captured chunk keeps its tails)
+    st.window[1]._tail = (10240, tmp)  # (not a persistent buffer)
+    book.stop()
+    model = types.SimpleNamespace(_kpf_start=1, _engram_dev=None, _engram_share=None)
+    st2 = types.SimpleNamespace(window={0: cache(), 1: cache()}, compress={})
+    st2.window[1]._tail = (5120, tmp)
+    book.apply(model, st2, 20480, 25600)
+    assert st2.window[0]._tail_blocks == (25600, tb) and st2.window[0]._tail == (25600, kb)
+    assert st2.window[1]._tail is None and st2.window[1]._tail_blocks is None
