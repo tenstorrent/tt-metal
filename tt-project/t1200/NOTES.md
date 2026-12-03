@@ -295,3 +295,51 @@ Caps used (07:10 PST): blx04 jobs 5 of 10 submitted (417, 422 done; 435, 441, 44
 
 Next model run: as the list above (flips read by RULE.txt, TABLE.txt, page, notify with only what is new since
 06:23 PST, PROPOSAL.txt; then second seed, twins' ranking, CONCLUSION.txt, the leaf's delete, o425 receipt).
+
+## Run 4524 (07:13-07:30 PST 12-03): f1 names the setting
+
+- **f1 (blx04 job 435, ended 07:12 PST) 'changes' by RULE.txt.** ltx-rt 51a4e808fa4c set like main with only
+  `MINIMAX_H3_DYNAMIC_LENGTH=0`: banner-l mid 121, banner-r mid 120 (all-off 129 and 125); crops at frames 117-122
+  show the lettering fading over a shelf of plants; the difference video's banner windows read 7.6 / 8.4 in frames
+  100-160 against 1.4 / 1.5 before. Its record against job 422's: the same commit, noise, prompt, grid, pattern
+  dddddddd; only `MINIMAX_H3_DYNAMIC_LENGTH` differs (1 in job 422, 0 in job 435).
+- **Conclusion line so far: `a setting: MINIMAX_H3_DYNAMIC_LENGTH=0`** (the fixed-length, bucketed denoise path:
+  75666 tokens padded to 76800; the dynamic path pads to 75776). 'Code with no switch' is out (job 422 is main's
+  clip bit for bit). f2 and f3 can only add a second setting that is enough alone.
+- What the switch is, from the code (ltx-rt 51a4e808fa4c, `models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py`):
+  `_requested_dynamic_length` reads kwarg, then the environment, then the preset; `_PRESETS_BH[(4, 8)]` has
+  `"dynamic_length": True`, so dynamic length is the Blackhole 4x8 default on ltx-rt as on main. The fixed-length
+  path runs only when something sets `MINIMAX_H3_DYNAMIC_LENGTH=0` (or pins `trace_denoise`, `bucket_denoise`,
+  `bucket_ladder`). Pad rows are meant to be left out of attention by ring attention's `logical_n` (comment near
+  line 2092). The switch also moves matmul programs (`transformer_block_minimax_h3.py` `_mmrs_pin`, `_ff1_pins`):
+  fused pin M6 K4 N8 and FF blocks M6 K3 N16 with dynamic on; no fused pin and FF blocks M8 K6 N16 with it off.
+  Which of the two parts does it is not split (no job left in the cap for it).
+- Who sets it: `/home/smarton/fasth3/private/sulphur3/SWITCHES.txt` shows this project's 'as served' arms (jobs
+  154, 156, 192) and all-off arms (140, 142, 175, 176, 193, 226) all carry `LTX_TRACED=1 MINIMAX_H3_DYNAMIC_LENGTH=0`
+  at load. Sulphur's serving worker's own environment was not read (its checkout is hands off); this request as
+  served was never rendered.
+- Written: TABLE.txt (f1 row and evidence), PROPOSAL.txt ('proposal, not landed'), CONCLUSION.txt (interim, marked
+  not final), index.html (rows lm and f1, 8 videos). One `ttp notify` (normal) queued at 07:24 PST with only what is
+  new since 06:23 PST. o425 progress recorded at 07:25 PST.
+- Job status command that works here: `tt-device-mcp status -j <id>` (`ttp devq status blx04 <id>` says no runner).
+- Still running, model-free: chain a, chain b, the reads watcher (no rc file at 07:25 PST). Jobs 441 (f2) and 442
+  (f3) in line at 07:25 PST.
+
+Caps used (07:25 PST): blx04 jobs 5 of 10 submitted (417, 422, 435 done; 441, 442 in line); box time 2106 s of 5400
+by chain a's count (a job in line counts 600 s); flips 3 of 3; first-forward compares 0 of 2; notifies 2 of 3.
+/home free 369 G at 07:25 PST.
+
+Next model run (probe `sh tt-project/t1200/wait-flips.sh 3`):
+1. f2 and f3 by RULE.txt: record against job 422's line (only the one switch group differs), `read/fN-banner.txt`,
+   crops `tcrop/read/fN-*.jpg` at 117-124; fill the TABLE.txt rows; if one also 'changes', both settings are named
+   and each alone is said to be enough (CONCLUSION.txt, PROPOSAL.txt).
+2. Second seed (e42 main, d42 ours all off) by RULE.txt section 6; TABLE.txt lines.
+3. Chain b's `hf8-cause/authors-vs-device.txt`: ranking by section 5. The 'ours' twin is the all-off set, which
+   bundles the fixed-length path with accurate and hifi4: say so.
+4. Final CONCLUSION.txt (conclusion line, ruled out, sources and cards with settings beside what ran, copied from
+   `/home/smarton/fasth3/private/sulphur3/hf8-main/CONCLUSION.txt` lines 80-90, not checked, the AI-read sentence);
+   `page1200.py` with every row (lm, f1, f2, f3, e42, d42).
+5. The weight leaf's delete after the last render that needs it (ls, du, lsof; log time, path, G here); /home free
+   before and after; `ttp obligation receipt o425`.
+6. Follow-ups to name, not start: the fix decision (stop setting `MINIMAX_H3_DYNAMIC_LENGTH=0` for Sulphur 3 +
+   HyperFlow 8 renders and serving); a job that splits padded length from the matmul programs; main with the switch.
