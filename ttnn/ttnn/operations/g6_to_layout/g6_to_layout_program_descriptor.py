@@ -198,6 +198,12 @@ NOC_BAND_TO_TILE = (2, 2)
 # A ROW_MAJOR -> TILE program of at least this many bytes keeps the parity: its kernels run 1.5x slower on the band
 # (Panoptic 30 and 38, 4 and 16 MiB), and a long program hides the launch of its ranges better than a short one.
 NOC_BAND_TO_TILE_MIN_BYTES = 4 * 1024 * 1024
+# row_major_to_tile (bf16 output) with H % 32 != 0 or W % 32 != 0: True leaves the output's tile padding
+# unwritten (the writer stores only the live face rows of a short tile-row, Perf 5's to_tile_live_face_rows);
+# False (default) writes stock's zero padding like packer_tilize (the reader zeroes the stage's padding and the
+# writer stores whole tiles). ttnn.to_layout zero-fills it and ttnn's own tests read it back
+# (untilize_with_unpadding of the padded shape), so the default matches stock; True is the faster, parked form.
+TO_TILE_PADDING_UNWRITTEN = False
 _PARITY_TO_ROW = "xy:row"
 _PARITY_TO_TILE_SMALL = "xy:tile_small"
 # Which cores of a big ROW_MAJOR -> TILE program swap: "parity" (x + y odd: one core range per core), "rows" (y odd: one
@@ -213,7 +219,9 @@ def _swapped_core(x, y, pattern):
             west, east = band
             return int(NOC_SPLIT_DRAM_X - west <= x < NOC_SPLIT_DRAM_X + east)
         return (x + y) % 2
-    if pattern == NOC_SPLIT_CHECKERBOARD:  # a big ROW_MAJOR -> TILE program (the name is the one the tests and records use)
+    if (
+        pattern == NOC_SPLIT_CHECKERBOARD
+    ):  # a big ROW_MAJOR -> TILE program (the name is the one the tests and records use)
         if NOC_BIG_TILE_PATTERN == "rows":
             return y % 2
         if NOC_BIG_TILE_PATTERN == "rows2":
@@ -1014,15 +1022,18 @@ class G6ToLayoutProgram:
             assert reads.blocks_in_flight in (1, 2), reads.blocks_in_flight
             assert reads.blocks_in_flight == 1 or ROW_STAGE_DEPTH >= 3, ROW_STAGE_DEPTH
             assert reads.blocks_in_flight == 1 or plan.block_rows_tiles * TILE_HW <= _MAX_TRID_OUTSTANDING
+            # Whether the reader zeroes the stage's tile padding (and the writer stores whole tiles).
+            ragged = g.width % TILE_HW != 0 or g.height % TILE_HW != 0
+            zero_padding = bfp8_out or (ragged and not TO_TILE_PADDING_UNWRITTEN)
             reader_ct_args = geometry_ct_args + [
                 CB_ROW_STAGE,
-                int(bfp8_out),
+                int(zero_padding),
                 reads.gap,
                 reads.blocks_in_flight,
                 reads.burst,
                 int(reads.pace_by_bytes),
             ]
-            writer_ct_args = geometry_ct_args + [CB_TILE_BLOCK]
+            writer_ct_args = geometry_ct_args + [CB_TILE_BLOCK, int(zero_padding)]
             compute_source = "g6_to_layout_tilize_compute.cpp"
             compute_ct_args = geometry_ct_args + [CB_ROW_STAGE, CB_TILE_BLOCK]
         else:

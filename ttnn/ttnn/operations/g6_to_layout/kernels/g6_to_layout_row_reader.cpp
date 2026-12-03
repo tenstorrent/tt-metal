@@ -6,9 +6,10 @@
 // A block's tile-rows land in cb_row_stage as 32-row tile-rows (block_cols_tiles tile pages each),
 // the tilize input of the compute kernel: one read per live row carrying the block's live bytes of
 // that row. Per block: one reserve of the nominal block, one read barrier, one push.
-// condition_for_bfp8 (packer_tilize): when W % 16 != 0, before the push the group tails after each
-// row's last value are zeroed, and with W % 32 != 0 or H % 32 != 0 the rest of the tile padding too
-// (condition_block_for_bfp8), so the groups and the padding are those of stock's zero-padded tilize.
+// condition_for_bfp8 (packer_tilize, and row_major_to_tile with H or W not a multiple of 32 unless
+// TO_TILE_PADDING_UNWRITTEN: the output's tile padding is stock's zeros either way): when W % 16 != 0, before the push
+// the group tails after each row's last value are zeroed, and with W % 32 != 0 or H % 32 != 0 the rest of the tile
+// padding too (condition_block_for_bfp8), so the groups and the padding are those of stock's zero-padded tilize.
 // Otherwise (W % 16 == 0, and a bf16 output, row_major_to_tile) the reader
 // never touches the bytes, so its RISC needs no cache maintenance either.
 //

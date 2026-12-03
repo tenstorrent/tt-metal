@@ -216,13 +216,17 @@ def test_rejects_bfloat8_b_row_major(device, expect_error):
         g6_to_layout(ttnn_input, RM, dtype=ttnn.bfloat8_b)
 
 
-def test_rejects_rank_outside_2_to_4(device, expect_error):
-    ttnn_input = _to_device(_randn((1, 1, 1, 32, 32)), device)
-    with expect_error((ValueError, RuntimeError), "g6_to_layout"):
-        g6_to_layout(ttnn_input, RM)
+def test_rank_5_matches_stock(device):
+    """Refinement 7: any rank is taken (was refused outside 2..4)."""
+    torch_input = _randn((1, 1, 1, 32, 32))
+    ttnn_input = _to_device(torch_input, device)
+    out = g6_to_layout(ttnn_input, RM)
+    assert out.shape == ttnn_input.shape and out.layout == RM
+    assert torch.equal(ttnn.to_torch(out), torch_input)
 
 
-def test_rejects_sharded_memory_config(device, expect_error):
+def test_sharded_memory_config_matches_stock(device):
+    """Refinement 7: a sharded output memory_config is taken (was refused); stock gives the same tensor."""
     ttnn_input = _to_device(_randn((1, 32, 2560)), device)
     sharded = ttnn.MemoryConfig(
         ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
@@ -233,5 +237,7 @@ def test_rejects_sharded_memory_config(device, expect_error):
             ttnn.ShardOrientation.ROW_MAJOR,
         ),
     )
-    with expect_error((ValueError, RuntimeError), "g6_to_layout"):
-        g6_to_layout(ttnn_input, RM, memory_config=sharded)
+    out = g6_to_layout(ttnn_input, RM, memory_config=sharded)
+    ref = ttnn.to_layout(ttnn_input, RM, memory_config=sharded)
+    assert str(out.memory_config()) == str(ref.memory_config()) and out.shape == ref.shape
+    assert torch.equal(ttnn.to_torch(out), ttnn.to_torch(ref))

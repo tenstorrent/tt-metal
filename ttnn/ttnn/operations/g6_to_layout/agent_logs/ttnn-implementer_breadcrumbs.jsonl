@@ -1,0 +1,1 @@
+{"event":"test_run","status":"pass","test":"tests/ttnn/unit_tests/operations/g6_to_layout/test_*.py","detail":"384 passed incl. 75 ttnn call forms; generic_relayout added, fallback removed","ts":"2026-12-03T17:02:40+01:00"}

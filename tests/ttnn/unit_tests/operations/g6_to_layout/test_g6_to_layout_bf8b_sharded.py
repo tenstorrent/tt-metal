@@ -144,10 +144,14 @@ def test_regime_selection(device, case, regime):
         assert plan["block_rows_tiles"] == plan["shard"]["shard_shape_tiles"][0]
 
 
-def test_rejects_bf16_sharded_input(device, expect_error):
+def test_bf16_sharded_input_matches_stock(device):
+    """Refinement 7: a bfloat16 shard (was an excluded cell) runs generic_relayout, a byte copy, bit-identical."""
     case_id, shape, memory_config, out_memory_config = CASES[3]
+    torch_input = _randn(shape)
     ttnn_input = ttnn.from_torch(
-        _randn(shape), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config
+        torch_input, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config
     )
-    with expect_error(Exception, "g6_to_layout"):
-        g6_to_layout(ttnn_input, RM, memory_config=out_memory_config)
+    assert select_plan(ttnn_input, RM, memory_config=out_memory_config)["regime"] == "generic_relayout"
+    out = g6_to_layout(ttnn_input, RM, memory_config=out_memory_config)
+    expected = torch_input.to(torch.bfloat16)
+    assert torch.equal(ttnn.to_torch(out).view(torch.int16), expected.view(torch.int16))

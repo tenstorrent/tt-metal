@@ -14,7 +14,9 @@
 // tile. to_tile_live_face_rows, device kernel ns, same process: Q2022 2,981 -> 1,339; Q1989 4,934
 // -> 1,901; Q1991 2,116 -> 1,478; Q2024 1,528 -> 1,125; [8,8,1536] 3,340 -> 2,319; [8,16,1536]
 // 4,893 -> 3,870; [2,40,1536] 3,537 -> 3,051; [8,1,1536] to L1 1,993 -> 1,342; [1,64,1536] flat.
-// A bfp8 tile (packer_tilize) is always written whole.
+// A bfp8 tile (packer_tilize) is always written whole, and so is every tile when the reader zeroed the
+// stage's tile padding (whole_tiles: the output carries stock's zero padding; the live-face writes are
+// the parked TO_TILE_PADDING_UNWRITTEN form).
 // Zones (G6_STAGE_ZONES builds only): per block, the wait and the block's writes each have a zone; the
 // flush inside the writes is a sum zone (TT_METAL_PROFILER_SUM).
 
@@ -46,7 +48,8 @@ FORCE_INLINE void write_live_faces(uint32_t src, const Accessor& output, uint32_
 
 void kernel_main() {
     constexpr uint32_t cb_tile_block = get_compile_time_arg_val(Geometry::next_ct_arg + 0);
-    constexpr auto output_args = TensorAccessorArgs<Geometry::next_ct_arg + 1>();
+    constexpr bool whole_tiles = get_compile_time_arg_val(Geometry::next_ct_arg + 1) != 0;
+    constexpr auto output_args = TensorAccessorArgs<Geometry::next_ct_arg + 2>();
     constexpr uint32_t block_tiles = Geometry::block_rows_tiles * Geometry::block_cols_tiles;
 
     const uint32_t output_addr = get_common_arg_val<uint32_t>(0);
@@ -67,7 +70,7 @@ void kernel_main() {
             for (uint32_t i = 0; i < block.rows; ++i) {
                 uint32_t page = (block.tile_row + i) * Geometry::tensor_cols_tiles + block.col;
                 const uint32_t live = live_rows_of(block.tile_row + i);
-                const bool live_faces = live < TILE_HW && tile_bytes == TILE_BYTES;
+                const bool live_faces = !whole_tiles && live < TILE_HW && tile_bytes == TILE_BYTES;
                 uint32_t src = tile_row_src;
                 for (uint32_t j = 0; j < block.cols; ++j) {
                     if (live_faces) {
