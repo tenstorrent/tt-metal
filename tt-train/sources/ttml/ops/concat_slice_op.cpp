@@ -9,6 +9,7 @@
 #include <stdexcept>
 
 #include "autograd/graph_utils.hpp"
+#include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/creation/creation.hpp"
 #include "ttnn/operations/data_movement/concat/concat.hpp"
 #include "ttnn/operations/data_movement/slice/slice.hpp"
@@ -45,11 +46,14 @@ ttnn::Tensor slice_dim(const ttnn::Tensor& t, uint32_t dim, uint32_t start, uint
     return ttnn::slice(t, begins, ends, step);
 }
 
-// Zeros of `shape` laid out like `like` (dtype, layout, memory config, mesh placement), allocated and filled on its
-// device. ttnn::pad would keep all of that too, but it cannot pad the front of a TILE tensor.
-ttnn::Tensor zeros_like_layout(const ttnn::Tensor& like, const ttnn::Shape& shape) {
-    auto zeros = ttnn::empty(shape, like.dtype(), like.layout(), like.device(), like.memory_config());
-    zeros = ttnn::fill(zeros, 0.0F, like.memory_config(), zeros);
+// Zeros of `shape` laid out like `like` (dtype, layout, mesh placement) in `memory_config`, allocated and filled on
+// its device. ttnn::pad would keep all of that too, but it cannot pad the front of a TILE tensor. `memory_config` is
+// taken separately from `like.memory_config()` because a sharded config is shape-specific: it is not valid to reuse
+// for zeros of a different shape.
+ttnn::Tensor zeros_like_layout(
+    const ttnn::Tensor& like, const ttnn::MemoryConfig& memory_config, const ttnn::Shape& shape) {
+    auto zeros = ttnn::empty(shape, like.dtype(), like.layout(), like.device(), memory_config);
+    zeros = ttnn::fill(zeros, 0.0F, memory_config, zeros);
     zeros.update_tensor_topology(like.tensor_topology());
     return zeros;
 }
@@ -111,22 +115,33 @@ autograd::TensorPtr slice(const autograd::TensorPtr& tensor, int32_t dim, uint32
         if (!tensor->get_requires_grad()) {
             return;
         }
-        // [zeros before | grad | zeros after] along d, the input's shape, in the gradient's layout and placement.
         const auto& g = out->get_grad();
+        if (start == 0U && end == shape[d]) {
+            // The slice covered the whole dim: no padding, so the gradient passes through untouched.
+            tensor->add_grad(g);
+            return;
+        }
+        // [zeros before | grad | zeros after] along d, the input's shape, in the gradient's layout and placement.
+        // A sharded memory config is shape-specific, so it is not reused for the differently-shaped zeros or the
+        // padded result: fall back to DRAM interleaved, same as ttnn::concat's own unspecified-config default.
+        const bool sharded = g.memory_config().is_sharded();
+        const auto memory_config = sharded ? ttnn::DRAM_MEMORY_CONFIG : g.memory_config();
+        const ttnn::Tensor g_value = sharded ? ttnn::to_memory_config(g, memory_config) : g;
+
         std::vector<ttnn::Tensor> parts;
         auto zeros_of = [&](uint32_t len) {
             ttsl::SmallVector<uint32_t> dims = {shape[0], shape[1], shape[2], shape[3]};
             dims[d] = len;
-            return zeros_like_layout(g, ttnn::Shape(dims));
+            return zeros_like_layout(g_value, memory_config, ttnn::Shape(dims));
         };
         if (start > 0U) {
             parts.push_back(zeros_of(start));
         }
-        parts.push_back(g);
+        parts.push_back(g_value);
         if (end < shape[d]) {
             parts.push_back(zeros_of(shape[d] - end));
         }
-        tensor->add_grad(parts.size() == 1U ? g : ttnn::concat(parts, static_cast<int>(d)));
+        tensor->add_grad(ttnn::concat(parts, static_cast<int>(d), memory_config));
     };
     out->set_node(autograd::add_backward_node(std::move(grad), out, tensor));
     return out;

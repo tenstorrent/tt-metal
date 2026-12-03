@@ -20,6 +20,7 @@
 #include "autograd/auto_context.hpp"
 #include "core/tt_tensor_utils.hpp"
 #include "test_utils/random_data.hpp"
+#include "ttnn/operations/core/core.hpp"
 
 namespace ttml::ops::tests {
 
@@ -217,6 +218,35 @@ TEST_F(ConcatSliceOpTest, SliceOfNoGradInputLeavesItsGradUnset) {
     EXPECT_FALSE(frozen->is_grad_initialized());
     ASSERT_TRUE(trained->is_grad_initialized());
     expect_equal(core::to_xtensor(trained->get_grad()), xt::ones<float>({1U, 1U, 32U, 32U}), "grad");
+}
+
+// A height-sharded upstream gradient is shape-specific: its shard spec is sized for the sliced-out shape, not the
+// padded one, so backward must not reuse it verbatim for the zeros or the padded result.
+TEST_F(ConcatSliceOpTest, SliceBackwardWithShardedUpstreamGradient) {
+    auto x = make_input({1, 1, 256, 32}, /*seed=*/41U, /*requires_grad=*/true);
+    const auto ref_x = core::to_xtensor(x->get_value());
+
+    auto out = slice(x, /*dim=*/2, /*start=*/32U, /*end=*/64U);
+
+    auto core_range = ttnn::CoreRangeSet({ttnn::CoreRange({0, 0}, {0, 0})});
+    auto shard_spec = tt::tt_metal::ShardSpec(core_range, {32, 32}, tt::tt_metal::ShardOrientation::ROW_MAJOR);
+    auto sharded_memory_config =
+        ttnn::MemoryConfig{tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED, ttnn::BufferType::L1, shard_spec};
+
+    const auto upstream_dram = make_device_tensor({1, 1, 32, 32}, /*seed=*/53U);
+    const auto ref_upstream = core::to_xtensor(upstream_dram);
+    const auto upstream = ttnn::to_memory_config(upstream_dram, sharded_memory_config);
+
+    out->set_grad(upstream);
+    out->backward();
+
+    xt::xarray<float> want_grad = xt::zeros<float>(ref_x.shape());
+    xt::xstrided_slice_vector sv(4, xt::all());
+    sv[2] = xt::range(std::size_t{32}, std::size_t{64});
+    xt::strided_view(want_grad, sv) = ref_upstream;
+
+    ASSERT_TRUE(x->is_grad_initialized());
+    expect_equal(core::to_xtensor(x->get_grad()), want_grad, "grad");
 }
 
 TEST_F(ConcatSliceOpTest, RejectsBadArguments) {

@@ -20,7 +20,8 @@ namespace ttml::ops {
 autograd::TensorPtr concat(const std::vector<autograd::TensorPtr>& tensors, int32_t dim);
 
 // Elements [start, end) of a tensor along `dim`. Backward places the gradient at [start, end) of a zero gradient of
-// the input's shape, in the gradient's layout, memory config and mesh placement.
+// the input's shape, in the gradient's layout, memory config (DRAM interleaved if the gradient is sharded, since a
+// sharded config does not carry over to a differently-shaped tensor) and mesh placement.
 autograd::TensorPtr slice(const autograd::TensorPtr& tensor, int32_t dim, uint32_t start, uint32_t end);
 
 }  // namespace ttml::ops
