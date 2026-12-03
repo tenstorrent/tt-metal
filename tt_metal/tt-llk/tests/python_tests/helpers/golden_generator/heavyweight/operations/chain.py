@@ -221,31 +221,44 @@ class Chain:
                 )
         return regs[result] if result is not None else regs
 
+    def inputs(self) -> List[Slot]:
+        """Slots read before anything in the chain writes them, in read order.
+
+        What the chain has to be handed to run at all. One of the two halves
+        every caller that validates a chain is asking about.
+        """
+        written, inputs = set(), []
+        for step in self.steps:
+            for name in step.reads:
+                if name not in written and name not in inputs:
+                    inputs.append(name)
+            written.update(step.writes)
+        return inputs
+
     def unread(self, available: Iterable[Slot]) -> List[Slot]:
         """Names in `available` that no step in the chain ever reads.
 
-        The mirror of :meth:`dry_run`. That one catches a step reading a
-        register nothing wrote, which fails loudly the moment it runs. This
-        catches the quieter mistake in the other direction: a value staged into
-        the registers that the chain never looks at.
+        The other half, and the quieter one. A missing input fails the moment
+        the chain runs. A staged value nothing reads is simply dropped, and the
+        result comes out of the rest looking plausible.
         """
         consumed = {name for step in self.steps for name in step.reads}
         return [name for name in available if name not in consumed]
 
     def dry_run(self, available: Iterable[Slot] = ()) -> List[str]:
-        """Report steps that read a register nothing has written yet.
+        """Both halves at once: what is missing from `available`, what is spare.
 
         Catches a mistyped or out-of-order register name without running any
         arithmetic. Returns the problems found, empty if the chain is sound.
+        Callers that want to raise their own wording use :meth:`inputs` and
+        :meth:`unread` directly rather than parsing this.
         """
+        available = list(available)
         known = set(available)
-        problems = []
-        for index, step in enumerate(self.steps):
-            missing = [name for name in step.reads if name not in known]
-            if missing:
-                problems.append(
-                    f"step {index} ({step.name}) reads unwritten "
-                    f"{[str(name) for name in missing]}"
-                )
-            known.update(step.writes)
-        return problems
+        return [
+            f"{name} is read before anything writes it"
+            for name in self.inputs()
+            if name not in known
+        ] + [
+            f"{name} is staged but nothing reads it" for name in self.unread(available)
+        ]

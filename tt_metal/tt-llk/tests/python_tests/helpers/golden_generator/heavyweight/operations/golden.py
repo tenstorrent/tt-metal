@@ -765,11 +765,7 @@ class Golden:
             regs = Registers({In(i): b for i, b in enumerate(l1_buffers)})
         chain = self.chain_for(cfg)
 
-        # The chain's inputs: what a step reads before any earlier step wrote it.
-        inputs, written = [], set()
-        for step in chain:
-            inputs += [r for r in step.reads if r not in written and r not in inputs]
-            written.update(step.writes)
+        inputs = chain.inputs()
         missing = [name for name in inputs if name not in regs]
         unused = chain.unread(regs.slots())
         if missing or unused:

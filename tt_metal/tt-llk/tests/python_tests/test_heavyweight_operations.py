@@ -598,11 +598,15 @@ def test_the_promotion_blames_itself_not_the_caller_s_dest_acc(arch):
     assert golden.last_dest_format is DataFormat.Float32
 
 
-def test_dry_run_catches_a_step_reading_a_register_nothing_wrote():
+def test_dry_run_reports_both_a_missing_input_and_a_spare_one():
+    """The loud half and the quiet half, from the same two primitives the
+    callers that raise their own wording use."""
     golden = MatmulGolden(MathFidelity.LoFi, arch=QUASAR)
     chain = golden.build_chain(_config(golden, 2))
+    assert chain.inputs() == [In(0), In(1)]
     assert chain.dry_run([In(0), In(1)]) == []
-    assert chain.dry_run([In(0)]), "a missing input should be reported"
+    assert any("read before" in p for p in chain.dry_run([In(0)]))
+    assert any("nothing reads it" in p for p in chain.dry_run([In(0), In(1), In(2)]))
 
 
 def test_last_chain_and_dest_format_are_readable_before_any_run():
