@@ -642,3 +642,12 @@ def test_ranks_with_different_media_max_refs_stop_the_run(monkeypatch, expect_er
     monkeypatch.setattr(runner.ttnn, "distributed_context_allgather_int", lambda d: [rank0[0], d])
     with expect_error(RuntimeError, "DIFFERENT prefill configs"):
         runner._assert_ranks_agree_on_config(1, 2)
+
+
+def test_media_needs_the_first_stage_on_one_host(monkeypatch, expect_error):
+    monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 4)
+    runner._check_media_first_stage_hosts(StageLayout((1, 2)))
+    with expect_error(RuntimeError, "needs the first stage on one host, not 2"):
+        runner._check_media_first_stage_hosts(StageLayout((2, 1)))
+    monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 0)
+    runner._check_media_first_stage_hosts(StageLayout((2, 1)))

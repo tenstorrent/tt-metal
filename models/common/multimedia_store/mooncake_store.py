@@ -15,8 +15,9 @@
 - Push or pull: with a segment (PREFILL_MEDIA_STORE_BYTES > 0) writers put values on this host; with none (0) this
   host keeps nothing and reads every value from the host that holds it.
 - A missing key raises ``Missing`` and any other store failure ``StoreUnavailable`` (``StoreUnreachable`` when the
-  master is unreachable or the reader is closed); in a batch, the first failing request fails the whole batch. A malformed call (a range outside the value, or with MEDIA_STORE_KEY_TRANSFORM=none a
-  media key that is not valid UTF-8) raises ``ValueError``.
+  master is unreachable or the reader is closed); in a batch, the first failing request fails the whole batch. A
+  malformed call (a range outside the value, or with MEDIA_STORE_KEY_TRANSFORM=none a media key that is not valid
+  UTF-8) raises ``ValueError``.
 - ``stats`` counts hits, misses, errors, bytes read, fetch latency and the read buffer's size.
 
 Media keys are bytes, stored under their lowercase hex, or with MEDIA_STORE_KEY_TRANSFORM=none, as they are.

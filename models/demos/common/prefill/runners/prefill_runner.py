@@ -1462,6 +1462,16 @@ def _print_config() -> None:
     logger.info("\n" + "\n".join(lines))
 
 
+def _check_media_first_stage_hosts(layout: StageLayout) -> None:
+    """Each host of the first stage decides on its own which chunks' media failed, so the hosts of one shared mesh
+    could disagree (#68209)."""
+    if MEDIA_MAX_REFS and layout.hosts_per_stage[0] > 1:
+        raise RuntimeError(
+            f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS} needs the first stage on one host, not "
+            f"{layout.hosts_per_stage[0]} (PREFILL_STAGE_HOSTS); see #68209"
+        )
+
+
 def _assert_ranks_agree_on_config(rank: int, num_ranks: int) -> None:
     if num_ranks <= 1:
         return
@@ -1541,6 +1551,7 @@ def main() -> None:
     _assert_ranks_agree_on_config(rank, num_ranks)
     if os.environ.get(model_descriptor.PATH_ENV) and rank == int(os.environ.get("PREFILL_MASTER_RANK", "0")):
         model_descriptor.remove(os.environ[model_descriptor.PATH_ENV])
+    _check_media_first_stage_hosts(layout)
     check_packed_forward_support(
         FORWARD_CHUNKS,
         indexer_indices=num_stages > 1 and ADAPTER.passes_indexer_indices,
