@@ -1,0 +1,167 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Regime-pinned tests (op_design.md, Work Distribution): each case asserts the plan's regime (and the S5 residual
+prefetch depth where it matters), then checks the numerics of the fused op on that plan. Shapes are model-sized so
+every data-movement path of the epilogue runs: the residual streamed after the walk while the reader serves its
+tail-write share (residual_rows < block_m), the broadcast gate row riding R1e's B tail, R1b-bank's strided column map,
+R1g's B-resident M-block walk. Plans hold on grids >= 8 x 8 (they are asserted only for the regime, not the split)."""
+
+import math
+
+import pytest
+import torch
+import ttnn
+
+from ttnn.operations.gen_dit_minimal_matmul_addcmul_fused import gen_dit_minimal_matmul_addcmul_fused
+from ttnn.operations.gen_dit_minimal_matmul_addcmul_fused import (
+    gen_dit_minimal_matmul_addcmul_fused_program_descriptor as pd,
+)
+from eval.golden_tests.gen_dit_minimal_matmul_addcmul_fused.helpers import quantize, tolerance_for
+from eval.metrics import check_output
+
+# name: (A, B, gate, bias?, weight dtype, fidelity, expected regime tags, residual_rows check)
+CASES = {
+    "r1a_multi_kblock_rows_lt_block": (
+        (4096, 4096),
+        (4096, 4096),
+        (1, 4096),
+        True,
+        ttnn.bfloat16,
+        ttnn.MathFidelity.LoFi,
+        {"R1a"},
+        "lt_block",
+    ),
+    "r1a_full_gate_deep_k": (
+        (1024, 8192),
+        (8192, 1536),
+        (1024, 1536),
+        False,
+        ttnn.bfloat8_b,
+        ttnn.MathFidelity.HiFi2,
+        {"R1a"},
+        None,
+    ),
+    "r1b_bank_prompt": (
+        (256, 3072),
+        (3072, 3072),
+        (1, 3072),
+        True,
+        ttnn.bfloat16,
+        ttnn.MathFidelity.HiFi2,
+        {"R1b", "bank"},
+        None,
+    ),
+    "r1b_bank_full_gate": (
+        (256, 3072),
+        (3072, 3072),
+        (256, 3072),
+        False,
+        ttnn.bfloat16,
+        ttnn.MathFidelity.HiFi2,
+        {"R1b", "bank"},
+        None,
+    ),
+    "r1e_tall_bias_gate_tail": (
+        (32768, 256),
+        (256, 64),
+        (1, 64),
+        True,
+        ttnn.bfloat16,
+        ttnn.MathFidelity.HiFi2,
+        {"R1e"},
+        None,
+    ),
+    "r1e_tall_full_gate": (
+        (32768, 256),
+        (256, 64),
+        (32768, 64),
+        False,
+        ttnn.bfloat16,
+        ttnn.MathFidelity.HiFi2,
+        {"R1e"},
+        None,
+    ),
+    "r1g_output_heavy": (
+        (4096, 1536),
+        (1536, 5120),
+        (1, 5120),
+        True,
+        ttnn.bfloat4_b,
+        ttnn.MathFidelity.LoFi,
+        {"R1g"},
+        None,
+    ),
+    "r1a_split_lines": (
+        (512, 4096),
+        (4096, 1024),
+        (1, 1024),
+        True,
+        ttnn.bfloat16,
+        ttnn.MathFidelity.HiFi2,
+        {"split"},
+        None,
+    ),
+}
+
+
+def _tags(geom, grid, blk):
+    mode = pd.operand_mode(geom, grid, blk)
+    return {
+        n
+        for n, f in (
+            ("R1a", mode == 1),
+            ("R1b", mode == 2),
+            ("split", pd.r1a_split(geom, grid, blk)),
+            ("R1e", pd.r1_b_mcast(geom, grid, blk)),
+            ("R1g", blk.r1g),
+            ("bank", grid.placement == "bank"),
+        )
+        if f
+    }
+
+
+@pytest.mark.parametrize("case", list(CASES), ids=list(CASES))
+def test_regime(device, case):
+    a_shape, b_shape, g_shape, has_bias, wdt, fid, want, rows_check = CASES[case]
+    grid = device.compute_with_storage_grid_size()
+    if grid.x < 8 or grid.y < 8:
+        pytest.skip("regime plans are pinned for grids >= 8 x 8")
+    torch.manual_seed(7)
+    k, n = b_shape
+    A = torch.randn(a_shape)
+    W = torch.randn(b_shape) / math.sqrt(k)
+    R = torch.randn(a_shape[0], n)
+    G = torch.randn(g_shape) * 0.5 + 1.0
+    Z = torch.randn(1, n) * 0.5 if has_bias else None
+    scalar = -0.75
+    to = lambda t, dt: ttnn.from_torch(t, dtype=dt, layout=ttnn.TILE_LAYOUT, device=device)
+    tA, tB, tR, tG = to(A, ttnn.bfloat16), to(W, wdt), to(R, wdt), to(G, ttnn.bfloat16)
+    tZ = to(Z, wdt) if has_bias else None
+    cfg = ttnn.ComputeConfigDescriptor(math_fidelity=fid, fp32_dest_acc_en=True, math_approx_mode=False)
+
+    # The plan this call runs (the output stands in by A's shape / dtype: same tile bytes and placement).
+    out_probe = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([a_shape[0], n]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
+    )
+    geom, g, blk, _ = pd.plan(tA, tB, out_probe, True, device, tR, tG, tZ, fid)
+    ttnn.deallocate(out_probe)
+    tags = _tags(geom, g, blk)
+    assert want <= tags, f"{case}: plan {tags} (grid {g.grid_m}x{g.grid_n} {g.placement}, blk {blk}) misses {want}"
+    if rows_check == "lt_block":
+        assert blk.rows_resident < blk.block_m_tiles, f"{case}: residual_rows {blk.rows_resident} >= block_m"
+
+    out = gen_dit_minimal_matmul_addcmul_fused(tA, tB, scalar, tR, tG, tZ, compute_kernel_config=cfg)
+    Wq, Rq = quantize(W, wdt).float(), quantize(R, wdt).float()
+    y = quantize(A, ttnn.bfloat16).float() @ Wq
+    if has_bias:
+        y = y + quantize(Z, wdt).float()
+    g_ref = quantize(G, ttnn.bfloat16).float()
+    expected = Rq + scalar * y * (g_ref.reshape(n) if g_shape[0] == 1 else g_ref)
+    check_output(
+        out,
+        expected,
+        shape=[a_shape[0], n],
+        dtype=ttnn.bfloat16,
+        expected_layout=ttnn.TILE_LAYOUT,
+        tolerance=tolerance_for(ttnn.bfloat16, True, {"math_fidelity": fid}),
+    )
