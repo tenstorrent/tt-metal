@@ -532,13 +532,66 @@ def test_matmul_writes_dest_once_per_k_face_per_phase():
     and the MOP nests them inside the fidelity loop (phase-outer, K-face-inner).
     Summing all 32 K terms before one Dest write would drop a rounding per phase."""
     golden = MatmulGolden(MathFidelity.HiFi4, arch=QUASAR)
-    golden.run([torch.ones(TILE)] * 2, DataFormat.Float16_b, DataFormat.Float16_b)
+    # Float32, so every phase is issued. A narrow src collapses the schedule,
+    # which would leave this asserting the nesting of a loop that ran once.
+    golden.run(
+        [torch.ones(TILE)] * 2, DataFormat.Float32, DataFormat.Float32, dest_acc=True
+    )
     math_steps = [s.name for s in golden.last_chain if s.name.startswith("matmul")]
     assert math_steps == [
         f"matmul[p{p}k{k}]" + ("+=" if (p, k) != (0, 0) else "")
         for p in range(4)
         for k in range(2)
     ]
+
+
+@pytest.mark.parametrize(
+    "l1_format, phases",
+    [(DataFormat.Float32, 4), (DataFormat.Float16_b, 1), (DataFormat.MxFp8R, 1)],
+    ids=["Float32", "Float16_b", "MxFp8R"],
+)
+def test_a_pipeline_runs_the_phases_its_own_src_formats_schedule(l1_format, phases):
+    """The schedule is per src register, so a pipeline hands its own src formats
+    over rather than looping on the fidelity alone. An MX input is the case that
+    makes the point: it reaches the FPU as Float16_b whatever its L1 name.
+    """
+    kwargs = {"dest_acc": True} if l1_format is DataFormat.Float32 else {}
+    eltwise = EltwiseBinaryGolden(MathOperation.Elwmul, MathFidelity.HiFi4, arch=QUASAR)
+    eltwise.run([torch.ones(TILE)] * 2, l1_format, l1_format, **kwargs)
+    assert (
+        sum(1 for s in eltwise.last_chain if s.name.startswith("eltwise:elwmul"))
+        == phases
+    )
+
+    matmul = MatmulGolden(MathFidelity.HiFi4, arch=QUASAR)
+    matmul.run([torch.ones(TILE)] * 2, l1_format, l1_format, **kwargs)
+    # One Dest write per (phase, K face), so the K faces multiply the phases.
+    assert (
+        sum(1 for s in matmul.last_chain if s.name.startswith("matmul")) == phases * 2
+    )
+
+
+def test_a_float32_input_on_a_16_bit_dest_runs_one_phase():
+    """A Float32 input with a Float16_b Dest lands in a Float16_b src, which
+    carries no low mantissa bits, so Quasar issues one phase at any fidelity.
+
+    Looping on the fidelity instead adds the lo*hi, hi*lo and lo*lo terms the
+    device never computes. This operand is the case that shows it: squaring
+    1 + 2**-8 + 2**-9 gave 1 + 2**-6 against the device's 1.0.
+    """
+    value = 1.0 + 2**-8 + 2**-9
+    operands = [torch.full((TILE,), value)] * 2
+    results = {}
+    for fidelity in (MathFidelity.LoFi, MathFidelity.HiFi4):
+        golden = EltwiseBinaryGolden(MathOperation.Elwmul, fidelity, arch=QUASAR)
+        results[fidelity] = golden.run(
+            operands,
+            DataFormat.Float32,
+            DataFormat.Float16_b,
+            dest_format=DataFormat.Float16_b,
+        )
+    assert torch.equal(results[MathFidelity.HiFi4], results[MathFidelity.LoFi])
+    assert results[MathFidelity.HiFi4].flatten()[0].item() == 1.0
 
 
 def test_matmul_refuses_a_tile_that_is_not_32x32():

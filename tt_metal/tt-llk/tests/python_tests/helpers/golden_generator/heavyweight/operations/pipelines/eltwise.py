@@ -4,7 +4,7 @@
 """Element-wise binary operations."""
 
 from functools import partial
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
 from helpers.format_config import DataFormat
@@ -38,6 +38,14 @@ class EltwiseBinaryGolden(Golden):
         self.op_name = f"eltwise:{operation.name.lower()}"
 
     # ------------------------------------------------------------------
+
+    def src_formats(self, cfg: OpConfig) -> Tuple[DataFormat, DataFormat]:
+        """The src format each operand lands in, as the chain loads it.
+
+        The phase schedule reads these, so it has to agree with the steps the
+        chain actually builds rather than with the L1 formats.
+        """
+        return self._default_src_format(cfg, 0), self._default_src_format(cfg, 1)
 
     def models_fidelity(self, cfg: OpConfig) -> bool:
         """Whether this op runs the multiply as accumulated partial products.
@@ -74,7 +82,10 @@ class EltwiseBinaryGolden(Golden):
         when a fidelity phase has already written Dest.
         """
         if self.models_fidelity(cfg):
-            for phase in self.blocks.fpu_phases(self.math_fidelity):
+            srcA_format, srcB_format = self.src_formats(cfg)
+            for phase in self.blocks.fpu_phases(
+                self.math_fidelity, srcA_format, srcB_format
+            ):
                 chain.then(
                     self.src_to_dest(
                         cfg,

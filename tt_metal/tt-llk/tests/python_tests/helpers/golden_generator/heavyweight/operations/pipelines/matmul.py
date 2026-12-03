@@ -111,6 +111,18 @@ class MatmulGolden(Golden):
         super().__init__(arch, blocks)
         self.math_fidelity = math_fidelity
 
+    def src_formats(self, cfg: OpConfig) -> Tuple[DataFormat, DataFormat]:
+        """The src format each register holds, as ``(srcA, srcB)``.
+
+        The phase schedule is per register, so the operand routing in
+        :attr:`OPERAND_REGISTERS` has to be undone here rather than assumed.
+        """
+        by_register = {
+            register: self._default_src_format(cfg, operand)
+            for operand, register in enumerate(self.OPERAND_REGISTERS)
+        }
+        return by_register[Reg.SRC_A], by_register[Reg.SRC_B]
+
     def models_fidelity(self, cfg: OpConfig) -> bool:
         """Whether this runs the product as accumulated partial products.
 
@@ -136,7 +148,10 @@ class MatmulGolden(Golden):
         )
         if self.models_fidelity(cfg):
             # One Dest write per (phase, K face). See the class docstring.
-            for phase in self.blocks.fpu_phases(self.math_fidelity):
+            srcA_format, srcB_format = self.src_formats(cfg)
+            for phase in self.blocks.fpu_phases(
+                self.math_fidelity, srcA_format, srcB_format
+            ):
                 for k_face in range(K_FACES):
                     chain.then(
                         self.src_to_dest(
