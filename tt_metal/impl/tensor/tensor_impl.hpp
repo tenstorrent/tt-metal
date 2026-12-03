@@ -51,6 +51,10 @@ LocalHostShards select_local_host_shards(
 /// write into the device tensor's buffer requires.
 void validate_host_tensor_matches(const HostTensor& host_tensor, const MeshTensor& device_tensor);
 
+/// Re-encodes `tensor` with `spec`, which has the same logical shape but other padding, such as the padding a memory
+/// config adds when the tensor is written to a device.
+HostTensor to_padding_of(const HostTensor& tensor, const TensorSpec& spec);
+
 // Converts logical data into physical data based on tensor spec
 // - Logical data: Flat container of row major data corresponding to some ND logical shape
 // - Physical data: Flat container of physical data corresponding to tensor spec. It takes into account:

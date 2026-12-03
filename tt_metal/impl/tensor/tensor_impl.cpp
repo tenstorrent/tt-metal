@@ -5,6 +5,7 @@
 #include <tt-metalium/data_formats/tilize_utils.hpp>
 #include <tt-metalium/memory/tensor/host_tensor.hpp>
 #include <tt-metalium/memory/tensor/mesh_tensor.hpp>
+#include <tt-metalium/memory/tensor/tensor_apis.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/vocabulary/shape2d.hpp>
 #include <tt-metalium/data_formats/float8.hpp>
@@ -13,6 +14,7 @@
 #include "tt_metal/distributed/mesh_device_view_impl.hpp"
 
 #include <algorithm>
+#include <type_traits>
 #include <vector>
 
 #include <tt_stl/span.hpp>
@@ -396,6 +398,20 @@ void validate_host_tensor_matches(const HostTensor& host_tensor, const MeshTenso
         "Host tensor has padded shape {}, but the device tensor has {}",
         host_tensor.padded_shape(),
         device_tensor.padded_shape());
+}
+
+HostTensor to_padding_of(const HostTensor& tensor, const TensorSpec& spec) {
+    return dispatch(tensor.dtype(), [&]<typename T>() {
+        if constexpr (std::is_same_v<T, bfloat8_b> || std::is_same_v<T, bfloat4_b>) {
+            // Block-float data is re-encoded through float, which to_tensor_spec requires.
+            return to_tensor_spec<float>(tensor, spec);
+        } else if constexpr (std::is_same_v<T, float8_e4m3> || std::is_same_v<T, mx_tiles>) {
+            TT_THROW("Re-padding a {} host tensor is not supported", tensor.dtype());
+            return tensor;
+        } else {
+            return to_tensor_spec<T>(tensor, spec);
+        }
+    });
 }
 
 }  // namespace tt::tt_metal::tensor_impl

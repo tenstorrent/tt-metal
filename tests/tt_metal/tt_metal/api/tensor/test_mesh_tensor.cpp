@@ -154,6 +154,41 @@ TEST_F(MeshTensor1x1DeviceTest, WriteTensorPadsToMemoryConfig) {
     EXPECT_EQ(cq.enqueue_read_tensor(device_tensor).to_vector<uint32_t>(), data);
 }
 
+// Replicating a 1x1 host tensor onto a larger mesh takes the non-uniform write, which pads the host data too.
+TEST_F(MeshTensorDeviceTest, NonUniformWriteTensorPadsToMemoryConfig) {
+    if (mesh_device_->num_devices() < 2) {
+        GTEST_SKIP() << "Needs a mesh larger than the 1x1 host tensor";
+    }
+    const Shape shape{64, 10};
+    std::vector<uint32_t> data(shape.volume());
+    std::iota(data.begin(), data.end(), 1);
+    auto host_tensor = HostTensor::from_vector(
+        data, TensorSpec(shape, TensorLayout(DataType::UINT32, Layout::ROW_MAJOR, MemoryConfig{})));
+
+    const MemoryConfig memory_config{
+        TensorMemoryLayout::HEIGHT_SHARDED,
+        BufferType::L1,
+        ShardSpec{NodeRangeSet(NodeRange{NodeCoord{0, 0}, NodeCoord{1, 0}}), {32, 16}, ShardOrientation::ROW_MAJOR}};
+    auto& cq = mesh_device_->mesh_command_queue();
+    auto [device_tensor, coords] =
+        non_uniform_data_movement::enqueue_write_tensor(cq, host_tensor, *mesh_device_, memory_config);
+    ASSERT_EQ(device_tensor.padded_shape(), Shape({64, 16}));
+    ASSERT_EQ(coords.size(), mesh_device_->num_devices());
+
+    const auto read = cq.enqueue_read_tensor(device_tensor);
+    ASSERT_EQ(read.buffer().shard_coords().size(), mesh_device_->num_devices());
+    for (const auto& coord : read.buffer().shard_coords()) {
+        const auto shard = read.buffer().get_shard(coord);
+        ASSERT_TRUE(shard.has_value());
+        const auto rows = shard->view_as<uint32_t>();
+        for (uint32_t row = 0; row < shape[0]; row++) {
+            for (uint32_t col = 0; col < shape[1]; col++) {
+                ASSERT_EQ(rows[(row * 16) + col], data[(row * shape[1]) + col]) << "row " << row << ", column " << col;
+            }
+        }
+    }
+}
+
 // Writing a host tensor with other padding is rejected by every write path: the device buffer is laid out for the
 // device tensor's padding.
 TEST_F(MeshTensor1x1DeviceTest, WriteTensorRejectsDifferentPadding) {

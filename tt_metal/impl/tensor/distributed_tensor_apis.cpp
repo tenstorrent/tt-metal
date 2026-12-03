@@ -211,7 +211,11 @@ std::pair<MeshTensor, std::vector<distributed::MeshCoordinate>> enqueue_write_te
 
     auto result =
         allocate_mesh_tensor_on_device_with_topology(mesh_device, *tensor_spec, get_tensor_topology(host_tensor));
-    auto coords = non_uniform_data_movement::enqueue_write_tensor(cq, host_tensor, result);
+    // The memory config can add padding, such as a ROW_MAJOR shard width beyond the tensor width.
+    auto coords = host_tensor.padded_shape() != tensor_spec->padded_shape()
+                      ? non_uniform_data_movement::enqueue_write_tensor(
+                            cq, tensor_impl::to_padding_of(host_tensor, *tensor_spec), result)
+                      : non_uniform_data_movement::enqueue_write_tensor(cq, host_tensor, result);
     return {std::move(result), std::move(coords)};
 }
 
