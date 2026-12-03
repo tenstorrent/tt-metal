@@ -343,3 +343,53 @@ Next model run (probe `sh tt-project/t1200/wait-flips.sh 3`):
    before and after; `ttp obligation receipt o425`.
 6. Follow-ups to name, not start: the fix decision (stop setting `MINIMAX_H3_DYNAMIC_LENGTH=0` for Sulphur 3 +
    HyperFlow 8 renders and serving); a job that splits padded length from the matmul programs; main with the switch.
+
+## Run 4537 (08:05-08:30 PST 12-03): f2 and f3 read, cause named, answers from files, wait on the last two cells
+
+Coordinator updates acted on: 07:28 PST (converge: read f2 and f3, then hand off; no new arm, no new CPU run of the
+authors' code; answer a/b/c from files; a fix stays a proposal) and 07:45 PST (the wait is right; confirm serving's
+value from its repo on this host; render no ErosMax clip; put the three answers first).
+
+Verdicts by RULE.txt (sha256 0565f001f748, not rewritten):
+- f2 (job 441, ended 08:01 PST, MINIMAX_H3_AGMM_MODE=accurate): 'stays'. Latents dc1caa44ca088c94, frames crc32
+  ef02baeb, sound dc98375e1851da3f: job 422's and main's bit for bit. Ruled out as enough alone.
+- f3 (job 442, ended 08:03 PST, QKV/FF_UP/SDPA hifi4 + VAE decoder HiFi4, dynamic length on): 'changes'. Mids 117 /
+  116, lowest pcc 0.105 / 0.100. Crops at 120-121: plant on a shelf where main keeps the lettering. Like f1, the
+  banner and back wall become plant shelves (not the all-off leg's flower photo); said in TABLE.txt as the one
+  thing a strict reader could call 'undecided'.
+- Conclusion: a setting, two of them, each alone enough: MINIMAX_H3_DYNAMIC_LENGTH=0 and the fidelity group at hifi4.
+  hifi4 is the more exact arithmetic, so the banner turns on small numeric differences; main's picture is not shown
+  to be the right one. Ranking against the authors' code still open.
+
+Answers from files (in CONCLUSION.txt with file:line):
+- Our tree's default (ltx-rt 51a4e808fa4c, pipeline_minimax_h3.py:549, :337): dynamic length.
+- tt-metal main ef845e9eb28a: dynamic by default (:465-467) and has the fixed-length path too (:197, :200, :331-340).
+- Serving's repo (/home/smarton/sulphur/ltx-server at 53b0d6c93580, read only): ltx_server/config.py:2196 sets
+  MINIMAX_H3_DYNAMIC_LENGTH=0 for every H3 worker unless the box environment sets it. Names no Sulphur 3 mode.
+  Fidelities only for the 10Eros-Max V1 modes (h3.py:161-167).
+- Pad tokens: masked as keys by `logical_n` (attention_minimax_h3.py:812, :845, :873, :755; pipeline :4557-4558);
+  computed as queries with zero rotary rows (pipeline :2092-2099) and dropped at the output gathers (:4554); the
+  block-sparse path gives the rung as `logical_n` (attention :679-697), not run in these jobs.
+
+CPU cost of an authors'-code clip that reaches frame 112 (not started): at least 7 h on 4 threads (about 28
+CPU-core hours), more likely 7-24 h, above the 187 GB peak; over RULE.txt section 5's 6 h bound.
+
+State at 08:22 PST: chain a (chain1200, run 4474) submitted e42 = blx04 job 452 at 08:06 PST, queued; d42 follows.
+Chain b (chaintw1200, run 4474) runs the twins twm / two after chain a and writes hf8-cause/authors-vs-device.txt.
+Reads watcher (reads1200, run 4510) reads e42 and d42. Jobs so far 417, 422, 435, 441, 442, 452 (6 of 10). /home
+369 G free. The weight leaf under /home/smarton/fasth3/data/t1200/ is kept: d42 and the 'two' twin still need it.
+
+Written this run: TABLE.txt (f2, f3 rows and reads, f1 wording fixed), CONCLUSION.txt, PROPOSAL.txt (rewritten:
+no change proposed before the ranking), index.html (rows lm, f1, f2, f3), tt-project/t1200/wait-end.sh (probe).
+
+Next model run (when `sh tt-project/t1200/wait-end.sh` exits 0):
+1. Read e42 and d42 by RULE.txt section 6 (read/e42-*.txt, read/d42-*.txt, sheets and crops in tcrop/read/): 'ours
+   shows a change main lacks there too' / 'not there' / described.
+2. Read authors-vs-device.txt by section 5 ('nearer' / 'same' / 'mixed'); look at the twins' stills beside the
+   authors' frames before quoting a number.
+3. If a chain stalled (the lint gate under 300 G free, a job that did not run): say which cell is unfinished and
+   why; do not resubmit past 10 jobs or 90 box-minutes.
+4. Final TABLE.txt, CONCLUSION.txt, PROPOSAL.txt, page (add rows e42, d42).
+5. Delete the weight leaf after the last render that needs it: ls, du, lsof clean, literal path; log PST time, path
+   and G freed here, with /home free before and after.
+6. `ttp obligation receipt o425`, tp-commit, hand-off `done` with follow-ups named, not started.
