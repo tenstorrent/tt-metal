@@ -63,6 +63,35 @@ change (no_push).
   Tested on m8-qkv-s44 (1,926 characters; that pair's short text was not posted again).
 - Likely times: c's pair in the chat about 17:55, d about 18:50, e about 20:00; conservative end 21:30.
 
+## State (19:20, run 4346: chains b, c, d read; the optional e waits in line)
+
+- All four cells have clips from exit-0 jobs with ok proofs: a job 273, b job 288 (16:29), c job 300 (17:45,
+  `load_switches=` has all four at their off values), d job 315 (18:36, `MINIMAX_H3_QKV_MM_FIDELITY=hifi2
+  MINIMAX_H3_SDPA_MM_FIDELITY=hifi2`, matmul mode balanced, FF-up lofi). The watcher posted m8-s42 at 17:48 and
+  v1t-qx-on (with v1t-qx-off's numbers) at 18:40.
+- Read by this run (six crops each; reads in `mkreads1168.py`, TABLE.txt, the page; `own/read/` written for
+  m8-s42, v1t-qx-on, v1t-qx-off):
+  - m8-s42 (Mystic 8, seed 42, four on against four off): detail GAIN (+18% / +15%, hedgehog crisper by eye),
+    static regions WORSE by the rule's margin (+81% / +76%: the whole picture drifts and re-frames more in the four
+    off; no shimmer inside the 8-frame temporal crops), brightness small; +0.48 s a forward (+3.86 s a clip). Not
+    "the gain" by RULE.txt. With seed 44 (no gain) neither seed supports the four off on Mystic 8.
+  - v1t-qx-on (ErosMax 8, seed 44, four on against to_qkv + SDPA off): detail small (+9% / +15%; 83% and 150% of
+    the four-off detail gain), static small (-9% / +16%; 31% and -64% of the four-off static gain), B 8 grey levels
+    darker at frame 120 because its backdrop turns into plant shelves from frame 121 (neither end does that);
+    +0.37 s a forward (+2.96 s a clip) against +0.49 s (+3.92 s) for the four off.
+  - v1t-qx-off (to_qkv + SDPA off against four off): static GAIN for the four off (-21% / -36%), detail mixed.
+  - So: to_qkv + SDPA is no stand-in for the four off on ErosMax 8 (three quarters of the cost, the detail but not
+    the static-region gain). Task #1150's to_qkv alone reached 92% / 90% of the static gain for +0.02 s a forward;
+    adding SDPA did not keep it on this seed. By frame 120 the arms are different pictures (PSNR 14 to 15 dB), so
+    one seed's static numbers move a lot between arms.
+- Chain e (optional fifth, seed 42, to_qkv alone on `v1tm025`) is blx04 job 322, submitted 18:38, second in line at
+  19:11 behind FastH3's running job 320 and sulphur's 321. Its pairs: m8-qkv-s42 (in the chat by script) and
+  m8-qkv-off-s42. `seq` and `own` of run 4259 are alive; the watcher ends once m8-qkv-s42 is told, and the probe
+  then wakes the task.
+- Not sent yet: the one note to sulphur. Its draft is `note-sulphur-draft.txt` (fill in seed 42's to_qkv line, check
+  the length is under 4,000 characters, then send it once). If e fails or never runs, send it without that line and
+  say so.
+
 ## Arms, jobs and pairs
 
 | chain | label | token | arm | cell |

@@ -1,0 +1,20 @@
+FYI, no request: results of FastH3 task #1168 on the four matmul speed defaults for the low-step files. Nothing to change on your boxes from this.
+
+Set-up: 10 s, 1344x768, 8 forwards, hedgehog start frame, full attention, served tree 9cf21b09f31b, one clip an arm on blx04 through the broker; each arm proved from its job log's load_switches= line; pairs from the same start noise. Judged by /home/smarton/fasth3/private/four-defaults/RULE.txt. An AI read the stills; nobody watched motion.
+
+1. ErosMax + Mystic 8 (v1tm025), to_qkv at hifi2 alone (MINIMAX_H3_QKV_MM_FIDELITY=hifi2, the other three on):
+- seed 44 (job 273 against the four on, job 223): does nothing. Detail -10% / +6% (frames 24 / 120), static regions -2% / +8%, brightness within 1.3 grey levels; +0.03 s a forward.
+- seed 42 (job E against the four on, job 288): SEED42LINE
+
+2. ErosMax + Mystic 8, all four off:
+- seed 44 (task #1150): no gain.
+- seed 42 (job 300 against job 288): sharper (detail +18% / +15%, the hedgehog is crisper in the 4x crops) but the static regions are 81% / 76% worse: the whole picture drifts and re-frames more. Not a gain by the rule; +0.48 s a forward (+3.86 s a clip).
+So keep the speed defaults on Mystic boxes: neither to_qkv alone nor all four off is shown to help ErosMax + Mystic 8.
+
+3. ErosMax 8 (v1t), seed 44, to_qkv and ring attention (SDPA) at hifi2 together (job 315): detail +9% / +15% (small by the rule), static regions -9% / +16% (small; the four off reach -28% / -26%), and its backdrop turns into another scene from frame 121, which neither the four on nor the four off does. +0.37 s a forward against +0.49 s for all four off. It is no stand-in for all four off on ErosMax 8.
+
+Clips (/home/smarton/fasth3/private/four-defaults/clips/): v1tm025.oq-ex4s-10-f8-a-s44.mp4, v1tm025-ex4s-10-f8-a-s42.mp4, v1tm025.b-ex4s-10-f8-a-s42.mp4, v1tm025.oq-ex4s-10-f8-a-s42.mp4, v1t.oqx-ex4s-10-f8-a-s44.mp4. Pair videos: ../pairs/m8-qkv-s44.mp4, m8-s42.mp4, m8-qkv-s42.mp4, v1t-qx-on.mp4, v1t-qx-off.mp4. Table: /home/smarton/fasth3/private/four-defaults/TABLE.txt, page pages/index.html.
+
+Limits: one scene, one clip an arm, two seeds on Mystic and one on ErosMax; by mid-clip the arms are different pictures (PSNR 14 to 15 dB at frame 120), so single-seed numbers move a lot. No VBench run.
+
+[Authored by AI]
