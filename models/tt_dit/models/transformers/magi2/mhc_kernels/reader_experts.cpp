@@ -86,9 +86,14 @@ void kernel_main() {
         units = experts_plan::make_plan(
             counts, EX_G, EX_N, EX_UNIT_TILES, EX_WCOST, EX_DEAL_CORES, me >> 1, plan + 1);
     }
+    // rank 0 takes ceil((T + mt) / 2) - ceil(T / 2) of a unit's mt row tiles (T: the pair's tiles before it), so the
+    // odd units' extra tile alternates between the two cores (their totals differ by at most one)
+    uint32_t before = 0;
     for (uint32_t u = 0; u < units; ++u) {
         volatile tt_l1_ptr uint32_t* p = plan + 1 + u * experts_plan::kUnitWords;
-        const uint32_t mt = p[2], rows = p[3], m0 = (mt + 1) >> 1;
+        const uint32_t mt = p[2], rows = p[3];
+        const uint32_t m0 = ((before + mt + 1) >> 1) - ((before + 1) >> 1);
+        before += mt;
         if (rank == 0) {
             p[2] = m0;
             p[3] = rows < m0 * 32 ? rows : m0 * 32;
