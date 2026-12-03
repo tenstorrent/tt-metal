@@ -56,3 +56,20 @@ over 49 forwards, or a fault in one forward or a range of them.
   `waiting` on `ttp detach --check tt-project/state/runs/4475/chain1214-pf.rc`.
 - post1214.py: the latent chain check (latent after step N against the input of forward N+1) was made report-only
   before any device result (RULE.txt's V4 does not name it; V5 guards the split); point 3's first item is settled.
+
+## Run 4489 (05:38-05:45 PST 12-03): the hold for message id 2779
+
+- Spec update: no NEW blx04 job of this task while `/home/smarton/fasth3/private/urgent-2779-rows-out` is absent
+  (the LCM sampler order, message id 2779, has the box first). Job 425, already queued, stays: not cancelled.
+- `blx04-submit.sh` now refuses (exit 75) while that file is absent, so the chain's second submit (only after an
+  exit 7 of job 425: the clock or a preempt) waits on it by itself, retrying every 180 s for up to 6 h. The running
+  chain picks this up: it calls the script anew at each submit. Commit ff049df886ba.
+- 05:40 PST: job 425 still queued, place 4 of 5 (420 running at 22 of 25 min; 422, 423, 424 ahead; 426 behind).
+  Box-minutes used: 0. The wait is unchanged: `ttp detach --check tt-project/state/runs/4475/chain1214-pf.rc`.
+- Stop condition rechecked at 05:41 PST: no later task or note says where the twin parts from the reference
+  (the Sulphur 3 tasks on record are #1140, #1177, #1186, #1187, #1188, #1200; none compares per forward).
+- For step 4, from records only (task 1166, `/home/smarton/fasth3/private/erosmax-full-ref/TABLE.txt`): ErosMax full
+  (v1n) twin against its ComfyUI reference, same clip and recipe, tree defaults (the four off): final video latent
+  PCC 0.99959, 49.2 dB, relative error 0.0287. Task 1188's Sulphur 3 twin: 0.99664, 40.2 dB. Task 1166 kept the
+  reference's forward outputs but its twins kept only the final latent, and its base H3 run (Y) was a device run with
+  no ComfyUI reference: no per-forward error is on record for base H3 or ErosMax full. Say so if the answer is growth.
