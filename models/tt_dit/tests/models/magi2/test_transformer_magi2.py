@@ -423,7 +423,7 @@ def test_expert_kernel_time(mesh_device):
     x_all = layout.replicated(torch.randn(1, hl, n, d, generator=gen), dtype=ttnn.bfloat16)
     first = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[0]).float()  # noqa: E731
     results = {}
-    for s in [float(v) for v in os.environ.get("MAGI2_EXPK_ZIPF", "1.2,0").split(",")]:
+    for s in [float(v) for v in os.environ.get("MAGI2_EXPK_ZIPF", "1.2,0").replace(";", ",").split(",")]:
         wl_host = _zipf_routing(hl, n, e, ec, core.top_k, s, gen)
         loads = (wl_host > 0).sum(2)[0]  # [hl, ec]
         wl = layout.replicated(wl_host)
