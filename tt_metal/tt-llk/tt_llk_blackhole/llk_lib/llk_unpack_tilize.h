@@ -11,7 +11,6 @@
 #include "ckernel_defs.h"
 #include "ckernel_globals.h"
 #include "ckernel_ops.h"
-#include "ckernel_template.h"
 #include "cunpack_common.h"
 #include "hal/cfg.h"
 #include "hal/mop.h"

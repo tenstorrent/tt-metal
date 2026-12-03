@@ -36,7 +36,6 @@
 
 #include "ckernel_include.h"
 #include "ckernel_ops.h"
-#include "ckernel_template.h"
 #include "cmath_common.h"
 #include "hal/cfg.h"
 #include "hal/fpu.h"
