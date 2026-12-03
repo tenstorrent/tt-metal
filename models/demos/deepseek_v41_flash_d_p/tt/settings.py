@@ -1472,6 +1472,15 @@ TABLE = {
         "address). copy = the path before (P.39): each re-index layer has its own slab, written with layer 20's rows "
         "in the same chunk (~96 MiB a chip a slot at 1M on 8x4)",
     ),
+    "STORE": Setting(
+        "slab",
+        ("slab", "paged"),
+        "pone Ph1 ST-1 (relpf/pone/PLAN.md, track store; default slab until Phase 6): where a chunk's compressed-KV rows "
+        "and index keys go (tt/store_api.py). slab = P's own served slabs only (the path before, bit-identical). paged = "
+        "also the installed store (rel7's tt/p_store.PagedPStore: the user's pages of rel7's paged pool through the page "
+        "table, rel7's decode key slabs k_cache / k_head; on the device, no host read-back, no sync). ST-1 writes only: "
+        "P still reads its own slab",
+    ),
     "WINDOW_RING_CORES": Setting(
         8,
         None,

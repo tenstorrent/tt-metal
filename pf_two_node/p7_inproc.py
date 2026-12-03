@@ -21,6 +21,30 @@ LBC = {0: list(range(40)), 1: [2, 8, 14], 2: [2, 8, 14], 3: [20], 4: [20]}
 HIST_LAYERS = (2, 8, 14, 20)
 
 
+def _store_paged():
+    return os.environ.get("DS41_STORE", "slab") == "paged"
+
+
+def _ids_caller():
+    """pone H1-1: PONE_IDS_CALLER (default: on under DS41_STORE=paged, off otherwise)."""
+    v = os.environ.get("PONE_IDS_CALLER")
+    return _store_paged() if v is None else v == "1"
+
+
+def _free_carry(ttnn, wc, t):
+    """Free a TtWindowCache.carry() result unless it is (or aliases) the cache's own: the shared zero carry, or a full-range slice of the kept tail
+    (a view of its buffer, K-1)."""
+    if t is None or not t.is_allocated():
+        return
+    own = [getattr(getattr(wc, "tables", None), "zero_carry", None)]
+    tail = getattr(wc, "_tail", None)
+    if tail is not None:
+        own.append(tail[1])
+    if any(x is not None and x.is_allocated() and x.buffer_address() == t.buffer_address() for x in own):
+        return
+    ttnn.deallocate(t)
+
+
 class FrameFile:
     """send callback writing the FAKE_D_SAVE layout of one request"""
 
@@ -63,6 +87,14 @@ class PInProc:
         self.runtime, self.kv = self._build(mesh_device, nslot, max_seq, self.n_layers)
         self.model = self.runtime.model
         self.trs = [TtnnReader(self.kv, s) for s in range(nslot)]
+        # pone H1-1 (PONE_IDS_CALLER=1; default on under DS41_STORE=paged, =0 forces it off): the chunk's ids come from the
+        # request (pf_two_node/ids_from_request.py), not the adapter's blocking read-back of the payload (audit-p H1 [M]:
+        # with no per-chunk export / sync, 83.0 -> 73.1 ms a chunk)
+        self.ids_ctx = None
+        if _ids_caller():
+            from pf_two_node import ids_from_request
+
+            self.ids_ctx = ids_from_request.install(self.runtime)
         self.build_s = time.perf_counter() - t0
         log(
             f"P7 P in-process: built in {self.build_s:.1f} s, skip_mode {self.model.skip_mode}, chunk {self.chunk}, {nslot} slots x {max_seq}"
@@ -220,6 +252,96 @@ class PInProc:
                 next(g)
             except StopIteration as e:
                 return e.value
+
+    # ---- pone ST-1: the store path (DS41_STORE=paged) ------------------------------------------------------------------------------------------------
+    def prefill_store(self, rid, ids, cap, store, user, slot=0, carry=None):
+        """``store_steps`` run to the end -> its timing dict"""
+        g = self.store_steps(rid, ids, cap, store, user, slot=slot, carry=carry)
+        while True:
+            try:
+                next(g)
+            except StopIteration as e:
+                return e.value
+
+    def store_steps(self, rid, ids, cap, store, user, slot=0, carry=None):
+        """pone ST-1 (relpf/pone/PLAN.md): compute [0, cap) of ``ids`` for rel7's global user ``user`` with the chunk rows going to ``store`` (rel7's
+        tt/p_store.PagedPStore, installed for the request: tt/store_api.publish from P's compressor) on the device. Per chunk: the store's id tables (h2d),
+        the chunk; no slices, no read-back, no sync, no frames (the ZC / export path is not used). ``carry`` (default PONE_STORE_CARRY, on): after the last
+        chunk the window rows at cap of the layers P computed (0-19 under DECODER_SKIP=decode) -> store.put_carry (rel7's rings). One sync
+        after the chunks and one after the carries (PONE_STORE_NOSYNC=1: none; compute_s is then host enqueue time). Yields (lo, hi) after each chunk is enqueued; returns the timing dict.
+        P still reads its own slot state (ST-1): a request starts at 0 (a resume at an APC hit is Ph2)."""
+        ttnn = self.ttnn
+        from models.demos.deepseek_v41_flash_d_p.tests.bringup.contract import caches as C
+        from models.demos.deepseek_v41_flash_d_p.tests.bringup.contract import server_rules as R
+        from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+        assert store_api.mode() == "paged", "store_steps needs DS41_STORE=paged (P's compressor publishes to the store)"
+        cap = int(cap)
+        ids = np.asarray(ids, dtype=np.int64).reshape(-1)
+        assert 0 < cap <= ids.size, (cap, ids.size)
+        carry = os.environ.get("PONE_STORE_CARRY", "1") == "1" if carry is None else bool(carry)
+        chunks = self.plan(cap)
+        req_ids = ids if self.ids_ctx is not None else None
+        ctimes = [] if os.environ.get("P7_P_CHUNK_TIMES", "0") == "1" else None
+        nosync = os.environ.get("PONE_STORE_NOSYNC", "0") == "1"
+        prev = store_api.install(store)
+        t0 = time.perf_counter()
+        try:
+            store.bind(user, None, 0, cap, False)
+            if ctimes is not None:
+                ttnn.synchronize_device(self.md)
+            tc = time.perf_counter()
+            for lo, hi, last in chunks:
+                store.chunk(lo, hi, self.chunk)
+                inp = C.payload_tensor(
+                    self.md, R.server_payload(ids[lo : lo + self.chunk], lo, hi, chunk=self.chunk, sp=self.sp)
+                )
+                self.runtime.prefill_chunk(
+                    inp,
+                    self.kv,
+                    slot_id=slot,
+                    actual_start=lo,
+                    actual_end=hi,
+                    request_id=rid,
+                    last=last,
+                    global_write_start=lo,
+                    req_ids=req_ids,
+                )
+                ttnn.deallocate(inp)
+                if ctimes is not None:  # (P7_P_CHUNK_TIMES=1: the chunk's device time alone)
+                    ttnn.synchronize_device(self.md)
+                    ctimes.append(round(1e3 * (time.perf_counter() - tc), 2))
+                yield (lo, hi)
+                tc = time.perf_counter()
+            if not nosync:  # (one sync a request: compute_s comparable with prefill_steps' (its sync after the chunks))
+                ttnn.synchronize_device(self.md)
+            t1 = time.perf_counter()
+            nwin = 0
+            if carry:
+                nwin = min(self.n_layers, 20) if os.environ.get("DS41_DECODER_SKIP") == "decode" else self.n_layers
+                st = self.runtime.state(self.kv, slot)
+                for L in range(nwin):
+                    wc = st.window[L]
+                    c = wc.carry(cap)
+                    store.put_carry(L, c, cap)
+                    _free_carry(ttnn, wc, c)
+            sstats = store.finish()
+        except BaseException:
+            if store.binding is not None:
+                store.finish()
+            raise
+        finally:
+            store_api.install(prev)
+        if not nosync:
+            ttnn.synchronize_device(self.md)
+        t2 = time.perf_counter()
+        tm = dict(
+            chunks=len(chunks), compute_s=round(t1 - t0, 4), read_s=0.0, window_s=round(t2 - t1, 4), carries=nwin, store=sstats
+        )
+        if ctimes:
+            tm["chunk_ms"] = ctimes
+        tm["total_s"] = round(time.perf_counter() - t0, 4)
+        return tm
 
     def prefill_steps(self, rid, ids, cap, send, geom, slot=0, dev=None):
         """``prefill`` as a generator (p7serve, DSV41_P7_STEP_CHUNKS > 0): yields (lo, hi) after each synchronous chunk (its reads done, the device

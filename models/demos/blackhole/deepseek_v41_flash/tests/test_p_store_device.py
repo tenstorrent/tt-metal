@@ -1,0 +1,335 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""G0m / G1 (pone Ph1 ST-1, track store): P's chunk writes into rel7's store on the device (tt/p_store.PagedPStore) against the ZC / host path's bytes.
+
+P = deepseek_v41_flash_d_p TtDS41Model, layers PSTORE_LAYERS (default 0,2,8,14,20: the four KV sources), P's default settings, real weights; the store is
+rel7's own objects, standalone: a PagedKVPool (fp8, DSV41_POOL_DTYPE's production dtype) with ring rows PSTORE_RING and the four owners' decode key slabs in
+the production layout (column-sharded bfloat8_b k_cache + replicated head slab k_head, DSV41DecodeIndexer.load_keys of zeros). Pages of the other users
+are fragmented first (interleaved admits), so the user's page table is not the identity.
+
+  run A  DS41_STORE=slab  (device only): chunks [0, n) -> P's own slabs (the reference: what the ZC / host path reads back)
+  run B  DS41_STORE=paged: the same chunks with the store bound to user PSTORE_USER (mesh row user // U), then put_carry of every layer's window at n
+  checks (device):
+    latents  rel7 pool rows (paged_gather_rows, fp8 -> bf16 exact) of every complete group == host fp8 (zc_emit.bf16_to_fp8_bytes = rel7's kernel
+             conversion) of P's slab rows, BIT-EQUAL, on all 8 columns of the user's mesh row; run A == run B slab bytes (P unchanged by the store)
+    keys     k_cache (entry e on column e % 8, slot e // 8) / k_head of the user vs (a) the format's host emulation of P's bf16 keys (fp4: rel7's
+             _fp4_blocks math; bf16: the keys) PCC >= 0.999 + exact fraction, (b) the ZC path's keys (P's served fp8 rows decoded) PCC (reported;
+             gated >= 0.999 under PONE_STORE_KEYS=bf16); every other user / mesh row still zero
+    rings    the carried layers' ring rows == host fp8 of P's window carry (slot p % R), other slots zero
+PSTORE_MODE=mock: run B only on the simulated Galaxy (every program built and enqueued, no execution): G0m.
+Out: PSTORE_OUT/pstore_<id>.json + 'PSTORE_RESULT' log lines.
+"""
+
+import json
+import os
+import time
+
+import numpy as np
+import pytest
+import torch
+from loguru import logger
+
+import ttnn
+
+R_, C_ = (int(v) for v in os.environ.get("PSTORE_MESH", "4x8").split("x"))
+FAB = os.environ.get("PSTORE_FAB", "1d_ring")
+LAYERS = [int(v) for v in os.environ.get("PSTORE_LAYERS", "0,2,8,14,20").split(",")]
+CHUNK = int(os.environ.get("PSTORE_CHUNK", "5120"))
+NTOK = int(os.environ.get("PSTORE_NTOK", str(2 * CHUNK + CHUNK // 2)))  # (a partial last chunk)
+MAXSEQ = int(os.environ.get("PSTORE_MAXSEQ", str(-(-(NTOK + CHUNK) // CHUNK) * CHUNK)))
+MODE = os.environ.get("PSTORE_MODE", "device")
+OUT = os.environ.get("PSTORE_OUT", "/tmp")
+U = int(os.environ.get("PSTORE_U", "2"))
+USER = int(os.environ.get("PSTORE_USER", "5"))
+RING = int(os.environ.get("PSTORE_RING", "288"))
+HEAD_POS = int(
+    os.environ.get("PSTORE_HEAD_POS", "4096")
+)  # (small: the later chunks skip the head slab, as past 32k in production)
+ID = f"L{'-'.join(map(str, LAYERS))}-{R_}x{C_}-{CHUNK}-n{NTOK}-{MODE}-{os.environ.get('PONE_STORE_KEYS', 'fp4')}"
+PAD_ID = 0xFFFFFFFF
+
+
+def _params():
+    from models.demos.common.bringup.testing.harness import spec
+    from models.demos.deepseek_v41_flash_d_p.bringup.hooks import device_params
+
+    p = dict(device_params(spec()))
+    p["fabric_config"] = {
+        "1d_ring": ttnn.FabricConfig.FABRIC_1D_RING,
+        "torus_xy": ttnn.FabricConfig.FABRIC_2D_TORUS_XY,
+    }[FAB]
+    if os.environ.get("PSTORE_L1_SMALL"):
+        p["l1_small_size"] = int(os.environ["PSTORE_L1_SMALL"])
+    return p
+
+
+def _pcc(a, b):
+    a, b = a.double().flatten(), b.double().flatten()
+    a, b = a - a.mean(), b - b.mean()
+    return float((a @ b) / (a.norm() * b.norm() + 1e-30))
+
+
+def _fp4_ref(x):
+    """rel7 DSV41DecodeIndexer._fp4_blocks (e2m1, per-32 power-of-two scale) on the host, fp32."""
+    sh = x.shape
+    f = x.float().reshape(-1, 32)
+    amax = f.abs().amax(dim=-1, keepdim=True)
+    scale = torch.exp2(torch.ceil(torch.log2(torch.clamp(amax, min=6 * 2.0**-126) / 6.0)))
+    y = torch.clamp(f / scale, -6.0, 6.0)
+    mag = y.abs()
+    step = (mag >= 2.0).float() * 0.5 + ((mag >= 4.0).float() * 1.0 + 0.5)
+    r = torch.floor(mag / step + 0.5)
+    return (r * step * torch.sign(y) * scale).reshape(sh)
+
+
+def _fp8_of_bf16(x_bf16):
+    """host bf16 [n, w] -> the bf16 values of rel7's fp8 e4m3 conversion (zc_emit.bf16_to_fp8_bytes = row_scatter.cpp), exact"""
+    from pf_two_node.zc_emit import bf16_to_fp8_bytes
+
+    b = bf16_to_fp8_bytes(x_bf16.contiguous().view(torch.int16).numpy())
+    return torch.from_numpy(np.ascontiguousarray(b)).view(torch.float8_e4m3fn).to(torch.bfloat16).reshape(x_bf16.shape)
+
+
+def _dev(t, r, c):
+    return ttnn.to_torch(ttnn.get_device_tensors(t)[r * C_ + c])
+
+
+class _D:
+    """rel7's side, standalone: the paged pool + the key owners' decode key slabs (production layout)"""
+
+    def __init__(self, md):
+        from models.demos.blackhole.deepseek_v41_flash.tt.paged_ops import PagedKVPool
+
+        self.md, self.U = md, U
+        pages_user = -(-(MAXSEQ + 128) // 128)
+        self.pool = PagedKVPool(
+            md, U, U * pages_user + 64, max(LAYERS) + 1, MAXSEQ + 128, ring_rows=RING, dtype=ttnn.fp8_e4m3
+        )
+        B = R_ * U
+        # other users first, interleaved: the user's pages are scattered (not 0, 1, 2, ...)
+        others = [b for b in range(B) if b // U == USER // U and b != USER]
+        for b in others:
+            self.pool.admit(b, 300)
+        self.pool.admit(USER, 1)
+        for b in others:
+            self.pool.grow(b, 900)
+        self.index_owner = {}
+        for L in (2, 8, 14, 20):
+            if L not in LAYERS:
+                continue
+            ratio = 1 if L == 20 else 2
+            n_alloc = -(-(MAXSEQ // ratio + 32) // 32) * 32
+            n_alloc = -(-n_alloc // (32 * C_)) * (32 * C_)
+            nl = n_alloc // C_
+            n_head = min(n_alloc, -(-(HEAD_POS // ratio + 32) // 32) * 32)
+            kc = ttnn.from_torch(
+                torch.zeros(B, C_, nl, 128),
+                device=md,
+                dtype=ttnn.bfloat8_b,
+                layout=ttnn.TILE_LAYOUT,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ShardTensor2dMesh(md, dims=(0, 1), mesh_shape=(R_, C_)),
+            )
+            kh = ttnn.from_torch(
+                torch.zeros(B, 1, n_head, 128),
+                device=md,
+                dtype=ttnn.bfloat8_b,
+                layout=ttnn.TILE_LAYOUT,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ShardTensor2dMesh(md, dims=(0, None), mesh_shape=(R_, C_)),
+            )
+            self.index_owner[L] = type("Owner", (), dict(ratio=ratio, cs=True, n_head=n_head, k_cache=kc, k_head=kh))()
+
+    def gather(self, rows, mrow):
+        """pool rows (host int64) of mesh row ``mrow`` -> {column: bf16 [n, 512]} (rel7's paged_gather_rows: fp8 -> bf16, exact)"""
+        from models.demos.blackhole.deepseek_v41_flash.tt.paged_ops import paged_gather_rows
+
+        ids = ttnn.from_torch(
+            rows.to(torch.int32).reshape(1, -1),
+            device=self.md,
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(self.md),
+        )
+        out = paged_gather_rows(self.pool.pool, ids)
+        res = {c: _dev(out, mrow, c).reshape(-1, 512).to(torch.bfloat16) for c in range(C_)}
+        ttnn.deallocate(out)
+        ttnn.deallocate(ids)
+        return res
+
+
+def _chunks():
+    return [(lo, min(lo + CHUNK, NTOK)) for lo in range(0, NTOK, CHUNK)]
+
+
+def _run(model, tokens, state, store=None, capture=None):
+    """P's chunks [0, NTOK) through LAYERS (the adapter's per-chunk sequence: begin_chunk, embed, layers with the chunk's end)"""
+    for lo, hi in _chunks():
+        if store is not None:
+            store.chunk(lo, hi, CHUNK)
+        ids = torch.full((CHUNK,), PAD_ID, dtype=torch.int64)
+        ids[: hi - lo] = tokens[lo:hi]
+        state.note_tokens(ids, lo, hi)
+        model.begin_chunk(ids, lo)
+        h = model.embed(ids, lo)
+        for i in LAYERS:
+            h2 = model.layer(i, h, lo, state, end=hi)
+            model.free(h)
+            h = h2
+        model.free(h)
+    model.sync()
+
+
+def _slab_bytes(state):
+    out = {}
+    for L in (2, 8, 14, 20):
+        if L in state.compress:
+            cc = state.compress[L]
+            out[L] = (
+                cc.ckv.to_host(NTOK),
+                cc.index_k.served_bytes(NTOK) if cc.index_k.fp8 else cc.index_k.to_host(NTOK),
+            )
+    return out
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params", [pytest.param((R_, C_), _params(), id=ID)], indirect=["mesh_device", "device_params"]
+)
+@pytest.mark.timeout(7200)
+def test_p_store(mesh_device, device_params, monkeypatch):
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+    from models.demos.deepseek_v41_flash_d_p.tt.model import TtDS41Model
+    from models.demos.deepseek_v41_flash_d_p.tt.runners.adapter import model_path
+    from models.demos.deepseek_v41_flash_d_p.tt.settings import settings
+
+    os.makedirs(OUT, exist_ok=True)
+    res = dict(id=ID, layers=LAYERS, chunk=CHUNK, ntok=NTOK, maxseq=MAXSEQ, user=USER, U=U, ring=RING, mode=MODE)
+    t0 = time.time()
+    model = TtDS41Model(mesh_device, model_path(), LAYERS, max_seq=MAXSEQ, chunk=CHUNK)
+    logger.info(
+        f"PSTORE {ID}: P loaded in {time.time() - t0:.1f} s; settings STORE default {settings.table['STORE'].default}"
+    )
+    d = _D(mesh_device)
+    store = PS.PagedPStore(d, chunk_sizes=(CHUNK,))  # (persistent id tables: before any capture)
+    g = torch.Generator().manual_seed(4321)
+    tokens = torch.randint(100, 120000, (NTOK,), generator=g, dtype=torch.int64)
+    mrow, u = USER // U, USER % U
+    ref = None
+    if MODE != "mock":  # ---- run A: P's own slabs only
+        monkeypatch.setenv("DS41_STORE", "slab")
+        sa = model.new_state(MAXSEQ)
+        _run(model, tokens, sa)
+        ref = _slab_bytes(sa)
+        sa.free()
+    # ---- run B: the store
+    monkeypatch.setenv("DS41_STORE", "paged")
+    keys_bf16 = {}
+    if MODE != "mock":
+        orig = store.write_keys
+
+        def write_keys(layer, keys_dev, lo, hi):
+            r = PS.SRC_RATIO[layer]
+            keys_bf16[(layer, lo)] = _dev(keys_dev, 0, 0).reshape(-1, 128)[: hi // r - lo // r].float()
+            return orig(layer, keys_dev, lo, hi)
+
+        store.write_keys = write_keys
+    prev = store_api.install(store)
+    sb = model.new_state(MAXSEQ)
+    store.bind(USER, None, 0, NTOK)
+    t1 = time.time()
+    _run(model, tokens, sb, store=store)
+    carries = {}
+    for L in LAYERS:
+        c = sb.window[L].carry(NTOK)
+        if MODE != "mock":
+            carries[L] = _dev(c, 0, 0).reshape(128, 512).to(torch.bfloat16)
+        store.put_carry(L, c, NTOK)
+    model.sync()
+    res["run_b_s"] = round(time.time() - t1, 2)
+    res["store"] = store.finish()
+    store_api.install(prev)
+    logger.info(f"PSTORE {ID}: run B done ({res['run_b_s']} s), store {res['store']}")
+    if MODE == "mock":
+        logger.info(f"PSTORE_RESULT {ID}: BUILD_OK (mock: every program of P + the store built and enqueued)")
+        json.dump(res, open(os.path.join(OUT, f"pstore_{ID}.json"), "w"), indent=1)
+        return
+    got = _slab_bytes(sb)
+    ok = True
+    # ---- P unchanged by the store (run A == run B, P's own served bytes)
+    res["p_slab_equal"] = {
+        L: bool(torch.equal(ref[L][0], got[L][0]) and torch.equal(ref[L][1], got[L][1])) for L in ref
+    }
+    ok &= all(res["p_slab_equal"].values())
+    # ---- latents: pool == host fp8 of P's slab rows, bit-equal, every column of the user's mesh row
+    lat = {}
+    for L in sorted(ref):
+        r = PS.SRC_RATIO[L]
+        e = torch.arange(NTOK // r)
+        rows = d.pool.phys_rows(USER, L, e)
+        want = _fp8_of_bf16(got[L][0][: e.numel()].to(torch.bfloat16))
+        cols = d.gather(rows, mrow)
+        eq = [bool(torch.equal(cols[c].view(torch.int16), want.view(torch.int16))) for c in range(C_)]
+        nbad = int((cols[0].view(torch.int16) != want.view(torch.int16)).sum())
+        lat[L] = dict(entries=int(e.numel()), bit_equal_cols=sum(eq), mismatched_values_col0=nbad)
+        ok &= all(eq)
+    res["latents"] = lat
+    # ---- keys
+    fmt = os.environ.get("PONE_STORE_KEYS", "fp4")
+    keys = {}
+    for L, ix in d.index_owner.items():
+        r = ix.ratio
+        E = NTOK // r
+        nat = torch.cat([keys_bf16[(L, lo)] for lo, _ in _chunks()])[:E]
+        emu = _fp4_ref(nat) if fmt == "fp4" else nat
+        zc = got[L][1]  # served fp8 rows (uint8 [.., 192])
+        from models.demos.deepseek_v41_flash_d_p.tt.compressor import fp8_rows_decode
+
+        zcv = fp8_rows_decode(zc)[:E].float()
+        kc = {c: _dev(ix.k_cache, mrow, c).float() for c in range(C_)}  # [U, 1, nl, 128]
+        dev = torch.zeros(E, 128)
+        for c in range(C_):
+            nc = -(-(E - c) // C_)
+            dev[c::C_] = kc[c][u, 0, :nc]
+        kh = _dev(ix.k_head, mrow, 0).float()
+        m = min(E, ix.n_head)
+        head_eq = bool(torch.equal(kh[u, 0, :m], dev[:m]))
+        others_zero = all(bool((kc[c][[x for x in range(U) if x != u]] == 0).all()) for c in range(C_))
+        other_rows_zero = all(bool((_dev(ix.k_cache, rr, 0).float() == 0).all()) for rr in range(R_) if rr != mrow)
+        keys[L] = dict(
+            entries=E,
+            pcc_vs_format=round(_pcc(dev, emu), 6),
+            exact_frac_vs_format=round(float((dev == emu).float().mean()), 6),
+            max_abs_vs_format=float((dev - emu).abs().max()),
+            pcc_vs_zc=round(_pcc(dev, zcv), 6),
+            pcc_format_vs_zc=round(_pcc(emu, zcv), 6),
+            head_entries=m,
+            head_equals_slab=head_eq,
+            other_users_zero=others_zero,
+            other_rows_zero=other_rows_zero,
+        )
+        ok &= keys[L]["pcc_vs_format"] >= 0.999 and head_eq and others_zero and other_rows_zero
+        if fmt == "bf16":
+            ok &= keys[L]["pcc_vs_zc"] >= 0.999
+    res["keys"] = keys
+    # ---- rings
+    rings = {}
+    for L, x in carries.items():
+        base = d.pool.ring_base(L) + u * RING
+        cols = d.gather(torch.arange(base, base + RING), mrow)
+        want = torch.zeros(RING, 512, dtype=torch.bfloat16)
+        for i, p in enumerate(range(NTOK - 128, NTOK)):
+            if p >= 0:
+                want[p % RING] = x[i]
+        want = _fp8_of_bf16(want)
+        eq = sum(bool(torch.equal(cols[c].view(torch.int16), want.view(torch.int16))) for c in range(C_))
+        rings[L] = eq
+        ok &= eq == C_
+    res["rings_bit_equal_cols"] = rings
+    res["ok"] = bool(ok)
+    json.dump(res, open(os.path.join(OUT, f"pstore_{ID}.json"), "w"), indent=1, default=str)
+    logger.info(f"PSTORE_RESULT {ID}: ok={ok} {json.dumps(res, default=str)}")
+    sb.free()
+    store.free()
+    assert ok, res

@@ -1,0 +1,782 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""G0 (pone Ph1 ST-1, track store): CPU tests of tt/p_store.py (PagedPStore, rel7's store as P's store: the write path) and P's
+tt/store_api.py, no device, no ttnn import (a fake ttnn is installed in sys.modules).
+
+  * id math against rel7's OWN layout code: PagedKVPool.phys_rows (pages fragmented by interleaved admits / grows of several users), the
+    column-sharded key slab of DSV41DecodeIndexer.load_keys (entry e on column e % cols at slot e // cols) and its replicated head slab, the
+    rings (slot p % ring_rows); per user, source layer, ratio 1 / 2, page edges, 64-aligned chunk starts, chunk sizes 1024 / 2048 / 3072 / 5120;
+  * a data-carrying, ALIASING fake ttnn (a reshape is a view of its parent's buffer; deallocate frees the buffer; every consumer asserts its
+    inputs are alive, a second free of a buffer fails): PagedPStore driven through store_api.publish as P's compressor drives it, chunk after
+    chunk, then the pool / key slabs / rings compared with the layouts above, everything outside the user's rows untouched, no temporary
+    left allocated, the caller's rows never freed;
+  * PInProc.store_steps (pf_two_node/p7_inproc.py) with a fake runtime: bind / chunk / carries / finish order, ids from the caller.
+
+    cd models/demos/blackhole/deepseek_v41_flash/tests && PYTHONPATH=<tree>:. pytest --noconftest -q test_p_store_cpu.py
+"""
+
+import os
+import sys
+import types
+
+import pytest
+import torch
+
+ROWS, COLS = 4, 8
+SENT = -7.0  # every slab / pool row starts at this value: a write outside the user's rows shows up
+
+
+# ==================================================================================================== fake ttnn
+class _Buf:
+    n = 0
+
+    def __init__(self):
+        _Buf.n += 1
+        self.uid, self.alive = _Buf.n, True
+
+
+class _T:
+    """A mesh tensor: logical ``shape`` (per device), per-device data ``d`` {(r, c): torch tensor} (512-wide rows are carried as 8 values to keep
+    the test small: the row copies never look inside a row). ``buf`` is shared by views."""
+
+    def __init__(self, shape, d, dtype="bf16", layout="rm", buf=None, host=False):
+        self.shape, self.d, self.dtype, self.layout = list(shape), d, dtype, layout
+        self.buf, self.host = buf or _Buf(), host
+
+    def is_allocated(self):
+        return self.buf.alive
+
+    def buffer_address(self):
+        return self.buf.uid
+
+
+def _need(*ts):
+    for t in ts:
+        assert t.is_allocated(), "read of a freed (or aliased-and-freed) tensor"
+
+
+def _w(width):
+    return 8 if int(width) == 512 else int(width)
+
+
+def _fp4_ref(x):
+    """fp4 (e2m1, per-32 power-of-two scale) quantise-dequantise as rel7's DSV41DecodeIndexer._fp4_blocks computes it (fp32)."""
+    sh = x.shape
+    f = x.float().reshape(-1, 32)
+    amax = f.abs().amax(dim=-1, keepdim=True)
+    scale = torch.exp2(torch.ceil(torch.log2(torch.clamp(amax, min=6 * 2.0**-126) / 6.0)))
+    y = torch.clamp(f / scale, -6.0, 6.0)
+    mag = y.abs()
+    step = (mag >= 2.0).float() * 0.5 + ((mag >= 4.0).float() * 1.0 + 0.5)
+    r = torch.floor(mag / step + 0.5)
+    return (r * step * torch.sign(y) * scale).reshape(sh)
+
+
+class FakeTTNN(types.ModuleType):
+    ROW_MAJOR_LAYOUT, TILE_LAYOUT, DRAM_MEMORY_CONFIG = "rm", "tile", "dram"
+    uint32, int32, bfloat16, bfloat8_b, float32 = "u32", "i32", "bf16", "bfp8", "f32"
+
+    def __init__(self, md):
+        super().__init__("ttnn")
+        self.md = md
+        self.live = {}  # buf uid -> tensor (device tensors made by the fake, not freed yet)
+        self.calls = []
+
+    # ---- construction
+    def _dev(self, shape, d, dtype, layout):
+        t = _T(shape, d, dtype, layout)
+        self.live[t.buf.uid] = t
+        return t
+
+    def Shape(self, s):
+        return list(s)
+
+    def ShardTensor2dMesh(self, md, dims, mesh_shape):
+        return ("shard", tuple(dims), tuple(mesh_shape))
+
+    def ReplicateTensorToMesh(self, md):
+        return ("rep",)
+
+    def _shards(self, x, mapper):
+        out = {}
+        for r in range(ROWS):
+            for c in range(COLS):
+                v = x
+                if mapper is not None and mapper[0] == "shard":
+                    d0, d1 = mapper[1]
+                    if d0 is not None:
+                        v = v.chunk(ROWS, dim=d0)[r]
+                    if d1 is not None:
+                        v = v.chunk(COLS, dim=d1)[c]
+                out[(r, c)] = v.clone()
+        return out
+
+    def from_torch(self, x, dtype=None, layout=None, mesh_mapper=None, device=None, memory_config=None):
+        d = self._shards(x, mesh_mapper)
+        shape = list(next(iter(d.values())).shape)
+        if device is None:
+            return _T(shape, d, dtype, layout, host=True)
+        return self._dev(shape, d, dtype, layout)
+
+    def to_device(self, host, md, memory_config=None):
+        assert host.host
+        return self._dev(host.shape, {k: v.clone() for k, v in host.d.items()}, host.dtype, host.layout)
+
+    def allocate_tensor_on_device(self, shape, dtype, layout, md, mc):
+        w = list(shape)
+        if dtype != self.uint32:  # (row data: 512-wide rows carried as 8 values; id lists as they are)
+            w[-1] = _w(w[-1])
+        return self._dev(shape, {k: torch.zeros(w) for k in self._keys()}, dtype, layout)
+
+    def zeros(self, shape, dtype=None, layout=None, device=None, memory_config=None):
+        return self.allocate_tensor_on_device(shape, dtype, layout, device, memory_config)
+
+    def _keys(self):
+        return [(r, c) for r in range(ROWS) for c in range(COLS)]
+
+    def copy_host_to_device_tensor(self, host, dev):
+        _need(dev)
+        assert host.host and host.shape == dev.shape and host.dtype == dev.dtype, (
+            host.shape,
+            dev.shape,
+            host.dtype,
+            dev.dtype,
+        )
+        for k in dev.d:
+            dev.d[k].copy_(host.d[k])
+        self.calls.append(("h2d", tuple(dev.shape)))
+
+    def deallocate(self, t):
+        assert t.buf.alive, "double free"
+        t.buf.alive = False
+        self.live.pop(t.buf.uid, None)
+
+    # ---- ops
+    def reshape(self, t, shape):
+        _need(t)
+        v = _T(shape, {k: x.reshape(*shape[:-1], x.shape[-1]) for k, x in t.d.items()}, t.dtype, t.layout, buf=t.buf)
+        return v  # a VIEW: same buffer
+
+    def to_layout(self, t, layout):
+        _need(t)
+        return self._dev(t.shape, {k: x.clone() for k, x in t.d.items()}, t.dtype, layout)
+
+    def typecast(self, t, dtype):
+        _need(t)
+        return self._dev(t.shape, {k: x.clone() for k, x in t.d.items()}, dtype, t.layout)
+
+    def embedding(self, ids, tab, layout=None):
+        _need(ids, tab)
+        assert len(tab.shape) == 2 and tab.layout == "rm"
+        d = {k: tab.d[k][ids.d[k].reshape(-1).long()].reshape(1, -1, tab.d[k].shape[-1]) for k in tab.d}
+        return self._dev([1, int(ids.shape[-1]), int(tab.shape[-1])], d, tab.dtype, "rm")
+
+    def fp4(self, t):
+        _need(t)
+        assert t.layout == "tile" and t.dtype == "bf16"
+        return self._dev(t.shape, {k: _fp4_ref(x) for k, x in t.d.items()}, "bf16", "tile")
+
+
+def _pages(x):
+    """[..., R, 128] -> [R_flat / 32 * 4, 32, 32] tile pages (page = flat tile row * 4 + tile column)."""
+    f = x.reshape(-1, 128)
+    return f.reshape(-1, 32, 4, 32).permute(0, 2, 1, 3).reshape(-1, 32, 32)
+
+
+def _unpages(p, shape):
+    """inverse of ``_pages`` into ``shape`` ([..., R, 128])"""
+    return p.reshape(-1, 4, 32, 32).permute(0, 2, 1, 3).reshape(shape)
+
+
+def _row_copy_raw(fk):
+    def row_copy_raw(dst, src, ids, n, c0=0, base_offset=0, n_cores=64, g=8, dst_page_b=None, row_b=None):
+        _need(dst, src, ids)
+        assert dst_page_b == row_b == 1088 and dst.dtype == src.dtype == "bfp8" and dst.layout == src.layout == "tile"
+        assert int(ids.shape[-1]) == n, (ids.shape, n)
+        for k in dst.d:
+            sp = _pages(src.d[k])
+            idv = ids.d[k].reshape(-1)[c0 : c0 + n].long()
+            m = idv != -1
+            if not bool(m.any()):
+                continue
+            dp = _pages(dst.d[k])  # (a copy: written back below)
+            assert int(idv[m].max()) < dp.shape[0], "page outside the slab"
+            dp[idv[m]] = sp[: idv.numel()][m]
+            dst.d[k].copy_(_unpages(dp, dst.d[k].shape))
+        fk.calls.append(("row_copy_raw", n))
+
+    return row_copy_raw
+
+
+def _scatter(fk):
+    def paged_scatter_rows(pool, src, row_ids, n_cores=16, base_offset=0):
+        _need(pool, src, row_ids)
+        assert src.layout == "rm" and src.dtype == "bf16" and int(row_ids.shape[-1]) == int(src.shape[-2])
+        for k in pool.d:
+            P, S = pool.d[k].reshape(-1, pool.d[k].shape[-1]), src.d[k].reshape(-1, src.d[k].shape[-1])
+            idv = row_ids.d[k].reshape(-1).long()
+            m = idv != -1
+            P[idv[m] + int(base_offset)] = S[m]
+        fk.calls.append(("scatter", int(src.shape[-2]), int(base_offset)))
+
+    return paged_scatter_rows
+
+
+class _MD:
+    shape = (ROWS, COLS)
+
+
+@pytest.fixture
+def fk(monkeypatch):
+    md = _MD()
+    t = FakeTTNN(md)
+    monkeypatch.setitem(sys.modules, "ttnn", t)
+    po = types.ModuleType("models.demos.blackhole.deepseek_v41_flash.tt.paged_ops")
+    po.paged_scatter_rows = _scatter(t)
+    kx = types.ModuleType("models.demos.blackhole.deepseek_v41_flash.tt.kx_raw_copy")
+    kx.row_copy_raw = _row_copy_raw(t)
+    f4 = types.ModuleType("models.demos.blackhole.deepseek_v41_flash.tt.pf_fp4")
+    f4.fp4_fused = t.fp4
+    import models.demos.blackhole.deepseek_v41_flash.tt as dtt
+
+    for name, mod in (("paged_ops", po), ("kx_raw_copy", kx), ("pf_fp4", f4)):
+        monkeypatch.setitem(sys.modules, f"models.demos.blackhole.deepseek_v41_flash.tt.{name}", mod)
+        monkeypatch.setattr(dtt, name, mod, raising=False)
+    monkeypatch.delenv("DS41_STORE", raising=False)
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+    monkeypatch.setattr(store_api, "_ACTIVE", [None])
+    return t
+
+
+# ==================================================================================================== rel7's own layout code
+def _pool(U, num_pages, ring_rows=128, n_ring_layers=40, max_ctx=1 << 20):
+    """rel7's PagedKVPool (its real host methods: user_key, admit, grow, phys_rows, table_host, ring_base) without a device (the fake ttnn
+    of the ``fk`` fixture in sys.modules)."""
+    from models.demos.blackhole.deepseek_v41_flash.tt.kv_paged import PageAllocator
+
+    assert isinstance(sys.modules.get("ttnn"), FakeTTNN), "use the fk fixture"
+    path = os.path.join(_D_TT, "paged_ops.py")
+    src = open(path).read()
+    mod = types.ModuleType("_rel7_paged_ops_real")
+    mod.__file__ = path
+    exec(
+        compile(src, "paged_ops.py", "exec"), mod.__dict__
+    )  # (the real module: the fixture may have faked the package's paged_ops)
+    p = mod.PagedKVPool.__new__(mod.PagedKVPool)
+    p.md, p.T, p.num_pages, p.ring_rows = _MD(), U, num_pages, ring_rows
+    p.rows, p.cols = ROWS, COLS
+    p.B = ROWS * U
+    p.max_pages = -(-max_ctx // 128)
+    p.ring_origin = num_pages * 320
+    p.n_ring_layers = n_ring_layers
+    p.scratch_origin = p.ring_origin + n_ring_layers * U * ring_rows
+    p.total_rows = p.scratch_origin
+    p.allocs = [PageAllocator(num_pages, 128, p.max_pages) for _ in range(ROWS)]
+    p.page_table = None
+    p.sync_page_table = lambda: None
+    return p
+
+
+_D_TT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tt")
+
+
+def _fragment(pool, users, tokens, seed=0):
+    """admit / grow ``users`` in an interleaved order so every user's pages are scattered over the pool"""
+    g = torch.Generator().manual_seed(seed)
+    for b in users:
+        pool.admit(b, 1)
+    left = {b: tokens[b] for b in users}
+    while any(v > 0 for v in left.values()):
+        for b in users:
+            if left[b] > 0:
+                step = int(torch.randint(64, 700, (1,), generator=g))
+                have = pool.allocs[b // pool.T].length[b]
+                pool.grow(b, min(have + step, tokens[b]))
+                left[b] = tokens[b] - pool.allocs[b // pool.T].length[b]
+
+
+# ==================================================================================================== id math (no ttnn)
+@pytest.mark.parametrize("U", [1, 2, 4])
+@pytest.mark.parametrize("S", [1024, 2048, 3072, 5120])
+def test_pool_ids_match_rel7_phys_rows(fk, U, S):
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+
+    users = list(range(ROWS * U))
+    tokens = {b: 6000 + 977 * b for b in users}
+    need = max(sum(-(-tokens[b] // 128) for b in users if b // U == r) for r in range(ROWS))
+    pool = _pool(U, num_pages=need + 16)
+    _fragment(pool, users, tokens, seed=S + U)
+    for b in users[:: max(1, U - 1)]:
+        pages = PS.user_page_row(pool, b)
+        assert torch.equal(pages, pool.table_host()[b][: pages.numel()].long())
+        n_tok = tokens[b]
+        for lo in list(range(0, n_tok, 64))[::7] + [
+            128 * 3 - 64,
+            128 * 5,
+        ]:  # 64-aligned starts, page edges and mid-page
+            hi = min(lo + S, n_tok)
+            if hi <= lo:
+                continue
+            for L in (2, 8, 14, 20):
+                r = PS.SRC_RATIO[L]
+                e0, e1 = lo // r, hi // r
+                ids = PS.pool_row_ids(pages, r, e0, S // r, e1 - e0)
+                want = pool.phys_rows(b, L, torch.arange(e0, e1))
+                assert torch.equal(ids[: e1 - e0] + PS.SRC_OFF[L], want), (b, L, lo, hi)
+                assert bool((ids[e1 - e0 :] == PS.SKIP).all())
+                # rows inside the user's own pages, inside the page region, one row per entry
+                v = ids[: e1 - e0]
+                assert (
+                    bool(((v // 320)[:, None] == pages[None, :]).any(dim=1).all()) and int(v.max()) < pool.ring_origin
+                )
+                assert v.unique().numel() == v.numel()
+
+
+def test_pool_ids_need_grown_pages():
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+
+    pages = torch.tensor([5, 9])  # 256 tokens
+    PS.pool_row_ids(pages, 1, 0, 256, 256)
+    with pytest.raises(AssertionError, match="need 3 pages"):
+        PS.pool_row_ids(pages, 1, 128, 256, 256)
+
+
+def test_mesh_rows_ids_skip_other_rows():
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+
+    m = PS.mesh_rows_ids(torch.arange(10), ROWS, 2)
+    assert m.dtype == torch.int32 and m.shape == (ROWS, 10)
+    assert torch.equal(m[2], torch.arange(10, dtype=torch.int32)) and bool((m[[0, 1, 3]] == -1).all())
+
+
+def _sim_keys(ix, u, chunks, keys_all, cols):
+    """Apply key_plan's ids for each chunk to host slabs: column-sharded k_cache [cols][UD, NL, 128], k_head [UD, NH, 128] (or natural k_cache)."""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+
+    r = ix.ratio
+    UD, NL = ix.k_cache.shape[0], ix.k_cache.shape[2]
+    kc = [torch.full((UD, NL, 128), SENT) for _ in range(cols if ix.cs else 1)]
+    kh = torch.full((UD, ix.n_head, 128), SENT) if ix.cs else None
+    for lo, hi, S in chunks:
+        n, e0, nv = S // r, lo // r, hi // r - lo // r
+        rows = torch.zeros(n, 128)
+        rows[:nv] = keys_all[e0 : e0 + nv]
+        plan = PS.key_plan(ix, u, e0, n, nv, cols)
+
+        def copy(dst, src_rows, ids):
+            m = ids != -1
+            dp = _pages(dst)
+            dp[ids[m]] = _pages(src_rows)[m]
+            dst.copy_(_unpages(dp, dst.shape))
+
+        if plan["cs"] is not None:
+            deint = PS.deinterleave_ids(n, cols).reshape(cols, n // cols)
+            for c in range(cols):
+                copy(kc[c], rows[deint[c].long()], plan["cs"])
+        if plan["nat"] is not None:
+            copy(kh if plan["target_nat"] == "k_head" else kc[0], rows, plan["nat"])
+    return kc, kh
+
+
+def _ix(ratio, cs, UD, max_ctx, head_pos=1024, cols=COLS):
+    """the slab geometry of rel7's DSV41DecodeIndexer (n_alloc / n_global / n_head as its __init__ computes them)"""
+    n_alloc = -(-(max_ctx // ratio + 32) // 32) * 32
+    if cs:
+        n_alloc = -(-n_alloc // (32 * cols)) * (32 * cols)
+        NL = n_alloc // cols
+        n_head = min(n_alloc, -(-(head_pos // ratio + 32) // 32) * 32)
+    else:
+        NL, n_head = n_alloc, 0
+    return types.SimpleNamespace(
+        ratio=ratio,
+        cs=cs,
+        n_head=n_head,
+        k_cache=types.SimpleNamespace(shape=[UD, 1, NL, 128]),
+        k_head=types.SimpleNamespace(shape=[UD, 1, n_head, 128]) if cs else None,
+    )
+
+
+@pytest.mark.parametrize("ratio", [1, 2])
+@pytest.mark.parametrize("cs", [True, False])
+@pytest.mark.parametrize("S", [1024, 2048, 3072, 5120])
+def test_key_slab_layout_matches_rel7(ratio, cs, S):
+    """a prompt of n tokens in chunks of S (last one partial) -> rel7's load_keys layout: cs slab [u, 0, j] on column c = entry j * cols + c,
+    head slab entries [0, n_head) in order; no write outside user u's rows"""
+    n_tok = 3 * S + 1536 + 64  # (a partial, 64-aligned last chunk)
+    UD, u = 4, 2
+    ix = _ix(ratio, cs, UD, max_ctx=n_tok + 4096, head_pos=S + 512)
+    E = n_tok // ratio
+    g = torch.Generator().manual_seed(S + ratio)
+    keys_all = torch.randn(E, 128, generator=g)
+    chunks = [(lo, min(lo + S, n_tok), S) for lo in range(0, n_tok, S)]
+    kc, kh = _sim_keys(ix, u, chunks, keys_all, COLS)
+    if cs:
+        NL = ix.k_cache.shape[2]
+        full = torch.zeros(NL * COLS, 128)
+        full[:E] = keys_all
+        want = full.reshape(NL, COLS, 128).permute(1, 0, 2)  # [cols, NL, 128] (DSV41DecodeIndexer.load_keys, one user)
+        for c in range(COLS):
+            nc = -(-(E - c) // COLS)  # entries of column c
+            assert torch.equal(kc[c][u, :nc], want[c, :nc]), c
+            assert bool((kc[c][[x for x in range(UD) if x != u]] == SENT).all())
+        m = min(E, ix.n_head)
+        assert torch.equal(kh[u, :m], keys_all[:m])
+        assert bool((kh[[x for x in range(UD) if x != u]] == SENT).all())
+    else:
+        assert torch.equal(kc[0][u, :E], keys_all)
+        assert bool((kc[0][[x for x in range(UD) if x != u]] == SENT).all())
+
+
+@pytest.mark.parametrize("lo", [256, 1024 + 256, 64])
+def test_key_plan_refuses_unaligned_cs_start(lo):
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+
+    ix = _ix(2, True, 4, 1 << 16)
+    with pytest.raises(AssertionError, match="multiple of 32 x 8"):
+        PS.key_plan(ix, 0, lo // 2, 1024 // 2, 512 // 2, COLS)
+
+
+def test_key_plan_last_user_end_of_slab():
+    """the user's last tile rows stop at its own slab end (a full slab: the next user's rows are never touched)"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+
+    ix = _ix(1, True, 2, 8192)
+    NL = ix.k_cache.shape[2]
+    e0 = (NL * COLS - 1024) // (32 * COLS) * (32 * COLS)
+    plan = PS.key_plan(ix, 1, e0, 1024, NL * COLS - e0, COLS)
+    v = plan["cs"][plan["cs"] >= 0]
+    assert int(v.max()) // 4 < 2 * (NL // 32)
+    with pytest.raises(AssertionError, match="past the user's slab end"):
+        PS.tile_row_ids(10, 2 * (NL // 32) - 3, 5, 2 * (NL // 32))
+
+
+@pytest.mark.parametrize("R", [128, 160, 288])
+@pytest.mark.parametrize("end", [64, 128, 200, 5120, 12800 + 64])
+def test_ring_ids(R, end):
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+
+    car, zero = PS.ring_ids(end, R)
+    ring = torch.full((R,), SENT)
+    for i, s in enumerate(car.tolist()):
+        if s != -1:
+            ring[s] = float(end - 128 + i)  # the position's row
+    for s in zero.tolist():
+        if s != -1:
+            ring[s] = 0.0
+    want = torch.zeros(R)
+    for p in range(max(0, end - 128), end):
+        want[p % R] = float(p)
+    assert torch.equal(ring, want)
+
+
+# ==================================================================================================== store_api
+def test_store_api_slab_default_publishes_nothing(fk, monkeypatch):
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+    assert store_api.mode() == "slab"
+    assert store_api.publish(("latents", 2), object(), 0, 64) is False  # no store installed and none needed
+    monkeypatch.setenv("DS41_STORE", "paged")
+    with pytest.raises(RuntimeError, match="no store is installed"):
+        store_api.publish(("latents", 2), object(), 0, 64)
+    s = store_api.SlabStore()
+    store_api.install(s)
+    s.bind(3, 1, 0, 4096)
+    assert store_api.publish(("keys", 20), object(), 0, 64) is True
+    s.chunk(0, 64, 1024)
+    out = s.finish()
+    assert out["key_writes"] == 1 and out["chunks"] == 1 and s.binding is None
+    for f in ("kv_view", "key_view"):
+        with pytest.raises(NotImplementedError, match="TODO\\(D1"):
+            getattr(s, f)(2, 0, 64)
+    with pytest.raises(NotImplementedError, match="TODO\\(D1"):
+        s.carry(2, 64)
+
+
+# ==================================================================================================== PagedPStore end to end (aliasing fake ttnn)
+def _dmodel(fk, U, cs, num_pages=160, R=128, max_ctx=8192, head_pos=1024):
+    pool = _pool(U, num_pages, ring_rows=R)
+    pool.pool = fk._dev(
+        [1, 1, pool.total_rows, 512], {k: torch.full((pool.total_rows, 8), SENT) for k in fk._keys()}, "fp8", "rm"
+    )
+    owners = {}
+    for L in (2, 8, 14, 20):
+        g = _ix(2 if L != 20 else 1, cs, U, max_ctx, head_pos)
+        UD, NL = g.k_cache.shape[0], g.k_cache.shape[2]
+        kc = fk._dev([UD, 1, NL, 128], {k: torch.full((UD, 1, NL, 128), SENT) for k in fk._keys()}, "bfp8", "tile")
+        kh = None
+        if cs:
+            kh = fk._dev(
+                [UD, 1, g.n_head, 128],
+                {k: torch.full((UD, 1, g.n_head, 128), SENT) for k in fk._keys()},
+                "bfp8",
+                "tile",
+            )
+        owners[L] = types.SimpleNamespace(ratio=g.ratio, cs=cs, n_head=g.n_head, k_cache=kc, k_head=kh)
+    attns = {L: types.SimpleNamespace(ring_slot=L) for L in range(40)}
+    return types.SimpleNamespace(pool=pool, U=U, md=fk.md, index_owner=owners, attns=attns)
+
+
+def _lat_rows(L, lo, hi, S, r, seed=1):
+    """the chunk's rows as P's compressor hands them over: [S / r, 8 (of 512)], natural order from entry lo / r, rows past the groups zero"""
+    g = torch.Generator().manual_seed(seed * 100003 + L * 1009 + lo)
+    x = torch.zeros(S // r, 8)
+    nv = hi // r - lo // r
+    x[:nv] = torch.randn(nv, 8, generator=g)
+    return x
+
+
+def _key_rows(L, lo, hi, S, r):
+    g = torch.Generator().manual_seed(7 * 100003 + L * 1009 + lo)
+    x = torch.zeros(S // r, 128)
+    nv = hi // r - lo // r
+    x[:nv] = torch.randn(nv, 128, generator=g)
+    return x
+
+
+def _rep(fk, x, shape):
+    return fk._dev(shape, {k: x.clone() for k in fk._keys()}, "bf16", "rm")
+
+
+@pytest.mark.parametrize("cs", [True, False])
+@pytest.mark.parametrize("key_fmt", ["fp4", "bf16"])
+@pytest.mark.parametrize("S", [1024, 2048])
+@pytest.mark.parametrize("R", [128, 288])
+def test_paged_store_end_to_end(fk, monkeypatch, cs, key_fmt, S, R):
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+    monkeypatch.setenv("DS41_STORE", "paged")
+    U, b = 2, 5  # user 5 = mesh row 2, local user 1
+    d = _dmodel(fk, U, cs, R=R)
+    _fragment(d.pool, [x for x in range(ROWS * U) if x != b], {x: 900 + 311 * x for x in range(ROWS * U)}, seed=3)
+    before = set(fk.live)
+    st = PS.PagedPStore(d, chunk_sizes=(S,), key_fmt=key_fmt)
+    persistent = set(fk.live)
+    own = persistent - before  # (the store's persistent id tables / zeros)
+    assert own
+    n_tok = 2 * S + 640  # (partial last chunk)
+    store_api.install(st)
+    st.bind(b, None, 0, n_tok)
+    caller = []
+    for lo in range(0, n_tok, S):
+        hi = min(lo + S, n_tok)
+        st.chunk(lo, hi, S)
+        for L in (2, 8, 14, 20):
+            r = PS.SRC_RATIO[L]
+            lat = _rep(fk, _lat_rows(L, lo, hi, S, r), [1, 1, S // r, 512])
+            key = _rep(fk, _key_rows(L, lo, hi, S, r), [1, 1, S // r, 128])
+            assert store_api.publish(("latents", L), lat, lo, hi) and store_api.publish(("keys", L), key, lo, hi)
+            assert lat.is_allocated() and key.is_allocated()  # (the caller's rows: never freed by the store)
+            caller += [lat, key]
+    # every temporary of the writes is freed; only the store's persistent tables and the caller's rows are alive
+    left = set(fk.live) - persistent - {t.buf.uid for t in caller}
+    assert not left, [fk.live[k].shape for k in left]
+    carry = {L: torch.randn(128, 8) for L in (0, 7, 19)}
+    for L, x in carry.items():
+        st.put_carry(L, _rep(fk, x, [1, 1, 128, 512]), n_tok)
+    out = st.finish()
+    assert out["latent_writes"] == 4 * 3 and out["key_writes"] == 4 * 3 and out["carries"] == 3 and st.binding is None
+    mrow, u = b // U, b % U
+    # ---- latents: rel7's phys_rows of every complete group, on the user's mesh row (all columns); nothing else changed
+    pool = d.pool
+    written = torch.zeros(pool.total_rows, dtype=torch.bool)
+    for L in (2, 8, 14, 20):
+        r = PS.SRC_RATIO[L]
+        for lo in range(0, n_tok, S):
+            hi = min(lo + S, n_tok)
+            e = torch.arange(lo // r, hi // r)
+            rows = pool.phys_rows(b, L, e)
+            want = _lat_rows(L, lo, hi, S, r)[: e.numel()]
+            for c in range(COLS):
+                assert torch.equal(pool.pool.d[(mrow, c)][rows], want), (L, lo, c)
+            written[rows] = True
+    # ---- rings of the carried layers: slot p % R <- position p in [n - 128, n), other slots zero
+    for L, x in carry.items():
+        base = pool.ring_base(L) + u * R
+        want = torch.zeros(R, 8)
+        for i, p in enumerate(range(n_tok - 128, n_tok)):
+            want[p % R] = x[i]
+        for c in range(COLS):
+            assert torch.equal(pool.pool.d[(mrow, c)][base : base + R], want)
+        written[base : base + R] = True
+    for c in range(COLS):
+        assert bool((pool.pool.d[(mrow, c)][~written] == SENT).all())
+    for r_ in range(ROWS):
+        if r_ != mrow:
+            for c in range(COLS):
+                assert bool((pool.pool.d[(r_, c)] == SENT).all())
+    # ---- keys: rel7's load_keys layout of (fp4 of) the chunk keys, user u of mesh row 2 only
+    for L, ix in d.index_owner.items():
+        r = ix.ratio
+        E = n_tok // r
+        nat = torch.cat(
+            [
+                _key_rows(L, lo, min(lo + S, n_tok), S, r)[: min(lo + S, n_tok) // r - lo // r]
+                for lo in range(0, n_tok, S)
+            ]
+        )
+        nat = _fp4_ref(nat) if key_fmt == "fp4" else nat
+        for (r_, c), kc in ix.k_cache.d.items():
+            others = [x for x in range(U) if x != u]
+            if r_ != mrow:
+                assert bool((kc == SENT).all())
+                continue
+            assert bool((kc[others] == SENT).all())
+            if cs:
+                nc = -(-(E - c) // COLS)
+                assert torch.equal(kc[u, 0, :nc], nat[c::COLS][:nc]), (L, c)
+            else:
+                assert torch.equal(kc[u, 0, :E], nat)
+        if cs:
+            for (r_, c), kh in ix.k_head.d.items():
+                if r_ != mrow:
+                    assert bool((kh == SENT).all())
+                    continue
+                m = min(E, ix.n_head)
+                assert torch.equal(kh[u, 0, :m], nat[:m])
+    st.free()
+    assert not (set(fk.live) & own)
+
+
+def test_paged_store_refuses_rows_below_write_from_and_wrong_size(fk, monkeypatch):
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+
+    d = _dmodel(fk, 2, True)
+    st = PS.PagedPStore(d, chunk_sizes=(1024,))
+    st.bind(1, None, 2048, 4096)
+    lat = _rep(fk, torch.zeros(512, 8), [1, 1, 512, 512])
+    with pytest.raises(AssertionError):
+        st.write_latents(2, lat, 1024, 2048)  # below write_from
+    with pytest.raises(AssertionError, match="no id tables"):
+        st.chunk(2048, 4096, 2048)
+    with pytest.raises(AssertionError, match="own mesh row"):
+        PS.PagedPStore(d, chunk_sizes=(1024,)).bind(1, 2, 0, 1024)
+
+
+def test_paged_store_ids_refreshed_once_a_chunk(fk, monkeypatch):
+    """one h2d per id table a chunk (the ratio-2 sources 2 / 8 / 14 share theirs), none for a repeated write"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+
+    monkeypatch.setenv("DS41_STORE", "paged")
+    d = _dmodel(fk, 2, True)
+    st = PS.PagedPStore(d, chunk_sizes=(1024,))
+    st.bind(0, None, 0, 4096)
+    n0 = st.stats["h2d"]
+    st.chunk(0, 1024, 1024)
+    per_chunk = st.stats["h2d"] - n0
+    assert per_chunk == 2 * 3  # (lat, k_cache, k_head) x 2 ratios
+    for L in (2, 8, 14, 20):
+        r = PS.SRC_RATIO[L]
+        st.write_latents(L, _rep(fk, torch.zeros(1024 // r, 8), [1, 1, 1024 // r, 512]), 0, 1024)
+        st.write_keys(L, _rep(fk, torch.zeros(1024 // r, 128), [1, 1, 1024 // r, 128]), 0, 1024)
+    assert st.stats["h2d"] - n0 == per_chunk
+
+
+# ==================================================================================================== the driver (PInProc.store_steps)
+class _Win:
+    def __init__(self, fk, L):
+        self.fk, self.L = fk, L
+        self.tables = types.SimpleNamespace(zero_carry=_rep(fk, torch.zeros(128, 8), [1, 1, 128, 512]))
+        self._tail = None
+
+    def carry(self, cap):
+        return _rep(self.fk, torch.full((128, 8), float(self.L)), [1, 1, 128, 512])
+
+
+class _Runtime:
+    """prefill_chunk publishes what P's compressor publishes (tt/compressor.TtServedRows.write)"""
+
+    def __init__(self, fk, S):
+        self.fk, self.S, self.calls, self.wins = fk, S, [], None
+
+    def prefill_chunk(self, inp, kv, slot_id, actual_start, actual_end, request_id, last, global_write_start, req_ids):
+        from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+        lo, hi = actual_start, actual_end
+        self.calls.append((lo, hi, req_ids is not None))
+        for L, r in ((2, 2), (8, 2), (14, 2), (20, 1)):
+            lat = _rep(self.fk, _lat_rows(L, lo, hi, self.S, r), [1, 1, self.S // r, 512])
+            key = _rep(self.fk, _key_rows(L, lo, hi, self.S, r), [1, 1, self.S // r, 128])
+            store_api.publish(("latents", L), lat, lo, hi)
+            store_api.publish(("keys", L), key, lo, hi)
+            self.fk.deallocate(lat)
+            self.fk.deallocate(key)
+
+    def state(self, kv, slot):
+        if self.wins is None:
+            self.wins = types.SimpleNamespace(window={L: _Win(self.fk, L) for L in range(40)})
+        return self.wins
+
+
+def test_inproc_store_steps(fk, monkeypatch):
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+    from pf_two_node import p7_inproc as PI
+
+    monkeypatch.setenv("DS41_STORE", "paged")
+    monkeypatch.setenv("DS41_DECODER_SKIP", "decode")
+    fk.synchronize_device = lambda md: fk.calls.append(("sync",))
+    C = types.ModuleType("caches")
+    C.payload_tensor = lambda md, p: _rep(fk, torch.zeros(1, 8), [1, 8])
+    Rm = types.ModuleType("server_rules")
+    Rm.server_payload = lambda ids, lo, hi, chunk, sp: (lo, hi)
+    base = "models.demos.deepseek_v41_flash_d_p.tests.bringup.contract"
+    contract = types.ModuleType(base)
+    contract.caches, contract.server_rules = C, Rm
+    for k, v in ((base, contract), (base + ".caches", C), (base + ".server_rules", Rm)):
+        monkeypatch.setitem(sys.modules, k, v)
+    assert PI._ids_caller()  # (default on under DS41_STORE=paged)
+    S = 1024
+    P = PI.PInProc.__new__(PI.PInProc)
+    P.ttnn, P.md, P.log, P.chunk, P.sp, P.n_layers = fk, fk.md, print, S, ROWS, 21
+    P.runtime, P.kv, P.ids_ctx = _Runtime(fk, S), None, object()
+    P.model = types.SimpleNamespace(skip_mode="decode", last_start=lambda end, *a: max(0, (end - 1) // 32 * 32))
+    d = _dmodel(fk, 2, True)
+    st = PS.PagedPStore(d, chunk_sizes=(S,))
+    cap = 2 * S + 512
+    tm = P.prefill_store(7400, list(range(cap + 1)), cap, st, user=3)
+    assert [c[:2] for c in P.runtime.calls] == [(0, S), (S, 2 * S), (2 * S, cap)] and all(c[2] for c in P.runtime.calls)
+    assert (
+        tm["chunks"] == 3
+        and tm["carries"] == 20
+        and tm["store"]["latent_writes"] == 12
+        and tm["store"]["key_writes"] == 12
+    )
+    assert store_api.active() is None and st.binding is None  # (uninstalled, unbound)
+    assert (
+        sum(1 for c in fk.calls if c == ("sync",)) == 2
+    )  # (no per-chunk sync: one after the chunks, one after the carries)
+    # carries freed except the cache's own (zero carry)
+    for w in P.runtime.wins.window.values():
+        assert w.tables.zero_carry.is_allocated()
+
+
+def test_inproc_store_steps_unbinds_on_error(fk, monkeypatch):
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+    from pf_two_node import p7_inproc as PI
+
+    monkeypatch.setenv("DS41_STORE", "paged")
+    base = "models.demos.deepseek_v41_flash_d_p.tests.bringup.contract"
+    C = types.ModuleType("caches")
+    C.payload_tensor = lambda md, p: _rep(fk, torch.zeros(1, 8), [1, 8])
+    Rm = types.ModuleType("server_rules")
+    Rm.server_payload = lambda ids, lo, hi, chunk, sp: (lo, hi)
+    contract = types.ModuleType(base)
+    contract.caches, contract.server_rules = C, Rm
+    for k, v in ((base, contract), (base + ".caches", C), (base + ".server_rules", Rm)):
+        monkeypatch.setitem(sys.modules, k, v)
+
+    class Boom(_Runtime):
+        def prefill_chunk(self, *a, **k):
+            raise RuntimeError("boom")
+
+    P = PI.PInProc.__new__(PI.PInProc)
+    P.ttnn, P.md, P.log, P.chunk, P.sp, P.n_layers = fk, fk.md, print, 1024, ROWS, 21
+    P.runtime, P.kv, P.ids_ctx = Boom(fk, 1024), None, None
+    P.model = types.SimpleNamespace(skip_mode="decode", last_start=lambda end, *a: end)
+    st = PS.PagedPStore(_dmodel(fk, 2, True), chunk_sizes=(1024,))
+    with pytest.raises(RuntimeError, match="boom"):
+        P.prefill_store(1, list(range(3000)), 2048, st, user=0)
+    assert store_api.active() is None and st.binding is None

@@ -1,0 +1,421 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""pone Ph1 ST-1 (relpf/pone/PLAN.md, track "store"): rel7's store as P's store, the WRITE path. ``PagedPStore`` is the
+P-side protocol (models/demos/deepseek_v41_flash_d_p/tt/store_api.py) over rel7's own state: P's chunk rows go into the
+user's pages of rel7's paged pool and its index keys into rel7's decode key slabs, on the device, through the page
+table, on the user's mesh row only (SKIP ids on every other row), queued behind the chunk on CQ0: no host read-back,
+no sync. It replaces the device hand-off prototype pf_two_node/p7_devhandoff.py (ssinghal/p1d-s1: DevPages.chunk_rows,
+build_keys, ring_write), which re-gathered P's slab per chunk and decoded every key at the end.
+
+Per chunk [lo, hi) and KV source layer L (ratio r, entries e0 = lo / r .. e1 = hi / r: complete groups only; the
+chunk's rows ``rows`` = [1, 1, S / r, w] bf16 ROW_MAJOR on every chip, natural order from entry e0, rows past the
+complete groups zero; S = P's chunk size):
+
+  latents   rel7's ``paged_scatter_rows(pool, rows, ids, base_offset=SRC_OFF[L])`` (bf16 -> fp8 e4m3 in the kernel,
+            rel7's own prefill write): ids[i] = page[(e0 + i) // per_page] * 320 + (e0 + i) % per_page for i < e1 - e0
+            on the user's mesh row, SKIP elsewhere; the sources of one ratio share one id list (their pages differ by
+            the row offset SRC_OFF only).
+  keys      rel7's decode key slab of L (``index_owner[L]``: 24 / 28 / 32 / 36 alias 20's). Column-sharded slab (cs,
+            DSV41_IDX_KEY_SHARD): entry e on column e % cols at local slot e // cols. Each column picks its own rows
+            (``ttnn.embedding`` over a static column-sharded id list: rows c, c + cols, ...; e0 % cols == 0), tiles
+            them, fp4 (``pf_fp4.fp4_fused``: rel7's own prefill / decode key format; PONE_STORE_KEYS=bf16 skips it),
+            rounds them to bfloat8_b (the slab's dtype; fp4 values are exact in bfp8) and ``kx_raw_copy.row_copy_raw``
+            copies the tile pages to local tile rows e0 / cols / 32 + t of the user (SKIP elsewhere). The replicated
+            head slab ``k_head`` (entries < n_head) and an unsharded slab take the natural rows the same way.
+  carry     ``put_carry(L, rows, end)``: a layer's window rows of positions [end - 128, end) -> its ring slots
+            p % ring_rows of the user (pool.ring_base(ring slot) + u * ring_rows), every other slot zero (the
+            hand-off at the request's end; pf_two_node/p7_devhandoff.DevPages.ring_write).
+
+Id tables are PERSISTENT device tensors, allocated in ``__init__`` (before rel7's first capture: build the store with
+the model) and refreshed by host-to-device copies (small: non-blocking, CQ0-ordered behind the previous chunk's reads);
+the deinterleave lists are static. Every temporary of a write is freed before it returns (nothing outlives a replay),
+each buffer once (a reshape / full-range slice may alias its parent; the caller's rows are never freed here).
+
+Host id math (``pool_row_ids``, ``tile_row_ids``, ``deinterleave_ids``, ``ring_ids``) is plain torch: G0 CPU tests
+(pf_two_node/tests/test_p_store_cpu.py). Reads (ST-2 kv_view / key_view, ST-3 carry) are TODO(D1-D3).
+"""
+
+from __future__ import annotations
+
+import os
+
+import torch
+
+from models.demos.deepseek_v41_flash_d_p.tt.store_api import Store
+
+PAGE_TOKENS = 128
+PAGE_ROWS = 320
+SRC_RATIO = {2: 2, 8: 2, 14: 2, 20: 1}
+SRC_OFF = {2: 0, 8: 64, 14: 128, 20: 192}
+KEY_DIM = 128
+BFP8_TILE = 1088  # bytes of one 32 x 32 bfloat8_b tile page
+TILES_W = KEY_DIM // 32
+SKIP = -1  # 0xFFFFFFFF as int32 (uint32 on the device): the kernels leave that row / page alone
+WINDOW = 128
+
+
+def _ttnn():
+    import ttnn
+
+    return ttnn
+
+
+# ---- host id math (torch only) ------------------------------------------------------------------------------------------
+def user_page_row(pool, b) -> torch.Tensor:
+    """The page ids of global user b in order (its row of the page table), int64 (host allocator; no table rebuild)."""
+    r, k = pool.user_key(b)
+    return torch.as_tensor(pool.allocs[r].pages.get(k, []), dtype=torch.long)
+
+
+def pool_row_ids(pages: torch.Tensor, ratio: int, e0: int, n_rows: int, n_valid: int) -> torch.Tensor:
+    """Pool rows (without the source's row offset SRC_OFF) of entries e0 .. e0 + n_valid - 1 of a ratio-``ratio`` source,
+    int64 [n_rows], SKIP past n_valid. = PagedKVPool.phys_rows(b, src, e) - SRC_OFF[src]."""
+    per = PAGE_TOKENS // int(ratio)
+    out = torch.full((int(n_rows),), SKIP, dtype=torch.long)
+    if n_valid <= 0:
+        return out
+    assert n_valid <= n_rows, (n_valid, n_rows)
+    e = int(e0) + torch.arange(int(n_valid))
+    need = int(e[-1]) // per + 1
+    assert (
+        need <= pages.numel()
+    ), f"entries up to {int(e[-1])} (ratio {ratio}) need {need} pages, the user holds {pages.numel()}"
+    out[: int(n_valid)] = pages[e // per] * PAGE_ROWS + e % per
+    return out
+
+
+def mesh_rows_ids(per_row: torch.Tensor, rows: int, mrow: int) -> torch.Tensor:
+    """[rows, N] int32: ``per_row`` on mesh row ``mrow``, SKIP on every other (the host tensor sharded over the mesh rows)."""
+    out = torch.full((int(rows), int(per_row.numel())), SKIP, dtype=torch.int32)
+    out[int(mrow)] = per_row.to(torch.int32)
+    return out
+
+
+def tile_row_ids(nt_src: int, dst_tr0: int, nt_valid: int, dst_tr_end: int | None = None) -> torch.Tensor:
+    """Destination tile pages of a raw tile copy (``row_copy_raw``, page = tile row * 4 + tile column of a [.., 128] TILE
+    tensor): source tile rows t < nt_valid -> destination tile row dst_tr0 + t; SKIP for the rest. int64 [nt_src * 4].
+    """
+    out = torch.full((int(nt_src), TILES_W), SKIP, dtype=torch.long)
+    nv = max(0, min(int(nt_valid), int(nt_src)))
+    if nv:
+        if dst_tr_end is not None:
+            assert dst_tr0 + nv <= dst_tr_end, f"tile rows {dst_tr0} + {nv} past the user's slab end {dst_tr_end}"
+        tr = int(dst_tr0) + torch.arange(nv)
+        out[:nv] = tr[:, None] * TILES_W + torch.arange(TILES_W)[None, :]
+    return out.reshape(-1)
+
+
+def deinterleave_ids(n: int, cols: int) -> torch.Tensor:
+    """[1, n] int32, column-sharded over ``cols`` (piece c = rows c, c + cols, ...): column c's rows of a chunk whose first
+    entry is a multiple of cols (entry e on column e % cols, the column-sharded key slab)."""
+    assert n % cols == 0, (n, cols)
+    return torch.stack([torch.arange(c, n, cols) for c in range(cols)], dim=0).reshape(1, -1).to(torch.int32)
+
+
+def ring_ids(end: int, ring_rows: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """(carry ids int64 [128], zero ids int64 [ring_rows]) relative to the user's ring base: carry row i (position
+    end - 128 + i) -> slot p % ring_rows (SKIP for p < 0); every slot no position fills -> zeroed (SKIP for the filled).
+    """
+    R = int(ring_rows)
+    assert R >= WINDOW, R
+    p = int(end) - WINDOW + torch.arange(WINDOW)
+    car = torch.where(p >= 0, p % R, torch.full_like(p, SKIP))
+    filled = torch.zeros(R, dtype=torch.bool)
+    filled[car[car >= 0]] = True
+    zero = torch.where(filled, torch.full((R,), SKIP, dtype=torch.long), torch.arange(R))
+    return car, zero
+
+
+def key_plan(ix, u: int, e0: int, n_rows: int, n_valid: int, cols: int) -> dict:
+    """Where a chunk's keys go in owner ``ix``'s slabs for local user ``u`` (host): {"cs": tile ids or None (the
+    column-sharded slab), "nat": tile ids or None (an unsharded k_cache, or the cs head slab k_head while e0 < n_head),
+    "target_nat": "k_cache" | "k_head" | None}; ids int64 [tile pages of the source]. Asserts the alignment the copies
+    need: a cs slab takes starts at multiples of 32 x cols entries (32 x cols x r tokens: 512 at ratio 2, 256 at 1)."""
+    plan = {"cs": None, "nat": None, "target_nat": None}
+    UD, NL = int(ix.k_cache.shape[0]), int(ix.k_cache.shape[2])
+    assert 0 <= int(u) < UD, (u, UD)
+    if ix.cs:
+        assert e0 % (32 * cols) == 0, (
+            f"column-sharded key slab: the chunk's first entry {e0} must be a multiple of 32 x {cols} "
+            f"(chunk starts at multiples of {32 * cols * int(ix.ratio)} tokens)"
+        )
+        assert n_rows % (32 * cols) == 0, (n_rows, cols)
+        nt_valid = -(-int(n_valid) // (32 * cols))
+        plan["cs"] = tile_row_ids(
+            n_rows // cols // 32, u * (NL // 32) + e0 // cols // 32, nt_valid, (u + 1) * (NL // 32)
+        )
+        NH = int(ix.n_head)
+        if ix.k_head is not None and e0 < NH:
+            nv = -(-min(int(n_valid), NH - e0) // 32)
+            plan["nat"] = tile_row_ids(n_rows // 32, u * (NH // 32) + e0 // 32, nv, (u + 1) * (NH // 32))
+            plan["target_nat"] = "k_head"
+        return plan
+    assert e0 % 32 == 0, f"key slab: the chunk's first entry {e0} must be a multiple of 32"
+    nv = -(-min(int(n_valid), NL - e0) // 32)
+    plan["nat"] = tile_row_ids(n_rows // 32, u * (NL // 32) + e0 // 32, nv, (u + 1) * (NL // 32))
+    plan["target_nat"] = "k_cache"
+    return plan
+
+
+# ---- the store ----------------------------------------------------------------------------------------------------------
+class PagedPStore(Store):
+    """rel7's paged pool + decode key slabs + rings as P's store (write path, ST-1).
+
+    ``d``: rel7's model (tt/dsv41_model.py) or any object with ``pool`` (tt/paged_ops.PagedKVPool), ``U`` (users per mesh
+    row), ``md`` (the mesh), ``index_owner`` {kv source layer: DSV41DecodeIndexer with k_cache / k_head / cs / n_head /
+    ratio} (empty: no keys written) and optionally ``attns`` {layer: attention with ``ring_slot``} (else the ring slot
+    of layer L is L). ``chunk_sizes``: P's chunk sizes S (one id table set each, allocated here: build the store before
+    rel7's first trace capture). ``key_fmt``: "fp4" (rel7's key format, the default) or "bf16" (P's key rounded once).
+    """
+
+    name = "paged"
+
+    def __init__(self, d, chunk_sizes=(5120,), key_fmt=None, reserve=None):
+        super().__init__()
+        ttnn = _ttnn()
+        self.ttnn, self.d, self.md = ttnn, d, d.md
+        self.pool = d.pool
+        self.U = int(d.U)
+        self.rows, self.cols = (int(v) for v in tuple(self.md.shape))
+        self.key_fmt = key_fmt or os.environ.get("PONE_STORE_KEYS", "fp4")
+        assert self.key_fmt in ("fp4", "bf16"), self.key_fmt
+        self.reserve = int(os.environ.get("PONE_STORE_RESERVE", "128") if reserve is None else reserve)
+        self.owners = {int(L): ix for L, ix in dict(getattr(d, "index_owner", {}) or {}).items()}
+        shape_of = {}
+        for L, ix in self.owners.items():
+            assert (
+                ix.k_cache.dtype == ttnn.bfloat8_b
+            ), f"layer {L}: key slab {ix.k_cache.dtype}, the raw copy needs bfloat8_b"
+            assert int(ix.ratio) == SRC_RATIO[L], (L, ix.ratio)
+            # (the owners of one ratio share one id table set: same slab layout)
+            lay = (bool(ix.cs), tuple(int(v) for v in ix.k_cache.shape), int(getattr(ix, "n_head", 0) or 0))
+            assert shape_of.setdefault(int(ix.ratio), lay) == lay, (L, lay, shape_of[int(ix.ratio)])
+        self.sizes = tuple(sorted({int(s) for s in chunk_sizes}))
+        self._ids = {}  # (kind, ratio, S) -> persistent uint32 [1, N] per chip
+        self._cur = {}  # (kind, ratio, S) -> the (user, lo, hi) its content is for
+        self._plans = {}  # (ratio, S) -> ((user, lo, hi), key_plan)
+        self._pages = None
+        self._emb = {}  # n -> static column-sharded deinterleave ids
+        for S in self.sizes:
+            for r in (1, 2):
+                assert S % (r * 32) == 0, (S, r)
+                n = S // r
+                self._ids[("lat", r, S)] = self._alloc(n)
+                cs, nat = self._key_pages(r, n)
+                if cs:
+                    self._ids[("kcs", r, S)] = self._alloc(cs)
+                    if n not in self._emb:
+                        self._emb[n] = self._upload(deinterleave_ids(n, self.cols), dims=(None, 1))
+                if nat:
+                    self._ids[("knat", r, S)] = self._alloc(nat)
+        R = int(self.pool.ring_rows)
+        self._ids[("ring", 0, 0)] = self._alloc(WINDOW)
+        self._ids[("ringz", 0, 0)] = self._alloc(R)
+        self._zeros = ttnn.zeros(
+            [1, 1, R, 512],
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=self.md,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        self.stats.update(h2d=0, key_skipped=0)
+
+    # ---- device helpers
+    def _key_pages(self, r, n):
+        """(tile pages of the column-sharded copy, of the natural copy) a chunk of n rows of ratio r needs (0: none)."""
+        cs = nat = 0
+        for L, ix in self.owners.items():
+            if int(ix.ratio) != r:
+                continue
+            if ix.cs:
+                cs = n // self.cols // 32 * TILES_W
+                if ix.k_head is not None:
+                    nat = n // 32 * TILES_W
+            else:
+                nat = n // 32 * TILES_W
+        return cs, nat
+
+    def _alloc(self, n):
+        ttnn = self.ttnn
+        return ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, int(n)]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self.md, ttnn.DRAM_MEMORY_CONFIG
+        )
+
+    def _host(self, ids, dims):
+        ttnn = self.ttnn
+        return ttnn.from_torch(
+            ids.to(torch.int32),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=ttnn.ShardTensor2dMesh(self.md, dims=dims, mesh_shape=(self.rows, self.cols)),
+        )
+
+    def _upload(self, ids, dims):
+        ttnn = self.ttnn
+        return ttnn.to_device(self._host(ids, dims), self.md, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    def _refresh(self, key, make, tag):
+        """h2d the user's row of ids (``make()``) into the persistent table ``key`` (other mesh rows SKIP), unless it
+        holds ``tag`` already."""
+        if self._cur.get(key) == tag:
+            return self._ids[key]
+        b = self._bound()
+        host = self._host(mesh_rows_ids(make(), self.rows, b.row), dims=(0, None))
+        self.ttnn.copy_host_to_device_tensor(host, self._ids[key])
+        self._cur[key] = tag
+        self.stats["h2d"] += 1
+        return self._ids[key]
+
+    def _free(self, ts, keep):
+        """Free each distinct buffer of ``ts`` once, never one of ``keep`` (the caller's tensors)."""
+        seen = {t.buffer_address() for t in keep if t is not None and t.is_allocated()}
+        for t in ts:
+            if t is None or not t.is_allocated():
+                continue
+            a = t.buffer_address()
+            if a in seen:
+                continue
+            seen.add(a)
+            self.ttnn.deallocate(t)
+
+    # ---- protocol
+    def bind(self, user, row=None, write_from=0, total=0, in_zone=False):
+        """Admit / grow the user's pages to ``total`` + ``reserve`` tokens and upload the page table (once a request,
+        before P writes; rel7's decode reads the same table)."""
+        user = int(user)
+        row = user // self.U if row is None else int(row)
+        assert (
+            row == user // self.U
+        ), f"ST-1 (spread mode): P writes the user's own mesh row ({user // self.U}), not {row}"
+        b = super().bind(user, row, write_from, total, in_zone)
+        r, k = self.pool.user_key(user)
+        if k in self.pool.allocs[r].pages:
+            self.pool.grow(user, int(total), self.reserve)
+        else:
+            self.pool.admit(user, int(total), self.reserve)
+        self.pool.sync_page_table()
+        self._pages = user_page_row(self.pool, user)
+        self._cur, self._plans = {}, {}  # (the id tables hold another request's rows)
+        return b
+
+    def chunk(self, lo, hi, chunk_size):
+        """Host, before the chunk runs: its id tables (one h2d each; the writes find them current)."""
+        super().chunk(lo, hi, chunk_size)
+        S = int(chunk_size)
+        assert S in self.sizes, f"chunk size {S} has no id tables (store built for {self.sizes})"
+        for r in (2, 1):
+            self._lat_ids(r, S, lo, hi)
+            self._key_ids(r, S, lo, hi)
+
+    def _lat_ids(self, r, S, lo, hi):
+        b = self._bound()
+        n = S // r
+        e0 = int(lo) // r
+        nv = int(hi) // r - e0
+        return self._refresh(("lat", r, S), lambda: pool_row_ids(self._pages, r, e0, n, nv), (b.user, int(lo), int(hi)))
+
+    def _key_ids(self, r, S, lo, hi):
+        """{"cs": table or None, "nat": table or None, "target_nat": slab name} for the owners of ratio r."""
+        b = self._bound()
+        n = S // r
+        e0 = int(lo) // r
+        nv = int(hi) // r - e0
+        owners = [ix for ix in self.owners.values() if int(ix.ratio) == r]
+        if not owners:
+            return None
+        tag = (b.user, int(lo), int(hi))
+        plan = self._plans.get((r, S))
+        if plan is None or plan[0] != tag:  # (host math once a chunk and ratio; the owners of a ratio share it)
+            plan = self._plans[(r, S)] = (tag, key_plan(owners[0], b.user % self.U, e0, n, nv, self.cols))
+        plan = plan[1]
+        out = {"target_nat": plan["target_nat"]}
+        out["cs"] = None if plan["cs"] is None else self._refresh(("kcs", r, S), lambda: plan["cs"], tag)
+        out["nat"] = None if plan["nat"] is None else self._refresh(("knat", r, S), lambda: plan["nat"], tag)
+        return out
+
+    def write_latents(self, layer, rows_dev, lo, hi):
+        from models.demos.blackhole.deepseek_v41_flash.tt.paged_ops import paged_scatter_rows
+
+        b = self._bound()
+        r = SRC_RATIO[int(layer)]
+        n = int(rows_dev.shape[-2])
+        assert int(lo) >= b.write_from and int(hi) <= b.total, (lo, hi, b)
+        assert int(rows_dev.shape[-1]) == 512, rows_dev.shape
+        ids = self._lat_ids(r, n * r, lo, hi)
+        paged_scatter_rows(self.pool.pool, rows_dev, ids, base_offset=SRC_OFF[int(layer)])
+        self.stats["latent_writes"] += 1
+
+    def write_keys(self, layer, keys_dev, lo, hi):
+        from models.demos.blackhole.deepseek_v41_flash.tt.kx_raw_copy import row_copy_raw
+
+        ttnn = self.ttnn
+        b = self._bound()
+        ix = self.owners.get(int(layer))
+        if ix is None:  # (no decode key slab for this source: the indexer is off)
+            self.stats["key_skipped"] += 1
+            return
+        r = SRC_RATIO[int(layer)]
+        n = int(keys_dev.shape[-2])
+        assert int(keys_dev.shape[-1]) == KEY_DIM and int(lo) >= b.write_from, (keys_dev.shape, lo, b)
+        tabs = self._key_ids(r, n * r, lo, hi)
+        tmp = []
+        if tabs["cs"] is not None:
+            tab2 = ttnn.reshape(keys_dev, [n, KEY_DIM])
+            emb = ttnn.embedding(
+                self._emb[n], tab2, layout=ttnn.ROW_MAJOR_LAYOUT
+            )  # [1, n / cols, 128] this column's rows
+            tmp += [tab2, emb]
+            src = self._key_tiles(ttnn.reshape(emb, [1, 1, n // self.cols, KEY_DIM]), tmp)
+            row_copy_raw(ix.k_cache, src, tabs["cs"], int(tabs["cs"].shape[-1]), dst_page_b=BFP8_TILE, row_b=BFP8_TILE)
+        if tabs["nat"] is not None:
+            src = self._key_tiles(keys_dev, tmp)
+            dst = ix.k_head if tabs["target_nat"] == "k_head" else ix.k_cache
+            row_copy_raw(dst, src, tabs["nat"], int(tabs["nat"].shape[-1]), dst_page_b=BFP8_TILE, row_b=BFP8_TILE)
+        self._free(tmp, keep=(keys_dev,))
+        self.stats["key_writes"] += 1
+
+    def _key_tiles(self, rows_rm, tmp):
+        """[1, 1, m, 128] bf16 ROW_MAJOR -> bfloat8_b TILE (fp4 first under key_fmt fp4); temporaries into ``tmp``."""
+        ttnn = self.ttnn
+        t = ttnn.to_layout(rows_rm, ttnn.TILE_LAYOUT)
+        tmp += [rows_rm, t]
+        if self.key_fmt == "fp4":
+            from models.demos.blackhole.deepseek_v41_flash.tt import pf_fp4
+
+            t = pf_fp4.fp4_fused(t)
+            tmp.append(t)
+        out = ttnn.typecast(t, ttnn.bfloat8_b)
+        tmp.append(out)
+        return out
+
+    def put_carry(self, layer, rows, end):
+        """A layer's window rows of positions [end - 128, end) ([1, 1, 128, 512] bf16 ROW_MAJOR on every chip, rows of
+        positions < 0 ignored) -> the user's ring slots of that layer; every other slot zero."""
+        from models.demos.blackhole.deepseek_v41_flash.tt.paged_ops import paged_scatter_rows
+
+        b = self._bound()
+        assert tuple(int(v) for v in rows.shape[-2:]) == (WINDOW, 512), rows.shape
+        R = int(self.pool.ring_rows)
+        car, zero = ring_ids(end, R)
+        tag = (b.user, "ring", int(end))
+        ids_c = self._refresh(("ring", 0, 0), lambda: car, tag)
+        ids_z = self._refresh(("ringz", 0, 0), lambda: zero, tag)
+        attns = getattr(self.d, "attns", None)
+        slot = int(attns[int(layer)].ring_slot) if attns is not None else int(layer)
+        base = int(self.pool.ring_base(slot)) + (b.user % self.U) * R
+        paged_scatter_rows(self.pool.pool, rows, ids_c, base_offset=base)
+        if bool((zero >= 0).any()):
+            paged_scatter_rows(self.pool.pool, self._zeros, ids_z, base_offset=base)
+        self.stats["carries"] += 1
+
+    def finish(self):
+        out = super().finish()
+        self._pages = None
+        return out
+
+    def free(self):
+        """The store's persistent tensors (process end / tests)."""
+        for t in list(self._ids.values()) + list(self._emb.values()) + [self._zeros]:
+            if t.is_allocated():
+                self.ttnn.deallocate(t)
+        self._ids, self._emb = {}, {}
