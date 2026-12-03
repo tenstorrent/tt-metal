@@ -137,3 +137,20 @@ Rule written before any clip: `RULE-EXT.txt` (04:33 PST 12-03, sha256 3a00bdcc82
    scene), ex6 re-rendered from the same noise and ex4 re-checked. FIRST step of the wake: `bash tt-project/t1226/commit-e.sh`
    (commits `chain1226e.*`; run 4501's hand-off was refused for naming it as on_pass_cmd, which must write the hand-off
    itself; the wake has to look at stills, so there is no on_pass_cmd).
+
+## State at 07:32 PST 12-03 (run 4525): arm E read and folded, task finished
+- Arm E (the pick on ex4, seeds 144-151, 8 clips): blx04 job 438, 07:05-07:19 PST, 276 s on the box. Jobs used: 418, 423, 438
+  (3 of 6); 16.7 box-minutes of 50. Job 429 was cancelled in the queue and never ran. (d) not run: A never passed 1.6.
+- E by `RULE-EXT-E.txt`: 1 level yes (D 1.57 1.20 1.15 1.24 1.52 1.28 1.46 1.35; last/first 0.86); 2 tone yes (luma 123.4 ->
+  122.7, spread -2.5%, saturation -1.4%); 4 joins yes (1.29-1.34 against 2.01); 3: first pass flags clip 8's middle frame
+  (0.78 under 0.8; RULE.txt d NO); by the stills not soft (characters sharp, the sign behind softer as the camera is closer).
+  Frame 12 dips to 0.72, 0.51, 0.66 in clips 6-8: the hedgehog turning quickly (look: `tmp/look/e-c7-c6-f0-12-24.jpg`).
+  Clip 5 brightens 123 -> 131 over its 10 s, no flash (largest frame step 1.2 levels); the next clips come back.
+- Verdict unchanged: A holds, E holds, C (the pick on ex6) misses clauses 1, 2, 3. No proposal to sulphur.
+- Folded 07:28 PST: REPORT.md section N (E block, state line, reading, line P's limits, 'shown nowhere') and STATE.txt
+  (copies REPORT-1226-0728.md, STATE-1226-0728.txt; script `tmp/fold_e.py` in the data folder).
+- Note to sulphur 9942cf82ded02725 (text: `note-sulphur-3.txt`): E's row, no change to the answer. `--reply 1162c6873c651d75`
+  was refused (it is our own note), so it went with `--to sulphur`.
+- Obligation o473: progress filed 07:31 PST. Chain records committed in aa8a063c8f07.
+- Left for a follow-up (in result.json): a remedy that survives a change of scene (a cap on the match, or a reference that
+  follows the scene), ex6 re-rendered from the same noise, ex4 re-checked. Open as well: a person's look at playback speed.
