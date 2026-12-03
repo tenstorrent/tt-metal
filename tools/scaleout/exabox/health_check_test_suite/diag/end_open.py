@@ -53,7 +53,7 @@ def open_cmd(tt_metal: Path, cfg: dict) -> tuple[list[str], dict, float]:
         str(noc),
     ]
     path = os.pathsep.join(filter(None, [str(SUITE_DIR), os.environ.get("PYTHONPATH")]))
-    return cmd, {"PYTHONPATH": path}, BUDGET_S + dbi + noc
+    return cmd, {"PYTHONPATH": path}, BUDGET_S + dbi + 2 * noc  # the NOC wall, then the per-core NOC walk
 
 
 def run_open(cmd: list[str], env: dict, bound_s: float) -> tuple[int, str, bool]:
