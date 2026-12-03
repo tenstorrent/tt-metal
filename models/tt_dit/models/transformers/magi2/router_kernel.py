@@ -57,7 +57,9 @@ SFPI = {"on": os.environ.get("MAGI2_ROUTER_SFPI", "1") in ("1", "compact"),
         # "gres" (a42, MAGI2_ROUTER_GRES=1, with "gc"): units (head, expert pair)-major and the pair's 64 compact g
         # pages read once per (head, pair) into a resident CB (256 KB) with one barrier, instead of 64 barriered 4 KB
         # reads per unit (348 units x 256 KB = 89 MB per call at 928 rows); data movement only. A/B "rgres".
-        "gres": os.environ.get("MAGI2_ROUTER_GRES", "0") == "1"}  # fmt: skip
+        # router2 only (gr = 1): with router4 it was slower (a42k2: 928 rows router2 0.386 -> 0.345 ms, router4
+        # 0.409 -> 0.426; 1888 rows router2 0.776 -> 0.605, router4 0.567 -> 0.603). On with MAGI2_A42=1.
+        "gres": os.environ.get("MAGI2_ROUTER_GRES", os.environ.get("MAGI2_A42", "0")) == "1"}  # fmt: skip
 _GC: dict = {}  # (id(gate), lanes) -> (gate, compact tensor)
 
 
@@ -137,7 +139,7 @@ def router_logits(x_heads: ttnn.Tensor, gate: ttnn.Tensor, lanes: int = 16, pair
     key = (id(device), h, rp, d, e, lanes) + tuple(t.memory_config().buffer_type for t in io) + (
         (("pair", gr),) if pair else ()) + ((("epi",),) if bias is not None else ()) + ((("sfpi", sfpi),) if sfpi else ()) + (
         (("dmb",),) if pair and SFPI["dmb"] else ()) + ((("b4",),) if sfpi is True and SFPI["b4"] else ()) + (
-        (("gres",),) if gc is not None and SFPI["gres"] else ())
+        (("gres",),) if gc is not None and SFPI["gres"] and gr == 1 else ())
     if pair:
         kernels, cbs, phash = _PROGRAMS.get(key) or _build2(key, x_heads, gate, out, h, rp, d, e, lanes, gr,
                                                             bias=bias, out2=out2, sfpi=sfpi, gc=gc)  # fmt: skip
