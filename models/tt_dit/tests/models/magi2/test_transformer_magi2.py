@@ -2234,6 +2234,42 @@ def test_a36_kernels(mesh_device):
                              device=mesh_device, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))  # fmt: skip
         cmp(f"router2[{rows}]", lambda: router_logits(xh, gt, 16, pair=True), lambda: router_logits(xh, gt, 16))
         cmp(f"router4[{rows}]", lambda: router_logits(xh, gt, 16, pair=4), lambda: router_logits(xh, gt, 16))
+        # rtw: route()'s tail after top-k (k = 6, scale 4.9) vs the ttnn ops (mask by comparisons): close
+        sc = ttnn.sigmoid(router_logits(xh, gt, 16))
+        rb = ttnn.from_torch(torch.randn(1, 3, 1, 256, generator=gen) * 0.1, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
+                             device=mesh_device, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))  # fmt: skip
+        _, ti = ttnn.topk(ttnn.add(sc, rb), k=6, dim=-1, sorted=True)
+        iota = ttnn.from_torch(torch.arange(256, dtype=torch.float32).view(1, 1, 1, 256), dtype=ttnn.float32,
+                               layout=ttnn.TILE_LAYOUT, device=mesh_device,
+                               mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))  # fmt: skip
+
+        def rt_ref():
+            try:
+                idx_f = ttnn.typecast(ti, ttnn.float32)
+            except RuntimeError:
+                idx_f = ttnn.typecast(ttnn.typecast(ti, ttnn.uint32), ttnn.float32)
+            mk = None
+            for j in range(6):
+                hit_ = ttnn.eq(ttnn.slice(idx_f, [0, 0, 0, j], [1, 3, rows, j + 1]), iota)
+                mk = hit_ if mk is None else ttnn.add(mk, hit_)
+            pr = ttnn.multiply(sc, mk)
+            den = ttnn.clamp(ttnn.sum(pr, dim=-1, keepdim=True), min=1e-12)
+            return ttnn.multiply(ttnn.divide(pr, den), 4.9)
+
+        def rt_fast():
+            pr = a36k.route_probs(sc, ti, 6)
+            return a36k.route_divide(pr, ttnn.clamp(ttnn.sum(pr, dim=-1, keepdim=True), min=1e-12), 4.9)
+
+        cmp(f"rtw[{rows}]", rt_fast, rt_ref)
+
+        def rte_ref():
+            s_ = ttnn.sigmoid(router_logits(xh, gt, 16))
+            return s_, ttnn.add(s_, rb)
+
+        cmp(f"rte2[{rows}]", lambda: router_logits(xh, gt, 16, pair=True, bias=rb), rte_ref)
+        cmp(f"rte4[{rows}]", lambda: router_logits(xh, gt, 16, pair=4, bias=rb), rte_ref)
+        ok, st = a36k.close_enough(a36k.route_weights(sc, ti, 6, 4.9), rt_ref())  # the one-op variant: close only
+        logger.info(f"A36 rtw_one_op[{rows}]: close {ok} {st}")
         # post mix + stats, two outputs per dest acquire vs the default (streams, ss, p)
         from models.tt_dit.models.transformers.magi2.mhc_stats import mhc_post_stats
 
@@ -2250,6 +2286,59 @@ def test_a36_kernels(mesh_device):
             cmp(f"postv2[{rows},w{wcols}]",
                 lambda: mhc_post_stats(xs, res4, ys, hps, phi, post_off=n4, n=n4, pair="v2"),
                 lambda: mhc_post_stats(xs, res4, ys, hps, phi, post_off=n4, n=n4))
+        # fincoef: the post-stats finish + coefficient pass (res) in one op vs the finish op + mhc_coef
+        from models.tt_dit.models.transformers.magi2.mhc_stats import mhc_fincoef
+
+        phi24 = dev(torch.randn(n4 * c, 24, generator=gen) / 100, ttnn.float32)
+        _, pend, _ = mhc_post_stats(xs, res4, ys, hps, phi24, post_off=n4, n=n4, defer=True)
+        fc_fast = mhc_fincoef(pend, c7, True)
+        fc_ref = mhc_coef(*pend.finish(), c7, res=True)
+        same = [a36k.bitwise(a_, b_) for a_, b_ in zip(fc_fast, fc_ref)]
+        results[f"fincoef[{rows}]"] = dict(bitwise=all(same), each=same)
+        logger.info(f"A36 fincoef[{rows}]: {results[f'fincoef[{rows}]']}")
+        # coef3: the multi-modality coefficient pass (select_rows of the 3 projection blocks in the kernel, res)
+        modc = torch.randint(-1, 3, (rows,), generator=gen)
+        mkc = [dev((modc == k).float().view(rows, 1), ttnn.float32) for k in range(3)]
+        p3 = dev(torch.randn(rows, 96, generator=gen) * 30, ttnn.float32)
+
+        def coef3_ref():
+            sel_ = lm.select_rows([ttnn.slice(p3, [0, 0, 0, 32 * m_], [1, 1, rows, 32 * m_ + 24]) for m_ in range(3)],
+                                  mkc)  # fmt: skip
+            return mhc_coef(ss, sel_, c7, res=True)
+
+        cmp(f"coef3[{rows}]", lambda: mhc_coef(ss, p3, c7, res=True, masks=mkc, width=24), coef3_ref)
+        # pmss: the pre mix with partial square sums (mix output bitwise), the norm from them (close, not bitwise)
+        from models.tt_dit.models.transformers.magi2.mhc_mix import mhc_mix, mhc_mix_ss
+
+        hpre = dev(torch.rand(rows, 24, generator=gen) * 2)
+        cmp(f"pmss_mix[{rows}]", lambda: mhc_mix_ss(xs, hpre, n4, 4)[0], lambda: mhc_mix(xs, hpre, n4, n_out=1))
+        xm, pm = mhc_mix_ss(xs, hpre, n4, 4)
+        nfast = ek.norm_apply(xm, pm, wr, None, dtype=ttnn.bfloat16, ss=(1.0 / 3072, 1e-6), parts=4)
+        nref = ek.norm_apply(xm, ttnn.rsqrt(ttnn.multiply(lm.sumsq(xm), 1.0 / 3072, activations=act)), wr, None,
+                             dtype=ttnn.bfloat16)  # fmt: skip
+        ok, st = a36k.close_enough(nfast, nref)
+        results[f"pmss_norm[{rows}]"] = dict(
+            bitwise=ok, close=st, ms_ttnn=timed(lambda: (mhc_mix(xs, hpre, n4, n_out=1), lm.sumsq(xm))),
+            ms_a36=timed(lambda: mhc_mix_ss(xs, hpre, n4, 4)))  # fmt: skip
+        logger.info(f"A36 pmss_norm[{rows}]: {results[f'pmss_norm[{rows}]']}")
+        # emb: the PreAdapter's elementwise tail (2048 columns here; time channels in the first 64)
+        ce = 2048
+        mod = torch.randint(-1, 3, (rows,), generator=gen)
+        mk3 = [dev((mod == k).float().view(rows, 1), ttnn.float32) for k in range(3)]
+        nmk = dev(((mod == 0) | (mod == 1)).float().view(rows, 1), ttnn.float32)
+        ve, ae, te = (dev(torch.randn(rows, ce, generator=gen) * 3, ttnn.float32) for _ in range(3))
+        kp = torch.ones(1, ce)
+        kp[:, :64] = 0
+        et_h, e0_h = torch.zeros(1, ce), torch.zeros(1, ce)
+        et_h[:, :64], e0_h[:, :64] = torch.randn(1, 64, generator=gen), torch.randn(1, 64, generator=gen)
+        kp, et, e0 = (dev(t_, ttnn.float32) for t_ in (kp, et_h, e0_h))
+
+        def emb_ref():
+            hh = ttnn.add(lm.select_rows([ve, ae], mk3[:2]), te)
+            tr = ttnn.add(ttnn.multiply(nmk, et), ttnn.multiply(mk3[2], e0))
+            return lm.to_bf16(ttnn.add(ttnn.multiply(hh, kp), tr))
+
+        cmp(f"emb[{rows}]", lambda: a36k.embed_rows(ve, ae, te, mk3[0], mk3[1], mk3[2], nmk, kp, et, e0), emb_ref)
         # data-movement batching ("dm"): norm_apply (pre-norm width, one modality) and row_sumsq, on vs off
         xn = dev(torch.randn(rows, c, generator=gen) * 3)
         wn = dev((1 + torch.randn(c, generator=gen) * 0.1).view(1, c).expand(32, c).contiguous(), ttnn.float32)

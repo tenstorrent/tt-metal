@@ -49,8 +49,13 @@ void kernel_main() {
     const uint32_t count = MHC_TOTAL / MHC_NCORES + (core_i < MHC_TOTAL % MHC_NCORES ? 1 : 0);
     CircularBuffer cbin(CB_IN), cbc(CB_C), cbrs(CB_RS), cbh(CB_H), cbhp(CB_HP);
     cbc.wait_front(NC);
+#if COEF_SEL
+    constexpr uint32_t M = COEF_SEL, NIN = 1 + 2 * M;
+#else
+    constexpr uint32_t NIN = 2;
+#endif
     for (uint32_t t = 0; t < count; ++t) {
-        cbin.wait_front(2);
+        cbin.wait_front(NIN);
         // rs
         tile_regs_acquire();
         copy_c(CB_IN, 0, 0);
@@ -72,7 +77,25 @@ void kernel_main() {
         // h and hp
         cbrs.wait_front(1);
         tile_regs_acquire();
+#if COEF_SEL
+        // a36 "coef3": select_rows: p = (p_0 * mask_0 + p_1 * mask_1) + p_2 * mask_2 (fp32 SFPU, the masks column-
+        // broadcast exactly), as layers_magi2.select_rows' multiplies and adds
+        for (uint32_t m = 0; m < M; ++m) {
+            const uint32_t d = m == 0 ? 0 : 2;
+            copy_c(CB_IN, 1 + m, d);
+            unary_bcast_init<BroadcastType::COL>(CB_IN);
+            unary_bcast<BroadcastType::COL>(CB_IN, 1 + M + m, 1);
+            unary_bcast_uninit<BroadcastType::COL>(CB_IN);
+            mul_binary_tile_init();
+            mul_binary_tile(d, 1, d);
+            if (m != 0) {
+                add_binary_tile_init();
+                add_binary_tile(0, 2, 0);
+            }
+        }
+#else
         copy_c(CB_IN, 1, 0);
+#endif
         unary_bcast_init<BroadcastType::COL>(CB_RS);
         unary_bcast<BroadcastType::COL>(CB_RS, 0, 1);
         unary_bcast_uninit<BroadcastType::COL>(CB_RS);
@@ -120,7 +143,7 @@ void kernel_main() {
 #endif
         tile_regs_release();
         cbrs.pop_front(1);
-        cbin.pop_front(2);
+        cbin.pop_front(NIN);
     }
     cbc.pop_front(NC);
 }

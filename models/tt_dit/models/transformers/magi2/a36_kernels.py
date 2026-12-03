@@ -10,9 +10,13 @@ ttnn chain on its first call per shape by the caller and switched off for good o
 - `gate_mul`: the attention output gate bf16(out * sigmoid(gate)) (typecast + multiply) -> one op.
 - `qk_norm_rope`: q and k of a one-modality attention: row_sumsq, (x / D + eps), rsqrt, norm_apply, rope_apply
   (5 ops per tensor, fp32 [R, 128] in DRAM between them) -> one op for both tensors.
+- `route_probs` / `route_divide`: MultiHeadMoE.route()'s tail after top-k (9 ops -> 4).
+- `embed_rows`: the PreAdapter's elementwise tail (9 binary ops + typecast on fp32 [R, 12288] -> one op).
+- elsewhere, switched here: mhc_coef's Sinkhorn logits (coefres), the Sinkhorn kernel from the logits (hsk, skq),
+  norm_apply's own rsqrt (nrs), the router kernel's sigmoid / bias epilogue (rte), the post-stats finish inside the
+  coefficient pass (fincoef), the coefficient pass on multi-modality layers (coef3), router logits pairs (router2/4).
 
-Switches (ALL_SET on by default; MAGI2_A36=0 turns all off, MAGI2_A36_<NAME>=0/1 each): A36["swiglu"], A36["gate"],
-A36["qk"], A36["coefres"] (the last: mhc_coef also makes the Sinkhorn input, mhc_stats.mhc_coef(res=...)).
+Switches (ALL_SET and NEW_SET on by default; MAGI2_A36=0 turns them off, MAGI2_A36_<NAME>=0/1 each).
 """
 
 from __future__ import annotations
@@ -24,15 +28,24 @@ import ttnn
 
 from .mhc_mix import KERNEL_DIR, TILE, _plan, _work_defines, f32_bits
 
-_ALL = os.environ.get("MAGI2_A36", "1") == "1"  # on by default (stage 4 lead: 252018 / 252219, bit-identical)
-# MAGI2_A36=1 turns on all but "dm" (no gain, job 252018) and "postpair" (superseded by "postv2")
-ALL_SET = ("swiglu", "gate", "qk", "coefres", "router2", "postv2", "router4")
+_ALL = os.environ.get("MAGI2_A36", "1") == "1"  # on by default (stage 4 lead: 252272 / 252282, bit-identical)
+# MAGI2_A36=1 turns on all but "dm" (no gain, job 252018), "postpair" and "postv2" (bit-identical but slower in the
+# pass: 252066 postv2 0.4656 -> 0.4719 s, postpair 0.4711 -> 0.4748)
+ALL_SET = ("swiglu", "gate", "qk", "coefres", "router2", "router4")
 # nrs: MultiModalityRMSNorm.exact's (ss / dim + eps) and rsqrt inside norm_apply; hsk: MHCSinkhorn.from_affine's max,
 # subtract, exp, Sinkhorn steps, slice and bf16 typecast as one op (mhc_mix.mhc_sinkhorn_steps(logits=True))
 # skq: hsk's Sinkhorn kernel on half token-tiles (SFPU on one face, twice the cores; mhc_mix.mhc_sinkhorn_steps)
-NEW_SET = ("nrs", "hsk", "skq")
-A36 = {k: os.environ.get(f"MAGI2_A36_{k.upper()}", "1" if _ALL and k in ALL_SET else "0") == "1"
-       for k in ALL_SET + NEW_SET + ("postpair", "dm")}  # fmt: skip
+# rtw: route()'s tail after top-k (mask, normalisation, scale) in 4 ops instead of 9 (bit-identical)
+# emb: the PreAdapter's elementwise tail (row select, text rows, time channels, bf16) as one op
+# pmss (not in the set: rejected, job 252232): the pre mix also makes its output's partial row sums of squares and
+# the pre-norm folds them (no row_sumsq); another fp32 order: the norm differs by 1 bf16 ulp in ~1e-5 of the values,
+# which after 40 layers' routing gave PCC 0.986 vs off in the pass, and no measurable gain
+# rte: route()'s sigmoid and bias add in the router kernel's epilogue (router2 / router4)
+# fincoef: the post-stats finish op and the coefficient pass (mhc_coef) as one op (mhc_stats.mhc_fincoef)
+# coef3: the coefficient pass (and coefres) on the multi-modality layers too (select_rows in the kernel)
+NEW_SET = ("nrs", "hsk", "skq", "rtw", "emb", "rte", "fincoef", "coef3")
+A36 = {k: os.environ.get(f"MAGI2_A36_{k.upper()}", "1" if _ALL and k in ALL_SET + NEW_SET else "0") == "1"
+       for k in ALL_SET + NEW_SET + ("postv2", "postpair", "dm", "pmss")}  # fmt: skip
 CHECKED: dict = {}  # (name, shape key) -> bitwise equal to the ttnn chain on the first call
 
 F32_TILE, BF16_TILE = TILE * TILE * 4, TILE * TILE * 2
@@ -202,6 +215,144 @@ def qk_norm_rope(q: ttnn.Tensor, k: ttnn.Tensor, wq: ttnn.Tensor, wk: ttnn.Tenso
     return oq, ok
 
 
+RT_S, RT_M, RT_RAW, RT_D, RT_OUT = 0, 1, 2, 3, 16
+
+
+def route_probs(scores: ttnn.Tensor, indices: ttnn.Tensor, k: int) -> ttnn.Tensor:
+    """a36 "rtw" part 1: scores * mask (mask: 1 at the top-k experts of `indices`) as one op instead of typecast,
+    untilize, scatter, tilize, multiply; bit-identical (the same 0/1 mask, the fp32 SFPU multiply)."""
+    return route_weights(scores, indices, k, 1.0, mode=1)
+
+
+def route_divide(probs: ttnn.Tensor, denom: ttnn.Tensor, scale: float) -> ttnn.Tensor:
+    """a36 "rtw" part 2: probs / denom * scale (denom [1, h, S, 1] fp32: ttnn.sum + clamp of probs) as one op
+    instead of divide, multiply; bit-identical (the fp32 SFPU divide with the column broadcast, scalar multiply)."""
+    return route_weights(probs, denom, 0, scale, mode=2)
+
+
+def route_weights(scores: ttnn.Tensor, indices: ttnn.Tensor, k: int, scale: float, mode: int = 0) -> ttnn.Tensor:
+    """a36 "rtw": MultiHeadMoE.route()'s tail after ttnn.topk as one op: scores [1, h, S, E] fp32 (sigmoid of the
+    logits), indices [1, h, S, k] uint16 / uint32 TILE (top-k of scores + bias) -> fp32 [1, h, S, E] = scores * mask
+    / clamp(sum(scores * mask), 1e-12) * scale (mask: 1 at the top-k experts). Replaces typecast, untilize, scatter,
+    tilize, multiply, sum, clamp, divide, multiply. The row sum is exact fp32 adds (ttnn.sum's reduce rounds the
+    terms otherwise): close, not bit-identical (and the pass's routing then diverges: use modes 1 + 2).
+    mode 1: route_probs; mode 2: route_divide (indices = the denominator)."""
+    import numpy as np
+
+    assert _ok(scores, ttnn.float32), (scores.dtype, scores.layout)
+    idx32 = indices.dtype in (ttnn.uint32, ttnn.int32)
+    if mode == 2:
+        assert _ok(indices, ttnn.float32) and indices.padded_shape[-1] == TILE, (indices.dtype, indices.padded_shape)
+    else:
+        assert (indices.dtype == ttnn.uint16 or idx32) and indices.layout == ttnn.TILE_LAYOUT and \
+            not indices.memory_config().is_sharded(), (indices.dtype, indices.layout, indices.memory_config())
+    E = scores.padded_shape[-1]
+    assert E == scores.shape[-1] and E % TILE == 0 and indices.padded_shape[-1] == TILE and k <= TILE
+    assert list(indices.padded_shape)[:-1] == list(scores.padded_shape)[:-1], (indices.padded_shape, scores.padded_shape)
+    units, et = _rows(scores) // TILE, E // TILE
+    device = scores.device()
+    out = ttnn.allocate_tensor_on_device(scores.shape, ttnn.float32, ttnn.TILE_LAYOUT, device, scores.memory_config())
+    io = [scores, indices, out]
+    key = ("route", id(device), units, et, k, f32_bits(scale), idx32, mode) + tuple(
+        t.memory_config().buffer_type for t in io)
+    hit = _PROGRAMS.get(key)
+    if hit is None:
+        grid = device.compute_with_storage_grid_size()
+        _, cores = _plan(units, grid)
+        wd = _work_defines(units, grid)
+        f = lambda i, n: _cb(cores, i, n, ttnn.float32, F32_TILE)  # noqa: E731
+        cbs = [f(RT_S, 2 * et), f(RT_M, 2 * et), f(RT_RAW, 2), f(RT_D, 1), f(RT_OUT, 2 * et)]
+        reader_ct = [RT_S, RT_M, RT_RAW, et, k, E, TILE * TILE * (4 if idx32 or mode == 2 else 2)]
+        wd = wd + [("RT_MODE", str(mode))]
+        reader_ct += ttnn.TensorAccessorArgs(scores).get_compile_time_args()
+        reader_ct += ttnn.TensorAccessorArgs(indices).get_compile_time_args()
+        writer_ct = [RT_OUT, et, 1] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
+        fmax = float(np.finfo(np.float32).max)
+        compute_ct = [RT_S, RT_M, RT_D, RT_OUT, et, f32_bits(1e-12), f32_bits(fmax), f32_bits(scale)]
+        cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+        cfg.dst_full_sync_en = True
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        for idx in (RT_S, RT_M, RT_D):
+            modes[idx] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cfg.unpack_to_dest_mode = modes
+        kernels = [
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_a36_route.cpp"), core_ranges=cores,
+                                  compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
+                                  common_runtime_args=[0, 0], config=ttnn.ReaderConfigDescriptor(),
+                                  defines=wd + [("RT_IDX32", str(int(idx32)))]),
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_mix.cpp"), core_ranges=cores,
+                                  compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
+                                  common_runtime_args=[0], config=ttnn.WriterConfigDescriptor(), defines=wd),
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "compute_a36_route.cpp"), core_ranges=cores,
+                                  compile_time_args=compute_ct, runtime_args=ttnn.RuntimeArgs(), config=cfg,
+                                  defines=wd),
+        ]  # fmt: skip
+        phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686342 << 32)
+        hit = _PROGRAMS[key] = (kernels, cbs, phash)
+    kernels, cbs, phash = hit
+    return _launch(io, kernels, cbs, phash, [scores, indices], [out])
+
+
+EM_IN, EM_MB, EM_RV, EM_RAW, EM_OUT = 0, 1, 2, 3, 16
+
+
+def embed_rows(v, a, text, m0, m1, m2, noisy, keep, e_t, e_0) -> ttnn.Tensor:
+    """a36 "emb": Magi2PreviewTransformer.embed's elementwise tail as one op: v / a / text fp32 [1, 1, R, C], masks
+    m0 / m1 / m2 / noisy fp32 [1, 1, R, 1], keep / e_t / e_0 fp32 [1, 1, 1, C] -> bf16((v * m0 + a * m1 + text) * keep
+    + (noisy * e_t + m2 * e_0)) [1, 1, R, C], the same fp32 ops in the same order (9 binary ops + typecast on
+    [R, C] fp32 -> one op)."""
+    for t in (v, a, text, m0, m1, m2, noisy, keep, e_t, e_0):
+        assert _ok(t, ttnn.float32), (t.dtype, t.layout)
+    C = v.padded_shape[-1]
+    assert C == v.shape[-1] and C % TILE == 0
+    for t in (a, text):
+        assert list(t.padded_shape) == list(v.padded_shape), (t.padded_shape, v.padded_shape)
+    rows = _rows(v)
+    for t in (m0, m1, m2, noisy):
+        assert _rows(t) == rows and t.padded_shape[-1] == TILE, t.padded_shape
+    for t in (keep, e_t, e_0):
+        assert _rows(t) == TILE and t.padded_shape[-1] == C, t.padded_shape
+    device = v.device()
+    out = ttnn.allocate_tensor_on_device(v.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, v.memory_config())
+    ins = [v, a, text, m0, m1, m2, noisy, keep, e_t, e_0]
+    io = ins + [out]
+    ct = C // TILE
+    key = ("emb", id(device), rows // TILE, ct) + tuple(t.memory_config().buffer_type for t in io)
+    hit = _PROGRAMS.get(key)
+    if hit is None:
+        grid = device.compute_with_storage_grid_size()
+        total = (rows // TILE) * ct
+        _, cores = _plan(total, grid)
+        wd = _work_defines(total, grid)
+        f = lambda i, n: _cb(cores, i, n, ttnn.float32, F32_TILE)  # noqa: E731
+        cbs = [f(EM_IN, 6), f(EM_MB, 8), f(EM_RV, 6), f(EM_RAW, 4), _cb(cores, EM_OUT, 2, ttnn.bfloat16, BF16_TILE)]
+        reader_ct = [EM_IN, EM_MB, EM_RV, EM_RAW, ct]
+        for t in ins:
+            reader_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
+        writer_ct = [EM_OUT, 1, ct] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
+        cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+        cfg.dst_full_sync_en = True
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        for idx in (EM_IN, EM_MB, EM_RV):
+            modes[idx] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cfg.unpack_to_dest_mode = modes
+        kernels = [
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_a36_emb.cpp"), core_ranges=cores,
+                                  compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
+                                  common_runtime_args=[0] * 10, config=ttnn.ReaderConfigDescriptor(), defines=wd),
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_mix.cpp"), core_ranges=cores,
+                                  compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
+                                  common_runtime_args=[0], config=ttnn.WriterConfigDescriptor(), defines=wd),
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "compute_a36_emb.cpp"), core_ranges=cores,
+                                  compile_time_args=[EM_IN, EM_MB, EM_RV, EM_OUT, ct],
+                                  runtime_args=ttnn.RuntimeArgs(), config=cfg, defines=wd),
+        ]  # fmt: skip
+        phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686343 << 32)
+        hit = _PROGRAMS[key] = (kernels, cbs, phash)
+    kernels, cbs, phash = hit
+    return _launch(io, kernels, cbs, phash, ins, [out])
+
+
 def bitwise(a: ttnn.Tensor, b: ttnn.Tensor) -> bool:
     """Device 0's shards of a and b bit-identical (same shape and dtype)."""
     import torch
@@ -213,9 +364,26 @@ def bitwise(a: ttnn.Tensor, b: ttnn.Tensor) -> bool:
     return bool((x.contiguous().view(view) == y.contiguous().view(view)).all())
 
 
-def checked(name: str, key, fast, ref) -> ttnn.Tensor | tuple | None:
-    """fast() once checked bitwise against ref() on the first call per (name, key); None (and A36[name] off for good)
-    on a mismatch or an exception. ref's result is returned on that first call when they differ."""
+def close_enough(a: ttnn.Tensor, b: ttnn.Tensor) -> tuple[bool, dict]:
+    """Device 0's shards of a and b: same shape, max |a - b| <= max |b| / 128 (a bf16 ulp of the largest value) and
+    PCC >= 0.99999 (for kernels that only reorder an fp32 sum)."""
+    import torch
+
+    x, y = (ttnn.to_torch(ttnn.get_device_tensors(t)[0]).double() for t in (a, b))
+    if list(x.shape) != list(y.shape):
+        return False, {"shape": [list(x.shape), list(y.shape)]}
+    d = (x - y).abs()
+    xc, yc = x.flatten() - x.mean(), y.flatten() - y.mean()
+    pcc = float((xc @ yc) / ((xc.norm() * yc.norm()) + 1e-300))
+    stats = {"max_diff": float(d.max()), "max_ref": float(y.abs().max()), "frac_diff": float((d > 0).double().mean()),
+             "pcc": pcc}  # fmt: skip
+    return bool(torch.isfinite(x).all()) and stats["max_diff"] <= stats["max_ref"] / 128 and pcc >= 0.99999, stats
+
+
+def checked(name: str, key, fast, ref, close: bool = False) -> ttnn.Tensor | tuple | None:
+    """fast() once checked bitwise (close: close_enough) against ref() on the first call per (name, key); None (and
+    A36[name] off for good) on a mismatch or an exception. ref's result is returned on that first call when they
+    differ."""
     from loguru import logger
 
     ck = (name, key)
@@ -228,9 +396,14 @@ def checked(name: str, key, fast, ref) -> ttnn.Tensor | tuple | None:
     if ck not in CHECKED:
         want = ref()
         pairs = list(zip(got, want)) if isinstance(got, tuple) else [(got, want)]
-        same = all(bitwise(a, b) for a, b in pairs)
+        if close:
+            res = [close_enough(a, b) for a, b in pairs]
+            same = all(ok for ok, _ in res)
+            logger.info(f"a36 {name} self-check {key}: close {same} {[s for _, s in res]}")
+        else:
+            same = all(bitwise(a, b) for a, b in pairs)
+            logger.info(f"a36 {name} self-check {key}: bitwise {same}")
         CHECKED[ck] = same
-        logger.info(f"a36 {name} self-check {key}: bitwise {same}")
         if not same:
             A36[name] = False
             return want

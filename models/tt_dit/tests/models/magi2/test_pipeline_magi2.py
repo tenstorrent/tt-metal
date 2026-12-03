@@ -408,7 +408,7 @@ def test_preview_pass_time(mesh_device):
 
         switches["mixfma"] = (lambda on: mix_mod.MIX.update(fma=on and _fma_ok()), lambda: [
             mix_mod.MIX["fma"], sorted(mix_mod._BAD_MODES), [int(v) for v in mix_mod._FMA_CHECKED.values()],
-            [int(v) for (_, f), v in tm_mod._POST_CHECKED.items() if f]])  # fmt: skip
+            [int(v) for k, v in tm_mod._POST_CHECKED.items() if k[1]]])  # fmt: skip  (keys may carry a 3rd item)
         # a36 layer-chain kernels (bit-identical; each stays off once its first-call self-check failed): qkfuse,
         # swigluk, gatek, coefres, or "a36" = all four together
         from models.tt_dit.models.transformers.magi2 import a36_kernels as a36_mod
@@ -421,7 +421,8 @@ def test_preview_pass_time(mesh_device):
         for sw, nm in (("qkfuse", "qk"), ("swigluk", "swiglu"), ("gatek", "gate"), ("coefres", "coefres"),
                        ("postpair", "postpair"), ("router2", "router2"), ("a36dm", "dm"),
                        ("postv2", "postv2"), ("router4", "router4"), ("nrs", "nrs"), ("hsk", "hsk"),
-                       ("skq", "skq")):  # fmt: skip
+                       ("skq", "skq"), ("pmss", "pmss"), ("rtw", "rtw"), ("emb", "emb"),
+                       ("rte", "rte"), ("fincoef", "fincoef"), ("coef3", "coef3")):  # fmt: skip
             switches[sw] = (lambda on, nm=nm: _a36([nm], on), a36_state)
         # "a36new": the three of a36's second round together (nrs, hsk, skq)
         switches["a36new"] = (lambda on: _a36(list(a36_mod.NEW_SET), on), a36_state)
@@ -461,11 +462,25 @@ def test_preview_pass_time(mesh_device):
             setter, engaged = switches[name]
             res = {"engaged_before": engaged()}
             outs = {}
-            for on in (False, True):
-                setter(on)
-                batched_pass()
-                res["on" if on else "off"] = [batched_pass()[0] for _ in range(3)]
-                outs[on] = [tuple(t.clone() for t in o) for o in batched_pass()[1]]
+            reps = int(os.environ.get("MAGI2_AB_REPS", "3"))
+            if os.environ.get("MAGI2_AB_ALT") == "1":
+                # a36: off / on alternated pass by pass (drift hits both), after a warm-up of each
+                for on in (False, True):
+                    setter(on)
+                    batched_pass()
+                    outs[on] = [tuple(t.clone() for t in o) for o in batched_pass()[1]]
+                res["off"], res["on"] = [], []
+                for _ in range(reps):
+                    for on in (False, True):
+                        setter(on)
+                        res["on" if on else "off"].append(batched_pass()[0])
+                res["median_off_on"] = [sorted(res["off"])[reps // 2], sorted(res["on"])[reps // 2]]
+            else:
+                for on in (False, True):
+                    setter(on)
+                    batched_pass()
+                    res["on" if on else "off"] = [batched_pass()[0] for _ in range(reps)]
+                    outs[on] = [tuple(t.clone() for t in o) for o in batched_pass()[1]]
             # outputs with the kernel on vs off, same input (cond v, a, uncond v, a): bit-identical means 0
             res["max_diff_on_vs_off"] = [float((a - b).abs().max()) for o1, o2 in zip(outs[True], outs[False])
                                          for a, b in zip(o1, o2)]  # fmt: skip

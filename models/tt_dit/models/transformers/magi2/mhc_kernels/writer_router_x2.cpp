@@ -52,6 +52,12 @@ void kernel_main() {
 
     Noc noc;
     CircularBuffer cbraw(cb_xraw), cbxb(cb_xb), cbo(cb_out);
+#if RT_EPI
+    // a36 "rte": the second output (scores + bias), same pages as the first (scores)
+    constexpr auto out2_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
+    const auto s_out2 = TensorAccessor(out2_args, get_common_arg_val<uint32_t>(2));
+    CircularBuffer cbo2(RT_CB_OUT2);
+#endif
     cbraw.reserve_back(GR * DT);  // private scratch: reserved once, never pushed (row ri at ri * DT)
     const uint32_t raw_base = get_write_ptr(cb_xraw);
 
@@ -92,12 +98,22 @@ void kernel_main() {
         for (uint32_t ri = 0; ri < GR; ++ri) {
             for (uint32_t k = 0; k < 2; ++k) {
                 cbo.wait_front(1);
+#if RT_EPI
+                cbo2.wait_front(1);
+#endif
                 if (r0 + ri < RT) {
                     noc.async_write(cbo, s_out, out_page, {.offset_bytes = 0},
                                     {.page_id = (hh * RT + r0 + ri) * ET + 2 * ep + k});
+#if RT_EPI
+                    noc.async_write(cbo2, s_out2, out_page, {.offset_bytes = 0},
+                                    {.page_id = (hh * RT + r0 + ri) * ET + 2 * ep + k});
+#endif
                     noc.async_write_barrier();
                 }
                 cbo.pop_front(1);
+#if RT_EPI
+                cbo2.pop_front(1);
+#endif
             }
         }
     }

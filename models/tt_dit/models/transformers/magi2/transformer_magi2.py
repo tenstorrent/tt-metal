@@ -58,7 +58,8 @@ from .layers_magi2 import (
 from . import a36_kernels as a36k
 from . import mhc_mix as mix_mod
 from .mhc_mix import mhc_mix
-from .mhc_stats import coef_consts, coef_res_consts, hres_consts, mhc_coef, mhc_hres, mhc_post_stats, mhc_stats
+from .mhc_stats import (PendingStats, coef_consts, coef_res_consts, hres_consts, mhc_coef, mhc_fincoef, mhc_hres,
+                        mhc_post_stats, mhc_stats)  # fmt: skip
 from .ops_magi2 import MHCSinkhorn, ring_attention_with_sink, sink_tensor
 from .router_kernel import router_logits as router_kernel_logits
 from . import expert_kernel
@@ -1179,6 +1180,8 @@ class CoreMultiHeadMoE(Module):
             try:
                 # a36: two expert tiles (router2) / 2 x 2 tiles (router4) per unit, bit-identical, self-checked once
                 for name, mode in (("router4", 4), ("router2", True)):
+                    if name == "router4" and not self._router4_balanced(x_heads):
+                        continue  # router2's deal finishes first for this row count (e.g. 928 rows: profile 252219)
                     if a36k.A36[name]:
                         g = self.gate.data
                         got = a36k.checked(name, tuple(x_heads.padded_shape),
@@ -1202,6 +1205,16 @@ class CoreMultiHeadMoE(Module):
                 self.ROUTER_L1_MAX_BYTES[s] = 0
                 logger.warning(f"router accumulators in L1 failed for {s} rows, using DRAM: {e}")
         return self._router_lanes(x_heads, None)
+
+    def _router4_balanced(self, x_heads: ttnn.Tensor) -> bool:
+        """router4 (2 x 2 output tiles per unit, ~0.9 of router2's time per tile) only when its deal over the cores
+        ends first: ceil(units4 / cores) * 4 * 0.9 < ceil(units2 / cores) * 2. At 928 rows per device router4 was
+        slower (672 vs 552 us, profiles 252219 / 252018: 180 units on 120 cores), at 1888 faster (test_a36_kernels)."""
+        g = x_heads.device().compute_with_storage_grid_size()
+        n = g.x * g.y
+        h, rt, ep = x_heads.shape[1], x_heads.padded_shape[2] // 32, self.num_experts // 64
+        u2, u4 = h * rt * ep, h * ((rt + 1) // 2) * ep
+        return -(-u4 // n) * 4 * 0.9 < -(-u2 // n) * 2
 
     @staticmethod
     def _split_bf16(g: ttnn.Tensor) -> list[ttnn.Tensor]:
@@ -1253,13 +1266,42 @@ class CoreMultiHeadMoE(Module):
     def route(self, x_heads: ttnn.Tensor) -> ttnn.Tensor:
         """x_heads [1, h, S, d] bf16 -> dense routing weights [1, h, S, E] fp32 (zero off the top-k)."""
         h, s = x_heads.shape[1], x_heads.shape[2]
-        logits = self.router_logits(x_heads)
-        if self.sections:
-            self.sections.mark("route_logits")
-        scores = ttnn.sigmoid(logits)
         bias = ttnn.reshape(self.expert_bias.data, [1, h, 1, self.num_experts])
-        _, indices = ttnn.topk(ttnn.add(scores, bias), k=self.top_k, dim=-1, sorted=True)
+        scores = sb = None
+        if a36k.A36["rte"] and self.router_kernel and not self.router_matmul:
+            # a36: sigmoid and the bias add in the router kernel's epilogue (router2 / router4), checked bitwise
+            mode = 4 if a36k.A36["router4"] and self._router4_balanced(x_heads) else True if a36k.A36["router2"] else None
+            if mode is not None:
+                def ref():
+                    sc = ttnn.sigmoid(self.router_logits(x_heads))
+                    return sc, ttnn.add(sc, bias)
+
+                got = a36k.checked("rte", tuple(x_heads.padded_shape), lambda: router_kernel_logits(
+                    x_heads, self.gate.data, self.router_lanes, pair=mode, bias=bias), ref)  # fmt: skip
+                if got is not None:
+                    scores, sb = got
+        if scores is None:
+            logits = self.router_logits(x_heads)
+            if self.sections:
+                self.sections.mark("route_logits")
+            scores = ttnn.sigmoid(logits)
+            sb = ttnn.add(scores, bias)
+        _, indices = ttnn.topk(sb, k=self.top_k, dim=-1, sorted=True)
         self.last_indices = indices  # [1, h, S, top_k], read by the tests
+        if a36k.A36["rtw"]:  # a36: the tail below in 4 ops instead of 9 (the same ttnn.sum: checked bitwise)
+            def fast():
+                probs = a36k.route_probs(scores, indices, self.top_k)
+                denom = ttnn.clamp(ttnn.sum(probs, dim=-1, keepdim=True), min=1e-12)
+                return a36k.route_divide(probs, denom, self.route_scale)
+
+            got = a36k.checked("rtw", tuple(scores.padded_shape), fast, lambda: self._route_tail(scores, indices))
+            if got is not None:
+                return got
+        return self._route_tail(scores, indices)
+
+    def _route_tail(self, scores: ttnn.Tensor, indices: ttnn.Tensor) -> ttnn.Tensor:
+        """route() after the top-k: the 0/1 mask, the masked scores normalised to sum 1, times route_scale."""
+        h, s = scores.shape[1], scores.shape[2]
         mask = self._topk_mask_scatter(indices) if self.scatter_mask else None
         if mask is None:
             try:
@@ -1672,8 +1714,15 @@ class PreviewLayer(Module):
         phi_f = self._phi_local(phi) if local else self._phi_folded(phi)
         ss = p = None
         hit, self._stats = self._stats, None
+        if hit is not None and isinstance(hit[2], PendingStats) and not (hit[0] is s and hit[1] is phi):
+            hit[2].release()
         if hit is not None and hit[0] is s and hit[1] is phi:
             ss, p = hit[2], hit[3]  # from the post mix that made s (mhc_post_stats; local: already summed over TP)
+            if isinstance(ss, PendingStats):  # a36 fincoef: the finish op inside the coefficient pass
+                got = self._fincoef(ss, phi)
+                if got is not None:
+                    return got
+                ss, p = ss.finish()
         else:
             if LAYERFUSE["on"] and LAYERFUSE["stats"] and s.dtype == ttnn.bfloat16 and not s.memory_config().is_sharded():
                 try:
@@ -1690,9 +1739,11 @@ class PreviewLayer(Module):
                 p = matmul(s, phi_f, dtype=ttnn.float32, compute=self.compute)
             if local:
                 ss, p = self.layout.tp_sum(ss), self.layout.tp_sum(p)
-        if norm.num_modality == 1 and LAYERFUSE["on"] and LAYERFUSE["coef"] and self.fused_mix and MHC_COEF["on"]:
+        sel = (norm.num_modality > 1 and a36k.A36["coef3"] and masks is not None
+               and p.padded_shape[-1] == 32 * norm.num_modality)  # fmt: skip
+        if (norm.num_modality == 1 or sel) and LAYERFUSE["on"] and LAYERFUSE["coef"] and self.fused_mix and MHC_COEF["on"]:
             where = "attn" if phi is self.mhc_phi_fused_attn else "mlp"
-            got = self._coef_fused(ss, p, where)
+            got = self._coef_fused(ss, p, where, list(masks)[: norm.num_modality] if sel else None)
             if got is not None:
                 return got
         ms = ttnn.multiply(ss, 1.0 / norm.dim)
@@ -1731,10 +1782,23 @@ class PreviewLayer(Module):
             hit = self.affine[where]["rows"] = tuple(self.layout.replicated(t) for t in (scale, bias, factor))
         return hit
 
-    def _coef_fused(self, ss: ttnn.Tensor, p: ttnn.Tensor, where: str) -> ttnn.Tensor | None:
+    def _coef_fused(self, ss: ttnn.Tensor, p: ttnn.Tensor, where: str, masks=None) -> ttnn.Tensor | None:
         """h and hp by mhc_coef (one generic_op instead of _h's 4 tail ops and _hp's 5); hp kept for _hp. On the first
-        call per shape, checked bitwise against the ttnn ops (switched off for good if they differ). None: not used."""
+        call per shape, checked bitwise against the ttnn ops (switched off for good if they differ). None: not used.
+        masks (a36 "coef3", multi-modality layers): p holds one block per modality, selected in the kernel."""
         norm = self.mhc_norm
+        nw = self.mhc_phi_fused_attn.data.shape[-1]
+        sel = dict(masks=masks, width=nw) if masks is not None else {}
+
+        def off(e=None):  # a failure switches off coef3 only (multi-modality), else the whole coefficient pass
+            if masks is not None:
+                a36k.A36["coef3"] = False
+            else:
+                LAYERFUSE["coef"] = False
+            if e is not None:
+                logger.warning(f"mhc_coef{' (coef3)' if masks is not None else ''} failed, using the ttnn ops: "
+                               f"{type(e).__name__}: {e}")  # fmt: skip
+
         try:
             consts = self.affine[where].get("coef_consts")
             if consts is None:
@@ -1764,36 +1828,66 @@ class PreviewLayer(Module):
                         rc = self.affine[where]["coef_res_consts"] = coef_res_consts(
                             self.layout.replicated, 1.0 / norm.dim, norm.eps, scale, bias, factor, sk.scale,
                             host(sk.bias)[: n * n], off=2 * n)  # fmt: skip
-                    h, hp, hr = mhc_coef(ss, p, rc, res=True)
+                    h, hp, hr = mhc_coef(ss, p, rc, res=True, **sel)
                 except Exception as e:  # noqa: BLE001 - the plain coefficient pass from then on
+                    if masks is not None:
+                        raise
                     a36k.A36["coefres"] = False
                     hr = None
                     logger.warning(f"a36 coefres failed, using mhc_coef: {type(e).__name__}: {e}")
             if hr is None:
-                h, hp = mhc_coef(ss, p, consts)
-            key = tuple(p.padded_shape)
+                h, hp = mhc_coef(ss, p, consts, **sel)
+            key = tuple(p.padded_shape) + (("sel",) if masks is not None else ())
             if key not in _COEF_CHECKED:
                 rs = ttnn.rsqrt(ttnn.add(ttnn.multiply(ss, 1.0 / norm.dim), norm.eps))
-                h_ref = ttnn.multiply(p, rs)
+                if masks is not None:
+                    r = p.shape[2]
+                    p_sel = select_rows([ttnn.slice(p, [0, 0, 0, 32 * m], [1, 1, r, 32 * m + nw])
+                                         for m in range(len(masks))], masks)  # fmt: skip
+                    h_ref = ttnn.multiply(p_sel, rs)
+                else:
+                    h_ref = ttnn.multiply(p, rs)
                 sc, bi, fa = self._coef_rows(where)
                 hp_ref = to_bf16(ttnn.multiply(ttnn.sigmoid(ttnn.add(ttnn.multiply(h_ref, sc), bi)), fa))
                 dev = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[0])  # noqa: E731
-                r, w_ = p.shape[2], p.shape[-1]
+                r, w_ = p.shape[2], (nw if masks is not None else p.shape[-1])
                 same_h = bool((dev(h).float()[..., :r, :w_].view(torch.int32) ==
                                dev(h_ref).float()[..., :r, :w_].view(torch.int32)).all())  # fmt: skip
                 same_hp = bool((dev(hp)[..., :r, :w_].view(torch.int16) == dev(hp_ref)[..., :r, :w_].view(torch.int16)).all())
                 _COEF_CHECKED[key] = same_h and same_hp
                 logger.info(f"mhc_coef self-check {key}: h bitwise {same_h}, hp bitwise {same_hp}")
             if not _COEF_CHECKED[key]:
-                LAYERFUSE["coef"] = False
+                off()
                 return None
             self._coef_hp = (h, where, hp)
             self._coef_hr = (h, where, hr) if hr is not None else None
             return h
         except Exception as e:  # noqa: BLE001 - any rejection: the ttnn ops
-            LAYERFUSE["coef"] = False
-            logger.warning(f"mhc_coef failed, using the ttnn ops: {type(e).__name__}: {e}")
+            off(e)
             return None
+
+    def _fincoef(self, pend: PendingStats, phi: Parameter) -> ttnn.Tensor | None:
+        """a36 "fincoef": _coef_fused's h / hp (/ hr) from mhc_post_stats' unfinished partials in one op
+        (mhc_fincoef), once the coefficient pass is set up and checked for this shape; checked bitwise against the
+        finish op + mhc_coef once. None: not used (the caller finishes the partials)."""
+        norm = self.mhc_norm
+        if not (norm.num_modality == 1 and LAYERFUSE["on"] and LAYERFUSE["coef"] and self.fused_mix and MHC_COEF["on"]
+                and pend.wt == 1):  # fmt: skip
+            return None
+        where = "attn" if phi is self.mhc_phi_fused_attn else "mlp"
+        res = a36k.A36["coefres"] and self.fused_mix and not (LAYERFUSE["on"] and LAYERFUSE["hres"])
+        consts = self.affine[where].get("coef_res_consts" if res else "coef_consts")
+        key = tuple(pend.p.padded_shape)
+        if consts is None or not _COEF_CHECKED.get(key, False):
+            return None
+        got = a36k.checked("fincoef", key + (res,), lambda: mhc_fincoef(pend, consts, res),
+                           lambda: mhc_coef(*pend.finish(), consts, res=res))  # fmt: skip
+        if got is None:
+            return None
+        pend.release()
+        self._coef_hp = (got[0], where, got[1])
+        self._coef_hr = (got[0], where, got[2]) if res else None
+        return got[0]
 
     def _h_res_fused(self, h: ttnn.Tensor, where: str) -> ttnn.Tensor | None:
         """h_res = bf16(MHCSinkhorn(h[:, 8:24])) by mhc_hres (one generic_op instead of slice, pad, multiply, add, max,
@@ -1844,7 +1938,9 @@ class PreviewLayer(Module):
         if self.fused_mix and MHC_COEF["on"]:
             try:
                 hp = self._hp(h, where)
-                out = mhc_mix(s, hp, MHC_STREAMS, n_out=1)
+                out = self._pre_ss(s, hp) if a36k.A36["pmss"] else None
+                if out is None:
+                    out = mhc_mix(s, hp, MHC_STREAMS, n_out=1)
                 self._hp_cache = (where, h, hp)
                 return out
             except Exception as e:  # noqa: BLE001 - falls back to the per-coefficient ops
@@ -1861,6 +1957,34 @@ class PreviewLayer(Module):
             term = ttnn.multiply(self._stream(s, i), col)
             out = term if out is None else ttnn.add(out, term)
         return to_bf16(out)
+
+    def _pre_ss(self, s: ttnn.Tensor, hp: ttnn.Tensor) -> ttnn.Tensor | None:
+        """a36 "pmss": the pre mix that also leaves its output's partial row sums of squares for the sublayer's
+        pre-norm (layers_magi2.PRE_SS, read by MultiModalityRMSNorm.exact). The mix output checked bitwise against
+        mhc_mix once per shape. None: not used."""
+        from . import layers_magi2 as lm
+        from .mhc_mix import mhc_mix_ss
+
+        ct = HIDDEN // 32
+        q = next((k for k in (4, 3, 2, 1) if ct % k == 0), 1)
+        try:
+            out, parts = mhc_mix_ss(s, hp, MHC_STREAMS, q)
+        except Exception as e:  # noqa: BLE001 - the plain mix from then on
+            a36k.A36["pmss"] = False
+            logger.warning(f"a36 pmss failed, using mhc_mix: {type(e).__name__}: {e}")
+            return None
+        ck = ("pmss", ("x", tuple(s.padded_shape)))
+        if ck not in a36k.CHECKED:
+            ref = mhc_mix(s, hp, MHC_STREAMS, n_out=1)
+            same = a36k.bitwise(out, ref)
+            a36k.CHECKED[ck] = same
+            logger.info(f"a36 pmss pre mix self-check {ck[1]}: bitwise {same}")
+            if not same:
+                a36k.A36["pmss"] = False
+                return ref
+        lm.PRE_SS.clear()
+        lm.PRE_SS[id(out)] = (out, parts, q)
+        return out
 
     def _stats_target(self, where: str):
         """(layer, phi) of the _h that reads this sublayer's post-mix output: this layer's MLP one after attention,
@@ -1892,6 +2016,10 @@ class PreviewLayer(Module):
                 if h_res is None:
                     h_res = a36k.checked("coefres", tuple(h.padded_shape),
                                          lambda: to_bf16(sk.from_affine(hr_hit[2])), ref)  # fmt: skip
+            if h_res is None and a36k.A36["hsk"]:  # multi-modality layers (no coefres): the Sinkhorn from the logits
+                sk = self.affine[where]["res"]
+                h_res = a36k.checked("hsk", ("call",) + tuple(h.padded_shape), lambda: sk.call_bf16(
+                    ttnn.slice(h, [0, 0, 0, 2 * n], [1, 1, r, 2 * n + n * n])), ref)  # fmt: skip
             if h_res is None:
                 h_res = ref()
             if out.memory_config().is_sharded():
@@ -1909,11 +2037,13 @@ class PreviewLayer(Module):
                     pair = True
                 try:
                     # the post mix and the next _h's statistics of the new streams in one pass (mhc_post_stats)
+                    defer = (bool(a36k.A36["fincoef"]) and layer.mhc_norm.num_modality == 1 and phi.data.shape[-1] <= 32
+                             and not local)  # fmt: skip
                     phi_f = layer._phi_local(phi) if local else layer._phi_folded(phi)
                     fin = local and COLSPLIT["fin"]  # summed over TP inside (one small all-gather)
                     s_new, ss, p = mhc_post_stats(s, h_res, y, hp, phi_f, post_off=n, n=n, fma=fma,
                                                   gather=self.layout.tp_gather_cols if fin else None,
-                                                  direct=COLSPLIT["direct"], pair=pair)  # fmt: skip
+                                                  direct=COLSPLIT["direct"], pair=pair, defer=defer)  # fmt: skip
                     shape_key = (tuple(s.padded_shape), fma) + (("v2",) if pair == "v2" else ("pair",) if pair else ())
                     if shape_key not in _POST_CHECKED:  # once per shape: the new streams bitwise as mhc_mix's mode 0
                         ref = mhc_mix(s, h_res, n, y=y, post=hp, mode=0, n_out=n, post_off=n)
@@ -2395,12 +2525,22 @@ class Magi2PreviewTransformer(Module):
         pa = self.pre_adapter
         v = pa.video_embedder(x, dtype=ttnn.float32)
         a = pa.audio_embedder(x, dtype=ttnn.float32)
-        h = ttnn.add(select_rows([v, a], seq.masks[:2]), text_rows)
         # Transformer.forward: x[:, :64] = time_token_sequence (sinusoidal of t / 1000 on video / audio rows, of 0 on
         # text rows).
         emb = sinusoidal_embedding_1d(TIME_CHANNELS, torch.tensor([t / 1000.0, 0.0]))
         emb = torch.nn.functional.pad(emb, (0, HIDDEN * MHC_STREAMS - TIME_CHANNELS)).view(2, 1, 1, 1, -1)
         e_t, e_0 = self.layout.replicated(emb[0]), self.layout.replicated(emb[1])
+        if a36k.A36["emb"]:  # a36: the elementwise tail below as one op, checked bitwise once per shape
+            m = seq.masks
+            got = a36k.checked("emb", tuple(v.padded_shape), lambda: a36k.embed_rows(
+                v, a, text_rows, m[0], m[1], m[2], seq.noisy_mask, self.keep_cols, e_t, e_0),
+                lambda: self._embed_tail(seq, v, a, text_rows, e_t, e_0))  # fmt: skip
+            if got is not None:
+                return got
+        return self._embed_tail(seq, v, a, text_rows, e_t, e_0)
+
+    def _embed_tail(self, seq, v, a, text_rows, e_t, e_0) -> ttnn.Tensor:
+        h = ttnn.add(select_rows([v, a], seq.masks[:2]), text_rows)
         time_rows = ttnn.add(ttnn.multiply(seq.noisy_mask, e_t), ttnn.multiply(seq.masks[2], e_0))
         return to_bf16(ttnn.add(ttnn.multiply(h, self.keep_cols), time_rows))
 

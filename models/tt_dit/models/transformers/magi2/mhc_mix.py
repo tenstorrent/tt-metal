@@ -176,6 +176,39 @@ def mhc_mix(x: ttnn.Tensor, comb: ttnn.Tensor, n: int, y: ttnn.Tensor | None = N
     return ttnn.generic_op(io, program)
 
 
+CB_SS, CB_PART = 5, 17
+
+
+def mhc_mix_ss(x: ttnn.Tensor, comb: ttnn.Tensor, n: int, q: int = 4) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+    """a36 "pmss": the pre mix (mhc_mix(x, comb, n, n_out=1), modes 0 / 3 as MIX selects, the same output) that also
+    returns the fp32 partial row sums of squares of its bf16 output, [1, 1, T, q * 32]: tile (r, k) holds the 32 lane
+    sums over quarter k of row-tile r's column tiles (compute_sumsq.cpp's first stage), for
+    eltwise_kernel.norm_apply(parts=q). Work units are quarter row-tiles (Ct / q positions each)."""
+    mode = 3 if MIX["fma"] and 3 not in _BAD_MODES and all(_FMA_CHECKED.values()) else 0
+    _check("x", x)
+    _check("comb", comb)
+    T, Cn = x.padded_shape[-2], x.padded_shape[-1]
+    C = Cn // n
+    assert T % TILE == 0 and C % TILE == 0 and Cn == n * C and (C // TILE) % q == 0, (x.padded_shape, q)
+    assert comb.padded_shape[-2] == T and comb.padded_shape[-1] == TILE and comb.shape[-1] >= n, comb.shape
+    device = x.device()
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, x.shape[-2], C]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device,
+                                         x.memory_config())  # fmt: skip
+    parts = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, T, q * TILE]), ttnn.float32, ttnn.TILE_LAYOUT, device,
+                                           x.memory_config())  # fmt: skip
+    io = [x, comb, out, parts]
+    key = (id(device), T, C, n, 1, False, mode) + tuple(t.memory_config().buffer_type for t in io) + (("ss", q),)
+    kernels, cbs, phash = _PROGRAMS.get(key) or _build(key, x, x, comb, comb, out, n, 1, False, mode, (0, 0),
+                                                       ss_parts=q, parts=parts)  # fmt: skip
+    kernels[0].common_runtime_args = [x.buffer_address(), x.buffer_address(), comb.buffer_address(),
+                                      comb.buffer_address()]  # fmt: skip
+    kernels[1].common_runtime_args = [out.buffer_address(), parts.buffer_address()]
+    program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    program.custom_program_hash = phash
+    ttnn.generic_op(io, program)
+    return out, parts
+
+
 _PROGRAMS: dict[tuple, tuple] = {}
 
 F32_TILE_BYTES = TILE * TILE * 4
@@ -284,15 +317,20 @@ def f32_bits(v: float) -> int:
     return struct.unpack("<I", struct.pack("<f", float(v)))[0]
 
 
-def _build(key, x, y_t, comb, post_t, out, n, n_out, has_y, mode, offs=(0, 0)):
-    """The kernel and CB descriptors of one configuration (everything but the buffer addresses), cached."""
+def _build(key, x, y_t, comb, post_t, out, n, n_out, has_y, mode, offs=(0, 0), ss_parts=0, parts=None):
+    """The kernel and CB descriptors of one configuration (everything but the buffer addresses), cached.
+    ss_parts = q (a36 "pmss", mhc_mix_ss): quarter row-tile work units, partial square sums to `parts`."""
     device = x.device()
     T, C = x.padded_shape[-2], x.padded_shape[-1] // n
     Ct = C // TILE
     n_coef = n_out * n + (n_out if has_y else 0)
     grid = device.compute_with_storage_grid_size()
-    _, cores = _plan((T // TILE) * Ct, grid)
-    wd = _work_defines((T // TILE) * Ct, grid)
+    units = (T // TILE) * (ss_parts if ss_parts else Ct)
+    _, cores = _plan(units, grid)
+    wd = _work_defines(units, grid)
+    if ss_parts:
+        assert n_out == 1 and not has_y and mode in (0, 3) and Ct % ss_parts == 0
+        wd = wd + [("MHC_UNIT", str(Ct // ss_parts)), ("MHC_CB_SS", str(CB_SS)), ("MHC_CB_PART", str(CB_PART))]
 
     def cb(index, tiles):
         return ttnn.CBDescriptor(
@@ -309,11 +347,22 @@ def _build(key, x, y_t, comb, post_t, out, n, n_out, has_y, mode, offs=(0, 0)):
         reader_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
     reader_defines = wd + [("MHC_COMB_OFF", str(offs[0])), ("MHC_POST_OFF", str(offs[1]))]
     writer_ct = [CB_OUT, n_out, Ct] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
+    writer_defines = wd
+    if ss_parts:
+        writer_defines = wd + [("MHC_PART_ARGS", str(len(writer_ct)))]
+        writer_ct += ttnn.TensorAccessorArgs(parts).get_compile_time_args()
+        for index in (CB_SS, CB_PART):
+            cbs.append(ttnn.CBDescriptor(total_size=2 * TILE * TILE * 4, core_ranges=cores, format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=index, data_format=ttnn.float32, page_size=TILE * TILE * 4)]))
     compute_ct = [CB_X, CB_Y, CB_COL, CB_BCAST, CB_OUT, n, n_out, int(has_y), Ct]
 
     reader_rt, writer_rt, compute_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
 
     compute_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+    if ss_parts:
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        modes[CB_SS] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        compute_cfg.unpack_to_dest_mode = modes
     kernels = [
         ttnn.KernelDescriptor(
             kernel_source=os.path.join(KERNEL_DIR, "reader_mhc_mix.cpp"),
@@ -329,9 +378,9 @@ def _build(key, x, y_t, comb, post_t, out, n, n_out, has_y, mode, offs=(0, 0)):
             core_ranges=cores,
             compile_time_args=writer_ct,
             runtime_args=writer_rt,
-            common_runtime_args=[0],
+            common_runtime_args=[0, 0] if ss_parts else [0],
             config=ttnn.WriterConfigDescriptor(),
-            defines=wd,
+            defines=writer_defines,
         ),
         ttnn.KernelDescriptor(
             kernel_source=os.path.join(KERNEL_DIR, "compute_mhc_mix.cpp"),

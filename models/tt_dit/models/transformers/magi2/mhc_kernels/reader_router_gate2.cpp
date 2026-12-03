@@ -31,6 +31,14 @@ void kernel_main() {
 
     const uint32_t page = get_local_cb_interface(cb_graw).fifo_page_size;
     const auto s_g = TensorAccessor(g_args, g_addr);
+#if RT_EPI
+    // a36 "rte": per unit, row 0 of the expert-bias tiles 2 ep, 2 ep + 1 of its head (bias [1, h, 1, E] fp32: page
+    // hh * ET + et) for the compute kernel's sigmoid + bias epilogue
+    constexpr auto b_args = TensorAccessorArgs<g_args.next_compile_time_args_offset()>();
+    const auto s_b = TensorAccessor(b_args, get_common_arg_val<uint32_t>(1));
+    constexpr uint32_t cb_bias = RT_CB_BIAS;
+    CircularBuffer cbbias(cb_bias);
+#endif
 
     Noc noc;
     CircularBuffer cbraw(cb_graw), cbgb(cb_gb);
@@ -75,5 +83,15 @@ void kernel_main() {
                 cbgb.push_back(2);
             }
         }
+#if RT_EPI
+        cbbias.reserve_back(2);
+        for (uint32_t k = 0; k < 2; ++k) {
+            const uint32_t dst = get_write_ptr(cb_bias) + k * page;
+            noc_async_read(s_b.get_noc_addr(hh * ET + 2 * ep + k, 0), dst, 64);
+            noc_async_read(s_b.get_noc_addr(hh * ET + 2 * ep + k, 1024), dst + 1024, 64);
+        }
+        noc_async_read_barrier();
+        cbbias.push_back(2);
+#endif
     }
 }
