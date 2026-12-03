@@ -210,6 +210,26 @@ def test_pone_trace2(mesh_device, device_params):
                     model.free(h0)
                 prev_eager = None
                 eager_ms[s] = round(statistics.median(ws[1:]), 2)
+                if os.environ.get("TR_CARRY_AB") == "1":  # (one more eager run with PONE_P_IND_CARRY flipped: the
+                    flip = "0" if os.environ.get("PONE_P_IND_CARRY", "0") == "1" else "1"  # carry read == the slices)
+                    keep_env = os.environ.get("PONE_P_IND_CARRY", "0")
+                    os.environ["PONE_P_IND_CARRY"] = flip
+                    try:
+                        fixed.clear()
+                        run_prev(s)
+                        prepare(s)
+                        h0 = model.embed(toks[s])
+                        out = fwd(s, h0)
+                        ttnn.synchronize_device(md)
+                        alt = host(out)
+                        model.free(out)
+                        model.free(h0)
+                    finally:
+                        os.environ["PONE_P_IND_CARRY"] = keep_env
+                    ab = bool(torch.equal(alt, ref[s]))
+                    rec.setdefault("carry_ab_equal", {})[s] = ab
+                    if not ab:
+                        rec.setdefault("carry_ab_maxabs", {})[s] = float((alt - ref[s]).abs().max())
             # 2. capture at starts[0]: fixed embedding + Engram rows (persistent copies of this chunk's)
             s0 = starts[0]
             run_prev(s0)
