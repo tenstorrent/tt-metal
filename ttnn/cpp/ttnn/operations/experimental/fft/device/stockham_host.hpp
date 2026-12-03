@@ -364,10 +364,94 @@ inline std::shared_ptr<ZeroImagPlan> get_cached_zero_imag_n(
     return plan;
 }
 
+// ── rfft outer unscramble twiddles ──────────────────────────────────────
+// For the half-length rfft trick: after running the inner length-(N/2)
+// complex FFT, the unscramble step needs outer twiddles
+//
+//     W[k] = exp(-2πik / N_logical),   k ∈ [0, N_inner)
+//
+// where N_inner = N_logical/2.  One tile of (N_inner) fp32 values per
+// component (real + imag), reused across all batch rows handled by a core.
+//
+// Shape per component: (num_tiles_inner, kTileElems) ROW_MAJOR fp32
+// Total DRAM per component (fp32):
+//     N_logical = 2048 → N_inner = 1024 →  4 KB
+//     N_logical = 4096 → N_inner = 2048 →  8 KB
+//     N_logical = 8192 → N_inner = 4096 → 16 KB
+struct OuterRfftTwiddlesPlan {
+    ttnn::Tensor outer_tw_r;
+    ttnn::Tensor outer_tw_i;
+    std::weak_ptr<MeshDevice> device_weak;
+};
+
+// Pure math: generates W[k] = exp(-2πik / N_logical), k ∈ [0, N_inner).
+inline std::pair<std::vector<float>, std::vector<float>> outer_rfft_twiddles(
+    uint32_t N_logical) {
+    TT_FATAL(
+        is_pow2(N_logical) && N_logical >= 2u * kTileElems && N_logical <= (1u << 14),
+        "outer_rfft_twiddles: N_logical={} must be pow-2 in [2048, 16384].",
+        N_logical);
+    const uint32_t N_inner = N_logical / 2u;
+    std::vector<float> r(N_inner), i(N_inner);
+    const double denom = static_cast<double>(N_logical);
+    for (uint32_t k = 0; k < N_inner; ++k) {
+        const double angle = -2.0 * M_PI * static_cast<double>(k) / denom;
+        r[k] = static_cast<float>(std::cos(angle));
+        i[k] = static_cast<float>(std::sin(angle));
+    }
+    return {std::move(r), std::move(i)};
+}
+
+inline std::shared_ptr<OuterRfftTwiddlesPlan> make_outer_rfft_twiddles_plan(
+    std::shared_ptr<MeshDevice> md, uint32_t N_logical) {
+    using namespace tt::tt_metal;
+    auto plan = std::make_shared<OuterRfftTwiddlesPlan>();
+    plan->device_weak = md;
+    const uint32_t N_inner = N_logical / 2u;
+    auto [r_data, i_data] = outer_rfft_twiddles(N_logical);
+    // Store as (num_tiles_inner, kTileElems) so the reader/writer can do
+    // page-aligned DMA using the same TensorAccessor pattern as SPL twiddles.
+    const uint32_t num_tiles_inner = N_inner / kTileElems;
+    const ttnn::Shape shape{ttnn::SmallVector<uint32_t>{num_tiles_inner, kTileElems}};
+    const TensorSpec spec(
+        shape, TensorLayout(DataType::FLOAT32, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+    plan->outer_tw_r = ttnn::Tensor::from_vector(std::move(r_data), spec, md.get());
+    plan->outer_tw_i = ttnn::Tensor::from_vector(std::move(i_data), spec, md.get());
+    return plan;
+}
+
+namespace detail {
+inline std::unordered_map<uint64_t, std::shared_ptr<OuterRfftTwiddlesPlan>>&
+outer_rfft_twiddles_cache() {
+    return ttnn::experimental::prim::fft_cache::leak_static_map<
+        std::unordered_map<uint64_t, std::shared_ptr<OuterRfftTwiddlesPlan>>>();
+}
+inline uint64_t outer_rfft_twiddles_key(MeshDevice* md, uint32_t N_logical) {
+    return reinterpret_cast<uint64_t>(md) ^ (static_cast<uint64_t>(N_logical) * 0xC2B2AE3D27D4EB4Full);
+}
+}  // namespace detail
+
+inline std::shared_ptr<OuterRfftTwiddlesPlan> get_cached_outer_rfft_twiddles(
+    std::shared_ptr<MeshDevice> md, uint32_t N_logical) {
+    const uint64_t key = detail::outer_rfft_twiddles_key(md.get(), N_logical);
+    auto& cache = detail::outer_rfft_twiddles_cache();
+    auto it = cache.find(key);
+    if (it != cache.end()) {
+        if (it->second->device_weak.lock()) {
+            return it->second;
+        }
+        cache.erase(it);
+    }
+    auto plan = make_outer_rfft_twiddles_plan(md, N_logical);
+    cache.emplace(key, plan);
+    return plan;
+}
+
 inline void clear_batch_plan_cache() {
     detail::batch_plan_cache().clear();
     detail::zero_imag_cache().clear();  // also covers zero_imag_n (shared cache)
     detail::single_pass_large_plan_cache().clear();
+    detail::outer_rfft_twiddles_cache().clear();
 }
 
 }  // namespace fft_stockham
