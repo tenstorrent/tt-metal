@@ -537,6 +537,127 @@ ProgramDescriptor glued(
     return prog;
 }
 
+// ------------------------------------------------------------------------------------------- tail send (DS.4)
+// DECODER_SKIP=replay128 (tt/tail_send.py TailSend._build, one plan a (a, pieces) pattern). hops[q]: chip q's core
+// groups in order, (1 fabric | 0 local, peer row, peer col, link, 0, 0), core (g, 0) a group; pattern: per chip, per
+// group [items, (src page, dst page, pages, dst row, dst col) x items]; consts [page, seg, nseg, px, py]; sems [the
+// arrival counter]. io [src, dst], no values.
+ProgramDescriptor tail(
+    const SendPlan& p,
+    const std::vector<Tensor>& io,
+    const std::vector<uint32_t>& values,
+    uint32_t q,
+    std::vector<SlotRef>& slots) {
+    auto& mesh = *io.at(0).device();
+    const auto& k = p.consts;
+    const uint32_t page = k.at(0), seg = k.at(1), nseg = k.at(2), px = k.at(3), py = k.at(4);
+    const uint32_t slot = ((seg + 63) / 64) * 64;
+    const uint32_t n = p.rows * p.cols;
+    // walk the pattern: every chip's groups (the arrivals of chip q are the fabric items of every chip sent to it)
+    std::vector<std::vector<std::vector<uint32_t>>> items(n);
+    uint32_t expect = 0;
+    size_t w = 0;
+    for (uint32_t c = 0; c < n; ++c) {
+        items[c].resize(p.hops.at(c).size());
+        for (size_t g = 0; g < p.hops.at(c).size(); ++g) {
+            const uint32_t cnt = p.pattern.at(w++);
+            for (uint32_t j = 0; j < cnt; ++j) {
+                for (uint32_t f = 0; f < 5; ++f) {
+                    items[c][g].push_back(p.pattern.at(w + f));
+                }
+                if (p.hops[c][g].dir == 1 && (p.pattern.at(w + 3) * p.cols) + p.pattern.at(w + 4) == q) {
+                    ++expect;
+                }
+                w += 5;
+            }
+        }
+    }
+    TT_FATAL(w == p.pattern.size(), "layer_send tail: pattern of {} words, read {}", p.pattern.size(), w);
+    const uint32_t r = q / p.cols, c = q % p.cols;
+    std::vector<uint32_t> io_ct;
+    append_accessor(io_ct, io.at(0));
+    append_accessor(io_ct, io.at(1));
+    ProgramDescriptor prog;
+    std::vector<KernelDescriptor> kernels;
+    for (uint32_t g = 0; g < p.hops.at(q).size(); ++g) {
+        const Hop& h = p.hops[q][g];
+        const bool fabric = h.dir == 1;
+        const CoreCoord cc{g, 0};
+        const CoreRangeSet crs = cells({cc});
+        prog.cbs.push_back(byte_cb(0, (fabric ? slot : page) + 64, crs));
+        Args a{.kernel = g, .core = cc, .io = io, .values = values, .slots = slots, .a = {}};
+        a.io_addr(0);
+        a.io_addr(1);
+        a.us({p.sems.at(0), px, py, g == 0 ? expect : 0u});
+        const auto& its = items[q][g];
+        a.u(static_cast<uint32_t>(its.size() / 5));
+        for (size_t j = 0; j < its.size(); j += 5) {
+            a.us({its[j], its[j + 1], its[j + 2]});
+            a.us({node_mesh_id(mesh, its[j + 3], its[j + 4]), node_chip_id(mesh, its[j + 3], its[j + 4])});
+        }
+        if (fabric) {
+            a.fabric(
+                mesh,
+                tt::tt_metal::distributed::MeshCoordinate(r, c),
+                tt::tt_metal::distributed::MeshCoordinate(h.peer_r, h.peer_c),
+                h.link,
+                prog);
+        }
+        KernelDescriptor kd;
+        kd.kernel_source = kernel_path("tail_send.cpp");
+        kd.core_ranges = crs;
+        kd.compile_time_args = {page, seg, nseg, fabric ? 1u : 0u};
+        kd.compile_time_args.insert(kd.compile_time_args.end(), io_ct.begin(), io_ct.end());
+        kd.config = dm(DataMovementProcessor::RISCV_0, NOC::RISCV_0_default);
+        a.emit(kd);
+        kernels.push_back(std::move(kd));
+    }
+    for (auto& kd : kernels) {
+        prog.kernels.push_back(std::move(kd));
+    }
+    return prog;
+}
+
+// ---------------------------------------------------------------------------------------------- chip rows (DS.4)
+// PACKED_GLUED_DYNAMIC=off (tt/packed_glued.py ChipRows._build): one program, every chip alike. consts [page, ppu,
+// batch, cores, blocks, src pages a block, dst pages a block, seg bytes, copy x, copy y, table page bytes]; io [src,
+// cst (the table page), dst]; values [table byte offset, bytes copied a page].
+ProgramDescriptor chip_rows(
+    const SendPlan& p,
+    const std::vector<Tensor>& io,
+    const std::vector<uint32_t>& values,
+    std::vector<SlotRef>& slots) {
+    const auto& k = p.consts;
+    const uint32_t batch = k.at(2), segb = k.at(7), x = k.at(8), y = k.at(9), cpage = k.at(10);
+    const CoreRangeSet crs(CoreRange({0, 0}, {x - 1, y - 1}));
+    ProgramDescriptor prog;
+    prog.cbs.push_back(byte_cb(0, 64 + 128 + (batch * segb), crs));
+    KernelDescriptor kd;
+    kd.kernel_source = kernel_path("chip_rows.cpp");
+    kd.core_ranges = crs;
+    kd.compile_time_args.assign(k.begin(), k.begin() + 8);
+    append_accessor(kd.compile_time_args, io.at(0));
+    append_accessor(kd.compile_time_args, io.at(1));
+    append_accessor(kd.compile_time_args, io.at(2));
+    kd.config = dm(DataMovementProcessor::RISCV_0, NOC::RISCV_0_default);
+    uint32_t idx = 0;
+    for (uint32_t j = 0; j < y; ++j) {
+        for (uint32_t i = 0; i < x; ++i) {
+            Args a{.kernel = 0, .core = CoreCoord{i, j}, .io = io, .values = values, .slots = slots, .a = {}};
+            a.io_addr(0);
+            a.io_addr(1);
+            a.io_addr(2);
+            a.u(idx++);
+            a.value(0);
+            a.value(1);
+            a.u(cpage);
+            a.emit(kd);
+        }
+    }
+    prog.kernels.push_back(std::move(kd));
+    return prog;
+}
+
 }  // namespace
 
 ProgramDescriptor LayerSendProgramFactory::create_descriptor(
@@ -553,6 +674,8 @@ ProgramDescriptor LayerSendProgramFactory::create_descriptor(
         case SendKind::SNAP_DYN:
         case SendKind::SNAP_MULTI: return snapshot(p, tensor_args.io, attrs.values, q, slots);
         case SendKind::GLUED: return glued(p, tensor_args.io, attrs.values, q, slots);
+        case SendKind::TAIL: return tail(p, tensor_args.io, attrs.values, q, slots);
+        case SendKind::CHIP_ROWS: return chip_rows(p, tensor_args.io, attrs.values, slots);
     }
     TT_THROW("layer_send: unknown kind {}", static_cast<uint32_t>(p.kind));
 }

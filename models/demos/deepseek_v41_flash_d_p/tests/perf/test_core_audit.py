@@ -86,7 +86,7 @@ def matmul_kind(name: str, kw: dict):
     if name.startswith("("):
         return None
     b = _base(name)
-    if any(k in name.split(" @ ")[0] for k in _MM_FUSED):  # (e.g. bringup.moe_block.moe_head: the shared expert)
+    if any(k in name.split(" @ ")[0] for k in _MM_FUSED):  # (e.g. bringup.ds41.moe_block.moe_head: the shared expert)
         return "fused"
     # (no mhc_pre rule: ttnn.bringup.ds41.mhc_pre, the former mhc_pre, and mhc_pre_pack have no matmul; the plain
     # mhc_pre with its projection is glm53_flash_d_p's, DS.3)
@@ -263,19 +263,20 @@ def test_core_audit(mesh_device):
         # (and every public ttnn.bringup callable: a fork's C++ op the profiler's call bookkeeping does not wrap -
         # flat_routed_expert_with_program, the exchange's programs - is then named by its caller's file:line too)
         names = [(ttnn, "generic_op")]
-        for n in dir(ttnn.bringup):
-            f = getattr(ttnn.bringup, n, None)
+        ds41 = ttnn.bringup.ds41  # (DS.2-DS.4: every fork the model calls)
+        for n in dir(ds41):
+            f = getattr(ds41, n, None)
             if n.startswith("_") or inspect.ismodule(f):
                 continue
             if inspect.isclass(f) or not callable(f):
                 continue
-            names.append((ttnn.bringup, n))
+            names.append((ds41, n))
         # (host uploads: a TILE upload may tilize on the device)
         names += [(ttnn, n) for n in ("from_torch", "as_tensor")]
         for mod, name in names:
             orig = getattr(mod, name)
             patched.append((mod, name, orig))
-            setattr(mod, name, fence(f"{'bringup.' if mod is ttnn.bringup else ''}{name}", orig))  # noqa
+            setattr(mod, name, fence(f"{'bringup.ds41.' if mod is ds41 else ''}{name}", orig))  # noqa
         if mode == "all":  # every ttnn operation fenced: each record owned by the call it arrived in (slow, exact)
             FO = ttnn.decorators.FastOperation
             orig_call = FO.__call__

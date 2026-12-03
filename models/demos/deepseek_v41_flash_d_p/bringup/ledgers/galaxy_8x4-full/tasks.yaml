@@ -2468,6 +2468,7 @@ tasks:
   - ttnn/cpp/ttnn-nanobind
   - tests/ttnn/unit_tests/operations
   - models/demos/moe_block
+  - models/demos/deepseek_v3_d_p/tt/kimi_k3/moe_block_ffn.py
   gate:
     cmd: BRINGUP_CHUNK=5120 CROSS_LABEL=bt_ds4_5120 CROSS_REF_LABEL=bt_cc1_5120 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py && scripts/run_safe_pytest.sh
       --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_tree_imports.py
@@ -2490,7 +2491,7 @@ tasks:
 
       THIS TASK: DS.1''s B6 and B7 plus the owner''s decisions. (1) The MoE: the C++ fork moe_block_ttnn and the forks it calls (dispatch, combine, moe_ag, moe_grouped_topk, flat_routed_expert, unified_routed_expert_ffn
       as DS1 lists) into ds41/; DS41 gets ITS OWN COPY of the Python block models/demos/moe_block (into the model''s tt/ or ds41/host, your call, no run-time swap of ttnn.experimental.moe_block: the copy
-      calls ttnn.bringup.ds41.* directly); the original Python block stays (Kimi-K3 uses it). The routed-expert weight cache and plan keys must stay valid (DS.1 gotcha 4). (2) OWNER: ckv_bfp4, bfp_round
+      calls ttnn.bringup.ds41.* directly); OWNER 2026-12-03: "moe is just moving into folder, I''m not using it anywhere but in DS41": MOVE the Python block (git mv, no copy left) with its tests; delete models/demos/deepseek_v3_d_p/tt/kimi_k3/moe_block_ffn.py and models/demos/moe_block/tests/test_moe_block_ffn_packing.py (Marko''s stack, not on main, unused) and any other importer the grep finds outside DS41. The routed-expert weight cache and plan keys must stay valid (DS.1 gotcha 4). (2) OWNER: ckv_bfp4, bfp_round
       (Python generic_op), TailSend (tt/tail_send.py, DECODER_SKIP=replay128) and ChipRows (tt/packed_glued.py, PACKED_GLUED_DYNAMIC=off) are PORTED to native C++ ops in ds41/ (rule 21); CKV_FORMAT=bfp4_rows
       and WINDOW_KV_FORMAT=bfp8_* STAY (DeepSeek''s reference formats), as does replay128; their outputs bit-identical to the Python programs (op tests on DS41 shapes; these paths are off the shipped settings,
       so also run the model-level check of each switch once: one chunk, Python vs native, identical). (3) get_neighbor_eth_directions moves from ttnn/cpp/ttnn-nanobind into the ds41 nanobind module (ttnn.bringup.ds41.get_neighbor_eth_directions),

@@ -302,7 +302,7 @@ TABLE = {
         "rotate",
         ("rotate", "nearest"),
         "P1.7 (overseer OV-96, 2026-12-01): MOE_BLOCK_SRC=block, the routed experts' down weights in DRAM "
-        "(ttnn.bringup.moe_block FlatLayoutOptions.down_banks_nearest). rotate = core d's block k in bank (d + k) % 8, "
+        "(ttnn.bringup.ds41.moe_block FlatLayoutOptions.down_banks_nearest). rotate = core d's block k in bank (d + k) % 8, "
         "the layout before main #67450 (every cached .moe_blk file is laid out so). nearest = main #67450's: each "
         "down core's blocks on its nearest bank(s) (fewer NOC0 hops a block; values identical) - a new weight layout, "
         "so every layer's cache is rebuilt (~2.7 min and ~7.6 GB a layer): owner decision",
@@ -312,7 +312,7 @@ TABLE = {
         ("legacy", "min8k"),
         "P.59 (owner 2026-11-14; re-measured on the rebased block by P1.7: -15 / -11 / -10 % of the flat op at "
         "256 / 512 / 1024 tokens an expert, bit-identical): the flat routed expert's x snake "
-        "cut-through pieces (ttnn.bringup.moe_block FlatLayoutOptions.x_min_piece_bytes, "
+        "cut-through pieces (ttnn.bringup.ds41.moe_block FlatLayoutOptions.x_min_piece_bytes, "
         "flat_routed_expert_program_factory.cpp). legacy = the source's choice (4 pieces whenever the x block splits "
         "into 4 16-byte-aligned pieces; 64-row sub-blocks: 4 x 4352 B). min8k = Marko Staletovic's 1e2ab798da1 "
         "(x-pieces hunk only): the most of 4 / 2 / 1 pieces of at least 8 KB each (64-row sub-blocks: 2 x 8704 B; "

@@ -993,6 +993,12 @@
   "cross_branch_repeat_mismatch_5120": 0,
   "tree_import_errors": 0
  },
+ "DS.4": {
+  "cross_branch_compared_5120": 91,
+  "cross_branch_mismatch_5120": 0,
+  "cross_branch_repeat_mismatch_5120": 0,
+  "tree_import_errors": 0
+ },
  "FIX.46": {
   "determinism_max_abs_diff": 0.0
  },

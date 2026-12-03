@@ -2486,3 +2486,49 @@
 - Re-run:
   `PYTHONPATH=$PWD python -m models.demos.common.bringup gate DS.3 --spec models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/spec.yaml --check`.
 - Final gate DS.3 --check (after the last edit and the hooks): PASS. Determinism 0, cross-branch 0 of 91, tree imports 0.
+
+## DS.4 (fix attempt 1): the ds41 op folder, B6 + B7 (MoE, rule-21 ports, close)
+
+- MoE: `fork_op.py --from ttnn/ttnn/bringup/moe_block_ttnn --model ds41 --task DS.4 --name moe_block`. Legacy folder and
+  bind deleted. Two hand fixes (DS41-477): sed `tt::tt_metal::bringup::ds41(::distributed::bringup::ds41)` back to
+  `tt::tt_metal(::distributed)`, and drop the fake top-level `bind_flat_routed_expert` from namespace_nanobind.cpp.
+  Python weight prep -> ds41/host/moe_weights.py (DS41-474). pinned_upload -> ds41/host/expert_upload.py plus the two
+  limit bindings in the moe_block module. DS41 never fills bank_major's stager (the old log said "0.0 GiB staged"
+  too).
+- Python block: `git mv` to tt/moe_block/moe_block.py (calls ttnn.bringup.ds41.moe_block; no run-time swap) and
+  tests/moe_block/. flat_gather + its test, Kimi's moe_block_ffn.py and test_moe_block_ffn_packing deleted.
+  test_p17_moe_block_fork keeps a test-local `_fork_ops` (main's block on the fork).
+- Ports (rule 21, hand port; the NC.5 / NC.3 ops were the template):
+  - ckv_bfp4 / bfp_round: native ops in ds41/bfp_pack.
+  - TailSend / ChipRows: layer_send kinds TAIL (6) and CHIP_ROWS (7); kernels moved verbatim to device/kernels.
+  - The Python routes are kept only for tests/test_ds4_native_ports.py, in tests/ds4_python_routes.py.
+- Gotcha DS41-478: the Python TailSend's generic_op route fails on a second (a, n) pattern. The parity test clears
+  the program cache before each Python pattern.
+- Gotcha DS41-479: the ttnn target's unity batches shifted. update_padded_kv_cache.hpp needed its own includes, and
+  the bfp_pack nanobind file is built outside the batches.
+- get_neighbor_eth_directions: ttnn.bringup.ds41.get_neighbor_eth_directions is in namespace_nanobind.cpp and
+  tt/mesh_plan.py calls it. The core binding stays: ttnn/ttnn/__init__.py:170 is outside the paths, and glm53's legacy
+  planner calls it (owner: report).
+- fork_scope 0: the 9 left were test tools walking `ttnn.bringup` (fresh_common, glued_dynamic_probe, core_audit,
+  gr1_region_map, pk82_seg_profile). They now walk ttnn.bringup.ds41; they had wrapped no DS41 op since DS.2 / DS.3.
+- One line before any full load: needs the full model because the bit-identity bar is the 40-layer cross-branch
+  record. Op parity ran mesh-only (no load).
+- Results:
+  - cross_branch 5120 (MoE move): 0 of 91.
+  - cross_branch 8192: 0 of 91.
+  - cross_branch 8192 decode: 0 of 140.
+  - test_ds4_native_ports: 63 / 63 zero.
+  - test_ds4_switch_parity (CKV_FORMAT=bfp4_rows, WINDOW_KV_FORMAT=bfp8_blocks, STATIC_TABLES=on,
+    INDEX_K_SOURCE=private, one 5120 chunk): 84 ckv_bfp4 + 4 bfp_round calls, 0 of 91 entries differ Python vs native.
+  - test_p17_moe_block_fork: PCC 0.9942, repeats identical.
+  - test_moe_head_scatter_columns: as P1.3.
+  - test_glued_ops: device PASS. Its CPU test_glued_region_lists_cpu fails at packed_glued.py:154 (GluedGeo, untouched).
+- Not run: the model-level check of DECODER_SKIP=replay128 (TailSend: the tail model) and of PACKED_GLUED_DYNAMIC=off
+  (ChipRows: the packed 8192 path). Op-level parity covers both at the model's shapes, on every chip.
+- Rule 20 (per-chunk values): TailSend's a / n reach the device as a plan per (a, pieces), made once per pattern and
+  cached (as before: a program per pattern); the buffer addresses are patched. ChipRows' table offset and byte count
+  are per-call values (runtime args). ckv_bfp4's row0 and bfp_round's page0 are runtime args (before: frozen with
+  compact). No new per-chunk value.
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate DS.4 --spec models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/spec.yaml --check`;
+  op parity: `scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_ds4_native_ports.py`
+  (resident submit).

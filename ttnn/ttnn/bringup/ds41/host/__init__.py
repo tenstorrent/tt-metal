@@ -5,4 +5,6 @@
 
     gmm        ttnn.bringup.ds41.grouped_matmul's shape check (plan / supported / column_split)
     gmm_bank   its bank-local weight layout (option w_layout): plan, regions, upload
+    moe_weights      ttnn.bringup.ds41.moe_block.flat_routed_expert's weights in its bank layout (weights_nk), the plan
+    expert_upload    the routed experts' pinned upload window (pinned_upload)
 """

@@ -2,8 +2,8 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 """DeepSeek-V4.1's MoE layer on Marko Staletovic's MoE block as merged in his stack (mstaletovic/moe-block-65124-
-split-rows: models/demos/moe_block/tt/moe_block.py MoEBlock on the C++ ops of ttnn/cpp/.../experimental/moe_block),
-run on this branch's fork of those ops, ttnn.bringup.moe_block (ttnn/ttnn/bringup/moe_block_ttnn): setting
+split-rows), DS41's own copy: tt/moe_block/moe_block.py MoEBlock (DS.4: moved from models/demos/moe_block) on the
+ds41 fork of the C++ ops, ttnn.bringup.ds41.moe_block (ttnn/ttnn/bringup/ds41/moe_block): setting
 MOE_BLOCK_SRC=block (MOE_IMPL=block, MOE_HEAD=fused), the model's only MoE path since CL.1 (OWNER 2026-12-01: the
 flat steps and the carried and main blocks are deleted). The layer:
 
@@ -17,7 +17,7 @@ payload holds less than a row + its 32 B trailer (the combine) / a row (the disp
 opened with. MOE_BLOCK_SPLIT_ROWS=on opens the mesh at FABRIC_PAYLOAD_SPLIT (6208 B: half a 10240 B DeepSeek-V4.1 row
 + its trailer fits, the whole row does not) instead of 10880 B (fabric_payload below).
 
-What is this model's, on the new ops (ttnn/ttnn/bringup/moe_block_ttnn/CHANGELOG.md for the fork's side):
+What is this model's, on the new ops (ttnn/ttnn/bringup/ds41/moe_block/CHANGELOG.md for the fork's side):
 - expert numbering, routed weights in EXPERTS_IMPL's format laid out [N, K] (FlatLayoutOptions.weights_nk), cached as
   <prefix>.moe_blk.<plan>.{w_gu,w_d}.tensorbin; where only the deleted main block's files exist for a plan they lay
   out the same, those are read under their old name (_MAIN_ALIAS, read-only: CL.1);
@@ -38,10 +38,8 @@ What is this model's, on the new ops (ttnn/ttnn/bringup/moe_block_ttnn/CHANGELOG
 
 from __future__ import annotations
 
-import contextlib
 import copy
 import hashlib
-import importlib.util
 import os
 import time
 import types
@@ -56,6 +54,7 @@ from . import ccl
 from .ccl import dealloc
 from .common import DRAM, TP_AXIS, cast
 from .cores import sub_cores
+from .moe_block.moe_block import MoEBlock, MoEBlockWeights
 from .settings import settings
 
 LINKS = 2  # links per direction
@@ -70,7 +69,6 @@ WDTYPES = {"bfp4": "bf4", "bfp4_mse": "bf4", "bfp8": "bf8"}  # EXPERTS_IMPL -> t
 _BLOCKS: dict = {}  # (id(mesh), chunk, x pieces) -> (mesh, MoEBlockResources, MoEBlock)
 _INPUTS: dict = {}  # (id(mesh), chunk) -> (mesh, x bf16): NORM_INTO_MOE's input buffer
 _FEED: dict = {}  # (id(mesh), chunk) -> (mesh, x bf16): FFN_FEED's head input (P.36)
-_FW = None
 # main #67450's down-weight layout facts (MOE_DOWN_BANKS=nearest; with rotate they follow from _ROUTED_PACKING)
 _DOWN_BANK_FACTS = ("down_bank_patterns", "down_weight_region_bases", "down_weight_regions_per_bank")
 # P1.7: the cache files written before the weights were keyed on packing_key (full_plan_key of the pre-P1.7 plan of the
@@ -100,19 +98,14 @@ _ROUTED_PACKING = {
 
 
 def _mb():
-    return ttnn.bringup.moe_block
+    return ttnn.bringup.ds41.moe_block
 
 
 def _flat_weights_module():
-    """The fork's flat op Python weight prep (ttnn/ttnn/bringup/moe_block_ttnn/flat_routed_expert/
-    flat_routed_expert_weights.py: weights_nk)."""
-    global _FW
-    if _FW is None:
-        path = Path(ttnn.__file__).parent / "bringup/moe_block_ttnn/flat_routed_expert/flat_routed_expert_weights.py"
-        spec = importlib.util.spec_from_file_location("moe_block_ttnn_flat_weights", path)
-        _FW = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(_FW)
-    return _FW
+    """The ds41 flat op's Python weight prep (ttnn/ttnn/bringup/ds41/host/moe_weights.py: weights_nk)."""
+    from ttnn.bringup.ds41.host import moe_weights
+
+    return moe_weights
 
 
 def fabric_payload() -> int:
@@ -179,23 +172,6 @@ def _lean_out(mesh, yt, se):
     if not lean.ON[0] or se.dtype != yt.dtype:
         return None
     return host_alloc.out(mesh, "moe.out", yt.shape, yt.dtype)
-
-
-@contextlib.contextmanager
-def _fork_ops():
-    """MoEBlock (models/demos/moe_block) takes its ops from ttnn.experimental.moe_block in its constructor (self.mb):
-    point that name at the fork while one is built, so every plan and call of the block is the fork's."""
-    exp = ttnn.experimental
-    had = hasattr(exp, "moe_block")
-    old = getattr(exp, "moe_block", None)
-    exp.moe_block = _mb()
-    try:
-        yield
-    finally:
-        if had:
-            exp.moe_block = old
-        else:
-            delattr(exp, "moe_block")
 
 
 def block_dims(cfg):
@@ -267,16 +243,6 @@ def flat_layout_extra() -> dict:
     return {"down_banks_nearest": settings.get("MOE_DOWN_BANKS") == "nearest"}
 
 
-class _ForkMoEBlock:
-    """models.demos.moe_block.tt.moe_block.MoEBlock built on the fork's ops (_fork_ops)."""
-
-    def __new__(cls, *args, **kwargs):
-        from models.demos.moe_block.tt.moe_block import MoEBlock
-
-        with _fork_ops():
-            return MoEBlock(*args, **kwargs)
-
-
 class TtMoEBlockV2Layer:
     """One layer's MoE on the shared MoE block: __call__(ffn_norm x) -> the MoE output."""
 
@@ -326,7 +292,7 @@ class TtMoEBlockV2Layer:
         cfg.router_canonical_sum = bool(cols)
         t0 = time.time()
         res = mb.MoEBlockResources(self.mesh, self.dims, cfg, self.dtypes)
-        blk = _ForkMoEBlock(
+        blk = MoEBlock(
             self.mesh,
             res,
             dtypes=self.dtypes,
@@ -502,8 +468,6 @@ class TtMoEBlockV2Layer:
             )
             hit = ws[id(blk)] = (blk, prepared)
         self.head_w = hit[1]
-        from models.demos.moe_block.tt.moe_block import MoEBlockWeights
-
         return MoEBlockWeights(head=hit[1], expert_ids=self.gidx, gate_up=self.w_gu, down=self.w_d)
 
     # ------------------------------------------------------------------ the model's interface (TtMoEBlockLayer's)

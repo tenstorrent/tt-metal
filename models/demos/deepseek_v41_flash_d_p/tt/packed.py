@@ -246,7 +246,7 @@ class ChunkDescriptor:
 
     def moe_real_prefix(self, sp: int, valid: torch.Tensor | None = None) -> tuple[list[int], bool]:
         """PB.4 (PACKED_MOE=on): the MoE head's real rows of every SP row as a prefix count (the head's padded chunk
-        describes an SP row's real rows as a prefix of its rows: moe_block_ttnn padded_rows.hpp). SP row r holds the
+        describes an SP row's real rows as a prefix of its rows: ds41 moe_block padded_rows.hpp). SP row r holds the
         natural chunk rows [r W, (r + 1) W), W = chunk / sp (WindowGeometry: chip q = r tp + c, rows [q R, ..)).
         ``valid``: [chunk] bool, the rows computed for real (default row_valid()). Returns (n_r a row, exact): n_r =
         1 + the SP row's last real row (0: none); exact = every SP row's real rows ARE that prefix (lanes of whole SP

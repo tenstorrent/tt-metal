@@ -349,7 +349,7 @@ class BuildProbe:
         import ttnn
 
         self.e0 = self.mesh.num_program_cache_entries()
-        for mod in (ttnn, ttnn.bringup, ttnn.experimental):
+        for mod in (ttnn, ttnn.bringup.ds41, ttnn.experimental):
             for name in dir(mod):
                 if name.startswith("_") or name in SKIP:
                     continue

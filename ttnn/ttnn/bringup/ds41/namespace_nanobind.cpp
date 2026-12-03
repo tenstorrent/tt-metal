@@ -6,11 +6,23 @@
 // (bringup_nanobind.cpp makes it), attached as ttnn.bringup.ds41. fork_op.py adds one declaration and one call per fork
 // between the markers.
 
+#include <vector>
+
 #include <nanobind/nanobind.h>
+#include <nanobind/stl/vector.h>
+
+#include <tt-metalium/experimental/fabric/fabric.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 
 namespace nb = nanobind;
 
 // BEGIN FORKED OPS (fork_op.py)
+namespace ttnn::operations::bringup::ds41::bfp_pack {
+void bind_bfp_pack_operation(nb::module_& mod);
+}
+namespace ttnn::operations::bringup::ds41::moe_block {
+void bind_moe_block(nb::module_& mod);
+}
 namespace ttnn::operations::bringup::ds41::indexer_score::detail {
 void bind_indexer_score(nb::module_& mod);
 }
@@ -78,8 +90,40 @@ void bind_topk_large_indices(nb::module_& mod);
 
 namespace ttnn::bringup::ds41 {
 
+namespace {
+
+// ttnn.bringup.ds41.get_neighbor_eth_directions (DS.4: was a binding in ttnn-nanobind/fabric.cpp that main does not
+// have; tt/mesh_plan.py reads it to find a chip pair's direct links).
+void bind_fabric_helpers(nb::module_& mod) {
+    mod.def(
+        "get_neighbor_eth_directions",
+        [](const tt::tt_metal::distributed::MeshDevice& mesh_device,
+           const tt::tt_fabric::FabricNodeId& src_fabric_node_id,
+           const tt::tt_fabric::FabricNodeId& dst_fabric_node_id) -> std::vector<int> {
+            std::vector<int> out;
+            for (auto dir :
+                 tt::tt_fabric::get_neighbor_eth_directions(mesh_device, src_fabric_node_id, dst_fabric_node_id)) {
+                out.push_back(static_cast<int>(dir));
+            }
+            return out;
+        },
+        nb::arg("mesh_device"),
+        nb::arg("src_fabric_node_id"),
+        nb::arg("dst_fabric_node_id"),
+        R"(
+            The ethernet directions of the direct links from src to dst, resolved in the mesh device's context (EAST=0,
+            WEST=1, NORTH=2, SOUTH=3, Z=4); empty when the two chips are not direct neighbours (a packet would need
+            more than one hop).
+        )");
+}
+
+}  // namespace
+
 void py_module(nb::module_& mod) {
+    bind_fabric_helpers(mod);
     // BEGIN FORKED OPS (fork_op.py)
+    ::ttnn::operations::bringup::ds41::bfp_pack::bind_bfp_pack_operation(mod);
+    ::ttnn::operations::bringup::ds41::moe_block::bind_moe_block(mod);
     ::ttnn::operations::bringup::ds41::indexer_score::detail::bind_indexer_score(mod);
     ::ttnn::operations::bringup::ds41::bind_sdpa(mod);
     ::ttnn::operations::bringup::ds41::mhc_post_ttnn::detail::bind_mhc_post_ttnn(mod);

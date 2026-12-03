@@ -113,7 +113,7 @@ def test_expert_load_census(mesh_device, monkeypatch):
     if loaded != "decode":
         model.use_decoder_skip("decode")
 
-    mb = ttnn.bringup.moe_block
+    mb = ttnn.bringup.ds41.moe_block
     real = mb.routed_experts_combine
     n_chips = len(mesh_device.get_device_ids())
     cap = {"on": False, "layer": None, "calls": []}

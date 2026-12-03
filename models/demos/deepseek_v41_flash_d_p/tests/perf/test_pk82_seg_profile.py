@@ -72,7 +72,7 @@ def _wrap_unpatched(monkeypatch):
     import ttnn
 
     for name in ("layer_send", "chunk_program", "gather_engine"):
-        fn = getattr(ttnn.bringup, name, None)
+        fn = getattr(ttnn.bringup.ds41, name, None)
         if fn is None:
             continue
 
@@ -101,7 +101,7 @@ def _wrap_unpatched(monkeypatch):
 
             return call
 
-        monkeypatch.setattr(ttnn.bringup, name, make())
+        monkeypatch.setattr(ttnn.bringup.ds41, name, make())
 
 
 @pytest.mark.timeout(3600)

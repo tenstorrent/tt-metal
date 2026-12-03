@@ -31,7 +31,7 @@ void bind_layer_send_operation(nb::module_& mod) {
         nb::arg("sems"),
         nb::arg("pattern"),
         R"doc(The plan of one per-layer send instance of deepseek_v41_flash_d_p, made once at load time (kinds: 0 window,
-        1 window fused, 2 snapshot static, 3 snapshot dyn, 4 snapshot multi, 5 glued). hops: per chip (chip-linear) a
+        1 window fused, 2 snapshot static, 3 snapshot dyn, 4 snapshot multi, 5 glued, 6 tail, 7 chip rows). hops: per chip (chip-linear) a
         list of (dir, peer row, peer col, link, dst row, dst col).)doc");
 
     ttnn::bind_function<"layer_send", "ttnn.bringup.ds41.">(

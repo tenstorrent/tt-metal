@@ -57,7 +57,7 @@ first op; each entry as in the legacy list, its folder `<ns>/<op>`. This section
   Consider instead of: ttnn.experimental.deepseek_prefill.rotary_embedding_indexed (with per-chip pre-sliced cos / sin); nlp_create_q_heads_split + rotary + untilize / bfp_round; to_layout + rotary + nlp_concat_heads + typecast. -> ds41/rotary_embedding_indexed/README.md
 - `ttnn.bringup.ds41.chunk_program`, `chunk_program_plan` (ds41/chunk_program): deepseek_v41_flash_d_p's per-chunk programs as one native op (NC.7): page copy, glued rows / ids, derive, owned send, stamps; a load-time plan, the per-chunk values runtime args. Moved from the legacy chunk_program_ttnn by DS.3.
   Consider instead of: a Python ProgramDescriptor per-chunk program. -> ds41/chunk_program/README.md
-- `ttnn.bringup.ds41.layer_send`, `layer_send_plan` (ds41/layer_send): deepseek_v41_flash_d_p's per-layer fabric sends as one native op (NC.3): window send / fused window write, snapshot broadcast (static / dyn / multi), glued window send. Moved from the legacy layer_send_ttnn by DS.3.
+- `ttnn.bringup.ds41.layer_send`, `layer_send_plan` (ds41/layer_send): deepseek_v41_flash_d_p's per-layer fabric sends as one native op (NC.3): window send / fused window write, snapshot broadcast (static / dyn / multi), glued window send, the DECODER_SKIP=replay128 tail send (kind TAIL) and the glued chip-row copies (kind CHIP_ROWS; DS.4, rule 21: were Python programs in tt/). Moved from the legacy layer_send_ttnn by DS.3.
   Consider instead of: a Python ProgramDescriptor per-layer fabric send. -> ds41/layer_send/README.md
 - `ttnn.bringup.ds41.gather_engine`, `gather_engine_plan` (ds41/gather_engine): a device-side download manager (GE.1): one launch a gather-hide region walks a static piece table from per-core cursors and sends row ranges to the chips a 4-bit map names (2D fabric). Moved from the legacy gather_engine_ttnn by DS.3.
   Consider instead of: ttnn.bringup.ds41.chunk_program kind OWNED_SEND launched once a piece from the host. -> ds41/gather_engine/README.md
@@ -75,7 +75,7 @@ first op; each entry as in the legacy list, its folder `<ns>/<op>`. This section
   Consider instead of: ttnn.typecast of ROW_MAJOR fp32 block maxes (tilize + typecast + untilize); strided ttnn.slice + ttnn.maximum block folds. -> ds41/block_max_bf16/README.md
 - `ttnn.bringup.ds41.ckv_bfp4_rows` (ds41/ckv_bfp4_rows): a ROW_MAJOR bf16 row tensor's rows (a served cache slab) -> 320-byte bfloat4_b row records, tilized on the core; source row / record row / row count runtime values. Moved from the native ttnn.ckv_bfp4_rows by DS.3.
   Consider instead of: ttnn.slice / page copy + ttnn.to_layout(TILE) + ckv_bfp4. -> ds41/ckv_bfp4_rows/README.md
-- `ttnn.bringup.ds41.ckv_bfp4`, `bfp_round` (ds41/bfp_pack, Python ProgramDescriptor ops, rule 21: DS.4 ports them): bf16 TILE rows -> bfloat4_b / bfloat8_b row records, and bf16 TILE -> bfloat4_b / bfloat8_b TILE, SFPU-rounded to nearest even. Moved from the legacy ckv_bfp4_ttnn by DS.3.
+- `ttnn.bringup.ds41.ckv_bfp4`, `bfp_round` (ds41/bfp_pack, native C++ since DS.4): bf16 TILE rows -> bfloat4_b / bfloat8_b row records or bfloat8_b window blocks (options rounded, prefix, compact, max_grid), and bf16 TILE -> bfloat4_b / bfloat8_b TILE (new or in place at a row), SFPU-rounded to nearest even. Moved from the legacy ckv_bfp4_ttnn by DS.3; ported from its Python ProgramDescriptor programs by DS.4 (same kernels, same bytes).
   Consider instead of: ttnn.typecast to bfloat4_b / bfloat8_b (+ a tile -> row reshuffle); host-side packing. -> ds41/bfp_pack/README.md
 - `ttnn.bringup.ds41.grouped_matmul` (ds41/grouped_matmul): batched matmul with one weight per group, bank-local weights (`w_layout`, host helpers ttnn.bringup.ds41.host.gmm_bank), `concat_out`, fp32 partials. Moved from the native ttnn.grouped_matmul by DS.3.
   Consider instead of: ttnn.matmul with per-batch weights at small M. -> ds41/grouped_matmul/README.md
@@ -91,6 +91,8 @@ first op; each entry as in the legacy list, its folder `<ns>/<op>`. This section
   Consider instead of: ttnn.transformer.sparse_sdpa (bf16 / fp8 kv only). -> ds41/sparse_sdpa/README.md
 - `ttnn.bringup.ds41.ring_indexer_score`, `IndexerScoreProgramConfig` (ds41/indexer_score): the fused ring DSA indexer score (fp32 DEST): natural query blocks / rows over the block-cyclic key cache, block epilogue (block_keys / block_max_out / block_bias / block_max_compute), packed one-call ring (lane_rows, lane_ranges, keys_gathered, up to 8 key buffers). Copied from the legacy indexer_score fork's ring_indexer_score_dsa (it stays) by DS.3, without the non-ring / MSA entry points.
   Consider instead of: ttnn.experimental.ring_indexer_score_dsa; ttnn.all_gather + ttnn.experimental.indexer_score_dsa; strided ttnn.slice + ttnn.maximum block pools. -> ds41/indexer_score/README.md
+- `ttnn.bringup.ds41.moe_block.moe_head`, `sparse_dispatch_2d`, `routed_experts_combine`, `moe_tail`, `flat_routed_expert`, `moe_block_plan`, `moe_block_arena_spec`, `MoEBlockResources`, `pinned_memory_limit` (ds41/moe_block; Python block models/demos/deepseek_v41_flash_d_p/tt/moe_block/moe_block.py, weight prep ds41/host/moe_weights.py): main's MoE block (synced to origin/main df3639eede3 by P1.7) plus split rows (a token row in two fabric packets below a row's payload). Options: weights_nk, x_min_piece_bytes, down_banks_nearest; MoEBlockConfig.shared_scatter_columns and router_canonical_sum (a token row's bits independent of its TP chip, PB.7). No core cap of its own (main's plans keep matmul cores <= 110). Moved from the legacy moe_block_ttnn (deleted) by DS.4.
+  Consider instead of: ttnn.experimental.moe_block (no options). -> ds41/moe_block/README.md
 
 ## Retired forks
 
@@ -115,12 +117,12 @@ This section stays above the legacy list: op-gen (plan/op_export.py) appends its
 - retired `ttnn.bringup.combine_rf.<module>` (combine_rf; 2026-12-02, owner, deepseek_v41_flash_d_p CL.1): the
   token-split MoE pieces around the flat expert (weighted fabric combine, sparse 2D dispatch, combine planner, router
   top-k, ...). Its users were deepseek_v41_flash_d_p's flat and carried MoE paths and Kimi-K3's
-  tt_k3_token_split_moe, all deleted; the shipped MoE is the MoE block (`moe_block_ttnn`). Moved out unchanged first:
+  tt_k3_token_split_moe, all deleted; the shipped MoE is the MoE block (`ds41/moe_block` since DS.4). Moved out unchanged first:
   `mesh_plan` / `route` to models/demos/deepseek_v41_flash_d_p/tt/mesh_plan.py, `persist_l1` to
   flat_routed_expert_ttnn/persist_l1.py, the Ethernet / NoC maps matmul_reduce_scatter reads to
   ttnn/ttnn/operations/matmul_reduce_scatter/eth_maps.py.
 - retired `ttnn.bringup.moe_block_main.*` (moe_block_main_ttnn; 2026-12-02, owner, deepseek_v41_flash_d_p CL.1) ->
-  `ttnn.bringup.moe_block.*` (moe_block_ttnn): Marko Staletovic's older reworked block (fused head / tail), with its
+  `ttnn.bringup.ds41.moe_block.*` (ds41/moe_block): Marko Staletovic's older reworked block (fused head / tail), with its
   Python block models/demos/moe_block_main; deepseek_v41_flash_d_p's MOE_BLOCK_SRC=main was its only user. Its
   routed-weight cache files (`.moe_main.<plan>`) are still read where the new block lays the weights out the same
   (tt/moe_block_v2_adapter.py `_MAIN_ALIAS`).
@@ -177,5 +179,3 @@ that use it. Its `CHANGELOG.md` has the source path and SHA and every change.
   Consider instead of: ttnn.gather on long ROW_MAJOR rows (whole row in L1 a core); ttnn.typecast of ROW_MAJOR fp32 block maxes (tilize + typecast + untilize on a capped grid); strided ttnn.slice + ttnn.maximum block folds. -> block_select_ttnn/README.md
 - `ttnn.bringup.prepare_chunk_recurrence` (prepare_chunk_recurrence): KDA chunk preparation with opt-in precise_gate_factors (exact anchored gate exponents, no TF32 bias near the -5 gate bound; a bias fix, realistic). Source @ 6b80daf43e3: upstream's #63309 rewrite (chunk prep -45 us) not merged yet (CHANGELOG, 107f838f379 sync).
   Consider instead of: ttnn.experimental.kda.prepare_chunk_recurrence. -> prepare_chunk_recurrence/README.md
-- `ttnn.bringup.moe_block.moe_head`, `sparse_dispatch_2d`, `routed_experts_combine`, `moe_tail`, `flat_routed_expert`, `moe_block_plan`, `moe_block_arena_spec`, `MoEBlockResources` (moe_block_ttnn; Python block models/demos/moe_block/tt/moe_block.py): main's MoE block (synced to origin/main df3639eede3 by P1.7: #66675, #67433, #67454, #67650, #67449's snap, #67450's placement) plus split rows (a token row in two fabric packets below a row's payload; main refuses it). Options: weights_nk, x_min_piece_bytes, down_banks_nearest (#67450's nearest-bank down layout, default off = the pre-#67450 layout of the cached weights); MoEBlockConfig.shared_scatter_columns and router_canonical_sum (a token row's bits independent of its TP chip, PB.7). No core cap of its own (main's plans keep matmul cores <= 110).
-  Consider instead of: ttnn.experimental.moe_block (no options). -> moe_block_ttnn/README.md

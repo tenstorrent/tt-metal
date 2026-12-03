@@ -58,7 +58,7 @@ def _wrap_all(mesh, hits: collections.Counter):
 
         return g
 
-    for mod in (ttnn, ttnn.bringup, ttnn.experimental):
+    for mod in (ttnn, ttnn.bringup.ds41, ttnn.experimental):
         for name in dir(mod):
             if name.startswith("_"):
                 continue

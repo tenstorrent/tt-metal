@@ -361,7 +361,7 @@ def _pack(ckv_cache, lo: int, hi: int, loc: HistoryBuffer | None = None) -> ttnn
     if tl is not rows:
         dealloc(rows)
     # compact (no per-core args, row0 frozen) where row0 is always 0; the tail's row0 moves: a value slot (prepared)
-    ttnn.bringup.ds41.ckv_bfp4(tl, loc.tensor, a, prepared=True, compact=a == 0, max_grid=dm_grid())
+    ttnn.bringup.ds41.ckv_bfp4(tl, loc.tensor, a, compact=a == 0, max_grid=dm_grid())
     dealloc(tl)
     # (host metadata only: the full-mesh gather checks its input's dim-2 sharding topology, DS41-291)
     loc.tensor.update_tensor_topology(_topology(ckv_cache))

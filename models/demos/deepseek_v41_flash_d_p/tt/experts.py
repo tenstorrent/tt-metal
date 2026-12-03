@@ -161,12 +161,12 @@ def _read_pool() -> ThreadPoolExecutor:
 
 
 def pinned_upload(mesh, limit_bytes=None):
-    """The routed experts' pinned upload window (flat_routed_expert bank_major.pinned_upload): ``limit_bytes`` raises
+    """The routed experts' pinned upload window (ttnn/ttnn/bringup/ds41/host/expert_upload.py): ``limit_bytes`` raises
     tt-metal's pinned-memory limit for the upload (first window only, unless TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES is
     set); None only holds the window (a model's layer loop: each layer's window then neither releases the staging the
     next layer reuses nor restores the limit). The outermost exit unpins and frees the staging and restores the limit.
     """
-    from ttnn.bringup.flat_routed_expert_ttnn.bank_major import pinned_upload as _window
+    from ttnn.bringup.ds41.host.expert_upload import pinned_upload as _window
 
     return _window(mesh, limit_bytes)
 

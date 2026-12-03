@@ -3,13 +3,14 @@
 Made for and tested with deepseek_v41_flash_d_p only (no other model calls it; one that needs it copies it).
 
 ## Origin
-moved from the legacy Python fork `ttnn/ttnn/bringup/ckv_bfp4_ttnn` (deleted): the Python ProgramDescriptor ops ckv_bfp4 and bfp_round (rule 21: DS.4 ports them to native ops). The package is named bfp_pack, not after an op, so it shadows none (ttnn.bringup.ds41.ckv_bfp4 / bfp_round are registered by ds41/__init__.py PYTHON_OPS) @ `0ecfeeca7c5`. Moved by DS.3 (OWNER 2026-12-03: every custom op of DS41 in ttnn/ttnn/bringup/ds41), cleaned to what deepseek_v41_flash_d_p calls (CHANGELOG.md).
+moved from the legacy Python fork `ttnn/ttnn/bringup/ckv_bfp4_ttnn` (it stays, DS41-475): the Python ProgramDescriptor ops ckv_bfp4 and bfp_round @ `0ecfeeca7c5`; DS.4 (rule 21) ported them to native C++ device operations here (device/ckv_bfp4_device_operation.cpp, device/bfp_round_device_operation.cpp; the same kernels, compile-time args, defines, circular buffers, cores and runtime args, byte for byte the same output: models/demos/deepseek_v41_flash_d_p/tests/test_ds4_native_ports.py). Moved by DS.3 (OWNER 2026-12-03: every custom op of DS41 in ttnn/ttnn/bringup/ds41), cleaned to what deepseek_v41_flash_d_p calls (CHANGELOG.md).
 
 ## What it does
 `ckv_bfp4_rows` is since NC.5 (2026-11-28) the native C++ op `ttnn.bringup.ds41.ckv_bfp4_rows` (ttnn/cpp/ttnn/operations/
 ckv_bfp4_rows; same kernels, cores and arguments; program cache: host ~20 vs ~60 us a call on the 8x4,
 bit-identical, device equal; models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/NC.5_layer.md); its pre-port Python route (`generic/`) was deleted by P1.8. P1.8 also retired ckv_bfp4 / bfp_round's `prepared` option (accepted, ignored: every call runs its descriptor through main's ttnn.generic_op; `dynamic_row0` needs only `compact`).
-`ckv_bfp4` and `bfp_round` remain the Python fork below (kernels/ here).
+`ckv_bfp4` and `bfp_round` are native C++ since DS.4 (device/kernels/ here; one cached program a structure, row0 /
+page0 and the buffer addresses runtime args rewritten on a hit). The text below describes the program.
 
 New op (Python ProgramDescriptor, no TTNN source). bf16 TILE rows `[1, 1, n, 512]` -> 320-byte bfloat4_b row records
 written in place into a row table `[1, 1, R, 320]` uint8 ROW_MAJOR at rows `[row0, row0 + n)`; optionally also the
@@ -29,14 +30,9 @@ rounded values as a new bf16 TILE tensor (`rounded=True`).
   only NoC-writes the 32 records (and the rounded tiles); no data-movement RISC touches the bytes.
 
 ## Options
-- `max_grid` (ttnn.CoreCoord or (x, y), default None) on `ttnn.bringup.ds41.ckv_bfp4` and `bfp_round` (prepared and plain dispatch alike): the op's cores inside that rectangle of the grid (FIX.15, a Galaxy's 110-core cap: 11 x 10); default the whole grid.
+- `max_grid` (ttnn.CoreCoord or (x, y), default None) on `ttnn.bringup.ds41.ckv_bfp4` and `bfp_round` : the op's cores inside that rectangle of the grid (FIX.15, a Galaxy's 110-core cap: 11 x 10); default the whole grid.
 - `rounded` (default False): also return the rounded values as a new bf16 TILE tensor `[1, 1, n, 512]` (else None).
 - `memory_config` (default DRAM): the memory config of the `rounded` output.
-- `prepared` (default False: the ProgramDescriptor rebuilt in Python and dispatched through generic_op every
-  call, ~1.3 ms host on a 32-chip mesh): the program is built once per (mesh, n, rounded, memory configs) and
-  dispatched with ttnn.bringup.ds41.run_prepared (prepared_program), row0 a value slot and every tensor address patched; the
-  same program and bytes. Falls back to the generic_op path if a frozen runtime arg collides with an io address (the
-  patch count says so).
 - `dtype=ttnn.bfloat8_b` (opt-in, default bfloat4_b): 576-byte bfloat8_b records `[32 exponents | the same 32 | 512
   sign-magnitude bytes]` into a `[1, 1, R, 576]` table, rounded to nearest even (the packer alone rounds bfp8 half away
   from zero: a bias at the many exact ties of bf16 inputs). Read by sparse_sdpa as a bfloat8_b window.
@@ -45,11 +41,9 @@ rounded values as a new bf16 TILE tensor (`rounded=True`).
   its flattened rows (a key table appended per chunk). Every core, blocks of up to 16 tiles.
 - `prefix` (ckv_bfp4, default None; not with `rounded`): a second bf16 TILE input `[1, 1, m, 512]` (m % 32 == 0)
   whose rows go first: one call writes `[prefix | ckv]` at `[row0, row0 + m + n)`, the same records as two calls.
-- `dynamic_row0` (ckv_bfp4, default False; with prepared and compact, 2026-11-21): row0 a per-run common value slot
-  (prepare_program's common value slots): compact's host cost without a program per row0 (deepseek_v41_flash_d_p PB.9X).
 - `compact` (ckv_bfp4 and bfp_round, default False): merged core ranges and no per-core runtime args (the kernels
-  split the work by their core index, `kernels/ckv_share.hpp`); row0 / page0 is frozen in the program (with
-  `prepared`, one prepared program per row0: for call sites with a fixed row0). Same records and values.
+  split the work by their core index, `device/kernels/ckv_share.hpp`); row0 / page0 a common runtime arg. Same records
+  and values.
 - `ttnn.bringup.ds41.ckv_bfp4_rows(src, rows, src_row0, n, row0, max_grid=None)` (deepseek_v41_flash_d_p MB.4): the records of
   rows [src_row0, src_row0 + n) of a bf16 ROW_MAJOR [.., 512] row tensor (one row a page, interleaved or ND-sharded:
   a served cache slab) at [row0, row0 + n) of `rows`; each core reads its bands' 32 rows, tilizes them on the core
@@ -93,23 +87,20 @@ rounded values as a new bf16 TILE tensor (`rounded=True`).
 - A 16-value group whose max is below 2^-124 comes out 0 (the host rule would keep it).
 - ckv must be bf16 TILE `[1, 1, n, 512]` with n % 32 == 0; rows uint8 ROW_MAJOR `[1, 1, R, 320]`, row0 + n <= R. On a
   mesh the same program runs on every chip (row0 is the same everywhere).
-- `compact=True`: row0 / page0 is part of the program (ckv_bfp4: unless `dynamic_row0`); a call site whose row0 changes every call builds a new program
-  each time (keep compact off there, e.g. a growing table).
-- `prepared=True`: the program cache is keyed on (mesh.id(), n, rounded, memory configs), LRU 64 entries; any other
-  change (a new shape) builds and prepares a new program (~ms, once).
+- The program cache keys the structure (shapes, dtypes, options, grid); row0 / page0 and the buffer addresses are runtime
+  args (DS.4), so no call at a new row or buffer builds a program.
+- Refusals are TT_FATAL (RuntimeError).
 
 ## How to call
 ```python
 rows = ttnn.zeros([1, 1, R, 320], dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh)
 rounded = ttnn.bringup.ds41.ckv_bfp4(ckv_bf16_tile, rows, row0, rounded=True)  # rows written in place
-rounded = ttnn.bringup.ds41.ckv_bfp4(ckv_bf16_tile, rows, row0, rounded=True, prepared=True)  # built once, then patched
 ```
 
 ## Tests
 `tests/unit/test_ckv_bfp4.py` (one device, ~10 s): records == `tests/reference.py` (host rule) byte for byte at n = 32 /
 64 / 2560 / 5120 (bfloat8_b: 32 / 64 / 2176), other rows untouched, rounded == the records' values, deterministic (A,
-B, A x5); prepared=True over 5 calls (other row0, inputs, tables) byte-equal to the generic_op path, prepared once.
-test_ckv_bfp8_prefix_compact: prefix / compact (generic and prepared) equal the two-call default path and the host
+B, A x5). test_ckv_bfp8_prefix_compact: prefix / compact equal the two-call default path and the host
 rule on the defined bytes. test_ckv_bfp4_compact_rounded: compact + rounded on bfloat4_b records (P.11's call).
 `tests/unit/test_bfp_round.py`: bfloat4_b / bfloat8_b values == the host rule at 4 shapes, in place at a tile row with
 the rest untouched, deterministic, the refusals; compact == the default path (new and in place).
@@ -120,7 +111,10 @@ The device rounding facts: `models/demos/deepseek_v41_flash_d_p/tests/test_bfp_p
 rule and == the tile path, interleaved and ND-sharded sources, one prepared program, deterministic, refusals.
 
 ## Used by
-deepseek_v41_flash_d_p only (moved / copied into ttnn/ttnn/bringup/ds41 by DS.3).
+deepseek_v41_flash_d_p only (moved / copied into ttnn/ttnn/bringup/ds41 by DS.3; native since DS.4).
+
+The native port == the Python route on DS41's shapes, every chip: models/demos/deepseek_v41_flash_d_p/tests/test_ds4_native_ports.py
+(the Python route for that test only: tests/ds4_python_routes.py).
 
 ## History
 CHANGELOG.md

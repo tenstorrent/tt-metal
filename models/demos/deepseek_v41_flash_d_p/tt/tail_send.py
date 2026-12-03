@@ -14,9 +14,9 @@ rows; rows not written keep their values): piece p = rows a + 32 p .. + 32 (one 
 multiples of 32, so a piece lies on one source and one destination chip) goes from chip (a + 32 p) // R, tile row
 ((a + 32 p) % R) / 32, to chip (32 p) // Rt, tile row ((32 p) % Rt) / 32.
 
-One program a (a, pieces) pattern; P1.8 (OWNER 2026-12-01: the prepared dispatch is gone; DECODER_SKIP=replay128 is not
-a shipped path): its descriptor goes through main's ttnn.generic_op, kept a (a, pieces, addresses) and rebuilt only
-when the two tensors' addresses change (the program cache keys the structure only). Per chip, one core per first fabric hop its pieces take
+One program a (a, pieces) pattern: DS.4 (rule 21) runs it as the native op ttnn.bringup.ds41.layer_send, kind TAIL (its
+kernel device/kernels/tail_send.cpp, moved verbatim from this file); this class makes one plan a (a, pieces) pattern
+(the structure; the two tensors' addresses are patched each call). Per chip, one core per first fabric hop its pieces take
 (tt-metal's dimension-order routes, Y then X: tt/mesh_plan.route; never two connections
 to one router channel, DS41-118), and one core for its local pieces (source = destination chip: NoC copies). A remote
 piece is written page by page in packets of whole 64 B lines (the fabric's payload size), its last packet carrying an
@@ -30,102 +30,9 @@ from __future__ import annotations
 
 import ttnn
 
-from .window_send import _torus, segments
+from .window_send import _torus, native_plan, segments
 
-_KERNEL = r"""
-#include <cstdint>
-#include "api/dataflow/dataflow_api.h"
-#include "hostdev/fabric_edm_packet_header.hpp"
-#include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_worker_adapters.hpp"
-#include "tt_metal/fabric/hw/inc/packet_header_pool.h"
-#include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
-using namespace tt::tt_fabric;
-
-constexpr uint32_t PAGE = get_compile_time_arg_val(0);    // bytes a page (a tile)
-constexpr uint32_t SEG = get_compile_time_arg_val(1);     // bytes a packet (whole 64 B lines)
-constexpr uint32_t NSEG = get_compile_time_arg_val(2);    // packets a page
-constexpr uint32_t FABRIC = get_compile_time_arg_val(3);  // 1: this core's pieces go over the fabric
-constexpr auto i_args = TensorAccessorArgs<4>();
-constexpr auto o_args = TensorAccessorArgs<i_args.next_compile_time_args_offset()>();
-
-inline void route_to(volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr, uint16_t chip_id, uint16_t mesh_id) {
-#if (defined(ROUTING_MODE) && ((ROUTING_MODE & ROUTING_MODE_2D) != 0))
-    (void)fabric_set_unicast_route(hdr, chip_id, mesh_id);
-#else
-#error "the tail send needs a 2D fabric (agent rule 4)"
-#endif
-}
-
-void kernel_main() {
-    size_t a = 0;
-    const uint32_t src = get_arg_val<uint32_t>(a++);
-    const uint32_t dst = get_arg_val<uint32_t>(a++);
-    const uint32_t sem = get_arg_val<uint32_t>(a++);     // the arrival counter (same address on every chip)
-    const uint32_t px = get_arg_val<uint32_t>(a++);      // its core (NoC coordinates, the same on every chip)
-    const uint32_t py = get_arg_val<uint32_t>(a++);
-    const uint32_t expect = get_arg_val<uint32_t>(a++);  // pieces arriving on this chip (core (0, 0) only)
-    const uint32_t nsend = get_arg_val<uint32_t>(a++);
-    const size_t sends = a;  // nsend x (first source page, first destination page, pages, mesh id, chip id)
-    a += 5 * nsend;
-    const auto I = TensorAccessor(i_args, src, PAGE);
-    const auto O = TensorAccessor(o_args, dst, PAGE);
-    cb_reserve_back(0, 1);
-    const uint32_t buf = (get_write_ptr(0) + 63) & ~63u;  // 64 B aligned, as the DRAM pages
-    if constexpr (FABRIC) {
-        auto conn = WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(a);
-        volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = PacketHeaderPool::allocate_header();
-        conn.open();
-        const uint64_t arrival = get_noc_addr(px, py, sem);
-        for (uint32_t j = 0; j < nsend; ++j) {
-            const uint32_t s0 = get_arg_val<uint32_t>(sends + 5 * j);
-            const uint32_t d0 = get_arg_val<uint32_t>(sends + 5 * j + 1);
-            const uint32_t np = get_arg_val<uint32_t>(sends + 5 * j + 2);
-            const uint16_t mesh_id = static_cast<uint16_t>(get_arg_val<uint32_t>(sends + 5 * j + 3));
-            const uint16_t chip_id = static_cast<uint16_t>(get_arg_val<uint32_t>(sends + 5 * j + 4));
-            route_to(hdr, chip_id, mesh_id);
-            const uint32_t total = np * NSEG;
-            uint32_t k = 0;
-            for (uint32_t p = 0; p < np; ++p) {
-                for (uint32_t s = 0; s < NSEG; ++s) {
-                    const uint32_t off = s * SEG;
-                    const uint32_t bytes = (PAGE - off) < SEG ? (PAGE - off) : SEG;
-                    noc_async_read(I.get_noc_addr(s0 + p, off), buf, bytes);
-                    noc_async_read_barrier();
-                    const uint64_t to = O.get_noc_addr(d0 + p, off);  // the receiver's buffer (same address)
-                    if (++k == total) {
-                        hdr->to_noc_fused_unicast_write_atomic_inc(
-                            NocUnicastAtomicIncFusedCommandHeader{to, arrival, 1, true}, bytes);
-                    } else {
-                        hdr->to_noc_unicast_write(NocUnicastCommandHeader{to}, bytes);
-                    }
-                    conn.wait_for_empty_write_slot();
-                    conn.send_current_slot_non_blocking(buf, bytes, reinterpret_cast<uint32_t>(hdr));
-                    noc_async_writes_flushed();  // the payload and the header left L1 before they are rewritten
-                }
-            }
-        }
-        conn.close();
-    } else {
-        for (uint32_t j = 0; j < nsend; ++j) {  // local pieces: NoC copies on this chip
-            const uint32_t s0 = get_arg_val<uint32_t>(sends + 5 * j);
-            const uint32_t d0 = get_arg_val<uint32_t>(sends + 5 * j + 1);
-            const uint32_t np = get_arg_val<uint32_t>(sends + 5 * j + 2);
-            for (uint32_t p = 0; p < np; ++p) {
-                noc_async_read(I.get_noc_addr(s0 + p, 0), buf, PAGE);
-                noc_async_read_barrier();
-                noc_async_write(buf, O.get_noc_addr(d0 + p, 0), PAGE);
-                noc_async_write_barrier();
-            }
-        }
-    }
-    if (expect) {
-        volatile tt_l1_ptr uint32_t* arrived = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem);
-        noc_semaphore_wait_min(arrived, expect);
-        noc_semaphore_inc(get_noc_addr(sem), 0u - expect);
-        noc_async_atomic_barrier();
-    }
-}
-"""
+K_TAIL = 6  # ttnn.bringup.ds41.layer_send kind TAIL (layer_send_device_operation_types.hpp)
 
 _TILE_BYTES = {ttnn.bfloat16: 2048, ttnn.float32: 4096}
 
@@ -154,7 +61,7 @@ class TailSend:
         self.sem_addr = int(ttnn.get_global_semaphore_address(self.sem))
         v = mesh.worker_core_from_logical_core(cc)
         self.pxy = (int(v.x), int(v.y))
-        self._pp = {}  # (a, pieces) -> (prepared program, patched slots)
+        self._pp = {}  # (a, pieces) -> its layer_send TAIL plan
 
     def pieces(self, a: int, n: int) -> list[tuple[tuple[int, int], int, tuple[int, int], int]]:
         """[(source chip, its tile row, destination chip, its tile row)] of rows [a, a + n)."""
@@ -167,12 +74,13 @@ class TailSend:
             out.append((divmod(q, self.C), u // 32, divmod(qd, self.C), ud // 32))
         return out
 
-    def _build(self, src, dst, a: int, n: int):
+    def _plan(self, a: int, n: int):
+        """The layer_send TAIL plan of rows [a, a + n) (DS.4: the native op; was the Python program _build): per chip
+        its core groups in order, (1 fabric | 0 local, first hop row, col, link, 0, 0), and per group its pieces
+        (source page, destination page, pages, destination row, col)."""
         from .mesh_plan import route
 
-        node = lambda ch: self.mesh.get_fabric_node_id(ttnn.MeshCoordinate(*ch))  # noqa: E731
         work = {}  # chip -> {first hop direction or "local": [(src page, dst page, pages, dst chip)]}
-        expect = {}
         for s, tr, d, trd in self.pieces(a, n):
             item = (tr * self.wt, trd * self.wt, self.wt, d)
             if s == d:
@@ -181,66 +89,26 @@ class TailSend:
             hops = route(s, d, self.R, self.C, self.wraps[0], self.wraps[1], 0)
             assert hops and hops[0][0] == s, (s, d, hops)
             work.setdefault(s, {}).setdefault(hops[0][1], []).append(item)
-            expect[d] = expect.get(d, 0) + 1
-        slot = -(-self.seg // 64) * 64
-        ct0 = [self.page, self.seg, self.nseg]
-        io_ct = list(ttnn.TensorAccessorArgs(src).get_compile_time_args())
-        io_ct += list(ttnn.TensorAccessorArgs(dst).get_compile_time_args())
-        md = ttnn.MeshProgramDescriptor()
-        cores = 0
+        hop_lists, pattern = [], []
         for r in range(self.R):
             for c in range(self.C):
                 chip = (r, c)
                 groups = list(work.get(chip, {}).items())
                 if not groups:
                     groups = [("local", [])]  # (core (0, 0): only the wait for arrivals, or nothing)
-                prog = ttnn.ProgramDescriptor()
-                kernels, cbs = [], []
-                for gi, (port_dir, items) in enumerate(groups):
-                    cc = ttnn.CoreCoord(gi, 0)
-                    crs = ttnn.CoreRangeSet([ttnn.CoreRange(cc, cc)])
-                    fabric = port_dir != "local"
-                    cbs.append(
-                        ttnn.CBDescriptor(
-                            total_size=(slot if fabric else self.page) + 64,
-                            core_ranges=crs,
-                            format_descriptors=[
-                                ttnn.CBFormatDescriptor(0, ttnn.uint8, (slot if fabric else self.page) + 64)
-                            ],
-                        )
-                    )
-                    args = [0, 0, self.sem_addr, self.pxy[0], self.pxy[1], expect.get(chip, 0) if gi == 0 else 0]
-                    args.append(len(items))
-                    for s0, d0, np_, d in items:
-                        dn = node(d)
-                        args += [s0, d0, np_, int(dn.mesh_id), int(dn.chip_id)]
-                    if fabric:
+                hl = []
+                for port_dir, items in groups:
+                    if port_dir == "local":
+                        hl.append((0, 0, 0, 0, 0, 0))
+                    else:
                         port = self.chips[chip][port_dir]
-                        args += list(
-                            ttnn.setup_fabric_connection(
-                                self.mesh, node(chip), node(port["peer"]), port["links"][0], prog, cc
-                            )
-                        )
-                    rt = ttnn.RuntimeArgs()
-                    rt[cc.x][cc.y] = [int(src.buffer_address()), int(dst.buffer_address())] + args[2:]
-                    kernels.append(
-                        ttnn.KernelDescriptor(
-                            kernel_source=_KERNEL,
-                            source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-                            core_ranges=crs,
-                            compile_time_args=ct0 + [int(fabric)] + io_ct,
-                            runtime_args=rt,
-                            config=ttnn.DataMovementConfigDescriptor(
-                                processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.RISCV_0_default
-                            ),
-                        )
-                    )
-                    cores += 1
-                prog.cbs = cbs
-                prog.kernels = kernels
-                rng = ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(r, c), ttnn.MeshCoordinate(r, c))
-                md[rng] = prog
-        return md, cores
+                        hl.append((1, int(port["peer"][0]), int(port["peer"][1]), int(port["links"][0]), 0, 0))
+                    pattern.append(len(items))
+                    for s0, d0, np_, d in items:
+                        pattern += [s0, d0, np_, int(d[0]), int(d[1])]
+                hop_lists.append(hl)
+        consts = [self.page, self.seg, self.nseg, self.pxy[0], self.pxy[1]]
+        return native_plan(self.mesh, K_TAIL, hop_lists, consts, [self.sem_addr], pattern, self.wraps)
 
     def __call__(self, src: ttnn.Tensor, dst: ttnn.Tensor, a: int, n: int) -> None:
         assert src.layout == ttnn.TILE_LAYOUT and dst.layout == ttnn.TILE_LAYOUT, (src.layout, dst.layout)
@@ -249,10 +117,10 @@ class TailSend:
             src.shape,
             dst.shape,
         )
-        key = (int(a), -(-int(n) // 32), int(src.buffer_address()), int(dst.buffer_address()))
-        md = self._pp.get(key)
-        if md is None:
+        key = (int(a), -(-int(n) // 32))
+        plan = self._pp.get(key)
+        if plan is None:
             if len(self._pp) >= 64:
                 self._pp.pop(next(iter(self._pp)))
-            md = self._pp[key] = self._build(src, dst, int(a), int(n))[0]
-        ttnn.generic_op([src, dst], md)
+            plan = self._pp[key] = self._plan(int(a), int(n))
+        ttnn.bringup.ds41.layer_send([src, dst], plan, [])

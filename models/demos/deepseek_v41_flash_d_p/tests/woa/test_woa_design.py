@@ -80,7 +80,7 @@ def test_bank_layout_on_cpu(model):
 
 def test_host_packing_cost(model):
     """Constraint 4: the host-side region cut + the experts' bank_host_tensor for one layer of the real size."""
-    from ttnn.bringup.moe_block_ttnn.flat_routed_expert.flat_routed_expert_weights import bank_host_tensor
+    from ttnn.bringup.ds41.host.moe_weights import bank_host_tensor
 
     w, _ = model
     wt = torch.randn(w.G, w.K, w.N).bfloat16()

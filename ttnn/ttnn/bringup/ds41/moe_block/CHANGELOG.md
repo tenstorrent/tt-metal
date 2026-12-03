@@ -1,0 +1,196 @@
+# ttnn.bringup.ds41.moe_block
+
+- Origin: moved from the legacy flat fork `ttnn/ttnn/bringup/moe_block_ttnn` (DS41 its only user; the legacy folder and its bind deleted) @ `5773b543f62`
+- Made for: deepseek_v41_flash_d_p DS.4
+
+Mechanical copy changes (fork_op.py): C++ namespace `ttnn::operations::bringup::ds41::moe_block`, `ttnn::prim::bringup::ds41`,
+CMake target `ttnn_op_bringup_ds41_moe_block`, kernel paths and includes pointing at this folder, the ops' registration
+prefix `"ttnn.bringup.ds41.moe_block."`. By hand: fork_op.py's nesting rewrote `tt::tt_metal` / `tt::tt_metal::distributed`
+(as in the legacy fork's first entry): restored; the extra top-level `bind_flat_routed_expert` it registered dropped (the
+flat expert binds inside the moe_block submodule).
+
+## Changes
+
+### Moved into ttnn/ttnn/bringup/ds41 (DS.4)
+- What: the copy, bound as the submodule `ttnn.bringup.ds41.moe_block`; the Python weight prep
+  `flat_routed_expert/flat_routed_expert_weights.py` moved to `ttnn/ttnn/bringup/ds41/host/moe_weights.py` (binds
+  `ttnn._ttnn.operations.bringup.ds41.moe_block`); new `common/pinned_limit.{hpp,cpp}` + their two bindings
+  (`pinned_memory_limit`, `set_pinned_memory_limit`, copied from flat_routed_expert_ttnn/device/flat_pinned.cpp: the
+  routed-expert upload window, ds41/host/expert_upload.py; the legacy flat_routed_expert_ttnn stays for glm53). No code of
+  the ops is removed: DS41 reaches every delta.
+- Why: OWNER 2026-12-03, every custom op DeepSeek-V4.1 Flash uses lives in ttnn/ttnn/bringup/ds41 (DS.1 B6). The
+  model's Python block moved with it (models/demos/moe_block -> models/demos/deepseek_v41_flash_d_p/tt/moe_block, no
+  run-time swap of ttnn.experimental.moe_block).
+- Tests: tests/test_shared_scatter_columns.py moved to models/demos/deepseek_v41_flash_d_p/tests/moe_block/ (the folder
+  name is the op's nanobind submodule `ttnn.bringup.ds41.moe_block`, so `<folder>/tests` cannot be imported as a package:
+  test_tree_imports' ModuleNotFoundError). tests/source.yaml stays.
+- Weight cache: unchanged keys (`<prefix>.moe_blk.<packing key>`: the plan's facts, not the folder).
+- Bit identity: test_cross_branch at 5120 vs bt_cc1_5120, 0 of 91 entries differ (results/DS.4_report.md).
+- Needed by: deepseek_v41_flash_d_p DS.4
+- Files: the whole folder; history before the move: git log of `ttnn/ttnn/bringup/moe_block_ttnn` (its entries below).
+
+## History of the legacy fork (moe_block_ttnn)
+
+
+<!-- One entry per change, newest last:
+### <short title>
+- What: the change, and the switch or argument that turns it on (default = source behaviour).
+- Why: the symptom it fixes or the feature it adds.
+- Needed by: <model> <task>
+- Files: <paths inside this folder>
+-->
+
+### weights_nk: [N, K] weight tiles, transposed back in the matmuls (2026-11-18, deepseek_v41_flash_d_p MOE_PORT; moe_block_main's entry re-applied)
+- What: `FlatLayoutOptions.weights_nk` (default false = the source's program and key): the gate/up and down computes
+  get `SE_W_NK` and pass transpose = true to every `matmul_block_init` / `matmul_block` (in1 = the weight tile);
+  `flat_weight_regions(W_l, lay, nk=True)` takes nn.Linear's [N, K] matrices and lays every tile out transposed;
+  `pack_flat_weights` / `FlatRoutedExpert` pass `layout.weights_nk`. In `FlatLayoutOptions::key()` (plan key and
+  program hash) only when on (a tagged word).
+- Why: DeepSeek-V4.1's routed experts are e2m1 with a ue8m0 scale per 32 K values; a bfp tile shares an exponent per
+  16 values along its rows, so [N, K] tiles keep a group inside one K block (bfp4_mse rounds in the checkpoint's
+  groups). Also keeps the model's weight preparation (and, where the plan lays them out the same, its cached files).
+- Needed by: deepseek_v41_flash_d_p (DS41_MOE_BLOCK_SRC=block)
+- Files: flat_routed_expert/device/{flat_routed_expert_device_operation_types.hpp,flat_routed_expert_options.cpp,
+  flat_routed_expert_program_factory.cpp}, flat_routed_expert/device/kernels/{gate_up_compute,down_compute}.cpp,
+  flat_routed_expert/{flat_routed_expert_nanobind.cpp,flat_routed_expert_weights.py}
+
+### set_max_grid: the block's programs inside a capped core grid (2026-11-18, deepseek_v41_flash_d_p FIX.15; moe_block_main's entry re-applied)
+- What: `common/core_grid.{hpp,cpp}` (moe_block_main's, same code): `set_max_grid(max_x, max_y)` / `max_grid()` (bound
+  in the module) and `block_grid(full)`. Every planner's grid read that places programs goes through it: port
+  placement (`all_worker_cores`), the head's shape and model (`moe_head.cpp`, `head_model.cpp`), the flat expert's plan,
+  the combine's free cores and pool, the tail's workers and engine. Not the words' slab or the call's arena (memory on
+  every core, no program). Default (0, 0): no cap. A cap different from the one the first plan saw raises.
+- Why: owner rule 18 (FIX.15): the model keeps every op within 110 Tensix cores of a chip on a Blackhole Galaxy.
+- Needed by: deepseek_v41_flash_d_p (MAX_WORKER_CORES)
+- Files: common/{core_grid.hpp,core_grid.cpp,sources.cmake,common_nanobind.cpp,port_placement.cpp},
+  moe_head/{moe_head.cpp,device/head_model.cpp}, flat_routed_expert/device/flat_routed_expert_plan.cpp,
+  routed_experts_combine/{routed_experts_combine.cpp,device/combine_program.cpp}, moe_tail/device/moe_tail_plan.cpp
+
+### The flat expert's x snake pieces of at least N bytes (2026-11-18, deepseek_v41_flash_d_p P.59; moe_block_main's entry re-applied)
+- What: `FlatLayoutOptions.x_min_piece_bytes` (default 0 = the source's 4 / 2 / 1 aligned pieces): > 0 = the most of
+  4 / 2 / 1 pieces of at least that many bytes each (Marko Staletovic's 1e2ab798da1 threshold, 8 KB). In the key only
+  when set. The factory's log line prints the piece bytes.
+- Why: the forwarder keeps 3 pieces in flight; at 64-row sub-blocks 3 x 4.3 KB starve the gate/up cores (P.59: the flat
+  op -17 % at M 256..1024 on the old block, bit-identical).
+- Needed by: deepseek_v41_flash_d_p P.59 (EXPERT_X_PIECES=min8k)
+- Files: flat_routed_expert/device/{flat_routed_expert_device_operation_types.hpp,flat_routed_expert_options.cpp,
+  flat_routed_expert_program_factory.cpp}, flat_routed_expert/{flat_routed_expert_nanobind.cpp,flat_routed_expert_weights.py}
+
+### Not re-applied from moe_block_main (2026-11-18)
+- `combine_snap_split` (FIX.23 / P.50): the source's combine now snaps to int32 counts of q (Marko's a7c1a9d78c0, in the
+  source SHA above): order-free up to (2^31 - 1) q; the model runs q = 2^-15 (65536 > its largest routed sum, 21376).
+- `cached_slots` (P.63): the source's ops keep per-core values in a DRAM args table (common/args_table.hpp); a cache hit
+  rewrites only common args, one program for the mesh - the per-core patch loop cached_slots shortened is gone.
+- `MoEDtypes.shared_activations` bf8 / `shared_pack_precise` (P.37): the new moe_head is a different engine; not ported
+  (the shared expert's x / h stay bf16 - more precise than the reference's fp8, the model's ladder decides).
+
+### shared_scatter_columns: the shared expert reduced by columns without a latent (2026-11-20, deepseek_v41_flash_d_p PB.7)
+- What: `MoEBlockConfig.shared_scatter_columns` (default false = the source's rows scatter, same programs and plans):
+  true = `HeadShape.scatter_columns` -> `reduce_scatter_dim()` -1 without a latent (the columns scatter Kimi-K3's latent
+  path already runs: y [rows, H / TP]), and `ReduceScatterPlan(column_halves)`: the RingBalanced halves split by matmul
+  core column (`half_split_column` over the block columns' widths, as the rows scatter splits its columns) instead of
+  by core index (= by core row, i.e. by the row again). `row_block_counts` sizes y's pages as x's then. The caller turns
+  y into owner rows itself (a TP all-to-all); MoEBlock's tail takes the rows scatter only. With padding rows
+  (actual_start / actual_end) the port kernels' skip of an all-padding sub-block (x_gather_block_real) reads a column
+  block as every row of the core (named arg `reduce_scatter_columns`), not as a row block.
+- Why: DS41-339. The rows scatter adds a row's TP partials in its destination chip's ring order (bf16 relays), so the
+  same token row gives other bits (1 bf16 ulp) when it lands on another TP chip: a packed chunk's segment placed off
+  a mesh-row boundary differs from the same request alone. By columns every output column's adds run in its column
+  block's ring order whatever row it is.
+- Measured (8x4, DeepSeek-V4.1 dims, chunk 2048 / 8192, rows rolled 32 inside every SP row): off 1024 of 2048 rows
+  differ (0.015625); on 0 rows, determinism 0, PCC vs torch 0.99956 (off 0.99957), one row block, 88 matmul cores
+  (11 x 8, as off).
+- Needed by: deepseek_v41_flash_d_p PB.7 (Setting MOE_HEAD_ORDER=free)
+- Files: common/{moe_block_config.hpp,common_nanobind.cpp}, moe_head/moe_head.cpp, moe_head/device/{head_plan.hpp,
+  head_plan.cpp,head_model.cpp,head_sizing.hpp,head_sizing.cpp}, tests/test_shared_scatter_columns.py
+
+### router_canonical_sum: the router's TP logits partials summed in chip order (2026-11-20, deepseek_v41_flash_d_p PB.7)
+- What: `MoEBlockConfig.router_canonical_sum` (default false = the source's sum) -> `HeadShape.router_canonical_sum` ->
+  router_compute's named arg `router_canonical_sum`: the arrivals are waited for as before (the reader's fixed order) but
+  not added as they come; the score pass sums ((chip 0's + chip 1's) + ...) in fp32 DEST, the owner's own partial
+  (cb_logits) at its chip's turn, chip c's arrival from slot c < owner ? c : c - 1. Off: the owner's partial first,
+  then the arrivals in the owner's predicted landing order (head_model.cpp arrival_order).
+- Why: DS41-341. The source's order depends on the chip that owns the token, so a token's fp32 logits differ in the last
+  bits with its TP chip; now and then a gate weight's bf16 rounding (or a near-tied pick) flips: deepseek_v41_flash_d_p's
+  glued segment differed from alone in 1 of 1600 rows at layer 20 (0.031) after shared_scatter_columns fixed the rest.
+- Measured: op test (tests/test_shared_scatter_columns.py, both options): routing rows of rows moved across TP chips
+  identical (0 of 2048 / 8192); model probe layer 20: 0 rows differ (was 1). Cost: the adds after the last arrival
+  instead of as they come (expert_tiles fp32 adds a row tile).
+- Needed by: deepseek_v41_flash_d_p PB.7 (Setting MOE_HEAD_ORDER=free sets both options)
+- Files: common/{moe_block_config.hpp,common_nanobind.cpp}, moe_head/moe_head.cpp, moe_head/device/{head_plan.hpp,
+  head_router_program.cpp,kernels/head_named_args.hpp,kernels/compute/router_compute.cpp}
+
+### main's MoE race fixes cherry-picked: router packer drain (#67047) + two NoC write-cmd-buffer drains (2026-12-01, deepseek_v41_flash_d_p P1.3)
+- What: no option (a race fix, always on). router_compute.cpp: after `cb_push_back(cb_best)` PACK drains the packer
+  (`TTI_STALLWAIT(STALL_PACK, PACK)` + `tensix_sync`) before it signals BRISC / NCRISC / MATH and reads cb_best itself
+  (main 7e66f54c54a, #67047). down_core_writer.cpp: the h forward waits `noc_cmd_buf_ready(write_cmd_buf)` before
+  polling a transaction id's flush; y_row_major.hpp `retire()`: the same before the landed-count / page-free check
+  (main's flat kernels at origin/main, `ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert`).
+- Why: the router's row builders read cb_best with plain loads while the push was still queued behind the packer
+  (stale expert id -> wrong score; Kimi-K3 nondeterminism on main); a trid reads "done" while its last write still sits
+  in the command buffer, so the successor / combine could read a partial h or y row.
+- Measured (8x4, resident runner): models/demos/deepseek_v41_flash_d_p/tests/test_moe_head_scatter_columns.py
+  (this model's dims, 2048 / 8192): determinism 0.0, PCC 0.999575 / 0.999560 / 0.999556 as before; moved rows as before.
+  Cores unchanged (no program change).
+- Needed by: deepseek_v41_flash_d_p P1.3 (owner Phase 1: up to date with main)
+- Files: moe_head/device/kernels/compute/router_compute.cpp, flat_routed_expert/device/kernels/{down_core_writer.cpp,
+  y_row_major.hpp}
+
+### Rebased onto main's experimental/moe_block (2026-12-01, deepseek_v41_flash_d_p P1.7; overseer OV-96 / OV-97 / OV-99)
+- What: the fork is now main's `ttnn/cpp/ttnn/operations/experimental/moe_block` at origin/main `df3639eede3` (the merged
+  stack #64985-#64990, #66675 one combine program a mesh, #67047, #67012, #67433, #67454, #67650, #67449 the combine's
+  single-path int32 snap and early token write, #67450 placement, #66944's moe_block part) plus only these deltas:
+  weights_nk, x_min_piece_bytes, shared_scatter_columns, router_canonical_sum (all re-applied, defaults = main's
+  programs), split rows (re-applied, below), FlatLayoutOptions.down_banks_nearest (new, below), and a single-host
+  stand-in for #66944's mesh_chip_exchange (below). Delta table with lines and retire conditions:
+  models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/P1.7_report.md.
+- Method: mechanical copies (fork_op.py rewrite + isolate_namespaces, with this fork's namespace hand fixes) of
+  71ba9f6c9b6 (the stack without split rows / snap), 5fac00ddff4 (the old base) and df3639eede3; split rows extracted
+  from 125b39f54bd as a semantic patch: that commit is ~3,400 changed lines but ~89 lines of logic - the rest renames
+  the stack's identifiers (cfg -> block_config, in -> inputs, ...); the renames were reverted with a word-diff pass and
+  dropped (only hunks whose tokens differ beyond a rename were kept). Then a 3-way merge of the fork's options onto
+  main + split rows (base 5fac00ddff4); 6 conflicts, all formatting or set_max_grid.
+- Split rows (kept: main's combine refuses a payload below a row + 32 B, combine_program.cpp; tt-metal#64573 open):
+  `row_pieces` in sparse_dispatch_2d_plan.hpp / combine_program.{hpp,cpp} (2 packets a row when the payload is below
+  a row + its trailer: 6208 B for DeepSeek-V4.1's 10240 B rows), the dispatch port writer's and the combine port
+  writer's piece loops (the trailer rides the last piece on the same connection and route), the head's fp32-tile
+  payload check. #66675 / #67449 / #67450 did not touch the row sends (the combine port writer's send_row is the one
+  row sender; the moe_tail and head senders already size by the payload).
+- Dropped (main has it, or the rule no longer asks for it): our int32 snap (5fac00ddff4) -> main's #67449 form (one
+  SFPU path, ties away from zero: a token's sum can differ from the old records by up to top_k x q); the P1.3
+  cherry-picks (#67047 packer drain, the two NoC write-cmd-buffer drains) are main's code now (no delta);
+  set_max_grid / block_grid (common/core_grid.{hpp,cpp}) and the 11-column flat plan fix: owner rule 18 of 2026-12-01
+  caps matmul cores only, and main's plans keep them within 110 on the 12 x 10 grid (DeepSeek-V4.1 8x4: routed experts
+  48 gate/up + 32 down = 80, the head's shared expert 11 x 8 = 88 at chunk 8192 and 11 x 10 = 110 at 5120; before,
+  capped: 80, 10 x 8, 10 x 10). Every other role (ports, relays, injectors, movers, accumulators) now takes the whole
+  grid, as main places it.
+- FlatLayoutOptions.down_banks_nearest (new, default false): #67450's nearest-bank down-weight patterns. Off = the
+  layout before #67450 written as bank patterns (core d's block k in bank (d + k) % banks, one region a bank at base d,
+  flat_routed_expert_plan.cpp), which main's down_weight_reader reads unchanged - so every cached .moe_blk weight file
+  stays valid (rebuilding them: ~1.8 h, ~306 GB). On = main's. In the key only when on.
+- common/mesh_chip_exchange.{hpp,cpp} (new): main's moe_block plans through #66944's
+  ttnn/operations/ccl/common/host/mesh_chip_exchange.hpp, which this tree's main (d8954a394ca) lacks along with
+  MeshDevice::coowner_context(); a single-host stand-in with its API (every chip local: each chip's record computed
+  here, as main's single-host path does). Retire on the next rebase onto a main with #66944.
+- Measured (8x4, FABRIC_2D_TORUS_XY, 6208 B payload, resident runner, no model load):
+  tests/test_p17_moe_block_fork.py (the block's dsv41_flash model case on the fork, rows split into 2 packets): PCC vs
+  the fp32 host reference 0.99419 / 0.99415 / 0.99415 at chunk 2048 / 5120 / 8192 (floor 0.98), 3 / 5 / 5 repeats
+  bit-identical. tests/test_moe_head_scatter_columns.py: off reproduces (1024 of 2048 moved rows differ by 1 ulp: main has
+  no equivalent), on 0 rows and 0 routing rows at 2048 / 8192, determinism 0, PCC 0.99956. tests/test_p17_x_pieces.py
+  (flat op, 12 experts x M a chip): x_min_piece_bytes 8192 vs main's 4 pieces -1.2 / -15.3 / -11.3 / -10.4 % at M 64 /
+  256 / 512 / 1024, bit-identical - kept (#67451, which reworks the x path, is not in main). down_banks_nearest on:
+  flat op -2.4 / -0.1 / -0.4 / -0.2 % (min8k), bit-identical sides. tests/test_p17_moe_plan.py: the routed-weight
+  packing facts equal before and after (packing key pe43c82f09b5): the cached files are reused.
+- Needed by: deepseek_v41_flash_d_p P1.7 (owner Phase 1 step 7: up to date with main, a thin fork)
+- Files: every file (re-synced); fork deltas in common/{moe_block_config.hpp,common_nanobind.cpp,mesh_chip_exchange.*,
+  port_placement.cpp}, flat_routed_expert/{device/flat_routed_expert_device_operation_types.hpp,
+  device/flat_routed_expert_options.cpp,device/flat_routed_expert_plan.cpp,device/flat_routed_expert_program_factory.cpp,
+  device/kernels/gate_up_compute.cpp,device/kernels/down_compute.cpp,flat_routed_expert_nanobind.cpp,
+  flat_routed_expert_weights.py}, moe_head/{moe_head.cpp,device/head_plan.{hpp,cpp},device/head_model.cpp,
+  device/head_sizing.{hpp,cpp},device/head_gather_program.cpp,device/head_router_program.cpp,
+  device/kernels/{head_named_args.hpp,x_gather.hpp,compute/router_compute.cpp}}, routed_experts_combine/{device/
+  combine_program.{hpp,cpp},device/kernels/{combine_names.hpp,dataflow/combine_port_writer.cpp}}, sparse_dispatch_2d/
+  {device/sparse_dispatch_2d_plan.hpp,device/sparse_dispatch_2d_device_operation.cpp,
+  device/sparse_dispatch_2d_program_factory.cpp,device/kernels/{sparse_dispatch_2d_names.hpp,
+  dataflow/sparse_dispatch_2d_port_writer.cpp}}, the registration prefixes in the *_nanobind.cpp files,
+  tests/test_shared_scatter_columns.py (no core cap)

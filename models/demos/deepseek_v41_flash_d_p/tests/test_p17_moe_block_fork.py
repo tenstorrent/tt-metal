@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 """P1.7 (the MoE fork rebased onto main's experimental/moe_block): the whole MoE block on the fork's ops
-(ttnn.bringup.moe_block: head -> sparse dispatch -> flat experts + combine -> tail) for DeepSeek-V4.1-Flash's dims, the
+(ttnn.bringup.ds41.moe_block: head -> sparse dispatch -> flat experts + combine -> tail) for DeepSeek-V4.1-Flash's dims, the
 MoE block's own model case (tests/ttnn/unit_tests/operations/experimental/moe_block/block_cases.py: dsv41_flash, seeded
 random weights, its fp32 host reference) on the model's mesh as the resident runner holds it - FABRIC_2D_TORUS_XY at the
 model's fabric payload (MOE_BLOCK_SPLIT_ROWS=on: 6208 B, below a 10240 B row: the dispatch and the combine send each row
@@ -11,6 +11,7 @@ Checks, smallest chunk first (P17_CHUNKS, default 2048,8192): the payload really
 reference (PCC at least the case's floor); P17_REPEATS eager calls bit-identical to the first (the combine's int32 snap at
 the model's q, COMBINE_SNAP). A hang shows as the runner's timeout (bounded: the safe runner's)."""
 
+import contextlib
 import os
 import sys
 import time
@@ -26,6 +27,23 @@ from models.demos.common.bringup.testing.harness import mesh_parametrize
 BATCH_SHARED = True
 
 CASES_DIR = Path(__file__).resolve().parents[4] / "tests/ttnn/unit_tests/operations/experimental/moe_block"
+
+
+@contextlib.contextmanager
+def _fork_ops():
+    """main's MoEBlock takes its ops from ttnn.experimental.moe_block in its constructor: point that name at the ds41
+    fork while this test builds one (test only; DS41's own block calls ttnn.bringup.ds41.moe_block directly, DS.4)."""
+    exp = ttnn.experimental
+    had = hasattr(exp, "moe_block")
+    old = getattr(exp, "moe_block", None)
+    exp.moe_block = ttnn.bringup.ds41.moe_block
+    try:
+        yield
+    finally:
+        if had:
+            exp.moe_block = old
+        else:
+            delattr(exp, "moe_block")
 
 
 @mesh_parametrize(timeout_s=2400)
@@ -65,7 +83,7 @@ def test_p17_moe_block_fork(mesh_device):
 def _run(mesh_device, m, sd, chunks, repeats, fails, ad, MoEBlockFfnOptions, TtMoEBlockFfn, comp_pcc):
     R, C = tuple(mesh_device.shape)
     H = m.cfg.EMB_SIZE
-    with ad._fork_ops():  # (every ttnn.experimental.moe_block the block and its adapter reach: the fork's)
+    with _fork_ops():  # (every ttnn.experimental.moe_block main's block reaches: the ds41 fork's)
         for chunk in chunks:
             t0 = time.time()
             opts = MoEBlockFfnOptions(combine_snap=ad.COMBINE_SNAP, sp_axis=0)

@@ -29,7 +29,7 @@ from functools import cached_property
 import torch
 
 import ttnn
-from ttnn.bringup.moe_block_ttnn.flat_routed_expert.flat_routed_expert_weights import (
+from ttnn.bringup.ds41.host.moe_weights import (
     _bank_memory_config,
     bank_host_tensor,
 )

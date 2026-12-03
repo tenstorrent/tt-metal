@@ -127,7 +127,7 @@ _LANE_KEYS: set = set()  # (mesh id, kind, key) of the per-lane buffers acquired
 
 class MoEPadSpan:
     """PB.4 (PACKED_MOE=on): a packed chunk's pad rows out of the MoE dispatch. The block's moe_head (fork
-    ttnn.bringup.moe_block, padded_rows.hpp) takes a padded chunk as two one-word uint32 DRAM tensors (actual_start,
+    ttnn.bringup.ds41.moe_block, padded_rows.hpp) takes a padded chunk as two one-word uint32 DRAM tensors (actual_start,
     actual_end) and each of its kernels reads them for its OWN SP row only (padded_chunk_rows(start, end, sp_row, ..):
     at start 0 an SP row r holds clamp(end - r W, 0, W) real rows, a prefix). So per device (0, r W + n_r) gives SP row
     r exactly its n_r real rows (ChunkDescriptor.moe_real_prefix): pad rows get no route (not dispatched, not computed

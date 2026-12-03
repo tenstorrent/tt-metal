@@ -64,7 +64,7 @@ def test_ckv_rows_host(mesh_device):
         s = ttnn.slice(flat, [0, 0, 0, 0], [1, 1, rows, 512], memory_config=ttnn.DRAM_MEMORY_CONFIG)
         tl = ttnn.to_layout(s, ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(s)
-        ttnn.bringup.ds41.ckv_bfp4(tl, loc, 0, prepared=True, compact=True, max_grid=mg)
+        ttnn.bringup.ds41.ckv_bfp4(tl, loc, 0, compact=True, max_grid=mg)
         ttnn.deallocate(tl)
 
     out["old_1024"] = _t(old, mesh)

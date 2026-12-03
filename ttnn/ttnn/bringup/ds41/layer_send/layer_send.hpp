@@ -36,6 +36,8 @@ std::shared_ptr<const SendPlan> layer_send_plan(
 //   SNAP_MULTI    io [ring_0 .. ring_{n-1}, slab_0 .. slab_{n-1}]      values (page0, ring rows, codes) x n
 //   GLUED         io [region, rows, tail_0 .. tail_5, ring_0 .. ring_5] values (active, tail, page, rot) x 6,
 //                                                                       (own row, ring row, rows) x pieces x 6
+//   TAIL          io [src, dst]                                        values []
+//   CHIP_ROWS     io [src, cst, dst]                                   values [table byte offset, bytes a page]
 Tensor layer_send(
     const std::vector<Tensor>& io, const std::shared_ptr<const SendPlan>& plan, const std::vector<uint32_t>& values);
 

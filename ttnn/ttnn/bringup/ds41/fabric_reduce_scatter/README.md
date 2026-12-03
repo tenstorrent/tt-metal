@@ -119,7 +119,7 @@ deepseek_v41_flash_d_p only (moved / copied into ttnn/ttnn/bringup/ds41 by DS.3)
 Not a registered op: `from ttnn.bringup.ds41.fabric_reduce_scatter_ttnn.fabric_all_gather_py import fabric_all_gather, plan`.
 A ProgramDescriptor line / ring all-gather (DRAM interleaved input only) with explicit `topology` / `scheme` /
 `balance`; its `plan()` (groups, schedules, probe-based port placement; "Direct hops only": a hop between chips that
-are not direct fabric neighbours is a ValueError, via `ttnn.get_neighbor_eth_directions`) plans this op, and
+are not direct fabric neighbours is a ValueError, via `ttnn.bringup.ds41.get_neighbor_eth_directions`) plans this op, and
 glm53_flash_d_p `tt/common.py:_ring_scatter_ok` and deepseek_v41_flash_d_p `tt/ccl.py:rs_links` (`_num_banks`) call it.
 It came with the C++ fork `ttnn.bringup.ds41.fabric_all_gather` (fabric_all_gather_ttnn, retired 2026-11-06: stock
 `ttnn.experimental.high_bw_all_gather` runs the same program, #61387). Design, CLI

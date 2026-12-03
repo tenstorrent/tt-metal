@@ -38,6 +38,12 @@ void check_counts(const SendPlan& p, size_t n_io, size_t n_values) {
                 "layer_send glued: io [region, rows, tails, rings], values (carries, ring pieces(, chip ranges, piece "
                 "owners))");
             break;
+        case SendKind::TAIL: TT_FATAL(n_io == 2 && n_values == 0, "layer_send tail: io [src, dst]"); break;
+        case SendKind::CHIP_ROWS:
+            TT_FATAL(
+                n_io == 3 && n_values == 2 && k.size() == 11,
+                "layer_send chip rows: io [src, cst, dst], values [table offset, bytes]");
+            break;
     }
 }
 
@@ -64,7 +70,10 @@ void LayerSendDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(p.hops.size() == p.rows * p.cols, "layer_send: a hop list a chip");
     for (const auto& t : io) {
         TT_FATAL(t.device() == mesh, "layer_send: every io tensor on one mesh");
-        TT_FATAL(t.layout() == Layout::ROW_MAJOR, "layer_send: ROW_MAJOR io (one row a page)");
+        // (the tail send and chip rows move TILE pages too)
+        TT_FATAL(
+            t.layout() == Layout::ROW_MAJOR || p.kind == SendKind::TAIL || p.kind == SendKind::CHIP_ROWS,
+            "layer_send: ROW_MAJOR io (one row a page)");
     }
 }
 

@@ -12,9 +12,6 @@
 namespace nb = nanobind;
 
 // BEGIN FORKED OPS (fork_op.py)
-namespace ttnn::operations::bringup::moe_block {
-void bind_moe_block(nb::module_& mod);
-}
 namespace ttnn::operations::bringup::prepare_chunk_recurrence::detail {
 void bind_prepare_chunk_recurrence(nb::module_& mod);
 }
@@ -62,7 +59,6 @@ namespace ttnn::bringup {
 
 void py_module(nb::module_& mod) {
     // BEGIN FORKED OPS (fork_op.py)
-    ::ttnn::operations::bringup::moe_block::bind_moe_block(mod);
     ::ttnn::operations::bringup::prepare_chunk_recurrence::detail::bind_prepare_chunk_recurrence(mod);
     ::ttnn::operations::bringup::moe_ag::detail::bind_moe_ag(mod);
     ::ttnn::operations::bringup::detail::bind_flat_routed_expert(mod);

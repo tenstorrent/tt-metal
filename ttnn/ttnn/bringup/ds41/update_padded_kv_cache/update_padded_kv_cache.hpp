@@ -7,7 +7,10 @@
 #include <cstdint>
 #include <optional>
 
+#include <tt-metalium/vocabulary/core_coord.hpp>
+
 #include "ttnn/tensor/tensor.hpp"
+#include "ttnn/types.hpp"
 
 namespace ttnn::operations::bringup::ds41::update_padded_kv_cache {
 

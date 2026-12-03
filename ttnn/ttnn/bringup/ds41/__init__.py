@@ -16,11 +16,6 @@ MODEL = "deepseek_v41_flash_d_p"
 # python name -> (fork folder in this namespace, function in its package)
 PYTHON_OPS = {
     # BEGIN PYTHON OPS (fork_op.py)
-    # bf16 TILE rows -> 320 B bfloat4_b / 576 B bfloat8_b row records, SFPU-rounded to nearest even (compressed / window
-    # KV); still Python ProgramDescriptor programs (rule 21: DS.4 ports them)
-    "ckv_bfp4": ("bfp_pack", "ckv_bfp4"),
-    # bf16 TILE -> bfloat4_b / bfloat8_b TILE rounded to nearest even (index keys / query)
-    "bfp_round": ("bfp_pack", "bfp_round"),
     # END PYTHON OPS (fork_op.py)
 }
 

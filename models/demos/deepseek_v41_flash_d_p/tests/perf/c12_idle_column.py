@@ -81,7 +81,7 @@ def classify(op: str, section: str, packed: bool = False) -> str:
     """The column-11 class of one program (see the module docstring)."""
     if op in MM:
         return "MM"
-    if op.startswith("bringup.moe_block"):
+    if op.startswith(("bringup.moe_block", "bringup.ds41.moe_block")):  # (the November records; DS.4 names)
         return "MOE"
     if op == "bringup.ring_indexer_score_dsa":
         return "CAP" if packed else "PART"  # packed (PB.KR keys_gathered): 11 x 10, no all-gather workers

@@ -12,7 +12,7 @@ The Galaxy chassis' power supply trips on a matmul's current step (di/dt), so on
   rms_norm's combine, mhc_pre's projection, mhc_post with stats, the RoPE fork: llama's x @ trans_mat on every
   core), the op runs on ``max_grid`` / ``mm_cores``; where the roles sit on different cores (ring_indexer_score:
   the score cores vs its all-gather workers) only the matmul cores are held to max_grid (CORE_CAPS=matmul:
-  indexer.score_config's ccl_beyond_grid puts the workers in the 12th column). The MoE block (ttnn.bringup.moe_block)
+  indexer.score_config's ccl_beyond_grid puts the workers in the 12th column). The MoE block (ttnn.bringup.ds41.moe_block)
   has no cap of its own since P1.7: main's plans keep its matmul cores within 110 (routed experts 48 gate/up + 32 down,
   the head's shared expert <= 11 x 10 engines) and place its other roles on the whole grid;
 - everything else runs on the full grid: the stock non-matmul ops on ``sub_cores`` (the whole grid as an explicit

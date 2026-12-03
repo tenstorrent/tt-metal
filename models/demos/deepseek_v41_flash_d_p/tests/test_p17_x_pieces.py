@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 """P1.7 (overseer OV-96 / OV-99): re-measure x_min_piece_bytes (EXPERT_X_PIECES legacy vs min8k) on the rebased MoE
-fork (ttnn.bringup.moe_block, main's flat routed expert): the flat routed expert's device time at this model's shapes on
+fork (ttnn.bringup.ds41.moe_block, main's flat routed expert): the flat routed expert's device time at this model's shapes on
 the whole mesh, the plan the model's MoEBlock runs (its arena budget, weights_nk, MOE_DOWN_BANKS), every chip the same
 expert counts. Both sides share one plan and one set of weights: outputs must be bit-identical. Mesh only (resident
 runner, BATCH_SHARED): no model load. (P1.7's earlier test_expert_x_pieces.py measured the old main block; removed by CL.1.)
