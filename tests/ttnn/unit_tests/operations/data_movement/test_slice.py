@@ -3177,7 +3177,7 @@ def test_slice_rm_into_one_row_block_shard_on_one_shard_column(device, rows, dty
 @pytest.mark.parametrize(
     "heads, out_rows",
     [(3, 128), (1, 32)],
-    ids=["fewer_tiles_than_cores", "one_tile"],
+    ids=["fewer_tiles_than_cores", "four_tiles"],
 )
 def test_tile_slice_small_output_one_program_over_input_rows(device, heads, out_rows):
     """A tile slice whose output has fewer tiles than the grid has cores and is
