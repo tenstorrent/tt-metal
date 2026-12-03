@@ -46,7 +46,11 @@ Request lifecycle per model user (``PLifecycle``; every transition is checked, a
 A piece must start where the user's P state ends (``start == position``): P keeps no request state on the device between chunks (PLAN.md target architecture), so "carried state lost" does
 not exist here; a mismatch is a scheduler / adapter bug and raises.
 
-Pure Python (numpy-free, torch only inside ``prefill_forward``): importable and testable on a CPU host.
+Pure Python (numpy-free, torch only inside ``prefill_forward``; ``p_tail`` (torch) is imported only with PONE_TAIL_STAIR=split): importable and testable on a CPU host.
+
+Split tail zone (PONE_TAIL_STAIR=split): the plugin ends a partial piece at the cut floor512(n - R) (capability ``prefill_zone_cut``), ``plan_chunks`` cuts a
+multi-chunk final piece there too, so the server's chunks are ``p_tail.zone_plan(split=True)``'s from the request's start (``zone_cut_missed`` counts a piece that
+crossed the cut). The backend flags each chunk with ``p_tail.zone_flag``.
 """
 
 import json
@@ -141,8 +145,51 @@ def plugin_capabilities(alignment, cap=None):
         # (0: no cap. pone wire Phase A (P reads its own slab: one P slot = one request in prefill) needs DSV41_PONE_MAX_PARTIAL=1)
         "max_partial_prefills": int(os.environ.get("DSV41_PONE_MAX_PARTIAL", "0")),
         "prefill_first_step_tokens": 0,
+        **zone_cut_capability(cap.step_tokens, alignment),
         **fabric_capability(),
     }
+
+
+ZONE_GRID = 512  # the tail's cut grid (p_tail.piece_end: floor512, the APC records' grid)
+
+
+def composed_value(name):
+    """the value ``name`` has at run time in P mode: the environment's, else the DSV41_PONE=1 composition's (tt/pone_wire.compose_env sets it with
+    setdefault in the adapter's __init__, AFTER this module's capabilities were read at import time); None when neither sets it
+    """
+    if name in os.environ:
+        return os.environ[name]
+    if not enabled():
+        return None
+    from models.demos.blackhole.deepseek_v41_flash.tt import pone_wire as PW
+
+    return next((v for n, v, _ in PW.composed_flags(os.environ) if n == name), None)
+
+
+def split_on():
+    """PONE_TAIL_STAIR=split (tail T-stair step 0; composed under DSV41_PONE, DECISIONS.md 12-03): a tail zone that would span two P chunks is one,
+    cut at floor512(n - R). Read per call (p_tail reads it per call too)."""
+    v = composed_value("PONE_TAIL_STAIR")
+    return v is not None and v.strip().lower() == "split"
+
+
+def zone_cut_capability(step_tokens, alignment):
+    """``{'prefill_zone_cut': {rows, unit, grid}}`` with split on, else {}: the plugin ends a partial piece at the cut floor512(total - R) when the rest
+    of the request does not fit one P chunk and [cut, total) does (plugin ``scheduler.zone_cut_piece_end`` == ``p_tail.piece_end``), so the zone is
+    the request's last P chunk; the number of pieces is unchanged. R = ``p_tail.zone_rows()`` (PONE_TAIL_R, default 3072).
+    """
+    if not split_on():
+        return {}
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_tail as PT
+
+    unit = int(step_tokens)
+    if alignment and ZONE_GRID % int(alignment):
+        raise ValueError(
+            f"PONE_TAIL_STAIR=split cuts on the {ZONE_GRID} grid, which is not a multiple of the prefill alignment {alignment}"
+        )
+    if unit % ZONE_GRID:
+        raise ValueError(f"PONE_TAIL_STAIR=split: the P chunk {unit} is not a multiple of the cut grid {ZONE_GRID}")
+    return {"prefill_zone_cut": {"rows": int(PT.zone_rows()), "unit": unit, "grid": ZONE_GRID}}
 
 
 FABRIC_PAYLOAD = 5184  # [M p7demo probes a-e]: below 5152 B P's weighted combine hangs, above 5184 B it clashes with D's decode MoE CBs
@@ -188,16 +235,28 @@ class PChunk(NamedTuple):
     size: int
 
 
-def plan_chunks(start, end, sizes):
-    """[start, end) -> P chunks: full chunks of the largest size, then the smallest legal size that holds the rest (a short suffix uses the smallest size that fits)."""
+def plan_chunks(start, end, sizes, total=None):
+    """[start, end) -> P chunks: full chunks of the largest size, then the smallest legal size that holds the rest (a short suffix uses the smallest size that fits).
+
+    ``total`` (the request's sequence; PPrefill passes it): with PONE_TAIL_STAIR=split a piece that ENDS the sequence and holds more than one chunk
+    follows the tail's split grid: the chunk that holds the cut floor512(total - R) ends there when [cut, total) fits one chunk (``p_tail.piece_end``,
+    = ``p_tail.zone_plan(split=True)`` from ``start``), so the zone is one chunk. A piece that does not end the sequence is planned as before: the
+    plugin already ended it at the cut (capability ``prefill_zone_cut``), and a cut inside it could not make the zone one chunk anyway.
+    """
     start, end = int(start), int(end)
     if not 0 <= start < end:
         raise ValueError(f"piece [{start}, {end}) is empty or reversed")
     big = sizes[-1]
+    cut = None
+    if total is not None and int(total) == end and end - start > big and split_on():
+        from models.demos.blackhole.deepseek_v41_flash.tt import p_tail as PT
+
+        cut = PT.piece_end
     out, lo = [], start
     while end - lo > big:
-        out.append(PChunk(lo, lo + big, big))
-        lo += big
+        hi = lo + big if cut is None else cut(lo, lo + big, end, big, split=True)
+        out.append(PChunk(lo, hi, next(s for s in sizes if s >= hi - lo)))
+        lo = hi
     rest = end - lo
     out.append(PChunk(lo, end, next(s for s in sizes if s >= rest)))
     return out
@@ -481,7 +540,9 @@ class PPrefill:
                     self.stats["lost_starts"] = self.stats.get("lost_starts", 0) + 1
                     st = h
             img = vis is not None and u in vis
-            for ch in plan_chunks(st, e, self.cap.sizes):
+            if not final:
+                self._check_zone_cut(u, rid, st, e, total)
+            for ch in plan_chunks(st, e, self.cap.sizes, total=total):
                 self._throttle()
                 last = final and ch.hi == e
                 # (text: None; an image request: the chunk's VisChunk)
@@ -565,6 +626,22 @@ class PPrefill:
     def bump(self, user, reported):
         """a piece that computed nothing (it would end inside an image span): vLLM's next piece starts at ``reported``, P resumes where it is"""
         self.lc.bump(user, reported)
+
+    def _check_zone_cut(self, u, rid, st, e, total):
+        """a non-final piece that crosses the split cut (a plugin without ``prefill_zone_cut``, or a lost start re-planned from below the cut): the zone
+        takes two P chunks (still exact: p_tail.zone_flag); counted and logged (``zone_cut_missed``), never fatal"""
+        if not split_on():
+            return
+        from models.demos.blackhole.deepseek_v41_flash.tt import p_tail as PT
+
+        c = PT.piece_end(st, e, total, self.cap.step_tokens, split=True)
+        if c < e:
+            n = self.stats["zone_cut_missed"] = self.stats.get("zone_cut_missed", 0) + 1
+            if n in (1, 10, 100, 1000):
+                self.log(
+                    f"pone: piece [{st}, {e}) of request {rid} (user {u}, {total} tokens) crosses the zone cut {c}: the tail zone takes two P chunks "
+                    f"(plugin without prefill_zone_cut?) (#{n})"
+                )
 
     def _throttle(self):
         while len(self._inflight) >= self.cap.inflight:
