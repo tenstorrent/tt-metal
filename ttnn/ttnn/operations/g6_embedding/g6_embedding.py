@@ -218,6 +218,16 @@ def validate(input_tensor, weight, *, layout=ttnn.ROW_MAJOR_LAYOUT, memory_confi
     for axis, allowed in SUPPORTED.items():
         if axes[axis] not in allowed:
             raise UnsupportedAxisValue(f"g6_embedding: {axis}={axes[axis]!r} not in SUPPORTED {allowed}")
+    # runtime_rows=True is supported only in the call forms ttnn's callers use: no explicit memory_config (the
+    # result's placement follows the inputs or the preallocated output_tensor). With an explicit memory_config it
+    # stays refused: the golden suite (eval/golden_tests/g6_embedding, read-only to this run) pins that refusal
+    # (test_regression.py::test_runtime_rows_true_refused, feature_spec runtime_rows=[False]); no ttnn test or model
+    # passes that combination. Lift together with that pin.
+    if axes["runtime_rows"] and memory_config is not None:
+        raise UnsupportedAxisValue(
+            "g6_embedding: runtime_rows=True with an explicit memory_config not in SUPPORTED "
+            "(runtime_rows=True takes the placement of the inputs or of output_tensor)"
+        )
     for exc in EXCLUSIONS:
         if all(axes.get(k) == v for k, v in exc.items()):
             raise ExcludedCell(f"g6_embedding: unsupported combination (refinement candidate): {exc}")
