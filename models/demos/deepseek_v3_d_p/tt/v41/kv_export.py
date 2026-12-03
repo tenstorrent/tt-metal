@@ -596,13 +596,26 @@ def table_rows(exp: V41KvExport, cfg, *, slot: int, prompt_tokens: int | None = 
                 yield "index_k", L, w, idx, exp.ent_batch(slot, src), w
 
 
+def table_extents(exp: V41KvExport) -> dict:
+    """Each config's max_sequence_length in the export's table. dnij port 12-03 (DS41F-0183): under CP2 chip 1's index keys sit
+    at c * half + w with half = (RING + P) // 2 (P = the ring's positions, V41_EXPORT_CP2_POSITIONS), i.e. up to ~P + RING / 2:
+    past max_seq_len when MAXSEQ == P (1,044,480 both; TT_FATAL "position 20480 >= max_sequence_length 20480 (config 2)" on
+    host 34). Our deployed runner only fit because its MAXSEQ (1,048,576) > P. csa_unified already spans RING + max_seq_len;
+    index_k takes the same extent under CP2."""
+    return {
+        "swa_window": RING,
+        "csa_unified": RING + exp.max_seq_len,
+        "index_k": (RING + exp.max_seq_len) if cp2_split() else exp.max_seq_len,
+    }
+
+
 def build_v41_kv_chunk_table(exp: V41KvExport, cfg, mesh_device, path: str) -> str:
     """The merged 3-config table, every chip of the mesh one device group (the exports are replicated), serialized to
     ``path`` (``serialize_prebuilt_kv_chunk_table``)."""
     from models.demos.common.prefill.runners.migration import get_num_dram_banks, serialize_prebuilt_kv_chunk_table
 
     D = ttnn.experimental.disaggregation
-    extents = {"swa_window": RING, "csa_unified": RING + exp.max_seq_len, "index_k": exp.max_seq_len}
+    extents = table_extents(exp)
     configs = []
     for g in GROUPS:
         c = D.KvChunkAddressTableConfig()

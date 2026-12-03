@@ -641,3 +641,25 @@ def test_export_mode(monkeypatch):
     monkeypatch.setenv("DNIJ_EXPORT", "0")
     with pytest.raises(ValueError, match="DNIJ_EXPORT"):  # allow-pytest.raises: --noconftest
         rt.export_mode()
+
+
+@pytest.mark.parametrize("cp2_on", [True, False])
+def test_table_extents_cover_every_position(cp2_on, monkeypatch):
+    """12-03 (DS41F-0183): every (config, layer, position) the table yields for a FULL-capacity slot lies inside that config's
+    max_sequence_length -- under CP2 with the ring's positions P == MAXSEQ (T4: 1,044,480 both), where chip 1's index keys
+    reach ~P + 128 (host 34 hit TT_FATAL 'position 20480 >= max_sequence_length 20480 (config 2)'), and without CP2."""
+    if cp2_on:
+        monkeypatch.setenv("V41_EXPORT_CP2", "1")
+        monkeypatch.setenv("V41_EXPORT_IDX_SHARD", "64")
+        monkeypatch.setenv("V41_EXPORT_CP2_POSITIONS", "20480")
+    else:
+        monkeypatch.delenv("V41_EXPORT_CP2", raising=False)
+    exp = export_for(20480)
+    ext = kv_export.table_extents(exp)
+    worst = {}
+    for g, L, pos, t, b, row in kv_export.table_rows(exp, CFG, slot=0):
+        assert pos + 32 <= ext[g], (g, L, pos, ext[g])
+        worst[g] = max(worst.get(g, 0), pos + 32)
+    assert set(worst) == {"swa_window", "csa_unified", "index_k"}
+    if cp2_on:
+        assert worst["index_k"] > exp.max_seq_len  # (the case the old extent max_seq_len missed)
