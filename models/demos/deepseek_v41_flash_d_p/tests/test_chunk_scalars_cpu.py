@@ -218,3 +218,14 @@ def test_ring_pieces_and_snap_codes_match_the_recorded_values():
     # (1024: the last 192 rows span 6 chips, > RING_PIECES: the fused write is not this size's path; refused loudly)
     with pytest.raises(ValueError, match="ring pieces: 6 > 4"):
         CS.ring_pieces(CS.ctx_of(4096, 1024), 32, 32)
+
+
+def test_pow2_ratio():
+    assert CS.pow2_ratio(10240, 10240) == 0 and CS.pow2_ratio(10240, 5120) == 1 and CS.pow2_ratio(10240, 2560) == 2
+    assert CS.pow2_ratio(0, 0) == 0 and CS.pow2_ratio(5120, 0) is None and CS.pow2_ratio(0, 64) is None
+    assert CS.pow2_ratio(10240, 3413) is None and CS.pow2_ratio(15360, 5120) is None  # (x3: not a power of two)
+    for S in (0, 1024, 5120, 131072):  # RoPE s0 = (start // 32) * wt, start = S / 2^k: (S >> (5 + k)) * wt
+        for k in (0, 1, 2):
+            start = S >> k
+            assert CS.pow2_ratio(S, start) == (k if S else 0)
+            assert ((S >> (5 + k)) * 16) == (start // 32) * 16

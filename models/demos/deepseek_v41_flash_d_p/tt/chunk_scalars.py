@@ -93,6 +93,18 @@ def pack(p_values: dict, store_words: list | None = None) -> list:
     return w
 
 
+def pow2_ratio(chunk_start: int, value: int):
+    """k with value == chunk_start / 2^k exactly (a position of the chunk in token or compressed units: an indirect slot
+    then reads word 0 >> k), 0 for (0, 0), None otherwise"""
+    S, v = int(chunk_start), int(value)
+    if v == 0:
+        return 0 if S == 0 else None
+    q, r = divmod(S, v)
+    if r or q == 0 or q & (q - 1):
+        return None
+    return q.bit_length() - 1
+
+
 # ------------------------------------------------------------------ the value functions of the stock-op call sites
 def ix_start_rows(ratio: int):
     """ring_indexer_score_dsa chunk_start_idx_tensor (natural_query_blocks metadata): the chunk's first KEY ROW"""
