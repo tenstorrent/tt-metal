@@ -221,14 +221,7 @@ class DataTransferBlocks:
 
     @property
     def chip_architecture(self) -> ChipArchitecture:
-        """The chip these blocks model.
-
-        The operations layer resolves ``dest_acc`` with the harness's own
-        :func:`helpers.data_format_inference.effective_dest_acc`, which takes
-        an architecture. Reading it from the blocks rather than letting that
-        function fall back to the chip this session targets means a host test
-        driving another architecture's tables gets that architecture's answer.
-        """
+        """The chip these blocks model, for ``effective_dest_acc``."""
         return self.arch.l1.arch
 
     def src_format(self, l1_format: DataFormat) -> DataFormat:
