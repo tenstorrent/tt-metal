@@ -18,9 +18,9 @@
 
 // Optimization. Blackhole: unpack and pack at the kernel's level, which the host picks per recipe (O2 where -O3
 // overflows the kernel config buffer); math at -O2. Wormhole (larger images, 2 KiB TRISC local memory): math at -Os,
-// unpack and pack at -O2 (unpack at -Os deepens its stack past the local memory). Per-thread and per-architecture levels
-// only the preprocessor can select. Watcher builds are size-optimized on every thread but Wormhole's unpack, which keeps
-// -O2: at -Os its watcher build overflows the 2 KiB local memory.
+// unpack and pack at -O2 (unpack at -Os deepens its stack past the local memory). Per-thread and per-architecture
+// levels only the preprocessor can select. Watcher builds are size-optimized on every thread but Wormhole's unpack,
+// which keeps -O2: at -Os its watcher build overflows the 2 KiB local memory.
 #if (defined(WATCHER_ENABLED) && !(defined(ARCH_WORMHOLE) && defined(TRISC_UNPACK))) || \
     (defined(ARCH_WORMHOLE) && defined(TRISC_MATH))
 #pragma GCC optimize("Os")
@@ -96,13 +96,14 @@ template <
     uint32_t mesh_cols,
     ttnn::ccl::snake_ring::Orientation snake_orientation,
     uint32_t ring_size>
-__attribute__((noinline)) uint32_t ring_early_last_iter(
-    const RingIdSequencer& sequence, uint32_t active_ring_iter_mask, uint32_t ring_index) {
+__attribute__((noinline)) uint32_t
+ring_early_last_iter(const RingIdSequencer& sequence, uint32_t active_ring_iter_mask, uint32_t ring_index) {
     RingIdSequencer order = sequence;
     uint32_t last = 0;
     for (uint32_t ring_iter = 0; ring_iter < ring_size; ++ring_iter) {
-        const uint32_t ring_id = ttnn::ring_attention_all_gather::tensor_rank_from_transport_rank<full_mesh_rank_mapping>(
-            order.get_next_ring_id([](uint32_t, uint32_t) {}), mesh_rows, mesh_cols, snake_orientation);
+        const uint32_t ring_id =
+            ttnn::ring_attention_all_gather::tensor_rank_from_transport_rank<full_mesh_rank_mapping>(
+                order.get_next_ring_id([](uint32_t, uint32_t) {}), mesh_rows, mesh_cols, snake_orientation);
         if (((active_ring_iter_mask >> ring_iter) & 1u) != 0 && ring_id <= ring_index) {
             last = ring_iter;
         }
@@ -257,11 +258,13 @@ __attribute__((optimize("Os"))) void kernel_main() {
         }
         active_ring_iter_mask = ckernel::read_tile_value(cb_kv_pad_derived, 0, ring_joint::kDerivedActiveRingIterMask);
         if constexpr (has_logical_n_tensor) {
-            global_n_partial_col_live = ckernel::read_tile_value(cb_kv_pad_derived, 0, ring_joint::kDerivedGlobalNPartialCol);
+            global_n_partial_col_live =
+                ckernel::read_tile_value(cb_kv_pad_derived, 0, ring_joint::kDerivedGlobalNPartialCol);
         }
         if constexpr (has_logical_l_tensor) {
             logical_lt = ckernel::read_tile_value(cb_kv_pad_derived, 0, ring_joint::kDerivedLogicalLt);
-            joint_l_partial_col_live = ckernel::read_tile_value(cb_kv_pad_derived, 0, ring_joint::kDerivedJointLPartialCol);
+            joint_l_partial_col_live =
+                ckernel::read_tile_value(cb_kv_pad_derived, 0, ring_joint::kDerivedJointLPartialCol);
         }
         derived.pop_front(1);
     }
@@ -278,8 +281,9 @@ __attribute__((optimize("Os"))) void kernel_main() {
     init_sdpa_streaming_semaphores();
     CircularBuffer(col_identity).wait_front(1);
 
-    const uint32_t ring_index = ttnn::ring_attention_all_gather::tensor_rank_from_transport_rank<full_mesh_rank_mapping>(
-        fused_op_indexer.seq.ring_index, mesh_rows, mesh_cols, snake_orientation);
+    const uint32_t ring_index =
+        ttnn::ring_attention_all_gather::tensor_rank_from_transport_rank<full_mesh_rank_mapping>(
+            fused_op_indexer.seq.ring_index, mesh_rows, mesh_cols, snake_orientation);
     // Sequence-frame masks: the chunk groups' geometry, the logical length and the Q slab's rotation segments.
     recipe_ring_frame.group_tiles = q_chunk_group_tile_count;
     recipe_ring_frame.region_tiles = kv_region_Nt;
@@ -291,16 +295,16 @@ __attribute__((optimize("Os"))) void kernel_main() {
         (chunked_enabled && !kv_pad_rotation_enabled ? logical_nt_compile - chunk_size_t_ct : 0) +
         (ring_index / kv_stripe_split) * q_local_padded_Nt;
     // Dense chunked prefill: K chunks past this device's last Q row are fully masked; the reader skips them.
-    const uint32_t causal_end_nt =
-        dense_causal_skip ? chunked_q_global_end_tile<kv_pad_rotation_enabled, q_local_padded_Nt_ct>(
-                                logical_nt,
-                                ring_index,
-                                ring_size,
-                                rotation.q_pre_wrap_start_tile,
-                                rotation.q_pre_wrap_tile_count,
-                                rotation.q_post_wrap_start_tile,
-                                rotation.q_valid_tile_count)
-                          : logical_nt;
+    const uint32_t causal_end_nt = dense_causal_skip
+                                       ? chunked_q_global_end_tile<kv_pad_rotation_enabled, q_local_padded_Nt_ct>(
+                                             logical_nt,
+                                             ring_index,
+                                             ring_size,
+                                             rotation.q_pre_wrap_start_tile,
+                                             rotation.q_pre_wrap_tile_count,
+                                             rotation.q_post_wrap_start_tile,
+                                             rotation.q_valid_tile_count)
+                                       : logical_nt;
     // Logical key rows (the last tile may be partial).
     const uint32_t valid_n_rows =
         logical_nt * tt::constants::TILE_HEIGHT - (global_n_partial_col_live ? 32 - global_n_partial_col_live : 0);
@@ -311,8 +315,9 @@ __attribute__((optimize("Os"))) void kernel_main() {
     // chunks see nothing more (walks the reader's ring order without its syncs).
     [[maybe_unused]] uint32_t early_last_iter = 0;
     if constexpr (is_causal && is_balanced && !has_sliding_window) {
-        early_last_iter = ring_early_last_iter<full_mesh_rank_mapping, mesh_rows, mesh_cols, snake_orientation, ring_size>(
-            fused_op_indexer.seq, active_ring_iter_mask, ring_index);
+        early_last_iter =
+            ring_early_last_iter<full_mesh_rank_mapping, mesh_rows, mesh_cols, snake_orientation, ring_size>(
+                fused_op_indexer.seq, active_ring_iter_mask, ring_index);
     }
 
     const auto run_chunk = [](RecipeAccumulatorState& state, bool last, bool release_q) {
@@ -324,7 +329,8 @@ __attribute__((optimize("Os"))) void kernel_main() {
     // 2 KiB of local memory, ~600 B of it stack (firmware and kernel data take the rest).
     // Whether the reader sends spatial K chunk `k_chunk` of `source_ring_id`'s shard (ring_joint_reader.cpp: the
     // logical_n skip, the dense causal skip of chunked prefill).
-    const auto local_chunk_sent = [&](uint32_t source_ring_id, uint32_t k_chunk) __attribute__((always_inline)) -> bool {
+    const auto local_chunk_sent = [&](uint32_t source_ring_id, uint32_t k_chunk)
+                                      __attribute__((always_inline)) -> bool {
         if constexpr (dynamic_local_n) {
             return chunked_kv_chunk_is_live<kv_pad_rotation_enabled, chunked_enabled>(
                 source_ring_id,
