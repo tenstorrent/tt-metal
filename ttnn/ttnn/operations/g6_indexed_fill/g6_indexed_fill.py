@@ -1,13 +1,18 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""g6_indexed_fill: input_tensor with the batches batch_ids names replaced by value_tensor's batches.
+"""g6_indexed_fill: input_tensor with the slices along `dim` that batch_ids names replaced by
+value_tensor's slices.
 
-    y[b, r, w] = s[i, r, w]   if b == ids[i] < B for some i (the largest such i)
-    y[b, r, w] = x[b, r, w]   otherwise
+    y[.., b, ..] = s[.., i, ..]   if b == ids[i] < input_tensor.shape[dim] (the largest such i)
+    y[.., b, ..] = x[.., b, ..]   otherwise
 
-batch_ids is read on the device in every run (unsigned; an entry >= B writes nothing). One device
-program, one data-movement kernel per work core; see op_design.md.
+batch_ids is read on the device in every run (unsigned; an entry >= the extent writes nothing).
+One device program per call, one data-movement kernel per work core: the page-routing kernel when
+every filled slice is whole pages of one geometry in all three tensors (the production case), the
+element-patch kernel otherwise; see op_design.md. Every dtype, layout, rank >= 2, dim and memory
+placement (DRAM / L1, interleaved / HEIGHT / WIDTH / BLOCK / ND sharded) ttnn.indexed_fill takes is
+answered here; there is no fallback to ttnn.indexed_fill.
 """
 
 from __future__ import annotations
@@ -25,7 +30,7 @@ from .g6_indexed_fill_program_descriptor import plan_for, program_descriptor
 
 
 def tag_alignment(inputs, axes):
-    """input_tensor [B, d1, d2, W] read as the plane [d2, W]; W misalignment takes precedence."""
+    """input_tensor [..., H, W] read as the plane [H, W]; W misalignment takes precedence."""
     _, input_shape, _ = inputs
     d2, W = int(input_shape[-2]), int(input_shape[-1])
     if W % 32 != 0:
@@ -45,10 +50,13 @@ INPUT_TAGGERS = {
 # ---------------------------------------------------------------------------
 
 SUPPORTED = {
-    "dtype": [ttnn.uint32],
-    "layout": [ttnn.ROW_MAJOR_LAYOUT],
-    # ROW_MAJOR pages carry no tile padding, so the kernel never branches on alignment; refusing a
-    # value here would refuse valid shapes on the host (spec rule: every B, K, d1, d2, W).
+    # Values are moved, never computed: the page-routing kernel copies pages of any format; the
+    # element-patch kernel moves 1-, 2- or 4-byte elements (block-float formats share exponents
+    # across a face row, so they are not in this list).
+    "dtype": [ttnn.uint32, ttnn.int32, ttnn.bfloat16, ttnn.float32, ttnn.uint16, ttnn.uint8],
+    "layout": [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT],
+    # ROW_MAJOR pages carry no padding and TILE padding is copied with its tile (page path) or never
+    # read (patch path), so no kernel refuses an alignment.
     "alignment": ["h_non_aligned", "w_non_aligned", "tile_aligned"],
 }
 
@@ -70,23 +78,27 @@ PROPERTIES = {
 # ---------------------------------------------------------------------------
 
 
-def _is_dram_interleaved(tensor):
-    config = tensor.memory_config()
-    return config.buffer_type == ttnn.BufferType.DRAM and config.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+def _ids_entries(batch_ids):
+    """batch_ids' entry count K: [K] or [1, ..., 1, K] (one row-major page)."""
+    shape = [int(v) for v in batch_ids.shape]
+    if not shape or any(v != 1 for v in shape[:-1]):
+        raise ValueError(f"g6_indexed_fill: batch_ids must have shape [K] or [1, ..., 1, K], got {shape}")
+    return shape[-1]
 
 
-def validate(batch_ids, input_tensor, value_tensor, *, dim=0):
-    """Refuse every call the kernel cannot serve. No check reads a value of batch_ids."""
-    if dim != 0:
-        raise ValueError(f"g6_indexed_fill: dim must be 0, got {dim!r}")
+def normalize_dim(dim, rank):
+    if not -rank <= dim < rank:
+        raise RuntimeError(f"g6_indexed_fill: dim {dim} is out of bounds for rank {rank}")
+    return dim % rank
 
-    # Ranks first: the tagger reads input_tensor.shape[2:].
-    if len(batch_ids.shape) != 1:
-        raise ValueError(f"g6_indexed_fill: batch_ids must have rank 1, got shape {list(batch_ids.shape)}")
-    if len(input_tensor.shape) != 4:
-        raise ValueError(f"g6_indexed_fill: input_tensor must have rank 4, got shape {list(input_tensor.shape)}")
-    if len(value_tensor.shape) != 4:
-        raise ValueError(f"g6_indexed_fill: value_tensor must have rank 4, got shape {list(value_tensor.shape)}")
+
+def validate(batch_ids, input_tensor, value_tensor, *, dim=0, memory_config=None):
+    """Refuse every call the kernels cannot serve. No check reads a value of batch_ids."""
+    rank = len(input_tensor.shape)
+    if rank < 2:
+        raise ValueError(f"g6_indexed_fill: input_tensor must have rank >= 2, got shape {list(input_tensor.shape)}")
+    dim = normalize_dim(int(dim), rank)
+    K = _ids_entries(batch_ids)
 
     axes = {
         "dtype": input_tensor.dtype,
@@ -103,27 +115,35 @@ def validate(batch_ids, input_tensor, value_tensor, *, dim=0):
         if all(axes.get(k) == v for k, v in exc.items()):
             raise ExcludedCell(f"g6_indexed_fill: unsupported combination (refinement candidate): {exc}")
 
-    for name, tensor in (("batch_ids", batch_ids), ("value_tensor", value_tensor)):
-        if tensor.dtype != ttnn.uint32:
-            raise ValueError(f"g6_indexed_fill: {name} must be uint32, got {tensor.dtype}")
-        if tensor.layout != ttnn.ROW_MAJOR_LAYOUT:
-            raise ValueError(f"g6_indexed_fill: {name} must be ROW_MAJOR, got {tensor.layout}")
+    if batch_ids.dtype not in (ttnn.uint32, ttnn.int32):
+        raise ValueError(f"g6_indexed_fill: batch_ids must be uint32, got {batch_ids.dtype}")
+    if batch_ids.layout != ttnn.ROW_MAJOR_LAYOUT:
+        raise ValueError(f"g6_indexed_fill: batch_ids must be ROW_MAJOR, got {batch_ids.layout}")
+    if value_tensor.dtype != input_tensor.dtype:
+        raise ValueError(
+            f"g6_indexed_fill: value_tensor dtype {value_tensor.dtype} != input_tensor dtype {input_tensor.dtype}"
+        )
+    if value_tensor.layout != input_tensor.layout:
+        raise ValueError(
+            f"g6_indexed_fill: value_tensor layout {value_tensor.layout} != input_tensor layout {input_tensor.layout}"
+        )
+    if input_tensor.layout == ttnn.TILE_LAYOUT:
+        for name, tensor in (("input_tensor", input_tensor), ("value_tensor", value_tensor)):
+            if list(tensor.tile.tile_shape) != [32, 32]:
+                raise ValueError(f"g6_indexed_fill: {name} tile {tensor.tile.tile_shape} is not 32x32")
 
-    K = int(batch_ids.shape[0])
     if K < 1:
         raise ValueError("g6_indexed_fill: batch_ids must hold at least one entry")
-    if int(value_tensor.shape[0]) != K:
+    input_shape, value_shape = [int(v) for v in input_tensor.shape], [int(v) for v in value_tensor.shape]
+    expected = list(input_shape)
+    expected[dim] = K
+    if value_shape != expected:
         raise ValueError(
-            f"g6_indexed_fill: value_tensor has {int(value_tensor.shape[0])} batches, batch_ids has {K} entries"
+            f"g6_indexed_fill: value_tensor shape {value_shape} must equal input_tensor shape {input_shape} "
+            f"with dim {dim} = {K} (the entries of batch_ids)"
         )
-    input_shape, value_shape = tuple(input_tensor.shape), tuple(value_tensor.shape)
-    if value_shape[1:] != input_shape[1:]:
-        raise ValueError(
-            f"g6_indexed_fill: value_tensor shape {list(value_tensor.shape)} does not match "
-            f"input_tensor shape {list(input_tensor.shape)} beyond dim 0"
-        )
-    if any(int(v) < 1 for v in input_tensor.shape):
-        raise ValueError(f"g6_indexed_fill: every extent of input_tensor must be >= 1, got {list(input_tensor.shape)}")
+    if any(v < 1 for v in input_shape):
+        raise ValueError(f"g6_indexed_fill: every extent of input_tensor must be >= 1, got {input_shape}")
 
     tensors = (("batch_ids", batch_ids), ("input_tensor", input_tensor), ("value_tensor", value_tensor))
     for name, tensor in tensors:
@@ -133,8 +153,55 @@ def validate(batch_ids, input_tensor, value_tensor, *, dim=0):
     for name, tensor in tensors:
         if tensor.device().id() != device_id:
             raise ValueError(f"g6_indexed_fill: {name} is on another device than input_tensor")
-        if not _is_dram_interleaved(tensor):
-            raise ValueError(f"g6_indexed_fill: {name} must be DRAM interleaved, got {tensor.memory_config()}")
+    if batch_ids.memory_config().is_sharded():
+        raise ValueError(f"g6_indexed_fill: batch_ids must be interleaved, got {batch_ids.memory_config()}")
+    return dim
+
+
+# ---------------------------------------------------------------------------
+# Output placement
+# ---------------------------------------------------------------------------
+
+
+def _specless_shard_config(memory_config, input_tensor):
+    """A sharded memory_config given without a shard spec: the populated-shard grid ttnn builds
+    (shards of whole tiles / rows over the compute grid, ROW_MAJOR orientation)."""
+    padded = [int(v) for v in input_tensor.padded_shape]
+    height, width = 1, padded[-1]
+    for v in padded[:-1]:
+        height *= v
+    tile_h, tile_w = (32, 32) if input_tensor.layout == ttnn.TILE_LAYOUT else (1, 1)
+    grid = input_tensor.device().compute_with_storage_grid_size()
+    layout = memory_config.memory_layout
+
+    def split(extent, parts, unit):
+        shard = -(-(-(-extent // parts)) // unit) * unit
+        return shard, -(-extent // shard)
+
+    if layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED:
+        shard_h, cores = split(height, grid.x * grid.y, tile_h)
+        core_set, shape = ttnn.num_cores_to_corerangeset(cores, grid, True), (shard_h, width)
+    elif layout == ttnn.TensorMemoryLayout.WIDTH_SHARDED:
+        shard_w, cores = split(width, grid.x * grid.y, tile_w)
+        core_set, shape = ttnn.num_cores_to_corerangeset(cores, grid, True), (height, shard_w)
+    elif layout == ttnn.TensorMemoryLayout.BLOCK_SHARDED:
+        shard_h, ny = split(height, grid.y, tile_h)
+        shard_w, nx = split(width, grid.x, tile_w)
+        core_set = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(nx - 1, ny - 1))])
+        shape = (shard_h, shard_w)
+    else:
+        raise ValueError(f"g6_indexed_fill: cannot build a shard spec for {memory_config}")
+    spec = ttnn.ShardSpec(core_set, shape, ttnn.ShardOrientation.ROW_MAJOR)
+    return ttnn.MemoryConfig(layout, memory_config.buffer_type, spec)
+
+
+def output_memory_config(input_tensor, memory_config):
+    """ttnn's rule: the input's placement when none is given; a sharded one without a spec gets one."""
+    if memory_config is None:
+        return input_tensor.memory_config()
+    if memory_config.is_sharded() and memory_config.shard_spec is None and memory_config.nd_shard_spec is None:
+        return _specless_shard_config(memory_config, input_tensor)
+    return memory_config
 
 
 # ---------------------------------------------------------------------------
@@ -142,82 +209,32 @@ def validate(batch_ids, input_tensor, value_tensor, *, dim=0):
 # ---------------------------------------------------------------------------
 
 
-def _g6_indexed_fill_impl(
+def _allocate_output(input_tensor, memory_config):
+    return ttnn.allocate_tensor_on_device(
+        ttnn.Shape(list(input_tensor.shape)),
+        input_tensor.dtype,
+        input_tensor.layout,
+        input_tensor.device(),
+        output_memory_config(input_tensor, memory_config),
+    )
+
+
+def g6_indexed_fill(
     batch_ids: ttnn.Tensor,
     input_tensor: ttnn.Tensor,
     value_tensor: ttnn.Tensor,
     *,
+    memory_config: ttnn.MemoryConfig | None = None,
     dim: int = 0,
 ) -> ttnn.Tensor:
-    validate(batch_ids, input_tensor, value_tensor, dim=dim)
-
-    output_tensor = ttnn.allocate_tensor_on_device(
-        ttnn.Shape(list(input_tensor.shape)),
-        ttnn.uint32,
-        ttnn.ROW_MAJOR_LAYOUT,
-        input_tensor.device(),
-        ttnn.DRAM_MEMORY_CONFIG,
-    )
-    descriptor = program_descriptor(batch_ids, input_tensor, value_tensor, output_tensor)
+    dim = validate(batch_ids, input_tensor, value_tensor, dim=dim, memory_config=memory_config)
+    output_tensor = _allocate_output(input_tensor, memory_config)
+    descriptor = program_descriptor(batch_ids, input_tensor, value_tensor, output_tensor, dim)
     return ttnn.generic_op([batch_ids, input_tensor, value_tensor, output_tensor], descriptor)
 
 
-def describe_plan(batch_ids, input_tensor, value_tensor, *, dim=0):
-    """The plan the same call would dispatch (regime, cores, blocks, L1 use, per-core roles)."""
-    validate(batch_ids, input_tensor, value_tensor, dim=dim)
-    return plan_for(batch_ids, input_tensor, value_tensor).describe()
-
-
-# --- ttnn call signature (2026-12-03) ---
-
-def _sig_refuse(op, **given):
-    """ValueError for every argument given a value that is not its default and that this op cannot honour."""
-    bad = {k: v for k, v in given.items() if v is not None}
-    if bad:
-        raise ValueError(f"%s: {', '.join(bad)} not supported (ttnn takes them; this op keeps the input's placement and dtype)" % op)
-
-
-def _sig_same_placement(op, input_tensor, memory_config):
-    """memory_config None or equal to the input's: the placement every one of this op's programs writes."""
-    if memory_config is not None and memory_config != input_tensor.memory_config():
-        raise ValueError(f"{op}: memory_config {memory_config} differs from the input's {input_tensor.memory_config()}: not supported")
-
-def _g6_indexed_fill_strict(batch_ids, input_tensor, value_tensor, *, memory_config=None, dim=0):
-    _sig_same_placement("g6_indexed_fill", input_tensor, memory_config)
-    return _g6_indexed_fill_impl(batch_ids, input_tensor, value_tensor, dim=dim)
-
-
-# --- native fallback (2026-12-03) ---
-import functools as _functools
-
-from ttnn.operations._op_contract import ExcludedCell as _ExcludedCell, UnsupportedAxisValue as _UnsupportedAxisValue
-
-# True: a call this op cannot take (refused before any program is built: unsupported dtype, layout, rank, placement, an argument it does not
-# have, ...) runs ttnn's own indexed_fill and returns what ttnn returns, so the op takes every call ttnn takes. False: the strict contract of the
-# golden suite, a refusal raises (the golden suites and the unit tests of this op set it).
-NATIVE_FALLBACK = True
-FALLBACK_CALLS = 0  # calls that ran ttnn's own op
-_FALLBACK_ERRORS = (_ExcludedCell, _UnsupportedAxisValue, ValueError, TypeError, NotImplementedError, AttributeError, KeyError, IndexError)
-
-def _prefer_native(args, kwargs):
-    return False
-
-
-@_functools.wraps(_g6_indexed_fill_strict)
-def g6_indexed_fill(*args, **kwargs):
-    global FALLBACK_CALLS
-    if not NATIVE_FALLBACK:
-        return _g6_indexed_fill_strict(*args, **kwargs)
-    if _prefer_native(args, kwargs):
-        FALLBACK_CALLS += 1
-        return ttnn.indexed_fill(*args, **kwargs)
-    try:
-        return _g6_indexed_fill_strict(*args, **kwargs)
-    except _FALLBACK_ERRORS:
-        FALLBACK_CALLS += 1
-        return ttnn.indexed_fill(*args, **kwargs)
-    except RuntimeError as exc:  # a refusal of this op's own validation, raised before any program is built
-        if not str(exc).startswith("g6_"):
-            raise
-        FALLBACK_CALLS += 1
-        return ttnn.indexed_fill(*args, **kwargs)
+def describe_plan(batch_ids, input_tensor, value_tensor, *, dim=0, memory_config=None):
+    """The plan the same call would dispatch (path, regime, cores, blocks, L1 use, per-core roles)."""
+    dim = validate(batch_ids, input_tensor, value_tensor, dim=dim, memory_config=memory_config)
+    output_tensor = _allocate_output(input_tensor, memory_config)
+    return plan_for(batch_ids, input_tensor, value_tensor, output_tensor, dim).describe()

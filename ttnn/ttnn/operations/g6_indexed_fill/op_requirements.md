@@ -41,7 +41,7 @@ Revisit if any of these happen:
 - A production shape of more than 32 tiles enters INPUTS or LOOSE_CASES. The first perf lever to file would be the read/write overlap for multi-unit cores: co-tune `staging_budget_bytes` with `max_staging_depth`, catalog `double_buffer`. That is a knob-turn; both knobs already exist in `PLAN_CAPS`.
 - A large-K caller appears. The `ids_mcast` deferred row (scheme-change, multicast helper) and a cheaper `select_block` scan become candidates.
 
-### [ ] Refinement 1 — g6_indexed_fill answers every ttnn.indexed_fill call itself (no native fallback)
+### [x] Refinement 1 — g6_indexed_fill answers every ttnn.indexed_fill call itself (no native fallback)
 
 **Type**: feature
 
@@ -55,3 +55,4 @@ Revisit if any of these happen:
 - The module has no fallback: `grep -n "ttnn\.indexed_fill(" ttnn/ttnn/operations/g6_indexed_fill/*.py` finds no call of the native op, and `NATIVE_FALLBACK` is gone.
 - ttnn's own unit tests that call `ttnn.indexed_fill` pass with the shim that switches `ttnn.indexed_fill` to `g6_indexed_fill` and every call is answered by `g6_indexed_fill` (the shim counts refusals; zero allowed).
 - The A/B against stock on the production scenarios shows no case that was faster before and is slower now; list the cases that tie or lose in the changelog.
+- **Outcome**: done. 72 call forms in `test_g6_indexed_fill_ttnn_calls.py` match ttnn.indexed_fill bit-exactly (values, shape, padded shape, dtype, layout, memory config); ttnn's `test_indexed_fill.py` passes 62/62 with ttnn.indexed_fill switched to g6_indexed_fill (zero refusals; the only raises are the two dim-out-of-bounds checks, where ttnn raises too); golden 11/11. Production A/B: Qwen `[7,1,1,32]` 1.09 → 1.07 µs and Gemma-style `[64,1,1,32]` 1.72 → 1.72 µs (stock 2.15 / 2.31 µs), so both are ties within noise. Non-production forms where g6 is slower than stock: RM HEIGHT_SHARDED `[8,1,1,64]` (0.94 vs 0.72 µs; stock reads the shard in place), RM `[32,1,1,4096]` bf16 (2.78 vs 2.29 µs) and TILE dim=2 `[4,3,8,32]` (3.08 vs 2.87 µs).

@@ -399,3 +399,26 @@ with no kernel change, once TARGET lists the values (a `/golden-tests` action).
 | Ragged tails | last block of a core, last row chunk of a page, the 1-entry ids window at a 4-B offset | runtime extents into the same block operations; tests force each on the rule-9 shape |
 | Values through a narrow path (R5) | a compute-kernel copy or float staging drops bits above 2^24 | no compute kernel; payloads move NoC → L1 → NoC untouched |
 | In-flight transactions at return (BB-03) | a pending write hangs the next program | `noc_async_write_barrier` is the kernel's last act; every read is barriered before use |
+
+## Refinement 1 — every ttnn.indexed_fill call form (no native fallback)
+
+The op answers every call ttnn.indexed_fill takes: any dtype in SUPPORTED, ROW_MAJOR or TILE, rank
+>= 2, `dim` in `[-rank, rank)`, batch_ids `[K]` or `[1, ..., 1, K]`, any placement of each tensor
+(DRAM / L1, interleaved, HEIGHT / WIDTH / BLOCK / ND sharded, either orientation, DRAM sharded) and
+an optional output `memory_config` (none: input_tensor's; sharded without a spec: the populated-shard
+grid ttnn builds). Every tensor is addressed through its `TensorAccessor` page ids. Exactly one
+program per call; `select_path` picks it:
+
+- **pages** (`g6_indexed_fill_dm.cpp`, the Phase-0 kernel generalized): every filled slice is a run of
+  whole pages of one geometry in all three tensors: `dim` above the last two dims, or the
+  second-to-last dim of a ROW_MAJOR tensor, and equal page size in input / value / result. The page
+  grid is read as `[pre, B, R]` (value `[pre, K, R]`); Phase 0 is `pre = 1`. Production
+  (uint32 ROW_MAJOR DRAM, dim 0) is unchanged.
+- **patch** (`g6_indexed_fill_patch.cpp`): everything else. Each core owns a range of result pages;
+  each page starts as input_tensor's page (one NoC read when the geometry matches), the element runs
+  whose index along `dim` has an entry (map built in L1 from batch_ids on the device) are copied from
+  value_tensor pages (one-page cache per source), and the page is written once. TILE runs are face
+  rows (16 elements); dim = last on TILE lists a tile's filled columns once per tile.
+
+Shard-resident inputs are read through their accessor, not consumed zero-copy: none of these
+placements is on a production profile (see changelog for the A/B against stock).

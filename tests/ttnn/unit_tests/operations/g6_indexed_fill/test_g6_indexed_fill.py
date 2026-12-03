@@ -227,16 +227,16 @@ def _refused_call(case, device, ids_dev, x_dev, s_dev):
     zeros = lambda shape: torch.zeros(shape, dtype=torch.int64)
     if case == "dim":
         return lambda: g6_indexed_fill(ids_dev, x_dev, s_dev, dim=1)
-    if case == "dim_negative":
-        return lambda: g6_indexed_fill(ids_dev, x_dev, s_dev, dim=-4)
+    if case == "dim_out_of_range":
+        return lambda: g6_indexed_fill(ids_dev, x_dev, s_dev, dim=-5)
     if case == "value_batches":
         value = to_device(zeros((2, 1, 1, 32)), device)
         return lambda: g6_indexed_fill(ids_dev, x_dev, value, dim=0)
     if case == "value_row_width":
         value = to_device(zeros((1, 1, 1, 64)), device)
         return lambda: g6_indexed_fill(ids_dev, x_dev, value, dim=0)
-    if case == "ids_rank":
-        ids = to_device(zeros((1, 1)), device)
+    if case == "ids_shape":
+        ids = to_device(zeros((2, 1)), device)
         return lambda: g6_indexed_fill(ids, x_dev, s_dev, dim=0)
     if case == "input_dtype":
         x = to_device(zeros(PRODUCTION[1]), device, dtype=ttnn.int32, torch_dtype=torch.int32)
@@ -244,19 +244,19 @@ def _refused_call(case, device, ids_dev, x_dev, s_dev):
     if case == "input_layout":
         x = to_device(zeros(PRODUCTION[1]), device, layout=ttnn.TILE_LAYOUT)
         return lambda: g6_indexed_fill(ids_dev, x, s_dev, dim=0)
-    if case == "input_l1":
-        x = to_device(zeros(PRODUCTION[1]), device, memory_config=ttnn.L1_MEMORY_CONFIG)
-        return lambda: g6_indexed_fill(ids_dev, x, s_dev, dim=0)
     raise ValueError(case)
 
 
 @pytest.mark.parametrize(
     "case",
-    ["dim", "dim_negative", "value_batches", "value_row_width", "ids_rank", "input_dtype", "input_layout", "input_l1"],
+    ["dim", "dim_out_of_range", "value_batches", "value_row_width", "ids_shape", "input_dtype", "input_layout"],
 )
 def test_refusals(device, expect_error, case):
-    """Rule 7: dim other than 0, a tensor that is not uint32 / ROW_MAJOR / DRAM interleaved, and
-    shapes that do not fit together are refused on the host."""
+    """Rule 7: a dim outside [-rank, rank), a value_tensor whose dtype / layout / shape does not fit
+    input_tensor and batch_ids, and a batch_ids that is not one row are refused on the host. (dim=1
+    is refused here because value_tensor [1, 1, 1, 32] does not fit input_tensor [7, 1, 1, 32] along
+    dim 0; every dim, dtype, layout and placement ttnn.indexed_fill takes is accepted, see
+    test_g6_indexed_fill_ttnn_calls.py.)"""
     torch.manual_seed(42)
     _, _, x_dev, s_dev = setup(device, PRODUCTION)
     call = _refused_call(case, device, ids_on_device([3], device), x_dev, s_dev)

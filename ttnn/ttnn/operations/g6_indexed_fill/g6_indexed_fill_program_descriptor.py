@@ -18,6 +18,7 @@ import ttnn
 
 KERNEL_DIR = Path(__file__).parent / "kernels"
 DM_KERNEL = KERNEL_DIR / "g6_indexed_fill_dm.cpp"
+PATCH_KERNEL = KERNEL_DIR / "g6_indexed_fill_patch.cpp"
 
 # Per-core L1 the model leaves to the op (BB-05).
 L1_BOUND_BYTES = 1347776
@@ -63,6 +64,7 @@ class Role:
 
 @dataclass(frozen=True)
 class Plan:
+    pre: int
     B: int
     R: int
     K: int
@@ -88,6 +90,7 @@ class Plan:
 
     def describe(self):
         return {
+            "path": "pages",
             "regime": self.regime,
             "num_cores": self.num_cores,
             "core_ranges": len(self.all_cores.ranges()),
@@ -113,15 +116,12 @@ class Plan:
         }
 
 
-def derive_plan(ids_shape, input_shape, value_shape, grid):
-    """The plan for one call: a pure function of the three shapes, the compute grid and PLAN_CAPS."""
+def derive_plan(pre, B, R, K, page_bytes, grid):
+    """The page-routing plan for one call: a pure function of the page grid [pre, B, R] (value
+    [pre, K, R]), the page size, the compute grid and PLAN_CAPS."""
     caps = PLAN_CAPS
     A = ttnn.get_dram_alignment()
-    B, d1, d2, W = (int(v) for v in input_shape)
-    K = int(ids_shape[0])
-    R = d1 * d2
-    page_bytes = 4 * W
-    P, Q = B * R, K * R
+    P, Q = pre * B * R, pre * K * R
     pages = P + Q
 
     grid_cores = grid.x * grid.y
@@ -174,6 +174,7 @@ def derive_plan(ids_shape, input_shape, value_shape, grid):
     assert unit_begin == units and len(roles) == num_cores
 
     return Plan(
+        pre=pre,
         B=B,
         R=R,
         K=K,
@@ -207,7 +208,79 @@ def _cb(index, page_size, total_size, core_ranges):
     )
 
 
-def _build_program(plan, batch_ids, input_tensor, value_tensor, output_tensor):
+# ---------------------------------------------------------------------------------------------
+# Call geometry: which program serves the call, and its page grids
+# ---------------------------------------------------------------------------------------------
+
+
+def _prod(values):
+    out = 1
+    for v in values:
+        out *= int(v)
+    return out
+
+
+@dataclass(frozen=True)
+class TensorGeom:
+    """One tensor read as (outer, H, W) pages: rows / row segments (ROW_MAJOR) or 32x32 tiles."""
+
+    outer: int
+    H: int
+    W: int
+    pw: int  # ROW_MAJOR: elements per page
+    nwp: int  # ROW_MAJOR: pages per row
+    Ht: int  # TILE: tiles per column
+    Wt: int  # TILE: tiles per row
+    page_bytes: int
+    pages: int
+
+    def page_grid(self, shape, is_tile):
+        """Page-grid extents: the dims before the last two, then the page rows and page columns."""
+        rows, cols = (self.Ht, self.Wt) if is_tile else (self.H, self.nwp)
+        return [int(v) for v in shape[:-2]] + [rows, cols]
+
+    def kernel_args(self):
+        return [self.H, self.W, self.pw, self.nwp, self.Ht, self.Wt]
+
+
+def tensor_geom(tensor):
+    shape, padded = list(tensor.shape), list(tensor.padded_shape)
+    outer, H, W = _prod(shape[:-2]), int(shape[-2]), int(shape[-1])
+    page_bytes = int(tensor.buffer_page_size())
+    if tensor.layout == ttnn.TILE_LAYOUT:
+        Ht, Wt = int(padded[-2]) // 32, int(padded[-1]) // 32
+        return TensorGeom(outer, H, W, 0, 0, Ht, Wt, page_bytes, outer * Ht * Wt)
+    pw = page_bytes // int(tensor.element_size())
+    nwp = _ceil_div(W, pw)
+    return TensorGeom(outer, H, W, pw, nwp, 0, 0, page_bytes, outer * H * nwp)
+
+
+def select_path(input_tensor, value_tensor, output_tensor, dim):
+    """'pages' when every filled slice is a run of whole pages of the same geometry in all three
+    tensors (the page-routing kernel), else 'patch' (the element-patch kernel)."""
+    rank = len(input_tensor.shape)
+    is_tile = input_tensor.layout == ttnn.TILE_LAYOUT
+    gx, gv, gy = (tensor_geom(t) for t in (input_tensor, value_tensor, output_tensor))
+    same_pages = gx.page_bytes == gv.page_bytes == gy.page_bytes and (is_tile or gx.pw == gv.pw == gy.pw)
+    page_dim = dim < rank - 2 or (not is_tile and dim == rank - 2)
+    return "pages" if same_pages and page_dim else "patch"
+
+
+# ---------------------------------------------------------------------------------------------
+# Page-routing program (g6_indexed_fill_dm.cpp)
+# ---------------------------------------------------------------------------------------------
+
+
+def page_plan_for(batch_ids, input_tensor, value_tensor, output_tensor, dim):
+    is_tile = input_tensor.layout == ttnn.TILE_LAYOUT
+    grid_dims = tensor_geom(input_tensor).page_grid(list(input_tensor.shape), is_tile)
+    pre, B, R = _prod(grid_dims[:dim]), int(input_tensor.shape[dim]), _prod(grid_dims[dim + 1 :])
+    K = int(value_tensor.shape[dim])
+    page_bytes = int(output_tensor.buffer_page_size())
+    return derive_plan(pre, B, R, K, page_bytes, input_tensor.device().compute_with_storage_grid_size())
+
+
+def _build_page_program(plan, batch_ids, input_tensor, value_tensor, output_tensor):
     """(kernel descriptor, CB descriptors) of the plan, runtime addresses those of the given tensors."""
     cores = plan.all_cores
     cbs = [
@@ -239,6 +312,138 @@ def _build_program(plan, batch_ids, input_tensor, value_tensor, output_tensor):
         1 if plan.regime == "ids_resident" else 0,
         plan.dram_alignment,
     ]
+    return _kernel(DM_KERNEL, plan, ct_args, batch_ids, input_tensor, value_tensor, output_tensor), cbs
+
+
+# ---------------------------------------------------------------------------------------------
+# Element-patch program (g6_indexed_fill_patch.cpp)
+# ---------------------------------------------------------------------------------------------
+
+CB_INDEX_MAP = 1  # patch program: map[d] = last entry i with ids[i] == d
+CB_SOURCE_PAGES = 2  # patch program: one input_tensor page slot, one value_tensor page slot
+CB_RESULT_PAGE = 3  # patch program: the result page being assembled
+
+
+@dataclass(frozen=True)
+class PatchPlan:
+    mode: int  # 0: dim is one of the leading dims, 1: second-to-last dim, 2: last dim
+    D: int
+    K: int
+    post: int
+    elem_bytes: int
+    slot_bytes: int
+    x_same_geom: bool
+    geoms: tuple  # (x, value, result) TensorGeom
+    units: int  # result pages
+    num_cores: int
+    all_cores: object
+    ids_bytes: int
+    map_bytes: int
+    l1_bytes_per_core: int
+    roles: tuple
+
+    def describe(self):
+        return {
+            "path": "patch",
+            "mode": self.mode,
+            "num_cores": self.num_cores,
+            "units": self.units,
+            "x_same_geom": self.x_same_geom,
+            "l1_bytes_per_core": self.l1_bytes_per_core,
+            "roles": [{"core": r.core, "unit_begin": r.unit_begin, "unit_count": r.unit_count} for r in self.roles],
+        }
+
+
+def patch_plan_for(batch_ids, input_tensor, value_tensor, output_tensor, dim):
+    A = ttnn.get_dram_alignment()
+    rank = len(input_tensor.shape)
+    shape = [int(v) for v in input_tensor.shape]
+    is_tile = input_tensor.layout == ttnn.TILE_LAYOUT
+    gx, gv, gy = (tensor_geom(t) for t in (input_tensor, value_tensor, output_tensor))
+    if dim < rank - 2:
+        mode, post = 0, _prod(shape[dim + 1 : rank - 2])
+    else:
+        mode, post = (1 if dim == rank - 2 else 2), 1
+    D, K = shape[dim], int(value_tensor.shape[dim])
+    x_same_geom = gx.page_bytes == gy.page_bytes and (is_tile or gx.pw == gy.pw)
+    slot_bytes = _align_up(max(gx.page_bytes, gv.page_bytes, gy.page_bytes), A)
+    ids_bytes = _align_up(4 * K, A)
+    map_bytes = _align_up(4 * D, A)
+    l1_bytes_per_core = ids_bytes + map_bytes + 3 * slot_bytes
+    if l1_bytes_per_core > L1_BOUND_BYTES:
+        raise ValueError(f"g6_indexed_fill: plan needs {l1_bytes_per_core} B of L1 per core (bound {L1_BOUND_BYTES})")
+
+    grid = input_tensor.device().compute_with_storage_grid_size()
+    caps = PLAN_CAPS
+    cores_cap = grid.x * grid.y if caps["max_work_cores"] is None else min(grid.x * grid.y, caps["max_work_cores"])
+    core_set = ttnn.num_cores_to_corerangeset(cores_cap, grid, True)
+    units = gy.pages
+    num_cores, all_cores, group_1, group_2, n1, n2 = ttnn.split_work_to_cores(core_set, units, True)
+    roles, begin = [], 0
+    for group, per_core in ((group_1, n1), (group_2, n2)):
+        if per_core == 0:
+            continue
+        for core in ttnn.corerange_to_cores(group, None, True):
+            roles.append(Role((core.x, core.y), begin, per_core, 0, 0))
+            begin += per_core
+    assert begin == units and len(roles) == num_cores
+    return PatchPlan(
+        mode=mode,
+        D=D,
+        K=K,
+        post=post,
+        elem_bytes=int(input_tensor.element_size()),
+        slot_bytes=slot_bytes,
+        x_same_geom=x_same_geom,
+        geoms=(gx, gv, gy),
+        units=units,
+        num_cores=num_cores,
+        all_cores=all_cores,
+        ids_bytes=ids_bytes,
+        map_bytes=map_bytes,
+        l1_bytes_per_core=l1_bytes_per_core,
+        roles=tuple(roles),
+    )
+
+
+def _build_patch_program(plan, batch_ids, input_tensor, value_tensor, output_tensor):
+    cores = plan.all_cores
+    cbs = [
+        _cb(CB_BATCH_IDS, plan.ids_bytes, plan.ids_bytes, cores),
+        _cb(CB_INDEX_MAP, plan.map_bytes, plan.map_bytes, cores),
+        _cb(CB_SOURCE_PAGES, plan.slot_bytes, 2 * plan.slot_bytes, cores),
+        _cb(CB_RESULT_PAGE, plan.slot_bytes, plan.slot_bytes, cores),
+    ]
+    gx, gv, gy = plan.geoms
+    ct_args = [
+        CB_BATCH_IDS,
+        CB_INDEX_MAP,
+        CB_SOURCE_PAGES,
+        CB_RESULT_PAGE,
+        1 if input_tensor.layout == ttnn.TILE_LAYOUT else 0,
+        plan.elem_bytes,
+        plan.mode,
+        plan.D,
+        plan.K,
+        plan.post,
+        ttnn.get_dram_alignment(),
+        plan.slot_bytes,
+        gy.page_bytes,
+        1 if plan.x_same_geom else 0,
+        *gx.kernel_args(),
+        *gv.kernel_args(),
+        *gy.kernel_args(),
+    ]
+    return _kernel(PATCH_KERNEL, plan, ct_args, batch_ids, input_tensor, value_tensor, output_tensor), cbs
+
+
+# ---------------------------------------------------------------------------------------------
+# Shared: kernel descriptor, descriptor cache
+# ---------------------------------------------------------------------------------------------
+
+
+def _kernel(source, plan, ct_args, batch_ids, input_tensor, value_tensor, output_tensor):
+    ct_args = list(ct_args)
     for tensor in (batch_ids, input_tensor, value_tensor, output_tensor):
         ct_args.extend(ttnn.TensorAccessorArgs(tensor).get_compile_time_args())
 
@@ -248,14 +453,13 @@ def _build_program(plan, batch_ids, input_tensor, value_tensor, output_tensor):
         x, y = role.core
         rt_args[x][y] = addresses + [role.unit_begin, role.unit_count]
 
-    kernel = ttnn.KernelDescriptor(
-        kernel_source=str(DM_KERNEL),
-        core_ranges=cores,
+    return ttnn.KernelDescriptor(
+        kernel_source=str(source),
+        core_ranges=plan.all_cores,
         compile_time_args=ct_args,
         runtime_args=rt_args,
         config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
     )
-    return kernel, cbs
 
 
 def _addresses(batch_ids, input_tensor, value_tensor, output_tensor):
@@ -267,12 +471,14 @@ def _addresses(batch_ids, input_tensor, value_tensor, output_tensor):
     ]
 
 
-def _cache_key(device, batch_ids, input_tensor, value_tensor):
-    tensors = (batch_ids, input_tensor, value_tensor)
+def _cache_key(device, batch_ids, input_tensor, value_tensor, output_tensor, dim):
+    tensors = (batch_ids, input_tensor, value_tensor, output_tensor)
     grid = device.compute_with_storage_grid_size()
     return (
         device.id(),
         (grid.x, grid.y),
+        dim,
+        tuple(tuple(int(v) for v in t.padded_shape) for t in tensors),
         tuple(tuple(int(v) for v in t.shape) for t in tensors),
         tuple(t.dtype for t in tensors),
         tuple(t.layout for t in tensors),
@@ -305,24 +511,21 @@ class _Program:
 _PROGRAM_CACHE = {}
 
 
-def plan_for(batch_ids, input_tensor, value_tensor):
-    device = input_tensor.device()
-    return derive_plan(
-        tuple(batch_ids.shape),
-        tuple(input_tensor.shape),
-        tuple(value_tensor.shape),
-        device.compute_with_storage_grid_size(),
-    )
+def plan_for(batch_ids, input_tensor, value_tensor, output_tensor, dim):
+    if select_path(input_tensor, value_tensor, output_tensor, dim) == "pages":
+        return page_plan_for(batch_ids, input_tensor, value_tensor, output_tensor, dim)
+    return patch_plan_for(batch_ids, input_tensor, value_tensor, output_tensor, dim)
 
 
-def program_descriptor(batch_ids, input_tensor, value_tensor, output_tensor):
+def program_descriptor(batch_ids, input_tensor, value_tensor, output_tensor, dim):
     """The ProgramDescriptor of this call. A repeat key reuses the built program and patches only the
     four buffer addresses in every core's runtime args."""
-    key = _cache_key(input_tensor.device(), batch_ids, input_tensor, value_tensor)
+    key = _cache_key(input_tensor.device(), batch_ids, input_tensor, value_tensor, output_tensor, dim)
     program = _PROGRAM_CACHE.get(key)
     if program is None:
-        plan = plan_for(batch_ids, input_tensor, value_tensor)
-        kernel, cbs = _build_program(plan, batch_ids, input_tensor, value_tensor, output_tensor)
+        plan = plan_for(batch_ids, input_tensor, value_tensor, output_tensor, dim)
+        build = _build_page_program if isinstance(plan, Plan) else _build_patch_program
+        kernel, cbs = build(plan, batch_ids, input_tensor, value_tensor, output_tensor)
         program = _Program(plan, kernel, cbs)
         _PROGRAM_CACHE[key] = program
     return program.descriptor_for(batch_ids, input_tensor, value_tensor, output_tensor)

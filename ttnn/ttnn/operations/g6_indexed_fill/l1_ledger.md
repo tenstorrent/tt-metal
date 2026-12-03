@@ -63,3 +63,18 @@ write **896 B**, cross-core **0 B**. Transactions: 8 ids reads + 8 page reads + 
 > not bandwidth (~23 transfers of ≤ 128 B, tensix.md), and both savings put a serial hop (ids →
 > chosen load; injector → multicast → semaphore) on every core's critical path for under 600 B;
 > each half is its own `deferred` regime row with the structure that keeps it reachable.
+
+## Element-patch program (`g6_indexed_fill_patch.cpp`, Refinement 1)
+
+Serves the calls whose filled slices are not whole pages (dim = last; dim = second-to-last on TILE;
+input / value / result pages of different geometry). One data-movement kernel `patch`, no compute,
+no CB credit (ordering by NoC barriers). `S = align_up(max(page bytes of x, value, result), A)`.
+
+| CB | Capacity (pages) | Live set | Axis accounting | Page format | Producer | Consumer | Lifetime | Shares with / why not |
+|----|------------------|----------|-----------------|-------------|----------|----------|----------|-----------------------|
+| `cb_batch_ids` (0) | 1 page of `align_up(4K, A)` | the K entries | `{page: streams, K: spans}` | UInt32, dataflow-only | patch (NoC read) | patch (map build) | kernel start only | could alias `cb_index_map`'s tail, not done: both are live while the map is built |
+| `cb_index_map` (1) | 1 page of `align_up(4D, A)` | `D` words: last entry per index along dim | `{page: streams, D: spans}` | UInt32, dataflow-only | patch (RISC stores) | patch (RISC loads per row / column) | whole kernel | none: read for every result page |
+| `cb_source_pages` (2) | 2 pages of `S` | one input page + one value page (one-page cache each) | `{page: 1 per source}` | raw bytes, dataflow-only | patch (NoC read) | patch (RISC element copies) | one cached page each, replaced on a miss | none: element runs of both sources are copied into the same result page |
+| `cb_result_page` (3) | 1 page of `S` | the result page being assembled | `{page: 1}` | raw bytes, dataflow-only | patch (NoC read of x's page + RISC copies) | patch (NoC write) | one result page; flushed before the next page reuses it | cannot pack into the destination: the result may be in DRAM; one slot because this path is not on any production profile |
+
+Total: `align_up(4K, A) + align_up(4D, A) + 3S` (checked against `L1_BOUND_BYTES` in `patch_plan_for`).

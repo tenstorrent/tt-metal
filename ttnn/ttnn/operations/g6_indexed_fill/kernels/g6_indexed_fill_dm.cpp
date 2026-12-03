@@ -3,14 +3,20 @@
 
 // g6_indexed_fill: the op's only kernel (one data-movement kernel per core, no compute kernel).
 //
+// The tensors are read as page grids [pre, B, R] (input/result) and [pre, K, R] (value): B is the
+// extent of the filled dim, pre the product of the page-grid extents before it, R the pages after it
+// (dim 0 of a row-major [B, d1, d2, W] tensor: pre = 1, R = d1*d2). Any page geometry works (rows,
+// row segments of a sharded tensor, tiles) as long as all three tensors share it.
+//
 // A core owns the contiguous work-unit range [unit_begin, unit_begin + unit_count). Unit
 // u = page_idx * row_chunks_per_page + c names chunk c of page page_idx, where pages
-// [0, P) are input_tensor pages and pages [P, P + K*R) are value_tensor pages. Every source chunk is
+// [0, P) are input_tensor pages and pages [P, P + pre*K*R) are value_tensor pages. Every source chunk is
 // loaded unconditionally (the loads need no index, so they are issued in the shadow of the ids
 // read), then select_block decides each unit's destination page from batch_ids, then store_block
 // writes every kept unit exactly once:
-//   x unit, batch b = page_idx / R : SKIP if any ids[j] == b, else page page_idx
-//   value unit, entry i, row r      : SKIP if ids[i] >= B or a later ids[j] == ids[i], else page ids[i]*R + r
+//   x unit, slab s = page_idx / R = p*B + b : SKIP if any ids[j] == b, else page page_idx
+//   value unit, slab sv = p*K + i, row r    : SKIP if ids[i] >= B or a later ids[j] == ids[i],
+//                                             else page (p*B + ids[i])*R + r
 // so every result page-chunk has exactly one writer across the grid and duplicates resolve to the
 // largest i. batch_ids is read on the device in every run; no position is ever an argument.
 //
@@ -140,10 +146,11 @@ void kernel_main() {
             }
         }
 
-        const uint32_t b_lo = has_x ? (first / row_chunks_per_page) / R : 0;
-        const uint32_t b_hi = has_x ? ((x_end - 1) / row_chunks_per_page) / R : 0;
-        const uint32_t i_lo = has_v ? (v_first / row_chunks_per_page - P) / R : 0;
-        const uint32_t i_hi = has_v ? ((end - 1) / row_chunks_per_page - P) / R : 0;
+        // x slabs [s_lo, s_hi] and value slabs [sv_lo, sv_hi] the block touches.
+        const uint32_t s_lo = has_x ? (first / row_chunks_per_page) / R : 0;
+        const uint32_t s_hi = has_x ? ((x_end - 1) / row_chunks_per_page) / R : 0;
+        const uint32_t sv_lo = has_v ? (v_first / row_chunks_per_page - P) / R : 0;
+        const uint32_t sv_hi = has_v ? ((end - 1) / row_chunks_per_page - P) / R : 0;
 
         for (uint32_t window = 0; window < ids_chunks; ++window) {
             uint32_t entries_l1 = resident_window_l1;
@@ -159,21 +166,32 @@ void kernel_main() {
             if (has_x) {
                 for (uint32_t j = j0; j < j1; ++j) {
                     const uint32_t t = ids[j - j0];
-                    if (t < b_lo || t > b_hi) {
+                    if (t >= B) {
                         continue;
                     }
-                    const uint32_t u_lo = max_u32(t * R * row_chunks_per_page, first);
-                    const uint32_t u_hi = min_u32((t + 1) * R * row_chunks_per_page, x_end);
-                    for (uint32_t u = u_lo; u < u_hi; ++u) {
-                        dest[u - first] = SKIP;
+                    for (uint32_t p = s_lo / B; p <= s_hi / B; ++p) {
+                        const uint32_t s = p * B + t;
+                        if (s < s_lo || s > s_hi) {
+                            continue;
+                        }
+                        const uint32_t u_lo = max_u32(s * R * row_chunks_per_page, first);
+                        const uint32_t u_hi = min_u32((s + 1) * R * row_chunks_per_page, x_end);
+                        for (uint32_t u = u_lo; u < u_hi; ++u) {
+                            dest[u - first] = SKIP;
+                        }
                     }
                 }
             }
 
             if (has_v) {
-                for (uint32_t i = i_lo; i <= i_hi && i < j1; ++i) {
-                    const uint32_t u_lo = max_u32((P + i * R) * row_chunks_per_page, v_first);
-                    const uint32_t u_hi = min_u32((P + (i + 1) * R) * row_chunks_per_page, end);
+                for (uint32_t sv = sv_lo; sv <= sv_hi; ++sv) {
+                    const uint32_t p = sv / K;
+                    const uint32_t i = sv - p * K;
+                    if (i >= j1) {
+                        continue;
+                    }
+                    const uint32_t u_lo = max_u32((P + sv * R) * row_chunks_per_page, v_first);
+                    const uint32_t u_hi = min_u32((P + (sv + 1) * R) * row_chunks_per_page, end);
                     uint32_t t;
                     uint32_t later_from;
                     if (i < j0) {
@@ -182,7 +200,7 @@ void kernel_main() {
                         if (d == SKIP) {
                             continue;
                         }
-                        t = d / R;
+                        t = (d / R) % B;
                         later_from = j0;
                     } else {
                         t = ids[i - j0];
@@ -192,7 +210,7 @@ void kernel_main() {
                         later_from = i + 1;
                         uint32_t page = u_lo / row_chunks_per_page;
                         uint32_t c = u_lo - page * row_chunks_per_page;
-                        const uint32_t dest_base = t * R - (P + i * R);
+                        const uint32_t dest_base = (p * B + t) * R - (P + sv * R);
                         for (uint32_t u = u_lo; u < u_hi; ++u) {
                             dest[u - first] = dest_base + page;
                             if (++c == row_chunks_per_page) {
