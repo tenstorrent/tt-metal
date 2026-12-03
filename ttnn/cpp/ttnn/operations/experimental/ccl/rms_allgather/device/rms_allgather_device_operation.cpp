@@ -233,20 +233,14 @@ tt::tt_metal::TensorSpec RMSAllGatherDeviceOperation::compute_output_specs(
     }
 
     auto output_shape = input_tensor.logical_shape();
+    // Resharding changes storage capacity, not the tensor extent consumed by downstream operations.
     auto output_padded_shape = input_tensor.padded_shape();
 
-    // This runs before validate_on_program_cache_miss (create_output_tensors is called ahead of validation in
-    // device_operation::launch), so guard the dereference here too rather than relying on the check in validate.
+    // Output allocation precedes validate_on_program_cache_miss, so reject unsupported memory configs here.
     TT_FATAL(
         args.output_mem_config.shard_spec().has_value(),
         "fused_rms_minimal requires a sharded output memory config (width-sharded in L1); an interleaved output "
         "memory config is not supported.");
-    auto output_shard_spec = args.output_mem_config.shard_spec().value();
-    auto input_shard_spec = input_tensor.shard_spec().value();
-    if (output_shard_spec != input_shard_spec) {
-        output_padded_shape[3] = output_shard_spec.shape[1] * output_shard_spec.num_cores();
-    }
-
     auto mem_config = args.output_mem_config;
 
     return tt::tt_metal::TensorSpec(
