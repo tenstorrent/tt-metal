@@ -109,10 +109,6 @@ constexpr bool repeats_source_row(const mv::Span<Source, Destination> span)
     }
 }
 
-// A four-row move into SrcA or SrcB must land on a row divisible by four.
-template <typename Destination>
-inline constexpr bool needs_aligned_target = !std::is_same_v<Destination, mv::Dst>;
-
 inline constexpr std::size_t MaxRunInstructions = 64;
 
 struct Block
@@ -129,8 +125,10 @@ struct Plan
 };
 
 /**
- * Split a run into the fewest instructions: big blocks wherever one fits, single rows only to reach an aligned
- * target row or for the remainder. A row broadcast always moves eight rows per instruction.
+ * Split a run into the fewest instructions: big blocks wherever one fits, single rows only to reach aligned rows or
+ * for the remainder. A block move aligns both of its rows down to the block size, so a block is used only where the
+ * source and target rows are both multiples of it. A row broadcast always moves eight rows per instruction and
+ * re-reads one source row, so only its target row matters.
  */
 template <typename Source, typename Destination>
 constexpr Plan plan(const mv::Span<Source, Destination> span)
@@ -141,7 +139,7 @@ constexpr Plan plan(const mv::Span<Source, Destination> span)
     std::uint32_t offset      = 0;
     while (offset < total && p.count < MaxRunInstructions)
     {
-        const bool aligned       = !needs_aligned_target<Destination> || (span.to_row + offset) % big == 0u;
+        const bool aligned       = (repeats_source_row(span) || (span.from_row + offset) % big == 0u) && (span.to_row + offset) % big == 0u;
         const std::uint32_t rows = (total - offset >= big && aligned) || repeats_source_row(span) ? big : 1u;
         p.blocks[p.count++]      = Block {offset, rows};
         offset += rows;
@@ -184,11 +182,11 @@ inline __attribute__((always_inline)) void move_run(std::index_sequence<I...>)
 /**
  * @brief Issue a compile-time run of row moves.
  *
- * A hal::move::Span is a contiguous run split into the fewest
- * instructions: blocks of eight (MOVA2D, MOVB2D row broadcast) or four rows wherever one fits, single rows only to
- * reach a four-aligned SrcA/SrcB target or for the remainder; 11 rows into SrcB row 16 are 4 + 4 + 1 + 1 + 1. Every
- * instruction of a run uses address_modifier except the last, which uses final_address_modifier. A Strided run is
- * one instruction per step.
+ * A hal::move::Span is a contiguous run split into the fewest instructions: blocks of eight (MOVA2D, MOVB2D row
+ * broadcast) or four rows wherever one fits, single rows only to reach rows aligned to the block size on both sides
+ * or for the remainder; 11 rows from Dst row 0 into SrcB row 16 are 4 + 4 + 1 + 1 + 1. Every instruction of a run
+ * uses address_modifier except the last, which uses final_address_modifier. A Strided run is one instruction per
+ * step.
  */
 template <auto Options>
 inline __attribute__((always_inline)) void move()
