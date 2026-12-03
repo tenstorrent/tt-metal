@@ -12,12 +12,12 @@
 #include <optional>
 #include <unordered_map>
 
-#include <tt-metalium/circular_buffer_constants.h>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_constants.h>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include "ttnn/operations/math.hpp"
 
 using uint32_t = std::uint32_t;
@@ -217,7 +217,7 @@ tt::tt_metal::ProgramDescriptor GroupNormDeviceOperation::GroupNormMcastProgramF
 
     const bool equal_batches_per_core = geometry.equal_batches_per_core;
 
-    uint32_t per_core_N_bytes_padded = tt::round_up(per_core_N * datum_size_bytes, output.buffer()->alignment());
+    uint32_t per_core_N_bytes_padded = tt::round_up(per_core_N * datum_size_bytes, output.mesh_buffer().alignment());
     bool reader_repack_output = (per_core_N % tile_width) != 0;
     bool tilize_in = a.layout() == Layout::ROW_MAJOR;
     bool untilize_out = output.layout() == Layout::ROW_MAJOR;
@@ -367,7 +367,7 @@ tt::tt_metal::ProgramDescriptor GroupNormDeviceOperation::GroupNormMcastProgramF
     std::vector<CoreCoord> core_coords = grid_to_cores(num_cores, num_actual_cols, num_actual_rows, row_wise);
     std::vector<CoreCoord> virtual_core_coords = grid_to_cores(num_cores, num_virtual_cols, num_virtual_rows, row_wise);
     if ((device->arch() == tt::ARCH::BLACKHOLE || device->arch() == tt::ARCH::WORMHOLE_B0) && use_welford &&
-        !sfpu_two_pass_l1_replay && a.layout() == Layout::TILE && a.buffer()->buffer_type() == BufferType::DRAM &&
+        !sfpu_two_pass_l1_replay && a.layout() == Layout::TILE && a.memory_config().buffer_type() == BufferType::DRAM &&
         per_core_Nt == 1 && num_actual_cols == num_virtual_cols && num_virtual_cols == device->num_dram_channels() &&
         Wt == num_virtual_cols && detail::preferred_noc_for_dram_read(device->arch()) == NOC::NOC_0) {
         // Each virtual column reads one DRAM bank. Keep NoC0 responses near their
@@ -1165,18 +1165,30 @@ tt::tt_metal::ProgramDescriptor GroupNormDeviceOperation::GroupNormMcastProgramF
     auto ex_global_desc = CBDescriptor{
         .total_size = ex_global_CB_size,
         .core_ranges = all_cores,
-        .format_descriptors =
-            {{CBFormatDescriptor{
-                  .buffer_index = static_cast<uint8_t>(ex_global_cb_index),
-                  .data_format = cb_data_format,
-                  .page_size = single_tile_size,
-              },
-              CBFormatDescriptor{
-                  .buffer_index = static_cast<uint8_t>(ex_cb_index),
-                  .data_format = cb_data_format,
-                  .page_size = single_tile_size,
-              }}},
+        .format_descriptors = {{CBFormatDescriptor{
+            .buffer_index = static_cast<uint8_t>(ex_global_cb_index),
+            .data_format = cb_data_format,
+            .page_size = single_tile_size,
+        }}},
     };
+    // ex / ex2: the mcast sender's compute writes the combined statistic here, and its reader copies
+    // it into ex_global / ex2_global (locally and to the receivers). They need their own memory so the
+    // reader can be the global buffers' only filler on every core. Welford never touches c_9, so it
+    // stays on ex_global's allocation there.
+    const CBFormatDescriptor ex_format{
+        .buffer_index = static_cast<uint8_t>(ex_cb_index),
+        .data_format = cb_data_format,
+        .page_size = single_tile_size,
+    };
+    if (use_welford) {
+        ex_global_desc.format_descriptors.push_back(ex_format);
+    } else {
+        desc.cbs.push_back(CBDescriptor{
+            .total_size = single_tile_size,
+            .core_ranges = all_cores,
+            .format_descriptors = {{ex_format}},
+        });
+    }
     if (fp32_sfpu_normalizer) {
         ex_global_desc.format_descriptors.push_back(CBFormatDescriptor{
             .buffer_index = static_cast<uint8_t>(cb_ex_global_fp32_index),
@@ -1191,17 +1203,20 @@ tt::tt_metal::ProgramDescriptor GroupNormDeviceOperation::GroupNormMcastProgramF
         desc.cbs.push_back(CBDescriptor{
             .total_size = ex2_global_CB_size,
             .core_ranges = all_cores,
-            .format_descriptors =
-                {{CBFormatDescriptor{
-                      .buffer_index = static_cast<uint8_t>(ex2_global_cb_index),
-                      .data_format = cb_data_format,
-                      .page_size = single_tile_size,
-                  },
-                  CBFormatDescriptor{
-                      .buffer_index = static_cast<uint8_t>(ex2_cb_index),
-                      .data_format = cb_data_format,
-                      .page_size = single_tile_size,
-                  }}},
+            .format_descriptors = {{CBFormatDescriptor{
+                .buffer_index = static_cast<uint8_t>(ex2_global_cb_index),
+                .data_format = cb_data_format,
+                .page_size = single_tile_size,
+            }}},
+        });
+        desc.cbs.push_back(CBDescriptor{
+            .total_size = single_tile_size,
+            .core_ranges = all_cores,
+            .format_descriptors = {{CBFormatDescriptor{
+                .buffer_index = static_cast<uint8_t>(ex2_cb_index),
+                .data_format = cb_data_format,
+                .page_size = single_tile_size,
+            }}},
         });
     }
 

@@ -4,7 +4,7 @@
 
 #include "prefetch.hpp"
 
-#include <tt_metal.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include "impl/buffers/semaphore.hpp"
 #include <map>
 #include <span>
@@ -14,13 +14,13 @@
 
 #include <tt_stl/assert.hpp>
 #include "dispatch/command_queue_common.hpp"
-#include "device.hpp"
+#include "tt-metalium/mesh/legacy/device.hpp"
 #include "dispatch.hpp"
 #include "dispatch/kernel_config/fd_kernel.hpp"
 #include "dispatch/dispatch_settings.hpp"
 #include "dispatch/kernel_config/relay_mux.hpp"
 #include "dispatch_s.hpp"
-#include "hal_types.hpp"
+#include <tt-metalium/vocabulary/hal_types.hpp>
 #include "impl/context/context_descriptor.hpp"
 #include "impl/debug/inspector/inspector.hpp"
 #include <tt-umd/types/core_coordinates.hpp>
@@ -99,16 +99,10 @@ void PrefetchKernel::GenerateStaticConfigs() {
         my_dispatch_constants.get_device_command_queue_addr(CommandQueueDeviceAddrType::DISPATCH_TELEMETRY, cq_id_);
 
     if (static_config_.is_h_variant.value() && this->static_config_.is_d_variant.value()) {
-        bool is_mock = descriptor_.cluster().is_mock_or_emulated();
         uint32_t cq_start = my_dispatch_constants.get_host_command_queue_addr(CommandQueueHostAddrType::UNRESERVED);
-        uint32_t cq_size = is_mock ? 0x10000 : device_->sysmem_manager().get_cq_size();
-        uint32_t command_queue_start_addr =
-            device_->sysmem_manager().is_dram_backed()
-                ? get_absolute_cq_offset(
-                      channel, cq_id_, cq_size, device_->sysmem_manager().get_dram_region_base_addr())
-                : get_absolute_cq_offset(channel, cq_id_, cq_size);
+        uint32_t command_queue_start_addr = device_->sysmem_manager().backing().cq_base_addr(cq_id_, channel);
         uint32_t issue_queue_start_addr = command_queue_start_addr + cq_start;
-        uint32_t issue_queue_size = is_mock ? 0x10000 : device_->sysmem_manager().get_issue_queue_size(cq_id_);
+        uint32_t issue_queue_size = device_->sysmem_manager().get_issue_queue_size(cq_id_);
 
         static_config_.my_downstream_cb_sem_id = tt::tt_metal::CreateSemaphore(
             *program_, logical_core_, my_dispatch_constants.dispatch_buffer_pages(), GetCoreType());
@@ -159,12 +153,7 @@ void PrefetchKernel::GenerateStaticConfigs() {
         // PREFETCH_H services a remote chip, and so has a different channel
         channel = descriptor_.cluster().get_assigned_channel_for_device(servicing_device_id_);
         uint32_t cq_start = my_dispatch_constants.get_host_command_queue_addr(CommandQueueHostAddrType::UNRESERVED);
-        uint32_t cq_size = device_->sysmem_manager().get_cq_size();
-        uint32_t command_queue_start_addr =
-            device_->sysmem_manager().is_dram_backed()
-                ? get_absolute_cq_offset(
-                      channel, cq_id_, cq_size, device_->sysmem_manager().get_dram_region_base_addr())
-                : get_absolute_cq_offset(channel, cq_id_, cq_size);
+        uint32_t command_queue_start_addr = device_->sysmem_manager().backing().cq_base_addr(cq_id_, channel);
         uint32_t issue_queue_start_addr = command_queue_start_addr + cq_start;
         uint32_t issue_queue_size = device_->sysmem_manager().get_issue_queue_size(cq_id_);
 
@@ -540,7 +529,7 @@ void PrefetchKernel::CreateKernel() {
     }
 
     if (device_->sysmem_manager().is_dram_backed()) {
-        defines["DRAM_BACKED_CQ_BANK_ID"] = std::to_string(device_->sysmem_manager().get_dram_region_bank_id());
+        defines["DRAM_BACKED_CQ_BANK_ID"] = std::to_string(CqBacking::kDramBankId);
     }
 
     // Runtime args offsets
