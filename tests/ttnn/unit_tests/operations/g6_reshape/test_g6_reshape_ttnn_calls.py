@@ -204,6 +204,8 @@ FORMS = [
         {"padded_shape": (96, 32)},
     ),
     ("relabel-1x90", (32, 96), FP32, TILE, DRAM, [(1, 90)], {"padded_shape": (32, 96)}),
+    # (16, 32) tiles (test_matmul_reuse_height_sharded_in0_ktile_padding_tile_height_16): the relabel keeps the tile.
+    ("relabel-tile16", (2, 1, 32, 64), BF16, TILE, DRAM, [(2, 1, 32, 46)], {"padded_shape": (2, 1, 32, 64)}),
     # ttnn.Shape that shrinks the volume (test_reshape_codegen_view_on_larger_buffer): native's prefix view.
     ("prefix-b1", (1, 128, 1024), BF16, TILE, DRAM, [("Shape", [1, 64, 1024])], {}),
     ("prefix-b2", (2, 128, 1024), BF16, TILE, DRAM, [("Shape", [2, 64, 1024])], {}),
@@ -328,12 +330,12 @@ def _source(shape, dtype):
     return torch.randn(shape, dtype=torch.float32).to(_TORCH[dtype])
 
 
-def _input(device, shape, dtype, layout, placement):
+def _input(device, shape, dtype, layout, placement, tile=None):
     source = _source(shape, dtype)
     if placement == HOST:
         return ttnn.from_torch(source, dtype=dtype, layout=layout)
     mc = placement() if callable(placement) else placement
-    return ttnn.from_torch(source, dtype=dtype, layout=layout, device=device, memory_config=mc)
+    return ttnn.from_torch(source, dtype=dtype, layout=layout, device=device, memory_config=mc, tile=tile)
 
 
 def _args(args):
@@ -357,6 +359,8 @@ def _same(got, ref, padded):
     assert list(got.shape) == list(ref.shape)
     assert list(got.padded_shape) == list(ref.padded_shape)
     assert got.dtype == ref.dtype and got.layout == ref.layout
+    if ref.layout == TILE:
+        assert list(got.tile.tile_shape) == list(ref.tile.tile_shape)
     assert got.storage_type() == ref.storage_type()
     if ref.storage_type() == ttnn.StorageType.DEVICE:
         assert got.memory_config() == ref.memory_config(), f"{got.memory_config()} != {ref.memory_config()}"
@@ -374,7 +378,7 @@ def _same(got, ref, padded):
 @pytest.mark.parametrize("form", FORMS, ids=[f[0] for f in FORMS])
 def test_ttnn_call_form_matches_native(device, form):
     name, in_shape, dtype, layout, placement, args, kwargs = form
-    x = _input(device, in_shape, dtype, layout, placement)
+    x = _input(device, in_shape, dtype, layout, placement, ttnn.Tile((16, 32)) if "tile16" in name else None)
     args, kwargs = _args(args), _kwargs(kwargs)
     ref = ttnn.reshape(x, *args, **kwargs)
     got = g6_reshape(x, *args, **kwargs)
