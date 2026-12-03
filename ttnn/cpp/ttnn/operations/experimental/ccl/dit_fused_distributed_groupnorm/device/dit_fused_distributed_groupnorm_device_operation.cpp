@@ -261,7 +261,8 @@ Tensor dit_fused_distributed_groupnorm(
     std::optional<DeviceComputeKernelConfig> compute_kernel_config,
     const std::optional<Tensor>& persistent_output_buffer,
     std::optional<tt::tt_metal::SubDeviceId> subdevice_id,
-    const std::optional<ttnn::operations::unary::UnaryWithParam>& fused_activation) {
+    const std::optional<ttnn::operations::unary::UnaryWithParam>& fused_activation,
+    float padded_to_real_ratio) {
     using OperationType = ttnn::experimental::prim::DitFusedDistributedGroupnormDeviceOperation;
 
     const auto arch = mesh_device.arch();
@@ -273,6 +274,7 @@ Tensor dit_fused_distributed_groupnorm(
     auto kernel_config_val =
         init_device_compute_kernel_config(arch, compute_kernel_config, math_fidelity, false, true, false);
 
+    TT_FATAL(padded_to_real_ratio >= 1.0f, "padded_to_real_ratio ({}) must be at least 1", padded_to_real_ratio);
     auto operation_attributes = OperationType::operation_attributes_t{
         .eps = epsilon,
         .num_groups = static_cast<uint32_t>(num_groups),
@@ -280,6 +282,7 @@ Tensor dit_fused_distributed_groupnorm(
         .compute_kernel_config = kernel_config_val,
         .fused_activation = fused_activation,
         .gathers = ttnn::experimental::prim::gn_make_gathers(input_tensor, cluster_axes, topology),
+        .padded_to_real_ratio = padded_to_real_ratio,
         .global_semaphores = multi_device_global_semaphore,
         .sub_device_id = subdevice_id,
     };

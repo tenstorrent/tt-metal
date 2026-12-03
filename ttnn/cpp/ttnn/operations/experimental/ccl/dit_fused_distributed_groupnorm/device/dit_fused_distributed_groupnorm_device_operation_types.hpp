@@ -39,6 +39,10 @@ struct DitFusedDistributedGroupnormParams {
     // stats gathered so far over its axis, so after the last every device has
     // the stats of all of them. Empty: local, no fabric.
     std::vector<DitFusedDistributedGroupnormGather> gathers;
+    // Padded / real element count of a group over the mesh, for input whose
+    // spatial extent the caller padded with zeros. 1 means no such padding. It
+    // reaches the kernels as a runtime arg, so the program hash leaves it out.
+    float padded_to_real_ratio = 1.0f;
     // Caller's GlobalSemaphores; a program cache hit rebinds them from here.
     // [i] serves gathers[i].
     std::vector<GlobalSemaphore> global_semaphores;
@@ -53,6 +57,7 @@ struct DitFusedDistributedGroupnormParams {
         attrs.emplace_back("compute_kernel_config", compute_kernel_config);
         attrs.emplace_back("fused_activation", fused_activation);
         attrs.emplace_back("gathers", gathers);
+        attrs.emplace_back("padded_to_real_ratio", padded_to_real_ratio);
         return attrs;
     }
 };

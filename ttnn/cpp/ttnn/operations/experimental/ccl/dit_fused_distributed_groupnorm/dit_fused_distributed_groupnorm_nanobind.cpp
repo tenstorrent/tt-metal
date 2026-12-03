@@ -32,7 +32,8 @@ ttnn::Tensor dit_fused_distributed_groupnorm_wrapper(
     std::optional<ttnn::DeviceComputeKernelConfig> compute_kernel_config,
     const std::optional<ttnn::Tensor>& persistent_output_buffer,
     std::optional<tt::tt_metal::SubDeviceId> subdevice_id,
-    const std::optional<std::string>& activation) {
+    const std::optional<std::string>& activation,
+    float padded_to_real_ratio) {
     std::optional<ttnn::operations::unary::UnaryWithParam> act_param = std::nullopt;
     if (activation.has_value()) {
         act_param = ttnn::operations::unary::utils::string_to_unary_with_param(activation.value());
@@ -52,7 +53,8 @@ ttnn::Tensor dit_fused_distributed_groupnorm_wrapper(
         compute_kernel_config,
         persistent_output_buffer,
         subdevice_id,
-        act_param);
+        act_param,
+        padded_to_real_ratio);
 }
 
 void bind_dit_fused_distributed_groupnorm(nb::module_& mod) {
@@ -77,6 +79,12 @@ void bind_dit_fused_distributed_groupnorm(nb::module_& mod) {
             without the extra full-tensor DRAM read/write. The activation
             consumes the fp32 DEST value (after gamma/beta), so it is applied
             before the output is rounded to the output dtype.
+
+            ``padded_to_real_ratio`` is for input whose spatial extent the
+            caller padded with zeros, such as an image extended to split evenly
+            over the devices: the padded / real element count of a group over
+            the whole mesh. The padding must be zeros. The statistics then
+            leave them out. A new ratio reuses the program.
         )doc",
         &dit_fused_distributed_groupnorm_wrapper,
         nb::arg("input_tensor"),
@@ -94,7 +102,8 @@ void bind_dit_fused_distributed_groupnorm(nb::module_& mod) {
         nb::arg("compute_kernel_config") = nb::none(),
         nb::arg("persistent_output_buffer") = nb::none(),
         nb::arg("subdevice_id") = nb::none(),
-        nb::arg("activation") = nb::none());
+        nb::arg("activation") = nb::none(),
+        nb::arg("padded_to_real_ratio") = 1.0f);
 
     ttnn::bind_function<"dit_fused_distributed_groupnorm_create_stats_buffer", "ttnn.experimental.">(
         mod,
