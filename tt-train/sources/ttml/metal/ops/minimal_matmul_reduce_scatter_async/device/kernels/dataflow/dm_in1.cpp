@@ -109,11 +109,10 @@ void kernel_main() {
         writer(out_writer, buffer, out_tile_size, N_tiles, ring);
 
     for (uint32_t step = 0; step < ring_size; step++) {
-        for (uint32_t nb = 0; nb < N_blocks; nb++) {
-            const uint32_t dir = mmrs::block_direction(nb, num_dirs);
-            const uint32_t slice = mmrs::step_slice(step, ring.ring_index, ring_size, dir);
-
-            for (uint32_t mb = 0; mb < M_blocks; mb++) {
+        for (uint32_t mb = 0; mb < M_blocks; mb++) {
+            for (uint32_t nb = 0; nb < N_blocks; nb++) {
+                const uint32_t dir = mmrs::block_direction(nb, num_dirs);
+                const uint32_t slice = mmrs::step_slice(step, ring.ring_index, ring_size, dir);
                 const BlockRegion region = block_region<slice_tiles, m_piece, M_blocks, N_blocks>(slice, mb, nb, share);
                 const uint32_t forward_row_bytes = region.cols * in1_tile_size;
                 const bool is_last_block = step == ring_size - 1 && nb == N_blocks - 1 && mb == M_blocks - 1;

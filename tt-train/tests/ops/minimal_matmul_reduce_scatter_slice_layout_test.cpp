@@ -182,10 +182,10 @@ TEST(MinimalMatmulReduceScatterSliceLayoutTest, StagesInL1WhenTheMatmulOutlastsT
     EXPECT_FALSE(alternating.stages_in_l1(14, 60, 4));
     EXPECT_TRUE(alternating.stages_in_l1(16, 60, 4));
 
-    const SliceLayout paired = make_slice_layout(512, 128, 4, 10, 12, 8, 8, 2);
-    ASSERT_EQ(paired.M_blocks, 2U);
-    EXPECT_FALSE(paired.stages_in_l1(32, 60, 2));
-    EXPECT_TRUE(paired.stages_in_l1(60, 60, 2));
+    const SliceLayout two_m_blocks = make_slice_layout(512, 128, 4, 10, 12, 8, 8, 2);
+    ASSERT_EQ(two_m_blocks.M_blocks, 2U);
+    EXPECT_FALSE(two_m_blocks.stages_in_l1(16, 60, 2));
+    EXPECT_TRUE(two_m_blocks.stages_in_l1(30, 60, 2));
 
     const SliceLayout one_way = make_slice_layout(512, 128, 8, 10, 12, 8, 8, 1);
     EXPECT_FALSE(one_way.stages_in_l1(32, 60, 2));

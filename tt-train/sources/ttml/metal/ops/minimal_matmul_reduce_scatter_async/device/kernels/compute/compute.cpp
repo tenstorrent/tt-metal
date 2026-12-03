@@ -180,13 +180,13 @@ void kernel_main() {
     constexpr uint32_t out_block_num_tiles = M_block_tiles * N_block_tiles;
 
     for (uint32_t step = 0; step < ring_size; step++) {
-        for (uint32_t nb = 0; nb < N_blocks; nb++) {
-            const uint32_t current_N_block_tiles = mmrs::n_block(nb, n_width, N_blocks).size;
-            const uint32_t current_subblock_w = std::min(current_N_block_tiles, subblock_w);
+        for (uint32_t mb = 0; mb < M_blocks; mb++) {
+            const uint32_t current_M_block_tiles = mmrs::balanced_span(mb, m_piece, M_blocks).size;
+            const uint32_t current_subblock_h = std::min(current_M_block_tiles, subblock_h);
 
-            for (uint32_t mb = 0; mb < M_blocks; mb++) {
-                const uint32_t current_M_block_tiles = mmrs::balanced_span(mb, m_piece, M_blocks).size;
-                const uint32_t current_subblock_h = std::min(current_M_block_tiles, subblock_h);
+            for (uint32_t nb = 0; nb < N_blocks; nb++) {
+                const uint32_t current_N_block_tiles = mmrs::n_block(nb, n_width, N_blocks).size;
+                const uint32_t current_subblock_w = std::min(current_N_block_tiles, subblock_w);
 
                 reconfig_data_format(in1_cb, mm_in0_cb);
                 pack_reconfig_data_format(intermediate_cb);

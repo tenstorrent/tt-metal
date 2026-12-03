@@ -34,7 +34,7 @@ uint32_t SliceLayout::blocks_per_step(uint32_t dir) const {
 }
 
 bool SliceLayout::stages_in_l1(uint32_t K_tiles, uint32_t producers_per_sender, uint32_t tiles_per_packet) const {
-    const uint32_t blocks_between_sends = num_dirs == 2 && M_blocks == 1 && N_blocks > 1 ? 2 : 1;
+    const uint32_t blocks_between_sends = num_dirs == 2 && N_blocks > 1 ? 2 : 1;
     return K_tiles * blocks_between_sends * tiles_per_packet >= 2 * producers_per_sender;
 }
 

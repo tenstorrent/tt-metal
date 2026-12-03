@@ -95,16 +95,17 @@ public:
     }
 
 private:
-    static constexpr uint32_t kBlocksPerStep = mmrs::blocks_in_direction(N_blocks, num_dirs, dir) * M_blocks;
+    static constexpr uint32_t kNBlocksInDir = mmrs::blocks_in_direction(N_blocks, num_dirs, dir);
+    static constexpr uint32_t kBlocksPerStep = kNBlocksInDir * M_blocks;
     static constexpr uint32_t kUnitsPerProducer = (ring_size - 1) * kBlocksPerStep;
 
     void load_block() {
         const uint32_t step = j_ / kBlocksPerStep;
         const uint32_t within = j_ % kBlocksPerStep;
         slice_ = mmrs::step_slice(step, ring_index_, ring_size, dir);
-        nb_ = mmrs::nth_block_in_direction(within / M_blocks, num_dirs, dir);
-        mb_ = within % M_blocks;
-        block_ = (step * N_blocks * M_blocks) + (nb_ * M_blocks) + mb_;
+        mb_ = within / kNBlocksInDir;
+        nb_ = mmrs::nth_block_in_direction(within % kNBlocksInDir, num_dirs, dir);
+        block_ = (step * N_blocks * M_blocks) + (mb_ * N_blocks) + nb_;
     }
 
     bool load_unit() {
