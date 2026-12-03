@@ -131,3 +131,35 @@ HyperFlow 1.10 to 1.13-1.15. Luma on ltx-rt: HyperFlow 0.859 x + 13.8, LightX2V 
   the table before saying none exist for the size the fit names (896x512, 1120x640: none known). No device clip of
   39 frames exists at any size.
 - Detached jobs to keep until the chain ends: chain1185 and oblig1185 (run 4338), cpushare1185 (run 4352).
+
+## Run 4357 (12-02 19:40-19:55 PST): a second wake with nothing to judge; the wait now holds model-free
+
+- Woken again by the wake gate's fallback (daemon.log 03:40:26 UTC "wake (fallback: Haiku gave no answer within a
+  minute)"); the probe still said running. Cause, read in `harness/runtime/ttp/waitgate.py`: the gate holds a wake
+  model-free only when the probe is a plain `ttp detach --check <rc>` (the composed probe of runs 4338 and 4352, and the
+  daemon's own rewrite of it at 03:36:43 UTC, are not recognised) and the job's log advanced in the last 30 minutes
+  (chain1185 prints only at each arm's start: last line 18:47 PST). Else it asks a model, whose timeout wakes the task.
+- The way around it: `wait1185.sh` (this folder) runs detached as `wait1185` (run 4357, pid 17253; log and rc
+  `tt-project/state/runs/4357/wait1185.{log,rc}`). It looks once a minute, prints a line every 10 minutes only when the
+  running arm's CPU time or the stage rows grew, and exits 0 the minute `chain1185.rc` exists (or after 16 h). The
+  hand-off's probe is `ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/4357/wait1185.rc`.
+  A wake with wait1185 ended and chain1185 still running means the 16 h bound: look at the chain, do not restart it.
+- The sizing verdict is already set by the rule, and SIZING.json does not exist yet: forward 1 of LightX2V (start
+  18:56:41 PST, unix 1796266601) was still running at 19:47:22 PST, 3041 s in. The 12 h line allows 3033 s a forward
+  (12 forwards + 2 x 2500 s + 2 x 900 s = 43200 s), so the chain will stop with exit 3 when forward 1 ends, or at its
+  4 h cap (22:54 PST) with a lower bound. Only the memory floor (exit 4) or a crash (exit 6) can come first.
+  The chain runs on so the forward's true wall time is measured for the 'which size fits' fit.
+- The arm did not have its 4 threads: 2.71 of 4 over the 900 s to 19:46 PST (cpushare.tsv), 2.89 over the arm's life
+  to then (10193 CPU-s in 3527 s since its start, unix 1796266079), CPUs 16-23 together 7.6 of 8 busy (task #1190's
+  fp32 forward and other tasks' tests). Say in the conclusion that the verdict is on wall time under shared cores,
+  give forward 1's CPU seconds / 4 as the estimate of the same forward alone on its 4 threads (last cpushare row's
+  jiffies / 100, less the about 0.5 x 522 s the text stage and load used before forward 1: an estimate, say so), and
+  what 12 of those + decodes + loads come to. If that is under 12 h, the proposed next step is the same pair again
+  when CPUs 16-23 are free, not a smaller size: `ref1185.py` reads forward 1 back from `cpu-lx/forward00.pt`, so a
+  rerun in the same data folder does not pay forward 1 again (keep `/home/smarton/fasth3/data/t1185/cpu-lx/`).
+  Propose it; start nothing (the spec: end the task with the sizing alone).
+- sizeonly1185.py at the bound (3004 s, 19:46 PST): linear fit, 896x512 at 39 frames about 1335 s a forward, 5.6 h;
+  1120x640 about 2086 s, 8.4 h. `/home/smarton/fasth3/private/hyperflow-8fwd/TABLE.txt` names only 1344x768 and
+  448x256: no device rows at 896x512 or 1120x640.
+- Detached jobs to keep until the chain ends: chain1185 and oblig1185 (run 4338), cpushare1185 (run 4352), wait1185
+  (run 4357). Each ends by itself with the chain's rc file.
