@@ -53,7 +53,8 @@ int main() {
             sched_getaffinity(0, sizeof(allowed), &allowed);
             cpu_set_t seen;
             CPU_ZERO(&seen);
-            for (const auto end = std::chrono::steady_clock::now() + kBusyFor; std::chrono::steady_clock::now() < end;) {
+            const auto end = std::chrono::steady_clock::now() + kBusyFor;
+            while (std::chrono::steady_clock::now() < end) {
                 CPU_SET(sched_getcpu(), &seen);
             }
             std::lock_guard lock(mutex);

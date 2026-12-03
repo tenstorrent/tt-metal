@@ -20,10 +20,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[3]
 TTRUN = ROOT / "ttnn" / "ttnn" / "distributed" / "ttrun.py"
 PROBE = ROOT / "build" / "test" / "tt_metal" / "distributed" / "rank_cpu_affinity_probe"
-MGD = ROOT / "tests" / "tt_metal" / "tt_fabric" / "custom_mesh_descriptors" / "t3k_2x2_mesh_graph_descriptor.textproto"
-MOCK_CLUSTER = (
-    ROOT / "tt_metal" / "third_party" / "tt-cluster-descriptors" / "wormhole" / "t3k_cluster_desc" / "t3k_cluster_desc.yaml"
-)
+MGD = ROOT / "tests/tt_metal/tt_fabric/custom_mesh_descriptors/t3k_2x2_mesh_graph_descriptor.textproto"
+MOCK_CLUSTER = ROOT / "tt_metal/third_party/tt-cluster-descriptors/wormhole/t3k_cluster_desc/t3k_cluster_desc.yaml"
 RANKS = 2
 MIN_CORES_PER_RANK = 2
 PROBE_LINE = re.compile(r"rank-cpu-affinity rank=(\d+) allowed=(\S+) threads=(\w+) ran_on=(\S+)")
