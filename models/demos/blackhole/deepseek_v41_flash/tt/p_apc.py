@@ -1252,6 +1252,7 @@ class ApcBackend:
         if hasattr(inner, "resume_ok"):
             apc.set_resume(inner.resume_ok)
         self.stats = {"catchup_chunks": 0}
+        self.calls, self.hit_users = 0, set()  # (first() calls; users whose request restored a hit, for the stats line)
 
     # PBackend
     def begin(self, user, rid, start, total, nocommit):
@@ -1285,6 +1286,7 @@ class ApcBackend:
                 ),
             )
             self.pending_restore[u] = (plan, int(total), t0)
+            self.hit_users.add(u)
         self.pos[u] = h
         if h < int(start) and os.environ.get("PONE_APC_CATCHUP", "0") == "1":
             self.lag[u] = (h, int(start))
@@ -1367,7 +1369,34 @@ class ApcBackend:
         return self.inner.wait(ev)
 
     def first(self, users, want_logits):
-        return self.inner.first(users, want_logits)
+        out = self.inner.first(users, want_logits)
+        # the APC stats line (rel7 logs it from rel7's prefill only): on a call that finished a restored hit, else every
+        # DSV41_APC_PAGED_LOG_EVERY calls (server smoke checks P1 / H*: state/pone_apc_to_sched.md)
+        self.calls += 1
+        hit = any(int(u) in self.hit_users for u in users)
+        self.hit_users.difference_update(int(u) for u in users)
+        every = int(os.environ.get("DSV41_APC_PAGED_LOG_EVERY", "10"))
+        if hit or (every > 0 and self.calls % every == 0):
+            self.log(self.apc.line())
+        return out
+
+    def idle_check(self):
+        """the abort / release check of an idle server (smoke A1): the index invariants, no request / reservation left, every block's refs 0.
+        -> (ok, why)"""
+        idx = self.apc.idx
+        try:
+            idx.check()
+        except AssertionError as e:
+            return False, f"index invariants: {e}"
+        s = idx.stats()
+        if s["requests"] or idx.reserved_all():
+            return False, f"requests {s['requests']} reservations {sorted(idx.reserved_all())} left"
+        held = [blk.id for row in idx._rows for blk in row.lru.values() if blk.refs] + [
+            blk.id for row in idx._rows for blk in row.pending.values()
+        ]
+        if held:
+            return False, f"blocks still referenced / pending: {held[:16]}"
+        return True, f"idle ok: pages free per row {[r['pages_free'] for r in s['rows']]}"
 
     def drop(self, user):
         u = int(user)

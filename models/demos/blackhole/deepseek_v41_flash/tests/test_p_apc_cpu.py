@@ -742,7 +742,7 @@ def test_halo_budget_thins_records(fk, monkeypatch):
     m, pa, p, be = _mk(fk, pages=400, max_tok=65536)
     t = _toks(4, 40000)  # 78 blocks, budget 4 -> spacing 20 blocks = 10240 tokens
     _request(be, m, 0, "big", t, 0)
-    recs = sorted(set(pa.last_halo.values()))
+    assert sorted(set(pa.last_halo.values()))  # (the last record per user)
     # chunk ends 5120 .. 40960: records at 10240, 20480, 30720 (+ the tip 39936 inside the last chunk)
     assert pa.stats["halo_records"] == 4, pa.stats
     _abort(be, m, 0)
@@ -1325,6 +1325,32 @@ def test_rel7_entry_points_are_inert_under_pone(fk, monkeypatch, expect_error):
     assert pa.d2d is None and not fk.calls and set(fk.live) == live0
     with expect_error(RuntimeError, "rel7's prefill path"):
         pa.prepare_hits([], {}, {})
+
+
+def test_stats_line_and_idle_check(fk, monkeypatch):
+    """server smoke P1 / H* / A1 (state/pone_apc_to_sched.md): the backend logs the APC stats line on a call that finished a restored hit
+    (and every DSV41_APC_PAGED_LOG_EVERY calls); idle_check passes on an idle server and names what is left otherwise"""
+    monkeypatch.setenv("DSV41_APC_PAGED_LOG_EVERY", "0")
+    m, pa, p, be = _mk(fk)
+    lines = []
+    be.log = lines.append
+    t1 = _toks(81, 6000)
+    _request(be, m, 0, "t1", t1, 0)
+    assert not [x for x in lines if x.startswith("pone APC: lookups")]  # (no hit, no periodic line)
+    _abort(be, m, 0)
+    assert be.idle_check()[0], be.idle_check()
+    t2 = np.concatenate([t1, _toks(82, 1500)])
+    hit, _ = pa.hook.plan_hit("r", t2, len(t2))
+    assert not be.idle_check()[0] and "reservations" in be.idle_check()[1]
+    user = pa.idx.reservation("r").user
+    _request(be, m, user, "r", t2, hit)
+    got = [x for x in lines if x.startswith("pone APC: lookups")]
+    assert len(got) == 1 and " hits 1 " in got[0] and "halo records" in got[0], got
+    assert not be.idle_check()[0]  # (the request still holds its blocks)
+    _abort(be, m, user)
+    ok, why = be.idle_check()
+    assert ok, why
+    _all_refs_zero(pa)
 
 
 def test_head_rebuild_warms_every_lane_and_frees_its_temporaries(monkeypatch):
