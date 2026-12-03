@@ -45,6 +45,10 @@ void run_sliced_op(
     std::vector<OpSliceAttr::RefTensor>& output_tensors,
     OpSliceAttr* op_slice_attr,
     const std::optional<Op2DSliceConfig> dram_slice_config_) {
+    TT_FATAL(
+        !dram_slice_config_.has_value() || !dram_slice_config_->is_fixed(),
+        "{} on Quasar does not support fixed 2D DRAM slices (slice_height and slice_width)",
+        op_slice_attr->name());
     Op2DSliceConfig dram_slice_config;
 
     tt::tt_metal::Layout output_layout = output_tensors[0].get().layout();

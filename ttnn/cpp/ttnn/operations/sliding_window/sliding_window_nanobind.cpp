@@ -74,8 +74,8 @@ void bind_sliding_window(nb::module_& mod) {
         "slice_height",
         &Op2DSliceConfig::slice_height,
         R"doc(
-        | Setting slice_width selects fixed 2D slices. The output is cut into slices of slice_height x slice_width
-        | pixels, with the last slice along each axis shifted back to end at the edge, so every slice has the same
+        | Setting slice_height and slice_width selects fixed 2D slices. The output is cut into slices of slice_height x
+        | slice_width pixels, with the last slice along each axis shifted back to end at the edge, so every slice has the same
         | shape and the per-slice programs are the same at every input size. slice_type and num_slices are then
         | ignored. Fixed slices need both sizes set, a row-major interleaved DRAM input and a tiled output, and
         | slice_width must be a whole number of tiles. conv2d supports them, except for a conv that runs as a matmul
