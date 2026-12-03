@@ -2923,14 +2923,21 @@ def _recorded_metrics(orch: Orchestrator):
 
     def recorded(tid: str, label: str):
         store = stamps.Store(orch.run_dir)
-        best = None
+        best, ran = None, None
         for idx in [store.dir / f"{tid}#{label}.json"] + sorted(store.dir.glob(f"*#{label}.json")):
             for r in store.records(idx.stem).values():
                 if r.get("verdict") == "PASS" and r.get("metrics") and (best is None or r["t"] > best["t"]):
                     best = r
+                if ran is None or r.get("t", "") > ran.get("t", ""):
+                    ran = r
             if best is not None:
                 break
-        return sorted(best["metrics"]) if best else None
+        if best:
+            return sorted(best["metrics"])
+        # F324 (2026-12-03, DeepSeek-V4.1 FIX.48): a unit that ran but never passed (test_cache_starts, an asserting
+        # test) claims the metrics its newest run recorded, none for a test that records none; only a unit that never
+        # ran takes all of its task's limits (FIX.48 took VF.1's accuracy / cross-branch limits and could never pass)
+        return sorted(ran.get("metrics") or []) if ran is not None else None
 
     return recorded
 

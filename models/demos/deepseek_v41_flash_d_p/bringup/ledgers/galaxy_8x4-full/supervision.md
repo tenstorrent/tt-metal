@@ -1779,3 +1779,9 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
 
 ## 00:40 UTC: last helper-lib deps removed
 - FIX.49 PASS (28e53cb3001): rotary fork guards up_front_compile.hpp with __has_include; mhc_pre / mhc_post / rms_norm use ttnn/ttnn/bringup/_contract.py (reuses _op_contract where present). Bit-identical, determinism 0, contract 0. Hand-off page note updated. Next: test_cache_starts update (FIX.48), then the final verification.
+
+## 01:45 UTC: test_cache_starts update committed; framework F324
+- FIX.48 attempt 1 updated test_cache_starts (+ parts.py, serving_contract.md) as approved: per-position window rules n/a under the 128-row snapshot, the served snapshot checked after every turn instead; 4/4 scenarios PASS (agent's own 15-min run), determinism 0.
+- The gate still said FAIL: the fix job inherited VF.1's full metric limits (accuracy, cross-branch), which this asserting test never records. Two agent attempts started for nothing (aborted OV-117 / OV-118; the first abort did not pause the run, logged as open). Set FIX.48's metrics to determinism only and committed with gate --continue (no re-run): e04998af51a.
+- Framework F324 + selftest: a unit that ran but recorded no metrics claims no limits.
+- Next: the final verification VF.1 -> VF.4. RAM avail ~300 GB.

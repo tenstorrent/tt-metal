@@ -3123,3 +3123,11 @@ its first 8x4 run (VF.1). `validate` now reports every contract_tests.yaml test 
   (F126: MN.1P), and F206 also made the first open task (CU.1, STOPPED after a passed gate) depend on the fix: a cycle,
   the resume died in topo_order. `_place_fixes` now skips the F206 link when the open task is upstream of the fix's deps.
   Selftest: test_overseer.py::test_a_fix_gated_on_a_later_task_does_not_make_the_open_task_wait_on_it.
+
+- F324 (2026-12-03, DeepSeek-V4.1 FIX.48): a fix job naming one unit (`overseer fix --unit VF.1#test_cache_starts`)
+  claims the limits that unit recorded; a unit that ran but never passed (an asserting test that records no metric)
+  fell back to ALL of its task's limits (VF.1: accuracy, cross-branch), so the fix's gate failed with both units passed
+  and the orchestrator started a second agent attempt. `_recorded_metrics` now returns the newest run's metric names
+  (possibly []) when no PASS has metrics; `_claim_metrics` treats [] as "no limits", None (never ran) as all.
+  Selftest: test_fix_claim_and_infra.py::test_a_named_unit_that_ran_but_recorded_nothing_claims_no_limits.
+  Open: the first `overseer abort` of FIX.48 attempt 2 did not pause the run (attempt 3 started); the second did.

@@ -186,7 +186,7 @@ def _claim_metrics(task: dict, label: str | None, recorded) -> dict:
 
     lim = dict(task["gate"].get("metrics") or {})
     names = recorded(task["id"], label) if recorded is not None and label is not None else None
-    if not names:
+    if names is None:  # never ran: all of the task's limits (F324: [] = ran, recorded none: no limits)
         return lim
     return {g: c for g, c in lim.items() if any(fnmatch.fnmatchcase(n, g) for n in names)}
 

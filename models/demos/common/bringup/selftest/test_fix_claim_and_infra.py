@@ -55,6 +55,15 @@ def test_a_fix_with_units_runs_its_selftests_and_only_the_named_units(tmp_path):
     assert not any("test_ladder" in c or "test_profile" in c for _, c in gate_units(fix, {"X.3": X3}))
 
 
+def test_a_named_unit_that_ran_but_recorded_nothing_claims_no_limits(tmp_path):
+    """F324: an asserting test (DeepSeek-V4.1 test_cache_starts, failed in VF.1, never passed) recorded no metric; its
+    fix job took all of VF.1's limits (accuracy, cross-branch) and failed with both units passed. Never ran: all."""
+    tasks = {"X.3": X3}
+    job = OV.queue_fix(tmp_path, "the positions path", ["X.3"], tasks=tasks, units=["X.3#test_positions"])
+    assert OV.fix_task(job, tasks, lambda tid, label: [])["gate"]["metrics"] == {}
+    assert OV.fix_task(job, tasks, lambda tid, label: None)["gate"]["metrics"] == X3["gate"]["metrics"]
+
+
 def test_a_selftest_only_fix_has_no_device_unit_and_no_determinism(tmp_path):
     job = OV.queue_fix(tmp_path, "framework only", ["X.3"], tasks={"X.3": X3}, selftests=[SELFTEST])
     fix = OV.fix_task(job, {"X.3": X3})
