@@ -103,3 +103,31 @@ HyperFlow 1.10 to 1.13-1.15. Luma on ltx-rt: HyperFlow 0.859 x + 13.8, LightX2V 
   emptied environment with the device mask kept; a bare `env -i` is refused by the hook).
 - Write only under `tt-project/t1185/`, `/home/smarton/fasth3/data/t1185/` and the output folder.
 - Never signal a process this task did not start. `venv-ref` is never changed.
+
+## Run 4352 (12-02 19:29-19:45 PST): a wake with nothing to judge yet
+
+- The daemon's wake gate woke this run by its fallback ("Haiku gave no answer within a minute", daemon.log
+  03:29:01 UTC); the probe still said running. The chain was healthy: forward 1 of LightX2V running since 18:56:41 PST,
+  no forward row yet, arm pid 1253122, RSS 134 GB, VmHWM 196 GB, MemAvailable 193-235 GB.
+- The cores are shared. fasth3-cpu puts the arm on CPUs 16-23 with 4 threads; since about 19:19 PST task #1190's fp32
+  forward (`fwd1190.py`, 135 GB, also in venv-ref) runs there too, with pytest and checks of other tasks. Measured:
+  2.95 cores on average over the arm's life to 19:29 PST (7368 CPU-s in 2493 s), 2.75 of 4 threads over 10 s at
+  19:30 PST, 1.86 over the minute to 19:33 PST with CPUs 16-23 together 7.6 of 8 busy. So forward 1's wall time is
+  longer than it would be alone, by up to about 2x. The rule's sizing line is on wall time and is not rewritten:
+  say the contention beside the verdict, with the cores line of `sizeonly1185.py`.
+- New, model-free: `cpushare1185.sh` runs detached as `cpushare1185` (run 4352; rows once a minute in
+  `/home/smarton/fasth3/data/t1185/cpushare.tsv`; ends with the chain's rc file).
+- New, for an exit 3 or 4: `sizeonly1185.py` prints the sizing numbers, the cores the arm had and the table of
+  which size or frame count fits 12 h by a two-point fit (tested on made-up numbers only):
+  `cd /tmp && /usr/bin/python3 -I /home/smarton/fasth3/tt-metal/tt-project/t1185/sizeonly1185.py
+  /home/smarton/fasth3/data/t1185/SIZING.json /home/smarton/fasth3/data/t1185/cpushare.tsv`
+- Token counts, read from the noise shapes: this run 13 latent frames (12 + the condition frame) x 1008 = 13104
+  video tokens, 130 audio rows; task #1124's 448x256, 124 frames: 38 x 112 = 4256, 414 audio rows. Its LightX2V
+  forwards took 1151.5, 1363.8, 1347.3 and 1393.0 s (`/home/smarton/fasth3/data/t1124/ref-ex4-lx/progress.jsonl`).
+  By tokens alone (3.08x) forward 1 here is 3545-4290 s if time were linear in tokens and about 12000 s if quadratic:
+  over the 3033 s a forward that the 12 h line allows either way, so expect exit 3.
+- For the 'which size fits' line: device rows exist at 1344x768 (124 frames, 10 s: task #1160) and at 448x256,
+  124 frames (task #1124's device twins, `/home/smarton/fasth3/private/hyperflow-8fwd/TABLE.txt` l.70, l.109); check
+  the table before saying none exist for the size the fit names (896x512, 1120x640: none known). No device clip of
+  39 frames exists at any size.
+- Detached jobs to keep until the chain ends: chain1185 and oblig1185 (run 4338), cpushare1185 (run 4352).
