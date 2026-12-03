@@ -240,8 +240,6 @@ const tt::llrt::RunTimeOptions& runtime_options() {
     return options;
 }
 
-const std::string& runtime_root() { return runtime_options().get_root_dir(); }
-
 metal_SocDescriptor soc_descriptor(tt::umd::Cluster& cluster, ChipId chip) {
     tt::umd::SocDescriptor soc = cluster.get_soc_descriptor(chip);
     TT_FATAL(soc.arch == tt::ARCH::BLACKHOLE, "drisc_service: chip {} is not Blackhole", chip);
@@ -601,7 +599,6 @@ Client::Client(
     tt::umd::Cluster& cluster,
     ChipId chip,
     std::vector<uint32_t> banks,
-    const std::string& root,
     IssuePath issue_path) :
     cluster_(&cluster),
     chip_(chip),
@@ -619,6 +616,7 @@ Client::Client(
         }
         bank_bases_.push_back(Endpoint(soc.get_address_offset(bank), noc_xy));
     }
+    const std::string& root = runtime_options().get_root_dir();
     if (runtime_options().get_disable_precompiled_fw()) {
         static std::once_flag warned;
         std::call_once(warned, [&] {

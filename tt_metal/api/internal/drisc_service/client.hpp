@@ -38,11 +38,6 @@ inline constexpr uint32_t max_batch_copies = 64;
 // NoCs of a chip; each bank has one seat on each.
 inline constexpr uint32_t num_nocs = 2;
 
-// tt-metal's runtime root, ending in '/', found the way metal finds its own firmware: the package install,
-// TT_METAL_RUNTIME_ROOT, RunTimeOptions::set_root_dir(), or a working directory holding tt_metal/. Throws when none
-// is found.
-const std::string& runtime_root();
-
 // Host memory on `chip` the service can copy to or from, zeroed. Sets `device_addr` to its IOVA, which Client::host()
 // takes for its first byte. Throws when the chip has no sysmem manager or the IOVA lies at or above 1 << 58, which the
 // PCIe tile does not pass through.
@@ -155,18 +150,19 @@ private:
 // any failure detaches what it attached and rethrows. Not copyable or movable.
 class Client {
 public:
-    // `root` ends in '/' and holds the service ELFs, runtime/hw/lib/blackhole/drisc_service_noc<noc>.elf. Throws when
-    // `banks` is empty or names a bank the chip does not have, an ELF cannot be read or is of another service ABI, or
-    // attaching a seat fails: an exclusive owner holds it, its gate stays taken, all max_clients_per_seat slots stay
-    // attached, a hung kernel serves other clients, or the kernel does not ack the attach in time (the message carries
-    // the seat's state, heartbeat and slot words). The ELFs are built with tt-metal, not by the JIT, so
-    // TT_METAL_DISABLE_PRECOMPILED_FW=1 does not rebuild them; the first Client in a process logs a warning when it is
-    // set. Every seat issues through `issue_path`. `cluster` must outlive the Client.
+    // Loads the service ELFs, runtime/hw/lib/blackhole/drisc_service_noc<noc>.elf, from tt-metal's runtime root, found
+    // the way metal finds its own firmware: the package install, TT_METAL_RUNTIME_ROOT, SetRootDir(), or a working
+    // directory holding tt_metal/. Throws when no root is found, `banks` is empty or names a bank the chip does not
+    // have, an ELF cannot be read or is of another service ABI, or attaching a seat fails: an exclusive owner holds it,
+    // its gate stays taken, all max_clients_per_seat slots stay attached, a hung kernel serves other clients, or the
+    // kernel does not ack the attach in time (the message carries the seat's state, heartbeat and slot words). The ELFs
+    // are built with tt-metal, not by the JIT, so TT_METAL_DISABLE_PRECOMPILED_FW=1 does not rebuild them; the first
+    // Client in a process logs a warning when it is set. Every seat issues through `issue_path`. `cluster` must outlive
+    // the Client.
     Client(
         tt::umd::Cluster& cluster,
         ChipId chip,
         std::vector<uint32_t> banks,
-        const std::string& root = runtime_root(),
         IssuePath issue_path = IssuePath::Window);
     ~Client();
 

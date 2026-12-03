@@ -421,7 +421,7 @@ protected:
     // Client is neither copyable nor movable, so tests hold it in an optional and reset() it to detach.
     static void attach(
         std::optional<Client>& client, std::vector<uint32_t> banks, IssuePath issue_path = IssuePath::Window) {
-        client.emplace(device().umd, chip_id, std::move(banks), internal::drisc_service::runtime_root(), issue_path);
+        client.emplace(device().umd, chip_id, std::move(banks), issue_path);
     }
 
     static void expect_all_stopped(const std::vector<uint32_t>& banks) {
