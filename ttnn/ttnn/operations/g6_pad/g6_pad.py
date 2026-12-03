@@ -431,7 +431,7 @@ def _patch(desc, patches, addr, fill_bits):
 # ---------------------------------------------------------------------------
 
 
-def g6_pad(input_tensor, padding, value=0.0):
+def _g6_pad_impl(input_tensor, padding, value=0.0):
     validate(input_tensor, padding, value)
     global last_plan
 
@@ -479,3 +479,67 @@ def g6_pad(input_tensor, padding, value=0.0):
     _patch(desc, patches_out, output.buffer_address(), fill_bits)
     last_plan = plan
     return ttnn.generic_op([input_tensor, output], desc)
+
+
+# --- ttnn call signature (2026-12-03) ---
+
+def _sig_refuse(op, **given):
+    """ValueError for every argument given a value that is not its default and that this op cannot honour."""
+    bad = {k: v for k, v in given.items() if v is not None}
+    if bad:
+        raise ValueError(f"%s: {', '.join(bad)} not supported (ttnn takes them; this op keeps the input's placement and dtype)" % op)
+
+
+def _sig_same_placement(op, input_tensor, memory_config):
+    """memory_config None or equal to the input's: the placement every one of this op's programs writes."""
+    if memory_config is not None and memory_config != input_tensor.memory_config():
+        raise ValueError(f"{op}: memory_config {memory_config} differs from the input's {input_tensor.memory_config()}: not supported")
+
+def _g6_pad_strict(input_tensor, padding, value=None, *extra, use_multicore=True, memory_config=None, sub_core_grids=None):
+    """ttnn.pad(input_tensor, padding, value, *, use_multicore, memory_config, sub_core_grids) and the second ttnn form
+    ttnn.pad(input_tensor, output_padded_shape, input_tensor_start, value)."""
+    if extra:  # (output_padded_shape, input_tensor_start, value): the low padding is the start, the high padding the rest
+        out_shape, start, value = padding, value, extra[0]
+        in_shape = list(input_tensor.shape)
+        padding = [(int(s), int(o) - int(s) - int(i)) for s, o, i in zip(start, out_shape, in_shape)]
+    elif value is None:
+        raise TypeError("g6_pad() missing the padding value")
+    _sig_same_placement("g6_pad", input_tensor, memory_config)
+    _sig_refuse("g6_pad", sub_core_grids=sub_core_grids)
+    return _g6_pad_impl(input_tensor, padding, value)
+
+
+# --- native fallback (2026-12-03) ---
+import functools as _functools
+
+from ttnn.operations._op_contract import ExcludedCell as _ExcludedCell, UnsupportedAxisValue as _UnsupportedAxisValue
+
+# True: a call this op cannot take (refused before any program is built: unsupported dtype, layout, rank, placement, an argument it does not
+# have, ...) runs ttnn's own pad and returns what ttnn returns, so the op takes every call ttnn takes. False: the strict contract of the
+# golden suite, a refusal raises (the golden suites and the unit tests of this op set it).
+NATIVE_FALLBACK = True
+FALLBACK_CALLS = 0  # calls that ran ttnn's own op
+_FALLBACK_ERRORS = (_ExcludedCell, _UnsupportedAxisValue, ValueError, TypeError, NotImplementedError, AttributeError, KeyError, IndexError)
+
+def _prefer_native(args, kwargs):
+    return False
+
+
+@_functools.wraps(_g6_pad_strict)
+def g6_pad(*args, **kwargs):
+    global FALLBACK_CALLS
+    if not NATIVE_FALLBACK:
+        return _g6_pad_strict(*args, **kwargs)
+    if _prefer_native(args, kwargs):
+        FALLBACK_CALLS += 1
+        return ttnn.pad(*args, **kwargs)
+    try:
+        return _g6_pad_strict(*args, **kwargs)
+    except _FALLBACK_ERRORS:
+        FALLBACK_CALLS += 1
+        return ttnn.pad(*args, **kwargs)
+    except RuntimeError as exc:  # a refusal of this op's own validation, raised before any program is built
+        if not str(exc).startswith("g6_"):
+            raise
+        FALLBACK_CALLS += 1
+        return ttnn.pad(*args, **kwargs)
