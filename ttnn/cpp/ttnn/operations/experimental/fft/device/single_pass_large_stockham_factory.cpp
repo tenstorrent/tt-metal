@@ -96,8 +96,10 @@ ttnn::device_operation::ProgramArtifacts SinglePassLargeStockhamFactory::create_
         .dfb_bindings = spec::reader_bindings(),
         .tensor_bindings = {
             {.tensor_parameter_name = spec::IN_R, .accessor_name = "in_r"},
-            {.tensor_parameter_name = spec::IN_I, .accessor_name = "in_i"}},
-        .compile_time_args = {{"N", N}, {"num_tiles_per_row", num_tiles}},
+            {.tensor_parameter_name = spec::IN_I, .accessor_name = "in_i"},
+            {.tensor_parameter_name = spec::TW_R, .accessor_name = "tw_r"},
+            {.tensor_parameter_name = spec::TW_I, .accessor_name = "tw_i"}},
+        .compile_time_args = {{"N", N}, {"num_tiles_per_row", num_tiles}, {"log2_N", log2_N}},
         .runtime_arg_schema =
             {.runtime_arg_names = {"base_row_idx", "batch_per_core"}},
         .hw_config = ttnn::create_reader_datamovement_config(device->arch())};
@@ -114,7 +116,7 @@ ttnn::device_operation::ProgramArtifacts SinglePassLargeStockhamFactory::create_
             {.runtime_arg_names = {"base_row_idx", "batch_per_core"}},
         .hw_config = ttnn::create_writer_datamovement_config(device->arch())};
 
-    KernelSpec compute = spec::make_compute(log2_N);
+    KernelSpec compute = spec::make_compute(log2_N, num_tiles);
 
     // ── Per-core runtime args ──────────────────────────────────────────
     KernelRunArgs reader_args{.kernel = spec::READER};
@@ -139,12 +141,14 @@ ttnn::device_operation::ProgramArtifacts SinglePassLargeStockhamFactory::create_
     ProgramSpec prog_spec{
         .name = "fft_single_pass_large",
         .kernels = {std::move(reader), std::move(writer), std::move(compute)},
-        .dataflow_buffers = spec::make_dataflow_buffers(num_tiles),
+        .dataflow_buffers = spec::make_dataflow_buffers(),
         .tensor_parameters =
             {{.unique_id = spec::IN_R, .spec = in_r.tensor_spec()},
              {.unique_id = spec::IN_I, .spec = in_i.tensor_spec()},
              {.unique_id = spec::OUT_R, .spec = out_r.tensor_spec()},
-             {.unique_id = spec::OUT_I, .spec = out_i.tensor_spec()}},
+             {.unique_id = spec::OUT_I, .spec = out_i.tensor_spec()},
+             {.unique_id = spec::TW_R, .spec = tensor_args.tw_real.tensor_spec()},
+             {.unique_id = spec::TW_I, .spec = tensor_args.tw_imag.tensor_spec()}},
         .work_units = {
             {.name = "main",
              .kernels = {spec::READER, spec::WRITER, spec::COMPUTE},
@@ -157,9 +161,11 @@ ttnn::device_operation::ProgramArtifacts SinglePassLargeStockhamFactory::create_
         {spec::IN_R, in_r.mesh_tensor()},
         {spec::IN_I, in_i.mesh_tensor()},
         {spec::OUT_R, out_r.mesh_tensor()},
-        {spec::OUT_I, out_i.mesh_tensor()}};
+        {spec::OUT_I, out_i.mesh_tensor()},
+        {spec::TW_R, tensor_args.tw_real.mesh_tensor()},
+        {spec::TW_I, tensor_args.tw_imag.mesh_tensor()}};
 
-    (void)operation_attributes;  // unused in Phase 3c; precision + inverse come in Phase 5
+    (void)operation_attributes;  // precision + inverse come in a later phase
     return {.spec = std::move(prog_spec), .run_params = std::move(run_args)};
 }
 

@@ -7,13 +7,19 @@
 // Kept separate from stockham_program_spec.hpp so the single-tile code
 // path is untouched and the two can evolve independently.
 //
-// Phase 3c: minimal CB layout for identity passthrough
-//   - state_r / state_i   (NUM_TILES per row, double-buffered)
-//   - Reader pulls input tiles into state CBs
-//   - Writer drains state CBs to output tiles
-//   - Compute is a no-op
+// Phase 5a: in-tile stages only.  Each tile gets 10 Stockham stages
+// (indices 0..9); cross-tile stages 10..log2_N-1 come in Phase 5b.
+// Output per tile = FFT_1024(input tile), NOT the true N-point FFT
+// of the full row.
 //
-// Phase 5 will add twiddle CBs and the butterfly stages.
+// CB layout mirrors batch_fft_* but operates per-tile within a row:
+//   STATE_R/I       : 1 slot per tile, holds current working tile
+//   EVEN_R/I ODD_R/I: scatter targets for butterfly inputs
+//   OUT0_R/I OUT1_R/I: butterfly outputs, gathered back into STATE
+//   TWIDDLE_R/I     : stage s's twiddle tile (one per in-tile stage)
+//   TW_ODD_R/I      : tw * odd (complex), temporary for the butterfly
+//   TMP_R/I         : scratch for the complex-multiply decomposition
+//   SYNC            : reader → writer handshake per output tile
 
 #pragma once
 
@@ -29,6 +35,8 @@ using namespace tt::tt_metal::experimental;
 
 inline constexpr uint32_t kTileElems = 1024u;
 inline constexpr uint32_t kTileBytesFp32 = 4096u;
+inline constexpr uint32_t kTileBytesBf16 = 2048u;
+inline constexpr uint32_t kMaxInTileStages = 10u;  // log2(kTileElems)
 
 inline const KernelSpecName READER{"spl_reader"};
 inline const KernelSpecName WRITER{"spl_writer"};
@@ -38,27 +46,55 @@ inline const TensorParamName IN_R{"in_real"};
 inline const TensorParamName IN_I{"in_imag"};
 inline const TensorParamName OUT_R{"out_real"};
 inline const TensorParamName OUT_I{"out_imag"};
+inline const TensorParamName TW_R{"tw_real"};
+inline const TensorParamName TW_I{"tw_imag"};
 
 inline const DFBSpecName STATE_R{"spl_state_r"};
 inline const DFBSpecName STATE_I{"spl_state_i"};
+inline const DFBSpecName EVEN_R{"spl_even_r"};
+inline const DFBSpecName EVEN_I{"spl_even_i"};
+inline const DFBSpecName ODD_R{"spl_odd_r"};
+inline const DFBSpecName ODD_I{"spl_odd_i"};
+inline const DFBSpecName OUT0_R{"spl_out0_r"};
+inline const DFBSpecName OUT0_I{"spl_out0_i"};
+inline const DFBSpecName OUT1_R{"spl_out1_r"};
+inline const DFBSpecName OUT1_I{"spl_out1_i"};
+inline const DFBSpecName TWIDDLE_R{"spl_twiddle_r"};
+inline const DFBSpecName TWIDDLE_I{"spl_twiddle_i"};
+inline const DFBSpecName TW_ODD_R{"spl_tw_odd_r"};
+inline const DFBSpecName TW_ODD_I{"spl_tw_odd_i"};
+inline const DFBSpecName TMP_R{"spl_tmp_r"};
+inline const DFBSpecName TMP_I{"spl_tmp_i"};
+inline const DFBSpecName SYNC{"spl_sync"};
 
-// For N=2048, num_tiles=2; N=4096, num_tiles=4; N=8192, num_tiles=8.
-// Double-buffered so reader can start the next batch row while writer is
-// still draining the current one.
-//
-// Each "entry" in the CB is one 1024-element tile.  Reader pushes
-// num_tiles_per_row entries per batch row, writer pops num_tiles_per_row.
-inline Group<DataflowBufferSpec> make_dataflow_buffers(uint32_t num_tiles) {
-    const auto fp32 = [](const DFBSpecName& name, uint32_t entries) {
+inline Group<DataflowBufferSpec> make_dataflow_buffers() {
+    const auto fp32 = [](const DFBSpecName& name, uint32_t entries, uint32_t bytes = kTileBytesFp32) {
         return DataflowBufferSpec{
             .unique_id = name,
-            .entry_size = kTileBytesFp32,
+            .entry_size = bytes,
             .num_entries = entries,
             .data_format_metadata = tt::DataFormat::Float32};
     };
     return Group<DataflowBufferSpec>{
-        fp32(STATE_R, num_tiles * 2u),  // double-buffered
-        fp32(STATE_I, num_tiles * 2u),
+        // State is single-slot (we process one tile at a time end-to-end).
+        fp32(STATE_R, 2),  // double-buffered for reader↔writer overlap
+        fp32(STATE_I, 2),
+        fp32(EVEN_R, 2),
+        fp32(EVEN_I, 2),
+        fp32(ODD_R, 2),
+        fp32(ODD_I, 2),
+        fp32(OUT0_R, 2),
+        fp32(OUT0_I, 2),
+        fp32(OUT1_R, 2),
+        fp32(OUT1_I, 2),
+        fp32(TWIDDLE_R, 2),
+        fp32(TWIDDLE_I, 2),
+        fp32(TW_ODD_R, 2),
+        fp32(TW_ODD_I, 2),
+        fp32(TMP_R, 2),
+        fp32(TMP_I, 2),
+        // SYNC can be tiny; we use it only as a token.
+        fp32(SYNC, 2, 16u),
     };
 }
 
@@ -66,6 +102,17 @@ inline Group<DFBBinding> reader_bindings() {
     return Group<DFBBinding>{
         {.dfb_spec_name = STATE_R, .accessor_name = "state_r", .endpoint_type = DFBEndpointType::PRODUCER},
         {.dfb_spec_name = STATE_I, .accessor_name = "state_i", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = EVEN_R, .accessor_name = "even_r", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = EVEN_I, .accessor_name = "even_i", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = ODD_R, .accessor_name = "odd_r", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = ODD_I, .accessor_name = "odd_i", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = OUT0_R, .accessor_name = "out0_r", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = OUT0_I, .accessor_name = "out0_i", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = OUT1_R, .accessor_name = "out1_r", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = OUT1_I, .accessor_name = "out1_i", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = TWIDDLE_R, .accessor_name = "tw_r", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = TWIDDLE_I, .accessor_name = "tw_i", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = SYNC, .accessor_name = "sync", .endpoint_type = DFBEndpointType::PRODUCER},
     };
 }
 
@@ -73,22 +120,43 @@ inline Group<DFBBinding> writer_bindings() {
     return Group<DFBBinding>{
         {.dfb_spec_name = STATE_R, .accessor_name = "state_r", .endpoint_type = DFBEndpointType::CONSUMER},
         {.dfb_spec_name = STATE_I, .accessor_name = "state_i", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = SYNC, .accessor_name = "sync", .endpoint_type = DFBEndpointType::CONSUMER},
     };
 }
 
-// Phase 3c compute kernel: empty body, but we still need a KernelSpec
-// to register it with the ProgramSpec.  Phase 5 will replace the kernel
-// body with the real butterfly code and add TWIDDLE_R/TWIDDLE_I CBs.
-inline KernelSpec make_compute(uint32_t log2_N) {
+inline Group<DFBBinding> compute_bindings() {
+    return Group<DFBBinding>{
+        {.dfb_spec_name = EVEN_R, .accessor_name = "even_r", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = EVEN_I, .accessor_name = "even_i", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = ODD_R, .accessor_name = "odd_r", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = ODD_I, .accessor_name = "odd_i", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = TWIDDLE_R, .accessor_name = "twiddle_r", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = TWIDDLE_I, .accessor_name = "twiddle_i", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = OUT0_R, .accessor_name = "out0_r", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = OUT0_I, .accessor_name = "out0_i", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = OUT1_R, .accessor_name = "out1_r", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = OUT1_I, .accessor_name = "out1_i", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = TW_ODD_R, .accessor_name = "tw_odd_r", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = TW_ODD_I, .accessor_name = "tw_odd_i", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = TMP_R, .accessor_name = "tmp_r", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = TMP_I, .accessor_name = "tmp_i", .endpoint_type = DFBEndpointType::PRODUCER},
+    };
+}
+
+inline KernelSpec make_compute(uint32_t log2_N, uint32_t num_tiles) {
     ComputeGen1Config gen1{.fpu_math_fidelity = MathFidelity::HiFi4, .enable_32_bit_dest = true};
+    // Match batch_fft_compute: unpack the per-stage CBs to DEST for the SFPU.
+    for (const auto& name : {EVEN_R, EVEN_I, ODD_R, ODD_I, TWIDDLE_R, TWIDDLE_I, TW_ODD_R, TW_ODD_I, TMP_R, TMP_I}) {
+        gen1.unpack_modes.emplace(name, UnpackMode::UnpackToDest);
+    }
     ComputeHardwareConfig compute_hw = std::move(gen1);
     return KernelSpec{
         .unique_id = COMPUTE,
         .source =
             "ttnn/cpp/ttnn/operations/experimental/fft/device/kernels/compute/spl_compute.cpp",
         .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
-        .dfb_bindings = {},  // Phase 3c: compute touches no CBs (no-op).
-        .compile_time_args = {{"log2_N", log2_N}},
+        .dfb_bindings = compute_bindings(),
+        .compile_time_args = {{"log2_N", log2_N}, {"num_tiles_per_row", num_tiles}},
         .runtime_arg_schema = {.runtime_arg_names = {"batch_per_core"}},
         .hw_config = std::move(compute_hw)};
 }
