@@ -63,6 +63,55 @@ def test_typecast_uint32_to_fp32_rounding(device, num_tiles, memory_config):
     assert torch.equal(output.view(torch.int32), expected.view(torch.int32))
 
 
+def _bf16_ties(first_exponent, end_exponent):
+    # A tie is exactly halfway between two bfloat16 values. In the binade [2**k, 2**(k+1)) the bfloat16 values are
+    # 2**(k-7) apart. So the ties are the 128 odd multiples of 2**(k-8) above 2**k.
+    return [(1 << k) + (2 * j + 1) * (1 << (k - 8)) for k in range(first_exponent, end_exponent) for j in range(128)]
+
+
+@pytest.mark.parametrize("memory_config", mem_configs)
+@pytest.mark.parametrize(
+    "tt_input_dtype, torch_input_dtype, is_signed, end_exponent",
+    (
+        (ttnn.uint16, torch.int32, False, 16),
+        (ttnn.int32, torch.int32, True, 31),
+        (ttnn.uint32, torch.int64, False, 32),
+    ),
+    ids=("uint16", "int32", "uint32"),
+)
+def test_typecast_int_to_bf16_round_half_to_even(
+    device, tt_input_dtype, torch_input_dtype, is_signed, end_exponent, memory_config
+):
+    # Every exact tie in the dtype range. Torch rounds a tie to the even bfloat16 value. The device used to round
+    # it away from zero, which is wrong for half of the ties.
+    ties = _bf16_ties(8, end_exponent)
+    # Values next to a tie are not ties. They check that only the ties changed. They stay below 2**24, where the
+    # conversion to float32 is exact. That way only the last rounding step is tested.
+    exact_ties = [v for v in ties if v < 1 << 24]
+    neighbours = [v + step for v in exact_ties for step in (-1, 1)]
+    generator = torch.Generator().manual_seed(58001)
+    random_high = min(1 << 24, 1 << end_exponent)
+    random_values = torch.randint(0, random_high, (1024,), dtype=torch.int64, generator=generator).tolist()
+    values = ties + neighbours + random_values + list(range(256))
+    if is_signed:
+        values += [-v for v in values]
+    num_tiles = (len(values) + 1023) // 1024
+    values += [0] * (num_tiles * 1024 - len(values))
+
+    values = torch.tensor(values, dtype=torch.int64)
+    expected = values.to(torch.float32).to(torch.bfloat16).reshape(1, 1, num_tiles * 32, 32)
+    input_tensor = ttnn.from_torch(
+        values.to(torch_input_dtype).reshape(expected.shape),
+        dtype=tt_input_dtype,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=memory_config,
+    )
+    output = ttnn.to_torch(ttnn.typecast(input_tensor, ttnn.bfloat16, memory_config=memory_config))
+    # Compare bits: a tolerance would hide a one-ULP rounding difference.
+    assert torch.equal(output.view(torch.int16), expected.view(torch.int16))
+
+
 @pytest.mark.parametrize(
     "tt_input_dtype, tt_output_dtype, expected",
     [
