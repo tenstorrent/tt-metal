@@ -414,6 +414,11 @@ def test_p_store(mesh_device, device_params, monkeypatch):
             pcc_min=round(min(pa), 6),
             bit_equal=all(torch.equal(x, y) for a, bb in zip(outs_a, outs_b) for x, y in zip(a, bb)),
         )
+        res["p_out_pcc_per_chunk_chip"] = [
+            round(x, 6) for x in pa
+        ]  # (chunk-major: chunk0 chip0, chunk0 last chip, chunk1 ..)
+        res["p_out_a_absmax"] = [round(float(x.abs().max()), 4) for a in outs_a for x in a]
+        res["p_out_b_absmax"] = [round(float(y.abs().max()), 4) for bb in outs_b for y in bb]
     carries = {}
     cdiag = (
         []
