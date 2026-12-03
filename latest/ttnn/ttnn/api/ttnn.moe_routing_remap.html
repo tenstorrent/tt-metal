@@ -377,115 +377,46 @@
 </h1>
 <span class="target" id="id1"></span><dl class="py function">
 <dt class="sig sig-object py" id="ttnn.moe_routing_remap">
-<span class="sig-prename descclassname"><span class="pre">ttnn.</span></span><span class="sig-name descname"><span class="pre">moe_routing_remap</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">routing_weights_tensor</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">non_zero_weight_size</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">expert_parallel_size</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">cluster_axis</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span></span></em>, <em class="sig-param"><span class="o"><span class="pre">*</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">memory_config</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.MemoryConfig</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">optional_output_tensor</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">→</span> <span class="sig-return-typehint"><span class="pre">ttnn.Tensor</span></span></span><a class="headerlink" href="#ttnn.moe_routing_remap" title="Permalink to this definition"></a>
+<span class="sig-prename descclassname"><span class="pre">ttnn.</span></span><span class="sig-name descname"><span class="pre">moe_routing_remap</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">routing_weights_tensor</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">non_zero_weight_size</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">integer</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">expert_parallel_size</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">integer</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">cluster_axis</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">integer</span></span></em>, <em class="sig-param"><span class="o"><span class="pre">*</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">memory_config</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.MemoryConfig</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">optional_output_tensor</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">→</span> <span class="sig-return-typehint"><span class="pre">ttnn.Tensor</span></span></span><a class="headerlink" href="#ttnn.moe_routing_remap" title="Permalink to this definition"></a>
 </dt>
 <dd>
-<p>Splits the non-zero MoE routing weights among the devices along one axis of the mesh. The non-zero weights of
-<cite>routing_weights_tensor</cite>, in increasing expert order, form <cite>expert_parallel_size</cite> consecutive groups of
-<code class="docutils literal notranslate"><span class="pre">non_zero_weight_size</span> <span class="pre">/</span> <span class="pre">expert_parallel_size</span></code> weights. Device <code class="docutils literal notranslate"><span class="pre">i</span></code> along <cite>cluster_axis</cite>, counting from 0,
-keeps the weights of group <code class="docutils literal notranslate"><span class="pre">i</span></code> at their expert positions, and 0 for every other expert.</p>
-<p>For example, with 16 experts, <code class="docutils literal notranslate"><span class="pre">non_zero_weight_size=8</span></code> and 4 devices along <cite>cluster_axis</cite>
-(<code class="docutils literal notranslate"><span class="pre">expert_parallel_size=4</span></code>), each device keeps 2 weights:</p>
-<table class="docutils align-default">
-<thead>
-<tr class="row-odd">
-<th class="head"><p>Tensor</p></th>
-<th class="head"><p>Weights</p></th>
-</tr>
-</thead>
-<tbody>
-<tr class="row-even">
-<td><p><cite>routing_weights_tensor</cite>, on every device</p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">[0,</span> <span class="pre">1,</span> <span class="pre">0,</span> <span class="pre">2,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">3,</span> <span class="pre">4,</span> <span class="pre">0,</span> <span class="pre">5,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">6,</span> <span class="pre">7,</span> <span class="pre">0,</span> <span class="pre">8]</span></code></p></td>
-</tr>
-<tr class="row-odd">
-<td><p>Output of device 0 along <cite>cluster_axis</cite></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">[0,</span> <span class="pre">1,</span> <span class="pre">0,</span> <span class="pre">2,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">0]</span></code></p></td>
-</tr>
-<tr class="row-even">
-<td><p>Output of device 1 along <cite>cluster_axis</cite></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">[0,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">3,</span> <span class="pre">4,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">0]</span></code></p></td>
-</tr>
-<tr class="row-odd">
-<td><p>Output of device 2 along <cite>cluster_axis</cite></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">[0,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">5,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">6,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">0]</span></code></p></td>
-</tr>
-<tr class="row-even">
-<td><p>Output of device 3 along <cite>cluster_axis</cite></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">[0,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">0,</span> <span class="pre">7,</span> <span class="pre">0,</span> <span class="pre">8]</span></code></p></td>
-</tr>
-</tbody>
-</table>
-<p>On a single device, <cite>expert_parallel_size</cite> is 1 and the output equals <cite>routing_weights_tensor</cite>.</p>
+<p>Remap MoE routing weights to local device routing weights. Partitions groups of non-zero weights, which may be
+non-uniformly distributed, and maps them to devices along the specified cluster axis.</p>
+<p>for example:,</p>
+<p>non_zero_weight_size=8,
+expert_parallel_size=4,
+Total experts= 32
+routing_weights_tensor (1,total_experts): [0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 3, 0, 0, 4, 5, 0, 0, 0, 6,0, 0, 0, 7, 0, 8, 0, 0, 0, 0, 0, 0, 0]</p>
+<p>Each device will have 2 non-zero values in their output.</p>
+<p>cluster device 0: [0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+cluster device 1: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 4, 0, 0, 0, 0, 0,0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+cluster device 2: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 6,0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+cluster device 3: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,0, 0, 0, 7, 0, 8, 0, 0, 0, 0, 0, 0, 0]</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span>
 </dt>
 <dd class="field-odd">
 <ul class="simple">
-<li><p><span class="tt-api-param-name"><strong>routing_weights_tensor</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">the routing weights, of shape <code class="docutils literal notranslate"><span class="pre">[1,</span> <span class="pre">experts]</span></code> with <code class="docutils literal notranslate"><span class="pre">experts</span></code> at most 65536, replicated on every device: one weight per expert. Exactly <cite>non_zero_weight_size</cite> weights must be non-zero, and the others <code class="docutils literal notranslate"><span class="pre">0</span></code> or <code class="docutils literal notranslate"><span class="pre">-0.0</span></code>.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>non_zero_weight_size</strong> (<em>int</em>)</span><span class="tt-api-param-desc">the number of non-zero weights in <cite>routing_weights_tensor</cite>. Must be greater than 0, at most <code class="docutils literal notranslate"><span class="pre">experts</span></code>, and a multiple of <cite>expert_parallel_size</cite>.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>expert_parallel_size</strong> (<em>int</em>)</span><span class="tt-api-param-desc">the number of groups to split the non-zero weights into. Must equal the number of devices along <cite>cluster_axis</cite> of the mesh (1 on a single device), and divide <code class="docutils literal notranslate"><span class="pre">experts</span></code>.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>cluster_axis</strong> (<em>int</em>)</span><span class="tt-api-param-desc">the mesh axis to split the weights along: 0 or 1. The device at mesh coordinate <code class="docutils literal notranslate"><span class="pre">(row,</span> <span class="pre">column)</span></code> is device <code class="docutils literal notranslate"><span class="pre">row</span></code> along axis 0 and device <code class="docutils literal notranslate"><span class="pre">column</span></code> along axis 1.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>routing_weights_tensor</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">tensor of weights for selected experts, replicated on all devices <cite>[1, total_experts]</cite></span></p></li>
+<li><p><span class="tt-api-param-name"><strong>non_zero_weight_size</strong> (<em>integer</em>)</span><span class="tt-api-param-desc">Total number of selected experts, non-zero weights in routing_weights_tensor.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>expert_parallel_size</strong> (<em>integer</em>)</span><span class="tt-api-param-desc">Number of devices in a cluster.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>cluster_axis</strong> (<em>integer</em>)</span><span class="tt-api-param-desc">Device mesh axis of cluster, 0: rows, 1: columns.</span></p></li>
 </ul>
 </dd>
 <dt class="field-even">Keyword Arguments<span class="colon">:</span>
 </dt>
 <dd class="field-even">
 <ul class="simple">
-<li><p><span class="tt-api-param-name"><strong>memory_config</strong> (<em>ttnn.MemoryConfig</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">Memory configuration of the output. It must be interleaved. Defaults to <cite>None</cite>, which uses the memory configuration of <cite>routing_weights_tensor</cite>.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>optional_output_tensor</strong> (<em>ttnn.Tensor</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">Preallocated tensor for the output. It must have the shape, dtype and layout of <cite>routing_weights_tensor</cite>, and the output memory configuration that <cite>memory_config</cite> gives. Defaults to <cite>None</cite>.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>memory_config</strong> (<em>ttnn.MemoryConfig</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">Optional memory configuration for the output. Defaults to <cite>None</cite>.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>optional_output_tensor</strong> (<em>ttnn.Tensor</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">Optional output buffer.</span></p></li>
 </ul>
 </dd>
 <dt class="field-odd">Returns<span class="colon">:</span>
 </dt>
 <dd class="field-odd">
-<p><span class="tt-api-param-name"><em>ttnn.Tensor</em></span><span class="tt-api-param-desc">on each device, the weights of the device’s group at their expert positions and 0 for the other experts, with the shape, dtype and layout of <cite>routing_weights_tensor</cite>.</span></p>
+<p><span class="tt-api-param-name"><em>ttnn.Tensor</em></span><span class="tt-api-param-desc">Tensor containing the device partitioned local weights, <cite>[devices/devices, total_experts]</cite></span></p>
 </dd>
 </dl>
-<div class="admonition note">
-<p class="admonition-title">Note</p>
-<p>Supported dtypes and layouts:</p>
-<table class="docutils align-default">
-<thead>
-<tr class="row-odd">
-<th class="head"><p>Dtypes</p></th>
-<th class="head"><p>Layouts</p></th>
-</tr>
-</thead>
-<tbody>
-<tr class="row-even">
-<td><p>BFLOAT16, FLOAT32</p></td>
-<td><p>ROW_MAJOR</p></td>
-</tr>
-</tbody>
-</table>
-</div>
-<dl class="simple">
-<dt>Memory Support:</dt>
-<dd>
-<ul class="simple">
-<li><p>Interleaved: DRAM and L1</p></li>
-</ul>
-</dd>
-</dl>
-<div class="admonition-example admonition">
-<p class="admonition-title">Example</p>
-<div class="highlight-python notranslate">
-<div class="highlight"><pre><span></span><span class="c1"># Routing weights of 32 experts, 4 of them selected</span>
-<span class="n">routing_weights</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">((</span><span class="mi">1</span><span class="p">,</span> <span class="mi">32</span><span class="p">))</span>
-<span class="n">routing_weights</span><span class="p">[</span><span class="mi">0</span><span class="p">,</span> <span class="p">[</span><span class="mi">3</span><span class="p">,</span> <span class="mi">10</span><span class="p">,</span> <span class="mi">17</span><span class="p">,</span> <span class="mi">28</span><span class="p">]]</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">([</span><span class="mf">0.5</span><span class="p">,</span> <span class="mf">0.25</span><span class="p">,</span> <span class="mf">0.125</span><span class="p">,</span> <span class="mf">0.125</span><span class="p">])</span>
-<span class="n">routing_weights_tt</span> <span class="o">=</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">from_torch</span><span class="p">(</span>
-    <span class="n">routing_weights</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">ttnn</span><span class="o">.</span><span class="n">bfloat16</span><span class="p">,</span> <span class="n">layout</span><span class="o">=</span><span class="n">ttnn</span><span class="o">.</span><span class="n">ROW_MAJOR_LAYOUT</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span>
-<span class="p">)</span>
-
-<span class="c1"># A single device is the only device along cluster_axis, so it keeps all 4 non-zero weights</span>
-<span class="n">local_weights</span> <span class="o">=</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">moe_routing_remap</span><span class="p">(</span>
-    <span class="n">routing_weights_tt</span><span class="p">,</span> <span class="n">non_zero_weight_size</span><span class="o">=</span><span class="mi">4</span><span class="p">,</span> <span class="n">expert_parallel_size</span><span class="o">=</span><span class="mi">1</span><span class="p">,</span> <span class="n">cluster_axis</span><span class="o">=</span><span class="mi">0</span>
-<span class="p">)</span>
-<span class="n">logger</span><span class="o">.</span><span class="n">debug</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Local Routing Weights Shape: </span><span class="si">{</span><span class="n">local_weights</span><span class="o">.</span><span class="n">shape</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>  <span class="c1"># Shape([1, 32])</span>
-</pre></div>
-</div>
-</div>
 </dd>
 </dl>
 

@@ -356,89 +356,56 @@
 </h1>
 <span class="target" id="id1"></span><dl class="py function">
 <dt class="sig sig-object py" id="ttnn.transformer.fused_recurrent_gated_delta_rule">
-<span class="sig-prename descclassname"><span class="pre">ttnn.transformer.</span></span><span class="sig-name descname"><span class="pre">fused_recurrent_gated_delta_rule</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">q</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">k</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">v</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">g</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">beta</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span></span></em>, <em class="sig-param"><span class="o"><span class="pre">*</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">scale</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">float</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">initial_state</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">inplace_final_state</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">bool</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">output_final_state</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">bool</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">output_per_token_state</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">bool</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">use_qk_l2norm_in_kernel</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">bool</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">output_tensor</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">initial_state_block_idx</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">memory_config</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.MemoryConfig</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">compute_kernel_config</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.DeviceComputeKernelConfig</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">program_config</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.transformer.FusedRecurrentGdnProgramConfig</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">→</span> <span class="sig-return-typehint"><span class="pre">tuple</span><span class="p"><span class="pre">[</span></span><span class="pre">ttnn.Tensor</span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="pre">ttnn.Tensor</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span><span class="p"><span class="pre">]</span></span></span></span><a class="headerlink" href="#ttnn.transformer.fused_recurrent_gated_delta_rule" title="Permalink to this definition"></a>
+<span class="sig-prename descclassname"><span class="pre">ttnn.transformer.</span></span><span class="sig-name descname"><span class="pre">fused_recurrent_gated_delta_rule</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">q</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">k</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">v</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">g</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">beta</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span></span></em>, <em class="sig-param"><span class="o"><span class="pre">*</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">scale</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">float</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">initial_state</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">initial_state_block_idx</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">output_final_state</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">bool</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">output_per_token_state</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">bool</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">use_qk_l2norm</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">bool</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">→</span> <span class="sig-return-typehint"><span class="pre">tuple</span><span class="p"><span class="pre">[</span></span><span class="pre">ttnn.Tensor</span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="pre">ttnn.Tensor</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span><span class="p"><span class="pre">]</span></span></span></span><a class="headerlink" href="#ttnn.transformer.fused_recurrent_gated_delta_rule" title="Permalink to this definition"></a>
 </dt>
 <dd>
-<p>Fused recurrent Gated Delta Rule (flash-linear-attention <cite>fused_recurrent_gated_delta_rule</cite>): the per-token
-recurrence of gated-DeltaNet decode (T = 1) and speculative verify (T = K + 1), one program per call, the
-state carried on-core across the T tokens. One Tensix core per (batch row, value head) in this build.</p>
-<p>Per token t and value head hv, which reads key head hv // (HV // H), with S the fp32 state [K, V]:</p>
-<div class="highlight-default notranslate">
-<div class="highlight"><pre><span></span>q̂ = q / sqrt(sum(q²) + ε), k̂ = k / sqrt(sum(k²) + ε)   use_qk_l2norm_in_kernel; ε = 1e-6 INSIDE the root;
-                                                       otherwise q̂ = q and k̂ = k (the caller normalised)
-q̃ = q̂ · scale                                          scale AFTER the norm; default K**-0.5
-S ← exp(g_t) · S                                        decay before the read
-u = β_t · (v_t − k̂ S);  S ← S + k̂ᵀ u;  o_t = q̃ S       o reads the POST-update state
-</pre></div>
-</div>
-<p>Argument order: positional (q, k, v, g, beta), as FLA’s fused kernels. FLA’s naive reference
-<cite>naive_recurrent_gated_delta_rule</cite> takes (q, k, v, beta, g): the last two are swapped. The registered golden
-(ttnn.get_golden_function) takes this op’s order.</p>
+<p>Fused recurrent Gated Delta Rule forward (flash-linear-attention algorithm).</p>
+<p>Single-token decode (T=1) and K+1-token speculative verify are the same op: one Tensix core
+per head walks the T token axis sequentially, holding the recurrent state on-core. Matches
+FLA <cite>naive_recurrent_gated_delta_rule</cite> (fp32/HiFi4). q/k must be L2-normalized over K on host.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span>
 </dt>
 <dd class="field-odd">
 <ul class="simple">
-<li><p><span class="tt-api-param-name"><strong>q</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">[B, T, H, K] bf16 or fp32, TILE, interleaved. Normalised over K by the caller unless
-use_qk_l2norm_in_kernel.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>k</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">[B, T, H, K], as q.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>v</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">[B, T, HV, V], the dtype of q. HV is a multiple of H.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>g</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">[B, T, HV] log-space decay, g ≤ 0 (exp(g) is applied in the op), bf16 or fp32.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>beta</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">[B, T, HV] post-sigmoid write strength, bf16 or fp32.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>q</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">[B, T, H,  K]  (L2-normalized over K)</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>k</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">[B, T, H,  K]  (L2-normalized over K)</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>v</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">[B, T, HV, V]</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>g</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">[B, T, HV]     log-space decay (exp(g) applied internally)</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>beta</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">[B, T, HV]     gate (already sigmoid’d)</span></p></li>
 </ul>
 </dd>
 <dt class="field-even">Keyword Arguments<span class="colon">:</span>
 </dt>
 <dd class="field-even">
 <ul class="simple">
-<li><p><span class="tt-api-param-name"><strong>scale</strong> (<em>float</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">multiplies q after the optional norm. Default K**-0.5.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>initial_state</strong> (<em>ttnn.Tensor</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">[Bs, HV, K, V] fp32 TILE, Bs &gt;= B: rows [0:B] are the state
-before token 0 of each batch row, rows [B:Bs] are not read (the leading-row form of a wider decode
-bucket); zeros when absent. In ring mode the [T*B*HV, K, V] ring (see initial_state_block_idx).</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>inplace_final_state</strong> (<em>bool</em>)</span><span class="tt-api-param-desc">write the state after the last token back into rows [0:B] of initial_state
-and return that tensor (the same buffer, not a copy). Requires initial_state; exclusive with
-output_per_token_state and with ring mode.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>output_final_state</strong> (<em>bool</em>)</span><span class="tt-api-param-desc">return the state after the last token, [B, HV, K, V].</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>output_per_token_state</strong> (<em>bool</em>)</span><span class="tt-api-param-desc">return the state after every token, [B, T, HV, K, V]; overrides
-output_final_state.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>use_qk_l2norm_in_kernel</strong> (<em>bool</em>)</span><span class="tt-api-param-desc">normalise q and k over K inside the op (ε inside the root), before the
-scale.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>output_tensor</strong> (<em>ttnn.Tensor</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">preallocated o, [B, T, HV, V] in the input dtype, TILE; o is
-written into it and it is returned.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>initial_state_block_idx</strong> (<em>ttnn.Tensor</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">ring mode, the deferred per-head initial-state select of
-the Qwen3.6 verify path. Head h starts from ring block idx[h] of the [T*BH, K, V] initial_state
-instead of block h and writes its per-token states back in place; the returned state is that same
-tensor. [BH] or [1, BH] uint32/int32, ROW_MAJOR, interleaved on device; BH = B*HV, h = b*HV + hv.
-Requires output_per_token_state=True and an fp32 TILE initial_state of exact shape [T*BH, K, V].
-Caller contract: idx[h] % BH == h for every h.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>memory_config</strong> (<em>ttnn.MemoryConfig</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">placement of the outputs; DRAM interleaved by default.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>compute_kernel_config</strong> (<em>ttnn.DeviceComputeKernelConfig</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">HiFi4, fp32 accumulation and exact
-mode by default; fp32 accumulation is required.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>program_config</strong> (<em>ttnn.transformer.FusedRecurrentGdnProgramConfig</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">the geometry; absent, the
-op chooses. This build accepts only the defaults (one whole head per core).</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>scale</strong> (<em>float</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">query scale, defaults to K**-0.5.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>initial_state</strong> (<em>ttnn.Tensor</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">[B, HV, K, V]; in “ring” mode the [T*BH, K, V] ring
+(see initial_state_block_idx).</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>initial_state_block_idx</strong> (<em>ttnn.Tensor</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">enables “ring” mode: head h starts from ring
+block idx[h] instead of block h, and its per-token states are written back in place.
+[BH] or [1, BH] uint32/int32, ROW_MAJOR, interleaved on device; BH = B*HV, h = b*HV + hv.
+Requires output_per_token_state=True and an fp32 TILE interleaved initial_state of exact shape
+[T*BH, K, V] (block t*BH + h is head h’s state after token t). The returned state is that
+same tensor (same buffer), not a copy.
+Caller contract: idx[h] % BH == h for every h. Each core then reads only blocks it wrote itself,
+and reads its whole initial state before its first per-token write, so no cross-core
+ordering is needed.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>output_final_state</strong> (<em>bool</em>)</span><span class="tt-api-param-desc">default False.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>output_per_token_state</strong> (<em>bool</em>)</span><span class="tt-api-param-desc">default False. When True, returns the state AFTER every
+token as [B, T, HV, K, V] (speculative-verify slots); overrides output_final_state.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>use_qk_l2norm</strong> (<em>bool</em>)</span><span class="tt-api-param-desc">must be False (L2-norm is done on host).</span></p></li>
+<li><p><strong>memory_config</strong> (<em>ttnn.MemoryConfig</em><em>, </em><em>optional</em>) – </p></li>
+<li><p><strong>compute_kernel_config</strong> (<em>ttnn.DeviceComputeKernelConfig</em><em>, </em><em>optional</em>) – </p></li>
 </ul>
 </dd>
 <dt class="field-odd">Returns<span class="colon">:</span>
 </dt>
 <dd class="field-odd">
-<p><span class="tt-api-param-name"><em>tuple[ttnn.Tensor, Optional[ttnn.Tensor]]</em></span><span class="tt-api-param-desc">o [B, T, HV, V] in the input dtype, row t the read of the
-state after token t’s own write; state None, [B, HV, K, V] (final), [B, T, HV, K, V] (per token), the
-initial_state tensor (in place), or the ring tensor itself (ring mode).</span></p>
+<p><span class="tt-api-param-name"><em>tuple[ttnn.Tensor, Optional[ttnn.Tensor]]</em></span><span class="tt-api-param-desc">    o [B, T, HV, V],
+state [B, T, HV, K, V] (per-token) or [B, HV, K, V] (final), if requested.</span></p>
 </dd>
 </dl>
-<p>What this build serves: the gated-DeltaNet decode (T = 1) and speculative verify (T = K + 1) of the
-Qwen3.5 / 3.6 / 3.8 layers on one chip or a tensor-parallel slice, straight from the layer’s own tensors:
-the GQA key-head mapping, the norm, the scale, the bf16 widening and rounding, the zero state and the state
-and output layouts (in place, per token, the ring) are the kernels’ work, so one call is one program with
-common runtime arguments and nothing else is launched. The per-head state pool and the in-kernel gates
-are later keyword additions.</p>
-<p>Limits of this build: B*HV must fit the compute grid (one core per head); T is at most 32 per call;
-every tensor but the ring’s block index is TILE and interleaved, in plain 32x32 tiles (not transposed) with the
-default tile padding. Every combination rule is checked in a fixed order, so a wrong call fails on its own
-message: HV a multiple of H; K and V multiples of 32; q, k and v of one dtype; initial_state [Bs &gt;= B, HV, K,
-V] fp32; inplace_final_state needs initial_state; output_tensor of o’s shape in the input dtype; ring mode
-needs output_per_token_state. The indexed state pool and the in-kernel gate options are not in this
-signature; they arrive as keyword additions, so a call written against this signature keeps working.</p>
 </dd>
 </dl>
 

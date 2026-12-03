@@ -772,7 +772,7 @@
             <span class="n">stride</span><span class="o">=</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">patch_size</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">patch_size</span><span class="p">),</span>  <span class="c1"># Non-overlapping patches: stride = kernel_size</span>
             <span class="n">padding</span><span class="o">=</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="mi">0</span><span class="p">),</span>  <span class="c1"># No padding needed</span>
             <span class="n">dilation</span><span class="o">=</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">1</span><span class="p">),</span>  <span class="c1"># Standard convolution (no dilation)</span>
-            <span class="n">groups</span><span class="o">=</span><span class="mi">1</span><span class="p">,</span>  <span class="c1"># Standard convolution (not grouped/depthwise)</span>
+            <span class="n">groups</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span>  <span class="c1"># Standard convolution (not grouped/depthwise)</span>
             <span class="n">device</span><span class="o">=</span><span class="n">get_device</span><span class="p">(),</span>
             <span class="n">return_weights_and_bias</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>  <span class="c1"># We already have weights, don't return them</span>
             <span class="n">return_output_dim</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>  <span class="c1"># We know the output dimensions</span>

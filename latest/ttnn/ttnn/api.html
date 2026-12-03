@@ -1608,7 +1608,7 @@ use <code class="docutils literal notranslate"><span class="pre">align_shape_to_
 </div>
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.sigmoid_accurate.html#ttnn.sigmoid_accurate" title="ttnn.sigmoid_accurate"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.sigmoid_accurate</span></code></a></p>
-<p class="tt-api-card-desc">Applies sigmoid_accurate to <code class="xref py py-attr docutils literal notranslate"><span class="pre">input_tensor</span></code> element-wise.</p>
+<p class="tt-api-card-desc">Deprecated in favor of ttnn.sigmoid.</p>
 </div>
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.sign.html#ttnn.sign" title="ttnn.sign"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.sign</span></code></a></p>
@@ -2164,7 +2164,7 @@ use <code class="docutils literal notranslate"><span class="pre">align_shape_to_
 </div>
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.moe_routing_remap.html#ttnn.moe_routing_remap" title="ttnn.moe_routing_remap"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.moe_routing_remap</span></code></a></p>
-<p class="tt-api-card-desc">Splits the non-zero MoE routing weights among the devices along one axis of the mesh.</p>
+<p class="tt-api-card-desc">Remap MoE routing weights to local device routing weights.</p>
 </div>
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.move.html#ttnn.move" title="ttnn.move"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.move</span></code></a></p>
@@ -2204,7 +2204,7 @@ use <code class="docutils literal notranslate"><span class="pre">align_shape_to_
 </div>
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.reshard.html#ttnn.reshard" title="ttnn.reshard"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.reshard</span></code></a></p>
-<p class="tt-api-card-desc">Copies the sharded tensor <cite>input_tensor</cite> into the sharded memory configuration <cite>output_memory_config</cite>, which can change the shard shape, the core grid, the memory layout and the buffer type.</p>
+<p class="tt-api-card-desc">Converts a tensor from one sharded layout to another sharded layout</p>
 </div>
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.roll.html#ttnn.roll" title="ttnn.roll"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.roll</span></code></a></p>
@@ -2397,7 +2397,7 @@ use <code class="docutils literal notranslate"><span class="pre">align_shape_to_
 </div>
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.transformer.fused_recurrent_gated_delta_rule.html#ttnn.transformer.fused_recurrent_gated_delta_rule" title="ttnn.transformer.fused_recurrent_gated_delta_rule"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.transformer.fused_recurrent_gated_delta_rule</span></code></a></p>
-<p class="tt-api-card-desc">Fused recurrent Gated Delta Rule (flash-linear-attention <cite>fused_recurrent_gated_delta_rule</cite>): the per-token recurrence of gated-DeltaNet decode (T = 1) and speculative verify (T = K + 1), one program per call, the state carried on-core across the T tokens.</p>
+<p class="tt-api-card-desc">Fused recurrent Gated Delta Rule forward (flash-linear-attention algorithm).</p>
 </div>
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.transformer.gated_delta_attn_seq.html#ttnn.transformer.gated_delta_attn_seq" title="ttnn.transformer.gated_delta_attn_seq"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.transformer.gated_delta_attn_seq</span></code></a></p>
