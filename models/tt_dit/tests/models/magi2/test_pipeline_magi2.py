@@ -392,6 +392,8 @@ def test_preview_pass_time(mesh_device):
             switches[sw] = (lambda on, nm=nm: _a36([nm], on), a36_state)
         # "a36new": the three of a36's second round together (nrs, hsk, skq)
         switches["a36new"] = (lambda on: _a36(list(a36_mod.NEW_SET), on), a36_state)
+        # "a36all": every a36 kernel to turn on (ALL_SET + NEW_SET) vs none
+        switches["a36all"] = (lambda on: _a36(list(a36_mod.ALL_SET + a36_mod.NEW_SET), on), a36_state)
         # "a36": the set to turn on (dm: no gain in 252018; postpair: superseded by postv2)
         a36_set = list(a36_mod.ALL_SET)
         switches["a36"] = (lambda on: _a36(a36_set, on), a36_state)
