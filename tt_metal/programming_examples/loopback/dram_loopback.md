@@ -9,7 +9,7 @@ We\'ll go through this code section by section. Note that we have this exact, fu
 To build and execute, you may use the following commands:
 ```bash
     ./build_metal.sh --build-programming-examples
-    ./build/programming_examples/loopback
+    ./build/programming_examples/metal_example_loopback
 ```
 
 ## Mesh setup
@@ -22,7 +22,7 @@ auto mesh_device = distributed::MeshDevice::create_unit_mesh(device_id);
 distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue();
 distributed::MeshWorkload workload;
 distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(mesh_device->shape());
-Program program = CreateProgram();
+Program program = CreateProgram(*mesh_device);
 ```
 
 ## Create buffers in DRAM and L1

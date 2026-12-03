@@ -9,15 +9,14 @@
 #include "ttnn/operations/ccl/common/host/descriptor_runtime_args.hpp"
 #include "ttnn/operations/ccl/common/types/ccl_types_args_emitters.hpp"
 #include "ttnn/operations/ccl/common/uops/command_lowering.hpp"
-#include "ttnn/operations/ccl/sharding_addrgen_helper.hpp"
 #include "ttnn/global_semaphore.hpp"
 
-#include <tt-metalium/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 #include <algorithm>
 #include <numeric>
 
@@ -54,7 +53,6 @@ tt::tt_metal::ProgramDescriptor build_broadcast_descriptor_at(
         input_tensor, coord, -1, operation_attributes.topology, operation_attributes.cluster_axis);
     TT_FATAL(forward_coord.has_value() || backward_coord.has_value(), "DEBUG: forward_coord or backward_coord is null");
 
-    bool sharded = input_tensor.memory_config().memory_layout() != TensorMemoryLayout::INTERLEAVED;
     bool tilized = input_tensor.layout() == ttnn::TILE_LAYOUT;
 
     uint32_t num_width_shards = 1;
@@ -79,7 +77,7 @@ tt::tt_metal::ProgramDescriptor build_broadcast_descriptor_at(
 
     // Info for RM tensors
     uint32_t row_size = input_tensor.logical_shape()[-1] * input_tensor.element_size();
-    uint32_t page_size = input_tensor.buffer()->aligned_page_size();
+    uint32_t page_size = input_tensor.mesh_buffer().aligned_page_size();
 
     uint32_t num_rows = std::accumulate(
         input_tensor.logical_shape().cbegin(),
@@ -96,7 +94,7 @@ tt::tt_metal::ProgramDescriptor build_broadcast_descriptor_at(
         dtype == DataType::BFLOAT16 ? std::bit_floor(fabric_max_packet_size_bytes) : fabric_max_packet_size_bytes;
     const size_t packet_size_bytes = tilized ? fabric_max_packet_size_bytes : MAX_PACKET_SIZE_BYTES;
     size_t max_packet_size = packet_size_bytes;
-    uint32_t l1_scratch_cb_page_size_bytes = input_tensor.buffer()->aligned_page_size();
+    uint32_t l1_scratch_cb_page_size_bytes = input_tensor.mesh_buffer().aligned_page_size();
     uint32_t num_pages_per_packet = packet_size_bytes / l1_scratch_cb_page_size_bytes;
     uint32_t cb_num_pages = 3 * num_pages_per_packet;  // triple buffering
     uint32_t src0_cb_index = tt::CB::c_in0;
@@ -129,16 +127,16 @@ tt::tt_metal::ProgramDescriptor build_broadcast_descriptor_at(
     });
 
     // Tensor Info
-    const auto input_tensor_num_pages = input_tensor.buffer()->num_pages();
+    const auto input_tensor_num_pages = input_tensor.mesh_buffer().num_pages();
     bool is_sender = coord == operation_attributes.sender_coord;
 
     // KERNEL CREATION
     // Reader
     std::vector<uint32_t> reader_compile_args = {
-        src0_cb_index,                               // cb0_id
-        num_pages_per_packet,                        // packet_size_in_pages
-        input_tensor.buffer()->aligned_page_size(),  // tensor0_page_size
-        is_sender,                                   // is_sender
+        src0_cb_index,                                   // cb0_id
+        num_pages_per_packet,                            // packet_size_in_pages
+        input_tensor.mesh_buffer().aligned_page_size(),  // tensor0_page_size
+        is_sender,                                       // is_sender
     };
 
     if (!tilized) {
@@ -155,12 +153,12 @@ tt::tt_metal::ProgramDescriptor build_broadcast_descriptor_at(
 
     // Writer kernel
     std::vector<uint32_t> writer_compile_args = {
-        src0_cb_index,                               // cb0_id
-        num_pages_per_packet,                        // packet_size_in_pages
-        input_tensor.buffer()->aligned_page_size(),  // tensor0_page_size
-        num_targets_forward,                         // num_targets_forward_direction
-        num_targets_backward,                        // num_targets_backward_direction
-        is_sender,                                   // is_sender
+        src0_cb_index,                                   // cb0_id
+        num_pages_per_packet,                            // packet_size_in_pages
+        input_tensor.mesh_buffer().aligned_page_size(),  // tensor0_page_size
+        num_targets_forward,                             // num_targets_forward_direction
+        num_targets_backward,                            // num_targets_backward_direction
+        is_sender,                                       // is_sender
     };
 
     if (!tilized) {
@@ -188,15 +186,9 @@ tt::tt_metal::ProgramDescriptor build_broadcast_descriptor_at(
     }
     writer_compile_args.insert(writer_compile_args.end(), mcast_forward_args.begin(), mcast_forward_args.end());
     writer_compile_args.insert(writer_compile_args.end(), mcast_backward_args.begin(), mcast_backward_args.end());
-    std::map<std::string, std::string> kernel_defines;
-    if (sharded) {
-        kernel_defines["SHARDED"] = "1";
-        shard_builder::extend_sharding_compile_time_args(input_tensor, reader_compile_args);
-        shard_builder::extend_sharding_compile_time_args(input_tensor, writer_compile_args);
-    } else {
-        tt::tt_metal::TensorAccessorArgs(input_tensor.buffer()).append_to(reader_compile_args);
-        tt::tt_metal::TensorAccessorArgs(input_tensor.buffer()).append_to(writer_compile_args);
-    }
+    // The kernels address interleaved and sharded tensors through TensorAccessor.
+    tt::tt_metal::TensorAccessorArgs(input_tensor.buffer()).append_to(reader_compile_args);
+    tt::tt_metal::TensorAccessorArgs(input_tensor.buffer()).append_to(writer_compile_args);
     tt::tt_metal::KernelDescriptor reader_kernel_desc;
     reader_kernel_desc.kernel_source =
         tilized ? "ttnn/cpp/ttnn/operations/ccl/broadcast/device/kernels/broadcast_tile_reader.cpp"
@@ -204,7 +196,6 @@ tt::tt_metal::ProgramDescriptor build_broadcast_descriptor_at(
     reader_kernel_desc.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
     reader_kernel_desc.core_ranges = sender_worker_core_range;
     reader_kernel_desc.compile_time_args = std::move(reader_compile_args);
-    reader_kernel_desc.defines = {kernel_defines.begin(), kernel_defines.end()};
     reader_kernel_desc.config = tt::tt_metal::ReaderConfigDescriptor{};
     desc.kernels.push_back(std::move(reader_kernel_desc));
 
@@ -216,7 +207,6 @@ tt::tt_metal::ProgramDescriptor build_broadcast_descriptor_at(
     writer_kernel_desc.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
     writer_kernel_desc.core_ranges = sender_worker_core_range;
     writer_kernel_desc.compile_time_args = std::move(writer_compile_args);
-    writer_kernel_desc.defines = {kernel_defines.begin(), kernel_defines.end()};
     writer_kernel_desc.config = tt::tt_metal::WriterConfigDescriptor{};
     desc.kernels.push_back(std::move(writer_kernel_desc));
     tt::tt_metal::KernelHandle worker_sender_reader_kernel_id = 0;
@@ -247,12 +237,6 @@ tt::tt_metal::ProgramDescriptor build_broadcast_descriptor_at(
         reader_rt_args.push_back(input_tensor.buffer());                   // tensor_address0
         reader_rt_args.push_back(input_tile_id_start * num_width_shards);  // tile_id_start
         reader_rt_args.push_back(input_tile_id_end * num_width_shards);    // tile_id_end
-
-        if (sharded) {
-            std::vector<uint32_t> sharding_rt_args;
-            shard_builder::extend_sharding_run_time_args(input_tensor, sharding_rt_args);
-            reader_rt_args.append(sharding_rt_args);
-        }
         desc.kernels[worker_sender_reader_kernel_id].emplace_runtime_args(core, reader_rt_args);
 
         // Set writer runtime args
@@ -279,9 +263,6 @@ tt::tt_metal::ProgramDescriptor build_broadcast_descriptor_at(
         };
         auto num_connections = (int)forward_coord.has_value() + (int)backward_coord.has_value();
         writer_rt_args.push_back(num_connections);
-        if (sharded) {
-            shard_builder::extend_sharding_run_time_args(input_tensor, writer_rt_args);
-        }
 
         const auto sender_fabric_node_id = mesh_device->get_fabric_node_id(coord);
         std::vector<tt::tt_fabric::FabricNodeId> dst_nodes;

@@ -25,7 +25,6 @@ static constexpr std::uint32_t MAX_TILES_DEST = ckernel::get_dest_max_tiles<dest
 static_assert(BLOCK_CT_DIM <= MAX_TILES_DEST, "Block must fit in Dest register");
 static_assert(BLOCK_CT_DIM + TILE_DST_CT_OFFSET <= MAX_TILES_DEST, "Block and destination offset must fit in Dest register");
 static_assert(FULL_CT_DIM % BLOCK_CT_DIM == 0, "FULL_CT_DIM must be divisible by BLOCK_CT_DIM");
-constexpr std::uint32_t TILE_CNT = FULL_RT_DIM * FULL_CT_DIM;
 
 constexpr std::uint32_t pack_untilize_blocks_per_row()
 {
@@ -115,7 +114,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             else
             {
                 const std::uint32_t src_handshake_iters = LOOP_FACTOR * _perf_src_handshake_iters_(false /* tilize_en */, TILE_CNT, num_faces);
-                _perf_unpack_loop_set_valid<true /* set_a */, is_fp32_dest_acc_en /* set_b */>(src_handshake_iters);
+                _perf_unpack_stream_set_valid<true /* set_a */, is_fp32_dest_acc_en /* set_b */, PERF_RUN_TYPE>(src_handshake_iters);
             }
         }
         else if constexpr (PERF_RUN_TYPE != PerfRunType::PACK_ISOLATE)
@@ -181,7 +180,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 const std::uint32_t src_handshake_iters = LOOP_FACTOR * _perf_src_handshake_iters_(false /* tilize_en */, TILE_CNT, num_faces);
                 // Real unpack_A posts both SrcA and SrcB dvalids; both must be consumed
                 // before unpack can advance to the next face.
-                _perf_math_loop_clear_valid<true /* clear_a */, true /* clear_b */>(src_handshake_iters);
+                _perf_math_stream_clear_valid<true /* clear_a */, true /* clear_b */, PERF_RUN_TYPE>(src_handshake_iters);
             }
             else
             {
@@ -320,7 +319,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             _llk_packer_wait_for_math_done_();
                         }
                         untilize_block(pack_address(params, rt, block, num_faces, formats.pack_dst), formats.pack_dst, num_faces);
-                        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                        // Wormhole PACK_ISOLATE also releases every section to drain the packers.
+                        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_PACK_SECTION_RELEASE)
                         {
                             _llk_pack_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
                         }

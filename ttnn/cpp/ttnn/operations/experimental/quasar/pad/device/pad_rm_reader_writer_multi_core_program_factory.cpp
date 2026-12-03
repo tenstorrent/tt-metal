@@ -3,13 +3,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "pad_rm_reader_writer_multi_core_program_factory.hpp"
+#include "ttnn/core.hpp"
 
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_run_args.hpp>
-#include <tt-metalium/tensor/tensor_apis.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/memory/tensor/tensor_apis.hpp>
 
 #include <cmath>
 #include <filesystem>
@@ -21,7 +22,6 @@
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 using namespace tt::tt_metal;
-using namespace tt::tt_metal::experimental;
 using namespace tt::constants;
 
 namespace ttnn::prim::qsr {
@@ -119,7 +119,11 @@ split_across_cores(CoreCoord grid_size, uint32_t nbatch, uint32_t ntiles_h, uint
             // supported in multicore version for now."); TT_ASSERT(ntiles_w == 64, "Only Resnet50 shapes are supported
             // in multicore version for now.");
 
-            TT_ASSERT(nbatch <= grid_size.y, "Unsupported case with nbatch > grid_size.y!");
+            TT_FATAL(
+                nbatch <= grid_size.y,
+                "nbatch ({}) should be at most grid_size.y ({}) but isn't",
+                nbatch,
+                grid_size.y);
 
             if (nbatch_per_core_h == 0) {
                 // there are multiple cores along h per batch
@@ -181,7 +185,7 @@ MeshTensor build_pad_value_const_mesh_tensor(const PadInputs& tensor_args, float
         ttnn::Shape({1, 1, 1, pad_value_const_buffer_size}),
         DataType::BFLOAT16,
         Layout::ROW_MAJOR);
-    auto& cq = device->mesh_command_queue();
+    auto& cq = ttnn::core::current_mesh_command_queue(*device);
     // NOTE: The const buffer is always in L1 (mirrors the legacy factory).
     const MemoryConfig mem_cfg{TensorMemoryLayout::INTERLEAVED, BufferType::L1};
     return cq.enqueue_write_tensor(host_pad.host_tensor(), mem_cfg);
@@ -218,8 +222,11 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreProgramFactor
 
     uint32_t unpadded_row_size_nbytes = a.padded_shape()[3] * a.element_size();
     uint32_t padded_row_size_nbytes = output_shape[3] * a.element_size();  // Assuming output is same datatype as input
-    TT_ASSERT(
-        unpadded_row_size_nbytes <= padded_row_size_nbytes, "Padded output tensor size should be >= input tensor size");
+    TT_FATAL(
+        unpadded_row_size_nbytes <= padded_row_size_nbytes,
+        "padded row size ({} bytes) should be at least the unpadded row size ({} bytes) but isn't",
+        padded_row_size_nbytes,
+        unpadded_row_size_nbytes);
 
     distributed::MeshDevice* device = a.device();
 
@@ -244,8 +251,8 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreProgramFactor
     [[maybe_unused]] int32_t src_nbytes_per_core_w = ntiles_per_core_w * TILE_WIDTH * a.element_size();
     int32_t dst_nbytes_per_core_w = ntiles_per_core_w * TILE_WIDTH * output.element_size();
 
-    Buffer* src0_buffer = a.buffer();
-    Buffer* dst_buffer = output.buffer();
+    const auto* src0_buffer = &a.mesh_buffer();
+    const auto* dst_buffer = &output.mesh_buffer();
     TT_ASSERT(dst_buffer != nullptr, "Output buffer should be allocated on device!");
 
     // ------------------------------------------------------------------------

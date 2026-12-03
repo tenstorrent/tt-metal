@@ -75,7 +75,7 @@ logits = model(input_tokens, mask)
 loss = ttml.ops.loss.cross_entropy_loss(logits, targets, reduce=ttml.ops.ReduceType.MEAN)
 loss.backward(False)
 
-ttml.sync_gradients(model.parameters())  # no-op on a pure-FSDP mesh
+ttml.sync_gradients(model.parameters())  # managed params are already reduce-scattered; averages only unsharded ones
 optimizer.step()
 ```
 
@@ -94,6 +94,8 @@ def fully_shard(
     mesh_axis: str = "fsdp",
     reshard_after_forward: bool = True,
     replicate: Sequence[str] = (),
+    *,
+    reduce_dtype: Optional[ttnn.DataType] = None,
 ) -> AbstractModuleBase
 ```
 
@@ -116,6 +118,7 @@ Wraps `module` in place and returns it. After the call:
 | `mesh_axis` | `"fsdp"` | Name of the mesh axis to shard across. Must exist on the mesh and have size > 1. Kept distinct from `"dp"` so a 2D mesh `("fsdp", "dp")` cleanly supports hybrid sharded data parallel later. |
 | `reshard_after_forward` | `True` | If `True`, weights are resharded between forward and backward to keep peak memory low; the backward-pre callback re-gathers just in time. If `False`, weights stay gathered between forward and backward — cheaper in CCL but uses more memory. |
 | `replicate` | `()` | Regex patterns of parameters to keep replicated instead of sharding, searched for (`re.search`) in each parameter's dotted name relative to `module`. See [Keeping parameters replicated](#keeping-parameters-replicated). |
+| `reduce_dtype` | `None` | The dtype the backward hook reduce-scatters gradients in: `ttnn.DataType.FLOAT32` sums and averages in fp32 and keeps the mean shard in fp32, so the next micro-batch adds to it in fp32. `None` takes `training_config.precision.reduce_dtype`, which `create_optimizer` stores, when the hook runs, as `ttml.sync_gradients` does. See [Gradient reduction in fp32](MIXED_PRECISION.md#gradient-reduction-in-fp32). |
 
 ### Recommended usage pattern (FSDP2-style root)
 
@@ -155,7 +158,7 @@ ttml.fsdp.fully_shard(model, replicate=replicate)
 
 Or set them in `device_config` for the
 [training example](/tt-train/sources/examples/train/train.py) and the
-[GRPO Qwen3 completer](/tt-train/sources/examples/grpo/utils/qwen3_completer.py):
+[GRPO trainer's Qwen3 setup](/tt-train/sources/ttml/ttml/trainers/grpo_trainer/grpo_ttml_model.py):
 
 ```yaml
 device_config:
@@ -183,9 +186,8 @@ matrices or embeddings.
 
 **Gradient sync.** Each FSDP rank sees different data, so the training loop
 must average replicated gradients over the FSDP axis with
-`ttml.sync_gradients(model.parameters(), axis_names=("fsdp",))` (or
-`("dp", "fsdp")` under HSDP). It skips sharded parameters, so one call
-covers the whole model. `SFTTrainer` and `GRPOTrainer` already do this.
+`ttml.sync_gradients(model.parameters())`, which covers DDP, FSDP and HSDP.
+It skips sharded parameters, so one call covers the whole model. `SFTTrainer` and `GRPOTrainer` already do this.
 
 ---
 
@@ -237,12 +239,14 @@ FSDP splits the model state across `axis_size` ranks, then "unshards"
                                        ▼
                         ┌───────────────────────────────────┐
                         │  backward_post (autograd callback)│
-                        │   - reduce_scatter(m_grad)        │
+                        │   - m_value = local shard,        │
+                        │     deallocate gathered weight    │
+                        │   - cast m_grad to fp32 if the    │
+                        │     sum runs in fp32              │
+                        │   - reduce_scatter(m_grad),       │
+                        │     deallocate gathered grad      │
                         │   - mean over axis_size           │
-                        │   - m_value = local shard         │
                         │   - m_grad  = local-shard grad    │
-                        │   - deallocate gathered weight    │
-                        │     and gathered grad             │
                         └───────────────────────────────────┘
                                        │
                             optimizer.step() runs against shards
@@ -286,19 +290,21 @@ host-roundtrip:
 
 ### Gradient sync
 
-Call `ttml.sync_gradients(model.parameters(), axis_names=("dp", "fsdp"))`,
-as `SFTTrainer` and `GRPOTrainer` do. Axes missing from the mesh are
-skipped, so the same call works for DDP, FSDP and HSDP. Each parameter is
-filtered per axis:
+Call `ttml.sync_gradients(model.parameters())`, as `SFTTrainer` and
+`GRPOTrainer` do. Axes missing from the mesh are skipped, so the same call
+works for DDP, FSDP and HSDP. Each parameter is filtered per axis:
 
-- FSDP-sharded parameters skip `"fsdp"`, since `backward_post` already
-  reduce-scattered their gradients. Under HSDP they still all-reduce over
-  `"dp"`.
+- A parameter skips every axis its own label shards it on. That covers
+  FSDP-sharded parameters on `"fsdp"`, since `backward_post` already
+  reduce-scattered their gradients; under HSDP they still all-reduce over
+  `"dp"`. It also covers a parameter its model shards on `"dp"`, such as
+  MoE experts placed on that axis.
 - Replicated parameters (from `replicate=`, or ones that couldn't be
   sharded) all-reduce over both axes.
 
-`axis_names=("dp",)` alone, as in plain DDP, is not enough under FSDP: it
-never averages replicated gradients over `"fsdp"`.
+After the average, `sync_gradients` sums the gradients of parameters marked
+with `ttml.parallel.mark_partial` across the axes they are partial on, such
+as the sequence-parallel norms over `"tp"`.
 
 ## Gradient accumulation
 
@@ -357,7 +363,7 @@ In this layout:
 - During backward:
   - The FSDP backward-post hook reduce-scatters grads across the
     `"fsdp"` axis (size F) — same as pure FSDP.
-  - `ttml.sync_gradients(params, axis_names=("dp", "fsdp"))` then runs
+  - `ttml.sync_gradients(params)` then runs
     a per-param filter: FSDP-managed grads skip the `"fsdp"` axis
     (already reduce-scattered) but all-reduce across `"dp"` to average
     each shard over DP replicas. Any non-FSDP / replicated parameter
@@ -392,8 +398,9 @@ In this layout:
   wrapped module. Useful to manually inspect a parameter's full value
   outside the training loop.
 - **`ttml.fsdp.is_fsdp_managed(param.tensor)`** returns `True` for any
-  parameter `fully_shard` has touched. The marker is what
-  `sync_gradients` uses to decide which axes to skip per parameter.
+  parameter `fully_shard` has touched. `average_gradients`, and so
+  `sync_gradients`, doesn't read this marker: for each parameter it skips
+  the axes the value's topology label says it is sharded on.
 
 ---
 
