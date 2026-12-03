@@ -393,3 +393,25 @@ Next model run (when `sh tt-project/t1200/wait-end.sh` exits 0):
 5. Delete the weight leaf after the last render that needs it: ls, du, lsof clean, literal path; log PST time, path
    and G freed here, with /home free before and after.
 6. `ttp obligation receipt o425`, tp-commit, hand-off `done` with follow-ups named, not started.
+
+## Run 4552 (09:18-09:30 PST 12-03): woken by the 08:18 PST update (room on /home); wait goes on
+
+- Update acked: the weight leaf is KEPT. Two steps still load it: d42 (blx04 job 462, submitted 08:58 PST, queued
+  at 09:22 PST) and the 'two' twin (chain b, after chain a). Delete right after the 'two' twin's result is kept.
+  Leaf (63 G by du): `/home/smarton/fasth3/data/t1200/dit_cache-main-s3hf/minimax-h3/transformer_resident_adaln_minimax_h3_hyperflow_8step_v1.0_9297f4505bfd_x1.0`
+  Open tasks' scripts (t1239, t1243, t1244, t1236, t1197, t1227, t1194, t1224) do not name the leaf. But
+  tt-project/t1243/prep1243.sh:14 reads `/home/smarton/fasth3/data/t1200/jit-ours`: never delete jit-ours.
+- /home free: 349 G at 09:19 PST (floor 300 G).
+- e42 = blx04 job 452 (tt-metal main ef845e9eb28a, seed 42) ended 08:57 PST, exit 0, read done. Its own start
+  noise (seed 42; d42 must match it, checked by the driver). Read by RULE.txt section 1: banner-l pcc 0.97 at 80,
+  0.75 at 121, 0.51 at 160, 0.25 at 242, mid 164; banner-r 0.86 at 121, 0.44 at 242, mid 220: not 'stays' by the
+  numbers (under 0.9 from about frame 100) and not 'changes' (mids more than 24 frames from 129 / 125). Stills
+  (tcrop/read/e42-sheet-banner.jpg, frames 60-200): the lettering 'Greenfield Home & Ganden' is kept in every
+  sampled frame up to 200; the window drifts slowly (the view shifts, the price tag goes from '94' to '.94', the
+  rabbit's ear moves in the window). So main at seed 42 is 'undecided: slow drift, lettering kept in stills'; no
+  dissolve. Section 6 then gives 'described, not counted' unless d42 shows a dissolve (crops decide).
+- Jobs so far: 417, 422, 435, 441, 442, 452, 462 (7 of 10); twins make 9. Box time 1694 s before d42.
+- wait-end.sh deadline moved from 12:15 to 13:00 PST (the line has run about 50 min a job; three jobs are left).
+
+Next model run (when `sh tt-project/t1200/wait-end.sh` exits 0): the list under 'Run 4537' above, unchanged;
+e42's read is above, so only d42 and authors-vs-device.txt are left to read.

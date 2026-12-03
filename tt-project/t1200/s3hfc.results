@@ -1,0 +1,34 @@
+/home has 384 G free: the leaf job may go 23:14 PST
+Sulphur 3's transformer files read once 23:14 PST
+leaf: input check failed (nothing submitted): T1200_EXIT=3 23:14 PST
+no leaf (step rc 1, fail 13): nothing rendered 23:14 PST
+/home has 389 G free: the leaf job may go 04:38 PST
+Sulphur 3's transformer files read once 04:39 PST
+leaf: gates passed: jobs so far 0, box time used 0 s, budget 570 s 04:39 PST
+leaf.1 job=417 status=completed exit=0 rc=0 box=blx04 result kept 05:04 PST
+leaf: kept (/home/smarton/fasth3/data/t1200/dit_cache-main-s3hf/minimax-h3/transformer_resident_adaln_minimax_h3_hyperflow_8step_v1.0_9297f4505bfd_x1.0/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json) 05:04 PST
+leaf ok: 535 files, names and sizes 4e8e162e9d0726a9; /home 321 G free 05:04 PST
+lm: gates passed: jobs so far 1, box time used 554 s, budget 570 s 05:06 PST
+lm.1 job=422 status=completed exit=0 rc=0 box=blx04 result kept 05:47 PST
+lm: kept (/home/smarton/fasth3/data/t1200/out/s3hf.lm/s3hf-ex4s-10-f8-lm-s44.json) 05:47 PST
+s3hf.lm: clip /home/smarton/fasth3/private/sulphur3/hf8-cause/s3hf-ex4s-10-f8-lm-s44.mp4, banner banner-l lowest pcc 0.999 at frame 220, under 0.5 for good from None; banner-r lowest pcc 0.999 at frame 228, under 0.5 for good from None 05:48 PST
+like-main: branch by the numbers 'stays' (the verdict by RULE.txt needs the crops and the difference sheet: a model run's) 05:48 PST
+f1: gates passed: jobs so far 2, box time used 733 s, budget 570 s 05:49 PST
+f2: job 441 submitted 07:08 PST by run 4520 ahead of the chain's step (the chain adopts it)
+f3: job 442 submitted 07:08 PST by run 4520 ahead of the chain's step (the chain adopts it)
+f1.1 job=435 status=completed exit=0 rc=0 box=blx04 result kept 07:12 PST
+f1: kept (/home/smarton/fasth3/data/t1200/out/s3hf.f1/s3hf-ex4s-10-f8-f1-s44.json) 07:12 PST
+s3hf.f1: clip /home/smarton/fasth3/private/sulphur3/hf8-cause/s3hf-ex4s-10-f8-f1-s44.mp4, banner banner-l lowest pcc 0.149 at frame 221, under 0.5 for good from 121; banner-r lowest pcc 0.167 at frame 239, under 0.5 for good from 120 07:12 PST
+f2: gates passed: jobs so far 5, box time used 2106 s, budget 570 s 07:12 PST
+f2.1 job=441 status=completed exit=0 rc=0 box=blx04 result kept 08:01 PST
+f2: kept (/home/smarton/fasth3/data/t1200/out/s3hf.f2/s3hf-ex4s-10-f8-f2-s44.json) 08:01 PST
+s3hf.f2: clip /home/smarton/fasth3/private/sulphur3/hf8-cause/s3hf-ex4s-10-f8-f2-s44.mp4, banner banner-l lowest pcc 0.999 at frame 220, under 0.5 for good from None; banner-r lowest pcc 0.999 at frame 228, under 0.5 for good from None 08:01 PST
+f3: gates passed: jobs so far 5, box time used 1678 s, budget 570 s 08:01 PST
+f3.1 job=442 status=completed exit=0 rc=0 box=blx04 result kept 08:03 PST
+f3: kept (/home/smarton/fasth3/data/t1200/out/s3hf.f3/s3hf-ex4s-10-f8-f3-s44.json) 08:03 PST
+s3hf.f3: clip /home/smarton/fasth3/private/sulphur3/hf8-cause/s3hf-ex4s-10-f8-f3-s44.mp4, banner banner-l lowest pcc 0.105 at frame 223, under 0.5 for good from 117; banner-r lowest pcc 0.100 at frame 242, under 0.5 for good from 116 08:05 PST
+e42: gates passed: jobs so far 5, box time used 1222 s, budget 570 s 08:05 PST
+e42.1 job=452 status=completed exit=0 rc=0 box=blx04 result kept 08:57 PST
+e42: kept (/home/smarton/fasth3/data/t1200/out/s3hf.e42/s3hf-ex4s-10-f8-e-s42.json) 08:57 PST
+s3hf.e42: clip /home/smarton/fasth3/private/sulphur3/hf8-cause/s3hf-ex4s-10-f8-e-s42.mp4, banner banner-l lowest pcc 0.247 at frame 242, under 0.5 for good from 164; banner-r lowest pcc 0.443 at frame 242, under 0.5 for good from 220 08:58 PST
+d42: gates passed: jobs so far 6, box time used 1694 s, budget 570 s 08:58 PST

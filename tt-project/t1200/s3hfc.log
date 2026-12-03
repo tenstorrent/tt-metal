@@ -1,0 +1,80 @@
+fatal: cannot change to '/home/smarton/fasth3/tt-metal/tt-project/worktrees/t1108-main': No such file or directory
+T1200 main: /home/smarton/fasth3/tt-metal/tt-project/worktrees/t1108-main is not at ef845e9eb28a370e7f7c19f3cba6dd46803dddc5
+T1200_EXIT=3
+T1200 main: inputs ok for s3hf.leaf (seed 44, leaf only '1') at ef845e9eb28a, build t1205-main, kernels 2 entries, own transformer leaf 0
+[chain] 2026-12-03 12:39:57 leaf.1: submitted job 417
+[chain] 2026-12-03 13:04:05 leaf.1: job 417 ended: status completed exit 0
+T1140 check ok: s3hf.lm on 51a4e808fa4cca47283d69986316456cc35e3467, build e73131f2687c957020102f8e93ead747e17b0cb2, plan ex4s-10-f8-lm-s44, optional none, adapter /home/smarton/models/lightx2v-h3-turbo/minimax_h3_hyperflow_8step_v1.0.safetensors, file none, model folder /home/smarton/models/sulphur-3/h3-layout, transformer leaf converted, load switches H3_VAE_ENCODER_BF16=1 MINIMAX_H3_ADALN_PRECOMPUTE=0 MINIMAX_H3_AGMM_MODE=balanced MINIMAX_H3_DYNAMIC_LENGTH=1 MINIMAX_H3_FF_UP_MM_FIDELITY=hifi2 MINIMAX_H3_QKV_MM_FIDELITY=hifi2 MINIMAX_H3_SDPA_MM_FIDELITY=hifi2 MINIMAX_H3_STEP_CACHE=0 
+[chain] 2026-12-03 13:06:38 lm.1: submitted job 422
+[chain] 2026-12-03 13:47:49 lm.1: job 422 ended: status completed exit 0
+T1140 check ok: s3hf.f1 on 51a4e808fa4cca47283d69986316456cc35e3467, build e73131f2687c957020102f8e93ead747e17b0cb2, plan ex4s-10-f8-f1-s44, optional none, adapter /home/smarton/models/lightx2v-h3-turbo/minimax_h3_hyperflow_8step_v1.0.safetensors, file none, model folder /home/smarton/models/sulphur-3/h3-layout, transformer leaf converted, load switches H3_VAE_ENCODER_BF16=1 MINIMAX_H3_ADALN_PRECOMPUTE=0 MINIMAX_H3_AGMM_MODE=balanced MINIMAX_H3_DYNAMIC_LENGTH=0 MINIMAX_H3_FF_UP_MM_FIDELITY=hifi2 MINIMAX_H3_QKV_MM_FIDELITY=hifi2 MINIMAX_H3_SDPA_MM_FIDELITY=hifi2 MINIMAX_H3_STEP_CACHE=0 
+[chain] 2026-12-03 13:49:28 f1.1: submit refused (try 1): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 13:50:28 f1.1: submit refused (try 2): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 13:51:28 f1.1: submit refused (try 3): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 13:52:28 f1.1: submit refused (try 4): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 13:53:28 f1.1: submit refused (try 5): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 13:54:29 f1.1: submit refused (try 6): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 13:55:29 f1.1: submit refused (try 7): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 13:56:29 f1.1: submit refused (try 8): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 13:57:29 f1.1: submit refused (try 9): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 13:58:29 f1.1: submit refused (try 10): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 13:59:29 f1.1: submit refused (try 11): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:00:29 f1.1: submit refused (try 12): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:01:29 f1.1: submit refused (try 13): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:02:29 f1.1: submit refused (try 14): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:03:29 f1.1: submit refused (try 15): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:04:29 f1.1: submit refused (try 16): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:05:29 f1.1: submit refused (try 17): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:06:29 f1.1: submit refused (try 18): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:07:29 f1.1: submit refused (try 19): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:08:29 f1.1: submit refused (try 20): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:09:29 f1.1: submit refused (try 21): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:10:29 f1.1: submit refused (try 22): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:11:29 f1.1: submit refused (try 23): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:12:29 f1.1: submit refused (try 24): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:13:29 f1.1: submit refused (try 25): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:14:29 f1.1: submit refused (try 26): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:15:29 f1.1: submit refused (try 27): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:16:29 f1.1: submit refused (try 28): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:17:30 f1.1: submit refused (try 29): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:18:30 f1.1: submit refused (try 30): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:19:30 f1.1: submit refused (try 31): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:20:30 f1.1: submit refused (try 32): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:21:30 f1.1: submit refused (try 33): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:22:30 f1.1: submit refused (try 34): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:23:30 f1.1: submit refused (try 35): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:24:30 f1.1: submit refused (try 36): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:25:30 f1.1: submit refused (try 37): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:26:30 f1.1: submit refused (try 38): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:27:30 f1.1: submit refused (try 39): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:28:30 f1.1: submit refused (try 40): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:29:30 f1.1: submit refused (try 41): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:30:30 f1.1: submit refused (try 42): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:31:30 f1.1: submit refused (try 43): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:32:30 f1.1: submit refused (try 44): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:33:30 f1.1: submit refused (try 45): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:34:30 f1.1: submit refused (try 46): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:35:30 f1.1: submit refused (try 47): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:36:30 f1.1: submit refused (try 48): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:37:30 f1.1: submit refused (try 49): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:38:30 f1.1: submit refused (try 50): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:39:30 f1.1: submit refused (try 51): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:40:30 f1.1: submit refused (try 52): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:41:30 f1.1: submit refused (try 53): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:42:31 f1.1: submit refused (try 54): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:43:31 f1.1: submit refused (try 55): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:44:31 f1.1: submit refused (try 56): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:45:31 f1.1: submit refused (try 57): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:46:58 f1.1: submitted job 435
+[chain] 2026-12-03 15:12:04 f1.1: job 435 ended: status completed exit 0
+T1140 check ok: s3hf.f2 on 51a4e808fa4cca47283d69986316456cc35e3467, build e73131f2687c957020102f8e93ead747e17b0cb2, plan ex4s-10-f8-f2-s44, optional none, adapter /home/smarton/models/lightx2v-h3-turbo/minimax_h3_hyperflow_8step_v1.0.safetensors, file none, model folder /home/smarton/models/sulphur-3/h3-layout, transformer leaf converted, load switches H3_VAE_ENCODER_BF16=1 MINIMAX_H3_ADALN_PRECOMPUTE=0 MINIMAX_H3_AGMM_MODE=accurate MINIMAX_H3_DYNAMIC_LENGTH=1 MINIMAX_H3_FF_UP_MM_FIDELITY=hifi2 MINIMAX_H3_QKV_MM_FIDELITY=hifi2 MINIMAX_H3_SDPA_MM_FIDELITY=hifi2 MINIMAX_H3_STEP_CACHE=0 
+[chain] 2026-12-03 15:12:32 f2.1: adopting job 441 submitted by an earlier driver
+[chain] 2026-12-03 16:01:14 f2.1: job 441 ended: status completed exit 0
+T1140 check ok: s3hf.f3 on 51a4e808fa4cca47283d69986316456cc35e3467, build e73131f2687c957020102f8e93ead747e17b0cb2, plan ex4s-10-f8-f3-s44, optional none, adapter /home/smarton/models/lightx2v-h3-turbo/minimax_h3_hyperflow_8step_v1.0.safetensors, file none, model folder /home/smarton/models/sulphur-3/h3-layout, transformer leaf converted, load switches H3_VAE_DECODER_MM_FIDELITY=HiFi4 H3_VAE_ENCODER_BF16=1 MINIMAX_H3_ADALN_PRECOMPUTE=0 MINIMAX_H3_AGMM_MODE=balanced MINIMAX_H3_DYNAMIC_LENGTH=1 MINIMAX_H3_FF_UP_MM_FIDELITY=hifi4 MINIMAX_H3_QKV_MM_FIDELITY=hifi4 MINIMAX_H3_SDPA_MM_FIDELITY=hifi4 MINIMAX_H3_STEP_CACHE=0 
+[chain] 2026-12-03 16:01:37 f3.1: adopting job 442 submitted by an earlier driver
+[chain] 2026-12-03 16:03:38 f3.1: job 442 ended: status completed exit 0
+T1200 main: inputs ok for s3hf.e42 (seed 42, leaf only '') at ef845e9eb28a, build t1205-main, kernels 2 entries, own transformer leaf 1
+[chain] 2026-12-03 16:06:21 e42.1: submitted job 452
+[chain] 2026-12-03 16:57:35 e42.1: job 452 ended: status completed exit 0
+T1140 check ok: s3hf.d42 on 51a4e808fa4cca47283d69986316456cc35e3467, build e73131f2687c957020102f8e93ead747e17b0cb2, plan ex4s-10-f8-d42-s42, optional none, adapter /home/smarton/models/lightx2v-h3-turbo/minimax_h3_hyperflow_8step_v1.0.safetensors, file none, model folder /home/smarton/models/sulphur-3/h3-layout, transformer leaf converted, load switches H3_VAE_DECODER_MM_FIDELITY=HiFi4 H3_VAE_ENCODER_BF16=1 MINIMAX_H3_ADALN_PRECOMPUTE=0 MINIMAX_H3_AGMM_MODE=accurate MINIMAX_H3_DYNAMIC_LENGTH=0 MINIMAX_H3_FF_UP_MM_FIDELITY=hifi4 MINIMAX_H3_QKV_MM_FIDELITY=hifi4 MINIMAX_H3_SDPA_MM_FIDELITY=hifi4 MINIMAX_H3_STEP_CACHE=0 
+[chain] 2026-12-03 16:58:35 d42.1: submitted job 462
