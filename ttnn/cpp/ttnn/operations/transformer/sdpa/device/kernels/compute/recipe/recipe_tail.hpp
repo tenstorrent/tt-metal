@@ -9,8 +9,9 @@
 // exists in the MATH and PACK builds only.
 #include "cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/chunked_prefill_utils.hpp"
 
-// A masked ring score: -2^100 rather than -inf (as the dense key-range masks, recipe_key_range.hpp), so a row whose keys
-// are all masked in a Q chunk's first K chunk takes a finite maximum that the first visible key's rescale wipes out.
+// A masked ring score: -2^100 rather than -inf (as the dense key-range masks, recipe_key_range.hpp), so a row whose
+// keys are all masked in a Q chunk's first K chunk takes a finite maximum that the first visible key's rescale wipes
+// out.
 constexpr uint32_t kRecipeRingMaskedBits = 0xF1800000u;
 
 #ifdef TRISC_PACK
@@ -89,9 +90,10 @@ ALWI void scale_recipe_mask_tiles(uint32_t tiles) {
 static uint32_t recipe_k_tile_offset;
 
 // Ring kernels (recipe::ring): the current K chunk's mask, set by the ring wrapper (recipe_ring.hpp) before each step.
-// A key is masked when it is padding (at or past valid_rows in the chunk) or, with a positional mask (recipe::ring_mask),
-// when its position is not visible to the query row's: past it (causal), at or before it minus the window
-// (recipe::ring_window), past the logical length or the cache (recipe::ring_rotation), or a Q row maps to no position.
+// A key is masked when it is padding (at or past valid_rows in the chunk) or, with a positional mask
+// (recipe::ring_mask), when its position is not visible to the query row's: past it (causal), at or before it minus the
+// window (recipe::ring_window), past the logical length or the cache (recipe::ring_rotation), or a Q row maps to no
+// position.
 struct RecipeRingMask {
     uint32_t valid_rows = 0;  // keys [0, valid_rows) of the chunk exist
     bool masked = false;      // some QK tile of the chunk is masked: the pack hook runs (conservative)
@@ -99,10 +101,10 @@ struct RecipeRingMask {
     // Some Q row of the chunk has seen no visible key yet (its max is still the masked value): the reduce path, not
     // the fused chunk, whose exp of s - m_ref cannot take m_ref = -2^100.
     bool reduce = false;
-    uint32_t q_tile0 = 0;     // the Q chunk's first tile row (shard or sequence frame; rotation: its slab tile)
-    uint32_t k_tile0 = 0;     // the chunk's first local K tile
+    uint32_t q_tile0 = 0;      // the Q chunk's first tile row (shard or sequence frame; rotation: its slab tile)
+    uint32_t k_tile0 = 0;      // the chunk's first local K tile
     uint32_t k_seq_tile0 = 0;  // circular KV: the chunk's first sequence tile
-    uint32_t ring_id = 0;     // the K shard's device (sequence frame)
+    uint32_t ring_id = 0;      // the K shard's device (sequence frame)
 };
 static RecipeRingMask recipe_ring_mask;
 // Per-call geometry of the sequence frame (recipe::ring_mask == 2), set once by the ring wrapper: the chunk group's Q
@@ -160,7 +162,8 @@ ALWI void recipe_ring_band(uint32_t q_tile, uint32_t k_tile, int32_t& lo, int32_
     } else {
         if constexpr (recipe::ring_rotation) {
             q = q_global_tile_for_mask_row<true>(q_tile, recipe_ring_mask.q_tile0, recipe_ring_frame.rotation);
-            if (q == KV_PAD_ROTATION_INVALID_TILE || recipe_ring_mask.k_tile0 + k_tile >= recipe_ring_frame.local_tiles) {
+            if (q == KV_PAD_ROTATION_INVALID_TILE ||
+                recipe_ring_mask.k_tile0 + k_tile >= recipe_ring_frame.local_tiles) {
                 valid = 0;
                 return;
             }
