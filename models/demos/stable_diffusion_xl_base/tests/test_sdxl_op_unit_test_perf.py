@@ -137,8 +137,8 @@ def test_dram_group_norm_vae_two_pass_performance():
     # Extract the device kernel duration result
     device_kernel_duration = results["DEVICE KERNEL"]["AVG"]
 
-    # wh_n300_civ2 run 2026-12-01 with the per-channel row-stats normalize (530525 ns)
-    expected_duration_ns = 530525
+    # median of 5 wh_n300_civ2 runs 2026-12-03 on 5 runners (523583-527434 ns)
+    expected_duration_ns = 524766
 
     # Log the performance result
     print(
