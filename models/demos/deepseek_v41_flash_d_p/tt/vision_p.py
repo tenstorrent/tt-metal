@@ -48,8 +48,10 @@ TILES_WORD = 3
 LANDING_WORD = 16
 VL_WORD = 256
 KIND_TEXT, KIND_IMAGE, KIND_MIXED = 0, 1, 2
-# the override table's row buckets (a table holds Kb rows a chip, row 0 zero); the last bucket is W + 32 (a whole SP row)
-OV_BUCKETS = (128, 512)
+# the override table's row buckets (a table holds Kb rows a chip, row 0 zero); the last bucket is W + 32 (a whole SP row).
+# KEEP_ROWS: the keep table [32, dim/TP] a chip, row 0 ones (text), row 1 zeros (image): keep = embedding(idx2, KEEP) - a
+# [W] index instead of a [W, 1] TILE upload (32x padding)
+OV_BUCKETS = (128, 256, 512)
 
 
 def on() -> bool:
@@ -265,8 +267,9 @@ def ov_buckets(W: int) -> list:
 
 
 def pack_override(vc: VisChunk, sp: int):
-    """-> (index int32 [sp, W] (0 = keep the embedding, k >= 1 = table row k), keep bf16 [sp, W] (1 text, 0 image),
-    table bf16 [sp, Kb, dim] (row 0 zero), Kb): each SP row's own image rows in order"""
+    """-> (index int32 [sp, W] (0 = the zero row, k >= 1 = table row k), index2 int32 [sp, W] (0 text -> keep row of
+    ones, 1 image -> the zero keep row), table bf16 [sp, Kb, dim] (row 0 zero), Kb): each SP row's own image rows in
+    order"""
     n = vc.n
     W = n // sp
     assert W * sp == n, (n, sp)
@@ -275,7 +278,6 @@ def pack_override(vc: VisChunk, sp: int):
     Kb = ov_bucket(int(cnt.max()), W)
     dim = vc.rows.shape[1]
     idx = torch.zeros(sp, W, dtype=torch.int32)
-    keep = torch.ones(sp, W, dtype=torch.bfloat16)
     table = torch.zeros(sp, Kb, dim, dtype=torch.bfloat16)
     off = 0
     for r in range(sp):
@@ -284,20 +286,27 @@ def pack_override(vc: VisChunk, sp: int):
             continue
         pos = m[r].nonzero().reshape(-1)
         idx[r, pos] = torch.arange(1, k + 1, dtype=torch.int32)
-        keep[r, pos] = 0
         table[r, 1 : 1 + k] = vc.rows[off : off + k]
         off += k
     assert off == vc.rows.shape[0], (off, vc.rows.shape)
-    return idx, keep, table, Kb
+    return idx, m.to(torch.int32), table, Kb
 
 
-def emulate_override(emb, idx, keep, table) -> torch.Tensor:
+def keep_table(dim_tp: int) -> torch.Tensor:
+    """bf16 [32, dim_tp]: row 0 ones (a text row keeps its embedding), row 1 and the rest zeros"""
+    t = torch.zeros(32, dim_tp, dtype=torch.bfloat16)
+    t[0] = 1
+    return t
+
+
+def emulate_override(emb, idx, idx2, table) -> torch.Tensor:
     """the device ops on each chip, gathered back: emb bf16 [sp * W, dim] (the chunk's embedding rows, natural order)
-    -> emb * keep + table[idx] (bf16 arithmetic as the device: exact for keep 0 / 1)"""
+    -> emb * KEEP[idx2] + table[idx] (bf16 arithmetic as the device: exact for keep 0 / 1)"""
     sp, W = idx.shape
     e = emb.reshape(sp, W, -1).to(torch.bfloat16)
+    keep = keep_table(e.shape[-1])[idx2.long()]
     ov = torch.stack([table[r][idx[r].long()] for r in range(sp)])
-    return (e * keep.reshape(sp, W, 1) + ov).reshape(sp * W, -1)
+    return (e * keep + ov).reshape(sp * W, -1)
 
 
 # ------------------------------------------------------------------------------------------------ Engram
@@ -393,7 +402,20 @@ class VisionP:
         self._sel_dirty = False
         self._ext = {}  # layer -> extended router bias (persistent)
         self._seen = set()
-        self.t_upload = 0.0
+        self.t_upload = 0.0  # main-thread seconds of the last begin (selector + waiting for the override upload job)
+        self.t_job = 0.0  # worker seconds of the last override upload job (pack + host tensors + enqueued copies)
+        # the override upload: a worker thread packs the chunk's image rows and writes them on CQ ``cq_up`` (default 1 when
+        # the mesh has 2 command queues; P_VIS_UPLOAD_CQ=0: CQ0, the copies still off the main thread). Events order it:
+        # CQ up waits for ``_free_ev`` (CQ0, after the last override read the buffers); CQ0 waits for the job's ready
+        # event before the override reads them. ``prefetch(vc)`` starts it early (overlapped with the previous chunk).
+        self.cq_up = self._upload_cq()
+        self._free_ev = None
+        self._job = None  # (VisChunk, Future -> (W, Kb, ready event))
+        self._deferred = None  # a prefetch asked for while the current image chunk's override is not enqueued yet
+        self._ov_pending = False
+        from concurrent.futures import ThreadPoolExecutor
+
+        self._pool = ThreadPoolExecutor(1, thread_name_prefix="pvis-upload")
         self._alloc()
 
     # ---- persistent buffers (before rel7's first capture)
@@ -431,12 +453,11 @@ class VisionP:
             self.sel_address = int(self.sel.buffer_address())
         self.ov = {}
         self.vl = {}
+        self.keept = self._rep(keep_table(self.dim // self.tp), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
         for c in self.sizes:
             W = c // self.sp
             idx = self._dev(torch.zeros(self.sp, W, dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, (0, None))
-            keep = self._dev(
-                torch.ones(self.sp, 1, W, 1, dtype=torch.bfloat16), ttnn.bfloat16, ttnn.TILE_LAYOUT, (0, None)
-            )
+            idx2 = self._dev(torch.zeros(self.sp, W, dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, (0, None))
             tables = {
                 kb: self._dev(
                     torch.zeros(self.sp * kb, self.dim, dtype=torch.bfloat16),
@@ -446,12 +467,12 @@ class VisionP:
                 )
                 for kb in ov_buckets(W)
             }
-            self.ov[W] = (idx, keep, tables)
+            self.ov[W] = (idx, idx2, tables)
             if not self.head:
                 self.vl[W] = self._dev(torch.zeros(self.sp, 1, W, 1), ttnn.float32, ttnn.TILE_LAYOUT, (0, None))
         self.log(
             f"P_VIS: buffers for chunks {self.sizes} (override buckets {[ov_buckets(c // self.sp) for c in self.sizes]}, "
-            f"{'fused-head selector' if self.head else 'flat-router vl'}) in {time.perf_counter() - t0:.2f} s"
+            f"{'fused-head selector' if self.head else 'flat-router vl'}; upload on CQ{self.cq_up if self.cq_up is not None else '0 (worker)'}) in {time.perf_counter() - t0:.2f} s"
         )
 
     # ---- install
@@ -530,9 +551,58 @@ class VisionP:
         assert "router iterations" not in desc, f"P_VIS bias_vl: the head runs several router iterations ({desc})"
 
     # ---- per chunk
+    def _upload_cq(self):
+        v = os.environ.get("P_VIS_UPLOAD_CQ", "1")
+        if v == "0":
+            return None
+        try:
+            n = int(self.mesh.num_hw_cqs())
+        except Exception:  # noqa: BLE001 (no query on this mesh: stay on CQ0)
+            n = 1
+        return int(v) if int(v) < n else None
+
+    def _upload_job(self, vc, free_ev):
+        """worker thread: the chunk's override index / keep index / table (+ flat-router vl) -> their device buffers on
+        CQ ``cq_up`` after ``free_ev`` -> (W, Kb, ready event or None)"""
+        ttnn = self.ttnn
+        t0 = time.perf_counter()
+        W = vc.n // self.sp
+        assert W in self.ov, f"P_VIS: chunk {vc.n} not prepared ({self.sizes})"
+        idx, idx2, table, kb = pack_override(vc, self.sp)
+        h_idx = self._host(idx, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, (0, None))
+        h_idx2 = self._host(idx2, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, (0, None))
+        h_tab = self._host(table.reshape(self.sp * kb, self.dim), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, (0, 1))
+        h_vl = (
+            None if self.head else self._host(vl_rows(vc.mask, self.sp, W), ttnn.float32, ttnn.TILE_LAYOUT, (0, None))
+        )
+        d_idx, d_idx2, tables = self.ov[W]
+        cq = self.cq_up
+        if cq is not None and free_ev is not None:
+            ttnn.wait_for_event(cq, free_ev)
+        ttnn.copy_host_to_device_tensor(h_idx, d_idx, cq_id=cq)
+        ttnn.copy_host_to_device_tensor(h_idx2, d_idx2, cq_id=cq)
+        ttnn.copy_host_to_device_tensor(h_tab, tables[kb], cq_id=cq)
+        if h_vl is not None:
+            ttnn.copy_host_to_device_tensor(h_vl, self.vl[W], cq_id=cq)
+        ready = ttnn.record_event(self.mesh, cq) if cq is not None else None
+        self.t_job = time.perf_counter() - t0
+        return W, kb, ready
+
+    def prefetch(self, vc: VisChunk | None):
+        """start the override upload of a coming image chunk now (worker thread, CQ ``cq_up``), so it runs while the device
+        still works on the previous chunk; ``begin`` with the same VisChunk then finds it. Text chunks: nothing."""
+        if vc is None or not vc.any:
+            return
+        if self._job is not None and self._job[0] is vc:
+            return
+        if self._ov_pending:  # (the current image chunk's override has not read the buffers yet: start after it)
+            self._deferred = vc
+            return
+        self._job = (vc, self._pool.submit(self._upload_job, vc, self._free_ev))
+
     def begin(self, vc: VisChunk | None, start: int, n: int | None = None):
-        """before the chunk at ``start`` (``n`` rows, the model's chunk): the uploads for its images (none and nothing
-        written for a text chunk, but the selector's reset after an image chunk)"""
+        """before the chunk at ``start`` (``n`` rows, the model's chunk): the selector (CQ0, a 4 KB page a chip: written
+        for an image chunk and once after one) and the override upload (prefetched or started now) of an image chunk"""
         ttnn = self.ttnn
         n = int(n or self.model.chunk)
         W = n // self.sp
@@ -542,6 +612,10 @@ class VisionP:
                 start
             ), f"P_VIS: VisChunk [{vc.start}, +{vc.n}) for the chunk [{start}, +{n})"
         t0 = time.perf_counter()
+        if has and (self._job is None or self._job[0] is not vc):
+            if self._ov_pending:  # (a chunk whose override never ran: nothing reads the buffers any more)
+                self._ov_pending, self._deferred = False, None
+            self.prefetch(vc)
         if self.head and (has or self._sel_dirty):
             words = selector_pages(vc.mask.numpy() if has else np.zeros(n, dtype=bool), self.sp, W)
             ttnn.copy_host_to_device_tensor(
@@ -554,25 +628,11 @@ class VisionP:
         self.cur = None
         self._cur_mask = None
         if has:
-            assert W in self.ov, f"P_VIS: chunk {n} not prepared ({self.sizes})"
-            idx, keep, table, kb = pack_override(vc, self.sp)
-            d_idx, d_keep, tables = self.ov[W]
-            ttnn.copy_host_to_device_tensor(
-                self._host(idx.to(torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, (0, None)), d_idx
-            )
-            ttnn.copy_host_to_device_tensor(
-                self._host(keep.reshape(self.sp, 1, W, 1), ttnn.bfloat16, ttnn.TILE_LAYOUT, (0, None)), d_keep
-            )
-            ttnn.copy_host_to_device_tensor(
-                self._host(table.reshape(self.sp * kb, self.dim), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, (0, 1)),
-                tables[kb],
-            )
-            if not self.head:
-                ttnn.copy_host_to_device_tensor(
-                    self._host(vl_rows(vc.mask, self.sp, W), ttnn.float32, ttnn.TILE_LAYOUT, (0, None)), self.vl[W]
-                )
-            self.cur = (W, kb)
+            W_, kb, ready = self._job[1].result()  # (the host waits for the job's enqueue, the device for its event)
+            self._job = None
+            self.cur = (W_, kb, ready)
             self._cur_mask = vc.mask
+            self._ov_pending = True
         self.t_upload = time.perf_counter() - t0
 
     def end(self):
@@ -588,7 +648,7 @@ class VisionP:
     def vl_for(self, rows: int):
         if self.cur is None or self.head:
             return None
-        W, _ = self.cur
+        W = self.cur[0]
         assert rows == W, (rows, W)
         return self.vl[W]
 
@@ -599,27 +659,41 @@ class VisionP:
             return e
         return self._override(e, *self.cur)
 
-    def _override(self, e, W, kb):
+    def _override(self, e, W, kb, ready=None):
         ttnn = self.ttnn
         from .cores import max_grid
 
-        idx, keep, tables = self.ov[W]
+        idx, idx2, tables = self.ov[W]
         w = self.dim // self.tp
-        ov = ttnn.bringup.embedding(
-            idx,
-            tables[kb],
+        if ready is not None:
+            ttnn.wait_for_event(0, ready)  # (CQ0 waits on the device for the upload; the host does not)
+        emb = lambda i, t: ttnn.bringup.embedding(  # noqa: E731
+            i,
+            t,
             layout=ttnn.TILE_LAYOUT,
             dtype=ttnn.bfloat16,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             max_grid=max_grid(),
         )
+        ov = emb(idx, tables[kb])
+        keep = emb(idx2, self.keept)
+        if self.cq_up is not None:
+            self._free_ev = ttnn.record_event(
+                self.mesh, 0
+            )  # (the buffers are read: the next upload may overwrite them)
         e4 = ttnn.reshape(e, [1, 1, W, w])
         o4 = ttnn.reshape(ov, [1, 1, W, w])
-        m = ttnn.multiply(e4, keep, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        k4 = ttnn.reshape(keep, [1, 1, W, w])
+        m = ttnn.multiply(e4, k4, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         out = ttnn.add(m, o4, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        for t in (m, o4, ov, e4, e):
+        for t in (m, k4, keep, o4, ov, e4, e):
             if t.is_allocated():
                 ttnn.deallocate(t)
+        if self._ov_pending:
+            self._ov_pending = False
+            if self._deferred is not None:  # (a prefetch that waited for these buffers)
+                vc, self._deferred = self._deferred, None
+                self.prefetch(vc)
         return out
 
     def warm(self):
@@ -639,6 +713,9 @@ class VisionP:
                     mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, 2)),
                 )
                 ttnn.deallocate(self._override(e, W, kb))
+        if self.cq_up is not None:  # (the event pair on both queues)
+            ttnn.wait_for_event(0, ttnn.record_event(self.mesh, self.cq_up))
+            ttnn.wait_for_event(self.cq_up, ttnn.record_event(self.mesh, 0))
         ttnn.synchronize_device(self.mesh)
         self.log(
             f"P_VIS: override programs warmed ({sum(len(v[2]) for v in self.ov.values())} kinds) in {time.perf_counter() - t0:.1f} s"

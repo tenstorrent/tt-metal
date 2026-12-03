@@ -42,6 +42,9 @@ def _params():
     from models.demos.deepseek_v41_flash_d_p.bringup.hooks import device_params
 
     p = dict(device_params(spec()))
+    p["num_command_queues"] = int(
+        os.environ.get("VIS_CQS", "2")
+    )  # (pone's D+P mesh: 2 CQs; the override upload uses CQ 1)
     p["fabric_config"] = {
         "torus_xy": ttnn.FabricConfig.FABRIC_2D_TORUS_XY,
         "1d": ttnn.FabricConfig.FABRIC_1D,
@@ -202,11 +205,11 @@ def test_vis_head(mesh_device, device_params):
     c_ok = torch.equal(flat(rows_c), want_c)
     c_bad = int((flat(rows_c) != want_c).any(1).sum())
     d_ok = torch.equal(rows_d, rows_text)
-    idx, keep, table, kb = VP.pack_override(vc_of(m), R)
+    idx, idx2, table, kb = VP.pack_override(vc_of(m), R)
     o_host = ttnn.to_torch(o_tt, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=(R, C), dims=(2, 3))).reshape(
         CHUNK, H
     )
-    e_ok = torch.equal(o_host.to(torch.bfloat16), VP.emulate_override(emb, idx, keep, table))
+    e_ok = torch.equal(o_host.to(torch.bfloat16), VP.emulate_override(emb, idx, idx2, table))
     # ---- host reference (checkpoint Gate, fp32)
     logits = x.float() @ w.float().t()
     scores = torch.sqrt(torch.nn.functional.softplus(logits))
@@ -265,16 +268,14 @@ def test_vis_head(mesh_device, device_params):
     lat["head_ext_mixed_ms"] = med(head_only)
     V.begin(vc_all, 0)
     lat["head_ext_image_ms"] = med(head_only)
-    lat["begin_mixed_upload_ms"] = med(
-        lambda: V.begin(vc_mix, 0)
-    )  # (selector + override index / keep / 512-row tables)
-    lat["begin_image_upload_ms"] = med(
-        lambda: V.begin(vc_all, 0)
-    )  # (the 1312-row tables: a whole SP row of image rows)
-    V.begin(vc_mix, 0)
+    # the image chunk's start vs a text chunk's start (begin + override + one head call), synced, median of REPS:
+    #   cold: the device idle before it (nothing to overlap: the worst case, e.g. right after the tower's sync);
+    #   pipelined: behind PREV head calls of the previous chunk still on CQ 0 (P returned early), the upload prefetched
+    #   right after them - the served order. visible = image - text.
+    PREV = int(os.environ.get("VIS_PREV_CALLS", "40"))
 
-    def ov_only():
-        e = ttnn.from_torch(
+    def e_dev():
+        return ttnn.from_torch(
             emb.reshape(1, 1, CHUNK, H),
             dtype=ttnn.bfloat16,
             layout=ttnn.TILE_LAYOUT,
@@ -282,16 +283,50 @@ def test_vis_head(mesh_device, device_params):
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=(R, C), dims=(2, 3)),
         )
+
+    def start(vc, prev):
+        e = e_dev()
+        ttnn.synchronize_device(mesh)
+        t = time.perf_counter()
+        for _ in range(prev):
+            head_only()
+        if vc is not None:
+            V.prefetch(vc)
+        V.begin(vc, 0)
+        ttnn.deallocate(V.override(e))
+        head_only()
+        ttnn.synchronize_device(mesh)
+        dt = (time.perf_counter() - t) * 1e3
+        V.end()
+        return dt, V.t_upload * 1e3, V.t_job * 1e3
+
+    def med_start(vc, prev):
+        r = [start(vc, prev) for _ in range(REPS)]
+        return [round(sorted(x)[len(x) // 2], 3) for x in zip(*r)]
+
+    for name, vc_ in (("mixed", vc_mix), ("image", vc_all)):
+        for mode, prev in (("cold", 0), ("pipelined", PREV)):
+            text_ms = med_start(None, prev)[0]
+            img_ms, main_ms, job_ms = med_start(vc_, prev)
+            lat[f"{name}_{mode}_visible_ms"] = round(img_ms - text_ms, 3)
+            lat[f"{name}_{mode}_main_thread_ms"] = main_ms
+            lat[f"{name}_upload_job_ms"] = job_ms
+    lat["pipelined_prev_head_calls"] = PREV
+    V.begin(vc_mix, 0)
+
+    def ov_only():
+        e = e_dev()
         ttnn.synchronize_device(mesh)
         t = time.perf_counter()
         ttnn.deallocate(V.override(e))
         ttnn.synchronize_device(mesh)
         return (time.perf_counter() - t) * 1e3
 
-    ov = sorted(ov_only() for _ in range(REPS))
+    ov = sorted(ov_only() for _ in range(1))
     lat["override_ops_ms"] = round(ov[len(ov) // 2], 3)
     V.end()
     V.begin(None, 0)
+    lat["upload_cq"] = V.cq_up
     lat["reps"] = REPS
     res.update(lat)
     os.makedirs(OUT, exist_ok=True)

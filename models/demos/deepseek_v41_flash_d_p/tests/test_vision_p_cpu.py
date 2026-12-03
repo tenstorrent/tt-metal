@@ -98,21 +98,35 @@ def test_override_matches_rel7_rule(sp, chunk):
         emb = torch.randn(chunk, IMG_DIM, generator=g).to(torch.bfloat16)
         ovr = torch.randn(chunk, IMG_DIM, generator=g).to(torch.bfloat16) * m.unsqueeze(1)
         vc = VP.VisChunk.from_window(0, m, ovr)
-        idx, keep, table, kb = VP.pack_override(vc, sp)
+        idx, idx2, table, kb = VP.pack_override(vc, sp)
         assert kb in VP.ov_buckets(w) and kb >= int(m.reshape(sp, w).sum(1).max()) + 1
         assert torch.equal(table[:, 0], torch.zeros(sp, IMG_DIM, dtype=torch.bfloat16))  # (row 0: the zero row)
-        got = VP.emulate_override(emb, idx, keep, table)
+        got = VP.emulate_override(emb, idx, idx2, table)
         want = emb * (~m).reshape(chunk, 1).to(torch.bfloat16) + ovr  # (rel7 prefill_model: emb * keep + override)
         assert torch.equal(got, want), spans
         # only the image rows travel: the index map names each image row once, the text rows keep the embedding
         assert int((idx > 0).sum()) == int(m.sum()) and torch.equal(idx.reshape(-1) == 0, ~m)
+        assert torch.equal(idx2.reshape(-1).bool(), m)
 
 
 def test_override_buckets():
     W = 1280
-    assert VP.ov_bucket(0, W) == 128 and VP.ov_bucket(127, W) == 128 and VP.ov_bucket(128, W) == 512
+    assert VP.ov_bucket(0, W) == 128 and VP.ov_bucket(127, W) == 128 and VP.ov_bucket(128, W) == 256
+    assert VP.ov_bucket(255, W) == 256 and VP.ov_bucket(256, W) == 512
     assert VP.ov_bucket(511, W) == 512 and VP.ov_bucket(512, W) == W + 32 and VP.ov_bucket(W, W) == W + 32
-    assert VP.ov_buckets(256) == [128, 288] and VP.ov_buckets(1280) == [128, 512, 1312]
+    assert VP.ov_buckets(256) == [128, 256, 288] and VP.ov_buckets(1280) == [128, 256, 512, 1312]
+
+
+def test_keep_index_replaces_the_keep_tile():
+    """keep = KEEP[idx2]: row 0 ones for text, the zero row for image positions - the same values as the [W, 1] keep
+    tile it replaces (5 KB a chip uploaded instead of 80 KB)"""
+    sp, chunk = 4, 1024
+    m = _spans_mask(chunk, [(10, 50), (300, 20)])
+    vc = VP.VisChunk.from_window(0, m, torch.ones(chunk, IMG_DIM, dtype=torch.bfloat16) * m.unsqueeze(1))
+    idx, idx2, table, kb = VP.pack_override(vc, sp)
+    assert torch.equal(idx2.reshape(-1).bool(), m) and torch.equal((idx > 0).reshape(-1), m)
+    keep = VP.keep_table(IMG_DIM)[idx2.long()]
+    assert torch.equal(keep[..., 0].reshape(-1), (~m).to(torch.bfloat16)) and torch.equal(keep.amin(-1), keep.amax(-1))
 
 
 # ---------------------------------------------------------------------------------------------------- bias_vl: fused head

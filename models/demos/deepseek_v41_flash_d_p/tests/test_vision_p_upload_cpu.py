@@ -1,0 +1,212 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+#
+# SPDX-License-Identifier: Apache-2.0
+"""CPU (fake ttnn): the ordering of P_VIS's override upload (tt/vision_p.py VisionP). Required:
+  * the image rows go up on CQ 1 from the worker thread, never from the main thread: index, keep index, table, then
+    record_event(1) = ready;
+  * the selector (read by every MoE head of the chunk) goes on CQ 0 from the main thread, in begin;
+  * the override waits for ``ready`` on CQ 0 (a device wait, not a host one), reads the buffers (two embeddings), then
+    record_event(0) = free;
+  * the next upload waits for ``free`` on CQ 1 before its first copy; a prefetch asked for before the current image
+    chunk's override was enqueued is held until it is;
+  * P_VIS_UPLOAD_CQ=0: the copies on CQ 0 (cq_id None) and no events;
+  * text chunks upload nothing; the selector is reset once after an image chunk.
+"""
+
+import sys
+import threading
+import types
+
+import pytest
+import torch
+
+
+class _T:
+    n = 0
+
+    def __init__(self, name, shape=None):
+        _T.n += 1
+        self.name, self.shape, self.addr = name, shape, 4096 * _T.n
+
+    def buffer_address(self):
+        return self.addr
+
+    def is_allocated(self):
+        return True
+
+
+class FakeTtnn(types.ModuleType):
+    def __init__(self):
+        super().__init__("ttnn")
+        self.log = []
+        self.int32, self.uint32, self.bfloat16, self.float32 = "int32", "uint32", "bf16", "fp32"
+        self.TILE_LAYOUT, self.ROW_MAJOR_LAYOUT, self.DRAM_MEMORY_CONFIG = "TILE", "RM", "DRAM"
+        self.bringup = types.SimpleNamespace(embedding=self._embedding)
+        self._ev = 0
+
+    def _rec(self, *e):
+        self.log.append((threading.current_thread().name.startswith("pvis-upload"),) + e)
+
+    def ReplicateTensorToMesh(self, mesh):
+        return "rep"
+
+    def ShardTensor2dMesh(self, mesh, mesh_shape=None, dims=None):
+        return ("shard", dims)
+
+    def from_torch(self, t, dtype=None, layout=None, device=None, memory_config=None, mesh_mapper=None):
+        return _T(("host" if device is None else "dev", tuple(t.shape), dtype), tuple(t.shape))
+
+    def to_device(self, h, mesh, memory_config=None):
+        return _T(("dev",) + h.name[1:], h.shape)
+
+    def copy_host_to_device_tensor(self, h, d, cq_id=None):
+        self._rec("copy", d.addr, cq_id)
+
+    def record_event(self, mesh, cq):
+        self._ev += 1
+        self._rec("record", cq, self._ev)
+        return ("ev", cq, self._ev)
+
+    def wait_for_event(self, cq, ev):
+        self._rec("wait", cq, ev)
+
+    def _embedding(self, i, t, **kw):
+        self._rec("embedding", t.addr)
+        return _T("emb")
+
+    def reshape(self, t, shape):
+        return t
+
+    def multiply(self, a, b, memory_config=None):
+        self._rec("multiply")
+        return _T("mul")
+
+    def add(self, a, b, memory_config=None):
+        self._rec("add")
+        return _T("add")
+
+    def deallocate(self, t):
+        pass
+
+    def synchronize_device(self, mesh):
+        pass
+
+
+class FakeMesh:
+    shape = (4, 8)
+
+    def __init__(self, cqs=2):
+        self.cqs = cqs
+
+    def num_hw_cqs(self):
+        return self.cqs
+
+
+@pytest.fixture
+def vp(monkeypatch):
+    fake = FakeTtnn()
+    monkeypatch.setitem(sys.modules, "ttnn", fake)
+    from models.demos.deepseek_v41_flash_d_p.tt import cores
+    from models.demos.deepseek_v41_flash_d_p.tt import vision_p as VP
+
+    monkeypatch.setattr(cores, "max_grid", lambda *a, **k: None)
+    return fake, VP
+
+
+def _vp(VP, cqs=2):
+    model = types.SimpleNamespace(mesh=FakeMesh(cqs), cfg=types.SimpleNamespace(dim=64), chunk=1024, engram={})
+    return VP.VisionP(types.SimpleNamespace(model=model), [1024], log=lambda m: None)
+
+
+def _vc(VP, spans, start=0):
+    m = torch.zeros(1024, dtype=torch.bool)
+    for o, k in spans:
+        m[o : o + k] = True
+    return VP.VisChunk(start, 1024, m, torch.ones(int(m.sum()), 64, dtype=torch.bfloat16))
+
+
+def _from(log, k):
+    return [e for e in log[k:]]
+
+
+def test_upload_on_cq1_from_the_worker_ordered_by_events(vp):
+    fake, VP = vp
+    V = _vp(VP)
+    assert V.cq_up == 1
+    sel, (d_idx, d_idx2, tables) = V.sel.addr, V.ov[256]
+    k0 = len(fake.log)
+    vc = _vc(VP, [(10, 40)])
+    V.begin(vc, 0)
+    log = _from(fake.log, k0)
+    worker = [e for e in log if e[0]]
+    main = [e for e in log if not e[0]]
+    # the worker: three copies on CQ 1 (no free event yet: the first upload), then the ready event on CQ 1
+    assert [e[1:] for e in worker] == [
+        ("copy", d_idx.addr, 1),
+        ("copy", d_idx2.addr, 1),
+        ("copy", tables[128].addr, 1),
+        ("record", 1, 1),
+    ]
+    # the main thread: only the selector, on CQ 0
+    assert [e[1:] for e in main] == [("copy", sel, None)]
+    k1 = len(fake.log)
+    V.override(_T("e"))
+    ov = [e[1:] for e in _from(fake.log, k1)]
+    assert ov[0] == ("wait", 0, ("ev", 1, 1))  # (CQ0 waits for the upload's ready event)
+    assert ov[1][0] == "embedding" and ov[2][0] == "embedding"
+    assert ov[3][:2] == ("record", 0)  # (free: after the two reads)
+    free = ("ev", 0, ov[3][2])
+    V.end()
+    # the next image chunk: its upload waits for ``free`` on CQ 1 before the first copy
+    k2 = len(fake.log)
+    V.prefetch(_vc(VP, [(300, 200)]))  # (200 rows in SP row 1: the 256 bucket)
+    V.begin(V._job[0], 0)
+    w2 = [e[1:] for e in _from(fake.log, k2) if e[0]]
+    assert w2[0] == ("wait", 1, free) and w2[1][0] == "copy" and w2[3] == ("copy", tables[256].addr, 1)
+
+
+def test_a_prefetch_before_the_override_is_held_until_it(vp):
+    fake, VP = vp
+    V = _vp(VP)
+    a, b = _vc(VP, [(10, 40)]), _vc(VP, [(100, 10)])
+    V.begin(a, 0)
+    V.prefetch(b)  # (a's override has not read the buffers yet)
+    assert V._deferred is b and V._job is None
+    k = len(fake.log)
+    V.override(_T("e"))
+    V._job[1].result()
+    log = [e[1:] for e in _from(fake.log, k)]
+    rec0 = next(i for i, e in enumerate(log) if e[:2] == ("record", 0))
+    first_worker_copy = next(i for i, e in enumerate(log) if e[0] == "wait" and e[1] == 1)
+    assert rec0 < first_worker_copy  # (b's upload starts after a's free event, and waits for it on CQ 1)
+    assert log[first_worker_copy] == ("wait", 1, ("ev", 0, log[rec0][2]))
+
+
+def test_text_chunks_upload_nothing_and_reset_the_selector_once(vp):
+    fake, VP = vp
+    V = _vp(VP)
+    sel = V.sel.addr
+    V.begin(_vc(VP, [(10, 40)]), 0)
+    V.override(_T("e"))
+    V.end()
+    k = len(fake.log)
+    V.begin(None, 0)  # (the first text chunk after an image chunk: the selector back to all-text)
+    V.begin(None, 0)
+    V.begin(VP.VisChunk.from_seq(None, 0, 1024), 0)
+    assert [e[1:] for e in _from(fake.log, k)] == [("copy", sel, None)]
+    assert V.override("e_text") == "e_text"
+
+
+def test_single_queue_uploads_on_cq0_without_events(vp, monkeypatch):
+    fake, VP = vp
+    monkeypatch.setenv("P_VIS_UPLOAD_CQ", "0")
+    V = _vp(VP)
+    assert V.cq_up is None
+    V.begin(_vc(VP, [(10, 40)]), 0)
+    V.override(_T("e"))
+    assert not any(e[1] in ("record", "wait") for e in fake.log)
+    assert all(e[3] is None for e in fake.log if e[1] == "copy")
+    assert any(e[0] for e in fake.log if e[1] == "copy")  # (still off the main thread)
+    V2 = _vp(VP, cqs=1)
+    monkeypatch.setenv("P_VIS_UPLOAD_CQ", "1")
+    assert _vp(VP, cqs=1).cq_up is None and V2.cq_up is None  # (a mesh with one CQ: CQ0)
