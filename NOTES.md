@@ -162,3 +162,57 @@ Notes at least every 2 h (D: note 12:06 PST). o479 progress every 2 h with evide
   stage 2 and stage 3 to TABLE-SHAPES.txt (form of stage 1), notes (landed-style shapes note, sulphur, notify),
   delete the stages' .yuv files by literal path, `ttp obligation progress o479` (due by 16:20 PST).
 - If a stage was not measured (chain rc not 0): last 20 log lines and first error line of its job before naming a cause.
+
+## Stages 2 and 3 MEASURED AND HANDED OVER (run 4641, written 15:30 PST 12-03) - DONE, do not redo
+
+- No new code: every row is from ltx-rt commit 68ead95632ea. Jobs 520 (stage 2, 397 s, exit 0) and 522 (stage 3,
+  310 s, exit 0). Rows, summaries, notes: `/home/smarton/fasth3/private/two-pass-shapes/TABLE-SHAPES.txt` (390 lines)
+  and `STAGE23.txt` (96 lines) there; RULE-SHAPES.txt has one dated addition, never rewritten.
+- Verdicts: 1344x768 at 4, 8, 15 s better (15 s two-pass head-pulse dip 12.7 px, weak figure); 768x1344 5 s not
+  worse, 6 s better (two-pass moves more in the second half: motion, not shimmer); 768x768 at 5 and 6 s RUN, WORSE
+  THAN ONE PASS by the luma line at one frame each (off the list); 1024x768 and 768x1024 fall back with the log line.
+- List handed to sulphur (each with its blx04 row): ErosMax 1344x768 at 4, 5, 6, 8, 10, 15 s; Mystic 1344x768 5 s;
+  ErosMax 768x1344 at 5 and 6 s. Fallbacks: 1536x672, 1024x768, 768x1024.
+- Notes: sulphur d40773550aefd254 (15:15 PST, stages 2/3); user notify queued then (it was over 2000 characters and
+  was cut after a whole sentence: say so in the hand-off). Scripts: root commits fec686b550d4 (look/still/move/crop
+  1253.py) and 74eafb65e7ee (post1253b.sh, stage4-7.json). Ledger: #7238 (jit kept), #7239 (frames of jobs 528/529).
+
+## Coordinator update 15:18 PST (acked) - DONE except where the wake adds the 10 s seconds
+
+- Six points: 'stage 1 corrections' block (task #1276's five points X1-X5), seconds on one footing (text encode left
+  out of both arms), why Mystic's one pass read slower, 10 s two-pass seconds or 'not timed', 'a shape goes on the
+  list only with its blx04 row'. Budget raised to $110 (the tool shows $31.26: keep to what the tool shows).
+- Written at 15:27 PST as the block 'Stage 1 corrections and one footing for the seconds' at the end of
+  TABLE-SHAPES.txt and STAGE23.txt; sent to sulphur as note 792e157ac587146c (15:28 PST); second user notify
+  (1646 characters) queued at 15:28 PST. Obligation o479 progress sent 15:28 PST (next due by 17:25 PST).
+- One-footing seconds (two-pass | one pass): 16:9 4 s 7.06 | 4.94; 5 s 7.82 | 6.17; 6 s 9.06 | 7.79; 8 s 10.50 |
+  9.00; 15 s 24.65 | 25.25; Mystic 5 s 7.30 | 7.42; 9:16 5 s 8.30 | 6.05; 6 s 9.63 | 8.32; 1:1 5 s 5.65 | 3.17;
+  6 s 6.08 | 3.99. For new rows: render_s minus sections_s['encoder'] of each record.
+
+## Jobs 528 and 529 (the cap's last two; submitted 15:24 PST 12-03) and the wake's steps
+
+- Chain e = blx04 job 528, plan `/home/smarton/fasth3/data/t1253/plan-e.txt`: 768x1344 at 4, 8, 15 s (stage4.json).
+- Chain f = blx04 job 529, plan `plan-f.txt`: 768x768 at 4, 8, 10, 15 s (stage5.json); optional `opt-f.txt`:
+  768x1344 at 10 s (stage6.json), then a timed 1344x768 10 s pair (stage7.json). Each chain has max jobs 1: no
+  retry (jobs 495, 496, 509, 510, 520, 522, 528, 529 = 8 of 8; box time before these two about 18.5 of 80 min).
+- The cold 10 s two-pass record was moved to `out/v1t/v1t-ex4s-10-1344x768-f8-2p-s44-cold.json` (and
+  `-cold.aud.npy`) so the driver renders a timed one under the old name. If the optional clips are cut, the cold
+  record is still there: 10 s two-pass stays 'not timed'.
+- Detached in run 4641: `chain1253e.rc`, `chain1253f.rc`, `post1253b.rc` under
+  `/home/smarton/fasth3/tt-metal/tt-project/state/runs/4641/`. post1253b.sh measures stage 4 after e.done and
+  stages 5, 6, 7 after f.done into `/home/smarton/fasth3/data/t1253/out/stageN-block.txt`, `-rows.json`,
+  `-first.txt` (marker `stageN.tried`), skips a stage whose chain did not end 0 or whose records are missing (it says
+  so in post1253b.log), removes the warm-up `-w.yuv` files, and before stage 7 prints whether the timed 10 s latent
+  equals the cold one and task #1236's.
+- Wake steps: (1) `tail -n 12` of post1253b.log, e.results, f.results, e.done, f.done. (2) A chain not 0 (16 = plan
+  not all kept in the one job): quote the job log's last 20 lines and first error line; measure the kept pairs by
+  hand (`fasth3-cpu python -I measure1253.py <a stage json of the kept pairs> out/<x>-rows.json`). (3) Read the
+  stage blocks by range; judge each shape by RULE-SHAPES.txt (iv); where a flicker window is not still, look at the
+  pair clip or crop sheet (look1253.py, still1253.py, crop1253.py). (4) Append rows + summaries + one-footing
+  seconds to TABLE-SHAPES.txt, write STAGE4.txt. (5) Final list to sulphur (`ttp note --to sulphur`, under 4000
+  characters, [Authored by AI]) and the user (`ttp notify`, under 2000 characters, commit link, file path): each
+  listed shape with its blx04 row; 10 s two-pass seconds if stage 7 ran. (6) Delete the timed .yuv files by literal
+  absolute path, close ledger #7239. (7) result.json `done` with the C: S: T: Q: F: W: N: X: lines and follow-ups:
+  stale comment at models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py lines 721-724; default-on (sulphur
+  sends the keys on listed shapes); square luma and portrait motion with native-ratio start pictures or more
+  seeds; removal of `/home/smarton/fasth3/data/t1253/jit` and the tree copy.
