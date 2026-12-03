@@ -14,6 +14,7 @@
 #include "autograd/auto_context.hpp"
 #include "core/distributed/cp_sharding.hpp"
 #include "core/tt_tensor_utils.hpp"
+#include "core/xtensor_utils.hpp"
 #include "xtensor/containers/xarray.hpp"
 #include "xtensor/generators/xbuilder.hpp"
 
@@ -148,23 +149,13 @@ inline xt::xarray<float> gather_cp_sequence(
     const auto shards = core::to_xtensor<float>(tensor, core::IdentityComposer{});
     const auto mesh_shape = tensor.device()->shape();
     const uint32_t ring_size = mesh_shape[cp_axis];
-    uint32_t stride = 1U;
-    for (uint32_t i = mesh_shape.dims(); i-- > cp_axis + 1U;) {
-        stride *= mesh_shape[i];
-    }
-    const auto& first = shards[0];
-    const size_t B = first.shape()[0], H = first.shape()[1], S_local = first.shape()[2], D = first.shape()[3];
-    xt::xarray<float> out = xt::empty<float>({B, H, S_local * ring_size, D});
+    const size_t stride = mesh_shape.get_stride(cp_axis);
+    std::vector<xt::xarray<float>> ring_shards;
+    ring_shards.reserve(ring_size);
     for (uint32_t r = 0; r < ring_size; ++r) {
-        const auto& shard = shards[r * stride];
-        for (size_t bh = 0; bh < B * H; ++bh) {
-            std::copy_n(
-                shard.data() + bh * S_local * D,
-                S_local * D,
-                out.data() + (bh * S_local * ring_size + r * S_local) * D);
-        }
+        ring_shards.push_back(shards[r * stride]);
     }
-    return permute_cp_order(out, sharding, ring_size, /*to_device=*/false);
+    return permute_cp_order(core::concat(ring_shards, /*axis=*/2), sharding, ring_size, /*to_device=*/false);
 }
 
 }  // namespace ttml::test_utils::ring_sdpa
