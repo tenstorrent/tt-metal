@@ -19,7 +19,9 @@ layout's ``inverse`` takes ``B`` to PEFT's and its ``transform`` back. So a layo
 transposed Conv1D weights) can't hold an adapter.
 
 The adapter is written from canonical arrays (``ttml.distributed_checkpointing.canonical_parameters``) and read back
-through ``assign_canonical``, so a TP model writes the adapter a single-device one does.
+through ``assign_canonical``, so a TP model writes the adapter a single-device one does. ``export_peft_from_checkpoint``
+writes it from a dcp checkpoint on the host, with no device. Both check that ``B``'s row order, as the fused layer
+declares it to dcp, is the one the HF layout cuts it by (``ttml.models.hf.check_fused_layout``).
 """
 
 from __future__ import annotations
@@ -34,7 +36,7 @@ from typing import Any, Iterable, Mapping, Sequence
 
 import numpy as np
 
-from .hf import HfTensors
+from .hf import HfTensors, check_fused_layout
 
 PEFT_PREFIX = "base_model.model."
 ADAPTER_CONFIG_NAME = "adapter_config.json"
@@ -65,26 +67,34 @@ def _leaf(name: str) -> str:
     return name.removesuffix(".weight").rsplit(".", 1)[-1]
 
 
+def _adapted_weight(prefix: str, layout: Mapping[str, HfTensors]) -> tuple[str, HfTensors]:
+    """The layout entry of the base weight the LoRA layer at *prefix* adapts. A wrapper like ``LoraModel`` renames the
+    parameters, so the two are matched by the path their names end with. Only a weight that holds its HF tensors as
+    row blocks can hold a PEFT adapter."""
+    by_path = {key.split("/", 1)[1]: key for key in layout}
+    parts = f"{prefix}/weight".split("/")
+    key = next((by_path["/".join(parts[i:])] for i in range(1, len(parts)) if "/".join(parts[i:]) in by_path), None)
+    if key is None:
+        raise ValueError(f"{prefix}: LoRA adapts a weight the model's HF layout does not map")
+    held = layout[key]
+    if held.is_row_vector or any(t.transposed for t in held.tensors) or held.transform and not held.inverse:
+        raise ValueError(f"{key}: holds its HF tensors as more than row blocks, so it can't hold a PEFT adapter")
+    return key, held
+
+
 def lora_layers(model: Any, layout: Mapping[str, HfTensors]) -> list[LoraLayer]:
     """Every LoRA layer of *model* (a module with ``lora_A``, ``lora_B`` and the base ``weight``), with what its base
     weight holds per *layout*. A wrapper like ``LoraModel`` renames the parameters; a layer is matched to its layout
     entry by the path the two names end with."""
     params = model.parameters()
     root = next(iter(params)).split("/", 1)[0]
-    by_path = {key.split("/", 1)[1]: key for key in layout}
     layers = []
     for path, module in model.named_modules():
         lora_a, lora_b = getattr(module, "lora_A", None), getattr(module, "lora_B", None)
         if lora_a is None or lora_b is None or getattr(module, "weight", None) is None:
             continue
         prefix = "/".join([root, *path.split(".")]) if path else root
-        parts = f"{prefix}/weight".split("/")
-        key = next((by_path["/".join(parts[i:])] for i in range(1, len(parts)) if "/".join(parts[i:]) in by_path), None)
-        if key is None:
-            raise ValueError(f"{prefix}: LoRA adapts a weight the model's HF layout does not map")
-        held = layout[key]
-        if held.is_row_vector or any(t.transposed for t in held.tensors) or held.transform and not held.inverse:
-            raise ValueError(f"{key}: holds its HF tensors as more than row blocks, so it can't hold a PEFT adapter")
+        key, held = _adapted_weight(prefix, layout)
         rank = int(lora_b.tensor.shape()[-1])
         blocks = getattr(module, "blocks", None)
         if blocks is None:
@@ -229,16 +239,94 @@ def export_peft(
     """Write the LoRA adapters of the live *model* as a PEFT adapter directory, which ``PeftModel.from_pretrained``
     loads onto the HF model *base_model_name_or_path*. Each adapter is gathered in canonical layout first, so any
     DP/FSDP/TP layout writes the same files. *use_rslora* says how the layers' scaling was computed, so that
-    ``lora_alpha`` comes out as the run configured it."""
-    from safetensors.numpy import save_file
-
+    ``lora_alpha`` comes out as the run configured it. A ``B`` whose row order disagrees with the layout is refused
+    before anything is written (``check_fused_layout``)."""
     from ttml.distributed_checkpointing import canonical_parameters
+    from ttml.distributed_checkpointing._state_dict import collect_model
 
     if not base_model_name_or_path:
         raise ValueError("base_model_name_or_path is required: PEFT loads an adapter onto that model")
     layers = lora_layers(model, layout)
+    infos = {live.key[len("model/") :]: live.info for live in collect_model(model) if live.info.role == "param"}
+    for layer in layers:
+        check_fused_layout(layer.b, layer.held, infos[layer.b].transform, infos[layer.b].tp_split)
     config = adapter_config(layers, base_model_name_or_path, use_rslora, lora_dropout, revision)
     arrays = dict(canonical_parameters(model, names=[name for layer in layers for name in (layer.a, layer.b)]))
+    return _write_adapter(layers, arrays, config, out_dir, dtype)
+
+
+def export_peft_from_checkpoint(
+    ckpt_dir: str | os.PathLike,
+    layout: Mapping[str, HfTensors],
+    out_dir: str | os.PathLike,
+    base_model_name_or_path: str,
+    target_modules: Iterable[str],
+    lora_alpha: float,
+    use_rslora: bool = False,
+    lora_dropout: float = 0.0,
+    revision: str | None = None,
+    dtype: np.dtype | type = np.float32,
+) -> Path:
+    """Write the LoRA adapters in the dcp checkpoint at *ckpt_dir* as a PEFT adapter directory, on the host with no
+    device: the offline counterpart of ``export_peft``, for a LoRA run's checkpoint (a ``trainable_only`` save holds
+    just its adapters). *layout* is the base model's HF layout, built from its config.
+
+    A checkpoint holds the adapters' weights but not what they adapt, so the caller names the HF projections the run
+    targeted (*target_modules*: ``q_proj``, ``v_proj``, ..., as ``lora_targets`` takes them) and its *lora_alpha*. A
+    fused layer's ``lora_A`` rows tell whether it had an adapter per projection (``LoraBlocks``) or one ``A`` they
+    share. Every check runs, and every name is matched, before any tensor is read."""
+    from ttml.distributed_checkpointing import iter_canonical, read_index
+
+    if not base_model_name_or_path:
+        raise ValueError("base_model_name_or_path is required: PEFT loads an adapter onto that model")
+    entries = {
+        key[len("model/") :]: entry
+        for key, entry in read_index(str(ckpt_dir)).entries.items()
+        if key.startswith("model/") and entry.role == "param"
+    }
+    wanted = set(target_modules)
+    layers: list[LoraLayer] = []
+    seen: set[str] = set()
+    for name in sorted(entries):
+        if not name.endswith("/lora_A"):
+            continue
+        prefix = name[: -len("/lora_A")]
+        b_name = f"{prefix}/lora_B"
+        if b_name not in entries:
+            raise ValueError(f"{prefix}: the checkpoint holds its lora_A but no lora_B")
+        key, held = _adapted_weight(prefix, layout)
+        adapted = tuple(_leaf(t.name) in wanted for t in held.tensors)
+        projections = [_leaf(t.name) for t in held.tensors]
+        rank = int(entries[b_name].canonical_shape[-1])
+        slots, rest = divmod(int(entries[name].canonical_shape[-2]), rank)
+        if not rest and slots == 1 and all(adapted):
+            shared = True  # one adapter over every row: a single projection, or a fused layer's shared A
+        elif not rest and len(held.tensors) > 1 and slots == sum(adapted):
+            shared = False  # an adapter per adapted projection (LoraBlocks)
+        else:
+            raise ValueError(
+                f"{prefix}: lora_A has {entries[name].canonical_shape[-2]} rows for adapters of rank {rank} on "
+                f"{projections}, which target_modules {sorted(wanted)} do not match"
+            )
+        check_fused_layout(b_name, held, entries[b_name].transform, entries[b_name].tp_split)
+        seen.update(p for p, has in zip(projections, adapted) if has)
+        scaling = lora_alpha / (math.sqrt(rank) if use_rslora else rank)
+        layers.append(LoraLayer(name, b_name, held, adapted, shared, rank, scaling))
+    if not layers:
+        raise ValueError(f"{ckpt_dir} holds no LoRA adapters")
+    if unknown := sorted(wanted - seen):
+        raise ValueError(f"target_modules names {unknown}, which no adapter in the checkpoint adapts")
+    config = adapter_config(layers, base_model_name_or_path, use_rslora, lora_dropout, revision)
+    arrays = dict(iter_canonical(str(ckpt_dir), names=[name for layer in layers for name in (layer.a, layer.b)]))
+    return _write_adapter(layers, arrays, config, out_dir, dtype)
+
+
+def _write_adapter(
+    layers: Sequence[LoraLayer], arrays: Mapping[str, np.ndarray], config: Mapping[str, Any], out_dir, dtype
+) -> Path:
+    """``adapter_model.safetensors`` and ``adapter_config.json`` in *out_dir*, from canonical ``(lora_A, lora_B)``."""
+    from safetensors.numpy import save_file
+
     tensors: dict[str, np.ndarray] = {}
     for layer in layers:
         for key, value in lora_to_peft(arrays[layer.a], arrays[layer.b], layer).items():

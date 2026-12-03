@@ -25,6 +25,7 @@ from ttml.models.peft import (
     LoraLayer,
     adapter_config,
     export_peft,
+    export_peft_from_checkpoint,
     load_peft,
     lora_layers,
     lora_targets,
@@ -241,6 +242,37 @@ def test_a_llama_adapter_loads_back_bit_for_bit(tmp_path, expect_error):
         assert array.view(np.uint16).tobytes() == saved[name].view(np.uint16).tobytes(), name
 
 
+def _assert_same_adapter(expected_dir, got_dir) -> None:
+    from safetensors.numpy import load_file
+
+    expected = load_file(str(expected_dir / "adapter_model.safetensors"))
+    got = load_file(str(got_dir / "adapter_model.safetensors"))
+    assert sorted(got) == sorted(expected)
+    for key in expected:
+        np.testing.assert_array_equal(got[key], expected[key], err_msg=key)
+    assert (got_dir / "adapter_config.json").read_text() == (expected_dir / "adapter_config.json").read_text()
+
+
+@pytest.mark.requires_device
+def test_a_dcp_checkpoint_exports_the_adapter_the_live_model_does(tmp_path, expect_error):
+    """Offline, from what a LoRA run saves with ``trainable_only``: an adapter per projection on the fused layers (q
+    and v of qkv, gate of gate/up), read back as such from lora_A's rows."""
+    model, layout = _llama(tmp_path / "base")
+    targets, blocks = lora_targets(layout, TARGETS)
+    lora = LoraModel(model, LoraConfig(rank=RANK, alpha=8, target_modules=targets, target_blocks=blocks))
+    _randomize(lora, lora_layers(lora, layout), seed=7)
+    export_peft(lora, layout, tmp_path / "live", base_model_name_or_path="base")
+    dcp.save(str(tmp_path / "ckpt"), model=lora, trainable_only=True)
+
+    with expect_error(ValueError, "do not match"):  # k_proj had no adapter of its own
+        export_peft_from_checkpoint(tmp_path / "ckpt", layout, tmp_path / "wrong", "base", [*TARGETS, "k_proj"], 8)
+    with expect_error(ValueError, "do not match"):  # o_proj had one
+        export_peft_from_checkpoint(tmp_path / "ckpt", layout, tmp_path / "wrong", "base", ["q_proj", "v_proj"], 8)
+    assert not (tmp_path / "wrong").exists()
+    offline = export_peft_from_checkpoint(tmp_path / "ckpt", layout, tmp_path / "offline", "base", TARGETS, 8)
+    _assert_same_adapter(tmp_path / "live", offline)
+
+
 @pytest.mark.requires_device
 @pytest.mark.parametrize(
     "targets", [["q_proj", "k_proj", "v_proj", "down_proj"], ["gate_proj", "up_proj"]], ids=["attention", "mlp"]
@@ -267,7 +299,8 @@ def test_a_qwen3_adapter_merged_by_peft_moves_the_logits_as_ttml_does(tmp_path, 
 @pytest.mark.requires_device
 @pytest.mark.usefixtures("tp_mesh")
 def test_a_tp_model_writes_the_adapter_a_single_device_one_does(tmp_path):
-    """Shared-A adapters on the TP layers; the same canonical weights on a TP=2 and a replicated model."""
+    """Shared-A adapters on the TP layers; the same canonical weights on a TP=2 and a replicated model. Each model's
+    ``trainable_only`` checkpoint exports offline the adapter the model does."""
     from test_llama_safetensors_loader import e2e_config, hf_tensors, write_hf_checkpoint
 
     from ttml.models import EmbeddingPlacement
@@ -294,6 +327,13 @@ def test_a_tp_model_writes_the_adapter_a_single_device_one_does(tmp_path):
         out = tmp_path / strategy.name
         export_peft(lora, layout, out, base_model_name_or_path="base")
         adapters[strategy] = out
+        ckpt = tmp_path / f"{strategy.name}_ckpt"
+        dcp.save(str(ckpt), model=lora, trainable_only=True)
+        hf_targets = ["q_proj", "k_proj", "v_proj", "o_proj"]
+        offline = export_peft_from_checkpoint(
+            ckpt, layout, tmp_path / f"{strategy.name}_offline", "base", hf_targets, 8
+        )
+        _assert_same_adapter(out, offline)
     from safetensors.numpy import load_file
 
     tp = load_file(str(adapters[TPStrategy.TENSOR] / "adapter_model.safetensors"))
@@ -301,3 +341,43 @@ def test_a_tp_model_writes_the_adapter_a_single_device_one_does(tmp_path):
     assert sorted(tp) == sorted(single)
     for key in single:
         np.testing.assert_array_equal(tp[key], single[key], err_msg=key)
+
+
+@pytest.mark.requires_device
+@pytest.mark.usefixtures("tp_mesh")
+def test_a_b_whose_declared_rows_disagree_with_the_layout_is_refused(tmp_path, expect_error):
+    """Under TP, B's rows are put back in order by the segments its layer declares, then cut by the layout's HF
+    tensors. Declared as [k; q; v], the same row total, they would be cut wrong: both exports refuse, writing nothing.
+    """
+    from test_llama_safetensors_loader import (
+        MODEL_HEAD_DIM,
+        N_HEADS,
+        N_KV_HEADS,
+        e2e_config,
+        hf_tensors,
+        write_hf_checkpoint,
+    )
+
+    from ttml.models import EmbeddingPlacement
+    from ttml.models.llama import Llama, hf_layout, load_from_safetensors
+    from ttml.parallel import TPStrategy
+
+    source = tmp_path / "source"
+    source.mkdir()
+    write_hf_checkpoint(source, hf_tensors())
+    model = Llama(e2e_config(TPStrategy.TENSOR, EmbeddingPlacement.Replicated))
+    load_from_safetensors(model, source)
+    layout = hf_layout(model.config, model.parameters())
+    targets = ["q_proj", "k_proj", "v_proj"]
+    target_modules, blocks = lora_targets(layout, targets, per_projection=False)
+    lora = LoraModel(model, LoraConfig(rank=RANK, alpha=8, target_modules=target_modules, target_blocks=blocks))
+    q_rows, kv_rows = N_HEADS * MODEL_HEAD_DIM, N_KV_HEADS * MODEL_HEAD_DIM
+    model.blocks[0].attention.qkv_linear.lora_B.checkpoint_layout = {"fused": (2, (kv_rows, q_rows, kv_rows))}
+
+    with expect_error(ValueError, "disagree"):
+        export_peft(lora, layout, tmp_path / "live", base_model_name_or_path="base")
+    assert not (tmp_path / "live").exists()
+    dcp.save(str(tmp_path / "ckpt"), model=lora, trainable_only=True)  # the checkpoint records the same rows
+    with expect_error(ValueError, "disagree"):
+        export_peft_from_checkpoint(tmp_path / "ckpt", layout, tmp_path / "offline", "base", targets, 8)
+    assert not (tmp_path / "offline").exists()
