@@ -32,7 +32,8 @@ ALL_SET = ("swiglu", "gate", "qk", "coefres", "router2", "postv2", "router4")
 # skq: hsk's Sinkhorn kernel on half token-tiles (SFPU on one face, twice the cores; mhc_mix.mhc_sinkhorn_steps)
 # pmss: the pre mix also makes its output's partial row sums of squares, the pre-norm folds them (no row_sumsq; not
 # bit-identical: another fp32 summation order, checked close)
-NEW_SET = ("nrs", "hsk", "skq", "pmss")
+# rtw: route()'s tail after top-k (mask, normalisation, scale) as one op (exact fp32 row sum: checked close)
+NEW_SET = ("nrs", "hsk", "skq", "pmss", "rtw")
 A36 = {k: os.environ.get(f"MAGI2_A36_{k.upper()}", "1" if _ALL and k in ALL_SET else "0") == "1"
        for k in ALL_SET + NEW_SET + ("postpair", "dm")}  # fmt: skip
 CHECKED: dict = {}  # (name, shape key) -> bitwise equal to the ttnn chain on the first call
@@ -202,6 +203,63 @@ def qk_norm_rope(q: ttnn.Tensor, k: ttnn.Tensor, wq: ttnn.Tensor, wk: ttnn.Tenso
     kernels, cbs, phash = hit
     _launch(io, kernels, cbs, phash, [q, k, wq, wk, cos, sin_s], [oq, ok])
     return oq, ok
+
+
+RT_S, RT_M, RT_RAW, RT_D, RT_OUT = 0, 1, 2, 3, 16
+
+
+def route_weights(scores: ttnn.Tensor, indices: ttnn.Tensor, k: int, scale: float) -> ttnn.Tensor:
+    """a36 "rtw": MultiHeadMoE.route()'s tail after ttnn.topk as one op: scores [1, h, S, E] fp32 (sigmoid of the
+    logits), indices [1, h, S, k] uint16 TILE (top-k of scores + bias) -> fp32 [1, h, S, E] = scores * mask /
+    clamp(sum(scores * mask), 1e-12) * scale (mask: 1 at the top-k experts). Replaces typecast, untilize, scatter,
+    tilize, multiply, sum, clamp, divide, multiply. The row sum is exact fp32 adds (ttnn.sum's reduce rounds the
+    terms otherwise): close, not bit-identical."""
+    import numpy as np
+
+    assert _ok(scores, ttnn.float32), (scores.dtype, scores.layout)
+    assert indices.dtype == ttnn.uint16 and indices.layout == ttnn.TILE_LAYOUT and not indices.memory_config().is_sharded()
+    E = scores.padded_shape[-1]
+    assert E == scores.shape[-1] and E % TILE == 0 and indices.padded_shape[-1] == TILE and 1 <= k <= TILE
+    assert list(indices.padded_shape)[:-1] == list(scores.padded_shape)[:-1], (indices.padded_shape, scores.padded_shape)
+    units, et = _rows(scores) // TILE, E // TILE
+    device = scores.device()
+    out = ttnn.allocate_tensor_on_device(scores.shape, ttnn.float32, ttnn.TILE_LAYOUT, device, scores.memory_config())
+    io = [scores, indices, out]
+    key = ("route", id(device), units, et, k, f32_bits(scale)) + tuple(t.memory_config().buffer_type for t in io)
+    hit = _PROGRAMS.get(key)
+    if hit is None:
+        grid = device.compute_with_storage_grid_size()
+        _, cores = _plan(units, grid)
+        wd = _work_defines(units, grid)
+        f = lambda i, n: _cb(cores, i, n, ttnn.float32, F32_TILE)  # noqa: E731
+        cbs = [f(RT_S, 2 * et), f(RT_M, 2 * et), f(RT_RAW, 2), f(RT_D, 1), f(RT_OUT, 2 * et)]
+        reader_ct = [RT_S, RT_M, RT_RAW, et, k, E, TILE * TILE * 2]
+        reader_ct += ttnn.TensorAccessorArgs(scores).get_compile_time_args()
+        reader_ct += ttnn.TensorAccessorArgs(indices).get_compile_time_args()
+        writer_ct = [RT_OUT, et, 1] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
+        fmax = float(np.finfo(np.float32).max)
+        compute_ct = [RT_S, RT_M, RT_D, RT_OUT, et, f32_bits(1e-12), f32_bits(fmax), f32_bits(scale)]
+        cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+        cfg.dst_full_sync_en = True
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        for idx in (RT_S, RT_M, RT_D):
+            modes[idx] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cfg.unpack_to_dest_mode = modes
+        kernels = [
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_a36_route.cpp"), core_ranges=cores,
+                                  compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
+                                  common_runtime_args=[0, 0], config=ttnn.ReaderConfigDescriptor(), defines=wd),
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_mix.cpp"), core_ranges=cores,
+                                  compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
+                                  common_runtime_args=[0], config=ttnn.WriterConfigDescriptor(), defines=wd),
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "compute_a36_route.cpp"), core_ranges=cores,
+                                  compile_time_args=compute_ct, runtime_args=ttnn.RuntimeArgs(), config=cfg,
+                                  defines=wd),
+        ]  # fmt: skip
+        phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686342 << 32)
+        hit = _PROGRAMS[key] = (kernels, cbs, phash)
+    kernels, cbs, phash = hit
+    return _launch(io, kernels, cbs, phash, [scores, indices], [out])
 
 
 def bitwise(a: ttnn.Tensor, b: ttnn.Tensor) -> bool:

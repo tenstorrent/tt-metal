@@ -2136,6 +2136,33 @@ def test_a36_kernels(mesh_device):
                              device=mesh_device, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))  # fmt: skip
         cmp(f"router2[{rows}]", lambda: router_logits(xh, gt, 16, pair=True), lambda: router_logits(xh, gt, 16))
         cmp(f"router4[{rows}]", lambda: router_logits(xh, gt, 16, pair=4), lambda: router_logits(xh, gt, 16))
+        # rtw: route()'s tail after top-k (k = 6, scale 4.9) vs the ttnn ops (mask by comparisons): close
+        sc = ttnn.sigmoid(router_logits(xh, gt, 16))
+        rb = ttnn.from_torch(torch.randn(1, 3, 1, 256, generator=gen) * 0.1, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
+                             device=mesh_device, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))  # fmt: skip
+        _, ti = ttnn.topk(ttnn.add(sc, rb), k=6, dim=-1, sorted=True)
+        iota = ttnn.from_torch(torch.arange(256, dtype=torch.float32).view(1, 1, 1, 256), dtype=ttnn.float32,
+                               layout=ttnn.TILE_LAYOUT, device=mesh_device,
+                               mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))  # fmt: skip
+
+        def rt_ref():
+            try:
+                idx_f = ttnn.typecast(ti, ttnn.float32)
+            except RuntimeError:
+                idx_f = ttnn.typecast(ttnn.typecast(ti, ttnn.uint32), ttnn.float32)
+            mk = None
+            for j in range(6):
+                hit_ = ttnn.eq(ttnn.slice(idx_f, [0, 0, 0, j], [1, 3, rows, j + 1]), iota)
+                mk = hit_ if mk is None else ttnn.add(mk, hit_)
+            pr = ttnn.multiply(sc, mk)
+            den = ttnn.clamp(ttnn.sum(pr, dim=-1, keepdim=True), min=1e-12)
+            return ttnn.multiply(ttnn.divide(pr, den), 4.9)
+
+        rt_fast = a36k.route_weights(sc, ti, 6, 4.9)
+        ok, st = a36k.close_enough(rt_fast, rt_ref())
+        results[f"rtw[{rows}]"] = dict(bitwise=ok, close=st, ms_ttnn=timed(rt_ref),
+                                       ms_a36=timed(lambda: a36k.route_weights(sc, ti, 6, 4.9)))  # fmt: skip
+        logger.info(f"A36 rtw[{rows}]: {results[f'rtw[{rows}]']}")
         # post mix + stats, two outputs per dest acquire vs the default (streams, ss, p)
         from models.tt_dit.models.transformers.magi2.mhc_stats import mhc_post_stats
 

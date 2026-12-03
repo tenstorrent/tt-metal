@@ -1211,6 +1211,17 @@ class CoreMultiHeadMoE(Module):
         bias = ttnn.reshape(self.expert_bias.data, [1, h, 1, self.num_experts])
         _, indices = ttnn.topk(ttnn.add(scores, bias), k=self.top_k, dim=-1, sorted=True)
         self.last_indices = indices  # [1, h, S, top_k], read by the tests
+        if a36k.A36["rtw"]:  # a36: the tail below as one op (exact fp32 row sum: checked close, not bitwise)
+            got = a36k.checked("rtw", tuple(scores.padded_shape),
+                               lambda: a36k.route_weights(scores, indices, self.top_k, self.route_scale),
+                               lambda: self._route_tail(scores, indices), close=True)  # fmt: skip
+            if got is not None:
+                return got
+        return self._route_tail(scores, indices)
+
+    def _route_tail(self, scores: ttnn.Tensor, indices: ttnn.Tensor) -> ttnn.Tensor:
+        """route() after the top-k: the 0/1 mask, the masked scores normalised to sum 1, times route_scale."""
+        h, s = scores.shape[1], scores.shape[2]
         mask = self._topk_mask_scatter(indices) if self.scatter_mask else None
         if mask is None:
             try:
