@@ -1,0 +1,30 @@
+q233 m0_try mode=0 rc=1 ok=0 inst=0
+q233 m0_try mode=0 rc=0 ok=0 inst=0
+q233 m0_try mode=0 rc=0 ok=0 inst=0
+q233 m0_try mode=0 rc=0 ok=1 inst=1 BENCH_MEDIAN_CALL sum_of_medians_ns=2253
+q191 m1_r1 mode=1 rc=1 ok=1 inst=1
+q191 m2_r1 mode=2 rc=0 ok=1 inst=1 BENCH_MEDIAN_CALL sum_of_medians_ns=97279
+q191 m0_r1 mode=0 rc=0 ok=1 inst=1 BENCH_MEDIAN_CALL sum_of_medians_ns=150173
+q191 m3_r1b mode=3 rc=2 ok=0 inst=1
+q191 m1_r1b mode=1 rc=0 ok=1 inst=1 BENCH_MEDIAN_CALL sum_of_medians_ns=106244
+q191 m3_r1 mode=3 rc=0 ok=1 inst=1 BENCH_MEDIAN_CALL sum_of_medians_ns=111584
+q193 m2_s mode=2 rc=0 ok=1 inst=1 BENCH_MEDIAN_CALL sum_of_medians_ns=49170
+q193 m0_s mode=0 rc=0 ok=1 inst=1 BENCH_MEDIAN_CALL sum_of_medians_ns=74896
+q226 m2_s mode=2 rc=0 ok=1 inst=1 BENCH_MEDIAN_CALL sum_of_medians_ns=60373
+q226 m0_s mode=0 rc=0 ok=1 inst=1 BENCH_MEDIAN_CALL sum_of_medians_ns=61152
+q198 m2_s mode=2 rc=0 ok=1 inst=1 BENCH_MEDIAN_CALL sum_of_medians_ns=221342
+q198 m0_s mode=0 rc=0 ok=1 inst=1 BENCH_MEDIAN_CALL sum_of_medians_ns=195324
+q233 m2_s mode=2 rc=0 ok=1 inst=1 BENCH_MEDIAN_CALL sum_of_medians_ns=1865
+q233 m0_s mode=0 rc=1 ok=1 inst=1
+p1 m2_s mode=2 rc=0 ok=1 inst=1 BENCH_MEDIAN_CALL sum_of_medians_ns=858839
+p1 m0_s mode=0 rc=0 ok=1 inst=1 BENCH_MEDIAN_CALL sum_of_medians_ns=756074
+q233 m0_s2 mode=0 rc=0 ok=1 inst=1 BENCH_MEDIAN_CALL sum_of_medians_ns=2228
+q198 m1_s mode=1 rc=0 ok=1 inst=1 BENCH_MEDIAN_CALL sum_of_medians_ns=221136
+q198 m3_s mode=3 rc=0 ok=1 inst=1 BENCH_MEDIAN_CALL sum_of_medians_ns=309208
+q194 m0_s mode=0 rc=1 ok=1 inst=1
+q194 m2_s mode=2 rc=0 ok=1 inst=1 BENCH_MEDIAN_CALL sum_of_medians_ns=438914
+q191 m0_r2 mode=0 rc=0 ok=1 inst=1 BENCH_MEDIAN_CALL sum_of_medians_ns=149895
+q191 m2_r2 mode=2 rc=0 ok=1 inst=1 BENCH_MEDIAN_CALL sum_of_medians_ns=96766
+q194 m0_s2 mode=0 rc=0 ok=1 inst=1 BENCH_MEDIAN_CALL sum_of_medians_ns=394136
+q191 m2s18 mode=2 rc=0 ok=1 inst=1 BENCH_MEDIAN_CALL sum_of_medians_ns=104730
+q191 m2s14 mode=2 rc=0 ok=1 inst=1 BENCH_MEDIAN_CALL sum_of_medians_ns=103399

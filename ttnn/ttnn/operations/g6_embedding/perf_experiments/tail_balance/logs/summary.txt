@@ -1,0 +1,22 @@
+q191 base ok=1  BENCH_MEDIAN_CALL sum_of_medians_ns=150267
+q191 dyn ok=1 TB_PLAN variant=dyn units=2048 cores=110 w=2 G=4 BENCH_MEDIAN_CALL sum_of_medians_ns=146806
+q191 dynZ ok=1 TB_PLAN variant=dyn units=2048 cores=110 w=2 G=4 BENCH_MEDIAN_CALL sum_of_medians_ns=147392
+q191 dynG1 ok=1 TB_PLAN variant=dyn units=2048 cores=110 w=2 G=1 BENCH_MEDIAN_CALL sum_of_medians_ns=145950
+q191 dynG1Z ok=1 TB_PLAN variant=dyn units=2048 cores=110 w=2 G=1 BENCH_MEDIAN_CALL sum_of_medians_ns=146428
+q226 dyn ok=1 TB_PLAN variant=dyn units=512 cores=110 w=10 G=1 BENCH_MEDIAN_CALL sum_of_medians_ns=64867
+q226 base ok=1  BENCH_MEDIAN_CALL sum_of_medians_ns=61322
+q191 swapZ ok=1 TB_PLAN variant=nocswap reader NOC_1 writer NOC_0 BENCH_MEDIAN_CALL sum_of_medians_ns=140427
+q191 swap ok=1 TB_PLAN variant=nocswap reader NOC_1 writer NOC_0 BENCH_MEDIAN_CALL sum_of_medians_ns=139790
+q191 base2 ok=1  BENCH_MEDIAN_CALL sum_of_medians_ns=149129
+q226 swap ok=1 TB_PLAN variant=nocswap reader NOC_1 writer NOC_0 BENCH_MEDIAN_CALL sum_of_medians_ns=68981
+q193 base ok=1  BENCH_MEDIAN_CALL sum_of_medians_ns=75121
+q193 dyn ok=1 TB_PLAN variant=dyn units=1024 cores=110 w=2 G=2 BENCH_MEDIAN_CALL sum_of_medians_ns=75156
+q193 swap ok=1 TB_PLAN variant=nocswap reader NOC_1 writer NOC_0 BENCH_MEDIAN_CALL sum_of_medians_ns=69641
+q198 base ok=1  BENCH_MEDIAN_CALL sum_of_medians_ns=194853
+q198 dyn ok=1 TB_PLAN variant=dyn units=512 cores=110 w=40 G=1 BENCH_MEDIAN_CALL sum_of_medians_ns=194769
+q198 swap ok=1 TB_PLAN variant=nocswap reader NOC_1 writer NOC_0 BENCH_MEDIAN_CALL sum_of_medians_ns=278061
+q220 base ok=1  BENCH_MEDIAN_CALL sum_of_medians_ns=97401
+q220 dyn ok=1 TB_PLAN variant=dyn units=512 cores=110 w=20 G=1 BENCH_MEDIAN_CALL sum_of_medians_ns=98180
+q220 swap ok=1 TB_PLAN variant=nocswap reader NOC_1 writer NOC_0 BENCH_MEDIAN_CALL sum_of_medians_ns=136864
+p1 dyn ok=1 TB_PLAN variant=dyn units=2048 cores=110 w=40 G=4 BENCH_MEDIAN_CALL sum_of_medians_ns=776239
+p1 base ok=1  BENCH_MEDIAN_CALL sum_of_medians_ns=753295
