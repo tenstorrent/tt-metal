@@ -9,7 +9,7 @@
 # Launch: ttp detach --idle-ok "waits on the blx04 broker" <name> -- bash chain1123s.sh <name> <label> <plan> ...
 set -eo pipefail
 D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t1123; C=$D/chains; P=/home/smarton/fasth3/tt-metal/tt-project
-N=${1:?name}; LABEL=${2:?label}; PLAN=${3:?plan}; OPT=${4:--}; MAXJOBS=${5:-2}; CAP=14
+N=${1:?name}; LABEL=${2:?label}; PLAN=${3:?plan}; OPT=${4:--}; MAXJOBS=${5:-2}; CAP=19
 SHA=${T1123S_SHA:-$(cat $R/tree-b6a097564b9a/COMMIT)}; RUN=${T1123S_RUN:-run1123s.sh}; TREE=${T1123S_TREE:-ltx-rt}
 O=/home/smarton/fasth3/private/lightx2v-10eros
 export FH_URGENT_TASK=t1123
@@ -38,7 +38,7 @@ submit() {  # the submit script, and a note the moment the broker has the job
   out=$($D/blx04-submit.sh "$1" 2>&1) || rc=$?
   printf '%s\n' "$out"
   id=$(printf '%s\n' "$out" | sed -n 's/^job=\([0-9][0-9]*\).*/\1/p' | head -1)
-  [ -z "$id" ] || ttp note "task #1123 $N: blx04 job $id ($LABEL on $TREE ${SHA:0:12}; plan $PLAN; optional $OPT) submitted $(now), place $(place "$id") in line, 600 s preemptable" >> $C/$N.log 2>&1 || true
+  [ -z "$id" ] || ttp note "task #${TASKNO:-1123} $N: blx04 job $id ($LABEL on $TREE ${SHA:0:12}; plan $PLAN; optional $OPT) submitted $(now), place $(place "$id") in line, 600 s preemptable" >> $C/$N.log 2>&1 || true
   return $rc
 }
 what() {  # a clip's name in plain words
@@ -60,8 +60,8 @@ post() {  # export of what the label has kept so far (CPU; one at a time through
     b=$(basename $c .mp4)
     [ ! -e $R/sent/$b ] || continue
     : > $R/sent/$b
-    ttp notify --severity normal "task #1123 clip, rendered on blx04 by our driver ($TREE ${SHA:0:12}), exported $(now) $(TZ=America/Los_Angeles date +%m-%d): $c ($(what $b)). Its job record is its row in $O/clips/index.jsonl. Nobody has looked at it yet; the difference video and the method's numbers follow." >> $C/$N.log 2>&1 || true
-    ttp note "task #1123 clip: $c ($(what $b)), exported $(now)" >> $C/$N.log 2>&1 || true
+    [ "${CLIPNOTIFY:-1}" = 0 ] || ttp notify --severity normal "task #1123 clip, rendered on blx04 by our driver ($TREE ${SHA:0:12}), exported $(now) $(TZ=America/Los_Angeles date +%m-%d): $c ($(what $b)). Its job record is its row in $O/clips/index.jsonl. Nobody has looked at it yet; the difference video and the method's numbers follow." >> $C/$N.log 2>&1 || true
+    ttp note "task #${TASKNO:-1123} clip: $c ($(what $b)), exported $(now)" >> $C/$N.log 2>&1 || true
   done
 }
 n=0; until $P/harness/bin/fasth3-box-health blx04 > /dev/null 2>&1; do
@@ -103,7 +103,7 @@ while :; do
   why=; [ ! -s $R/out/$LABEL/stopped ] || why=" ($(head -c 300 $R/out/$LABEL/stopped | tr '\n' ' '))"
   if [ $new = 1 ]; then
     say "$N.$k job=$CHAIN_JOB_ID status=$CHAIN_JOB_STATUS exit=$CHAIN_JOB_EXIT rc=$rc box=blx04: $(state)$why"
-    ttp note "task #1123 $N: blx04 job $CHAIN_JOB_ID ($LABEL) ended $(now), exit $CHAIN_JOB_EXIT ($CHAIN_JOB_STATUS): $(state)$why" >> $C/$N.log 2>&1 || true
+    ttp note "task #${TASKNO:-1123} $N: blx04 job $CHAIN_JOB_ID ($LABEL) ended $(now), exit $CHAIN_JOB_EXIT ($CHAIN_JOB_STATUS): $(state)$why" >> $C/$N.log 2>&1 || true
   fi
   post
   ttp progress report result --key "$N.$k" "blx04 job $CHAIN_JOB_ID ($LABEL) exit $CHAIN_JOB_EXIT: $(state); exported to $O" >> $C/$N.log 2>&1 || true

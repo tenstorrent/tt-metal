@@ -30,7 +30,7 @@ S3=/home/smarton/models/sulphur-3/s3.safetensors; LORA=/home/sulphur/models/myst
 SIZE=40225724328  # bytes of Sulphur 3's file and of every file merged from it (the leaf's name carries it)
 DISK=$P/harness/bin/fasth3-blx04-disk; DATA=/home/smarton/fasth3/data  # the check and the folder it measures
 # MARGIN_G: tasks #1159, #1165 and #1168 add an estimated 10-30 G from 14:30 PST 12-02 (coordinator's update, 14:15 PST)
-FILE_G=38; LEAF_G=63; FOLDER_G=63; MARGIN_G=30; CAP=14  # CAP: chain1123s.sh's cap on the task's jobs
+FILE_G=38; LEAF_G=63; FOLDER_G=63; MARGIN_G=30; CAP=19  # CAP: chain1123s.sh's cap on the task's jobs
 OTHERS="t1140 t1159 t1165 t1166 t1168"  # open tasks whose scripts could link a leaf of this one
 GATE=; [ "${1:-}" != --gate ] || GATE=1
 declare -A STRENGTH=([s3m100]=1.0 [s3m025]=0.25) ROWOF=([s3m100]=m100 [s3m025]=m025)  # the merged files and their rows
@@ -48,7 +48,7 @@ mkdir -p $C
 [ -n "$GATE" ] || exec >> $C/seq.log 2>&1
 now() { TZ=America/Los_Angeles date '+%H:%M PST'; }
 log() { echo "$(now) $*"; }
-note() { [ -z "$GATE" ] || return 0; ttp note "task #1123 sequence: $* ($(now))" > /dev/null 2>&1 || true; }
+note() { [ -z "$GATE" ] || return 0; ttp note "task #${TASKNO:-1123} sequence (task #1123's script): $* ($(now))" > /dev/null 2>&1 || true; }
 free_g() { df --output=avail -BG /home | tail -1 | tr -dc 0-9; }
 FREE_G=; DATA_G=; DATA_AT=0
 measure() {  # sets FREE_G and DATA_G (call it plainly, not in $( )): the folder's scan is kept 10 minutes, and one
@@ -198,9 +198,9 @@ status() {  # one line: each row with its jobs, the bases, the clips, what the n
   echo "${s}$(ls $O/clips/*.mp4 2> /dev/null | grep -c . || true) clips exported to $O/clips, $(ran_all) of $CAP jobs ran, $(free_g) G free on /home, ${DATA_G:-unmeasured} G in $DATA at its last scan. Each job waits its turn in blx04's line, one job of the task at a time"
 }
 report() {  # the 2-hourly record on the orders this task owns, model-free, from the files above
-  local o t; t="task #1123 at $(now), from its sequence script (no model): $(status). Records: $C/seq.log, $C/<row>.results, $O/clips/index.jsonl"
+  local o t; t="task #${TASKNO:-1123} at $(now), from its sequence script (no model): $(status). Records: $C/seq.log, $C/<row>.results, $O/clips/index.jsonl"
   log "report: $t"
-  for o in o379 o408 o423 o425 o426; do ttp obligation progress $o "$t" > /dev/null 2>&1 || log "report: obligation $o not recorded"; done
+  for o in ${OBS:-o379 o408 o423 o425 o426}; do ttp obligation progress $o "$t" > /dev/null 2>&1 || log "report: obligation $o not recorded"; done
   ttp note "$t" > /dev/null 2>&1 || true
 }
 clean_row() { [ ${STATE[$1]} = ended ] && [ "$(cat $C/$1.done 2> /dev/null)" = 0 ] && exported ${LABEL[$1]} ${PLAN[$1]}; }
