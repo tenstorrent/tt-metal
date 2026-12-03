@@ -1825,3 +1825,5 @@ Next: PL.2 (5120 single), CU.3, CU.3P.
 - steady / resumed tok/s at 50k 128k 136k 256k 512k 768k 1M: 78.5 75.1 75.2 74.2 71.9 66.8 65.1 / 73.5 71.6 71.4 71.0 68.3 63.8 63.7 (k).
 - First try failed on setup: the framework's determinism unit loaded the resident runner with DECODER_SKIP=off and the ladder (DS41_DECODER_SKIP=decode, load-time) ran on that held model. Classified framework; stopped the runner (RAM avail 274 -> 290 GB), re-ran the ladder unit alone (RAM 290 -> 289 GB), --continue committed. OPEN framework item: the resident runner must not serve a request whose load-time env (DS41_DECODER_SKIP) differs from the held model's.
 - Next: CU.3 (dead code), CU.3P.
+
+## 05:26 UTC: CU.3 PASS (c8e0333d281): dead code deleted (62 files, +1507 / -2410), 5120 bit-identical (91 compared), determinism 0, contract 0; REMOVED.md +21 rows. Next: CU.3P.

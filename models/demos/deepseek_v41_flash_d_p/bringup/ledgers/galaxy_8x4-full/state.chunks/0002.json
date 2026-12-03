@@ -658,6 +658,40 @@
   },
   "waiting": null
  },
+ "CU.3P": {
+  "attempts": 0,
+  "duration_s": 1940.4,
+  "history": [
+   {
+    "s": 1940.4,
+    "status": "PASS",
+    "t": "2026-12-03T06:00:57"
+   }
+  ],
+  "last_run": "2026-12-03T06:00:53",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/CU.3P.log",
+  "rc": 0,
+  "reason": [],
+  "stamp": {
+   "reused": [],
+   "units": {
+    "CU.3P#test_cross_branch": "b09649d344937881",
+    "CU.3P#test_determinism": "b75b9dd55cfaf9e4",
+    "CU.3P#test_no_rebuild": "c9affb21f23c8c31",
+    "CU.3P#test_packed_deep_sweep": "0060514a5747cf7a",
+    "CU.3P#test_packed_fast_tier": "0c3d30f4ccf40982"
+   }
+  },
+  "started": "2026-12-03T05:28:33",
+  "status": "PASS",
+  "units": {
+   "CU.3P#test_cross_branch": "PASS",
+   "CU.3P#test_determinism": "PASS",
+   "CU.3P#test_no_rebuild": "PASS",
+   "CU.3P#test_packed_deep_sweep": "PASS",
+   "CU.3P#test_packed_fast_tier": "PASS"
+  }
+ },
  "CV.1": {
   "agent": {
    "defs": {
