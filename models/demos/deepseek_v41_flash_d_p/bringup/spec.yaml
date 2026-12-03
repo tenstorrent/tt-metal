@@ -211,3 +211,6 @@ paths:
   hf: /localdev/dnijemcevic/bringup/deepseek_v41_flash_d_p/hf
 reference:
   shipped_dtype: bfloat16          # F136: DeepSeek GPU code keeps activations in bf16 (the margin source runs at it)
+
+# OWNER 2026-12-03: model-scoped forks (F327): every custom op of this model lives in ttnn/ttnn/bringup/ds41 as ttnn.bringup.ds41.*
+forks: {namespace: ds41}
