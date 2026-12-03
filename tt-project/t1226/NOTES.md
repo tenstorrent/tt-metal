@@ -112,6 +112,17 @@ Rule written before any clip: `RULE-EXT.txt` (04:33 PST 12-03, sha256 3a00bdcc82
 - o473: receipt filed at 06:23 PST. The ONE notify went out at 05:14 PST (run 4472); none since, none to send.
 - Commits: c8816ed9eba1 (chain a's records, job 429, the waiter), then this file and the note text.
 
+## State at 07:10 PST 12-03 (run 4515)
+- The hold is lifted (coordinator's update, message id 2802; the file `urgent-2779-rows-out` made at 06:46 PST). The waiter
+  `chain1226e2` (pid 4073475, run 4501's folder) saw it, was refused 3 times by the broker's health gate after a job
+  (07:01-07:03 PST, `blx04-broker-gate`, not an outage) and submitted arm E as **blx04 job 438 at 07:05 PST**
+  (`chain1226e.2`, 600 s, preemptable), third in the queue behind FastH3 jobs 434, 435, 436. Job 438 is the 3rd of 6 jobs;
+  box-minutes so far 12.1 of 50 (jobs 418, 423).
+- `commit-e.sh` run at 07:06 PST: 1c6c0278286c. The live driver dirties `chain1226e.*` again: run it again at the wake.
+- The update's order: no switch-on proposal to sulphur as things stand; the hand-off says which measure misses on ex6, by
+  how much, what the pick would need there and whether arm E changes the read (it cannot: C fails either way).
+- Lines arm E's rows replace: REPORT.md lines 2 (no change needed), 45, 57, 98, 209; STATE.txt line 41 and its 'Limits'.
+
 ## Next step (the wake after `chain1226e2.rc` exists)
 1. rc 0: read `<report>/t1226/rows-e.txt`; look at `sheets/t1226-ex4-s2-mlev085-*` (clips 1 and 8, the joins); judge by
    `RULE-EXT-E.txt` (clauses 1-4, N = 8, join limit 2.01).
