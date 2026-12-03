@@ -66,8 +66,11 @@ CHAIN = {"b": "a", "d": "c", "h": "g", "t": "s"}  # arm -> the arm whose clip's 
 # <arm>-k<clip number>: start frame only, 243 frames, seed 43 + k; clip k > 1 starts from the last frame of the arm's clip k-1
 # as a client gets it (client_frame). arm -> what it changes: blur = Gaussian sigma (pixels) on every start picture before
 # conditioning (fed_back_only: the arm has no clip 1, its clip 2 starts from arm a's clip 1); aug = the keyframe's
-# conditioning strength (pm.MINIMAX_H3_KEYFRAME_NOISE_AUG, 0.999 in the tree) for the arm's clips; forwards; video_shift.
+# conditioning strength (pm.MINIMAX_H3_KEYFRAME_NOISE_AUG, 0.999 in the tree) for the arm's clips; forwards; video_shift;
+# level = the fed-back picture's detail brought down to this share of the first picture's (level_detail: task 1215's
+# level.py, a closed loop on the measure, not a fixed blur), clip 2 on.
 ARMS = {"a": {}, "b06": {"blur": 0.6}, "b09": {"blur": 0.9}, "bf06": {"blur": 0.6, "fed_back_only": True},
+        "lev085": {"level": 0.85, "fed_back_only": True},
         "c95": {"aug": 0.95}, "c85": {"aug": 0.85}, "d": {"forwards": 8}, "e9": {"video_shift": 9.0}, "e3": {"video_shift": 3.0}}
 M601 = np.array([[65.481, 128.553, 24.966], [-37.797, -74.203, 112.0], [112.0, -93.786, -18.214]]) / 255.0
 O601 = np.array([16.0, 128.0, 128.0])
@@ -149,6 +152,44 @@ def soften(rgb, sigma):
     from scipy.ndimage import gaussian_filter
     out = np.stack([gaussian_filter(rgb[..., i].astype(np.float64), sigma, mode="nearest", truncate=4.0) for i in range(3)], -1)
     return np.clip(np.rint(out), 0, 255).astype(np.uint8)
+
+
+def level_detail(rgb, target, sigma=3.0):
+    """Task 1215's level.py, mode one, on an RGB uint8 picture: its high band (the picture minus its Gaussian blur, sigma
+    3 px, edges reflected) scaled by the gain g in 0..1 at which the detail measure (variance of the 4-neighbour Laplacian
+    of the grey picture at 672x384, LANCZOS) is target x the first picture's (FRAME). g by 14 bisection steps; 1 when the
+    picture is at or under the target already. Returns (RGB uint8, what was done)."""
+    r = int(3 * sigma + 0.5)
+    k = np.exp(-np.arange(-r, r + 1, dtype=np.float32) ** 2 / (2 * sigma * sigma))
+    k /= k.sum()
+
+    def detail(a):
+        im = Image.fromarray(np.clip(a + 0.5, 0, 255).astype(np.uint8)).convert("L").resize((672, 384), Image.LANCZOS)
+        f = np.asarray(im, np.float32)
+        return float((-4 * f[1:-1, 1:-1] + f[:-2, 1:-1] + f[2:, 1:-1] + f[1:-1, :-2] + f[1:-1, 2:]).var())
+
+    a = rgb.astype(np.float32)
+    p = np.pad(a, ((r, r), (0, 0), (0, 0)), mode="reflect")
+    low = sum(k[i] * p[i:i + a.shape[0]] for i in range(len(k)))
+    p = np.pad(low, ((0, 0), (r, r), (0, 0)), mode="reflect")
+    low = sum(k[i] * p[:, i:i + a.shape[1]] for i in range(len(k)))
+    with Image.open(FRAME) as im:
+        dref = detail(np.asarray(im.convert("RGB"), np.float32))
+    hi, want, before = a - low, target * dref, detail(a)
+    g, res = 1.0, a
+    if before > want:
+        lo_g, hi_g = 0.0, 1.0
+        for _ in range(14):
+            g = (lo_g + hi_g) / 2
+            if detail(low + g * hi) > want:
+                hi_g = g
+            else:
+                lo_g = g
+        g = (lo_g + hi_g) / 2
+        res = low + g * hi
+    out = np.clip(res + 0.5, 0, 255).astype(np.uint8)
+    return out, {"target": target, "sigma": sigma, "gain": round(g, 4), "detail_before": round(before / dref, 3),
+                 "detail_after": round(detail(out.astype(np.float32)) / dref, 3)}
 
 
 def client_frame(source):
@@ -254,6 +295,8 @@ def start_picture(c):
         origin["pin_sha256"], sigma = _sha(rgb), c["chain"].get("blur")
         if sigma:
             rgb = soften(rgb, sigma)
+        if c["chain"].get("level") and c["source"]:  # the pin stays the picture as the client sent it
+            rgb, origin["level"] = level_detail(rgb, c["chain"]["level"])
         return rgb, {**origin, "blur_sigma": sigma, "lift": 0}
     if c["source"]:
         rgb, index = last_frame_rgb(ROOT / f"{c['source']}.yuv")
