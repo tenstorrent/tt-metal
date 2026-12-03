@@ -1,0 +1,873 @@
+{
+ "clips": {
+  "fd301-v1t8-ex4": {
+   "path": "/home/smarton/chat-run/hf/row44/erosmax8-ex4-i2v-s44.mp4",
+   "label": "f301 front door: ErosMax 8 steps, the four on (as served; f301 filters its encode)",
+   "scene": "ex4",
+   "model": "ErosMax low-step file (v1t)",
+   "forwards": 8,
+   "four": "on",
+   "source": "front door f301 (the chat agent's clip)"
+  },
+  "fd302-v1t8-ex4": {
+   "path": "/home/smarton/chat-run/hf/canary/erosmax8-ex4-i2v-s44.mp4",
+   "label": "f302 front door: ErosMax 8 steps, the four off",
+   "scene": "ex4",
+   "model": "ErosMax low-step file (v1t)",
+   "forwards": 8,
+   "four": "off",
+   "source": "front door f302 (the chat agent's clip)"
+  },
+  "fd301-v1t8-alley": {
+   "path": "/home/smarton/chat-run/hf/alley/erosmax8-alley-s6.mp4",
+   "label": "f301 front door: ErosMax 8 steps, the four on (as served; f301 filters its encode)",
+   "scene": "alley",
+   "model": "ErosMax low-step file (v1t)",
+   "forwards": 8,
+   "four": "on",
+   "source": "front door f301 (the chat agent's clip)"
+  },
+  "fd302-v1t8-alley": {
+   "path": "/home/smarton/chat-run/hf/canary/erosmax8-alley-s6.mp4",
+   "label": "f302 front door: ErosMax 8 steps, the four off",
+   "scene": "alley",
+   "model": "ErosMax low-step file (v1t)",
+   "forwards": 8,
+   "four": "off",
+   "source": "front door f302 (the chat agent's clip)"
+  },
+  "fd302-v1t8-ex4-f": {
+   "path": "/home/smarton/fasth3/private/four-defaults/pairs/reconcile/filtered/f302-erosmax8-ex4-i2v-s44-filter.mp4",
+   "label": "f302 front door: ErosMax 8 steps, the four off, f301's filter applied afterwards",
+   "scene": "ex4",
+   "model": "ErosMax low-step file (v1t)",
+   "forwards": 8,
+   "four": "off",
+   "source": "made here from the f302 clip (decode, f301's filter, crf 17)",
+   "filter_of": "fd302-v1t8-ex4"
+  },
+  "fd301-v1t4-ex4": {
+   "path": "/home/smarton/chat-run/hf/row44/erosmax4-ex4-i2v-s44.mp4",
+   "label": "f301 front door: ErosMax 4 steps, the four on (as served; f301 filters its encode)",
+   "scene": "ex4",
+   "model": "ErosMax low-step file (v1t)",
+   "forwards": 4,
+   "four": "on",
+   "source": "front door f301 (the chat agent's clip)"
+  },
+  "fd302-v1t4-ex4": {
+   "path": "/home/smarton/chat-run/hf/canary/erosmax4-ex4-i2v-s44.mp4",
+   "label": "f302 front door: ErosMax 4 steps, the four off",
+   "scene": "ex4",
+   "model": "ErosMax low-step file (v1t)",
+   "forwards": 4,
+   "four": "off",
+   "source": "front door f302 (the chat agent's clip)"
+  },
+  "fd301-v1t4-alley": {
+   "path": "/home/smarton/chat-run/hf/alley/erosmax4-alley-s6.mp4",
+   "label": "f301 front door: ErosMax 4 steps, the four on (as served; f301 filters its encode)",
+   "scene": "alley",
+   "model": "ErosMax low-step file (v1t)",
+   "forwards": 4,
+   "four": "on",
+   "source": "front door f301 (the chat agent's clip)"
+  },
+  "fd302-v1t4-alley": {
+   "path": "/home/smarton/chat-run/hf/canary/erosmax4-alley-s6.mp4",
+   "label": "f302 front door: ErosMax 4 steps, the four off",
+   "scene": "alley",
+   "model": "ErosMax low-step file (v1t)",
+   "forwards": 4,
+   "four": "off",
+   "source": "front door f302 (the chat agent's clip)"
+  },
+  "fd302-v1t4-ex4-f": {
+   "path": "/home/smarton/fasth3/private/four-defaults/pairs/reconcile/filtered/f302-erosmax4-ex4-i2v-s44-filter.mp4",
+   "label": "f302 front door: ErosMax 4 steps, the four off, f301's filter applied afterwards",
+   "scene": "ex4",
+   "model": "ErosMax low-step file (v1t)",
+   "forwards": 4,
+   "four": "off",
+   "source": "made here from the f302 clip (decode, f301's filter, crf 17)",
+   "filter_of": "fd302-v1t4-ex4"
+  },
+  "fd301-m8-ex4": {
+   "path": "/home/smarton/chat-run/hf/row44/mystic8-ex4-i2v-s44.mp4",
+   "label": "f301 front door: ErosMax + Mystic 8 steps, the four on (as served; f301 filters its encode)",
+   "scene": "ex4",
+   "model": "ErosMax + Mystic 0.25 (v1tm025)",
+   "forwards": 8,
+   "four": "on",
+   "source": "front door f301 (the chat agent's clip)"
+  },
+  "fd302-m8-ex4": {
+   "path": "/home/smarton/chat-run/hf/canary/mystic8-ex4-i2v-s44.mp4",
+   "label": "f302 front door: ErosMax + Mystic 8 steps, the four off",
+   "scene": "ex4",
+   "model": "ErosMax + Mystic 0.25 (v1tm025)",
+   "forwards": 8,
+   "four": "off",
+   "source": "front door f302 (the chat agent's clip)"
+  },
+  "fd301-m8-alley": {
+   "path": "/home/smarton/chat-run/hf/alley/mystic8-alley-s6.mp4",
+   "label": "f301 front door: ErosMax + Mystic 8 steps, the four on (as served; f301 filters its encode)",
+   "scene": "alley",
+   "model": "ErosMax + Mystic 0.25 (v1tm025)",
+   "forwards": 8,
+   "four": "on",
+   "source": "front door f301 (the chat agent's clip)"
+  },
+  "fd302-m8-alley": {
+   "path": "/home/smarton/chat-run/hf/canary/mystic8-alley-s6.mp4",
+   "label": "f302 front door: ErosMax + Mystic 8 steps, the four off",
+   "scene": "alley",
+   "model": "ErosMax + Mystic 0.25 (v1tm025)",
+   "forwards": 8,
+   "four": "off",
+   "source": "front door f302 (the chat agent's clip)"
+  },
+  "fd302-m8-ex4-f": {
+   "path": "/home/smarton/fasth3/private/four-defaults/pairs/reconcile/filtered/f302-mystic8-ex4-i2v-s44-filter.mp4",
+   "label": "f302 front door: ErosMax + Mystic 8 steps, the four off, f301's filter applied afterwards",
+   "scene": "ex4",
+   "model": "ErosMax + Mystic 0.25 (v1tm025)",
+   "forwards": 8,
+   "four": "off",
+   "source": "made here from the f302 clip (decode, f301's filter, crf 17)",
+   "filter_of": "fd302-m8-ex4"
+  },
+  "j155": {
+   "path": "/home/smarton/fasth3/private/turbo-sampler/clips/v1t-ex4i-10-f8-e-s44.mp4",
+   "label": "blx04 job 155 (task 1125): ErosMax 8 forwards, the four on",
+   "scene": "ex4",
+   "model": "ErosMax low-step file (v1t)",
+   "forwards": 8,
+   "four": "on",
+   "source": "task #1125, blx04 job 155",
+   "record": "/home/smarton/fasth3/data/t1125/out/v1t/v1t-ex4i-10-f8-e-s44.json"
+  },
+  "j165": {
+   "path": "/home/smarton/fasth3/private/turbo-sampler/clips/v1t.b-ex4i-10-f8-e-s44.mp4",
+   "label": "blx04 job 165 (task 1125): ErosMax 8 forwards, the four off",
+   "scene": "ex4",
+   "model": "ErosMax low-step file (v1t)",
+   "forwards": 8,
+   "four": "off",
+   "source": "task #1125, blx04 job 165",
+   "record": "/home/smarton/fasth3/data/t1125/out/v1t.b/v1t.b-ex4i-10-f8-e-s44.json"
+  },
+  "j171": {
+   "path": "/home/smarton/fasth3/private/turbo-sampler/clips/m025-ex4i-10-f8-e-s44.mp4",
+   "label": "blx04 job 171 (task 1125): ErosMax + Mystic 8 forwards, the four on",
+   "scene": "ex4",
+   "model": "ErosMax + Mystic 0.25 (v1tm025)",
+   "forwards": 8,
+   "four": "on",
+   "source": "task #1125, blx04 job 171",
+   "record": "/home/smarton/fasth3/data/t1125/out/m025/m025-ex4i-10-f8-e-s44.json"
+  },
+  "j155f": {
+   "path": "/home/smarton/fasth3/private/four-defaults/pairs/reconcile/filtered/job155-filter.mp4",
+   "label": "blx04 job 155 (four on) with f301's filter applied afterwards",
+   "scene": "ex4",
+   "model": "ErosMax low-step file (v1t)",
+   "forwards": 8,
+   "four": "on",
+   "source": "made here from task #1125's clip (reconcile1150.sh)"
+  },
+  "j165f": {
+   "path": "/home/smarton/fasth3/private/four-defaults/pairs/reconcile/filtered/job165-filter.mp4",
+   "label": "blx04 job 165 (four off) with f301's filter",
+   "scene": "ex4",
+   "model": "ErosMax low-step file (v1t)",
+   "forwards": 8,
+   "four": "off",
+   "source": "made here from task #1125's clip (reconcile1150.sh)"
+  },
+  "j155r": {
+   "path": "/home/smarton/fasth3/private/four-defaults/pairs/reconcile/filtered/job155-again.mp4",
+   "label": "blx04 job 155 (four on) encoded once more without a filter (control)",
+   "scene": "ex4",
+   "model": "ErosMax low-step file (v1t)",
+   "forwards": 8,
+   "four": "on",
+   "source": "made here from task #1125's clip (reconcile1150.sh)"
+  },
+  "j171f": {
+   "path": "/home/smarton/fasth3/private/four-defaults/pairs/reconcile/filtered/job171-filter.mp4",
+   "label": "blx04 job 171 (Mystic, four on) with f301's filter applied afterwards",
+   "scene": "ex4",
+   "model": "ErosMax + Mystic 0.25 (v1tm025)",
+   "forwards": 8,
+   "four": "on",
+   "source": "made here from task #1125's clip (reconcile1150.sh)"
+  },
+  "s3a-ex4": {
+   "path": "/home/smarton/fasth3/private/sulphur3/clips/s3-ex4s-10-f49-a-s44.mp4",
+   "label": "blx04 job 156 (task 1140): Sulphur 3, 49 forwards, tree defaults (the four on)",
+   "scene": "ex4",
+   "model": "Sulphur 3 (s3.safetensors)",
+   "forwards": 49,
+   "four": "on",
+   "source": "task #1140, blx04 job 156",
+   "record": "/home/smarton/fasth3/data/t1140/out/s3/s3-ex4s-10-f49-a-s44.json"
+  },
+  "s3d-ex4": {
+   "path": "/home/smarton/fasth3/private/sulphur3/clips/s3-ex4s-10-f49-d-s44.mp4",
+   "label": "blx04 job 142 (task 1140): Sulphur 3, 49 forwards, the four off at hifi4, step cache off",
+   "scene": "ex4",
+   "model": "Sulphur 3 (s3.safetensors)",
+   "forwards": 49,
+   "four": "off (hifi4, with the step cache off and the VAE decoder at HiFi4)",
+   "source": "task #1140, blx04 job 142",
+   "record": "/home/smarton/fasth3/data/t1140/out/s3.d/s3-ex4s-10-f49-d-s44.json"
+  },
+  "s3a-alley": {
+   "path": "/home/smarton/fasth3/private/sulphur3/clips/s3-alley-10-f49-a-s6.mp4",
+   "label": "blx04 job 154 (task 1140): Sulphur 3, 49 forwards, tree defaults (the four on)",
+   "scene": "alley",
+   "model": "Sulphur 3 (s3.safetensors)",
+   "forwards": 49,
+   "four": "on",
+   "source": "task #1140, blx04 job 154",
+   "record": "/home/smarton/fasth3/data/t1140/out/s3/s3-alley-10-f49-a-s6.json"
+  },
+  "s3d-alley": {
+   "path": "/home/smarton/fasth3/private/sulphur3/clips/s3-alley-10-f49-d-s6.mp4",
+   "label": "blx04 job 140 (task 1140): Sulphur 3, 49 forwards, the four off at hifi4, step cache off",
+   "scene": "alley",
+   "model": "Sulphur 3 (s3.safetensors)",
+   "forwards": 49,
+   "four": "off (hifi4, with the step cache off and the VAE decoder at HiFi4)",
+   "source": "task #1140, blx04 job 140",
+   "record": "/home/smarton/fasth3/data/t1140/out/s3.d/s3-alley-10-f49-d-s6.json"
+  },
+  "e0": {
+   "path": "/home/smarton/fasth3/private/four-defaults/clips/v1t-ex4s-10-f8-a-s44.mp4",
+   "label": "blx04 (task 1150, served tree): ErosMax 8 forwards, the four on",
+   "scene": "ex4",
+   "model": "ErosMax low-step file (v1t)",
+   "forwards": 8,
+   "four": "on",
+   "source": "this task, chain e0",
+   "record": "/home/smarton/fasth3/data/t1150/out/v1t/v1t-ex4s-10-f8-a-s44.json"
+  },
+  "e1": {
+   "path": "/home/smarton/fasth3/private/four-defaults/clips/v1t.b-ex4s-10-f8-a-s44.mp4",
+   "label": "blx04 (task 1150, served tree): ErosMax 8 forwards, the four off",
+   "scene": "ex4",
+   "model": "ErosMax low-step file (v1t)",
+   "forwards": 8,
+   "four": "off",
+   "source": "this task, chain e1",
+   "record": "/home/smarton/fasth3/data/t1150/out/v1t.b/v1t-ex4s-10-f8-a-s44.json"
+  },
+  "ox": {
+   "path": "/home/smarton/fasth3/private/four-defaults/clips/v1t.ox-ex4s-10-f8-a-s44.mp4",
+   "label": "blx04 (task 1150, served tree): ErosMax 8 forwards, only ring SDPA off (hifi2), the other three on",
+   "scene": "ex4",
+   "model": "ErosMax low-step file (v1t)",
+   "forwards": 8,
+   "four": "SDPA off only",
+   "source": "this task, chain ox",
+   "record": "/home/smarton/fasth3/data/t1150/out/v1t.ox/v1t-ex4s-10-f8-a-s44.json"
+  },
+  "og": {
+   "path": "/home/smarton/fasth3/private/four-defaults/clips/v1t.og-ex4s-10-f8-a-s44.mp4",
+   "label": "blx04 (task 1150, served tree): ErosMax 8 forwards, only the matmul mode off (accurate), the other three on",
+   "scene": "ex4",
+   "model": "ErosMax low-step file (v1t)",
+   "forwards": 8,
+   "four": "matmul mode off only",
+   "source": "this task, chain og",
+   "record": "/home/smarton/fasth3/data/t1150/out/v1t.og/v1t-ex4s-10-f8-a-s44.json"
+  },
+  "of": {
+   "path": "/home/smarton/fasth3/private/four-defaults/clips/v1t.of-ex4s-10-f8-a-s44.mp4",
+   "label": "blx04 (task 1150, served tree): ErosMax 8 forwards, only FF-up off (hifi2), the other three on",
+   "scene": "ex4",
+   "model": "ErosMax low-step file (v1t)",
+   "forwards": 8,
+   "four": "FF-up off only",
+   "source": "this task, chain of",
+   "record": "/home/smarton/fasth3/data/t1150/out/v1t.of/v1t-ex4s-10-f8-a-s44.json"
+  },
+  "oq": {
+   "path": "/home/smarton/fasth3/private/four-defaults/clips/v1t.oq-ex4s-10-f8-a-s44.mp4",
+   "label": "blx04 (task 1150, served tree): ErosMax 8 forwards, only to_qkv off (hifi2), the other three on",
+   "scene": "ex4",
+   "model": "ErosMax low-step file (v1t)",
+   "forwards": 8,
+   "four": "to_qkv off only",
+   "source": "this task, chain oq",
+   "record": "/home/smarton/fasth3/data/t1150/out/v1t.oq/v1t-ex4s-10-f8-a-s44.json"
+  },
+  "m8a-ex4": {
+   "path": "/home/smarton/fasth3/private/four-defaults/clips/v1tm025-ex4s-10-f8-a-s44.mp4",
+   "label": "blx04 (task 1150, served tree): ErosMax + Mystic 8 forwards, the four on",
+   "scene": "ex4",
+   "model": "ErosMax + Mystic 0.25 (v1tm025)",
+   "forwards": 8,
+   "four": "on",
+   "source": "this task, chain ma",
+   "record": "/home/smarton/fasth3/data/t1150/out/v1tm025/v1tm025-ex4s-10-f8-a-s44.json"
+  },
+  "m8b-ex4": {
+   "path": "/home/smarton/fasth3/private/four-defaults/clips/v1tm025.b-ex4s-10-f8-a-s44.mp4",
+   "label": "blx04 (task 1150, served tree): ErosMax + Mystic 8 forwards, the four off",
+   "scene": "ex4",
+   "model": "ErosMax + Mystic 0.25 (v1tm025)",
+   "forwards": 8,
+   "four": "off",
+   "source": "this task, chain mb",
+   "record": "/home/smarton/fasth3/data/t1150/out/v1tm025.b/v1tm025-ex4s-10-f8-a-s44.json"
+  },
+  "m8a-alley": {
+   "path": "/home/smarton/fasth3/private/four-defaults/clips/v1tm025-alley-10-f8-a-s6.mp4",
+   "label": "blx04 (task 1150, served tree): ErosMax + Mystic 8 forwards, the four on",
+   "scene": "alley",
+   "model": "ErosMax + Mystic 0.25 (v1tm025)",
+   "forwards": 8,
+   "four": "on",
+   "source": "this task, chain ma",
+   "record": "/home/smarton/fasth3/data/t1150/out/v1tm025/v1tm025-alley-10-f8-a-s6.json"
+  },
+  "m8b-alley": {
+   "path": "/home/smarton/fasth3/private/four-defaults/clips/v1tm025.b-alley-10-f8-a-s6.mp4",
+   "label": "blx04 (task 1150, served tree): ErosMax + Mystic 8 forwards, the four off",
+   "scene": "alley",
+   "model": "ErosMax + Mystic 0.25 (v1tm025)",
+   "forwards": 8,
+   "four": "off",
+   "source": "this task, chain mb",
+   "record": "/home/smarton/fasth3/data/t1150/out/v1tm025.b/v1tm025-alley-10-f8-a-s6.json"
+  },
+  "t4a-ex4": {
+   "path": "/home/smarton/fasth3/private/four-defaults/clips/v1t-ex4s-10-f4-a-s44.mp4",
+   "label": "blx04 (task 1150, served tree): ErosMax 4 forwards, the four on",
+   "scene": "ex4",
+   "model": "ErosMax low-step file (v1t)",
+   "forwards": 4,
+   "four": "on",
+   "source": "this task, chain e0",
+   "record": "/home/smarton/fasth3/data/t1150/out/v1t/v1t-ex4s-10-f4-a-s44.json"
+  },
+  "t4b-ex4": {
+   "path": "/home/smarton/fasth3/private/four-defaults/clips/v1t.b-ex4s-10-f4-a-s44.mp4",
+   "label": "blx04 (task 1150, served tree): ErosMax 4 forwards, the four off",
+   "scene": "ex4",
+   "model": "ErosMax low-step file (v1t)",
+   "forwards": 4,
+   "four": "off",
+   "source": "this task, chain e1",
+   "record": "/home/smarton/fasth3/data/t1150/out/v1t.b/v1t-ex4s-10-f4-a-s44.json"
+  },
+  "t4a-alley": {
+   "path": "/home/smarton/fasth3/private/four-defaults/clips/v1t-alley-10-f4-a-s6.mp4",
+   "label": "blx04 (task 1150, served tree): ErosMax 4 forwards, the four on",
+   "scene": "alley",
+   "model": "ErosMax low-step file (v1t)",
+   "forwards": 4,
+   "four": "on",
+   "source": "this task, chain e0",
+   "record": "/home/smarton/fasth3/data/t1150/out/v1t/v1t-alley-10-f4-a-s6.json"
+  },
+  "t4b-alley": {
+   "path": "/home/smarton/fasth3/private/four-defaults/clips/v1t.b-alley-10-f4-a-s6.mp4",
+   "label": "blx04 (task 1150, served tree): ErosMax 4 forwards, the four off",
+   "scene": "alley",
+   "model": "ErosMax low-step file (v1t)",
+   "forwards": 4,
+   "four": "off",
+   "source": "this task, chain e1",
+   "record": "/home/smarton/fasth3/data/t1150/out/v1t.b/v1t-alley-10-f4-a-s6.json"
+  },
+  "t8a-alley": {
+   "path": "/home/smarton/fasth3/private/four-defaults/clips/v1t-alley-10-f8-a-s6.mp4",
+   "label": "blx04 (task 1150, served tree): ErosMax 8 forwards, the four on",
+   "scene": "alley",
+   "model": "ErosMax low-step file (v1t)",
+   "forwards": 8,
+   "four": "on",
+   "source": "this task, chain e0",
+   "record": "/home/smarton/fasth3/data/t1150/out/v1t/v1t-alley-10-f8-a-s6.json"
+  },
+  "t8b-alley": {
+   "path": "/home/smarton/fasth3/private/four-defaults/clips/v1t.b-alley-10-f8-a-s6.mp4",
+   "label": "blx04 (task 1150, served tree): ErosMax 8 forwards, the four off",
+   "scene": "alley",
+   "model": "ErosMax low-step file (v1t)",
+   "forwards": 8,
+   "four": "off",
+   "source": "this task, chain e1",
+   "record": "/home/smarton/fasth3/data/t1150/out/v1t.b/v1t-alley-10-f8-a-s6.json"
+  },
+  "mq44": {
+   "path": "/home/smarton/fasth3/private/four-defaults/clips/v1tm025.oq-ex4s-10-f8-a-s44.mp4",
+   "label": "blx04 (task 1168, served tree): ErosMax + Mystic 8 forwards, seed 44, only to_qkv off",
+   "scene": "ex4",
+   "model": "ErosMax + Mystic 0.25 (v1tm025)",
+   "forwards": 8,
+   "four": "to_qkv off only",
+   "source": "task 1168, chain a",
+   "record": "/home/smarton/fasth3/data/t1168/out/v1tm025.oq/v1tm025-ex4s-10-f8-a-s44.json"
+  },
+  "mon42": {
+   "path": "/home/smarton/fasth3/private/four-defaults/clips/v1tm025-ex4s-10-f8-a-s42.mp4",
+   "label": "blx04 (task 1168, served tree): ErosMax + Mystic 8 forwards, seed 42, the four on",
+   "scene": "ex4",
+   "model": "ErosMax + Mystic 0.25 (v1tm025)",
+   "forwards": 8,
+   "four": "on",
+   "source": "task 1168, chain b",
+   "record": "/home/smarton/fasth3/data/t1168/out/v1tm025/v1tm025-ex4s-10-f8-a-s42.json"
+  },
+  "moff42": {
+   "path": "/home/smarton/fasth3/private/four-defaults/clips/v1tm025.b-ex4s-10-f8-a-s42.mp4",
+   "label": "blx04 (task 1168, served tree): ErosMax + Mystic 8 forwards, seed 42, the four off",
+   "scene": "ex4",
+   "model": "ErosMax + Mystic 0.25 (v1tm025)",
+   "forwards": 8,
+   "four": "off",
+   "source": "task 1168, chain c",
+   "record": "/home/smarton/fasth3/data/t1168/out/v1tm025.b/v1tm025-ex4s-10-f8-a-s42.json"
+  },
+  "oqx": {
+   "path": "/home/smarton/fasth3/private/four-defaults/clips/v1t.oqx-ex4s-10-f8-a-s44.mp4",
+   "label": "blx04 (task 1168, served tree): ErosMax 8 forwards, seed 44, only to_qkv and ring attention (SDPA) off",
+   "scene": "ex4",
+   "model": "ErosMax low-step file (v1t)",
+   "forwards": 8,
+   "four": "to_qkv and SDPA off only",
+   "source": "task 1168, chain d",
+   "record": "/home/smarton/fasth3/data/t1168/out/v1t.oqx/v1t-ex4s-10-f8-a-s44.json",
+   "off_only": [
+    "SDPA",
+    "to_qkv"
+   ]
+  },
+  "mq42": {
+   "path": "/home/smarton/fasth3/private/four-defaults/clips/v1tm025.oq-ex4s-10-f8-a-s42.mp4",
+   "label": "blx04 (task 1168, served tree): ErosMax + Mystic 8 forwards, seed 42, only to_qkv off",
+   "scene": "ex4",
+   "model": "ErosMax + Mystic 0.25 (v1tm025)",
+   "forwards": 8,
+   "four": "to_qkv off only",
+   "source": "task 1168, chain e (the optional fifth job)",
+   "record": "/home/smarton/fasth3/data/t1168/out/v1tm025.oq/v1tm025-ex4s-10-f8-a-s42.json"
+  },
+  "on42": {
+   "path": "/home/smarton/fasth3/private/four-defaults/clips/v1t-ex4s-10-f8-a-s42.mp4",
+   "label": "blx04 (task 1191, served tree): ErosMax 8 forwards, seed 42, the four on",
+   "scene": "ex4",
+   "model": "ErosMax low-step file (v1t)",
+   "forwards": 8,
+   "four": "on",
+   "source": "task 1191, chain a",
+   "record": "/home/smarton/fasth3/data/t1191/out/v1t/v1t-ex4s-10-f8-a-s42.json"
+  },
+  "oq42": {
+   "path": "/home/smarton/fasth3/private/four-defaults/clips/v1t.oq-ex4s-10-f8-a-s42.mp4",
+   "label": "blx04 (task 1191, served tree): ErosMax 8 forwards, seed 42, only to_qkv off (hifi2), the other three on",
+   "scene": "ex4",
+   "model": "ErosMax low-step file (v1t)",
+   "forwards": 8,
+   "four": "to_qkv off only",
+   "source": "task 1191, chain b",
+   "record": "/home/smarton/fasth3/data/t1191/out/v1t.oq/v1t-ex4s-10-f8-a-s42.json"
+  },
+  "off42": {
+   "path": "/home/smarton/fasth3/private/four-defaults/clips/v1t.b-ex4s-10-f8-a-s42.mp4",
+   "label": "blx04 (task 1191, served tree): ErosMax 8 forwards, seed 42, the four off",
+   "scene": "ex4",
+   "model": "ErosMax low-step file (v1t)",
+   "forwards": 8,
+   "four": "off",
+   "source": "task 1191, chain c",
+   "record": "/home/smarton/fasth3/data/t1191/out/v1t.b/v1t-ex4s-10-f8-a-s42.json"
+  }
+ },
+ "pairs": [
+  {
+   "name": "own-m8-ex4",
+   "a": "m8a-ex4",
+   "b": "m8b-ex4",
+   "scene": "ex4",
+   "title": "ErosMax + Mystic, 8 forwards, hedgehog start frame, seed 44: ours on blx04 (cell mystic8-ex4)",
+   "counts": "counts: both clips ours on blx04, one encode, the same start noise; served tree 9cf21b09f31b, this task's driver, full attention, no low-res stage"
+  },
+  {
+   "name": "own-m8-alley",
+   "a": "m8a-alley",
+   "b": "m8b-alley",
+   "scene": "alley",
+   "title": "ErosMax + Mystic, 8 forwards, alley, seed 6: ours on blx04 (cell mystic8-alley)",
+   "counts": "counts: both clips ours on blx04, one encode, the same start noise; served tree 9cf21b09f31b, this task's driver, full attention, no low-res stage"
+  },
+  {
+   "name": "own-v1t4-ex4",
+   "a": "t4a-ex4",
+   "b": "t4b-ex4",
+   "scene": "ex4",
+   "title": "ErosMax low-step file, 4 forwards, hedgehog start frame, seed 44: ours on blx04",
+   "counts": "counts: both clips ours on blx04, one encode, the same start noise; served tree 9cf21b09f31b, this task's driver, full attention, no low-res stage"
+  },
+  {
+   "name": "own-v1t4-alley",
+   "a": "t4a-alley",
+   "b": "t4b-alley",
+   "scene": "alley",
+   "title": "ErosMax low-step file, 4 forwards, alley, seed 6: ours on blx04",
+   "counts": "counts: both clips ours on blx04, one encode, the same start noise; served tree 9cf21b09f31b, this task's driver, full attention, no low-res stage"
+  },
+  {
+   "name": "own-v1t8-alley",
+   "a": "t8a-alley",
+   "b": "t8b-alley",
+   "scene": "alley",
+   "title": "ErosMax low-step file, 8 forwards, alley, seed 6: ours on blx04",
+   "counts": "counts: both clips ours on blx04, one encode, the same start noise; served tree 9cf21b09f31b, this task's driver, full attention, no low-res stage"
+  },
+  {
+   "name": "own-v1t8-ex4",
+   "a": "j155",
+   "b": "j165",
+   "scene": "ex4",
+   "title": "ErosMax low-step file, 8 forwards, hedgehog start frame, seed 44: blx04 jobs 155 and 165 of task 1125",
+   "counts": "counts: both clips ours on blx04, one encode, the same start noise (tree 3159993419c8, task 1125's driver)"
+  },
+  {
+   "name": "fd-v1t8-ex4",
+   "a": "fd301-v1t8-ex4",
+   "b": "fd302-v1t8-ex4",
+   "scene": "ex4",
+   "title": "ErosMax low-step file, 8 steps, hedgehog start frame, seed 44: front door",
+   "counts": "front door: f301 against f302, same request; static regions get no verdict (only f301 filters its encode)",
+   "static_verdict": false,
+   "b_filtered": "fd302-v1t8-ex4-f"
+  },
+  {
+   "name": "fd-v1t8-alley",
+   "a": "fd301-v1t8-alley",
+   "b": "fd302-v1t8-alley",
+   "scene": "alley",
+   "title": "ErosMax low-step file, 8 steps, alley, seed 6: front door",
+   "counts": "front door: f301 against f302, same request; static regions get no verdict (only f301 filters its encode)"
+  },
+  {
+   "name": "fd-v1t4-ex4",
+   "a": "fd301-v1t4-ex4",
+   "b": "fd302-v1t4-ex4",
+   "scene": "ex4",
+   "title": "ErosMax low-step file, 4 steps, hedgehog start frame, seed 44: front door",
+   "counts": "front door: f301 against f302, same request; static regions get no verdict (only f301 filters its encode)",
+   "static_verdict": false,
+   "b_filtered": "fd302-v1t4-ex4-f"
+  },
+  {
+   "name": "fd-v1t4-alley",
+   "a": "fd301-v1t4-alley",
+   "b": "fd302-v1t4-alley",
+   "scene": "alley",
+   "title": "ErosMax low-step file, 4 steps, alley, seed 6: front door",
+   "counts": "front door: f301 against f302, same request; static regions get no verdict (only f301 filters its encode)"
+  },
+  {
+   "name": "fd-m8-ex4",
+   "a": "fd301-m8-ex4",
+   "b": "fd302-m8-ex4",
+   "scene": "ex4",
+   "title": "ErosMax + Mystic, 8 steps, hedgehog start frame, seed 44: front door (cell mystic8-ex4)",
+   "counts": "front door: f301 against f302, same request; static regions get no verdict (only f301 filters its encode)",
+   "static_verdict": false,
+   "b_filtered": "fd302-m8-ex4-f"
+  },
+  {
+   "name": "fd-m8-alley",
+   "a": "fd301-m8-alley",
+   "b": "fd302-m8-alley",
+   "scene": "alley",
+   "title": "ErosMax + Mystic, 8 steps, alley, seed 6: front door (cell mystic8-alley)",
+   "counts": "front door: f301 against f302, same request; static regions get no verdict (only f301 filters its encode)"
+  },
+  {
+   "name": "s3-49-ex4",
+   "a": "s3a-ex4",
+   "b": "s3d-ex4",
+   "scene": "ex4",
+   "title": "Sulphur 3, 49 forwards, hedgehog start frame, seed 44: blx04 jobs 156 and 142 of task 1140",
+   "counts": "task 1140's clips, both ours on blx04; B is stricter than the four off (hifi4, step cache off, VAE decoder HiFi4)"
+  },
+  {
+   "name": "s3-49-alley",
+   "a": "s3a-alley",
+   "b": "s3d-alley",
+   "scene": "alley",
+   "title": "Sulphur 3, 49 forwards, alley, seed 6: blx04 jobs 154 and 140 of task 1140",
+   "counts": "task 1140's clips, both ours on blx04; B is stricter than the four off (hifi4, step cache off, VAE decoder HiFi4)"
+  },
+  {
+   "name": "split-ends",
+   "a": "e0",
+   "b": "e1",
+   "scene": "ex4",
+   "title": "Split ends: ErosMax low-step file, 8 forwards, hedgehog start frame, seed 44: the four on against the four off",
+   "counts": "counts: both clips ours on blx04, one encode, the same start noise; the split, served tree 9cf21b09f31b, this task's driver, the same start noise"
+  },
+  {
+   "name": "split-ox",
+   "a": "e0",
+   "b": "ox",
+   "scene": "ex4",
+   "title": "Split: only ring SDPA off against the four on (hedgehog start frame, seed 44, 8 forwards)",
+   "counts": "the split, served tree 9cf21b09f31b, this task's driver, the same start noise"
+  },
+  {
+   "name": "split-og",
+   "a": "e0",
+   "b": "og",
+   "scene": "ex4",
+   "title": "Split: only the matmul mode off against the four on (hedgehog start frame, seed 44, 8 forwards)",
+   "counts": "the split, served tree 9cf21b09f31b, this task's driver, the same start noise"
+  },
+  {
+   "name": "split-of",
+   "a": "e0",
+   "b": "of",
+   "scene": "ex4",
+   "title": "Split: only FF-up off against the four on (hedgehog start frame, seed 44, 8 forwards)",
+   "counts": "the split, served tree 9cf21b09f31b, this task's driver, the same start noise"
+  },
+  {
+   "name": "split-oq",
+   "a": "e0",
+   "b": "oq",
+   "scene": "ex4",
+   "title": "Split: only to_qkv off against the four on (hedgehog start frame, seed 44, 8 forwards)",
+   "counts": "the split, served tree 9cf21b09f31b, this task's driver, the same start noise"
+  },
+  {
+   "name": "check-tree",
+   "a": "j155",
+   "b": "e0",
+   "scene": "ex4",
+   "title": "Check: the four on twice, task 1125's job 155 (tree 3159993419c8) against this task's arm (served tree), hedgehog start frame, seed 44",
+   "counts": "check only: the same arm from two trees and drivers, no verdict"
+  },
+  {
+   "name": "check-route",
+   "a": "fd301-v1t8-ex4",
+   "b": "e0",
+   "scene": "ex4",
+   "title": "Check: the four on twice, f301 front door against this task's blx04 arm, hedgehog start frame, seed 44",
+   "counts": "check only: the same arm by two routes, no verdict"
+  },
+  {
+   "name": "m8-qkv-s44",
+   "a": "m8a-ex4",
+   "b": "mq44",
+   "scene": "ex4",
+   "title": "ErosMax + Mystic, 8 forwards, hedgehog start frame, seed 44: A the four on (task 1150's job 223), B only to_qkv off (cell mystic8-qkv-s44)",
+   "counts": "both clips ours, blx04 through the broker; served tree 9cf21b09f31b, full attention, no low-res stage, the same start noise",
+   "task": 1168,
+   "also": [
+    "m8-qkv-off-s44"
+   ]
+  },
+  {
+   "name": "m8-qkv-off-s44",
+   "a": "mq44",
+   "b": "m8b-ex4",
+   "scene": "ex4",
+   "title": "ErosMax + Mystic, 8 forwards, hedgehog start frame, seed 44: A only to_qkv off, B the four off (task 1150's job 224): what the other three add",
+   "counts": "information, both clips ours, blx04 through the broker; served tree 9cf21b09f31b, full attention, no low-res stage, the same start noise",
+   "task": 1168
+  },
+  {
+   "name": "m8-s42",
+   "a": "mon42",
+   "b": "moff42",
+   "scene": "ex4",
+   "title": "ErosMax + Mystic, 8 forwards, hedgehog start frame, seed 42: A the four on, B the four off (cells mystic8-on-s42, mystic8-off-s42)",
+   "counts": "both clips ours, blx04 through the broker; served tree 9cf21b09f31b, full attention, no low-res stage, the same start noise",
+   "task": 1168
+  },
+  {
+   "name": "v1t-qx-on",
+   "a": "e0",
+   "b": "oqx",
+   "scene": "ex4",
+   "title": "ErosMax low-step file, 8 forwards, hedgehog start frame, seed 44: A the four on (task 1150's job 227), B to_qkv and ring attention (SDPA) off together (cell v1t8-qkv-sdpa-s44)",
+   "counts": "both clips ours, blx04 through the broker; served tree 9cf21b09f31b, full attention, no low-res stage, the same start noise",
+   "task": 1168,
+   "also": [
+    "v1t-qx-off"
+   ]
+  },
+  {
+   "name": "v1t-qx-off",
+   "a": "oqx",
+   "b": "e1",
+   "scene": "ex4",
+   "title": "ErosMax low-step file, 8 forwards, hedgehog start frame, seed 44: A to_qkv and ring attention (SDPA) off together, B the four off (task 1150's job 232): what FF-up and the matmul mode add",
+   "counts": "information, both clips ours, blx04 through the broker; served tree 9cf21b09f31b, full attention, no low-res stage, the same start noise",
+   "task": 1168
+  },
+  {
+   "name": "m8-qkv-s42",
+   "a": "mon42",
+   "b": "mq42",
+   "scene": "ex4",
+   "title": "ErosMax + Mystic, 8 forwards, hedgehog start frame, seed 42: A the four on, B only to_qkv off (the optional fifth job)",
+   "counts": "both clips ours, blx04 through the broker; served tree 9cf21b09f31b, full attention, no low-res stage, the same start noise",
+   "task": 1168,
+   "also": [
+    "m8-qkv-off-s42"
+   ]
+  },
+  {
+   "name": "m8-qkv-off-s42",
+   "a": "mq42",
+   "b": "moff42",
+   "scene": "ex4",
+   "title": "ErosMax + Mystic, 8 forwards, hedgehog start frame, seed 42: A only to_qkv off, B the four off: what the other three add",
+   "counts": "information, both clips ours, blx04 through the broker; served tree 9cf21b09f31b, full attention, no low-res stage, the same start noise",
+   "task": 1168
+  },
+  {
+   "name": "v1t-qkv-s42",
+   "a": "on42",
+   "b": "oq42",
+   "scene": "ex4",
+   "title": "ErosMax low-step file, 8 forwards, hedgehog start frame, seed 42: A the four on, B only to_qkv off (cells v1t8-on-s42, v1t8-qkv-s42; the pair RULE-SEED42.txt decides)",
+   "counts": "both clips ours, blx04 through the broker; served tree 9cf21b09f31b, full attention, no low-res stage, the same start noise",
+   "task": 1191
+  },
+  {
+   "name": "v1t-s42",
+   "a": "on42",
+   "b": "off42",
+   "scene": "ex4",
+   "title": "ErosMax low-step file, 8 forwards, hedgehog start frame, seed 42: A the four on, B the four off (cell v1t8-off-s42)",
+   "counts": "both clips ours, blx04 through the broker; served tree 9cf21b09f31b, full attention, no low-res stage, the same start noise",
+   "task": 1191
+  },
+  {
+   "name": "v1t-qkv-off-s42",
+   "a": "oq42",
+   "b": "off42",
+   "scene": "ex4",
+   "title": "ErosMax low-step file, 8 forwards, hedgehog start frame, seed 42: A only to_qkv off, B the four off: what the other three add",
+   "counts": "information, both clips ours, blx04 through the broker; served tree 9cf21b09f31b, full attention, no low-res stage, the same start noise",
+   "task": 1191
+  }
+ ],
+ "page_notes": [
+  "Pairs that count for RULE.txt's gain: both clips ours on blx04, one encode, the same start noise. Front-door pairs (f301 against f302) and task 1140's Sulphur 3 pairs are given by path with their numbers.",
+  "The four on = as served now on f301 (full attention in both arms). The four off = AGMM accurate, to_qkv, FF-up and ring SDPA at hifi2.",
+  "Task 1168's pairs (the second look, the last blocks before the number tables) are not all 'on against off': each says in its title which arm is A (left) and which is B (right).",
+  "Task 1191's pairs (the second seed of ErosMax 8, names v1t-*-s42) say in their titles which arm is A (left) and which is B (right); the block 'Second seed (task 1191)' sets seed 44's numbers beside seed 42's."
+ ],
+ "sections": {
+  "The switches (the four off)": [
+   "MINIMAX_H3_AGMM_MODE=accurate, MINIMAX_H3_QKV_MM_FIDELITY=hifi2, MINIMAX_H3_FF_UP_MM_FIDELITY=hifi2, MINIMAX_H3_SDPA_MM_FIDELITY=hifi2.",
+   "They are read when the model is built: in serving they are BASE_MATMUL_ENV (sulphur's ltx_server/h3.py), part of the DiT build env, set at worker start or model swap, never per request, on the boxes named in BASE_MATMUL_BOXES. f302 runs them since release c75421de8; f301 runs the four on."
+  ],
+  "Reconcile: why the two four-on clips read differently on static regions": [
+   "Task 1125's job 155 read 0.50 / 0.36 (text / leaves), f301's clip 0.33 / 0.23. One method.py call over all clips: pairs/reconcile/method-one-call.txt.",
+   "The cause is a measuring difference, not a switch: f301 runs a temporal denoise (hqdn3d=0.0001:0.0001:6:4.5) on the streamed encode of ErosMax and Mystic (TEMPORAL_FILTER_BOXES = f301 only). The same filter on job 155's clip gives 0.303 / 0.218 against f301's 0.326 / 0.225 (within 15%: RULE.txt addendum 2). A plain re-encode of job 155 stays at 0.443 / 0.323.",
+   "No load or call switch differs between job 155 and f301's mode (start-frame jobs run no low-res stage; both use the tree's Euler sampler and full attention).",
+   "So a front-door pair (f301 against f302) gets no static verdict. From the other side: f302's four-off clip with the same filter reads 0.218 / 0.161, 33% and 28% under f301's.",
+   "Frame 0: a front-door clip's frame 0 is the start picture itself. Serving's pin_first_frame (sulphur ltx_server/h3.py, read only) replaces the decoded frame 0 with the start picture and fades the difference out over frames 1 to 7 (PIN_HANDOFF_FRAMES = 8, a cosine fade); only a test job can skip it. Our driver exports the model's own frame 0. That is why frame 0 reads detail 1.06 and brightness -0.6 through the front door and 0.92 and -6.3 from our driver. RULE.txt's measures start after the fade on both: detail and brightness at frames 24 and 120, the static measure over frames 24 to the end (method.py). The pin touches none of them, so the flicker comparison above already starts from a later frame on both.",
+   "Not tracked down: the front-door clip and the blx04 clip of the same arm are the same scene but not the same pixels (about 25 dB from frame 8). The check-route pair measured it again on the served tree (job 227 against f301's clip): 25.8 / 25.6 / 25.3 / 25.0 dB at frames 0 / 8 / 24 / 120, static 0.326 / 0.225 on f301 against 0.498 / 0.358 on ours, detail within 5%. The two routes differ by the stream's encode with its temporal filter and the frame-0 pin; no other cause was looked for.",
+   "The tree does not matter for this arm: this task's four-on clip on the served tree 9cf21b09f31b (job 227) is the same as task 1125's job 155 on tree 3159993419c8 frame for frame (check-tree: no differing pixel at frames 0, 8, 24, 120 and 240 of the exports; every method.py number equal; a forward 1.808 against 1.809 s). So the pair of jobs 155 and 165 (own-v1t8-ex4) stands for the served tree as well."
+  ],
+  "Cost (from job and lane logs; no timing run)": [
+   "Front door, device seconds a clip, the four on (f301) against the four off (f302), from /home/smarton/chat-run/hf/lane-*.log:",
+   "  ErosMax 8 steps: hedgehog 18.22 against 21.89 (+3.67 s, +20%); alley 16.84 against 20.37 (+3.53 s, +21%).",
+   "  ErosMax 4 steps: hedgehog 10.24 against 11.60 (+1.36 s, +13%); alley 9.81 against 11.51 (+1.69 s, +17%).",
+   "  ErosMax + Mystic 8 steps: hedgehog 18.55 against 21.34 (+2.79 s, +15%); alley 16.89 against 20.24 (+3.35 s, +20%).",
+   "blx04, task 1125's jobs 155 and 165 (ErosMax 8 forwards, tree 3159993419c8): a forward takes 1.81 s with the four on and 2.29 s with them off (+0.49 s, +27%), about +3.9 s on 8 forwards. (A blx04 job's clip time holds its first-clip set-up: compare the forwards.)",
+   "blx04, this task's jobs 223 and 224 (ErosMax + Mystic, 8 forwards, served tree 9cf21b09f31b, full attention in both): a forward takes 1.81 s with the four on and 2.29 s with them off on the hedgehog (+0.48 s, +27%), 1.78 against 2.25 s on the alley (+0.47 s, +26%). The alley clip, second of each job and so without the first clip's set-up: 16.8 s against 20.3 s (+3.6 s, +21%).",
+   "50-step builds, task 1143's job logs: tree defaults 97 to 104 s a clip; speed defaults off 123 to 146 s a clip.",
+   "Sulphur 3, 49 forwards (task 1140): 1.82 s a forward with the four on, 3.53 s with its strict arm (hifi4, step cache off): that arm's cost is not the four's cost.",
+   "blx04, this task's jobs 227 and 232 (low-step ErosMax, served tree 9cf21b09f31b, full attention in both; five clips a job): a forward takes 1.78 to 1.82 s with the four on and 2.25 to 2.30 s with them off (+0.47 to +0.49 s). The clips that are not first in their job: 8 forwards on the alley 16.25 s against 20.03 s (+3.8 s, +23%); 4 forwards on the hedgehog 9.62 s against 11.53 s (+1.9 s, +20%) and on the alley 9.59 s against 11.56 s (+2.0 s, +21%).",
+   "Per switch (the split's one-off arms, one clip a job, hedgehog, 8 forwards; a forward is the median of 8, against 1.808 s with the four on, job 227): ring SDPA at hifi2 alone 2.154 s (+0.35 s, about +2.8 s on 8 forwards; job 235); matmul mode accurate alone 1.857 s (+0.05 s, about +0.4 s; job 243); FF-up at hifi2 alone 1.849 s (+0.04 s, about +0.3 s; job 246); to_qkv at hifi2 alone 1.829 s (+0.02 s, about +0.2 s; job 237). All four off: 2.298 s (+0.49 s, about +3.9 s on 8 forwards; job 232); the four one-off costs add up to +0.46 s. Task 1143's split on the 50-step Mystic build read the same costs (+0.34, +0.05 and +0.045 s a forward for ring SDPA, matmul mode and FF-up). (A one-clip job's clip time holds its set-up: compare the forwards. No timing run was made: one clip an arm.)"
+  ],
+  "The split (which single switch carries the gain)": [
+   "On the worst low-step pair whose clips are both ours: ErosMax, 8 forwards, hedgehog start frame, seed 44. Six one-clip jobs on the served tree 9cf21b09f31b: the four on, the four off, and each of the four off alone (ring SDPA, matmul mode, FF-up, to_qkv). RULE.txt: a switch carries the gain when its arm alone reaches two thirds of the four-off gain on the measure that showed it.",
+   "All six jobs ran (the four on 227, the four off 232, ring SDPA 235, to_qkv 237, matmul mode 243, FF-up 246); each arm is proved by script from its job log's load_switches= line, and all six clips start from the same noise. The ends (pair split-ends) show the gain: detail +11% / +10% (frames 24 / 120), static -28% / -26% (text / leaves). (The first submits of 08:17 PST expired unrun when the box rebooted at 09:51 PST; all were resubmitted from 10:00 PST.)",
+   "ANSWER: no single switch carries the whole gain. Static regions (the flicker measure): to_qkv at hifi2 alone carries it. Detail: shared, most of it from ring SDPA at hifi2.",
+   "Static regions, share of the four-off gain on text / leaves: to_qkv 92% / 90% (split-oq: -26% / -23%; the test asks for two thirds) for +0.02 s a forward; ring SDPA 51% / 48% (-14% / -12%); matmul mode -7% / -18% (+2% / +5%, no difference); FF-up -26% / -24% (+7% / +6%: alone it changes a little more than the four on).",
+   "Detail, share of the four-off gain at frames 24 / 120: ring SDPA 101% / 34% (+11% / +3%) for +0.35 s a forward; FF-up 22% / 40% (+2% / +4%); matmul mode 1% / 7%; to_qkv 1% / -33% (+0% / -3%). No arm reaches two thirds at both frames, so by RULE.txt the detail gain is shared. The shares at frame 120 add up to 48%, so the rest comes only when the switches are off together.",
+   "By eye (an AI's read of the 4x hedgehog crop at frame 120): ring SDPA alone draws the eyelashes of the four-off clip; FF-up alone draws its teeth and changes the eyes, without eyelashes; matmul mode and to_qkv alone look like the four on. The frame-difference image of the text window is visibly dimmer than the four on only for to_qkv, a little dimmer for ring SDPA.",
+   "What it means for serving low-step ErosMax at 8 forwards: the four off together are the only arm that shows the full gain (+0.49 s a forward, about +3.9 s a clip). The cheapest single step is to_qkv at hifi2 (about +0.2 s a clip): nine tenths of the static-region gain, none of the detail. The matmul mode alone buys nothing measurable. An arm with two off (to_qkv and ring SDPA, about +0.37 s a forward by adding the one-off costs) was not rendered.",
+   "For comparison, task 1143's split on the 50-step Mystic build: the ring-attention matmul alone brings the face back (+0.34 s a forward); matmul mode alone and FF-up alone do not. Here the ring SDPA arm costs the same and is again the largest single part of the detail gain, but on the low-step file it brings all of it only early in the clip (frame 24), a third at frame 120."
+  ],
+  "Told to sulphur": [
+   "Note ccc4c2117fec789b (08:31 PST 12-02): the four values, that they are set at worker start through BASE_MATMUL_BOXES, the own pair's paths and numbers, f301's filter, the cost, and what is not shown (the alley face, 4 steps). Nothing was asked of sulphur: serving stays as it is until the user has looked at a pair.",
+   "ErosMax + Mystic 8 with both clips ours (own-m8-ex4, own-m8-alley; jobs 223 and 224): the pair does not show the gain by RULE.txt, so no note went to sulphur for it. The tree keeps the four on for the Mystic fuse (v1tm025).",
+   "Note 0a2eb137385c9a72 (11:18 PST 12-02), an update with no request: with both clips ours the four off show the gain on low-step ErosMax at 8 forwards on the hedgehog (two pairs of jobs), not at 4 forwards and not on ErosMax + Mystic 8; no verdict on the alley; the cost a forward and a clip; ring SDPA at hifi2 alone is not enough on this file; the note naming the switch follows when the last three arms end.",
+   "Note 81bd1f2ca4e83fa9 (12:02 PST 12-02), no request: the ring SDPA and to_qkv arms' numbers; to_qkv alone brings most of the static-region gain at almost no cost.",
+   "Note 74accf8e2605a87e (12:40 PST 12-02), no request, the last: the whole split. No single switch carries the whole gain; to_qkv at hifi2 alone carries the static-region gain (nine tenths, about +0.2 s a clip); the detail gain is shared, most of it from ring SDPA (about +2.8 s a clip); FF-up and the matmul mode alone bring little or nothing; the full gain needs all four off (about +3.9 s a clip at 8 forwards), which is what f302 runs and what ltx-rt 946933ca6e94 builds for the file stem v1t. Not shown at 4 forwards or on ErosMax + Mystic 8. What serving runs stays sulphur's and the user's call."
+  ],
+  "Not checked": [
+   "Nobody watched motion: every read is an AI's read of stills, crops and frame-difference images.",
+   "The legs against tt-metal main and against a CPU reference are out of this task's scope.",
+   "The alley gets no verdict on any pair: its two arms are different pictures from frame 0 with the same start noise (text to video), through the front door and in every pair of our own (ErosMax at 8 and at 4 forwards, ErosMax + Mystic 8). The face crops were read all the same; none shows a gain by measure 4.",
+   "The split is one scene with one seed (hedgehog, seed 44), one clip an arm: shares under about 10% are inside what a rerun could move. No arm with two or three of the four off was rendered.",
+   "VBench was not scored and the background-stability measure was not run on these pairs; audio was not assessed. The verdicts here are RULE.txt's four measures and an AI's read of stills.",
+   "One seed a scene: the ErosMax + Mystic 8 result (sharper at frame 120, not at frame 24) and the 4-forwards result (small on detail and static, the backdrop drifting in B) rest on the hedgehog with seed 44 alone.",
+   "Sulphur 3's four-off arm is task 1140's strict arm (more than the four), proved from its load env only."
+  ]
+ },
+ "looks": [
+  {
+   "title": "ErosMax + Mystic, 8 forwards, hedgehog start frame, seed 44: to_qkv alone between the ends (the ends are task 1150's jobs 223 and 224)",
+   "on": "m8a-ex4",
+   "off": "m8b-ex4",
+   "arms": [
+    "mq44"
+   ]
+  },
+  {
+   "title": "ErosMax + Mystic, 8 forwards, hedgehog start frame, seed 42: the ends, and to_qkv alone when the optional fifth job ran",
+   "on": "mon42",
+   "off": "moff42",
+   "arms": [
+    "mq42"
+   ]
+  },
+  {
+   "title": "ErosMax low-step file, 8 forwards, hedgehog start frame, seed 44: to_qkv and ring attention off together between the ends, beside task 1150's arms with one of the two off",
+   "on": "e0",
+   "off": "e1",
+   "arms": [
+    "oq",
+    "ox",
+    "oqx"
+   ]
+  }
+ ],
+ "seeds": {
+  "title": "ErosMax low-step file, 8 forwards, hedgehog start frame: seed 44 (task 1150's jobs) beside seed 42 (task 1191's): to_qkv at hifi2 alone between the four on and the four off",
+  "rows": [
+   {
+    "seed": 44,
+    "on": "e0",
+    "qkv": "oq",
+    "off": "e1",
+    "pair": "split-oq"
+   },
+   {
+    "seed": 42,
+    "on": "on42",
+    "qkv": "oq42",
+    "off": "off42",
+    "pair": "v1t-qkv-s42"
+   }
+  ]
+ }
+}
