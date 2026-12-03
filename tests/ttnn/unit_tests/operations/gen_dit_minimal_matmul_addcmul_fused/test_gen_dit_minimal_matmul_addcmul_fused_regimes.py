@@ -226,6 +226,43 @@ def test_regime_r4_knobs(device, monkeypatch, case, knobs):
     _run_regime(device, case)
 
 
+# Refinement 5: the B line's staging aliased into cb_output_tiles (STAGE_IN_OUTPUT_CB, on) with the spread residual
+# prefetch (on), against the pre-Refinement-5 program (both off); and the parked trailing-stream knobs (rows in flight,
+# eager tail serving, the row-gradient tail split), on the one-block split-lines walk, the small split-lines case and
+# the fixed-line full-gate walk (the full gate's pending rows in lockstep with the residual's).
+R5_KNOB_CASES = [
+    ("r1a_multi_kblock_rows_lt_block", {"STAGE_IN_OUTPUT_CB": False, "RESIDUAL_PREFETCH_SPREAD": False}),
+    (
+        "r1a_multi_kblock_rows_lt_block",
+        {"RESIDUAL_STREAM_INFLIGHT": 3, "RESIDUAL_STREAM_EAGER_SERVE": True, "TAIL_ROW_NC_PCT": (0, 60)},
+    ),
+    ("r1a_split_lines", {"RESIDUAL_STREAM_INFLIGHT": 4, "TAIL_ROW_NC_PCT": (10, 50)}),
+    ("r1a_full_gate_deep_k", {"RESIDUAL_STREAM_INFLIGHT": 2, "RESIDUAL_STREAM_EAGER_SERVE": True}),
+]
+
+
+@pytest.mark.parametrize(
+    "case,knobs",
+    R5_KNOB_CASES,
+    ids=[f"{c}-{'-'.join(f'{k}={v}' for k, v in kn.items())}" for c, kn in R5_KNOB_CASES],
+)
+def test_regime_r5_knobs(device, monkeypatch, case, knobs):
+    for name, value in knobs.items():
+        assert hasattr(pd, name), name
+        monkeypatch.setattr(pd, name, value)
+    _run_regime(device, case)
+
+
+def test_regime_stage_in_output(device):
+    """The 4096^3 one-block split-lines walk stages B in cb_output_tiles (sized to hold it), and the L1 that frees buys
+    residual rows over the separate-staging plan."""
+    geom, g, blk = _run_regime(device, "r1a_multi_kblock_rows_lt_block")
+    assert blk.line_staging and pd.stage_in_output(g, blk), f"alias off: grid {g.grid_m}x{g.grid_n}, blk {blk}"
+    stage = blk.weight_kblock_tiles * geom.b_tile_bytes
+    assert pd.output_cb_pages(geom, g, blk) * geom.o_tile_bytes >= stage
+    assert pd.staging_bytes(geom, blk, g) < pd.staging_bytes(geom, blk)
+
+
 def _run_regime(device, case, gate_dtype=ttnn.bfloat16, wdt_override=None, r_shard=None, g_shard=None):
     a_shape, b_shape, g_shape, has_bias, wdt, fid, want, rows_check = CASES[case]
     wdt = wdt_override or wdt
@@ -273,3 +310,4 @@ def _run_regime(device, case, gate_dtype=ttnn.bfloat16, wdt_override=None, r_sha
         expected_layout=ttnn.TILE_LAYOUT,
         tolerance=tolerance_for(ttnn.bfloat16, True, {"math_fidelity": fid}),
     )
+    return geom, g, blk

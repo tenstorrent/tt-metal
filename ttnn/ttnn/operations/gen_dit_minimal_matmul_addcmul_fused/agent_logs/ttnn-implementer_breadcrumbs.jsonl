@@ -18,3 +18,7 @@
 {"event":"test_run","refinement":4,"status":"pass","tests":"unit main+regimes+precision 96/96, golden loose+feature 81/81, regression 12/12","defaults":"RESIDUAL_PREFETCH_FROM=5, R1A_LINE_STAGGER=True","flux_to_out_ns":"365746->331893","ts":"2026-12-03T04:21:48+00:00"}
 {"event":"fix_applied","refinement":4,"text":"RESIDUAL_PREFETCH_FROM=5, R1A_LINE_STAGGER=True graduated; TAIL_BANK_ROUTE, EPILOGUE_TWO_SLOT, RESIDUAL_PREFETCH_SPREAD parked (correct, measured null). FLUX to_out 363.8->332.6us.","ts":"2026-12-03T04:25:44+00:00"}
 {"event":"test_run","status":"pass","tests":"unit main+regimes+precision_baseline","count":101,"note":"R5 defaults STAGE_IN_OUTPUT_CB + RESIDUAL_PREFETCH_SPREAD","ts":"2026-12-03T05:28:49+00:00"}
+{"event":"hypothesis","text":"R5: tail (31% of Qwen wo) is trailing DRAM bytes, not per-core latency; output-streaming walk (MIN_M_BLOCKS=2) pays B twice","ts":"2026-12-03T05:32:33+00:00"}
+{"event":"test_run","status":"measured","case":"Qwen wo","ablations":{"out_stub":387.6,"res_stub":400.6,"both":351.4},"min_m_blocks_2":535.4,"ts":"2026-12-03T05:32:33+00:00"}
+{"event":"fix_applied","text":"STAGE_IN_OUTPUT_CB (B staging aliased into cb_output_tiles, +2 residual rows) + RESIDUAL_PREFETCH_SPREAD graduated; Qwen wo 449.8 -> 430.8 us","ts":"2026-12-03T05:32:33+00:00"}
+{"event":"test_run","status":"pass","tests":"unit 101 + r5 regimes 5, golden loose+feature 81/81, regression 12/12","ts":"2026-12-03T05:32:33+00:00"}

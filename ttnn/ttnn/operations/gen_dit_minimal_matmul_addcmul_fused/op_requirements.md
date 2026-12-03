@@ -192,7 +192,7 @@ congestion-bound output drain plus ~9 µs of SFPU epilogue pacing, and ~10 µs o
 link-load-balanced tail split, a finer first ramp delivery, an FPU gate multiply. Each is ≤ 3 % here, so none was taken
 in this refinement.
 
-### [ ] Refinement 5 — Speed up PERF FOCUS 1 (round 2): Qwen-Image wo, epilogue overlapped with the walk
+### [x] Refinement 5 — Speed up PERF FOCUS 1 (round 2): Qwen-Image wo, epilogue overlapped with the walk
 
 **Type**: perf
 
@@ -209,3 +209,16 @@ No SUPPORTED change.
 **Done when**: measured device-ns on the flagged Qwen wo config improves beyond Refinement 3's result (or the
 breakdown shows no structural headroom left, recorded in the changelog), the golden suite is green, bit-identical
 repeat calls still hold (`test_regression.py`), and there is no regression across the config-spanning guard set.
+
+**Outcome**: 449.8 -> 430.8 µs device kernel (−4.2 %; Refinement 3 459.4; roofline 322.8, now 1.33x; stock 719.8). The
+named structure, the output-streaming walk (`MIN_M_BLOCKS` = 2), measured 535 µs: B's second crossing (167 MB vs 134
+of DRAM) puts its floor above the one-block walk's, so it was not built. Ablations showed the 31 % tail is trailing
+DRAM bytes (output + 8/13 of R at ~400 GB/s; SFPU epilogue alone 46 µs), so R was moved into the walk.
+`STAGE_IN_OUTPUT_CB` aliases the B line's staging into `cb_output_tiles` (+2 residual rows) and
+`RESIDUAL_PREFETCH_SPREAD` paces the prefetch so it costs the walk nothing (walk 311 -> 305). Also faster: Qwen w_down
+−2.7 %, klein M = 8192 −1.8 %, 16-bit-DEST wo −3.1 %. No guard case regressed. Parked, measured flat:
+`RESIDUAL_STREAM_INFLIGHT`, `RESIDUAL_STREAM_EAGER_SERVE`, `TAIL_ROW_NC_PCT`. Bottleneck now: the ~49 MB tail (output
++ 6/13 of R) and ~35 µs of exposed delivery in the walk. The rest of R needs ~144 KB more L1 at `block_k` 4: L1 is full,
+and `block_k` 3 makes the walk pack-bound, 357 µs. Next: two-half line turns to halve the staging (about 2 rows, but a
+DRAM read on each turn's critical path). Not done because it changes the line stream every split-lines walk shares,
+for an estimated ~3 %.

@@ -2569,3 +2569,69 @@ Tests (bh-qbge-20, tt-metal 33bde179040 with the four ops placed):
 - Tests added: `test_regime_r4_knobs` in `test_gen_dit_minimal_matmul_addcmul_fused_regimes.py` (5 cases: the
   pre-Refinement-4 defaults on the split lines, `TAIL_BANK_ROUTE`, `EPILOGUE_TWO_SLOT` on the split lines, the
   fixed-line full-gate walk and a multi-K-block walk with `RESIDUAL_PREFETCH_SPREAD`).
+
+## Refinement 5 — Speed up PERF FOCUS 1 (round 2): Qwen-Image wo, epilogue overlapped with the walk
+- Date: 2026-12-03
+- What was done:
+  - **Measured breakdown first** (device zones, BH p300c 11 × 10; plan R1a split lines 10 × 11, one 13 × 12 block,
+    32 K-blocks of 4, 5 of 13 residual rows prefetched). 449.8–454.7 µs = walk 311 µs (every core within 2 µs) +
+    a tail of 46–138 µs by core. The tail is 31 % of the time, above the refinement's 15 % bar, so the structural
+    question was open. Tail ablations: output writes stubbed 387.6 µs, residual reads stubbed 400.6, both 351.4 (the
+    SFPU epilogue alone: 46 µs, ~400 cycles per fp32 tile). So the tail is the trailing DRAM bytes (the output
+    33.5 MB + 8/13 of R, 20.6 MB) at ~400 GB/s. The y-gradient over the grid (bottom row 46 µs, top row 137 µs) is NoC0
+    read-response routing: the top rows are served last.
+  - **The candidate structure, measured and not built**: the output-streaming walk (block b's output and residual
+    under block b + 1's walk) is `MIN_M_BLOCKS` = 2 on this shape, which gave **535.4 µs** (10 × 10, 7 × 13 blocks, walk
+    479). It cannot win here: B crosses DRAM once per M-block (167 MB vs 134), a ~404 µs DRAM floor, above the ~395 µs
+    floor of the one-block walk with all of R read during it (walk ~305 + the output's ~84 µs tail).
+  - **Graduated: `STAGE_IN_OUTPUT_CB` = True** (`stage_in_output`, `output_cb_pages`, `staging_bytes(…, grid)`). On a
+    split-lines walk of one block per core, the reader's B-line staging buffer is the base of `cb_output_tiles`
+    (sized to the larger of the two) instead of its own CB: staging is dead after the reader's last B turn, and compute
+    packs the first output tile only after the last round landed. The 48 KB it frees goes to S5: Qwen wo 5 -> 7
+    residual rows. Alone: 445.2 µs (the walk +7 µs: the 2 extra rows were issued in the post-fill burst).
+  - **Graduated: `RESIDUAL_PREFETCH_SPREAD` = True** (Refinement 4's parked knob). The rows are paced evenly over the
+    deliveries after `RESIDUAL_PREFETCH_FROM`, not one per delivery right after the fill. Alone: walk 311 -> 305 µs,
+    445.3 µs. Both together: the walk stays at 305 with 7 rows and the tail max drops 138 -> 125: **430.5 / 431.3 /
+    430.8 µs**.
+  - **Measured, parked at a byte-identical default** (correct: `test_regime_r5_knobs`):
+    - `RESIDUAL_STREAM_INFLIGHT` (1; reader `GM_RES_INFLIGHT`): the trailing residual stream keeps N rows in flight,
+      one trid each (GM_RES_TRID, 3..9), retired oldest first (cumulative reserves, ring addresses off the write
+      pointer). The Phase 0 stream was one row per round trip. At 4: 454.7 µs, flat; with the alias + SPREAD at 3:
+      434.8 vs 430.8. The per-row latency is not the bound; the aggregate DRAM bytes are.
+    - `RESIDUAL_STREAM_EAGER_SERVE` (False; `GM_RES_EAGER_SERVE`): the stream serves a posted tail-write batch on every
+      pass, not only while it waits for space. 450.0 µs: flat.
+    - `TAIL_ROW_NC_PCT` (None; `row_tail_policy` -> `GM_TAIL_POLICY` 1): the reader's tail-write share as a linear
+      gradient over the grid rows (the top rows' readers ran ~108 µs of residual and then ~23 µs of writes while their
+      writers waited ~95 µs). (0, 60) / (10, 50) / (0, 36): 439.3 / 436.7 / 439.1 vs 430.8 with a uniform 36 %. The work
+      moved, but the bytes did not.
+    - Re-checked on the new plan, defaults stay: `RESIDUAL_FIRST_K_FLOOR` 3 (all 13 rows fit with the alias, tail
+      48–97 µs, but at `block_k` 3 the walk is bound by the fp32 L1-accumulation pack: 357 µs; 455.4 total),
+      `RESIDUAL_PREFETCH_FROM` 0 (435.3), `TAIL_NC_PCT` 50 (451.6).
+  - Reused: the split lines' staging, `cb_output_tiles`, the reader's residual stream and prefetch schedule, the tail
+    split's `GM_TAIL_POLICY` runtime-arg slot. Added: the alias (3 host helpers, one define value), the trid ring
+    in the reader's residual stream, `row_tail_policy`, 5 knobs.
+- Device kernel time (µs, one fresh run each, old defaults -> new; BH p300c):
+  - **Qwen-Image wo 4096³ LoFi: 449.8 -> 430.8 (−4.2 %)** (runs 430.5 / 431.3 / 430.8 vs 449.8 / 453.8). Refinement 3
+    recorded 459.4, Refinement 4 451.5. Roofline 322.8 (now 1.33x), stock 719.8.
+  - The other model calls: FLUX.2-dev to_out 332.0 -> 329.8, FLUX prompt 100.3 / 100.4, FLUX M = 8192 1323.8 /
+    1323.3, klein to_out 104.7 / 105.1, klein prompt 47.3 / 47.1, klein M = 8192 407.4 -> 400.0 (16 -> 20 rows), Wan
+    480p 1920.3 / 1919.4, Wan 720p 4258.4 / 4253.6, Qwen w_down 1259.7 -> 1225.5 (−2.7 %).
+  - Guard set: wo_dest16 487.0 -> 471.9 (10 -> 14 rows), wo_full_gate 626.9 -> 621.9, a_l1_1024 184.7 -> 178.2,
+    mid_full_bias 90.7 -> 88.9, r1b_bank 99.2 / 101.2 / 100.4 -> 101.5 / 101.9 / 99.6 (same plan; that cell jitters),
+    r1e_tall 96.0 / 95.6, r1g_shortk 234.7 / 234.6.
+- Bottleneck now (Qwen wo, 430.8 µs): walk 305 µs (compute-only 270: the line streams leave ~35 µs exposed) + a tail
+  of 46–125 µs. That tail is the output plus 6/13 of R (~49 MB) at ~400 GB/s, under which the 46 µs SFPU epilogue
+  hides. Each residual row moved into the walk is worth ~6.5 µs, and the rest of R needs ~144 KB more L1 at
+  `block_k` 4. L1 is full: `cb_partials` fp32 624 KB, rings 400 KB, A staging 104 KB. Next, not done here: halve the
+  line turns' staging (a turn multicast in two K-halves, about 2 rows; it puts a DRAM read on the turn's critical
+  path), and the walk's own ~35 µs of exposed delivery.
+- Accuracy achieved: unchanged math (only when R lands and where the B line stages). Qwen wo golden `test_op_loose`
+  passes. Unit dir (main + regimes + precision baseline) 101/101, plus the 5 new tests.
+- Golden test progress (targeted slices; the harness runs the full suite): loose + feature 81/81, regression 12/12
+  (bit-identical repeat calls).
+- Issues encountered: the remote JIT farm still fails to LTO-link these compute kernels (precompile reports compile
+  errors); the real runs compile locally and pass.
+- Tests added: `test_regime_r5_knobs` (4 cases: the pre-Refinement-5 program, and the parked stream / tail knobs on
+  the one-block split-lines walk, the small split-lines case and the fixed-line full-gate walk) and
+  `test_regime_stage_in_output` (the alias is on for the 4096³ plan, the output CB holds the B staging, and it is
+  priced below separate staging), in `test_gen_dit_minimal_matmul_addcmul_fused_regimes.py`.

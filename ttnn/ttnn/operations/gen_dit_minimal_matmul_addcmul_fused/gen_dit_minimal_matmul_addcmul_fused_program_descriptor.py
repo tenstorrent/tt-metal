@@ -89,7 +89,9 @@ PREFETCH_ROWS_PER_DELIVERY = 1
 # The prefetch's schedule (Refinement 4): no residual row is issued before K delivery RESIDUAL_PREFETCH_FROM of a block
 # (the reader clamps it so every prefetchable row still fits the walk), so the residual does not compete with the
 # operand rings' fill for DRAM; RESIDUAL_PREFETCH_SPREAD paces the rows evenly over the deliveries left instead of one
-# per delivery. 0 / False: one row per delivery from the first delivery.
+# per delivery. 0 / False: one row per delivery from the first delivery. SPREAD graduated in Refinement 5: on Qwen wo
+# the burst of one row per delivery right after the fill cost the walk ~7 us (311 vs 305 us, and 318 with the 7 rows
+# STAGE_IN_OUTPUT_CB buys); spread, the residual rides the walk for free (FLUX.2-dev to_out 332.0 -> 329.8).
 RESIDUAL_PREFETCH_FROM = 5
 RESIDUAL_PREFETCH_SPREAD = True
 # The residual (+ full gate) stream's rows in flight (Refinement 5; reader GM_RES_INFLIGHT, clamped to the CB's rows): the
