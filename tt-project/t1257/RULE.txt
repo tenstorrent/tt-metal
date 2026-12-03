@@ -1,0 +1,25 @@
+Task 1257 rule, written 2026-12-03 12:03 PST, before any clip of this task (main's) was rendered and before
+task 1227's fp-d clip or its luma curve was opened in this run. Never rewritten.
+
+Question: is the low level of ex4's LightX2V reference clip at 1344x768 x 158 frames the same on tt-metal main
+as on our tree (ltx-rt line, 51a4e808fa4c)?
+
+Clips: the same request on both trees: case ex4, both pictures (first, last) as two plain references, no anchored
+picture, base H3 + the LightX2V reference adapter (minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16, sha256 e470d3043fb3),
+4 forwards, shifts 12.0 / 3.0, seed 44, 1344x768, 158 frames, the same start noise (video and audio noise sha256
+equal on both sides; if they are not equal the verdict is 'not comparable', said so under X).
+ ours = task 1227's arm fp-d (/home/smarton/fasth3/data/t1227/out/lxd/lxd-fp-d-s44.yuv).
+ main = tt-metal main ef845e9eb28a, its own converted weight leaf, rendered by this task.
+
+Measure: mean luma (Y of yuv420p, whole 1344x768 frame, 0-255) per frame, on the served-recipe export of each clip
+(x264 veryfast crf 17, no sharpen, made from the lossless frames), decoded back to frames.
+Frames read: 0, 40, 79, 120, 157, plus the clip mean over all 158 frames.
+
+Verdict:
+ 'same as main'           : |ours - main| <= 10 grey levels at each of the five frames AND <= 10 in the clip mean.
+ 'ours differs from main' : anything else.
+Why 10: the gap in question is about 49 grey levels (the pictures' mean 125.05 against a clip at about 76); 10 is
+about a fifth of it and close to task 1227's dark threshold (15% of frame 0, about 11 levels).
+Level line (from the spec): a clip is 'low' when its clip mean is more than 20 grey levels under 125.05.
+
+Supporting only, not part of the verdict: PSNR and PCC between the two exports, the per-frame curve, a side-by-side look.
