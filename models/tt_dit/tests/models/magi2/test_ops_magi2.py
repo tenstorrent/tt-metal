@@ -436,6 +436,7 @@ PERF_VARIANTS = {
     "ring_q64k128": ("ring", 64, 128, "row", "cond", 24),
     "ring_q128k128": ("ring", 128, 128, "row", "cond", 24),
     "ring_q128k512": ("ring", 128, 512, "row", "cond", 24),
+    "ring_q64k512": ("ring", 64, 512, "row", "cond", 24),
     "ring_q256k512": ("ring", 256, 512, "row", "cond", 24),
     "ring_q128k256_col": ("ring", 128, 256, "column", "cond", 24),
     "ring_q64k256_col": ("ring", 64, 256, "column", "cond", 24),
@@ -446,6 +447,11 @@ PERF_VARIANTS = {
     "local_q64k256": ("local", 64, 256, "none", "cond", 24),
     "local_q256k512": ("local", 256, 512, "none", "cond", 24),
     "ag_kv": ("ag", 0, 0, "row", "cond", 24),
+    # a 7th element: the ring's link count (0: all the mesh has, models.common.tt_ccl.get_num_links)
+    "ag_kv_l1": ("ag", 0, 0, "row", "cond", 24, 1),
+    "ag_kv_lmax": ("ag", 0, 0, "row", "cond", 24, 0),
+    "ring_q128k256_lmax": ("ring", 128, 256, "row", "cond", 24, 0),
+    "ring_q64k256_lmax": ("ring", 64, 256, "row", "cond", 24, 0),
 }
 
 
@@ -525,10 +531,28 @@ def test_ring_sdpa_perf(mesh_device):
             dev[(case, heads)] = (tq, tk, tv, full, sink)
         return dev[(case, heads)]
 
+    managers = {NUM_LINKS: ccl_manager}
+
+    def manager(links):
+        if links == 0:
+            from models.common.tt_ccl import get_num_links
+
+            links = get_num_links(mesh_device)
+            logger.info(f"SDPA_PERF mesh links: {links}")
+        if links not in managers:
+            managers[links] = CCLManager(mesh_device=mesh_device, num_links=links, topology=ttnn.Topology.Ring)
+        return managers[links]
+
     results, base_out = {}, {}
     for label in labels:
-        kind, qc, kc, reserve, case, heads = PERF_VARIANTS[label]
+        kind, qc, kc, reserve, case, heads, *links = PERF_VARIANTS[label]
         tq, tk, tv, (fk, fv), sink = device_inputs(case, heads)
+        try:
+            ccl_manager = manager(links[0] if links else NUM_LINKS)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"SDPA_PERF {label}: no CCL manager: {type(e).__name__}: {str(e).splitlines()[0][:300]}")
+            results[label] = None
+            continue
         tokens = inputs[case][3]
         grid = mesh_device.compute_with_storage_grid_size()
         if kind == "ring":
