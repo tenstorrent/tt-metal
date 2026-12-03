@@ -246,7 +246,33 @@ def test_failed_buffer_registration_is_unavailable(setup, expect_error):
     assert bytes(rows) == remote[:5000].tobytes() and list(client.registered.values()) == [5000]
     with expect_error(StoreUnavailable, "registering a 7000 B"):  # neither 10000 nor 7000 B registers
         reader.fetch_batch([FetchRequest(_key(2), 0, 7000)])
-    assert list(client.registered.values()) == [5000] and reader.stats.snapshot()["read_buffer_bytes"] == 5000
+    registered = dict(client.registered)
+    assert list(registered.values()) == [5000] and reader.stats.snapshot()["read_buffer_bytes"] == 5000
+    (rows,) = reader.fetch_batch([FetchRequest(_key(2), 0, 4000)])
+    assert bytes(rows) == remote[:4000].tobytes() and client.registered == registered
+
+
+def test_a_grow_that_raises_registers_the_old_size_again(setup, expect_error):
+    """Registration can raise rather than return a code. The old size is registered again; if that raises too, the
+    first error is the one reported, with no buffer left registered."""
+    client, reader, _, _ = setup
+    reader.fetch_batch([FetchRequest(_key(2), 0, 4096)])
+    register = client.register_buffer
+    limit = 4096
+
+    def raises_above_limit(ptr, size):
+        if size > limit:
+            raise RuntimeError(f"pinning {size} B failed")
+        return register(ptr, size)
+
+    client.register_buffer = raises_above_limit
+    with expect_error(StoreUnavailable, "pinning 8192 B failed"):
+        reader.fetch_batch([FetchRequest(_key(2), 0, 5000)])
+    assert list(client.registered.values()) == [4096] and reader.stats.snapshot()["read_buffer_bytes"] == 4096
+    limit = 0
+    with expect_error(StoreUnavailable, "pinning 8192 B failed"):
+        reader.fetch_batch([FetchRequest(_key(2), 0, 5000)])
+    assert not client.registered and reader.stats.snapshot()["read_buffer_bytes"] == 0
 
 
 def test_missing_key(setup, expect_error):
