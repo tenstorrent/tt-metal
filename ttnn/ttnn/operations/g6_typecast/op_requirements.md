@@ -172,3 +172,18 @@ The binding stage is now the DRAM writes. F317 ablation: NoC-only 332 us, reads-
 Q2218 stayed flat at 7.7-7.9 us; the knob sweep (block 2/3/5/10, depth 3) was no better than block 4 at depth 2. It moves about 415 GB/s, against 457 GB/s at its 7.0 us roofline.
 Q2232 (32 tiles) is below the 32-tile measurement floor and was not targeted.
 Next to try: write-side DRAM efficiency for F322 (multiple NoC endpoints per DRAM bank, or a writer on both NoCs). It was not tried because the NoC estimator is not built in this checkout and the stagger and posted-write probes showed no sensitivity to issue order.
+
+### [ ] Refinement 6 — g6_typecast answers every ttnn.typecast call itself (no native fallback)
+
+**Type**: feature
+
+**Goal**: `g6_typecast` must take every call that ttnn's own unit tests make to `ttnn.typecast` and return what `ttnn.typecast` returns (values, shape, padded shape, dtype, layout, memory config, tensor topology), with its own program(s), and never by running `ttnn.typecast` or another native ttnn op. The first measurement (run r19, native fallback switched off) found 911 of 997 calls refused, in 18 different reasons; they are listed with their counts in `ttnn_unit_test_refusals.md` in this op's folder. Today the public `g6_typecast` entry point only looks complete because it falls back to `ttnn.typecast` when its strict entry point (`_g6_typecast_strict`) refuses.
+
+**Task**: read `ttnn_unit_test_refusals.md` and ttnn's tests for the op (`tests/ttnn/unit_tests/operations/**/test_*typecast*.py` and every other test that calls `ttnn.typecast`), then widen the op until none of those calls is refused: every dtype, layout, rank, shape, memory placement (interleaved, sharded, DRAM, L1), argument and keyword form that ttnn's tests use. Widen SUPPORTED in the contract and the golden suite (cases that are expected refusals today become supported cases with bit-exact or tolerance checks as ttnn's tests do). Where ttnn returns a view or the input itself (no device program), return the same. Keep every case that is faster than stock faster than stock; a new path must be as fast as stock or faster on the production scenarios of the models, and the flagged perf case must not regress. Then remove the native fallback: the public `g6_typecast` is the strict entry point (delete `NATIVE_FALLBACK`, `FALLBACK_CALLS` and the `ttnn.typecast` call).
+
+**Done when**:
+- A new unit test `test_g6_typecast_ttnn_calls.py` replays every call form of `ttnn_unit_test_refusals.md` (shape, dtype, layout, memory config, arguments) and compares with `ttnn.typecast` run on the same input; it fails before the change and passes after.
+- The golden suite and the unit tests of `g6_typecast` pass on healthy chips (reset the chips first).
+- The module has no fallback: `grep -n "ttnn\.typecast(" ttnn/ttnn/operations/g6_typecast/*.py` finds no call of the native op, and `NATIVE_FALLBACK` is gone.
+- ttnn's own unit tests that call `ttnn.typecast` pass with the shim that switches `ttnn.typecast` to `g6_typecast` and every call is answered by `g6_typecast` (the shim counts refusals; zero allowed).
+- The A/B against stock on the production scenarios shows no case that was faster before and is slower now; list the cases that tie or lose in the changelog.
