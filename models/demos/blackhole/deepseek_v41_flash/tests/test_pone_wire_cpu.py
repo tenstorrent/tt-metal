@@ -824,6 +824,37 @@ def test_apc_halo_hooks_over_the_users_slot(env, monkeypatch, expect_error):
     assert calls == []
 
 
+def test_switch_halos_dropped_at_release_and_after_warm(env):
+    """store 17:25Z (latent wrong output): a user's switch halos never outlive its request: _release (finish, abort) and the warm drop them,
+    through SwitchHalos.drop when the store has it, else its host bookkeeping held[(user, layer)]"""
+    ft, m, p, st, tl, be = mk()
+
+    class Halos:  # (store's bookkeeping only: no drop method)
+        def __init__(self):
+            self.held = {}
+
+    sh = st.switch_halos = Halos()
+    sh.held = {(3, 0): 512, (3, 21): 512, (4, 0): 1024}
+    pp = pp_of(be)
+    serve(pp, 3, "a", toks(6, CH + 300))
+    assert sh.held == {(4, 0): 1024}  # (user 3's halos gone at its final chunk's release; user 4's kept)
+    sh.held[(4, 21)] = 1024
+    be.begin(4, "b", 0, 2 * CH, False)
+    be.drop(4)  # (abort)
+    assert sh.held == {}
+    dropped = []
+
+    class HalosDrop:
+        held = {}
+
+        def drop(self, u):
+            dropped.append(u)
+
+    st.switch_halos = HalosDrop()
+    be.warm(7, sizes=(2560,))
+    assert dropped and set(dropped) == {7}  # (every warm request's release + once after the warm)
+
+
 def test_snapshot_at_n_scratch_and_final_only_snapshots(env, monkeypatch):
     """PONE_STORE_SNAP_AT=n: the backend allocates the scratch at construction (before rel7's captures) and hands it to every final carry;
     PONE_WIRE_SNAP_FINAL=1: a zone chunk that is not the final one runs with P's _snapshot replaced by a no-op, every other chunk with P's own

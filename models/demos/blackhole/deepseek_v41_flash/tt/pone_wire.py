@@ -685,10 +685,26 @@ class PoneBackend:
             rt.last_out = None
 
     def _release(self, u, r):
+        self._drop_halos(u)
         self.req.pop(u, None)
         if r.slot not in self.free_slots:
             self.free_slots.append(r.slot)
             self.free_slots.sort()
+
+    def _drop_halos(self, u):
+        """store 17:25Z (a latent wrong output): a user's switch halos never outlive its request (finish, abort, preempt: every _release;
+        and the warm user's after warm), so no later request of that user id loads another request's window rows at a matching h. Store's
+        SwitchHalos.drop when it has one, else its host bookkeeping (held[(user, layer)])."""
+        sh = getattr(self.store, "switch_halos", None)
+        if sh is None:
+            return
+        if hasattr(sh, "drop"):
+            sh.drop(int(u))
+            return
+        held = getattr(sh, "held", None)
+        if isinstance(held, dict):
+            for k in [k for k in held if int(k[0]) == int(u)]:
+                del held[k]
 
     def wait(self, ev):
         t0 = time.perf_counter()
@@ -908,6 +924,7 @@ class PoneBackend:
                 m.release_user(user)
                 getattr(m, "tap_n", {}).pop(int(user), None)
             self.stats["snapshot_n_warm"] = self._warm_snapshot_n()
+            self._drop_halos(user)  # (the warm requests' junk ends: never a halo a real request of this user could load)
             self.tt.synchronize_device(self.md)
         finally:
             self.engram = eng
