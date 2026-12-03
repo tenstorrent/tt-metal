@@ -267,6 +267,7 @@ void device_print_dispatcher_execute_hook();
 // The library functions: static (a build without LTO gets only those its prints call; `unused` for the builds that
 // warn about unused functions), one shared copy each (noclone), optimize("Os") at -O0 (a fifth of the size), and no
 // loop splitting of print_message()'s wait loop at -O3. clang (clangd, tooling) knows neither noclone nor optimize.
+// See tenstorrent/tt-metal#67159.
 #if defined(__clang__)
 #define DEVICE_PRINT_LIBRARY_FUNCTION __attribute__((noinline, unused))
 #define DEVICE_PRINT_NO_LOOP_SPLIT

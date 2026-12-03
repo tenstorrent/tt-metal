@@ -38,6 +38,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
     const std::uint32_t num_blocks     = static_cast<std::uint32_t>(INPUT_NUM_BLOCKS);
     const std::uint32_t tiles_in_block = static_cast<std::uint32_t>(INPUT_NUM_TILES_IN_BLOCK);
+    const ckernel::TensorShape tensor_shape = TENSOR_SHAPE_FROM_PARAMS(params);
 
     {
         START_PERF_MEASURE("INIT")
@@ -58,8 +59,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::UNPACK>();
         }
-
-        const ckernel::TensorShape tensor_shape = TENSOR_SHAPE_FROM_PARAMS(params);
 
         // Record the descriptor under the engine UNPACKER_ENGINE_SEL actually drives (UNP_B -> UNPACR1/Unp1).
         constexpr auto unp_res = (UNPACKER_ENGINE_SEL == p_unpacr::UNP_B) ? ckernel::trisc::BFD_ID_UNP1 : ckernel::trisc::BFD_ID_UNP0;
@@ -82,7 +81,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else
         {
-            _llk_unpack_unary_broadcast_operands_init_<UNPACKER_ENGINE_SEL, BROADCAST_TYPE, is_fp32_dest_acc_en>(bfd_unpack, 1);
+            _llk_unpack_unary_broadcast_operands_init_<BROADCAST_TYPE, is_fp32_dest_acc_en>(bfd_unpack, tensor_shape, 1);
         }
 
         PROFILER_SYNC();
@@ -149,7 +148,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     for (std::uint32_t tile = 0; tile < tiles_in_block; tile++)
                     {
                         const std::uint32_t input_tile_idx = (block * tiles_in_block) + tile;
-                        _llk_unpack_unary_broadcast_operands_<UNPACKER_ENGINE_SEL>(input_tile_idx);
+                        _llk_unpack_unary_broadcast_operands_(input_tile_idx, tensor_shape);
                     }
                 }
             }

@@ -9,7 +9,6 @@
 #include "ttnn/operations/ccl/common/host/command_backend_runtime_args_overrider.hpp"
 #include "ttnn/operations/ccl/common/types/ccl_types_args_emitters.hpp"
 #include "ttnn/operations/ccl/common/uops/command_lowering.hpp"
-#include "ttnn/operations/ccl/sharding_addrgen_helper.hpp"
 #include "ttnn/global_semaphore.hpp"
 
 #include <tt-metalium/memory/buffer/buffer.hpp>
@@ -188,16 +187,12 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
     }
     writer_compile_args.insert(writer_compile_args.end(), mcast_forward_args.begin(), mcast_forward_args.end());
     writer_compile_args.insert(writer_compile_args.end(), mcast_backward_args.begin(), mcast_backward_args.end());
-    std::map<std::string, std::string> kernel_defines;
     const auto& output_tensor = output_tensors[ring_index];
-    if (sharded) {
-        kernel_defines["SHARDED"] = "1";
-        shard_builder::extend_sharding_compile_time_args(input_tensor, reader_compile_args);
-        shard_builder::extend_sharding_compile_time_args(input_tensor, writer_compile_args);
-    } else {
-        tt::tt_metal::TensorAccessorArgs(input_tensor.buffer()).append_to(reader_compile_args);
-        tt::tt_metal::TensorAccessorArgs(output_tensor.buffer()).append_to(writer_compile_args);
-    }
+    // The kernels address interleaved and sharded tensors through TensorAccessor. A sharded writer
+    // addresses the output with the input's shard layout, as the legacy ShardedAddrGen path did.
+    tt::tt_metal::TensorAccessorArgs(input_tensor.buffer()).append_to(reader_compile_args);
+    tt::tt_metal::TensorAccessorArgs(sharded ? input_tensor.buffer() : output_tensor.buffer())
+        .append_to(writer_compile_args);
 
     // Build kernel descriptors.  Push them onto desc.kernels NOW (before the
     // per-link runtime-args loop) so we can refer to them by stable index for
@@ -211,7 +206,6 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
     reader_kernel_desc.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
     reader_kernel_desc.core_ranges = sender_worker_core_range;
     reader_kernel_desc.compile_time_args = std::move(reader_compile_args);
-    reader_kernel_desc.defines = {kernel_defines.begin(), kernel_defines.end()};
     reader_kernel_desc.config = tt::tt_metal::ReaderConfigDescriptor{};
 
     tt::tt_metal::KernelDescriptor writer_kernel_desc;
@@ -221,7 +215,6 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
     writer_kernel_desc.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
     writer_kernel_desc.core_ranges = sender_worker_core_range;
     writer_kernel_desc.compile_time_args = std::move(writer_compile_args);
-    writer_kernel_desc.defines = {kernel_defines.begin(), kernel_defines.end()};
     writer_kernel_desc.config = tt::tt_metal::WriterConfigDescriptor{};
 
     desc.kernels.push_back(std::move(reader_kernel_desc));
@@ -258,14 +251,6 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
         reader_rt_args.push_back(input_tensor.buffer());                   // tensor_address0
         reader_rt_args.push_back(input_tile_id_start * num_width_shards);  // tile_id_start
         reader_rt_args.push_back(input_tile_id_end * num_width_shards);    // tile_id_end
-
-        if (sharded) {
-            // shard_builder still writes raw uint32_t into a std::vector; append
-            // those onto the RTArgList builder.
-            std::vector<uint32_t> sharding_rt_args;
-            shard_builder::extend_sharding_run_time_args(input_tensor, sharding_rt_args);
-            reader_rt_args.append(sharding_rt_args);
-        }
         desc.kernels[worker_sender_reader_kernel_id].emplace_runtime_args(core, reader_rt_args);
 
         // Set writer runtime args
@@ -297,9 +282,6 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
         };
         auto num_connections = (int)forward_coord.has_value() + (int)backward_coord.has_value();
         writer_rt_args.push_back(num_connections);
-        if (sharded) {
-            shard_builder::extend_sharding_run_time_args(input_tensor, writer_rt_args);
-        }
 
         const auto sender_fabric_node_id = mesh_device->get_fabric_node_id(sender_device_coord);
         std::vector<tt::tt_fabric::FabricNodeId> dst_nodes;

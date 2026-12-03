@@ -18,7 +18,8 @@ The rings are bounded, so a caller submitting input must drain concurrently: Lay
 on a thread, which progresses while the caller blocks in an H2D call (those release the GIL).
 
 ttnn is imported lazily inside the connect helper, so the reader is unit-testable without the device stack. The
-ring is any object with `try_pop() -> tuple | None` in the wire order of LayerCompletionQueue.try_pop().
+ring is any object with `try_pop_with_flags() -> tuple | None` in the wire order of
+LayerCompletionQueue.try_pop_with_flags().
 """
 
 import os
@@ -28,7 +29,9 @@ from collections import deque, namedtuple
 
 from loguru import logger
 
-# Wire order of LayerCompletionQueue.try_pop().
+from models.demos.common.prefill.runners.layer_completion_ring_writer import CHUNK_FAILED
+
+# Wire order of LayerCompletionQueue.try_pop(); try_pop_with_flags() appends the record's flags.
 Completion = namedtuple("Completion", "slot_id pos_start pos_end layer_start layer_end host_timestamp_ns")
 
 
@@ -37,15 +40,16 @@ def chunk_key(c: Completion) -> tuple:
 
 
 class ChunkCoverage:
-    """One in-flight chunk: its disjoint layer spans so far and its side queue."""
+    """One in-flight chunk: its disjoint layer spans so far, its side queue and whether it failed."""
 
-    __slots__ = ("key", "intervals", "layers_accounted", "side_queue")
+    __slots__ = ("key", "intervals", "layers_accounted", "side_queue", "failed")
 
     def __init__(self, key: tuple):
         self.key = key
         self.intervals = []  # sorted, disjoint [start, end)
         self.layers_accounted = 0
         self.side_queue = deque()
+        self.failed = False
 
     def add_span(self, c: Completion, num_layers: int) -> None:
         """Raises on overlap or out-of-bounds: both are producer bugs."""
@@ -72,7 +76,7 @@ class LayerCompletionRingReader:
     """Work-conserving reader of the scheduler-facing completion ring.
 
     Args:
-        ring: anything with try_pop() -> tuple | None in the wire order.
+        ring: anything with try_pop_with_flags() -> tuple | None in the wire order.
         num_layers: global ack-layer axis: the model's layers plus the MTP / DFlash rows acked
             past them. Every span must lie in [0, num_layers).
         chunk_layers: layers one chunk covers when complete (the ring header's
@@ -111,6 +115,7 @@ class LayerCompletionRingReader:
         self.processed = 0
         self.side_queued = 0
         self.completed_chunks = 0
+        self.failed_chunks = 0
 
     @property
     def chunks(self):
@@ -150,10 +155,22 @@ class LayerCompletionRingReader:
 
     def step(self) -> bool:
         """One work-conserving iteration. True if anything moved; False means idle."""
-        msg = self._ring.try_pop()
+        msg = self._ring.try_pop_with_flags()
         if msg is None:
             return self._retry_side_queues()
-        c = Completion._make(msg)
+        *fields, flags = msg
+        c = Completion(*fields)
+        if flags == CHUNK_FAILED:
+            # The request failed; its layers still arrive as usual and complete the chunk. The runner sends the record
+            # no later than its own last layer of the chunk; one sent after the chunk completed would mark the key's
+            # next use as failed.
+            logger.warning(f"[ring-reader] chunk {chunk_key(c)} failed")
+            cov = self._coverage(c)
+            self.failed_chunks += not cov.failed
+            cov.failed = True
+            return True
+        if flags:
+            raise ValueError(f"[ring-reader] chunk {chunk_key(c)}: unknown flags {flags}")
         if self._can_process(c):
             self._process(c)
             self._retry_side_queues()  # processing may have unblocked side-queued messages
@@ -233,9 +250,9 @@ class LayerCompletionDrain:
         """Block until `expected_layers` (span-summed, cumulative since start()) are processed."""
         deadline = time.perf_counter() + timeout_s
         while self.reader.total_layers < expected_layers:
-            if self._error is not None:
-                raise self._error
             if not self._thread.is_alive():
+                if self._error is not None:
+                    raise self._error
                 raise RuntimeError("[ring-reader] drain thread stopped before the expected completions arrived")
             if time.perf_counter() > deadline:
                 snapshot = ", ".join(
@@ -310,6 +327,7 @@ def wait_for_layer_completions(drain, expected_layers: int, *, timeout_s: float 
         logger.warning(f"[layer-completion] {e}")
     logger.info(
         f"[layer-completion] drain: {reader.total_layers}/{expected_layers} layers, "
-        f"{reader.completed_chunks} chunk(s) complete, {len(reader.chunks)} open, {reader.processed} messages"
+        f"{reader.completed_chunks} chunk(s) complete, {len(reader.chunks)} open, {reader.failed_chunks} failed, "
+        f"{reader.processed} messages"
     )
     return reader.total_layers

@@ -93,13 +93,12 @@ inline void llk_unpack_A_init_route(
                 }
             }
         } else {
-            // Unlike the unary path above, the broadcast LLK takes no TensorShape, so it does not scale
-            // its L1 tile index by the face count. Full-tile only until it is converted (tt-metal #47597).
-            LLK_ASSERT(
-                tensor_shape.face_r_dim == MAX_FACE_R_DIM && tensor_shape.num_faces_r_dim == MAX_NUM_FACES_R_DIM &&
-                    tensor_shape.num_faces_c_dim == MAX_NUM_FACES_C_DIM,
-                "Unary broadcast currently only supports 32x32 tiles (face_r_dim=16, 2x2 faces)");
             if constexpr (unpack_to_dest) {
+                // The to-dest broadcast LLK takes no TensorShape: full-tile only (tt-metal #47597).
+                LLK_ASSERT(
+                    tensor_shape.face_r_dim == MAX_FACE_R_DIM && tensor_shape.num_faces_r_dim == MAX_NUM_FACES_R_DIM &&
+                        tensor_shape.num_faces_c_dim == MAX_NUM_FACES_C_DIM,
+                    "Unary broadcast to dest currently only supports 32x32 tiles (face_r_dim=16, 2x2 faces)");
                 static_assert(!acc_to_dest, "acc_to_dest is not supported when unpacking to dest");
                 // UNP_DEST does not widen or narrow: the operand width must match the DEST width.
                 LLK_ASSERT(
@@ -108,8 +107,9 @@ inline void llk_unpack_A_init_route(
                     "Quasar unpack-to-dest broadcast operand width must match the DEST width");
                 _llk_unpack_unary_broadcast_operands_to_dest_init_<BType>(bfd_id);
             } else {
-                _llk_unpack_unary_broadcast_operands_init_<p_unpacr::UNP_B, BType, DST_ACCUM_MODE, acc_to_dest>(
-                    bfd_id, 1 /*num_tiles*/);
+                // The SrcB broadcast LLK takes the TensorShape; it asserts the shapes it does not support (COL).
+                _llk_unpack_unary_broadcast_operands_init_<BType, DST_ACCUM_MODE, acc_to_dest>(
+                    bfd_id, tensor_shape, 1 /*num_tiles*/);
             }
         }
     }
@@ -178,9 +178,9 @@ inline void llk_unpack_A_route(
     // Consecutive tiles of a batch are stride_size_tiles entries apart, as on the pack side (#56194).
     const std::uint32_t l1_tile_idx = local_dfb_interface.tc_slots[local_dfb_interface.tc_idx].rd_entry_idx +
                                       tile_index * local_dfb_interface.stride_size_tiles;
+    [[maybe_unused]] const ckernel::TensorShape tensor_shape = get_operand_tensor_shape(operand_id);
 
     if constexpr (BType == BroadcastType::NONE) {
-        const ckernel::TensorShape tensor_shape = get_operand_tensor_shape(operand_id);
         if constexpr (unpack_to_dest) {
             // The unpacker places the tile itself, so the DEST index is checked here against the section capacity for
             // this sync mode, DEST width and tile shape (4 32x32 tiles for SyncHalf with a 32-bit DEST, 8 16x32 ones):
@@ -208,7 +208,7 @@ inline void llk_unpack_A_route(
         _llk_unpack_unary_broadcast_operands_to_dest_tile_(l1_tile_idx, dst_tile_index);
         llk_unpack_set_srcb_dummy_valid();
     } else {
-        _llk_unpack_unary_broadcast_operands_<p_unpacr::UNP_B>(l1_tile_idx);
+        _llk_unpack_unary_broadcast_operands_(l1_tile_idx, tensor_shape);
     }
     WAYPOINT("UPAD");
 }
@@ -314,7 +314,7 @@ inline void llk_unpack_A_block_route(
                 _llk_unpack_unary_broadcast_operands_to_dest_tile_(l1_tile_idx, dst_tile_index);
                 llk_unpack_set_srcb_dummy_valid();
             } else {
-                _llk_unpack_unary_broadcast_operands_<p_unpacr::UNP_B>(l1_tile_idx);
+                _llk_unpack_unary_broadcast_operands_(l1_tile_idx, tensor_shape);
             }
             WAYPOINT("UPAD");
         }

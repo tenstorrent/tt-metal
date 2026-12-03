@@ -93,6 +93,7 @@ enum class EnvVarID {
     TT_METAL_HOST_TRANSFER_STATS,       // Report host <-> device transfer time and volume at teardown
     TT_METAL_GTEST_ETH_DISPATCH,        // Use Ethernet cores for dispatch in tests
     TT_METAL_TENSIX_DISPATCH_CORES,     // Quasar: force interim Tensix dispatch cores from core descriptor YAML
+    TT_METAL_DISABLE_FDS,               // Quasar: send dispatch-engine go/done over the NOC instead of FDS
     TT_METAL_NOC_ATT,                   // Quasar: NoC address-translation-table map for device traffic
     TT_METAL_SKIP_LOADING_FW,           // Skip firmware loading
     // ========================================
@@ -131,6 +132,7 @@ enum class EnvVarID {
     TT_METAL_SIMULATOR_DRAM_UNCAPPED,                   // Quasar emulator: address all the DRAM the descriptor declares
     TT_METAL_QUASAR_NOC_API_VERSION,                    // Quasar NOC API version
     TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES,  // Override Blackhole DRAM programmable cores
+    TT_METAL_DRAM_KERNEL_SEATS,                         // The only Blackhole DRAM cores metal takes, as bank:noc seats
     TT_METAL_MEASURE_DFB_INIT_TIME,  // Temporary DFB init rdcycle instrumentation (deprecate once device profiler
                                      // covers this).
     TT_METAL_TDP_LIMIT_WATTS,        // Firmware throttler TDP limit [W] (Blackhole)
@@ -283,11 +285,12 @@ enum class EnvVarID {
     TT_METAL_TRACE_ALLOC_TRACKING,            // Enable per-trace unsafe allocation accounting
     TT_METAL_TRACE_ALLOC_TRACEBACKS,          // Capture diagnostics for unsafe trace allocations
     TT_METAL_TRACE_ALLOC_SKIP_PROGRAM_CACHE,  // Exclude program-cache buffers from trace accounting
+    TT_METAL_SOCKET_COOWNERS_MIRROR,          // Every co-owner of a shared mesh builds matching sockets
 
     // ========================================
     // SHM TRACKING
     // ========================================
-    TT_METAL_SHM_TRACKING_DISABLED,  // Disable shared memory tracking for tt-smi
+    TT_METAL_SHM_TRACKING_DISABLED,  // Shared memory tracking for memory monitor tools (0 enables it)
     TT_METAL_SHM_VERBOSE,            // Enable verbose logging for SHM tracking
 };
 
@@ -425,6 +428,11 @@ RunTimeOptions::RunTimeOptions() : system_kernel_dir("/usr/share/tenstorrent/ker
     TT_FATAL(
         !(get_feature_enabled(RunTimeDebugFeatureDprint) && get_streaming_profiler_enabled()),
         "Cannot enable both debug printing and the streaming profiler");
+    // The streaming profiler places its kernels on DRAM cores by bank layout, so metal must take all of them.
+    TT_FATAL(
+        !(get_streaming_profiler_enabled() && !get_dram_kernel_seats().empty()),
+        "TT_METAL_STREAMING_PROFILER cannot be combined with TT_METAL_DRAM_KERNEL_SEATS: the streaming profiler "
+        "needs every DRAM core");
     // The NOC debug dump only reads the profiler's DRAM buffers, so data that trace-only or accumulate profiling keeps
     // in L1 would never reach the host.
     TT_FATAL(
@@ -748,6 +756,20 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
                 "TT_METAL_TENSIX_DISPATCH_CORES=1: using interim Tensix dispatch cores from core descriptor YAML");
             break;
 
+        // TT_METAL_DISABLE_FDS
+        // Quasar: dispatch engines send workers their go signals, and take their completions, over the NOC rather than
+        // through FDS signalling, even where each dispatch engine serves one command queue. For simulators without the
+        // PLIC FDS needs, such as ttsim.
+        // Temporary: remove this option once ttsim supports FDS, expected soon.
+        // Default: false (FDS whenever each dispatch engine serves one command queue)
+        // Usage: export TT_METAL_DISABLE_FDS=1
+        case EnvVarID::TT_METAL_DISABLE_FDS:
+            this->disable_fds = is_env_enabled(value);
+            if (this->disable_fds) {
+                log_info(tt::LogDevice, "TT_METAL_DISABLE_FDS=1: dispatch engines signal workers over the NOC");
+            }
+            break;
+
         // TT_METAL_NOC_ATT
         // Quasar: the NoC address-translation-table (ATT) map device traffic is composed against.
         // "off", "none" or "0" force plain XY addressing. When unset, XY addressing is used except
@@ -1036,6 +1058,52 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         case EnvVarID::TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES:
             this->blackhole_dram_programmable_cores_override = is_env_enabled(value);
             break;
+
+        // TT_METAL_DRAM_KERNEL_SEATS
+        // The only Blackhole DRAM cores metal takes for its kernels, on every chip, as a comma-separated list of
+        // bank:noc seats (a bank's NoC0 seat is its NOC1-endpoint core, its NoC1 seat its free core). Every other
+        // DRAM core is left untouched, for the DRISC service.
+        // Default: unset (metal takes every DRAM core it can program)
+        // Usage: export TT_METAL_DRAM_KERNEL_SEATS=3:1,7:0
+        case EnvVarID::TT_METAL_DRAM_KERNEL_SEATS: {
+            const auto parse_number = [&](std::string_view text, std::string_view seat) {
+                TT_FATAL(
+                    !text.empty() &&
+                        std::all_of(text.begin(), text.end(), [](unsigned char c) { return std::isdigit(c) != 0; }) &&
+                        text.size() <= 4,
+                    "TT_METAL_DRAM_KERNEL_SEATS: '{}' is not a bank:noc seat (in '{}')",
+                    seat,
+                    value);
+                return static_cast<uint32_t>(std::stoul(std::string(text)));
+            };
+            std::string_view rest(value);
+            while (true) {
+                const size_t comma = rest.find(',');
+                const std::string_view seat = rest.substr(0, comma);
+                const size_t colon = seat.find(':');
+                TT_FATAL(
+                    colon != std::string_view::npos,
+                    "TT_METAL_DRAM_KERNEL_SEATS: '{}' is not a bank:noc seat (in '{}')",
+                    seat,
+                    value);
+                const uint32_t bank = parse_number(seat.substr(0, colon), seat);
+                const uint32_t noc = parse_number(seat.substr(colon + 1), seat);
+                TT_FATAL(noc < 2, "TT_METAL_DRAM_KERNEL_SEATS: seat '{}' names NoC {}, not 0 or 1", seat, noc);
+                const std::pair<uint32_t, uint32_t> parsed{bank, noc};
+                TT_FATAL(
+                    std::find(this->dram_kernel_seats.begin(), this->dram_kernel_seats.end(), parsed) ==
+                        this->dram_kernel_seats.end(),
+                    "TT_METAL_DRAM_KERNEL_SEATS: seat '{}' is listed twice (in '{}')",
+                    seat,
+                    value);
+                this->dram_kernel_seats.push_back(parsed);
+                if (comma == std::string_view::npos) {
+                    break;
+                }
+                rest.remove_prefix(comma + 1);
+            }
+            break;
+        }
 
         // TT_METAL_MEASURE_DFB_INIT_TIME
         // Enables rdcycle-based DFB init timing slots in device firmware (Quasar only).
@@ -2083,6 +2151,19 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // Usage: export TT_METAL_ALLOCATOR_MODE_HYBRID=1
         case EnvVarID::TT_METAL_ALLOCATOR_MODE_HYBRID: this->allocator_mode_hybrid = is_env_enabled(value); break;
 
+        // TT_METAL_SOCKET_COOWNERS_MIRROR
+        // Every rank co-owning a mesh builds a matching socket of the same shape in the same order, so lockstep socket
+        // buffers and service-core claims are symmetric across the co-owners. The caller vouches for that.
+        // Accepts exactly 0 or 1.
+        // Default: false
+        // Usage: export TT_METAL_SOCKET_COOWNERS_MIRROR=1
+        case EnvVarID::TT_METAL_SOCKET_COOWNERS_MIRROR: {
+            const std::string_view flag(value);
+            TT_FATAL(flag == "0" || flag == "1", "TT_METAL_SOCKET_COOWNERS_MIRROR must be 0 or 1, got '{}'.", flag);
+            this->socket_coowners_mirror = flag == "1";
+            break;
+        }
+
         // These process-wide settings are parsed together by get_trace_allocation_options(). That snapshot may be
         // initialized before this instance exists and is explicitly touched at the start of the constructor.
         case EnvVarID::TT_METAL_TRACE_ALLOC_TRACKING:
@@ -2090,10 +2171,22 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         case EnvVarID::TT_METAL_TRACE_ALLOC_SKIP_PROGRAM_CACHE: break;
 
         // TT_METAL_SHM_TRACKING_DISABLED
-        // Disable shared memory tracking for tt-smi.
-        // Default: 0 (SHM tracking enabled)
-        // Usage: export TT_METAL_SHM_TRACKING_DISABLED=1
-        case EnvVarID::TT_METAL_SHM_TRACKING_DISABLED: this->shm_tracking_disabled = is_env_enabled(value); break;
+        // Write per-device allocation stats to /dev/shm/tt_device_<chip_unique_id>_memory for memory monitor tools.
+        // Only the exact value 0 enables tracking.
+        // Default: unset (SHM tracking disabled)
+        // Usage: export TT_METAL_SHM_TRACKING_DISABLED=0
+        case EnvVarID::TT_METAL_SHM_TRACKING_DISABLED: {
+            const std::string_view setting(value);
+            this->shm_tracking_disabled = setting != "0";
+            if (setting != "0" && setting != "1") {
+                log_warning(
+                    tt::LogMetal,
+                    "TT_METAL_SHM_TRACKING_DISABLED=\"{}\" is not 0 or 1. SHM tracking stays off. Set it to 0 to "
+                    "turn tracking on.",
+                    setting);
+            }
+            break;
+        }
 
         // TT_METAL_SHM_VERBOSE
         // Enable verbose logging for SHM tracking.
