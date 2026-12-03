@@ -7,6 +7,8 @@
   stills   one sheet: the start picture and the last frame of clips 1, 4 and the last kept clip as the client gets
            them (decoded from <name>.served.mp4), each whole and with 3x crops of the windows. -> stills.png and
            one full-size PNG per column
+  ref      the stills sheet for LightX2V as served, from the chat agent's chain clips 1, 4, 8 (read only)
+           -> stills-lightx2v.png, crop-<window>-lightx2v.png
   page     per clip the served export over its x8 frame difference (page/c<k>-diff.mp4) and index.html with the
            rows, the stills and the videos
 
@@ -29,6 +31,7 @@ FB = W * H * 3 // 2
 WIN = {"sign text": (1150, 300, 192), "leaves": (0, 270, 192), "centre": (576, 288, 192)}   # x, y, side
 PIC = "/home/smarton/chat-int/deploy/monitor/mode_matrix_inputs/ex4/first.jpg"
 FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+LXDIR = "/home/smarton/chat-run/fl/chain8-lx"
 
 
 def clips(root):
@@ -69,27 +72,28 @@ def served_frame(stem, n):
     return Image.fromarray(np.frombuffer(raw, np.uint8).reshape(H, W, 3))
 
 
-def stills(root, res):
+def last_frame(mp4):
+    """The last frame of an mp4, whatever its frame count (the chat's stream clips have 245)."""
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-sseof", "-0.5", "-i", mp4, "-vsync", "0", "-pix_fmt", "rgb24", "-f",
+                          "rawvideo", "-"], capture_output=True, stdin=subprocess.DEVNULL, check=True).stdout
+    return Image.fromarray(np.frombuffer(raw, np.uint8).reshape(-1, H, W, 3)[-1])
+
+
+def sheets(cols, res, tag=""):
     font = ImageFont.truetype(FONT, 22)
-    cl = dict(clips(root))
-    pick = [k for k in (1, 4) if k in cl]
-    if cl and max(cl) not in pick:
-        pick.append(max(cl))
-    cols = [("start picture", Image.open(PIC).convert("RGB").resize((W, H), Image.LANCZOS))]
-    cols += [(f"clip {k} last frame (served)", served_frame(cl[k], N - 1)) for k in pick]
     tw, th, q = 672, 384, 576
     sheet = Image.new("RGB", (tw * len(cols), 30 + th + len(WIN) * (q + 30)), (24, 24, 24))
     dr = ImageDraw.Draw(sheet)
     for i, (name, im) in enumerate(cols):
-        im.save(res / ("still-" + name.split(" (")[0].replace(" ", "-") + ".png"))
+        im.save(res / ("still-" + name.split(" (")[0].replace(" ", "-") + tag + ".png"))
         dr.text((i * tw + 6, 3), name, fill=(255, 255, 255), font=font)
         sheet.paste(im.resize((tw, th), Image.LANCZOS), (i * tw, 30))
         for r, (w, (x0, y0, s)) in enumerate(WIN.items()):
             top = 30 + th + r * (q + 30)
             dr.text((i * tw + 6, top + 3), f"{w} (x {x0}, y {y0}, {s} px, 3x)", fill=(200, 200, 200), font=font)
             sheet.paste(im.crop((x0, y0, x0 + s, y0 + s)).resize((q, q), Image.NEAREST), (i * tw + 48, top + 30))
-    sheet.save(res / "stills.png")
-    print(res / "stills.png", "clips", pick)
+    sheet.save(res / f"stills{tag}.png")
+    print(res / f"stills{tag}.png")
     for r, w in enumerate(WIN):                                    # one strip per window, for a close read
         x0, y0, s = WIN[w]
         strip = Image.new("RGB", (q * len(cols), q + 30), (24, 24, 24))
@@ -97,8 +101,25 @@ def stills(root, res):
         for i, (name, im) in enumerate(cols):
             d2.text((i * q + 6, 3), name, fill=(255, 255, 255), font=font)
             strip.paste(im.crop((x0, y0, x0 + s, y0 + s)).resize((q, q), Image.NEAREST), (i * q, 30))
-        strip.save(res / f"crop-{w.replace(' ', '-')}.png")
-        print(res / f"crop-{w.replace(' ', '-')}.png")
+        strip.save(res / f"crop-{w.replace(' ', '-')}{tag}.png")
+        print(res / f"crop-{w.replace(' ', '-')}{tag}.png")
+
+
+def stills(root, res):
+    cl = dict(clips(root))
+    pick = [k for k in (1, 4) if k in cl]
+    if cl and max(cl) not in pick:
+        pick.append(max(cl))
+    cols = [("start picture", Image.open(PIC).convert("RGB").resize((W, H), Image.LANCZOS))]
+    cols += [(f"HyperFlow 8 clip {k} last frame (served)", served_frame(cl[k], N - 1)) for k in pick]
+    sheets(cols, res)
+
+
+def ref(root, res):
+    """The same sheet for LightX2V as served: the chat agent's chain (read only), clips 1, 4 and 8."""
+    cols = [("start picture", Image.open(PIC).convert("RGB").resize((W, H), Image.LANCZOS))]
+    cols += [(f"LightX2V clip {k} last frame (chat's chain)", last_frame(f"{LXDIR}/c{k}.mp4")) for k in (1, 4, 8)]
+    sheets(cols, res, "-lightx2v")
 
 
 def page(root, res):
@@ -147,7 +168,9 @@ def page(root, res):
          "<h3>Rule (written before any clip)</h3><pre>" + text("RULE.txt") + "</pre>",
          "<h3>D per clip</h3><pre>" + text("d-rows.txt") + "</pre>",
          "<h3>Flicker in the two windows</h3><pre>" + text("flicker.txt") + "</pre>",
-         "<h3>Stills</h3><img src=stills.png>", "<h3>Clips</h3><div class=g>"]
+         "<h3>Stills: HyperFlow 8</h3><img src=stills.png>",
+         "<h3>Stills: LightX2V as served, the chat's chain (for comparison)</h3><img src=stills-lightx2v.png>",
+         "<h3>Clips</h3><div class=g>"]
     h += [f"<div><b>clip {k}</b><br><video src=page/{o.name} controls loop muted preload=metadata></video></div>"
           for k, o in vids]
     h.append("</div>")
@@ -159,7 +182,7 @@ def main():
     root, res, modes = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3:] or ["flicker", "stills", "page"]
     res.mkdir(parents=True, exist_ok=True)
     for m in modes:
-        {"flicker": flicker, "stills": stills, "page": page}[m](root, res)
+        {"flicker": flicker, "stills": stills, "page": page, "ref": ref}[m](root, res)
 
 
 if __name__ == "__main__":
