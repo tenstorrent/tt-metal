@@ -5,7 +5,8 @@
 #include "eth_counters.hpp"
 
 // Own translation unit: the Blackhole and Wormhole firmware headers both define boot_results_t.
-#include "internal/tt-1xx/blackhole/eth_fw_api.h"
+// Found through the SYSTEM include of the Blackhole firmware directory (see impl/CMakeLists.txt).
+#include "eth_fw_api.h"
 
 namespace tt::tt_metal::eth_counters {
 
