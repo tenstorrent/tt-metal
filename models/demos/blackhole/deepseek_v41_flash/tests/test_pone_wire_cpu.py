@@ -884,6 +884,34 @@ def test_compose_env_installs_the_trace_overlap_logger(env, monkeypatch):
     assert got == ["install"]
 
 
+def test_split_log_one_line_per_request(env, monkeypatch):
+    """PONE_WIRE_SPLIT_LOG=1 (coordinator 12-03 ~22:10Z, the g4b_b8_44g resume cost): one "pone wire split" line per request at its end with
+    the bind's host time (and the store's bind stats), the per-chunk parts of the first 3 chunks (ids / store.chunk / input / prefill /
+    Engram, eager or not), the totals and the final part (carries / tail / store finish); off: no line"""
+    import json
+
+    monkeypatch.setenv("PONE_WIRE_SPLIT_LOG", "1")
+    ft, m, p, st, tl, be = mk()
+    lines = []
+    be.log = lines.append
+    pp = pp_of(be)
+    n = 3 * CH + 700
+    serve(pp, 2, "s", toks(8, n))
+    got = [json.loads(x.split("pone wire split: ", 1)[1]) for x in lines if x.startswith("pone wire split: ")]
+    assert len(got) == 1, lines
+    d = got[0]
+    assert d["rid"] == "s" and d["start"] == 0 and d["total"] == n and d["end"] == "final"
+    assert d["n_chunks"] == len(PW.piece_ends(n, be.R, chunk=CH)) and len(d["chunks"]) == 3
+    assert all(k in d["chunks"][0] for k in ("ids", "store_chunk", "input", "prefill", "engram", "eager"))
+    assert d["bind_ms"] >= 0 and "final_carries_ms" in d and "final_tail_ms" in d and "final_store_finish_ms" in d
+    monkeypatch.setenv("PONE_WIRE_SPLIT_LOG", "0")
+    ft, m, p, st, tl, be = mk()
+    lines.clear()
+    be.log = lines.append
+    serve(pp_of(be), 2, "t", toks(8, n))
+    assert not any(x.startswith("pone wire split: ") for x in lines)
+
+
 def test_park_unpark_round_robin_on_one_slot(env, monkeypatch, expect_error):
     """coordinator 12-03 ~17:45Z (sched's Phase B: rr, quantum, MAX_PARTIAL 0, one P slot): B's begin parks the partial A at its chunk end c
     (A's part-A window carries at c through the store = rel7's rings + the switch halos, the store's binding finished, the tail's empty
@@ -1139,6 +1167,7 @@ def test_phase_b_composition_and_resume_ok_from_the_store(env, monkeypatch, expe
     assert (e["DS41_HISTORY_SRC"], e["DS41_INDEX_K_SOURCE"], e["PONE_STORE_RESUME"], e["PONE_STORE_SWITCH_HALO"], e["PONE_TAIL_RESUME_B"]) == (
         "view", "store", "1", "1", "1")  # fmt: skip
     assert (e["PONE_STORE_CARRY_BATCH"], e["PONE_STORE_LOAD_BATCH"], e["PONE_STORE_REBUILD_BATCH"]) == ("1", "1", "1")  # (store 17:00Z)
+    assert e["PONE_WIRE_RESUME_EAGER_CHUNKS"] == "0"  # (pb6 / pb7: traced == eager from h + 1)
     assert PW.check_env(e)
     e2 = {"DSV41_PONE": "1"}
     PW.compose_env(e2, log=lambda s: None)

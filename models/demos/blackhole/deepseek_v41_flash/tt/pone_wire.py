@@ -185,6 +185,12 @@ def composed_flags(environ=None):
                 "1",
                 "Phase B: a resumed zone at the request's start reads the restored decoder carry (tail row 6)",
             ),
+            (
+                "PONE_WIRE_RESUME_EAGER_CHUNKS",
+                "0",
+                "Phase B: a resumed / unparked request's chunks replay from h + 1 (TraceKey.win keys the chunk at h apart; pb6 / pb7 [M .46]: "
+                "traced == eager, 0 mismatches; g4b_b8_44g [M .44]: the eager 2nd piece cost 314 ms of host enqueue)",
+            ),
         ]
     if env.get("DSV41_APC_PAGED", "0") == "1":
         out.append(
@@ -415,6 +421,11 @@ class PoneBackend:
         self.decoder = bool(getattr(p.model, "decoder", None))
         self.req = {}
         self.parked = {}  # (user -> its _Req, P slot given up at a chunk end: park / unpark, coordinator 12-03 ~17:45Z)
+        # PONE_WIRE_SPLIT_LOG=1 (default off): one log line per request (at its end) with the host time of its parts: the store's bind (pages /
+        # table / view rebuild), the APC restore's hooks (seed_history / put_carry / carry_restored / halo_rows), and per chunk (the first
+        # 3 in full) ids / store.chunk / input / prefill_chunk call (traced or eager) / Engram / the final part (carries, tail, store finish)
+        self.split_on = os.environ.get("PONE_WIRE_SPLIT_LOG", "0") == "1"
+        self._splits = {}
         self.last_slot = {}
         self.done = {}
         self.last = {}
@@ -464,11 +475,21 @@ class PoneBackend:
         if total > maxp:
             raise ValueError(f"pone wire: request {rid} has {total} tokens, P is built for {maxp} (P7_P_MAXSEQ)")
         slot = self.free_slots.pop(0)
+        sp = self._sp(u)
+        if sp is not None:
+            sp.clear()
+            sp.update(rid=rid, start=h, total=total, chunks=[], n_chunks=0)
+            st0 = {k: v for k, v in getattr(self.store, "stats", {}).items() if str(k).startswith("host_ms_bind")}
+        t_b = time.perf_counter()
         try:
             self._bind_store(u, h, total, rid)
         except BaseException:
             self.free_slots.insert(0, slot)
             raise
+        if sp is not None:
+            sp["bind_ms"] = round(1e3 * (time.perf_counter() - t_b), 2)
+            st1 = getattr(self.store, "stats", {})
+            sp["bind_store"] = {k: round(float(st1.get(k, 0.0)) - float(st0.get(k, 0.0)), 2) for k in st1 if str(k).startswith("host_ms_bind")}
         self.req[u] = _Req(rid, slot, total, nocommit, start=h)
         self.last_slot[u] = slot  # (the APC's halo hooks read the slot's windows right after the final chunk released it)
         self.stats["requests"] += 1
@@ -535,6 +556,7 @@ class PoneBackend:
             )
         t0 = time.perf_counter()
         ids = self._ids(r, tokens)
+        t_ids = time.perf_counter()
         last = zone_flag(lo, hi, r.total, self.R, start=r.start, carry_from=r.carry_b) if self.decoder else None
         if last is None and r.zone_lo is None:
             r.zone_lo = lo
@@ -559,9 +581,13 @@ class PoneBackend:
         if pt_off:
             rt.ptraces = None
             self.stats["resume_eager_chunks"] = self.stats.get("resume_eager_chunks", 0) + 1
+        why0 = sum(getattr(rt, "ptrace_why", {}).values()) if self.split_on else 0
+        t_pre = time.perf_counter()
         try:
             self.store.chunk(lo, hi, self.csize)
+            t_sc = time.perf_counter()
             inp = self._input(ids, lo, hi)
+            t_in = time.perf_counter()
             rt.keep_last_out = bool(final)
             kw = {"req_ids": ids} if getattr(self.p, "ids_ctx", None) is not None else {}
             rt.prefill_chunk(
@@ -590,8 +616,21 @@ class PoneBackend:
             store_api.install(prev_s)
             if self.tail is not None:
                 tail_api.install(prev_t)
+        t_pc = time.perf_counter()
         if self.engram:
             self._engram(u, ids, lo, hi, vis)
+        t_en = time.perf_counter()
+        sp = self._sp(u)
+        if sp is not None:
+            ms = lambda a, b: round(1e3 * (b - a), 2)  # noqa: E731
+            ch = dict(lo=lo, hi=hi, zone=last is None, eager=pt_off or getattr(rt, "ptraces", None) is None
+                      or sum(getattr(rt, "ptrace_why", {}).values()) > why0,
+                      ids=ms(t0, t_ids), pre=ms(t_ids, t_pre), store_chunk=ms(t_pre, t_sc), input=ms(t_sc, t_in),
+                      prefill=ms(t_in, t_pc), engram=ms(t_pc, t_en))  # fmt: skip
+            sp["n_chunks"] += 1
+            sp["chunks_ms"] = round(sp.get("chunks_ms", 0.0) + ms(t0, t_en), 2)
+            if len(sp["chunks"]) < 3:
+                sp["chunks"].append(ch)
         r.pos = hi
         r.chunks += 1
         r.eager_left = max(0, r.eager_left - 1)
@@ -691,6 +730,8 @@ class PoneBackend:
         rt = self.p.runtime
         try:
             self.carries(u, r)
+            self._sp_add(u, "final_carries_ms", t0)
+            t_t = time.perf_counter()
             res = (None, None)
             if self.tail is not None:
                 # (the chunk holding position n - 1: P's last layer output kept by keep_last_out; want_logits of the final chunk.
@@ -698,10 +739,14 @@ class PoneBackend:
                 self.tail.req["want_logits"] = bool(want_logits)
                 res = self.tail.finish(rt.last_out, r.last_lo)
                 r.tail_bound = False
+            self._sp_add(u, "final_tail_ms", t_t)
+            t_f = time.perf_counter()
             sstats = self.store.finish()
+            self._sp_add(u, "final_store_finish_ms", t_f)
         finally:
             rt.keep_last_out = False
             self._drop_last_out()
+        self._sp_flush(u, "final")
         self._release(u, r)
         self.stats["host_ms_final"] += 1e3 * (time.perf_counter() - t0)
         self.last = dict(user=u, rid=r.rid, total=r.total, chunks=r.chunks, zone_lo=r.zone_lo, store=sstats,
@@ -782,6 +827,7 @@ class PoneBackend:
                 self.free_slots.append(r.slot)
                 self.free_slots.sort()
         self.parked[u] = r
+        self._sp_add(u, "park_ms", t0)
         self.stats["parks"] = self.stats.get("parks", 0) + 1
         self.stats["host_ms_park"] = self.stats.get("host_ms_park", 0.0) + 1e3 * (time.perf_counter() - t0)
         self.log(f"pone wire: parked user {u} (request {r.rid}) at {r.pos} of {r.total}")
@@ -833,8 +879,25 @@ class PoneBackend:
             self.drop(u)
             raise
         r.eager_left = int(os.environ.get("PONE_WIRE_RESUME_EAGER_CHUNKS", "2"))
+        self._sp_add(u, "unpark_ms", t0)
         self.stats["unparks"] = self.stats.get("unparks", 0) + 1
         self.stats["host_ms_unpark"] = self.stats.get("host_ms_unpark", 0.0) + 1e3 * (time.perf_counter() - t0)
+
+    def _sp(self, u):
+        return self._splits.setdefault(int(u), {"chunks": [], "n_chunks": 0}) if self.split_on else None
+
+    def _sp_add(self, u, key, t0):
+        d = self._sp(u)
+        if d is not None:
+            d[key] = round(d.get(key, 0.0) + 1e3 * (time.perf_counter() - t0), 2)
+
+    def _sp_flush(self, u, why):
+        d = self._splits.pop(int(u), None) if self.split_on else None
+        if d is not None:
+            import json
+
+            d["end"] = why
+            self.log("pone wire split: " + json.dumps(d, default=str))
 
     def _drop_halos(self, u):
         """store 17:25Z (a latent wrong output): a user's switch halos never outlive its request (finish, abort, preempt: every _release;
@@ -883,10 +946,12 @@ class PoneBackend:
             self.parked.pop(u)
             self.stats["aborts"] += 1
             self._drop_halos(u)
+            self._sp_flush(u, "abort (parked)")
             return
         r = self.req.get(u)
         if r is None:
             return
+        self._sp_flush(u, "abort")
         self.stats["aborts"] += 1
         try:
             if r.tail_bound and self.tail is not None:
@@ -951,14 +1016,22 @@ class PoneBackend:
 
     def seed_history(self, user, tokens, h, image_spans=None, sentinel=None):
         """row 8: P's slot id history [0, h) from the request's tokens (the Engram tails of the chunk at h)"""
-        return self.p.seed_history(self._req_of(user).slot, tokens, int(h), image_spans, sentinel)
+        t0 = time.perf_counter()
+        try:
+            return self.p.seed_history(self._req_of(user).slot, tokens, int(h), image_spans, sentinel)
+        finally:
+            self._sp_add(user, "seed_history_ms", t0)
 
     def put_carry(self, user, layer, rows, end):
         """row 4: a layer's window rows [end - 128, end) (natural order) -> the bound user's rings"""
         b = getattr(self.store, "binding", None)
         if b is not None and int(b.user) != int(user):
             raise RuntimeError(f"pone wire: put_carry for user {user}, the store is bound to user {b.user}")
-        return self.p.put_carry(self.store, int(layer), rows, int(end))
+        t0 = time.perf_counter()
+        try:
+            return self.p.put_carry(self.store, int(layer), rows, int(end))
+        finally:
+            self._sp_add(user, "put_carry_ms", t0)
 
     # ---- the APC's halo hooks (apc A-9 row 1, state/pone_apc_to_wire.md: no halo record = no hit at that block; pb3 [M .32]: without
     # them every turn-2 lookup missed, "halo records 0 taps 0 (missed 8)"): d_p tt/halo_tap over the user's P slot's window caches
@@ -979,6 +1052,7 @@ class PoneBackend:
         carry): halo_tap's wc.carry."""
         from models.demos.deepseek_v41_flash_d_p.tt import halo_tap, store_api
 
+        t0 = time.perf_counter()
         wins, at = self._windows_of(user), int(at)
         out, other = {}, []
         for L in layers:
@@ -991,6 +1065,7 @@ class PoneBackend:
                 other.append(int(L))
         if other:
             out.update(halo_tap.rows(wins, at, other))
+        self._sp_add(user, "halo_rows_ms", t0)
         return {int(L): out[int(L)] for L in layers}
 
     def free_rows(self, user, got):
@@ -1013,10 +1088,12 @@ class PoneBackend:
         layers 20-39) also records carry_from = h on the request, so tail's zone_flag accepts a zone at the request's start (row 6)
         """
         r = self._req_of(user)
+        t0 = time.perf_counter()
         if rows is not None:
             out = self.p.carry_restored(self.store, r.slot, part, int(h), layers, rows)
         else:
             out = self.p.carry_restored(self.store, r.slot, part, int(h), layers)
+        self._sp_add(user, f"carry_restored_{part}_ms", t0)
         if str(part) == "B":
             r.carry_b = int(h)
         return out
