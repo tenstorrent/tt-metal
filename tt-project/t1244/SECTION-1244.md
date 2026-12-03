@@ -60,7 +60,8 @@ Why each misses:
   -4.2 levels, spread by up to +9%, saturation by up to +8%), because a reference that moves with the stream lets the drift through.
 - (b2) reset when far. One frame misses: C7 gets the full match to the frame ending clip 6 (offset +2.9, gains 1.00 and 1.02) and its
   share under 24 moves by -3.2 points against the band's 3. On the other 11 of 13 frames it does no tone match at all (the full match
-  to the current reference would need 1.6 to 9.6 times the cap), so on ex6 it is the level step alone almost everywhere. Level 0.85
+  to the current reference would need 1.6 to 9.6 times the cap), so on ex6 it is the level step alone almost everywhere, and that step
+  only lowers: on 6 of the 13 frames (detail already under 0.85) it would feed the frame exactly as it came back, as served does. Level 0.85
   alone did not hold on ex4 (clip 8 D 1.68, tone climbs like as served's: table T), so a render of (b2) on ex6 would most likely show
   as served's tone runaway (B: saturation 119 -> 138, under 24 9.2% -> 17.6%). That is a prediction, not a result.
 - How tight F1 is: on ex4, where the pick holds over 16 clips, the pick's own tone step leaves F1's bands on 1 of the 7 kept frames (the
