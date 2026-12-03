@@ -70,6 +70,40 @@ FORCE_INLINE void write_row(
 #endif
 }
 
+// The read twin of write_row for an output-shaped tensor (the residual, a full gate; trow 0 of a broadcast gate row):
+// block slot n of tile row `trow` lands at l1 + n * tile_bytes from the SAME column the output writer writes slot n to
+// (bank_perm slot order under GM_BANK_PERM, `stride` apart on the bank-local split) -- the one column map of every
+// per-column epilogue read (op_design.md, Mechanism caps: epilogue column map). Slots >= cols are left untouched.
+template <typename Acc>
+FORCE_INLINE void read_row(
+    const Acc& acc,
+    uint32_t n_tiles,
+    uint32_t tile_bytes,
+    uint32_t l1,
+    uint32_t trow,
+    uint32_t col0,
+    uint32_t cols,
+    uint32_t stride = 1) {
+#ifdef GM_ABLATE_RES
+    return;  // perf tooling (host ABLATE_DEFINES): the residual / gate reads are stubbed, every handshake kept
+#endif
+#if GM_BANK_PERM
+    (void)stride;
+    {
+        const uint32_t row_page = trow * n_tiles;
+        bank_perm::for_out_tiles(col0, cols, [&](uint32_t slot, uint32_t col) {
+            noc_async_read(acc.get_noc_addr(row_page + col), l1 + slot * tile_bytes, tile_bytes);
+        });
+        return;
+    }
+#endif
+    const uint32_t page = trow * n_tiles + col0;
+    for (uint32_t n = 0; n < cols; ++n) {
+        noc_async_read(acc.get_noc_addr(page + n * stride), l1, tile_bytes);
+        l1 += tile_bytes;
+    }
+}
+
 // Chunked finish (Perf 1 round 1, kw::matmul_accumulate_chunked): one drained group of `units` output column units
 // (unit u = output column col0 + u: block rows 0 .. rows-1, packed `tile_bytes` apart, at base + u * unit_bytes mod the
 // ring: a group may wrap, a unit never does),

@@ -3,26 +3,30 @@
 
 """gen_dit_minimal_matmul_addcmul_fused program descriptor -- the interleaved regimes of op_design.md (Blocking Model).
 
+    out = residual + scalar * (A @ B + bias) * gate
+
 Host side of the blocking scheme:
   * choose_split()    -- the core-assignment knob: logical (grid_m, grid_n) factorization of the folded output
                          (every leading dim of A folds into M). Every candidate is blocked (choose_blocking) and
-                         ranked by its estimated time (split_cost: max of the padded K-walk, the DRAM stream and
-                         the busiest core's reads / writes), then aggregate read traffic, W, cores.
+                         ranked by its estimated time (split_cost: max of the padded K-walk + epilogue, the DRAM
+                         stream (A, B, the residual, the gate, the output) and the busiest core's reads / writes).
   * choose_blocking() -- the extent knobs (block_m_tiles, block_n_tiles, block_k_tiles / num_k_blocks /
-                         last_block_k_tiles), solved coarsest-first against the L1 budget (steps S1..S4), plus the
-                         derived output subblock (sb_h, sb_w) and the buffer-depth knobs.
+                         last_block_k_tiles), solved coarsest-first against the L1 budget (steps S1..S4), the derived
+                         output subblock (sb_h, sb_w), the buffer-depth knobs, and S5: residual_rows (the residual /
+                         full-gate rows held in L1, prefetched during the K-walk).
 Every CB page count, kernel loop trip count and grid size below derives from those knobs; each knob is defined
 once and handed to the kernels as a CT / RT arg.
 
 Regimes (all one program shape: reader / compute / writer, the same CBs; the mode predicates pick the data
-movement):
+movement). The epilogue is the same in every regime: one fused pass per block on the core that owns it.
   R1   interleaved_out_split       every core reads its own A rows and B columns (operand_mode 0); residency
                                    variants act_resident / weight_resident; R1e = R1's M-only split with B
-                                   multicast per rectangle (r1_b_mcast) and the A in-flight cap.
+                                   (+ the bias / broadcast-gate rows) multicast per rectangle and the A in-flight cap.
   R1a  interleaved_2d_mcast        A multicast along row lines, B down column lines (operand_mode 1): fixed
-                                   staggered injectors (+ prefetch), or the split lines (A line on the writer).
+                                   staggered injectors (+ prefetch), or the split lines (A line on the writer);
+                                   R1g its B-resident M-block walk.
   R1b  interleaved_stream_mcast_a  1-D N split: the writer broadcasts A, every core streams its B (operand_mode 2);
-                                   R1b-bank: bank-run placement (+ the swiglu partner exchange).
+                                   R1b-bank: bank-run placement.
 """
 
 from __future__ import annotations
@@ -34,8 +38,6 @@ from pathlib import Path
 
 import ttnn
 
-from .unary_sfpu import sfpu_defines
-
 KERNEL_DIR = Path(__file__).parent / "kernels"
 
 TILE = 32
@@ -44,52 +46,33 @@ TILE = 32
 CB_ACT_TILES = 0  # A K-blocks, reader (R1a split lines / R1b: writer) -> compute
 CB_WEIGHT_TILES = 1  # B K-blocks, reader -> compute
 CB_BIAS_ROW = 2  # bias N-block row, reader -> compute, one per block
+CB_GATE_ROW = 3  # broadcast gate N-block row, reader -> compute, one per block (broadcast gate only)
+CB_RESIDUAL_TILES = 4  # residual tile rows (block_n tiles each), reader -> compute, streamed per block
+CB_GATE_TILES = 5  # full-gate tile rows, in lockstep with the residual (full gate only)
 # R1a split lines (Refinement 16): one K-block staging buffer per line stream, raw scratch of ONE RISC (no CB protocol):
 # the injector reads its next turn there, then multicasts it into the line's ring slot.
 CB_ACT_STAGE = 6  # A row line, writer
 CB_WEIGHT_STAGE = 7  # B column line, reader
 CB_OUTPUT_TILES = 16  # output row groups, compute -> writer
-CB_PARTIALS = 24  # K-accumulator (packer L1 acc), compute -> compute; num_k_blocks > 1 or an epilogue pass
-CB_XCHG = 25  # swiglu partner exchange: the up partner's accumulated up block (partials format), NoC -> compute
-
-# ---- Epilogue (compile-time args shared by reader and compute) ----
-# `epilogue` is the host's name for the fused pass after the K-walk: "none", or "+"-joined parts -- an optional "bias"
-# then an optional activation ("silu", "gelu" (exact erf), "swiglu"): "bias", "silu", "bias+gelu", "bias+swiglu", ...
-# (make_epilogue). The kernels take it as two CT args: `has_bias` and the activation code (op_design.md, Realization #3).
-# "unary": any other activation the stock API takes, as the generic SFPU epilogue (kernels/unary_sfpu_act.hpp; the
-# host's unary_sfpu.sfpu_defines -- a port of ttnn's unary get_defines -- names it). Always an epilogue pass.
-ACTIVATIONS = {"none": 0, "silu": 1, "gelu": 2, "swiglu": 3, "unary": 4}
-
-
-def make_epilogue(has_bias, activation="none"):
-    parts = (["bias"] if has_bias else []) + ([activation] if activation != "none" else [])
-    return "+".join(parts) or "none"
-
-
-def _epi_activation(epilogue):
-    acts = [p for p in epilogue.split("+") if p not in ("bias", "none")]
-    assert len(acts) <= 1 and all(p in ACTIVATIONS for p in acts), epilogue
-    return acts[0] if acts else "none"
-
-
-def _act_code(epilogue):
-    return ACTIVATIONS[_epi_activation(epilogue)]
-
-
-def _has_bias(epilogue):
-    return int("bias" in epilogue.split("+"))
-
+CB_PARTIALS = 24  # K-accumulator (packer L1 acc), compute -> compute; always (the epilogue reads the whole block)
 
 # ---- Buffer-depth knobs ----
 DEPTH_ACT = 2  # A K-blocks in flight
 DEPTH_WEIGHT = 2  # B K-blocks in flight
 DEPTH_OUT = 2  # output row groups in flight
-# Epilogue chain DEST lanes per acquire (eltwise_chain block_size; the chain clamps it to DEST).
+# The residual / full-gate stream's minimum depth in row groups: ADDCMUL_MIN_ROWS = DEPTH_ADDCMUL * sb_h tile rows
+# (the epilogue consumes row group g while the reader lands g + 1); S5 raises it into the leftover L1.
+DEPTH_ADDCMUL = 2
+# Epilogue chain DEST lanes per acquire (eltwise_chain block_size; the chain clamps it to DEST and to 1 lane for its
+# streaming inputs). Upper bound only.
 EPILOGUE_BLOCK_TILES = 4
-# swiglu silu precision knob: the fp32-precision sigmoid (exp polynomial + Newton reciprocal per row)
-# made the epilogue SFPU-bound. With a non-fp32 output the bf16-precision sigmoid is enough (the output
-# rounding dominates); a float32 output always keeps the fp32 sigmoid.
-SWIGLU_FAST_SILU = True
+# Split-ranking price of the fused epilogue per output tile (one FPU bias add / copy, the gate and residual unpacks,
+# one SFPU Addcmul, one pack, at one DEST lane under fp32 half-sync). Calibrated from an epilogue-only ablation
+# (CKL_ELTWISE_CHAIN_SKIP_COMPUTE on vs off).
+EPILOGUE_CYCLES_PER_TILE = 300
+# The reader's non-blocking residual prefetch: at most this many residual (+ full gate) tile rows issued after each
+# K delivery, into free slots only (a K delivery never waits on residual space).
+PREFETCH_ROWS_PER_DELIVERY = 1
 
 # ---- Blocking knobs ----
 BLOCK_K_FLOOR = 8  # smallest K-block the solve accepts (clamped to tensor_k_tiles)
@@ -148,39 +131,6 @@ R1A_SPLIT_RAMP = True
 R1A_LINE_WINDOW = 2
 # ... and at round 0 a later turn spreads its share over this many extra rounds (round 0's own read stays ahead).
 R1A_LINE_STARTUP_SHARE = 1
-# Epilogue-none K-walk (Refinement 11 -> Perf 1 round 1). The chunked finish (kw::matmul_accumulate_chunked,
-# perf_experiments/out_tail_overlap): an epilogue-none multi-K-block raw K-walk accumulates its block chunk-major in
-# cb_partials and walks its last two K deliveries column chunk by column chunk, so each final chunk's output (output
-# column units, chunk_finish_out_pages) leaves while the rest of the block multiplies -- instead of the whole block's
-# output trailing the walk. It is the walk of every R1, R1a split-lines and R1b epilogue-none multi-K-block walk the raw
-# K-walk expresses, with no cost gate. Measured (whole op, on top of the mixed-width subblocks): Qwen M = 512 down /
-# qkvg 80.8 -> 78.0 / 68.7 -> 66.4 us, M = 1024 in_proj 111.7 -> 103.4 us, text-encoder qkv / o_proj / down
-# 93.4 -> 87.1 / 69.8 -> 65.5 / 431.9 -> 398.2 us, gate_up M = 512 142.9 -> 141.0 (flat), R1b 357.0 -> 347.6.
-# On R1 / R1a the K schedule moves the ragged remainder right after the head ramp (GM_TAIL_FULL) so the last two
-# deliveries are whole K-blocks; R1b keeps its schedule (its writer's A stream walks nominal K-blocks).
-# CARVE-OUT (measured material regression): R1a with FIXED lines (operand_mode 1, not r1a_split -- the reader injects
-# both operands on NoC0) keeps the row-major walk below: the chunked finish measured +4..+11% there (Qwen M = 1024 /
-# 2048 / 4096 o_proj, in_proj, down, qkvg, gate_up: 69.9 -> 75.9, 206.6 -> 215.0, 425.8 -> 448.3, 225.6 -> 249.7,
-# 189.6 -> 210.1, 855.5 -> 890.8 us; FLUX single-block proj_out 1401.6 -> 1482.6 us), its data-movement-only time up
-# 196 -> 217 us on 2048x4352x5120: the early output writes contend with the injectors' operand reads.
-# Carved-out walk (Refinement 11 / tournament 2): NONE_RAW_WALK runs an epilogue-none multi-K-block walk with 1 x sb_w
-# subblocks on the raw K-walk with the row-group streamed copy (stream_out) instead of matmul_block<Out>'s last-K-block
-# reload, gated to compute-bound splits (split_cost's K-walk >= NONE_RAW_WALK_MIN_RATIO x every other term: on
-# data-movement-bound walks the copy tail measured 2-4% slower). NONE_RAW_WALK = False (debug tooling,
-# test_gen_dit_minimal_matmul_addcmul_fused_dest16_debug.py) puts every epilogue-none walk on the helper, the chunked finish included.
-NONE_RAW_WALK = True
-NONE_RAW_WALK_MIN_RATIO = 1.25
-# Precision knob, 16-bit DEST only (GM_DEST16_NO_RELOAD, kernels/gen_dit_minimal_matmul_addcmul_fused_compute.cpp): a multi-K-block walk
-# never reloads its partials into DEST. matmul_block<Out> reloads them on the last K-block and keeps accumulating in
-# DEST -- bit-identical to ONE in-DEST chain over all of K, so DEST16_BLOCK_K_MAX does not bound the chain there, and
-# a 16-bit DEST add rounds ties away from zero (a magnitude bias that grows with the running sum; bfp8 operands, with
-# few significant bits, tie often). True: every K-block folds into cb_partials by packer L1 accumulation -- the raw
-# walk wherever it is expressible (the chunked finish), else matmul_block<Interm> + an
-# identity copy; silu / gelu without bias run as the epilogue chain instead of the folded Out-pack activation.
-# Measured (16-bit DEST, rel-RMSE vs torch): bf8b 512^3 bfp8 out HiFi2 / HiFi4 0.0221 -> 0.0176, bf16 512^3 HiFi2
-# 0.0101 -> 0.0072, bf8b silu 512^3 0.0275 -> 0.0219; device time qwen gate_up / out_proj acc16 -6% / -3%, the
-# 2048x4096x2048 acc16 walks (already raw) unchanged. fp32 DEST: no define, kernels and outputs unchanged.
-DEST16_NO_RELOAD = True
 # Operand residency knob (Refinement 8). A per-core walk that is ONE block with ONE K-block that K cannot
 # split (S1, K < SINGLE_WALK_K_BLOCKS * BLOCK_K_FLOOR: short-K shapes, whose output is many times their
 # inputs, so the output write stream binds) reads its whole A and B before compute starts, and the
@@ -305,8 +255,8 @@ SUBBLOCK_MIN_UNPACK = False
 # that the subblock width does not divide with ceil(block_n / sb_w) 1-row subblocks whose widths differ by at most one
 # (25 / 4 -> 4 4 4 4 3 3 3, kw::NSplit), so choose_subblock also offers (1, w) for a w that does not divide block_n,
 # priced per width (blk_tile_k_cycles). Measured: Qwen gate_up 512x5120x8704 8x10 2x28 157.8 -> 8x11 2x25 144.3 us
-# (compute-only 112.7 -> 101.2 us). Carve-outs (cannot): a bias epilogue (add_bias_bcast_rows' BiasAddShape needs a
-# dividing subblock), operand-resident / R1g / R1e walks (helper walk), and subblocks taller than one row.
+# (compute-only 112.7 -> 101.2 us). Carve-outs (cannot):
+# operand-resident / R1g / R1e walks (helper walk), and subblocks taller than one row.
 Q_N_MAX = 4  # subblock quantum on core_n_tiles (a 4-tile subblock always exists)
 # Core-assignment knob: a factorization whose per-core output tiles W are within (1 + GRID_W_SLACK)
 # of the best W competes on aggregate DRAM read traffic (R summed over the used cores). R1 has no
@@ -431,31 +381,9 @@ BANK_LOCAL_PLACEMENT = "row"
 # Grid rows of the bank-local split (its rectangle is the first rows): None = the whole grid (with "row" placement
 # every row either homes a bank or fills in for the most loaded one); an int pins a band of the first rows.
 BANK_LOCAL_ROWS = None
-# swiglu under the bank-local split with (gate, up) PAIR units (BANK_LOCAL_SWIGLU_XCHG off). A (gate, up) pair's two
-# tiles live in banks 2s and 2s + 1, whose home rows differ, so half of every core's bytes cross grid rows: Qwen3.8 M = 128 gate_up B alone 76 us (home rows only) /
-# 100 us (filled) vs 93 us flat, the whole op 101 / 111 vs 109 us; FLUX FF1 667 vs 631 us. False: swiglu keeps the
-# flat R1b split.
-BANK_LOCAL_SWIGLU = False
 # "row" placement: True = every core of no home row joins the most loaded class (by units per core), nearest its
 # homes; False = home rows only (the other cores idle).
 BANK_LOCAL_ROW_FILL = True
-# swiglu under the bank-local split with a gate / up PARTNER EXCHANGE (tournament 2, t2p2_swiglu_bank_exchange): the
-# split's unit is one B column (8 classes, every core streams ONE bank on its home row, as the non-swiglu split), so a
-# core owns gate columns (even banks) or up columns (odd banks). After the K-walk an up core ships its accumulated up
-# block (cb_partials: the K-accumulated value in the partials format, fp32 under fp32_dest_acc_en) to the gate
-# core(s) owning the matching gate columns (writer RISC, NoC writes into their CB_XCHG + a semaphore handshake); the
-# gate core runs the swiglu epilogue on (its partials, CB_XCHG) and writes the output. True: every swiglu cell the
-# bank split can express takes it; False: BANK_LOCAL_SWIGLU decides (pair units).
-BANK_LOCAL_SWIGLU_XCHG = True
-# The exchange's output rows: True = shared (an even block_m: the gate core keeps rows [0, block_m / 2) and sends the
-# rest of its gate tiles to the up core, which keeps rows [block_m / 2, block_m): both halves of the epilogue and of
-# the exchange run in parallel); False = one-sided (the up core ships its whole block, the gate core runs every row).
-BANK_LOCAL_SWIGLU_XCHG_SPLIT = True
-# The swiglu cells that take the exchange split. "r1b" (measured): the cells whose own choice is an R1b walk -- the flat
-# 1-D N split it replaces (Qwen3.8 M = 128 gate_up 108.8 -> 69.1 us, M = 256 138.7 -> 102.2, M = 32 96.5 -> 75.2, FLUX
-# FF1 623.7 -> 524.0). "all": also the R1a cells -- the split cost model ranks the bank split ahead there but it loses
-# (Qwen3.8 M = 512 gate_up R1a 156.2 us -> 206.1 us: every core streams all 16 A rows).
-BANK_LOCAL_SWIGLU_XCHG_SCOPE = "r1b"
 # Split-ranking prices of the bank-local split: its B stream's DRAM rate (bank runs: ~460 GB/s at 1.35 GHz) and
 # its A injector (one rectangle: each A byte is multicast once) in streamed-byte equivalents (cf. ACT_STREAM_*).
 BANK_LOCAL_DRAM_BYTES_PER_CYCLE = 330
@@ -538,8 +466,8 @@ def _divisors(x):
 @dataclass(frozen=True)
 class Geometry:
     tensor_m_tiles: int  # lead * img_m_tiles: every leading slice of A tile-padded on its own, folded into M
-    tensor_k_tiles: int  # sum over A's segments of ceil(K_i / 32)
-    tensor_n_tiles: int
+    tensor_k_tiles: int  # ceil(K / 32)
+    tensor_n_tiles: int  # ceil(N / 32): B's, the residual's, the gate's and the output's tile columns
     out_n_tiles: int
     a_tile_bytes: int
     b_tile_bytes: int
@@ -548,34 +476,38 @@ class Geometry:
     p_dtype: object
     dest_limit: int
     block_k_cap: int  # longest in-DEST K chain (DEST16_BLOCK_K_MAX with 16-bit DEST, else all of K)
-    epilogue: str = "none"
+    has_bias: bool = False
     row_tile_bytes: int = 0  # bias tile bytes, else 0
+    gate_full: bool = False  # the gate holds the residual's rows (else one broadcast row)
+    r_tile_bytes: int = 0  # residual tile bytes (B's dtype by contract)
+    g_tile_bytes: int = 0  # gate tile bytes
     a_in_l1: bool = False  # operand A / B is an L1 tensor (split ranking: L1_READ_COST)
     b_in_l1: bool = False
     out_in_l1: bool = False  # the output is an L1 tensor (Refinement 19: its writes load the NoC, not DRAM)
+    r_in_l1: bool = False  # the residual / gate is an L1 tensor
+    g_in_l1: bool = False
     fidelity_phases: int = 4  # math fidelity passes per tile-K (split_cost); LoFi 1 .. HiFi4 4
     # Refinement 15: DRAM banks of an interleaved DRAM B whose aligned page is exactly its tile (consecutive pages
     # of a bank are contiguous: the bank-local stream can read bank runs), else 0.
     b_banks: int = 0
     bank_home: tuple = ()  # per DRAM bank: its optimal NoC0 reader (x, y) (bank-local placement)
-    # BANK_LOCAL_SWIGLU_XCHG: swiglu on one-column bank units (gate and up columns on different cores, exchanged)
-    xchg: bool = False
-    # SPLIT_TRAILING_OUTPUT (Refinement 4): the split ranking prices the last block's trailing output (plan() sets it
-    # from prices_trailing_output: it needs the grid and the L1 budget).
+    # SPLIT_TRAILING_OUTPUT: the split ranking prices the last block's trailing output and the residual rows not
+    # prefetched during the walk (always on for this op: plan() sets it).
     price_trailing_output: bool = False
 
     @property
-    def swiglu(self):
-        return _epi_activation(self.epilogue) == "swiglu"
+    def q_n_min(self):
+        return 1
 
     @property
-    def q_n_min(self):
-        # swiglu: whole (gate, up) tile pairs per core and per block (N % 64 == 0 makes Nt even).
-        return 2 if self.swiglu and not self.xchg else 1
+    def row_bytes_per_col(self):
+        """Bytes of one residual (+ full gate) tile column of one tile row (the S5 / trailing-traffic unit)."""
+        return self.r_tile_bytes + (self.g_tile_bytes if self.gate_full else 0)
 
-    def out_block_n(self, block_n_tiles):
-        # xchg: a gate core's block is all gate columns, one output column each
-        return block_n_tiles // 2 if self.swiglu and not self.xchg else block_n_tiles
+    @property
+    def rows_tile_bytes(self):
+        """Bytes per column of the per-block row operands (bias row, broadcast gate row)."""
+        return self.row_tile_bytes + (0 if self.gate_full else self.g_tile_bytes)
 
 
 @dataclass(frozen=True)
@@ -612,7 +544,6 @@ class Blocking:
     last_block_k_tiles: int
     sb_h: int
     sb_w: int
-    epilogue: str = "none"
     # B read once per core and retained across its M-blocks (RESIDENT_SPLIT_BLOCKS); needs one K-block and the
     # core's whole column range in one N-block.
     weight_resident: bool = False
@@ -630,6 +561,9 @@ class Blocking:
     line_staging: bool = False
     # R1g (Refinement 4, _r1g_blocking): the B-resident R1a M-block walk whose output streams across the walk.
     r1g: bool = False
+    # S5: residual (+ full gate) tile rows held in cb_residual_tiles / cb_gate_tiles (0 = not solved yet: the
+    # ADDCMUL_MIN_ROWS minimum); residual_rows >= block_m means the whole block is prefetched during the K-walk.
+    residual_rows: int = 0
 
     # One K-block of each operand and one output block, in tiles: the single source for every CB page count, the
     # staging price and the kernels' per-K-block push / pop counts derived from the extents above.
@@ -652,17 +586,13 @@ class Blocking:
         return (self.sb_w >= self.sb_h or self.sb_w == 1) and not (self.weight_resident or self.act_resident)
 
     @property
-    def epilogue_pass(self):
-        # A fused pass after the K-walk reads the block from cb_partials (bias, swiglu, and silu / gelu on the raw walk);
-        # silu / gelu without bias on the helper walk ride matmul_block's last-K-block pack instead (no pass).
-        has_bias, act = _has_bias(self.epilogue), _epi_activation(self.epilogue)
-        return bool(has_bias) or act in ("swiglu", "unary") or (act != "none" and self.kwalk_expressible)
+    def min_residual_rows(self):
+        return DEPTH_ADDCMUL * self.sb_h
 
     @property
-    def use_partials(self):
-        # The K-accumulator exists for a multi-K-block walk, and always under an epilogue pass (the
-        # matmul packs its last K-block there for the epilogue to read: LastBlockTarget::Interm).
-        return self.num_k_blocks > 1 or self.epilogue_pass
+    def rows_resident(self):
+        """cb_residual_tiles' capacity in tile rows (S5, at least the ADDCMUL_MIN_ROWS minimum)."""
+        return max(self.residual_rows, self.min_residual_rows)
 
 
 # ---------------------------------------------------------------------------
@@ -678,45 +608,19 @@ _FIDELITY_PHASES = {
 }
 
 
-def _a_list(a):
-    """The A operand(s): one tensor, or [prefix, suffix] read in place as one A along K. The segments share leading
-    dims, M and dtype, so segment 0 stands in for every per-tensor property but the placement (each segment is read
-    through its own accessor when the two are placed apart: _a_suffix_accessor_ct)."""
-    return list(a) if isinstance(a, (list, tuple)) else [a]
-
-
-def _a_suffix_accessor_ct(a_segs):
-    """The suffix segment's TensorAccessorArgs CT args when it is placed apart from the prefix (its accessor args
-    differ: another buffer type, a shard spec), else [] (both read through the prefix's accessor)."""
-    if len(a_segs) < 2:
-        return []
-    prefix = list(ttnn.TensorAccessorArgs(a_segs[0]).get_compile_time_args())
-    suffix = list(ttnn.TensorAccessorArgs(a_segs[1]).get_compile_time_args())
-    return suffix if suffix != prefix else []
-
-
-def _a_segment_table(a_segs):
-    """The reader / A-streaming writer RT segment table (kernels/a_segments.hpp): [kt_0, .., kt_{s-1}, addr_1, ..,
-    addr_{s-1}] for s > 1 segments (kt_i = ceil(K_i / 32): each segment tile-padded on its own), empty for one tensor
-    (segment 0's address is the existing A-address arg)."""
-    if len(a_segs) == 1:
-        return []
-    return [_cdiv(list(t.shape)[-1], TILE) for t in a_segs] + [t.buffer_address() for t in a_segs[1:]]
-
-
-def _geometry(a, b, out, fp32_dest_acc_en, epilogue="none", row=None, math_fidelity=None):
-    a_segs = _a_list(a)
-    a = a_segs[0]
+def _geometry(a, b, out, fp32_dest_acc_en, residual, gate, bias=None, math_fidelity=None):
     a_shape = list(a.shape)
     lead_prod = 1
     for d in a_shape[:-2]:
         lead_prod *= d
     # The leading dims fold into M (B is shared: its leading dims are 1); each image is tile-padded on its own.
     tensor_m_tiles = lead_prod * _cdiv(a_shape[-2], TILE)
-    # Each A segment is tile-padded on its own along K (op_design.md, Tile geometry): sum of per-segment ceils.
-    tensor_k_tiles = sum(_cdiv(list(t.shape)[-1], TILE) for t in a_segs)
+    tensor_k_tiles = _cdiv(a_shape[-1], TILE)
     tensor_n_tiles = _cdiv(list(b.shape)[-1], TILE)
     p_dtype = ttnn.float32 if fp32_dest_acc_en else ttnn.bfloat16
+    gate_shape = list(gate.shape)
+    gate_full = len(gate_shape) >= 2 and gate_shape[-2] != 1
+    in_l1 = lambda t: t.memory_config().buffer_type == ttnn.BufferType.L1
     return Geometry(
         tensor_m_tiles=tensor_m_tiles,
         tensor_k_tiles=tensor_k_tiles,
@@ -729,11 +633,16 @@ def _geometry(a, b, out, fp32_dest_acc_en, epilogue="none", row=None, math_fidel
         p_dtype=p_dtype,
         dest_limit=4 if fp32_dest_acc_en else 8,
         block_k_cap=tensor_k_tiles if fp32_dest_acc_en else min(tensor_k_tiles, DEST16_BLOCK_K_MAX),
-        epilogue=epilogue,
-        row_tile_bytes=ttnn.tile_size(row.dtype) if row is not None else 0,
-        a_in_l1=a.memory_config().buffer_type == ttnn.BufferType.L1,
-        b_in_l1=b.memory_config().buffer_type == ttnn.BufferType.L1,
-        out_in_l1=out.memory_config().buffer_type == ttnn.BufferType.L1,
+        has_bias=bias is not None,
+        row_tile_bytes=ttnn.tile_size(bias.dtype) if bias is not None else 0,
+        gate_full=gate_full,
+        r_tile_bytes=ttnn.tile_size(residual.dtype),
+        g_tile_bytes=ttnn.tile_size(gate.dtype),
+        a_in_l1=in_l1(a),
+        b_in_l1=in_l1(b),
+        out_in_l1=in_l1(out),
+        r_in_l1=in_l1(residual),
+        g_in_l1=in_l1(gate),
         fidelity_phases=_FIDELITY_PHASES.get(math_fidelity, 4),
         b_banks=_bank_run_banks(b),
         bank_home=_bank_homes(b),
@@ -809,16 +718,15 @@ def grid_candidates(geom: Geometry, gx: int, gy: int):
 
 
 def bank_eligible(geom: Geometry):
-    """ACT_STREAM_BANK_LOCAL: B interleaved in DRAM with contiguous bank runs; swiglu only under BANK_LOCAL_SWIGLU
-    (or the partner exchange)."""
-    return ACT_STREAM_BANK_LOCAL and (BANK_LOCAL_SWIGLU or not geom.swiglu or geom.xchg) and geom.b_banks > 0
+    """ACT_STREAM_BANK_LOCAL: B interleaved in DRAM with contiguous bank runs."""
+    return ACT_STREAM_BANK_LOCAL and geom.b_banks > 0
 
 
 def bank_classes(geom: Geometry):
-    """(unit, U, sizes): the bank-local stream's units (one B column, or a swiglu (gate, up) pair of 2) fall in U
-    = banks / unit classes -- unit i is in class i % U, so class u's units are U apart and, for unit = 1, all in
-    bank u (unit = 2: gates in bank 2u, ups in 2u + 1) whenever the row length is a multiple of the banks."""
-    unit = 2 if geom.swiglu and not geom.xchg else 1
+    """(unit, U, sizes): the bank-local stream's units (one B column each) fall in U = banks classes -- unit i is in
+    class i % U, so class u's units are U apart and all in bank u whenever the row length is a multiple of the
+    banks."""
+    unit = 1
     U = geom.b_banks // unit
     n_units = geom.tensor_n_tiles // unit
     return unit, U, [len(range(u, n_units, U)) for u in range(U)]
@@ -950,21 +858,21 @@ def uses_act_stream(geom: Geometry, grid: GridChoice, blk: "Blocking"):
     )
 
 
-def k_head_ramp(blk: "Blocking", mode: int, epilogue: str, split: bool = False):
-    """Perf 2 head ramp (kernels/gen_dit_minimal_matmul_addcmul_fused_kschedule.hpp) -> (ramp, compact_a) for an R1-descriptor walk.
+def k_head_ramp(blk: "Blocking", mode: int, split: bool = False):
+    """Perf 2 head ramp (kernels/gen_dit_minimal_matmul_addcmul_fused_kschedule.hpp) -> (ramp, compact_a) for a walk.
 
     The ramp is the K-walk's delivery schedule wherever it can be expressed. Carve-outs (inexpressible, not
     unmeasured):
       - R1b: the writer's A stream runs its own K loop over nominal K-blocks;
       - residency walks and one-K-block walks: one delivery by construction (a ramp there would introduce
         packer L1 accumulation where K accumulates wholly in DEST -- a precision change, not a speedup);
-      - R1a on the matmul_block helper walk (epilogue none, sb_h > 1): the helper strides A rows by block_k, so A
-        cannot be compacted and a short head delivery still multicasts a full A slot (the ramp's mechanism is
-        gone: measured flat to +2.3%). Not under the split lines (`split`, Refinement 16): there the A slot goes out on
-        its own RISC and the ramp's short head is what lets the first round land early (R1A_SPLIT_RAMP).
-    compact_a: A laid out with the delivery's row stride -- the raw K-walk only (epilogue, 1 x sb_w subblocks).
+      - R1a on the matmul_block helper walk (sb_h > 1): the helper strides A rows by block_k, so A cannot be
+        compacted and a short head delivery still multicasts a full A slot (the ramp's mechanism is gone: measured
+        flat to +2.3%). Not under the split lines (`split`, Refinement 16): there the A slot goes out on its own RISC
+        and the ramp's short head is what lets the first round land early (R1A_SPLIT_RAMP).
+    compact_a: A laid out with the delivery's row stride -- the raw K-walk with 1 x sb_w subblocks only.
     """
-    raw_walk = epilogue != "none" and blk.sb_h == 1 and not (blk.weight_resident or blk.act_resident)
+    raw_walk = blk.sb_h == 1 and not (blk.weight_resident or blk.act_resident)
     if mode == 2 or blk.weight_resident or blk.act_resident or blk.num_k_blocks <= 1:
         return False, False
     if mode == 1 and not raw_walk and not (split and R1A_SPLIT_RAMP):
@@ -972,9 +880,9 @@ def k_head_ramp(blk: "Blocking", mode: int, epilogue: str, split: bool = False):
     return True, raw_walk
 
 
-def _attach_k_head_ramp(readers, compute, blk, mode, epilogue, writer=None):
+def _attach_k_head_ramp(readers, compute, blk, mode, writer=None):
     """`writer`: the split lines' A-line writer (it walks the same deliveries), else None."""
-    ramp, compact_a = k_head_ramp(blk, mode, epilogue, split=writer is not None)
+    ramp, compact_a = k_head_ramp(blk, mode, split=writer is not None)
     if not ramp:
         return
     defs = [("GM_K_RAMP", "1"), ("GM_COMPACT_A", "1" if compact_a else "0")]
@@ -1011,7 +919,7 @@ def r1a_prefetch(geom: Geometry, grid: GridChoice, blk: "Blocking"):
         and mode == 1
         and blk.num_k_blocks > 1
         and not (blk.weight_resident or blk.act_resident)
-        and not k_head_ramp(blk, mode, geom.epilogue)[0]
+        and not k_head_ramp(blk, mode)[0]
         and blk.depth_act == blk.depth_weight >= R1A_PREFETCH_DEPTH  # one ring depth addresses both
     )
 
@@ -1150,9 +1058,28 @@ def split_cost(geom: Geometry, grid: GridChoice, blk: "Blocking"):
     return max(split_cost_terms(geom, grid, blk))
 
 
+def epilogue_traffic(geom: Geometry, grid: GridChoice):
+    """DRAM-equivalent bytes of the epilogue operands: the residual (and a full gate) once -- every tile is read by the
+    core that owns its output tile, under every split -- and the per-block rows (bias, broadcast gate) once per used
+    grid row (split-invariant but for the rows: op_design.md, Traffic ranking)."""
+    tiles = geom.tensor_m_tiles * geom.tensor_n_tiles
+    r_cost = L1_READ_COST if geom.r_in_l1 else 1.0
+    g_cost = L1_READ_COST if geom.g_in_l1 else 1.0
+    out = tiles * geom.r_tile_bytes * r_cost
+    if geom.gate_full:
+        out += tiles * geom.g_tile_bytes * g_cost
+    else:
+        out += grid.grid_m * geom.tensor_n_tiles * geom.g_tile_bytes * g_cost
+    out += grid.grid_m * geom.tensor_n_tiles * geom.row_tile_bytes
+    return out
+
+
 def split_cost_terms(geom: Geometry, grid: GridChoice, blk: "Blocking"):
-    """(K-walk, DRAM stream, busiest core's reads, busiest core's writes) in cycles."""
-    walk = padded_work(grid, blk) * geom.tensor_k_tiles * blk_tile_k_cycles(geom, blk)
+    """(K-walk + epilogue, DRAM stream, busiest core's reads, busiest core's writes) in cycles."""
+    work = padded_work(grid, blk)
+    walk = work * geom.tensor_k_tiles * blk_tile_k_cycles(geom, blk)
+    # The fused epilogue runs on the same TRISCs as the K-walk, once per padded output tile (op_design.md, split cost).
+    walk += work * EPILOGUE_CYCLES_PER_TILE
     if blk.r1g:
         # R1g: every core's first M-block waits for its column line's injector to read the resident slab (one core's
         # read rate), and nothing else overlaps that start: Qwen3.8 out_proj 4096x1536x5120 measured 169 us on 10 x 11
@@ -1160,15 +1087,18 @@ def split_cost_terms(geom: Geometry, grid: GridChoice, blk: "Blocking"):
         walk += _r1g_slab_cycles(geom, grid)
     if geom.price_trailing_output:
         # The last block's output streams out only after the walk (every core's at once, at the DRAM rate): the whole
-        # region for a one-block K-walk, one row group for R1g.
+        # region for a one-block K-walk, one row group for R1g -- plus the rows of its residual (and full gate) that
+        # were not prefetched during the walk (S5: residual_rows).
         cores = grid.grid_m * grid.grid_n
-        last_out = blk.block_m_tiles * geom.out_block_n(blk.block_n_tiles) * geom.o_tile_bytes * cores
-        walk += last_out * (L1_READ_COST if geom.out_in_l1 else 1.0) / DRAM_BYTES_PER_CYCLE
+        last_out = blk.block_m_tiles * blk.block_n_tiles * geom.o_tile_bytes * cores
+        trailing = last_out * (L1_READ_COST if geom.out_in_l1 else 1.0)
+        trailing += max(0, blk.block_m_tiles - blk.rows_resident) * blk.block_n_tiles * geom.row_bytes_per_col * cores
+        walk += trailing / DRAM_BYTES_PER_CYCLE
     out_bytes = geom.tensor_m_tiles * geom.out_n_tiles * geom.o_tile_bytes
     if geom.out_in_l1:
         out_bytes *= L1_READ_COST  # Refinement 19: an L1 output's writes only load the NoC (as L1 operand reads)
     rate = BANK_LOCAL_DRAM_BYTES_PER_CYCLE if grid.placement == "bank" else DRAM_BYTES_PER_CYCLE
-    dram = (read_traffic(geom, grid, blk) + out_bytes) / rate
+    dram = (read_traffic(geom, grid, blk) + out_bytes + epilogue_traffic(geom, grid)) / rate
     # The busiest reading core: R1 reads its own A (once per N-block) and B (once per M-block); an R1a line
     # injector reads + multicasts one of them for its line; R1b's injector is priced inside read_traffic.
     nb_m = 1 if blk.weight_resident else _cdiv(grid.core_m_tiles, blk.block_m_tiles)
@@ -1179,16 +1109,21 @@ def split_cost_terms(geom: Geometry, grid: GridChoice, blk: "Blocking"):
     core_bytes = max(a_core, b_core) if mode == 1 else (0 if mode == 2 else a_core + b_core)
     # (R1_B_MCAST: the group's injector still reads its own A and all of B -- one core's DRAM rate: 64 cores of
     # ASPP 1x1 2048x2048x256 with a 557 KB B ran 35.5 us against 28.5 on its R1a split.)
+    # Every core reads its own region's residual (and full gate) tiles.
+    core_bytes += grid.core_m_tiles * grid.core_n_tiles * geom.row_bytes_per_col
     core_cycles = core_bytes / CORE_READ_BYTES_PER_CYCLE
     if grid.placement == "bank":
         # The bank-local split: its busiest core streams its own B run, and its A stream pays a handshake round per
         # K-block of every block (64x16384x256, 16-bit DEST: 64 rounds of 32 KB on 8 working cores, 134 us vs 84 us
         # on its R1 split).
         rounds = _cdiv(grid.core_m_tiles, blk.block_m_tiles) * _cdiv(grid.core_n_tiles, blk.block_n_tiles)
-        core_cycles = max(b_core / CORE_READ_BYTES_PER_CYCLE, rounds * blk.num_k_blocks * BANK_LOCAL_ROUND_CYCLES)
+        r_core = grid.core_m_tiles * grid.core_n_tiles * geom.row_bytes_per_col
+        core_cycles = max(
+            (b_core + r_core) / CORE_READ_BYTES_PER_CYCLE, rounds * blk.num_k_blocks * BANK_LOCAL_ROUND_CYCLES
+        )
         if BANK_LOCAL_A_STREAM_BYTES_PER_CYCLE:
             core_cycles = max(core_cycles, a_core / BANK_LOCAL_A_STREAM_BYTES_PER_CYCLE)
-    core_out = grid.core_m_tiles * geom.out_block_n(grid.core_n_tiles) * geom.o_tile_bytes
+    core_out = grid.core_m_tiles * grid.core_n_tiles * geom.o_tile_bytes
     return walk, dram, core_cycles, core_out / CORE_WRITE_BYTES_PER_CYCLE
 
 
@@ -1381,7 +1316,7 @@ def two_zone_split(geom: Geometry, gx: int, gy: int, budget: int, bound: float):
     None. Zone 1 is an R1a rect over grid rows [0, um1) and every column with N range [0, gx * core_n1); zone 2 the
     cheapest rect split of the rest of N over the remaining grid rows. Candidates whose unpadded FPU floor already
     reaches `bound` are not solved."""
-    if not R1F_TWO_ZONE or geom.swiglu or geom.xchg or gx < 2:
+    if not R1F_TWO_ZONE or gx < 2:
         return None
     tm, tn, tk = geom.tensor_m_tiles, geom.tensor_n_tiles, geom.tensor_k_tiles
     floor = tk * FPU_CYCLES_PER_TILE_K * geom.fidelity_phases
@@ -1487,8 +1422,8 @@ def choose_subblock(block_m, block_n, dest_limit, geom=None, ragged=True):
                 best = (h, w)
     # Ragged N (1-row subblocks, width not dividing block_n): only where it is STRICTLY cheaper than the best dividing
     # subblock (a divisor subblock whose operand unpack binds, e.g. 2 x 25 -> 2 x 1 at 23.5 vs 1 x 4/3 at 17.5); ties
-    # keep the dividing subblock. Not under a bias epilogue (BiasAddShape needs a dividing subblock).
-    ragged_ok = ragged and geom is not None and SUBBLOCK_UNPACK_AWARE and not _has_bias(geom.epilogue)
+    # keep the dividing subblock. (The fused epilogue walks the block tile by tile: any subblock width is fine.)
+    ragged_ok = ragged and geom is not None and SUBBLOCK_UNPACK_AWARE
     if ragged_ok:
 
         def rcost(w):
@@ -1505,37 +1440,31 @@ def choose_subblock(block_m, block_n, dest_limit, geom=None, ragged=True):
     return best
 
 
-def _footprint(geom, bm, bn, bk, partials, depth_weight=None, depth_act=None):
-    """F(block_m, block_n, block_k) of l1_ledger.md (the staging term is added by the caller under the split lines).
-    An epilogue always needs cb_partials (the matmul's last K-block lands there)."""
+def _footprint(geom, bm, bn, bk, partials=True, depth_weight=None, depth_act=None, residual_rows=None):
+    """F(block_m, block_n, block_k, residual_rows) of l1_ledger.md (the staging term is added by the caller under the
+    split lines; the R1e row tail by its caller). `partials` is kept for the call sites' readability: every call has
+    the epilogue pass, so cb_partials always holds one block. `residual_rows` None: the ADDCMUL_MIN_ROWS minimum
+    (S1-S4 price the residual stream at its minimum; S5 spends the leftover)."""
     depth_act = DEPTH_ACT if depth_act is None else depth_act
     depth_weight = DEPTH_WEIGHT if depth_weight is None else depth_weight
     # The output row group's height: the operand-aware subblock or the area-first one, whichever is taller (a
     # conservative price: it must not under-price the subblock the blocking finally takes).
     sb_h = max(choose_subblock(bm, bn, geom.dest_limit, geom)[0], choose_subblock(bm, bn, geom.dest_limit)[0])
-    partials = partials or geom.epilogue != "none"
+    rows = max(DEPTH_ADDCMUL * sb_h, residual_rows or 0)
     return (
         depth_act * bm * bk * geom.a_tile_bytes
         + depth_weight * bk * bn * geom.b_tile_bytes
-        + (bm * bn * geom.p_tile_bytes if partials else 0)
-        + (
-            max(DEPTH_OUT * sb_h * geom.out_block_n(bn), 2 * bm)  # the chunked finish: >= 2 output column units
-            if partials and geom.epilogue == "none"
-            else DEPTH_OUT * sb_h * geom.out_block_n(bn)
-        )
-        * geom.o_tile_bytes
-        + bias_row_tiles(geom, bn) * geom.row_tile_bytes  # cb_bias_row: one N-block row (x2 under the exchange)
-        # CB_XCHG: priced at the whole block although only xchg_rows are allocated (l1_ledger.md): pricing the live rows
-        # lets the solve widen FLUX FF1 256x6144x18432's block_k 8 -> 9 (22 K-blocks, a ragged last of 3), measured
-        # 524.7 -> 542.3 us. The freed L1 is unspent headroom, not a different plan.
-        + (bm * bn * geom.p_tile_bytes if geom.xchg else 0)
+        + bm * bn * geom.p_tile_bytes  # cb_partials, always
+        + DEPTH_OUT * sb_h * bn * geom.o_tile_bytes
+        + bn * geom.rows_tile_bytes  # cb_bias_row + cb_gate_row (broadcast): one N-block row each
+        + rows * bn * geom.row_bytes_per_col  # cb_residual_tiles (+ cb_gate_tiles)
     )
 
 
 def _block_k_max(geom, bm, bn, budget, depths=None):
     """Largest block_k with F(bm, bn, block_k, partials=True) <= budget (F is affine in block_k)."""
     da, dw = depths or (DEPTH_ACT, DEPTH_WEIGHT)
-    fixed = _footprint(geom, bm, bn, 0, partials=True)
+    fixed = _footprint(geom, bm, bn, 0)
     per_k = da * bm * geom.a_tile_bytes + dw * bn * geom.b_tile_bytes
     if budget < fixed:
         return 0
@@ -1558,7 +1487,7 @@ def _make_blocking(geom, bm, bn, bk_max, depths=None, ragged=True):
     block_k, nkb, last = _k_split(geom.tensor_k_tiles, min(bk_max, geom.block_k_cap))
     sb_h, sb_w = choose_subblock(bm, bn, geom.dest_limit, geom, ragged=ragged)
     da, dw = depths or (DEPTH_ACT, DEPTH_WEIGHT)
-    return Blocking(bm, bn, block_k, nkb, last, sb_h, sb_w, geom.epilogue, depth_act=da, depth_weight=dw)
+    return Blocking(bm, bn, block_k, nkb, last, sb_h, sb_w, depth_act=da, depth_weight=dw)
 
 
 def _resident_split(geom: Geometry, grid: GridChoice):
@@ -1615,7 +1544,7 @@ def _r1g_blocking(geom: Geometry, grid: GridChoice, budget: int):
     blk = replace(_make_blocking(geom, bm, cn, tk, ragged=False), weight_resident=True, depth_weight=1, r1g=True)
     if operand_mode(geom, grid, blk) != 1:
         return None
-    fp = _footprint(geom, bm, cn, tk, blk.use_partials, depth_weight=blk.depth_weight, depth_act=blk.depth_act)
+    fp = _footprint(geom, bm, cn, tk, True, depth_weight=blk.depth_weight, depth_act=blk.depth_act)
     return blk if fp <= budget else None
 
 
@@ -1655,7 +1584,7 @@ def choose_blocking(geom: Geometry, grid: GridChoice, budget: int) -> Blocking:
                 staged.block_m_tiles,
                 staged.block_n_tiles,
                 staged.block_k_tiles,
-                staged.use_partials,
+                True,
                 depth_weight=staged.depth_weight,
                 depth_act=staged.depth_act,
             )
@@ -1668,7 +1597,7 @@ def choose_blocking(geom: Geometry, grid: GridChoice, budget: int) -> Blocking:
     # MIN_K_BLOCKS: an R1a walk without the head ramp (the ramp already shortens the fill on the raw walk:
     # 384x1536x1024 bias +5% re-split under it).
     mode = operand_mode(geom, grid, blk)
-    if 1 < blk.num_k_blocks < MIN_K_BLOCKS and mode == 1 and not k_head_ramp(blk, mode, geom.epilogue)[0]:
+    if 1 < blk.num_k_blocks < MIN_K_BLOCKS and mode == 1 and not k_head_ramp(blk, mode)[0]:
         bk, nkb, last = _k_split(geom.tensor_k_tiles, max(BLOCK_K_FLOOR, _cdiv(geom.tensor_k_tiles, MIN_K_BLOCKS)))
         finer = replace(blk, block_k_tiles=bk, num_k_blocks=nkb, last_block_k_tiles=last)
         if bk < blk.block_k_tiles and operand_mode(geom, grid, finer) == 1:
@@ -1694,20 +1623,36 @@ def choose_blocking(geom: Geometry, grid: GridChoice, budget: int) -> Blocking:
                 blk = deeper
     # Write batching: grows only the output CB term of F (DEPTH_OUT * batch row groups).
     groups = blk.block_m_tiles // blk.sb_h
-    row_group_bytes = blk.sb_h * geom.out_block_n(blk.block_n_tiles) * geom.o_tile_bytes
+    row_group_bytes = blk.sb_h * blk.block_n_tiles * geom.o_tile_bytes
     base = _footprint(
         geom,
         blk.block_m_tiles,
         blk.block_n_tiles,
         blk.block_k_tiles,
-        blk.use_partials,
+        True,
         depth_weight=blk.depth_weight,
         depth_act=blk.depth_act,
     ) + (staging_bytes(geom, blk) if blk.line_staging else 0)
     for batch in sorted((d for d in _divisors(groups) if d <= OUT_WRITE_BATCH_ROW_GROUPS), reverse=True):
         if base + DEPTH_OUT * (batch - 1) * row_group_bytes <= budget:
-            return replace(blk, write_batch=batch)
-    return blk
+            blk = replace(blk, write_batch=batch)
+            base += DEPTH_OUT * (batch - 1) * row_group_bytes
+            break
+    return _solve_residual_rows(geom, grid, blk, base, budget)
+
+
+def _solve_residual_rows(geom: Geometry, grid: GridChoice, blk: Blocking, used: int, budget: int) -> Blocking:
+    """S5: residual_rows = ADDCMUL_MIN_ROWS + the tile rows the leftover L1 (budget - F(S1-S4), which already holds the
+    minimum) buys, clamped to max(ADDCMUL_MIN_ROWS, block_m). Spends only L1 the matmul's blocking left unused: never
+    shrinks block_m, block_n or block_k. residual_rows == block_m: the whole block's residual (and full gate) is read
+    during the K-walk."""
+    lo = blk.min_residual_rows
+    hi = max(lo, blk.block_m_tiles)
+    if blk.weight_resident and b_rows_ride_tail(geom, grid, blk):
+        used += r1e_row_tail(geom, blk.block_n_tiles) * geom.b_tile_bytes
+    per_row = blk.block_n_tiles * geom.row_bytes_per_col
+    extra = max(0, budget - used) // per_row if per_row else 0
+    return replace(blk, residual_rows=min(hi, lo + extra))
 
 
 def _choose_blocking(geom: Geometry, grid: GridChoice, budget: int, depths=None) -> Blocking:
@@ -1726,13 +1671,13 @@ def _choose_blocking(geom: Geometry, grid: GridChoice, budget: int, depths=None)
     # delivery) and its M-block of A at depth_act -- not as the whole region at depth_weight (one B block over-priced,
     # doubled with fp32 B). R1E_EXACT_PRICE = False keeps the old whole-region gate.
     if one_k_block and r1_b_mcast_split(geom, grid):
-        whole_fits = _footprint(geom, cm, cn, tk, partials=False) <= budget
+        whole_fits = _footprint(geom, cm, cn, tk) <= budget
         sb_h, _ = choose_subblock(cm, cn, geom.dest_limit, geom)
         bm = min(cm, _round_up(_cdiv(cm, RESIDENT_SPLIT_BLOCKS), sb_h))
         resident = replace(_make_blocking(geom, bm, cn, tk, ragged=False), weight_resident=True)
-        # (+ the bias row's tail pages riding the resident B slot, create_program_descriptor's row_tail)
-        row_tail_bytes = _cdiv(cn * geom.row_tile_bytes, geom.b_tile_bytes) * geom.b_tile_bytes
-        exact = _footprint(geom, bm, cn, tk, partials=resident.use_partials, depth_weight=1) + row_tail_bytes
+        # (+ the bias / broadcast-gate rows' tail pages riding the resident B slot, r1e_row_tail)
+        row_tail_bytes = r1e_row_tail(geom, cn) * geom.b_tile_bytes
+        exact = _footprint(geom, bm, cn, tk, depth_weight=1) + row_tail_bytes
         # R1E_MAX_B_SHARE: a resident B slab that takes most of L1 loses to the streamed walks (its one delivery is
         # serial ahead of a short per-core walk): FLUX proj_out 2048x3072x128 bf16 (768 KB slab, 64 x 1-row cores)
         # measured 57.7 (R1a) -> 62.2 us as R1e; VAE to_out 16384x512x256 fp32 B (512 KB slab) 106.2 -> 79.4 us.
@@ -1740,7 +1685,7 @@ def _choose_blocking(geom: Geometry, grid: GridChoice, budget: int, depths=None)
         exact_fits = exact <= budget and slab_bytes <= R1E_MAX_B_SHARE * budget
         if (whole_fits or (R1E_EXACT_PRICE and exact_fits)) and operand_mode(geom, grid, resident) == 0:
             return resident
-    if one_k_block and _footprint(geom, cm, cn, tk, partials=False) <= budget:
+    if one_k_block and _footprint(geom, cm, cn, tk) <= budget:
         # A core whose whole walk is this single K-block can neither use the second slot of the
         # depth-2 operand CBs nor overlap its read with compute. Split K so compute starts on the
         # first half while the second lands (the two halves fill exactly the old one-slot footprint).
@@ -1773,7 +1718,7 @@ def _choose_blocking(geom: Geometry, grid: GridChoice, budget: int, depths=None)
     # blocks computed 7x24, 1760 us; 10-wide blocks, 1x2 subblock, 1544 us) against the re-reads -- and let
     # block_n step by the epilogue's own quantum (q_n_min) as well as the split's subblock quantum q_n.
     def solved(bm, bn):
-        if one_k_block and _footprint(geom, bm, bn, tk, partials=False) <= budget:
+        if one_k_block and _footprint(geom, bm, bn, tk) <= budget:
             return _make_blocking(geom, bm, bn, tk)
         return _make_blocking(geom, bm, bn, _block_k_max(geom, bm, bn, budget, depths), depths)
 
@@ -1807,9 +1752,19 @@ def _choose_blocking(geom: Geometry, grid: GridChoice, budget: int, depths=None)
 
 
 def _l1_tensor_bytes_per_core(tensors, num_cores):
+    """Per-core L1 bytes of this call's L1 tensors: interleaved ceil(pages / cores) pages, sharded the largest shard."""
     total = 0
-    for t in tensors:  # every tensor of this op is interleaved (validate() refuses sharded ones)
-        if t.memory_config().buffer_type == ttnn.BufferType.L1:
+    for t in tensors:
+        mc = t.memory_config()
+        if mc.buffer_type != ttnn.BufferType.L1:
+            continue
+        if mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED and mc.shard_spec is not None:
+            sh = mc.shard_spec.shape
+            if t.layout == ttnn.TILE_LAYOUT:
+                total += _cdiv(sh[0], TILE) * _cdiv(sh[1], TILE) * t.buffer_aligned_page_size()
+            else:
+                total += sh[0] * t.buffer_aligned_page_size()
+        else:
             total += _cdiv(t.buffer_num_pages(), num_cores) * t.buffer_aligned_page_size()
     return total
 
@@ -1826,9 +1781,9 @@ def _lowest_allocated_l1_offset(view):
 def l1_cb_budget(device, op_tensors):
     """Bytes per core the CBs may use: the worker-L1 region from l1_unreserved_base (where CBs start
     and where program.cpp bounds them) up to the lowest allocated L1 block, never more than the bank
-    minus this op's own L1-resident tensors per core, minus the reserve knob. Note:
-    ttnn.get_max_worker_l1_unreserved_size() counts from the kernel-config ring buffer, below the CB
-    base, and over-states the budget."""
+    minus this op's own L1-resident tensors per core (A, B, the residual, the gate, the bias, the output), minus the
+    reserve knob. Note: ttnn.get_max_worker_l1_unreserved_size() counts from the kernel-config ring buffer, below the
+    CB base, and over-states the budget."""
     view = ttnn.get_memory_view(device, ttnn.BufferType.L1)
     room = min(
         _lowest_allocated_l1_offset(view),
@@ -1837,65 +1792,28 @@ def l1_cb_budget(device, op_tensors):
     return room - L1_RESERVE_BYTES
 
 
-def plan(a, b, out, fp32_dest_acc_en, device, epilogue="none", row=None, math_fidelity=None):
+def plan(a, b, out, fp32_dest_acc_en, device, residual, gate, bias=None, math_fidelity=None):
     """The full blocking decision (geometry, grid, blocking, (gx, gy)). Exposed for tests / perf tooling.
-    `row` is the bias tensor (None without one); `math_fidelity` feeds the split cost model (None = HiFi4)."""
-    geom = _geometry(a, b, out, fp32_dest_acc_en, epilogue, row, math_fidelity)
+    `math_fidelity` feeds the split cost model (None = HiFi4)."""
+    geom = _geometry(a, b, out, fp32_dest_acc_en, residual, gate, bias, math_fidelity)
     grid_size = device.compute_with_storage_grid_size()
     gx, gy = grid_size.x, grid_size.y
-    budget = l1_cb_budget(device, [t for t in (*_a_list(a), b, out, row) if t is not None])
-    geom = replace(geom, price_trailing_output=prices_trailing_output(geom, gx, budget))
+    budget = l1_cb_budget(device, [t for t in (a, b, out, residual, gate, bias) if t is not None])
+    # The trailing epilogue traffic (the last block's output + the residual rows not prefetched) is priced on every
+    # call of this op (op_design.md, Work-split rule).
+    geom = replace(geom, price_trailing_output=True)
     grid, blocking = choose_split(geom, gx, gy, budget)
-    if BANK_LOCAL_SWIGLU_XCHG and geom.swiglu and xchg_applies(geom, grid, blocking):
-        xchg = xchg_plan(replace(geom, xchg=True), gx, gy, budget)
-        if xchg is not None:
-            return (*xchg, (gx, gy))
     return geom, grid, blocking, (gx, gy)
 
 
-def xchg_applies(geom: Geometry, grid: GridChoice, blk: Blocking):
-    """BANK_LOCAL_SWIGLU_XCHG_SCOPE: "r1b" = the cells whose chosen split is an R1b walk (the flat 1-D N split the
-    exchange replaces); "all" = every cell the bank split can express."""
-    return BANK_LOCAL_SWIGLU_XCHG_SCOPE == "all" or operand_mode(geom, grid, blk) == 2
+def b_rows_ride_tail(geom: Geometry, grid: GridChoice, blk: Blocking):
+    """R1e: the bias and broadcast-gate rows ride B's one-shot multicast tail."""
+    return r1_b_mcast(geom, grid, blk) and geom.rows_tile_bytes > 0
 
 
-def xchg_plan(geom: Geometry, gx: int, gy: int, budget: int):
-    """BANK_LOCAL_SWIGLU_XCHG: (geom, grid, blocking) of the one-column bank split of a swiglu cell, or None when it
-    cannot be expressed: no bank candidate (bank_eligible: interleaved DRAM B of bank runs, one output; every class
-    local: N % banks == 0), the walk misses R1b, or a core's columns span more than one N-block (the exchange
-    pairs whole blocks)."""
-    if not bank_eligible(geom) or geom.b_banks % 2 or geom.tensor_n_tiles % geom.b_banks:
-        return None
-    for grid in bank_candidates(geom, gx, gy):
-        try:
-            blk = choose_blocking(geom, grid, budget)
-        except RuntimeError:
-            continue
-        if operand_mode(geom, grid, blk) == 2 and blk.block_n_tiles == grid.core_n_tiles:
-            return geom, grid, blk
-    return None
-
-
-def xchg_partners(geom: Geometry, grid: GridChoice, gx: int):
-    """{(x, y): (role, parts)} of the exchange: role 0 = gate core, 1 = up core; parts = (x, y, my_c0, peer_c0, cols):
-    the partner core whose block columns [peer_c0, peer_c0 + cols) hold the same class units as this core's
-    [my_c0, my_c0 + cols). Gate class 2s and up class 2s + 1 hold the same class units t (output column s + (U / 2) t),
-    each cut into its own runs; idle cores (no columns) are role 2: no parts, no epilogue, no output."""
-    layout = bank_layout(geom, gx, grid.grid_n // gx)
-    gates = {}
-    for xy, (u, t0, w) in layout.items():
-        if w and u % 2 == 0:
-            gates.setdefault(u, []).append((xy, t0, w))
-    out = {xy: ((u % 2) if w else 2, []) for xy, (u, t0, w) in layout.items()}
-    for xy, (u, t0, w) in layout.items():
-        if not w or u % 2 == 0:
-            continue
-        for gxy, g0, gw in gates.get(u - 1, []):
-            lo, hi = max(t0, g0), min(t0 + w, g0 + gw)
-            if lo < hi:
-                out[xy][1].append((gxy[0], gxy[1], lo - t0, lo - g0, hi - lo))
-                out[gxy][1].append((xy[0], xy[1], lo - g0, lo - t0, hi - lo))
-    return out
+def r1e_row_tail(geom: Geometry, block_n_tiles: int):
+    """B-tile pages of cb_weight_tiles' R1e tail: the bias row then the broadcast gate row, raw bytes."""
+    return _cdiv(block_n_tiles * geom.rows_tile_bytes, geom.b_tile_bytes)
 
 
 # ---------------------------------------------------------------------------
@@ -1915,8 +1833,8 @@ def _cb(index, dtype, page_size, num_pages, core_ranges):
 WRITER_ACT_NONE, WRITER_ACT_STREAM, WRITER_ACT_LINE = 0, 1, 2
 
 
-def _reader_ct(geom, blk, a, b, epilogue, row_t):
-    """Reader CT args [0, 19): CB ids, block knobs, page sizes, the epilogue's operands, operand residency."""
+def _reader_ct(geom, blk, a, b, bias_t, residual, gate):
+    """Reader CT args [0, 27): CB ids, block knobs, page sizes, the epilogue's operands, operand residency."""
     return [
         CB_ACT_TILES,
         CB_WEIGHT_TILES,
@@ -1929,18 +1847,26 @@ def _reader_ct(geom, blk, a, b, epilogue, row_t):
         geom.b_tile_bytes,
         a.buffer_aligned_page_size(),
         b.buffer_aligned_page_size(),
-        _act_code(epilogue),
-        _has_bias(epilogue),
+        int(geom.gate_full),
+        int(geom.has_bias),
         CB_BIAS_ROW,
         blk.sb_h,
-        ttnn.tile_size(row_t.dtype),
-        row_t.buffer_aligned_page_size(),
+        ttnn.tile_size(bias_t.dtype),
+        bias_t.buffer_aligned_page_size(),
         int(blk.weight_resident),
         int(blk.act_resident),
+        CB_GATE_ROW,
+        CB_RESIDUAL_TILES,
+        CB_GATE_TILES,
+        geom.r_tile_bytes,
+        residual.buffer_aligned_page_size(),
+        geom.g_tile_bytes,
+        gate.buffer_aligned_page_size(),
+        blk.rows_resident,  # cb_residual_tiles' capacity in tile rows (S5)
     ]
 
 
-def _writer_ct(blk, out_block_n_tiles, geom, out, act_stream_a=None, act_mode=WRITER_ACT_NONE):
+def _writer_ct(blk, geom, out, act_stream_a=None, act_mode=WRITER_ACT_NONE):
     """`act_stream_a`: A, when this writer runs R1b's A stream (WRITER_ACT_STREAM) or R1a's A row line
     (WRITER_ACT_LINE, split lines); A's accessor follows the output's (the output stands in otherwise)."""
     a_t = act_stream_a if act_stream_a is not None else out  # stand-in accessor (never dereferenced)
@@ -1948,7 +1874,7 @@ def _writer_ct(blk, out_block_n_tiles, geom, out, act_stream_a=None, act_mode=WR
     return [
         CB_OUTPUT_TILES,
         blk.block_m_tiles,
-        out_block_n_tiles,
+        blk.block_n_tiles,
         blk.sb_h,
         geom.o_tile_bytes,
         out.buffer_aligned_page_size(),
@@ -1969,7 +1895,7 @@ def _writer_ct(blk, out_block_n_tiles, geom, out, act_stream_a=None, act_mode=WR
     ]
 
 
-def _compute_ct(blk, epilogue, out):
+def _compute_ct(geom, blk):
     return [
         CB_ACT_TILES,
         CB_WEIGHT_TILES,
@@ -1983,103 +1909,62 @@ def _compute_ct(blk, epilogue, out):
         blk.num_k_blocks,
         blk.last_block_k_tiles,
         blk.block_n_tiles,
-        _act_code(epilogue),
-        _has_bias(epilogue),
+        int(geom.has_bias),
         CB_BIAS_ROW,
         blk.block_m_tiles,
         EPILOGUE_BLOCK_TILES,
-        0 if (SWIGLU_FAST_SILU and out.dtype != ttnn.float32) else 1,  # silu_fp32_precision
         int(blk.weight_resident),  # B fronted once, retained across the core's blocks, popped after them
         int(blk.act_resident),  # A fronted once per M-block, retained across its N-blocks
+        int(geom.gate_full),
+        CB_GATE_ROW,
+        CB_GATE_TILES,
+        CB_RESIDUAL_TILES,
     ]
 
 
-def chunk_finish(blk: Blocking, epilogue: str, mode: int = 0, split: bool = False):
-    """The chunked finish: an epilogue-none multi-K-block raw K-walk, except on R1a fixed lines (the measured carve-out,
-    see NONE_RAW_WALK)."""
-    return (
-        NONE_RAW_WALK
-        and epilogue == "none"
-        and blk.num_k_blocks > 1
-        and blk.kwalk_expressible
-        and not (mode == 1 and not split)
-    )
-
-
-def chunk_finish_out_pages(blk: Blocking, default_pages: int):
-    """cb_output_tiles under the chunked finish: whole output column units (block_m tiles; compute pushes one unit at
-    a time, so the ring must hold a whole number of them), at least two, never more than the row-group CB unless two
-    units need it (priced by _footprint)."""
-    return blk.block_m_tiles * max(2, default_pages // blk.block_m_tiles)
-
-
-def chunk_finish_group(blk: Blocking, pages: int):
-    """Output column units the writer drains per wait / tail post / flush: up to one subblock chunk, half the ring."""
-    return max(1, min(blk.sb_w, pages // blk.block_m_tiles // 2))
-
-
-def create_program_descriptor(a, b, out, compute_config, epilogue="none", row=None, unary=None):
-    """`a`: A, or [prefix, suffix]; `row`: the bias tensor (epilogue "bias"), else None; `unary`: (op_type, params)
-    of a generic activation (epilogue "unary"). The regime (R1 / R1a / R1b / R1b-bank / R1e) and its data-movement
-    mode come from plan() (choose_split + the mode predicates)."""
-    assert (unary is not None) == (_epi_activation(epilogue) == "unary"), (epilogue, unary)
-    descriptor = _create_program_descriptor(a, b, out, compute_config, epilogue, row)
-    if unary is not None:
-        # The output dtype keys the defines, as in stock minimal_matmul (get_defines(..., output dtype)).
-        defs = sorted(sfpu_defines(unary[0], unary[1], out.dtype, idst="gen_act_dst").items())
-        kernels = list(descriptor.kernels)
-        for k in kernels:
-            if str(k.kernel_source).endswith("gen_dit_minimal_matmul_addcmul_fused_compute.cpp"):
-                k.defines = list(k.defines) + defs
-        descriptor.kernels = kernels
-    return descriptor
-
-
-def _create_program_descriptor(a, b, out, compute_config, epilogue, row):
-    a_segs = _a_list(a)
-    device = a_segs[0].device()
+def create_program_descriptor(a, b, out, compute_config, residual, gate, bias=None, scalar_bits=0):
+    """The one program of a call. The regime (R1 / R1a / R1b / R1b-bank / R1e / R1g) and its data-movement mode come
+    from plan() (choose_split + the mode predicates). `scalar_bits`: the scalar's fp32 bit pattern (compute RT arg)."""
+    device = a.device()
     geom, grid, blk, (gx, gy) = plan(
         a,
         b,
         out,
         bool(compute_config.fp32_dest_acc_en),
         device,
-        epilogue=epilogue,
-        row=row,
+        residual,
+        gate,
+        bias,
         math_fidelity=compute_config.math_fidelity,
     )
+    tensors = (a, b, out, residual, gate, bias)
     if grid.placement == "zones":
         # R1f: each zone is a complete R1a program on its own core rows; merged, they are the one dispatch.
         return ttnn.merge_program_descriptors(
             [
-                _build_program(a_segs, b, out, compute_config, epilogue, row, device, geom, z.grid, z.blk, gx, z)
+                _build_program(tensors, compute_config, scalar_bits, device, geom, z.grid, z.blk, gx, z)
                 for z in grid.zones
             ]
         )
-    return _build_program(a_segs, b, out, compute_config, epilogue, row, device, geom, grid, blk, gx)
+    return _build_program(tensors, compute_config, scalar_bits, device, geom, grid, blk, gx)
 
 
-def _build_program(a_segs, b, out, compute_config, epilogue, row, device, geom, grid, blk, gx, zone=None):
+def _build_program(tensors, compute_config, scalar_bits, device, geom, grid, blk, gx, zone=None):
     """The program of one split. `geom` addresses the tensors (global extents); `zone` (R1f) places the split on its
     grid rows and N range, and its sub-problem geometry `dg` takes every regime decision, as in the ranking."""
+    a, b, out, residual, gate, bias = tensors
     dg = zone.geom if zone is not None else geom
     y0, n0 = (zone.y0, zone.n0) if zone is not None else (0, 0)
     n_end = n0 + dg.tensor_n_tiles
     cores, core_ranges = _logical_cores(grid, gx, y0)
-    # A = [prefix, suffix]: segment 0 stands in for A's per-tensor properties; the reader (and the A-streaming
-    # writer) map each K tile to its segment through the table in their RT args (a_segments.hpp).
-    a = a_segs[0]
-    a_seg_table = _a_segment_table(a_segs)
+    bn = blk.block_n_tiles
 
-    out_block_n_tiles = geom.out_block_n(blk.block_n_tiles)  # swiglu halves the output width
-    # R1_B_MCAST (Refinement 19, R1e): B's one delivery needs one slot (B is resident), plus the row's tail pages.
+    # R1_B_MCAST (Refinement 19, R1e): B's one delivery needs one slot (B is resident), plus the rows' tail pages.
     b_mcast = r1_b_mcast(dg, grid, blk)
-    row_tail = _cdiv(blk.block_n_tiles * geom.row_tile_bytes, geom.b_tile_bytes) if b_mcast and row is not None else 0
+    row_tail = r1e_row_tail(geom, bn) if b_rows_ride_tail(dg, grid, blk) else 0
+    out_pages = DEPTH_OUT * blk.write_batch * blk.sb_h * bn
+    rows = blk.rows_resident  # S5
 
-    out_pages = DEPTH_OUT * blk.write_batch * blk.sb_h * out_block_n_tiles
-    chunked = chunk_finish(blk, epilogue, operand_mode(dg, grid, blk), r1a_split(dg, grid, blk))
-    if chunked:
-        out_pages = chunk_finish_out_pages(blk, out_pages)
     # ---- CBs: every page count derives from the block / depth knobs ----
     cbs = [
         _cb(CB_ACT_TILES, a.dtype, geom.a_tile_bytes, blk.depth_act * blk.act_kblock_tiles, core_ranges),
@@ -2090,46 +1975,36 @@ def _build_program(a_segs, b, out, compute_config, epilogue, row, device, geom, 
             (1 if b_mcast else blk.depth_weight) * blk.weight_kblock_tiles + row_tail,
             core_ranges,
         ),
-        _cb(
-            CB_OUTPUT_TILES,
-            out.dtype,
-            geom.o_tile_bytes,
-            out_pages,
-            core_ranges,
-        ),
+        _cb(CB_OUTPUT_TILES, out.dtype, geom.o_tile_bytes, out_pages, core_ranges),
+        # Exactly one block (mechanism cap: in-place packer L1 accumulation); always (the epilogue reads it).
+        _cb(CB_PARTIALS, geom.p_dtype, geom.p_tile_bytes, blk.block_tiles, core_ranges),
+        # The residual's tile rows (S5: `rows` of block_n tiles), streamed per block.
+        _cb(CB_RESIDUAL_TILES, residual.dtype, geom.r_tile_bytes, rows * bn, core_ranges),
     ]
-    if blk.use_partials:
-        # Exactly one block (mechanism cap: in-place packer L1 accumulation).
-        cbs.append(_cb(CB_PARTIALS, geom.p_dtype, geom.p_tile_bytes, blk.block_tiles, core_ranges))
-    if row is not None:
-        # One N-block row of the bias, refreshed once per block (the exchange: its gate half then its up half).
-        cbs.append(
-            _cb(CB_BIAS_ROW, row.dtype, geom.row_tile_bytes, bias_row_tiles(geom, blk.block_n_tiles), core_ranges)
-        )
-    if geom.xchg:
-        # The partner's accumulated rows (exactly one slot, written over the NoC, partials format): only the rows the
-        # receiver keeps (xchg_rows: half the block under BANK_LOCAL_SWIGLU_XCHG_SPLIT), row-offset by the sender.
-        cbs.append(_cb(CB_XCHG, geom.p_dtype, geom.p_tile_bytes, xchg_rows(blk) * blk.block_n_tiles, core_ranges))
+    if bias is not None:
+        # One N-block row of the bias, refreshed once per block.
+        cbs.append(_cb(CB_BIAS_ROW, bias.dtype, geom.row_tile_bytes, bn, core_ranges))
+    if geom.gate_full:
+        # The full gate's tile rows, in lockstep with the residual's.
+        cbs.append(_cb(CB_GATE_TILES, gate.dtype, geom.g_tile_bytes, rows * bn, core_ranges))
+    else:
+        # One N-block row of the broadcast gate, refreshed once per block (as the bias row).
+        cbs.append(_cb(CB_GATE_ROW, gate.dtype, geom.g_tile_bytes, bn, core_ranges))
 
     # Absent bias: B stands in for the accessor CT args (never dereferenced).
-    row_t = row if row is not None else b
+    bias_t = bias if bias is not None else b
 
     # ---- Kernels ----
-    # xchg: the reader streams one-column bank units (no gate / up permutation): its walk is the epilogue-none one
-    # (+ the bias row: both pair halves of every column, kernels/gen_dit_minimal_matmul_addcmul_fused_reader.cpp GM_SWX).
-    reader_ct = _reader_ct(geom, blk, a, b, make_epilogue(row is not None) if geom.xchg else epilogue, row_t)
+    reader_ct = _reader_ct(geom, blk, a, b, bias_t, residual, gate)
     # [operand_mode, a_sends, b_sends] go between reader_ct and the accessors, set per kernel group below.
     reader_accessor_ct = [
         *ttnn.TensorAccessorArgs(a).get_compile_time_args(),
         *ttnn.TensorAccessorArgs(b).get_compile_time_args(),
-        *ttnn.TensorAccessorArgs(row_t).get_compile_time_args(),
+        *ttnn.TensorAccessorArgs(bias_t).get_compile_time_args(),
         *ttnn.TensorAccessorArgs(out).get_compile_time_args(),  # the tail write split: the output
+        *ttnn.TensorAccessorArgs(residual).get_compile_time_args(),
+        *ttnn.TensorAccessorArgs(gate).get_compile_time_args(),
     ]
-    # A = [prefix, suffix] placed apart (DRAM and L1, or sharded): the suffix reads through its own accessor, whose
-    # CT args follow each kernel's last accessor (kernels/a_segments.hpp, GM_A_SEG_OWN_ACC). Segments that share a
-    # placement share segment 0's accessor (the programs before 2026-12-02, unchanged).
-    a_seg_own_ct = _a_suffix_accessor_ct(a_segs)
-    reader_accessor_ct += a_seg_own_ct
     mode = operand_mode(dg, grid, blk)
     operand_mcast = mode == 1  # R1a
     act_stream = mode == 2  # R1b
@@ -2141,21 +2016,18 @@ def _build_program(a_segs, b, out, compute_config, epilogue, row, device, geom, 
     act_offset, weight_offset = injector_offsets(grid)
     writer_ct = _writer_ct(
         blk,
-        out_block_n_tiles,
         geom,
         out,
         act_stream_a=a if (act_stream or split) else None,
         act_mode=WRITER_ACT_LINE if split else WRITER_ACT_STREAM,
     )
-    compute_ct = _compute_ct(blk, epilogue, out)
+    compute_ct = _compute_ct(geom, blk)
 
     writer_rt = ttnn.RuntimeArgs()
     compute_rt = ttnn.RuntimeArgs()
     a_addr, b_addr, out_addr = a.buffer_address(), b.buffer_address(), out.buffer_address()
-    row_addr = row.buffer_address() if row is not None else 0
-    out_div = 2 if geom.swiglu else 1  # B columns per output column
-    xchg = xchg_partners(geom, grid, gx) if geom.xchg else None
-    virt = lambda x, y: (lambda v: (v.x, v.y))(device.worker_core_from_logical_core(ttnn.CoreCoord(x, y)))
+    bias_addr = bias.buffer_address() if bias is not None else 0
+    r_addr, g_addr = residual.buffer_address(), gate.buffer_address()
     reader_roles = {}  # core -> (a_sends, b_sends)
     reader_args = {}  # core -> reader runtime args (placed per role group below)
     bank_cols = bank_core_columns(geom, grid, gx) if grid.placement == "bank" else None
@@ -2182,46 +2054,28 @@ def _build_program(a_segs, b, out, compute_config, epilogue, row, device, geom, 
             nb_m = _cdiv(rows_valid, blk.block_m_tiles)
             nb_n = _cdiv(cols_valid, blk.block_n_tiles)
             reader_roles[(core.x, core.y)] = (0, 0)
+        out_region = [row0, rows_valid, col0, cols_valid, nb_m, nb_n]
         reader_args[(core.x, core.y)] = [
             a_addr,
             b_addr,
-            row0,
-            rows_valid,
-            col0,
-            cols_valid,
-            nb_m,
-            nb_n,
+            *out_region,
             geom.tensor_m_tiles,
             geom.tensor_k_tiles,
             geom.tensor_n_tiles,
-            row_addr,
-            *a_seg_table,
+            bias_addr,
+            r_addr,
+            g_addr,
         ]
-        # The writer walks output columns: swiglu halves col0 / cols_valid (both even, q_n >= 2).
-        out_region = [row0, rows_valid, col0 // out_div, cols_valid // out_div, nb_m, nb_n]
-        xchg_rt = []
-        if xchg is not None:
-            # A gate core writes its gate columns' outputs (gate column 2s + 2Ut <-> output s + Ut); an up core none.
-            role, parts = xchg[(core.x, core.y)]
-            keep = (xchg_rows(blk), blk.block_m_tiles - xchg_rows(blk), 0)[role]  # output rows of each block
-            out_region[3] = cols_valid if keep else 0
-            expect = keep * cols_valid  # partner tiles per block (the kept rows of this core's columns)
-            xchg_rt = [role, expect, len(parts)]
-            for px, py, s0, d0, n in parts:
-                xchg_rt += [*virt(px, py), s0, d0, n]
         # R1b / R1a split lines: the writer reads A.
-        a_stream_rt = [a_addr, geom.tensor_k_tiles, *a_seg_table] if (act_stream or split) else []
+        a_stream_rt = [a_addr, geom.tensor_k_tiles] if (act_stream or split) else []
         wrt = [out_addr, *out_region, geom.tensor_m_tiles, geom.out_n_tiles, *a_stream_rt]
         # Tail write split (Perf 2): the reader serves part of the last block's writes on NoC0.
         reader_args[(core.x, core.y)] += [out_addr, *out_region, geom.tensor_m_tiles, geom.out_n_tiles]
         if tail_pol is not None:  # GM_TAIL_POLICY: right after the output region on both RISCs
             wrt += list(tail_pol[(core.x, core.y)])
             reader_args[(core.x, core.y)] += list(tail_pol[(core.x, core.y)])
-        if xchg is not None:
-            wrt += xchg_rt
-            reader_args[(core.x, core.y)] += xchg_rt[:1]
         writer_rt[core.x][core.y] = wrt
-        compute_rt[core.x][core.y] = [nb_m * nb_n, nb_n] + xchg_rt[:1]
+        compute_rt[core.x][core.y] = [nb_m * nb_n, nb_n, scalar_bits]
 
     # One reader kernel per (a_sends, b_sends) role group: under R1a the line injectors are CT-specialized, so every
     # core hosts exactly one reader. Plain R1 is a single group (0, 0); under R1_B_MCAST one per B group (a rectangle
@@ -2251,7 +2105,7 @@ def _build_program(a_segs, b, out, compute_config, epilogue, row, device, geom, 
     writer = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "gen_dit_minimal_matmul_addcmul_fused_writer.cpp"),
         core_ranges=core_ranges,
-        compile_time_args=[*writer_ct, *a_seg_own_ct],
+        compile_time_args=writer_ct,
         runtime_args=writer_rt,
         config=ttnn.WriterConfigDescriptor(),  # BRISC / NoC1
     )
@@ -2290,7 +2144,7 @@ def _build_program(a_segs, b, out, compute_config, epilogue, row, device, geom, 
     if R1G_READ_STAGGER and blk.r1g:
         for k in readers:
             k.defines = list(k.defines) + [("GM_A_STAGGER", "1"), ("GM_B_STAGGER", "1")]
-    if R1G_B_BANK_ORDER and blk.r1g and dg.b_banks and not dg.swiglu and dg.tensor_n_tiles % dg.b_banks == 0:
+    if R1G_B_BANK_ORDER and blk.r1g and dg.b_banks and dg.tensor_n_tiles % dg.b_banks == 0:
         for k in readers:
             k.defines = list(k.defines) + [("GM_B_BANK_ORDER", str(dg.b_banks))]
     if r1_a_inflight(dg, grid, blk):
@@ -2311,64 +2165,28 @@ def _build_program(a_segs, b, out, compute_config, epilogue, row, device, geom, 
     if not act_stream:
         for name in ACT_CHANNEL_NAMES[1:]:
             ttnn.attach_absent_mcast(writer, name)
-    _attach_tail_split(descriptor, readers, writer, core_ranges, blk, out_block_n_tiles, geom, out)
+    _attach_tail_split(descriptor, readers, writer, core_ranges, blk, bn, geom, out)
     if tail_pol is not None:
         for k in (*readers, writer):
             k.defines = list(k.defines) + [("GM_TAIL_POLICY", "1")]
-    if len(a_segs) > 1:
-        for k in (*readers, writer):
-            k.defines = list(k.defines) + [("GM_A_SEGMENTS", str(len(a_segs)))]
-            if a_seg_own_ct:
-                k.defines = list(k.defines) + [("GM_A_SEG_OWN_ACC", "1")]
     if grid.placement == "bank":
         unit, U, _ = bank_classes(geom)
-        out_stride = U // 2 if geom.xchg else U  # xchg: output columns of a gate class are U / 2 apart
         for k in readers:
             k.defines = list(k.defines) + [
                 ("GM_BANK_STRIDE", str(unit * U)),
                 ("GM_BANK_RUNS", "1"),
-                ("GM_OUT_STRIDE", str(out_stride)),
+                ("GM_OUT_STRIDE", str(U)),
             ]
-        writer.defines = list(writer.defines) + [("GM_OUT_STRIDE", str(out_stride))]
-    if geom.xchg:
-        _attach_xchg(descriptor, readers, writer, compute, core_ranges, blk, geom)
-    _attach_k_head_ramp(readers, compute, blk, mode, epilogue, writer if split else None)
+        writer.defines = list(writer.defines) + [("GM_OUT_STRIDE", str(U))]
+    _attach_k_head_ramp(readers, compute, blk, mode, writer if split else None)
     ragged = blk.block_n_tiles % blk.sb_w != 0
     if ragged:
         compute.defines = list(compute.defines) + [("GM_RAGGED_N", "1")]
-    compute.defines = list(compute.defines) + [
-        ("GM_DEPTH_ACT", str(blk.depth_act)),
-        ("GM_DEPTH_WEIGHT", str(blk.depth_weight)),
-    ]
-    walk, *streams = split_cost_terms(dg, grid, blk)
-    if (
-        not chunked
-        and NONE_RAW_WALK
-        and epilogue == "none"
-        and (ragged or walk >= NONE_RAW_WALK_MIN_RATIO * max(streams))
-    ):
-        compute.defines = list(compute.defines) + [("GM_NONE_RAW_WALK", "1")]  # the carved-out row-major raw walk
-    if chunked:
-        chunk_defs = [
-            ("GM_CHUNK_FINISH", "1"),
-            ("GM_CHUNK_NSB", str(_cdiv(blk.block_n_tiles, blk.sb_w))),
-            ("GM_CHUNK_SBW", str(blk.sb_w)),
-            ("GM_CHUNK_MIXED", "1" if ragged else "0"),
-            ("GM_CHUNK_GROUP", str(chunk_finish_group(blk, out_pages))),
-            ("GM_CHUNK_OUT_CB", str(CB_OUTPUT_TILES)),
-        ]
-        for k in (*readers, writer, compute):
-            k.defines = list(k.defines) + chunk_defs
-        if mode != 2:
-            for k in (*readers, writer, compute):
-                k.defines = list(k.defines) + [("GM_TAIL_FULL", "1")]
-    if DEST16_NO_RELOAD and not compute_config.fp32_dest_acc_en and blk.num_k_blocks > 1:
-        compute.defines = list(compute.defines) + [("GM_DEST16_NO_RELOAD", "1")]
     if r1a_prefetch(dg, grid, blk):
         defs = [("GM_R1A_AHEAD", str(R1A_INJECTOR_AHEAD)), ("GM_R1A_DEPTH", str(min(blk.depth_act, blk.depth_weight)))]
         for k in readers:
             k.defines = list(k.defines) + defs
-    perm = bank_perm_defines(dg, grid, blk, b, out, row, zone)
+    perm = bank_perm_defines(dg, grid, blk, b, out, bias, zone)
     if perm:
         for k in (*readers, writer):
             k.defines = list(k.defines) + perm
@@ -2380,44 +2198,6 @@ def _build_program(a_segs, b, out, compute_config, epilogue, row, device, geom, 
     return descriptor
 
 
-def xchg_rows(blk: Blocking):
-    """The gate core's output rows of each block (GM_SWX_ROWS): half under BANK_LOCAL_SWIGLU_XCHG_SPLIT (even
-    block_m), else all. Also CB_XCHG's rows: a receiver's kept rows (the up core keeps block_m - GM_SWX_ROWS <= it)."""
-    return _xchg_rows(blk.block_m_tiles)
-
-
-def _xchg_rows(m):
-    return m // 2 if BANK_LOCAL_SWIGLU_XCHG_SPLIT and m % 2 == 0 else m
-
-
-def bias_row_tiles(geom, block_n_tiles):
-    """cb_bias_row pages per block: one N-block row; under the swiglu exchange the gate bias then the up bias of the
-    block's column positions (both partners add both halves of their pairs)."""
-    return (2 if geom.xchg else 1) * block_n_tiles
-
-
-def _attach_xchg(descriptor, readers, writer, compute, core_ranges, blk, geom):
-    """BANK_LOCAL_SWIGLU_XCHG: two semaphores (READY on an up core: its gate partners' CB_XCHG is free; DATA on a gate
-    core: up tiles landed) and the GM_SWX defines (role = the last RT arg of the reader / compute, the writer's xchg
-    table after its tail policy)."""
-    sems = list(descriptor.semaphores)
-    base = max([sm.id for sm in sems], default=-1) + 1
-    for i in range(2):
-        sems.append(ttnn.SemaphoreDescriptor(id=base + i, core_ranges=core_ranges, initial_value=0))
-    descriptor.semaphores = sems
-    defs = [
-        ("GM_SWX", "1"),
-        ("GM_SWX_CB", str(CB_XCHG)),
-        ("GM_SWX_PARTIALS_CB", str(CB_PARTIALS)),
-        ("GM_SWX_TILE_BYTES", str(geom.p_tile_bytes)),
-        ("GM_SWX_SEM_READY", str(base)),
-        ("GM_SWX_SEM_DATA", str(base + 1)),
-        ("GM_SWX_ROWS", str(xchg_rows(blk))),
-    ]
-    for k in (*readers, writer, compute):
-        k.defines = list(k.defines) + defs
-
-
 def bank_tail_policy(geom: Geometry, grid: GridChoice, bank_cols, out):
     """TAIL_POLICY: {(x, y): (reader tiles of every tail row,)} for a bank-local split whose cores each write ONE DRAM
     bank (no swiglu, output rows a whole number of bank rounds, DRAM interleaved output), on an arch with a known NoC
@@ -2427,7 +2207,7 @@ def bank_tail_policy(geom: Geometry, grid: GridChoice, bank_cols, out):
     NoC1 worker, in that worker's row. NoC0 (the reader) runs east then south to the NoC0 endpoint, NoC1 (the writer)
     north then west to the NoC1 endpoint. All the core's tail tiles go on the NoC with fewer hops; ties keep the
     TAIL_NC_PCT split."""
-    if not TAIL_POLICY or grid.placement != "bank" or geom.swiglu or bank_cols is None:
+    if not TAIL_POLICY or grid.placement != "bank" or bank_cols is None:
         return None
     mc = out.memory_config()
     if mc.buffer_type != ttnn.BufferType.DRAM or mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
@@ -2639,12 +2419,12 @@ def rect_groups(core_list, max_rows=None):
 
 def bank_perm_defines(geom, grid, blk, b, out, row, zone):
     """Perf 2 bank-run defines (kernels/bank_perm.hpp), or [] where the permutation cannot be expressed (carve-outs,
-    none of them measured slower -- the kernels have no permuted variant there): swiglu and the swiglu exchange (their
-    own gate / up slot order; pair-level runs not built), the bank-local placement and R1f zones (B already bank runs /
-    zone-local columns), R1g's parked staggered / slab B reads, a B or bias that is not DRAM-interleaved tiles of
-    page == tile (no bank runs), a non-interleaved output."""
+    none of them measured slower -- the kernels have no permuted variant there): the bank-local placement and R1f zones
+    (B already bank runs / zone-local columns), R1g's parked staggered / slab B reads, a B or bias that is not
+    DRAM-interleaved tiles of page == tile (no bank runs), a non-interleaved output. The residual, the full gate and
+    the broadcast gate row follow the output's slot -> column map per tile (any placement)."""
     nb = _bank_run_banks(b)
-    if not BANK_PERM_MODE or not nb or geom.swiglu or geom.xchg or grid.placement in ("bank", "zones"):
+    if not BANK_PERM_MODE or not nb or grid.placement in ("bank", "zones"):
         return []
     if blk.r1g and (R1G_READ_STAGGER or R1G_B_BANK_ORDER):
         return []

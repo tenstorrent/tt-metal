@@ -1,54 +1,53 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""gen_dit_minimal_matmul_addcmul_fused: out = act(A @ B + bias) as ONE fused device program (one ttnn.generic_op dispatch).
+"""gen_dit_minimal_matmul_addcmul_fused: out = residual + scalar * (A @ B + bias) * gate as ONE fused device program
+(one ttnn.generic_op dispatch).
 
-The public signature is stock `ttnn.experimental.minimal_matmul`'s. Interleaved tensors only.
+The public signature is stock `ttnn.experimental.dit_minimal_matmul_addcmul_fused`'s:
+    (matmul_input_tensor, matmul_weight_tensor, scalar, addcmul_input_tensor1, addcmul_input_tensor2,
+     bias_tensor=None, *, config, memory_config, dtype, compute_kernel_config)
 
 Registry model (see eval/op_template.py): INPUT_TAGGERS, SUPPORTED, EXCLUSIONS and validate() are declared
 inline; the public entry point runs the contract checks (ValueError), then validate() (NotImplementedError
 subclasses), then allocates the output and dispatches the program descriptor (op_design.md, Validation order).
 
-The op picks its own work split, blocking and data movement from the shapes, dtypes, placement and device grid
-(regimes R1 / R1a / R1b / R1b-bank / R1e, op_design.md Blocking Model). `config` is never read.
+The op picks its own work split, blocking and data movement from the shapes, dtypes, placements and device grid
+(regimes R1 / R1a / R1b / R1b-bank / R1e / R1g, op_design.md Blocking Model). `config` is never read.
 """
 
 from __future__ import annotations
+
+import struct
 
 import ttnn
 
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
 
-from .gen_dit_minimal_matmul_addcmul_fused_program_descriptor import TILE, create_program_descriptor, make_epilogue
-from .unary_sfpu import SAMPLE_PARAMS, normalize_activation, sfpu_defines
+from .gen_dit_minimal_matmul_addcmul_fused_program_descriptor import TILE, create_program_descriptor
 
-
-# The activations with a tuned epilogue; every other unary the stock API takes is the generic SFPU epilogue
-# ("unary": kernels/unary_sfpu_act.hpp, defines from unary_sfpu.py, a port of ttnn's unary get_defines -- the
-# mechanism stock minimal_matmul itself uses for fused_activation).
-TUNED_ACTIVATIONS = ("none", "silu", "gelu", "swiglu")
-
-
-def _generic_activation_names():
-    """classify_activation names whose generic defines build for a float output: every UnaryOpType stock's
-    get_defines emits for bfloat16 (its empty, identity cases included), plus 'gelu_approx' (GELU with a param)."""
-    names = {"gelu_approx"}
-    for name, op_type in ttnn.UnaryOpType.__members__.items():
-        try:
-            sfpu_defines(op_type, SAMPLE_PARAMS.get(op_type, ()), ttnn.bfloat16)
-        except (NotImplementedError, ValueError):
-            continue
-        names.add(name.lower())
-    return sorted(names - set(TUNED_ACTIVATIONS))
-
-
-GENERIC_ACTIVATIONS = _generic_activation_names()
-
+OP = "gen_dit_minimal_matmul_addcmul_fused"
 _ML = ttnn.TensorMemoryLayout
+_INPUT_DTYPES = (ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b, ttnn.float32)
+# Output dtypes with a TILE format the packer converts to from DEST (integers raw, as stock).
+_OUTPUT_DTYPES = (
+    ttnn.bfloat16,
+    ttnn.bfloat8_b,
+    ttnn.bfloat4_b,
+    ttnn.float32,
+    ttnn.int32,
+    ttnn.uint32,
+    ttnn.uint16,
+    ttnn.uint8,
+    ttnn.int8,
+)
 
 
-def _pad32(x):
-    return -(-int(x) // TILE) * TILE
+def _prod(xs):
+    p = 1
+    for x in xs:
+        p *= int(x)
+    return p
 
 
 # ---------------------------------------------------------------------------
@@ -57,7 +56,7 @@ def _pad32(x):
 
 
 def default_compute_kernel_config() -> ttnn.ComputeConfigDescriptor:
-    """Stock minimal_matmul's default: HiFi2, fp32_dest_acc_en=True, math_approx_mode=False."""
+    """Stock dit_minimal_matmul_addcmul_fused's default: HiFi2, fp32_dest_acc_en=True, math_approx_mode=False."""
     return ttnn.ComputeConfigDescriptor(
         math_fidelity=ttnn.MathFidelity.HiFi2,
         fp32_dest_acc_en=True,
@@ -66,20 +65,23 @@ def default_compute_kernel_config() -> ttnn.ComputeConfigDescriptor:
 
 
 # ---------------------------------------------------------------------------
-# 1. INPUT_TAGGERS
-#    inputs = (A_shape, B_shape), or (A_shape, B_shape, (K_prefix, K_suffix)) for A = [prefix, suffix],
-#    A_shape being the prefix's shape with the last dim K_prefix + K_suffix.
+# 1. INPUT_TAGGERS -- inputs = (A_shape, B_shape, gate_shape), the logical shapes
 # ---------------------------------------------------------------------------
+
+
+def tag_gate(inputs, axes):
+    """'broadcast' for a gate of rank 1, or whose dim -2 is 1 with every dim before it 1; 'per_batch' when dim -2 is 1
+    but a leading dim is > 1 (INVALID); else 'full'."""
+    g = list(inputs[2])
+    if len(g) < 2 or g[-2] == 1:
+        return "broadcast" if all(d == 1 for d in g[:-2]) else "per_batch"
+    return "full"
 
 
 def tag_alignment(inputs, axes):
     """'tile_aligned' when K, N, M are all multiples of 32; else the first non-aligned in K, N, M."""
     a_shape, b_shape = inputs[0], inputs[1]
-    if len(inputs) > 2:
-        k_misaligned = any(int(k) % TILE for k in inputs[2])
-    else:
-        k_misaligned = a_shape[-1] % TILE != 0
-    if k_misaligned:
+    if a_shape[-1] % TILE:
         return "k_non_aligned"
     if b_shape[-1] % TILE:
         return "n_non_aligned"
@@ -88,19 +90,14 @@ def tag_alignment(inputs, axes):
     return "tile_aligned"
 
 
-def tag_a_input(inputs, axes):
-    """'concat_k' when A is a [prefix, suffix] list (inputs carries the K split), else 'tensor'."""
-    return "concat_k" if len(inputs) == 3 else "tensor"
-
-
 def tag_a_batch(inputs, axes):
     """'folded' when A has a leading dim > 1 (folded into the rows), else 'single'."""
     return "folded" if any(d > 1 for d in list(inputs[0])[:-2]) else "single"
 
 
 INPUT_TAGGERS = {
+    "gate": tag_gate,
     "alignment": tag_alignment,
-    "a_input": tag_a_input,
     "a_batch": tag_a_batch,
 }
 
@@ -110,29 +107,24 @@ INPUT_TAGGERS = {
 # ---------------------------------------------------------------------------
 
 SUPPORTED = {
-    # Refinement 2: every A / B dtype is a knob-turn -- cb_act_tiles (+ the A staging / stream CBs) take A's format,
-    # cb_weight_tiles B's, and the L1 solve prices each operand's tile bytes (fp32: 4 KB tiles). The matmul and
-    # eltwise helpers own the unpack / pack data-format reconfig. The default output dtype is A's.
+    # Every A / B dtype: cb_act_tiles takes A's format, cb_weight_tiles (and cb_residual_tiles: the residual is in B's
+    # dtype by contract) B's; the L1 solve prices each operand's tile bytes.
     "dtype": [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b, ttnn.float32],
     "weight_dtype": [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b, ttnn.float32],
+    # Phase 0: the gate in bfloat16 (cb_gate_row / cb_gate_tiles take its format; other dtypes are knob-turns).
+    "gate_dtype": [ttnn.bfloat16],
     "layout": [ttnn.TILE_LAYOUT],
-    # 16-bit DEST: cb_partials / cb_xchg in Float16_b, dest_limit 8, block_k <= DEST16_BLOCK_K_MAX (precision cap).
+    # 16-bit DEST: cb_partials in Float16_b, dest_limit 8, block_k <= DEST16_BLOCK_K_MAX, Addcmul<Float16_b>.
     "fp32_dest_acc_en": [True, False],
-    # bias: the reader's row read (in B's column order; the R1e row tail; both pair halves on the R1b-bank exchange),
-    # added in the one fused epilogue pass with every activation (#3b add_bias_bcast_rows, #3c BinaryFpu<Add, Row>).
+    # bias: FPU row-broadcast add inside the epilogue chain (Realization #5).
     "bias": ["none", "bias"],
-    # silu / gelu (exact erf): packer-thread Activation on the helper packs (matmul_block, add_bias_bcast_rows) or the
-    # exact unary chain element on the raw K-walk drain (#3a / #3b). swiglu: the fused (gate, up) tile-pair epilogue
-    # (eltwise_chain + SwiGluMul), incl. the R1b-bank exchange (#3c).
-    # Any other unary: the generic SFPU epilogue on the accumulated (+ bias) block (GENERIC_ACTIVATIONS).
-    "activation": [*TUNED_ACTIVATIONS, *GENERIC_ACTIVATIONS],
-    # m_non_aligned: M is tiled with ceil per image, every image is tile-padded on its own, and padded A rows
-    # only feed padded output rows. k_non_aligned / n_non_aligned (host-only knob-turn, op_design.md TARGET table):
-    # ceil per segment in the K geometry / ceil(N/32); the zero tile padding of A and B makes padded K contribute 0 and
-    # padded output columns land in the output's own padding. Claimed by the verifier on golden evidence.
-    "alignment": ["tile_aligned", "m_non_aligned", "k_non_aligned", "n_non_aligned"],
-    # concat_k: the reader maps each K tile to its segment (a_segments.hpp); the concat is never built.
-    "a_input": ["tensor", "concat_k"],
+    # Phase 0: the residual and the gate interleaved (DRAM or L1), read through TensorAccessor.
+    "addcmul_memory": ["interleaved"],
+    # broadcast: one gate row in cb_gate_row (UnaryBcast<Row>); full: the gate streamed with the residual.
+    "gate": ["broadcast", "full"],
+    # ceil per image along M, ceil(K/32) / ceil(N/32); zero tile padding makes padded K contribute 0 and padded
+    # output rows / columns land in the output's own padding.
+    "alignment": ["tile_aligned", "k_non_aligned", "n_non_aligned", "m_non_aligned"],
     # folded: the leading dims fold into M (B is shared).
     "a_batch": ["single", "folded"],
 }
@@ -145,41 +137,9 @@ SUPPORTED = {
 EXCLUSIONS = []
 
 
-# ---------------------------------------------------------------------------
-# Activation classification (identical to eval/golden_tests/gen_dit_minimal_matmul_addcmul_fused/axes.py)
-# ---------------------------------------------------------------------------
-
-
-def unary_of(fused_activation):
-    """(op_type, params) of a fused_activation in any form the stock API takes: ttnn.UnaryWithParam,
-    a bare ttnn.UnaryOpType, or an (op_type, param) tuple."""
-    if isinstance(fused_activation, str):  # a stock matmul activation name (string_to_unary_with_param)
-        op_type, params = normalize_activation(fused_activation)
-        return op_type, [float(p) for p in params]
-    if isinstance(fused_activation, ttnn.UnaryWithParam):
-        return fused_activation.op_type, [float(p) for p in fused_activation.params]
-    if isinstance(fused_activation, (tuple, list)):
-        op_type, *params = fused_activation
-        return op_type, [float(p) for p in params]
-    return fused_activation, []
-
-
-def classify_activation(fused_activation=None, fuse_swiglu=False):
-    """'swiglu' | 'none' | the unary's lower-case name; GELU with a non-zero param is 'gelu_approx'."""
-    if fuse_swiglu:
-        return "swiglu" if fused_activation is None else "other"
-    if fused_activation is None:
-        return "none"
-    op_type, params = unary_of(fused_activation)
-    if op_type == ttnn.UnaryOpType.GELU and any(params):
-        return "gelu_approx"
-    return op_type.name.lower()
-
-
 def _resolve_compute_config(compute_kernel_config):
     """The program's compute config for a call: the default, the caller's descriptor as given, or the fields of a
-    native ttnn.DeviceComputeKernelConfig that reach the compute kernel (packer_l1_acc and throttle_level do not).
-    A model passes the native object to the ttnn call this op stands for; the op takes it in that call's place."""
+    native ttnn.DeviceComputeKernelConfig that reach the compute kernel (packer_l1_acc and throttle_level do not)."""
     if compute_kernel_config is None:
         return default_compute_kernel_config()
     if isinstance(compute_kernel_config, ttnn.ComputeConfigDescriptor):
@@ -192,21 +152,8 @@ def _resolve_compute_config(compute_kernel_config):
     )
 
 
-def _segments(input_tensor):
-    return list(input_tensor) if isinstance(input_tensor, (list, tuple)) else [input_tensor]
-
-
-def _tagger_inputs(input_tensor, weight_tensor):
-    b_shape = list(weight_tensor.shape)
-    if isinstance(input_tensor, (list, tuple)):
-        ks = tuple(int(t.shape[-1]) for t in input_tensor)
-        a_shape = list(input_tensor[0].shape)[:-1] + [sum(ks)]
-        return (a_shape, b_shape, ks)
-    return (list(input_tensor.shape), b_shape)
-
-
-def _is_sharded(mc):
-    return mc.memory_layout != _ML.INTERLEAVED
+def _is_sharded(t):
+    return t.memory_config().memory_layout != _ML.INTERLEAVED
 
 
 # ---------------------------------------------------------------------------
@@ -215,116 +162,114 @@ def _is_sharded(mc):
 
 
 def validate(
-    input_tensor,
-    weight_tensor,
+    matmul_input_tensor,
+    matmul_weight_tensor,
+    scalar=None,
+    addcmul_input_tensor1=None,
+    addcmul_input_tensor2=None,
     bias_tensor=None,
     *,
-    fused_activation=None,
-    memory_config=None,
     compute_kernel_config=None,
-    fuse_swiglu=False,
     **_,
 ):
-    """Runtime support gate: SUPPORTED per axis, then EXCLUSIONS, then the placement refusals
-    (all NotImplementedError subclasses). Returns the axes dict."""
-    segs = _segments(input_tensor)
-    a0 = segs[0]
+    """Runtime support gate: SUPPORTED per axis, then EXCLUSIONS (both NotImplementedError subclasses).
+    Returns the axes dict."""
+    a, b, r, g = matmul_input_tensor, matmul_weight_tensor, addcmul_input_tensor1, addcmul_input_tensor2
     cfg = _resolve_compute_config(compute_kernel_config)
     axes = {
-        "dtype": a0.dtype,
-        "weight_dtype": weight_tensor.dtype,
-        "layout": a0.layout,
+        "dtype": a.dtype,
+        "weight_dtype": b.dtype,
+        "gate_dtype": g.dtype,
+        "layout": a.layout,
         "fp32_dest_acc_en": bool(cfg.fp32_dest_acc_en),
         "bias": "bias" if bias_tensor is not None else "none",
-        "activation": classify_activation(fused_activation, fuse_swiglu),
+        "addcmul_memory": "sharded" if (_is_sharded(r) or _is_sharded(g)) else "interleaved",
     }
-    inputs = _tagger_inputs(input_tensor, weight_tensor)
+    inputs = (list(a.shape), list(b.shape), list(g.shape))
     for axis_name, tagger in INPUT_TAGGERS.items():
         axes[axis_name] = tagger(inputs, axes)
 
     for axis, allowed in SUPPORTED.items():
         if axes[axis] not in allowed:
-            raise UnsupportedAxisValue(
-                f"gen_dit_minimal_matmul_addcmul_fused: {axis}={axes[axis]!r} not in SUPPORTED {allowed}"
-            )
+            raise UnsupportedAxisValue(f"{OP}: {axis}={axes[axis]!r} not in SUPPORTED {allowed}")
 
     for exc in EXCLUSIONS:
         if all(axes.get(k) == v for k, v in exc.items()):
-            raise ExcludedCell(
-                f"gen_dit_minimal_matmul_addcmul_fused: unsupported combination (refinement candidate): {exc}"
-            )
-
-    for name, t in [(f"input segment {i}", s) for i, s in enumerate(segs)] + [
-        ("weight", weight_tensor),
-        ("bias", bias_tensor),
-    ]:
-        if t is not None and t.layout != ttnn.TILE_LAYOUT:
-            raise UnsupportedAxisValue(f"gen_dit_minimal_matmul_addcmul_fused: {name} layout must be TILE_LAYOUT")
+            raise ExcludedCell(f"{OP}: unsupported combination (refinement candidate): {exc}")
     return axes
 
 
 # ---------------------------------------------------------------------------
-# Contract checks (ValueError, before the support gate)
+# Contract checks (ValueError, before the support gate; op_design.md Validation order step 1)
 # ---------------------------------------------------------------------------
 
 
-def _check_contract(input_tensor, weight_tensor, bias_tensor, fused_activation, fuse_swiglu):
-    if isinstance(input_tensor, (list, tuple)):
-        segs = list(input_tensor)
-        if len(segs) != 2 or not all(isinstance(t, ttnn.Tensor) for t in segs):
-            raise ValueError(
-                "gen_dit_minimal_matmul_addcmul_fused: A as a list must be exactly two ttnn.Tensors [prefix, suffix]"
-            )
-        p, s = segs
-        ps, ss = list(p.shape), list(s.shape)
-        if len(ps) < 2 or len(ss) < 2:
-            raise ValueError(f"gen_dit_minimal_matmul_addcmul_fused: A segments must have rank >= 2, got {ps} and {ss}")
-        if len(ps) != len(ss):
-            raise ValueError(f"gen_dit_minimal_matmul_addcmul_fused: A segments differ in rank: {ps} vs {ss}")
-        if ps[:-1] != ss[:-1]:
-            raise ValueError(
-                f"gen_dit_minimal_matmul_addcmul_fused: A segments differ outside the last dim: {ps} vs {ss}"
-            )
-        if p.dtype != s.dtype or p.layout != s.layout:
-            raise ValueError("gen_dit_minimal_matmul_addcmul_fused: A segments must share dtype and layout")
-    elif not isinstance(input_tensor, ttnn.Tensor):
-        raise ValueError(
-            f"gen_dit_minimal_matmul_addcmul_fused: input_tensor must be a ttnn.Tensor or [prefix, suffix]"
-        )
-    elif len(list(input_tensor.shape)) < 2:
-        raise ValueError(
-            f"gen_dit_minimal_matmul_addcmul_fused: A must have rank >= 2, got shape {list(input_tensor.shape)}"
-        )
+def _check_contract(a, b, scalar, r, g, bias, memory_config, dtype):
+    for name, t in (("matmul_input_tensor", a), ("matmul_weight_tensor", b), ("addcmul_input_tensor1", r)):
+        if not isinstance(t, ttnn.Tensor):
+            raise ValueError(f"{OP}: {name} must be a ttnn.Tensor")
+    if not isinstance(g, ttnn.Tensor):
+        raise ValueError(f"{OP}: addcmul_input_tensor2 must be a ttnn.Tensor")
+    if bias is not None and not isinstance(bias, ttnn.Tensor):
+        raise ValueError(f"{OP}: bias_tensor must be a ttnn.Tensor or None")
+    try:
+        float(scalar)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{OP}: scalar must be convertible to float, got {scalar!r}") from exc
 
-    b_shape = list(weight_tensor.shape)
+    a_shape, b_shape = list(a.shape), list(b.shape)
+    if len(a_shape) < 2:
+        raise ValueError(f"{OP}: A must have rank >= 2, got shape {a_shape}")
     if len(b_shape) < 2:
-        raise ValueError(f"gen_dit_minimal_matmul_addcmul_fused: B must have rank >= 2, got shape {b_shape}")
+        raise ValueError(f"{OP}: B must have rank >= 2, got shape {b_shape}")
     if any(d != 1 for d in b_shape[:-2]):
+        raise ValueError(f"{OP}: B's leading dims must all be 1 (no batched weight), got {b_shape}")
+    if a_shape[-1] != b_shape[-2]:
+        raise ValueError(f"{OP}: A[-1]={a_shape[-1]} != B[-2]={b_shape[-2]}")
+    m, n = a_shape[-2], b_shape[-1]
+    lead = _prod(a_shape[:-2])
+
+    r_shape = list(r.shape)
+    if len(r_shape) < 2 or r_shape[-1] != n or r_shape[-2] != m or _prod(r_shape[:-2]) != lead:
         raise ValueError(
-            f"gen_dit_minimal_matmul_addcmul_fused: B's leading dims must all be 1 (no batched weight), got {b_shape}"
+            f"{OP}: the residual must hold A's rows (dim -2 == {m}, folded leading dims == {lead}) and width {n}, "
+            f"got {r_shape}"
         )
-    if isinstance(input_tensor, (list, tuple)):
-        kp, ks = int(input_tensor[0].shape[-1]), int(input_tensor[1].shape[-1])
-        if _pad32(kp) + _pad32(ks) != b_shape[-2]:
-            raise ValueError(
-                f"gen_dit_minimal_matmul_addcmul_fused: pad32(K_prefix={kp}) + pad32(K_suffix={ks}) != B[-2]={b_shape[-2]}"
-            )
-    elif list(input_tensor.shape)[-1] != b_shape[-2]:
+    if r.dtype != b.dtype:
+        raise ValueError(f"{OP}: the residual's dtype {r.dtype} must be B's dtype {b.dtype}")
+
+    g_shape = list(g.shape)
+    if len(g_shape) < 1 or g_shape[-1] != n:
+        raise ValueError(f"{OP}: the gate's last dim must be N={n}, got {g_shape}")
+    kind = tag_gate((a_shape, b_shape, g_shape), {})
+    if kind == "per_batch":
+        raise ValueError(f"{OP}: a per-batch gate {g_shape} is refused (it broadcasts over the rows only)")
+    if kind == "full" and (g_shape[-2] != m or _prod(g_shape[:-2]) != lead):
         raise ValueError(
-            f"gen_dit_minimal_matmul_addcmul_fused: A[-1]={list(input_tensor.shape)[-1]} != B[-2]={b_shape[-2]}"
+            f"{OP}: a full gate must hold A's rows (dim -2 == {m}, folded leading dims == {lead}), got {g_shape}"
         )
 
-    n = b_shape[-1]
-    if bias_tensor is not None:
-        bs = list(bias_tensor.shape)
+    if bias is not None:
+        bs = list(bias.shape)
         if len(bs) < 1 or bs[-1] != n or any(d != 1 for d in bs[:-1]):
-            raise ValueError(
-                f"gen_dit_minimal_matmul_addcmul_fused: bias must be (..., {n}) with every leading dim 1, got {bs}"
-            )
-    if fuse_swiglu and n % 64 != 0:
-        raise ValueError(f"gen_dit_minimal_matmul_addcmul_fused: fuse_swiglu needs N % 64 == 0, got N={n}")
-    if fuse_swiglu and fused_activation is not None:
-        raise ValueError("gen_dit_minimal_matmul_addcmul_fused: fuse_swiglu cannot be combined with fused_activation")
+            raise ValueError(f"{OP}: bias must be (..., {n}) with every leading dim 1, got {bs}")
+
+    for name, t in (("A", a), ("B", b), ("residual", r), ("gate", g), ("bias", bias)):
+        if t is None:
+            continue
+        if t.layout != ttnn.TILE_LAYOUT:
+            raise ValueError(f"{OP}: {name} must be in TILE_LAYOUT, got {t.layout}")
+        if t.dtype not in _INPUT_DTYPES:
+            raise ValueError(f"{OP}: {name} dtype {t.dtype} is not one of {_INPUT_DTYPES}")
+    if (
+        memory_config is not None
+        and memory_config.is_sharded()
+        and memory_config.shard_spec is None
+        and memory_config.nd_shard_spec is None
+    ):
+        raise ValueError(f"{OP}: a sharded memory_config needs a shard spec")
+    if dtype is not None and dtype not in _OUTPUT_DTYPES:
+        raise ValueError(f"{OP}: output dtype {dtype} has no TILE format this op packs")
 
 
 # ---------------------------------------------------------------------------
@@ -333,73 +278,36 @@ def _check_contract(input_tensor, weight_tensor, bias_tensor, fused_activation, 
 
 
 def gen_dit_minimal_matmul_addcmul_fused(
-    input_tensor,
-    weight_tensor: ttnn.Tensor,
+    matmul_input_tensor: ttnn.Tensor,
+    matmul_weight_tensor: ttnn.Tensor,
+    scalar: float,
+    addcmul_input_tensor1: ttnn.Tensor,
+    addcmul_input_tensor2: ttnn.Tensor,
     bias_tensor: ttnn.Tensor = None,
     *,
-    fused_activation=None,
     config=None,  # a performance hint in the stock API; never read (op_design.md)
     memory_config: ttnn.MemoryConfig = None,
     dtype: ttnn.DataType = None,
-    compute_kernel_config: ttnn.ComputeConfigDescriptor = None,
-    fuse_swiglu: bool = False,
+    compute_kernel_config=None,
 ):
-    """out = act(A @ B + bias) in one device program. See op_design.md.
+    """out = residual + scalar * (A @ B + bias) * gate in one device program. See op_design.md."""
+    a, b = matmul_input_tensor, matmul_weight_tensor
+    r, g = addcmul_input_tensor1, addcmul_input_tensor2
+    _check_contract(a, b, scalar, r, g, bias_tensor, memory_config, dtype)
+    validate(a, b, scalar, r, g, bias_tensor, compute_kernel_config=compute_kernel_config)
 
-    input_tensor: A (..., M, K), or [prefix, suffix] read in place as one A along K (each segment's K tile-
-    padded on its own; B[-2] == pad32(K_prefix) + pad32(K_suffix)). Every leading dim of A folds into M.
-    """
-    _check_contract(input_tensor, weight_tensor, bias_tensor, fused_activation, fuse_swiglu)
-    if (
-        memory_config is not None
-        and memory_config.is_sharded()
-        and memory_config.shard_spec is None
-        and memory_config.nd_shard_spec is None
-    ):
-        # Stock fails the same call ("bad optional access" when it allocates the output).
-        raise ValueError("gen_dit_minimal_matmul_addcmul_fused: a sharded memory_config needs a shard spec")
-    axes = validate(
-        input_tensor,
-        weight_tensor,
-        bias_tensor,
-        fused_activation=fused_activation,
-        memory_config=memory_config,
-        compute_kernel_config=compute_kernel_config,
-        fuse_swiglu=fuse_swiglu,
-    )
-
-    segs = _segments(input_tensor)
-    a0 = segs[0]
     cfg = _resolve_compute_config(compute_kernel_config)
-    device = a0.device()
-    out_dtype = dtype if dtype is not None else a0.dtype
-    out_mc = memory_config if memory_config is not None else a0.memory_config()
-
-    # bias (optional) then the activation, fused into one epilogue pass: "none" | "bias" | "silu" | "bias+gelu" | ...
-    act, unary = axes["activation"], None
-    if act not in TUNED_ACTIVATIONS:
-        # The generic SFPU epilogue; its defines must build for this output dtype and these params (stock's
-        # get_defines refuses the same calls).
-        op_type, params = unary_of(fused_activation)
-        try:
-            sfpu_defines(op_type, params, out_dtype)
-        except (NotImplementedError, ValueError) as exc:
-            raise UnsupportedAxisValue(
-                f"gen_dit_minimal_matmul_addcmul_fused: activation {act!r} for a {out_dtype} output: {exc}"
-            ) from exc
-        act, unary = "unary", (op_type, tuple(params))
-
-    swiglu = axes["activation"] == "swiglu"
-    n = list(weight_tensor.shape)[-1]
-    out_shape = list(a0.shape)[:-1] + [n // 2 if swiglu else n]
+    device = a.device()
+    out_dtype = dtype if dtype is not None else a.dtype
+    out_mc = memory_config if memory_config is not None else a.memory_config()
+    out_shape = list(a.shape)[:-1] + [list(b.shape)[-1]]
     # allocate_tensor_on_device takes positional args only.
     output = ttnn.allocate_tensor_on_device(ttnn.Shape(out_shape), out_dtype, ttnn.TILE_LAYOUT, device, out_mc)
 
-    epilogue = make_epilogue(bias_tensor is not None, act)
-    a_op = segs if len(segs) > 1 else a0
-    program_descriptor = create_program_descriptor(
-        a_op, weight_tensor, output, cfg, epilogue=epilogue, row=bias_tensor, unary=unary
-    )
+    # The scalar travels as its fp32 bit pattern in a compute runtime arg (never a CT arg / define: the program hash
+    # must not change with the value; a program-cache hit re-patches it).
+    scalar_bits = struct.unpack("<I", struct.pack("<f", float(scalar)))[0]
+    program_descriptor = create_program_descriptor(a, b, output, cfg, r, g, bias_tensor, scalar_bits)
     # Exactly one dispatch; the output tensor last.
-    io_tensors = [*segs, weight_tensor] + ([bias_tensor] if bias_tensor is not None else [])
+    io_tensors = [a, b, r, g] + ([bias_tensor] if bias_tensor is not None else [])
     return ttnn.generic_op(io_tensors + [output], program_descriptor)
