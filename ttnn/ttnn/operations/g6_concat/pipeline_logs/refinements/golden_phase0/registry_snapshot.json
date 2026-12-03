@@ -1,0 +1,48 @@
+{
+  "supported": {
+    "dtype": [
+      "BFLOAT16",
+      "FLOAT32",
+      "BFLOAT8_B"
+    ],
+    "layout": [
+      "TILE",
+      "ROW_MAJOR"
+    ],
+    "concat_dim": [
+      "outer",
+      "h",
+      "w"
+    ],
+    "alignment": [
+      "tile_aligned",
+      "h_non_aligned"
+    ],
+    "input_buffer": [
+      "dram",
+      "l1",
+      "mixed"
+    ],
+    "output_buffer": [
+      "dram",
+      "l1"
+    ]
+  },
+  "exclusions": [
+    {
+      "dtype": "BFLOAT8_B",
+      "concat_dim": "h",
+      "alignment": "h_non_aligned"
+    },
+    {
+      "layout": "ROW_MAJOR",
+      "concat_dim": "w"
+    }
+  ],
+  "invalid": [
+    {
+      "dtype": "BFLOAT8_B",
+      "layout": "ROW_MAJOR"
+    }
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "dtype": [
+    "BFLOAT16",
+    "FLOAT32",
+    "BFLOAT8_B"
+  ],
+  "layout": [
+    "TILE",
+    "ROW_MAJOR"
+  ],
+  "concat_dim": [
+    "outer",
+    "h",
+    "w"
+  ],
+  "alignment": [
+    "tile_aligned",
+    "h_non_aligned"
+  ],
+  "input_buffer": [
+    "dram",
+    "l1",
+    "mixed"
+  ],
+  "output_buffer": [
+    "dram",
+    "l1"
+  ]
+}

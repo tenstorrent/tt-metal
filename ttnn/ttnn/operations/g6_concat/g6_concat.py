@@ -1,18 +1,24 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""g6_concat: torch.cat(tensors, dim) on device tensors in one program, bit for bit.
+"""g6_concat: what ttnn.concat returns for (tensors, dim, groups=...) on device tensors in one program, bit for bit.
 
 Registry model (eval/op_template.py): INPUT_TAGGERS, SUPPORTED, EXCLUSIONS and validate() gate the
-call; the entry point dispatches exactly one generic_op.
+call; the entry point dispatches exactly one generic_op. Calls the production regimes take (rank 3-4,
+interleaved, bf16/fp32/bfloat8_b, ...: _takes_page_regimes) run page_copy / row_gather / page_push
+(g6_concat_program_descriptor.py); every other call ttnn.concat takes runs the assemble regime
+(g6_concat_assemble.py). No call runs a native ttnn op.
 """
 
 from __future__ import annotations
+
+import math
 
 import ttnn
 
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
 
+from . import g6_concat_assemble as assemble
 from . import g6_concat_program_descriptor as program_descriptor
 from .g6_concat_program_descriptor import K_MAX, TILE_DIM, build_plan, build_program, canonical_dim
 
@@ -42,7 +48,7 @@ def tag_concat_dim(inputs, axes):
 
 
 def tag_alignment(inputs, axes):
-    shapes = inputs["shapes"]
+    shapes = [([1] + list(s)) if len(s) == 1 else list(s) for s in inputs["shapes"]]
     if any(s[-1] % TILE_DIM != 0 for s in shapes):
         return "w_non_aligned"
     if any(s[-2] % TILE_DIM != 0 for s in shapes):
@@ -78,10 +84,10 @@ INPUT_TAGGERS = {
 # ---------------------------------------------------------------------------
 
 SUPPORTED = {
-    "dtype": [ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b],
+    "dtype": [ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b, ttnn.int32, ttnn.uint32, ttnn.uint16, ttnn.uint8],
     "layout": [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT],
     "concat_dim": ["outer", "h", "w"],
-    "alignment": ["tile_aligned", "h_non_aligned"],
+    "alignment": ["tile_aligned", "h_non_aligned", "w_non_aligned"],
     "input_buffer": ["dram", "l1", "mixed"],
     "output_buffer": ["dram", "l1"],
 }
@@ -92,12 +98,8 @@ SUPPORTED = {
 # ---------------------------------------------------------------------------
 
 EXCLUSIONS = [
-    # row_gather_bfp8 (deferred regime): bfloat8_b keeps one exponent byte per face row in the page
-    # header, which the NoC cannot place at an unaligned row offset.
-    {"dtype": ttnn.bfloat8_b, "concat_dim": "h", "alignment": "h_non_aligned"},
-    # stick_gather_row_major (deferred regime): a last-dim join cuts inside every output stick, so each
-    # stick is assembled from K byte ranges at offsets the NoC read alignment does not always allow.
-    {"layout": ttnn.ROW_MAJOR_LAYOUT, "concat_dim": "w"},
+    # None. bfloat8_b row joins and row-major last-dim joins (the deferred row_gather_bfp8 /
+    # stick_gather_row_major regimes of op_design.md) run the assemble regime.
 ]
 
 
@@ -129,7 +131,16 @@ def scenario_of_call(tensors, dim=0, *, memory_config=None):
     }
 
 
-def _validate_structure(tensors, dim, memory_config):
+MAX_RANK = 8
+_GROUPS_DIM_ERROR = "g6_concat: groups > 1 joins along the last dim only"
+
+
+def _canonical_groups(groups):
+    """ttnn treats groups <= 1 (and None) as a plain concat."""
+    return 1 if groups is None or groups <= 1 else int(groups)
+
+
+def _validate_structure(tensors, dim, memory_config, groups=1):
     if not isinstance(tensors, (list, tuple)) or len(tensors) == 0:
         raise ValueError("g6_concat: tensors must be a non-empty list of device tensors")
     for t in tensors:
@@ -137,33 +148,40 @@ def _validate_structure(tensors, dim, memory_config):
             raise ValueError("g6_concat: every input must be a ttnn.Tensor on device")
     shapes = [list(t.shape) for t in tensors]
     rank = len(shapes[0])
-    if rank not in (3, 4):
-        raise ValueError(f"g6_concat: rank must be 3 or 4, got {rank}")
+    if not 1 <= rank <= MAX_RANK:
+        raise ValueError(f"g6_concat: rank must be 1..{MAX_RANK}, got {rank}")
     if any(len(s) != rank for s in shapes):
         raise ValueError(f"g6_concat: inputs differ in rank: {shapes}")
     if any(t.dtype != tensors[0].dtype for t in tensors):
         raise ValueError("g6_concat: inputs differ in dtype")
     if any(t.layout != tensors[0].layout for t in tensors):
         raise ValueError("g6_concat: inputs differ in layout")
+    if tensors[0].layout == ttnn.TILE_LAYOUT and any(list(t.tile.tile_shape) != [TILE_DIM, TILE_DIM] for t in tensors):
+        raise ValueError("g6_concat: TILE inputs must use 32x32 tiles")
+    if tensors[0].dtype not in assemble.ELEM_BYTES:
+        raise ValueError(f"g6_concat: dtype {tensors[0].dtype} is not supported")
     if not isinstance(dim, int) or not -rank <= dim < rank:
         raise ValueError(f"g6_concat: dim {dim} outside [{-rank}, {rank - 1}]")
     d = canonical_dim(dim, rank)
     for s in shapes:
         if any(s[i] != shapes[0][i] for i in range(rank) if i != d):
             raise ValueError(f"g6_concat: sizes differ outside dim {d}: {shapes}")
-    if any(size == 0 for s in shapes for size in s):
-        raise ValueError(f"g6_concat: zero-size inputs are not accepted: {shapes}")
-    for t in tensors:
-        if t.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
-            raise ValueError("g6_concat: sharded inputs are refused; every input must be interleaved")
-    if memory_config is not None and memory_config.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
-        raise ValueError("g6_concat: memory_config must be INTERLEAVED")
-    if len(tensors) > K_MAX:
-        raise RuntimeError(f"g6_concat: {len(tensors)} inputs exceed K_MAX = {K_MAX}")
+    groups = _canonical_groups(groups)
+    if groups > 1:
+        if any(
+            t.memory_config().is_sharded() and t.memory_config().buffer_type == ttnn.BufferType.DRAM for t in tensors
+        ):
+            raise RuntimeError("g6_concat: Groups > 1 is not supported for DRAM-sharded concat")
+        if len(tensors) != 2:
+            raise ValueError("g6_concat: groups > 1 takes exactly two inputs")
+        if d != rank - 1:
+            raise ValueError(_GROUPS_DIM_ERROR)
+        if any(s[-1] % groups for s in shapes):
+            raise ValueError(f"g6_concat: every last dim must divide into {groups} groups: {shapes}")
 
 
-def validate(tensors, dim=0, *, memory_config=None):
-    _validate_structure(tensors, dim, memory_config)
+def validate(tensors, dim=0, *, memory_config=None, groups=1):
+    _validate_structure(tensors, dim, memory_config, groups)
 
     scenario = scenario_of_call(tensors, dim, memory_config=memory_config)
     axes = {}
@@ -177,6 +195,33 @@ def validate(tensors, dim=0, *, memory_config=None):
     for exc in EXCLUSIONS:
         if all(axes.get(k) == v for k, v in exc.items()):
             raise ExcludedCell(f"g6_concat: unsupported combination (refinement candidate): {exc}")
+
+
+# The production regimes (page_copy, page_copy_row_major, row_gather, page_push) take exactly the calls
+# this op took before the assemble regime existed; every program they build stays as it was.
+_PAGE_REGIME_DTYPES = (ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b)
+
+
+def _takes_page_regimes(tensors, d, memory_config, groups, sub_core_grids):
+    rank = len(tensors[0].shape)
+    if rank not in (3, 4) or groups != 1 or sub_core_grids is not None or len(tensors) > K_MAX:
+        return False
+    if tensors[0].dtype not in _PAGE_REGIME_DTYPES:
+        return False
+    if any(t.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED for t in tensors):
+        return False
+    if memory_config is not None and memory_config.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
+        return False
+    shapes = [list(t.shape) for t in tensors]
+    if any(size == 0 for s in shapes for size in s):
+        return False
+    if any(s[-1] % TILE_DIM != 0 for s in shapes):
+        return False
+    if tensors[0].layout == ttnn.ROW_MAJOR_LAYOUT and d == rank - 1:
+        return False
+    if tensors[0].dtype == ttnn.bfloat8_b and d == rank - 2 and any(s[-2] % TILE_DIM != 0 for s in shapes):
+        return False
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -222,11 +267,20 @@ def _cached_plan(tensors, d, output_memory_config, device):
     return key, entry, plan
 
 
-def g6_concat_plan(tensors, dim=0, *, memory_config=None):
+def g6_concat_plan(tensors, dim=0, *, memory_config=None, groups=1, sub_core_grids=None):
     """The plan a call selects (regime, cores, block, CB bytes, per-core role); dispatches nothing."""
-    validate(tensors, dim, memory_config=memory_config)
+    validate(tensors, dim, memory_config=memory_config, groups=groups)
     d = canonical_dim(dim, len(tensors[0].shape))
-    _, _, plan = _cached_plan(list(tensors), d, _output_memory_config(memory_config), tensors[0].device())
+    groups = _canonical_groups(groups)
+    if _takes_page_regimes(tensors, d, memory_config, groups, sub_core_grids):
+        _, _, plan = _cached_plan(list(tensors), d, _output_memory_config(memory_config), tensors[0].device())
+        return plan.report()
+    output = _allocate_output(tensors, d, memory_config)
+    live = [t for t in tensors if math.prod(t.shape) > 0]
+    plan = assemble.build_assemble_plan(
+        live, list(output.shape), d, groups, output, sub_core_grids, tensors[0].device()
+    )
+    output.deallocate()
     return plan.report()
 
 
@@ -235,11 +289,23 @@ def g6_concat_plan(tensors, dim=0, *, memory_config=None):
 # ---------------------------------------------------------------------------
 
 
-def _g6_concat_impl(tensors, dim=0, *, memory_config=None):
-    validate(tensors, dim, memory_config=memory_config)
+def _out_shape(tensors, d):
+    out = list(tensors[0].shape)
+    out[d] = sum(t.shape[d] for t in tensors)
+    return out
 
-    tensors = list(tensors)
-    d = canonical_dim(dim, len(tensors[0].shape))
+
+def _allocate_output(tensors, d, memory_config):
+    return ttnn.allocate_tensor_on_device(
+        ttnn.Shape(_out_shape(tensors, d)),
+        tensors[0].dtype,
+        tensors[0].layout,
+        tensors[0].device(),
+        _output_memory_config(memory_config),
+    )
+
+
+def _page_regime_concat(tensors, d, memory_config):
     device = tensors[0].device()
     output_memory_config = _output_memory_config(memory_config)
 
@@ -261,58 +327,55 @@ def _g6_concat_impl(tensors, dim=0, *, memory_config=None):
     return ttnn.generic_op([*tensors, output], descriptor)
 
 
-# --- ttnn call signature (2026-12-03) ---
-
-def _sig_refuse(op, **given):
-    """ValueError for every argument given a value that is not its default and that this op cannot honour."""
-    bad = {k: v for k, v in given.items() if v is not None}
-    if bad:
-        raise ValueError(f"%s: {', '.join(bad)} not supported (ttnn takes them; this op keeps the input's placement and dtype)" % op)
-
-
-def _sig_same_placement(op, input_tensor, memory_config):
-    """memory_config None or equal to the input's: the placement every one of this op's programs writes."""
-    if memory_config is not None and memory_config != input_tensor.memory_config():
-        raise ValueError(f"{op}: memory_config {memory_config} differs from the input's {input_tensor.memory_config()}: not supported")
-
-def _g6_concat_strict(tensors, dim=0, *, memory_config=None, output_tensor=None, groups=1, sub_core_grids=None):
-    if groups not in (None, 1):
-        raise ValueError(f"g6_concat: groups {groups} not supported (only 1)")
-    _sig_refuse("g6_concat", output_tensor=output_tensor, sub_core_grids=sub_core_grids)
-    return _g6_concat_impl(tensors, dim, memory_config=memory_config)
+def _assemble_key(tensors, d, groups, output, sub_core_grids, device):
+    return (
+        "g6_concat_assemble",
+        _aliasing(tensors),
+        device.id(),
+        tuple(tuple(t.shape) for t in tensors),
+        tuple(tuple(t.padded_shape) for t in tensors),
+        d,
+        groups,
+        str(tensors[0].dtype),
+        str(tensors[0].layout),
+        tuple(str(t.memory_config()) for t in tensors),
+        str(output.memory_config()),
+        str(sub_core_grids),
+        (assemble.ASSEMBLE_BLOCK_BYTES, assemble.ASSEMBLE_DEPTH),
+    )
 
 
-# --- native fallback (2026-12-03) ---
-import functools as _functools
+def _assemble_concat(tensors, d, groups, memory_config, sub_core_grids, output):
+    device = tensors[0].device()
+    live = [t for t in tensors if math.prod(t.shape) > 0]
+    if output is None:
+        output = _allocate_output(tensors, d, memory_config)
+    if not live or math.prod(output.shape) == 0:
+        return output  # nothing to move: ttnn.concat launches no program either
+    key = _assemble_key(live, d, groups, output, sub_core_grids, device)
+    entry = _PROGRAM_CACHE.get(key)
+    if entry is None:
+        plan = assemble.build_assemble_plan(live, list(output.shape), d, groups, output, sub_core_grids, device)
+        entry = assemble.build_assemble_program(plan, live, output, hash(key) & 0xFFFFFFFFFFFFFFFF)
+        _PROGRAM_CACHE[key] = entry
+    descriptor = entry.bind(live, output)
+    return ttnn.generic_op([*live, output], descriptor)
 
-from ttnn.operations._op_contract import ExcludedCell as _ExcludedCell, UnsupportedAxisValue as _UnsupportedAxisValue
 
-# True: a call this op cannot take (refused before any program is built: unsupported dtype, layout, rank, placement, an argument it does not
-# have, ...) runs ttnn's own concat and returns what ttnn returns, so the op takes every call ttnn takes. False: the strict contract of the
-# golden suite, a refusal raises (the golden suites and the unit tests of this op set it).
-NATIVE_FALLBACK = True
-FALLBACK_CALLS = 0  # calls that ran ttnn's own op
-_FALLBACK_ERRORS = (_ExcludedCell, _UnsupportedAxisValue, ValueError, TypeError, NotImplementedError, AttributeError, KeyError, IndexError)
-
-def _prefer_native(args, kwargs):
-    return False
-
-
-@_functools.wraps(_g6_concat_strict)
-def g6_concat(*args, **kwargs):
-    global FALLBACK_CALLS
-    if not NATIVE_FALLBACK:
-        return _g6_concat_strict(*args, **kwargs)
-    if _prefer_native(args, kwargs):
-        FALLBACK_CALLS += 1
-        return ttnn.concat(*args, **kwargs)
-    try:
-        return _g6_concat_strict(*args, **kwargs)
-    except _FALLBACK_ERRORS:
-        FALLBACK_CALLS += 1
-        return ttnn.concat(*args, **kwargs)
-    except RuntimeError as exc:  # a refusal of this op's own validation, raised before any program is built
-        if not str(exc).startswith("g6_"):
-            raise
-        FALLBACK_CALLS += 1
-        return ttnn.concat(*args, **kwargs)
+def g6_concat(tensors, dim=0, *, memory_config=None, output_tensor=None, groups=1, sub_core_grids=None):
+    """The output of ttnn.concat for (tensors, dim, memory_config=, output_tensor=, groups=, sub_core_grids=), one program."""
+    validate(tensors, dim, memory_config=memory_config, groups=groups)
+    tensors = list(tensors)
+    d = canonical_dim(dim, len(tensors[0].shape))
+    groups = _canonical_groups(groups)
+    if output_tensor is not None:
+        if (
+            list(output_tensor.shape) != _out_shape(tensors, d)
+            or output_tensor.dtype != tensors[0].dtype
+            or output_tensor.layout != tensors[0].layout
+        ):
+            raise ValueError("g6_concat: output_tensor does not match the output's shape, dtype and layout")
+        memory_config = output_tensor.memory_config()
+    elif _takes_page_regimes(tensors, d, memory_config, groups, sub_core_grids):
+        return _page_regime_concat(tensors, d, memory_config)
+    return _assemble_concat(tensors, d, groups, memory_config, sub_core_grids, output_tensor)
