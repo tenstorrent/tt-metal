@@ -234,3 +234,37 @@ Next model run (a flip with a mid, or all three flips posted, or a chain ended):
    setting, with the four-setting set named.
 3. When chain b ends: `authors-vs-device.txt` and the ranking by RULE.txt; second seed rows; CONCLUSION.txt;
    page1200.py with all rows; delete the weight leaf after the last render that needs it (log here); o425 receipt.
+
+## Run 4510 (06:47 to about 07:00 PST 12-03)
+
+- The message id 2779 hold ended 06:46 PST; chain a submitted flip f1 by itself as **blx04 job 435** (06:46 PST,
+  third in line behind jobs 433 and 434). Nothing was cancelled.
+- **The authors' code on CPU ended 06:42 PST** (ref1200c rc 0): Sulphur 3's folder copy
+  (`/home/smarton/models/sulphur-3/h3-layout`, refrun1200.sh line 21 and 56; record.json does not hold the base path)
+  with HyperFlow v1.0, 448x256, 22 frames, seed 44, fp32, 8 forwards, per-forward states `forwardNN-{x,v,xa,va}.npy`,
+  start noise `noise-{condition,video,audio}.npy` (sha256 8372250efb7dcfdb, b9dd9b2fe5fd9573, 68fdac8e1afc6f19),
+  final latents sha256 bb08273ba5efa1fc, peak 186.8 GB, lowest MemAvailable 192.5 GB. Output:
+  `/home/smarton/fasth3/data/t1200/ref/ex4-s44-f22/` (r1.mp4, authors-export.mp4, frames/, record.json, run.log).
+  Nobody has looked at its frames yet.
+- `runtw1200.sh <commit> check twm` and `... check two` now both say 'inputs ok' (the twins' noise files exist).
+- New, model-free: `reads1200.sh` (detached `reads1200`, pid 1170563, log and rc
+  `tt-project/state/runs/4510/reads1200.{log,rc}`): reads each clip chain a posts (f1, f2, f3, e42, d42) with
+  `read1200.sh`, one at a time, and ends when chain a has ended and every posted clip is read. `read1200.sh` takes
+  `MAIN1200` / `OURS1200` (the second seed's rows are read against the seed-42 main clip).
+  `wait-flips.sh`: the probe of the wait (0 once f1-f3 are read, or chain a or the watcher ended or is gone).
+- Sources and cards for CONCLUSION.txt: task 1186's `hf8-main/CONCLUSION.txt` lines 80-90 (Sulphur 3 card,
+  HyperFlow card and code; card settings beside what ran).
+
+Caps used (07:00 PST): blx04 jobs 3 of 10 (417, 422 done; 435 in line), 733 box seconds of 5400, flips 1 of 3
+submitted, first-forward compares 0 of 2 (none needed), notifies 1 of 3 (the 05:55 PST one was relayed by the
+coordinator at 06:10 PST; not resent). /home free 378 G at 06:48 PST.
+
+Next model run (flips f1-f3 read, or a driver ended):
+1. `cat tt-project/t1200/s3hfc.results | tail`; for f1-f3: `read/fN-banner.txt`, the job's record (job 226's noise
+   sha256, prompt f5588a0c87f7, 9-point grid, 8 dense forwards, only the one switch differs from job 422's line),
+   look at `tcrop/read/fN-*.jpg` at 117-124, verdict by RULE.txt. TABLE.txt rows, `page1200.py` with all rows.
+2. A flip that 'changes' names the setting: one `ttp notify` (normal; 2 left) with only what is new: the setting,
+   clip paths, and the authors'-code read if chain b has it by then; PROPOSAL.txt. None alone: say the set of four.
+3. Then wait on both chains' rc (`tt-project/state/runs/4474/chain1200.rc`, `chaintw1200.rc`) and the reads watcher:
+   second seed rows (read/e42-*, read/d42-*), `hf8-cause/authors-vs-device.txt`, the ranking by RULE.txt,
+   CONCLUSION.txt, the leaf's delete (log here), o425 receipt.

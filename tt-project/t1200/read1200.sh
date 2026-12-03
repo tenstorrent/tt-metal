@@ -9,8 +9,8 @@ set -uo pipefail
 ROW=$1; CLIP=$2; LABEL=$3
 P=/home/smarton/fasth3/tt-metal/tt-project; D=$P/t1200; S=/home/smarton/fasth3/private/sulphur3; O=$S/hf8-cause
 PY=/home/smarton/fasth3/tt-metal/python_env/bin/python; CPU=$P/harness/bin/fasth3-cpu
-MAIN=$S/hf8-main/s3hf-ex4s-10-f8-e-s44.mp4
-OURS=$S/clips/s3hf-ex4s-10-f8-d-s44.mp4
+MAIN=${MAIN1200:-$S/hf8-main/s3hf-ex4s-10-f8-e-s44.mp4}   # the second seed reads against its own main clip
+OURS=${OURS1200:-$S/clips/s3hf-ex4s-10-f8-d-s44.mp4}
 PIC=/home/smarton/fasth3/data/t1186/frames/ex4-first.png
 [ -s "$CLIP" ] || { echo "read1200: no clip at $CLIP"; exit 3; }
 [ "$(sha256sum < $O/RULE.txt | cut -c1-64)" = 0565f001f74870fff01b43460f44f38a6cbdd802cf14cb74c08b326fe24111f6 ] || { echo "read1200: RULE.txt changed"; exit 4; }
