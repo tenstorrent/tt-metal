@@ -1,4 +1,4 @@
-# Task #1227 notes (state at 10:45 PST 12-03, run 4565)
+# Task #1227 notes (state at 10:50 PST 12-03, run 4565)
 
 Head 51a4e808fa4c = origin/ltx-rt, no code change. Device use: jobs 426, 434, 443, 456 (about 11.3 of 30
 box-minutes) and the 5th and last, job 477 (chain `lxy`, submitted 10:41 PST). No job is left after it.
@@ -31,6 +31,20 @@ box-minutes) and the 5th and last, job 477 (chain `lxy`, submitted 10:41 PST). N
   exists since 10:24 PST; job 456 ended failed after running, not pulled: no resubmit.
 
 ## Open: port or model at size (job 477, chain lxy)
+State at 10:47 PST: job 477 is QUEUED, 4th in blx04's line behind quad's job 473 (running, 25 min job, 8 min in) and
+FastH3 jobs 474, 475, 476 (user msg 2848's jobs first). Likely end of job 477 11:20-11:45 PST, then `posty` (about 5
+min). If job 477 ends cancelled and its id is in /home/smarton/fasth3/private/urgent-2848-pulled.txt: no failure, no
+result; resubmit the same job unchanged (`chain1227.sh lxy2 lxd sa-d sp-d,fp-d,f22a-d,ha-d,f124a-d,sl-d 1` through
+`ttp detach ... --idle-ok`, then `wait-post1227.sh lxy2 postsz1227.sh`) and `ttp note` one line.
+
+The CPU reference's timestep elements are [video, audio, pictures] (forward 0: [video = audio = 0, pictures 0.999]):
+its video rows step by 0.027, 0.0499, 0.1231 (= the device's video sigmas 1, 0.973, 0.923, 0.8), audio by 0.1, 0.15,
+0.25 (= the device's audio sigmas 1, 0.9, 0.75, 0.5), the pictures' rows by 0. So device and authors' code run the same
+two schedules: no lead there. cmp1227.py now takes element 0 (tp-commit 71811e5ba610); run it when sa-d is kept:
+`fasth3-cpu python_env/bin/python tt-project/t1227/cmp1227.py /home/smarton/fasth3/data/t1227/out/lxd/lxd-sa-d-s44
+/home/smarton/fasth3/data/t1227/ref/ex4-anchored-s44` (sp-d against ref/ex4-plain-s44: same forward files, but check
+the row count first, its two pictures are plain references). The lxd-sa-d-s44.*.npy files dated 17:31 UTC are job
+456's stale full-size ones: only files newer than 18:41 UTC count.
 Run folder 4565: lxy.rc, posty.rc. Plan `sa-d` (448x256 x 124 anchored, the CPU reference's pictures and noise),
 optional in this order: `sp-d` (448x256 x 124, both pictures plain: twin of CPU `plain`), `fp-d` (1344x768 x 158, both
 pictures plain), `f22a-d` (1344x768 x 22 anchored), `ha-d` (896x512 x 124 anchored), `f124a-d` (1344x768 x 124
@@ -52,7 +66,7 @@ Next step when it ends (`test -e tt-project/t1227/lxy.done`, then posty.rc):
      first+last pictures as plain references or refuse anchors in LightX2V reference mode); fp-d dark -> the size
      with ex4's pictures whatever the layout (model at size, or port at size: a CPU reference at the smallest dark
      size says which; 1344x768 x 22 about 4.3 h, through fasth3-cpu). The ladder says area or length.
-4. page1227.py reads meas/lxd.jsonl only: add lxz.jsonl (line 39) and the ref-plain rows if they go on the page.
+4. page1227.py reads meas/lxd.jsonl and lxz.jsonl and has the sized arms (tp-commit 71811e5ba610).
    Rewrite TEXT.html, rerun `page1227.py /home/smarton/fasth3/private/lx-ref-dark`.
 5. Hand-off: W, J, A, F, S, X first in `message`; cells serving-read, kept-records, ddss, plain-plus-anchors,
    ex2-anchors, fix; list the paths written outside the worktree, task folder and data folder
