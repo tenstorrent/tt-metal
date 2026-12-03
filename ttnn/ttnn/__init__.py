@@ -650,6 +650,9 @@ from ttnn._ttnn.operations.experimental import CompiledProgram, KernelConfigBuff
 experimental.CompiledProgram = CompiledProgram
 experimental.KernelConfigBuffer = KernelConfigBuffer
 
+# Work a generic_op program declares for the op profiler (ttnn.generic_op's performance argument)
+experimental.ProgramPerformanceDescriptor = ttnn._ttnn.program_descriptor.ProgramPerformanceDescriptor
+
 # PrefetcherPipe (Metal 2.0 durable cross-program remote DFB). Experimental-only surface.
 from ttnn._ttnn import prefetcher_pipe as _prefetcher_pipe
 
