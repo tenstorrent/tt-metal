@@ -5,7 +5,7 @@ clip; never rewritten). Working data: `/home/smarton/fasth3/data/t1123/` (ledger
 Tree: ltx-rt `2c54fa19e0ee180289df918657bcdc39161b0286` (copy `data/t1123/tree-2c54fa19e0ee`), build
 `637749d9365e50e6d6606036abca19e6577b39b5`.
 
-# RUN 4306 (written 16:50 PST 12-02): read this first, then the sections below
+# RUN 4306 (written 16:44 PST 12-02): read this first, then the sections below
 
 Woken by the probe: 8 rows in clips/index.jsonl, 6 read. All 8 are read now. Jobs: 10 of 14 submitted (160, 172, 183,
 194, 228, 242, 257, 268, 287, 299).
@@ -23,7 +23,7 @@ Woken by the probe: 8 rows in clips/index.jsonl, 6 read. All 8 are read now. Job
   highlights sit 4.6-4.8 grey levels under the start picture's (reference 1.8-2.9), first-second sharpness 0.77-0.84
   of the picture's (reference 0.83-0.89). An AI read stills and crops; nobody watched motion or heard audio. Written
   to `/home/smarton/fasth3/private/lightx2v-10eros/TABLE.txt`, part ADAPTER ROWS, entry ARM s3m025hf (the NOT
-  RENDERED YET part is re-stamped 16:45 PST); files: `clips/s3m025hf-*.mp4`, `pairs/s3m025hf-*-vs-full.mp4`,
+  RENDERED YET part is re-stamped 16:41 PST); files: `clips/s3m025hf-*.mp4`, `pairs/s3m025hf-*-vs-full.mp4`,
   `diff/s3m025hf-*-diff.mp4`, `strips/s3m025hf-*.jpg`, `stills/s3m025hf-*.jpg`, `crops/adapters/s3m025-*.png` (the
   sheets now hold both adapter rows), `numbers-adapters-s3m025.json`. The record's `weights` field
   (9297f4505bfd...) is the sha256 of the HyperFlow adapter file, not of the merged model.
@@ -33,7 +33,7 @@ Woken by the probe: 8 rows in clips/index.jsonl, 6 read. All 8 are read now. Job
   detached from the beginning. The table as it was before this run's edit:
   `/home/smarton/fasth3/data/t1123/TABLE.before-run4306.txt`.
 - **No arm is `clean`: no note went to sulphur.** `ttp notify` (normal) with the result at 16:42 PST; obligation
-  progress on o408, o379, o426, o425, o423 at about 16:50 PST (next by 18:50 PST).
+  progress on o408, o379, o426, o425, o423 at 16:43 PST (next by 18:43 PST; its text says 16:50, a slip of this run).
 - **The sequence:** the old one ended code 0 at 16:29 PST and `seq1123w` (pid 3036261, rc
   `state/runs/4287/seq1123w.rc`) started the fresh one: bases v1n=ok, v1nm025=failed (held on purpose), s3m025=none.
   Row **v1nlx** (ErosMax full file + LightX2V 4) started 16:29 PST; its first job is **299**, submitted 16:30 PST, at
@@ -48,7 +48,7 @@ Woken by the probe: 8 rows in clips/index.jsonl, 6 read. All 8 are read now. Job
   log): read the new rows (v1nlx, then v1nhf) with `look1123a.py`, detached; judge by RULE.txt beside the two ends and
   beside ErosMax at full steps (`look1123a.py`'s reference for base v1n:
   `/home/smarton/fasth3/private/full-steps/clips/v1n-<case>-10-f49-d-s<seed>.mp4`, task #1143's clips, read only;
-  the alley one is there, say so in the table if the hedgehog one is not); add each as an ARM entry in TABLE.txt's ADAPTER ROWS and re-stamp NOT
+  both cases are there: `v1n-alley-10-f49-d-s6.mp4`, `v1n-ex4s-10-f49-d-s44.mp4`); add each as an ARM entry in TABLE.txt's ADAPTER ROWS and re-stamp NOT
   RENDERED YET; `ttp notify`; obligation progress; a note to sulphur only for an arm with verdict `clean`. When both
   rows are read the task is done with a follow-up for the two ErosMax + Mystic 0.25 rows (v1nm025lx, v1nm025hf: 4
   more jobs, 17 against the cap of 14).
