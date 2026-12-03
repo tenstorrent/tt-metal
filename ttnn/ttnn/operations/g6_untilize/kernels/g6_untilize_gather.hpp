@@ -55,7 +55,9 @@ struct GatherArgs {
     // The host derives the tile counts from the input's tile; the kernels walk the CB's tile. They must agree,
     // or rows and columns land on the wrong slots.
     static_assert(tensor_tile_cols == (row_elems + tile_w - 1) / tile_w, "host tile width != CB tile width");
-    static_assert(tile_rows_per_image == (rows_per_image + tile_h - 1) / tile_h, "host tile height != CB tile height");
+    // tile_rows_per_image is the input's padded height in tiles (the tile-row stride of one image); it covers
+    // every logical row.
+    static_assert(tile_rows_per_image * tile_h >= rows_per_image, "host tile height != CB tile height");
 };
 
 struct CoreRows {
@@ -64,15 +66,10 @@ struct CoreRows {
     uint32_t count;
 };
 
-// Contiguous balanced row range of this core in the rect_w-wide rectangle at logical (0,0).
-// Must match _core_rows() in g6_untilize_program_descriptor.py (describe_plan reports it).
+// This core's contiguous row range: runtime args (core_idx, start, count), set by the host from
+// _core_rows() over the program's core list (a rectangle, or the caller's sub_core_grids).
 FORCE_INLINE CoreRows core_rows() {
-    using A = GatherArgs;
-    constexpr uint32_t base = A::tensor_rows / A::num_cores;
-    constexpr uint32_t extra = A::tensor_rows % A::num_cores;
-    const uint32_t core_idx = get_relative_logical_y() * A::rect_w + get_relative_logical_x();
-    const uint32_t start = core_idx * base + (core_idx < extra ? core_idx : extra);
-    return {core_idx, start, base + (core_idx < extra ? 1u : 0u)};
+    return {get_arg_val<uint32_t>(0), get_arg_val<uint32_t>(1), get_arg_val<uint32_t>(2)};
 }
 
 // First tile column of each core's walk. With bank_stagger the first requests of all cores spread

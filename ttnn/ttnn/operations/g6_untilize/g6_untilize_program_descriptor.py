@@ -1,14 +1,24 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""g6_untilize program descriptor: regime `row_gather`.
+"""g6_untilize program descriptor: two regimes, one program per call.
 
-The output rows are split into contiguous balanced ranges over one core rectangle. On each core the
-reader gathers the 64-B face-row pieces of its rows from the TILE input straight into row-major
-positions of `cb_row_block`; the writer stores each row as one ROW_MAJOR page. No compute kernel.
+`row_gather` (4-byte elements: uint32, int32, float32): the output rows are split into contiguous balanced
+ranges over the cores. On each core the reader gathers the 64-B face-row pieces of its rows from the TILE
+input straight into row-major positions of `cb_row_block`; the writer stores the rows. No compute kernel.
+A 64-B face row keeps the NoC read alignment of DRAM and L1, which is why the gather is limited to 4-byte
+elements.
 
-Every block knob (core limit, block_tile_cols, buffer depth) is set here once and reaches the kernels
-as a compile-time arg; the kernels derive every loop bound and per-core range from those args.
+`tile_untilize` (bfloat16, bfloat8_b, uint16, uint8): units of block_tile_cols tiles of one tile row are
+split into contiguous ranges over the cores. The reader reads whole tiles into `cb_tiles`, the compute
+kernel's untilize helper writes row-major blocks into `cb_rows` (bfloat8_b unpacks to bfloat16), and the
+writer stores the rows.
+
+Both writers share g6_untilize_store.hpp, which maps each row onto the output's pages: interleaved or
+sharded (legacy or ND), DRAM or L1. The input is read through a TensorAccessor in any placement.
+
+Every block knob (core limit, block_tile_cols, buffer depth) is set here once and reaches the kernels as a
+compile-time arg; the kernels derive every loop bound from those args.
 """
 
 from __future__ import annotations
@@ -20,6 +30,9 @@ import ttnn
 KERNEL_DIR = Path(__file__).parent / "kernels"
 READER_KERNEL = KERNEL_DIR / "g6_untilize_reader.cpp"
 WRITER_KERNEL = KERNEL_DIR / "g6_untilize_writer.cpp"
+TILE_READER_KERNEL = KERNEL_DIR / "g6_untilize_tile_reader.cpp"
+TILE_COMPUTE_KERNEL = KERNEL_DIR / "g6_untilize_compute.cpp"
+TILE_WRITER_KERNEL = KERNEL_DIR / "g6_untilize_tile_writer.cpp"
 
 # Block knobs. None = no cap beyond the work units and the grid.
 CORE_LIMIT = None
@@ -31,14 +44,29 @@ BANK_STAGGER = True
 GATHER_RISCS = 2
 # Free L1 per core the model leaves to the op (BB-05).
 L1_OP_BUDGET_BYTES = 1347776
+# tile_untilize: CB depth (blocks) of cb_tiles and cb_rows, and the cap on one block's width in tiles.
+TILE_BLOCK_DEPTH = 2
+TILE_BLOCK_MAX_COLS = 32
 
 CB_ROW_BLOCK = 0
+CB_TILES = 0
+CB_ROWS = 16
 
 REGIME_ROW_GATHER = "row_gather"
+REGIME_TILE_UNTILIZE = "tile_untilize"
+
+# Element sizes the face-row gather keeps NoC-aligned (64-B face rows).
+_GATHER_DTYPES = (ttnn.uint32, ttnn.int32, ttnn.float32)
+# Input dtype -> output dtype where they differ (block floats untilize to bfloat16).
+OUTPUT_DTYPE = {ttnn.bfloat8_b: ttnn.bfloat16, ttnn.bfloat4_b: ttnn.bfloat16}
+
+
+def output_dtype(input_dtype):
+    return OUTPUT_DTYPE.get(input_dtype, input_dtype)
 
 
 def select_regime(input_tensor) -> str:
-    return REGIME_ROW_GATHER
+    return REGIME_ROW_GATHER if input_tensor.dtype in _GATHER_DTYPES else REGIME_TILE_UNTILIZE
 
 
 def choose_core_rectangle(num_units, grid, core_limit=None):
@@ -58,86 +86,179 @@ def choose_core_rectangle(num_units, grid, core_limit=None):
     return best[1], best[2]
 
 
-def derive_block_tile_cols(tensor_tile_cols, tile_bytes, depth, budget):
-    """Largest divisor of tensor_tile_cols whose CB at full depth fits the L1 budget.
+def _core_list(device, num_units, sub_core_grids):
+    """The program's cores, in work order: a rectangle at (0,0), or the first cores of sub_core_grids."""
+    if sub_core_grids is not None:
+        cores = []
+        for r in sub_core_grids.ranges():
+            for y in range(r.start.y, r.end.y + 1):
+                for x in range(r.start.x, r.end.x + 1):
+                    cores.append((x, y))
+        cap = max(1, min(num_units, len(cores)))
+        if CORE_LIMIT is not None:
+            cap = min(cap, CORE_LIMIT)
+        return cores[:cap]
+    grid = device.compute_with_storage_grid_size()
+    rect_w, rect_h = choose_core_rectangle(num_units, grid, CORE_LIMIT)
+    return [(x, y) for y in range(rect_h) for x in range(rect_w)]
+
+
+def _core_range_set(cores):
+    xs = {x for x, _ in cores}
+    ys = {y for _, y in cores}
+    if len(cores) == len(xs) * len(ys) and max(xs) - min(xs) + 1 == len(xs) and max(ys) - min(ys) + 1 == len(ys):
+        return ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(min(xs), min(ys)), ttnn.CoreCoord(max(xs), max(ys)))])
+    return ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y)) for x, y in cores])
+
+
+def l1_cb_budget(device):
+    """Bytes the program's CBs may take: the op budget, capped by live L1 occupancy.
+
+    The CB region starts at the L1 allocator base and buffers are allocated top-down, so the CBs must end
+    below the lowest allocated L1 address (a resident sharded tensor or an L1 output can sit low).
+    """
+    view = ttnn.get_memory_view(device, ttnn.BufferType.L1)
+    free = view.total_bytes_per_bank
+    for block in view.block_table:
+        if block.get("allocated") == "yes":
+            free = min(free, int(block["address"]))
+    return min(L1_OP_BUDGET_BYTES, free)
+
+
+def _fit_block(tensor_tile_cols, tile_bytes, depth, budget, max_cols=None):
+    """(block_tile_cols, depth): the widest block at the requested depth, else single-buffered."""
+    for d in (depth, 1) if depth > 1 else (depth,):
+        try:
+            return derive_block_tile_cols(tensor_tile_cols, tile_bytes, d, budget, max_cols), d
+        except ValueError:
+            continue
+    raise ValueError(f"g6_untilize: one tile column does not fit the {budget}-B free L1 (CB region)")
+
+
+def derive_block_tile_cols(tensor_tile_cols, tile_bytes, depth, budget, max_cols=None):
+    """Largest divisor of tensor_tile_cols (<= max_cols) whose CB at full depth fits the L1 budget.
 
     A divisor keeps the push quantum identical for every col block, so the CB ring never wraps
     mid-block.
     """
-    for cols in range(tensor_tile_cols, 0, -1):
+    top = tensor_tile_cols if max_cols is None else max(1, min(tensor_tile_cols, max_cols))
+    for cols in range(top, 0, -1):
         if tensor_tile_cols % cols == 0 and depth * cols * tile_bytes <= budget:
             return cols
     raise ValueError(f"g6_untilize: one tile column at depth {depth} exceeds the {budget}-B L1 budget")
 
 
-def _plan(input_tensor):
-    shape = tuple(input_tensor.shape)
-    batch = 1
-    for d in shape[:-2]:
-        batch *= d
-    rows_per_image, row_elems = shape[-2], shape[-1]
-    tile_h, tile_w = input_tensor.tile.tile_shape
-    tile_bytes = input_tensor.tile.get_tile_size(input_tensor.dtype)
-
-    tensor_rows = batch * rows_per_image
-    tile_rows_per_image = -(-rows_per_image // tile_h)
-    tensor_tile_cols = -(-row_elems // tile_w)
-
-    grid = input_tensor.device().compute_with_storage_grid_size()
-    rect_w, rect_h = choose_core_rectangle(tensor_rows, grid, CORE_LIMIT)
-    num_cores = rect_w * rect_h
-
-    block_tile_cols = derive_block_tile_cols(tensor_tile_cols, tile_bytes, ROW_BLOCK_DEPTH, L1_OP_BUDGET_BYTES)
-    num_col_blocks = tensor_tile_cols // block_tile_cols
-    max_core_rows = -(-tensor_rows // num_cores)
-    max_blocks_per_core = -(-max_core_rows // tile_h) * num_col_blocks
-    buffer_depth = min(ROW_BLOCK_DEPTH, max_blocks_per_core)
-
-    return {
-        "regime": select_regime(input_tensor),
-        "grid": (grid.x, grid.y),
-        "rect_w": rect_w,
-        "rect_h": rect_h,
-        "num_cores": num_cores,
-        "tensor_rows": tensor_rows,
-        "rows_per_image": rows_per_image,
-        "row_elems": row_elems,
-        "tile_rows_per_image": tile_rows_per_image,
-        "tensor_tile_cols": tensor_tile_cols,
-        "block_tile_cols": block_tile_cols,
-        "buffer_depth": buffer_depth,
-        "tile_bytes": tile_bytes,
-    }
-
-
 def _core_rows(core_idx, tensor_rows, num_cores):
-    """Contiguous balanced row range; the kernels evaluate the same formula."""
+    """Contiguous balanced range of units; the kernels receive it as runtime args."""
     base, extra = divmod(tensor_rows, num_cores)
     return core_idx * base + min(core_idx, extra), base + (1 if core_idx < extra else 0)
 
 
-def _core_ranges(plan):
-    return ttnn.CoreRangeSet(
-        [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(plan["rect_w"] - 1, plan["rect_h"] - 1))]
-    )
+def _geometry(input_tensor):
+    shape = tuple(input_tensor.shape)
+    padded = tuple(input_tensor.padded_shape)
+    rank = len(shape)
+    batch = 1
+    for d in shape[:-2]:
+        batch *= d
+    rows_per_image = shape[-2] if rank >= 2 else 1
+    padded_rows = padded[-2] if rank >= 2 else 32
+    tile_h, tile_w = input_tensor.tile.tile_shape
+    return {
+        "batch": batch,
+        "rows_per_image": rows_per_image,
+        "row_elems": shape[-1],
+        "tile_rows_per_image": padded_rows // tile_h,
+        "tensor_tile_cols": padded[-1] // tile_w,
+        "valid_tile_cols": -(-shape[-1] // tile_w),
+        "tile_bytes": input_tensor.tile.get_tile_size(input_tensor.dtype),
+    }
 
 
-def describe_plan(input_tensor) -> dict:
+def _store_ct_args(input_tensor, output_tensor, geo):
+    """StoreArgs: logical H, output page rows per image, page width, pages per row, element bytes, contiguous."""
+    out_padded = tuple(output_tensor.padded_shape)
+    out_rows_per_image = out_padded[-2] if len(out_padded) >= 2 else 1
+    elem_bytes = output_tensor.element_size()
+    page_bytes = output_tensor.buffer_page_size()
+    page_elems = page_bytes // elem_bytes
+    pages_per_row = -(-out_padded[-1] // page_elems)
+    contiguous = int(pages_per_row == 1 and out_rows_per_image == geo["rows_per_image"])
+    return [geo["rows_per_image"], out_rows_per_image, page_elems, pages_per_row, elem_bytes, contiguous]
+
+
+def _plan(input_tensor, sub_core_grids=None, budget=None):
+    geo = _geometry(input_tensor)
+    regime = select_regime(input_tensor)
+    device = input_tensor.device()
+    if budget is None:
+        budget = l1_cb_budget(device)
+    if regime == REGIME_ROW_GATHER:
+        tensor_rows = geo["batch"] * geo["rows_per_image"]
+        cores = _core_list(device, tensor_rows, sub_core_grids)
+        num_cores = len(cores)
+        # The gather walks the input's padded tile columns (pure-padding faces are skipped in the kernel).
+        block_tile_cols, depth = _fit_block(geo["tensor_tile_cols"], geo["tile_bytes"], ROW_BLOCK_DEPTH, budget)
+        max_core_rows = -(-tensor_rows // num_cores)
+        max_blocks_per_core = -(-max_core_rows // 32) * (geo["tensor_tile_cols"] // block_tile_cols)
+        buffer_depth = max(1, min(depth, max_blocks_per_core))
+        num_units = tensor_rows
+    else:
+        out_tile_bytes = input_tensor.tile.get_tile_size(output_dtype(input_tensor.dtype))
+        row_units = geo["batch"] * -(-geo["rows_per_image"] // 32)
+        grid = device.compute_with_storage_grid_size()
+        max_cores = len(_core_list(device, 1 << 30, sub_core_grids)) if sub_core_grids is not None else grid.x * grid.y
+        # Split the row into col blocks only as far as needed to give every core a unit.
+        want_col_blocks = max(1, -(-max_cores // max(1, row_units)))
+        width_cap = max(1, -(-geo["valid_tile_cols"] // want_col_blocks))
+        block_tile_cols, buffer_depth = _fit_block(
+            geo["valid_tile_cols"],
+            geo["tile_bytes"] + out_tile_bytes,
+            TILE_BLOCK_DEPTH,
+            budget,
+            min(TILE_BLOCK_MAX_COLS, width_cap),
+        )
+        num_units = row_units * (geo["valid_tile_cols"] // block_tile_cols)
+        cores = _core_list(device, num_units, sub_core_grids)
+        num_cores = len(cores)
+        tensor_rows = geo["batch"] * geo["rows_per_image"]
+    return {
+        "regime": regime,
+        "cores": cores,
+        "num_cores": num_cores,
+        "num_units": num_units,
+        "tensor_rows": tensor_rows,
+        "block_tile_cols": block_tile_cols,
+        "num_col_blocks": geo["valid_tile_cols"] // block_tile_cols,
+        "buffer_depth": buffer_depth,
+        **geo,
+    }
+
+
+def describe_plan(input_tensor, sub_core_grids=None) -> dict:
     """Report the plan a call on this input selects. Dispatches nothing."""
-    plan = _plan(input_tensor)
+    plan = _plan(input_tensor, sub_core_grids)
     roles = {}
-    for y in range(plan["rect_h"]):
-        for x in range(plan["rect_w"]):
-            start, rows = _core_rows(y * plan["rect_w"] + x, plan["tensor_rows"], plan["num_cores"])
-            roles[(x, y)] = {
+    for idx, core in enumerate(plan["cores"]):
+        start, count = _core_rows(idx, plan["num_units"], plan["num_cores"])
+        if plan["regime"] == REGIME_ROW_GATHER:
+            roles[core] = {
                 "reader": "gather_row_block",
                 "writer": "gather_row_block+store_row_block" if GATHER_RISCS == 2 else "store_row_block",
                 "row_start": start,
-                "rows": rows,
+                "rows": count,
+            }
+        else:
+            roles[core] = {
+                "reader": "read_tile_block",
+                "compute": "untilize_block",
+                "writer": "store_row_block",
+                "unit_start": start,
+                "units": count,
             }
     return {
         "regime": plan["regime"],
-        "core_ranges": _core_ranges(plan),
+        "core_ranges": _core_range_set(plan["cores"]),
         "num_cores": plan["num_cores"],
         "block_tile_cols": plan["block_tile_cols"],
         "buffer_depth": plan["buffer_depth"],
@@ -145,8 +266,23 @@ def describe_plan(input_tensor) -> dict:
     }
 
 
-def _build_program_descriptor(input_tensor, output_tensor, plan) -> ttnn.ProgramDescriptor:
-    core_ranges = _core_ranges(plan)
+def _per_core_args(plan, with_core_idx):
+    args = []
+    for idx, (x, y) in enumerate(plan["cores"]):
+        start, count = _core_rows(idx, plan["num_units"], plan["num_cores"])
+        args.append((ttnn.CoreCoord(x, y), [idx, start, count] if with_core_idx else [start, count]))
+    return args
+
+
+def _runtime_args(per_core):
+    rt = ttnn.RuntimeArgs()
+    for core, values in per_core:
+        rt[core.x][core.y] = values
+    return rt
+
+
+def _build_row_gather(input_tensor, output_tensor, plan) -> ttnn.ProgramDescriptor:
+    core_ranges = _core_range_set(plan["cores"])
     tile_bytes = plan["tile_bytes"]
 
     cb_row_block = ttnn.CBDescriptor(
@@ -157,12 +293,12 @@ def _build_program_descriptor(input_tensor, output_tensor, plan) -> ttnn.Program
         ],
     )
 
-    # Shared prefix: g6_untilize::GatherArgs reads indices 0..10 in both kernels.
+    # Shared prefix: g6_untilize::GatherArgs reads indices 0..10 in both kernels, StoreArgs the next 6.
     gather_ct_args = [
         CB_ROW_BLOCK,
         plan["tensor_rows"],
         plan["num_cores"],
-        plan["rect_w"],
+        0,  # unused (was the rectangle width; the core range is now a runtime arg)
         plan["rows_per_image"],
         plan["row_elems"],
         plan["tile_rows_per_image"],
@@ -170,19 +306,19 @@ def _build_program_descriptor(input_tensor, output_tensor, plan) -> ttnn.Program
         plan["block_tile_cols"],
         int(BANK_STAGGER),
         GATHER_RISCS,
-    ]
-    input_accessor_args = ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args()
-    reader_ct_args = gather_ct_args + list(input_accessor_args)
+    ] + _store_ct_args(input_tensor, output_tensor, plan)
+    input_accessor_args = list(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
+    reader_ct_args = gather_ct_args + input_accessor_args
     writer_ct_args = (
-        gather_ct_args
-        + list(input_accessor_args)
-        + list(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
+        gather_ct_args + input_accessor_args + list(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
     )
+    per_core = _per_core_args(plan, with_core_idx=True)
 
     reader = ttnn.KernelDescriptor(
         kernel_source=str(READER_KERNEL),
         core_ranges=core_ranges,
         compile_time_args=reader_ct_args,
+        runtime_args=_runtime_args(per_core),
         common_runtime_args=[input_tensor.buffer_address()],
         config=ttnn.ReaderConfigDescriptor(),
     )
@@ -190,15 +326,93 @@ def _build_program_descriptor(input_tensor, output_tensor, plan) -> ttnn.Program
         kernel_source=str(WRITER_KERNEL),
         core_ranges=core_ranges,
         compile_time_args=writer_ct_args,
+        runtime_args=_runtime_args(per_core),
         common_runtime_args=[output_tensor.buffer_address(), input_tensor.buffer_address()],
         config=ttnn.WriterConfigDescriptor(),
     )
     return ttnn.ProgramDescriptor(kernels=[reader, writer], semaphores=[], cbs=[cb_row_block])
 
 
+# Integer formats the unpacker only moves losslessly straight into a 32-bit DEST (UnpackToDestFp32);
+# through srcA, uint8 tiles come out as zeros.
+_UNPACK_TO_DEST_DTYPES = (ttnn.uint8,)
+
+
+def _compute_config(input_dtype):
+    config = ttnn.ComputeConfigDescriptor()
+    if input_dtype in _UNPACK_TO_DEST_DTYPES:
+        config.fp32_dest_acc_en = True
+        modes = [ttnn.UnpackToDestMode.Default] * 64  # one entry per circular buffer (NUM_CIRCULAR_BUFFERS)
+        modes[CB_TILES] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        config.unpack_to_dest_mode = modes
+    return config
+
+
+def _build_tile_untilize(input_tensor, output_tensor, plan) -> ttnn.ProgramDescriptor:
+    core_ranges = _core_range_set(plan["cores"])
+    bt = plan["block_tile_cols"]
+    depth = plan["buffer_depth"]
+    in_tile_bytes = plan["tile_bytes"]
+    out_dtype = output_tensor.dtype
+    out_tile_bytes = input_tensor.tile.get_tile_size(out_dtype)
+
+    cb_tiles = ttnn.CBDescriptor(
+        total_size=bt * depth * in_tile_bytes,
+        core_ranges=core_ranges,
+        format_descriptors=[
+            ttnn.CBFormatDescriptor(buffer_index=CB_TILES, data_format=input_tensor.dtype, page_size=in_tile_bytes)
+        ],
+    )
+    cb_rows = ttnn.CBDescriptor(
+        total_size=bt * depth * out_tile_bytes,
+        core_ranges=core_ranges,
+        format_descriptors=[
+            ttnn.CBFormatDescriptor(buffer_index=CB_ROWS, data_format=out_dtype, page_size=out_tile_bytes)
+        ],
+    )
+    tile_ct_args = [
+        CB_TILES,
+        CB_ROWS,
+        plan["rows_per_image"],
+        plan["row_elems"],
+        plan["tile_rows_per_image"],
+        plan["tensor_tile_cols"],
+        bt,
+        plan["num_col_blocks"],
+    ]
+    per_core = _per_core_args(plan, with_core_idx=False)
+
+    reader = ttnn.KernelDescriptor(
+        kernel_source=str(TILE_READER_KERNEL),
+        core_ranges=core_ranges,
+        compile_time_args=tile_ct_args + list(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args()),
+        runtime_args=_runtime_args(per_core),
+        common_runtime_args=[input_tensor.buffer_address()],
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    writer = ttnn.KernelDescriptor(
+        kernel_source=str(TILE_WRITER_KERNEL),
+        core_ranges=core_ranges,
+        compile_time_args=tile_ct_args
+        + _store_ct_args(input_tensor, output_tensor, plan)
+        + list(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args()),
+        runtime_args=_runtime_args(per_core),
+        common_runtime_args=[output_tensor.buffer_address()],
+        config=ttnn.WriterConfigDescriptor(),
+    )
+    compute = ttnn.KernelDescriptor(
+        kernel_source=str(TILE_COMPUTE_KERNEL),
+        core_ranges=core_ranges,
+        compile_time_args=[CB_TILES, CB_ROWS, bt],
+        runtime_args=_runtime_args([(core, [values[1]]) for core, values in per_core]),
+        config=_compute_config(input_tensor.dtype),
+    )
+    return ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=[cb_tiles, cb_rows])
+
+
 READER_IDX, WRITER_IDX = 0, 1
 
-# Built once per program-shaping key; a hit only rewrites the two buffer addresses (BB-07).
+# Built once per program-shaping key; a hit only rewrites the buffer addresses (BB-07).
 _DESCRIPTOR_CACHE: dict = {}
 
 
@@ -211,32 +425,61 @@ def _device_key(device):
 
 def _knob_key():
     """Every module knob that shapes the program. Read at call time, so a tuned knob reaches the cache key."""
-    return (CORE_LIMIT, ROW_BLOCK_DEPTH, BANK_STAGGER, GATHER_RISCS, L1_OP_BUDGET_BYTES)
+    return (
+        CORE_LIMIT,
+        ROW_BLOCK_DEPTH,
+        BANK_STAGGER,
+        GATHER_RISCS,
+        L1_OP_BUDGET_BYTES,
+        TILE_BLOCK_DEPTH,
+        TILE_BLOCK_MAX_COLS,
+    )
 
 
-def get_program_descriptor(input_tensor, output_tensor) -> ttnn.ProgramDescriptor:
+def _crs_key(crs):
+    if crs is None:
+        return None
+    return tuple((r.start.x, r.start.y, r.end.x, r.end.y) for r in crs.ranges())
+
+
+_PLAN_CACHE: dict = {}
+
+
+def get_program_descriptor(input_tensor, output_tensor, sub_core_grids=None) -> ttnn.ProgramDescriptor:
     device = input_tensor.device()
     grid = device.compute_with_storage_grid_size()
-    in_mc = input_tensor.memory_config()
-    key = (
+    static_key = (
         tuple(input_tensor.shape),
+        tuple(input_tensor.padded_shape),
         input_tensor.dtype,
         input_tensor.layout,
-        in_mc.memory_layout,
-        in_mc.buffer_type,
+        str(input_tensor.memory_config()),
+        tuple(output_tensor.padded_shape),
+        output_tensor.dtype,
+        str(output_tensor.memory_config()),
+        _crs_key(sub_core_grids),
         _device_key(device),
         grid.x,
         grid.y,
         *_knob_key(),
     )
+    # The plan depends on live L1 occupancy (the CB budget), so its block shape is part of the key.
+    budget = l1_cb_budget(device)
+    plan = _PLAN_CACHE.get((static_key, budget))
+    if plan is None:
+        plan = _plan(input_tensor, sub_core_grids, budget)
+        _PLAN_CACHE[(static_key, budget)] = plan
+    key = (static_key, plan["block_tile_cols"], plan["buffer_depth"])
     descriptor = _DESCRIPTOR_CACHE.get(key)
     if descriptor is None:
-        descriptor = _build_program_descriptor(input_tensor, output_tensor, _plan(input_tensor))
+        build = _build_row_gather if plan["regime"] == REGIME_ROW_GATHER else _build_tile_untilize
+        descriptor = build(input_tensor, output_tensor, plan)
         _DESCRIPTOR_CACHE[key] = descriptor
         return descriptor
     # Elements of descriptor.kernels alias the stored C++ descriptors, so these writes persist.
     kernels = descriptor.kernels
     kernels[READER_IDX].common_runtime_args[0] = input_tensor.buffer_address()
     kernels[WRITER_IDX].common_runtime_args[0] = output_tensor.buffer_address()
-    kernels[WRITER_IDX].common_runtime_args[1] = input_tensor.buffer_address()
+    if len(kernels[WRITER_IDX].common_runtime_args) > 1:
+        kernels[WRITER_IDX].common_runtime_args[1] = input_tensor.buffer_address()
     return descriptor

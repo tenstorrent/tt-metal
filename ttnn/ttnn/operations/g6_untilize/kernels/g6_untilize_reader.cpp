@@ -6,10 +6,12 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "g6_untilize_gather.hpp"
+#include "g6_untilize_store.hpp"
 
 void kernel_main() {
     using A = g6_untilize::GatherArgs;
-    constexpr auto input_args = TensorAccessorArgs<A::next_ct_arg>();
+    // The reader shares the writer CT-arg layout (gather args, store args, input accessor).
+    constexpr auto input_args = TensorAccessorArgs<g6_untilize::StoreArgs<A::next_ct_arg>::next_ct_arg>();
 
     const g6_untilize::CoreRows mine = g6_untilize::core_rows();
     const uint32_t first_c = g6_untilize::first_tile_col(mine);

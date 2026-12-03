@@ -151,35 +151,44 @@ def test_plan_single_rectangle_multicore(device):
 
 
 @pytest.mark.parametrize(
-    "kwargs, message",
+    "kwargs",
     [
-        ({"use_multicore": False}, "(?i)use_multicore"),
-        (
-            {"sub_core_grids": ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))])},
-            "(?i)sub_core_grids",
-        ),
+        {"use_multicore": False},
+        {"sub_core_grids": ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))])},
+        {"sub_core_grids": ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 0))])},
+        {"memory_config": ttnn.DRAM_MEMORY_CONFIG},
+        {"memory_config": ttnn.L1_MEMORY_CONFIG},
     ],
-    ids=["use_multicore_false", "sub_core_grids_set"],
+    ids=["use_multicore_false", "sub_core_grids_one_core", "sub_core_grids_four_cores", "dram_out", "l1_out"],
 )
-def test_rejects_keywords(device, expect_error, kwargs, message):
+def test_accepts_ttnn_keywords(device, kwargs):
+    """Every ttnn.untilize keyword form is answered by the op's own program, bit-exact."""
     torch.manual_seed(42)
-    x_tt = _to_device(_random_uint32(SHAPE), device)
-    with expect_error(ValueError, message):
-        g6_untilize(x_tt, **kwargs)
+    x = _random_uint32(SHAPE)
+    out = g6_untilize(_to_device(x, device), **kwargs)
+    assert out.layout == ttnn.ROW_MAJOR_LAYOUT and out.dtype == ttnn.uint32
+    expected_mc = kwargs.get("memory_config", ttnn.DRAM_MEMORY_CONFIG)
+    assert out.memory_config() == expected_mc, f"{out.memory_config()} != {expected_mc}"
+    _assert_bits_equal(ttnn.to_torch(out), torch_g6_untilize(x), "g6_untilize vs torch.clone")
 
 
-@pytest.mark.parametrize(
-    "case, message",
-    [("host_tensor", "(?i)device"), ("rank_3", "(?i)rank"), ("l1_interleaved", "(?i)dram")],
-    ids=["host_tensor", "rank_3", "l1_interleaved"],
-)
-def test_rejects_inputs(device, expect_error, case, message):
+def test_rejects_host_tensor(device, expect_error):
     torch.manual_seed(42)
-    if case == "host_tensor":
-        x_tt = ttnn.from_torch(_random_uint32(SHAPE), dtype=ttnn.uint32, layout=ttnn.TILE_LAYOUT)
-    elif case == "rank_3":
-        x_tt = _to_device(_random_uint32(SHAPE[1:]), device)
-    else:
-        x_tt = _to_device(_random_uint32(SHAPE), device, memory_config=ttnn.L1_MEMORY_CONFIG)
-    with expect_error((ValueError, RuntimeError), message):
+    x_tt = ttnn.from_torch(_random_uint32(SHAPE), dtype=ttnn.uint32, layout=ttnn.TILE_LAYOUT)
+    with expect_error(RuntimeError, "must be allocated on a device"):
         g6_untilize(x_tt, **PRODUCTION_KWARGS)
+
+
+@pytest.mark.parametrize("case", ["rank_3", "l1_interleaved"])
+def test_accepts_former_refusals(device, case):
+    """Rank 3 and an L1 input were refused before the no-native-fallback refinement; now the op answers them."""
+    torch.manual_seed(42)
+    if case == "rank_3":
+        x = _random_uint32(SHAPE[1:])
+        x_tt = _to_device(x, device)
+    else:
+        x = _random_uint32(SHAPE)
+        x_tt = _to_device(x, device, memory_config=ttnn.L1_MEMORY_CONFIG)
+    out = g6_untilize(x_tt, **PRODUCTION_KWARGS)
+    assert out.memory_config() == x_tt.memory_config()
+    _assert_bits_equal(ttnn.to_torch(out), torch_g6_untilize(x), "g6_untilize vs torch.clone")
