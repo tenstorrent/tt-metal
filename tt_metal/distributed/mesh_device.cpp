@@ -1537,8 +1537,8 @@ void MeshDeviceImpl::clear_loaded_sub_device_manager() {
     sub_device_manager_tracker_->clear_loaded_sub_device_manager();
 }
 void MeshDeviceImpl::drain_held_workloads_nolock() {
-    // The held workloads' sub-device ids name sub-devices of the active manager, and switching managers drains only
-    // the stall group, and not at all on the last command queue.
+    // Neither caller has waited for these workloads: switching sub-device managers drains only the stall group, and
+    // not at all on the last command queue, and quiesce's wait_for_completion does nothing in slow dispatch.
     for (auto& command_queue : mesh_command_queues_) {
         auto& held = held_workloads_.at(command_queue->id());
         if (!held.empty()) {
@@ -2214,12 +2214,9 @@ void MeshDeviceImpl::quiesce_internal() {
         mesh_command_queues_[cq_id]->wait_for_completion(/*reset_launch_msg_state=*/cq_id == launch_msg_reset_cq);
     }
     {
-        // Every queue has finished its work, and resetting its events below would invalidate the held workloads'
-        // completion events.
+        // Resetting the queues' events below would invalidate the held workloads' completion events.
         auto lock = lock_api();
-        for (auto& held : held_workloads_) {
-            held.clear();
-        }
+        drain_held_workloads_nolock();
     }
     for (auto& command_queue : mesh_command_queues_) {
         command_queue->finish_and_reset_in_use();

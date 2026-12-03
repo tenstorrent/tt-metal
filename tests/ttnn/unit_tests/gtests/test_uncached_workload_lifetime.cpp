@@ -10,8 +10,10 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <future>
 #include <variant>
 #include <vector>
 
@@ -427,16 +429,24 @@ TEST_F(UncachedWorkloadLifetimeTest, HeldWorkloadDoesNotBlockOtherSubDevice) {
     mesh_device_->remove_sub_device_manager(manager);
 }
 
-// Quiescing waits for every command queue, so it releases the held workloads, including the last one, whose
-// completion has not been recorded yet.
-TEST_F(UncachedWorkloadLifetimeTest, QuiesceReleasesHeldWorkloads) {
+// Quiescing releases the held workloads, including the last one, whose completion has not been recorded yet, but only
+// once the device has finished them: here quiesce runs while the op still waits at the gate.
+TEST_F(UncachedWorkloadLifetimeTest, QuiesceWaitsForHeldWorkloadsThenReleasesThem) {
     mesh_device_->disable_and_clear_program_cache();
     const GlobalSemaphore gate = make_semaphore(mesh_device_.get());
     (void)ttnn::device_operation::launch<GatedOp<ParkedSemaphoreFactory>>(Attrs{.global_semaphores = {gate}}, input());
     EXPECT_EQ(num_pending(), 1u);
+    const size_t held = l1_allocated();
+
+    auto quiesced = std::async(std::launch::async, [&] { mesh_device_->quiesce_devices(); });
+    EXPECT_EQ(quiesced.wait_for(std::chrono::milliseconds(500)), std::future_status::timeout)
+        << "Quiesce should wait for the op held at the gate";
+    EXPECT_EQ(l1_allocated(), held) << "The factory's allocation should be held while the op waits at the gate";
     open(gate);
-    mesh_device_->quiesce_devices();
+    quiesced.get();
+
     EXPECT_EQ(num_pending(), 0u);
+    EXPECT_LT(l1_allocated(), held);
 }
 
 // With the program cache enabled, the cache keeps the workload, so nothing is held for it beside the cache.

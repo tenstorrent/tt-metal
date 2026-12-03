@@ -209,7 +209,8 @@ private:
     std::vector<std::vector<HeldWorkload>> held_workloads_;
     // Whether the hosts of this mesh allocate in lockstep, so only finish(), after its cross-host barrier, releases.
     bool spans_hosts() const;
-    // Before a sub-device manager switch, with the API lock held: waits for every held workload and releases it.
+    // Before a sub-device manager switch or a quiesce, with the API lock held: waits for every held workload and
+    // releases it.
     void drain_held_workloads_nolock();
 
     // Owns the real-time profiler subsystem (per-device sockets, receiver thread, Tracy
