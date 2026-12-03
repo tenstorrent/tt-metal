@@ -363,6 +363,14 @@ class DS41PrefillRuntime:
         PB.9X / PB.9G (PACKED=on, PACKED_GLUED=on): also the glued layout kinds (tt/packed_device.warm_glued_chunks: every
         segment count, fresh / continued / near-the-end histories, lane-shaped, 1-token and idle segments) in slots
         0..5, so a packed chunk builds nothing on the request path either."""
+        from ..indexer import warm_topk_grids
+
+        # CC.1: the index top-k runs on the whole grid outside gather-hide regions and on their 11 x 10 compute grid
+        # inside: every top-k of the warm-up builds both programs (whether a site runs in a region is runtime data)
+        with warm_topk_grids(self.mesh_device):
+            self._compile(kv_cache)
+
+    def _compile(self, kv_cache: DS41KvCaches) -> None:
         from ..page_copy import on as pos_dynamic
 
         ttnn = self._ttnn

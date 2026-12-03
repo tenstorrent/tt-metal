@@ -1,0 +1,77 @@
+{
+ "used": [
+  {
+   "id": "DS41-427",
+   "how": "the index top-k was the known non-matmul op on mm_cores; moved to sub_cores (whole grid, region grid inside) and ran CC.1P's strict packed no-rebuild check for the second-program risk it names",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-382",
+   "how": "region ops keep the compute sub-device's grid: the moves use sub_cores / nonmm_grid / dm_grid, which answer max_grid inside a gather-hide region",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-286",
+   "how": "expected the top-k's bits to change with its core count (110 -> 120); judged determinism and accuracy, not bit identity (owner 2026-12-03)",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-176",
+   "how": "kept the cores.py stand-ins (typecast / to_rm / maximum) that matter inside gather-hide regions; only the NONMM_MAX_CORES setting went",
+   "traced": true,
+   "cited": false
+  }
+ ],
+ "contradicted": [
+  {
+   "id": "DS41-427",
+   "evidence": "Fix says 'moving it needs an owner decision': the owner decided on 2026-12-03 (CC.1 brief); tt/indexer.py topk_large_indices now passes sub_cores(x); audit generated/ds41_cores/cores_cc1_5120_iter.json: indexer_topk 110 -> 120 cores, 0.5474 -> 0.5473 ms; entry rewritten to the current state (tt/indexer.py sub_cores, DS41-464 warm-up)",
+   "cited": true
+  }
+ ],
+ "missing": [
+  "The FIX.15 core audit read the real-time records' 16-bit runtime ids (F262) without unwrapping: every stock op landed in '(no call)' with section '?' (tests/perf/test_core_audit.py, CC.1)",
+  "A non-matmul op that runs both inside a gather-hide region (11 x 10) and outside (12 x 10) at one call site needs both programs warmed by runtime.compile: whether a region runs there is runtime data (now DS41-464)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no padding or inflated work: the moves only change the grid argument of three non-matmul calls"
+  }
+ ],
+ "cited_only": [
+  "DS41-464",
+  "DS41-465"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "CC.1",
+  "role": "fix",
+  "attempt": 2,
+  "agent": "bringup-engineer",
+  "t": "2026-12-03T10:05:15",
+  "head": "9d857c3edf6",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/REMOVED.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/CC.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/CC.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/CC.1.fix.2.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_core_audit.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_skip_hang_loop.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_topk_resync.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/compressor.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/cores.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/engram_add.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/indexer.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/runners/adapter.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py"
+  ]
+ }
+}

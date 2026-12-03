@@ -16,7 +16,7 @@ steady chunk at the first point (the last full layer, model.decoder[0] - 1) is r
     HANGLOOP_MINUTES   stop after this many minutes (default 20); HANGLOOP_ROUNDS caps the rounds (default 1000)
     HANGLOOP_WATCH     1 (default): a real-time profiler callback for the whole loop keeps, per kernel set, the
                        most cores any program ran on (rule 18, owner 2026-11-18: a MATMUL program over
-                       tt/cores.max_worker_cores, or any program over tt/cores.nonmm_max_cores, is printed as OVER at
+                       tt/cores.max_worker_cores, or any program over the chip's grid, is printed as OVER at
                        the end of every round; non-matmul programs over the matmul cap are listed as UNCAPPED), and
                        per chip the last programs that finished; on an error
                        (a hang) it prints those per chip before the teardown: the program after them is the one in
@@ -44,7 +44,7 @@ from models.demos.common.bringup.core import metrics
 from models.demos.common.bringup.testing import batch, profiler
 from models.demos.common.bringup.testing.harness import mesh_parametrize, spec
 from models.demos.common.bringup.testing.profile import PositionGolden
-from models.demos.deepseek_v41_flash_d_p.tt.cores import max_worker_cores, nonmm_max_cores
+from models.demos.deepseek_v41_flash_d_p.tt.cores import max_worker_cores
 from models.demos.deepseek_v41_flash_d_p.tt.settings import settings
 
 S = spec()
@@ -53,8 +53,14 @@ REPLAY = 128
 
 
 # a program doing matmul work, by its kernels' file names (stock matmul / bmm / sdpa, the MoE block's gate-up / down,
-# the experts, the indexer score): held to MAX_WORKER_CORES (owner 2026-11-18); every other program to NONMM_MAX_CORES
+# the experts, the indexer score): held to MAX_WORKER_CORES (owner 2026-11-18); every other program to the whole grid
+# (CC.1: NONMM_MAX_CORES removed)
 _MM_KERNEL = ("matmul", "bmm", "sdpa", "mm_", "gate_up", "down_", "expert", "score", "attn")
+
+
+def _full_grid(mesh) -> int:
+    g = mesh.compute_with_storage_grid_size()
+    return g.x * g.y
 
 
 def _is_mm(key) -> bool:
@@ -152,7 +158,7 @@ def test_skip_hang_loop(mesh_device, monkeypatch):
         model.use_decoder_skip("decode")
     keep_layer = model.decoder[0] - 1  # (model.decoder: the skipped layers 20..39; 19 is the last full one)
     watch = (
-        _Watch(max_worker_cores(mesh_device), nonmm_max_cores(mesh_device))
+        _Watch(max_worker_cores(mesh_device), _full_grid(mesh_device))
         if os.environ.get("HANGLOOP_WATCH", "1") == "1"
         else None
     )

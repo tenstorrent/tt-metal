@@ -5,7 +5,7 @@
 #63538 fused cross-core join, #66654 physical-width row split) at this model's shapes on the held mesh.
 
 Mesh only (0 model loads; the resident runner's open mesh). Every call goes through the model's own wrapper
-(tt/indexer.py topk_large_indices: the fork on the matmul grid, mm_cores). The input is replicated, so every chip runs
+(tt/indexer.py topk_large_indices: the fork on the whole grid since CC.1, sub_cores). The input is replicated, so every chip runs
 the same rows: chip 0 is checked against torch (the fork's tests/reference.py: the values the ids point at equal the
 k largest of the valid columns position by position, ids distinct and in range, sentinels exact), every other chip
 must equal chip 0 bit for bit, and 3 more calls (another input between) must repeat it bit for bit.
@@ -118,7 +118,7 @@ def test_topk_resync_model_shapes(mesh_device):
     if mesh_device is None:
         pytest.skip("device test")
     import ttnn
-    from models.demos.deepseek_v41_flash_d_p.tt.cores import mm_cores
+    from models.demos.deepseek_v41_flash_d_p.tt.cores import sub_cores
     from models.demos.deepseek_v41_flash_d_p.tt.indexer import topk_large_indices
 
     mesh = mesh_device
@@ -158,7 +158,7 @@ def test_topk_resync_model_shapes(mesh_device):
         # rows of one core vs rows split over a core pair (#63538: a split row of <= 32 chunks keeps the one-core
         # tie order); and the stock op on the same input (same values; ids may differ only between tied keys)
         rows_eq = int(sum(torch.equal(ids0[r], ids0[0]) for r in range(rows)))
-        st = ttnn.experimental.topk_large_indices(t, k=k, sub_core_grids=mm_cores(t), **kw)
+        st = ttnn.experimental.topk_large_indices(t, k=k, sub_core_grids=sub_cores(t), **kw)
         sid = _ids(st)[0].reshape(rows, k)
         ttnn.deallocate(st)
         stock_rows = int((sid != ids0).any(-1).sum())

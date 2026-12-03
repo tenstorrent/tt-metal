@@ -72,7 +72,7 @@ from . import ccl, cores, history_gather, host_alloc, index_keys
 from . import mm_configs as mm
 from .ccl import dealloc
 from .common import DRAM, SP_AXIS, TP_AXIS, attn_compute_config, cast, tp_sum
-from .cores import dm_grid, from_torch, max_grid, slice_write, sub_cores, sub_cores_tiled, to_rm, to_tile
+from .cores import dm_grid, from_torch, slice_write, sub_cores, sub_cores_tiled, to_rm, to_tile
 from .norm import TtDistributedRmsNorm
 from .rope import GluedStarts, RowsMemo, glued_slices, pair_table, rope_stock, rot_mats
 from .served import CacheSlab, alloc_served
@@ -207,7 +207,7 @@ def ckv_records(mesh, rows_rm: ttnn.Tensor) -> ttnn.Tensor:
     out = ttnn.allocate_tensor_on_device(
         ttnn.Shape(shape[:-1] + [BFP4_ROW_BYTES]), ttnn.uint8, ttnn.ROW_MAJOR_LAYOUT, mesh, DRAM
     )
-    ttnn.bringup.ckv_bfp4(tile, out, 0, memory_config=DRAM, compact=True, max_grid=max_grid())
+    ttnn.bringup.ckv_bfp4(tile, out, 0, memory_config=DRAM, compact=True, max_grid=dm_grid())  # CC.1: no matmul
     if tile is not rows_rm:
         dealloc(tile)
     return out

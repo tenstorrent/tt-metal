@@ -2164,3 +2164,106 @@ tasks:
   brief:
     prior_work: PL.2
     details: Gate only. A failure goes to the overseer.
+- id: CC.1
+  title: 'OWNER 2026-12-03: no op but matmuls on the 110-core cap: audit every program of a chunk (5120 and packed 8192) for non-matmul programs on the capped grid and move each to the full 12 x 10 grid
+    (new bits allowed: determinism and accuracy are the bar; new reference records at this commit)'
+  step: perf
+  role: fix
+  precheck: false
+  device: true
+  ab_mode: none
+  deps:
+  - PL.4
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/REMOVED.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/hooks.py
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/CC.1_report.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md
+  - models/demos/deepseek_v41_flash_d_p/tests
+  - models/demos/deepseek_v41_flash_d_p/tt
+  - ttnn/CMakeLists.txt
+  - ttnn/cpp/ttnn-nanobind
+  - ttnn/cpp/ttnn/operations
+  - ttnn/ttnn/__init__.py
+  - ttnn/ttnn/bringup
+  gate:
+    cmd: BRINGUP_CHUNK=5120 BRINGUP_RUNG=last scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/tests/test_ladder.py && BRINGUP_CHUNK=5120 scripts/run_safe_pytest.sh --run-all
+      --no-precompile models/demos/common/bringup/tests/test_determinism.py && BRINGUP_CHUNK=5120 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_determinism.py
+      && BRINGUP_CHUNK=5120 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_decoder_skip_decode.py && BRINGUP_CHUNK=5120 scripts/run_safe_pytest.sh --run-all
+      --no-precompile models/demos/common/bringup/tests/test_contract.py && BRINGUP_CHUNK=5120 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_outside_history.py
+      && BRINGUP_CHUNK=5120 CROSS_LABEL=bt_cc1_5120 CROSS_REF_LABEL=mb_cl1_5120 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py && BRINGUP_CHUNK=5120
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode CORES_TAG=_cc1_5120 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/perf/test_core_audit.py
+    metrics:
+      err_layer_L*: <= limit
+      err_state_*_L*: <= limit
+      err_final_hidden*: <= limit
+      top5_overlap*: '>= limit'
+      determinism_max_abs_diff*: == 0
+      contract_checks_failed*: == 0
+      outside_history_max_abs_diff: == 0
+      cross_branch_repeat_mismatch_*: == 0
+      cross_branch_compared_*: '> 0'
+      cores_over_cap*: == 0
+      cores_nonmatmul_capped*: == 0
+  brief:
+    prior_work: tt/cores.py module docstring (agent rule 18 and its listed exceptions); tests/perf/test_core_audit.py (FIX.15); known_issues DS41-382, DS41-427; results/PM.1_report.md (the mhc_post feed
+      ports, already moved)
+    details: 'OWNER 2026-12-03: "ensure that no ops (other than matmuls) have the 110-core cap". The rule: at most 110 cores (11 x 10) of a chip run MATMUL compute at once; nothing else is capped. Matmul
+      here means a program whose cores run matmul_tiles / matmul blocks (dense matmuls, grouped_matmul, sparse_sdpa, the RoPE fork''s x @ trans_mat, rms_norm''s one-hot combine, mhc_pre''s projection, mhc_post
+      with stats); in a fused op only the cores that run the matmul phase are held to 110.
+
+      1. AUDIT (measured, on the resident runner): extend tests/perf/test_core_audit.py so that besides the OVER list it lists every program that runs on the capped matmul grid (<= max_worker_cores and
+      on the 11 x 10 rectangle, or with a sub_core_grids / max_grid / worker_grid / mm_cores / nonmm_on_mm_grid argument from the model) and has NO matmul phase; record cores_over_cap (count over 110) and
+      cores_nonmatmul_capped (count of non-matmul programs on the cap, with the op names in the record''s ''first''). Also read the code (tt/*.py: every worker_grid(), worker_cores(), max_grid, mm_cores,
+      nonmm_on_mm_grid, CORE_CAPS, DM_GRID, NONMM_MAX_CORES use) so nothing the audit''s one chunk misses is left. Run it at 5120 (the gate''s shape) and packed 8192 (CC.1P''s).
+
+      2. FIX every non-matmul program found: give it the full grid (dm_grid / None / the op''s own default). Known today: the index top-k (topk_large_indices on mm_cores, DS41-427: its tie order depends
+      on the core count) and mhc_pre_xing_pack''s engram mode (results depend on the core count): move them to 12 x 10 too. OWNER 2026-12-03: bit identity with the old reference records is NOT a requirement
+      ("does it look logical that we cap it to a smaller core count only so that some result doesn''t change on the 4th decimal?"). The bar is: determinism 0 (identical bits run to run, so the result must
+      not depend on timing or core scheduling, only on the fixed grid), accuracy within its limits, contract and outside history clean. Different bits from mb_cl1_5120 / bt_cv1_8192 are expected and fine;
+      the gate records new reference records bt_cc1_5120 (and CC.1P bt_cc1_8192 / bt_cc1_8192_decode) at this commit, which later steps compare against. Report which ops changed the bits and the accuracy
+      before / after.
+
+      3. Inside a packed gather-hide region (tt/gather_hide.py: compute 11 x 10 sub-device, gathers on column 12) a non-matmul op cannot use column 12 while the gather runs: report each such op and whether
+      it can move outside the region or to the gather sub-device''s idle cores; do not break DS41-382. With CORES_AUDIT_REGIONS=report the audit lists region ops without failing and records cores_nonmatmul_capped_outside_regions
+      (CC.1P gates it == 0).
+
+      4. No new switch unless the change is not bit-identical; remove CORE_CAPS / DM_GRID / NONMM_MAX_CORES values nobody uses after this (settings.py, with REMOVED.md rows). Determinism outranks everything.
+
+      Report results/CC.1_report.md: the audit table before / after (op, section, cores before, cores after, matmul yes/no), what stays capped and why, the device ms of the moved ops before / after from
+      the audit. Run only the tests you add and the model-level checks; no fork regression suites on this box.'
+- id: CC.1P
+  title: 'OWNER 2026-12-03: CC.1 at 8192 / packed: new reference records bt_cc1_8192 (decoder skip off and decode; repeat identical), packed fast tier, strict no-rebuild, deep prompt-leakage sweep and the
+    core audit on the packed path (gate only)'
+  step: perf
+  role: fix
+  precheck: true
+  device: true
+  ab_mode: none
+  deps:
+  - CC.1
+  paths: []
+  gate:
+    cmd: BRINGUP_CHUNK=8192 CROSS_LABEL=bt_cc1_8192 CROSS_REF_LABEL=bt_cv1_8192 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py && BRINGUP_CHUNK=8192
+      DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on
+      DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_fast_tier.py
+      && NO_REBUILD_PACKED_STRICT=1 BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on
+      DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh
+      --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_no_rebuild.py && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on
+      DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on BRINGUP_POS_TOKENS=agentic_cc
+      DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_deep_sweep.py && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on
+      DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode CORES_TAG=_cc1_packed CORES_AUDIT_REGIONS=report scripts/run_safe_pytest.sh --run-all --no-precompile
+      models/demos/deepseek_v41_flash_d_p/tests/perf/test_core_audit.py
+    metrics:
+      cross_branch_repeat_mismatch_*: == 0
+      cross_branch_compared_*: '> 0'
+      no_rebuild_pass_*: == 1
+      program_builds_after_warmup_*: == 0
+      cores_over_cap*: == 0
+      cores_nonmatmul_capped_outside_regions*: == 0
+  brief:
+    prior_work: CC.1
+    details: Gate only. A failure goes to the overseer.

@@ -2333,3 +2333,50 @@
   `resident submit --cmd "scripts/run_safe_pytest.sh --run-all --no-precompile
   models/demos/deepseek_v41_flash_d_p/tests/test_mhc_post_ports_beyond.py"`; gate
   `PYTHONPATH=$PWD python -m models.demos.common.bringup gate PM.1 --spec $BRINGUP_SPEC --check`.
+
+## CC.1 (fix.2, 2026-12-03): no op but matmuls on the 110-core cap (OWNER 2026-12-03)
+- Attempt 1 was interrupted with no change in the tree; this attempt started clean.
+- Audit (tests/perf/test_core_audit.py, now BATCH_SHARED / BATCH_LAYERS executed): every row classified matmul
+  (whole: every core runs a matmul phase; fused: matmul + other roles, only the matmul cores capped: MoE block, ring
+  indexer score, mhc_post with the feed) or not, and capped by the grid argument the call passed (a sub_core_grids /
+  max_grid / core_grid of max_worker_cores cores, or any grid inside a gather-hide region, counted apart); a call with
+  no grid argument on exactly 110 cores also counts (a fork capping itself). Metrics cores_over_cap,
+  cores_nonmatmul_capped, cores_nonmatmul_capped_outside_regions, cores_nonmatmul_in_regions,
+  cores_unclassified_on_cap (+ CORES_TAG). CORES_AUDIT_REGIONS=report: region-only rows do not fail. Packed mode
+  (PACKED=on, chunk 8192): one glued CORES_PACKED_CASE chunk (lanes4x2k default) at CORES_PACKED_POS (1024000, capped
+  at the load's max_seq) through the serving runtime's held model, after its previous chunk.
+- Audit bugs fixed on the way (DS41-465): the records' runtime_id is 16 bits (F262), so every stock op fell into
+  "(no call)"; the ids are unwrapped from the first marker. Records give a core count only: three indexer
+  conversions at 160x7040 ran on exactly 110 cores from their own split (1100 tiles, 10 a core) with the whole grid
+  passed: not capped.
+- Found (5120, before): topk_large_indices (indexer.py, both sites, mm_cores), mhc_pre_xing_pack engram mode
+  (engram_add.py, max_grid). Code read (every max_grid / mm_cores / worker_grid / rope_grid / nonmm_on_mm_grid use in
+  tt/*.py): also compressor.ckv_records' ckv_bfp4 (max_grid; not on the audited chunk). Everything else with max_grid
+  is a matmul program (grouped_matmul, sparse_sdpa, the RoPE fork, the rms_norm fork, mhc_post with stats, the ring
+  score's matmul cores, mm_configs' worker_grid, host_alloc's plan mirrors of rms_norm / mhc_post).
+- Fix: top-k on sub_cores (12 x 10; the region grid inside a region), the engram pack on nonmm_grid, ckv_bfp4 on
+  dm_grid. NONMM_MAX_CORES removed (only 0 was used; REMOVED.md), cores.nonmm_max_cores with it;
+  tests/test_skip_hang_loop.py watches non-matmul programs against the chip's grid; tests/test_topk_resync.py's stock
+  comparison on sub_cores. No new switch.
+- DS41-427 / DS41-464: the same top-k site runs in a gather-hide region (11 x 10) on some chunks and outside (12 x 10)
+  on others (runtime data): the held-process strict packed no-rebuild built 1 top-k program on lanes4x1600s. Fix:
+  runtime.compile runs under indexer.warm_topk_grids (each top-k also builds its other grid: the 11 x 10 twin on the
+  same input outside a region, the whole-grid twin on zeros of the in-region call's spec after the warm-up). Cold
+  (--fresh) strict packed no-rebuild: 9 / 9 paths PASS, 0 builds, runtime.compile 91.9 s.
+- Packed 8192 audit (lanes4x2k at 1024000, report mode): 0 non-matmul rows capped outside regions, 0 matmul rows over;
+  8 non-matmul rows also run inside gather-hide regions on the 11 x 10 compute sub-device (ckv_bfp4_rows,
+  unpack_fp8_rows, block_max_bf16, topk_large_indices, block_gather, block_keys, multiply, typecast): they are the
+  regions' cover; a program runs on one sub-device, so none can use column 11 while the gathers run (DS41-382).
+- Rule 20: no per-chunk value touched; the twins run in runtime.compile only.
+- Core map after (rule 18): topk_large_indices 120 cores, rows split over cores, 0 matmul; mhc_pre_xing_pack engram
+  mode 120 cores, SFPU sums, 0 matmul; ckv_bfp4 (ckv_records) the whole grid, 0 matmul. Inside a region all three
+  keep the compute sub-device's 110.
+- Bits / accuracy: cross_branch bt_cc1_5120 vs mb_cl1_5120 87 of 91 differ from layer_L01 (engram pack, then the
+  top-k's ties from L02); determinism all 0, repeat mismatch 0, contract 0, outside history 0; ladder err_final_hidden
+  0.1334 -> 0.1351 (limit 0.2422), L39 0.523 -> 0.768 (limit 1.533), window_kv_L20 0.126 -> 0.135 (limit 0.151).
+  Device ms of the moved ops at 5120: top-k 0.5474 -> 0.5473 (4 calls) and 0.0501 -> 0.0499, engram pack 0.3359 ->
+  0.3332 (2 calls): no speed change. Gate CC.1 --check PASS. results/CC.1_report.md.
+- Re-run: audit `resident submit --cmd "BRINGUP_CHUNK=5120 DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident
+  BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode CORES_TAG=_cc1_5120 scripts/run_safe_pytest.sh --run-all
+  --no-precompile models/demos/deepseek_v41_flash_d_p/tests/perf/test_core_audit.py"`; gate
+  `PYTHONPATH=$PWD python -m models.demos.common.bringup gate CC.1 --spec $BRINGUP_SPEC --check`.

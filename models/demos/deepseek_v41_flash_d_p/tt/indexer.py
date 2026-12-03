@@ -64,7 +64,7 @@ from . import ccl, cores, index_keys
 from . import mm_configs as mm
 from .ccl import dealloc
 from .common import DRAM, SP_AXIS, TP_AXIS, attn_compute_config, dense_dtype, gemm_dtype, gemm_input, tp_sum
-from .cores import dm_grid, from_torch, in_region, max_grid, mm_cores, sub_cores, sub_cores_tiled
+from .cores import dm_grid, from_torch, in_region, max_grid, sub_cores, sub_cores_tiled
 from .rope import RopeTable, rope_chain
 from .settings import settings
 
@@ -101,10 +101,70 @@ def topk_large_indices(x: ttnn.Tensor, **kw) -> ttnn.Tensor:
         if settings.get("INDEX_TOPK_OP") == "fork"
         else ttnn.experimental.topk_large_indices
     )
-    # FIX.15 / P1.6d: no matmul, but kept on the matmul grid (mm_cores) under either CORE_CAPS (DS41-427): on the
-    # whole grid L20's candidate pool picks other tied blocks (cross_branch: 40 of 91 records differ from L20) and a
-    # top-k called both inside and outside gather-hide regions needs a second program (a build after warm-up)
-    return op(x, sub_core_grids=mm_cores(x), **kw)
+    # CC.1 (OWNER 2026-12-03, agent rule 18: only matmuls are capped): no matmul, so the whole grid (sub_cores; inside
+    # a gather-hide region the region's compute sub-device). Its tie order follows the core count (DS41-427): the
+    # whole grid is one fixed grid outside regions, so the bits are still the same run to run (new reference records
+    # bt_cc1_*). A top-k site both inside and outside regions has one program a grid: runtime.compile warms both
+    # (warm_topk_grids; whether a region runs at a site is a host decision on runtime data, rule 20)
+    out = op(x, sub_core_grids=sub_cores(x), **kw)
+    if _TOPK_WARM[0] is not None and max_grid(x) is not None:
+        _topk_twin(op, x, kw)
+    return out
+
+
+_TOPK_WARM = [None]  # runtime.compile (warm_topk_grids): the in-region top-k calls whose whole-grid twin is pending
+
+
+def _topk_twin(op, x: ttnn.Tensor, kw: dict) -> None:
+    """Warm-up only: the same top-k's program on the other grid. Outside a region: the region grid's (max_grid's cores)
+    now, on the same input; inside one (the whole grid spans both sub-devices, DS41-382): its spec kept, run on zeros
+    of that spec when warm_topk_grids ends."""
+    if in_region():
+        spec = lambda t: (tuple(int(d) for d in t.shape), t.dtype, t.layout, t.memory_config())  # noqa: E731
+        _TOPK_WARM[0].append(
+            (op, spec(x), {k: (("tensor", spec(v)) if isinstance(v, ttnn.Tensor) else v) for k, v in kw.items()})
+        )
+        return
+    twin = op(x, sub_core_grids=cores.mm_cores(x), **kw)
+    ttnn.deallocate(twin)
+
+
+class warm_topk_grids:
+    """``with warm_topk_grids(mesh):`` (runtime.compile) every index top-k also builds its program on the other grid
+    (CC.1: the whole grid outside gather-hide regions, the compute sub-device's 11 x 10 inside), so neither is built on
+    the request path. A no-op where no cap applies."""
+
+    def __init__(self, mesh):
+        self.mesh = mesh
+
+    def __enter__(self):
+        self.prev, _TOPK_WARM[0] = _TOPK_WARM[0], []
+        return self
+
+    def __exit__(self, *exc):
+        pending, _TOPK_WARM[0] = _TOPK_WARM[0], self.prev
+        if exc[0] is not None:
+            return False
+        done = set()
+        for op, (shape, dt, lay, mc), kw in pending:
+            key = (id(op), shape, dt, lay, str(mc), tuple(sorted((k, str(v)) for k, v in kw.items())))
+            if key in done:
+                continue
+            done.add(key)
+            made = []
+
+            def zeros(sp):
+                t = ttnn.zeros(list(sp[0]), dtype=sp[1], layout=sp[2], device=self.mesh, memory_config=sp[3])
+                made.append(t)
+                return t
+
+            x = zeros((shape, dt, lay, mc))
+            args = {k: (zeros(v[1]) if isinstance(v, tuple) and v and v[0] == "tensor" else v) for k, v in kw.items()}
+            out = op(x, sub_core_grids=sub_cores(x), **args)
+            ttnn.deallocate(out)
+            for t in made:
+                ttnn.deallocate(t)
+        return False
 
 
 # PB.BM (OWNER 2026-11-21, INDEXER_BLOCK_SELECT): the index top-k by block-max pre-selection, EXACT. Per query: the
@@ -369,7 +429,7 @@ class TtIndexer:
         to the alone chip rows, as its scores were rolled). ``keys_vl``: the plain top-k's valid length (an int or the
         chips' tensor) for BSEL_CHECK only (tests/test_indexer_block_select.py). The block ops (data movement) on
         dm_grid (P1.4: the whole grid; inside a gather-hide region its compute sub-device, tt/gather_hide.py), the two
-        top-k on the matmul grid (mm_cores: its tie order depends on its core count, DS41-427)."""
+        top-k on the whole grid too (CC.1: no matmul; sub_cores, the region's grid inside one)."""
         src_max, bm, gath = self.bsel_buffers(t)
         mg = dm_grid()
         kw = dict(n=int(n)) if n_tensor is None else dict(n_tensor=n_tensor)

@@ -1125,22 +1125,14 @@ TABLE = {
         "programs (the program configs: worker_grid, 11 x 10 = 110 of the Galaxy's 12 x 10; grouped_matmul) and the "
         "cores of a fused op that run matmul compute (max_grid / mm_cores: sparse_sdpa, rms_norm, mhc_pre, "
         "mhc_post with stats, the RoPE fork, ring_indexer_score_dsa's score cores) stay within it (11 x 10); a fused "
-        "op's non-matmul roles may use the whole 12 x 10 grid: the ring score's all-gather workers (CORE_CAPS), and "
+        "op's non-matmul roles may use the whole 12 x 10 grid: the ring score's all-gather workers, and "
         "the MoE block (P1.7: no cap of its own - main's plans hold its matmul cores, the routed gate/up + down "
         "48 + 32 and the head's shared-expert engines <= 11 x 10, while its ports, relays, injectors, movers and "
         "accumulators take the whole grid; tests/test_p17_moe_plan.py checks the count), and every non-matmul op "
-        "(NONMM_MAX_CORES, DM_GRID, CORE_CAPS) take the whole grid; inside a gather-hide region every op stays on its "
+        "(CC.1: the index top-k and the engram pack too; tests/perf/test_core_audit.py lists any left) take the whole "
+        "grid; inside a gather-hide region every op stays on its "
         "compute sub-device (the matmul grid). Results/P1.6d_report.md: the program-by-program map. Other boxes keep "
         "the full grid. 0 = no cap anywhere (the path before FIX.15, for comparison only; never on a Galaxy in service)",
-    ),
-    "NONMM_MAX_CORES": Setting(
-        0,
-        None,
-        "owner 2026-11-18 / 2026-12-01 (rule 18: only the cores running matmul compute stay within MAX_WORKER_CORES "
-        "= 11 x 10; non-matmul work, and a fused op's non-matmul roles, may use the full 12 x 10 grid): the core count "
-        "of the stock NON-matmul ops (tt/cores.py sub_cores and its helpers: to_rm, to_tile, maximum, typecast) where "
-        "MAX_WORKER_CORES applies. 0 = the full grid (120 on the Galaxy; the rule). 110 = the behaviour before "
-        "2026-11-18, for comparison only",
     ),
     "POS_DYNAMIC": Setting(
         "on",

@@ -15,11 +15,13 @@ The Galaxy chassis' power supply trips on a matmul's current step (di/dt), so on
   indexer.score_config's ccl_beyond_grid puts the workers in the 12th column). The MoE block (ttnn.bringup.moe_block)
   has no cap of its own since P1.7: main's plans keep its matmul cores within 110 (routed experts 48 gate/up + 32 down,
   the head's shared expert <= 11 x 10 engines) and place its other roles on the whole grid;
-- everything else runs on the full grid: the stock non-matmul ops at NONMM_MAX_CORES (``sub_cores``, the full grid by
-  default), the data-movement forks and the model's own data-movement ops at ``dm_grid`` (None: the op's whole grid;
-  DM_GRID=capped: max_grid, the grids before P1.4), the non-matmul mHC forks at ``nonmm_grid`` (CORE_CAPS=op: max_grid,
-  the grids before P1.6d). The index top-k (no matmul) stays on mm_cores: its tie order depends on its core count at
-  L20's candidate pool, and one grid inside and outside gather-hide regions keeps it one program (DS41-427).
+- everything else runs on the full grid: the stock non-matmul ops on ``sub_cores`` (the whole grid as an explicit
+  sub_core_grids), the data-movement forks and the model's own data-movement ops at ``dm_grid`` (None: the op's whole
+  grid), the non-matmul forks at ``nonmm_grid`` (the mHC forks without a matmul phase, mhc_pre_xing_pack's engram
+  mode). CC.1 (OWNER 2026-12-03, "no ops other than matmuls have the 110-core cap") moved the last ones: the index
+  top-k (sub_cores; its tie order follows the core count, DS41-427: new bits on one fixed grid, still identical run to
+  run), the engram pack and ckv_records' ckv_bfp4; NONMM_MAX_CORES was removed (REMOVED.md).
+  tests/perf/test_core_audit.py lists every non-matmul program left on the matmul grid (cores_nonmatmul_capped).
 Inside a gather-hide region (tt/gather_hide.py, ``nonmm_on_mm_grid``) every op answers the region's compute sub-device
 (the matmul grid) instead: an op that spans both sub-devices fails there (DS41-382). The three cap-only forks
 (nlp_concat_heads, slice_write, nlp_create_q_heads_split) are retired: ``slice_write`` / ``concat_heads`` /
@@ -82,15 +84,6 @@ def worker_grid(mesh) -> ttnn.CoreCoord:
     return _grid_under(mesh, max_worker_cores(mesh))
 
 
-def nonmm_max_cores(mesh) -> int:
-    """Setting NONMM_MAX_CORES (owner 2026-11-18): the most Tensix cores of a chip one stock NON-matmul op may run on
-    where the matmul cap applies (0: the full grid). The full grid elsewhere."""
-    g = mesh.compute_with_storage_grid_size()
-    full = g.x * g.y
-    cap = int(settings.get("NONMM_MAX_CORES"))
-    return min(cap, full) if cap > 0 and is_galaxy() else full
-
-
 def worker_cores(mesh) -> ttnn.CoreRangeSet:
     """worker_grid as a CoreRangeSet (an op's sub_core_grids / core_grid option)."""
     return _crs(worker_grid(mesh))
@@ -117,9 +110,9 @@ def _caps(dev) -> tuple:
     if hit is None:
         g, w = dev.compute_with_storage_grid_size(), worker_grid(dev)
         capped = w.x * w.y < g.x * g.y
-        # (non-matmul ops: their own cap, NONMM_MAX_CORES, the full grid by default; still an explicit grid where the
-        # matmul cap applies, so every capped code path stays the one it was, only on more cores)
-        hit = _CAPS[key] = (w, _crs(w), _crs(_grid_under(dev, nonmm_max_cores(dev)))) if capped else _NONE
+        # (non-matmul ops: the whole grid, still as an explicit grid where the matmul cap applies, so every capped
+        # code path stays the one it was, only on more cores; CC.1 removed NONMM_MAX_CORES)
+        hit = _CAPS[key] = (w, _crs(w), _crs(g)) if capped else _NONE
     return hit
 
 
@@ -128,7 +121,7 @@ _REGION = [0]  # depth of nonmm_on_mm_grid blocks (a gather-hide region's comput
 
 class nonmm_on_mm_grid:
     """PB.3H (PACKED_GATHER_HIDE=on, tt/gather_hide.py): ``with nonmm_on_mm_grid():`` every ``sub_cores()`` answers the
-    matmul grid (MAX_WORKER_CORES: 11 x 10 from (0, 0) on the Galaxy) instead of NONMM_MAX_CORES' full grid, and
+    matmul grid (MAX_WORKER_CORES: 11 x 10 from (0, 0) on the Galaxy) instead of the full grid, and
     every ``dm_grid()`` answers max_grid instead of the whole grid, so the non-matmul ops of a region stay inside its
     compute sub-device. A no-op where no cap applies."""
 
@@ -231,15 +224,15 @@ def q_heads_split(x: ttnn.Tensor, num_heads: int, split_head_dim: int, memory_co
 
 
 def mm_cores(dev=None):
-    """The ``sub_core_grids`` of a stock op doing matmul work or of a bring-up fork (FIX.15, MAX_WORKER_CORES): the
-    matmul-capped grid's cores (110 on a Galaxy), or None where no cap applies."""
+    """The ``sub_core_grids`` of a stock op doing MATMUL work (FIX.15, MAX_WORKER_CORES): the matmul-capped grid's
+    cores (110 on a Galaxy), or None where no cap applies. Never for a non-matmul op (CC.1: sub_cores / dm_grid)."""
     return _caps(dev)[1]
 
 
 def sub_cores(dev=None):
-    """The ``sub_core_grids`` of a stock NON-matmul op for a mesh or a tensor on it: the NONMM_MAX_CORES grid's cores
-    (the full 120 on a Galaxy by default; owner 2026-11-18: only matmuls are held to MAX_WORKER_CORES), or None where
-    no cap applies (the op picks its grid, the call as before)."""
+    """The ``sub_core_grids`` of a stock NON-matmul op for a mesh or a tensor on it: the whole grid's cores (120 on a
+    Galaxy; owner 2026-11-18 / 2026-12-03: only matmuls are held to MAX_WORKER_CORES; inside a gather-hide region the
+    compute sub-device's), or None where no cap applies (the op picks its grid, the call as before)."""
     return _caps(dev)[2]
 
 

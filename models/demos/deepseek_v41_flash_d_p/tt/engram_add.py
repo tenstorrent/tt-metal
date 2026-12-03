@@ -99,7 +99,7 @@ class TtEngramAdd:
         """MHC_FUSED=on: the 12 exact partial sums [dot 0..3 | sum h^2 | sum k^2] of this chip's columns in ONE
         ttnn.bringup.mhc_pre_xing_pack engram pass over h and the keys -> [1, 1, R, 32], summed exactly over TP."""
         part = ttnn.bringup.mhc_pre_xing_pack(
-            None, h, n=HC, engram_keys=kv, engram_weight=self.weight32, max_grid=max_grid()
+            None, h, n=HC, engram_keys=kv, engram_weight=self.weight32, max_grid=nonmm_grid()  # CC.1: no matmul
         )
         if self.own_rows:  # OWN_ROWS=on (P.23): the whole rows' sums already
             return part
@@ -117,7 +117,7 @@ class TtEngramAdd:
                 n=HC,
                 engram_keys=kv,
                 engram_weight=self.weight32,
-                max_grid=max_grid(),
+                max_grid=nonmm_grid(),  # CC.1: no matmul (SFPU sums): the whole grid
                 engram_gate_eps=self.eps,
             )
         return self._gate_math(self._partials_fused(h, kv), rows)
