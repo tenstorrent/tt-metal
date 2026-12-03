@@ -673,7 +673,18 @@ def _commit_files(repo: Path, paths: list[str]) -> list[str]:
     out += subprocess.run(
         ["git", "diff", "--cached", "--name-only", "--", *paths], cwd=repo, capture_output=True, text=True, check=True
     ).stdout.split()
-    return sorted({f for f in out if not any(fnmatch.fnmatch(f, g) for g in GENERATED)})
+    keep = {f for f in out if not any(fnmatch.fnmatch(f, g) for g in GENERATED)}
+    return sorted(f for f in keep if not _too_large_record(repo, f))
+
+
+# F326 (2026-12-03, DeepSeek-V4.1 PL.1): a gate's results record over the repo's 500 KB hook limit (PL.1.json, 811 KB:
+# six packed ladders' per-rung rows) stays on disk, out of the commit; the hook refused PL.1's passed gate over it
+RECORD_MAX_KB = 500  # scripts/check_file_size.py's default
+
+
+def _too_large_record(repo: Path, f: str) -> bool:
+    p = repo / f
+    return "/results/" in f"/{f}" and p.is_file() and -(-p.stat().st_size // 1024) > RECORD_MAX_KB  # ceil, as the hook
 
 
 def _stage(repo: Path, files: list[str]) -> None:

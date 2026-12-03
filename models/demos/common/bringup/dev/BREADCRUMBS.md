@@ -3133,3 +3133,5 @@ its first 8x4 run (VF.1). `validate` now reports every contract_tests.yaml test 
   Open: the first `overseer abort` of FIX.48 attempt 2 did not pause the run (attempt 3 started); the second did.
 
 - F325 (2026-12-03, DeepSeek-V4.1 VF.2): dashboard export crashed on chunk_seconds_c8192_from0 (int() of a suffixed name); only chunk_seconds_c<N> is parsed now.
+
+- F326 (2026-12-03, DeepSeek-V4.1 PL.1): a results record over the repo's 500 KB hook limit (results/PL.1.json, 811 KB) stays on disk, out of the gate commit (the hook refused PL.1's passed gate). Selftest: test_core.py::test_a_results_record_over_the_hook_limit_stays_out_of_the_commit.

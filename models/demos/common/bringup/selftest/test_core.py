@@ -592,3 +592,18 @@ def test_position_role_metrics():
     assert "_nonlast" in position_role_metrics(bad)[0]
     assert position_role_metrics(good) == [] and position_role_metrics(no_role) == []
     assert position_role_metrics(other) == []  # test_skip_positions' metric: no role suffix
+
+
+def test_a_results_record_over_the_hook_limit_stays_out_of_the_commit(tmp_path):
+    """F326: PL.1's results/PL.1.json (811 KB) made the repo's 500 KB hook refuse a passed gate's commit."""
+    import subprocess
+
+    from models.demos.common.bringup.core import gate as G
+
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / "l" / "results").mkdir(parents=True)
+    (tmp_path / "l" / "results" / "big.json").write_bytes(b"x" * (G.RECORD_MAX_KB + 10) * 1024)
+    (tmp_path / "l" / "results" / "small.json").write_text("{}")
+    (tmp_path / "l" / "tasks.yaml").write_bytes(b"y" * (G.RECORD_MAX_KB + 10) * 1024)  # not a record: the hook decides
+    got = G._commit_files(tmp_path, ["l"])
+    assert got == ["l/results/small.json", "l/tasks.yaml"], got
