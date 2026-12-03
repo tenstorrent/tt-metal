@@ -115,6 +115,19 @@ class _FakeTtnn:
     def get_allocator_base_address(self, device, bt):
         return 0
 
+    DRAM_MEMORY_CONFIG, TILE_LAYOUT, bfloat16 = "dram", "tile", "bf16"
+
+    @staticmethod
+    def Shape(x):
+        return x
+
+    def allocate_tensor_on_device(self, *a, **k):
+        self.blocks["DRAM"].append((50000, 60000))  # (the probe lands in an allocated block)
+        return types.SimpleNamespace(buffer_address=lambda: 50000)
+
+    def deallocate(self, t):
+        self.blocks["DRAM"].remove((50000, 60000))
+
 
 def test_wrappers_log_and_strict(monkeypatch):
     t, dev, logs = _FakeTtnn(), object(), []
@@ -143,3 +156,21 @@ def test_off_installs_nothing(monkeypatch):
     monkeypatch.delenv("PONE_TRACE_OVERLAP", raising=False)
     orig = t.execute_trace
     assert TO.install(t) is False and t.execute_trace == orig
+
+
+def test_view_failure_disables_the_check_not_the_run(monkeypatch):
+    t, dev, logs = _FakeTtnn(), object(), []
+    monkeypatch.setenv("PONE_TRACE_OVERLAP", "strict")
+    TO.install(t, log=logs.append)
+    tid = t.begin_trace_capture(dev)
+    t._graph += [_alloc(1000, 256), _free(1000)]
+    t.end_trace_capture(dev, tid)
+
+    def boom(device, bt):
+        raise TypeError("no memory view for this device type")
+
+    t.get_memory_view = boom
+    t.execute_trace(dev, tid)
+    t.execute_trace(dev, tid)
+    assert t.calls.count(("execute", 7)) == 2 and TO.summary()["disabled"] and TO.summary()["checks"] == 0
+    assert sum("disabled" in str(x) for x in logs) == 1

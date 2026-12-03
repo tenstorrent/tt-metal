@@ -177,9 +177,17 @@ def install(ttnn=None, log=print) -> bool:
 
     def execute_trace(device, tid, *a, **k):
         sc = _STATE["scratch"].get((id(device), str(tid)))
-        if sc:
+        if sc and not _STATE.get("disabled"):
+            try:  # (a device without memory views, or a probe that fails: the check is off, the run goes on; said once)
+                if _STATE["probe"] is None and not probe(ttnn, device):
+                    raise RuntimeError("probe: a DRAM buffer's address is in no allocated block (base offset wrong)")
+                blocks = _views(ttnn, device)
+            except Exception as e:  # noqa: BLE001
+                _STATE["disabled"] = f"{type(e).__name__}: {str(e)[:200]}"
+                log(f"PONE_TRACE_OVERLAP disabled: {_STATE['disabled']}")
+                return execute(device, tid, *a, **k)
             _STATE["checks"] += 1
-            hits = overlaps(sc, _views(ttnn, device))
+            hits = overlaps(sc, blocks)
             if hits:
                 report(tid, sc, hits, log)
                 if mode() == "strict":
@@ -206,4 +214,5 @@ def summary() -> dict:
         reports=len(_STATE["reports"]),
         overlaps=sum(r["n"] for r in _STATE["reports"]),
         probe=_STATE["probe"],
+        disabled=_STATE.get("disabled"),
     )
