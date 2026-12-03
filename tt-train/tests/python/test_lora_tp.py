@@ -19,7 +19,7 @@ import pytest
 
 import ttml
 import ttnn
-from ttml.modules import ColumnParallelLinear, LoraConfig, RowParallelLinear
+from ttml.modules import ColumnParallelLinear, LoraBlocks, LoraConfig, RowParallelLinear
 from ttml.modules.lora import LoraColumnParallelLinear, LoraRowParallelLinear
 from tp_block import assert_identical_across_devices, device_slices, make_adamw, train_step
 
@@ -148,3 +148,68 @@ def test_column_parallel_lora_A_stays_replicated_over_steps(tp_mesh):
         A = _replicated(layer.lora_A.tensor.get_value(NATIVE), f"lora_A after step {step + 1}")
 
     assert not np.array_equal(A, A_init), "lora_A should have been updated"
+
+
+# A fused [q; k; v] layer of DIM rows. Each device holds its share of every segment, in order: [q_d; k_d; v_d].
+SEGMENTS = (32, 16, 16)
+ADAPTED = (True, False, True)  # an adapter for q and one for v, as PEFT has them; none for k
+
+
+def _device_mask(tp: int) -> np.ndarray:
+    """The block-diagonal mask of an adapter per projection, in device row order (each device's rows are its share
+    of each segment), built here row by row rather than with the layer's code."""
+    slots = sum(ADAPTED)
+    rows = []
+    for _ in range(tp):
+        slot = 0
+        for size, adapted in zip(SEGMENTS, ADAPTED):
+            row = np.zeros(slots * RANK, np.float32)
+            if adapted:
+                row[slot * RANK : (slot + 1) * RANK] = 1.0
+                slot += 1
+            rows.extend([row] * (size // tp))
+    return np.stack(rows)
+
+
+@pytest.mark.parametrize("gather_output", [True, False], ids=["gathered", "sharded_output"])
+def test_column_parallel_adapters_per_projection_match_reference(tp_mesh, gather_output):
+    """``LoraBlocks`` on a fused column-parallel layer: every device lays its rows of ``lora_B`` out block-diagonally,
+    so the grads equal those of ``x @ W^T + s * (x @ A^T) @ B_bd^T`` with ``A = [A_q; A_v]`` and ``B_bd`` keeping
+    each row's own adapter only, and the rows of k, which has no adapter, get no grad."""
+    base = ColumnParallelLinear(DIM, DIM, has_bias=False, gather_output=gather_output, fused_segments=SEGMENTS)
+    layer = LoraColumnParallelLinear(base, _lora_config(), LoraBlocks(SEGMENTS, ADAPTED))
+    _set_nonzero_lora_B(layer, shard_dim=2)
+    x = _tensor(np.random.default_rng(1).standard_normal((1, 1, SEQ, DIM)).astype(np.float32))
+    x.set_requires_grad(True)
+
+    loss, G = _weighted_mean(layer(x), shard_dim=None if gather_output else 3)
+    loss.backward(False)
+    ttml.sync_gradients(layer.parameters())
+
+    tp = tp_mesh.axis_size("tp")
+    slots = sum(ADAPTED)
+    mask = _device_mask(tp)
+    x_ref = _replicated(x.get_value(NATIVE), "input")
+    W = _gathered(layer.weight.tensor.get_value(NATIVE), 2)
+    A = _replicated(layer.lora_A.tensor.get_value(NATIVE), "lora_A")
+    B = _gathered(layer.lora_B.tensor.get_value(NATIVE), 2)
+    assert A.shape == (slots * RANK, DIM), "premise: lora_A stacks one A per adapted projection"
+    B_bd = np.tile(B, (1, slots)) * mask
+    out_per_mean = DIM if gather_output else DIM // tp
+    ref_dA, ref_dB_bd, ref_dx = _reference_grads(x_ref, W, A, B_bd, G / (SEQ * out_per_mean), layer.scaling)
+    ref_dB = (ref_dB_bd * mask).reshape(DIM, slots, RANK).sum(axis=1)
+
+    dB = _gathered(layer.lora_B.tensor.get_grad(), 2)
+    _assert_close(_replicated(layer.lora_A.tensor.get_grad(), "lora_A grad"), ref_dA, "lora_A grad")
+    _assert_close(dB, ref_dB, "lora_B grad")
+    _assert_close(_replicated(x.get_grad(), "input grad"), ref_dx, "input grad")
+    assert not dB[~mask.any(axis=1)].any(), "the rows of k, which has no adapter, get no grad"
+
+    ttml.autograd.AutoContext.get_instance().reset_graph()
+
+
+def test_column_parallel_adapters_per_projection_need_the_declared_segments(tp_mesh, expect_error):
+    """Without ``fused_segments`` the layer does not say how its rows sit per device, so it can't mask them."""
+    base = ColumnParallelLinear(DIM, DIM, has_bias=False)
+    with expect_error(ValueError, "fused_segments"):
+        LoraColumnParallelLinear(base, _lora_config(), LoraBlocks(SEGMENTS, ADAPTED))

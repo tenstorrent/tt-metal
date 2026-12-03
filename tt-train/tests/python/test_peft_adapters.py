@@ -381,3 +381,72 @@ def test_a_b_whose_declared_rows_disagree_with_the_layout_is_refused(tmp_path, e
     with expect_error(ValueError, "disagree"):
         export_peft_from_checkpoint(tmp_path / "ckpt", layout, tmp_path / "offline", "base", targets, 8)
     assert not (tmp_path / "offline").exists()
+
+
+@pytest.mark.requires_device
+@pytest.mark.usefixtures("tp_mesh")
+def test_a_tp_model_holds_an_adapter_per_projection(tmp_path):
+    """Adapters per projection under TP (q and v of qkv, gate of gate/up), as PEFT has them. A TP=2 model's adapter,
+    merged by ``peft`` onto the ``transformers`` model, moves the logits as the TP model does; the TP model writes the
+    adapter files a single-device one with the same weights does; and the single-device adapter, a different A per
+    projection, loads into a TP model bit for bit."""
+    from test_llama_safetensors_loader import hf_llama
+
+    from ttml.models.llama import Llama, LlamaConfig, hf_layout, load_from_safetensors
+    from ttml.parallel import TPStrategy
+
+    base_dir = tmp_path / "base"
+    hf_llama(base_dir, tied=False)
+
+    def build(strategy):
+        model = Llama(LlamaConfig.from_hf(base_dir, max_position_embeddings=SEQ, tp_strategy=strategy))
+        load_from_safetensors(model, base_dir)
+        layout = hf_layout(model.config, model.parameters())
+        target_modules, blocks = lora_targets(layout, TARGETS)
+        lora = LoraModel(model, LoraConfig(rank=RANK, alpha=8, target_modules=target_modules, target_blocks=blocks))
+        return model, lora, layout
+
+    def mesh_logits(model, ids) -> np.ndarray:
+        """``[seq, vocab]`` logits of a model on the mesh: the devices' outputs side by side (a TP model's vocab
+        shards, or a replicated model's copies), cut to the vocab."""
+        logits = model(
+            ttml.autograd.Tensor.from_numpy(
+                ids.reshape(1, 1, 1, -1).astype(np.uint32), ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32
+            ),
+            build_causal_mask(SEQ, device=True),
+        )
+        device = ttml.autograd.AutoContext.get_instance().get_device()
+        composer = ttml.core.distributed.concat_mesh_to_tensor_composer(device, 3)
+        values = logits.to_numpy(ttnn.DataType.FLOAT32, composer=composer)
+        ttml.autograd.AutoContext.get_instance().reset_graph()
+        return values.reshape(SEQ, -1)[:, : model.config.vocab_size]
+
+    arrays = None
+    for strategy in (TPStrategy.NONE, TPStrategy.TENSOR):
+        model, lora, layout = build(strategy)
+        layers = lora_layers(lora, layout)
+        assert not any(layer.shared_a for layer in layers if len(layer.held.tensors) > 1), "premise: per projection"
+        ids = np.random.default_rng(7).integers(0, model.config.vocab_size, (1, SEQ))
+        base_logits = mesh_logits(model, ids)  # lora_B starts at zero: the base model's logits
+        if arrays is None:
+            _randomize(lora, layers, seed=8)
+            arrays = dict(dcp.canonical_parameters(lora, names=[n for layer in layers for n in (layer.a, layer.b)]))
+        else:
+            dcp.assign_canonical(lora, {name: np.asarray(a, dtype=np.float32) for name, a in arrays.items()})
+        export_peft(lora, layout, tmp_path / strategy.name, base_model_name_or_path=str(base_dir))
+    tp_dir = tmp_path / TPStrategy.TENSOR.name
+
+    # The TP model's adapter effect, against the peft merge of the adapter it wrote (float32, on the HF model).
+    moved = mesh_logits(model, ids) - base_logits
+    hf_base = _hf_logits(base_dir, transformers.LlamaForCausalLM, ids)
+    expected = _hf_logits(base_dir, transformers.LlamaForCausalLM, ids, tp_dir) - hf_base
+    assert np.linalg.norm(expected) > 0.1 * np.linalg.norm(hf_base), "premise: the adapter moves the logits"
+    error = np.linalg.norm(moved - expected) / np.linalg.norm(expected)
+    assert error < MAX_DELTA_ERROR, f"the TP adapters' effect is {error:.1%} off the peft merge's"
+    _assert_same_adapter(tmp_path / TPStrategy.NONE.name, tp_dir)
+
+    _, fresh, layout = build(TPStrategy.TENSOR)
+    load_peft(fresh, layout, tmp_path / TPStrategy.NONE.name, base_model_name_or_path=str(base_dir))
+    names = [n for layer in lora_layers(fresh, layout) for n in (layer.a, layer.b)]
+    for name, array in dcp.canonical_parameters(fresh, names=names):
+        assert array.view(np.uint16).tobytes() == arrays[name].view(np.uint16).tobytes(), name
