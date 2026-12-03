@@ -21,6 +21,7 @@ from ...utils import tensor
 from ...utils.substate import pop_substate, rename_substate
 from ...utils.tracing import traced_function
 from .vae import (
+    ImagePadding,
     VaeContext,
     VaeConv2d,
     VaeDownBlock,
@@ -28,6 +29,7 @@ from .vae import (
     VaeNormDescGroup,
     VaeUpBlock,
     _norm,
+    _norm_forward,
     fold_quant_conv_mean,
     warm_token_gather,
     warm_zero_padding,
@@ -212,8 +214,8 @@ class Flux2VaeDecoder(Module):
         1 MB at 1024x1024; the transfers cost a few ms instead.
 
         Where H or W does not split over its devices, the latents are extended
-        with zeros to the next multiple; pass `padding_masks` to `forward`, and
-        crop the decoded image back."""
+        with zeros to the next multiple; pass `padding_masks` and
+        `padded_to_real_ratio` to `forward`, and crop the decoded image back."""
         p = self._PATCH_SIZE
         assert height % p == 0 and width % p == 0, f"{height}x{width} is not whole patches"
         if self._bn_host is None:
@@ -271,8 +273,18 @@ class Flux2VaeDecoder(Module):
             masks.append(ttnn.to_device(host, self._ctx.device))
         return tuple(masks)
 
+    def padded_to_real_ratio(self, *, height: int, width: int) -> float:
+        """Return the pixel count of latents of size `height` x `width` as
+        `preprocess_and_unpatchify` extends them, over the real one. It is the
+        same at every resolution, and 1 where nothing is extended."""
+        h_factor, w_factor = self._ctx.h_factor, self._ctx.w_factor
+        padded_h, padded_w = -(-height // h_factor) * h_factor, -(-width // w_factor) * w_factor
+        return (padded_h * padded_w) / (height * width)
+
     @traced_function(device=lambda self: self._ctx.device, clone_prep_inputs=False)
-    def forward(self, z: ttnn.Tensor, /, masks: tuple[ttnn.Tensor, ...] | None = None) -> ttnn.Tensor:
+    def forward(
+        self, z: ttnn.Tensor, /, masks: tuple[ttnn.Tensor, ...] | None = None, padded_to_real_ratio: float = 1.0
+    ) -> ttnn.Tensor:
         # Input arrives from preprocess_and_unpatchify in row major, [N, H, W,
         # C] split over the H and W axes where the VAE has them. The tiled
         # activations stay flat, [N, 1, H * W, C], and are made 4D only in row
@@ -287,18 +299,21 @@ class Flux2VaeDecoder(Module):
         z = self.post_quant_conv.forward(z)
 
         # `masks` (see padding_masks) holds one per resolution, for the padding
-        # past the image's edge.
-        mask = (lambda level: masks[level]) if masks is not None else (lambda level: None)
+        # past the image's edge, and `padded_to_real_ratio` (see that method)
+        # lets the group norms leave the padding out.
+        def padding(level: int) -> ImagePadding | None:
+            return ImagePadding(masks[level], padded_to_real_ratio) if masks is not None else None
 
-        z = self.conv_in.forward(zero_padding(z, mask(0)), hw)
-        z = self.mid_block.forward(z, hw, mask(0))
+        z = self.conv_in.forward(zero_padding(z, padding(0)), hw)
+        z = self.mid_block.forward(z, hw, padding(0))
 
         for level, block in enumerate(self.up_blocks):
-            z = block.forward(z, hw, mask(level))
+            z = block.forward(z, hw, padding(level))
             hw = block.output_hw(hw)
 
-        z = self.conv_norm_out.forward(zero_padding(z, mask(len(self.up_blocks) - 1)))
-        z = zero_padding(z, mask(len(self.up_blocks) - 1))
+        last = padding(len(self.up_blocks) - 1)
+        z = _norm_forward(self.conv_norm_out, zero_padding(z, last), last)
+        z = zero_padding(z, last)
 
         if self._ctx.ccl_manager is not None and self._ctx.tp_axis is not None:
             z = self._ctx.ccl_manager.all_gather(z, dim=-1, mesh_axis=self._ctx.tp_axis, use_hyperparams=True)
