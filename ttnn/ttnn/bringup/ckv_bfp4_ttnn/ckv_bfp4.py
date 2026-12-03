@@ -577,3 +577,54 @@ def ckv_bfp4_rows(src: ttnn.Tensor, rows: ttnn.Tensor, src_row0: int, n: int, ro
     nb = n // 32
     ttnn.bringup.run_prepared(hit[1], [src, rows], [int(src_row0), nb, nb, int(row0), nb])
     return None
+
+
+# ---------------------------------------------------------------------------------------- indirect values (pone perf-trace)
+_ROWS_IND_PREPARED: dict = {}  # (mesh, src geometry, rows geometry, max_grid) -> (mesh, prepared, nc)
+
+
+def _ind_parts(v) -> tuple:
+    """an int (a constant: word 0 times 0, plus v) or an indirect value with .spec / .mul / .add (deepseek_v41_flash_d_p
+    tt/indirect.Ind: ((table[word] >> shift) * mul) + add) -> (spec, (mul, add)) for run_prepared"""
+    if hasattr(v, "spec"):
+        return int(v.spec), (int(v.mul), int(v.add))
+    return 0, (0, int(v) & 0xFFFFFFFF)
+
+
+def ckv_bfp4_rows_indirect(
+    src: ttnn.Tensor, rows: ttnn.Tensor, table: ttnn.Tensor, src_row0, nb, row0, *, max_grid=None
+) -> None:
+    """ckv_bfp4_rows with its per-run values read on the device from the chunk scalar table ``table`` (uint32 [1, 64]
+    DRAM, replicated; pone perf-trace Blocker 1, prepared_program's indirect option): ``src_row0``, ``nb`` (the band
+    count n / 32) and ``row0`` are each an int (a constant) or an indirect value (.spec / .mul / .add). The reader and
+    writer resolve theirs at kernel start; the compute kernel reads nb from the page the reader stages. One prepared
+    program per (mesh, src geometry, rows geometry, max_grid), separate from the direct one. No host range checks and no
+    host skip (the values are device data): nb = 0 converts nothing."""
+    assert src.dtype == ttnn.bfloat16 and src.layout == ttnn.ROW_MAJOR_LAYOUT and src.shape[-1] == WIDTH, (
+        src.dtype,
+        src.layout,
+        src.shape,
+    )
+    assert rows.dtype == ttnn.uint8 and rows.layout == ttnn.ROW_MAJOR_LAYOUT and rows.shape[-1] == ROW_BYTES, (
+        rows.dtype,
+        rows.layout,
+        rows.shape,
+    )
+    mesh = src.device()
+    key = (mesh.id(), _tensor_geo(src), _tensor_geo(rows), _mg_key(max_grid))
+    hit = _ROWS_IND_PREPARED.get(key)
+    io = [src, rows, table]
+    if hit is None or hit[0] is not mesh:
+        desc, nc = rows_program(src, rows, max_grid)
+        shape = mesh.shape
+        md = ttnn.MeshProgramDescriptor()
+        md[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(0, 0), ttnn.MeshCoordinate(shape[0] - 1, shape[1] - 1))] = desc
+        slots = [(k, COMMON_ARG | a) for k, a in ((0, RR_SRC0), (0, RR_NB), (1, RW_NB), (1, RW_ROW0), (2, RC_NB))]
+        pp = ttnn.bringup.prepare_program(md, io, slots, indirect=list(range(len(slots))), scalar_table=2)
+        # (src and rows one common slot each, the 5 specs, the table address in each of the 3 kernels, 5 (mul, add))
+        want = 2 + len(slots) + 3 + 2 * len(slots)
+        assert pp.patch_count == want, f"ckv_bfp4_rows_indirect: {pp.patch_count} patched slots, {want} expected"
+        hit = _ROWS_IND_PREPARED[key] = (mesh, pp, nc)
+    parts = [_ind_parts(v) for v in (src_row0, nb, nb, row0, nb)]
+    ttnn.bringup.run_prepared(hit[1], io, [s for s, _ in parts], affine=[a for _, a in parts])
+    return None
