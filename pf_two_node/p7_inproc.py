@@ -375,12 +375,18 @@ class PInProc:
                 # (PONE_STORE_CARRY_SRC; the store's default auto = the snapshot when it serves cap, else the exact select:
                 # any cap, fixed shapes (audit_wire F-W1, F-S10))
                 src = store_api.carry_source()
-                for L in range(nwin):
-                    wc = st.window[L]
-                    rows, order, owned = store_api.final_carry(wc, cap, store, src)
-                    store.put_carry(L, rows, cap, order=order)
-                    if owned:
-                        _free_carry(ttnn, wc, rows)
+                if store_api.carry_batch_on() and getattr(store, "carry_all", None) is not None:
+                    # (PONE_STORE_CARRY_BATCH=1: every layer's rows into the store's carry_all, one put_carries)
+                    store_api.final_carries(
+                        st.window, range(nwin), cap, store, src, free=lambda wc, t: _free_carry(ttnn, wc, t)
+                    )
+                else:
+                    for L in range(nwin):
+                        wc = st.window[L]
+                        rows, order, owned = store_api.final_carry(wc, cap, store, src)
+                        store.put_carry(L, rows, cap, order=order)
+                        if owned:
+                            _free_carry(ttnn, wc, rows)
             sstats = store.finish()
         except BaseException:
             if store.binding is not None:

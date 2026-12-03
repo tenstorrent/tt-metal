@@ -755,6 +755,85 @@ class RingCarryLoader:
         self.ids_w = ttnn.allocate_tensor_on_device(
             ttnn.Shape([1, HDR + self.W]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, store.md, dram
         )
+        self.nl, self.st16_all, self.gath_all, self.ids_ga, self.ids_ma = None, None, None, None, None  # (ensure_batch)
+
+    def ensure_batch(self, nl):
+        """PONE_STORE_LOAD_BATCH=1 (load_all): ``nl`` layers a dispatch set: a staging [1, 1, nl x 128, 512] bf16, the mesh gather's output
+        [1, 1, rows x nl x 128, 512] bf16, the gather ids [1, nl x 128] and the copy ids [1, HDR + 2 nl x 128]; allocated here (before
+        rel7's first capture; warm_batch builds the programs). Size a chip: nl x 128 KiB x (1 + mesh rows) (nl 21, 4 rows: 13.1 MiB).
+        """
+        ttnn, st = self.ttnn, self.store
+        nl = int(nl)
+        if self.nl == nl:
+            return
+        self.free_batch()
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        R = int(st.rows)
+        self.nl = nl
+        self.st16_all = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, nl * self.W, ROW_B]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, st.md, dram
+        )
+        self.gath_all = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, R * nl * self.W, ROW_B]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, st.md, dram
+        )
+        self.ids_ga = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, nl * self.W]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, st.md, dram
+        )
+        self.ids_ma = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, self.HDR + 2 * nl * self.W]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, st.md, dram
+        )
+
+    def batch_bytes_per_chip(self):
+        return 0 if self.nl is None else self.nl * self.W * 2 * ROW_B * (1 + int(self.store.rows))
+
+    def load_all(self, pairs, h, user=None, warm=False):
+        """PONE_STORE_LOAD_BATCH=1: ``pairs`` [(layer, P ring tensor)] <- each layer's rows of positions [h - 128, h) from the user's
+        rel7 rings, ``nl`` layers a set: ONE exact fp8 -> bf16 gather (paged_gather_rows), ONE mesh gather and ONE copy_multi a set
+        (instead of those + 2 id uploads a layer). The same ring rows as load a layer (G0). -> sets."""
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_store import copy_multi
+        from models.demos.blackhole.deepseek_v41_flash.tt.paged_ops import paged_gather_rows
+
+        ttnn, st = self.ttnn, self.store
+        assert self.nl is not None, "load_all: ensure_batch first"
+        user = st._bound().user if user is None else int(user)
+        mrow, R, nl, W = user // st.U, int(st.rows), self.nl, self.W
+        sets = 0
+        for s0 in range(0, len(pairs), nl):
+            part = list(pairs[s0 : s0 + nl])
+            g_all = torch.full((R, nl * W), SKIP, dtype=torch.long)
+            sids = torch.zeros(nl * W, dtype=torch.long)
+            dids = torch.full((nl * W,), SKIP, dtype=torch.long)
+            dsts = []
+            for k, (L, ring_t) in enumerate(part):
+                dsts.append(ring_t)
+                if warm:
+                    continue
+                g, dst, _src0 = self.ids(L, h, user=user)
+                g_all[:, k * W : (k + 1) * W] = g
+                dids[k * W : (k + 1) * W] = dst
+                sids[k * W : (k + 1) * W] = mrow * nl * W + k * W + torch.arange(W)
+            dsts += [dsts[0]] * (nl - len(dsts))
+            ttnn.copy_host_to_device_tensor(st._host(g_all, dims=(0, None)), self.ids_ga)
+            w = torch.cat([torch.zeros(self.HDR, dtype=torch.long), sids, dids])
+            ttnn.copy_host_to_device_tensor(st._host(w.reshape(1, -1).to(torch.int32), dims=(None, None)), self.ids_ma)
+            paged_gather_rows(st.pool.pool, self.ids_ga, out=self.st16_all, n_cores=64)
+            self.g(self.st16_all, self.gath_all)  # (every chip: every mesh row's block, the user's at mrow x nl x 128)
+            copy_multi(dsts, self.gath_all, self.ids_ma, W, base=0, n_cores=64, row_b=2 * ROW_B)
+            sets += 1
+        st.stats["carry_loads"] = st.stats.get("carry_loads", 0) + (0 if warm else len(pairs))
+        st.stats["carry_load_sets"] = st.stats.get("carry_load_sets", 0) + (0 if warm else sets)
+        return sets
+
+    def warm_batch(self, ring_t):
+        """load_all's programs (all ids SKIP: nothing moves), before rel7's first capture; ``ring_t``: any P ring tensor"""
+        b = self.store.binding
+        self.load_all([(0, ring_t)], self.W, user=0 if b is None else b.user, warm=True)
+
+    def free_batch(self):
+        for t in (self.st16_all, self.gath_all, self.ids_ga, self.ids_ma):
+            if t is not None and t.is_allocated():
+                self.ttnn.deallocate(t)
+        self.nl, self.st16_all, self.gath_all, self.ids_ga, self.ids_ma = None, None, None, None, None
 
     def ids(self, layer, h, user=None, mrow=None):
         """host (int64 [R, W] gather ids, int64 [W] ring rows, src0): the ring rows of positions [h - 128, h) of ``layer``'s slot for
@@ -826,6 +905,7 @@ class RingCarryLoader:
         for t in (self.st8, self.st16, self.gath, self.ids_g, self.ids_w):
             if t is not None and t.is_allocated():
                 self.ttnn.deallocate(t)
+        self.free_batch()
 
 
 def switch_halo_on() -> bool:
@@ -870,6 +950,74 @@ class SwitchHalos:
             ttnn.Shape([1, HDR + self.W]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, store.md, dram
         )
         self.held = {}
+        self.ids_sa = None  # (put_carries' one save of every layer: ensure_batch)
+        self.nl_l, self.ids_la = None, None  # (load_window_carry's one load of every layer: ensure_load_batch)
+
+    def ensure_batch(self, nl):
+        """the batched save's id table [1, HDR + nl x 128] (PONE_STORE_CARRY_BATCH; allocated at attach, before rel7's capture)"""
+        n = self.HDR + int(nl) * self.W
+        if self.ids_sa is not None and int(self.ids_sa.shape[-1]) == n:
+            return
+        if self.ids_sa is not None and self.ids_sa.is_allocated():
+            self.ttnn.deallocate(self.ids_sa)
+        self.ids_sa = self.ttnn.allocate_tensor_on_device(
+            self.ttnn.Shape([1, n]),
+            self.ttnn.uint32,
+            self.ttnn.ROW_MAJOR_LAYOUT,
+            self.store.md,
+            self.ttnn.DRAM_MEMORY_CONFIG,
+        )
+
+    def ensure_load_batch(self, nl):
+        """PONE_STORE_LOAD_BATCH=1 (load_all): the copy ids [1, HDR + 2 nl x 128] of ``nl`` layers a dispatch (before rel7's capture)"""
+        nl = int(nl)
+        if self.nl_l == nl:
+            return
+        if self.ids_la is not None and self.ids_la.is_allocated():
+            self.ttnn.deallocate(self.ids_la)
+        self.nl_l = nl
+        self.ids_la = self.ttnn.allocate_tensor_on_device(
+            self.ttnn.Shape([1, self.HDR + 2 * nl * self.W]),
+            self.ttnn.uint32,
+            self.ttnn.ROW_MAJOR_LAYOUT,
+            self.store.md,
+            self.ttnn.DRAM_MEMORY_CONFIG,
+        )
+
+    def load_all(self, user, pairs, h, warm=False):
+        """PONE_STORE_LOAD_BATCH=1: ``pairs`` [(layer, P ring tensor)] <- the user's switch slots holding [h - 128, h) (rows p % 192, every
+        chip), ``nl_l`` layers a copy_multi (one dispatch + one id upload a set instead of those a layer). -> sets."""
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_store import copy_multi
+
+        assert self.nl_l is not None, "load_all: ensure_load_batch first"
+        nl, W = self.nl_l, self.W
+        p = int(h) - W + torch.arange(W)
+        dst = torch.where(p >= 0, p % self.P, torch.full_like(p, SKIP))
+        sets = 0
+        for s0 in range(0, len(pairs), nl):
+            part = list(pairs[s0 : s0 + nl])
+            sids = torch.zeros(nl * W, dtype=torch.long)
+            dids = torch.full((nl * W,), SKIP, dtype=torch.long)
+            dsts = []
+            for k, (L, ring_t) in enumerate(part):
+                dsts.append(ring_t)
+                if warm:
+                    continue
+                assert self.holds(user, L, h), (user, L, h, self.held.get((int(user), int(L))))
+                sids[k * W : (k + 1) * W] = self._base(user, L) + torch.arange(W)
+                dids[k * W : (k + 1) * W] = dst
+            dsts += [dsts[0]] * (nl - len(dsts))
+            w = torch.cat([torch.zeros(self.HDR, dtype=torch.long), sids, dids])
+            self.ttnn.copy_host_to_device_tensor(
+                self.store._host(w.reshape(1, -1).to(torch.int32), dims=(None, None)), self.ids_la
+            )
+            copy_multi(dsts, self.buf, self.ids_la, W, base=0, n_cores=64, row_b=2 * ROW_B)
+            sets += 1
+        return sets
+
+    def warm_load_batch(self, ring_t):
+        """load_all's program (all ids SKIP), before rel7's first capture"""
+        self.load_all(0, [(self.layers[0], ring_t)], self.W, warm=True)
 
     def bytes_per_chip(self):
         return self.B * len(self.layers) * self.W * 2 * ROW_B
@@ -896,6 +1044,40 @@ class SwitchHalos:
         self.held[(int(user), int(layer))] = int(end)
         return True
 
+    def save_all(self, user, layers, rows_all, end, orders):
+        """put_carries: ``rows_all`` [1, 1, 128 NL, 512] bf16 (block k = ``layers[k]``'s carry at ``end`` in ``orders[layer]``; layers not in
+        ``orders`` or not kept here skipped) -> every slot in ONE copy_offs (the same rows as save a layer)."""
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_store import carry_positions, copy_offs
+
+        n = len(layers) * self.W
+        assert self.ids_sa is not None and int(self.ids_sa.shape[-1]) == self.HDR + n, "save_all: ensure_batch first"
+        end = int(end)
+        dst = torch.full((n,), SKIP, dtype=torch.long)
+        saved = []
+        for k, L in enumerate(layers):
+            o = orders.get(int(L))
+            if o is None or int(L) not in self.li:
+                continue
+            pos = carry_positions(end, o)
+            nat = pos - (end - self.W)
+            dst[k * self.W : (k + 1) * self.W] = torch.where(
+                pos >= 0, self._base(user, L) + nat, torch.full_like(pos, SKIP)
+            )
+            saved.append(int(L))
+        self._put(self.ids_sa, 0, dst)
+        copy_offs(self.buf, rows_all, self.ids_sa, n, base=0, n_cores=64, row_b=2 * ROW_B)
+        for L in saved:
+            self.held[(int(user), L)] = end
+        return len(saved)
+
+    def warm_batch(self, rows_all):
+        """save_all's program (all ids SKIP), before rel7's first capture"""
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_store import copy_offs
+
+        n = int(self.ids_sa.shape[-1]) - self.HDR
+        self._put(self.ids_sa, 0, torch.full((n,), SKIP, dtype=torch.long))
+        copy_offs(self.buf, rows_all, self.ids_sa, n, base=0, n_cores=64, row_b=2 * ROW_B)
+
     def holds(self, user, layer, h):
         return self.held.get((int(user), int(layer))) == int(h)
 
@@ -920,6 +1102,6 @@ class SwitchHalos:
         copy_offs(ring_t, self.buf, self.ids_l, self.W, base=0, n_cores=min(64, self.W), row_b=2 * ROW_B)
 
     def free(self):
-        for t in (self.buf, self.ids_s, self.ids_l):
+        for t in (self.buf, self.ids_s, self.ids_l, self.ids_sa, self.ids_la):
             if t is not None and t.is_allocated():
                 self.ttnn.deallocate(t)

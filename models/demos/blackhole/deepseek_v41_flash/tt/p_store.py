@@ -314,9 +314,10 @@ def lat_once() -> bool:
     return os.environ.get("PONE_STORE_LAT_ONCE", "0") == "1"
 
 
-def copy_offs(dst, src, ids_hdr, n, base=0, n_cores=64, g=8, row_b=512):
-    """dst[ids_hdr[HDR + i] + base] = src[ids_hdr[0] + i] for i < n (paged_kernels/row_copy_offs.cpp: bytes as they are; the source
-    start is device data, so a captured call replays right). ids_hdr uint32 [1, HDR + n] per device; one program per (n, cores).
+def copy_offs(dst, src, ids_hdr, n, base=0, n_cores=64, g=8, row_b=512, src_stride=1):
+    """dst[ids_hdr[HDR + i] + base] = src[ids_hdr[0] + i x src_stride] for i < n (paged_kernels/row_copy_offs.cpp: bytes as they are;
+    the source start is device data, so a captured call replays right). ``src_stride`` 0: every row copies the one source row (read
+    once a core; put_carries' zero fill). ids_hdr uint32 [1, HDR + n] per device; one program per (n, cores, stride).
     """
     import ttnn
     from models.demos.blackhole.deepseek_v41_flash.tt.paged_ops import KDIR, _acc
@@ -332,7 +333,8 @@ def copy_offs(dst, src, ids_hdr, n, base=0, n_cores=64, g=8, row_b=512):
         core_ranges=core_set,
         format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.int32, page_size=total)],
     )
-    ct = [int(n), n_cores, 0, int(row_b), g, HDR] + _acc(ids_hdr) + _acc(src) + _acc(dst)
+    assert int(src_stride) in (0, 1), src_stride
+    ct = [int(n), n_cores, 0, int(row_b), g, HDR, int(src_stride)] + _acc(ids_hdr) + _acc(src) + _acc(dst)
     rt = ttnn.RuntimeArgs()
     for i, c in enumerate(cores):
         rt[c.x][c.y] = [i]
@@ -348,6 +350,53 @@ def copy_offs(dst, src, ids_hdr, n, base=0, n_cores=64, g=8, row_b=512):
     prog = ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[cb])
     prog.custom_program_hash = (0x9B3 << 40) | (hash(tuple(ct)) & ((1 << 40) - 1))
     return ttnn.generic_op([ids_hdr, src, dst], prog)
+
+
+def copy_multi(dsts, src, ids, W, base=0, n_cores=64, g=8, row_b=1024):
+    """dsts[i // W][ids[HDR + N + i] + base] = src[ids[HDR + i]] for i < N = len(dsts) x W (paged_kernels/row_copy_multi.cpp: bytes as
+    they are; every row's source and destination are device data). ``dsts``: K tensors of ONE geometry (P's window rings; pad with
+    any of them: the padded blocks' ids SKIP). ids uint32 [1, HDR + 2N] per device; one program per (K, W, cores, geometries).
+    """
+    import ttnn
+    from models.demos.blackhole.deepseek_v41_flash.tt.paged_ops import KDIR, _acc
+
+    K, W = len(dsts), int(W)
+    N = K * W
+    assert K >= 1 and int(ids.shape[-1]) == HDR + 2 * N, (K, W, ids.shape)
+    d0 = dsts[0]
+    for t in dsts[1:]:
+        assert (tuple(t.shape), t.dtype, t.layout) == (tuple(d0.shape), d0.dtype, d0.layout), (t.shape, d0.shape)
+    n_cores = max(1, min(int(n_cores), N))
+    cores = [ttnn.CoreCoord(i % 8, i // 8) for i in range(n_cores)]
+    core_set = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
+    total = (((HDR + 2 * N) * 4 + 63) // 64) * 64 + g * int(row_b)
+    cb = ttnn.CBDescriptor(
+        total_size=total,
+        core_ranges=core_set,
+        format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.int32, page_size=total)],
+    )
+    ct = [N, n_cores, 0, int(row_b), g, HDR, W, K] + _acc(ids) + _acc(src) + _acc(d0)
+    rt = ttnn.RuntimeArgs()
+    for i, c in enumerate(cores):
+        rt[c.x][c.y] = [i]
+    k = ttnn.KernelDescriptor(
+        kernel_source=f"{KDIR}/row_copy_multi.cpp",
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=core_set,
+        compile_time_args=ct,
+        runtime_args=rt,
+        common_runtime_args=[ids.buffer_address(), src.buffer_address(), int(base)]
+        + [t.buffer_address() for t in dsts],
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    prog = ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[cb])
+    prog.custom_program_hash = (0x9B5 << 40) | (hash(tuple(ct)) & ((1 << 40) - 1))
+    io, seen = [ids, src], set()
+    for t in dsts:  # (each destination once; the last io tensor is generic_op's output)
+        if t.buffer_address() not in seen:
+            seen.add(t.buffer_address())
+            io.append(t)
+    return ttnn.generic_op(io, prog)
 
 
 # ---- the store ----------------------------------------------------------------------------------------------------------
@@ -415,6 +464,8 @@ class PagedPStore(Store):
         self.key_block = None  # (ST2-P3: attach_key_block)
         self.ring_loader = None  # (ST-3: attach_ring_loader)
         self.switch_halos = None  # (exact user switches: attach_switch_halos)
+        self.carry_layers, self.carry_all, self._zrow = None, None, None  # (PONE_STORE_CARRY_BATCH: attach_carry_batch)
+        self.load_nl = None  # (PONE_STORE_LOAD_BATCH: attach_load_batch)
         self.scalars = None  # (perf-trace's chunk scalar table: attach_scalars)
         self.carry_buf = ttnn.allocate_tensor_on_device(
             ttnn.Shape([1, 1, WINDOW, 512]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.md, ttnn.DRAM_MEMORY_CONFIG
@@ -527,7 +578,13 @@ class PagedPStore(Store):
         self._pages = user_page_row(self.pool, user)
         self._cur, self._plans = {}, {}  # (the id tables hold another request's rows)
         if int(write_from) > 0:  # (a resume at h: the views of [0, h) rebuilt from the store before P's first chunk)
-            self.rebuild_views(int(write_from))
+            try:
+                self.rebuild_views(int(write_from))
+            except (
+                BaseException
+            ):  # (dry run 9bb990f18f3: a failed rebuild left the store bound, the next bind "already bound")
+                self.finish()
+                raise
         return b
 
     def rebuild_views(self, h):
@@ -796,10 +853,102 @@ class PagedPStore(Store):
         """p_views.SwitchHalos (PONE_STORE_SWITCH_HALO=1): every put_carry also keeps the bf16 rows per user, and a resume of that user at
         that point loads P's window from them (store_api.load_window_carry). None: off."""
         self.switch_halos = sh
+        self._wire_carry_batch()
+        self._wire_load_batch()
+
+    def attach_load_batch(self, nl):
+        """PONE_STORE_LOAD_BATCH=1 (store_api.load_window_carry): a resume's carry loads ``nl`` layers a dispatch set (the ring loader:
+        one exact gather + one mesh gather + one copy_multi a set; the switch halos: one copy_multi a set). The buffers are allocated
+        by the attached loader / halos (whichever is attached, now or later), before rel7's first capture; warm_load_batch builds the
+        programs. None: off."""
+        self.load_nl = None if nl is None else int(nl)
+        self._wire_load_batch()
+
+    def _wire_load_batch(self):
+        if self.load_nl is None:
+            return
+        if self.ring_loader is not None:
+            self.ring_loader.ensure_batch(self.load_nl)
+        if self.switch_halos is not None:
+            self.switch_halos.ensure_load_batch(self.load_nl)
+
+    def warm_load_batch(self, ring_t):
+        """the batched loads' programs (all ids SKIP: nothing moves), before rel7's first capture; ``ring_t``: any P ring tensor"""
+        if self.load_nl is None:
+            return
+        if self.ring_loader is not None:
+            self.ring_loader.warm_batch(ring_t)
+        if self.switch_halos is not None:
+            self.switch_halos.warm_load_batch(ring_t)
+
+    def attach_carry_batch(self, layers):
+        """PONE_STORE_CARRY_BATCH=1 (``put_carries``): a request's final carries of ``layers`` (P's carried layers, this order: layer
+        ``layers[k]``'s 128 rows at rows [128 k, 128 k + 128) of ``carry_all``) as ONE pool scatter (bf16 -> the pool's format: rel7's
+        conversion, as put_carry), ONE zero fill of every other ring slot (copy_offs broadcasting one zero row of the pool's format) and,
+        with switch halos, ONE save: 2-3 dispatches a request instead of 2-3 a layer. Persistent, allocated here (before rel7's first
+        capture; warm() builds the programs): carry_all [1, 1, 128 NL, 512] bf16, the carry ids [1, 128 NL], the zero ids [1, HDR + R NL],
+        the zero row. Size a chip: NL x (128 KiB + 1.6 KiB of ids) (NL 40: 5.1 MiB)."""
+        ttnn = self.ttnn
+        layers = [int(L) for L in layers]
+        assert layers and len(set(layers)) == len(layers), layers
+        R = int(self.pool.ring_rows)
+        nl = len(layers)
+        self.carry_layers = layers
+        self._carry_k = {L: k for k, L in enumerate(layers)}
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        self.carry_all = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, nl * WINDOW, 512]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.md, dram
+        )
+        self._ids[("carries", 0, 0)] = self._alloc(nl * WINDOW)
+        self._ids[("carriesz", 0, 0)] = self._alloc(HDR + nl * R)
+        self._zrow_b = 512 * (1 if self.pool.pool.dtype == ttnn.fp8_e4m3 else 2)
+        self._zrow = ttnn.from_torch(
+            torch.zeros(1, 1, 1, self._zrow_b, dtype=torch.uint8),
+            device=self.md,
+            dtype=ttnn.uint8,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            memory_config=dram,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(self.md),
+        )
+        self._wire_carry_batch()
+
+    def _wire_carry_batch(self):
+        """the switch halos' batched save table (whichever of attach_carry_batch / attach_switch_halos comes second)"""
+        if self.carry_layers is not None and self.switch_halos is not None:
+            self.switch_halos.ensure_batch(len(self.carry_layers))
+
+    def carry_index(self, layer):
+        """layer -> its 128-row block k of ``carry_all`` (attach_carry_batch)"""
+        assert self.carry_layers is not None, "carry_index: no carry batch attached (attach_carry_batch)"
+        return self._carry_k[int(layer)]
+
+    def _ring_base_of(self, layer, user):
+        attns = getattr(self.d, "attns", None)
+        slot = int(attns[int(layer)].ring_slot) if attns is not None else int(layer)
+        return int(self.pool.ring_base(slot)) + (int(user) % self.U) * int(self.pool.ring_rows)
+
+    def carry_batch_ids(self, user, end, orders):
+        """host: (carry ids int64 [128 NL], zero ids int64 [HDR + R NL]) of put_carries: carry row i of block k -> the absolute pool row
+        ring_base(layer k) + slot (SKIP for positions < 0 and layers not in ``orders``); every slot of a carried layer's ring no position
+        fills -> zeroed (put_carry's rule; the filled slots do not depend on the order)."""
+        R = int(self.pool.ring_rows)
+        nl = len(self.carry_layers)
+        car_all = torch.full((nl, WINDOW), SKIP, dtype=torch.long)
+        zero_all = torch.full((nl, R), SKIP, dtype=torch.long)
+        for k, L in enumerate(self.carry_layers):
+            o = orders.get(L)
+            if o is None:
+                continue
+            base = self._ring_base_of(L, user)
+            car, zero = ring_ids(int(end), R, o)
+            car_all[k] = torch.where(car >= 0, car + base, car)
+            zero_all[k] = torch.where(zero >= 0, zero + base, zero)
+        return car_all.reshape(-1), torch.cat([torch.zeros(HDR, dtype=torch.long), zero_all.reshape(-1)])
 
     def attach_ring_loader(self, ld):
         """p_views.RingCarryLoader (ST-3): P's window carry at a resume point read from the user's rings on device. None: off."""
         self.ring_loader = ld
+        self._wire_load_batch()
 
     def attach_key_block(self, kb):
         """p_views.BlockKeyCache (ST2-P3, INDEX_K_SOURCE=store): every key write also places the chunk's tiles in P's block-cyclic
@@ -891,6 +1040,27 @@ class PagedPStore(Store):
         paged_scatter_rows(
             self.pool.pool, self._zeros, self._ids[("ringz", 0, 0)], n_cores=self._scatter_cores(), base_offset=0
         )
+        if self.carry_layers is not None:  # (PONE_STORE_CARRY_BATCH: put_carries' scatter, zero fill and switch save)
+            nl, R = len(self.carry_layers), int(self.pool.ring_rows)
+            paged_scatter_rows(
+                self.pool.pool,
+                self.carry_all,
+                self._ids[("carries", 0, 0)],
+                n_cores=self._scatter_cores(),
+                base_offset=0,
+            )
+            copy_offs(
+                self.pool.pool,
+                self._zrow,
+                self._ids[("carriesz", 0, 0)],
+                nl * R,
+                base=0,
+                n_cores=64,
+                row_b=self._zrow_b,
+                src_stride=0,
+            )
+            if self.switch_halos is not None:
+                self.switch_halos.warm_batch(self.carry_all)
         self._free(tmp, keep=())
 
     def _key_tiles(self, rows_rm, tmp):
@@ -928,6 +1098,39 @@ class PagedPStore(Store):
             paged_scatter_rows(self.pool.pool, self._zeros, ids_z, n_cores=self._scatter_cores(), base_offset=base)
         self.stats["carries"] += 1
 
+    def _put_carries_body(self, end, orders):
+        from models.demos.blackhole.deepseek_v41_flash.tt.paged_ops import paged_scatter_rows
+
+        assert self.carry_layers is not None, "put_carries: no carry batch attached (attach_carry_batch)"
+        b = self._bound()
+        end = int(end)
+        orders = {int(L): str(o) for L, o in dict(orders).items()}
+        bad = sorted(set(orders) - set(self._carry_k))
+        assert not bad, f"put_carries: layers {bad} are not carry layers {self.carry_layers}"
+        assert all(o in ("natural", "snapshot") for o in orders.values()), orders
+        tag = (b.user, "carries", end, tuple(orders.get(L) for L in self.carry_layers))
+        made = {}
+
+        def make(i):
+            if not made:
+                made["v"] = self.carry_batch_ids(b.user, end, orders)
+            return made["v"][i]
+
+        ids_c = self._refresh(("carries", 0, 0), lambda: make(0), tag)
+        ids_z = self._refresh(("carriesz", 0, 0), lambda: make(1), tag)
+        nl, R = len(self.carry_layers), int(self.pool.ring_rows)
+        paged_scatter_rows(self.pool.pool, self.carry_all, ids_c, n_cores=self._scatter_cores(), base_offset=0)
+        copy_offs(self.pool.pool, self._zrow, ids_z, nl * R, base=0, n_cores=64, row_b=self._zrow_b, src_stride=0)
+        sh = self.switch_halos
+        if sh is not None:
+            from models.demos.blackhole.deepseek_v41_flash.tt.p_views import switch_halo_on
+
+            if switch_halo_on():
+                sh.save_all(b.user, self.carry_layers, self.carry_all, end, orders)
+        self.stats["carries"] += len(orders)
+        self.stats["carry_batches"] = self.stats.get("carry_batches", 0) + 1
+        return len(orders)
+
     # host time of each entry point (stats; the device work is enqueued, not waited for)
     def chunk(self, lo, hi, chunk_size):
         t = time.perf_counter()
@@ -963,6 +1166,17 @@ class PagedPStore(Store):
         finally:
             self.stats["host_ms_carry"] += 1e3 * (time.perf_counter() - t)
 
+    def put_carries(self, end, orders):
+        """PONE_STORE_CARRY_BATCH=1: the request's final carries at ``end`` of every layer in ``orders`` ({layer: natural | snapshot},
+        p_store.carry_positions), whose rows the caller put in ``carry_all`` (store_api.final_carries) -> their ring slots, every other
+        slot of those rings zero; carry layers not in ``orders`` are left alone. The same pool bytes as put_carry a layer (G0). -> layers.
+        """
+        t = time.perf_counter()
+        try:
+            return self._put_carries_body(end, orders)
+        finally:
+            self.stats["host_ms_carry"] += 1e3 * (time.perf_counter() - t)
+
     def finish(self):
         out = super().finish()
         self._pages = None
@@ -977,6 +1191,7 @@ class PagedPStore(Store):
             + list(self._emb.values())
             + [self._zeros, self.carry_buf, self._sel]
             + ([self._lut] if self._lut is not None else [])
+            + [t for t in (self.carry_all, self._zrow) if t is not None]
         ):
             if t.is_allocated():
                 self.ttnn.deallocate(t)

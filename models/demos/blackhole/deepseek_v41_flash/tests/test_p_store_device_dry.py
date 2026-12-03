@@ -574,6 +574,7 @@ def dk(fk, monkeypatch):
     sys.modules[_ATT].dealloc = fk.deallocate
     C._fake_views(fk, monkeypatch)  # (p_views.gather_raw incl. 1088-B tile pages)
     monkeypatch.setattr(PS, "copy_offs", C._fake_copy_offs(fk))
+    monkeypatch.setattr(PS, "copy_multi", C._fake_copy_multi(fk))  # (the batched ring / switch loads)
     po = sys.modules["models.demos.blackhole.deepseek_v41_flash.tt.paged_ops"]
     po.PagedKVPool = _paged_kv_pool(fk)
     po.paged_gather_rows = _paged_gather_rows(fk)
@@ -651,6 +652,19 @@ ARMS = [
     pytest.param(dict(_VK, **_RS), id="view-kblock-ringload-switch-ids"),  # (g1_switch2: RINGLOAD without REBUILD)
     pytest.param(dict(PSTORE_TRACE="1"), id="trace"),
     pytest.param(dict(PSTORE_NTOK="12837"), id="ntok12837"),
+    # (PONE_STORE_CARRY_BATCH: store_api.final_carries + one put_carries; the G1 arm with ST-3 / switch, and under the trace gate)
+    pytest.param(dict(_VK, PONE_STORE_CARRY_BATCH="1", **_RS), id="view-kblock-ringload-switch-ids-cbatch"),
+    pytest.param(dict(PSTORE_TRACE="1", PONE_STORE_CARRY_BATCH="1"), id="trace-cbatch"),
+    pytest.param(dict(PSTORE_NTOK="12837", PONE_STORE_CARRY_BATCH="1"), id="ntok12837-cbatch"),
+    # (PONE_STORE_LOAD_BATCH: the ST-3 ring / switch loads as load_all sets; all layers a set, and 2 a set)
+    pytest.param(
+        dict(_VK, PONE_STORE_CARRY_BATCH="1", PONE_STORE_LOAD_BATCH="1", **_RS),
+        id="view-kblock-ringload-switch-ids-cbatch-lbatch",
+    ),
+    pytest.param(
+        dict(_VK, PONE_STORE_CARRY_BATCH="1", PONE_STORE_LOAD_BATCH="1", PSTORE_LOAD_NL="2", **_RS),
+        id="view-kblock-ringload-switch-ids-cbatch-lbatch2",
+    ),
 ]
 
 
@@ -666,8 +680,11 @@ def test_p_store_dry(dk, monkeypatch, tmp_path, env, mode):
     assert st["carries"] == len(mod.LAYERS), st
     assert model.syncs >= 1 and model.chunks
     ringload = mod.RINGLOAD and mode != "mock"
-    # (layer calls on a state begin_chunk did not run for: only the ST-3 chunk at h, see test_p_store_dry_chunk_at_h_state)
-    assert all(ringload and s == mod.NTOK for _i, s, _w in model.foreign), model.foreign
+    # (layer calls on a state begin_chunk did not run for: none (the ST-3 chunk at h sets model.state first, 12-03 fix))
+    assert not model.foreign, (ringload, model.foreign)
+    if mod.CBATCH:
+        assert st.get("carry_batches") == 1 and res["carry_orders"] and len(res["carry_orders"]) == len(mod.LAYERS), st
+        assert res["carry_all_mib_per_chip"] > 0 and "carry_host_ms" in res
     if mod.SWITCH:
         assert res["switch_halo_mib_per_chip"] > 0
     if mod.TRACE:
@@ -675,7 +692,8 @@ def test_p_store_dry(dk, monkeypatch, tmp_path, env, mode):
         # (a check after every chunk and after the carries; a replay after each of those)
         assert tr["tracker_checks"] == nch + 1 and tr["replays"] + len(tr["replay_errors"]) == nch + 1, tr
         assert sorted(res["probe_new_program"]) == ["first", "second"]
-        assert len(res["carry_diag"]) == len(mod.LAYERS) and res["stand_in_outputs_alive"]
+        # (the per-layer carry diag; CBATCH: one final_carries, no per-layer diag, the guard's "carries" check covers it)
+        assert len(res["carry_diag"]) == (0 if mod.CBATCH else len(mod.LAYERS)) and res["stand_in_outputs_alive"]
     if mode == "mock":
         assert gate is None and "latency_ms_per_chunk_pipelined" not in res
         return
@@ -690,6 +708,8 @@ def test_p_store_dry(dk, monkeypatch, tmp_path, env, mode):
     ):
         assert k in res, k
     assert sorted(res["latency_ms_per_chunk_pipelined"]["reps"]) == ["paged", "slab"]
+    if mod.CBATCH:
+        assert sorted(res["carry_batch_timing_ms"]) == ["batch", "per_layer"]
     if mod.KBLOCK:
         assert "key_block_equal_slab" in res
     if mod.REBUILD:
@@ -698,6 +718,10 @@ def test_p_store_dry(dk, monkeypatch, tmp_path, env, mode):
         for k in ("ring_load", "ring_load_exact_rows", "chunk_at_h_bit_equal", "ring_load_ms"):
             assert k in res, k
         assert ("switch_back_eq_cold" in res) == bool(mod.SWITCH)
+        if mod.LBATCH:
+            assert sorted(res["ring_load_timing_ms"]) == ["batch", "per_layer"] and res["load_batch_mib_per_chip"] > 0
+            nl = mod.LOAD_NL or len(mod.LAYERS)
+            assert ("copy_multi", nl, 128) in dk.calls
         # (the chunk at h of each of the two states ran through every layer)
         assert sum(1 for s, _ in model.chunks if s == mod.NTOK) == 2
 
@@ -706,28 +730,20 @@ def test_p_store_dry(dk, monkeypatch, tmp_path, env, mode):
 _SMALL = dict(PSTORE_CHUNK="1024")  # (the same flow at a small size: 2.5 chunks of 1024, n = 2560)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="test_p_store_device.py ST-3 block: the chunk at h runs with model.state = None (every state made in the block was "
-    "made before and the last freed ones cleared it), so begin_chunk never sees the state seed_history / note_tokens filled: "
-    "P's engram tail starts empty, _window_policy and the history / index-key prefetches are skipped (adapter.py sets "
-    "model.state = st before each chunk). Fix: model.state = stt before model.begin_chunk(ids, h)",
-)
 def test_p_store_dry_chunk_at_h_state(dk, monkeypatch, tmp_path):
+    """(was a strict xfail at 9bb990f18f3) the ST-3 chunk at h runs on the state seed_history / note_tokens filled: model.state = stt
+    before model.begin_chunk(ids, h), as adapter.py does before each chunk"""
     monkeypatch.setattr(DryModel, "STRICT_STATE", True)
     _run_arm(dk, monkeypatch, tmp_path, dict(_SMALL, PSTORE_RINGLOAD="1"), "device", "state")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="PSTORE_RINGLOAD=1 with an unaligned PSTORE_NTOK is not guarded: ST-3 loads P's carry at h = n, and "
-    "TtWindowCache.load_ring_device / load_host need h % 32 == 0 (the chunk at h also needs h % 512 == 0 for the "
-    "column-sharded key slab); the arm crashes after run B instead of skipping",
-)
 def test_p_store_dry_ringload_unaligned_n(dk, monkeypatch, tmp_path):
-    _run_arm(dk, monkeypatch, tmp_path, dict(_SMALL, PSTORE_RINGLOAD="1", PSTORE_NTOK="2597"), "device", "unaligned")
+    """(was a strict xfail at 9bb990f18f3) PSTORE_RINGLOAD=1 with an n that is not a multiple of 512 fails when the module loads
+    (collection: before the device opens), not after run B"""
+    with pytest.raises(AssertionError, match="PSTORE_RINGLOAD=1 needs PSTORE_NTOK % 512 == 0"):
+        _run_arm(
+            dk, monkeypatch, tmp_path, dict(_SMALL, PSTORE_RINGLOAD="1", PSTORE_NTOK="2597"), "device", "unaligned"
+        )
 
 
 # ==================================================================================================== production: bind at h > 0
@@ -811,9 +827,8 @@ def test_production_bind_at_h_without_gathers_refused(dk, monkeypatch):
     st, _chunk, _want, (b, h, S), views = _production(dk, monkeypatch, gathers=False)
     with pytest.raises(AssertionError, match="set_broadcast"):
         st.bind(b, None, h, h + S)
-    # (the failed rebuild leaves the request bound: the caller must finish() it before the next bind)
-    assert st.binding is not None
-    st.finish()
+    # (12-03 fix: a failed rebuild unbinds the request (PagedPStore.bind finishes it), so the next bind works)
+    assert st.binding is None
     for v in views:
         v.free()
     st.free()
