@@ -568,6 +568,11 @@ class PagedPStore(Store):
         for r in (2, 1):
             self._lat_ids(r, S, lo, hi)
             sig.append((r, self._tabs_sig(self._key_ids(r, S, lo, hi))))
+        # pone wire hunk (pb2): the views' append id tables made current here too (inside P's chunk-trace capture an h2d is
+        # fatal, and a replay never runs append); their appends only read them
+        for v in (self.kv_cache, self.key_block):
+            if v is not None:
+                v.prepare(lo, hi, S)
         self._sig = None if any(x is False for _, x in sig[1:]) else (int(lo), tuple(sig))
 
     @staticmethod
