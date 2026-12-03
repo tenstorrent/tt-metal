@@ -655,6 +655,10 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     )
     res["store_overhead_pct"] = round(100.0 * (med["paged"] - med["slab"]) / med["slab"], 2)
     ok &= ok_carry_src
+    if (
+        VIEW and "p_out_b_vs_a" in res
+    ):  # (D2's fp8 history vs P's bfp4 records: no gross issue; the benchmark is the bar)
+        ok &= res["p_out_b_vs_a"]["pcc_min"] >= float(os.environ.get("PSTORE_VIEW_PCC", "0.95"))
     if TRACE:
         ok &= res["trace"]["leaks"] == 0 and not res["trace"]["replay_errors"]
     res["ok"] = bool(ok)
