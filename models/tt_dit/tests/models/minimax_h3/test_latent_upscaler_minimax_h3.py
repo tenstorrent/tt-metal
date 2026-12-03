@@ -7,7 +7,14 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from ....models.vae.minimax_h3.latent_upscaler_minimax_h3 import BLOCKS, bilinear, chip_shapes, fold_state, scale_norms
+from ....models.vae.minimax_h3.latent_upscaler_minimax_h3 import (
+    BLOCKS,
+    bilinear,
+    chip_shapes,
+    fold_state,
+    pad_frames,
+    scale_norms,
+)
 
 C = 64
 
@@ -56,8 +63,12 @@ def _reference(state, x, size):
     return conv(gn(h, "resizer.norm_out"), "resizer.conv_out").transpose(0, 1)[None]
 
 
-def _folded(state, x, size, chips=4):
-    """The mesh module's steps in torch: the folded state, and the resize as each of `chips` rows of chips does it."""
+def _folded(state, x, size, chips=4, cols=1):
+    """The mesh module's steps in torch: the folded state, the resize as each of `chips` rows of chips does it, and the
+    frames padded to fill `cols` columns of chips, with the pad's features zeroed before each conv over frames."""
+    frames = x.shape[2]
+    x, keep = pad_frames(x, cols)
+    keep = 1.0 if keep is None else keep.float()[:, None, None, None]
     sd = fold_state(state) | scale_norms(state, size[0] / x.shape[3], size[1] / x.shape[4])
     gn = lambda v, p: F.silu(F.group_norm(v, 32, sd[p + ".weight"], sd[p + ".bias"], eps=1e-5))  # noqa: E731
 
@@ -71,7 +82,7 @@ def _folded(state, x, size, chips=4):
         for i in range(BLOCKS):
             p = f"{stage}_blocks.{i}."
             h = h + conv(gn(conv(gn(h, p + "norm1"), p + "conv1"), p + "norm2"), p + "conv2")
-            h = h + conv(gn(h, f"{stage}_temporal.norm"), f"{stage}_temporal.conv") if i % 2 == 0 else h
+            h = h + conv(gn(h, f"{stage}_temporal.norm") * keep, f"{stage}_temporal.conv") if i % 2 == 0 else h
         if stage == "in" and h.shape[2] % chips:  # the rows whole on every chip: each takes its share of the target's
             to_rows = bilinear(size[0], h.shape[2]).reshape(chips, -1, h.shape[2])
             h = torch.cat([matrix @ h for matrix in to_rows], dim=2) @ bilinear(size[1], h.shape[3]).T
@@ -80,7 +91,7 @@ def _folded(state, x, size, chips=4):
             to_rows = bilinear(size[0] // chips, rows, halo=1)
             h = torch.cat([to_rows @ haloed[:, :, i * rows : (i + 1) * rows + 2] for i in range(chips)], dim=2)
             h = h @ bilinear(size[1], h.shape[3]).T
-    return conv(gn(h, "norm_out"), "conv_out")[:, :24].transpose(0, 1)[None]
+    return conv(gn(h, "norm_out"), "conv_out")[:frames, :24].transpose(0, 1)[None]
 
 
 # (8, ...): a height that splits over the four chips; 30 and 26: one that does not, the rows whole on every chip
@@ -92,11 +103,18 @@ def test_the_folded_weights_and_the_resize_matrices_give_the_files_net(rows, siz
     assert (folded - reference).abs().max() < 1e-4 * reference.abs().max()
 
 
+@pytest.mark.parametrize("frames", [37, 47, 57])  # 5 s, 6 s and 8 s: 3, 1 and 7 frames of padding on 8 columns
+def test_frames_that_do_not_fill_the_mesh_columns_come_out_as_the_files_net_gives_them(frames):
+    state, x = _file_state(), torch.randn(1, 24, frames, 8, 12, generator=torch.Generator().manual_seed(1))
+    reference, folded = _reference(state, x, (12, 18)), _folded(state, x, (12, 18), cols=8)
+    assert folded.shape == reference.shape == (1, 24, frames, 12, 18)
+    assert (folded - reference).abs().max() < 1e-4 * reference.abs().max()
+
+
 def test_a_height_that_does_not_split_stays_whole_on_every_chip(expect_error):
     """640x480 before 1024x768 and 736x416 before 1344x768; a height that splits is shared out as before."""
     assert chip_shapes(72, 30, 40, (48, 64), (4, 8)) == ((9, 30, 40), (9, 12, 64), True)
     assert chip_shapes(72, 26, 46, (48, 84), (4, 8)) == ((9, 26, 46), (9, 12, 84), True)
     assert chip_shapes(72, 32, 56, (48, 84), (4, 8)) == ((9, 8, 56), (9, 12, 84), False)
-    for frames, target in ((70, 48), (72, 50)):
-        with expect_error(ValueError, "do not split"):
-            chip_shapes(frames, 30, 40, (target, 64), (4, 8))
+    with expect_error(ValueError, "do not split"):
+        chip_shapes(72, 30, 40, (50, 64), (4, 8))

@@ -144,11 +144,14 @@ class MiniMaxH3DistributedFrameGroupNorm(Module):
         """``(T,1,1,G)`` -> ``(T,1,1,C)``, each channel taking its own group's value."""
         return ttnn.matmul(per_group, self.from_groups.data)
 
-    def forward(self, x_BTHWC: ttnn.Tensor, *, fuse_silu: bool = False) -> ttnn.Tensor:
+    def forward(self, x_BTHWC: ttnn.Tensor, *, fuse_silu: bool = False, keep: ttnn.Tensor | None = None) -> ttnn.Tensor:
         """``(1,T,H,W,C)`` ROW_MAJOR in and out.
 
         ``fuse_silu`` folds the SiLU into the final broadcast add. Run separately on the ROW_MAJOR
         output it is a 285 MB unary costing 3.7 ms; fused onto an op that already runs, it is free.
+
+        ``keep`` ``(T,1,1,C)``, one for a frame and zero for a padding frame, scales the frame's weight
+        and bias, so a padding frame comes out zero (with ``fuse_silu`` too: SiLU of zero is zero).
         """
         T, H, W, C = self.num_frames, self.local_height, self.width, self.num_channels
         B, xt, xh, xw, xc = x_BTHWC.shape
@@ -175,7 +178,7 @@ class MiniMaxH3DistributedFrameGroupNorm(Module):
             beta = ttnn.subtract(
                 self.bias.data, ttnn.multiply(self._spread(ttnn.typecast(mean_g, x.get_dtype())), gamma)
             )
-            scaled = ttnn.multiply(x, gamma)
+            centred = x
         else:
             mean = self._spread(ttnn.multiply(self._group_sums(x), scale))
             centred = ttnn.subtract(x, mean)
@@ -186,7 +189,9 @@ class MiniMaxH3DistributedFrameGroupNorm(Module):
             # 65536x smaller.
             gamma = ttnn.multiply(ttnn.rsqrt(ttnn.add(variance, self.eps)), self.weight.data)
             beta = self.bias.data
-            scaled = ttnn.multiply(centred, gamma)
+        if keep is not None:
+            gamma, beta = ttnn.multiply(gamma, keep), ttnn.multiply(beta, keep)
+        scaled = ttnn.multiply(centred, gamma)
         out = ttnn.add(scaled, beta, activations=[_SILU_ACTIVATION]) if fuse_silu else ttnn.add(scaled, beta)
 
         out = ttnn.to_layout(out, ttnn.ROW_MAJOR_LAYOUT)

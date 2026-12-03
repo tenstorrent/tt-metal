@@ -19,6 +19,7 @@ from PIL import Image
 import ttnn
 
 from ....models.transformers.minimax_h3 import convert_comfy_minimax_h3 as comfy_h3
+from ....models.vae.minimax_h3.latent_upscaler_minimax_h3 import chip_shapes
 from ....pipelines.events import null_callback
 from ....pipelines.minimax_h3 import pipeline_minimax_h3
 from ....pipelines.minimax_h3.packing import (
@@ -304,10 +305,10 @@ def test_a_frame_job_runs_the_stage_on_its_lowres_condition_rows(monkeypatch, an
     assert result[2].num_inference_steps == scheduler.num_inference_steps - 2
 
 
-def _frame_request(monkeypatch, env, last_frame=False, seed=5, weights=None):
+def _frame_request(monkeypatch, env, last_frame=False, seed=5, weights=None, size=(1344, 768), seconds=10, log=None):
     """A 10 s 4-forward 1344x768 request with a start frame (and a last one) through `__call__` on a stand-in model:
     the sizes each encode was given, the layout, rows and keyword arguments of each `_denoise` stage, and the
-    number of noise draws."""
+    number of noise draws. `log` takes the pipeline's log lines."""
     monkeypatch.setattr(ttnn, "using_distributed_env", lambda: False)
     for name in (LOWRES_STEPS_ENV, LOWRES_SCALE_ENV):
         monkeypatch.delenv(name, raising=False)
@@ -324,6 +325,8 @@ def _frame_request(monkeypatch, env, last_frame=False, seed=5, weights=None):
     pipeline.encode_prompt = lambda prompt, keyframes: (None, torch.ones(7, dtype=torch.long))
     monkeypatch.setenv(PROMPT_REUSE_ENV, "0")  # the encode is a stand-in: nothing to keep
     pipeline._lowres_weights = lambda: weights
+    if log is not None:  # a learned-upscale request: a loaded upscaler the fallback never calls, on the 4x8 mesh
+        pipeline._log, pipeline._latent_upscaler, pipeline.mesh_device.shape = log.append, True, (4, 8)
     encoded, stages, draws = [], [], []
 
     def encode(vae, keyframes):
@@ -338,12 +341,14 @@ def _frame_request(monkeypatch, env, last_frame=False, seed=5, weights=None):
     pipeline._encode_keyframes, pipeline._denoise = encode, denoise
     randn = torch.randn
     monkeypatch.setattr(torch, "randn", lambda *args, **kwargs: draws.append(args) or randn(*args, **kwargs))
-    frame = Image.new("RGB", (1344, 768), (90, 60, 30))
+    frame = Image.new("RGB", size, (90, 60, 30))
     pipeline(
         "a prompt",
         image=frame,
         last_image=frame if last_frame else None,
-        num_frames=get_num_frames(10),
+        width=size[0],
+        height=size[1],
+        num_frames=get_num_frames(seconds),
         num_inference_steps=5,
         seed=seed,
     )
@@ -424,6 +429,48 @@ def test_a_frame_request_runs_the_two_pass_recipe_as_one_request(monkeypatch, la
     # The second pass: the full-size layout and frames, on the upscaled latent.
     assert refine[2]["first_stage"] is True and refine[0].num_condition_video_rows == frames * 24 * 42
     assert refine[1].shape[0] == (frames + 72) * 24 * 42
+
+
+RECIPE = {LOWRES_SCALE_ENV: "2/3", LOWRES_UPSCALE_ENV: "learned", REFINE_STEPS_ENV: "3"}  # and its forwards
+NOT_ON_GRID = "2/3 of this size is not a smaller one on the patch grid"
+NO_SPLIT = "the target's 42 latent rows do not split over the mesh's 4 rows"
+
+
+# The web's sizes as latent rows and columns: 16:9, 1:1 and 9:16, then 21:9, 4:3 and 3:4 with why the recipe cannot run.
+@pytest.mark.parametrize(
+    ("height", "width", "reason"),
+    [(48, 84, None), (48, 48, None), (84, 48, None), (42, 96, NO_SPLIT), (48, 64, NOT_ON_GRID), (64, 48, NOT_ON_GRID)],
+)
+def test_the_recipe_runs_at_every_length_of_a_web_size_or_says_in_one_line_why_not(monkeypatch, height, width, reason):
+    for name, value in (RECIPE | {LOWRES_STEPS_ENV: "8"}).items():
+        monkeypatch.setenv(name, value)
+    lines = []
+    pipeline = _stage_pipeline([])
+    pipeline._warming, pipeline.mesh_device, pipeline._log = False, SimpleNamespace(shape=(4, 8)), lines.append
+    for frames in (video_latent_num_frames(get_num_frames(seconds)) for seconds in range(4, 16)):
+        del lines[:]
+        stage = pipeline._lowres_stage(8, frames, height, width)
+        if reason is None:
+            assert stage == (8, height * 2 // 3, width * 2 // 3) and not lines
+            low, high, _whole = chip_shapes(frames, *stage[1:], (height, width), (4, 8))
+            assert low[0] == high[0] == -(-frames // 8)  # a length that does not fill the 8 columns is padded up
+        else:
+            shape = f"{frames} latent frames at {width}x{height}"
+            assert stage is None
+            assert lines == [f"low-res first stage does not run for {shape}: {reason}; one pass at full size"]
+
+
+@pytest.mark.parametrize(("size", "reason"), [((1536, 672), NO_SPLIT), ((1024, 768), NOT_ON_GRID)])
+def test_a_recipe_request_at_a_shape_the_recipe_cannot_run_renders_one_pass(monkeypatch, size, reason):
+    lines = []
+    asked = RECIPE | {LOWRES_STEPS_ENV: "4"}
+    encoded, stages, _draws = _frame_request(monkeypatch, asked, size=size, seconds=5, log=lines)
+
+    assert encoded == [[size]]  # one encode, at the canvas size
+    ((_layout, _video, kwargs),) = stages  # one denoise: the request's forwards at full size, and no refine pass
+    assert kwargs["forwards"] == 4 and not kwargs["after_lowres"] and not kwargs["keep_prompt"]
+    (line,) = (line for line in lines if "low-res" in line or "upscale" in line or "refine" in line)
+    assert f"37 latent frames at {size[0] // 16}x{size[1] // 16}: {reason}" in line
 
 
 def test_lowres_stage_pdd_heads(monkeypatch):

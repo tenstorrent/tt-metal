@@ -10,6 +10,10 @@ from its neighbours: one row for a 3x3 conv, two frames for the conv over frames
 of the request's sizes, so it is folded into each block's second norm, and the depthwise and 1x1x1 convs over frames
 into one dense 5x1x1 conv.
 
+A clip has 5n+2 latent frames, which rarely split over the mesh columns: its last frame is repeated up to the next
+multiple of them, the padding frames are zeroed wherever frames mix (the input of each conv over frames, where the
+file's net pads with zeros too) and cropped from the result, so the clip's own frames come out as without padding.
+
 An input height that does not split over the mesh rows (30 rows before 1024x768) stays whole on every chip of a mesh
 column up to the resize: its convs pad the rows themselves, its norms count one chip's rows, and the resize gives each
 chip its own share of the target's rows, which do split.
@@ -62,13 +66,26 @@ def bilinear(n_out: int, n_in: int, halo: int = 0) -> torch.Tensor:
 
 
 def chip_shapes(frames: int, height: int, width: int, size, mesh_shape):
-    """A chip's ``(T, H, W)`` at the input and at the target size, and whether the input rows stay whole on a chip."""
+    """A chip's ``(T, H, W)`` at the input and at the target size, and whether the input rows stay whole on a chip.
+    Frames that do not fill the mesh columns count as padded up to them (`pad_frames`)."""
     rows, cols = mesh_shape
-    if frames % cols or size[0] % rows:
-        raise ValueError(f"{frames} frames and the target's {size[0]} rows do not split over a {rows}x{cols} mesh")
+    if size[0] % rows:
+        raise ValueError(f"the target's {size[0]} latent rows do not split over the mesh's {rows} rows")
     whole = height % rows != 0
-    low = (frames // cols, height if whole else height // rows, width)
-    return low, (frames // cols, size[0] // rows, size[1]), whole
+    per_chip = -(-frames // cols)
+    low = (per_chip, height if whole else height // rows, width)
+    return low, (per_chip, size[0] // rows, size[1]), whole
+
+
+def pad_frames(latent: torch.Tensor, cols: int):
+    """The latent ``(1, C, T, h, w)`` with its last frame repeated up to a multiple of `cols` frames, and which frames
+    are the clip's own (None when none was added)."""
+    frames = latent.shape[2]
+    pad = -frames % cols
+    if not pad:
+        return latent, None
+    padded = torch.cat([latent, latent[:, :, -1:].expand(-1, -1, pad, -1, -1)], dim=2)
+    return padded, torch.arange(frames + pad) < frames
 
 
 def fold_state(file_state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
@@ -213,13 +230,13 @@ class Temporal(Module):
         super().__init__()
         self.norm, self.conv = FrameNorm(**kw), ZeroPadConv(CHANNELS, CHANNELS, (5, 1, 1), **kw)
 
-    def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
-        return ttnn.add(x, self.conv(self.norm(x, fuse_silu=True)))
+    def forward(self, x: ttnn.Tensor, keep: ttnn.Tensor | None = None) -> ttnn.Tensor:
+        return ttnn.add(x, self.conv(self.norm(x, fuse_silu=True, keep=keep)))
 
 
 class LatentUpscaler(Module):
     """The whole net. ``forward`` takes the normalised latent ``(1, 24, T, h, w)`` on the host and the target
-    ``(H, W)`` and returns ``(1, 24, T, H, W)``; T must split over the mesh columns and H over its rows."""
+    ``(H, W)`` and returns ``(1, 24, T, H, W)``; H must split over the mesh rows."""
 
     def __init__(self, path, *, mesh_device):
         super().__init__()
@@ -287,23 +304,29 @@ class LatentUpscaler(Module):
             x = ttnn.to_layout(ttnn.matmul(matrix, x, compute_kernel_config=self.matmul), ttnn.ROW_MAJOR_LAYOUT)
         return ttnn.reshape(x, (1, t, rows, columns, CHANNELS))
 
-    def _stage(self, x: ttnn.Tensor, blocks, temporal) -> ttnn.Tensor:
+    def _stage(self, x: ttnn.Tensor, blocks, temporal, keep) -> ttnn.Tensor:
         for i, block in enumerate(blocks):
             x = block(x)
-            x = temporal(x) if i % 2 == 0 else x
+            x = temporal(x, keep) if i % 2 == 0 else x
         return x
 
     def forward(self, latent: torch.Tensor, size) -> torch.Tensor:
         mesh, (rows, cols) = self.mesh_device, tuple(self.mesh_device.shape)
         frames, height, width = latent.shape[2:]
         low, high, whole = chip_shapes(frames, height, width, size, (rows, cols))
+        latent, keep = pad_frames(latent, cols)
+        if keep is not None:  # sent with each call, as the resize matrices are; a chip takes its own frames' rows
+            keep = keep.float().reshape(-1, 1, 1, 1).expand(-1, -1, -1, CHANNELS).contiguous()
+            mapper = ttnn.ShardTensor2dMesh(mesh, dims=(None, 0), mesh_shape=(rows, cols))
+            keep = ttnn.from_torch(keep, dtype=DTYPE, layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=mapper)
         self.bind(low, high, (size[0] / height, size[1] / width), whole)
         x = F.pad(latent[0].permute(1, 2, 3, 0).float(), (0, PADDED_CHANNELS - LATENT_CHANNELS))[None].contiguous()
         # rows over the rows of chips (whole: all of them on each), frames over the columns
         mapper = ttnn.ShardTensor2dMesh(mesh, dims=(None if whole else 2, 1), mesh_shape=(rows, cols))
         x = ttnn.from_torch(x, dtype=DTYPE, device=mesh, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=mapper)
-        x = self._stage(self.conv_in(x), self.in_blocks, self.in_temporal)
-        x = self._stage(self.resize(x, low, high, whole), self.out_blocks, self.out_temporal)
+        x = self._stage(self.conv_in(x), self.in_blocks, self.in_temporal, keep)
+        x = self._stage(self.resize(x, low, high, whole), self.out_blocks, self.out_temporal, keep)
         out = self.conv_out(self.norm_out(x, fuse_silu=True))
         composer = ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=(rows, cols), dims=(2, 1))
-        return ttnn.to_torch(out, mesh_composer=composer)[0, ..., :LATENT_CHANNELS].permute(3, 0, 1, 2)[None].float()
+        out = ttnn.to_torch(out, mesh_composer=composer)[0, :frames, ..., :LATENT_CHANNELS]
+        return out.permute(3, 0, 1, 2)[None].float()

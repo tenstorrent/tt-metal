@@ -3084,6 +3084,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 keyframe_anchors,
                 lowres_condition_rows,
             )
+            if scheduler is whole_schedule and int(os.environ.get(LOWRES_STEPS_ENV, 0)) > 0:
+                refine = None  # the first pass the request asked for did not run (its log line says why): one pass
             video_rows, audio_rows = self._denoise(
                 transformer,
                 layout,
@@ -4108,8 +4110,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         """The low-res first stage this request's size and schedule of `total` forwards ask for, as (forwards,
         latent height, latent width), or None: `MINIMAX_H3_LOWRES_STEPS` forwards at `MINIMAX_H3_LOWRES_SCALE`
         (default 1/2) of the height and width. With `MINIMAX_H3_LOWRES_STEPS` unset, `LOWRES_DEFAULTS` gives both
-        for this request, or none; 0 turns the stage off. None too for a latent the scale does not put on the patch
-        grid, and with no full-resolution forward left: the stage runs all `total` only when a refine pass
+        for this request, or none; 0 turns the stage off. None too, with one log line that names the shape and the
+        reason, for a latent the scale does not put on the patch grid, for one the learned upscaler cannot share out
+        over the mesh, and with no full-resolution forward left: the stage runs all `total` only when a refine pass
         (`MINIMAX_H3_REFINE_STEPS`) follows, the card's two-pass recipe, which warm-up, running no refine, never does.
         """
         log = (lambda message: None) if quiet else self._log
@@ -4127,10 +4130,27 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         lowres_height, lowres_width = latent_height * scale, latent_width * scale
         patch_size = self.patch_size
         last = total if refine_steps(os.environ) and not self._warming else total - 1
-        if steps > last or not 0 < scale < 1 or lowres_height % patch_size[1] or lowres_width % patch_size[2]:
-            log(f"{steps} low-res first steps do not apply to this request: all at full resolution")
+        reason = None
+        if steps > last:
+            reason = f"its {steps} forwards leave none of the request's {total} for full size"
+        elif not 0 < scale < 1 or lowres_height % patch_size[1] or lowres_width % patch_size[2]:
+            reason = f"{scale} of this size is not a smaller one on the patch grid"
+        elif os.environ.get(LOWRES_UPSCALE_ENV) == "learned":
+            low, mesh = (int(lowres_height), int(lowres_width)), tuple(self.mesh_device.shape)
+            try:
+                chip_shapes(num_latent_frames, *low, (latent_height, latent_width), mesh)
+            except ValueError as error:
+                reason = str(error)
+        if reason:
+            log(self._no_lowres(num_latent_frames, latent_height, latent_width, reason))
             return None
         return steps, int(lowres_height), int(lowres_width)
+
+    @staticmethod
+    def _no_lowres(num_latent_frames: int, latent_height: int, latent_width: int, reason: str) -> str:
+        """The one log line of a request whose low-res first stage does not run."""
+        shape = f"{num_latent_frames} latent frames at {latent_width}x{latent_height}"
+        return f"low-res first stage does not run for {shape}: {reason}; one pass at full size"
 
     def _denoise_lowres(
         self,
@@ -4157,7 +4177,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         the next step; the audio rows keep stepping through their own schedule, whatever the video's resolution.
         A start or last frame job runs the stage on its `lowres_condition_rows`, the frames encoded at the low
         size, and gets its full-resolution condition rows back untouched. Any other request with condition rows
-        (`ref2va`, a frame job that did not ask for the stage itself) is returned as it came.
+        (`ref2va`, a frame job that did not ask for the stage itself) is returned as it came, with the log line
+        of a stage that does not run.
         """
         total = scheduler.num_inference_steps
         stage = self._lowres_stage(total, num_latent_frames, latent_height, latent_width)
@@ -4166,10 +4187,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         steps, *lowres_size = stage
         num_cond = layout.num_condition_video_rows
         if layout.num_condition_audio_rows or (num_cond and lowres_condition_rows is None):
-            self._log(f"{steps} low-res first steps do not apply to this request: all at full resolution")
+            reason = "its reference rows have no low-res form"
+            self._log(self._no_lowres(num_latent_frames, latent_height, latent_width, reason))
             return video_rows, audio_rows, scheduler, audio_scheduler
-        if os.environ.get(LOWRES_UPSCALE_ENV) == "learned":  # refused here, not after the low-res forwards
-            chip_shapes(num_latent_frames, *lowres_size, (latent_height, latent_width), tuple(self.mesh_device.shape))
         patch_size = self.patch_size
         self._log(f"low-res first stage: {steps} of {total} forwards at latent {lowres_size[0]}x{lowres_size[1]}")
         video_shape = (
