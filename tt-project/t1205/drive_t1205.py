@@ -68,9 +68,11 @@ CHAIN = {"b": "a", "d": "c", "h": "g", "t": "s"}  # arm -> the arm whose clip's 
 # conditioning (fed_back_only: the arm has no clip 1, its clip 2 starts from arm a's clip 1); aug = the keyframe's
 # conditioning strength (pm.MINIMAX_H3_KEYFRAME_NOISE_AUG, 0.999 in the tree) for the arm's clips; forwards; video_shift;
 # level = the fed-back picture's detail brought down to this share of the first picture's (level_detail: task 1215's
-# level.py, a closed loop on the measure, not a fixed blur), clip 2 on.
+# level.py, a closed loop on the measure, not a fixed blur), clip 2 on; match = the fed-back picture's luma mean and spread
+# and its saturation brought to the first picture's (match_tone), before the levelling, clip 2 on.
 ARMS = {"a": {}, "b06": {"blur": 0.6}, "b09": {"blur": 0.9}, "bf06": {"blur": 0.6, "fed_back_only": True},
         "lev085": {"level": 0.85, "fed_back_only": True},
+        "mlev085": {"match": True, "level": 0.85, "fed_back_only": True}, "m": {"match": True, "fed_back_only": True},
         "c95": {"aug": 0.95}, "c85": {"aug": 0.85}, "d": {"forwards": 8}, "e9": {"video_shift": 9.0}, "e3": {"video_shift": 3.0}}
 M601 = np.array([[65.481, 128.553, 24.966], [-37.797, -74.203, 112.0], [112.0, -93.786, -18.214]]) / 255.0
 O601 = np.array([16.0, 128.0, 128.0])
@@ -281,6 +283,43 @@ def clip_of(token):
             "forwards": forwards, "mode": mode, "seed": seed, "source": None}
 
 
+def match_tone(rgb):
+    """An RGB uint8 picture's luma mean and spread (PIL L) and its HSV saturation mean brought to the first picture's
+    (FRAME): the luma by one gain about its mean and one offset, the colour by one gain on the colour difference (RGB
+    minus luma), found by 12 bisection steps; three passes, because the 8-bit clip moves the luma a little. Returns
+    (RGB uint8, what was done)."""
+    def stats(a8):
+        im = Image.fromarray(a8)
+        y = np.asarray(im.convert("L"), np.float32)
+        return float(y.mean()), float(y.std()), float(np.asarray(im.convert("HSV"), np.float32)[..., 1].mean())
+
+    with Image.open(FRAME) as im:
+        m0, s0, c0 = stats(np.asarray(im.convert("RGB")))
+    before = stats(rgb)
+    a = rgb.astype(np.float32)
+    y = a @ np.array([0.299, 0.587, 0.114], np.float32)
+    colour, ym = a - y[..., None], float(y.mean())
+    to8 = lambda y2, g: np.clip(y2[..., None] + g * colour + 0.5, 0, 255).astype(np.uint8)
+    k, off = 1.0, 0.0
+    for n in range(3):
+        y2 = (y - ym) * k + ym + off
+        lo, hi = 0.0, 2.0
+        for _ in range(12):
+            g = (lo + hi) / 2
+            if stats(to8(y2, g))[2] > c0:
+                hi = g
+            else:
+                lo = g
+        g = (lo + hi) / 2
+        out = to8(y2, g)
+        m, sp, c = stats(out)
+        if n < 2:
+            k, off = k * s0 / sp, off + m0 - m
+    r = lambda t: [round(x, 2) for x in t]
+    return out, {"to": r((m0, s0, c0)), "before": r(before), "after": r((m, sp, c)), "luma_gain": round(k, 4),
+                 "luma_offset": round(off, 2), "colour_gain": round(g, 4)}
+
+
 def start_picture(c):
     """The arm's start picture as RGB uint8 (HEIGHT, WIDTH, 3), and where it came from."""
     if c.get("chain"):  # the picture before any softening is kept as <name>.pin.png: the client's pin of this clip uses it
@@ -295,6 +334,8 @@ def start_picture(c):
         origin["pin_sha256"], sigma = _sha(rgb), c["chain"].get("blur")
         if sigma:
             rgb = soften(rgb, sigma)
+        if c["chain"].get("match") and c["source"]:
+            rgb, origin["match"] = match_tone(rgb)
         if c["chain"].get("level") and c["source"]:  # the pin stays the picture as the client sent it
             rgb, origin["level"] = level_detail(rgb, c["chain"]["level"])
         return rgb, {**origin, "blur_sigma": sigma, "lift": 0}
