@@ -2273,12 +2273,22 @@ class Magi2PreviewTransformer(Module):
         pa = self.pre_adapter
         v = pa.video_embedder(x, dtype=ttnn.float32)
         a = pa.audio_embedder(x, dtype=ttnn.float32)
-        h = ttnn.add(select_rows([v, a], seq.masks[:2]), text_rows)
         # Transformer.forward: x[:, :64] = time_token_sequence (sinusoidal of t / 1000 on video / audio rows, of 0 on
         # text rows).
         emb = sinusoidal_embedding_1d(TIME_CHANNELS, torch.tensor([t / 1000.0, 0.0]))
         emb = torch.nn.functional.pad(emb, (0, HIDDEN * MHC_STREAMS - TIME_CHANNELS)).view(2, 1, 1, 1, -1)
         e_t, e_0 = self.layout.replicated(emb[0]), self.layout.replicated(emb[1])
+        if a36k.A36["emb"]:  # a36: the elementwise tail below as one op, checked bitwise once per shape
+            m = seq.masks
+            got = a36k.checked("emb", tuple(v.padded_shape), lambda: a36k.embed_rows(
+                v, a, text_rows, m[0], m[1], m[2], seq.noisy_mask, self.keep_cols, e_t, e_0),
+                lambda: self._embed_tail(seq, v, a, text_rows, e_t, e_0))  # fmt: skip
+            if got is not None:
+                return got
+        return self._embed_tail(seq, v, a, text_rows, e_t, e_0)
+
+    def _embed_tail(self, seq, v, a, text_rows, e_t, e_0) -> ttnn.Tensor:
+        h = ttnn.add(select_rows([v, a], seq.masks[:2]), text_rows)
         time_rows = ttnn.add(ttnn.multiply(seq.noisy_mask, e_t), ttnn.multiply(seq.masks[2], e_0))
         return to_bf16(ttnn.add(ttnn.multiply(h, self.keep_cols), time_rows))
 

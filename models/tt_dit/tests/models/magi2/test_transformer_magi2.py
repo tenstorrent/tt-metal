@@ -2193,6 +2193,24 @@ def test_a36_kernels(mesh_device):
             bitwise=ok, close=st, ms_ttnn=timed(lambda: (mhc_mix(xs, hpre, n4, n_out=1), lm.sumsq(xm))),
             ms_a36=timed(lambda: mhc_mix_ss(xs, hpre, n4, 4)))  # fmt: skip
         logger.info(f"A36 pmss_norm[{rows}]: {results[f'pmss_norm[{rows}]']}")
+        # emb: the PreAdapter's elementwise tail (2048 columns here; time channels in the first 64)
+        ce = 2048
+        mod = torch.randint(-1, 3, (rows,), generator=gen)
+        mk3 = [dev((mod == k).float().view(rows, 1), ttnn.float32) for k in range(3)]
+        nmk = dev(((mod == 0) | (mod == 1)).float().view(rows, 1), ttnn.float32)
+        ve, ae, te = (dev(torch.randn(rows, ce, generator=gen) * 3, ttnn.float32) for _ in range(3))
+        kp = torch.ones(1, ce)
+        kp[:, :64] = 0
+        et_h, e0_h = torch.zeros(1, ce), torch.zeros(1, ce)
+        et_h[:, :64], e0_h[:, :64] = torch.randn(1, 64, generator=gen), torch.randn(1, 64, generator=gen)
+        kp, et, e0 = (dev(t_, ttnn.float32) for t_ in (kp, et_h, e0_h))
+
+        def emb_ref():
+            hh = ttnn.add(lm.select_rows([ve, ae], mk3[:2]), te)
+            tr = ttnn.add(ttnn.multiply(nmk, et), ttnn.multiply(mk3[2], e0))
+            return lm.to_bf16(ttnn.add(ttnn.multiply(hh, kp), tr))
+
+        cmp(f"emb[{rows}]", lambda: a36k.embed_rows(ve, ae, te, mk3[0], mk3[1], mk3[2], nmk, kp, et, e0), emb_ref)
         # data-movement batching ("dm"): norm_apply (pre-norm width, one modality) and row_sumsq, on vs off
         xn = dev(torch.randn(rows, c, generator=gen) * 3)
         wn = dev((1 + torch.randn(c, generator=gen) * 0.1).view(1, c).expand(32, c).contiguous(), ttnn.float32)

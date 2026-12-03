@@ -33,7 +33,8 @@ ALL_SET = ("swiglu", "gate", "qk", "coefres", "router2", "postv2", "router4")
 # pmss: the pre mix also makes its output's partial row sums of squares, the pre-norm folds them (no row_sumsq; not
 # bit-identical: another fp32 summation order, checked close)
 # rtw: route()'s tail after top-k (mask, normalisation, scale) as one op (exact fp32 row sum: checked close)
-NEW_SET = ("nrs", "hsk", "skq", "pmss", "rtw")
+# emb: the PreAdapter's elementwise tail (row select, text rows, time channels, bf16) as one op
+NEW_SET = ("nrs", "hsk", "skq", "pmss", "rtw", "emb")
 A36 = {k: os.environ.get(f"MAGI2_A36_{k.upper()}", "1" if _ALL and k in ALL_SET else "0") == "1"
        for k in ALL_SET + NEW_SET + ("postpair", "dm")}  # fmt: skip
 CHECKED: dict = {}  # (name, shape key) -> bitwise equal to the ttnn chain on the first call
@@ -260,6 +261,66 @@ def route_weights(scores: ttnn.Tensor, indices: ttnn.Tensor, k: int, scale: floa
         hit = _PROGRAMS[key] = (kernels, cbs, phash)
     kernels, cbs, phash = hit
     return _launch(io, kernels, cbs, phash, [scores, indices], [out])
+
+
+EM_IN, EM_MB, EM_RV, EM_RAW, EM_OUT = 0, 1, 2, 3, 16
+
+
+def embed_rows(v, a, text, m0, m1, m2, noisy, keep, e_t, e_0) -> ttnn.Tensor:
+    """a36 "emb": Magi2PreviewTransformer.embed's elementwise tail as one op: v / a / text fp32 [1, 1, R, C], masks
+    m0 / m1 / m2 / noisy fp32 [1, 1, R, 1], keep / e_t / e_0 fp32 [1, 1, 1, C] -> bf16((v * m0 + a * m1 + text) * keep
+    + (noisy * e_t + m2 * e_0)) [1, 1, R, C], the same fp32 ops in the same order (9 binary ops + typecast on
+    [R, C] fp32 -> one op)."""
+    for t in (v, a, text, m0, m1, m2, noisy, keep, e_t, e_0):
+        assert _ok(t, ttnn.float32), (t.dtype, t.layout)
+    C = v.padded_shape[-1]
+    assert C == v.shape[-1] and C % TILE == 0
+    for t in (a, text):
+        assert list(t.padded_shape) == list(v.padded_shape), (t.padded_shape, v.padded_shape)
+    rows = _rows(v)
+    for t in (m0, m1, m2, noisy):
+        assert _rows(t) == rows and t.padded_shape[-1] == TILE, t.padded_shape
+    for t in (keep, e_t, e_0):
+        assert _rows(t) == TILE and t.padded_shape[-1] == C, t.padded_shape
+    device = v.device()
+    out = ttnn.allocate_tensor_on_device(v.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, v.memory_config())
+    ins = [v, a, text, m0, m1, m2, noisy, keep, e_t, e_0]
+    io = ins + [out]
+    ct = C // TILE
+    key = ("emb", id(device), rows // TILE, ct) + tuple(t.memory_config().buffer_type for t in io)
+    hit = _PROGRAMS.get(key)
+    if hit is None:
+        grid = device.compute_with_storage_grid_size()
+        total = (rows // TILE) * ct
+        _, cores = _plan(total, grid)
+        wd = _work_defines(total, grid)
+        f = lambda i, n: _cb(cores, i, n, ttnn.float32, F32_TILE)  # noqa: E731
+        cbs = [f(EM_IN, 6), f(EM_MB, 8), f(EM_RV, 6), f(EM_RAW, 4), _cb(cores, EM_OUT, 2, ttnn.bfloat16, BF16_TILE)]
+        reader_ct = [EM_IN, EM_MB, EM_RV, EM_RAW, ct]
+        for t in ins:
+            reader_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
+        writer_ct = [EM_OUT, 1, ct] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
+        cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+        cfg.dst_full_sync_en = True
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        for idx in (EM_IN, EM_MB, EM_RV):
+            modes[idx] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cfg.unpack_to_dest_mode = modes
+        kernels = [
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_a36_emb.cpp"), core_ranges=cores,
+                                  compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
+                                  common_runtime_args=[0] * 10, config=ttnn.ReaderConfigDescriptor(), defines=wd),
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_mix.cpp"), core_ranges=cores,
+                                  compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
+                                  common_runtime_args=[0], config=ttnn.WriterConfigDescriptor(), defines=wd),
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "compute_a36_emb.cpp"), core_ranges=cores,
+                                  compile_time_args=[EM_IN, EM_MB, EM_RV, EM_OUT, ct],
+                                  runtime_args=ttnn.RuntimeArgs(), config=cfg, defines=wd),
+        ]  # fmt: skip
+        phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686343 << 32)
+        hit = _PROGRAMS[key] = (kernels, cbs, phash)
+    kernels, cbs, phash = hit
+    return _launch(io, kernels, cbs, phash, ins, [out])
 
 
 def bitwise(a: ttnn.Tensor, b: ttnn.Tensor) -> bool:
