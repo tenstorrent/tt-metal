@@ -25,11 +25,10 @@ import tempfile
 import time
 from pathlib import Path
 
-sys.path.insert(0, __file__.rsplit("/", 1)[0])
-import _common as c
-
-# tt_llk_perf is a sibling of this directory.
+# probe_common.py is in the parent directory and tt_llk_perf is next to it.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
+import probe_common as c  # noqa: E402
 from tt_llk_perf import dram_counters  # noqa: E402
 
 

@@ -3,6 +3,7 @@
 
 set(UNIT_TESTS_PROFILER_OPTIONS_SRC
     test_dram_counters_option.cpp
+    test_eth_counters_option.cpp
     test_host_capture.cpp
     test_noc_counters_option.cpp
     test_riscv_pmc_option.cpp

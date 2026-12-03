@@ -20,6 +20,7 @@
 
 #include "impl/context/metal_context.hpp"
 #include "impl/profiler/dram_counters.hpp"
+#include "impl/profiler/eth_counters.hpp"
 #include "impl/profiler/profiler_paths.hpp"
 #include "llrt/rtoptions.hpp"
 
@@ -30,7 +31,7 @@ namespace {
 // Every capture family, in the order its rows are written.
 const std::vector<const Family*>& families() {
     // Never destroyed: a context closes at exit, after the statics of this file are gone.
-    static const auto& all = *new std::vector<const Family*>{&dram_counters::family()};
+    static const auto& all = *new std::vector<const Family*>{&dram_counters::family(), &eth_counters::family()};
     return all;
 }
 
@@ -141,6 +142,9 @@ void begin_program(MetalContext& ctx, IDevice& device, const Program& program) {
     dev.tracker.begin(launch, &program);
     for (const size_t i : active) {
         try {
+            if (families()[i]->after_firmware_start != nullptr) {
+                families()[i]->after_firmware_start(ctx, device, "at the first program");
+            }
             families()[i]->begin(ctx, chip, launch);
         } catch (const std::exception& e) {
             log_warning(tt::LogMetal, "{}: opening a launch failed ({})", families()[i]->option, e.what());
@@ -154,6 +158,56 @@ void begin_programs(MetalContext& ctx, const std::vector<IDevice*>& devices, con
     for (IDevice* device : devices) {
         begin_program(ctx, *device, program);
     }
+}
+
+// Runs a run hook of every enabled family that has one, with the device's capture lock held.
+template <typename Hook, typename... Args>
+void run_hook(MetalContext& ctx, IDevice& device, bool create, Hook Family::* hook, Args... args) {
+    if (!any_enabled(ctx.rtoptions())) {
+        return;
+    }
+    DeviceCapture* dev = device_of(ctx, device.id(), create);
+    if (dev == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(dev->mutex);
+    for (const Family* entry : families()) {
+        const Family& family = *entry;
+        if (!family.enabled(ctx.rtoptions()) || family.*hook == nullptr) {
+            continue;
+        }
+        try {
+            (family.*hook)(ctx, device, args...);
+        } catch (const std::exception& e) {
+            log_warning(tt::LogMetal, "{}: a run hook failed ({})", family.option, e.what());
+        }
+    }
+}
+
+void begin_run(MetalContext& ctx, IDevice& device) { run_hook(ctx, device, true, &Family::begin_run); }
+
+void after_firmware_start(MetalContext& ctx, IDevice& device) {
+    run_hook(
+        ctx,
+        device,
+        true,
+        &Family::after_firmware_start,
+        std::string_view("after the fabric and dispatch firmware started"));
+}
+
+void end_run(MetalContext& ctx, IDevice& device) {
+    if (!any_enabled(ctx.rtoptions())) {
+        return;
+    }
+    const ChipId chip = device.id();
+    if (DeviceCapture* dev = device_of(ctx, chip, false)) {
+        std::lock_guard<std::mutex> lock(dev->mutex);
+        // A program nobody waited for ends now, while the fabric still runs.
+        if (const auto open = dev->tracker.take()) {
+            close(ctx, chip, *dev, *open, Close::NotFinished, false);
+        }
+    }
+    run_hook(ctx, device, false, &Family::end_run);
 }
 
 void end_pending(MetalContext& ctx, ChipId chip, Token token) {
@@ -222,8 +276,11 @@ void note_fast_dispatch(const tt::llrt::RunTimeOptions& rtoptions) {
         if (family->enabled(rtoptions) && warned.insert(family).second) {
             log_warning(
                 tt::LogMetal,
-                "{} measures slow dispatch only: programs enqueued through fast dispatch are not captured.",
-                family->option);
+                "{}",
+                family->fast_dispatch_note != nullptr
+                    ? std::string(family->fast_dispatch_note)
+                    : std::string(family->option) +
+                          " measures slow dispatch only: programs enqueued through fast dispatch are not captured.");
         }
     }
 }

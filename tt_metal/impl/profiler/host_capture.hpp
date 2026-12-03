@@ -88,13 +88,19 @@ private:
     std::map<std::pair<int, ChipId>, std::unique_ptr<State>> states_;
 };
 
-// Callbacks run with the device's capture lock held, one launch at a time per device.
+// Callbacks run with the device's capture lock held, one launch at a time per device. The run hooks are optional: a
+// family that also measures from device open to device close sets them.
 struct Family {
     const char* option;  // the environment option that enables it
     bool (*enabled)(const tt::llrt::RunTimeOptions&);
     void (*begin)(MetalContext&, ChipId, const Launch&);       // right before the go signal
     void (*end)(MetalContext&, ChipId, const Launch&, Close);  // nothing to do on a chip the family never began on
     void (*release)(int context);                              // the context closes, its states go
+    void (*begin_run)(MetalContext&, IDevice&) = nullptr;      // the device is open
+    // The fabric and dispatch firmware run; `when` says which call site got here first.
+    void (*after_firmware_start)(MetalContext&, IDevice&, std::string_view when) = nullptr;
+    void (*end_run)(MetalContext&, IDevice&) = nullptr;  // the launch in flight is closed, the fabric still runs
+    const char* fast_dispatch_note = nullptr;            // replaces the generic fast dispatch warning
 };
 
 // The launch in flight on one device and the internal programs, with no device access.
@@ -140,6 +146,13 @@ bool enabled(const tt::llrt::RunTimeOptions& rtoptions);
 void begin_programs(MetalContext& ctx, const std::vector<IDevice*>& devices, const Program& program);
 void end_pending(MetalContext& ctx, ChipId chip, Token token = nullptr);
 void release(MetalContext& ctx);
+
+// Run hooks of the families that have them, called by the device when it opens, when its firmware has started and
+// before it closes. begin_program also runs after_firmware_start for a device whose firmware start did not go through
+// the device manager.
+void begin_run(MetalContext& ctx, IDevice& device);
+void after_firmware_start(MetalContext& ctx, IDevice& device);
+void end_run(MetalContext& ctx, IDevice& device);
 
 // Programs launched with force_slow_dispatch (profiler sync programs, the tensor prefetcher) are never measured. Their
 // launch and the wait that ends them go through these, so a window they overlap is flagged and their wait never ends a
