@@ -152,13 +152,13 @@ def test_audio_decode_time(mesh_device):
 @MESH
 @pytest.mark.timeout(900)
 def test_vae_chunk_profile(mesh_device):
-    """Under the profiler only: one TurboVAED call on a middle chunk (MAGI2_PROF_VAE_T latent frames, default 7 = a
-    5-frame step plus one context frame per side), twice (warm-up, then the profiled call: PROF_PARTS=2)."""
+    """Under the profiler only: one TurboVAED call on a middle chunk (MAGI2_PROF_VAE_T latent frames, default 9 = a
+    7-frame step plus one context frame per side), twice (warm-up, then the profiled call: PROF_PARTS=2)."""
     if os.environ.get("TTNN_OP_PROFILER") != "1":
         pytest.skip("profiler only")
     import ttnn
 
-    t_len = int(os.environ.get("MAGI2_PROF_VAE_T", 7))
+    t_len = int(os.environ.get("MAGI2_PROF_VAE_T", 9))
     pipe = Magi2Pipeline(mesh_device, _ckpt())
     pipe.load_vae()
     z = torch.randn(1, 48, t_len, VAE_H, VAE_W, generator=torch.Generator().manual_seed(0))

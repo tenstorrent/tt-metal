@@ -508,12 +508,18 @@ class TurboVAEDDecoder(Module):
         if os.environ.get("MAGI2_VAE_SLICE_OUT", "0") == "1":
             # only the valid channels (12 of the 32 conv_out writes) go to the host: same values, 2.7x fewer bytes
             b, t, h, w, _ = y_tt.shape
-            y_tt = ttnn.slice(y_tt, [0, 0, 0, 0, 0], [b, t, h, w, self.out_channels * self.patch_size**2])
+            c = self.out_channels * self.patch_size**2
+            y_tt = ttnn.slice(y_tt, [0, 0, 0, 0, 0], [b, t, h, w, c])
+            if os.environ.get("MAGI2_VAE_WIDE_OUT", "0") == "1":
+                # one page per image row (w * c values) instead of one per pixel: the download is page-bound
+                y_tt = ttnn.reshape(y_tt, (b, t, h, w * c))
         if self.sync_stats:
             ttnn.synchronize_device(self.mesh_device)
         t2 = time.time()
 
-        y = tensor.to_torch(y_tt, mesh_axes=mesh_axes)
+        y = tensor.to_torch(y_tt, mesh_axes=mesh_axes[: len(y_tt.shape)])
+        if y.dim() == 4:  # wide download: (B, T, H, W * c) -> (B, T, H, W, c)
+            y = y.view(y.shape[0], y.shape[1], y.shape[2], -1, self.out_channels * self.patch_size**2)
         t3 = time.time()
         y = y[:, :, :logical_h, :logical_w, : self.out_channels * self.patch_size**2]
         if not raw:
