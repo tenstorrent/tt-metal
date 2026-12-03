@@ -2103,6 +2103,20 @@ class TestJobOwnership:
         assert rc == 1, text
         assert "lost its daemon on h4" in text and "job end: outcome=failed exit=1" in text, text
 
+    def test_run_launcher_annotates_its_verdict_under_github_actions(self, monkeypatch, capsys):
+        from ttnn.distributed.ttrun import run_launcher
+
+        # Under GitHub Actions the job-end verdict is also a workflow annotation on stdout: an error naming the rank,
+        # its host and the cause for a failed job; nothing for a clean one.
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        line = "[1,1]<stderr>: [rank 1] sys.exit(5) (on nodeB, pid 22); stopping the job (exit 5)"
+        self._logged_rc(lambda: run_launcher(["bash", "-c", f"echo {shlex.quote(line)} >&2; exit 5"], cwd=Path.cwd()))
+        out = capsys.readouterr().out
+        assert out.startswith("::error title=tt-run%3A job failed (rank failure%2C rank 1 on nodeB)::"), out
+        assert "job end: outcome=failed exit=5" in out and "sys.exit(5)" in out, out
+        self._logged_rc(lambda: run_launcher(["true"], cwd=Path.cwd()))
+        assert "::" not in capsys.readouterr().out
+
     def test_run_launcher_names_a_host_that_cannot_take_part(self):
         from ttnn.distributed.ttrun import run_launcher
 

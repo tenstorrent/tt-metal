@@ -597,10 +597,14 @@ struct Job {
 };
 Job g_job;
 
+// The host, for every line: RUNNER_NAME (a CI runner) when the kernel's name is a generic container one.
 std::string host_name() {
     char host[256] = "?";
     ::gethostname(host, sizeof host - 1);
-    return host;
+    const std::string name = host;
+    const char* runner = std::getenv("RUNNER_NAME");
+    const bool generic = name == "?" || name == "localhost" || name == "localhost.localdomain" || name == "mpirun-host";
+    return generic && runner && *runner ? runner : name;
 }
 
 #ifdef TT_RUN_RANK_HAS_PMIX

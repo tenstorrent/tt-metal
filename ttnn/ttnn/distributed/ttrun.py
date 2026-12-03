@@ -858,6 +858,7 @@ class LaunchedJob:
                                 f"{TT_RUN_PREFIX} MPI versions differ across the job's hosts ({host}: see the line above): "
                                 "a mixed Open MPI install is unsupported; the job goes on"
                             )
+                            github_annotation("warning", f"tt-run: mixed Open MPI install on {host}", line.strip())
         except OSError:
             pass
 
@@ -1358,7 +1359,7 @@ def run_launcher(
         rc = job.wait()
     # __exit__ has torn the job down (handlers restored, leftover ranks ended, shm swept). Classify the result,
     # say it once, and end with one summary line every run has.
-    elapsed, origin = time.monotonic() - job.t0, ""
+    elapsed, origin, message = time.monotonic() - job.t0, "", ""
     launcher_stderr = job.launcher_stderr()  # drained first: a rank's stop line may be the last thing it wrote
     roce = [r for r in job.reports if r.category is Category.ROCE]
     # run_flow backs out to TCP; never after a stop at tt-run or at its --job-timeout, which keep their code
@@ -1393,7 +1394,8 @@ def run_launcher(
             outcome, others = "failed", "the other ranks went on (--on-peer-exit notify)"
         else:
             outcome, others = "failed", "the other ranks were sent SIGTERM and exited"
-        logger.error(f"{TT_RUN_PREFIX} rank {r} on {host} (pid {pid}): {reason}; {others}. tt-run returns {rc}.")
+        message = f"rank {r} on {host} (pid {pid}): {reason}; {others}. tt-run returns {rc}."
+        logger.error(f"{TT_RUN_PREFIX} {message}")
     elif job.forwarded:  # stopped at tt-run: the code is the stop's, whatever the ranks died of
         rc = 128 + job.forwarded[0]
         cause = signal.Signals(job.forwarded[0]).name
@@ -1417,7 +1419,23 @@ def run_launcher(
     line = f"{TT_RUN_PREFIX} job end: outcome={outcome} exit={rc} cause={cause} elapsed={elapsed:.1f}s"
     line += f" origin={origin}" if origin else ""
     {"clean": logger.info, "stopped": logger.warning}.get(outcome, logger.error)(line)
+    if outcome != "clean":
+        github_annotation(
+            "error" if outcome in ("failed", "forced") else "warning",
+            f"tt-run: job {outcome} ({cause}" + (f", {origin}" if origin else "") + ")",
+            line[len(TT_RUN_PREFIX) + 1 :] + (f": {message}" if message else ""),
+        )
     return rc
+
+
+def github_annotation(level: str, title: str, message: str) -> None:
+    """Under GitHub Actions, promote tt-run's verdict to a workflow annotation (`::error` / `::warning`) on stdout, so
+    the failing rank, its host and the cause show on the run's summary page without opening the log."""
+    if not os.environ.get("GITHUB_ACTIONS"):
+        return
+    esc = lambda s: s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    title = esc(title).replace(":", "%3A").replace(",", "%2C")
+    print(f"::{level} title={title}::{esc(message)}", flush=True)
 
 
 # How to extend Phase 2 failure messages (see legacy_flow phase2_failure_hint).

@@ -35,7 +35,9 @@ wrapper. Under tt-run a second Ctrl-C forces the job at once.
   `MPI_Finalize`; closing the devices in an orderly way is the next step and lands there.
 - A peer's death reaches a wait as ULFM's `MPI_ERR_PROC_FAILED`, usually a few ms before the wrapper's signal; the
   wait gives the signal up to 2 s to arrive, so the survivor leaves as a stopped rank (stop mode), or sees the peer's
-  exit (notify mode), and is not a second failure.
+  exit (notify mode), and is not a second failure. When no signal comes (the peer's wrapper died with it: a lost node)
+  the survivor fails on its own, naming the dead peers by world rank from `MPIX_Comm_get_failed`:
+  `MPI_Test failed: world rank(s) 1 gone and no stop reached this rank within 2 s`.
 - Under `tt-run-rank --on-peer-exit notify` the job goes on after a rank exits: every wait throws `PeerExitError`
   (`ttnn.PeerExitError` in Python), `peer_exits()` lists the exits, and the survivors recover the world with
   `revoke_and_shrink()` (`ttnn.distributed_context_revoke_and_shrink()`): a collective of the survivors after which the

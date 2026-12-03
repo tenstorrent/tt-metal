@@ -24,6 +24,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <limits>
+#include <numeric>
 #include <thread>
 #include <memory>
 #include <mutex>
@@ -450,6 +451,50 @@ static void wait_for_the_peers_signal() {
     }
 }
 
+// The world ranks MPI knows have failed on comm ("1, 3"), "" when it cannot say. Acknowledging them first is what
+// lets MPIX_Comm_get_failed report them; the ack also stops MPI_ANY_SOURCE receives from failing pending.
+static std::string failed_peers(MPI_Comm comm) {
+#if OMPI_HAS_ULFM
+    int acked = 0;
+    MPIX_Comm_ack_failed(comm, std::numeric_limits<int>::max(), &acked);
+    MPI_Group failed = MPI_GROUP_NULL;
+    if (MPIX_Comm_get_failed(comm, &failed) != MPI_SUCCESS) {
+        return "";
+    }
+    int n = 0;
+    MPI_Group_size(failed, &n);
+    std::string out;
+    if (n > 0) {
+        MPI_Group world = MPI_GROUP_NULL;
+        MPI_Comm_group(MPI_COMM_WORLD, &world);
+        std::vector<int> local(n), ranks(n, MPI_UNDEFINED);
+        std::iota(local.begin(), local.end(), 0);
+        MPI_Group_translate_ranks(failed, n, local.data(), world, ranks.data());
+        for (int i = 0; i < n; ++i) {
+            out += (i ? ", " : "") + (ranks[i] == MPI_UNDEFINED ? std::string("?") : std::to_string(ranks[i]));
+        }
+        MPI_Group_free(&world);
+    }
+    MPI_Group_free(&failed);
+    return out;
+#else
+    (void)comm;
+    return "";
+#endif
+}
+
+// No wrapper signal came after MPI reported a peer gone: this rank fails on its own, naming the dead peers.
+[[noreturn]] static void throw_peer_failed(MPI_Comm comm, int rc, const char* what) {
+    int rank = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    const std::string who = failed_peers(comm);
+    throw MPIDistributedException(
+        Rank{rank},
+        rc,
+        std::string(what) + " failed" + (who.empty() ? "" : ": world rank(s) " + who + " gone") +
+            " and no stop reached this rank within 2 s");
+}
+
 // Drive a non-blocking request to completion by polling it, so a wait can always be left. A blocking MPI call never
 // returns on a signal, so every wait in this context is one of these.
 //  - SIGTERM (the job is stopping, see distributed_termination.cpp): the wait throws at once, no clock involved, and
@@ -472,7 +517,7 @@ static void wait_or_abort(
             // rank or sees the peer's exit, and is not a second failure.
             wait_for_the_peers_signal();
             if (!job_stop::stop_signal_seen() && !DistributedContext::peer_exited()) {
-                mpi_check(rc, "MPI_Test");  // no signal came: this rank's own failure, for its wrapper or MPI_Abort
+                throw_peer_failed(comm, rc, "MPI_Test");  // this rank's own failure, for its wrapper or MPI_Abort
             }
         } else {
             mpi_check(rc, "MPI_Test");
@@ -1183,6 +1228,9 @@ static int run_leaveable(MPI_Comm comm, const char* what, const std::function<in
         if (state->done.load(std::memory_order_acquire)) {
             if (state->rc != MPI_SUCCESS && peer_failed_error(state->rc) && job_stop::in_rank_wrapper()) {
                 wait_for_the_peers_signal();  // as in wait_or_abort
+                if (!DistributedContext::is_terminating() && !DistributedContext::peer_exited()) {
+                    throw_peer_failed(comm, state->rc, what);
+                }
             }
             if (!(state->rc != MPI_SUCCESS &&
                   (DistributedContext::is_terminating() || DistributedContext::peer_exited()))) {

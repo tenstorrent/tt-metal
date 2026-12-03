@@ -109,6 +109,10 @@ void do_fault() {
     if (SCENARIO == "sigkill") {
         ::raise(SIGKILL);
     }
+    if (SCENARIO == "sigkill_with_wrapper") {  // the rank and its wrapper die together (a lost node, an OOM sweep)
+        ::kill(::getppid(), SIGKILL);
+        ::raise(SIGKILL);
+    }
     if (SCENARIO == "segv") {
         ::raise(SIGSEGV);
     }
@@ -135,6 +139,7 @@ void maybe_fault(const std::string& phase) {
         "abort_n",
         "abort",
         "sigkill",
+        "sigkill_with_wrapper",
         "segv",
         "sigint",
         "hang",

@@ -68,7 +68,10 @@ When a rank fails, its wrapper prints one line, which tt-run reads:
 ```
 
 Then every other rank gets SIGTERM, closes and exits (with whatever code it exits on SIGTERM, 143 by default); the job
-returns 137.
+returns 137. The host in every line is the kernel's hostname, or `RUNNER_NAME` when that is a generic container name
+(`localhost`, `mpirun-host`), so a CI annotation names the runner. Under GitHub Actions tt-run also prints its verdict
+as a workflow annotation (`::error title=tt-run: job failed (rank failure, rank 1 on host1)::...`, a `::warning` for
+a stop or a mixed MPI install), so the failing rank, its host and the cause show on the run's summary page.
 
 - **A failure** is a rank that dies (a signal: 128 + the signal), exits non-zero without a stop having reached it, or
   writes `failed <code> <reason>` to `TT_RUN_RANK_FD` (reported at once, before the rank has closed).

@@ -146,6 +146,11 @@ Honours `TT_SANITY_MPI_PREFIX`, so a second install can be checked with the same
 
 ## Part 2 — tt-metal, the rank side, in two levels
 
+A peer's death is delivered two ways and the rows cover both: through the dead rank's wrapper (its stop line, then
+SIGTERM to the survivors, `test_peer_dead_ulfm_leaves_as_stopped`), and, when the wrapper died with the rank (a lost
+node, `test_peer_dead_with_its_wrapper_is_named_by_the_survivor`), through ULFM alone: the survivor's wait gets
+`MPI_ERR_PROC_FAILED`, waits 2 s for a signal that never comes, then fails naming the dead world ranks.
+
 *Does a tt-metal rank leave a job that stops, and does a rank that fails end the job?* Each level tests one layer,
 from C++ and from Python separately, so a red row says which layer broke. A row never reaches past its level.
 

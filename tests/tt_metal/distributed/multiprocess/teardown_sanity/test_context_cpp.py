@@ -196,6 +196,23 @@ def test_peer_dead_ulfm_leaves_as_stopped():
     clean(r)
 
 
+def test_peer_dead_with_its_wrapper_is_named_by_the_survivor():
+    """Rank 1 and its wrapper SIGKILLed together (a lost node): no stop line, no SIGTERM. Rank 0's barrier sees
+    MPI_ERR_PROC_FAILED, waits its 2 s for a signal that never comes, then fails on its own naming the dead world
+    rank (MPIX_Comm_get_failed): "world rank(s) 1 gone and no stop reached this rank within 2 s". Its wrapper
+    stops the job; nothing left."""
+    r = run_case(
+        "cpp_peer_dead_with_wrapper",
+        {"PROBE_COLL": "barrier_dead_peer", "PROBE_SCENARIO": "sigkill_with_wrapper", "TT_RUN_STOP_GRACE_S": "6"},
+        DEADLINE_HANG,
+        cmd=legacy_cmd("--with-ft ulfm"),
+    )
+    ended(r)
+    assert "world rank(s) 1 gone and no stop reached this rank within 2 s" in r.log, r.log[-3000:]
+    tore_down(r, ranks=(0,), reason="uncaught C++ exception: MPI_Test failed: world rank(s) 1 gone")
+    clean(r)
+
+
 def test_peer_exit_notify_is_an_exception():
     """tt-run --on-peer-exit notify: rank 1 exits 1 while rank 0 waits in a receive from it, and the job goes on.
     Rank 0's wait throws PeerExitError (the SIGUSR1 receiver); the probe catches it (PROBE_ON_ERROR=continue),
