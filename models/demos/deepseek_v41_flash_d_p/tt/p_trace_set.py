@@ -107,7 +107,7 @@ def chunk_key(
         return None, "not a full continued / cold chunk, or the tail zone"
     if store_plan and os.environ.get("PONE_P_TRACE_STORE_KEY", "1") != "0":  # (=0: TEST ONLY, the pre-§11 key)
         key = replace(key, store=tuple(store_plan))
-    if win_sig:
+    if win_sig and os.environ.get("PONE_P_TRACE_WIN_KEY", "1") != "0":  # (=0: TEST ONLY, the key without the pattern)
         key = replace(key, win=tuple(tuple(x) for x in win_sig))
     return key, None
 
