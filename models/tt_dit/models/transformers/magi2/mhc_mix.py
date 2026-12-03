@@ -348,7 +348,7 @@ def _sk_build(device, T, io, iters, eps, logits, half, split=None):
 
 def mhc_mix_sk(x: ttnn.Tensor, comb: ttnn.Tensor, n: int, h: ttnn.Tensor, mx: ttnn.Tensor, col_sum: ttnn.Tensor,
                row_sum: ttnn.Tensor, iters: int, eps: float, nn: int, sk_cores: int,
-               half: bool = True) -> tuple[ttnn.Tensor, ttnn.Tensor]:  # fmt: skip
+               half: bool = True, mode: int = 0) -> tuple[ttnn.Tensor, ttnn.Tensor]:  # fmt: skip
     """a42 "presk": the pre mix mhc_mix(x, comb, n, n_out=1) (mode 0) and the Sinkhorn kernel
     mhc_sinkhorn_steps(h, col_sum, row_sum, iters, eps, mx=mx, nn=nn, half=half) as ONE op: the same kernels side by
     side on disjoint cores (the Sinkhorn's on the last `sk_cores` cores, the mix on the others). Returns (mix output,
@@ -372,8 +372,10 @@ def mhc_mix_sk(x: ttnn.Tensor, comb: ttnn.Tensor, n: int, h: ttnn.Tensor, mx: tt
     sk_out = ttnn.allocate_tensor_on_device(ttnn.Shape(list(h.shape)[:-1] + [nn]), ttnn.bfloat16, ttnn.TILE_LAYOUT,
                                             device, h.memory_config())  # fmt: skip
     mio = [x, comb, out]
-    mkey = (id(device), T, C, n, 1, False, 0) + tuple(t.memory_config().buffer_type for t in mio) + (("split", n_mix),)
-    mk, mcbs, mhash = _PROGRAMS.get(mkey) or _build(mkey, x, x, comb, comb, out, n, 1, False, 0, split=(n_mix, 0))
+    assert mode in (0, 4), mode  # 4: a42 prev3 (bit-identical to 0)
+    mkey = (id(device), T, C, n, 1, False, mode) + tuple(t.memory_config().buffer_type for t in mio) + (
+        ("split", n_mix),)
+    mk, mcbs, mhash = _PROGRAMS.get(mkey) or _build(mkey, x, x, comb, comb, out, n, 1, False, mode, split=(n_mix, 0))
     sio = [h, mx, col_sum, row_sum, sk_out]
     sk, scbs, shash = _sk_build(device, T, sio, iters, eps, True, half, split=(sk_cores, n_mix))
     mk[0].common_runtime_args = [x.buffer_address(), x.buffer_address(), comb.buffer_address(), comb.buffer_address()]
@@ -437,6 +439,10 @@ def _build(key, x, y_t, comb, post_t, out, n, n_out, has_y, mode, offs=(0, 0), s
     reader_rt, writer_rt, compute_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
 
     compute_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+    if mode == 4:  # a42 prev3: the 4-stream pre mix, one SFPI pass (5 fp32 dest slots: full sync)
+        assert n == 4 and n_out == 1 and not has_y and not ss_parts, (n, n_out, has_y, ss_parts)
+        compute_cfg.dst_full_sync_en = True
+        reader_defines = reader_defines + [("MHC_PRE_V3", "1")]
     if ss_parts:
         modes = [ttnn.UnpackToDestMode.Default] * 64
         modes[CB_SS] = ttnn.UnpackToDestMode.UnpackToDestFp32

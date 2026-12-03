@@ -2874,11 +2874,13 @@ def test_a42_kernels(mesh_device):
                 hr_h = torch.zeros(rows, 32)
                 hr_h[:, :16] = torch.randn(rows, 16, generator=gen) * 3
                 hr = dev(hr_h, ttnn.float32)
-                for skc in (58, 40, 29):
-                    def presk_new(skc=skc):
+                cmp(f"prev3[{rows}]", lambda: mix_mod.mhc_mix(xs, hpre, n4, mode=4, n_out=1),
+                    lambda: mix_mod.mhc_mix(xs, hpre, n4, mode=0, n_out=1))  # fmt: skip
+                for skc, md in ((58, 0), (40, 0), (29, 0), (58, 4), (40, 4)):
+                    def presk_new(skc=skc, md=md):
                         mx = ttnn.max(hr, dim=-1, keepdim=True)
                         return mix_mod.mhc_mix_sk(xs, hpre, n4, hr, mx, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps,
-                                                  16, skc, half=True)  # fmt: skip
+                                                  16, skc, half=True, mode=md)  # fmt: skip
 
                     def presk_ref():
                         mx = ttnn.max(hr, dim=-1, keepdim=True)
@@ -2886,7 +2888,7 @@ def test_a42_kernels(mesh_device):
                                 mix_mod.mhc_sinkhorn_steps(hr, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, mx=mx,
                                                            nn=16, half=True))  # fmt: skip
 
-                    cmp(f"presk[{rows},sk{skc}]", presk_new, presk_ref, time_ref=skc == 58)
+                    cmp(f"presk[{rows},sk{skc},m{md}]", presk_new, presk_ref, time_ref=(skc, md) == (58, 0))
     for name, r in results.items():
         if isinstance(r, dict):
             assert r["bitwise"], (name, r)

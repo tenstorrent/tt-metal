@@ -2181,6 +2181,11 @@ class PreviewLayer(Module):
                 out = self._pre_ss(s, hp) if a36k.A36["pmss"] else None
                 if out is None and a36k.A36["presk"]:
                     out = self._pre_sk(s, h, hp, where)
+                if (out is None and a36k.A36["prev3"] and MHC_STREAMS == 4 and mix_mod.MIX["mode"] == 0
+                        and not mix_mod.MIX["fma"]):  # fmt: skip
+                    out = a36k.checked("prev3", tuple(s.padded_shape),
+                                       lambda: mhc_mix(s, hp, MHC_STREAMS, mode=4, n_out=1),
+                                       lambda: mhc_mix(s, hp, MHC_STREAMS, mode=0, n_out=1))  # fmt: skip
                 if out is None:
                     out = mhc_mix(s, hp, MHC_STREAMS, n_out=1)
                 self._hp_cache = (where, h, hp)
@@ -2217,7 +2222,8 @@ class PreviewLayer(Module):
             hr = hr_hit[2]
             mx = ttnn.max(hr, dim=-1, keepdim=True)
             out, h_res = mhc_mix_sk(s, hp, n, hr, mx, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, n * n,
-                                    PRESK_CORES, half=bool(a36k.A36["skq"]))  # fmt: skip
+                                    PRESK_CORES, half=bool(a36k.A36["skq"]),
+                                    mode=4 if a36k.A36["prev3"] else 0)  # fmt: skip
         except Exception as e:  # noqa: BLE001 - the separate ops from then on
             a36k.A36["presk"] = False
             logger.warning(f"a42 presk failed, using mhc_mix + the Sinkhorn op: {type(e).__name__}: {e}")

@@ -82,6 +82,32 @@ void kernel_main() {
         const uint32_t r = p / Ct;
         const uint32_t c = p - r * Ct;
 
+#if MHC_PRE_V3
+        // a42 "prev3" (compute MHC_MODE 4): one compact coefficient tile per row tile, element (t, c) = coefficient
+        // k = 2 (c / 16) + c % 2 of row t (magi_pre_v3_sfpu.hpp), written as 32-bit pairs (c even, c odd)
+        if (r != cur_r) {
+            noc.async_read(s_comb, cbraw, raw_page, {.page_id = r}, {.offset_bytes = 0});
+            noc.async_read_barrier();
+            cbcol.reserve_back(1);
+            volatile tt_l1_ptr uint32_t* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_col));
+            for (uint32_t t = 0; t < 32; ++t) {
+                for (uint32_t fc = 0; fc < 2; ++fc) {
+                    const uint32_t lo = comb_w[tile_word(t, MHC_COMB_OFF + 2 * fc)];
+                    const uint32_t hi = comb_w[tile_word(t, MHC_COMB_OFF + 2 * fc + 1)];
+                    const uint32_t word = lo | (hi << 16);
+                    const uint32_t base = ((t >> 4) * 2 + fc) * 128 + (t & 15) * 8;
+                    for (uint32_t w = 0; w < 8; ++w) {
+                        dst[base + w] = word;
+                    }
+                }
+            }
+            cbcol.push_back(1);
+            cur_r = r;
+            (void)col_zeroed;
+            (void)post_w;
+            (void)col_page;
+        }
+#endif
         if (r != cur_r) {
             noc.async_read(s_comb, cbraw, raw_page, {.page_id = r}, {.offset_bytes = 0});
             if constexpr (has_y) {
