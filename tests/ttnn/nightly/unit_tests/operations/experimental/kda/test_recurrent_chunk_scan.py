@@ -156,8 +156,8 @@ def test_recurrent_chunk_scan_work_golden() -> None:
     assert sfpu == perf_model.SfpuOps()
 
 
-# (batch_heads, num_chunks, key_dim, value_dim, bf16 outputs, input memory, output memory): the contract cases, which the
-# determinism test checks too.
+# (batch_heads, num_chunks, key_dim, value_dim, bf16 outputs, input memory, output memory) per case: the contract
+# test's cases, which the determinism and accuracy tests run too.
 _CONTRACT_CASES = {
     "single-chunk-fp32": (2, 1, 32, 32, frozenset(), ttnn.DRAM_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG),
     "three-chunk-all-allowed-bf16": (2, 3, 32, 64, BF16_ALLOWED, ttnn.L1_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG),
@@ -178,37 +178,20 @@ _CONTRACT_CASES = {
     "value-sharding-above-eight-heads": (9, 2, 32, 64, frozenset(), ttnn.DRAM_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG),
 }
 
+# NRMSE threshold of token_output and final_state per case: the regression case and the contract test's cases.
+_ACCURACY_CASES = {"regression": 0.006, **dict.fromkeys(_CONTRACT_CASES, 0.004)}
 
-@pytest.mark.parametrize(
-    ("batch_heads", "num_chunks", "key_dim", "value_dim", "bf16_names", "input_memory", "output_memory"),
-    [pytest.param(*values, id=case_id) for case_id, values in _CONTRACT_CASES.items()],
-)
-def test_recurrent_chunk_scan_contract(
-    zero_actual_start,
-    device: ttnn.Device,
-    batch_heads: int,
-    num_chunks: int,
-    key_dim: int,
-    value_dim: int,
-    bf16_names: frozenset[str],
-    output_memory: ttnn.MemoryConfig,
-    input_memory: ttnn.MemoryConfig,
-) -> None:
-    host_inputs = host_protocol(batch_heads, num_chunks, key_dim, value_dim, bf16_names=bf16_names)
-    host_state = initial_state(batch_heads, key_dim, value_dim)
-    expected = recurrent_oracle(host_inputs, host_state)
-    inputs = tuple(to_device(tensor, device, memory_config=input_memory) for tensor in host_inputs)
-    state = to_device(host_state, device, memory_config=input_memory)
 
+@pytest.mark.parametrize("case", list(_CONTRACT_CASES))
+def test_recurrent_chunk_scan_contract(zero_actual_start, device: ttnn.Device, case: str) -> None:
+    batch_heads, num_chunks, key_dim, value_dim, *_ = _CONTRACT_CASES[case]
+    _, _, inputs, state, output_memory = _case_inputs(device, case)
     assert_runtime_contract(
         (*inputs, state),
         lambda: run_recurrent(inputs, state, memory_config=output_memory, actual_start=zero_actual_start),
-        expected,
-        names=("token_output", "final_state"),
         dtypes=(ttnn.bfloat16, ttnn.float32),
         shapes=((batch_heads, num_chunks * CHUNK_SIZE, value_dim), (batch_heads, key_dim, value_dim)),
         expected_memory_config=output_memory,
-        nrmse_threshold=0.004,
     )
 
 
@@ -259,16 +242,23 @@ def _production_compute_config(device: ttnn.Device) -> ttnn.DeviceComputeKernelC
     )
 
 
+def _case_inputs(
+    device: ttnn.Device, case: str
+) -> tuple[tuple[torch.Tensor, ...], torch.Tensor, tuple[ttnn.Tensor, ...], ttnn.Tensor, ttnn.MemoryConfig | None]:
+    """Host and device protocol and state of a case, and its output memory config."""
+    if case == "regression":
+        return *_regression_inputs(device, protocol_seed=1441, state_seed=1442), None
+    batch_heads, num_chunks, key_dim, value_dim, bf16_names, input_memory, output_memory = _CONTRACT_CASES[case]
+    host_inputs = host_protocol(batch_heads, num_chunks, key_dim, value_dim, bf16_names=bf16_names)
+    host_state = initial_state(batch_heads, key_dim, value_dim)
+    inputs = tuple(to_device(tensor, device, memory_config=input_memory) for tensor in host_inputs)
+    state = to_device(host_state, device, memory_config=input_memory)
+    return host_inputs, host_state, inputs, state, output_memory
+
+
 @pytest.mark.parametrize("case", ["regression", *_CONTRACT_CASES])
 def test_recurrent_chunk_scan_is_deterministic(zero_actual_start, device: ttnn.Device, case: str) -> None:
-    if case == "regression":
-        _, _, inputs, state = _regression_inputs(device, protocol_seed=1441, state_seed=1442)
-        output_memory = None
-    else:
-        batch_heads, num_chunks, key_dim, value_dim, bf16_names, input_memory, output_memory = _CONTRACT_CASES[case]
-        host_inputs = host_protocol(batch_heads, num_chunks, key_dim, value_dim, bf16_names=bf16_names)
-        inputs = tuple(to_device(tensor, device, memory_config=input_memory) for tensor in host_inputs)
-        state = to_device(initial_state(batch_heads, key_dim, value_dim), device, memory_config=input_memory)
+    _, _, inputs, state, output_memory = _case_inputs(device, case)
     assert_deterministic(
         device,
         lambda: run_recurrent(inputs, state, memory_config=output_memory, actual_start=zero_actual_start),
@@ -277,26 +267,19 @@ def test_recurrent_chunk_scan_is_deterministic(zero_actual_start, device: ttnn.D
     )
 
 
-def test_recurrent_chunk_scan_regression_is_accurate(zero_actual_start, device: ttnn.Device) -> None:
-    case = _REGRESSION_CASE
-    host_inputs, host_state, inputs, state = _regression_inputs(device, protocol_seed=1441, state_seed=1442)
+@pytest.mark.parametrize("case", list(_ACCURACY_CASES))
+def test_recurrent_chunk_scan_is_accurate(zero_actual_start, device: ttnn.Device, case: str) -> None:
+    host_inputs, host_state, inputs, state, output_memory = _case_inputs(device, case)
+    outputs = run_recurrent(inputs, state, memory_config=output_memory, actual_start=zero_actual_start)
     expected = recurrent_oracle(host_inputs, host_state)
-    reference = run_recurrent(inputs, state, actual_start=zero_actual_start)
-    for name, golden, output in zip(("token_output", "final_state"), expected, reference, strict=True):
+    for name, golden, output in zip(("token_output", "final_state"), expected, outputs, strict=True):
         assert_accurate(
-            golden,
-            ttnn.to_torch(output),
-            name=f"regression recurrent {name}",
+            golden.float(),
+            ttnn.to_torch(output).float(),
+            name=f"{case} {name}",
             pcc_threshold=0.999,
-            nrmse_threshold=0.006,
+            nrmse_threshold=_ACCURACY_CASES[case],
         )
-    assert tuple(reference[0].shape) == (
-        case.batch_heads,
-        case.num_chunks * CHUNK_SIZE,
-        case.value_dim,
-    )
-    for output in reference:
-        ttnn.deallocate(output)
 
 
 def test_recurrent_chunk_scan_cache_hit_rebinds_fresh_tensors(

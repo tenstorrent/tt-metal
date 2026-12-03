@@ -235,39 +235,13 @@ def _reference(
     )
 
 
-def _assert_output_contract(
-    output_tt: ttnn.Tensor,
-    output: torch.Tensor,
-    device_inputs: tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor],
-    *,
-    batch: int,
-    sequence: int,
-    num_heads: int,
-    value_dim: int,
-    output_dtype: ttnn.DataType,
-) -> None:
-    assert output_tt.dtype == output_dtype
-    assert output_tt.layout == ttnn.TILE_LAYOUT
-    assert output_tt.memory_config() == ttnn.DRAM_MEMORY_CONFIG
-    assert tuple(output.shape) == (batch, sequence, num_heads * value_dim)
-    assert all(output_tt.buffer_address() != tensor.buffer_address() for tensor in device_inputs)
-
-
 def _assert_output_accurate(expected: torch.Tensor, actual: torch.Tensor, *, name: str) -> None:
     assert_accurate(expected, actual, name=name, pcc_threshold=0.999, nrmse_threshold=0.004)
 
 
-def _assert_inputs_unchanged(
-    before: tuple[torch.Tensor, ...],
-    device_inputs: tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor],
-) -> None:
-    for name, snapshot, tensor in zip(("input", "gate", "weight"), before, device_inputs, strict=True):
-        assert_equal(snapshot, ttnn.to_torch(tensor), name=f"{name} immutability", bitwise=True)
-
-
-# Per case: (_device_inputs options, _run options, whether it runs at the production compute config). The accuracy
-# test's dtype pairs at the small shape, and the production cases.
-_DETERMINISM_CASES = {
+# Per case: (_device_inputs options, _run options, whether it runs at the production compute config). Every input and
+# output dtype pair at the small shape, and the production cases.
+_CASES = {
     **{
         f"{input_id}-{output_id}": (dict(input_dtype=input_dtype), dict(output_dtype=output_dtype), False)
         for output_dtype, output_id in ((ttnn.float32, "fp32-output"), (ttnn.bfloat16, "bf16-output"))
@@ -290,99 +264,56 @@ _DETERMINISM_CASES = {
 }
 
 
-@pytest.mark.parametrize("case", list(_DETERMINISM_CASES))
-def test_sigmoid_gated_rms_norm_is_deterministic(device: ttnn.Device, case: str) -> None:
-    input_options, options, production = _DETERMINISM_CASES[case]
-    _, (input_tt, gate_tt, weight_tt) = _device_inputs(device, **input_options)
+def _case_inputs(
+    device: ttnn.Device, case: str
+) -> tuple[tuple[torch.Tensor, ...], tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor], dict]:
+    """Host and device inputs of a case, and its _run options."""
+    input_options, options, production = _CASES[case]
+    host, device_inputs = _device_inputs(device, **input_options)
     if production:
         options = {**options, "compute_kernel_config": _production_compute_kernel_config(device)}
-
-    def run() -> ttnn.Tensor:
-        with ttnn.manage_config("throw_exception_on_fallback", True):
-            return _run(input_tt, gate_tt, weight_tt, **options)
-
-    assert_deterministic(device, run, name=case, outputs=["output"])
+    return host, device_inputs, options
 
 
-@pytest.mark.parametrize("input_dtype", [ttnn.float32, ttnn.bfloat16], ids=["fp32-input", "bf16-input"])
-@pytest.mark.parametrize("output_dtype", [ttnn.float32, ttnn.bfloat16], ids=["fp32-output", "bf16-output"])
-def test_sigmoid_gated_rms_norm_is_accurate(
-    device: ttnn.Device, input_dtype: ttnn.DataType, output_dtype: ttnn.DataType
-) -> None:
-    host, device_inputs = _device_inputs(device, input_dtype=input_dtype)
-    input_tt, gate_tt, weight_tt = device_inputs
+def _run_case(device_inputs: tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor], options: dict) -> ttnn.Tensor:
+    with ttnn.manage_config("throw_exception_on_fallback", True):
+        return _run(*device_inputs, **options)
+
+
+@pytest.mark.parametrize("case", list(_CASES))
+def test_sigmoid_gated_rms_norm_contract(device: ttnn.Device, case: str) -> None:
+    _, device_inputs, options = _case_inputs(device, case)
+    snapshots = tuple(ttnn.to_torch(tensor).clone() for tensor in device_inputs)
+    output = _run_case(device_inputs, options)
+    assert output.dtype == options.get("output_dtype", ttnn.float32)
+    assert output.layout == ttnn.TILE_LAYOUT
+    assert output.memory_config() == ttnn.DRAM_MEMORY_CONFIG
+    assert tuple(output.shape) == tuple(device_inputs[1].shape)  # the gate's [B, T, H * V]
+    assert all(output.buffer_address() != tensor.buffer_address() for tensor in device_inputs)
+    for name, snapshot, tensor in zip(("input", "gate", "weight"), snapshots, device_inputs, strict=True):
+        assert_equal(snapshot, ttnn.to_torch(tensor), name=f"{name} immutability", bitwise=True)
+
+
+@pytest.mark.parametrize("case", list(_CASES))
+def test_sigmoid_gated_rms_norm_is_deterministic(device: ttnn.Device, case: str) -> None:
+    _, device_inputs, options = _case_inputs(device, case)
+    assert_deterministic(device, lambda: _run_case(device_inputs, options), name=case, outputs=["output"])
+
+
+@pytest.mark.parametrize("case", list(_CASES))
+def test_sigmoid_gated_rms_norm_is_accurate(device: ttnn.Device, case: str) -> None:
+    host, device_inputs, options = _case_inputs(device, case)
+    batch, sequence, hidden = tuple(device_inputs[1].shape)
+    num_heads = options.get("num_heads", _NUM_HEADS)
     expected = _reference(
         host,
-        batch=_BATCH,
-        sequence=_SEQUENCE,
-        num_heads=_NUM_HEADS,
-        value_dim=_VALUE_DIM,
-        output_dtype=output_dtype,
+        batch=batch,
+        sequence=sequence,
+        num_heads=num_heads,
+        value_dim=hidden // num_heads,
+        output_dtype=options.get("output_dtype", ttnn.float32),
     )
-    input_snapshots = tuple(ttnn.to_torch(tensor).clone() for tensor in device_inputs)
-
-    name = f"{input_dtype} to {output_dtype}"
-    with ttnn.manage_config("throw_exception_on_fallback", True):
-        output_tt = _run(input_tt, gate_tt, weight_tt, output_dtype=output_dtype)
-    output = ttnn.to_torch(output_tt)
-    _assert_output_contract(
-        output_tt,
-        output,
-        device_inputs,
-        batch=_BATCH,
-        sequence=_SEQUENCE,
-        num_heads=_NUM_HEADS,
-        value_dim=_VALUE_DIM,
-        output_dtype=output_dtype,
-    )
-    _assert_output_accurate(expected, output, name=name)
-    _assert_inputs_unchanged(input_snapshots, device_inputs)
-    ttnn.deallocate(output_tt)
-
-
-@pytest.mark.parametrize("case", _PRODUCTION_CASES, ids=lambda case: case.case_id)
-def test_sigmoid_gated_rms_norm_production_is_accurate(device: ttnn.Device, case: _ProductionCase) -> None:
-    host, device_inputs = _device_inputs(
-        device,
-        batch=_PRODUCTION_BATCH,
-        sequence=case.sequence,
-        num_heads=case.num_heads,
-        value_dim=_PRODUCTION_VALUE_DIM,
-        input_dtype=_PRODUCTION_INPUT_DTYPE,
-    )
-    input_tt, gate_tt, weight_tt = device_inputs
-    expected = _reference(
-        host,
-        batch=_PRODUCTION_BATCH,
-        sequence=case.sequence,
-        num_heads=case.num_heads,
-        value_dim=_PRODUCTION_VALUE_DIM,
-        output_dtype=_PRODUCTION_OUTPUT_DTYPE,
-    )
-    compute_kernel_config = _production_compute_kernel_config(device)
-
-    with ttnn.manage_config("throw_exception_on_fallback", True):
-        output_tt = _run(
-            input_tt,
-            gate_tt,
-            weight_tt,
-            num_heads=case.num_heads,
-            compute_kernel_config=compute_kernel_config,
-            output_dtype=_PRODUCTION_OUTPUT_DTYPE,
-        )
-    output = ttnn.to_torch(output_tt)
-    _assert_output_contract(
-        output_tt,
-        output,
-        device_inputs,
-        batch=_PRODUCTION_BATCH,
-        sequence=case.sequence,
-        num_heads=case.num_heads,
-        value_dim=_PRODUCTION_VALUE_DIM,
-        output_dtype=_PRODUCTION_OUTPUT_DTYPE,
-    )
-    _assert_output_accurate(expected, output, name=case.case_id)
-    ttnn.deallocate(output_tt)
+    _assert_output_accurate(expected, ttnn.to_torch(_run_case(device_inputs, options)), name=case)
 
 
 @pytest.mark.requires_host_iommu
