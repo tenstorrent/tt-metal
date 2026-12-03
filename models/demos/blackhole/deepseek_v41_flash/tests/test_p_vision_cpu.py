@@ -419,3 +419,13 @@ def test_device_path_rows_equal_the_host_rows(sizes):
     # an image not on the device (evicted / a host-cache hit) -> None: the host path
     assert PV.chunk_vis(seq, spans[1][0] // 32 * 32, 1024).dkeys is not None
     assert VPp.pack_wave_index(PV.chunk_vis(seq, spans[1][0] // 32 * 32, 1024), sp, {keys[0]: rows_of[keys[0]]}) is None
+
+
+def test_live_image_keys_follow_the_vision_book():
+    toks, pv, grids, spans = _request()
+    vb = VisionBook(_TowerLike(), IMG, cache_images=0)
+    vb.update_many([(3, toks, toks.numel(), pv, grids, 0)], mm_spans={3: spans})
+    keys = PV.live_image_keys(vb)
+    assert len(keys) == 2 and keys == set(vb.get(3).ckeys)
+    vb.drop(3)  # (the request is over: its images' wave slots may go)
+    assert PV.live_image_keys(vb) == set()

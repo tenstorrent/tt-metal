@@ -347,3 +347,32 @@ def test_engram_job_zero_rows_for_image_positions():
     out_mix = (np.zeros(nbytes, dtype=np.uint8),)
     nt, _ = EH.fill_job(h, 1, ids2, tail, packed, out_mix, q, threads=2, valid=q)
     assert out_mix[0].any() and int(nt[-1]) == int(h.token_map[int(ids2[-1])])
+
+
+def test_fuse_index_layout():
+    idx2 = torch.tensor([[0, 1, 1, 0]], dtype=torch.int32)
+    idxs = {7: torch.tensor([[0, 5, 0, 0]], dtype=torch.int32), 3: torch.tensor([[0, 0, 9, 0]], dtype=torch.int32)}
+    f = VP.fuse_index(idx2, idxs, 4)
+    assert f.shape == (1, 20) and f[0, :4].tolist() == [0, 1, 1, 0]
+    assert f[0, 4:8].tolist() == [0, 5, 0, 0] and f[0, 8:12].tolist() == [0, 0, 9, 0] and not f[0, 12:].any()
+
+
+def test_pack_wave_index_matches_the_row_loop():
+    """the vectorised packer == the per-row rule (key -> wave / base; aligner row base + k; delimiters rows 1..3)"""
+    g = torch.Generator().manual_seed(5)
+    sp, n = 4, 1024
+    m = torch.rand(n, generator=g) < 0.3
+    k = int(m.sum())
+    keys = [f"k{int(i)}" for i in torch.randint(0, 5, (k,), generator=g)]
+    rel = torch.randint(-3, 40, (k,), generator=g)
+    vc = VP.VisChunk(0, n, m, torch.zeros(k, 8, dtype=torch.bfloat16), keys, rel)
+    rows_of = {f"k{i}": (i % 2, VP.WAVE_HEAD + 64 * i) for i in range(5)}
+    idxs, idx2 = VP.pack_wave_index(vc, sp, rows_of)
+    want = {}
+    for j, p in enumerate(m.nonzero().reshape(-1).tolist()):
+        w, base = rows_of[keys[j]]
+        r = int(rel[j])
+        want.setdefault(w, torch.zeros(sp * (n // sp), dtype=torch.int32))[p] = base + r if r >= 0 else VP.DELIM_ROW[r]
+    assert set(idxs) == set(want) and all(torch.equal(idxs[w].reshape(-1), want[w]) for w in want)
+    assert torch.equal(idx2.reshape(-1).bool(), m)
+    assert VP.pack_wave_index(vc, sp, {k_: v for k_, v in rows_of.items() if k_ != "k3"}) is None

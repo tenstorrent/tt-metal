@@ -340,23 +340,39 @@ def pack_wave_index(vc: VisChunk, sp: int, rows_of: dict):
     """The device path (the tower's output still on the mesh): ``rows_of`` {content key: (wave id, base row)} (VisionP.
     wave_sink) -> ({wave id: index int32 [sp, W]: the wave table row of each image position of that wave's images, 0
     elsewhere}, index2 int32 [sp, W] (1 at image positions)), or None when a masked row's image is not on the device (the
-    host path then uploads it). Delimiter rows (start / end / newline) are rows 1 .. 3 of every wave table."""
+    host path then uploads it). Delimiter rows (start / end / newline) are rows 1 .. 3 of every wave table (= -drel).
+    Vectorised: one Python step per distinct image, not per row."""
     if not vc.any or vc.dkeys is None:
+        return None
+    uniq = list(dict.fromkeys(vc.dkeys))
+    if any(k is None or k not in rows_of for k in uniq):
         return None
     W = vc.n // sp
     pos = vc.mask.nonzero().reshape(-1)
+    at = {k: i for i, k in enumerate(uniq)}
+    kid = torch.tensor([at[k] for k in vc.dkeys], dtype=torch.int64)
+    wid = torch.tensor([rows_of[k][0] for k in uniq], dtype=torch.int64)[kid]
+    base = torch.tensor([rows_of[k][1] for k in uniq], dtype=torch.int64)[kid]
+    rel = vc.drel.to(torch.int64)
+    row = torch.where(rel >= 0, base + rel, -rel).to(torch.int32)  # (DELIM_ROW[r] == -r for r = -1, -2, -3)
     idx = {}
-    for j, p in enumerate(pos.tolist()):
-        key = vc.dkeys[j]
-        hit = None if key is None else rows_of.get(key)
-        if hit is None:
-            return None
-        wid, base = hit
-        rel = int(vc.drel[j])
-        if wid not in idx:
-            idx[wid] = torch.zeros(sp * W, dtype=torch.int32)
-        idx[wid][p] = base + rel if rel >= 0 else DELIM_ROW[rel]
-    return {w: t.reshape(sp, W) for w, t in idx.items()}, vc.mask.to(torch.int32).reshape(sp, W)
+    for w in torch.unique(wid).tolist():
+        sel = wid == w
+        t = torch.zeros(sp * W, dtype=torch.int32)
+        t[pos[sel]] = row[sel]
+        idx[int(w)] = t.reshape(sp, W)
+    return idx, vc.mask.to(torch.int32).reshape(sp, W)
+
+
+def fuse_index(idx2, idxs: dict, max_waves: int):
+    """-> int32 [sp, (1 + max_waves) W]: index2 then each wave's index (in ``idxs`` order), zeros after: ONE upload of
+    the device path's index maps (sliced on the device)"""
+    sp, W = idx2.shape
+    out = torch.zeros(sp, (1 + max_waves) * W, dtype=torch.int32)
+    out[:, :W] = idx2
+    for k, t in enumerate(idxs.values()):
+        out[:, (1 + k) * W : (2 + k) * W] = t
+    return out
 
 
 def wave_table(delim3, aligner_rows, nt_pad):
@@ -491,10 +507,9 @@ class VisionP:
         # the device path (attach_tower): the tower's waves of this step on every chip, {wave id: table}, {key: (wave id, base)}
         self.delim4 = None
         self._waves, self._rows_of, self._wid = {}, {}, 0
-        self._wave_step, self._step = {}, 0
-        # (a wave lives for P_VIS_WAVE_STEPS prefill steps: an image cut by a chunk boundary is finished from the device
-        # in the next step too; an older image goes the host path)
-        self.wave_steps = max(1, int(os.environ.get("P_VIS_WAVE_STEPS", "2")))
+        self._rows_ver = 0  # (bumped whenever _rows_of changes: the per-chunk pack cache)
+        self._slots, self._slot_keys, self.slot_rows, self.nt_max = [], [], 0, 0
+        self.stats = {"wave_slot_used": 0, "wave_fallback": 0, "chunk_device_path": 0, "chunk_host_path": 0}
         self.al_buckets = ()
         self.path = None  # "device" / "host" / None: the last image chunk's override source
         self._alloc()
@@ -550,13 +565,13 @@ class VisionP:
                 for kb in ov_buckets(W)
             }
             self.ov[W] = (idx, idx2, tables)
-            # (the device path's own index buffers: a host-path upload on CQ 1 may be writing self.ov meanwhile)
-            self.dov[W] = (
-                self._dev(torch.zeros(self.sp, W, dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, (0, None)),
-                [
-                    self._dev(torch.zeros(self.sp, W, dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, (0, None))
-                    for _ in range(MAX_WAVES)
-                ],
+            # (the device path's own index buffer, ONE upload: keep index then one index a wave, sliced on the device; a
+            # host-path upload on CQ 1 may be writing self.ov meanwhile)
+            self.dov[W] = self._dev(
+                torch.zeros(self.sp, (1 + MAX_WAVES) * W, dtype=torch.int32),
+                ttnn.uint32,
+                ttnn.ROW_MAJOR_LAYOUT,
+                (0, None),
             )
             if not self.head:
                 self.vl[W] = self._dev(torch.zeros(self.sp, 1, W, 1), ttnn.float32, ttnn.TILE_LAYOUT, (0, None))
@@ -721,17 +736,13 @@ class VisionP:
             self._sel_dirty = has
         self.cur = None
         self._cur_mask = None
-        if has and dev is not None:  # the device path: only the index maps go up (CQ 0, a few KB a chip)
+        if has and dev is not None:  # the device path: the index maps go up in ONE copy (CQ 0, 25 KB a chip)
             idxs, idx2 = dev
-            d2, dbufs = self.dov[W]
-            up = lambda t, d: ttnn.copy_host_to_device_tensor(  # noqa: E731
-                self._host(t, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, (0, None)), d
+            ttnn.copy_host_to_device_tensor(
+                self._host(fuse_index(idx2, idxs, MAX_WAVES), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, (0, None)),
+                self.dov[W],
             )
-            up(idx2, d2)
-            pairs = []
-            for k, (wid, ix) in enumerate(idxs.items()):
-                up(ix, dbufs[k])
-                pairs.append((self._waves[wid], dbufs[k]))
+            pairs = [(self._waves[wid], 1 + k) for k, wid in enumerate(idxs)]
             if not self.head:
                 ttnn.copy_host_to_device_tensor(
                     self._host(vl_rows(vc.mask, self.sp, W), ttnn.float32, ttnn.TILE_LAYOUT, (0, None)), self.vl[W]
@@ -739,6 +750,7 @@ class VisionP:
             self.cur = ("dev", W, pairs)
             self._cur_mask = vc.mask
             self.path = "device"
+            self.stats["chunk_device_path"] += 1
         elif has:
             W_, kb, ready = self._job[1].result()  # (the host waits for the job's enqueue, the device for its event)
             self._job = None
@@ -746,6 +758,7 @@ class VisionP:
             self._cur_mask = vc.mask
             self._ov_pending = True
             self.path = "host"
+            self.stats["chunk_host_path"] += 1
         self.t_upload = time.perf_counter() - t0
 
     def end(self):
@@ -788,10 +801,16 @@ class VisionP:
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             max_grid=max_grid(),
         )
-        keep = emb(self.dov[W][0], self.keept)
+        f = self.dov[W]
+        part = lambda k: ttnn.slice(f, [0, k * W], [1, (k + 1) * W])  # noqa: E731  (the fused index's k-th map)
+        i2 = part(0)
+        keep = emb(i2, self.keept)
+        ttnn.deallocate(i2)
         ov = None
-        for table, ix in pairs:
+        for table, k in pairs:
+            ix = part(k)
             o = emb(ix, table)
+            ttnn.deallocate(ix)
             if ov is None:
                 ov = o
             else:
@@ -810,9 +829,13 @@ class VisionP:
         return out
 
     # ---- the device path: the tower's output, still on the mesh
-    def attach_tower(self, vision):
+    def attach_tower(self, vision, wave_slots: int | None = None):
         """P_VIS device path: ``vision`` (rel7's DSV41Vision on this mesh) hands each wave's aligner output to
-        ``wave_sink``; the learned start / end / newline vectors go up once (each chip its column slice)."""
+        ``wave_sink``. A POOL of ``wave_slots`` wave tables (default P_VIS_WAVE_SLOTS, else 4; coordinator 12-03: start at
+        B / 2) is allocated HERE, so this must run before rel7's first trace capture (the trace-order rule: nothing
+        allocated after a capture may outlive a replay). A slot is [WAVE_HEAD + SP NT, dim / TP] bf16 a chip (NT = the
+        largest aligner bucket): 5.25 MB a chip at NT 1024 on 4x8. The learned start / end / newline vectors go up once.
+        """
         ttnn = self.ttnn
         d4 = torch.zeros(WAVE_HEAD, self.dim, dtype=torch.bfloat16)
         d4[DELIM_ROW[DELIM_START]] = vision.delim["image_start"].reshape(-1)
@@ -822,58 +845,110 @@ class VisionP:
         from models.demos.blackhole.deepseek_v41_flash.tt.vision import AL_BUCKETS
 
         self.al_buckets = tuple(AL_BUCKETS)
+        self.alloc_slots(
+            int(wave_slots if wave_slots is not None else os.environ.get("P_VIS_WAVE_SLOTS", "4")), max(AL_BUCKETS)
+        )
         vision.wave_sink = self.wave_sink
-        self.log(f"P_VIS: device path on (tower waves of aligner buckets {self.al_buckets})")
+        self.log(
+            f"P_VIS: device path on ({len(self._slots)} wave slots of {self.slot_rows} rows, "
+            f"{len(self._slots) * self.slot_rows * (self.dim // self.tp) * 2 / 2**20:.1f} MiB a chip; aligner buckets {self.al_buckets})"
+        )
+
+    def alloc_slots(self, k: int, nt_max: int):
+        """the wave slot pool (persistent: before rel7's first capture)"""
+        ttnn = self.ttnn
+        self.nt_max = int(nt_max)
+        self.slot_rows = WAVE_HEAD + self.sp * self.nt_max
+        w = self.dim // self.tp
+        self._slots = [
+            ttnn.allocate_tensor_on_device(
+                ttnn.Shape([self.slot_rows, w]),
+                ttnn.bfloat16,
+                ttnn.ROW_MAJOR_LAYOUT,
+                self.mesh,
+                ttnn.DRAM_MEMORY_CONFIG,
+            )
+            for _ in range(int(k))
+        ]
+        self._slot_keys = [set() for _ in range(int(k))]
+        self._waves = {}
 
     def wave_sink(self, out, metas, nt_pad):
         """the tower's wave output ``out`` (each chip of mesh row i: image i's aligner rows [1, 1, nt_pad, dim], every
-        column the whole dim) -> one wave table on every chip: [WAVE_HEAD + SP nt_pad, dim / TP] (its column slice, all mesh
-        rows' images) = the zero row, the delimiters, then image i at rows WAVE_HEAD + i nt_pad. ``metas`` [(mesh row i,
-        content key, aligner rows)] of the real images. Bit-identical to the rows the host reads back (a slice + a copy).
+        column the whole dim) -> a free wave slot on every chip: the zero row, the delimiters, then image i at rows
+        WAVE_HEAD + i NT (its column slice; NT = the largest bucket, the tower rows padded to it). Bit-identical to the rows
+        the host reads back (a slice and copies). No free slot: nothing kept, the chunks take the host path (counted).
         """
         ttnn = self.ttnn
         from . import ccl
         from .common import SP_AXIS, TP_AXIS
 
+        free = [i for i, ks in enumerate(self._slot_keys) if not ks]
+        if not free:
+            self.stats["wave_fallback"] += 1
+            return
+        sl = free[0]
         w = self.dim // self.tp
-        part = ttnn.mesh_partition(out, dim=3, cluster_axis=TP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        src = out
+        if int(nt_pad) < self.nt_max:  # (one slot shape: every wave padded to the largest aligner bucket)
+            src = ttnn.pad(out, padding=((0, 0), (0, 0), (0, self.nt_max - int(nt_pad)), (0, 0)), value=0.0)
+        part = ttnn.mesh_partition(src, dim=3, cluster_axis=TP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        if src is not out:
+            ttnn.deallocate(src)
         g = ccl.all_gather(part, 2, SP_AXIS)
         ttnn.deallocate(part)
         rm = ttnn.to_layout(g, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(g)
-        rm2 = ttnn.reshape(rm, [self.sp * int(nt_pad), w])
-        table = ttnn.concat([self.delim4, rm2], dim=0, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        rm2 = ttnn.reshape(rm, [self.sp * self.nt_max, w])
+        ttnn.concat([self.delim4, rm2], dim=0, memory_config=ttnn.DRAM_MEMORY_CONFIG, output_tensor=self._slots[sl])
         if rm2.is_allocated():
             ttnn.deallocate(rm2)
         if rm.is_allocated():
             ttnn.deallocate(rm)
-        wid = self._wid
-        self._wid += 1
-        self._waves[wid] = table
-        self._wave_step[wid] = self._step
+        self._waves[sl] = self._slots[sl]
         for i, key, _nt in metas:
-            self._rows_of[key] = (wid, WAVE_HEAD + int(i) * int(nt_pad))
+            old = self._rows_of.get(key)
+            if old is not None:  # (an image encoded again: its newest rows)
+                self._slot_keys[old[0]].discard(key)
+            self._rows_of[key] = (sl, WAVE_HEAD + int(i) * self.nt_max)
+            self._slot_keys[sl].add(key)
+        self.stats["wave_slot_used"] += 1
+        self._rows_ver += 1
 
-    def new_step(self, keep: int | None = None):
-        """a new prefill step: tower waves older than ``keep`` steps (default P_VIS_WAVE_STEPS; 0 = all) are released
-        (every reader of theirs was enqueued before, on CQ 0)"""
-        keep = self.wave_steps if keep is None else int(keep)
-        self._step += 1
-        old = [w for w, st in self._wave_step.items() if keep == 0 or st <= self._step - keep]
-        for w in old:
-            t = self._waves.pop(w)
-            self._wave_step.pop(w)
-            if t.is_allocated():
-                self.ttnn.deallocate(t)
-        if old:
-            gone = set(old)
-            self._rows_of = {k: v for k, v in self._rows_of.items() if v[0] not in gone}
+    def new_step(self, live_keys=None):
+        """a new prefill step: the slots whose images no live request holds any more are free again (``live_keys``: the
+        content keys of every live VisionSeq; rel7's prepare_step passes them). None: nothing is freed."""
+        if live_keys is None:
+            return
+        live = set(live_keys)
+        gone = [k for k in self._rows_of if k not in live]
+        for k in gone:
+            sl = self._rows_of.pop(k)[0]
+            self._slot_keys[sl].discard(k)
+        for sl, ks in enumerate(self._slot_keys):
+            if not ks:
+                self._waves.pop(sl, None)
+        if gone:
+            self._rows_ver += 1
+
+    def free_slots(self):
+        """every slot free (tests, warm-up)"""
+        self._rows_of.clear()
+        for ks in self._slot_keys:
+            ks.clear()
+        self._waves.clear()
+        self._rows_ver += 1
 
     def _dev_index(self, vc):
         if not self._rows_of or vc is None or not vc.any:
             return None
+        hit = getattr(vc, "_pvis_dev", None)  # (prefetch and begin ask for the same chunk: pack once a rows_of version)
+        if hit is not None and hit[0] == self._rows_ver:
+            return hit[1]
         got = pack_wave_index(vc, self.sp, self._rows_of)
-        return None if got is None or len(got[0]) > MAX_WAVES else got
+        got = None if got is None or len(got[0]) > MAX_WAVES else got
+        vc._pvis_dev = (self._rows_ver, got)
+        return got
 
     def _override(self, e, W, kb, ready=None):
         ttnn = self.ttnn
@@ -929,7 +1004,7 @@ class VisionP:
                     mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, 2)),
                 )
                 ttnn.deallocate(self._override(e, W, kb))
-        for nt_pad in self.al_buckets if self.delim4 is not None else ():  # (the device path: every aligner bucket)
+        for nt_pad in self.al_buckets if (self.delim4 is not None and self._slots) else ():  # (every aligner bucket)
             dummy = ttnn.from_torch(
                 torch.zeros(self.sp, 1, nt_pad, self.dim, dtype=torch.bfloat16),
                 dtype=ttnn.bfloat16,
@@ -940,7 +1015,7 @@ class VisionP:
             )
             self.wave_sink(dummy, [(0, ("__warm__", nt_pad), 1)], nt_pad)
             ttnn.deallocate(dummy)
-            wid = self._rows_of[("__warm__", nt_pad)][0]
+            sl = self._rows_of[("__warm__", nt_pad)][0]
             for W in self.dov:
                 e = ttnn.from_torch(
                     torch.zeros(self.sp, W, self.dim, dtype=torch.bfloat16),
@@ -950,9 +1025,10 @@ class VisionP:
                     memory_config=ttnn.DRAM_MEMORY_CONFIG,
                     mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, 2)),
                 )
-                pairs = [(self._waves[wid], self.dov[W][1][0]), (self._waves[wid], self.dov[W][1][1])]
+                pairs = [(self._slots[sl], 1 + k) for k in range(MAX_WAVES)]  # (every slice of the fused index)
                 ttnn.deallocate(self._override_dev(e, W, pairs))
-            self.new_step(keep=0)
+            self.free_slots()
+        self.stats["wave_slot_used"] = 0
         if self.cq_up is not None:  # (the event pair on both queues)
             ttnn.wait_for_event(0, ttnn.record_event(self.mesh, self.cq_up))
             ttnn.wait_for_event(self.cq_up, ttnn.record_event(self.mesh, 0))

@@ -375,6 +375,7 @@ def test_vis_head(mesh_device, device_params):
         )
     vc_dev = VP.VisChunk(0, CHUNK, m, host_rows, dkeys, torch.tensor(drel))
     nt_pad = 768  # (the AL bucket of the largest span's aligner rows)
+    V.alloc_slots(int(os.environ.get("VIS_WAVE_SLOTS", "2")), 1024)  # (the pool; tower rows padded 768 -> 1024)
     for w0 in range(0, len(images), R):
         wave = images[w0 : w0 + R]
         out = torch.zeros(R, 1, nt_pad, H, dtype=torch.bfloat16)
@@ -416,10 +417,11 @@ def test_vis_head(mesh_device, device_params):
         img_ms, main_ms, _ = med_start(vc_dev, prev)
         lat[f"device_path_{mode}_visible_ms"] = round(img_ms - text_ms, 3)
         lat[f"device_path_{mode}_main_thread_ms"] = main_ms
-    V.new_step(keep=0)
+    V.free_slots()
     host_out, host_path = ov_of(VP.VisChunk(0, CHUNK, m, host_rows))
     f_ok = f_ok and host_path == "host" and torch.equal(host_out, dev_out)
     res["f_device_path"] = f_ok
+    res["wave_stats"] = dict(V.stats)
     V.begin(None, 0)
     lat["reps"] = REPS
     res.update(lat)
