@@ -71,7 +71,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t tiles_per_block = binary_sfpu_tiles_per_block(SRC0_TILE_IDX, SRC1_TILE_IDX, DST_TILE_IDX);
     const std::uint32_t num_blocks      = dest_section_count(TILE_CNT, tiles_per_block);
     const std::uint32_t num_passes      = LOOP_FACTOR * num_blocks;
-    const bool split_operands           = unpack_to_dest && formats.unpack_B_src != formats.unpack_A_src;
+    // Unpack-to-dest only: operands in different L1 formats come from separate buffers (runtime, for RUNTIME_FORMATS).
+    const bool split_operands = formats.unpack_B_src != formats.unpack_A_src;
 
     {
         START_PERF_MEASURE("INIT")
@@ -98,10 +99,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
         ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0>(
             ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces), L1_ADDRESS(buffer_A[0]), formats.unpack_A_src);
         constexpr std::uint8_t bfd_unpack = ckernel::trisc::BFD_ID_UNP0;
-        if (split_operands)
+        if constexpr (unpack_to_dest)
         {
-            ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP1>(
-                ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces), L1_ADDRESS(buffer_B[0]), formats.unpack_B_src);
+            if (split_operands)
+            {
+                ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP1>(
+                    ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces), L1_ADDRESS(buffer_B[0]), formats.unpack_B_src);
+            }
         }
 
         if constexpr (is_fp32_dest_acc_en && !unpack_to_dest)
@@ -144,18 +148,21 @@ void run_kernel(RUNTIME_PARAMETERS params)
             for (std::uint32_t pass = 0; pass < num_passes; ++pass)
             {
                 const std::uint32_t l1_tile_idx = (pass % num_blocks) * tiles_per_block;
-                if (split_operands)
+                if constexpr (unpack_to_dest)
                 {
-                    // One tile from each buffer, each with its own output format and descriptor.
-                    const std::uint32_t block = pass % num_blocks;
-                    _llk_unpack_hw_configure_<p_unpacr::UNP_DEST>(static_cast<DataFormat>(formats.unpack_A_dst));
-                    unpack_split_operand_to_dest(ckernel::trisc::BFD_ID_UNP0, block, SRC0_TILE_IDX);
-                    _llk_unpack_hw_configure_<p_unpacr::UNP_DEST>(static_cast<DataFormat>(formats.unpack_B_dst));
-                    unpack_split_operand_to_dest(ckernel::trisc::BFD_ID_UNP1, block, SRC1_TILE_IDX);
-                }
-                else if constexpr (unpack_to_dest)
-                {
-                    _llk_unpack_unary_operand_to_dest_block_(l1_tile_idx, 0 /*dst_tile_idx*/, tiles_per_block);
+                    if (split_operands)
+                    {
+                        // One tile from each buffer, each with its own output format and descriptor.
+                        const std::uint32_t block = pass % num_blocks;
+                        _llk_unpack_hw_configure_<p_unpacr::UNP_DEST>(static_cast<DataFormat>(formats.unpack_A_dst));
+                        unpack_split_operand_to_dest(ckernel::trisc::BFD_ID_UNP0, block, SRC0_TILE_IDX);
+                        _llk_unpack_hw_configure_<p_unpacr::UNP_DEST>(static_cast<DataFormat>(formats.unpack_B_dst));
+                        unpack_split_operand_to_dest(ckernel::trisc::BFD_ID_UNP1, block, SRC1_TILE_IDX);
+                    }
+                    else
+                    {
+                        _llk_unpack_unary_operand_to_dest_block_(l1_tile_idx, 0 /*dst_tile_idx*/, tiles_per_block);
+                    }
                 }
                 else
                 {
