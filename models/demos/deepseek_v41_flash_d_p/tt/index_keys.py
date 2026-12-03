@@ -91,6 +91,15 @@ def release(cache) -> None:
         del _BUFFERS[k]
 
 
+def _full() -> bool:
+    """pone perf-trace, BRING-UP ONLY (PONE_P_TRACE_HIST=full, tt/history_gather.full_capacity): the served index keys
+    decoded whole every chunk (row range constant at every start: a captured chunk replays at any start without the
+    decode's per-start band count, a compute-kernel value). O(capacity) a chunk a source; production = store's KeyCache."""
+    from .history_gather import full_capacity
+
+    return full_capacity()
+
+
 def _span(cache, start: int) -> tuple[int, int]:
     """(c wr, hi): the history rows complete before the chunk, and the end of the chunk's W blocks (local rows)."""
     g = cache.geo
@@ -115,7 +124,7 @@ def prefetch(cache, start: int) -> bool:
     buf = _BUFFERS[_key(cache)]
     lo, _ = _span(cache, start)
     buf.holds = None
-    if lo == 0:
+    if lo == 0 or _full():  # (PONE_P_TRACE_HIST=full: ``keys`` decodes the whole buffer, one shape a chunk)
         return False
     _decode(cache, buf, 0, lo)
     buf.holds = (cache.serial, int(start), cache.version, _EPOCH[0], lo)
@@ -128,6 +137,8 @@ def keys(cache, start: int) -> ttnn.Tensor:
     freed by the caller). Called after the chunk's served write (the compressor runs first)."""
     buf = _BUFFERS[_key(cache)]
     lo, hi = _span(cache, start)
+    if _full():  # pone perf-trace bring-up: every served row decoded (the same values at every start; kv_len bounds reads)
+        lo, hi = 0, cache.crows
     h = buf.holds
     here = h is not None and h[0] == cache.serial and h[1] == int(start) and h[3] == _EPOCH[0]
     if here and h[2] == cache.version and h[4] >= hi:  # (decoded whole in this chunk at this version: a memo reader)
