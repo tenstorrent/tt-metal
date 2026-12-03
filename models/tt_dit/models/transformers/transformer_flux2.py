@@ -208,6 +208,11 @@ class Flux2SingleTransformerBlock(Module):
 
 # adapted from https://github.com/huggingface/diffusers/blob/v0.31.0/src/diffusers/models/transformers/transformer_flux.py
 class Flux2Transformer(Module):
+    # The weight cache's subfolder. It changes with the layout of the cached
+    # weights, so that a cache of an older layout is rebuilt instead of failing
+    # to load. Version 2 holds proj_out replicated rather than split over TP.
+    WEIGHT_CACHE_SUBFOLDER = "transformer-2"
+
     def __init__(
         self,
         *,
