@@ -69,7 +69,14 @@ void kernel_main() {
     const uint32_t start = core_i * BASE + (core_i < REM ? core_i : REM);
     CircularBuffer cbx(CB_X), cbcs(CB_CS), cbw(CB_W), cbrs(CB_RS), cbn(CB_N), cbnr(CB_NR), cbrot(CB_ROT), cbo(CB_OUT);
     cbw.wait_front(2 * DT);
-    for (uint32_t u = start; u < start + count; ++u) {
+    for (uint32_t ui = start; ui < start + count; ++ui) {
+#if QK_RMAJ
+        // a42 "qkrm": idx = r * 2H + (is_k * H + head) (reader_a36_qknr.cpp); only is_k matters here
+        const uint32_t rem = ui % (2 * (UT / QK_RTM));
+        const uint32_t u = rem >= UT / QK_RTM ? UT : 0;
+#else
+        const uint32_t u = ui;
+#endif
         const uint32_t w_off = u >= UT ? DT : 0;
         // ---- row sum of squares (compute_sumsq.cpp, WT = 4, BLOCK = 4)
         cbx.wait_front(DT);

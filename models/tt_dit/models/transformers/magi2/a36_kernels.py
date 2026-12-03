@@ -65,7 +65,8 @@ A42_SET = ("presk", "prev3", "postrb")  # (skmx joins once measured in a pass A/
 # postrot (opt-in until measured): mhc_post_stats' per-core column order rotated (DRAM bank spread)
 # sl1 (experiment): the post mix writes the new streams to L1 (interleaved) instead of DRAM: the next pre mix and
 # post read them from L1 (the mHC DRAM traffic cut without a fused kernel); needs the L1 room while the sublayer runs
-A42_OFF = ("postv3", "postdeep", "postv3ss", "postrm", "pfuse", "postpl", "skmx", "postrot", "sl1")
+# qkrm (opt-in until measured): qk_norm_rope's units row-tile-major, the cos / sin tables read once per row tile
+A42_OFF = ("postv3", "postdeep", "postv3ss", "postrm", "pfuse", "postpl", "skmx", "postrot", "sl1", "qkrm")
 # A42_SET (+ router gres) default on since 253568: CFG step 0.4174 -> 0.4004 s, bit-identical; MAGI2_A42=0 turns it off
 _A42 = os.environ.get("MAGI2_A42", "1") == "1"
 A36 = {k: os.environ.get(f"MAGI2_A36_{k.upper()}",
@@ -207,14 +208,16 @@ def qk_norm_rope(q: ttnn.Tensor, k: ttnn.Tensor, wq: ttnn.Tensor, wk: ttnn.Tenso
                                                    q.memory_config())  # fmt: skip
     oq, ok = alloc(), alloc()
     io = [q, k, wq, wk, cos, sin_s, oq, ok]
+    rmaj = bool(A36["qkrm"])  # a42: units row-tile-major, the cos / sin tables read once per row tile
     key = ("qknr", id(device), ut, rtm, half, f32_bits(eps)) + tuple(t.memory_config().buffer_type for t in io) + (
-        (("diag", QK_DIAG["v"]),) if QK_DIAG["v"] else ())
+        (("diag", QK_DIAG["v"]),) if QK_DIAG["v"] else ()) + (("rmaj",) if rmaj else ())
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
         total = 2 * ut
         _, cores = _plan(total, grid)
-        wd = _work_defines(total, grid) + ([("QK_DIAG", str(QK_DIAG["v"]))] if QK_DIAG["v"] else [])
+        wd = _work_defines(total, grid) + ([("QK_DIAG", str(QK_DIAG["v"]))] if QK_DIAG["v"] else []) + (
+            [("QK_RMAJ", "1"), ("QK_RTM", str(rtm))] if rmaj else [])
         f = lambda i, n: _cb(cores, i, n, ttnn.float32, F32_TILE)  # noqa: E731
         cbs = [_cb(cores, QK_X, 8, ttnn.bfloat16, BF16_TILE), f(QK_CS, 16), f(QK_W, 8), f(QK_RS, 1), f(QK_N, 4),
                f(QK_NR, 4), f(QK_ROT, 4), f(QK_Z, 1), _cb(cores, QK_OUT, 2, ttnn.bfloat16, BF16_TILE)]  # fmt: skip
