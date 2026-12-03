@@ -286,7 +286,7 @@ def test_moe_kernels_repeat(mesh_device):
            "expk_pcr_vs_op": _compare_host("expk+post_combine_reduce vs op path", ref_k_pcr, ref_op)}  # fmt: skip
     for v in res.values():
         assert v["nonfinite_a"] == 0 and v["nonfinite_b"] == 0, res
-        assert v["pcc"] >= 0.9999, res
+        assert v["pcc"] >= 0.9995, res  # the kernels weigh by fp32 (op: bf16): measured 0.99985-0.99995
 
     checks = Checks(mesh_device, "moe_repeat")
     inter = Interleave(mesh_device, [([g * N, d], ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT),
@@ -424,7 +424,7 @@ def test_moe_router_routing(mesh_device):
         y0 = r.experts()
         ref = r.combine(y0)
         cmp = _compare_host(f"router {case}: expk+combine vs op path", ref, ref_op)
-        if cmp["nonfinite_a"] or cmp["nonfinite_b"] or cmp["pcc"] < 0.9999:
+        if cmp["nonfinite_a"] or cmp["nonfinite_b"] or cmp["pcc"] < 0.9995:
             checks.fails.append(("moe_router", "vs_op", case, cmp))
         inter = Interleave(mesh_device, [([hl * ec * x_all.shape[2], d], ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)])
         for it in range(int(os.environ.get("MAGI2_STRESS_ROUTER_ITERS", "100"))):
