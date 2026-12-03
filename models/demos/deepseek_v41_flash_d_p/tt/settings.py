@@ -405,6 +405,17 @@ TABLE = {
         "P.36: fabric links per direction of FFN_FEED's port cores (2 ports a link: 4 cores of the 110-core cap at 2; "
         "the all-to-all it replaces used num_links=2)",
     ),
+    "HBAG_SEND_NOC": Setting(
+        "noc0",
+        ("noc1", "noc0"),
+        "NB.1 (OWNER 2026-12-03): the NoC that ttnn.bringup.ds41.high_bw_all_gather's senders and local-copy writers "
+        "use on the gather-hide sub-device (calls with sub_core_grids: column 11 on the Galaxy, tt/gather_hide.Split); "
+        "the readers take the other NoC and the link workers are placed by hops on the senders' NoC (fork option "
+        "send_noc). noc1 = the stock op (send / write NoC1, read NoC0); noc0 = send / write NoC0, read NoC1 (from a "
+        "column of ports NoC0 sends fan out along their rows instead of funnelling up column 11). Every other call "
+        "(the serial gathers on the full grid) keeps noc1. Bit-identical (data moves on another route). Read per call "
+        "(tt/ccl.hbag; a held model takes the run's value through hooks.batch_call_apply)",
+    ),
     "FFN_FEED_PORTS": Setting(
         "beyond",
         ("beyond", "grid"),

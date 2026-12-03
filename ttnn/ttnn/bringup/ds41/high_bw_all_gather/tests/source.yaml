@@ -1,0 +1,15 @@
+# The source op's own tests, run in place against this fork (models/demos/common/bringup/testing/fork_source.py).
+# Best-effort selection: see the bringup-fork-op skill, "Carry the source op's tests".
+# Baseline (tests/source_baseline.json) not recorded yet: NB.1's brief ran no fork regression suite (owner); F.1 records it.
+upstream_sha: 31ede48ef96f78f0daca0da7d6bae30504e9d0ae
+swap:
+  ttnn.experimental.high_bw_all_gather: ttnn.bringup.ds41.high_bw_all_gather
+tests:
+  - path: tests/ttnn/unit_tests/operations/experimental/test_high_bw_all_gather_fabric.py
+    k: "not test_metadata_traced"
+    mesh: [8, 4]
+    why: >-
+      the op's fabric suite on the whole mesh: axis and full-mesh gathers, interleaved and ND-sharded inputs, dtypes,
+      layouts, link counts, slot select / partial extent, sub_core_grids, caller semaphores on a sub-device, the
+      refusals. Without test_metadata_traced: the trace-safe metadata tensors are not in this fork's Python API
+      (deepseek_v41_flash_d_p never passes them).

@@ -1,0 +1,91 @@
+{
+ "used": [
+  {
+   "id": "DS41-338",
+   "how": "deleted the copied ttnn::experimental using-alias from the fork's high_bw_all_gather.hpp before building",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-286",
+   "how": "the column-11 vs row-0 gather gap is the premise of the NoC flip; quoted as the expected-gain bound in BREADCRUMBS",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-337",
+   "how": "column-11 history gathers 2.4x serial: bounded the expected saving to the exposed gather time",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-216",
+   "how": "the op test takes ccl._sems(mesh, axis), one semaphore pair per axis, as the model does",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-149",
+   "how": "ccl.all_gather keeps returning the kept output object after the call moved to ccl.hbag",
+   "traced": true,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "Which of the gather-hide regions' sends run high_bw_all_gather and which run owned sends / the gather engine after CU.1 (now DS41-480).",
+  "Two DM kernels of one core must not share a dedicated NoC (shared cmd buffers and NIU ack counters): a sender-NoC flip has to move the reader too."
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "a NoC flip pads or inflates nothing: the same bytes move on another route; no shape or weight changed"
+  }
+ ],
+ "cited_only": [
+  "DS41-480"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "NB.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-03T17:18:17",
+  "head": "31ede48ef96",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/hooks.py",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/NB.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_hbag_send_noc.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/ccl.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/history_gather.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/CMakeLists.txt",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/README.md",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/device/high_bw_all_gather_device_operation.cpp",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/device/high_bw_all_gather_device_operation.hpp",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/device/high_bw_all_gather_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/device/high_bw_all_gather_fabric_factory.cpp",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/device/high_bw_all_gather_fabric_factory.hpp",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/device/kernels/fabric/fabric_all_gather_chunk_walk.hpp",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/device/kernels/fabric/fabric_all_gather_common.hpp",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/device/kernels/fabric/fabric_all_gather_copy_writer.cpp",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/device/kernels/fabric/fabric_all_gather_reader.cpp",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/device/kernels/fabric/fabric_all_gather_sender.cpp",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/high_bw_all_gather.cpp",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/high_bw_all_gather.hpp",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/high_bw_all_gather_nanobind.cpp",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/high_bw_all_gather_nanobind.hpp",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/sources.cmake",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/tests/source.yaml",
+   "ttnn/ttnn/bringup/ds41/namespace_nanobind.cpp"
+  ]
+ }
+}

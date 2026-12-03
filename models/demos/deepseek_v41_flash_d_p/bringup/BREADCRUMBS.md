@@ -2532,3 +2532,54 @@
 - Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate DS.4 --spec models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/spec.yaml --check`;
   op parity: `scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_ds4_native_ports.py`
   (resident submit).
+
+## NB.1 (perf): high_bw_all_gather on the gather-hide column sends / writes on NoC0 (HBAG_SEND_NOC), attempt 1
+
+- Expected saving, written before any measurement:
+  - By reading the code, the 8x1k chunks of the gate (51,200 and 1,024,000) run no high_bw_all_gather on the
+    gather-hide sub-device. Chip-aligned packed chunks take owned sends (chunk_program, tt/owned_gather.sender) for
+    histories, tails and keys, and the gather engine from 384k (DS41-480).
+  - Expected: device 0 ms and host ~0 a chunk (one settings.get per hbag call, a few us), so the A/B should be flat.
+  - If some region call does reach hbag (a non-owned source's tail via tails_gather): the column-11 gather ran 1.6-2.4x
+    serial (DS41-286, DS41-337). The flip can save at most the exposed part of those gathers, ~0.1-0.5 ms a chunk, and
+    nothing where the gather is hidden.
+- The fork: `fork_op.py ttnn/cpp/ttnn/operations/experimental/high_bw_all_gather --model ds41 --task NB.1` makes
+  ttnn/ttnn/bringup/ds41/high_bw_all_gather.
+  - Cleaned at the Python / C++ entry to DS41's arguments. Device op, factory and kernels are stock; the dropped
+    arguments go in at their stock defaults.
+  - Deleted the copied `ttnn::experimental` alias (DS41-338: it does not build).
+  - Built clean: ./build_metal.sh, rc 0.
+- Option `send_noc` (default 1 = stock), hashed:
+  - 0 puts the sender and the local-copy writer on NoC0 (factory .noc at the former :941-943 / :956-958), the reader
+    on NoC1, and places link workers by NoC0 hops (get_closest_worker_to_eth_core / get_worker_noc_hop_distance with
+    the senders' NoC, former :595-607).
+  - The reader moves too because two DM kernels of a core must not share a dedicated NoC. They would share its
+    command buffers and its NIU ack counters, which every barrier reads. This is also the owner's "reads NOC0 / writes
+    NOC1 is the slow pairing for a column".
+- Model:
+  - tt/ccl.hbag wraps every high_bw_all_gather call: ccl.all_gather plus 4 calls in tt/history_gather.
+  - send_noc=0 only for calls with sub_core_grids (the gather-hide sub-device, column 11) and HBAG_SEND_NOC=noc0.
+    Every other call keeps the stock NoCs.
+  - HBAG_SEND_NOC (noc1 | noc0, default noc1 = today) is a Setting in tt/settings.py, read per call. It is in
+    hooks.batch_call_settings and refreshed in batch_call_apply's snapshot, so both A/B sides share one load.
+  - Diagnostic: ccl.HBAG_STATS {region, serial} counts calls since load. A loguru line "[NB.1] first
+    high_bw_all_gather call of kind region|serial (send_noc n)" appears once per kind and NoC. If the A/B run's log
+    has no "kind region" line, the switch reached no call.
+- Rule 20 (per-chunk values): none added. send_noc is in the program hash, so each NoC value has one cached program.
+  It is fixed per run, and flipping it in a held process builds the other program once, in the first (warm-up) chunk.
+- Test added: tests/test_hbag_send_noc.py, mesh only, BATCH_SHARED.
+  - Records over the whole mesh, a prefix of them (gathered_dim_size), and a bf16 SP-axis tail.
+  - Each with send_noc 1 and 0, on the gather sub-device and on the full grid, byte for byte vs the host on every chip.
+  - Then the per-call time on column 11 for both NoCs.
+- NOT RUN, infrastructure:
+  - The resident runner restarted after the C++ build and the safe runner refused to start it: "host memory too low;
+    MemAvailable 238.3 GiB - expected load 200.2 GiB = 38.0 GiB left, reserve 40 GiB; unaccounted (driver leaks)
+    90.0 GiB ... The fix is a REBOOT of the node".
+  - A direct safe-runner run of the mesh-only test got the same refusal (the preflight takes the 200 GiB need).
+  - Not run: the op test, the gate units, `orchestrator measure --task NB.1`. Nothing about the change was measured.
+  - Needs a node reboot, then:
+    `python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --cmd "scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_hbag_send_noc.py"`,
+    then `PYTHONPATH=$PWD python -m models.demos.common.bringup gate NB.1 --spec models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/spec.yaml --check`
+    and `python -m models.demos.common.bringup.orchestrator measure --task NB.1`.
+- Not done (brief: no fork regression suites): the source-test baseline. tests/source.yaml lists the stock fabric
+  suite without test_metadata_traced, for F.1 to record.

@@ -2112,6 +2112,19 @@
   "program_builds_after_warmup_single8192": 0,
   "program_builds_after_warmup_single8192_tagentic_cc": 0
  },
+ "NB.1": {
+  "cross_branch_compared_8192": 91,
+  "cross_branch_mismatch_8192": 0,
+  "cross_branch_repeat_mismatch_8192": 0,
+  "ladder_lanes8x1k_resumed_wall_ms_p1024000": 128.4,
+  "ladder_lanes8x1k_resumed_wall_ms_p1024000_tagentic_cc": 128.4,
+  "ladder_lanes8x1k_resumed_wall_ms_p51200": 105.3,
+  "ladder_lanes8x1k_resumed_wall_ms_p51200_tagentic_cc": 105.3,
+  "ladder_lanes8x1k_tok_s_p1024000": 62870.3,
+  "ladder_lanes8x1k_tok_s_p1024000_tagentic_cc": 62870.3,
+  "ladder_lanes8x1k_tok_s_p51200": 78093.4,
+  "ladder_lanes8x1k_tok_s_p51200_tagentic_cc": 78093.4
+ },
  "P1.4": {
   "cross_branch_compared_8192": 91,
   "cross_branch_mismatch_8192": 0,

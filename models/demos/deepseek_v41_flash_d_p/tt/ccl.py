@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The model's cross-chip collectives (CCL_IMPL=fabric_bf16, P.5 / P.6: the only path since CU.1):
 
-    all_gather  ttnn.experimental.high_bw_all_gather (stock; the link-rate program of the retired fork
-            ttnn.bringup.fabric_all_gather, #61387; preallocated output, caller-owned L1_SMALL semaphores) where its
+    all_gather  ttnn.bringup.ds41.high_bw_all_gather (``hbag``: the stock op's fork, NB.1 send_noc; the link-rate
+            program of #61387; preallocated output, caller-owned L1_SMALL semaphores) where its
             contract fits (`_fits`), else ttnn.all_gather (a ROW_MAJOR gather of the innermost dim, a non-DRAM-
             interleaved input, a TILE gather of a dim that is not tile-aligned; its composite path on the capped grid).
     tp_sum / sum_rows  the TP partial sums (Marko Staletovic's GLM-5.3 choice, glm53_flash_d_p/tt/common.py:
@@ -36,6 +36,26 @@ _RS_LINKS: dict = {}
 
 
 _DEALLOC = [ttnn.deallocate]
+
+HBAG_STATS = {"region": 0, "serial": 0}  # (diagnostic) hbag calls since load: on a gather sub-device or not
+_HBAG_SEEN: set = set()
+
+
+def hbag(t: ttnn.Tensor, dim: int, out: ttnn.Tensor, **kw) -> ttnn.Tensor:
+    """Every high_bw_all_gather of the model: ttnn.bringup.ds41.high_bw_all_gather(t, dim, out, **kw). A call on a
+    gather sub-device (``sub_core_grids`` given: tt/gather_hide.Split's column 11 on the Galaxy) sends and writes on
+    the NoC of HBAG_SEND_NOC (NB.1, read per call; the readers on the other NoC); every other call keeps the stock
+    NoCs. Bit-identical either way (a data move on another route)."""
+    kind = "region" if kw.get("sub_core_grids") is not None else "serial"
+    HBAG_STATS[kind] += 1
+    if kind == "region" and settings.get("HBAG_SEND_NOC") == "noc0":
+        kw["send_noc"] = 0
+    if (kind, kw.get("send_noc", 1)) not in _HBAG_SEEN:  # (diagnostic, once a process, kind and NoC)
+        _HBAG_SEEN.add((kind, kw.get("send_noc", 1)))
+        from loguru import logger
+
+        logger.info(f"[NB.1] first high_bw_all_gather call of kind {kind} (send_noc {kw.get('send_noc', 1)})")
+    return ttnn.bringup.ds41.high_bw_all_gather(t, dim, out, **kw)
 
 
 _PINNED: set = set()  # EXPERTS_XG_PINNED: buffer addresses of persistent tensors dealloc leaves alone
@@ -219,7 +239,7 @@ def _fits(t: ttnn.Tensor, dim: int) -> bool:
 def all_gather(
     t: ttnn.Tensor, dim: int, cluster_axis: int, out: ttnn.Tensor | None = None, site: str | None = None
 ) -> ttnn.Tensor:
-    """ttnn.all_gather(t, dim, cluster_axis) into DRAM (a data move, exact), on ttnn.experimental.high_bw_all_gather
+    """ttnn.all_gather(t, dim, cluster_axis) into DRAM (a data move, exact), on ttnn.bringup.ds41.high_bw_all_gather
     when its contract fits. Does not consume ``t``. ``site`` (HOST_ALLOC=on, P.15): the site's load-time output when one
     was reserved for this output spec (``reserve``; the result is then that buffer, which ``dealloc`` skips)."""
     mesh = t.device()
@@ -235,9 +255,7 @@ def all_gather(
     if out is None:  # (EXPERTS_XG_PINNED: the caller's persistent output)
         out = ttnn.allocate_tensor_on_device(ttnn.Shape(shape), t.dtype, t.layout, mesh, DRAM)
     s0, s1 = _sems(mesh, cluster_axis)  # (the axis's own pair: DS41-216)
-    res = ttnn.experimental.high_bw_all_gather(
-        t, dim, out, cluster_axis=cluster_axis, num_links=AG_LINKS, ready_semaphore=s0, data_valid_semaphore=s1
-    )
+    res = hbag(t, dim, out, cluster_axis=cluster_axis, num_links=AG_LINKS, ready_semaphore=s0, data_valid_semaphore=s1)
     # (a load-time output: the op returns a new wrapper of its buffer (DS41-149); hand back the kept object itself)
     return out if site is not None and id(out) in _KEEP else res
 

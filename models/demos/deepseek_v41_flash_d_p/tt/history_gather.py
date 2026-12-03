@@ -5,7 +5,7 @@
 the mesh every chunk into a persistent buffer per chip, allocated with the served compressed caches (load / state
 build) for their whole context and reused by every chunk, user (slot) and KV source.
 
-The gather is ONE stock ttnn.experimental.high_bw_all_gather straight from the source's served cache (the engine's
+The gather is ONE ttnn.bringup.ds41.high_bw_all_gather (tt/ccl.hbag; the stock op's fork, NB.1) straight from the source's served cache (the engine's
 ND-sharded [slots x layers, 1, rows, 512] tensor, tt/served.py): ``input_batch_index`` picks the (slot, layer) slab,
 ``gathered_dim_size`` = owners x L moves only each chip's first L local rows (the chunk periods a query of this chunk
 can reach), and every owner q lands at its FIXED slot [q R, q R + L) of the output, R = the slab's local rows
@@ -308,7 +308,7 @@ def _gather_full(ckv_cache, buf: HistoryBuffer, src, local_rows: int, owners: in
     kw = dict(sub or {})
     with _Traced("gather", ckv_cache):
         if src is not None:
-            ttnn.experimental.high_bw_all_gather(
+            ccl.hbag(
                 src,
                 2,
                 buf.tensor,
@@ -324,7 +324,7 @@ def _gather_full(ckv_cache, buf: HistoryBuffer, src, local_rows: int, owners: in
         # first (host metadata; a page copy whose source was the slab may have left one axis replicated, jazpur
         # 269a4a258a7, DS41-291)
         slab.tensor.update_tensor_topology(_topology(ckv_cache))
-        ttnn.experimental.high_bw_all_gather(
+        ccl.hbag(
             slab.tensor,
             2,
             buf.tensor,
@@ -430,7 +430,7 @@ def _tail_part(ckv_cache, buf: HistoryBuffer, h: int, local_rows: int, loc: Hist
 def _tail_gather(ckv_cache, buf: HistoryBuffer, part, small: HistoryBuffer, axis, sub: dict | None = None) -> None:
     s0, s1 = ccl._sems(buf.mesh, axis)
     with _Traced("tail", ckv_cache):
-        ttnn.experimental.high_bw_all_gather(
+        ccl.hbag(
             part,
             2,
             small.tensor,
@@ -640,7 +640,7 @@ def tails_gather(plans: list, x, small: HistoryBuffer, sub: dict | None = None) 
         assert small.rows == first[5] * M and small.view is not None and small.bfp4 == first[1].bfp4
     s0, s1 = ccl._sems(small.mesh, first[6])
     with _Traced("tail", first[0], -1):
-        ttnn.experimental.high_bw_all_gather(
+        ccl.hbag(
             x,
             2,
             small.tensor,

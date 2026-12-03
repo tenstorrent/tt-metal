@@ -1,0 +1,48 @@
+# ttnn.bringup.ds41.high_bw_all_gather
+
+Made for and tested with deepseek_v41_flash_d_p only (no other model calls it; one that needs it copies it).
+
+## Origin
+forked from stock TTNN `ttnn/cpp/ttnn/operations/experimental/high_bw_all_gather` @ `31ede48ef96f78f0daca0da7d6bae30504e9d0ae`. Entered as: a fork of the stock op.
+
+## What it does
+What `ttnn.experimental.high_bw_all_gather` does (the stock README: ttnn/cpp/ttnn/operations/experimental/high_bw_all_gather/README.md), plus
+`send_noc`: the NoC its senders and local-copy writers use. The readers take the other NoC, and the link workers are
+placed by hops on the senders' NoC to their Ethernet core. For link workers in a column far from the Ethernet row
+(deepseek_v41_flash_d_p's gather-hide sub-device, grid column 11 on the Galaxy): NoC0 sends fan out along the
+workers' rows, while the stock NoC1 sends funnel up that column and along the Ethernet row.
+
+## Consider it instead of
+`ttnn.experimental.high_bw_all_gather`, when its link workers sit far from the Ethernet row (a sub-device column) and
+the NoC route matters (`send_noc=0`). With `send_noc=1` it is the stock op.
+
+## Options
+- `send_noc` (default 1): 1 = senders and local-copy writers on NoC1, readers on NoC0, placement by NoC1 hops (stock);
+  0 = senders and writers on NoC0, readers on NoC1, placement by NoC0 hops. Hashed. The output is the same either way.
+- Every other argument is the stock op's, limited to the ones deepseek_v41_flash_d_p passes (cluster_axis,
+  subdevice_id, sub_core_grids, num_links, input_batch_index, gathered_dim_size, ready_semaphore,
+  data_valid_semaphore).
+
+## Measured
+Op level: models/demos/deepseek_v41_flash_d_p/tests/test_hbag_send_noc.py (8x4 Galaxy, the gather sub-device = grid
+column 11, both NoCs; see BREADCRUMBS NB.1). Model level: results/NB.1_report.md (the orchestrator's A/B).
+
+## Limits
+The stock op's limits. The trace-safe metadata tensors (`input_batch_index_tensor`, `gathered_prefix_tensor`) and
+`full_mesh_outer_axis` are not in the Python API. They stay in the device operation at their stock defaults.
+`send_noc=0` is tested on the Galaxy 8x4 only. The source-test baseline (tests/source.yaml) is not recorded yet.
+
+## How to call
+```
+ttnn.bringup.ds41.high_bw_all_gather(x, 2, out, cluster_axis=None, ready_semaphore=s0, data_valid_semaphore=s1,
+                                     subdevice_id=ttnn.SubDeviceId(1), sub_core_grids=col11, send_noc=0)
+```
+Model caller: models/demos/deepseek_v41_flash_d_p/tt/ccl.py `hbag` (HBAG_SEND_NOC). Test:
+models/demos/deepseek_v41_flash_d_p/tests/test_hbag_send_noc.py.
+
+## Used by
+deepseek_v41_flash_d_p (NB.1): every high_bw_all_gather of the model (tt/ccl.hbag); `send_noc` only on the gather-hide
+sub-device calls, per HBAG_SEND_NOC.
+
+## History
+CHANGELOG.md

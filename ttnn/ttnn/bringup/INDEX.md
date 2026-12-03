@@ -93,6 +93,8 @@ first op; each entry as in the legacy list, its folder `<ns>/<op>`. This section
   Consider instead of: ttnn.experimental.ring_indexer_score_dsa; ttnn.all_gather + ttnn.experimental.indexer_score_dsa; strided ttnn.slice + ttnn.maximum block pools. -> ds41/indexer_score/README.md
 - `ttnn.bringup.ds41.moe_block.moe_head`, `sparse_dispatch_2d`, `routed_experts_combine`, `moe_tail`, `flat_routed_expert`, `moe_block_plan`, `moe_block_arena_spec`, `MoEBlockResources`, `pinned_memory_limit` (ds41/moe_block; Python block models/demos/deepseek_v41_flash_d_p/tt/moe_block/moe_block.py, weight prep ds41/host/moe_weights.py): main's MoE block (synced to origin/main df3639eede3 by P1.7) plus split rows (a token row in two fabric packets below a row's payload). Options: weights_nk, x_min_piece_bytes, down_banks_nearest; MoEBlockConfig.shared_scatter_columns and router_canonical_sum (a token row's bits independent of its TP chip, PB.7). No core cap of its own (main's plans keep matmul cores <= 110). Moved from the legacy moe_block_ttnn (deleted) by DS.4.
   Consider instead of: ttnn.experimental.moe_block (no options). -> ds41/moe_block/README.md
+- `ttnn.bringup.ds41.high_bw_all_gather` (ds41/high_bw_all_gather): the stock all-gather (@ 31ede48ef96) with `send_noc` (the senders' / local-copy writers' NoC, readers on the other, link workers placed by its hops; default 1 = stock), Python API cleaned to the model's arguments. NB.1: the gather-hide calls on grid column 11 (HBAG_SEND_NOC).
+  Consider instead of: ttnn.experimental.high_bw_all_gather. -> ds41/high_bw_all_gather/README.md
 
 ## Retired forks
 

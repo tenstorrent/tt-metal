@@ -2585,3 +2585,142 @@ tasks:
   brief:
     prior_work: VF.2, CC.1P
     details: Gate only. A failure goes to the overseer.
+- id: NB.1
+  title: 'OWNER 2026-12-03 perf: high_bw_all_gather on the column-11 workers (gather-hide regions) sends and writes its local copy on NOC0 instead of NOC1 (A/B alone, 8x1k at 50k / 1M)'
+  step: perf
+  role: perf
+  device: true
+  ab_mode: full
+  ab_rungs:
+  - last
+  ab:
+    env:
+      HBAG_SEND_NOC: noc1
+    change:
+      HBAG_SEND_NOC: noc0
+  deps:
+  - DS.Z8
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/REMOVED.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/hooks.py
+  - models/demos/deepseek_v41_flash_d_p/bringup/results/fork_calls.json
+  - models/demos/deepseek_v41_flash_d_p/tt
+  - models/demos/deepseek_v41_flash_d_p/tests
+  - ttnn/ttnn/bringup
+  - ttnn/cpp/ttnn/operations
+  - ttnn/cpp/ttnn-nanobind
+  - tests/ttnn/unit_tests/operations
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/NB.1_report.md
+  gate:
+    cmd: BRINGUP_CHUNK=8192 CROSS_LABEL=bt_nb1_8192 CROSS_REF_LABEL=bt_ds4_8192 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py && BRINGUP_CHUNK=8192
+      DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on
+      DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=51200,1024000 LADDER_CASES=8x1k scripts/run_safe_pytest.sh
+      --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+    metrics:
+      cross_branch_mismatch_*: == 0
+      cross_branch_repeat_mismatch_*: == 0
+      cross_branch_compared_*: '> 0'
+      ladder_lanes8x1k_tok_s_p*: '> 0'
+      ladder_lanes8x1k_resumed_wall_ms_p*: '> 0'
+  brief:
+    prior_work: results/DS.4_report.md (the ds41 tree); results/GE.1_report.md section 4; known_issues DS41-286, DS41-337; ttnn/ttnn/operations/examples/noc_placement/README.md
+    details: 'OWNER 2026-12-03: decoupled NOC A/Bs on the column-11 port cores (each alone, so each gain is its own), measured only at the worst case: 8x1k packed at 51,200 and 1,024,000, steady AND resumed.
+      Evidence: the NOC investigation (noc_placement example rules: NOC0 routes east then south, NOC1 north then west; from a column of ports NOC1 sends funnel up column 11 and along the Ethernet row, NOC0
+      sends fan out along their rows; the default pairing reads NOC0 / writes NOC1 is the slow one for a column; P.73 / DS41-286 and PB.6L / DS41-337: hbag on column 11 1.6-2.4x slower than serial / row
+      0, GE.1: the gather engine sending on NOC0 from the same column only ~6 % off row 0). Add the switch to tt/settings.py with today''s value as the default, read per call (bringup/hooks.py batch_call_settings
+      + batch_call_apply snapshot refresh), so both A/B sides share one model load. A NOC flip moves data on another route, never changes values: the gate checks bit identity at 8192 vs the DS.4P reference.
+      Report results/NB.1_report.md: the A/B table (wall and device ms, steady / resumed, both positions) and the device time of the op that changed. Run only the tests you add and the model-level checks;
+      no fork regression suites.
+
+      THIS TASK: high_bw_all_gather (stock ttnn.experimental op, used by DS41 in gather-hide regions with workers on column 11) is forked into ttnn/ttnn/bringup/ds41/high_bw_all_gather (fork_op.py --model
+      ds41, cleaned to DS41''s calls) and the model switched to it; then an option for the sender and the local-copy writer kernels'' NOC (high_bw_all_gather_fabric_factory.cpp:941-943 and :956-958 today
+      NOC1; the worker choice by NOC1 hops at :595-607 must follow the NOC actually used). Setting HBAG_SEND_NOC (noc1 | noc0), default noc1 (today).'
+- id: NB.2
+  title: 'OWNER 2026-12-03 perf: mhc_post''s feed port cores (column 11) read on NOC1 and send on NOC0 (swapped; A/B alone, 8x1k at 50k / 1M)'
+  step: perf
+  role: perf
+  device: true
+  ab_mode: full
+  ab_rungs:
+  - last
+  ab:
+    env:
+      FFN_FEED_NOC: default
+    change:
+      FFN_FEED_NOC: swapped
+  deps:
+  - NB.1
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/REMOVED.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/hooks.py
+  - models/demos/deepseek_v41_flash_d_p/bringup/results/fork_calls.json
+  - models/demos/deepseek_v41_flash_d_p/tt
+  - models/demos/deepseek_v41_flash_d_p/tests
+  - ttnn/ttnn/bringup
+  - ttnn/cpp/ttnn/operations
+  - ttnn/cpp/ttnn-nanobind
+  - tests/ttnn/unit_tests/operations
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/NB.2_report.md
+  gate:
+    cmd: BRINGUP_CHUNK=8192 CROSS_LABEL=bt_nb2_8192 CROSS_REF_LABEL=bt_ds4_8192 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py && BRINGUP_CHUNK=8192
+      DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on
+      DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=51200,1024000 LADDER_CASES=8x1k scripts/run_safe_pytest.sh
+      --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+    metrics:
+      cross_branch_mismatch_*: == 0
+      cross_branch_repeat_mismatch_*: == 0
+      cross_branch_compared_*: '> 0'
+      ladder_lanes8x1k_tok_s_p*: '> 0'
+      ladder_lanes8x1k_resumed_wall_ms_p*: '> 0'
+  brief:
+    prior_work: results/DS.4_report.md (the ds41 tree); results/GE.1_report.md section 4; known_issues DS41-286, DS41-337; ttnn/ttnn/operations/examples/noc_placement/README.md
+    details: 'OWNER 2026-12-03: decoupled NOC A/Bs on the column-11 port cores (each alone, so each gain is its own), measured only at the worst case: 8x1k packed at 51,200 and 1,024,000, steady AND resumed.
+      Evidence: the NOC investigation (noc_placement example rules: NOC0 routes east then south, NOC1 north then west; from a column of ports NOC1 sends funnel up column 11 and along the Ethernet row, NOC0
+      sends fan out along their rows; the default pairing reads NOC0 / writes NOC1 is the slow one for a column; P.73 / DS41-286 and PB.6L / DS41-337: hbag on column 11 1.6-2.4x slower than serial / row
+      0, GE.1: the gather engine sending on NOC0 from the same column only ~6 % off row 0). Add the switch to tt/settings.py with today''s value as the default, read per call (bringup/hooks.py batch_call_settings
+      + batch_call_apply snapshot refresh), so both A/B sides share one model load. A NOC flip moves data on another route, never changes values: the gate checks bit identity at 8192 vs the DS.4P reference.
+      Report results/NB.2_report.md: the A/B table (wall and device ms, steady / resumed, both positions) and the device time of the op that changed. Run only the tests you add and the model-level checks;
+      no fork regression suites.
+
+      THIS TASK: ttnn.bringup.ds41.mhc_post: an option for the feed ports'' NOC pairing (mhc_post_stats_program_factory.cpp:389 reader NOC0, :391 sender NOC1 today) -> reader NOC1, sender NOC0. Setting
+      FFN_FEED_NOC (default | swapped), default default (today).'
+- id: PK.1
+  title: 'OWNER 2026-12-03: why is the packed path with ONE segment (1x8k) 2-4 ms a chunk slower than one 8192 request on the single path? Op-by-op device profile + host, every ms attributed, 4x2k checked
+    too; report and proposed packed-path fixes (investigation, no model change)'
+  step: perf
+  role: fix
+  precheck: false
+  device: true
+  ab_mode: none
+  deps:
+  - NB.2
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PK.1_report.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/tests/perf
+  gate:
+    cmd: scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/selftest/test_fork_scope.py
+    metrics: {}
+  brief:
+    prior_work: 'results/PL.3.json (ladder_lanes1x8k_* vs steady_* sections at every position); results/CC.1_report.md (the packed core audit: ops inside gather-hide regions); tests/perf/test_core_audit.py
+      and the profiler (testing/profiler.py op mode); known_issues on gather-hide (DS41-382), GE.1 / GZ.1 / GH.1 / PK8.x reports'
+    details: 'OWNER 2026-12-03, verbatim above. Measured (PL.3, 8192 chunk, layers 0-20, steady): one 8192 request on the single path 88.8 ms wall / 79.4 ms device at 51,200 and 111.5 / 101.8 at 1,024,000;
+      the same 8192 tokens as ONE segment on the packed path (1x8k) 91.9 / 81.6 and 115.8 / 106.2: +2.2 ms device at 50k, +4.4 at 1M, host exposed +0.9. The two paths label sections differently (packed:
+      indexer_topk 5.7-6.5 ms vs 0.6-0.7, q_a 28-48 ms holding attention, engram_rows 4.6 vs 1.7 at 1M), so section totals do not explain it.
+
+      INVESTIGATE THE PACKED PATH AS IT IS (do not propose routing one segment to the single path as the answer). On the resident runner, one model load at 8192 with the packed switches (PL.3''s env), profile
+      op by op (every program, the device profiler''s per-op time on the slowest chip, plus host exposed and the host cProfile) for: single 8192 vs 1x8k, steady AND resumed, at 51,200 and 1,024,000; then
+      4x2k at the same positions to show which overheads repeat per segment. Match ops across the two paths (same op, same layer) and attribute EVERY ms of the difference to named ops / launches. For each
+      item say: inherent to multi-segment handling (with the reason), or a defect / missed optimisation (e.g. a gather-hide region whose gather is not hidden or serialises, work squeezed onto the 11 x 10
+      compute sub-device that the single path runs on 12 x 10, a slower top-k / block-select route, per-segment engram rows at long context, extra launches or syncs, a single-path optimisation such as GS.1''s
+      gather engine the packed path lacks). Check whether the same overhead inflates every packing (2x4k, 4x2k, 8x1k).
+
+      Report results/PK.1_report.md: the op-by-op table (single vs 1x8k vs 4x2k, ms), the attribution of the difference, and a ranked list of proposed packed-path fixes with the expected saving per chunk
+      and the risk. No model code change in this task (probe scripts under tests/perf are fine). Each fix becomes its own perf task after the owner reads the report.'
