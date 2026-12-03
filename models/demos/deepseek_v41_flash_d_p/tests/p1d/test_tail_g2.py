@@ -182,7 +182,7 @@ def test_tail_g2(mesh_device, monkeypatch):
             for L, a in attns.items()
         }
 
-    def request(which, n, tokens, timed=False):
+    def request(which, n, tokens, timed=False, want_logits=True):
         use(which)
         for a in attns.values():  # (prev_cs re-initialised: the request writes the user's row)
             ttnn.copy(cs_tensor(), a.prev_cs)
@@ -213,7 +213,9 @@ def test_tail_g2(mesh_device, monkeypatch):
 
         tail.finish = finish
         try:
-            tok, row, plan = PT.run_request(model, st, tokens, n, tail, user=USER, want_logits=True, on_chunk=on_chunk)
+            tok, row, plan = PT.run_request(
+                model, st, tokens, n, tail, user=USER, want_logits=want_logits, on_chunk=on_chunk
+            )
         finally:
             tail.finish = orig
         model.sync()
@@ -222,9 +224,10 @@ def test_tail_g2(mesh_device, monkeypatch):
         return dict(tok=tok, row=row, plan=plan, wall=wall, fin=fin.get("ms"), times=times)
 
     g = torch.Generator().manual_seed(1357)
-    if MODE == "mock":
+    if MODE == "mock":  # (a mock device holds no data: the first token's read-back returns zeros, no host logits)
+        monkeypatch.setattr(ttnn, "to_torch", lambda t, *a, **k: torch.zeros([int(x) for x in t.shape]))
         for n in NS:
-            request("rel7", n, torch.randint(100, 120000, (n,), generator=g, dtype=torch.int64))
+            request("rel7", n, torch.randint(100, 120000, (n,), generator=g, dtype=torch.int64), want_logits=False)
         res["result"] = "BUILD_OK"
         logger.info(f"TAILG2_RESULT {rid}: BUILD_OK (mock)")
         json.dump(res, open(os.path.join(OUT, f"tail_g2_{rid}.json"), "w"), indent=1, default=str)
