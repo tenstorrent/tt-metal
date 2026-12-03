@@ -193,12 +193,12 @@ def test_fl2va_conditioning_rows_proxy(mesh_device, dtype):
         rows_reference = encode_keyframes([image], reference._encode_clip, latents_mean, latents_std)
 
     assert rows_device.shape == rows_reference.shape, f"{rows_device.shape} vs {rows_reference.shape}"
-    _assert_same(rows_reference, rows_device, pcc=0.99)
     # Gain: the least-squares slope of the device rows on the reference's. A slope under 1 opens a clip darker than
     # its start picture, and PCC does not see it. The bound holds float32 only: bfloat16 reads under it.
     cov = torch.cov(torch.stack([rows_reference.flatten().double(), rows_device.flatten().double()]))
     gain = float(cov[0, 1] / cov[0, 0])
     logger.info(f"fl2va conditioning rows gain: {gain:.4f}")
+    _assert_same(rows_reference, rows_device, pcc=0.99)
     if dtype == ttnn.float32:
         assert gain >= FL2VA_FP32_MIN_GAIN, f"float32 encoder gain {gain:.4f} under {FL2VA_FP32_MIN_GAIN}"
 
