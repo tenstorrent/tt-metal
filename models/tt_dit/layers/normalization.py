@@ -949,8 +949,14 @@ class DistributedGroupNorm(Module):
         ]
         return torch.cat(torch_sharded_lst, dim=0)
 
-    def forward(self, x: ttnn.Tensor, num_out_blocks=-1, compute_kernel_config=None) -> ttnn.Tensor:
+    def forward(
+        self, x: ttnn.Tensor, num_out_blocks=-1, compute_kernel_config=None, *, padded_to_real_ratio: float = 1.0
+    ) -> ttnn.Tensor:
+        """`padded_to_real_ratio` is for input whose spatial extent the caller
+        padded with zeros: the padded / real element count over the whole mesh.
+        The statistics then leave the zeros out. It needs the fused path."""
         if self.inner is not None:
+            assert padded_to_real_ratio == 1.0, "padded_to_real_ratio needs the fused path (cluster_axis is not None)"
             out = self.inner.forward(x, num_out_blocks=num_out_blocks, compute_kernel_config=compute_kernel_config)
             return _apply_activation_fn(out, self.activation_fn)
 
@@ -1007,6 +1013,7 @@ class DistributedGroupNorm(Module):
             # The op exchanges over the second axis with the second of the two
             # semaphores.
             second_cluster_axis=self.second_cluster_axis,
+            padded_to_real_ratio=padded_to_real_ratio,
         )
         out = out.reshape([batch_size, height, width, channels])
         # No-op when the activation was consumed into the op above.
