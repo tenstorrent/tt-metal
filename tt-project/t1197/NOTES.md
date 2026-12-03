@@ -318,3 +318,13 @@ R4. Then the 'Next step' list below (step 0 first).
   `chains/seq.log`'s tail and `chains/v1nm025hf.results`; a row still held for room is handed back `waiting` with a
   new deadline and a `ttp note`; a row that ended at its cap is reported not rendered, and the note to sulphur
   still goes with five rows read and that one named as not rendered.
+- Room, 08:36 PST: removed `/home/smarton/fasth3/data/t1123/jit/tt-metal-cache721253017192913126` (an older
+  build's kernel cache, under 3 G, 17,180 files, no file read or written since 11-30 15:11 PST by atime on a
+  relatime mount: none of this task's jobs used it). The cache the jobs use, `jit/tt-metal-cache13535927564808533182`
+  (5 G, written by job 450 at 08:16 PST), stays. /home after it: 364.3 G free (373,078 M), 365 G as the gate
+  counts. Nothing else of this task can go: `h3-layout/v1nm025` (62 G) is the hf rebuild's input, the rest is
+  under 1 G each. The row needs about 8 G more room from other tasks (the coordinator's disk pass).
+- The sequence script itself posts the 2-hourly `ttp note` and the obligation progress for o408, o423, o379 every
+  90 ticks (last 08:35 PST), so a wait needs no model wake for them while `seq1197d` runs.
+- Handed off `waiting` at 08:40 PST with `retry_when` `bash tt-project/t1197/wait1197.sh 1796330000 hf`
+  (deadline 12:33 PST 12-03).
