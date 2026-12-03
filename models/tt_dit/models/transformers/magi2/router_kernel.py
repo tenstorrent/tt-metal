@@ -38,19 +38,22 @@ CB_BIAS, CB_OUT2 = 5, 17
 # element in the same order (bit-identical). MAGI2_ROUTER_SFPI=1; toggled by the pass test's A/B ("rsfpi").
 # "compact" (MAGI2_ROUTER_SFPI=compact): the data-movement kernels write compact operand tiles (4 steps per tile,
 # each SFPU plane holding its broadcast operand) unpacked as they are, instead of 2 + rows broadcast unpacks per
-# step; the same arithmetic. A/B "rcompact".
-SFPI = {"on": os.environ.get("MAGI2_ROUTER_SFPI", "0") in ("1", "compact"),
-        "compact": os.environ.get("MAGI2_ROUTER_SFPI", "0") == "compact", "diag": 0,
+# step; the same arithmetic. A/B "rcompact" (rejected: 2.5x slower, the DM kernels' replication).
+# Default on: SFPI + DMB + GC + XB16 (A/B "rgc"): 252698 same-job alternated, CFG step 0.4357 -> 0.4260 s and
+# 0.4364 -> 0.4240 s, outputs bit-identical, the a36 first-call self-checks bitwise at 928 / 960 / 1888 rows; the
+# router kernel alone (test_router_sfpi) 1072 -> 648 us at 1888 rows, 640 -> 432 us at 928. "0" = the tile calls.
+SFPI = {"on": os.environ.get("MAGI2_ROUTER_SFPI", "1") in ("1", "compact"),
+        "compact": os.environ.get("MAGI2_ROUTER_SFPI", "1") == "compact", "diag": 0,
         # "dmb" (MAGI2_ROUTER_DMB=1): the pair kernels' data-movement loops with their L1 loads batched before the
         # stores (the kernel is data-movement bound: test_router_sfpi RT_DIAG); data movement only. A/B "rdmb".
-        "dmb": os.environ.get("MAGI2_ROUTER_DMB", "0") == "1",
+        "dmb": os.environ.get("MAGI2_ROUTER_DMB", "1") == "1",
         # "b4" (MAGI2_ROUTER_B4=1, with "on"): 4 steps per circular-buffer transaction (16 source pages)
         "b4": os.environ.get("MAGI2_ROUTER_B4", "0") == "1",
         # "gc" (MAGI2_ROUTER_GC=1, with "on"): g from compact tiles precomputed once per gate tensor (_g_compact: 4
         # steps per tile, one unpack instead of 8 ROW-broadcast unpacks), x by COLUMN broadcast per step. A/B "rgc".
-        "gc": os.environ.get("MAGI2_ROUTER_GC", "0") == "1",
+        "gc": os.environ.get("MAGI2_ROUTER_GC", "1") == "1",
         # "xb16" (MAGI2_ROUTER_XB16=1, with "gc"): the x broadcast sources as bf16 tiles (exact widening in the dest)
-        "xb16": os.environ.get("MAGI2_ROUTER_XB16", "0") == "1"}  # fmt: skip
+        "xb16": os.environ.get("MAGI2_ROUTER_XB16", "1") == "1"}  # fmt: skip
 _GC: dict = {}  # id(gate) -> (gate, compact tensor)
 
 

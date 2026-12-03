@@ -90,8 +90,10 @@ _NARROW_L1 = 640 << 10  # CB budget per core of a narrow config
 # (0.555 -> 0.604 s per CFG pass) and only ~7 ms faster traced (job 251288); tests at the bars with it on.
 MMRS = {"on": os.environ.get("MAGI2_MMRS", "0") == "1"}
 # The all-gathers of the TP all-reduce and of the MoE rows with tt_dit's row-count hyperparameters (more workers per
-# link, chunked syncs) instead of the op defaults: no gain (job 251199), off; MAGI2_CCL_HYPER=1. Data movement only.
-CCL_HYPER = {"on": os.environ.get("MAGI2_CCL_HYPER", "0") == "1"}
+# link, chunked syncs) instead of the op defaults: no gain (job 251199) with the old reduce-scatter; with
+# ttnn.reduce_scatter (CCL_OPS rs) on by default (a38): TP all-reduce 235 -> 218 us traced at 1888 rows (shared host),
+# CFG step 0.4239 -> 0.4225 s same job (252698), bit-identical. MAGI2_CCL_HYPER=0 for the op defaults.
+CCL_HYPER = {"on": os.environ.get("MAGI2_CCL_HYPER", "1") == "1"}
 # a38: the reduce-scatters / all-gathers of the TP all-reduce and of the MoE rows (bf16) as ttnn.reduce_scatter /
 # ttnn.all_gather instead of the experimental *_async ops through the CCLManager. The same ring kernels; the
 # reduce-scatter stages through an input-shaped tiled intermediate (the async op without persistent buffers takes the
