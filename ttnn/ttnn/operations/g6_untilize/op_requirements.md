@@ -56,3 +56,18 @@ threshold is lifted for this op or the model trace becomes the measurement:
 - `rows × tile_cols` split (knob-turn)
 - fused single-kernel gather+store
 - rectangle aspect / origin (`noc_placement`)
+
+### [ ] Refinement 1 — g6_untilize answers every ttnn.untilize call itself (no native fallback)
+
+**Type**: feature
+
+**Goal**: `g6_untilize` must take every call that ttnn's own unit tests make to `ttnn.untilize` and return what `ttnn.untilize` returns (values, shape, padded shape, dtype, layout, memory config, tensor topology), with its own program(s), and never by running `ttnn.untilize` or another native ttnn op. The first measurement (run r19, native fallback switched off) found 981 of 981 calls refused, in 96 different reasons; they are listed with their counts in `ttnn_unit_test_refusals.md` in this op's folder. Today the public `g6_untilize` entry point only looks complete because it falls back to `ttnn.untilize` when its strict entry point (`_g6_untilize_strict`) refuses.
+
+**Task**: read `ttnn_unit_test_refusals.md` and ttnn's tests for the op (`tests/ttnn/unit_tests/operations/**/test_*untilize*.py` and every other test that calls `ttnn.untilize`), then widen the op until none of those calls is refused: every dtype, layout, rank, shape, memory placement (interleaved, sharded, DRAM, L1), argument and keyword form that ttnn's tests use. Widen SUPPORTED in the contract and the golden suite (cases that are expected refusals today become supported cases with bit-exact or tolerance checks as ttnn's tests do). Where ttnn returns a view or the input itself (no device program), return the same. Keep every case that is faster than stock faster than stock; a new path must be as fast as stock or faster on the production scenarios of the models, and the flagged perf case must not regress. Then remove the native fallback: the public `g6_untilize` is the strict entry point (delete `NATIVE_FALLBACK`, `FALLBACK_CALLS` and the `ttnn.untilize` call).
+
+**Done when**:
+- A new unit test `test_g6_untilize_ttnn_calls.py` replays every call form of `ttnn_unit_test_refusals.md` (shape, dtype, layout, memory config, arguments) and compares with `ttnn.untilize` run on the same input; it fails before the change and passes after.
+- The golden suite and the unit tests of `g6_untilize` pass on healthy chips (reset the chips first).
+- The module has no fallback: `grep -n "ttnn\.untilize(" ttnn/ttnn/operations/g6_untilize/*.py` finds no call of the native op, and `NATIVE_FALLBACK` is gone.
+- ttnn's own unit tests that call `ttnn.untilize` pass with the shim that switches `ttnn.untilize` to `g6_untilize` and every call is answered by `g6_untilize` (the shim counts refusals; zero allowed).
+- The A/B against stock on the production scenarios shows no case that was faster before and is slower now; list the cases that tie or lose in the changelog.
