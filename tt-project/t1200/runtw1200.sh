@@ -100,7 +100,9 @@ echo "T1200 $VAR: switches $SW"
 timeout --foreground -k 10 $((left - 5)) python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider \
   --timeout=$((left - 15)) "$DRV" -k test_t1200 2>&1 | tee run.last.log | tee -a run.log
 prc=${PIPESTATUS[0]}
-ok=0; grep -aqE '(^|[^0-9])1 passed' run.last.log && ! grep -aqE '[0-9]+ (failed|error|skipped)' run.last.log && [ $prc = 0 ] && ok=1
+# only pytest's own summary line counts: ltx-rt's cache load prints 'split load ... 0 failed' (blx04 job 475 exited 6 on it)
+sumline=$(grep -aE '^=+ .*(passed|failed|error|skipped|no tests ran).* =+$' run.last.log | tail -1)
+ok=0; echo "$sumline" | grep -qE '(^|[^0-9])1 passed' && ! echo "$sumline" | grep -qE '[0-9]+ (failed|errors?|skipped)' && [ $prc = 0 ] && ok=1
 echo "T1200 $VAR: pytest rc $prc ok $ok records $(ls $O/*.json 2>/dev/null | grep -c .) states $(ls $O/*.fwd??.npy 2>/dev/null | grep -c .) done $([ -e $O/done ] && echo yes || echo no) stopped $(cat $O/stopped 2>/dev/null | cut -c1-160)"
 if [ $ok = 1 ] && [ -e $O/done ]; then echo "T1200_EXIT=0"; exit 0; fi
 # pytest's own timeout cutting the one test is out of time too (new kernels compiled long; they stay in $JIT)
