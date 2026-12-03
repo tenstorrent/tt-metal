@@ -15,9 +15,8 @@
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "ckernel_globals.h"
-#include "ckernel_mutex_guard.h" // not used here: kept for production-copy headers that include llk_pack_common.h
 #include "ckernel_ops.h"
-#include "cpack_common.h" // types, constants and pure helpers only; no production instruction path is called
+#include "cpack_common.h" // types, constants and pure helpers only; none of its instruction-issuing helpers is called
 #include "hal/cfg.h"
 #include "hal/counters/adc.h"
 #include "hal/nop.h"
@@ -51,8 +50,6 @@ template <bool enable = true>
 class [[nodiscard]] AdcMutexGuard final
 {
 public:
-    static_assert(ckernel::mutex::THREAD2_ADC == 3, "THREAD2_ADC must map to hal::sync::Mutex::M3");
-
     AdcMutexGuard() noexcept
     {
         if constexpr (enable)
@@ -113,7 +110,7 @@ inline void set_packer_strides(const std::uint32_t pack_src_format, const std::u
     hal::nop::thread();
 }
 
-// Compile-time form of production's reconfigure_packer_l1_acc(pack_l1_acc); the only caller passes 0.
+// Compile-time form of reconfigure_packer_l1_acc(pack_l1_acc); the only caller passes 0.
 template <std::uint32_t pack_l1_acc>
 inline void reconfigure_packer_l1_acc()
 {
@@ -128,7 +125,7 @@ inline void reconfigure_packer_l1_acc()
 #endif
 }
 
-// Production reconfigure_packer_l1_acc(pack_l1_acc) with a runtime value (_llk_pack_reconfig_l1_acc_).
+// reconfigure_packer_l1_acc with a runtime value (_llk_pack_reconfig_l1_acc_).
 inline void reconfigure_packer_l1_acc(const std::uint32_t pack_l1_acc)
 {
     constexpr auto R1 = cfg::Thcon[cfg::Reg1];
@@ -167,7 +164,14 @@ inline void reconfigure_exp_threshold(const std::uint32_t pack_dst_format)
         if (IS_BFP_A_FORMAT(pack_dst_format))
         {
             // After early format conversion the exponent is EXP_B; packing to BFP-A uses EXP_A.
-            // Zero out values too small to represent in EXP_A (EXP_B < 113).
+            // Zero out values too small to represent in EXP_A.
+            //
+            // For a given EXP_B number to be representable in EXP_A, it must satisfy:
+            // EXP_BIAS_B = 127, EXP_BIAS_A = 15, and EXP_MIN_A = 1 - EXP_BIAS_A = -14
+            //   EXP_B - EXP_BIAS_B >= EXP_MIN_A
+            //   EXP_B - 127 >= -14
+            //   EXP_B >= 113
+            // The packer compares against threshold 113 and forces datums with EXP_B < 113 to zero.
             enable    = true;
             threshold = 113;
         }
@@ -390,7 +394,7 @@ __attribute__((noinline)) inline void reconfig_packer_data_format(
 
     // Read_int8 is what makes an Int8/UInt8 pack read 16-bit Dest datums as 8-bit integers, so a
     // reconfig onto or away from Int8/UInt8 must write it like the full configure does: the RMW
-    // covers every dest_rd_ctrl field (one grouped RMWCIB, as production's combined mask).
+    // covers every dest_rd_ctrl field (one grouped RMWCIB).
     cfg::write<cfg::Access::TensixCfgUnit>(
         cfg::set<cfg::PckDestRdCtrl::Read_32b_data, cfg::Sec::S0>(read_32b_data),
         cfg::set<cfg::PckDestRdCtrl::Read_unsigned, cfg::Sec::S0>(read_unsigned),
