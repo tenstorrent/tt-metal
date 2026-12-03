@@ -4,6 +4,61 @@ Folder: `/home/smarton/fasth3/data`. Measure: the disk check's own, `timeout 120
 The check refused submits above 1150 G at the time of the clean-up; its line is 1300 G since later on 12-02.
 The check and its line were not touched.
 
+## Run of 18:01-18:10 PST 12-02 (updates of 17:38 and 17:51 PST): nothing qualified, nothing deleted, 508 G free
+
+Order: one pass now; free weight-cache leaves of finished tasks that no open task names, oldest first, until
+/home has 560 G free; if nothing qualifies, delete nothing and list the leaves.
+
+| time (PST) | /home free by `df -BG /home` |
+|---|---|
+| 18:01 | 502 G |
+| 18:03:52 | 501 G |
+| 18:06:23 | 508 G |
+
+Deleted: nothing. 560 G not reached (52 G missing). Free room is above 400 G, so no chat post.
+
+Scan of this run: `wc-1202-1805/` (`leaves.raw`: `du -d 4` of every real `t*/dit_cache*` folder, one folder a call,
+18:02 PST; `open-ids.txt`: the 68 non-terminal tasks (4 running, 62 queued, 1 review, 1 changes_needed);
+`links-open.raw`: links from their data folders into t772, t807, t940, t828; `grep-open.raw`: their task folders'
+files naming those; `grow-du.tsv`, `grow-new.tsv`: folder sizes and files over 200 M written in the last 90 min).
+Scripts: `leaves1147.sh`, `names1147.sh`, `grow1147.sh` (all read only).
+
+### Every real weight-cache leaf of 1 G or more (18:02 PST), 382 G in all
+
+| leaf | size | whose | who names it, why it stays |
+|---|---|---|---|
+| `t1060/dit_cache`: fl2v_turbo transformer 62.1 G, text_encoder 46.9 G, vae_decoder 4.6 G | 114.1 G | task #1060 (done) | never-touch list |
+| `t1123/dit_cache-v1n` (fl2v_turbo transformer leaf, created 15:53 PST) | 62.1 G | open task #1123, its own | row v1nlx is running (broker job 314 queued); `tt-project/t1123/seq1123s.sh` removes it itself once the row's clips are exported |
+| `t1177/dit_cache-main-s3lx` (fl2v_turbo transformer leaf, created 16:09 PST) | 62.1 G | open task #1177, its own | its job 305 ended completed, exit 0, at 18:02 PST and the clip `s3lx-ex4s-10-f4-e-s44.mp4` is exported; its scripts show no clean-up of the leaf; a folder numbered above 1122, so only task #1177 frees it |
+| `t772/dit_cache/all` fl2v_turbo transformer leaf | 62.1 G | task #772 (failed) | links from the data folders of open tasks #1123 (`prep1123.sh` line 20) and #1160 (running) |
+| `t772/dit_cache/all` vae_decoder, the same blocks as `t828/dit_cache`'s (hard links) | 4.6 G | tasks #772, #828 | links from open tasks #1123, #1160, #1168, #1183, #925 |
+| `t807/dit_cache` comfy_pruned_v1t leaf | 38.6 G | task #807 (done) | links from open tasks #1123, #1160, #1168 (job 315 queued), #890, #901; named in `tt-project/t1180/run1180.sh` |
+| `t940/dit_cache` comfy_pruned_v1nm leaf | 38.6 G | task #940 (done) | never-touch list only: no link from any open task's data folder, no open task's file names it |
+
+Gone since the 14:55 PST table, freed by their own tasks: t1140's caches (100.5 G) and t1123's `dit_cache-s3m025`
+(124 G). The other `tN/dit_cache*` folders hold only links into the stores above.
+
+### What grew since 16:30 PST
+
+Tasks #1177 and #1123 each built a 62 G fl2v_turbo leaf (155 and 154 files over 200 M). Folder sizes at 18:03 PST:
+t1123 132 G (dit_cache-v1n 63, h3-layout 62, jit 8), t1177 66 G (dit_cache-main-s3lx 63, jit-main 4), shared 78 G,
+t1125 71 G, t1165 17 G (all jit; task #1165 is done), t1140 12 G, t1143 10 G, t1161 7 G, t1160, t1168 and t1183 5 G
+each, t1151 2 G; data/t1176, t1182 and t1159 do not exist. Task #1183's job 307 is running with
+`TT_DIT_CACHE_DIR=$R/dit_cache` (its script builds a 63 G leaf only with 450 G or more free). Task #1123 has three
+rows still to do (v1nhf, v1nm025lx, v1nm025hf).
+
+Broker at 18:02 PST: running 307 (task #1183); queued 309 (another project), 314 (task #1123), 315 (task #1168).
+
+### What could still go
+
+- At the 21:00 PST JIT pass (`jit1147.sh`): `t1115/jit`, 11.9 G. No open task's file names t1115 (checked 18:06 PST),
+  but `tt-project/t1165/prep1165.sh` line 21 still names it and the order keeps it while that holds; the script
+  decides on its own check. `t875/jit` only once task #925 closes.
+- On the coordinator's word, not mine to take: `t940`'s v1nm leaf (38.6 G; nobody reads it; never-touch list);
+  task #1177's own leaf (62.1 G; its job ended and the clip is exported); `t1165/jit` (17 G; task #1165 is done; a
+  folder numbered above 1122); the fl2v_turbo leaf held twice, in t772 and t1060 (62 G).
+- By themselves: task #1123's `dit_cache-v1n` (62.1 G) when its row's clips are exported.
+
 ## Run of 14:52-15:05 PST 12-02 (update of 14:45 PST): 38.5 G deleted, 421 G free, 460 G not reached
 
 Order: free weight-cache leaves of finished tasks that no open task names, until /home has 460 G free
