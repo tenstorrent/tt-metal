@@ -22,7 +22,7 @@ _spec.loader.exec_module(CS)
 def test_word_map_is_p_range_and_unique():
     idx = list(CS.P_WORDS.values())
     assert len(idx) == len(set(idx))
-    assert all(0 <= i < CS.STORE_FIRST or CS.STORE_END <= i < CS.WORDS for i in idx)
+    assert all(0 <= i < CS.STORE_FIRST for i in idx) and CS.WORDS == 64 and CS.STORE_END == CS.WORDS
 
 
 def test_pack_places_named_values_and_store_words():
@@ -185,14 +185,14 @@ def test_extension_words(monkeypatch, expect_error):
     a = cs.words_for("ring_pieces", 12, lambda c: [c["start"] % 192] * 12)
     b = cs.words_for("snap", 2, lambda c: [c["end"], 7])
     assert a == CS.P_FREE and b == a + 12 and cs.words_for("ring_pieces", 12, None) == a
-    c = cs.words_for("more", 11, lambda c: [1] * 11)  # (words 8-21 used: 11 more would pass 31 -> the 64-127 range)
-    assert c == CS.STORE_END
+    with expect_error(ValueError, "do not fit"):
+        cs.words_for("more", 11, lambda c: [1] * 11)  # (words 8-21 used: 11 more would pass 31)
     assert cs.words_for("fits", 10, lambda c: [2] * 10) == 22  # (8-31 still has 22-31)
     with expect_error(ValueError, "asked, 12 given"):
         cs.words_for("ring_pieces", 3, None)
     w = cs.begin_chunk(10240, 5120)
     assert w[a : a + 12] == [10240 % 192] * 12 and w[b : b + 2] == [15360, 7] and cs.table.value == w
-    assert w[c : c + 11] == [1] * 11 and w[22:32] == [2] * 10
+    assert w[22:32] == [2] * 10
     assert w[CS.STORE_FIRST : CS.STORE_END] == [0] * 32  # (the store's words untouched)
     with expect_error(ValueError, "do not fit"):
         cs.words_for("big", CS.WORDS, None)

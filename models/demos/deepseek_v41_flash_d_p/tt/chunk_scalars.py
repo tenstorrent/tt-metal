@@ -6,8 +6,8 @@
 Everything a captured P chunk needs that changes from chunk to chunk is DEVICE DATA here, written by host-to-device copies
 before every P chunk (eager or replayed; CQ0-ordered behind the previous chunk's work). Two forms, both allocated at P's load
 (before rel7's first capture) and never reallocated:
-  * the TABLE: one uint32 [1, 128] tensor a mesh (DRAM interleaved, replicated: one 512 B page at a fixed address).
-    Words 0-31 and 64-127 are P's (``P_WORDS``: base values; kern's indirect value slots derive theirs with a per-run
+  * the TABLE: one uint32 [1, 64] tensor a mesh (DRAM interleaved, replicated: one 256 B page at a fixed address).
+    Words 0-31 are P's (``P_WORDS``: base values; kern's indirect value slots derive theirs with a per-run
     (shift, mul, add)), words 32-63 the store's (``PagedPStore.scalar_words``).
   * named SCALARS: persistent [1, 1] uint32 tensors for stock ops whose trace-safe form reads a 1-element device tensor
     (ring_indexer_score_dsa chunk_start_idx_tensor / valid_end_tensor, topk_large_indices valid_length_tensor,
@@ -21,11 +21,10 @@ from __future__ import annotations
 
 import os
 
-WORDS = 128  # one 512 B page (state/pone_kern_to_trace.md ~06:30Z): P 0-31 + 64-127, the store 32-63
+WORDS = 64  # one 256 B page, kern's prepared_program table (TABLE_WORDS = 64): P 0-31, the store 32-63
 STORE_FIRST, STORE_END = 32, 64
 P_FREE = 8  # the first word of P's named ranges (0-7: the base values)
-# words_for allocates 8-31 first (below kern's 64-word reach), then 64-127 (needs the 512 B read)
-_RANGES = ((P_FREE, STORE_FIRST), (STORE_END, WORDS))
+_RANGES = ((P_FREE, STORE_FIRST),)  # words_for's ranges (8-31)
 U32 = 0xFFFFFFFF
 
 
@@ -247,7 +246,7 @@ class ChunkScalars:
         return t
 
     def words_for(self, name, count: int, fn) -> int:
-        """``count`` consecutive table words for ``name`` in P's named ranges (8-31 first, then 64-127), filled by
+        """``count`` consecutive table words for ``name`` in P's named range (8-31), filled by
         ``fn(ctx)`` (a list of ``count`` ints) at every begin_chunk; returns the first word's index (load time; re-asking
         returns the same words). The non-affine values of kern's indirect slots (ring pieces, snapshot codes) live here."""
         hit = self._ext.get(name)
@@ -273,7 +272,7 @@ class ChunkScalars:
 
     @property
     def tensor(self):
-        """the table tensor (kern's prepared-program io entry: uint32 [1, 128], one 512 B page, fixed address)"""
+        """the table tensor (kern's prepared-program io entry: uint32 [1, 64], one 256 B page, fixed address)"""
         return self.table
 
     def address(self) -> int:
