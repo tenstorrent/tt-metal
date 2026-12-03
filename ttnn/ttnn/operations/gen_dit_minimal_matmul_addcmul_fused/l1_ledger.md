@@ -113,3 +113,19 @@ S1–S4 solve with `residual_rows = ADDCMUL_MIN_ROWS`; S5 then raises `residual_
 > Cheapest-traffic split considered: `R1a interleaved_2d_mcast` (with `R1b` / `R1e` where M or N is small), every tensor crossing DRAM once; the epilogue operands R, G and the output cross once under **every** split, so they do not move the ranking.
 > Implemented: the same (`R1a` / `R1b` / `R1b-bank` / `R1e` / `R1g`, chosen per shape by `split_cost`). **The implemented split is the cheapest-traffic split.**
 > The one structural excess is the row operands' `grid_m'` reads (≤ 4 % of any LOOSE case): deferred as "row operands on B's column line" because they are read once per block off the walk's critical path and R1e already carries them for the shapes where B is multicast once. The residual tail is not a byte excess but an overlap question (perf lamp "Overlap (epilogue tail)").
+
+## Implementation reconciliation (Phase 0, 2026-12-03)
+
+- **CB set as designed**: `cb_act_tiles` 0, `cb_weight_tiles` 1 (+ R1e tail `r1e_row_tail` = ceil(block_n · (bias_tile +
+  broadcast g_tile) / b_tile), bias row first), `cb_bias_row` 2, `cb_gate_row` 3 (broadcast gate only),
+  `cb_residual_tiles` 4 and `cb_gate_tiles` 5 (full gate only) at `rows_resident · block_n` pages, staging 6 / 7,
+  `cb_output_tiles` 16, `cb_partials` 24 (always). No CB beyond the inventory; `cb_xchg` removed.
+- **`residual_rows`**: `Blocking.rows_resident = max(residual_rows, DEPTH_ADDCMUL · sb_h)`; S5
+  (`_solve_residual_rows`) adds floor(leftover / (block_n · (r_tile + gate_full · g_tile))) rows to the minimum, clamped
+  to max(minimum, block_m); the R1e row tail counts in `used`.
+- **Blocking knobs changed by measurement** (changelog Phase 0): `BLOCK_K_FLOOR` 8 -> 4,
+  `PRICE_TRAILING_EPILOGUE` False. The plans that set the data-movement budget now (11 x 10 Blackhole):
+  Qwen wo 10 x 11, region 13 x 12 = one block (B crosses DRAM once per column line: `nb_m = 1`), 22 K-blocks of 6;
+  Wan 480p 11 x 10 rect_t, region 47 x 8, two 24-row M-blocks (B twice per column line); FLUX M = 8192 10 x 11, region
+  26 x 9, two 13-row M-blocks; FLUX to_out 2048 one 6 x 10 block. The epilogue operands cross DRAM once on every plan,
+  as budgeted; the rows `grid_m'` times.

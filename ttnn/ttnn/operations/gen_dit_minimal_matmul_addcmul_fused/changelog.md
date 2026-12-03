@@ -2,6 +2,52 @@
 > **Seed.** Everything below the `gen_dit_minimal_matmul_addcmul_fused Phase 0` entry comes from genify_matmul (tt-metal #65149 / #65150), copied and renamed as the starting point of this run, and describes the seed's measured history.
 # Changelog: gen_dit_minimal_matmul_addcmul_fused
 
+> **This run.** The first entry below (dated 2026-12-03) is this op's own Phase 0; the "Seed." notes above describe
+> everything after it.
+
+## gen_dit_minimal_matmul_addcmul_fused Phase 0 (this run) — residual + scalar · (A @ B + bias) · gate on the seed's regimes
+- **Date**: 2026-12-03
+- **What was done** (op_design.md, Seed port map):
+  - Op file: stock `dit_minimal_matmul_addcmul_fused` signature; INPUT_TAGGERS `gate` / `alignment` / `a_batch`;
+    SUPPORTED over every TARGET axis (Phase 0: `gate_dtype` bf16, `addcmul_memory` interleaved); contract
+    `ValueError`s (residual / gate / bias shapes, per-batch gate, TILE, input and output dtypes, sharded
+    memory_config without a spec); `scalar` as its fp32 bit pattern in a compute runtime arg.
+  - Compute: the K-walk always lands in `cb_partials` (raw `kw::matmul_accumulate_interm` where expressible, else
+    `matmul_block<Interm>`), then ONE `eltwise_chain` per block: `BinaryFpu<Add, Row>` bias (or `CopyTile`) -> D0,
+    `UnaryBcast<Row>` gate row / streamed `CopyTile` full gate -> D1, streamed residual -> D2,
+    `Addcmul<DF, D2, D0, D1, D0>{scalar_bits}` (SFPU, fp32), `PackTile` per tile row.
+  - Reader: bias and broadcast-gate rows per block (same keep rule; R1e: both ride B's multicast tail); residual (+
+    full gate) tile rows in the output's own column map (`out_rows::read_row`), prefetched non-blocking after each K
+    delivery (trid 11), the rest streamed after the walk while serving posted tail-write batches (no reader / writer
+    wait cycle).
+  - Host: Geometry / Blocking carry the epilogue operands; S5 `residual_rows`; split cost prices the epilogue compute
+    (`EPILOGUE_CYCLES_PER_TILE`), the R / G / row traffic and (knob) the trailing epilogue traffic; the L1 budget counts
+    R / G (sharded: the largest shard).
+  - Removed: swiglu and its exchange, activations (`unary_sfpu*`, `SiluExact` / `GeluExact`), A as a list
+    (`a_segments.hpp`), the epilogue-none walks (chunked finish, NONE_RAW_WALK, DEST16 reload), `add_bias_bcast_rows`.
+- **Deviations from op_design.md (measured)**:
+  - `PRICE_TRAILING_EPILOGUE = False` (the design prices the trailing epilogue on every call): priced everywhere it
+    grows with `block_m` and outweighs the operand line streams the model under-prices, so tall splits took 4-row
+    M-blocks that re-deliver B per block (Wan 480p: 12). Off (the seed's scope): Wan 480p 2597 -> 1934 us, 720p
+    5872 -> 4395, FLUX.2-dev M = 8192 1806 -> 1358.
+  - `BLOCK_K_FLOOR = 4` (design lamp): Qwen wo 655 -> 523 us (one 13 x 12 block instead of two M-blocks).
+  - `R1A_PREFETCH_FALLBACK_RATIO = 0.5` (new): fixed-line R1a injector prefetch from 0.5x; klein M = 2048 144.5 -> 140.
+  - `EPILOGUE_CYCLES_PER_TILE = 180`, calibrated from the CKL_ELTWISE_CHAIN_SKIP_COMPUTE ablation.
+  - The residual / full gate in fp32 go through srcA (tf32), not UnpackToDestFp32 (within the (float32, True) limits).
+- **Bottleneck classification** (ablations, device us): every model call is operand-data-movement bound — all compute
+  stubbed Qwen wo 654 -> 608, FLUX M = 8192 unchanged; operand reads stubbed Wan 480p 2597 -> 1608.
+- **Tests**: acceptance 52/52 (`--dev` and production); regime pins 8/8 (R1a fixed / split, R1b-bank, R1e with the
+  gate row in B's tail and with a full gate, R1g, residual_rows < block_m); golden `test_op` 512/512 in-SUPPORTED pass,
+  1536 xfail (gate dtypes), loose + feature 72 / 9 xfail, regression + translated 46 / 4 xfail.
+- **Device kernel time** (Blackhole p300c 11 x 10; us, vs roofline / stock): Qwen wo 526 (1.63x / 0.73x), FLUX to_out
+  2048 377 (1.04x / 0.66x), FLUX prompt 100 (1.04x / 0.52x), FLUX 8192 1356 (0.93x / 0.94x), klein 2048 140 (1.54x /
+  1.08x), klein prompt 47.5 (1.73x / 0.75x), klein 8192 460 (1.27x / 0.98x), Wan 480p 1951 (0.97x / 1.12x), Wan 720p
+  4350 (0.93x / 0.87x), Qwen w_down 1537 (1.59x / 0.95x).
+- **Open**: Wan 480p (1.12x stock) is near its compute-only floor (1767 us at HiFi2): K-walk efficiency, not data
+  movement. klein M = 2048 (1.08x) is operand-DM bound on fixed R1a lines (a_line > b_line keeps it off the split
+  lines). Qwen wo (1.63x roofline) is DM bound (608 us with compute stubbed). The remote JIT farm fails to LTO-link
+  these compute kernels (lltt replay range), as it does the seed-family g1_* ops; the local compile is used.
+
 ## gen_dit_minimal_matmul_addcmul_fused Phase 0 — the stock minimal_matmul API on the seed's interleaved regimes
 - **Date**: 2026-11-27
 - **What was done** (op_design.md, Seed port map):
