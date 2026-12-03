@@ -220,7 +220,14 @@ std::tuple<Tensor, Tensor> fft(
         tw_r = plan->tw_r;
         tw_i = plan->tw_i;
     }
-    auto zeros = input_imag.has_value() ? nullptr : fft_stockham::get_cached_zero_imag(md, input_real.dtype(), B);
+    // For the single-pass-large path, the zero imag tensor must match the
+    // (B, N) real input shape; the default get_cached_zero_imag returns
+    // (B, 1024) which only matches the small-N case.
+    auto zeros = input_imag.has_value()
+                     ? nullptr
+                     : (large_single_pass
+                            ? fft_stockham::get_cached_zero_imag_n(md, input_real.dtype(), B, N)
+                            : fft_stockham::get_cached_zero_imag(md, input_real.dtype(), B));
 
     OperationType::tensor_args_t args{
         .input_real = input_real,

@@ -1192,19 +1192,31 @@ static void preflight_fft_input(
     }
 }
 
-// ── Single-pass-large forwarder (PHASE 2) ──────────────────────────────
-// For now this function just forwards to fft_two_pass so that enabling
-// the dispatch gate is a no-op.  In Phase 3+ this will build its own
-// program via SinglePassLargeStockhamFactory.
+// ── Single-pass-large forwarder (PHASE 3d) ────────────────────────────
+// Routes the gated (fp32, pow-2, 1024 < N <= 8192, B >= 16, ROW_MAJOR)
+// regime into SinglePassLargeStockhamFactory via prim::fft with the
+// large_single_pass flag set.
+//
+// PHASE 3d state: the factory + kernels compile and execute, but the
+// compute kernel is still an identity passthrough (no butterflies).
+// Expect correctness FAILURES on the gated shapes until Phase 5 lands
+// the multi-tile butterfly chain; expect the OLD gated shapes to STILL
+// pass if you temporarily revert this to `fft_two_pass(...)`.
+//
+// Inverse is not routed here (single_pass_large_eligible gates on
+// inverse==false), so we can call prim::fft directly without the
+// swap-trick.  Scale folding and conj-swap for IFFT will be added in a
+// later phase.
 static std::tuple<ttnn::Tensor, ttnn::Tensor> fft_single_pass_large(
     const ttnn::Tensor& input_real,
     std::optional<ttnn::Tensor> input_imag,
     FFTPrecision precision,
     bool inverse) {
-    // Phase 2: forward to two-pass unchanged.  Everything downstream of
-    // fft_single_pass_large_eligible() is the same program as before, so
-    // tests must stay green after wiring in the gate.
-    return fft_two_pass(input_real, input_imag, precision, inverse);
+    TT_FATAL(
+        !inverse,
+        "fft_single_pass_large: inverse routing not yet implemented; the eligibility "
+        "gate should have excluded this call.");
+    return ttnn::prim::fft(input_real, /*inverse=*/false, input_imag, precision, /*large_single_pass=*/true);
 }
 
 // Internal router that assumes the input is already normalized: ROW_MAJOR

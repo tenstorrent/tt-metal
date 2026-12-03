@@ -323,9 +323,50 @@ inline std::shared_ptr<ZeroImagPlan> get_cached_zero_imag(
     return plan;
 }
 
+// Variant for N != kTileElems (used by the single-pass-large path, where
+// the imag input must be shape-matched to the (B, N) real input and
+// N ∈ (1024, 8192]).  Shares the zero_imag_cache above by mixing N into
+// the key; leak_static_map<T> returns ONE static map per type T, so a
+// second ZeroImagPlan cache would alias the first.  N=kTileElems paths
+// keep their existing key (N-less hash via the legacy key function).
+namespace detail {
+inline uint64_t zero_imag_n_key(MeshDevice* md, tt::tt_metal::DataType dtype, uint32_t batch, uint32_t N) {
+    return reinterpret_cast<uint64_t>(md) ^ (static_cast<uint64_t>(dtype) * 0x9E3779B97F4A7C15ull) ^
+           (static_cast<uint64_t>(batch) * 0xBF58476D1CE4E5B9ull) ^
+           (static_cast<uint64_t>(N) * 0x94D049BB133111EBull);
+}
+}  // namespace detail
+
+inline std::shared_ptr<ZeroImagPlan> get_cached_zero_imag_n(
+    std::shared_ptr<MeshDevice> md, tt::tt_metal::DataType dtype, uint32_t batch, uint32_t N) {
+    using namespace tt::tt_metal;
+    const uint64_t key = detail::zero_imag_n_key(md.get(), dtype, batch, N);
+    auto& cache = detail::zero_imag_cache();
+    auto it = cache.find(key);
+    if (it != cache.end()) {
+        if (it->second->device_weak.lock()) {
+            return it->second;
+        }
+        cache.erase(it);
+    }
+
+    auto plan = std::make_shared<ZeroImagPlan>();
+    plan->device_weak = md;
+    const ttnn::Shape shape{ttnn::SmallVector<uint32_t>{batch, N}};
+    const TensorSpec spec(shape, TensorLayout(dtype, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+    const size_t total = static_cast<size_t>(batch) * N;
+    if (dtype == DataType::BFLOAT16) {
+        plan->zero = ttnn::Tensor::from_vector(std::vector<bfloat16>(total, bfloat16(0.0f)), spec, md.get());
+    } else {
+        plan->zero = ttnn::Tensor::from_vector(std::vector<float>(total, 0.0f), spec, md.get());
+    }
+    cache.emplace(key, plan);
+    return plan;
+}
+
 inline void clear_batch_plan_cache() {
     detail::batch_plan_cache().clear();
-    detail::zero_imag_cache().clear();
+    detail::zero_imag_cache().clear();  // also covers zero_imag_n (shared cache)
     detail::single_pass_large_plan_cache().clear();
 }
 
