@@ -2444,6 +2444,12 @@ void SDPAOperation::SDPARuntimeSeqLenFactory::override_runtime_arguments(
     // addresses included, over the cached ones.
     const SdpaQScheduleInputs schedule_inputs = sdpa_q_schedule_inputs(operation_attributes, tensor_args);
     const SdpaQSchedule schedule = sdpa_q_schedule(schedule_inputs);
+    // The key holds the Q buffer factor as sdpa_q_buffer_factor derives it. A
+    // schedule that disagreed would put two chunks on a core of a program with
+    // a single-buffered Q.
+    TT_FATAL(
+        (schedule.max_chunks_per_core > 1 ? 2u : 1u) == sdpa_q_buffer_factor(operation_attributes, tensor_args),
+        "SDPA runtime_seq_len: the Q schedule's buffer factor differs from the one in the program key");
     const CoreCoord grid_size = schedule_inputs.grid_size;
     const uint32_t num_cores = schedule_inputs.num_cores;
     const SdpaCoreArgValues core_arg_values{
