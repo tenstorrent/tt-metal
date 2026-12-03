@@ -420,7 +420,7 @@ def test_preview_pass_time(mesh_device):
             m_auto = re.fullmatch(r"sdpa_auto(\d*)", n)
             if m_auto:
 
-                def _set_auto(on, k=int(m_auto[1] or 256)):
+                def _set_auto(on, k=int(m_auto[1] or 512)):
                     for a in attns:
                         a.sdpa_auto, a.sdpa_auto_k, a._sdpa_configs = on, k, {}
 

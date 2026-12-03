@@ -197,9 +197,9 @@ class PreviewAttention(Module):
         self.gate_expand = head_gate_expand(self.linear_g.local_out, HEAD_DIM, layout)
         self.gate_expand = ttnn.slice(self.gate_expand, [0, 0, 0, 0], [1, 1, self.linear_g.local_out,
                                                                         self.local_heads * HEAD_DIM])  # fmt: skip
-        # "auto[,<k chunk>]": Q chunk and worker width per call from the local rows (sdpa_auto_chunks), k chunk 256
+        # "auto[,<k chunk>]": Q chunk and worker width per call from the local rows (sdpa_auto_chunks), k chunk 512
         self.sdpa_auto = SDPA_CHUNKS.startswith("auto")
-        self.sdpa_auto_k = int(SDPA_CHUNKS.split(",")[1]) if self.sdpa_auto and "," in SDPA_CHUNKS else 256
+        self.sdpa_auto_k = int(SDPA_CHUNKS.split(",")[1]) if self.sdpa_auto and "," in SDPA_CHUNKS else 512
         self._sdpa_configs = {}  # local rows -> (program config, ccl offset)
         sdpa_env = [] if self.sdpa_auto else [int(v) for v in SDPA_CHUNKS.split(",") if v]
         if sdpa_env:
@@ -286,7 +286,7 @@ class PreviewAttention(Module):
         if rows not in self._sdpa_configs:
             dev = self.layout.mesh_device
             g = dev.compute_with_storage_grid_size()
-            q_chunk, width = sdpa_auto_chunks(rows, heads, g.x, g.y - 1)
+            q_chunk, width = sdpa_auto_chunks(rows, heads, g.x, g.y - 1, self.sdpa_auto_k)
             pc, _, offset = sdpa_setup(dev, q_chunk=q_chunk, k_chunk=self.sdpa_auto_k, reserve="row",
                                        worker=(width, g.y - 1) if width else None)  # fmt: skip
             self._sdpa_configs[rows] = (pc, offset)

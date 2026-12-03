@@ -303,9 +303,16 @@ def test_ring_attention_sink(mesh_device, tokens, inputs):
     axes = [None, TP_AXIS, SP_AXIS, None]
     tq, tk, tv = (tensor.from_torch(pad(t), device=mesh_device, mesh_axes=axes) for t in (q, k, v))
     # MAGI2_SDPA "<q>,<k>[,<pack>[,<width>]]" (the model's switch): test that config instead of 256 / 512
-    sdpa_env = [int(x) for x in os.environ.get("MAGI2_SDPA", "").split(",") if x]
-    qc, kc = (sdpa_env[0], sdpa_env[1]) if sdpa_env else (256, 512)
     grid = mesh_device.compute_with_storage_grid_size()
+    env = os.environ.get("MAGI2_SDPA", "")
+    if env.startswith("auto"):  # what the model's auto mode picks for these rows
+        from models.tt_dit.models.transformers.magi2.layers_magi2 import sdpa_auto_chunks
+
+        k_auto = int(env.split(",")[1]) if "," in env else 512
+        q_auto, w_auto = sdpa_auto_chunks(padded // sp, heads // tp, grid.x, grid.y - 1, k_auto)
+        env = f"{q_auto},{k_auto},0,{w_auto or 0}"
+    sdpa_env = [int(x) for x in env.split(",") if x]
+    qc, kc = (sdpa_env[0], sdpa_env[1]) if sdpa_env else (256, 512)
     worker = (sdpa_env[3], grid.y - 1) if len(sdpa_env) > 3 and sdpa_env[3] else None
     program_config, compute, ccl_manager, offset = _sdpa_setup(mesh_device, qc, kc, "row", "hifi2", worker)
     if len(sdpa_env) > 2 and sdpa_env[2]:
