@@ -99,6 +99,8 @@ void kernel_main() {
     constexpr sparse_sdpa::kv_stage::Alignment stage_align{
         get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::STAGE_L1_ALIGNMENT),
         get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::STAGE_DRAM_ALIGNMENT)};
+    static_assert(
+        stage_align.l1 % NOC_L1_WRITE_ALIGNMENT_BYTES == 0 && stage_align.dram % NOC_DRAM_READ_ALIGNMENT_BYTES == 0);
     constexpr uint32_t gather_slabs = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::GATHER_SLABS);
     constexpr uint32_t stage_rect = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::STAGE_RECT);
 

@@ -232,12 +232,13 @@ tt::tt_metal::ProgramDescriptor::CBDescriptors make_cbs(
     return cbs;
 }
 
-// CB bytes of a program, each CB rounded up as ProgramImpl::allocate_circular_buffers places it (at the DRAM
-// alignment, not the L1 one).
+// The KV staging layout's alignments (kv_stage::Alignment), also passed to the reader and writer.
 ::sparse_sdpa::kv_stage::Alignment stage_alignment() {
     return {tt::tt_metal::hal::get_l1_alignment(), tt::tt_metal::hal::get_dram_alignment()};
 }
 
+// CB bytes of a program, each CB rounded up as ProgramImpl::allocate_circular_buffers places it (at the DRAM
+// alignment, not the L1 one).
 uint64_t cb_footprint(const tt::tt_metal::ProgramDescriptor::CBDescriptors& cbs, uint64_t cb_align) {
     uint64_t bytes = 0;
     for (const auto& c : cbs) {

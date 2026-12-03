@@ -413,10 +413,11 @@ FORCE_INLINE void sample_picks(const volatile tt_l1_ptr uint32_t* picks_v, volat
     slot[0] = n;
 }
 
-// Core 0's plan: stage the hottest blocks, as many as minimize COPY_COST_PER_1K * rows + MISS_COST * max(0, KNEE_PCT -
-// sampled coverage) (sparse_sdpa_tuning.hpp), at most CapBlocks. Pass 1 counts each block's samples and how many blocks
-// have each count; whole count levels are taken from the top. Pass 2 lists the blocks above the cut level, then fills
-// up from the cut level. Returns the staged block count. The counts live in the RISC's local memory (zeroed at launch).
+// Core 0's plan: stage the hottest blocks, as many as minimize COPY_COST_PER_1K * rows / 1024 + MISS_COST * max(0,
+// KNEE_PCT - sampled coverage %) (sparse_sdpa_tuning.hpp), at most CapBlocks. Pass 1 counts each block's samples and
+// how many blocks have each count; whole count levels are taken from the top. Pass 2 lists the blocks above the cut
+// level, then fills up from the cut level. Returns the staged block count. The counts live in the RISC's local memory
+// (zeroed at launch).
 template <uint32_t Samplers, uint32_t SlotBytes, uint32_t CapBlocks>
 struct BlockPlan {
     static_assert(CapBlocks <= kv_stage::MAX_STAGED_BLOCKS, "the table holds staged blocks below NOT_STAGED");
