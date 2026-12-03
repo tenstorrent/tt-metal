@@ -621,7 +621,9 @@ class DS41PrefillAdapter(PrefillModelAdapter):
         raw = json.loads((Path(model_path()) / "config.json").read_text())
         return types.SimpleNamespace(**raw.get("text_config", raw))
 
-    def weight_cache_path(self, mesh_shape: tuple) -> Optional[Path]:
+    def weight_cache_path(
+        self, mesh_shape: tuple, sp_axis: int = 0
+    ) -> Optional[Path]:  # sdawle 12-02: the base signature (sp_axis) the runner passes
         """The routed experts' laid-out weight cache (tt/experts.py:expert_cache_dir, EXPERTS_WEIGHT_CACHE); every
         other weight loads from the checkpoint."""
         from models.demos.deepseek_v41_flash_d_p.tt.experts import expert_cache_dir

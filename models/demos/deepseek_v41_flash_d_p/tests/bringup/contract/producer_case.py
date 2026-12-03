@@ -112,8 +112,10 @@ def main(out: str) -> int:
         st["ch"] = connect(timeout_s)
         return st["ch"]
 
-    def start_acks(completion_channel, *, num_layers, chunk_layers):
-        st["drain"] = start_drain(completion_channel, num_layers=num_layers, chunk_layers=chunk_layers)
+    def start_acks(
+        completion_channel, *, num_layers, chunk_layers, **kw
+    ):  # kw: on_completion / on_chunk_complete (prefill_producer)
+        st["drain"] = start_drain(completion_channel, num_layers=num_layers, chunk_layers=chunk_layers, **kw)
         return st["drain"]
 
     P.connect_layer_completion_channel = connect_acks
@@ -155,7 +157,8 @@ def main(out: str) -> int:
         reader = None
         push_ms, ends = [], {}
         for k, p in enumerate(plan):
-            push_ms.append(push_fn(p.slot, p.chunk_idx, p.start, p.end, TURNS[p.slot][p.turn]))
+            # sdawle 12-03 (DS41F-0183 port): push_fn takes one forward's ChunkPush list (prefill_producer.run_schedule)
+            push_ms.append(push_fn([P.ChunkPush(p.slot, p.chunk_idx, p.start, p.end, TURNS[p.slot][p.turn])]))
             ends[p.slot] = p.end
             for name, sn in SNAPSHOTS.items():
                 if tuple(sn["after"]) != (p.slot, p.start, p.end):
@@ -175,6 +178,7 @@ def main(out: str) -> int:
             push_ms=push_ms,
             completed=sum(len(t) for t in TURNS.values()),
             wall_s=now_fn() - t0,
+            total_chunks=len(plan),
         )
 
     P.run_schedule = server_schedule
