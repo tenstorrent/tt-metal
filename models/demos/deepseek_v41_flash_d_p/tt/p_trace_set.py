@@ -58,6 +58,14 @@ def key_of(start: int, end: int, chunk: int, n_chips: int, bsel: bool, last: boo
     return TraceKey(chunk, "cold" if start == 0 else "cont", bool(bsel), ring)
 
 
+# True while a P chunk's device half is being captured (PTraceSet.capture): code that must stay as captured (no h2d)
+CAPTURING = [False]
+
+
+def capturing() -> bool:
+    return bool(CAPTURING[0])
+
+
 def vis_rows(vision) -> bool:
     """P_VIS: does the chunk that ``VisionP.begin`` just set up carry image rows (its override, vl and Engram sentinel live: eager)?
     A text chunk under an installed VisionP is traceable: it reads only the persistent selector page (zeros for text, written by
@@ -171,9 +179,11 @@ class PTraceSet:
         if g is not None:
             g.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
         tid = ttnn.begin_trace_capture(self.mesh, cq_id=0)
+        CAPTURING[0] = True
         try:
             out = device_half()
         finally:
+            CAPTURING[0] = False
             ttnn.end_trace_capture(self.mesh, tid, cq_id=0)
             graph = g.end_graph_capture() if g is not None else None
         kb = kept(graph) if graph is not None else None

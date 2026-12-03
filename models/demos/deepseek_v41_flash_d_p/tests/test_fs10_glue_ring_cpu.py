@@ -147,7 +147,9 @@ def ring(monkeypatch):
 def test_ring_slices_warmed_cover_every_put(ring):
     r, rec = ring
     assert len(A.WindowRing.slice_pieces(160)) == 14
-    assert r.warm_slices(160) == 14 and r.warm_slices(160) == 0  # (once a process)
+    assert (
+        r.warm_slices(160) == 14 + 20 and r.warm_slices(160) == 0
+    )  # (once a process; + the 20 slice_writes, test_fs10_server_cpu)
     warmed = {c for c in rec.calls if c[0] == "slice"}
     assert len(warmed) == 14
     # pb5's four bounds are among them
