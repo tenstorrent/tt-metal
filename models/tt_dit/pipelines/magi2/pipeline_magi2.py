@@ -187,8 +187,9 @@ class Magi2Pipeline:
         tok.backend_tokenizer.pre_tokenizer = pre_tokenizers.Sequence([cjk, tok.backend_tokenizer.pre_tokenizer])
         return tok
 
-    def encode_prompts(self, prompts: list[str]) -> list[torch.Tensor]:
-        """Each prompt -> [T, 5120] bf16 (`hidden_states[-3]` of Qwen3.5-27B)."""
+    def encode_prompts(self, prompts: list[str], *, warm_runs: int = 0) -> list[torch.Tensor]:
+        """Each prompt -> [T, 5120] bf16 (`hidden_states[-3]` of Qwen3.5-27B). `warm_runs`: encode the prompts that
+        many more times and record the fastest as `text_encode_warm_s` (timing tests)."""
         from ...encoders.magi2.encoder_qwen35_magi2 import Qwen35TextEncoderMagi2
 
         t0 = time.time()
@@ -210,6 +211,13 @@ class Magi2Pipeline:
         out = [encoder.encode(i)[0].to(torch.bfloat16) for i in ids]
         self.timings["text_encode_s"] = time.time() - t0
         logger.info(f"text encoder: token counts {[i.shape[1] for i in ids]}, {self.timings['text_encode_s']:.1f} s")
+        for _ in range(warm_runs):
+            t0 = time.time()
+            warm = [encoder.encode(i)[0].to(torch.bfloat16) for i in ids]
+            dt = time.time() - t0
+            self.timings["text_encode_warm_s"] = min(dt, self.timings.get("text_encode_warm_s", dt))
+            self.timings["text_warm_max_abs_diff"] = max(float((a.float() - b.float()).abs().max()) for a, b in zip(out, warm))
+        self.text_tokens = [int(i.shape[1]) for i in ids]
         del encoder
         gc.collect()
         row.quiesce_devices()
@@ -403,6 +411,8 @@ class Magi2Pipeline:
         if pad:
             z = torch.cat([z, z[:, :, -1:].repeat(1, 1, pad, 1, 1)], dim=2)
         n = z.shape[2]
+        if os.environ.get("MAGI2_VAE_FAST_POST", "1") == "1":
+            return self._decode_video_fast(z, n, first, step, overlap, pad, t0)
         if n == first:
             chunks = [self.vae(z, is_first_chunk=True)]
         else:
@@ -411,12 +421,70 @@ class Magi2Pipeline:
                 last = i + step == n
                 out = self.vae(z[:, :, i - 1 : (i + step if last else i + step + 1)], is_first_chunk=False)
                 chunks.append(out[:, :, overlap:] if last else out[:, :, overlap:-overlap])
+        t1 = time.time()
         video = torch.cat(chunks, dim=2)
         if pad:
             video = video[:, :, : -pad * 4]
-        self.timings["vae_decode_s"] = time.time() - t0
         video = video[0].float().mul(0.5).add(0.5).clamp(0, 1)
-        return video.permute(1, 2, 3, 0).mul(255).numpy().astype(np.uint8)
+        video = video.permute(1, 2, 3, 0).mul(255).numpy().astype(np.uint8)
+        self.timings["vae_post_s"] = time.time() - t1
+        self.timings["vae_decode_s"] = time.time() - t0
+        return video
+
+    def _decode_video_fast(self, z, n, first, step, overlap, pad, t0) -> np.ndarray:
+        """decode_video with MAGI2_VAE_FAST_POST=1: the same decoder calls, each chunk's raw bf16 output turned into
+        its uint8 frames (frames_uint8, same arithmetic: bit-identical) on a host thread while the next chunk
+        decodes, written into one preallocated array (no float32 copies of the whole clip)."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        from ...models.vae.vae_turbo_magi2 import frames_uint8
+
+        calls = []  # (latent slice, first chunk, kept output frames lo, hi relative to the chunk output)
+        if n == first:
+            calls.append((z, True, 0, 4 * n - 3))
+        else:
+            calls.append((z[:, :, : first + 1], True, 0, 4 * (first + 1) - 3 - overlap))
+            for i in range(first, n, step):
+                last = i + step == n
+                zc = z[:, :, i - 1 : (i + step if last else i + step + 1)]
+                calls.append((zc, False, overlap, 4 * zc.shape[2] - (0 if last else overlap)))
+        total = sum(hi - lo for _, _, lo, hi in calls)
+        p = self.vae.patch_size
+        h, w = z.shape[3] * 8 * p, z.shape[4] * 8 * p
+        video = torch.empty(total, h, w, self.vae.out_channels, dtype=torch.uint8)
+        post_wait, off, futures = 0.0, 0, []
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            trim = os.environ.get("MAGI2_VAE_TRIM_OUT", "1") == "1"  # download only the kept frames
+            # MAGI2_VAE_PIPELINE=1: non-blocking reads; chunk i's download finishes on a host thread while chunk
+            # i + 1 is dispatched (kept frames only, row pages)
+            pipelined = os.environ.get("MAGI2_VAE_PIPELINE", "1") == "1"  # 7.1 -> 3.5 s, identical (job 254104)
+            finishes = []
+
+            def post(finish, out):
+                frames_uint8(finish(), out, p)
+
+            for zc, is_first, lo, hi in calls:
+                if pipelined:
+                    finish = self.vae.start_async(zc, is_first_chunk=is_first, keep=(lo, hi))
+                    finishes.append(finish)
+                    futures.append(pool.submit(post, finish, video[off : off + hi - lo]))
+                    off += hi - lo
+                    continue
+                if trim:
+                    y = self.vae(zc, is_first_chunk=is_first, raw=True, keep=(lo, hi))
+                else:
+                    y = self.vae(zc, is_first_chunk=is_first, raw=True)[:, lo:hi]
+                futures.append(pool.submit(frames_uint8, y, video[off : off + hi - lo], p))
+                off += hi - lo
+            t1 = time.time()
+            for f in futures:
+                f.result()
+            post_wait = time.time() - t1
+        if pad:
+            video = video[: -pad * 4]
+        self.timings["vae_post_s"] = post_wait
+        self.timings["vae_decode_s"] = time.time() - t0
+        return video.numpy()
 
     def load_audio_decoder(self) -> None:
         """Stable Audio Open 1.0's Oobleck decoder on one chip (`audio_decoder.SAAudioFeatureExtractor`)."""
@@ -430,8 +498,14 @@ class Magi2Pipeline:
         self.audio_sample_rate = full["sample_rate"]
         cfg = full["model"]["pretransform"]["config"]["decoder"]["config"]
         keys = ("out_channels", "channels", "latent_dim", "c_mults", "strides", "final_tanh")
-        chip = self.mesh_device.create_submesh(ttnn.MeshShape(1, 1))
-        self.mesh_device.quiesce_devices()  # the submesh holds the command queues from here (see encode_prompts)
+        # MAGI2_AUDIO_CHUNKED (default 1): on the whole mesh, the clip split over the devices in overlapping time
+        # windows (OobleckDecoder.forward_chunked, bit-identical, 18.9 -> 3.0 s at 10 s, job 253894); 0: one chip.
+        self.audio_chunked = os.environ.get("MAGI2_AUDIO_CHUNKED", "1") == "1"
+        if self.audio_chunked:
+            chip = self.mesh_device
+        else:
+            chip = self.mesh_device.create_submesh(ttnn.MeshShape(1, 1))
+            self.mesh_device.quiesce_devices()  # the submesh holds the command queues from here (see encode_prompts)
         self.audio_chip = chip
         self.audio_decoder = OobleckDecoder(mesh_device=chip, **{k: cfg[k] for k in keys if k in cfg})
         prefix = "pretransform.model.decoder."
@@ -445,11 +519,20 @@ class Magi2Pipeline:
         from scipy.signal import resample
 
         t0 = time.time()
-        wave = self.audio_decoder(audio_latent[0].T.unsqueeze(0).float())  # (1, 2, A * 2048)
+        lat = audio_latent[0].T.unsqueeze(0).float()
+        if getattr(self, "audio_chunked", False):
+            halo = int(os.environ.get("MAGI2_AUDIO_HALO", 10))  # 10 and 16 both bit-identical (job 254104)
+            wave = self.audio_decoder.forward_chunked(lat, halo=halo)  # (1, 2, A * 2048)
+        else:
+            wave = self.audio_decoder(lat)
         audio = wave[0].T.numpy()
-        self.audio_chip.quiesce_devices()
+        if not getattr(self, "audio_chunked", False):
+            self.audio_chip.quiesce_devices()
         self.timings["audio_decode_s"] = time.time() - t0
-        return resample(audio, int(audio.shape[0] * 441 / 512)).astype(np.float32)
+        t0 = time.time()
+        audio = resample(audio, int(audio.shape[0] * 441 / 512)).astype(np.float32)
+        self.timings["audio_resample_s"] = time.time() - t0
+        return audio
 
     # ------------------------------------------------------------ end to end
 
