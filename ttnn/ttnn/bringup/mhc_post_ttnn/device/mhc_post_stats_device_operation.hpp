@@ -83,6 +83,12 @@ struct MhcPostStatsParams {
     // row transposes (row-major <-> coefficient-major) run on its SFPU (exact lane moves) instead of BRISC word copies.
     // Bit-identical to fast: the same values move, the sums keep their order.
     bool v2 = false;
+    // Fork option feed_ports_beyond (deepseek_v41_flash_d_p PM.1, FFN_FEED_PORTS=beyond; false = off: every program,
+    // arg and hash as before; needs feed): the feed's 2 feed_links port cores (fabric reader / sender, no matmul) sit
+    // in the device grid's first column beyond max_grid (bottom up; the same logical cores on every chip) instead of
+    // inside max_grid, so the units split over the whole max_grid. Where the device has no such column (max_grid
+    // absent or as wide as the grid) the ports stay inside the grid (the off placement). Bit-identical: data moves.
+    bool feed_beyond = false;
 };
 
 // The collapse option's call arguments (P.34): the next step's pre, its coefficient scalars, the caller's buffers.
@@ -108,6 +114,8 @@ struct MhcPostCollapseArgs {
     bool fast = false;
     // PB.8 (v2): MhcPostStatsParams::v2
     bool v2 = false;
+    // PM.1: MhcPostStatsParams::feed_beyond
+    bool feed_beyond = false;
 };
 
 struct MhcPostStatsInputs {

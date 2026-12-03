@@ -90,7 +90,8 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> mhc_post_with_collapse(
     int64_t feed_num_links = 1,
     int64_t feed_cluster_axis = 1,
     bool fast = false,
-    bool v2 = false);
+    bool v2 = false,
+    bool feed_ports_beyond = false);
 
 // The Python entry: X' without stats_weight (the op as it was), (X', stats) with it, (X', stats, hc, y) with
 // collapse_pre.
@@ -124,6 +125,7 @@ std::variant<Tensor, std::tuple<Tensor, Tensor>, std::tuple<Tensor, Tensor, Tens
     int64_t feed_num_links = 1,
     int64_t feed_cluster_axis = 1,
     bool fast = false,
-    bool v2 = false);
+    bool v2 = false,
+    bool feed_ports_beyond = false);
 
 }  // namespace ttnn::operations::bringup::mhc_post_ttnn

@@ -591,6 +591,7 @@ class TtDS41Block:
             feed_semaphores=self.model.ffn_feed,
             feed_num_links=ffn_feed.links(),
             feed_cluster_axis=TP_AXIS,
+            feed_ports_beyond=ffn_feed.ports_beyond(),  # PM.1 (FFN_FEED_PORTS)
         )
 
     # ------------------------------------------------------------------ steps

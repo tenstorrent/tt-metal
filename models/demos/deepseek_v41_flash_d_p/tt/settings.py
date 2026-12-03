@@ -405,6 +405,16 @@ TABLE = {
         "P.36: fabric links per direction of FFN_FEED's port cores (2 ports a link: 4 cores of the 110-core cap at 2; "
         "the all-to-all it replaces used num_links=2)",
     ),
+    "FFN_FEED_PORTS": Setting(
+        "beyond",
+        ("beyond", "grid"),
+        "PM.1 (OWNER 2026-12-03): where FFN_FEED's 2 x FFN_FEED_LINKS port cores (fabric reader / sender, no matmul) "
+        "sit. beyond = the device grid's first column past the matmul cap (column 11 on the Galaxy, bottom up; fork "
+        "option mhc_post feed_ports_beyond), so the attn_residual pass's merge / norm units split over all 110 "
+        "matmul-grid cores; the feed's global semaphores cover the whole grid (tt/ffn_feed.py). grid = the ports in the "
+        "cap's last column (PB.8), the units over the other cores. Where the grid has no column past the cap (no cap, "
+        "or inside a gather-hide region) beyond = grid. Bit-identical (data moves). Read per call",
+    ),
     "TP_SUM_BLOCKS": Setting(
         "cols",
         ("cols", "rows"),

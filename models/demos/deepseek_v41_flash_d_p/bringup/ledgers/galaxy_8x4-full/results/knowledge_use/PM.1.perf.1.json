@@ -1,0 +1,73 @@
+{
+ "used": [
+  {
+   "id": "DS41-225",
+   "how": "the feed's ports are found through the chip-independent table (FT_PORTS words from the ports vector), so moving the port cores needed no kernel change: only the factory's placement",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-382",
+   "how": "an op spanning both sub-devices fails inside a gather-hide region: tt/ffn_feed.ports_beyond falls back to the in-grid ports when cores.in_region()",
+   "traced": false,
+   "cited": true
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "mhc_post_stats_plan sizes its block width for all of max_grid while the feed's ports took 2 L of those cores (now DS41-463)",
+  "the resident submit needs --no-precompile in the command (batch.parse refuses otherwise)",
+  "measure --part test under a resident runner runs only the executed-layers units (F285): the accuracy tests are judged by the accept gate only"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "done",
+   "evidence": "no padding or inflated work: the ports move to column 11, the unit plan is unchanged (B / units as before), bit-identical outputs (test_mhc_post_ports_beyond 4/4)"
+  },
+  {
+   "id": "OV-114",
+   "answer": "done",
+   "evidence": "the 8192 model A/B runs LADDER_CASES=4x2k,4x1792s,8x1k (BREADCRUMBS PM.1)"
+  },
+  {
+   "id": "OV-115",
+   "answer": "done",
+   "evidence": "the packed ladder A/B reports steady and resumed walls for every case (ladder_<path>_{steady,resumed}_wall_ms); stateless untouched"
+  }
+ ],
+ "cited_only": [
+  "DS41-463"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "PM.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-03T06:49:26",
+  "head": "d95e49faa18",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PM.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/PM.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_mhc_post_probe.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_mhc_post_ports_beyond.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/ffn_feed.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/model.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/mhc_post_ttnn/CHANGELOG.md",
+   "ttnn/ttnn/bringup/mhc_post_ttnn/README.md",
+   "ttnn/ttnn/bringup/mhc_post_ttnn/device/mhc_post_stats_device_operation.cpp",
+   "ttnn/ttnn/bringup/mhc_post_ttnn/device/mhc_post_stats_device_operation.hpp",
+   "ttnn/ttnn/bringup/mhc_post_ttnn/device/mhc_post_stats_program_factory.cpp",
+   "ttnn/ttnn/bringup/mhc_post_ttnn/mhc_post_ttnn.cpp",
+   "ttnn/ttnn/bringup/mhc_post_ttnn/mhc_post_ttnn.hpp",
+   "ttnn/ttnn/bringup/mhc_post_ttnn/mhc_post_ttnn_nanobind.cpp",
+   "ttnn/ttnn/bringup/mhc_post_ttnn/tests/unit/test_mhc_post_ports_beyond.py"
+  ]
+ }
+}

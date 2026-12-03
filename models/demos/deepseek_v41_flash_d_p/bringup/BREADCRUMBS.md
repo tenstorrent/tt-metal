@@ -2283,3 +2283,53 @@
 - Core map: no op added; sparse_sdpa keeps max_grid 11 x 10 (110 cores run its matmuls); the derive / glued ids
   programs are data movement only.
 - Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate CU.3 --spec $BRINGUP_SPEC --check`.
+
+## PM.1 (perf.1, 2026-12-03): mhc_post's FFN_FEED port cores past the matmul cap (FFN_FEED_PORTS)
+- Expected saving (written before measuring), from the fork's own plan (device/mhc_post_stats_device_operation.cpp
+  mhc_post_stats_plan, which already sizes B for 110 cores, not 106): attn_residual [160, 5120] a chip: B = 8, NB = 20,
+  RT = 5 -> 100 units, already ONE unit a core on 100 cores with the ports inside (v2's 21 port-free column
+  segments >= NB = 20: columns 0-9 hold the 20 segments either way, roots on column 10's spare cores either way). So
+  beyond changes only where the 4 port cores sit ((10, 6..9) -> (11, 6..9)): expected device ~0 us a call (+-1-2 us of
+  NoC distance for the landing writes / fabric sends), host 0. Packed 8192 [256, 5120]: RT = 8, 160 units, at most
+  2 a core on 106 or 110 cores (54 -> 50 cores with 2): the slowest core's work unchanged, expected ~0. No B < 8 fits
+  110 cores (B = 7: 115 units at 5120), so there is nothing to re-tune. Expected total: ~0 ms a chunk device and host.
+  Kill criterion (brief): the op probe not faster -> report, no change.
+- Op probe (tests/perf/test_mhc_post_probe.py, new MHCP_PORTS=both; MHCP_SITES=attn MHCP_FAST=v2 MHCP_T=160,256
+  MHCP_CALLS=6; 8x4, FABRIC_2D_TORUS_XY, device profiler, slowest chip, median of 6): [160, 5120] grid 136.6 ->
+  beyond 136.2 us (noise, as estimated); [256, 5120] (packed 8192) 239.0 -> 209.3 us (-29.7 us, -12 %). Every output
+  bit-identical (X', stats, hc, y, feed). The estimate missed the 8192 case: the plan picks B = 6 there (cost
+  2 x (6 + 4) < 2 x (8 + 4)), so 27 blocks x RT 8 = 216 units sized for 110 cores (<= 2 a core); with the ports inside
+  only 106 cores are free, so 4 cores ran 3 units and the rows' roots waited on them (rd_rootwait median 37.8 -> 12.2
+  us, c_root 22.5 -> 10.3 us). Beyond: 110 cores, at most 2 a core. Expected per chunk: 40 attn_residual calls x
+  ~30 us = ~-1.2 ms device at 8192, ~0 at 5120; host 0 (one more bool in the hash).
+  The device probe opened its own mesh through the safe runner (the profiler must be on at the open; not
+  BATCH_SHARED), one open.
+- Model A/B at 8192 needs the packed model (DECODER_SKIP=decode, 21 layers) because the saving is ~30 us on each of the
+  executed layers' attn_residual calls and the owner decides on the packed chunk wall; one position (139264), the
+  OV-114 cases 4x2k,4x1792s,8x1k, steady + resumed (OV-115), LADDER_SERVING=0, FFN_FEED_PORTS=grid then beyond.
+- Change: fork option `feed_ports_beyond` (mhc_post_ttnn CHANGELOG 2026-12-03): ports at (grid.x, full.y - 1 - s)
+  when the device grid has a column past max_grid, else in the grid as before; grid_ports = 0 so the v2 W segments and
+  the non-v2 split see all of max_grid. Feed table / fabric channels / semaphores / landing all follow the `ports`
+  vector: no kernel change; the MoE head's arrival contract is unchanged (the op still returns once feed_output is
+  complete). Model: Setting FFN_FEED_PORTS (beyond default | grid), tt/ffn_feed.ports_beyond() (beyond and not in a
+  gather-hide region, DS41-382: an op spanning both sub-devices fails there), tt/model.py _ffn_feed_kwargs passes
+  `feed_ports_beyond`; tt/ffn_feed.prepare makes the 2 global semaphores over the whole compute grid (setting-
+  independent, so both values share one load's addresses).
+- Not done: listing FFN_FEED_PORTS in bringup/hooks.py batch_call_settings (outside this task's paths): a held model
+  keeps the load's value (F269 reloads for the other), reported in results/PM.1_report.md.
+- Core map (8x4, attn_residual, feed 2 links): ports 4 cores (11, 6..9), fabric reader + sender, no matmul; units
+  inside 11 x 10: [160, 5120] 100 unit cores + 5 spare-core roots, [256, 5120] 110 unit cores (roots on unit cores).
+  At most 110 cores run the stats matmul (rule 18).
+- Rule 20: no per-chunk value touched; the new flag is an op attribute fixed per load / call kind (hashed once), the
+  port placement is fixed per program; no host table.
+- Model A/B 8192 (p139264, grid -> beyond): 4x2k steady 99.4 -> 98.4, resumed 99.4 -> 98.1 ms; 4x1792s 100.0 -> 98.9 /
+  101.1 -> 100.1; 8x1k 104.7 -> 101.7 / 104.0 -> 101.8; attn_residual section 4x2k 5.87 -> 4.91 / 6.01 -> 5.10 ms
+  (results/PM.1_report.md).
+- Checks: test_mhc_post_ports_beyond (resident) 4/4 bit-identical; packed fast tier PASS (129.5 s with the model held;
+  a first run with the model load inside the test's clock took 450 s > 330: the load, not the change); strict
+  no-rebuild PASS (0 builds, 3 layouts); `measure --task PM.1` rc 0 (F285: only test_skip_positions under the runner).
+- Re-run: op probe `MHCP_SITES=attn MHCP_FAST=v2 MHCP_PORTS=both MHCP_T=160,256 MHCP_CALLS=6 scripts/run_safe_pytest.sh
+  --run-all models/demos/deepseek_v41_flash_d_p/tests/perf/test_mhc_post_probe.py` (own open, profiler); bit-identity
+  `resident submit --cmd "scripts/run_safe_pytest.sh --run-all --no-precompile
+  models/demos/deepseek_v41_flash_d_p/tests/test_mhc_post_ports_beyond.py"`; gate
+  `PYTHONPATH=$PWD python -m models.demos.common.bringup gate PM.1 --spec $BRINGUP_SPEC --check`.

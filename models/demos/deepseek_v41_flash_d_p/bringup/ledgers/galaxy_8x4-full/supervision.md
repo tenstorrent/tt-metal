@@ -1830,3 +1830,13 @@ Next: PL.2 (5120 single), CU.3, CU.3P.
 
 ## 06:05 UTC: CU.3P PASS (abfde961ac4): 8192 bit-identical, packed fast tier, strict no-rebuild, deep leakage sweep. Chain done.
 - Applied PM.1 (mhc_post port move, perf pick, deps CU.3P) from the pending patch; validate clean. Pages: dead-code / broken-test items and the sparse_sdpa line removed. Pushing both names (owner), then resume --until PM.1.
+
+- 06:25 UTC PM.1 attempt 1: resident runner reloaded the model for the agent's packed check (pm1_packed). Host RAM available 284 GB before, 85 GB after with the model held. Hand-off level 20-30 GB not reached.
+- 06:54 UTC PM.1 (mhc_post port cores moved to column 11) waits for the owner's accept / reject. Bit-identical outputs; gate with the change on would PASS.
+  Op at 8192 (256 rows a chip): 239.0 -> 209.3 us; at 5120: 136.6 -> 136.2 us (no change, 1 unit a core either way).
+  Model, packed 8192 at 139k, wall ms grid -> moved: 4x2k 99.4 -> 98.4 (resumed 99.4 -> 98.1), 4x1792s 100.0 -> 98.9 (101.1 -> 100.1), 8x1k 104.7 -> 101.7 (104.0 -> 101.8); device -0.4..-0.6 ms (4x1792s resumed -1.6).
+  Gate A/B at 5120, tok/s steady moved vs old: 50k 78.9k vs 78.2k, 256k 74.5k vs 73.8k, 1M 66.3k vs 65.3k; resumed 73.8k vs 74.8k, 70.1k vs 70.3k, 63.4k vs 62.9k (noise, as expected at 5120).
+  Cost: 6 resident-runner model loads in this task (the switch is not in batch_call_settings, so each side took a fresh load). Host RAM available 85 GB with the model held.
+- 06:5x OWNER: accept PM.1 (mhc_post port move). decide --accept recorded; orchestrator resumed (--until PM.1) for the accept gate (fresh full-model process). RAM avail 86 GB before.
+- 07:0x OWNER: "do the fix" (FFN_FEED_PORTS per call) + latest perf tables for every packing, then an agent updates the capacity calculator artifact. Queued after PM.1 commits: pending/pl3_hooks_ffn_feed_ports.py (hooks.py) + pending/pl3_ladders_after_pm1.py (PL.3: PL.1's 7 ladders + PL.2's 5120 ladder, steady and resumed, hooks.py in its paths).
+- 07:2x PM.1 accept gate FAIL on my metric glob (outside_history_max_abs_diff* caught the 4 documentation variants, which differ by design; shipped 0.0, test passed). Fixed to the exact name as every other task, validate, classify framework, resumed (units left: outside_history, skip_positions). RAM avail 261 GB.

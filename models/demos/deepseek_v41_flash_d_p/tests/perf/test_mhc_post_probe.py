@@ -18,6 +18,8 @@ over cores): where the call's time goes.
   MHCP_T=160               rows a chip, comma-separated for several (PB.8: 160 = 5120 / 32 chips, 256 = 8192)
   MHCP_CALLS=4             profiled calls a site (after 2 warm-ups)
   MHCP_ZONES=1             print the zone table (0: spans only)
+  MHCP_PORTS=grid|beyond|both  the feed's port cores (PM.1, fork option feed_ports_beyond): in the cap's last column
+                           (grid) or the grid's 12th column (beyond); both = run both and check them against each other
 """
 
 import csv
@@ -59,7 +61,7 @@ _SEMS = {}
 
 def _sems(mesh):
     if id(mesh) not in _SEMS:
-        g = _grid(mesh) or mesh.compute_with_storage_grid_size()
+        g = mesh.compute_with_storage_grid_size()  # (PM.1: the whole grid, so the ports may sit past the cap)
         crs = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))])
         handles = [ttnn.create_global_semaphore(mesh, crs, 0) for _ in range(2)]
         ttnn.synchronize_device(mesh)
@@ -98,7 +100,7 @@ def _inputs(mesh, seed, T=T):
     return f, x, _dev(mix, mesh), _dev(w, mesh, shard=False), hc, gamma
 
 
-def _call(mesh, ins, *, feed=None, fast=False, v2=False):
+def _call(mesh, ins, *, feed=None, fast=False, v2=False, beyond=False):
     f, x, md, wd, hc, gamma = ins
     cfg = ttnn.ComputeConfigDescriptor(**CFG)
     kw = dict(stats_weight=wd, compute_kernel_config=cfg, post_col=N, comb_col=2 * N, max_grid=_grid(mesh))
@@ -108,6 +110,8 @@ def _call(mesh, ins, *, feed=None, fast=False, v2=False):
         kw.update(fast=True)
     if v2:
         kw.update(v2=True)
+    if beyond and feed is not None:
+        kw.update(feed_ports_beyond=True)
     return ttnn.bringup.mhc_post(f, x, md, md, collapse_pre=md, norm_weight=gamma, norm_eps=1e-6, **kw, **hc)
 
 
@@ -203,6 +207,8 @@ def test_mhc_post_probe():
         "v2": [(True, True)],
         "v2both": [(True, False), (True, True)],
     }.get(fast_env, [(fast_env == "1", False)])
+    ports = {"grid": [False], "beyond": [True], "both": [False, True]}[os.environ.get("MHCP_PORTS", "grid")]
+    variants = [(f, v, b) for f, v in variants for b in ports]
     rows = [int(v) for v in os.environ.get("MHCP_T", str(T)).split(",")]
     calls = int(os.environ.get("MHCP_CALLS", "4"))
     zones = os.environ.get("MHCP_ZONES", "1") == "1"
@@ -216,16 +222,16 @@ def test_mhc_post_probe():
             ins = _inputs(mesh, 5, tr)
             feed = _dev(torch.zeros(nd, 1, 4 * tr, C // 4), mesh, ttnn.bfloat16)
             for site in sites:
-                for fast, v2 in variants:
-                    kw = dict(feed=feed if site == "attn" else None, fast=fast, v2=v2)
+                for fast, v2, beyond in variants:
+                    kw = dict(feed=feed if site == "attn" else None, fast=fast, v2=v2, beyond=beyond)
                     for k in range(2 + calls):
                         out = _call(mesh, ins, **kw)
-                        labels.append((f"T{tr} {site} fast={int(fast)} v2={int(v2)}", k >= 2))
+                        labels.append((f"T{tr} {site} fast={int(fast)} v2={int(v2)} beyond={int(beyond)}", k >= 2))
                     ttnn.synchronize_device(mesh)
                     got = [_chips(t) for t in out]
                     if site == "attn":
                         got.append(_chips(feed))
-                    results[(tr, site, fast, v2)] = got
+                    results[(tr, site, fast, v2, beyond)] = got
                     ttnn.ReadDeviceProfiler(mesh)
     finally:
         _close(mesh)
@@ -239,10 +245,10 @@ def test_mhc_post_probe():
         print(f"[{label}] spans (slowest chip, us): {[round(v, 1) for v in s]}  median {statistics.median(s):.1f}")
     names = ["x_out", "stats", "hc", "y", "feed"]
     if len(variants) == 2:
-        (fa, va), (fb, vb) = variants
+        va, vb = variants
         for tr in rows:
             for site in sites:
-                a, b = results[(tr, site, fa, va)], results[(tr, site, fb, vb)]
+                a, b = results[(tr, site, *va)], results[(tr, site, *vb)]
                 for i, (ta, tb) in enumerate(zip(a, b)):
                     diff = sum(int((_bits(p) != _bits(q)).sum()) for p, q in zip(ta, tb))
                     mx = max(float((p.float() - q.float()).abs().max()) for p, q in zip(ta, tb))

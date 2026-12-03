@@ -137,6 +137,11 @@ void bind_mhc_post_ttnn(nb::module_& mod) {
                 other-chip y tiles land straight in the port cores' L1 (no DRAM staging) when the landing fits; with
                 one unit a core a W block's cores sit in one grid column and share W by NoC multicast; a root's hc
                 transposes run on its SFPU. Bit-identical to fast.
+            feed_ports_beyond (bool, optional; default False = off; deepseek_v41_flash_d_p PM.1, FFN_FEED_PORTS):
+                with feed_output, the 2 feed_num_links port cores sit in the device grid's first column beyond
+                max_grid (bottom up) instead of inside it, so the units split over the whole max_grid; the
+                feed_semaphores must then cover those cores. No column beyond (no max_grid, or as wide as the grid):
+                the ports stay inside the grid. Bit-identical.
 
         Returns:
             ttnn.Tensor: X' (..., T, n*C), the residual's dtype, TILE, DRAM interleaved; with stats_weight the tuple
@@ -173,7 +178,8 @@ void bind_mhc_post_ttnn(nb::module_& mod) {
         nb::arg("feed_num_links") = 1,
         nb::arg("feed_cluster_axis") = 1,
         nb::arg("fast") = false,
-        nb::arg("v2") = false);
+        nb::arg("v2") = false,
+        nb::arg("feed_ports_beyond") = false);
 
     mod.def(
         "_mhc_post_ttnn_program_descriptor",

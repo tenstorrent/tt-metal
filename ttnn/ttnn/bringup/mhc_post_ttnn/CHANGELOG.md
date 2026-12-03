@@ -383,3 +383,30 @@ two perf-tournament rounds); its golden suite is `eval/golden_tests/mhc_post` on
   the `_op_contract` classes where they exist (same objects, behaviour unchanged here) and else defines the same
   NotImplementedError hierarchy.
 - Files: the fork's Python op, `*_nanobind.cpp`, `device/*_device_operation_types.hpp` (comment), one unit test.
+
+### 2026-12-03: `feed_ports_beyond`: the feed's port cores past `max_grid` (deepseek_v41_flash_d_p PM.1)
+- What: opt-in `feed_ports_beyond=False` (with `feed_output`; `MhcPostStatsParams::feed_beyond`, hashed only when on):
+  the 2 L port cores (fabric reader / sender, no matmul) sit in the device grid's first column past `max_grid`
+  (bottom up: (grid.x, full.y - 1 - s), the same logical cores on every chip) instead of inside it; the units split
+  over the whole `max_grid` (the v2 W segments see no port; the non-v2 split takes all of `max_grid`). The feed table's
+  port words, the fabric connections (append_fabric_connection_rt_args on the port core), the port semaphores, the
+  landing CB / SEM_LAND and the ready / arrival targets all follow the `ports` vector, so nothing else changed. No
+  column past `max_grid` (no cap, or max_grid as wide as the grid): the off placement. The caller's feed_semaphores must
+  cover the port cores (the model makes them over the whole grid).
+- Why: OWNER 2026-12-03 (rule 18 caps matmul cores only): at [256, 5120] a chip (the packed 8192 chunk) the plan picks
+  B = 6, 27 x 8 = 216 units sized for 110 cores (<= 2 a core); with the 4 ports inside the cap 106 cores were free, so
+  4 cores ran 3 units and their rows' roots waited on them.
+- Precision: bit-identical (X', stats, hc, y, feed_output): the same units, the same sums, the ports only move.
+- Measured (8x4 Galaxy, FABRIC_2D_TORUS_XY, fast + v2, feed 2 links, device profiler, slowest chip, median of 6;
+  models/demos/deepseek_v41_flash_d_p/tests/perf/test_mhc_post_probe.py MHCP_PORTS=both): [160, 5120] 136.6 -> 136.2 us
+  (one unit a core either way: no change); [256, 5120] 239.0 -> 209.3 us.
+- Tests: `tests/unit/test_mhc_post_ports_beyond.py` (new: beyond vs inside, fast + v2, every output bit-identical, 3
+  repeated beyond calls; [64, 640], [160, 5120], [256, 5120], [640, 1280]), on the model's resident mesh through
+  models/demos/deepseek_v41_flash_d_p/tests/test_mhc_post_ports_beyond.py: 4 / 4. Fork regression not run on the 8x4
+  (owner: no fork suites on the 8x4); off = every program, argument and hash as before.
+- Cores (8x4, feed 2 links): ports (11, 6..9), 4 cores, no matmul; units + spare-core roots inside the 11 x 10 cap
+  ([160, 5120]: 100 unit cores + 5 roots; [256, 5120]: 110 unit cores, roots on unit cores); 110 at most run the
+  stats matmul.
+- Needed by: deepseek_v41_flash_d_p PM.1 (setting FFN_FEED_PORTS, tt/model.py _ffn_feed_kwargs, tt/ffn_feed.py).
+- Files: `mhc_post_ttnn.{hpp,cpp}`, `mhc_post_ttnn_nanobind.cpp`, `device/mhc_post_stats_device_operation.{hpp,cpp}`,
+  `device/mhc_post_stats_program_factory.cpp`, `tests/unit/test_mhc_post_ports_beyond.py` (new).

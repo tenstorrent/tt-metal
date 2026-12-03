@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import ttnn
 
-from .cores import worker_cores
+from .cores import in_region
 from .settings import settings
 
 _SEMS: dict = {}  # id(mesh) -> (mesh, [handles], [addresses])
@@ -24,15 +24,22 @@ def links() -> int:
     return int(settings.get("FFN_FEED_LINKS"))
 
 
+def ports_beyond() -> bool:
+    """FFN_FEED_PORTS=beyond (PM.1): the fork's port cores in the grid's first column past the matmul cap (read per
+    call; inside a gather-hide region the op stays on the compute sub-device: the ports inside the cap)."""
+    return settings.get("FFN_FEED_PORTS") == "beyond" and not in_region()
+
+
 def prepare(mesh) -> list[int] | None:
-    """The feed's [ready, arrival] global-semaphore addresses for ``mesh`` (made on the first call: over the capped
-    worker grid, at 0, a device sync so every chip's zero has landed before any chip's first call). None when
+    """The feed's [ready, arrival] global-semaphore addresses for ``mesh`` (made on the first call: over the whole
+    compute grid (PM.1: the ports may sit past the matmul cap, FFN_FEED_PORTS), at 0, a device sync so every chip's zero has landed before any chip's first call). None when
     FFN_FEED is off."""
     if settings.get("FFN_FEED") != "on":
         return None
     hit = _SEMS.get(id(mesh))
     if hit is None or hit[0] is not mesh:
-        crs = worker_cores(mesh)
+        g = mesh.compute_with_storage_grid_size()
+        crs = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))})
         handles = [ttnn.create_global_semaphore(mesh, crs, 0) for _ in range(2)]
         ttnn.synchronize_device(mesh)  # (load time, once a mesh)
         hit = _SEMS[id(mesh)] = (mesh, handles, [int(ttnn.get_global_semaphore_address(h)) for h in handles])

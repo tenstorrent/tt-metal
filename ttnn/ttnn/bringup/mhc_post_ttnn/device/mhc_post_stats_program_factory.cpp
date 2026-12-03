@@ -81,7 +81,7 @@ constexpr uint32_t SEM_ROOT = 0;
 constexpr uint32_t SEM_NORM = 1;
 constexpr uint32_t SEM_FEED = 2;  // a port's count of finished units (one increment per (unit, target) it carries)
 constexpr uint32_t SEM_FEED_TEARDOWN = 3, SEM_FEED_BUFIDX = 4;  // a port's fabric connection's worker semaphores
-constexpr uint32_t SEM_W = 5;  // P.83 (fast, W shared): counts the W tiles the block's other cores forwarded here
+constexpr uint32_t SEM_W = 5;     // P.83 (fast, W shared): counts the W tiles the block's other cores forwarded here
 constexpr uint32_t SEM_LAND = 6;  // PB.8 (v2, feed landing): a port's landing address (its reader writes it at start)
 // PB.8 (v2): the feed landing's L1 never exceeds this (and never the workers' own CB total: the ports then fit where
 // the workers' CBs fit)
@@ -461,18 +461,26 @@ tt::tt_metal::ProgramDescriptor build_descriptor(
     TT_FATAL(!feed || params.norm, "mhc_post stats: feed needs norm");
     std::vector<CoreCoord> ports;
     CoreRangeSet work_set;
+    uint32_t grid_ports = 0;  // the ports inside the grid (PM.1 beyond: 0)
     if (feed) {
         const uint32_t G = grid.x * grid.y, np = 2 * params.feed_links;
         TT_FATAL(params.feed_links >= 1 && G > np + 1, "mhc_post stats: feed: {} ports do not fit {} cores", np, G);
+        // PM.1 (feed_beyond): the device grid's first column beyond max_grid, bottom up, when the device has it
+        const CoreCoord full = device->compute_with_storage_grid_size();
+        const bool beyond = params.feed_beyond && full.x > grid.x && np <= full.y;
         for (uint32_t s2 = 0; s2 < np; ++s2) {
-            if (v2) {  // PB.8: the last column, bottom up (the grid's other columns stay whole for the W segments)
+            if (beyond) {
+                ports.push_back(CoreCoord{grid.x, full.y - 1 - s2});
+            } else if (v2) {  // PB.8: the last column, bottom up (the grid's other columns stay whole for the W
+                              // segments)
                 ports.push_back(CoreCoord{grid.x - 1 - s2 / grid.y, grid.y - 1 - s2 % grid.y});
             } else {
                 const uint32_t i = G - 1 - s2;
                 ports.push_back(CoreCoord{i % grid.x, i / grid.x});
             }
         }
-        work_set = tt::tt_metal::num_cores_to_corerangeset(G - np, grid, true);
+        grid_ports = beyond ? 0 : np;
+        work_set = tt::tt_metal::num_cores_to_corerangeset(G - grid_ports, grid, true);
     }
     auto is_port = [&](const CoreCoord& c) { return std::find(ports.begin(), ports.end(), c) != ports.end(); };
     std::vector<CoreCoord> cores;
@@ -482,7 +490,7 @@ tt::tt_metal::ProgramDescriptor build_descriptor(
     // y0 + RT - 1; segments column-major, none holding a port), so each core's W share reaches the block's other cores
     // in one NoC multicast (and short hops); seg_of[b] = the segment's first core
     std::vector<CoreCoord> seg_of;
-    if (v2 && RT >= 2 && RT <= 32 && RT <= grid.y && p.units <= grid.x * grid.y - ports.size()) {
+    if (v2 && RT >= 2 && RT <= 32 && RT <= grid.y && p.units <= grid.x * grid.y - grid_ports) {
         for (uint32_t xx = 0; xx < grid.x && seg_of.size() < NB; ++xx) {
             for (uint32_t y0 = 0; y0 + RT <= grid.y && seg_of.size() < NB; y0 += RT) {
                 bool free = true;
@@ -624,7 +632,7 @@ tt::tt_metal::ProgramDescriptor build_descriptor(
     // (the writer skips its own block's pair and finds the port from the table)
     uint32_t grp = 1, cpt = 0;
     uint32_t land_slots = 0, land_bytes = 0;  // PB.8 (v2, feed): the landing (0 = off)
-    std::vector<uint32_t> feed_word;  // per unit: up to 2 (t + 1) | l << 8 halves, 0 = none
+    std::vector<uint32_t> feed_word;          // per unit: up to 2 (t + 1) | l << 8 halves, 0 = none
     FeedTable ft;
     if (feed) {
         const auto& ms = device->shape();
