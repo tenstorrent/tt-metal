@@ -2008,3 +2008,42 @@ def test_ring_carry_loader(fk, monkeypatch, h, R):
         for row in range(192):
             if row not in held:
                 assert bool((got[row] == -9.0).all()), (k, row)
+
+
+@pytest.mark.parametrize("h", [512, 6144 + 512])
+def test_ring_carry_loader_exact_rows(fk, monkeypatch, h):
+    """load_rows: the APC's bf16 halo rows (valid on the user's mesh row only) -> P's ring rows p % 192 on every chip, exactly (no fp8)"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+
+    _stub_p_window(fk, monkeypatch)
+    _fake_views(fk, monkeypatch)
+    monkeypatch.setattr(PS, "copy_offs", _fake_copy_offs(fk))
+    bc = _fake_bcast_sp(fk)
+
+    def gather_out(t, out):
+        g = bc(t)
+        for k in out.d:
+            out.d[k].copy_(g.d[k].reshape(out.d[k].shape))
+        fk.deallocate(g)
+        return out
+
+    U, b = 2, 5
+    d = _dmodel(fk, U, True, R=288)
+    st = PS.PagedPStore(d, chunk_sizes=(1024,))
+    ld = PV.RingCarryLoader(st, gather_out)
+    ring = fk._dev([1, 1, 192, 512], {k: torch.full((192, 8), -9.0) for k in fk._keys()}, "bf16", "rm")
+    nat = torch.stack([torch.full((8,), float(p) + 0.123) for p in range(h - 128, h)])
+    rows = fk._dev(
+        [1, 1, 128, 512],
+        {k: (nat.clone() if k[0] == b // U else torch.full((128, 8), -5.0)) for k in fk._keys()},
+        "bf16",
+        "rm",
+    )  # (valid on the user's mesh row only, as the APC's restore leaves them)
+    st.bind(b, None, 0, h)
+    ld.load_rows(rows, h, ring)
+    st.finish()
+    for k in ring.d:
+        got = ring.d[k].reshape(192, 8)
+        for i, p in enumerate(range(h - 128, h)):
+            assert torch.equal(got[p % 192], nat[i]), (k, p)

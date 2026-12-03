@@ -358,11 +358,13 @@ def key_block_view(role: tuple):
 
 
 # ---- ST-3: the window carry at a resume point h, from the store's rings (device)
-def load_window_carry(windows, layers, h: int, store) -> int:
+def load_window_carry(windows, layers, h: int, store, rows=None) -> int:
     """At a resume at h (after the rings hold [h - 128, h): the APC's halo restore, or put_carry at a user switch): every listed
     layer's P window cache loads its carry from the store's rings on the device (``store.ring_loader``: rel7's p_views.RingCarryLoader)
     with load_host's bookkeeping (TtWindowCache.load_ring_device), so the chunk at h reads it (carry_ready) instead of truncating.
-    ``windows``: {layer: TtWindowCache} (P's slot state's window caches). -> layers loaded."""
+    ``windows``: {layer: TtWindowCache} (P's slot state's window caches). ``rows`` {layer: [1, 1, 128, 512] bf16 tensor} (the APC's
+    restored bf16 halo records, valid on the user's mesh row): the EXACT carry from those rows instead of the fp8 rings (an APC hit);
+    None: from the rings (a user switch). -> layers loaded."""
     ld = getattr(store, "ring_loader", None)
     if ld is None:
         raise RuntimeError(
@@ -371,6 +373,9 @@ def load_window_carry(windows, layers, h: int, store) -> int:
     n = 0
     for L in layers:
         wc = windows[int(L)]
-        wc.load_ring_device(int(h), lambda ring_t, L=int(L): ld.load(L, int(h), ring_t))
+        if rows is not None and int(L) in rows:
+            wc.load_ring_device(int(h), lambda ring_t, L=int(L): ld.load_rows(rows[L], int(h), ring_t))
+        else:
+            wc.load_ring_device(int(h), lambda ring_t, L=int(L): ld.load(L, int(h), ring_t))
         n += 1
     return n

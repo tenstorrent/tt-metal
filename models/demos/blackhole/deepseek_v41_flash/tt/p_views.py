@@ -796,6 +796,25 @@ class RingCarryLoader:
         copy_offs(ring_t, self.gath, self.ids_w, self.W, base=0, n_cores=min(64, self.W), row_b=2 * ROW_B)
         st.stats["carry_loads"] = st.stats.get("carry_loads", 0) + 1
 
+    def load_rows(self, rows_t, h, ring_t, user=None):
+        """The EXACT carry (coordinator 12-03: APC hits): bf16 rows of positions [h - 128, h) as given ([1, 1, 128, 512] bf16 ROW_MAJOR,
+        valid on the user's mesh row: the APC's restored halo record, P's carry format) -> P's ring rows p % 192 on every chip, without
+        the rings' fp8: the gather over the mesh rows + copy_offs (the same programs as load's last two steps)."""
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_store import copy_offs
+
+        ttnn, st = self.ttnn, self.store
+        assert (int(rows_t.shape[-2]), int(rows_t.shape[-1])) == (
+            self.W,
+            ROW_B,
+        ) and rows_t.dtype == ttnn.bfloat16, rows_t.shape
+        _g, dst, src0 = self.ids(0, h, user=user)
+        w = torch.cat([torch.zeros(self.HDR, dtype=torch.long), dst])
+        w[0] = src0
+        ttnn.copy_host_to_device_tensor(st._host(w.reshape(1, -1).to(torch.int32), dims=(None, None)), self.ids_w)
+        self.g(rows_t, self.gath)
+        copy_offs(ring_t, self.gath, self.ids_w, self.W, base=0, n_cores=min(64, self.W), row_b=2 * ROW_B)
+        st.stats["carry_loads"] = st.stats.get("carry_loads", 0) + 1
+
     def warm(self, ring_t):
         """Every program of a load (all ids SKIP: nothing moves), before rel7's first capture; ``ring_t``: any P ring tensor."""
         st = self.store

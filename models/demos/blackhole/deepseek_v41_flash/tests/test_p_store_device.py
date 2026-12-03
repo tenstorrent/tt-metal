@@ -592,9 +592,31 @@ def test_p_store(mesh_device, device_params, monkeypatch):
             ra, rd = sr.window[L].ring, sdv.window[L].ring
             same_book = (ra.pos, ra.vend, ra.own) == (rd.pos, rd.vend, rd.own) and sdv.window[L].carry_ready(h)
             rl[L] = dict(rows=same_rows, bookkeeping=bool(same_book))
+        # (the exact arm, coordinator 12-03: the bf16 rows themselves (an APC hit's restored halo records) -> load_rows, vs load_host of
+        # the same bf16 rows: no fp8 anywhere; a third state)
+        sx, sxr = model.new_state(MAXSEQ), model.new_state(MAXSEQ)
+        ex = {}
+        for L in LAYERS:
+            rows_t = ttnn.from_torch(
+                carries[L].reshape(1, 1, 128, 512),
+                device=mesh_device,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+            )
+            sx.window[L].load_ring_device(h, lambda rt, L=L, rows_t=rows_t: ld.load_rows(rows_t, h, rt))
+            model.sync()
+            ttnn.deallocate(rows_t)
+            sxr.window[L].load_host(carries[L].to(torch.bfloat16), h - 128)
+            a, bb = sxr.window[L].ring.host_rows(), sx.window[L].ring.host_rows()
+            rows = torch.tensor([p % 192 for p in range(h - 128, h)])
+            ex[L] = all(bool(torch.equal(a[k][rows], bb[k][rows])) for k in (0, R_ * C_ - 1))
+        res["ring_load_exact_rows"] = {str(k): v for k, v in ex.items()}
+        sx.free()
+        sxr.free()
         store.finish()
         res["ring_load"] = {str(k): v for k, v in rl.items()}
-        ok_ring = all(v["rows"] and v["bookkeeping"] for v in rl.values())
+        ok_ring = all(v["rows"] and v["bookkeeping"] for v in rl.values()) and all(ex.values())
         # one chunk at h from each state (the store bound at h: its views rebuilt; the same writes twice)
         ext = torch.randint(100, 120000, (CHUNK,), generator=torch.Generator().manual_seed(77), dtype=torch.int64)
         full = torch.cat([tokens, ext])
