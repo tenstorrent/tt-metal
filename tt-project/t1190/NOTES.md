@@ -49,12 +49,36 @@ embedder's share is taken out, op by op. CPU only, from the rows task 1161 saved
 - `check["KK"]`: the block with the authors' own time embedding (task 1161's figure).
 - `temb`, `input`, `block0_weights_bf16_exact`, `cpu_bf16_flags`.
 
+## After the run (written while it ran)
+
+- `read1190.py` (json only): applies RULE.txt to left.json and writes BLOCKS-2.txt: controls, TABLE 1 (each block:
+  task 1161's figure, D, A, D / A, verdict), TABLE 2 (the ops of the 7 blocks with op rows), BY THE RULE (steps 1
+  to 3, mechanical), LISTED ONLY (floor, direct, gain, PCC, table movement, the recovered tables). Its layout was
+  tried on a made-up left.json built from task 1161's figures (`/home/smarton/fasth3/data/t1190/work/fake/`), not
+  on results.
+- `extras1190.py` (listed only, not part of the rule): fits the device's effective AdaLN scale, shift and gate from
+  its own op rows (a per-feature line of the device's op output on the authors' fp32 op output before the table)
+  and splits each op's D into a table part and a rest; writes `/home/smarton/fasth3/data/t1190/cpu-left/extras.json`.
+  `--selftest` printed "EXTRAS SELFTEST OK" (19:26 PST 12-02).
+- `post1190.sh`: waits on fasth3-cpu's place for the forward to end, then runs extras1190.py and read1190.py.
+  Detached as `post1190` at 19:30 PST 12-02 (pid 3473983): log `tt-project/state/runs/4349/post1190.log`,
+  rc `tt-project/state/runs/4349/post1190.rc`; probe
+  `tt-project/harness/bin/ttp detach --check tt-project/state/runs/4349/post1190.rc`. Reads files only.
+- Quick checks (selftest, the reader on the made-up file, a look at saved rows) ran directly, single thread,
+  seconds long; the forward and extras1190.py on the real rows go through fasth3-cpu.
+- Edge case said openly: RULE.txt does not judge block 50's text rows. The device's block 50 leaves the text rows
+  unset (task 1161's figure for them is nan), and read1190.py applies the rule as written: it prints
+  "(not judged: text would be above)" if an op of block 50 would be above on text rows only.
+- First control from the run (19:29 PST): block 1 with the authors' own time embedding gives video 0.1062,
+  audio 0.0271, the same as task 1161's force.json (`own`), so this copy of the script reproduces task 1161.
+
 ## Next step
 
-1. When `left1190.rc` exists: it must read 0 and left.json must hold `"complete": true`.
-2. `python3 -I tt-project/t1190/read1190.py` applies RULE.txt to left.json and writes
-   `/home/smarton/fasth3/private/lightx2v-text-fwd1/blocks-left/BLOCKS-2.txt`.
+1. When `left1190.rc` and `post1190.rc` exist: both must read 0 and left.json must hold `"complete": true`.
+2. Read `/home/smarton/fasth3/private/lightx2v-text-fwd1/blocks-left/BLOCKS-2.txt` (post1190.sh writes it; by hand:
+   `python3 -I tt-project/t1190/read1190.py --out <that path>`).
 3. Write `CONCLUSION.txt` there by the rule's three outcomes, with the not-checked list and the closing line on
    the ErosMax forward-1 audio drift (from `/home/smarton/fasth3/private/turbo-sampler/DIFF.txt`, task 1182's
    section, read only, no run on that file).
 4. A proposal (op, unit test, one device job, not started) only if a port difference is named.
+5. `ttp obligation receipt o413 "<evidence>"` once CONCLUSION.txt exists and is checked.
