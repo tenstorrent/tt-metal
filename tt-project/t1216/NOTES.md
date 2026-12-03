@@ -55,6 +55,12 @@ No code lands from this task (renders, measures, notes only).
   /home/smarton/fasth3/data/t1216/out/hfhc /home/smarton/fasth3/private/hyperflow-chain8` writes flicker.txt/.json,
   stills.png, crop-<window>.png, page/c<k>-diff.mp4 and index.html. Run it only while no job of the chain renders.
   measure1216.py (copy of #1203's, 4-clip joins) is not used.
+- LightX2V reference look (look1216.py ... ref; the chat's chain clips 1, 4, 8, read only): stills-lightx2v.png and
+  crop-<window>-lightx2v.png in the result folder. Read 02:48 PST 12-03: clip 1's sign text is as soft as the start
+  picture's; clip 4's letters have hard edges and the scene has moved closer; clip 8's letters carry bright halos and
+  the leaves are over-contrasted with crushed shadows. That is the look 'runs away the same way' must match.
+- partial1216.sh (detached as hfpartial) rewrites STATE.txt at 02:55:30, 02:57:30 and 02:59:10 PST with the rows of
+  the clips kept by then, while the chain's hook has not yet written d-rows.txt.
 
 ## Next step
 - When probe1216.sh 4 passes (4 clips kept) or the chain ended: read STATE.txt/d-rows.txt, make the stills of clips

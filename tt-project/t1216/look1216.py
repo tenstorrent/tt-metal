@@ -106,7 +106,7 @@ def sheets(cols, res, tag=""):
 
 
 def stills(root, res):
-    cl = dict(clips(root))
+    cl = {k: s for k, s in clips(root) if os.path.exists(s + ".served.mp4")}   # a job's last clip gets its export late
     pick = [k for k in (1, 4) if k in cl]
     if cl and max(cl) not in pick:
         pick.append(max(cl))
@@ -127,6 +127,8 @@ def page(root, res):
     (res / "page").mkdir(exist_ok=True)
     vids = []
     for k, stem in clips(root):
+        if not os.path.exists(stem + ".served.mp4"):
+            continue
         out = res / "page" / f"c{k}-diff.mp4"
         vids.append((k, out))
         if out.exists() and out.stat().st_mtime > os.path.getmtime(stem + ".served.mp4"):
