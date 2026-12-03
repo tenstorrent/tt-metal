@@ -2217,3 +2217,42 @@
 - Rule 20: no per-chunk value touched. Rule 18: no core change. One rebuild (`./build_metal.sh`, rc 0).
 - Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate FIX.49 --spec $BRINGUP_SPEC --check`.
 - Gate --check: PASS FIX.49 (cross-branch 5120: 0 mismatches / 0 repeat / 91 compared; determinism 0 on every variant; contract 0 failed).
+
+## FIX.48 (overseer, 2026-12-03): test_cache_starts under WINDOW_KV_KEEP=snapshot128 (owner-approved frozen-test edit)
+
+- Why: the test treated 0_window_kv as a linear [0, end) cache through state.served (tt/model.py served ->
+  TtWindowCache.to_host = the 192-row ring in natural order, zeros where it evicted). It went stale at P.42
+  (09295c85752); diagnosis results/analysis_20261202/cache_starts_diag.md (layer 0 PCC ~0.17 over [0, 6089), 192 /
+  128-row "changed" counts = ring eviction exactly).
+- Change (tests/bringup/contract/parts.py, test_cache_starts.py), branched on the config's `snapshot` flag only
+  (caches.served_configs; a config without it behaves as before):
+  - new parts.snapshot_records(state, layer, cfg, end): every chip's `snapshot_host()` [128, 512] bf16; chip 0's bytes
+    as the table's 4 records {(layer, pos): bytes}; fails if the chips differ, `snap_cap != C.snapshot_cap(end)`, or
+    `snap_missing` is set.
+  - parts.check_turn(..., snapshot=None): a snapshot config skips the three per-position rules (rows below start, rows
+    vs golden, pad rows) and runs C.snapshot_failures(kvc, gk, cfg, snapshot, layer, C.snapshot_cap(end), thr, ..).
+  - test: logs the per-position window rules n/a once per scenario (as test_runner_contract ~361); skips the window
+    config in the pulled-back "rows of [start, lo) unchanged" rule and layer 0's same-bytes rewrite; compressed KV /
+    index K rules unchanged.
+  - Optional ring check (last min(192, end - start) rows of to_host vs golden) NOT added: the ring of the main state
+    does not hold the last rows on a replay128 decoder-tail chunk (tt/model.py layer(): the tail state's ring), and
+    the ring only holds [ceil32(end) - 192, end) by 32-row blocks (_ring_natural), so the rule would need model
+    internals per path; the snapshot is what is served.
+- First device run (snapshot rules only): every per-position compressed / index check and every snapshot comparison
+  passed; the only failures were golden COVERAGE (116 lines): (a) 0_window_kv of the 32 layers without dumps in
+  cold_mid_end / follow_block / follow_tile: the golden holds their window rows only at [4992, 5120) and
+  [10016, 10240) (ring snapshots at 5120, 10208, 10240), and those turns' snapshot ranges ([5952, 6080),
+  [2368, 2496), [5888, 6016), [2688, 2816)) hold none; pulled_back (cap 10112) covers all 40. (b) 4_index_k_r1 of
+  the re-index layers 24 / 28 / 32 / 36 in every scenario: P.39 puts them in served_configs' index config (``of``),
+  but layer_configs(i) / state.served give them no index_k (their rows are layer 20's): stale since P.39, unrelated to
+  snapshot128. Fix: test_cache_starts.coverage_configs drops both kinds from the coverage list, each printed with
+  its reason; no comparison rule changed.
+- serving_contract.md: the Input "Tests" line (seed and galaxy_8x4 starts), the KV cache Tests line and the
+  test_cache_starts plan line (galaxy_8x4 plans: cold (0,5120)(5120,6089); 2536 then (2496,6072); 2866 then
+  (2848,6073); 2536 then (2496,7616)(5120,10144)).
+- Rule 20: no per-chunk value or model code touched (tests and docs only).
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate FIX.48 --spec $BRINGUP_SPEC --check --unit VF.1`.
+- Gate --check --unit VF.1: PASS (958 s, safe runner: the test builds its own 40-layer model, not BATCH_SHARED):
+  cold_mid_end / follow_block / follow_tile / pulled_back 0 failures each; snapshot compared for all 40 layers at
+  every turn's cap; golden coverage n/a printed for 32 window layers (no golden row in range) in the first three and
+  for index layers 24/28/32/36 in all four. FIX.48#test_determinism not run here (brief: VF.1 only on the device).

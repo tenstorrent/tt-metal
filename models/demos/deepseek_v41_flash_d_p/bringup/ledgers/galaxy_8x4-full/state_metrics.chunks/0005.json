@@ -511,6 +511,11 @@
   "program_builds_after_warmup_single8192": 0,
   "program_builds_after_warmup_single8192_tagentic_cc": 0
  },
+ "FIX.48": {
+  "determinism_max_abs_diff": 0.0,
+  "determinism_max_abs_diff_code": 0.0,
+  "determinism_max_abs_diff_novel": 0.0
+ },
  "FIX.49": {
   "contract_checks_failed": 0,
   "contract_checks_failed_decoder_skip": 0,

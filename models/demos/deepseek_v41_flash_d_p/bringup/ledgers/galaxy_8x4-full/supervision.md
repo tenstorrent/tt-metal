@@ -1776,3 +1776,6 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
 
 ## 00:25 UTC: standalone step's 8192 / batching check passed
 - MN.1P PASS (16d5126dc56), including the align() header swap on the device. Next: FIX.49 (last two helper-lib deps), then FIX.48, then the final verification.
+
+## 00:40 UTC: last helper-lib deps removed
+- FIX.49 PASS (28e53cb3001): rotary fork guards up_front_compile.hpp with __has_include; mhc_pre / mhc_post / rms_norm use ttnn/ttnn/bringup/_contract.py (reuses _op_contract where present). Bit-identical, determinism 0, contract 0. Hand-off page note updated. Next: test_cache_starts update (FIX.48), then the final verification.

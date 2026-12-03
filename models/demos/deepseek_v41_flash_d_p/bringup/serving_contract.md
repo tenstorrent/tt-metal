@@ -58,8 +58,10 @@ Build:
   `model.layer(i, h, start, state, end=None)` (`end` = actual_end), `begin_chunk(tokens, start)`. Hidden rows from
   `to_host` / `logits(hidden, rows)` are device-major in that layout (natural order when start % chunk == 0).
 
-Tests: `test_cache_starts.py` (layer 0 from `embed` with the server's ids at starts 0, 960, 1312, 2048),
-`test_adapter_acks.py` (the real payload through the runtime), `test_runner_contract.py`.
+Tests: `test_cache_starts.py` (layer 0 from `embed` with the server's ids at the starts of server_rules.SCENARIOS:
+seed 2048 / 4096: 0, 960, 1312, 2048; galaxy_8x4 5120 / 10240: 0, 2496, 2848, 5120; under WINDOW_KV_KEEP=snapshot128
+the window KV through its served snapshot at decode's cap after every turn, the per-position rules on the compressed
+KV and index K only, FIX.48), `test_adapter_acks.py` (the real payload through the runtime), `test_runner_contract.py`.
 
 ## KV cache
 
@@ -294,7 +296,7 @@ Rules:
   [0, ceil32(length)). `state.load_served(layer, tensors, length)` and `state.load_tokens(ids)` load a migrated prefix.
 
 Tests: `test_kv_layout.py` (memory configs, table vs allocation), `test_cache_starts.py` (read back through
-`state.served`).
+`state.served`; the window snapshot through the cache's `snapshot_host()`, FIX.48).
 
 ## Attention and cache writes
 
@@ -334,7 +336,9 @@ Build:
 
 Test: `test_cache_starts.py`, at chunk 2048 / max 4096. cold_mid_end: (0, 2048), (2048, 3017). follow_block: 1000,
 then (960, 3000). follow_tile: kv_block 32, 1330, then (1312, 3001). pulled_back: 1000, then (960, 3008),
-(2048, 4000). Checked for every served cache of the gate's block type.
+(2048, 4000). galaxy_8x4 (chunk 5120 / max 10240): cold_mid_end (0, 5120), (5120, 6089); follow_block 2536, then
+(2496, 6072); follow_tile 2866, then (2848, 6073); pulled_back 2536, then (2496, 7616), (5120, 10144). Checked for every
+served cache of the gate's block type (0_window_kv under snapshot128: its snapshot, FIX.48).
 
 ## Acks
 

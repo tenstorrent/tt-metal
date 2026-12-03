@@ -2015,16 +2015,8 @@ tasks:
   - FIX.49
   gate:
     cmd: BRINGUP_TASK=VF.1 BRINGUP_CHUNK=5120 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/bringup/contract/test_cache_starts.py
-    metrics:
-      err_layer_L*: <= limit
-      err_state_*_L*: <= limit
-      err_final_hidden*: <= limit
-      top5_overlap*: '>= limit'
+    metrics:  # overseer 2026-12-03: test_cache_starts asserts (no metrics); VF.1's limits came with --gate VF.1
       determinism_max_abs_diff*: == 0
-      contract_checks_failed*: == 0
-      cross_branch_mismatch_*: == 0
-      cross_branch_repeat_mismatch_*: == 0
-      cross_branch_compared_*: '> 0'
   device: true
   paths:
   - models/demos/deepseek_v41_flash_d_p/tests/bringup/contract/test_cache_starts.py

@@ -1,0 +1,81 @@
+{
+ "used": [
+  {
+   "id": "DS41-219",
+   "how": "the snapshot is checked at decode's cap actual_end // 64 x 64 (C.snapshot_cap(end)), not end - 1",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-216",
+   "how": "parts.snapshot_records checks every chip's snapshot bytes equal to chip 0's (whole-column replica faults)",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-218",
+   "how": "snapshot rewritten every chunk by design: the per-position / pulled-back byte rules are n/a for 0_window_kv",
+   "traced": false,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "the golden's window rows of a layer without dumps exist only at its ring snapshots ([4992,5120), [10016,10240) on galaxy_8x4): a snapshot-only window check cannot cover those layers in scenarios whose caps miss them",
+  "P.39's fp8 index config lists the re-index layers (of) but layer_configs / state.served give them no index_k: coverage of served_configs fails for them (DS41-462)"
+ ],
+ "overseer": [
+  {
+   "id": "FIX.48",
+   "answer": "done",
+   "evidence": "parts.snapshot_records + check_turn(snapshot=...) + test_cache_starts n/a branches; optional ring check not added (replay128 tail ring, BREADCRUMBS FIX.48). Also needed: golden-coverage n/a for non-dumped layers with no golden rows in the snapshot ranges and for re-index layers 24/28/32/36 (first device run: 116 coverage-only failures, 0 comparison failures). VF.1 result in BREADCRUMBS."
+  },
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "test-only change, no padding or kernel work"
+  },
+  {
+   "id": "OV-23",
+   "answer": "n/a",
+   "evidence": "no Python-built op added or touched"
+  },
+  {
+   "id": "OV-25",
+   "answer": "done",
+   "evidence": "no fork suites run; only VF.1 on the device"
+  },
+  {
+   "id": "OV-114",
+   "answer": "n/a",
+   "evidence": "no ladder / A/B / perf table in this step"
+  },
+  {
+   "id": "OV-115",
+   "answer": "n/a",
+   "evidence": "no perf measurement in this step"
+  }
+ ],
+ "cited_only": [
+  "DS41-462"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "FIX.48",
+  "role": "overseer",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-03T01:26:17",
+  "head": "28e53cb3001",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/FIX.48.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/FIX.48.overseer.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/serving_contract.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/bringup/contract/parts.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/bringup/contract/test_cache_starts.py"
+  ]
+ }
+}

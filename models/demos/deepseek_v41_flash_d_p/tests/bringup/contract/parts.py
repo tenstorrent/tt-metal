@@ -151,11 +151,46 @@ def bits(t: torch.Tensor) -> torch.Tensor:
     return t.contiguous().view(torch.int16)
 
 
-def check_turn(kvc, gk, layer: int, got: dict, held: dict | None, start: int, end: int, thr: float) -> list[str]:
+def snapshot_records(state, layer: int, cfg: dict, end: int) -> tuple[dict, list[str]]:
+    """WINDOW_KV_KEEP=snapshot128 (P.42; FIX.48): layer ``layer``'s served window snapshot after a turn ending at
+    ``end``, as the table's 4 records {(layer, pos): bytes} (chip 0's [128, 512] bf16 rows, row-major, 32 rows a
+    record; caches.decode's layout), and the failures of its device-side bookkeeping: every chip the same bytes, written
+    at decode's cap of ``end`` (caches.snapshot_cap), no rows the ring no longer held (``snap_missing``)."""
+    c = state.window[layer]
+    chips = [x.reshape(C.SNAP, cfg["width"]).to(torch.bfloat16).contiguous() for x in c.snapshot_host()]
+    fails, cap = [], C.snapshot_cap(end)
+    where = f"{cfg['name']} layer {layer} end {end} cap {cap}"
+    if c.snap_cap != cap:
+        fails.append(f"{where}: snapshot written at cap {c.snap_cap}, not {cap}")
+    if c.snap_missing is not None:
+        fails.append(f"{where}: snapshot rows of positions {c.snap_missing} missing (zero)")
+    bad = [q for q, x in enumerate(chips[1:], 1) if not torch.equal(bits(x), bits(chips[0]))]
+    if bad:
+        fails.append(f"{where}: chips {bad[:4]} hold other snapshot bytes than chip 0 (one device group, every chip)")
+    recs = {
+        (layer, pos): bits(chips[0][pos : pos + cfg["rows"]]).numpy().astype("<i2").tobytes()
+        for pos in range(0, C.SNAP, cfg["rows"])
+    }
+    return recs, fails
+
+
+def check_turn(
+    kvc, gk, layer: int, got: dict, held: dict | None, start: int, end: int, thr: float, snapshot: dict | None = None
+) -> list[str]:
     """After a turn [start, end): rows of [0, start) bit-identical to what the state held, rows of [start, end) vs the
-    golden (server per-channel PCC), the pad rows of the last record (and of a group still filling) exactly zero."""
+    golden (server per-channel PCC), the pad rows of the last record (and of a group still filling) exactly zero.
+    A snapshot config (caches.served_configs ``snapshot``: WINDOW_KV_KEEP=snapshot128, P.42; FIX.48): the per-position
+    rules do not apply (the 192-row ring evicts by design and serves no per-position rows); its served snapshot
+    ``snapshot`` (snapshot_records) is compared instead (caches.snapshot_failures at decode's cap of ``end``)."""
     fails = []
     for cfg in C.layer_configs(layer):
+        if cfg.get("snapshot"):
+            if snapshot is None:
+                fails.append(f"{cfg['name']} layer {layer}: snapshot config, but no served snapshot was read")
+            else:
+                cap = C.snapshot_cap(end)
+                fails += C.snapshot_failures(kvc, gk, cfg, snapshot, layer, cap, thr, f"[{start}, {end})")
+            continue
         t = got[cfg["name"]]
         a, b = C.rows_of(cfg, start, end)
         pad_end = R.ceil_to(end, 32) // cfg["ratio"]

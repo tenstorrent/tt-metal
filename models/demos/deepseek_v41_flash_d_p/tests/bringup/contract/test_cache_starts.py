@@ -23,6 +23,19 @@ source), after every turn: rows of [0, actual_start) bit-identical to what the s
 [actual_start, actual_end) vs the golden with the server's per-channel PCC (kv_dump_compare.tensor_pcc) >= max(0.93
 server, spec state 0.97); the pad rows of the last 32-token record exactly zero. Pulled back: rows of [960, 2048)
 unchanged by the pulled-back chunk and layer 0's window_kv rows of [2048, 3008) rewritten with the same bytes.
+
+WINDOW_KV_KEEP=snapshot128 (P.42, the default; FIX.48, owner-approved edit 2026-12-02): 0_window_kv is the 128-row
+snapshot (caches.served_configs ``snapshot``); the model keeps a 192-row ring for its own attention, which evicts by
+design and serves no per-position window rows. The three per-position window rules (rows below actual_start unchanged,
+rows of [actual_start, actual_end) vs the golden, the pulled-back chunk's rows and layer 0's same-bytes rewrite) are
+then n/a (logged), as in test_runner_contract; after every turn each layer's served snapshot (every chip, chip 0's
+bytes as the table's 4 records, parts.snapshot_records) is compared instead: caches.snapshot_failures at decode's cap
+of the turn's end (position p at row p % 128 for p in [cap - 128, cap) vs the golden, rows of no position < cap
+zero), written at that cap, no missing rows, the same bytes on every chip. The compressed KV and index K rules are
+unchanged (per-position caches). Golden coverage (every served (config, layer) compared at least once) leaves out a
+layer without dumps whose golden holds no window row in the snapshot ranges checked (galaxy_8x4: its ring snapshots
+hold [4992, 5120) and [10016, 10240) only) and the fp8 index config's re-index layers (P.39: their rows are the key
+source's; state.served gives them none), each printed.
 """
 
 import pytest
@@ -34,6 +47,29 @@ from models.demos.deepseek_v41_flash_d_p.tests.bringup.contract import server_ru
 
 S = spec()
 pytestmark = device_timeout(S)
+
+
+def coverage_configs(gk: C.GoldenKV, layers: list[int], caps: set, scenario: str) -> list[dict]:
+    """The (config, layer) pairs this test compares with the golden (FIX.48): caches.served_configs, without
+    - a snapshot config's layers whose golden holds no window row in any snapshot range checked ([cap - 128, cap) of
+      each turn's end): a layer without dumps has window rows only where the golden's ring snapshots are;
+    - an fp8 index config's re-index layers (``of``, P.39): they serve their key source's rows (alias), state.served
+      returns none for them, and their source's rows are compared (layer_configs gives them no index config)."""
+    out = []
+    for cfg in C.served_configs(layers):
+        drop = {}
+        if cfg.get("snapshot"):
+            for i in cfg["layers"]:
+                if not any(len(gk.select(cfg, i, max(0, c - C.SNAP), c)[0]) for c in caps if c > 0):
+                    drop[i] = f"no golden window row in the snapshot ranges of caps {sorted(caps)}"
+        for j, src in cfg.get("of", {}).items():
+            drop[j] = f"re-index layer: serves layer {src}'s keys (compared there)"
+        if drop:
+            for why in sorted(set(drop.values())):
+                ids = sorted(i for i, w in drop.items() if w == why)
+                print(f"[cache starts] {scenario}: {cfg['name']} golden coverage n/a for layers {ids}: {why}")
+        out.append(dict(cfg, layers=[i for i in cfg["layers"] if i not in drop]))
+    return out
 
 
 @pytest.mark.parametrize("scenario", list(R.SCENARIOS))
@@ -48,8 +84,15 @@ def test_cache_starts(mesh_device, scenario):
     turns = R.scenario_plan(scenario)
     print(f"[cache starts] {scenario}: block type {bt}, layers {layers}, SP {R.SP} (W {R.W}), turns {turns}")
     model = parts.build_model(mesh_device, S, layers)
+    snap = [c for c in C.served_configs(layers) if c.get("snapshot")]
+    if snap:  # FIX.48: (P.42) no per-position window KV is served
+        print(
+            f"[cache starts] {scenario}: {snap[0]['name']}: per-position rules (rows below actual_start, rows vs the "
+            "golden, pulled-back rewrite) n/a under WINDOW_KV_KEEP=snapshot128; the served snapshot is checked at "
+            "decode's cap after every turn"
+        )
     state = parts.new_state(model)
-    fails, held, prev_end = [], None, 0
+    fails, held, prev_end, caps = [], None, 0, set()
     for t, (resident, plan) in enumerate(turns):
         start, end = plan[0][0], plan[-1][1]
         assert start == R.align_down(resident, R.TILE)
@@ -60,12 +103,20 @@ def test_cache_starts(mesh_device, scenario):
             parts.run_chunk(model, state, gk, layers, lo, hi)
         for i in layers:
             got = parts.served(state, i, end)
+            sn = None
+            if snap:
+                sn, f = parts.snapshot_records(state, i, snap[0], end)
+                caps.add(C.snapshot_cap(end))
+                fails += [f"turn {t} {plan}: {x}" for x in f]
             fails += [
-                f"turn {t} {plan}: {f}" for f in parts.check_turn(kvc, gk, i, got, held and held[i], start, end, thr)
+                f"turn {t} {plan}: {f}"
+                for f in parts.check_turn(kvc, gk, i, got, held and held[i], start, end, thr, snapshot=sn)
             ]
             if before_last is not None:  # the pulled-back last chunk (prefill_writer.cpp:63-67)
                 lo, prev_hi = plan[-1][0], plan[-2][1]
                 for cfg in C.layer_configs(i):
+                    if cfg.get("snapshot"):  # (FIX.48: n/a, the snapshot is checked above)
+                        continue
                     a = C.rows_of(cfg, start, lo)
                     old, new = before_last[i][cfg["name"]], got[cfg["name"]]
                     if not parts.bits(new[a[0] : a[1]]).equal(parts.bits(old[a[0] : a[1]])):
@@ -73,7 +124,7 @@ def test_cache_starts(mesh_device, scenario):
                             f"{cfg['name']} layer {i}: rows of [{start}, {lo}) changed by the pulled-back chunk "
                             f"({lo}, {end}), which starts after them"
                         )
-                if i == 0:
+                if i == 0 and not snap:  # (FIX.48: n/a under snapshot128)
                     old, new = before_last[0][C.CONFIG_ORDER[0]][lo:prev_hi], got[C.CONFIG_ORDER[0]][lo:prev_hi]
                     if not parts.bits(new).equal(parts.bits(old)):
                         n = (parts.bits(new) != parts.bits(old)).any(dim=1).sum().item()
@@ -83,7 +134,7 @@ def test_cache_starts(mesh_device, scenario):
                         )
         held = {i: parts.served(state, i, end) for i in layers}
         prev_end = end
-    fails += gk.coverage_failures(C.served_configs(layers), "golden")
+    fails += gk.coverage_failures(coverage_configs(gk, layers, caps, scenario), "golden")
     if hasattr(state, "free"):
         state.free()
     print(f"[cache starts] {scenario}: golden comparison per config and mode: {gk.coverage_summary()}")
