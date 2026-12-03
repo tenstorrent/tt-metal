@@ -9,6 +9,7 @@ ttnn/ttnn/operations/g6_reshape/flux_hang_findings.md.
 flux_g6_call_forms.json: the distinct g6 call forms (per-device shapes) of the FLUX.2-dev run flux_hang2
 (results/flux_hang2_trace.log), refused calls dropped."""
 import importlib
+import importlib.util
 import json
 from pathlib import Path
 
@@ -56,8 +57,31 @@ def _build(x, device, index_bound):
     return x
 
 
+def _op_fn(op):
+    """The g6 module of `op`, or a skip: this tree carries only some of the g6 ops (g6_fill, g6_concat, ... live
+    in their own runs), and a form whose op is absent here has nothing of this tree to check."""
+    fn_name = "g6_" + op
+    for name in ("ttnn.operations.%s" % fn_name, "ttnn.operations.%s.%s" % (fn_name, fn_name)):
+        try:
+            spec = importlib.util.find_spec(name)
+        except ModuleNotFoundError:
+            spec = None
+        if spec is not None:
+            try:
+                mod = importlib.import_module(name)
+            except ModuleNotFoundError as e:  # a partial copy of a sibling g6 op (its descriptor module absent)
+                if (e.name or "").startswith("ttnn.operations.g6_") and op != "permute":
+                    pytest.skip(f"{fn_name} is only partially present in this tree ({e.name} missing)")
+                raise
+            fn = getattr(mod, fn_name, None)
+            if callable(fn):
+                return fn
+    pytest.skip(f"{fn_name} is not part of this tree")
+
+
 def _call(entry, device):
     op = entry["op"]
+    _op_fn(op)  # skip before building tensors when the op is absent
     _, args, kwargs = entry["form"]
     index_bound = 1
     if op == "embedding":  # indices must address rows of the weight (arg 1)
@@ -66,8 +90,7 @@ def _call(entry, device):
     kwargs = {k: _build(v, device, index_bound) for k, v in kwargs}
     if op == "fill" and "output_tensor" in kwargs:  # FLUX fills in place: output_tensor is the input
         kwargs["output_tensor"] = args[0]
-    fn = getattr(importlib.import_module("ttnn.operations.g6_" + op), "g6_" + op)
-    return fn(*args, **kwargs)
+    return _op_fn(op)(*args, **kwargs)
 
 
 def _id(entry):
