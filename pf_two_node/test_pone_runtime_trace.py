@@ -160,6 +160,14 @@ def test_pone_runtime_trace(mesh_device, device_params, monkeypatch):
     try:
         e1, _ = request("E1")
         e2, w_e = request("E2")
+        from pf_two_node import host_digest as HD
+
+        def host_state():  # (P's host bookkeeping after a request: the replay path must leave the same as eager)
+            d = HD.digest(rt.state(kv, 0), "st")
+            d.update(HD.digest(P.model.blocks, "blocks"))
+            return d
+
+        h_e2 = host_state()
         rec["eager_deterministic"] = same(e1, e2)
         rec["eager_ms"] = w_e
         e3, rec["eager_pipelined_ms"], rec["eager_host_ms"] = pipelined("E3")
@@ -172,6 +180,7 @@ def test_pone_runtime_trace(mesh_device, device_params, monkeypatch):
         rec["t1_ms"] = w_t1
         rec["t1_equal"] = same(t1, e2)
         t2, w_t2 = request("T2")
+        rec["host_state_vs_eager"] = HD.diff(h_e2, host_state())
         rec["traced_ms"] = w_t2
         rec["t2_equal"] = same(t2, e2)
         t3, rec["traced_pipelined_ms"], rec["traced_host_ms"] = pipelined("T3")
