@@ -582,6 +582,67 @@ def test_replays(mesh_device, order):
 
 
 @galaxy
+def test_slow_chip(mesh_device):
+    """Which chip is P2's slowest, and is it the same one from replay to replay? P1 + P2 as ONE trace (stamped
+    build), 8 rows, 2,048 picks a row spread over the chips; HY4_ATTN_REPLAYS (default 16) blocking replays with a
+    read of every chip's stamps after each. Per replay: the chips with the latest "partial handed to the reduce",
+    their own-partial, column-stage and row-stage times beside the median chip's; at the end how often each chip was
+    the last and each chip's mean over the replays (the mesh as 8 rows x 4 columns)."""
+    replays = int(os.environ.get("HY4_ATTN_REPLAYS", "16"))
+    case = spread_case(mesh_device, timing=True)
+    a = case.a
+
+    def step():
+        a.run_p1()
+        a.run_p2()
+
+    step()
+    if A.is_mock():
+        return
+    ttnn.synchronize_device(mesh_device)
+    assert not a.status(), f"words not at rest after a step: {a.status()}"
+    from models.experimental.hy4_preview.fused.layer_attn.tests.test_p2 import us
+
+    trace_id, _ = tracing.capture(mesh_device, step)
+    names = ("own partial", "column partials in", "row partials in", "ctx written", "post released", "partial handed")
+    last, sums = {}, {c: [0.0] * len(names) for c in a.topo.chips}
+    try:
+        for i in range(replays):
+            ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
+            ttnn.synchronize_device(mesh_device)
+            words = a.t.read_words()
+            five = lambda c, core: [int(v) for v in a.t.core_words(words[c], core)[[8, 9, 10, 11, 15]]]
+            per = {}
+            for c in a.topo.chips:
+                hub = five(c, A.POST_HUB)
+                merges = [five(c, m) for m in A.MERGE]
+                per[c] = [max(us(m[k] - m[0]) for m in merges) for k in (1, 2, 3, 4)] + [
+                    us(hub[2] - hub[0]),
+                    us(hub[4] - hub[0]),
+                ]
+                sums[c] = [x + y for x, y in zip(sums[c], per[c])]
+            order = sorted(a.topo.chips, key=lambda c: -per[c][-1])
+            med = [statistics.median(per[c][k] for c in a.topo.chips) for k in range(len(names))]
+            last[order[0]] = last.get(order[0], 0) + 1
+            logger.info(
+                f"HY4_MK8A slow chip replay {i}: median chip {[round(v, 1) for v in med]} ({', '.join(names)}); the "
+                f"three latest: " + "; ".join(f"{c} {[round(v, 1) for v in per[c]]}" for c in order[:3])
+            )
+    finally:
+        ttnn.release_trace(mesh_device, trace_id)
+    logger.info(
+        f"HY4_MK8A slow chip: over {replays} replays the last chip was: {sorted(last.items(), key=lambda kv: -kv[1])}"
+    )
+    for k, name in enumerate(names):
+        grid = [[sums[(r, c)][k] / replays for c in range(a.topo.mesh_shape[1])] for r in range(a.topo.mesh_shape[0])]
+        logger.info(
+            f"HY4_MK8A slow chip: mean over the replays of '{name}' (us after the chip's P2 kernels started), mesh rows x "
+            f"columns: {[[round(v, 1) for v in row] for row in grid]}"
+        )
+    assert not a.status(), f"words not at rest after the replays: {a.status()}"
+
+
+@galaxy
 def test_latency(mesh_device):
     """P1 + P2 as one trace on 32 chips, 8 rows: per call with 1 and 8 steps per trace, without and with stamps."""
     out = {}
@@ -589,6 +650,8 @@ def test_latency(mesh_device):
     for timing in (False, True):
         # (HY4_ATTN_APPEND: with P1's append of the 8 new rows, each on another owner chip)
         kw = dict(append=APPEND, append_keep=False) if APPEND else {}
+        if os.environ.get("HY4_TEST_LANE_FOLD") == "1":  # (the folded lane sum: tests/test_lane_fold.py has its rungs)
+            kw["lane_fold"] = True
         case = Case2(mesh_device, counts=counts, timing=timing, keep_out=False, **kw)
         a = case.a
         # every user's 2048 picks spread at random over the 32 chips: Binomial(2048, 1 / 32) rows per chip and user
@@ -647,6 +710,9 @@ def test_latency(mesh_device):
         assert not status, f"words not at rest after the traces: {status}"
         if timing:
             stage_times(case, f"layer latency [{FID}] P2")
+            from models.experimental.hy4_preview.fused.layer_attn.tests.test_p1 import unit_times
+
+            unit_times(a, [a.topo.root, a.topo.chips[-1]], [("post", a.post)], f"layer latency [{FID}] P2")
         ttnn.deallocate(case.kv)
         ttnn.deallocate(case.sel)
         a.release()
@@ -655,3 +721,72 @@ def test_latency(mesh_device):
             f"HY4_MK8A layer latency [{FID}{', append ' + APPEND if APPEND else ''}]: the attention half for 8 rows, traced: {out[(False, 8)]:.1f} us per step with 8 "
             f"steps per trace, {out[(False, 1)]:.1f} as a trace of its own (with stamps {out[(True, 8)]:.1f})"
         )
+
+
+# the RANGE form of the selection (AttnLayer.set_ranges; sparse_mla attend_program(ranges=): request B4a of the draft
+# chain): (top, start) per token row: a row past the top-k (the newest 2,048 positions: 128 rows on 16 chips), rows
+# bound late (start above 0), a short row, an idle row, a start above the top, a row with one position
+RANGE_TOPS = [30000, 9000, 700, 4500, 0xFFFFFFFF, 20000, 127, 2047]
+RANGE_STARTS = [0, 8500, 0, 4500, 0, 20001, 100, 0]
+
+
+@galaxy
+@pytest.mark.parametrize("rung", ["solo", "galaxy"])
+def test_ranges(mesh_device, rung):
+    """P2 with the selection as RANGES against the same rows as tables: per chip the table of the stripe rows the
+    chip owns of every token row's positions [max(start, top + 1 - 2048), top] (computed position by position on
+    the host), then set_ranges with the two pages and no table: F bit-equal (fixed order), words at rest. Then the
+    count page (set_sel_counts) with the tables' id rows and zeroed count rows: F bit-equal again."""
+    from models.experimental.hy4_preview.fused.sparse_mla.tests.test_ranges_host import expected
+
+    chips = [(0, 0)] if rung == "solo" else None
+    case = Case2(mesh_device, chips=chips, keep_out=False, append="truncate", append_keep=False, fixed_order=True)
+    a, cfg = case.a, case.cfg
+    lists = [[expected(t, s, c, cfg.topk) for t, s in zip(RANGE_TOPS, RANGE_STARTS)] for c in range(CHIPS)]
+    assert max((max(l) for per in lists for l in per if l), default=0) < cfg.rows_per_slot
+
+    def tables(zero_counts):
+        shards = []
+        for per in lists:
+            t = SL.selection_table(cfg, [torch.tensor(l, dtype=torch.long) for l in per])
+            if zero_counts:
+                t = t.clone()
+                t[0] = 0
+            shards.append(ttnn.from_torch(t[None, None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT))
+        return ttnn.to_device(
+            ttnn.from_host_shards(shards, mesh_device.shape), mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+
+    def run(label):
+        case.prefill()
+        ttnn.synchronize_device(mesh_device)
+        a.run_p2()
+        if A.is_mock():
+            return None
+        ttnn.synchronize_device(mesh_device)
+        status = a.status()
+        assert not status, f"{label}: words not at rest: {status}"
+        return a.read_root()["f"].clone()
+
+    sel, sel_ids = tables(False), tables(True)
+    a.set_cache(cfg, case.kv, sel, 0, keep_out=False)
+    f_table = run("table form")
+    a.set_cache(cfg, case.kv, sel_ids, 0, keep_out=False)
+    a.set_positions(RANGE_TOPS)
+    starts = a.page16(RANGE_STARTS, starts=True)
+    a.set_ranges(starts)
+    f_ranges = run("range form")
+    counts = a.page16([[len(l) for l in per] for per in lists])
+    a.set_sel_counts(counts)
+    f_counts = run("count page")
+    if A.is_mock():
+        return
+    bits = lambda t: t.to(torch.bfloat16).view(torch.int16)
+    d_r, d_c = int((bits(f_table) != bits(f_ranges)).sum()), int((bits(f_table) != bits(f_counts)).sum())
+    rows = [sum(len(per[u]) for c, per in enumerate(lists) if rung == "galaxy" or c == 0) for u in range(cfg.users)]
+    logger.info(
+        f"HY4_MK8A ranges {rung}: F of P2 with the range form against the table form of the same rows: {d_r} of "
+        f"{f_table.numel()} elements differ; with the count page: {d_c}; rows a token row over the chips that take "
+        f"part {rows}; F rms {float(f_table.float().pow(2).mean().sqrt()):.3e}"
+    )
+    assert d_r == 0 and d_c == 0, (d_r, d_c)
