@@ -143,8 +143,9 @@ def test_audio_decode_time(mesh_device):
     result, waves = {"latent_frames": AUDIO_FRAMES}, {}
     for mode in modes:
         os.environ["MAGI2_AUDIO_CHUNKED"] = "1" if mode.startswith("chunked") else "0"
-        if mode.startswith("chunked"):
-            os.environ["MAGI2_AUDIO_HALO"] = mode[len("chunked") :]
+        if mode.startswith("chunked"):  # chunked<halo>[p]: p = polyphase transposed convs
+            os.environ["MAGI2_AUDIO_HALO"] = mode[len("chunked") :].rstrip("p")
+        os.environ["MAGI2_AUDIO_POLYPHASE"] = "1" if mode.endswith("p") else "0"
         pipe.audio_decoder = None
         t0 = time.time()
         pipe.load_audio_decoder()
