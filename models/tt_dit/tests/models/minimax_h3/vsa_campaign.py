@@ -1,0 +1,90 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""The campaign inputs VSA vs dense is measured on, and their packed layouts computed from the inputs themselves.
+
+A VSA perf case is a packed prefix (1D segments) plus the target video grid. Rather than copying those from a pipeline
+log, ``campaign_layout`` rebuilds them from the request -- prompt file, reference files, duration, canvas -- with
+``ref2va_layout_from_inputs``, the same host-side steps the pipeline runs before its first device op. It needs the H3
+benchmark asset pack (``H3BENCH_ASSETS``) and the checkpoint's tokenizer / processor / VAE configs
+(``MINIMAX_H3_MODEL_PATH``); no device and no weights beyond those configs.
+
+``LOGGED_LAYOUTS`` are the same 12 requests as the BH 4x8 pipeline logged them (2026-12-02); they are the fallback when
+the assets are absent and the reference the regeneration is checked against.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from functools import lru_cache
+from pathlib import Path
+
+from ....models.vae.minimax_h3.vae_minimax_h3 import MiniMaxH3VaeConfig
+from ....pipelines.minimax_h3.packing import MINIMAX_H3_AUDIO_LATENTS_PER_SECOND
+from ....pipelines.minimax_h3.pipeline_minimax_h3 import ref2va_layout_from_inputs
+from .test_pdd_bench_samples_minimax_h3 import CASES as BENCH_CASES
+from .test_pdd_bench_samples_minimax_h3 import FRAMES, HEIGHT, WIDTH, _references
+
+BENCH_SECONDS = (5, 10, 15)
+
+# (benchmark case, seconds) -> (prefix segments, target video grid), as the pipeline packed them on BH 4x8.
+LOGGED_LAYOUTS: dict[tuple[str, int], tuple[tuple[int, ...], tuple[int, int, int]]] = {
+    ("REF2VA-L", 5): ((6, 1010, 17, 1010, 6, 1010, 16, 1008, 162, 12096, 574), (37, 24, 42)),
+    ("REF2VA-L", 10): ((6, 1010, 17, 1010, 6, 1010, 16, 1008, 162, 12096, 970), (72, 24, 42)),
+    ("REF2VA-L", 15): ((6, 1010, 17, 1010, 6, 1010, 16, 1008, 162, 12096, 1366), (107, 24, 42)),
+    ("REF2VA-M", 5): ((6, 1010, 6, 1010, 6, 1010, 17, 1010, 6, 1010, 17, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 123, 3024, 162, 12096, 402, 32256, 974), (37, 24, 42)),
+    ("REF2VA-M", 10): ((6, 1010, 6, 1010, 6, 1010, 17, 1010, 6, 1010, 17, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 123, 3024, 162, 12096, 402, 32256, 1370), (72, 24, 42)),
+    ("REF2VA-M", 15): ((6, 1010, 6, 1010, 6, 1010, 17, 1010, 6, 1010, 17, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 123, 3024, 162, 12096, 402, 32256, 1766), (107, 24, 42)),
+    ("REF2VA-H", 5): ((6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 12, 1010, 6, 1010, 12, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 12, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 1533, 87696, 1388), (37, 24, 42)),
+    ("REF2VA-H", 10): ((6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 12, 1010, 6, 1010, 12, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 12, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 1533, 97776, 1934), (72, 24, 42)),
+    ("REF2VA-H", 15): ((6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 12, 1010, 6, 1010, 12, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 12, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 1533, 97776, 2330), (107, 24, 42)),
+    ("SIZE-V", 5): ((17, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 113, 414, 37296, 414), (37, 24, 42)),
+    ("SIZE-V", 10): ((17, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 113, 640, 57456, 810), (72, 24, 42)),
+    ("SIZE-V", 15): ((17, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 113, 640, 57456, 1206), (107, 24, 42)),
+}  # fmt: skip
+
+
+@lru_cache(maxsize=None)
+def _processors(weights: str):
+    from transformers import AutoImageProcessor, AutoTokenizer, AutoVideoProcessor
+
+    return (
+        AutoTokenizer.from_pretrained(weights, subfolder="tokenizer"),
+        AutoImageProcessor.from_pretrained(weights, subfolder="text_encoder"),
+        AutoVideoProcessor.from_pretrained(weights, subfolder="text_encoder"),
+    )
+
+
+@lru_cache(maxsize=None)
+def _geometry_config(weights: str) -> dict:
+    vae = MiniMaxH3VaeConfig.from_pretrained(Path(weights) / "vae")
+    audio = json.loads((Path(weights) / "audio_vae" / "config.json").read_text())
+    return dict(
+        spatial_compression_ratio=vae.spatial_compression_ratio,
+        latent_channels=vae.latent_channels,
+        audio_sampling_rate=math.prod(audio["decoder_rates"]) * MINIMAX_H3_AUDIO_LATENTS_PER_SECOND,
+        audio_latent_channels=audio["latent_channels"],
+    )
+
+
+@lru_cache(maxsize=None)
+def campaign_layout(
+    case: str, seconds: int, *, assets: str, weights: str
+) -> tuple[tuple[int, ...], tuple[int, int, int]]:
+    """``(prefix_segments, video_grid)`` of H3 benchmark ``case`` at ``seconds``, computed from its input files."""
+    spec = BENCH_CASES[case]
+    tokenizer, image_processor, video_processor = _processors(weights)
+    _, grid, segments = ref2va_layout_from_inputs(
+        (Path(assets) / spec["prompt"]).read_text().strip(),
+        _references(Path(assets), spec),
+        num_frames=FRAMES[seconds],
+        height=HEIGHT,
+        width=WIDTH,
+        tokenizer=tokenizer,
+        image_processor=image_processor,
+        video_processor=video_processor,
+        **_geometry_config(weights),
+    )
+    return segments, grid

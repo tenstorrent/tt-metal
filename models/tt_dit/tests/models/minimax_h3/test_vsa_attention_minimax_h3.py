@@ -29,6 +29,7 @@ reports three numbers:
 from __future__ import annotations
 
 import math
+import os
 import statistics
 import time
 
@@ -69,6 +70,7 @@ from .common import (
 )
 from .test_performance_minimax_h3 import _REF2VA_L1_SMALL
 from .test_transformer_minimax_h3 import logical_length_tensor
+from .vsa_campaign import LOGGED_LAYOUTS, campaign_layout
 from .vsa_oracle import VSA_INDEX_SENTINEL, coarse_output, coarse_scores, fine_attention_batched, select_index_rows
 
 MIN_PCC_GIVEN_MASK = 0.999
@@ -774,3 +776,15 @@ def test_vsa_attention(
     )
     assert pcc_given_mask >= MIN_PCC_GIVEN_MASK, pcc_given_mask
     assert selection_agreement >= MIN_SELECTION_AGREEMENT, selection_agreement
+
+
+@pytest.mark.parametrize(("case", "seconds"), list(LOGGED_LAYOUTS), ids=[f"{c}-{s}s" for c, s in LOGGED_LAYOUTS])
+def test_campaign_layout_from_inputs(case, seconds) -> None:
+    """A benchmark request's layout rebuilt from its input files equals what the pipeline packed for it. Host only."""
+    assets, weights = os.environ.get("H3BENCH_ASSETS"), os.environ.get("MINIMAX_H3_MODEL_PATH")
+    if not assets or not weights:
+        pytest.skip("set H3BENCH_ASSETS and MINIMAX_H3_MODEL_PATH")
+    segments, grid = campaign_layout(case, seconds, assets=assets, weights=weights)
+    want_segments, want_grid = LOGGED_LAYOUTS[(case, seconds)]
+    assert grid == want_grid, (grid, want_grid)
+    assert segments == want_segments, f"{len(segments)} segments summing to {sum(segments)}, logged {len(want_segments)} / {sum(want_segments)}"
