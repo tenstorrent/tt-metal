@@ -115,6 +115,7 @@ class MediaSpliceBuffers:
                 coord = [0, 0]
                 coord[self._sp_axis], coord[self.tp_axis] = sp_row, t
                 writes.append((ttnn.MeshCoordinate(*coord), slot * self.hidden * 2, rows))
+        # rows may be views into the reader's buffer: this copies them out before it returns, ahead of the next fetch.
         ttnn.copy_host_to_device_tensor_regions(self.staging, writes)
         ttnn.copy_host_to_device_tensor(
             self._host(plan.lookup.reshape(self.sp, 1, -1), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self._sp_only),

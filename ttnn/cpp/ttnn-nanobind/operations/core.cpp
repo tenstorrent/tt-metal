@@ -416,6 +416,8 @@ void py_module(nb::module_& mod) {
         array (numpy or torch) whose bytes go to that device's shard at ``byte_offset``. Offset and size must be
         multiples of the page size (one row of a ROW_MAJOR tensor). The buffers are copied into
         the command queue before this returns, so they can be released right after, also when ``blocking`` is false.
+        It never waits for queued device work, unless one device's writes do not fit in its command queue's free
+        space: then it waits for the device to drain the queue.
         )doc");
 
     mod.def(
