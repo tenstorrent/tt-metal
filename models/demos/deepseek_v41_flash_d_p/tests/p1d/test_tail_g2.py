@@ -137,6 +137,21 @@ def test_tail_g2(mesh_device, monkeypatch):
         WS.install(prev)
     assert model.skip_mode == "exact" and model.decoder == list(range(20, 40)), (model.skip_mode, model.decoder)
     tail = PT.PTail(m, chunk)  # (load-time buffers: before any request)
+    tail.warm()  # (every sink program built now, as before rel7's first capture: store F-S10 / wire F-W2)
+    # tracker (coordinator 12-03): programs the sink builds after warm(), counted around its own calls; must stay 0 for every request
+    sink_new = {"n": 0, "calls": 0}
+
+    def counted(fn):
+        def run(*a, **k):
+            n0 = mesh_device.num_program_cache_entries()
+            out = fn(*a, **k)
+            sink_new["n"] += mesh_device.num_program_cache_entries() - n0
+            sink_new["calls"] += 1
+            return out
+
+        return run
+
+    tail.layer_in, tail.proj_rows = counted(tail.layer_in), counted(tail.proj_rows)
     rel_att = {L: model.blocks[L].attention for L in REL}
     own_att = {}
     if MODE != "mock":
@@ -211,7 +226,7 @@ def test_tail_g2(mesh_device, monkeypatch):
             fin["ms"] = (time.perf_counter() - tf) * 1e3
             return r_
 
-        tail.finish = finish
+        tail.finish = counted(finish)
         try:
             tok, row, plan = PT.run_request(
                 model, st, tokens, n, tail, user=USER, want_logits=want_logits, on_chunk=on_chunk
@@ -277,6 +292,11 @@ def test_tail_g2(mesh_device, monkeypatch):
         ok &= good
         per[str(n)] = rec
         logger.info(f"TAILG2 {rid} n={n}: {json.dumps(rec, default=str)}")
+    res["sink_new_programs_after_warm"] = dict(sink_new)
+    ok &= sink_new["n"] == 0
+    logger.info(
+        f"TAILG2 {rid}: sink programs built after warm(): {sink_new['n']} over {sink_new['calls']} sink calls (must be 0)"
+    )
     res.update(per=per, ok=ok, result="PASS" if ok else "FAIL")
     logger.info(f"TAILG2_RESULT {rid}: {res['result']}")
     json.dump(res, open(os.path.join(OUT, f"tail_g2_{rid}.json"), "w"), indent=1, default=str)

@@ -222,7 +222,18 @@ class Rel7Weights:
             raise NotImplementedError("Rel7Weights.experts: standalone mode has no rel7 experts")
         es = self._expert_state(int(layer))
         fmt = "d_mse" if os.environ.get("DSV41_MOE_QUANT") == "mse" else "bfp4"
-        return {"w0_w1": es.tt_w0_w1, "w2": es.tt_w2, "layout": "ring40", "fmt": fmt, "layer": int(layer)}
+        # (pone wire: the consumer's keys, state/pone_share_to_tail.md 03:40Z / 03:43Z: perm = P's router-row order under rel7's placement, ring 40)
+        from models.demos.blackhole.deepseek_v41_flash.tt import moe_place
+
+        return {
+            "w0_w1": es.tt_w0_w1,
+            "w2": es.tt_w2,
+            "perm": moe_place.p_router_perm(int(layer)),
+            "ring": int(os.environ.get("MOE_COMPUTE_RING", "40")),
+            "layout": "ring40",
+            "fmt": fmt,
+            "layer": int(layer),
+        }
 
     def _expert_state(self, layer: int):
         for L, lay, _ in getattr(self.m, "built", []):
@@ -407,6 +418,7 @@ class PTail:
         self.req = None
         self.stats = {}
         self.scatter = None  # (rel7's paged_ops.paged_scatter_rows; the CPU test's fake)
+        self.page_copy = None  # (P's tt/page_copy.page_copy; the CPU test's fake)
 
     # ---- host
     def bind(self, user: int, n: int, want_logits: bool = False) -> None:
@@ -506,27 +518,123 @@ class PTail:
 
     def _row(self, t, pos: int, start: int, own: bool):
         """Row ``pos`` of a chunk tensor [1, 1, rows, W] TILE (own: P's own-rows layout; else the SP row's block, replicated over TP) -> a
-        new [1, 1, 1, W] on every chip: the 32-row tile holding it (the same local rows on every chip), gathered (TP then SP for own rows,
-        SP only else; data moves), the holder's row sliced out."""
-        tt = self.tt
+        new [1, 1, 1, W] TILE on every chip. POSITION-INDEPENDENT (wire F-W2 / store F-S10: no program built after rel7's first capture):
+        every op has fixed shapes; the position enters only as page-copy offsets, runtime values of one prepared program per geometry
+        (P's tt/page_copy.page_copy): the tile row holding the row (same local rows on every chip) -> gathered (TP then SP for own rows,
+        SP only else; data moves) with the holder's tile row picked in between -> untilized -> the row's page. Exact for any dtype.
+        """
+        tt, pc = self.tt, self._pc()
         q, l, l0 = row_site(pos, start, self.chunk, self.rows, self.cols, own)
         W = int(t.shape[-1])
-        tile = tt.slice(t, [0, 0, l0, 0], [1, 1, l0 + 32, W])  # (a view of t when t is one tile row: never freed then)
+        wt = -(-W // 32)  # (tile pages a tile row)
+        dram = tt.DRAM_MEMORY_CONFIG
+
+        def tile_rows(shape_rows):
+            return tt.allocate_tensor_on_device(tt.Shape([1, 1, shape_rows, W]), t.dtype, tt.TILE_LAYOUT, self.md, dram)
+
+        tile = tile_rows(32)
+        pc(t, tile, (l0 // 32) * wt, 0, wt)
         if own:
-            gt = self.cc.gather(tile, 2, self.cc.TP)  # [1, 1, 32 TP, W]: column c's tile at c 32
-            c = q % self.cols
-            one = tt.slice(gt, [0, 0, c * 32, 0], [1, 1, c * 32 + 32, W])
+            gt = self.cc.gather(tile, 2, self.cc.TP)  # [1, 1, 32 TP, W]: column c's tile row at c
+            one = tile_rows(32)
+            pc(gt, one, (q % self.cols) * wt, 0, wt)
             gs = self.cc.gather(one, 2, self.cc.SP)  # [1, 1, 32 SP, W]
-            self._free(tile, one, gt, keep=(t,))
+            self._free(tile, one, gt)
             rr = q // self.cols
         else:
             gs = self.cc.gather(tile, 2, self.cc.SP)
-            self._free(tile, keep=(t,))
+            self._free(tile)
             rr = q
-        k = rr * 32 + (l - l0)
-        out = tt.slice(gs, [0, 0, k, 0], [1, 1, k + 1, W])
-        self._free(gs, keep=(out,))
+        blk = tile_rows(32)
+        pc(gs, blk, rr * wt, 0, wt)
+        rm = tt.to_layout(blk, tt.ROW_MAJOR_LAYOUT)  # [1, 1, 32, W]: one page a row
+        one_rm = tt.allocate_tensor_on_device(tt.Shape([1, 1, 1, W]), t.dtype, tt.ROW_MAJOR_LAYOUT, self.md, dram)
+        pc(rm, one_rm, l - l0, 0, 1)
+        out = tt.to_layout(one_rm, tt.TILE_LAYOUT)
+        self._free(gs, blk, rm, one_rm, keep=(out,))
         return out
+
+    def _pc(self):
+        """P's position-independent page copy (tt/page_copy.page_copy: src pages [s0, s0 + n) -> dst pages [d0, ..), runtime offsets)."""
+        if self.page_copy is None:
+            from models.demos.deepseek_v41_flash_d_p.tt.page_copy import page_copy
+
+            self.page_copy = lambda src, dst, s0, d0, n: page_copy(src, dst, s0, d0, n)
+        return self.page_copy
+
+    def warm(
+        self, d_model: int | None = None, hc: int | None = None, pre_w: int = 24, cs_rows: int | None = None
+    ) -> None:
+        """Build every program of the sink before rel7's first capture (store F-S10): one finish-like pass on load-time-shaped dummies with
+        nothing written (tap select ids all the zero row, stash ids all SKIP, prev_cs mask all zero: prev_cs * 1 + new * 0 = prev_cs),
+        tap_n untouched. Allocates and frees its dummies."""
+        tt, md = self.tt, self.md
+        D, hc = self.D, self.hc
+        dram, rep = tt.DRAM_MEMORY_CONFIG, tt.ReplicateTensorToMesh(md)
+
+        def dev(shape, dtype):
+            return tt.from_torch(
+                torch.zeros(shape), dtype=dtype, layout=tt.TILE_LAYOUT, device=md, memory_config=dram, mesh_mapper=rep
+            )
+
+        streams = dev([1, 1, self.B, hc * D], tt.bfloat16)
+        pre = dev([1, 1, self.B, pre_w], tt.float32)
+        if self.tap_buf:
+            host = tt.from_torch(
+                torch.full((self.rows, self.cols * TAP_ROWS), self.B, dtype=torch.int32),
+                dtype=tt.uint32,
+                layout=tt.ROW_MAJOR_LAYOUT,
+                mesh_mapper=tt.ShardTensor2dMesh(md, dims=(0, 1), mesh_shape=(self.rows, self.cols)),
+            )
+            tt.copy_host_to_device_tensor(host, self.sel_ids)
+            self._tap_rows(0, streams)  # (adds zero rows: tap_buf unchanged)
+            idd = tt.from_torch(
+                torch.full((self.rows, TAP_ROWS * (D // ROW_W)), -1, dtype=torch.int32),
+                dtype=tt.uint32,
+                layout=tt.ROW_MAJOR_LAYOUT,
+                device=md,
+                memory_config=dram,
+                mesh_mapper=tt.ShardTensor2dMesh(md, dims=(0, None), mesh_shape=(self.rows, self.cols)),
+            )
+            scatter = self.scatter
+            if scatter is None:
+                from models.demos.blackhole.deepseek_v41_flash.tt import paged_ops as PO
+
+                scatter = PO.paged_scatter_rows
+            rmt = tt.to_layout(self.tap_buf[0], tt.ROW_MAJOR_LAYOUT)
+            rm = tt.reshape(rmt, [1, 1, TAP_ROWS * (D // ROW_W), ROW_W])
+            scatter(self.taps.stash, rm, idd, base_offset=0)  # (all SKIP: nothing written)
+            self._free(rmt, rm, idd)
+        st = self._row(streams, 0, 0, own=True)
+        pr = self._row(pre, 0, 0, own=True)
+        st32 = tt.typecast(st, tt.float32)
+        s4 = tt.reshape(st32, [1, 1, hc, D])
+        p4 = tt.slice(pr, [0, 0, 0, 0], [1, 1, 1, hc])
+        logits = self.m.head.forward(s4, p4)
+        tok = self.m.head.sample_global(logits, self.m.mc, self.m.ccl)
+        self._free(st, pr, st32, s4, p4, logits, tok)
+        if self.cs_buf:
+            p = dev([1, 1, cs_rows or self.chunk // self.rows, self.cs_w], tt.float32)
+            row = self._row(p, 0, 0, own=False)
+            L0 = self.cs_layers[0]
+            tt.copy(row, self.cs_buf[L0])
+            mk = tt.from_torch(
+                torch.zeros(1, 1, self.rows * self.U, 1),
+                dtype=tt.float32,
+                layout=tt.TILE_LAYOUT,
+                device=md,
+                memory_config=dram,
+                mesh_mapper=tt.ShardTensor2dMesh(md, dims=(2, None), mesh_shape=(self.rows, self.cols)),
+            )
+            neg = tt.neg(mk)
+            keep = tt.add(neg, 1.0)
+            pc_ = self.m.attns[L0].prev_cs
+            new = tt.repeat(self.cs_buf[L0], [1, 1, self.U, 1])
+            a, b = tt.multiply(pc_, keep), tt.multiply(new, mk)
+            upd = tt.add(a, b)
+            tt.copy(upd, pc_)  # (= prev_cs: the mask is all zero)
+            self._free(p, row, mk, neg, keep, new, a, b, upd, keep=(pc_,))
+        self._free(streams, pre)
 
     # ---- after the request's last chunk
     def finish(self, last_out, last_start: int) -> tuple[int, torch.Tensor | None]:
