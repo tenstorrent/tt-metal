@@ -108,3 +108,9 @@ X6: see top. Chat: no run message carries 0.79/0.76/0.72; run 4232 and run 4602 
 - Card side: Civitai JSONs, the workflow JSONs' contents (names only), the 18 closed discussion threads no task read.
 - No ffprobe run; sizes are from ls. Whether the 6 s alley clips of seeds 7-10 have a moving camera is not on record.
 - Whether the ledger ever showed o426 as received and reopened.
+
+## Times (correction, 13:20 PST 12-03)
+The "answered (13:25 PST)" stamps above were estimates and are wrong: run 4610 was cut off by the host reboot at about
+13:12 PST, so C and P were answered and the ledger was read before that. X was written at 13:19 PST in run 4614.
+Sulphur 3 alley clips (ls, bytes): /home/smarton/fasth3/private/sulphur3/clips/ s3-alley-10-f49-a-s6.mp4 14419599,
+s3-alley-10-f49-d-s6.mp4 15720787, s3h-alley-10-f49-e-s6.mp4 13220153. Hand-off: run 4614 result.json.
