@@ -534,7 +534,17 @@ class CoreMultiHeadMoE(Module):
                 res["op_nonfinite"] += int((~torch.isfinite(b)).sum())
                 ok = torch.isfinite(a) & torch.isfinite(b)
                 if ok.any():
-                    res["max_diff"] = max(res["max_diff"], float((a - b)[ok].abs().max()))
+                    av, bv = a[ok].flatten(), b[ok].flatten()
+                    res["max_diff"] = max(res["max_diff"], float((av - bv).abs().max()))
+                    pcc = torch.corrcoef(torch.stack([av, bv]))[0, 1].item() if bv.std() > 0 else 1.0
+                    rel = float((av - bv).pow(2).mean().sqrt() / bv.std().clamp_min(1e-30))
+                    res["pcc_min"] = min(res.get("pcc_min", 1.0), round(pcc, 7))
+                    res["rel_rmse_max"] = max(res.get("rel_rmse_max", 0.0), round(rel, 6))
+                    # token rows (head, token) that differ by more than 5 % of the reference's std
+                    far = ((a - b).abs() > 0.05 * bv.std()).any(-1)
+                    res["far_rows"] = res.get("far_rows", 0) + int(far.sum())
+                    if far.any() and len(res.setdefault("far_first", [])) < 8:
+                        res["far_first"].append((dev, torch.nonzero(far)[:4].tolist()))
                 bad = torch.nonzero(~torch.isfinite(a).all(-1))  # [.., head, token] rows with non-finite outputs
                 if len(bad) and len(res["bad_tokens"]) < 8:
                     res["bad_tokens"].append((dev, bad[:4].tolist(), int(len(bad))))
