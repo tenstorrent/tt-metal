@@ -155,6 +155,22 @@ def _apply_core_cap(mesh) -> None:
     _mb().set_max_grid(*((int(g.x), int(g.y)) if g is not None else (0, 0)))
 
 
+def _head_key(blk) -> tuple:
+    """What prepare_moe_head_weights' layout depends on for a block (kimi_k3 moe_block_ffn._packing's head key): the
+    planned head layout's engine columns / rows, row tiles a core, K step, and the shared expert's weight dtype."""
+    mb = _mb() if hasattr(_mb(), "plan_moe_head") else ttnn.experimental.moe_block
+    fit = mb.plan_moe_head(blk.resources, blk.dtypes, blk.accumulators)
+    assert fit.ok and len(fit.planned), f"the head does not plan: {fit.reason}"
+    lay = fit.planned[0].layout
+    return (
+        lay.engine_columns,
+        lay.engine_rows,
+        lay.row_tiles_per_core,
+        lay.k_step_tiles,
+        str(blk.dtypes.shared_weights),
+    )
+
+
 def _packing(lay: dict) -> tuple:
     return tuple((k, repr(lay.get(k))) for k in _ROUTED_PACKING)
 
@@ -474,6 +490,19 @@ class TtMoEBlockV2Layer:
         out.head_w = None
         out._can_feed = None
         blk = out.block()
+        # pone M1: the prepared head (router + shared expert) is shared when both blocks plan the head's weights in the
+        # same layout (matmul cores, row tiles, K step, the shared expert's dtype: kimi_k3 moe_block_ffn._packing's head key);
+        # else this chunk prepares its own at its first call (the replay128 path's behaviour)
+        try:
+            if _head_key(self.block()) == _head_key(blk):
+                if self.head_w is None:  # (the main block's head, prepared now: it is lazily made at the first call)
+                    self._head_weights(self.block())
+                out.head_w = self.head_w
+                logger.info(
+                    f"MOE_BLOCK_V2 layer={self.layer} chunk={chunk}: head weights shared with chunk {self.chunk}"
+                )
+        except Exception as e:  # noqa: BLE001 (no head plan to compare: prepare as before)
+            logger.info(f"MOE_BLOCK_V2 layer={self.layer} chunk={chunk}: head key unavailable ({e}); own head weights")
         if self.ring:  # (rel7's tensors: the same at every chunk)
             out.lay = out._plan(blk)
             logger.info(
