@@ -709,6 +709,23 @@ def build(gen):
     return PPrefill(backend, cap, release_user=None, log=gen_log, restart=_restart_hook)
 
 
+def idle_check_after_release(gen):
+    """``DSV41_PONE_IDLE_CHECK=1`` (default off; the Phase B server smoke's abort / release check A1, state/pone_apc_to_sched.md): once a release leaves no
+    request on P and no live model user, run the backend's ``idle_check()`` (ApcBackend: index invariants, no request / reservation, every block's refs 0,
+    pages free per row) and log ``DSV4.1 pone idle check: ok=<bool> <why>``. Host only. -> ok, or None when not checked.
+    """
+    if os.environ.get("DSV41_PONE_IDLE_CHECK", "0") != "1" or gen.pp is None:
+        return None
+    if gen.pp.lc.lives or getattr(gen.slots, "live", None):
+        return None
+    chk = getattr(gen.pp.backend, "idle_check", None)
+    if chk is None:
+        return None
+    ok, why = chk()
+    gen_log(f"DSV4.1 pone idle check: ok={bool(ok)} {why}")
+    return bool(ok)
+
+
 def gen_log(msg):
     try:
         from loguru import logger

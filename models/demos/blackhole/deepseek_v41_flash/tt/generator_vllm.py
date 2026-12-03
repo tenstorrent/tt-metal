@@ -2161,6 +2161,10 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
                 self.spec_has[p] = False
             self.inprog.drop(p)
             self.pf_done.discard(p)
+            if self.pp is not None:
+                PD.idle_check_after_release(
+                    self
+                )  # (pone, DSV41_PONE_IDLE_CHECK=1: the APC idle check when no request holds a model user)
 
     def warmup_model_prefill(self, kv_cache=None, enable_trace=True, *args, **kwargs):
         """No-op: the prefill trace is keyed by the (chunk, S_pad) of the first prompt and cannot be captured without one. The first request compiles and captures
