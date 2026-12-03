@@ -303,8 +303,7 @@ class L1Operation:
         code = f"// Operation {self.stage_id}: SFPU\n"
         nodes = self._get_sfpu_nodes() if config.sfpu_on_trisc3 else []
 
-        init_code = sfpu_common.hw_configure_sfpu(config) if nodes else ""
-        code += self._zone(config, "INIT", init_code)
+        code += self._zone(config, "INIT", "")
 
         def batch_body(planned: PlannedBlock, constants):
             body = ""

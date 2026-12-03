@@ -13,6 +13,7 @@ from typing import Dict, List
 from filelock import FileLock
 from helpers.chip_architecture import ChipArchitecture
 
+from .arch_common import sfpu_common
 from .base_sfpu import Sfpu
 from .fuser_config import FuserConfig
 from .pipeline_plan import PlannedBlock
@@ -117,12 +118,15 @@ class SfpuKernelGenerator:
             return ""
 
         all_headers = {"llk_sfpu_common.h"}
-        if self.config.global_config.sfpu_on_trisc3:
-            for op in self.config.pipeline:
-                for _, node in op._get_sfpu_nodes():
-                    all_headers.update(node.get_headers())
+        for op in self.config.pipeline:
+            for _, node in op._get_sfpu_nodes():
+                all_headers.update(node.get_headers())
 
-        sfpu_calls = "".join(
+        if self.config.global_config.skip_math_init:
+            all_headers.discard("sfpu_operations_quasar.h")
+
+        sfpu_calls = sfpu_common.hw_configure_sfpu(self.config.global_config)
+        sfpu_calls += "".join(
             op.sfpu(self.config.global_config, blocks)
             for op, blocks in zip(self.config.pipeline, plans)
         )
