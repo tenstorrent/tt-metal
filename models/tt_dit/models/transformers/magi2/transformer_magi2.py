@@ -2883,7 +2883,7 @@ class Magi2PreviewTransformer(Module):
                     moe_kcat=get("KCAT", "1") == "1", mm_bf8=get("MM", "1") == "1",
                     lofi_linears=[s for s in get("LOFI", "").split("/") if s], lp_idx=get("IDX", "1") == "1",
                     expk_bf4=get("EXPK_BF4", "0") == "1",
-                    expk_act=int(get("EXPK_ACT", "0")) or None)  # fmt: skip
+                    expk_act=int(get("EXPK_ACT", "2")) or None)  # fmt: skip  (253108: LP 0.357-0.360 -> 0.3534-0.3537 s)
 
     def set_low_precision(self, *, fidelity=ttnn.MathFidelity.HiFi2, bf8_weights: bool = True,
                           router_matmul: bool = False, expert_fidelity=None, fused: bool = False, fused_norm=None,
