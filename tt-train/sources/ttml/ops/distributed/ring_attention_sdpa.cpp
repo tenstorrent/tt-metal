@@ -4,23 +4,15 @@
 
 #include "ring_attention_sdpa.hpp"
 
-#include <fmt/core.h>
-
-#include <cmath>
+#include <functional>
 #include <mutex>
 #include <tt-logger/tt-logger.hpp>
-#include <tt-umd-workload/cluster.hpp>
 
 #include "autograd/auto_context.hpp"
 #include "autograd/graph_utils.hpp"
-#include "core/compute_kernel_config.hpp"
-#include "core/random.hpp"
-#include "core/tt_tensor_utils.hpp"
 #include "metal/common/const_utils.hpp"
 #include "metal/ops/ring_sdpa_bw/ring_sdpa_bw.hpp"
 #include "metal/ops/ring_sdpa_fw/ring_sdpa_fw.hpp"
-#include "ops/binary_ops.hpp"
-#include "ops/distributed/comm_ops.hpp"
 #include "ops/distributed/ring_attention_utils.hpp"
 #include "ops/scaled_dot_product_attention.hpp"
 #include "ttnn/operations/copy/typecast/typecast.hpp"
@@ -29,7 +21,6 @@
 #include "ttnn/operations/eltwise/binary/binary.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/types.hpp"
-#include "ttnn_fixed/distributed/tt_metal.hpp"
 #include "ttnn_fixed/distributed/ttnn_ops.hpp"
 
 namespace ttml::ops::distributed {
@@ -404,12 +395,22 @@ struct ZigZagGradAccum {
     SeqHalves value;
 };
 
+ttnn::Tensor zeros_with_seq_len(const ttnn::Tensor& like, uint32_t seq_len) {
+    const auto& shape = like.logical_shape();
+    return ttnn::zeros(
+        ttnn::Shape{shape[0], shape[1], seq_len, shape[3]},
+        like.dtype(),
+        like.layout(),
+        std::ref(*like.device()),
+        like.memory_config());
+}
+
 ZigZagGradBuffers make_zigzag_grad_buffers(
     const ttnn::Tensor& q_half, const ttnn::Tensor& key, const ttnn::Tensor& value) {
     const uint32_t half = q_half.logical_shape()[2];
     const ttnn::Tensor zero_Q = ttnn::zeros_like(q_half);
-    const ttnn::Tensor zero_K = ttnn::zeros_like(slice_seq(key, 0U, half));
-    const ttnn::Tensor zero_V = ttnn::zeros_like(slice_seq(value, 0U, half));
+    const ttnn::Tensor zero_K = zeros_with_seq_len(key, half);
+    const ttnn::Tensor zero_V = zeros_with_seq_len(value, half);
     return {
         .zero_Q_half = zero_Q,
         .zero_K_half = zero_K,
@@ -417,9 +418,9 @@ ZigZagGradBuffers make_zigzag_grad_buffers(
         .grad_Q_cross = ttnn::empty_like(zero_Q),
         .grad_K_cross = ttnn::empty_like(zero_K),
         .grad_V_cross = ttnn::empty_like(zero_V),
-        .grad_Q_chunk = {ttnn::zeros_like(zero_Q), ttnn::zeros_like(zero_Q)},
-        .grad_K_chunk = {ttnn::zeros_like(zero_K), ttnn::zeros_like(zero_K)},
-        .grad_V_chunk = {ttnn::zeros_like(zero_V), ttnn::zeros_like(zero_V)}};
+        .grad_Q_chunk = {ttnn::empty_like(zero_Q), ttnn::zeros_like(zero_Q)},
+        .grad_K_chunk = {ttnn::empty_like(zero_K), ttnn::zeros_like(zero_K)},
+        .grad_V_chunk = {ttnn::empty_like(zero_V), ttnn::zeros_like(zero_V)}};
 }
 
 ZigZagGradAccum make_zigzag_grad_accum(const ZigZagGradBuffers& buffers) {
