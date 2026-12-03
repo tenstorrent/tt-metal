@@ -1,0 +1,25 @@
+LEAVES.txt of FastH3 task 1194 (written 2026-12-02 20:47 PST, before any job): the paths outside this task's own data
+folder (/home/smarton/fasth3/data/t1194) that its CPU chain, its device twins and its read scripts read in place.
+Nothing here is moved, changed or deleted by task 1194, except where a line says what it writes. A disk cleanup keeps
+every path below until tt-project/t1194/NOTES.md says the task ended.
+
+Task 1185's data folder (blx04 ledger entry 7051), the CPU chain's saved state; task 1194 writes there (its spec):
+/home/smarton/fasth3/data/t1185/cpu-lx                       LightX2V arm: forward00.pt (replayed), text-state.pt, noise-*.pt (the start noise the twins get); the chain adds forwards, frames, clip
+/home/smarton/fasth3/data/t1185/cpu-hf                       HyperFlow arm (made by this task's chain)
+/home/smarton/fasth3/data/t1185/inputs                       ex4-prompt.txt, ex4-first.png (the hedgehog case)
+/home/smarton/fasth3/data/t1185/SIZING.json.t1185-stop       task 1185's stop verdict, moved aside from SIZING.json (not deleted)
+
+Task 1124's data folder (blx04 ledger entry 6919), read only:
+/home/smarton/fasth3/data/t1124/venv-ref                     the reference venv (diffusers 0.40.0, torch 2.14.0+cpu); nothing is installed into it
+/home/smarton/fasth3/data/t1124/src-gh-hyperflow/repo/src    the HyperFlow authors' code (untrusted: read with python -I from another folder)
+
+Models, read only:
+/home/smarton/models/minimax-h3                              base H3
+/home/smarton/models/lightx2v-h3-turbo/minimax_h3_hyperflow_8step_v1.0.safetensors
+/home/smarton/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors
+
+Measures and results:
+/home/smarton/chat-run/first.py, dark.py, method.py          the measures (read only, run with -I)
+/home/smarton/fasth3/private/hyperflow-8fwd                  RULE-SIZE-LENGTH.txt (lines appended, never rewritten), TABLE.txt (task 1160's rows, read), cpu-1344/ (this task's clips, table and conclusion)
+
+The device twins' tree copy and weight-cache leaves are added below before the first device job.
