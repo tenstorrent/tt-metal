@@ -9,12 +9,16 @@ num_inference_steps 5, shifts 12.0 / 3.0, strength 1.0) with one thing changed, 
   pa-s   the same, ddss (task 1115's a2 layout and pattern)
   fa-d   the first picture itself as the plain reference ahead of the two anchors, dense
   x2a-d  anchors only, dense, on task 1115's ex2 case (its prompt, its two anchor pictures)
+  p-d    serving's 12-02 packing (H3_ANCHORED_REFS False: the caller's plain reference only, the job's frames
+         dropped): the plain sheet picture alone, no anchor, dense
+  p-s    the same, ddss
 The process runs with H3_SOL_ATTN=1 (LightX2V's reference jobs are dense by default at 51a4e808fa4c); a dense clip
 sets H3_SOL_DENSE_JOB=1 for its own request, which the pipeline reads per request.
 Noise: an anchors-only clip draws job 411's noise by itself (same seed, same shapes). A clip with a plain picture
 would draw that picture's conditioning noise first and shift every later draw, so its draw is held: the anchors',
 video and audio noise are job 411's (drawn as an anchors-only request draws them), the plain picture's own noise
-comes from a generator seeded SEED + 1000003. Both the native and the held hashes are recorded.
+comes from a generator seeded SEED + 1000003. Both the native and the held hashes are recorded. A plain-only clip
+(p-d, p-s) holds job 411's video and audio noise the same way (drawn after two anchors' noise, which is dropped).
 Kept per clip: <name>.yuv (yuv420p frames as the pipeline returns them), <name>.aud.npy, <name>.rows.npy (the final
 latent rows the decode got, condition rows first) and <name>.json (written last, temp file + rename). A kept clip is
 not rendered again. The transformer's converted weights are read from the cache, never written.
@@ -54,8 +58,10 @@ PLAN = [x for x in os.environ.get("T1227_PLAN", "").split(",") if x]
 OPT = [x for x in os.environ.get("T1227_OPT", "").split(",") if x]  # rendered only if time is left
 CLIPS = {  # token -> (case, the plain reference picture ahead of the anchors or None, every forward dense)
     "a-d": ("ex4", None, True), "a-s": ("ex4", None, False), "pa-d": ("ex4", "sheet", True), "pa-s": ("ex4", "sheet", False),
-    "fa-d": ("ex4", "first", True), "x2a-d": ("ex2", None, True),
+    "fa-d": ("ex4", "first", True), "x2a-d": ("ex2", None, True), "p-d": ("ex4", "sheet", True), "p-s": ("ex4", "sheet", False),
 }
+PLAIN_ONLY = ("p-d", "p-s")  # no anchored picture at all
+ANCHOR_SHAPES = ((1, 48, 84), (1, 48, 84))  # job 411's two anchors' conditioning noise shapes (lxd-a-d-s44.json)
 SEED, SECONDS, FRAMES, FORWARDS = 44, 6, 158, 4
 JOB411 = {"condition": "bb5ae374fa281492", "video": "3a79a1344335e8ff", "audio": "8ec790e85d6999d8"}  # lxhr-r-s44.json
 WIDTH, HEIGHT = 1344, 768
@@ -208,7 +214,8 @@ def test_t1227(mesh_device):
         NAME, (CASE, plain, dense) = name_of(token), CLIPS[token]
         case = cases[CASE]
         files = [(None, case[plain])] if plain else []
-        files += [(a, case[a]) for a in ("first", "last")]
+        anchored = token not in PLAIN_ONLY
+        files += [(a, case[a]) for a in ("first", "last")] if anchored else []
         pictures = []
         for anchor, path in files:
             with Image.open(path) as im:
@@ -230,12 +237,13 @@ def test_t1227(mesh_device):
             note = {"condition": _try(lambda: _noise(out[0])), "video": _noise(out[1]), "audio": _noise(out[2]),
                     "condition_shapes": [list(s) for s in shapes]}
             if n_plain:  # held: job 411's draw for the anchors, video and audio; the plain picture's noise of its own
-                base = draw0(torch.Generator().manual_seed(SEED), **{**kw, "condition_latent_shapes": tuple(shapes[n_plain:])})
+                base = draw0(torch.Generator().manual_seed(SEED),
+                             **{**kw, "condition_latent_shapes": tuple(shapes[n_plain:]) if anchored else ANCHOR_SHAPES})
                 extra = pm.keyframe_condition_noise(shapes[:n_plain], kw["latent_channels"], kw["patch_size"],
                                                     generator=torch.Generator().manual_seed(SEED + 1000003))
-                held_out = (torch.cat([extra, base[0]]), base[1], base[2])
+                held_out = (torch.cat([extra, base[0]]) if anchored else extra, base[1], base[2])
                 assert all(a.shape == b.shape and a.dtype == b.dtype for a, b in zip(held_out, out)), "held noise shapes"
-                note = {"native": note, "held": True, "plain": _noise(extra), "condition": _noise(base[0]), "video": _noise(base[1]),
+                note = {"native": note, "held": True, "anchors_used": anchored, "plain": _noise(extra), "condition": _noise(base[0]), "video": _noise(base[1]),
                         "audio": _noise(base[2]), "condition_shapes": note["condition_shapes"]}
                 out = held_out
             req.setdefault("noise_sha256", []).append(note)
@@ -312,7 +320,7 @@ def test_t1227(mesh_device):
             pattern = "".join("L" if fs else "d" if f else "s" for f, fs in zip(flags[-FORWARDS:], first[-FORWARDS:]))
         rec = {
             "name": NAME, "token": token, "case": CASE, "seconds": SECONDS, "seed": SEED, "forwards": FORWARDS, "num_inference_steps": asked,
-            "kind": ("reference mode: " + (f"a plain reference picture ({plain}), then " if plain else "") + "two anchored picture references (first, last), no image= / last_image="),
+            "kind": ("reference mode: " + (f"a plain reference picture ({plain}), then " if plain else "") + ("two anchored picture references (first, last)" if anchored else "no anchored picture (serving's 12-02 packing)") + ", no image= / last_image="),
             "model": "h3-fast-r2v: MiniMax H3 transformer_ref (task ref2va) + LightX2V ref2v 4-step adapter", "size": f"{WIDTH}x{HEIGHT}",
             "frames": FRAMES, "prompt_sha256": case["sha256"][:12], "prompt_chars": case["chars"],
             "adapter": ADAPTER, "adapter_sha256": str(weights)[:12], "adapter_strength": pipeline.lora_strength,
@@ -336,7 +344,7 @@ def test_t1227(mesh_device):
             (len(steps) == FORWARDS, f"{len(steps)} forwards ran, not {FORWARDS}"),
             (len(req.get("noise_sha256", [])) == 1, f"noise draws {req.get('noise_sha256')}"),
             (pattern == ("dddd" if dense else "ddss"), f"pattern {pattern!r}, wanted {'dddd' if dense else 'ddss'}"),
-            (list(map(str, anchors)) == ["None"] * n_plain + ["first", "last"], f"packed pictures' anchors {anchors} ({req.get('packed_error')})"),
+            (list(map(str, anchors)) == ["None"] * n_plain + (["first", "last"] if anchored else []), f"packed pictures' anchors {anchors} ({req.get('packed_error')})"),
             (all(noise.get(k) == v for k, v in JOB411.items()), f"noise {noise} is not job 411's {JOB411}"),
         ]
         rec["warnings"] = [why for ok, why in checks if not ok]

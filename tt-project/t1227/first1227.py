@@ -3,12 +3,13 @@ clip against its first anchored picture, and the last frame against the last one
 ffmpeg to 1344x768 yuv420p (its default matrix), so the mean-luma difference carries that conversion: read it beside
 the other arms' rows, not as an absolute. One JSON line: mean Y of picture and frame, and the PSNR of the Y planes."""
 import json
+import os
 import subprocess
 import sys
 
 import numpy as np
 
-W, H = 1344, 768
+W, H = (int(x) for x in os.environ.get("T1227_SIZE", "1344x768").split("x"))  # the clip's size
 FRAME = W * H * 3 // 2
 
 

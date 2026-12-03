@@ -5,12 +5,13 @@ count and runs of frames under 0.85 x and 0.6 x frame 0's (RULE.txt: dark = more
 spread (standard deviation of Y inside the frame) at the same frames, and both whole series.
 Run: tt-project/harness/bin/fasth3-cpu python luma1227.py out.jsonl clips..."""
 import json
+import os
 import subprocess
 import sys
 
 import numpy as np
 
-W, H = 1344, 768
+W, H = (int(x) for x in os.environ.get("T1227_SIZE", "1344x768").split("x"))  # the clip's size
 FRAME = W * H * 3 // 2
 
 

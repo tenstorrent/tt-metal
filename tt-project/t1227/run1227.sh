@@ -19,7 +19,7 @@ P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t1227; D
 B=$P/worktrees/t1140-land; BUILD=$(cat $P/t1140/COMMIT.build); JIT=$R/jit
 [ "$LABEL" = lxd ] || { echo "T1227_INPUT this runner renders label lxd (got $LABEL)"; exit 2; }
 for t in ${PLAN//,/ } ${OPT//,/ }; do
-  case $t in a-s | a-d | pa-d | pa-s | fa-d | x2a-d) ;; *) echo "T1227_INPUT no clip token $t"; exit 2 ;; esac
+  case $t in a-s | a-d | pa-d | pa-s | fa-d | x2a-d | p-d | p-s) ;; *) echo "T1227_INPUT no clip token $t"; exit 2 ;; esac
 done
 [ "$(cat $P/t1140/build1140.done 2>/dev/null)" = 0 ] || { echo "T1227_INPUT task 1140's build is not finished clean"; exit 3; }
 W=$R/tree-${SHA:0:12}
