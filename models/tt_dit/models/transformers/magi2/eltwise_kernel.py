@@ -25,7 +25,7 @@ import ttnn
 from .mhc_mix import KERNEL_DIR, TILE, _plan, _work_defines
 
 F32_TILE, BF16_TILE = TILE * TILE * 4, TILE * TILE * 2
-NA_X, NA_RB, NA_W, NA_RAW, NA_FLAG, NA_OUT = 0, 1, 2, 3, 4, 16
+NA_X, NA_RB, NA_W, NA_RAW, NA_FLAG, NA_RS, NA_OUT = 0, 1, 2, 3, 4, 5, 16
 # norm_apply reads only the weight row of one-modality row-tiles (the compute kernel broadcasts it exactly): 128 bytes
 # instead of a 4 KB tile per position. Toggled by tests (same-job A/B); MAGI2_NORM_WROW=0 reads whole tiles.
 WROW = {"on": os.environ.get("MAGI2_NORM_WROW", "1") != "0"}
@@ -55,11 +55,12 @@ def _rows(t: ttnn.Tensor) -> int:
 
 
 def norm_apply(x: ttnn.Tensor, rs: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttnn.Tensor] | None,
-               dtype=ttnn.bfloat16) -> ttnn.Tensor:  # fmt: skip
+               dtype=ttnn.bfloat16, ss: tuple[float, float] | None = None) -> ttnn.Tensor:  # fmt: skip
     """x [..., R, C] bf16, rs [..., R, 1] fp32 (rsqrt(mean(x^2) + eps), column 0), wb [1, 1, 32 * M, C] fp32 (tile
     row k: modality k's weight (1 + w) in all 32 rows), masks: M fp32 [1, 1, Rm, 1] 0/1 row masks (row t of x uses
     mask row t mod Rm), None with M = 1 -> round((x * rs) * w_row) [..., R, C] in `dtype` (bf16 or fp32), x's memory
-    config."""
+    config. ss = (1 / dim, eps) (a36 "nrs"): `rs` holds the row sums of squares and the kernel makes
+    rsqrt(ss * (1 / dim) + eps) itself, once per row-tile (the SFPU ops of exact's multiply + rsqrt)."""
     _interleaved("x", x, ttnn.bfloat16)
     _interleaved("rs", rs, ttnn.float32)
     _interleaved("wb", wb, ttnn.float32)
@@ -87,6 +88,10 @@ def norm_apply(x: ttnn.Tensor, rs: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttn
     batch = 4 if A36["dm"] else 1  # a36: positions per read / write barrier (data movement only)
     key = ("norm_apply", id(device), rows // TILE, C // TILE, M, rtm, has_masks, dtype == ttnn.bfloat16, wrow) + tuple(
         t.memory_config().buffer_type for t in [x, rs, wb, mlist[0], out]) + ((("batch", batch),) if batch > 1 else ())
+    if ss is not None:
+        from .mhc_mix import f32_bits
+
+        key = key + (("ss", f32_bits(ss[0]), f32_bits(ss[1])),)
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
@@ -109,13 +114,19 @@ def norm_apply(x: ttnn.Tensor, rs: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttn
         writer_ct = [NA_OUT, 1, ct] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
         compute_ct = [NA_X, NA_RB, NA_W, NA_OUT, ct, int(dtype == ttnn.bfloat16), NA_FLAG]
         nd = wd + [("NA_WROW", str(int(wrow))), ("NA_CB_FLAG", str(NA_FLAG))]
+        if ss is not None:
+            from .mhc_mix import f32_bits
+
+            compute_ct += [f32_bits(ss[0]), f32_bits(ss[1]), NA_RS]
+            cbs.append(_cb(cores, NA_RS, 1, ttnn.float32, F32_TILE))
+            nd = nd + [("NA_SS", "1")]
         wdw = wd
         if batch > 1:
             nd = nd + [("NA_BATCH", str(batch))]
             wdw = wd + [("WR_BATCH", str(batch))]
         compute_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
         modes = [ttnn.UnpackToDestMode.Default] * 64
-        for index in (NA_RB, NA_W):
+        for index in (NA_RB, NA_W, NA_RS):
             modes[index] = ttnn.UnpackToDestMode.UnpackToDestFp32
         compute_cfg.unpack_to_dest_mode = modes
         kernels = [

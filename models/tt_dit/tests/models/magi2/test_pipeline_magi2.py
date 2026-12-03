@@ -387,7 +387,7 @@ def test_preview_pass_time(mesh_device):
         a36_state = lambda: (dict(a36_mod.A36), {f"{k}{list(s)}": v for (k, s), v in a36_mod.CHECKED.items()})  # noqa: E731
         for sw, nm in (("qkfuse", "qk"), ("swigluk", "swiglu"), ("gatek", "gate"), ("coefres", "coefres"),
                        ("postpair", "postpair"), ("router2", "router2"), ("a36dm", "dm"),
-                       ("postv2", "postv2"), ("router4", "router4")):  # fmt: skip
+                       ("postv2", "postv2"), ("router4", "router4"), ("nrs", "nrs"), ("hsk", "hsk")):  # fmt: skip
             switches[sw] = (lambda on, nm=nm: _a36([nm], on), a36_state)
         # "a36": the set to turn on (dm: no gain in 252018; postpair: superseded by postv2)
         a36_set = list(a36_mod.ALL_SET)

@@ -2108,6 +2108,19 @@ def test_a36_kernels(mesh_device):
             return h_, hp_, lm.to_bf16(sk(ttnn.slice(h_, [0, 0, 0, 2 * n4], [1, 1, r_, 2 * n4 + n4 * n4]), fused=True))
 
         cmp(f"coefres[{rows}]", res_fast, res_ref)
+        # hsk: from_affine's subtract / exp / steps / slice / typecast in the Sinkhorn kernel (after ttnn.max)
+        hr_l = mhc_coef(ss, p, c7, res=True)[2]
+        cmp(f"hsk[{rows}]", lambda: sk.from_affine_bf16(hr_l), lambda: lm.to_bf16(sk.from_affine(hr_l)))
+        # nrs: exact's (ss / dim + eps) and rsqrt inside norm_apply (pre-norm width 3072, bf16 and fp32 out)
+        xr = dev(torch.randn(rows, 3072, generator=gen) * torch.exp(torch.randn(rows, 1, generator=gen)))
+        wr = dev((1 + torch.randn(3072, generator=gen) * 0.1).view(1, 3072).expand(32, 3072).contiguous(), ttnn.float32)
+        ssr = lm.sumsq(xr)
+        act = [ttnn.UnaryWithParam(ttnn.UnaryOpType.ADD_UNARY_SFPU, 1e-6)]
+        for odt in (ttnn.bfloat16, ttnn.float32):
+            cmp(f"nrs[{rows},{odt}]",
+                lambda odt=odt: ek.norm_apply(xr, ssr, wr, None, dtype=odt, ss=(1.0 / 3072, 1e-6)),
+                lambda odt=odt: ek.norm_apply(xr, ttnn.rsqrt(ttnn.multiply(ssr, 1.0 / 3072, activations=act)), wr,
+                                              None, dtype=odt))  # fmt: skip
         # router logits, two expert tiles per unit: x [1, 3, rows, 256] bf16, gate [3, 256, 256] fp32
         from models.tt_dit.models.transformers.magi2.router_kernel import router_logits
 

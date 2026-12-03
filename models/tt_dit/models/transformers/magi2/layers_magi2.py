@@ -367,6 +367,27 @@ class MultiModalityRMSNorm(Module):
         global _ADD_ACT_OK
         x_in = x
         ss = sumsq(x)
+        from . import a36_kernels as a36k
+
+        if (a36k.A36["nrs"] and x_in.dtype == ttnn.bfloat16 and _eltwise_ok(x_in) and SUMSQ["on"]
+                and ss.dtype == ttnn.float32 and (self.num_modality == 1 or masks is not None)):  # fmt: skip
+            # a36: the scalar multiply (+eps) and rsqrt inside norm_apply (2 ops fewer), checked bitwise once
+            from .eltwise_kernel import norm_apply
+
+            mk = list(masks)[: self.num_modality] if self.num_modality > 1 else None
+            inv = 1.0 / x.shape[-1]
+            fast = lambda: norm_apply(x_in, ss, self._weight_bcast(), mk, dtype=dtype or ttnn.float32,  # noqa: E731
+                                      ss=(inv, self.eps))  # fmt: skip
+            got = a36k.checked("nrs", (tuple(x_in.padded_shape), self.num_modality, dtype), fast,
+                               lambda: self._exact_tail(x_in, ss, masks, dtype))  # fmt: skip
+            if got is not None:
+                return got
+        return self._exact_tail(x_in, ss, masks, dtype)
+
+    def _exact_tail(self, x_in: ttnn.Tensor, ss: ttnn.Tensor, masks, dtype) -> ttnn.Tensor:
+        """`exact` after the row sums of squares."""
+        global _ADD_ACT_OK
+        x = x_in
         ms = None
         if _ADD_ACT_OK:
             try:

@@ -183,19 +183,31 @@ SK_IN_MM, SK_IN_CP, SK_K, SK_A_MM, SK_A_CP, SK_OUT = 0, 1, 2, 3, 4, 16
 
 
 def mhc_sinkhorn_steps(m: ttnn.Tensor, col_sum: ttnn.Tensor, row_sum: ttnn.Tensor, iters: int,
-                       eps: float) -> ttnn.Tensor:  # fmt: skip
+                       eps: float, mx: ttnn.Tensor | None = None, nn: int = 16) -> ttnn.Tensor:  # fmt: skip
     """The Sinkhorn normalisations of ops_magi2.MHCSinkhorn as one generic_op: m [.., T, 32] fp32 (exp of the
     logits, one tile wide) -> iters x (m /= m @ col_sum + eps; m /= m @ row_sum + eps), fp32, same shape. One
-    token-tile per core."""
-    for name, t in (("m", m), ("col_sum", col_sum), ("row_sum", row_sum)):
+    token-tile per core.
+    mx (a36 "hsk"): m holds the logits h and mx [.., T, 1] fp32 their row maxima (ttnn.max(h, -1, keepdim=True));
+    the kernel starts from exp(h - mx) and ends with the bf16 rounding: returns bf16 [.., T, nn] (MHCSinkhorn.
+    from_affine + to_bf16 in one op, the same SFPU ops)."""
+    logits = mx is not None
+    for name, t in (("m", m), ("col_sum", col_sum), ("row_sum", row_sum)) + ((("mx", mx),) if logits else ()):
         assert t.dtype == ttnn.float32 and t.layout == ttnn.TILE_LAYOUT, f"mhc_sinkhorn: {name} must be fp32 TILE"
         assert not t.memory_config().is_sharded(), f"mhc_sinkhorn: {name} must be interleaved"
     T = m.padded_shape[-2]
     assert m.padded_shape[-1] == TILE and T % TILE == 0, m.padded_shape
     device = m.device()
-    out = ttnn.allocate_tensor_on_device(m.shape, ttnn.float32, ttnn.TILE_LAYOUT, device, m.memory_config())
-    io = [m, col_sum, row_sum, out]
-    key = ("sinkhorn", id(device), T, iters, float(eps)) + tuple(t.memory_config().buffer_type for t in io)
+    if logits:
+        assert list(mx.padded_shape) == list(m.padded_shape), (mx.padded_shape, m.padded_shape)
+        assert mx.memory_config().buffer_type == m.memory_config().buffer_type  # the reader uses m's accessor for mx
+        out = ttnn.allocate_tensor_on_device(ttnn.Shape(list(m.shape)[:-1] + [nn]), ttnn.bfloat16, ttnn.TILE_LAYOUT,
+                                             device, m.memory_config())  # fmt: skip
+        io = [m, mx, col_sum, row_sum, out]
+    else:
+        out = ttnn.allocate_tensor_on_device(m.shape, ttnn.float32, ttnn.TILE_LAYOUT, device, m.memory_config())
+        io = [m, col_sum, row_sum, out]
+    key = ("sinkhorn", id(device), T, iters, float(eps)) + tuple(t.memory_config().buffer_type for t in io) + (
+        ("logits",) if logits else ())
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
@@ -211,7 +223,12 @@ def mhc_sinkhorn_steps(m: ttnn.Tensor, col_sum: ttnn.Tensor, row_sum: ttnn.Tenso
                 ],
             )
 
-        cbs = [cb(SK_IN_MM, 2), cb(SK_IN_CP, 2), cb(SK_K, 2), cb(SK_A_MM, 2), cb(SK_A_CP, 2), cb(SK_OUT, 2)]
+        cbs = [cb(SK_IN_MM, 2), cb(SK_IN_CP, 2), cb(SK_K, 2), cb(SK_A_MM, 2), cb(SK_A_CP, 2)]
+        if logits:
+            cbs.append(ttnn.CBDescriptor(total_size=2 * BF16_TILE_BYTES, core_ranges=cores, format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=SK_OUT, data_format=ttnn.bfloat16, page_size=BF16_TILE_BYTES)]))
+        else:
+            cbs.append(cb(SK_OUT, 2))
         reader_ct = [SK_IN_MM, SK_IN_CP, SK_K]
         for t in (m, col_sum, row_sum):
             reader_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
@@ -220,23 +237,26 @@ def mhc_sinkhorn_steps(m: ttnn.Tensor, col_sum: ttnn.Tensor, row_sum: ttnn.Tenso
         rts = [ttnn.RuntimeArgs() for _ in range(3)]
         compute_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
         modes = [ttnn.UnpackToDestMode.Default] * 64
-        for index in (SK_IN_CP, SK_A_CP):
+        for index in (SK_IN_CP, SK_A_CP) + ((SK_IN_MM,) if logits else ()):
             modes[index] = ttnn.UnpackToDestMode.UnpackToDestFp32
         compute_cfg.unpack_to_dest_mode = modes
+        kd = wd + ([("SK_LOGITS", "1")] if logits else [])
         kernels = [
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_mhc_sinkhorn.cpp"), core_ranges=cores,
-                                  compile_time_args=reader_ct, runtime_args=rts[0], common_runtime_args=[0, 0, 0],
-                                  config=ttnn.ReaderConfigDescriptor(), defines=wd),
+                                  compile_time_args=reader_ct, runtime_args=rts[0],
+                                  common_runtime_args=[0, 0, 0, 0] if logits else [0, 0, 0],
+                                  config=ttnn.ReaderConfigDescriptor(), defines=kd),
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_mix.cpp"), core_ranges=cores,
                                   compile_time_args=writer_ct, runtime_args=rts[1], common_runtime_args=[0],
                                   config=ttnn.WriterConfigDescriptor(), defines=wd),
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "compute_mhc_sinkhorn.cpp"), core_ranges=cores,
-                                  compile_time_args=compute_ct, runtime_args=rts[2], config=compute_cfg, defines=wd),
+                                  compile_time_args=compute_ct, runtime_args=rts[2], config=compute_cfg, defines=kd),
         ]  # fmt: skip
         phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686301 << 32)
         hit = _PROGRAMS[key] = (kernels, cbs, phash)
     kernels, cbs, phash = hit
-    kernels[0].common_runtime_args = [m.buffer_address(), col_sum.buffer_address(), row_sum.buffer_address()]
+    kernels[0].common_runtime_args = [m.buffer_address(), col_sum.buffer_address(), row_sum.buffer_address()] + (
+        [mx.buffer_address()] if logits else [])
     kernels[1].common_runtime_args = [out.buffer_address()]
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
     program.custom_program_hash = phash

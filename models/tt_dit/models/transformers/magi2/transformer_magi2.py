@@ -1793,7 +1793,11 @@ class PreviewLayer(Module):
             hr_hit, self._coef_hr = getattr(self, "_coef_hr", None), None
             if h_res is None and a36k.A36["coefres"] and hr_hit is not None and hr_hit[0] is h and hr_hit[1] == where:
                 sk = self.affine[where]["res"]
-                h_res = a36k.checked("coefres", tuple(h.padded_shape), lambda: to_bf16(sk.from_affine(hr_hit[2])), ref)
+                if a36k.A36["hsk"]:  # checked against the whole ttnn path from h (coefres + hsk)
+                    h_res = a36k.checked("hsk", tuple(h.padded_shape), lambda: sk.from_affine_bf16(hr_hit[2]), ref)
+                if h_res is None:
+                    h_res = a36k.checked("coefres", tuple(h.padded_shape),
+                                         lambda: to_bf16(sk.from_affine(hr_hit[2])), ref)  # fmt: skip
             if h_res is None:
                 h_res = ref()
             if out.memory_config().is_sharded():

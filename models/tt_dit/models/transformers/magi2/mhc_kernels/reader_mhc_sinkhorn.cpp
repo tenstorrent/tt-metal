@@ -40,10 +40,18 @@ void kernel_main() {
     noc.async_read_barrier();
     cbk.push_back(2);
 
+#if SK_LOGITS
+    // a36 "hsk": m holds the logits h, common arg 3 the row maxima mx ([.., T, 1] fp32): h -> cb_cp, mx -> cb_mm
+    const auto s_mx = TensorAccessor(m_args, get_common_arg_val<uint32_t>(3));
+#endif
     for (uint32_t r = start; r < start + count; ++r) {
         cbmm.reserve_back(1);
         cbcp.reserve_back(1);
+#if SK_LOGITS
+        noc.async_read(s_mx, cbmm, page, {.page_id = r}, {.offset_bytes = 0});
+#else
         noc.async_read(s_m, cbmm, page, {.page_id = r}, {.offset_bytes = 0});
+#endif
         noc.async_read(s_m, cbcp, page, {.page_id = r}, {.offset_bytes = 0});
         noc.async_read_barrier();
         cbmm.push_back(1);
