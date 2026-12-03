@@ -504,7 +504,7 @@ class LTXAttention(Module):
                 return outputs[1]
 
             core_grid = ttnn.CoreCoord(full_grid.x, full_grid.y - 1)
-            matmul_config = get_matmul_config(M, K, N_out, core_grid)
+            matmul_config = get_matmul_config(M, K, N_out, core_grid, shape_table=False)
 
             ag_persistent_buffer = self.ccl_manager.get_ag_ping_pong_buffer(
                 x.shape, 3, parallel_config.tensor_parallel.mesh_axis, dtype=x.get_dtype()

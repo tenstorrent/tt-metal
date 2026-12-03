@@ -434,7 +434,13 @@ class Attention(Module):
             # core_grid = _FLUX2_MATMUL_CORE_GRIDS.get((M, K, N)) or ttnn.CoreCoord(full_grid.x, full_grid.y - 1)
             # print(f"Using core grid {core_grid} for matmul config (M, K, N) = ({M}, {K}, {N})", flush=True)
             matmul_config = get_matmul_config(
-                M, K, N, core_grid, use_heuristic=True, num_k_shards=self.parallel_config.tensor_parallel.factor
+                M,
+                K,
+                N,
+                core_grid,
+                use_heuristic=True,
+                num_k_shards=self.parallel_config.tensor_parallel.factor,
+                shape_table=False,
             )
 
             ag_persistent_buffer = self.ccl_manager.get_ag_ping_pong_buffer(

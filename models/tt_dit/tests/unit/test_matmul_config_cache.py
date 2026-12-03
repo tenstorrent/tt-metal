@@ -97,6 +97,17 @@ def test_shape_tables_change_only_their_exact_shape(exact_shape) -> None:
     assert matmul.agmm_shape_buffers(M, K, N, 4) is None
 
 
+def test_shape_table_false_skips_the_matmul_rows(exact_shape) -> None:
+    M, K, N = exact_shape
+    grid = ttnn.CoreCoord(8, 8)
+    before = _blocks(matmul.get_matmul_config(M, K, N, grid, shape_table=False))
+
+    matmul.register_shape_configs(matmul={(M, K, N, 8, 8): (1, 3, 5, (1, 1))})
+
+    assert _blocks(matmul.get_matmul_config(M, K, N, grid)) == (1, 3, 5, 1, 1)
+    assert _blocks(matmul.get_matmul_config(M, K, N, grid, shape_table=False)) == before
+
+
 def test_exact_shape_rows_override_every_other_resolution(exact_shape) -> None:
     M, K, N = exact_shape
     matmul.get_matmul_config(M, K, N, ttnn.CoreCoord(8, 8), default_block_size=(4, 4, 4))

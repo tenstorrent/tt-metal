@@ -685,7 +685,9 @@ def _copy_matmul_config(config, **changes):
     )
 
 
-def get_matmul_config(M, K, N, core_grid, default_block_size=None, use_heuristic=False, num_k_shards=-1):
+def get_matmul_config(
+    M, K, N, core_grid, default_block_size=None, use_heuristic=False, num_k_shards=-1, *, shape_table=True
+):
     """Get the matmul config for the given shape and core grid.
 
     Args:
@@ -696,6 +698,8 @@ def get_matmul_config(M, K, N, core_grid, default_block_size=None, use_heuristic
         default_block_size: The default block size to use if no config is found.
         use_heuristic: Whether to use the heuristic blocking algorithm.
         num_k_shards: The number of shards. If set, we will use the nearest blocking algorithm.
+        shape_table: Whether the minimal_matmul exact-shape rows (matmul_shape_configs) apply. Callers that feed the
+            config to another op (all_gather_minimal_matmul_async) pass False.
 
         Algorithm order:
             - Default block size
@@ -707,7 +711,7 @@ def get_matmul_config(M, K, N, core_grid, default_block_size=None, use_heuristic
     """
     if default_block_size is not None:
         default_block_size = tuple(default_block_size)
-    config = _resolve_matmul_config(M, K, N, core_grid, default_block_size, use_heuristic, num_k_shards, True)
+    config = _resolve_matmul_config(M, K, N, core_grid, default_block_size, use_heuristic, num_k_shards, shape_table)
     return _copy_matmul_config(config)
 
 
