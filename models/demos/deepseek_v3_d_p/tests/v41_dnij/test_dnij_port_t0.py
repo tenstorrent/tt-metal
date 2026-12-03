@@ -630,3 +630,14 @@ def test_dump_compare_uses_the_rings_rows():
     b["csa_unified:2"][256 + 7] += 1  # (entry 7)
     p, d, rows = dc.compare_dumps(a, b, end)["csa_unified:2"]
     assert p < 1.0 - 1e-6 and d == 1.0 and rows == 128 + n
+
+
+def test_export_mode(monkeypatch):
+    """12-03: DNIJ_EXPORT (benchmark baseline knob) defaults to on and refuses anything but on / off."""
+    monkeypatch.delenv("DNIJ_EXPORT", raising=False)
+    assert rt.export_mode() == "on"
+    monkeypatch.setenv("DNIJ_EXPORT", "off")
+    assert rt.export_mode() == "off"
+    monkeypatch.setenv("DNIJ_EXPORT", "0")
+    with pytest.raises(ValueError, match="DNIJ_EXPORT"):  # allow-pytest.raises: --noconftest
+        rt.export_mode()

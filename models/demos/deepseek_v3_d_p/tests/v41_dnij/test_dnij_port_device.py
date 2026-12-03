@@ -146,6 +146,11 @@ def test_dnij_port_export(mesh_device, tmp_path):
         logger.info(f"[dnij port] chunk {j} [{s}, {e}) in {time.time() - t0:.3f} s (incl. its sync and acks)")
         ttnn.deallocate(inp)
     assert acks == [(L, j) for j in range(len(words)) for L in range(40)], f"{len(acks)} acks"
+    if (
+        getattr(rt, "export", "on") == "off"
+    ):  # 12-03: DNIJ_EXPORT=off is a timing baseline -- no export, nothing to compare
+        logger.info("[dnij port] DNIJ_EXPORT=off: timing only; the export / table / golden comparisons are skipped")
+        return
     if rt.skip_mode == "exact":
         assert rt.cone_checks and rt.cone_checks[-1][3], f"decoder windows not exact at {S}: {rt.cone_checks}"
 

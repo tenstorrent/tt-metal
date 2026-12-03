@@ -88,6 +88,19 @@ def windows_mode() -> str:
     return m
 
 
+EXPORT_MODES = ("on", "off")
+
+
+def export_mode() -> str:
+    """DNIJ_EXPORT=off (BENCHMARK ONLY, 12-03): the taps and the window export return at once and zero_slot is skipped, so a
+    chunk's wall is their model + the sync + the acks without OUR V41KvExport -- the same-host baseline for the export's cost.
+    The ring would read stale / zero KV: never serve with it."""
+    m = os.environ.get("DNIJ_EXPORT", "on")
+    if m not in EXPORT_MODES:
+        raise ValueError(f"DNIJ_EXPORT={m!r}: expected one of {EXPORT_MODES}")
+    return m
+
+
 # ---- host-only rules (the T0 tests check these) ----------------------------------------------------------------------------
 def chunk_flags(word: int, skip_mode: str) -> tuple:
     """(slot, burst_last, last) of a chunk header's slot word: ``burst_last`` bit 30 (None on an unmarked header), ``last``
@@ -256,10 +269,29 @@ class DnijPortRuntime:
         self._dec_from = {}  # slot -> the start of the burst's first chunk that ran the decoder (None: none yet)
         self.cone_checks: list = []  # (slot, end, decoder start, exact) per burst-last chunk under exact
         self.chunks = {"computed": 0, "empty": 0}
+        self.export = export_mode()
+        if self.export == "off":
+            logger.warning(
+                "[dnij port] DNIJ_EXPORT=off: OUR V41KvExport is NOT written (benchmark baseline; never serve)"
+            )
+
+        def _get(k):
+            try:
+                return settings_get(k)
+            except Exception:  # a host test's stub settings: not every key
+                return "?"
+
         logger.info(
             f"[dnij port] DECODER_SKIP={self.skip_mode} (bit 28 -> last: {self.skip_mode == 'exact'}), windows "
             f"{self.windows}, chunk {self.chunk_size}, max_seq {self.max_seq_len}, {self.num_users} slot(s), KV sources "
             f"{self.sources}, acks {self.num_layers} a chunk; their kv_contract is private, the table is OUR V41KvExport"
+        )
+        logger.info(  # 12-03: the resolved settings a timed run depends on (pytest falls back to ENGRAM_TABLE=mmap, DS41-245)
+            f"[dnij port] resolved: ENGRAM_TABLE={_get('ENGRAM_TABLE')} POS_DYNAMIC={_get('POS_DYNAMIC')} "
+            f"WINDOW_KV_KEEP={_get('WINDOW_KV_KEEP')} CKV_FORMAT={_get('CKV_FORMAT')} export={self.export} windows={self.windows} "
+            f"V41_EXPORT_CP2={os.environ.get('V41_EXPORT_CP2', '') or 'off'} "
+            f"V41_EXPORT_IDX_SHARD={os.environ.get('V41_EXPORT_IDX_SHARD', '') or 'default'} "
+            f"V41_EXPORT_CP2_POSITIONS={os.environ.get('V41_EXPORT_CP2_POSITIONS', '') or 'default'}"
         )
 
     # ---- runner hooks ---------------------------------------------------------------------------------------------------
@@ -418,14 +450,16 @@ class DnijPortRuntime:
                 f"chunk [{start}, {end}): a hand-over chunk ends on a multiple of {ALIGN} tokens (the migrated prefix S' is; "
                 "the export's 128-row carry and their snapshot at cap = end need it)"
             )
+        export = self.export == "on"
         if start == 0:
-            exp.zero_slot(slot)
+            if export:
+                exp.zero_slot(slot)
             self._dec_from[slot] = None
         st = self.inner.state(kv.their, slot)
         self._install_taps(st, slot)
         skip, snap = model_chunk_mode(self.skip_mode, last)
         ctx = _Chunk(slot, start, end, exp)
-        self._ctx = ctx
+        self._ctx = ctx if export else None  # (None: the taps return at once, as during their compile)
         try:
             self.inner.prefill_chunk(
                 inp, kv.their, slot_id=slot, actual_start=start, actual_end=end, request_id=0, last=last
@@ -435,8 +469,9 @@ class DnijPortRuntime:
         got = (bool(self.model._skip), bool(self.model._snap))  # (begin_chunk's view of this chunk)
         if got != (skip, snap):
             raise RuntimeError(f"dnij port: the model ran (skip, snap) = {got}, the port expected {(skip, snap)}")
-        self._check_entries(ctx)
-        self._export_windows(st, slot, end, skip, snap, exp)
+        if export:
+            self._check_entries(ctx)
+            self._export_windows(st, slot, end, skip, snap, exp)
         if not skip and self._dec_from.get(slot) is None:
             self._dec_from[slot] = start
         if burst_last and self.skip_mode == "exact" and not warm:
