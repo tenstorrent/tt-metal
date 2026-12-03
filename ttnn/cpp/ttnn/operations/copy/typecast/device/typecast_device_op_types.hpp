@@ -20,7 +20,7 @@ struct TypecastParams {
     const bool bfp8_pack_precise = false;
     const std::optional<CoreRangeSet> sub_core_grids = std::nullopt;
     // A row-major program serves every row count of the same row width and
-    // rank, at more host time per call (see typecast_rm_chunked_is_shape_free).
+    // rank, and a hit rewrites its per-core args (see typecast_rm_chunked_is_shape_free).
     const bool runtime_shapes = false;
 };
 
