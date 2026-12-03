@@ -584,14 +584,26 @@ def test_packed_forward_passes_each_chunks_mtp_input(loop, monkeypatch):
 
 def test_a_failed_serve_still_releases_the_trace(monkeypatch, expect_error):
     released = []
-    runtime = SimpleNamespace(release_trace=lambda: released.append(True))
+
+    def release_trace():
+        released.append(True)
+        raise RuntimeError("release failed")
 
     def serve(*args):
         raise RuntimeError("serve failed")
 
     monkeypatch.setattr(runner, "_serve_request", serve)
     with expect_error(RuntimeError, "serve failed"):
-        runner._serve_then_release(runtime, None, None, None, None, 0, True)
+        runner._serve_then_release(SimpleNamespace(release_trace=release_trace), None, None, None, None, 0, True)
+    assert released == [True]
+
+
+def test_a_served_runtime_releases_its_trace_once(monkeypatch):
+    released = []
+    monkeypatch.setattr(runner, "_serve_request", lambda *args: None)
+    runner._serve_then_release(
+        SimpleNamespace(release_trace=lambda: released.append(True)), None, None, None, None, 0, True
+    )
     assert released == [True]
 
 

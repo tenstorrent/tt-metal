@@ -1498,13 +1498,18 @@ def _assert_ranks_agree_on_config(rank: int, num_ranks: int) -> None:
 
 
 def _serve_then_release(runtime, kv_caches, mesh_device, hf_config, layout, rank: int, is_first_rank: bool) -> None:
-    """Serve requests, then call the runtime's release_trace hook, also when serving raises."""
+    """Serve requests, then call the runtime's release_trace hook, also when serving raises. After a failed serve, a
+    failing hook is logged, so the serve error is the one raised."""
+    release_trace = getattr(runtime, "release_trace", lambda: None)
     try:
         _serve_request(runtime, kv_caches, mesh_device, hf_config, layout, rank, is_first_rank)
-    finally:
-        release_trace = getattr(runtime, "release_trace", None)
-        if release_trace is not None:
+    except BaseException:
+        try:
             release_trace()
+        except Exception:
+            logger.exception("[prefill] release_trace after a failed serve")
+        raise
+    release_trace()
 
 
 def main() -> None:
