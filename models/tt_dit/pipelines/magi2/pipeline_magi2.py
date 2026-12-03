@@ -318,9 +318,11 @@ class Magi2Pipeline:
 
                 if i < 3:
                     _tm.nanwatch_report(f"step {i + 1}")
+                    _tm.canary_report(f"step {i + 1}")
                 else:
                     _tm.NAN_WATCH["on"] = False
                     _tm.NAN_WATCH["items"] = []
+                    _tm.CANARY["on"] = False
             logger.info(f"step {i + 1}/{num_inference_steps} t={int(t)}: {(time.time() - t0) / (i + 1):.1f} s/step")
         model.release_trace()
         self.timings["preview_denoise_s"] = time.time() - t0

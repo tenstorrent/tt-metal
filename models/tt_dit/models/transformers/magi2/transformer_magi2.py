@@ -97,6 +97,46 @@ EXPIDX = {"on": os.environ.get("MAGI2_EXPIDX", "1") != "0"}
 NAN_WATCH = {"on": os.environ.get("MAGI2_NANWATCH", "0") == "1", "items": []}
 
 
+# Diagnostic (a35): MAGI2_CANARY=1 allocates zero-filled canary tensors (1 MB and 6 MB per device) at points of the
+# fused MoE path (after the routing weights, after the routed part, after the reduce-scatter) and keeps them until the
+# pipeline's per-step diag (steps 1-3) reads them: a canary that is no longer all zero was written by something else
+# after its allocation (a late writer into memory freed before it). Reports the hit canaries (call, site, size,
+# devices, first / last nonzero byte offset). No host syncs in the pass.
+CANARY = {"on": os.environ.get("MAGI2_CANARY", "0") == "1", "items": [], "calls": 0}
+_CANARY_ROWS = (16, 96)  # x 32 rows x 1024 bf16: 1 MB, 6 MB
+
+
+def _canary(site: str, device) -> None:
+    if not CANARY["on"]:
+        return
+    for rows in _CANARY_ROWS:
+        t = ttnn.zeros([1, 1, rows * 32, 1024], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device,
+                       memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+        CANARY["items"].append((CANARY["calls"], site, rows, t))
+
+
+def canary_report(label: str) -> None:
+    """Reads and frees the canaries kept since the last report; logs the ones that are no longer all zero."""
+    items, CANARY["items"] = CANARY["items"], []
+    CANARY["calls"] = 0
+    if not items:
+        return
+    hits = []
+    for call, site, rows, t in items:
+        devs = [ttnn.to_torch(d).reshape(-1) for d in ttnn.get_device_tensors(t)]
+        bad = []
+        for i, v in enumerate(devs):
+            nz = torch.nonzero(v.view(torch.int16) != 0).flatten()
+            if nz.numel():
+                bad.append((i, int(nz.numel()), int(nz[0]) * 2, int(nz[-1]) * 2))
+        if bad:
+            hits.append(dict(call=call, site=site, mb=rows * 32 * 1024 * 2 / 2**20, devices=bad[:6], ndev=len(bad)))
+        ttnn.deallocate(t)
+    logger.info(f"CANARY {label}: {len(items)} canaries, {len(hits)} hit")
+    for h in hits[:24]:
+        logger.info(f"CANARY {label} hit: {h}")
+
+
 def _nonfinite_rows(t: ttnn.Tensor) -> ttnn.Tensor:
     """[.., R, C] -> [1, 1, R', 1] fp32: per row (heads flattened into rows), the count of non-finite values."""
     t = t if t.layout == ttnn.TILE_LAYOUT else ttnn.to_layout(t, ttnn.TILE_LAYOUT)
@@ -1289,13 +1329,17 @@ class CoreMultiHeadMoE(Module):
         n, ec, inter = x_all.shape[2], self.local_experts, self.inter
         mask = ttnn.gtz(wl)
         if self.fused_experts:  # one fused expert op, counts on device (no host read)
+            _canary("weights", wl.device())
             combined = self._fused_experts(x_all, wl, mask)
+            _canary("routed", wl.device())
             if NAN_WATCH["on"]:
                 NAN_WATCH["items"].append((_nonfinite_rows(x_all), _nonfinite_rows(combined), _slots_per_row(mask),
                                            x_all.shape[2]))  # fmt: skip
             if sec:
                 sec.mark("combine")
             out = lay.ccl_manager.reduce_scatter(combined, dim=2, mesh_axis=lay.sp_axis)  # [1, hl, R, d]
+            _canary("reduce_scatter", wl.device())
+            CANARY["calls"] += int(CANARY["on"])
             if sec:
                 sec.mark("reduce_scatter")
             return _heads(out, hl, d, False) if merge else out
