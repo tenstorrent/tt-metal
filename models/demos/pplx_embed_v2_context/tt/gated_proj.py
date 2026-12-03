@@ -9,6 +9,11 @@ Matmul side = the row-owning design (tt/mm_row.py: x rows resident in L1, full-K
 once by core (0, 0) and multicast, one DST accumulation per output tile), fp32 DST at the explicit matmul fidelity.
 Epilogue: the panel's attn tiles are copied into DST next to the gate tiles and attn * sigmoid(gate) runs on the PACK
 thread's SFPU (as mm_row's SwiGLU), so the gate never goes to DRAM and attn is read once.
+
+gate_mul_2d (kernels *2d.cpp) is the 2D variant without the o projection, for too few rows per core to feed the row-owning
+design: grid row cy owns an output slice of G2D_ST tiles (its weight slice read once and multicast along the grid row,
+resident), grid column cx owns a block of tile rows (x rows multicast down the grid column), and each core reads its own
+attn tiles. bf16 DST, pw = G2D_PW, the same block-float sigmoid epilogue.
 """
 
 from __future__ import annotations
@@ -148,4 +153,81 @@ def gated_proj(x, w, attn, *, out_dtype=ttnn.bfloat8_b, mm_fid="lofi", accurate=
     sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in range(2 * S)]
     ttnn.generic_op([x, w, attn, y, *([w_o] if fo else [])],
                     ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems))
+    return y
+
+
+G2D_ST = 8
+G2D_PW = 4
+
+
+def plan2d(device, M, K, N, x_dtype, w_dtype, a_dtype, out_dtype) -> bool:
+    if M % TILE or K % TILE or N % (G2D_ST * TILE):
+        return False
+    if any(str(t).split(".")[-1] not in _TB for t in (x_dtype, w_dtype, a_dtype, out_dtype)):
+        return False
+    g = device.compute_with_storage_grid_size()
+    if g.y < N // TILE // G2D_ST:
+        return False
+    kt = K // TILE
+    total = 2 * kt * _tb(x_dtype) + kt * G2D_ST * _tb(w_dtype) + 2 * G2D_ST * _tb(a_dtype) + 2 * G2D_ST * _tb(out_dtype)
+    return total <= CB_BUDGET
+
+
+def gate_mul_2d(x, w, attn, *, out_dtype=ttnn.bfloat8_b, mm_fid="lofi", accurate=False, memory_config=None):
+    """gated = attn * sigmoid(x @ w) (no o projection). memory_config: output placement (default DRAM)."""
+    device = x.device()
+    M, K = x.shape[-2], x.shape[-1]
+    N = w.shape[-1]
+    if tuple(attn.shape)[-2:] != (M, N):
+        raise ValueError(f"gate_mul_2d: attn {tuple(attn.shape)} vs x {tuple(x.shape)} w {tuple(w.shape)}")
+    mt, kt, nt = M // TILE, K // TILE, N // TILE
+    st = G2D_ST
+    ns = nt // st
+    gx = device.compute_with_storage_grid_size().x
+    y = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, M, N]), out_dtype, ttnn.TILE_LAYOUT, device,
+                                       memory_config or ttnn.DRAM_MEMORY_CONFIG)
+    cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, ns - 1))])
+    base, extra = divmod(mt, gx)
+
+    def phys(cx, cy):
+        return device.worker_core_from_logical_core(ttnn.CoreCoord(cx, cy))
+
+    blocks, row0 = [], 0
+    for cx in range(gx):
+        n = base + (1 if cx < extra else 0)
+        blocks.append((row0, n))
+        row0 += n
+    rd_rt, wr_rt, cp_rt = [], [], []
+    for cy in range(ns):
+        ws = phys(0, cy)
+        wlo, whi = (phys(1, cy), phys(gx - 1, cy)) if gx > 1 else (ws, ws)
+        for cx in range(gx):
+            r0, n = blocks[cx]
+            xs = phys(cx, 0)
+            xlo, xhi = (phys(cx, 1), phys(cx, ns - 1)) if ns > 1 else (xs, xs)
+            rd_rt.append(((cx, cy), [x.buffer_address(), w.buffer_address(), attn.buffer_address(), r0, n, cy,
+                                     int(cy == 0), xs.x, xs.y, xlo.x, xlo.y, xhi.x, xhi.y,
+                                     int(cx == 0), ws.x, ws.y, wlo.x, wlo.y, whi.x, whi.y]))
+            wr_rt.append(((cx, cy), [y.buffer_address(), r0, n, cy]))
+            cp_rt.append(((cx, cy), [n]))
+    kernels = [
+        ttnn.KernelDescriptor(kernel_source=str(KDIR / "reader2d.cpp"),
+                              source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=cores,
+                              compile_time_args=[kt, nt, st, ns - 1, gx - 1, *_acc(x), *_acc(w), *_acc(attn)],
+                              runtime_args=rd_rt, config=ttnn.ReaderConfigDescriptor()),
+        ttnn.KernelDescriptor(kernel_source=str(KDIR / "writer2d.cpp"),
+                              source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=cores,
+                              compile_time_args=[nt, st, *_acc(y)], runtime_args=wr_rt,
+                              config=ttnn.WriterConfigDescriptor()),
+        ttnn.KernelDescriptor(kernel_source=str(KDIR / "compute2d.cpp"),
+                              source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=cores,
+                              compile_time_args=[kt, G2D_PW, st, _FID_INT[mm_fid], int(accurate)],
+                              runtime_args=cp_rt,
+                              config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4,
+                                                                  fp32_dest_acc_en=False)),
+    ]
+    cbs = [_cb(0, 2 * kt, x.dtype, cores), _cb(1, kt * st, w.dtype, cores), _cb(2, 2 * st, attn.dtype, cores),
+           _cb(16, 2 * st, out_dtype, cores)]
+    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in range(4)]
+    ttnn.generic_op([x, w, attn, y], ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems))
     return y

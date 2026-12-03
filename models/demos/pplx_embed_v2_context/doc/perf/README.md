@@ -21,6 +21,11 @@ precise one described at the end of this section.
   projection; HiFi2 for the MLP gate/up. FP32 DST accumulation everywhere, with packer L1 accumulation for the ttnn
   projection matmuls.
 - MLP hidden activations (after SwiGLU) are bfp8.
+- Layer 11's MLP down projection also keeps a bf16 copy of its weight. Its output column 0 carries the massive
+  activation, and bfp8 shares one exponent per 16 output channels, so channels 1-15 lose a few percent of weight
+  precision, which decides the worst short chunks. A batch with a chunk span shorter than 64 tokens runs that layer's
+  down projection with the bf16 copy (the choice is part of the trace key); long-span batches, e.g. single-chunk
+  512-token rows, keep bfp8.
 - Norm statistics, the GDN recurrence state and the recurrence math are fp32. Norm gamma in the fused add +
   RMSNorm is bf16 for the row-owning matmul's norm prologue (fp32 elsewhere), whose multiplies run at HiFi2.
 - Attention: q, k, v and the sigmoid gate in bfp8, SDPA at HiFi2 (LoFi at S_pad <= 1024 on the batched core),
@@ -35,7 +40,7 @@ precise one described at the end of this section.
   chunks of 1-5 tokens fell to 0.953. Rows with short spans therefore run on a precise twin of the model
   (`tt/precise.py`): the same code imported a second time with `tt/policy.py` set to the precise policy, which gives an
   fp32 residual, bf16 weights and activations, HiFi4 everywhere, fp32 gate/up accumulation, exact-softmax matmul
-  attention with unfused projections, the GDN through `chunk_gated_delta_rule` with a separate conv, and unfused add +
+  attention (all rows of the batch in one batched matmul per query block) with unfused projections, the GDN through `chunk_gated_delta_rule` with a separate conv, and unfused add +
   RMSNorm. On that set the cosine rises to 0.998. The twin is built on first use and shares nothing with the fast
   model's modules.
 - Routing is per row and uses span and row lengths only (documents: the chunk token spans; queries: the whole row). A
@@ -99,10 +104,17 @@ matmul whose epilogue runs the zero-centered RMSNorm and the rotate-half RoPE on
 L1, writes q/k head-major and packs v directly. The qkv tensor never reaches DRAM (it would be written and read
 back once per layer: 107 MB at 32x512). On the weight sender the writer kernel (NOC1) reads the weight panels from
 DRAM into a 3-panel weight buffer while the reader multicasts on NOC0, and every receiver credits panel p + 1 before
-it waits for panel p, so the sender never waits a round trip between panels. The RoPE rotation is a tile swap on the permuted head channels
-(`tt/rope.py`). The softmax scale (a power of two) is folded into the q-norm gamma on the batched SDPA core, which
-avoids ttnn's per-layer pre-scaling of the whole mask. When the resident rows do not fit L1 the separate
-`qk_norm_rope` program is used.
+it waits for panel p, so the sender never waits a round trip between panels. The RoPE rotation is a tile swap on the
+permuted head channels (`tt/rope.py`). The softmax scale (a power of two) is folded into the q-norm gamma on the
+batched SDPA core, which avoids ttnn's per-layer pre-scaling of the whole mask.
+
+That 1D program is kept for the bias-channel route. Everywhere else a 2D program (`qkv_norm_rope_2d`) runs: grid
+column c computes head c (8 q heads, k, v: 12 columns) and grid row r a block of tile rows. Each column's top core
+reads the head's weight column once and multicasts it down the column, where it stays resident; each row's first core
+reads the x rows and their cos / sin and multicasts them along the row. No core streams the whole 3.3 MB weight, and
+since no rows are resident it also covers 32768+ rows (1024x32, 2048x16, 2048x32), which before ran the projection
+and `qk_norm_rope` as two programs. The epilogue has the same op order as the 1D one. The separate `qk_norm_rope`
+program remains for rows above 8192 tokens.
 
 ## Fused add + RMSNorm
 
@@ -142,6 +154,16 @@ output tile is accumulated once in dest. The row count is balanced over the grid
   one, in a 4-panel weight buffer when that fits). Used from 2 tile rows per core.
 - Dual projection: the two GDN input projections (qkv and z) share input, dtype and fidelity and run as one
   program with one weight stream.
+
+## Column-group matmul
+
+`tt/mm_col.py`, kernels in `tt/kernels/mm_col`. At up to about 4.5k rows (B8 at 512 tokens) one weight stream for the
+whole grid leaves the K = 1024 projections far from the FPU peak. This 2D variant splits the work both ways: core
+(cx, cy) owns the tile rows of grid row cy (all of K resident, read once by the row's first core and multicast along
+the row) and the weight panels of grid column cx (read once by the column's top core and multicast down the column).
+Each output tile is still one full-K accumulation in dest, packed straight to the output by the writer. It runs the
+MLP gate/up projection with the SwiGLU epilogue and the dual GDN qkv + z projection wherever its x rows fit L1 in at
+most two row passes (the add + RMSNorm prologue variants stay on the row-owning matmul).
 
 Matmul block sizes for the remaining ttnn matmuls are explicit (`tt/mm_config.py`) and capped by a CB budget
 so they leave room for the L1 residual stream.
@@ -183,6 +205,11 @@ with the large-batch configurations, so the following differ from the 32-row cas
 - Norm gamma folding: the fused add + RMSNorm reader fetches only row 0 of the row-replicated fp32 gamma and
   replicates it in L1 instead of reading 128 KB of full gamma tiles per core, which made the op DRAM-bound at small
   row counts. The result is bit-identical.
+- Attention gate (`gate_mul_2d` in `tt/gated_proj.py`): below 2 tile rows per core the gate projection and
+  `attn * sigmoid(gate)` run as one 2D program (grid row = 8-tile output slice with its weight slice resident, grid
+  column = block of tile rows with x multicast down it, the block-float sigmoid of the fused gate), and the SDPA
+  output and the gated rows stay in L1 when each takes at most 80 KB per core, instead of three programs with DRAM
+  round trips in between.
 - Small-M matmul configs (`tt/mm_config.py`, `tt/mlp.py`): block sizes tuned for at most 4096 rows (for example a
   wider N block for the LoFi SwiGLU matmul, and M blocks of 16 or 8 with K blocks of 8 for the LoFi down projection at
   up to 8192 rows), and an additional tuned-block check before the attention gate matmul falls back to a 2D multicast
@@ -193,3 +220,13 @@ with the large-batch configurations, so the following differ from the 32-row cas
   read from a per-core copy or page order.
 - The row-owning matmul's norm prologue (`tt/mm_row.py`) and the fused qkv + q/k norm + RoPE reader (`tt/qkv_nr.py`)
   read their gamma rows the same way.
+
+## Large batches
+
+The fast paths above are sized for up to 16384 packed rows (residual stream and deltas in L1, add + RMSNorm
+prologues, matmul blocks); past that the forward falls back to DRAM paths that run at about two thirds of the
+throughput. A text batch above 16384 rows with rows of at most 2048 tokens is therefore split into the fewest
+equal-sized groups of contiguous rows of at most 16384 rows each (`tt/batch_split.py`): ISL 1024 x 32 runs as two
+groups of 16, ISL 2048 x 16 as two groups of 8 and ISL 2048 x 32 as four. Each group runs the unchanged forward, and
+the outputs are concatenated on device in row order, all in one trace. Only fast rows are split (after the per-row
+precise routing), and longer rows run unsplit.

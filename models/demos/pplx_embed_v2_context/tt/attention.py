@@ -18,18 +18,19 @@ Implementation
   * q/k channels are permuted at load time so one full-width rotary op (or the fused kernel) applies the
     partial RoPE; the permuted q/k norm weights and the softmax scale (1/16, a power of two: exact) are
     folded into the norm gammas.
-  * qkv projection + head split + q/k RMSNorm + RoPE run in one generic_op (tt/qkv_nr.py) when the resident
-    rows fit L1, else projection + tt/qk_norm_rope.py.
+  * qkv projection + head split + q/k RMSNorm + RoPE run in one generic_op (tt/qkv_nr.py: the 2D head x row-block
+    program, or the 1D row-owning one with the bias channel), else projection + tt/qk_norm_rope.py.
   * SDPA core: batched [B, H, S, D] SDPA for B > 1 and S_pad <= 2048 (key padding as an extra "bias channel"
     tile per head up to S_pad 1024, else an additive mask); windowed SDPA over the packed rows otherwise
     (`cu_window_seqlens` = [0, L_0, S_pad, S_pad + L_1, 2*S_pad, ...], block diagonal). Rows above
     FAST_MAX_ROW use exact-softmax attention from fp32-accumulating matmuls (`_attention_matmul`), because
     the SDPA kernel keeps bf16 running statistics.
   * gate projection + sigmoid * attn + o projection run in one generic_op (tt/gated_proj.py) when the shape
-    fits, else row-owning / minimal matmuls.
+    fits; below 2 tile rows per core gate projection + sigmoid * attn run as one 2D generic_op (gate_mul_2d) with the
+    chain's intermediates in L1 when they fit; else row-owning / minimal matmuls.
   * PrecisionConfig.attention_impl "matmul" (the precise twin, tt/precise.py) selects PreciseGatedAttention
     instead: unfused projections, torch-order q/k channels, exact-softmax attention from fp32 matmuls at every
-    row length.
+    row length (all rows of a batch in one batched matmul per query block).
 
 Contract
   forward(x, cos, sin, cu_window_seqlens, out_dtype=None, inputs=None)
@@ -53,11 +54,13 @@ from models.demos.pplx_embed_v2_context.tt import mm_config as mc
 from models.demos.pplx_embed_v2_context.tt.chunking import concat_many
 from models.demos.pplx_embed_v2_context.tt.config import TILE, PrecisionConfig, TextConfig
 from models.demos.pplx_embed_v2_context.tt.fused_norm import make_gamma
-from models.demos.pplx_embed_v2_context.tt.gated_proj import gated_proj
+from models.demos.pplx_embed_v2_context.tt.gated_proj import gate_mul_2d, gated_proj
 from models.demos.pplx_embed_v2_context.tt.gated_proj import plan as gated_plan
+from models.demos.pplx_embed_v2_context.tt.gated_proj import plan2d as gate2d_plan
 from models.demos.pplx_embed_v2_context.tt.key_mask import key_mask
 from models.demos.pplx_embed_v2_context.tt.qk_norm_rope import qk_norm_rope
 from models.demos.pplx_embed_v2_context.tt.qkv_nr import plan as qkv_plan
+from models.demos.pplx_embed_v2_context.tt.qkv_nr import plan2d as qkv_plan2d
 from models.demos.pplx_embed_v2_context.tt.qkv_nr import qkv_norm_rope
 from models.demos.pplx_embed_v2_context.tt.rms_norm import RMSNorm
 from models.demos.pplx_embed_v2_context.tt.rope import (
@@ -89,6 +92,15 @@ SDPA_LOFI_MAX_ROW = 1024  # the batched core runs LoFi up to this S_pad; windowe
 GATE_PANEL_WIDTH = 4  # tiles per gate panel (bf16 DST)
 ATTN_DT = ttnn.bfloat8_b  # q/k/v into SDPA, gate, gated rows and mask: block float halves the K/V re-reads
 MASK_DT = ttnn.bfloat4_b
+# Below GATE_FUSE_MIN_ROWS_PER_CORE the gate chain (SDPA output, gate, gated rows) stays in L1 when each is at most
+# this many KB per core (B8 at 512 tokens), instead of a DRAM round trip per intermediate.
+GATE_L1_KB = 80
+
+
+def _gate_l1(device, m: int, n: int, dtype):
+    g = device.compute_with_storage_grid_size()
+    bpe = {ttnn.bfloat16: 2, ttnn.float32: 4}.get(dtype, 1.0625)
+    return ttnn.L1_MEMORY_CONFIG if m * n * bpe / (g.x * g.y) <= GATE_L1_KB * 1024 else None
 
 
 def split_q_gate(q_proj_weight: torch.Tensor, num_heads: int, head_dim: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -117,6 +129,8 @@ class AttentionConfig:
 
 
 class GatedAttention(LightweightModule):
+    BATCHED_MATMUL_CORE = False  # _attention_matmul: all rows in one batched matmul per query block
+
     def __init__(self, config: AttentionConfig):
         super().__init__()
         self.config = config
@@ -218,7 +232,7 @@ class GatedAttention(LightweightModule):
         # softmax scale folded into q on the batched core only -> SDPA scale=1.0
         self._q_prescaled = bool(not long_rows and self._mask_core(inputs))
         gamma_q = self.gamma_q_scaled if self._q_prescaled else self.gamma_q
-        if self._qkv_fused_ok(x, cos, long_rows):
+        if self._qkv_fused_ok(x, cos, long_rows, inputs):
             # bias channel: key padding as an extra tile per head instead of a mask
             pad, own_kb = None, None
             if self._pad_route(inputs) and self._gate_plan_ok(x):
@@ -275,12 +289,18 @@ class GatedAttention(LightweightModule):
             ttnn.deallocate(sin)
         return self._core_and_out(x, q, k, v, cu_window_seqlens, inputs, out_dtype)
 
-    def _qkv_fused_ok(self, x, cos, long_rows) -> bool:
-        """The fused qkv + qk_norm_rope kernel applies (rows fit the CB budget)."""
+    def _qkv_fused_ok(self, x, cos, long_rows, inputs=None) -> bool:
+        """The fused qkv + qk_norm_rope kernel applies: the 1D plan fits, or the 2D kernel (no resident rows) fits
+        and the bias channel, which needs the 1D kernel, is not taken."""
         if long_rows:
             return False
         c = self.config
-        return qkv_plan(x.device(), x.shape[-2], x.shape[-1], c.head_dim, x.dtype, self.w_qkv.dtype, cos.dtype, ATTN_DT) is not None
+        if qkv_plan(x.device(), x.shape[-2], x.shape[-1], c.head_dim, x.dtype, self.w_qkv.dtype, cos.dtype, ATTN_DT) is not None:
+            return True
+        if self._pad_route(inputs) and self._gate_plan_ok(x):
+            return False
+        return qkv_plan2d(x.device(), x.shape[-2], x.shape[-1], c.head_dim, self.w_qkv.shape[-1],
+                          c.num_heads + 2 * c.num_kv_heads, x.dtype, self.w_qkv.dtype, cos.dtype, ATTN_DT)
 
     def _gate_fused_ok(self, x, attn) -> bool:
         """The fused gate projection + sigmoid gate applies (enough rows per core, matching shapes, fits L1)."""
@@ -405,6 +425,11 @@ class GatedAttention(LightweightModule):
             else:
                 mask = shared if shared is not None else (self._key_mask(inputs) if inputs.key_bias is not None else None)
                 qc, kc = self._auto_chunks(inputs.s_pad, inputs.batch_size)
+            sdpa_mem = None
+            m_rows = inputs.batch_size * inputs.s_pad
+            g = q.device().compute_with_storage_grid_size()
+            if not pad_on and m_rows // TILE < GATE_FUSE_MIN_ROWS_PER_CORE * g.x * g.y:
+                sdpa_mem = _gate_l1(q.device(), m_rows, c.num_heads * c.head_dim, q.dtype)  # unfused gate chain
             attn = ttnn.transformer.scaled_dot_product_attention(
                 q,
                 k,
@@ -419,7 +444,7 @@ class GatedAttention(LightweightModule):
                     exp_approx_mode=False,
                 ),
                 compute_kernel_config=self._sdpa_ckc_b(inputs.s_pad),
-                memory_config=dram,
+                memory_config=sdpa_mem or dram,
                 output_concat_heads=True,
             )  # [B, 1, S, nq * D]
             if mask is not None and mask is not shared:
@@ -495,13 +520,23 @@ class GatedAttention(LightweightModule):
             out = self._linear(gated, self.w_o, out_dtype or p.residual_dtype, o_delta=True)
             ttnn.deallocate(gated)
             return out
-        sig = ttnn.UnaryWithParam(ttnn.UnaryOpType.SIGMOID)
         m, kk, n = x.shape[-2], x.shape[-1], self.w_gate.shape[-1]
+        in_l1 = attn.memory_config().buffer_type == ttnn.BufferType.L1
+        if (len(attn.shape) == 4 and tuple(attn.shape)[:2] == (1, 1) and tuple(attn.shape)[-2:] == (m, n)
+                and gate2d_plan(x.device(), m, kk, n, x.dtype, self.w_gate.dtype, attn.dtype, gdt)):
+            gated = gate_mul_2d(x, self.w_gate, attn, out_dtype=gdt, mm_fid=_FID_NAME[str(self.mm_fid)],
+                                memory_config=_gate_l1(x.device(), m, n, gdt) if in_l1 else None)
+            ttnn.deallocate(attn)
+            out = self._linear(gated, self.w_o, out_dtype or p.residual_dtype, o_delta=True)
+            ttnn.deallocate(gated)
+            return out
+        sig = ttnn.UnaryWithParam(ttnn.UnaryOpType.SIGMOID)
         # gate projection without epilogue; the sigmoid is applied to the gate operand inside the multiply
         if mc.mm_row.use_row(x.device(), m, kk, n, x.dtype, self.w_gate.dtype, True):
             gate = mc.mm_row.row_matmul(x, self.w_gate, out_dtype=ATTN_DT, fidelity=self.mm_fid, fp32_acc=True)
         elif (gcfg := mc.minimal_block_config(x.device(), m, kk, n)) is None:
-            gate = self._linear(x, self.w_gate, ATTN_DT)  # no tuned minimal_matmul blocks: 2D multicast linear
+            # no tuned minimal_matmul blocks: 2D multicast linear
+            gate = self._linear(x, self.w_gate, ATTN_DT, mem=_gate_l1(x.device(), m, n, ATTN_DT))
         else:
             gate = ttnn.experimental.minimal_matmul(
                 x,
@@ -512,17 +547,19 @@ class GatedAttention(LightweightModule):
                 memory_config=dram,
                 dtype=ATTN_DT,
             )
-        gated = ttnn.multiply(attn, gate, memory_config=dram, dtype=gdt, input_tensor_b_activations=[sig])
+        gmem = _gate_l1(x.device(), m, n, gdt) if in_l1 else None
+        gated = ttnn.multiply(attn, gate, memory_config=gmem or dram, dtype=gdt, input_tensor_b_activations=[sig])
         ttnn.deallocate(attn)
         ttnn.deallocate(gate)
         out = self._linear(gated, self.w_o, out_dtype or p.residual_dtype, o_delta=True)
         ttnn.deallocate(gated)
         return out
 
-    def _linear(self, x, w, out_dtype, o_delta=False):
+    def _linear(self, x, w, out_dtype, o_delta=False, mem=None):
         """x [1, 1, M, K] @ w [K, N] with explicit tuned configs: row-owning matmul, minimal_matmul, 2D multicast.
-        o_delta: the output is a residual delta, placed in L1 when it fits (mlp.attn_o_l1_config)."""
-        dram = ttnn.DRAM_MEMORY_CONFIG
+        o_delta: the output is a residual delta, placed in L1 when it fits (mlp.attn_o_l1_config); mem: output
+        placement of the minimal_matmul / 2D multicast paths (default DRAM)."""
+        dram = mem or ttnn.DRAM_MEMORY_CONFIG
         if o_delta:
             from models.demos.pplx_embed_v2_context.tt import mlp as _mlp
 
@@ -545,6 +582,8 @@ class GatedAttention(LightweightModule):
             fidelity=self.mm_fid, fp32_acc=True, fused_activation=None,
         )
         kw["compute_kernel_config"] = self.mm_ckc
+        if mem is not None:
+            kw["memory_config"] = mem
         return ttnn.linear(x, w, **kw)
 
     def _attention_matmul(self, q: ttnn.Tensor, k: ttnn.Tensor, v: ttnn.Tensor, inputs) -> ttnn.Tensor:
@@ -569,6 +608,8 @@ class GatedAttention(LightweightModule):
         s_pad = inputs.s_pad
         scale = d**-0.5
         qs = ttnn.multiply(q, scale, memory_config=dram)  # exact: scale is a power of two for d = 256
+        if self.BATCHED_MATMUL_CORE and inputs.batch_size > 1:
+            return self._attention_matmul_batched(qs, k, v, inputs)
         qc_max = max(32, (p.attn_score_budget_bytes // (4 * nq * s_pad)) // 32 * 32)
         outs = []
         for b in range(inputs.batch_size):
@@ -633,12 +674,80 @@ class GatedAttention(LightweightModule):
         ttnn.deallocate(qs)
         return concat_many(outs, dim=2)
 
+    def _attention_matmul_batched(self, qs: ttnn.Tensor, k: ttnn.Tensor, v: ttnn.Tensor, inputs) -> ttnn.Tensor:
+        """_attention_matmul with every row of the batch in one batched matmul per query block ([B, nkv, 4 Qc, S_pad]
+        fp32 scores, key_bias [B, 1, 1, S_pad] broadcast, 0 on valid keys) instead of a host loop over rows. Same
+        math per row. qs (q * scale) [1, nq, B * S_pad, D], k / v [1, nkv, B * S_pad, D] -> [1, nq, B * S_pad, D]."""
+        c = self.config
+        p = c.precision
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        nq, nkv, d = c.num_heads, c.num_kv_heads, c.head_dim
+        grp = nq // nkv
+        bsz, s_pad = inputs.batch_size, inputs.s_pad
+
+        def rows_first(t, h):  # [1, h, B * S, D] -> [B, h, S, D]
+            return ttnn.permute(ttnn.reshape(t, (h, bsz, s_pad, d)), (1, 0, 2, 3), memory_config=dram)
+
+        q4 = rows_first(qs, nq)
+        ttnn.deallocate(qs)
+        k4 = rows_first(k, nkv)
+        v4 = rows_first(v, nkv)
+        full_ones = s_pad == self.ones_col.shape[-2]
+        ones = self.ones_col if full_ones else ttnn.slice(self.ones_col, (0, 0, 0, 0), (1, nkv, s_pad, TILE))
+        ones_b = ttnn.repeat(ones, ttnn.Shape((bsz, 1, 1, 1)))
+        if not full_ones:
+            ttnn.deallocate(ones)
+        v_aug = ttnn.concat([v4, ones_b], dim=-1, memory_config=dram)  # [B, nkv, S_pad, D + 32]
+        ttnn.deallocate(v4)
+        ttnn.deallocate(ones_b)
+        bias = inputs.key_bias  # [B, 1, 1, S_pad] or None (no padded row)
+        qc_max = max(32, (p.attn_score_budget_bytes // (4 * nq * s_pad * bsz)) // 32 * 32)
+        outs = []
+        for q0 in range(0, s_pad, qc_max):
+            q1 = min(q0 + qc_max, s_pad)
+            qb = q4 if q1 - q0 == s_pad else ttnn.slice(q4, (0, 0, q0, 0), (bsz, nq, q1, d))
+            qg = ttnn.reshape(qb, (bsz, nkv, grp * (q1 - q0), d))
+            sc = ttnn.matmul(
+                qg, k4, transpose_b=True, dtype=ttnn.float32, compute_kernel_config=p.sdpa_ckc, memory_config=dram
+            )
+            if qb is not q4:
+                ttnn.deallocate(qb)
+            if bias is not None:
+                sc_b = ttnn.add(sc, bias, memory_config=dram)
+                ttnn.deallocate(sc)
+                sc = sc_b
+            m = ttnn.max(sc, dim=-1, keepdim=True, memory_config=dram)
+            e = ttnn.subtract(sc, m, activations=[ttnn.UnaryWithParam(ttnn.UnaryOpType.EXP)], memory_config=dram)
+            ttnn.deallocate(sc)
+            ttnn.deallocate(m)
+            nd = ttnn.matmul(e, v_aug, dtype=ttnn.float32, compute_kernel_config=p.sdpa_ckc, memory_config=dram)
+            ttnn.deallocate(e)
+            rows = grp * (q1 - q0)
+            num = ttnn.slice(nd, (0, 0, 0, 0), (bsz, nkv, rows, d))
+            den = ttnn.slice(nd, (0, 0, 0, d), (bsz, nkv, rows, d + 1))
+            ttnn.deallocate(nd)
+            inv = ttnn.reciprocal(den, memory_config=dram)
+            ttnn.deallocate(den)
+            o = ttnn.multiply(num, inv, memory_config=dram, dtype=ttnn.bfloat16)
+            ttnn.deallocate(num)
+            ttnn.deallocate(inv)
+            outs.append(ttnn.reshape(o, (bsz, nq, q1 - q0, d)))
+        ttnn.deallocate(v_aug)
+        ttnn.deallocate(k4)
+        ttnn.deallocate(q4)
+        o4 = concat_many(outs, dim=2)  # [B, nq, S_pad, D]
+        o_t = ttnn.permute(o4, (1, 0, 2, 3), memory_config=dram)  # [nq, B, S_pad, D]
+        ttnn.deallocate(o4)
+        return ttnn.reshape(o_t, (1, nq, bsz * s_pad, d))
+
 
 class PreciseGatedAttention(GatedAttention):
     """Attention of the precise twin: unfused projections in torch channel order, q/k RMSNorm and rotary as separate
-    ops, and `_attention_matmul` (exact softmax from fp32-accumulating matmuls) at every row length.
+    ops, and `_attention_matmul` (exact softmax from fp32-accumulating matmuls, batched over rows) at every row length.
 
     forward takes the same arguments as GatedAttention.forward; `inputs` (TextInputs) is required."""
+
+    BATCHED_MATMUL_CORE = True
 
     @classmethod
     def from_state_dict_precise(

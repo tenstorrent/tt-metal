@@ -178,10 +178,19 @@ def use_row(device, M, K, N, x_dtype, w_dtype, fp32_acc, swiglu=False, fidelity=
     return plan(device, M, K, N, x_dtype, w_dtype, fp32_acc, swiglu) is not None
 
 
-# DUAL: GDN qkv + z over the same x in one op (x read once, one weight stream).
+# DUAL: GDN qkv + z over the same x in one op (x read once, one weight stream). Where the 2D column-group matmul
+# (tt/mm_col.py) applies, row_matmul(w2=...) runs it instead.
 def use_dual(device, M, K, N1, N2, x_dtype, w_dtype, fp32_acc, fidelity=None) -> bool:
+    if _col_dual(device, M, K, N1, N2, x_dtype, w_dtype, fp32_acc):
+        return True
     return (use_row(device, M, K, N1 + N2, x_dtype, w_dtype, fp32_acc, fidelity=fidelity)
             and dual_plan(device, M, K, N1, N2, x_dtype, w_dtype, fp32_acc) is not None)
+
+
+def _col_dual(device, M, K, N1, N2, x_dtype, w_dtype, fp32_acc) -> bool:
+    from models.demos.pplx_embed_v2_context.tt import mm_col
+
+    return mm_col.use_col(device, M, K, N1, x_dtype, w_dtype, fp32_acc, N2=N2)
 
 
 def dual_plan(device, M, K, N1, N2, x_dtype, w_dtype, fp32_acc, norm=False):
@@ -201,6 +210,12 @@ def row_matmul(x, w, *, out_dtype=ttnn.bfloat16, fidelity="lofi", fp32_acc=True,
     norm = dict(h, d, gamma, eps, x_dtype, yres): x is not an input (pass None); the op computes
     yres = h + d (bf16; yres may be h itself: in-place residual update) and x = rms_norm(yres) * gamma (x_dtype, in L1
     only) in its prologue (gamma: fused_norm.make_gamma, fp32 [1, 1, 32, K])."""
+    if norm is None and w2 is not None and not swiglu and _col_dual(
+            x.device(), x.shape[-2], x.shape[-1], w.shape[-1], w2.shape[-1], x.dtype, w.dtype, fp32_acc):
+        from models.demos.pplx_embed_v2_context.tt import mm_col
+
+        return mm_col.col_matmul(x, w, w2=w2, out_dtype=out_dtype, fidelity=fidelity, fp32_acc=fp32_acc,
+                                 memory_config=memory_config)
     if norm is not None:
         h = norm["h"]
         device = h.device()

@@ -9,9 +9,10 @@ Contract
 Token-wise: padded rows produce values that the caller ignores.
 
 gate and up are one tile-pair-interleaved [gate|up] weight (bfloat8_b); silu(gate) * up is fused into that matmul
-(tt/mm_row.py row_matmul with the SwiGLU epilogue, or ttnn.experimental.minimal_matmul(fuse_swiglu=True) for shapes
-the row matmul does not take). Fast policy: bfloat8_b weights and intermediate, LoFi gate/up and down projections
-(HiFi2 gate/up outside the LoFi layers).
+(tt/mm_col.py col_matmul or tt/mm_row.py row_matmul with the SwiGLU epilogue, or
+ttnn.experimental.minimal_matmul(fuse_swiglu=True) for shapes neither takes). Fast policy: bfloat8_b weights and
+intermediate, LoFi gate/up and down projections (HiFi2 gate/up outside the LoFi layers); the down projection of
+DOWN_BF16_LAYERS also keeps a bf16 copy, used for batches with short chunk spans (DOWN_HP).
 """
 
 from __future__ import annotations
@@ -24,8 +25,8 @@ import torch
 import ttnn
 from models.common.lazy_weight import LazyWeight
 from models.common.lightweightmodule import LightweightModule
+from models.demos.pplx_embed_v2_context.tt import mm_col, mm_row
 from models.demos.pplx_embed_v2_context.tt import mm_config as mc
-from models.demos.pplx_embed_v2_context.tt import mm_row
 from models.demos.pplx_embed_v2_context.tt.config import TILE, PrecisionConfig, TextConfig
 from models.demos.pplx_embed_v2_context.tt.policy import pick
 from models.demos.pplx_embed_v2_context.tt.weights import linear_weight, require
@@ -39,6 +40,13 @@ GATE_UP_LOFI_LAYERS = pick(range(12), ())  # gate/up run LoFi in these layers
 DOWN_FIDELITY = pick("lofi", "hifi4")
 GATE_UP_FP32_ACC = pick(False, True)  # fp32 DST accumulation of the fused gate/up matmul
 ADDNORM = pick(True, False)  # add + RMSNorm in the SwiGLU row_matmul's prologue
+# Layers whose down projection also has a bf16 copy (fast policy only; +7.3 MB each). Layer 11's down_proj has the
+# massive-activation output column 0: bfp8 shares one exponent per 16 output channels, so channels 1-15 carry a few
+# percent of weight error, which decides the worst short-span chunks. The copy is used while DOWN_HP[0] is set
+# (tt/model.py: inputs.hp_down, a batch with a chunk span shorter than precise.HP_DOWN_SPAN tokens; it is part of
+# the trace key). Long-span batches keep the bfp8 weight.
+DOWN_BF16_LAYERS = (11,)
+DOWN_HP = [False]
 
 
 def _layer_of(prefix: str) -> int | None:
@@ -154,6 +162,10 @@ class MLP(LightweightModule):
         )
         layer = _layer_of(prefix)
         inst.gate_up_fidelity = "lofi" if layer is not None and layer in GATE_UP_LOFI_LAYERS else GATE_UP_FIDELITY
+        inst.w_down_hp_lazy = None
+        if WEIGHT_DTYPE == ttnn.bfloat8_b and layer in DOWN_BF16_LAYERS:
+            inst.w_down_hp_lazy = linear_weight(require(state, "down_proj.weight", prefix), device, ttnn.bfloat16,
+                                                cache_dir, f"{prefix}down_proj.bf16")
         return inst
 
     def _gate_up_fid(self) -> str:
@@ -164,12 +176,19 @@ class MLP(LightweightModule):
         if not self._loaded:
             self.w_gate_up = self.config.w_gate_up.get_device_weight()
             self.w_down = self.config.w_down.get_device_weight()
+            hp = getattr(self, "w_down_hp_lazy", None)
+            self.w_down_hp = hp.get_device_weight() if hp is not None else None
             self._loaded = True
+
+    def _down_w(self):
+        """The bf16 down copy while DOWN_HP[0] (short-span batches), else the default weight."""
+        hp = getattr(self, "w_down_hp", None)
+        return hp if (DOWN_HP[0] and hp is not None) else self.w_down
 
     def _down(self, h: ttnn.Tensor, M: int, dev, out_dtype) -> ttnn.Tensor:
         return ttnn.experimental.minimal_matmul(
             h,
-            self.w_down,
+            self._down_w(),
             config=minimal_config(dev, M, "down"),
             compute_kernel_config=mc.ckc(DOWN_FIDELITY, True, True),
             memory_config=down_memory_config(dev, M, self.config.hidden_size, out_dtype),
@@ -182,7 +201,11 @@ class MLP(LightweightModule):
         out_dtype = out_dtype or p.residual_dtype
         dev = x.device()
         M, H, I = x.shape[-2], self.config.hidden_size, self.config.intermediate_size
-        if mm_row.use_row(dev, M, H, 2 * I, x.dtype, self.w_gate_up.dtype, GATE_UP_FP32_ACC, swiglu=True):
+        if mm_col.use_col(dev, M, H, 2 * I, x.dtype, self.w_gate_up.dtype, GATE_UP_FP32_ACC, swiglu=True,
+                          out_dtype=H_DTYPE):
+            h = mm_col.col_matmul(x, self.w_gate_up, out_dtype=H_DTYPE, fidelity=self._gate_up_fid(),
+                                  fp32_acc=GATE_UP_FP32_ACC, swiglu=True)
+        elif mm_row.use_row(dev, M, H, 2 * I, x.dtype, self.w_gate_up.dtype, GATE_UP_FP32_ACC, swiglu=True):
             h = mm_row.row_matmul(x, self.w_gate_up, out_dtype=H_DTYPE, fidelity=self._gate_up_fid(),
                                   fp32_acc=GATE_UP_FP32_ACC, swiglu=True)
         else:

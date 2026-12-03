@@ -45,6 +45,7 @@ import torch
 import ttnn
 from models.common.lazy_weight import LazyWeight
 from models.common.lightweightmodule import LightweightModule
+from models.demos.pplx_embed_v2_context.tt import mlp
 from models.demos.pplx_embed_v2_context.tt.config import TILE, PrecisionConfig, TextConfig
 from models.demos.pplx_embed_v2_context.tt.pooling import EmbeddingHead, PoolPlan, build_pool_plan
 from models.demos.pplx_embed_v2_context.tt.rope import (
@@ -222,6 +223,7 @@ class ModelInputs:
     vision: VisionInputs | None = None
     merge: tuple[MergePiece, ...] | None = None
     precise: bool = False  # prepared on the precise twin (a chunk span shorter than PRECISE_SPAN tokens)
+    hp_down: bool = False  # a chunk span shorter than precise.HP_DOWN_SPAN tokens: bf16 down in mlp.DOWN_BF16_LAYERS
 
     def deallocate(self) -> None:
         self.text.deallocate()
@@ -357,6 +359,11 @@ class PplxContextualModelTT(LightweightModule):
                 pin = twin.prepare(sub_features(features, rows_p), task)
                 fin = self.prepare(sub_features(features, rows_f), task)  # no short row left: the plain fast path
                 return SplitInputs(task, fin, pin, tuple(rows_f + rows_p), cm_.clone())
+        if task != "image" and not self.is_precise_twin:  # fast rows only: > 16384 rows -> row groups
+            from models.demos.pplx_embed_v2_context.tt.batch_split import split_prepare
+
+            if (bs := split_prepare(self, features, task)) is not None:
+                return bs
         input_ids = features["input_ids"].long()
         mask = features["attention_mask"].long()
         batch, seq_len = input_ids.shape
@@ -394,7 +401,12 @@ class PplxContextualModelTT(LightweightModule):
             merge = plan_image_merge(input_ids, text.seq_lens, text.s_pad, self.image_token_id, image_rows)
         elif bool((input_ids == self.image_token_id).any()):
             raise ValueError("image tokens in a text input")
-        return ModelInputs(task, text, pool, chunk_mask, vision, merge)
+        hp_down = False
+        if task != "image":
+            from models.demos.pplx_embed_v2_context.tt.precise import needs_hp_down
+
+            hp_down = needs_hp_down(spans, chunk_mask)
+        return ModelInputs(task, text, pool, chunk_mask, vision, merge, hp_down=hp_down)
 
     @staticmethod
     def to_torch(out: ttnn.Tensor, inputs: ModelInputs) -> list[torch.Tensor]:
@@ -476,15 +488,16 @@ class PplxContextualModelTT(LightweightModule):
         host-side fields of ModelInputs) runs eagerly (compile + lazily created constants) and then captures a
         trace on persistent copies of its inputs; later calls with that signature copy their inputs into those
         buffers on device, replay the trace and return fresh copies of its outputs (nothing is reused across
-        calls: every replay recomputes everything from the copied inputs). Split and twin batches (see prepare) run
-        inside one trace of this model: fast rows, twin rows and the concat."""
-        route = self._route(inputs)  # "fast" | "split" (fast rows + twin rows) | "twin" (all rows precise)
-        if route != "fast" and not self.use_trace:
+        calls: every replay recomputes everything from the copied inputs). Split, twin and row-group batches (see
+        prepare) run inside one trace of this model: fast rows, twin rows, row groups and the concats."""
+        # "fast" | "split" (fast rows + twin rows) | "twin" (all rows precise) | "bsplit" (fast row groups)
+        route = self._route(inputs)
+        if route in ("split", "twin") and not self.use_trace:
             if route == "split":
                 return self._forward_split(inputs, normalize, return_projected)
             return self._run_twin(inputs, normalize, return_projected)
         if not self.use_trace or inputs.task == "image" or inputs.vision is not None:
-            return self._forward_impl(inputs, normalize, return_projected)
+            return self._impl(inputs, normalize, return_projected)
         tensors, sig = _walk_inputs(inputs)
         key = (sig, normalize, return_projected)
         # The route is part of the shape key, so capturing a split / twin trace releases every plain fast
@@ -515,6 +528,8 @@ class PplxContextualModelTT(LightweightModule):
         return outs if return_projected else outs[0]
 
     def _route(self, inputs) -> str:
+        if getattr(inputs, "is_batch_split", False):
+            return "bsplit"
         if isinstance(inputs, SplitInputs):
             return "split"
         if getattr(inputs, "precise", False) and not self.is_precise_twin:
@@ -528,9 +543,13 @@ class PplxContextualModelTT(LightweightModule):
             return self._forward_impl(inputs, normalize, return_projected)
         if route == "twin":
             return self.precise_twin()._forward_impl(inputs, normalize, return_projected)
+        if route == "bsplit":
+            from models.demos.pplx_embed_v2_context.tt.batch_split import forward_groups
+
+            return forward_groups(self, inputs, normalize, return_projected)
         out = None
         for r, x in inputs.parts():
-            o = (self._forward_impl(x, normalize, return_projected) if r == "fast"
+            o = (self._impl(x, normalize, return_projected) if r == "fast"  # the fast part may be row groups
                  else self.precise_twin()._forward_impl(x, normalize, return_projected))
             out = o if out is None else self._concat_outs(out, o, return_projected)
         return out
@@ -590,7 +609,11 @@ class PplxContextualModelTT(LightweightModule):
         self.text_model.build_arange_rope(self.rope)
         roped = self.text_model.with_rope(text, self.rope)
         cos, sin = roped.cos, roped.sin
-        hidden = self.text_model(roped, hidden_states=h0)
+        mlp.DOWN_HP[0] = bool(getattr(inputs, "hp_down", False))  # baked into the trace (hp_down is in its key)
+        try:
+            hidden = self.text_model(roped, hidden_states=h0)
+        finally:
+            mlp.DOWN_HP[0] = False
         ttnn.deallocate(cos)
         ttnn.deallocate(sin)
         if h0 is not None:

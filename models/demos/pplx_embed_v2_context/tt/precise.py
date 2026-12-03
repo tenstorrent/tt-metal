@@ -15,6 +15,10 @@ precise value without touching the fast model's modules. All other rows, e.g. 51
 chunks of at least PRECISE_SPAN tokens, run the fast model unchanged. A batch with both kinds of rows is split into a
 fast sub-batch and a twin sub-batch (each trimmed to its own longest row) whose outputs are concatenated on device
 (SplitInputs in tt/model.py).
+
+A milder step for the fast model: a batch with a valid span shorter than HP_DOWN_SPAN tokens runs the bf16 copy of the
+down projection in tt/mlp.py DOWN_BF16_LAYERS (short spans pool few tokens, so per-token error shows). Long-span
+batches, e.g. single-chunk 512-token rows, keep the bfp8 weight.
 """
 
 from __future__ import annotations
@@ -30,6 +34,7 @@ PRECISE_ROW = 64
 # path in long rows (down to a cosine of 0.62), 9-16 fail rarely, and 17-32 hold at least 0.9968. Raising it to 16 or
 # more would send 1024-token rows with 15-token chunks to the twin.
 PRECISE_SPAN_ANY = 9
+HP_DOWN_SPAN = 64
 PKG = "models.demos.pplx_embed_v2_context.tt"
 
 
@@ -42,6 +47,13 @@ def precise_rows(spans, chunk_mask, attention_mask) -> list[int]:
     row_len = attention_mask.long().sum(-1)
     sel = (short & (row_len < PRECISE_ROW)) | tiny
     return [int(b) for b in sel.nonzero().flatten()]
+
+
+def needs_hp_down(spans, chunk_mask) -> bool:
+    """Any valid span shorter than HP_DOWN_SPAN tokens. spans int [B, C, 2] [start, end), chunk_mask bool [B, C]."""
+    lengths = (spans[..., 1] - spans[..., 0]).long()
+    valid = chunk_mask.bool() & (lengths > 0)
+    return bool(valid.any()) and int(lengths[valid].min()) < HP_DOWN_SPAN
 
 
 def sub_features(features: dict, rows: list[int]) -> dict:

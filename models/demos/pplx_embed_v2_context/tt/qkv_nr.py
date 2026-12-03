@@ -13,6 +13,11 @@ packed straight to the V layout. Matmul at mm_fid (LLK template fidelity), epilo
 x [1, 1, M, K] TILE (bf16); w [1, 1, K, (nq + 2 nkv) * D] (bfp8, permuted q/k channels as for qk_norm_rope);
 cos / sin_signed [1, 1, M, D]; gamma_q / gamma_k [1, 1, 32, D] fp32. Outputs as qk_norm_rope (one dtype for q/k/v).
 Kernels: tt/kernels/qkv_nr/. plan() is None when the resident rows do not fit the CB budget (then use the old path).
+
+Without the bias channel the 2D variant (qkv_norm_rope_2d, kernels *2d.cpp) runs instead whenever it fits: grid column
+= head, grid row = block of tile rows. Each head's weight column is read once per grid column and multicast down it
+(resident), and x rows and cos / sin are multicast along grid rows, so no single core streams the whole weight. It also
+covers row counts whose resident rows do not fit the 1D plan (32768+ rows). Same op order as the 1D kernel.
 """
 
 from __future__ import annotations
@@ -33,6 +38,7 @@ PW = 4
 # The weight sender's writer (NOC1) reads the panels from DRAM while its reader multicasts on NOC0, with a single-sender
 # credit handshake (3-panel weight CB; kernels/qkv_nr reader.cpp / writer.cpp WREAD): 8x512 259 -> 187 us, 16x512
 # 302 -> 264, 32x512 470 -> 450 (op alone, trace replay). Bit-identical.
+XD2 = 2  # x / cos / sin row slots of the 2D kernel
 
 
 def _f32_bits(x: float) -> int:
@@ -94,6 +100,11 @@ def qkv_norm_rope(x, w, cos, sin_signed, gamma_q, gamma_k, *, num_heads, num_kv_
     """pad (bias channel): (cst, kb) out_dtype tile tensors -- cst [1, 1, 64, 32] (tile 0: col 0 = 1, tile 1: 0),
     kb [1, 1, M, 32] (col 0 = key bias of the row's key position). q/k/v come out D + 32 wide: q pad = cst[0],
     k pad = kb[row], v pad = 0, so an SDPA over D + 32 adds 1 * bias to every score (no mask needed)."""
+    if pad is None and plan2d(x.device(), x.shape[-2], x.shape[-1], cos.shape[-1], w.shape[-1],
+                              num_heads + 2 * num_kv_heads, x.dtype, w.dtype, cos.dtype, out_dtype):
+        return qkv_norm_rope_2d(x, w, cos, sin_signed, gamma_q, gamma_k, num_heads=num_heads, num_kv_heads=num_kv_heads,
+                                eps=eps, out_dtype=out_dtype, rows_per_batch=rows_per_batch, mm_fid=mm_fid,
+                                fidelity=fidelity)
     device = x.device()
     m_rows, k = x.shape[-2], x.shape[-1]
     d = cos.shape[-1]
@@ -188,5 +199,127 @@ def qkv_norm_rope(x, w, cos, sin_signed, gamma_q, gamma_k, *, num_heads, num_kv_
     if wr:  # sender-local reader <-> writer weight-slot handshake (2, 3) and the credit counters (4, 5, 6)
         sems += [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in (2, 3, 4, 5, 6)]
     ttnn.generic_op([x, w, cos, sin_signed, gamma_q, gamma_k, q, kk, v, *(pad if padt else ())],
+                    ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems))
+    return q, kk, v
+
+
+def _cb_list2d(kt, dt, x_dtype, w_dtype, cs_dtype, out_dtype):
+    return [
+        (0, XD2 * kt, x_dtype),
+        (1, kt * dt, w_dtype),
+        (2, XD2 * dt, cs_dtype),
+        (3, XD2 * dt, cs_dtype),
+        (4, 1, ttnn.bfloat16),
+        (5, dt, ttnn.float32),
+        (7, dt, ttnn.bfloat16),
+        (16, 2 * dt, out_dtype),
+        (24, dt, ttnn.float32),
+        (25, 1, ttnn.float32),
+        (26, dt, ttnn.bfloat16),
+    ]
+
+
+def plan2d(device, m_rows, k, d, n, hpr, x_dtype, w_dtype, cs_dtype, out_dtype) -> bool:
+    """The 2D kernel applies (>= hpr grid columns, one head = 2 panels, CBs within the budget)."""
+    if any(t not in _TB for t in (x_dtype, w_dtype, cs_dtype, out_dtype)) or k % TILE or m_rows % TILE:
+        return False
+    if d != 2 * PW * TILE or n != hpr * d:
+        return False
+    g = device.compute_with_storage_grid_size()
+    if g.x < hpr:
+        return False
+    return sum(p * _TB[t] for _, p, t in _cb_list2d(k // TILE, d // TILE, x_dtype, w_dtype, cs_dtype, out_dtype)) <= CB_BUDGET
+
+
+def qkv_norm_rope_2d(x, w, cos, sin_signed, gamma_q, gamma_k, *, num_heads, num_kv_heads, eps, out_dtype=ttnn.bfloat8_b,
+                     rows_per_batch=None, mm_fid="lofi", fidelity="hifi4"):
+    """Same contract as qkv_norm_rope without pad. Grid columns 0..hpr-1 x all grid rows; column cx = head cx
+    (q 0..nq-1, k, v), grid row cy = tile rows [r0(cy), r0(cy) + n(cy))."""
+    device = x.device()
+    m_rows, k = x.shape[-2], x.shape[-1]
+    d = cos.shape[-1]
+    n = w.shape[-1]
+    hpr = num_heads + 2 * num_kv_heads
+    mt, kt, nt, dt = m_rows // TILE, k // TILE, n // TILE, d // TILE
+    s_rows = rows_per_batch or m_rows
+    if m_rows % s_rows or s_rows % TILE:
+        raise ValueError(f"qkv_norm_rope_2d: rows_per_batch {s_rows} must divide {m_rows}")
+    if gamma_q.dtype != gamma_k.dtype:
+        raise ValueError("qkv_norm_rope_2d: gamma dtypes differ")
+    nb = m_rows // s_rows
+    rs = s_rows // TILE if rows_per_batch else 0
+    dram = ttnn.DRAM_MEMORY_CONFIG
+
+    def alloc(h):
+        return ttnn.allocate_tensor_on_device(ttnn.Shape([nb, h, s_rows, d]), out_dtype, ttnn.TILE_LAYOUT, device, dram)
+
+    q, kk, v = alloc(num_heads), alloc(num_kv_heads), alloc(num_kv_heads)
+    gy = device.compute_with_storage_grid_size().y
+    cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(hpr - 1, gy - 1))])
+    base, extra = divmod(mt, gy)
+    blocks, r0 = [], 0
+    for j in range(gy):
+        cnt = base + (1 if j < extra else 0)
+        blocks.append((r0, cnt))
+        r0 += cnt
+
+    def phys(cx, cy):
+        return device.worker_core_from_logical_core(ttnn.CoreCoord(cx, cy))
+
+    rd_rt, wr_rt, cp_rt = [], [], []
+    for cy in range(gy):
+        row0, nrows = blocks[cy]
+        xs = phys(0, cy)
+        xlo, xhi = phys(1, cy), phys(hpr - 1, cy)
+        for cx in range(hpr):
+            ws = phys(cx, 0)
+            wlo, whi = (phys(cx, 1), phys(cx, gy - 1)) if gy > 1 else (ws, ws)
+            epi = int(cx < num_heads + num_kv_heads)
+            gam = gamma_q if cx < num_heads else gamma_k
+            rd_rt.append(((cx, cy), [x.buffer_address(), w.buffer_address(), cos.buffer_address(),
+                                     sin_signed.buffer_address(), gam.buffer_address(), row0, nrows, cx, epi,
+                                     int(cx == 0), xs.x, xs.y, xlo.x, xlo.y, xhi.x, xhi.y,
+                                     int(cy == 0), ws.x, ws.y, wlo.x, wlo.y, whi.x, whi.y]))
+            wr_rt.append(((cx, cy), [q.buffer_address(), kk.buffer_address(), v.buffer_address(), row0, nrows, cx]))
+            cp_rt.append(((cx, cy), [nrows, epi]))
+    kernels = [
+        ttnn.KernelDescriptor(
+            kernel_source=str(KDIR / "reader2d.cpp"),
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            # gamma_q / gamma_k share one accessor layout (same shape / dtype / memory): the per-core address picks one
+            compile_time_args=[kt, nt, dt, hpr - 1, gy - 1, *_acc(x), *_acc(w), *_acc(cos), *_acc(sin_signed),
+                               *_acc(gamma_q)],
+            runtime_args=rd_rt,
+            config=ttnn.ReaderConfigDescriptor(),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=str(KDIR / "writer2d.cpp"),
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=[dt, num_heads, num_kv_heads, mt, rs, *_acc(q), *_acc(kk), *_acc(v)],
+            runtime_args=wr_rt,
+            config=ttnn.WriterConfigDescriptor(),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=str(KDIR / "compute2d.cpp"),
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=[kt, PW, dt, _f32_bits(1.0 / d), _f32_bits(eps), _FID_INT[mm_fid]],
+            runtime_args=cp_rt,
+            config=ttnn.ComputeConfigDescriptor(math_fidelity=_FID[fidelity], math_approx_mode=False,
+                                                fp32_dest_acc_en=True),
+        ),
+    ]
+    cbs = [
+        ttnn.CBDescriptor(
+            total_size=p * _TB[t],
+            core_ranges=cores,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=t, page_size=_TB[t])],
+        )
+        for i, p, t in _cb_list2d(kt, dt, x.dtype, w.dtype, cos.dtype, out_dtype)
+    ]
+    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in range(4)]
+    ttnn.generic_op([x, w, cos, sin_signed, gamma_q, gamma_k, q, kk, v],
                     ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems))
     return q, kk, v
