@@ -301,14 +301,26 @@ def _traced_chunk_ms(model, tokens, store, md, monkeypatch, settings, store_api,
         rows = dict(getattr(model, "_engram_dev", None) or {})
         if hasattr(model, "_engram_dev"):
             model._engram_dev.clear()
+        # (each run: the chunk's engram rows put back as a clone (device op, inside the capture as in P.21) and P's own
+        # take_engram_rows run on them: its TP gather of HOST_HIDE's 1 / TP shares (g1_traced1: a bare clone handed the layer
+        # 20 of 160 rows) and the chunk's history / index-key prefetches (their starts put back before every run))
+        pf0 = (getattr(model, "_pf_start", None), getattr(model, "_kpf_start", None))
         prev_take = vars(model).get("take_engram_rows")
-        model.take_engram_rows = lambda layer: ttnn.clone(rows[layer], memory_config=DRAM)
+        orig_take = prev_take if prev_take is not None else type(model).take_engram_rows
+
+        def take(layer):
+            model._engram_dev[layer] = ttnn.clone(rows[layer], memory_config=DRAM)
+            return orig_take(layer) if prev_take is not None else orig_take(model, layer)
+
+        model.take_engram_rows = take
         inp = model.embed(ids, lo)
 
         def fwd():
             memo = getattr(st_, "memo", None)
             if memo is not None:
                 memo.clear()
+            if hasattr(model, "_pf_start"):
+                model._pf_start, model._kpf_start = pf0
             x = inp
             for i in LAYERS:
                 x2 = model.layer(i, x, lo, st_, end=hi)

@@ -465,11 +465,15 @@ class DryModel:
     def new_state(self, max_seq, **kw):
         return DryState(self, max_seq)
 
+    ENGRAM = 14  # (P's engram layer in the G1 layer set: begin_chunk leaves its rows, the layer takes them once)
+
     def wait_engram(self):
         pass
 
     def take_engram_rows(self, layer):
-        raise AssertionError(f"dry: layer {layer} has no engram rows")
+        t = self._engram_dev.pop(int(layer), None)
+        assert t is not None, f"layer {layer}: no engram rows for this chunk (begin_chunk(tokens, start) first)"
+        return t
 
     def begin_chunk(self, tokens, start, last=None, **kw):
         assert tokens is not None and tokens.numel() == self.chunk, (
@@ -492,6 +496,14 @@ class DryModel:
                     c.cut = start
         self._begun = (start, st)
         self.chunks.append((start, None if st is None else id(st)))
+        if self.ENGRAM in self.layers:  # (the chunk's engram rows of its engram layer, P's _engram_dev)
+            old = self._engram_dev.pop(self.ENGRAM, None)
+            if old is not None and old.is_allocated():
+                _dealloc(old)
+            tt = self.tt
+            self._engram_dev[self.ENGRAM] = tt._dev(
+                [1, 1, self.m, 16], {k: torch.zeros(1, 1, self.m, 16) for k in tt._keys()}, tt.bfloat16, "rm"
+            )
 
     def embed(self, tokens, start=0):
         assert self._begun is not None and self._begun[0] == int(start), (
@@ -545,6 +557,8 @@ class DryModel:
                 assert v.dtype == tt.fp8_e4m3, v.dtype
             if store_api.key_block_on():  # (indexer._keys)
                 C._need(store_api.key_block_view(("keys", i)))
+        if i == self.ENGRAM:  # (P's engram block takes the chunk's rows, once a chunk run)
+            _dealloc(self.take_engram_rows(i))
         wc.write(start, end, self.m)
         return self._h()
 
@@ -698,6 +712,11 @@ ARMS = [
             **_RS,
         ),
         id="all-rbatch-traced",
+    ),
+    # (g1_traced2: the traced number on the composition's read path (views, block keys, ids as data, batched carries))
+    pytest.param(
+        dict(_VK, PONE_STORE_IDS_DATA="1", PONE_STORE_CARRY_BATCH="1", PSTORE_TRACED_LAT="1"),
+        id="view-kblock-ids-cbatch-traced",
     ),
 ]
 
