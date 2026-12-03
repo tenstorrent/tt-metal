@@ -79,6 +79,71 @@ def test_assembled_frames_are_the_whole_seam_blend(num_clips, dtype):
     assert result.dtype == expected.dtype and np.array_equal(result, expected)
 
 
+FADE_SHAPE = (OVERLAP, 192, 256)
+
+
+def _fade(tail: np.ndarray, head: np.ndarray) -> np.ndarray:
+    """``head``'s frames after the batch assembly cross-faded ``tail`` into them."""
+    return assemble_clip_parts([(tail, None), (head, tail)], OVERLAP)[len(tail) :]
+
+
+def test_one_level_apart_a_fifth_of_the_pixels_moves_at_each_fade_frame():
+    head = np.random.default_rng(0).integers(0, 255, size=FADE_SHAPE, dtype=np.uint8)
+    tail = head + 1
+    faded = _fade(tail, head)
+    assert np.isin(faded - head, (0, 1)).all()
+    assert np.abs((faded == tail).mean(axis=(1, 2)) - [1.0, 0.8, 0.6, 0.4, 0.2]).max() < 0.02
+
+
+def test_equal_clips_fade_to_themselves():
+    clip = np.random.default_rng(1).integers(0, 256, size=FADE_SHAPE, dtype=np.uint8)
+    assert np.array_equal(_fade(clip, clip.copy()), clip)
+
+
+def test_the_fade_is_the_float_blend_within_a_level_and_without_a_bias():
+    rng = np.random.default_rng(2)
+    tail, head = (rng.integers(0, 256, size=FADE_SHAPE, dtype=np.uint8) for _ in range(2))
+    weights = (np.arange(OVERLAP) / OVERLAP).reshape(-1, 1, 1)
+    error = _fade(tail, head) - (tail * (1 - weights) + head * weights)
+    assert np.abs(error).max() < 1
+    assert np.abs(error.mean(axis=(1, 2))).max() < 0.01
+
+
+def test_temporal_crossfade_survives_the_yuv_conversion():
+    """The chunk cross-fade runs on planar uint8, after the colour conversion, not before it.
+
+    BT.601 is affine and 4:2:0 decimation is linear, so a convex blend commutes with both and only
+    the re-rounding costs anything. This pins that cost at 1 LSB; more would mean the reordering is
+    unsound and the blend has to move back in front of the conversion.
+    """
+    frames, height, width, extent = 8, 32, 48, 5
+
+    def to_yuv420(rgb):
+        r01 = (rgb + 1.0) * 0.5
+        r, g, b = r01[:, 0], r01[:, 1], r01[:, 2]
+        y = 16.0 + 219.0 * (0.299 * r + 0.587 * g + 0.114 * b)
+        cb = 128.0 + 224.0 * (-0.168736 * r - 0.331264 * g + 0.5 * b)
+        cr = 128.0 + 224.0 * (0.5 * r - 0.418688 * g - 0.081312 * b)
+        sub = lambda p: p.reshape(p.shape[0], p.shape[1] // 2, 2, p.shape[2] // 2, 2).mean(axis=(2, 4))
+        q = lambda p: np.clip(np.rint(p), 0, 255).astype(np.uint8)
+        planes = [q(y).reshape(frames, -1), q(sub(cb)).reshape(frames, -1), q(sub(cr)).reshape(frames, -1)]
+        return np.concatenate(planes, axis=1).reshape(frames, height * 3 // 2, width)
+
+    rng = np.random.default_rng(0)
+    a = rng.uniform(-1, 1, size=(frames, 3, height, width))
+    b = rng.uniform(-1, 1, size=(frames, 3, height, width))
+
+    pos = np.arange(extent, dtype=np.float64).reshape(-1, 1, 1, 1)
+    rgb_blended = np.concatenate([a[-extent:] * (1 - pos / extent) + b[:extent] * (pos / extent), b[extent:]], axis=0)
+
+    convert_last = to_yuv420(rgb_blended)
+    blend_last = blend_clip_frames(to_yuv420(a), to_yuv420(b), extent)
+
+    assert convert_last.shape == blend_last.shape, f"{convert_last.shape} != {blend_last.shape}"
+    worst = np.abs(convert_last.astype(int) - blend_last.astype(int)).max()
+    assert worst <= 1, f"reordering the cross-fade past the YUV conversion costs {worst} LSB, not <=1"
+
+
 @pytest.mark.parametrize("num_clips", [1, 2, 15])
 @pytest.mark.parametrize("token_drop", [0, 3])
 @pytest.mark.parametrize("trim", [0, 3, 7])
