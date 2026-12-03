@@ -700,16 +700,16 @@ def test_moe_a2a_poison(mesh_device):
             ttnn.deallocate(q)
         wl = core._local_weights(w_dev)
         assert wl is not None, "all-to-all rejected"
-        outs.append(ttnn.clone(wl))  # one more early reader
+        # mismatches vs the synchronized call, counted on device (one number per device and iteration)
+        outs.append(ttnn.sum(ttnn.ne(wl, wl0)))
         ttnn.deallocate(wl)
     bad = []
     for it, o in enumerate(outs):
-        got = [ttnn.to_torch(s).float() for s in ttnn.get_device_tensors(o)]
-        mism = sum(int((~torch.eq(g, x)).sum()) for g, x in zip(got, ref))
-        nonfin = sum(int((~torch.isfinite(g)).sum()) for g in got)
-        if mism or nonfin:
-            bad.append((it, mism, nonfin))
-    logger.info(f"MOE A2A POISON: {iters} calls, bad (iteration, mismatching, non-finite): {bad[:20]}")
+        per_dev = [float(ttnn.to_torch(s_).float().sum()) for s_ in ttnn.get_device_tensors(o)]
+        mism = sum(per_dev)
+        if mism:
+            bad.append((it, int(mism), [d for d, v in enumerate(per_dev) if v]))
+    logger.info(f"MOE A2A POISON: {iters} calls, bad (iteration, mismatching entries, devices): {bad[:20]}")
     assert not bad, bad[:20]
 
 
