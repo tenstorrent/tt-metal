@@ -17,6 +17,7 @@ from models.demos.deepseek_v3_d_p.reference.kda.ops import sigmoid_gated_rms_nor
 from tests.ttnn.nightly.unit_tests.operations.experimental.kda import kda_performance_model_test_utils as perf_model
 from tests.ttnn.profiling.realtime_profiler_utils import profile_realtime_program
 from models.demos.deepseek_v3_d_p.tests.measure.determinism import assert_deterministic
+from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import assert_runtime_contract
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
 
 pytestmark = [
@@ -283,15 +284,12 @@ def _run_case(device_inputs: tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor], optio
 @pytest.mark.parametrize("case", list(_CASES))
 def test_sigmoid_gated_rms_norm_contract(device: ttnn.Device, case: str) -> None:
     _, device_inputs, options = _case_inputs(device, case)
-    snapshots = tuple(ttnn.to_torch(tensor).clone() for tensor in device_inputs)
-    output = _run_case(device_inputs, options)
-    assert output.dtype == options.get("output_dtype", ttnn.float32)
-    assert output.layout == ttnn.TILE_LAYOUT
-    assert output.memory_config() == ttnn.DRAM_MEMORY_CONFIG
-    assert tuple(output.shape) == tuple(device_inputs[1].shape)  # the gate's [B, T, H * V]
-    assert all(output.buffer_address() != tensor.buffer_address() for tensor in device_inputs)
-    for name, snapshot, tensor in zip(("input", "gate", "weight"), snapshots, device_inputs, strict=True):
-        assert_equal(snapshot, ttnn.to_torch(tensor), name=f"{name} immutability", bitwise=True)
+    assert_runtime_contract(
+        device_inputs,
+        lambda: [_run_case(device_inputs, options)],
+        dtypes=(options.get("output_dtype", ttnn.float32),),
+        shapes=(tuple(device_inputs[1].shape),),  # the gate's [B, T, H * V]
+    )
 
 
 @pytest.mark.parametrize("case", list(_CASES))

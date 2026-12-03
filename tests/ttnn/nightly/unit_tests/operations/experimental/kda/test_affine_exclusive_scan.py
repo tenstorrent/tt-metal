@@ -278,16 +278,22 @@ _CONTRACT_PLACEMENTS = {
 }
 
 
-@pytest.mark.parametrize("summary_dtype", [ttnn.float32, ttnn.bfloat16])
-@pytest.mark.parametrize("slots,placement", list(_CONTRACT_PLACEMENTS.values()), ids=list(_CONTRACT_PLACEMENTS))
-def test_affine_exclusive_scan_contract(
-    zero_actual_start,
-    device: ttnn.Device,
-    summary_dtype: ttnn.DataType,
-    slots: int,
-    placement: str,
-) -> None:
-    """An unsplit rank scans slot 0; a NaN tail slot must not reach the entry states."""
+_DTYPES = {"fp32": ttnn.float32, "bf16": ttnn.bfloat16}
+
+# (slots, placement, summary dtype) of the contract test: its placements in both summary dtypes.
+_CONTRACT_CASES = {
+    f"{case}-{dtype_id}": (slots, placement, dtype)
+    for case, (slots, placement) in _CONTRACT_PLACEMENTS.items()
+    for dtype_id, dtype in _DTYPES.items()
+}
+
+
+@pytest.mark.parametrize("case", list(_CONTRACT_CASES))
+def test_affine_exclusive_scan_contract(zero_actual_start, device: ttnn.Device, case: str) -> None:
+    """An unsplit rank scans slot 0 and leaves its NaN tail slot untouched.
+
+    Not assert_runtime_contract: the NaN tail slot fails assert_equal, so it is checked as all-NaN instead."""
+    slots, placement, summary_dtype = _CONTRACT_CASES[case]
     batch_heads, groups_per_head, key_dim, value_dim = 2, 4, 32, 32
     host = _host_inputs(batch_heads, groups_per_head, key_dim, value_dim)
     output_memory = ttnn.DRAM_MEMORY_CONFIG if placement == "interleaved" else ttnn.L1_MEMORY_CONFIG
@@ -298,7 +304,7 @@ def test_affine_exclusive_scan_contract(
     assert first.dtype == ttnn.float32
     assert first.layout == ttnn.TILE_LAYOUT
     assert first.memory_config() == output_memory
-    assert tuple(ttnn.to_torch(first).shape) == (batch_heads * groups_per_head, key_dim, value_dim)
+    assert tuple(first.shape) == (batch_heads * groups_per_head, key_dim, value_dim)
     assert first.buffer_address() not in (summaries_tt.buffer_address(), state_tt.buffer_address())
 
     after = ttnn.to_torch(summaries_tt)
@@ -336,11 +342,10 @@ def test_affine_exclusive_scan_is_deterministic(
     )
 
 
-_DTYPES = {"fp32": ttnn.float32, "bf16": ttnn.bfloat16}
-
 # Per case: ((batch_heads, groups_per_head, key_dim, value_dim), input seed, summary dtype, slots, placement, output
 # memory, {output: NRMSE threshold}). The unit case and the contract test's placements in both summary dtypes, and a
-# shape sweep. "first entry" is the entry state of every head's first group, which must equal initial_state.
+# shape sweep. "first entry" is the entry state of every head's first group, which must equal initial_state. In the
+# head-tail cases the summaries' tail slot is NaN: an unsplit rank must not let it reach the entry states.
 _ACCURACY_CASES = {
     **{
         f"unit-{dtype_id}": (

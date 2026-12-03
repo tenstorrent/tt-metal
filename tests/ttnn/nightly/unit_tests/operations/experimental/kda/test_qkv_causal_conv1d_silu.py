@@ -19,6 +19,7 @@ from tt_py_test_utils_common.utility_functions import run_for_blackhole, skip_wi
 from tests.ttnn.nightly.unit_tests.operations.experimental.kda import kda_performance_model_test_utils as perf_model
 from tests.ttnn.profiling.realtime_profiler_utils import profile_realtime_program_merged
 from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import (
+    assert_runtime_contract,
     decode_tail,
     encode_tail,
     make_actual_start,
@@ -198,51 +199,41 @@ _CASES = {
 }
 
 
-@pytest.mark.parametrize("case", list(_CASES))
-def test_qkv_causal_conv1d_silu_contract(zero_actual_start, device: ttnn.Device, case: str) -> None:
+def _run_case(
+    case: str, device_inputs: tuple[ttnn.Tensor, ttnn.Tensor, tuple[ttnn.Tensor, ...]], actual_start: ttnn.Tensor
+) -> tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]:
     widths, channel_chunk_size, page_channels = _CASES[case]
-    _, (input_tt, history_tt, taps_tt) = qkv_device_inputs(device, widths=widths, page_channels=page_channels)
-    input_tensors = (input_tt, history_tt, *taps_tt)
-    snapshots = tuple(ttnn.to_torch(tensor).clone() for tensor in input_tensors)
+    input_tt, history_tt, taps_tt = device_inputs
     with ttnn.manage_config("throw_exception_on_fallback", True):
-        outputs = _run(
+        return _run(
             input_tt,
             history_tt,
             taps_tt,
             widths=widths,
             channel_chunk_size=channel_chunk_size,
-            actual_start=zero_actual_start,
+            actual_start=actual_start,
             page_channels=page_channels,
         )
-    for output, width in zip(outputs, widths, strict=True):
-        assert output.dtype == ttnn.bfloat16
-        assert output.layout == ttnn.TILE_LAYOUT
-        assert output.memory_config() == ttnn.DRAM_MEMORY_CONFIG
-        assert tuple(output.shape) == (1, _SEQUENCE, width)
-        assert all(output.buffer_address() != tensor.buffer_address() for tensor in input_tensors)
-    assert len({output.buffer_address() for output in outputs}) == 3
-    for name, before, tensor in zip(
-        ("input", "history", "tap0", "tap1", "tap2", "tap3"), snapshots, input_tensors, strict=True
-    ):
-        assert_equal(before, ttnn.to_torch(tensor), name=f"{name} immutability", bitwise=True)
+
+
+@pytest.mark.parametrize("case", list(_CASES))
+def test_qkv_causal_conv1d_silu_contract(zero_actual_start, device: ttnn.Device, case: str) -> None:
+    widths, _, page_channels = _CASES[case]
+    _, device_inputs = qkv_device_inputs(device, widths=widths, page_channels=page_channels)
+    input_tt, history_tt, taps_tt = device_inputs
+    assert_runtime_contract(
+        (input_tt, history_tt, *taps_tt),
+        lambda: _run_case(case, device_inputs, zero_actual_start),
+        dtypes=(ttnn.bfloat16,) * 3,
+        shapes=tuple((1, _SEQUENCE, width) for width in widths),
+    )
 
 
 @pytest.mark.parametrize("case", list(_CASES))
 def test_qkv_causal_conv1d_silu_is_accurate(zero_actual_start, device: ttnn.Device, case: str) -> None:
-    widths, channel_chunk_size, page_channels = _CASES[case]
-    (inputs, history, taps), (input_tt, history_tt, taps_tt) = qkv_device_inputs(
-        device, widths=widths, page_channels=page_channels
-    )
-    with ttnn.manage_config("throw_exception_on_fallback", True):
-        outputs = _run(
-            input_tt,
-            history_tt,
-            taps_tt,
-            widths=widths,
-            channel_chunk_size=channel_chunk_size,
-            actual_start=zero_actual_start,
-            page_channels=page_channels,
-        )
+    widths, _, page_channels = _CASES[case]
+    (inputs, history, taps), device_inputs = qkv_device_inputs(device, widths=widths, page_channels=page_channels)
+    outputs = _run_case(case, device_inputs, zero_actual_start)
     for name, golden, output in zip(
         ("q", "k", "v"), qkv_reference(inputs, history, taps, widths), outputs, strict=True
     ):

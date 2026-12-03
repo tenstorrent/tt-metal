@@ -20,7 +20,6 @@ from tests.ttnn.nightly.unit_tests.operations.experimental.kda.recurrent_chunk_s
     CHUNK_SIZE,
     PROTOCOL_NAMES,
     assert_outputs_accurate,
-    assert_runtime_contract,
     device_protocol,
     host_protocol,
     initial_state,
@@ -30,6 +29,7 @@ from tests.ttnn.nightly.unit_tests.operations.experimental.kda.recurrent_chunk_s
     to_device,
 )
 from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import (
+    assert_runtime_contract,
     make_actual_start,
 )
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal

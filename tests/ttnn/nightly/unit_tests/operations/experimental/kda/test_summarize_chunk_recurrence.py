@@ -20,7 +20,6 @@ from tests.ttnn.nightly.unit_tests.operations.experimental.kda.recurrent_chunk_s
     CHUNK_SIZE,
     PROTOCOL_NAMES,
     assert_outputs_accurate,
-    assert_runtime_contract,
     assert_summary_reconstructs_state,
     device_protocol,
     group_summary_nd_sharded,
@@ -34,6 +33,7 @@ from tests.ttnn.nightly.unit_tests.operations.experimental.kda.recurrent_chunk_s
     unpack_summary,
 )
 from models.demos.deepseek_v3_d_p.tests.measure.determinism import assert_deterministic
+from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import assert_runtime_contract
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
 
 pytestmark = [
@@ -263,10 +263,8 @@ _CONTRACT_CASES = ("single-chunk-fp32", "three-chunk-all-allowed-bf16", "grouped
 _ACCURACY_CASES = {
     "regression": {"affine_a": 0.005, "affine_b": 0.005, "reconstruction": 0.005},
     **{case: {"summaries": 0.004, "reconstruction": 0.004} for case in _CONTRACT_CASES},
-    **{
-        case: {"summaries": 0.004, "reconstruction": 0.003}
-        for case in ("nd-sharded-l1-one-value-block", "nd-sharded-l1-value-blocks")
-    },
+    # Their reconstruction is gated in test_summarize_chunk_recurrence_nd_sharded_l1_output.
+    **{case: {"summaries": 0.004} for case in ("nd-sharded-l1-one-value-block", "nd-sharded-l1-value-blocks")},
 }
 
 
@@ -313,7 +311,7 @@ def test_summarize_chunk_recurrence_is_accurate(zero_actual_start, device: ttnn.
     dim = affine_a.shape[-1]
     identity = pack_summary(torch.eye(dim), torch.zeros(dim, dim)).expand(affine_a.shape[0], -1, -1)
     expected = {
-        "summaries": torch.stack([pack_summary(affine_a, affine_b), identity][: summaries.shape[0]]),
+        "summaries": torch.stack([pack_summary(affine_a, affine_b), identity][: 2 if options.get("tail") else 1]),
         "affine_a": affine_a,
         "affine_b": affine_b,
     }
@@ -556,7 +554,8 @@ def test_summarize_chunk_recurrence_production_performance(zero_actual_start, de
 def test_summarize_chunk_recurrence_nd_sharded_l1_output(zero_actual_start, device: ttnn.Device, dim: int) -> None:
     """The grouped placement: each group-head's head and tail rows form one L1 shard on its own core."""
     batch_heads, num_chunks = 4, 2
-    inputs = device_protocol(host_protocol(batch_heads, num_chunks, dim, dim, seed=812), device)
+    host_inputs = host_protocol(batch_heads, num_chunks, dim, dim, seed=812)
+    inputs = device_protocol(host_inputs, device)
     output_memory = group_summary_nd_sharded(device, 2, batch_heads, dim, dim)
 
     first = assert_runtime_contract(
@@ -572,7 +571,9 @@ def test_summarize_chunk_recurrence_nd_sharded_l1_output(zero_actual_start, devi
     assert realized.nd_shard_spec.grid == output_memory.nd_shard_spec.grid
     # An unsplit rank has no tail segment, so every tail slot holds the identity.
     tail = pack_summary(torch.eye(dim), torch.zeros(dim, dim)).expand(batch_heads, -1, -1)
-    assert_equal(tail.bfloat16(), ttnn.to_torch(first[0])[1], name="ND-sharded tail identity", bitwise=True)
+    host = ttnn.to_torch(first[0])
+    assert_equal(tail.bfloat16(), host[1], name="ND-sharded tail identity", bitwise=True)
+    assert_summary_reconstructs_state(host_inputs, *unpack_summary(host[0]), nrmse_threshold=0.003)
 
 
 def test_summarize_chunk_recurrence_height_sharded_l1_output(zero_actual_start, device: ttnn.Device) -> None:
