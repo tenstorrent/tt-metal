@@ -151,6 +151,7 @@ class TtKimiK3Transformer(LightweightModule):
         self.padding_side = padding_side
         self.mesh_device = mesh_device
         self.sp_axis = sp_axis
+        self.tp_axis = tp_axis  # the media splices shard hidden over it
         self.is_balanced = is_balanced
         # First rank only. TtKimiK3Runtime sets the reader, and the hook for one forward: the shared runtime's calls
         # into forward / forward_packed do not name media_refs. None leaves the token embedding as-is.

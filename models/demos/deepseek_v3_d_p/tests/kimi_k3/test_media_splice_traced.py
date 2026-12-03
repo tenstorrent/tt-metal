@@ -23,7 +23,8 @@ Run guide (Bogdan's hardware agent, from TT_METAL_HOME):
     # one 4x4 block/stage of a Galaxy, both SP axes, plus the production-shaped case: 3 tests
     models/demos/deepseek_v3_d_p/tests/run_4x4_stage_tests.sh -- \\
         models/demos/deepseek_v3_d_p/tests/kimi_k3/test_media_splice_traced.py -k 4x4 -v
-    # optional: trace allocation tracking (any device allocation after a capture raises)
+    # optional: trace allocation tracking (a buffer allocated while a trace is live and still alive at a replay
+    # raises; the captures' own outputs are acknowledged, see _Rig)
     TT_METAL_TRACE_ALLOC_TRACKING=1 <either command above>
 
 Passing: every test PASSED, with no "forward N" assertion (a bit mismatch names the forward and its refs) and no
@@ -41,6 +42,7 @@ import numpy as np
 import pytest
 import torch
 from loguru import logger
+from ttnn.tools import trace_allocation_tracker
 
 import ttnn
 from models.demos.common.prefill.media.stub_keys import stub_media_key
@@ -148,11 +150,15 @@ class _Rig:
         ttnn.synchronize_device(mesh_device)
         self.programs = mesh_device.num_program_cache_entries()
         self.tids, self.outs = [], []
-        for _ in range(captures):
-            tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
-            self.outs.append(self._forward())
-            ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
-            self.tids.append(tid)
+        # A later capture's output is allocated while the earlier traces are live, so replaying those may overwrite
+        # it (TT_METAL_TRACE_ALLOC_TRACKING flags it). Acknowledged: replay() reads each output right after its own
+        # trace's replay, before any other replay. Everything else the replays read is allocated before the captures.
+        with trace_allocation_tracker.corruptible_allocation_scope(mesh_device):
+            for _ in range(captures):
+                tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+                self.outs.append(self._forward())
+                ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
+                self.tids.append(tid)
         assert mesh_device.num_program_cache_entries() == self.programs, "a capture compiled a program"
 
     def _ids_host(self, chip_major: torch.Tensor):
