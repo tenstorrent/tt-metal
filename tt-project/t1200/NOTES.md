@@ -74,3 +74,56 @@ All times PST. An AI reads stills, crops and difference sheets; nobody watches m
 ## Caps used
 
 blx04 jobs 0 of 10, box-minutes 0 of 90, flips 0 of 3, first-forward compares 0 of 2, notifies 0 of 3.
+
+## Run 4417 (23:52 PST 12-02 to about 00:25 PST 12-03): paused, prep only
+
+- The pause of user order 2698 still holds: `/home/smarton/fasth3/private/urgent-2698-answered` absent at 00:18 PST
+  12-03. Nothing submitted to blx04, no leaf built, no CPU reference started, no build, no chain started.
+  The coordinator's update (00:10 PST): wait on the marker alone, no clock retry.
+- Heads unchanged: origin/ltx-rt 51a4e808fa4c, main ef845e9eb28a. /home 392 G free at 00:18 PST (leaf gate 380 G).
+- Repaired: `runm1200.sh` pointed at `worktrees/t1108-main`, which is gone; the chain's first device job (the leaf
+  job) runs through it, so its input check would have stopped the chain (nothing submitted). Now it reads the build
+  from the first clean worktree at main's commit: this task's own `worktrees/t1200-main` (done file
+  `build1200.done`, commit file `COMMIT.main-build`; not built, `build1200.sh` not written: copy
+  `tt-project/t1205/build1205.sh` if needed), else task 1205's `worktrees/t1205-main` (read only). Python comes
+  from this task's own copy of main's tree, `/home/smarton/fasth3/data/t1200/tree-main-ef845e9eb28a`
+  (`prep1200.sh <ltx-rt commit> <main commit>` makes it); the driver is copied into that copy, never into a worktree.
+  Checked on CPU: `runm1200.sh $MAIN check leaf` says inputs ok (build t1205-main), collect-only finds 1 test,
+  task 1205's worktree stays clean. Risk: task 1205 may remove or rebuild its worktree; then the check fails with
+  'no clean build of main' and an own build is the way (`worktrees/t1203-main` is at the commit but not built).
+- Step 4 runner: `ref1200.py` = `tt-project/t1194/ref1194.py` plus .npy saves (`noise-<name>.npy`,
+  `forward<NN>-x/xa/v/va/timestep.npy`, `final-latents.npy`, `final-audio-latents.npy`, fp32). Compiles; not run,
+  not even `--dry` on the Sulphur 3 folder (first thing after the pause: `DRY=1 bash refrun1200.sh`, loads no model).
+  Launcher `refrun1200.sh` (from `refrun1194.sh`): r1, `--model /home/smarton/models/sulphur-3/h3-layout`, seed 44,
+  448x256, 22 frames, `--lift-min-duration`, output `/home/smarton/fasth3/data/t1200/ref/ex4-s44-f22`, starts only
+  with 216 GB available and no other reference of the reference venv running, ends itself under 60 GB.
+  Start: `ttp detach ref1200 --resumable --step none -- bash tt-project/t1200/refrun1200.sh` (check `ttp detach`'s
+  own options first). The prompt file of task 1124 equals case ex4 in `cases.json` (sha256 f5588a0c87f7, 1215 chars).
+- Step 4 twins and step 3b compare, designed, NOT written (`drive_tw1200.py`, `runtw1200.sh`, `cmp1200.py`):
+  - base: `tt-project/t1124/drive_t1124.py` + `run1124.sh` (two trees, 448x256; variants e = main, d = ours all-off)
+    with task 1188's pieces from `tt-project/t1188/drive_t1188.py`: the 22-frame patch (`policy.validate_num_frames`
+    replaced for the short length; main ef845e9eb28a has the same `policy.align_num_frames`,
+    `MINIMAX_H3_MIN_NUM_FRAMES`, `validate_num_frames`), the canvas override
+    (`pipeline._resolve_explicit_canvas = lambda height, width: (height, width)`), .npy reference noise put in at
+    `pm.draw_request_latents` (allow_pickle off), the read-only transformer leaf wrapper.
+  - all-off switches on ours: load `MINIMAX_H3_AGMM_MODE=accurate`, the three fidelities hifi4,
+    `MINIMAX_H3_STEP_CACHE=0`, `MINIMAX_H3_ADALN_PRECOMPUTE=0`, `H3_VAE_DECODER_MM_FIDELITY=HiFi4`; request
+    `H3_SOL_ATTN=0`, `MINIMAX_H3_LOWRES_STEPS=0`; standing `MINIMAX_H3_DYNAMIC_LENGTH=0`, `LTX_TRACED=1`,
+    `MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1`. On main HyperFlow passes no `num_inference_steps`; ours passes forwards + 1.
+  - per-forward states: simplest is task 1124's recorder (on a `DenoiseStep` event read `pipeline._tt_video.value`
+    to the host). For the forward's own input and output, wrap `pipeline._transformer.forward` as `def fwd(**kw)`
+    (`video_1BVC`, `audio_1BAC`, `timestep`) and read the output tuple inside the wrapper, before the Euler step
+    scales it in place; with `LTX_TRACED=1` on ours the wrapper is bypassed, so that job runs untraced. Not yet run.
+  - small-size leaves: `/home/smarton/fasth3/data/t1108/dit_cache/minimax-h3` (audio decoder, text encoder,
+    `vae_decoder_t7_h16_w16_pxdenorm`, `vae_encoder_t1_h256_w256_...`); the transformer leaf name carries no
+    resolution, so this task's own Sulphur 3 + HyperFlow leaves serve both sizes.
+  - authors' layout (seen in `/home/smarton/fasth3/data/t1124/ref-ex4-hf`): the transformer's input is tokens
+    `(1, frames x 112 + 112, 96)`, video rows plus the start frame's 112 rows (which end they sit at: match the
+    patchified video noise against forward 0's input, where sigma is 1); `timestep` is `[video, audio, condition]`,
+    1 - sigma. 22 frames give 7 latent frames.
+  - `cmp1200.py`: per forward and per leg, pcc and relative error of the state against the CPU run's, video and
+    audio apart; rank the legs; no time field read or printed.
+
+## Caps used (00:18 PST 12-03)
+
+blx04 jobs 0 of 10, box-minutes 0 of 90, flips 0 of 3, first-forward compares 0 of 2, notifies 0 of 3.
