@@ -16,9 +16,10 @@ It holds no training loop: SFT runs ``ttml.trainers.SFTTrainer``. The job owns w
 - ``cleanup()`` frees the run and closes the device; it can run twice, and after any failure. The callbacks stay,
   so one job object runs one config after another, as a service does.
 
-Checkpoints go to ``<output_dir>/ckpt-step-<N>``: a PEFT adapter (``adapter_config.json`` +
-``adapter_model.safetensors``) for a LoRA run, a HuggingFace model directory otherwise, a ``trainer_state.json`` with
-the step's train and validation loss, and, with ``resume_state``, the dcp state the run resumes from.
+Checkpoints go to ``<output_dir>/ckpt-step-<N>``, in the format the config names: a PEFT adapter (``peft``, a LoRA
+run), a HuggingFace model directory (``hf``, a full fine-tune) or the dcp state alone (``tt``), each with a
+``trainer_state.json`` holding the step's train and validation loss. With ``resume_state`` a ``peft`` or ``hf``
+checkpoint also holds the dcp state the run resumes from.
 """
 
 from __future__ import annotations
@@ -265,7 +266,7 @@ class TrainingJob:
             checkpoint_saver=self._save if ckpt else None,
             checkpoint_loader=self._load_state if ckpt else None,
         )
-        if ckpt is not None and ckpt.resume_state and (latest := self.latest_state()) is not None:
+        if ckpt is not None and ckpt.saves_state and (latest := self.latest_state()) is not None:
             self.trainer.load_checkpoint(latest)
             logger.info("resumed from %s at step %d", latest, self.trainer.step)
 
@@ -298,10 +299,6 @@ class TrainingJob:
 
     # ── checkpoints ──
 
-    def _format(self) -> str:
-        fmt = self.config.checkpoint.format
-        return ("peft" if self.config.model.lora else "hf") if fmt == "auto" else fmt
-
     def _save(self, trainer: Any, path: Optional[str] = None) -> str:
         """Write ``<output_dir>/ckpt-step-<N>`` for the trainer's current step; returns it."""
         from ttml.models.hf import export_hf
@@ -311,10 +308,8 @@ class TrainingJob:
         config, ckpt = self.config, self.config.checkpoint
         step = int(trainer.step)
         directory = Path(ckpt.output_dir) / f"ckpt-step-{step}"
-        fmt = self._format()
+        fmt = ckpt.format
         if fmt == "peft":
-            if config.model.lora is None:
-                raise ValueError("checkpoint.format 'peft' needs a LoRA run (model.lora)")
             export_peft(
                 self.built.model,
                 self.built.layout,
@@ -323,9 +318,11 @@ class TrainingJob:
                 use_rslora=config.model.lora.use_rslora,
                 lora_dropout=config.model.lora.dropout,
             )
-        else:
+        elif fmt == "hf":
             export_hf(self.built.base, self.built.layout, directory, hf_source_dir=self._model_dir)
-        if ckpt.resume_state:
+        else:  # "tt": the dcp state below is the whole checkpoint
+            directory.mkdir(parents=True, exist_ok=True)
+        if ckpt.saves_state:
             dcp.save(
                 str(directory / STATE_DIR),
                 model=self.built.model,
