@@ -142,7 +142,7 @@ execute_step_validate_input() {
     [ -n "$kn" ] || { echo "REJECT: KERNEL_NAME is empty"; ok=0; }
     [ "$ta" = "quasar" ] || { echo "REJECT: TARGET_ARCH must be 'quasar' (got '$ta')"; ok=0; }
     { [ "$sm" = "true" ] || [ "$sm" = "false" ]; } || { echo "REJECT: SFPI_MODE must be exactly true/false (got '$sm')"; ok=0; }
-    { [ "$qsb" = "emu" ] || [ "$qsb" = "vcs" ]; } || { echo "REJECT: QSR_SIM_BACKEND must be emu/vcs (got '$qsb')"; ok=0; }
+    { [ "$qsb" = "emu" ] || [ "$qsb" = "vcs" ] || [ "$qsb" = "ttsim" ]; } || { echo "REJECT: QSR_SIM_BACKEND must be emu/vcs/ttsim (got '$qsb')"; ok=0; }
     [ -n "$wb" ] || { echo "REJECT: WORKTREE_BRANCH is empty"; ok=0; }
     _reject_log_base "$ldb" || ok=0
     # LOG_DIR was derived by begin_setup; a value outside the base means the run was started
@@ -176,8 +176,8 @@ execute_step_begin_setup() {
     _reject_log_base "$log_dir_base" || return 1   # before anything is created
     QSR_BACKEND="${QSR_SIM_BACKEND:-emu}"
     [ "$QSR_BACKEND" = emulator ] && QSR_BACKEND=emu
-    { [ "$QSR_BACKEND" = emu ] || [ "$QSR_BACKEND" = vcs ]; } || {
-        echo "REJECT: QSR_SIM_BACKEND must be emu or vcs (got '$QSR_BACKEND')" >&2
+    { [ "$QSR_BACKEND" = emu ] || [ "$QSR_BACKEND" = vcs ] || [ "$QSR_BACKEND" = ttsim ]; } || {
+        echo "REJECT: QSR_SIM_BACKEND must be emu, vcs or ttsim (got '$QSR_BACKEND')" >&2
         return 1
     }
     START_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -256,8 +256,8 @@ execute_step_setup_run() {
     QSR_BACKEND="$(python "$S/state.py" --worktree-dir "$wt" get QSR_SIM_BACKEND)"
     QSR_BACKEND="${QSR_BACKEND:-${QSR_SIM_BACKEND:-emu}}"
     [ "$QSR_BACKEND" = emulator ] && QSR_BACKEND=emu
-    { [ "$QSR_BACKEND" = emu ] || [ "$QSR_BACKEND" = vcs ]; } || {
-        echo "REJECT: QSR_SIM_BACKEND must be emu or vcs (got '$QSR_BACKEND')" >&2
+    { [ "$QSR_BACKEND" = emu ] || [ "$QSR_BACKEND" = vcs ] || [ "$QSR_BACKEND" = ttsim ]; } || {
+        echo "REJECT: QSR_SIM_BACKEND must be emu, vcs or ttsim (got '$QSR_BACKEND')" >&2
         return 1
     }
     QUEUE_ITEM_ID="${CODEGEN_QUEUE_ITEM_ID:-}"
@@ -634,6 +634,7 @@ _perf_gate() {
     [ "$hide" = "true" ]    || { echo "HIDE_EXISTING_KERNEL=${hide:-unset} (need true)"; return 1; }
     [ "$lock" = "true" ]    || { echo "LOCK_TESTS=${lock:-unset} (need true)"; return 1; }
     [ "$remove" != "true" ] || { echo "REMOVE_TESTS=true (the test is regenerated, so nothing is comparable)"; return 1; }
+    [ "$(sg QSR_SIM_BACKEND 2>/dev/null)" != "ttsim" ] || { echo "QSR_SIM_BACKEND=ttsim (functional simulator, no cycle-accurate perf)"; return 1; }
     return 0
 }
 

@@ -24,11 +24,10 @@ orchestrator handles changes that are not verifiable in this suite.
   `HW_TEST_DISPATCH_CMD` is set for Blackhole/Wormhole, submit after that early
   gate; the queue repeats the producer in its isolated warm workspace and its
   card executor runs those artifacts.
-- For `TEST_BACKEND=ttsim`, run selected pytest tests directly with the
-  in-process simulator library. Do not use local, RTL-simulator, or
+- For `TEST_BACKEND=ttsim`, compile and run every selected leaf with
+  `.claude/scripts/run_test.sh --sim-path "$SIM_SO"`, the arch's in-process
+  simulator library. Do not use the silicon queue, RTL simulator, or
   compile-only flows.
-- Set `TT_METAL_SIMULATOR`, `TT_METAL_DISABLE_SFPLOADMACRO`, and `CHIP_ARCH`
-  inside every arch-specific ttsim command.
 - Do not debug failures or edit files.
 - Do not mark environment failures as compile-only success.
 - Treat missing or zero-selected required coverage as a test failure that the
@@ -138,7 +137,7 @@ Use the manifest-normalized form of the plan's test strategy:
 | `verification_required: no` and `compile_only_ok: true` | report `COMPILED_ONLY` after the listed compile check passes |
 
 For ttsim, ignore `compile_checks` and run the listed reproduction/regression
-pytest through the ttsim command in `codegen/references/legacy-routes-llk.md`.
+tests through the ttsim route in `codegen/references/legacy-routes-llk.md`.
 
 For each in-scope architecture, select tests whose `arch` is that architecture
 or `all`. Required LLK coverage must be `existing` or `added`. If it remains
@@ -272,13 +271,13 @@ Start with the final verdict marker for non-queued local runs:
 ```
 
 For ttsim runs, classify the most specific output evidence before applying the
-generic pytest exit code:
+generic exit code:
 
 | Evidence | Verdict |
 |---|---|
 | exit 0 and tests passed | `SUCCESS` |
-| `UnimplementedFunctionality:` | `SIM_ISA_GAP` |
-| `UnpredictableValueUsed`, `UndefinedBehavior`, or `NonContractualBehavior` | `TESTS_FAILED` with typed ttsim evidence |
+| `[run_test] TTSIM_ISA_GAP:` (Unimplemented/UnsupportedFunctionality) | `SIM_ISA_GAP` |
+| `[run_test] TTSIM_ERROR:` (`UnpredictableValueUsed`, `UndefinedBehavior`, `NonContractualBehavior`, ...) | `TESTS_FAILED` with typed ttsim evidence |
 | compiler/build error | `COMPILE_FAILED` |
 | assertion/data mismatch/timeout/hang | `TESTS_FAILED` |
 | pytest exit 5 / no tests selected | `TESTS_FAILED` with `MISSING_TEST_COVERAGE` |

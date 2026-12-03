@@ -37,7 +37,7 @@ export QSR_SIM_BACKEND
 - Reference: `$REFERENCE_PATH` (`$REFERENCE_ARCH`).
 - Self-log and `test_logs_optimizer/` compile + run logs go under `$LOG_DIR`.
 - Every `run_test.sh` call must retain the caller-selected
-  `QSR_SIM_BACKEND` (`emu` or `vcs`); do not silently fall back to emulator.
+  `QSR_SIM_BACKEND` (`emu`, `vcs` or `ttsim`); do not silently fall back to emulator.
 
 ## Mode (read FIRST)
 

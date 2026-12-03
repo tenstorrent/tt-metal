@@ -10,7 +10,8 @@ Wraps `.claude/scripts/run_test.sh`, which serialises execution with `flock`,
 fetches SFPI when missing, selects Quasar Aether emulation or VCS through
 `QSR_SIM_BACKEND`, sets `TT_UMD_SIMULATOR_PATH`, watches the run and kills a
 hang gracefully, reaps stale Aether jobs, and exposes `count` / `compile` /
-`simulate` / `run` subcommands. It is a single blocking call — invoke it like
+`simulate` / `run` subcommands. With `--ttsim` it runs the same flow on the
+in-process ttsim functional simulator instead. It is a single blocking call — invoke it like
 pytest and wait for the verdict. Agents and Claude must never call `pytest`
 directly.
 
@@ -28,6 +29,7 @@ Examples:
 /run-test test_eltwise_binary_quasar.py --arch quasar --compile-only
 /run-test test_sfpu_square_quasar.py --arch quasar --no-split
 /run-test test_eltwise_binary_quasar.py --arch quasar --maxfail 5
+/run-test test_sfpu_fill_quasar.py --arch quasar --ttsim
 /run-test test_matmul_quasar.py --arch quasar --test-id 'test_matmul_quasar.py::test_matmul[math_fidelity:LoFi-...-format:Float16->Float16-...]'
 ```
 
@@ -42,7 +44,8 @@ Examples:
 - `--compile-only` — compile-producer only, no simulate
 - `--no-split` — combined compile+run in one pytest invocation (issue-solver tests)
 - `--port <N>` — deprecated and ignored: the UMD simulation host needs no port
-- `--stall <secs>` — log-stall seconds that mark a hang (default 180 emulator, 1800 emulator with `ENABLE_WAVEFORM=1`, 300 silicon)
+- `--stall <secs>` — log-stall seconds that mark a hang (default 180 emulator, 1800 emulator with `ENABLE_WAVEFORM=1`, 300 silicon and ttsim)
+- `--ttsim [<lib.so>]` — run on the ttsim functional simulator (any arch). With a library path the script uses it; without one, Quasar uses `QSR_TTSIM_SO_PATH` or the release pinned in `tt_metal/ttsim-version`, and Blackhole/Wormhole need the path
 
 ## Blocking call, hang-bounded
 
@@ -87,6 +90,7 @@ If `--arch` is not provided, infer in this order:
        arch:      {arch}
        command:   {compile|simulate|run|count}
        options:   {whatever applies from --k / --test-id / --maxfail / --no-split}
+       backend:   {ttsim, plus --sim-path <lib.so> when given — only with --ttsim}
    ```
 
 4. **Relay** the agent's verdict to the user. On FAIL or COMPILE_FAIL, suggest `/debug-kernel`. On HANG, surface the diagnosis and stop — don't auto-retry (the same hang reappears; the script already reset the device / reaped the emulator job). On ENV_ERROR, one retry is acceptable (the emulator may have been transiently congested); a persistent ENV_ERROR needs a human.

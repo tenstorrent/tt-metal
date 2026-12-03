@@ -189,7 +189,7 @@ the detailed queue result can be inspected.
 
 ## ttsim Backend
 
-Resolve and validate the simulator once per architecture:
+Resolve the simulator library once per architecture:
 
 ```bash
 if [ "$(sg RUN_MODE)" = multi ]; then
@@ -199,53 +199,29 @@ if [ "$(sg RUN_MODE)" = multi ]; then
 else
   TTSIM_SO_PATH="$(bg TTSIM_SO_PATH)"
 fi
-case "$TTSIM_SO_PATH" in
-  "~/"*) SIM_SO="$HOME/${TTSIM_SO_PATH#\~/}" ;;
-  *) SIM_SO="$TTSIM_SO_PATH" ;;
-esac
-
-if [ -z "$SIM_SO" ] || [ ! -f "$SIM_SO" ]; then
-  echo "ENV_ERROR: missing ttsim library for $arch: ${SIM_SO:-<empty>}" |
-    tee -a "$LOG_DIR/run.log"
-  exit 3
-fi
-
-if [ ! -f "$(dirname "$SIM_SO")/soc_descriptor.yaml" ]; then
-  echo "ENV_ERROR: no soc_descriptor.yaml beside $SIM_SO" |
-    tee -a "$LOG_DIR/run.log"
-  exit 3
-fi
+SIM_SO="$TTSIM_SO_PATH"
 ```
 
-If validation fails, record `ENV_ERROR` for that architecture and continue
-with any remaining architectures. Do not send environment failures to the
-worker.
-
-Run each selected test with the validated `SIM_SO`:
+Run each selected leaf through the same wrapper as **Local Compile and
+Execution**, adding `--sim-path "$SIM_SO"` to both calls: `compile` as the
+gate, then `simulate` with the same arguments and the leaf's
+`RESULT_JSON_OUT`. For `--no-split`, use `run --no-split` once. The wrapper
+checks the library and its `soc_descriptor.yaml`, compiles SFPLOADMACRO out,
+runs each test in a forked child, and takes no device lock.
 
 ```bash
-set -o pipefail
-[ "$arch" = quasar ] && test_dir=tests/python_tests/quasar || test_dir=tests/python_tests
-[ "$arch" = quasar ] && timeout="${TIMEOUT:-1200}" || timeout="${TIMEOUT:-600}"
-cd "$WORKTREE_DIR/tt_metal/tt-llk/$test_dir"
-
-pytest_args=(-x --run-simulator "--timeout=$timeout")
-[ -n "${K_FILTER:-}" ] && [ -z "${TEST_ID:-}" ] &&
-  pytest_args+=(-k "$K_FILTER")
-pytest_args+=("${TEST_ID:-$TEST_FILE}")
-
-printf '\n[tester] backend=ttsim arch=%s test=%s\n' \
-  "$arch" "${TEST_ID:-$TEST_FILE}" | tee -a "$LOG_DIR/run.log"
-
-env \
-  TT_METAL_SIMULATOR="$SIM_SO" \
-  TT_METAL_DISABLE_SFPLOADMACRO=1 \
-  CHIP_ARCH="$arch" \
-  pytest "${pytest_args[@]}" 2>&1 | tee -a "$LOG_DIR/run.log"
-pytest_exit=${PIPESTATUS[0]}
-echo "PYTEST_EXIT=$pytest_exit" | tee -a "$LOG_DIR/run.log"
-exit "$pytest_exit"
+bash .claude/scripts/run_test.sh simulate \
+  --worktree "$WORKTREE_DIR/tt_metal/tt-llk" \
+  --arch "$arch" \
+  --test "$TEST_FILE" \
+  --sim-path "$SIM_SO" \
+  --log-dir "$LOG_DIR" \
+  --result-json-out "$RESULT_JSON_OUT" \
+  --verbose
 ```
 
-`TEST_ID` takes precedence over `TEST_FILE` and `K_FILTER`. A missing
-simulator path affects only the current architecture.
+Add the plan's `--k "$K_FILTER"`, `--test-id "$TEST_ID"`, or `--maxfail
+"$MAXFAIL"`. Classify with the ttsim evidence table in the playbook, then the
+local exit-code table above. Exit 3 for one architecture (missing library or
+descriptor) is that architecture's `ENV_ERROR`; continue with the remaining
+architectures and do not send it to the worker.

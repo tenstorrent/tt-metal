@@ -45,16 +45,10 @@ IGNORE_PREFIXES=()
 # pytest's own status when the selection matches nothing.
 PYTEST_NO_TESTS_COLLECTED=5
 
-# Cache layout for auto-provisioned ttsim artifacts. The release tag comes from
-# tt_metal/ttsim-version, the same pin every tt-metal sim pipeline uses, so
-# bumping that one file moves this script too.
-REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 # Same file the ttnn sim legs deselect from. LLK entries live in its per-arch
 # sections; this script keeps the ones under python_tests/.
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 IGNORE_FILE="${TTSIM_IGNORE_FILE:-${REPO_ROOT}/tests/pipeline_reorg/ttsim-skip-list.yaml}"
-TTSIM_VERSION_FILE="${REPO_ROOT}/tt_metal/ttsim-version"
-TTSIM_REPO="tenstorrent/ttsim"
-TTSIM_CACHE_ROOT="${TTSIM_CACHE_DIR:-${HOME}/.cache/ttsim}"
 
 # ──────────────────────────────────────────────────────────────
 # Usage
@@ -249,107 +243,14 @@ fi
 # Auto-provision ttsim (libttsim_<arch>.so + soc_descriptor.yaml)
 # ──────────────────────────────────────────────────────────────
 # If the caller pre-exports TT_METAL_SIMULATOR we trust it and do nothing;
-# otherwise we materialize a cache dir matching ttsim's layout requirement
-# (soc_descriptor.yaml must sit next to the .so — ttsim derives its path
-# from the .so path). This lets CI call the script as a one-liner.
-provision_ttsim() {
-    local architecture="$1"
-    local so_name soc_src
-    # Upstream ttsim releases ship the .so with short suffixes (libttsim_bh.so
-    # / libttsim_wh.so) so we map full architecture names → upstream suffix.
-    case "$architecture" in
-        blackhole|bh)
-            architecture=blackhole
-            so_name=libttsim_bh.so
-            soc_src="${REPO_ROOT}/tt_metal/soc_descriptors/blackhole_140_arch.yaml"
-            ;;
-        wormhole|wormhole_b0|wh)
-            architecture=wormhole
-            so_name=libttsim_wh.so
-            soc_src="${REPO_ROOT}/tt_metal/soc_descriptors/wormhole_b0_80_arch.yaml"
-            ;;
-        quasar)
-            architecture=quasar
-            so_name=libttsim_qsr.so
-            soc_src="${REPO_ROOT}/tt_metal/soc_descriptors/quasar_32_arch_ttsim.yaml"
-            ;;
-        *)
-            echo "ERROR: unknown --architecture '$architecture' (expected 'blackhole', 'wormhole', or 'quasar')" >&2
-            exit 1
-            ;;
-    esac
-
-    if [[ ! -f "$TTSIM_VERSION_FILE" ]]; then
-        echo "ERROR: missing pin file: $TTSIM_VERSION_FILE" >&2
-        exit 1
-    fi
-    local tag
-    tag="$(tr -d '[:space:]' < "$TTSIM_VERSION_FILE")"
-    if [[ -z "$tag" ]]; then
-        echo "ERROR: $TTSIM_VERSION_FILE is empty; expected a ${TTSIM_REPO} release tag" >&2
-        exit 1
-    fi
-
-    local cache_dir="${TTSIM_CACHE_ROOT}/${tag}/${architecture}"
-    local so_path="${cache_dir}/${so_name}"
-    local soc_path="${cache_dir}/soc_descriptor.yaml"
-    local url="https://github.com/${TTSIM_REPO}/releases/download/${tag}/${so_name}"
-
-    mkdir -p "$cache_dir"
-
-    # A cached .so is only ever moved into place after it passed the digest
-    # check below, so its presence under the tag's directory is enough.
-    if [[ ! -f "$so_path" ]]; then
-        # GitHub records a sha256 digest for every release asset; checking
-        # against it replaces the per-arch hashes the pin file used to carry.
-        local expected_hash=""
-        local api_url="https://api.github.com/repos/${TTSIM_REPO}/releases/tags/${tag}"
-        local auth=()
-        [[ -n "${GH_TOKEN:-}" ]] && auth=(-H "Authorization: Bearer ${GH_TOKEN}")
-        local release_json
-        if release_json=$(curl -fsSL --retry 5 --retry-delay 2 "${auth[@]}" "$api_url"); then
-            expected_hash=$(SO_NAME="$so_name" python3 -c '
-import json, os, sys
-for asset in json.load(sys.stdin).get("assets", []):
-    if asset.get("name") == os.environ["SO_NAME"]:
-        print((asset.get("digest") or "").removeprefix("sha256:"))
-' <<<"$release_json")
-        fi
-        if [[ -z "$expected_hash" ]]; then
-            echo "ERROR: no sha256 digest for ${so_name} from $api_url; refusing an unverified download" >&2
-            exit 1
-        fi
-
-        echo "Downloading ${url}"
-        local tmp="${so_path}.tmp.$$"
-        if ! curl -fSL --retry 5 --retry-delay 2 -o "$tmp" "$url"; then
-            rm -f "$tmp"
-            echo "ERROR: failed to download $url" >&2
-            exit 1
-        fi
-        if [[ -n "$expected_hash" ]]; then
-            local got
-            got=$(sha256sum "$tmp" | awk '{print $1}')
-            if [[ "$got" != "$expected_hash" ]]; then
-                rm -f "$tmp"
-                echo "ERROR: sha256 mismatch for ${so_name} (got=$got expected=$expected_hash)" >&2
-                exit 1
-            fi
-        fi
-        mv "$tmp" "$so_path"
-    fi
-
-    if [[ ! -f "$soc_src" ]]; then
-        echo "ERROR: soc descriptor source not found: $soc_src" >&2
-        exit 1
-    fi
-    cp -f "$soc_src" "$soc_path"
-
-    export TT_METAL_SIMULATOR="$so_path"
-}
-
+# otherwise ttsim_provision.sh downloads the pinned release into the cache and
+# places soc_descriptor.yaml next to the .so. This lets CI call the script as a
+# one-liner.
+# shellcheck source=ttsim_provision.sh
+source "${SCRIPT_DIR}/ttsim_provision.sh"
 if [[ -z "${TT_METAL_SIMULATOR:-}" ]]; then
-    provision_ttsim "$ARCHITECTURE"
+    TT_METAL_SIMULATOR="$(ttsim_provision "$ARCHITECTURE")" || exit 1
+    export TT_METAL_SIMULATOR
 fi
 
 # ──────────────────────────────────────────────────────────────

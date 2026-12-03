@@ -46,10 +46,12 @@ done
 - The kernel under test is at `$WORKTREE_DIR/$GENERATED_KERNEL` (repo-root-relative). Quasar SFPU kernels live under `tt_metal/hw/ckernels/quasar/metal/llk_api/llk_sfpu/`; math/pack/unpack live under `tt_llk_quasar/llk_lib/`.
 - The analyzer's spec is `codegen/artifacts/{KERNEL_NAME}_analysis.md`. Read its **SFPU Category**, **Format Applicability** (recommended test formats), and any golden reference from it. The analyzer always writes these sections, including on the verbatim-copy path.
 - Run all file I/O from `$WORKTREE_DIR/tt_metal/tt-llk`. Throughout, `{...}` is the value echoed above (`{arch}` == `TARGET_ARCH`).
-- `QSR_SIM_BACKEND` is the caller-selected Aether implementation (`emu` or
-  `vcs`). Never replace it with the default or ask the user which one to use.
-  `run_test.sh` resolves the matching `QSR_EMU_SIM_PATH` / `QSR_VCS_SIM_PATH`
-  and serializes both backends through `QSR_AETHER_LOCK`.
+- `QSR_SIM_BACKEND` is the caller-selected simulator (`emu` or `vcs` on
+  Aether, or `ttsim`). Never replace it with the default or ask the user which
+  one to use. `run_test.sh` resolves the matching `QSR_EMU_SIM_PATH` /
+  `QSR_VCS_SIM_PATH` and serializes both Aether backends through
+  `QSR_AETHER_LOCK`; for `ttsim` it uses `QSR_TTSIM_SO_PATH` or the pinned
+  release and takes no lock.
 
 ---
 
@@ -275,7 +277,7 @@ Run to completion — no `-x`, no `--maxfail`; `-n 15` parallelizes so the full 
 
 ### 2.3 — Simulator consumer (flock-wrapped, no xdist)
 
-**Use `run_test.sh simulate` — never call `pytest --run-simulator` directly.** The script honors the exported `QSR_SIM_BACKEND`, resolves its pinned UMD path, uses the configured cross-host `QSR_AETHER_LOCK`, and handles stale-process cleanup, temp-file lifecycle, and graceful hang teardown.
+**Use `run_test.sh simulate` — never call `pytest --run-simulator` directly.** The script honors the exported `QSR_SIM_BACKEND`, resolves its simulator path, uses the configured cross-host `QSR_AETHER_LOCK` on Aether, and handles stale-process cleanup, temp-file lifecycle, and graceful hang teardown.
 
 ```bash
 bash "$WORKTREE_DIR/tt_metal/tt-llk/.claude/scripts/run_test.sh" simulate \
@@ -502,6 +504,8 @@ Recommended next step: {e.g. escalate to human; drop unsupported format from spe
 
 When the environment is broken (`run_test.sh` exit 3, a hang the sibling smoke also reproduces, missing venv/simulator), the kernel is innocent. Do **not** return STUCK.
 
+On `QSR_SIM_BACKEND=ttsim`, treat every failed variant whose output carries a `[run_test] TTSIM_ISA_GAP:` line as a simulator gap, not a kernel bug: do not edit the kernel for it, and when no other variant failed, return ENV_ERROR with the gap lines as Evidence. Treat a `[run_test] TTSIM_ERROR:` line as kernel evidence. Never use `llk-wave-debug` on `ttsim`.
+
 ```
 ENV_ERROR
   Kernel: {KERNEL_NAME}
@@ -549,7 +553,7 @@ State the kernel and test paths literally so downstream steps / humans can inspe
 ## Inputs received
 - Kernel / kernel_type / target arch / kernel path ($WORKTREE_DIR/$GENERATED_KERNEL) / analysis path
 - WORKTREE_DIR / LOG_DIR
-- QSR_SIM_BACKEND (`emu` or `vcs`)
+- QSR_SIM_BACKEND (`emu`, `vcs` or `ttsim`)
 
 ## Assumptions made
 One bullet per assumption not derivable from the analysis or repo:

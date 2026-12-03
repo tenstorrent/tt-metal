@@ -21,7 +21,8 @@ The skill passes you:
 - `test_file` (e.g. `test_sfpu_square_quasar.py`)
 - `arch` (`quasar`, `blackhole`, `wormhole`)
 - `command` (`count` | `compile` | `simulate` | `run`)
-- options (any combination of `--k`, `--test-id`, `--maxfail`, `--no-split`)
+- options (any combination of `--k`, `--test-id`, `--maxfail`, `--no-split`, `--sim-path`)
+- `backend` (optional): `ttsim` runs on the ttsim functional simulator instead of Aether/silicon
 
 ## Pre-Flight
 
@@ -36,8 +37,10 @@ bash .claude/scripts/run_test.sh <command> \
     --worktree "<worktree>" \
     --arch <arch> \
     --test <test_file> \
-    [--maxfail N] [--k EXPR] [--test-id ID] [--no-split]
+    [--maxfail N] [--k EXPR] [--test-id ID] [--no-split] [--sim-path LIB.so]
 ```
+
+For `backend: ttsim`, pass `--sim-path <libttsim_*.so>` when given one; for Quasar without a path, prefix the call with `QSR_SIM_BACKEND=ttsim` (the script uses `QSR_TTSIM_SO_PATH` or downloads the pinned release). Use the same backend for `compile` and `simulate`. Report each `[run_test] TTSIM_ISA_GAP:` line as a simulator gap, not a kernel failure.
 
 Call it synchronously — never `run_in_background`. It is one blocking call that returns a terminal verdict; there is no resume loop. Pass the Bash-tool maximum `timeout: 600000` as a backstop (the 2-minute default is shorter than a Quasar boot); the run bounds itself via hang detection, so this ceiling is not the real limit.
 
