@@ -42,6 +42,17 @@ Notes at least every 2 h (D: note 12:06 PST). o479 progress every 2 h with evide
 - Outputs per clip: /home/smarton/fasth3/data/t1253/out/<label>/<label>-<token>.{yuv,aud.npy,json}; renders.jsonl; run.log.
 - Token: ex4s-<s>-<W>x<H>-f<forwards>-<eu|2p|fb>-s44[-w]. Pixel frames: 4 s 107, 5 s 124, 6 s 158, 8 s 192, 10 s 243, 15 s 362.
 
+## Reboot 13:12 PST 12-03 (written 13:28 PST, run 4611)
+- blx04 rebooted about 13:12 PST. Jobs 495 and 496 expired in the queue, never ran (0 box-minutes). /tmp/t1253_cpu.sh is gone
+  (recreate only if CPU tests must run again: env of tt-project/worktrees/t1140-land on PYTHONPATH/LD_LIBRARY_PATH, python_env,
+  TTP_NO_DEVICE=1).
+- Chains relaunched 13:21 PST in run 4611 (same names, same plans): chain a -> job 509 (running since 13:23 PST),
+  chain b -> job 510 (place 1 behind 509). LINE: note sent 13:26 PST.
+- Detach rc files now: tt-project/state/runs/4611/chain1253a.rc and chain1253b.rc (not runs/4590).
+- Job count, careful reading: 495, 496, 509, 510 = 4 of 8 (the chain's own count treats the two expired ones as no try).
+- Review lane: no ponytail.json in runs/4590; rerun it in run 4611.
+- New run dir: /home/smarton/fasth3/tt-metal/tt-project/state/runs/4611 (result.json goes there only).
+
 ## Next steps
 1. When a.done / b.done exist: read a.results, run.last.log tail (<= 60 lines), each <name>.json's kept log lines and render_s.
 2. Measure: own copies of t1236's post1236.sh + pair1236.py (export x264 veryfast crf 17, detail/luma at 0/8/24/120-or-last,
@@ -51,4 +62,4 @@ Notes at least every 2 h (D: note 12:06 PST). o479 progress every 2 h with evide
 4. Land: git switch -c <branch>-land 68ead95632ea (if ltx-rt still 51a4e808fa4c), ttp push --detach; landed: note; note to
    sulphur; ttp notify normal; ttp obligation receipt o479.
 5. Stage 2 (4, 8, 15 s) and stage 3 (768x768, 768x1344, fallbacks 1024x768, 768x1024) by device jobs, <= 6 more jobs.
-- Progress note + `ttp obligation progress o479` due by 14:35 PST; `late:` note at 15:30 PST if job 495 is not through.
+- Progress note + `ttp obligation progress o479` due by 14:35 PST; `late:` note at 15:30 PST if job 509 is not through.
