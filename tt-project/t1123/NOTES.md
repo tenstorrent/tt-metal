@@ -5,6 +5,25 @@ clip; never rewritten). Working data: `/home/smarton/fasth3/data/t1123/` (ledger
 Tree: ltx-rt `2c54fa19e0ee180289df918657bcdc39161b0286` (copy `data/t1123/tree-2c54fa19e0ee`), build
 `637749d9365e50e6d6606036abca19e6577b39b5`.
 
+# RUN 4356 (written 19:45 PST 12-02): a second wake with nothing new to read; then RUN 4351 and RUN 4340 below
+
+- Woken at 19:37 PST while the probe still said not yet (no `chains/look-v1nhf.rc`). **Nothing was read or judged in
+  this run and no verdict changed.** TABLE.txt, RULE.txt and the clips are untouched. No notify, no note to sulphur.
+- Why the two wakes (4351, 4356): `state/logs/daemon.log` says the daemon's wake gate asked a model whether to wake,
+  the model gave no answer within a minute and the gate then wakes ("fallback: Haiku gave no answer within a
+  minute", 19:28:49 and 19:37:33 PST for this task). Reported as an `upstream:` follow-up in this run's hand-off.
+- The way around it, new: `waitjob1123.sh` (this folder) runs `waitlook1123.sh` once a minute and prints a line every
+  10 minutes. Detached as `waitjob1123` (run 4356, pid 3927309; log and rc
+  `tt-project/state/runs/4356/waitjob1123.{log,rc}`); it ends the minute the look of row v1nhf is made or skipped, the
+  follower ended or the sequence went silent 30 min, and at 22:30 PST 12-02 at the latest. The hand-off's `retry_when`
+  is now `ttp detach --check <that rc>`: the gate holds a wake without a model while such a job runs and its log moves.
+- Row v1nhf at 19:42 PST: render job **329** is first in blx04's queue behind running job 324 (another project, 25 min
+  limit, started 19:41 PST). Likely start by 20:06 PST, the look by about 20:30 PST; conservative 21:30 PST.
+- Still running, none restarted: sequence `seq1123w` (run 4287), follower `lookfollow1123b` and the timed progress
+  step `progress1123` (run 4340; it records progress at 20:30 PST if the look is not there).
+- Next step: unchanged, "At the wake for v1nhf" in RUN 4340 below, with FINAL-DRAFT.md. If `waitjob1123` ended at its
+  deadline with no look: read `chains/seq.log`, `chains/v1nhf.results` and the broker's row of job 329 first.
+
 # RUN 4351 (written 19:35 PST 12-02): a wake with nothing new to read; then RUN 4340 below
 
 - Woken while the probe still said not yet (`waitlook1123.sh` exit 1; no `chains/look-v1nhf.rc`). **Nothing was read
