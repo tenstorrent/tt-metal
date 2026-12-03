@@ -32,7 +32,10 @@ void kernel_main() {
     constexpr bool fill_upfront = get_compile_time_arg_val(9) != 0;    // N3 for the whole range before N4
     constexpr bool two_segments = get_compile_time_arg_val(10) != 0;   // split_mode 2, same as reader
     constexpr bool bfp8 = get_compile_time_arg_val(11) != 0;           // bfloat8_b tiles
-    constexpr uint32_t geom = 12;
+    // Source of the edge patches: cb_fill_tile itself, or (ttnn.pad's single-core float32 quirk, where the patch
+    // value differs from the fill-tile value) a second page of patch_bits.
+    constexpr uint32_t cb_patch_tile = get_compile_time_arg_val(12);
+    constexpr uint32_t geom = 13;
     constexpr auto dst_args = TensorAccessorArgs<geom + g6_pad::G6_GEOM_ARGS>();
 
     const uint32_t dst_addr = get_arg_val<uint32_t>(0);
@@ -40,9 +43,10 @@ void kernel_main() {
     const uint32_t num_tiles_a = get_arg_val<uint32_t>(2);
     const uint32_t fill_bits = get_arg_val<uint32_t>(3);
     const uint32_t rot = get_arg_val<uint32_t>(4);  // bank_stagger rotation (0 = in-order), same as reader
-    const uint32_t start_b = two_segments ? get_arg_val<uint32_t>(5) : 0;
-    const uint32_t num_tiles_b = two_segments ? get_arg_val<uint32_t>(6) : 0;
-    const uint32_t rot_b = two_segments ? get_arg_val<uint32_t>(7) : 0;
+    const uint32_t patch_bits = get_arg_val<uint32_t>(5);  // c of the edge patches (== fill_bits by default)
+    const uint32_t start_b = two_segments ? get_arg_val<uint32_t>(6) : 0;
+    const uint32_t num_tiles_b = two_segments ? get_arg_val<uint32_t>(7) : 0;
+    const uint32_t rot_b = two_segments ? get_arg_val<uint32_t>(8) : 0;
 
     const uint32_t num_tiles = num_tiles_a + num_tiles_b;
     if (num_tiles == 0) {
@@ -57,6 +61,11 @@ void kernel_main() {
     {
         DeviceZoneScopedN("make_fill_page");
         g6_pad::make_fill_page<elem_bytes, bfp8, slot_bytes, fill_seed_bytes>(fill_base, fill_bits);
+    }
+    uint32_t patch_base = fill_base;
+    if constexpr (cb_patch_tile != cb_fill_tile) {
+        patch_base = get_write_ptr(cb_patch_tile);
+        g6_pad::make_fill_page<elem_bytes, bfp8, slot_bytes, fill_seed_bytes>(patch_base, patch_bits);
     }
 
     using Cursor = g6_pad::SegmentCursor<Walker, two_segments>;
@@ -97,8 +106,8 @@ void kernel_main() {
                     if (w.source_bearing()) {
                         noc_patched |= g6_pad::patch_tile<elem_bytes, bfp8, edge_row, edge_col>(
                             slot_base + k * slot_bytes,
-                            fill_base,
-                            fill_bits,
+                            patch_base,
+                            patch_bits,
                             w.last_input_tile_row(),
                             w.last_input_tile_col());
                     }

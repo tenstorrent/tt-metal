@@ -138,7 +138,7 @@ No SUPPORTED change.
 **Outcome**: no op change was needed. With the shim, g6_pad answers all 15 calls of the 7 tests, and every output equals torch (bfloat8_b: bit-exact against the quantised input plus the pad). None of the 7 is a g6_pad correctness bug. Each one fails on an assertion about native's own output or native's program-cache routing, so a replacement op cannot pass it; changelog Refinement 9 lists each test and its assertion. g6_pad keeps one program-cache entry per distinct program and hits it on the second call (`test_g6_pad_r9_failing_ttnn_forms`).
 
 
-### [ ] Refinement 10 — make the 6 ttnn tests pass that still fail with g6_pad (they pin ttnn.pad's own behaviour)
+### [x] Refinement 10 — make the 6 ttnn tests pass that still fail with g6_pad (they pin ttnn.pad's own behaviour)
 
 **Type**: debug
 
@@ -151,3 +151,9 @@ No SUPPORTED change.
 Do not edit the tests, do not mock or patch ttnn internals, do not call native ops to make a number come out, and do not make a production case slower to satisfy a count: where a test can only pass that way, stop and list it (test id, assertion, what it would cost in microseconds on which scenario) so that the owner can decide.
 
 **Done when**: every test in `ttnn_unit_test_failures.txt` passes with the shim, or is listed in the changelog with the assertion and the cost that blocks it; the golden suite and unit tests of `g6_pad` pass; no fallback and no call of `ttnn.pad(`; the A/B against stock shows no slower case. A new test pins each forms you changed.
+
+**Outcome**: 1 of 7 passes, and 6 are listed in the changelog with their assertion and cost.
+- **Now passes.** `test_pad_rm_small_to_large_width[...use_multicore=False]` XFAILs as its strict xfail expects, because g6_pad now reproduces native's single-core ROW_MAJOR quirk.
+- **Native quirks reproduced bit for bit.** g6_pad also reproduces native's single-core float32 fill (bf16 pair on whole fill pages) and the stale-tile copy of an input padded past its tile grid. The value assertions of `[single_core]` and `..._padded_past_tile_grid` pass.
+- **Blocked.** The 6 that still fail assert program-cache counts that only native's own programs produce. Five need a native cache entry to be hit. The bf8b one needs 3 programs (+70 µs on `[16,3,224,224]`, against the one-dispatch rule).
+- **No regressions.** 63/63 production scenarios are still faster than stock (worst 0.93), and the unit and golden slices are green.

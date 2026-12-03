@@ -196,3 +196,43 @@
 - Golden test progress: not re-run, because no op code changed. The unit slice `-k r9` passes 9/9.
 - Issues encountered: the queue's reading of the two "value" tests was wrong (see above). The shim with `ttnn.pad` switched to g6_pad still reports 7 failed, and all 7 are native-internal assertions.
 - Tests added: `test_g6_pad_ttnn_calls.py::test_g6_pad_r9_failing_ttnn_forms`, 9 cases: RM front pad 49290 single-core and multicore; bf8b TILE value 1 and 0; fp32 hw_partial with single_core, sub_core_grids and auto; falcon7b_decode_c; and an input padded past its tile grid. Each case checks values against torch and checks that two calls leave exactly one program-cache entry.
+
+## Refinement 10 — make the 6 ttnn tests pass that still fail with g6_pad (they pin ttnn.pad's own behaviour)
+- Date: 2026-12-03
+- What was done: ran the 7 tests in `ttnn_unit_test_failures.txt` with the shim (`-p tests.ttnn.unit_tests.operations.g6_pad.g6_pad_shim`). For the investigation only, a probe compared g6_pad's output bits with native's (`pad_force_native`). Three native quirks were found and are now reproduced bit for bit, each one gated so that the default multicore path keeps torch's semantics:
+  1. **`use_multicore=False`, ROW_MAJOR** (#56323): every low padding amount is written after the data, on every dim and for bf16 and fp32 alike. g6_pad turns the pairs into `(0, low + high)` (`single_core_quirks`).
+  2. **`use_multicore=False`, float32** (#54223): whole fill pages (ROW_MAJOR rows, and TILE tiles outside the input's tile grid) hold bf16(`c`) (RNE) twice per 32-bit element, e.g. 1.5 → `0x3FC03FC0` = 1.5019. The edge patches inside the input's partial tiles, and the in-place extension band, keep the exact float32 `c`, as native does.
+     - Kernel delta: the new_storage_tiles writer takes a `cb_patch_tile` CT arg and a `patch_bits` RT arg (index 5; the two_segments RT args moved to 6..8).
+     - By default `cb_patch_tile == cb_fill_tile` and `patch_bits == fill_bits`, so the schedule is unchanged. Only the quirk with an edge patch allocates a second one-tile page, `cb_patch_tile` (index 6, ledger row added).
+     - The cache key carries the quirk flag.
+     - int32, uint32 and bf16 single-core output is not affected (verified equal to native).
+  3. **TILE input padded past its tile grid** (tile-aligned logical H/W, padded shape holding more tiles): every tile of the padded grid is a source tile copied whole, stale tile padding included (`_padded_past_grid` → `in_ext` = padded tiles). Native raises for the non-aligned variants, so those keep torch semantics.
+
+  Reused: the `make_plan` / `select_regime` / descriptor-cache path, the writer's `make_fill_page` and `patch_tile`, and the walker (`in_ext` only). Added: `single_core_quirks`, `_padded_past_grid`, the `cb_patch_tile` / `patch_bits` slot.
+- Result with the shim: `test_pad_rm_small_to_large_width[...(49290, 0)...use_multicore=False]` now passes (XFAIL as the test's strict xfail expects). `[single_core]` and `test_pad_codegen_declines_input_padded_past_tile_grid` now pass their value assertions against native's golden.
+- **Blocked, listed for the owner.** Each of the 6 remaining tests fails only on a program-cache count that needs native's own programs. Every test's value assertions pass.
+  - Why no legitimate change helps:
+    - g6_pad's single program adds exactly one entry and hits it on the next call.
+    - The only cache controls an op could reach are `clear_program_cache`, `disable_and_clear_program_cache` (which also drops native's warmed entries, so the counts still differ) and `ProgramDescriptor.custom_program_hash`. Colliding with native's hash would make one op run the other's program: faking, not routing.
+  - The tests (device times are from the real-time program profiler, second call):
+    1. `test_pad_with_program_cache[layout=Layout.TILE-dtype=DataType.BFLOAT8_B-value=1-padding=((0, 1), (0, 32), (0, 32))-...-n=16]`: `assert device.cache_entries_counter.total == expected_cache_entries` gives `1 == 3`.
+       - It needs 3 programs (typecast, pad, typecast). That breaks the one-dispatch rule.
+       - Cost: native's 3 programs take 91.4 µs on `[16,3,224,224]` bf8b; g6_pad's 1 program takes 21.3 µs. A 3-program g6_pad would be about +70 µs (4.3×) on this scenario.
+    2. `test_pad_auto_routes_to_codegen[falcon7b_decode_c]` (`3 == 2`) and `[hw_partial_fp32]` (`5 == 3`): `assert device.num_program_cache_entries() == entries_after_auto, "forced codegen compiled new programs, so auto did not run the codegen ones"`.
+       - The forced native codegen entry can only hit a cache entry that native's codegen created itself.
+       - No cost figure: it is not reachable by any op other than native's codegen.
+    3. `test_pad_codegen_auto_keeps_execution_controls_on_native[single_core]` and `[sub_core_grids]`: `assert device.num_program_cache_entries() == entries_before, "auto routed a pad with an execution control to codegen"` gives `3 == 2`.
+       - The values now equal native's golden for both.
+       - Passing needs the call to add no cache entry after only native's program was warmed, i.e. to run native's program. Running it uncached is not possible without clearing native's entries.
+       - g6_pad on this form: 3.2 µs single-core vs native's 17.3 µs.
+    4. `test_pad_codegen_declines_input_padded_past_tile_grid`: `assert device.num_program_cache_entries() == entries_before, "auto routed the over-padded input to codegen"` gives `2 == 1`. The value assertion (`assert_tensors_equal(golden, output)`) passes now. Same reason as item 3.
+- Accuracy achieved: bit-exact. The default (multicore) path still matches torch on every golden and unit case. The quirk forms are bit-exact against native on 11 pinned forms.
+- Golden test progress: slices `-k float32` 13/13 and `-k non_aligned` 83/83 pass. The g6_pad unit directory passes 331/331 (+2 skipped).
+- ttnn suites with the shim:
+  - `test_pad.py`: 700 passed, 7 xfailed, 6 failed (the 6 above); 1532 calls, 0 refused.
+  - `test_pad_subcoregrids.py`: 58/58.
+- A/B against stock (63 production scenarios, `test_g6_pad_vs_stock.py`): no tie or loss; the worst ratio is 0.93 (case 265). p1 is 27.6 vs 29.9 µs. The quirks only touch `use_multicore=False` calls and over-padded inputs, which are not production scenarios.
+- Issues encountered: native's single-core float32 fill is not uniform: partial input tiles get the exact value and new tiles the bf16 pair. That needed the second patch page.
+- Tests added:
+  - `test_g6_pad_ttnn_calls.py::test_g6_pad_r10_native_quirks`: 11 forms, bit-exact against native's verification entry, called as a reference by the test only.
+  - `test_g6_pad_r9_failing_ttnn_forms`: references updated to the quirk semantics (`_r10_reference`).

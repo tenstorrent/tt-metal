@@ -24,10 +24,12 @@ CB_INPUT_TILES = 1  # assembly slots of one output block (new_storage_*)
 CB_BAND_SLOTS = 3  # extension rmw: lane 0's tile slots
 CB_BAND_SLOTS_LANE1 = 4  # extension rmw: lane 1's tile slots
 CB_STAGING = 5  # new_storage_rows: the reader's realignment staging slot
+CB_PATCH_TILE = 6  # new_storage_tiles: page of the edge-patch value when it differs from c (single-core fp32 quirk)
 
 # RT-arg indices that vary per call (patched on a cache hit).
 RT_ADDR = 0
 RT_FILL_BITS = 3
+RT_PATCH_BITS = 5  # new_storage_tiles writer only
 
 
 def _cb(index, total_size, page_size, dtype, cores):
@@ -235,7 +237,10 @@ def _rt_args(plan, device, output_tensor, ranges, input_tensor, two_segments):
         rot, rot_b = rot_of(i, start, cnt), rot_of(i, start_b, cnt_b)
         seg_b = [start_b, cnt_b, rot_b] if two_segments else []  # RT args read only under two_segments
         reader_rt[c.x][c.y] = [input_tensor.buffer_address(), start, cnt, rot] + seg_b
-        writer_rt[c.x][c.y] = [output_tensor.buffer_address(), start, cnt, plan["fill_bits"], rot] + seg_b
+        writer = [output_tensor.buffer_address(), start, cnt, plan["fill_bits"], rot]
+        if plan["regime"] == "new_storage_tiles":
+            writer.append(plan["patch_bits"])
+        writer_rt[c.x][c.y] = writer + seg_b
         patches_in.append((0, c.x, c.y))
         patches_out.append((1, c.x, c.y))
     return reader_rt, writer_rt, patches_in, patches_out
@@ -269,6 +274,9 @@ def build_new_storage_descriptor(plan, input_tensor, output_tensor):
         _cb(CB_FILL_TILE, tile_bytes, tile_bytes, input_tensor.dtype, all_cores),
         _cb(CB_INPUT_TILES, depth * block_tiles * tile_bytes, tile_bytes, input_tensor.dtype, all_cores),
     ]
+    split_patch = plan["split_patch_page"] and (plan["edge_row"] or plan["edge_col"])
+    if split_patch:
+        cbs.append(_cb(CB_PATCH_TILE, tile_bytes, tile_bytes, input_tensor.dtype, all_cores))
     two_segments = int(plan["split_mode"] == 2)
     geom = _geometry_ct(plan)
     reader_ct = [CB_INPUT_TILES, tile_bytes, block_tiles, input_tensor.buffer_aligned_page_size(), two_segments]
@@ -276,6 +284,7 @@ def build_new_storage_descriptor(plan, input_tensor, output_tensor):
     writer_ct = [CB_FILL_TILE, CB_INPUT_TILES, plan["elem_bytes"], tile_bytes, block_tiles]
     writer_ct += [plan["edge_row"], plan["edge_col"], output_tensor.buffer_aligned_page_size()]
     writer_ct += [plan["fill_seed_bytes"], int(plan["fill_upfront"]), two_segments, int(plan["bfp8"])]
+    writer_ct += [CB_PATCH_TILE if split_patch else CB_FILL_TILE]
     writer_ct += geom + ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args()
     reader_rt, writer_rt, p_in, p_out = _rt_args(plan, device, output_tensor, ranges, input_tensor, two_segments)
     desc = _program(

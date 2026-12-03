@@ -551,7 +551,7 @@ def _past_tile_grid_input(device):
 
 R9_CASES = [
     # test_pad_rm_small_to_large_width[... (49290, 0) ... use_multicore=False]: native writes the padding after the
-    # data (#56323, strict xfail), so the test XPASSes strictly with a correct op.
+    # data (#56323, strict xfail); Refinement 10: g6_pad keeps that single-core quirk (see _r10_reference).
     (
         "rm_front_49290_single_core",
         [1, 1, 1, 1985],
@@ -577,7 +577,8 @@ R9_CASES = [
     ("bf8b_tile_value1_16x3x224x224", [16, 3, 224, 224], BF8, T, DRAM, ((0, 1), (0, 32), (0, 32)), 1, {}),
     ("bf8b_tile_value0_16x3x224x224", [16, 3, 224, 224], BF8, T, DRAM, ((0, 1), (0, 32), (0, 32)), 0, {}),
     # test_pad_codegen_auto_keeps_execution_controls_on_native[single_core / sub_core_grids] and
-    # test_pad_auto_routes_to_codegen[hw_partial_fp32]: native's single-core fp32 pad rounds 1.5 to 1.5019 (#54223).
+    # test_pad_auto_routes_to_codegen[hw_partial_fp32]: native's single-core fp32 pad fills whole new tiles with
+    # 1.5019 (bf16 of 1.5 twice, #54223); Refinement 10: g6_pad keeps that single-core quirk.
     (
         "fp32_hw_partial_single_core",
         [1, 1, 45, 70],
@@ -601,9 +602,35 @@ R9_CASES = [
     ("fp32_hw_partial_auto", [1, 1, 45, 70], FP32, T, DRAM, [[0, 0], [0, 0], [0, 30], [0, 30]], 1.5, {}),
     # test_pad_auto_routes_to_codegen[falcon7b_decode_c]
     ("falcon7b_decode_c", [1, 71, 32, 64], BF16, T, L1, [[0, 0], [0, 25], [0, 0], [0, 0]], 0.0, {}),
-    # test_pad_codegen_declines_input_padded_past_tile_grid: native's golden keeps the stale 7.0 tile padding.
+    # test_pad_codegen_declines_input_padded_past_tile_grid: native copies the stale 7.0 tile padding; Refinement 10:
+    # so does g6_pad (every tile of the padded grid is a source tile).
     ("input_padded_past_tile_grid", None, BF16, T, DRAM, [[0, 0], [0, 0], [0, 0], [0, 32]], 0.0, {}),
 ]
+
+
+def _r10_reference(tx, x, padding, value, kwargs, torch_pad):
+    """torch's pad, with ttnn.pad's quirks that g6_pad reproduces since Refinement 10:
+    * use_multicore=False, ROW_MAJOR: all padding after the data, per dim;
+    * use_multicore=False, float32 TILE: elements outside the input's tile grid hold bf16(value) twice (0xHHHHHHHH);
+    * TILE input padded past its tile grid (tile-aligned logical shape): its padded tiles are copied whole."""
+    single = kwargs.get("use_multicore", True) is False
+    if x.layout == R and single:
+        back = [0 if i % 2 == 0 else torch_pad[i - 1] + torch_pad[i] for i in range(len(torch_pad))]
+        return torch.nn.functional.pad(tx, back, mode="constant", value=value)
+    if x.layout == T and list(x.padded_shape)[-2:] != [-(-d // 32) * 32 for d in list(x.shape)[-2:]]:
+        src = torch.full(list(x.padded_shape), 7.0, dtype=tx.dtype)  # tilize_with_val_padding's pad value
+        src[..., : tx.shape[-2], : tx.shape[-1]] = tx
+        out = torch.nn.functional.pad(src, torch_pad, mode="constant", value=value)
+        return out[..., : tx.shape[-2] + torch_pad[3], : tx.shape[-1] + torch_pad[1]]
+    ref = torch.nn.functional.pad(tx, torch_pad, mode="constant", value=value)
+    if x.layout == T and single and x.dtype == FP32:
+        b = int(torch.tensor(value, dtype=torch.bfloat16).view(torch.int16).item()) & 0xFFFF
+        packed = torch.tensor([(b << 16) | b], dtype=torch.int64).to(torch.int32).view(torch.float32)
+        gh, gw = -(-tx.shape[-2] // 32) * 32, -(-tx.shape[-1] // 32) * 32
+        outside = torch.ones(ref.shape, dtype=torch.bool)
+        outside[tuple(slice(0, d) for d in tx.shape[:-2]) + (slice(0, gh), slice(0, gw))] = False
+        ref[outside] = packed
+    return ref
 
 
 @pytest.mark.parametrize("case", R9_CASES, ids=[c[0] for c in R9_CASES])
@@ -619,7 +646,7 @@ def test_g6_pad_r9_failing_ttnn_forms(device, case):
             tx = ttnn.to_torch(x).float()
     torch_pad = [p for lo_hi in reversed([tuple(p) for p in padding]) for p in reversed(lo_hi)]
     torch_pad = [torch_pad[i ^ 1] for i in range(len(torch_pad))]  # (lo, hi) per dim, last dim first
-    ref = torch.nn.functional.pad(tx, torch_pad, mode="constant", value=value)
+    ref = _r10_reference(tx, x, padding, value, kwargs, torch_pad)
 
     device.clear_program_cache()
     for i in range(2):
@@ -630,3 +657,48 @@ def test_g6_pad_r9_failing_ttnn_forms(device, case):
         else:
             assert torch.equal(got, ref), f"[{name}] max diff vs torch {(got.double() - ref.double()).abs().max()}"
         assert device.num_program_cache_entries() == 1, f"[{name}] call {i}: one program expected, cached once"
+
+
+# --- Refinement 10: ttnn.pad's own quirks that g6_pad reproduces, pinned bit for bit against native -------------
+# (native's verification-only entry is called by the test as the reference; g6_pad never calls it).
+R10_CASES = [
+    # use_multicore=False, ROW_MAJOR: every low padding written after the data (#56323)
+    ("rm_single_front_w", [1, 1, 1, 1985], BF16, ((0, 0), (0, 0), (0, 0), (100, 20)), 0.5, False),
+    ("rm_single_front_nchw", [1, 2, 4, 64], BF16, ((0, 0), (1, 0), (2, 1), (16, 16)), 0.5, False),
+    ("rm_single_front_fp32", [1, 1, 4, 64], FP32, ((0, 0), (0, 0), (0, 0), (32, 0)), 0.5, False),
+    ("rm_single_fp32_hw", [1, 1, 45, 70], FP32, ((0, 0), (0, 0), (0, 30), (0, 30)), 1.5, False),
+    # use_multicore=False, float32 TILE: fill tiles hold bf16(value) twice, edge patches the exact value (#54223)
+    ("tile_single_fp32_hw_partial", [1, 1, 45, 70], FP32, ((0, 0), (0, 0), (0, 30), (0, 30)), -7.3, True),
+    ("tile_single_fp32_leading", [2, 1, 64, 64], FP32, ((0, 1), (0, 0), (0, 0), (0, 0)), 1.5, True),
+    ("tile_single_fp32_mixed", [2, 3, 40, 50], FP32, ((0, 1), (0, 0), (0, 5), (0, 0)), 2.3, True),
+    ("tile_single_int32_unchanged", [1, 1, 45, 70], I32, ((0, 0), (0, 0), (0, 30), (0, 30)), -7, True),
+    # TILE input padded past its tile grid: padded tiles copied whole (stale tile padding included)
+    ("past_grid_w", None, BF16, ((0, 0), (0, 0), (0, 0), (0, 32)), 0.0, None),
+    ("past_grid_hw", None, BF16, ((0, 0), (0, 0), (0, 32), (0, 32)), 0.0, None),
+    ("past_grid_leading", "96x64", BF16, ((0, 1), (0, 0), (0, 0), (0, 0)), 0.0, None),
+]
+
+
+def _bits(t):
+    return t.contiguous().view(torch.int16 if t.dtype == torch.bfloat16 else torch.int32)
+
+
+@pytest.mark.parametrize("case", R10_CASES, ids=[c[0] for c in R10_CASES])
+def test_g6_pad_r10_native_quirks(device, case):
+    name, shape, dtype, padding, value, tile_single = case
+    native = ttnn._ttnn.operations.data_movement.pad_force_native
+    torch.manual_seed(0)
+    kwargs = {} if tile_single is None else {"use_multicore": False}
+    if shape is None or shape == "96x64":
+        x = torch.rand([1, 1, 32, 32], dtype=torch.bfloat16)
+        rm = ttnn.from_torch(x, dtype=BF16, layout=R, device=device)
+        tgt = [1, 1, 96, 64] if shape else [1, 1, 64, 64]
+        a, b = (ttnn.tilize_with_val_padding(rm, tgt, 7.0) for _ in range(2))
+    else:
+        tx = _torch_input(dtype, shape)
+        layout = T if tile_single else R
+        a, b = (ttnn.from_torch(tx, dtype=dtype, layout=layout, device=device) for _ in range(2))
+    ref = ttnn.to_torch(native(a, padding, value, **kwargs))
+    got = ttnn.to_torch(g6_pad(b, padding, value, **kwargs))
+    assert got.shape == ref.shape
+    assert torch.equal(_bits(got), _bits(ref)), f"[{name}] differs from ttnn.pad's bits"

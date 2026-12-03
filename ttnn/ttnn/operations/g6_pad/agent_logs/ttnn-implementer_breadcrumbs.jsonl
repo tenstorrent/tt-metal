@@ -1,3 +1,4 @@
 {"event":"tool_use","tool":"Skill","skill":"perf-measure","args":"","ts":"2026-12-03T18:37:23+01:00"}
 {"event":"test_run","result":"pass","detail":"unit 311 pass, golden 88/88, shim 0 refusals over ttnn pad tests; all 63 production cases faster than stock","ts":"2026-12-03T18:42:22+01:00"}
 {"event":"test_run","status":"pass","test":"test_g6_pad_ttnn_calls.py -k r9","detail":"9/9; shim run of 7 ttnn tests: all g6 outputs torch-exact, failures assert native internals","ts":"2026-12-03T19:07:45+01:00"}
+{"event":"test_run","refinement":10,"status":"pass","detail":"g6_pad unit dir 331 pass; shim test_pad.py 700 pass/6 fail (cache counts only)/7 xfail; subcoregrids 58/58; golden slices pass; vs_stock 0 losses","ts":"2026-12-03T22:34:18+01:00"}

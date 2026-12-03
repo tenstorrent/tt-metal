@@ -27,6 +27,7 @@ from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
 from .g6_pad_program_descriptor import (
     RT_ADDR,
     RT_FILL_BITS,
+    RT_PATCH_BITS,
     build_extension_descriptor,
     build_new_storage_descriptor,
     build_rows_descriptor,
@@ -400,6 +401,30 @@ def _output_memory_config(input_tensor, out_shape, memory_config):
 # ---------------------------------------------------------------------------
 
 
+def _padded_past_grid(input_tensor):
+    """TILE input with a tile-aligned logical H/W whose padded shape holds more tiles than the logical one."""
+    if input_tensor.layout != ttnn.TILE_LAYOUT:
+        return False
+    H, W = _hw(list(input_tensor.shape))
+    pH, pW = _hw(list(input_tensor.padded_shape))
+    return H % TILE == 0 and W % TILE == 0 and (pH > max(H, TILE) or pW > max(W, TILE))
+
+
+def single_core_quirks(input_tensor, pairs, value, use_multicore):
+    """ttnn.pad's own single-core (use_multicore=False) behaviour, which g6_pad reproduces bit for bit there
+    (Refinement 10; the multicore default keeps torch's semantics):
+      * ROW_MAJOR: every low padding amount is written after the data (data first, then low + high of c;
+        tenstorrent/tt-metal#56323) -> the pairs become (0, low + high);
+      * float32: c is the bf16 (RNE) of value written twice into each 32-bit element (#54223).
+    -> (pairs, fill_bits or None to keep fill_bits_of(value, dtype))."""
+    if use_multicore:
+        return pairs, None
+    if input_tensor.layout == ttnn.ROW_MAJOR_LAYOUT:
+        pairs = [(0, lo + hi) for lo, hi in pairs]
+    fill_bits = fill_bits_of(value, ttnn.bfloat16) if input_tensor.dtype == ttnn.float32 else None
+    return pairs, fill_bits
+
+
 def select_regime(input_tensor, out_shape, pairs):
     in_shape = list(input_tensor.shape)
     if input_tensor.layout == ttnn.ROW_MAJOR_LAYOUT:
@@ -469,6 +494,9 @@ def _common_plan(input_tensor, out_shape, value, knobs, sub_core_grids):
         "bfp8": dtype == ttnn.bfloat8_b,
         "elem_bytes": _fill_granule(dtype),
         "fill_bits": fill_bits_of(value, dtype),
+        # new_storage_tiles edge-patch value and whether it gets its own page (single_core_quirks).
+        "patch_bits": fill_bits_of(value, dtype),
+        "split_patch_page": False,
         "grid_cores": grid_cores,
         "sub_core_grids": sub_core_grids,
         "min_units_per_core": knobs["min_units_per_core"],
@@ -548,6 +576,11 @@ def make_plan(input_tensor, out_shape, pairs, value, knobs, sub_core_grids=None,
         lead_out = out_shape[:-2] if r >= 2 else []
         out_ext = list(lead_out) + [-(-oH // TILE), -(-oW // TILE)]
         in_ext = list(lead_in) + [-(-H // TILE), -(-W // TILE)]
+        if _padded_past_grid(input_tensor):
+            # ttnn.pad's quirk on an input padded past its tile grid (a tile-aligned logical shape whose padded
+            # shape holds extra tiles): every tile of the padded grid is a source tile, copied whole -- stale
+            # tile-padding values included. Refinement 10 (test_pad_codegen_declines_input_padded_past_tile_grid).
+            in_ext[-2:] = [pH // TILE, pW // TILE]
         stride = _strides(list(lead_in) + [pH // TILE, pW // TILE])
         low = [0] * len(out_ext)
         out_ext, in_ext, low, stride = _merge_dims(out_ext, in_ext, low, stride, 2)
@@ -651,12 +684,14 @@ def _cache_key(regime, input_tensor, out_shape, pairs, out_mc, sub_core_grids, k
     )
 
 
-def _patch(desc, patches, addr, fill_bits):
+def _patch(desc, patches, addr, fill_bits, patch_bits=None):
     for k, x, y in patches:
         args = desc.kernels[k].runtime_args[x][y]
         args[RT_ADDR] = addr
         if fill_bits is not None:
             args[RT_FILL_BITS] = fill_bits
+        if patch_bits is not None:
+            args[RT_PATCH_BITS] = patch_bits
 
 
 # ---------------------------------------------------------------------------
@@ -668,7 +703,8 @@ def g6_pad(input_tensor, *args, **kwargs):
     """The two call forms of ttnn.pad: g6_pad(input_tensor, padding, value, *, use_multicore, memory_config,
     sub_core_grids) and g6_pad(input_tensor, output_padded_shape, input_tensor_start, value, *, ...), any argument
     positional or keyword.
-    use_multicore is accepted and ignored (every program spreads over the grid / sub_core_grids)."""
+    use_multicore=False keeps ttnn.pad's single-core output quirks (single_core_quirks); the program still spreads
+    over the grid / sub_core_grids."""
     global last_plan
     pairs, value, use_multicore, memory_config, sub_core_grids = _parse_call(input_tensor, args, kwargs)
     validate(input_tensor, pairs, value, use_multicore, sub_core_grids)
@@ -680,8 +716,13 @@ def g6_pad(input_tensor, *args, **kwargs):
         return input_tensor
     dtype, layout = input_tensor.dtype, input_tensor.layout
     knobs = dict(KNOBS)
+    pairs, quirk_bits = single_core_quirks(input_tensor, pairs, value, use_multicore)
     regime = select_regime(input_tensor, out_shape, pairs)
-    fill_bits = fill_bits_of(value, dtype)
+    exact_bits = fill_bits_of(value, dtype)
+    # ttnn.pad's single-core float32 quirk applies to whole fill pages (fill-only tiles / rows); the in-tile edge
+    # patches and the in-place band keep the exact value.
+    fill_bits = exact_bits if quirk_bits is None else quirk_bits
+    quirk = quirk_bits is not None
 
     if regime == "extension_band":
         # Metadata-only view of the input's storage at the output logical shape, same padded shape (verified
@@ -695,7 +736,7 @@ def g6_pad(input_tensor, *args, **kwargs):
             desc, patches = build_extension_descriptor(plan, output)
             entry = _CACHE[key] = (plan, desc, patches)
         plan, desc, patches = entry
-        _patch(desc, patches, output.buffer_address(), fill_bits)
+        _patch(desc, patches, output.buffer_address(), exact_bits)
         last_plan = plan
         return ttnn.generic_op([output], desc)
 
@@ -705,10 +746,12 @@ def g6_pad(input_tensor, *args, **kwargs):
         return output  # nothing to write
     if math.prod(in_shape) == 0:
         raise ValueError("g6_pad: a zero-volume input padded to a non-empty output is not supported")
-    key = _cache_key(regime, input_tensor, out_shape, pairs, out_mc, sub_core_grids, knobs)
+    key = _cache_key(regime, input_tensor, out_shape, pairs, out_mc, sub_core_grids, knobs) + (quirk,)
     entry = _CACHE.get(key)
     if entry is None:
         plan = make_plan(input_tensor, out_shape, pairs, value, knobs, sub_core_grids, regime)
+        plan["split_patch_page"] = quirk
+        plan["fill_bits"] = fill_bits
         if regime == "new_storage_rows":
             finish_rows_plan(plan, input_tensor, output)
             desc, patches = build_rows_descriptor(plan, input_tensor, output)
@@ -717,6 +760,6 @@ def g6_pad(input_tensor, *args, **kwargs):
         entry = _CACHE[key] = (plan, desc, patches)
     plan, desc, (patches_in, patches_out) = entry
     _patch(desc, patches_in, input_tensor.buffer_address(), None)
-    _patch(desc, patches_out, output.buffer_address(), fill_bits)
+    _patch(desc, patches_out, output.buffer_address(), fill_bits, exact_bits if regime == "new_storage_tiles" else None)
     last_plan = plan
     return ttnn.generic_op([input_tensor, output], desc)
