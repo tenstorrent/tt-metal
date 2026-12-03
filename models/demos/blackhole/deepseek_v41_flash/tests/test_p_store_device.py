@@ -480,7 +480,7 @@ def test_p_store_time(mesh_device, device_params, monkeypatch):
     res["trace_safe_boot"] = boot_ts
     # store = the defaults (PONE_STORE_KEY_IDS=static, PONE_STORE_EMB_TILE=1, 64 scatter cores); store_max = scatter on the whole grid;
     # store_old = the key path before (exact key ids uploaded a chunk, RM embedding + to_layout), same boot
-    order = [(n, r_) for r_ in range(reps) for n in ("store", "noexp", "store_max", "store_old", "store_ts", "store_nokeys", "store_nolat", "store_cast")]
+    order = [(n, r_) for r_ in range(reps) for n in ("store", "noexp", "store_max", "store_old", "store_ts", "store_nokeys", "store_nolat", "store_cast", "store_lut")]
     order += [(n, r_) for r_ in range(reps) for n in ("store_synced", "noexp_synced")]
     for name0, rep in order:
         name = f"{name0}#{rep}"
@@ -496,6 +496,7 @@ def test_p_store_time(mesh_device, device_params, monkeypatch):
         flip = {"on": "off", "off": "on"}[boot_ts]
         monkeypatch.setenv("PONE_STORE_SKIP", {"store_nokeys": "keys", "store_nolat": "latents"}.get(name0, ""))  # (timing split)
         monkeypatch.setenv("PONE_STORE_LAT_CAST", os.environ.get("PSTORE_CAST", "rm") if name0 == "store_cast" else "off")
+        monkeypatch.setenv("PONE_STORE_LAT_KERNEL", "lut" if name0 == "store_lut" else os.environ.get("PSTORE_LAT_KERNEL", "stock"))
         monkeypatch.setenv("DS41_TRACE_SAFE", flip if name0 == "store_ts" else boot_ts)
         settings.refresh()
         if name0.startswith("noexp"):
@@ -523,7 +524,7 @@ def test_p_store_time(mesh_device, device_params, monkeypatch):
         res["passes"][name] = tm
         logger.info(f"PSTORE_TIME {name}: {tm}")
     meds = {}
-    for name0 in ("store", "noexp", "store_max", "store_old", "store_ts", "store_nokeys", "store_nolat", "store_cast", "store_synced", "noexp_synced"):
+    for name0 in ("store", "noexp", "store_max", "store_old", "store_ts", "store_nokeys", "store_nolat", "store_cast", "store_lut", "store_synced", "noexp_synced"):
         got_ = [res["passes"][f"{name0}#{r_}"]["ms_per_chunk"] for r_ in range(reps) if f"{name0}#{r_}" in res["passes"]]
         if not got_:
             continue

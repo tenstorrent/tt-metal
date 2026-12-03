@@ -129,16 +129,32 @@ def test_p_store_fp8_micro(mesh_device):
     perm = torch.randperm(M, generator=g)[:N].to(torch.int32)  # scattered destination rows
     ids = _rep(md, perm.reshape(1, N), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
     grid = md.compute_with_storage_grid_size()
+    from models.demos.blackhole.deepseek_v41_flash.tt.p_store import fp8_lut15, scatter_lut
+
+    lut_t = _rep(md, fp8_lut15().reshape(1, -1), ttnn.uint8, ttnn.ROW_MAJOR_LAYOUT)
+    # (the LUT kernel on every bf16 pattern: 128 rows of the pattern table, ids 0..127 -> bytes vs rel7's conversion)
+    pool_p = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 128, 512]), ttnn.fp8_e4m3, ttnn.ROW_MAJOR_LAYOUT, md, ttnn.DRAM_MEMORY_CONFIG)
+    ids_p = _rep(md, torch.arange(128, dtype=torch.int32).reshape(1, 128), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+    scatter_lut(pool_p, x, ids_p, lut_t, n_cores=64)
+    got = _bytes(pool_p)
+    res["exact"]["lut_kernel"] = dict(mismatches=int((got != lut).sum()), by_class={k: int(((got != lut) & v).sum()) for k, v in cls.items()})
+    logger.info(f"PFP8 lut kernel: {res['exact']['lut_kernel']}")
+    for t_ in (pool_p, ids_p):
+        ttnn.deallocate(t_)
     for dname, xs in data.items():
         src = _rep(md, xs.to(torch.bfloat16).reshape(1, 1, N, 512), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
         pools = {}
-        variants = [("scatter64", 64), ("scatter_max", int(grid.x) * int(grid.y))] + [(f"cast_{p}+raw", p) for p in ok_paths]
+        variants = [("scatter64", 64), ("scatter_max", int(grid.x) * int(grid.y)), ("lut64", 64), ("lut_max", int(grid.x) * int(grid.y))]
+        variants += [(f"cast_{p}+raw", p) for p in ok_paths]
         for name, arg in variants:
             pool = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, M, 512]), ttnn.fp8_e4m3, ttnn.ROW_MAJOR_LAYOUT, md, ttnn.DRAM_MEMORY_CONFIG)
 
             def once():
                 if name.startswith("scatter"):
                     paged_scatter_rows(pool, src, ids, n_cores=arg)
+                    return
+                if name.startswith("lut"):
+                    scatter_lut(pool, src, ids, lut_t, n_cores=arg)
                     return
                 y, tmp = _to_fp8(md, src, arg)
                 row_copy_raw(pool, y, ids, N)
