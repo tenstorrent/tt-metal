@@ -238,6 +238,11 @@ class Magi2Pipeline:
             logger.info(f"preview DiT cache written to {cache_dir} in {time.time() - t0:.0f} s")
         if os.environ.get("MAGI2_LOW_PRECISION", "0") == "1":  # the lossy configuration (lossless is the default)
             self.transformer.set_low_precision(**self.transformer.low_precision_env())
+        # the expert kernel's weights made now (one sync), not on each MoE layer's first call in the first step
+        t0 = time.time()
+        layers = self.transformer.prepare_expert_weights()
+        if layers:
+            logger.info(f"expert kernel weights of {layers} MoE layers made in {time.time() - t0:.1f} s")
 
     def load_vae(self) -> None:
         """TurboVAED on the whole mesh: frame height over axis 0, width over axis 1."""
