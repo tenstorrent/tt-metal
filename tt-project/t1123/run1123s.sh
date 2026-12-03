@@ -115,5 +115,9 @@ if [ $prc = 0 ] && grep -qE '^=+ 1 passed' run.last.log && ! grep -qE '^=+ .*(fa
   echo "T1123S $LABEL: the test passed but the plan is not all kept ($(cat $O/stopped 2>/dev/null)): resumable"; exit 7
 elif [ $prc = 124 ] || [ $prc = 130 ] || [ $prc = 143 ]; then
   echo "T1123S $LABEL: stopped by the clock or a signal (rc $prc): resumable"; exit 7
+elif grep -qE '^E +Failed: Timeout \(>[0-9.]+s\) from pytest-timeout' run.last.log && ! grep -qE '^E +[A-Za-z.]*(Error|Exception)' run.last.log; then
+  # the test's own clock (left - 15 s) ended it and pytest closed before `timeout` did (job 351, #1197: exit 6 with the
+  # leaf written, where jobs 242, 257, 299 and 320 ended 124 on the same clock): the same resumable end
+  echo "T1123S $LABEL: stopped by the test's clock (pytest-timeout, rc $prc): resumable"; exit 7
 fi
 echo "T1123S_PYTEST_FAIL $LABEL rc=$prc"; exit 6
