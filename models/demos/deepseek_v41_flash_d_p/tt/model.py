@@ -59,7 +59,7 @@ import torch
 import ttnn
 from models.demos.common.bringup.reference.interface import Ctx, run_block
 
-from . import ccl, chunk_scalars, ffn_feed, history_gather, host_alloc, index_keys, lean
+from . import ccl, chunk_scalars, ffn_feed, history_gather, host_alloc, index_keys, lean, tail_api, weight_source  # (pone Ph3)
 from .attention import TtWindowAttention, TtWindowCache, WindowTables, attention_weights, snapshot_cap, window_keep
 from .ccl import dealloc
 from .collapse import TtHcCollapse
@@ -630,6 +630,7 @@ class TtDS41Block:
             self.compressor = TtCompressor(
                 mesh, compressor_weights(ck, i), cfg, r, model.compress_rope(r), model.tables, full_rows=self.sp32
             )
+            self.compressor.layer = i  # (pone Ph3: tail_api.proj_rows names the source)
         self.indexer = None
         if cfg.is_index_source(i):
             self.indexer = build_indexer(mesh, ck, cfg, i, model.max_seq, model.chunk, rope=rope, full_rows=self.sp32)
@@ -642,10 +643,13 @@ class TtDS41Block:
         else:
             self.attention = TtWindowAttention(mesh, cfg, w, rope, model.tables)
         if self.own:  # OWN_ROWS=on (P.23): attn_out stays on the chip's rows (no exit all_to_all)
-            assert self.attention.sp32, "OWN_ROWS needs ATTN_SP32_PROJ=on"
+            # (pone Ph3, DENSE_SRC=rel7: rel7's TP shards, the TP path writes the chip's own rows too)
+            assert self.attention.sp32 or self.attention.ext is not None, "OWN_ROWS needs ATTN_SP32_PROJ=on"
             self.attention.keep_rows = True
         if qr_bfp8:
-            assert self.attention.sp32 and self.attention.stock, "NORM_GEMM_DTYPE: q_resid prescaled needs _q_stock"
+            assert (
+                self.attention.sp32 or self.attention.ext is not None
+            ) and self.attention.stock, "NORM_GEMM_DTYPE: q_resid prescaled needs _q_stock"
             assert self.attention.scale == q_scale, (self.attention.scale, q_scale)
             self.attention.q_prescaled = True
         # engram
@@ -662,8 +666,17 @@ class TtDS41Block:
         elif settings.get("MOE_IMPL") == "block":  # (tt/MOE_BLOCK.md: one MoEBlock call in the experts step)
             from .moe_block_adapter import build_moe_block_layer
 
+            # pone Ph3 / D5 (EXPERTS_SRC=rel7): rel7's resident routed experts, read in place (share's consumer)
+            shared = weight_source.experts(i)
             self.moe_block = build_moe_block_layer(
-                mesh, ck, cfg, i, model.chunk, cache_dir=model.weight_cache, own_rows=self.own
+                mesh,
+                ck,
+                cfg,
+                i,
+                model.chunk,
+                cache_dir=model.weight_cache,
+                own_rows=self.own,
+                **({} if shared is None else {"shared": shared}),
             )
             self.router = self.experts = self.shared = None
         else:
@@ -1373,6 +1386,12 @@ class TtDS41Model:
     def rope(self, ratio: int) -> RopeTable:
         key = bool(ratio)
         if key not in self._rope:
+            ext = weight_source.rope("yarn" if key else "plain")  # pone Ph3 (ROPE_SRC=rel7): rel7's [P, 64] tables
+            if ext is not None:
+                from .rope import SharedRopeTable
+
+                self._rope[key] = SharedRopeTable(self.mesh, ext, self.max_seq)
+                return self._rope[key]
             probe = next(i for i in range(self.cfg.n_layers) if bool(self.cfg.ratio(i)) == key)
             self._rope[key] = RopeTable(self.mesh, rope_freqs(self.cfg, probe), self.max_seq)
         return self._rope[key]
@@ -1607,6 +1626,34 @@ class TtDS41Model:
         st.cut = start if any(v is not None for v in cut.values()) else None
 
     # ------------------------------------------------------------------ SKIP_TAIL_START (P.43)
+    def end_chunk(self, state: "DS41DeviceState | None" = None) -> None:
+        """pone D1 / D2 / D4 / D5 (TRACE_SAFE=on; the runtime calls it after each chunk): nothing the chunk allocated
+        stays alive past it. In rel7's process rel7 replays its traces between P's chunks, and a buffer allocated after a
+        capture and kept across a replay may be overwritten by it. Released here and rebuilt next chunk from persistent
+        state (the same values: bit-identical): the DeviceScalars memos and the kept srv_row (D1, D2), the RoPE row memos
+        (D5), the top-k / candidate stores and the ChunkMemo (D5), every window cache's kept tail / pending carry (D5),
+        the history gather's per-length buffers (D4), the chunk's reordered ids."""
+        st = state if state is not None else self.state
+        self.tables.end_chunk()
+        for r in [*self._rope.values(), *self._crope.values()]:
+            r.memo.clear()
+        history_gather.end_chunk()
+        if isinstance(self._emb_ids, ttnn.Tensor) and self._emb_ids.is_allocated():
+            dealloc(self._emb_ids)
+        self._emb_ids = None
+        if st is None:
+            return
+        if st.memo is not None:
+            st.memo.clear()
+        if not self.deep:  # (DEEP_LAYERS=tail reads the previous chunk's top-k / pool: not with TRACE_SAFE)
+            for store in (st.topk, st.cands):
+                for d in store.values():
+                    for t in d.values():
+                        _free(t)
+                    d.clear()
+        for c in st.window.values():
+            c.end_chunk()
+
     def write_from(self, start: int) -> int:
         """DECODER_SKIP=decode (P.51): the first position of the chunk at ``start`` whose history-cache rows are written
         (begin_chunk's write_start when above ``start``, else ``start``)."""
@@ -1913,6 +1960,9 @@ class TtDS41Model:
             dev_ids, self.embed_w, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, memory_config=DRAM, max_grid=max_grid()
         )
         dealloc(dev_ids)
+        vis = getattr(self, "vis", None)
+        if vis is not None:  # P_VIS (tt/vision_p.py): the chunk's image rows, e * keep + override (e itself: no image)
+            e = vis.override(e)
         return self._embed_rest(e)
 
     def reorder_ids(self, inp, start: int, valid: int):
@@ -1962,6 +2012,8 @@ class TtDS41Model:
         return DevH(streams, ttnn.clone(self.pre0, memory_config=DRAM))
 
     def layer(self, i: int, h: DevH, start: int, state: DS41DeviceState, end: int | None = None) -> DevH:
+        if tail_api._sink is not None:  # pone Ph3: the tail sink reads the block input (drafter taps)
+            tail_api.layer_in(i, h, start, end)
         out = self._layer(i, h, start, state, end)
         if self._hide_trigger is not None and i >= self._hide_trigger:  # HOST_HIDE=on (P.78): the held engram jobs
             self._submit_pending()

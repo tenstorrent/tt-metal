@@ -17,6 +17,7 @@
 #include "../../../../common/kernels/tile_bytes.hpp"
 #include "../router_common.hpp"
 #include "../routing_planner.hpp"
+#include "../vis_bias_vl.hpp"
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
@@ -125,6 +126,17 @@ void process_row_block(const InputFeederArgs& args, uint32_t block) {
                 moe_block_tiles::kBf16TileBytes);
         }
         noc_async_read_barrier();
+        // (image input, P_VIS: an extended bias - vis_bias_vl.hpp - puts my row tile's per-lane bias in its place;
+        // the stock bias: two words compared, nothing else)
+        vis_bias_vl::select(
+            bias_accessor,
+            [](uint32_t address) {
+                return TensorAccessor(bias_accessor_args, address, moe_block_tiles::kFp32TileBytes);
+            },
+            get_write_ptr(cb_bias),
+            expert_tiles,
+            moe_block_tiles::kFp32TileBytes,
+            moe_block_args::arg_pointer(0)[2 + ROUTER_TP_POSITION]);
         cb_push_back(cb_bias, expert_tiles);
         cb_push_back(cb_expert_index, expert_tiles);
     }

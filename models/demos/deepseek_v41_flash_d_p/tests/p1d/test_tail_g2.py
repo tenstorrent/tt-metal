@@ -1,0 +1,280 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+#
+# SPDX-License-Identifier: Apache-2.0
+"""pone Ph3 G2 (track tail): the whole tail on the device, end to end into rel7's own decode-side objects.
+
+P = all 40 layers, DECODER_SKIP=exact with the tail zone (rel7's tt/p_tail.zone_plan: last=False outside [n - R, n), every layer inside),
+the tail sink rel7's tt/p_tail.PTail on rel7's REAL objects, built before P (as in rel7's process): the decode chain's mesh config + CCL
+(make_lean / make_ccl / make_lean_sems), the head (DSV41DeviceHead: norm + vocab-sharded bfp8 head, sample_global / gather_logits), the
+drafter taps stash (PrefillTaps), the ratio-2 prev_cs rows (decode layout [1, 1, rows U, 1024] fp32 sharded over the mesh rows, initialised
+as SpecPaged's init_state: kv 0 | score -1e9).
+
+Arms (same tokens, same P model, the same rel7 objects; prev_cs re-initialised before each request):
+  B  layers TAILG2_REL (21-39) on rel7's dense shards (DENSE_SRC=rel7: the TP path, the zero-head adapter)  = the tail under test
+  A  the same layers on P's own weights (sp32 modules swapped in)                                          = the reference
+Requests: TAILG2_NS (default 12017 = taps inside the last chunk, 2 zone chunks; 10317 = taps across two chunks), user TAILG2_USER (5).
+Checks (per request): first token A vs B logged (not a gate: user policy 11-29, no exact-token-equality gate); logits row PCC >= TAILG2_PCC (0.999); taps (rel7's stash rows of the user) PCC >= 0.999 per tap
+layer, written exactly on the user's rows, tap_n == n; prev_cs rows (2 / 8 / 14) A == B bit-equal (they come from layers 2 / 8 / 14, before
+the tail) and == P's own projection row; other users / rows untouched.
+Latency: per arm, synced wall ms per request (median of TAILG2_REPS (3) after a warm-up), the zone chunks' and the other chunks' synced ms,
+and PTail.finish's ms (taps scatter + head + sample + prev_cs).
+TAILG2_MODE=mock: arm B once (every program built and enqueued), no checks.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+import types
+
+import pytest
+import torch
+from loguru import logger
+
+from models.demos.common.bringup.testing.harness import device_timeout, mesh_parametrize, spec
+
+S = spec()
+pytestmark = device_timeout(S)
+
+REL = [int(v) for v in os.environ.get("TAILG2_REL", ",".join(map(str, range(21, 40)))).split(",")]
+NS = [int(v) for v in os.environ.get("TAILG2_NS", "12017,10317").split(",")]
+USER = int(os.environ.get("TAILG2_USER", "5"))
+U = int(os.environ.get("TAILG2_U", "2"))
+MODE = os.environ.get("TAILG2_MODE", "device")
+OUT = os.environ.get("TAILG2_OUT", os.environ.get("TAILG1_OUT", "/tmp"))
+REPS = int(os.environ.get("TAILG2_REPS", "3"))
+PCC_MIN = float(os.environ.get("TAILG2_PCC", "0.999"))
+
+
+def _pcc(a, b) -> float:
+    a, b = a.double().reshape(-1), b.double().reshape(-1)
+    a, b = a - a.mean(), b - b.mean()
+    return float((a @ b) / (a.norm() * b.norm()).clamp_min(1e-300))
+
+
+@pytest.fixture(autouse=True)
+def _env(monkeypatch):
+    monkeypatch.setenv("DS41_DECODER_SKIP", "exact")
+    monkeypatch.setenv("DS41_DENSE_SRC", "rel7")
+    monkeypatch.setenv("DS41_DENSE_SRC_LAYERS", ",".join(map(str, REL)))
+
+
+@mesh_parametrize
+def test_tail_g2(mesh_device, monkeypatch):
+    if mesh_device is None:
+        pytest.skip("device test")
+    import ttnn
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_tail as PT
+    from models.demos.blackhole.deepseek_v41_flash.tt.ccl_full_grid import make_ccl
+    from models.demos.blackhole.deepseek_v41_flash.tt.ccl_lean import make_lean, make_lean_sems
+    from models.demos.blackhole.deepseek_v41_flash.tt.device_head import DSV41DeviceHead
+    from models.demos.blackhole.deepseek_v41_flash.tt.prefill_taps import PrefillTaps
+    from models.demos.common.bringup.reference.golden import hf_path
+    from models.demos.deepseek_v41_flash_d_p.reference.weights import Checkpoint
+    from models.demos.deepseek_v41_flash_d_p.tt import weight_source as WS
+    from models.demos.deepseek_v41_flash_d_p.tt.attention import attention_weights
+    from models.demos.deepseek_v41_flash_d_p.tt.settings import settings
+    from models.demos.deepseek_v41_flash_d_p.tt.sparse_attention import TtSparseAttention
+    from models.demos.gpt_oss.config import mesh_4x8
+
+    chunk = int(S.get("target.chunk"))
+    rows, cols = tuple(mesh_device.shape)
+    paths = S.data.setdefault("paths", {})
+    paths.pop("tt_cache_shared", None)
+    if os.environ.get("TAILG1_ART"):
+        paths["art"] = os.environ["TAILG1_ART"]
+    S.data["target"]["seq"] = max(int(S.data["target"]["seq"]), (max(NS) // chunk + 2) * chunk)
+    rid = f"rel{REL[0]}-{REL[-1]}-{chunk}-n{'_'.join(map(str, NS))}-u{USER}-{MODE}"
+    res = dict(id=rid, rel=REL, chunk=chunk, ns=NS, user=USER, U=U, mode=MODE, R=PT.zone_rows())
+    os.makedirs(OUT, exist_ok=True)
+    t0 = time.time()
+    # ---- rel7's objects first (rel7's process builds them before P; the CCL before any of P's persistent L1)
+    ck = Checkpoint(hf_path(S))
+    mc = make_lean(mesh_4x8())
+    ccl = make_ccl(mesh_device, 2, ttnn.Topology.Ring)
+    make_lean_sems(ccl)
+    from models.demos.deepseek_v41_flash_d_p.reference.ds41_ref import Config
+
+    eps = Config.from_dir(hf_path(S)).eps  # (the checkpoint's norm_eps, as rel7's R.model_args().norm_eps)
+    head = DSV41DeviceHead(mesh_device, ck.weight("norm.weight", torch.float32), ck.get("head.weight"), norm_eps=eps)
+    taps = PrefillTaps(mesh_device, U)
+    cs0 = torch.cat([torch.zeros(rows * U, 512), torch.full((rows * U, 512), -1e9)], dim=-1).reshape(
+        1, 1, rows * U, 1024
+    )
+
+    def cs_tensor():
+        return ttnn.from_torch(
+            cs0.clone(),
+            device=mesh_device,
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, dims=(2, None), mesh_shape=(rows, cols)),
+        )
+
+    attns = {L: types.SimpleNamespace(prev_cs=cs_tensor()) for L in PT.PREV_CS_LAYERS}
+    m = types.SimpleNamespace(
+        md=mesh_device, U=U, tap_n={}, mc=mc, ccl=ccl, head=head, attns=attns, sink=types.SimpleNamespace(taps=taps)
+    )
+    # ---- rel7's dense shards of the tail layers, then P (40 layers) through the provider
+    shards = {}
+    for L in REL:
+        p = f"layers.{L}.attn."
+        shards[L] = PT.upload_dense(
+            mesh_device,
+            *PT.dense_host(
+                ck.weight(p + "wq_b.weight", torch.float32),
+                ck.weight(p + "wo_a.weight", torch.float32),
+                ck.weight(p + "wo_b.weight", torch.float32),
+            ),
+        )
+    prev = WS.install(PT.Rel7Weights(standalone=shards))
+    try:
+        settings.thaw()
+        model = S.hooks().device_model(mesh_device, S, list(range(40)), lm_head=False)
+    finally:
+        WS.install(prev)
+    assert model.skip_mode == "exact" and model.decoder == list(range(20, 40)), (model.skip_mode, model.decoder)
+    tail = PT.PTail(m, chunk)  # (load-time buffers: before any request)
+    rel_att = {L: model.blocks[L].attention for L in REL}
+    own_att = {}
+    if MODE != "mock":
+        monkeypatch.setenv("DS41_DENSE_SRC", "own")
+        settings.refresh()
+        cfg = model.cfg
+        for L in REL:
+            o = TtSparseAttention(
+                mesh_device,
+                cfg,
+                attention_weights(model.ck, L),
+                model.rope(cfg.ratio(L)),
+                model.tables,
+                model.sparse_tables(),
+            )
+            o.keep_rows, o.q_prescaled = rel_att[L].keep_rows, rel_att[L].q_prescaled
+            own_att[L] = o
+    res["load_s"] = round(time.time() - t0, 1)
+    logger.info(f"TAILG2 {rid}: loaded in {res['load_s']} s")
+
+    def use(which):
+        for L in REL:
+            model.blocks[L].attention = rel_att[L] if which == "rel7" else own_att[L]
+
+    def stash_rows(n):
+        """the user's tap rows from rel7's stash: [3, 128, 5120] (positions n - 128 + j), every column of its mesh row"""
+        r, ud = USER // U, USER % U
+        devs = ttnn.get_device_tensors(taps.stash)
+        out = []
+        for c in range(cols):
+            st = ttnn.to_torch(devs[r * cols + c]).float().reshape(-1, 512)
+            per = []
+            for li in range(3):
+                idx = [li * taps.S10 + 10 * (ud * 128 + (p % 128)) + k for p in range(n - 128, n) for k in range(10)]
+                per.append(st[idx].reshape(128, 5120))
+            out.append(torch.stack(per))
+        return out
+
+    def cs_rows():
+        r, ud = USER // U, USER % U
+        return {
+            L: ttnn.to_torch(ttnn.get_device_tensors(a.prev_cs)[r * cols]).float().reshape(-1, 1024)[ud].clone()
+            for L, a in attns.items()
+        }
+
+    def request(which, n, tokens, timed=False):
+        use(which)
+        for a in attns.values():  # (prev_cs re-initialised: the request writes the user's row)
+            ttnn.copy(cs_tensor(), a.prev_cs)
+        st = model.new_state(int(S.data["target"]["seq"]))
+        times = {"zone": [], "other": []}
+        tc = [time.perf_counter()]
+
+        def on_chunk(lo, hi, last, h):
+            if timed:
+                model.sync()
+                t = time.perf_counter()
+                times["zone" if last is None else "other"].append((t - tc[0]) * 1e3)
+                tc[0] = t
+
+        model.sync()
+        t = time.perf_counter()
+        tc[0] = t
+        orig = tail.finish
+        fin = {}
+
+        def finish(out, lo):
+            model.sync()
+            tf = time.perf_counter()
+            r_ = orig(out, lo)
+            model.sync()
+            fin["ms"] = (time.perf_counter() - tf) * 1e3
+            return r_
+
+        tail.finish = finish
+        try:
+            tok, row, plan = PT.run_request(model, st, tokens, n, tail, user=USER, want_logits=True, on_chunk=on_chunk)
+        finally:
+            tail.finish = orig
+        model.sync()
+        wall = (time.perf_counter() - t) * 1e3
+        st.free()
+        return dict(tok=tok, row=row, plan=plan, wall=wall, fin=fin.get("ms"), times=times)
+
+    g = torch.Generator().manual_seed(1357)
+    if MODE == "mock":
+        for n in NS:
+            request("rel7", n, torch.randint(100, 120000, (n,), generator=g, dtype=torch.int64))
+        res["result"] = "BUILD_OK"
+        logger.info(f"TAILG2_RESULT {rid}: BUILD_OK (mock)")
+        json.dump(res, open(os.path.join(OUT, f"tail_g2_{rid}.json"), "w"), indent=1, default=str)
+        return
+    ok, per = True, {}
+    for n in NS:
+        tokens = torch.randint(100, 120000, (n,), generator=g, dtype=torch.int64)
+        out = {}
+        for which in ("rel7", "own"):
+            r = request(which, n, tokens)
+            out[which] = dict(r, taps=stash_rows(n), cs=cs_rows(), tap_n=m.tap_n.get(USER))
+            lat = [request(which, n, tokens, timed=True) for _ in range(REPS)]
+            med = lambda xs: round(sorted(xs)[len(xs) // 2], 3)  # noqa: E731
+            out[which]["lat"] = dict(
+                wall_ms=med([x["wall"] for x in lat]),
+                finish_ms=med([x["fin"] for x in lat]),
+                zone_chunk_ms=med([v for x in lat for v in x["times"]["zone"]]),
+                other_chunk_ms=med([v for x in lat for v in x["times"]["other"]]) if lat[0]["times"]["other"] else None,
+                walls=[round(x["wall"], 2) for x in lat],
+            )
+        b, a = out["rel7"], out["own"]
+        rec = dict(
+            plan=[(lo, hi, last) for lo, hi, last in b["plan"]],
+            tok_rel7=b["tok"],
+            tok_own=a["tok"],
+            tok_equal=b["tok"] == a["tok"],
+            logits_pcc=round(_pcc(a["row"], b["row"]), 6),
+            tap_n=(b["tap_n"], a["tap_n"]),
+            taps_pcc=[round(min(_pcc(a["taps"][c][li], b["taps"][c][li]) for c in range(cols)), 6) for li in range(3)],
+            taps_cols_equal=all(torch.equal(b["taps"][0], b["taps"][c]) for c in range(cols)),
+            taps_bit_equal_frac=float((a["taps"][0] == b["taps"][0]).float().mean()),
+            prev_cs_equal={L: bool(torch.equal(a["cs"][L], b["cs"][L])) for L in a["cs"]},
+            prev_cs_set={L: bool(b["cs"][L][512:].max() > -1e8) for L in b["cs"]},
+            lat_rel7=b["lat"],
+            lat_own=a["lat"],
+        )
+        # (user policy 11-29: no exact-token-equality gate; the first tokens are logged, the gates are PCC / tap_n / prev_cs)
+        good = (
+            rec["logits_pcc"] >= PCC_MIN
+            and min(rec["taps_pcc"]) >= PCC_MIN
+            and rec["taps_cols_equal"]
+            and rec["tap_n"] == (n, n)
+            and all(rec["prev_cs_equal"].values())
+            and all(rec["prev_cs_set"].values())
+        )
+        rec["ok"] = good
+        ok &= good
+        per[str(n)] = rec
+        logger.info(f"TAILG2 {rid} n={n}: {json.dumps(rec, default=str)}")
+    res.update(per=per, ok=ok, result="PASS" if ok else "FAIL")
+    logger.info(f"TAILG2_RESULT {rid}: {res['result']}")
+    json.dump(res, open(os.path.join(OUT, f"tail_g2_{rid}.json"), "w"), indent=1, default=str)
+    assert ok, per

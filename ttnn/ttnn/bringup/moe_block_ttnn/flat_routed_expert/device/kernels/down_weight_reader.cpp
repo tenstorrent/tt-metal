@@ -18,7 +18,8 @@
 // Named compile-time args: down_weight_cb (the in1 CB), weight_tile_bytes, down_weight_reads_per_barrier; flat_options:
 // down_block_tiles (tiles per block), down_blocks_per_expert, local_experts, row_tiles_per_sub_block, down_columns (y
 // tile columns this core writes), hidden_tiles (y tile columns in all)
-// Runtime args: 0 down weights address, 1 this core's first bank, 2 byte offset of this core's run in its banks,
+// Runtime args: 0 down weights address, 1 this core's first bank, 2 byte offset of this core's run in its banks
+// (ring_source: 1 its two streams' banks, 2 their index in their shard, a byte each),
 // 3.. the schedule args (expert_schedule.hpp); with row-major y then the y address and this core's first y tile
 // column; running with the combine then this core's writer index, report and hand-off args (flat_program.hpp)
 #include <cstdint>
@@ -55,6 +56,25 @@ void kernel_main() {
     auto block_source = [&](uint32_t block) {
         return get_noc_addr_from_bank_id<true>(
             (first_bank + block) % banks, run_address + (block / banks) * block_bytes);
+    };
+    // (bring-up, pone share: flat_options::ring_source) rel7's w2 read in place: this core's two ring cores' streams,
+    // arg 1 their banks and arg 2 their index in their bank's shard (a byte each). Stream s of expert e holds
+    // ring_w2_rows stored rows of 4 hidden tiles at ((index_s x E + e) x ring_w2_rows) rows of the shard, in its ring
+    // core's K order; a weight block is down_k_block_tiles rows of each stream, stream 0's then stream 1's.
+    constexpr bool ring = flat_options::ring_source != 0;
+    constexpr uint32_t ring_row_bytes = 4 * tile_bytes;
+    constexpr uint32_t ring_stream_bytes = flat_options::down_k_block_tiles * ring_row_bytes;
+    static_assert(!ring || (block_bytes == 2 * ring_stream_bytes && y_columns == 8));
+    const uint32_t ring_w2_base = moe_block_args::arg(0);
+    const uint32_t ring_banks = moe_block_args::arg(1), ring_slots = moe_block_args::arg(2);
+    auto ring_source_of = [&](uint32_t expert_block, uint32_t stream) {
+        const uint32_t expert = expert_block / blocks_per_expert, block = expert_block % blocks_per_expert;
+        const uint32_t slot = (ring_slots >> (8 * stream)) & 0xFF;
+        return get_noc_addr_from_bank_id<true>(
+            (ring_banks >> (8 * stream)) & 0xFF,
+            ring_w2_base + ((slot * local_experts + expert) * flat_options::ring_w2_rows +
+                         block * flat_options::down_k_block_tiles) *
+                            ring_row_bytes);
     };
 
     constexpr uint32_t schedule_args = 3;
@@ -120,7 +140,13 @@ void kernel_main() {
             landing[i] = destination(block + i, i);
         }
         for (uint32_t i = 0; i < count; ++i) {
-            noc_async_read(block_source(expert_block(block + i)), landing[i], block_bytes);
+            if constexpr (ring) {
+                const uint32_t eb = expert_block(block + i);
+                noc_async_read(ring_source_of(eb, 0), landing[i], ring_stream_bytes);
+                noc_async_read(ring_source_of(eb, 1), landing[i] + ring_stream_bytes, ring_stream_bytes);
+            } else {
+                noc_async_read(block_source(expert_block(block + i)), landing[i], block_bytes);
+            }
         }
         while (!ncrisc_noc_reads_flushed(noc_index)) {
             poll_y();

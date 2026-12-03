@@ -164,6 +164,17 @@ int64_t hash_block(const HashArgs& a, int64_t blk, std::atomic<int64_t>& bad_row
     const int64_t width = (a.m - 1) * a.heads;
     int64_t bad = 0;
     for (int64_t t = t0; t < t1; ++t) {
+        {  // (two-node vision, P_VIS: an id whose compressed id is DEAD = an image position (the image sentinel id, the
+           // last entry of an extended token map): no engram contribution, as the checkpoint's masked gate: row -1 =
+           // a zero row in the gather. Never true for text: no vocabulary id maps to DEAD.)
+            const int64_t id = a.ids[t];
+            if (id >= 0 && id < a.vocab && a.token_map[id] == a.dead) {
+                for (int64_t c = 0; c < width; ++c) {
+                    a.out[t * width + c] = -1;
+                }
+                continue;
+            }
+        }
         bool blocked = false;
         uint64_t rolling = 0;
         for (int64_t shift = 0; shift < a.m; ++shift) {
@@ -275,7 +286,7 @@ int64_t count_bad(const TileArgs& a, int threads) {
         const int64_t e = std::min(n, (b + 1) * 1024) * a.slots;
         int64_t c = 0;
         for (int64_t i = b * 1024 * a.slots; i < e; ++i) {
-            c += (a.ids[i] < 0) | (a.ids[i] >= a.num_rows);
+            c += (a.ids[i] < -1) | (a.ids[i] >= a.num_rows);  // (-1: a zero row, an image position)
         }
         if (c) {
             bad += c;

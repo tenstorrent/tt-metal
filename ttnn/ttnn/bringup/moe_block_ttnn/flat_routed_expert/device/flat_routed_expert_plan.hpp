@@ -151,6 +151,28 @@ struct FlatRoutedExpertPlan {
     uint32_t rectangle_of(const Core& c) const;
     // a down core's K-block (tiles) at its output columns
     static uint32_t down_k_block_tiles(uint32_t columns, uint32_t intermediate_tiles);
+
+    // ---- (bring-up, pone share) FlatLayoutOptions.ring_source: rel7's moe_compute ring tensors read in place (0: off)
+    // ring cores C; gate/up core j of weight slot r reads ring core ring_cores_per_bank x shard(r) + j, shard(r) the
+    // weights' shard in bank r (the program factory reads it from the tensor's shard grid). Every bank's ring cores
+    // have the same column pattern, so a gate/up core's pairs depend on j only.
+    uint32_t ring_source = 0, ring_cores_per_bank = 0;
+    // per gate/up core (plan order): its whole gate / up tile pairs (2 or 1)
+    std::vector<uint32_t> gate_up_core_pairs;
+    // per ring core: its gate/up (intermediate) tile columns, the first one, its first stored block in an expert's
+    // block stream (the w0_w1 compact layout's core_block_offsets)
+    std::vector<uint32_t> ring_cols, ring_col0, ring_block_offsets;
+    // stored 4-tile rows: a block's (7), a bank's per expert (w0_w1), a ring core's per expert (w2)
+    uint32_t ring_block_rows = 0, ring_bank_rows_per_expert = 0, ring_w2_rows_per_expert = 0;
+    // hidden tiles of a ring core's w2 stream (4: one stored row), the down cores' K rows a weight block takes per
+    // stream
+    uint32_t ring_w2_tiles = 0, ring_down_k_tiles = 0;
+    // a ring core's w2 stored rows in K order: the intermediate tile of each stored row (the ring-rotated K order)
+    std::vector<uint32_t> ring_w2_k_order(uint32_t ring_core) const;
+    // the K-block (tiles: K rows a stream with ring_source) of a down core of `columns` output columns
+    uint32_t down_k_tiles(uint32_t columns) const {
+        return ring_source ? ring_down_k_tiles : down_k_block_tiles(columns, intermediate_tiles);
+    }
 };
 
 // Builds the plan for the mesh device's chips (all of them laid out as its first local chip, as the program is).

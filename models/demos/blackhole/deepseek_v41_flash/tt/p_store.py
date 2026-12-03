@@ -1,0 +1,730 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""pone Ph1 ST-1 (relpf/pone/PLAN.md, track "store"): rel7's store as P's store, the WRITE path. ``PagedPStore`` is the
+P-side protocol (models/demos/deepseek_v41_flash_d_p/tt/store_api.py) over rel7's own state: P's chunk rows go into the
+user's pages of rel7's paged pool and its index keys into rel7's decode key slabs, on the device, through the page
+table, on the user's mesh row only (SKIP ids on every other row), queued behind the chunk on CQ0: no host read-back,
+no sync. It replaces the device hand-off prototype pf_two_node/p7_devhandoff.py (ssinghal/p1d-s1: DevPages.chunk_rows,
+build_keys, ring_write), which re-gathered P's slab per chunk and decoded every key at the end.
+
+Per chunk [lo, hi) and KV source layer L (ratio r, entries e0 = lo / r .. e1 = hi / r: complete groups only; the
+chunk's rows ``rows`` = [1, 1, S / r, w] bf16 ROW_MAJOR on every chip, natural order from entry e0, rows past the
+complete groups zero; S = P's chunk size):
+
+  latents   rel7's ``paged_scatter_rows(pool, rows, ids, base_offset=SRC_OFF[L])`` (bf16 -> fp8 e4m3 in the kernel,
+            rel7's own prefill write): ids[i] = page[(e0 + i) // per_page] * 320 + (e0 + i) % per_page for i < e1 - e0
+            on the user's mesh row, SKIP elsewhere; the sources of one ratio share one id list (their pages differ by
+            the row offset SRC_OFF only).
+  keys      rel7's decode key slab of L (``index_owner[L]``: 24 / 28 / 32 / 36 alias 20's). Column-sharded slab (cs,
+            DSV41_IDX_KEY_SHARD): entry e on column e % cols at local slot e // cols. Each column picks its own rows
+            (``ttnn.embedding`` over a static column-sharded id list: rows c, c + cols, ...; e0 % cols == 0), tiles
+            them, fp4 (``pf_fp4.fp4_fused``: rel7's own prefill / decode key format; PONE_STORE_KEYS=bf16 skips it),
+            rounds them to bfloat8_b (the slab's dtype; fp4 values are exact in bfp8) and ``kx_raw_copy.row_copy_raw``
+            copies the tile pages to local tile rows e0 / cols / 32 + t of the user (SKIP elsewhere). The replicated
+            head slab ``k_head`` (entries < n_head) and an unsharded slab take the natural rows the same way.
+  carry     ``put_carry(L, rows, end)``: a layer's window rows of positions [end - 128, end) -> its ring slots
+            p % ring_rows of the user (pool.ring_base(ring slot) + u * ring_rows), every other slot zero (the
+            hand-off at the request's end; pf_two_node/p7_devhandoff.DevPages.ring_write).
+
+Id tables are PERSISTENT device tensors, allocated in ``__init__`` (before rel7's first capture: build the store with
+the model) and refreshed by host-to-device copies (small: non-blocking, CQ0-ordered behind the previous chunk's reads);
+the deinterleave lists are static. Every temporary of a write is freed before it returns (nothing outlives a replay),
+each buffer once (a reshape / full-range slice may alias its parent; the caller's rows are never freed here).
+
+Host id math (``pool_row_ids``, ``tile_row_ids``, ``deinterleave_ids``, ``ring_ids``) is plain torch: G0 CPU tests
+(pf_two_node/tests/test_p_store_cpu.py). Reads (ST-2 kv_view / key_view, ST-3 carry) are TODO(D1-D3).
+"""
+
+from __future__ import annotations
+
+import os
+import time
+
+import torch
+
+from models.demos.deepseek_v41_flash_d_p.tt.store_api import Store
+
+PAGE_TOKENS = 128
+PAGE_ROWS = 320
+SRC_RATIO = {2: 2, 8: 2, 14: 2, 20: 1}
+SRC_OFF = {2: 0, 8: 64, 14: 128, 20: 192}
+KEY_DIM = 128
+BFP8_TILE = 1088  # bytes of one 32 x 32 bfloat8_b tile page
+TILES_W = KEY_DIM // 32
+SKIP = -1  # 0xFFFFFFFF as int32 (uint32 on the device): the kernels leave that row / page alone
+WINDOW = 128
+
+
+def _ttnn():
+    import ttnn
+
+    return ttnn
+
+
+# ---- host id math (torch only) ------------------------------------------------------------------------------------------
+def user_page_row(pool, b) -> torch.Tensor:
+    """The page ids of global user b in order (its row of the page table), int64 (host allocator; no table rebuild)."""
+    r, k = pool.user_key(b)
+    return torch.as_tensor(pool.allocs[r].pages.get(k, []), dtype=torch.long)
+
+
+def pool_row_ids(pages: torch.Tensor, ratio: int, e0: int, n_rows: int, n_valid: int) -> torch.Tensor:
+    """Pool rows (without the source's row offset SRC_OFF) of entries e0 .. e0 + n_valid - 1 of a ratio-``ratio`` source,
+    int64 [n_rows], SKIP past n_valid. = PagedKVPool.phys_rows(b, src, e) - SRC_OFF[src]."""
+    per = PAGE_TOKENS // int(ratio)
+    out = torch.full((int(n_rows),), SKIP, dtype=torch.long)
+    if n_valid <= 0:
+        return out
+    assert n_valid <= n_rows, (n_valid, n_rows)
+    e = int(e0) + torch.arange(int(n_valid))
+    need = int(e[-1]) // per + 1
+    assert (
+        need <= pages.numel()
+    ), f"entries up to {int(e[-1])} (ratio {ratio}) need {need} pages, the user holds {pages.numel()}"
+    out[: int(n_valid)] = pages[e // per] * PAGE_ROWS + e % per
+    return out
+
+
+def mesh_rows_ids(per_row: torch.Tensor, rows: int, mrow: int) -> torch.Tensor:
+    """[rows, N] int32: ``per_row`` on mesh row ``mrow``, SKIP on every other (the host tensor sharded over the mesh rows)."""
+    out = torch.full((int(rows), int(per_row.numel())), SKIP, dtype=torch.int32)
+    out[int(mrow)] = per_row.to(torch.int32)
+    return out
+
+
+def tile_row_ids(nt_src: int, dst_tr0: int, nt_valid: int, dst_tr_end: int | None = None) -> torch.Tensor:
+    """Destination tile pages of a raw tile copy (``row_copy_raw``, page = tile row * 4 + tile column of a [.., 128] TILE
+    tensor): source tile rows t < nt_valid -> destination tile row dst_tr0 + t; SKIP for the rest. int64 [nt_src * 4].
+    """
+    out = torch.full((int(nt_src), TILES_W), SKIP, dtype=torch.long)
+    nv = max(0, min(int(nt_valid), int(nt_src)))
+    if nv:
+        if dst_tr_end is not None:
+            assert dst_tr0 + nv <= dst_tr_end, f"tile rows {dst_tr0} + {nv} past the user's slab end {dst_tr_end}"
+        tr = int(dst_tr0) + torch.arange(nv)
+        out[:nv] = tr[:, None] * TILES_W + torch.arange(TILES_W)[None, :]
+    return out.reshape(-1)
+
+
+def deinterleave_ids(n: int, cols: int) -> torch.Tensor:
+    """[1, n] int32, column-sharded over ``cols`` (piece c = rows c, c + cols, ...): column c's rows of a chunk whose first
+    entry is a multiple of cols (entry e on column e % cols, the column-sharded key slab)."""
+    assert n % cols == 0, (n, cols)
+    return torch.stack([torch.arange(c, n, cols) for c in range(cols)], dim=0).reshape(1, -1).to(torch.int32)
+
+
+def carry_positions(end: int, order: str = "natural") -> torch.Tensor:
+    """int64 [128]: the position of each carry row. natural: row i = end - 128 + i. snapshot (P's served window
+    snapshot, store_api.snapshot_carry): row k = the position p in [end - 128, end) with p % 128 == k."""
+    k = torch.arange(WINDOW)
+    if order == "natural":
+        return int(end) - WINDOW + k
+    assert order == "snapshot", order
+    return int(end) - WINDOW + torch.remainder(k - int(end), WINDOW)
+
+
+def ring_ids(end: int, ring_rows: int, order: str = "natural") -> tuple[torch.Tensor, torch.Tensor]:
+    """(carry ids int64 [128], zero ids int64 [ring_rows]) relative to the user's ring base: carry row i (position
+    p = carry_positions(end, order)[i]) -> slot p % ring_rows (SKIP for p < 0); every slot no position fills -> zeroed
+    (SKIP for the filled)."""
+    R = int(ring_rows)
+    assert R >= WINDOW, R
+    p = carry_positions(end, order)
+    car = torch.where(p >= 0, p % R, torch.full_like(p, SKIP))
+    filled = torch.zeros(R, dtype=torch.bool)
+    filled[car[car >= 0]] = True
+    zero = torch.where(filled, torch.full((R,), SKIP, dtype=torch.long), torch.arange(R))
+    return car, zero
+
+
+def key_plan(ix, u: int, e0: int, n_rows: int, n_valid: int, cols: int, static: bool = False) -> dict:
+    """Where a chunk's keys go in owner ``ix``'s slabs for local user ``u`` (host): {"cs": (ids, base) or None (the
+    column-sharded slab), "nat": (ids, base) or None (an unsharded k_cache, or the cs head slab k_head while e0 < n_head),
+    "target_nat": "k_cache" | "k_head" | None}; ids int64 [tile pages of the source], base = the page offset the copy adds.
+    ``static`` (PONE_STORE_KEY_IDS=static): when every source tile row lands inside the user's slab (head) region, the ids
+    are the static list 0 .. pages - 1 and the chunk's position is the base (``row_copy_raw``'s runtime base_offset: no id
+    upload a chunk); the rows past the chunk's complete groups (zeros) then land on the user's own later entries, which
+    nothing reads before they are written. Else (a chunk at the region's end, or static off) the exact ids with SKIP past
+    the valid rows, base 0. Asserts the alignment the copies need: a cs slab takes starts at multiples of 32 x cols entries
+    (32 x cols x r tokens: 512 at ratio 2, 256 at 1)."""
+    plan = {"cs": None, "nat": None, "target_nat": None}
+    UD, NL = int(ix.k_cache.shape[0]), int(ix.k_cache.shape[2])
+    assert 0 <= int(u) < UD, (u, UD)
+
+    def table(nt_src, tr0, nt_valid, tr_end):
+        if static and tr0 + nt_src <= tr_end:
+            return tile_row_ids(nt_src, 0, nt_src), tr0 * TILES_W
+        return tile_row_ids(nt_src, tr0, nt_valid, tr_end), 0
+
+    if ix.cs:
+        assert e0 % (32 * cols) == 0, (
+            f"column-sharded key slab: the chunk's first entry {e0} must be a multiple of 32 x {cols} "
+            f"(chunk starts at multiples of {32 * cols * int(ix.ratio)} tokens)"
+        )
+        assert n_rows % (32 * cols) == 0, (n_rows, cols)
+        nt_valid = -(-int(n_valid) // (32 * cols))
+        plan["cs"] = table(n_rows // cols // 32, u * (NL // 32) + e0 // cols // 32, nt_valid, (u + 1) * (NL // 32))
+        NH = int(ix.n_head)
+        if ix.k_head is not None and e0 < NH:
+            nv = -(-min(int(n_valid), NH - e0) // 32)
+            plan["nat"] = table(n_rows // 32, u * (NH // 32) + e0 // 32, nv, (u + 1) * (NH // 32))
+            plan["target_nat"] = "k_head"
+        return plan
+    assert e0 % 32 == 0, f"key slab: the chunk's first entry {e0} must be a multiple of 32"
+    nv = -(-min(int(n_valid), NL - e0) // 32)
+    plan["nat"] = table(n_rows // 32, u * (NL // 32) + e0 // 32, nv, (u + 1) * (NL // 32))
+    plan["target_nat"] = "k_cache"
+    return plan
+
+
+# ---- the LUT latent scatter (PONE_STORE_LAT_KERNEL=lut) -------------------------------------------------------------------
+def fp8_lut15() -> torch.Tensor:
+    """uint8 [32768]: rel7's bf16 -> fp8 e4m3 conversion of every bf16 MAGNITUDE pattern (sign 0), from pf_two_node/zc_emit's
+    copy of row_scatter.cpp's bf16_to_e4m3 (equal on all 65,536 patterns [M pfdec]). The conversion is sign | f(magnitude)
+    for every pattern, so e4m3(b) = lut[b & 0x7FFF] | ((b >> 8) & 0x80) (G0: all patterns)."""
+    import numpy as np
+
+    from pf_two_node.zc_emit import bf16_to_e4m3_np
+
+    return torch.from_numpy(bf16_to_e4m3_np(np.arange(32768, dtype=np.uint32)).astype(np.uint8))
+
+
+def scatter_lut(pool, src, row_ids, lut, n_cores=64, base_offset=0):
+    """In place: pool[row_ids[i] + base_offset] = e4m3(src[i]) through the 32 KiB table ``lut`` (paged_kernels/row_scatter_lut.cpp):
+    rel7's paged_scatter_rows into an fp8 pool with the conversion as table lookups instead of row_scatter.cpp's branchy
+    bf16_to_e4m3 (fp8_micro [M .32]: that conversion is ~0.25 us a row on 64 cores, the store's whole per-chunk overhead).
+    Same bytes by construction. src: bf16 ROW_MAJOR [.., N, 512]; row_ids: uint32 [1, N] (0xFFFFFFFF = skip); lut: uint8 [1, 32768].
+    """
+    import ttnn
+    from models.demos.blackhole.deepseek_v41_flash.tt.paged_ops import KDIR, _acc
+
+    md = pool.device()
+    N = int(src.shape[-2])
+    assert src.dtype == ttnn.bfloat16 and src.layout == ttnn.ROW_MAJOR_LAYOUT and row_ids.dtype == ttnn.uint32
+    assert pool.dtype == ttnn.fp8_e4m3 and lut.dtype == ttnn.uint8 and int(lut.shape[-1]) == 32768
+    n_cores = max(1, min(int(n_cores), N))
+    gx = 8 if n_cores <= 64 else int(md.compute_with_storage_grid_size().x)
+    cores = [ttnn.CoreCoord(i % gx, i // gx) for i in range(n_cores)]
+    core_set = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
+    total = ((N * 4 + 63) // 64) * 64 + 8 * 1024 + 32768  # ids + 8 rows in flight + the table
+    cb = ttnn.CBDescriptor(
+        total_size=total,
+        core_ranges=core_set,
+        format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.int32, page_size=total)],
+    )
+    ct = [N, n_cores, 0] + _acc(src) + _acc(row_ids) + _acc(lut) + _acc(pool)
+    rt = ttnn.RuntimeArgs()
+    for i, c in enumerate(cores):
+        rt[c.x][c.y] = [i]
+    k = ttnn.KernelDescriptor(
+        kernel_source=f"{KDIR}/row_scatter_lut.cpp",
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=core_set,
+        compile_time_args=ct,
+        runtime_args=rt,
+        common_runtime_args=[
+            src.buffer_address(),
+            row_ids.buffer_address(),
+            lut.buffer_address(),
+            pool.buffer_address(),
+            int(base_offset),
+        ],
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    prog = ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[cb])
+    prog.custom_program_hash = (0x9B1 << 40) | (hash(tuple(ct)) & ((1 << 40) - 1))
+    return ttnn.generic_op([src, row_ids, lut, pool], prog)
+
+
+# ---- pone D7: the per-chunk trace guard ------------------------------------------------------------------------------------
+class TraceGuard:
+    """pone D7 (DS41_P_TRACE_GUARD=1, tests / gates): around each P chunk, the buffers the allocation tracker
+    (TT_METAL_TRACE_ALLOC_TRACKING=1, set before ttnn's import) holds against rel7's traces; any buffer the chunk added and
+    left alive is a P allocation made after a capture and alive at the next replay (the replay may overwrite it). The
+    C++ query ``get_unsafe_tracked_ids`` is read directly: rel7's tt/trace_alloc_diag.py replaces
+    TraceAllocationTracker.verify_before_replay with a logger that filters frames to rel7's own model dir, so a check
+    through it never sees P's buffers. ``strict``: raise at the first leak (with the allocating ops), else record it."""
+
+    def __init__(self, mesh, trace_ids, strict=True):
+        from ttnn._ttnn.operations.trace import get_unsafe_tracked_ids, trace_allocation_tracking_enabled
+
+        assert trace_allocation_tracking_enabled(), "TT_METAL_TRACE_ALLOC_TRACKING=1 must be set before ttnn's import"
+        self._q, self.md, self.trace_ids, self.strict = get_unsafe_tracked_ids, mesh, list(trace_ids), bool(strict)
+        self._before = None
+        self.leaks = []  # [(label, trace id, {buffer id: allocating op})]
+        self.checks = 0
+
+    def snapshot(self):
+        return {tid: dict(self._q(self.md, tid)) for tid in self.trace_ids}
+
+    def begin(self):
+        self._before = self.snapshot()
+
+    def check(self, label):
+        import gc
+
+        assert self._before is not None, "TraceGuard.check without begin"
+        gc.collect()  # (unreachable tensors in reference cycles are not leaks)
+        after = self.snapshot()
+        self.checks += 1
+        found = []
+        try:  # (TT_METAL_TRACE_ALLOC_TRACEBACKS=1: the tracker keeps each tracked buffer's Python allocation stack)
+            from ttnn.tools.trace_allocation_tracker import TraceAllocationTracker as _T
+
+            tbs = dict(_T._tracebacks)
+        except Exception:  # noqa: BLE001
+            tbs = {}
+        for tid in self.trace_ids:
+            new = {
+                k: (v + ("\n  allocated at:\n" + tbs[k][-1500:] if k in tbs else ""))
+                for k, v in after[tid].items()
+                if k not in self._before[tid]
+            }
+            if new:
+                found.append((label, tid, new))
+        self._before = None
+        if found:
+            self.leaks += found
+            if self.strict:
+                raise RuntimeError(
+                    f"pone trace guard: P left {sum(len(f[2]) for f in found)} tracked buffer(s) alive after {label}: {found}"
+                )
+        return found
+
+
+# ---- the store ----------------------------------------------------------------------------------------------------------
+class PagedPStore(Store):
+    """rel7's paged pool + decode key slabs + rings as P's store (write path, ST-1).
+
+    ``d``: rel7's model (tt/dsv41_model.py) or any object with ``pool`` (tt/paged_ops.PagedKVPool), ``U`` (users per mesh
+    row), ``md`` (the mesh), ``index_owner`` {kv source layer: DSV41DecodeIndexer with k_cache / k_head / cs / n_head /
+    ratio} (empty: no keys written) and optionally ``attns`` {layer: attention with ``ring_slot``} (else the ring slot
+    of layer L is L). ``chunk_sizes``: P's chunk sizes S (one id table set each, allocated here: build the store before
+    rel7's first trace capture). ``key_fmt``: "fp4" (rel7's key format, the default) or "bf16" (P's key rounded once).
+    """
+
+    name = "paged"
+
+    def __init__(self, d, chunk_sizes=(5120,), key_fmt=None, reserve=None):
+        super().__init__()
+        ttnn = _ttnn()
+        self.ttnn, self.d, self.md = ttnn, d, d.md
+        self.pool = d.pool
+        self.U = int(d.U)
+        self.rows, self.cols = (int(v) for v in tuple(self.md.shape))
+        self.key_fmt = key_fmt or os.environ.get("PONE_STORE_KEYS", "fp4")
+        assert self.key_fmt in ("fp4", "bf16"), self.key_fmt
+        self.reserve = int(os.environ.get("PONE_STORE_RESERVE", "128") if reserve is None else reserve)
+        self.owners = {int(L): ix for L, ix in dict(getattr(d, "index_owner", {}) or {}).items()}
+        shape_of = {}
+        for L, ix in self.owners.items():
+            assert (
+                ix.k_cache.dtype == ttnn.bfloat8_b
+            ), f"layer {L}: key slab {ix.k_cache.dtype}, the raw copy needs bfloat8_b"
+            assert int(ix.ratio) == SRC_RATIO[L], (L, ix.ratio)
+            # (the owners of one ratio share one id table set: same slab layout)
+            lay = (bool(ix.cs), tuple(int(v) for v in ix.k_cache.shape), int(getattr(ix, "n_head", 0) or 0))
+            assert shape_of.setdefault(int(ix.ratio), lay) == lay, (L, lay, shape_of[int(ix.ratio)])
+        self.sizes = tuple(sorted({int(s) for s in chunk_sizes}))
+        self._ids = {}  # (kind, ratio, S) -> persistent uint32 [1, N] per chip
+        self._cur = {}  # (kind, ratio, S) -> the (user, lo, hi) its content is for
+        self._plans = {}  # (ratio, S) -> ((user, lo, hi), key_plan)
+        self._pages = None
+        self._emb = {}  # n -> static column-sharded deinterleave ids
+        for S in self.sizes:
+            for r in (1, 2):
+                assert S % (r * 32) == 0, (S, r)
+                n = S // r
+                self._ids[("lat", r, S)] = self._alloc(n)
+                cs, nat = self._key_pages(r, n)
+                if cs:
+                    self._ids[("kcs", r, S)] = self._alloc(cs)
+                    if n not in self._emb:
+                        self._emb[n] = self._upload(deinterleave_ids(n, self.cols), dims=(None, 1))
+                if nat:
+                    self._ids[("knat", r, S)] = self._alloc(nat)
+        R = int(self.pool.ring_rows)
+        self._ids[("ring", 0, 0)] = self._alloc(WINDOW)
+        self._ids[("ringz", 0, 0)] = self._alloc(R)
+        # (the carry hand-off's source buffer: P copies a layer's snapshot rows here, store_api.snapshot_carry; persistent,
+        # made before any capture)
+        self.carry_buf = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, WINDOW, 512]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.md, ttnn.DRAM_MEMORY_CONFIG
+        )
+        self._zeros = ttnn.zeros(
+            [1, 1, R, 512],
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=self.md,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        self._lut = (
+            None  # (PONE_STORE_LAT_KERNEL=lut: the 32 KiB conversion table, persistent, made before any capture)
+        )
+        if self.pool.pool.dtype == ttnn.fp8_e4m3:
+            self._lut = ttnn.from_torch(
+                fp8_lut15().reshape(1, -1),
+                device=self.md,
+                dtype=ttnn.uint8,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.md),
+            )
+        self.stats.update(
+            h2d=0, key_skipped=0, host_ms_chunk=0.0, host_ms_latents=0.0, host_ms_keys=0.0, host_ms_carry=0.0
+        )
+
+    # ---- device helpers
+    def _key_pages(self, r, n):
+        """(tile pages of the column-sharded copy, of the natural copy) a chunk of n rows of ratio r needs (0: none)."""
+        cs = nat = 0
+        for L, ix in self.owners.items():
+            if int(ix.ratio) != r:
+                continue
+            if ix.cs:
+                cs = n // self.cols // 32 * TILES_W
+                if ix.k_head is not None:
+                    nat = n // 32 * TILES_W
+            else:
+                nat = n // 32 * TILES_W
+        return cs, nat
+
+    def _scatter_cores(self):
+        """PONE_STORE_SCATTER_CORES: a count, or "max" = the compute grid (paged_scatter_rows lays > 64 cores out over its width)"""
+        v = os.environ.get("PONE_STORE_SCATTER_CORES", "64")
+        if v == "max":
+            g = self.md.compute_with_storage_grid_size()
+            return int(g.x) * int(g.y)
+        return int(v)
+
+    def _alloc(self, n):
+        ttnn = self.ttnn
+        return ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, int(n)]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self.md, ttnn.DRAM_MEMORY_CONFIG
+        )
+
+    def _host(self, ids, dims):
+        ttnn = self.ttnn
+        return ttnn.from_torch(
+            ids.to(torch.int32),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=ttnn.ShardTensor2dMesh(self.md, dims=dims, mesh_shape=(self.rows, self.cols)),
+        )
+
+    def _upload(self, ids, dims):
+        ttnn = self.ttnn
+        return ttnn.to_device(self._host(ids, dims), self.md, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    def _refresh(self, key, make, tag):
+        """h2d the user's row of ids (``make()``) into the persistent table ``key`` (other mesh rows SKIP), unless it
+        holds ``tag`` already."""
+        if self._cur.get(key) == tag:
+            return self._ids[key]
+        b = self._bound()
+        host = self._host(mesh_rows_ids(make(), self.rows, b.row), dims=(0, None))
+        self.ttnn.copy_host_to_device_tensor(host, self._ids[key])
+        self._cur[key] = tag
+        self.stats["h2d"] += 1
+        return self._ids[key]
+
+    def _free(self, ts, keep):
+        """Free each distinct buffer of ``ts`` once, never one of ``keep`` (the caller's tensors)."""
+        seen = {t.buffer_address() for t in keep if t is not None and t.is_allocated()}
+        for t in ts:
+            if t is None or not t.is_allocated():
+                continue
+            a = t.buffer_address()
+            if a in seen:
+                continue
+            seen.add(a)
+            self.ttnn.deallocate(t)
+
+    # ---- protocol
+    def bind(self, user, row=None, write_from=0, total=0, in_zone=False):
+        """Admit / grow the user's pages to ``total`` + ``reserve`` tokens and upload the page table (once a request,
+        before P writes; rel7's decode reads the same table)."""
+        user = int(user)
+        row = user // self.U if row is None else int(row)
+        assert (
+            row == user // self.U
+        ), f"ST-1 (spread mode): P writes the user's own mesh row ({user // self.U}), not {row}"
+        b = super().bind(user, row, write_from, total, in_zone)
+        r, k = self.pool.user_key(user)
+        if k in self.pool.allocs[r].pages:
+            self.pool.grow(user, int(total), self.reserve)
+        else:
+            self.pool.admit(user, int(total), self.reserve)
+        self.pool.sync_page_table()
+        self._pages = user_page_row(self.pool, user)
+        self._cur, self._plans = {}, {}  # (the id tables hold another request's rows)
+        return b
+
+    def _chunk_body(self, lo, hi, chunk_size):
+        """Host, before the chunk runs: its id tables (one h2d each; the writes find them current)."""
+        Store.chunk(self, lo, hi, chunk_size)
+        S = int(chunk_size)
+        assert S in self.sizes, f"chunk size {S} has no id tables (store built for {self.sizes})"
+        for r in (2, 1):
+            self._lat_ids(r, S, lo, hi)
+            self._key_ids(r, S, lo, hi)
+
+    def _lat_ids(self, r, S, lo, hi):
+        b = self._bound()
+        n = S // r
+        e0 = int(lo) // r
+        nv = int(hi) // r - e0
+        return self._refresh(("lat", r, S), lambda: pool_row_ids(self._pages, r, e0, n, nv), (b.user, int(lo), int(hi)))
+
+    def _key_ids(self, r, S, lo, hi):
+        """{"cs": table or None, "nat": table or None, "target_nat": slab name} for the owners of ratio r."""
+        b = self._bound()
+        n = S // r
+        e0 = int(lo) // r
+        nv = int(hi) // r - e0
+        owners = [ix for ix in self.owners.values() if int(ix.ratio) == r]
+        if not owners:
+            return None
+        tag = (b.user, int(lo), int(hi))
+        plan = self._plans.get((r, S))
+        if plan is None or plan[0] != tag:  # (host math once a chunk and ratio; the owners of a ratio share it)
+            kp = key_plan(owners[0], b.user % self.U, e0, n, nv, self.cols, static=self._key_ids_static())
+            plan = self._plans[(r, S)] = (tag, kp)
+        plan = plan[1]
+        out = {"target_nat": plan["target_nat"]}
+        for name, kind in (("cs", "kcs"), ("nat", "knat")):
+            if plan[name] is None:
+                out[name] = None
+                continue
+            ids, base = plan[name]
+            # a static list is the same for every chunk of the mesh row: uploaded once (bind / a switch back from exact ids)
+            t = ("static", b.row) if base or self._is_static(ids) else tag
+            out[name] = (self._refresh((kind, r, S), lambda ids=ids: ids, t), base)
+        return out
+
+    @staticmethod
+    def _key_ids_static():
+        return os.environ.get("PONE_STORE_KEY_IDS", "static") == "static"
+
+    @staticmethod
+    def _is_static(ids):
+        v = ids.reshape(-1)
+        return bool(torch.equal(v, torch.arange(v.numel(), dtype=v.dtype)))
+
+    @staticmethod
+    def _skip(kind):
+        """PONE_STORE_SKIP=keys|latents (TIMING ONLY, never a serving setting: the store then misses that half): the cost split"""
+        return kind in os.environ.get("PONE_STORE_SKIP", "").split(",")
+
+    def _write_latents_body(self, layer, rows_dev, lo, hi):
+        from models.demos.blackhole.deepseek_v41_flash.tt.paged_ops import paged_scatter_rows
+
+        if self._skip("latents"):
+            return
+        b = self._bound()
+        r = SRC_RATIO[int(layer)]
+        n = int(rows_dev.shape[-2])
+        assert int(lo) >= b.write_from and int(hi) <= b.total, (lo, hi, b)
+        assert int(rows_dev.shape[-1]) == 512, rows_dev.shape
+        ids = self._lat_ids(r, n * r, lo, hi)
+        cast = os.environ.get("PONE_STORE_LAT_CAST", "off")
+        if cast != "off" and self.pool.pool.dtype == self.ttnn.fp8_e4m3:
+            # PONE_STORE_LAT_CAST=rm: bf16 -> fp8 e4m3 on the compute cores (ttnn.typecast on the rows as they are; FP8_E4M3
+            # exists only ROW_MAJOR [M .32], "tile" raises), then rel7's DMA-only raw row copy (512 B rows) through the same ids.
+            # Only valid where the cast is bit-exact with rel7's conversion (tests/test_p_store_fp8_micro.py decides).
+            from models.demos.blackhole.deepseek_v41_flash.tt.kx_raw_copy import row_copy_raw
+
+            ttnn, tmp = self.ttnn, []
+            if cast == "rm":
+                y = ttnn.typecast(rows_dev, ttnn.fp8_e4m3)
+            else:
+                t = ttnn.to_layout(rows_dev, ttnn.TILE_LAYOUT)
+                f = ttnn.typecast(t, ttnn.fp8_e4m3)
+                y = ttnn.to_layout(f, ttnn.ROW_MAJOR_LAYOUT)
+                tmp += [t, f]
+            tmp.append(y)
+            row_copy_raw(self.pool.pool, y, ids, n, base_offset=SRC_OFF[int(layer)])
+            self._free(tmp, keep=(rows_dev,))
+        elif self._lut is not None and os.environ.get("PONE_STORE_LAT_KERNEL", "stock") == "lut":
+            scatter_lut(
+                self.pool.pool, rows_dev, ids, self._lut, n_cores=self._scatter_cores(), base_offset=SRC_OFF[int(layer)]
+            )
+        else:
+            # (the fp8 conversion runs on scalar RISC code, ~6 us a row a core (paged_ops): PONE_STORE_SCATTER_CORES, default 64,
+            #  spreads a chunk's 5120 / 2560 rows; DSV41_PF_SCATTER_CORES, when set, still overrides it inside paged_scatter_rows)
+            paged_scatter_rows(
+                self.pool.pool, rows_dev, ids, n_cores=self._scatter_cores(), base_offset=SRC_OFF[int(layer)]
+            )
+        self.stats["latent_writes"] += 1
+
+    def _write_keys_body(self, layer, keys_dev, lo, hi):
+        if self._skip("keys"):
+            return
+        b = self._bound()
+        ix = self.owners.get(int(layer))
+        if ix is None:  # (no decode key slab for this source: the indexer is off)
+            self.stats["key_skipped"] += 1
+            return
+        r = SRC_RATIO[int(layer)]
+        n = int(keys_dev.shape[-2])
+        assert int(keys_dev.shape[-1]) == KEY_DIM and int(lo) >= b.write_from, (keys_dev.shape, lo, b)
+        self._key_ops(ix, keys_dev, n, self._key_ids(r, n * r, lo, hi))
+        self.stats["key_writes"] += 1
+
+    def _key_ops(self, ix, keys_dev, n, tabs):
+        """The device ops of a key write with the given id tables (``write_keys``; ``warm`` with all-SKIP tables)."""
+        from models.demos.blackhole.deepseek_v41_flash.tt.kx_raw_copy import row_copy_raw
+
+        ttnn = self.ttnn
+        tmp = []
+        if tabs["cs"] is not None:
+            ids, base = tabs["cs"]
+            tab2 = ttnn.reshape(keys_dev, [n, KEY_DIM])
+            # [1, n / cols, 128] this column's rows; PONE_STORE_EMB_TILE (default 1): written as tiles by the embedding itself
+            lay = ttnn.TILE_LAYOUT if os.environ.get("PONE_STORE_EMB_TILE", "1") == "1" else ttnn.ROW_MAJOR_LAYOUT
+            emb = ttnn.embedding(self._emb[n], tab2, layout=lay)
+            tmp += [tab2, emb]
+            src = self._key_tiles(ttnn.reshape(emb, [1, 1, n // self.cols, KEY_DIM]), tmp)
+            row_copy_raw(
+                ix.k_cache, src, ids, int(ids.shape[-1]), base_offset=base, dst_page_b=BFP8_TILE, row_b=BFP8_TILE
+            )
+        if tabs["nat"] is not None:
+            ids, base = tabs["nat"]
+            src = self._key_tiles(keys_dev, tmp)
+            dst = ix.k_head if tabs["target_nat"] == "k_head" else ix.k_cache
+            row_copy_raw(dst, src, ids, int(ids.shape[-1]), base_offset=base, dst_page_b=BFP8_TILE, row_b=BFP8_TILE)
+        self._free(tmp, keep=(keys_dev,))
+
+    def warm(self):
+        """Build every program the writes use, with every id table SKIP (nothing is written): call it before rel7's first trace capture
+        (no program build on the request path, PLAN item D). Unbound only; the tables are left SKIP (the next request refreshes them).
+        """
+        from models.demos.blackhole.deepseek_v41_flash.tt.paged_ops import paged_scatter_rows
+
+        ttnn = self.ttnn
+        assert self.binding is None, "warm() before a request is bound"
+        for key, t in self._ids.items():  # (all SKIP, every mesh row)
+            ttnn.copy_host_to_device_tensor(
+                self._host(torch.full((self.rows, int(t.shape[-1])), SKIP), dims=(0, None)), t
+            )
+        self._cur, self._plans = {}, {}
+        tmp = []
+        for S in self.sizes:
+            for r in (2, 1):
+                n = S // r
+                rows = ttnn.zeros([1, 1, n, 512], dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.md)
+                tmp.append(rows)
+                paged_scatter_rows(
+                    self.pool.pool, rows, self._ids[("lat", r, S)], n_cores=self._scatter_cores(), base_offset=0
+                )
+                if self._lut is not None:  # (both latent kernels warm: PONE_STORE_LAT_KERNEL may switch per call)
+                    scatter_lut(
+                        self.pool.pool, rows, self._ids[("lat", r, S)], self._lut, n_cores=self._scatter_cores()
+                    )
+                owners = [ix for ix in self.owners.values() if int(ix.ratio) == r]
+                if owners:
+                    keys = ttnn.zeros(
+                        [1, 1, n, KEY_DIM], dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.md
+                    )
+                    tmp.append(keys)
+                    ix = owners[0]
+                    tabs = {
+                        k: (self._ids[(kind, r, S)], 0) if (kind, r, S) in self._ids else None
+                        for k, kind in (("cs", "kcs"), ("nat", "knat"))
+                    }
+                    tabs["target_nat"] = "k_head" if ix.cs else "k_cache"
+                    if ix.cs and ix.k_head is None:
+                        tabs["nat"] = None
+                    self._key_ops(ix, keys, n, tabs)
+        carry = ttnn.zeros([1, 1, WINDOW, 512], dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.md)
+        tmp.append(carry)
+        paged_scatter_rows(
+            self.pool.pool, carry, self._ids[("ring", 0, 0)], n_cores=self._scatter_cores(), base_offset=0
+        )
+        paged_scatter_rows(
+            self.pool.pool, self._zeros, self._ids[("ringz", 0, 0)], n_cores=self._scatter_cores(), base_offset=0
+        )
+        self._free(tmp, keep=())
+
+    def _key_tiles(self, rows_rm, tmp):
+        """[1, 1, m, 128] bf16 ROW_MAJOR -> bfloat8_b TILE (fp4 first under key_fmt fp4); temporaries into ``tmp``."""
+        ttnn = self.ttnn
+        t = rows_rm if rows_rm.layout == ttnn.TILE_LAYOUT else ttnn.to_layout(rows_rm, ttnn.TILE_LAYOUT)
+        tmp += [rows_rm, t]
+        if self.key_fmt == "fp4":
+            from models.demos.blackhole.deepseek_v41_flash.tt import pf_fp4
+
+            t = pf_fp4.fp4_fused(t)
+            tmp.append(t)
+        out = ttnn.typecast(t, ttnn.bfloat8_b)
+        tmp.append(out)
+        return out
+
+    def _put_carry_body(self, layer, rows, end, order="natural"):
+        """A layer's window rows of positions [end - 128, end) ([1, 1, 128, 512] bf16 ROW_MAJOR on every chip, rows of
+        positions < 0 ignored; ``order``: natural or snapshot, see carry_positions) -> the user's ring slots of that
+        layer; every other slot zero."""
+        from models.demos.blackhole.deepseek_v41_flash.tt.paged_ops import paged_scatter_rows
+
+        b = self._bound()
+        assert (int(rows.shape[-2]), int(rows.shape[-1])) == (WINDOW, 512), rows.shape  # (ttnn.Shape: no slices)
+        R = int(self.pool.ring_rows)
+        car, zero = ring_ids(end, R, order)
+        tag = (b.user, "ring", int(end), order)
+        ids_c = self._refresh(("ring", 0, 0), lambda: car, tag)
+        ids_z = self._refresh(("ringz", 0, 0), lambda: zero, tag)
+        attns = getattr(self.d, "attns", None)
+        slot = int(attns[int(layer)].ring_slot) if attns is not None else int(layer)
+        base = int(self.pool.ring_base(slot)) + (b.user % self.U) * R
+        paged_scatter_rows(self.pool.pool, rows, ids_c, n_cores=self._scatter_cores(), base_offset=base)
+        if bool((zero >= 0).any()):
+            paged_scatter_rows(self.pool.pool, self._zeros, ids_z, n_cores=self._scatter_cores(), base_offset=base)
+        self.stats["carries"] += 1
+
+    # host time of each entry point (stats; the device work is enqueued, not waited for)
+    def chunk(self, lo, hi, chunk_size):
+        t = time.perf_counter()
+        try:
+            return self._chunk_body(lo, hi, chunk_size)
+        finally:
+            self.stats["host_ms_chunk"] += 1e3 * (time.perf_counter() - t)
+
+    def write_latents(self, layer, rows_dev, lo, hi):
+        t = time.perf_counter()
+        try:
+            return self._write_latents_body(layer, rows_dev, lo, hi)
+        finally:
+            self.stats["host_ms_latents"] += 1e3 * (time.perf_counter() - t)
+
+    def write_keys(self, layer, keys_dev, lo, hi):
+        t = time.perf_counter()
+        try:
+            return self._write_keys_body(layer, keys_dev, lo, hi)
+        finally:
+            self.stats["host_ms_keys"] += 1e3 * (time.perf_counter() - t)
+
+    def put_carry(self, layer, rows, end, order="natural"):
+        t = time.perf_counter()
+        try:
+            return self._put_carry_body(layer, rows, end, order)
+        finally:
+            self.stats["host_ms_carry"] += 1e3 * (time.perf_counter() - t)
+
+    def finish(self):
+        out = super().finish()
+        self._pages = None
+        for k in ("host_ms_chunk", "host_ms_latents", "host_ms_keys", "host_ms_carry"):
+            out[k] = round(out[k], 2)
+        return out
+
+    def free(self):
+        """The store's persistent tensors (process end / tests)."""
+        for t in (
+            list(self._ids.values())
+            + list(self._emb.values())
+            + [self._zeros, self.carry_buf]
+            + ([self._lut] if self._lut is not None else [])
+        ):
+            if t.is_allocated():
+                self.ttnn.deallocate(t)
+        self._ids, self._emb = {}, {}

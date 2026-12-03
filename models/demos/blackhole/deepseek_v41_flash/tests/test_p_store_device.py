@@ -1,0 +1,738 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""G0m / G1 (pone Ph1 ST-1, track store): P's chunk writes into rel7's store on the device (tt/p_store.PagedPStore) against the ZC / host path's bytes.
+
+P = deepseek_v41_flash_d_p TtDS41Model, layers PSTORE_LAYERS (default 0,2,8,14,20: the four KV sources), P's default settings, real weights; the store is
+rel7's own objects, standalone: a PagedKVPool (fp8, DSV41_POOL_DTYPE's production dtype) with ring rows PSTORE_RING and the four owners' decode key slabs in
+the production layout (column-sharded bfloat8_b k_cache + replicated head slab k_head, DSV41DecodeIndexer.load_keys of zeros). Pages of the other users
+are fragmented first (interleaved admits), so the user's page table is not the identity.
+
+  run A  DS41_STORE=slab  (device only): chunks [0, n) -> P's own slabs (the reference: what the ZC / host path reads back)
+  run B  DS41_STORE=paged: the same chunks with the store bound to user PSTORE_USER (mesh row user // U), then put_carry of every layer's window at n
+  checks (device):
+    latents  rel7 pool rows (paged_gather_rows, fp8 -> bf16 exact) of every complete group == host fp8 (zc_emit.bf16_to_fp8_bytes = rel7's kernel
+             conversion) of P's slab rows, BIT-EQUAL, on all 8 columns of the user's mesh row; run A == run B slab bytes (P unchanged by the store)
+    keys     k_cache (entry e on column e % 8, slot e // 8) / k_head of the user vs (a) the format's host emulation of P's bf16 keys (fp4: rel7's
+             _fp4_blocks math; bf16: the keys) PCC >= 0.999 + exact fraction, (b) the ZC path's keys (P's served fp8 rows decoded) PCC (reported;
+             gated >= 0.999 under PONE_STORE_KEYS=bf16); every other user / mesh row still zero
+    rings    the carried layers' ring rows == host fp8 of P's window carry (slot p % R), other slots zero
+PSTORE_MODE=mock: run B only on the simulated Galaxy (every program built and enqueued, no execution): G0m.
+Out: PSTORE_OUT/pstore_<id>.json + 'PSTORE_RESULT' log lines.
+"""
+
+import json
+import os
+import time
+
+import numpy as np
+import pytest
+import torch
+from loguru import logger
+
+import ttnn
+
+R_, C_ = (int(v) for v in os.environ.get("PSTORE_MESH", "4x8").split("x"))
+FAB = os.environ.get("PSTORE_FAB", "1d_ring")
+LAYERS = [int(v) for v in os.environ.get("PSTORE_LAYERS", "0,2,8,14,20").split(",")]
+CHUNK = int(os.environ.get("PSTORE_CHUNK", "5120"))
+NTOK = int(os.environ.get("PSTORE_NTOK", str(2 * CHUNK + CHUNK // 2)))  # (a partial last chunk)
+MAXSEQ = int(os.environ.get("PSTORE_MAXSEQ", str(-(-(NTOK + CHUNK) // CHUNK) * CHUNK)))
+MODE = os.environ.get("PSTORE_MODE", "device")
+OUT = os.environ.get("PSTORE_OUT", "/tmp")
+U = int(os.environ.get("PSTORE_U", "2"))
+USER = int(os.environ.get("PSTORE_USER", "5"))
+RING = int(os.environ.get("PSTORE_RING", "288"))
+HEAD_POS = int(
+    os.environ.get("PSTORE_HEAD_POS", "4096")
+)  # (small: the later chunks skip the head slab, as past 32k in production)
+TRACE = (
+    os.environ.get("PSTORE_TRACE", "0") == "1"
+)  # pone D7 gate: needs TT_METAL_TRACE_ALLOC_TRACKING=1 in the process env
+CSRC = os.environ.get("PONE_STORE_CARRY_SRC", "ring")  # the carry hand-off's source (tt/store_api.carry_source)
+ID = f"{'trace-' if TRACE else ''}L{'-'.join(map(str, LAYERS))}-{R_}x{C_}-{CHUNK}-n{NTOK}-{MODE}-{os.environ.get('PONE_STORE_KEYS', 'fp4')}"
+ID += "-csnap" if CSRC == "snapshot" else ""
+PAD_ID = 0xFFFFFFFF
+
+
+def _params():
+    from models.demos.common.bringup.testing.harness import spec
+    from models.demos.deepseek_v41_flash_d_p.bringup.hooks import device_params
+
+    p = dict(device_params(spec()))
+    p["fabric_config"] = {
+        "1d_ring": ttnn.FabricConfig.FABRIC_1D_RING,
+        "torus_xy": ttnn.FabricConfig.FABRIC_2D_TORUS_XY,
+    }[FAB]
+    if os.environ.get("PSTORE_L1_SMALL"):
+        p["l1_small_size"] = int(os.environ["PSTORE_L1_SMALL"])
+    if TRACE:  # (the stand-in for rel7's traces)
+        p["trace_region_size"] = max(int(p.get("trace_region_size", 0) or 0), 16 << 20)
+    return p
+
+
+def _pcc(a, b):
+    a, b = a.double().flatten(), b.double().flatten()
+    a, b = a - a.mean(), b - b.mean()
+    return float((a @ b) / (a.norm() * b.norm() + 1e-30))
+
+
+def _fp4_ref(x):
+    """rel7 DSV41DecodeIndexer._fp4_blocks (e2m1, per-32 power-of-two scale) on the host, fp32."""
+    sh = x.shape
+    f = x.float().reshape(-1, 32)
+    amax = f.abs().amax(dim=-1, keepdim=True)
+    scale = torch.exp2(torch.ceil(torch.log2(torch.clamp(amax, min=6 * 2.0**-126) / 6.0)))
+    y = torch.clamp(f / scale, -6.0, 6.0)
+    mag = y.abs()
+    step = (mag >= 2.0).float() * 0.5 + ((mag >= 4.0).float() * 1.0 + 0.5)
+    r = torch.floor(mag / step + 0.5)
+    return (r * step * torch.sign(y) * scale).reshape(sh)
+
+
+def _fp8_of_bf16(x_bf16):
+    """host bf16 [n, w] -> the bf16 values of rel7's fp8 e4m3 conversion (zc_emit.bf16_to_fp8_bytes = row_scatter.cpp), exact"""
+    from pf_two_node.zc_emit import bf16_to_fp8_bytes
+
+    b = bf16_to_fp8_bytes(x_bf16.contiguous().view(torch.int16).numpy())
+    return torch.from_numpy(np.ascontiguousarray(b)).view(torch.float8_e4m3fn).to(torch.bfloat16).reshape(x_bf16.shape)
+
+
+def _fp8_bytes_host(x_bf16):
+    """host bf16 [n, 512] -> rel7's fp8 bytes (uint8 [n, 512])"""
+    from pf_two_node.zc_emit import bf16_to_fp8_bytes
+
+    return torch.from_numpy(
+        np.ascontiguousarray(bf16_to_fp8_bytes(x_bf16.contiguous().view(torch.int16).numpy()))
+    ).reshape(x_bf16.shape)
+
+
+def _fp8_dev_bytes(md, t, r):
+    """an fp8 ROW_MAJOR tensor's bytes on mesh row r (to_torch refuses FP8_E4M3: a raw row copy into uint8 first)"""
+    from models.demos.blackhole.deepseek_v41_flash.tt.kx_raw_copy import row_copy_raw
+
+    n, w = int(t.shape[-2]), int(t.shape[-1])
+    u8 = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, n, w]), ttnn.uint8, ttnn.ROW_MAJOR_LAYOUT, md, ttnn.DRAM_MEMORY_CONFIG
+    )
+    ids = ttnn.from_torch(
+        torch.arange(n, dtype=torch.int32).reshape(1, n),
+        device=md,
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(md),
+    )
+    row_copy_raw(u8, t, ids, n)
+    h = _dev(u8, r, 0).reshape(-1).to(torch.uint8)
+    ttnn.deallocate(u8)
+    ttnn.deallocate(ids)
+    return h
+
+
+def _dev(t, r, c):
+    return ttnn.to_torch(ttnn.get_device_tensors(t)[r * C_ + c])
+
+
+class _D:
+    """rel7's side, standalone: the paged pool + the key owners' decode key slabs (production layout)"""
+
+    def __init__(self, md, maxseq=None, layers=None, head_pos=None, pages=None):
+        maxseq, layers = maxseq or MAXSEQ, list(layers or LAYERS)
+        head_pos = head_pos or HEAD_POS
+        from models.demos.blackhole.deepseek_v41_flash.tt.paged_ops import PagedKVPool
+
+        self.md, self.U = md, U
+        pages_user = -(-(maxseq + 128) // 128) if pages is None else int(pages)
+        self.pool = PagedKVPool(
+            md, U, U * pages_user + 64, max(layers) + 1, maxseq + 128, ring_rows=RING, dtype=ttnn.fp8_e4m3
+        )
+        B = R_ * U
+        # other users first, interleaved: the user's pages are scattered (not 0, 1, 2, ...)
+        others = [b for b in range(B) if b // U == USER // U and b != USER]
+        for b in others:
+            self.pool.admit(b, 300)
+        self.pool.admit(USER, 1)
+        for b in others:
+            self.pool.grow(b, 900)
+        self.index_owner = {}
+        for L in (2, 8, 14, 20):
+            if L not in layers:
+                continue
+            ratio = 1 if L == 20 else 2
+            n_alloc = -(-(maxseq // ratio + 32) // 32) * 32
+            n_alloc = -(-n_alloc // (32 * C_)) * (32 * C_)
+            nl = n_alloc // C_
+            n_head = min(n_alloc, -(-(head_pos // ratio + 32) // 32) * 32)
+            kc = ttnn.from_torch(
+                torch.zeros(B, C_, nl, 128),
+                device=md,
+                dtype=ttnn.bfloat8_b,
+                layout=ttnn.TILE_LAYOUT,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ShardTensor2dMesh(md, dims=(0, 1), mesh_shape=(R_, C_)),
+            )
+            kh = ttnn.from_torch(
+                torch.zeros(B, 1, n_head, 128),
+                device=md,
+                dtype=ttnn.bfloat8_b,
+                layout=ttnn.TILE_LAYOUT,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ShardTensor2dMesh(md, dims=(0, None), mesh_shape=(R_, C_)),
+            )
+            self.index_owner[L] = type("Owner", (), dict(ratio=ratio, cs=True, n_head=n_head, k_cache=kc, k_head=kh))()
+
+    def gather(self, rows, mrow):
+        """pool rows (host int64) of mesh row ``mrow`` -> {column: bf16 [n, 512]} (rel7's paged_gather_rows: fp8 -> bf16, exact)"""
+        from models.demos.blackhole.deepseek_v41_flash.tt.paged_ops import paged_gather_rows
+
+        ids = ttnn.from_torch(
+            rows.to(torch.int32).reshape(1, -1),
+            device=self.md,
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(self.md),
+        )
+        out = paged_gather_rows(self.pool.pool, ids)
+        res = {c: _dev(out, mrow, c).reshape(-1, 512).to(torch.bfloat16) for c in range(C_)}
+        ttnn.deallocate(out)
+        ttnn.deallocate(ids)
+        return res
+
+
+def _chunks():
+    return [(lo, min(lo + CHUNK, NTOK)) for lo in range(0, NTOK, CHUNK)]
+
+
+def _run(model, tokens, state, store=None, guard=None, replay=None):
+    """P's chunks [0, NTOK) through LAYERS (the adapter's per-chunk sequence: begin_chunk, embed, layers with the chunk's end,
+    TRACE_SAFE's end_chunk). ``guard`` (pone D7): tracked ids checked after each chunk; ``replay``: rel7's stand-in trace
+    replayed between chunks (as rel7's decode runs between P's chunks)."""
+    from models.demos.deepseek_v41_flash_d_p.tt.settings import settings
+
+    for lo, hi in _chunks():
+        if guard is not None:
+            guard.begin()
+        if store is not None:
+            store.chunk(lo, hi, CHUNK)
+        ids = torch.full((CHUNK,), PAD_ID, dtype=torch.int64)
+        ids[: hi - lo] = tokens[lo:hi]
+        state.note_tokens(ids, lo, hi)
+        model.begin_chunk(ids, lo)
+        h = model.embed(ids, lo)
+        for i in LAYERS:
+            h2 = model.layer(i, h, lo, state, end=hi)
+            model.free(h)
+            h = h2
+        model.free(h)
+        if settings.get("TRACE_SAFE") == "on":
+            model.end_chunk(state)
+        if guard is not None:
+            guard.check(f"chunk [{lo}, {hi})")
+        if replay is not None:
+            replay()
+    model.sync()
+
+
+def _slab_bytes(state):
+    out = {}
+    for L in (2, 8, 14, 20):
+        if L in state.compress:
+            cc = state.compress[L]
+            out[L] = (
+                cc.ckv.to_host(NTOK),
+                cc.index_k.served_bytes(NTOK) if cc.index_k.fp8 else cc.index_k.to_host(NTOK),
+            )
+    return out
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params", [pytest.param((R_, C_), _params(), id=ID)], indirect=["mesh_device", "device_params"]
+)
+@pytest.mark.timeout(7200)
+def test_p_store(mesh_device, device_params, monkeypatch):
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+    from models.demos.deepseek_v41_flash_d_p.tt.model import TtDS41Model
+    from models.demos.deepseek_v41_flash_d_p.tt.runners.adapter import model_path
+    from models.demos.deepseek_v41_flash_d_p.tt.settings import settings
+
+    os.makedirs(OUT, exist_ok=True)
+    res = dict(id=ID, layers=LAYERS, chunk=CHUNK, ntok=NTOK, maxseq=MAXSEQ, user=USER, U=U, ring=RING, mode=MODE)
+    t0 = time.time()
+    from models.demos.deepseek_v41_flash_d_p.tt.experts import expert_cache_dir
+    from models.demos.deepseek_v41_flash_d_p.tt.runners.adapter import bringup_spec
+
+    # (the routed experts' laid-out cache of the spec's art path, as PInProc's adapter loads them: a cold build is ~3 min a layer)
+    model = TtDS41Model(
+        mesh_device, model_path(), LAYERS, max_seq=MAXSEQ, chunk=CHUNK, weight_cache=expert_cache_dir(bringup_spec())
+    )
+    logger.info(
+        f"PSTORE {ID}: P loaded in {time.time() - t0:.1f} s; settings STORE default {settings.table['STORE'].default}"
+    )
+    d = _D(mesh_device)
+    store = PS.PagedPStore(d, chunk_sizes=(CHUNK,))  # (persistent id tables: before any capture)
+    store.warm()  # (every write program built with SKIP ids, nothing written: before any capture)
+    g = torch.Generator().manual_seed(4321)
+    tokens = torch.randint(100, 120000, (NTOK,), generator=g, dtype=torch.int64)
+    mrow, u = USER // U, USER % U
+    ref = None
+    if MODE != "mock":  # ---- run A: P's own slabs only
+        monkeypatch.setenv("DS41_STORE", "slab")
+        settings.refresh()  # (P's load froze the settings: HOST_GLUE snapshot)
+        sa = model.new_state(MAXSEQ)
+        _run(model, tokens, sa)
+        ref = _slab_bytes(sa)
+        sa.free()
+    # ---- run B: the store
+    monkeypatch.setenv("DS41_STORE", "paged")
+    settings.refresh()
+    assert store_api.mode() == "paged", store_api.mode()
+    keys_bf16 = {}
+    if MODE != "mock":
+        orig = store.write_keys
+
+        def write_keys(layer, keys_dev, lo, hi):
+            r = PS.SRC_RATIO[layer]
+            keys_bf16[(layer, lo)] = _dev(keys_dev, 0, 0).reshape(-1, 128)[: hi // r - lo // r].float()
+            return orig(layer, keys_dev, lo, hi)
+
+        store.write_keys = write_keys
+    prev = store_api.install(store)
+    if TRACE:  # (TRACE_SAFE at the state's build: its window caches allocate their persistent carry buffers then)
+        monkeypatch.setenv("DS41_TRACE_SAFE", "on")
+        settings.refresh()
+    sb = model.new_state(MAXSEQ)  # (P's slot state exists before rel7's captures, as the engine caches do)
+    guard = replay = None
+    if TRACE:  # ---- pone D7 gate: a stand-in for rel7's traces, captured after everything persistent exists
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_store import TraceGuard
+
+        if (
+            CSRC == "snapshot"
+        ):  # (the carry hand-off's page copy built before the capture; it writes the store's own buffer)
+            store_api.snapshot_carry(sb.window[LAYERS[0]], 0, store.carry_buf, warm=True)
+        x_in = ttnn.from_torch(
+            torch.ones(1, 1, 32, 32), device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT
+        )
+        y_w = ttnn.multiply(
+            ttnn.add(x_in, x_in), 0.5
+        )  # (warm the stand-in's programs: no program build inside a capture)
+        ttnn.deallocate(y_w)
+        model.sync()
+        tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+        y_tr = ttnn.multiply(ttnn.add(x_in, x_in), 0.5)
+        ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
+        guard = TraceGuard(mesh_device, [tid], strict=False)  # (every leak listed: the gate fails at the end)
+        n_replays, replay_errors = [0], []
+
+        def replay():
+            try:  # (the tracker's execute_trace wrapper raises on a live unsafe buffer: recorded, the run goes on)
+                ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=False)
+                n_replays[0] += 1
+            except RuntimeError as e:
+                replay_errors.append(str(e)[:2000])
+                with open(os.path.join(OUT, f"pstore_replay_refused_{len(replay_errors)}.txt"), "w") as fh:
+                    fh.write(
+                        str(e)
+                    )  # (TRACEBACKS=1: allocation stacks + the tracker's Python referrer analysis, in full)
+                logger.info(f"PSTORE {ID}: replay refused (full message follows)\n{e}")
+
+    store.bind(USER, None, 0, NTOK)
+    t1 = time.time()
+    _run(model, tokens, sb, store=store, guard=guard, replay=replay)
+    carries = {}
+    cdiag = (
+        []
+    )  # (trace mode: the carry(cap) leak of g1_t2, per layer: which path, what stays alive, which dealloc left its tensor)
+    spy_log = []
+    if guard is not None:
+        from models.demos.deepseek_v41_flash_d_p.tt import attention as _att
+        from models.demos.deepseek_v41_flash_d_p.tt import ccl as _ccl
+
+        _orig_dealloc = _att.dealloc
+
+        def _spy(t):
+            was = t.is_allocated()
+            addr = t.buffer_address() if was else None
+            _orig_dealloc(t)
+            spy_log.append((addr, was, t.is_allocated(), id(t) in _ccl._KEEP, addr in _ccl._PINNED))
+
+        monkeypatch.setattr(_att, "dealloc", _spy)
+        guard.begin()
+    for L in LAYERS:
+        wc = sb.window[L]
+        if guard is not None:
+            tail = getattr(wc, "_tail", None)
+            d0, n0 = guard.snapshot(), len(spy_log)
+            path = dict(
+                L=L,
+                keep=wc.keep,
+                ring=wc.ring is not None,
+                tail0=None if tail is None else tail[0],
+                tail_keep=tail is not None and tail[1] is wc._keep_buf,
+                pending=getattr(wc, "_pending", None) is not None,
+            )
+        c = store_api.snapshot_carry(wc, NTOK, store.carry_buf) if CSRC == "snapshot" else wc.carry(NTOK)
+        if guard is not None:
+            d1 = guard.snapshot()
+            path["alive_after_carry"] = sorted(set(d1[tid]) - set(d0[tid]))
+            path["c_addr"] = c.buffer_address() if c.is_allocated() else None
+        if MODE != "mock":
+            x = _dev(c, 0, 0).reshape(128, 512).to(torch.bfloat16)
+            if CSRC == "snapshot":  # (natural order: row i = position NTOK - 128 + i, at snapshot row p % 128)
+                x = x[torch.arange(NTOK - 128, NTOK) % 128]
+            carries[L] = x
+        store.put_carry(L, c, NTOK, order="snapshot" if CSRC == "snapshot" else "natural")
+        if CSRC != "snapshot" and c is not wc.tables.zero_carry and c.is_allocated():
+            ttnn.deallocate(c)
+        if guard is not None:
+            import gc
+
+            gc.collect()
+            d2 = guard.snapshot()
+            path["alive_after_free"] = sorted(set(d2[tid]) - set(d0[tid]))
+            path["c_freed"] = not c.is_allocated()
+            path["deallocs"] = len(spy_log) - n0
+            path["dealloc_kept"] = [
+                x for x in spy_log[n0:] if x[1] and x[2]
+            ]  # (addr, was, still allocated, in _KEEP, in _PINNED)
+            cdiag.append(path)
+            logger.info(f"PSTORE {ID}: carry diag {path}")
+    if guard is not None:
+        res["carry_diag"] = cdiag
+        res["pinned"] = sorted(_ccl._PINNED)
+        guard.check("carries")
+        replay()
+        model.sync()
+        res["trace"] = dict(
+            tracker_checks=guard.checks,
+            leaks=sum(len(x[2]) for x in guard.leaks),
+            leak_detail=[(lab, {str(k): v[:2500] for k, v in ids.items()}) for lab, _t, ids in guard.leaks][:20],
+            replays=n_replays[0],
+            replay_errors=replay_errors[:3],
+            trace_safe="on",
+        )
+        logger.info(f"PSTORE {ID}: trace guard {res['trace']}")
+        # (hypothesis of g1_t3: a buffer a program build leaves (its binary), not a tensor, is what stays tracked when a program
+        # is first built after the capture. Probe, after the last replay and outside the gate: a never-built op twice)
+        probe = {}
+        for rep in ("first", "second"):
+            guard.begin()
+            xp = ttnn.from_torch(
+                torch.ones(1, 1, 64, 96), device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT
+            )
+            yp = ttnn.exp(xp)
+            ttnn.deallocate(yp)
+            ttnn.deallocate(xp)
+            found = guard.check(f"probe {rep}: ttnn.exp of a new shape after the capture, outputs freed")
+            probe[rep] = {str(k): v[:300] for _l, _t, ids in found for k, v in ids.items()}
+        res["probe_new_program"] = probe
+        logger.info(f"PSTORE {ID}: probe {probe}")
+    model.sync()
+    if (
+        CSRC == "snapshot" and MODE != "mock"
+    ):  # (the snapshot's rows == the ring path's, natural order; after the last replay)
+        eq = {}
+        for L in LAYERS:
+            c = sb.window[L].carry(NTOK)
+            eq[L] = bool(torch.equal(_dev(c, 0, 0).reshape(128, 512).to(torch.bfloat16), carries[L]))
+            if c is not sb.window[L].tables.zero_carry and c.is_allocated():
+                ttnn.deallocate(c)
+        res["carry_snapshot_eq_ring"] = eq
+        ok_carry_src = all(eq.values())
+    else:
+        ok_carry_src = True
+    res["run_b_s"] = round(time.time() - t1, 2)
+    res["store"] = store.finish()
+    store_api.install(prev)
+    srcs = [L for L in (2, 8, 14, 20) if L in LAYERS]
+    nch = len(_chunks())
+    assert res["store"]["latent_writes"] == len(srcs) * nch and res["store"]["key_writes"] == len(srcs) * nch, res[
+        "store"
+    ]
+    logger.info(f"PSTORE {ID}: run B done ({res['run_b_s']} s), store {res['store']}")
+    if MODE == "mock":
+        logger.info(f"PSTORE_RESULT {ID}: BUILD_OK (mock: every program of P + the store built and enqueued)")
+        json.dump(res, open(os.path.join(OUT, f"pstore_{ID}.json"), "w"), indent=1)
+        return
+    got = _slab_bytes(sb)
+    ok = True
+    # ---- P unchanged by the store (run A == run B, P's own served bytes)
+    res["p_slab_equal"] = {
+        L: bool(torch.equal(ref[L][0], got[L][0]) and torch.equal(ref[L][1], got[L][1])) for L in ref
+    }
+    ok &= all(res["p_slab_equal"].values())
+    # ---- latents: pool == host fp8 of P's slab rows, bit-equal, every column of the user's mesh row
+    lat = {}
+    for L in sorted(ref):
+        r = PS.SRC_RATIO[L]
+        e = torch.arange(NTOK // r)
+        rows = d.pool.phys_rows(USER, L, e)
+        want = _fp8_of_bf16(got[L][0][: e.numel()].to(torch.bfloat16))
+        cols = d.gather(rows, mrow)
+        eq = [bool(torch.equal(cols[c].view(torch.int16), want.view(torch.int16))) for c in range(C_)]
+        nbad = int((cols[0].view(torch.int16) != want.view(torch.int16)).sum())
+        lat[L] = dict(entries=int(e.numel()), bit_equal_cols=sum(eq), mismatched_values_col0=nbad)
+        ok &= all(eq)
+    res["latents"] = lat
+    # ---- keys
+    fmt = os.environ.get("PONE_STORE_KEYS", "fp4")
+    keys = {}
+    for L, ix in d.index_owner.items():
+        r = ix.ratio
+        E = NTOK // r
+        nat = torch.cat([keys_bf16[(L, lo)] for lo, _ in _chunks()])[:E]
+        emu = _fp4_ref(nat) if fmt == "fp4" else nat
+        zc = got[L][1]  # served fp8 rows (uint8 [.., 192])
+        from models.demos.deepseek_v41_flash_d_p.tt.compressor import fp8_rows_decode
+
+        zcv = fp8_rows_decode(zc)[:E].float()
+        kc = {c: _dev(ix.k_cache, mrow, c).float() for c in range(C_)}  # [U, 1, nl, 128]
+        dev = torch.zeros(E, 128)
+        for c in range(C_):
+            nc = -(-(E - c) // C_)
+            dev[c::C_] = kc[c][u, 0, :nc]
+        kh = _dev(ix.k_head, mrow, 0).float()
+        m = min(E, ix.n_head)
+        head_eq = bool(torch.equal(kh[u, 0, :m], dev[:m]))
+        others_zero = all(bool((kc[c][[x for x in range(U) if x != u]] == 0).all()) for c in range(C_))
+        other_rows_zero = all(bool((_dev(ix.k_cache, rr, 0).float() == 0).all()) for rr in range(R_) if rr != mrow)
+        keys[L] = dict(
+            entries=E,
+            pcc_vs_format=round(_pcc(dev, emu), 6),
+            exact_frac_vs_format=round(float((dev == emu).float().mean()), 6),
+            max_abs_vs_format=float((dev - emu).abs().max()),
+            pcc_vs_zc=round(_pcc(dev, zcv), 6),
+            pcc_format_vs_zc=round(_pcc(emu, zcv), 6),
+            head_entries=m,
+            head_equals_slab=head_eq,
+            other_users_zero=others_zero,
+            other_rows_zero=other_rows_zero,
+        )
+        ok &= keys[L]["pcc_vs_format"] >= 0.999 and head_eq and others_zero and other_rows_zero
+        if fmt == "bf16":
+            ok &= keys[L]["pcc_vs_zc"] >= 0.999
+    res["keys"] = keys
+    # ---- rings
+    rings = {}
+    for L, x in carries.items():
+        base = d.pool.ring_base(L) + u * RING
+        cols = d.gather(torch.arange(base, base + RING), mrow)
+        want = torch.zeros(RING, 512, dtype=torch.bfloat16)
+        for i, p in enumerate(range(NTOK - 128, NTOK)):
+            if p >= 0:
+                want[p % RING] = x[i]
+        want = _fp8_of_bf16(want)
+        eq = sum(bool(torch.equal(cols[c].view(torch.int16), want.view(torch.int16))) for c in range(C_))
+        rings[L] = eq
+        ok &= eq == C_
+    res["rings_bit_equal_cols"] = rings
+    # ---- ST-2 views (tt/p_views.py, common to every D1 option): KVView raw fp8 rows == the pool's bytes of the user's entries
+    # (host fp8 of P's rows), KeyView == the keys read from the slabs above (natural order); on the user's mesh row
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+    from models.demos.deepseek_v41_flash_d_p.tt import ccl as pccl
+    from models.demos.deepseek_v41_flash_d_p.tt.common import SP_AXIS, TP_AXIS
+
+    store.bind(USER, None, 0, NTOK)  # (the views read the bound user's pages)
+    kvv = PV.KVView(store, max_rows={1: MAXSEQ, 2: MAXSEQ // 2}, step=1024)
+    kyv = PV.KeyView(
+        store,
+        lambda t, dim, axis: pccl.all_gather(t, dim, TP_AXIS if axis == 1 else SP_AXIS),
+        max_entries=MAXSEQ,
+        step=2048,
+    )
+    views = {}
+    for L in sorted(ref):
+        r = PS.SRC_RATIO[L]
+        E = NTOK // r
+        out, nb = kvv.build(L, E)
+        want8 = _fp8_bytes_host(got[L][0][:E].to(torch.bfloat16))
+        got8 = _fp8_dev_bytes(mesh_device, out, mrow)[: E * 512].reshape(E, 512)
+        v = dict(kv_rows=E, kv_bit_equal=bool(torch.equal(got8, want8)))
+        if L in d.index_owner:
+            ix = d.index_owner[L]
+            kc = {c: _dev(ix.k_cache, mrow, c).float() for c in range(C_)}
+            nat = torch.zeros(E, 128)
+            for c in range(C_):
+                nc = -(-(E - c) // C_)
+                nat[c::C_] = kc[c][u, 0, :nc]
+            for nn in (E, min(E, int(ix.n_head) - 32)):
+                kt = kyv.build(L, nn)
+                v[f"key_view_{nn}_equal"] = bool(torch.equal(_dev(kt, mrow, 0).float().reshape(-1, 128)[:nn], nat[:nn]))
+                ttnn.deallocate(kt)
+        views[L] = v
+        ok &= all(x for k, x in v.items() if k != "kv_rows")
+    store.finish()
+    kvv.free()
+    kyv.free()
+    res["views"] = views
+    sb.free()
+    # ---- latency (user rule 2026-12-03): PSTORE_REPS (>= 3) reps of each mode, PIPELINED (no per-chunk sync, one sync at the end of the
+    # request), wall ms a chunk = request wall / chunks; a fresh state each rep, the store re-bound (no key capture: the timed path)
+    store.write_keys = orig
+    reps = max(3, int(os.environ.get("PSTORE_REPS", "3")))
+    lat_ms = {"slab": [], "paged": []}
+    for _ in range(reps):
+        for mode in ("slab", "paged"):
+            monkeypatch.setenv("DS41_STORE", mode)
+            settings.refresh()
+            st_ = model.new_state(MAXSEQ)
+            if mode == "paged":
+                store_api.install(store)
+                store.bind(USER, None, 0, NTOK)
+            model.sync()
+            t = time.perf_counter()
+            _run(model, tokens, st_, store=store if mode == "paged" else None)  # (ends with model.sync())
+            lat_ms[mode].append(1e3 * (time.perf_counter() - t) / len(_chunks()))
+            if mode == "paged":
+                store.finish()
+                store_api.install(None)
+            st_.free()
+    med = {k: round(sorted(v)[len(v) // 2], 2) for k, v in lat_ms.items()}
+    res["latency_ms_per_chunk_pipelined"] = dict(
+        median=med, reps={k: [round(x, 2) for x in v] for k, v in lat_ms.items()}
+    )
+    res["store_overhead_pct"] = round(100.0 * (med["paged"] - med["slab"]) / med["slab"], 2)
+    ok &= ok_carry_src
+    if TRACE:
+        ok &= res["trace"]["leaks"] == 0 and not res["trace"]["replay_errors"]
+    res["ok"] = bool(ok)
+    json.dump(res, open(os.path.join(OUT, f"pstore_{ID}.json"), "w"), indent=1, default=str)
+    logger.info(f"PSTORE_RESULT {ID}: ok={ok} {json.dumps(res, default=str)}")
+    store.free()
+    assert ok, res
+
+
+# ==================================================================================================== G1b: per-chunk cost in the in-process driver
+TUSER = int(os.environ.get("PSTORE_TUSER", "7"))
+TMAXSEQ = int(os.environ.get("PSTORE_TMAXSEQ", "1044480"))
+IDS_DIR = os.environ.get("P7_IDS_DIR", "/mnt/tt-data/ssinghal/dsv4-logs/program/relpf/p7demo/prompts/ids")
+GEOM = os.environ.get("P7_GEOM", "/mnt/tt-data/ssinghal/dsv4-logs/program/relpf/p7demo/prompts/geometry_b8.json")
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [pytest.param((R_, C_), _params(), id=f"time-{R_}x{C_}")],
+    indirect=["mesh_device", "device_params"],
+)
+@pytest.mark.timeout(7200)
+def test_p_store_time(mesh_device, device_params, monkeypatch):
+    """PInProc (P7_P_LAYERS, default 21 under DS41_DECODER_SKIP=decode) on prompt u<PSTORE_TUSER> at cap = floor512(n - 2560), one boot:
+    'store' = prefill_store (DS41_STORE=paged: the store's writes, no export, no per-chunk sync, ids from the request), 'noexp' = today's driver
+    with P7_P_NOEXPORT=1 + ids from the request (audit-p H1 'both' = 73.1 ms/chunk [M]): the difference is the store's per-chunk cost.
+    The rel7 side is standalone (pool + production-layout key slabs at TMAXSEQ, one user); P7_P_PASSES-like order store, noexp, store.
+    """
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.deepseek_v41_flash_d_p.tt.settings import settings
+    from pf_two_node.p7_inproc import PInProc
+
+    monkeypatch.setenv("DS41_STORE", "paged")
+    monkeypatch.setenv("PONE_IDS_CALLER", "1")
+    os.makedirs(OUT, exist_ok=True)
+    ids = np.load(os.path.join(IDS_DIR, f"u{TUSER}.npy")).astype(np.int64)
+    cap = max((ids.size - 2560) // 512 * 512, 512)
+    geom = json.load(open(GEOM))
+    P = PInProc(mesh_device, nslot=1, max_seq=TMAXSEQ)
+    settings.refresh()
+    d = _D(mesh_device, maxseq=TMAXSEQ, layers=list(range(P.n_layers)), head_pos=32768, pages=-(-(cap + 256) // 128))
+    store = PS.PagedPStore(d, chunk_sizes=(P.chunk,))
+    store.warm()
+    res = dict(user=TUSER, n=int(ids.size), cap=cap, chunk=P.chunk, layers=P.n_layers, passes={})
+    warm = min(cap, 3 * P.chunk)
+    t = P.prefill_store(7399, ids[: warm + 1], warm, store, user=USER)
+    logger.info(f"PSTORE_TIME warm-up {t}")
+    # (user rule 2026-12-03: median of >= 3 reps; pipelined = no per-chunk sync (compute_s / chunks, one sync after the chunks), synced =
+    #  P7_P_CHUNK_TIMES=1 (a sync after every chunk: the chunk's device time alone, median over the chunks of a rep))
+    reps = max(3, int(os.environ.get("PSTORE_REPS", "3")))
+    boot_ts = os.environ.get("DS41_TRACE_SAFE", "off")
+    res["trace_safe_boot"] = boot_ts
+    # store = the defaults (PONE_STORE_KEY_IDS=static, PONE_STORE_EMB_TILE=1, 64 scatter cores); store_max = scatter on the whole grid;
+    # store_old = the key path before (exact key ids uploaded a chunk, RM embedding + to_layout), same boot
+    order = [
+        (n, r_)
+        for r_ in range(reps)
+        for n in (
+            "store",
+            "noexp",
+            "store_max",
+            "store_old",
+            "store_ts",
+            "store_nokeys",
+            "store_nolat",
+            "store_cast",
+            "store_lut",
+        )
+    ]
+    order += [(n, r_) for r_ in range(reps) for n in ("store_synced", "noexp_synced")]
+    for name0, rep in order:
+        name = f"{name0}#{rep}"
+        synced = name0.endswith("_synced")
+        if synced:
+            monkeypatch.setenv("P7_P_CHUNK_TIMES", "1")
+        else:
+            monkeypatch.delenv("P7_P_CHUNK_TIMES", raising=False)
+        monkeypatch.setenv("PONE_STORE_SCATTER_CORES", "max" if name0 == "store_max" else "64")
+        monkeypatch.setenv("PONE_STORE_KEY_IDS", "refresh" if name0 == "store_old" else "static")
+        monkeypatch.setenv("PONE_STORE_EMB_TILE", "0" if name0 == "store_old" else "1")
+        # (TRACE_SAFE: the boot's value (DS41_TRACE_SAFE at the state build, its keep buffers allocated then); store_ts flips it)
+        flip = {"on": "off", "off": "on"}[boot_ts]
+        monkeypatch.setenv(
+            "PONE_STORE_SKIP", {"store_nokeys": "keys", "store_nolat": "latents"}.get(name0, "")
+        )  # (timing split)
+        monkeypatch.setenv(
+            "PONE_STORE_LAT_CAST", os.environ.get("PSTORE_CAST", "rm") if name0 == "store_cast" else "off"
+        )
+        monkeypatch.setenv(
+            "PONE_STORE_LAT_KERNEL", "lut" if name0 == "store_lut" else os.environ.get("PSTORE_LAT_KERNEL", "stock")
+        )
+        monkeypatch.setenv("DS41_TRACE_SAFE", flip if name0 == "store_ts" else boot_ts)
+        settings.refresh()
+        if name0.startswith("noexp"):
+            monkeypatch.setenv("DS41_STORE", "slab")
+            monkeypatch.setenv("P7_P_NOEXPORT", "1")
+            settings.refresh()
+            tm = P.prefill(7400, ids[: cap + 1], cap, lambda fr: None, geom, slot=0)
+            monkeypatch.setenv("DS41_STORE", "paged")
+            monkeypatch.delenv("P7_P_NOEXPORT")
+            settings.refresh()
+        else:
+            try:
+                tm = P.prefill_store(7400, ids[: cap + 1], cap, store, user=USER)
+            except Exception as e:  # noqa: BLE001 - (store_cast: a cast the op refuses is a result)
+                if name0 != "store_cast":
+                    raise
+                res.setdefault("errors", {})[name] = f"{type(e).__name__}: {str(e)[:300]}"
+                logger.info(f"PSTORE_TIME {name}: FAILED {res['errors'][name]}")
+                continue
+        if synced:
+            cm = sorted(tm["chunk_ms"])
+            tm["ms_per_chunk"] = round(cm[len(cm) // 2], 2)  # (median chunk, synced)
+        else:
+            tm["ms_per_chunk"] = round(1e3 * tm["compute_s"] / tm["chunks"], 2)
+        res["passes"][name] = tm
+        logger.info(f"PSTORE_TIME {name}: {tm}")
+    meds = {}
+    for name0 in (
+        "store",
+        "noexp",
+        "store_max",
+        "store_old",
+        "store_ts",
+        "store_nokeys",
+        "store_nolat",
+        "store_cast",
+        "store_lut",
+        "store_synced",
+        "noexp_synced",
+    ):
+        got_ = [
+            res["passes"][f"{name0}#{r_}"]["ms_per_chunk"] for r_ in range(reps) if f"{name0}#{r_}" in res["passes"]
+        ]
+        if not got_:
+            continue
+        v = sorted(got_)
+        meds[name0] = dict(median=v[len(v) // 2], reps=v)
+    res["median_ms_per_chunk"] = meds
+    json.dump(res, open(os.path.join(OUT, f"pstore_time_u{TUSER}.json"), "w"), indent=1, default=str)
+    res_s = json.dumps({k: v["median"] for k, v in meds.items()})
+    logger.info(f"PSTORE_TIME_RESULT {res_s} chunks {res['passes']['store#0']['chunks']}")
+    store.free()

@@ -65,7 +65,8 @@ import torch
 
 import ttnn
 
-from . import ccl, chunk_scalars, cores, history_gather, host_alloc, index_keys
+from . import tail_api  # (pone Ph3)
+from . import ccl, chunk_scalars, cores, history_gather, host_alloc, index_keys, store_api
 from . import mm_configs as mm
 from .ccl import dealloc
 from .common import DRAM, SP_AXIS, TP_AXIS, attn_compute_config, bf16_activations, cast, tp_sum
@@ -519,6 +520,7 @@ class TtServedRows:
         self.k_served = fp8 and index_k_source() == "served"
         self.key_layer = layer
         self.serial = index_keys.new_serial()
+        self.store_role = None  # pone ST-1 (STORE=paged): ("latents" | "keys", KV source), set by TtCompressCaches
         if fp8:  # P.39: the served 192-byte rows (the engine's slab or an own tensor), the bf16 compute copy as slab
             self.served = slab if slab is not None else self._own_fp8(dedup)
             self.mirrors = [m if m is not None else self._own_fp8(dedup) for m in (mirrors or [])]
@@ -744,6 +746,8 @@ class TtServedRows:
         self._put(slab, start, end)
         if self.table is not None and table:  # STATIC_TABLES=on (P.21): the same rows into the table, natural order
             self.table.append(rows_rm, start // self.ratio)
+        if self.store_role is not None:  # pone ST-1, STORE=paged: the same natural rows to the store (tt/store_api.py)
+            store_api.publish(self.store_role, rows_rm, start, end)
         view = slab.buffer_address() == rows.buffer_address()  # a reshape may return a view (K-1, DS41-52)
         dealloc(rows)
         if not view:
@@ -757,6 +761,8 @@ class TtServedRows:
         g = self.geo
         assert start % g.chunk == 0 and start < end <= start + g.chunk and end <= self.max_seq, (start, end)
         assert rows_rm.shape[-2] == g.w // self.ratio and rows_rm.shape[-1] == self.width, rows_rm.shape
+        # (pone ST-1: the store takes natural rows; this path has only the SP row's own block)
+        assert self.store_role is None or store_api.mode() != "paged", "STORE=paged needs CKV_PACK_BEFORE_GATHER=off"
         self._put(rows_rm, start, end)
 
     # ------------------------------------------------------------------ harness / serving boundary (host)
@@ -886,6 +892,8 @@ class TtCompressCaches:
             mirrors=list(mirrors or []) if fp8 else None,
             layer=layer,  # (P.76, INDEX_K_SOURCE=served: the decoded-key buffer of this source)
         )
+        if layer is not None:  # pone ST-1 (STORE=paged): what each cache publishes to the store (tt/store_api.py)
+            self.ckv.store_role, self.index_k.store_role = ("latents", int(layer)), ("keys", int(layer))
 
     def by_config(self) -> dict:
         return {self.names[0]: self.ckv, self.names[1]: self.index_k}
@@ -944,6 +952,7 @@ class TtCompressor:
         self.k_norm = TtDistributedRmsNorm(mesh, w["k_norm"].float()[permk], cfg.eps, split=False, dtype=kdt)
         self.glue_partial = indexer_glue() and settings.get("HC_TP_SUM") == "gather_add"  # P.16 (tt/ccl.tp_sum)
         self.pool_site = None  # TINY_KERNELS (P.24): pair_pool's load-time output site (tt/host_alloc.reserve_forks)
+        self.layer = None  # (pone Ph3: the KV source's layer id, set by the block; tail_api.proj_rows)
 
     def _mm(self, a: ttnn.Tensor, b: ttnn.Tensor, dtype=ttnn.float32) -> ttnn.Tensor:
         return mm.linear(a, b, site="compressor", dtype=dtype, compute_kernel_config=self.ckc, memory_config=DRAM)
@@ -1008,6 +1017,8 @@ class TtCompressor:
             part = self._mm(x, self.proj_w, dtype=pdt)
             p = tp_sum(self.mesh, part)
             dealloc(part)
+        if tail_api._sink is not None:  # pone Ph3: prev_cs = the projection row of the prompt's last token
+            tail_api.proj_rows(self.layer, p, start)
         if r > 1:
             pooled = self._pool(p)
             dealloc(p)

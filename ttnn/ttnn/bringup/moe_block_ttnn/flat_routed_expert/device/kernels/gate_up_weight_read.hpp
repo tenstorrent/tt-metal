@@ -10,20 +10,21 @@
 // (gate_up_core_reader.cpp) and the compute publish blocks by that count.
 //
 // Runtime args (kGateUpReadArgs from the index init takes): 0 gate/up weights address (bank-local), 1 bank id, 2 this
-// core's first block in the bank (slot region + block j), 3 chunk bytes (RG blocks), 4 landing ring address
+// core's first block in the bank (slot region + block j), 3 chunk bytes (RG blocks: a K-block's stride), 4 landing ring
+// address, 5 an expert's stride (the plan's layout: PER_E chunks; ring_source: rel7's rows a bank holds per expert)
 #pragma once
 #include <stdint.h>
 #include "../../../common/kernels/moe_block_args.hpp"
 #include "api/dataflow/dataflow_api.h"
 #include "flat_options.hpp"
 
-constexpr uint32_t kGateUpReadArgs = 5;
+constexpr uint32_t kGateUpReadArgs = 6;
 constexpr uint32_t kGateUpReadFirstTrid = 8;  // (x forwarding writes use ids 1..; the h writes id 0)
 
 // The loads list a BRISC hands its NCRISC: [loads, load l's expert | region << 8 ..] in the NCRISC's half of CB 7,
 // then the local semaphore flat_options::gate_up_mailbox_sem set (zero at launch)
 struct GateUpWeightReads {
-    uint32_t base = 0, bank = 0, chunk = 0, block_bytes = 0, per_e = 0, land = 0, depth = 1;
+    uint32_t base = 0, bank = 0, chunk = 0, block_bytes = 0, per_e = 0, land = 0, depth = 1, expert_stride = 0;
     uint32_t total = 0, issued = 0, done = 0, issue_trid = 0, retire_trid = 0, l = 0, load_chunk = 0;
     // a block read as PIECES reads of block_bytes / PIECES (DEPTH counts pieces in flight); issued / done count pieces,
     // piece_index the next piece of the block being issued
@@ -46,6 +47,7 @@ struct GateUpWeightReads {
         bank = moe_block_args::arg(first_arg + 1);
         chunk = moe_block_args::arg(first_arg + 3);
         land = moe_block_args::arg(first_arg + 4);
+        expert_stride = moe_block_args::arg(first_arg + 5);
         block_bytes = blk_bytes;
         per_e = per_e_;
         depth = depth_;
@@ -61,7 +63,8 @@ struct GateUpWeightReads {
     bool step() {
         while (issued < total && issued - done < depth && *grant >= issued / pieces + 1) {
             const uint32_t v = loads[l];
-            const uint32_t src = base + ((v & 0xFF) * per_e + load_chunk) * chunk + piece_index * pbytes;
+            // (expert e's K-block c at e x the expert stride + c x the chunk: PER_E x chunk the plan's own layout)
+            const uint32_t src = base + (v & 0xFF) * expert_stride + load_chunk * chunk + piece_index * pbytes;
             const uint32_t dst = land + (((v >> 8) & 0xFF) * per_e + load_chunk) * block_bytes + piece_index * pbytes;
             noc_async_read_set_trid(kGateUpReadFirstTrid + issue_trid);
             noc_async_read(get_noc_addr_from_bank_id<true>(bank, src), dst, pbytes);

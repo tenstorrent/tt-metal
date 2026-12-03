@@ -89,6 +89,25 @@ FORCE_INLINE uint32_t weight_block_in_region(uint32_t block, uint32_t ring_slot)
            block_tiles;
 }
 
+// (bring-up, pone share: flat_options::ring_source) rel7's w2 read in place: this core's y columns are two ring cores'
+// streams of 4 hidden tiles; a weight block holds k_tiles_per_block stored rows of stream 0, then of stream 1, each row
+// 4 tiles of one K (intermediate) tile in the stream's own (ring-rotated) K order: stored row r of stream s multiplies
+// h tile ring_k[s][r] (runtime args: a byte a row, 4 a word, stream 0's words then stream 1's)
+constexpr bool ring = flat_options::ring_source != 0;
+constexpr uint32_t ring_stream_columns = 4;
+uint8_t ring_k[2][ring ? k_tiles : 1];
+
+void load_ring_k() {
+    if constexpr (ring) {
+        constexpr uint32_t words = (k_tiles + 3) / 4;
+        for (uint32_t stream = 0; stream < 2; ++stream) {
+            for (uint32_t r = 0; r < k_tiles; ++r) {
+                ring_k[stream][r] = (get_arg_val<uint32_t>(stream * words + r / 4) >> (8 * (r % 4))) & 0xFF;
+            }
+        }
+    }
+}
+
 template <bool row_major_y>
 void compute_schedule() {
     // y columns per pass (DST holds dest_tiles outputs; the K loop runs once per pass over the same h and weights).
@@ -96,9 +115,12 @@ void compute_schedule() {
     constexpr uint32_t pass_columns =
         row_major_y ? largest_divisor(columns, dest_tiles) : (columns < dest_tiles ? columns : dest_tiles);
     static_assert(!row_major_y || columns % pass_columns == 0);
+    // (ring_source: both streams' 8 columns in DST at once, each stream's matmuls 4 columns wide)
+    static_assert(!ring || (columns == 2 * ring_stream_columns && pass_columns == columns));
+    load_ring_k();
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(h_cb, weight_cb, out_cb);
-    matmul_block_init(h_cb, weight_cb, kWT, pass_columns, 1, in0_block_k_tiles);
+    matmul_block_init(h_cb, weight_cb, kWT, ring ? ring_stream_columns : pass_columns, 1, in0_block_k_tiles);
     if constexpr (row_major_y) {
         pack_untilize_dest_init<pass_columns, columns>(out_cb);
     }
@@ -148,16 +170,33 @@ void compute_schedule() {
                                                             load * blocks_per_expert + block, region_first_slot + block)
                                                       : weight_block(entry * blocks_per_expert + block);
                     }
-                    matmul_block(
-                        h_cb,
-                        weight_cb,
-                        row + k * row_tiles,
-                        block_offset + (k % k_tiles_per_block) * columns + first_column,
-                        0,
-                        kWT,
-                        width,
-                        1,
-                        in0_block_k_tiles);
+                    if constexpr (ring) {
+                        // stored row k of each stream: stream s's 4 columns into DST tiles 4 s ..
+                        constexpr uint32_t stream_tiles = k_tiles_per_block * ring_stream_columns;
+                        for (uint32_t stream = 0; stream < 2; ++stream) {
+                            matmul_block(
+                                h_cb,
+                                weight_cb,
+                                row + ring_k[stream][k] * row_tiles,
+                                block_offset + stream * stream_tiles + (k % k_tiles_per_block) * ring_stream_columns,
+                                stream * ring_stream_columns,
+                                kWT,
+                                ring_stream_columns,
+                                1,
+                                in0_block_k_tiles);
+                        }
+                    } else {
+                        matmul_block(
+                            h_cb,
+                            weight_cb,
+                            row + k * row_tiles,
+                            block_offset + (k % k_tiles_per_block) * columns + first_column,
+                            0,
+                            kWT,
+                            width,
+                            1,
+                            in0_block_k_tiles);
+                    }
                     // the weights' last row (final column pass): each block goes as soon as it is used, so the next
                     // expert's blocks stream into the ring while this row still runs
                     if (frees_weights && last_pass && row == rows - 1 &&

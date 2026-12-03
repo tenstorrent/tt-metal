@@ -16,7 +16,9 @@
 #include <map>
 #include <string>
 
+#include <fmt/ranges.h>
 #include <tt-metalium/circular_buffer.hpp>
+#include <tt-metalium/core_coord.hpp>
 #include <tt-metalium/host_api.hpp>
 #include <tt-metalium/mesh_device.hpp>
 #include <tt-metalium/tt_backend_api_types.hpp>
@@ -244,8 +246,7 @@ FlatProgramHandles add_flat_routed_expert_program(
     const uint32_t nreg_gu = p.gate_up_weight_ring_blocks / p.gate_up_k_blocks;
     bool dn_reg = pin != 0;
     for (uint32_t d = 0; d < down_core_count && dn_reg; ++d) {
-        const uint32_t down_k_tiles =
-            FlatRoutedExpertPlan::down_k_block_tiles(p.down_columns_per_core[d], intermediate_tiles);
+        const uint32_t down_k_tiles = p.down_k_tiles(p.down_columns_per_core[d]);
         dn_reg =
             static_cast<uint32_t>(std::nearbyint(p.down_weight_ring_experts * (intermediate_tiles / down_k_tiles))) ==
             nreg_gu * (intermediate_tiles / down_k_tiles);
@@ -315,6 +316,70 @@ FlatProgramHandles add_flat_routed_expert_program(
     options["combine_writer_index_arg"] = 0;  // (the y writers', running with the combine)
     options["combine_report_arg"] = 0;
     options["combine_handoff_arg"] = 0;
+    // (bring-up, pone share: FlatLayoutOptions.ring_source) rel7's ring tensors read in place: the ring's cores, w2's
+    // stored rows per (ring core, expert); 0 off
+    const uint32_t rs = p.ring_source;
+    options["ring_source"] = rs;
+    options["ring_w2_rows"] = rs ? p.ring_w2_rows_per_expert : 0u;
+    // the bank each weight shard sits in (ring_source): the tensor's shard grid in its orientation (a DRAM shard core's
+    // x is its bank); a gate/up weight slot r reads the shard in bank r
+    std::vector<uint32_t> gu_shard_bank, gu_bank_shard, dn_shard_bank;
+    if (rs) {
+        auto shard_banks = [&](const Tensor& w, uint32_t shard_rows, const char* name) {
+            const auto& mc = w.memory_config();
+            TT_FATAL(
+                w.dtype() == tt::tt_metal::DataType::BFLOAT4_B && w.layout() == tt::tt_metal::Layout::TILE &&
+                    mc.buffer_type() == BufferType::DRAM && mc.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED &&
+                    mc.shard_spec().has_value(),
+                "flat_routed_expert ring_source: {} must be rel7's bfp4 TILE tensor HEIGHT_SHARDED over the DRAM banks",
+                name);
+            const auto& spec = *mc.shard_spec();
+            TT_FATAL(
+                spec.shape[0] == shard_rows && spec.shape[1] == 4 * 32,
+                "flat_routed_expert ring_source: {} shards [{}, {}], want [{}, 128] (L 1, {} experts a chip)",
+                name,
+                spec.shape[0],
+                spec.shape[1],
+                shard_rows,
+                E);
+            const auto cores = corerange_to_cores(
+                spec.grid, std::nullopt, spec.orientation == tt::tt_metal::ShardOrientation::ROW_MAJOR);
+            TT_FATAL(
+                cores.size() == banks,
+                "flat_routed_expert ring_source: {} in {} shards, {} banks",
+                name,
+                cores.size(),
+                banks);
+            std::vector<uint32_t> out;
+            for (const auto& c : cores) {
+                TT_FATAL(c.y == 0 && c.x < banks, "flat_routed_expert ring_source: {} shard core {}", name, c.str());
+                out.push_back(static_cast<uint32_t>(c.x));
+            }
+            return out;
+        };
+        gu_shard_bank = shard_banks(t.gate_up_weights, E * p.ring_bank_rows_per_expert * 32, "gate_up_weights");
+        dn_shard_bank =
+            shard_banks(t.down_weights, p.ring_cores_per_bank * E * p.ring_w2_rows_per_expert * 32, "down_weights");
+        gu_bank_shard.assign(banks, banks);
+        for (uint32_t s = 0; s < banks; ++s) {
+            gu_bank_shard[gu_shard_bank[s]] = s;
+        }
+        for (uint32_t b = 0; b < banks; ++b) {
+            TT_FATAL(
+                gu_bank_shard[b] < banks, "flat_routed_expert ring_source: no gate_up_weights shard in bank {}", b);
+        }
+        log_info(
+            tt::LogOp,
+            "flat_routed_expert: ring_source {} (rel7's ring tensors in place): {} gate/up cores ({} a bank), {} down "
+            "cores x {} columns, w0_w1 shard banks {}, w2 shard banks {}",
+            rs,
+            gate_up_core_count,
+            p.ring_cores_per_bank,
+            down_core_count,
+            p.down_columns_per_core.empty() ? 0u : p.down_columns_per_core[0],
+            fmt::join(gu_shard_bank, ","),
+            fmt::join(dn_shard_bank, ","));
+    }
     // h pieces per sub-block down the chains
     constexpr uint32_t H_PIECES = 32;
 
@@ -542,56 +607,123 @@ FlatProgramHandles add_flat_routed_expert_program(
         // (tests/ttnn/unit_tests/operations/noc_hang_probe, op_skeleton). The receivers count their grants
         // locally; the x forwarder (NCRISC) on NOC0 reads their consumed count / end marker (options x_consumed_sem /
         // x_end_sem), one successor, X_FWD_DEPTH pieces in flight
-        const Options gu_reader_options = with_added(options, {{"x_cb", 0}, {"weight_cb", 1}, {"h_local_cb", 3}});
         TT_FATAL(
             x_bytes % x_pieces == 0 && (x_bytes / x_pieces) % 16 == 0,
             "flat_routed_expert: x pieces {} of a {} B x block must be 16 B aligned",
             x_pieces,
             x_bytes);
-        const KernelHandle k_gate_up_reader = add_data_movement_kernel(
-            "gate_up_core_reader.cpp", p.gate_up_cores, DataMovementProcessor::RISCV_0, NOC::NOC_1, gu_reader_options);
-        const KernelHandle k_x_forwarder = add_data_movement_kernel(
-            "gate_up_x_forwarder.cpp",
-            p.gate_up_cores,
-            DataMovementProcessor::RISCV_1,
-            NOC::NOC_0,
-            with_added(options, {{"x_forward_depth", X_FWD_DEPTH}}));
+        // one kernel set a gate/up width: the plan's (every core alike), or with ring_source one a ring core's pairs
+        // (2 / 1: their weight blocks, read pieces, h slices and row passes differ)
+        auto gu_pairs = [&](uint32_t core_index) { return rs ? p.gate_up_core_pairs.at(core_index) : pairs_per_core; };
+        std::map<uint32_t, std::vector<CoreCoord>> gu_group_cores;
+        for (uint32_t core_index = 0; core_index < gate_up_core_count; ++core_index) {
+            gu_group_cores[gu_pairs(core_index)].push_back(p.gate_up_cores[core_index]);
+        }
+        // (ring_source) a width's own options: whole pairs NP, its weight block (kKBlk K rows x 2 NP tiles: 8 / 4 of
+        // rel7's stored 4-tile rows, contiguous), its read pieces (the plan's rule: the most of 4 / 2 of >= 6 KB), and
+        // its row passes (4 fp32 DST tiles)
+        auto gu_block_tiles = [&](uint32_t np) { return rs ? kKBlk * 2 * np : p.weight_block_tiles; };
+        auto gu_options = [&](uint32_t np) {
+            if (!rs) {
+                return options;
+            }
+            const uint32_t block_tiles = gu_block_tiles(np), block_bytes = block_tiles * w_tile;
+            uint32_t pieces = 1;
+            for (uint32_t k : {4u, 2u}) {
+                if (block_bytes / k >= 6 * 1024 && block_tiles % k == 0) {
+                    pieces = k;
+                    break;
+                }
+            }
+            return with(
+                options,
+                {{"gate_up_tile_pairs", np},
+                 {"gate_up_block_tiles", block_tiles},
+                 {"gate_up_block_bytes", block_bytes},
+                 {"gate_up_read_pieces", pieces},
+                 {"row_pass_rows", gu_rp ? std::max(1u, 4 / (2 * np)) : 0u}});
+        };
+        struct GateUpKernels {
+            KernelHandle reader = 0, forwarder = 0, compute = 0;
+        };
+        std::map<uint32_t, GateUpKernels> gu_kernels;
         TT_FATAL(
             !p.half_width_gate_up || config.activation <= 3,
             "flat_routed_expert: half-width gate / up tiles take SiLU / SwiGLU-OAI / SiTU / clamped SiLU GLU only");
-        const auto k_gate_up_compute =
-            add_compute_kernel("gate_up_compute.cpp", p.gate_up_cores, options, true, p.gate_up_full_sync);
-        // (the activation: its kind and its constants - the defaults the code stands for, routed_activation_code - as
-        // named compile-time args, common/kernels/expert_activation.hpp)
-        auto& activation_args = program.kernels[k_gate_up_compute].named_compile_time_args;
-        activation_args.emplace_back(kExpertActivationArgName, config.activation);
-        for (const auto& arg : expert_activation_constant_args(default_expert_activation(config.activation))) {
-            activation_args.push_back(arg);
+        for (const auto& [np, cores] : gu_group_cores) {
+            const Options group_options = gu_options(np);
+            GateUpKernels k;
+            k.reader = add_data_movement_kernel(
+                "gate_up_core_reader.cpp",
+                cores,
+                DataMovementProcessor::RISCV_0,
+                NOC::NOC_1,
+                with_added(group_options, {{"x_cb", 0}, {"weight_cb", 1}, {"h_local_cb", 3}}));
+            k.forwarder = add_data_movement_kernel(
+                "gate_up_x_forwarder.cpp",
+                cores,
+                DataMovementProcessor::RISCV_1,
+                NOC::NOC_0,
+                with_added(group_options, {{"x_forward_depth", X_FWD_DEPTH}}));
+            k.compute = add_compute_kernel("gate_up_compute.cpp", cores, group_options, true, p.gate_up_full_sync);
+            // (the activation: its kind and its constants - the defaults the code stands for, routed_activation_code -
+            // as named compile-time args, common/kernels/expert_activation.hpp)
+            auto& activation_args = program.kernels[k.compute].named_compile_time_args;
+            activation_args.emplace_back(kExpertActivationArgName, config.activation);
+            for (const auto& arg : expert_activation_constant_args(default_expert_activation(config.activation))) {
+                activation_args.push_back(arg);
+            }
+            program.kernels[k.reader].common_runtime_args =
+                head_xy;  // (the down chain heads' xy: the same on every gate/up core)
+            gu_kernels[np] = k;
         }
-        program.kernels[k_gate_up_reader].common_runtime_args =
-            head_xy;  // (the down chain heads' xy: the same on every gate/up core)
         for (uint32_t r = 0; r < n_slots; ++r) {
             for (uint32_t j = 0; j < p.gate_up_cores_per_weight_slot; ++j) {
                 const uint32_t core_index = p.gate_up_core_index(r, j);
                 const CoreCoord gate_up_core = p.gate_up_cores[core_index];
                 const uint32_t column_group = r * p.column_groups_per_weight_slot + j;  // (the core's column group)
+                const GateUpKernels& k = gu_kernels.at(gu_pairs(core_index));
+                const KernelHandle k_gate_up_reader = k.reader, k_x_forwarder = k.forwarder,
+                                   k_gate_up_compute = k.compute;
+                // (ring_source) this core's ring core: the j-th of the shard bank r holds
+                const uint32_t ring_core = rs ? p.ring_cores_per_bank * gu_bank_shard[r] + j : 0u;
+                if (rs) {
+                    TT_FATAL(
+                        p.ring_cols[ring_core] == gu_pairs(core_index),
+                        "flat_routed_expert ring_source: gate/up core {} planned for {} pairs, ring core {} has {}",
+                        core_index,
+                        gu_pairs(core_index),
+                        ring_core,
+                        p.ring_cols[ring_core]);
+                }
                 Args a;
-                // the grant counter's semaphore id, column group, chain heads, GATH, h_all, head xy
+                // the grant counter's semaphore id, column group (ring_source: the core's first h tile), chain heads,
+                // GATH, h_all, head xy
                 a.lit(GRANT)
-                    .lit(column_group)
+                    .lit(rs ? p.ring_col0[ring_core] : column_group)
                     .lit(head_xy.size())
                     .lit(GATH)
                     .a(FlatAddr::Arena, p.down_h_offset)
                     .cat(schedule_args);
                 // the gate/up weight reads (gate_up_weight_read.hpp, on this core's NCRISC): weights, bank, this core's
-                // first block (block j of its slot's region, which is the whole of bank r's), chunk bytes, landing ring
-                // (the arena's start)
+                // first block (block j of its slot's region, which is the whole of bank r's), chunk bytes (a K-block's
+                // stride), landing ring (the arena's start), an expert's stride. ring_source: rel7's stored rows of 4
+                // tiles - the core's first row in its bank's piece of an expert, K-blocks of 8 (2 pairs) / 4 (1 pair)
+                // contiguous rows, an expert's piece the bank's rows a expert
+                const uint32_t ring_row_bytes = 4 * w_tile;
+                const uint32_t chunk_bytes = rs ? gu_block_tiles(gu_pairs(core_index)) * w_tile
+                                                : p.column_groups_per_weight_slot * p.weight_block_tiles * w_tile;
                 Args weight_read_args;
                 weight_read_args.a(FlatAddr::GateUp)
                     .lit(r)
-                    .lit(j * p.weight_block_tiles * w_tile)
-                    .lit(p.column_groups_per_weight_slot * p.weight_block_tiles * w_tile)
-                    .a(FlatAddr::Arena, 0);
+                    .lit(
+                        rs ? (p.ring_block_offsets[ring_core] -
+                              p.ring_block_offsets[p.ring_cores_per_bank * gu_bank_shard[r]]) *
+                                 p.ring_block_rows * ring_row_bytes
+                           : j * p.weight_block_tiles * w_tile)
+                    .lit(chunk_bytes)
+                    .a(FlatAddr::Arena, 0)
+                    .lit(rs ? p.ring_bank_rows_per_expert * ring_row_bytes : p.gate_up_k_blocks * chunk_bytes);
                 add_rt(k_gate_up_reader, gate_up_core, a);
                 // x ring, predecessor (+ its free word's sem), successor, relay + this core's word there
                 Args f;
@@ -617,8 +749,8 @@ FlatProgramHandles add_flat_routed_expert_program(
         dgroups[p.down_columns_per_core[d]].push_back(d);
     }
     for (const auto& [columns, down_indices] : dgroups) {
-        const uint32_t down_k_tiles = FlatRoutedExpertPlan::down_k_block_tiles(columns, intermediate_tiles),
-                       nblk = intermediate_tiles / down_k_tiles, slot = down_k_tiles * columns;
+        const uint32_t down_k_tiles = p.down_k_tiles(columns), nblk = intermediate_tiles / down_k_tiles,
+                       slot = down_k_tiles * columns;
         const uint32_t ring = static_cast<uint32_t>(std::nearbyint(p.down_weight_ring_experts * nblk)),
                        out = row_tiles * columns;
         std::vector<CoreCoord> cores;
@@ -687,13 +819,48 @@ FlatProgramHandles add_flat_routed_expert_program(
                 .cat(schedule_args);
             add_rt(k_down_writer, down_core, a);
             Args w;
-            w.a(FlatAddr::Down).lit(d % banks).lit(d * p.down_weight_region_bytes).cat(schedule_args);
+            // (ring_source: down core d reads ring cores 2 d and 2 d + 1's w2 streams - arg 1 their banks, arg 2 their
+            // index in their bank's shard, a byte each - and takes their h tiles through each stream's K table, the
+            // compute's runtime args: a byte a stored row, 4 a word)
+            std::vector<uint32_t> compute_args{0};
+            if (rs) {
+                TT_FATAL(
+                    columns == 2 * p.ring_w2_tiles && p.down_first_columns[d] == 2 * d * p.ring_w2_tiles,
+                    "flat_routed_expert ring_source: down core {} has columns [{}, +{}), want two ring cores' {} each",
+                    d,
+                    p.down_first_columns[d],
+                    columns,
+                    p.ring_w2_tiles);
+                uint32_t stream_banks = 0, stream_slots = 0;
+                compute_args.clear();
+                for (uint32_t stream = 0; stream < 2; ++stream) {
+                    const uint32_t ring_core = 2 * d + stream;
+                    stream_banks |= dn_shard_bank[ring_core / p.ring_cores_per_bank] << (8 * stream);
+                    stream_slots |= (ring_core % p.ring_cores_per_bank) << (8 * stream);
+                    const auto order = p.ring_w2_k_order(ring_core);
+                    TT_FATAL(
+                        order.size() == intermediate_tiles && intermediate_tiles <= 256,
+                        "flat_routed_expert ring_source: ring core {} K order of {} rows",
+                        ring_core,
+                        order.size());
+                    for (uint32_t i = 0; i < intermediate_tiles; i += 4) {
+                        uint32_t word = 0;
+                        for (uint32_t b = 0; b < 4 && i + b < intermediate_tiles; ++b) {
+                            word |= order[i + b] << (8 * b);
+                        }
+                        compute_args.push_back(word);
+                    }
+                }
+                w.a(FlatAddr::Down).lit(stream_banks).lit(stream_slots).cat(schedule_args);
+            } else {
+                w.a(FlatAddr::Down).lit(d % banks).lit(d * p.down_weight_region_bytes).cat(schedule_args);
+            }
             if (y_nc) {
                 w.a(FlatAddr::Y).lit(p.down_first_columns[d]);
             }
             add_rt(
                 k_down_weight_reader, down_core, y_nc ? add_writer_rt(k_down_weight_reader, down_core, w, w_widx) : w);
-            set_runtime_args(program.kernels[k_down_compute], down_core, std::vector<uint32_t>{0});
+            set_runtime_args(program.kernels[k_down_compute], down_core, compute_args);
         }
     }
 
@@ -755,20 +922,34 @@ FlatProgramHandles add_flat_routed_expert_program(
     arena_cb(0, 0, kRmChunks * 32 * p.row_segment_bytes, helper_relays, tt::DataFormat::Float16_b, p.row_segment_bytes);
     arena_cb(
         1, p.super_block_offset, kSbSlots * row_tiles * p.super_block_tiles * x_tile, helper_relays, x_format, x_tile);
-    arena_cb(
-        1, 0, p.gate_up_weight_ring_blocks * p.weight_block_tiles * w_tile, p.gate_up_cores, weight_format, w_tile);
+    if (!rs) {
+        arena_cb(
+            1, 0, p.gate_up_weight_ring_blocks * p.weight_block_tiles * w_tile, p.gate_up_cores, weight_format, w_tile);
+    }
     arena_cb(0, p.x_ring_offset, p.x_ring_blocks * x_bytes, p.gate_up_cores, x_format, x_tile);
-    arena_cb(
-        3,
-        p.h_local_offset,
-        p.down_h_buffers * row_tiles * p.h_tiles_per_core * h_tile,
-        p.gate_up_cores,
-        h_format,
-        h_tile);
+    if (!rs) {
+        arena_cb(
+            3,
+            p.h_local_offset,
+            p.down_h_buffers * row_tiles * p.h_tiles_per_core * h_tile,
+            p.gate_up_cores,
+            h_format,
+            h_tile);
+    } else {  // (ring_source: a gate/up width's weight ring and h_local - within the widest's arena regions)
+        std::map<uint32_t, std::vector<CoreCoord>> by_pairs;
+        for (uint32_t core_index = 0; core_index < gate_up_core_count; ++core_index) {
+            by_pairs[p.gate_up_core_pairs[core_index]].push_back(p.gate_up_cores[core_index]);
+        }
+        for (const auto& [np, cores] : by_pairs) {
+            TT_FATAL(np <= p.h_tiles_per_core, "flat_routed_expert ring_source: {} pairs a core", np);
+            arena_cb(1, 0, p.gate_up_weight_ring_blocks * kKBlk * 2 * np * w_tile, cores, weight_format, w_tile);
+            arena_cb(3, p.h_local_offset, p.down_h_buffers * row_tiles * np * h_tile, cores, h_format, h_tile);
+        }
+    }
     arena_cb(16, p.pack_cb_offset, 2048, p.gate_up_cores, tt::DataFormat::Float16_b, 2048);
     arena_cb(2, p.down_h_offset, p.down_h_buffers * p.down_h_buffer_tiles * h_tile, p.down_cores, h_format, h_tile);
     for (const auto& [columns, down_indices] : dgroups) {
-        const uint32_t down_k_tiles = FlatRoutedExpertPlan::down_k_block_tiles(columns, intermediate_tiles);
+        const uint32_t down_k_tiles = p.down_k_tiles(columns);
         const uint32_t ring =
             static_cast<uint32_t>(std::nearbyint(p.down_weight_ring_experts * (intermediate_tiles / down_k_tiles)));
         std::vector<CoreCoord> cores;
