@@ -63,7 +63,7 @@
     ]
    }
   },
-  "why": "What 67606 carries beyond the 66874 line, or carries without a caller here: each name must be defined in its own file (not just somewhere in the tree), each call text must still be in its file."
+  "why": "What 67606 carries beyond the 66874 line: each name must be defined in its own file (not just somewhere in the tree), each call text must still be in its file."
  },
  "covered": {
   "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--beat": {
