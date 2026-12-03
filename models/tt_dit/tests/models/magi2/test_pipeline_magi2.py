@@ -1326,12 +1326,67 @@ def test_refiner_ab(mesh_device):
         ttnn.synchronize_device(mesh_device)
         return time.time() - t0, outs
 
+    # A hang ends the job fast: a watchdog thread exits the process after MAGI2_AB_STALL s (default 240) without
+    # progress (each layer of a configuration's first pass is synchronized and logged; each pass counts too).
+    import threading
+
+    beat = {"t": time.time(), "what": "start"}
+    stall = float(os.environ.get("MAGI2_AB_STALL", "240"))
+
+    def watchdog():
+        while True:
+            time.sleep(10)
+            if time.time() - beat["t"] > stall:
+                logger.error(f"REFINER AB STALL: no progress for {stall:.0f} s after {beat['what']}; exiting")
+                os._exit(3)
+
+    threading.Thread(target=watchdog, daemon=True).start()
+
+    def first_pass(cfg):
+        """cfg_pass with each layer synchronized and logged (memory / hang diagnosis at full size)."""
+        originals = []
+        for i, layer in enumerate(model.layers):
+            fwd = layer.forward
+
+            def logged(*a, _fwd=fwd, _i=i, **k):
+                out = _fwd(*a, **k)
+                ttnn.synchronize_device(mesh_device)
+                beat.update(t=time.time(), what=f"{cfg} layer {_i}")
+                if _i in (0, 1, 2, 29):
+                    logger.info(f"REFINER AB progress {cfg}: layer {_i} done")
+                return out
+
+            originals.append((layer, fwd))
+            layer.forward = logged
+        from models.tt_dit.models.transformers.magi2 import refiner_rows as rr
+
+        rows_fwd = rr.layer_forward_rows
+
+        def rows_logged(layer, *a, **k):
+            out = rows_fwd(layer, *a, **k)
+            ttnn.synchronize_device(mesh_device)
+            beat.update(t=time.time(), what=f"{cfg} rows layer")
+            return out
+
+        rr.layer_forward_rows = rows_logged
+        try:
+            return cfg_pass()
+        finally:
+            rr.layer_forward_rows = rows_fwd
+            for layer, fwd in originals:
+                layer.forward = fwd
+
     results, ref_out = {}, None
     for cfg in configs:
         _refiner_switch(cfg, model)
+        beat.update(t=time.time(), what=f"{cfg} switch")
         try:
-            first, outs = cfg_pass()
-            times = [cfg_pass()[0] for _ in range(n_pass)]
+            first, outs = first_pass(cfg)
+            beat.update(t=time.time(), what=f"{cfg} first pass")
+            times = []
+            for _ in range(n_pass):
+                times.append(cfg_pass()[0])
+                beat.update(t=time.time(), what=f"{cfg} timed pass")
         except Exception as e:  # noqa: BLE001 - one configuration failing does not stop the others
             logger.exception(f"REFINER AB {cfg} failed")
             results[cfg] = {"error": f"{type(e).__name__}: {str(e)[:300]}", "finite": True}
