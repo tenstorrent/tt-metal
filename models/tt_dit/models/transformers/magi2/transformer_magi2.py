@@ -2352,7 +2352,7 @@ class PreviewLayer(Module):
                                 LAYERFUSE["post"] = False
                             return ref
                     v3ss_key = shape_key + ("v3ss", defer, bool(fin))
-                    if pair == "v3" and a36k.A36["postv3ss"] and v3ss_key not in _POST_CHECKED:
+                    if a36k.A36["postv3ss"] and v3ss_key not in _POST_CHECKED:
                         # a42: the SFPI sum of squares' statistics bitwise as the tile-call ones (once per shape)
                         _, ss2, p2 = mhc_post_stats(s, h_res, y, hp, phi_f, post_off=n, n=n, fma=fma,
                                                     gather=self.layout.tp_gather_cols if fin else None,

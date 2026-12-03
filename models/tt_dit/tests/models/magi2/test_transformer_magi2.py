@@ -2870,6 +2870,7 @@ def test_a42_kernels(mesh_device):
             cmp(f"postdeep[{rows},w{wcols}]", lambda: post(deep=True), lambda: post(), time_ref=False)
             cmp(f"postv3deep[{rows},w{wcols}]", lambda: post(pair="v3", deep=True), lambda: post(), time_ref=False)
             cmp(f"postv3ss[{rows},w{wcols}]", lambda: post(pair="v3", v3ss=True), lambda: post(), time_ref=False)
+            cmp(f"postss[{rows},w{wcols}]", lambda: post(v3ss=True), lambda: post(), time_ref=False)
             cmp(f"postv3ssdeep[{rows},w{wcols}]", lambda: post(pair="v3", v3ss=True, deep=True), lambda: post(),
                 time_ref=False)  # fmt: skip
             if wcols == 24:  # the mix alone (reference timings: the pre mix, the post mix without stats)

@@ -233,7 +233,7 @@ def mhc_post_stats(s: ttnn.Tensor, h_res: ttnn.Tensor, y: ttnn.Tensor, post: ttn
         key += ("v3",)
     if deep:
         key += ("deep",)
-    v3ss = bool(v3ss) and v3 and kc == 16  # a42: the sum of squares as SFPI passes too (16 tiles per unit)
+    v3ss = bool(v3ss) and kc == 16 and n == 4  # a42: the sum of squares as SFPI passes (16 tiles per unit)
     if v3ss:
         key += ("v3ss",)
     hit = _PROGRAMS.get(key)
@@ -257,7 +257,7 @@ def mhc_post_stats(s: ttnn.Tensor, h_res: ttnn.Tensor, y: ttnn.Tensor, post: ttn
         writer_ct += ttnn.TensorAccessorArgs(out).get_compile_time_args() + ttnn.TensorAccessorArgs(part).get_compile_time_args()
         compute_ct = [CB_X, CB_Y, CB_COL, CB_PHI2, CB_SN, CB_OUT2, CB_PART, n, cc, wt, rt, j, CB_BCAST]
         compute_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
-        if pair or v2 or v3:
+        if pair or v2 or v3 or v3ss:
             compute_cfg.dst_full_sync_en = True  # 8 fp32 dest slots
         kernels = [
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_mhc_post_stats.cpp"),
