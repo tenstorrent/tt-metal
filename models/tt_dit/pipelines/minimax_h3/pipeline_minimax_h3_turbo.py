@@ -194,20 +194,40 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
 
     def _read_transformer_state(self) -> dict[str, torch.Tensor]:
         state = super()._read_transformer_state()
-        host_prefixes = HYPERFLOW_HOST_PREFIXES if self.hyperflow is not None else ()
+        skip = HYPERFLOW_HOST_PREFIXES if self.hyperflow is not None else ()
+        merged, dense, sets, skipped = self._merge_adapter(state, skip=skip)
+        if merged == 0:
+            raise RuntimeError(f"turbo adapter {self.lora_path} has no LoRA targets to merge")
+        self.merged_targets, self.merged_dense, self.merged_sets = merged, dense, sets
+        logger.info(
+            f"turbo adapter {self.lora_path.name}: merged {merged} targets, strength {self.lora_strength:g}; "
+            f"{dense} dense adds, {sets} sets, {skipped} sets skipped without vsa_config"
+        )
+        return state
+
+    def _time_embedder_state(self) -> dict[str, torch.Tensor]:
+        # The device's weights may come from the weight cache, so the adapter's edits are merged here again,
+        # by the same code, on the float32 base.
+        prefix = "time_embedder."
+        state = {f"{prefix}{key}": value for key, value in super()._time_embedder_state().items()}
+        self._merge_adapter(state, prefix=prefix)
+        return {key: state[f"{prefix}{key}"] for key in TIME_EMBEDDER_KEYS}
+
+    def _merge_adapter(
+        self, state: dict[str, torch.Tensor], *, prefix: str = "", skip: tuple[str, ...] = ()
+    ) -> tuple[int, int, int, int]:
+        """Merge the adapter's edits under `prefix` into `state`: counts of LoRA targets, dense adds, sets, skipped sets."""
         generator = torch.Generator().manual_seed(0)
         merged = 0
-        for key, delta in iter_h3_host_deltas(str(self.lora_path), ("",), scale=self.lora_strength):
-            if key.startswith(host_prefixes):
+        for key, delta in iter_h3_host_deltas(str(self.lora_path), (prefix,), scale=self.lora_strength):
+            if key.startswith(skip):
                 continue
             self._add_delta(state, key, delta, generator)
             merged += 1
-        if merged == 0:
-            raise RuntimeError(f"turbo adapter {self.lora_path} has no LoRA targets to merge")
 
         # Dense edits follow the LoRA delta (the FastVideo rule) and ignore `lora_strength`.
         dense = sets = skipped = 0
-        for key, kind, tensor in iter_h3_dense_edits(str(self.lora_path), ("",)):
+        for key, kind, tensor in iter_h3_dense_edits(str(self.lora_path), (prefix,)):
             if kind == "add":
                 self._add_delta(state, key, tensor.float(), generator)
                 dense += 1
@@ -218,13 +238,7 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
                 continue
             state[key] = tensor
             sets += 1
-
-        self.merged_targets, self.merged_dense, self.merged_sets = merged, dense, sets
-        logger.info(
-            f"turbo adapter {self.lora_path.name}: merged {merged} targets, strength {self.lora_strength:g}; "
-            f"{dense} dense adds, {sets} sets, {skipped} sets skipped without vsa_config"
-        )
-        return state
+        return merged, dense, sets, skipped
 
     def _add_delta(
         self, state: dict[str, torch.Tensor], key: str, delta: torch.Tensor, generator: torch.Generator
@@ -256,22 +270,25 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
             contract.assert_supports_task(self.task)
             contract.assert_supports_subfolder(self.transformer_subfolder)
             self._time_embedder_states = self._fused_time_embedder_states()
-            if self._host_time_states is not None:
+            endpoint = None
+            if transformer.host_temb:
+                # Both embedders run on the host (`_timestep_inputs`); the device needs only the gate.
                 self._host_time_states = self._time_embedder_states
-            endpoint = MiniMaxH3TimestepEmbedding(
-                in_channels=transformer.time_embedder.linear_1.in_features,
-                hidden_dim=transformer.time_embedder.linear_1.out_features,
-                out_dim=transformer.time_embedder.linear_2.out_features,
-                mesh_device=self.mesh_device,
-            )
-            endpoint.load_torch_state_dict(self._time_embedder_states["endpoint_time_embedder"])
+            else:
+                endpoint = MiniMaxH3TimestepEmbedding(
+                    in_channels=transformer.time_embedder.linear_1.in_features,
+                    hidden_dim=transformer.time_embedder.linear_1.out_features,
+                    out_dim=transformer.time_embedder.linear_2.out_features,
+                    mesh_device=self.mesh_device,
+                )
+                endpoint.load_torch_state_dict(self._time_embedder_states["endpoint_time_embedder"])
+                transformer.time_embedder.load_torch_state_dict(self._time_embedder_states["time_embedder"])
             transformer.two_time = MiniMaxH3TwoTime(embedder=endpoint, gate=contract.gate)
-            transformer.time_embedder.load_torch_state_dict(self._time_embedder_states["time_embedder"])
             logger.info(
                 f"hyperflow: {contract.num_forwards} forwards, gate {contract.gate:g}, "
                 "both time embedders fused in float32"
             )
-        elif not self.coresident:
+        elif not self.coresident and not transformer.host_temb:
             transformer.time_embedder.load_torch_state_dict(self._time_embedder_states["time_embedder"])
         return transformer
 

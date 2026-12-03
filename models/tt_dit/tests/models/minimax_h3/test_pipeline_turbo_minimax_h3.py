@@ -77,6 +77,8 @@ def _assert_two_time_temb_matches_host(pipeline, mesh_device) -> None:
     two_time = transformer.two_time
     assert two_time is not None, "a HyperFlow adapter is bound but the transformer has no endpoint embedder"
     assert two_time.gate == pipeline.hyperflow.gate
+    if transformer.host_temb:
+        return  # both embedders run on the host in float32: nothing on the device to compare
 
     t = torch.tensor([0.05, 0.5, 0.93], dtype=torch.float32)
     r = torch.tensor([0.16, 0.7, 1.0], dtype=torch.float32)

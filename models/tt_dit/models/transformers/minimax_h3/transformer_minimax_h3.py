@@ -108,7 +108,7 @@ class MiniMaxH3TwoTime:
     every existing cache.
     """
 
-    embedder: MiniMaxH3TimestepEmbedding
+    embedder: MiniMaxH3TimestepEmbedding | None  # None when the host computes temb (`host_temb`)
     gate: float
 
 
@@ -752,7 +752,23 @@ class MiniMaxH3Transformer3DModel(Module):
         timesteps / endpoint_timesteps: [1, 1, rows, 1] float32, replicated: the `timestep` (and
         `endpoint_timestep`) forward inputs of every step stacked, plus any padding rows. A forward then passes
         the row numbers of its step as `modulation_row_indices`. Release with `release_modulation`.
+        With `host_temb`, `timesteps` is the host's temb of those rows, `[1, 1, rows, time_embed_dim]`.
         """
+        if self.host_temb:
+            temb = timesteps  # the host's temb, every row
+        else:
+            temb = self._temb_by_tile_row(timesteps, endpoint_timesteps)
+        try:
+            for block in self.transformer_blocks:
+                block.prepare_modulation(temb)
+        except BaseException:
+            self.release_modulation()
+            raise
+        finally:
+            if temb is not timesteps:
+                ttnn.deallocate(temb)
+
+    def _temb_by_tile_row(self, timesteps: ttnn.Tensor, endpoint_timesteps: ttnn.Tensor | None) -> ttnn.Tensor:
         # temb a tile row at a time: the fp32 time-embedder linears are configured for a step's few rows (at 256 rows
         # their buffers overflow L1), and a step's own shape keeps each row's temb that of the step's forward.
         tile = ttnn.TILE_SIZE
@@ -766,15 +782,7 @@ class MiniMaxH3Transformer3DModel(Module):
                 else ttnn.slice(endpoint_timesteps, [0, 0, r, 0], [1, 1, end, endpoint_timesteps.shape[3]])
             )
             chunks.append(self._temb(ts, ep))
-        temb = ttnn.concat(chunks, dim=2) if len(chunks) > 1 else chunks[0]
-        try:
-            for block in self.transformer_blocks:
-                block.prepare_modulation(temb)
-        except BaseException:
-            self.release_modulation()
-            raise
-        finally:
-            ttnn.deallocate(temb)
+        return ttnn.concat(chunks, dim=2) if len(chunks) > 1 else chunks[0]
 
     def release_modulation(self) -> None:
         for block in self.transformer_blocks:

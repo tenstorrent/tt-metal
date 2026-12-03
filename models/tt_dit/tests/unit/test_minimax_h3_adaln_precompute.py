@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from safetensors.torch import save_file
 
 import ttnn
 from models.tt_dit.models.transformers.minimax_h3 import adaln_schedule_minimax_h3 as schedule_module
@@ -29,6 +30,7 @@ from models.tt_dit.models.transformers.minimax_h3.transformer_block_minimax_h3 i
     NUM_MODULATION_PARAMS,
 )
 from models.tt_dit.pipelines.minimax_h3 import pipeline_minimax_h3 as pm
+from models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3_turbo import MiniMaxH3TurboPipeline
 from models.tt_dit.utils.tracing import Tracer
 
 ROLES = ("video", "audio", "condition_video")
@@ -383,40 +385,85 @@ def test_pipeline_routes_a_slot_subset_onto_the_full_roles(monkeypatch):
     assert pm.MiniMaxH3Pipeline._adaln_segment(fake, transformer, ("video", "audio"), _levels([[0.9, 0.8]])) is None
 
 
-def test_timestep_inputs_carry_the_references_time_embedding(monkeypatch):
-    """With host states, `_timestep_inputs` uploads the reference's float32 `temb`, the endpoint folded in."""
+def _time_embedder_state(generator):
+    shapes = {
+        "linear_1.weight": (48, 16),
+        "linear_1.bias": (48,),
+        "linear_2.weight": (24, 48),
+        "linear_2.bias": (24,),
+    }
+    return {key: torch.randn(shape, generator=generator) for key, shape in shapes.items()}
+
+
+def test_host_time_embedding_is_the_references():
+    """diffusers' sinusoidal projection (cos first, no frequency shift), then the two linears around a silu."""
     from diffusers.models.embeddings import get_timestep_embedding
 
+    state = _time_embedder_state(torch.Generator().manual_seed(0))
+    timestep = torch.tensor([0.0, 0.3, 1.0])
+    proj = get_timestep_embedding(timestep, 16, flip_sin_to_cos=True, downscale_freq_shift=0)
+    hidden = torch.nn.functional.silu(
+        torch.nn.functional.linear(proj, state["linear_1.weight"], state["linear_1.bias"])
+    )
+    expected = torch.nn.functional.linear(hidden, state["linear_2.weight"], state["linear_2.bias"])
+    torch.testing.assert_close(tm.host_time_embedding(state, timestep), expected, rtol=1e-5, atol=1e-5)
+
+
+def test_timestep_inputs_fold_the_endpoint_embedding_in_at_the_gate(monkeypatch):
     generator = torch.Generator().manual_seed(0)
-
-    def state():
-        shapes = {
-            "linear_1.weight": (48, 16),
-            "linear_1.bias": (48,),
-            "linear_2.weight": (24, 48),
-            "linear_2.bias": (24,),
-        }
-        return {key: torch.randn(shape, generator=generator) for key, shape in shapes.items()}
-
-    def reference(state, timestep):
-        proj = get_timestep_embedding(timestep, 16, flip_sin_to_cos=True, downscale_freq_shift=0)
-        hidden = torch.nn.functional.silu(
-            torch.nn.functional.linear(proj, state["linear_1.weight"], state["linear_1.bias"])
-        )
-        return torch.nn.functional.linear(hidden, state["linear_2.weight"], state["linear_2.bias"])
-
     fake, _ = _fake_pipeline(monkeypatch)
-    states = fake._host_time_states = {"time_embedder": state(), "endpoint_time_embedder": state()}
+    states = fake._host_time_states = {
+        name: _time_embedder_state(generator) for name in ("time_embedder", "endpoint_time_embedder")
+    }
     fake._transformer = SimpleNamespace(two_time=SimpleNamespace(gate=0.25))
     t, r = torch.tensor([[0.0, 0.3, 1.0]]), torch.tensor([[0.2, 0.5, 1.0]])
-    emb_t = reference(states["time_embedder"], t.flatten())
-    emb_r = reference(states["endpoint_time_embedder"], r.flatten())
+    emb_t = tm.host_time_embedding(states["time_embedder"], t)
+    emb_r = tm.host_time_embedding(states["endpoint_time_embedder"], r)
 
-    value, endpoint = fake._timestep_inputs((t, None))
-    assert endpoint is None and value.shape == (1, 1, 3, 24)
-    torch.testing.assert_close(value[0, 0], emb_t, rtol=1e-5, atol=1e-5)
     value, endpoint = fake._timestep_inputs((t, r))
-    assert endpoint is None
-    torch.testing.assert_close(value[0, 0], emb_t + 0.25 * (emb_r - emb_t), rtol=1e-5, atol=1e-5)
-    # The transformer then takes its `timestep` input as `temb`.
-    assert tm.MiniMaxH3Transformer3DModel.time_embedding(SimpleNamespace(host_temb=True), value) is value
+    assert endpoint is None and value.shape == (1, 1, 3, 24)
+    torch.testing.assert_close(value[0, 0], emb_t + 0.25 * (emb_r - emb_t))
+
+
+def test_a_turbo_adapters_time_embedder_edits_reach_the_host_state(tmp_path):
+    """The host state is the device's merged `time_embedder`: the checkpoint plus the adapter's edits to it."""
+    generator = torch.Generator().manual_seed(0)
+    base = _time_embedder_state(generator)
+    (tmp_path / "transformer").mkdir()
+    save_file(
+        {f"time_embedder.{key}": value for key, value in base.items()},
+        str(tmp_path / "transformer" / "diffusion_pytorch_model.safetensors"),
+    )
+    diff, diff_b = torch.randn(48, 16, generator=generator), torch.randn(48, generator=generator)
+    lora_a, lora_b = torch.randn(4, 48, generator=generator), torch.randn(24, 4, generator=generator)
+    adapter = {
+        "time_embedder.linear_1.diff": diff,
+        "time_embedder.linear_1.diff_b": diff_b,
+        "time_embedder.linear_2.lora_A.weight": lora_a,
+        "time_embedder.linear_2.lora_B.weight": lora_b,
+    }
+    save_file(adapter, str(tmp_path / "adapter.safetensors"))
+    pipeline = object.__new__(MiniMaxH3TurboPipeline)
+    pipeline.lora_path, pipeline.lora_strength = tmp_path / "adapter.safetensors", 0.5
+    pipeline.hyperflow = pipeline.vsa_config = pipeline.transformer_file = None
+    pipeline.weights_dir, pipeline.transformer_subfolder, pipeline.dit_fsdp = tmp_path, "transformer", False
+
+    host = pipeline._time_embedder_state()
+    torch.testing.assert_close(host["linear_1.weight"], base["linear_1.weight"] + diff)
+    torch.testing.assert_close(host["linear_1.bias"], base["linear_1.bias"] + diff_b)
+    torch.testing.assert_close(host["linear_2.weight"], base["linear_2.weight"] + 0.5 * lora_b @ lora_a)
+    device = pipeline._read_transformer_state()
+    assert {f"time_embedder.{key}" for key in host} == set(device)
+    for key, value in host.items():
+        assert torch.equal(value, device[f"time_embedder.{key}"]), key
+
+
+def test_prepare_modulation_hands_the_hosts_temb_to_the_blocks_and_leaves_it_to_the_caller(monkeypatch):
+    freed, seen = [], []
+    monkeypatch.setattr(ttnn, "deallocate", freed.append)
+    blocks = [SimpleNamespace(prepare_modulation=seen.append) for _ in range(2)]
+    fake = SimpleNamespace(host_temb=True, transformer_blocks=blocks)
+    temb = torch.randn(1, 1, 40, TEMB_DIM)
+    tm.MiniMaxH3Transformer3DModel.prepare_modulation(fake, temb)
+    assert len(seen) == 2 and all(each is temb for each in seen)
+    assert not freed  # the caller uploaded it and frees it

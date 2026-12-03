@@ -2084,11 +2084,14 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             self._index_shape_key = None
         self.residency.load(self._transformer)
         if self._host_time_states is None and self.transformer_file is None and os.environ.get(HOST_TEMB_ENV) != "0":
-            keys = {key: f"time_embedder.{key}" for key in TIME_EMBEDDER_KEYS}
-            tensors = self._read_checkpoint_tensors(list(keys.values()))
-            self._host_time_states = {"time_embedder": {key: tensors[name].float() for key, name in keys.items()}}
+            self._host_time_states = {"time_embedder": self._time_embedder_state()}
         self._transformer.host_temb = self._host_time_states is not None
         return self._transformer
+
+    def _time_embedder_state(self) -> dict[str, torch.Tensor]:
+        """The `time_embedder` weights the device runs, in float32, for `host_time_embedding`."""
+        tensors = self._read_checkpoint_tensors([f"time_embedder.{key}" for key in TIME_EMBEDDER_KEYS])
+        return {key: tensors[f"time_embedder.{key}"].float() for key in TIME_EMBEDDER_KEYS}
 
     def _read_checkpoint_tensors(self, keys: list[str]) -> dict[str, torch.Tensor]:
         """A few named tensors from the transformer partition, without reading the other 62 GB."""
