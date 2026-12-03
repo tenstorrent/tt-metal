@@ -202,12 +202,15 @@ class FakeRuntime:
         last=None,
         global_write_start=None,
         req_ids=None,
+        vis=None,
     ):
         assert inp.is_allocated() and global_write_start == actual_start
         assert store_api.active() is self.expect_store, "the store must be installed for the chunk"
         assert tail_api.active() is self.expect_tail, "the tail must be installed for the chunk"
         lo, hi = int(actual_start), int(actual_end)
-        self.calls.append(dict(slot=slot_id, lo=lo, hi=hi, last=last, keep=self.keep_last_out, ids=req_ids is not None))
+        self.calls.append(
+            dict(slot=slot_id, lo=lo, hi=hi, last=last, keep=self.keep_last_out, ids=req_ids is not None, vis=vis)
+        )
         st = self.state(kv, slot_id)
         if lo == 0:  # (a request starts: start class 0 everywhere)
             st.dec_started = False
@@ -301,6 +304,7 @@ class FakeSt:
     def __init__(self, B, cap):
         self.cache = torch.zeros(B, cap, dtype=torch.long)
         self.token_map = (torch.arange(50000) * 7) % 1013
+        self.DEAD = -1
 
 
 class FakeRel7:
@@ -585,7 +589,7 @@ def test_chunk_contract_checks(env, expect_error):
         be.chunk(2, t, 0, 2048, 2048, False, None, False)
     with expect_error(ValueError, "final"):
         be.chunk(2, t, 0, 5120, CH, True, None, False)
-    with expect_error(NotImplementedError):
+    with expect_error(RuntimeError, "no VisionP"):
         be.chunk(2, t, 0, 5120, CH, False, object(), False)
     be.drop(2)
     with expect_error(ValueError, "P7_P_MAXSEQ"):
@@ -710,3 +714,34 @@ def test_rel7_experts_dict_has_the_consumers_keys(env):
     d = PT.Rel7Weights(m).experts(7)
     assert sorted(d["perm"]) == list(range(384)) and d["ring"] == 40 and d["layout"] == "ring40"
     assert d["w0_w1"] == "w01" and d["w2"] == "w2" and d["fmt"] == "bfp4"
+
+
+class _VC:
+    """vision_p.VisChunk's surface the wire reads (mask over the chunk's rows)"""
+
+    def __init__(self, start, n, spans):
+        self.start, self.n = start, n
+        self.mask = torch.zeros(n, dtype=torch.bool)
+        for a, b in spans:
+            self.mask[max(a - start, 0) : max(min(b - start, n), 0)] = True
+
+
+def test_image_chunks_reach_p_and_rel7s_engram_is_dead_on_image_positions(env, expect_error):
+    ft, m, p, st, tl, be = mk()
+    t = toks(5, 9000)
+    spans = [(100, 400), (5000, 5300)]
+    be.begin(1, "img", 0, 9000, True)
+    with expect_error(RuntimeError, "no VisionP"):
+        be.chunk(1, t, 0, 5120, CH, False, _VC(0, CH, spans), False)
+    be.drop(1)
+    p.runtime.vision = object()  # (VisionP installed at P's build)
+    pp = pp_of(be)
+    pp.chunk_vis = lambda seq, lo, n: _VC(lo, n, spans)
+    for lo in (0, 5120):
+        hi = min(lo + CH, 9000)
+        pp.run([(1, t, lo, hi)], {1: 9000}, {1: hi == 9000}, {1: "img"}, {1: "seq"}, False)
+    assert all(c["vis"] is not None for c in p.runtime.calls)
+    want = m.hasher.st.token_map[t].clone()
+    for a, b in spans:
+        want[a:b] = -1
+    assert torch.equal(m.hasher.st.cache[1, :9000], want)

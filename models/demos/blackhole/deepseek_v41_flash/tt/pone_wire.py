@@ -323,8 +323,10 @@ class PoneBackend:
             )
         if bool(final) != (hi == r.total):
             raise ValueError(f"pone wire: chunk [{lo}, {hi}) final={final}, the request ends at {r.total}")
-        if vis is not None:
-            raise NotImplementedError("pone wire: image chunks on P are the next step (P_VIS; vision_install)")
+        if vis is not None and getattr(self.p.runtime, "vision", None) is None:
+            raise RuntimeError(
+                "pone wire: an image chunk, but P has no VisionP (P_VIS=1 + DSV41_VISION=1 install it at P's build)"
+            )
         t0 = time.perf_counter()
         ids = self._ids(r, tokens)
         last = zone_flag(lo, hi, r.total, self.R, chunk=self.csize) if self.decoder else None
@@ -353,6 +355,7 @@ class PoneBackend:
                 request_id=0,
                 last=last,
                 global_write_start=lo,
+                vis=vis,
                 **kw,
             )
         except BaseException:
@@ -366,7 +369,7 @@ class PoneBackend:
             if self.tail is not None:
                 tail_api.install(prev_t)
         if self.engram:
-            self._engram(u, ids, lo, hi)
+            self._engram(u, ids, lo, hi, vis)
         r.pos = hi
         r.chunks += 1
         self.stats["chunks"] += 1
@@ -377,8 +380,10 @@ class PoneBackend:
             self.done[u] = self._final(u, r, bool(want_logits))
         return ev
 
-    def _engram(self, u, ids, lo, hi):
-        """rel7's host n-gram history of user u, positions [lo, hi) (decode hashes the new token with it; image positions DEAD: TODO vis)"""
+    def _engram(self, u, ids, lo, hi, vis=None):
+        """rel7's host n-gram history of user u, positions [lo, hi) (decode hashes the new token with it); positions inside an image span
+        (``vis.mask``, the chunk's VisChunk) are DEAD, as rel7's own hash writes them (token_mask: no n-gram spans an image)
+        """
         m = self.m
         if getattr(m, "host_rows", None) is None or getattr(m, "hasher", None) is None:
             return
@@ -386,7 +391,11 @@ class PoneBackend:
         cap = int(st.cache.shape[1])
         if hi > cap:
             raise ValueError(f"pone wire: Engram history capacity {cap} < {hi}")
-        st.cache[u, lo:hi] = st.token_map[torch.from_numpy(ids[lo:hi])]
+        row = st.token_map[torch.from_numpy(ids[lo:hi])]
+        if vis is not None and bool(vis.mask.any()):
+            m = vis.mask[: hi - lo]
+            row = torch.where(m, torch.full_like(row, int(st.DEAD)), row)
+        st.cache[u, lo:hi] = row
 
     def _ring_rows(self, wc, n):
         """layer ``wc``'s window rows of positions [n - 128, n): [1, 1, 128, 512] bf16 ROW_MAJOR on every chip (module docstring)"""
@@ -639,6 +648,11 @@ def build_backend(m, vision_install=None, log=print):
     Cls.vision_install = vision_install
     p = Cls(m.md, nslot=slots, max_seq=max_seq, log=log, n_layers=nl)
     t_p = time.perf_counter()
+    V = getattr(p.runtime, "vision", None)
+    if (
+        V is not None
+    ):  # (P_VIS: the override's programs before rel7's capture; the tower's device path (attach_tower) needs rel7's tower: TODO)
+        V.warm()
     tail = PT.PTail(m, p.chunk)
     store = PS.PagedPStore(m, chunk_sizes=(p.chunk,))
     store.warm()
