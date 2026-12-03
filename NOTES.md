@@ -1,6 +1,6 @@
 # t1253 working notes (read this first after a compact; do not re-read sources)
 
-Run dir: /home/smarton/fasth3/tt-metal/tt-project/state/runs/4590. Base 51a4e808fa4c (ltx-rt tip at spec time).
+Run dir NOW: /home/smarton/fasth3/tt-metal/tt-project/state/runs/4611 (4590 was the run before the reboot). Base 51a4e808fa4c (ltx-rt tip at spec time).
 Promise: stage 1 on ltx-rt with blx04 rows by 18:00 PST 12-03; `late:` note at 15:30 PST if device job not through.
 Notes at least every 2 h (D: note 12:06 PST). o479 progress every 2 h with evidence.
 
@@ -53,6 +53,21 @@ Notes at least every 2 h (D: note 12:06 PST). o479 progress every 2 h with evide
 - Review lane: no ponytail.json in runs/4590; rerun it in run 4611.
 - New run dir: /home/smarton/fasth3/tt-metal/tt-project/state/runs/4611 (result.json goes there only).
 
+## Stage 1 device results (written 13:40 PST 12-03)
+- Job 509 (v1t, 272.2 s, exit 0, 10 clips) and job 510 (v1tm025, 128.8 s, exit 0, 4 clips), tree 68ead95632ea. 6.7 of 80 box-min.
+- Review lane: pass, one note (stale comment pipeline_minimax_h3.py:722-724); runs/4611/ponytail.json names 68ead95632ea.
+- Clip json keys that matter: upscale_log (the three lines, or the fallback line), program_cache_misses, step_s, sections_s, render_s.
+- Timed render_s (second request), blx04: v1t 5 s one pass 6.521 | two-pass 7.834; v1t 6 s 7.802 | 9.067;
+  Mystic 5 s (8 Euler) 7.774 | two-pass 7.312. 21:9 5 s fallback (single cold render, 8 lcm) 14.065. 10 s two-pass cold 39.333.
+- All timed renders: program_cache_misses all 0 (no compile/trace on the second request). Warm-up two-pass: denoising misses 67 (5 s), 60 (6 s).
+- Three lines at 5 s and 6 s (v1t and Mystic): 'low-res first stage: 8 of 8 forwards at latent 32x56',
+  'learned latent upscale to 84x48: 0.219s' (6 s 0.215s, Mystic 0.194s), 'refine pass: 3 forwards from sigma 0.813'.
+- Fallback line (5 s 1536x672): 'low-res first stage does not run for 37 latent frames at 96x42: the target's 42 latent rows do
+  not split over the mesh's 4 rows; one pass at full size'.
+- Time split, v1t 5 s two-pass: steps sum 6.494 (8 low-res 0.32-0.52, then 1.26 with the upscale, 0.82, 1.15), sections
+  enc 0.012 + vae_encode 0.184 + denoise 6.5 + audio 0.393 + vae 0.696 = 7.785, render 7.834, residue 0.05.
+  v1t 5 s one pass: steps 4.424, sections 6.479, render 6.521. 6 s two-pass: sections 9.007, render 9.067; one pass 7.762 / 7.802.
+
 ## Next steps
 1. When a.done / b.done exist: read a.results, run.last.log tail (<= 60 lines), each <name>.json's kept log lines and render_s.
 2. Measure: own copies of t1236's post1236.sh + pair1236.py (export x264 veryfast crf 17, detail/luma at 0/8/24/120-or-last,
@@ -62,4 +77,4 @@ Notes at least every 2 h (D: note 12:06 PST). o479 progress every 2 h with evide
 4. Land: git switch -c <branch>-land 68ead95632ea (if ltx-rt still 51a4e808fa4c), ttp push --detach; landed: note; note to
    sulphur; ttp notify normal; ttp obligation receipt o479.
 5. Stage 2 (4, 8, 15 s) and stage 3 (768x768, 768x1344, fallbacks 1024x768, 768x1024) by device jobs, <= 6 more jobs.
-- Progress note + `ttp obligation progress o479` due by 14:35 PST; `late:` note at 15:30 PST if job 509 is not through.
+- Progress note + o479 progress sent ~13:42 PST; next due by 15:40 PST. Head-pulse row (task 1260's rule) to add per start-picture clip.
