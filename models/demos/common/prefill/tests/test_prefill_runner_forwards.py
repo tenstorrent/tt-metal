@@ -596,3 +596,12 @@ def test_packed_forward_passes_each_chunks_mtp_input(loop, monkeypatch):
         {"mtp_tokens": mtp_tokens, "provided_levels": (1, 1, 0, 0)},
         {"mtp_tokens": mtp_tokens, "provided_levels": (1, 0, 0, 0)},
     ]
+
+
+def test_media_needs_the_first_stage_on_one_host(monkeypatch, expect_error):
+    monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 4)
+    runner._check_media_first_stage_hosts(StageLayout((1, 2)))
+    with expect_error(RuntimeError, "needs the first stage on one host, not 2"):
+        runner._check_media_first_stage_hosts(StageLayout((2, 1)))
+    monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 0)
+    runner._check_media_first_stage_hosts(StageLayout((2, 1)))
