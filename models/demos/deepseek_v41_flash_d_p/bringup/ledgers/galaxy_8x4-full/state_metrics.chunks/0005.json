@@ -2515,6 +2515,22 @@
   "steady_tok_s_p524288_tagentic_cc": 80471.5,
   "steady_tok_s_p786432_tagentic_cc": 74744.5
  },
+ "PL.2": {
+  "resumed_tok_s_p1024000_tagentic_cc": 63673.5,
+  "resumed_tok_s_p131072_tagentic_cc": 71621.2,
+  "resumed_tok_s_p139264_tagentic_cc": 71416.3,
+  "resumed_tok_s_p262144_tagentic_cc": 71010.0,
+  "resumed_tok_s_p51200_tagentic_cc": 73519.9,
+  "resumed_tok_s_p524288_tagentic_cc": 68290.0,
+  "resumed_tok_s_p786432_tagentic_cc": 63754.8,
+  "steady_tok_s_p1024000_tagentic_cc": 65139.9,
+  "steady_tok_s_p131072_tagentic_cc": 75073.3,
+  "steady_tok_s_p139264_tagentic_cc": 75183.6,
+  "steady_tok_s_p262144_tagentic_cc": 74202.9,
+  "steady_tok_s_p51200_tagentic_cc": 78527.6,
+  "steady_tok_s_p524288_tagentic_cc": 71910.1,
+  "steady_tok_s_p786432_tagentic_cc": 66753.6
+ },
  "ST.1": {
   "stateless_compared_lanes4x2k_other": 840,
   "stateless_compared_lanes4x2k_wiped": 840,

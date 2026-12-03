@@ -5650,6 +5650,50 @@
    "PL.1#test_skip_positions": "PASS"
   }
  },
+ "PL.2": {
+  "attempts": 1,
+  "duration_s": 4.1,
+  "history": [
+   {
+    "s": 320.2,
+    "status": "FAIL",
+    "t": "2026-12-03T04:37:47"
+   },
+   {
+    "status": "STOPPED",
+    "t": "2026-12-03T04:37:47"
+   },
+   {
+    "reused": [
+     "PL.2#test_determinism",
+     "PL.2"
+    ],
+    "s": 4.1,
+    "status": "PASS",
+    "t": "2026-12-03T04:44:26"
+   }
+  ],
+  "last_run": "2026-12-03T04:44:23",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/PL.2.log",
+  "rc": 0,
+  "reason": [],
+  "stamp": {
+   "reused": [
+    "PL.2#test_determinism",
+    "PL.2"
+   ],
+   "units": {
+    "PL.2": "3fe8d9e7abc7b47c",
+    "PL.2#test_determinism": "f3d579e5197f786f"
+   }
+  },
+  "started": "2026-12-03T04:44:18",
+  "status": "PASS",
+  "units": {
+   "PL.2": "PASS",
+   "PL.2#test_determinism": "PASS"
+  }
+ },
  "QB.1": {
   "ab_pending": null,
   "agent": {

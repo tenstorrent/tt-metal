@@ -1809,3 +1809,14 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
 - Owner question: is 5120 no-batching still the default? Yes: spec target.chunk 5120; PACKED default off (every batching switch is off or only read on a packed chunk); every setting the old model_bringup (model_bringup_old_20261202) and this branch share has the same default (0 of 73 differ); VF.1's cross-branch at 5120 is 0 of 91 entries different from mb_cl1_5120, the old model_bringup tree's own records; tt-d-gen runner tests at 5120 pass.
 - 04:08 owner: sparse_sdpa's reading cores also do its matmul work (QK^T / PV): inside the matmul cap by right; not an open item (drop from the provenance page's open items). Only mhc_post's feed ports are non-matmul cores inside the cap.
 - 04:15 owner: try the mhc_post port move (re-tune matmul if needed), in the ledger. Patch written OUTSIDE the ledger dir (orchestrator running): /scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/pending/pm1_mhc_post_ports.py (PM.1, perf pick, A/B FFN_FEED_PORTS grid -> beyond, deps CU.3P). Apply at the CU.3P stop, validate, push both names (owner: push when done), then resume --until PM.1.
+
+## 04:30 UTC: PL.1 PASS (3252c4e89cc; commit refused over the 811 KB PL.1.json, framework F326, committed by hand)
+8192-token chunk, layers 0-20, tok/s steady / resumed at 50k 128k 136k 256k 512k 768k 1M:
+- 1x8k (packed path)  89.0 87.3 87.9 83.6 79.0 73.3 70.3 / 86.6 85.2 85.8 80.2 77.9 72.0 69.4
+- 2x4k                84.2 84.0 83.5 79.0 76.8 69.7 67.9 / 84.5 82.7 84.0 78.7 76.5 69.7 68.4
+- 4x2k                82.1 80.9 80.4 77.9 73.9 70.1 67.1 / 82.2 82.1 80.6 78.7 73.3 69.6 67.6
+- 4x1792s             81.2 81.5 81.1 77.9 73.5 68.4 65.7 / 81.0 82.6 81.7 77.6 74.2 68.6 66.0
+- 6x1k3               79.8 79.9 79.3 76.4 73.3 67.6 65.3 / 79.1 79.9 79.5 77.4 74.1 66.1 64.7
+- 8x1k                76.7 79.3 79.3 76.3 72.2 66.0 62.8 / 76.7 72.8 75.6 76.1 72.0 66.1 63.3
+- single 8192 (normal path, VF.4's unit reused: same code) 91.3 86.8 89.3 87.4 80.5 74.7 72.4 / 87.6 86.4 87.7 84.3 81.7 73.8 71.2
+Next: PL.2 (5120 single), CU.3, CU.3P.
