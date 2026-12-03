@@ -36,7 +36,10 @@ them every chunk. What the runner publishes (stages, KV chunk table) is OUR ``V4
    what the model wrote itself. Layers the chunk skipped (20..39 on an encoder chunk) keep their rows (zero after chunk 0).
 6. ONE ``ttnn.synchronize_device``, then the reuse table (0 tokens reused: prefix reuse is not ported) and one ack per
    contract layer (40), through the runner's sink: OUR runner's ``on_layer_complete(layer, request_id)`` callable, or THEIR
-   runner's ``LayerCompletionSink.layers_completed(l, l + 1, slot, start, end)`` object (``AckSink``).
+   runner's ``LayerCompletionSink.layers_completed(l, l + 1, slot, start, end)`` object (``AckSink``). THEIR runner routes
+   those into its scheduler ring, which OUR tt-d-gen does not read: under ``DNIJ_ACK_BRIDGE=1`` the shim starts
+   ``ack_bridge`` when their runner hands it that sink (the ring exists, the table / 'entering request loop' come later) and
+   stops it at interpreter exit (after the runner's finally stopped the router); every chunk re-raises a bridge failure.
 7. A burst's last chunk (bit 30) under ``exact``: the decoder must have started at 0 or >= CONE (2541) positions before the
    end for the decoder windows to be exact there (``decoder_cone.cone_exact``); logged, not fatal (as our runtime).
 
@@ -50,6 +53,7 @@ may be shorter than 2688), DS41_KV_BLOCK_SIZE=128, DS41_WINDOW_KV_KEEP=snapshot1
 
 from __future__ import annotations
 
+import atexit
 import os
 import time
 from dataclasses import dataclass, field
@@ -68,6 +72,7 @@ from models.demos.deepseek_v3_d_p.tt.v41.kv_export import (
     build_v41_kv_chunk_table,
 )
 
+from . import ack_bridge
 from .rm_writer import RmWriter
 
 SNAP = 128  # their snapshot rows a layer (tt/attention.SNAP = the window) == the export's carry block
@@ -245,6 +250,7 @@ class DnijPortRuntime:
             raise ValueError(f"windows={self.windows!r}: expected one of {WINDOW_MODES}")
         self.writer = RmWriter(self.mesh_device, int(getattr(self.config, "sp_axis", 0)))
         self.acks = AckSink()
+        self.ack_bridge = None  # ack_bridge.AckBridge under DNIJ_ACK_BRIDGE=1 with THEIR runner
         self._reuse_table = None
         self._ctx = None  # the computed chunk the taps export into (None: their compile / host loads: nothing)
         self._dec_from = {}  # slot -> the start of the burst's first chunk that ran the decoder (None: none yet)
@@ -259,6 +265,23 @@ class DnijPortRuntime:
     # ---- runner hooks ---------------------------------------------------------------------------------------------------
     def set_layer_completion_sink(self, sink) -> None:
         self.acks.set_sink(sink)
+        if ack_bridge.enabled() and self.ack_bridge is None:
+            if not hasattr(sink, "layers_completed"):
+                raise ValueError(
+                    "DNIJ_ACK_BRIDGE=1 needs THEIR runner's LayerCompletionSink; OUR runner's router owns the layer-ack "
+                    "counter itself (the bridge would unlink it)"
+                )
+            self.ack_bridge = ack_bridge.start_from_env(self.num_layers)
+            atexit.register(self.stop_ack_bridge)
+
+    def stop_ack_bridge(self) -> None:
+        """Idempotent; drains the ring, then unlinks the counter (ack_bridge.AckBridge.stop)."""
+        if self.ack_bridge is not None:
+            self.ack_bridge.stop()
+
+    def _check_ack_bridge(self) -> None:
+        if self.ack_bridge is not None:
+            self.ack_bridge.check()
 
     def set_layer_ack_channel(self, channel) -> None:
         self.acks.set_channel(channel)
@@ -361,6 +384,7 @@ class DnijPortRuntime:
             t2 = time.time()
             self._publish_reuse(slot)  # before the acks: tt-d-gen reads it once the last chunk's acks are in
             n = self.acks.chunk_done(self._ack_layers(), slot, start, end, int(request_id))
+            self._check_ack_bridge()
             self.chunks["computed"] += 1
             logger.info(
                 f"[dnij port] chunk [{start}, {end}) slot {slot} last={last} burst_last={burst_last} in "
@@ -381,6 +405,7 @@ class DnijPortRuntime:
         if input_tensor is not None and not isinstance(input_tensor, list):
             ttnn.deallocate(input_tensor)  # (the chunk's H2D ids: a fresh tensor per chunk)
         n = self.acks.chunk_done(self._ack_layers(), slot, start, start, request_id)
+        self._check_ack_bridge()
         self.chunks["empty"] += 1
         logger.info(f"[dnij port] chunk [{start}, {start}) slot {slot} EMPTY (declined before compute): {n} acks only")
         return None
