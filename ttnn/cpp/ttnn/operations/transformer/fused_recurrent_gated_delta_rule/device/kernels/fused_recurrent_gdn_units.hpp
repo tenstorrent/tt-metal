@@ -45,4 +45,11 @@ constexpr uint32_t cores_for(uint32_t N, uint32_t units_per_core) { return ceil_
 // The most units a core runs when N units are balanced over C cores.
 constexpr uint32_t busiest_core_units(uint32_t N, uint32_t C) { return ceil_div(N, C); }
 
+// The shared q and k of the first token (fused_recurrent_gdn_cb.hpp): a head in several slices, every unit on its
+// own core. With fewer cores DRAM serves the duplicate rows faster than a slice hands them over (measured).
+constexpr uint32_t shared_qk_min_cores = 48;
+constexpr bool shares_first_qk(uint32_t N, uint32_t C, uint32_t NV) {
+    return NV > 1 && C == N && C >= shared_qk_min_cores;
+}
+
 }  // namespace gdn_decode_units

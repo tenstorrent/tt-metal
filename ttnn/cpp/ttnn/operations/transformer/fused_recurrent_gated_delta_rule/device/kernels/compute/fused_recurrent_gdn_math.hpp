@@ -6,7 +6,7 @@
 // as compute-kernel functions over circular buffers whose ids the program factory assigns (every id is a parameter).
 // The caller owns the token loop and the ring of state CBs; decode_token does one token:
 //
-//   e      = exp(g)                        constants pass: the API's exact exp_tile, faces 0 and 2 of gcol32 -> ecol32
+//   e      = exp(g)                        constants pass: the API's exact exp_tile, rows 0..3 of gcol32 -> ecol32
 //   c      = q~ . k^                       constants pass: d = k.q on the FPU (Kt products qk16 x qcol32); with Norm,
 //                                          the squares of the raw rows on the SFPU give ik = 1/|k| and s_q = scale/|q|.
 //                                          c = d ik s_q. e, beta, c, (ik, -, s_q, -) go to ebc16, column 0, bands 0..3
@@ -71,7 +71,7 @@ struct TokenCbs {
     uint32_t gcol32;     // 32x32: column 0 = g in all 32 rows (reader, utd)
     uint32_t bcol16;     // 16x32: column 0 = beta in rows 0-15 (reader, utd)
     uint32_t ones32;     // 32x32 of 1.0 (reader, once)
-    uint32_t ecol32;     // 32x32: column 0 = e (compute, utd; only column 0 of faces 0 and 2 is ever read)
+    uint32_t ecol32;     // 32x32: column 0 rows 0..3 = e (compute, utd; nothing else of it is ever read)
     uint32_t r16;        // Vt x 16x32: row 0 = r_k, row 2 = r_q (compute, utd); unused in the fused form
     uint32_t craw16;     // 16x32: [0,0] = c (compute)
     uint32_t ccol32;     // 32x32 of c: allocated by the factory but not produced or read by these passes (c goes from
@@ -106,14 +106,14 @@ inline void check_state_views(StateCb s) {
         "state CB views diverged: the mm view needs a single-buffered CB produced and consumed whole"));
 }
 
-// Constants pass (three acquires). 1: ecol32 <- exp(gcol32) on the column-0 vectors (column 0 of all 32 rows; the
-// other columns are never read). 2: d = k.q on the FPU (Kt products qk16 x qcol32, [0,0] of slot 0) and, with Norm,
-// the squares of the raw rows on the SFPU (exact copies of the qk16 tiles through their utd view, k in row 0 and q in
-// row 2, squared and summed in fp32) from which norm_scalars forms the norm tile N (column 0: row 0 = ik = 1/|k|, row 2
-// = s_q = scale/|q|; without Norm, 1 and scale; rows 1 and 3 only meet padding rows); c = d * ik * s_q goes to
-// craw16 and N to ncol16. 3: the FPU scalar broadcast of craw16[0,0] onto ones32 (c in every element of slot 0),
-// copies of ecol32, bcol16 and ncol16, and build_ebcn16 -> ebc16 (column 0 rows 0-3 = e, 4-7 = beta, 8-11 = c,
-// 12-15 = ik, -, s_q, -). The vector pass applies band 3 to the read products (k.S * ik, q.S * s_q) and to u before
+// Constants pass (three acquires). 1: ecol32 <- exp(gcol32) on one SFPU vector (rows 0..3 of column 0, all the
+// later passes read of e; the tile's other elements keep g). 2: d = k.q on the FPU (Kt products qk16 x qcol32, [0,0] of
+// slot 0) and, with Norm, the squares of the raw rows on the SFPU (exact copies of the qk16 tiles through their utd
+// view, k in row 0 and q in row 2, squared and summed in fp32) from which norm_scalars forms the norm tile N (column 0:
+// row 0 = ik = 1/|k|, row 2 = s_q = scale/|q|; without Norm, 1 and scale; rows 1 and 3 only meet padding rows); c = d *
+// ik * s_q goes to craw16 and N to ncol16. 3: the FPU scalar broadcast of craw16[0,0] onto ones32 (c in every element
+// of slot 0), copies of ecol32, bcol16 and ncol16, and build_ebcn16 -> ebc16 (column 0 rows 0-3 = e, 4-7 = beta, 8-11 =
+// c, 12-15 = ik, -, s_q, -). The vector pass applies band 3 to the read products (k.S * ik, q.S * s_q) and to u before
 // the update (u * ik), and that is the whole of the norm and the scale: no input tile is re-packed. Waits gcol32 (1),
 // qk16 (Kt), qcol32 (Kt), ones32 (1), bcol16 (1); pushes ecol32 (1) and ebc16 (1); craw16 and ncol16 are produced,
 // consumed and popped here.
@@ -144,7 +144,8 @@ void constants_pass(
     copy_init(cb_gcol32);
     copy_tile(cb_gcol32, 0, 0);
     ckernel::exp_tile_init<false>();
-    ckernel::exp_tile<false>(0, ckernel::VectorMode::C);
+    // One SFPU vector: rows 0..3 of column 0 are all the passes read of e.
+    ckernel::exp_tile<false, false, ckernel::InputClamping::ClampToNegative, 1>(0, ckernel::VectorMode::None);
     tile_regs_commit();
     tile_regs_wait();
     pack_init(cb_ecol32);

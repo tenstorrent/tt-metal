@@ -1849,12 +1849,15 @@ def _fused_recurrent_gdn_time_ns(heads, kt, vt, tokens, nv, cores, units_on_core
     later_token = 2950 + 1420 * vs
     later_unit = 3000 + 1100 * vs
     state_tiles = heads * kt * vt
+    # The slices of a head share q and k from 48 cores on, when every unit has its own core.
+    shares_qk = nv > 1 and cores == heads * nv and cores >= 48
+    traffic = 75 * 48 + 15 * (cores - 48) if shares_qk else 75 * cores
     core = (
         first
         + (tokens - 1) * later_token
         + (units_on_core - 1) * (later_unit + (tokens - 1) * later_token)
         + state_tiles * 25 // 2
-        + 75 * cores
+        + traffic
     )
     return max(core, 2000 + state_tiles * 25)
 

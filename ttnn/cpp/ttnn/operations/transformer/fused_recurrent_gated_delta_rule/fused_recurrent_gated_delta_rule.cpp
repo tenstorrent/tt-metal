@@ -38,17 +38,21 @@ constexpr const char* kOp = "fused_recurrent_gated_delta_rule";
 //   each later unit's first token      3000 + 1100 Vs
 //   the call's state, read and written 12.5 per state tile         the part the compute does not hide
 //   each core                          75                          DRAM and NoC traffic of one more core
+//   each core past 48, q and k shared  15                          gdn_decode_units::shares_first_qk
 // and, when the state traffic is the bound (large batches): 2000 + 25 per state tile.
-// Splitting a head shortens a core's compute, but the head's state bytes stay and every core adds traffic, so the
-// largest NV is not always the fastest: at one token four slices win up to 72 cores, and two wherever they fit.
+// Splitting a head shortens a core's compute, but the head's state bytes stay and every core adds traffic. At one
+// token the most slices that fit the grid win.
 uint64_t predicted_time_ns(uint64_t heads, uint64_t Kt, uint64_t Vt, uint64_t T, uint64_t NV, uint64_t C, uint64_t U) {
     const uint64_t Vs = Vt / NV;
     const uint64_t first = 4000 + 3150 * Vs - 100 * Vs * Vs;
     const uint64_t later_token = 2950 + 1420 * Vs;
     const uint64_t later_unit = 3000 + 1100 * Vs;
     const uint64_t state_tiles = heads * Kt * Vt;
+    const uint64_t shared_from = gdn_decode_units::shared_qk_min_cores;
+    const uint64_t traffic =
+        gdn_decode_units::shares_first_qk(heads * NV, C, NV) ? 75 * shared_from + 15 * (C - shared_from) : 75 * C;
     const uint64_t core =
-        first + (T - 1) * later_token + (U - 1) * (later_unit + (T - 1) * later_token) + state_tiles * 25 / 2 + 75 * C;
+        first + (T - 1) * later_token + (U - 1) * (later_unit + (T - 1) * later_token) + state_tiles * 25 / 2 + traffic;
     const uint64_t dram = 2000 + state_tiles * 25;
     return std::max(core, dram);
 }

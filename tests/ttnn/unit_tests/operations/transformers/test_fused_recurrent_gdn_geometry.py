@@ -87,16 +87,16 @@ def test_unit_ids(batch_size, num_value_heads, num_slices):
     assert repr(geo).startswith("FusedRecurrentGdnGeometry(num_slices=")
 
 
-# (B, HV, V) -> the op's pick of NV on the 110-core grid of a p150: four slices up to 72 cores, two while they fit the
-# grid, else whole heads; NV divides V / 32.
+# (B, HV, V) -> the op's pick of NV on the 110-core grid of a p150: the most slices whose units fit the grid; NV
+# divides V / 32.
 PICKS = [
     ((1, 12, 128), 4),  # Qwen3.6-27B TP 4: 48 cores
     ((1, 6, 128), 4),  # TP 8
     ((2, 8, 128), 4),  # 35B-A3B TP 4 at B 2: 64 cores
     ((3, 6, 128), 4),  # 72 cores
-    ((1, 24, 128), 2),  # Kimi-K3: four slices would take 96 cores
-    ((2, 12, 128), 2),
-    ((1, 32, 128), 2),  # Qwen3.5-9B: 64 cores
+    ((1, 24, 128), 4),  # Kimi-K3: 96 cores
+    ((2, 12, 128), 4),  # 96 cores
+    ((1, 32, 128), 2),  # Qwen3.5-9B: 64 cores, four slices would take 128
     ((4, 12, 128), 2),  # 96 cores
     ((8, 12, 128), 1),  # two slices would take 192 cores
     ((1, 12, 64), 2),  # V / 32 = 2
@@ -119,20 +119,20 @@ def test_default_num_slices(shape, num_slices):
 # Program device time measured on a P100 on 2026-12-02 (us, fp32 inputs, the state in DRAM) for (B, HV, T, num_slices,
 # units_per_core); None is the op's pick. The cost model's estimate must be within 15 % of each.
 MEASURED_US = [
-    ((1, 12, 1, None, None), 13.09),
-    ((1, 12, 1, 1, None), 18.23),
-    ((1, 12, 1, 2, None), 14.10),
-    ((1, 6, 1, None, None), 10.71),
-    ((1, 24, 1, None, None), 17.86),
-    ((1, 32, 1, None, None), 21.89),
-    ((2, 12, 1, None, None), 17.22),
-    ((4, 12, 1, None, None), 26.32),
-    ((8, 12, 1, None, None), 41.46),
-    ((16, 12, 1, None, None), 77.72),
-    ((32, 12, 1, None, None), 152.28),
-    ((1, 12, 4, None, None), 26.32),
-    ((1, 12, 8, None, None), 42.77),
-    ((1, 12, 12, None, None), 61.16),
+    ((1, 12, 1, None, None), 12.55),
+    ((1, 12, 1, 1, None), 18.39),
+    ((1, 12, 1, 2, None), 13.79),
+    ((1, 6, 1, None, None), 10.36),
+    ((1, 24, 1, None, None), 16.76),
+    ((1, 32, 1, None, None), 20.65),
+    ((2, 12, 1, None, None), 16.24),
+    ((4, 12, 1, None, None), 23.43),
+    ((8, 12, 1, None, None), 41.50),
+    ((16, 12, 1, None, None), 76.53),
+    ((32, 12, 1, None, None), 151.48),
+    ((1, 12, 4, None, None), 26.17),
+    ((1, 12, 8, None, None), 42.86),
+    ((1, 12, 12, None, None), 60.64),
     ((1, 12, 1, 1, 2), 24.24),
     ((1, 12, 1, 1, 12), 107.91),
     ((1, 12, 1, 4, 4), 23.22),

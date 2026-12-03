@@ -28,9 +28,8 @@ void bind_fused_recurrent_gated_delta_rule(nb::module_& mod) {
         NV cores, and its results are bit-identical to the unsplit head's. The units are balanced over the cores,
         and a core runs its units one after the other, so a call with more units than cores runs too; the results
         do not depend on the placement either. A field left None is chosen by the op: it takes the slices per head
-        with the lowest time by its cost model (at K = V = 128: a head in four while the units take at most 72
-        cores, in two while they fit the grid, and whole otherwise), and it spreads the units over as many cores
-        as the grid has.
+        with the lowest time by its cost model (at K = V = 128: the most slices, of four, two or one, whose
+        units fit the grid), and it spreads the units over as many cores as the grid has.
 
         Keyword Args:
             num_slices (int, optional): NV, the V-slices per head: 1, 2 or 4, a divisor of V / 32 (V / 32 / NV tile

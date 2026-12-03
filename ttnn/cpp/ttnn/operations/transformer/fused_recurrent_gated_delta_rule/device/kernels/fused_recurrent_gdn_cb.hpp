@@ -23,7 +23,7 @@
 //   c_6   S          32x32  kv x 2    the state at t = 0, of this unit and the next   reader -> pass 2 seed (utd); c_20 is its matmul view
 //   c_7   ones32     32x32  1         all 1.0, written once at kernel start           reader -> constants pass in0
 //   c_8   zero32     32x32  1         zeros, written once                             reader -> compute (utd)
-//   c_9   ecol32     32x32  1         exp(gcol32): column 0 = e, elsewhere 1          compute -> vector pass, pass 2 (utd)
+//   c_9   ecol32     32x32  1         column 0 rows 0..3 = e = exp(g)                 compute -> vector pass, pass 2 (utd)
 //   c_10  obf16      n/a    1 page    the writer's bf16 rows of o, Vt x 2 x 32 B       writer scratch (bf16 output only)
 //   c_11  craw16     16x32  1         [0, 0] = c = q_tilde . k_hat                    compute -> constants pass
 //   c_12  raw64      n/a    1 page    the 64-byte DRAM-aligned chunks of bf16 rows      reader scratch (bf16 inputs only)
@@ -95,6 +95,15 @@ constexpr uint32_t s3_mm = 22;  // matmul-operand id of s3 (same L1 as c_15)
 constexpr uint32_t qk16_utd = 23;  // the exact-copy view of qk16 for the norm's squares (never pushed; pointer synced)
 constexpr uint32_t ncol16 = 24;    // the norm scalars ik, s_q in column 0 rows 0 and 2, compute-internal
 constexpr uint32_t num_cbs = 25;   // c_0 .. c_24 (blkidx only in ring mode, raw64 only with bf16 inputs)
+
+// The shared q and k of the first token. The slices of a head read the same q and k rows, and a call's first token
+// is read while the state is read too. So when every unit has its own core, DRAM serves these rows once per head:
+// slice 0 reads them into its qk16 tiles and counts them on the semaphores of the head's other slices, and those
+// read the tiles from slice 0 over the NoC, then count back. Slice 0 keeps the tiles until every slice has counted
+// back. Each slice reads its own v, g and beta, and the later tokens, from DRAM.
+constexpr uint32_t share_semaphore = 0;  // the id of the cores' semaphore: "q and k are in", and the counts back
+// The part of a qk16 tile that holds the rows: face 0, and rows 0..2 of face 1.
+constexpr uint32_t qk16_rows_bytes = 1024u + 3u * 64u;
 // A state CB under its two ids (see the note above). single(id) is the degenerate pair for a CB that is only ever
 // copied, never a matmul operand (a test's output CB).
 struct StateCb {
