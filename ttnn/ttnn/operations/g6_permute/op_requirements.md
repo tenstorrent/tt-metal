@@ -146,3 +146,18 @@ Keep the Refinement 5 FLUX trid fix (writer resets `noc_async_write_set_trid(0)`
 **Done when**: F73 and the Qwen decode cases listed above are faster than now, the golden suite is green (including the FLUX hang cases), every case is still faster than stock ttnn, and no other case of the suite gets slower by more than 3 %.
 
 **Outcome**: F73 26.4 → 23.2 µs (−12 %, direct gather: the writer gathers from the reader's bank-staged slots, dropping the reader's compact copy); F74 82.9 → 80.1–81.5 µs, P44 7.7 µs, no case slower. F73 is now read-bound: 8 MiB of 64 B DRAM slots alone take 19.1 µs; the remaining ~4 µs is the last block's gather plus trailing group writes (writing earlier slows the other cores' reads: `WRITE_BEFORE_LAST_BLOCK` and smaller write groups both measured slower and are parked). Next: split the last block's gather across NCRISC and BRISC, or a smaller final block (≤ ~2 µs). Qwen cases (≤ 16 tiles) are below the 32-tile perf-measurement line and were not targeted; P53 untouched.
+
+### [ ] Refinement 7 — g6_permute answers every ttnn.permute call itself (no native fallback)
+
+**Type**: feature
+
+**Goal**: `g6_permute` must take every call that ttnn's own unit tests make to `ttnn.permute` and return what `ttnn.permute` returns (values, shape, padded shape, dtype, layout, memory config, tensor topology), with its own program(s), and never by running `ttnn.permute` or another native ttnn op. The first measurement (run r19, native fallback switched off) found 1597 of 1604 calls refused, in 35 different reasons; they are listed with their counts in `ttnn_unit_test_refusals.md` in this op's folder. Today the public `g6_permute` entry point only looks complete because it falls back to `ttnn.permute` when its strict entry point (`_g6_permute_strict`) refuses.
+
+**Task**: read `ttnn_unit_test_refusals.md` and ttnn's tests for the op (`tests/ttnn/unit_tests/operations/**/test_*permute*.py` and every other test that calls `ttnn.permute`), then widen the op until none of those calls is refused: every dtype, layout, rank, shape, memory placement (interleaved, sharded, DRAM, L1), argument and keyword form that ttnn's tests use. Widen SUPPORTED in the contract and the golden suite (cases that are expected refusals today become supported cases with bit-exact or tolerance checks as ttnn's tests do). Where ttnn returns a view or the input itself (no device program), return the same. Keep every case that is faster than stock faster than stock; a new path must be as fast as stock or faster on the production scenarios of the models, and the flagged perf case must not regress. Then remove the native fallback: the public `g6_permute` is the strict entry point (delete `NATIVE_FALLBACK`, `FALLBACK_CALLS` and the `ttnn.permute` call).
+
+**Done when**:
+- A new unit test `test_g6_permute_ttnn_calls.py` replays every call form of `ttnn_unit_test_refusals.md` (shape, dtype, layout, memory config, arguments) and compares with `ttnn.permute` run on the same input; it fails before the change and passes after.
+- The golden suite and the unit tests of `g6_permute` pass on healthy chips (reset the chips first).
+- The module has no fallback: `grep -n "ttnn\.permute(" ttnn/ttnn/operations/g6_permute/*.py` finds no call of the native op, and `NATIVE_FALLBACK` is gone.
+- ttnn's own unit tests that call `ttnn.permute` pass with the shim that switches `ttnn.permute` to `g6_permute` and every call is answered by `g6_permute` (the shim counts refusals; zero allowed).
+- The A/B against stock on the production scenarios shows no case that was faster before and is slower now; list the cases that tie or lose in the changelog.
