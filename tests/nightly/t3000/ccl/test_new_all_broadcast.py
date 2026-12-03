@@ -664,9 +664,17 @@ def test_all_broadcast_tile_rows_one_program(mesh_device):
 @pytest.mark.parametrize("mesh_device", [(2, 4)], indirect=True)
 def test_all_broadcast_tile_rows_sharded_output(mesh_device):
     """A sharded output's accessor takes its shapes at compile time, so an
-    interleaved input with a sharded output keeps a program per row count."""
+    interleaved input with a sharded output keeps a program per row count. The
+    output memory config is the same at both row counts, so only the guard
+    keeps the rows in the key."""
     torch.manual_seed(0)
     cluster_axis, ring_size = 1, mesh_device.shape[1]
+    output_mem_config = ttnn.create_sharded_memory_config(
+        [32, 512],
+        core_grid=ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 1))}),
+        strategy=ttnn.ShardStrategy.HEIGHT,
+        use_height_and_width_as_shard_shape=True,
+    )
     for rows in [32, 64]:
         chunks = [torch.randn(1, 1, rows, 512).bfloat16() for _ in range(ring_size)]
         x = ttnn.from_torch(
@@ -676,12 +684,6 @@ def test_all_broadcast_tile_rows_sharded_output(mesh_device):
             dtype=ttnn.bfloat16,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=(None, 2)),
-        )
-        output_mem_config = ttnn.create_sharded_memory_config(
-            [rows, 512],
-            core_grid=ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))}),
-            strategy=ttnn.ShardStrategy.HEIGHT,
-            use_height_and_width_as_shard_shape=True,
         )
         before = mesh_device.num_program_cache_entries()
         outs = ttnn.all_broadcast(
