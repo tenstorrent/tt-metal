@@ -67,8 +67,9 @@ FORCE_INLINE void setup(
             ++i1;
         }
         if (multi || i1 - i0 < 2 || pos == nall) continue;
-        const uint32_t c0 = i0 + (pos - i0) / EX_GRP * EX_GRP;
-        const uint32_t c1 = c0 + EX_GRP < i1 ? c0 + EX_GRP : i1;
+        constexpr uint32_t G = EX_GRP > 0 ? EX_GRP : 1;
+        const uint32_t c0 = i0 + (pos - i0) / G * G;
+        const uint32_t c1 = c0 + G < i1 ? c0 + G : i1;
         if (c1 - c0 < 2) continue;
         info[0] = c1 - c0;
         info[1] = pos - c0;
