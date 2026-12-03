@@ -176,6 +176,55 @@ PHASE_A_FORCE = (
 )
 
 
+# DSV41_PONE_ENGRAM_SHARE=1 (default off; tail 12-03, relpf/pone/audit_tail.md "Engram sharing"): one Engram table and one history for rel7 and P.
+# P reads rel7's raw host table per chunk (its load_ram copy; bit-exact for both: P's packed bytes are pack_rows of the same bytes) and
+# takes its n-gram tails from rel7's history (st.cache) of the request's user. Overrides the catalog's P table mode (logged).
+ENGRAM_SHARE_FORCE = (
+    ("DS41_ENGRAM_TABLE", "shared", "P holds no Engram table: rel7's host table, read per chunk (Engram sharing)"),
+)
+
+
+def engram_share_on(environ=None) -> bool:
+    return (os.environ if environ is None else environ).get("DSV41_PONE_ENGRAM_SHARE", "0") == "1"
+
+
+def rel7_tail(cache, user: int, start: int, n: int, dead: int = -1) -> torch.Tensor:
+    """the compressed ids of the ``n`` positions before ``start`` from rel7's n-gram history row of ``user`` (``cache``: hasher.st.cache,
+    written by the wire's chunk writes, the APC restore and decode; DEAD at image positions), DEAD where a position does not exist: P's
+    engram tail under DSV41_PONE_ENGRAM_SHARE=1 (P's DS41DeviceState.tail_src)."""
+    out = torch.full((int(n),), int(dead), dtype=torch.int64)
+    a, start = max(0, int(start) - int(n)), int(start)
+    if start > a:
+        out[int(n) - (start - a) :] = torch.as_tensor(cache[int(user), a:start]).long()
+    return out
+
+
+def install_shared_engram(m, log=print) -> None:
+    """DSV41_PONE_ENGRAM_SHARE=1, before P is built: P's engram rows read rel7's host tables (``m.host_rows.tables``: the load_ram copy,
+    or the checkpoint mapping with DSV41_ENGRAM_RAM=0; read at every gather, so a table that moves into RAM later is followed).
+    """
+    from models.demos.deepseek_v41_flash_d_p.tt import engram as PE
+
+    hr = getattr(m, "host_rows", None)
+    if hr is None or getattr(m, "hasher", None) is None:
+        raise ValueError("pone wire: DSV41_PONE_ENGRAM_SHARE=1 but rel7 has no host Engram table (host_rows / hasher)")
+    if int(m.hasher.st.DEAD) != -1:
+        raise ValueError(
+            f"pone wire: rel7's n-gram DEAD is {m.hasher.st.DEAD}, P's is -1: the histories do not share an encoding"
+        )
+    tabs = hr.tables
+
+    def provider(layer):
+        t = tabs[int(layer)]
+        return t.w.view(torch.uint8), t.s.view(torch.uint8)
+
+    PE.install_shared(provider)
+    log(
+        f"pone wire: Engram sharing ON: P reads rel7's host tables (layers {sorted(tabs)}, in RAM "
+        f"{[bool(getattr(t, 'in_ram', False)) for t in tabs.values()]}), P's tails from rel7's n-gram history"
+    )
+
+
 # a value the composed path cannot run with (refused when set explicitly)
 _REQUIRED = {
     "DS41_STORE": "paged",
@@ -197,7 +246,7 @@ def compose_env(environ=None, log=print):
             env[name] = val
             done[name] = val
     forced = {}
-    for name, val, why in PHASE_A_FORCE:
+    for name, val, why in PHASE_A_FORCE + (ENGRAM_SHARE_FORCE if engram_share_on(env) else ()):
         if env.get(name, val) != val:
             forced[name] = (env[name], val)
         env[name] = val
@@ -232,6 +281,13 @@ def check_env(environ=None, layers=None):
         )
     if env.get("DSV41_APC_PAGED", "0") == "1" and env.get("DSV41_PONE_APC", "0") != "1":
         bad.append("DSV41_APC_PAGED=1 needs DSV41_PONE_APC=1 (rel7's PagedApc commits rel7's prefill state)")
+    if engram_share_on(env):
+        if env.get("DS41_ENGRAM_TABLE") != "shared":
+            bad.append("DSV41_PONE_ENGRAM_SHARE=1 needs DS41_ENGRAM_TABLE=shared (P holds no table of its own)")
+        if env.get("DS41_ENGRAM_DEVICE", "off") == "on" or env.get("DS41_ENGRAM_DEVICE_TABLES", "off") == "on":
+            bad.append(
+                "DSV41_PONE_ENGRAM_SHARE=1 with DS41_ENGRAM_DEVICE / _TABLES=on: the device tables are P's own copy"
+            )
     if env.get("DSV41_PONE_IMAGES", "0") == "1":
         if env.get("DSV41_VISION", "0") != "1":
             bad.append("DSV41_PONE_IMAGES=1 needs DSV41_VISION=1 (rel7's vision tower makes P's image rows)")
@@ -378,6 +434,9 @@ class PoneBackend:
         self.snap_scratch = snap_scratch if snap_scratch is not None else self._new_scratch()
         # PONE_WIRE_SNAP_FINAL=1: P's served snapshots only on the request's final chunk (a zone chunk before it would write all 40, rewritten)
         self.snap_final = os.environ.get("PONE_WIRE_SNAP_FINAL", "0") == "1"
+        # (Engram sharing: P's tails from rel7's history of the chunk's user; _CHECK = also P's own, raise on a difference)
+        self.engram_share = engram_share_on()
+        self.engram_share_check = os.environ.get("DSV41_PONE_ENGRAM_SHARE_CHECK", "0") == "1"
         self.stats = dict(
             requests=0, chunks=0, zone_chunks=0, carries=0, aborts=0, host_ms_chunk=0.0, host_ms_final=0.0,
             inflight_wait_ms=0.0, first_wait_ms=0.0,
@@ -466,6 +525,11 @@ class PoneBackend:
         if final:
             r.last_lo = lo
         rt = self.p.runtime
+        if self.engram_share and getattr(self.m, "hasher", None) is not None:
+            pst = rt.state(self.p.kv, r.slot)
+            st7 = self.m.hasher.st
+            pst.tail_src = lambda start, n, _c=st7.cache, _u=u, _d=int(st7.DEAD): rel7_tail(_c, _u, start, n, _d)
+            pst.tail_check = self.engram_share_check
         if self.tail is not None and not r.tail_bound:
             self.tail.bind(u, r.total, bool(want_logits))
             r.tail_bound = True
@@ -916,6 +980,8 @@ def build_backend(m, vision_install=None, log=print):
     weight_source.install(PT.Rel7Weights(m))
     slots = int(os.environ.get("DSV41_PONE_P_SLOTS", "1"))
     max_seq = int(os.environ.get("P7_P_MAXSEQ", "1044480"))
+    if engram_share_on():
+        install_shared_engram(m, log=log)
     Cls = _pinproc_cls()
     Cls.vision_install = vision_install
     p = Cls(m.md, nslot=slots, max_seq=max_seq, log=log, n_layers=nl)

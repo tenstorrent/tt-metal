@@ -145,6 +145,30 @@ class _MappedTable:
         return v.flatten(-2).to(torch.bfloat16).reshape(*shape, -1)
 
 
+def start_load_ram_background(sh: _Shards, layer_ids):
+    """DSV41_ENGRAM_RAM_BG=1: the ``_MappedTable`` of each Engram layer and ONE background thread that runs their ``load_ram`` (the same
+    copy as the serial path) -> (tables {layer: _MappedTable}, future of the load's seconds), or None without Engram layers. A lookup
+    while the load runs reads the same bytes through the mapping (``rows`` reads ``w`` / ``s`` as they are)."""
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    layer_ids = list(layer_ids)
+    if not layer_ids:
+        return None
+    tables = {lid: _MappedTable(sh, lid) for lid in layer_ids}
+    t0 = time.time()
+
+    def load():
+        for t in tables.values():
+            t.load_ram()
+        return time.time() - t0
+
+    ex = ThreadPoolExecutor(1, thread_name_prefix="engram_ram_bg")
+    fut = ex.submit(load)
+    ex.shutdown(wait=False)
+    return tables, fut
+
+
 class HostEngramRows:
     """Token ids -> the rows each Engram layer reads, [B, 1, Kin] bf16 (24 rows of the table per token and layer)."""
 

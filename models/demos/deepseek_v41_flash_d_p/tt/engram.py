@@ -17,7 +17,8 @@ This runs in the device model's ``begin_chunk(tokens, start)`` (agent rule 5: a 
 
 Where the table is read from (ENGRAM_TABLE; bringup/ENGRAM_HOST_PATH.md): mmap = the checkpoint mapping with
 MADV_RANDOM over the table's bytes (one 4 KB page a row; the kernel's read-ahead would fault in up to read_ahead_kb a
-random 256-byte row: ~7 s a 5120-token chunk cold on the QB, so the mapping never reads ahead); resident = the table held in
+random 256-byte row: ~7 s a 5120-token chunk cold on the QB, so the mapping never reads ahead); shared = rel7's table in the same process (its load_ram copy;
+pone DSV41_PONE_ENGRAM_SHARE=1), read like mmap's, P holds no table; resident = the table held in
 anonymous memory from build on (4 KB pages unless ENGRAM_HUGEPAGES=on; the file pages it read dropped from the page cache;
 with ENGRAM_BUILD=background built on one thread while the weights load, the first chunk waits for it): with
 ENGRAM_ROWS=bfp8 already as bfloat8_b (272 B a row, exponents next to the magnitudes; tt/engram_bfp8.py), the chunk's
@@ -61,6 +62,52 @@ def _host_impl():
     else:
         from . import engram_bfp8 as impl
     return impl
+
+
+# ---------------------------------------------------------------------- ENGRAM_TABLE=shared (pone, tail 12-03: Engram sharing)
+# One host table for the whole process: rel7's (the D model's) raw table, its load_ram copy (or its mapping), read by P per chunk the
+# way the mmap mode reads the checkpoint: gather the e4m3 / e8m0 bytes, pack bfloat8_b (pack_rows), tile. The bytes equal the resident
+# packed table's (that table is pack_rows of the same bytes), and rel7 keeps its exact rows: bit-exact on both sides
+# (relpf/pone/audit_tail.md "Engram sharing" E4). Installed by the pone wire (DSV41_PONE_ENGRAM_SHARE=1) before P is built.
+_SHARED = None  # provider(layer) -> (weight uint8 [N, 256] e4m3 bits, scale uint8 [N, dim / 32] e8m0 bits)
+
+
+def install_shared(provider) -> None:
+    """``provider(layer)`` -> the raw table bytes of an engram layer as uint8 views (read at every gather: a table that moves from
+    its mapping into RAM while P runs is followed); None uninstalls."""
+    global _SHARED
+    _SHARED = provider
+
+
+def shared_installed() -> bool:
+    return _SHARED is not None
+
+
+def tail_from_history(history, start: int, tail: torch.Tensor, token_map: torch.Tensor) -> torch.Tensor:
+    """P's own engram tail at ``start``: ``tail`` (a new tail, DEAD everywhere) with its last positions = the compressed ids of the
+    raw ids ``history[start - len(tail) : start]`` (fewer at the sequence start: those stay DEAD). The image sentinel's token-map
+    entry is DEAD (vision_p.enable_engram_sentinel), so an image position is DEAD as in rel7's history."""
+    last = history[max(0, start - tail.shape[0]) : start]
+    if last.numel():
+        tail[-last.numel() :] = token_map[last]
+    return tail
+
+
+def engram_tail(history, start: int, rows, tail_src=None, check: bool = False, layer=None) -> torch.Tensor:
+    """the tail a chunk at ``start`` hashes with (DS41DeviceState.note_tokens, per engram layer ``rows``): P's own from its history,
+    or with ``tail_src`` (pone Engram sharing, DSV41_PONE_ENGRAM_SHARE=1: ``tail_src(start, n)`` = the compressed ids from rel7's n-gram
+    history of the request's user) that one: one history. ``check``: the own tail is computed too and a difference raises (the A/B).
+    """
+    if tail_src is None:
+        return tail_from_history(history, start, rows.new_tail(), rows.hasher.token_map)
+    shared = tail_src(start, rows.new_tail().shape[0]).long()
+    if check:
+        own = tail_from_history(history, start, rows.new_tail(), rows.hasher.token_map)
+        if not torch.equal(shared, own):
+            raise RuntimeError(
+                f"pone Engram sharing: layer {layer} tail at {start} from rel7's history {shared.tolist()} != P's own {own.tolist()}"
+            )
+    return shared
 
 
 def _build_in_background(fn):
@@ -231,7 +278,22 @@ class TtEngramRows:
         self._staged = None  # ENGRAM_ASYNC: the bfp8 staging host tensor (_staging)
         self._staged_tp = None  # HOST_HIDE=on (P.78): the per-chip staging host tensor (_staging_tp)
         ck = getattr(table, "ckpt", None)
-        if self.mode == "mmap":
+        if self.mode == "shared":  # (no table of P's own: rel7's bytes through install_shared, checked here once)
+            if _SHARED is None:
+                raise RuntimeError(
+                    "ENGRAM_TABLE=shared: no shared table installed (the pone wire installs rel7's, DSV41_PONE_ENGRAM_SHARE=1)"
+                )
+            w, sc = _SHARED(layer)
+            if (
+                tuple(w.shape) != (table.num_rows, table.dim)
+                or tuple(sc.shape) != tuple(table.scale.shape)
+                or w.dtype != torch.uint8
+            ):
+                raise ValueError(
+                    f"ENGRAM_TABLE=shared: layer {layer} table {tuple(w.shape)} / {tuple(sc.shape)} {w.dtype}, P expects "
+                    f"{(table.num_rows, table.dim)} / {tuple(table.scale.shape)} uint8"
+                )
+        elif self.mode == "mmap":
             madvise_random(ck, layer)
         elif self.mode == "resident" and self.format == "bfp8":
 
@@ -256,23 +318,31 @@ class TtEngramRows:
             p = self._packed = p.result()
         return p
 
+    def table_bytes(self):
+        """(weight, scale) uint8: rel7's shared table (ENGRAM_TABLE=shared, read now: it may have moved into RAM since the last
+        chunk), else this layer's own."""
+        if self.mode == "shared":
+            return _SHARED(self.layer)
+        return self.weight, self.scale
+
     def gather(self, ids: torch.Tensor):
         """The 8-bit table bytes of ids [...] in their order: (e4m3 [n, dim], e8m0 [n, dim / 32]) uint8, the gather
-        split over self.threads, from self.weight / scale."""
+        split over self.threads, from self.weight / scale (ENGRAM_TABLE=shared: rel7's table)."""
+        weight, scale = self.table_bytes()
         flat = ids.reshape(-1)
         n = flat.numel()
         assert int(flat.min()) >= 0 and int(flat.max()) < self.table.num_rows, "engram row out of range"
         order = torch.argsort(flat)  # sorted reads: neighbouring rows share pages
         sids = flat[order]
         w = torch.empty(n, self.table.dim, dtype=torch.uint8)
-        s = torch.empty(n, self.scale.shape[1], dtype=torch.uint8)
+        s = torch.empty(n, scale.shape[1], dtype=torch.uint8)
         k = max(1, min(self.threads, n))
         edges = [n * j // k for j in range(k + 1)]
 
         def part(j):
             a, b = edges[j], edges[j + 1]
-            w[order[a:b]] = self.weight[sids[a:b]]
-            s[order[a:b]] = self.scale[sids[a:b]]
+            w[order[a:b]] = weight[sids[a:b]]
+            s[order[a:b]] = scale[sids[a:b]]
 
         if self.pool is None or k == 1:
             part(0) if k == 1 else [part(j) for j in range(k)]

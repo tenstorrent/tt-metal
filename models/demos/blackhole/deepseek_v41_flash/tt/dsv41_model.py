@@ -31,7 +31,11 @@ from models.demos.blackhole.deepseek_v41_flash.tt import slot_buckets as SB
 from models.demos.blackhole.deepseek_v41_flash.tt import uni_policy
 from models.demos.blackhole.deepseek_v41_flash.tt.decoder import DSV41Decoder
 from models.demos.blackhole.deepseek_v41_flash.tt.device_head import DSV41DeviceEmbedding, DSV41DeviceHead
-from models.demos.blackhole.deepseek_v41_flash.tt.engram import DSV41DeviceEngram, HostEngramRows
+from models.demos.blackhole.deepseek_v41_flash.tt.engram import (
+    DSV41DeviceEngram,
+    HostEngramRows,
+    start_load_ram_background,
+)
 from models.demos.blackhole.deepseek_v41_flash.tt.engram_ragged import RaggedNgramHash
 from models.demos.blackhole.deepseek_v41_flash.tt.h2d import replay
 from models.demos.blackhole.deepseek_v41_flash.tt.indexer import pos_buckets
@@ -225,6 +229,16 @@ class Model:
         )
         self.sources, self.attns, self.built, self.step_groups, pls = {}, {}, [], {}, []
         sh = _Shards()
+        # DSV41_ENGRAM_RAM_BG=1 (default off; tail 12-03, pone Engram sharing): the Engram tables' load_ram starts HERE on one background
+        # thread, so its ~2 x 95 GB read overlaps the layer build instead of following it (134 s serial [M .45]); joined below where
+        # host_rows takes the tables, so everything after that line sees the same tables in RAM as today
+        self._engram_bg = (
+            start_load_ram_background(sh, [l for l in (1, 14) if l in self.layer_ids])
+            if keep is None
+            and os.environ.get("DSV41_ENGRAM_RAM_BG", "0") == "1"
+            and os.environ.get("DSV41_ENGRAM_RAM", "1") == "1"
+            else None
+        )
         pool = ThreadPoolExecutor(max_workers=2)
         futs = {}
         submit = lambda L: (
@@ -313,7 +327,7 @@ class Model:
                 tuple(engram_ids),
                 max_batch_size=self.B,
                 max_seq_len=max_ctx + 1024,
-                tables=None if keep is None else keep["tables"],
+                tables=(None if self._engram_bg is None else self._engram_bg[0]) if keep is None else keep["tables"],
             )
             if engram_ids
             else None
@@ -327,6 +341,12 @@ class Model:
                 self.hasher = TorchFastNgramHash(self.host_rows.engram.hash)
             else:
                 self.hasher = RaggedNgramHash(self.host_rows.engram.hash)
+            if self._engram_bg is not None:  # (DSV41_ENGRAM_RAM_BG: the background load, joined here)
+                t1 = time.time()
+                took = self._engram_bg[1].result()
+                log(
+                    f"Engram tables in process memory (background load {took:.0f}s, waited {time.time() - t1:.0f}s here)"
+                )
             if os.environ.get("DSV41_ENGRAM_RAM", "1") == "1" and not all(
                 t.in_ram for t in self.host_rows.tables.values()
             ):

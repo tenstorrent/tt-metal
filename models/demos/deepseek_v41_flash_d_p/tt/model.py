@@ -321,6 +321,11 @@ class DS41DeviceState:
         self.tail = {i: model.engram[i].new_tail() for i in model.engram}
         self.tokens = None
         self.history = None  # this slot's real token ids by position (host; the engram tail of any start)
+        # pone Engram sharing (DSV41_PONE_ENGRAM_SHARE=1, tail 12-03): ``tail_src(start, n)`` -> the compressed ids of the n positions
+        # before ``start`` from rel7's n-gram history of the request's user (DEAD where a position does not exist / is an image), set by
+        # the wire per chunk: one history. ``tail_check``: also compute the own tail and raise on a difference (the device A/B)
+        self.tail_src = None
+        self.tail_check = False
         # P.87 (ENGRAM_DEVICE=on): the slot's id history on the device (made at its first device-path chunk), and
         # where the engram tails are current: "host" (st.tail / history; a device chunk first takes them over as an
         # explicit tail), "device" (the device history; a host-path chunk first reads it back), "both"
@@ -368,12 +373,11 @@ class DS41DeviceState:
             self.history = torch.zeros(self.max_seq, dtype=torch.int64)
         self.history[start:end] = tokens.reshape(-1)[: end - start].long()
         self.engram_where = "host"
+        from .engram import engram_tail
+
+        # (tail_src: pone Engram sharing, one history = rel7's; tt/engram.engram_tail)
         for i, rows in self.model.engram.items():
-            t = rows.new_tail()
-            last = self.history[max(0, start - t.shape[0]) : start]
-            if last.numel():
-                t[-last.numel() :] = rows.hasher.token_map[last]
-            self.tail[i] = t
+            self.tail[i] = engram_tail(self.history, start, rows, self.tail_src, self.tail_check, i)
 
     def device_engram(self, start: int):
         """P.87: (the device id history, the explicit tail tensor or None) for a device-path chunk at ``start``; a slot

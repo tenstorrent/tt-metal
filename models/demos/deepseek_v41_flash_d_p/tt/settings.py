@@ -913,7 +913,7 @@ TABLE = {
     # ---- engram host path (2x2 session, bringup/ENGRAM_HOST_PATH.md; ENGRAM_TABLE / _GATHER_THREADS: rows bit-identical)
     "ENGRAM_TABLE": Setting(
         "resident",
-        ("mmap", "resident"),
+        ("mmap", "resident", "shared"),
         "where tt/engram.py reads the engram tables (layers 1, 14; 94.5 GiB each, 8-bit). mmap = the checkpoint "
         "mapping with MADV_RANDOM over the table's bytes (one 4 KB page a row; owner 2026-11-06: the read-ahead mapping, "
         "each random 256-byte row faulting in up to read_ahead_kb, is gone, and 'random' is this mode's old name); "
@@ -924,7 +924,10 @@ TABLE = {
         "holds the rows already as bfloat8_b (272 B a row, 104.4 GB a layer; built in 84 s at 1.24 GB/s) and a 5120-token "
         "chunk takes 7.6 ms on 8 threads from hash to TILE bytes. Default resident (owner 2026-10-28; random before). "
         "Tests: mmap (owner 2026-10-28: no table build at every test's start; rows bit-identical, "
-        "tests/test_engram_table_modes.py); a timed gate sets DS41_ENGRAM_TABLE=resident (X.3, owner 2026-11-06)",
+        "tests/test_engram_table_modes.py); a timed gate sets DS41_ENGRAM_TABLE=resident (X.3, owner 2026-11-06). "
+        "shared (pone, tail 12-03, relpf/pone/audit_tail.md 'Engram sharing'): no table of P's own; rel7's raw table in the "
+        "same process (its load_ram copy), installed by the pone wire (DSV41_PONE_ENGRAM_SHARE=1, tt/engram.install_shared) and "
+        "read per chunk like mmap (gather + pack_rows + tiling): the resident packed table's bytes, ~194.6 GiB of host RAM less",
         test="mmap",
     ),
     "ENGRAM_HUGEPAGES": Setting(
