@@ -38,10 +38,7 @@ MIX = {"mode": 2 if os.environ.get("MAGI2_MHC_MIX2", "0") == "1" else MODE,
        # are bf16, so c * x is exact in fp32 and both round acc + c * x once: bit-identical by construction, checked
        # bitwise against mode 0 on the first call per shape (_FMA_CHECKED; off for good if they differ).
        # MAGI2_MIX_FMA=1; toggled by the pass A/B (MAGI2_AB=mixfma).
-       "fma": os.environ.get("MAGI2_MIX_FMA", "0") == "1",
-       # a42 "mixrb": positions per read barrier (rb) / write barrier (wb) in the mix kernels (data movement only;
-       # MAGI2_MIX_RB / MAGI2_MIX_WB, 0 = one per position as before)
-       "rb": int(os.environ.get("MAGI2_MIX_RB", "0")), "wb": int(os.environ.get("MAGI2_MIX_WB", "0"))}
+       "fma": os.environ.get("MAGI2_MIX_FMA", "0") == "1"}
 _BAD_MODES: set = set()
 _FMA_CHECKED: dict = {}  # (shape, n_out, has y, offsets) -> mode 3 was bitwise mode 0 on the first call
 
@@ -169,11 +166,7 @@ def mhc_mix(x: ttnn.Tensor, comb: ttnn.Tensor, n: int, y: ttnn.Tensor | None = N
     key = (id(device), T, C, n, n_out, has_y, mode) + tuple(t.memory_config().buffer_type for t in io)
     if offs != (0, 0):
         key += offs
-    rb, wb = int(MIX["rb"]), int(MIX["wb"])
-    if rb > 1 or wb > 1:
-        key += (("rbwb", rb, wb),)
-    kernels, cbs, phash = _PROGRAMS.get(key) or _build(key, x, y_t, comb, post_t, out, n, n_out, has_y, mode, offs,
-                                                       rb=rb, wb=wb)  # fmt: skip
+    kernels, cbs, phash = _PROGRAMS.get(key) or _build(key, x, y_t, comb, post_t, out, n, n_out, has_y, mode, offs)
     # per launch only the buffer addresses change (common runtime args); a cache hit rewrites them in place
     kernels[0].common_runtime_args = [x.buffer_address(), y_t.buffer_address(), comb.buffer_address(),
                                       post_t.buffer_address()]  # fmt: skip
@@ -380,11 +373,9 @@ def mhc_mix_sk(x: ttnn.Tensor, comb: ttnn.Tensor, n: int, h: ttnn.Tensor, mx: tt
                                             device, h.memory_config())  # fmt: skip
     mio = [x, comb, out]
     assert mode in (0, 4), mode  # 4: a42 prev3 (bit-identical to 0)
-    rb, wb = int(MIX["rb"]), int(MIX["wb"])
     mkey = (id(device), T, C, n, 1, False, mode) + tuple(t.memory_config().buffer_type for t in mio) + (
-        ("split", n_mix, rb, wb),)
-    mk, mcbs, mhash = _PROGRAMS.get(mkey) or _build(mkey, x, x, comb, comb, out, n, 1, False, mode, split=(n_mix, 0),
-                                                    rb=rb, wb=wb)  # fmt: skip
+        ("split", n_mix),)
+    mk, mcbs, mhash = _PROGRAMS.get(mkey) or _build(mkey, x, x, comb, comb, out, n, 1, False, mode, split=(n_mix, 0))
     sio = [h, mx, col_sum, row_sum, sk_out]
     sk, scbs, shash = _sk_build(device, T, sio, iters, eps, True, half, split=(sk_cores, n_mix))
     mk[0].common_runtime_args = [x.buffer_address(), x.buffer_address(), comb.buffer_address(), comb.buffer_address()]
@@ -402,8 +393,7 @@ def f32_bits(v: float) -> int:
     return struct.unpack("<I", struct.pack("<f", float(v)))[0]
 
 
-def _build(key, x, y_t, comb, post_t, out, n, n_out, has_y, mode, offs=(0, 0), ss_parts=0, parts=None, split=None,
-           rb=0, wb=0):  # fmt: skip
+def _build(key, x, y_t, comb, post_t, out, n, n_out, has_y, mode, offs=(0, 0), ss_parts=0, parts=None, split=None):
     """The kernel and CB descriptors of one configuration (everything but the buffer addresses), cached.
     ss_parts = q (a36 "pmss", mhc_mix_ss): quarter row-tile work units, partial square sums to `parts`.
     split = (ncores, first core) (a42 mhc_mix_sk): the deal over those cores only."""
@@ -431,18 +421,14 @@ def _build(key, x, y_t, comb, post_t, out, n, n_out, has_y, mode, offs=(0, 0), s
             ],
         )
 
-    rbx, wbx = max(1, rb), max(1, wb)  # a42 "mixrb": positions per read / write barrier (CBs hold two batches)
-    cbs = [cb(CB_X, 2 * n * rbx), cb(CB_Y, 2 * rbx), cb(CB_RAW, 2), cb(CB_COL, n_coef), cb(CB_BCAST, n_coef),
-           cb(CB_OUT, 2 * n_out * wbx)]  # fmt: skip
+    cbs = [cb(CB_X, 2 * n), cb(CB_Y, 2), cb(CB_RAW, 2), cb(CB_COL, n_coef), cb(CB_BCAST, n_coef), cb(CB_OUT, 2 * n_out)]
     reader_ct = [CB_X, CB_Y, CB_RAW, CB_COL, n, n_out, int(has_y), Ct]
     for t in (x, y_t, comb, post_t):
         reader_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
-    reader_defines = wd + [("MHC_COMB_OFF", str(offs[0])), ("MHC_POST_OFF", str(offs[1]))] + (
-        [("MHC_RB", str(rb))] if rb > 1 else [])
+    reader_defines = wd + [("MHC_COMB_OFF", str(offs[0])), ("MHC_POST_OFF", str(offs[1]))]
     writer_ct = [CB_OUT, n_out, Ct] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
-    writer_defines = wd + ([("WR_BATCH", str(wb))] if wb > 1 and not ss_parts else [])
+    writer_defines = wd
     if ss_parts:
-        assert rb <= 1 and wb <= 1, (rb, wb)
         writer_defines = wd + [("MHC_PART_ARGS", str(len(writer_ct)))]
         writer_ct += ttnn.TensorAccessorArgs(parts).get_compile_time_args()
         for index in (CB_SS, CB_PART):

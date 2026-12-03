@@ -2819,11 +2819,9 @@ def test_a36_kernels(mesh_device):
 @GALAXY_TRACE
 @pytest.mark.timeout(900)
 def test_a42_dm(mesh_device):
-    """a42 data-movement batching (more reads in flight per barrier), bitwise with traced times: the pre mix with
-    MIX rb / wb (positions per read / write barrier), mhc_post_stats(rbatch=True) (a unit per barrier), at 928 / 1888
-    rows per device."""
+    """a42 data-movement batching, bitwise with traced times: mhc_post_stats(rbatch=True) (a unit's reads / writes
+    per barrier) at 928 / 1888 rows per device."""
     from models.tt_dit.models.transformers.magi2 import a36_kernels as a36k
-    from models.tt_dit.models.transformers.magi2 import mhc_mix as mix_mod
     from models.tt_dit.models.transformers.magi2.mhc_stats import mhc_post_stats
 
     gen = torch.Generator().manual_seed(43)
@@ -2847,28 +2845,13 @@ def test_a42_dm(mesh_device):
         results[name] = r
         logger.info(f"A42 {name}: {r}")
 
-    def with_mix(rb, wb, fn):
-        def run():
-            old = (mix_mod.MIX["rb"], mix_mod.MIX["wb"])
-            mix_mod.MIX.update(rb=rb, wb=wb)
-            try:
-                return fn()
-            finally:
-                mix_mod.MIX.update(rb=old[0], wb=old[1])
-        return run
-
     for rows in (928, 1888):
         xs = dev(torch.randn(rows, n4 * c, generator=gen) * torch.exp(torch.randn(rows, 1, generator=gen) * 2))
         ys = dev(torch.randn(rows, c, generator=gen) * 4)
         res4 = dev(torch.rand(rows, 16, generator=gen) ** 3 - 0.1)
         hps = dev(torch.rand(rows, 24, generator=gen) * 2)
         hpre = dev(torch.rand(rows, 24, generator=gen) * 2)
-        pre = lambda: mix_mod.mhc_mix(xs, hpre, n4, n_out=1, mode=0)  # noqa: E731
-        postmix = lambda: mix_mod.mhc_mix(xs, res4, n4, y=ys, post=hps, n_out=n4, post_off=n4, mode=0)  # noqa: E731
-        for rb, wb in ((2, 0), (4, 0), (8, 0), (4, 4), (8, 8)):
-            cmp(f"premix_rb{rb}wb{wb}[{rows}]", with_mix(rb, wb, pre), pre, time_ref=(rb, wb) == (2, 0))
-        for rb, wb in ((2, 0), (4, 4)):
-            cmp(f"postmix_rb{rb}wb{wb}[{rows}]", with_mix(rb, wb, postmix), postmix, time_ref=(rb, wb) == (2, 0))
+        # (mixrb, the mixes' reads batched per barrier, was dropped: a42dm1 no gain, 0.088 -> 0.086-0.095 ms)
         for wcols in (24, 96):
             phi = dev(torch.randn(n4 * c, wcols, generator=gen) / 100, ttnn.float32)
             post = lambda **kw: mhc_post_stats(xs, res4, ys, hps, phi, post_off=n4, n=n4, **kw)  # noqa: E731

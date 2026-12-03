@@ -78,9 +78,6 @@ void kernel_main() {
 
     uint32_t cur_r = 0xFFFFFFFFu;
     bool col_zeroed = false;
-#ifdef MHC_RB
-    uint32_t next_batch = start_pos;
-#endif
     for (uint32_t p = start_pos; p < start_pos + num_pos; ++p) {
         const uint32_t r = p / Ct;
         const uint32_t c = p - r * Ct;
@@ -140,34 +137,6 @@ void kernel_main() {
             cur_r = r;
         }
 
-#ifdef MHC_RB
-        // a42 "mixrb": up to MHC_RB positions of one row tile per read barrier (more reads in flight; the CBs hold
-        // two batches); data movement only
-        if (p == next_batch) {
-            const uint32_t row_end = (r + 1) * Ct;
-            const uint32_t lim = start_pos + num_pos < row_end ? start_pos + num_pos : row_end;
-            const uint32_t nb = lim - p < MHC_RB ? lim - p : MHC_RB;
-            cbx.reserve_back(nb * n);
-            if constexpr (has_y) {
-                cby.reserve_back(nb);
-            }
-            for (uint32_t bi = 0; bi < nb; ++bi) {
-                for (uint32_t i = 0; i < n; ++i) {
-                    noc.async_read(s_x, cbx, x_page, {.page_id = (r * n + i) * Ct + c + bi},
-                                   {.offset_bytes = (bi * n + i) * x_page});
-                }
-                if constexpr (has_y) {
-                    noc.async_read(s_y, cby, y_page, {.page_id = r * Ct + c + bi}, {.offset_bytes = bi * y_page});
-                }
-            }
-            noc.async_read_barrier();
-            cbx.push_back(nb * n);
-            if constexpr (has_y) {
-                cby.push_back(nb);
-            }
-            next_batch = p + nb;
-        }
-#else
         cbx.reserve_back(n);
         for (uint32_t i = 0; i < n; ++i) {
             noc.async_read(s_x, cbx, x_page, {.page_id = (r * n + i) * Ct + c}, {.offset_bytes = i * x_page});
@@ -181,6 +150,5 @@ void kernel_main() {
         if constexpr (has_y) {
             cby.push_back(1);
         }
-#endif
     }
 }
