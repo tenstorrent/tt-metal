@@ -1,5 +1,5 @@
 """page1227.py <outputs folder>: write index.html there from what the folder holds, CPU only, no model.
-Reads meas/lxd.jsonl (the device arms of blx04 job 426), meas/kept.jsonl (job 411), meas/first.jsonl, meas/ref-*.jsonl (the
+Reads meas/lxd.jsonl and meas/lxz.jsonl (the device arms of blx04 jobs 426-477), meas/kept.jsonl (job 411), meas/first.jsonl, meas/ref-*.jsonl (the
 CPU runs with the authors' code, ref1227.py) and an optional TEXT.html (the finding, put on top as it is). Each arm: its
 numbers by RULE.txt (dark = more than 10 frames with mean luma under 0.85 x frame 0's), its stills, its clip, and the
 clip beside the control with the change from the frame before x 8 under each."""
@@ -20,6 +20,13 @@ ARMS = {
     "p-s": "device: serving's 12-02 packing, the plain sheet alone, ddss",
     "da-d": "device: two anchored pictures only, dense, both ex4 pictures dimmed to the level the model renders at without anchors (every value times 0.5854)",
     "bx2a-d": "device: two anchored pictures only, dense, on case ex2 with both pictures raised to ex4's level (one gamma curve)",
+    "sa-d": "device 448x256, 124 frames: two anchored pictures only, dense, the CPU run's pictures and noise (the device twin of ref-anchored)",
+    "sp-d": "device 448x256, 124 frames: the two pictures as plain references, no anchor, dense (the device twin of ref-plain)",
+    "fp-d": "device 1344x768, 158 frames: the two pictures as plain references, no anchor, dense",
+    "f22a-d": "device 1344x768, 22 frames: two anchored pictures only, dense",
+    "ha-d": "device 896x512, 124 frames: two anchored pictures only, dense",
+    "f124a-d": "device 1344x768, 124 frames: two anchored pictures only, dense",
+    "sl-d": "device 448x256, 158 frames: two anchored pictures only, dense",
     "ref-anchored": "CPU 448x256, 124 frames, fp32: the authors' Diffusers pipeline (workflow ref2va) with our anchored layout in place of its position ids",
     "ref-plain": "CPU 448x256, 124 frames, fp32: the authors' Diffusers pipeline, nothing edited (the two pictures as its own plain references)",
 }
@@ -36,7 +43,7 @@ def token(clip):
 
 
 measured = {}
-for r in rows("lxd.jsonl"):
+for r in rows("lxd.jsonl") + rows("lxz.jsonl"):
     if r["clip"].endswith(".yuv") and token(r["clip"]):
         measured[token(r["clip"])] = r
 for path in sorted((X / "meas").glob("ref-*.jsonl")):
@@ -44,7 +51,7 @@ for path in sorted((X / "meas").glob("ref-*.jsonl")):
         for r in rows(path.name):
             if r["clip"].endswith(".yuv"):
                 measured[path.stem] = r
-first = {r["token"]: r for name in ["first.jsonl"] + [p.name for p in sorted((X / "meas").glob("ref-*-first.jsonl"))] for r in rows(name)}
+first = {r["token"]: r for name in ["first.jsonl", "lxz-first.jsonl"] + [p.name for p in sorted((X / "meas").glob("ref-*-first.jsonl"))] for r in rows(name)}
 out = ["<!doctype html><meta charset='utf-8'><title>LightX2V reference clip with two anchored pictures: dark in the middle</title>",
        "<style>body{font:14px sans-serif;margin:16px;max-width:1400px}td,th{border:1px solid #999;padding:3px 6px;text-align:right}"
        "td.l,th.l{text-align:left}table{border-collapse:collapse}img,video{max-width:100%}h3{margin-top:28px}</style>",
