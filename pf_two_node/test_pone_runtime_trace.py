@@ -125,12 +125,13 @@ def test_pone_runtime_trace(mesh_device, device_params, monkeypatch):
     def pipelined(name):
         """the request as serving runs it: no sync and no read-back between chunks (the host half of chunk k + 1 may
         run during chunk k's device work); one sync at the end -> ms a chunk, and the last chunk's rings"""
-        inps = []
+        inps, host_s = [], 0.0
         ttnn.synchronize_device(md)
         tw = time.time()
         for k in range(NCH):
             lo, hi = k * chunk, (k + 1) * chunk
             inp = C.payload_tensor(md, R.server_payload(ids[lo : lo + chunk], lo, hi, chunk=chunk, sp=P.sp))
+            th = time.time()
             rt.prefill_chunk(
                 inp,
                 kv,
@@ -142,13 +143,15 @@ def test_pone_runtime_trace(mesh_device, device_params, monkeypatch):
                 global_write_start=lo,
                 req_ids=ids,
             )
+            host_s += time.time() - th  # (the host's time inside prefill_chunk: what an interleaved server pays)
             inps.append(inp)
         ttnn.synchronize_device(md)
         ms = round((time.time() - tw) * 1e3 / NCH, 2)
         for t in inps:
             ttnn.deallocate(t)
-        print(f"PONE_RTRACE pass {name} pipelined {ms} ms a chunk", flush=True)
-        return rings(), ms
+        hms = round(host_s * 1e3 / NCH, 2)
+        print(f"PONE_RTRACE pass {name} pipelined {ms} ms a chunk, host {hms} ms a chunk in prefill_chunk", flush=True)
+        return rings(), ms, hms
 
     def same(a, b):
         return [all(torch.equal(x[i], y[i]) for i in x) and set(x) == set(y) for x, y in zip(a, b)]
@@ -159,7 +162,7 @@ def test_pone_runtime_trace(mesh_device, device_params, monkeypatch):
         e2, w_e = request("E2")
         rec["eager_deterministic"] = same(e1, e2)
         rec["eager_ms"] = w_e
-        e3, rec["eager_pipelined_ms"] = pipelined("E3")
+        e3, rec["eager_pipelined_ms"], rec["eager_host_ms"] = pipelined("E3")
         rec["e3_last_equal"] = same([e3], [e2[-1]])[0]
         rt.enable_ptraces(graph_check=os.environ.get("RT_GRAPH", "0") == "1")
         rt.ptrace_capture = True
@@ -171,7 +174,7 @@ def test_pone_runtime_trace(mesh_device, device_params, monkeypatch):
         t2, w_t2 = request("T2")
         rec["traced_ms"] = w_t2
         rec["t2_equal"] = same(t2, e2)
-        t3, rec["traced_pipelined_ms"] = pipelined("T3")
+        t3, rec["traced_pipelined_ms"], rec["traced_host_ms"] = pipelined("T3")
         rec["t3_last_equal"] = same([t3], [e2[-1]])[0]
         rec["keys"] = [str(k) for k in rt.ptraces.traces]
         rec["graph_check"] = bool(getattr(rt.ptraces, "graph_check", False))
