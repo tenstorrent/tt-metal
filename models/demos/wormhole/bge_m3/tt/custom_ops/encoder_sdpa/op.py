@@ -19,6 +19,7 @@ import struct
 from dataclasses import dataclass
 
 import ttnn
+from models.common.sdpa_precision import sdpa_precision_for
 
 from .config import INACTIVE_CB, EncoderSDPAConfig, EncoderSDPAPlan, validate_encoder_sdpa_inputs
 
@@ -687,6 +688,7 @@ def bge_encoder_sdpa_stock(
         scale=config.scale,
         program_config=program_config,
         compute_kernel_config=compute_kernel_config,
+        precision=sdpa_precision_for(compute_kernel_config),
         memory_config=output_mem_config,
     )
 
