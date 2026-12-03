@@ -151,8 +151,38 @@ chain1275.sh: job A -> rows1275 (five-frame luma of A's clips from crf 17 export
 -> job B -> job C only if A + B leave room inside 30 box-minutes. Each job once; the chain stops at the first job
 that ends non-zero.
 
+## Scripts (built 15:10-15:50 PST, all in tt-project/t1275; CPU checks passed)
+- make1275.py writes the two drivers as scripted copies (each change by its exact text and count):
+  drive_t1275.py (from t1227/drive_t1227.py, job 477's driver; test_t1275) and drive_mainc1275.py (from
+  t1257/drive_main1257.py, job 514's driver; test_t1275c).
+- run1275.sh <ltx-rt commit> lxa|twin <budget>|check <tokens>: job A (label lxa, tokens s6-d,hp-d: job 477's load
+  line, MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 H3_SOL_ATTN=1 MINIMAX_H3_LOWRES_STEPS=0) and job B (label twin, token
+  fp-d: the nine 'set like main' switches of t1257/NOTES.md lines 24-26 and T1275_MAIN=1, which builds the pipeline
+  with job 514's kwargs bucket_denoise=False, trace_audio=False, dit_fsdp=None). check ok and collect ok for both.
+- runc1275.sh <main commit> <budget>|check: job C, main ef845e9eb28a with no bucket_denoise kwarg (the preset's
+  dynamic length, FSDP). Its transformer leaf (resident_adaln_fsdp) is on no disk: converted in memory with
+  create_cache=False, nothing written. May not fit 600 s: one try, no resume. check ok, collect ok.
+- Arm S: the pipeline is loaded at 12/3 and pipeline.video_shift = 6.0 is set for that one request (put back after);
+  the proof is the clip record's video_sigmas (shift 6: 1.0, 0.94737, 0.85714, 0.66667, 0.0).
+- cases.json points at t1275's own copies of the pictures (sha256 equal to the originals); ex4h = ex4 at 896x512.
+- rows1275.py / rowsA1275.sh: crf 17 export, five-frame luma, clip mean, rule 2; tested on job 477's clip: 75.7/
+  80.4/79.1/79.2/79.1, clip mean 79.2 (equal to task 1257's table). rowsA1275.sh appends '## Job A rows' to this file.
+- blx04-submit.sh: this task's copy with the task-1253 line rule (refuses with 75 while a 1253 job is queued or
+  running; the chain asks again each minute). device-lint passes on the three commands (rc 0, 15:42 PST).
+- chain1275.sh: A1 -> rows into this file -> B1 -> C1. A or B a second time only when cut (exit 7 or preempted) with
+  a clip missing; a failed job is not repeated, the chain then stops before C. Cap 3 started jobs (chain1275.ran)
+  and 1800 box seconds (out/boxtime.txt, 600 for a job without a line). State chain1275.state, results
+  chain1275.results, log chain1275.log, end marker chain1275.done (its content: 0 = all clean).
+- Gates at 15:42 PST: fasth3-box-health blx04 rc 0 (broker up, device not held); ttp occupancy blx04 --step test:
+  no live stream; change list: nothing of another owner blocks a broker job; broker: job 528 (task 1253) running,
+  529 (task 1253) queued, 531 (Quad), 532 (sulphur) queued: our job A is submitted only after 528 and 529 ended.
+
 ## Jobs
-(none yet)
+(the chain writes each job to chain1275.results; job A's rows are appended at the end of this file)
 
 ## Next step
-Build the t1275 copies (submit script with the 1253 line rule, driver, run script, chain), CPU checks, launch.
+At the wake (chain1275.done exists): read chain1275.results, each job's record (out/lxa/*.json, out/twin/*.json,
+out/mainc-fp-d/*), '## Job A rows' below; run post1275.sh if the chain did not (step 5 reads, twin against job 514,
+job C against job 514, TABLE.txt, the page under /home/smarton/fasth3/private/lx-ref-dark/shift/); look at the
+crops, pairs and difference videos; verdicts by RULE.txt; step 6 estimate; hand-off lines C/S/H/T/M/E/J/P/X;
+ttp obligation receipt o413. If a clip is missing: read the job's last 20 log lines and first error line first.
