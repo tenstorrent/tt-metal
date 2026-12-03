@@ -344,6 +344,9 @@ def test_preview_pass_time(mesh_device):
 
         # a35: the expert kernel's faster configuration (expert_kernel.FAST) off vs on
         switches["expkfast"] = (lambda on: expk_mod.FAST.update(on=on), lambda: [expk_mod.FAST["on"], expk_mod.cfg()])
+        # FAST with the exp_21f SwiGLU exp (~2^-21 relative error in an fp32 intermediate): off = FAST, on = + act 2
+        switches["expkact2"] = (lambda on: (expk_mod.FAST.update(on=True), expk_mod.FAST["cfg"].update(act=2 if on else 1)),
+                                lambda: [expk_mod.FAST["on"], expk_mod.cfg()])  # fmt: skip
         switches["combk"] = (lambda on: tm_mod.COMBINE_KERNEL.update(on=on), lambda: tm_mod.COMBINE_KERNEL["on"])
         # routing index as kernels (bit-identical; a24): off vs on, the expert / combine kernels on
         switches["expidx"] = (lambda on: tm_mod.EXPIDX.update(on=on), lambda: tm_mod.EXPIDX["on"])
