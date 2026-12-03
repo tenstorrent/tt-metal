@@ -156,6 +156,13 @@ def prepare_step(
     ):  # (a prefix hit starts a NEW request at start > 0: the user's previous vision state must not survive)
         if i < len(items) and items[i][2] > 0 and items[i][0] not in live_users:
             vbook.drop(items[i][0])
+    try:  # (P_VIS device path: the tower waves of older steps go; this step's tower output is handed to P by its wave_sink)
+        from models.demos.deepseek_v41_flash_d_p.tt import vision_p as _vp
+
+        if _vp.ACTIVE is not None:
+            _vp.ACTIVE.new_step()
+    except ImportError:
+        pass
     reqs = [
         (p, t, e, rows_mm[i][0], rows_mm[i][1], st, None if salts is None else salts[i])
         for i, (p, t, st, e) in enumerate(items)

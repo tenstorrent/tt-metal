@@ -79,6 +79,17 @@ class FakeTtnn(types.ModuleType):
     def reshape(self, t, shape):
         return t
 
+    def mesh_partition(self, t, dim=None, cluster_axis=None, memory_config=None):
+        self._rec("mesh_partition", dim, cluster_axis)
+        return _T("part")
+
+    def to_layout(self, t, layout, memory_config=None):
+        return _T("rm")
+
+    def concat(self, ts, dim=0, memory_config=None):
+        self._rec("concat", len(ts))
+        return _T("wave")
+
     def multiply(self, a, b, memory_config=None):
         self._rec("multiply")
         return _T("mul")
@@ -210,3 +221,59 @@ def test_single_queue_uploads_on_cq0_without_events(vp, monkeypatch):
     V2 = _vp(VP, cqs=1)
     monkeypatch.setenv("P_VIS_UPLOAD_CQ", "1")
     assert _vp(VP, cqs=1).cq_up is None and V2.cq_up is None  # (a mesh with one CQ: CQ0)
+
+
+def test_device_path_uploads_only_index_maps_on_the_main_thread(vp, monkeypatch):
+    """the tower's output is on the mesh (wave_sink): begin uploads the keep index and one index map per wave on CQ 0
+    from the main thread (a few KB), no worker job, no event; the override reads the wave table"""
+    fake, VP = vp
+    from models.demos.deepseek_v41_flash_d_p.tt import ccl
+
+    monkeypatch.setattr(ccl, "all_gather", lambda t, dim, axis, **k: (fake._rec("all_gather", dim, axis), _T("g"))[1])
+    V = _vp(VP)
+    V.delim4 = _T("delim4")
+    k0 = len(fake.log)
+    V.wave_sink(_T("tower_out"), [(0, "imgA", 40), (2, "imgB", 10)], 64)
+    sink = [e[1:] for e in _from(fake.log, k0)]
+    assert sink == [("mesh_partition", 3, 1), ("all_gather", 2, 0), ("concat", 2)]
+    assert V._rows_of == {"imgA": (0, VP.WAVE_HEAD), "imgB": (0, VP.WAVE_HEAD + 2 * 64)}
+    m = torch.zeros(1024, dtype=torch.bool)
+    m[100:142] = True  # (image A: start, 40 aligner rows, end)
+    rel = torch.tensor([VP.DELIM_START] + list(range(40)) + [VP.DELIM_END])
+    vc = VP.VisChunk(0, 1024, m, torch.ones(42, 64, dtype=torch.bfloat16), ["imgA"] * 42, rel)
+    V.prefetch(vc)
+    assert V._job is None  # (nothing to upload from the host)
+    k1 = len(fake.log)
+    V.begin(vc, 0)
+    log = _from(fake.log, k1)
+    assert not any(e[0] for e in log)  # (no worker)
+    d2, dbufs = V.dov[256]
+    assert [e[1:] for e in log] == [("copy", V.sel.addr, None), ("copy", d2.addr, None), ("copy", dbufs[0].addr, None)]
+    assert V.path == "device"
+    k2 = len(fake.log)
+    V.override(_T("e"))
+    ov = [e[1:] for e in _from(fake.log, k2)]
+    assert not any(e[0] == "wait" for e in ov) and [e[0] for e in ov].count("embedding") == 2
+    V.end()
+    V.new_step(keep=0)  # (the waves go: the next image chunk takes the host path)
+    assert V._rows_of == {} and V._dev_index(vc) is None
+    V.begin(vc, 0)
+    assert V.path == "host"
+
+
+def test_waves_live_for_wave_steps_steps(vp, monkeypatch):
+    fake, VP = vp
+    from models.demos.deepseek_v41_flash_d_p.tt import ccl
+
+    monkeypatch.setattr(ccl, "all_gather", lambda t, dim, axis, **k: _T("g"))
+    V = _vp(VP)
+    V.delim4 = _T("delim4")
+    assert V.wave_steps == 2
+    V.wave_sink(_T("o"), [(0, "a", 1)], 64)  # (step 0)
+    V.new_step()  # (step 1: a stays)
+    V.wave_sink(_T("o"), [(0, "b", 1)], 64)
+    assert set(V._rows_of) == {"a", "b"}
+    V.new_step()  # (step 2: a goes, b stays)
+    assert set(V._rows_of) == {"b"}
+    V.new_step()
+    assert V._rows_of == {}

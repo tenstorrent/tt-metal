@@ -348,3 +348,74 @@ def test_prepare_step_refuses_images_without_a_tower_and_drops_state_on_a_hit():
         vb, [(3, toks[:600], 512, 600)], [(None, None)], {3: []}, hit_rows=[0]
     )  # (a new text request on user 3, a hit)
     assert vb.get(3) is None
+
+
+# ---------------------------------------------------------------------------------------------------- the device path's rows
+class _TowerLike(_FakeVision):
+    """spans built like DSV41Vision.image_rows_many (learned vectors at start / end / newline, aligner rows at the IMAGE
+    slots), and each wave's aligner rows recorded by the content keys VisionBook hands over (wave_keys) - what wave_sink sees
+    """
+
+    def __init__(self):
+        g = torch.Generator().manual_seed(77)
+        self.delim = {
+            k: torch.randn(DIM, generator=g).to(torch.bfloat16) for k in ("image_start", "image_end", "image_newline")
+        }
+        self.aligner = {}
+        self.wave_keys = None
+
+    def image_rows_many(self, jobs):
+        from models.demos.blackhole.deepseek_v41_flash.tt import vision_prompt as VPr
+
+        outs = []
+        for n, (patches, h, w, types) in enumerate(jobs):
+            g = torch.Generator().manual_seed(int(patches.float().sum().item() * 1000) % (2**31) + h)
+            rows = torch.randn(int((types == VPr.IMAGE).sum()), DIM, generator=g).to(torch.bfloat16)
+            if self.wave_keys is not None:
+                self.aligner[self.wave_keys[n]] = rows
+            out = torch.empty(types.numel(), DIM, dtype=torch.bfloat16)
+            out[types == VPr.IMAGE_START] = self.delim["image_start"]
+            out[types == VPr.IMAGE_END] = self.delim["image_end"]
+            out[types == VPr.IMAGE_NEW_LINE] = self.delim["image_newline"]
+            out[types == VPr.IMAGE] = rows
+            outs.append(out)
+        return outs
+
+
+@pytest.mark.parametrize("sizes", [[1024], [2048], [5120], [1024, 4096, 2048]])
+def test_device_path_rows_equal_the_host_rows(sizes):
+    """the override built from the tower's device output (wave tables + index maps, vision_p.pack_wave_index) == the
+    override from the host rows (VisionSeq.window), for every P chunk of P's grids - including chunks that cut a span"""
+    from models.demos.deepseek_v41_flash_d_p.tt import vision_p as VPp
+
+    toks, pv, grids, spans = _request()
+    tower = _TowerLike()
+    vb = VisionBook(tower, IMG, cache_images=0)
+    seq = vb.update_many([(3, toks, toks.numel(), pv, grids, 0)], mm_spans={3: spans})[3]
+    assert seq.ckeys is not None and set(seq.ckeys) == set(tower.aligner)
+    nt_pad, sp = 64, 4
+    delim3 = torch.stack([tower.delim["image_start"], tower.delim["image_end"], tower.delim["image_newline"]])
+    keys = list(tower.aligner)  # (one wave, image i on mesh row i)
+    tables = {0: VPp.wave_table(delim3, [tower.aligner[k] for k in keys], nt_pad)}
+    rows_of = {k: (0, VPp.WAVE_HEAD + i * nt_pad) for i, k in enumerate(keys)}
+    n = toks.numel()
+    used = 0
+    ob = spans[1][0]
+    cut = (ob + 30) // 32 * 32  # (a chunk boundary inside image B: the two chunks around it)
+    assert ob < cut < ob + spans[1][1]
+    for s0, c in _grid_chunks(n, sizes) + [(cut - 1024, 1024), (cut, 1024)]:
+        vc = PV.chunk_vis(seq, s0, c)
+        emb = torch.randn(c, DIM, generator=torch.Generator().manual_seed(s0)).to(torch.bfloat16)
+        want = emb * (~vc.mask).reshape(c, 1).to(torch.bfloat16)
+        want[vc.mask] += vc.rows
+        got = VPp.pack_wave_index(vc, sp, rows_of)
+        if not vc.any:
+            assert got is None
+            continue
+        used += 1
+        idxs, idx2 = got
+        assert torch.equal(VPp.emulate_wave_override(emb, idxs, idx2, tables), want), (s0, c)
+    assert used >= 3
+    # an image not on the device (evicted / a host-cache hit) -> None: the host path
+    assert PV.chunk_vis(seq, spans[1][0] // 32 * 32, 1024).dkeys is not None
+    assert VPp.pack_wave_index(PV.chunk_vis(seq, spans[1][0] // 32 * 32, 1024), sp, {keys[0]: rows_of[keys[0]]}) is None

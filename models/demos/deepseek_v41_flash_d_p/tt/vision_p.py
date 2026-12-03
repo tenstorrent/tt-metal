@@ -52,10 +52,20 @@ KIND_TEXT, KIND_IMAGE, KIND_MIXED = 0, 1, 2
 # KEEP_ROWS: the keep table [32, dim/TP] a chip, row 0 ones (text), row 1 zeros (image): keep = embedding(idx2, KEEP) - a
 # [W] index instead of a [W, 1] TILE upload (32x padding)
 OV_BUCKETS = (128, 256, 512)
+MAX_WAVES = 4  # (the device path: tower waves one chunk may draw from; more -> the host path)
 
 
 def on() -> bool:
     return os.environ.get("P_VIS", "0") == "1"
+
+
+# the image token types (models/demos/blackhole/deepseek_v41_flash/tt/image_processor.py: TEXT -1, IMAGE_START, IMAGE,
+# IMAGE_NEW_LINE, IMAGE_END = 0 .. 3) and the device path's delimiter rows: row 0 of every wave table is zero, rows 1 .. 3
+# the learned start / end / newline vectors, then the wave's aligner rows (VisionP.wave_sink)
+T_START, T_IMAGE, T_NEWLINE, T_END = 0, 1, 2, 3
+DELIM_START, DELIM_END, DELIM_NEWLINE = -1, -2, -3
+DELIM_ROW = {DELIM_START: 1, DELIM_END: 2, DELIM_NEWLINE: 3}
+WAVE_HEAD = 4  # (rows before a wave's aligner rows)
 
 
 # ------------------------------------------------------------------------------------------------ tile word layout
@@ -104,11 +114,15 @@ class VisChunk:
     encoder rows of the masked positions in position order (k = mask.sum(); a masked position without encoder rows -
     an image inside a prefix hit, never computed - holds zeros, exactly as VisionSeq.window)."""
 
-    def __init__(self, start: int, n: int, mask, rows):
+    def __init__(self, start: int, n: int, mask, rows, dkeys=None, drel=None):
+        """``dkeys`` / ``drel`` (optional, one per masked row, ``from_seq``): the unsalted content key of the row's image
+        (None: unknown) and the row within the tower's output: k >= 0 = aligner row k, DELIM_START / DELIM_END /
+        DELIM_NEWLINE = the learned vectors (VisionP's device path, ``wave_sink``)."""
         self.start, self.n = int(start), int(n)
         self.mask = torch.as_tensor(mask, dtype=torch.bool).reshape(-1)
         assert self.mask.numel() == self.n, (self.mask.numel(), self.n)
         self.rows = rows
+        self.dkeys, self.drel = dkeys, drel
         k = int(self.mask.sum())
         assert (k == 0 and (rows is None or rows.shape[0] == 0)) or rows.shape[0] == k, (
             k,
@@ -141,13 +155,26 @@ class VisChunk:
             return cls(start, n, m, torch.zeros(0, seq.dim, dtype=torch.bfloat16))
         rows = torch.zeros(cnt, seq.dim, dtype=torch.bfloat16)
         rank = torch.cumsum(m.to(torch.int64), 0) - 1  # (row in ``rows`` of each masked position)
-        for s, r in seq.spans:
+        ck = getattr(seq, "ckeys", None)
+        dkeys = [None] * cnt if ck is not None else None
+        drel = torch.zeros(cnt, dtype=torch.int64) if ck is not None else None
+        for j, (s, r) in enumerate(seq.spans):
             lo, hi = max(s, start), min(s + r.shape[0], start + n)
             if lo < hi:
                 sel = m[lo - start : hi - start]
                 dst = rank[lo - start : hi - start][sel]
                 rows[dst] = r[lo - s : hi - s][sel].to(torch.bfloat16)
-        return cls(start, n, m, rows)
+                if ck is not None and ck[j] is not None:
+                    t = seq.types[s : s + r.shape[0]]
+                    rel = torch.where(
+                        t == T_IMAGE,
+                        torch.cumsum((t == T_IMAGE).to(torch.int64), 0) - 1,
+                        torch.where(t == T_START, DELIM_START, torch.where(t == T_END, DELIM_END, DELIM_NEWLINE)),
+                    )
+                    drel[dst] = rel[lo - s : hi - s][sel]
+                    for d in dst.tolist():
+                        dkeys[d] = ck[j]
+        return cls(start, n, m, rows, dkeys, drel)
 
 
 # ------------------------------------------------------------------------------------------------ bias_vl: fused head
@@ -309,6 +336,51 @@ def emulate_override(emb, idx, idx2, table) -> torch.Tensor:
     return (e * keep + ov).reshape(sp * W, -1)
 
 
+def pack_wave_index(vc: VisChunk, sp: int, rows_of: dict):
+    """The device path (the tower's output still on the mesh): ``rows_of`` {content key: (wave id, base row)} (VisionP.
+    wave_sink) -> ({wave id: index int32 [sp, W]: the wave table row of each image position of that wave's images, 0
+    elsewhere}, index2 int32 [sp, W] (1 at image positions)), or None when a masked row's image is not on the device (the
+    host path then uploads it). Delimiter rows (start / end / newline) are rows 1 .. 3 of every wave table."""
+    if not vc.any or vc.dkeys is None:
+        return None
+    W = vc.n // sp
+    pos = vc.mask.nonzero().reshape(-1)
+    idx = {}
+    for j, p in enumerate(pos.tolist()):
+        key = vc.dkeys[j]
+        hit = None if key is None else rows_of.get(key)
+        if hit is None:
+            return None
+        wid, base = hit
+        rel = int(vc.drel[j])
+        if wid not in idx:
+            idx[wid] = torch.zeros(sp * W, dtype=torch.int32)
+        idx[wid][p] = base + rel if rel >= 0 else DELIM_ROW[rel]
+    return {w: t.reshape(sp, W) for w, t in idx.items()}, vc.mask.to(torch.int32).reshape(sp, W)
+
+
+def wave_table(delim3, aligner_rows, nt_pad):
+    """bf16 [WAVE_HEAD + len(aligner_rows) * nt_pad, dim]: what VisionP.wave_sink builds on every chip (all columns
+    together): a zero row, the start / end / newline vectors, then each image of the wave at its own nt_pad rows (the
+    aligner rows, then padding)"""
+    dim = delim3.shape[-1]
+    t = torch.zeros(WAVE_HEAD + len(aligner_rows) * nt_pad, dim, dtype=torch.bfloat16)
+    t[1:4] = delim3
+    for i, r in enumerate(aligner_rows):
+        t[WAVE_HEAD + i * nt_pad : WAVE_HEAD + i * nt_pad + r.shape[0]] = r
+    return t
+
+
+def emulate_wave_override(emb, idxs: dict, idx2, tables: dict) -> torch.Tensor:
+    """the device path's ops, gathered back: emb * KEEP[idx2] + sum over waves of table_w[idx_w]"""
+    sp, W = idx2.shape
+    e = emb.reshape(sp, W, -1).to(torch.bfloat16)
+    out = e * keep_table(e.shape[-1])[idx2.long()]
+    for w, i in idxs.items():
+        out = out + tables[w][i.long()]
+    return out.reshape(sp * W, -1)
+
+
 # ------------------------------------------------------------------------------------------------ Engram
 def enable_engram_sentinel(engram_rows_by_layer) -> int | None:
     """Extend every engram layer's hasher token map by one DEAD entry (once per hasher) -> the sentinel id (the old map
@@ -416,6 +488,15 @@ class VisionP:
         from concurrent.futures import ThreadPoolExecutor
 
         self._pool = ThreadPoolExecutor(1, thread_name_prefix="pvis-upload")
+        # the device path (attach_tower): the tower's waves of this step on every chip, {wave id: table}, {key: (wave id, base)}
+        self.delim4 = None
+        self._waves, self._rows_of, self._wid = {}, {}, 0
+        self._wave_step, self._step = {}, 0
+        # (a wave lives for P_VIS_WAVE_STEPS prefill steps: an image cut by a chunk boundary is finished from the device
+        # in the next step too; an older image goes the host path)
+        self.wave_steps = max(1, int(os.environ.get("P_VIS_WAVE_STEPS", "2")))
+        self.al_buckets = ()
+        self.path = None  # "device" / "host" / None: the last image chunk's override source
         self._alloc()
 
     # ---- persistent buffers (before rel7's first capture)
@@ -452,6 +533,7 @@ class VisionP:
             )
             self.sel_address = int(self.sel.buffer_address())
         self.ov = {}
+        self.dov = {}
         self.vl = {}
         self.keept = self._rep(keep_table(self.dim // self.tp), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
         for c in self.sizes:
@@ -468,6 +550,14 @@ class VisionP:
                 for kb in ov_buckets(W)
             }
             self.ov[W] = (idx, idx2, tables)
+            # (the device path's own index buffers: a host-path upload on CQ 1 may be writing self.ov meanwhile)
+            self.dov[W] = (
+                self._dev(torch.zeros(self.sp, W, dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, (0, None)),
+                [
+                    self._dev(torch.zeros(self.sp, W, dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, (0, None))
+                    for _ in range(MAX_WAVES)
+                ],
+            )
             if not self.head:
                 self.vl[W] = self._dev(torch.zeros(self.sp, 1, W, 1), ttnn.float32, ttnn.TILE_LAYOUT, (0, None))
         self.log(
@@ -596,6 +686,8 @@ class VisionP:
             return
         if self._job is not None and self._job[0] is vc:
             return
+        if self._dev_index(vc) is not None:  # (the tower's rows are on the device: nothing to upload)
+            return
         if self._ov_pending:  # (the current image chunk's override has not read the buffers yet: start after it)
             self._deferred = vc
             return
@@ -613,7 +705,8 @@ class VisionP:
                 start
             ), f"P_VIS: VisChunk [{vc.start}, +{vc.n}) for the chunk [{start}, +{n})"
         t0 = time.perf_counter()
-        if has and (self._job is None or self._job[0] is not vc):
+        dev = self._dev_index(vc) if has else None
+        if has and dev is None and (self._job is None or self._job[0] is not vc):
             if self._ov_pending:  # (a chunk whose override never ran: nothing reads the buffers any more)
                 self._ov_pending, self._deferred = False, None
             self.prefetch(vc)
@@ -628,12 +721,31 @@ class VisionP:
             self._sel_dirty = has
         self.cur = None
         self._cur_mask = None
-        if has:
+        if has and dev is not None:  # the device path: only the index maps go up (CQ 0, a few KB a chip)
+            idxs, idx2 = dev
+            d2, dbufs = self.dov[W]
+            up = lambda t, d: ttnn.copy_host_to_device_tensor(  # noqa: E731
+                self._host(t, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, (0, None)), d
+            )
+            up(idx2, d2)
+            pairs = []
+            for k, (wid, ix) in enumerate(idxs.items()):
+                up(ix, dbufs[k])
+                pairs.append((self._waves[wid], dbufs[k]))
+            if not self.head:
+                ttnn.copy_host_to_device_tensor(
+                    self._host(vl_rows(vc.mask, self.sp, W), ttnn.float32, ttnn.TILE_LAYOUT, (0, None)), self.vl[W]
+                )
+            self.cur = ("dev", W, pairs)
+            self._cur_mask = vc.mask
+            self.path = "device"
+        elif has:
             W_, kb, ready = self._job[1].result()  # (the host waits for the job's enqueue, the device for its event)
             self._job = None
             self.cur = (W_, kb, ready)
             self._cur_mask = vc.mask
             self._ov_pending = True
+            self.path = "host"
         self.t_upload = time.perf_counter() - t0
 
     def end(self):
@@ -649,7 +761,7 @@ class VisionP:
     def vl_for(self, rows: int):
         if self.cur is None or self.head:
             return None
-        W = self.cur[0]
+        W = self.cur[1] if self.cur[0] == "dev" else self.cur[0]
         assert rows == W, (rows, W)
         return self.vl[W]
 
@@ -658,7 +770,110 @@ class VisionP:
         chunk with images (consumes e), e itself otherwise"""
         if self.cur is None:
             return e
+        if self.cur[0] == "dev":
+            return self._override_dev(e, self.cur[1], self.cur[2])
         return self._override(e, *self.cur)
+
+    def _override_dev(self, e, W, pairs):
+        """the device path: e * KEEP[idx2] + sum over the chunk's tower waves of table_w[idx_w]"""
+        ttnn = self.ttnn
+        from .cores import max_grid
+
+        w = self.dim // self.tp
+        emb = lambda i, t: ttnn.bringup.embedding(  # noqa: E731
+            i,
+            t,
+            layout=ttnn.TILE_LAYOUT,
+            dtype=ttnn.bfloat16,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            max_grid=max_grid(),
+        )
+        keep = emb(self.dov[W][0], self.keept)
+        ov = None
+        for table, ix in pairs:
+            o = emb(ix, table)
+            if ov is None:
+                ov = o
+            else:
+                s_ = ttnn.add(ov, o, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                ttnn.deallocate(ov)
+                ttnn.deallocate(o)
+                ov = s_
+        e4 = ttnn.reshape(e, [1, 1, W, w])
+        o4 = ttnn.reshape(ov, [1, 1, W, w])
+        k4 = ttnn.reshape(keep, [1, 1, W, w])
+        m = ttnn.multiply(e4, k4, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        out = ttnn.add(m, o4, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        for t in (m, k4, keep, o4, ov, e4, e):
+            if t.is_allocated():
+                ttnn.deallocate(t)
+        return out
+
+    # ---- the device path: the tower's output, still on the mesh
+    def attach_tower(self, vision):
+        """P_VIS device path: ``vision`` (rel7's DSV41Vision on this mesh) hands each wave's aligner output to
+        ``wave_sink``; the learned start / end / newline vectors go up once (each chip its column slice)."""
+        ttnn = self.ttnn
+        d4 = torch.zeros(WAVE_HEAD, self.dim, dtype=torch.bfloat16)
+        d4[DELIM_ROW[DELIM_START]] = vision.delim["image_start"].reshape(-1)
+        d4[DELIM_ROW[DELIM_END]] = vision.delim["image_end"].reshape(-1)
+        d4[DELIM_ROW[DELIM_NEWLINE]] = vision.delim["image_newline"].reshape(-1)
+        self.delim4 = self._dev(d4, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, (None, 1))
+        from models.demos.blackhole.deepseek_v41_flash.tt.vision import AL_BUCKETS
+
+        self.al_buckets = tuple(AL_BUCKETS)
+        vision.wave_sink = self.wave_sink
+        self.log(f"P_VIS: device path on (tower waves of aligner buckets {self.al_buckets})")
+
+    def wave_sink(self, out, metas, nt_pad):
+        """the tower's wave output ``out`` (each chip of mesh row i: image i's aligner rows [1, 1, nt_pad, dim], every
+        column the whole dim) -> one wave table on every chip: [WAVE_HEAD + SP nt_pad, dim / TP] (its column slice, all mesh
+        rows' images) = the zero row, the delimiters, then image i at rows WAVE_HEAD + i nt_pad. ``metas`` [(mesh row i,
+        content key, aligner rows)] of the real images. Bit-identical to the rows the host reads back (a slice + a copy).
+        """
+        ttnn = self.ttnn
+        from . import ccl
+        from .common import SP_AXIS, TP_AXIS
+
+        w = self.dim // self.tp
+        part = ttnn.mesh_partition(out, dim=3, cluster_axis=TP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        g = ccl.all_gather(part, 2, SP_AXIS)
+        ttnn.deallocate(part)
+        rm = ttnn.to_layout(g, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(g)
+        rm2 = ttnn.reshape(rm, [self.sp * int(nt_pad), w])
+        table = ttnn.concat([self.delim4, rm2], dim=0, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        if rm2.is_allocated():
+            ttnn.deallocate(rm2)
+        if rm.is_allocated():
+            ttnn.deallocate(rm)
+        wid = self._wid
+        self._wid += 1
+        self._waves[wid] = table
+        self._wave_step[wid] = self._step
+        for i, key, _nt in metas:
+            self._rows_of[key] = (wid, WAVE_HEAD + int(i) * int(nt_pad))
+
+    def new_step(self, keep: int | None = None):
+        """a new prefill step: tower waves older than ``keep`` steps (default P_VIS_WAVE_STEPS; 0 = all) are released
+        (every reader of theirs was enqueued before, on CQ 0)"""
+        keep = self.wave_steps if keep is None else int(keep)
+        self._step += 1
+        old = [w for w, st in self._wave_step.items() if keep == 0 or st <= self._step - keep]
+        for w in old:
+            t = self._waves.pop(w)
+            self._wave_step.pop(w)
+            if t.is_allocated():
+                self.ttnn.deallocate(t)
+        if old:
+            gone = set(old)
+            self._rows_of = {k: v for k, v in self._rows_of.items() if v[0] not in gone}
+
+    def _dev_index(self, vc):
+        if not self._rows_of or vc is None or not vc.any:
+            return None
+        got = pack_wave_index(vc, self.sp, self._rows_of)
+        return None if got is None or len(got[0]) > MAX_WAVES else got
 
     def _override(self, e, W, kb, ready=None):
         ttnn = self.ttnn
@@ -714,6 +929,30 @@ class VisionP:
                     mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, 2)),
                 )
                 ttnn.deallocate(self._override(e, W, kb))
+        for nt_pad in self.al_buckets if self.delim4 is not None else ():  # (the device path: every aligner bucket)
+            dummy = ttnn.from_torch(
+                torch.zeros(self.sp, 1, nt_pad, self.dim, dtype=torch.bfloat16),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.mesh,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, None)),
+            )
+            self.wave_sink(dummy, [(0, ("__warm__", nt_pad), 1)], nt_pad)
+            ttnn.deallocate(dummy)
+            wid = self._rows_of[("__warm__", nt_pad)][0]
+            for W in self.dov:
+                e = ttnn.from_torch(
+                    torch.zeros(self.sp, W, self.dim, dtype=torch.bfloat16),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=self.mesh,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, 2)),
+                )
+                pairs = [(self._waves[wid], self.dov[W][1][0]), (self._waves[wid], self.dov[W][1][1])]
+                ttnn.deallocate(self._override_dev(e, W, pairs))
+            self.new_step(keep=0)
         if self.cq_up is not None:  # (the event pair on both queues)
             ttnn.wait_for_event(0, ttnn.record_event(self.mesh, self.cq_up))
             ttnn.wait_for_event(self.cq_up, ttnn.record_event(self.mesh, 0))
