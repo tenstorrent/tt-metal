@@ -356,3 +356,23 @@ else of mine can go; commit `tt-project/t1123/page1123.py` if its change is mine
 cleanup check, the note to sulphur from the draft, receipts for o408, o423, o379, hand off `done`). If the deadline
 passed with the row still held for room: `ttp note` it, hand back `waiting` with a later deadline; if task #1229's
 pass ended without freeing the room, say so in the hand-off and name the room still missing.
+
+## RUN 4564 (10:17-10:25 PST 12-03): woken for the 09:28 PST update (message id 2848); job 470 in line
+
+Woken by the spec's update: submit no new blx04 job of this task until
+`/home/smarton/fasth3/private/urgent-2848-submitted` exists or 11:45 PST 12-03 passes; a job already in line stays.
+- Row v1nm025hf got its room at 09:26 PST (429 G free at 09:36 PST). Job 464 wrote the weight leaf (09:40-09:50 PST,
+  563.6 s, `failed exit=7` by design; `dit_cache-v1nm025/minimax-h3/transformer_resident_adaln_minimax_h3_hyperflow_
+  8step_v1.0_9297f4505bfd_x1.0` is there). Job 470 (both clips) was submitted at 09:52 PST, before the update reached
+  the task; at 10:18 PST it is place 4 in blx04's line behind jobs 467 (t1243), 468 (t1200), 469 (t1239). It stays.
+- No script change was needed for the hold: job 470 is job 19 of CAP=19 (`chains/*.ran` holds 18 ids; the chain adds
+  470 when it ends), and `chain1123s.sh` line 78 refuses a submit once the count reaches the cap, also after a
+  preempt or a kill. So no further job of this task can be submitted, before or after 11:45 PST.
+- If job 470 is preempted, killed or fails, the row is not rendered inside the cap: report it not rendered with the
+  job's last 20 log lines and first error line, send the note to sulphur with five rows read and this one named as
+  not rendered, and put the re-render in `followups` (it needs a cap raise: the coordinator's decision).
+- `seq1197d` and `look1197d` (run 4512) both run. `tp-commit --check` lists only other tasks' files (t1200, t1239).
+- Acked with a `ttp note` at 10:20 PST. Hand-off: `waiting` on `bash tt-project/t1197/wait1197.sh 1796330000 hf`
+  (deadline 12:33 PST 12-03), wake tier standard.
+
+**Next step at the wake:** RUN 4543's list above, unchanged.
