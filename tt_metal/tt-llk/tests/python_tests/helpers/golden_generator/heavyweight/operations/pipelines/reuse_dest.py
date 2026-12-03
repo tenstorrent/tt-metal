@@ -15,9 +15,8 @@ from helpers.llk_params import (
 )
 from helpers.tile_constants import MAX_FACE_R_DIM, MAX_NUM_FACES
 
-from ...data_transfer_blocks.l1_codec import datums_per_tile
 from ..chain import Chain, Reg, Registers, StageRecord
-from ..golden import OpConfig, check_source_layout
+from ..golden import OpConfig, check_source_layout, is_l1_image
 from .eltwise import EltwiseBinaryGolden
 
 
@@ -130,7 +129,6 @@ class EltwiseBinaryReuseDestGolden(EltwiseBinaryGolden):
         """
         src_a, src_b = stimuli
         geometry = dict(num_faces=num_faces, face_r_dim=face_r_dim)
-        per_tile = datums_per_tile(**geometry)
         in_formats, cfg = self._make_config(
             in_formats,
             out_format,
@@ -144,7 +142,6 @@ class EltwiseBinaryReuseDestGolden(EltwiseBinaryGolden):
         chain = self.build_chain(cfg)
         self.last_chain = chain
 
-        flat_a, flat_b = src_a.reshape(-1), src_b.reshape(-1)
         # The fold indexes inputs by block, so a short block would skip tiles
         # or read past the end rather than fail.
         if inner_dim <= 0 or output_tiles_in_block <= 0:
@@ -152,31 +149,44 @@ class EltwiseBinaryReuseDestGolden(EltwiseBinaryGolden):
                 f"inner_dim and output_tiles_in_block must be positive, got "
                 f"{inner_dim} and {output_tiles_in_block}"
             )
-        if flat_b.numel() != flat_a.numel():
-            raise ValueError(
-                f"operands differ in size: {flat_a.numel()} and {flat_b.numel()} "
-                f"datums"
-            )
+        tiles = [
+            self._operand_tiles(i, values, in_formats[i], geometry)
+            for i, values in enumerate((src_a, src_b))
+        ]
+        if tiles[0] != tiles[1]:
+            raise ValueError(f"operands differ in size: {tiles} tiles")
+        tile_count_in = tiles[0]
         input_tiles_in_block = inner_dim * output_tiles_in_block
-        datums_in_block = per_tile * input_tiles_in_block
-        if flat_a.numel() % datums_in_block:
+        if tile_count_in % input_tiles_in_block:
             raise ValueError(
-                f"{flat_a.numel()} input datums is not a whole number of "
-                f"{datums_in_block}-datum blocks (inner_dim={inner_dim} x "
-                f"output_tiles_in_block={output_tiles_in_block} tiles of "
-                f"{per_tile})"
+                f"{tile_count_in} input tiles is not a whole number of "
+                f"{input_tiles_in_block}-tile blocks (inner_dim={inner_dim} x "
+                f"output_tiles_in_block={output_tiles_in_block})"
             )
-        check_source_layout(flat_a.numel() // per_tile, geometry, dense_layout)
-        tile_count_out = flat_a.numel() // (per_tile * inner_dim)
+        # An image states its own layout. Only a tensor leaves it to be inferred.
+        dense_layout = dense_layout or not [
+            v for v in (src_a, src_b) if not is_l1_image(v)
+        ]
+        check_source_layout(tile_count_in, geometry, dense_layout)
+        tile_count_out = tile_count_in // inner_dim
 
         # bytearray, not a list: extending a list with one of these buffers
         # would build a Python int per output byte.
         packed = bytearray()
+        # Two index schemes over one tensor: the seed sits at the output tile's
+        # own position, the streamed operands walk the block. They coincide
+        # within a single block and diverge only across blocks, which the
+        # device test excludes in valid_output_dimensions because the kernel
+        # indexes relative to the block there.
         for out_tile in range(tile_count_out):
             block = out_tile // output_tiles_in_block
             in_block = out_tile % output_tiles_in_block
             regs = Registers(
-                {self.SEED: self._tile_to_l1(flat_a, out_tile, in_formats[0], geometry)}
+                {
+                    self.SEED: self._operand_tile(
+                        src_a, out_tile, in_formats[0], geometry, tile_count_in
+                    )
+                }
             )
             for tile in range(inner_dim):
                 index = (
@@ -184,11 +194,11 @@ class EltwiseBinaryReuseDestGolden(EltwiseBinaryGolden):
                     + tile * output_tiles_in_block
                     + in_block
                 )
-                regs[self.source(0, tile)] = self._tile_to_l1(
-                    flat_a, index, in_formats[0], geometry
+                regs[self.source(0, tile)] = self._operand_tile(
+                    src_a, index, in_formats[0], geometry, tile_count_in
                 )
-                regs[self.source(1, tile)] = self._tile_to_l1(
-                    flat_b, index, in_formats[1], geometry
+                regs[self.source(1, tile)] = self._operand_tile(
+                    src_b, index, in_formats[1], geometry, tile_count_in
                 )
             finished = chain.run(regs, trace=trace)
             packed.extend(finished[Reg.OUT])

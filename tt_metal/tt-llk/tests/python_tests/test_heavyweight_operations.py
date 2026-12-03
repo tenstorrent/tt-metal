@@ -140,6 +140,29 @@ def test_an_incomplete_reuse_dest_block_is_refused(tiles, kwargs):
         _reuse_dest(tiles, **kwargs)
 
 
+def test_reuse_dest_takes_pre_packed_l1_images():
+    """pack_stimuli exists so the device and the golden read the same bytes.
+    The fold stages tiles the most intricately, so it is the one that most
+    needs to take them rather than repack."""
+    golden = EltwiseBinaryReuseDestGolden(
+        MathOperation.Elwadd,
+        MathFidelity.LoFi,
+        EltwiseBinaryReuseDestType.DEST_TO_SRCA,
+        arch=QUASAR,
+    )
+    a = torch.cat([torch.full((TILE,), float(v)) for v in (1, 2, 10, 20)])
+    b = torch.cat([torch.full((TILE,), float(v)) for v in (3, 4, 30, 40)])
+    kwargs = dict(inner_dim=2, output_tiles_in_block=2)
+    from_tensors = golden.run(
+        [a, b], DataFormat.Float16_b, DataFormat.Float16_b, **kwargs
+    )
+    images = golden.pack_stimuli([a, b], DataFormat.Float16_b)
+    from_images = golden.run(
+        images, DataFormat.Float16_b, DataFormat.Float16_b, **kwargs
+    )
+    assert torch.equal(from_tensors, from_images)
+
+
 def test_reuse_dest_operands_must_match_in_size():
     with pytest.raises(  # allow-pytest.raises: host-only test
         ValueError, match="differ in size"

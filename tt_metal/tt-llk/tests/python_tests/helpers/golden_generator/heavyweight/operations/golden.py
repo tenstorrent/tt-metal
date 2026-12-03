@@ -469,6 +469,34 @@ class Golden:
         chunk = values.reshape(-1)[index * per_tile : (index + 1) * per_tile]
         return self.blocks.pack_to_l1(chunk, fmt, **geometry)
 
+    def _operand_tiles(
+        self, operand: int, values, fmt: DataFormat, geometry: Dict
+    ) -> int:
+        """Whole tiles in one operand, tensor or L1 image."""
+        if is_l1_image(values):
+            return self._image_tiles(operand, values, fmt, geometry)
+        per_tile = datums_per_tile(**geometry)
+        tiles, remainder = divmod(values.reshape(-1).numel(), per_tile)
+        if remainder or not tiles:
+            raise ValueError(
+                f"operand {operand} has {values.reshape(-1).numel()} datums, "
+                f"which is not a whole number of {per_tile}-datum tiles"
+            )
+        return tiles
+
+    def _operand_tile(
+        self, values, index: int, fmt: DataFormat, geometry: Dict, tiles: int
+    ):
+        """One tile of an operand as L1 bytes, packing only if it is a tensor.
+
+        An image is sliced rather than repacked, which is the point of handing
+        one over: the golden reads the bytes the device read.
+        """
+        if is_l1_image(values):
+            tile_bytes = len(values) // tiles
+            return values[index * tile_bytes : (index + 1) * tile_bytes]
+        return self._tile_to_l1(values, index, fmt, geometry)
+
     def pack_stimuli(
         self,
         stimuli: Union[torch.Tensor, Sequence[torch.Tensor]],
