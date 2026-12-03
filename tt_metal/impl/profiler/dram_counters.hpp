@@ -21,10 +21,12 @@ namespace tt::tt_metal::dram_counters {
 
 inline constexpr std::string_view TRAFFIC_LOG = llk::perf::dram::TRAFFIC_LOG;
 inline constexpr std::string_view IDLE_LOG = llk::perf::dram::IDLE_LOG;
+inline constexpr std::string_view CONTROLLER_LOG = llk::perf::dram::CONTROLLER_LOG;
 using host_capture::FLAG_NOT_FINISHED;
 using host_capture::FLAG_OVERLAPPED;
 using host_capture::FLAG_SERVICE_ACTIVE;
 using llk::perf::dram::FLAG_DEVICE_PROFILER;
+using llk::perf::dram::FLAG_INTERVAL_WRAPPED;
 using llk::perf::dram::FLAG_UNSETTLED;
 using llk::perf::dram::FLAG_WORDS_MAY_HAVE_WRAPPED;
 

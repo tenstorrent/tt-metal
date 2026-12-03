@@ -157,6 +157,7 @@ enum class EnvVarID {
     TT_METAL_DEVICE_PROFILER_NOC_EVENTS_RPT_PATH,  // NoC events report path
     TT_METAL_PROFILE_PERF_COUNTERS,                // Enable Performance Counter profiling
     TT_METAL_PROFILE_DRAM_COUNTERS,                // Measure DRAM traffic per program from the DRAM tile counters
+    TT_METAL_PROFILE_DRAM_CONTROLLER,              // Also read the memory controller activity monitor per program
     TT_METAL_PROFILE_RISCV_PMC,                    // Enable RISC-V baby-core HPM counters
     TT_METAL_PROFILE_RISCV_PMC_DM,                 // Event selects of the Quasar data-movement cores
     TT_METAL_PROFILE_NOC_COUNTERS,                 // Per-launch NoC interface event counters
@@ -314,6 +315,15 @@ std::string normalize_path(const char* path, const std::string& subdir = "") {
 
 // Helper function to check if environment variable value is "1" (enabled)
 bool is_env_enabled(const char* value) { return value && value[0] == '1'; }
+
+// The values of a capture option are exact: anything else would silently leave the capture off.
+bool parse_capture_flag(const char* name, const char* value) {
+    const std::string_view text(value);
+    if (text != "0" && text != "1") {
+        TT_THROW("{} must be 0 or 1, got '{}'.", name, text);
+    }
+    return text == "1";
+}
 
 // "1" enables a host capture with its idle calibration, "raw" without it, "0" leaves it off.
 void parse_capture_option(const char* name, const char* value, bool& enabled, bool& calibrate) {
@@ -509,6 +519,9 @@ RunTimeOptions::RunTimeOptions() : system_kernel_dir("/usr/share/tenstorrent/ker
             "TT_METAL_PROFILE_NOC_COUNTERS writes its markers while the Tensix counter window of "
             "TT_METAL_PROFILE_PERF_COUNTERS is open, which can move that window's L1 counters.");
     }
+    TT_FATAL(
+        !get_profiler_dram_controller_enabled() || get_profiler_dram_counters_enabled(),
+        "TT_METAL_PROFILE_DRAM_CONTROLLER needs TT_METAL_PROFILE_DRAM_COUNTERS, which opens the capture window.");
 }
 
 const RunTimeOptions::TraceAllocationOptions& RunTimeOptions::get_trace_allocation_options() {
@@ -1414,6 +1427,15 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
                 this->profiler_dram_counters_calibrate);
             break;
         }
+
+        // TT_METAL_PROFILE_DRAM_CONTROLLER
+        // With TT_METAL_PROFILE_DRAM_COUNTERS, also runs one activity monitor interval of every memory controller
+        // around each slow-dispatch program and writes its counts to dram_controller.csv: DRAM commands, row
+        // activations, refresh and power states, AXI port handshakes and stalls. Blackhole only. Default: disabled.
+        // Usage: export TT_METAL_PROFILE_DRAM_CONTROLLER=1
+        case EnvVarID::TT_METAL_PROFILE_DRAM_CONTROLLER:
+            this->profiler_dram_controller_enabled = parse_capture_flag("TT_METAL_PROFILE_DRAM_CONTROLLER", value);
+            break;
 
         // TT_METAL_PROFILE_RISCV_PMC
         // RISC-V performance monitor of the cores that carry one: BRISC, NCRISC, TRISC0/1/2 and active ethernet
