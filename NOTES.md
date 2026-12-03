@@ -110,3 +110,16 @@ Next steps for the wake (once `gd1151.rc` exists):
    bound's value and its comment.
 4. Append the GUARD section to REPORT.txt; remove `refshim`, `jit`, `tree-4ee76b186e1c`, `dit_cache`, `tmp`
    from the data folder; plain receipts on o413 and o440; result.json `done` with the full message.
+
+## Run 4314 (2026-12-02 about 17:05 to 17:35 PST): the guard read, the landing, the end
+
+- blx04 job 296 (tree 4ee76b186e1c, ended 17:04 PST) on `test_fl2va_conditioning_rows_proxy`: float32 gain 0.9919,
+  PCC 99.9897 %; bfloat16 gain 0.9959, PCC 99.9752 %; both passed. Kept lines: /home/smarton/fasth3/data/t1151/out/gd.
+- The ordered guard cannot be built on this test's picture (uniform noise): bfloat16 reads above float32 there,
+  the opposite of the hedgehog picture in the pipeline (0.9865 against 0.9928). No guard landed.
+- Landed on ltx-rt: e3b106246098, the dtype comment reword only (checks passed, review lane pass, 2 lines).
+  This branch's head drops the WIP guard (cb2e766b9a32) so it holds no bound that the device values contradict.
+- REPORT.txt has its GUARD section; note to sulphur 8dcf54af2fd1164a; plain receipts filed on o413 and o440.
+- Removed from /home/smarton/fasth3/data/t1151: jit, dit_cache, tree-4ee76b186e1c, tmp, refshim (all can be made
+  again). Kept: out/, frames, cases.json, stage_e_lx (1.4 G); ledger entries #6965 and #6966 stay open for them.
+- All six device jobs of the task are used. Left as a follow-up: the guard on a natural-like test picture.
