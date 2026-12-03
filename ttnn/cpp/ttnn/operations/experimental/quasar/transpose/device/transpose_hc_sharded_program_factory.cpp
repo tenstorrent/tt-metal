@@ -289,7 +289,7 @@ ttnn::device_operation::ProgramArtifacts TransposeHCShardedProgramFactory::creat
     const tt::DataFormat src0_cb_data_format = datatype_to_dataformat_converter(input_tensor.dtype());
     const tt::DataFormat dst_cb_data_format = datatype_to_dataformat_converter(output_tensor.dtype());
 
-    const uint32_t W = input_tensor.logical_shape()[3], H = input_tensor.logical_shape()[2];
+    const uint32_t W = input_tensor.padded_shape()[3], H = input_tensor.logical_shape()[2];
     const uint32_t C = input_tensor.logical_shape()[1], N = input_tensor.logical_shape()[0];
     const uint32_t stick_size_bytes = W * input_tensor.element_size();
 
