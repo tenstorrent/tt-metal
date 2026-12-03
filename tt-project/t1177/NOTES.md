@@ -1,37 +1,38 @@
-# Task 1177: state and the exact next steps (written 17:10 PST 2026-12-02, run 4293)
+# Task 1177: state (written 18:12 PST 2026-12-02, run 4334). The task is finished.
 
-Read this first. Do not redo what is listed as done.
+Nothing is left to do. Do not redo what is listed below.
 
 ## Done
 
-- Step 0: `INVENTORY.md` (every row has a valid clip, so steps 1 and 2 rendered nothing), `RULE.md` (written 15:59 PST
-  before any clip was opened; never rewrite it), the normal notify with the s3-hf8 row (queued by the run; say so).
-- Steps 2 and 4 for the rows that exist: `READING.md` (hedgehog and alley at 50 steps three ways, Sulphur 3 +
-  HyperFlow 8, the LightX2V pair of jobs 192 and 193, background stability, the proposal on the four, the three
-  answers, not checked). Temporal crops `tcrop1177.py`, whole-frame sheets `sheet1177.py`, the page wrapper
-  `page1177.py` with `seen1177.json`. The page and TABLE were rebuilt at 17:03 PST
-  (`/home/smarton/fasth3/private/sulphur3/pages/index.html`, `TABLE.txt`, folder `t1177/`).
-- Step 5: `SIZING.md` (about 4 h and 136 GB; fits under 6 h with one model call a step).
+- Step 0: `INVENTORY.md` (every full-steps row and the HyperFlow 8 row had a valid clip, so steps 1 and 2 rendered
+  nothing), `RULE.md` (written 15:59 PST before any clip was opened; never rewrite it), the normal notify with the
+  s3-hf8 row (queued by run 4293).
+- Steps 2 and 4: `READING.md` (hedgehog and alley at 50 steps three ways, Sulphur 3 + HyperFlow 8, look D with its
+  verdict, background stability, VBench, the proposal on the four, the three answers, not checked). Temporal crops
+  `tcrop1177.py`, whole-frame sheets `sheet1177.py`, the page wrapper `page1177.py` with `seen1177.json`.
+  Page `/home/smarton/fasth3/private/sulphur3/pages/index.html`, `TABLE.txt`, folder `t1177/`.
+- Step 3, the tt-metal main leg of Sulphur 3 + LightX2V at 1344x768 (cell s3-lx-1344-main):
+  `/home/smarton/fasth3/private/sulphur3/clips/s3lx-ex4s-10-f4-e-s44.mp4`, blx04 job 305 (17:58 to 18:02 PST 12-02),
+  from the weight leaf job 295 wrote (16:50 to 17:00 PST; exit 7 by its own time guard, the planned outcome of a
+  leaf-building job). Record `/home/smarton/fasth3/data/t1177/out/s3lx.e/s3lx-ex4s-10-f4-e-s44.json`.
+  Verdict of look D: the model's behaviour at that size, not ours (main +10.4 grey levels at frame 8, ours +10.8 and
+  +9.2; same cross-fade at frames 108-116).
+- Step 5: `SIZING.md` (about 4 h and 136 GB; fits under 6 h with one model call a step). Not run.
+- Jobs used: 2 of 10 (295 and 305), about 13 box-minutes of 90.
+- This task's own weight leaf (67 G, `/home/smarton/fasth3/data/t1177/dit_cache-main-s3lx/minimax-h3/transformer_...`)
+  was removed at 18:09 PST after the clip was exported and read. The four links beside it and their targets are untouched.
+- Fixed in run 4334: the new clip's row in `clips/index.jsonl` carried `load_switches` as a JSON string, which broke
+  the page script (`tt-project/t1140/switch1140.py` reads a dict). Only this task's row was rewritten;
+  `drive_main1177.py` now stores the dict.
+- VBench lines: `/usr/bin/grep -h '^VB ' /home/smarton/fasth3/data/t1177/vb/*.log` (11 clips).
 
-## Open: the tt-metal main leg of Sulphur 3 + LightX2V at 1344x768 (cell s3-lx-1344-main, look D)
+## Open, for other tasks (the hand-off's follow-ups)
 
-- blx04 job 295 (16:50 to 17:00 PST 12-02, 540.7 s): wrote this task's own weight leaf (63 G) and ended exit 7 with no
-  clip, 3 s before the render could start. That is the planned outcome of a leaf-building job, not a fault.
-- blx04 job 305 (the chain's second and last job) was submitted at 17:02 PST and stood sixth in the broker's line at
-  17:08 PST (behind 297 running, 299, 300, 301, 302, 304). It loads from the leaf and renders (about 3 to 4 min).
-- The chain: detached `chain1177`, log `tt-project/state/runs/4293/chain1177.log`, rc `.../4293/chain1177.rc`. After the
-  job it exports the clip (`post1177.py --export s3lx.e`) to
-  `/home/smarton/fasth3/private/sulphur3/clips/s3lx-ex4s-10-f4-e-s44.mp4`, appends its row to `clips/index.jsonl`,
-  sends one low notify and a note, and writes `tt-project/t1177/s3lxe.done` (0 = ok).
-- Jobs used: 2 of 10 (295 and 305); box-minutes so far 9.
+- An authors'-code (ComfyUI) reference of Sulphur 3 + LightX2V and of Sulphur 3 at 50 steps, 22 frames, as sized.
+- A tt-metal main leg of Sulphur 3 + HyperFlow 8: whose the banner change is.
+- Which of the seven moves the hedgehog cut: the one-at-a-time result of the four-switches order (message id 2483).
 
-## Also running: VBench of the 10 existing clips
-
-- Detached `score1177` (log `tt-project/state/runs/4293/score1177.log`, rc `.../score1177.rc`), list
-  `/home/smarton/fasth3/data/t1177/vb/list.txt`, about 4 to 6 min a clip, 4 of 10 done at 17:08 PST, ends about 17:40 PST.
-- Read: `/usr/bin/grep -h '^VB ' /home/smarton/fasth3/data/t1177/vb/*.log`
-
-## At the wake (the chain's rc exists)
+## The steps the wake followed (kept for the record)
 
 Python is `/home/smarton/fasth3/tt-metal/python_env/bin/python -I`, run through
 `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/fasth3-cpu` from `/home/smarton/fasth3/data/t1177/tmp`

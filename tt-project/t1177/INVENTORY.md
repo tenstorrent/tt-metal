@@ -38,3 +38,10 @@ notes only, no unlanded code.
 
 Why the daemon counted these cells as missing: task 1140's hand-off named its cells differently (s3-full-ex4,
 s3-hf8-ex4 and so on), not that the clips failed.
+
+## Update 18:02 PST 2026-12-02 (after this task's two device jobs)
+
+| cell | state | clip | blx04 job | tree commit | model | `load_switches=` | seed |
+|---|---|---|---|---|---|---|---|
+| s3-lx-1344-main | valid clip | s3lx-ex4s-10-f4-e-s44.mp4 | 305 (weight leaf written by job 295) | tt-metal main ef845e9eb28a | folder copy h3-layout + LightX2V adapter (5 steps, 4 forwards, shifts 6.0/3.0) | no model switch set (main has no such line; the job set only MINIMAX_H3_MODEL_PATH and TT_DIT_CACHE_DIR) | 44 (the hedgehog start noise above, checked by sha256 in the job) |
+| cpu-reference-sizing | done on paper | SIZING.md | - | - | - | - | - |

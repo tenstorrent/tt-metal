@@ -1,2 +1,4 @@
 s3lxe.1 job=295 status=failed exit=7 rc=1 box=blx04: 0 clips kept under s3lx.e, own transformer leaf 1 (OutOfTime: s3lx-ex4s-10-f4-e-s44: 3 s left, the clip needs about 80 s; the leaf is written, the next job renders ) 17:00 PST
 job 295 ran out of time before the clip: one more job renders from the leaf if a job is left 17:00 PST
+s3lxe.2 job=305 status=completed exit=0 rc=0 box=blx04: 1 clips kept under s3lx.e, own transformer leaf 1 18:02 PST
+chain done fail=0 jobs=2: 1 clips kept under s3lx.e, own transformer leaf 1 18:02 PST

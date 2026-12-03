@@ -204,7 +204,7 @@ def _render(pipeline, req, image):
         "mode": "e",
         "arm_env": {},
         "load_env": {},
-        "load_switches": json.dumps(_switches()),
+        "load_switches": _switches(),  # a dict, as the page script reads it
         "variant": "e",
         "arm_sinks": None,
         "size": f"{WIDTH}x{HEIGHT}",

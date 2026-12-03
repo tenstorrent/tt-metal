@@ -93,13 +93,35 @@ shelves, complete by frame 116. The seven switches are therefore not the cause o
 For comparison, base H3 + LightX2V from the same start frame and seed in our tree does not brighten (-0.3 at frame 8,
 fit of frame 8 0.879 x + 12.0; task 1140's TABLE), so the tree does not brighten every LightX2V clip.
 
-The tt-metal main leg (s3lx-ex4s-10-f4-e-s44.mp4, main ef845e9eb28a, the folder copy + LightX2V, no switch set, the
-start noise of jobs 192 and 193 checked by sha256 in the job): blx04 job 295 (16:50 to 17:00 PST 12-02) converted the
-model on main and wrote its weight cache (63 G, this task's own leaf); its 570 s ended 3 s before the render could
-start (exit 7, the planned outcome of a job that builds a leaf). The second job renders from that leaf and stands in
-the broker's line behind 8 jobs of other tasks and projects.
-VERDICT OF LOOK D: OPEN until that clip exists. Known so far: the brightening is in both of our legs alike, so the
-seven switches do not cause it, and base H3 with the same adapter does not show it.
+The tt-metal main leg: /home/smarton/fasth3/private/sulphur3/clips/s3lx-ex4s-10-f4-e-s44.mp4 (main ef845e9eb28a,
+the folder copy + LightX2V, 4 forwards, no model switch set; blx04 job 305, 17:58 to 18:02 PST 12-02, rendered from
+the weight cache job 295 wrote 16:50 to 17:00 PST). Its start noise is that of jobs 192 and 193, checked by sha256 in
+the job (video 3cf73970d8b8d41b, audio 2661cf4b2d127018), so the comparison is valid.
+
+Mean luma against frame 0 (dark.py curve, grey levels) and luma fit:
+  frame                      1     2     4     8     12    24    48    120    fit f8           fit f24          fit f120
+  tt-metal main (job 305)   +0.7  +1.9  +6.5  +10.4 +10.8 +10.8 +10.3 +6.0   0.894 x + 14.8   0.895 x + 15.1   0.897 x + 14.8
+  ours, defaults (job 192)  +0.7  +1.8  +6.4  +10.8 +11.3 +10.7 +10.4 +5.5   0.895 x + 15.0   0.896 x + 15.0   0.906 x + 13.7
+  ours, seven off (job 193) +0.6  +1.7  +5.6  +9.2  +9.5  +9.5  +9.0  +5.1   0.884 x + 15.1   0.886 x + 15.0   0.895 x + 14.0
+Seen in the sheets (tcrop/read/sheet-ex4-lx-start.jpg, sheet-ex4-lx.jpg, sheet-ex4-lx-change.jpg): the main clip
+brightens exactly as ours do. Frame 0 is the muted start frame, frames 1 and 2 barely move, the picture is visibly
+lighter at frame 4 and fully so at frame 8, and it stays so through frame 48. Main also cross-fades at frames 108-112
+into the closer shot in front of garden shelves, complete by frame 116, as both of ours do. Frame by frame main
+against the seven-off leg is one scene (legs1140.py: 45.9 dB at frame 0, 33.5 dB at frame 8, 26.7 dB at frame 60;
+after the cross-fade the new shot differs in its lettering and the rabbit's pose, 19 to 20 dB; sheet
+tcrop/read/legs-ex4-lx-main-vs-sevenoff.jpg). Crops (tcrop/ex4-lx-sign-start-f0.jpg, tcrop/ex4-lx-hedgehog-f60.jpg):
+sign text and fur as crisp on main as on ours (sign sharpness 155 main, 149 seven off, 155 defaults; fur 193, 182,
+190); still windows (text / leaves) 1.05 / 0.98 on main against 1.26 / 1.01 (seven off) and 1.25 / 1.05 (defaults).
+
+VERDICT OF LOOK D: THE MODEL'S BEHAVIOUR AT THAT SIZE, not ours. By the rule: main's rise at frame 8 is +10.4 (the
+line is at least 6), 1.2 from job 193's +9.2 (the line is within 3), and the curve has the same shape (up by frame 8,
++10.3 at frame 48). tt-metal main, with none of this tree's changes, brightens the first frames of Sulphur 3 +
+LightX2V at 1344x768 by the same amount and cross-fades at the same frames. Base H3 with the same adapter does not
+(-0.3 at frame 8 in our tree), so it comes with the Sulphur 3 weights under this adapter. No bisect of our tree is
+proposed.
+What this does not show: whether the authors' own code (ComfyUI) brightens too. main and this tree share the port's
+loader, sampler, start-frame encode and VAE; a fault common to both would look the same here. The 22-frame CPU
+reference sized in SIZING.md covers frames 0-21 and would settle that.
 
 ## First-pass measures (the spec's verdict and background lines; a miss here is reported, never a drop)
 
@@ -112,6 +134,7 @@ when the arm keeps under 0.7 of the dense side's static share.
   hedgehog 50 steps, seven off against main        0.389 / 0.357      0.009 / 0.009       0.688 / 0.640              no (still camera)
   hedgehog HyperFlow 8, Sulphur 3 against base H3  0.047 / 0.046      0.004 / 0.006       0.720 / 0.722              no (still camera)
   hedgehog LightX2V, defaults against seven off    0.233 / 0.241      0.078 / 0.072       0.560 / 0.580              no (still camera)
+  hedgehog LightX2V, seven off against main        0.268 / 0.234      0.070 / 0.078       0.550 / 0.560              no (still camera)
   alley 50 steps, defaults against seven off       0.153 / 0.142      2.09 / 2.00         0.201 / 0.121              yes: OUTSIDE (static share 0.60 of dense's)
   alley 50 steps, seven off against main           0.263 / 0.153      2.80 / 2.09         0.243 / 0.201              yes: inside (swim 0.58, static share 0.83)
 - No arm swims more than its dense side in any pair (swim ratio 0.58 to 1.03).
@@ -120,7 +143,24 @@ when the arm keeps under 0.7 of the dense side's static share.
   the measure compares two alleys, not one alley rendered two ways; I do not read it as the defaults arm swimming,
   and its swim on its own mask is below the seven-off arm's (0.142 against 0.153).
 
-VBench (subject consistency / background consistency / imaging quality): being scored, 3 of 10 clips done at 17:03 PST.
+VBench (logs /home/smarton/fasth3/data/t1177/vb/*.log, scored through fasth3-score; a first pass, no verdict):
+  clip                                                           subject   background   imaging
+  hedgehog 50 steps, main          s3h-ex4s-10-f49-e-s44.mp4     0.9344    0.9489       0.7627
+  hedgehog 50 steps, seven off     s3-ex4s-10-f49-d-s44.mp4      0.9488    0.9433       0.7740
+  hedgehog 50 steps, defaults      s3-ex4s-10-f49-a-s44.mp4      0.9415    0.9445       0.7613
+  alley 50 steps, main             s3h-alley-10-f49-e-s6.mp4     0.9093    0.9428       0.7849
+  alley 50 steps, seven off        s3-alley-10-f49-d-s6.mp4      0.9116    0.9440       0.7819
+  alley 50 steps, defaults         s3-alley-10-f49-a-s6.mp4      0.9098    0.9372       0.7808
+  Sulphur 3 + HyperFlow 8          s3hf-ex4s-10-f8-d-s44.mp4     0.9805    0.9591       0.7848
+  base H3 + HyperFlow 8            beside/hf-ex4-i2v-10s-s44.mp4 0.9765    0.9831       0.7889
+  Sulphur 3 + LightX2V, main       s3lx-ex4s-10-f4-e-s44.mp4     0.9431    0.9385       0.7640
+  Sulphur 3 + LightX2V, seven off  s3lx-ex4s-10-f4-d-s44.mp4     0.9449    0.9446       0.7670
+  Sulphur 3 + LightX2V, defaults   s3lx-ex4s-10-f4-a-s44.mp4     0.9442    0.9372       0.7703
+- Within each group of three the scores lie within 0.015 of each other: VBench sees no arm as worse, the hedgehog
+  defaults leg with its earlier cut included. It agrees with the crops where the crops see one clip (the LightX2V
+  three) and cannot see what the crops do see (the cut 10 frames early, the alley being three pictures).
+- The one gap it does show is the one the sheets show: Sulphur 3 + HyperFlow 8 is 0.024 under base H3 + HyperFlow 8
+  in background consistency (0.9591 against 0.9831), the dissolving banner.
 
 ## Should Sulphur 3's tree default turn the four off? (a proposal with its pairs, not a change)
 
@@ -144,12 +184,17 @@ VBench (subject consistency / background consistency / imaging quality): being s
 2. Sulphur 3 + HyperFlow 8 through the folder copy: not a clean clip, by one miss: the banner behind the animals
    dissolves into another picture between frames 100 and 160. Everything else is clean. Beside base H3 + HyperFlow 8
    it does not hold its look (the base clip keeps the banner and is sharper).
-3. The brightening of Sulphur 3 + LightX2V at 1344x768: open until the main clip exists (above).
+3. The brightening of Sulphur 3 + LightX2V at 1344x768: not ours. tt-metal main brightens the same way from the same
+   start noise (+10.4 grey levels at frame 8 against our +10.8 and +9.2, up through frame 48) and cross-fades at the
+   same frames (108-116). Base H3 with the same adapter does not brighten, so it comes with the Sulphur 3 weights
+   under LightX2V at this size. Whether the authors' code does the same was not checked.
 
 ## Not checked
 
 - Nobody watched the clips play: motion was read from consecutive frames, change frames and the measures.
 - No tt-metal main leg and no authors'-code reference of Sulphur 3 + HyperFlow 8: whose the banner change is, is open.
 - No authors'-code reference of Sulphur 3 at full steps (sized in SIZING.md, not run): "main" is the yardstick here.
+- No authors'-code reference of Sulphur 3 + LightX2V either: the brightening is on main as on ours, and whether
+  ComfyUI shows it is open (main and this tree share the port's loader, sampler, start-frame encode and VAE).
 - One seed a scene. The alley cannot show what the defaults do; a start-frame scene would.
 - VBench cannot judge the hedgehog cut or a dissolve, and on the alley it scores three different pictures.
