@@ -138,6 +138,16 @@ def test_pone_multisize(mesh_device, device_params):
 
     os.makedirs(OUT, exist_ok=True)
     try:
+        if (
+            MODE == "build" and os.environ.get("MS_WARM", "0") == "1"
+        ):  # (the lazies: first-call buffers / weights a size
+            for (
+                c
+            ) in sizes:  # makes (MoE head, host_alloc sites, indexer buffers); DRAM after each size's first request)
+                d_a = _mib(md)
+                run(models[c], c)
+                rec[f"warm_{c}_dram_delta"] = round(_mib(md) - d_a, 2)
+            rec["dram_after_warm"] = _mib(md)
         for c in sizes if MODE != "build" else []:  # (MS_MODE=build: construction + DRAM only, e.g. on the mock)
             outs, rings, walls = run(models[c], c)
             r = dict(chunk=c, walls_ms=walls)
