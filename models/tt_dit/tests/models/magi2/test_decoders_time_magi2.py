@@ -23,6 +23,17 @@ from loguru import logger
 
 from models.tt_dit.pipelines.magi2.pipeline_magi2 import NEGATIVE_PROMPT, Magi2Pipeline
 from models.tt_dit.tests.models.magi2.test_pipeline_magi2 import MESH, PROMPT, _ckpt
+from models.tt_dit.utils.test import ring_params_8k_req_exact_devices
+
+# The pipeline mesh (test_pipeline_magi2.MESH) with one or two command queues: two let the VAE read chunk outputs on
+# CQ1 while CQ0 computes (MAGI2_VAE_CQ2_READ); test_cq_full_step checks the DiT step time is unchanged with two open.
+_MESH_PARAMS = {**ring_params_8k_req_exact_devices, "l1_small_size": 32768,
+                "trace_region_size": int(os.environ.get("MAGI2_TRACE_REGION", 640_000_000))}  # fmt: skip
+MESH_CQ = pytest.mark.parametrize(
+    ("mesh_device", "device_params"),
+    [pytest.param((4, 8), {**_MESH_PARAMS, "num_command_queues": n}, id=f"4x8-cq{n}") for n in (1, 2)],
+    indirect=True,
+)
 
 VAE_T, VAE_H, VAE_W = 63, 68, 120  # refined latent of a 10 s clip at 1088x1920
 AUDIO_FRAMES = 250  # 10 s at 25 latent frames per second
@@ -104,7 +115,7 @@ def test_vae_decode_time(mesh_device):
             else:
                 os.environ[k] = v
     _record(
-        "vae",
+        os.environ.get("MAGI2_VAE_RECORD_KEY", "vae"),
         {
             "latent": [1, 48, t_len, VAE_H, VAE_W],
             "frames": list(frames.shape),
@@ -154,6 +165,35 @@ def test_audio_decode_time(mesh_device):
                                              "rel_rmse": float((a - b).pow(2).mean().sqrt() / a.std())}  # fmt: skip
             logger.info(f"AB AUDIO {mode} {result[f'{mode}_vs_one_chip']}")
     _record("audio", result)
+
+
+@MESH_CQ
+@pytest.mark.timeout(900)
+def test_cq_vae(mesh_device, device_params, monkeypatch):
+    """MAGI2_CQ_TESTS=1: the pipelined VAE decode with reads on CQ0, and (two queues open) on CQ1; frames compared."""
+    if os.environ.get("MAGI2_CQ_TESTS") != "1":
+        pytest.skip("set MAGI2_CQ_TESTS=1")
+    n = device_params["num_command_queues"]
+    ab = "pipe:MAGI2_VAE_PIPELINE=1" + (";cq2:MAGI2_VAE_PIPELINE=1+MAGI2_VAE_CQ2_READ=1" if n == 2 else "")
+    monkeypatch.setenv("MAGI2_VAE_AB", ab)
+    monkeypatch.setenv("MAGI2_VAE_RECORD_KEY", f"vae_cq{n}")
+    test_vae_decode_time(mesh_device)
+
+
+@MESH_CQ
+@pytest.mark.timeout(900)
+def test_cq_full_step(mesh_device, device_params, monkeypatch):
+    """MAGI2_CQ_TESTS=1: test_full_size_step_time (lossless, untraced unless MAGI2_FULL_TRACE) with one and with two
+    command queues open, output in <MAGI2_OUTPUT>/cq<n>/full_step.json."""
+    if os.environ.get("MAGI2_CQ_TESTS") != "1":
+        pytest.skip("set MAGI2_CQ_TESTS=1")
+    from models.tt_dit.tests.models.magi2.test_pipeline_magi2 import test_full_size_step_time
+
+    n = device_params["num_command_queues"]
+    monkeypatch.setenv("MAGI2_FULL_LP", "0")
+    monkeypatch.setenv("MAGI2_FULL_TRACE", os.environ.get("MAGI2_FULL_TRACE", "0"))
+    monkeypatch.setenv("MAGI2_OUTPUT", os.path.join(os.environ.get("MAGI2_OUTPUT", "magi2_output"), f"cq{n}"))
+    test_full_size_step_time(mesh_device)
 
 
 @MESH

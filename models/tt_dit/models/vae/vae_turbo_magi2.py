@@ -577,8 +577,15 @@ class TurboVAEDDecoder(Module):
         y_tt = ttnn.slice(y_tt, [0, t_lo, 0, 0, 0], [b, t_hi, h, w, c])
         y_tt = ttnn.reshape(y_tt, (b, t_hi - t_lo, h, w * c))
         mesh_coords = list(y_tt.tensor_topology().mesh_coords())
-        host = y_tt.cpu(blocking=False)
-        event = ttnn.record_event(self.mesh_device, 0)
+        if os.environ.get("MAGI2_VAE_CQ2_READ", "0") == "1":
+            # read on command queue 1 (mesh opened with num_command_queues=2) once CQ0 has produced the output, so
+            # the DMA runs alongside the next chunk's compute on CQ0
+            ttnn.wait_for_event(1, ttnn.record_event(self.mesh_device, 0))
+            host = y_tt.cpu(blocking=False, cq_id=1)
+            event = ttnn.record_event(self.mesh_device, 1)
+        else:
+            host = y_tt.cpu(blocking=False)
+            event = ttnn.record_event(self.mesh_device, 0)
         concat = [None, None]
         concat[pc.height_parallel.mesh_axis], concat[pc.width_parallel.mesh_axis] = 2, 3
 
