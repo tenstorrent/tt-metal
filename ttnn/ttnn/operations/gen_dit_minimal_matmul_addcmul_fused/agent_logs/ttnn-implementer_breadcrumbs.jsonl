@@ -16,3 +16,4 @@
 {"event":"tool_use","tool":"Skill","skill":"perf-measure","args":"","ts":"2026-12-03T04:02:43+00:00"}
 {"event":"test_run","what":"R4 baseline FLUX to_out","full_ns":363813,"abl_dm_ns":323761,"abl_compute_ns":232867,"ts":"2026-12-03T04:02:43+00:00"}
 {"event":"test_run","refinement":4,"status":"pass","tests":"unit main+regimes+precision 96/96, golden loose+feature 81/81, regression 12/12","defaults":"RESIDUAL_PREFETCH_FROM=5, R1A_LINE_STAGGER=True","flux_to_out_ns":"365746->331893","ts":"2026-12-03T04:21:48+00:00"}
+{"event":"fix_applied","refinement":4,"text":"RESIDUAL_PREFETCH_FROM=5, R1A_LINE_STAGGER=True graduated; TAIL_BANK_ROUTE, EPILOGUE_TWO_SLOT, RESIDUAL_PREFETCH_SPREAD parked (correct, measured null). FLUX to_out 363.8->332.6us.","ts":"2026-12-03T04:25:44+00:00"}

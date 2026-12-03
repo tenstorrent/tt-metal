@@ -44,6 +44,8 @@
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/chain.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/broadcast/bcast.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/ternary/ternary.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/eltwise/binary/sfpu/basic.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/scalar.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 #include "ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/kernels/gen_dit_minimal_matmul_addcmul_fused_kwalk.hpp"
 #include "ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/kernels/gen_dit_minimal_matmul_addcmul_fused_kschedule.hpp"
@@ -85,6 +87,19 @@ constexpr uint32_t block_tiles = block_m_tiles * block_n_tiles;
 #endif
 constexpr bool gate_row_to_dest = GM_GATE_ROW_TO_DEST != 0;
 static_assert(!gate_row_to_dest || (!gate_full && DST_ACCUM_MODE));
+
+// Refinement 4 (host EPILOGUE_TWO_SLOT, op_design.md perf lamp "Epilogue DEST lanes"): under fp32 DEST the epilogue
+// keeps 2 live slots per lane instead of Addcmul's 3 -- Z -> D0, gate -> D1, D0 *= D1 (MulBinary), D0 *= scalar
+// (MulUnary, skipped at runtime for scalar 1.0), R -> D1, D0 += D1 (AddBinary): the same fp32 SFPU math in one more
+// pass. The streamed residual (and full gate) take a PerBlockSize lifecycle, so the chain runs 2 lanes per fp32
+// half-sync DEST window (4 slots) instead of 1 and pays each element's init / reconfig once per 2 tiles. The host sets
+// it only for an even block_n: a 2-tile window then never straddles the residual ring's end (rows x block_n pages).
+#ifndef GM_EPI_TWO_SLOT
+#define GM_EPI_TWO_SLOT 0
+#endif
+constexpr bool epi_two_slot = GM_EPI_TWO_SLOT != 0;
+static_assert(!epi_two_slot || (DST_ACCUM_MODE && block_n_tiles % 2 == 0));
+constexpr uint32_t FP32_ONE_BITS = 0x3f800000u;
 
 // Addcmul's DF selects the DEST rounding of its result (ckernel_sfpu_addcmul.h): the DEST width, not the output dtype.
 constexpr DataFormat addcmul_df = DST_ACCUM_MODE ? DataFormat::Float32 : DataFormat::Float16_b;
@@ -166,8 +181,45 @@ ALWI void addcmul_epilogue(
     using Pack = PackTile<output(cb_output_tiles, ReservePolicy::PerOuter, PushPolicy::PerOuter), Dst::D0>;
     using Ternary = Addcmul<addcmul_df, Dst::D2, Dst::D0, Dst::D1, Dst::D0>;  // D0 = D2 + scalar * D0 * D1
 
+    // The 2-slot chain's streamed operands: one PerBlockSize window per lane group (chunk-local Block index).
+    constexpr auto in_residual_blk =
+        input(cb_residual_tiles, WaitPolicy::PerBlockSize, PopPolicy::PerBlockSize, InputTileMapping::Block);
+    constexpr auto in_gate_tiles_blk =
+        input(cb_gate_tiles, WaitPolicy::PerBlockSize, PopPolicy::PerBlockSize, InputTileMapping::Block);
+    using MulG = MulBinary<Dst::D0, Dst::D1, Dst::D0>;
+    using AddR = AddBinary<Dst::D0, Dst::D1, Dst::D0>;
+    auto run_two_slot = [&](auto z_elem, auto gate_elem) {
+        if (scalar_bits == FP32_ONE_BITS) {
+            eltwise_chain(
+                shape,
+                z_elem,
+                gate_elem,
+                MulG{},
+                CopyTile<in_residual_blk, Dst::D1>{residual_dfb},
+                AddR{},
+                Pack{out_dfb});
+        } else {
+            eltwise_chain(
+                shape,
+                z_elem,
+                gate_elem,
+                MulG{},
+                MulUnary<Dst::D0>{scalar_bits},
+                CopyTile<in_residual_blk, Dst::D1>{residual_dfb},
+                AddR{},
+                Pack{out_dfb});
+        }
+    };
     auto run = [&](auto z_elem) {
-        if constexpr (gate_full) {
+        if constexpr (epi_two_slot) {
+            if constexpr (gate_full) {
+                run_two_slot(z_elem, CopyTile<in_gate_tiles_blk, Dst::D1>{gate_tiles_dfb});
+            } else if constexpr (gate_row_to_dest) {
+                run_two_slot(z_elem, CopyTile<in_gate_row, Dst::D1>{gate_row_dfb});
+            } else {
+                run_two_slot(z_elem, UnaryBcast<BroadcastDim::Row, in_gate_row, Dst::D1>{gate_row_dfb});
+            }
+        } else if constexpr (gate_full) {
             eltwise_chain(
                 shape,
                 z_elem,

@@ -203,6 +203,29 @@ def test_regime_sharded_addcmul(device, case, r_strategy, g_strategy):
     _run_regime(device, case, r_shard=r_strategy, g_shard=g_strategy)
 
 
+# Refinement 4: the walk-fill and tail knobs, at their defaults off (the pre-Refinement-4 programs) and at their parked
+# settings on (correct, not yet winning: TAIL_BANK_ROUTE, EPILOGUE_TWO_SLOT, RESIDUAL_PREFETCH_SPREAD), on the R1a
+# split lines (the line stagger and the prefetch schedule), the fixed-line full-gate walk and a multi-K-block walk
+# whose residual partly trails it.
+KNOB_CASES = [
+    ("r1a_split_lines", {"RESIDUAL_PREFETCH_FROM": 0, "R1A_LINE_STAGGER": False}),
+    ("r1a_split_lines", {"TAIL_BANK_ROUTE": True}),
+    ("r1a_split_lines", {"EPILOGUE_TWO_SLOT": True}),
+    ("r1a_full_gate_deep_k", {"EPILOGUE_TWO_SLOT": True, "TAIL_BANK_ROUTE": True}),
+    ("r1a_multi_kblock_rows_lt_block", {"RESIDUAL_PREFETCH_SPREAD": True, "EPILOGUE_TWO_SLOT": True}),
+]
+
+
+@pytest.mark.parametrize(
+    "case,knobs", KNOB_CASES, ids=[f"{c}-{'-'.join(f'{k}={v}' for k, v in kn.items())}" for c, kn in KNOB_CASES]
+)
+def test_regime_r4_knobs(device, monkeypatch, case, knobs):
+    for name, value in knobs.items():
+        assert hasattr(pd, name), name
+        monkeypatch.setattr(pd, name, value)
+    _run_regime(device, case)
+
+
 def _run_regime(device, case, gate_dtype=ttnn.bfloat16, wdt_override=None, r_shard=None, g_shard=None):
     a_shape, b_shape, g_shape, has_bias, wdt, fid, want, rows_check = CASES[case]
     wdt = wdt_override or wdt

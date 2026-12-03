@@ -158,7 +158,7 @@ crossing), `TAIL_NC_PCT` (36 stays), `R1A_PREFETCH_RAW_WALK` (flat on the fixed 
 µs of DRAM-bound output + 8/13 of the residual (~55 MB) after the walk; L1 cannot hold more of R (`cb_partials` fp32
 624 KB + split staging). Next: Refinement 5's output-streaming walk, which moves that traffic under the walk.
 
-### [ ] Refinement 4 — Speed up PERF FOCUS 2: FLUX.2-dev attention to_out (2048 × 6144 × 3072, HiFi2)
+### [x] Refinement 4 — Speed up PERF FOCUS 2: FLUX.2-dev attention to_out (2048 × 6144 × 3072, HiFi2)
 
 **Type**: perf
 
@@ -179,6 +179,18 @@ in the changelog and stop. No SUPPORTED change.
 
 **Done when**: measured device-ns on the flagged FLUX.2-dev to_out config improves, its precision gate still holds, the
 golden suite is green, and there is no regression across the config-spanning guard set (as in Refinement 3).
+
+**Outcome**: 363.8 -> 332.6 µs device kernel (−8.6 %; roofline 363.1, now 0.92x; stock 570.8). The headroom gate was
+open: the walk ran 320 µs against 281 compute-only (FPU floor 273 µs: the 2 × 2 subblock is at 97 % and L1 is full, so
+the subblock / `block_k` levers had nothing to win). All the exposed DM was the operand fill (deliveries 0-4), which
+competed with the residual prefetch. `RESIDUAL_PREFETCH_FROM` = 5 (no residual row before delivery 5) brought it to
+335.4, and `R1A_LINE_STAGGER` (diagonal split-line injectors) to 332.6. Both also speed up every other model call
+(klein to_out −13 %, Qwen wo −2.4 %, mid-M guard −19 %), with no guard case slower beyond noise. Parked, correct, measured
+null: `TAIL_BANK_ROUTE` (shortest-hop tail writes, 336.8: congestion moved, not removed) and `EPILOGUE_TWO_SLOT` (2-lane
+epilogue, 17.9 -> 20.9 µs: the epilogue is SFPU-bound). Bottleneck now: the ~39 µs tail, which is ~30 µs of
+congestion-bound output drain plus ~9 µs of SFPU epilogue pacing, and ~10 µs of round-0 DRAM latency in the walk. Next: a
+link-load-balanced tail split, a finer first ramp delivery, an FPU gate multiply. Each is ≤ 3 % here, so none was taken
+in this refinement.
 
 ### [ ] Refinement 5 — Speed up PERF FOCUS 1 (round 2): Qwen-Image wo, epilogue overlapped with the walk
 

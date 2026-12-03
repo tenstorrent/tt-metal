@@ -66,6 +66,10 @@ DEPTH_ADDCMUL = 2
 # Epilogue chain DEST lanes per acquire (eltwise_chain block_size; the chain clamps it to DEST and to 1 lane for its
 # streaming inputs). Upper bound only.
 EPILOGUE_BLOCK_TILES = 4
+# Refinement 4 (op_design.md perf lamp "Epilogue DEST lanes"; compute GM_EPI_TWO_SLOT): under fp32 DEST, the 2-slot
+# epilogue chain (gate multiply, scalar, residual add as SFPU binaries) with the residual / full gate synchronized per
+# lane group, so the chain runs 2 lanes per DEST window instead of Addcmul's 1. Even block_n only. False: Addcmul.
+EPILOGUE_TWO_SLOT = False
 # Split-ranking price of the fused epilogue per output tile (one FPU bias add / copy, the gate and residual unpacks,
 # one SFPU Addcmul, one pack, at one DEST lane under fp32 half-sync). Calibrated from the epilogue-only ablation
 # (CKL_ELTWISE_CHAIN_SKIP_COMPUTE on vs off, whole op): Qwen wo -10 us over 192 tiles per core (~70 cycles / tile, mostly
@@ -2263,6 +2267,8 @@ def _build_program(tensors, compute_config, scalar_bits, device, geom, grid, blk
         runtime_args=compute_rt,
         config=_epilogue_compute_config(compute_config, residual_to_dest, gate_to_dest, geom.gate_full),
     )
+    if EPILOGUE_TWO_SLOT and compute_config.fp32_dest_acc_en and blk.block_n_tiles % 2 == 0:
+        compute.defines = list(compute.defines) + [("GM_EPI_TWO_SLOT", "1")]
     if gate_to_dest and not geom.gate_full:
         # The broadcast gate row at fp32: the reader replicates row 0 over each tile, compute copies it to DEST.
         for k in readers:

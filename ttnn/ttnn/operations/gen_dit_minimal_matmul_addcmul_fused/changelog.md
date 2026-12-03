@@ -2501,3 +2501,71 @@ Tests (bh-qbge-20, tt-metal 33bde179040 with the four ops placed):
   errors); the real runs compile locally and pass.
 - Tests added: `test_gen_dit_minimal_matmul_addcmul_fused_guard_perf.py` (7 regime / layout / placement guard cases
   with a plan print and a PCC check, knob overrides through the environment as in the loose perf probe).
+
+## Refinement 4 — Speed up PERF FOCUS 2: FLUX.2-dev attention to_out (2048 × 6144 × 3072, HiFi2)
+- Date: 2026-12-03
+- What was done:
+  - **The headroom gate first** (device zones, BH p300c 11 × 10; plan R1a split lines 11 × 10 `rect_t`, one 6 × 10
+    block, 20 K-blocks of 10 + the head ramp = 21 deliveries, `sb = 2 × 2`, all 6 residual rows prefetched). Full
+    363.8 µs; compute-only (`GM_ABLATE_DM`) 323.8 (walk 281 µs, against a 273 µs FPU floor at 16 cycles × 2 HiFi2
+    phases: the 2 × 2 subblock is at 97 % of the FPU, so the subblock and `block_k` levers had nothing to win; L1 is full
+    at `block_k` 10 anyway: rings 640 KB + staging 320 KB + fp32 partials 240 KB). DM-only 232.9. So the walk was not at
+    its FPU floor, and the gap was data movement.
+  - **Where the walk lost it** (a temporary per-delivery zone on compute's A / B waits, not committed): from delivery 5
+    on, compute never waited (14.6 µs per K-block). All ~40 µs of exposed DM was in the **operand fill**, deliveries 0-4,
+    which also carried the residual prefetch (one row per delivery, 6 rows, 2.2 MB chip-wide per delivery). With the
+    residual reads stubbed (`GM_ABLATE_RES`) the run took 335.6 µs.
+  - **Graduated: `RESIDUAL_PREFETCH_FROM` = 5** (reader `GM_PREFETCH_FROM`; new `RESIDUAL_PREFETCH_SPREAD`, parked).
+    No residual row is issued before delivery 5 (the head ramp's 4 short deliveries plus the first full one). The reader
+    clamps the start so every prefetchable row still fits the walk, so a short walk keeps its old schedule. FLUX to_out
+    362.6 -> 335.4 µs. 8: 335.7. SPREAD alone: 346.9. FROM 5 + SPREAD: 335.5.
+  - **Graduated: `R1A_LINE_STAGGER` = True** (`line_stream.hpp`: one virtual round offset per line, its region index,
+    `col0 / core_n` on the B column lines and `row0 / core_m` on the A row lines). The rotating channel maps a round to
+    its sender only as `round % span`, so a line-wide offset is consistent. Before, every round's A injectors sat on one
+    physical row and its B injectors on one column, sharing NoC links. The walk's core skew went from max 302.8 / p50
+    295 µs to max 293.5 / p50 292. 335.4 -> 332.6 µs.
+  - **Measured, parked as live knobs at a byte-identical default** (both correct: guard PCC with them on, plus
+    `test_regime_r4_knobs`):
+    - `TAIL_BANK_ROUTE` (False; `bank_route_policy`, tail_split `GM_TAIL_POLICY` 2, a per-core bank mask). It routes
+      each tail tile on the NoC with fewer hops to its own bank. The slow epilogues (writer back-pressure, 30-39 µs vs 18)
+      sit at x >= 10, mid / high y. Routing by hop count moved the hot spot to the top-left instead: 336.8-337.6 vs 332.6.
+      The bound is link congestion, not hops. The route uses a new adjacent-DRAM-column endpoint model
+      (`TAIL_POLICY_DRAM_COLS`); the measured bank-local `bank_tail_policy` keeps its own model.
+    - `EPILOGUE_TWO_SLOT` (False; compute `GM_EPI_TWO_SLOT`, op_design.md lamp "Epilogue DEST lanes"). This is the
+      2-slot chain (MulBinary gate, MulUnary scalar skipped for 1.0, AddBinary residual) with the residual / full gate
+      PerBlockSize, so 2 lanes run per fp32 half-sync window. The epilogue went 17.9 -> 20.9 µs (output writes stubbed).
+      The epilogue is SFPU-bound (~400 cycles per fp32 tile, mostly the SFPU pass), not per-lane init / sync, so a second
+      SFPU pass costs more than the lanes save.
+    - Existing knobs re-swept on the new plan, defaults stay: `R1A_LINE_STARTUP_SHARE` 0 / 3 / 8 (334.4 / 333.1 /
+      334.6), `R1A_LINE_WINDOW` 1 / 3 (373.7 / 339.4), `R1A_SPLIT_RAMP` False (342.0), `TAIL_NC_PCT` 20 / 50 (337.9 /
+      340.4), `OUT_WRITE_BATCH_ROW_GROUPS` 3 (332.7), `MIN_M_BLOCKS` 2 (408.1: 8 × 11 on 88 cores, B twice).
+  - Reused: the reader's `epi_prefetch`, the split line streams, the tail split's `GM_TAIL_POLICY` runtime-arg slot,
+    the bank hop model (factored into `_bank_hops`), the eltwise chain. Added: five knobs, a prefetch schedule, a line
+    offset, the bank route policy, a 2-slot epilogue chain.
+- Device kernel time (µs, one fresh run each, old defaults -> new; BH p300c):
+  - **FLUX.2-dev to_out 2048 × 6144 × 3072 HiFi2: 363.8 -> 332.6 (−8.6 %)**. Other runs: 365.7 -> 331.9 and
+    362.6 -> 332.7. Roofline 363.1 (now 0.92x), stock 570.8.
+  - The other model calls (loose perf set, old -> new): Qwen wo 462.8 -> 451.5, FLUX prompt 102.6 -> 99.0, FLUX
+    M = 8192 1330.7 -> 1315.7, klein to_out 2048 120.9 -> 104.7 (−13 %), klein prompt 47.5 -> 46.9, klein M = 8192
+    424.0 -> 408.0, Wan 480p 1942.0 -> 1921.8, Wan 720p 4342.9 -> 4260.4, Qwen w_down 1286.0 -> 1262.1.
+  - Guard set (old -> new): wo_dest16 497.4 -> 486.7, wo_full_gate 623.2 -> 626.8 (median of 3 each, +0.6 %: noise
+    band), a_l1_1024 201.3 -> 191.3, mid_full_bias 109.7 -> 88.5 (−19 %), r1b_bank 104.1 -> 99.2, r1e_tall 95.7 ->
+    95.5, r1g_shortk 233.4 -> 233.4.
+- Bottleneck now (FLUX to_out, 332.6 µs): walk ~292 µs, against 281 compute-only (~10 µs is round 0's DRAM read: with
+  the operand reads stubbed the first delivery lands in 2.3 µs instead of ~10 and the walk is 283), plus a ~39 µs tail.
+  The tail is ~30 µs of output write drain (12.6 MB; epilogue math stubbed: 323.9 µs total) plus ~9 µs of epilogue
+  pacing (18 µs of SFPU-bound fp32 addcmul for 60 tiles). The drain is set by NoC link congestion on the east half of
+  the grid. Next: a congestion-aware tail split (balance the per-link load, not the hops), a finer head-ramp first
+  delivery (1-2 K-tiles) for the round-0 read, and an FPU gate multiply in the epilogue to take load off the SFPU.
+  Not done here: each is worth ≤ 3 % on this shape, and the first needs a NoC link model the op does not have.
+- Accuracy achieved: unchanged math on the default path (only the order of DM changed). FLUX to_out golden
+  `test_op_loose` passes. Unit dir (main + regimes + precision baseline) 96/96 pass. Precision baseline unchanged:
+  PCC ≥ 0.99998, rel RMS ≤ 0.0065.
+- Golden test progress (targeted slices; the harness runs the full suite): loose + feature 81/81, regression 12/12,
+  translated 38/38.
+- Issues encountered: the remote JIT farm still fails to LTO-link these compute kernels (precompile reports compile
+  errors). The real runs compile locally and pass. `PREFETCH_ROWS_PER_DELIVERY` was never wired to the kernel's
+  `GM_PREFETCH_ROWS` (it is still 1 on both sides). Left as is.
+- Tests added: `test_regime_r4_knobs` in `test_gen_dit_minimal_matmul_addcmul_fused_regimes.py` (5 cases: the
+  pre-Refinement-4 defaults on the split lines, `TAIL_BANK_ROUTE`, `EPILOGUE_TWO_SLOT` on the split lines, the
+  fixed-line full-gate walk and a multi-K-block walk with `RESIDUAL_PREFETCH_SPREAD`).
