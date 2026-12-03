@@ -257,6 +257,140 @@ MOE_KCAT = {"on": os.environ.get("MAGI2_MOE_KCAT", "1") != "0"}
 # K-concatenated); a26 / a33 (ported by a38), MAGI2_GQKV=1, toggled by the pass test's A/B ("gqkv"). Off: on the a36
 # tip it is slower (252603: 0.4415 -> 0.4442 s per CFG step; the two slices cost more than linear_g's matmul).
 GQKV = {"on": os.environ.get("MAGI2_GQKV", "0") == "1"}
+# a41: MoE expert placement balanced over the SP devices. Each device runs its 32 experts of each local head on every
+# routed row of the ring, so the busiest device's routed pairs set the MoE time (the others wait in the reduce-scatter);
+# real routing is uneven (a few experts take most rows), and with experts in id order the busiest device carries
+# ~1.7x the mean (pass test loads, 252888). Per MoE layer and head, a permutation of the 256 experts over the slots
+# (slot j on SP device j // 32) from measured routing statistics (`moe_placement`), applied to the router gate columns,
+# the expert bias and the three expert weights (`CoreMultiHeadMoE.set_placement`): the same experts, routing and
+# products; only the bf16 sum of a token's expert outputs over the devices changes order (the reduce-scatter).
+# MAGI2_MOE_BALANCE=1 with MAGI2_MOE_BALANCE_FILE (a MAGI2_MOE_LOADSTATS file); "on" is read at each MoE call (the
+# pass test's A/B "balance" toggles it; each toggle permutes the weights on device, ~ seconds).
+# MAGI2_MOE_LOADSTATS=<path>: every MoE call's per-expert routed rows read to the host and saved at exit (a host read
+# per call: statistics runs only), unless the file already exists (collect once, then reuse it in later steps).
+MOE_BALANCE = {"on": os.environ.get("MAGI2_MOE_BALANCE", "0") == "1",
+               "file": os.environ.get("MAGI2_MOE_BALANCE_FILE", ""),
+               "wcost": float(os.environ.get("MAGI2_MOE_BALANCE_WCOST", "2")),  # per routed expert, in row tiles
+               "placements": None}  # fmt: skip
+_LOADSTATS_PATH = os.environ.get("MAGI2_MOE_LOADSTATS", "")
+LOADSTATS = {"on": bool(_LOADSTATS_PATH) and not os.path.exists(_LOADSTATS_PATH), "calls": []}
+
+
+def _save_loadstats() -> None:
+    if LOADSTATS["calls"]:
+        os.makedirs(os.path.dirname(os.path.abspath(_LOADSTATS_PATH)), exist_ok=True)
+        torch.save({"calls": LOADSTATS["calls"]}, _LOADSTATS_PATH)
+        logger.info(f"MoE load statistics: {len(LOADSTATS['calls'])} calls saved to {_LOADSTATS_PATH}")
+
+
+if LOADSTATS["on"]:
+    import atexit
+
+    atexit.register(_save_loadstats)
+
+
+def _expert_cost(loads: torch.Tensor, wcost: float) -> torch.Tensor:
+    """An expert's cost on the expert kernel, in row tiles: its routed rows in 32-row tiles plus a weight cost if
+    routed at all."""
+    return torch.ceil(loads / 32.0) + wcost * (loads > 0).to(loads.dtype)
+
+
+def moe_placement(loads: torch.Tensor, tp: int, sp: int, wcost: float = 2.0, iters: int = 400) -> torch.Tensor:
+    """Expert placement from routing statistics: loads [C, H, E] (routed rows per call, head, expert; heads over TP in
+    blocks of H / tp) -> slot_expert [H, E] (slot j, on SP device j // (E / sp), holds expert slot_expert[h, j]) that
+    minimises the summed over calls busiest device cost (`_expert_cost`, summed over a TP device's heads): greedy
+    (largest mean cost first, to the cheapest device with a free slot of that head), then best-improvement swaps of
+    one expert of the costliest device with one of the same head on another device."""
+    c_n, h_n, e_n = loads.shape
+    hl, ec = h_n // tp, e_n // sp
+    cost = _expert_cost(loads.double(), wcost)  # [C, H, E]
+    out = torch.empty(h_n, e_n, dtype=torch.long)
+    for t in range(tp):
+        cst = cost[:, t * hl : (t + 1) * hl].reshape(c_n, hl * e_n)  # items (head, expert) of this TP device
+        mean = cst.mean(0)
+        dev = torch.full((hl * e_n,), -1, dtype=torch.long)
+        fill = torch.zeros(hl, sp, dtype=torch.long)
+        tot = torch.zeros(c_n, sp, dtype=torch.float64)
+        for i in torch.argsort(mean, descending=True, stable=True).tolist():
+            hh = i // e_n
+            free = fill[hh] < ec
+            # the device whose summed cost stays lowest (ties: the lower index)
+            score = tot.sum(0) + torch.where(free, 0.0, float("inf"))
+            s = int(torch.argmin(score))
+            dev[i], fill[hh, s] = s, fill[hh, s] + 1
+            tot[:, s] += cst[:, i]
+        # swaps: objective sum over calls of max over devices
+        for _ in range(iters):
+            obj = tot.max(1).values.sum()
+            busiest = int(tot.sum(0).argmax())
+            best = (0.0, None)
+            a_items = (dev == busiest).nonzero().flatten()
+            for s2 in range(sp):
+                if s2 == busiest:
+                    continue
+                others = [k for k in range(sp) if k not in (busiest, s2)]
+                rest_max = tot[:, others].max(1).values  # [C]
+                for hh in range(hl):
+                    a = a_items[(a_items // e_n) == hh]
+                    b = ((dev == s2).nonzero().flatten())
+                    b = b[(b // e_n) == hh]
+                    if len(a) == 0 or len(b) == 0:
+                        continue
+                    ca, cb = cst[:, a], cst[:, b]  # [C, A], [C, B]
+                    n1 = tot[:, busiest, None, None] - ca[:, :, None] + cb[:, None, :]  # [C, A, B]
+                    n2 = tot[:, s2, None, None] + ca[:, :, None] - cb[:, None, :]
+                    new = torch.maximum(torch.maximum(n1, n2), rest_max[:, None, None]).sum(0)  # [A, B]
+                    gain = obj - new
+                    k = int(gain.argmax())
+                    g = float(gain.flatten()[k])
+                    if g > best[0] + 1e-9:
+                        best = (g, (int(a[k // len(b)]), int(b[k % len(b)]), s2))
+            if best[1] is None:
+                break
+            ia, ib, s2 = best[1]
+            dev[ia], dev[ib] = s2, busiest
+            tot[:, busiest] += cst[:, ib] - cst[:, ia]
+            tot[:, s2] += cst[:, ia] - cst[:, ib]
+        for hh in range(hl):
+            d_h = dev[hh * e_n : (hh + 1) * e_n]
+            # slots of device s: its experts in id order (stable: the identity where nothing moves)
+            out[t * hl + hh] = torch.cat([(d_h == s).nonzero().flatten() for s in range(sp)])
+    return out
+
+
+def moe_placements(path: str, tp: int, sp: int, wcost: float = 2.0) -> dict[int, torch.Tensor]:
+    """{layer index: slot_expert [H, E]} from a MAGI2_MOE_LOADSTATS file (calls (layer index, rows, loads [H, E])),
+    cached next to it (<path>.placement_<tp>x<sp>_w<wcost>.pt)."""
+    cache = f"{path}.placement_{tp}x{sp}_w{wcost:g}.pt"
+    if os.path.exists(cache):
+        return torch.load(cache)
+    calls = torch.load(path)["calls"]
+    by_layer: dict[int, list[torch.Tensor]] = {}
+    for layer, _, loads in calls:
+        by_layer.setdefault(int(layer), []).append(loads.float())
+    out = {}
+    for layer, ls in sorted(by_layer.items()):
+        stack = torch.stack(ls)
+        if stack.shape[0] > 32:  # at most 32 calls, evenly spaced (the swap search's time)
+            stack = stack[torch.linspace(0, stack.shape[0] - 1, 32).round().long()]
+        out[layer] = moe_placement(stack, tp, sp, wcost)
+        before = _busiest_ratio(stack, torch.arange(stack.shape[-1]).expand(stack.shape[1], -1), tp, sp, wcost)
+        after = _busiest_ratio(stack, out[layer], tp, sp, wcost)
+        logger.info(f"MoE placement layer {layer}: {len(ls)} calls, busiest / mean device cost {before:.3f} -> {after:.3f}")
+    try:
+        torch.save(out, cache)
+    except OSError as e:
+        logger.warning(f"MoE placement cache not written: {e}")
+    return out
+
+
+def _busiest_ratio(loads: torch.Tensor, slot_expert: torch.Tensor, tp: int, sp: int, wcost: float = 2.0) -> float:
+    """Summed over calls busiest device cost / mean device cost, for loads [C, H, E] and a placement [H, E]."""
+    c_n, h_n, e_n = loads.shape
+    cost = _expert_cost(loads.double(), wcost)
+    per_slot = torch.gather(cost, 2, slot_expert.unsqueeze(0).expand(c_n, -1, -1))  # [C, H, slots]
+    dev = per_slot.reshape(c_n, tp, h_n // tp, sp, e_n // sp).sum((2, 4)).reshape(c_n, tp * sp)
+    return float(dev.max(1).values.sum() / dev.mean(1).sum())
 # Column-split mHC residual (PreviewBlock): each TP device keeps only its 768 columns of each of the 4 streams
 # (PreviewLayer._forward_colsplit). Stream mixes on the local columns; row statistics (mHC sum of squares and
 # projection, pre-norm sum of squares) as local partials summed over TP in fp32 (MeshLayout.tp_sum); the normalised
@@ -712,9 +846,13 @@ class CoreMultiHeadMoE(Module):
         self.lp_expk_act = None  # low precision on the expert kernel: SwiGLU activation variant (2: approximate exp)
         self._fused_w: list[list[ttnn.Tensor]] | None = None
         self._expk_w: tuple[ttnn.Tensor, ttnn.Tensor] | None = None  # expert kernel weights (_expk_weights)
+        self.layer_idx: int | None = None  # set by PreviewLayer (MoE placement and load statistics per layer)
+        self.slot_expert: torch.Tensor | None = None  # a41 placement in effect [H, E] (None: experts in id order)
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         h, e, d, i = self.num_heads, self.num_experts, self.d, self.inter
+        self.slot_expert = None  # weights load in id order
+        self.__dict__.pop("_gate_versions", None)
         if "gate" in state:
             state["gate"] = state["gate"].float().view(h, e, d).transpose(1, 2).contiguous()
         if "router.expert_bias" in state:
@@ -732,7 +870,13 @@ class CoreMultiHeadMoE(Module):
         self._drop_fused()
         for key in [k for k in self._consts if isinstance(k, tuple) and k[0] == "gate_chunks"]:  # from the gate
             self._consts.pop(key)
+        current = (id(self.gate._data), id(self.expert_bias._data))
+        for g, b in self.__dict__.pop("_gate_versions", {}).values():  # a41: other placements' gate / bias
+            for t in (g, b):
+                if id(t) not in current:
+                    ttnn.deallocate(t)
         super().deallocate_weights()
+        self.slot_expert = None  # weights load again in id order
 
     def _drop_ranked(self) -> None:
         for w in (self.ranked or {}).get("weights", {}).values():
@@ -748,6 +892,108 @@ class CoreMultiHeadMoE(Module):
         for t in self._expk_w or ():
             ttnn.deallocate(t)
         self._expk_w = None
+
+    # ---- a41: expert placement over the SP devices (MOE_BALANCE)
+    def _balance_sync(self) -> None:
+        """The placement MOE_BALANCE asks for this layer (or experts in id order), applied if it is not in effect."""
+        want = None
+        if MOE_BALANCE["on"] and self.layer_idx is not None:
+            if MOE_BALANCE["placements"] is None:
+                path, pl = MOE_BALANCE["file"], {}
+                if path and os.path.exists(path):
+                    try:
+                        pl = moe_placements(path, self.layout.tp, self.layout.sp, MOE_BALANCE["wcost"])
+                    except Exception as e:  # noqa: BLE001 - no placement: experts stay in id order
+                        logger.warning(f"MoE placement from {path} failed: {type(e).__name__}: {e}")
+                else:
+                    logger.warning(f"MAGI2_MOE_BALANCE: no statistics file {path!r}; experts stay in id order")
+                MOE_BALANCE["placements"] = pl
+            want = MOE_BALANCE["placements"].get(self.layer_idx)
+        cur = self.slot_expert
+        if (want is None) != (cur is None) or (want is not None and not torch.equal(want, cur)):
+            self.set_placement(want)
+
+    def set_placement(self, slot_expert: torch.Tensor | None) -> None:
+        """Experts permuted over the slots: slot j of head h (SP device j // ec) holds expert slot_expert[h, j]
+        (None: id order). The gate columns and expert bias (fp32, host round trip) and the three expert weights (on
+        device: per local head an all-gather over SP and a row gather per device) move with them; derived weights and
+        plans are dropped. Exact data movement."""
+        lay, hl, ec, d, inter = self.layout, self.local_heads, self.local_experts, self.d, self.inter
+        h_n, e_n = self.num_heads, self.num_experts
+        ident = torch.arange(e_n).expand(h_n, e_n)
+        if slot_expert is not None:
+            slot_expert = slot_expert.long().contiguous()
+            assert slot_expert.shape == (h_n, e_n) and torch.equal(slot_expert.sort(1).values, ident), "not a permutation"
+            if torch.equal(slot_expert, ident):
+                slot_expert = None
+        cur = self.slot_expert if self.slot_expert is not None else ident
+        new = slot_expert if slot_expert is not None else ident
+        if torch.equal(cur, new):
+            return
+        t0 = time.time()
+        rel = torch.gather(torch.argsort(cur, dim=1), 1, new)  # new slot j <- current slot rel[h, j]
+        dev = lay.mesh_device
+        # gate / bias of each placement kept (small): toggling back reuses the same tensors (and the router kernel's
+        # compact gate cached per gate tensor)
+        key = lambda p: None if p is None else hash(p.numpy().tobytes())  # noqa: E731
+        kept = self.__dict__.setdefault("_gate_versions", {})
+        kept[key(self.slot_expert)] = (self.gate.data, self.expert_bias.data)
+        if key(slot_expert) in kept:
+            self.gate.data, self.expert_bias.data = kept[key(slot_expert)]
+        else:
+            for p in (self.gate, self.expert_bias):  # [H, d, E] / [H, 1, E] fp32
+                old = p.data
+                host = tensor.to_torch(old, mesh_axes=[lay.tp_axis, None, None])
+                moved = torch.gather(host, 2, rel.unsqueeze(1).expand(-1, host.shape[1], -1)).contiguous()
+                p.data = tensor.from_torch(moved, device=dev, dtype=old.dtype, layout=old.layout,
+                                           mesh_axes=[lay.tp_axis, None, None])  # fmt: skip
+        rows = []  # per local head, per device: the current table rows of its new slots [1, ec * d] uint32
+        for hh in range(hl):
+            r = torch.zeros(1, lay.tp, lay.sp, ec * d, dtype=torch.int32)
+            for t in range(lay.tp):
+                src = rel[t * hl + hh].view(lay.sp, ec)
+                r[0, t] = (src.unsqueeze(-1) * d + torch.arange(d)).reshape(lay.sp, ec * d)
+            rows.append(tensor.from_torch(r, device=dev, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                                          mesh_axes=[None, lay.tp_axis, lay.sp_axis, None]))  # fmt: skip
+        for p in (self.w_gate, self.w_up, self.w_down_t):  # [hl, ec * d, I] row-major per device
+            old = p.data
+            parts = []
+            for hh in range(hl):
+                wh = ttnn.reshape(ttnn.slice(old, [hh, 0, 0], [hh + 1, ec * d, inter]), [1, 1, ec * d, inter])
+                g = lay.ccl_manager.all_gather(wh, dim=2, mesh_axis=lay.sp_axis, use_hyperparams=False)
+                ttnn.deallocate(wh)
+                idx = ttnn.reshape(rows[hh], [1, ec * d])
+                w = ttnn.embedding(idx, ttnn.reshape(g, [e_n * d, inter]), layout=ttnn.ROW_MAJOR_LAYOUT,
+                                   dtype=old.dtype)  # fmt: skip
+                ttnn.deallocate(g)
+                parts.append(ttnn.reshape(w, [1, ec * d, inter]))
+            moved = ttnn.concat(parts, dim=0) if hl > 1 else parts[0]
+            if hl > 1:
+                for t in parts:
+                    ttnn.deallocate(t)
+            p.data = moved
+            ttnn.deallocate(old)
+        for t in rows:
+            ttnn.deallocate(t)
+        self._drop_fused()
+        self._drop_ranked()
+        self._drop_spec()
+        self.prev_loads.clear()
+        for ck in [k for k in self._consts if k == "gate_parts" or (isinstance(k, tuple) and k[0] == "gate_chunks")]:
+            self._consts.pop(ck)
+        self.slot_expert = slot_expert
+        logger.info(f"MoE layer {self.layer_idx}: placement {'balanced' if slot_expert is not None else 'id order'}, "
+                    f"{int((new != cur).sum())} slots moved, {time.time() - t0:.2f} s")  # fmt: skip
+
+    def _record_loads(self, mask: ttnn.Tensor, n: int) -> None:
+        """LOADSTATS: this call's routed rows per (head, expert) [H, E] (expert ids, whatever the placement)."""
+        lay = self.layout
+        load = ttnn.sum(mask, dim=2, keepdim=True)  # [1, hl, 1, ec]
+        per_slot = tensor.to_torch(load, mesh_axes=[None, lay.tp_axis, lay.sp_axis, None])[0]  # [H, sp, ec]
+        per_slot = per_slot.reshape(self.num_heads, self.num_experts).round().to(torch.int32)
+        if self.slot_expert is not None:
+            per_slot = torch.zeros_like(per_slot).scatter_(1, self.slot_expert, per_slot)
+        LOADSTATS["calls"].append((self.layer_idx if self.layer_idx is not None else -1, n, per_slot))
 
     # ---- routed experts as one fused op (the default; MAGI2_FUSED_EXPERTS=0 for the tiered path)
     # `unified_routed_expert_moe` (deepseek_prefill) in its precise mode (HiFi4, fp32 DEST and partials, bf16 x and
@@ -1565,6 +1811,8 @@ class CoreMultiHeadMoE(Module):
         """x [1, 1, R, local_heads * d] bf16 (this device's head group) -> same shape bf16 (merge=False: the heads
         [1, local_heads, R, d], fused path only)."""
         lay, hl, d, sec = self.layout, self.local_heads, self.d, self.sections
+        if MOE_BALANCE["on"] or self.slot_expert is not None:
+            self._balance_sync()
         if sec:
             sec.start()
         x_heads = None
@@ -1595,6 +1843,8 @@ class CoreMultiHeadMoE(Module):
             sec.mark("all_gather")
         n, ec, inter = x_all.shape[2], self.local_experts, self.inter
         mask = ttnn.gtz(wl)
+        if LOADSTATS["on"]:
+            self._record_loads(mask, n)
         if self.fused_experts:  # one fused expert op, counts on device (no host read)
             _canary("weights", wl.device())
             combined = self._fused_experts(x_all, wl, mask)
@@ -1864,6 +2114,8 @@ class PreviewLayer(Module):
         self.attention = PreviewAttention(layout, num_modality=nm)
         self.mlp = MultiHeadMoELayer(layout, **moe_kwargs) if layer_idx in MOE_LAYERS else PreviewMLP(layout,
                                                                                                     num_modality=nm)  # fmt: skip
+        if isinstance(self.mlp, MultiHeadMoELayer):
+            self.mlp.moe_mlp.layer_idx = layer_idx
         n, c = MHC_STREAMS, HIDDEN
         self.mhc_norm = MultiModalityRMSNorm(n * c, num_modality=nm, mesh_device=dev)
         self.mhc_phi_fused_attn = Parameter(total_shape=[n * c, 2 * n + n * n], device=dev, dtype=ttnn.float32)

@@ -313,6 +313,41 @@ def test_preview_moe_layer(mesh_device):
     logger.info(f"hot experts per local head {core.ranked['k']}: max |hot - tiered| {float((out_hot - out).abs().max())}")
     assert sum(core.ranked["k"]) > 0
     check("preview_moe_layer_hot", out_hot, given, pcc=BF16_PCC, rmse=BF16_RMSE, tokens=tok.n, agreement=agreement)
+    # a41: experts permuted over the SP devices (set_placement, MAGI2_MOE_BALANCE): the same expert choice and the
+    # same output up to the order of the bf16 sum over the devices; back in id order bit-identical.
+    core.hot, core.hot_min = False, 0
+    core._drop_ranked()
+    core.fused_experts = True
+    base = tok.to_host(moe(tok.to_device(x), tok.masks))
+    perm = torch.stack([torch.randperm(core.num_experts, generator=gen) for _ in range(core.num_heads)])
+    core.set_placement(perm)
+    for fused in (True, False):
+        core.fused_experts = fused
+        out_perm = tok.to_host(moe(tok.to_device(x), tok.masks))
+        slots = _device_topk(core, tok.n)  # slot ids -> expert ids
+        experts = torch.gather(perm.unsqueeze(1).expand(-1, slots.shape[1], -1), 2, slots)
+        same = (experts.sort(-1).values == dev_idx.sort(-1).values).all(-1).float().mean().item()
+        ref = base if fused else out
+        diff = float((out_perm - ref).abs().max())
+        logger.info(f"placement permuted (fused {fused}): top-6 sets equal {same:.6f}, max |diff| {diff}")
+        assert same >= 0.9999, same
+        check(f"preview_moe_layer_placed{'' if fused else '_tiered'}", out_perm, ref, pcc=0.9999, rmse=0.01,
+              tokens=tok.n)  # fmt: skip
+    core.fused_experts = True
+    core.set_placement(None)
+    assert core.slot_expert is None
+    back = tok.to_host(moe(tok.to_device(x), tok.masks))
+    assert torch.equal(back, base), float((back - base).abs().max())
+    # the placement from load statistics: busiest device cost not above id order's on skewed loads
+    loads = torch.zeros(4, core.num_heads, core.num_experts)
+    loads[:, :, :8] = 3000.0  # hot experts all on SP device 0 in id order
+    loads[:, :, 8:] = torch.rand(4, core.num_heads, core.num_experts - 8, generator=gen) * 100
+    pl = tm.moe_placement(loads, layout.tp, layout.sp)
+    r_id = tm._busiest_ratio(loads, torch.arange(core.num_experts).expand(core.num_heads, -1), layout.tp, layout.sp)
+    r_pl = tm._busiest_ratio(loads, pl, layout.tp, layout.sp)
+    logger.info(f"placement on skewed loads: busiest / mean {r_id:.3f} -> {r_pl:.3f}")
+    assert torch.equal(pl.sort(1).values, torch.arange(core.num_experts).expand(core.num_heads, -1))
+    assert r_pl < 1.1 < r_id, (r_id, r_pl)
 
 
 def _zipf_routing(hl: int, n: int, e: int, ec: int, k: int, s: float, gen: torch.Generator) -> torch.Tensor:
