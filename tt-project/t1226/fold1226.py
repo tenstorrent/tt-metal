@@ -345,33 +345,61 @@ def sheets(keys):
             print(f"  joins into clips {part}: the last frame before (top) above the first frame after (bottom), 1:1")
 
 
-def pair():
-    """ex6, same seeds and start noise: as served (left) | the pick (right), each clip's 10 s one after the other, 672x384 each."""
-    a, b = OUT / "ex6-a", OUT / "ex6-mlev085"
+def side(inputs, label, tag):
+    """One side of a pair in task 1205's layout: the clips one after the other at 640x366 with a label and frame number
+    (top), and the change from the frame before x 8 in grey (bottom)."""
+    font = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+    text = lambda t: f"drawtext=fontfile={font}:text='{t}  %{{n}}':x=6:y=4:fontsize=16:fontcolor=white:box=1:boxcolor=black@0.4"
+    return ("".join(inputs) + f"concat=n={len(inputs)}:v=1,scale=640:366,format=yuv420p,split=3[{tag}t][{tag}x][{tag}y];"
+            f"[{tag}t]{text(label)}[{tag}top];"
+            f"[{tag}y]tpad=start=1:start_mode=clone[{tag}yd];"
+            f"[{tag}x][{tag}yd]blend=all_mode=difference:shortest=1,lutyuv=y='min(16+val*8,235)':u=128:v=128,{text('change from the frame before x 8')}[{tag}bot];")
+
+
+def pair_1205(a, b, n, out, tail):
+    """Task 1205's pair layout (1280x732): as served left, the pick right. tail: the last 2 s (48 frames) of clip n-1,
+    then clip n (join at frame 48); else all n clips."""
+    cmd = ["ffmpeg", "-v", "error", "-y", "-threads", "4"]
+    ks = [n - 1, n] if tail else list(range(1, n + 1))
+    for d in (a, b):
+        for k in ks:
+            cmd += ["-i", str(d / f"c{k}.mp4")]
+    m, fc = len(ks), ""
+    for s, (tag, name) in enumerate((("l", "as served"), ("r", "the pick"))):
+        ins = [f"[{s * m + i}:v]" for i in range(m)]
+        if tail:
+            fc += f"[{s * m}:v]trim=start_frame=195,setpts=PTS-STARTPTS[{tag}c];"
+            ins[0] = f"[{tag}c]"
+        label = f"{name}, clip {n - 1} end + clip {n} (join at 48)" if tail else f"{name}, clips 1-{n} (a join every 243 frames)"
+        fc += side(ins, label, tag)
+    fc += "[ltop][rtop]hstack[top];[lbot][rbot]hstack[bot];[top][bot]vstack[v]"
+    tmp = out.with_suffix(".tmp.mp4")
+    subprocess.run(cmd + ["-filter_complex", fc, "-map", "[v]", "-an", "-r", "24", "-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-pix_fmt", "yuv420p",
+                          str(tmp)], check=True, stdin=subprocess.DEVNULL)
+    os.replace(tmp, out)
+
+
+def pair(keys=("ex6-a", "ex6-mlev085"), stem="t1226-ex6"):
+    """Same seeds and start noise, as served (left) against the pick (right), in task 1205's layout: the short pair (the
+    last 2 s of clip n-1, then clip n), all n clips, and clip n alone as the middle 672x768 of each side at 1:1."""
+    a, b = OUT / keys[0], OUT / keys[1]
     n = 0
     while (a / f"c{n + 1}.mp4").exists() and (b / f"c{n + 1}.mp4").exists():
         n += 1
-    assert n >= 2, "the two ex6 rows are not linked yet (run measure first)"
+    assert n >= 2, f"the two rows {keys} are not linked yet (run measure first)"
     (P / "pairs").mkdir(exist_ok=True)
-    out = P / "pairs" / f"t1226-ex6-chain{n}-as-served_vs_pick.mp4"
-    cmd = ["ffmpeg", "-v", "error", "-y", "-threads", "4"]
-    for d in (a, b):
-        for k in range(1, n + 1):
-            cmd += ["-i", str(d / f"c{k}.mp4")]
-    fc = "".join(f"[{i}:v]" for i in range(n)) + f"concat=n={n}:v=1,scale=672:384[l];" + "".join(f"[{i}:v]" for i in range(n, 2 * n)) + \
-        f"concat=n={n}:v=1,scale=672:384[r];[l][r]hstack[v]"
-    tmp = out.with_suffix(".tmp.mp4")
-    subprocess.run(cmd + ["-filter_complex", fc, "-map", "[v]", "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-pix_fmt", "yuv420p", str(tmp)],
-                   check=True, stdin=subprocess.DEVNULL)
-    os.replace(tmp, out)
-    # clip 8 alone at full size, the two arms side by side cropped to the middle 672x768 of each (no resize)
-    one = P / "pairs" / f"t1226-ex6-c{n}-as-served_vs_pick-crop.mp4"
+    short = P / "pairs" / f"{stem}-chainpair-as-served-vs-pick-join{n - 1}{n}-clip{n}.mp4"
+    full = P / "pairs" / f"{stem}-chainpair-as-served-vs-pick.mp4"
+    pair_1205(a, b, n, short, True)
+    pair_1205(a, b, n, full, False)
+    # clip n alone at full size, the two arms side by side cropped to the middle 672x768 of each (no resize)
+    one = P / "pairs" / f"{stem}-c{n}-as-served_vs_pick-crop.mp4"
     tmp = one.with_suffix(".tmp.mp4")
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-threads", "4", "-i", str(a / f"c{n}.mp4"), "-i", str(b / f"c{n}.mp4"), "-filter_complex",
                     "[0:v]crop=672:768:336:0[l];[1:v]crop=672:768:336:0[r];[l][r]hstack[v]", "-map", "[v]", "-an", "-c:v", "libx264", "-preset", "veryfast",
                     "-crf", "17", "-pix_fmt", "yuv420p", str(tmp)], check=True, stdin=subprocess.DEVNULL)
     os.replace(tmp, one)
-    for f in (out, one):
+    for f in (short, full, one):
         probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height,nb_frames,duration", "-of", "csv=p=0", str(f)],
                                capture_output=True, text=True).stdout.strip()
         print(f"pair {f} ({probe})")

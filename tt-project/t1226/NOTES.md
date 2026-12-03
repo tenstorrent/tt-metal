@@ -20,6 +20,25 @@ Rule written before any clip: `RULE-EXT.txt` (04:33 PST 12-03, sha256 3a00bdcc82
   2-8; up to 3 jobs, exit 7 = the next job renders the rest). State: `chain1226a.state/.log/.results/.ran/.done`.
 - (d) target 0.80 on ex4 (`mlev080-k2..k16`) only if the pick passes 1.6 in clips 9-16.
 
+## Added 05:00-05:10 PST (coordinator update 05:00 PST: arm E, cap 6 jobs and 50 box-minutes)
+- Arm E: the pick on ex4 with a second seed list (plan `plan-e.txt`, tokens `s2_<arm>-k<clip>`, seeds 144-151, 8 clips, one
+  job), after (a)-(c) and only if (a) holds. Its rule `RULE-EXT-E.txt` (05:03 PST, before any clip of my own jobs). Fold
+  chain name `ex4-s2-mlev085`. Launch:
+  `ttp detach chain1226e --idle-ok "waits on the blx04 broker" -- bash tt-project/t1226/chain1226.sh chain1226e lxhc "$(cat tt-project/t1226/plan-e.txt)" - 1`
+- Watchers (detached, they send nothing but what is named): `aftera` (`after-a.sh`: once clip 16 is kept, the export, the
+  (a) rows into `<report>/t1226/rows-a.txt`, the rows note, the ONE notify 'pick over 16 clips:', the o473 progress line,
+  the sheets) and `afterbc` (`after-bc.sh`: once `chain1226a.done` exists, the ex6 exports, all rows into
+  `<report>/t1226/rows-all.txt`, the ex6 sheets, the pairs, task 1220's refold through `refold1226.sh`).
+  Logs and rc files: `tt-project/state/runs/4472/aftera.{log,rc}`, `afterbc.{log,rc}`.
+- Pairs are in task 1205's layout (1280x732: as served left, the pick right, the change from the frame before x 8 below):
+  `<report>/pairs/t1226-ex6-chainpair-as-served-vs-pick-join78-clip8.mp4` (last 2 s of clip 7, then clip 8) and
+  `t1226-ex6-chainpair-as-served-vs-pick.mp4` (all 8 clips), plus `t1226-ex6-c8-as-served_vs_pick-crop.mp4` (clip 8, the
+  middle 672x768 of each side at 1:1).
+- <report> = `/home/smarton/fasth3/private/lx-chain-runaway` (result files under `t1226/`, `sheets/t1226-*`,
+  `pairs/t1226-*`: blx04 change ledger #7166).
+- Task 1205's notes to sulphur went out (0518899e14029d27, f3feedce75cff822): mine is the second, with only the new rows,
+  the pair and the proposal (or what fails).
+
 ## Next step
 1. When `/home/smarton/fasth3/data/t1226/out/lxhc/lxhc-mlev085-k16.json` exists: fold (a) on CPU, look at stills 8/12/16
    and the joins, `ttp note` rows first, ONE `ttp notify` starting 'pick over 16 clips:'.
