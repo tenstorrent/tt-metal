@@ -28,7 +28,8 @@ Nothing is left to do. Do not redo what is listed below.
 
 ## Open, for other tasks (the hand-off's follow-ups)
 
-- An authors'-code (ComfyUI) reference of Sulphur 3 + LightX2V and of Sulphur 3 at 50 steps, 22 frames, as sized.
+- An authors'-code (ComfyUI) reference of Sulphur 3 at 50 steps, 22 frames at 448x256, as sized. For the brightening
+  a reference must be at 1344x768 (at 448x256 nothing brightens, task 1140): size that on paper first.
 - A tt-metal main leg of Sulphur 3 + HyperFlow 8: whose the banner change is.
 - Which of the seven moves the hedgehog cut: the one-at-a-time result of the four-switches order (message id 2483).
 

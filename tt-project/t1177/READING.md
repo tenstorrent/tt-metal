@@ -119,9 +119,12 @@ line is at least 6), 1.2 from job 193's +9.2 (the line is within 3), and the cur
 LightX2V at 1344x768 by the same amount and cross-fades at the same frames. Base H3 with the same adapter does not
 (-0.3 at frame 8 in our tree), so it comes with the Sulphur 3 weights under this adapter. No bisect of our tree is
 proposed.
-What this does not show: whether the authors' own code (ComfyUI) brightens too. main and this tree share the port's
-loader, sampler, start-frame encode and VAE; a fault common to both would look the same here. The 22-frame CPU
-reference sized in SIZING.md covers frames 0-21 and would settle that.
+What this does not show: whether the authors' own code (ComfyUI) brightens too at this size. main and this tree
+share the port's loader, sampler, start-frame encode and VAE; a fault common to both would look the same here. At
+448x256 the device matches the authors' code (task 1140's twins, 29.0 and 28.8 dB) and neither brightens (+1.2 and
++1.0 in its table), so a reference at 448x256, the size SIZING.md covers, cannot show this; an authors'-code run at
+1344x768 was not sized (corrected 18:15 PST: an earlier version of this paragraph said the sized reference would
+settle it).
 
 ## First-pass measures (the spec's verdict and background lines; a miss here is reported, never a drop)
 
@@ -194,7 +197,8 @@ VBench (logs /home/smarton/fasth3/data/t1177/vb/*.log, scored through fasth3-sco
 - Nobody watched the clips play: motion was read from consecutive frames, change frames and the measures.
 - No tt-metal main leg and no authors'-code reference of Sulphur 3 + HyperFlow 8: whose the banner change is, is open.
 - No authors'-code reference of Sulphur 3 at full steps (sized in SIZING.md, not run): "main" is the yardstick here.
-- No authors'-code reference of Sulphur 3 + LightX2V either: the brightening is on main as on ours, and whether
-  ComfyUI shows it is open (main and this tree share the port's loader, sampler, start-frame encode and VAE).
+- No authors'-code reference of Sulphur 3 + LightX2V at 1344x768: the brightening is on main as on ours, and whether
+  ComfyUI shows it at that size is open (main and this tree share the port's loader, sampler, start-frame encode and
+  VAE). At 448x256, where task 1140 has that reference, nothing brightens.
 - One seed a scene. The alley cannot show what the defaults do; a start-frame scene would.
 - VBench cannot judge the hedgehog cut or a dissolve, and on the alley it scores three different pictures.
