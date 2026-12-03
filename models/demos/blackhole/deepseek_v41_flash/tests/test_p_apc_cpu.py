@@ -1428,10 +1428,17 @@ def test_resume_contract_order_ring_carry_and_history(fk, monkeypatch):
 
 
 class FakeTailP(FakeRingP):
-    """+ tail's row-6 hook ``carry_restored(user, part, h, layers)`` (state/pone_apc_to_tail.md)"""
+    """+ tail's / store's row-6 hook ``carry_restored(user, part, h, layers, rows=None)`` (state/pone_apc_to_tail.md, pone_apc_to_store.md)"""
 
-    def carry_restored(self, user, part, h, layers):
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.restored_rows = {}
+
+    def carry_restored(self, user, part, h, layers, rows=None):
         self.calls.append(("carry_restored", user, part, int(h), tuple(layers)))
+        self.restored_rows[part] = (
+            None if rows is None else {L: rows[L].d[(user // U, 2)].reshape(128, -1).clone() for L in rows}
+        )  # (read inside the hook, as the store's load_rows enqueues)
 
 
 @pytest.mark.parametrize("ext,want_b", [(1500, True), (6000, False)])
@@ -1470,6 +1477,15 @@ def test_carry_restored_after_each_part(fk, monkeypatch, ext, want_b):
         assert {x[2] for x in p.calls[:i] if x[0] == "put_carry"} >= set(pa.parts[c[2]])
         assert not [x for x in p.calls[i + 1 :] if x[0] == "put_carry" and x[2] in pa.parts[c[2]]]
     assert (user in pa.bcarry) == want_b
+    # rows= (store's exact ring load): each part's restored bf16 records, the same rows put_carry got
+    assert set(p.restored_rows) == set(parts)
+    for part in parts:
+        got = p.restored_rows[part]
+        assert set(got) == set(pa.parts[part])
+        for L in got:
+            assert torch.equal(got[L], p.rings[(user, L)][1]), (part, L)
+    for L in pa.parts["A"]:
+        assert torch.equal(p.restored_rows["A"][L], carry_val(L, hit, t2)), L
     _abort(be, m, user)
     _all_refs_zero(pa)
 

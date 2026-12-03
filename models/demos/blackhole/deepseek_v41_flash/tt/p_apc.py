@@ -1027,8 +1027,10 @@ class PoneApc(APM.PagedApc):
         """the hit's halo records (part A; part B when the hit needs it) -> P's carry at h. ``put_carry(layer, rows, end)``: the store's ring write
         for the bound user (ST-3: P's carry at a chunk start is read from rel7's rings): each layer's record is restored into a persistent staging
         tensor (``stage``, [1, 1, 128, 512] per layer, the user's mesh row) and written to the user's ring slots of positions [h - 128, h). Else
-        ``halo_dst`` {layer: [U, 1, 128, 512]} (per-user halos, lane user % U). After the store's bind. ``on_part(part, h, layers)`` after each
-        part's records are written (tail's row 6: "the carry of these layers at h is complete"; state/pone_apc_to_tail.md).
+        ``halo_dst`` {layer: [U, 1, 128, 512]} (per-user halos, lane user % U). After the store's bind. ``on_part(part, h, layers, rows)`` after
+        each part's records are written (tail's row 6: "the carry of these layers at h is complete"; state/pone_apc_to_tail.md); ``rows`` on
+        the ring path = {layer: stage[layer]} (the restored bf16 records, valid until the next restore: store's exact ring load,
+        state/pone_apc_to_store.md 12-03), None on the per-user-halo path.
         """
         b = int(user)
         U = int(self.model.U)
@@ -1040,14 +1042,16 @@ class PoneApc(APM.PagedApc):
                 self.hs.run(part, "restore", 1, {b // U: int(slot)}, self.stage)
                 for L in self.hs.layers[part]:
                     put_carry(L, self.stage[L], h)
+                rows = {L: self.stage[L] for L in self.hs.layers[part]}
             elif halo_dst is not None:
                 self.hs.run(part, "restore", U, {b: int(slot)}, halo_dst)
+                rows = None
             else:
                 continue
             if part == "B":
                 self.bcarry[b] = h
             if on_part is not None:
-                on_part(part, h, list(self.hs.layers[part]))
+                on_part(part, h, list(self.hs.layers[part]), rows)
 
     def restore_host(self, user, plan, total, tokens):
         """host state of the hit: rel7's Engram history [0, h) (rel7 parity) and the halo pin release"""
@@ -1270,7 +1274,15 @@ class ApcBackend:
                 plan,
                 put_carry=(lambda L, rows, end: put(u, L, rows, end)) if put is not None else None,
                 halo_dst=dst,
-                on_part=(lambda part, hh, layers: done(u, part, hh, layers)) if done is not None else None,
+                on_part=(
+                    (
+                        lambda part, hh, layers, rows: (
+                            done(u, part, hh, layers) if rows is None else done(u, part, hh, layers, rows=rows)
+                        )
+                    )
+                    if done is not None
+                    else None
+                ),
             )
             self.pending_restore[u] = (plan, int(total), t0)
         self.pos[u] = h
