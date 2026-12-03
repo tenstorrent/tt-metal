@@ -140,7 +140,13 @@ def timing_rows(spec, task: dict, m: dict) -> list[dict]:
     if v("deferred_cpu_steps"):  # F46: steps deferred to op-gen ran on the host inside these times
         model += f" + {v('deferred_cpu_steps')} CPU steps (deferred to op-gen, {v('deferred_cpu_ms', 0):.0f} ms host)"
     rows = []
-    ch = sorted((int(k.rsplit("_c", 1)[1]), x["value"]) for k, x in m.items() if k.startswith("chunk_seconds_c"))
+    # F325 (2026-12-03, DeepSeek-V4.1 VF.2): only chunk_seconds_c<N>; a suffixed name (chunk_seconds_c8192_from0) is
+    # another measurement and crashed the export
+    ch = sorted(
+        (int(k[len("chunk_seconds_c") :]), x["value"])
+        for k, x in m.items()
+        if k.startswith("chunk_seconds_c") and k[len("chunk_seconds_c") :].isdigit()
+    )
     if ch:
         rung = None
         if task["id"].startswith("L."):

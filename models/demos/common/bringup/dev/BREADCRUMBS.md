@@ -3131,3 +3131,5 @@ its first 8x4 run (VF.1). `validate` now reports every contract_tests.yaml test 
   (possibly []) when no PASS has metrics; `_claim_metrics` treats [] as "no limits", None (never ran) as all.
   Selftest: test_fix_claim_and_infra.py::test_a_named_unit_that_ran_but_recorded_nothing_claims_no_limits.
   Open: the first `overseer abort` of FIX.48 attempt 2 did not pause the run (attempt 3 started); the second did.
+
+- F325 (2026-12-03, DeepSeek-V4.1 VF.2): dashboard export crashed on chunk_seconds_c8192_from0 (int() of a suffixed name); only chunk_seconds_c<N> is parsed now.
