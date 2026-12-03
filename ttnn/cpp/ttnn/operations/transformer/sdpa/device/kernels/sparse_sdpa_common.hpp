@@ -152,7 +152,10 @@ constexpr uint32_t SLOT_BYTES = (4 + tuning::SAMPLES * 2 + 15) / 16 * 16;
 constexpr uint32_t sampling_cores(uint32_t num_cores) {
     return (num_cores + tuning::SAMPLER_STRIDE - 1) / tuning::SAMPLER_STRIDE;
 }
-constexpr uint32_t list_offset(uint32_t num_cores) { return (sampling_cores(num_cores) + 1) * SLOT_BYTES; }
+// A sampler builds its slot in the scratch slot; after sampling it holds the L1 address of the reader's coordinate
+// table (its common args), for the writer.
+constexpr uint32_t scratch_offset(uint32_t num_cores) { return sampling_cores(num_cores) * SLOT_BYTES; }
+constexpr uint32_t list_offset(uint32_t num_cores) { return scratch_offset(num_cores) + SLOT_BYTES; }
 constexpr uint32_t meta_bytes(uint32_t num_cores) {
     return (list_offset(num_cores) + MAX_STAGED_BLOCKS * 2 + 63) / 64 * 64;
 }
@@ -170,6 +173,14 @@ constexpr uint32_t blocks_of(uint32_t kv_rows) { return kv_rows / BLOCK + 2 <= M
 constexpr uint32_t cap_blocks(uint32_t pages, uint32_t slot_bytes, uint32_t num_cores, uint32_t run) {
     const uint32_t b = core_rows(pages, slot_bytes, num_cores, run) * num_cores / BLOCK;
     return b < MAX_STAGED_BLOCKS ? b : MAX_STAGED_BLOCKS;
+}
+// The staging cores' NoC coordinates in the reader's common runtime args: one 16-bit x | y << 8 per core, two per
+// word, in core order.
+constexpr uint16_t pack_xy(uint32_t x, uint32_t y) { return static_cast<uint16_t>(x | (y << 8)); }
+constexpr uint32_t xy_words(uint32_t num_cores) { return (num_cores + 1) / 2; }
+// A NoC rectangle, corners (x0, y0) and (x1, y1), as one word (never 0: worker coordinates are not all 0).
+constexpr uint32_t pack_rect(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+    return x0 | (y0 << 8) | (x1 << 16) | (y1 << 24);
 }
 constexpr uint32_t SAMPLES_SEMAPHORE_ID = 1;  // core 0: samplers whose samples landed
 constexpr uint32_t STAGED_SEMAPHORE_ID = 2;   // core 0: cores whose copy landed
@@ -217,6 +228,7 @@ enum : uint32_t {
     CB_STAGE,          // the staging slots
     STAGE_NUM_BANKS,   // kv's DRAM banks (its pages are dealt round-robin over them)
     GATHER_SLABS,      // scaled KV: 32-row slabs per gather request (compute's DQ_SLAB_GROUP; divides the chunk)
+    STAGE_RECT,        // the staging cores' NoC rectangle (kv_stage::pack_rect), 0 when they are not one
     END,
 };
 }  // namespace reader_ct_arg

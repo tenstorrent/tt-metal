@@ -28,25 +28,14 @@ FORCE_INLINE uint32_t tile_col0_offset(uint32_t row) {
     return face_row_group * face_columns * tt::constants::FACE_HW + face_row * tt::constants::FACE_WIDTH;
 }
 
-// floor(n / D) for n < 2^14 without a divide: the kernels build at -Os, where GCC emits divu/remu (multi-cycle) even
-// for a constant divisor. M = ceil(2^S / D), S = 14 + ceil(log2 D): M * D = 2^S + e with e < D, so n * e < 2^S and the
-// quotient is exact on that range; n * M < 2^32.
-template <uint32_t D>
-FORCE_INLINE uint32_t div_small(uint32_t n) {
-    static_assert(D > 0);
-    if constexpr ((D & (D - 1)) == 0) {
-        return n / D;
-    } else {
-        constexpr uint32_t L = 32 - __builtin_clz(D - 1);  // ceil(log2 D)
-        constexpr uint32_t S = 14 + L;
-        constexpr uint32_t M = static_cast<uint32_t>(((uint64_t{1} << S) + D - 1) / D);
-        return (n * M) >> S;
-    }
-}
-
 // NOC_TARG_ADDR_COORDINATE value of a NoC address (what ncrisc_noc_fast_read writes for it).
 FORCE_INLINE uint32_t noc_coord_of(uint64_t noc_addr) {
     return static_cast<uint32_t>(noc_addr >> NOC_ADDR_COORD_SHIFT) & NOC_COORDINATE_MASK;
+}
+
+// The NoC address of `l1` on the core with coordinate value `coord` (noc_coord_of's inverse).
+FORCE_INLINE uint64_t noc_addr_at(uint32_t coord, uint32_t l1) {
+    return (static_cast<uint64_t>(coord) << NOC_ADDR_COORD_SHIFT) | l1;
 }
 
 // Offset, in tile elements, of column zero of row `row` of a run of 32-row slabs, each with ScaleBlocks scale tiles
@@ -81,9 +70,18 @@ struct Pow2ScaleTable {
     }
 };
 
+// A row with a scale that is not a power of two (the scaled-FP8 cast makes none): the exact conversion, out of line.
+template <uint32_t ScaleBlocks>
+__attribute__((cold, noinline)) void scatter_fp16_scales_exact(
+    const uint32_t* words, volatile tt_l1_ptr uint16_t* scale_tiles, uint32_t tile_row_offset) {
+    for (uint32_t block = 0; block < ScaleBlocks; ++block) {
+        scale_tiles[block * tt::constants::TILE_HW + tile_row_offset] = fused_dequant_fp16_scale(words[block]);
+    }
+}
+
 // Copy the per-block scales of packed row `row` (of a run of slabs) into column 0 of its slab's scale broadcast tiles.
 // The row's scale words are read once, in a fixed-length loop. Fused dequant: a row of power-of-two scales takes them
-// from Pow2ScaleTable (initialized by the kernel), any other row from fused_dequant_fp16_scale.
+// from Pow2ScaleTable (initialized by the kernel), any other row from scatter_fp16_scales_exact.
 // The loops are unrolled: this runs for every gathered row on the attention's critical path, and the rolled loops
 // cost ~75 us per op (GLM-5.3 shared layer).
 template <uint32_t ScaleBlocks, bool FusedDequant>
@@ -102,20 +100,18 @@ FORCE_INLINE void scatter_packed_row(
     }
     const uint32_t tile_row_offset = scale_row_offset<ScaleBlocks>(row);
     if constexpr (FusedDequant) {
-        if ((mantissas & FP32_MANTISSA_MASK) == 0) [[likely]] {
-#pragma GCC unroll 8
-            for (uint32_t block = 0; block < ScaleBlocks; ++block) {
-                scale_tiles[block * tt::constants::TILE_HW + tile_row_offset] =
-                    Pow2ScaleTable::fp16[fp32_biased_exponent(words[block])];
-            }
+        if ((mantissas & FP32_MANTISSA_MASK) != 0) [[unlikely]] {
+            scatter_fp16_scales_exact<ScaleBlocks>(words, scale_tiles, tile_row_offset);
             return;
         }
-    }
 #pragma GCC unroll 8
-    for (uint32_t block = 0; block < ScaleBlocks; ++block) {
-        if constexpr (FusedDequant) {
-            scale_tiles[block * tt::constants::TILE_HW + tile_row_offset] = fused_dequant_fp16_scale(words[block]);
-        } else {
+        for (uint32_t block = 0; block < ScaleBlocks; ++block) {
+            scale_tiles[block * tt::constants::TILE_HW + tile_row_offset] =
+                Pow2ScaleTable::fp16[fp32_biased_exponent(words[block])];
+        }
+    } else {
+#pragma GCC unroll 8
+        for (uint32_t block = 0; block < ScaleBlocks; ++block) {
             scale_tiles[block * tt::constants::TILE_HW + tile_row_offset] = words[block];
         }
     }
@@ -192,23 +188,23 @@ FORCE_INLINE void trid_ring_gather(
 // row n of the k-th staged block is staged row i = k * BLOCK + n % BLOCK. Staged rows go to cores in runs of RUN rows
 // of one DRAM bank (kv pages are dealt round-robin over NumBanks banks, so rows i, i + NumBanks, ... are one contiguous
 // read): run u = (i / GROUP) * NumBanks + i % NumBanks lives on core u % NumCores at slots (u / NumCores) * RUN +
-// (i / NumBanks) % RUN, the same L1 address on every core. xy holds each core's NoC coordinates (x | y << 16).
+// (i / NumBanks) % RUN, the same L1 address on every core.
 template <uint32_t NumCores, uint32_t SlotBytes, uint32_t NumBanks, uint32_t Run>
 struct KvStage {
     static constexpr uint32_t RUN = Run;
     static constexpr uint32_t GROUP = NumBanks * RUN;
     static constexpr uint32_t SLOT_BYTES = SlotBytes;
     uint32_t slots = 0;
-    const uint32_t* xy = nullptr;
     uint32_t rows = 0;  // staged rows (0: nothing staged)
     // Logical block -> staged block, NOT_STAGED for blocks in DRAM, in the RISC's local memory (zeroed at launch; built
     // per call by build_table). Lookups wrap at MAX_BLOCKS: the last entry, past every cache block, catches sentinels.
     static inline uint8_t table[kv_stage::MAX_BLOCKS];
     static inline uint32_t coord[NumCores > 0 ? NumCores : 1];  // NOC_TARG_ADDR_COORDINATE value of each core
 
-    FORCE_INLINE void init_coords() {
+    // xy: each core's NoC coordinates, x | y << 8 (kv_stage::pack_xy), in core order.
+    static FORCE_INLINE void init_coords(const uint16_t* xy) {
         for (uint32_t c = 0; c < NumCores; ++c) {
-            coord[c] = noc_coord_of(get_noc_addr(xy[c] & 0xffffu, xy[c] >> 16, 0));
+            coord[c] = noc_coord_of(get_noc_addr(xy[c] & 0xffu, xy[c] >> 8, 0));
         }
     }
 
@@ -229,25 +225,11 @@ struct KvStage {
         }
     }
 
-    // Staged row i as (coordinate register value, L1 address). When NumBanks divides NumCores (CPB cores per bank),
-    // u / NumCores = g / CPB and u % NumCores = (g % CPB) * NumBanks + i % NumBanks for g = i / GROUP.
+    // Staged row i as (coordinate register value, L1 address).
     FORCE_INLINE void slot_src(uint32_t i, uint32_t& c, uint32_t& l1) const {
-        if constexpr (NumCores % NumBanks == 0) {
-            constexpr uint32_t CPB = NumCores / NumBanks;
-            const uint32_t g = i / GROUP;
-            uint32_t q;
-            if constexpr ((kv_stage::MAX_STAGED_BLOCKS * kv_stage::BLOCK) / GROUP < (1u << 14)) {
-                q = div_small<CPB>(g);
-            } else {
-                q = g / CPB;
-            }
-            c = coord[(g - q * CPB) * NumBanks + i % NumBanks];
-            l1 = slots + (q * RUN + (i / NumBanks) % RUN) * SlotBytes;
-        } else {
-            const uint32_t u = (i / GROUP) * NumBanks + i % NumBanks;
-            c = coord[u % NumCores];
-            l1 = slots + ((u / NumCores) * RUN + (i / NumBanks) % RUN) * SlotBytes;
-        }
+        const uint32_t u = (i / GROUP) * NumBanks + i % NumBanks;
+        c = coord[u % NumCores];
+        l1 = slots + ((u / NumCores) * RUN + (i / NumBanks) % RUN) * SlotBytes;
     }
 };
 
@@ -266,33 +248,15 @@ FORCE_INLINE void issue(uint32_t trid, uint32_t coord, uint32_t src_l1, uint32_t
     NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_CMD_CTRL, NOC_CTRL_SEND_REQ);
 }
 
-// Spin until every read tagged `trid` landed. In the ring the read was issued >= 2 issues ago, and each issue polled
-// the command buffer first, so the NIU has counted it.
+// noc_async_read_barrier_with_trid without its command-buffer poll: in the ring the read was issued >= 2 issues ago,
+// and each issue polled the command buffer first, so the NIU has counted it.
 FORCE_INLINE void wait_trid(uint32_t trid) {
-    while (NOC_STATUS_READ_REG(noc_index, NIU_MST_REQS_OUTSTANDING_ID(trid)) != 0) {
+    while (!ncrisc_noc_read_with_transaction_id_flushed(noc_index, trid)) {
     }
 }
 
-// The last issue reaches the NIU before the ring's tail polls the counters.
-FORCE_INLINE void cmd_buf_idle() {
-    while (!noc_cmd_buf_ready(noc_index, read_cmd_buf)) {
-    }
-}
-
-// Before loading rows that landed. invalidate_l1_cache() is only a fence while Blackhole's L1 data cache is off (the
-// default); TT_METAL_ENABLE_L1_DATA_CACHE_RISCVS turns it on. The empty asm keeps the compiler from hoisting the loads
-// above the landed check.
-FORCE_INLINE void landed_fence() {
-    invalidate_l1_cache();
-    asm volatile("" ::: "memory");
-}
-
-// Untag (the buffer is idle) and count the call's reads for the standard barriers.
-FORCE_INLINE void finish(uint32_t issued) {
-    NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_PACKET_TAG, NOC_PACKET_TAG_TRANSACTION_ID(0));
-    noc_reads_num_issued[noc_index] += issued;
-    invalidate_l1_cache();
-}
+// Before loading rows that landed: keeps the compiler from hoisting the loads above the landed check.
+FORCE_INLINE void landed_fence() { asm volatile("" ::: "memory"); }
 }  // namespace lean_read
 
 // trid_ring_gather, except picks inside staged blocks are read from the staged copy and the
@@ -355,82 +319,66 @@ FORCE_INLINE void trid_ring_gather_staged(
         dst += k_row_bytes;
         trid = trid == D ? 1 : trid + 1;
     }
-    lean_read::cmd_buf_idle();
     const uint32_t to_drain = (cnt < D) ? cnt : D;
     for (uint32_t d = 0; d < to_drain; ++d) {
-        lean_read::wait_trid(((cnt - to_drain + d) % D) + 1);
+        noc_async_read_barrier_with_trid(((cnt - to_drain + d) % D) + 1);
     }
     if (handed < cnt) {
         lean_read::landed_fence();
         on_landed(lo + handed, lo + cnt);
     }
-    lean_read::finish(cnt);
+    noc_async_read_set_trid(0);
+    noc_reads_num_issued[noc_index] += cnt;  // for the standard barriers
 }
 
-// The staging cores' NoC rectangle {is_rect, x0, y0, x1, y1} (reader common args after the coordinate table).
-namespace stage_rect {
-enum : uint32_t { IS_RECT = 0, X0, Y0, X1, Y1 };
+inline __attribute__((noinline)) void wait_sem_at_least(uint32_t sem_l1, uint32_t target) {
+    noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_l1), target);
 }
 
-// Polls every ~64 cycles: a tight spin competes for the core's L1 with the RISC doing the staging work (core 0's plan).
-FORCE_INLINE void wait_sem_at_least(uint32_t sem_l1, uint32_t target) {
-    while (true) {
-        invalidate_l1_cache();
-        if (*reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_l1) >= target) {
-            return;
-        }
-        riscv_wait(64);
-    }
+// Add 1 to semaphore `id` on the core at NoC address `core` (its address 0).
+inline __attribute__((noinline)) void inc_remote_sem(uint64_t core, uint32_t id) {
+    noc_semaphore_inc(core | get_semaphore(id), 1);
 }
 
 FORCE_INLINE uint32_t sem_value(uint32_t sem_l1) { return *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_l1); }
 
-FORCE_INLINE void set_local_sem(uint32_t id, uint32_t v) {
-    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(id)) = v;
+// Multicast NoC address of `l1` on every staging core: Rect is their NoC rectangle (kv_stage::pack_rect; NoC 1 names
+// it from its other corner).
+template <uint32_t Rect>
+FORCE_INLINE uint64_t stage_mcast_addr(uint32_t l1) {
+    constexpr uint32_t x0 = Rect & 0xff, y0 = (Rect >> 8) & 0xff, x1 = (Rect >> 16) & 0xff, y1 = Rect >> 24;
+    return noc_index == 0 ? get_noc_multicast_addr(x0, y0, x1, y1, l1) : get_noc_multicast_addr(x1, y1, x0, y0, l1);
 }
 
-// Multicast NoC address of `l1` on every staging core (NoC 1 names the rectangle from its other corner).
-FORCE_INLINE uint64_t stage_mcast_addr(const uint32_t* rect, uint32_t l1) {
-    const bool noc0 = noc_index == 0;
-    return get_noc_multicast_addr(
-        rect[noc0 ? stage_rect::X0 : stage_rect::X1],
-        rect[noc0 ? stage_rect::Y0 : stage_rect::Y1],
-        rect[noc0 ? stage_rect::X1 : stage_rect::X0],
-        rect[noc0 ? stage_rect::Y1 : stage_rect::Y0],
-        l1);
-}
-
-// Set the semaphore at `sem_l1` to `value` on every staging core, this one included (the caller waits for the writes).
-template <uint32_t NumCores>
-FORCE_INLINE void broadcast_value(uint32_t sem_l1, uint32_t value, const uint32_t* xy, const uint32_t* rect) {
-    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_l1) = value;
-    if (rect[stage_rect::IS_RECT]) {
-        noc_semaphore_set_multicast_loopback_src(sem_l1, stage_mcast_addr(rect, sem_l1), NumCores);
+// Write `bytes` at `l1` to the same address on every staging core, this one included: one multicast when the cores
+// form a rectangle (Rect != 0; linked: another multicast to them follows), else unicasts, waited for.
+template <uint32_t NumCores, uint32_t Rect>
+__attribute__((noinline)) void broadcast(uint32_t l1, uint32_t bytes, bool linked, const uint32_t* coord) {
+    if constexpr (Rect != 0) {
+        noc_async_write_multicast_loopback_src(l1, stage_mcast_addr<Rect>(l1), bytes, NumCores, linked);
     } else {
         for (uint32_t c = 0; c < NumCores; ++c) {
-            noc_semaphore_set_remote(sem_l1, get_noc_addr(xy[c] & 0xffffu, xy[c] >> 16, sem_l1));
-        }
-    }
-}
-
-// Core 0: write the staged block list at the same L1 address on every staging core, this one included, ahead of the
-// PLAN semaphore (linked multicast; unicast: waited for, since the semaphore goes through another command buffer).
-template <uint32_t NumCores>
-FORCE_INLINE void broadcast_plan(uint32_t list_l1, uint32_t staged, const uint32_t* xy, const uint32_t* rect) {
-    const uint32_t bytes = (staged * 2 + 15) / 16 * 16;
-    invalidate_l1_cache();  // the list's stores reached L1 before the NoC reads it
-    if (rect[stage_rect::IS_RECT]) {
-        noc_async_write_multicast_loopback_src(list_l1, stage_mcast_addr(rect, list_l1), bytes, NumCores, true);
-    } else {
-        for (uint32_t c = 0; c < NumCores; ++c) {
-            noc_async_write(list_l1, get_noc_addr(xy[c] & 0xffffu, xy[c] >> 16, list_l1), bytes);
+            noc_async_write(l1, noc_addr_at(coord[c], l1), bytes);
         }
         noc_async_write_barrier();
     }
 }
 
+// Core 0: write the staged block list on every staging core, ahead of the PLAN semaphore.
+template <uint32_t NumCores, uint32_t Rect>
+FORCE_INLINE void broadcast_plan(uint32_t list_l1, uint32_t staged, const uint32_t* coord) {
+    broadcast<NumCores, Rect>(list_l1, (staged * 2 + 15) / 16 * 16, true, coord);
+}
+
+// Set the semaphore at `sem_l1` to `value` on every staging core (the caller waits for the writes).
+template <uint32_t NumCores, uint32_t Rect>
+FORCE_INLINE void broadcast_value(uint32_t sem_l1, uint32_t value, const uint32_t* coord) {
+    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_l1) = value;
+    broadcast<NumCores, Rect>(sem_l1, sizeof(uint32_t), false, coord);
+}
+
 // The blocks of the first token's picks a sampler sends core 0 (a kv_stage::SLOT_BYTES slot): [0] the count, then the
-// block of SAMPLES evenly spaced valid picks, two 16-bit blocks per word.
+// 16-bit blocks of up to SAMPLES evenly spaced valid picks.
 template <uint32_t TopK>
 FORCE_INLINE void sample_picks(const volatile tt_l1_ptr uint32_t* picks_v, volatile tt_l1_ptr uint32_t* slot) {
     constexpr uint32_t STEP = TopK / tuning::SAMPLES > 0 ? TopK / tuning::SAMPLES : 1;
@@ -439,20 +387,14 @@ FORCE_INLINE void sample_picks(const volatile tt_l1_ptr uint32_t* picks_v, volat
     const auto block = [](uint32_t v) {
         return v >> tuning::BLOCK_SHIFT < 0xffffu ? v >> tuning::BLOCK_SHIFT : 0xffffu;
     };
-    uint32_t n = 0, word = 0;
+    volatile tt_l1_ptr uint16_t* blocks = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(slot + 1);
+    uint32_t n = 0;
     for (uint32_t k = 0; k < TopK && n < tuning::SAMPLES; k += STEP, ++n) {
         const uint32_t v = picks[k];
         if (v == 0xFFFFFFFFu) {
             break;
         }
-        if (n & 1) {
-            slot[1 + (n >> 1)] = word | (block(v) << 16);
-        } else {
-            word = block(v);
-        }
-    }
-    if (n & 1) {
-        slot[1 + (n >> 1)] = word | (0xffffu << 16);  // the pad half names no block
+        blocks[n] = block(v);
     }
     slot[0] = n;
 }
@@ -477,7 +419,7 @@ struct BlockPlan {
         uint32_t nseen = 0, total = 0;  // stageable samples; all samples (the partial last block's always miss)
         const auto count = [&](uint32_t b) __attribute__((always_inline)) {
             if (b >= nblocks) {
-                return;  // pad halves and the partial last block
+                return;  // the partial last block, and blocks clamped to 0xffff
             }
             seen[nseen++] = b;
             const uint32_t v = counts[b];
@@ -492,11 +434,9 @@ struct BlockPlan {
         for (uint32_t c = 0; c < Samplers; ++c) {
             const uint32_t* slot = reinterpret_cast<const uint32_t*>(meta + c * kv_stage::SLOT_BYTES);  // landed
             total += slot[0];
-            const uint32_t words = (slot[0] + 1) / 2;
-            for (uint32_t j = 0; j < words; ++j) {
-                const uint32_t w = slot[1 + j];
-                count(w & 0xffffu);
-                count(w >> 16);
+            const uint16_t* blocks = reinterpret_cast<const uint16_t*>(slot + 1);
+            for (uint32_t j = 0; j < slot[0]; ++j) {
+                count(blocks[j]);
             }
         }
         if (nseen == 0) {
@@ -534,7 +474,7 @@ struct BlockPlan {
     }
 };
 
-// Copy this core's runs of the staged blocks (parity: reader 0, writer 1), one read per run, RUN_COPY_RING in flight.
+// Copy this core's runs of the staged blocks (parity: reader 0, writer 1), one read per run.
 template <
     bool BlockCyclic,
     uint32_t ChunkLocal,
@@ -552,26 +492,18 @@ FORCE_INLINE void stage_copy_runs(
     uint32_t staged,
     uint32_t core,
     uint32_t parity) {
-    constexpr uint32_t RUN = Stage::RUN, GROUP = Stage::GROUP, D = tuning::RUN_COPY_RING;
+    constexpr uint32_t RUN = Stage::RUN, GROUP = Stage::GROUP, RUN_BYTES = RUN * Stage::SLOT_BYTES;
     constexpr uint32_t NumBanks = GROUP / RUN;
     const uint32_t runs = staged * kv_stage::BLOCK / RUN;
-    uint32_t i = 0;
-    for (uint32_t lu = parity; lu * NumCores + core < runs; lu += 2, ++i) {
+    for (uint32_t lu = parity; lu * NumCores + core < runs; lu += 2) {
         const uint32_t u = lu * NumCores + core;
-        const uint32_t trid = (i % D) + 1;
-        if (i >= D) {
-            noc_async_read_barrier_with_trid(trid);
-        }
-        noc_async_read_set_trid(trid);
         const uint32_t w = (u / NumBanks) * GROUP + u % NumBanks;  // first staged row of the run
         const uint32_t n = (static_cast<uint32_t>(list[w >> tuning::BLOCK_SHIFT]) << tuning::BLOCK_SHIFT) |
                            (w & (kv_stage::BLOCK - 1));
         const uint32_t page =
             tt::block_cyclic::logical_to_physical_page<BlockCyclic, ChunkLocal, Sp, ShardStrideGap, SlabStrideGap>(n);
-        noc_async_read(
-            kv.get_noc_addr(page_offset + page), stage.slots + lu * RUN * Stage::SLOT_BYTES, RUN * Stage::SLOT_BYTES);
+        noc_async_read(kv.get_noc_addr(page_offset + page), stage.slots + lu * RUN_BYTES, RUN_BYTES);
     }
-    noc_async_read_set_trid(0);
     noc_async_read_barrier();
 }
 

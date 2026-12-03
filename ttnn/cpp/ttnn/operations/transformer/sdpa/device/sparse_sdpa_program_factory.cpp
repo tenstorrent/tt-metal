@@ -417,6 +417,15 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
         {scaled_kv, v_dim, cb_k_scale_bcast, packed_page_bytes, cb_kreq, cb_kack, split_k, fused_dequant});
     reader_ct.insert(reader_ct.end(), stage_ct.begin(), stage_ct.end());
     reader_ct.push_back(dq_slab_group);
+    // The staging cores' NoC rectangle, for one-packet broadcasts (a logical rectangle: a multicast skips the
+    // non-worker columns inside it).
+    uint32_t stage_rect = 0;
+    if (stage_pages > 0 && core_grid.bounding_box().size() == num_cores) {
+        const auto lo = device->worker_core_from_logical_core(core_grid.bounding_box().start_coord);
+        const auto hi = device->worker_core_from_logical_core(core_grid.bounding_box().end_coord);
+        stage_rect = ::sparse_sdpa::kv_stage::pack_rect(lo.x, lo.y, hi.x, hi.y);
+    }
+    reader_ct.push_back(stage_rect);
     TT_FATAL(
         reader_ct.size() == ::sparse_sdpa::reader_ct_arg::END,
         "sparse_sdpa reader compile-time argument layout is out of sync");
@@ -594,26 +603,15 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     reader_desc.common_runtime_args.insert(reader_desc.common_runtime_args.end(), reader_crt.begin(), reader_crt.end());
     writer_desc.common_runtime_args.insert(writer_desc.common_runtime_args.end(), writer_crt.begin(), writer_crt.end());
     if (stage_pages > 0) {
-        // The staging cores' NoC coordinates (x | y << 16), in core order, after the accessor args; the reader's
-        // coordinator also gets their NoC rectangle {is_rect, x0, y0, x1, y1} for one-packet broadcasts (a logical
-        // rectangle: a multicast skips the non-worker columns inside it).
-        for (auto* kernel : {&reader_desc, &writer_desc}) {
-            for (const auto& c : cores) {
-                const auto xy = device->worker_core_from_logical_core(c);
-                kernel->common_runtime_args.push_back(static_cast<uint32_t>(xy.x | (xy.y << 16)));
-            }
+        // The reader gets the staging cores' NoC coordinates (kv_stage::pack_xy, two per word), in core order, after
+        // the accessor args (the writer reads them there).
+        std::vector<uint32_t> xy_words(::sparse_sdpa::kv_stage::xy_words(num_cores), 0);
+        for (uint32_t i = 0; i < num_cores; ++i) {
+            const auto xy = device->worker_core_from_logical_core(cores[i]);
+            TT_FATAL(xy.x < 256 && xy.y < 256, "sparse_sdpa staging packs NoC coordinates in 8 bits");
+            xy_words[i / 2] |= static_cast<uint32_t>(::sparse_sdpa::kv_stage::pack_xy(xy.x, xy.y)) << (16 * (i % 2));
         }
-        const auto bbox = core_grid.bounding_box();
-        const auto lo = device->worker_core_from_logical_core(bbox.start_coord);
-        const auto hi = device->worker_core_from_logical_core(bbox.end_coord);
-        const bool is_rect = bbox.size() == num_cores;
-        reader_desc.common_runtime_args.insert(
-            reader_desc.common_runtime_args.end(),
-            {static_cast<uint32_t>(is_rect),
-             static_cast<uint32_t>(lo.x),
-             static_cast<uint32_t>(lo.y),
-             static_cast<uint32_t>(hi.x),
-             static_cast<uint32_t>(hi.y)});
+        reader_desc.common_runtime_args.insert(reader_desc.common_runtime_args.end(), xy_words.begin(), xy_words.end());
     }
 
     // ---- per-core work: whole tokens, or split-K (token, chunk) unit ranges ----

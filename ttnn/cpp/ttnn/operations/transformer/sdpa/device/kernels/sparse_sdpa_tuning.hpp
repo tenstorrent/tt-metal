@@ -28,8 +28,7 @@ constexpr uint32_t COPY_COST_PER_1K = 15;
 constexpr uint32_t MISS_COST = 30;
 constexpr uint32_t KNEE_PCT = 65;
 constexpr uint32_t PLAN_LEVELS = 64;  // sample counts the plan tells apart (hotter blocks rank with the top one)
-// Copy: rows of one DRAM bank per read (fewer when a block-cyclic chunk is small), and reads in flight per RISC.
+// Copy: rows of one DRAM bank per read (fewer when a block-cyclic chunk is small).
 constexpr uint32_t MAX_RUN_ROWS = 8;
-constexpr uint32_t RUN_COPY_RING = 1;
 
 }  // namespace sparse_sdpa::tuning

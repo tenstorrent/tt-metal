@@ -13,11 +13,6 @@
 // degenerates to a plain single-chunk softmax (no SALAD). Split-K: a HEAD segment hands its unnormalized state
 // to the writer; a TAIL segment merges the neighbour's HEAD state before normalizing.
 
-// Watcher builds: the unpack and pack TRISCs size-optimized, so the staged program fits the kernel config buffer
-// with watcher's checks (the math TRISC needs its compile-time constants folded).
-#if defined(WATCHER_ENABLED) && !defined(TRISC_MATH)
-#pragma GCC optimize("Os")
-#endif
 #include <algorithm>
 #include <cstdint>
 #include "api/compute/compute_kernel_api.h"
@@ -237,8 +232,9 @@ void qk_field(
 // from DEST into row-major out_rm_cb: per 32-row tile row, 1/sum via the column-identity matmul, then
 // out * bcast_cols(1/sum) in DEST batches of `batch` tiles, each pack-untilized into its columns of the row. Pops the
 // sum and output tiles and pushes one row-major tile row (head_dim_t pages) per tile row.
+// Once per token, so built for size (cold): the kernel config buffer holds every kernel's text.
 template <uint32_t head_dim_t, uint32_t dst_size, uint32_t col_identity_cb, uint32_t scratch_cb, uint32_t out_rm_cb>
-void normalize_rows_untilize(uint32_t cur_sum_cb, uint32_t cur_out_cb, uint32_t sbh) {
+__attribute__((cold, noinline)) void normalize_rows_untilize(uint32_t cur_sum_cb, uint32_t cur_out_cb, uint32_t sbh) {
     // Pack untilize needs equal column blocks: the largest divisor of head_dim_t that DEST holds.
     constexpr uint32_t batch = column_batch_width(head_dim_t, dst_size);
     // The caller's last ops vary; later rows switch between this function's own operands.
