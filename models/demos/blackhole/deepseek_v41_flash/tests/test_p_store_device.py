@@ -874,7 +874,10 @@ def test_p_store(mesh_device, device_params, monkeypatch):
             if settings.get("TRACE_SAFE") == "on":
                 model.end_chunk(stt)
             model.sync()
-            store.finish()
+            sfin = store.finish()  # (incl. the bind at h's host time: pages, page table, the views' rebuild)
+            res.setdefault("bind_at_h_host_ms", {})[name] = {
+                k: v for k, v in sfin.items() if k.startswith("host_ms_bind")
+            }
         res["chunk_at_h_bit_equal"] = all(torch.equal(x, y) for x, y in zip(outs_h["host"], outs_h["device"]))
         ok_ring &= res["chunk_at_h_bit_equal"]
         res[

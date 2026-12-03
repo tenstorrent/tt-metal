@@ -490,7 +490,15 @@ class PagedPStore(Store):
                 mesh_mapper=ttnn.ReplicateTensorToMesh(self.md),
             )
         self.stats.update(
-            h2d=0, key_skipped=0, host_ms_chunk=0.0, host_ms_latents=0.0, host_ms_keys=0.0, host_ms_carry=0.0
+            h2d=0,
+            key_skipped=0,
+            host_ms_chunk=0.0,
+            host_ms_latents=0.0,
+            host_ms_keys=0.0,
+            host_ms_carry=0.0,
+            host_ms_bind_pages=0.0,
+            host_ms_bind_table=0.0,
+            host_ms_bind_rebuild=0.0,
         )
 
     # ---- device helpers
@@ -563,6 +571,7 @@ class PagedPStore(Store):
     def bind(self, user, row=None, write_from=0, total=0, in_zone=False):
         """Admit / grow the user's pages to ``total`` + ``reserve`` tokens and upload the page table (once a request,
         before P writes; rel7's decode reads the same table)."""
+        t0 = time.perf_counter()
         user = int(user)
         row = user // self.U if row is None else int(row)
         assert (
@@ -574,17 +583,22 @@ class PagedPStore(Store):
             self.pool.grow(user, int(total), self.reserve)
         else:
             self.pool.admit(user, int(total), self.reserve)
+        t1 = time.perf_counter()
         self.pool.sync_page_table()
+        t2 = time.perf_counter()
         self._pages = user_page_row(self.pool, user)
         self._cur, self._plans = {}, {}  # (the id tables hold another request's rows)
         if int(write_from) > 0:  # (a resume at h: the views of [0, h) rebuilt from the store before P's first chunk)
             try:
                 self.rebuild_views(int(write_from))
-            except (
-                BaseException
-            ):  # (dry run 9bb990f18f3: a failed rebuild left the store bound, the next bind "already bound")
+            except BaseException:  # (dry run 9bb990f18f3: a failed rebuild left the store bound; the next bind failed)
                 self.finish()
                 raise
+        t3 = time.perf_counter()
+        # (the request's bind host time, reported by finish: pages, the page table upload, the rebuild at h)
+        self.stats["host_ms_bind_pages"] = 1e3 * (t1 - t0)
+        self.stats["host_ms_bind_table"] = 1e3 * (t2 - t1)
+        self.stats["host_ms_bind_rebuild"] = 1e3 * (t3 - t2)
         return b
 
     def rebuild_views(self, h):
@@ -1180,7 +1194,7 @@ class PagedPStore(Store):
     def finish(self):
         out = super().finish()
         self._pages = None
-        for k in ("host_ms_chunk", "host_ms_latents", "host_ms_keys", "host_ms_carry"):
+        for k in [k for k in out if k.startswith("host_ms_")]:
             out[k] = round(out[k], 2)
         return out
 
