@@ -312,12 +312,17 @@ def _row_ids(md, row, vals, n):
 @torch.no_grad()
 def test_p_apc_xrow_ops(mesh_device):
     """A-11 cross-row copy (PoneXrow, d2d rows mode) of an XHIT-token hit from mesh row XSRC to XDST: pool rows (fp8, rel7's XrowD2D), bfp8 key-store slots
-    of the 4 owners, a halo A record; bit-exact (donor == receiver, other rows untouched), latency (synced, median of PAPC_REPS), trace tracker."""
+    of the 4 owners, a halo A record; bit-exact (donor == receiver, other rows untouched), latency (synced, median of PAPC_REPS), trace tracker.
+    """
     from types import SimpleNamespace
 
     from models.demos.blackhole.deepseek_v41_flash.tt.ccl_full_grid import make_ccl
     from models.demos.blackhole.deepseek_v41_flash.tt.ccl_lean import make_lean, make_lean_sems
-    from models.demos.blackhole.deepseek_v41_flash.tt.paged_ops import PagedKVPool, paged_gather_rows, paged_scatter_rows
+    from models.demos.blackhole.deepseek_v41_flash.tt.paged_ops import (
+        PagedKVPool,
+        paged_gather_rows,
+        paged_scatter_rows,
+    )
     from models.demos.gpt_oss.config import mesh_4x8
 
     md = mesh_device
@@ -406,10 +411,18 @@ def test_p_apc_xrow_ops(mesh_device):
     xr.move_halos(XSRC, XDST, [("A", hsrc, hdst)])
     replay("halos")
     ttnn.synchronize_device(md)
-    res = {"id": f"xrow-{ID}-hit{XHIT}-{XSRC}to{XDST}", "rows": N, "blocks": nb, "trace_replays": nrep[0], "trace_errors": errs}
+    res = {
+        "id": f"xrow-{ID}-hit{XHIT}-{XSRC}to{XDST}",
+        "rows": N,
+        "blocks": nb,
+        "trace_replays": nrep[0],
+        "trace_errors": errs,
+    }
     if CHECK:
         bad = []
-        for a in range(0, N, CH):  # pool rows: donor row's rows == receiving row's rows (bf16 of the fp8, exact), all columns
+        for a in range(
+            0, N, CH
+        ):  # pool rows: donor row's rows == receiving row's rows (bf16 of the fp8, exact), all columns
             n = min(CH, N - a)
             gs = paged_gather_rows(pool.pool, _row_ids(md, XSRC, ps[a : a + n], n))
             gd = paged_gather_rows(pool.pool, _row_ids(md, XDST, pd[a : a + n], n))
@@ -429,7 +442,9 @@ def test_p_apc_xrow_ops(mesh_device):
             if not torch.equal(d_[hdst * NL : (hdst + 1) * NL], s_[hsrc * NL : (hsrc + 1) * NL]):
                 bad.append(f"halo record col {c}")
         res["bad"], res["ok"] = bad[:40], (not bad and not errs)
-        logger.info(f"PAPC_XROW_RESULT ok={res['ok']} bad={len(bad)} trace_replays={nrep[0]} trace_errors={len(errs)} {bad[:6]}")
+        logger.info(
+            f"PAPC_XROW_RESULT ok={res['ok']} bad={len(bad)} trace_replays={nrep[0]} trace_errors={len(errs)} {bad[:6]}"
+        )
     if not mock:
         t = {
             f"xrow_latents_{XHIT // 1024}k": ms(lambda: xr.move_latents(XSRC, XDST, ps, pd), md),
@@ -446,7 +461,9 @@ def test_p_apc_xrow_ops(mesh_device):
         }
         res["ms"] = {k: {"median": round(v[0], 3), "reps": [round(x, 3) for x in v[1]]} for k, v in t.items()}
         for k, v in t.items():
-            logger.info(f"PAPC_TIME {res['id']} {k} median {v[0]:.3f} ms (synced, {len(v[1])} reps: {[round(x, 2) for x in v[1]]})")
+            logger.info(
+                f"PAPC_TIME {res['id']} {k} median {v[0]:.3f} ms (synced, {len(v[1])} reps: {[round(x, 2) for x in v[1]]})"
+            )
     os.makedirs(OUT, exist_ok=True)
     with open(os.path.join(OUT, f"papc_{res['id']}.json"), "w") as f:
         json.dump(res, f, indent=1)

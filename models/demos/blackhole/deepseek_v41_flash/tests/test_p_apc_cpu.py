@@ -43,9 +43,9 @@ class _Buf:
 
 
 class _T:
-    def __init__(self, shape, d, dtype, layout, host=False):
+    def __init__(self, shape, d, dtype, layout, host=False, buf=None):
         self.shape, self.d, self.dtype, self.layout, self.host = tuple(int(v) for v in shape), d, dtype, layout, host
-        self.buf = _Buf()
+        self.buf = buf or _Buf()
 
     def is_allocated(self):
         return self.buf.alive
@@ -1253,3 +1253,87 @@ def test_halo_b_records_follow_the_zone_start(fk, monkeypatch):
     assert used_b == 1 and used_a == 3, (used_a, used_b)  # (A at 5120, 6144 and the tip 8704; B at the tip only)
     _abort(be, m, 0)
     _all_refs_zero(pa)
+
+
+# ==================================================================================================== the head rebuild's programs (G1-op g1_ar / g1_c root cause)
+class _OpTTNN(FakeTTNN):
+    """records the ops of rebuild_head (shape-only: no data) and every allocation"""
+
+    def Shape(self, s):
+        return list(s)
+
+    def allocate_tensor_on_device(self, shape, dtype, layout, md, mc):
+        return self._dev(list(shape), {}, dtype, layout)
+
+    def slice(self, t, start, end):
+        assert t.is_allocated()
+        self.calls.append(("slice", tuple(start), tuple(end)))
+        return self._dev([e - b for b, e in zip(start, end)], {}, t.dtype, t.layout)
+
+    def typecast(self, t, dtype):
+        assert t.is_allocated()
+        return self._dev(list(t.shape), {}, dtype, t.layout)
+
+    def to_layout(self, t, layout):
+        assert t.is_allocated()
+        return self._dev(list(t.shape), {}, t.dtype, layout)
+
+    def permute(self, t, dims):
+        assert t.is_allocated()
+        return self._dev([t.shape[d] for d in dims], {}, t.dtype, t.layout)
+
+    def reshape(self, t, shape):
+        assert t.is_allocated()
+        return _T(shape, {}, t.dtype, t.layout, buf=t.buf)  # (a view: same buffer)
+
+
+class _OpIx:
+    def __init__(self, fk, ratio, UD=4, NL=2080 * 8 // 8, NH=16416):
+        self.ratio, self.cs, self.n_head = ratio, True, NH
+        self.k_cache = fk._dev([UD, 1, NL * 2, 128], {}, "bfp8", "tile")
+        self.k_head = fk._dev([UD, 1, NH, 128], {}, "bfp8", "tile")
+        self.ccl = object()
+        outer = fk
+
+        class MC:
+            def allgather(self, k, ccl, axis=0, dim=3):
+                assert k.is_allocated() and axis == 1 and dim == 1
+                sh = list(k.shape)
+                sh[1] *= COLS
+                return outer._dev(sh, {}, k.dtype, k.layout)
+
+        self.mc = MC()
+
+
+def test_head_rebuild_warms_every_lane_and_frees_its_temporaries(monkeypatch):
+    """warm-up (no users) slices EVERY lane (the slice program's hash holds its start [u, ...]: a lane first sliced after rel7's capture built its program
+    then, the tracker's 2 buffers in g1_ar / g1_c); a real call slices only its lane; nothing but the persistent ids tensor outlives a call
+    """
+    fk = _OpTTNN()
+    monkeypatch.setitem(sys.modules, "ttnn", fk)
+    kx = types.ModuleType("models.demos.blackhole.deepseek_v41_flash.tt.kx_raw_copy")
+    kx.row_copy_raw = (
+        lambda dst, src, ids, n, c0=0, base_offset=0, n_cores=64, g=8, dst_page_b=None, row_b=None: fk.calls.append(
+            ("rcr", n)
+        )
+    )
+    monkeypatch.setitem(sys.modules, "models.demos.blackhole.deepseek_v41_flash.tt.kx_raw_copy", kx)
+    import models.demos.blackhole.deepseek_v41_flash.tt as dtt
+
+    monkeypatch.setattr(dtt, "kx_raw_copy", kx, raising=False)
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_apc as PA
+
+    for ratio in (2, 1):
+        ix = _OpIx(fk, ratio)
+        cache = {}
+        base = set(fk.live)
+        fk.calls.clear()
+        PA.rebuild_head(ix, {}, 0, cache)
+        starts = sorted(c[1] for c in fk.calls if c[0] == "slice")
+        assert starts == [(u, 0, 0, 0) for u in range(4)], starts
+        ids = {t.buf.uid for t in cache.values()}
+        assert set(fk.live) - base == ids  # (only the persistent ids tensor)
+        fk.calls.clear()
+        PA.rebuild_head(ix, {3: [1]}, 1024, cache)
+        assert [c[1] for c in fk.calls if c[0] == "slice"] == [(3, 0, 0, 0)]
+        assert set(fk.live) - base == ids

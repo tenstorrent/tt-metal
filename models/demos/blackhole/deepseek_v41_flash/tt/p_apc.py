@@ -488,7 +488,10 @@ def rebuild_head(ix, users_rows, n_entries, ids_cache):
         ids_t = ids_cache[key] = ttnn.allocate_tensor_on_device(
             ttnn.Shape([1, NTh]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, md, ttnn.DRAM_MEMORY_CONFIG
         )
-    for u, rsel in users_rows.items() if users_rows else [(0, [])]:
+    # warm-up (``users_rows`` empty): EVERY lane u, all ids SKIP: the slice program's hash holds its start [u, ...], so a lane first sliced after rel7's capture
+    # would build its program then (one tracked buffer a new program: G1-op g1_ar / g1_c, store's F-S10)
+    lanes = users_rows.items() if users_rows else [(u, []) for u in range(int(ix.k_cache.shape[0]))]
+    for u, rsel in lanes:
         ids = torch.full((rows, NTh), SKIP, dtype=torch.int64)
         if nth and rsel:
             t = torch.arange(nth)
