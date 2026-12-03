@@ -23,9 +23,7 @@ inline void _llk_math_eltwise_unary_datacopy_custom_(const std::uint32_t dest_in
 
     constexpr hal_lib::addr_mod::Math step_rows {.srca = {.incr = 8}, .dest = {.incr = 8}};
     hal_lib::addr_mod::set<hal::AddressModifier::AddrMod4, step_rows>();
-    // Both fields of the word
-    cfg::write<cfg::Access::TensixCfgUnit>(
-        cfg::set<cfg::ClrDvalid::SrcA_Disable, cfg::Sec::S0, 0>(), cfg::set<cfg::ClrDvalid::SrcB_Disable, cfg::Sec::S0, 0>());
+    hal_lib::enable_src_dvalid_clear();
     hal_lib::reset_counters_abd_f();
     hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dest_index);
 

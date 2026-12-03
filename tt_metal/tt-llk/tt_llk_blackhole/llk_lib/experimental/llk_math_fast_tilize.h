@@ -53,9 +53,7 @@ inline void _llk_math_fast_tilize_init_([[maybe_unused]] const std::uint32_t unp
     // Enable SrcA bank return in SETRWC(CLR_A). Without this, SETRWC flips the
     // bank pointer but does NOT return the bank to Unpackers, causing a livelock
     // when the Unpacker runs out of free banks.
-    // Both fields of the word
-    hal::cfg::write<hal::cfg::Access::TensixCfgUnit>(
-        hal::cfg::set<hal::cfg::ClrDvalid::SrcA_Disable, hal::cfg::Sec::S0, 0>(), hal::cfg::set<hal::cfg::ClrDvalid::SrcB_Disable, hal::cfg::Sec::S0, 0>());
+    hal_lib::enable_src_dvalid_clear();
 
     // SrcA is contiguous; Dest leaves an 8-row gap after every 8 rows for the stride-16 pack.
     constexpr hal_lib::addr_mod::Math step_rows_gapped_dest {.srca = {.incr = 8}, .dest = {.incr = 16}};
