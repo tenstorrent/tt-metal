@@ -318,49 +318,26 @@ class MooncakeEmbeddingReader:
 
     def _grow_read_buffer(self, nbytes: int) -> None:
         """Make the read buffer at least nbytes, doubling it, or exactly nbytes when the doubled size cannot be
-        registered, so a long run registers a new buffer only a handful of times. When neither registers, a buffer of
-        the previous size is registered again, so reads that fit it still need no registration of their own."""
-        old_nbytes = self._read_buffer.nbytes
-        if nbytes <= old_nbytes:
+        registered. A buffer that fails to register leaves none."""
+        if nbytes <= self._read_buffer.nbytes:
             return
-        if old_nbytes:  # views a caller still holds keep the old buffer alive; it is only unregistered
+        doubled = max(nbytes, 2 * self._read_buffer.nbytes)
+        if self._read_buffer.nbytes:  # views a caller still holds keep the old buffer alive; it is only unregistered
             rc = self._client.unregister_buffer(self._read_buffer.ctypes.data)
             if rc != 0:  # Mooncake may still hold the registration, so keep the buffer it points at
-                raise StoreUnavailable(f"unregistering the {old_nbytes} B read buffer failed: {rc}")
+                raise StoreUnavailable(f"unregistering the {self._read_buffer.nbytes} B read buffer failed: {rc}")
             self._read_buffer = np.empty(0, dtype=np.uint8)
             self.stats.read_buffer_bytes = 0
-        try:
-            self._register_read_buffer(dict.fromkeys((max(nbytes, 2 * old_nbytes), nbytes)))
-        except StoreUnavailable:
-            if old_nbytes:
-                try:
-                    self._register_read_buffer([old_nbytes])
-                    logger.warning(f"[media_embedding_reader] read buffer kept at {old_nbytes} B: growing it failed")
-                except StoreUnavailable:
-                    logger.exception(
-                        f"[media_embedding_reader] registering the {old_nbytes} B read buffer again failed; reads from "
-                        "other hosts now register a buffer of their own"
-                    )
-            raise
-        logger.info(f"[media_embedding_reader] read buffer is now {self._read_buffer.nbytes} B")
-
-    def _register_read_buffer(self, sizes) -> None:
-        """Register a new read buffer of the first of sizes that registers; raises StoreUnavailable with the last
-        size's failure, whether Mooncake returned an error code or raised."""
-        for size in sizes:
-            try:
-                buffer = np.empty(size, dtype=np.uint8)
-                rc = self._client.register_buffer(buffer.ctypes.data, size)
-            except Exception as e:
-                error = StoreUnavailable(f"registering a {size} B read buffer raised {e!r}")
-                continue
+        for size in dict.fromkeys((doubled, nbytes)):
+            buffer = np.empty(size, dtype=np.uint8)
+            rc = self._client.register_buffer(buffer.ctypes.data, size)
             if rc == 0:
                 break
-            error = StoreUnavailable(f"registering a {size} B read buffer failed: {rc}")
         else:
-            raise error
+            raise StoreUnavailable(f"registering a {size} B read buffer failed: {rc}")
         self._read_buffer = buffer
         self.stats.read_buffer_bytes = size
+        logger.info(f"[media_embedding_reader] read buffer is now {size} B")
 
     def _read_remote(self, remote: list[tuple[int, str, int, int]], results: list) -> None:
         """Reads the remote requests' ranges in one batched transfer into the read buffer and stores a view of each in
