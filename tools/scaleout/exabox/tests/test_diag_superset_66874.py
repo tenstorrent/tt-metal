@@ -50,14 +50,21 @@ def _names(root: Path, path: str) -> set[str]:
 
 @lru_cache(maxsize=None)
 def _names_of(tree: ast.Module) -> set[str]:
+    """Module- and class-level names: the walk does not enter function bodies, so locals and nested defs do not count."""
     out: set[str] = set()
-    for n in ast.walk(tree):
-        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            out.add(n.name)
-        elif isinstance(n, ast.Assign):
-            out |= {t.id for t in n.targets if isinstance(t, ast.Name)}
-        elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name):
-            out.add(n.target.id)
+    todo: list[ast.AST] = [tree]
+    while todo:
+        for n in ast.iter_child_nodes(todo.pop()):
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                out.add(n.name)
+                if isinstance(n, ast.ClassDef):
+                    todo.append(n)
+                continue
+            if isinstance(n, ast.Assign):
+                out |= {t.id for t in n.targets if isinstance(t, ast.Name)}
+            elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name):
+                out.add(n.target.id)
+            todo.append(n)
     return out
 
 
@@ -196,6 +203,10 @@ class TestGuardCatchesALoss(unittest.TestCase):
             self.assertEqual(_missing(tmp, sub, {}), [f"{a}::{name}"])
             self._copy(tmp, a)
             self.assertEqual(_missing(tmp, sub, {}), [])
+
+    def test_locals_and_nested_defs_are_not_names(self):
+        tree = ast.parse("X = 1\ndef f():\n    y = 2\n    def g(): pass\nclass C:\n    z = 3\n    def m(self): w = 4\n")
+        self.assertEqual(_names_of(tree), {"X", "f", "C", "z", "m"})
 
     def test_a_literal_missing_from_its_file_is_reported(self):
         path, lit = next((p, x) for p, lits in sorted(DATA["literals"].items()) for x in lits if x in _strings(REPO, p))

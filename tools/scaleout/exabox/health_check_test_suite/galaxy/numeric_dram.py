@@ -173,9 +173,9 @@ def rw_check(ttnn, torch, mesh, chips, burst_s, wall_s, per_check=8, check_s=3.0
                 ),
             )
             s["checks"] += 1
+            gt = inject(gt, chips.get(i, {}).get("pci"))  # TRAY_INJECT: test-only flip of this chip's host copy
             gf = gt.reshape(-1)
             bad = torch.nonzero(gf != e).flatten()
-            gt = inject(gt, chips.get(i, {}).get("pci"))  # TRAY_INJECT: test-only flip of this chip's host copy
             if not bad.numel():
                 continue
             s["bad_checks"] += 1

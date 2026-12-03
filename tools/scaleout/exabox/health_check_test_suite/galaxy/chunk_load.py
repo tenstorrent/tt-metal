@@ -1512,6 +1512,8 @@ try:
         tt = sys.modules["ttnn"]  # the module itself: ttnn here may be the tray lanes' stand-in
         w = m.worker_core_from_logical_core(tt.CoreCoord(x, y))
         w = getattr(w, "v", w)
+        w = w[0] if isinstance(w, list) else w
+        return w.x, w.y
 
     INJ, INJ_K = {}, set()  # TRAY_INJECT (test only): (part, output j, chip) -> the spec verify flipped; (chip, chunk)
 
@@ -1569,9 +1571,6 @@ try:
         h = HEAVY_OPS[j] if p == "heavy" and j < len(HEAVY_OPS) else None
         r, col = inj_rc(x, y, int(c.shape[0]), int(c.shape[1]), h in HEAVY_ELTWISE)
         return tray_inject.flip_tensor(s, c, r * int(c.shape[1]) + col)
-
-        w = w[0] if isinstance(w, list) else w
-        return w.x, w.y
 
     def loc_probe(p, t, res, j=0):
         """at the chunk-end verify only, for each chip whose part p counter was non-zero, read that

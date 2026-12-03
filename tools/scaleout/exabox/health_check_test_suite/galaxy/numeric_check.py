@@ -355,7 +355,7 @@ def sfpu_cores_text(sf):
 
 def sfpu_lines(bad, ids, tray_of, umd_map, metal_ids, op):
     """'NUMERIC FAIL <BDF> (tray N) chip D [sfpu:<op>]: ...core x,y X,Y' per chip of a sfpu_vote() result.
-    Test helper for the CPU vote model."""
+    Kept for the PR 66874 superset (no caller here; the CPU vote model's line format)."""
     out = []
     for i, b in sorted(bad.items()):
         metal = metal_ids[i] if i < len(metal_ids) else i
