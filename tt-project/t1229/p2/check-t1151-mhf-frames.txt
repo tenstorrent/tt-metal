@@ -1,0 +1,17 @@
+CHECK /home/smarton/fasth3/data/t1151/out/mhf/frames at 2026-12-03 06:04:26 PST, /home free 354023 M
+drwxr-xr-x 1 smarton ttdev 124 2026-12-02 23:40 /home/smarton/fasth3/data/t1151/out/mhf/frames
+main-hf-ex4s-10-f8-a-s44.audio.npy
+main-hf-ex4s-10-f8-a-s44.yuv
+du: 362M; files 2; hard-linked files 0
+btrfs (total exclusive shared, bytes):  378826752   378826752           0  /home/smarton/fasth3/data/t1151/out/mhf/frames
+-- lines of open tasks' files naming t1151 (this task's own left out):
+/home/smarton/fasth3/tt-metal/tt-project/t1200/drive_main1200.py:11:tt-project/t1151/drive_main1151.py (main's MiniMaxH3TurboPipeline, the adapter's own grid).
+/home/smarton/fasth3/tt-metal/tt-project/t1205/drive_main1205.py:11:Adapted from tt-project/t1151/drive_main1151.py (only its two base-model arms; the frame count is an input). Main's
+   (2 lines in all; 0 name t1151/out/mhf/frames itself)
+-- symlinks into it: 0 in the scan of 12-03 06:00:32 PST, 0 made since (depth 4)
+-- processes naming it: none
+-- open files under it: none
+-- running or queued FastH3 broker jobs:   1  429         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1226/run1226.
+   job of task 1226: files naming t1151/out/mhf/frames: none; variables set to /home/smarton/fasth3/data/t1151: none
+CHECK ok: /home/smarton/fasth3/data/t1151/out/mhf/frames
+rc=0

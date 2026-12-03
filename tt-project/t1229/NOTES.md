@@ -1,6 +1,72 @@
 # Task #1229: blx04 data folder, sixth pass (2026-12-03, times PST)
 
-## Where it stands (05:23 PST 12-03)
+## Where it stands (06:10 PST 12-03, after the urgent update)
+
+G here is df's and du's G (1024 M), the unit of the submit check.
+
+- /home free: 385.3 G at 06:08 PST (394,501 M). It was 349.6 G at 05:56 PST and 345.1 G at 06:04 PST, then
+  rose by about 40 G at 06:07 PST: the owners of the Sulphur 3 leaf (tasks #1187 and #1214, one 38.8 G leaf
+  shared by reflink under `t1187/dit_cache` and `t1214/dit_cache`) emptied both folders themselves.
+- Data folder: 1027.3 G at 06:08 PST (1,051,906 M); 1101.3 G at 05:56 PST.
+- Submits are not refused (`fasth3-blx04-disk` exit 0 at 06:07 PST; it refuses under 300 G free or over
+  1300 G in the data folder). A new leaf has room again, narrowly: it needs 372 G free and /home has 385 G.
+  Task #1197's two leaves (124 G) need about 434 G: the second one does not fit yet.
+- Freed by this task so far: 72.8 G by du, about 49.2 G real, in 9 deletes (7 at 05:12-05:17 PST, 2 at
+  06:04 PST). The goal of 130 G is not met: nothing more may go under the rules.
+- No notify sent: /home was never under 330 G in this run.
+
+## The urgent update (run of 05:55-06:10 PST 12-03)
+
+The coordinator's update: /home fell while task #1197 rebuilds leaves; free what the rules allow (now also
+raw frame dumps of ended tasks whose encoded clips and measure rows are kept), list what is over 20 G
+outside the rules, notify under 330 G. New open tasks #1230, #1231, #1232 (the last two have ended since
+and hold no data folder); task #1230 reads the ErosMax (v1t) and ErosMax + Mystic leaves and the clips
+under /home/smarton/fasth3/private/four-defaults/.
+
+Inventory `p2/` (05:57-06:00 PST): `all-states.tsv`, `open-ids.txt` (76 open tasks), `du2.tsv` (two levels),
+`second.tsv`, `files-big.tsv.gz`, `ext.tsv`, `btrfs-cand.tsv`, `links-all.tsv.gz`, `du1-0608.tsv` (top level
+at 06:08 PST); `specs/` (the open tasks' records) and the two unpacked lists are on disk only.
+
+What it found:
+- No JIT cache or weight leaf of an ended task is left to delete: the rest are on the never-list or an open
+  task names them (`t1123/jit`: task #1197's notes; `t1177/jit-main`: task #1200's prep1200.sh).
+- The data folder had grown by 55 G since 05:20 PST, almost all of it shared bytes of open tasks (task
+  #1214's copy of the Sulphur 3 leaf, 0 G of its own) plus clips and JIT caches of running jobs
+  (`t1226/out` 9.0 G, `t1227` 1.7 G, `t1230` 7.4 G).
+- Raw frame dumps of ended tasks: about 7 G in all. Deleted, 0.7 G: `t1151/out/mhf/frames` and
+  `t1151/out/mlx/frames` (the lossless frames of done task #1151's two tt-metal main reference renders;
+  each clip's mp4, json, results.jsonl and start noise stay beside it; check files
+  `p2/check-t1151-mhf-frames.txt` and `p2/check-t1151-mlx-frames.txt`; rows in `tt-project/t1147/deleted.log`).
+  Kept:
+  - `t792/out/seam/o32/planes` and `o64/planes` (3.5 G, done task #792): no encoded clip beside them (only
+    `check/` and `check.log`), and two links from `t914/rehearse/out` point at them.
+  - `t1136/out/hf` and `t1136/out/lxe` (3 yuv, 1.1 G; done task #1136): no encoded clip beside them, and open
+    task #1205's read-pre.log names `data/t1136/out/lx`.
+  - `t1104/default` (2 yuv, 0.7 G; done task #1104): no encoded clip beside them.
+  - `t1183/out/v1n.d` (2 yuv): 0 G of its own, a delete frees nothing.
+  - `t1203/out`, `t1216/out`, `t1205/out`: tasks #1224 and #1226 read them. `t1060/out`: never-list.
+
+Over 20 G and outside the rules, for the coordinator to decide (sizes are bytes on disk only there):
+
+| Path under /home/smarton/fasth3/data | G | Owner | Why it stays; how it comes back |
+|---|---|---|---|
+| `t1060/dit_cache` | 114.1 | task #1060, done | never-list; base H3 LightX2V and HyperFlow leaves, open tasks #1200 and #1205 link in; one device job a leaf |
+| `shared/v1tm025` + `shared/v1nm025` | 77.2 | shared | never-list; the ErosMax + Mystic 0.25 leaves task #1230 reads; one device job a leaf (38.6 G each) |
+| `t772/dit_cache` | 66.8 | task #772, failed | never-list; about 28 task folders link in, open tasks #1200, #1205, #1226 among them; one device job a leaf |
+| `ltx25` | 66.2 | LTX | the LTX stop: no file of LTX work is changed |
+| `t1200/dit_cache-main-s3hf` | 62.1 | task #1200, open | an open task's folder; its owner removes it when its main-tree renders end |
+| `t1123/h3-layout` | 61.7 | task #1123, done | task #1197 builds its two leaves from it; a CPU conversion from the model files |
+| `t1125/comfy-models` | 53.4 | task #1125, done | never-list and the coordinator's keep word of 01:41 PST 12-03; one Hugging Face download, CPU only |
+| `t1205/out` | 31.4 | task #1205, open | 29.9 G of it lossless frames of a running task; tasks #1224 and #1226 read its clips |
+| `t875/jit` | 27.9 | task #875 | never-list; queued task #925 copies from it; the first device job of a tree compiles it again |
+| `t498/text_encoders` | 24.5 | LTX | the LTX stop; hard-linked with `te0817` and `ltx25/text_encoders` |
+| `gemma-3-12b-it` | 22.7 | shared | never-list; a gated download |
+
+Under 20 G but the next real room: `t1196/out` 17.1 G and `t1189/out` 11.6 G (per-forward `.pt` row dumps of
+done tasks #1196 and #1189; no open task names them; not one of the three classes the rules allow; a device
+job each brings them back). Options A, B and C below still stand.
+
+## Where it stood at 05:23 PST 12-03
 
 - Freed: 72.1 G by du, about 48.5 G of real room (the sum of the `df` differences, 49620 M), in 7 deletes
   between 05:12 and 05:17 PST. The goal of 130 G is not met: nothing more may go under the spec's rules.
@@ -114,20 +180,23 @@ What would reach 130 G (81.5 G more), cheapest first:
 
 `wake1229.sh` (read-only, about 1 s): exit 0 at 12:00 PST 12-03 (epoch 1796328000); or when room is short
 (/home under 372 G free or the data folder over 1120 G) and a task that ended after the inventory holds 200 M
-or more in the data folder (ids not in `seen-ended.txt`); or once when /home falls under the 300 G submit
-floor (until a file `low-seen` exists beside it). The 372 G line alone does not wake: /home is already under
+or more in the data folder (ids not in `seen-ended.txt`); or once when /home falls under 330 G (the submit
+floor is 300 G; until a file `low-seen` exists beside it). The 372 G line alone does not wake: /home is already under
 it and nothing more may go, so it would wake a run every few minutes for nothing.
 
 On a wake:
 - "end of the watch": read /home (`df -BM --output=avail /home`) and the data folder
   (`tt-project/harness/bin/fasth3-cpu timeout 120 du -sxBM /home/smarton/fasth3/data`), add an End section here,
   commit, hand off done.
-- "repeat step 2" (needs a standard run): out dir `p2`; open tasks into `p2/open-ids.txt` from
+- "repeat step 2" (needs a standard run): out dir `p3` (`p2` is the 05:57 PST inventory; copy its
+  `links-all.tsv` and `names.done` or rebuild them); open tasks into `p2/open-ids.txt` from
   `ttp task FastH3 list --all`; for each newly ended task's JIT caches, weight leaves and lossless frame dumps,
   largest first: `bash tt-project/t1229/check1229.sh tt-project/t1229/p2 <absolute path>` must end
   `CHECK ok`, `lsof +D` empty, `ls` and `du` with the rm in one block, the rm with the typed-out path, then
   `tt-project/t1206/log1206.sh` and a tp-commit of `tt-project/t1147/deleted.log`. Then add the ids looked at
   to `seen-ended.txt`. The spec's never-list and the tasks #1224 and #1226 inputs (kept clips and frames of
   tasks #1203, #1205, #1216) stay.
-- "under the 300 G submit floor": the same look as "repeat step 2", then `touch tt-project/t1229/low-seen`
+- "under 330 G" (changed from 300 G at 06:08 PST 12-03 for the update's notify line): the same look as
+  "repeat step 2"; if /home is still under 330 G after it, one
+  `ttp notify --severity normal "blx04 disk: ..."` with the figure; then `touch tt-project/t1229/low-seen`
   and commit it.

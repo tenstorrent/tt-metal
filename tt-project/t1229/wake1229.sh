@@ -5,8 +5,9 @@
 #   - room is short (/home under 372 G free, or the data folder over 1120 G) and there is something new to
 #     look at: a task that is now done or cancelled has a data folder of 200 M or more and is not in
 #     seen-ended.txt (the tasks that had already ended at this pass's inventory, 05:05 PST 12-03)
-#   - /home has under 300 G free (FastH3's blx04 submits are refused) and no wake has seen that yet
-#     (no file low-seen beside this script; the woken run writes it)
+#   - /home has under 330 G free (FastH3's blx04 submits are refused under 300 G; the update of 05:5x PST
+#     12-03 asks for one notify under 330 G) and no wake has seen that yet (no file low-seen beside this
+#     script; the woken run writes it)
 # The 372 G line alone does not wake: /home was already under it at 05:20 PST (357 G) with nothing left to
 # delete under the spec's rules (NOTES.md, "Proposal").
 T=/home/smarton/fasth3/tt-metal/tt-project/t1229
@@ -18,7 +19,7 @@ now=$(date +%s)
 t=$(TZ=America/Los_Angeles date '+%H:%M %Z')
 if [ "$now" -ge "$END" ]; then echo "t1229 $t: 12:00 PST 12-03 reached, /home ${a:-?} G free: end of the watch"; exit 0; fi
 if [ -z "$a" ]; then echo "t1229 $t: df gave no number for /home; waiting"; exit 1; fi
-if [ "$a" -lt 300 ] && [ ! -e "$T/low-seen" ]; then echo "t1229 $t: /home $a G free, under the 300 G submit floor: look again (step 2)"; exit 0; fi
+if [ "$a" -lt 330 ] && [ ! -e "$T/low-seen" ]; then echo "t1229 $t: /home $a G free, under 330 G (submits are refused under 300 G): look again (step 2) and send the blx04 disk notify"; exit 0; fi
 short=""
 if [ "$a" -lt 372 ]; then short="/home $a G free (under 372 G)"
 else
