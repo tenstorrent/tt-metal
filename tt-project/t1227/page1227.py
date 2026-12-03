@@ -18,6 +18,8 @@ ARMS = {
     "x2a-d": "device: two anchored pictures only, dense, on case ex2 (task 1115's pictures and prompt)",
     "p-d": "device: serving's 12-02 packing, the plain sheet alone, no anchor, dense",
     "p-s": "device: serving's 12-02 packing, the plain sheet alone, ddss",
+    "da-d": "device: two anchored pictures only, dense, both ex4 pictures dimmed to the level the model renders at without anchors (every value times 0.5854)",
+    "bx2a-d": "device: two anchored pictures only, dense, on case ex2 with both pictures raised to ex4's level (one gamma curve)",
     "ref-anchored": "CPU 448x256, 124 frames, fp32: the authors' Diffusers pipeline (workflow ref2va) with our anchored layout in place of its position ids",
     "ref-plain": "CPU 448x256, 124 frames, fp32: the authors' Diffusers pipeline, nothing edited (the two pictures as its own plain references)",
 }
