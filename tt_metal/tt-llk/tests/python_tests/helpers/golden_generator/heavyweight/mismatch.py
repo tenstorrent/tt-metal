@@ -4,9 +4,10 @@
 """The two things a golden failure needs that a value dump cannot give.
 
 ``passed_test`` prints the failing tiles, which answers *where*. It cannot say
-*how badly* -- an MX tolerance is lattice steps relative to each element's own
-magnitude, so an absolute-error ranking is topped by large datums that pass --
-nor *where to look next*, which needs the device's own Dest.
+*how badly*, because an MX tolerance is lattice steps relative to each
+element's own magnitude, so an absolute-error ranking is topped by large datums
+that pass. Nor can it say *where to look next*, which needs the device's own
+Dest.
 
 So this adds a step-ranked table, the golden's pre-pack Dest, and the chain that
 produced it. Use it alongside ``passed_test``, not instead of it.
@@ -115,8 +116,8 @@ def describe_mismatch(
         over = steps > max_steps
         lines.append(
             f"  {int(differ.sum())} / {g.numel()} datums differ, of which "
-            f"{int(over.sum())} exceed the {max_steps}-step tolerance -- those "
-            f"are the failures; the rest differ but pass"
+            f"{int(over.sum())} exceed the {max_steps}-step tolerance. Those "
+            f"are the failures, the rest differ but pass"
             f"   PCC {calculate_pcc(golden, actual):.9f}"
         )
     else:
@@ -134,13 +135,13 @@ def describe_mismatch(
             lines.append(
                 f"  {int(differ.sum())} / {g.numel()} datums differ, of which "
                 f"{int(over.sum())} are outside atol={tolerance.atol} "
-                f"rtol={tolerance.rtol} -- those are the failures; the rest "
+                f"rtol={tolerance.rtol}. Those are the failures, the rest "
                 f"differ but pass"
                 f"   PCC {pcc:.9f} (threshold {DEFAULT_PCC_THRESHOLD})"
             )
             lines.append(
                 f"  No lattice model for this output format, so the ranking "
-                f"below is by absolute error -- with rtol in play a large "
+                f"below is by absolute error, and with rtol in play a large "
                 f"passing datum can outrank a small failing one"
             )
         else:
