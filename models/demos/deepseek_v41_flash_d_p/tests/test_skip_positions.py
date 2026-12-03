@@ -18,6 +18,18 @@ Points p (each a chunk start, chunk 5120 on galaxy_8x4): SKIP_POS (default 51200
               resumes from a cached prefix: its first 128 rows are encoder replay (layers 0-19, every window truncated at
               p, no history row below p + 128 written), 4992 rows new
 
+Entry (SKIP_ENTRY, PF.0, OWNER 2026-12-03; PK.1 fix 8, DS41-481): which single path runs the chunks.
+    served    (default) THE SERVING ENTRY over a served slot: runtime.prefill_chunk(engine input, kv, slot 0, p, p +
+              chunk, global_write_start) of the adapter's runtime (adapter.build_runtime over the loaded model; the
+              slot's state bound to the engine's KV cache, its capacity a real slot's: the deployment context in whole
+              chunks), so the entry's ids readback (_host_ids), note_tokens, reorder_ids and served-slot writes are in
+              the wall, and sparse_sdpa reads the slot-capacity history buffer (DS41-482). No D2H ack (the serving
+              column below adds it). The engine input is made before the clock (the engine's H2D).
+    private   today's ladder before PF.0 (kept for continuity): begin_chunk + embed + layer over a private
+              model.new_state(p + chunk); its metrics carry a ``_private`` suffix (steady_wall_ms_p<p>_private, ...)
+    both      served then private, at each point, in the same process and model load (one unit)
+The served metrics keep the names below (steady_* / resumed_*).
+
 How the chunk is preceded: every timed iteration (warm-up, timed, profiled) first runs the REAL previous chunk,
 tokens[p - chunk : p] at p - chunk with last=False (untimed, synced), then the timed chunk. So the timed chunk never
 follows itself: its window carry (steady) is the previous chunk's tail, the engram tail is the previous chunk's last
@@ -54,7 +66,8 @@ through THE SERVING ENTRY (the adapter's runtime over the same loaded model, ada
 KV cache of one slot at the load's max_seq): runtime.prefill_chunk(engine input, kv, slot 0, p, p + chunk) with the
 per-layer device-op ack tt-d-gen uses (outbound_socket_service_sync into a metadata-only D2HStreamService drained by a
 LayerAckService: tests/packed/ladder_common.D2HAcks), the real previous chunk first, warm_up + 5 timed runs, the median:
-serving_wall_ms_p<p>, serving_extra_ms_p<p> (- the harness steady wall). At 139264 (AgentX p50) the serving entry's
+serving_wall_ms_p<p>, serving_extra_ms_p<p> (- the steady wall of the first SKIP_ENTRY: served by default, so the
+D2H ack's cost). At 139264 (AgentX p50) the serving entry's
 host work item by item vs the harness's (serving_host_split_p139264: ids readback, un-shuffle, note_tokens,
 begin_chunk, reorder_ids, embed, layers' enqueue, D2H ack ops, device tail; also without any ack).
 
@@ -106,6 +119,7 @@ S = spec()
 BATCH_SHARED = True  # FIX.29: takes the model of a bring-up batch process (core/batch.shareable)
 BATCH_ITEM_VARS = (
     "SKIP_POS",
+    "SKIP_ENTRY",
     "WALLS_FRESH",
     "WALLS_FRESH_SLOTS",
     "WALLS_FRESH_WARM",
@@ -120,6 +134,18 @@ BATCH_LAYERS = "executed"  # F285: a performance measurement: the layers it exec
 POINTS = (51200, 128000, 256000, 512000, 768000, 1024000)
 REPLAY = 128  # the encoder replay rows of a resumed request (DeepSeek's Encoder SWA Bounded Replay, n_win 128)
 GIB = float(1 << 30)
+
+
+ENTRIES = ("served", "private")
+
+
+def _entries() -> list[str]:
+    """SKIP_ENTRY: served (default), private, or both (served then private; module docstring)."""
+    v = os.environ.get("SKIP_ENTRY", "").strip().lower() or "served"
+    if v == "both":
+        return list(ENTRIES)
+    assert v in ENTRIES, f"SKIP_ENTRY={v!r}: served, private or both"
+    return [v]
 
 
 def _points() -> list[int]:
@@ -208,9 +234,12 @@ def test_skip_positions(mesh_device, monkeypatch):
     from models.demos.deepseek_v41_flash_d_p.tests.packed import ladder_common as LC
 
     serve = LC.serving_on() and not fresh  # PB.9C: the serving entry's wall per point (module docstring)
+    entries = _entries()
+    need_rt = serve or "served" in entries  # PF.0: the served entry runs the adapter's runtime over a slot
+    print(f"SKIP_ENTRY: {', '.join(entries)} (serving column {'on' if serve else 'off'})")
     if fresh:  # MB.1: the walls' one capacity (the deployment context in whole chunks: one load, one max_seq)
         want = max(-(-deploy // chunk) * chunk, int(S.data["target"]["seq"]))
-    elif serve:  # (the serving runtime's slots: the walls' one capacity, the deployment context in whole chunks, so
+    elif need_rt:  # (the serving runtime's slots: the walls' one capacity, the deployment context in whole chunks, so
         # this unit and the packed walls / no-rebuild units share one load whichever runs first: F283, DS41-356)
         want = max(want, -(-deploy // chunk) * chunk)
     monkeypatch.setitem(S.data["target"], "seq", want)
@@ -219,8 +248,8 @@ def test_skip_positions(mesh_device, monkeypatch):
     if fresh:  # MB.1: the serving runtime loads it, through the model's one load path (the batch's model in a batch)
         rt = _runtime(mesh_device, layers, chunk, want)
         model = rt[0].model
-    elif serve:  # PB.9C: the same, one slot (the points' own states stay the harness's)
-        monkeypatch.setenv("WALLS_FRESH_SLOTS", str(1 + LC.SPLIT_RUNS))  # (slot 0 + the split's fresh slots)
+    elif need_rt:  # PB.9C / PF.0: the same, slot 0 (+ the split's fresh slots with the serving column)
+        monkeypatch.setenv("WALLS_FRESH_SLOTS", str(1 + LC.SPLIT_RUNS if serve else 1))
         rt = _runtime(mesh_device, layers, chunk, want)
         model = rt[0].model
     else:
@@ -261,25 +290,27 @@ def test_skip_positions(mesh_device, monkeypatch):
     print("memory / position check: " + "; ".join(f"p{p}: {'fits' if r is None else r}" for p, r in fits.items()))
 
     rows = []
-    if serve:
+    if need_rt:
         runtime, adapter, hf, params = rt
         kv = adapter.allocate_kv_cache(mesh_device=mesh_device, hf_config=hf, params=params)
+        print(f"served KV cache: {params.num_users} slot(s) at {params.max_seq_len} (a real slot's capacity)")
         acks = None
-        try:
-            acks = LC.D2HAcks(mesh_device)
-        except Exception as e:  # noqa: BLE001 (recorded: the serving column then says why it is missing)
-            print(f"SERVING: D2H ack service not available: {type(e).__name__}: {e}", flush=True)
-            LC.record("serving_error", f"{type(e).__name__}: {e}"[:300])
+        if serve:
+            try:
+                acks = LC.D2HAcks(mesh_device)
+            except Exception as e:  # noqa: BLE001 (recorded: the serving column then says why it is missing)
+                print(f"SERVING: D2H ack service not available: {type(e).__name__}: {e}", flush=True)
+                LC.record("serving_error", f"{type(e).__name__}: {e}"[:300])
         srv = (runtime, kv, acks)
     try:
         for p in points:
             if fits[p] is not None:
                 metrics.record(f"fits_p{p}", 0, reason=fits[p])
                 print(f"POINT p{p} NOT RUN: {fits[p]}")
-                rows.append((p, None, None, fits[p]))
+                rows.append((p, None, fits[p]))
                 continue
             try:
-                res = _point(model, mesh_device, layers, p, chunk, dram, srv)
+                res = _point(model, mesh_device, layers, p, chunk, dram, srv, entries, serve)
             except RuntimeError as e:  # (an allocation failure: reported with its reason, the next point still runs)
                 why = _alloc_failure(e)
                 if why is None:  # FIX.36: a hang (dispatch TIMEOUT) or any other error fails the test
@@ -287,20 +318,24 @@ def test_skip_positions(mesh_device, monkeypatch):
                 msg = why[:300]
                 metrics.record(f"fits_p{p}", 0, reason=msg)
                 print(f"POINT p{p} DOES NOT FIT: {msg}")
-                rows.append((p, None, None, msg))
+                rows.append((p, None, msg))
                 continue
             metrics.record(f"fits_p{p}", 1)
-            rows.append((p, res["steady"], res["resumed"], None))
+            rows.append((p, res, None))
     finally:
         if srv is not None:
             _free_serving(srv)
         if loaded != "decode":
             model.use_decoder_skip(loaded)
 
-    table = _table(rows, chunk)
+    table = _table(rows, chunk, entries)
     metrics.record("skip_positions_table", table)
     print("\n" + table)
     assert all(r[1] is not None for r in rows if r[0] == points[0]), "the first point did not run"
+    if len(entries) > 1:
+        diff = _entry_diff(rows)
+        metrics.record("skip_entry_diff", diff)
+        print("\n" + diff)
 
 
 def _free_serving(srv) -> None:
@@ -322,17 +357,24 @@ def _free_serving(srv) -> None:
             ttnn.deallocate(t)
 
 
-def _point(model, mesh, layers, p: int, chunk: int, dram, srv=None) -> dict:
+def _point(model, mesh, layers, p: int, chunk: int, dram, srv=None, entries=("private",), serve=False) -> dict:
+    """The point's chunks through each entry in ``entries`` (module docstring): {entry: {kind: result}}, plus
+    "serving" (PB.9C's column) when ``serve``."""
+    from models.demos.deepseek_v41_flash_d_p.tests.packed import ladder_common as LC
+
     g = PositionGolden(S, p, chunk)  # (random ids, seed 0, as test_profile's BRINGUP_POS)
     ids = g.tokens()
     prev_t, cur_t = ids[p - chunk : p], ids[p : p + chunk]
-    state = model.new_state(p + chunk)
+    # the private state: the private entry's, and the harness side of PB.9C's host split (at SPLIT_POS only)
+    want_priv = "private" in entries or (serve and srv is not None and srv[2] is not None and p == LC.SPLIT_POS)
+    state = model.new_state(p + chunk) if want_priv else None
     if dram is not None:
         metrics.record(f"dram_state_gib_p{p}", round(dram.max() / GIB, 3))
     out = {}
     try:
 
-        def run(tokens, start, write_start=None, section=False):
+        def run(tokens, start, write_start=None, section=False):  # the private entry (today's ladder)
+            model.state = state  # (DS41-359: a served call before leaves its slot's state active)
             if section:
                 profiler.signpost("chunk_input")
             model.begin_chunk(tokens, start, last=False, write_start=write_start)
@@ -343,76 +385,147 @@ def _point(model, mesh, layers, p: int, chunk: int, dram, srv=None) -> dict:
                 h = h2
             model.free(h)
 
-        for kind, ws, new in (("steady", None, chunk), ("resumed", p + REPLAY, chunk - REPLAY)):
+        for entry in entries:
+            if entry == "served":
+                from models.demos.deepseek_v41_flash_d_p.tests.bringup.contract import caches as C
+                from models.demos.deepseek_v41_flash_d_p.tests.bringup.contract import server_rules as R
 
-            def one_run():
-                run(prev_t, p - chunk)  # the real previous chunk, untimed
-                model.sync()
-                t0 = time.time()
-                run(cur_t, p, ws)
-                model.sync()
-                return round((time.time() - t0) * 1e3, 1)
+                runtime, kv, _ = srv
+                saved = model.state
+                sp = int(tuple(mesh.shape)[0])
 
-            w = warm_up(mesh, one_run)
-            assert w["warm"], f"p{p} {kind}: not warm after {len(w['walls'])} runs ({w['entries'][-5:]})"
-            walls = []
-            misses_allowed(mesh, False)  # F196: every timed run hit the program cache
-            try:
-                for _ in range(WALL_RUNS):
-                    walls.append(one_run())
-            finally:
-                misses_allowed(mesh, True)
-            kept = sorted(walls)
-            wall = kept[len(kept) // 2]
+                def make(start):  # the engine's H2D payload (server order, as PB.9C): made before the clock
+                    pay = R.server_payload(
+                        ids[start : start + chunk].tolist(), start, start + chunk, chunk=chunk, sp=sp
+                    )
+                    return C.payload_tensor(mesh, pay)
 
-            run(prev_t, p - chunk)
-            model.sync()
-            n0 = cache_entries(mesh)
-            profiler.enable(mesh, rt=True)
-            try:
-                profiler.set_layer(None)
-                run(cur_t, p, ws, section=True)
-                profiler.signpost("end")
-                profiler.finish_rt()
-                dev = _device_split(profiler.result())
-            finally:
-                profiler.disable()
-            n1 = cache_entries(mesh)
-            new_programs = -1 if n0 is None or n1 is None else n1 - n0
+                def go(inp, start, write_start=None, section=False):
+                    if section:
+                        profiler.signpost("chunk_input")
+                    try:
+                        runtime.prefill_chunk(
+                            inp,
+                            kv,
+                            slot_id=0,
+                            actual_start=start,
+                            actual_end=start + chunk,
+                            global_write_start=write_start,
+                        )
+                    finally:
+                        model.state = saved  # DS41-359
 
-            pre = f"{kind}_"
-            metrics.record(f"{pre}wall_ms_p{p}", wall)
-            metrics.record(f"{pre}wall_ms_runs_p{p}", walls)
-            metrics.record(f"{pre}wall_ms_spread_p{p}", round(kept[-1] - kept[0], 1))
-            metrics.record(f"{pre}wall_warm_runs_p{p}", len(w["walls"]))
-            metrics.record(f"{pre}wall_settled_p{p}", int(settled(w["walls"])))
-            metrics.record(f"{pre}device_ms_p{p}", round(dev["slowest"], 2))
-            metrics.record(f"{pre}device_slowest_chip_p{p}", dev["slowest_chip"])
-            metrics.record(f"{pre}device_ms_secmax_p{p}", round(dev["secmax"], 2))
-            metrics.record(f"{pre}device_programs_p{p}", dev["programs"])
-            metrics.record(f"{pre}device_new_programs_p{p}", new_programs)
-            for ph, ms in dev["phases"].items():
-                metrics.record(f"{pre}device_ms_{ph}_p{p}", round(ms, 2))
-            for sec, ms in dev["subs"].items():
-                metrics.record(f"{pre}device_ms_{sec}_p{p}", round(ms, 2))
-            metrics.record(f"{pre}tok_s_p{p}", round(new / (wall / 1e3), 1))
-            metrics.record(f"{pre}host_ms_p{p}", round(wall - dev["slowest"], 1))
-            out[kind] = {"wall": wall, "spread": round(kept[-1] - kept[0], 1), "tok_s": new / (wall / 1e3), **dev}
-            print(
-                f"POINT p{p} {kind}: wall {wall} ms (runs {walls}, spread {kept[-1] - kept[0]:.1f}, warm-up "
-                f"{len(w['walls'])} runs, settled {settled(w['walls'])}), device {dev['slowest']:.2f} ms slowest chip "
-                f"{dev['slowest_chip']} (sections' max summed {dev['secmax']:.2f}; "
-                + ", ".join(f"{k} {v:.2f}" for k, v in sorted(dev["phases"].items(), key=lambda x: -x[1]))
-                + f"), {new / (wall / 1e3):.0f} tok/s ({new} tokens), profiled run new programs {new_programs}",
-                flush=True,
-            )
-        if srv is not None and srv[2] is not None:  # PB.9C: the serving entry's wall (module docstring)
-            out["serving"] = _serving_point(model, mesh, p, chunk, ids, srv, out, run, (prev_t, cur_t))
-            out["steady"]["serving_wall"] = out["serving"]["wall"]
+                def fin(inp):
+                    import ttnn
+
+                    ttnn.deallocate(inp)
+
+            else:
+
+                def make(start):
+                    return None
+
+                def go(inp, start, write_start=None, section=False):
+                    run(ids[start : start + chunk], start, write_start, section)
+
+                def fin(inp):
+                    pass
+
+            out[entry] = _entry_kinds(model, mesh, p, chunk, entry, make, go, fin)
+        main = out[entries[0]]
+        if serve and srv is not None and srv[2] is not None:  # PB.9C: the serving entry's wall (module docstring)
+            out["serving"] = _serving_point(model, mesh, p, chunk, ids, srv, main, run, (prev_t, cur_t))
+            main["steady"]["serving_wall"] = out["serving"]["wall"]
         if dram is not None:
             metrics.record(f"dram_after_gib_p{p}", round(dram.max() / GIB, 3))
     finally:
-        state.free()
+        if state is not None:
+            state.free()
+    return out
+
+
+def _entry_kinds(model, mesh, p: int, chunk: int, entry: str, make, go, fin) -> dict:
+    """One entry's steady and resumed chunk at ``p`` (each after the real previous chunk): walls, the profiled run,
+    the metrics (``_private`` suffix for the private entry). ``make(start)`` the input (untimed), ``go(inp, start,
+    write_start, section)`` the chunk, ``fin(inp)`` frees the input."""
+    suf = "" if entry == "served" else f"_{entry}"
+    out = {}
+
+    def chunk_run(start, ws=None, timed=False):
+        inp = make(start)
+        try:
+            model.sync()
+            t0 = time.time()
+            go(inp, start, ws)
+            model.sync()
+            return round((time.time() - t0) * 1e3, 1) if timed else None
+        finally:
+            fin(inp)
+
+    for kind, ws, new in (("steady", None, chunk), ("resumed", p + REPLAY, chunk - REPLAY)):
+
+        def one_run():
+            chunk_run(p - chunk)  # the real previous chunk, untimed
+            return chunk_run(p, ws, timed=True)
+
+        w = warm_up(mesh, one_run)
+        assert w["warm"], f"p{p} {entry} {kind}: not warm after {len(w['walls'])} runs ({w['entries'][-5:]})"
+        walls = []
+        misses_allowed(mesh, False)  # F196: every timed run hit the program cache
+        try:
+            for _ in range(WALL_RUNS):
+                walls.append(one_run())
+        finally:
+            misses_allowed(mesh, True)
+        kept = sorted(walls)
+        wall = kept[len(kept) // 2]
+
+        chunk_run(p - chunk)
+        model.sync()
+        n0 = cache_entries(mesh)
+        inp = make(p)
+        model.sync()
+        profiler.enable(mesh, rt=True)
+        try:
+            profiler.set_layer(None)
+            go(inp, p, ws, True)
+            profiler.signpost("end")
+            profiler.finish_rt()
+            dev = _device_split(profiler.result())
+        finally:
+            profiler.disable()
+            fin(inp)
+        n1 = cache_entries(mesh)
+        new_programs = -1 if n0 is None or n1 is None else n1 - n0
+
+        def rec(name, value):
+            metrics.record(f"{kind}_{name}_p{p}{suf}", value)
+
+        rec("wall_ms", wall)
+        rec("wall_ms_runs", walls)
+        rec("wall_ms_spread", round(kept[-1] - kept[0], 1))
+        rec("wall_warm_runs", len(w["walls"]))
+        rec("wall_settled", int(settled(w["walls"])))
+        rec("device_ms", round(dev["slowest"], 2))
+        rec("device_slowest_chip", dev["slowest_chip"])
+        rec("device_ms_secmax", round(dev["secmax"], 2))
+        rec("device_programs", dev["programs"])
+        rec("device_new_programs", new_programs)
+        for ph, ms in dev["phases"].items():
+            rec(f"device_ms_{ph}", round(ms, 2))
+        for sec, ms in dev["subs"].items():
+            rec(f"device_ms_{sec}", round(ms, 2))
+        rec("tok_s", round(new / (wall / 1e3), 1))
+        rec("host_ms", round(wall - dev["slowest"], 1))
+        out[kind] = {"wall": wall, "spread": round(kept[-1] - kept[0], 1), "tok_s": new / (wall / 1e3), **dev}
+        print(
+            f"POINT p{p} {entry} {kind}: wall {wall} ms (runs {walls}, spread {kept[-1] - kept[0]:.1f}, warm-up "
+            f"{len(w['walls'])} runs, settled {settled(w['walls'])}), device {dev['slowest']:.2f} ms slowest chip "
+            f"{dev['slowest_chip']} (sections' max summed {dev['secmax']:.2f}; "
+            + ", ".join(f"{k} {v:.2f}" for k, v in sorted(dev["phases"].items(), key=lambda x: -x[1]))
+            + f"), {new / (wall / 1e3):.0f} tok/s ({new} tokens), profiled run new programs {new_programs}",
+            flush=True,
+        )
     return out
 
 
@@ -475,7 +588,7 @@ def _serving_point(model, mesh, p: int, chunk: int, ids, srv, out: dict, run, to
     metrics.record("serving_acks_per_chunk", len(runtime.layer_ids))
     print(
         f"POINT p{p} serving entry (prefill_chunk + D2H ack a layer): wall {sv['wall']} ms (runs {sv['runs']}), "
-        f"{sv['wall'] - steady:+.1f} ms over the harness steady wall {steady}",
+        f"{sv['wall'] - steady:+.1f} ms over the ladder's steady wall {steady} (its first SKIP_ENTRY)",
         flush=True,
     )
     res = {**sv}
@@ -548,31 +661,53 @@ def _single_split(model, runtime, kv, mesh, p: int, chunk: int, srun, run, text,
     return out
 
 
-def _table(rows, chunk: int) -> str:
+def _table(rows, chunk: int, entries=("served",)) -> str:
+    """rows: (p, {entry: {kind: result}} or None, why) -> the markdown table, one line per entry and kind."""
+    res = [r[e][k] for _, r, _ in rows if r for e in entries for k in ("steady", "resumed") if e in r]
     phases = sorted(
-        {ph for _, st, rs, _ in rows for r in (st, rs) if r for ph in r["phases"]},
-        key=lambda ph: -max((r["phases"].get(ph, 0.0) for _, st, rs, _ in rows for r in (st, rs) if r), default=0),
+        {ph for r in res for ph in r["phases"]}, key=lambda ph: -max((r["phases"].get(ph, 0.0) for r in res), default=0)
     )
-    head = ["point", "chunk", "tokens", "wall ms (spread)", "device ms", "host ms", "tok/s", "serving wall ms"] + [
-        f"{ph} ms" for ph in phases
-    ]
+    head = ["point", "entry", "chunk", "tokens", "wall ms (spread)", "device ms", "host ms", "tok/s"]
+    head += ["serving wall ms"] + [f"{ph} ms" for ph in phases]
     lines = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
-    for p, st, rs, why in rows:
+    for p, res_p, why in rows:
         if why is not None:
-            lines.append(f"| {p} | - | - | not run: {why} |" + " |" * (len(head) - 4))
+            lines.append(f"| {p} | - | - | - | not run: {why} |" + " |" * (len(head) - 5))
             continue
-        for kind, r, n in (("steady", st, chunk), ("resumed", rs, chunk - REPLAY)):
-            cells = [
-                str(p),
-                kind,
-                str(n),
-                f"{r['wall']:.1f} ({r['spread']:.1f})",
-                f"{r['slowest']:.1f}",
-                f"{r['wall'] - r['slowest']:.1f}",
-                f"{r['tok_s']:.0f}",
-                f"{r['serving_wall']:.1f}" if r.get("serving_wall") is not None else "-",
-            ] + [f"{r['phases'].get(ph, 0.0):.1f}" for ph in phases]
-            lines.append("| " + " | ".join(cells) + " |")
+        for entry in entries:
+            for kind, n in (("steady", chunk), ("resumed", chunk - REPLAY)):
+                r = res_p[entry][kind]
+                cells = [
+                    str(p),
+                    entry,
+                    kind,
+                    str(n),
+                    f"{r['wall']:.1f} ({r['spread']:.1f})",
+                    f"{r['slowest']:.1f}",
+                    f"{r['wall'] - r['slowest']:.1f}",
+                    f"{r['tok_s']:.0f}",
+                    f"{r['serving_wall']:.1f}" if r.get("serving_wall") is not None else "-",
+                ] + [f"{r['phases'].get(ph, 0.0):.1f}" for ph in phases]
+                lines.append("| " + " | ".join(cells) + " |")
+    return "\n".join(lines)
+
+
+def _entry_diff(rows) -> str:
+    """SKIP_ENTRY=both: served - private per point and kind (wall, device, host ms)."""
+    lines = [
+        "| point | chunk | served wall | private wall | d wall | served device | private device | d device | d host |"
+    ]
+    lines.append("|" + "---|" * 9)
+    for p, r, why in rows:
+        if why is not None or not r or "served" not in r or "private" not in r:
+            continue
+        for kind in ("steady", "resumed"):
+            a, b = r["served"][kind], r["private"][kind]
+            dh = (a["wall"] - a["slowest"]) - (b["wall"] - b["slowest"])
+            lines.append(
+                f"| {p} | {kind} | {a['wall']:.1f} | {b['wall']:.1f} | {a['wall'] - b['wall']:+.1f} | "
+                f"{a['slowest']:.2f} | {b['slowest']:.2f} | {a['slowest'] - b['slowest']:+.2f} | {dh:+.1f} |"
+            )
     return "\n".join(lines)
 
 

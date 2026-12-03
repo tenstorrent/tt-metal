@@ -3145,6 +3145,16 @@
   "steady_tok_s_p524288_tagentic_cc": 71309.2,
   "steady_tok_s_p786432_tagentic_cc": 66666.7
  },
+ "PF.0": {
+  "resumed_tok_s_p1024000_private_tagentic_cc": 70736.8,
+  "resumed_tok_s_p1024000_tagentic_cc": 65614.3,
+  "resumed_tok_s_p51200_private_tagentic_cc": 89105.0,
+  "resumed_tok_s_p51200_tagentic_cc": 86061.9,
+  "steady_tok_s_p1024000_private_tagentic_cc": 73405.0,
+  "steady_tok_s_p1024000_tagentic_cc": 68724.8,
+  "steady_tok_s_p51200_private_tagentic_cc": 91633.1,
+  "steady_tok_s_p51200_tagentic_cc": 87708.8
+ },
  "PK.1": {
   "selftest_failed": 0,
   "selftest_passed": 13

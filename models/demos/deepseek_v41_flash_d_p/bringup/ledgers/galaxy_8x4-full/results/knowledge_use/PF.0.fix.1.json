@@ -1,0 +1,60 @@
+{
+ "used": [
+  {
+   "id": "DS41-481",
+   "how": "the single ladder's served entry (SKIP_ENTRY=served, default) runs runtime.prefill_chunk over slot 0 instead of a private new_state",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-359",
+   "how": "the served entry puts model.state back after each prefill_chunk, and the private run sets model.state to its own state first",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-482",
+   "how": "the served slot has a real slot's capacity (deployment context in whole chunks), so sparse_sdpa reads the capacity-sized history buffer as served",
+   "traced": false,
+   "cited": true
+  }
+ ],
+ "contradicted": [],
+ "missing": [],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "test-only change; no padding or kernel workaround"
+  },
+  {
+   "id": "OV-114",
+   "answer": "n/a",
+   "evidence": "PF.0 is the single-path ladder (test_skip_positions); no packed ladder run or table"
+  },
+  {
+   "id": "OV-115",
+   "answer": "done",
+   "evidence": "both entries measure and report steady and resumed at 51200 and 1024000 (results/PF.0_report.md)"
+  }
+ ],
+ "cited_only": [],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "PF.0",
+  "role": "fix",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-03T21:50:52",
+  "head": "5e53c6d494e",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PF.0.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PF.0_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/PF.0.fix.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_skip_positions.py"
+  ]
+ }
+}

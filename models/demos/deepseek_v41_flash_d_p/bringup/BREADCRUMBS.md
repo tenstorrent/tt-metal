@@ -2611,3 +2611,24 @@
     (cProfile: ttnn dispatch and sync rose). Open.
 - Per-chunk values touched (rule 20): none (no model code changed).
 - Re-run: see the report's "Re-run" (PL.3's packed env + PK1_* vars, submitted to the resident runner).
+
+## PF.0 (fix role, OWNER 2026-12-03, PK.1 fix 8): the single ladder measures the serving entry
+
+- tests/test_skip_positions.py gained SKIP_ENTRY: served (default), private, or both.
+  - served: runtime.prefill_chunk over slot 0 of the adapter's runtime. The slot is a real slot's capacity (deploy in
+    whole chunks). The engine payload is made before the clock. No D2H ack.
+  - private: today's private new_state(p + chunk). Its metrics carry a `_private` suffix.
+  - both: served then private, in one load. It also records `skip_entry_diff`.
+  - Test change only. Report: results/PF.0_report.md.
+- DS41-481 is why the default changed. DS41-359 is why the private run now sets `model.state = state` itself and the
+  served call puts model.state back.
+- The runtime and the KV cache are built when SKIP_ENTRY needs served even with LADDER_SERVING=0. The cache has 1 slot
+  then, and 1 + SPLIT_RUNS with the serving column. The private state is allocated only for the private entry, or for
+  PB.9C's host split at SPLIT_POS.
+- serving_extra_ms_p<p> is now measured over the first entry's steady wall: the D2H ack's cost under served.
+- Gate check: PASS, 527 s, model loaded once. Served is +3..9 ms wall and +1.8..3.8 ms device over private, as PK.1
+  found.
+- Needs the full 21-layer load because the gate unit is the whole chunk at 51k / 1M. It ran once.
+- Per-chunk values (rule 20): none changed. The test passes the chunk start, end and global_write_start to
+  prefill_chunk as the engine does.
+- Re-run: `gate PF.0 --check` (the spec above), or the gate env with SKIP_ENTRY=served|private|both.
