@@ -159,7 +159,11 @@ def test_ack_sink_apis():
     assert s.chunk_done(range(40), 1, 0, 5120, 7) == 40 and got == [(L, 7) for L in range(40)]
     obj = ObjSink()
     s.set_sink(obj)
+    assert s.records == 0  # (counts THEIR sink's records only: the ack bridge's flush target)
     assert s.chunk_done(range(40), 1, 0, 5120, 7) == 40 and obj.calls == [(L, L + 1, 1, 0, 5120) for L in range(40)]
+    assert s.chunk_done(range(40), 1, 5120, 5120, 8) == 40 and s.records == 80
+    s.set_sink(ObjSink())
+    assert s.records == 0
     ch = Chan()
     s.set_channel(ch)
     assert s.chunk_done(range(40), 1, 0, 5120, 7) == 40 and ch.n == 40

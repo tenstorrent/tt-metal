@@ -449,6 +449,41 @@ class AckBridge:
                 self._logged_retired = self.seq.retired
             return n
 
+    def flush(self, records: int, timeout_s: float | None = None) -> float:
+        """Pump on the CALLER's thread until ``records`` records (the shim's sink count) have been taken from the ring and
+        no chunk is open, i.e. every ack the runner has produced is in the counter; returns the seconds it waited.
+
+        The shim calls it after each chunk's acks, BEFORE the runner reads the next chunk. That read (THEIR
+        prefill_runner._socket_next -> _decode_metadata -> ttnn.to_torch) blocks inside ttnn WITH the GIL held until
+        tt-d-gen pushes the next chunk, so the daemon thread cannot run while the runner waits -- and tt-d-gen may not push
+        until this chunk's acks are in: a deadlock (DS41F-0183, T5 AgentX C20 2026-12-03: after two EMPTY chunks back to
+        back at 08:44:57 the second's 40 records sat in the scheduler ring for 77 min, enqueue 40320 / dequeue 40280, the
+        counter at 40280; py-spy: MainThread active+gil in to_torch, dnij-ack-bridge waiting for the GIL after its sleep).
+        The router that forwards the records is a C++ thread, so they arrive while the caller holds the GIL.
+
+        ``timeout_s`` (default ``stall_warn_s``): a record that never comes is logged and the call returns (the thread
+        keeps trying; tt-d-gen's health_stall_ms fails the request) -- it does not hang the runner. A bridge failure is
+        re-raised as ``check()`` does."""
+        t0 = time.monotonic()
+        deadline = t0 + (self.stall_warn_s if timeout_s is None else float(timeout_s))
+        while True:
+            self.check()
+            try:
+                self.pump()
+            except AckProtocolError:
+                self.check()  # the runner's RuntimeError
+                raise
+            if self.seq.records >= records and not self.seq.open_chunks:
+                return time.monotonic() - t0
+            if time.monotonic() >= deadline:
+                logger.error(
+                    f"[ack-bridge] flush: {self.seq.records} of {records} records after {time.monotonic() - t0:.1f} s, "
+                    f"open {self.seq.snapshot()}, ring (enqueue, dequeue) {self.ring.positions()}; returning (the thread "
+                    "keeps polling)"
+                )
+                return time.monotonic() - t0
+            time.sleep(self.poll_s)
+
     def _watch_stall(self) -> None:
         if not self.seq.open_chunks or time.monotonic() - self.seq.last_progress < self.stall_warn_s:
             return

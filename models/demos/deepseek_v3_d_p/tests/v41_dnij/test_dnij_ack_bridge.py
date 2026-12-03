@@ -444,6 +444,45 @@ def test_threaded_bridge_and_teardown(names):
         ring.shutdown()
 
 
+def test_flush_drains_on_the_callers_thread(names):
+    """flush(): no thread at all (the serving wedge: the runner's main thread holds the GIL), the caller pumps until every
+    record its sink wrote is acked; a flush with nothing pending returns at once."""
+    rig = Rig(names)
+    try:
+        assert rig.bridge.flush(0) < 0.05
+        a = rig.dgen.submit(0, 0, 0)  # an EMPTY chunk, then the same key again (T5's two back-to-back EMPTY chunks)
+        for layer in range(L):
+            rig.emit(a, layer, layer + 1)
+        rig.bridge.flush(L)
+        rig.dgen.poll()
+        assert rig.dgen.acked == L and rig.bridge.seq.open_chunks == 0
+        b = rig.dgen.submit(0, 0, 0)
+        for layer in range(L):
+            rig.emit(b, layer, layer + 1)
+        rig.bridge.flush(2 * L)
+        rig.dgen.poll()
+        assert rig.dgen.acked == 2 * L and rig.dgen.head == 2
+    finally:
+        rig.close()
+
+
+def test_flush_times_out_instead_of_hanging(names):
+    """A record that never comes: flush logs and returns after its timeout (the runner keeps serving; tt-d-gen's
+    health_stall_ms fails the request); the records that do come later are still acked."""
+    rig = Rig(names)
+    try:
+        a = rig.dgen.submit(3, 0, 5120)
+        t = rig.bridge.flush(L, timeout_s=0.05)
+        assert 0.05 <= t < 2 and rig.bridge.counter.injected == 0
+        for layer in range(L):
+            rig.emit(a, layer, layer + 1)
+        rig.bridge.flush(L, timeout_s=0.05)
+        rig.dgen.poll()
+        assert rig.dgen.acked == L
+    finally:
+        rig.close()
+
+
 def test_stale_counter_is_replaced(names):
     """A counter left by a prior run (junk values) is unlinked; the fresh one reads clean with nothing pending."""
     name = names("ctr")
@@ -613,6 +652,31 @@ def test_shim_wiring_in_their_runner_topology(plain, names, monkeypatch):
         assert not os.path.exists("/dev/shm" + os.environ[ab.ENV_COUNTER])
         assert shim.ack_bridge.stats()["records"] == len(words) * L
         shim.stop_ack_bridge()  # (atexit calls it again)
+    finally:
+        top.close()
+
+
+def test_shim_acks_land_before_the_next_read_without_the_thread(plain, names, monkeypatch):
+    """The T5 wedge (DS41F-0183, 2026-12-03 08:44:57): the bridge thread never gets to run (THEIR runner's next-chunk read
+    blocks in ttnn holding the GIL), here by not starting it. Every chunk's 40 acks must be in the counter when
+    prefill_chunk returns -- a burst, then two declined EMPTY chunks back to back (the wedge's c=1006 / c=1007) -- with
+    the router forwarding on its own thread as their C++ router does. Before the flush: 0 acks, tt-d-gen waits forever.
+    """
+    from test_dnij_port_t0 import burst_words, make_shim
+
+    monkeypatch.setattr(ab.AckBridge, "start", lambda self: self)  # no daemon thread
+    shim, inner, kv, _ = make_shim("exact", users=2, max_seq=4 * 5120)
+    top = TheirTopology(shim, names, monkeypatch)
+    try:
+        assert shim.ack_bridge._thread is None
+        S, words = burst_words(1, 2 * 5120 + 700)
+        empty = 0 | prefix_reuse.MARKED_FLAG | prefix_reuse.LAST_CHUNK_FLAG
+        words = words + [(empty, 0, 0), (empty, 0, 0)]
+        for j, (w, s, e) in enumerate(words):
+            top.chunk(kv, j, w, s, e)
+            top.dgen.poll()  # no waiting: the acks are in before the runner would read the next chunk
+            assert top.dgen.acked == (j + 1) * L, f"chunk {j} {(w, s, e)}: {top.dgen.acked} acks"
+        assert shim.chunks == {"computed": len(words) - 2, "empty": 2}
     finally:
         top.close()
 

@@ -167,8 +167,12 @@ class AckSink:
 
     def __init__(self):
         self._fn = self._obj = self._chan = None
+        self.records = (
+            0  # layers_completed calls into THEIR sink = records in their ring (the ack bridge's flush target)
+        )
 
     def set_sink(self, sink) -> None:
+        self.records = 0
         if hasattr(sink, "layers_completed"):
             self._fn, self._obj, self._chan = None, sink, None
         elif callable(sink):
@@ -191,6 +195,7 @@ class AckSink:
                 self._fn(int(g), int(request_id))
             elif self._obj is not None:
                 self._obj.layers_completed(int(g), int(g) + 1, int(slot), int(start), int(end))
+                self.records += 1
             elif self._chan is not None:
                 self._chan.inject(1)
             else:
@@ -311,8 +316,11 @@ class DnijPortRuntime:
         if self.ack_bridge is not None:
             self.ack_bridge.stop()
 
-    def _check_ack_bridge(self) -> None:
+    def _flush_ack_bridge(self) -> None:
+        """Every ack so far into tt-d-gen's counter before the runner reads the next chunk (ack_bridge.AckBridge.flush:
+        that read holds the GIL, so the bridge thread alone deadlocks -- T5 2026-12-03)."""
         if self.ack_bridge is not None:
+            self.ack_bridge.flush(self.acks.records)
             self.ack_bridge.check()
 
     def set_layer_ack_channel(self, channel) -> None:
@@ -416,7 +424,7 @@ class DnijPortRuntime:
             t2 = time.time()
             self._publish_reuse(slot)  # before the acks: tt-d-gen reads it once the last chunk's acks are in
             n = self.acks.chunk_done(self._ack_layers(), slot, start, end, int(request_id))
-            self._check_ack_bridge()
+            self._flush_ack_bridge()
             self.chunks["computed"] += 1
             logger.info(
                 f"[dnij port] chunk [{start}, {end}) slot {slot} last={last} burst_last={burst_last} in "
@@ -437,7 +445,7 @@ class DnijPortRuntime:
         if input_tensor is not None and not isinstance(input_tensor, list):
             ttnn.deallocate(input_tensor)  # (the chunk's H2D ids: a fresh tensor per chunk)
         n = self.acks.chunk_done(self._ack_layers(), slot, start, start, request_id)
-        self._check_ack_bridge()
+        self._flush_ack_bridge()
         self.chunks["empty"] += 1
         logger.info(f"[dnij port] chunk [{start}, {start}) slot {slot} EMPTY (declined before compute): {n} acks only")
         return None
