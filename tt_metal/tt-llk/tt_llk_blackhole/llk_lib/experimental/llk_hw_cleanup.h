@@ -71,7 +71,7 @@ inline void start()
 
     // Waits for the thread to go idle, which includes any MOP still being expanded; a separate
     // mop_expander_idle() adds nothing. The drain must precede the mailbox write below, a RISC store that
-    // no Tensix-side wait can order: tensix_sync().
+    // no Tensix-side wait can order.
     hal::sync::wait::thread_idle();
 
     if constexpr (thread_id == ThreadId::UnpackThreadId)
@@ -116,7 +116,7 @@ inline void finish()
 
     // Do not hand off while buffered MOP / Tensix config work could overlap the
     // next owner (or the caller's return into the next MicroOp). thread_idle() waits for
-    // the thread to go idle, MOPs still being expanded included: tensix_sync().
+    // the thread to go idle, MOPs still being expanded included.
     hal::sync::wait::thread_idle();
 
     if constexpr (thread_id == ThreadId::UnpackThreadId)
