@@ -178,7 +178,7 @@ HyperFlow 1.10 to 1.13-1.15. Luma on ltx-rt: HyperFlow 0.859 x + 13.8, LightX2V 
   #7051 ends 12-16). The scratch `home/` is removed. A rerun needs SIZING.json moved aside and LIMIT_S
   (sizing1185.py l.20) raised in a copy: the chain refuses to start while SIZING.json says stop.
 - Proposed, not started (a follow-up in the hand-off; needs a word on the 12 h cap): finish the same pair from the
-  forward on disk (13 to 17 h more on shared cores), then 39-frame device twins from the saved start noise. A smaller
+  forward on disk (15 to 17 h more on shared cores, 11.4 to 14.1 h alone), then 39-frame device twins from the saved start noise. A smaller
   size is the weaker choice: at 448x256 the pair read level on CPU and device (#1124), the gap comes with size.
 - Obligations o413 and o440: a milestone receipt each (the sizing), which leaves them open: the CPU comparison at
   1344x768 does not exist.
