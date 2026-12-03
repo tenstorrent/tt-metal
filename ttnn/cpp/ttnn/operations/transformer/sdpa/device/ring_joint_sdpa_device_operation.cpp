@@ -411,6 +411,7 @@ void validate_dynamic_local_n(const RingJointSDPAParams& args, const RingJointSD
     // Balanced causal compiles the zigzag parity and the straddle chunk per length.
     TT_FATAL(!args.is_balanced && !args.is_cross, "dynamic_local_n does not support balanced or cross attention");
     TT_FATAL(!has_joint_tensors, "dynamic_local_n does not support joint tensors");
+    TT_FATAL(!args.v_heads_in_row, "dynamic_local_n is not supported with v_heads_in_row");
     TT_FATAL(
         tensor_args.input_v.has_value() && !tensor_args.has_latent_v() && !tensor_args.attention_sink.has_value(),
         "dynamic_local_n requires a separate V tensor and no attention sink");
@@ -434,7 +435,6 @@ void validate_dynamic_local_n(const RingJointSDPAParams& args, const RingJointSD
         q_shape[1],
         k_shape[1],
         v_shape[1]);
-    TT_FATAL(!args.v_heads_in_row, "dynamic_local_n is not supported with v_heads_in_row");
     // The per-chip length word and the output allocation both follow the logical rows, so rows padded beyond
     // them would be computed and written past the output.
     TT_FATAL(
