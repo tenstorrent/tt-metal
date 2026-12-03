@@ -76,6 +76,7 @@ def test_rs_trace_race(mesh_device, monkeypatch):
     x0 = ttnn.from_torch(
         torch.randn(1, 1, S, H) * 0.5, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=mapper
     )
+
     # wa column-sharded and wb row-sharded over TP (the MLP's w1 / w2 split): the four wb partials need the reduce
     def weight(shape, dim):
         return ttnn.from_torch(

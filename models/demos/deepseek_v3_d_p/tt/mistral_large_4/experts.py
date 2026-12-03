@@ -29,9 +29,8 @@ from pathlib import Path
 import torch
 
 import ttnn
-from models.demos.deepseek_v3_d_p.tt.mistral_large_4 import sub_device, tp_gather
+from models.demos.deepseek_v3_d_p.tt.mistral_large_4 import sub_device, tp_gather, tp_reduce
 from models.demos.deepseek_v3_d_p.tt.mistral_large_4.layout import SP_AXIS, TP_AXIS
-from models.demos.deepseek_v3_d_p.tt.mistral_large_4 import tp_reduce
 from models.demos.deepseek_v3_d_p.tt.mistral_large_4.settings import settings
 
 

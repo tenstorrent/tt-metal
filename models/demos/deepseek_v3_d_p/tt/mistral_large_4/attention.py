@@ -39,7 +39,7 @@ pasted as on the owning layer (ATTN_CHUNK_KV).
 import torch
 
 import ttnn
-from models.demos.deepseek_v3_d_p.tt.mistral_large_4 import mm_configs, seqbuf
+from models.demos.deepseek_v3_d_p.tt.mistral_large_4 import mm_configs, seqbuf, tp_reduce
 from models.demos.deepseek_v3_d_p.tt.mistral_large_4.layout import SP_AXIS, TP_AXIS
 from models.demos.deepseek_v3_d_p.tt.mistral_large_4.rope import (
     IndexedTables,
@@ -49,7 +49,6 @@ from models.demos.deepseek_v3_d_p.tt.mistral_large_4.rope import (
     rope_tables,
     select_split,
 )
-from models.demos.deepseek_v3_d_p.tt.mistral_large_4 import tp_reduce
 from models.demos.deepseek_v3_d_p.tt.mistral_large_4.settings import settings
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import init_kvpe_cache
 
