@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// g6_typecast native-shard handshake — regime R4 `shard_resident` (Refinement 6).
+// g6_typecast native-shard handshake — regime R7 `shard_resident` (Refinement 6).
 // Input and output shards are resident in this core's L1 and back cb_input_tiles / cb_output_tiles directly
 // (cb_descriptor_from_sharded_tensor: zero copy, no NoC traffic). The dataflow side only publishes the resident input
 // shard to compute (one reserve / push of the whole shard: the shard IS the block) and waits for compute to finish

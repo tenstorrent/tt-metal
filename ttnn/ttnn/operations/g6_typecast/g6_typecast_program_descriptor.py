@@ -61,11 +61,11 @@ RM_WRITE_GRANULE = 0
 # R2 bank stagger (Refinement 5): core k issues its bank runs starting at run k * RM_RUN_STAGGER (0 = every core
 # starts at its block's first row). Measured null (F317 360 -> 355 us, F322 1489 -> 1493 us: within noise), so 0.
 RM_RUN_STAGGER = 0
-# R3 `rm_page_stream` (Refinement 6): pages per block (single source; clamped to the L1 grant in plan_page_blocks).
+# R6 `rm_page_stream` (Refinement 6): pages per block (single source; clamped to the L1 grant in plan_page_blocks).
 RM_PAGE_BLOCK_PAGES = 4
-# R3: pseudo-tiles per unit slot at most (a longer page is split into chunks of this many pseudo-tiles).
+# R6: pseudo-tiles per unit slot at most (a longer page is split into chunks of this many pseudo-tiles).
 RM_PAGE_CHUNK_TILES = 8
-# R3: CB budget per core when the input or output lives in L1 (see _create_page_program_descriptor).
+# R6: CB budget per core when the input or output lives in L1 (see _create_page_program_descriptor).
 RM_PAGE_L1_CB_BYTES = 48 * 1024
 L1_OP_BUDGET_BYTES = 1347776
 L1_SLACK_BYTES = 65536
@@ -232,7 +232,7 @@ def _interleaved_same(input_tensor, output_tensor):
 
 
 def _shard_resident(input_tensor, output_tensor):
-    """R4 applies: TILE, both tensors 2D-sharded in L1 with the same shard spec (the shard is the per-core block)."""
+    """R7 applies: TILE, both tensors 2D-sharded in L1 with the same shard spec (the shard is the per-core block)."""
     mi, mo = input_tensor.memory_config(), output_tensor.memory_config()
     if input_tensor.layout != ttnn.TILE_LAYOUT or not mi.is_sharded() or not mo.is_sharded():
         return False
@@ -248,7 +248,7 @@ def _shard_resident(input_tensor, output_tensor):
 
 def _rm_row_fits(input_tensor, output_tensor):
     """R2 stages whole rows (one row = at least one staging slot per direction plus its pseudo-tiles); a row longer
-    than the L1 grant allows goes to R3, which splits a page into chunks."""
+    than the L1 grant allows goes to R6, which splits a page into chunks."""
     values = tuple(input_tensor.shape)[-1] if len(input_tensor.shape) else 1
     tiles = _div_up(values, PSEUDO_TILE_VALUES)
     cost = STAGING_DEPTH * (input_tensor.buffer_aligned_page_size() + output_tensor.buffer_aligned_page_size())
@@ -261,7 +261,7 @@ def bit_identical(in_dtype, out_dtype):
 
 
 def create_program_descriptor(input_tensor, output_tensor, sub_core_grids=None):
-    """Regime selection (host-checkable): R0 pure_copy, R4 shard_resident, R2 / R3 ROW_MAJOR, R1 TILE."""
+    """Regime selection (host-checkable): R0 pure_copy, R7 shard_resident, R2 / R6 ROW_MAJOR, R1 TILE."""
     production = sub_core_grids is None and _interleaved_same(input_tensor, output_tensor)
     if production and bit_identical(input_tensor.dtype, output_tensor.dtype):
         return _create_copy_program_descriptor(input_tensor, output_tensor)
@@ -936,7 +936,7 @@ def _create_copy_program_descriptor(input_tensor, output_tensor):
 
 
 def plan_page_blocks(core_pages_max, slot_tiles, in_tile_bytes, out_tile_bytes, budget):
-    """R3 block plan -> (block_pages, effective_depth): pages per block capped by RM_PAGE_BLOCK_PAGES (single source),
+    """R6 block plan -> (block_pages, effective_depth): pages per block capped by RM_PAGE_BLOCK_PAGES (single source),
     clamped to the CB budget."""
     block = max(1, min(core_pages_max, RM_PAGE_BLOCK_PAGES))
     while True:
@@ -947,7 +947,7 @@ def plan_page_blocks(core_pages_max, slot_tiles, in_tile_bytes, out_tile_bytes, 
 
 
 def _create_page_program_descriptor(input_tensor, output_tensor, sub_core_grids=None):
-    """Regime R3 `rm_page_stream` (Refinement 6): ROW_MAJOR in any placement R2 does not take (sharded / ND-sharded,
+    """Regime R6 `rm_page_stream` (Refinement 6): ROW_MAJOR in any placement R2 does not take (sharded / ND-sharded,
     a placement change, sub_core_grids). One page (a row, or a shard-width piece of a row) per slot of
     ceil(values / 1024) pseudo-tiles; contiguous page ranges over the core pool; TensorAccessor on both sides."""
     device = input_tensor.device()
@@ -1051,7 +1051,7 @@ def _create_page_program_descriptor(input_tensor, output_tensor, sub_core_grids=
 
 
 def _create_shard_program_descriptor(input_tensor, output_tensor):
-    """Regime R4 `shard_resident` (Refinement 6): TILE, input and output 2D-sharded in L1 with one shard spec. Both CBs
+    """Regime R7 `shard_resident` (Refinement 6): TILE, input and output 2D-sharded in L1 with one shard spec. Both CBs
     are backed by the resident shards (zero copy); the shard is the per-core block: compute converts it in one block
     from cb_input_tiles straight into the output shard. No NoC traffic."""
     in_dtype, out_dtype = input_tensor.dtype, output_tensor.dtype

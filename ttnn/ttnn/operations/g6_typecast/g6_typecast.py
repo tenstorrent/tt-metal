@@ -10,7 +10,7 @@ ROW_MAJOR rows gathered by bank runs, converted as dense 1024-value pseudo-tiles
 `pure_copy` (Perf 1): the bit-identical arms uint32<->int32 in either layout are a byte copy with no compute
 kernel — whole pages over cores, or one page split in 64 B-aligned chunks over cores placed by DRAM bank).
 Refinement 6 (no native fallback): every call form ttnn.typecast takes — every dtype pair the typecast LLK has an arm
-for, sharded / ND-sharded / DRAM / L1 placements (R4 `shard_resident` zero-copy on a resident 2D shard, R3
+for, sharded / ND-sharded / DRAM / L1 placements (R7 `shard_resident` zero-copy on a resident 2D shard, R6
 `rm_page_stream` for ROW_MAJOR placements R2 does not take, R1 through the TensorAccessor for the rest), memory_config,
 output_tensor, sub_core_grids, the (input_dtype, output_dtype) positional form, any rank, and host tensors (converted
 on the host, as ttnn does: no device program).

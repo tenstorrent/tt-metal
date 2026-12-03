@@ -95,3 +95,23 @@ Data-movement budget unchanged: input ×1, output ×1, one NoC transaction per b
 - `READ_INFLIGHT` (default 1) is clamped to `effective_depth`: a block in flight owns a CB slot that was already in
   the ledger, so the trid window adds no L1.
 - Data-movement budget unchanged: input ×1, output ×1, no cross-core traffic.
+
+## Refinement 6 — every ttnn.typecast call form (regimes R6 `rm_page_stream`, R7 `shard_resident`)
+
+| CB | Capacity (pages) | Live set | Axis accounting | Page format | Producer | Consumer | Lifetime | Shares with / why not |
+|----|------------------|----------|-----------------|-------------|----------|----------|----------|-----------------------|
+| R6 `cb_input_tiles` | `effective_depth · block_pages · slot_tiles` pseudo-tiles | same | `{page: spans → block_pages · effective_depth (RM_PAGE_BLOCK_PAGES, clamped to the budget), value-in-page: spans → slot_tiles · 1024 (RM_PAGE_CHUNK_TILES; longer pages split into chunks)}` | input dtype (int8 → UInt8 CB), 1024 values per pseudo-tile | page reader | compute | whole kernel, streaming | cannot share with the output CB: concurrent lifetimes, formats differ |
+| R6 `cb_output_tiles` | same as input | same | same | output dtype (int8 → UInt8 CB) | compute | page writer | whole kernel, streaming | as above |
+| R7 `cb_input_tiles` | `shard_tiles` | `shard_tiles` | `{tile: the whole resident shard (the shard IS the block)}` | input dtype; **backed by the input shard** (`cb_descriptor_from_sharded_tensor`, zero copy) | shard publisher (push only) | compute | whole kernel | is the input tensor's own L1 — no allocation |
+| R7 `cb_output_tiles` | `shard_tiles` | `shard_tiles` | as input | output dtype; **backed by the output shard** | compute (packs in place into the output) | shard sink (wait only) | whole kernel | is the output tensor's own L1 — no allocation |
+
+Budget notes:
+- R6 CB budget = the L1 grant, or `RM_PAGE_L1_CB_BYTES` (48 KB) when either tensor lives in L1: an L1 page of a long row
+  (e.g. `[1,1,320032]` int32, 1.28 MB) fills most of the bank it sits on, and the CBs of that bank's core must fit
+  under it (measured: 147 KB of CBs collided; 48 KB fits, as does stock).
+- R7 allocates no CB memory at all: both CBs alias the tensors' shards. R1 on a sharded / ND-sharded / DRAM-sharded or
+  placement-changing call keeps the R1 rows above (TensorAccessor on both sides).
+
+Data-movement budget (new regimes): R7 — 0 NoC bytes (input and output cross no NoC; each tensor is read / written once
+in L1 by unpack / pack). R6 — each tensor crosses its memory once (page reads / page writes; a page lands in its own
+slot, so a short sharded page costs one transaction for few bytes — these placements are not production paths).

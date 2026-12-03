@@ -1,1 +1,2 @@
 {"event":"test_run","status":"pass","test":"ttnn eltwise typecast files via tests.plugins.g6_typecast_shim","detail":"1465 calls answered, 0 refused; fixed uint16->16-bit-float (16-bit DEST) and ND-sharded RM page count","ts":"2026-12-03T17:37:15+01:00"}
+{"event":"test_run","status":"pass","test":"golden 71/71, replay 49/49, shim 0 refusals","detail":"refinement 6 complete","ts":"2026-12-03T17:58:07+01:00"}

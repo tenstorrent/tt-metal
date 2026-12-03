@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// g6_typecast page-stream writer (BRISC / NoC1) — regime R3 `rm_page_stream` (Refinement 6), the reader's twin:
+// g6_typecast page-stream writer (BRISC / NoC1) — regime R6 `rm_page_stream` (Refinement 6), the reader's twin:
 // per block of `block_pages` pages, wait block_pages * slot_tiles converted pseudo-tiles, write the leading page_bytes
 // of each slot to its output page (TensorAccessor: any placement), flush, release the block; one barrier at exit.
 

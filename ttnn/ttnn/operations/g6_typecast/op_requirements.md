@@ -7,8 +7,8 @@
 - **PyTorch Reference**: `torch.Tensor.to(torch_dtype(dtype))` (`eval/golden_tests/g6_typecast/helpers.py::pytorch_g6_typecast`;
   bfloat8_b: exact float32 values, rendered by the host quantizer for grading).
 - **Import Path**: `from ttnn.operations.g6_typecast import g6_typecast`
-- **Function Signature**: `g6_typecast(input_tensor: ttnn.Tensor, dtype: ttnn.DataType, *, sub_core_grids: ttnn.CoreRangeSet | None = None) -> ttnn.Tensor`
-  (output keeps the input's shape, layout and interleaved memory config; one device program per call).
+- **Function Signature**: `g6_typecast(input_tensor, dtype | (input_dtype, output_dtype), *, dtype=None, memory_config=None, output_tensor=None, sub_core_grids=None) -> ttnn.Tensor`
+  (ttnn.typecast's forms, Refinement 6; output keeps the input's shape and layout, placement = memory_config or the input's; one device program per device call, host tensors convert on the host).
 
 ## Phases
 
@@ -173,7 +173,7 @@ Q2218 stayed flat at 7.7-7.9 us; the knob sweep (block 2/3/5/10, depth 3) was no
 Q2232 (32 tiles) is below the 32-tile measurement floor and was not targeted.
 Next to try: write-side DRAM efficiency for F322 (multiple NoC endpoints per DRAM bank, or a writer on both NoCs). It was not tried because the NoC estimator is not built in this checkout and the stagger and posted-write probes showed no sensitivity to issue order.
 
-### [ ] Refinement 6 — g6_typecast answers every ttnn.typecast call itself (no native fallback)
+### [x] Refinement 6 — g6_typecast answers every ttnn.typecast call itself (no native fallback)
 
 **Type**: feature
 
@@ -187,3 +187,5 @@ Next to try: write-side DRAM efficiency for F322 (multiple NoC endpoints per DRA
 - The module has no fallback: `grep -n "ttnn\.typecast(" ttnn/ttnn/operations/g6_typecast/*.py` finds no call of the native op, and `NATIVE_FALLBACK` is gone.
 - ttnn's own unit tests that call `ttnn.typecast` pass with the shim that switches `ttnn.typecast` to `g6_typecast` and every call is answered by `g6_typecast` (the shim counts refusals; zero allowed).
 - The A/B against stock on the production scenarios shows no case that was faster before and is slower now; list the cases that tie or lose in the changelog.
+
+**Outcome**: no fallback; 0 refusals over 2 029 shimmed ttnn.typecast calls (the only raises are the two ttnn's tests expect); replay test 49/49, golden 71/71. New regimes R6 `rm_page_stream` (ROW_MAJOR non-production placements) and R7 `shard_resident` (zero-copy 2D shards). A/B: 57 of 65 production cases faster than stock; 8–10 decode-size cases (< 32 tiles, ~1 µs) tie or trail stock by 2–5 % on this chip, unchanged by this refinement (reverse-applied A/B), listed in the changelog.

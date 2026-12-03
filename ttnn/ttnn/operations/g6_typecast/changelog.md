@@ -458,3 +458,67 @@ Options measured, not graduated:
   - A call the op cannot take (refused before any program is built: dtype, layout, rank, placement or an argument this op does not have) runs ttnn's own `typecast` and returns what ttnn returns, so the op never takes fewer calls than ttnn. `FALLBACK_CALLS` counts them; `NATIVE_FALLBACK = False` gives back the strict contract (a refusal raises). The golden suites and the unit tests of this op set it to False (conftest fixture `_strict_no_native_fallback`).
   - The signature helpers are named `_sig_refuse` / `_sig_same_placement`, so they cannot shadow an op's own `_refuse`.
 - **Tests**: golden and unit suites unchanged in what they check (strict contract); ttnn's own unit tests run against the op through a shim: see the group 6 notes.
+
+## Refinement 6 — g6_typecast answers every ttnn.typecast call itself (no native fallback)
+- Date: 2026-12-03
+- What was done:
+  - **No fallback.** `NATIVE_FALLBACK`, `FALLBACK_CALLS`, `_prefer_native` and the `ttnn.typecast` call are gone; the public
+    `g6_typecast` is the strict entry point (`_g6_typecast_strict` is an alias). The frozen golden conftest still saves /
+    restores the old flag around every test, so the module answers a read of that one legacy name with `False` (module
+    `__getattr__`, no behaviour behind it). The unit-test conftest no longer touches it.
+  - **Argument forms** (as ttnn.typecast): `(x, dtype)`, `(x, dtype=...)`, `(x, input_dtype, output_dtype)` (a wrong
+    `input_dtype` raises, as ttnn does), `memory_config=` (output placement; a different memory layout kind raises, as
+    ttnn does), `output_tensor=` (written and returned; a dtype mismatch raises RuntimeError "dtype should match", as
+    ttnn), `sub_core_grids=` (the op runs on exactly those cores).
+  - **Host tensors**: converted on the host (truncate, then saturate to the integer range — ttnn's host semantics), no
+    device program. **Empty tensors**: output allocated, no program (ttnn skips the launch too).
+  - **dtypes**: SUPPORTED dtype / output_dtype = bf16, fp32, bfloat8_b, bfloat4_b, int32, uint32, uint16, uint8, int8,
+    fp8_e4m3; rank 1..8. Every integer / float pair runs ONE compute element (typecast_tile per pair; the custom int32→bf16
+    RNE element kept); bit-identical pairs (uint32↔int32, a dtype to itself) take the R0 byte copy when both tensors are
+    interleaved in one buffer type. int8 tensors sit in UInt8 CBs with the Int8 arm passed to compute as `G6_IN_DF` /
+    `G6_OUT_DF` (typecast.h's Wormhole/Blackhole convention). fp8_e4m3 (ROW_MAJOR-only) converts to / from bf16 / fp32 in the
+    unpacker / packer. Compute config: 32-bit DEST for any integer or fp8 side (fp8: program.cpp requires it), except
+    uint16 → bf16 / bfloat8_b / bfloat4_b, which needs 16-bit DEST (measured: 32-bit DEST is off by 2^16 on half the values;
+    16-bit DEST matches ttnn bit for bit). Block-float outputs mask the padding columns for 2- and 4-byte sources.
+  - **Placements**: new regime **R7 `shard_resident`** — TILE, input and output 2D-sharded in L1 with one shard spec: both CBs
+    are the resident shards (`cb_descriptor_from_sharded_tensor`), compute converts the shard in one block, zero NoC bytes.
+    New regime **R6 `rm_page_stream`** — ROW_MAJOR placements R2 does not take (sharded / ND-sharded / DRAM-sharded, a
+    placement change, sub_core_grids, rows too long for R2's staging): one page per slot of pseudo-tiles, long pages in
+    chunks (`RM_PAGE_CHUNK_TILES`), `RM_PAGE_BLOCK_PAGES` pages per block, CB budget `RM_PAGE_L1_CB_BYTES` when a tensor
+    is in L1. R1 takes every other TILE call through the TensorAccessor (sharded, ND-sharded, DRAM-sharded, placement
+    change, sub_core_grids via `split_over_cores`). Production calls (interleaved, same buffer type, no sub_core_grids) take
+    exactly the R0 / R1 / R1-split / R2 programs of Refinement 5 (device code unchanged for them).
+  - Program cache key: placements are keyed by (layout, buffer type) when interleaved, by the full memory config otherwise;
+    R7 descriptors are not cached (the CBs carry the tensors' buffers).
+  - Reused: R0/R1/R2 regimes and kernels, the compute chain, the R1 reader / writer (TensorAccessor). Added: page reader /
+    writer (R6), shard handshake kernel (R7), argument handling, host conversion, the refusal-counting shim
+    (`tests/plugins/g6_typecast_shim.py`, `-p tests.plugins.g6_typecast_shim`).
+- Accuracy achieved: bit-exact against ttnn.typecast for every integer destination and the bit-identical pairs; float
+  destinations within ttnn's own test tolerances (int32 → bf16 is rounded once by stock and twice — exactly as torch — here;
+  block floats within one quantization step). ttnn's own typecast tests pass with g6_typecast in place of ttnn.typecast.
+- ttnn's own tests through the shim (ttnn.typecast → g6_typecast, refusals counted, no fallback):
+  - test_eltwise_typecast / test_typecast_int / test_typecast_sharded / test_typecast_program_cache: 1465 calls, 0 refused
+    (real pass 653 passed, 452 skipped by ttnn itself); one later rerun counted 1 L1 OOM inside the precompile collect pass
+    (allocations accumulate across stashed bodies there), none in the real pass.
+  - every other test that calls ttnn.typecast (unary, math, binary_int32, ternary, mixed_dtype, tiebreak, conv3d,
+    comparison_mode, torch_conversion, copy, nightly copy_ops / layernorm / kda / sparse sdpa / generated bf8b unary /
+    dram_reads_large): 564 calls, every one answered; the only raises are the two the tests expect (mismatched
+    preallocated output dtype). Not run: the multi-device all_gather tests and the moe single-card helper (no mesh here).
+- Golden test progress: 71/71 (65 production cells + regression tests). Unit dir: 124 passed + 49 in the new replay test.
+- A/B against stock, 65 production scenarios (device kernel ns, BH chip3, in-process profiler, median of launches 2..5;
+  `bench_r6_ab.py`): 57 faster than stock (F322 1.193 ms vs 14.60 ms, F317 0.313 ms vs 3.645 ms, Q2185 16.7 vs 33.7 µs, P39
+  17.0 vs 26.0 µs, ...). Ties / losses, all < 32 tiles and about 1 µs: Q2194 1023–1039 vs 1003–1020, Q2197 938–997 vs
+  951–956, Q2198 937–960 vs 906–932, Q2200 1016–1023 vs 1010–1014, Q2203 ≈ 1234 vs 1236–1244, Q2206 1062–1064 vs 1062,
+  Q2207 974–984 vs 969–986, Q2212 1144–1159 vs 1116–1122, Q2221 1104–1127 vs 1080–1102, Q2232 1093–1118 vs 1066–1078.
+  **None of them changed with this refinement**: an A/B with this refinement's kernel edits reverse-applied measured the
+  same (Q2198 953 vs 959, Q2232 1093 vs 1110, Q2212 1144 vs 1156, all within the ±2 % band); Refinement 5's "65 of 65
+  faster" was measured with Tracy on chip1, and on this chip the decode-size bf16 → bf8b / fp32 casts sit at stock's time.
+- Issues encountered: uint16 → 16-bit floats needed 16-bit DEST; an ND-sharded ROW_MAJOR row with W not a multiple of the
+  shard width has ceil(W / shard_w) pages; a 1.28 MB L1 row page leaves too little L1 under it for 147 KB of CBs (R6 L1
+  budget); stock ttnn rejects sub_core_grids on ROW_MAJOR, fp8 has no torch conversion (the replay test reads fp8 back
+  through bf16).
+- Tests added: `test_g6_typecast_ttnn_calls.py` (48 call forms, one per refusal reason of ttnn_unit_test_refusals.md and
+  their dtype / placement variants, each compared with ttnn.typecast on the same input + a regime pin test);
+  `bench_r6_ab.py` (A/B bench, not collected); `tests/plugins/g6_typecast_shim.py`. Updated: test_g6_typecast.py /
+  test_g6_typecast_rm.py refusal tests (sub_core_grids, rank 5, uint32 → uint8 are supported now; the refusals left are
+  ttnn's own).

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// g6_typecast page-stream reader (NCRISC / NoC0) — regime R3 `rm_page_stream` (Refinement 6).
+// g6_typecast page-stream reader (NCRISC / NoC0) — regime R6 `rm_page_stream` (Refinement 6).
 // ROW_MAJOR tensors the bank-run regime R2 does not take: sharded / ND-sharded placements, an output placement that
 // differs from the input's, or a sub_core_grids core set. A page is one row (or one shard-width piece of a row); the
 // TensorAccessor resolves any placement. Each page lands at the start of its own slot of `slot_tiles` pseudo-tiles
