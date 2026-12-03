@@ -1,0 +1,228 @@
+ORDER o426: WHAT IS MET, WHAT IS OPEN (task #1263, written 12:33 PST 2026-12-03)
+
+Read of FastH3's records only. Nothing was rendered, measured, opened as a clip or
+changed in code. Every figure below is copied from the record named beside it.
+In every record an AI read stills, crops and measures; nobody watched a clip play.
+
+The order (message id 2385, 01:44 PST 12-02, chat c3897f6). User's words (verbatim):
+  'also re-render the alley scene with the person sitting to see if we can recover the
+  face detail and reduce the noisy flicker on the plants. compare with full h3. also,
+  mystic full looks very wrong. maybe because it's not meant for the full pipeline? try
+  to find a full variant of mystic or at least eros or sulphur3, so we have at least one
+  working finetune with full steps, but preferably all options should work with full
+  steps, if possible. We need the full version to have a quality baseline to compare
+  other variants against.'
+
+Names: Sulphur 3 = SulphurAI's Sulphur 3. ErosMax full = the 50-step files v1n (plain),
+v1nm (with Mystic 0.75), v1nm025 (with Mystic 0.25). Mystic = a LoRA (V5).
+Scenes: alley = text only, seed 6, 10 s, 1344x768. Hedgehog = start picture, seed 44,
+10 s, 1344x768.
+
+
+SHORT ANSWER
+
+  A (alley)            part met
+  B (baseline)         met: plain Sulphur 3 at 50 steps
+  M (Mystic full)      answered; no full-steps Mystic baseline exists
+  E (ErosMax full)     answered; soft by its own file, not a baseline
+  all options          not met, and no file or recipe found that would meet it
+  Recommendation       close o426 now (evidence line at the end)
+
+
+PART (a): the alley with the sitting person, re-rendered, beside base H3 full
+Status: PART MET.
+
+  Rendered (task #1143): ErosMax full with Mystic 0.25 (v1nm025) and plain ErosMax full
+  (v1n), each with the four matmul speed defaults on and off, and base H3 full, all at
+  50 steps from the same noise. Arms: A v1nm025 defaults on, B v1nm025 defaults off,
+  T v1nm025 on the landed head (same as B bit for bit), C v1n defaults on, D v1n
+  defaults off, E base H3 full.
+  Report: /home/smarton/fasth3/private/full-steps/VERDICT.txt (rule: RULE.txt, written
+  before the clips).
+
+  Face detail: recovered in part.
+    Before (A): smudged, no eyes. After the fix (B, T): eyes, nose and mouth, but
+    softer than base H3 full. Plain ErosMax full: C smudged at the eyes, D the cleanest
+    of the four, still softer than base H3 full. All four miss rule line 4; base H3
+    full is sharp.
+    The fix landed on ltx-rt at 11:05 PST 12-02:
+    https://github.com/tenstorrent/tt-metal/commit/4e1ea29b1714
+    (the 50-step ErosMax builds no longer use the four matmul speed defaults;
+    1.8 -> 2.3 s a forward).
+
+  Plant flicker: not decided.
+    Change per frame, plants / wall window (grey levels): A 4.05 / 4.95, B and T
+    4.95 / 5.83, C 3.67 / 5.50, D 5.18 / 6.11, base H3 full 8.45 / 5.05. Every ErosMax
+    arm is under the rule's limit, but the camera moves in this scene, so the record
+    says these numbers decide nothing. The difference video was not read.
+    Also: arms A-D put a scooter in front of the woman that base H3 full does not have.
+
+  Other alley clips at 50 steps:
+    Sulphur 3 (task #1140, read by task #1177,
+    /home/smarton/fasth3/private/sulphur3/t1177/READING.md): three sharp, clean clips
+    (tt-metal main, our tree with every change off, our tree with defaults), but three
+    different pictures of the same subject; faces about 20 px wide and smeared alike in
+    all three; 'the alley pair allows no call'.
+    Sulphur 3 + Mystic 0.25 (task #1123,
+    /home/smarton/fasth3/private/lightx2v-10eros/TABLE.txt): holds on the alley: face
+    with eyes, glasses, nose and mouth, plants with detail, no flicker seen on stills.
+
+  Chat told: yes. task #1143's result message of 11:15 PST 12-02 (run 4232) carries the
+  alley table; task #1177's (run 4334) and task #1140's (run 4284) carry the Sulphur 3
+  clip paths. The records hold no reply or notice numbers.
+
+  Missing: a verdict on the plant flicker in motion. No measure in the records can
+  give one on a moving camera, and nobody watched the pairs.
+
+
+PART (b): at least one finetune that works at full steps, as the quality baseline
+Status: MET, by plain Sulphur 3 at 50 steps.
+
+  task #1140: Sulphur 3 brought up; loader change on ltx-rt:
+    https://github.com/tenstorrent/tt-metal/commit/2e90730cfb74
+    Device against the authors'-code CPU reference at 448x256: 28.8 / 29.0 dB (base
+    H3's own twin: 21.07 dB).
+  task #1177: hedgehog at 50 steps: our tree with every change off looks the same as
+    tt-metal main; with tree defaults it cuts 10 frames early and is a little softer.
+  task #1123 (TABLE.txt, 10:25 PST 12-02): 'Plain Sulphur 3: the sharp one; it is the
+    full-steps baseline that exists.' Sharpness as a share of the start picture's at
+    frames 0 / 8 / 24: 0.95 / 1.01 / 1.00; cut at 4.75 s.
+  task #1239 (run 4579, 12-03;
+    /home/smarton/fasth3/private/sulphur3/tip-vs-main/TABLE-TVM.txt): the render of the
+    ltx-rt tip with every change off can serve as the baseline: same cut frame (114) as
+    tt-metal main, 26.24 dB against main before the cut (the older tree's clip: 25.81).
+  task #1259 (tt-project/t1259/MATMUL-DECISION.txt): the matmul-accuracy proposal adds
+    no picture over that baseline; the coordinator left the default as it is.
+
+  Limits the records name:
+    - task #1239 judged the hedgehog, seed 44, only; no VBench; one arm not rendered.
+    - its tip clip misses one line of its own rule (leaves window 0.209 against a limit
+      of 0.20; 0.131 without one event at frames 32-53).
+    - task #1188: at 448x256 the device does not give the same clip as the ComfyUI CPU
+      reference (hedgehog box 24.1 dB against 37.4 dB elsewhere); cause not found.
+      task #1214: undecided by its rule; small differences grow, no forward at fault.
+    - on the alley no pair of Sulphur 3 clips can be compared (three different pictures).
+
+  Chat told: yes. task #1123's result message of 20:15 PST 12-02 (run 4368): 'Plain
+  Sulphur 3 stays the full-steps baseline'. task #1259's message (run 4589) carries
+  task #1239's result. task #1239's own run 4579 sent no chat message.
+
+
+PART (c): Mystic at full steps: why it looks wrong; is there a full-steps build or recipe
+Status: ANSWERED. No full-steps Mystic baseline exists.
+
+  Why it looked wrong (task #1143): two causes.
+    1. Our four matmul speed defaults smudged the face and added change per frame.
+       Fixed (commit above). Hedgehog still windows, text / leaves: defaults on
+       0.191 / 0.177 (over the limit 0.176 / 0.146), defaults off 0.139 / 0.135.
+    2. The rest is softness of ErosMax full itself (part d); the Mystic fuse is not
+       the cause.
+  Mystic on plain Sulphur 3 at 50 steps (task #1123, TABLE.txt):
+    at 1.0: wrong picture on both scenes (alley a melted repeating texture; hedgehog
+      washed out, still windows 2.988 / 3.709 against 0.126 / 0.115). Read as too much
+      strength: an older Mystic card recommends 0.5-0.9; not checked against ComfyUI.
+    at 0.25: holds on the alley; misses on the hedgehog by a small margin (cut at
+      4.25 s against 4.75 s, mild blur; sharpness 0.89 / 0.88 / 0.89). 'The closest
+      Mystic stack to one', not named a baseline.
+  A full-steps build or recipe: none found. The card calls the 50-step file 'raw ...
+  for use with pika or other turbos' and gives no 50-step recipe (task #1143);
+  'No source names a 50-step or non-turbo recipe' (task #1166; its card-recipe cell
+  could not be run).
+
+  Chat told: yes (runs 4232 and 4368).
+  Not tried in the records: Mystic on Sulphur 3 at a strength between 0.25 and 1.0.
+
+
+PART (d): ErosMax at full steps
+Status: ANSWERED. It runs; it is soft; the softness is the file's own. Not a baseline.
+
+  50 steps, hedgehog, sharpness at frames 0 / 8 / 24 (task #1143): v1n defaults off
+    0.86 / 0.83 / 0.79, v1nm025 defaults off 0.84 / 0.78 / 0.74, base H3 full
+    1.16 / 1.26 / 1.22. Every ErosMax arm misses rule line 5.
+  ComfyUI CPU reference of v1n at 50 steps (task #1166; one seed, 448x256, 22 frames):
+    as soft as the device: 0.66, 0.65 against 0.66, 0.66 at frames 8 and 21; base H3
+    full 1.28, 1.31. Final latent PCC 0.99959.
+  20 and 30 steps (task #1183, blx04 job 307): both soft: 0.90 / 0.86 / 0.86 / 0.88 and
+    0.89 / 0.86 / 0.85 / 0.82 against base H3 full's 1.16 / 1.26 / 1.24 / 1.22. 'No
+    recipe named anywhere makes ErosMax full a sharp baseline.'
+  task #1159: the 6 s step-cache entries of the 50-step ErosMax builds stay (no push).
+
+  Chat told: yes (runs 4232, 4311 and 4335).
+
+
+PART (e): 'preferably all options should work with full steps, if possible'
+Status: NOT MET, and the records say it cannot be met with the files found.
+
+  Holds at full steps: base H3, plain Sulphur 3.
+  Does not: ErosMax full (soft, its own file), ErosMax full + Mystic (soft),
+  Sulphur 3 + Mystic 1.0 (wrong picture), Sulphur 3 + Mystic 0.25 (near miss).
+  No open task owns making them hold.
+
+
+THE TWO OPEN TASKS THE SPEC ASKS ABOUT
+
+  task #1181 (queued; writes under /home/smarton/fasth3/private/full-steps/): settles
+    the 6 s step-cache entry of the Mystic 0.75 build (v1nm): remove it, check it, or
+    leave it, by sulphur's answer to note 09ac454d0e73468e. It is a follow-up of
+    task #1159 and quotes this order's words, but it delivers none of the order's
+    parts. Housekeeping; o426 need not wait for it.
+  task #1261 (running): ErosMax full + Mystic 0.25 with LightX2V at 4 forwards. Its
+    spec names orders o408 and o423 only. Not this order's work.
+
+
+WHY THE LEDGER HOLDS o426 OPEN
+
+  The ledger line says: task #1123's hand-off is partial, 13 of 19 cells. The six
+  missing cells (erosmax-mystic-8-ex4, erosmax-mystic-4-ex4, erosmax-mystic-8-text,
+  erosmax-mystic-4-text, both-on-s3, sulphur-note) are low-step adapter rows of orders
+  o408 and o423, not full-steps work. task #1197 delivered all six (run 4570,
+  10:37 PST 12-03; note 6bdb2e5b8736f84d to sulphur at 10:46 PST 12-03).
+  task #1123's part of o426 (Mystic on Sulphur 3 at 50 steps) is done.
+  Milestones mystic-full-pair, mystic-full-pair-0600 and one-finetune-full:
+  task #1143 says it filed their receipts.
+
+
+RECOMMENDATION
+
+  Close o426 now. Evidence line:
+    'Plain Sulphur 3 at 50 steps is the working full-steps baseline (task #1239 run
+    4579, /home/smarton/fasth3/private/sulphur3/tip-vs-main/TABLE-TVM.txt; task #1123,
+    /home/smarton/fasth3/private/lightx2v-10eros/TABLE.txt). The alley was re-rendered
+    beside base H3 full and the face fix landed (task #1143,
+    https://github.com/tenstorrent/tt-metal/commit/4e1ea29b1714,
+    /home/smarton/fasth3/private/full-steps/VERDICT.txt). Mystic full and ErosMax full
+    are explained and are not baselines (task #1143, task #1166, task #1183,
+    task #1123). The cells task #1123 left were delivered by task #1197 (run 4570).'
+
+  What stays undone, each a choice for the user, none started:
+    1. Plant flicker on the alley: no verdict. Smallest step: the user watches the
+       alley pairs under /home/smarton/fasth3/private/full-steps/pages. No render.
+    2. All options at full steps: no file or recipe found. Smallest step if wanted:
+       Sulphur 3 + Mystic at one strength between 0.25 and 1.0 (the older card's
+       0.5-0.9), 50 steps, both scenes, same noise: two blx04 jobs. This is my
+       suggestion; no record proposes it.
+    3. The baseline rests on one scene and seed (hedgehog, 44) and on stills. Smallest
+       step: the user's look at the three hedgehog clips task #1239 names.
+
+
+WHERE RECORDS DISAGREE
+
+  1. task #1143's VERDICT.txt (11:07 PST 12-02) says no finetune is a full-steps
+     baseline and base H3 full is the one that looks right. task #1123 (10:25 PST
+     12-02) and task #1239 (12-03) name plain Sulphur 3. Not a real conflict:
+     task #1143 rendered only ErosMax and base H3, not Sulphur 3.
+  2. task #1239's rule puts its tip clip outside the band (leaves 0.209 against 0.20);
+     its conclusion still says the tip render can serve as the baseline.
+  3. task #1140 reads the device against the CPU reference as 28.8 / 29.0 dB;
+     task #1188 says the device does not give the same clip as the reference.
+  4. task #1140 lists the Sulphur 3 full-steps cells as missing; task #1177 says every
+     one of those rows already had a valid clip.
+  5. task #1143 says receipts are on o426 and its three milestones; task #1123 and
+     task #1188 say 'progress and no receipt'. The ledger still shows the order open.
+  6. ErosMax full, hedgehog sharpness at frames 0 / 8 / 24: task #1123's table has
+     0.79 / 0.76 / 0.72; task #1143's has 0.86 / 0.83 / 0.79 (defaults off) and
+     0.80 / 0.74 / 0.69 (defaults on). Different arms and scripts; both say soft.
+
+Not in the records: reply or notice numbers for the chat messages above; whether the
+coordinator took task #1183's 'no sharp ErosMax full' result to the user as a proposal
+with pairs (task #1183's own message did reach the chat).
