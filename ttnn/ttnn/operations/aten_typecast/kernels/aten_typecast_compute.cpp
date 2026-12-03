@@ -12,6 +12,9 @@
 // The selected recipe id is positional compile-time arg 2, chosen by the host's single (src, dst) -> recipe table
 // (aten_typecast_program_descriptor.py). The id of every recipe arrives as a named compile-time arg
 // "recipe_<name>" from that same module, so no id number is written here.
+//
+// The Refinement 2 elements (WrapInt, NonzeroFloat, NonzeroInt) are custom DEST-only chain elements in
+// aten_typecast_elements.hpp; that header states why no existing LLK API / helper element covers them.
 
 #include <cstdint>
 
@@ -19,6 +22,7 @@
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/chain.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/convenience.hpp"
+#include "aten_typecast_elements.hpp"
 
 namespace recipe {
 // identity in DEST; unpack / pack formats do the (exact) widening
@@ -31,6 +35,18 @@ constexpr uint32_t TRUNC = get_named_compile_time_arg_val("recipe_trunc");
 constexpr uint32_t I2F = get_named_compile_time_arg_val("recipe_i2f");
 // int32 -> f32 -> bf16: torch's two roundings (both to nearest even), two chain elements in one DEST group
 constexpr uint32_t I2F_RNE_BF16 = get_named_compile_time_arg_val("recipe_i2f_rne_bf16");
+// int32 -> int16 / int8 / uint8: two's-complement narrowing of the Int32 DEST value
+constexpr uint32_t WRAP16 = get_named_compile_time_arg_val("recipe_wrap16");
+constexpr uint32_t WRAP8 = get_named_compile_time_arg_val("recipe_wrap8");
+constexpr uint32_t WRAPU8 = get_named_compile_time_arg_val("recipe_wrapu8");
+// f32 / bf16 -> int16 / int8 / uint8: truncate toward zero (trunc), then narrow (wrap*)
+constexpr uint32_t TRUNC_WRAP16 = get_named_compile_time_arg_val("recipe_trunc_wrap16");
+constexpr uint32_t TRUNC_WRAP8 = get_named_compile_time_arg_val("recipe_trunc_wrap8");
+constexpr uint32_t TRUNC_WRAPU8 = get_named_compile_time_arg_val("recipe_trunc_wrapu8");
+// f32 / bf16 -> bool: integer test on the magnitude bits (NaN -> 1, -0.0 -> 0), written as 1.0 / 0.0
+constexpr uint32_t NONZERO_F = get_named_compile_time_arg_val("recipe_nonzero_f");
+// int32 -> bool: v != 0, written as 1.0 / 0.0
+constexpr uint32_t NONZERO_I = get_named_compile_time_arg_val("recipe_nonzero_i");
 }  // namespace recipe
 
 namespace df {
@@ -38,6 +54,18 @@ constexpr uint32_t FLOAT32 = static_cast<uint32_t>(DataFormat::Float32);
 constexpr uint32_t FLOAT16_B = static_cast<uint32_t>(DataFormat::Float16_b);
 constexpr uint32_t INT32 = static_cast<uint32_t>(DataFormat::Int32);
 }  // namespace df
+
+// The wrap recipes' narrowing: the target integer's width and signedness, derived from the recipe id (one place).
+template <uint32_t recipe_id>
+struct WrapOf {
+    static constexpr bool truncates_first =
+        recipe_id == recipe::TRUNC_WRAP16 || recipe_id == recipe::TRUNC_WRAP8 || recipe_id == recipe::TRUNC_WRAPU8;
+    static constexpr bool is_wrap =
+        truncates_first || recipe_id == recipe::WRAP16 || recipe_id == recipe::WRAP8 || recipe_id == recipe::WRAPU8;
+    static constexpr uint32_t bits = (recipe_id == recipe::WRAP16 || recipe_id == recipe::TRUNC_WRAP16) ? 16u : 8u;
+    static constexpr bool is_signed = !(recipe_id == recipe::WRAPU8 || recipe_id == recipe::TRUNC_WRAPU8);
+    using Element = aten_typecast::WrapInt<bits, is_signed>;
+};
 
 void kernel_main() {
     constexpr uint32_t cb_input_tiles = get_compile_time_arg_val(0);
@@ -53,22 +81,35 @@ void kernel_main() {
     compute_kernel_hw_startup(cb_input_tiles, cb_output_tiles);
 
     using namespace compute_kernel_lib;
+    using Wrap = WrapOf<recipe_id>;
     // The bound CBs' L1 formats: holder(src) / holder(dst). Each recipe is asserted against the formats it is defined
     // for, so a host table entry that maps a pair to the wrong recipe fails to compile instead of converting wrongly.
     // (Written as implications: kernel_main is not a template, so a static_assert inside a discarded `if constexpr`
     // branch would still fire.)
     constexpr uint32_t in_df = dfb_l1_format<cb_input_tiles>();
     constexpr uint32_t out_df = dfb_l1_format<cb_output_tiles>();
+    constexpr bool float_in = in_df == df::FLOAT32 || in_df == df::FLOAT16_B;
+    static_assert(
+        recipe_id != recipe::COPY || in_df == out_df || (in_df == df::FLOAT16_B && out_df == df::FLOAT32),
+        "copy is same-format or the exact Float16_b -> Float32 widening");
     static_assert(
         recipe_id != recipe::RNE_BF16 || (in_df == df::FLOAT32 && out_df == df::FLOAT16_B),
         "rne_bf16 is Float32 -> Float16_b");
     static_assert(
-        recipe_id != recipe::TRUNC || ((in_df == df::FLOAT32 || in_df == df::FLOAT16_B) && out_df == df::INT32),
-        "trunc is Float32 / Float16_b -> Int32");
+        recipe_id != recipe::TRUNC || (float_in && out_df == df::INT32), "trunc is Float32 / Float16_b -> Int32");
     static_assert(recipe_id != recipe::I2F || (in_df == df::INT32 && out_df == df::FLOAT32), "i2f is Int32 -> Float32");
     static_assert(
         recipe_id != recipe::I2F_RNE_BF16 || (in_df == df::INT32 && out_df == df::FLOAT16_B),
         "i2f + rne_bf16 is Int32 -> Float16_b");
+    static_assert(
+        !Wrap::is_wrap || ((Wrap::truncates_first ? float_in : in_df == df::INT32) && out_df == df::INT32),
+        "wrap* is Int32 -> Int32; trunc + wrap* is Float32 / Float16_b -> Int32");
+    static_assert(
+        recipe_id != recipe::NONZERO_F || (float_in && out_df == df::FLOAT16_B),
+        "nonzero_f is Float32 / Float16_b -> bool");
+    static_assert(
+        recipe_id != recipe::NONZERO_I || (in_df == df::INT32 && out_df == df::FLOAT16_B),
+        "nonzero_i is Int32 -> bool");
     constexpr InputSpec in_block =
         input(cb_input_tiles, WaitPolicy::Upfront, PopPolicy::AtEnd, InputTileMapping::Block);
     constexpr OutputSpec out_block = output(cb_output_tiles, ReservePolicy::Upfront, PushPolicy::AtEnd);
@@ -96,10 +137,39 @@ void kernel_main() {
                 Typecast<df::INT32, df::FLOAT32>{},
                 Typecast<df::FLOAT32, df::FLOAT16_B>{},
                 PackTile<out_block>{output_tiles});
+        } else if constexpr (Wrap::is_wrap && !Wrap::truncates_first) {
+            // Int32 -> narrow integer: one DEST-only element; the chain hoists its init (uniform SFPU cohort).
+            eltwise_chain(
+                block_shape,
+                CopyTile<in_block>{input_tiles},
+                typename Wrap::Element{},
+                PackTile<out_block>{output_tiles});
+        } else if constexpr (Wrap::is_wrap && Wrap::truncates_first) {
+            // float -> narrow integer: trunc (Typecast<Float32 | Float16_b, Int32>, stores Int32), then wrap on the
+            // Int32 DEST value. Two SFPU element types: the chain emits each init right before its element per group.
+            eltwise_chain(
+                block_shape,
+                CopyTile<in_block>{input_tiles},
+                Typecast<in_df, df::INT32>{},
+                typename Wrap::Element{},
+                PackTile<out_block>{output_tiles});
+        } else if constexpr (recipe_id == recipe::NONZERO_F) {
+            eltwise_chain(
+                block_shape,
+                CopyTile<in_block>{input_tiles},
+                aten_typecast::NonzeroFloat<>{},
+                PackTile<out_block>{output_tiles});
+        } else if constexpr (recipe_id == recipe::NONZERO_I) {
+            eltwise_chain(
+                block_shape,
+                CopyTile<in_block>{input_tiles},
+                aten_typecast::NonzeroInt<>{},
+                PackTile<out_block>{output_tiles});
         } else {
             static_assert(
                 recipe_id == recipe::COPY || recipe_id == recipe::RNE_BF16 || recipe_id == recipe::TRUNC ||
-                    recipe_id == recipe::I2F || recipe_id == recipe::I2F_RNE_BF16,
+                    recipe_id == recipe::I2F || recipe_id == recipe::I2F_RNE_BF16 || Wrap::is_wrap ||
+                    recipe_id == recipe::NONZERO_F || recipe_id == recipe::NONZERO_I,
                 "aten_typecast: unknown recipe id");
         }
     }

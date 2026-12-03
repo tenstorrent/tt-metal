@@ -1,26 +1,34 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Acceptance test for aten_typecast — Phase 0 + Refinement 1 (src and dst in {float32, bfloat16, int32}).
+"""Acceptance test for aten_typecast — Phase 0 + Refinements 1 and 2 (src and dst in {float32, bfloat16, bool, int64,
+int32, int16, int8, uint8}).
 
 aten_typecast(x, *, src, dst, memory_config=None) is torch's x.to(dst) on a TILE tensor held in src's holder
 (float32 in FLOAT32; bfloat16, bool and float8_e4m3fn in BFLOAT16; the integers in INT32).
 
 The limit here is exact value equality. The golden suite's own check is exact too: eval/golden_tests/aten_typecast/
 helpers.py, check_exact. That helper has no TOLERANCES entry, because a conversion has one right value. So every
-comparison here is exact: floats must equal torch's values (any NaN matches any NaN and -0.0 equals +0.0, though the
-inputs here contain neither). The float -> float inputs are torch.randn values scaled by exact powers of two, so
-rounding is exercised in every binade. They are finite, normal and nonzero: never NaN, inf, -0.0 or subnormal.
-float -> int32 inputs are fractions of both signs in every binade up to 2^31, whose truncation fits int32 (outside it
-torch is undefined). int32 inputs cover every magnitude class of both signs plus the extremes +-2^31.
+comparison here is exact: floats must equal torch's values (any NaN matches any NaN and -0.0 equals +0.0). The
+float -> float inputs are torch.randn values scaled by exact powers of two, so rounding is exercised in every binade.
+They are finite, normal and nonzero: never NaN, inf, -0.0 or subnormal. float -> integer inputs are fractions of both
+signs in every binade up to dst's range, whose truncation fits dst (outside it torch is undefined). int32 / int64
+inputs cover every magnitude class of both signs plus the extremes +-2^31; narrower integer inputs are uniform over
+their dtype's range plus its extremes; -> bool inputs carry a share of zeros.
 
 Coverage:
-- all 9 pairs of {float32, bfloat16, int32}^2 over tile-aligned, non-aligned, rank-1, multi-batch, prefill-sized and
-  multi-block-per-core shapes;
+- all 64 pairs of {float32, bfloat16, bool, int64, int32, int16, int8, uint8}^2. The 9 pairs of {float32, bfloat16,
+  int32}^2 run over tile-aligned, non-aligned, rank-1, multi-batch, prefill-sized and multi-block-per-core shapes; the
+  55 Refinement 2 pairs over an aligned multi-batch, a non-aligned and a rank-1 shape, plus one multi-block shape per
+  new recipe (wrap*, trunc + wrap*, nonzero_f, nonzero_i, and bool -> integer trunc);
 - round-half-to-even ties for float32 -> bfloat16, including the tie past bfloat16's largest value (-> inf);
 - int32 -> bfloat16's two roundings through float32 (257 -> 256, 2^24 + 2^16 + 1 -> 2^24) and int32 -> float32 ties
   above 2^24, on one tile pair and on a shape with several DEST groups per block (the two SFPU typecasts' inits are
   re-emitted per group); float -> int32 truncation toward zero; int32 -> int32 at +-2^31 (raw bits through DEST);
+- Refinement 2 edges, on the same two shapes: two's-complement wraparound at every boundary (int32 -> int16 / int8 /
+  uint8, and every value of int8 / uint8 / int16 into the narrower types); float -> int16 / int8 / uint8 truncation at
+  the type limits and on negative fractions; x != 0 on NaN, +-inf, +-0.0 and subnormals (float -> bool), on 0, +-1 and
+  +-2^31 (integer -> bool), and bool -> every dtype;
 - copies return a new buffer, and memory_config places the output;
 - contract violations raise ValueError; pairs outside SUPPORTED raise NotImplementedError. That check follows the
   op's SUPPORTED, so it stays valid as refinements add dtypes.
@@ -76,7 +84,18 @@ R1_PAIRS = [
     ("int32", "int32"),  # copy of raw Int32 bits
 ]
 PAIRS = PHASE0_PAIRS + R1_PAIRS
+# Refinement 2: int64, int16, int8, uint8 and bool on either side. With PAIRS, the whole 64-pair square.
+R2_DTYPES = ["float32", "bfloat16", "bool", "int64", "int32", "int16", "int8", "uint8"]
+R2_PAIRS = [(s, d) for s in R2_DTYPES for d in R2_DTYPES if (s, d) not in PAIRS]
 INT32_MIN, INT32_MAX = -(2**31), 2**31 - 1
+# Value ranges of the integer dtypes. int64 is held in int32, so its values stay in int32's range.
+INT_RANGE = {
+    "int64": (INT32_MIN, INT32_MAX),
+    "int32": (INT32_MIN, INT32_MAX),
+    "int16": (-(2**15), 2**15 - 1),
+    "int8": (-(2**7), 2**7 - 1),
+    "uint8": (0, 2**8 - 1),
+}
 
 SHAPES = [
     pytest.param((1, 1, 32, 32), id="single_tile"),
@@ -90,6 +109,25 @@ SHAPES = [
     pytest.param((3, 50, 200), id="partial_tiles"),  # non-aligned along both dims, per-image padding
     pytest.param((1,), id="rank1"),  # one element, one tile
     pytest.param((1, 1, 2048, 2048), id="multi_block_per_core"),  # 4096 tiles: > 32 tiles per core, ragged tail
+]
+R2_SHAPES = [
+    pytest.param((2, 3, 64, 512), id="multi_batch"),  # tile-aligned, 192 tiles over 96 cores
+    pytest.param((3, 50, 200), id="partial_tiles"),  # non-aligned along both dims, per-image padding
+    pytest.param((1,), id="rank1"),  # one element, one tile
+]
+# One pair per new recipe on a multi-block shape (every core owns two blocks of several DEST groups each): the
+# single-element chains hoist their init, trunc + wrap re-emits both inits per group.
+R2_MULTI_BLOCK_PAIRS = [
+    ("int32", "int16"),  # wrap16
+    ("int16", "int8"),  # wrap8
+    ("int8", "uint8"),  # wrapu8
+    ("float32", "int16"),  # trunc + wrap16
+    ("bfloat16", "int8"),  # trunc + wrap8
+    ("float32", "uint8"),  # trunc + wrapu8
+    ("bfloat16", "bool"),  # nonzero_f
+    ("int64", "bool"),  # nonzero_i
+    ("bool", "int32"),  # trunc of 0.0 / 1.0
+    ("uint8", "float32"),  # i2f of a narrow integer
 ]
 
 
@@ -113,13 +151,19 @@ def _signs(shape) -> torch.Tensor:
     return torch.where(torch.rand(shape) < 0.5, -1.0, 1.0).to(torch.float64)
 
 
-def make_float_to_int32_input(shape, src: str) -> torch.Tensor:
-    """Seeded fractions of both signs, magnitudes 2^U(-3, 31) (every binade), whose truncation fits int32."""
+def make_float_to_int_input(shape, src: str, dst: str) -> torch.Tensor:
+    """Seeded fractions of both signs, magnitudes 2^U(-3, log2(dst's top + 1)) (every binade), whose truncation fits
+    dst; toward uint8 negatives only in (-1, 0), which truncate to 0."""
     torch.manual_seed(42)
-    m = torch.exp2(torch.rand(shape, dtype=torch.float64) * 34 - 3)
-    x = (m * _signs(shape)).to(TORCH_DTYPE[src])
+    lo, hi = INT_RANGE[dst]
+    top = math.log2(hi + 1)
+    m = torch.exp2(torch.rand(shape, dtype=torch.float64) * (top + 3) - 3)
+    s = _signs(shape)
+    if lo == 0:
+        s = torch.where(m < 1, s, torch.ones_like(s))
+    x = (m * s).to(TORCH_DTYPE[src])
     t = x.double().trunc()
-    return torch.where((t < INT32_MIN) | (t > INT32_MAX), torch.zeros_like(x), x)  # rounding to src can step past
+    return torch.where((t < lo) | (t > hi), torch.zeros_like(x), x)  # rounding to src can step past the top
 
 
 def make_int32_input(shape) -> torch.Tensor:
@@ -136,11 +180,39 @@ def make_int32_input(shape) -> torch.Tensor:
     return x.reshape(shape).to(torch.int32)
 
 
+def _some_zeros(x: torch.Tensor, share: float = 0.25) -> torch.Tensor:
+    """A share of the values set to 0: what x != 0 is about."""
+    return torch.where(torch.rand(x.shape) < share, torch.zeros_like(x), x)
+
+
+def make_int_input(shape, src: str, dst: str) -> torch.Tensor:
+    """Values of integer dtype src: int32 / int64 as make_int32_input; narrower types uniform over their range with
+    their extremes first. Toward bool, a quarter of them 0."""
+    if src in ("int32", "int64"):
+        x = make_int32_input(shape).to(torch.int64)
+    else:
+        torch.manual_seed(42)
+        lo, hi = INT_RANGE[src]
+        x = torch.randint(lo, hi + 1, shape, dtype=torch.int64).flatten()
+        edges = torch.tensor(sorted({lo, hi, 0, 1, lo + 1, hi - 1, (lo + hi + 1) // 2}), dtype=torch.int64)
+        k = min(x.numel(), edges.numel())
+        x[:k] = edges[:k]
+        x = x.reshape(shape)
+    if dst == "bool":
+        x = _some_zeros(x)
+    return x.to(TORCH_DTYPE[src])
+
+
 def make_input(shape, src: str, dst: str) -> torch.Tensor:
-    if src == "int32":
-        return make_int32_input(shape)
-    if dst == "int32":
-        return make_float_to_int32_input(shape, src)
+    if src == "bool":
+        torch.manual_seed(42)
+        return torch.rand(shape) < 0.5
+    if src in INT_RANGE:
+        return make_int_input(shape, src, dst)
+    if dst in INT_RANGE:
+        return make_float_to_int_input(shape, src, dst)
+    if dst == "bool":
+        return _some_zeros(make_float_input(shape, src))
     return make_float_input(shape, src)
 
 
@@ -188,6 +260,22 @@ def assert_exact(out: ttnn.Tensor, x: torch.Tensor, dst: str) -> None:
 @pytest.mark.parametrize("src,dst", PAIRS, ids=[f"{s}-{d}" for s, d in PAIRS])
 @pytest.mark.parametrize("shape", SHAPES)
 def test_aten_typecast(device, shape, src, dst):
+    x = make_input(shape, src, dst)
+    out = aten_typecast(to_device(x, src, device), src=src, dst=dst)
+    assert_exact(out, x, dst)
+
+
+@pytest.mark.parametrize("src,dst", R2_PAIRS, ids=[f"{s}-{d}" for s, d in R2_PAIRS])
+@pytest.mark.parametrize("shape", R2_SHAPES)
+def test_aten_typecast_r2(device, shape, src, dst):
+    x = make_input(shape, src, dst)
+    out = aten_typecast(to_device(x, src, device), src=src, dst=dst)
+    assert_exact(out, x, dst)
+
+
+@pytest.mark.parametrize("src,dst", R2_MULTI_BLOCK_PAIRS, ids=[f"{s}-{d}" for s, d in R2_MULTI_BLOCK_PAIRS])
+def test_aten_typecast_r2_multi_block(device, src, dst):
+    shape = (1, 1, 2048, 2048)  # 4096 tiles: two blocks per core, ragged tail
     x = make_input(shape, src, dst)
     out = aten_typecast(to_device(x, src, device), src=src, dst=dst)
     assert_exact(out, x, dst)
@@ -274,7 +362,146 @@ def test_int32_copy_keeps_raw_bits(device, shape):
     assert_exact(out, x, "int32")
 
 
-@pytest.mark.parametrize("dtype_name", ["float32", "bfloat16", "int32"])
+# --- Refinement 2 edges ----------------------------------------------------------------------------------------------
+
+_WRAP = [
+    0,
+    1,
+    -1,
+    127,
+    128,
+    129,
+    255,
+    256,
+    257,
+    383,
+    -127,
+    -128,
+    -129,
+    -255,
+    -256,
+    -257,
+    32767,
+    32768,
+    65535,
+    65536,
+    -32768,
+    -32769,
+    -65536,
+    INT32_MAX,
+    INT32_MAX - 127,
+    INT32_MIN,
+    0x12345678,
+    -0x12345678,
+    0x7FFF8080,
+    -0x7FFF8080,
+]
+
+
+@pytest.mark.parametrize("dst", ["int16", "int8", "uint8"])
+@pytest.mark.parametrize("src", ["int32", "int64"])
+@pytest.mark.parametrize("shape", EDGE_SHAPES)
+def test_int_wraps_at_every_boundary(device, shape, src, dst):
+    """Two's-complement wraparound from the full int32 range: 128 -> -128 (int8), -1 -> 255 (uint8), 32768 -> -32768
+    (int16), +-2^31 and patterns whose low bits sit just past each sign boundary."""
+    x = _ints(_WRAP, shape).to(TORCH_DTYPE[src])
+    out = aten_typecast(to_device(x, src, device), src=src, dst=dst)
+    assert_exact(out, x, dst)
+
+
+_NARROW_PAIRS = [(s, d) for s in ("int16", "int8", "uint8") for d in ("int16", "int8", "uint8") if s != d]
+
+
+@pytest.mark.parametrize("src,dst", _NARROW_PAIRS, ids=[f"{s}-{d}" for s, d in _NARROW_PAIRS])
+@pytest.mark.parametrize("shape", EDGE_SHAPES)
+def test_narrow_int_every_value(device, shape, src, dst):
+    """Every value of int8 / uint8 (and a sweep of int16 with its extremes) into the other narrow types: wraps where dst
+    is narrower or of the other signedness (200 -> -56, -1 -> 255), copies where every value fits."""
+    lo, hi = INT_RANGE[src]
+    vals = list(range(lo, hi + 1, 1 if hi - lo < 256 else 97)) + [lo, hi, -1 if lo < 0 else 0, 255, 256, 128]
+    vals = [v for v in vals if lo <= v <= hi]
+    x = _over(torch.tensor(vals, dtype=torch.int64), shape).to(TORCH_DTYPE[src])
+    out = aten_typecast(to_device(x, src, device), src=src, dst=dst)
+    assert_exact(out, x, dst)
+
+
+@pytest.mark.parametrize("dst", ["int16", "int8", "uint8", "int64"])
+@pytest.mark.parametrize("src", ["float32", "bfloat16"])
+@pytest.mark.parametrize("shape", EDGE_SHAPES)
+def test_float_to_narrow_int_truncates(device, shape, src, dst):
+    """Truncation toward zero, then dst's range: negative fractions, the limits and just inside them."""
+    lo, hi = INT_RANGE[dst]
+    fr = [0.25, 0.5, 0.75, 0.999, 1.5, 2.5, 2.75, 100.5, 126.75]
+    vals = fr + [0.0, -0.0, float(hi), float(lo), hi + 0.5, lo - 0.5, hi - 0.25, lo + 0.25]
+    vals += [-v for v in fr] if lo < 0 else [-0.25, -0.5, -0.999]  # uint8: negatives only in (-1, 0)
+    v = torch.tensor(vals, dtype=torch.float64).to(TORCH_DTYPE[src])
+    t = v.double().trunc()
+    v = v[(t >= lo) & (t <= hi)]  # rounding to src can step past a limit (bfloat16(32767.5) = 32768); torch is
+    x = _over(v, shape)  # undefined outside dst's range
+    out = aten_typecast(to_device(x, src, device), src=src, dst=dst)
+    assert_exact(out, x, dst)
+
+
+# NaN (quiet, negative, signaling) -> True, +-0.0 -> False, +-inf, the smallest normal, +-1 and the largest -> True
+_BOOL_F32 = [
+    0x7FC00000,
+    0xFFC00000,
+    0x7F800001,
+    0x00000000,
+    0x80000000,
+    0x7F800000,
+    0xFF800000,
+    0x00800000,
+    0x3F800000,
+    0xBF800000,
+    0x7F7FFFFF,
+    0xFF7FFFFF,
+    0x3F000000,
+    0x00000001,
+    0x80000001,
+    0x007FFFFF,
+]
+_BOOL_BF16 = [0x7FC0, 0xFFC0, 0x7F81, 0x0000, 0x8000, 0x7F80, 0xFF80, 0x0080, 0x3F80, 0xBF80, 0x7F7F, 0xFF7F, 0x3F00]
+
+
+def _from_bits(patterns, dtype, shape) -> torch.Tensor:
+    width, view = (32, torch.int32) if dtype == torch.float32 else (16, torch.int16)
+    signed = [p - (1 << width) if p >= 1 << (width - 1) else p for p in patterns]
+    return _over(torch.tensor(signed, dtype=view).view(dtype), shape)
+
+
+@pytest.mark.parametrize("src", ["float32", "bfloat16"])
+@pytest.mark.parametrize("shape", EDGE_SHAPES)
+def test_float_to_bool_is_nonzero(device, shape, src):
+    """torch's x != 0: NaN -> True, -0.0 -> False, +-inf -> True (float32 also carries subnormals -> True)."""
+    patterns = _BOOL_F32 if src == "float32" else _BOOL_BF16
+    x = _from_bits(patterns, TORCH_DTYPE[src], shape)
+    out = aten_typecast(to_device(x, src, device), src=src, dst="bool")
+    assert_exact(out, x, "bool")
+
+
+@pytest.mark.parametrize("src", ["int32", "int64", "int16", "int8", "uint8"])
+@pytest.mark.parametrize("shape", EDGE_SHAPES)
+def test_int_to_bool_is_nonzero(device, shape, src):
+    """v != 0 on the integer, including INT32_MIN (whose bits read as float -0.0) and the low-bit patterns that read as
+    float subnormals."""
+    lo, hi = INT_RANGE[src]
+    vals = [v for v in [0, 1, -1, 2, 255, 256, lo, hi, INT32_MIN, INT32_MAX, 0x7FFFFF, 0x800000] if lo <= v <= hi]
+    x = _over(torch.tensor(vals + [0, 0, 0], dtype=torch.int64), shape).to(TORCH_DTYPE[src])
+    out = aten_typecast(to_device(x, src, device), src=src, dst="bool")
+    assert_exact(out, x, "bool")
+
+
+@pytest.mark.parametrize("dst", R2_DTYPES)
+@pytest.mark.parametrize("shape", EDGE_SHAPES)
+def test_bool_to_every_dtype(device, shape, dst):
+    """bool (1.0 / 0.0 in BFLOAT16) -> 1 / 0 in every dtype."""
+    x = _over(torch.tensor([True, False, False, True, True, False]), shape)
+    out = aten_typecast(to_device(x, "bool", device), src="bool", dst=dst)
+    assert_exact(out, x, dst)
+
+
+@pytest.mark.parametrize("dtype_name", ["float32", "bfloat16", "int32", "bool", "int64", "int16", "int8", "uint8"])
 def test_copy_is_a_new_buffer(device, dtype_name):
     """src == dst is a copy into a freshly allocated output, never x itself."""
     x = make_input((1, 1, 64, 64), dtype_name, dtype_name)

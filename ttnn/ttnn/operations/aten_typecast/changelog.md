@@ -111,6 +111,84 @@ The decode shapes `(1, 1, 1024)` (32 tiles) and `(1, 1, 16, 128)` (4 tiles) are 
   - `test_aten_typecast_perf.py`: `test_aten_typecast_perf_int32` (the 5 R1 pairs at `(2, 3, 64, 512)`).
   - `test_aten_typecast_precision_baseline.py` is unchanged (float pairs only), 32 / 32 exact.
 
+## Refinement 2 — int64, int16, int8, uint8 and bool
+- Date: 2026-12-03
+- What was done: `"int64"`, `"int16"`, `"int8"`, `"uint8"` and `"bool"` added to `SUPPORTED["src"]` and
+  `SUPPORTED["dst"]`, claiming the 64-pair square over {float32, bfloat16, bool, int64, int32, int16, int8, uint8}.
+  Recipe-only work on the existing `convert_block` slot: same two CBs, same block structure (one chain call per block),
+  same work split, same descriptor branch; no new holder (every new dtype sits in INT32 or BFLOAT16).
+  - **Reused**: the recipes `copy` (same-holder pairs that keep every value: int64 ↔ int32, int8 → int16, bool →
+    bfloat16 / float32 / bool, …), `trunc` (float → int64, bool → every integer), `i2f` and `i2f_rne_bf16` (every
+    integer → float32 / bfloat16); the `_RECIPE_IDS` → named-CT-arg mechanism; the `CopyTile` / `PackTile` chain
+    shape of R1's `i2f_rne_bf16`; the holder-derived CB formats and the compute config (unchanged).
+  - **Added**: recipe ids `wrap16`, `wrap8`, `wrapu8`, `trunc_wrap16`, `trunc_wrap8`, `trunc_wrapu8`, `nonzero_f`,
+    `nonzero_i` (5–12). The `(src, dst) → recipe` table is now derived by one rule function, `_recipe_name`, over the
+    8 dtypes (it reproduces `op_design.md`'s recipe table cell for cell; `src` only picks a `copy` when its range fits
+    dst's, never changing a result). Three custom DEST-only chain elements in the new
+    `kernels/aten_typecast_elements.hpp`, each deriving `compute_kernel_lib::UnaryOp` and called through
+    `SFPU_UNARY_CALL` on a small SFPI function:
+    - `WrapInt<Bits, Signed>`: two's-complement narrowing in one SFPU pass, `((v & (2^b − 1)) ^ 2^(b−1)) − 2^(b−1)`
+      (signed) or `v & 0xFF` (unsigned), on I32. The shift / bitwise LLK APIs would need 2–3 elements (passes); the
+      xor/sub form needs no arithmetic right shift, so it is not Blackhole-only.
+    - `NonzeroFloat`: F32 load, `(bits & 0x7FFFFFFF) != 0` as an integer test, F32 store of 1.0 / 0.0: NaN → True,
+      −0.0 → False, as torch (`Nez<>` rejected per the design).
+    - `NonzeroInt`: I32 load, `v != 0`, F32 store of 1.0 / 0.0 (`nez_tile_int32` writes integer 1 and would need an
+      extra i2f pass).
+  - **Chains**: `wrap*` / `nonzero_*` are `CopyTile → element → PackTile` (uniform SFPU cohort, init hoisted per
+    chain call); `trunc_wrap*` is `CopyTile → Typecast<Float32 | Float16_b, Int32> → WrapInt → PackTile` (two SFPU
+    types: the chain re-emits each init right before its element per DEST group; `Typecast` stores INT32, `WrapInt`
+    loads INT32).
+  - **Guard**: the kernel's per-recipe `static_assert`s now cover every recipe, `copy` included (same format or the
+    exact Float16_b → Float32 widening).
+- Accuracy achieved: exact on all 64 pairs (0 differing elements, so PCC = 1.0 and relative RMS = 0). The 55 new pairs
+  run on `(2, 3, 64, 512)` (aligned), `(3, 50, 200)` (non-aligned, partial tiles on both dims) and `(1,)` (rank 1); one
+  pair per new recipe also on `(1, 1, 2048, 2048)` (two blocks per core, several DEST groups each, ragged tail). Edge
+  sets, each on two tiles and on `(1, 1, 1024, 1024)` (several DEST groups per block): int32 / int64 → int16 / int8 /
+  uint8 wraparound at every boundary (±2^31, 0x12345678, 0x7FFF8080, …); every int8 / uint8 value (and an int16 sweep)
+  into the other narrow types; float32 / bfloat16 → int16 / int8 / uint8 / int64 truncation at the type limits and on
+  negative fractions; float → bool on NaN (quiet, negative, signaling), ±inf, ±0.0, the smallest normal and float32
+  subnormals; integer → bool on 0, ±1, ±2^31 and float-subnormal-looking bit patterns; bool → all 8 dtypes.
+- Golden test progress: 30 / 35 expected (21 / 25 `test_op_loose` cells, 9 / 10 `test_regression.py` items; the 5
+  float8_e4m3fn items stay `xfail_expected` for R4). Targeted slice run (`-k "int16 or int8 or uint8 or int64 or bool
+  or 1x128x3072"`): 14 passed (all 9 R2 `test_op_loose` cells, `test_to_integer[int32-int8]` / `[int32-uint8]`,
+  `test_bool_and_float8_edges[float32-bool]` / `[bfloat16-bool]`, and the P0 prefill cell), 1 xfailed (float8).
+  Acceptance file: 375 passed, 7 skipped (the refusal items for pairs that are now supported), 0 failed.
+- Device kernel time (`--profile`, one fresh run each, Blackhole p150b) at `(2, 3, 64, 512)` (192 tiles, 96 cores), the
+  "one R2 recipe" baseline of the R3 / R5 guard set:
+
+  | Pair (recipe) | Device kernel | BRISC (writer) | NCRISC (reader) | TRISC0 / TRISC1 |
+  |---------------|---------------|----------------|-----------------|-----------------|
+  | int32 → int16 (`wrap16`) | 4.62 µs | 4.61 µs | 2.92 µs | 3.46 / 3.17 µs |
+  | uint8 → int8 (`wrap8`) | 4.53 µs | 4.53 µs | 3.09 µs | 3.60 / 3.33 µs |
+  | float32 → int8 (`trunc` + `wrap8`) | 5.45 µs | 5.44 µs | 2.62 µs | 3.93 / 2.85 µs |
+  | bfloat16 → uint8 (`trunc` + `wrapu8`) | 5.28 µs | 5.27 µs | 1.67 µs | 2.78 / 1.80 µs |
+  | bfloat16 → bool (`nonzero_f`) | 3.02 µs | 3.02 µs | 1.66 µs | 2.15 / 1.77 µs |
+  | int64 → bool (`nonzero_i`) | 3.95 µs | 3.94 µs | 2.96 µs | 3.47 / 3.19 µs |
+
+  The writer is the long pole on every pair, as in Phase 0 and R1 (read → convert → write serialize at one block per
+  core; R3 / R5 own that). `wrap16` costs the same as R1's int32 `copy` (4.63 µs). `trunc` + `wrap*` is about 0.2–0.5
+  µs above R1's `trunc` (4.94 / 5.10 µs). That is the second SFPU element plus its per-group init, which sits on the
+  serialized path while compute and writer do not overlap.
+- Issues encountered:
+  - My own test-input guard tripped once: `hi + 0.5` rounds past the type limit in bfloat16 / float32. The generator now
+    filters after rounding to src. No device failures, hangs or numerical mismatches.
+  - **Finding (outside the golden contract, not a follow-up)**: a bfloat16 **subnormal** input is flushed to ±0 by the
+    Float16_b unpacker, so bfloat16 → bool gives False where torch gives True. Measured both through srcA (the
+    current path) and with `UnpackToDestFp32` on the Float16_b CB: both flush, and both also turn a bfloat16 NaN into
+    ±inf, which keeps bool correct (inf ≠ 0). The same unpack behavior is why Phase 0's bfloat16 → float32 / bfloat16
+    copies return ±0 for subnormals and ±inf for NaN. Golden inputs never contain bfloat16 subnormals or float NaN
+    for float → float, and "bit patterns of subnormals are not required". The lever, if ever wanted: alias
+    `cb_input_tiles` as UInt16 for that recipe and test the raw 16 bits in the element. float32 inputs are unaffected
+    (raw bits via `UnpackToDestFp32`; float32 subnormals → True is in the acceptance test).
+- Tests added:
+  - `test_aten_typecast.py`: `test_aten_typecast_r2` (55 pairs × 3 shapes), `test_aten_typecast_r2_multi_block` (10
+    pairs, one per new recipe family), `test_int_wraps_at_every_boundary`, `test_narrow_int_every_value`,
+    `test_float_to_narrow_int_truncates`, `test_float_to_bool_is_nonzero`, `test_int_to_bool_is_nonzero`,
+    `test_bool_to_every_dtype` (each on two tiles and on a multi-DEST-group shape); `make_input` generalized to all 8
+    dtypes; `test_copy_is_a_new_buffer` over all 8 dtypes.
+  - `test_aten_typecast_perf.py`: `test_aten_typecast_perf_r2` (the 6 pairs above at `(2, 3, 64, 512)`).
+  - `probes/probe_*.py`: the bfloat16-subnormal experiments behind the finding above.
+
 ## Refinement queue
 
 See `op_requirements.md`:

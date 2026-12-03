@@ -19,7 +19,6 @@ from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
 
 from .aten_typecast_program_descriptor import create_program_descriptor, select_recipe
 
-
 # The nine torch dtype names the op accepts for src and dst (exactly feature_spec.TARGET["src"]).
 DTYPES = ("float32", "bfloat16", "float8_e4m3fn", "bool", "int64", "int32", "int16", "int8", "uint8")
 
@@ -62,8 +61,8 @@ INPUT_TAGGERS = {
 # ---------------------------------------------------------------------------
 
 SUPPORTED = {
-    "src": ["float32", "bfloat16", "int32"],
-    "dst": ["float32", "bfloat16", "int32"],
+    "src": ["float32", "bfloat16", "bool", "int64", "int32", "int16", "int8", "uint8"],
+    "dst": ["float32", "bfloat16", "bool", "int64", "int32", "int16", "int8", "uint8"],
     "layout": [ttnn.TILE_LAYOUT],
     "alignment": ["tile_aligned", "non_aligned"],
 }

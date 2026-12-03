@@ -20,7 +20,6 @@ from pathlib import Path
 
 import ttnn
 
-
 KERNEL_DIR = Path(__file__).parent / "kernels"
 
 # ---- blocking knobs (single sources) ----------------------------------------------------------------------------
@@ -42,27 +41,72 @@ RECIPE_RNE_BF16 = 1  # f32 -> bf16, round to nearest, ties to even, in DEST (the
 RECIPE_TRUNC = 2  # f32 / bf16 -> int32, toward zero, on the fp32 DEST value
 RECIPE_I2F = 3  # int32 -> f32, round to nearest even
 RECIPE_I2F_RNE_BF16 = 4  # int32 -> f32 -> bf16, torch's two roundings (never one direct Int32 -> Float16_b rounding)
+RECIPE_WRAP16 = 5  # int32 -> int16: (v << 16) >>arith 16, two's-complement narrowing in DEST
+RECIPE_WRAP8 = 6  # int32 -> int8: (v << 24) >>arith 24
+RECIPE_WRAPU8 = 7  # int32 -> uint8: v & 0xFF
+RECIPE_TRUNC_WRAP16 = 8  # f32 / bf16 -> int16: trunc, then wrap16
+RECIPE_TRUNC_WRAP8 = 9  # f32 / bf16 -> int8: trunc, then wrap8
+RECIPE_TRUNC_WRAPU8 = 10  # f32 / bf16 -> uint8: trunc, then wrapu8
+RECIPE_NONZERO_F = 11  # f32 / bf16 -> bool: (bits & 0x7FFFFFFF) != 0 -> 1.0 / 0.0 (NaN -> 1, -0.0 -> 0)
+RECIPE_NONZERO_I = 12  # int32 -> bool: v != 0 -> 1.0 / 0.0
 _RECIPE_IDS = {
     "copy": RECIPE_COPY,
     "rne_bf16": RECIPE_RNE_BF16,
     "trunc": RECIPE_TRUNC,
     "i2f": RECIPE_I2F,
     "i2f_rne_bf16": RECIPE_I2F_RNE_BF16,
+    "wrap16": RECIPE_WRAP16,
+    "wrap8": RECIPE_WRAP8,
+    "wrapu8": RECIPE_WRAPU8,
+    "trunc_wrap16": RECIPE_TRUNC_WRAP16,
+    "trunc_wrap8": RECIPE_TRUNC_WRAP8,
+    "trunc_wrapu8": RECIPE_TRUNC_WRAPU8,
+    "nonzero_f": RECIPE_NONZERO_F,
+    "nonzero_i": RECIPE_NONZERO_I,
 }
 assert len(set(_RECIPE_IDS.values())) == len(_RECIPE_IDS), "aten_typecast: recipe ids must be distinct"
 
-# The one (src, dst) -> recipe table: the {float32, bfloat16, int32} square (Phase 0 + Refinement 1).
-_RECIPE = {
-    ("float32", "float32"): RECIPE_COPY,
-    ("float32", "bfloat16"): RECIPE_RNE_BF16,
-    ("float32", "int32"): RECIPE_TRUNC,
-    ("bfloat16", "float32"): RECIPE_COPY,
-    ("bfloat16", "bfloat16"): RECIPE_COPY,
-    ("bfloat16", "int32"): RECIPE_TRUNC,
-    ("int32", "float32"): RECIPE_I2F,
-    ("int32", "bfloat16"): RECIPE_I2F_RNE_BF16,
-    ("int32", "int32"): RECIPE_COPY,  # raw Int32 bits: UnpackToDestFp32 into DEST, Int32 pack
+# ---- the one (src, dst) -> recipe table (op_design.md -> "convert_block recipes") ------------------------------------
+# Every value of an integer dtype, as its INT32 holder carries it (int64 is held within int32's range). src only selects
+# a cheaper recipe when its range fits dst (int8 -> int16 is a copy); it never changes a result.
+_INT_RANGE = {
+    "int64": (-(2**31), 2**31 - 1),
+    "int32": (-(2**31), 2**31 - 1),
+    "int16": (-(2**15), 2**15 - 1),
+    "int8": (-(2**7), 2**7 - 1),
+    "uint8": (0, 2**8 - 1),
 }
+# Narrowing to dst (None: dst holds every int32 value, so no wrap).
+_WRAP = {"int64": None, "int32": None, "int16": "wrap16", "int8": "wrap8", "uint8": "wrapu8"}
+_FLOATS = ("float32", "bfloat16")  # float values in the FLOAT32 / BFLOAT16 holders
+
+
+def _recipe_name(src: str, dst: str) -> str:
+    if src in _FLOATS:
+        if dst == "float32":
+            return "copy"  # f32 -> f32, or the exact bf16 -> f32 widening
+        if dst == "bfloat16":
+            return "rne_bf16" if src == "float32" else "copy"
+        if dst == "bool":
+            return "nonzero_f"
+        wrap = _WRAP[dst]
+        return "trunc" if wrap is None else f"trunc_{wrap}"
+    if src == "bool":  # 0.0 / 1.0 in BFLOAT16: every float and bool dst keeps it; integers truncate it
+        return "copy" if dst in ("float32", "bfloat16", "bool") else "trunc"
+    # integer src (INT32 holder)
+    if dst == "float32":
+        return "i2f"
+    if dst == "bfloat16":
+        return "i2f_rne_bf16"
+    if dst == "bool":
+        return "nonzero_i"
+    (src_lo, src_hi), (dst_lo, dst_hi) = _INT_RANGE[src], _INT_RANGE[dst]
+    return "copy" if dst_lo <= src_lo and src_hi <= dst_hi else _WRAP[dst]
+
+
+# The {float32, bfloat16, bool, int64, int32, int16, int8, uint8} square (Phase 0 + Refinements 1 and 2).
+_RECIPE_DTYPES = ("float32", "bfloat16", "bool", "int64", "int32", "int16", "int8", "uint8")
+_RECIPE = {(s, d): _RECIPE_IDS[_recipe_name(s, d)] for s in _RECIPE_DTYPES for d in _RECIPE_DTYPES}
 
 
 def select_recipe(src: str, dst: str) -> int:

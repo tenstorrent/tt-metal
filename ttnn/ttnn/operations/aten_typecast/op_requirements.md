@@ -99,7 +99,7 @@ This moves these cells from `xfail_expected` to passing:
   shapes;
 - `verify_supported` shows 0 `supported_fail`, `xpass_drift` and `xfail_wrong_mode`.
 
-### [ ] Refinement 2 — int64, int16, int8, uint8 and bool
+### [x] Refinement 2 — int64, int16, int8, uint8 and bool
 
 **Goal**: add `"int64"`, `"int16"`, `"int8"`, `"uint8"` and `"bool"` to `SUPPORTED["src"]` and to
 `SUPPORTED["dst"]`. That claims the 64-pair square over {float32, bfloat16, int32, int64, int16, int8, uint8, bool}.

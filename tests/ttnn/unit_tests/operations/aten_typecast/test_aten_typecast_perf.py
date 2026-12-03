@@ -66,3 +66,58 @@ def test_aten_typecast_perf_int32(device, src, dst):
     out = aten_typecast(tx, src=src, dst=dst)
     ttnn.synchronize_device(device)
     assert torch.equal(ttnn.to_torch(out).reshape(R1_SHAPE), x.to(_TORCH[dst]))
+
+
+# Refinement 2 recipes at the same shape: one pair per new element (wrap*, trunc + wrap*, nonzero_f, nonzero_i) — the
+# "one R2 recipe" entry of the R3 / R5 guard set. Holders: bool in BFLOAT16, the narrow integers and int64 in INT32.
+R2_DIRECTIONS = [
+    ("int32", "int16"),  # wrap16
+    ("uint8", "int8"),  # wrap8
+    ("float32", "int8"),  # trunc + wrap8
+    ("bfloat16", "uint8"),  # trunc + wrapu8
+    ("bfloat16", "bool"),  # nonzero_f
+    ("int64", "bool"),  # nonzero_i
+]
+_R2_TORCH = {
+    **_TORCH,
+    "bool": torch.bool,
+    "int64": torch.int64,
+    "int16": torch.int16,
+    "int8": torch.int8,
+    "uint8": torch.uint8,
+}
+_R2_HOLDER = {
+    "float32": torch.float32,
+    "bfloat16": torch.bfloat16,
+    "bool": torch.bfloat16,
+    "int64": torch.int32,
+    "int32": torch.int32,
+    "int16": torch.int32,
+    "int8": torch.int32,
+    "uint8": torch.int32,
+}
+_R2_TTNN = {"float32": ttnn.float32, "bfloat16": ttnn.bfloat16, "bool": ttnn.bfloat16}
+
+
+@pytest.mark.parametrize("src,dst", R2_DIRECTIONS, ids=[f"{s}-{d}" for s, d in R2_DIRECTIONS])
+def test_aten_typecast_perf_r2(device, src, dst):
+    torch.manual_seed(0)
+    if src in ("int32", "int64"):
+        x = torch.randint(-(2**31), 2**31 - 1, R1_SHAPE, dtype=torch.int64).to(_R2_TORCH[src])
+    elif src == "uint8":
+        x = torch.randint(0, 256, R1_SHAPE, dtype=torch.int64).to(torch.uint8)
+    else:  # float -> narrow int stays inside the truncation's defined range; -> bool needs some zeros
+        lo = -128 if dst == "int8" else 0
+        x = (torch.rand(R1_SHAPE, dtype=torch.float32) * 255 + lo).to(_TORCH[src])
+        if dst == "bool":
+            x = torch.where(torch.rand(R1_SHAPE) < 0.25, torch.zeros_like(x), x)
+    tx = ttnn.from_torch(
+        x.to(_R2_HOLDER[src]),
+        dtype=_R2_TTNN.get(src, ttnn.int32),
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    out = aten_typecast(tx, src=src, dst=dst)
+    ttnn.synchronize_device(device)
+    assert torch.equal(ttnn.to_torch(out).reshape(R1_SHAPE), x.to(_R2_TORCH[dst]).to(_R2_HOLDER[dst]))
