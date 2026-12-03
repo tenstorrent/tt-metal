@@ -77,6 +77,10 @@ RF["nochain"] = os.environ.get("MAGI2_RF_NOCHAIN", "0") == "1"
 # a45 "kc": the window attention's K chunk (0: vsa_k_chunk_size of the rows, 1024 at full size; smaller ones need the
 # op's 256-piece limit and fit more Q blocks per pass)
 RF["kc"] = int(os.environ.get("MAGI2_RF_KC", "0"))
+# a45 "grid": the window attention's worker grid (MAGI2_RF_GRID=10x10; default WORKER_GRID 8x8). With K chunk 256
+# 10x10 is 18 % faster (34.5 vs 42.2 ms per call, bit-identical; 11x10 39 ms)
+_g = os.environ.get("MAGI2_RF_GRID", "")
+RF["grid"] = tuple(int(v) for v in _g.split("x")) if _g else None
 
 
 def _set_chains() -> None:
@@ -446,14 +450,15 @@ class Magi2RefinerTransformer(Module):
 
     def _set_k_chunk(self, k_chunk: int) -> None:
         """The SDPA K chunk follows the rows per device (`vsa_k_chunk_size`)."""
-        if k_chunk == self.k_chunk:
+        grid = RF["grid"] or WORKER_GRID
+        if k_chunk == self.k_chunk and grid == getattr(self, "_grid", WORKER_GRID):
             return
         for layer in self.layers:
             attn = layer.attention
             attn.program_config, _, attn.ccl_offset = sdpa_setup(  # sdpa_compute kept (low precision may set it)
-                self.layout.mesh_device, q_chunk=SPARSE_BLOCK, k_chunk=k_chunk, reserve="column", worker=WORKER_GRID
+                self.layout.mesh_device, q_chunk=SPARSE_BLOCK, k_chunk=k_chunk, reserve="column", worker=grid
             )
-        self.k_chunk = k_chunk
+        self.k_chunk, self._grid = k_chunk, grid
 
     def _groups(self) -> list[tuple[str, Module]]:
         groups = [("pre_adapter.", self.pre_adapter), ("post_adapter.", self.post_adapter)]
