@@ -1385,7 +1385,9 @@ def test_refiner_ab(mesh_device):
             first, outs = first_pass(cfg)
             beat.update(t=time.time(), what=f"{cfg} first pass")
             times = []
-            for _ in range(n_pass):
+            if "once" in cfg.split("+"):  # one (per-layer synchronized) pass only: its time is the measurement
+                times = [first]
+            for _ in range(0 if times else n_pass):
                 times.append(cfg_pass()[0])
                 beat.update(t=time.time(), what=f"{cfg} timed pass")
         except Exception as e:  # noqa: BLE001 - one configuration failing does not stop the others
