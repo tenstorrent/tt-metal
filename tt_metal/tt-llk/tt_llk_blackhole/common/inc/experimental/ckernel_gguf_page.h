@@ -168,4 +168,11 @@ constexpr std::uint32_t bfp_scale_words()
     return page_layout(static_cast<Format>(FMT)).scale_bytes / 4;
 }
 
+// DEST rows from a page's first row that its decode uses in the page's tile: the page, and as many rows again where
+// decoder scratch follows the page there (group_scales: the group step's fp32 copies; bfp_codes: the scales; IQ1_M:
+// the deltas). A decode's DEST row offset must be a multiple of it, so that the page and that scratch stay in one tile
+// and clear of the tile's other pages.
+template <std::uint32_t FMT>
+constexpr std::uint32_t page_tile_rows = page_layout(static_cast<Format>(FMT)).rows * (group_scales<FMT> || bfp_codes<FMT> || FMT == IQ1_M ? 2 : 1);
+
 } // namespace ckernel::gguf

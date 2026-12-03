@@ -39,7 +39,8 @@ ALWI void gguf_decode_init() {
 }
 
 // Group step (Q4_K, Q5_K, Q3_K, Q2_K): before a group's first tile, a page of the group in tile idst + 1; tiles idst +
-// 2 and idst + 1 past the page stay untouched until the group ends. delta: also to the tiles at idst + delta.
+// 2 and idst + 1 past the page stay untouched until the group ends. delta: also to the tiles at idst + delta. idst,
+// rows: as the group's gguf_decode_tile calls.
 template <std::uint32_t fmt, GgufDecodeThread thr = GgufDecodeThread::Math, int delta = 0>
 ALWI void gguf_decode_group(const std::uint32_t idst, const std::uint32_t rows = 0) {
     GGUF_DECODE_ON(thr, llk_math_gguf_decode_group<fmt, delta>(idst, rows));
@@ -60,11 +61,15 @@ constexpr bool gguf_decode_params_per_group = fmt == gguf::Q1_0 || fmt == gguf::
  * Decodes one GGUF weight tile into a Float32 [K][N] tile in DEST (ggml's dequantization; the K formats after
  * gguf_decode_group). On the pack thread only inside the overlap protocol below.
  *
- * | Argument | Description                                                                                  | Type     | Valid Range              | Required |
- * |----------|----------------------------------------------------------------------------------------------|----------|--------------------------|----------|
- * | idst     | DEST tile of the output; its page must be in tile idst + 1 (UInt32), tile idst + 2 is scratch | uint32_t | DEST tiles               | True     |
- * | ti       | The tile's index in its group of K tiles (page_layout<fmt>().group_tiles)                    | uint32_t | 0 to group_tiles - 1     | True     |
- * | rows     | DEST row offset of the page inside tile idst + 1 (several pages copied as one tile)          | uint32_t | 0, 2 * 16 * j            | False    |
+ * | Argument | Description                                                                                  | Type     | Valid Range                             | Required |
+ * |----------|----------------------------------------------------------------------------------------------|----------|-----------------------------------------|----------|
+ * | idst     | DEST tile of the output; its page must be in tile idst + 1 (UInt32), tile idst + 2 is scratch | uint32_t | DEST tiles                              | True     |
+ * | ti       | The tile's index in its group of K tiles (page_layout<fmt>().group_tiles)                    | uint32_t | 0 to group_tiles - 1                    | True     |
+ * | rows     | DEST row offset of the page inside tile idst + 1 (several pages copied as one tile)          | uint32_t | A multiple of gguf::page_tile_rows<fmt> | False    |
+ *
+ * The rows of tiles idst to idst + 2 (idst + 3 when rows > 0) must be in the current DEST section; nothing checks the
+ * end (half sync with fp32_dest_acc_en: four tiles). IQ1_M, IQ4_XS, Q5_K and Q3_K keep decoder scratch past the page
+ * in its tile: rows a multiple of 64, one page per tile.
  *
  * params = false skips phase 1 for a gguf_decode_params_per_group format whose tile idst + 2 still holds the params.
  */
