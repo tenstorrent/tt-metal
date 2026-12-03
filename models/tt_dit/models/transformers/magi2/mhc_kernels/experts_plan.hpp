@@ -132,6 +132,16 @@ FORCE_INLINE uint32_t make_plan(
     // smallest budget for a weight cost w (binary search); stats: the deal's [max row tiles per core, units]
     const auto search = [&](uint32_t w, uint32_t* stats) {
         uint32_t lo = (total + pieces * w + ncores - 1) / ncores, hi = total + pieces * w + w + 1;
+#if EX_GALLOP
+        // the answer is usually a few above the lower bound: gallop up from it (lo + 1, 3, 7, ...), then bisect
+        for (uint32_t step = 1; lo + step < hi; step = 2 * step + 1) {
+            if (deal<false>(tiles, counts, num_experts, max_rows, mt_max, w, lo + step - 1, 0, out, &dummy) <= ncores) {
+                hi = lo + step - 1;
+                break;
+            }
+            lo = lo + step;
+        }
+#endif
         while (lo < hi) {
             const uint32_t mid = (lo + hi) / 2;
             if (deal<false>(tiles, counts, num_experts, max_rows, mt_max, w, mid, 0, out, &dummy) <= ncores) {
