@@ -11,8 +11,8 @@
 namespace sparse_sdpa::tuning {
 
 // K gather: reads in flight per data-movement RISC (transaction-id ring, at most 15).
-constexpr uint32_t K_TRID_RING = 4;         // unscaled KV
-constexpr uint32_t SCALED_K_TRID_RING = 8;  // scaled FP8 KV
+constexpr uint32_t K_TRID_RING = 4;         // unscaled KV: raw tiled rows favor a shallow ring
+constexpr uint32_t SCALED_K_TRID_RING = 8;  // scaled FP8 KV: smaller rows, scale expansion to overlap
 // Landed rows whose scales the staged gather expands per fence (the fence drains the RISC's earlier stores).
 constexpr uint32_t LANDED_BATCH = 8;
 

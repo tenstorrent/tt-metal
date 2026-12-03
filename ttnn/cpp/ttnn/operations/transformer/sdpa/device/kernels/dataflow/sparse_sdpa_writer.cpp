@@ -269,7 +269,7 @@ void kernel_main() {
                         bc_sp,
                         bc_shard_stride_gap,
                         bc_slab_stride_gap,
-                        sparse_sdpa::SCALED_K_TRID_RING>(
+                        sparse_sdpa::tuning::SCALED_K_TRID_RING>(
                         kv,
                         stage,
                         dst_l1,
@@ -290,7 +290,7 @@ void kernel_main() {
                         bc_sp,
                         bc_shard_stride_gap,
                         bc_slab_stride_gap,
-                        sparse_sdpa::SCALED_K_TRID_RING>(
+                        sparse_sdpa::tuning::SCALED_K_TRID_RING>(
                         noc, kv, dst_l1, idx_ptr, base, 0, split, packed_row_bytes, kv_batch_page_offset);
                     sparse_sdpa::scatter_packed_scales<scale_blocks, fused_dequant>(
                         dst_l1, scale_dst_l1, 0, split, packed_row_bytes, latent_row_bytes);
@@ -302,7 +302,7 @@ void kernel_main() {
                     bc_sp,
                     bc_shard_stride_gap,
                     bc_slab_stride_gap,
-                    sparse_sdpa::K_TRID_RING>(
+                    sparse_sdpa::tuning::K_TRID_RING>(
                     noc, kv, dst_l1, idx_ptr, base, 0, split, k_row_bytes, kv_batch_page_offset);
             }
             kack_cb.reserve_back(1);

@@ -19,10 +19,6 @@ namespace sparse_sdpa {
 static_assert(kv_stage::L1_ALIGN % NOC_L1_WRITE_ALIGNMENT_BYTES == 0, "sample slots and the list are NoC writes");
 static_assert(kv_stage::ROWS_ALIGN % NOC_DRAM_READ_ALIGNMENT_BYTES == 0, "staged rows are DRAM read destinations");
 
-// Per-NoC trid-ring depths for each gather half. Raw tiled rows favor a shallow ring; packed scaled rows
-// benefit from more outstanding reads because each transfer is smaller and has reconstruction work to overlap.
-constexpr uint32_t K_TRID_RING = tuning::K_TRID_RING;
-constexpr uint32_t SCALED_K_TRID_RING = tuning::SCALED_K_TRID_RING;
 // Offset, in tile elements, of column zero for a logical row in the four-face tile layout.
 FORCE_INLINE uint32_t tile_col0_offset(uint32_t row) {
     const uint32_t face_row = row % tt::constants::FACE_HEIGHT;

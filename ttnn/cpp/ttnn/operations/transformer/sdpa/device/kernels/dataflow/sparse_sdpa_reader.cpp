@@ -297,7 +297,7 @@ void kernel_main() {
                     bc_sp,
                     bc_shard_stride_gap,
                     bc_slab_stride_gap,
-                    sparse_sdpa::SCALED_K_TRID_RING>(
+                    sparse_sdpa::tuning::SCALED_K_TRID_RING>(
                     kv,
                     stage,
                     k_write_ptr,
@@ -320,7 +320,7 @@ void kernel_main() {
                     bc_sp,
                     bc_shard_stride_gap,
                     bc_slab_stride_gap,
-                    sparse_sdpa::SCALED_K_TRID_RING>(
+                    sparse_sdpa::tuning::SCALED_K_TRID_RING>(
                     noc, kv, k_write_ptr, idx_ptr, slab_base, split, rows, packed_row_bytes, kv_batch_page_offset);
                 // Expand the scale rows from the reader's gathered half while the writer handles its
                 // own half. The two RISCs write disjoint rows of the same scale broadcast tiles.
@@ -420,7 +420,7 @@ void kernel_main() {
                     bc_sp,
                     bc_shard_stride_gap,
                     bc_slab_stride_gap,
-                    sparse_sdpa::K_TRID_RING>(
+                    sparse_sdpa::tuning::K_TRID_RING>(
                     noc, kv, k_write_ptr, idx_ptr, base, half, valid, k_row_bytes, kv_batch_page_offset);
                 kack_cb.wait_front(1);  // writer's half landed in cb_k_rm L1
                 kack_cb.pop_front(1);
