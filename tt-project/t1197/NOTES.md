@@ -328,3 +328,31 @@ R4. Then the 'Next step' list below (step 0 first).
   90 ticks (last 08:35 PST), so a wait needs no model wake for them while `seq1197d` runs.
 - Handed off `waiting` at 08:40 PST with `retry_when` `bash tt-project/t1197/wait1197.sh 1796330000 hf`
   (deadline 12:33 PST 12-03).
+
+## RUN 4548 (08:50-09:05 PST 12-03): the urgent update on the lx leaf; row v1nm025hf still waits for room
+
+Woken by the 08:41 PST update (delete row v1nm025lx's weight leaf if it still exists; else say so and name what
+else of mine can go; commit `tt-project/t1123/page1123.py` if its change is mine).
+- The leaf is already gone: the sequence removed it at 08:19 PST (63 G, `chains/seq.log`), after the clips were
+  exported. `/home/smarton/fasth3/data/t1123/dit_cache-v1nm025/minimax-h3/` holds only small folders.
+- Nothing else of mine can go. `/home/smarton/fasth3/data/t1123` (du, 08:55 PST): `h3-layout/v1nm025` 63 G (the
+  input of row v1nm025hf's build), `jit` 5 G (read by the two jobs left), two trees 0.2 G each, `out` 0.1 G (the
+  lossless frame dumps of ended jobs are already removed), the rest under 1 M. The private folder
+  (`/home/smarton/fasth3/private/lightx2v-10eros`: diff 1.1 G, clips 0.3 G, crops, pairs) is deliverables.
+- Room: 357 G free on /home at 08:59 PST against the 372 G line (369 at 08:20, 365 at 08:35, 360 at 08:51: it is
+  falling, `/home/smarton/fasth3/data` grew from 1033 G to 1041 G between 08:35 and 08:56 PST; newest writers t1185,
+  t1227, t1243). About 15 G must come from other tasks' data: task #1229's disk pass. Line and floor unchanged.
+- `seq1197d` and `look1197d` (run 4512) both run (`ttp detach --check`); they go on by themselves once the gate
+  passes. No blx04 job of this task is in line; 17 of 19 jobs ran.
+- `tt-project/t1123/page1123.py` was already committed (5f3bf41aea06); `tp-commit --check` lists nothing.
+- Note posted at 08:58 PST (`update: task #1197 ...`), in `state/runs/4548/progress.md`. The lx row's notice was
+  not resent.
+- New file: `tt-project/t1197/SULPHUR-NOTE-DRAFT.md`, the note to sulphur with rows 1-5 written and `ROW6` to fill
+  (3,070 characters; not sent). The 312-target route and the HyperFlow build limit in it are from
+  `tt-project/t1123/NOTES.md` lines 534-538.
+- Hand-off: `waiting` on `bash tt-project/t1197/wait1197.sh 1796330000 hf` (deadline 12:33 PST 12-03).
+
+**Next step at the wake:** unchanged from RUN 4543's list above (read row v1nm025hf, TABLE.txt, page, one notify,
+cleanup check, the note to sulphur from the draft, receipts for o408, o423, o379, hand off `done`). If the deadline
+passed with the row still held for room: `ttp note` it, hand back `waiting` with a later deadline; if task #1229's
+pass ended without freeing the room, say so in the hand-off and name the room still missing.
