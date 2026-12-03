@@ -153,6 +153,7 @@ def test_eltwise_binary_reuse_dest_quasar(
     *,
     is_perf=False,
     perf_report=None,
+    gate_lofi_on_ulp=True,
 ):
 
     use_mx = formats.input_format.is_mx_format() or formats.output_format.is_mx_format()
@@ -302,8 +303,17 @@ def test_eltwise_binary_reuse_dest_quasar(
     # Verify results match golden
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
 
+    # LoFi runs bit exact on this sweep, so one representable step is the gate
+    # it deserves. The 5% tolerance it replaces is loose enough that a device
+    # zeroing every datum below 0.05 still passes. HiFi keeps the tolerance,
+    # because its fidelity phases accumulate and drift tens of steps.
+    #
+    # Measured on the emulator over the Float16 and Float16_b sweep only, which
+    # is why the Float32 entry point below opts out until the same measurement
+    # covers it.
+    max_ulp = 1 if gate_lofi_on_ulp and math_fidelity == MathFidelity.LoFi else None
     assert passed_test(
-        golden_tensor, res_tensor, formats.output_format
+        golden_tensor, res_tensor, formats.output_format, max_ulp=max_ulp
     ), describe_mismatch(
         golden_tensor,
         res_tensor,
@@ -369,4 +379,5 @@ def test_eltwise_binary_reuse_dest_float32_quasar(
         output_dimensions,
         [PerfRunType.L1_TO_L1],
         1,
+        gate_lofi_on_ulp=False,
     )
