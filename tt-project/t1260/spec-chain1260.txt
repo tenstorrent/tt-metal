@@ -1,0 +1,7 @@
+ID=t1260-chain1260
+TASK=t1260
+CONFIG=t1260-v1tc
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1260
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1260/run1260.sh v1tc 570 ex4fl-10-f4r2-2p-s44-w,ex4fl-10-f4-eu-s44-w,ex4fl-10-f4-eu-s44-c1,ex4fl-10-f4-eu-s44-c2,ex4fl-10-f4-eu-s44-c3,ex4fl-10-f4-eu-s44-c4,ex4fl-10-f4r2-2p-s44-w2,ex4fl-10-f4r2-2p-s44-c1,ex4fl-10-f4r2-2p-s44-c2,ex4fl-10-f4r2-2p-s44-c3,ex4fl-10-f4r2-2p-s44-c4 -

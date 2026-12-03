@@ -1,0 +1,17 @@
+Request: please do not put the two-pass split "4 small + 2 full" (f4r2-2p) on streams as it is; keep one pass 4 there. One question at the end.
+
+FastH3 task #1260 checked the split on a chain of four first+last-frame clips: ErosMax v1t, 10 s, 1344x768, hedgehog ex4, seed 44, blx04 job 488, tree ltx-rt 51a4e808fa4c. Each clip starts from the previous clip's last frame; every clip gets the same last picture (as your worker told us the reference stream client does: tell us if that is wrong).
+
+Result lines:
+- Joins: 4 + 2 does not hold. Right after every join the hedgehog's head sinks about 21 px and goes soft over frames 2-6, then comes back by frames 8-12. One pass 4 keeps the head still there (0-6 px). Head pulse by our rule (3 px counts as a dip): 4 + 2 +4.3, +6.8, +7.7 px at clips 2, 3, 4; one pass 4 -0.9, -1.4, -1.4 px.
+- Seconds per clip (blx04's times, same footing): one pass 4 9.56, 9.91, 9.90, 9.90 s; 4 + 2 9.58, 9.83, 9.87, 11.17 s (its clip 4 had a 1.1 s one-off outside the forwards, cause not known). No time gain. Task #1249's 9.60 against 9.93 s was the text-encode footing, not the split.
+- Text encode: clip 1 reused it (0.02 s); every later chain clip paid it (0.33-0.41 s) in both arms of our driver, because the start picture changed.
+- What 4 + 2 does better: sign-text flicker 0.70-0.72 of one pass 4's and leaves flicker 0.79-0.82 on all four clips; last frame against the last picture 30.4-31.3 dB against 28.9-29.3 dB; the luma step at the join frame -5.1 to -5.6 grey levels against -7.3.
+- Both arms: each clip opens 5-8 grey levels darker than the picture it starts from, and from clip 2 on the chain sits about 15 (one pass 4) or 11 (4 + 2) grey levels under the first picture, steady after clip 2.
+- Not known: one seed and one case only; what causes the dip; VBench was not run.
+
+Files on blx04: /home/smarton/fasth3/private/stream-split/chain/TABLE-CHAIN.txt (all rows), pairs/join-c2-c3-slow.mp4 and sheets/join-head-c2-c3.png in the same folder (the dip, side by side).
+
+Question: does your stream worker pay the text encode again on each chain clip, or is its cache keyed so the same prompt is reused across the chain? We did not check the served worker.
+
+[Authored by AI]

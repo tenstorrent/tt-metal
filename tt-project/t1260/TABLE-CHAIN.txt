@@ -1,0 +1,252 @@
+TABLE-CHAIN.txt - task #1260, FastH3 (order of message id 2848 part B, o478): 4 small + 2 full against one pass 4
+as served on a chain of four first+last-frame clips. Written 2026-12-03 about 13:05 PST, after the rule
+(RULE-CHAIN.txt in this folder, sha256 656021fbac00..., written before any clip was opened, not rewritten).
+
+VERDICT
+ At the joins of a 4-clip chain, 4 small + 2 full does NOT hold against one pass 4: right after every join its
+ hedgehog head dips (head pulse +4.3, +6.8, +7.7 px at clips 2, 3, 4; one pass 4: -0.9, -1.4, -1.4 px; by the rule
+ 3 px counts as a dip), and the dip grows along the chain. The look agrees. Do not put 4 + 2 on streams as it is.
+
+WHAT WAS RUN
+ One blx04 job (broker job 488, 12:34:34 - 12:38:54 PST 12-03, completed, exit 0), tree copy of ltx-rt 51a4e808fa4c,
+ build e73131f2687c, task 1236's ErosMax v1t leaf. ErosMax v1t, 10 s (243 frames), 1344x768, first+last frame,
+ case ex4 (hedgehog), seed 44. Two arms: one pass 4 as served (euler, 4 forwards; "1p4") and 4 small + 2 full (lcm,
+ 4 forwards at the small size, learned upscaler, 2 full forwards; "4+2"). Per arm: warm-up clips dropped, then a
+ chain of four clips: clip 1 starts from the case's start picture, clips 2-4 each start from frame 242 (the last)
+ of the same arm's previous clip, taken from its lossless frames. Every clip got the case's last picture: sulphur's
+ reference stream client sends the same request body with each chain clip (sulphur's worker says so; not checked
+ here). Same start noise on all eight clips. Section A below lists each clip's pictures with their hashes.
+ Measures are on the served export (x264 veryfast crf 17, no sharpen, from the lossless frames).
+ Only these two ErosMax arms were rendered, read and measured. VBench is not run here.
+
+J. THE JOINS BY THE RULE (4+2 against 1p4; section E below has every number)
+ join c1->c2: J1 head pulse FAIL (+4.3 px against -0.9) | J2 head luma pass | J3 head detail pass | J4 join frame pass | J5 look FAIL
+ join c2->c3: J1 head pulse FAIL (+6.8 px against -1.4) | J2 pass | J3 pass | J4 pass | J5 look FAIL
+ join c3->c4: J1 head pulse FAIL (+7.7 px against -1.4) | J2 pass | J3 FAIL (head hair share 0.84 of 1p4's at frame 4) | J4 pass | J5 look FAIL
+ growth, 4+2, clip 4 against clip 2: the pulse figure grows (+7.7 against +4.3 px); head luma, detail and luma
+ against the first picture do not grow.
+ clip 1 (beside them, not part of the verdict): pulse 4+2 +1.3 px, 1p4 +0.6 px.
+ The look (J5), read on sheets/join-head-c*.png and sheets/join-whole-c2-c3.png: at every join 4+2's head sinks
+ about 20 px and goes soft over frames 2-6, then comes back up and turns by frames 8-12. One pass 4 holds the head
+ still over frames 0-4 and turns it smoothly from frame 6. The head's vertical place in 4+2 (px down, frames 1-8):
+ c2 0 1 3 7 14 21 21 19; c3 1 4 8 16 20 21 15 8; c4 1 4 8 15 20 21 16 9. One pass 4 over the same frames: 0 to 6.
+ The dip is about as deep at each join (21 px down); in clips 3 and 4 it comes a frame earlier and more of it is
+ undone by frames 7-12, which is what the rule's pulse figure counts and why that figure grows.
+ What holds: the join frame itself is no worse with 4+2 (J4). Both arms step darker at each join; 4+2's step is
+ the smaller one (see D).
+
+S. SECONDS PER CLIP (blx04's times, job 488's own log; host load 18-28 during the job; section B has the parts)
+ clip   1p4       text encode   4+2        text encode   4+2 - 1p4
+ c1     9.563 s   reused 0.02   9.579 s    reused 0.02   +0.016 s
+ c2     9.910 s   paid 0.36     9.827 s    paid 0.34     -0.083 s
+ c3     9.896 s   paid 0.34     9.868 s    paid 0.33     -0.028 s
+ c4     9.902 s   paid 0.36     11.166 s   paid 0.41     +1.264 s (+0.118 s without the one-off below and the text encode)
+ On one footing 4+2 is not faster in a way that matters: within 0.1 s of one pass 4 on clips 1-3. Task 1249's
+ 9.60 against 9.93 s was the text-encode footing (one pass 4's clip paid it there, the splits reused it).
+ In this job every chain clip after the first paid the text encode (0.33-0.41 s) in both arms: a new start picture
+ made a new key. Whether the served worker pays it on each chain clip is not checked.
+ Parts add up to the whole clip within 0.001 s on seven clips and 0.009 s on 4+2 c4.
+ 4+2 c4's one-off: 1.104 s inside the second pass, outside its two forwards. The log does not name it; the host
+ was loaded. One occurrence in four clips; whether it recurs is not known.
+ 4+2's start/last picture encode takes 0.37-0.39 s against one pass 4's 0.16-0.17 s (its forwards are 0.16-0.26 s
+ shorter, which this eats).
+
+D. DETAIL AND LUMA AT THE JOINS (frame 0 of the clip against its own start picture = the previous clip's last frame)
+ join     luma step, whole frame      hair ratio, whole frame    edge ratio, whole frame    change at the join
+          1p4      4+2                1p4     4+2                1p4     4+2                1p4     4+2
+ c1->c2   -7.33    -5.56              0.88    0.97               0.88    0.94               2.72    2.40
+ c2->c3   -7.30    -5.08              0.88    0.98               0.87    0.93               2.75    2.50
+ c3->c4   -7.33    -5.45              0.88    0.99               0.88    0.94               2.77    2.43
+ (luma in grey levels of 255; hair and edge as a share of the start picture's; change = mean |difference| with the
+ mean step taken out; the median frame pair before a join sits at 0.85-0.98 in clips 2-3, 1.4-3.0 in clip 1)
+ Both arms: each clip opens 5-8 grey levels darker than the picture it starts from, and from clip 2 on the chain
+ sits about 15 (1p4) and 11 (4+2) grey levels under the case's first picture, steady after clip 2 (section F).
+ This is a fault of both arms, larger for one pass 4; it is not the head dip.
+ In the fur window 4+2 loses more detail than one pass 4 at frame 4 of clips 2-4 (hair share 0.42-0.54 against
+ 0.61-0.65): the dip. At frame 8 they are alike in clips 3-4 (0.38-0.41 against 0.39-0.41). At frames 24 and 120
+ 4+2 keeps more (0.53-0.77 against 0.36-0.54).
+
+F. FLICKER (first.py's still-pixel number, frames 24 to the end; lower is steadier) - also the row for order o379
+ clip   sign text 1p4   4+2    ratio            leaves 1p4   4+2    ratio
+ c1     0.43            0.31   0.72 reduced     0.32         0.26   0.79 reduced
+ c2     0.46            0.32   0.70 reduced     0.32         0.27   0.82 reduced
+ c3     0.48            0.34   0.70 reduced     0.33         0.26   0.80 reduced
+ c4     0.47            0.34   0.71 reduced     0.33         0.26   0.80 reduced
+
+L. LAST FRAME AGAINST ITS LAST PICTURE (PSNR, luma offset in grey levels)
+ clip   1p4                4+2
+ c1     29.29 dB, -6.87    31.33 dB, -4.92
+ c2     29.18 dB, -6.54    30.73 dB, -4.91
+ c3     29.06 dB, -6.42    30.45 dB, -5.02
+ c4     28.93 dB, -6.45    30.44 dB, -4.78
+ 4+2 meets the last picture as well as one pass 4 on every clip (1.4-2.0 dB closer, 1.4-2.0 grey levels less dark).
+
+WHAT THIS MEANS
+ 4+2 is better than one pass 4 on flicker, on the last frame and on the join frame itself, and it costs the same
+ time. It fails on one thing: the head moves down and softens in the first quarter second after each join, and
+ more so with each clip of the chain. A viewer of a stream would see the hedgehog nod at every join.
+ Task 1249 found the same dip on single clips (frames 2-5); the chain does not cure it.
+
+NOT KNOWN
+ - One seed, one case, one chain of four. Whether the dip shows on other scenes is not known.
+ - What causes the dip (the small pass, the upscaler, or the second pass at the start frame) was not looked for.
+ - Whether the served worker pays the text encode on each chain clip, and whether its stream client really sends
+   the same last picture with each clip (peer data).
+ - The cause of 4+2 c4's 1.1 s one-off, and whether it recurs.
+ - VBench is not run here.
+ - Clip 1's pulse figure (+1.3 px) understates clip 1's dip: its head is 14 px down at frames 3-4 and back by
+   frames 6-7, then moves on up, which the rule's "frames 7-12" term hides. Clip 1 is not part of the verdict.
+ - One pass 4's head also moves down, 14-15 px, but later and slowly (frames 8-11): not a dip by the rule.
+
+FILES (this folder)
+ RULE-CHAIN.txt, RULE-CHAIN.sha256   the rule, written first
+ clips/      the eight served exports and the start picture of clips 2-4 (v1tc-ex4fl-10-f4-eu-s44-c1..c4 is one
+             pass 4, v1tc-ex4fl-10-f4r2-2p-s44-c1..c4 is 4+2)
+ pairs/      clip1..clip4.mp4 (1p4 left, 4+2 right), chain-c1-c4.mp4 (the whole chain), join-c1-c2 / c2-c3 /
+             c3-c4.mp4 and their -slow.mp4 (the join window: colour above, difference x8 below)
+ sheets/     join-head-*.png and join-whole-*.png (frames around each join, with difference tiles)
+ crops/      head-c1..c4.png, fur-c1..c4.png
+ rows/       rows-v1tc.txt (all rows, copied below), rows-chain.json, first-v1tc.txt (first.py's lines)
+ warmup/     the dropped warm-up exports (not measured)
+ records/    the blx04 job's own records of the eleven renders (one .json a clip), run.log, renders.jsonl,
+             progress.jsonl, setup.jsonl. The lossless frame dumps were deleted after the exports; the rows
+             are re-made from the exports and these records: T1260_O=<this folder>/records with
+             measure1260.py rows (checked: the same rows).
+ Scripts: tt-project/t1260/ in the tt-metal checkout (chain1260.sh, run1260.sh, drive_t1260.py, post1260.sh,
+ measure1260.py).
+
+ALL ROWS (rows/rows-v1tc.txt, as measure1260.py wrote them)
+
+== A. the pictures each clip got and the start noise (from the blx04 job's own records) ==
+1p4 c1: start picture = ex4-first.png (sha256 fa775f75695ceac3); last picture = ex4-last.png (sha256 b7ceefb82f790081); video noise 66c38c4a09d805db; frames crc32 4f700fce; program-cache misses 0; warnings 0
+1p4 c2: start picture = frame 242 (the last) of v1tc-ex4fl-10-f4-eu-s44-c1.yuv (sha256 653d802ed71bc7b1); last picture = ex4-last.png (sha256 b7ceefb82f790081); video noise 66c38c4a09d805db; frames crc32 3a99be42; program-cache misses 0; warnings 0
+1p4 c3: start picture = frame 242 (the last) of v1tc-ex4fl-10-f4-eu-s44-c2.yuv (sha256 550023cfa751cfb8); last picture = ex4-last.png (sha256 b7ceefb82f790081); video noise 66c38c4a09d805db; frames crc32 930a6d2d; program-cache misses 0; warnings 0
+1p4 c4: start picture = frame 242 (the last) of v1tc-ex4fl-10-f4-eu-s44-c3.yuv (sha256 2fe8c528aaf79ef7); last picture = ex4-last.png (sha256 b7ceefb82f790081); video noise 66c38c4a09d805db; frames crc32 5ef72b84; program-cache misses 0; warnings 0
+4+2 c1: start picture = ex4-first.png (sha256 fa775f75695ceac3); last picture = ex4-last.png (sha256 b7ceefb82f790081); video noise 66c38c4a09d805db, second pass fb451f5d4df5f55f; frames crc32 1f00203c; program-cache misses 0; warnings 0
+4+2 c2: start picture = frame 242 (the last) of v1tc-ex4fl-10-f4r2-2p-s44-c1.yuv (sha256 fb841af529540b62); last picture = ex4-last.png (sha256 b7ceefb82f790081); video noise 66c38c4a09d805db, second pass fb451f5d4df5f55f; frames crc32 6bceccb8; program-cache misses 0; warnings 0
+4+2 c3: start picture = frame 242 (the last) of v1tc-ex4fl-10-f4r2-2p-s44-c2.yuv (sha256 3293386c41e7427d); last picture = ex4-last.png (sha256 b7ceefb82f790081); video noise 66c38c4a09d805db, second pass fb451f5d4df5f55f; frames crc32 67c22c77; program-cache misses 0; warnings 0
+4+2 c4: start picture = frame 242 (the last) of v1tc-ex4fl-10-f4r2-2p-s44-c3.yuv (sha256 9ea47c0b3a6cf8b9); last picture = ex4-last.png (sha256 b7ceefb82f790081); video noise 66c38c4a09d805db, second pass fb451f5d4df5f55f; frames crc32 bd86980a; program-cache misses 0; warnings 0
+why (start, c2-c4): clip 2 of the chain starts from the last frame of the same arm's clip 1, from its lossless frames (BT.601 limited range to RGB, chroma bilinear, 8 bits)
+why (last): the case's last picture (last.jpg fitted to 1344x768) for every clip: sulphur's reference stream client sends the same request body with each chain clip (peer data, not checked)
+same start noise on all eight clips: yes
+
+== B. seconds per clip (blx04's, job 488; every figure from that job's own records) ==
+whole = text encode + picture encode + other before the first forward + forwards + in the denoise section outside
+the forwards + sound decode + video decode + residue. forwards, 1p4: 4 x per-forward + set-up; 4+2: pass 1
+(4 x small forward + set-up) + the learned upscaler + pass 2 (2 x full forward + set-up).
+1p4 c1: whole 9.563 s | text encode 0.018 (reused) | picture encode 0.169 | other before 0.080 | forwards 7.629 (4 x 1.884 + set-up 0.093) | outside the forwards 0.016 | sound decode 0.373 | video decode 1.277 | parts 9.562 | residue +0.001 | host load 20
+1p4 c2: whole 9.910 s | text encode 0.363 (paid) | picture encode 0.164 | other before 0.072 | forwards 7.634 (4 x 1.887 + set-up 0.086) | outside the forwards 0.013 | sound decode 0.382 | video decode 1.282 | parts 9.910 | residue -0.000 | host load 20
+1p4 c3: whole 9.896 s | text encode 0.342 (paid) | picture encode 0.165 | other before 0.060 | forwards 7.625 (4 x 1.887 + set-up 0.077) | outside the forwards 0.014 | sound decode 0.396 | video decode 1.294 | parts 9.896 | residue +0.000 | host load 18
+1p4 c4: whole 9.902 s | text encode 0.356 (paid) | picture encode 0.168 | other before 0.061 | forwards 7.628 (4 x 1.883 + set-up 0.096) | outside the forwards 0.014 | sound decode 0.385 | video decode 1.289 | parts 9.901 | residue +0.001 | host load 22
+4+2 c1: whole 9.579 s | text encode 0.019 (reused) | picture encode 0.392 | other before 0.061 | forwards 7.440 (pass 1: 4 x 0.737 + set-up 0.073; upscaler 0.289; pass 2: 2 x 1.901 + set-up 0.328) | outside the forwards 0.010 | sound decode 0.376 | video decode 1.281 | parts 9.579 | residue +0.000 | host load 26
+4+2 c2: whole 9.827 s | text encode 0.339 (paid) | picture encode 0.377 | other before 0.058 | forwards 7.378 (pass 1: 4 x 0.729 + set-up 0.078; upscaler 0.287; pass 2: 2 x 1.895 + set-up 0.307) | outside the forwards 0.002 | sound decode 0.392 | video decode 1.280 | parts 9.826 | residue +0.001 | host load 28
+4+2 c3: whole 9.868 s | text encode 0.331 (paid) | picture encode 0.374 | other before 0.058 | forwards 7.404 (pass 1: 4 x 0.734 + set-up 0.079; upscaler 0.300; pass 2: 2 x 1.887 + set-up 0.315) | outside the forwards 0.006 | sound decode 0.412 | video decode 1.282 | parts 9.867 | residue +0.001 | host load 28
+4+2 c4: whole 11.166 s | text encode 0.412 (paid) | picture encode 0.383 | other before 0.086 | forwards 7.468 (pass 1: 4 x 0.729 + set-up 0.113; upscaler 0.296; pass 2: 2 x 1.900 + set-up 0.343) | outside the forwards 1.104 | sound decode 0.423 | video decode 1.281 | parts 11.157 | residue +0.009 | host load 28
+c1: 4+2 - 1p4 = +0.016 s (text encode reused / reused); with the text encode taken out +0.015 s; with the text encode and the time outside the forwards taken out +0.021 s
+c2: 4+2 - 1p4 = -0.083 s (text encode paid / paid); with the text encode taken out -0.059 s; with the text encode and the time outside the forwards taken out -0.048 s
+c3: 4+2 - 1p4 = -0.028 s (text encode paid / paid); with the text encode taken out -0.017 s; with the text encode and the time outside the forwards taken out -0.009 s
+c4: 4+2 - 1p4 = +1.264 s (text encode paid / paid); with the text encode taken out +1.208 s; with the text encode and the time outside the forwards taken out +0.118 s
+1p4: c1 9.563 s (text encode reused); c2-c4 mean 9.903 s (text encode paid), lowest 9.896, highest 9.910
+4+2: c1 9.579 s (text encode reused); c2-c4 mean 10.287 s (text encode paid), lowest 9.827, highest 11.166
+
+== C. the head region (rule 1; window x 240..463, y 328..535) ==
+h1 head luma against the clip's own start picture, grey levels, frames 0..12:
+  c1 1p4: -7.9 -6.6 -6.5 -6.0 -6.4 -4.8 -4.1 -4.1 -6.0 -6.4 -5.3 -5.3 -5.2 | largest |Lh| over 0..8 7.9, swing 3.9
+  c1 4+2: -6.2 -4.7 -3.1 -2.9 -3.6 -2.7 -2.8 -4.5 -4.2 -1.8 -0.2 -0.2 +0.0 | largest |Lh| over 0..8 6.2, swing 3.5
+  c2 1p4: -7.6 -6.4 -6.2 -5.9 -6.1 -4.8 -3.6 -3.3 -3.5 -2.2 -2.3 -3.2 -6.0 | largest |Lh| over 0..8 7.6, swing 4.4
+  c2 4+2: -5.2 -4.2 -3.7 -3.2 -3.4 -2.4 -0.9 -0.3 -0.9 +0.2 +0.1 -1.7 -2.1 | largest |Lh| over 0..8 5.2, swing 4.9
+  c3 1p4: -7.5 -6.2 -5.8 -5.6 -5.7 -4.3 -3.3 -3.2 -4.1 -3.0 -2.9 -3.6 -5.8 | largest |Lh| over 0..8 7.5, swing 4.3
+  c3 4+2: -4.9 -3.8 -2.5 -1.6 -2.1 -1.2 -0.8 -1.3 -2.9 -2.0 +0.4 +0.7 +0.6 | largest |Lh| over 0..8 4.9, swing 4.1
+  c4 1p4: -7.6 -6.2 -5.8 -5.5 -5.6 -4.0 -3.1 -3.1 -4.1 -2.8 -2.7 -3.7 -5.6 | largest |Lh| over 0..8 7.6, swing 4.5
+  c4 4+2: -5.5 -4.5 -2.8 -1.9 -2.5 -1.1 -0.5 -0.7 -2.6 -2.1 -1.0 -0.7 -0.3 | largest |Lh| over 0..8 5.5, swing 5.0
+h2 head hair share against the clip's own start picture, frames 0, 2, 4, 8:
+  c1 1p4: 0:0.71 2:0.75 4:0.76 8:0.75
+  c1 4+2: 0:0.84 2:0.85 4:0.98 8:0.79
+  c2 1p4: 0:0.76 2:0.74 4:0.76 8:0.82
+  c2 4+2: 0:0.85 2:0.80 4:0.74 8:0.77
+  c3 1p4: 0:0.76 2:0.73 4:0.75 8:0.73
+  c3 4+2: 0:0.83 2:0.76 4:0.69 8:0.66
+  c4 1p4: 0:0.75 2:0.71 4:0.74 8:0.68
+  c4 4+2: 0:0.81 2:0.72 4:0.62 8:0.65
+h3 head move against frame 0 (dx,dy in px; dy > 0 is down), frames 1..12, and the pulse (largest move over 1..6
+   minus smallest over 7..12; 3 px or more counts as a head dip):
+  c1 1p4: 0,0 0,1 1,2 2,2 4,0 7,-6 7,-5 10,-11 13,-16 18,-22 18,-22 20,-23 | pulse +0.6 px
+  c1 4+2: 0,4 0,10 1,14 2,14 4,11 7,3 10,-8 13,-18 14,-24 14,-24 14,-24 14,-24 | pulse +1.3 px
+  c2 1p4: 0,0 0,0 0,0 0,0 -1,0 -2,1 -3,1 -4,4 -6,8 -9,12 -12,14 -13,10 | pulse -0.9 px
+  c2 4+2: 0,0 0,1 0,3 0,7 -1,14 -5,21 -8,21 -10,19 -13,14 -17,-3 -18,-13 -18,-20 | pulse +4.3 px (a head dip)
+  c3 1p4: 0,0 0,0 0,0 0,0 -1,0 -2,1 -3,2 -5,5 -7,9 -10,13 -13,14 -13,9 | pulse -1.4 px
+  c3 4+2: 0,1 0,4 0,8 -3,16 -6,20 -9,21 -11,15 -14,8 -16,0 -17,-14 -17,-19 -15,-23 | pulse +6.8 px (a head dip)
+  c4 1p4: 0,0 0,0 0,0 0,0 -1,0 -2,2 -3,3 -4,6 -7,10 -11,15 -12,13 -12,8 | pulse -1.4 px
+  c4 4+2: 0,1 0,4 0,8 -2,15 -5,20 -9,21 -11,16 -14,9 -15,2 -18,-12 -19,-18 -19,-22 | pulse +7.7 px (a head dip)
+h4 head change, mean |Y[t] - Y[0]| over the window, grey levels, frames 1..12 (no threshold):
+  c1 1p4: 3.5 6.0 11.1 16.7 20.1 27.6 27.5 35.3 42.8 48.6 48.6 49.8
+  c1 4+2: 19.3 31.6 37.7 38.5 34.2 27.2 35.3 44.9 49.1 51.7 53.6 54.9
+  c2 1p4: 1.7 2.2 2.5 2.8 5.6 11.0 14.1 22.8 32.5 40.3 43.2 42.8
+  c2 4+2: 2.6 7.7 16.8 28.2 36.3 43.3 45.8 46.4 45.1 40.9 43.9 49.3
+  c3 1p4: 1.8 2.4 2.6 2.9 6.5 13.1 14.9 26.4 36.1 41.4 43.8 42.7
+  c3 4+2: 6.7 19.5 30.9 38.5 43.9 46.2 44.5 42.3 42.2 45.2 48.6 50.3
+  c4 1p4: 1.9 2.5 2.8 3.0 6.0 13.9 17.5 27.7 36.9 43.0 43.9 42.4
+  c4 4+2: 5.1 19.2 30.6 38.2 44.0 47.2 45.6 43.4 41.7 43.8 47.5 49.6
+
+== D. the joins (rule 2): clip k-1's last frame (242) to clip k's frame 0, on the exports ==
+  c1->c2 1p4: j1 luma step whole frame -7.33, head -7.68 grey levels | j2 hair whole 0.88, fur 0.77; edge whole 0.88, fur 0.84 | j3 change at the join 2.72 (median of the 24 pairs before it 3.04); head window 5.03 (before 0.47)
+       frame-to-frame luma steps: last 6 pairs of c1 +0.03 -0.54 +0.38 -0.03 +0.06 +0.01 | JOIN -7.33 | first 8 pairs of c2 +0.95 +0.17 +0.14 -0.00 +0.36 +0.03 +0.06 -0.13
+       frame-to-frame change (mean step removed): JOIN 2.72 | first 12 pairs of c2 0.76 0.47 0.30 0.16 0.85 0.68 0.52 1.22 1.88 1.78 1.29 1.73
+  c1->c2 4+2: j1 luma step whole frame -5.56, head -5.26 grey levels | j2 hair whole 0.97, fur 0.78; edge whole 0.94, fur 0.85 | j3 change at the join 2.40 (median of the 24 pairs before it 1.43); head window 4.80 (before 0.83)
+       frame-to-frame luma steps: last 6 pairs of c1 +0.17 -0.26 +0.33 -0.04 +0.05 -0.00 | JOIN -5.56 | first 8 pairs of c2 +0.77 +0.10 +0.13 -0.12 +0.11 -0.10 -0.00 -0.20
+       frame-to-frame change (mean step removed): JOIN 2.40 | first 12 pairs of c2 0.80 0.70 1.00 1.53 1.88 2.05 0.84 1.02 1.56 2.88 2.25 1.82
+  c2->c3 1p4: j1 luma step whole frame -7.30, head -7.70 grey levels | j2 hair whole 0.88, fur 0.80; edge whole 0.87, fur 0.81 | j3 change at the join 2.75 (median of the 24 pairs before it 0.87); head window 5.26 (before 0.57)
+       frame-to-frame luma steps: last 6 pairs of c2 +0.04 -0.60 +0.37 -0.03 +0.08 -0.01 | JOIN -7.30 | first 8 pairs of c3 +1.00 +0.23 +0.13 +0.01 +0.40 +0.03 +0.06 -0.20
+       frame-to-frame change (mean step removed): JOIN 2.75 | first 12 pairs of c3 0.77 0.55 0.28 0.17 0.92 0.80 0.41 1.51 1.97 1.51 1.24 1.76
+  c2->c3 4+2: j1 luma step whole frame -5.08, head -4.97 grey levels | j2 hair whole 0.98, fur 0.90; edge whole 0.93, fur 0.87 | j3 change at the join 2.50 (median of the 24 pairs before it 0.85); head window 4.83 (before 1.37)
+       frame-to-frame luma steps: last 6 pairs of c2 +0.12 -0.30 +0.35 -0.04 +0.06 -0.00 | JOIN -5.08 | first 8 pairs of c3 +0.90 +0.23 +0.13 -0.12 +0.22 -0.07 +0.04 -0.16
+       frame-to-frame change (mean step removed): JOIN 2.50 | first 12 pairs of c3 1.03 1.49 1.63 1.65 1.83 1.09 1.41 2.02 2.36 3.10 1.80 1.28
+  c3->c4 1p4: j1 luma step whole frame -7.33, head -7.78 grey levels | j2 hair whole 0.88, fur 0.77; edge whole 0.88, fur 0.82 | j3 change at the join 2.77 (median of the 24 pairs before it 0.98); head window 5.28 (before 0.74)
+       frame-to-frame luma steps: last 6 pairs of c3 +0.04 -0.62 +0.41 -0.02 +0.10 -0.01 | JOIN -7.33 | first 8 pairs of c4 +1.03 +0.24 +0.15 +0.01 +0.40 +0.02 +0.04 -0.19
+       frame-to-frame change (mean step removed): JOIN 2.77 | first 12 pairs of c4 0.77 0.56 0.31 0.17 0.92 0.91 0.57 1.43 1.97 1.72 1.24 1.73
+  c3->c4 4+2: j1 luma step whole frame -5.45, head -5.50 grey levels | j2 hair whole 0.99, fur 0.86; edge whole 0.94, fur 0.85 | j3 change at the join 2.43 (median of the 24 pairs before it 0.85); head window 4.96 (before 1.74)
+       frame-to-frame luma steps: last 6 pairs of c3 +0.13 -0.31 +0.41 -0.01 +0.10 -0.02 | JOIN -5.45 | first 8 pairs of c4 +0.83 +0.21 +0.11 -0.15 +0.17 -0.11 +0.04 -0.20
+       frame-to-frame change (mean step removed): JOIN 2.43 | first 12 pairs of c4 1.00 1.53 1.60 1.70 1.95 1.37 1.27 1.93 2.18 3.11 1.94 1.44
+
+== E. holds at a join (rule 3; numbers only, J5 is the look) and growth (rule 4) ==
+  join c1->c2: J1 FAIL (pulse 4+2 +4.3 px, 1p4 -0.9 px) | J2 pass (largest |Lh| 4+2 5.2, 1p4 7.6; swing 4+2 4.9, 1p4 4.4) | J3 pass (head hair share 4+2 / 1p4 at 2, 4, 8: 1.08, 0.99, 0.94) | J4 pass (|luma step| 4+2 5.56, 1p4 7.33: pass; hair ratio 4+2 0.97, 1p4 0.88: pass; change 4+2 2.40, 1p4 2.72, ratio 0.88: pass)
+  join c2->c3: J1 FAIL (pulse 4+2 +6.8 px, 1p4 -1.4 px) | J2 pass (largest |Lh| 4+2 4.9, 1p4 7.5; swing 4+2 4.1, 1p4 4.3) | J3 pass (head hair share 4+2 / 1p4 at 2, 4, 8: 1.05, 0.92, 0.91) | J4 pass (|luma step| 4+2 5.08, 1p4 7.30: pass; hair ratio 4+2 0.98, 1p4 0.88: pass; change 4+2 2.50, 1p4 2.75, ratio 0.91: pass)
+  join c3->c4: J1 FAIL (pulse 4+2 +7.7 px, 1p4 -1.4 px) | J2 pass (largest |Lh| 4+2 5.5, 1p4 7.6; swing 4+2 5.0, 1p4 4.5) | J3 FAIL (head hair share 4+2 / 1p4 at 2, 4, 8: 1.02, 0.84, 0.96) | J4 pass (|luma step| 4+2 5.45, 1p4 7.33: pass; hair ratio 4+2 0.99, 1p4 0.88: pass; change 4+2 2.43, 1p4 2.77, ratio 0.88: pass)
+  clip 1 (beside them, not part of the verdict): pulse 4+2 +1.3 px, 1p4 +0.6 px; largest |Lh| 4+2 6.2, 1p4 7.9; swing 4+2 3.5, 1p4 3.9; head hair share 4+2 / 1p4 at 2, 4, 8: 1.14, 1.28, 1.06
+  growth, 4+2, clip 4 against clip 2: pulse +7.7 against +4.3 px: GROWS | largest |Lh| 5.5 against 5.2: does not grow | whole-frame hair share against first.jpg at frame 0, 4+2 / 1p4: c4 1.37, c2 1.30: does not grow | whole-frame luma against first.jpg at frame 0, 4+2 - 1p4: c4 +3.28, c2 +3.71: does not grow
+  by the numbers (J1-J4 at all three joins, nothing grows): does not hold
+
+== F. detail and luma (rule 6), frames 0, 2, 4, 8, 24, 120 ==
+hair and edge: share of the picture's energy in that band (1.00 = as much as the picture); luma: frame - picture, grey levels.
+against the clip's own start picture:
+  c1 1p4: hair whole 0.78 0.78 0.78 0.79 0.81 0.78 | hair fur 0.79 0.72 0.71 0.72 1.14 0.77 | edge whole 0.84 0.85 0.85 0.86 0.89 0.87 | edge fur 0.79 0.80 0.69 0.62 0.90 0.62 | luma -8.0 -7.1 -7.1 -6.9 -7.9 -9.1
+  c1 4+2: hair whole 0.90 0.90 0.92 0.92 1.02 0.98 | hair fur 0.90 0.76 0.88 0.83 1.25 1.23 | edge whole 0.90 0.91 0.92 0.94 0.98 0.96 | edge fur 0.87 0.82 0.82 0.84 1.01 0.92 | luma -6.0 -5.6 -5.6 -5.2 -5.5 -7.3
+  c2 1p4: hair whole 0.86 0.86 0.87 0.87 0.90 0.97 | hair fur 0.70 0.65 0.65 0.50 0.41 0.54 | edge whole 0.87 0.90 0.90 0.91 0.95 0.98 | edge fur 0.82 0.83 0.83 0.58 0.65 0.64 | luma -7.3 -6.1 -6.0 -5.7 -6.4 -3.5
+  c2 4+2: hair whole 0.95 0.95 0.94 0.93 1.01 1.11 | hair fur 0.67 0.61 0.54 0.35 0.53 0.76 | edge whole 0.94 0.96 0.94 0.94 0.98 1.01 | edge fur 0.83 0.83 0.70 0.48 0.70 0.70 | luma -5.5 -4.6 -4.6 -4.8 -5.3 -2.3
+  c3 1p4: hair whole 0.85 0.85 0.86 0.84 0.85 0.91 | hair fur 0.68 0.63 0.64 0.41 0.36 0.49 | edge whole 0.87 0.90 0.90 0.89 0.93 0.95 | edge fur 0.80 0.81 0.81 0.54 0.61 0.62 | luma -7.2 -6.0 -5.9 -5.6 -6.1 -4.1
+  c3 4+2: hair whole 0.94 0.93 0.92 0.89 1.00 1.05 | hair fur 0.75 0.61 0.45 0.41 0.71 0.72 | edge whole 0.93 0.95 0.93 0.94 0.98 1.00 | edge fur 0.84 0.72 0.53 0.57 0.75 0.66 | luma -5.0 -3.9 -3.9 -3.9 -4.1 -2.4
+  c4 1p4: hair whole 0.84 0.85 0.86 0.83 0.84 0.90 | hair fur 0.64 0.59 0.61 0.39 0.36 0.48 | edge whole 0.87 0.90 0.90 0.89 0.93 0.95 | edge fur 0.81 0.82 0.82 0.52 0.63 0.60 | luma -7.3 -6.0 -5.9 -5.6 -6.2 -3.9
+  c4 4+2: hair whole 0.95 0.94 0.91 0.89 0.99 1.02 | hair fur 0.74 0.58 0.42 0.38 0.69 0.77 | edge whole 0.94 0.96 0.94 0.94 0.98 0.98 | edge fur 0.83 0.71 0.53 0.54 0.73 0.70 | luma -5.4 -4.4 -4.4 -4.5 -5.1 -1.0
+against first.jpg (ex4-first.png):
+  c1 1p4: hair whole 0.78 0.78 0.78 0.79 0.81 0.78 | hair fur 0.79 0.72 0.71 0.72 1.14 0.77 | edge whole 0.84 0.85 0.85 0.86 0.89 0.87 | edge fur 0.79 0.80 0.69 0.62 0.90 0.62 | luma -8.0 -7.1 -7.1 -6.9 -7.9 -9.1
+  c1 4+2: hair whole 0.90 0.90 0.92 0.92 1.02 0.98 | hair fur 0.90 0.76 0.88 0.83 1.25 1.23 | edge whole 0.90 0.91 0.92 0.94 0.98 0.96 | edge fur 0.87 0.82 0.82 0.84 1.01 0.92 | luma -6.0 -5.6 -5.6 -5.2 -5.5 -7.3
+  c2 1p4: hair whole 0.72 0.73 0.73 0.73 0.76 0.82 | hair fur 1.31 1.22 1.23 0.95 0.77 1.01 | edge whole 0.80 0.82 0.82 0.83 0.87 0.89 | edge fur 0.97 0.97 0.97 0.68 0.76 0.75 | luma -15.3 -14.2 -14.1 -13.7 -14.4 -11.6
+  c2 4+2: hair whole 0.94 0.94 0.93 0.92 0.99 1.09 | hair fur 1.37 1.25 1.11 0.72 1.08 1.55 | edge whole 0.92 0.94 0.92 0.92 0.95 0.99 | edge fur 1.07 1.07 0.90 0.62 0.91 0.90 | luma -11.6 -10.7 -10.7 -10.9 -11.5 -8.4
+  c3 1p4: hair whole 0.77 0.77 0.78 0.76 0.78 0.82 | hair fur 1.50 1.40 1.42 0.91 0.80 1.10 | edge whole 0.82 0.84 0.84 0.84 0.88 0.89 | edge fur 0.99 1.00 1.00 0.66 0.75 0.76 | luma -15.0 -13.7 -13.6 -13.3 -13.9 -11.8
+  c3 4+2: hair whole 1.02 1.01 0.99 0.96 1.08 1.13 | hair fur 1.53 1.23 0.91 0.83 1.43 1.46 | edge whole 0.94 0.95 0.94 0.94 0.98 1.00 | edge fur 1.08 0.93 0.68 0.74 0.97 0.85 | luma -11.1 -10.0 -10.0 -9.9 -10.1 -8.5
+  c4 1p4: hair whole 0.78 0.79 0.79 0.76 0.78 0.83 | hair fur 1.46 1.34 1.40 0.88 0.81 1.10 | edge whole 0.82 0.85 0.85 0.84 0.88 0.90 | edge fur 0.99 1.00 1.00 0.63 0.76 0.73 | luma -14.9 -13.6 -13.4 -13.2 -13.8 -11.5
+  c4 4+2: hair whole 1.07 1.06 1.03 1.01 1.12 1.15 | hair fur 1.53 1.19 0.86 0.79 1.42 1.58 | edge whole 0.96 0.98 0.96 0.96 1.00 1.00 | edge fur 1.08 0.93 0.69 0.71 0.96 0.91 | luma -11.6 -10.6 -10.6 -10.7 -11.3 -7.1
+
+== G. still-pixel flicker, frames 24..last (first.py's number, grey levels), 4+2 / 1p4 ==
+  c1: sign text 1p4 0.43, 4+2 0.31, ratio 0.72 (reduced) | leaves 1p4 0.32, 4+2 0.26, ratio 0.79 (reduced)
+  c2: sign text 1p4 0.46, 4+2 0.32, ratio 0.70 (reduced) | leaves 1p4 0.32, 4+2 0.27, ratio 0.82 (reduced)
+  c3: sign text 1p4 0.48, 4+2 0.34, ratio 0.70 (reduced) | leaves 1p4 0.33, 4+2 0.26, ratio 0.80 (reduced)
+  c4: sign text 1p4 0.47, 4+2 0.34, ratio 0.71 (reduced) | leaves 1p4 0.33, 4+2 0.26, ratio 0.80 (reduced)
+
+== H. the last frame (242) against the last picture (ex4-last.png) ==
+  c1: 1p4 29.29 dB, offset -6.87 | 4+2 31.33 dB, offset -4.92 | 4+2 meets it as well
+  c2: 1p4 29.18 dB, offset -6.54 | 4+2 30.73 dB, offset -4.91 | 4+2 meets it as well
+  c3: 1p4 29.06 dB, offset -6.42 | 4+2 30.45 dB, offset -5.02 | 4+2 meets it as well
+  c4: 1p4 28.93 dB, offset -6.45 | 4+2 30.44 dB, offset -4.78 | 4+2 meets it as well
+
+VBench is not run here.
