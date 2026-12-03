@@ -1,0 +1,19 @@
+# ttnn/ttnn/operations/g6_to_layout/perf_experiments/live_rows_untilize/logs/zones_sync_c20_r_device.csv: launches 11 (skip 1); cycles at 1350 MHz; rel = from the core's first *-KERNEL start
+RISC    zone                          n  dur_med start_rel  end_rel
+BRISC   BRISC-KERNEL                 88     1168         8     1190
+BRISC   final_write_barrier          88      126      1020     1143
+BRISC   g6_staged_writer             88     1099        64     1169
+BRISC   store_block                  88      178       744      924
+BRISC   wait_row_block               88      519       181      712
+NCRISC  NCRISC-KERNEL                88      475         9      490
+NCRISC  g6_tile_reader               88      408        58      467
+NCRISC  mark_block_nans              88      227       193      420
+TRISC_0 TRISC-KERNEL                 88      512        13      524
+TRISC_0 g6_untilize_compute          88      214       288      502
+TRISC_0 untilize_block               88       95       358      454
+TRISC_1 TRISC-KERNEL                 88      329         6      336
+TRISC_1 g6_untilize_compute          88      144       168      313
+TRISC_1 untilize_block               88       54       226      278
+TRISC_2 TRISC-KERNEL                 88      943        12      953
+TRISC_2 g6_untilize_compute          88      436       496      930
+TRISC_2 untilize_block               88      116       568      683

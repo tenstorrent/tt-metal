@@ -1,0 +1,6 @@
+== c1981
+block0: median=753941 all=[761712, 746170] cores=110
+block1: median=737296 all=[736844, 737747] cores=110
+== c1978
+block0: median=1490822 all=[1492281, 1489363] cores=110
+block1: median=1473088 all=[1472444, 1473733] cores=110

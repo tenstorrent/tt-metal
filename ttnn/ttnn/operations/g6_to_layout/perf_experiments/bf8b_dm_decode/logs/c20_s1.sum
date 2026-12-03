@@ -1,0 +1,12 @@
+== case=c20 result=PASS checks=6/6 failed=[] rows=36 expected=36
+   stock                  1170 ns  [min 1159 max 1270] BR=1064 NC=362 TR0=506 TR1=456 TR2=819 | UntilizeWithUnpaddingDeviceOperation |
+   base                   1214 ns  [min 1165 max 1279] BR=1210 NC=609 TR0=629 TR1=521 TR2=1008 | GenericOpDeviceOperation | regime=sharded_in_place cores=8 block=1x1 dm_decode=False live_datums_max=None cb_bytes={1: 2048, 3: 160}
+   dm_split               1603 ns  [min 1566 max 1654] BR=1603 NC=1535 TR=- TR=- TR=- | GenericOpDeviceOperation | regime=sharded_in_place cores=8 block=1x1 dm_decode=True live_datums_max=32 cb_bytes={1: 64}
+   dm_brisc               1675 ns  [min 1661 max 1715] BR=1675 NC=- TR=- TR=- TR=- | GenericOpDeviceOperation | regime=sharded_in_place cores=8 block=1x1 dm_decode=True live_datums_max=32 cb_bytes={1: 64}
+   dm_arith               1272 ns  [min 1258 max 1301] BR=1272 NC=1236 TR=- TR=- TR=- | GenericOpDeviceOperation | regime=sharded_in_place cores=8 block=1x1 dm_decode=True live_datums_max=32 cb_bytes={1: 64}
+   dm_acc                 1640 ns  [min 1565 max 1684] BR=1640 NC=1561 TR=- TR=- TR=- | GenericOpDeviceOperation | regime=sharded_in_place cores=8 block=1x1 dm_decode=True live_datums_max=32 cb_bytes={1: 64}
+   ratio base               op/stock=1.0376 vs_base=1.0000
+   ratio dm_split           op/stock=1.3701 vs_base=1.3204
+   ratio dm_brisc           op/stock=1.4316 vs_base=1.3797
+   ratio dm_arith           op/stock=1.0872 vs_base=1.0478
+   ratio dm_acc             op/stock=1.4017 vs_base=1.3509

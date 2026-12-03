@@ -1,0 +1,28 @@
+== c2022
+block0: median=2995 all=[3050, 2995, 2912] cores=110
+block1: median=3319 all=[3309, 3319, 3341] cores=110
+block2: median=3104 all=[3113, 2937, 3104] cores=110
+block3: median=3149 all=[3056, 3217, 3149] cores=110
+block4: median=3181 all=[3181, 3287, 3176] cores=110
+block5: median=3283 all=[3283, 3257, 3284] cores=110
+== c1989
+block0: median=4924 all=[4939, 4924, 4646] cores=110
+block1: median=5221 all=[5669, 5221, 5081] cores=110
+block2: median=5059 all=[5059, 5067, 4703] cores=110
+block3: median=5012 all=[4996, 5330, 5012] cores=110
+block4: median=5365 all=[5316, 5599, 5365] cores=110
+block5: median=5465 all=[5465, 5569, 5368] cores=110
+== c2031
+block0: median=93719 all=[93719, 93970, 93473] cores=110
+block1: median=91982 all=[93127, 91897, 91982] cores=110
+block2: median=92692 all=[92493, 93218, 92692] cores=110
+block3: median=92848 all=[92716, 93173, 92848] cores=110
+block4: median=94853 all=[94853, 95349, 94299] cores=110
+block5: median=94508 all=[95173, 94508, 94278] cores=110
+== c2036
+block0: median=25482 all=[25482, 25519, 25086] cores=
+block1: median=25115 all=[25185, 24961, 25115] cores=
+block2: median=24667 all=[25007, 24667, 24185] cores=
+block3: median=24496 all=[24101, 24496, 24622] cores=
+block4: median=26707 all=[26709, 26618, 26707] cores=
+block5: median=26490 all=[26701, 26490, 26356] cores=

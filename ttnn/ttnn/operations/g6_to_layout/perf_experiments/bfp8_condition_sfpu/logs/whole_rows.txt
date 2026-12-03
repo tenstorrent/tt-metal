@@ -1,0 +1,15 @@
+1,1,32,256
+1,1,2048,256
+1,1,1024,1024
+1,1,4160,96
+1,1,32,256 tile_split shape=(1, 1, 32, 256) cores=8 block=1x1 whole_rows shape=(1, 1, 32, 256) cores=4 block=1x2  OK
+   median=1998.0 BR=1996 NC=1388 T0=1469 T1=1584 T2=1691
+   median=2108.0 BR=2100 NC=1161 T0=1224 T1=1690 T2=562
+1,1,2048,256 tile_split shape=(1, 1, 2048, 256) cores=110 block=1x5 whole_rows shape=(1, 1, 2048, 256) cores=64 block=1x8  OK
+   median=7778.0 BR=7767 NC=5300 T0=5384 T1=7394 T2=7422
+   median=7988.0 BR=7981 NC=3301 T0=3398 T1=5965 T2=6013
+1,1,1024,1024 tile_split shape=(1, 1, 1024, 1024) cores=110 block=1x10 whole_rows shape=(1, 1, 1024, 1024) cores=64 block=1x16  OK
+   median=10250.0 BR=10250 NC=6147 T0=7992 T1=9264 T2=9435
+   median=14233.0 BR=14233 NC=5653 T0=7090 T1=10886 T2=10938
+1,1,4160,96 tile_split shape=(1, 1, 4160, 96) cores=110 block=1x3 whole_rows shape=(1, 1, 4160, 96) cores=110 block=1x3  OK
+   median=7176.0 BR=7170 NC=5283 T0=5336 T1=6755 T2=6770

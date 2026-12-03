@@ -1,0 +1,6 @@
+== case=c271 result=PASS checks=3/3 failed=[] rows=36 expected=36
+   stock                  4061 ns  [min 3936 max 4124] BR=4059 NC=2044 TR0=2207 TR1=579 TR2=2540 | UntilizeCodegenDeviceOperation |
+   before                 3787 ns  [min 3727 max 3979] BR=3787 NC=2521 TR0=2630 TR1=627 TR2=2923 | GenericOpDeviceOperation | regime=staged_reorder cores=110 block=1x3 dm_decode=False live_datums_max=None cb_bytes={0: 12288, 1: 12288}
+   after                  3752 ns  [min 3610 max 4077] BR=3752 NC=2444 TR0=2558 TR1=622 TR2=2864 | GenericOpDeviceOperation | regime=staged_reorder cores=110 block=1x3 dm_decode=False live_datums_max=None cb_bytes={0: 12288, 1: 12288}
+   ratio before             op/stock=0.9325 vs_before=1.0000
+   ratio after              op/stock=0.9239 vs_before=0.9908

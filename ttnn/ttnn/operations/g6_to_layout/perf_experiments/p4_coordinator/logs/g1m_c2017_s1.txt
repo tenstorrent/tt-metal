@@ -1,0 +1,1 @@
+c2017 op=5221 stock=5601 op/stock=0.9322 stock/op=1.0728 | op BR=5221 NC=3913 T0=4067 T2=4398 | stock BR=5591 NC=3369 T0=3529 T2=3871 ok=2

@@ -1,0 +1,60 @@
+== Q2022 PASS checks_passed=6/6 op_rows=72 expected=72
+   m1                 1339 ns | BRISC=1332 NCRISC=655 TRISC0=793 TRISC2=897 | n=11 GenericOpDeviceOperation
+   m1_none            1362 ns | BRISC=1314 NCRISC=657 TRISC0=777 TRISC2=881 | n=11 GenericOpDeviceOperation
+   m1_xy              1436 ns | BRISC=1430 NCRISC=645 TRISC0=793 TRISC2=881 | n=11 GenericOpDeviceOperation
+   m1_x               1344 ns | BRISC=1343 NCRISC=639 TRISC0=779 TRISC2=876 | n=11 GenericOpDeviceOperation
+   m1_1-2             1347 ns | BRISC=1346 NCRISC=672 TRISC0=800 TRISC2=910 | n=11 GenericOpDeviceOperation
+   op                 2948 ns | BRISC=2946 NCRISC=679 TRISC0=816 TRISC2=909 | n=11 GenericOpDeviceOperation
+   m1_none/m1=1.0172
+   m1_xy/m1=1.0724
+   m1_x/m1=1.0037
+   m1_1-2/m1=1.0060
+   op/m1=2.2016
+AB_POISON m1 poison_addr=5851776 out_addr=5851776 same=True
+BENCH_OK case=Q2022 side=new the suite's check passed on the result of launch 1
+AB_PLAN m1 regime=row_major_to_tile cores=110 block=1x4
+AB_POISON m1_none poison_addr=5851776 out_addr=5851776 same=True
+BENCH_OK case=Q2022 side=new the suite's check passed on the result of launch 1
+AB_PLAN m1_none regime=row_major_to_tile cores=110 block=1x4
+AB_POISON m1_xy poison_addr=5851776 out_addr=5851776 same=True
+BENCH_OK case=Q2022 side=new the suite's check passed on the result of launch 1
+AB_PLAN m1_xy regime=row_major_to_tile cores=110 block=1x4
+AB_POISON m1_x poison_addr=5851776 out_addr=5851776 same=True
+BENCH_OK case=Q2022 side=new the suite's check passed on the result of launch 1
+AB_PLAN m1_x regime=row_major_to_tile cores=110 block=1x4
+AB_POISON m1_1-2 poison_addr=5851776 out_addr=5851776 same=True
+BENCH_OK case=Q2022 side=new the suite's check passed on the result of launch 1
+AB_PLAN m1_1-2 regime=row_major_to_tile cores=110 block=1x4
+AB_POISON op poison_addr=5851776 out_addr=5851776 same=True
+BENCH_OK case=Q2022 side=new the suite's check passed on the result of launch 1
+AB_PLAN op regime=row_major_to_tile cores=110 block=1x4
+== Q1989 PASS checks_passed=6/6 op_rows=72 expected=72
+   m1                 1892 ns | BRISC=1885 NCRISC=1009 TRISC0=1173 TRISC2=1382 | n=11 GenericOpDeviceOperation
+   m1_none            1901 ns | BRISC=1866 NCRISC=1020 TRISC0=1182 TRISC2=1379 | n=11 GenericOpDeviceOperation
+   m1_xy              1899 ns | BRISC=1898 NCRISC=1016 TRISC0=1187 TRISC2=1399 | n=11 GenericOpDeviceOperation
+   m1_x               1894 ns | BRISC=1885 NCRISC=1002 TRISC0=1171 TRISC2=1384 | n=11 GenericOpDeviceOperation
+   m1_1-2             1892 ns | BRISC=1890 NCRISC=1010 TRISC0=1179 TRISC2=1382 | n=11 GenericOpDeviceOperation
+   op                 4845 ns | BRISC=4843 NCRISC=1027 TRISC0=1194 TRISC2=1410 | n=11 GenericOpDeviceOperation
+   m1_none/m1=1.0048
+   m1_xy/m1=1.0037
+   m1_x/m1=1.0011
+   m1_1-2/m1=1.0000
+   op/m1=2.5608
+AB_POISON m1 poison_addr=5854848 out_addr=5854848 same=True
+BENCH_OK case=Q1989 side=new the suite's check passed on the result of launch 1
+AB_PLAN m1 regime=row_major_to_tile cores=110 block=1x7
+AB_POISON m1_none poison_addr=5854848 out_addr=5854848 same=True
+BENCH_OK case=Q1989 side=new the suite's check passed on the result of launch 1
+AB_PLAN m1_none regime=row_major_to_tile cores=110 block=1x7
+AB_POISON m1_xy poison_addr=5854848 out_addr=5854848 same=True
+BENCH_OK case=Q1989 side=new the suite's check passed on the result of launch 1
+AB_PLAN m1_xy regime=row_major_to_tile cores=110 block=1x7
+AB_POISON m1_x poison_addr=5854848 out_addr=5854848 same=True
+BENCH_OK case=Q1989 side=new the suite's check passed on the result of launch 1
+AB_PLAN m1_x regime=row_major_to_tile cores=110 block=1x7
+AB_POISON m1_1-2 poison_addr=5854848 out_addr=5854848 same=True
+BENCH_OK case=Q1989 side=new the suite's check passed on the result of launch 1
+AB_PLAN m1_1-2 regime=row_major_to_tile cores=110 block=1x7
+AB_POISON op poison_addr=5854848 out_addr=5854848 same=True
+BENCH_OK case=Q1989 side=new the suite's check passed on the result of launch 1
+AB_PLAN op regime=row_major_to_tile cores=110 block=1x7

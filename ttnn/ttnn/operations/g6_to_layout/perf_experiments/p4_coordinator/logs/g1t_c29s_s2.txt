@@ -1,0 +1,1 @@
+c29s op=3506 stock=3522 op/stock=0.9955 stock/op=1.0046 | op BR=3504 NC=2566 T0=2441 T2=1910 | stock BR=3521 NC=1307 T0=1599 T2=2117 ok=1

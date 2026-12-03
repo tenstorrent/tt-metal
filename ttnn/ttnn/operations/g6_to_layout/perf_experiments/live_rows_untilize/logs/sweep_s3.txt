@@ -1,0 +1,14 @@
+== c293 PASS checks_passed=3/3 op_rows=36 expected=36
+   stock             25336 ns | BRISC=25336 NCRISC=21454 TRISC0=22484 TRISC2=22857 | n=11 UntilizeWithUnpaddingDeviceOperation
+   op                18740 ns | BRISC=18684 NCRISC=17703 TRISC0=17968 TRISC2=18466 | n=11 GenericOpDeviceOperation
+   r                 18195 ns | BRISC=18158 NCRISC=17601 TRISC0=17865 TRISC2=18030 | n=11 GenericOpDeviceOperation
+   stock/op=1.3520
+   op/stock=0.7397
+   r/op=0.9709 r/stock=0.7181
+== c294 PASS checks_passed=3/3 op_rows=36 expected=36
+   stock             25223 ns | BRISC=25223 NCRISC=21506 TRISC0=22547 TRISC2=22921 | n=11 UntilizeWithUnpaddingDeviceOperation
+   op                18666 ns | BRISC=18639 NCRISC=17644 TRISC0=17899 TRISC2=18412 | n=11 GenericOpDeviceOperation
+   r                 18190 ns | BRISC=18150 NCRISC=17607 TRISC0=17860 TRISC2=18006 | n=11 GenericOpDeviceOperation
+   stock/op=1.3513
+   op/stock=0.7400
+   r/op=0.9745 r/stock=0.7212

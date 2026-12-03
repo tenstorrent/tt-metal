@@ -1,0 +1,9 @@
+== c20 PASS checks_passed=4/4 op_rows=48 expected=48
+   stock              1162 ns | BRISC=1046 NCRISC=385 TRISC0=510 TRISC2=816 | n=11 UntilizeWithUnpaddingDeviceOperation
+   m2                 1099 ns | BRISC=1091 NCRISC=610 TRISC0=659 TRISC2=1040 | n=11 GenericOpDeviceOperation
+   m1                 1059 ns | BRISC=1059 NCRISC=612 TRISC0=643 TRISC2=1033 | n=11 GenericOpDeviceOperation
+   op                 1209 ns | BRISC=1201 NCRISC=617 TRISC0=647 TRISC2=1024 | n=11 GenericOpDeviceOperation
+   stock/m2=1.0573
+   m2/stock=0.9458
+   m1/m2=0.9636 m1/stock=0.9114
+   op/m2=1.1001 op/stock=1.0404

@@ -1,0 +1,86 @@
+v1 c29s V=nfw defs= op=3749 stock=3533 op/stock=1.0611 | op BR=3748 NC=2756 T0=1619 T2=1947 ok=1
+v1_noearly c29s V=nfw defs=NFW_NO_EARLY op=3653 stock=3538 op/stock=1.0325 | op BR=3647 NC=2692 T0=1613 T2=1927 ok=1
+v1_eager c29s V=nfw defs=NFW_EAGER op=3773 stock=3521 op/stock=1.0716 | op BR=3773 NC=2765 T0=1632 T2=1957 ok=1
+nsf c29s V=nsf defs= op=3575 stock=3527 op/stock=1.0136 | op BR=3568 NC=2770 T0=1616 T2=1915 ok=1
+z_noearly c29s V=nfw defs=NFW_NO_EARLY op=4010 BR=4006 NC=3038 T0=1908 T2=2198 ok=1
+v2 c29s V=nfw defs= op=3723 stock=3533 op/stock=1.0538 | op BR=3717 NC=2764 T0=1622 T2=1963 ok=1
+v2_noearly c29s V=nfw defs=NFW_NO_EARLY op=3689 stock=3530 op/stock=1.0450 | op BR=3687 NC=2693 T0=1619 T2=1947 ok=1
+v2_nopre c29s V=nfw defs=NFW_NO_PREFLUSH op=3716 stock=3526 op/stock=1.0539 | op BR=3704 NC=2759 T0=1609 T2=1921 ok=1
+z2_noearly c29s V=nfw NO_OP_ROWS ok=0
+z2_noearly c29s V=nfw defs=NFW_NO_EARLY op=4106 BR=4106 NC=3089 T0=1907 T2=2204 ok=1
+z3_time c29s V=nfw defs=NFW_NO_EARLY,NFW_TIME op=4250 BR=4247 NC=3104 T0=1899 T2=2189 ok=1
+v3 c29s V=nfw defs= op=3787 stock=3528 op/stock=1.0734 | op BR=3787 NC=2801 T0=1655 T2=1986 ok=1
+v3_early c29s V=nfw defs=NFW_EARLY op=3627 stock=3536 op/stock=1.0257 | op BR=3616 NC=2782 T0=1658 T2=1955 ok=1
+z4 c29s V=nfw defs= op=4158 BR=4158 NC=3178 T0=1952 T2=2253 ok=1
+v4 c29s V=nfw defs= op=3539 stock=3517 op/stock=1.0063 | op BR=3527 NC=2764 T0=1652 T2=1962 ok=1
+v4_early c29s V=nfw defs=NFW_EARLY op=3618 stock=3529 op/stock=1.0252 | op BR=3614 NC=2803 T0=1664 T2=1976 ok=1
+z5 c29s V=nfw defs= op=3893 BR=3887 NC=3170 T0=1943 T2=2235 ok=1
+z6_time c29s V=nfw defs=NFW_TIME op=3967 BR=3964 NC=3155 T0=1942 T2=2233 ok=1
+z7_time c29s V=nfw defs=NFW_TIME op=3980 BR=3976 NC=3152 T0=1942 T2=2232 ok=1
+z8_micro c29s V=nfw defs=NFW_TIME,NFW_MICRO op=5824 BR=5816 NC=3180 T0=1936 T2=2230 ok=1
+z9_micro2 c29s V=nfw defs=NFW_TIME,NFW_MICRO,NFW_TWO_BUFS op=6433 BR=6430 NC=3153 T0=1922 T2=2220 ok=1
+z10_micro_2_2 c29s V=nfw NO_OP_ROWS ok=0
+z10_micro_16_0 c29s V=nfw NO_OP_ROWS ok=0
+z10_micro_2_0 c29s V=nfw NO_OP_ROWS ok=0
+z10_micro_2_2 c29s V=nfw defs=NFW_TIME,NFW_MICRO,NFW_MICRO_LEN=2,NFW_MICRO_OFF=2 op=5310 BR=5304 NC=3162 T0=1911 T2=2216 ok=1
+z10_micro_16_0 c29s V=nfw defs=NFW_TIME,NFW_MICRO,NFW_MICRO_LEN=16,NFW_MICRO_OFF=0 op=5264 BR=5261 NC=3164 T0=1927 T2=2228 ok=0
+z10_micro_64_0 c29s V=nfw defs=NFW_TIME,NFW_MICRO,NFW_MICRO_LEN=64,NFW_MICRO_OFF=0 op=5273 BR=5269 NC=3161 T0=1936 T2=2243 ok=0
+s1_nfw c29s V=nfw defs= op=3555 stock=3530 op/stock=1.0071 | op BR=3543 NC=2800 T0=1645 T2=1961 ok=1
+s1_nsf c29s V=nsf defs= op=3587 stock=3537 op/stock=1.0141 | op BR=3582 NC=2775 T0=1627 T2=1929 ok=1
+s1_op c29s V=op defs= op=10128 stock=3528 op/stock=2.8707 | op BR=10122 NC=9644 T0=7593 T2=7920 ok=1
+v5 c29s V=nfw defs= op=4330 stock=3535 op/stock=1.2249 | op BR=2859 NC=4330 T0=1779 T2=2110 ok=1
+z11_v5 c29s V=nfw defs= op=4624 BR=3201 NC=4613 T0=2059 T2=2361 ok=1
+z12_v5_nts c29s V=nfw defs=NFW_NO_TILE_SERVICE op=4266 BR=3204 NC=4266 T0=2055 T2=2361 ok=1
+s2_op c29s V=op defs= op=10128 stock=3534 op/stock=2.8659 | op BR=10119 NC=9646 T0=7602 T2=7921 ok=1
+s2_nsf c29s V=nsf defs= op=3575 stock=3529 op/stock=1.0130 | op BR=3570 NC=2767 T0=1629 T2=1930 ok=1
+s2_nfw c29s V=nfw defs= op=3503 stock=3529 op/stock=0.9926 | op BR=3493 NC=2755 T0=1644 T2=1961 ok=1
+s3_nsf c29s V=nsf defs= op=3586 stock=3527 op/stock=1.0167 | op BR=3582 NC=2776 T0=1616 T2=1921 ok=1
+s3_nfw c29s V=nfw defs= op=3537 stock=3533 op/stock=1.0011 | op BR=3534 NC=2770 T0=1638 T2=1937 ok=1
+s3_op c29s V=op defs= op=10127 stock=3533 op/stock=2.8664 | op BR=10119 NC=9644 T0=7583 T2=7907 ok=1
+sw_op c29 V=op defs= op=2888 stock=3533 op/stock=0.8174 | op BR=2884 NC=1871 T0=1812 T2=2118 ok=2
+sw_nsf c29 V=nsf defs= op=2827 stock=3531 op/stock=0.8006 | op BR=2823 NC=1703 T0=1494 T2=1798 ok=2
+sw_nfw c29 V=nfw defs= op=3198 stock=3536 op/stock=0.9044 | op BR=3196 NC=1750 T0=1522 T2=1819 ok=2
+sw_op c43 V=op defs= op=7921 stock=15243 op/stock=0.5196 | op BR=7909 NC=5180 T0=4967 T2=6671 ok=2
+sw_nsf c43 V=nsf defs= op=8000 stock=15241 op/stock=0.5249 | op BR=7993 NC=5221 T0=4702 T2=6741 ok=2
+sw_nfw c43 V=nfw defs= op=9946 stock=15249 op/stock=0.6522 | op BR=9946 NC=6516 T0=6345 T2=8270 ok=2
+sw_op c20 V=op defs= op=901 stock=1166 op/stock=0.7727 | op BR=896 NC=613 T0=624 T2=880 ok=2
+sw_nsf c20 V=nsf defs= op=916 stock=1167 op/stock=0.7849 | op BR=911 NC=629 T0=615 T2=870 ok=2
+sw_nfw c20 V=nfw defs= op=1126 stock=1173 op/stock=0.9599 | op BR=1125 NC=690 T0=612 T2=881 ok=2
+sw_op c37 V=op defs= op=4564 stock=6885 op/stock=0.6629 | op BR=4553 NC=2593 T0=1042 T2=1568 ok=2
+sw_nsf c37 V=nsf defs= op=4597 stock=6872 op/stock=0.6689 | op BR=4594 NC=2514 T0=1039 T2=1573 ok=2
+sw_nfw c37 V=nfw defs= op=4644 stock=6875 op/stock=0.6755 | op BR=4640 NC=2700 T0=1047 T2=1578 ok=2
+sw_op c48 V=op defs= op=2943 stock=6679 op/stock=0.4406 | op BR=2935 NC=1665 T0=808 T2=1270 ok=2
+sw_nsf c48 V=nsf defs= op=2948 stock=6696 op/stock=0.4403 | op BR=2943 NC=1645 T0=804 T2=1261 ok=2
+sw_nfw c48 V=nfw defs= op=3443 stock=6683 op/stock=0.5152 | op BR=3436 NC=1771 T0=807 T2=1262 ok=2
+v6 c43 V=nfw defs= op=8272 stock=15236 op/stock=0.5429 | op BR=8270 NC=4809 T0=4483 T2=6935 ok=2
+v6 c29 V=nfw defs= op=3037 stock=3527 op/stock=0.8611 | op BR=3033 NC=1770 T0=1519 T2=1844 ok=2
+v6 c20 V=nfw defs= op=980 stock=1173 op/stock=0.8355 | op BR=978 NC=684 T0=609 T2=873 ok=2
+v6 c29s V=nfw defs= op=3700 stock=3536 op/stock=1.0464 | op BR=3700 NC=2787 T0=1647 T2=1972 ok=1
+v6 c37 V=nfw defs= op=4710 stock=6884 op/stock=0.6842 | op BR=4710 NC=2699 T0=1047 T2=1572 ok=2
+v6 c48 V=nfw defs= op=3160 stock=6687 op/stock=0.4726 | op BR=3160 NC=1770 T0=816 T2=1261 ok=2
+sw_op L12 V=op defs= op=4570 stock=6879 op/stock=0.6643 | op BR=4567 NC=2584 T0=1037 T2=1577 ok=2
+sw_nsf L12 V=nsf defs= op=4585 stock=6882 op/stock=0.6662 | op BR=4580 NC=2513 T0=1037 T2=1571 ok=2
+v6 L12 V=nfw defs= op=4713 stock=6873 op/stock=0.6857 | op BR=4707 NC=2693 T0=1048 T2=1584 ok=2
+sw_op L13 V=op defs= op=2947 stock=6689 op/stock=0.4406 | op BR=2941 NC=1668 T0=807 T2=1259 ok=2
+sw_nsf L13 V=nsf defs= op=2948 stock=6676 op/stock=0.4416 | op BR=2945 NC=1650 T0=810 T2=1267 ok=2
+v6 L13 V=nfw defs= op=3158 stock=6694 op/stock=0.4718 | op BR=3153 NC=1782 T0=816 T2=1270 ok=2
+sw_op c276 V=op defs= op=40126 stock=41019 op/stock=0.9782 | op BR=40087 NC=35133 T0=36077 T2=39399 ok=2
+sw_nsf c276 V=nsf defs= op=40102 stock=41076 op/stock=0.9763 | op BR=40061 NC=35342 T0=35987 T2=39387 ok=2
+v6 c276 V=nfw defs= op=40279 stock=40935 op/stock=0.9840 | op BR=40230 NC=35018 T0=36316 T2=39401 ok=2
+sw_op c2017 V=op defs= op=5313 stock=5613 op/stock=0.9466 | op BR=5313 NC=4013 T0=4147 T2=4481 ok=2
+sw_nsf c2017 V=nsf defs= op=5210 stock=5512 op/stock=0.9452 | op BR=5198 NC=3896 T0=4053 T2=4368 ok=2
+v6 c2017 V=nfw defs= op=5344 stock=5647 op/stock=0.9463 | op BR=5344 NC=4058 T0=4197 T2=4516 ok=2
+v6_late c48 V=nfw defs=NFW_LATE_PUSH op=3161 stock=6681 op/stock=0.4731 | op BR=3156 NC=1764 T0=813 T2=1268 ok=2
+v6_late c29 V=nfw defs=NFW_LATE_PUSH op=3026 stock=3544 op/stock=0.8538 | op BR=3018 NC=1756 T0=1519 T2=1808 ok=2
+v6_late c29s V=nfw defs=NFW_LATE_PUSH op=3587 stock=3536 op/stock=1.0144 | op BR=3579 NC=2787 T0=1622 T2=1931 ok=1
+v6_re c20 V=nfw defs= op=998 stock=1164 op/stock=0.8574 | op BR=990 NC=678 T0=618 T2=877 ok=2
+op_re c20 V=op defs= op=905 stock=1169 op/stock=0.7742 | op BR=904 NC=613 T0=636 T2=885 ok=2
+v6_re c43 V=nfw defs= op=8273 stock=15245 op/stock=0.5427 | op BR=8267 NC=4811 T0=4481 T2=6946 ok=2
+op_re c43 V=op defs= op=7926 stock=15238 op/stock=0.5201 | op BR=7919 NC=5180 T0=4981 T2=6692 ok=2
+v6_re c29 V=nfw defs= op=3035 stock=3532 op/stock=0.8593 | op BR=3032 NC=1754 T0=1516 T2=1839 ok=2
+nsf_re c29 V=nsf defs= op=2831 stock=3532 op/stock=0.8015 | op BR=2820 NC=1716 T0=1487 T2=1793 ok=2
+v7 c43 V=nfw defs= op=8278 stock=15253 op/stock=0.5427 | op BR=8273 NC=5418 T0=4888 T2=6987 ok=2
+v7 c29 V=nfw defs= op=2902 stock=3539 op/stock=0.8200 | op BR=2891 NC=1747 T0=1515 T2=1827 ok=2
+v7 c20 V=nfw defs= op=954 stock=1167 op/stock=0.8175 | op BR=953 NC=687 T0=619 T2=876 ok=2
+v7 c29s V=nfw defs= op=3819 stock=3552 op/stock=1.0752 | op BR=3814 NC=2779 T0=1654 T2=1965 ok=1
+v4r c29s V=nfw defs= op=3543 stock=3545 op/stock=0.9994 | op BR=3538 NC=2801 T0=1637 T2=1943 ok=1

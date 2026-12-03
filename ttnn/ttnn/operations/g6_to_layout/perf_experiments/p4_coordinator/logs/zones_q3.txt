@@ -1,0 +1,33 @@
+# /localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_28_20_53_05/profile_log_device.csv
+# ARCH blackhole  CHIP_FREQ 1350 MHz (1 cycle = 0.7407 ns)  programs: 1 of 36
+== program 34: run_id=35840 (op 35, device 0)
+   cores used: 8   lanes: 40 (BRISC 8, NCRISC 8, TRISC_0 8, TRISC_1 8, TRISC_2 8)
+   kernel span, first start to last end over all cores: 7,902 cyc (5,853 ns)
+   firmware span (DEVICE FW DURATION): 12,184 cyc (9,025 ns); first FW start to first kernel start: 4,129 cyc (3,059 ns)
+   per-core kernel span: min 7,245  median 7,330  max 7,412 cyc (5,367 / 5,430 / 5,490 ns)   balance max/median = 1.01
+   cores above 1.2 x median: 0   cores below 0.8 x median: 0   (of 8)
+   kernel start spread (launch stagger): 535 cyc (396 ns) over all lanes = 6.8% of the kernel span, 509 cyc (377 ns) over cores (first start per core); end spread over cores 580 cyc (430 ns)
+   timer bases: 1
+   marker rows per lane: max 13 of 254; lanes at the cap: 0
+   RISC     lanes   kernel min       median          max cyc    median ns max/median  span over cores cyc
+   BRISC        8        7,042        7,324        7,406            5,425       1.01            7,901
+   NCRISC       8        6,568        6,682        6,733            4,950       1.01            7,213
+   TRISC_0      8        6,647        6,769        6,839            5,014       1.01            7,339
+   TRISC_1      8          236          240          275              178       1.15              778
+   TRISC_2      8        6,663        6,841        6,897            5,067       1.01            7,389
+   RISC     zone                     kind    lanes    exec exec/lane   mean cyc   mean ns   max cyc lane total min     median        max
+   BRISC    final_write_barrier      zone        8       8         1      213.6     158.2       248            128        220        248
+   BRISC    g6_tile_writer           zone        8       8         1    7,225.4   5,352.1     7,343          6,983      7,257      7,343
+   BRISC    store_tiles_block        zone        8       8         1      124.9      92.5       144            112        124        144
+   BRISC    tile_block_writes_flushe sum         8       8         1       36.0      26.7        36             36         36         36
+   BRISC    wait_tile_block          zone        8       8         1    6,649.0   4,925.2     6,763          6,388      6,682      6,763
+   NCRISC   condition_block_for_bfp8 zone        8       8         1    4,842.1   3,586.8     4,914          4,773      4,842      4,914
+   NCRISC   g6_row_reader            zone        8       8         1    6,592.1   4,883.1     6,651          6,506      6,600      6,651
+   NCRISC   load_rows_block          zone        8       8         1    6,340.9   4,696.9     6,402          6,266      6,351      6,402
+   NCRISC   reserve_row_stage        zone        8       8         1       60.1      44.5        63             52         62         63
+   NCRISC   row_stage_read_barrier   sum         8       8         1      410.6     304.2       442            389        406        442
+   TRISC_0  CB-COMPUTE-WAIT-FRONT    sum         8       8         1    6,323.6   4,684.2     6,396          6,227      6,326      6,396
+   TRISC_0  tilize_core              zone        8       8         1    6,639.1   4,917.9     6,707          6,538      6,640      6,707
+   TRISC_1  tilize_core              zone        8       8         1      153.4     113.6       184            143        148        184
+   TRISC_2  CB-COMPUTE-RESERVE-BACK  sum         8       8         1       25.2      18.7        29             19         26         29
+   TRISC_2  tilize_core              zone        8       8         1    6,693.2   4,958.0     6,770          6,533      6,717      6,770

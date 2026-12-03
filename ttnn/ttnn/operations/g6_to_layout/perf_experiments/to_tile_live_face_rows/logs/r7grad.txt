@@ -1,0 +1,50 @@
+== Q2022 PASS checks_passed=2/2 op_rows=24 expected=24
+   grad               1341 ns | BRISC=1338 NCRISC=665 TRISC0=792 TRISC2=896 | n=11 GenericOpDeviceOperation
+   op                 2958 ns | BRISC=2953 NCRISC=675 TRISC0=811 TRISC2=902 | n=11 GenericOpDeviceOperation
+   op/grad=2.2058
+AB_POISON grad poison_addr=5851776 out_addr=5851776 same=True
+BENCH_OK case=Q2022 side=new the suite's check passed on the result of launch 1
+AB_PLAN grad regime=row_major_to_tile cores=110 block=1x4
+AB_POISON op poison_addr=5851776 out_addr=5851776 same=True
+BENCH_OK case=Q2022 side=new the suite's check passed on the result of launch 1
+AB_PLAN op regime=row_major_to_tile cores=110 block=1x4
+== Q1991 PASS checks_passed=2/2 op_rows=24 expected=24
+   grad               1479 ns | BRISC=1479 NCRISC=983 TRISC0=1067 TRISC2=1165 | n=11 GenericOpDeviceOperation
+   op                 2119 ns | BRISC=2112 NCRISC=978 TRISC0=1079 TRISC2=1173 | n=11 GenericOpDeviceOperation
+   op/grad=1.4327
+AB_POISON grad poison_addr=5850752 out_addr=5850752 same=True
+BENCH_OK case=Q1991 side=new the suite's check passed on the result of launch 1
+AB_PLAN grad regime=row_major_to_tile cores=110 block=1x3
+AB_POISON op poison_addr=5850752 out_addr=5850752 same=True
+BENCH_OK case=Q1991 side=new the suite's check passed on the result of launch 1
+AB_PLAN op regime=row_major_to_tile cores=110 block=1x3
+== b8 PASS checks_passed=2/2 op_rows=24 expected=24
+   grad               2003 ns | BRISC=1997 NCRISC=670 TRISC0=744 TRISC2=859 | n=11 GenericOpDeviceOperation
+   op                 2010 ns | BRISC=2008 NCRISC=652 TRISC0=718 TRISC2=837 | n=11 GenericOpDeviceOperation
+   op/grad=1.0035
+AB_POISON grad poison_addr=5851776 out_addr=5851776 same=True
+BENCH_OK case=b8 side=new the suite's check passed on the result of launch 1
+AB_PLAN grad regime=packer_tilize cores=110 block=1x4
+AB_POISON op poison_addr=5851776 out_addr=5851776 same=True
+BENCH_OK case=b8 side=new the suite's check passed on the result of launch 1
+AB_PLAN op regime=packer_tilize cores=110 block=1x4
+== g24 PASS checks_passed=2/2 op_rows=24 expected=24
+   grad               4480 ns | BRISC=4477 NCRISC=3924 TRISC0=4009 TRISC2=4065 | n=11 GenericOpDeviceOperation
+   op                 4852 ns | BRISC=4852 NCRISC=4261 TRISC0=4350 TRISC2=4399 | n=11 GenericOpDeviceOperation
+   op/grad=1.0830
+AB_POISON grad poison_addr=5885568 out_addr=5885568 same=True
+BENCH_OK case=g24 side=new the suite's check passed on the result of launch 1
+AB_PLAN grad regime=row_major_to_tile cores=110 block=1x2
+AB_POISON op poison_addr=5885568 out_addr=5885568 same=True
+BENCH_OK case=g24 side=new the suite's check passed on the result of launch 1
+AB_PLAN op regime=row_major_to_tile cores=110 block=1x2
+== g40 PASS checks_passed=2/2 op_rows=24 expected=24
+   grad               3011 ns | BRISC=3001 NCRISC=1432 TRISC0=1557 TRISC2=1673 | n=11 GenericOpDeviceOperation
+   op                 3514 ns | BRISC=3512 NCRISC=1456 TRISC0=1589 TRISC2=1687 | n=11 GenericOpDeviceOperation
+   op/grad=1.1671
+AB_POISON grad poison_addr=5879424 out_addr=5879424 same=True
+BENCH_OK case=g40 side=new the suite's check passed on the result of launch 1
+AB_PLAN grad regime=row_major_to_tile cores=48 block=1x4
+AB_POISON op poison_addr=5879424 out_addr=5879424 same=True
+BENCH_OK case=g40 side=new the suite's check passed on the result of launch 1
+AB_PLAN op regime=row_major_to_tile cores=48 block=1x4

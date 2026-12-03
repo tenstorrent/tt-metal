@@ -1,0 +1,15 @@
+== Q2022 PASS checks_passed=3/3 op_rows=36 expected=36
+   m2                 1334 ns | BRISC=1334 NCRISC=641 TRISC0=nan TRISC2=nan | n=11 GenericOpDeviceOperation
+   m1                 1347 ns | BRISC=1342 NCRISC=670 TRISC0=807 TRISC2=910 | n=11 GenericOpDeviceOperation
+   op                 2975 ns | BRISC=2970 NCRISC=666 TRISC0=803 TRISC2=900 | n=11 GenericOpDeviceOperation
+   m1/m2=1.0097
+   op/m2=2.2301
+AB_POISON m2 poison_addr=5851776 out_addr=5851776 same=True
+BENCH_OK case=Q2022 side=new the suite's check passed on the result of launch 1
+AB_PLAN m2 regime=row_major_to_tile cores=110 block=1x4
+AB_POISON m1 poison_addr=5851776 out_addr=5851776 same=True
+BENCH_OK case=Q2022 side=new the suite's check passed on the result of launch 1
+AB_PLAN m1 regime=row_major_to_tile cores=110 block=1x4
+AB_POISON op poison_addr=5851776 out_addr=5851776 same=True
+BENCH_OK case=Q2022 side=new the suite's check passed on the result of launch 1
+AB_PLAN op regime=row_major_to_tile cores=110 block=1x4

@@ -1,0 +1,2 @@
+== case=c20 result=PASS checks=1/1 failed=[] rows=6 expected=6
+   dm_t64_zones           1023 ns  [min 996 max 1044] BR=1020 NC=1000 TR=- TR=- TR=- | GenericOpDeviceOperation | regime=sharded_in_place cores=8 block=1x1 dm_decode=True live_datums_max=32 cb_bytes={1: 64}

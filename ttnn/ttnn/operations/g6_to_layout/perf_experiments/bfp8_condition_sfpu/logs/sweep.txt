@@ -1,0 +1,15 @@
+s1 shape=(1, 1, 32768, 32) cores=110 block=1x1 base=51964.0 cand=34716.0 cand/base=0.6681 bit=OK | base BR=51955 NC=51581 T0=51605 T1=38344 T2=51653 | cand BR=34705 NC=34115 T0=34147 T1=34288 T2=34395
+s1 shape=(1, 1, 1024, 1024) cores=110 block=1x10 base=37350.0 cand=12321.0 cand/base=0.3299 bit=OK | base BR=37348 NC=36666 T0=36815 T1=29344 T2=37000 | cand BR=12310 NC=6010 T0=8605 T1=11941 T2=11250
+s1 shape=(1, 1, 4160, 96) cores=110 block=1x3 base=15579.0 cand=8296.0 cand/base=0.5325 bit=OK | base BR=15579 NC=15094 T0=15146 T1=676 T2=15243 | cand BR=8296 NC=6578 T0=6633 T1=7924 T2=7947
+s1 shape=(1, 1, 64, 1000) cores=64 block=1x1 base=6264.0 cand=3647.0 cand/base=0.5822 bit=OK | base BR=6264 NC=5847 T0=5919 T1=589 T2=5954 | cand BR=3639 NC=3033 T0=3108 T1=3210 T2=3325
+s1 shape=(1, 1, 1, 8192) cores=110 block=1x3 base=2344.0 cand=1991.0 cand/base=0.8494 bit=OK | base BR=2344 NC=1624 T0=1678 T1=594 T2=1766 | cand BR=1983 NC=1313 T0=1396 T1=1452 T2=1487
+s1 shape=(1, 1, 2048, 256) cores=110 block=1x5 base=21553.0 cand=8912.0 cand/base=0.4135 bit=OK | base BR=21543 NC=21019 T0=21091 T1=16439 T2=21214 | cand BR=8907 NC=5240 T0=5323 T1=8543 T2=8576
+nosfpu shape=(1, 1, 2048, 256) cores=110 block=1x5 base=21466.0 cand=7512.0 cand/base=0.3499 bit=OK | base BR=21464 NC=20932 T0=21001 T1=16367 T2=21138 | cand BR=7511 NC=6970 T0=7066 T1=6104 T2=7184
+nosfpu shape=(1, 1, 1024, 1024) cores=110 block=1x10 base=37332.0 cand=9587.0 cand/base=0.2568 bit=OK | base BR=37332 NC=36631 T0=36792 T1=29299 T2=36981 | cand BR=9576 NC=8905 T0=9050 T1=7340 T2=9244
+s2 shape=(1, 1, 32768, 32) cores=110 block=1x1 base=52035.0 cand=34913.0 cand/base=0.6710 bit=OK | base BR=52035 NC=51642 T0=51690 T1=38324 T2=51728 | cand BR=34901 NC=34309 T0=34369 T1=34491 T2=34599
+s2 shape=(1, 1, 1024, 1024) cores=110 block=1x10 base=37316.0 cand=10237.0 cand/base=0.2743 bit=OK | base BR=37316 NC=36627 T0=36768 T1=29310 T2=36970 | cand BR=10235 NC=6115 T0=7970 T1=9285 T2=9422
+s2 shape=(1, 1, 4160, 96) cores=110 block=1x3 base=15520.0 cand=8224.0 cand/base=0.5299 bit=OK | base BR=15519 NC=15039 T0=15094 T1=671 T2=15185 | cand BR=8221 NC=6492 T0=6547 T1=7844 T2=7868
+s2 shape=(1, 1, 64, 1000) cores=64 block=1x1 base=6284.0 cand=3673.0 cand/base=0.5845 bit=OK | base BR=6273 NC=5863 T0=5929 T1=590 T2=5966 | cand BR=3670 NC=3061 T0=3119 T1=3244 T2=3347
+s2 shape=(1, 1, 1, 8192) cores=110 block=1x3 base=2280.0 cand=1990.0 cand/base=0.8728 bit=OK | base BR=2271 NC=1633 T0=1696 T1=599 T2=1781 | cand BR=1990 NC=1306 T0=1390 T1=1439 T2=1477
+s2 shape=(1, 1, 2048, 256) cores=110 block=1x5 base=21521.0 cand=7840.0 cand/base=0.3643 bit=OK | base BR=21513 NC=20962 T0=21069 T1=16388 T2=21183 | cand BR=7825 NC=5360 T0=5450 T1=7421 T2=7463
+s2 shape=(1, 1, 40, 40) cores=4 block=1x1 base=5071.0 cand=2596.0 cand/base=0.5119 bit=OK | base BR=5059 NC=4661 T0=4729 T1=270 T2=4751 | cand BR=2585 NC=2062 T0=2113 T1=2247 T2=2347

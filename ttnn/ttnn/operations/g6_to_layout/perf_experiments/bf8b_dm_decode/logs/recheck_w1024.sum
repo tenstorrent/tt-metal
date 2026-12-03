@@ -1,0 +1,6 @@
+== case={"shape":[1,1,1,1024],"layout":"BLOCK","grid":[[[0,0],[7,0]]],"shard":[32,128],"out":"L1"} result=PASS checks=3/3 failed=[] rows=18 expected=18
+   stock                  1121 ns  [min 1119 max 1205] BR=994 NC=361 TR0=554 TR1=634 TR2=864 | UntilizeWithUnpaddingDeviceOperation |
+   base                   1166 ns  [min 1095 max 1241] BR=1159 NC=844 TR0=607 TR1=626 TR2=1053 | GenericOpDeviceOperation | regime=sharded_in_place cores=8 block=1x4 dm_decode=False live_datums_max=None cb_bytes={1: 8192, 3: 560}
+   dm                     1244 ns  [min 1226 max 1270] BR=1240 NC=1222 TR=- TR=- TR=- | GenericOpDeviceOperation | regime=sharded_in_place cores=8 block=1x4 dm_decode=True live_datums_max=128 cb_bytes={1: 256}
+   ratio base               op/stock=1.0401 vs_base=1.0000
+   ratio dm                 op/stock=1.1097 vs_base=1.0669
