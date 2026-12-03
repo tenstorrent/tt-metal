@@ -25,8 +25,8 @@ Notes at least every 2 h (D: note 12:06 PST). o479 progress every 2 h with evide
   pad_frames (collection error); lowres file -k "recipe_runs_at_every_length or cannot_run_renders_one_pass": 8 failed
   (ValueError "37 frames and the target's 84 rows do not split over a 4x8 mesh"; old line "8 low-res first steps do not
   apply to this request: all at full resolution"). Log: state/runs/4590/out/clip-3.log and the next clip log.
-- [ ] device job stage 1 (copies of t1236 scripts in tt-project/t1253/), LINE: note
-- [ ] measure, TABLE-SHAPES.txt, review, land, notes
+- [x] device job stage 1: jobs 509 (v1t) and 510 (v1tm025), exit 0, on 68ead95632ea. LINE: notes sent.
+- [x] measure, TABLE-SHAPES.txt (stage 1), review lane (pass). [ ] ttp checks, land stage 1, notes (see 'Stage 1 write-up').
 
 ## Device jobs (stage 1), written 13:10 PST 12-03
 - Landing head = 68ead95632ea991d7e87469b3d2626ac0a3eed53 (parent 51a4e808fa4c = ltx-rt tip at 12:53 PST; re-fetch before landing).
@@ -78,3 +78,39 @@ Notes at least every 2 h (D: note 12:06 PST). o479 progress every 2 h with evide
    sulphur; ttp notify normal; ttp obligation receipt o479.
 5. Stage 2 (4, 8, 15 s) and stage 3 (768x768, 768x1344, fallbacks 1024x768, 768x1024) by device jobs, <= 6 more jobs.
 - Progress note + o479 progress sent ~13:42 PST; next due by 15:40 PST. Head-pulse row (task 1260's rule) to add per start-picture clip.
+
+## Stage 1 write-up (written 14:07 PST 12-03) - DONE, do not redo
+- Measuring: tt-project/t1253/measure1253.py + stage1.json (root commit d58039302dad). Run from tt-project/t1253/:
+  fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I measure1253.py <stageN.json> <rows.json> > <block.txt>.
+  stageN.json = {"pairs": [[label, one-pass clip, two-pass clip]], "singles": [[label, clip]]}; clip = name under
+  data/t1253/out/<label>/ or [record json, exported mp4]. Head window only for 1344x768 (HEAD dict).
+- Outputs: data/t1253/out/{stage1-block.txt, stage1-block-noted.txt, stage1-rows.json, table-head-stage1.txt, table-foot-stage1.txt}.
+- /home/smarton/fasth3/private/two-pass-shapes/TABLE-SHAPES.txt written (160 lines = head + noted block + foot). Later stages
+  APPEND below; nothing above rewritten. clips/ 12 mp4, crops/ 19 png.
+- RULE-SHAPES.txt 93 lines: 1-65 original; 66-85 additions (vii) head pulse, (viii) seam numbers, (ix) single renders;
+  86-90 correction to (viii); 91-93 note on the stamps. All written after stage 1's result, as dated additions (say so in hand-off).
+- Looked at: 5 s, 6 s ErosMax and 5 s Mystic sheets (open, head, end, bottom), 10 s end, fallback end. No seam or garbage.
+- first.py run on all 9 exports (lines in the table foot). Sound: present, not clipped at 5 s/6 s; 10 s has 4 full-scale
+  samples, same as task 1236's clip (bit-identical), so not from this change.
+- ttp slop --diff 51a4e808fa4c..68ead95632ea: one line "models: magic +1 (longest function now 3728 lines)" (report in self_check).
+- ltx-rt tip checked 13:57 PST: still 51a4e808fa4c. tp-commit --check lists none of mine.
+- Key numbers (blx04, timed second render; two-pass | one pass):
+  ErosMax 5 s 7.83 | 6.52 s; hair 1.03 1.17 1.18 1.31 | 0.87 0.87 0.86 0.91; edge 0.92 1.05 1.06 1.12 | 0.82 0.87 0.88 0.89;
+    luma -4.7 -4.1 -4.5 -6.4 | -7.2 -5.4 -6.2 -7.5; flicker text 0.27 | 0.55, leaves 0.20 | 0.35; head pulse 0.0 | 3.1 px.
+  ErosMax 6 s 9.07 | 7.80 s; hair 1.04 1.20 1.30 1.40 | 0.86 0.86 0.85 0.94; edge 0.93 1.09 1.14 1.17 | 0.81 0.88 0.85 0.91;
+    luma -4.7 -3.9 -4.7 -6.4 | -7.3 -6.0 -6.7 -8.6; flicker 0.29 | 0.45, 0.24 | 0.30; head pulse -1.4 | 7.1 px.
+  Mystic 5 s 7.31 | 7.77 s (8 Euler); hair 0.97 1.03 1.09 1.21 | 0.87 0.85 0.82 0.85; edge 0.90 0.99 1.02 1.06 | 0.83 0.87 0.86 0.86;
+    luma -5.2 -4.4 -5.2 -6.9 | -7.5 -5.8 -6.3 -7.5; flicker 0.25 | 0.75, 0.19 | 0.43; head pulse 8.3 | 4.0 px (both dip).
+  ErosMax 10 s: two-pass one cold render (39.3 s, not a timed figure) | 12.93 s (task 1236); bit-identical to task 1236's clip;
+    hair 1.05 1.20 1.25 1.48 | 0.88 0.86 0.80 0.82; head pulse -8.6 | 14.1 px.
+  Fallback 5 s 1536x672: exit 0, the log line, one pass, 14.07 s cold (not timed).
+  Head-pulse caveat: search bound 24 px per axis, several moves saturated; weak figure there.
+  Warm: first two-pass request of a shape 30.9 s (5 s), 28.8 s (6 s); second compiles nothing.
+- Jobs used 4 of 8 (careful count), 6.7 of 80 box-minutes.
+
+## Next steps (from 14:07 PST)
+1. ttp checks --target origin/ltx-rt (detached), then land: git fetch origin ltx-rt (tip must be 51a4e808fa4c),
+   git switch -c ttp/t1253-learned-latent-upscaler-5-s-clips-the-we-land 68ead95632ea, ttp push --detach (--land if refused), switch back.
+2. landed: note; note to sulphur (< 4000 chars, [Authored by AI]); ttp notify normal with the commit link; ttp obligation receipt o479.
+3. Stage 2 job (chain "c", v1t): 4 s, 8 s, 15 s at 1344x768, each eu-w, eu, 2p-w, 2p; LINE: note within 5 min. Then stage 3 (chain "d").
+4. Progress note + o479 progress due by 15:40 PST.
