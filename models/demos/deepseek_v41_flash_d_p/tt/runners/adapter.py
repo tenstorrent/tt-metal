@@ -157,6 +157,96 @@ class DS41KvCaches(KvCaches):
     by_config: dict = field(default_factory=dict)  # {config name: ttnn.Tensor}, table order
 
 
+class _HostBook:
+    """pone perf-trace: the HOST bookkeeping of one traced chunk, recorded while its capture runs the Python and replayed
+    after every replay of that key with the replay's own start / end (a replay runs no Python; later eager work, the
+    zone / final chunk or a carry hand-off, reads this state). Recorded per layer's window cache: the host-only calls
+    WindowRing.plan (ring and pin: the blocks' positions / owners), TtWindowCache.skip / computed / _after_ring_write,
+    with every position argument made relative to the chunk; the positional assignments rtail_end / snap_cap (their
+    values relative to the chunk); the compress caches' version bumps (deltas). Positions shift by the replay's start
+    minus the capture's: exact for whole chunks (every position the chunk writes moves with it)."""
+
+    def __init__(self, st, layers, start: int, end: int):
+        self.s0, self.e0 = int(start), int(end)
+        self.calls = []  # (layer, ring attr or None, method, args)
+        self.assign = {}  # (layer, attr) -> value relative to s0, or None
+        self.versions = {}  # (src, cache attr) -> delta
+        self._wrapped = []
+        self._before = {}
+        for i in layers:
+            c = st.window.get(i) if hasattr(st, "window") else None
+            if c is None:
+                continue
+            for name in ("skip", "computed", "_after_ring_write"):
+                self._wrap(c, name, i, None)
+            for rn in ("ring", "pin"):
+                r = getattr(c, rn, None)
+                if r is not None:
+                    self._wrap(r, "plan", i, rn)
+            for a in ("rtail_end", "snap_cap"):
+                self._before[(i, a)] = getattr(c, a, None)
+        self._vbefore = {}
+        for src, cc in getattr(st, "compress", {}).items():
+            for a in ("ckv", "index_k"):
+                x = getattr(cc, a, None)
+                if x is not None and hasattr(x, "version"):
+                    self._vbefore[(src, a)] = int(x.version)
+        self._st, self._layers = st, list(layers)
+
+    def _wrap(self, obj, name, layer, rn):
+        orig = getattr(obj, name)
+        calls = self.calls
+
+        def rec(*args):
+            calls.append((layer, rn, name, tuple(args)))
+            return orig(*args)
+
+        setattr(obj, name, rec)
+        self._wrapped.append((obj, name))
+
+    def stop(self) -> None:
+        for obj, name in self._wrapped:
+            try:
+                delattr(obj, name)  # (back to the class method)
+            except AttributeError:
+                pass
+        self._wrapped = []
+        st = self._st
+        for (i, a), v0 in self._before.items():
+            v = getattr(st.window[i], a, None)
+            if v != v0:
+                self.assign[(i, a)] = None if v is None else int(v) - self.s0
+        for (src, a), v0 in self._vbefore.items():
+            d = int(getattr(getattr(st.compress[src], a), "version")) - v0
+            if d:
+                self.versions[(src, a)] = d
+        self._st = None
+
+    _POS = {"plan": (1, 3), "skip": (0, 1), "computed": (0, 1), "_after_ring_write": (0,)}
+
+    def apply(self, model, st, start: int, end: int) -> None:
+        d = int(start) - self.s0
+        for i, rn, name, args in self.calls:
+            c = st.window[i]
+            obj = getattr(c, rn) if rn else c
+            a = list(args)
+            for k in self._POS[name]:
+                if k < len(a) and a[k] is not None:
+                    a[k] = int(a[k]) + d
+            getattr(obj, name)(*a)
+        for (i, a), v in self.assign.items():
+            setattr(st.window[i], a, None if v is None else v + int(start))
+        for (src, a), dv in self.versions.items():
+            x = getattr(st.compress[src], a)
+            x.version += dv
+        model._kpf_start = None  # (P.76: consumed at the chunk's first engram wait)
+        eng = getattr(model, "_engram_dev", None)
+        share = getattr(model, "_engram_share", None) or {}
+        if eng:
+            for i in [i for i, t in eng.items() if t is share.get(i)]:
+                eng.pop(i)  # (take_engram_rows hands the share buffers out: nothing to free)
+
+
 def _bsel_at(model, st, start: int) -> bool:
     """pone perf-trace: whether any index-source layer's indexer takes the block-select path for a chunk at ``start`` (a
     graph change: part of the trace key), decided as TtIndexer.__call__ decides it (tt/indexer.use_block_select)."""
@@ -212,6 +302,7 @@ class DS41PrefillRuntime:
         self.ptraces = None  # tt/p_trace_set.PTraceSet
         self.ptrace_capture = False  # True: an eligible chunk whose key has no trace yet is captured (then replayed)
         self._ptrace_ids = None  # the persistent embedding ids input [SP, chunk / SP] uint32 (pinned)
+        self._ptrace_books = {}  # key -> _HostBook: the host bookkeeping a chunk of that key does (recorded at capture)
         self.ptrace_why = {}  # reason -> count of chunks that ran eager (host bookkeeping)
 
     # ------------------------------------------------------------------ pone perf-trace: P chunk traces
@@ -300,9 +391,18 @@ class DS41PrefillRuntime:
             model.end_chunk(st)  # (TRACE_SAFE: nothing of the chunk outlives it, inside the trace)
             return None
 
-        if key not in ts.traces:
-            ts.capture(key, lambda: None, device_half, graph_check=getattr(ts, "graph_check", False))
-        return ts.run(key, lambda: None)
+        if key not in ts.traces:  # (the capture runs the chunk's Python: its host bookkeeping is done AND recorded)
+            book = _HostBook(st, layers, start, run_end)
+            try:
+                ts.capture(key, lambda: None, device_half, graph_check=getattr(ts, "graph_check", False))
+            finally:
+                book.stop()
+            self._ptrace_books[key] = book
+            return ts.run(key, lambda: None)
+        ok = ts.run(key, lambda: None)
+        if ok:  # (a replay runs no Python: the chunk's host bookkeeping, as its capture recorded it, at this start)
+            self._ptrace_books[key].apply(model, st, start, run_end)
+        return ok
 
     # ------------------------------------------------------------------ engine hooks
     def set_layer_completion_sink(self, sink) -> None:
