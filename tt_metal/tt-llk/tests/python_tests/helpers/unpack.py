@@ -7,10 +7,15 @@ import ml_dtypes
 import numpy as np
 import torch
 from helpers.format_config import (
+    E8M0_BIAS,
+    E8M0_NAN_CODE,
     MX_FORMAT_BLOCK_SIZE,
     MXFP8_SRCS_SLICE_32B_PACKED_BYTE_LEN,
     MXFP8_SRCS_SLICE_PACKED_BYTE_LEN,
+    REG_EXP_FLUSH_AT,
+    REG_EXP_SATURATE_AT,
     DataFormat,
+    e8m0_scale_factors,
 )
 
 from .bfp_format_utils import BFP_BLOCK
@@ -25,73 +30,129 @@ from .tile_constants import (
 )
 
 
+def _sign_magnitude_to_int(raw, signed):
+    """Sign-magnitude words as two's complement, with no branch per datum.
+
+    ``-sign`` is 0 or all ones, and xor-then-subtract with it negates exactly
+    the datums whose sign bit is set.
+    """
+    top = raw.dtype.itemsize * 8 - 1
+    negate = -((raw >> top).view(signed))
+    return ((raw & ((1 << top) - 1)).view(signed) ^ negate) - negate
+
+
+#: Every E4M3 byte decoded once, so a buffer decodes with one gather.
+_FP8_E4M3_VALUES = (
+    np.arange(256, dtype=np.uint8).view(ml_dtypes.float8_e4m3fn).astype(np.float32)
+)
+
+#: Both E2M1 nibbles of every byte, low nibble first. Kept as float64, which
+#: is what the MXFP4 scaling below works in.
+_FP4_NIBBLE_VALUES = (
+    np.arange(16, dtype=np.uint8).view(ml_dtypes.float4_e2m1fn).astype(np.float64)
+)
+_FP4_BYTE_VALUES = np.stack(
+    [
+        _FP4_NIBBLE_VALUES[np.arange(256) & 0x0F],
+        _FP4_NIBBLE_VALUES[np.arange(256) >> 4],
+    ],
+    axis=1,
+)
+
+
+def _decode_fp16(packed, twos_complement=False):
+    return np.frombuffer(packed, dtype=np.float16)
+
+
+def _decode_bfp16(packed, twos_complement=False):
+    return np.frombuffer(packed, dtype=ml_dtypes.bfloat16).astype(np.float32)
+
+
+def _decode_fp32(packed, twos_complement=False):
+    return np.frombuffer(packed, dtype=np.float32)
+
+
+def _decode_int32(packed, twos_complement=False):
+    if twos_complement:
+        return np.frombuffer(packed, dtype=np.int32)
+    # INT32 uses sign-magnitude format in hardware (not two's complement)
+    # Format: bit 31 = sign, bits 30:0 = magnitude
+    uint32_array = np.frombuffer(packed, dtype=np.uint32)
+    sign = (uint32_array & 0x80000000).astype(bool)
+    magnitude = (uint32_array & 0x7FFFFFFF).astype(np.int64)
+    return np.where(sign, -magnitude, magnitude).astype(np.int32)
+
+
+def _decode_uint32(packed, twos_complement=False):
+    return np.frombuffer(packed, dtype=np.uint32)
+
+
+def _decode_int16(packed, twos_complement=False):
+    if twos_complement:
+        return np.frombuffer(packed, dtype=np.int16)
+    # INT16 uses sign-magnitude format in hardware (not two's complement)
+    # Format: bit 15 = sign, bits 14:0 = magnitude
+    return _sign_magnitude_to_int(np.frombuffer(packed, dtype=np.uint16), np.int16)
+
+
+def _decode_uint16(packed, twos_complement=False):
+    return np.frombuffer(packed, dtype=np.uint16)
+
+
+def _decode_fp8_e4m3(packed, twos_complement=False):
+    return _FP8_E4M3_VALUES.take(np.frombuffer(packed, dtype=np.uint8))
+
+
+def _decode_int8(packed, twos_complement=False):
+    if twos_complement:
+        return np.frombuffer(packed, dtype=np.int8)
+    # INT8 uses sign-magnitude format in hardware (not two's complement)
+    # Format: bit 7 = sign, bits 6:0 = magnitude
+    return _sign_magnitude_to_int(np.frombuffer(packed, dtype=np.uint8), np.int8)
+
+
+def _decode_uint8(packed, twos_complement=False):
+    return np.frombuffer(packed, dtype=np.uint8)
+
+
 def unpack_fp16(packed_list):
-    return np.frombuffer(bytes(packed_list), dtype=np.float16).tolist()
+    return _decode_fp16(bytes(packed_list)).tolist()
 
 
 def unpack_bfp16(packed_list):
-    return (
-        np.frombuffer(bytes(packed_list), dtype=ml_dtypes.bfloat16)
-        .astype(np.float32)
-        .tolist()
-    )
+    return _decode_bfp16(bytes(packed_list)).tolist()
 
 
 def unpack_fp32(packed_list):
-    return np.frombuffer(bytes(packed_list), dtype=np.float32).tolist()
+    return _decode_fp32(bytes(packed_list)).tolist()
 
 
 def unpack_int32(packed_list, twos_complement=False):
-    if twos_complement:
-        return np.frombuffer(bytes(packed_list), dtype=np.int32).tolist()
-    # INT32 uses sign-magnitude format in hardware (not two's complement)
-    # Format: bit 31 = sign, bits 30:0 = magnitude
-    uint32_array = np.frombuffer(bytes(packed_list), dtype=np.uint32)
-    sign = (uint32_array & 0x80000000).astype(bool)
-    magnitude = (uint32_array & 0x7FFFFFFF).astype(np.int64)
-    return np.where(sign, -magnitude, magnitude).astype(np.int32).tolist()
+    return _decode_int32(bytes(packed_list), twos_complement).tolist()
 
 
 def unpack_uint32(packed_list):
-    return np.frombuffer(bytes(packed_list), dtype=np.uint32).tolist()
+    return _decode_uint32(bytes(packed_list)).tolist()
 
 
 def unpack_int16(packed_list, twos_complement=False):
-    if twos_complement:
-        return np.frombuffer(bytes(packed_list), dtype=np.int16).tolist()
-    # INT16 uses sign-magnitude format in hardware (not two's complement)
-    # Format: bit 15 = sign, bits 14:0 = magnitude
-    uint16_array = np.frombuffer(bytes(packed_list), dtype=np.uint16)
-    sign = (uint16_array & 0x8000).astype(bool)
-    magnitude = (uint16_array & 0x7FFF).astype(np.int16)
-    return np.where(sign, -magnitude, magnitude).tolist()
+    return _decode_int16(bytes(packed_list), twos_complement).tolist()
 
 
 def unpack_uint16(packed_list):
-    return np.frombuffer(bytes(packed_list), dtype=np.uint16).tolist()
+    return _decode_uint16(bytes(packed_list)).tolist()
 
 
 def unpack_fp8_e4m3(packed_list):
-    return (
-        np.frombuffer(bytes(packed_list), dtype=ml_dtypes.float8_e4m3fn)
-        .astype(np.float32)
-        .tolist()
-    )
+    return _decode_fp8_e4m3(bytes(packed_list)).tolist()
 
 
 def unpack_int8(packed_list, twos_complement=False):
-    if twos_complement:
-        return np.frombuffer(bytes(packed_list), dtype=np.int8).tolist()
-    # INT8 uses sign-magnitude format in hardware (not two's complement)
-    # Format: bit 7 = sign, bits 6:0 = magnitude
-    uint8_array = np.frombuffer(bytes(packed_list), dtype=np.uint8)
-    sign = (uint8_array & 0x80).astype(bool)
-    magnitude = (uint8_array & 0x7F).astype(np.int8)
-    return np.where(sign, -magnitude, magnitude).tolist()
+    return _decode_int8(bytes(packed_list), twos_complement).tolist()
 
 
 def unpack_uint8(packed_list):
-    return np.frombuffer(bytes(packed_list), dtype=np.uint8).tolist()
+    return _decode_uint8(bytes(packed_list)).tolist()
 
 
 # ============================================================================
@@ -198,17 +259,38 @@ def _align16(n: int) -> int:
     return (n + 15) & ~15
 
 
-def _unpack_mxfp8(packed_bytes, fp8_dtype, num_faces=4, face_r_dim=MAX_FACE_R_DIM):
+def _mx_tile_sections(packed_bytes, tile_count, num_scales, element_bytes_len):
+    """Scale bytes and element bytes of `tile_count` back-to-back MX tiles.
+
+    Tiles are equal length, so both sections come out as one array each, in tile
+    order. Bytes past a tile's element section are padding and are dropped.
+    """
+    tiles = np.frombuffer(bytes(packed_bytes), dtype=np.uint8).reshape(tile_count, -1)
+    start = _align16(num_scales)
+    return (
+        np.ascontiguousarray(tiles[:, :num_scales]).reshape(-1),
+        np.ascontiguousarray(tiles[:, start : start + element_bytes_len]).reshape(-1),
+    )
+
+
+def _unpack_mxfp8(
+    packed_bytes, fp8_dtype, num_faces=4, face_r_dim=MAX_FACE_R_DIM, tile_count=1
+):
     """
     Unpack MXFP8 format with layout: [scales padded to 16B][elements padded to 16B].
 
     One E8M0 scale byte per 32-element block.
+
+    ``_apply_gasket_range`` adds the two register-level effects every MX format
+    takes: a 0xFF scale NaNs the whole block, and the 8-bit-exponent register has
+    no subnormals.
 
     Args:
         packed_bytes: List of bytes in [all scales][all elements] format
         fp8_dtype: ml_dtypes dtype (float8_e5m2 or float8_e4m3fn)
         num_faces: Number of faces (1, 2, or 4). Defaults to 4.
         face_r_dim: Rows per face (1, 2, 4, 8, or 16). Defaults to 16.
+        tile_count: Number of equal-length tiles in packed_bytes. Defaults to 1.
 
     Returns:
         torch.Tensor of bfloat16 values
@@ -216,25 +298,25 @@ def _unpack_mxfp8(packed_bytes, fp8_dtype, num_faces=4, face_r_dim=MAX_FACE_R_DI
     num_elements = face_r_dim * FACE_C_DIM * num_faces
     num_scales = num_elements // MX_FORMAT_BLOCK_SIZE
 
-    scale_section_len = _align16(num_scales)
-
-    scales_e8m0 = packed_bytes[:num_scales]
-    elements_bytes = packed_bytes[scale_section_len : scale_section_len + num_elements]
-
-    # Convert elements bytes to FP8 blocks and reshape to (num_scales, 32)
-    fp8_blocks = np.frombuffer(bytes(elements_bytes), dtype=fp8_dtype).reshape(
-        num_scales, MX_FORMAT_BLOCK_SIZE
+    scales_array, elements_bytes = _mx_tile_sections(
+        packed_bytes, tile_count, num_scales, num_elements
     )
 
-    # Vectorized scale decoding - decode all E8M0 scales at once
-    scales_array = np.frombuffer(bytes(scales_e8m0), dtype=np.uint8)
-    # Handle NaN case (255) and compute 2^(exponent) where exponent = value - 127
-    scale_factors = np.where(
-        scales_array == 255, 0.0, np.exp2(scales_array.astype(np.float32) - 127.0)
+    fp8_blocks = elements_bytes.view(fp8_dtype).reshape(
+        tile_count * num_scales, MX_FORMAT_BLOCK_SIZE
     )
 
-    # Scale blocks back to float32
-    scaled_blocks = fp8_blocks.astype(np.float32) * scale_factors[:, np.newaxis]
+    # float64 so that element * 2^scale stays exact over the whole scale range.
+    # In float32 the largest scales would overflow here, before the clamps
+    # below get a chance to decide.
+    nan_blocks = scales_array == E8M0_NAN_CODE
+    block_exp_unbiased = scales_array.astype(np.int32) - E8M0_BIAS
+    scaled_blocks = (
+        fp8_blocks.astype(np.float64)
+        * np.exp2(block_exp_unbiased.astype(np.float64))[:, np.newaxis]
+    )
+
+    scaled_blocks = _apply_gasket_range(scaled_blocks, nan_blocks)
 
     # Flatten and convert to bfloat16 tensor
     return torch.tensor(scaled_blocks.flatten(), dtype=torch.bfloat16)
@@ -280,6 +362,7 @@ def unpack_mxfp8r(
     face_r_dim=MAX_FACE_R_DIM,
     use_srcs: bool = False,
     dest_acc: bool = False,
+    tile_count: int = 1,
 ):
     """
     Unpack MXFP8R format (E5M2 variant) to bfloat16 tensor.
@@ -298,7 +381,9 @@ def unpack_mxfp8r(
     """
     if use_srcs:
         return _unpack_mxfp8_srcs(packed_bytes, ml_dtypes.float8_e5m2, dest_acc)
-    return _unpack_mxfp8(packed_bytes, ml_dtypes.float8_e5m2, num_faces, face_r_dim)
+    return _unpack_mxfp8(
+        packed_bytes, ml_dtypes.float8_e5m2, num_faces, face_r_dim, tile_count
+    )
 
 
 def unpack_mxfp8p(
@@ -307,6 +392,7 @@ def unpack_mxfp8p(
     face_r_dim=MAX_FACE_R_DIM,
     use_srcs: bool = False,
     dest_acc: bool = False,
+    tile_count: int = 1,
 ):
     """
     Unpack MXFP8P format (E4M3 variant) to bfloat16 tensor.
@@ -325,7 +411,9 @@ def unpack_mxfp8p(
     """
     if use_srcs:
         return _unpack_mxfp8_srcs(packed_bytes, ml_dtypes.float8_e4m3fn, dest_acc)
-    return _unpack_mxfp8(packed_bytes, ml_dtypes.float8_e4m3fn, num_faces, face_r_dim)
+    return _unpack_mxfp8(
+        packed_bytes, ml_dtypes.float8_e4m3fn, num_faces, face_r_dim, tile_count
+    )
 
 
 def unpack_mxfp4(
@@ -334,6 +422,7 @@ def unpack_mxfp4(
     face_r_dim=MAX_FACE_R_DIM,
     use_srcs: bool = False,
     dest_acc: bool = False,
+    tile_count: int = 1,
 ):
     """
     Unpack MXFP4 format (E2M1 variant) to bfloat16 tensor.
@@ -377,59 +466,75 @@ def unpack_mxfp4(
     # Expected bytes = 1 scale byte per block (16B-aligned) + packed FP4 elements.
     scale_section_len = _align16(num_blocks)
     element_bytes_len = num_blocks * (block_size // 2)
-    expected_len = scale_section_len + element_bytes_len
+    expected_len = (scale_section_len + element_bytes_len) * tile_count
     if len(packed_bytes) != expected_len:
         raise ValueError(
             "Invalid packed_bytes length for MXFP4: got "
             f"{len(packed_bytes)} bytes, expected {expected_len} bytes."
         )
 
-    scales_u8 = np.frombuffer(bytes(packed_bytes[:num_blocks]), dtype=np.uint8)
-    packed_u8 = np.frombuffer(
-        bytes(packed_bytes[scale_section_len : scale_section_len + element_bytes_len]),
-        dtype=np.uint8,
+    scales_u8, packed_u8 = _mx_tile_sections(
+        packed_bytes, tile_count, num_blocks, element_bytes_len
     )
+    num_blocks *= tile_count
 
     # Each byte packs 2 FP4 values: low nibble then high nibble.
-    nibbles_u8 = np.empty(packed_u8.size * 2, dtype=np.uint8)
-    nibbles_u8[0::2] = packed_u8 & 0x0F
-    nibbles_u8[1::2] = packed_u8 >> 4
-
-    fp4_f32 = (
-        nibbles_u8.view(ml_dtypes.float4_e2m1fn)[: num_blocks * block_size]
-        .reshape(num_blocks, block_size)
-        .astype(np.float32)
-    )
-
-    block_exp_unbiased = scales_u8.astype(np.int32) - 127  # E8M0 bias=127
-    scaled_blocks = fp4_f32 * np.exp2(block_exp_unbiased.astype(np.float32))[:, None]
-
-    # Extract 2-bit exponent field from E2M1 format
-    unit_exp_field = (
-        ((nibbles_u8 >> 1) & 0x3)
-        .astype(np.int32)[: num_blocks * block_size]
+    fp4_values = (
+        _FP4_BYTE_VALUES.take(packed_u8, axis=0)
+        .reshape(-1)[: num_blocks * block_size]
         .reshape(num_blocks, block_size)
     )
 
-    # E2M1 unbiased exponent calculation (bias=1):
-    # - Normal values (exp_field != 0): unbiased = exp_field - 1
-    # - Subnormal values (exp_field == 0): unbiased = 0 (fixed at 1-bias)
-    unit_exp_unbiased = np.where(unit_exp_field == 0, 0, unit_exp_field - 1)
-    combined_unbiased = block_exp_unbiased[:, None] + unit_exp_unbiased
-
-    nan_blocks = scales_u8 == 0xFF
-    overflow_mask = (combined_unbiased >= 128) & ~nan_blocks[:, None]
-    underflow_mask = (combined_unbiased < -127) & ~nan_blocks[:, None]
-
-    if np.any(nan_blocks):
-        scaled_blocks[nan_blocks] = np.nan
-
-    scaled_blocks[overflow_mask] = np.where(
-        scaled_blocks[overflow_mask] >= 0.0, np.inf, -np.inf
+    nan_blocks = scales_u8 == E8M0_NAN_CODE
+    block_exp_unbiased = scales_u8.astype(np.int32) - E8M0_BIAS
+    # float64 so that element * 2^scale stays exact. In float32 the largest
+    # scales would overflow here instead of reaching the clamp below.
+    scaled_blocks = (
+        fp4_values * np.exp2(block_exp_unbiased.astype(np.float64))[:, np.newaxis]
     )
-    scaled_blocks[underflow_mask] = 0.0
+
+    scaled_blocks = _apply_gasket_range(scaled_blocks, nan_blocks)
 
     return torch.tensor(scaled_blocks.ravel(), dtype=torch.bfloat16)
+
+
+#: The register's limits, as plain magnitudes to compare against. float64 so
+#: that 2^128 survives even when the values being compared are float32.
+_REG_SATURATE_MAGNITUDE = np.float64(2.0) ** REG_EXP_SATURATE_AT
+_REG_FLUSH_BELOW_MAGNITUDE = np.float64(2.0) ** (REG_EXP_FLUSH_AT + 1)
+
+
+def _apply_gasket_range(scaled_blocks, nan_blocks):
+    """Clamp decoded MX values to what the register they land in can hold.
+
+    Every MX format is decoded into the same register, and it has no subnormals.
+    Anything too big becomes +/-Inf, anything too small becomes +/-0.
+
+    We take each value's exponent from the decoded number rather than adding the
+    block and element exponents together. The hardware normalises a subnormal
+    element first and the stored fields do not show that, so adding them up
+    reads small values as larger than they really are.
+
+    A NaN block wins over the clamp.
+    """
+    # Comparing magnitudes asks the same question as comparing exponents, and
+    # is cheaper. Inf and zero come out unchanged, and NaN fails both tests.
+    magnitude = np.abs(scaled_blocks)
+    saturate = magnitude >= _REG_SATURATE_MAGNITUDE
+    if saturate.any():
+        scaled_blocks = np.where(
+            saturate, np.copysign(np.inf, scaled_blocks), scaled_blocks
+        )
+    flush = magnitude < _REG_FLUSH_BELOW_MAGNITUDE
+    if flush.any():
+        scaled_blocks = np.where(flush, np.copysign(0.0, scaled_blocks), scaled_blocks)
+    if np.any(nan_blocks):
+        # Copy first, unless a clamp above already did. Never write into the
+        # array the caller gave us.
+        if not (saturate.any() or flush.any()):
+            scaled_blocks = scaled_blocks.copy()
+        scaled_blocks[nan_blocks] = np.nan
+    return scaled_blocks
 
 
 def _mxint_decode_blocks(scales_e8m0, int_blocks, elem_scale_divisor: float):
@@ -438,15 +543,22 @@ def _mxint_decode_blocks(scales_e8m0, int_blocks, elem_scale_divisor: float):
     (num_blocks, 32) int8 array of per-element values, return the decoded
     bfloat16 tensor. `elem_scale_divisor` is the format's implicit scale
     denominator (64 for MxInt8's 2^-6, 4 for MxInt4's 2^-2, 1 for MxInt2's
-    2^0). NaN scale (0xFF) zeros the block, matching MxFp unpack behavior.
+    2^0).
+
+    A 0xFF scale NaNs the whole block, zeros included: the packer coerces NaN
+    *elements* to 0, but an all-NaN block still takes scale 255.
     """
     scales_array = np.frombuffer(bytes(scales_e8m0), dtype=np.uint8)
-    scale_factors = np.where(
-        scales_array == 255, 0.0, np.exp2(scales_array.astype(np.float32) - 127.0)
-    )
+    int_blocks = int_blocks.reshape(-1, MX_FORMAT_BLOCK_SIZE)
+    # The same decode the packers use. A 0xFF scale decodes to NaN, and
+    # multiplying by it NaNs the whole block for free.
+    scale_factors = e8m0_scale_factors(scales_array)
     decoded = int_blocks.astype(np.float32) * (
         scale_factors[:, np.newaxis] / elem_scale_divisor
     )
+    # MxInt lands in the same register as the MX floats, so it gets the same
+    # limits. The hardware states the rule differently, but it works out the same.
+    decoded = _apply_gasket_range(decoded, scales_array == E8M0_NAN_CODE)
     return torch.tensor(decoded.flatten(), dtype=torch.bfloat16)
 
 
@@ -456,12 +568,15 @@ def unpack_mxint8(
     face_r_dim=MAX_FACE_R_DIM,
     use_srcs: bool = False,
     dest_acc: bool = False,
+    tile_count: int = 1,
 ):
     """
     Unpack MxInt8 format (signed S1.6 with E8M0 block scale) to bfloat16 tensor.
 
     Layout: [scales padded to 16B][signed-int8 elements padded to 16B], one E8M0
     scale per 32-element block. Decoded value = (int8 / 64) × 2^(scale_e8m0 − 127).
+
+    A 0xFF block scale NaNs the whole block, zeros included.
     """
     if use_srcs:
         raise NotImplementedError("use_srcs=True not yet implemented for unpack_mxint8")
@@ -470,18 +585,17 @@ def unpack_mxint8(
     num_scales = num_elements // MX_FORMAT_BLOCK_SIZE
     scale_section_len = _align16(num_scales)
 
-    if len(packed_bytes) < scale_section_len + num_elements:
+    if len(packed_bytes) < (scale_section_len + num_elements) * tile_count:
         raise ValueError(
             "Invalid packed_bytes length for MxInt8: got "
             f"{len(packed_bytes)} bytes, expected at least "
-            f"{scale_section_len + num_elements} bytes."
+            f"{(scale_section_len + num_elements) * tile_count} bytes."
         )
 
-    scales_e8m0 = packed_bytes[:num_scales]
-    elements_bytes = packed_bytes[scale_section_len : scale_section_len + num_elements]
-    int8_blocks = np.frombuffer(bytes(elements_bytes), dtype=np.int8).reshape(
-        num_scales, MX_FORMAT_BLOCK_SIZE
+    scales_e8m0, elements_bytes = _mx_tile_sections(
+        packed_bytes, tile_count, num_scales, num_elements
     )
+    int8_blocks = elements_bytes.view(np.int8)
     return _mxint_decode_blocks(scales_e8m0, int8_blocks, elem_scale_divisor=64.0)
 
 
@@ -491,6 +605,7 @@ def unpack_mxint4(
     face_r_dim=MAX_FACE_R_DIM,
     use_srcs: bool = False,
     dest_acc: bool = False,
+    tile_count: int = 1,
 ):
     """
     Unpack MxInt4 format (signed S1.2 with E8M0 block scale) to bfloat16 tensor.
@@ -498,6 +613,8 @@ def unpack_mxint4(
     Layout: [scales padded to 16B][packed nibbles padded to 16B], one E8M0
     scale per 32-element block, 2 elements per byte (low nibble = even index).
     Decoded value = (int4 / 4) × 2^(scale_e8m0 − 127).
+
+    A 0xFF block scale NaNs the whole block, zeros included.
     """
     if use_srcs:
         raise NotImplementedError("use_srcs=True not yet implemented for unpack_mxint4")
@@ -507,20 +624,19 @@ def unpack_mxint4(
     scale_section_len = _align16(num_scales)
     element_bytes_len = num_elements // 2  # 2 elements per byte
 
-    if len(packed_bytes) < scale_section_len + element_bytes_len:
+    if len(packed_bytes) < (scale_section_len + element_bytes_len) * tile_count:
         raise ValueError(
             "Invalid packed_bytes length for MxInt4: got "
             f"{len(packed_bytes)} bytes, expected at least "
-            f"{scale_section_len + element_bytes_len} bytes."
+            f"{(scale_section_len + element_bytes_len) * tile_count} bytes."
         )
 
-    scales_e8m0 = packed_bytes[:num_scales]
-    elements_bytes = packed_bytes[
-        scale_section_len : scale_section_len + element_bytes_len
-    ]
+    scales_e8m0, elements_bytes = _mx_tile_sections(
+        packed_bytes, tile_count, num_scales, element_bytes_len
+    )
 
     # Unpack 2 nibbles per byte: low = even index, high = odd index.
-    packed_u8 = np.frombuffer(bytes(elements_bytes), dtype=np.uint8)
+    packed_u8 = elements_bytes
     nibbles_u8 = np.empty(packed_u8.size * 2, dtype=np.uint8)
     nibbles_u8[0::2] = packed_u8 & 0x0F
     nibbles_u8[1::2] = packed_u8 >> 4
@@ -530,7 +646,7 @@ def unpack_mxint4(
         nibbles_u8.astype(np.int16) - 16,
         nibbles_u8.astype(np.int16),
     ).astype(np.int8)
-    int4_blocks = int4_as_int8.reshape(num_scales, MX_FORMAT_BLOCK_SIZE)
+    int4_blocks = int4_as_int8
     return _mxint_decode_blocks(scales_e8m0, int4_blocks, elem_scale_divisor=4.0)
 
 
@@ -540,6 +656,7 @@ def unpack_mxint2(
     face_r_dim=MAX_FACE_R_DIM,
     use_srcs: bool = False,
     dest_acc: bool = False,
+    tile_count: int = 1,
 ):
     """
     Unpack MxInt2 format (signed S1.0 with E8M0 block scale) to bfloat16 tensor.
@@ -547,6 +664,8 @@ def unpack_mxint2(
     Layout: [scales padded to 16B][packed crumbs padded to 16B], one E8M0
     scale per 32-element block, 4 elements per byte (crumb layout: bits[1:0]
     = even-most index, then [3:2], [5:4], [7:6]). Decoded value = int2 × 2^(scale_e8m0 − 127).
+
+    A 0xFF block scale NaNs the whole block, zeros included.
     """
     if use_srcs:
         raise NotImplementedError("use_srcs=True not yet implemented for unpack_mxint2")
@@ -556,20 +675,19 @@ def unpack_mxint2(
     scale_section_len = _align16(num_scales)
     element_bytes_len = num_elements // 4  # 4 elements per byte
 
-    if len(packed_bytes) < scale_section_len + element_bytes_len:
+    if len(packed_bytes) < (scale_section_len + element_bytes_len) * tile_count:
         raise ValueError(
             "Invalid packed_bytes length for MxInt2: got "
             f"{len(packed_bytes)} bytes, expected at least "
-            f"{scale_section_len + element_bytes_len} bytes."
+            f"{(scale_section_len + element_bytes_len) * tile_count} bytes."
         )
 
-    scales_e8m0 = packed_bytes[:num_scales]
-    elements_bytes = packed_bytes[
-        scale_section_len : scale_section_len + element_bytes_len
-    ]
+    scales_e8m0, elements_bytes = _mx_tile_sections(
+        packed_bytes, tile_count, num_scales, element_bytes_len
+    )
 
     # Unpack 4 crumbs per byte: bits[1:0], [3:2], [5:4], [7:6].
-    packed_u8 = np.frombuffer(bytes(elements_bytes), dtype=np.uint8)
+    packed_u8 = elements_bytes
     crumbs_u8 = np.empty(packed_u8.size * 4, dtype=np.uint8)
     crumbs_u8[0::4] = packed_u8 & 0x03
     crumbs_u8[1::4] = (packed_u8 >> 2) & 0x03
@@ -581,9 +699,22 @@ def unpack_mxint2(
         crumbs_u8.astype(np.int16) - 4,
         crumbs_u8.astype(np.int16),
     ).astype(np.int8)
-    int2_blocks = int2_as_int8.reshape(num_scales, MX_FORMAT_BLOCK_SIZE)
+    int2_blocks = int2_as_int8
     return _mxint_decode_blocks(scales_e8m0, int2_blocks, elem_scale_divisor=1.0)
 
+
+#: Numpy decoders for the formats where one datum is one fixed-width field, so
+#: any run of tiles decodes in a single call. Called as ``fn(bytes, twos_complement)``.
+_ARRAY_DECODERS = {
+    DataFormat.Float16: _decode_fp16,
+    DataFormat.Float16_b: _decode_bfp16,
+    DataFormat.Float32: _decode_fp32,
+    DataFormat.Int32: _decode_int32,
+    DataFormat.Int16: _decode_int16,
+    DataFormat.Fp8_e4m3: _decode_fp8_e4m3,
+    DataFormat.Int8: _decode_int8,
+    DataFormat.UInt8: _decode_uint8,
+}
 
 _UNPACKERS = {
     DataFormat.Float16: unpack_fp16,
@@ -597,6 +728,108 @@ _UNPACKERS = {
     DataFormat.Int8: unpack_int8,
     DataFormat.UInt8: unpack_uint8,
 }
+
+
+def _as_result_tensor(values: torch.Tensor, output_dtype) -> torch.Tensor:
+    """A decoded tile tensor in `output_dtype`, with every NaN the same quiet NaN.
+
+    The tile decoders can leave a NaN with any sign and payload; the per-tile
+    path collapses them all to one pattern, so match it.
+    """
+    values = values.to(output_dtype)
+    if values.is_floating_point():
+        nan = torch.isnan(values)
+        if bool(nan.any()):
+            values = torch.where(nan, torch.full_like(values, float("nan")), values)
+    return values
+
+
+#: MX unpackers, which take ``tile_count`` equal-length tiles in one call.
+_MX_TILE_UNPACKERS = {
+    DataFormat.MxFp8R: unpack_mxfp8r,
+    DataFormat.MxFp8P: unpack_mxfp8p,
+    DataFormat.MxFp4: unpack_mxfp4,
+    DataFormat.MxInt8: unpack_mxint8,
+    DataFormat.MxInt4: unpack_mxint4,
+    DataFormat.MxInt2: unpack_mxint2,
+}
+
+
+def _has_nan(values) -> bool:
+    """Whether a float array holds a NaN, read off the bits for float16.
+
+    numpy has no native half arithmetic, so ``np.isnan`` on float16 widens
+    every datum first. The bit test is the same predicate without that.
+    """
+    if values.dtype == np.float16:
+        return bool(((values.view(np.uint16) & 0x7FFF) > 0x7C00).any())
+    return bool(np.isnan(values).any())
+
+
+def _unpack_tiles_batched(
+    packed_list,
+    output_format,
+    output_dtype,
+    tile_count,
+    tile_stride_bytes,
+    bytes_per_tile,
+    *,
+    num_faces,
+    face_r_dim,
+    use_srcs,
+    dest_acc,
+    twos_complement,
+):
+    """Decode every tile in one call, or return None to go tile by tile.
+
+    Covers the formats whose tiles decode independently of their position. The
+    wanted bytes are gathered out of each stride first, so the decoder sees
+    exactly what the per-tile loop would have handed it.
+    """
+    decoder = _ARRAY_DECODERS.get(output_format)
+    mx_unpacker = None if use_srcs else _MX_TILE_UNPACKERS.get(output_format)
+    if (decoder is None and mx_unpacker is None) or tile_count < 1:
+        return None
+    span = (tile_count - 1) * tile_stride_bytes + bytes_per_tile
+    if len(packed_list) < span:
+        return None  # a short buffer keeps the per-tile behaviour
+
+    raw = packed_list
+    if not isinstance(raw, (bytes, bytearray)):
+        raw = bytes(raw[:span])
+    if bytes_per_tile == tile_stride_bytes:
+        # Skip the copy when the buffer is already exactly the tiles we want.
+        # The decoders only read it, and the tensor we return owns its memory.
+        tiles = raw if len(raw) == span else bytes(raw[:span])
+    else:
+        strided = np.frombuffer(raw, dtype=np.uint8, count=span)
+        offsets = (
+            np.arange(tile_count)[:, np.newaxis] * tile_stride_bytes
+            + np.arange(bytes_per_tile)[np.newaxis, :]
+        )
+        tiles = strided[offsets].tobytes()
+
+    if mx_unpacker is not None:
+        return _as_result_tensor(
+            mx_unpacker(
+                tiles,
+                num_faces=num_faces,
+                face_r_dim=face_r_dim,
+                use_srcs=False,
+                dest_acc=dest_acc,
+                tile_count=tile_count,
+            ),
+            output_dtype,
+        )
+
+    # Sign-magnitude or two's complement only matters to the signed integers.
+    values = decoder(tiles, twos_complement)
+    if values.dtype.kind == "f" and _has_nan(values):
+        # A NaN can keep different bits depending on how it reaches torch, and
+        # the per-tile path goes via Python floats. For the rare buffer that
+        # holds one, go the same way so both paths give the same answer.
+        values = values.tolist()
+    return torch.tensor(values, dtype=output_dtype)
 
 
 def unpack_res_tiles(
@@ -654,7 +887,23 @@ def unpack_res_tiles(
     else:
         unpack_func = _UNPACKERS[output_format]
 
-    unpacked_data = []
+    batched = _unpack_tiles_batched(
+        packed_list,
+        output_format,
+        output_dtype,
+        tile_count,
+        tile_stride_bytes,
+        elements_per_tile_needed,
+        num_faces=num_faces,
+        face_r_dim=face_r_dim,
+        use_srcs=use_srcs,
+        dest_acc=dest_acc,
+        twos_complement=twos_complement,
+    )
+    if batched is not None:
+        return batched
+
+    unpacked_tiles = []
 
     # Stride at tile_stride_bytes (L1 layout), but only extract needed bytes per tile
     for tile in range(tile_count):
@@ -690,8 +939,12 @@ def unpack_res_tiles(
         else:
             unpacked_tile = unpack_func(tile_data)
 
-        if isinstance(unpacked_tile, torch.Tensor):
-            unpacked_tile = unpacked_tile.tolist()
-        unpacked_data.extend(unpacked_tile)
+        unpacked_tiles.append(
+            _as_result_tensor(unpacked_tile, output_dtype)
+            if isinstance(unpacked_tile, torch.Tensor)
+            else torch.tensor(unpacked_tile, dtype=output_dtype)
+        )
 
-    return torch.tensor(unpacked_data, dtype=output_dtype)
+    if not unpacked_tiles:
+        return torch.tensor([], dtype=output_dtype)
+    return torch.cat(unpacked_tiles)

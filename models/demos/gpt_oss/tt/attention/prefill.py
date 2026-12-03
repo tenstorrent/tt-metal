@@ -185,11 +185,12 @@ def prefill_forward(
             ttnn.fill_cache(k_cache, tt_k, batch_idx=user_id)
             ttnn.fill_cache(v_cache, tt_v, batch_idx=user_id)
 
-    # Scaled dot-product attention. With L1 held resident by a caller (prefill_l1_end), the tuned chunks' circular
+    # Scaled dot-product attention. With L1 held resident (prefill_l1_floor), the tuned chunks' circular
     # buffers may not fit below it: the first candidate config that builds is used (remembered per shape and L1 end).
     candidates = program_config.prefill_sdpa_config_candidates(mesh_device, seq_len, config.sliding_window)
     c0 = candidates[0]
-    fit_key = (seq_len, config.sliding_window, program_config.prefill_l1_end, c0.q_chunk_size, c0.k_chunk_size)
+    l1_floor = program_config.prefill_l1_floor(mesh_device)
+    fit_key = (seq_len, config.sliding_window, l1_floor, c0.q_chunk_size, c0.k_chunk_size)
     fits = _SDPA_FIT
     i = fits.get(fit_key, 0)
     while True:

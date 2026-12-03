@@ -19,7 +19,7 @@ import torch
 
 import ttnn
 
-from .model_config import MoonViTConfig, VisionParallel
+from .model_config import MoonViTConfig, VisionParallel, linear_kernel_config
 from .module import Module, rename_substate
 from .rms_norm import RMSNorm
 from .rope import RopeTensors
@@ -37,13 +37,17 @@ class TT_Vision_Block(Module):
         compute_kernel_config,
         ccl_slot: int = 0,
     ) -> None:
-        """`ccl_slot`: see `TT_Vision_Attention`."""
+        """`compute_kernel_config` is for the norms; the four linears use `linear_kernel_config`. `ccl_slot`:
+        see `TT_Vision_Attention`."""
         super().__init__()
+        linear_config = linear_kernel_config(mesh_device)
         norm_kwargs = dict(
             eps=config.norm_eps,
             mesh_device=mesh_device,
             compute_kernel_config=compute_kernel_config,
             output_dtype=ttnn.bfloat16,
+            # L1: wqkv and fc0 read it right after, and free it.
+            memory_config=ttnn.L1_MEMORY_CONFIG,
         )
         self.norm0 = RMSNorm(config.hidden_size, **norm_kwargs)
         self.norm1 = RMSNorm(config.hidden_size, **norm_kwargs)
@@ -51,10 +55,10 @@ class TT_Vision_Block(Module):
             config,
             mesh_device=mesh_device,
             parallel=parallel,
-            compute_kernel_config=compute_kernel_config,
+            compute_kernel_config=linear_config,
             ccl_slot=ccl_slot,
         )
-        self.mlp = TT_Vision_MLP(config, mesh_device=mesh_device, compute_kernel_config=compute_kernel_config)
+        self.mlp = TT_Vision_MLP(config, mesh_device=mesh_device, compute_kernel_config=linear_config)
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         rename_substate(state, "wqkv", "attention.wqkv")
@@ -63,15 +67,11 @@ class TT_Vision_Block(Module):
     def forward(self, x: ttnn.Tensor, rope: RopeTensors, logical_n: ttnn.Tensor) -> ttnn.Tensor:
         """[1, 1, rows, hidden_size] fp32 -> the same shape, fp32; rows are this device's shard of
         the padded, window-ordered sequence. `x` is left allocated: the caller owns it."""
-        normed = self.norm0(x)
-        attn = self.attention(normed, rope, logical_n)
-        ttnn.deallocate(normed)
+        attn = self.attention(self.norm0(x), rope, logical_n)  # frees the norm's output
         h = ttnn.add(x, attn, dtype=ttnn.float32, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(attn)
 
-        normed = self.norm1(h)
-        mlp = self.mlp(normed)
-        ttnn.deallocate(normed)
+        mlp = self.mlp(self.norm1(h))  # frees the norm's output
         out = ttnn.add(h, mlp, dtype=ttnn.float32, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(h)
         ttnn.deallocate(mlp)
