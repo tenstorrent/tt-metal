@@ -28,6 +28,7 @@ and the gathers, data moves and exact adds of zeros) so the CPU test can drive t
 from __future__ import annotations
 
 import os
+import time
 
 import torch
 
@@ -426,6 +427,9 @@ class PTail:
         self.cs_buf = {L: zeros([1, 1, 1, self.cs_w], tt.float32, tt.TILE_LAYOUT) for L in self.cs_layers}
         self.req = None
         self.stats = {}
+        # (pone wire, DSV41_PONE_DEFER_READ=1, composed under DSV41_PONE: ``finish`` enqueues the first token / logits reads non-blocking right behind
+        # the head and returns a ``PendingFirst``; the caller waits once, at the end of its step)
+        self.defer_read = os.environ.get("DSV41_PONE_DEFER_READ", "0") == "1"
         self.scatter = None  # (rel7's paged_ops.paged_scatter_rows; the CPU test's fake)
         self.page_copy = None  # (P's tt/page_copy.page_copy; the CPU test's fake)
         self.probe = None  # (a test's hook: probe(label, [spec of the step's caller tensors]) after each sink step: program-cache tracking)
@@ -731,12 +735,16 @@ class PTail:
         self._probe("head", streams, pre)
         tok_t = m.head.sample_global(logits, m.mc, m.ccl)
         self._probe("sample", logits)
-        devs = tt.get_device_tensors(tok_t)
-        tok = int(tt.to_torch(devs[mrow * self.cols]).reshape(-1)[0])
-        row = None
-        if r["want_logits"]:
-            row = m.head.gather_logits(logits)[mrow].clone()
-        self._free(st, st32, streams, pr, pre, logits, tok_t, keep=(last_out.streams, last_out.pre))
+        if self.defer_read:
+            pend = PendingFirst(self, tok_t, logits, mrow, r["want_logits"])
+            self._free(st, st32, streams, pr, pre, keep=(last_out.streams, last_out.pre, logits, tok_t))
+        else:
+            devs = tt.get_device_tensors(tok_t)
+            tok = int(tt.to_torch(devs[mrow * self.cols]).reshape(-1)[0])
+            row = None
+            if r["want_logits"]:
+                row = m.head.gather_logits(logits)[mrow].clone()
+            self._free(st, st32, streams, pr, pre, logits, tok_t, keep=(last_out.streams, last_out.pre))
         # prev_cs of the ratio-2 sources on the user's row: masked update (rel7 prefill_handoff's rule)
         if self.cs_buf:
             mk = tt.from_torch(
@@ -764,7 +772,37 @@ class PTail:
             self._free(keep, mk)
         self._probe("prev_cs")
         self.req = None
-        return tok, row
+        return pend if self.defer_read else (tok, row)
+
+
+class PendingFirst:
+    """``PTail.finish`` under DSV41_PONE_DEFER_READ=1: the first token (and the logits row when wanted) of a request, read NON-blocking (whole-mesh
+    ``from_device``, as rel7's ``post_chunk_prefetch``, d88f51e1b9a) right behind the head, then an event. ``result()`` waits on that event once
+    (the mesh command queue's completion reader handles reads and events in order: the host copies are complete), converts the host copies
+    exactly as the blocking path does, frees the token / logits device tensors and returns (token, logits row or None). Call it before
+    rel7's next capture / replay (the adapter does: at the end of the prefill step), and before dropping the object (the host copies are
+    the read's destination)."""
+
+    def __init__(self, tail, tok_t, logits, mrow, want_logits):
+        tt = tail.tt
+        self.tail, self.mrow, self._res, self.wait_ms = tail, int(mrow), None, None
+        self.dev = [tok_t, logits]
+        self.tk_h = tt.from_device(tok_t, blocking=False)
+        self.lg_h = tt.from_device(logits, blocking=False) if want_logits else None
+        self.ev = tt.record_event(tail.md, 0)
+
+    def result(self):
+        if self._res is None:
+            tt, t = self.tail.tt, self.tail
+            t0 = time.perf_counter()
+            tt.event_synchronize(self.ev)
+            self.wait_ms = round(1e3 * (time.perf_counter() - t0), 3)
+            tok = int(tt.to_torch(tt.get_device_tensors(self.tk_h)[self.mrow * t.cols]).reshape(-1)[0])
+            row = t.m.head.gather_logits(self.lg_h)[self.mrow].clone() if self.lg_h is not None else None
+            t._free(*self.dev)
+            self.dev, self.tk_h, self.lg_h = [], None, None
+            self._res = (tok, row)
+        return self._res
 
 
 # ------------------------------------------------------------------------------------------------------------------ test utility

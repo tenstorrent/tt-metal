@@ -276,10 +276,26 @@ class FakeStore:
         return {"user": b.user}
 
 
+class FakePending:
+    """p_tail.PendingFirst's stand-in: holds a device tensor until ``result()`` (the one wait); records when it ran"""
+
+    def __init__(self, tail, res):
+        self.tail, self.res, self.waits = tail, res, 0
+        self.held = tail.ft.from_torch(torch.zeros(4), device=_MD())
+
+    def result(self):
+        if self.waits == 0:
+            self.tail.log.append(("wait", self.tail.store.binding is None))
+            self.tail.ft.deallocate(self.held)
+        self.waits += 1
+        return self.res
+
+
 class FakeTail:
-    def __init__(self, ft):
+    def __init__(self, ft, defer=False, store=None):
         self.ft, self.req = ft, None
         self.log = []
+        self.defer, self.store, self.pending = defer, store, []
 
     def bind(self, user, n, want_logits=False):
         assert self.req is None, f"PTail: request {self.req} still bound"
@@ -297,7 +313,11 @@ class FakeTail:
         assert last_start <= n - 1 < last_start + CH, (last_start, n)
         self.log.append(("finish", r["user"], n, last_start, r["want_logits"]))
         self.req = None
-        return 1000 + n % 997, (torch.full((8,), float(n)) if r["want_logits"] else None)
+        res = 1000 + n % 997, (torch.full((8,), float(n)) if r["want_logits"] else None)
+        if self.defer:
+            self.pending.append(FakePending(self, res))
+            return self.pending[-1]
+        return res
 
 
 class FakeSt:
@@ -355,11 +375,12 @@ def env(monkeypatch):
     yield monkeypatch
 
 
-def mk(ft=None, nl=NL, owner=own_owner):
+def mk(ft=None, nl=NL, owner=own_owner, defer=False):
     ft = ft or FT()
     m = FakeRel7(ft)
     p = FakeP(ft, owner, nl=nl)
-    st, tl = FakeStore(ft), FakeTail(ft)
+    st = FakeStore(ft)
+    tl = FakeTail(ft, defer=defer, store=st)
     p.runtime.expect_store, p.runtime.expect_tail = st, tl
 
     def payload(ids, lo, hi):
@@ -569,6 +590,38 @@ def test_abort_in_every_state_releases(env, stop_after):
     # the user takes the next request
     out = serve(pp, u, "b", toks(2, 4000))
     assert out[u][0] == 1000 + 4000 % 997
+
+
+@pytest.mark.parametrize("want_logits", [False, True])
+def test_deferred_read_is_waited_once_at_the_end_of_the_final_step(env, want_logits):
+    """DSV41_PONE_DEFER_READ=1 (p_tail.PendingFirst): the final chunk returns with the first token's read pending; the store's finish runs
+    before the one wait, which PPrefill's ``first`` does inside the same step; the held device tensors are gone after it
+    """
+    ft, m, p, st, tl, be = mk(defer=True)
+    base = set(ft.live)
+    pp = pp_of(be)
+    n = 2 * CH + 77
+    out = serve(pp, 4, "d", toks(3, n), want_logits=want_logits)
+    assert out[4][0] == 1000 + n % 997 and (out[4][1] is not None) == want_logits
+    assert len(tl.pending) == 1 and tl.pending[0].waits == 1
+    assert tl.log[-1] == ("wait", True)  # (after the store's finish)
+    assert pp.lc.state(4) == "DECODE" and not be.done and be.stats["first_wait_ms"] >= 0.0
+    assert set(ft.live) == base, f"leaked {sorted(set(ft.live) - base)}"
+
+
+def test_deferred_read_pending_at_abort_is_waited_and_freed(env):
+    ft, m, p, st, tl, be = mk(defer=True)
+    base = set(ft.live)
+    pp = pp_of(be)
+    u, n = 2, CH + 300
+    t = toks(4, n)
+    pp.run([(u, t, 0, CH)], {u: n}, {u: False}, {u: "x"})
+    be.chunk(u, t, CH, n, CH, True, None, False)
+    pp.lc.enqueue(u, CH, n, True)
+    assert tl.pending and tl.pending[0].waits == 0
+    assert pp.abort(u) == "FINAL"
+    assert tl.pending[0].waits == 1 and not be.done
+    assert set(ft.live) == base, f"leaked {sorted(set(ft.live) - base)}"
 
 
 def test_second_request_while_one_is_in_prefill_is_refused(env, expect_error):

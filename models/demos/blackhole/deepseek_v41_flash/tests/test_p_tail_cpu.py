@@ -468,10 +468,17 @@ class _Head:
         return torch.stack([logits.d[(r, 0)].reshape(-1) for r in range(ROWS)])
 
 
+@pytest.mark.parametrize("defer", [False, True])
 @pytest.mark.parametrize("chunk,n", [(5120, 5120 * 2 + 77), (1024, 1024 * 3 + 64), (2048, 2048 + 2048), (5120, 100)])
-def test_ptail_end_to_end(chunk, n):
+def test_ptail_end_to_end(chunk, n, defer, monkeypatch):
+    # (defer: DSV41_PONE_DEFER_READ=1, pone wire: the first token / logits read non-blocking, resolved by PendingFirst.result())
+    monkeypatch.setenv("DSV41_PONE_DEFER_READ", "1" if defer else "0")
     torch.manual_seed(1)
     tt = FakeTT()
+    if defer:  # (the fake's data is in place at once: the read hands the tensor itself, the event is a no-op)
+        tt.from_device = lambda t, blocking=True: t
+        tt.record_event = lambda md, cq: "ev"
+        tt.event_synchronize = lambda ev: None
     cc = FakeCC(tt)
     D, U, user = 1024, 2, 5  # (D small: 2 stash pieces a token; the logic is width-free)
     pieces = D // PT.ROW_W
@@ -517,7 +524,7 @@ def test_ptail_end_to_end(chunk, n):
     pre = torch.randn(-(-n // chunk) * chunk, 24)
     proj = {L: torch.randn(-(-n // chunk) * chunk, 1024) for L in (2, 8, 14)}
     plan = PT.zone_plan(n, chunk, R=3072)
-    tail.bind(user, n)
+    tail.bind(user, n, want_logits=defer)
     out = None
     for lo, hi, last in plan:
         for L in (2, 8, 14):
@@ -534,7 +541,9 @@ def test_ptail_end_to_end(chunk, n):
             out = _H(
                 _own(tt, last_streams[lo : lo + chunk], chunk, "bf16"), _own(tt, pre[lo : lo + chunk], chunk, "f32")
             )
-    tok, row = tail.finish(out, plan[-1][0])
+    res = tail.finish(out, plan[-1][0])
+    assert isinstance(res, PT.PendingFirst) == defer
+    tok, row = res.result() if defer else res
     assert out.streams.is_allocated() and out.pre.is_allocated()  # (the caller's: never freed by the sink)
     tt.deallocate(out.streams)
     tt.deallocate(out.pre)
@@ -565,7 +574,8 @@ def test_ptail_end_to_end(chunk, n):
     assert written <= 3 * min(n, 128) * pieces
     # ---- first token: the head on row n - 1 (streams + pre of the holding chip)
     y = pre[n - 1, :4] @ last_streams[n - 1].reshape(4, D)
-    assert tok == int((y @ m.head.Wv).argmax()) and row is None
+    assert tok == int((y @ m.head.Wv).argmax()) and (row is None) != defer
+    assert row is None or int(row.argmax()) == tok
     # ---- prev_cs: the user's row = the projection row n - 1, every other row unchanged
     for L in (2, 8, 14):
         for k, v in m.attns[L].prev_cs.d.items():

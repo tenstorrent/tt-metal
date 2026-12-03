@@ -74,6 +74,11 @@ def composed_flags(environ=None):
         ("P7_P_LAYERS", "40", "P builds every layer (the tail zone runs 20-39)"),
         ("PONE_TAIL", "1", "the APC's part B = the decoder layers (p_apc.part_layers)"),
         ("PONE_IDS_CALLER", "1", "the chunk's ids from the request, no device read-back (H1-1)"),
+        (
+            "DSV41_PONE_DEFER_READ",
+            "1",
+            "first token / logits read non-blocking behind the head, one wait at the step's end",
+        ),
         ("DSV41_PONE_SIZES", "5120", "Phase A: P runs its 5120 geometry only (pad rows masked)"),
         ("BRINGUP_CHUNK", "5120", "P's chunk"),
     ]
@@ -253,8 +258,9 @@ class PoneBackend:
         )
         self._sel_cur = None
         self.stats = dict(
-            requests=0, chunks=0, zone_chunks=0, carries=0, aborts=0, sel_h2d=0, host_ms_chunk=0.0, host_ms_final=0.0
-        )
+            requests=0, chunks=0, zone_chunks=0, carries=0, aborts=0, sel_h2d=0, host_ms_chunk=0.0, host_ms_final=0.0,
+            inflight_wait_ms=0.0, first_wait_ms=0.0,
+        )  # fmt: skip
 
     # ---- PBackend --------------------------------------------------------------------------------------------------------------------------
     def resume_ok(self):
@@ -452,11 +458,12 @@ class PoneBackend:
         rt = self.p.runtime
         try:
             self.carries(u, r)
-            tok, row = None, None
+            res = (None, None)
             if self.tail is not None:
-                # (the chunk holding position n - 1: P's last layer output kept by keep_last_out; want_logits of the final chunk)
+                # (the chunk holding position n - 1: P's last layer output kept by keep_last_out; want_logits of the final chunk.
+                # DSV41_PONE_DEFER_READ=1: a p_tail.PendingFirst, its reads queued behind the head; ``first`` waits for it)
                 self.tail.req["want_logits"] = bool(want_logits)
-                tok, row = self.tail.finish(rt.last_out, r.last_lo)
+                res = self.tail.finish(rt.last_out, r.last_lo)
                 r.tail_bound = False
             sstats = self.store.finish()
         finally:
@@ -466,7 +473,7 @@ class PoneBackend:
         self.stats["host_ms_final"] += 1e3 * (time.perf_counter() - t0)
         self.last = dict(user=u, rid=r.rid, total=r.total, chunks=r.chunks, zone_lo=r.zone_lo, store=sstats,
                          s=round(time.perf_counter() - r.t0, 4))  # fmt: skip
-        return tok, row
+        return res
 
     def _drop_last_out(self):
         rt = self.p.runtime
@@ -482,14 +489,25 @@ class PoneBackend:
             self.free_slots.sort()
 
     def wait(self, ev):
+        t0 = time.perf_counter()
         self.tt.event_synchronize(ev)
+        self.stats["inflight_wait_ms"] += 1e3 * (time.perf_counter() - t0)
+
+    @staticmethod
+    def resolve(v):
+        """(token, logits row) of a final chunk: a tuple, or a p_tail.PendingFirst (DSV41_PONE_DEFER_READ=1) waited for here"""
+        return v.result() if hasattr(v, "result") else v
 
     def first(self, users, want_logits):
+        """the step's one wait (DSV41_PONE_DEFER_READ=1: the reads were queued behind each final user's head; the carries' / prev_cs' work
+        and the store's finish were enqueued before it)"""
         out = {}
         for u in users:
             if int(u) not in self.done:
                 raise RuntimeError(f"pone wire: no first token for user {u} (its last chunk did not run)")
-            out[int(u)] = self.done.pop(int(u))
+            t0 = time.perf_counter()
+            out[int(u)] = self.resolve(self.done.pop(int(u)))
+            self.stats["first_wait_ms"] += 1e3 * (time.perf_counter() - t0)
         return out
 
     def drop(self, user):
@@ -497,7 +515,7 @@ class PoneBackend:
         tail's binding, the P slot and a kept last output. P's slot state needs nothing: the next request starts at 0 there.
         """
         u = int(user)
-        self.done.pop(u, None)
+        self.resolve(self.done.pop(u, None))  # (a pending read's host copies must land before they go)
         r = self.req.get(u)
         if r is None:
             return
