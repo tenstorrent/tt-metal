@@ -2378,3 +2378,41 @@ Tests (bh-qbge-20, tt-metal 33bde179040 with the four ops placed):
   memory_config); test_formerly_refused checks a generic activation, the fast GELU and a sharded output. The model
   cases' program descriptors are identical to before (36 of 36, compared field by field through the golden suite's
   runner), and the bench gives their numbers again within run-to-run spread.
+
+## Refinement 1 — Gate dtypes: bfloat8_b, bfloat4_b, float32 (fp32 gate multiplied at fp32)
+- Date: 2026-12-03
+- What was done:
+  - `SUPPORTED["gate_dtype"]` = [bfloat16, bfloat8_b, bfloat4_b, float32]. Out of the box (SUPPORTED widened only, no
+    kernel change) the 96 bf16-operand gate-dtype cartesian cells already passed: `cb_gate_row` / `cb_gate_tiles` take
+    the gate's format, the L1 solve and the R1e row tail price `g_tile_bytes`.
+  - Precision surface (`/numeric-formats-metal`), host predicate `epilogue_to_dest(fp32_dest_acc_en, residual, gate)`:
+    - float32 full gate under fp32 DEST: `cb_gate_tiles` tagged `UnpackToDestFp32`; its only consumer is `CopyTile`, so
+      no kernel change -- the gate reaches the SFPU `Addcmul` at fp32 instead of srcA tf32.
+    - float32 broadcast gate under fp32 DEST: the reader materializes the broadcast tiles in `cb_gate_row`'s own pages
+      (`GM_GATE_ROW_REPLICATE`: row 0 doubled inside faces 0 / 1 in 4 rounds, then the top half copied onto faces
+      2 / 3; local L1 -> L1 NoC copies, once per block, on every row path: plain read, R1e B-tail copy, kept row needs
+      none). `cb_gate_row` is tagged `UnpackToDestFp32` and compute reads it with `CopyTile<in_gate_row>` (Row mapping)
+      instead of `UnaryBcast<Row>` (`GM_GATE_ROW_TO_DEST`). Under 16-bit DEST the srcB `UnaryBcast` path stays.
+    - float32 residual under fp32 DEST: `cb_residual_tiles` tagged `UnpackToDestFp32` (consumed by `CopyTile` only),
+      removing Phase 0's documented srcA-tf32 deviation.
+    - Any other dtype / DEST width: the compute config object is passed through unchanged and no define is set, so
+      the bf16 perf-focus programs are the same as before (no new reconfig in their chain).
+  - Reused: the existing CBs, the epilogue chain (one more `if constexpr` branch), the reader's row paths. Added: the
+    `replicate_gate_rows` lambda (reader), the `epilogue_to_dest` / `_epilogue_compute_config` host helpers.
+- Accuracy achieved (precision baseline, HiFi4, fp32 DEST; got/true ratio median before -> after):
+  - fp32_gate_bcast (256x512x384, bias): PCC 0.9999986, rel RMS 0.00168; ratio 0.99976 -> 0.99991
+  - fp32_gate_full (1024x512x256): PCC 0.9999986, rel RMS 0.00172; ratio 0.99954 -> 0.99978 (= the bf16-gate case)
+  - fp32_full (fp32 A / B / residual, bf16 gate): rel RMS 0.00080 -> 0.00072; ratio 0.99948 -> 0.99979
+  - fp32_all_bcast_gate / fp32_all_full_gate: rel RMS 0.00095 -> 0.00072; ratio 0.9994 -> 0.9998
+  - bfp8_gate_full / bfp4_gate_bcast: PCC 0.9999986, rel RMS 0.0017
+- Golden test progress: targeted slices only (the harness runs the full suite): 96/96 bf16-operand gate-dtype cells,
+  256/256 cells covering the fp32-to-DEST paths (fp32 gate with fp32 / bf16 operands, bfp8 A x bfp4 B x every new
+  gate dtype), 4/4 translated `*fp32_gate*` tests, translated program-cache tests green.
+- Perf (device kernel, BH p300c, bf16 path unchanged): Qwen wo 523.6 -> 524.4 µs (+0.15 %), FLUX.2-dev to_out
+  377.8 -> 378.7 µs (+0.24 %): noise.
+- Issues encountered: None. (The precompile farm's remote JIT link errors are the farm's; the real pass compiles
+  locally.)
+- Tests added: precision baseline +8 gate-dtype cases (fp32 gate bcast / full / deep-K / 16-bit DEST, all-fp32 with
+  both gate kinds, bfp8 full gate, bfp4 broadcast gate); `test_regime_gate_dtype` (12 cases: the R1e B-tail row with
+  the bias and gate in different dtypes incl. bfp8 B / bias + fp32 or bfp4 gate, R1e full gate, R1b-bank, R1g, R1a
+  split lines, R1a multi-K-block, each asserting its regime).

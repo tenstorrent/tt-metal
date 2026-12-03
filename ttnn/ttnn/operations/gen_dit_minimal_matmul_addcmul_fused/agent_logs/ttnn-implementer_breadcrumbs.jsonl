@@ -8,3 +8,4 @@
 {"event":"test_run","status":"pass","test":"golden test_op slice: dtype=bf16 weight=bf16 gate_dtype in {bfp8,bfp4,fp32}, 96 cells","note":"SUPPORTED widened only, no kernel change","ts":"2026-12-03T02:31:09+00:00"}
 {"event":"test_run","status":"pass","test":"precision_baseline (16 cases incl 8 gate-dtype)","note":"fp32 gate ratio_med bcast 0.99976->0.99991, full 0.99954->0.99978; fp32_full rel_rms 0.00080->0.00072","ts":"2026-12-03T02:33:37+00:00"}
 {"event":"test_run","status":"pass","test":"test_regimes.py 20/20 incl 12 gate-dtype regime cases (R1e tail mixed dtypes, bank, R1g, split, R1a)","ts":"2026-12-03T02:34:41+00:00"}
+{"event":"test_run","status":"pass","test":"acceptance 52/52; golden slice 256/256 fp32-to-DEST cells; translated fp32_gate 4/4; perf Qwen wo 524.4us (523.6), FLUX to_out 378.7us (377.8)","ts":"2026-12-03T02:41:44+00:00"}

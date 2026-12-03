@@ -54,7 +54,7 @@
 - **Golden baseline**: 617 supported_pass, 0 supported_fail / xpass_drift / xfail_wrong_mode, 1549 xfail_expected,
   1 invalid_unexpected (the translated refusal test, see verification_report.md), 12 no_axes (regression tests)
 
-### [ ] Refinement 1 — Gate dtypes: bfloat8_b, bfloat4_b, float32 (fp32 gate multiplied at fp32)
+### [x] Refinement 1 — Gate dtypes: bfloat8_b, bfloat4_b, float32 (fp32 gate multiplied at fp32)
 
 **Goal**: add `ttnn.bfloat8_b`, `ttnn.bfloat4_b` and `ttnn.float32` to `SUPPORTED["gate_dtype"]`, for both gate kinds
 (broadcast row and full), both DEST widths and every A / B dtype. This moves the 1536 cartesian `test_op` cells and the
