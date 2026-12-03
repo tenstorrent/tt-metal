@@ -2268,7 +2268,10 @@ class PreviewLayer(Module):
                 layer, phi = target
                 fma = bool(mix_mod.MIX["fma"]) and 3 not in mix_mod._BAD_MODES
                 pair = False
-                if n == 4 and a36k.A36["postv2"] and _POST_CHECKED.get((tuple(s.padded_shape), fma, "v2"), True):
+                deep = bool(a36k.A36["postdeep"])
+                if n == 4 and a36k.A36["postv3"] and _POST_CHECKED.get((tuple(s.padded_shape), fma, "v3"), True):
+                    pair = "v3"
+                elif n == 4 and a36k.A36["postv2"] and _POST_CHECKED.get((tuple(s.padded_shape), fma, "v2"), True):
                     pair = "v2"
                 elif (n == 4 and a36k.A36["postpair"]
                       and _POST_CHECKED.get((tuple(s.padded_shape), fma, "pair"), True)):  # fmt: skip
@@ -2281,8 +2284,10 @@ class PreviewLayer(Module):
                     fin = local and COLSPLIT["fin"]  # summed over TP inside (one small all-gather)
                     s_new, ss, p = mhc_post_stats(s, h_res, y, hp, phi_f, post_off=n, n=n, fma=fma,
                                                   gather=self.layout.tp_gather_cols if fin else None,
-                                                  direct=COLSPLIT["direct"], pair=pair, defer=defer)  # fmt: skip
-                    shape_key = (tuple(s.padded_shape), fma) + (("v2",) if pair == "v2" else ("pair",) if pair else ())
+                                                  direct=COLSPLIT["direct"], pair=pair, defer=defer,
+                                                  deep=deep)  # fmt: skip
+                    shape_key = (tuple(s.padded_shape), fma) + ((pair,) if pair in ("v2", "v3") else
+                                                                ("pair",) if pair else ())  # fmt: skip
                     if shape_key not in _POST_CHECKED:  # once per shape: the new streams bitwise as mhc_mix's mode 0
                         ref = mhc_mix(s, h_res, n, y=y, post=hp, mode=0, n_out=n, post_off=n)
                         dev = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[0])  # noqa: E731
@@ -2291,7 +2296,7 @@ class PreviewLayer(Module):
                         logger.info(f"mhc_post_stats self-check {shape_key}: bitwise equal to mhc_mix: {same}")
                         if not same:
                             if pair:
-                                a36k.A36["postv2" if pair == "v2" else "postpair"] = False  # that variant only
+                                a36k.A36[{"v2": "postv2", "v3": "postv3"}.get(pair, "postpair")] = False  # that one
                             elif fma:
                                 mix_mod.MIX["fma"] = False  # the fused multiply-adds only; post_stats stays on
                             else:
@@ -2302,8 +2307,10 @@ class PreviewLayer(Module):
                     layer._stats = (s_new, phi, ss, p)
                     return s_new
                 except Exception as e:  # noqa: BLE001 - any rejection falls back to the mix (+ mhc_stats in _h)
-                    if pair:  # a36: that variant off from then on
-                        a36k.A36["postv2" if pair == "v2" else "postpair"] = False
+                    if deep:  # a42: the deep CBs off first
+                        a36k.A36["postdeep"] = False
+                    elif pair:  # a36: that variant off from then on
+                        a36k.A36[{"v2": "postv2", "v3": "postv3"}.get(pair, "postpair")] = False
                     elif fma:  # e.g. the MHC_FMA build: post_stats without it from the next call on
                         mix_mod.MIX["fma"] = False
                         mix_mod._BAD_MODES.add(3)

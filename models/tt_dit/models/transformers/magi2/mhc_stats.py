@@ -178,7 +178,7 @@ def _finish(part: ttnn.Tensor, ss: ttnn.Tensor, p: ttnn.Tensor, rt: int, nq: int
 
 def mhc_post_stats(s: ttnn.Tensor, h_res: ttnn.Tensor, y: ttnn.Tensor, post: ttnn.Tensor, phi: ttnn.Tensor, *,
                    post_off: int, n: int = 4, fma: bool = False, gather=None, direct: int = 0,
-                   pair: bool = False, defer: bool = False) -> tuple:  # fmt: skip
+                   pair: bool = False, defer: bool = False, deep: bool = False) -> tuple:  # fmt: skip
     """The mHC post mix s'_o = sum_i h_res[o, i] s_i + h_post[o] y (as mhc_mix(s, h_res, n, y=y, post=post, n_out=n,
     post_off=post_off), bit-identical) and mhc_stats(s', phi), the new streams read once. `fma`: the mix terms as
     mhc_mix mode 3 (one SFPU addcmul per term after the first; bit-identical by construction). `pair` (a36, n = 4):
@@ -218,20 +218,28 @@ def mhc_post_stats(s: ttnn.Tensor, h_res: ttnn.Tensor, y: ttnn.Tensor, post: ttn
     io = [s, y, h_res, post, phi, part, out]
     key = ("post_stats", id(device), rt, ct, n, wt, post_off, nq) + tuple(t.memory_config().buffer_type for t in io)
     v2 = pair == "v2" and n == 4
-    pair = bool(pair) and not v2 and n == 4
+    v3 = pair == "v3" and n == 4  # a42: SFPI pair passes from compact coefficient tiles (magi_post_v3_sfpu.hpp)
+    pair = bool(pair) and not v2 and not v3 and n == 4
+    # a42 "postdeep": the stream / y CBs hold two whole units (the reader runs a unit ahead through the stats phase)
+    depth = 2 * cc if deep else 2
     if fma:
         key += ("fma",)
     if pair:
         key += ("pair",)
     if v2:
         key += ("v2",)
+    if v3:
+        key += ("v3",)
+    if deep:
+        key += ("deep",)
     hit = _PROGRAMS.get(key)
     if hit is None:
         _, cores = _plan(nq * j, grid)
-        wd = [("MHC_GRID_Y", str(grid.y))] + ([("MHC_V2", "1")] if v2 else [])
+        wd = [("MHC_GRID_Y", str(grid.y))] + ([("MHC_V2", "1")] if v2 else []) + ([("MHC_V3", "1")] if v3 else [])
         cwd = wd + [("MHC_FMA", str(int(bool(fma)))), ("MHC_PAIR", str(int(pair)))]
         n_coef = n * n + n
-        cbs = [_cb(CB_X, 2 * n, ttnn.bfloat16, BF16_TILE, cores), _cb(CB_Y, 2, ttnn.bfloat16, BF16_TILE, cores),
+        cbs = [_cb(CB_X, depth * n, ttnn.bfloat16, BF16_TILE, cores),
+               _cb(CB_Y, depth, ttnn.bfloat16, BF16_TILE, cores),
                _cb(CB_RAW, 2, ttnn.bfloat16, BF16_TILE, cores), _cb(CB_COL, n_coef, ttnn.bfloat16, BF16_TILE, cores),
                _cb(CB_PHI2, kc * wt, ttnn.float32, F32_TILE, cores), _cb(CB_SN, kc, ttnn.bfloat16, BF16_TILE, cores),
                _cb(CB_OUT2, 2 * n, ttnn.bfloat16, BF16_TILE, cores),
@@ -244,7 +252,7 @@ def mhc_post_stats(s: ttnn.Tensor, h_res: ttnn.Tensor, y: ttnn.Tensor, post: ttn
         writer_ct += ttnn.TensorAccessorArgs(out).get_compile_time_args() + ttnn.TensorAccessorArgs(part).get_compile_time_args()
         compute_ct = [CB_X, CB_Y, CB_COL, CB_PHI2, CB_SN, CB_OUT2, CB_PART, n, cc, wt, rt, j, CB_BCAST]
         compute_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
-        if pair or v2:
+        if pair or v2 or v3:
             compute_cfg.dst_full_sync_en = True  # 8 fp32 dest slots
         kernels = [
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_mhc_post_stats.cpp"),

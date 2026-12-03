@@ -2814,3 +2814,60 @@ def test_a36_kernels(mesh_device):
         cmp(f"dm_sumsq12k[{rows}]", with_dm(True, lambda: lm.sumsq(xs)), with_dm(False, lambda: lm.sumsq(xs)))
     for name, r in results.items():
         assert r["bitwise"], (name, r)
+
+
+@GALAXY_TRACE
+@pytest.mark.timeout(900)
+def test_a42_kernels(mesh_device):
+    """a42 layer-chain kernels against the current ones, same inputs, bitwise, with traced device times (ms per call):
+    mhc_post_stats postv3 / postdeep vs the default (mode 0) at 928 / 1888 rows per device, 24 / 96 projection
+    columns; inputs with zero rows (padding) and zero coefficients."""
+    from models.tt_dit.models.transformers.magi2 import a36_kernels as a36k
+    from models.tt_dit.models.transformers.magi2 import mhc_mix as mix_mod
+    from models.tt_dit.models.transformers.magi2.mhc_stats import mhc_post_stats
+
+    gen = torch.Generator().manual_seed(42)
+    results = {}
+    n4, c = 4, tm.HIDDEN
+
+    def dev(a, dtype=ttnn.bfloat16):
+        a = a.bfloat16() if dtype == ttnn.bfloat16 else a.float()
+        return ttnn.from_torch(a.reshape([1, 1] + list(a.shape)), dtype=dtype, layout=ttnn.TILE_LAYOUT,
+                               device=mesh_device, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))  # fmt: skip
+
+    def cmp(name, fast, ref, time_ref=True):
+        got, want = fast(), ref()
+        pairs = list(zip(got, want)) if isinstance(got, tuple) else [(got, want)]
+        same = [a36k.bitwise(a, b) for a, b in pairs]
+        r = dict(bitwise=all(same), each=same, ms_new=_traced_ms(mesh_device, fast))
+        if time_ref:
+            r["ms_ref"] = _traced_ms(mesh_device, ref)
+        results[name] = r
+        logger.info(f"A42 {name}: {r}")
+
+    for rows in (928, 1888):
+        xh = torch.randn(rows, n4 * c, generator=gen) * torch.exp(torch.randn(rows, 1, generator=gen) * 2)
+        yh = torch.randn(rows, c, generator=gen) * 4
+        xh[-21:], yh[-21:] = 0.0, 0.0  # padding rows
+        xh[5, :100] = 0.0
+        res_h = torch.rand(rows, 16, generator=gen) ** 3 - 0.1
+        res_h[::7, 3] = 0.0
+        hps_h = torch.rand(rows, 24, generator=gen) * 2
+        hps_h[::11, 5] = 0.0
+        xs, ys, res4, hps = dev(xh), dev(yh), dev(res_h), dev(hps_h)
+        for wcols in (24, 96):
+            phi = dev(torch.randn(n4 * c, wcols, generator=gen) / 100, ttnn.float32)
+            post = lambda **kw: mhc_post_stats(xs, res4, ys, hps, phi, post_off=n4, n=n4, **kw)  # noqa: E731
+            cmp(f"postv3[{rows},w{wcols}]", lambda: post(pair="v3"), lambda: post())
+            cmp(f"postdeep[{rows},w{wcols}]", lambda: post(deep=True), lambda: post(), time_ref=False)
+            cmp(f"postv3deep[{rows},w{wcols}]", lambda: post(pair="v3", deep=True), lambda: post(), time_ref=False)
+            if wcols == 24:  # the mix alone (reference timings: the pre mix, the post mix without stats)
+                hpre = dev(torch.rand(rows, 24, generator=gen) * 2)
+                results[f"premix_ms[{rows}]"] = _traced_ms(mesh_device, lambda: mix_mod.mhc_mix(xs, hpre, n4, n_out=1))
+                results[f"postmix_ms[{rows}]"] = _traced_ms(mesh_device, lambda: mix_mod.mhc_mix(
+                    xs, res4, n4, y=ys, post=hps, n_out=n4, post_off=n4))  # fmt: skip
+                logger.info(f"A42 mix times [{rows}]: pre {results[f'premix_ms[{rows}]']} ms, "
+                            f"post (no stats) {results[f'postmix_ms[{rows}]']} ms")  # fmt: skip
+    for name, r in results.items():
+        if isinstance(r, dict):
+            assert r["bitwise"], (name, r)

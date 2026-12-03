@@ -44,8 +44,15 @@ ALL_SET = ("swiglu", "gate", "qk", "coefres", "router2", "router4")
 # fincoef: the post-stats finish op and the coefficient pass (mhc_coef) as one op (mhc_stats.mhc_fincoef)
 # coef3: the coefficient pass (and coefres) on the multi-modality layers too (select_rows in the kernel)
 NEW_SET = ("nrs", "hsk", "skq", "rtw", "emb", "rte", "fincoef", "coef3")
-A36 = {k: os.environ.get(f"MAGI2_A36_{k.upper()}", "1" if _ALL and k in ALL_SET + NEW_SET else "0") == "1"
-       for k in ALL_SET + NEW_SET + ("postv2", "postpair", "dm", "pmss")}  # fmt: skip
+# a42 (stage 4, layer-chain rewrite), opt-in until measured (MAGI2_A42=1 or MAGI2_A36_<NAME>=1 each):
+# postv3: mhc_post_stats' mix as two SFPI passes of two outputs per column tile from compact coefficient tiles (no
+# per-tile coefficient broadcasts or operand copies per term; mode 0's arithmetic, bit-identical, self-checked)
+# postdeep: mhc_post_stats' stream / y CBs two units deep (reads overlap the stats phase; data movement only)
+A42_SET = ("postv3", "postdeep")
+_A42 = os.environ.get("MAGI2_A42", "0") == "1"
+A36 = {k: os.environ.get(f"MAGI2_A36_{k.upper()}",
+                         "1" if (_ALL and k in ALL_SET + NEW_SET) or (_A42 and k in A42_SET) else "0") == "1"
+       for k in ALL_SET + NEW_SET + ("postv2", "postpair", "dm", "pmss") + A42_SET}  # fmt: skip
 CHECKED: dict = {}  # (name, shape key) -> bitwise equal to the ttnn chain on the first call
 # MAGI2_A36_SELFCHECK=0: no first-call comparison against the ttnn chains (each costs the chain's ops, their first
 # compile and a device-to-host read of device 0's shards; the kernels are bit-identical in test_a36_kernels)

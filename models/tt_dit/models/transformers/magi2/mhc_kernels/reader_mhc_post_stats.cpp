@@ -86,7 +86,40 @@ void kernel_main() {
         noc.async_read(s_comb, cbraw, raw_page, {.page_id = r}, {.offset_bytes = 0});
         noc.async_read(s_post, cbraw, raw_page, {.page_id = r}, {.offset_bytes = raw_page});
         noc.async_read_barrier();
-#if MHC_V2
+#if MHC_V3
+        // a42 "postv3": 6 compact bf16 coefficient tiles (magi_post_v3_sfpu.hpp): tile 3 h + m, m = 0 / 1: h_res row
+        // o = 2 h + m (coefficient k = i), m = 2: h_post of outputs 2 h, 2 h + 1 (k = 0, 1; k = 2, 3 zero); element
+        // (t, c) = coefficient k = 2 (c / 16) + c % 2 of row t, written as 32-bit pairs (c even, c odd)
+        static_assert(N == 4, "MHC_V3: 4 streams");
+        cbcol.reserve_back(6);
+        {
+            volatile tt_l1_ptr uint32_t* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_col));
+            for (uint32_t m = 0; m < 6; ++m) {
+                const uint32_t h = m / 3, mm = m - 3 * (m / 3);
+                for (uint32_t t = 0; t < 32; ++t) {
+                    for (uint32_t fc = 0; fc < 2; ++fc) {
+                        uint32_t lo = 0, hi = 0;
+                        if (mm < 2) {
+                            const uint32_t kc = (2 * h + mm) * N + 2 * fc;
+                            lo = comb_w[tile_word(t, kc)];
+                            hi = comb_w[tile_word(t, kc + 1)];
+                        } else if (fc == 0) {
+                            lo = post_w[tile_word(t, POST_OFF + 2 * h)];
+                            hi = post_w[tile_word(t, POST_OFF + 2 * h + 1)];
+                        }
+                        const uint32_t word = lo | (hi << 16);
+                        const uint32_t base = m * 512 + ((t >> 4) * 2 + fc) * 128 + (t & 15) * 8;
+                        for (uint32_t w = 0; w < 8; ++w) {
+                            dst[base + w] = word;
+                        }
+                    }
+                }
+            }
+        }
+        cbcol.push_back(6);
+        (void)col_zeroed;
+        (void)col_page;
+#elif MHC_V2
         // a36: one compact coefficient tile (magi_post_v2_sfpu.hpp): coefficient k of token t at plane k, lane
         // l = 8 (t % 4) + t / 4, element (k / 8) * 256 + (((k % 8) / 2) * 4 + l / 8) * 16 + 2 (l % 8) + k % 2
         cbcol.reserve_back(1);

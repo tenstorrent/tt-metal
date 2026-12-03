@@ -26,6 +26,9 @@
 #if MHC_V2
 #include "magi_post_v2_sfpu.hpp"
 #endif
+#if MHC_V3
+#include "magi_post_v3_sfpu.hpp"
+#endif
 
 namespace {
 
@@ -118,7 +121,48 @@ void kernel_main() {
         cbb(CB_BCAST);
     cbphi.wait_front(KC * WT);
     for (uint32_t r = j; r < RT; r += J) {
-#if MHC_V2
+#if MHC_V3
+        // a42 "postv3": CB_COL holds 6 compact coefficient tiles per row tile (h_res rows 0, 1, h_post 0 / 1, h_res rows
+        // 2, 3, h_post 2 / 3; reader_mhc_post_stats.cpp); per column tile two SFPI passes of two outputs each
+        // (magi_post_v3_sfpu.hpp), each rounded by mode 0's typecast
+        static_assert(N == 4, "MHC_V3: 4 streams");
+        cbcol.wait_front(6);
+        cbsn.reserve_back(KC);
+        for (uint32_t cl = 0; cl < CC; ++cl) {
+            cbx.wait_front(N);
+            cby.wait_front(1);
+            for (uint32_t h = 0; h < 2; ++h) {
+                tile_regs_acquire();
+                copy_init(CB_X);
+                for (uint32_t i = 0; i < N; ++i) {
+                    copy_tile(CB_X, i, i);
+                }
+                copy_tile(CB_Y, 0, N);
+                for (uint32_t m = 0; m < 3; ++m) {
+                    copy_tile(CB_COL, 3 * h + m, N + 1 + m);
+                }
+                MATH((SFPU_UNARY_INIT(unused)));
+                MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+                    DST_SYNC_MODE, DST_ACCUM_MODE, magi_post_v3_pair, 0, VectorMode::RC_custom)));
+                typecast_tile_init<TC_F32, TC_BF16>();
+                typecast_tile<TC_F32, TC_BF16>(0);
+                typecast_tile<TC_F32, TC_BF16>(1);
+                tile_regs_commit();
+                tile_regs_wait();
+                cbo.reserve_back(2);
+                pack_tile(0, CB_OUT);
+                pack_tile(1, CB_OUT);
+                cbo.push_back(2);
+                pack_tile<true>(0, CB_SN, (2 * h) * CC + cl);
+                pack_tile<true>(1, CB_SN, (2 * h + 1) * CC + cl);
+                tile_regs_release();
+            }
+            cbx.pop_front(N);
+            cby.pop_front(1);
+        }
+        cbsn.push_back(KC);
+        cbcol.pop_front(6);
+#elif MHC_V2
         // a36: the mix as one SFPI pass per column tile (magi_post_v2_sfpu.hpp); CB_COL holds one compact
         // coefficient tile per row tile
         cbcol.wait_front(1);
