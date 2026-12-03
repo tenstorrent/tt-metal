@@ -961,6 +961,15 @@ TABLE = {
         "every metric within 1.3 %. Host 8 ms pack + 7 ms tiling vs bf16's ~40 ms. Default bfp8 (owner 2026-10-28; "
         "the Galaxy 40-layer ladder + K.1 is the confirmation)",
     ),
+    "ENGRAM_PREPACK": Setting(
+        "off",
+        ("off", "on"),
+        "pone Engram sharing (tail 12-03; HOST_HIDE's TP rows, a table without packed rows: ENGRAM_TABLE=shared / mmap): the NEXT chunk's "
+        "host work (hash, gather, bfp8 pack, tiling) runs on the engram worker right after this chunk's jobs (the pone wire calls "
+        "TtDS41Model.engram_prepack after enqueueing a chunk, with the next piece's ids), into a second staging set; the next fill_tp of "
+        "exactly those tokens and tail only uploads (other tokens / tail: a miss, recomputed). Same function, same bytes. The A/B of "
+        "12-03 (es): SHARE costs +35 % P chunk wall without it (host-bound: the raw-table gather + pack)",
+    ),
     "ENGRAM_ASYNC": Setting(
         "on",
         ("on", "off"),

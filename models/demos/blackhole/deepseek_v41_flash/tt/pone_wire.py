@@ -182,6 +182,20 @@ PHASE_A_FORCE = (
 ENGRAM_SHARE_FORCE = (
     ("DS41_ENGRAM_TABLE", "shared", "P holds no Engram table: rel7's host table, read per chunk (Engram sharing)"),
 )
+# DSV41_PONE_ENGRAM_PREPACK=1 (with SHARE; default off; tail 12-03): the next chunk's Engram host bytes (gather + pack from the raw table) on
+# P's engram worker while this chunk runs (the es A/B: SHARE alone made P's chunk host-bound, +35 %)
+ENGRAM_PREPACK_FORCE = (
+    (
+        "DS41_ENGRAM_PREPACK",
+        "on",
+        "the next chunk's Engram host bytes computed ahead on P's engram worker (Engram sharing)",
+    ),
+)
+
+
+def engram_prepack_on(environ=None) -> bool:
+    env = os.environ if environ is None else environ
+    return engram_share_on(env) and env.get("DSV41_PONE_ENGRAM_PREPACK", "0") == "1"
 
 
 def engram_share_on(environ=None) -> bool:
@@ -257,7 +271,11 @@ def compose_env(environ=None, log=print):
             env[name] = val
             done[name] = val
     forced = {}
-    for name, val, why in PHASE_A_FORCE + (ENGRAM_SHARE_FORCE if engram_share_on(env) else ()):
+    for name, val, why in (
+        PHASE_A_FORCE
+        + (ENGRAM_SHARE_FORCE if engram_share_on(env) else ())
+        + (ENGRAM_PREPACK_FORCE if engram_prepack_on(env) else ())
+    ):
         if env.get(name, val) != val:
             forced[name] = (env[name], val)
         env[name] = val
@@ -292,6 +310,10 @@ def check_env(environ=None, layers=None):
         )
     if env.get("DSV41_APC_PAGED", "0") == "1" and env.get("DSV41_PONE_APC", "0") != "1":
         bad.append("DSV41_APC_PAGED=1 needs DSV41_PONE_APC=1 (rel7's PagedApc commits rel7's prefill state)")
+    if env.get("DSV41_PONE_ENGRAM_PREPACK", "0") == "1" and not engram_share_on(env):
+        bad.append(
+            "DSV41_PONE_ENGRAM_PREPACK=1 needs DSV41_PONE_ENGRAM_SHARE=1 (the packed resident table needs no prepack)"
+        )
     if engram_share_on(env):
         if env.get("DS41_ENGRAM_TABLE") != "shared":
             bad.append("DSV41_PONE_ENGRAM_SHARE=1 needs DS41_ENGRAM_TABLE=shared (P holds no table of its own)")
@@ -452,6 +474,10 @@ class PoneBackend:
             requests=0, chunks=0, zone_chunks=0, carries=0, aborts=0, host_ms_chunk=0.0, host_ms_final=0.0,
             inflight_wait_ms=0.0, first_wait_ms=0.0,
         )  # fmt: skip
+        self.prepack = engram_prepack_on()
+        # (per layer: the sums of P's engram job times, live: hash / lookup / pack / upload / wait, prepacked / prepack_miss counts)
+        self.stats["engram_ms"] = getattr(getattr(p, "model", None), "engram_acc", None)
+        self.stats["prepack_calls"] = 0
 
     # ---- PBackend --------------------------------------------------------------------------------------------------------------------------
     def resume_ok(self):
@@ -582,6 +608,8 @@ class PoneBackend:
                 tail_api.install(prev_t)
         if self.engram:
             self._engram(u, ids, lo, hi, vis)
+        if self.prepack and not final:
+            self._prepack_next(r, ids, hi)
         r.pos = hi
         r.chunks += 1
         self.stats["chunks"] += 1
@@ -591,6 +619,21 @@ class PoneBackend:
         if final:
             self.done[u] = self._final(u, r, bool(want_logits))
         return ev
+
+    def _prepack_next(self, r, ids, hi) -> int:
+        """DSV41_PONE_ENGRAM_PREPACK=1: the request's next piece as the plugin cuts it (tail's piece_end on P's grid) handed to P's
+        engram_prepack in P's host-id form (natural order, pad past its end: ids_from_request.natural_ids). A different next chunk (a
+        user switch, another cut, image rows: the sentinel ids) is a miss: P recomputes, the same bytes either way."""
+        from models.demos.blackhole.deepseek_v41_flash.tt import p_tail as PT
+        from pf_two_node.ids_from_request import natural_ids
+
+        nxt = PT.piece_end(hi, min(hi + self.csize, r.total), r.total, self.csize, R=self.R, start=r.start)
+        if nxt <= hi:
+            return 0
+        toks = torch.from_numpy(natural_ids(ids, hi, nxt, self.csize))
+        n = self.p.model.engram_prepack(toks, hi)
+        self.stats["prepack_calls"] += 1 if n else 0
+        return n
 
     def _engram(self, u, ids, lo, hi, vis=None):
         """rel7's host n-gram history of user u, positions [lo, hi) (decode hashes the new token with it); positions inside an image span

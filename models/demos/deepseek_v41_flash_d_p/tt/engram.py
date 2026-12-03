@@ -277,6 +277,7 @@ class TtEngramRows:
         self.weight, self.scale, self._packed = table.weight, table.scale, None
         self._staged = None  # ENGRAM_ASYNC: the bfp8 staging host tensor (_staging)
         self._staged_tp = None  # HOST_HIDE=on (P.78): the per-chip staging host tensor (_staging_tp)
+        self._pre = None  # ENGRAM_PREPACK=on: (tokens, tail, future of _host_tp) of the next chunk, computed ahead on the engram worker
         ck = getattr(table, "ckpt", None)
         if self.mode == "shared":  # (no table of P's own: rel7's bytes through install_shared, checked here once)
             if _SHARED is None:
@@ -617,10 +618,19 @@ class TtEngramRows:
             ttnn.DRAM_MEMORY_CONFIG,
         )
 
-    def _staging_tp(self, q: int):
+    def _staging_tp(self, q: int, slot: int = 0):
         """HOST_HIDE=on: (the mesh host tensor of [1, 1, q, width] bfloat8_b per chip, every chip its own bytes; per chip
         in row-major mesh order a writable uint8 view, and the same views as a tuple of numpy arrays), made once a
-        layer (as ``_staging``: no copy a chunk)."""
+        layer (as ``_staging``: no copy a chunk). ``slot`` 1: ENGRAM_PREPACK's second set (the next chunk's bytes are written
+        while this chunk's set may still be read)."""
+        if slot:
+            alt = getattr(self, "_staged_tp_alt", None)
+            if alt is None or alt._staged_tp is None or alt._staged_tp[0] != q:
+                alt = object.__new__(type(self))
+                alt.mesh, alt.width, alt._staged_tp = self.mesh, self.width, None
+                type(self)._staging_tp(alt, q)
+                self._staged_tp_alt = alt
+            return alt._staged_tp[1:4]
         if self._staged_tp is None or self._staged_tp[0] != q:
             n_chips = int(self.mesh.get_num_devices())
             nbytes = q * self.width * 17 // 16
@@ -640,10 +650,8 @@ class TtEngramRows:
         """Worker thread, HOST_HIDE=on (P.78): ``fill`` into ``allocate_tp``'s rows: the numba hash, one compiled
         gather + tiling call for every chip's share (resident table; mmap: host_bfp8 then the tile bytes per share)
         and one upload of 1 / TP of ``fill``'s bytes (each chip its own share; ``fill`` sends every mesh row's rows to
-        all TP chips of the row). The bytes of chip (r, c) are ``fill``'s rows [c q, (c+1) q) of mesh row r."""
-        from .engram_bfp8 import tile_bytes
-
-        tile_rows_chips = _host_impl().tile_rows_chips
+        all TP chips of the row). The bytes of chip (r, c) are ``fill``'s rows [c q, (c+1) q) of mesh row r. ENGRAM_PREPACK=on: a
+        prepack_submit of exactly these tokens and tail leaves only the upload."""
         times = {}
         t0 = time.perf_counter()
         if self._packed is not None and settings.get("ENGRAM_HOST_IMPL") == "cpp":
@@ -664,12 +672,47 @@ class TtEngramRows:
             _COPY_TO_DEVICE(host, dev)  # (GIL released for the copy)
             times["upload"] = (time.perf_counter() - t0) * 1e3
             return times
+        pre, self._pre = self._pre, None
+        if (
+            pre is not None
+        ):  # ENGRAM_PREPACK=on: this chunk's bytes computed ahead (the same _host_tp, the same staging), if it is that chunk
+            p_tokens, p_tail, fut = pre
+            res = (
+                fut.result()
+            )  # (one FIFO worker: done before this job; a miss still waits, so it never writes the staging after us)
+            if torch.equal(p_tokens, tokens.reshape(-1)) and torch.equal(p_tail, tail.long()):
+                host, new_tail, pt = res
+                times.update({"pre_" + k: v for k, v in pt.items()}, prepacked=1.0)
+                assert want_tail is None or torch.equal(new_tail.long(), want_tail.long()), (
+                    self.layer,
+                    new_tail,
+                    want_tail,
+                )
+                t0 = time.perf_counter()
+                _COPY_TO_DEVICE(host, dev)  # (GIL released for the copy)
+                times["upload"] = (time.perf_counter() - t0) * 1e3
+                return times
+            times["prepack_miss"] = 1.0
+        host, new_tail = self._host_tp(tokens, tail, valid, threads, times, t0)
+        assert want_tail is None or torch.equal(new_tail.long(), want_tail.long()), (self.layer, new_tail, want_tail)
+        t0 = time.perf_counter()
+        _COPY_TO_DEVICE(host, dev)  # (GIL released for the copy)
+        times["upload"] = (time.perf_counter() - t0) * 1e3
+        return times
+
+    def _host_tp(self, tokens, tail, valid, threads, times: dict, t0: float, slot: int = 0):
+        """fill_tp's host work below its C++ one-call path: hash, gather (+ pack from the raw bytes), tile every chip's share into the
+        TP staging (``slot``: _staging_tp's) -> (the staging host tensor, new tail). Also ENGRAM_PREPACK's job (the same bytes, computed
+        one chunk ahead into slot 1)."""
+        from .engram_bfp8 import tile_bytes
+
+        tile_rows_chips = _host_impl().tile_rows_chips
         ids = tokens.reshape(-1).long()
         s = ids.shape[0]
         valid = self._valid(ids, valid)
         n_chips = int(self.mesh.get_num_devices())
         q = s // n_chips
-        host, views, outs = self._staging_tp(q)
+        host, views, outs = self._staging_tp(q, slot)
         if self._packed is not None:
             packed = self.packed
             t0b = time.perf_counter()
@@ -688,11 +731,22 @@ class TtEngramRows:
             for k in range(n_chips):
                 views[k].copy_(tile_bytes(exps[k * q : (k + 1) * q], mags[k * q : (k + 1) * q]))
             times["pack"] = times.get("pack", 0.0) + (time.perf_counter() - t1) * 1e3
-        assert want_tail is None or torch.equal(new_tail.long(), want_tail.long()), (self.layer, new_tail, want_tail)
-        t0 = time.perf_counter()
-        _COPY_TO_DEVICE(host, dev)  # (GIL released for the copy)
-        times["upload"] = (time.perf_counter() - t0) * 1e3
-        return times
+        return host, new_tail
+
+    def prepack_submit(self, pool, tokens: torch.Tensor, tail: torch.Tensor, threads=None) -> None:
+        """ENGRAM_PREPACK=on: the next chunk's fill_tp host work (``_host_tp``: hash, gather, pack, tile into the TP staging) on the engram
+        worker now, behind this chunk's jobs; the next fill_tp of the same tokens and tail only uploads it (else recomputes: a miss)
+        """
+        tokens, tail = tokens.reshape(-1).clone(), tail.long().clone()
+
+        def job():
+            times = {}
+            t0 = time.perf_counter()
+            host, new_tail = self._host_tp(tokens, tail, None, threads, times, t0, slot=1)
+            times["total"] = (time.perf_counter() - t0) * 1e3
+            return host, new_tail, times
+
+        self._pre = (tokens, tail, pool.submit(job))
 
     def __call__(self, tokens: torch.Tensor, tail: torch.Tensor, valid: int | None = None):
         """begin_chunk work for this layer: (device rows [1, 1, S/SP, width] in ENGRAM_ROWS' format, new tail)."""

@@ -175,3 +175,20 @@ def test_bind_engram_tail_only_while_the_wire_writes_rels_history():
     assert pst.tail_src(10, 3).tolist() == [27, 28, 29] and pst.tail_check is True
     PW.bind_engram_tail(pst, False, st, 1, check=True)  # (warm: no writes -> P's own tails, no check)
     assert pst.tail_src is None and pst.tail_check is False
+
+
+def test_compose_prepack_on_top_of_share():
+    env = {
+        "DSV41_PONE": "1",
+        "DS41_ENGRAM_TABLE": "resident",
+        "DSV41_PONE_ENGRAM_SHARE": "1",
+        "DSV41_PONE_ENGRAM_PREPACK": "1",
+    }
+    PW.compose_env(env, log=lambda *a: None)
+    assert env["DS41_ENGRAM_TABLE"] == "shared" and env["DS41_ENGRAM_PREPACK"] == "on"
+    PW.check_env(env)
+    lone = {"DSV41_PONE": "1", "DSV41_PONE_ENGRAM_PREPACK": "1"}
+    PW.compose_env(lone, log=lambda *a: None)
+    assert "DS41_ENGRAM_PREPACK" not in lone  # (no SHARE: nothing composed, and refused)
+    with pytest.raises(ValueError, match="PREPACK=1 needs"):  # allow-pytest.raises: host error, G0
+        PW.check_env(lone)
