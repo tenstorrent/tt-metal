@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import time
 
@@ -383,13 +384,15 @@ def test_preview_pass_time(mesh_device):
         sdpa_default = (attns[0].program_config, attns[0].sdpa_compute, attns[0].ccl_offset)
         ring_ccls = {}
         for n in ab_names.replace("+", ",").split(","):
-            if n.startswith("sdpa_q") and "k" in n[6:]:
-                # a trailing "c": the CCL cores in a column (worker grid x-1 by y) instead of a row; "l<n>": the ring
-                # on n links (its own CCLManager; l0 = all the mesh has)
-                spec, _, links = n[6:].partition("l")
-                qc, kc = (int(v) for v in spec.rstrip("c").split("k"))
-                reserve = "column" if spec.endswith("c") else "row"
+            m_sdpa = re.fullmatch(r"sdpa_q(\d+)k(\d+)(c?)(?:l(\d+))?(?:p(\d+))?", n)
+            if m_sdpa:
+                # "c": the CCL cores in a column (worker grid x-1 by y) instead of a row; "l<n>": the ring on n links
+                # (its own CCLManager; l0 = all the mesh has); "p<n>": min_blocked_pack_tiles n
+                qc, kc, links, pack = int(m_sdpa[1]), int(m_sdpa[2]), m_sdpa[4], m_sdpa[5]
+                reserve = "column" if m_sdpa[3] else "row"
                 alt = sdpa_setup(attns[0].layout.mesh_device, q_chunk=qc, k_chunk=kc, reserve=reserve)
+                if pack:
+                    alt[0].min_blocked_pack_tiles = int(pack)
                 ring_ccl = None
                 if links:
                     from models.common.tt_ccl import get_num_links
@@ -407,7 +410,7 @@ def test_preview_pass_time(mesh_device):
                         a.ring_ccl = ring_ccl if on else None
 
                 switches[n] = (_set_sdpa, lambda: (str(attns[0].program_config),
-                                                   getattr(attns[0].ring_ccl, "num_links", None)))  # fmt: skip
+                                                   getattr(getattr(attns[0], "ring_ccl", None), "num_links", None)))  # fmt: skip
         # eltwise + moesum + mhccoef together (all on vs all off)
         group = [switches[k] for k in ("eltwise", "moesum", "mhccoef")]
         switches["eltwise_all"] = (lambda on: [s(on) for s, _ in group], lambda: [e() for _, e in group])

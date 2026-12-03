@@ -447,11 +447,15 @@ PERF_VARIANTS = {
     "local_q64k256": ("local", 64, 256, "none", "cond", 24),
     "local_q256k512": ("local", 256, 512, "none", "cond", 24),
     "ag_kv": ("ag", 0, 0, "row", "cond", 24),
-    # a 7th element: the ring's link count (0: all the mesh has, models.common.tt_ccl.get_num_links)
-    "ag_kv_l1": ("ag", 0, 0, "row", "cond", 24, 1),
-    "ag_kv_lmax": ("ag", 0, 0, "row", "cond", 24, 0),
-    "ring_q128k256_lmax": ("ring", 128, 256, "row", "cond", 24, 0),
-    "ring_q64k256_lmax": ("ring", 64, 256, "row", "cond", 24, 0),
+    # a 7th element: options; links = the ring's link count (0: all the mesh has; the 4x8 Galaxy has 2),
+    # pack = SDPAProgramConfig.min_blocked_pack_tiles (Blackhole default 2)
+    "ag_kv_l1": ("ag", 0, 0, "row", "cond", 24, {"links": 1}),
+    "ring_q128k256_p1": ("ring", 128, 256, "row", "cond", 24, {"pack": 1}),
+    "ring_q128k256_p4": ("ring", 128, 256, "row", "cond", 24, {"pack": 4}),
+    "ring_q128k256_p8": ("ring", 128, 256, "row", "cond", 24, {"pack": 8}),
+    "ring_q64k256_p1": ("ring", 64, 256, "row", "cond", 24, {"pack": 1}),
+    "ring_q64k256_p4": ("ring", 64, 256, "row", "cond", 24, {"pack": 4}),
+    "ring_q64k256_p8": ("ring", 64, 256, "row", "cond", 24, {"pack": 8}),
 }
 
 
@@ -545,10 +549,11 @@ def test_ring_sdpa_perf(mesh_device):
 
     results, base_out = {}, {}
     for label in labels:
-        kind, qc, kc, reserve, case, heads, *links = PERF_VARIANTS[label]
+        kind, qc, kc, reserve, case, heads, *extra = PERF_VARIANTS[label]
+        opts = extra[0] if extra else {}
         tq, tk, tv, (fk, fv), sink = device_inputs(case, heads)
         try:
-            ccl_manager = manager(links[0] if links else NUM_LINKS)
+            ccl_manager = manager(opts.get("links", NUM_LINKS))
         except Exception as e:  # noqa: BLE001
             logger.warning(f"SDPA_PERF {label}: no CCL manager: {type(e).__name__}: {str(e).splitlines()[0][:300]}")
             results[label] = None
@@ -557,6 +562,8 @@ def test_ring_sdpa_perf(mesh_device):
         grid = mesh_device.compute_with_storage_grid_size()
         if kind == "ring":
             program_config, compute, _, offset = _sdpa_setup(mesh_device, qc, kc, reserve, "hifi2")
+            if "pack" in opts:
+                program_config.min_blocked_pack_tiles = opts["pack"]
             fn = lambda: ops.ring_attention_with_sink(
                 tq, tk, tv, sink, ccl_manager=ccl_manager, sp_axis=SP_AXIS, logical_n=tokens, scale=scale,
                 program_config=program_config, compute_kernel_config=compute, ccl_core_grid_offset=offset,
@@ -567,10 +574,11 @@ def test_ring_sdpa_perf(mesh_device):
                 tq, fk, fv, is_causal=False, scale=scale, program_config=program_config, compute_kernel_config=compute
             )  # fmt: skip
         else:
+            # returns nothing: the outputs are the manager's persistent buffers, which the timer must not free
             fn = lambda: (
                 ccl_manager.all_gather(tk, dim=2, mesh_axis=SP_AXIS, use_hyperparams=False, use_persistent_buffer=True),
                 ccl_manager.all_gather(tv, dim=2, mesh_axis=SP_AXIS, use_hyperparams=False, use_persistent_buffer=True),
-            )  # fmt: skip
+            ) and ()  # fmt: skip
         try:
             us = _timed(mesh_device, fn, n, trace)
         except Exception as e:  # noqa: BLE001 - a config the op refuses: recorded, the sweep goes on

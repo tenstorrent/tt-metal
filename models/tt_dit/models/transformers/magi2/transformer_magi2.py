@@ -70,6 +70,9 @@ FOLD_MHC_NORM = os.environ.get("MAGI2_MHC_FOLD", "1") != "0"
 # reordered, see rope_head_perm), v head split and head merge by the nlp head ops, sigmoid gate and swiglu7 fused.
 FAST_SUBLAYERS = os.environ.get("MAGI2_FAST_SUBLAYERS", "1") != "0"
 FUSED_QK = os.environ.get("MAGI2_FUSED_QK", "0") == "1"  # fused q / k norm + RoPE: fewer ops, not lossless
+# Ring attention program config "<q chunk>,<k chunk>[,<min_blocked_pack_tiles>]" (a34; unset: 128,256, op default
+# pack). Lossless: online-softmax order only. Pass A/B name for the same config: sdpa_q<q>k<k>[p<pack>].
+SDPA_CHUNKS = os.environ.get("MAGI2_SDPA", "")
 QK_BATCHED = os.environ.get("MAGI2_QK_BATCHED", "1") != "0"  # one-modality q / k norm on the head-split [1, H, R, D]
 # MoE layer output: merge linear + shared + modality shared expert partial sums added before one all-reduce (a
 # different summation order of the same bf16 partials); MAGI2_MOE_SUM_AR=0: three all-reduces, then the adds.
@@ -192,9 +195,15 @@ class PreviewAttention(Module):
         self.gate_expand = head_gate_expand(self.linear_g.local_out, HEAD_DIM, layout)
         self.gate_expand = ttnn.slice(self.gate_expand, [0, 0, 0, 0], [1, 1, self.linear_g.local_out,
                                                                         self.local_heads * HEAD_DIM])  # fmt: skip
+        sdpa_env = [int(v) for v in SDPA_CHUNKS.split(",") if v]
+        if sdpa_env:
+            q_chunk, k_chunk = sdpa_env[0], sdpa_env[1]
         self.program_config, self.sdpa_compute, self.ccl_offset = sdpa_setup(
             dev, q_chunk=q_chunk, k_chunk=k_chunk, reserve="row"
         )
+        if len(sdpa_env) > 2:
+            self.program_config.min_blocked_pack_tiles = sdpa_env[2]
+        self.ring_ccl = None  # another CCLManager (link count) for the ring, set by the pass A/B
         self.compute = hifi4(dev)
         self.head_perm = rope_head_perm(HEAD_DIM, ROPE_DIMS)
         self._qkv_perm: tuple | None = None  # (weight data, q / k columns in head_perm order)
