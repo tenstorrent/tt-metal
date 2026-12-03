@@ -343,6 +343,19 @@ def test_preview_pass_time(mesh_device):
         switches["combk"] = (lambda on: tm_mod.COMBINE_KERNEL.update(on=on), lambda: tm_mod.COMBINE_KERNEL["on"])
         # routing index as kernels (bit-identical; a24): off vs on, the expert / combine kernels on
         switches["expidx"] = (lambda on: tm_mod.EXPIDX.update(on=on), lambda: tm_mod.EXPIDX["on"])
+        # a26: attention gate projection inside the qkv matmul (MAGI2_GQKV)
+        switches["k16"] = (lambda on: layers_magi2.MM_K16.update(on=on), lambda: layers_magi2.MM_K16["on"])
+        switches["gqkv"] = (lambda on: tm_mod.GQKV.update(on=on), lambda: tm_mod.GQKV["on"])
+        # a33: GQKV and the k16 blocking together
+        switches["a33mm"] = (lambda on: (tm_mod.GQKV.update(on=on), layers_magi2.MM_K16.update(on=on)),
+                             lambda: [tm_mod.GQKV["on"], layers_magi2.MM_K16["on"]])  # fmt: skip
+        # a33: multi-modality linears on row pieces (MAGI2_PIECES); engaged: on, piece matmuls so far, failure, plan
+        switches["pieces"] = (lambda on: layers_magi2.PIECES.update(on=on, moe=True), lambda: [
+            layers_magi2.PIECES["on"], layers_magi2.PIECES["calls"], layers_magi2.PIECES.get("failed"),
+            repr(getattr(pair.masks, "pieces", None))])  # fmt: skip
+        # the same on the dense multi-modality layers only (MoE modality fc1 K-concatenated); leaves "moe" off
+        switches["pieces_dense"] = (lambda on: layers_magi2.PIECES.update(on=on, moe=not on),
+                                    lambda: [layers_magi2.PIECES["on"], layers_magi2.PIECES["moe"], layers_magi2.PIECES["calls"]])  # fmt: skip
         group23 = [switches[k] for k in ("a2a", "moekcat", "roperot", "moeheads")]
         switches["a23"] = (lambda on: [s(on) for s, _ in group23], lambda: [e() for _, e in group23])
         from models.tt_dit.models.transformers.magi2 import mhc_mix as mix_mod
@@ -637,6 +650,11 @@ def test_preview_layer_profile(mesh_device):
     if "MAGI2_FUSED_PROF" in os.environ:  # 1: routed experts as one fused op (the default), 0: the tiered path
         for m in _moes(model):
             m.fused_experts = os.environ["MAGI2_FUSED_PROF"] == "1"
+    if os.environ.get("MAGI2_PROF_PIECES") == "1":  # a33: the multi-modality linears on row pieces
+        from models.tt_dit.models.transformers.magi2 import layers_magi2
+
+        layers_magi2.PIECES.update(on=True)
+        logger.info(f"row pieces: {getattr(seq.masks, 'pieces', None)}")
     model(seq, rows, tv, ta, 500.0)
     ttnn.synchronize_device(mesh_device)
     ttnn.ReadDeviceProfiler(mesh_device)

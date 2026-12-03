@@ -35,7 +35,12 @@ from .layers_magi2 import (
     ModalityMasks,
     MultiModalityRMSNorm,
     PartialRope,
+    attach_pieces,
     deinterleave_perm,
+    free_split,
+    join_rows,
+    pieces_failed,
+    split_rows,
     fourier_rope_table,
     head_gate_expand,
     head_perm_matrix,
@@ -141,6 +146,12 @@ MOE_HEADS = {"on": os.environ.get("MAGI2_MOE_HEADS", "1") != "0"}
 # once instead of three bf16 matmul outputs and two bf16 adds. Lossless path only (bf16 weights); MAGI2_MOE_KCAT=0
 # for the separate linears.
 MOE_KCAT = {"on": os.environ.get("MAGI2_MOE_KCAT", "1") != "0"}
+# Attention gate projection (linear_g, 32 local columns: a 1-tile-wide matmul, ~37 us at 928 rows) inside the qkv matmul
+# as one extra 128-column q "head" [q | g, 0 | k | v]: one matmul, nlp_create_qkv_heads splits it (hl + 1 q heads),
+# then q and the gate head are sliced apart. The same bf16 weights and outputs (fp32 accumulation, rounded once to
+# bf16); only the K blocking of the gate columns changes. Lossless path (bf16 weights, one modality or K-concatenated,
+# not with row pieces); a26, MAGI2_GQKV=1, toggled by the pass test's A/B ("gqkv").
+GQKV = {"on": os.environ.get("MAGI2_GQKV", "0") == "1"}
 ROPE_DIMS = 96
 MM_LAYERS = (0, 1, 38, 39)
 MOE_LAYERS = range(2, 38)
@@ -198,6 +209,8 @@ class PreviewAttention(Module):
         self.compute = hifi4(dev)
         self.head_perm = rope_head_perm(HEAD_DIM, ROPE_DIMS)
         self._qkv_perm: tuple | None = None  # (weight data, q / k columns in head_perm order)
+        self._qkvg: tuple | None = None  # (qkv weight data, g weight data, kcat, [q | g, 0 | k | v] weight) for GQKV
+        self._gate_head: ttnn.Tensor | None = None  # 0/1 [128, hl * 128]: the gate head's columns 0..hl-1 broadcast
         self.lp_fused = False  # low-precision configuration: fused q / k norm + RoPE (as MAGI2_FUSED_QK=1)
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
@@ -238,6 +251,79 @@ class PreviewAttention(Module):
             out = stacked
         self._qkv_perm = (w, out, kcat)
         return out
+
+    def _gqkv_ok(self, m) -> bool:
+        """GQKV applies: bf16 weights, the gate fits one head, one modality or the K-concatenated layout (not on row
+        pieces)."""
+        wq, wg = self.linear_qkv.weight.data, self.linear_g.weight.data
+        return (GQKV["on"] and wq.dtype == ttnn.bfloat16 and wg.dtype == ttnn.bfloat16
+                and self.linear_g.local_out <= HEAD_DIM and self.linear_g.bias is None
+                and (self.num_modality == 1 or (self.linear_qkv.uses_kcat(m) and self.linear_qkv.pieces_for(m) is None)))  # fmt: skip
+
+    def _qkvg_weight(self, kcat: bool) -> ttnn.Tensor:
+        """linear_qkv's and linear_g's weights as one, per modality block [q | g, zeros to 128 | k | v] (exact copies,
+        made on device once; the cached parameters keep their own layout). `kcat`: MagiLinear's K-concatenated
+        layout (the qkv parameter's own K-concatenated copy is dropped, DRAM)."""
+        wq, wg = self.linear_qkv.weight.data, self.linear_g.weight.data
+        hit = self._qkvg
+        if hit is not None and hit[0] is wq and hit[1] is wg and hit[2] == kcat:
+            return hit[3]
+        if hit is not None:
+            ttnn.deallocate(hit[3])
+            self._qkvg = None
+        n, lq, lg, rows = self.local_heads * HEAD_DIM, self.linear_qkv.local_out, self.linear_g.local_out, wq.shape[0]
+        zeros = self.layout.replicated(torch.zeros(rows, HEAD_DIM - lg), dtype=ttnn.bfloat16)
+        parts, owned = [], []
+        for mod in range(self.num_modality):
+            q = ttnn.slice(wq, [0, mod * lq], [rows, mod * lq + n])
+            g = ttnn.slice(wg, [0, mod * lg], [rows, (mod + 1) * lg])
+            kv = ttnn.slice(wq, [0, mod * lq + n], [rows, (mod + 1) * lq])
+            parts += [q, g, zeros, kv]
+            owned += [q, kv]  # not g: a full-width slice of linear_g's weight (one modality) is that weight itself
+        out = ttnn.concat(parts, dim=-1)
+        for t in owned + [zeros]:
+            ttnn.deallocate(t)
+        if kcat:
+            stacked = MagiLinear.kcat_blocks(out, self.num_modality)
+            ttnn.deallocate(out)
+            out = stacked
+            old = getattr(self.linear_qkv, "_kcat", None)
+            if old is not None:
+                ttnn.deallocate(old[1])
+                self.linear_qkv._kcat = None
+        self._qkvg = (wq, wg, kcat, out)
+        return out
+
+    def _gate_head_expand(self) -> ttnn.Tensor:
+        """0/1 [1, 1, 128, hl * 128]: gate head column h (< hl) broadcast over head h's 128 columns, the rest zero
+        (the gate head's padding columns: zero weights)."""
+        if self._gate_head is None:
+            hl = self.local_heads
+            e = torch.zeros(HEAD_DIM, hl * HEAD_DIM)
+            for h in range(hl):
+                e[h, h * HEAD_DIM : (h + 1) * HEAD_DIM] = 1.0
+            self._gate_head = self.layout.replicated(e.view(1, 1, HEAD_DIM, hl * HEAD_DIM), dtype=ttnn.bfloat16)
+        return self._gate_head
+
+    def _qkv_gate_heads(self, x: ttnn.Tensor, m):
+        """GQKV: (q, k, v heads [1, hl, R, 128], gate head [1, 1, R, 128]) from one matmul; None if rejected (GQKV off
+        from then on)."""
+        hl = self.local_heads
+        try:
+            w = self._qkvg_weight(self.num_modality > 1 and self.linear_qkv.uses_kcat(m))
+            qkvg = self.linear_qkv(x, m, weight=w)
+            q_all, k_h, v = ttnn.experimental.nlp_create_qkv_heads(qkvg, num_heads=hl + 1, num_kv_heads=hl,
+                                                                   transpose_k_heads=False)  # fmt: skip
+            ttnn.deallocate(qkvg)
+            r = q_all.shape[2]
+            q_h = ttnn.slice(q_all, [0, 0, 0, 0], [1, hl, r, HEAD_DIM])
+            g_head = ttnn.slice(q_all, [0, hl, 0, 0], [1, hl + 1, r, HEAD_DIM])
+            ttnn.deallocate(q_all)
+            return q_h, k_h, v, g_head
+        except Exception as e:  # noqa: BLE001 - any rejection: linear_g and the qkv matmul separately
+            GQKV["on"] = False
+            logger.warning(f"qkv + gate as one matmul failed, using separate linears: {type(e).__name__}: {e}")
+            return None
 
     def forward(self, x: ttnn.Tensor, rope: PartialRope, masks: list[ttnn.Tensor], logical_n: int) -> ttnn.Tensor:
         """x [1, 1, R, 3072] bf16 (this device's rows) -> [1, 1, R, 3072] bf16 (summed over the TP axis)."""
@@ -286,11 +372,31 @@ class PreviewAttention(Module):
         m = masks if self.num_modality > 1 else None
         hl = self.local_heads
         x = self.pre_norm.fused(x, m, dtype=ttnn.bfloat16)
-        g = self.linear_g(x, m)
-        qkv = self.linear_qkv(x, m, weight=self._qkv_weight(self.linear_qkv.uses_kcat(m)) if fused_qk else None)
+        g = qkv = None
+        expand = self.gate_expand
+        heads = self._qkv_gate_heads(x, m) if not fused_qk and self._gqkv_ok(m) else None
+        pieces = self.linear_qkv.pieces_for(m) if not fused_qk and self.linear_g.pieces_for(m) is not None else None
+        if heads is not None:  # GQKV: the gate as an extra q head of the qkv matmul
+            pieces = None
+        if pieces is not None:  # row pieces: x sliced once for the gate and qkv linears
+            try:
+                xs = split_rows(x, pieces)
+                g = join_rows([self.linear_g.piece(xp, p) for xp, p in zip(xs, pieces)])
+                qkv = join_rows([self.linear_qkv.piece(xp, p) for xp, p in zip(xs, pieces)])
+                free_split(xs, x)
+            except Exception as e:  # noqa: BLE001 - any rejection: the K-concatenated linears from then on
+                pieces_failed(e)
+                g = qkv = None
+        if heads is not None:
+            q_h, k_h, v, g = heads
+            expand = self._gate_head_expand()
+        else:
+            if qkv is None:
+                g = self.linear_g(x, m)
+                qkv = self.linear_qkv(x, m, weight=self._qkv_weight(self.linear_qkv.uses_kcat(m)) if fused_qk else None)
+            q_h, k_h, v = ttnn.experimental.nlp_create_qkv_heads(qkv, num_heads=hl, num_kv_heads=hl,
+                                                                 transpose_k_heads=False)  # fmt: skip
         perm = self.head_perm
-        q_h, k_h, v = ttnn.experimental.nlp_create_qkv_heads(qkv, num_heads=hl, num_kv_heads=hl,
-                                                             transpose_k_heads=False)  # fmt: skip
         if not fused_qk:
             q = rope.apply(self.q_norm.exact(q_h, m), dtype=ttnn.bfloat16)
             k = rope.apply(self.k_norm.exact(k_h, m), dtype=ttnn.bfloat16)
@@ -306,7 +412,7 @@ class PreviewAttention(Module):
         ttnn.deallocate(q_h)
         ttnn.deallocate(k_h)
         out = ttnn.experimental.nlp_concat_heads(self._attend(q, k, v, logical_n))
-        gate = ttnn.matmul(g, self.gate_expand, dtype=ttnn.float32, compute_kernel_config=self.compute)
+        gate = ttnn.matmul(g, expand, dtype=ttnn.float32, compute_kernel_config=self.compute)
         sigmoid = ttnn.UnaryWithParam(ttnn.UnaryOpType.SIGMOID)
         out = ttnn.multiply(to_f32(out), gate, input_tensor_b_activations=[sigmoid], dtype=ttnn.bfloat16)
         return to_bf16(self.layout.linear_all_reduce(self.linear_proj, out, m))
@@ -328,7 +434,20 @@ class PreviewMLP(Module):
     def forward(self, x: ttnn.Tensor, masks: list[ttnn.Tensor]) -> ttnn.Tensor:
         m = masks if self.num_modality > 1 else None
         if FAST_SUBLAYERS:
-            h = swiglu7_halves(self.up_gate_proj(self.pre_norm.fused(x, m, dtype=ttnn.bfloat16), m), **self.swiglu_kw)
+            xn = self.pre_norm.fused(x, m, dtype=ttnn.bfloat16)
+            pieces = self.up_gate_proj.pieces_for(m) if self.down_proj.pieces_for(m) is not None else None
+            if pieces is not None:  # row pieces: up / gate, swiglu and down per piece, one concatenation after
+                try:
+                    xs, parts = split_rows(xn, pieces), []
+                    for xp, p in zip(xs, pieces):
+                        h = swiglu7_halves(self.up_gate_proj.piece(xp, p), **self.swiglu_kw)
+                        parts.append(self.down_proj.piece(h, p))
+                        ttnn.deallocate(h)
+                    free_split(xs, xn)
+                    return to_bf16(self.layout.all_reduce(join_rows(parts)))
+                except Exception as e:  # noqa: BLE001 - any rejection: the K-concatenated linears from then on
+                    pieces_failed(e)
+            h = swiglu7_halves(self.up_gate_proj(xn, m), **self.swiglu_kw)
             return to_bf16(self.layout.linear_all_reduce(self.down_proj, h, m))
         x = to_bf16(self.pre_norm(x, m))
         h = self.up_gate_proj(x, m)
@@ -1382,6 +1501,7 @@ class MultiHeadMoELayer(Module):
         kw = dict(layout=layout, mode="col", segments=[shared] * 2, out_perm=deinterleave_perm(2 * shared))
         self.shared_expert_fc1 = MagiLinear(HIDDEN, 2 * shared, num_modality=1, **kw)
         self.modality_specific_shared_expert_fc1 = MagiLinear(HIDDEN, 2 * shared, num_modality=3, **kw)
+        self.modality_specific_shared_expert_fc1.moe_linear = True  # row pieces only with PIECES["moe"]
         self.shared_expert_fc2 = MagiLinear(shared, HIDDEN, layout=layout, mode="row")
         self.modality_specific_shared_expert_fc2 = MagiLinear(shared, HIDDEN, layout=layout, mode="row", num_modality=3)
         self.swiglu_kw: dict = {}  # low-precision configuration: swiglu7_halves' dtype / f32 (shared experts)
@@ -1967,6 +2087,9 @@ class PreviewSequencePair:
             self.masks.onehot = cat(first.masks.onehot, second.masks.onehot)
         if getattr(first.masks, "bf16", None) is not None and getattr(second.masks, "bf16", None) is not None:
             self.masks.bf16 = [cat(a, b) for a, b in zip(first.masks.bf16, second.masks.bf16)]
+        h0, h1 = getattr(first.masks, "host", None), getattr(second.masks, "host", None)
+        if h0 is not None and h1 is not None:  # row pieces of the multi-modality linears for the pair's row order
+            attach_pieces(self.masks, torch.cat([h0.view(sp, r0), h1.view(sp, r1)], dim=1).reshape(-1), self.layout)
         self.noisy_mask = cat(first.noisy_mask, second.noisy_mask)
         self.rope = PartialRope.concat_rows(first.rope, second.rope)
         self.n = first.n + second.n

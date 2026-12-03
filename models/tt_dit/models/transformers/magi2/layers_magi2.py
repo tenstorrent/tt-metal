@@ -75,6 +75,10 @@ def sumsq(x: ttnn.Tensor) -> ttnn.Tensor:
 _MM_ENV = os.environ.get("MAGI2_MM", "1")
 MM = {"narrow": _MM_ENV in ("1", "narrow"), "wide": _MM_ENV in ("1", "wide")}
 _MM_BAD: set = set()  # shapes a config was rejected for (auto config from then on)
+# Wide blocking with K blocks of up to 16 tiles and the per-core N not padded (a33's sweep at 1,888 rows, job 251838,
+# trace-timed: qkv 218 -> 210 us, split 84 -> 81.5, MoE output 207 -> 203, down 207.5 -> 204, qkv + gate (GQKV)
+# 282 -> 246). Same math, other blocking. MAGI2_MM_K16=1, the pass test's A/B "k16".
+MM_K16 = {"on": os.environ.get("MAGI2_MM_K16", "0") == "1"}
 _TILE_BYTES = {ttnn.bfloat16: 2048, ttnn.float32: 4096, ttnn.bfloat8_b: 1088}
 _NARROW_L1 = 640 << 10  # CB budget per core of a narrow config
 # Row-parallel linears and their reduce-scatter as one fused op (MeshLayout.linear_all_reduce, tt_dit's v2.3 MMRS rule
@@ -84,6 +88,16 @@ MMRS = {"on": os.environ.get("MAGI2_MMRS", "0") == "1"}
 # The all-gathers of the TP all-reduce and of the MoE rows with tt_dit's row-count hyperparameters (more workers per
 # link, chunked syncs) instead of the op defaults: no gain (job 251199), off; MAGI2_CCL_HYPER=1. Data movement only.
 CCL_HYPER = {"on": os.environ.get("MAGI2_CCL_HYPER", "0") == "1"}
+# Multi-modality linears on row pieces (a33): the rows split into tile-aligned pieces (`plan_row_pieces`, planned on the
+# host from the modality of each device's rows), each piece one matmul over only the modalities it holds: one block
+# (no zero K blocks) where every device's rows of the piece are one modality, a K-concatenation of 2 blocks where a
+# device has two. The weight of a block may differ per device (the last SP device holds the audio and text rows):
+# exact per-device copies (block * 0/1 + ...). Same bf16 products, fp32 accumulation, rounded once (lossless: the
+# zero products are no longer added). Lossless path (bf16 weights); MAGI2_PIECES=1, the pass test's A/B "pieces".
+# "moe": the MoE layers' modality fc1 too (MAGI2_PIECES_MOE; else the dense multi-modality layers only); "c0": the
+# planner's cost per piece (MAGI2_PIECES_C0, in its matmul units).
+PIECES = {"on": os.environ.get("MAGI2_PIECES", "0") == "1", "calls": 0,
+          "moe": os.environ.get("MAGI2_PIECES_MOE", "1") != "0", "c0": float(os.environ.get("MAGI2_PIECES_C0", "6"))}  # fmt: skip
 
 
 def _narrow_config(x: ttnn.Tensor, w: ttnn.Tensor, dtype):
@@ -119,13 +133,15 @@ def _wide_config(x: ttnn.Tensor, w: ttnn.Tensor, dtype):
     k, n, m = xs[-1] // TILE, list(w.padded_shape)[-1] // TILE, xs[-2] // TILE
     g = x.device().compute_with_storage_grid_size()
     pm, pn = -(-m // g.y), -(-n // g.x)
-    # a per-core N that is a multiple of 4 (or 2) allows 1 x 4 (1 x 2) output subblocks: worth up to 25 % idle columns
-    pn = next(c for c in (-(-pn // 4) * 4, -(-pn // 2) * 2, pn) if 4 * c <= 5 * pn)
+    if not MM_K16["on"]:
+        # a per-core N that is a multiple of 4 (or 2) allows 1 x 4 (1 x 2) output subblocks: worth up to 25 % idle
+        # columns (MM_K16: never better at 1,888 rows, 7 -> 8 cost the qkv + gate matmul 12 %)
+        pn = next(c for c in (-(-pn // 4) * 4, -(-pn // 2) * 2, pn) if 4 * c <= 5 * pn)
     t0, t1 = _TILE_BYTES.get(x.dtype), _TILE_BYTES.get(w.dtype)
     if t0 is None or t1 is None:
         return None
     t_out = _TILE_BYTES.get(dtype, 4096)
-    kb = next((b for b in range(min(k, 8), 0, -1)
+    kb = next((b for b in range(min(k, 16 if MM_K16["on"] else 8), 0, -1)
                if k % b == 0 and 2 * b * (pm * t0 + pn * t1) + pm * pn * (2 * t_out + 4096) <= 1100 << 10), None)  # fmt: skip
     if kb is None:
         return None
@@ -140,11 +156,53 @@ def _wide_config(x: ttnn.Tensor, w: ttnn.Tensor, dtype):
     )  # fmt: skip
 
 
-def matmul(x: ttnn.Tensor, w: ttnn.Tensor, *, compute, dtype, bias: ttnn.Tensor | None = None) -> ttnn.Tensor:
-    """x @ w (+ bias) with the `MM` blockings where they apply, else ttnn's auto config (same math either way)."""
+def _short_config(x: ttnn.Tensor, w: ttnn.Tensor, dtype):
+    """1D config for few rows: the output columns split over the cores (in0 multicast), all rows per core; None when
+    the 2D `_wide_config` keeps the cores at least as busy (its per-core M x N <= this one's)."""
+    xs = list(x.padded_shape)
+    if any(d != 1 for d in xs[:-2]):
+        return None
+    k, n, m = xs[-1] // TILE, list(w.padded_shape)[-1] // TILE, xs[-2] // TILE
+    g = x.device().compute_with_storage_grid_size()
+    pn = -(-n // (g.x * g.y))
+    if -(-m // g.y) * -(-n // g.x) <= m * pn:
+        return None
+    t0, t1 = _TILE_BYTES.get(x.dtype), _TILE_BYTES.get(w.dtype)
+    if t0 is None or t1 is None:
+        return None
+    t_out = _TILE_BYTES.get(dtype, 4096)
+    kb = next((b for b in range(min(k, 8), 0, -1)
+               if k % b == 0 and 2 * b * (m * t0 + pn * t1) + m * pn * (2 * t_out + 4096) <= 1100 << 10), None)  # fmt: skip
+    if kb is None:
+        return None
+    best = (1, 1)
+    for h in range(1, 5):
+        for sw in range(1, 5):
+            if h * sw <= 4 and m % h == 0 and pn % sw == 0 and (h == 1 or sw == pn) and h * sw > best[0] * best[1]:
+                best = (h, sw)
+    return ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+        compute_with_storage_grid_size=ttnn.CoreCoord(g.x, g.y), in0_block_w=kb, out_subblock_h=best[0],
+        out_subblock_w=best[1], per_core_M=m, per_core_N=pn, fuse_batch=True, fused_activation=None, mcast_in0=True,
+    )  # fmt: skip
+
+
+def matmul(x: ttnn.Tensor, w: ttnn.Tensor, *, compute, dtype, bias: ttnn.Tensor | None = None,
+           short: bool = False) -> ttnn.Tensor:  # fmt: skip
+    """x @ w (+ bias) with the `MM` blockings where they apply, else ttnn's auto config (same math either way).
+    `short`: few rows (row pieces) may take `_short_config` (columns over the cores) instead of the 2D blocking."""
     xs, ws = list(x.padded_shape), list(w.padded_shape)
     n_t = ws[-1] // TILE
     w_flat = all(d == 1 for d in ws[:-2])
+    if short and bias is None and w_flat and x.layout == ttnn.TILE_LAYOUT and n_t > 4:
+        key = ("short", tuple(xs), tuple(ws), x.dtype, w.dtype, dtype)
+        if key not in _MM_BAD and not x.memory_config().is_sharded():
+            try:
+                cfg = _short_config(x, w, dtype)
+                if cfg is not None:
+                    return ttnn.matmul(x, w, program_config=cfg, dtype=dtype, compute_kernel_config=compute)
+            except Exception as e:  # noqa: BLE001 - any rejection: the configs below for this shape from then on
+                _MM_BAD.add(key)
+                logger.warning(f"short matmul config rejected for {key}: {e}")
     # bf8 weights (low-precision configuration only) keep ttnn's auto config: with the MM blockings the LP audio
     # drifted from lossless (one-step cond audio PCC 0.983 vs 0.996 with MAGI2_MM=0, jobs 250192 / 250257)
     if (bias is None and w_flat and w.dtype != ttnn.bfloat8_b and x.layout == ttnn.TILE_LAYOUT
@@ -267,17 +325,166 @@ class ModalityMasks(list):
 
     onehot: ttnn.Tensor | None = None
     bf16: list[ttnn.Tensor] | None = None  # the same masks in bf16 (MagiLinear's K-concatenated inputs)
+    host: torch.Tensor | None = None  # modality id of each padded row (-1 padding), host, in the device row order
+    pieces: list[RowPiece] | None = None  # row pieces of the multi-modality linears (`plan_row_pieces`), or None
+
+
+class RowPiece:
+    """Rows [start, end) of every device (tile-aligned) and, per SP device, the modalities its rows there hold
+    (`sets`, sorted; padding rows hold none). `k` = the most modalities on one device: the piece's matmul has k K
+    blocks; block j on device d is the weight of modality sets[d][j] (rows masked to it when k > 1)."""
+
+    def __init__(self, start: int, end: int, host: torch.Tensor, sets: tuple[tuple[int, ...], ...]):
+        self.start, self.end, self.host, self.sets = start, end, host, sets  # host: [sp, end - start] modality ids
+        self.k = max(1, max(len(s) for s in sets))
+        self._masks: list[ttnn.Tensor] | None = None
+
+    def block_mods(self, j: int) -> tuple[int, ...]:
+        """The modality of block j on each device (a device without one takes the most common other choice: its
+        mask is zero there, and equal choices on all devices need no per-device weight)."""
+        mods = [s[j] if j < len(s) else None for s in self.sets]
+        known = [v for v in mods if v is not None]
+        fill = max(set(known), key=known.count) if known else 0
+        return tuple(fill if v is None else v for v in mods)
+
+    def masks(self, layout: MeshLayout) -> list[ttnn.Tensor]:
+        """k fp32 0/1 row masks [1, 1, end - start, 1] per device: block j's rows (zero where a device has < j + 1
+        modalities)."""
+        if self._masks is None:
+            out = []
+            for j in range(self.k):
+                m = torch.zeros_like(self.host, dtype=torch.float32)
+                for d, s in enumerate(self.sets):
+                    if j < len(s):
+                        m[d] = (self.host[d] == s[j]).float()
+                out.append(layout.rows(m.reshape(1, 1, -1, 1), dtype=ttnn.float32))
+            self._masks = out
+        return self._masks
+
+    def __repr__(self) -> str:
+        return f"RowPiece({self.start}:{self.end}, k={self.k}, sets={sorted(set(self.sets))})"
+
+
+def plan_row_pieces(host: torch.Tensor, sp: int, grid, *, num_modality: int = 3, n_tiles: int = 72,
+                    c0: float = 3.0) -> list[RowPiece] | None:  # fmt: skip
+    """Pieces for the multi-modality linears from the modality id of each padded row (`host`, [sp * R] in the device
+    row order, -1 padding): a split of each device's R rows into tile-aligned ranges minimising the estimated matmul
+    time (cost model: a linear `n_tiles` wide on the `grid`, per piece the busiest core's tile products times the
+    number of K blocks, plus `c0` per piece for its ops). None when the K-concatenation of all rows is as good."""
+    r = host.numel() // sp
+    if r % TILE or host.numel() != sp * r:
+        return None
+    rows = host.view(sp, r)
+    nt = r // TILE
+    bits = [[0] * nt for _ in range(sp)]
+    for d in range(sp):
+        for t in range(nt):
+            for v in torch.unique(rows[d, t * TILE : (t + 1) * TILE]).tolist():
+                if v >= 0:
+                    bits[d][t] |= 1 << int(v)
+    gx, gy = grid.x, grid.y
+    ncores = gx * gy
+
+    def mm_cost(m: int, k: int) -> float:
+        wide = -(-m // gy) * -(-n_tiles // gx)
+        return k * min(wide, m * -(-n_tiles // ncores))
+
+    inf = float("inf")
+    best, back = [0.0] + [inf] * nt, [0] * (nt + 1)
+    for i in range(nt):
+        acc = [0] * sp
+        for j in range(i + 1, nt + 1):
+            for d in range(sp):
+                acc[d] |= bits[d][j - 1]
+            k = max(1, max(bin(a).count("1") for a in acc))
+            c = best[i] + c0 + mm_cost(j - i, k) + (0.25 * (j - i) * k if k > 1 else 0.0)  # + the masked concat
+            if c < best[j]:
+                best[j], back[j] = c, i
+    full = c0 + mm_cost(nt, num_modality) + 0.25 * nt * num_modality
+    if best[nt] >= 0.9 * full:
+        return None
+    cuts, j = [], nt
+    while j > 0:
+        cuts.append((back[j], j))
+        j = back[j]
+    pieces = []
+    for a, b in reversed(cuts):
+        part = rows[:, a * TILE : b * TILE]
+        sets = tuple(tuple(sorted(int(v) for v in torch.unique(part[d]).tolist() if v >= 0)) for d in range(sp))
+        pieces.append(RowPiece(a * TILE, b * TILE, part.clone(), sets))
+    return pieces
+
+
+def attach_pieces(masks: ModalityMasks, host: torch.Tensor, layout: MeshLayout) -> ModalityMasks:
+    """Sets `masks.host` and `masks.pieces` (host: modality id per row in the device row order, [sp * R])."""
+    masks.host = host
+    try:
+        masks.pieces = plan_row_pieces(host, layout.sp, layout.mesh_device.compute_with_storage_grid_size(),
+                                       c0=PIECES["c0"])  # fmt: skip
+    except Exception as e:  # noqa: BLE001 - no pieces: the K-concatenated linears
+        logger.warning(f"row pieces not planned: {type(e).__name__}: {e}")
+        masks.pieces = None
+    return masks
+
+
+def split_rows(x: ttnn.Tensor, pieces: list[RowPiece]) -> list[ttnn.Tensor]:
+    """x [1, 1, R, C] -> its rows of each piece (x itself for one piece)."""
+    if len(pieces) == 1:
+        return [x]
+    c = x.shape[-1]
+    return [ttnn.slice(x, [0, 0, p.start, 0], [1, 1, p.end, c]) for p in pieces]
+
+
+def join_rows(parts: list[ttnn.Tensor]) -> ttnn.Tensor:
+    """The pieces' outputs back as one tensor (row concatenation); the parts are freed."""
+    if len(parts) == 1:
+        return parts[0]
+    out = ttnn.concat(parts, dim=2)
+    for t in parts:
+        ttnn.deallocate(t)
+    return out
+
+
+def free_split(xs: list[ttnn.Tensor], x: ttnn.Tensor) -> None:
+    """Frees `split_rows`' slices (not x itself)."""
+    for t in xs:
+        if t is not x:
+            ttnn.deallocate(t)
+
+
+def active_pieces(masks) -> list[RowPiece] | None:
+    return getattr(masks, "pieces", None) if PIECES["on"] else None
+
+
+def pieces_failed(e: Exception) -> None:
+    PIECES["on"] = False
+    PIECES["failed"] = f"{type(e).__name__}: {e}"
+    logger.warning(f"row pieces failed, using the K-concatenated linears: {PIECES['failed']}")
+
+
+_SELECT: dict = {}  # (mesh id, per-device modalities, modality) -> per-device 0/1 bf16 scalar [1, 1, 1, 1]
+
+
+def device_select(layout: MeshLayout, mods: tuple[int, ...], m: int) -> ttnn.Tensor:
+    key = (id(layout.mesh_device), mods, m)
+    hit = _SELECT.get(key)
+    if hit is None:
+        v = torch.tensor([1.0 if x == m else 0.0 for x in mods]).view(1, 1, len(mods), 1)
+        hit = _SELECT[key] = layout.rows(v, dtype=ttnn.bfloat16)
+    return hit
 
 
 def modality_masks(modality_of_row: torch.Tensor, layout: MeshLayout, num_modality: int = 3,
                    extras: bool = True) -> ModalityMasks:  # fmt: skip
     """Per-row 0/1 masks [1, 1, R, 1] fp32 (sharded over SP) from a host vector of modality ids per padded row
     (-1 for padding); with `extras` also their one-hot rows (`ModalityMasks.onehot`) and bf16 copies
-    (`ModalityMasks.bf16`), which switch on the fused multi-modality norms and linears."""
+    (`ModalityMasks.bf16`), which switch on the fused multi-modality norms and linears, and the row pieces."""
     host = [(modality_of_row == m).float().view(1, 1, -1, 1) for m in range(num_modality)]
     masks = ModalityMasks(layout.rows(h, dtype=ttnn.float32) for h in host)
     if not extras:
         return masks
+    if num_modality == 3:
+        attach_pieces(masks, modality_of_row.reshape(-1).clone(), layout)
     masks.bf16 = [layout.rows(h, dtype=ttnn.bfloat16) for h in host]
     if 3 * num_modality <= TILE:
         onehot = torch.zeros(modality_of_row.shape[0], TILE)
@@ -533,6 +740,79 @@ class MagiLinear(Module):
             hit = self._kcat = (w, self.kcat_blocks(w, self.num_modality))
         return hit[1]
 
+    def pieces_for(self, masks) -> list[RowPiece] | None:
+        """The row pieces this linear runs on (`PIECES`), or None: K-concatenated (or one modality)."""
+        pieces = active_pieces(masks)
+        if getattr(self, "moe_linear", False) and not PIECES["moe"]:
+            return None
+        if (pieces is None or not self.uses_kcat(masks) or self.weight.data.dtype != ttnn.bfloat16
+                or self.num_modality != 3):  # fmt: skip
+            return None
+        return pieces
+
+    def _block_weight(self, mods: tuple[int, ...]) -> ttnn.Tensor:
+        """[1, 1, in, n]: on each SP device the weight block of its modality mods[d] (exact copies: one modality
+        everywhere is a slice; else sum_m block_m * (0/1 per device))."""
+        w = self.weight.data
+        cache = getattr(self, "_piece_w", None)
+        if cache is None or cache[0] is not w:
+            if cache is not None:
+                for t in cache[1].values():
+                    ttnn.deallocate(t)
+            cache = self._piece_w = (w, {})
+        hit = cache[1].get(mods)
+        if hit is None:
+            k_in, n = w.shape[-2], w.shape[-1] // self.num_modality
+
+            def block(m):
+                return ttnn.reshape(ttnn.slice(w, [0, m * n], [k_in, (m + 1) * n]), [1, 1, k_in, n])
+
+            used = sorted(set(mods))
+            if len(used) == 1:
+                hit = block(used[0])
+            else:
+                for m in used:
+                    b = block(m)
+                    t = ttnn.multiply(b, device_select(self.layout, mods, m), dtype=w.dtype)
+                    ttnn.deallocate(b)
+                    if hit is None:
+                        hit = t
+                    else:
+                        s = ttnn.add(hit, t, dtype=w.dtype)
+                        ttnn.deallocate(hit)
+                        ttnn.deallocate(t)
+                        hit = s
+            cache[1][mods] = hit
+        return hit
+
+    def _piece_weight(self, p: RowPiece) -> ttnn.Tensor:
+        """The weight of piece p: its k blocks stacked along K (per device)."""
+        blocks = tuple(p.block_mods(j) for j in range(p.k))
+        parts = [self._block_weight(b) for b in blocks]  # (re)makes the cache for the current weight
+        if p.k == 1:
+            return parts[0]
+        cache = self._piece_w[1]
+        hit = cache.get(blocks)
+        if hit is None:
+            hit = cache[blocks] = ttnn.concat(parts, dim=2)
+        return hit
+
+    def piece(self, xp: ttnn.Tensor, p: RowPiece, *, dtype=ttnn.bfloat16) -> ttnn.Tensor:
+        """This linear on piece p's rows xp [1, 1, rows, in] -> [1, 1, rows, local_out] (`forward`'s values)."""
+        from .eltwise_kernel import mask_kcat
+
+        PIECES["calls"] += 1
+        w = self._piece_weight(p)
+        if p.k == 1:
+            return matmul(xp, w, compute=self.compute, dtype=dtype, short=True)
+        if _eltwise_ok(xp):
+            xc = mask_kcat(xp, p.masks(self.layout))
+        else:  # the ttnn ops (exact: x * 0/1)
+            xc = ttnn.concat([ttnn.multiply(xp, mk, dtype=ttnn.bfloat16) for mk in p.masks(self.layout)], dim=-1)
+        y = matmul(xc, w, compute=self.compute, dtype=dtype, short=True)
+        ttnn.deallocate(xc)
+        return y
+
     def operands(self, x: ttnn.Tensor, masks=None) -> tuple[ttnn.Tensor, ttnn.Tensor]:
         """(input, weight) of `forward`'s one matmul with one output per row (one modality, or K-concatenated)."""
         if self.uses_kcat(masks):
@@ -553,6 +833,15 @@ class MagiLinear(Module):
         uses_kcat: y = [m_0 x | m_1 x | m_2 x] @ [W_0; W_1; W_2] with the bf16 row masks m: each row's sum holds
         only its modality's products (the rest are exact zeros), rounded once to `dtype` as before."""
         if self.uses_kcat(masks):
+            pieces = self.pieces_for(masks) if weight is None else None
+            if pieces is not None:
+                try:
+                    xs = split_rows(x, pieces)
+                    y = join_rows([self.piece(xp, p, dtype=dtype) for xp, p in zip(xs, pieces)])
+                    free_split(xs, x)
+                    return y
+                except Exception as e:  # noqa: BLE001 - any rejection: the K-concatenated matmul from then on
+                    pieces_failed(e)
             xc = None
             if _eltwise_ok(x) and len(masks) >= self.num_modality:
                 try:

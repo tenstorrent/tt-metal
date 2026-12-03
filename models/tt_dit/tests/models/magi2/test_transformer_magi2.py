@@ -685,6 +685,193 @@ def test_row_sumsq(mesh_device):
 
 @GALAXY
 @pytest.mark.timeout(900)
+def test_row_pieces(mesh_device):
+    """Multi-modality linears on row pieces (layers_magi2.PIECES, a33) vs the K-concatenated matmul and vs fp32 on the
+    host, at this file's preview geometry and at the pass test's CFG pair (cond 7168 + 25 + 18 tokens, uncond
+    7168 + 25 + 429, each device's cond rows then its uncond rows). Linears: qkv-like (col, 3 segments), the dense
+    down projection (row) and the MoE modality fc1 (col). Asserted on every non-padding row: the pieces' output vs the
+    K-concatenated output PCC >= 0.99999 and both within bf16 rounding of the host. Logs the plans and both times."""
+    import time
+
+    from models.tt_dit.models.transformers.magi2 import layers_magi2 as lm
+
+    layout = _layout(mesh_device)
+    sp, tp = layout.sp, layout.tp
+    gen = torch.Generator().manual_seed(35)
+
+    def seq(nv, na, nt):
+        n = nv + na + nt
+        return torch.cat([torch.zeros(nv), torch.ones(na), torch.full((nt,), 2.0), torch.full((padded_len(n, sp) - n,), -1.0)]).long()
+
+    cond, uncond = seq(7168, 25, 18), seq(7168, 25, 429)
+    pair = torch.cat([cond.view(sp, -1), uncond.view(sp, -1)], dim=1).reshape(-1)
+    geoms = {"unit": seq(math.prod(PREVIEW_VIDEO), PREVIEW_AUDIO, PREVIEW_TEXT), "pass_pair": pair}
+    linears = {
+        "qkv": dict(in_features=tm.HIDDEN, out_features=3 * tm.HIDDEN, mode="col", segments=[tm.HIDDEN] * 3),
+        "down": dict(in_features=8192, out_features=tm.HIDDEN, mode="row"),
+        "mod_fc1": dict(in_features=tm.HIDDEN, out_features=2560, mode="col", segments=[1280] * 2),
+    }
+    results, was = {}, lm.PIECES["on"]
+    try:
+        for gname, host_mod in geoms.items():
+            masks = modality_masks(host_mod, layout)
+            logger.info(f"row pieces {gname}: {masks.pieces}")
+            assert masks.pieces is not None, gname
+            valid = host_mod >= 0
+            for lname, kw in linears.items():
+                lin = lm.MagiLinear(layout=layout, num_modality=3, **kw)
+                w = torch.randn(3 * kw["out_features"], kw["in_features"], generator=gen) * kw["in_features"] ** -0.5
+                lin.load_torch_state_dict({"weight": w.bfloat16()})
+                k_in = kw["in_features"] if kw["mode"] == "col" else tp * lin.local_in
+                x = torch.randn(host_mod.numel(), k_in, generator=gen).bfloat16()
+                axes = [None, None, SP_AXIS, None] if kw["mode"] == "col" else [None, None, SP_AXIS, TP_AXIS]
+                xd = tensor.from_torch(x.view(1, 1, -1, k_in), device=mesh_device, dtype=ttnn.bfloat16, mesh_axes=axes)
+                outs, times = {}, {}
+                for name, on in (("kcat", False), ("pieces", True)):
+                    lm.PIECES["on"] = on
+                    calls = lm.PIECES["calls"]
+                    y = lin(xd, masks)
+                    if on:
+                        assert lm.PIECES["calls"] > calls and lm.PIECES["on"], lm.PIECES
+                    outs[name] = tensor.to_torch(y, mesh_axes=[None, None, SP_AXIS, TP_AXIS]).float().view(host_mod.numel(), -1)
+                    ttnn.synchronize_device(mesh_device)
+                    t0 = time.time()
+                    for _ in range(5):
+                        ttnn.deallocate(lin(xd, masks))
+                    ttnn.synchronize_device(mesh_device)
+                    times[name] = round((time.time() - t0) * 200, 3)  # ms per call
+                # host fp32 reference: each row against its modality's weight (device column / row layout)
+                if kw["mode"] == "col":
+                    wd = tensor.to_torch(lin.weight.data, mesh_axes=[None, TP_AXIS]).float()  # [in, tp * 3 * local_out]
+                    wd = wd.view(kw["in_features"], tp, 3, lin.local_out)
+                    ref = torch.zeros(host_mod.numel(), tp, lin.local_out)
+                    for m in range(3):
+                        rows = host_mod == m
+                        ref[rows] = torch.einsum("rk,ktn->rtn", x[rows].float(), wd[:, :, m])
+                    ref = ref.view(host_mod.numel(), -1)
+                else:  # row: partial sums per TP device, summed here
+                    wd = tensor.to_torch(lin.weight.data, mesh_axes=[TP_AXIS, None]).float()  # [tp * local_in, 3 * out]
+                    wd = wd.view(tp * lin.local_in, 3, kw["out_features"])
+                    ref = torch.zeros(host_mod.numel(), kw["out_features"])
+                    for m in range(3):
+                        rows = host_mod == m
+                        ref[rows] = x[rows].float() @ wd[:, m]
+                    for name in outs:
+                        outs[name] = outs[name].view(host_mod.numel(), tp, -1).sum(1)
+                a, b, r = outs["pieces"][valid], outs["kcat"][valid], ref[valid]
+                pcc = torch.corrcoef(torch.stack([a.flatten(), b.flatten()]))[0, 1].item()
+                err = {n: ((o[valid] - r).abs().max() / r.abs().max()).item() for n, o in outs.items()}
+                results[(gname, lname)] = dict(pcc=pcc, max_diff=(a - b).abs().max().item(), rel_err_vs_host=err,
+                                               ms=times)  # fmt: skip
+                logger.info(f"row pieces {gname} {lname}: {results[(gname, lname)]}")
+    finally:
+        lm.PIECES["on"] = was
+    for key, r in results.items():
+        assert r["pcc"] >= 0.99999, (key, r)
+        assert r["rel_err_vs_host"]["pieces"] <= 2 * r["rel_err_vs_host"]["kcat"] + 1e-3, (key, r)
+
+
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params"),
+    [pytest.param((4, 8), {**ring_params_8k_req_exact_devices, "trace_region_size": 200_000_000}, id="4x8")],
+    indirect=True,
+)
+@pytest.mark.timeout(900)
+def test_matmul_configs(mesh_device):
+    """Device time of the pass's linears at the CFG pair's 1,888 rows per device (a33's sweep): the current blocking
+    (layers_magi2.matmul), ttnn's auto config and 2D variants (K block, per-core N unpadded, transposed multicast).
+    Timed as a captured trace of 10 calls (no dispatch). Outputs vs the current blocking: same bf16 products and
+    fp32 accumulation, only the order changes (asserted max diff <= 2 % of max |y|). MAGI2_MMCFG_SHAPES limits the
+    shapes (comma list of names)."""
+    import time
+
+    from models.tt_dit.models.transformers.magi2 import layers_magi2 as lm
+
+    if os.environ.get("MAGI2_MMCFG") != "1":
+        pytest.skip("matmul config sweep: MAGI2_MMCFG=1")
+    rows = 1888
+    shapes = {  # name: (K, N) per device
+        "qkv": (3072, 2304), "qkvg": (3072, 2432), "split": (3072, 768), "shared_fc1": (3072, 640),
+        "fused_fc1": (3072, 2048), "moe_out_kcat": (2048, 3072), "proj": (768, 3072), "up_gate": (3072, 4096),
+        "down": (2048, 3072),
+    }  # fmt: skip
+    only = [s for s in os.environ.get("MAGI2_MMCFG_SHAPES", "").replace("+", ",").split(",") if s]
+    layout = _layout(mesh_device)
+    compute = lm.hifi4(mesh_device)
+    gen = torch.Generator().manual_seed(36)
+    g = mesh_device.compute_with_storage_grid_size()
+    results = {}
+
+    def cfg2d(m, k, n, kb, pn_pad=True, transpose=False, sub=None):
+        gm, gn = (g.x, g.y) if transpose else (g.y, g.x)
+        pm, pn = -(-m // gm), -(-n // gn)
+        if pn_pad:
+            pn = next(c for c in (-(-pn // 4) * 4, -(-pn // 2) * 2, pn) if 4 * c <= 5 * pn)
+        if k % kb or 2 * kb * (pm + pn) * 2048 + pm * pn * (2 * 2048 + 4096) > 1300 << 10:
+            return None
+        best = sub
+        if best is None:
+            best = (1, 1)
+            for h in range(1, 5):
+                for sw in range(1, 5):
+                    if h * sw <= 4 and pm % h == 0 and pn % sw == 0 and (h == 1 or sw == pn) and h * sw > best[0] * best[1]:
+                        best = (h, sw)
+        return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+            compute_with_storage_grid_size=ttnn.CoreCoord(g.x, g.y), in0_block_w=kb, out_subblock_h=best[0],
+            out_subblock_w=best[1], per_core_M=pm, per_core_N=pn, transpose_mcast=transpose, fused_activation=None,
+        )  # fmt: skip
+
+    for name, (k, n) in shapes.items():
+        if only and name not in only:
+            continue
+        x = layout.replicated((torch.randn(1, 1, rows, k, generator=gen)).bfloat16(), dtype=ttnn.bfloat16)
+        w = layout.replicated((torch.randn(k, n, generator=gen) * k**-0.5).bfloat16(), dtype=ttnn.bfloat16)
+        m, kt, nt = rows // 32, k // 32, n // 32
+        variants = {"cur": lambda: lm.matmul(x, w, compute=compute, dtype=ttnn.bfloat16),
+                    "auto": lambda: ttnn.matmul(x, w, dtype=ttnn.bfloat16, compute_kernel_config=compute)}  # fmt: skip
+        for kb in (2, 4, 8, 12, 16, 24, 32):
+            for pad, tr in ((True, False), (False, False), (True, True)):
+                cfg = cfg2d(m, kt, nt, kb, pn_pad=pad, transpose=tr)
+                if cfg is not None:
+                    variants[f"kb{kb}{'' if pad else '_nopad'}{'_T' if tr else ''}"] = (
+                        lambda cfg=cfg: ttnn.matmul(x, w, program_config=cfg, dtype=ttnn.bfloat16,
+                                                    compute_kernel_config=compute))  # fmt: skip
+        ref = ttnn.to_torch(ttnn.get_device_tensors(variants["cur"]())[0]).float()
+        res = {}
+        for vname, fn in variants.items():
+            try:
+                y = ttnn.to_torch(ttnn.get_device_tensors(fn())[0]).float()
+                diff = ((y - ref).abs().max() / ref.abs().max()).item()
+                tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+                outs = [fn() for _ in range(10)]
+                ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
+                ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
+                t0 = time.time()
+                for _ in range(5):
+                    ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=False)
+                ttnn.synchronize_device(mesh_device)
+                us = (time.time() - t0) / 50 * 1e6
+                ttnn.release_trace(mesh_device, tid)
+                for o in outs:
+                    ttnn.deallocate(o)
+                res[vname] = dict(us=round(us, 1), diff=diff)
+            except Exception as e:  # noqa: BLE001 - a rejected config is a result
+                res[vname] = dict(error=f"{type(e).__name__}: {str(e)[:120]}")
+        flops = 2 * rows * k * n
+        best = min((v["us"], kname) for kname, v in res.items() if "us" in v)
+        results[name] = dict(best=best[1], best_us=best[0], cur_us=res["cur"].get("us"),
+                             tflops_cur=round(flops / res["cur"].get("us", 1e9) / 1e6, 1), all=res)  # fmt: skip
+        logger.info(f"MATMUL CONFIGS {name} (M {rows}, K {k}, N {n}): {results[name]}")
+        ttnn.deallocate(x)
+        ttnn.deallocate(w)
+    logger.info("MATMUL CONFIGS SUMMARY " + str({n: (r["cur_us"], r["best"], r["best_us"]) for n, r in results.items()}))
+    for name, r in results.items():
+        for vname, v in r["all"].items():
+            assert "diff" not in v or v["diff"] <= 0.02, (name, vname, v)
+
+
+@GALAXY
+@pytest.mark.timeout(900)
 def test_eltwise_kernels(mesh_device):
     """The elementwise kernels (eltwise_kernel.py) against the ttnn ops they replace, same inputs, bitwise: the RMSNorm
     apply of MultiModalityRMSNorm.exact (3 modalities and 1, bf16 and fp32 out, hidden width and per head
