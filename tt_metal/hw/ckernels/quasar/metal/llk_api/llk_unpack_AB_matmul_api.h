@@ -56,7 +56,8 @@ __attribute__((always_inline)) inline void llk_unpack_AB_matmul_init(
     // MxFp4 operands feeding matmul are ALWAYS unpacked as the 2x-packed src-register format
     // (MxFp4_2x_B) on base Quasar. 2x dataformats are currently unsupported with transpose.
     LLK_ASSERT(
-        !TRANSPOSE_EN || static_cast<DataFormat>(get_operand_src_format(operandB_id)) != DataFormat::MxFp4,
+        !TRANSPOSE_EN || !ckernel::trisc::HAS_MXFP4_2X_SRC_FORMAT ||
+            static_cast<DataFormat>(get_operand_src_format(operandB_id)) != DataFormat::MxFp4,
         "matmul SrcA transpose is not supported for 2x-format inputs");
 
     llk_unpack_program_bfd<ckernel::trisc::BFD_ID_UNP1>(operandA_id);
@@ -102,15 +103,20 @@ __attribute__((always_inline)) inline void llk_unpack_AB_matmul_init(
  * Same UNP mapping as init: In0(operandA)->SrcB->UNP_B, In1(operandB)->SrcA->UNP_A.
  */
 inline void llk_unpack_AB_matmul_uninit(const std::uint32_t operandA, const std::uint32_t operandB) {
-    const std::uint32_t operandA_id = get_operand_id(operandA);
-    const std::uint32_t operandB_id = get_operand_id(operandB);
-    if (static_cast<DataFormat>(get_operand_src_format(operandB_id)) == DataFormat::MxFp4) {
-        _llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_A, false>(
-            get_operand_src_format(operandB_id), unpack_dst_format[operandB_id]);
-    }
-    if (static_cast<DataFormat>(get_operand_src_format(operandA_id)) == DataFormat::MxFp4) {
-        _llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_B, false>(
-            get_operand_src_format(operandA_id), unpack_dst_format[operandA_id]);
+    if constexpr (ckernel::trisc::HAS_MXFP4_2X_SRC_FORMAT) {
+        const std::uint32_t operandA_id = get_operand_id(operandA);
+        const std::uint32_t operandB_id = get_operand_id(operandB);
+        if (static_cast<DataFormat>(get_operand_src_format(operandB_id)) == DataFormat::MxFp4) {
+            _llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_A, false>(
+                get_operand_src_format(operandB_id), unpack_dst_format[operandB_id]);
+        }
+        if (static_cast<DataFormat>(get_operand_src_format(operandA_id)) == DataFormat::MxFp4) {
+            _llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_B, false>(
+                get_operand_src_format(operandA_id), unpack_dst_format[operandA_id]);
+        }
+    } else {
+        (void)operandA;
+        (void)operandB;
     }
 }
 
