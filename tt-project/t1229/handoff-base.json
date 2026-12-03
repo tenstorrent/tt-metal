@@ -9,7 +9,7 @@
   "watch": "done: kept until 12:00 PST 12-03 by wake1229.sh; the end read is in NOTES.md 'End of the watch'"
  },
  "proposal_over_20g": [
-  "07:36 PST proposal for the about 63 G task #1197 second leaf misses, cheapest rebuild first: t1205 JIT caches 8.5 G real (failed task #1205) | t1196/out 17.1 G + t1189/out 11.6 G (row dumps of done tasks #1196, #1189; no reader) | t1125/comfy-models 53.4 G (done task #1125; never-list, a download rebuilds it)",
+  "07:40 PST proposal for the about 63 G task #1197's second leaf misses, cheapest rebuild first: t1205/jit-main + t1205/jit-s 7.6 G real (failed task #1205; t1205/jit stays, tasks #1226 and #1227 copy from it) | t1196/out 17.1 G + t1189/out 11.6 G (row dumps of done tasks #1196, #1189; no reader) | t1125/comfy-models 53.4 G (done task #1125; never-list, a download rebuilds it)",
   "t1060/dit_cache 114.1 G | task #1060 done | never-list; base H3 LightX2V and HyperFlow leaves that tasks #1200 (open) and #1205 (failed) link to | one device job a leaf",
   "shared/v1tm025 + shared/v1nm025 77.2 G | never-list; the ErosMax + Mystic leaves task #1230 reads | one device job each",
   "t772/dit_cache 66.8 G | task #772 failed | never-list; about 28 folders link in (open tasks #1200 and #1226 and failed task #1205 among them) | one device job a leaf",

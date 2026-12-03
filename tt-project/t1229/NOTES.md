@@ -263,8 +263,7 @@ source), `dit_cache` (links), `tree-51a4e808fa4c` (0.2 G, a tree copy), `frames`
 | t1230/out, 12 frame dumps | 4.2 | done task #1230 | mp4 and rows in /home/smarton/fasth3/private/lcm-erosmax/ | 40 s of device time a clip | deleted 07:30 PST |
 | t1196/out | 17.1 | done task #1196 | its results and tables in tt-project/t1196/ | task #1196's device jobs again, each at most 600 s; only if the rows are needed again | per-forward row dumps (.pt), not an allowed class; check ok, no reader (`p4/check-t1196-out.txt`) |
 | t1189/out | 11.6 | done task #1189 | job1.results and joba2.results in tt-project/t1189/ | 2 device jobs, at most 20 min of device time | same class; check ok, no reader (`p4/check-t1189-out.txt`) |
-| t1205/jit-main, jit-s, jit | 6.0 + 1.6 + 0.9 = 8.5 (17.4 by du) | failed task #1205 | nothing to keep | none of its own: the first device job of each tree compiles again (minutes inside that job) | failed is not done or cancelled; the check stops only on `tt-project/t1226/prep1226.sh:50` and `tt-project/t1227/prep1227.sh:13`, which set a variable to the whole folder data/t1205 (0 lines name the jit folders; uses of its jit there: tt-project/t1227/prep1227.sh:33:    nice -n 19 cp -a --reflink=auto $A/jit $R/jit.new
-tt-project/t1226/prep1226.sh:38:if [ -z "$(ls -A $R/jit)" ]; then cp -a --reflink=auto $Q/jit/. $R/jit/; echo "PREP1226 jit copied: $(find $R/jit -typ) |
+| t1205/jit-main, jit-s | 6.0 + 1.6 = 7.6 (10.3 by du) | failed task #1205 | nothing to keep | none of its own: the first device job of each tree compiles again (minutes inside that job) | failed is not done or cancelled; the check stops only on `tt-project/t1226/prep1226.sh:50` and `tt-project/t1227/prep1227.sh:13`, which set a variable to the whole folder data/t1205 (0 lines name jit-main or jit-s). t1205/jit itself (0.9 G) is read: `prep1227.sh:33` and `prep1226.sh:38` copy their JIT cache from it, so it stays |
 | t1125/comfy-models | 53.4 | done task #1125 | the files are public on Hugging Face | one download, CPU only, no device job; time not on record | never-list and the coordinator's keep word of 01:41 PST; no file of an open task named data/t1125 at 05:22 PST |
 | t1081/exports | 9.4 | done task #1081 | nothing: these 144 mp4 are the kept clips | its device jobs again | not proposed |
 
@@ -275,10 +274,12 @@ never-list, the variant tasks read them).
 
 ### Proposal (item 3), cheapest rebuild first; about 63 G is needed
 
-1. t1205's three JIT caches: 8.5 G at least. No job of its own to rebuild.
+1. t1205/jit-main and t1205/jit-s: 7.6 G. No job of its own to rebuild. (t1205/jit, 0.9 G, stays: open tasks #1226 and #1227 copy from it.)
 2. t1196/out and t1189/out: 28.7 G. No reader; a rebuild only if the rows are wanted again.
 3. t1125/comfy-models: 53.4 G. A download, no device job.
 - 2 + 3 = 82.1 G: /home about 391 G before the second leaf, data folder about 1083 G after both leaves. This
   is the only set that makes the room within the hour without stopping an open task: my pick, with 1 as margin.
-- 1 + 2 = 37.2 G keeps t1125 and is about 26 G short: the second leaf then waits until running task #1200
+- 1 + 2 = 36.3 G keeps t1125 and is about 27 G short: the second leaf then waits until running task #1200
   gives up its 62.1 G leaf.
+
+Correction at 07:40 PST: the first note of this proposal (07:36 PST) counted all three JIT caches of task #1205 (8.5 G). `t1205/jit` is the JIT source of tasks #1226 and #1227 (their prep scripts, lines 38 and 33), so only jit-main and jit-s count: 7.6 G. The table and the list above carry the corrected figures (table fix matched: 1).
