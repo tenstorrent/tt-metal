@@ -35,6 +35,9 @@ No code lands from this task (renders, measures, notes only).
   12 and 3 (same); the gate and the 9-point sigma grid are read from the file's header and applied as written (the
   pipeline refuses another step count or shift; the gate value is in the job log's `hyperflow:` line); card Sol-Attn
   optional and off by default -> serving off (same). No difference found between the card and what serving runs.
+- The file's header (read on the CPU 02:51 PST 12-03): hyperflow_gate = 0.25, hyperflow_sigmas = [1.0, 0.931506,
+  0.839236, 0.703462, 0.5, 0.296538, 0.160764, 0.068494, 0.0], video shift 12.0, audio shift 3.0, LoRA rank 256,
+  base revision 83db0c0efe6e. The job log's `hyperflow:` line must show the same gate.
 
 ## How the chain is made
 - Clip k (seed 43 + k) starts, for k > 1, from clip k-1's last frame as a stream client gets it: serving's frame-0
