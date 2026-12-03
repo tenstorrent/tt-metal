@@ -8,7 +8,8 @@ off by default: a launch from `serve_engine_board.sh` alone runs the decode pass
 
 | life | run | per user (tokens/s) | E2E (tokens/s/user) | first token, p50 | decode, ms a pass | requests |
 |---|---|---|---|---|---|---|
-| r30: this directory as it is, the plugin's loop | | to be measured | | | | |
+| r30 (2026-12-03, these files as they are, the plugin's loop) | `g50e_r30_a` | 78.29 | 52.82 | 0.81 s | 25.59 | 179 |
+| | `g50e_r30_b` | 79.33 | 55.58 | 0.79 s | 25.70 | 175 |
 | r29 (2026-12-02, 1,048,576 positions) | `g50e_r29_a` | 79.74 | 56.42 | 0.77 s | 25.49 | 176 |
 | | `g50e_r29_b` | 78.33 | 54.65 | 0.79 s | 25.45 | 179 |
 | r28 (2026-12-02, 786,432 positions) | `g50e_r28_a` | 79.07 | 54.90 | 0.78 s | 25.44 | 174 |
@@ -33,8 +34,7 @@ The model-build switches are the same 35, and the scheduler's settings are the s
 `/admin` before each run, `serve_r30.sh` gives them at the start ("What a run sets"). To run r29's form from here:
 `EXTRA_ENV="HY4_SHARED_CAPACITY=4" serve_r30.sh <log-name> <port> --engine-arg check_every=512`.
 
-**Until r30's row is filled, these scripts have not started a server on a board.** They are a transcription of
-r29's launch files and driver; "How this directory was checked" says what ran.
+**r30 is a run of these scripts on the board** (2026-12-03 01:15 to 02:21 UTC: `serve_r30.sh` with the plugin's loop, a driver that runs the checks and then what `run_r30.sh` does). Over the whole life: pool 314 frames, 89,388 decode passes at 25.73 ms, 1,750 prefill passes at 656.2 ms, a status read every 4,096 decode passes at 465 ms a read (0.11 ms a decode pass), the device walk's mismatches 0, the six GPQA questions 4 of 6 with every text equal to the earlier forms'. On full request durations the two runs are 78.06 / 52.68 and 79.12 / 55.45. A first start of the same life on the same day ended 4.5 minutes into its first run with the device time-out inside a prefill pass that is listed as an open fault of the stack; the board was reset and the life started again unchanged.
 
 ## Files
 | file | what |
