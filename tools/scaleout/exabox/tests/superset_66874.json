@@ -1,4 +1,70 @@
 {
+ "carried": {
+  "entries": {
+   "tools/scaleout/exabox/health_check_test_suite/galaxy/chunk_load.py": {
+    "calls": [
+     "TopUp(",
+     "--topup-telem",
+     "--topup-limits",
+     "--topup-gain",
+     "pre_done=(tu.plan"
+    ],
+    "names": [
+     "TopUp",
+     "TU"
+    ]
+   },
+   "tools/scaleout/exabox/health_check_test_suite/galaxy/chunk_sched.py": {
+    "calls": [
+     "pre_done(p0, p1)",
+     "topup_text(r.get("
+    ],
+    "names": [
+     "topup_text"
+    ]
+   },
+   "tools/scaleout/exabox/health_check_test_suite/galaxy/load_line.py": {
+    "calls": [],
+    "names": [
+     "topup_plan"
+    ]
+   },
+   "tools/scaleout/exabox/health_check_test_suite/galaxy/noc_walk.py": {
+    "calls": [],
+    "names": [
+     "noc_check",
+     "nocwalk_lines",
+     "program",
+     "KERNEL"
+    ]
+   },
+   "tools/scaleout/exabox/health_check_test_suite/galaxy/numeric_check.py": {
+    "calls": [
+     "import tray_inject",
+     "ti.want("
+    ],
+    "names": [
+     "_tray_inject",
+     "sfpu_inject"
+    ]
+   },
+   "tools/scaleout/exabox/health_check_test_suite/galaxy/tray_inject.py": {
+    "calls": [],
+    "names": [
+     "parse",
+     "specs",
+     "active",
+     "want",
+     "applied",
+     "flip_int",
+     "flip_bytes",
+     "flip_tensor",
+     "flip_np"
+    ]
+   }
+  },
+  "why": "What 67606 carries beyond the 66874 line, or carries without a caller here: each name must be defined in its own file (not just somewhere in the tree), each call text must still be in its file."
+ },
  "covered": {
   "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--beat": {
    "by": "--beat",

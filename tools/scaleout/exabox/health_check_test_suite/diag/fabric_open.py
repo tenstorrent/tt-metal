@@ -9,7 +9,9 @@ open_mesh_device(MeshShape(4, 8), l1_small_size=16384), auto discovery. 32 chips
 The CCL is all_gather_async (Linear, 2 links) on axis 1 (rows of 8), then axis 0 (columns of 4): every chip holds one
 tile of its own index and must read back every index of its row or column.
 --dbi-wall-s S > 0: on the same mesh, for S s, seeded bit patterns are written to every chip's DRAM and read back.
---noc-wall-s S > 0: the same patterns are moved DRAM -> L1 -> DRAM on every chip and read back.
+--noc-wall-s S > 0: the same patterns are moved DRAM -> L1 -> DRAM on every chip and read back, then, for S s more,
+galaxy/noc_walk.py runs its kernel on every Tensix core of every chip (each core writes a partner core's L1 and a DRAM
+bank over NOC0 and NOC1, six pattern families) and the cores compare.
 A wrong read is a '<chip> ... NUMERIC FAIL' line naming the chip by BDF, tray and ASIC; a wall's own error is a
 NUMERIC WARN line (the open's verdict stands). Exit 0 opened, gathered and closed, 1 anything failed: the last line
 reads 'MESH 4x8 <stage>: <ErrorType>: <first error line>'."""
@@ -94,6 +96,32 @@ def wall(name: str, secs: float, ttnn, torch, m, R: int, C: int, via_l1: bool) -
     say(f"{name}: {passes} passes in {time.time() - t0:.0f} s, {len(bad)} chips read wrong")
 
 
+def noc_walk_lines(ttnn, torch, m, secs: float) -> list:
+    """galaxy/noc_walk.py's finding lines on the open mesh. Any error is a NUMERIC WARN line, never the open's."""
+    try:
+        sys.path.append(str(Path(__file__).resolve().parent.parent / "galaxy"))
+        import noc_walk
+        from chunk_sched import tray_of
+        from diag.eth_status import sysfs_chip_bdfs
+        from diag.galaxy import format_bdf
+
+        bdfs = sysfs_chip_bdfs(SYS)
+        chips = {}
+        for i, did in enumerate(m.get_device_ids()):
+            bdf = bdfs.get(int(did))
+            chips[i] = dict(
+                pci=bdf,
+                tray=tray_of(bdf) if bdf else None,
+                dev=int(did),
+                name=format_bdf(bdf) if bdf else f"device id {did}",
+            )
+        nb = int(m.dram_grid_size().x * m.dram_grid_size().y)
+        r = noc_walk.noc_check(ttnn, torch, m, chips, secs, nb=nb, beat=lambda s: None)
+        return noc_walk.nocwalk_lines(r, chips)
+    except Exception as e:  # noqa: BLE001
+        return [f"NUMERIC WARN NOC data check not checked: {type(e).__name__}: {str(e)[:300]}"]
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--dbi-wall-s", type=float, default=0, help="DRAM pattern wall cap in s; 0 off")
@@ -171,6 +199,10 @@ def main(argv=None) -> int:
             if secs > 0:
                 stage = f"{name} wall"
                 wall(name, secs, ttnn, torch, m, R, C, via_l1)
+        if a.noc_wall_s > 0:
+            stage = "NOC walk"
+            for ln in noc_walk_lines(ttnn, torch, m, a.noc_wall_s):
+                print(ln, flush=True)
         stage = "close_mesh_device"
         ttnn.close_mesh_device(m)
         m = None

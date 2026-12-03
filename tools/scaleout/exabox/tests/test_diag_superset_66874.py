@@ -145,6 +145,26 @@ class TestNothingLost(unittest.TestCase):
                 bad.append(f"{key}: proving test {c['test']} not in the tests")
         self.assertEqual(bad, [])
 
+    def test_the_carried_entry_points_are_defined_in_their_own_file_and_still_called(self):
+        """noc_walk, tray_inject and the load top-up: 67606 carries them beyond the 66874 line (tray_inject has no caller
+        here: tray-test restores its hooks with its next pin move). A name defined only in another file, or a call
+        site that went, fails here."""
+        bad = []
+        for path, e in DATA["carried"]["entries"].items():
+            f = REPO / path
+            if not f.is_file():
+                bad.append(f"{path}: file is gone")
+                continue
+            text = f.read_text()
+            tree = ast.parse(text)
+            defined = {n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.ClassDef))}
+            defined |= {
+                t.id for n in ast.walk(tree) if isinstance(n, ast.Assign) for t in n.targets if isinstance(t, ast.Name)
+            }
+            bad += [f"{path}::{n} is not defined there" for n in e["names"] if n not in defined]
+            bad += [f"{path}: call text {c!r} is gone" for c in e["calls"] if c not in text]
+        self.assertEqual(bad, [])
+
     def test_the_manifest_is_not_empty(self):
         self.assertGreater(sum(len(v["names"]) for v in DATA["files"].values()), 1000)
         self.assertGreater(sum(len(v) for v in DATA["literals"].values()), 100)

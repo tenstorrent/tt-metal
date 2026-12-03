@@ -110,10 +110,10 @@ class TestOpenCmd(unittest.TestCase):
         self.assertEqual(
             cmd[1:], [str(SUITE_DIR / "diag" / "fabric_open.py"), "--dbi-wall-s", "10", "--noc-wall-s", "10"]
         )
-        self.assertEqual(bound, 380)
+        self.assertEqual(bound, 390)  # the NOC wall and the per-core NOC walk each get the cap
         self.assertIn(str(SUITE_DIR), env["PYTHONPATH"])
         cmd, _, bound = open_cmd(Path("/nonexistent"), {"end_dbi_wall_s": 0, "end_noc_wall_s": 30})
-        self.assertEqual((cmd[-3:], bound), (["0", "--noc-wall-s", "30"], 390))
+        self.assertEqual((cmd[-3:], bound), (["0", "--noc-wall-s", "30"], 420))
 
 
 class TestRunEndOpen(unittest.TestCase):
