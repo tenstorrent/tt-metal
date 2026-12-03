@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Canonical arrays of a live tensor-parallel model, and saving a subset of its parameters, on the ``[1, 2]`` mesh.
+"""Canonical arrays of a live tensor-parallel model, and saving only its trained parameters, on the ``[1, 2]`` mesh.
 
 The expected canonical arrays are assembled from each device's own slice (``ttnn.get_device_tensors``), so they do
 not go through the layout transforms they check: a fused weight's segments are taken from every shard in turn, and a
@@ -16,6 +16,7 @@ from tp_block import device_slices, make_adamw, train_step
 
 import ttml
 import ttml.distributed_checkpointing as dcp
+import ttml.distributed_checkpointing._canonical as canonical_module
 from ttml.modules import AbstractModuleBase, ColumnParallelLinear, LinearLayer
 
 pytestmark = [pytest.mark.requires_device, pytest.mark.timeout(1800)]
@@ -70,6 +71,27 @@ def test_padding_rows_are_cut_and_a_replicated_weight_is_one_copy(tp_mesh):
     np.testing.assert_array_equal(_as_float(out[inp]), _shards(params[inp])[0])
 
 
+def test_a_replicated_weight_is_read_from_one_device_and_a_sharded_one_from_each(tp_mesh, monkeypatch):
+    model = _Fused()
+    params = model.parameters()
+    qkv = next(n for n in params if n.endswith("qkv/weight"))
+    inp = next(n for n in params if n.endswith("inp/weight"))
+    read = canonical_module._read_shards
+    devices_read = []
+
+    def counting(value, mesh_coords):
+        devices_read.append(len(mesh_coords))
+        return read(value, mesh_coords)
+
+    monkeypatch.setattr(canonical_module, "_read_shards", counting)
+    ((_, replicated),) = dcp.canonical_parameters(model, names=[inp])
+    assert devices_read == [1]  # one copy of a weight both devices hold
+    np.testing.assert_array_equal(_as_float(replicated), _shards(params[inp])[0])
+    devices_read.clear()
+    list(dcp.canonical_parameters(model, names=[qkv]))
+    assert devices_read == [2]  # one device per TP shard
+
+
 def test_the_host_read_of_a_checkpoint_matches_the_live_model(tp_mesh, tmp_path):
     model = _Fused()
     dcp.save(str(tmp_path / "ckpt"), model=model)
@@ -81,28 +103,29 @@ def test_the_host_read_of_a_checkpoint_matches_the_live_model(tp_mesh, tmp_path)
         np.testing.assert_array_equal(saved[name].view(np.uint16), live[name].view(np.uint16), err_msg=name)
 
 
-def test_a_subset_saves_and_loads_only_what_is_trained(tp_mesh, tmp_path):
+def test_trainable_only_saves_and_loads_only_what_is_trained(tp_mesh, tmp_path):
     model = _Fused()
     params = model.parameters()
     frozen = [n for n in params if "qkv" in n or "head" in n]
     for name in frozen:
         params[name].set_requires_grad(False)
+    trained = [n for n in params if n not in frozen]
     optimizer = make_adamw(params)
     train_step(model, optimizer, DIM)
-    subset = dcp.trainable(model)
-    assert set(subset.names) == set(params) - set(frozen)
 
-    ckpt = str(tmp_path / "subset")
-    dcp.save(ckpt, model=subset, optimizer=optimizer)
+    ckpt = str(tmp_path / "trained")
+    dcp.save(ckpt, model=model, optimizer=optimizer, trainable_only=True)
     keys = set(dcp.read_index(ckpt).entries)
-    assert {k for k in keys if k.startswith("model/")} == {f"model/{n}" for n in subset.names}
+    assert {k for k in keys if k.startswith("model/")} == {f"model/{n}" for n in trained}
     assert not any(frozen_name in key for key in keys for frozen_name in frozen)
 
-    saved = {n: _as_float(a) for n, a in dcp.canonical_parameters(model, names=subset.names)}
+    saved = {n: _as_float(a) for n, a in dcp.canonical_parameters(model, names=trained)}
     frozen_before = {n: _as_float(a) for n, a in dcp.canonical_parameters(model, names=frozen)}
     train_step(model, optimizer, DIM)  # moves the trained parameters away from the checkpoint
-    dcp.load(ckpt, model=dcp.trainable(model), optimizer=optimizer)
-    for name, array in dcp.canonical_parameters(model, names=subset.names):
+    with pytest.raises(dcp.MissingKeyError):  # without the flag, the frozen parameters are missing
+        dcp.load(ckpt, model=model, optimizer=optimizer)
+    dcp.load(ckpt, model=model, optimizer=optimizer, trainable_only=True)
+    for name, array in dcp.canonical_parameters(model, names=trained):
         np.testing.assert_array_equal(_as_float(array), saved[name], err_msg=name)
     for name, array in dcp.canonical_parameters(model, names=frozen):
         np.testing.assert_array_equal(_as_float(array), frozen_before[name], err_msg=name)
