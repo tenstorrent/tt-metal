@@ -233,8 +233,67 @@ def test_vis_head(mesh_device, device_params):
         image_agree=round(img_agree, 5),
         image_vs_wrong_bias=round(wrong_agree, 5),
         ref_sets_changed_by_bias_vl=round(changed, 4),
-        upload_s=round(V.t_upload, 4),
     )
+    # ---- latency (TRACKS rule: every PCC / bit-eq test records latency): median of REPS synced reps, wall ms (host + device)
+    REPS = int(os.environ.get("VIS_REPS", "5"))
+
+    def med(fn):
+        ttnn.synchronize_device(mesh)
+        ts = []
+        for _ in range(REPS):
+            t = time.perf_counter()
+            fn()
+            ttnn.synchronize_device(mesh)
+            ts.append((time.perf_counter() - t) * 1e3)
+        return round(sorted(ts)[len(ts) // 2], 3)
+
+    def head_only():
+        arena = ttnn.allocate_tensor_on_device(blk.arena_spec, mesh)
+        mb.moe_head(
+            x_tt, head_w, resources=blk.resources, dtypes=blk.dtypes, accumulators=blk.accumulators, arena=arena
+        )
+        ttnn.deallocate(arena)
+
+    lat = {}
+    head_w.router_bias = stock
+    lat["head_stock_ms"] = med(head_only)
+    V.attach(L, blk)
+    V.begin(None, 0)
+    lat["head_ext_text_ms"] = med(head_only)
+    vc_mix, vc_all = vc_of(m), vc_of(torch.ones(CHUNK, dtype=torch.bool))
+    V.begin(vc_mix, 0)
+    lat["head_ext_mixed_ms"] = med(head_only)
+    V.begin(vc_all, 0)
+    lat["head_ext_image_ms"] = med(head_only)
+    lat["begin_mixed_upload_ms"] = med(
+        lambda: V.begin(vc_mix, 0)
+    )  # (selector + override index / keep / 512-row tables)
+    lat["begin_image_upload_ms"] = med(
+        lambda: V.begin(vc_all, 0)
+    )  # (the 1312-row tables: a whole SP row of image rows)
+    V.begin(vc_mix, 0)
+
+    def ov_only():
+        e = ttnn.from_torch(
+            emb.reshape(1, 1, CHUNK, H),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=(R, C), dims=(2, 3)),
+        )
+        ttnn.synchronize_device(mesh)
+        t = time.perf_counter()
+        ttnn.deallocate(V.override(e))
+        ttnn.synchronize_device(mesh)
+        return (time.perf_counter() - t) * 1e3
+
+    ov = sorted(ov_only() for _ in range(REPS))
+    lat["override_ops_ms"] = round(ov[len(ov) // 2], 3)
+    V.end()
+    V.begin(None, 0)
+    lat["reps"] = REPS
+    res.update(lat)
     os.makedirs(OUT, exist_ok=True)
     torch.save(
         dict(rows_text=rows_text, rows_vl=rows_vl, rows_c=rows_c, mask=m, res=res), os.path.join(OUT, f"{ID}.pt")
