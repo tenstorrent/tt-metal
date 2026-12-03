@@ -148,9 +148,9 @@ inline void _llk_pack_fast_tilize_init_(
     const std::uint32_t use_32bit_dest,
     const std::uint32_t pack_dst_format,
     const std::uint32_t unit_dim,
-    const std::uint32_t num_faces        = 4,
-    const std::uint32_t l1_tile_elements = TILE_C_DIM * TILE_R_DIM,
-    const std::uint32_t pack_src_format  = to_underlying(DataFormat::Float16_b))
+    const std::uint32_t num_faces,
+    const std::uint32_t l1_tile_elements,
+    const std::uint32_t pack_src_format)
 {
     LLK_ASSERT(num_faces == 2 || num_faces == 4, "num_faces must be 2 or 4");
     LLK_ASSERT(
@@ -168,7 +168,7 @@ inline void _llk_pack_fast_tilize_init_(
             // but dest holds 16-bit Float16_b data here and the packer does not convert from a 16-bit dest read
             // with In = Float32 (the low 16 bits of each datum come out as garbage)
             // so switch the packer input format (all packers, Dstacc and strides) to Float16_b
-            // other input formats are left alone, so e.g. BFP outputs keep packing exactly as configured
+            // other pack_src formats are left alone (a BFP output configured with a Float32 pack_src is switched too)
             // _llk_pack_fast_tilize_uninit_ restores the caller's pack_src_format
             const std::uint32_t fast_tilize_pack_src_format = _llk_pack_fast_tilize_pack_src_format_<is_fp32_dest_acc_en>(use_32bit_dest, pack_src_format);
             if (fast_tilize_pack_src_format != pack_src_format)
@@ -270,17 +270,18 @@ inline void _llk_pack_fast_tilize_init_(
  * @param narrow_tile: True if the tile occupies fewer than the full set of packer interfaces.
  * @param pack_src_format: Packer input format to restore (the same value passed to @ref _llk_pack_fast_tilize_init_).
  * @param use_32bit_dest: The same value passed to @ref _llk_pack_fast_tilize_init_.
- * @note Call @ref _llk_pack_fast_tilize_init_ before this function.
+ * @note Call @ref _llk_pack_fast_tilize_init_ before this function. pack_src_format and use_32bit_dest have no
+ *       defaults (here or in the init) so that the restore always sees the values the init switched on.
  */
 template <DstSync Dst, bool is_fp32_dest_acc_en>
 inline void _llk_pack_fast_tilize_uninit_(
     const std::uint32_t pack_dst_format,
-    const std::uint32_t face_r_dim      = FACE_R_DIM,
-    const std::uint32_t num_faces       = 4,
-    const bool partial_face             = false,
-    const bool narrow_tile              = false,
-    const std::uint32_t pack_src_format = to_underlying(DataFormat::Float16_b),
-    const std::uint32_t use_32bit_dest  = 0)
+    const std::uint32_t face_r_dim,
+    const std::uint32_t num_faces,
+    const bool partial_face,
+    const bool narrow_tile,
+    const std::uint32_t pack_src_format,
+    const std::uint32_t use_32bit_dest)
 {
     TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::PACK);
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");

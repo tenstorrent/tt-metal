@@ -26,7 +26,7 @@ from helpers.test_variant_parameters import (
 )
 from helpers.tile_constants import get_tile_params
 from helpers.tilize_untilize import tilize_block
-from helpers.utils import assert_exact_widening, fp32_bits_as_int32, passed_test
+from helpers.utils import assert_exact_widening, passed_test
 
 
 def generate_input_dimensions(max_size: int) -> list[tuple[int, int]]:
@@ -102,6 +102,19 @@ def test_fast_tilize_bf16_to_fp32_exact(
     golden_tensor, res_tensor = _run_fast_tilize(formats, dest_acc, dimensions)
 
     assert_exact_widening(golden_tensor, res_tensor)
+
+
+# Float16_b -> Bfp4_b under fp32_dest_acc_en: the Bfp4_b output gets a Float32
+# pack_src, so the fast tilize init switches its packer input to Float16_b too.
+@skip_for_blackhole
+@pytest.mark.parametrize("dimensions", [(1, 1), (1, 2), (2, 3), (1, 5)])
+def test_fast_tilize_bf16_to_bfp4_b_dest_acc(dimensions):
+    formats = InputOutputFormat(DataFormat.Float16_b, DataFormat.Bfp4_b)
+    golden_tensor, res_tensor = _run_fast_tilize(
+        formats, DestAccumulation.Yes, dimensions
+    )
+
+    assert passed_test(golden_tensor, res_tensor, formats.output_format)
 
 
 def _run_fast_tilize(formats, dest_acc, dimensions):
@@ -189,6 +202,14 @@ def test_fast_tilize_uninit_then_normal_pack(tile_dimensions, width):
         tile_dimensions=tile_dimensions,
     )
     assert tile_cnt_A == width and tile_cnt_B == width
+    # set bit 0 of every Float32 datum of buffer B so its low 16 bits are never
+    # all zero, or the check could not tell a Float16_b packer input from a
+    # Float32 one (the golden below is built from this patched tensor)
+    src_B = (
+        (src_B.to(torch.float32).contiguous().view(torch.int32) | 1)
+        .view(torch.float32)
+        .clone()
+    )
 
     fast_tilize_golden = (
         tilize_block(
@@ -203,10 +224,6 @@ def test_fast_tilize_uninit_then_normal_pack(tile_dimensions, width):
     )
     # phase 2 copies the Float32 tiles of buffer B as they are
     normal_pack_golden = src_B.flatten().to(format_dict[formats.output])
-    # every datum has bits set in its low 16 bits, or the check could not tell a
-    # Float16_b packer input from a Float32 one
-    low_halves = fp32_bits_as_int32(normal_pack_golden) & 0xFFFF
-    assert bool((low_halves != 0).all())
 
     stimuli_kwargs = {}
     if tiny:
