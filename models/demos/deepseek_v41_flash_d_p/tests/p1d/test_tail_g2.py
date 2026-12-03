@@ -529,7 +529,7 @@ def _resume_probe(PT, model, stash_rows, cs_rows, tail, m, attns, cs_tensor, res
             tok=tok, row=row, plan=plan, wall=wall, taps=stash_rows(n)[0], cs=cs_rows(), tap_n=m.tap_n.get(USER)
         )
 
-    out, good = {}, True
+    out, good, warmed = {}, True, set()
     for n in NS:
         tokens = torch.randint(100, 120000, (n,), generator=torch.Generator().manual_seed(1357 + n), dtype=torch.int64)
         st = model.new_state(seq)
@@ -542,10 +542,23 @@ def _resume_probe(PT, model, stash_rows, cs_rows, tail, m, attns, cs_tensor, res
                 st = model.new_state(seq)
                 run(st, tokens, h)  # (the prefix: P's own rings hold every layer's [h - 128, h) after it)
                 if arm == "noB":
-                    for i in model.decoder:  # (the decoder layers' carry not restored: their windows cut at h)
-                        st.window[i].truncate(h)
+                    # (the decoder layers' carry not restored: [h - 128, h) marked skipped -> carry_class 0 at h, their windows cut there.
+                    # g2r_a's truncate(h) was undone by begin_chunk's _window_policy (truncate(None) for a ready carry): B == noB)
+                    for i in model.decoder:
+                        st.window[i].skip(h - 128, h)
                 monkeypatch.setenv("PONE_TAIL_RESUME_B", "1")
                 try:
+                    if (
+                        not mock and f"{arm}/{n - h}" not in warmed
+                    ):  # (the first resume of a shape compiles: a discarded warm pass)
+                        st_w = model.new_state(seq)
+                        run(st_w, tokens, h)
+                        if arm == "noB":
+                            for i in model.decoder:
+                                st_w.window[i].skip(h - 128, h)
+                        run(st_w, tokens, n, start=h, carry_from=h)
+                        st_w.free()
+                        warmed.add(f"{arm}/{n - h}")
                     got[arm] = run(st, tokens, n, start=h, carry_from=h)
                 except ValueError as e:
                     got[arm] = dict(error=str(e)[:300])
@@ -568,6 +581,9 @@ def _resume_probe(PT, model, stash_rows, cs_rows, tail, m, attns, cs_tensor, res
                         tap_n=r["tap_n"],
                     )
                 rec[arm] = d
+            if not mock and "row" in got.get("B", {}) and "row" in got.get("noB", {}):
+                rec["B_vs_noB_logits_pcc"] = round(_pcc(got["B"]["row"], got["noB"]["row"]), 6)
+                rec["B_vs_noB_logits_bit_equal"] = bool(torch.equal(got["B"]["row"], got["noB"]["row"]))
             if not mock:
                 b = rec.get("B", {})
                 rec["ok"] = "error" not in b and b.get("logits_pcc", 0) >= RESUME_PCC and b.get("tap_n") == n
