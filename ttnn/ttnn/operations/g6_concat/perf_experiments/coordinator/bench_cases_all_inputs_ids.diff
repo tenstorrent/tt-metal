@@ -1,0 +1,17 @@
+129a130,145
+> # Perf 1 (coordinator): every INPUTS entry also gets an id <qw|flux|pan><idx> ("Qwen 28" -> qw28), so each
+> # production scenario of the A/B can be benched by BENCH_CASES. Ids already above keep their meaning.
+> def _all_inputs_ids():
+>     prefix = {"Qwen": "qw", "FLUX": "flux", "Panoptic": "pan"}
+>     text = (Path(__file__).resolve().parents[4] / "eval" / "golden_tests" / OP / "feature_spec.py").read_text()
+>     for match in re.finditer(r"^\s*# (\w+) (\d+)(?: \(same per-device call as (.*)\))?$", text, re.M):
+>         names = [f"{match.group(1)} {match.group(2)}"] + (match.group(3).split(", ") if match.group(3) else [])
+>         for name in names:
+>             model, idx = name.split()
+>             if model in prefix:
+>                 CASES.setdefault(f"{prefix[model]}{idx}", name)
+>
+>
+> _all_inputs_ids()
+>
+>

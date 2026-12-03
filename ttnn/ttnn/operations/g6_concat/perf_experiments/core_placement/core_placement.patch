@@ -1,0 +1,66 @@
+--- a/ttnn/ttnn/operations/g6_concat/g6_concat_program_descriptor.py	2026-11-28 12:10:04.794546440 -0500
++++ b/ttnn/ttnn/operations/g6_concat/g6_concat_program_descriptor.py	2026-11-28 14:16:36.541542013 -0500
+@@ -3,7 +3,7 @@
+ 
+ """Plan and ProgramDescriptor of g6_concat (op_design.md: Blocking Model, Work Distribution).
+ 
+-The output is split by page: core i of the row-major core order owns a contiguous output page range
++The output is split by page: core i of the placement order (_core_assignment) owns a contiguous output page range
+ and walks it in blocks of block_pages pages. A reader fills cb_output_pages (page_copy: one input
+ page per output page; page_copy_row_major: the same with page = stick; row_gather: row-range reads
+ assembled in place) and the shared writer stores the block. No compute kernel: values never pass
+@@ -32,8 +32,17 @@
+ # A tile row with v valid rows, v <= TRIM_ROWS_MAX, moves only rows [0, v). bfloat8_b keeps its
+ # exponents in a page header, so its pages always move whole.
+ TRIM_ROWS_MAX = {ttnn.bfloat16: 16, ttnn.float32: 16, ttnn.bfloat8_b: 0}
+-# Cores used: None = the whole compute grid; an int caps the row-major core count.
++# Cores used: None = the whole compute grid; an int caps the core count (taken in the placement order).
+ MAX_CORES = None
++# Placement order of the cores that own consecutive output-page ranges: a program of at most this many
++# grid columns of cores (N <= COLUMN_MAJOR_MAX_COLUMNS * grid.y) fills whole columns (column-major,
++# split_work_to_cores(row_wise=False)); a larger one stays row-major. Measured on Blackhole (11x10, profiled
++# DEVICE KERNEL DURATION): the cores of one or two columns start within ~110 cycles of each other on the
++# profiler clock, one row spreads ~460-510 (qw157 1,167 -> 902 ns, qw104 1,319 -> 1,096, qw103 1,544 -> 1,430);
++# column-major at 24..96 cores stacks DRAM traffic on few columns and loses (qw116 64 cores +8%, qw123 +5%,
++# qw91 +6%), and at 110 cores it is mixed (qw117 -5%, qw74 +4%, qw80 +3%). Most of the small-N gain is the
++# per-core timer offset of the profiler clock, not wall time (perf_experiments/core_placement).
++COLUMN_MAJOR_MAX_COLUMNS = 2
+ # Largest NoC transfer of a whole page in the page reader and the writer. A larger page moves as
+ # transfers of this size, swept piece-major over the block so consecutive transfers rotate DRAM
+ # banks (kernels/g6_concat_page_sweep.hpp). On p1 (fp32, 4096 B pages, DRAM-bound mixed read/write)
+@@ -59,6 +68,7 @@
+         OUTPUT_PAGES_DEPTH,
+         trim,
+         MAX_CORES,
++        COLUMN_MAJOR_MAX_COLUMNS,
+         TRANSFER_BYTES_MAX,
+         BANK_STAGGER,
+         READ_TRIDS,
+@@ -204,17 +214,20 @@
+ def _core_assignment(device, num_out_pages):
+     grid = device.compute_with_storage_grid_size()
+     grid_cores = grid.x * grid.y
+-    if MAX_CORES is None or MAX_CORES >= grid_cores:
+-        split = ttnn.split_work_to_cores(grid, num_out_pages, row_wise=True)
++    cap = grid_cores if MAX_CORES is None else min(MAX_CORES, grid_cores)
++    row_wise = min(num_out_pages, cap) > COLUMN_MAJOR_MAX_COLUMNS * grid.y
++    if cap == grid_cores:
++        split = ttnn.split_work_to_cores(grid, num_out_pages, row_wise=row_wise)
+     else:
+-        allowed = ttnn.num_cores_to_corerangeset(MAX_CORES, grid, row_wise=True)
+-        split = ttnn.split_work_to_cores(allowed, num_out_pages, row_wise=True)
++        allowed = ttnn.num_cores_to_corerangeset(cap, grid, row_wise=row_wise)
++        split = ttnn.split_work_to_cores(allowed, num_out_pages, row_wise=row_wise)
+     num_cores, all_cores, group_1, group_2, pages_g1, pages_g2 = split
+-    cores = [(c, pages_g1) for c in ttnn.corerange_to_cores(group_1, row_wise=True)]
++    cores = [(c, pages_g1) for c in ttnn.corerange_to_cores(group_1, row_wise=row_wise)]
+     if pages_g2 > 0:
+-        cores += [(c, pages_g2) for c in ttnn.corerange_to_cores(group_2, row_wise=True)]
++        cores += [(c, pages_g2) for c in ttnn.corerange_to_cores(group_2, row_wise=row_wise)]
+     assert len(cores) == num_cores
+-    assert [(c.y, c.x) for c, _ in cores] == sorted((c.y, c.x) for c, _ in cores), "cores must be row-major"
++    key = (lambda c: (c.y, c.x)) if row_wise else (lambda c: (c.x, c.y))
++    assert [key(c) for c, _ in cores] == sorted(key(c) for c, _ in cores), "cores must follow the placement order"
+     core_work = []
+     start = 0
+     for core, pages in cores:

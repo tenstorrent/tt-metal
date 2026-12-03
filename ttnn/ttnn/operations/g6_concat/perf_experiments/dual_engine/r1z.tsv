@@ -1,0 +1,1 @@
+de_qw157_dual_z	BENCH_CASES=qw157 BENCH_OP_DIR=ttnn/ttnn/operations/g6_concat/perf_experiments/dual_engine/dual BENCH_KNOBS=DEVICE_ZONES=True	PASS	ok=1	n=11 cores=8 median=1211.0 min=1142 max=1306 BRISC=1153 NCRISC=1134	/localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/generated/profiler/reports/2026_11_28_12_52_53/ops_perf_results_2026_11_28_12_52_53.csv
