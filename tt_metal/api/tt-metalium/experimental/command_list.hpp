@@ -12,17 +12,11 @@
 
 #include <tt-metalium/experimental/metal2_host_api/advanced_options.hpp>
 #include <tt-metalium/experimental/metal2_host_api/prefetcher_pipe_parameter.hpp>
-#include <tt-metalium/experimental/tensor_prefetcher.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/workload/utils/table.hpp>
-#include <tt_stl/optional_reference.hpp>
 #include <tt_stl/strong_type.hpp>
 
-namespace tt::tt_metal {
-
-class CommandListBuilder;
-
-namespace experimental {
+namespace tt::tt_metal::experimental {
 
 using CmdListPrefetcherPipeArgName = ttsl::StrongType<std::string, struct CmdListPrefetcherPipeArgNameTag>;
 
@@ -56,24 +50,4 @@ struct CmdListAdvancedArgPatch {
     Table<CmdListPrefetcherPipeArgName, PrefetcherPipeArgument> prefetcher_pipe_args;
 };
 
-// Record one prefetch request into `builder` without sending it. Takes the same arguments and has the same
-// preconditions as QueueTensorPrefetcherRequest, and serializes the request now. Every EnqueueCommandList of a
-// built list re-queues the recorded requests, in the order they were recorded, before it enqueues the list's
-// workloads.
-//
-// A list replays only these requests. WaitForCqOnTensorPrefetcher cannot be recorded: it takes effect when
-// called, so data the requests read, including a group selector's mask, must be written and fenced before the
-// replay.
-//
-// Built lists can be replayed only while the prefetcher that was active here is still running. Keep the
-// tensors alive until it stops, and the pipes alive until it stops or until CommandList::update_args() replaces
-// them through a PrefetcherPipe parameter.
-void AddTensorPrefetcherRequest(
-    CommandListBuilder& builder,
-    const std::vector<std::reference_wrapper<const PrefetcherPipe>>& prefetcher_pipes,
-    ttsl::optional_reference<const distributed::MeshCoordinateRangeSet> device_subset,
-    const std::vector<TensorPrefetcherInput>& input_tensors);
-
-}  // namespace experimental
-
-}  // namespace tt::tt_metal
+}  // namespace tt::tt_metal::experimental
