@@ -332,7 +332,7 @@ def test_point_to_point_optional_intermediate(mesh_device):
 
 @pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}], indirect=True)
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
-def test_point_to_point_rejects_intermediate_with_input_layout(mesh_device):
+def test_point_to_point_rejects_intermediate_with_input_layout(mesh_device, expect_error):
     shape, coords = ((1, 1, 32, 32), ((0, 0), (0, 1)))
     devices = prod(list(mesh_device.shape))
     multi_device_shape = tuple(s * (devices if i == 0 else 1) for i, s in enumerate(shape))
@@ -352,7 +352,7 @@ def test_point_to_point_rejects_intermediate_with_input_layout(mesh_device):
         device=mesh_device,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
-    with pytest.raises(RuntimeError, match="Intermediate tensor spec"):
+    with expect_error(RuntimeError, "Intermediate tensor spec"):
         ttnn.point_to_point(
             input_tensor, coord0, coord1, topology=ttnn.Topology.Linear, intermediate_tensor=stale_intermediate
         )
