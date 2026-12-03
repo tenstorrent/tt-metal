@@ -99,6 +99,27 @@ void kernel_main() {
             volatile tt_l1_ptr float* const state_i =
                 reinterpret_cast<volatile tt_l1_ptr float*>(state_i_l1);
 
+            // ── Bit-reverse load (Phase 5a: 10-bit within tile) ─────────
+            // The scatter/gather pattern below implements Cooley-Tukey DIT,
+            // which requires the input to be in bit-reversed order to
+            // produce natural-order output.  Here we bit-reverse within
+            // each 1024-element tile.  Phase 5b will extend this to a
+            // full LOG2_N-bit reversal spanning NUM_TILES.
+            for (uint32_t k = 0; k < kTileElems; ++k) {
+                uint32_t br = 0;
+                for (uint32_t b = 0; b < 10u; ++b) {
+                    br = (br << 1) | ((k >> b) & 1u);
+                }
+                if (k < br) {
+                    float tr = state_r[k];
+                    state_r[k] = state_r[br];
+                    state_r[br] = tr;
+                    float ti = state_i[k];
+                    state_i[k] = state_i[br];
+                    state_i[br] = ti;
+                }
+            }
+
             // ── In-tile Stockham stages 0..IN_TILE_STAGES-1 ────────────
             for (uint32_t s = 0; s < IN_TILE_STAGES; ++s) {
                 const uint32_t stride = 1u << s;
