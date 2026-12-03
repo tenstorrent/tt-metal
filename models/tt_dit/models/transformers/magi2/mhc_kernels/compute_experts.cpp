@@ -34,6 +34,9 @@ namespace ckernel::sfpu {
 template <int ITERATIONS, int MODE>
 inline void calculate_swiglu_oai_lean(const uint gate_tile_idx, const uint up_tile_idx, const uint out_tile_idx) {
     constexpr uint dst_tile_size = 32;
+#if EX_ACTUNROLL  // a40: the 8 rows of a face unrolled (same instructions per row)
+#pragma GCC unroll 8
+#endif
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat gate = sfpi::dst_reg[gate_tile_idx * dst_tile_size];
         sfpi::vFloat up = sfpi::dst_reg[up_tile_idx * dst_tile_size];

@@ -74,6 +74,7 @@ CFG = {
     # a40 GRP = G > 1: the cores running pieces of one expert (up to G per group) read each weight block once per
     # group and all-gather it over the NoC (experts_grp.hpp; needs dnw 1); same data, bit-identical rows
     "grp": int(os.environ.get("MAGI2_EXPK_GRP", "0")),
+    "actunroll": int(os.environ.get("MAGI2_EXPK_ACTUNROLL", "0")),  # a40: SwiGLU row loop unrolled (same values)
     "noact": 0,  # diagnostic only: 1 skips the activation (wrong results), to time the SFPU's share
     # diagnostics only (wrong results): bit 1 no weight reads, 2 no matmuls / activation, 4 plan only (no units)
     "diag": int(os.environ.get("MAGI2_EXPK_DIAG", "0")),
@@ -167,7 +168,7 @@ def routed_experts(x_rm: ttnn.Tensor, x_row_index: ttnn.Tensor, counts: ttnn.Ten
     lp = () if (gu.dtype, fidelity) == (ttnn.bfloat16, ttnn.MathFidelity.HiFi4) else (str(gu.dtype), str(fidelity))
     key = (id(device), groups, n, d, inter, nb, mt_max, x_rm.shape[0], xrows, wcost, il, c["noact"], c["diag"],
            c["stamp"], c["act"], c["rowmop"], c["wbuf"], c["rot"], c["jrot"], c["scatter"], c["dnw"], c["actmath"], c["wauto"], c["gallop"], c["inval"], c["fence"], c["dzero"], _layouts(io))  # fmt: skip
-    key += lp + (("duo",) if c["duo"] else ()) + (("sfpsem",) if c["sfpsem"] else ()) + (("grp", c["grp"]) if c["grp"] > 1 else ())  # fmt: skip
+    key += lp + (("duo",) if c["duo"] else ()) + (("sfpsem",) if c["sfpsem"] else ()) + (("grp", c["grp"]) if c["grp"] > 1 else ()) + (("actunroll",) if c["actunroll"] else ())  # fmt: skip
     kernels, cbs, phash, sems = _PROGRAMS.get(key) or _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost,
                                                               il, c, fidelity)  # fmt: skip
     xy = _xy_table(x_rm.device()) if c["grp"] > 1 else []
@@ -504,7 +505,7 @@ def _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il, c, fideli
         ("EX_ROT", str(c["rot"])), ("EX_JROT", str(c["jrot"])), ("EX_DNW", str(c["dnw"])),
         ("EX_ACTMATH", str(c["actmath"])), ("EX_WAUTO", str(c["wauto"])), ("EX_GALLOP", str(c["gallop"])), ("EX_INVAL", str(c["inval"])), ("EX_FENCE", str(c["fence"])),
         ("EX_DZERO", str(c["dzero"])), ("EX_DUO", str(int(bool(c["duo"])))), ("EX_SFPSEM", str(c["sfpsem"])),
-        ("EX_GRP", str(c["grp"] if c["grp"] > 1 else 0)),
+        ("EX_GRP", str(c["grp"] if c["grp"] > 1 else 0)), ("EX_ACTUNROLL", str(c["actunroll"])),
     ]  # fmt: skip
     sems, reader_rt, writer_rt = [], ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     grp = c["grp"] if c["grp"] > 1 else 0
