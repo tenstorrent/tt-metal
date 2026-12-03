@@ -63,6 +63,11 @@ SLABS_OFF = os.environ.get("PONE_P_SLABS_OFF", "0") == "1"
 # pone Z5 on device: SharedCompressRope (rel7's compressed-layer rows at r j, one strided page copy) == CompressRope (P's own table)
 CROPE = os.environ.get("PSTORE_CROPE", "0") == "1"
 RTAG = "pstore-runB"  # (run B's request tag: the switch halos it saves load only for a bind with the same tag)
+# the 1024 lane (perf-trace 22:35Z, P_SIZES=5120,1024 sharing one store): a second BlockKeyCache of the OTHER grid attached last (so
+# the active one until a bind picks), the store's id tables for both sizes, every bind with size=CHUNK; gate: P's run B reads CHUNK's
+# cache (the KBLOCK checks) and the other one is never written (needs PSTORE_KEYBLOCK=1; run it with PSTORE_CHUNK=1024)
+PERSIZE = os.environ.get("PSTORE_PERSIZE", "0") == "1"
+OTHER = 1024 if CHUNK == 5120 else 5120
 LBATCH = (
     os.environ.get("PONE_STORE_LOAD_BATCH", "0") == "1"
 )  # the ST-3 loads: load_all a set of PSTORE_LOAD_NL layers (default all)
@@ -86,7 +91,7 @@ TRACE = (
 CSRC = os.environ.get("PONE_STORE_CARRY_SRC") or "auto"
 ID = f"{'trace-' if TRACE else ''}L{'-'.join(map(str, LAYERS))}-{R_}x{C_}-{CHUNK}-n{NTOK}-{MODE}-{os.environ.get('PONE_STORE_KEYS', 'fp4')}"
 ID += {"snapshot": "-csnap", "auto": "-cauto", "select": "-csel"}.get(CSRC, "")
-ID += ("-view" if VIEW else "") + ("-kblock" if KBLOCK else "")
+ID += ("-view" if VIEW else "") + ("-kblock" if KBLOCK else "") + (f"-persize{OTHER}" if PERSIZE else "")
 PAD_ID = 0xFFFFFFFF
 
 
@@ -548,7 +553,13 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         f"PSTORE {ID}: P loaded in {time.time() - t0:.1f} s; settings STORE default {settings.table['STORE'].default}"
     )
     d = _D(mesh_device)
-    store = PS.PagedPStore(d, chunk_sizes=(CHUNK,))  # (persistent id tables: before any capture)
+    store = PS.PagedPStore(
+        d, chunk_sizes=(CHUNK, OTHER) if PERSIZE else (CHUNK,)
+    )  # (persistent id tables: before any capture)
+    if PERSIZE:  # (every bind of this test is run B's size: as the backend's bind(size=) of the request's lane)
+        assert KBLOCK, "PSTORE_PERSIZE=1 needs PSTORE_KEYBLOCK=1"
+        _bind0 = store.bind
+        store.bind = lambda *a, **k: _bind0(*a, **dict(k, size=CHUNK))
     if CBATCH:  # (PONE_STORE_CARRY_BATCH: carry_all + its id tables, before warm builds their programs)
         store.attach_carry_batch(LAYERS)
         res["carry_all_mib_per_chip"] = round(len(LAYERS) * 128 * 1024 / 2**20, 3)
@@ -598,6 +609,15 @@ def test_p_store(mesh_device, device_params, monkeypatch):
             kblock.warm_rebuild()
             if RBATCH:
                 kblock.warm_rebuild_all()
+    kb_other = None
+    if PERSIZE and kblock is not None:  # (the other lane's cache: built, warmed as the backend does, attached last)
+        kb_other = PVB.BlockKeyCache(store, OTHER, MAXSEQ, sizes=(OTHER,))
+        kb_other.warm()
+        if REBUILD or RINGLOAD:
+            kb_other.set_gathers(lambda t: pccl2.all_gather(t, 2, TP2), lambda t: pccl2.all_gather(t, 2, SP2))
+            kb_other.warm_rebuild()
+            if RBATCH:
+                kb_other.warm_rebuild_all()
     kcache = None
     if os.environ.get("PONE_KEYVIEW", "cache") == "cache" and d.index_owner:
         # (the key view cache, F-S10: its buffers and every program (appends per chunk size, the load per user) before any capture)
@@ -665,6 +685,12 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     store.attach_key_block(
         kblock
     )  # (run B's key writes place rel7's keys in P's block layout; INDEX_K_SOURCE=store reads it)
+    other_pre = None
+    if kb_other is not None:
+        store.attach_key_block(kb_other)
+        res["persize"] = dict(grids=sorted(store.key_blocks), active_after_attach=int(store.key_block.S))
+        if MODE != "mock":  # (the other grid's cache as it is now (warm wrote nothing): compared at the end)
+            other_pre = {L: _dev(kb_other.view(L), mrow, 0).nan_to_num() for L in kb_other.buf}
     shalo = None
     if SWITCH:  # (one slot a user: U x rows users, every layer P computes; persistent + warmed before any capture)
         from models.demos.blackhole.deepseek_v41_flash.tt.p_views import SwitchHalos
@@ -1166,6 +1192,9 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         "store"
     ]
     logger.info(f"PSTORE {ID}: run B done ({res['run_b_s']} s), store {res['store']}")
+    if kb_other is not None:  # (run B's bind(size=CHUNK) made CHUNK's cache the active one: its writes, key_block_view)
+        res["persize"]["active_after_run_b"] = int(store.key_block.S)
+        assert store.key_block is kblock, res["persize"]
     if MODE == "mock":
         logger.info(f"PSTORE_RESULT {ID}: BUILD_OK (mock: every program of P + the store built and enqueued)")
         json.dump(res, open(os.path.join(OUT, f"pstore_{ID}.json"), "w"), indent=1)
@@ -1516,6 +1545,11 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         ok &= res["p_out_b_vs_a"]["pcc_min"] >= float(os.environ.get("PSTORE_VIEW_PCC", "0.95"))
     if TRACE:
         ok &= res["trace"]["leaks"] == 0 and not res["trace"]["replay_errors"]
+    if other_pre is not None:  # (the other grid's cache: no write in the whole test (every bind is CHUNK's))
+        res["persize"]["other_untouched"] = all(
+            torch.equal(_dev(kb_other.view(L), mrow, 0).nan_to_num(), v) for L, v in other_pre.items()
+        )
+        ok &= res["persize"]["other_untouched"]
     res["ok"] = bool(ok)
     json.dump(res, open(os.path.join(OUT, f"pstore_{ID}.json"), "w"), indent=1, default=str)
     logger.info(f"PSTORE_RESULT {ID}: ok={ok} {json.dumps(res, default=str)}")
@@ -1527,6 +1561,8 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     if kblock is not None:
         store.attach_key_block(None)
         kblock.free()
+    if kb_other is not None:
+        kb_other.free()
     if shalo is not None:
         store.attach_switch_halos(None)
         shalo.free()

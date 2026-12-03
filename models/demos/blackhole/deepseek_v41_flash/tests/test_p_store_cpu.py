@@ -1973,6 +1973,121 @@ def test_block_key_cache_rebuild_all_equal_rebuild(fk, monkeypatch, h, pieces, c
             assert torch.equal(got[rows], w[rows]), (L, k)
 
 
+def _two_size_store(fk, monkeypatch, sizes, both=True):
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+
+    all_gather = _fake_views(fk, monkeypatch)
+    d = _dmodel(fk, 2, True, max_ctx=8192, head_pos=1024)
+    st = PS.PagedPStore(d, chunk_sizes=(1024, 5120))
+    kbs = {}
+    for S in sizes:
+        kb = PV.BlockKeyCache(st, S, 10240)
+        kb.set_gathers(lambda t: all_gather(t, 2, 1), _fake_bcast_sp(fk))
+        kb.warm()
+        kb.warm_rebuild()
+        st.attach_key_block(kb)
+        kbs[S] = kb
+    return st, kbs
+
+
+def _key_request(fk, st, b, S, n_tok, h=0, size=None, tag=None):
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+    store_api.install(st)
+    st.bind(b, None, h, n_tok, size=size, tag=tag)
+    for lo in range(h, n_tok, S):
+        hi = min(lo + S, n_tok)
+        st.chunk(lo, hi, S)
+        for L in (2, 8, 14, 20):
+            r = PS.SRC_RATIO[L]
+            t = _rep(fk, _key_rows(L, lo, hi, S, r), [1, 1, S // r, 128])
+            store_api.publish(("keys", L), t, lo, hi)
+            fk.deallocate(t)
+    st.finish()
+    store_api.install(None)
+
+
+def test_per_size_block_key_caches(fk, monkeypatch):
+    """perf-trace 22:35Z (the 1024 lane: P_SIZES=5120,1024 sharing one store): a BlockKeyCache a P chunk grid; bind(size=S) makes S's the
+    active one: a size-S request's key writes land in S's cache only, == a store with only that cache; key_block_view reads it;
+    the other size's cache is untouched; bind without size (two caches) and a chunk of the other size are refused"""
+    monkeypatch.setenv("DS41_STORE", "paged")
+    monkeypatch.setenv("PONE_STORE_KEYS", "bf16")
+    monkeypatch.setenv("PONE_STORE_IDS_DATA", "1")
+    b, n_tok = 5, 4 * 1024 + 512
+    st, kbs = _two_size_store(fk, monkeypatch, (5120, 1024))
+    snap5 = {L: {k: v.clone() for k, v in kbs[5120].view(L).d.items()} for L in kbs[5120].buf}
+    _key_request(fk, st, b, 1024, n_tok, size=1024, tag="a")
+    ref, kref = _two_size_store(fk, monkeypatch, (1024,))
+    _key_request(fk, ref, b, 1024, n_tok)
+    for L in kbs[1024].buf:
+        for k in kbs[1024].view(L).d:
+            assert torch.equal(kbs[1024].view(L).d[k], kref[1024].view(L).d[k]), (L, k)
+            assert torch.equal(kbs[5120].view(L).d[k], snap5[L][k]), (L, k)  # (the other grid's cache: untouched)
+    st.bind(b, None, 0, 2 * 5120, size=1024)
+    assert all(st.key_block_view(L) is kbs[1024].view(L) for L in kbs[1024].buf)
+    with pytest.raises(AssertionError, match="grid 1024"):
+        st.chunk(0, 5120, 5120)
+    st.finish()
+    st.bind(b, None, 0, 5120, size=5120)
+    assert all(st.key_block_view(L) is kbs[5120].view(L) for L in kbs[5120].buf)
+    st.finish()
+    with pytest.raises(AssertionError, match="size is required"):
+        st.bind(b, None, 0, n_tok)
+    assert st.binding is None
+    with pytest.raises(AssertionError, match="no BlockKeyCache of grid 2048"):
+        st.bind(b, None, 0, n_tok, size=2048)
+    assert st.binding is None
+    # (a 5120 request after the 1024 one: its keys in the 5120 cache == a 5120-only store)
+    _key_request(fk, st, b, 5120, 5120 + 2560, size=5120)
+    ref5, k5 = _two_size_store(fk, monkeypatch, (5120,))
+    _key_request(fk, ref5, b, 5120, 5120 + 2560)
+    for L in kbs[5120].buf:
+        for k in kbs[5120].view(L).d:
+            assert torch.equal(kbs[5120].view(L).d[k], k5[5120].view(L).d[k]), (L, k)
+    # (resume_ok, asked before the request's bind: every grid's cache needs its gathers, not just the last bound size's (5120 here))
+    monkeypatch.setenv("PONE_STORE_RESUME", "1")
+    st.kv_cache = types.SimpleNamespace(_bcast=object())
+    assert st.resume_ok()
+    kbs[1024]._g_sp = None
+    assert not st.resume_ok()
+
+
+@pytest.mark.parametrize("batch", ["0", "1"])
+def test_per_size_rebuild_at_bind(fk, monkeypatch, batch):
+    """a 1024-lane resume at h (bind(write_from = h, size=1024)): only the 1024 cache is rebuilt, its rows of entries < h / r == what the
+    cold 1024 request's appends wrote (per owner or batched: PONE_STORE_REBUILD_BATCH); the 5120 cache untouched"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+
+    monkeypatch.setenv("DS41_STORE", "paged")
+    monkeypatch.setenv("PONE_STORE_KEYS", "bf16")
+    monkeypatch.setenv("PONE_STORE_REBUILD_BATCH", batch)
+    monkeypatch.setattr(PS, "copy_multi", _fake_copy_multi(fk))
+    b, n_tok, h = 5, 4 * 1024 + 512, 2048
+    # (5120 attached last: the active one until a bind picks 1024)
+    st, kbs = _two_size_store(fk, monkeypatch, (1024, 5120))
+    kbs[1024].warm_rebuild_all()
+    _key_request(fk, st, b, 1024, n_tok, size=1024)
+    want = {L: {k: v.clone() for k, v in kbs[1024].view(L).d.items()} for L in kbs[1024].buf}
+    snap5 = {L: {k: v.clone() for k, v in kbs[5120].view(L).d.items()} for L in kbs[5120].buf}
+    for L in kbs[1024].buf:
+        for k in kbs[1024].view(L).d:
+            kbs[1024].view(L).d[k].fill_(SENT)
+    st.bind(b, None, h, n_tok, size=1024)
+    st.finish()
+    for L in kbs[1024].buf:
+        r = PS.SRC_RATIO[L]
+        q, row = PV.block_rows(torch.arange(h // r), 1024, ROWS, r)
+        for k in kbs[1024].view(L).d:
+            got, w = kbs[1024].view(L).d[k].reshape(-1, 128), want[L][k].reshape(-1, 128)
+            rows = row[q == k[0]]
+            assert torch.equal(got[rows], w[rows]), (L, k)
+            assert torch.equal(kbs[5120].view(L).d[k], snap5[L][k]), (L, k)
+
+
 def test_bind_at_h_rebuilds_views_and_resume_gate(fk, monkeypatch):
     """bind(write_from = h > 0) rebuilds every attached view before P's first chunk; resume_ok() needs both read views with their
     gathers set and PONE_STORE_RESUME=1 (P's ST-3 / tail state pending)"""

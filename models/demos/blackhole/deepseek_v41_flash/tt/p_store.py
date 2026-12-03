@@ -510,7 +510,9 @@ class PagedPStore(Store):
         self._sel_cur = None
         self.key_cache = None  # (PONE_KEYVIEW=cache: attach_key_cache)
         self.kv_cache = None  # (D1 (a): attach_kv_cache)
-        self.key_block = None  # (ST2-P3: attach_key_block)
+        # (ST2-P3: attach_key_block; several P sizes (perf-trace 22:35Z: the 1024 lane beside the 5120 one): one BlockKeyCache a
+        # chunk grid in key_blocks, key_block = the bound request's size's)
+        self.key_block, self.key_blocks = None, {}
         self.ring_loader = None  # (ST-3: attach_ring_loader)
         self.switch_halos = None  # (exact user switches: attach_switch_halos)
         self.carry_layers, self.carry_all, self._zrow = None, None, None  # (PONE_STORE_CARRY_BATCH: attach_carry_batch)
@@ -620,9 +622,11 @@ class PagedPStore(Store):
             self.ttnn.deallocate(t)
 
     # ---- protocol
-    def bind(self, user, row=None, write_from=0, total=0, in_zone=False, tag=None):
+    def bind(self, user, row=None, write_from=0, total=0, in_zone=False, tag=None, size=None):
         """Admit / grow the user's pages to ``total`` + ``reserve`` tokens and upload the page table (once a request,
-        before P writes; rel7's decode reads the same table)."""
+        before P writes; rel7's decode reads the same table). ``size``: the request's P chunk grid (5120, 1024: P_SIZES lanes); with
+        BlockKeyCaches of several grids attached it picks the request's (its appends, its rebuild at h, key_block_view): a request runs
+        one size (M1); required then."""
         t0 = time.perf_counter()
         user = int(user)
         row = user // self.U if row is None else int(row)
@@ -630,6 +634,11 @@ class PagedPStore(Store):
             row == user // self.U
         ), f"ST-1 (spread mode): P writes the user's own mesh row ({user // self.U}), not {row}"
         b = super().bind(user, row, write_from, total, in_zone, tag)
+        try:
+            self._select_key_block(size)
+        except BaseException:
+            Store.finish(self)
+            raise
         if (
             int(write_from) == 0 and self.switch_halos is not None
         ):  # (a fresh request: the user's old switch halos are not its own)
@@ -692,11 +701,13 @@ class PagedPStore(Store):
         """Can P start a request at h > 0 from this store (an APC hit)? The store's side: both read views attached with their mesh
         gathers set (rebuild at bind). P's side still needs ST-3 (the window carry at h from rel7's rings) and the tail's carried
         compressor state: until those land this answers True only under PONE_STORE_RESUME=1 (apc's G1 experiments)."""
+        # (several P sizes: every grid's cache; resume_ok is asked before the request's bind)
+        kbs = list(self.key_blocks.values()) or [self.key_block]
         ready = (
             self.kv_cache is not None
             and self.key_block is not None
             and getattr(self.kv_cache, "_bcast", None) is not None
-            and getattr(self.key_block, "_g_sp", None) is not None
+            and all(getattr(kb, "_g_sp", None) is not None for kb in kbs)
         )
         return bool(ready and os.environ.get("PONE_STORE_RESUME", "0") == "1")
 
@@ -705,6 +716,8 @@ class PagedPStore(Store):
         Store.chunk(self, lo, hi, chunk_size)
         S = int(chunk_size)
         assert S in self.sizes, f"chunk size {S} has no id tables (store built for {self.sizes})"
+        kb_s = int(self.key_block.S) if len(self.key_blocks) > 1 else S
+        assert S == kb_s, f"a chunk of {S} under the BlockKeyCache of grid {kb_s}: bind(size=) the request's size"
         for r in (2, 1):
             self._lat_ids(r, S, lo, hi)
             self._key_ids(r, S, lo, hi)
@@ -1048,8 +1061,25 @@ class PagedPStore(Store):
 
     def attach_key_block(self, kb):
         """p_views.BlockKeyCache (ST2-P3, INDEX_K_SOURCE=store): every key write also places the chunk's tiles in P's block-cyclic
-        layout. None: off."""
+        layout. None: off (every size). Several P sizes (P_SIZES=5120,1024 sharing this store): attach one BlockKeyCache a chunk
+        grid (kb.S); a request's bind(size=S) makes S's the active one: its writes place the request's keys there (only there: the
+        other grid's cache holds another request's keys and is rebuilt at its next resume bind), key_block_view reads it. Each
+        cache is warmed (warm, warm_rebuild, warm_rebuild_all) before rel7's capture as before."""
+        if kb is None:
+            self.key_block, self.key_blocks = None, {}
+            return
+        self.key_blocks[int(kb.S)] = kb
         self.key_block = kb
+
+    def _select_key_block(self, size):
+        """bind's choice of the active BlockKeyCache (see attach_key_block)"""
+        if len(self.key_blocks) <= 1:
+            assert size is None or not self.key_blocks or int(size) in self.key_blocks, (size, sorted(self.key_blocks))
+            return
+        grids = sorted(self.key_blocks)
+        assert size is not None, f"bind: BlockKeyCaches of grids {grids} attached: the request's size is required"
+        assert int(size) in self.key_blocks, f"bind: no BlockKeyCache of grid {size} (attached: {grids})"
+        self.key_block = self.key_blocks[int(size)]
 
     def key_block_view(self, layer):
         assert self.key_block is not None, "key_block_view: no BlockKeyCache attached (attach_key_block)"

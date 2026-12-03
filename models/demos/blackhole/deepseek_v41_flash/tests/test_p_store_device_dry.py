@@ -751,6 +751,21 @@ ARMS = [
         ),
         id="g1z15-slabsoff",
     ),
+    # (the 1024 lane: P at chunk 1024 + a second (5120-grid) BlockKeyCache attached last, every bind size=1024; the g1z15 flags)
+    pytest.param(
+        dict(
+            _VK,
+            PSTORE_CHUNK="1024",
+            PSTORE_PERSIZE="1",
+            PONE_P_SLABS_OFF="1",
+            PSTORE_REBUILD="1",
+            PONE_STORE_REBUILD_BATCH="1",
+            PONE_STORE_CARRY_BATCH="1",
+            PONE_STORE_LOAD_BATCH="1",
+            **_RS,
+        ),
+        id="persize1024",
+    ),
     # (g1_traced2: the traced number on the composition's read path (views, block keys, ids as data, batched carries))
     pytest.param(
         dict(_VK, PONE_STORE_IDS_DATA="1", PONE_STORE_CARRY_BATCH="1", PSTORE_TRACED_LAT="1"),
@@ -785,6 +800,10 @@ def test_p_store_dry(dk, monkeypatch, tmp_path, env, mode):
         assert sorted(res["probe_new_program"]) == ["first", "second"]
         # (the per-layer carry diag; CBATCH: one final_carries, no per-layer diag, the guard's "carries" check covers it)
         assert len(res["carry_diag"]) == (0 if mod.CBATCH else len(mod.LAYERS)) and res["stand_in_outputs_alive"]
+    if mod.PERSIZE:  # (the other grid's cache attached last; run B's bind(size=CHUNK) picked CHUNK's)
+        ps = res["persize"]
+        assert ps["grids"] == sorted({mod.CHUNK, mod.OTHER}) and ps["active_after_attach"] == mod.OTHER, ps
+        assert ps["active_after_run_b"] == mod.CHUNK, ps
     if mode == "mock":
         assert gate is None and "latency_ms_per_chunk_pipelined" not in res
         return
@@ -812,6 +831,8 @@ def test_p_store_dry(dk, monkeypatch, tmp_path, env, mode):
             assert res["rebuild_stats"]["rebuild_key_pieces"] >= 1
     if mod.CROPE:
         assert sorted(res["crope_rows_equal"]) == ["1", "2"]
+    if mod.PERSIZE:
+        assert res["persize"]["other_untouched"] is True, res["persize"]
     if mod.SLABS_OFF:
         assert res.get("slabs_off_caches", "").endswith(f"/{len(srcs)}") and "state_alloc_mib_per_bank" in res, res.get(
             "slabs_off_caches"
