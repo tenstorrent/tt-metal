@@ -174,3 +174,28 @@ def test_view_failure_disables_the_check_not_the_run(monkeypatch):
     t.execute_trace(dev, tid)
     assert t.calls.count(("execute", 7)) == 2 and TO.summary()["disabled"] and TO.summary()["checks"] == 0
     assert sum("disabled" in str(x) for x in logs) == 1
+
+
+def test_kept_buffers_reported_not_counted_as_hazards(monkeypatch):
+    """a buffer allocated inside the capture and alive after it (a TRACE_SAFE leak) is reported as PONE_TRACE_KEPT with its op; at
+    the replays the allocator block that IS it is the trace's own memory, not a hazard; another block over the scratch still is
+    """
+    t, dev, logs = _FakeTtnn(), object(), []
+    monkeypatch.setenv("PONE_TRACE_OVERLAP", "log")
+    TO.install(t, log=logs.append)
+    tid = t.begin_trace_capture(dev)
+    t._graph += [
+        _op("ttnn::matmul"),
+        dict(_alloc(1000, 4096), stacking_level=1),
+        _free(1000),
+        _op("ttnn::zeros"),
+        dict(_alloc(1000, 1024), stacking_level=1),
+    ]
+    t.end_trace_capture(dev, tid)
+    assert any("PONE_TRACE_KEPT" in str(x) and "ttnn::zeros" in str(x) for x in logs)
+    t.blocks["DRAM"] = [(1000, 2024)]  # (the kept buffer itself)
+    t.execute_trace(dev, tid)
+    assert TO.summary()["overlaps"] == 0 and TO.summary()["kept"]["7"] == [("DRAM", 1000, 1024, "ttnn::zeros")]
+    t.blocks["DRAM"] = [(1000, 2024), (3000, 3100)]  # (+ a post-capture block over the scratch [1000, 5096))
+    t.execute_trace(dev, tid)
+    assert TO.summary()["overlaps"] == 1

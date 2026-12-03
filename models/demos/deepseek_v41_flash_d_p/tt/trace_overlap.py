@@ -76,6 +76,34 @@ def scratch_of(graph) -> list:
     return out
 
 
+def kept_of(graph) -> list:
+    """graph-capture nodes -> [{type, lo, hi, device, op}]: the buffers allocated inside the span and NOT freed in it (alive after
+    the capture: under TRACE_SAFE only the caller's outputs may be; anything else is a leak whose address a replay owns)
+    """
+    live = {}
+    for idx, node in enumerate(graph or ()):
+        if not isinstance(node, dict) or node.get("node_type") not in ("buffer_allocate", "buffer_deallocate"):
+            continue
+        p = node.get("params", {})
+        t = BUFFER_TYPES.get(str(p.get("buffer_type")))
+        if t is None:
+            continue
+        addr = int(p.get("address", 0))
+        key = (p.get("device_id"), t, addr)
+        if node["node_type"] == "buffer_allocate":
+            live[key] = (int(p.get("max_size_per_bank") or p.get("size") or 0), idx)
+        else:
+            live.pop(key, None)
+    out = []
+    for (dev, t, addr), (size, idx) in sorted(live.items(), key=lambda kv: (str(kv[0][1]), kv[0][2])):
+        if (t, addr) in {
+            (x["type"], x["lo"]) for x in out
+        }:  # (one entry per range: the mesh's devices allocate in lock-step)
+            continue
+        out.append(dict(type=t, lo=addr, hi=addr + size, device=dev, op=_op_of(graph, idx)))
+    return out
+
+
 def blocks_of(table, base: int = 0) -> list:
     """a memory view's block_table -> [(lo, hi)] of the allocated blocks, absolute (+ the allocator's base)"""
     out = []
@@ -174,6 +202,12 @@ def install(ttnn=None, log=print) -> bool:
                 _STATE["open"].pop()
                 graph = ttnn.graph.end_graph_capture()
                 _STATE["scratch"][(id(device), str(tid))] = scratch_of(graph)
+                kept = kept_of(graph)
+                _STATE.setdefault("kept", {})[(id(device), str(tid))] = kept
+                if kept:
+                    log(
+                        f"PONE_TRACE_KEPT trace {tid}: {len(kept)} buffer(s) allocated in the capture and alive after it: {kept[:12]}"
+                    )
 
     def execute_trace(device, tid, *a, **k):
         sc = _STATE["scratch"].get((id(device), str(tid)))
@@ -188,6 +222,11 @@ def install(ttnn=None, log=print) -> bool:
                 return execute(device, tid, *a, **k)
             _STATE["checks"] += 1
             hits = overlaps(sc, blocks)
+            own = {(x["type"], x["lo"], x["hi"]) for x in _STATE.get("kept", {}).get((id(device), str(tid)), ())}
+            if (
+                own
+            ):  # (a block that IS one of this capture's kept buffers: the trace's own memory, reported as PONE_TRACE_KEPT)
+                hits = [(sx, b) for sx, b in hits if (sx["type"], b[0], b[1]) not in own]
             if hits:
                 report(tid, sc, hits, log)
                 if mode() == "strict":
@@ -215,4 +254,9 @@ def summary() -> dict:
         overlaps=sum(r["n"] for r in _STATE["reports"]),
         probe=_STATE["probe"],
         disabled=_STATE.get("disabled"),
+        kept={
+            k[1]: [(x["type"], x["lo"], x["hi"] - x["lo"], x["op"]) for x in v]
+            for k, v in _STATE.get("kept", {}).items()
+            if v
+        },
     )

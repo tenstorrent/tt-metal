@@ -125,8 +125,11 @@ def test_pone_store_trace(mesh_device, device_params, monkeypatch):
                     [ttnn.to_torch(t).float().reshape(-1) for t in ttnn.get_device_tensors(getattr(o, nm))]
                 )
         pool, u = d.pool, user % d.U
+        # (only the slots put_carry writes (the carried layers'; ring slot = layer here): the others are never written, their bytes
+        # are whatever the allocation held, different per process [M st_lcmp1024f])
+        n_carried = min(P.n_layers, 20) if os.environ.get("DS41_DECODER_SKIP") == "decode" else P.n_layers
         rr = torch.cat(
-            [pool.ring_base(k) + u * pool.ring_rows + torch.arange(pool.ring_rows) for k in range(pool.n_ring_layers)]
+            [pool.ring_base(k) + u * pool.ring_rows + torch.arange(pool.ring_rows) for k in range(n_carried)]
         )
         cols = d.gather(rr, mrow)
         out["store_rings"] = torch.stack([cols[c] for c in range(len(cols))])
