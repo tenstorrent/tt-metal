@@ -135,7 +135,8 @@ void PointToPointOp::validate(const operation_attributes_t& operation_attributes
     }
 
     const auto& optional_intermediate_tensor = tensor_args.optional_intermediate_tensor;
-    if (optional_intermediate_tensor.has_value() && operation_attributes.send_coord != operation_attributes.receive_coord) {
+    if (optional_intermediate_tensor.has_value() &&
+        operation_attributes.send_coord != operation_attributes.receive_coord) {
         const auto intermediate_spec = compute_output_specs(operation_attributes, tensor_args).at(0);
         TT_FATAL(
             optional_intermediate_tensor->tensor_spec() == intermediate_spec,
