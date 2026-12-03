@@ -132,6 +132,30 @@ R3. Relaunch as in run 4380, detached with `--idle-ok "waits on the blx04 broker
     `wait1197.sh <deadline epoch>` or the plain `ttp detach --check` of both rcs, wake tier light until the looks exist.
 R4. Then the 'Next step' list below (step 0 first).
 
+## RUN 4477 (04:38-04:55 PST 12-03): pause over, sequence relaunched, it waits for disk room, hand-off `waiting`
+
+- The pause of message id 2698 ended at 04:37 PST 12-03 (`/home/smarton/fasth3/private/urgent-2698-answered`). R1-R3
+  done: `tp-commit --check` clean, broker up and not held, occupancy free, MemAvailable 346 G, no job of
+  `t1123/run1123s.sh` in line. Base folder `h3-layout/v1nm025` is there (63 G); both leaves are gone (task #1209
+  removed them), so each row needs 2 blx04 jobs: 4 in all, 15 + 4 = the cap of 19, no spare for a preempted job.
+- ROWS in `t1123/seq1123s.sh`: both rows may now take 3 jobs (commit ae461559f4b4), since their chains number the next
+  job `.3` (351 and 357 ran; 363 was withdrawn in the queue and is no try). `device-lint.sh` rc 0 for both rows' specs.
+- Detached from run 4477, both running at 04:50 PST:
+  `seq1197c` pid 3530695 (`env TASKNO=1197 OBS="o408 o423 o379" CLIPNOTIFY=0 bash tt-project/t1123/seq1123s.sh v1nm025`,
+  rc `tt-project/state/runs/4477/seq1197c.rc`) and `look1197c` pid 3555429 (`lookfollow1123.sh <that rc> v1nm025lx
+  v1nm025hf`, rc `tt-project/state/runs/4477/look1197c.rc`). `wait1197.sh` now tests these two rcs.
+- No job submitted: the sequence's disk gate refuses a new 63 G leaf. /home has 388 G free and the gate wants 393 G
+  (63 G leaf + 30 G for other tasks' jobs + the 300 G of `fasth3-blx04-disk`). It is obeyed, not changed. The sequence
+  asks again every 60 s and starts row v1nm025lx by itself when the room is there, then row v1nm025hf; it writes a
+  `ttp note` and the obligations' progress every 90 min and stops after 48 h.
+- Nothing of this task can make the room: on /home (btrfs) the old kernel cache
+  `/home/smarton/fasth3/data/t1123/jit/tt-metal-cache721253017192913126` shares all its 2.1 G with other files
+  (0 B exclusive), the old tree `tree-2c54fa19e0ee` has 0.2 G exclusive. Nothing was deleted. The 5 G must come from
+  other finished tasks' caches under `/home/smarton/fasth3/data` (the coordinator's disk pass).
+- Next wake: if `chains/look-v1nm025{lx,hf}.rc` exist, the 'Next step' list. If the sequence ended without them
+  (`seq1197c.rc` exists), read `seq1197c.log` and `chains/seq.log`, and relaunch with the same two commands when the
+  cause is gone. A wake at the deadline with the rows still waiting for disk is an empty wake: hand it back.
+
 ## Next step (the wake after `wait1197.sh` passes; written for `wait1197lx` by run 4380, still the list)
 
 0. Read `chains/v1nm025lx.results`, `chains/v1nm025hf.results`, `chains/look-v1nm025{lx,hf}.rc` and `chains/seq.log`'s

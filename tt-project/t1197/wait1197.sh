@@ -12,7 +12,7 @@ line="look lx: $(st $lx), look hf: $(st $hf), rows: lx $(cat $C/v1nm025lx.done 2
 for f in $lx $hf; do
   [ ! -e $f ] || [ $((now - $(stat -c %Y $f))) -lt 2400 ] || { echo "task 1197: one look is 40 minutes old without the other ($line)"; exit 0; }
 done
-if [ -e $R/4389/chain1197lx.rc ] && [ -e $R/4389/look1197lx.rc ] && [ -e $R/4380/seq1197.rc ] && [ -e $R/4380/look1197.rc ]; then
+if [ -e $R/4477/seq1197c.rc ] && [ -e $R/4477/look1197c.rc ]; then  # run 4477's relaunch (the earlier runs' jobs all ended)
   echo "task 1197: every detached job of the two rows ended ($line)"; exit 0; fi
 [ $now -lt $dl ] || { echo "task 1197: the deadline passed ($line)"; exit 0; }
 echo "task 1197 waits on blx04's broker: $line"
