@@ -402,7 +402,8 @@ def build_sparse_perf_case(
     if fill_synthetic_prefix:
         # Sample one chip outside timing. A tied, zero-filled prefix collapses the 160 top-k lists
         # to nearly one list of historical rows, even though every query returns 2048 valid keys.
-        sample = ttnn.to_torch(ttnn.get_device_tensors(indices)[0]).long()
+        local = [c for c in indices.device_coords() if indices.device().get_view().is_local(c)]
+        sample = ttnn.to_torch(indices.cpu_shards(local[:1])[0]).long()
         historical_rows = sample[(sample >= 0) & (sample < cache)].unique().numel()
         print(f"{variant.name} cache={cache} chip 0 distinct historical KV rows={historical_rows}")
         assert historical_rows > 2 * sample.shape[-1], f"Top-k collapsed to {historical_rows} historical KV rows"

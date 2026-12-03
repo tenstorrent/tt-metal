@@ -126,7 +126,10 @@ CI_RUN = os.environ.get("CI") == "true"
 
 
 def _device_tensors(tensor):
-    return [ttnn.to_torch(t) for t in ttnn.get_device_tensors(tensor)]
+    """The shards of the chips this process drives (all of them on one host; its half of a seam stage)."""
+    view = tensor.device().get_view()
+    coords = [c for c in tensor.device_coords() if view.is_local(c)]
+    return [ttnn.to_torch(s) for s in tensor.cpu_shards(coords)]
 
 
 def _time_untraced(mesh_device, case, start, repeat=None):
