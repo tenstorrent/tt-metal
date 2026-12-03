@@ -98,16 +98,22 @@ void kernel_main() {
         }
         if (false)
 #endif
+#ifndef RT_B4
+#define RT_B4 0
+#endif
+        constexpr uint32_t SB = RT_B4 ? 4 : 1;  // a38 RT_B4: 4 steps per reserve / push (tile 2 s + k)
         for (uint32_t lane = 0; lane < LANES; ++lane) {
-            for (uint32_t m = 0; m < STEPS; ++m) {
+            for (uint32_t m0 = 0; m0 < STEPS; m0 += SB) {
+              cbgb.reserve_back(2 * SB);
+              for (uint32_t s = 0; s < SB; ++s) {
+                const uint32_t m = m0 + s;
                 const uint32_t j = lane + LANES * m;
                 const uint32_t jr = j & 31;
-                cbgb.reserve_back(2);
                 for (uint32_t k = 0; k < 2; ++k) {
                     volatile tt_l1_ptr uint32_t* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
                         raw_base + (k * DT + (j >> 5)) * page) + ((jr >> 4) * 2) * 256 + (jr & 15) * 16;
                     volatile tt_l1_ptr uint32_t* dst =
-                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_gb) + k * page);
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_gb) + (2 * s + k) * page);
 #if RT_DMB
                     // a38: loads batched before the stores (see writer_router_x2.cpp)
                     uint32_t a[16], b[16];
@@ -135,7 +141,8 @@ void kernel_main() {
                     }
 #endif
                 }
-                cbgb.push_back(2);
+              }
+              cbgb.push_back(2 * SB);
             }
         }
 #if RT_EPI

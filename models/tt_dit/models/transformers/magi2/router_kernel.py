@@ -43,7 +43,9 @@ SFPI = {"on": os.environ.get("MAGI2_ROUTER_SFPI", "0") in ("1", "compact"),
         "compact": os.environ.get("MAGI2_ROUTER_SFPI", "0") == "compact", "diag": 0,
         # "dmb" (MAGI2_ROUTER_DMB=1): the pair kernels' data-movement loops with their L1 loads batched before the
         # stores (the kernel is data-movement bound: test_router_sfpi RT_DIAG); data movement only. A/B "rdmb".
-        "dmb": os.environ.get("MAGI2_ROUTER_DMB", "0") == "1"}  # fmt: skip
+        "dmb": os.environ.get("MAGI2_ROUTER_DMB", "0") == "1",
+        # "b4" (MAGI2_ROUTER_B4=1, with "on"): 4 steps per circular-buffer transaction (16 source pages)
+        "b4": os.environ.get("MAGI2_ROUTER_B4", "0") == "1"}  # fmt: skip
 
 
 def router_logits(x_heads: ttnn.Tensor, gate: ttnn.Tensor, lanes: int = 16, pair: bool = False,
@@ -80,7 +82,7 @@ def router_logits(x_heads: ttnn.Tensor, gate: ttnn.Tensor, lanes: int = 16, pair
     sfpi = ("compact" if SFPI["compact"] else SFPI["diag"] or True) if pair and SFPI["on"] else False
     key = (id(device), h, rp, d, e, lanes) + tuple(t.memory_config().buffer_type for t in io) + (
         (("pair", gr),) if pair else ()) + ((("epi",),) if bias is not None else ()) + ((("sfpi", sfpi),) if sfpi else ()) + (
-        (("dmb",),) if pair and SFPI["dmb"] else ())
+        (("dmb",),) if pair and SFPI["dmb"] else ()) + ((("b4",),) if sfpi is True and SFPI["b4"] else ())
     if pair:
         kernels, cbs, phash = _PROGRAMS.get(key) or _build2(key, x_heads, gate, out, h, rp, d, e, lanes, gr,
                                                             bias=bias, out2=out2, sfpi=sfpi)  # fmt: skip
@@ -163,6 +165,11 @@ def _build2(key, x, gate, out, h, rp, d, e, lanes, gr=1, bias=None, out2=None, s
     dmb = ("dmb",) in key
     if dmb:
         wd.append(("RT_DMB", "1"))
+    b4 = ("b4",) in key
+    if b4:
+        wd.append(("RT_B4", "1"))
+        dmb = (dmb, "b4")  # (in the program hash)
+    pages = 16 if b4 else SOURCE_PAGES
 
     def cb(index, tiles, dtype, page):
         return ttnn.CBDescriptor(
@@ -173,9 +180,9 @@ def _build2(key, x, gate, out, h, rp, d, e, lanes, gr=1, bias=None, out2=None, s
 
     cbs = [
         cb(CB_GRAW, 2 * dt, ttnn.float32, F32_TILE),
-        cb(CB_GB, SOURCE_PAGES, ttnn.float32, F32_TILE),
+        cb(CB_GB, pages, ttnn.float32, F32_TILE),
         cb(CB_XRAW, gr * dt, ttnn.bfloat16, BF16_TILE),
-        cb(CB_XB, SOURCE_PAGES, ttnn.float32, F32_TILE),
+        cb(CB_XB, pages, ttnn.float32, F32_TILE),
         cb(CB_LANE, 2 * gr * lanes, ttnn.float32, F32_TILE),
         cb(CB_OUT, 2, ttnn.float32, F32_TILE),
     ]

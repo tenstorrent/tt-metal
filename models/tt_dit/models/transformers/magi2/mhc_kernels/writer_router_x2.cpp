@@ -112,16 +112,23 @@ void kernel_main() {
         }
         if (false)
 #endif
+#ifndef RT_B4
+#define RT_B4 0
+#endif
+        // RT_B4 (a38): 4 steps per reserve / push (tile s * GR + ri)
+        constexpr uint32_t SB = RT_B4 ? 4 : 1;
         for (uint32_t lane = 0; lane < LANES; ++lane) {
-            for (uint32_t m = 0; m < STEPS; ++m) {
+            for (uint32_t m0 = 0; m0 < STEPS; m0 += SB) {
+              cbxb.reserve_back(SB * GR);
+              for (uint32_t s = 0; s < SB; ++s) {
+                const uint32_t m = m0 + s;
                 const uint32_t j = lane + LANES * m;
                 const uint32_t jc = j & 31;
-                cbxb.reserve_back(GR);
                 for (uint32_t ri = 0; ri < GR; ++ri) {
                     volatile tt_l1_ptr uint16_t* src =
                         reinterpret_cast<volatile tt_l1_ptr uint16_t*>(raw_base + (ri * DT + (j >> 5)) * x_page);
-                    volatile tt_l1_ptr uint32_t* dst =
-                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_xb) + ri * xb_page);
+                    volatile tt_l1_ptr uint32_t* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+                        get_write_ptr(cb_xb) + (s * GR + ri) * xb_page);
 #if RT_DMB
                     // a38: 16 loads issued back to back, then 16 stores (volatile accesses keep program order: a
                     // load-store pair per element waits for every load's L1 latency)
@@ -146,7 +153,8 @@ void kernel_main() {
                     }
 #endif
                 }
-                cbxb.push_back(GR);
+              }
+              cbxb.push_back(SB * GR);
             }
         }
         for (uint32_t ri = 0; ri < GR; ++ri) {

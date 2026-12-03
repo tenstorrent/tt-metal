@@ -93,6 +93,31 @@ void kernel_main() {
                         DST_SYNC_MODE, DST_ACCUM_MODE, magi_router_chunk, 0, VectorMode::RC_custom)));
                 }
             }
+#elif RT_B4
+            // a38: 4 steps per circular-buffer transaction (x tiles s * GR + ri, g tiles 2 s + k), SFPI products
+            for (uint32_t ch = 0; ch < STEPS / 4; ++ch) {
+                cbx.wait_front(4 * GR);
+                cbg.wait_front(8);
+                for (uint32_t s = 0; s < 4; ++s) {
+                    unary_bcast_init<BroadcastType::COL>(CB_XB);
+                    for (uint32_t ri = 0; ri < GR; ++ri) {
+                        unary_bcast<BroadcastType::COL>(CB_XB, s * GR + ri, D_X + ri);
+                    }
+                    unary_bcast_init<BroadcastType::ROW>(CB_GB);
+                    unary_bcast<BroadcastType::ROW>(CB_GB, 2 * s, D_G0);
+                    unary_bcast<BroadcastType::ROW>(CB_GB, 2 * s + 1, D_G1);
+                    MATH((SFPU_UNARY_INIT(unused)));
+                    if (ch == 0 && s == 0) {
+                        MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+                            DST_SYNC_MODE, DST_ACCUM_MODE, magi_router_first, 0, VectorMode::RC_custom)));
+                    } else {
+                        MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+                            DST_SYNC_MODE, DST_ACCUM_MODE, magi_router_mad, 0, VectorMode::RC_custom)));
+                    }
+                }
+                cbx.pop_front(4 * GR);
+                cbg.pop_front(8);
+            }
 #else
             for (uint32_t m = 0; m < STEPS; ++m) {
                 cbx.wait_front(GR);
