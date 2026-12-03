@@ -2899,6 +2899,27 @@ def test_a42_kernels(mesh_device):
                                                            nn=16, half=True))  # fmt: skip
 
                     cmp(f"presk[{rows},sk{skc},m{md}]", presk_new, presk_ref, time_ref=(skc, md) == (58, 0))
+    # rgres: the router kernel with the (head, pair) gate pages resident vs re-read per unit (3 heads per device)
+    from models.tt_dit.models.transformers.magi2 import router_kernel as rk
+
+    def raw(a, dtype):
+        return ttnn.from_torch(a, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=mesh_device,
+                               mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))  # fmt: skip
+
+    gate = raw(torch.randn(3, 256, 256, generator=gen) * 0.05, ttnn.float32)
+    bias = raw((torch.randn(1, 3, 1, 256, generator=gen) * 0.1).expand(1, 3, 32, 256).contiguous(), ttnn.float32)
+    for rows in (928, 1888):
+        xh = raw(torch.randn(1, 3, rows, 256, generator=gen).bfloat16(), ttnn.bfloat16)
+        for mode in (True, 4):
+            def run(gres, mode=mode, xh=xh):
+                old = rk.SFPI["gres"]
+                rk.SFPI["gres"] = gres
+                try:
+                    return rk.router_logits(xh, gate, 16, pair=mode, bias=bias)
+                finally:
+                    rk.SFPI["gres"] = old
+
+            cmp(f"rgres[{rows},{'r4' if mode == 4 else 'r2'}]", lambda: run(True), lambda: run(False))
     for name, r in results.items():  # postv3* (rejected, off): reported only
         if isinstance(r, dict) and not name.startswith("postv3"):
             assert r["bitwise"], (name, r)

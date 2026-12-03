@@ -384,6 +384,8 @@ def test_preview_pass_time(mesh_device):
 
         switches["a38all"] = (_a38all, lambda: [dict(ccl_ops), layers_magi2.CCL_HYPER["on"], dict(rk_mod.SFPI)])
         switches["rcompact"] = (lambda on: rk_mod.SFPI.update(on=on, compact=on), lambda: dict(rk_mod.SFPI))
+        # a42: the router's (head, pair) gate pages resident per core (data movement only)
+        switches["rgres"] = (lambda on: rk_mod.SFPI.update(gres=on), lambda: dict(rk_mod.SFPI))
         switches["a38ccl"] = (lambda on: ccl_ops.update(rs=on, ag=on, rs_workers=rsw if on else 0),
                               lambda: dict(ccl_ops))  # fmt: skip
         # a27: the mHC streams split by columns over TP (MAGI2_COLSPLIT); engaged = still on after the passes (a

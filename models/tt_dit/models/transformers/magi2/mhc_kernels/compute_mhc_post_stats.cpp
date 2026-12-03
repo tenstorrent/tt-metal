@@ -26,7 +26,7 @@
 #if MHC_V2
 #include "magi_post_v2_sfpu.hpp"
 #endif
-#if MHC_V3
+#if MHC_V3 || MHC_V3SS
 #include "magi_post_v3_sfpu.hpp"
 #endif
 
@@ -282,7 +282,7 @@ void kernel_main() {
         cbp.reserve_back(1 + WT);
         pack_reconfig_data_format(CB_OUT, CB_PART);
         tile_regs_acquire();
-#if MHC_V3 && MHC_V3SS
+#if MHC_V3SS
         // a42: the sum of squares as SFPI passes over 7 + 7 + 2 tiles in dest (same order and roundings)
         static_assert(KC == 16, "MHC_V3SS: 16 tiles per unit");
         copy_init(CB_SN);
