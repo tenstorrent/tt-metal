@@ -9,9 +9,11 @@ way UMD does (detached, never waited on) and serves nothing.
 from __future__ import annotations
 
 import os
+import select
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -20,6 +22,7 @@ _SIM_HOST = (
     Path(__file__).resolve().parents[2] / "python_tests" / "helpers" / "sim_host.py"
 )
 _EXIT_DEADLINE_S = 5
+_READY_DEADLINE_S = 30
 
 _FAKE_TT_UMD = """
 import os
@@ -91,8 +94,25 @@ def _start(fake_pkg: Path, simulator: Path) -> subprocess.Popen:
         env=env,
         start_new_session=True,
     )
-    ready = proc.stdout.readline().decode()
-    assert ready.startswith("SIM_HOST_READY"), (ready, proc.stderr.read().decode())
+    ready = b""
+    ok = False
+    try:
+        # the simulator child can hold the pipes open after the host dies, so bound every read
+        fd = proc.stdout.fileno()
+        deadline = time.monotonic() + _READY_DEADLINE_S
+        while b"\n" not in ready and proc.poll() is None:
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([fd], [], [], left)[0]:
+                break
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            ready += chunk
+        ok = ready.startswith(b"SIM_HOST_READY")
+    finally:
+        if not ok:
+            _cleanup(proc, simulator)
+    assert ok, f"sim_host not ready: {ready.decode(errors='replace')!r}"
     return proc
 
 
