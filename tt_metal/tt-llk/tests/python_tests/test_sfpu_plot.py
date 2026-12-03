@@ -17,7 +17,7 @@ single op with:  pytest test_sfpu_plot.py -k <Op> -s
 import math
 import os
 import time
-from dataclasses import dataclass, replace
+from dataclasses import MISSING, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -1394,7 +1394,7 @@ class Case:
 
     op: MathOperation
     spec: StimuliSpec
-    fmt: InputOutputFormat = BF16
+    fmt: InputOutputFormat = field(default_factory=lambda: BF16)
     expect_pass: bool = True
     name: Optional[str] = None
     approx_mode: ApproximationMode = ApproximationMode.No
@@ -1756,3 +1756,15 @@ def test_sfpu_stress(case: Case):
     passed = run_case(case)
     if case.expect_pass:
         assert passed, f"{case.test_id}: result did not match golden"
+
+
+def test_case_field_defaults_hashable():
+    """Host-only: Python 3.11+ ``dataclasses`` rejects a field default whose class is
+    unhashable (``__hash__ is None``), which breaks collection of this module. Apply
+    the same rule here so the defect shows on any Python version."""
+    for f in fields(Case):
+        if f.default is not MISSING:
+            assert (
+                type(f.default).__hash__ is not None
+            ), f"Case.{f.name} default {f.default!r} is unhashable; use default_factory"
+    assert Case(MathOperation.Exp, StimuliSpec.ramp(low=-1.0, high=1.0)).fmt == BF16
