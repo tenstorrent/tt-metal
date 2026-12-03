@@ -6,7 +6,7 @@
  "lev085": "By the look its clip 8 has as served's hard contrast (darker outlines and shadows) with less of the grain.",
  "m_verdict": "runs away (x1.92 by clip 4).",
  "m": "By the look its clip 8 keeps clip 1's light tone but is as gritty as as served's (bristly fur, grainy wall).",
- "limits": "The 0.85 target and the match\nwere run at one setting each, so the margin is not known (clip 8 reads 1.48 against the limit 1.6). The chain stays in one scene: a stream that\nmoves to a darker or more colourful scene would be pulled towards the first picture's tone (not tested). No serving or client code does the\npin-as-sent variant yet: task #1205's driver did it.",
+ "limits": "The 0.85 target and the match\nwere run at one setting each, so the margin is not known (clip 8 reads 1.48 against the limit 1.6). From clip 3 on the row creeps up (1.18 1.34 1.35 1.38 1.39 1.48):\n8 clips cannot say whether that goes on, so a stream of more than 8 clips is not covered yet (asked of task #1205 as a 16-clip arm). The chain stays in one scene: a stream that\nmoves to a darker or more colourful scene would be pulled towards the first picture's tone (not tested). No serving or client code does the\npin-as-sent variant yet: task #1205's driver did it.",
  "more_clips": "",
  "dip": "for the pick (mlev085) D 1.16-1.43 at frame 0, 0.90-1.06 at frame 12 and\n    1.01-1.37 at frame 24; for lev085 1.25-1.43 at frame 0 and 0.83-1.10 at frame 12 (dip.txt).\n    With the treated picture as the pin (variant 1) task #1205 measures a join change of 3.2-4.7 for mlev085, over the limit 2.01: the pick is\n    variant (2) only.",
  "lev085_short": "hard contrast like as served's, less grain",
