@@ -52,11 +52,11 @@ void kernel_main() {
     // scratch: 2 x (wl tile | ltab row) | zero row | per (token, slot) rows and weight bits | cnt rows
     const uint32_t buf_l1 = cbs.get_write_ptr();
     constexpr uint32_t BUF = TILE_BYTES + ROW;
-    const uint32_t zero_l1 = buf_l1 + 2 * BUF;
-    const uint32_t rows_l1 = zero_l1 + ROW_BYTES;
+    const uint32_t zero_l1 = buf_l1 + 2 * BUF;  // 32 zero rows
+    const uint32_t rows_l1 = zero_l1 + 32 * ROW_BYTES;
     const uint32_t wb_l1 = rows_l1 + 32 * MAX_SLOTS * 4;
     const uint32_t cnt_l1 = wb_l1 + 32 * MAX_SLOTS * 4;
-    for (uint32_t i = 0; i < ROW_BYTES / 4; ++i) {
+    for (uint32_t i = 0; i < 32 * ROW_BYTES / 4; ++i) {
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(zero_l1)[i] = 0;
     }
     const uint64_t zero_noc = get_noc_addr(zero_l1);
@@ -141,16 +141,20 @@ void kernel_main() {
             volatile tt_l1_ptr uint32_t* wt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(w_tiles + s * 4096);
             uint32_t xs = x_l1 + s * DT * 2048;
             xs = xs >= x_lim ? xs - x_size : xs;
-            for (uint32_t i = 0; i < 32; ++i) {
-                uint32_t wbits = 0;
+            for (uint32_t i = 0; i < 32;) {
                 if (s < nslots[i]) {
-                    wbits = wbv[i * MAX_SLOTS + s];
+                    wt[(i < 16 ? 0 : 512) + (i & 15) * 16] = wbv[i * MAX_SLOTS + s];
                     noc.async_read(y_acc, CoreLocalMem<uint32_t>(xs + i * ROW_BYTES), ROW_BYTES,
                                    {.page_id = rowsv[i * MAX_SLOTS + s]}, {});  // fmt: skip
-                } else {
-                    noc_async_read(zero_noc, xs + i * ROW_BYTES, ROW_BYTES);
+                    ++i;
+                } else {  // a run of tokens without slot s: their zero rows in one read
+                    uint32_t j = i;
+                    for (; j < 32 && s >= nslots[j]; ++j) {
+                        wt[(j < 16 ? 0 : 512) + (j & 15) * 16] = 0;
+                    }
+                    noc_async_read(zero_noc, xs + i * ROW_BYTES, (j - i) * ROW_BYTES);
+                    i = j;
                 }
-                wt[(i < 16 ? 0 : 512) + (i & 15) * 16] = wbits;
             }
         }
         noc.async_read_barrier();
