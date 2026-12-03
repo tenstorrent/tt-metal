@@ -1,0 +1,49 @@
+{
+  "model": "perplexity-ai/pplx-embed-v2-context-0.6b (text path, task query, PplxContextualModelTT.forward with_vision=False)",
+  "checkout": {
+    "repo": "/local/ttuser/gtobar/tt-metal-pplx",
+    "branch": "gtobarTT/pplx_prefill_opt",
+    "commit": "af58640975 (model code; harness and gate added on top in tests/perf/)"
+  },
+  "hardware": {
+    "part": "Blackhole p150a (board_id 0000040331911033, host sjc-snva-tp100, chip 0)",
+    "compute_grid": [13, 10],
+    "chips_used": 1,
+    "power_limit_w": 150,
+    "power_limit_note": "tt-smi limits: tdp_limit 150 W, tdc_limit 200 A, asic_fmax 1350 MHz; AICLK idle 800 MHz (tt-smi), 1350 MHz in the profiler header; AICLK under sustained load not read (no concurrent telemetry)",
+    "firmware": "fw_bundle 19.8.0.0, cm_fw 0.30.0.0, dm_app_fw 0.24.0.0, eth_fw 1.10.1, gddr_fw 2.14",
+    "pcie_link_width": "x16 (tt-smi pcie_width 16, pcie_speed field 1)"
+  },
+  "shapes": [
+    {"batch": 8, "seq": 512, "paths": ["unmasked", "masked"]},
+    {"batch": 16, "seq": 512, "paths": ["unmasked", "masked"]},
+    {"batch": 32, "seq": 512, "paths": ["unmasked", "masked"]}
+  ],
+  "paths_note": "unmasked = harness path 'full' (every row 512 valid tokens); masked = harness path 'padded' (right-padded rows, fixed seeded lengths in [64, 512], GDN token mask and attention key bias active). Both run the same forward; the masked path adds the mask ops.",
+  "metric": {
+    "kind": "latency_ms",
+    "definition": "median trace-replay wall time of one forward (embedding .. int8 quantize), bench_prefill.py, N=20 after 5 warmup replays",
+    "targets": {"b8_s512": 10.52, "b16_s512": 21.58, "b32_s512": 43.30},
+    "reference": {
+      "device": "roofline of this P150a at AICLK (the person's numbers)",
+      "settings": "targets are 80% of roofline",
+      "numbers": {"b8_s512": 8.42, "b16_s512": 17.26, "b32_s512": 34.64}
+    },
+    "baseline_ms": {
+      "b8_s512": {"unmasked": 211.71, "masked": 214.49},
+      "b16_s512": {"unmasked": 416.71, "masked": 422.15},
+      "b32_s512": {"unmasked": 991.24, "masked": 1002.17}
+    }
+  },
+  "accuracy": {
+    "pcc_gate_default": 0.99,
+    "meaning": "per-row cosine vs HF fp32 at equal inputs, min over rows, for BOTH the unquantized projected vectors (forward return_projected=True) and the int8 vectors; every shape and both paths (gate_prefill.py, COS_BAR of tests/e2e_common.py)",
+    "pcc_gate_overrides": {},
+    "task_eval": "none"
+  },
+  "regime": {
+    "headline": "burst",
+    "sustained_iterations": 300,
+    "note": "B32 unmasked, one process: burst median 988.69 ms, sustained (300 back-to-back replays, 15 windows of 20) median 988.56 ms, first window 988.51, last 988.50, hot burst after 988.73. No sustained drop at baseline; re-check sustained after any kept change that raises power."
+  }
+}
