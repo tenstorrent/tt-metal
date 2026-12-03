@@ -21,7 +21,7 @@
 #include "api/compute/tilize.h"
 #include "api/compute/pack_untilize.h"
 #include "api/dataflow/circular_buffer.h"
-#ifdef TRISC_PACK
+#if defined(TRISC_PACK) || defined(TRISC_MATH)
 #include "ttnn/cpp/ttnn/operations/experimental/ccl/moe_gpt/device/kernels/swiglu_sfpu.h"
 
 // EX_ACTFN 1 / 2: the same SwiGLU-OAI (clamp 7, alpha 1.702, up + 1) with fewer SFPU instructions: clamps by
@@ -119,7 +119,11 @@ FORCE_INLINE uint32_t share(uint32_t v) {
 
 void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_x, cb_gu, cb_h);
+#if EX_ACTMATH  // the activation on the math thread (after each gate / up matmul) instead of the pack thread
+    MATH((swiglu_act_init()));
+#else
     PACK((swiglu_act_init()));
+#endif
 
     CircularBuffer cbxrm(cb_xrm), cbgu(cb_gu), cbdn(cb_dn), cbx(cb_x), cbh(cb_h), cbpart(cb_part), cbout(cb_out),
         cbplan(cb_plan);
@@ -165,9 +169,13 @@ void kernel_main() {
             for (uint32_t s = 0; s < NB / 2; ++s) {
                 tile_regs_acquire();
                 EX_MM(cb_x, cb_gu, m * DT, 4 * s, 0, 0, 4, 1, DT, DT, GU_W);
+#if EX_ACT && EX_ACTMATH
+                MATH((swiglu_act(0, 1, 0)));
+                MATH((swiglu_act(2, 3, 2)));
+#endif
                 tile_regs_commit();
                 tile_regs_wait();
-#if EX_ACT
+#if EX_ACT && !EX_ACTMATH
                 PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
                 PACK((swiglu_act(0, 1, 0)));
                 PACK((swiglu_act(2, 3, 2)));
@@ -239,9 +247,13 @@ void kernel_main() {
                 for (uint32_t s = 0; s < NB / 2; ++s) {
                     tile_regs_acquire();
                     EX_MM(cb_x, cb_gu, m * DT, 4 * s, 0, 0, 4, 1, DT, DT, GU_W);
+#if EX_ACT && EX_ACTMATH
+                    MATH((swiglu_act(0, 1, 0)));
+                    MATH((swiglu_act(2, 3, 2)));
+#endif
                     tile_regs_commit();
                     tile_regs_wait();
-#if EX_ACT  // EX_NOACT: diagnostic only (no activation: wrong results), the SFPU's share of the time
+#if EX_ACT && !EX_ACTMATH  // EX_NOACT: diagnostic only (no activation: wrong results), the SFPU's share of the time
                     PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
                     PACK((swiglu_act(0, 1, 0)));
                     PACK((swiglu_act(2, 3, 2)));
