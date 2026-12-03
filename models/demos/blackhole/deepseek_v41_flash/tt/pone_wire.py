@@ -153,6 +153,15 @@ def composed_flags(environ=None):
         out.append(
             ("DSV41_PONE_APC", "1", "the paged APC on P's state (tt/p_apc.py); rel7's PagedApc expects rel7's prefill")
         )
+    if env.get("DSV41_PONE_IMAGES", "0") == "1":
+        # (image prefill on P, tail track (coordinator 12-03): pone_driver.vision_install_hook installs P's VisionP only with P_VIS=1)
+        out.append(
+            (
+                "P_VIS",
+                "1",
+                "image prefill on P: VisionP installed at P's build, warmed before rel7's captures, attached to rel7's tower",
+            )
+        )
     if env.get("DSV41_CKPT"):
         out.append(("BRINGUP_HF", env["DSV41_CKPT"], "P reads the same checkpoint"))
     return out
@@ -223,6 +232,11 @@ def check_env(environ=None, layers=None):
         )
     if env.get("DSV41_APC_PAGED", "0") == "1" and env.get("DSV41_PONE_APC", "0") != "1":
         bad.append("DSV41_APC_PAGED=1 needs DSV41_PONE_APC=1 (rel7's PagedApc commits rel7's prefill state)")
+    if env.get("DSV41_PONE_IMAGES", "0") == "1":
+        if env.get("DSV41_VISION", "0") != "1":
+            bad.append("DSV41_PONE_IMAGES=1 needs DSV41_VISION=1 (rel7's vision tower makes P's image rows)")
+        if env.get("P_VIS", "1") != "1":
+            bad.append("DSV41_PONE_IMAGES=1 needs P_VIS=1 (P's VisionP: the image rows' override and bias_vl routing)")
     if bad:
         raise ValueError("DSV41_PONE=1: " + "; ".join(bad))
     return True
@@ -913,7 +927,7 @@ def build_backend(m, vision_install=None, log=print):
     V = getattr(p.runtime, "vision", None)
     if (
         V is not None
-    ):  # (P_VIS: the override's programs before rel7's capture; the tower's device path (attach_tower) needs rel7's tower: TODO)
+    ):  # (P_VIS: the override's programs before rel7's capture; the tower's device path is attached by generator_vllm right after init_vision)
         V.warm()
     tail = PT.PTail(m, p.chunk)
     store = PS.PagedPStore(m, chunk_sizes=(p.chunk,))

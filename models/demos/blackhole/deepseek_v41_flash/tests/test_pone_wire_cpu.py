@@ -495,6 +495,23 @@ def test_compose_env_off_and_on(env):
     assert e4 == {"DSV41_APC_PAGED_XROW": "1", "DSV41_UNI_COPY_LAYERS": "auto"}
 
 
+def test_compose_images_on_p(env, expect_error):
+    """DSV41_PONE_IMAGES=1 (tail owns vision on P, 12-03): P_VIS=1 composed (vision_install_hook installs VisionP only with it); refused without
+    DSV41_VISION=1 or with an explicit P_VIS=0; nothing composed for images without the switch."""
+    e = {"DSV41_PONE": "1", "DSV41_VISION": "1"}
+    PW.compose_env(e, log=lambda s: None)
+    assert "P_VIS" not in e
+    e = {"DSV41_PONE": "1", "DSV41_PONE_IMAGES": "1", "DSV41_VISION": "1"}
+    got = PW.compose_env(e, log=lambda s: None)
+    assert e["P_VIS"] == "1" and got["P_VIS"] == "1"
+    assert PW.check_env(e)
+    for bad in ({"DSV41_VISION": "0"}, {"P_VIS": "0"}):
+        e = {"DSV41_PONE": "1", "DSV41_PONE_IMAGES": "1", "DSV41_VISION": "1", **bad}
+        PW.compose_env(e, log=lambda s: None)
+        with expect_error(ValueError, "DSV41_PONE_IMAGES=1 needs"):
+            PW.check_env(e)
+
+
 @pytest.mark.parametrize(
     "bad",
     [
