@@ -14,30 +14,32 @@ USE_PERF_TEST_MODE = True
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 0}], indirect=True)
 def test_dram_group_norm_two_pass_vae(device):
-    from tests.ttnn.unit_tests.operations.fused.test_group_norm_DRAM import test_group_norm_DRAM
+    from tt_py_test_utils_common.group_norm_dram import run_group_norm_DRAM_with_input_mask
 
-    test_group_norm_DRAM(device, 1, 256, 256, 256, 32, 4, 8, 8, "two_pass", perf_test_mode=USE_PERF_TEST_MODE)
+    run_group_norm_DRAM_with_input_mask(
+        device, 1, 256, 256, 256, 32, 4, 8, 8, "two_pass", perf_test_mode=USE_PERF_TEST_MODE
+    )
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 0}], indirect=True)
 def test_block_sharded_group_norm_sdxl(device):
-    from tests.ttnn.unit_tests.operations.fused.test_group_norm import test_sdxl_base_group_norm
+    from models.demos.stable_diffusion_xl_base.tests.sdxl_group_norm import run_sdxl_base_group_norm
 
-    test_sdxl_base_group_norm(device, (1, 1920, 32, 32), use_welford=False, perf_test_mode=USE_PERF_TEST_MODE)
+    run_sdxl_base_group_norm(device, (1, 1920, 32, 32), use_welford=False, perf_test_mode=USE_PERF_TEST_MODE)
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 47000}], indirect=True)
 def test_block_sharded_group_norm_negative_mask_sdxl(device):
-    from tests.ttnn.unit_tests.operations.fused.test_group_norm import test_sdxl_base_group_norm_negative_mask
+    from models.demos.stable_diffusion_xl_base.tests.sdxl_group_norm import run_sdxl_base_group_norm_negative_mask
 
-    test_sdxl_base_group_norm_negative_mask(device, (1, 640, 128, 128), perf_test_mode=USE_PERF_TEST_MODE)
+    run_sdxl_base_group_norm_negative_mask(device, (1, 640, 128, 128), perf_test_mode=USE_PERF_TEST_MODE)
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 0}], indirect=True)
 def test_ff_matmul_with_gelu_sdxl(device):
-    from tests.ttnn.nightly.unit_tests.operations.matmul.test_matmul import test_sdxl_matmul
+    from models.demos.stable_diffusion_xl_base.tests.sdxl_matmul import run_sdxl_matmul
 
-    test_sdxl_matmul(
+    run_sdxl_matmul(
         device,
         core_grid=ttnn.CoreGrid(y=8, x=5),
         M=1024,
@@ -55,9 +57,9 @@ def test_ff_matmul_with_gelu_sdxl(device):
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 2 * 16384}], indirect=True)
 def test_conv2d_block_sharded_sdxl(device):
-    from tests.ttnn.nightly.unit_tests.operations.conv.test_conv2d import test_conv2d_sdxl
+    from models.demos.stable_diffusion_xl_base.tests.sdxl_conv2d import run_sdxl_conv2d
 
-    test_conv2d_sdxl(
+    run_sdxl_conv2d(
         device,
         torch_tensor_map={},
         batch=1,
@@ -87,9 +89,9 @@ def test_conv2d_block_sharded_sdxl(device):
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 27 * 1024}], indirect=True)
 def test_conv2d_auto_sliced_vae(device):
-    from tests.ttnn.nightly.unit_tests.operations.conv.test_conv2d import test_conv2d_vae_sdxl
+    from models.demos.stable_diffusion_xl_base.tests.sdxl_conv2d import run_sdxl_conv2d_vae
 
-    test_conv2d_vae_sdxl(
+    run_sdxl_conv2d_vae(
         device,
         torch_tensor_map={},
         batch=1,
@@ -135,7 +137,8 @@ def test_dram_group_norm_vae_two_pass_performance():
     # Extract the device kernel duration result
     device_kernel_duration = results["DEVICE KERNEL"]["AVG"]
 
-    expected_duration_ns = 1236000  # Wormhole two-pass VAE: ~1.236 ms, confirmed locally and in CI.
+    # mean of 3 wh_n300_civ2 runs 2026-11-26 on 3 runners (1101886-1104502 ns)
+    expected_duration_ns = 1103537
 
     # Log the performance result
     print(
@@ -172,10 +175,8 @@ def test_block_sharded_group_norm_sdxl_performance():
     # Extract the device kernel duration result
     device_kernel_duration = results["DEVICE KERNEL"]["AVG"]
 
-    # #55698 (2026-09-25) migrated the GroupNorm kernels to eltwise_chain and set 68875 from its own measurement;
-    # #56292, three hours later, removed the legacy rsqrt from the sharded kernel (modern routine, fewer SFPU
-    # instructions per pass). Thirteen single-kernel readings since then span 67332-68004 ns, mean 67712.
-    expected_duration_ns = 67750
+    # mean of 3 wh_n300_civ2 runs 2026-11-24 on 3 runners (68605-69215 ns)
+    expected_duration_ns = 68943
 
     # Log the performance result
     print(
@@ -286,7 +287,8 @@ def test_conv2d_block_sharded_sdxl_performance():
     # Extract the device kernel duration result
     device_kernel_duration = results["DEVICE KERNEL"]["AVG"]
 
-    expected_duration_ns = 994294  # Measured: ~0.9943ms for Conv2D SDXL block sharded
+    # mean of 3 wh_n300_civ2 runs 2026-11-24 on 3 runners (978394-979208 ns)
+    expected_duration_ns = 978728
 
     # Log the performance result
     print(
@@ -323,7 +325,8 @@ def test_conv2d_auto_sliced_vae_performance():
     # Extract the device kernel duration result
     device_kernel_duration = results["DEVICE KERNEL"]["AVG"]
 
-    expected_duration_ns = 3135000  # Measured: ~3.135ms on main (avg of 3 runs)
+    # mean of 5 wh_n300_civ2 runs 2026-11-26 on 5 runners (3084691-3092577 ns)
+    expected_duration_ns = 3087697
 
     # Log the performance result
     print(

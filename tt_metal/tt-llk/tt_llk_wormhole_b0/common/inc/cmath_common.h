@@ -53,29 +53,100 @@ static std::uint32_t src_zero_flag_hw       = 0xff; // last value written to the
 static std::uint32_t src_zero_flag_srca_fmt = 0xff; // cached operand formats feeding the compute default
 static std::uint32_t src_zero_flag_srcb_fmt = 0xff;
 
-// The one writer. Out-of-line so the STALLWAIT + RMW exist in a single copy (code size — a matmul
-// kernel otherwise overflows its slot).
+// The one writer. Loop and reconfig sites call its out-of-line copy so the STALLWAIT + RMW exist in a single
+// copy there (code size: a matmul kernel otherwise overflows its slot); inits write inline (ZeroFlagAt).
 // Keep the STALLWAIT on Wormhole: an FPU instruction reads the live flag while it waits to enter the FPU
 // (e.g. for its Src operands), so a write must not land until MATH has drained. (Blackhole latches the
 // flag per instruction at issue and needs no stall.)
-inline __attribute__((noinline)) void _apply_src_zero_flag_(const std::uint32_t value)
+inline __attribute__((always_inline)) void _apply_src_zero_flag_(const std::uint32_t value)
 {
     src_zero_flag_hw = value;
     TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::MATH | p_stall::WAIT_SFPU);
     cfg_reg_rmw_tensix<ALU_ACC_CTRL_Zero_Flag_disabled_src_RMW>(value);
 }
 
+inline __attribute__((noinline)) void _apply_src_zero_flag_outline_(const std::uint32_t value)
+{
+    _apply_src_zero_flag_(value);
+}
+
+// Where a flag check runs. Init runs once from a cold icache, so each init site keeps its usual outcome on the straight
+// path: no call to a cold callee and no taken branch over the write.
+enum class ZeroFlagAt
+{
+    loop,        // loops and format reconfigs: a change calls the out-of-line writer
+    init_write,  // hw_configure: sets the kernel's flag, inline on the straight path
+    init_holds,  // op inits after hw_configure: the flag usually holds the value, so the inline write is off the straight path
+    init_either, // copy and transpose inits: inline, the RMW word built ahead of the check so that it skips 3 instructions
+};
+
+// Inits write inline; LLK_ZEROFLAG_OUTLINE kernels keep the call there too, for code size.
+template <bool at_init>
+inline __attribute__((always_inline)) void _update_src_zero_flag_(const std::uint32_t value)
+{
+#if !defined(LLK_ZEROFLAG_OUTLINE)
+    if constexpr (at_init)
+    {
+        _apply_src_zero_flag_(value);
+        return;
+    }
+#endif
+    _apply_src_zero_flag_outline_(value);
+}
+
+// The RMWCIB0 word cfg_reg_rmw_tensix issues for a field inside its register's low byte.
+template <std::uint32_t CfgAddr32, std::uint32_t Shamt, std::uint32_t Mask>
+inline std::uint32_t cfg_reg_rmw_tensix_word(const std::uint32_t val)
+{
+    static_assert(Mask != 0 && (Mask & ~0xffu) == 0, "one RMWCIB0 byte");
+    return TT_OP_RMWCIB0(Mask, (val << Shamt) & 0xff, CfgAddr32);
+}
+
+// The init_holds and init_either checks (the others keep the check in the configurators below).
+template <ZeroFlagAt at>
+inline __attribute__((always_inline)) void _set_src_zero_flag_at_init_(const std::uint32_t value)
+{
+    if constexpr (at == ZeroFlagAt::init_holds)
+    {
+        if (__builtin_expect(src_zero_flag_hw != value, 0))
+        {
+            _apply_src_zero_flag_(value);
+        }
+    }
+    else
+    {
+        static_assert(at == ZeroFlagAt::init_either);
+        const std::uint32_t held = src_zero_flag_hw;
+        std::uint32_t rmw        = cfg_reg_rmw_tensix_word<ALU_ACC_CTRL_Zero_Flag_disabled_src_RMW>(value);
+        asm volatile("" : "+r"(rmw) : "r"(held)); // keeps the load and the word ahead of the check
+        if (held != value)
+        {
+            src_zero_flag_hw = value;
+            TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::MATH | p_stall::WAIT_SFPU);
+            TT_INSN(rmw);
+        }
+    }
+}
+
 // Set the flag to `disable`; skip if it already holds that value. The check is inlined at every call
 // site so hot loops (whose operand formats change but map to the same flag value) stay call-free; only
 // a genuine value change pays the out-of-line write.
+template <ZeroFlagAt at = ZeroFlagAt::loop>
 inline void _configure_src_zero_flag_(const bool disable)
 {
     const std::uint32_t value = disable ? 1u : 0u;
+#if !defined(LLK_ZEROFLAG_OUTLINE)
+    if constexpr (at == ZeroFlagAt::init_holds || at == ZeroFlagAt::init_either)
+    {
+        _set_src_zero_flag_at_init_<at>(value);
+        return;
+    }
+#endif
     if (src_zero_flag_hw == value)
     {
         return;
     }
-    _apply_src_zero_flag_(value);
+    _update_src_zero_flag_<at != ZeroFlagAt::loop>(value);
 }
 
 // A kernel tight on program-config space (e.g. ring-joint SDPA, which reconfigs ~30x) can
@@ -96,20 +167,29 @@ inline void _configure_src_zero_flag_(const bool disable)
 // whether the resulting flag value changed).
 // TODO(tt-metal#53652): the flag must be CLEARED for all FPU compute; once that lands this collapses to
 // _configure_src_zero_flag_(false) and requires_disabled_src_zero_flag() / the format cache are dropped.
+template <ZeroFlagAt at = ZeroFlagAt::loop>
 inline LLK_ZEROFLAG_DEFAULT_ATTR void _configure_default_zero_flag_state_()
 {
     const std::uint32_t value = requires_disabled_src_zero_flag(src_zero_flag_srca_fmt, src_zero_flag_srcb_fmt) ? 1u : 0u;
+#if !defined(LLK_ZEROFLAG_OUTLINE)
+    if constexpr (at == ZeroFlagAt::init_holds || at == ZeroFlagAt::init_either)
+    {
+        _set_src_zero_flag_at_init_<at>(value);
+        return;
+    }
+#endif
     if (src_zero_flag_hw == value)
     {
         return;
     }
-    _apply_src_zero_flag_(value);
+    _update_src_zero_flag_<at != ZeroFlagAt::loop>(value);
 }
 
 // Data-movement ops keep the flag set so values pass through faithfully (bf16 -0.0, 16b/32b ints).
+template <ZeroFlagAt at = ZeroFlagAt::loop>
 inline void _configure_preserve_zero_flag_state_()
 {
-    _configure_src_zero_flag_(true);
+    _configure_src_zero_flag_<at>(true);
 }
 
 // Datacopy zero-flag, chosen by the source (SrcA) format. Default is preserve (keep) so bf16 -0.0 and
@@ -121,7 +201,7 @@ inline void _configure_copy_zero_flag_state_(const std::uint32_t src_dst_format)
     const std::uint32_t fmt = src_dst_format & 0x1F;
     // Wormhole fp8 is Lf8 (e5m2) only; Fp8_e4m3 is a Blackhole-only DataFormat.
     const bool flush_fp8 = (fmt == static_cast<std::uint32_t>(DataFormat::Lf8));
-    _configure_src_zero_flag_(!flush_fp8);
+    _configure_src_zero_flag_<ZeroFlagAt::init_either>(!flush_fp8); // copy_init: once or more in a kernel's init
 }
 
 // After a raw cfg write that bypassed the setter, mark the tracked value unknown so the next
@@ -205,7 +285,7 @@ inline void move_a2d_fixed_face(const std::uint8_t addrmod)
 template <std::uint32_t SrcReg>
 inline void wait_bank_valid()
 {
-    if constexpr (SrcReg == Srcs::SrcA)
+    if constexpr (SrcReg == p_srcs::SrcA)
     {
         TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::MATH | p_stall::SRCA_VLD);
     }
@@ -218,7 +298,7 @@ inline void wait_bank_valid()
 template <std::uint32_t SrcReg>
 inline void clear_bank_valid()
 {
-    if constexpr (SrcReg == Srcs::SrcA)
+    if constexpr (SrcReg == p_srcs::SrcA)
     {
         TTI_SETRWC(p_setrwc::CLR_A, 0, 0, 0, 0, p_setrwc::SET_A);
     }
@@ -261,14 +341,14 @@ inline void set_dst_write_addr(std::uint32_t tile_index)
 {
     static_assert(
         tile_shape == DstTileShape::Tile32x32 || tile_shape == DstTileShape::Tile32x16 || tile_shape == DstTileShape::Tile16x16, "Invalid tile shape");
-    static_assert(DstTileShape::Tile32x32 == 0, "DstTileShape::Tile32x32 must equal 0");
-    static_assert(DstTileShape::Tile32x16 == 1, "DstTileShape::Tile32x16 must equal 1");
-    static_assert(DstTileShape::Tile16x16 == 2, "DstTileShape::Tile16x16 must equal 2");
-    static_assert(DstTileSizeLog2[DstTileShape::Tile32x32] == 6, "DstTileSizeLog2[Tile32x32] must equal 6");
-    static_assert(DstTileSizeLog2[DstTileShape::Tile32x16] == 5, "DstTileSizeLog2[Tile32x16] must equal 5");
-    static_assert(DstTileSizeLog2[DstTileShape::Tile16x16] == 4, "DstTileSizeLog2[Tile16x16] must equal 4");
+    static_assert(to_underlying(DstTileShape::Tile32x32) == 0, "DstTileShape::Tile32x32 must equal 0");
+    static_assert(to_underlying(DstTileShape::Tile32x16) == 1, "DstTileShape::Tile32x16 must equal 1");
+    static_assert(to_underlying(DstTileShape::Tile16x16) == 2, "DstTileShape::Tile16x16 must equal 2");
+    static_assert(DstTileSizeLog2[to_underlying(DstTileShape::Tile32x32)] == 6, "DstTileSizeLog2[Tile32x32] must equal 6");
+    static_assert(DstTileSizeLog2[to_underlying(DstTileShape::Tile32x16)] == 5, "DstTileSizeLog2[Tile32x16] must equal 5");
+    static_assert(DstTileSizeLog2[to_underlying(DstTileShape::Tile16x16)] == 4, "DstTileSizeLog2[Tile16x16] must equal 4");
 
-    std::uint32_t dst_index = tile_index << DstTileSizeLog2[tile_shape];
+    std::uint32_t dst_index = tile_index << DstTileSizeLog2[to_underlying(tile_shape)];
     dst_index               = dst_index + get_dest_buffer_base();
     if constexpr (unpack_destination == UnpackDestination::DestReg)
     {

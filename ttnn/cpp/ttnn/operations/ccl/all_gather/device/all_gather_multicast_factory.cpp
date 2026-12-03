@@ -4,10 +4,10 @@
 
 #include "all_gather_multicast_factory.hpp"
 
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include "ttnn/global_semaphore.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/operations/ccl/common/host/descriptor_runtime_args.hpp"
@@ -74,8 +74,10 @@ tt::tt_metal::ProgramDescriptor build_multicast_descriptor_at(
             input_tensor, sender_device_coord, -1, axis_topology, axis);
 
         // A load-balancing technique (alternating between two imbalanced routes) is used
-        // in even-sized rings.
-        const bool axis_load_balance = tt::tt_fabric::is_ring_or_torus(axis_topology) && (axis_size % 2 == 0);
+        // in even-sized rings of 4 or more devices. A 2-device ring has a 0-hop alternate route
+        // (it reaches no device), so it keeps the single route.
+        const bool axis_load_balance =
+            tt::tt_fabric::is_ring_or_torus(axis_topology) && (axis_size % 2 == 0) && (axis_size > 2);
         if (axis == 1) {
             e_hops = fwd_hops;
             w_hops = bwd_hops;
@@ -98,7 +100,7 @@ tt::tt_metal::ProgramDescriptor build_multicast_descriptor_at(
     const auto sender_fabric_node_id = mesh_device->get_fabric_node_id(sender_device_coord);
     auto physical_slot = [&](const MeshCoordinate& neighbor) {
         const auto dir = tt::tt_fabric::get_eth_forwarding_direction(
-            sender_fabric_node_id, mesh_device->get_fabric_node_id(neighbor));
+            *mesh_device, sender_fabric_node_id, mesh_device->get_fabric_node_id(neighbor));
         TT_FATAL(
             dir.has_value() && static_cast<uint32_t>(dir.value()) < tt::tt_fabric::eth_chan_directions::Z,
             "AllGather expected a cardinal (E/W/N/S) fabric forwarding direction to a mesh neighbor");
@@ -202,7 +204,7 @@ tt::tt_metal::ProgramDescriptor build_multicast_descriptor_at(
     // and device index.
     ////////////////////////////////////////////////////////////////
 
-    const uint32_t input_page_size = input_tensor.buffer()->aligned_page_size();
+    const uint32_t input_page_size = input_tensor.mesh_buffer().aligned_page_size();
     const auto& input_shape = input_tensor.padded_shape();
 
     // --- Copy mode ---
@@ -213,8 +215,8 @@ tt::tt_metal::ProgramDescriptor build_multicast_descriptor_at(
     //   concat  (out > in) : 1 chunk per input page, output_chunks_per_page > 1; each chunk
     //                        lands at a byte offset within a shared output page.
     //   split   (in > out) : split_factor chunks per input page, output_chunks_per_page = 1.
-    const uint32_t input_unaligned_page_size = input_tensor.buffer()->page_size();
-    const uint32_t output_unaligned_page_size = output_tensor.buffer()->page_size();
+    const uint32_t input_unaligned_page_size = input_tensor.mesh_buffer().page_size();
+    const uint32_t output_unaligned_page_size = output_tensor.mesh_buffer().page_size();
     // matched/concat write a whole aligned input page (== L1 read stride) into an output slot;
     // split writes output-content-sized pieces to separate output page bases.
     const bool is_split = input_unaligned_page_size > output_unaligned_page_size;
@@ -225,7 +227,7 @@ tt::tt_metal::ProgramDescriptor build_multicast_descriptor_at(
         output_chunks_per_page == 1 || input_page_size == input_unaligned_page_size,
         "concat requires an unpadded input page");  // so slots align to content
 
-    const uint32_t num_input_pages = input_tensor.buffer()->num_pages();
+    const uint32_t num_input_pages = input_tensor.mesh_buffer().num_pages();
     const uint32_t num_output_chunks = num_input_pages * split_factor;
     TT_FATAL(
         num_output_chunks / split_factor == num_input_pages,

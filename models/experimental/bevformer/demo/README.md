@@ -51,18 +51,25 @@ on Blackhole only.
 
 ## Recorded smoke results
 
-These runs were performed on a BH P100 with tt-metal commit
-`725bec70b29abddd84e78cb57dbd387eb0f1aee8`, with the commands above:
+These runs used the commands above on `main`:
 
-| Variant | BEV size | Encoder layers | Device FPS |
+| Variant | BEV size | Encoder layers | Device FPS, P100 | Device FPS, P150 |
+| --- | ---: | ---: | ---: | ---: |
+| tiny | 50 | 3 | 54.43 | 55.43 |
+| small | 150 | 3 | 14.86 | 15.89 |
+| base | 200 | 6 | 5.92 | 6.51 |
+
+| Card | Enabled Tensix cores | Compute grid | DRAM channels |
 | --- | ---: | ---: | ---: |
-| tiny | 50 | 3 | 13.61 |
-| small | 150 | 3 | 2.55 |
-| base | 200 | 6 | 1.31 |
+| P100 | 120 | 11x10 | 7 |
+| P150 | 140 | 13x10 | 8 |
 
-Compare runs by Device FPS (see [Output](#output)). These come from one ten-frame run per variant
-with random weights and validate end-to-end execution only; they are not statistically characterized
-benchmark results.
+The P150 ran firmware 19.12.0 with its Tensix disable count set to 0 (`tt-update-tensix-disable-count`), which
+enables all 14 columns; one column goes to dispatch.
+
+Compare runs by Device FPS (see [Output](#output)). Each is the mean of three ten-frame runs per variant with random
+weights at the variant's full depth (no `BEVFORMER_NUM_LAYERS`); they validate end-to-end execution only and are not
+statistically characterized benchmark results.
 
 ## Model configuration
 
