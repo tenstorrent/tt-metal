@@ -142,8 +142,10 @@ def resolve_effective_max_steps(training_cfg: TrainingConfig, steps_per_epoch: f
 # ── Mesh / device ─────────────────────────────────────────────────────────────
 
 
-def init_context_parallel(device_cfg: DeviceConfig) -> None:
+def init_context_parallel(device_cfg: DeviceConfig, model_type: str) -> None:
     """Turn on context parallelism. Runs before the model is built: RoPE tables and attention read the CP layout."""
+    if model_type != "llama":
+        raise NotImplementedError(f"Context parallelism is supported for llama only, not {model_type}")
     ttml.autograd.AutoContext.get_instance().initialize_parallelism_context(
         ttml.autograd.DistributedConfig(enable_tp=device_cfg.enable_tp, cp=device_cfg.cp_config)
     )
@@ -478,7 +480,7 @@ def run_training(
 ) -> None:
     """Build dataset/model/optimizer/callbacks/trainer from configs + CLI overrides, then run training."""
     if device_cfg.enable_cp:
-        init_context_parallel(device_cfg)
+        init_context_parallel(device_cfg, model_cfg.model_type)
     mem_guard = None
     if args.track_memory:
         # Open the capture here so the setup snapshots below land in one session; held for the
@@ -520,9 +522,7 @@ def run_training(
     # Lazy alloc only helps when sharding, so default it on under FSDP (--no-lazy to disable).
     lazy_init = device_cfg.enable_fsdp and not args.no_lazy
     print("Building model...", flush=True)
-    model = instantiate_model_from_config(
-        model_cfg, lazy_init=lazy_init, tp_strategy=tp_strategy, use_cp=device_cfg.enable_cp
-    )
+    model = instantiate_model_from_config(model_cfg, lazy_init=lazy_init, tp_strategy=tp_strategy)
 
     flops_per_token = 0
     flops_fn = FLOPS_REGISTRY.get(model_cfg.model_type)

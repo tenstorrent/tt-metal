@@ -16,6 +16,11 @@ from ttml.modules import AbstractModuleBase, LinearLayer, ColumnParallelLinear, 
 from ttml.parallel import TPStrategy
 
 
+def _cp_enabled() -> bool:
+    ctx = ttml.autograd.AutoContext.get_instance()
+    return ctx.is_parallelism_context_initialized() and ctx.get_parallelism_context().is_cp_enabled()
+
+
 class GroupedQueryAttention(AbstractModuleBase):
     """Grouped-query attention (GQA) with optional tensor-parallel linear layers.
 
@@ -27,8 +32,8 @@ class GroupedQueryAttention(AbstractModuleBase):
     ``use_composite_sdpa`` selects ``scaled_dot_product_attention_composite`` for the
     forward without a KV cache; it also accepts non-broadcast masks such as ``(B, 1, S, S)``.
     The KV-cache forward picks the fused SDPA for a ``[1, 1, S, S]`` mask and the composite otherwise.
-    ``use_cp`` runs the forward without a KV cache through ``ring_attention_sdpa`` over the context-parallel axis;
-    the KV-cache forward is unchanged.
+    When the parallelism context has CP at construction, the forward without a KV cache runs ``ring_attention_sdpa``
+    over the context-parallel axis, as the RoPE tables built then hold the CP positions.
     """
 
     def __init__(
@@ -42,7 +47,6 @@ class GroupedQueryAttention(AbstractModuleBase):
         tp_strategy: TPStrategy = TPStrategy.NONE,
         out_proj_init: Optional[Callable] = None,
         use_composite_sdpa: bool = False,
-        use_cp: bool = False,
     ) -> None:
         super().__init__()
 
@@ -58,7 +62,9 @@ class GroupedQueryAttention(AbstractModuleBase):
         self.embedding_size = embedding_size
         self.dropout_prob = dropout
         self.rope_params = rope_params
-        if use_cp:
+        if _cp_enabled():
+            if use_composite_sdpa:
+                raise ValueError("use_composite_sdpa is not supported under context parallelism")
             self.sdpa_op = ttml.ops.distributed.ring_attention_sdpa
         elif use_composite_sdpa:
             self.sdpa_op = ttml.ops.attention.scaled_dot_product_attention_composite

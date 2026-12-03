@@ -28,13 +28,13 @@ for _name in ("train", "callbacks"):
         del sys.modules[_name]
 
 from callbacks import EpochCallback  # noqa: E402
-from model_builders import create_model, parse_model_config  # noqa: E402
 from ttml.datasets import causal_lm_cp_collate_fn  # noqa: E402
 from train import (  # noqa: E402
     DeviceConfig,
     TrainingConfig,
     build_collate,
     build_lr_lambda,
+    init_context_parallel,
     resolve_data_parallel_axes,
     resolve_effective_max_steps,
     resolve_warmup_steps,
@@ -196,9 +196,10 @@ def test_data_parallel_size_counts_only_batch_sharding_axes(axes, expected_axes,
     assert resolve_data_parallel_axes(_mesh(**axes)) == (expected_axes, expected_size)
 
 
-def test_create_model_rejects_cp_for_non_llama():
+def test_context_parallel_rejects_non_llama():
+    device_cfg = DeviceConfig({"device_config": {"enable_cp": True, "mesh_shape": [1, 2]}})
     with pytest.raises(NotImplementedError, match="llama only"):
-        create_model(parse_model_config({"transformer_config": {"model_type": "gpt2"}}), use_cp=True)
+        init_context_parallel(device_cfg, "gpt2")
 
 
 def test_build_collate_takes_the_cp_collate_under_cp():

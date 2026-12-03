@@ -2,7 +2,8 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Python context parallelism: config, mesh naming, CP token order and batch layout, ring attention on a [1, 2] mesh."""
+"""Python context parallelism: config, mesh naming, CP token order and batch layout, ring attention and a Llama with
+CP against the same Llama without CP, on one [1, 2] mesh."""
 
 import numpy as np
 import pytest
@@ -12,6 +13,7 @@ import ttml
 from ttml.common.config import DeviceConfig
 from ttml.common.utils import build_mesh
 from ttml.datasets import causal_lm_cp_collate_fn
+from ttml.models.llama import Llama, LlamaConfig
 from ttml.trainers.grpo_trainer.grpo_ttml_model import open_device
 
 
@@ -77,22 +79,70 @@ def _concat(dim):
     return ttml.core.distributed.concat_mesh_to_tensor_composer(device, dim)
 
 
+LLAMA_SEQ, LLAMA_VOCAB = 128, 256
+LLAMA_CONFIG = dict(
+    hidden_size=64,
+    intermediate_size=128,
+    num_hidden_layers=2,
+    num_attention_heads=2,
+    num_key_value_heads=1,
+    vocab_size=LLAMA_VOCAB,
+    max_position_embeddings=LLAMA_SEQ,
+)
+
+
+def _gather(tensor):
+    return np.asarray(ttml.Sharding.from_tensor(tensor).gather(tensor), dtype=np.float32)
+
+
+def _grads(model):
+    return {name: _gather(t.get_grad_tensor()) for name, t in model.named_parameters()}
+
+
+def _backward_loss(logits, labels):
+    ttml.ops.loss.cross_entropy_loss(logits, labels, ttml.ops.ReduceType.MEAN).backward(False)
+
+
+def _llama_tokens():
+    rng = np.random.default_rng(0)
+    return [rng.integers(0, LLAMA_VOCAB, size=LLAMA_SEQ).astype(np.uint32) for _ in range(2)]
+
+
+def _run_llama_without_cp():
+    """Logits, weights and gradients of a Llama without CP, on the sequence replicated on each device."""
+    tokens, labels = _llama_tokens()
+    model = Llama(LlamaConfig(**LLAMA_CONFIG))
+    ids = ttml.autograd.Tensor.from_numpy(
+        tokens.reshape(1, 1, 1, LLAMA_SEQ), ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32
+    )
+    targets = ttml.autograd.Tensor.from_numpy(labels.reshape(1, LLAMA_SEQ), ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32)
+    logits = model(ids, None)
+    _backward_loss(logits, targets)
+    weights = {name: _gather(tensor) for name, tensor in model.named_parameters()}
+    result = logits.to_numpy(composer=_concat(0))[:1], weights, _grads(model)
+    ttml.autograd.AutoContext.get_instance().reset_graph()
+    return result
+
+
 @pytest.fixture(scope="module")
 def cp_mesh(fresh_device_mesh):
+    """The [1, 2] mesh with zig-zag CP on, yielded with the Llama reference without CP: once CP is on, every Llama
+    built runs ring attention, so the reference is computed first."""
     with fresh_device_mesh((1, 2), ("dp", "cp"), what="cp") as mesh:
+        reference = _run_llama_without_cp()
         ttml.autograd.AutoContext.get_instance().initialize_parallelism_context(
             ttml.autograd.DistributedConfig(
                 cp=ttml.autograd.ContextParallelConfig(sharding=ttml.autograd.CpSharding.ZigZag)
             )
         )
-        yield mesh
+        yield mesh, reference
 
 
 @pytest.mark.requires_device
 def test_parallelism_context_puts_cp_on_mesh_axis(cp_mesh):
     pctx = _pctx()
     assert pctx.is_cp_enabled()
-    assert pctx.get_cp_axis() == cp_mesh.axis_index("cp")
+    assert pctx.get_cp_axis() == cp_mesh[0].axis_index("cp")
     assert pctx.get_cp_size() == 2
     assert pctx.get_cp_config().sharding == ttml.autograd.CpSharding.ZigZag
     assert ttml.autograd.AutoContext.get_instance().is_distributed_context_initialized()
@@ -135,9 +185,7 @@ def test_cp_collate_shards_tokens_in_cp_order(cp_mesh):
 
     np.testing.assert_array_equal(batch.input_ids.to_numpy(composer=_concat(3)).reshape(2, seq), ids[:, order])
     np.testing.assert_array_equal(batch.labels.to_numpy(composer=_concat(1)), labels[:, order])
-    np.testing.assert_allclose(
-        batch.loss_mask.to_numpy(composer=_concat(2)).reshape(2, seq), mask[:, order], rtol=1e-2
-    )
+    np.testing.assert_allclose(batch.loss_mask.to_numpy(composer=_concat(2)).reshape(2, seq), mask[:, order], rtol=1e-2)
 
 
 @pytest.mark.requires_device
@@ -177,3 +225,28 @@ def test_ring_attention_zigzag_gqa_head_dim_256(cp_mesh):
     ]
     want = ttml.ops.attention.scaled_dot_product_attention(*replicated).to_numpy(composer=_concat(0))[:1]
     np.testing.assert_allclose(got[:, :, np.argsort(order), :], want, rtol=2e-2, atol=5e-2)
+
+
+def _relative_l2(got, want):
+    return np.linalg.norm(got - want) / np.linalg.norm(want)
+
+
+@pytest.mark.requires_device
+def test_llama_under_cp_matches_llama_without_cp(cp_mesh):
+    _, (want_logits, weights, want_grads) = cp_mesh
+    tokens, labels = _llama_tokens()
+    model = Llama(LlamaConfig(**LLAMA_CONFIG))
+    for name, tensor in model.named_parameters():
+        ttml.autograd.assign_numpy(tensor, weights[name])
+    batch = causal_lm_cp_collate_fn([{"input_ids": tokens.tolist(), "labels": labels.tolist()}], LLAMA_SEQ)
+    logits = model(batch.input_ids, None)
+    _backward_loss(logits, batch.labels)
+    ttml.sync_gradients(model.parameters())
+    order = np.asarray(_pctx().cp_token_order(LLAMA_SEQ))
+    got_logits = logits.to_numpy(composer=_concat(2))[:, :, np.argsort(order), :]
+    got_grads = _grads(model)
+    ttml.autograd.AutoContext.get_instance().reset_graph()
+
+    assert _relative_l2(got_logits, want_logits) < 2e-2
+    for name, want in want_grads.items():
+        assert _relative_l2(got_grads[name], want) < 5e-2, name
