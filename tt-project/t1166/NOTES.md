@@ -54,7 +54,24 @@ Three clips, same start frame (ex4 hedgehog, `/home/smarton/fasth3/data/t1166/fr
   that reason, conclude NOT DECIDED by the rule, show R's own numbers only, and put the longer twin in a follow-up
   (a CPU reference at 107 frames is over the 6 h limit: #1143's sizing).
 
-## Next steps (in order)
+## State at the third hand-off (2026-12-02 17:05 PST, run 4311): done
+
+- Jobs 293 (twin, v1n.r, 49 forwards, 142.8 s in the job record) and 294 (yardstick, h3.r, 34.8 s) ended 0 with their
+  clips; logs `/var/log/tt-device-broker/2026-12-03_000325_293.log` and `2026-12-03_000328_294.log` (the broker reuses
+  job ids: older logs ending in `_293.log` are other tasks').
+- `post1166.py` fixed twice before the compare counted: `job_of()` reads only the newest log of a job id and strips the
+  broker's `[HH:MM:SS] [stdout] ` prefix; its four-off table expects `sdpa_fidelity` `None`
+  (`transformer_block_minimax_h3.py:169` at 4e1ea29b1714) and it proves the load only from the kept clip's own job.
+- Compare ran; every validity line of T and Y passes. Verdict by the rule: THE REFERENCE IS AS SOFT (line a holds, line c
+  does not, crops read for line b: R and T show the same blurred picture, Y is crisper). Written to
+  `/home/smarton/fasth3/private/erosmax-full-ref/CONCLUSION.txt`; table in `TABLE.txt`, page `sheet/index.html`.
+- The rule's text calls frame 0 the start picture's own decode; frame 0 is already soft in R and T (0.66, 0.65 against
+  Y's 1.10), so the model redraws it. Reported, rule not rewritten.
+- Removed: `jit`, `dit_cache`, `tmp` under `/home/smarton/fasth3/data/t1166/`. Kept (361 M): `ref/`, `out/`, `frames/`,
+  `tree-4e1ea29b1714/`, so the compare can be rerun. Change ledger entry 6991 stays open until 12-16.
+- `watch1166b` stopped with `ttp detach --stop`. Nothing of this task runs.
+
+## Next steps (all done in run 4311; kept as the record of the method)
 
 0. Second round: `cat tt-project/t1166/twin2.done tt-project/t1166/y2.done` (0 each); job logs
    `/var/log/tt-device-broker/*_293.log` and `*_294.log`. Where step 1 says `twin.done`, `y.done`, read these.

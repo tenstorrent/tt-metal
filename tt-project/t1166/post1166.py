@@ -56,7 +56,9 @@ TO_YUV = "scale=out_color_matrix=bt601:out_range=tv:flags=accurate_rnd+full_chro
 PST = ZoneInfo("America/Los_Angeles")
 CLIPS = {"R": ("ComfyUI on CPU, ErosMax full (v1n)", None), "T": ("device twin, ErosMax full (v1n)", "v1n.r"),
          "Y": ("yardstick: base H3 full on the device", "h3.r")}
-FOUR = {"agmm_pins": "False", "ff1_fidelity": "MathFidelity.HiFi2", "qkv_fidelity": "MathFidelity.HiFi2", "sdpa_fidelity": "MathFidelity.HiFi2"}
+# sdpa_fidelity None: the attention matmul at the op's own HiFi2 (transformer_block_minimax_h3.py:169 at 4e1ea29b1714:
+# LoFi if the pruned speed defaults are on, else None); the same table as drive_t1166.py's FOUR_OFF.
+FOUR = {"agmm_pins": "False", "ff1_fidelity": "MathFidelity.HiFi2", "qkv_fidelity": "MathFidelity.HiFi2", "sdpa_fidelity": "None"}
 
 
 def run(cmd, **kw):
@@ -239,8 +241,13 @@ def job_of(key):
         ids += [x.split()[-1] for x in state.read_text().splitlines() if " job " in x.replace("\t", " ")] if state.exists() else []
     lines = []
     for i in ids:
-        for log in sorted(Path("/var/log/tt-device-broker").glob(f"*_{i}.log")):
-            lines += [f"job {i}: {x.strip()}" for x in log.read_text(errors="replace").splitlines() if x.startswith(("load_switches=", "file=", "SHA="))]
+        # the broker reuses job ids (two older logs end in _293.log): the newest log is this task's job; its lines
+        # carry a "[HH:MM:SS] [stdout] " prefix
+        for log in sorted(Path("/var/log/tt-device-broker").glob(f"*_{i}.log"))[-1:]:
+            for x in log.read_text(errors="replace").splitlines():
+                x = x.split("[stdout] ", 1)[-1].strip()
+                if x.startswith(("load_switches=", "file=", "SHA=")):
+                    lines.append(f"job {i}: {x}")
     return ids, lines
 
 
@@ -253,6 +260,9 @@ def validity(rec, label, key):
     lines = [x for x in lines if x.startswith(f"job {rec.get('job')}:")]
     setup = D / "out" / label / "setup.jsonl"
     loads = [json.loads(x) for x in setup.read_text().splitlines() if '"kind": "load"' in x] if setup.exists() else []
+    # as with the log: only the load of the job that made the kept clip (job 277's record says False for the same
+    # values: its driver's table asked for the string "MathFidelity.HiFi2" at sdpa_fidelity)
+    loads = [x for x in loads if str(x.get("job")) == str(rec.get("job"))]
     expected_file = {"v1n.r": "v1n.safetensors", "h3.r": "none"}[label]
     checks = [
         (noise.get("result") == "replaced" and noise.get("ref_video_file") == ref_sha, f"start noise replaced by the reference's (sha256 {ref_sha}): {noise.get('result')}, file {noise.get('ref_video_file')}"),
@@ -265,8 +275,8 @@ def validity(rec, label, key):
     ]
     if label == "v1n.r":
         applied = rec.get("applied") or {}
-        checks.append((bool(rec.get("four_off")) and all(applied.get(k) == v for k, v in FOUR.items()) and all(x.get("four_off") for x in loads),
-                       f"the four speed defaults off at load: {{k: applied[k] for the four}} = { {k: applied.get(k) for k in FOUR} }, load record(s) {[x.get('four_off') for x in loads]}"))
+        checks.append((bool(rec.get("four_off")) and all(applied.get(k) == v for k, v in FOUR.items()) and bool(loads) and all(x.get("four_off") for x in loads),
+                       f"the four speed defaults off at load: {{k: applied[k] for the four}} = { {k: applied.get(k) for k in FOUR} }, load record of job {rec.get('job')}: {[x.get('four_off') for x in loads]}"))
     return {"jobs": ids, "job_log": lines, "applied": rec.get("applied"), "checks": [[bool(ok), what] for ok, what in checks],
             "valid": all(ok for ok, _ in checks)}
 
