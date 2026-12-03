@@ -4,6 +4,62 @@ Folder: `/home/smarton/fasth3/data`. Measure: the disk check's own, `timeout 120
 The check refused submits above 1150 G at the time of the clean-up; its line is 1300 G since later on 12-02.
 The check and its line were not touched.
 
+## Run of 21:00-21:10 PST 12-02 (the JIT rows' time): nothing deleted, 552 G free, the task closes
+
+Whole task: 136.1 G deleted (85.5 G at 05:20-05:44, 12.1 G at 13:58-14:06, 38.5 G at 14:57 PST; `deleted.log`).
+
+### JIT row
+
+| folder | G | outcome |
+|---|---|---|
+| t789 group (12 folders) | 7.0 | deleted 13:58-14:01 PST |
+| `t1115/jit` | 12.0 | stays: the 14:45 PST rule (kept by the 17:38 and 19:56 PST updates) holds it while `tt-project/t1165/prep1165.sh` names it, and line 21 still does. Task #1165 is done and no file of the 68 non-terminal tasks names t1115 (grep at 21:01 PST), so only that rule holds it |
+| `t875/jit` | 16.8 beyond t925's copy | stays: task #925 is queued and its `prep925.sh` copies from it. t925's copy untouched |
+
+`jit1147.sh` was not run: its checks read only open tasks' files, so it would have taken `t1115/jit` against the rule.
+
+### Room at 21:03 PST
+
+- /home: 553 G free at 21:00, 552 G at 21:03 PST (`df -BG /home`); the submit floor is 300 G, so 252 G to spare.
+- Data folder: 1089 G as the sum of its 188 top-level entries, one `du -sx` a call (`end-1202-2105/du.tsv`,
+  `end1147.sh`). This is an upper bound of the check's measure: a file hard-linked between two folders counts in
+  both (t875 and t925 JIT 11.4 G, the VAE decoder in t772 and t828 4.6 G). The line is 1300 G: 211 G or more to spare.
+- Check's own measure earlier: 1122 G at 05:22 PST before the first deletes, 1003 G at 05:43 PST after them.
+- Task #1123 is done; its rows ran and its own leaves are gone (t1123 holds 7.9 G).
+
+Largest (G): t1060 118.0, t1186 82.2, shared 77.2, t1125 70.0, t772 70.0, ltx25 66.2, t940 45.2, t1187 43.9,
+t1188 43.8, t807 39.6, t875 29.0, te0817 24.5, t498 24.5, gemma-3-12b-it 22.7, t1189 18.7, t1165 16.7, t1029 16.3,
+t1124 15.1, t1081 12.1, t1115 12.0, t925 11.9, t1140 11.8, t1104 10.6, t1143 9.8.
+
+Broker at 21:00 PST: job 340 of another project running; queued 341 (task #1187), 342 (#1189), 343 (#1186),
+344 (#1191), 345 (#1188), 346 (sulphur).
+
+### Weight-cache leaves of 1 G or more (21:05 PST; `end-1202-2105/leaves.raw`, `links-open.raw`, `grep-open.raw`)
+
+| leaf | G | who holds it |
+|---|---|---|
+| `t1060/dit_cache` (fl2v_turbo 62.1, text_encoder 46.9, vae_decoder 4.6) | 114.1 | never-touch list |
+| `t1186/dit_cache-main-s3hf` (hyperflow_8step leaf) | 62.1 | open task #1186's own (job 343 queued) |
+| `t1187/dit_cache` and `t1188/dit_cache`: each a real `comfy_pruned_s3_40225724328_resident_adaln` leaf | 38.6 each | open tasks #1187 and #1188, their own. The same leaf twice: one could be a link to the other (38.6 G) |
+| `t772/dit_cache/all` fl2v_turbo leaf | 62.1 | links from running task #1189 (`prepb1189.sh`) |
+| `t772`/`t828` vae_decoder (hard-linked) | 4.6 | links from open tasks #1186, #1187, #1188, #1189, #925 |
+| `t807/dit_cache` v1t leaf | 38.6 | links from queued tasks #890, #901; `tt-project/t1191/run1191.sh` builds the same leaf name (`comfy_pruned_v1t_<size>_resident_adaln`) |
+| `t940/dit_cache` v1nm leaf | 38.6 | never-touch list only: no link from an open task's data folder, no open task's file names it |
+
+### What else could go, and what each needs
+
+| item | G | needs |
+|---|---|---|
+| `t940/dit_cache` v1nm leaf | 38.6 | the coordinator lifting it from the never-touch list (nobody reads it) |
+| second copy of the s3 leaf (t1187 or t1188) | 38.6 | tasks #1187 and #1188: one links to the other's, or to a shared one |
+| fl2v_turbo leaf held in t772 and in t1060 | 62.1 | the coordinator's word for a link after a full compare (t1060 is never-touch; task #1189 links t772's) |
+| `t1165/jit` | up to 16.7 | the coordinator's word (task #1165 is done; folder numbered above 1122). Reflink copies of t1125's, t1143's and t1115's caches, so it frees less than its size while those stay |
+| `t1115/jit` | 12.0 | the 14:45 PST rule lifted |
+| `t875/jit` | 16.8 | task #925 closed, or its prep script pointed elsewhere |
+| clips with no same-name copy under `private/` (t1081, t1082, t1066, t979, t1098, t1072, t1064, t1020, t1048) | 31 | the user's word, or a copy to `private/` first |
+| JIT caches in never-touch folders (t1029 12.2, t1101 6.2, t1094 6.0, t940 4.4, t1060 2.3) and `t1104/jit` 6.5 | 37.6 | the never-touch list lifted for them |
+| t498 text encoder 24.5, t503/cache 2.6 | 27.1 | the LTX decision (LTX work is stopped) |
+
 ## Run of 18:01-18:10 PST 12-02 (updates of 17:38 and 17:51 PST): nothing qualified, nothing deleted, 508 G free
 
 Order: one pass now; free weight-cache leaves of finished tasks that no open task names, oldest first, until
