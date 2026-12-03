@@ -118,6 +118,12 @@ bool is_native_indexed_fill_sharding(
         return false;
     }
 
+    // The data DFB is borrowed from the output shard with one 32B-rounded entry per row, so it only fits the
+    // shard when a ROW_MAJOR row is already a multiple of 32 bytes.
+    if (input_a_spec.layout() == tt::tt_metal::Layout::ROW_MAJOR && input_a_spec.compute_page_size_bytes() % 32 != 0) {
+        return false;
+    }
+
     return true;
 }
 

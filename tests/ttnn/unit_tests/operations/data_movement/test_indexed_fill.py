@@ -1109,8 +1109,6 @@ def test_indexed_fill_docstring_padded_shape(device, expect_error):
     the padding when sharded the same way, and drops it when interleaved. The ttnn.indexed_fill docstring states
     both."""
     shape_a, shape_b = (4, 1, 32, 33), (2, 1, 32, 33)
-    # Shard rows of 48 BFLOAT16 values are 96 bytes, a multiple of 32, which the one-batch-per-core path needs
-    # (#67722).
     sharded_a = _row_major_height_sharded_padded(shape_a, 4, 48)
     torch_a = full_range_input(shape_a, ttnn.bfloat16, seed=1)
     torch_b = full_range_input(shape_b, ttnn.bfloat16, seed=2)
@@ -1135,6 +1133,24 @@ def test_indexed_fill_docstring_padded_shape(device, expect_error):
     unpadded_b = ttnn.from_torch(torch_b, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
     with expect_error(RuntimeError, "must match on every dim except dim"):
         ttnn.indexed_fill(_batch_id(device, [3, 1]), input_a, unpadded_b)
+
+
+@pytest.mark.parametrize("width", [24, 40, 48], ids=["48B_rows", "80B_rows", "96B_rows"])
+def test_indexed_fill_height_sharded_one_batch_per_core_unaligned_rows(device, width):
+    """Regression for #67722: an L1 HEIGHT_SHARDED ROW_MAJOR input with one batch per core, the output sharded the
+    same way and batch_id in L1, whose rows are not a multiple of 32 bytes, overflowed the output shard."""
+    shape_a, shape_b = (4, 1, 32, width), (2, 1, 32, width)
+    sharded = _row_major_height_sharded_padded(shape_a, 4, width)
+    torch_a = full_range_input(shape_a, ttnn.bfloat16, seed=1)
+    torch_b = full_range_input(shape_b, ttnn.bfloat16, seed=2)
+    input_a = ttnn.from_torch(torch_a, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=sharded)
+    input_b = ttnn.from_torch(torch_b, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.L1_MEMORY_CONFIG)
+
+    output = ttnn.indexed_fill(_batch_id(device, [3, 1]), input_a, input_b, memory_config=sharded)
+
+    assert output.memory_config() == sharded
+    assert_exact(golden_indexed_fill(torch_a, torch_b, torch.tensor([3, 1]), 0), ttnn.to_torch(output))
+    assert_exact(torch_a, ttnn.to_torch(input_a))
 
 
 @pytest.mark.parametrize("dim, input_b_shard_shape", [(2, (64, 64)), (3, (128, 32))], ids=["dim2", "dim3"])
