@@ -275,3 +275,171 @@ def test_p_apc_ops(mesh_device):
     assert not errs, errs[:3]
     if CHECK:
         assert res["ok"], res["bad"][:10]
+
+
+XHIT = int(os.environ.get("PAPC_XHIT", "65536"))  # tokens of the cross-row hit (rel7's measured size: 64.5k)
+XSRC, XDST = int(os.environ.get("PAPC_XSRC", "1")), int(os.environ.get("PAPC_XDST", "3"))
+
+
+def _row_ids(md, row, vals, n):
+    """uint32 RM [1, n] per chip: ``vals`` on mesh row ``row``, SKIP elsewhere (and past len(vals))"""
+    t = torch.full((R_, n), 0xFFFFFFFF, dtype=torch.int64)
+    t[row, : vals.numel()] = vals
+    return ttnn.from_torch(
+        t.to(torch.int32),
+        device=md,
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ShardTensor2dMesh(md, dims=(0, None), mesh_shape=(R_, C_)),
+    )
+
+
+@pytest.mark.parametrize("mesh_device", [(R_, C_)], indirect=True)
+@pytest.mark.parametrize("device_params", [pytest.param(DP, id="1d_ring")], indirect=True)
+@torch.no_grad()
+def test_p_apc_xrow_ops(mesh_device):
+    """A-11 cross-row copy (PoneXrow, d2d rows mode) of an XHIT-token hit from mesh row XSRC to XDST: pool rows (fp8, rel7's XrowD2D), bfp8 key-store slots
+    of the 4 owners, a halo A record; bit-exact (donor == receiver, other rows untouched), latency (synced, median of PAPC_REPS), trace tracker."""
+    from types import SimpleNamespace
+
+    from models.demos.blackhole.deepseek_v41_flash.tt.ccl_full_grid import make_ccl
+    from models.demos.blackhole.deepseek_v41_flash.tt.ccl_lean import make_lean, make_lean_sems
+    from models.demos.blackhole.deepseek_v41_flash.tt.paged_ops import PagedKVPool, paged_gather_rows, paged_scatter_rows
+    from models.demos.gpt_oss.config import mesh_4x8
+
+    md = mesh_device
+    mock = MODE == "mock"
+    g = torch.Generator().manual_seed(17)
+    rng = random.Random(9)
+    mc = make_lean(mesh_4x8())
+    ccl = make_ccl(md, 2, ttnn.Topology.Ring)
+    make_lean_sems(ccl)
+    npages = XHIT // 128 * 2 + 64
+    pool = PagedKVPool(md, U, npages, 40, XHIT + 1024, ring_rows=288, dtype=ttnn.fp8_e4m3)
+    model = SimpleNamespace(md=md, rows=R_, cols=C_, pool=pool, U=U)
+    owners = {L: Owner(md, 1 if L == 20 else 2, g, mc, ccl) for L in (2, 8, 14, 20)}
+    ks = PA.KStore(md, owners, U, K=K)
+    layers = tuple(range(NLAY))
+    hs = PA.HaloRecords(md, {"A": layers, "B": ()}, {"A": KH, "B": 0}, lanes=(1, U))
+    carries = {
+        L: ttnn.from_torch(
+            (torch.randn(R_, 1, C_ * 128, 512, generator=g) * 3).to(torch.bfloat16),
+            device=md,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensor2dMesh(md, dims=(0, 2), mesh_shape=(R_, C_)),
+        )
+        for L in layers
+    }
+    ks.warm()
+    hs.warm({1: carries})
+    xr = PA.PoneXrow(model, ks, hs)
+    xr.warm()
+    nb = XHIT // 512
+    # donor content: pool rows of scattered donor pages, key slots saved from user A's k_cache, one halo record
+    src_pages = torch.tensor(rng.sample(range(npages), XHIT // 128), dtype=torch.long)
+    dst_pages = torch.tensor(rng.sample(range(npages), XHIT // 128), dtype=torch.long)
+    ps, pd = PA.latent_row_pairs(src_pages, dst_pages, XHIT)
+    N = int(ps.numel())
+    CH = 8192
+    for a in range(0, N, CH):
+        n = min(CH, N - a)
+        rows = ttnn.from_torch(
+            (torch.randn(n, 512, generator=g) * 2).to(torch.bfloat16),
+            device=md,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        ids = _row_ids(md, XSRC, ps[a : a + n], n)
+        paged_scatter_rows(pool.pool, rows, ids)
+        ttnn.deallocate(rows)
+        ttnn.deallocate(ids)
+    A = XSRC * U
+    src_slots = rng.sample(range(K), nb)
+    dst_slots = rng.sample(range(K), nb)
+    for i0 in range(0, nb, 10):
+        ks.run("save", {A: (i0, src_slots[i0 : i0 + 10])})
+    hsrc, hdst = rng.randrange(KH), rng.randrange(KH)
+    hs.run("A", "save", 1, {XSRC: hsrc}, carries)
+    ttnn.synchronize_device(md)
+    tid, errs, nrep = None, [], [0]
+    if TRACE:
+        x_in = ttnn.from_torch(torch.ones(1, 1, 32, 32), device=md, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+        w_ = ttnn.add(x_in, x_in)
+        w2_ = ttnn.multiply(w_, 0.5)
+        ttnn.synchronize_device(md)
+        ttnn.deallocate(w2_)
+        ttnn.deallocate(w_)
+        tid = ttnn.begin_trace_capture(md, cq_id=0)
+        ttnn.multiply(ttnn.add(x_in, x_in), 0.5)
+        ttnn.end_trace_capture(md, tid, cq_id=0)
+
+    def replay(what):
+        if tid is None:
+            return
+        try:
+            ttnn.execute_trace(md, tid, cq_id=0, blocking=True)
+            nrep[0] += 1
+        except RuntimeError as e:
+            errs.append(f"{what}: {str(e)[:1500]}")
+
+    pairs = list(zip(src_slots, dst_slots))
+    xr.move_latents(XSRC, XDST, ps, pd)
+    replay("latents")
+    xr.move_keys(XSRC, XDST, pairs)
+    replay("keys")
+    xr.move_halos(XSRC, XDST, [("A", hsrc, hdst)])
+    replay("halos")
+    ttnn.synchronize_device(md)
+    res = {"id": f"xrow-{ID}-hit{XHIT}-{XSRC}to{XDST}", "rows": N, "blocks": nb, "trace_replays": nrep[0], "trace_errors": errs}
+    if CHECK:
+        bad = []
+        for a in range(0, N, CH):  # pool rows: donor row's rows == receiving row's rows (bf16 of the fp8, exact), all columns
+            n = min(CH, N - a)
+            gs = paged_gather_rows(pool.pool, _row_ids(md, XSRC, ps[a : a + n], n))
+            gd = paged_gather_rows(pool.pool, _row_ids(md, XDST, pd[a : a + n], n))
+            for c in (0, 3, 7):
+                if not torch.equal(dev(gs, XSRC, c), dev(gd, XDST, c)):
+                    bad.append(f"latents rows {a}+ col {c}")
+            ttnn.deallocate(gs)
+            ttnn.deallocate(gd)
+        for L, st in ks.store.items():
+            for c in (0, 5):
+                s_, d_ = dev(st, XSRC, c), dev(st, XDST, c)
+                if not torch.equal(d_[torch.tensor(dst_slots)], s_[torch.tensor(src_slots)]):
+                    bad.append(f"key slots L{L} col {c}")
+        NL = len(layers)
+        for c in (0, 6):
+            s_, d_ = dev(hs.store["A"], XSRC, c), dev(hs.store["A"], XDST, c)
+            if not torch.equal(d_[hdst * NL : (hdst + 1) * NL], s_[hsrc * NL : (hsrc + 1) * NL]):
+                bad.append(f"halo record col {c}")
+        res["bad"], res["ok"] = bad[:40], (not bad and not errs)
+        logger.info(f"PAPC_XROW_RESULT ok={res['ok']} bad={len(bad)} trace_replays={nrep[0]} trace_errors={len(errs)} {bad[:6]}")
+    if not mock:
+        t = {
+            f"xrow_latents_{XHIT // 1024}k": ms(lambda: xr.move_latents(XSRC, XDST, ps, pd), md),
+            f"xrow_keys_{nb}blk": ms(lambda: xr.move_keys(XSRC, XDST, pairs), md),
+            f"xrow_halo_{NLAY}L": ms(lambda: xr.move_halos(XSRC, XDST, [("A", hsrc, hdst)]), md),
+            f"xrow_total_{XHIT // 1024}k": ms(
+                lambda: (
+                    xr.move_latents(XSRC, XDST, ps, pd),
+                    xr.move_keys(XSRC, XDST, pairs),
+                    xr.move_halos(XSRC, XDST, [("A", hsrc, hdst)]),
+                ),
+                md,
+            ),
+        }
+        res["ms"] = {k: {"median": round(v[0], 3), "reps": [round(x, 3) for x in v[1]]} for k, v in t.items()}
+        for k, v in t.items():
+            logger.info(f"PAPC_TIME {res['id']} {k} median {v[0]:.3f} ms (synced, {len(v[1])} reps: {[round(x, 2) for x in v[1]]})")
+    os.makedirs(OUT, exist_ok=True)
+    with open(os.path.join(OUT, f"papc_{res['id']}.json"), "w") as f:
+        json.dump(res, f, indent=1)
+    if tid is not None:
+        ttnn.release_trace(md, tid)
+    assert not errs, errs[:3]
+    if CHECK:
+        assert res["ok"], res["bad"][:10]

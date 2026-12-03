@@ -486,20 +486,37 @@ def rebuild_head(ix, users_rows, n_entries, ids_cache):
             mesh_mapper=ttnn.ShardTensor2dMesh(md, dims=(0, None), mesh_shape=(rows, cols)),
         )
         ttnn.copy_host_to_device_tensor(host, ids_t)
+        # (each temporary is freed right after its consumer is enqueued (one queue, in order), by identity: an address-keyed dedup kept the slices alive
+        # across a trace replay (G1-op g1_ar, the tracker: 2 SliceDeviceOperation outputs))
+        own = (ix.k_cache, ix.k_head, ids_t)
+
+        def done(*ts):
+            for t_ in ts:
+                if t_ is not None and not any(t_ is o for o in own) and t_.is_allocated():
+                    ttnn.deallocate(t_)
+
         k8 = ttnn.slice(ix.k_cache, [int(u), 0, 0, 0], [int(u) + 1, 1, HL, KEY_DIM])
         k16 = ttnn.typecast(k8, ttnn.bfloat16)
+        if k16 is not k8:
+            done(k8)
         k = ttnn.to_layout(k16, ttnn.ROW_MAJOR_LAYOUT)
+        if k is not k16:
+            done(k16)
         g = ix.mc.allgather(k, ix.ccl, axis=1, dim=1)  # [1, cols, HL, 128]: g[:, c, l] = entry cols * l + c
+        if g is not k:
+            done(k)
         gp = ttnn.permute(g, (0, 2, 1, 3))
-        tab = ttnn.reshape(gp, [1, 1, HL * cols, KEY_DIM])
+        if gp is not g:
+            done(g)
+        tab = ttnn.reshape(gp, [1, 1, HL * cols, KEY_DIM])  # (a view of gp)
         tt_ = ttnn.to_layout(tab, ttnn.TILE_LAYOUT)
+        if tt_ is not tab:
+            done(gp)
         hsrc = ttnn.typecast(tt_, ttnn.bfloat8_b)
+        if hsrc is not tt_:
+            done(tt_)
         row_copy_raw(ix.k_head, hsrc, ids_t, NTh, c0=0, dst_page_b=BFP8_TILE, row_b=BFP8_TILE)
-        keep = {ix.k_cache.buffer_address(), ix.k_head.buffer_address()}
-        for t_ in (k8, k16, k, g, gp, tab, tt_, hsrc):
-            if t_.is_allocated() and t_.buffer_address() not in keep:
-                keep.add(t_.buffer_address())
-                ttnn.deallocate(t_)
+        done(hsrc)
 
 
 # ---- cross-row hits (DSV41_APC_PAGED_XROW=1) -------------------------------------------------------------------------------------------
