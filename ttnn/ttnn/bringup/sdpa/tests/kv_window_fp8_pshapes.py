@@ -78,7 +78,8 @@ def timed(call, device, reps):
     return statistics.median(ts), (time.perf_counter() - t0) * 1e3 / reps
 
 
-def main():
+def main(device=None):
+    """device: an open device to use (kept open), else one is opened and closed here. Returns the bad count."""
     chunks, hists = _ints("PS_CHUNKS", "1024,2048,3072,5120"), _ints("PS_HIST", "4096,131072,1048576")
     reps, pool_n = int(os.environ.get("PS_REPS", "10")), int(os.environ.get("PS_POOL", "65536"))
     with_bf16 = os.environ.get("PS_BF16", "1") == "1"
@@ -92,7 +93,9 @@ def main():
     ckc = ttnn.types.BlackholeComputeKernelConfig(
         math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False
     )
-    device = ttnn.open_device(device_id=int(os.environ.get("PS_DEVICE", "0")))
+    own = device is None
+    if own:
+        device = ttnn.open_device(device_id=int(os.environ.get("PS_DEVICE", "0")))
     rows, bad = [], 0
     try:
         for T in hists:
@@ -155,11 +158,12 @@ def main():
                 if t is not None:
                     ttnn.deallocate(t)
     finally:
-        ttnn.close_device(device)
+        if own:
+            ttnn.close_device(device)
     (out_dir / "pshapes.json").write_text(json.dumps(rows, indent=1))
     print(f"PONE_KERN_PS_RESULT configs {len(rows)} bad {bad}", flush=True)
-    sys.exit(1 if bad else 0)
+    return bad
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(1 if main() else 0)

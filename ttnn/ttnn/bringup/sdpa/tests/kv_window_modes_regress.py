@@ -165,13 +165,16 @@ CASES = [
 ]
 
 
-def main():
+def main(device=None):
+    """device: an open device to use (kept open), else one is opened and closed here. Returns the bad count."""
     mode, out_dir = os.environ["REGRESS_MODE"], Path(os.environ["REGRESS_DIR"])
     reps = int(os.environ.get("REGRESS_REPS", "10"))
     only = [s for s in os.environ.get("REGRESS_CASES", "").split(",") if s]
     out_dir.mkdir(parents=True, exist_ok=True)
     print(f"PONE_KERN_REGRESS ttnn {ttnn.__file__} lib {os.environ.get('LD_LIBRARY_PATH')} mode {mode}", flush=True)
-    device = ttnn.open_device(device_id=int(os.environ.get("REGRESS_DEVICE", "0")))
+    own = device is None
+    if own:
+        device = ttnn.open_device(device_id=int(os.environ.get("REGRESS_DEVICE", "0")))
     results, bad = [], 0
     try:
         for case in CASES:
@@ -208,11 +211,12 @@ def main():
             print("PONE_KERN_REGRESS " + json.dumps(row), flush=True)
             ttnn.synchronize_device(device)
     finally:
-        ttnn.close_device(device)
+        if own:
+            ttnn.close_device(device)
     (out_dir / f"result_{mode}.json").write_text(json.dumps(results, indent=1))
     print(f"PONE_KERN_REGRESS_RESULT mode {mode} cases {len(results)} bad {bad}", flush=True)
-    sys.exit(1 if bad else 0)
+    return bad
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(1 if main() else 0)
