@@ -19,7 +19,7 @@ P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t1227; D
 B=$P/worktrees/t1140-land; BUILD=$(cat $P/t1140/COMMIT.build); JIT=$R/jit
 [ "$LABEL" = lxd ] || { echo "T1227_INPUT this runner renders label lxd (got $LABEL)"; exit 2; }
 for t in ${PLAN//,/ } ${OPT//,/ }; do
-  case $t in a-s | a-d | pa-d | pa-s | fa-d | x2a-d | p-d | p-s) ;; *) echo "T1227_INPUT no clip token $t"; exit 2 ;; esac
+  case $t in a-s | a-d | pa-d | pa-s | fa-d | x2a-d | p-d | p-s | da-d | bx2a-d) ;; *) echo "T1227_INPUT no clip token $t"; exit 2 ;; esac
 done
 [ "$(cat $P/t1140/build1140.done 2>/dev/null)" = 0 ] || { echo "T1227_INPUT task 1140's build is not finished clean"; exit 3; }
 W=$R/tree-${SHA:0:12}
@@ -70,6 +70,7 @@ for f in $T1227_ADAPTER $DST/cache_dict.json $B/ttnn/ttnn/_ttnn.so $B/build_Rele
   $E/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3/TP1_0_mesh4x8_fp32 $E/vision_tower/TP4_0_SP8_1_mesh4x8_bf16_c219b85170ae1 \
   $ENC \
   $T1227_CASES $R/frames/ex4-first.png $R/frames/ex4-last.png $R/frames/ex4-sheet.jpg $R/frames/ex2-first.png $R/frames/ex2-last.png \
+  $R/frames/ex4dim-first.png $R/frames/ex4dim-last.png $R/frames/ex2bright-first.png $R/frames/ex2bright-last.png \
   $TT_METAL_CACHE; do
   [ -e "$f" ] || { echo "T1227_INPUT missing $f"; exit 3; }
 done

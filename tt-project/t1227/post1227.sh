@@ -32,7 +32,7 @@ mv $X/meas/lxd.jsonl.tmp $X/meas/lxd.jsonl
 CTL=$X/clips/lxd-a-d-s44.mp4; CL="a-d anchors only dense"
 [ -s $CTL ] || { CTL=/home/smarton/fasth3/private/lx-fl-pops/repro/clips/lxhr-r-s44.mp4; CL="job 411 anchors only dense"; }
 for n in $names; do
-  k=${n#lxd-}; k=${k%-s44}; case=ex4; [ $k != x2a-d ] || case=ex2
+  k=${n#lxd-}; k=${k%-s44}; case=ex4; [ $k != x2a-d ] || case=ex2; [ $k != da-d ] || case=ex4dim; [ $k != bx2a-d ] || case=ex2bright
   if [ $k != a-d ] && [ ! -s $X/clips/pair-$k.mp4 ]; then
     ffmpeg -v error -y -threads 4 -i $CTL -i $X/clips/$n.mp4 -filter_complex \
 "[0:v]split[a0][a1];[1:v]split[b0][b1];\

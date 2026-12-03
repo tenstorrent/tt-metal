@@ -12,6 +12,8 @@ num_inference_steps 5, shifts 12.0 / 3.0, strength 1.0) with one thing changed, 
   p-d    serving's 12-02 packing (H3_ANCHORED_REFS False: the caller's plain reference only, the job's frames
          dropped): the plain sheet picture alone, no anchor, dense
   p-s    the same, ddss
+  da-d   a-d with both ex4 pictures dimmed to the level p-d renders at (every value times 0.5854, picture luma 74), dense
+  bx2a-d x2a-d with both ex2 pictures raised to ex4's level (one gamma curve, picture luma 127), dense
 The process runs with H3_SOL_ATTN=1 (LightX2V's reference jobs are dense by default at 51a4e808fa4c); a dense clip
 sets H3_SOL_DENSE_JOB=1 for its own request, which the pipeline reads per request.
 Noise: an anchors-only clip draws job 411's noise by itself (same seed, same shapes). A clip with a plain picture
@@ -59,6 +61,7 @@ OPT = [x for x in os.environ.get("T1227_OPT", "").split(",") if x]  # rendered o
 CLIPS = {  # token -> (case, the plain reference picture ahead of the anchors or None, every forward dense)
     "a-d": ("ex4", None, True), "a-s": ("ex4", None, False), "pa-d": ("ex4", "sheet", True), "pa-s": ("ex4", "sheet", False),
     "fa-d": ("ex4", "first", True), "x2a-d": ("ex2", None, True), "p-d": ("ex4", "sheet", True), "p-s": ("ex4", "sheet", False),
+    "da-d": ("ex4dim", None, True), "bx2a-d": ("ex2bright", None, True),
 }
 PLAIN_ONLY = ("p-d", "p-s")  # no anchored picture at all
 ANCHOR_SHAPES = ((1, 48, 84), (1, 48, 84))  # job 411's two anchors' conditioning noise shapes (lxd-a-d-s44.json)

@@ -1,0 +1,11 @@
+T1227 check ok: lxd on 51a4e808fa4cca47283d69986316456cc35e3467, build e73131f2687c957020102f8e93ead747e17b0cb2, plan p-d, optional p-s, adapter /home/smarton/models/lightx2v-h3-turbo/minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16.safetensors, load switches H3_SOL_ATTN=1 MINIMAX_H3_LOWRES_STEPS=0 
+[chain] 2026-12-03 14:38:25 lxp.1: submit refused (try 1): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:39:25 lxp.1: submit refused (try 2): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:40:25 lxp.1: submit refused (try 3): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:41:25 lxp.1: submit refused (try 4): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:42:25 lxp.1: submit refused (try 5): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:43:26 lxp.1: submit refused (try 6): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:44:26 lxp.1: submit refused (try 7): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:45:26 lxp.1: submit refused (try 8): hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent 
+[chain] 2026-12-03 14:46:51 lxp.1: submitted job 434
+[chain] 2026-12-03 15:09:27 lxp.1: job 434 ended: status completed exit 0
