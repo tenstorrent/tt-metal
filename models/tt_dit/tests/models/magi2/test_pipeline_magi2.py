@@ -364,6 +364,13 @@ def test_preview_pass_time(mesh_device):
         switches["rsfd"] = (lambda on: rk_mod.SFPI.update(on=on, compact=False, dmb=on), lambda: dict(rk_mod.SFPI))
         switches["rgc"] = (lambda on: rk_mod.SFPI.update(on=on, compact=False, dmb=on, gc=on, xb16=on),
                            lambda: dict(rk_mod.SFPI))  # fmt: skip
+        # a38's default set together (ttnn.reduce_scatter, all-gather hyperparameters, router SFPI + DMB + GC + XB16)
+        def _a38all(on):
+            ccl_ops.update(rs=on)
+            layers_magi2.CCL_HYPER.update(on=on)
+            rk_mod.SFPI.update(on=on, compact=False, dmb=on, gc=on, xb16=on)
+
+        switches["a38all"] = (_a38all, lambda: [dict(ccl_ops), layers_magi2.CCL_HYPER["on"], dict(rk_mod.SFPI)])
         switches["rcompact"] = (lambda on: rk_mod.SFPI.update(on=on, compact=on), lambda: dict(rk_mod.SFPI))
         switches["a38ccl"] = (lambda on: ccl_ops.update(rs=on, ag=on, rs_workers=rsw if on else 0),
                               lambda: dict(ccl_ops))  # fmt: skip
