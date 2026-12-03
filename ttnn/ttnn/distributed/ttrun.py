@@ -1423,22 +1423,16 @@ def detect_rankfile_syntax(mpi_launcher: str, _subprocess_run=subprocess.run) ->
     return RankfileSyntax.RANKFILE
 
 
-def mpi_args_bind_to_value(mpi_args: Optional[List[str]]) -> Optional[str]:
-    """The binding policy ``mpi_args`` sets (e.g. ``"none"``, ``"core:overload-allowed"``), ``""`` for a bare
-    trailing ``--bind-to``, or None when it sets none."""
-    args = list(mpi_args or [])
-    for i, arg in enumerate(args):
-        if arg in ("--bind-to", "-bind-to"):
-            return args[i + 1] if i + 1 < len(args) else ""
-        for flag in ("--bind-to=", "-bind-to="):
-            if arg.startswith(flag):
-                return arg[len(flag) :]
-    return None
-
-
 def mpi_args_specify_bind_to(mpi_args: Optional[List[str]]) -> bool:
     """True if ``mpi_args`` already sets a binding policy (``--bind-to`` / ``-bind-to``)."""
-    return mpi_args_bind_to_value(mpi_args) is not None
+    if not mpi_args:
+        return False
+    for arg in mpi_args:
+        if arg in ("--bind-to", "-bind-to"):
+            return True
+        if arg.startswith("--bind-to=") or arg.startswith("-bind-to="):
+            return True
+    return False
 
 
 def parse_rank_cpu_exclude(value: Optional[str]) -> Optional[str]:
