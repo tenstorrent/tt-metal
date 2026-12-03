@@ -50,3 +50,4 @@ Run 4375 (first run), started 20:41 PST 12-02. Run folder: /home/smarton/fasth3/
   - At wake 1 also: `ttp devq status` or the chains' logs for jobs 349 and 350; from each job's log the
     load_switches line and the record's switches (name every speed default that is on); a failed job: its last 20
     log lines and first error line. No timing is reported from the twins (no speed measurement).
+- 12-02 22:10 PST, chain1194 (no model): LightX2V 4 forwards forward 2 of 4 ended (4130 s; this process at most 139.1 GB, lowest host memory available in it 114.0 GB). Projected end of the whole chain: 16.59 h of the 20 h cap (go).
