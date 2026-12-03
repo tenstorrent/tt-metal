@@ -153,6 +153,10 @@ class OpTestBase:
     #       per core, the layout the program config fixes (matmul 2D / 1D)
     #   nd_core_config = the matmul program config the test passes (2D or 1D multicast): the same blocks, read from
     #       the config, including the window origin of a config restricted to a window (matmul_window.py)
+    #   nd_core_capture = "conv2d" (+ nd_conv_out_hw = (output height, output width)): conv2d picks its shard layout
+    #       and DRAM slices at run time. The reference run is observed with graph capture (it does not change
+    #       execution) and its slices give the map; check iterations reuse it, uncaptured, so the measured load is
+    #       the plain op's. That assumes the op picks the same layout every call (same shapes, program cache).
     #   nd_core_owner = callable(output_shape) -> (owner tile table, cores): a fixed per-tile table (nd_core_map.py
     #       owner_* builders) from the op's own work split
     #   nd_core_from_shard_spec = True, and a sharded output: the output's shard spec read from that check's output
@@ -165,8 +169,31 @@ class OpTestBase:
             getattr(self, "nd_core_block", None) is not None
             or getattr(self, "nd_core_config", None) is not None
             or getattr(self, "nd_core_owner", None)
+            or getattr(self, "nd_core_capture", None)
             or getattr(self, "nd_core_from_shard_spec", False)
         )
+
+    def _run_reference(self, observe):
+        """(output, graph): the op run plainly, or under graph capture when observe and the test asks for it."""
+        mode = getattr(self, "nd_core_capture", None)
+        if not observe or not mode:
+            return self.run_device_operation(), None
+        if mode != "conv2d":
+            raise ValueError(f"unknown nd_core_capture {mode!r}")
+        try:
+            ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
+        except Exception as e:  # attribution is diagnostics: never fail the workload over it
+            logger.warning(f"ND attribution: graph capture unavailable, layout unknown: {e!r}")
+            return self.run_device_operation(), None
+        try:
+            out = self.run_device_operation()
+        finally:
+            try:
+                graph = ttnn.graph.end_graph_capture()
+            except Exception as e:
+                logger.warning(f"ND attribution: ending graph capture failed, layout unknown: {e!r}")
+                graph = None
+        return out, graph
 
     def _cached_layout(self, key, build):
         if key not in self._nd_layout_cache:
@@ -176,8 +203,9 @@ class OpTestBase:
                 self._nd_layout_cache[key] = {"kind": "none", "signature": str(key), "reason": f"{e}"}
         return self._nd_layout_cache[key]
 
-    def _layout_for(self, out):
-        """The output -> core map of one op call: {"kind": "block" | "owner" | "none", "signature": ..., ...}."""
+    def _layout_for(self, out, graph=None):
+        """The output -> core map of one op call: {"kind": "block" | "owner" | "none", "signature": ..., ...}.
+        graph: that call's graph capture, for nd_core_capture tests."""
         block = getattr(self, "nd_core_block", None)
         if block is not None:  # a declared block needs nothing from the output itself
             origin = tuple(getattr(self, "nd_core_origin", (0, 0)))
@@ -199,6 +227,9 @@ class OpTestBase:
                 "signature": sig,
             }
         shape = tuple(out.shape)
+        if graph is not None:
+            slices = nd_core_map.conv_slices_from_graph(graph)
+            return self._cached_layout(("conv2d", shape, repr(slices)), lambda: self._conv_layout(shape, slices))
         config = getattr(self, "nd_core_config", None)
         if config is not None:
             return self._cached_layout(("matmul", repr(config)), lambda: self._matmul_layout(config))
@@ -218,6 +249,22 @@ class OpTestBase:
             "signature": f"none {mc.memory_layout}",
             "reason": f"{mc.memory_layout} {mc.buffer_type} output and the test declares no core map for it",
         }
+
+    def _conv_layout(self, shape, slices):
+        out_h, out_w = self.nd_conv_out_hw
+        if not slices:
+            raise ValueError("graph capture shows no conv output slice (no SliceWrite / ShardedToInterleaved)")
+        rows = 1
+        for d in shape[:-1]:
+            rows *= d
+        batch = rows // (out_h * out_w)
+        slices = [(0, batch, 0, out_h, 0, out_w) + s[6:] if s[0] is None else s for s in slices]
+        owner, cores = nd_core_map.owner_conv_slices(shape, out_h, out_w, slices)
+        sig = "conv2d " + "; ".join(
+            f"n{n0}-{n1} h{h0}-{h1} w{w0}-{w1} {l} {tuple(sh)} on {g} {'ROW' if rm else 'COL'}_MAJOR"
+            for n0, n1, h0, h1, w0, w1, l, sh, g, rm in slices
+        )
+        return {"kind": "owner", "owner": owner, "cores": cores, "signature": sig}
 
     @staticmethod
     def _shard_layout(shape, mc):
@@ -714,10 +761,15 @@ class OpTestBase:
                     )
                 for act in range(num_activation_tensors):
                     self.activations = self.convert_activations_to_memory_config(a_t[act])
-                    output = self.run_device_operation()
-                    if attribute:
+                    # A captured layout is observed once, on the last reference run: the first conv2d call also
+                    # prepares weights on device, so the last one is the call the check iterations repeat.
+                    captured = getattr(self, "nd_core_capture", None)
+                    output, graph = self._run_reference(attribute and act == num_activation_tensors - 1)
+                    if attribute and (not captured or act == num_activation_tensors - 1):
                         try:
-                            self.nd_reference_layouts[act] = self._layout_for(output)
+                            layout = self._layout_for(output, graph) if graph is not None or not captured else None
+                            for a in range(num_activation_tensors) if captured else [act]:
+                                self.nd_reference_layouts[a] = layout
                         except Exception as e:
                             logger.warning(f"ND layout of reference run {act} unknown: {e!r}")
                     reference_out[act] = list(pool.map(ttnn.to_torch, ttnn.get_device_tensors(output.cpu())))
@@ -767,8 +819,15 @@ class OpTestBase:
                 if check_iteration:
                     check_layout = None
                     if attribute:
-                        try:  # this check's output -> core map, from this op call
-                            check_layout = self._layout_for(out)
+                        try:  # this check's output -> core map, from this op call (captured layouts: the reference's)
+                            if getattr(self, "nd_core_capture", None):
+                                check_layout = self.nd_reference_layouts.get(current_act_tensor) or {
+                                    "kind": "none",
+                                    "signature": "unknown",
+                                    "reason": "the reference run's captured layout is unknown",
+                                }
+                            else:
+                                check_layout = self._layout_for(out)
                             self._note_layout(i, check_layout)
                         except Exception as e:
                             logger.warning(f"ND layout lookup failed at iteration {i}: {e!r}")
