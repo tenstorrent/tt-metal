@@ -1795,3 +1795,9 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
 ## 02:57 UTC: final verification part 3 (5120 ladder, layers 0-20) PASS (4697cfebe4a)
 - steady / resumed tok/s vs CV.1 (pre-cleanup): 50k 78528/74508 (same/same), 128k 75740/71213 (-0.7%/-2.3%), 136k 73352/71724 (-2.4%/+0.7%), 256k 75294/71010 (+0.9%/+1.3%), 512k 69755/68011 (-3.1%/-0.8%), 768k 66494/63431 (+1.7%/-0.4%), 1M 65140/63350 (-1.4%/+1.5%). Mixed signs within +-3%: wall noise (several ms a chunk), no systematic change. no_rebuild PASS.
 - Host RAM: the resident runner holds 210 GB after the ladder (Python keeps it); available 95 GB. Past peaks 224-241 GB. Watching through part 4.
+
+## 03:38 UTC: final verification part 4 (packed 8192, layers 0-20) PASS (0b6827eb139); FINAL VERIFICATION COMPLETE
+- Strict no-rebuild on every packed shape (0 program builds after warm-up), deep prompt-leakage sweep, determinism.
+- Packed ladders tok/s vs CL.4 (pre-cleanup): 4x2k 82831/81109/81189/78243/74541/70137/67815 (50k..1M) vs 80869/81029/80949/77723/74002/69483/66171: +0.1..+2.5%; 4x1792s +1..+2.8%; 8x1k +1.6..+3.6%. Same or better everywhere; in line with PK8.2. Resumed walls reported.
+- Single 8192 ladder steady vs CL.4: 50k 91327 (+0.2%), 128k 86780 (-3.6%), 136k 89335 (+0.1%), 256k 87428 (+1.4%), 512k 80472 (-2.2%), 768k 74745 (-0.8%), 1M 72368 (+0.4%); resumed 87557..71237. Mixed signs within noise.
+- All four parts passed: accuracy (5120 0.1334, 8192 0.139/0.135), determinism, contract, prompt leakage, cross-branch bit identity, tt-d-gen runner tests, ladders. Nothing pushed: commits since 5d11f9c5f5c wait for the owner's word. RAM avail 276 GB.
