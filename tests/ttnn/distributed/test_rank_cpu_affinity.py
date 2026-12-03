@@ -74,7 +74,7 @@ def run_ranks(*ttrun_args: str) -> list[set[int]]:
     assert sorted(reports) == list(range(RANKS)), output[-6000:]
     allowed = []
     for rank in range(RANKS):
-        _, _, cpus, threads, ran_on = reports[rank].groups()
+        _, cpus, threads, ran_on = reports[rank].groups()
         assert threads == "inherit", f"rank {rank}: its threads may run on other CPUs than the process"
         assert parse_cpus(ran_on) <= parse_cpus(cpus), f"rank {rank} ran on {ran_on}, outside {cpus}"
         allowed.append(parse_cpus(cpus))
