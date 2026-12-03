@@ -8,6 +8,7 @@ step lands in when the caller does not name one, and that choice has to match wh
 harness programs or the golden computes on values the kernel never saw.
 """
 
+import inspect
 import itertools
 import warnings
 
@@ -19,6 +20,7 @@ from helpers.data_format_inference import infer_unpack_out
 from helpers.format_config import DataFormat
 from helpers.golden_generator.heavyweight.operations import (
     BLACKHOLE,
+    OPERATION_ARGUMENTS,
     QUASAR,
     WORMHOLE,
     Chain,
@@ -264,6 +266,23 @@ def test_an_operation_with_no_validation_row_is_refused_everywhere(monkeypatch):
         ValueError, match="checked on nothing yet"
     ):  # allow-pytest.raises: host-only test
         get_golden(Op.DataCopy, QUASAR)
+
+
+def test_get_golden_documents_every_pipeline_s_arguments():
+    """`get_golden` forwards with *args, so its docstring table is the only
+    signature a reader gets. This is what stops it going stale."""
+    for op, documented in OPERATION_ARGUMENTS.items():
+        pipeline = arch_module._PIPELINES[op]
+        taken = tuple(
+            name
+            for name in inspect.signature(pipeline.__init__).parameters
+            if name not in ("self", "arch", "blocks")
+        )
+        assert documented == taken, op
+    assert set(OPERATION_ARGUMENTS) == set(Op)
+    for op, documented in OPERATION_ARGUMENTS.items():
+        rendered = ", ".join(documented) or "none"
+        assert f"{op.name:22} {rendered}" in get_golden.__doc__
 
 
 # ---------------------------------------------------------------------------

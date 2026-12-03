@@ -19,6 +19,7 @@ to pass ``blocks=`` directly.
 
 from .arch import (
     BLACKHOLE,
+    OPERATION_ARGUMENTS,
     QUASAR,
     WORMHOLE,
     Arch,
@@ -38,6 +39,7 @@ __all__ = [
     "BLACKHOLE",
     "QUASAR",
     "WORMHOLE",
+    "OPERATION_ARGUMENTS",
     "Arch",
     "ArchProfile",
     "profile_for",

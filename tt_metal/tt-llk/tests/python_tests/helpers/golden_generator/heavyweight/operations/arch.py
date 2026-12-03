@@ -152,17 +152,39 @@ _VALIDATED_ON: Mapping["Op", Tuple[ChipArchitecture, ...]] = {
 #: anyone reading how goldens are made.
 _ARCH_PIPELINES: Mapping[Tuple["Op", ChipArchitecture], type] = {}
 
+#: The arguments each operation takes after `op` and `arch`, in order. Names
+#: only: the defaults stay on the pipeline, which is the one place that should
+#: define them. ``test_get_golden_documents_every_pipeline_s_arguments`` reads
+#: this against the real signatures, so it cannot drift.
+OPERATION_ARGUMENTS: Mapping["Op", Tuple[str, ...]] = {
+    Op.DataCopy: (),
+    Op.EltwiseBinary: ("operation", "math_fidelity"),
+    Op.Matmul: ("math_fidelity",),
+    Op.EltwiseBinaryReuseDest: ("operation", "math_fidelity", "reuse_dest_type"),
+}
+
 
 def get_golden(op: "Op", arch: Arch, *args, **kwargs) -> Golden:
     """The golden for `op` on `arch`, with the rest forwarded to the pipeline.
 
     `arch` is a ``ChipArchitecture`` or one of this module's profiles.
 
-    Every argument after it belongs to the operation, so a matmul takes
-    ``math_fidelity`` and an element-wise binary takes ``operation`` and
-    ``math_fidelity``. They are forwarded rather than restated, so each
-    pipeline keeps one definition of its own arguments and their defaults, and
-    a wrong call is reported by that pipeline naming the parameter it wanted.
+    Every argument after it belongs to the operation:
+
+    ====================== =========================================
+    ``Op``                 arguments
+    ====================== =========================================
+    DataCopy               none
+    EltwiseBinary          operation, math_fidelity
+    Matmul                 math_fidelity
+    EltwiseBinaryReuseDest operation, math_fidelity, reuse_dest_type
+    ====================== =========================================
+
+    They are forwarded rather than restated, so each pipeline keeps one
+    definition of its own arguments and their defaults, and a wrong call is
+    reported by that pipeline naming the parameter it wanted. The table above
+    is :data:`OPERATION_ARGUMENTS`, which a host test checks against the
+    pipelines so it cannot go stale.
     """
     if op not in _PIPELINES:
         raise ValueError(
@@ -185,6 +207,7 @@ def get_golden(op: "Op", arch: Arch, *args, **kwargs) -> Golden:
 
 __all__ = [
     "BLACKHOLE",
+    "OPERATION_ARGUMENTS",
     "QUASAR",
     "WORMHOLE",
     "Arch",
