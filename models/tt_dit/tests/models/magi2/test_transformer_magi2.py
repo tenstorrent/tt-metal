@@ -571,15 +571,19 @@ def test_expert_kernel_time(mesh_device):
                 expert_kernel.CFG.update({k: int(v) for k, v in (kv.split("=") for kv in spec.split("+"))})
             try:
                 core._drop_fused()
+                # a44 wlbf16: the routing weights in bf16, as the model passes them then
+                wl_s = ttnn.typecast(wl, ttnn.bfloat16) if expert_kernel.wl_bf16_ok() else wl
+                gfold = bool(expert_kernel.cfg()["gfold"])
                 res[f"dev_rows_ms[{spec}]"] = _traced_ms(mesh_device, lambda: core._routed_rows(x_rm, x_row_index,
                                                                                                 counts, n))  # fmt: skip
-                res[f"dev_full_ms[{spec}]"] = _traced_ms(mesh_device, lambda: core._fused_experts(x_all, wl, mask))
-                if expert_kernel.index_supported(wl):
+                res[f"dev_full_ms[{spec}]"] = _traced_ms(mesh_device, lambda: core._fused_experts(x_all, wl_s, mask))
+                if expert_kernel.index_supported(wl_s):
                     y_t = core._routed_rows(x_rm, x_row_index, counts, n)
-                    _, _, tables_t = expert_kernel.routing_index(wl)
-                    res[f"dev_index_ms[{spec}]"] = _traced_ms(mesh_device, lambda: expert_kernel.routing_index(wl))
+                    tables_t = expert_kernel.routing_index(wl_s, gfold=gfold)[2]
+                    res[f"dev_index_ms[{spec}]"] = _traced_ms(
+                        mesh_device, lambda: expert_kernel.routing_index(wl_s, gfold=gfold))
                     res[f"dev_combine_ms[{spec}]"] = _traced_ms(
-                        mesh_device, lambda: expert_kernel.combine_idx(y_t, wl, tables_t, min(core.top_k, ec)))
+                        mesh_device, lambda: expert_kernel.combine_idx(y_t, wl_s, tables_t, min(core.top_k, ec)))
                     ttnn.deallocate(y_t)
             except Exception as ex:  # noqa: BLE001
                 res[f"error_trace[{spec}]"] = f"{type(ex).__name__}: {str(ex)[:300]}"
