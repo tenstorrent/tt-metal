@@ -92,11 +92,15 @@ void kernel_main() {
         volatile tt_l1_ptr float* const Zi =
             reinterpret_cast<volatile tt_l1_ptr float*>(state_i_l1);
 
-#ifdef RFFT_SKIP_UNSCRAMBLE_DIAG
-        // Diagnostic build: skip ALL scalar FP unscramble to isolate perf cost
-        // of software-emulated float on NCRISC.  Output will be numerically
-        // garbage; only use this to time the writer path.
-        (void)Zr; (void)Zi;
+        // ====================================================================
+        // ⚠ TEMPORARY DIAGNOSTIC — output is numerically GARBAGE while this
+        // block is active.  We are isolating whether the per-row scalar FP
+        // unscramble (software-emulated float on NCRISC) is the perf bug.
+        // If perf drops from ~51 ns/pt to ~23 ns/pt with this skip, confirmed.
+        // Revert this file after measurement.
+        // ====================================================================
+#if 1  // RFFT DIAGNOSTIC: skip unscramble
+        (void)Zr; (void)Zi; (void)Wr; (void)Wi; (void)HALF;
 #else
         // ── k = 0: DC + Nyquist, both real, packed into slot 0 ──
         const float Zr0 = Zr[0], Zi0 = Zi[0];
@@ -166,7 +170,7 @@ void kernel_main() {
             Zr[k] = Ar - iWDr;
             Zi[k] = Ai - iWDi;
         }
-#endif  // RFFT_SKIP_UNSCRAMBLE_DIAG
+#endif  // RFFT DIAGNOSTIC skip
 
         // ── DMA STATE (now the unscrambled X) to output tensors ──
         for (uint32_t t = 0; t < NUM_TILES; ++t) {

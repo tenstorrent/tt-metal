@@ -20,8 +20,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <cstdlib>
-#include <string>
 
 #include <tt-metalium/experimental/metal2_host_api/program_run_args.hpp>
 #include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
@@ -123,9 +121,6 @@ ttnn::device_operation::ProgramArtifacts SinglePassLargeRfftFactory::create_prog
              {.tensor_parameter_name = spec::OUT_I, .accessor_name = "out_i"},
              {.tensor_parameter_name = spec::OUTER_TW_R, .accessor_name = "outer_tw_r"},
              {.tensor_parameter_name = spec::OUTER_TW_I, .accessor_name = "outer_tw_i"}},
-        .compiler_options = {.defines = (std::getenv("RFFT_SKIP_UNSCRAMBLE_DIAG") != nullptr)
-                                            ? KernelSpec::CompilerOptions::Defines{{"RFFT_SKIP_UNSCRAMBLE_DIAG", "1"}}
-                                            : KernelSpec::CompilerOptions::Defines{}},
         .compile_time_args = {{"N", N_inner}, {"num_tiles_per_row", num_tiles_inner}},
         .runtime_arg_schema = {.runtime_arg_names = {"base_row_idx", "batch_per_core"}},
         .hw_config = ttnn::create_writer_datamovement_config(device->arch())};
