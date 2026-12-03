@@ -175,8 +175,17 @@ class FakeTTNN(types.ModuleType):
         _need(t)
         return self._dev(t.shape, {k: x.clone() for k, x in t.d.items()}, t.dtype, layout)
 
-    def typecast(self, t, dtype):
+    def typecast(self, t, dtype, output_tensor=None):
         _need(t)
+        if output_tensor is not None:  # (written in place: the caller's persistent tensor)
+            _need(output_tensor)
+            assert output_tensor.dtype == dtype and list(output_tensor.shape) == list(t.shape), (
+                output_tensor.shape,
+                t.shape,
+            )
+            for k in output_tensor.d:
+                output_tensor.d[k].copy_(t.d[k].reshape(output_tensor.d[k].shape))
+            return output_tensor
         return self._dev(t.shape, {k: x.clone() for k, x in t.d.items()}, dtype, t.layout)
 
     def embedding(self, ids, tab, layout=None):
@@ -1286,3 +1295,63 @@ def test_carry_source_env(monkeypatch):
     assert store_api.carry_source() == "snapshot"
     monkeypatch.delenv("DS41_STORE", raising=False)
     settings.refresh()
+
+
+# ==================================================================================================== the key view cache (F-S10, PONE_KEYVIEW=cache)
+@pytest.mark.parametrize("S", [1024, 2048])
+def test_key_cache_append_and_load(fk, monkeypatch, S):
+    """KeyCache: every key write appends the chunk's tiles to the owner's persistent natural-order view (all mesh rows); load()
+    rebuilds the same view from rel7's column-sharded slab of the user in one max-shape pass (the user's mesh row); neither
+    allocates anything that stays (only the cache's persistent buffers / id tables exist), every program shape is fixed.
+    """
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+    monkeypatch.setenv("DS41_STORE", "paged")
+    monkeypatch.setenv("PONE_STORE_KEYS", "bf16")
+    all_gather = _fake_views(fk, monkeypatch)
+    U, b = 2, 5
+    d = _dmodel(fk, U, True, max_ctx=8192, head_pos=1024)
+    st = PS.PagedPStore(d, chunk_sizes=(S,))
+    kc = PV.KeyCache(st, all_gather)
+    kc.warm()
+    st.attach_key_cache(kc)
+    persistent = set(fk.live)
+    n_tok = 3 * S + 640  # (a partial last chunk)
+    store_api.install(st)
+    st.bind(b, None, 0, n_tok)
+    caller, want = [], {}
+    for lo in range(0, n_tok, S):
+        hi = min(lo + S, n_tok)
+        st.chunk(lo, hi, S)
+        for L in (2, 8, 14, 20):
+            r = PS.SRC_RATIO[L]
+            ke = _key_rows(L, lo, hi, S, r)
+            want.setdefault(L, []).append(ke[: hi // r - lo // r])
+            k = _rep(fk, ke, [1, 1, S // r, 128])
+            caller.append(k)
+            store_api.publish(("keys", L), k, lo, hi)
+    assert set(fk.live) - persistent - {t.buf.uid for t in caller} == set()  # (appends: nothing new stays)
+    mrow, u = b // U, b % U
+    for L in (2, 8, 14, 20):
+        r = PS.SRC_RATIO[L]
+        E = n_tok // r
+        w = torch.cat(want[L])
+        assert w.shape[0] == E
+        v = kc.view(L)
+        for key in v.d:  # (the appends are replicated: every chip's view)
+            assert torch.equal(v.d[key].reshape(-1, 128)[:E], w), (L, key)
+        for key in v.d:  # (wipe, then rebuild from the slab: exact on the user's mesh row)
+            v.d[key].fill_(SENT)
+        live = set(fk.live)
+        kc.load(L)
+        assert set(fk.live) == live
+        for c in range(COLS):
+            assert torch.equal(v.d[(mrow, c)].reshape(-1, 128)[:E], w), (L, c)
+    st.finish()
+    with pytest.raises(AssertionError):  # (an append past the view's end)
+        kc.append(
+            2, fk._dev([1, 1, S // 2, 128], {k: torch.zeros(S // 2, 128) for k in fk._keys()}, "bfp8", "tile"), kc.E[2]
+        )
+    kc.free()

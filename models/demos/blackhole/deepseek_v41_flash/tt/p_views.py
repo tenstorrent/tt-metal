@@ -26,12 +26,16 @@ from __future__ import annotations
 import torch
 
 from models.demos.blackhole.deepseek_v41_flash.tt.p_store import (
+    BFP8_TILE,
+    KEY_DIM,
     PAGE_TOKENS,
     SKIP,
     SRC_OFF,
     SRC_RATIO,
+    TILES_W,
     mesh_rows_ids,
     pool_row_ids,
+    tile_row_ids,
 )
 
 ROW_B = 512  # an fp8 pool row
@@ -210,3 +214,103 @@ class KeyView:
             if t.is_allocated():
                 self.ttnn.deallocate(t)
         self._ids = {}
+
+
+class KeyCache:
+    """PONE_KEYVIEW=cache (F-S10 / perf-trace's rule 3: fixed shapes, nothing built after rel7's capture): per index owner a
+    persistent natural-order key view ``buf[layer]`` [1, 1, E, 128] bfloat8_b TILE (rel7's key values, D3), allocated here,
+    before any capture. E = the owner's whole slab (NL x cols entries) or ``max_entries[ratio]`` (a multiple of 32 x cols).
+
+      append(layer, tiles, e0)  the store's key write (PagedPStore._key_ops, every chunk): the chunk's bfp8(fp4(k)) tiles in
+                                natural order copied in at entry e0 (one raw tile copy, static ids, base = e0 / 32 x 4 tile
+                                pages: one program per chunk size, warmed with the writes; under ST-T the base is a table word)
+      load(layer, u)            a resume at h > 0 (rows written by earlier requests / decode): the view rebuilt from rel7's
+                                column-sharded k_cache of local user u in ONE max-shape pass (slice the user's whole slab ->
+                                gather over the row's columns -> bf16 -> ROW_MAJOR -> embedding over the static natural ids ->
+                                bfp8 into ``buf``): one program set, built by warm(), eager at bind (outside the chunk traces)
+      view(layer)               ``buf[layer]``: entries [0, n) are the request's keys (rows past n: stale / pad)
+
+    The view is on every chip (the appends are replicated; a load is exact on the user's mesh row, the slab's row): where P
+    reads it is D1's question (TODO(D1)). Column-sharded owners only (rel7's production key layout)."""
+
+    def __init__(self, store, all_gather, max_entries=None):
+        ttnn = store.ttnn
+        self.ttnn, self.store, self.all_gather, self.cols = ttnn, store, all_gather, int(store.cols)
+        self.buf, self.E, self.NL, self._load_ids, self._app_ids = {}, {}, {}, {}, {}
+        unit = 32 * self.cols
+        for layer, ix in store.owners.items():
+            assert ix.cs, f"KeyCache: owner {layer} is not column-sharded"
+            r = int(ix.ratio)
+            NL = int(ix.k_cache.shape[2])
+            full = NL * self.cols
+            E = full if not max_entries or r not in max_entries else min(full, -(-int(max_entries[r]) // unit) * unit)
+            self.E[layer], self.NL[layer] = E, NL
+            self.buf[layer] = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, 1, E, KEY_DIM]), ttnn.bfloat8_b, ttnn.TILE_LAYOUT, store.md, ttnn.DRAM_MEMORY_CONFIG
+            )
+            self._load_ids[layer] = store._upload(key_natural_ids(E, NL, self.cols), dims=(None, None))
+        for S in store.sizes:  # (the append's static tile ids: one table per chunk rows n = S / r)
+            for r in sorted({int(ix.ratio) for ix in store.owners.values()}):
+                n = int(S) // r
+                if n not in self._app_ids:
+                    nt = n // 32
+                    self._app_ids[n] = store._upload(tile_row_ids(nt, 0, nt).reshape(1, -1), dims=(None, None))
+
+    def view(self, layer):
+        return self.buf[int(layer)]
+
+    def append(self, layer, tiles, e0):
+        """``tiles``: [1, 1, n, 128] bfloat8_b TILE, the chunk's keys in natural order from entry ``e0`` (rows past the chunk's
+        complete groups zero: they land on later entries, rewritten before they are read)."""
+        from models.demos.blackhole.deepseek_v41_flash.tt.kx_raw_copy import row_copy_raw
+
+        layer, e0, n = int(layer), int(e0), int(tiles.shape[-2])
+        assert e0 % 32 == 0 and e0 + n <= self.E[layer], (layer, e0, n, self.E[layer])
+        ids = self._app_ids[n]
+        row_copy_raw(
+            self.buf[layer],
+            tiles,
+            ids,
+            int(ids.shape[-1]),
+            base_offset=(e0 // 32) * TILES_W,
+            dst_page_b=BFP8_TILE,
+            row_b=BFP8_TILE,
+        )
+
+    def load(self, layer, u=None):
+        """Rebuild owner ``layer``'s view from rel7's slab of local user ``u`` (default: the bound user's)."""
+        ttnn, st = self.ttnn, self.store
+        layer = int(layer)
+        ix = st.owners[layer]
+        u = st._bound().user % st.U if u is None else int(u)
+        NL, E = self.NL[layer], self.E[layer]
+        loc = ttnn.slice(ix.k_cache, [u, 0, 0, 0], [u + 1, 1, NL, KEY_DIM])  # [1, 1, NL, 128] this column's slots
+        g = self.all_gather(loc, 2, 1)  # [1, 1, cols NL, 128]
+        tb = ttnn.typecast(g, ttnn.bfloat16)  # (bfp8 -> bf16: exact)
+        rm = ttnn.to_layout(tb, ttnn.ROW_MAJOR_LAYOUT)
+        tab = ttnn.reshape(rm, [self.cols * NL, KEY_DIM])
+        emb = ttnn.embedding(self._load_ids[layer], tab, layout=ttnn.TILE_LAYOUT)  # [1, E, 128] natural order
+        ttnn.typecast(ttnn.reshape(emb, [1, 1, E, KEY_DIM]), ttnn.bfloat8_b, output_tensor=self.buf[layer])  # (exact)
+        st._free([loc, g, tb, rm, tab, emb], keep=(ix.k_cache, ix.k_head, self.buf[layer]))
+        return self.buf[layer]
+
+    def warm(self):
+        """Every program of the appends (each chunk size, zeros at entry 0) and of the load (each local user): before rel7's first
+        capture (the view's contents are junk afterwards: a request appends from 0 or loads first)."""
+        ttnn, st = self.ttnn, self.store
+        for layer in self.buf:
+            for n in sorted(self._app_ids):
+                if n > self.E[layer]:
+                    continue
+                z = ttnn.zeros([1, 1, n, KEY_DIM], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=st.md)
+                t = ttnn.typecast(z, ttnn.bfloat8_b)
+                self.append(layer, t, 0)
+                st._free([z, t], keep=(self.buf[layer],))
+            for u in range(st.U):
+                self.load(layer, u)
+
+    def free(self):
+        for t in [*self.buf.values(), *self._load_ids.values(), *self._app_ids.values()]:
+            if t.is_allocated():
+                self.ttnn.deallocate(t)
+        self.buf, self._load_ids, self._app_ids = {}, {}, {}

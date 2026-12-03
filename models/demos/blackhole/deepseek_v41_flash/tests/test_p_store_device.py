@@ -274,6 +274,16 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     d = _D(mesh_device)
     store = PS.PagedPStore(d, chunk_sizes=(CHUNK,))  # (persistent id tables: before any capture)
     store.warm()  # (every write program built with SKIP ids, nothing written: before any capture)
+    kcache = None
+    if os.environ.get("PONE_KEYVIEW", "cache") == "cache" and d.index_owner:
+        # (the key view cache, F-S10: its buffers and every program (appends per chunk size, the load per user) before any capture)
+        from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV0
+        from models.demos.deepseek_v41_flash_d_p.tt import ccl as pccl0
+        from models.demos.deepseek_v41_flash_d_p.tt.common import SP_AXIS as SP0
+        from models.demos.deepseek_v41_flash_d_p.tt.common import TP_AXIS as TP0
+
+        kcache = PV0.KeyCache(store, lambda t, dim, axis: pccl0.all_gather(t, dim, TP0 if axis == 1 else SP0))
+        kcache.warm()
     g = torch.Generator().manual_seed(4321)
     tokens = torch.randint(100, 120000, (NTOK,), generator=g, dtype=torch.int64)
     mrow, u = USER // U, USER % U
@@ -300,6 +310,7 @@ def test_p_store(mesh_device, device_params, monkeypatch):
 
         store.write_keys = write_keys
     prev = store_api.install(store)
+    store.attach_key_cache(kcache)  # (run B's key writes append to the view)
     if TRACE:  # (TRACE_SAFE at the state's build: its window caches allocate their persistent carry buffers then)
         monkeypatch.setenv("DS41_TRACE_SAFE", "on")
         settings.refresh()
@@ -561,6 +572,16 @@ def test_p_store(mesh_device, device_params, monkeypatch):
                 kt = kyv.build(L, nn)
                 v[f"key_view_{nn}_equal"] = bool(torch.equal(_dev(kt, mrow, 0).float().reshape(-1, 128)[:nn], nat[:nn]))
                 ttnn.deallocate(kt)
+            if (
+                kcache is not None
+            ):  # (the appended view, then the view rebuilt from the slab: both == the slab's keys, natural order)
+                for tag in ("key_cache_equal", "key_cache_load_equal"):
+                    if tag == "key_cache_load_equal":
+                        kcache.load(L)
+                    v[tag] = all(
+                        bool(torch.equal(_dev(kcache.view(L), mrow, c).float().reshape(-1, 128)[:E], nat[:E]))
+                        for c in (0, C_ - 1)
+                    )
         views[L] = v
         ok &= all(x for k, x in v.items() if k != "kv_rows")
     store.finish()
@@ -571,6 +592,7 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     # ---- latency (user rule 2026-12-03): PSTORE_REPS (>= 3) reps of each mode, PIPELINED (no per-chunk sync, one sync at the end of the
     # request), wall ms a chunk = request wall / chunks; a fresh state each rep, the store re-bound (no key capture: the timed path)
     store.write_keys = orig
+    store.attach_key_cache(None)  # (latency rows comparable with the runs before the key view cache)
     reps = max(3, int(os.environ.get("PSTORE_REPS", "3")))
     lat_ms = {"slab": [], "paged": []}
     for _ in range(reps):
@@ -600,6 +622,8 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     res["ok"] = bool(ok)
     json.dump(res, open(os.path.join(OUT, f"pstore_{ID}.json"), "w"), indent=1, default=str)
     logger.info(f"PSTORE_RESULT {ID}: ok={ok} {json.dumps(res, default=str)}")
+    if kcache is not None:
+        kcache.free()
     store.free()
     assert ok, res
 

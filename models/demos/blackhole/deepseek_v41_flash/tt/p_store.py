@@ -348,6 +348,7 @@ class PagedPStore(Store):
         self._ids[("ringz", 0, 0)] = self._alloc(R)
         # (the carry hand-off's source buffer: P copies a layer's snapshot rows here, store_api.snapshot_carry; persistent,
         # made before any capture)
+        self.key_cache = None  # (PONE_KEYVIEW=cache: attach_key_cache)
         self.carry_buf = ttnn.allocate_tensor_on_device(
             ttnn.Shape([1, 1, WINDOW, 512]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.md, ttnn.DRAM_MEMORY_CONFIG
         )
@@ -568,11 +569,20 @@ class PagedPStore(Store):
         r = SRC_RATIO[int(layer)]
         n = int(keys_dev.shape[-2])
         assert int(keys_dev.shape[-1]) == KEY_DIM and int(lo) >= b.write_from, (keys_dev.shape, lo, b)
-        self._key_ops(ix, keys_dev, n, self._key_ids(r, n * r, lo, hi))
+        kc = (
+            self.key_cache
+        )  # (PONE_KEYVIEW=cache: the natural-order key view appended in the same pass, p_views.KeyCache)
+        app = (lambda t: kc.append(int(layer), t, int(lo) // r)) if kc is not None else None
+        self._key_ops(ix, keys_dev, n, self._key_ids(r, n * r, lo, hi), append=app)
         self.stats["key_writes"] += 1
 
-    def _key_ops(self, ix, keys_dev, n, tabs):
-        """The device ops of a key write with the given id tables (``write_keys``; ``warm`` with all-SKIP tables)."""
+    def attach_key_cache(self, kc):
+        """p_views.KeyCache (PONE_KEYVIEW=cache): every key write also appends the chunk's tiles to the owner's view. None: off."""
+        self.key_cache = kc
+
+    def _key_ops(self, ix, keys_dev, n, tabs, append=None):
+        """The device ops of a key write with the given id tables (``write_keys``; ``warm`` with all-SKIP tables). ``append``:
+        called with the chunk's natural-order bfp8 tiles before they are freed (the key view cache)."""
         from models.demos.blackhole.deepseek_v41_flash.tt.kx_raw_copy import row_copy_raw
 
         ttnn = self.ttnn
@@ -588,11 +598,14 @@ class PagedPStore(Store):
             row_copy_raw(
                 ix.k_cache, src, ids, int(ids.shape[-1]), base_offset=base, dst_page_b=BFP8_TILE, row_b=BFP8_TILE
             )
+        nat = None
         if tabs["nat"] is not None:
             ids, base = tabs["nat"]
-            src = self._key_tiles(keys_dev, tmp)
+            src = nat = self._key_tiles(keys_dev, tmp)
             dst = ix.k_head if tabs["target_nat"] == "k_head" else ix.k_cache
             row_copy_raw(dst, src, ids, int(ids.shape[-1]), base_offset=base, dst_page_b=BFP8_TILE, row_b=BFP8_TILE)
+        if append is not None:  # (the natural-order tiles: the head write's, else made here)
+            append(nat if nat is not None else self._key_tiles(keys_dev, tmp))
         self._free(tmp, keep=(keys_dev,))
 
     def warm(self):
