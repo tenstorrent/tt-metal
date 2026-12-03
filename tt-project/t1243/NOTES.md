@@ -1,0 +1,41 @@
+# task #1243 notes (ErosMax sign-text wobble against MINIMAX_H3_DYNAMIC_LENGTH)
+
+State at 08:56 PST 2026-12-03.
+
+## Done
+- RULE-DL.txt written and committed before any clip (26637b3d2b42).
+- Values read (file:line in the hand-off): our ltx-rt default on the 4x8 mesh is 1 (dynamic length), tt-metal main's is 1,
+  serving sends 0 (ltx-server release f5249e447, ltx_server/config.py:2203).
+- Existing clips measured with chat-run/first.py (all at the value 0, same noise 3cf73970d8b8d41b):
+  task #1230's 6 forwards: sign text 0.46, leaves 0.29; 4 forwards: 0.46 / 0.34; blx04 job 155's clip: 0.90 / 0.60.
+- Scripts: drive_t1243.py, run1243.sh, prep1243.sh, blx04-submit.sh, chain1243.sh, all1243.sh (the three jobs),
+  post1243.sh (exports, measures, pairs, stills, table), look1243.py, rows1243.py, after1243.sh (waits, then post).
+
+## Running
+- Detached `chain1243` (run folder 4540, pid 2498231) = all1243.sh. It queued
+  blx04 job 457 = value 0 (label dl0) at 08:45 PST and blx04 job 461 = value 1 (label dl1) at 08:50 PST;
+  plan of each: 6 forwards, 4 forwards, then each again (-r2), from the same noise.
+  After both end it submits one third job (c1243c): dl0's rest if job 457 was cut by the clock (done-file 16),
+  else dl1 again with a third repeat. Never more than 3 jobs. It writes all1243.done when all ended.
+  Done-file values of a chain (c1243a.done ...): 0 plan kept; 16 cut by clock or preempt, part kept; 1 job failed;
+  99 device fault (a .safety_stop file: stop, no more jobs); 11 box not healthy for 8 h; 13 input check failed.
+- Detached `post1243` (pid 2673238) = after1243.sh: waits for all1243.done, then runs
+  `fasth3-cpu bash post1243.sh` (log: post1243.log here). No device.
+
+## Next step at the wake
+1. `cat all1243.done all1243.log`; for a failed job quote the last 20 lines and first error line of
+   /var/log/tt-device-broker/*_<id>.log before naming a cause.
+2. Read /home/smarton/fasth3/private/erosmax-dynlen/TABLE-DL.txt (if post1243.log shows no table, run
+   `tt-project/harness/bin/fasth3-cpu bash tt-project/t1243/post1243.sh` by hand).
+3. Look before quoting a number: pairs/f6-sign-stills.png, f6-sign-strip.png, f6-diff-mean.png (and f4-*), and
+   frames of pairs/f<N>-dl0-dl1.mp4 and f<N>-sign-dl0-dl1.mp4. Then the verdict per forwards count by RULE-DL.txt.
+4. Check the noise sha is the same in both arms (video 3cf73970d8b8d41b).
+5. Delete the lossless frames /home/smarton/fasth3/data/t1243/out/dl0/*.yuv and out/dl1/*.yuv once measured (look first).
+6. One `ttp note --to sulphur` (data only; no serving change proposed before the 11:00 PST demo; under 4,000 chars).
+7. `ttp obligation receipt o476 "<table path, pair paths>"`; hand-off lines V, F, L, C, S, Q, X.
+
+## For the hand-off's X line
+- Serving's frame-0 pin and tone hold (host side) were not applied; nobody watched the motion (stills and strips read by a model).
+- The driver holds no audio trace, so what a flip to 1 costs serving in warm traces (its audio decode trace is dropped under
+  dynamic length: pipeline_minimax_h3.py:1085-1096) comes from the code, not from these jobs.
+- The serving boxes' own environment was not read (no ssh there); the value 0 is from ltx-server's release code.
