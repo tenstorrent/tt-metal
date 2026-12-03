@@ -304,6 +304,51 @@ def test_zone_plan_refusals():
     assert plan[0] == (8192, 13312, False) and plan[-1][2] is None
 
 
+@pytest.mark.parametrize("start", [0, 8192])
+@pytest.mark.parametrize("chunk", [4096, 5120])
+def test_zone_plan_split(chunk, start):
+    """T-stair step 0 (PONE_TAIL_STAIR=split): a zone that would span two chunks becomes one. The second-to-last chunk ends at
+    cut = floor512(n - R) and the zone chunk is [cut, n). The chunk count is unchanged, every chunk end but n stays on the APC's 512 grid,
+    and the windows are exact at n and at the tip (apc's 'zone' rule). A one-chunk zone is left as it is."""
+    R, two = 3072, 0
+    for n in range(start + 2669, start + 4 * chunk + 700, 37):
+        base = PT.zone_plan(n, chunk, R=R, start=start, split=False)
+        plan = PT.zone_plan(n, chunk, R=R, start=start, split=True)
+        assert plan[0][0] == start and plan[-1][1] == n
+        assert all(plan[i][1] == plan[i + 1][0] for i in range(len(plan) - 1))
+        assert all(lo % 32 == 0 and 0 < hi - lo <= chunk for lo, hi, _ in plan)
+        assert all(hi % 512 == 0 for _, hi, _ in plan[:-1]), plan  # (APC records at chunk ends)
+        assert len(plan) == len(base), (n, base, plan)
+        zone = [(lo, hi) for lo, hi, last in plan if last is None]
+        assert all(last is False for _, _, last in plan[:-1]) and len(zone) == 1 and zone[0][1] == n, (n, plan)
+        zs = zone[0][0]
+        assert zs <= max(start, n - R) and (zs == start or zs <= n - 2668), (n, plan)
+        nbz = sum(1 for _, _, last in base if last is None)
+        if nbz == 1:
+            assert plan == base
+        else:
+            two += 1
+            assert zs == max(base[-2][0], (n - R) // 512 * 512), (n, base, plan)
+        starts = {L: zs for L in range(20, 40)}
+        if zs > start:  # (a zone at the request's start has every row: nothing to check)
+            r = PT.tail_exact(n, starts)
+            assert r["window_rows"] and r["taps"] and r["last128"], (n, plan)
+            assert PT.halo_exact(n, starts, PT.tip_of(n)), (n, plan)  # (apc's B halo at the tip)
+    assert two > 0
+
+
+def test_stair_mode_env(monkeypatch):
+    monkeypatch.delenv("PONE_TAIL_STAIR", raising=False)
+    n = 5120 + 77
+    assert PT.stair_mode() == "off" and PT.zone_plan(n, 5120) == PT.zone_plan(n, 5120, split=False)
+    monkeypatch.setenv("PONE_TAIL_STAIR", "split")
+    assert PT.stair_mode() == "split" and PT.zone_plan(n, 5120) == PT.zone_plan(n, 5120, split=True)
+    assert PT.zone_plan(n, 5120) != PT.zone_plan(n, 5120, split=False)
+    monkeypatch.setenv("PONE_TAIL_STAIR", "1")  # (the staircase proper: not built, refused loudly)
+    with raises(NotImplementedError, match="PONE_TAIL_STAIR"):
+        PT.zone_plan(n, 5120)
+
+
 # ==================================================================================================== dense shards (F4) + adapter
 def _p_tp_shards(wq_b, wo_a, wo_b, heads, d, groups, rank, cols):
     """P's TP path upload (tt/attention.py TtWindowAttention._own_weights, ROPE_IMPL=on: checkpoint order) split per chip column"""
@@ -468,8 +513,19 @@ class _Head:
         return torch.stack([logits.d[(r, 0)].reshape(-1) for r in range(ROWS)])
 
 
-@pytest.mark.parametrize("chunk,n", [(5120, 5120 * 2 + 77), (1024, 1024 * 3 + 64), (2048, 2048 + 2048), (5120, 100)])
-def test_ptail_end_to_end(chunk, n):
+@pytest.mark.parametrize(
+    "chunk,n,split",
+    [
+        (5120, 5120 * 2 + 77, False),
+        (1024, 1024 * 3 + 64, False),
+        (2048, 2048 + 2048, False),
+        (5120, 100, False),
+        (5120, 5120 * 2 + 77, True),  # (T-stair step 0: the zone [7168, 10317) after a short chunk [5120, 7168))
+        (5120, 12017, True),
+        (4096, 9000, True),
+    ],
+)
+def test_ptail_end_to_end(chunk, n, split):
     torch.manual_seed(1)
     tt = FakeTT()
     cc = FakeCC(tt)
@@ -512,11 +568,13 @@ def test_ptail_end_to_end(chunk, n):
     tail.page_copy = fake_page_copy(tt)
     persistent = set(tt.live)
     # the request's natural-order data
-    streams = {L: _bf(torch.randn(-(-n // chunk) * chunk, 4 * D)) for L in PT.TAP_LAYERS}
-    last_streams = _bf(torch.randn(-(-n // chunk) * chunk, 4 * D))
-    pre = torch.randn(-(-n // chunk) * chunk, 24)
-    proj = {L: torch.randn(-(-n // chunk) * chunk, 1024) for L in (2, 8, 14)}
-    plan = PT.zone_plan(n, chunk, R=3072)
+    S = -(-n // chunk) * chunk + chunk  # (a split grid's chunks start off the chunk grid: rows to lo + chunk)
+    streams = {L: _bf(torch.randn(S, 4 * D)) for L in PT.TAP_LAYERS}
+    last_streams = _bf(torch.randn(S, 4 * D))
+    pre = torch.randn(S, 24)
+    proj = {L: torch.randn(S, 1024) for L in (2, 8, 14)}
+    plan = PT.zone_plan(n, chunk, R=3072, split=split)
+    assert not split or sum(1 for *_, last in plan if last is None) == 1
     tail.bind(user, n)
     out = None
     for lo, hi, last in plan:

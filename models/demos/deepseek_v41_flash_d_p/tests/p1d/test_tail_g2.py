@@ -45,6 +45,9 @@ MODE = os.environ.get("TAILG2_MODE", "device")
 OUT = os.environ.get("TAILG2_OUT", os.environ.get("TAILG1_OUT", "/tmp"))
 REPS = int(os.environ.get("TAILG2_REPS", "3"))
 PCC_MIN = float(os.environ.get("TAILG2_PCC", "0.999"))
+# T-stair step 0 (PONE_TAIL_STAIR=split): also run the rel7 arm on the split grid (one zone chunk) and compare it with the uniform grid's
+# result (the last 128 rows are exact in both: logits / taps / prev_cs) + its latency
+SPLIT_AB = os.environ.get("TAILG2_SPLIT_AB", "0") == "1"
 
 
 def _pcc(a, b) -> float:
@@ -258,6 +261,14 @@ def test_tail_g2(mesh_device, monkeypatch):
         monkeypatch.setattr(ttnn, "to_torch", lambda t, *a, **k: torch.zeros([int(x) for x in t.shape]))
         for n in NS:
             request("rel7", n, torch.randint(100, 120000, (n,), generator=g, dtype=torch.int64), want_logits=False)
+            if SPLIT_AB:  # (the split grid's programs: its partial non-zone chunk)
+                monkeypatch.setenv("PONE_TAIL_STAIR", "split")
+                try:
+                    request(
+                        "rel7", n, torch.randint(100, 120000, (n,), generator=g, dtype=torch.int64), want_logits=False
+                    )
+                finally:
+                    monkeypatch.delenv("PONE_TAIL_STAIR", raising=False)
         res["result"] = "BUILD_OK"
         logger.info(f"TAILG2_RESULT {rid}: BUILD_OK (mock)")
         json.dump(res, open(os.path.join(OUT, f"tail_g2_{rid}.json"), "w"), indent=1, default=str)
@@ -288,6 +299,44 @@ def test_tail_g2(mesh_device, monkeypatch):
                 other_chunk_ms=med([v for x in lat for v in x["times"]["other"]]) if lat[0]["times"]["other"] else None,
                 walls=[round(x["wall"], 2) for x in lat],
             )
+        if SPLIT_AB:  # (the split grid, rel7 arm; the uniform grid's rel7 result is the reference)
+            monkeypatch.setenv("PONE_TAIL_STAIR", "split")
+            try:
+                r = request("rel7", n, tokens)
+                sp = dict(r, taps=stash_rows(n), cs=cs_rows(), tap_n=m.tap_n.get(USER))
+                lat = [request("rel7", n, tokens, timed=True) for _ in range(REPS)]
+            finally:
+                monkeypatch.delenv("PONE_TAIL_STAIR", raising=False)
+            med = lambda xs: round(sorted(xs)[len(xs) // 2], 3)  # noqa: E731
+            u = out["rel7"]
+            split_rec = dict(
+                plan=[(lo, hi, last) for lo, hi, last in sp["plan"]],
+                tok_equal=sp["tok"] == u["tok"],
+                logits_pcc=round(_pcc(u["row"], sp["row"]), 6),
+                logits_bit_equal=bool(torch.equal(u["row"], sp["row"])),
+                taps_pcc=[
+                    round(min(_pcc(u["taps"][c][li], sp["taps"][c][li]) for c in range(cols)), 6) for li in range(3)
+                ],
+                taps_bit_equal_frac=float((u["taps"][0] == sp["taps"][0]).float().mean()),
+                prev_cs_equal={L: bool(torch.equal(u["cs"][L], sp["cs"][L])) for L in u["cs"]},
+                tap_n=sp["tap_n"],
+                lat=dict(
+                    wall_ms=med([x["wall"] for x in lat]),
+                    finish_ms=med([x["fin"] for x in lat]),
+                    zone_chunk_ms=med([v for x in lat for v in x["times"]["zone"]]),
+                    other_chunk_ms=med([v for x in lat for v in x["times"]["other"]])
+                    if lat[0]["times"]["other"]
+                    else None,
+                    walls=[round(x["wall"], 2) for x in lat],
+                ),
+            )
+            split_rec["ok"] = (
+                split_rec["logits_pcc"] >= PCC_MIN
+                and min(split_rec["taps_pcc"]) >= PCC_MIN
+                and split_rec["tap_n"] == n
+                and all(split_rec["prev_cs_equal"].values())
+                and sum(1 for *_, last in split_rec["plan"] if last is None) == 1
+            )
         b, a = out["rel7"], out["own"]
         rec = dict(
             plan=[(lo, hi, last) for lo, hi, last in b["plan"]],
@@ -313,6 +362,9 @@ def test_tail_g2(mesh_device, monkeypatch):
             and all(rec["prev_cs_equal"].values())
             and all(rec["prev_cs_set"].values())
         )
+        if SPLIT_AB:
+            rec["split"] = split_rec
+            good = good and split_rec["ok"]
         rec["ok"] = good
         ok &= good
         per[str(n)] = rec

@@ -46,18 +46,50 @@ def zone_rows() -> int:
     return int(os.environ.get("PONE_TAIL_R", str(DEFAULT_R)))
 
 
+def stair_mode() -> str:
+    """PONE_TAIL_STAIR (T-stair, default off): ``off``: the uniform zone on P's grid from the request start. ``split``: step 0, a zone
+    that would span two chunks is one chunk (zone_plan). ``stair`` (1 / on): the per-layer staircase pass, not built yet (refused).
+    """
+    v = os.environ.get("PONE_TAIL_STAIR", "off").strip().lower()
+    if v in ("", "0", "off", "false"):
+        return "off"
+    if v == "split":
+        return "split"
+    if v in ("1", "on", "stair", "true"):
+        return "stair"
+    raise ValueError(f"PONE_TAIL_STAIR={v!r}: off | split | stair")
+
+
 def zone_plan(
-    n: int, chunk: int, R: int | None = None, start: int = 0, exact_rows: int = 2668
+    n: int, chunk: int, R: int | None = None, start: int = 0, exact_rows: int = 2668, split: bool | None = None
 ) -> list[tuple[int, int, bool | None]]:
     """Chunks [(lo, hi, last)] covering [start, n) on P's grid from ``start``; ``last`` is begin_chunk's flag under DECODER_SKIP=exact:
     False = not in the zone (the decoder skipped), None = in the zone (every layer runs; no last-chunk start check). The zone = the chunks
     holding any of [n - R, n). Raises ValueError when the zone's first chunk would start after n - exact_rows on a request that has rows
-    before it (the decoder's windows would be inexact at n - 128; a zone starting at position 0 has no skipped rows)."""
+    before it (the decoder's windows would be inexact at n - 128; a zone starting at position 0 has no skipped rows).
+    ``split`` (None: PONE_TAIL_STAIR=split; T-stair step 0): when the zone would hold two chunks (the last chunk shorter than R: ~60 % of
+    long prompts at R 3072 / chunk 5120), the second-to-last chunk ends at cut = floor512(n - R) and the zone is the one chunk [cut, n)
+    (n - cut <= R + 511 <= chunk). The chunk count is unchanged, every chunk end but n stays on the 512 grid (the APC's records), and the
+    decoder windows are exact at n and at the tip (cut <= n - R). The cut chunk is a partial, non-zone chunk (P pads it, as a last one).
+    """
     n, chunk, start = int(n), int(chunk), int(start)
     R = zone_rows() if R is None else int(R)
     assert 0 <= start < n and chunk > 0 and start % 32 == 0, (start, n, chunk)
+    if split is None:
+        mode = stair_mode()
+        if mode == "stair":
+            raise NotImplementedError(
+                "PONE_TAIL_STAIR=stair: the per-layer staircase pass is not built (T-stair step 1); use split or off"
+            )
+        split = mode == "split"
     z = max(start, n - R)
     out = [(lo, min(lo + chunk, n), None if min(lo + chunk, n) > z else False) for lo in range(start, n, chunk)]
+    zi = [i for i, (_, _, last) in enumerate(out) if last is None]
+    if split and len(zi) == 2:
+        a = out[zi[0]][0]
+        cut = max(a, z // 512 * 512)
+        if n - cut <= chunk:
+            out = out[: zi[0]] + ([(a, cut, False)] if cut > a else []) + [(cut, n, None)]
     first = next(lo for lo, _, last in out if last is None)
     if first > 0 and first > n - exact_rows:
         if first == start:  # TODO(Ph2): a resume at h with n - h < R needs the decoder layers' carry from the APC halos
