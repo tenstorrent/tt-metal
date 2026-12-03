@@ -27,7 +27,7 @@ uint32_t row_major_row_bytes(const tt::tt_metal::TensorSpec& tensor_spec);
 //     enumeration the program factory uses to assign `my_batch_id = i` to each core)
 //   * the shard grid covers exactly B = input_a.padded_shape()[0] cores (one batch per core)
 //   * input_a sharding is even (no leftover row/col)
-//   * for ROW_MAJOR, a row is a multiple of ROW_MAJOR_DFB_SLOT_ALIGNMENT bytes
+//   * for ROW_MAJOR: packed_shard_rows_readable() holds for input_a's shard rows
 //
 // `input_b` is allowed to be in DRAM or interleaved; it does not need to match the shard
 // geometry of input_a. Applies to both ROW_MAJOR and TILE layouts (of the tensor data itself;
@@ -58,13 +58,29 @@ tt::tt_metal::CoreRangeSet get_indexed_fill_worker_grid(
 //   * for BLOCK_SHARDED: the shard grid is a full rectangle (matches corerange_to_cores'
 //     row-major enumeration) and B (input_a.padded_shape()[0]) is divisible by the grid's
 //     row count n_y
+//   * for BLOCK_SHARDED: the shard grid has exactly one row per shard row of input_a
 //   * input_b is either (a) WIDTH_SHARDED with the same grid, shard width, and ROW_MAJOR
 //     orientation as input_a (shard height may differ, since input_b has `b` batches, not
 //     `B`), or (b) INTERLEAVED
+//   * for ROW_MAJOR: packed_shard_rows_readable() holds for input_a's shard rows
 bool is_shard_local_indexed_fill(
     const tt::tt_metal::TensorSpec& input_a_spec,
     const tt::tt_metal::TensorSpec& input_b_spec,
     const tt::tt_metal::MemoryConfig& output_memory_config);
+
+// Bytes in one shard row of a ROW_MAJOR sharded input_a.
+uint32_t row_major_shard_row_bytes(const tt::tt_metal::TensorSpec& input_a_spec);
+
+// The native and shard-local paths borrow the data DFB from the output, whose shard stores ROW_MAJOR
+// rows packed, and read straight into it. True if rows of `row_bytes` allow that: each row starts on
+// the L1 alignment, and on the DRAM alignment too when input_b is in DRAM.
+bool packed_shard_rows_readable(uint32_t row_bytes, const tt::tt_metal::TensorSpec& input_b_spec);
+
+// The two halves of packed_shard_rows_readable(), and the alignments they use, for validation messages.
+uint32_t packed_rows_l1_alignment();
+uint32_t packed_rows_dram_alignment();
+bool packed_rows_l1_aligned(uint32_t row_bytes);
+bool packed_rows_dram_readable(uint32_t row_bytes, const tt::tt_metal::TensorSpec& input_b_spec);
 
 // True iff the tensor is sharded and the shard shape does not evenly divide the padded shape.
 bool is_uneven(const tt::tt_metal::TensorSpec& t);

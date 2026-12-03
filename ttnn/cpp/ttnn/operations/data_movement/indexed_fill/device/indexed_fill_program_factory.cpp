@@ -250,11 +250,18 @@ ttnn::device_operation::ProgramArtifacts IndexedFillProgramFactory::create_progr
     // Use shard geometry for the shard_local path, full aligned pages for the generic path.
     const uint32_t kernel_page_size =
         is_shard_local ? shard_page_size : (is_native ? page_size : generic_aligned_page_size);
-    // Shard-local: the data DFB is borrowed from the output, whose shard stores rows packed, so
-    // entries are exactly one shard page (tile sizes are already multiples of 32B).
-    const uint32_t kernel_rounded_page_size = is_shard_local ? shard_page_size
-                                              : is_native    ? rounded_page_size
-                                                             : generic_aligned_page_size;
+    // Native / shard-local: the data DFB is borrowed from the output, whose shard stores pages
+    // packed, so entries are exactly one output page (is_*_indexed_fill rejects rows that the
+    // reader cannot write there).
+    const bool is_borrowed_dfb = is_native || is_shard_local;
+    if (is_borrowed_dfb) {
+        TT_FATAL(
+            kernel_page_size == output_buffer->aligned_page_size(),
+            "indexed_fill: page size {} does not match the output's aligned page size {}",
+            kernel_page_size,
+            output_buffer->aligned_page_size());
+    }
+    const uint32_t kernel_rounded_page_size = is_borrowed_dfb ? kernel_page_size : generic_aligned_page_size;
     const uint32_t batch_size_in_pages = is_shard_local ? shard_ppb : inner_count;
     const uint32_t total_pages_in_shard = total_batches_per_core * shard_ppb;
     const uint32_t batch_page_size = tt::round_up(static_cast<uint32_t>(b * sizeof(uint32_t)), 32u);
@@ -411,6 +418,8 @@ ttnn::device_operation::ProgramArtifacts IndexedFillProgramFactory::create_progr
     // BLOCK_SHARDED has shard_n_x unique cx values (repeated per row); WIDTH_SHARDED has one
     // unique cx per core (num_cores_total).
     const uint32_t num_col_offsets = is_width_sharded_local ? num_cores_total : shard_n_x;
+    const uint32_t num_shard_cols =
+        is_shard_local ? tt::div_up(input_a.padded_shape()[-1], input_a.memory_config().shard_spec()->shape[1]) : 0u;
     std::vector<ShardColOffsets> col_offsets;
     if (is_shard_local && num_col_offsets > 0) {
         const auto& shard_spec_pre = *input_a.memory_config().shard_spec();
@@ -457,6 +466,8 @@ ttnn::device_operation::ProgramArtifacts IndexedFillProgramFactory::create_progr
 
             // Column-offset state for the INTERLEAVED_B read path (precomputed above).
             const auto& col = col_offsets[cx];
+            // A grid can have more columns than input_a has shard columns; those cores hold no data.
+            const uint32_t local_batches = cx < num_shard_cols ? total_batches_per_core : 0u;
 
             AddRuntimeArgsForNode(
                 reader_run.runtime_arg_values,
@@ -469,13 +480,14 @@ ttnn::device_operation::ProgramArtifacts IndexedFillProgramFactory::create_progr
                  {"outer_stride_b", 0u},
                  {"num_slices", 0u},
                  {"batch_offset_a", batch_offset_a},
-                 {"total_local_batches", total_batches_per_core},
+                 {"total_local_batches", local_batches},
                  {"b_full_ppb", col.b_full_ppb},
                  {"shard_tile_w", col.shard_tile_w},
                  {"full_tile_w", col.full_tile_w},
                  {"col_page_offset", col.col_page_offset},
                  {"col_byte_offset", col.col_byte_offset}});
-            AddRuntimeArgsForNode(writer_run.runtime_arg_values, core, {{"batch_size_in_pages", total_pages_in_shard}});
+            AddRuntimeArgsForNode(
+                writer_run.runtime_arg_values, core, {{"batch_size_in_pages", local_batches * shard_ppb}});
 
         } else {
             // Generic 2D-stride path: each core handles a contiguous range of slices.
