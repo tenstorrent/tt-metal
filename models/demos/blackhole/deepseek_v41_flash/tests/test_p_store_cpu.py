@@ -1964,6 +1964,23 @@ def test_lat_once_same_pool_and_views(fk, monkeypatch, ids_data):
 
 
 # ==================================================================================================== ST-3: the window carry from the rings
+def _fake_paged_gather_rows(fk, monkeypatch):
+    """rel7's exact fp8 -> bf16 row gather (paged_ops.paged_gather_rows): out[i] = pool[ids[i]] (the fakes carry values), SKIP leaves"""
+    po = sys.modules["models.demos.blackhole.deepseek_v41_flash.tt.paged_ops"]
+
+    def paged_gather_rows(pool, row_ids, out=None, n_cores=16):
+        _need(pool, row_ids, out)
+        for k in out.d:
+            idv = row_ids.d[k].reshape(-1).long()
+            m = idv != -1
+            O, P = out.d[k].reshape(-1, out.d[k].shape[-1]), pool.d[k].reshape(-1, pool.d[k].shape[-1])
+            O[torch.arange(idv.numel())[m]] = P[idv[m]]
+        fk.calls.append(("paged_gather_rows", int(row_ids.shape[-1])))
+        return out
+
+    monkeypatch.setattr(po, "paged_gather_rows", paged_gather_rows, raising=False)
+
+
 @pytest.mark.parametrize("h", [512, 4096, 6144 + 512, 100 * 64])
 @pytest.mark.parametrize("R", [288, 192])
 def test_ring_carry_loader(fk, monkeypatch, h, R):
@@ -1975,6 +1992,7 @@ def test_ring_carry_loader(fk, monkeypatch, h, R):
 
     _stub_p_window(fk, monkeypatch)
     _fake_views(fk, monkeypatch)
+    _fake_paged_gather_rows(fk, monkeypatch)
     monkeypatch.setattr(PS, "copy_offs", _fake_copy_offs(fk))
     bc = _fake_bcast_sp(fk)
 
@@ -2018,6 +2036,7 @@ def test_ring_carry_loader_exact_rows(fk, monkeypatch, h):
 
     _stub_p_window(fk, monkeypatch)
     _fake_views(fk, monkeypatch)
+    _fake_paged_gather_rows(fk, monkeypatch)
     monkeypatch.setattr(PS, "copy_offs", _fake_copy_offs(fk))
     bc = _fake_bcast_sp(fk)
 

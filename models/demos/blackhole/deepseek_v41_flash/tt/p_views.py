@@ -723,8 +723,8 @@ class RingCarryLoader:
     rows of positions [h - 128, h) (fp8, slot p % R of the layer's ring, the user's mesh row: written by put_carry at a request end /
     a user switch, or by the APC's halo restore) into P's window ring ([1, 1, 192, 512] bf16, position p at row p % 192, every chip):
 
-      (1) gather_raw from the pool on the user's mesh row (ids: the ring rows, device data) into a persistent fp8 staging,
-      (2) fp8 -> bf16 (exact) by typecast into a persistent bf16 staging,
+      (1)+(2) rel7's exact fp8 -> bf16 row gather (paged_gather_rows: subnormals included) on the user's mesh row (ids: the ring
+          rows, device data) into a persistent bf16 staging,
       (3) the gather over the mesh rows (P's CCL, into a persistent output: every chip gets every row's block),
       (4) copy_offs into P's ring: source start = the user's row's block, destination rows p % 192 (both in the id table: device
           data; the bf16 rows 1024 B).
@@ -739,9 +739,7 @@ class RingCarryLoader:
         self.ttnn, self.store, self.g, self.P = ttnn, store, all_gather_sp_out, int(p_ring)
         R = int(store.rows)
         dram = ttnn.DRAM_MEMORY_CONFIG
-        self.st8 = ttnn.allocate_tensor_on_device(
-            ttnn.Shape([1, 1, self.W, ROW_B]), ttnn.fp8_e4m3, ttnn.ROW_MAJOR_LAYOUT, store.md, dram
-        )
+        self.st8 = None  # (the fp8 staging of the typecast path: paged_gather_rows decodes into st16 directly)
         self.st16 = ttnn.allocate_tensor_on_device(
             ttnn.Shape([1, 1, self.W, ROW_B]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, store.md, dram
         )
@@ -790,8 +788,11 @@ class RingCarryLoader:
         w = torch.cat([torch.zeros(self.HDR, dtype=torch.long), dst])
         w[0] = src0
         ttnn.copy_host_to_device_tensor(st._host(w.reshape(1, -1).to(torch.int32), dims=(None, None)), self.ids_w)
-        gather_raw(st.pool.pool, self.ids_g, self.st8, self.W, c0=0)
-        ttnn.typecast(self.st8, ttnn.bfloat16, output_tensor=self.st16)  # (fp8 -> bf16: exact)
+        # (rel7's exact fp8 -> bf16 row gather, subnormals included: paged_kernels/row_gather.cpp, the same decode as rel7's decode
+        # kernels; ttnn.typecast fp8 -> bf16 flushes e4m3 subnormals to zero, PAGED_NOTES open item 2, g1_switch3 [M .32])
+        from models.demos.blackhole.deepseek_v41_flash.tt.paged_ops import paged_gather_rows
+
+        paged_gather_rows(st.pool.pool, self.ids_g, out=self.st16)
         self.g(self.st16, self.gath)  # (every chip: every mesh row's block, the user's at mrow x 128)
         copy_offs(ring_t, self.gath, self.ids_w, self.W, base=0, n_cores=min(64, self.W), row_b=2 * ROW_B)
         st.stats["carry_loads"] = st.stats.get("carry_loads", 0) + 1
