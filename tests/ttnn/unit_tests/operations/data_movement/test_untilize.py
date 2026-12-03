@@ -3743,6 +3743,28 @@ def test_untilize_multicore_nd_shard_unaligned_height_to_legacy_shard(device, he
     assert_equal(torch_input, ttnn.to_torch(output_tensor))
 
 
+# A height-sharded input and output with the same shard spec take the factory that copies whole shards. The output keeps
+# the input's tile padding, so the padding row of each plane stays out of the next plane's rows.
+@pytest.mark.parametrize("height", [127, 129])
+def test_untilize_identical_height_shards_unaligned_height(device, height):
+    padded_height = (height + 31) // 32 * 32
+    column = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 3))})
+    memory_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(column, (padded_height, 128), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    # distinct, bfloat16-exact values that differ between neighbouring rows
+    b, r, c = torch.meshgrid(torch.arange(4), torch.arange(height), torch.arange(128), indexing="ij")
+    torch_input = ((b * 137 + r * 7 + c) % 251 + 1).to(torch.bfloat16)
+    input_tensor = ttnn.from_torch(
+        torch_input, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config
+    )
+
+    output_tensor = ttnn.untilize(input_tensor, memory_config=memory_config, use_multicore=True)
+    assert_equal(torch_input, ttnn.to_torch(output_tensor))
+
+
 # The output keeps the input's tile padding, so 2D shards sized for the logical height don't fit it. The error says so.
 def test_untilize_legacy_shard_for_logical_height_explains_tile_padding(device, expect_error):
     column = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 3))})
