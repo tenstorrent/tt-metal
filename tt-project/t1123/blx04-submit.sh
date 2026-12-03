@@ -12,6 +12,11 @@ WD=$(get WORKDIR); ENV=$(get ENV); TO=$(get TIMEOUT); CMD=$(get CMD); NEEDS=$(ge
 CAP=600
 [ "$TO" -le $CAP ] || { echo "TIMEOUT $TO over $CAP"; exit 2; }
 [ -e $P/state/user-backup-done ] || { echo "device work stopped (user #360): no state/user-backup-done"; exit 75; }
+# Hold for the order of 05:12 PST 12-03 (message id 2779, the LCM sampler; update to task #1197's spec): no new blx04
+# job of this task while the LCM device task #1230 has not written its last row. The chains call this script afresh
+# for every submit and retry a refused one every minute (CHAIN_SUBMIT_TRIES=1000), so a sequence that is running
+# waits here by itself and goes on when the file is there. Lifted only by that file or a later spec line.
+[ -e /home/smarton/fasth3/private/urgent-2779-rows-out ] || { echo "hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent"; exit 75; }
 [ "${TTP_NO_DEVICE:-0}" != 1 ] || { echo "TTP_NO_DEVICE=1: this task holds no device"; exit 75; }
 # At most one job of this task waits in blx04's queue (coordinator update of 07:20 PST 12-02 on the user's order of
 # 06:13 PST, message id 2483: FastH3's eight waiting places go first to the pairs with the four speed defaults off).

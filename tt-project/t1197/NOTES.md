@@ -156,6 +156,26 @@ R4. Then the 'Next step' list below (step 0 first).
   (`seq1197c.rc` exists), read `seq1197c.log` and `chains/seq.log`, and relaunch with the same two commands when the
   cause is gone. A wake at the deadline with the rows still waiting for disk is an empty wake: hand it back.
 
+## RUN 4496 (05:56-06:10 PST 12-03): HOLD for the LCM order (message id 2779), hand-off `waiting`
+
+- Spec update: yield blx04 to the LCM order of 05:12 PST 12-03 (message id 2779, device task #1230) until
+  `/home/smarton/fasth3/private/urgent-2779-rows-out` exists: no new blx04 job, queued jobs of ours withdrawn.
+- Checked at 05:58 PST: no job of `tt-project/t1123/` runs or waits on blx04 (`tt-device-mcp status`: 425 of t1214
+  running; 426, 428, 429 queued, none ours). Nothing to cancel. Jobs of this task so far: 351 and 357 (15 of 19).
+- The hold is one line in `tt-project/t1123/blx04-submit.sh` (as tasks #1200 and #1214 did): exit 75 while the file is
+  absent. Tested: `TTP_NO_DEVICE=1 tt-project/t1123/blx04-submit.sh tt-project/t1123/chains/spec-v1nm025lx.txt`
+  prints the hold line, rc 75. The chains call that script afresh for every submit and retry a refusal every 60 s
+  (1000 tries), so the running sequence (`seq1197c`, run 4477, pid 3530695) and its look follower (`look1197c`, pid
+  3555429) were left running: they cannot submit during the hold and go on by themselves when the file is there.
+- Disk: 350 G free on /home at 05:58 PST. The sequence's own gate still wants 393 G before a 63 G leaf (stricter than
+  the update's 372 G), one leaf at a time. Base `h3-layout/v1nm025` is there; both leaves are gone.
+- So two things must both be true before row v1nm025lx's first job goes in: the file above, and 393 G free.
+  Resubmit needs nothing from me: rows v1nm025lx (alley-10-f4-d-s6, ex4s-10-f4-d-s44) then v1nm025hf
+  (alley-10-f8-d-s6, ex4s-10-f8-d-s44), specs `chains/spec-v1nm025{lx,hf}.txt`. If the sequence has ended at a wake
+  (`runs/4477/seq1197c.rc` exists): relaunch as RUN 4477 says and point `wait1197.sh` at the new rcs.
+- When the hold is lifted by a spec line instead of the file: remove the hold line from `blx04-submit.sh` (temp file,
+  `mv` over it) and commit with tp-commit.
+
 ## Next step (the wake after `wait1197.sh` passes; written for `wait1197lx` by run 4380, still the list)
 
 0. Read `chains/v1nm025lx.results`, `chains/v1nm025hf.results`, `chains/look-v1nm025{lx,hf}.rc` and `chains/seq.log`'s
