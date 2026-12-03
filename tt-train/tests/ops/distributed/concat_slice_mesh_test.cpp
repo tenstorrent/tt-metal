@@ -108,7 +108,7 @@ TEST_F(ConcatSliceMeshTest, SlicePerShardMatchesSingleDeviceAndKeepsTopology) {
     const auto shard_dim0 = ttnn::distributed::shard_tensor_to_mesh_mapper(device, /*dim=*/0);
 
     using Shape4 = std::array<std::size_t, 4>;
-    for (const auto [start, end] : std::vector<std::pair<int32_t, int32_t>>{{0, 17}, {5, 37}}) {
+    for (const auto& [start, end] : std::vector<std::pair<int32_t, int32_t>>{{0, 17}, {5, 37}}) {
         const auto x_host = test_utils::make_uniform_xarray<float>(Shape4{2U, 1U, 32U, 64U}, -1.0F, 1.0F, 21U);
         auto x =
             autograd::create_tensor(core::from_xtensor(x_host, &device, ttnn::Layout::TILE, shard_dim0.get()), true);
