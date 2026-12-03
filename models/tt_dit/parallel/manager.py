@@ -174,7 +174,9 @@ class CCLManager:
         dim = self.get_dim(dim, shape)
         if rows is not None:
             row_dim = len(shape) - 2
-            assert self.topology == ttnn.Topology.Linear, "rows= needs the line topology's tiled intermediate"
+            assert (
+                self.reduce_scatter_topology == ttnn.Topology.Linear
+            ), "rows= needs the line topology's tiled intermediate"
             assert not return_output_buffer, "rows= sizes the intermediate only; the output must match the input"
             assert dim != row_dim, f"rows={rows} sizes the row dim, which is the scatter dim {dim} of {shape}"
             assert shape[row_dim] <= rows, f"{shape} has more rows than the pair's capacity {rows}"
@@ -991,7 +993,7 @@ class CCLManager:
             tensor = ttnn.reshape(tensor, list(shape))
             dim += 4 - rank
 
-        if use_persistent_buffer and rows is not None and self.topology == ttnn.Topology.Linear:
+        if use_persistent_buffer and rows is not None and self.reduce_scatter_topology == ttnn.Topology.Linear:
             intermediate, _ = self.get_rs_ping_pong_buffer(shape, dim, mesh_axis, return_output_buffer=False, rows=rows)
             persistent_output_buffers = [intermediate]
         elif use_persistent_buffer:
