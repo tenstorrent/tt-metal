@@ -1,0 +1,53 @@
+RULE (task 1213), written 2026-12-03 about 02:00 PST, before any clip of this task was opened or measured.
+It is not rewritten after the result.
+
+Question: is the uneven cadence inside each group of 8 frames LightX2V's own (the authors' code on CPU shows it too),
+or something the device port adds?
+
+Measure: task 1205's own, /home/smarton/fasth3/private/lx-fl-pops/repro/pops.py (read-only, loaded by path with
+python3 -I -B from this folder; its SIZE is set to each clip's size for raw .yuv input). Clip scaled to 336x192 grey
+(ffmpeg bicubic), frames numbered from 0 as stored, d[n] = mean |frame n - frame n-1| (the change into frame n),
+BY = the median of d by n mod 8 (8 numbers), R = min(BY) / max(BY). 1.0 is even.
+
+Reading of R:  uneven  R < 0.5      even  R > 0.7      between 0.5 and 0.7: in between (neither).
+
+Period check (so scene motion is not read as cadence): the same min/max is taken by n mod 7 (R7) and by n mod 9 (R9).
+A line with R < 0.5 counts as uneven cadence only if R is also at most 0.8 x min(R7, R9). If not, it is read as
+'uneven, not period 8' and counts as undecided for that clip.
+
+Enough frames: a line counts only when the clip has at least 4 whole groups of 8 changes (every n mod 8 has at
+least 4 samples). The 39-frame clips have 38 changes: 4 whole groups plus 6 changes, 4 or 5 samples per number. They
+count, at the minimum, and are marked 'thin'. The 124-frame clips have 15 groups.
+
+Frames used: lossless on both sides where both are kept (CPU: the PNG frames; twin: the raw yuv420p .yuv); that
+line is the one judged. Beside it the same export of both sides made here (x264 veryfast crf 17, yuv420p, 24 fps,
+bt709 tags with smpte170m matrix, tv range: the served stream recipe) is measured and reported, not judged.
+PNG frames are RGB and the .yuv is tv-range yuv; R is a ratio, so the range does not move it.
+
+Pairs (from task records only; the authors' code on CPU against a device twin from the same start noise):
+ L1 LightX2V 1344x768, 39 frames, start frame (hedgehog ex4), seed 44: CPU of task 1185/1194, twin blx04 job 350. thin.
+ L2 LightX2V 448x256, 124 frames, start frame ex4, seed 44: CPU ref-ex4-lx of task 1124, twins lx.s / lx.d / lx.e.
+ L3 LightX2V 448x256, 124 frames, text c4, seed 42: CPU ref-r3 of task 1124, twins lx.s / lx.d / lx.e.
+ H2 HyperFlow 448x256, 124 frames, start frame ex4, seed 44: CPU ref-ex4-hf, twins hf.s / hf.d / hf.e. (control)
+ H3 HyperFlow 448x256, 124 frames, text c4, seed 42: CPU ref-r1, twins hf.s / hf.d / hf.e. (control)
+ At 448x256 the judged twin is 's' (the tree's defaults); 'd' and 'e' (speed defaults off, all dense) are reported.
+ No HyperFlow CPU clip exists at 1344x768 yet (task 1194's is still running), so no HyperFlow pair at that size.
+ None of these is a first+last-frame job, and none is 10 s at 1344x768: the user's exact job has no CPU clip.
+
+Look: one LightX2V pair, chosen now: L1 (the size and start picture of the user's job). Colour video with, directly
+under it, |frame n - frame n-1| per channel x 8; CPU left, twin right; 1280 px wide; 24 fps and a slow copy; and
+stills of the same. If L1 shows the cadence on neither side, the same look is also made of the LightX2V pair with
+the lowest R. A number is quoted as backed only when the near-black difference tiles sit on the frames the n mod 8
+line names.
+
+Conclusion, first line, by this rule (LightX2V pairs whose lines count; twin = the judged twin):
+ 1 'the authors' code on CPU shows the uneven cadence too (the model's own)': at least one pair has an uneven twin,
+   the CPU clip is uneven in every pair whose twin is uneven, and the look agrees.
+ 2 'the CPU reference is even and the device twin is not (the port adds it)': at least one pair has CPU even (R > 0.7)
+   with an uneven twin (R < 0.5), no pair has an uneven CPU clip, and the look agrees.
+ 3 'undecided' in every other case, naming what is missing: no pair has an uneven twin (these jobs do not show the
+   cadence, so they cannot say whose it is), mixed pairs, in-between values, or a look that disagrees.
+HyperFlow control: reported beside. If the HyperFlow CPU clips are uneven too, the unevenness is not LightX2V's alone
+(the shared decode or base model), and the conclusion says so.
+
+Reference figures on the user's exact job (task 1205, device, 241 frames, lossless): ltx-rt head 0.29, tt-metal main 0.33.

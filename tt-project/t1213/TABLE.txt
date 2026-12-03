@@ -1,0 +1,102 @@
+TABLE (task 1213), measured 2026-12-03 02:01 PST by RULE.txt (sha256 01769202ce03790988e411affd61cb2ff8e3e7fce1adc9ed15ab99bf002f2039).
+Measure: task 1205's pops.py; d[n] = mean |frame n - frame n-1| at 336x192 grey; the 8 medians of d by n mod 8; R = min/max.
+uneven R < 0.5 (and R <= 0.8 x min(R7, R9)), even R > 0.7. Lines without '.x264' are the lossless frames (judged);
+'.x264' is the same export of both sides made here (x264 veryfast crf 17, yuv420p, 24 fps), reported only.
+'low at' = the two n mod 8 with the smallest median. grp = whole groups of 8 changes (4 = thin, the minimum that counts).
+
+Pairs (CPU = the authors' code, diffusers 0.40.0, torch CPU fp32; twin = device render from the same start noise):
+ L1 LightX2V 1344x768, 39 frames, start frame (hedgehog ex4), seed 44, 4 forwards
+    CPU  /home/smarton/fasth3/data/t1185/cpu-lx/frames/%04d.png   (tasks 1185 and 1194)
+    twin /home/smarton/fasth3/data/t1194/out/lx/lx-ex4s-n39-f4-a-s44.yuv   (blx04 job 350, ltx-rt b6a77fd244e6, all forwards dense)
+ L2 LightX2V 448x256, 124 frames, start frame ex4, seed 44    CPU /home/smarton/fasth3/data/t1124/ref-ex4-lx/frames
+    twins /home/smarton/fasth3/data/t1124/out/lx.{s,d,e}/lx.{s,d,e}-ex4-s44.yuv
+ L3 LightX2V 448x256, 124 frames, text c4, seed 42            CPU /home/smarton/fasth3/data/t1124/ref-r3/frames
+    twins /home/smarton/fasth3/data/t1124/out/lx.{s,d,e}/lx.{s,d,e}-c4-s42.yuv
+ H2 HyperFlow 448x256, 124 frames, start frame ex4, seed 44   CPU /home/smarton/fasth3/data/t1124/ref-ex4-hf/frames
+    twins /home/smarton/fasth3/data/t1124/out/hf.{s,d,e}/hf.{s,d,e}-ex4-s44.yuv
+ H3 HyperFlow 448x256, 124 frames, text c4, seed 42           CPU /home/smarton/fasth3/data/t1124/ref-r1/frames
+    twins /home/smarton/fasth3/data/t1124/out/hf.{s,d,e}/hf.{s,d,e}-c4-s42.yuv
+ twin-s = tree 3159993419c8 with its defaults (LightX2V forwards dense dense sparse sparse; the judged twin),
+ twin-d = the same tree with the speed defaults switched off, twin-e = tree ef845e9eb28a, all forwards dense.
+ Not a pair: HyperFlow at 1344x768 (the CPU clip of task 1194 is still running). No pair is a first+last-frame job.
+
+clip                 fr grp median  median of d by n mod 8 (0..7)                        R    R7    R9  low at    reading
+L1.cpu               39   4   1.01   0.53  1.01  2.25  1.14  1.01  1.01  0.97  0.54   0.24  0.47  0.31  0,7       uneven
+L1.cpu.x264          39   4   0.85   0.45  0.84  2.02  1.04  0.91  0.83  0.86  0.42   0.21  0.43  0.22  7,0       uneven, not period 8
+L1.twin              39   4   0.85   0.39  0.79  2.03  0.81  0.95  1.13  1.06  0.60   0.19  0.37  0.34  0,7       uneven
+L1.twin.x264         39   4   0.73   0.28  0.48  1.79  0.69  0.84  0.94  0.77  0.47   0.16  0.31  0.20  0,7       uneven
+L2.cpu              124  15   6.03   4.28  6.06  7.06  7.33  6.05  5.84  5.95  6.03   0.58  0.73  0.59  0,5       in between
+L2.cpu.x264         124  15   5.51   3.96  5.56  6.39  6.74  5.60  5.21  5.25  5.58   0.59  0.73  0.57  0,5       in between
+L3.cpu              124  15   7.90   7.45  8.58  8.22  6.98  8.30  7.87  8.64  7.43   0.81  0.67  0.77  3,7       even
+L3.cpu.x264         124  15   7.43   7.13  8.08  7.83  6.53  7.96  7.14  8.01  6.88   0.81  0.66  0.76  3,7       even
+H2.cpu              124  15   1.61   1.21  1.76  1.56  1.84  1.34  1.40  1.65  1.92   0.63  0.70  0.64  0,4       in between
+H2.cpu.x264         124  15   0.93   0.98  0.99  0.94  0.89  0.90  0.88  1.31  1.27   0.67  0.73  0.55  5,3       in between
+H3.cpu              124  15   3.18   3.15  2.96  3.14  3.18  3.66  3.30  3.42  3.08   0.81  0.84  0.75  1,7       even
+H3.cpu.x264         124  15   2.95   2.76  2.76  2.75  2.91  3.50  3.08  3.17  2.85   0.78  0.77  0.73  2,1       even
+L2.twin-s           124  15   3.92   3.66  4.59  3.70  3.47  3.77  4.22  4.15  3.13   0.68  0.65  0.47  7,3       in between
+L2.twin-s.x264      124  15   3.42   3.37  3.76  3.19  2.81  2.94  3.45  3.43  2.65   0.70  0.61  0.47  7,3       even
+L3.twin-s           124  15   3.85   3.72  3.25  3.53  4.12  3.50  2.68  4.58  4.67   0.57  0.67  0.70  5,1       in between
+L3.twin-s.x264      124  15   3.66   3.36  3.13  3.45  3.70  3.35  2.61  4.41  4.08   0.59  0.68  0.69  5,1       in between
+H2.twin-s           124  15   1.89   1.77  1.63  1.88  1.64  1.92  2.08  2.28  1.87   0.71  0.72  0.79  1,3       even
+H2.twin-s.x264      124  15   1.39   1.38  1.32  1.38  1.26  1.39  1.65  1.94  1.45   0.65  0.74  0.74  3,1       in between
+H3.twin-s           124  15   3.29   3.19  3.50  3.44  3.23  3.09  3.12  3.59  3.21   0.86  0.87  0.83  4,5       even
+H3.twin-s.x264      124  15   3.10   3.15  3.23  3.27  2.98  2.93  3.05  3.07  3.05   0.90  0.84  0.92  4,3       even
+L2.twin-d           124  15   6.12   4.45  5.79  7.13  6.48  5.70  6.53  5.30  6.12   0.62  0.70  0.51  0,6       in between
+L2.twin-d.x264      124  15   5.71   4.09  5.33  6.63  6.07  5.33  6.05  4.83  5.65   0.62  0.67  0.52  0,6       in between
+L3.twin-d           124  15   6.41   6.37  5.94  7.00  6.02  5.94  5.66  6.84  6.70   0.81  0.60  0.57  5,4       even
+L3.twin-d.x264      124  15   6.01   5.92  5.38  6.62  5.38  5.52  5.38  6.44  6.17   0.81  0.61  0.57  1,3       even
+H2.twin-d           124  15   1.69   1.21  1.75  1.55  1.79  1.60  1.69  1.74  1.66   0.68  0.75  0.67  0,2       in between
+H2.twin-d.x264      124  15   0.98   0.80  0.86  0.76  0.90  1.17  1.06  1.32  1.00   0.57  0.64  0.66  2,0       in between
+H3.twin-d           124  15   3.24   3.08  3.07  2.96  3.18  3.52  3.26  3.72  3.24   0.80  0.92  0.79  2,1       even
+H3.twin-d.x264      124  15   2.92   2.70  2.97  2.65  2.86  3.39  2.92  3.60  3.08   0.73  0.89  0.74  2,0       even
+L2.twin-e           124  15   6.31   4.22  5.73  7.38  6.77  6.40  6.52  6.26  6.31   0.57  0.70  0.58  0,1       in between
+L2.twin-e.x264      124  15   5.75   3.85  5.21  6.85  6.25  5.92  5.58  5.53  5.79   0.56  0.69  0.53  0,1       in between
+L3.twin-e           124  15   8.06   7.79  7.14  8.08  7.06  8.06  8.63  9.30  8.18   0.76  0.67  0.72  3,1       even
+L3.twin-e.x264      124  15   7.56   7.20  6.80  7.55  6.59  7.58  8.00  8.65  7.46   0.76  0.66  0.71  3,1       even
+H2.twin-e           124  15   1.65   1.40  1.76  1.71  1.71  1.39  1.67  1.50  1.96   0.71  0.77  0.64  4,0       even
+H2.twin-e.x264      124  15   1.08   0.96  1.14  1.09  1.05  0.93  1.15  1.08  1.18   0.79  0.67  0.59  4,0       even
+H3.twin-e           124  15   3.39   3.32  3.27  3.36  2.94  3.34  3.18  3.53  3.76   0.78  0.83  0.70  3,5       even
+H3.twin-e.x264      124  15   3.07   2.88  3.10  2.90  2.66  3.21  3.07  3.28  3.42   0.78  0.84  0.75  3,0       even
+
+L1, change into each frame (d[n]), CPU against twin; one group of 8 per block:
+ n        1     2     3     4     5     6     7     8
+ CPU   2.48  2.30  2.03  1.50  1.20  0.60  0.45  0.62
+ twin  2.47  2.26  2.02  1.44  1.13  0.48  0.26  0.30
+ n        9    10    11    12    13    14    15    16
+ CPU   1.01  1.54  1.14  1.01  1.01  0.97  0.47  0.44
+ twin  0.59  0.90  0.81  0.95  1.28  1.65  0.65  0.35
+ n       17    18    19    20    21    22    23    24
+ CPU   0.79  3.19  2.62  2.59  2.46  4.17  2.40  1.96
+ twin  0.79  3.63  3.00  3.11  2.90  4.72  2.47  1.91
+ n       25    26    27    28    29    30    31    32
+ CPU   1.61  2.25  0.85  0.81  0.78  1.43  0.62  0.44
+ twin  1.44  2.03  0.68  0.51  0.41  1.06  0.55  0.42
+ n       33    34    35    36    37    38
+ CPU   0.23  0.71  0.65  0.28  0.18  0.29
+ twin  0.27  0.70  0.64  0.28  0.21  0.28
+ correlation of the two series: 0.972
+
+Reading aids added AFTER the result (not in RULE.txt, not judged):
+clip             R      0.8xm  smallest place counts  last two under med eta2 p=6..10
+L1.cpu           0.237  0.246  1 0 0 0 0 0 1 2        4 of 4             0.07 0.05 0.42 0.31 0.41
+L1.twin          0.190  0.273  1 0 0 0 1 0 1 1        4 of 4             0.03 0.09 0.37 0.29 0.43
+L2.cpu           0.584  0.475  3 2 1 2 1 2 0 4        7 of 15            0.03 0.02 0.02 0.03 0.10
+L3.cpu           0.807  0.533  2 1 2 2 2 2 2 2        5 of 15            0.02 0.05 0.02 0.09 0.03
+H2.cpu           0.631  0.513  2 1 2 0 2 2 0 6        5 of 15            0.00 0.02 0.01 0.04 0.13
+H3.cpu           0.809  0.598  1 5 2 2 0 0 3 2        5 of 15            0.02 0.05 0.08 0.09 0.06
+L2.twin-s        0.682  0.376  2 2 3 2 0 0 2 4        7 of 15            0.00 0.01 0.04 0.03 0.12
+L3.twin-s        0.574  0.534  1 2 1 2 3 3 1 2        5 of 15            0.02 0.09 0.01 0.04 0.03
+H2.twin-s        0.712  0.577  4 2 3 0 2 1 1 2        4 of 15            0.01 0.03 0.03 0.01 0.02
+H3.twin-s        0.861  0.668  1 0 2 2 3 3 1 3        4 of 15            0.02 0.03 0.02 0.01 0.04
+L2.twin-d        0.624  0.410  3 3 1 1 0 1 1 5        7 of 15            0.02 0.02 0.04 0.05 0.15
+L3.twin-d        0.809  0.456  2 1 2 1 2 3 1 3        2 of 15            0.04 0.04 0.03 0.13 0.05
+H2.twin-d        0.679  0.539  3 1 1 0 2 2 0 6        5 of 15            0.01 0.01 0.01 0.02 0.10
+H3.twin-d        0.796  0.630  5 2 2 1 2 0 2 1        5 of 15            0.03 0.03 0.11 0.08 0.03
+L2.twin-e        0.572  0.464  3 3 1 1 1 2 0 4        7 of 15            0.03 0.02 0.05 0.05 0.16
+L3.twin-e        0.759  0.533  2 1 2 2 3 2 0 3        2 of 15            0.02 0.09 0.02 0.11 0.04
+H2.twin-e        0.713  0.508  3 3 1 2 1 1 0 4        5 of 15            0.00 0.02 0.02 0.04 0.11
+H3.twin-e        0.781  0.558  1 3 4 1 3 0 2 1        3 of 15            0.02 0.07 0.10 0.07 0.04
+smallest place counts: places are n mod 8 = 1 2 3 4 5 6 7 0
+ What they say: at 448x256 (15 groups) no period stands out in any clip, CPU or twin (eta2 at period 8 is 0.01-0.11,
+ no higher than at 6, 7, 9, 10). In L1 the last two frames of a group are both under the group's median in 4 of 4
+ groups on both sides, but with 38 changes period 8 does not stand out against 9 or 10 (0.42 against 0.31, 0.41).

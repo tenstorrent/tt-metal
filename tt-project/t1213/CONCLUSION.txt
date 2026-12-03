@@ -1,0 +1,48 @@
+the authors' code on CPU shows the uneven cadence too (the model's own)
+
+By RULE.txt (sha256 01769202ce03790988e411affd61cb2ff8e3e7fce1adc9ed15ab99bf002f2039, written before any clip was opened),
+task 1213, 2026-12-03 02:05 PST. How far this goes: it is shown on one thin pair, a start-frame job of 39 frames. The
+user's exact job (first + last frame, 10 s, 1344x768) has no clip from the authors' code, so its own pattern is not
+yet checked against a CPU clip.
+
+A  the authors' code on CPU shows the uneven cadence too (the model's own): on the one pair whose device twin is
+   uneven, the CPU clip is uneven on the same frames.
+B  LightX2V pairs, min/max of the n mod 8 line on lossless frames (1.0 = even; under 0.5 uneven, over 0.7 even):
+   1344x768, start frame (hedgehog ex4), seed 44, 39 frames: CPU 0.24, twin 0.19 (blx04 job 350). Both uneven, low at
+     n mod 8 = 7 and 0 on both; the change into each frame correlates 0.97 between the two. Thin: 4 groups of 8.
+   448x256, start frame ex4, seed 44, 124 frames: CPU 0.58, twin 0.68 (all-dense twins 0.62, 0.57). In between on both.
+   448x256, text c4, seed 42, 124 frames: CPU 0.81, twin 0.57 (all-dense twins 0.81, 0.76). CPU even; the twin with
+     the then-served sparse forwards is in between, not uneven; with dense forwards it matches the CPU clip.
+H  HyperFlow control, 448x256, 124 frames: start frame CPU 0.63, twin 0.71; text CPU 0.81, twin 0.86. The same range as
+   LightX2V at this size. No HyperFlow CPU clip exists at 1344x768 yet (task 1194's ends about 14:26 PST 12-03).
+L  The look backs it: in L1-look.mp4 (and L1-look-cpu.png, L1-look-twin.png) the near-black difference tiles sit on the
+   same frames in the CPU clip and in the twin: n = 7, 8, 15, 16, 31, 32, the last two frames of a group of 8, in 3 of
+   the 4 groups (in group 3 the rabbit moves through 23 and 24 on both). Motion starts again at n = 9-10 and at 18.
+   The twin's tiles at 7 and 8 are a little darker than the CPU clip's (d 0.26 and 0.30 against 0.45 and 0.62).
+
+What it means
+- The device port does not add an uneven cadence that the authors' code lacks: in every pair the twin with dense
+  forwards follows the CPU clip (0.19 against 0.24, 0.62/0.57 against 0.58, 0.81/0.76 against 0.81).
+- With task 1205's result on the exact job (tt-metal main 0.33, ltx-rt 0.29, both uneven) this points away from a
+  port bug and towards the model (LightX2V's 4 forwards with the H3 decode in groups of 8).
+- It is not proof for the exact job. The pattern differs: the exact job on the device is low at n mod 8 = 3 and 7
+  (twice a group), this start-frame pair is low at 7 and 0 (once a group, motion fading at the end of each group).
+- At 448x256 over 5 s (15 groups) neither the CPU clips nor the twins are uneven, LightX2V or HyperFlow: the cadence
+  does not show at that size, so those pairs cannot say whose it is.
+
+Weak points, stated plainly
+- 39 frames is 4 groups: 4 or 5 samples per n mod 8. The CPU line passes the period check by a hair (0.237 against a
+  limit of 0.246; the twin 0.190 against 0.273). On the x264 export the CPU line fails it (0.21, mod 9 gives 0.22):
+  with so few groups scene motion and cadence cannot be fully told apart.
+- The measure reads how much the picture changes, so a scene whose motion happens to pulse reads the same way.
+
+What is missing to decide it for the exact job
+- A clip from the authors' code of the first+last-frame job itself (ex4 first.jpg and last.jpg, seed 44, 1344x768,
+  LightX2V 4 forwards). On CPU one forward of 39 frames at this size took 65-87 minutes (task 1194), so 39 frames
+  is about 6 hours once task 1194's HyperFlow run frees the CPU (about 14:26 PST); 10 s (241 frames) does not fit.
+- Before that, one device render of that job at 39 frames, to see whether the 3-and-7 pattern shows at that length
+  at all; if it does not, the CPU run at 39 frames cannot decide either.
+
+Files (all in /home/smarton/fasth3/private/lightx2v-cadence-cpu/): RULE.txt, TABLE.txt, CONCLUSION.txt,
+L1-look.mp4 (24 fps), L1-look-slow.mp4 (4 fps), L1-look-cpu.png, L1-look-twin.png, cadence.py, export.sh, look.py,
+table.py, extra.py, run_all.sh, work/ (cad.jsonl and the x264 exports of both sides of every pair).
