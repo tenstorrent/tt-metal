@@ -42,8 +42,8 @@ m025lx|s3m025lx.d|$LX|2|s3m025
 m025hf|s3m025hf.d|$HF|2|s3m025
 v1nlx|v1nlx.d|$LX|2|v1n
 v1nhf|v1nhf.d|$HF|2|v1n
-v1nm025lx|v1nm025lx.d|$LX|2|v1nm025
-v1nm025hf|v1nm025hf.d|$HF|2|v1nm025"
+v1nm025lx|v1nm025lx.d|$LX|3|v1nm025
+v1nm025hf|v1nm025hf.d|$HF|3|v1nm025"
 mkdir -p $C
 [ -n "$GATE" ] || exec >> $C/seq.log 2>&1
 now() { TZ=America/Los_Angeles date '+%H:%M PST'; }
