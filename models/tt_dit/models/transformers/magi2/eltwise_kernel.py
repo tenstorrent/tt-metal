@@ -29,6 +29,11 @@ NA_X, NA_RB, NA_W, NA_RAW, NA_FLAG, NA_RS, NA_OUT = 0, 1, 2, 3, 4, 5, 16
 # norm_apply reads only the weight row of one-modality row-tiles (the compute kernel broadcasts it exactly): 128 bytes
 # instead of a 4 KB tile per position. Toggled by tests (same-job A/B); MAGI2_NORM_WROW=0 reads whole tiles.
 WROW = {"on": os.environ.get("MAGI2_NORM_WROW", "1") != "0"}
+# a46: mixed row-tiles (rows of several modalities: the audio / text boundaries on the last SP device) built from row
+# runs by NoC copies (a46_runs.hpp) in norm_apply and mask_kcat, instead of word loops on the reader. At full size the
+# word loops made those ops ~3.5x slower on the 4 devices holding the audio / text rows, and every other device waited
+# for them at the next collective. Data movement only (bit-identical). MAGI2_MIXROWS=0: the word loops.
+MIXROWS = {"on": os.environ.get("MAGI2_MIXROWS", "0") == "1"}
 KC_OUT, KC_RAW = 16, 0
 
 _PROGRAMS: dict[tuple, tuple] = {}
@@ -91,7 +96,9 @@ def norm_apply(x: ttnn.Tensor, rs: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttn
     from .a36_kernels import A36
 
     batch = 4 if A36["dm"] else 1  # a36: positions per read / write barrier (data movement only)
-    key = ("norm_apply", id(device), rows // TILE, C // TILE, M, rtm, has_masks, dtype == ttnn.bfloat16, wrow) + tuple(
+    runs = bool(MIXROWS["on"]) and has_masks
+    key = ("norm_apply", id(device), rows // TILE, C // TILE, M, rtm, has_masks, dtype == ttnn.bfloat16, wrow) + ((
+        ("runs",) if runs else ())) + tuple(
         t.memory_config().buffer_type for t in [x, rs, wb, mlist[0], out]) + ((("batch", batch),) if batch > 1 else ())
     if ss is not None:
         from .mhc_mix import f32_bits
@@ -118,7 +125,7 @@ def norm_apply(x: ttnn.Tensor, rs: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttn
             reader_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
         writer_ct = [NA_OUT, 1, ct] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
         compute_ct = [NA_X, NA_RB, NA_W, NA_OUT, ct, int(dtype == ttnn.bfloat16), NA_FLAG]
-        nd = wd + [("NA_WROW", str(int(wrow))), ("NA_CB_FLAG", str(NA_FLAG))]
+        nd = wd + [("NA_WROW", str(int(wrow))), ("NA_CB_FLAG", str(NA_FLAG))] + ([("A46_RUNS", "1")] if runs else [])
         if ss is not None:
             from .mhc_mix import f32_bits
 
@@ -299,7 +306,8 @@ def mask_kcat(x: ttnn.Tensor, masks: list[ttnn.Tensor]) -> ttnn.Tensor:
     out = ttnn.allocate_tensor_on_device(ttnn.Shape(list(x.shape)[:-1] + [M * C]), ttnn.bfloat16, ttnn.TILE_LAYOUT,
                                          device, x.memory_config())  # fmt: skip
     io = [x, *masks, out]
-    key = ("mask_kcat", id(device), rows // TILE, C // TILE, M, rtm) + tuple(
+    runs = bool(MIXROWS["on"])
+    key = ("mask_kcat", id(device), rows // TILE, C // TILE, M, rtm) + (("runs",) if runs else ()) + tuple(
         t.memory_config().buffer_type for t in [x, masks[0], out])
     hit = _PROGRAMS.get(key)
     if hit is None:
@@ -308,6 +316,7 @@ def mask_kcat(x: ttnn.Tensor, masks: list[ttnn.Tensor]) -> ttnn.Tensor:
         total = (rows // TILE) * ct
         _, cores = _plan(total, grid)
         wd = _work_defines(total, grid)
+        rd = wd + ([("A46_RUNS", "1")] if runs else [])
         cbs = [_cb(cores, KC_OUT, 2 * M, ttnn.bfloat16, BF16_TILE), _cb(cores, KC_RAW, 5, ttnn.float32, F32_TILE)]
         reader_ct = [KC_OUT, KC_RAW, M, ct, rtm]
         for t in [x, *mlist]:
@@ -316,7 +325,7 @@ def mask_kcat(x: ttnn.Tensor, masks: list[ttnn.Tensor]) -> ttnn.Tensor:
         kernels = [
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_mask_kcat.cpp"), core_ranges=cores,
                                   compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
-                                  common_runtime_args=[0] * 4, config=ttnn.ReaderConfigDescriptor(), defines=wd),
+                                  common_runtime_args=[0] * 4, config=ttnn.ReaderConfigDescriptor(), defines=rd),
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_mix.cpp"), core_ranges=cores,
                                   compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
                                   common_runtime_args=[0], config=ttnn.WriterConfigDescriptor(), defines=wd),

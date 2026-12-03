@@ -16,6 +16,9 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/tensor/noc_traits.h"
+#if A46_RUNS
+#include "a46_runs.hpp"
+#endif
 
 namespace {
 FORCE_INLINE uint32_t tile_word(uint32_t t, uint32_t c) {
@@ -80,6 +83,10 @@ void kernel_main() {
     uint8_t code[32] = {0};
     uint32_t ucode = 0;  // < M: every row modality ucode; M: no row has a modality; 0xFF: mixed
     uint32_t cur_r = 0xFFFFFFFFu;
+#if A46_RUNS
+    A46RowRuns rr;
+    rr.n = 0;
+#endif
 #ifndef NA_BATCH
 #define NA_BATCH 1
 #endif
@@ -142,6 +149,11 @@ void kernel_main() {
                         ucode = 0xFF;
                     }
                 }
+#if A46_RUNS
+                if (ucode == 0xFF) {
+                    a46_make_runs(code, rr);
+                }
+#endif
             } else {
                 ucode = 0;
             }
@@ -196,6 +208,13 @@ void kernel_main() {
                 noc.async_read(s_wb, cbraw, FP, {.page_id = k * Ct + c}, {.offset_bytes = (S_W + k) * FP});
             }
             noc.async_read_barrier();
+#if A46_RUNS
+            for (uint32_t i = 0; i < rr.n; ++i) {
+                const uint32_t k = rr.code[i];
+                a46_copy_run<64>(k < M ? raw + (S_W + k) * FP : raw + S_ZERO * FP, w_dst, rr.start[i], rr.end[i]);
+            }
+            noc_async_read_barrier();
+#else
             volatile tt_l1_ptr uint32_t* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(w_dst);
             for (uint32_t t = 0; t < 32; ++t) {
                 volatile tt_l1_ptr uint32_t* src =
@@ -206,6 +225,7 @@ void kernel_main() {
                     dst[b0 + 256 + j] = src[b0 + 256 + j];
                 }
             }
+#endif
         }
         if (bi == 0) {
             cbx.reserve_back(nb);

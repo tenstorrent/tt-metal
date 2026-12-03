@@ -15,6 +15,9 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/tensor/noc_traits.h"
+#if A46_RUNS
+#include "a46_runs.hpp"
+#endif
 
 namespace {
 FORCE_INLINE uint32_t tile_word(uint32_t t, uint32_t c) {
@@ -64,6 +67,12 @@ void kernel_main() {
     uint8_t code[32] = {0};
     uint32_t ucode = 0;  // < M: every row modality ucode; M: none; 0xFF: mixed
     uint32_t cur_r = 0xFFFFFFFFu;
+#if A46_RUNS
+    A46RowRuns rr;
+    rr.n = 0;
+    (void)xs;
+    (void)zero;
+#endif
     for (uint32_t p = start_pos; p < start_pos + num_pos; ++p) {
         const uint32_t r = p / Ct;
         if (r != cur_r) {
@@ -92,6 +101,11 @@ void kernel_main() {
                     ucode = 0xFF;
                 }
             }
+#if A46_RUNS
+            if (ucode == 0xFF) {
+                a46_make_runs(code, rr);
+            }
+#endif
             cur_r = r;
         }
 
@@ -110,6 +124,15 @@ void kernel_main() {
         } else {
             noc.async_read(s_x, cbraw, BP, {.page_id = p}, {.offset_bytes = OFF_X});
             noc.async_read_barrier();
+#if A46_RUNS
+            for (uint32_t k = 0; k < M; ++k) {
+                for (uint32_t i = 0; i < rr.n; ++i) {
+                    a46_copy_run<32>(rr.code[i] == k ? raw + OFF_X : raw + OFF_ZERO, out_base + k * BP, rr.start[i],
+                                     rr.end[i]);
+                }
+            }
+            noc_async_read_barrier();
+#else
             for (uint32_t k = 0; k < M; ++k) {
                 volatile tt_l1_ptr uint32_t* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_base + k * BP);
                 for (uint32_t t = 0; t < 32; ++t) {
@@ -122,6 +145,7 @@ void kernel_main() {
                     }
                 }
             }
+#endif
         }
         cbo.push_back(M);
     }

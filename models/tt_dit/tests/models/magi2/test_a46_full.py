@@ -184,6 +184,9 @@ def _switches(model):
                       lambda: [dict(tm.COLSPLIT), all(layer.colsplit_ok() for layer in model.block.layers)])  # fmt: skip
     if hasattr(lm, "MM_BIG"):
         sw["mmbig"] = (lambda on: lm.MM_BIG.update(on=on), lambda: [dict(lm.MM_BIG), sorted(map(str, lm._MM_BAD))[:4]])
+    from models.tt_dit.models.transformers.magi2 import eltwise_kernel as ek
+
+    sw["mixrows"] = (lambda on: ek.MIXROWS.update(on=on), lambda: dict(ek.MIXROWS))
     if hasattr(lm, "MODSPLIT"):
         sw["modsplit"] = (lambda on: lm.MODSPLIT.update(on=on), lambda: dict(lm.MODSPLIT))
     return sw
@@ -195,9 +198,18 @@ def test_full_ab(mesh_device):
     """Same-job A/B at full size (MAGI2_FULL_AB=name+name, see _switches): the whole preview, one CFG step (both
     sequences in one pass), each switch off / on alternated MAGI2_AB_REPS times after a warm-up of each, untraced
     (traced = untraced at this size); outputs on vs off (max diff, PCC). Writes full_ab.json."""
-    names = [n for n in os.environ.get("MAGI2_FULL_AB", "").replace("+", ",").split(",") if n]
+    spec = os.environ.get("MAGI2_FULL_AB", "")
+    extra = os.path.join(os.path.dirname(__file__), "a46_ab_extra.txt")  # more names for a job already queued
+    if os.path.exists(extra):
+        with open(extra) as f:
+            spec = "+".join(s for s in (f.read().strip(), spec) if s)
+    names = [n for n in spec.replace("+", ",").split(",") if n]
     if not names:
         pytest.skip("set MAGI2_FULL_AB")
+    from models.tt_dit.models.transformers.magi2 import eltwise_kernel as ek
+
+    if "mixrows" in names:  # its first passes with the word loops: a kernel build failure stays inside the A/B
+        ek.MIXROWS["on"] = False
     seconds = float(os.environ.get("MAGI2_SECONDS", FULL_SECONDS))
     pipe = Magi2Pipeline(mesh_device, _ckpt())
     pipe.load_transformer(os.environ.get("MAGI2_DIT_CACHE"))
