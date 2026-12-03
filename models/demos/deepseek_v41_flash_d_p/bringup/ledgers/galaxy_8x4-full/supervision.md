@@ -1801,3 +1801,5 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
 - Packed ladders tok/s vs CL.4 (pre-cleanup): 4x2k 82831/81109/81189/78243/74541/70137/67815 (50k..1M) vs 80869/81029/80949/77723/74002/69483/66171: +0.1..+2.5%; 4x1792s +1..+2.8%; 8x1k +1.6..+3.6%. Same or better everywhere; in line with PK8.2. Resumed walls reported.
 - Single 8192 ladder steady vs CL.4: 50k 91327 (+0.2%), 128k 86780 (-3.6%), 136k 89335 (+0.1%), 256k 87428 (+1.4%), 512k 80472 (-2.2%), 768k 74745 (-0.8%), 1M 72368 (+0.4%); resumed 87557..71237. Mixed signs within noise.
 - All four parts passed: accuracy (5120 0.1334, 8192 0.139/0.135), determinism, contract, prompt leakage, cross-branch bit identity, tt-d-gen runner tests, ladders. Nothing pushed: commits since 5d11f9c5f5c wait for the owner's word. RAM avail 276 GB.
+
+## 03:42 UTC: owner: keep both DECODER_SKIP=replay128 and exact. Orchestrator reached VF.4 and stopped; resident runner still holds the model (idle).
