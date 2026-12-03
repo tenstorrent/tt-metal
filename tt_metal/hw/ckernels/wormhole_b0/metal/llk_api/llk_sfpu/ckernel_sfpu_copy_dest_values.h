@@ -18,18 +18,28 @@ namespace sfpu {
 template <DataFormat DATA_FORMAT, bool APPROXIMATION_MODE, int ITERATIONS = 8>
 void copy_dest_value(const uint dst_index_in, const uint dst_index_out, const uint /* unused */) {
     constexpr InstrModLoadStore instr_mod_index = GetSfpLoadStoreInstrMod<DATA_FORMAT>();
-    // size of each tile in Dest is 64 rows
-    constexpr uint dst_tile_size = 64;
+    // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
+    constexpr uint dst_tile_size_sfpi = 32;
     for (int d = 0; d < ITERATIONS; d++) {
-        // For some reason using __builtin_rvtt_sfp{load,store} here
-        // results in test failures.  The compiler unrolls this loop
-        // and with the builtin emits assembly directly, rather than
-        // synthesize the insn.  Presumably the same problem occurs
-        // with using sfpi -- if it was extended to expose the
-        // ADDR_MOD PR #41879
-        // See tenstorrent/tt-metal#67141.
-        TT_SFPLOAD(p_sfpu::LREG0, instr_mod_index, ADDR_MOD_3, dst_index_in * dst_tile_size);
-        TT_SFPSTORE(p_sfpu::LREG0, instr_mod_index, ADDR_MOD_3, dst_index_out * dst_tile_size);
+        const auto in = sfpi::dst_reg[dst_index_in * dst_tile_size_sfpi];
+        const auto out = sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi];
+        if constexpr (instr_mod_index == InstrModLoadStore::DEFAULT) {
+            out.mode<sfpi::DataLayout::FSrcB>(ADDR_MOD_3) = sfpi::vFloat(in.mode<sfpi::DataLayout::FSrcB>(ADDR_MOD_3));
+        } else if constexpr (instr_mod_index == InstrModLoadStore::FP16A) {
+            out.mode<sfpi::DataLayout::F16a>(ADDR_MOD_3) = sfpi::vFloat(in.mode<sfpi::DataLayout::F16a>(ADDR_MOD_3));
+        } else if constexpr (instr_mod_index == InstrModLoadStore::FP16B) {
+            out.mode<sfpi::DataLayout::F16b>(ADDR_MOD_3) = sfpi::vFloat(in.mode<sfpi::DataLayout::F16b>(ADDR_MOD_3));
+        } else if constexpr (instr_mod_index == InstrModLoadStore::FP32) {
+            out.mode<sfpi::DataLayout::F32>(ADDR_MOD_3) = sfpi::vFloat(in.mode<sfpi::DataLayout::F32>(ADDR_MOD_3));
+        } else if constexpr (instr_mod_index == InstrModLoadStore::INT32) {
+            out.mode<sfpi::DataLayout::U32>(ADDR_MOD_3) = sfpi::vUInt(in.mode<sfpi::DataLayout::U32>(ADDR_MOD_3));
+        } else if constexpr (instr_mod_index == InstrModLoadStore::INT8) {
+            out.mode<sfpi::DataLayout::SM8>(ADDR_MOD_3) = sfpi::vSMag(in.mode<sfpi::DataLayout::SM8>(ADDR_MOD_3));
+        } else {
+            static_assert(
+                instr_mod_index == InstrModLoadStore::UINT16, "copy_dest_value has no sfpi DataLayout for this format");
+            out.mode<sfpi::DataLayout::U16>(ADDR_MOD_3) = sfpi::vUInt(in.mode<sfpi::DataLayout::U16>(ADDR_MOD_3));
+        }
         dst_reg++;
     }
 }
