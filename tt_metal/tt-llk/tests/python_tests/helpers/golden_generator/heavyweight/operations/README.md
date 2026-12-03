@@ -58,12 +58,18 @@ Steps address slots **by name**, not by passing values along. That is deliberate
 a math op reads two src registers plus a Dest slot, and a feedback op reads the
 slot it is about to write, neither of which a value-passing pipeline expresses.
 
-Names used in practice: `in0`, `in1`, `in0_t1`, `srcA`, `srcB`, `srcS`, `dest`,
-`out`, and `seed` for reuse-dest.
+Slots are typed, not strings. `Reg` is the fixed set — `Reg.SRC_A`, `Reg.SRC_B`,
+`Reg.SRC_S`, `Reg.DEST`, `Reg.OUT`, `Reg.SEED` — and `In(operand, tile=0)` names
+one operand's buffer for one tile. A mistyped member fails where it is written
+rather than on whichever path happens to run that step.
+
+`str()` of either gives the name a trace prints: `srcA`, `in0`, and `in0_t1` for
+a folded tile. Tile 0 keeps the plain `in0`, so a non-folding op's trace stays
+uncluttered.
 
 | Member | Notes |
 |---|---|
-| `Registers(**initial)` | Construct with slots pre-populated. |
+| `Registers(slots=None)` | Construct from a mapping: `Registers({In(0): buf})`. Not keyword arguments — a slot is a `Reg` or an `In`, not an identifier. |
 | `regs[name]` | Raises `KeyError` naming the available slots if nothing wrote it. |
 | `regs[name] = value` | Any type. |
 | `name in regs` | |
@@ -81,8 +87,8 @@ A dataclass. Four fields, one of which does the work.
 |---|---|---|
 | `name` | `str` | Display only — the trace and `Chain.__repr__`. Factories build it as `f"l1_to_srcA({source})"` so a trace says *which* buffer. |
 | `run` | `Callable[[Registers], None]` | The work. Takes the whole namespace, returns nothing — a step **writes into** the registers rather than returning a result. |
-| `reads` | `Sequence[str]` = `()` | Declaration, and it is consumed: `dry_run` checks it, `Chain.unread` inverts it, and `run`/`run_l1`/`_run_blocked` raise on a staged value no step reads. |
-| `writes` | `Sequence[str]` = `()` | Declaration. Used by `dry_run` and to decide what the trace prints. |
+| `reads` | `Sequence[Slot]` = `()` | Declaration, and it is consumed: `dry_run` checks it, `Chain.unread` inverts it, and `run`/`run_l1`/`_run_blocked` raise on a staged value no step reads. |
+| `writes` | `Sequence[Slot]` = `()` | Declaration. Used by `dry_run` and to decide what the trace prints. |
 
 `reads` and `writes` are **not enforced against what `run` actually touches** —
 `run` can reach any slot, and one that touches an undeclared slot still works,
@@ -99,7 +105,7 @@ Steps are built by closure, so configuration lives inside `run` rather than in
 extra fields:
 
 ```python
-def l1_to_srcA(self, cfg, source="in0", into="srcA", index=0, src_format=None):
+def l1_to_srcA(self, cfg, source=In(0), into=Reg.SRC_A, index=0, src_format=None):
     l1_format = cfg.in_formats[index]          # resolved at build time
 
     def run(regs):                              # called later, by the chain
@@ -124,7 +130,7 @@ needs its own input slots.
 | `len(chain)`, `iter(chain)` | |
 | `repr(chain)` | `Chain(l1_to_srcA(in0) -> datacopy -> dest_to_l1(out))` — what a failure prints. |
 
-### `Chain.run(registers=None, *, result=None, trace=None)`
+### `Chain.run(registers=None, *, result=None, trace=None, block=None)`
 
 The whole engine:
 
@@ -140,15 +146,16 @@ return regs[result] if result is not None else regs
 | Argument | Notes |
 |---|---|
 | `registers` | Pre-populated namespace. A fresh one if omitted. |
-| `result` | Return just this slot instead of the whole namespace. Ops pass `"out"`. |
+| `result` | Return just this slot instead of the whole namespace. Ops pass `Reg.OUT`. |
 | `trace` | A list **you** own; the chain appends one `StageRecord` per step, in place. `None` (default) skips the machinery entirely. |
+| `block` | Tags each record with the block it came from, for a multi-block op. `None` outside one. |
 
 The check is `if trace is not None`, not `if trace` — an empty list is falsy, and
 an empty list is the only sensible thing to pass.
 
 ### `Chain.dry_run(available=())`
 
-Static check: walks the chain tracking a **set of slot names** and reports every
+Static check: walks the chain tracking a **set of slots** and reports every
 step that reads one nothing has written yet. Calls no `run`, needs no data,
 touches no torch. Returns a list of problem strings; empty means sound.
 
@@ -157,7 +164,7 @@ look like problems:
 
 ```python
 chain.dry_run()                                     # 3 false positives
-chain.dry_run(["seed", "in0", "in1", "in1_t1"])     # []
+chain.dry_run([Reg.SEED, In(0), In(1), In(1, 1)])    # []
 ```
 
 Limits: it checks **ordering only** — nothing about formats, tile indices,
@@ -176,6 +183,7 @@ many records.
 | `name` | Copied from the step. |
 | `writes` | Copied from the step, as a tuple. |
 | `summary` | `summarise()` of each written slot, **as a string computed at that moment**. |
+| `block` | Which block of a blocked run the step came from, `None` outside one. The index restarts each block, so without this two blocks read as one repeating chain. |
 
 That `summary` is text, not a tensor reference, is the point: `dest` is
 overwritten repeatedly, so a reference would show the final value in every row.
@@ -227,7 +235,7 @@ the chain is *built* from, fixed before it runs. Data flows through `Registers`.
 | `op_name` | Used as the math step's trace name. |
 | `Golden(arch=None, blocks=None)` | `blocks` overrides the profile's blocks, for a test driving one architecture's op through another's. Raises a pointed `TypeError` if neither is given, so using an arch-independent class by accident fails loudly. |
 | `build_chain(cfg)` | **Abstract.** Every op declares its own pipeline. |
-| `source(operand, tile=0)` | Slot name for one operand's buffer in one tile: `in0`, `in1`, then `in0_t1`, `in0_t2`. Tile 0 keeps the plain name so a non-folding op's trace stays uncluttered. |
+| `source(operand, tile=0)` | The `In` slot holding one operand's buffer for one tile of a block: `In(0)`, `In(1)`, then `In(0, 1)`, `In(0, 2)`. |
 
 ### Step factories
 
@@ -236,15 +244,15 @@ read), `into` (slot written), `index` (which entry of `cfg.in_formats` applies).
 
 | Factory | Default `source` → `into` | Notes |
 |---|---|---|
-| `l1_to_srcA(cfg, source="in0", into="srcA", index=0, src_format=None)` | `in0` → `srcA` | `src_format` overrides the storage format the unpacker lands it in. `None` goes through `_default_src_format`: the architecture's mapping, except that a Float32/Tf32 input under a Float16/Float16_b Dest takes the Dest format's family instead. |
-| `l1_to_srcB(cfg, source="in1", into="srcB", index=1, src_format=None)` | `in1` → `srcB` | |
-| `l1_to_srcS(cfg, source="in0", into="srcS", index=0, src_format=None)` | `in0` → `srcS` | Buffer must have been packed with `use_srcs=True`. SrcS's own format rules apply, with `dest_acc` taken from the width of `cfg.dest_format`. |
-| `l1_to_dest(cfg, source="in0", into="dest", index=0)` | `in0` → `dest` | Seeds Dest from L1, bypassing the src registers, so it keeps more mantissa. |
-| `dest_to_srcA(cfg, source="dest", into="srcA", src_format=None)` | `dest` → `srcA` | Re-quantizes to a 19-bit datum. Conversion is driven by the **Dest** format. |
-| `dest_to_srcB(cfg, source="dest", into="srcB", src_format=None)` | `dest` → `srcB` | |
-| `dest_to_l1(cfg, into="out", source="dest")` | `dest` → `out` | Applies Dest precision, ReLU, edge mask, then really packs. |
+| `l1_to_srcA(cfg, source=In(0), into=Reg.SRC_A, index=0, src_format=None)` | `in0` → `srcA` | `src_format` overrides the storage format the unpacker lands it in. `None` goes through `_default_src_format`: the architecture's mapping, except that a Float32/Tf32 input under a Float16/Float16_b Dest takes the Dest format's family instead. |
+| `l1_to_srcB(cfg, source=In(1), into=Reg.SRC_B, index=1, src_format=None)` | `in1` → `srcB` | |
+| `l1_to_srcS(cfg, source=In(0), into=Reg.SRC_S, index=0, src_format=None)` | `in0` → `srcS` | Buffer must have been packed with `use_srcs=True`. SrcS's own format rules apply, with `dest_acc` taken from the width of `cfg.dest_format`. |
+| `l1_to_dest(cfg, source=In(0), into=Reg.DEST, index=0)` | `in0` → `dest` | Seeds Dest from L1, bypassing the src registers, so it keeps more mantissa. |
+| `dest_to_srcA(cfg, source=Reg.DEST, into=Reg.SRC_A, src_format=None)` | `dest` → `srcA` | Re-quantizes to a 19-bit datum. Conversion is driven by the **Dest** format. |
+| `dest_to_srcB(cfg, source=Reg.DEST, into=Reg.SRC_B, src_format=None)` | `dest` → `srcB` | |
+| `dest_to_l1(cfg, into=Reg.OUT, source=Reg.DEST)` | `dest` → `out` | Applies Dest precision, ReLU, edge mask, then really packs. |
 
-### `src_to_dest(cfg, fn, *, reads=("srcA",), into="dest", accumulate=False, name=None)`
+### `src_to_dest(cfg, fn, *, reads=(Reg.SRC_A,), into=Reg.DEST, accumulate=False, name=None)`
 
 The only factory taking a function. `fn(regs) -> Tensor` supplies the arithmetic
 — the operation's business — while the block decides how the result lands in a
@@ -292,11 +300,12 @@ one tile per *block*. Raises if the tile count is not a multiple of the depth.
 #### `run_l1(l1_buffers, cfg, *, trace=None)`
 
 Runs on real L1 buffers and returns an L1 buffer, skipping both conversions —
-for chaining operations the way a kernel does. A sequence fills `in0`, `in1`, …;
-a chain that folds tiles (`in0_t1` and up) or seeds Dest (reuse-dest's `seed`)
-needs a mapping or `Registers` keyed by register name. The buffers are checked
-against the chain's inputs first, so a missing one is named and an unused one is
-refused.
+for chaining operations the way a kernel does. A sequence fills `In(0)`, `In(1)`
+and so on. A chain that folds tiles (`In(0, 1)` and up) or seeds Dest
+(reuse-dest's `Reg.SEED`) needs a mapping or `Registers` keyed by **those slot
+objects**, not by their names: `{"in0": buf}` is a different key and reaches no
+step. The buffers are checked against the chain's inputs first, so a missing one
+is named and an unused one is refused.
 
 All three set `self.last_chain`, which failures print to show the pipeline that
 actually ran.
@@ -325,21 +334,29 @@ operation's business and the two genuinely differ.
 ## `DataCopyGolden` — `pipelines/datacopy.py`
 
 ```python
-Chain([
-    self.l1_to_srcA(cfg, source="in0"),
-    self.src_to_dest(cfg, lambda regs: regs["srcA"], reads=("srcA",)),
-    self.dest_to_l1(cfg, into="out"),
+if unpacks_to_dest(cfg.in_formats[0], cfg.dest_format in DEST_32_BIT_FORMATS):
+    return Chain([
+        self.l1_to_dest(cfg, source=In(0)),
+        self.dest_to_l1(cfg, into=Reg.OUT),
+    ])
+return Chain([
+    self.l1_to_srcA(cfg, source=In(0)),
+    self.src_to_dest(cfg, lambda regs: regs[Reg.SRC_A], reads=(Reg.SRC_A,)),
+    self.dest_to_l1(cfg, into=Reg.OUT),
 ])
 ```
 
-The dataflow with nothing in the middle. Worth more than it looks: because
+The dataflow with nothing in the middle. The first branch is the one case where
+there is no src register in it at all: a 32-bit input at `dest_acc=Yes` lands
+straight in Dest, where through SrcA a Float32 would lose mantissa and an Int32
+be refused. Worth more than it looks: because
 `dest_to_l1` really packs, a format-converting copy is **requantized onto the
 output lattice**, which a golden that only casts dtypes is not.
 
 ## `MatmulGolden` — `pipelines/matmul.py`
 
 ```python
-MatmulGolden(math_fidelity=MathFidelity.HiFi4, blocks=None)
+MatmulGolden(math_fidelity=MathFidelity.HiFi4, arch=None, blocks=None)
 ```
 
 A matmul decomposes into fidelity phases exactly as an element-wise multiply
@@ -349,7 +366,7 @@ in Dest. The only difference is that the partial product is a *matrix* product.
 
 | Member | Notes |
 |---|---|
-| `OPERAND_REGISTERS` | Which src register each stimulus lands in, in argument order. `("srcB", "srcA")` on every architecture. |
+| `OPERAND_REGISTERS` | Which src register each stimulus lands in, in argument order. `(Reg.SRC_B, Reg.SRC_A)` on every architecture. |
 | `models_fidelity(cfg)` | The FPU's answer for this input format: its split has to be modelled, and the datums have to be floats. All three architectures model it, so `False` means an integer input, where the exact product is what the device gives too. |
 | `_product(srcA, srcB, geometry, k_face)` | The one place operand order lives, so a subclass inverting it overrides neither `apply` nor `partial_product`. `k_face` picks the 16-wide slice of the inner dimension. Arranges the two registers into matrices and hands them to `blocks.fpu_sum_of_products`. |
 | `K_FACES` | How many MVMULs cover one tile's inner dimension — 2, since SrcA's face is 16×16. One Dest write each. |
@@ -402,7 +419,7 @@ Blackhole are not the mirror image of Quasar — `llk_math_matmul.h` says "D = i
 `llk_unpack_AB_matmul.h` agrees with "in0/inA - loaded to SrcB".
 
 ```python
-OPERAND_REGISTERS = ("srcB", "srcA")    # init's arg0 → SrcB, arg1 → SrcA
+OPERAND_REGISTERS = (Reg.SRC_B, Reg.SRC_A)   # init's arg0 → SrcB, arg1 → SrcA
 def _product(self, srcA, srcB): return srcB @ srcA     # Dest = SrcB @ SrcA
 ```
 
@@ -410,7 +427,7 @@ Both halves are load-bearing and must agree. Either one alone transposes the
 result into something wrong everywhere but still plausible-looking.
 
 Flipping *both* is a no-op on the numbers, so a wrong routing paired with a
-wrong order hides itself: with `("srcA", "srcB")` and `srcA @ srcB` the product
+wrong order hides itself: with `(Reg.SRC_A, Reg.SRC_B)` and `srcA @ srcB` the product
 is still `arg0 @ arg1`. It stops hiding as soon as the `mantissa_split` is
 asymmetric, because the split is indexed by *register*, so the SrcA penalty
 lands on the wrong operand. Wormhole and Blackhole are that case: they split
@@ -443,7 +460,7 @@ HiFi3 and HiFi4 settles it.
 ```python
 EltwiseBinaryGolden(operation=MathOperation.Elwadd,
                     math_fidelity=MathFidelity.HiFi4,
-                    blocks=None)
+                    arch=None, blocks=None)
 ```
 
 Add and subtract are exact — the FPU splits only **multiplies** into fidelity
@@ -485,7 +502,7 @@ modelled, and for add and subtract always, the whole operation is one
 EltwiseBinaryReuseDestGolden(operation=MathOperation.Elwadd,
                              math_fidelity=MathFidelity.LoFi,
                              reuse_dest_type=EltwiseBinaryReuseDestType.DEST_TO_SRCA,
-                             blocks=None)
+                             arch=None, blocks=None)
 ```
 
 Folds several input tiles into one output tile through Dest. Unlike an
@@ -512,7 +529,7 @@ than carrying full precision through the loop.
 > tensor is never read and operand A multiplies against itself. Silent and total
 > if you get it wrong.
 
-### `run(stimuli, in_formats, out_format, *, inner_dim=1, output_tiles_in_block=1, dest_acc=False, dest_format=None, num_faces=4, face_r_dim=16, trace=None, dest_out=None, **pack_effects)`
+### `run(stimuli, in_formats, out_format, *, inner_dim=1, output_tiles_in_block=1, dest_acc=False, dest_format=None, num_faces=4, face_r_dim=16, dense_layout=False, trace=None, dest_out=None, **pack_effects)`
 
 Custom, because the kernel walks a block at a time.
 
@@ -522,7 +539,7 @@ Custom, because the kernel walks a block at a time.
 | `output_tiles_in_block` | The inputs a given output tile consumes are **strided by this**, not contiguous: `block * inner_dim * otib + tile * otib + in_block`. |
 | `dest_out` | Pass a list to collect each output tile's Dest contents **before the pack**. Separates "the math left a different value in Dest" from "the packer treated the same value differently" — a distinction the packed output alone cannot make. |
 
-`SEED = "seed"` is the slot the seed tile is placed in before the chain runs.
+`SEED = Reg.SEED` is the slot the seed tile is placed in before the chain runs.
 
 ---
 
@@ -532,10 +549,15 @@ There is no subclass. An architecture states its facts once in `arch.py`, and
 every operation takes one as an argument:
 
 ```python
-QUASAR = ArchProfile(name="Quasar", blocks=QuasarDataTransferBlocks)
+QUASAR = ArchProfile(ChipArchitecture.QUASAR, QuasarDataTransferBlocks)
 
 golden = get_golden(Op.EltwiseBinary, QUASAR, MathOperation.Elwmul, MathFidelity.HiFi4)
 ```
+
+`arch` is the run-time handle, so an architecture the harness read reaches
+`get_golden` unchanged and `get_golden` takes either it or the profile. `name`
+is derived from it, capitalized the way `L1Support` spells it, and is what
+refusals print.
 
 Before this each fact was restated per operation — `blocks` in five files, the
 Quasar mantissa split in three — so the file count grew as `ops x architectures`
