@@ -41,6 +41,7 @@ not exist here; a mismatch is a scheduler / adapter bug and raises.
 Pure Python (numpy-free, torch only inside ``prefill_forward``): importable and testable on a CPU host.
 """
 
+import json
 import os
 import time
 from collections import deque
@@ -110,7 +111,8 @@ def plugin_capabilities(alignment, cap=None):
     * ``max_partial_prefills`` 0: partial prompts survive any interleaving (their state is in the store), no cap;
     * ``prefill_first_step_tokens`` 0: the step cap already bounds the first step of an idle engine;
     * ``prefill_request_ids``: the runner passes the request ids on every prefill call (the lifecycle is keyed by them, also without the model-owned prefix policy);
-    * ``prefill_lookahead``: the runner passes ``prefill_final`` / ``prefill_total`` (a non-final step returns with its chunks in flight; the lifecycle checks every piece against the total).
+    * ``prefill_lookahead``: the runner passes ``prefill_final`` / ``prefill_total`` (a non-final step returns with its chunks in flight; the lifecycle checks every piece against the total);
+    * ``fabric_config``: the mesh opens with P's fabric packet payload (``fabric_capability``); the plugin merges it into ``ttnn.set_fabric_config`` (worker.set_fabric).
     """
     cap = cap or PCapacity.from_env()
     if alignment and cap.step_tokens % int(alignment):
@@ -124,7 +126,29 @@ def plugin_capabilities(alignment, cap=None):
         "prefill_lookahead": True,
         "max_partial_prefills": 0,
         "prefill_first_step_tokens": 0,
+        **fabric_capability(),
     }
+
+
+FABRIC_PAYLOAD = 5184  # [M p7demo probes a-e]: below 5152 B P's weighted combine hangs, above 5184 B it clashes with D's decode MoE CBs
+
+
+def fabric_capability():
+    """``{'fabric_config': {'router_config': FabricRouterConfig(payload)}}``: D and P share one mesh, so it opens with P's router packet payload (``BRINGUP_FABRIC_PAYLOAD``, default
+    5184 B, the validated D + P config; p1d-s1 ``generator_vllm._p7_fabric_capability``). ``DSV41_PONE_FABRIC=0`` leaves the fabric to the plugin's defaults (A/B only). ttnn is imported here
+    only (the rest of this module is pure Python)."""
+    if os.environ.get("DSV41_PONE_FABRIC", "1") == "0":
+        return {}
+    pay = int(os.environ.get("BRINGUP_FABRIC_PAYLOAD", str(FABRIC_PAYLOAD)))
+    if not 5152 <= pay <= 5184:
+        raise ValueError(
+            f"BRINGUP_FABRIC_PAYLOAD={pay}: the D + P mesh needs 5152..5184 B (P's combine hangs below, D's decode MoE CBs clash above)"
+        )
+    import ttnn
+
+    rc = ttnn._ttnn.fabric.FabricRouterConfig()
+    rc.max_packet_payload_size_bytes = pay
+    return {"fabric_config": {"router_config": rc}}
 
 
 # ---- data -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -321,6 +345,7 @@ class PPrefill:
         self.log = log
         self.lc = PLifecycle()
         self._inflight = deque()
+        self.last = {}
         self.stats = {
             "steps": 0,
             "chunks": 0,
@@ -362,6 +387,8 @@ class PPrefill:
             raise ValueError(f"a user appears twice in one prefill step: {users}")
         out, fin = {}, []
         step_tok = step_chunks = 0
+        t0 = time.perf_counter()
+        waits0 = self.stats["inflight_waits"]
         for it in items:
             u, st, e = int(it.user), int(it.start), int(it.end)
             total = int(totals[u]) if totals is not None and u in totals else e
@@ -406,14 +433,22 @@ class PPrefill:
                 self.log(
                     f"pone: a prefill step carried {step_chunks} P chunks ({step_tok} rows): one per step is the rule (#{self.stats['multi_chunk_steps']})"
                 )
+        t1 = time.perf_counter()
+        # (the step's timeline for the adapter's log line and the bottleneck report: host enqueue time incl. in-flight waits, the final sync)
+        self.last = dict(
+            chunks=step_chunks, rows=step_tok, final=len(fin), enqueue_ms=round(1e3 * (t1 - t0), 2), sync_ms=0.0,
+            waits=self.stats["inflight_waits"] - waits0, inflight=len(self._inflight),
+        )  # fmt: skip
         if not fin:
             self.stats["early_returns"] += 1
             return out
-        got = self.backend.first(
-            fin, bool(want_logits)
-        )  # (the sync: every enqueued chunk is done once the final ones are)
+        # the sync: every enqueued chunk is done once the final ones are ("pending": this step's chunks + the earlier steps' still in flight)
+        self.last["pending"] = len(self._inflight)
+        got = self.backend.first(fin, bool(want_logits))
         self._inflight.clear()
         self.stats["final_syncs"] += 1
+        self.last["sync_ms"] = round(1e3 * (time.perf_counter() - t1), 2)
+        self.last["inflight"] = 0
         for u in fin:
             out[u] = got[u]
             self.lc.decoding(u)
@@ -425,6 +460,16 @@ class PPrefill:
             self.backend.wait(self._inflight.popleft())
 
 
+# rel7-prefill switches that P-only prefill never reads (only rel7's ``_prefill_interleaved`` / its row-aware capacity do): logged when set, the pone catalogs set them 0
+REL7_PREFILL_INERT = (
+    "DSV41_PIECE_LAG",
+    "DSV41_SLIVER_EXTEND",
+    "DSV41_PREFILL_ROW_AWARE",
+    "DSV41_CONT_FIRST",
+    "DSV41_RESUME_FROM_RECORD",
+)
+
+
 def build(gen):
     """the adapter's driver (``generator_vllm`` ``__init__``): None unless ``DSV41_PONE=1``. The device backend comes from the model (``Model.pone_backend()``, TODO store / apc / tail tracks);
     without one the first prefill fails loudly (``NoBackend``)."""
@@ -433,9 +478,17 @@ def build(gen):
     mk = getattr(gen.m, "pone_backend", None)
     backend = mk() if callable(mk) else NoBackend()
     cap = PCapacity.from_env()
-    for name in ("DSV41_PIECE_LAG", "DSV41_PROTECT_PARTIAL", "DSV41_SLIVER_EXTEND", "DSV41_PREFILL_ROW_AWARE"):
+    for name in REL7_PREFILL_INERT:
         if os.environ.get(name, "0") == "1":
             gen_log(f"pone: {name}=1 is a rel7-prefill switch; P-only prefill ignores it")
+    # DSV41_PROTECT_PARTIAL is NOT inert: the scheduler thread's free users of a row (``_free_users_of_row`` -> ``_protect_free``) keep at most Up users per row for new prompts / APC hit
+    # reservations (rel7's prefill slots). P has no per-row prefill slot: off, also its live switch file.
+    if os.environ.get("DSV41_PROTECT_PARTIAL", "0") == "1" or os.environ.get("DSV41_PROTECT_PARTIAL_FILE"):
+        gen_log(
+            "pone: DSV41_PROTECT_PARTIAL (rel7 prefill slots per row) forced off: it would cap APC hit reservations at Up users per row"
+        )
+    os.environ["DSV41_PROTECT_PARTIAL"] = "0"
+    os.environ.pop("DSV41_PROTECT_PARTIAL_FILE", None)
     gen_log(
         f"pone ON: every prefill runs on P ({type(backend).__name__}); step {cap.step_tokens} tokens, sizes {cap.sizes}, {cap.step_users} request(s) per step, {cap.inflight} chunk(s) in flight"
     )
@@ -446,7 +499,7 @@ def gen_log(msg):
     try:
         from loguru import logger
 
-        logger.info(msg)
+        logger.opt(depth=1).info(msg)  # (the caller's function in the line, as the rel7 adapter's lines)
     except ImportError:  # (CPU test hosts)
         print(msg)
 
@@ -618,6 +671,16 @@ def prefill_forward(
                 gen.spec_ok[p] = False
     gen.timing["prefill"] = time.perf_counter() - t0
     gen._calls["prefill"] += 1
+    # one line per prefill step (the bottleneck report parses it; ``prefill done in`` as the rel7 adapter's line)
+    gen_log(
+        f"DSV4.1 pone prefill done in {gen.timing['prefill']:.4f} s: users {phys} pieces {[(int(it.start), int(it.end)) for it in items]} "
+        f"step {json.dumps(gen.pp.last, separators=(',', ':'))}"
+    )
+    every = int(os.environ.get("DSV41_PONE_STATS_EVERY", "256"))
+    if every > 0 and gen.pp.stats["steps"] % every == 0:
+        gen_log(
+            f"DSV4.1 pone stats {json.dumps(gen.pp.stats, separators=(',', ':'))} lifecycle {json.dumps(gen.pp.lc.counts, separators=(',', ':'))}"
+        )
     if device_sampling:
         first = [int(res[p][0]) for p in phys]
         for i in sampled:

@@ -50,7 +50,35 @@ def test_plan_chunks(start, end, want):
     assert [tuple(c) for c in PD.plan_chunks(start, end, SIZES)] == want
 
 
+class _FakeRouterConfig:
+    max_packet_payload_size_bytes = 0
+
+
+def _fake_ttnn(monkeypatch):
+    """a stand-in ttnn module for fabric_capability (the CPU tests never import ttnn)"""
+    import sys
+
+    fake = SimpleNamespace(_ttnn=SimpleNamespace(fabric=SimpleNamespace(FabricRouterConfig=_FakeRouterConfig)))
+    monkeypatch.setitem(sys.modules, "ttnn", fake)
+
+
+def test_fabric_capability(monkeypatch):
+    _fake_ttnn(monkeypatch)
+    monkeypatch.delenv("BRINGUP_FABRIC_PAYLOAD", raising=False)
+    rc = PD.fabric_capability()["fabric_config"]["router_config"]
+    assert rc.max_packet_payload_size_bytes == 5184
+    monkeypatch.setenv("BRINGUP_FABRIC_PAYLOAD", "5152")
+    assert PD.fabric_capability()["fabric_config"]["router_config"].max_packet_payload_size_bytes == 5152
+    monkeypatch.setenv("BRINGUP_FABRIC_PAYLOAD", "4096")
+    with pytest.raises(ValueError):  # allow-pytest.raises: CPU test with --noconftest
+        PD.fabric_capability()
+    monkeypatch.setenv("DSV41_PONE_FABRIC", "0")
+    assert PD.fabric_capability() == {}
+
+
 def test_legal_sizes_and_capabilities(monkeypatch):
+    _fake_ttnn(monkeypatch)
+    monkeypatch.delenv("BRINGUP_FABRIC_PAYLOAD", raising=False)
     assert PD.legal_sizes(5120) == SIZES
     monkeypatch.setenv("DSV41_PONE_SIZES", "2048,5120")
     assert PD.legal_sizes(5120) == (2048, 5120)
@@ -61,6 +89,7 @@ def test_legal_sizes_and_capabilities(monkeypatch):
     caps = PD.plugin_capabilities(512, _cap())
     assert caps["prefill_step_tokens"] == C and caps["prefill_step_requests"] == 1 and caps["max_partial_prefills"] == 0
     assert caps["prefill_request_ids"] and caps["prefill_lookahead"] and caps["prefill_first_step_tokens"] == 0
+    assert caps["fabric_config"]["router_config"].max_packet_payload_size_bytes == 5184
     with pytest.raises(ValueError):  # allow-pytest.raises: CPU test with --noconftest
         PD.plugin_capabilities(512, _cap(step_tokens=4864, sizes=(4864,)))
 
@@ -69,6 +98,18 @@ def test_off_by_default(monkeypatch):
     monkeypatch.delenv("DSV41_PONE", raising=False)
     assert not PD.enabled()
     assert PD.build(SimpleNamespace(m=SimpleNamespace())) is None
+
+
+def test_build_forces_protect_partial_off(monkeypatch):
+    """DSV41_PROTECT_PARTIAL caps the free users of a row at rel7's prefill slots (APC hit reservations): P mode turns it and its live file off"""
+    from models.demos.blackhole.deepseek_v41_flash.tt.prefill_waves import protect_partial_on
+
+    monkeypatch.setenv("DSV41_PONE", "1")
+    monkeypatch.setenv("DSV41_PROTECT_PARTIAL", "1")
+    monkeypatch.setenv("DSV41_PROTECT_PARTIAL_FILE", "/nonexistent/protect")
+    pp = PD.build(SimpleNamespace(m=SimpleNamespace()))
+    assert isinstance(pp.backend, PD.NoBackend) and not protect_partial_on()
+    assert pp.capacity().step_users == 1 and pp.capacity().inflight == 2 and pp.capacity().step_tokens == C
 
 
 # ---- lifecycle --------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -495,7 +536,9 @@ def _call(a, rows):
     )
 
 
-def test_adapter_hook_pieces_by_request_id_and_parking():
+def test_adapter_hook_pieces_by_request_id_and_parking(monkeypatch):
+    lines = []
+    monkeypatch.setattr(PD, "gen_log", lines.append)
     a = FakeAdapter()
     ta, tb = _tok(9000, 1), _tok(3000, 2)
     out = _call(a, [(0, "A", ta, 0, 5120)])
@@ -508,6 +551,9 @@ def test_adapter_hook_pieces_by_request_id_and_parking():
     out = _call(a, [(2, "A", ta, 5120, 9000)])
     assert a.slots.physical(2) == pa and out.tolist() == [100 + pa] and a.pp.lc.state(pa) == PD.DECODE
     assert int(a.book.n[pa]) == 9000 and a._calls["prefill"] == 3
+    done = [l for l in lines if l.startswith("DSV4.1 pone prefill done in")]
+    assert len(done) == 3 and '"final":0' in done[0] and '"final":1' in done[2] and f"pieces [(5120, 9000)]" in done[2]
+    assert a.pp.last["chunks"] == 1 and a.pp.last["rows"] == 4096 and a.pp.last["inflight"] == 0
     a.release_request(2)  # finish of A
     assert a.pp.lc.state(pa) == PD.FREE and a.released == [pa] and pa not in a.inprog.parked()
 
