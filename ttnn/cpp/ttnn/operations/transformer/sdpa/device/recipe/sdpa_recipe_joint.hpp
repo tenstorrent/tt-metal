@@ -11,7 +11,8 @@
 // the dense recipe program.
 namespace ttnn::operations::transformer::sdpa::detail {
 
-PrecisionPolicy joint_recipe_policy(const ttnn::prim::JointSDPAParams& attrs, const ttnn::prim::JointSDPAInputs& tensors);
+PrecisionPolicy joint_recipe_policy(
+    const ttnn::prim::JointSDPAParams& attrs, const ttnn::prim::JointSDPAInputs& tensors);
 
 // Runs before the program-cache lookup: chunk sizes left to the op and the L1 budget (both hashed).
 void resolve_joint_recipe(ttnn::prim::JointSDPAParams& attrs, const ttnn::prim::JointSDPAInputs& tensors);
@@ -20,8 +21,6 @@ std::vector<tt::tt_metal::TensorSpec> joint_recipe_output_specs(
     const ttnn::prim::JointSDPAParams& attrs, const ttnn::prim::JointSDPAInputs& tensors);
 
 tt::tt_metal::ProgramDescriptor joint_recipe_descriptor(
-    const ttnn::prim::JointSDPAParams& attrs,
-    const ttnn::prim::JointSDPAInputs& tensors,
-    std::vector<Tensor>& outputs);
+    const ttnn::prim::JointSDPAParams& attrs, const ttnn::prim::JointSDPAInputs& tensors, std::vector<Tensor>& outputs);
 
 }  // namespace ttnn::operations::transformer::sdpa::detail

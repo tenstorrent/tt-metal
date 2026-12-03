@@ -127,7 +127,10 @@ TensorSpec ring_distributed_recipe_output_spec(
 }
 
 ProgramDescriptor ring_distributed_recipe_descriptor(
-    const RingDistributedSDPAParams& attrs, const RingDistributedSDPAInputs& tensors, Tensor& output, uint32_t ring_id) {
+    const RingDistributedSDPAParams& attrs,
+    const RingDistributedSDPAInputs& tensors,
+    Tensor& output,
+    uint32_t ring_id) {
     const uint32_t rows = slab_rows(attrs, tensors);
     auto program = recipe_program(
         {{tensors.q, tensors.k, tensors.v}},
