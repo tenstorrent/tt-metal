@@ -9,6 +9,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <tt-metalium/data_formats/bfloat16.hpp>
@@ -16,6 +17,7 @@
 #include "ttnn/device.hpp"
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/creation/creation.hpp"
+#include "ttnn/operations/eltwise/binary/binary.hpp"
 #include "ttnn/operations/eltwise/unary/unary.hpp"
 #include "ttnn/tensor/shape/shape.hpp"
 #include "ttnn/tensor/tensor.hpp"
@@ -261,6 +263,46 @@ TEST_F(MulUnaryScalarCacheFixture, FloatTensorSharesProgramAcrossScalarTypes) {
     EXPECT_EQ(device.num_program_cache_entries(), entries);
     for (const auto value : output) {
         ASSERT_EQ(static_cast<float>(value), 15.0f);
+    }
+}
+
+class AlphaIntegerRejectionFixture : public TTNNFixtureWithSuiteDevice<AlphaIntegerRejectionFixture> {};
+
+// addalpha / subalpha apply alpha through MUL_UNARY_SFPU, which accepts integer inputs, so they reject them themselves.
+TEST_F(AlphaIntegerRejectionFixture, RejectsNonFloatingPointInputs) {
+    using ::testing::HasSubstr;
+    using ::testing::ThrowsMessage;
+    const auto int32_tensor =
+        mul_int::make_tensor(device_, std::vector<int32_t>(mul_int::kNumElements, 7), DataType::INT32);
+    const auto uint32_tensor =
+        mul_int::make_tensor(device_, std::vector<uint32_t>(mul_int::kNumElements, 7u), DataType::UINT32);
+    const auto uint16_tensor =
+        mul_int::make_tensor(device_, std::vector<uint16_t>(mul_int::kNumElements, 7), DataType::UINT16);
+    const auto uint8_tensor =
+        mul_int::make_tensor(device_, std::vector<uint8_t>(mul_int::kNumElements, 7), DataType::UINT8);
+    const auto bf16_tensor = ttnn::full(ttnn::Shape({32, 64}), 7.0f, DataType::BFLOAT16, ttnn::TILE_LAYOUT, *device_);
+
+    const std::vector<std::pair<const Tensor*, const Tensor*>> cases = {
+        {&int32_tensor, &int32_tensor},
+        {&uint32_tensor, &uint32_tensor},
+        {&uint16_tensor, &uint16_tensor},
+        {&uint8_tensor, &uint8_tensor},
+        {&int32_tensor, &bf16_tensor},
+        {&bf16_tensor, &int32_tensor}};
+    for (const auto& [lhs, rhs] : cases) {
+        EXPECT_THAT(
+            [&] { ttnn::addalpha(*lhs, *rhs, 3.0f); },
+            ThrowsMessage<std::runtime_error>(HasSubstr("addalpha requires floating-point inputs")))
+            << lhs->dtype() << ", " << rhs->dtype();
+        EXPECT_THAT(
+            [&] { ttnn::subalpha(*lhs, *rhs, 3.0f); },
+            ThrowsMessage<std::runtime_error>(HasSubstr("subalpha requires floating-point inputs")))
+            << lhs->dtype() << ", " << rhs->dtype();
+    }
+
+    const auto output = ttnn::addalpha(bf16_tensor, bf16_tensor, 3.0f).cpu().to_vector<bfloat16>();
+    for (const auto value : output) {
+        ASSERT_EQ(static_cast<float>(value), 28.0f);
     }
 }
 
