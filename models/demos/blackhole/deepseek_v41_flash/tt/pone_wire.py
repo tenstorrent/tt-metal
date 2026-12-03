@@ -506,9 +506,9 @@ class PoneBackend:
         src = store_api.carry_source()
         st = self.p.runtime.state(self.p.kv, r.slot)
         n = r.total
-        for L in self.p.runtime.layer_ids:
+        for k, L in enumerate(self.p.runtime.layer_ids):
             wc = st.window[L]
-            rows, order, owned = fc(wc, n, self.store, src, scratch=self.snap_scratch)
+            rows, order, owned = fc(wc, n, self.store, src, scratch=self.snap_scratch, batch=k)
             try:
                 self.store.put_carry(int(L), rows, n, order=order)
             finally:
@@ -651,7 +651,8 @@ class PoneBackend:
     def _new_scratch(self):
         from models.demos.deepseek_v41_flash_d_p.tt.served import alloc_served
 
-        return alloc_served(self.md, 512, WINDOW, 32, 1, dedup=False)
+        # (one 128-row batch a P layer: see store_api.snapshot_n_carry, the sender-ahead race g3d found with one shared batch)
+        return alloc_served(self.md, 512, WINDOW, 32, len(self.p.runtime.layer_ids), dedup=False)
 
     def _warm_snapshot_n(self):
         """build store_api.snapshot_n_carry's programs (the owner-only send into the scratch's geometry, the scratch -> carry_buf page copy)

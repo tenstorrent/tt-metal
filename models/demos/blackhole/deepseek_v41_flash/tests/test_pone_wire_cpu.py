@@ -401,7 +401,7 @@ def fake_select_carry(ft):
     (rows, "natural", owned=True)"""
     sel_t = ft.from_torch(torch.zeros(1, 128, dtype=torch.int32), device=_MD())
 
-    def carry(wc, n, store, src, scratch=None):
+    def carry(wc, n, store, src, scratch=None, batch=0):
         sel = PW.ring_select_ids(wc.ring, n, CHIPS)
         ft.copy_host_to_device_tensor(ft.from_torch(sel.reshape(1, 128).to(torch.int32)), sel_t)
         tl = ft.to_layout(wc.ring.t, ft.TILE_LAYOUT)
@@ -678,10 +678,11 @@ def test_carries_go_through_the_stores_final_carry(env, monkeypatch):
     fsc = fake_select_carry(ft)
     keep = ft.from_torch(torch.zeros(1, 1, 128, W), device=_MD())  # (the store's carry_buf)
     base = set(ft.live)
-    calls = []
+    calls, batches = [], []
 
-    def final_carry(wc, n, store, src, scratch=None):
+    def final_carry(wc, n, store, src, scratch=None, batch=0):
         calls.append((n, store is st, src))
+        batches.append(batch)
         assert scratch is be.snap_scratch
         if n % 64 == 0:
             return keep, "snapshot", False
@@ -706,7 +707,8 @@ def test_carries_go_through_the_stores_final_carry(env, monkeypatch):
         calls.clear()
         orders.clear()
         serve(pp, k, f"c{k}", toks(k, n))
-        assert calls == [(n, True, "auto")] * NL
+        assert calls == [(n, True, "auto")] * NL and batches == list(range(NL))  # (one scratch batch a layer)
+        batches.clear()
         assert orders == (["snapshot"] if n % 64 == 0 else ["natural"]) * NL
     assert keep.is_allocated()
     assert be.stats["carry_snapshot"] == NL and be.stats["carry_natural"] == NL
@@ -736,7 +738,7 @@ def test_snapshot_at_n_scratch_and_final_only_snapshots(env, monkeypatch):
     p.runtime.prefill_chunk = chunk
     got = []
     fc = be._final_carry
-    be._final_carry = lambda wc, n, store, src, scratch=None: (
+    be._final_carry = lambda wc, n, store, src, scratch=None, batch=0: (
         got.append(scratch is be.snap_scratch),
         fc(wc, n, store, src),
     )[1]

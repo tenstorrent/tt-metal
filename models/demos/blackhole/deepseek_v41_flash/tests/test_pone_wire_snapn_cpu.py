@@ -34,15 +34,16 @@ def _fake_send(fk, wc):
 
     def send(ring_t, slab, page0, blocks):
         _need(ring_t, slab)
-        assert len(blocks) == 4 and page0 == 0, (blocks, page0)
+        assert len(blocks) == 4 and page0 % 128 == 0, (blocks, page0)
         calls.append(tuple(blocks))
         for b, (kind, rr) in enumerate(blocks):
             for key in keys:
+                o = page0 + 32 * b
                 if kind == "zero":
-                    slab.d[key][32 * b : 32 * b + 32] = 0.0
+                    slab.d[key][o : o + 32] = 0.0
                 else:
                     src = key if kind == "local" else keys[int(kind)]
-                    slab.d[key][32 * b : 32 * b + 32] = ring_t.d[src][int(rr) : int(rr) + 32]
+                    slab.d[key][o : o + 32] = ring_t.d[src][int(rr) : int(rr) + 32]
 
     wc.tables.snapshot_send = lambda: send
     return calls
@@ -75,7 +76,7 @@ def _setup(fk, monkeypatch, n, owners, snap_at):
     st = PS.PagedPStore(d, chunk_sizes=(1024,))
     wc = _FakeWin(fk, n, owners, _val)
     calls = _fake_send(fk, wc)
-    scratch = _rep(fk, torch.zeros(128, 8), [1, 1, 128, 512])
+    scratch = _rep(fk, torch.zeros(NB * 128, 8), [NB, 1, 128, 512])  # (one 128-row batch a layer)
     return d, st, wc, calls, scratch
 
 
@@ -84,6 +85,7 @@ def _ring(d, b, L, R=288, U=2):
     return {c: d.pool.pool.d[(b // U, c)][base : base + R].clone() for c in range(COLS)}
 
 
+NB = 4
 NS = [
     1,
     31,
@@ -123,8 +125,12 @@ def test_snapshot_n_carry_is_bit_equal_to_select(fk, monkeypatch, n, owners):
     # the switch's path: auto -> snapshot (aligned) or snapshot_n (any other n); the store's buffer, nothing allocated
     st.bind(b, None, 0, n)
     live0 = set(fk.live)
-    rows, order, owned = store_api.final_carry(wc, n, st, scratch=scratch)
+    rows, order, owned = store_api.final_carry(wc, n, st, scratch=scratch, batch=2)
     assert (order, owned) == ("snapshot", False) and rows is st.carry_buf
+    k0 = fk._keys()[0]
+    assert (
+        float(scratch.d[k0][: 2 * 128].abs().sum()) == 0 and float(scratch.d[k0][3 * 128 :].abs().sum()) == 0
+    )  # (only batch 2 written)
     assert len(calls) == (0 if aligned else 1)
     if not aligned:  # (the send moves only the blocks holding [cap, n): one, or two when n - cap > 32)
         cap = n // 64 * 64

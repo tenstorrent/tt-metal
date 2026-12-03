@@ -330,11 +330,14 @@ def snapshot_n_serves(wc, n: int) -> bool:
     )
 
 
-def snapshot_n_carry(wc, n: int, out, scratch, warm: bool = False):
+def snapshot_n_carry(wc, n: int, out, scratch, warm: bool = False, batch: int = 0):
     """Window cache ``wc``'s rows [n - 128, n) in snapshot order (row k = the position p with p % 128 == k) into ``out`` (the store's
     carry_buf) for any n. In that order the rows of [cap, n) sit at [cap % 128, cap % 128 + n - cap) (cap % 128 is 0 or 64, n - cap < 64)
     and every other row is the snapshot's ([cap - 128, cap) at rows p % 128, the positions [n - 128, cap)). ``scratch``: a persistent
-    [1, 1, 128, 512] bf16 ROW_MAJOR tensor on every chip (allocated at boot). Nothing is allocated; the programs (the snapshot page copy,
+    [B, 1, 128, 512] bf16 ROW_MAJOR tensor on every chip (P's served-slab geometry, allocated at boot), ``batch`` its 128-row batch for this
+    layer: one batch a layer, because an owner chip runs ahead of the receivers (a sender one call ahead keeps its increment) and a shared
+    batch was overwritten by later layers' rows before the receiver's page copy (g3d [M]: every wrong row = a later layer's row at the
+    same position). Nothing is allocated; the programs (the snapshot page copy,
     the dynamic send into the scratch's geometry, the scratch page copy) depend on no position: ``warm`` builds them (junk rows).
     -> ``out``."""
     from .attention import RING, WINDOW, snapshot_cap
@@ -360,15 +363,16 @@ def snapshot_n_carry(wc, n: int, out, scratch, warm: bool = False):
             blocks.append(("local" if o is None else int(o), p % RING))
         else:
             blocks.append(("zero", 0))
-    send(ring.t, scratch, 0, blocks)
-    page_copy(scratch, out, 0, cap % WINDOW, 32 if warm else d)
+    page0 = int(batch) * WINDOW
+    send(ring.t, scratch, page0, blocks)
+    page_copy(scratch, out, page0, cap % WINDOW, 32 if warm else d)
     return out
 
 
 # ==== END pone wire hunk ====
 
 
-def final_carry(wc, n: int, store, src: str | None = None, scratch=None):
+def final_carry(wc, n: int, store, src: str | None = None, scratch=None, batch: int = 0):
     """The request's final carry of window cache ``wc`` at n for ``store.put_carry``: -> (rows, order, owned). ``owned``: True
     when the caller frees ``rows`` after put_carry (select / ring), False for the store's persistent buffer (snapshot).
     (pone wire hunk: ``scratch`` + PONE_STORE_SNAP_AT=n -> auto takes ``snapshot_n_carry`` where the snapshot cannot serve n.)
@@ -379,7 +383,7 @@ def final_carry(wc, n: int, store, src: str | None = None, scratch=None):
         if src == "select" and scratch is not None and snapshot_at_n() and snapshot_n_serves(wc, n):  # (pone wire hunk)
             src = "snapshot_n"
     if src == "snapshot_n":  # (pone wire hunk)
-        return snapshot_n_carry(wc, n, store.carry_buf, scratch), "snapshot", False
+        return snapshot_n_carry(wc, n, store.carry_buf, scratch, batch=batch), "snapshot", False
     if src == "snapshot":
         return snapshot_carry(wc, n, store.carry_buf), "snapshot", False
     if src == "select":
