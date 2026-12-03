@@ -211,33 +211,56 @@ def _assert_matmul(
     )
 
 
+def _decode(f, blocks):
+    """The decoded Float32 [K][N] tiles of (n, k / block_elems, block_bytes) blocks, N tile by N tile."""
+    n, k = blocks.shape[0], blocks.shape[1] * f.block_elems
+    nt, kt = n // TILE, k // TILE
+    return _run(f.id, kt, nt, _weight_pages(f, blocks), DataFormat.UInt32, nt * kt)
+
+
+def _assert_decoded(fmt, device, weights):
+    """device: the decoded tiles; weights: the golden [n, k]. Equal values; a zero may differ in sign (q * S + M
+    against ggml's (q - m) * d)."""
+    nt, kt = weights.shape[0] // TILE, weights.shape[1] // TILE
+    for t in range(nt):
+        for j in range(kt):
+            golden = torch.from_numpy(np.ascontiguousarray(tiles_kn(weights, t, j)))
+            assert torch.equal(device[t * kt + j], golden), (
+                f"{fmt}: tile (n {t}, k {j}) differs at {torch.nonzero(device[t * kt + j] != golden)[:8].tolist()}:"
+                f" device {device[t * kt + j][device[t * kt + j] != golden][:8].tolist()},"
+                f" golden {golden[device[t * kt + j] != golden][:8].tolist()}"
+            )
+
+
 @parametrize(fmt=list(FORMATS), shape=lambda fmt: _decode_shapes(FORMATS[fmt]))
 def test_gguf_decode(fmt, shape):
     """Random ggml blocks -> records -> pages -> decoded Float32 [K][N] tiles, equal to ggml's dequantization
     (gguf-py) value for value."""
     f = FORMATS[fmt]
     n, k = shape
-    nt, kt = n // TILE, k // TILE
     blocks = random_blocks(f, n, k, np.random.default_rng(1000 + f.id))
-    device = _run(
-        f.id,
-        kt,
-        nt,
-        _weight_pages(f, blocks),
-        DataFormat.UInt32,
-        nt * kt,
-    )
+    _assert_decoded(fmt, _decode(f, blocks), dequantize(f, blocks))
 
+
+def test_gguf_decode_mxfp4_small_scale():
+    """MXFP4 blocks with E8M0 scale e = 0 or 1, outside the decoder's domain (e >= 2): the scale is an fp32 subnormal,
+    so the device decodes those blocks to zeros, where ggml gives kv 2^(e - 128)."""
+    f = FORMATS["MXFP4"]
+    n, k = _decode_shapes(f)[1]
+    rng = np.random.default_rng(5000)
+    blocks = random_blocks(f, n, k, rng)
+    small = rng.random(blocks.shape[:2]) < 0.5
+    blocks[:, :, 0] = np.where(
+        small, rng.integers(0, 2, size=small.shape), blocks[:, :, 0]
+    )
     weights = dequantize(f, blocks)
-    for t in range(nt):
-        for j in range(kt):
-            golden = torch.from_numpy(np.ascontiguousarray(tiles_kn(weights, t, j)))
-            # Equal values; a zero may differ in sign (q * S + M against ggml's (q - m) * d).
-            assert torch.equal(device[t * kt + j], golden), (
-                f"{fmt}: tile (n {t}, k {j}) differs at {torch.nonzero(device[t * kt + j] != golden)[:8].tolist()}:"
-                f" device {device[t * kt + j][device[t * kt + j] != golden][:8].tolist()},"
-                f" golden {golden[device[t * kt + j] != golden][:8].tolist()}"
-            )
+    flushed = np.repeat(small, f.block_elems, axis=1)
+    assert (
+        weights[flushed] != 0
+    ).any(), "ggml's values of the small-scale blocks are all zero"
+    _assert_decoded(
+        "MXFP4", _decode(f, blocks), np.where(flushed, 0.0, weights).astype(np.float32)
+    )
 
 
 @parametrize(fmt=list(FORMATS), rows=[1, 13, 32])
@@ -294,6 +317,34 @@ def test_gguf_decode_mm_page_rows(fmt):
     _assert_matmul(device, in0.to(torch.float32), in1, MathFidelity.HiFi2)
 
 
+def _bf16(x: np.ndarray) -> torch.Tensor:
+    return torch.from_numpy(x.astype(np.float32)).to(torch.bfloat16).to(torch.float32)
+
+
+def _dest_srca_mm_run(in0: torch.Tensor, in1: torch.Tensor, fidelity: MathFidelity):
+    """The matmul alone: in0 [rows, K] (bf16 values), in1 [K, N] Float32 tiles unpacked to DEST; the output tiles."""
+    rows, kt, nt = in0.shape[0], in1.shape[0] // TILE, in1.shape[1] // TILE
+    image = b"".join(
+        _tilize(
+            in1[TILE * j : TILE * (j + 1), TILE * t : TILE * (t + 1)].numpy()
+        ).tobytes()
+        for t in range(nt)
+        for j in range(kt)
+    )
+    return _run(
+        0,
+        kt,
+        nt,
+        image,
+        DataFormat.Float32,
+        nt,
+        matmul=True,
+        in0_rows=8 if rows <= 8 else 16 if rows <= 16 else 32,
+        in0_image=_in0_tiles(in0.numpy()),
+        fidelity=fidelity,
+    )
+
+
 @parametrize(
     fidelity=[MathFidelity.LoFi, MathFidelity.HiFi2, MathFidelity.HiFi4],
     rows=[5, 16, 32],
@@ -307,30 +358,57 @@ def test_dest_srca_mm(fidelity, rows, kt):
     in1 = torch.from_numpy(
         rng.standard_normal((kt * TILE, nt * TILE)).astype(np.float32)
     )
-    in0 = torch.from_numpy(
-        rng.uniform(-1.0, 1.0, size=(rows, kt * TILE)).astype(np.float32)
-    ).to(torch.bfloat16)
-    image = b"".join(
-        _tilize(
-            in1[TILE * j : TILE * (j + 1), TILE * t : TILE * (t + 1)].numpy()
-        ).tobytes()
-        for t in range(nt)
-        for j in range(kt)
+    in0 = _bf16(rng.uniform(-1.0, 1.0, size=(rows, kt * TILE)))
+    _assert_matmul(_dest_srca_mm_run(in0, in1, fidelity), in0, in1, fidelity)
+
+
+@parametrize(fidelity=[MathFidelity.LoFi, MathFidelity.HiFi4])
+def test_dest_srca_mm_spread(fidelity):
+    """Exact zeros, and products from about 2^-30 to 2^30, so that the products of a lane of 8 lie 16 or more binades
+    apart: the golden's alignment clamp against the FPU."""
+    (fidelity,) = fidelity
+    rows, kt, nt = 32, 3, 2
+    rng = np.random.default_rng(6000 + fidelity.value)
+
+    def scaled(values, low, high):
+        e = rng.integers(low, high + 1, size=values.shape)
+        return np.where(rng.random(values.shape) < 0.1, 0.0, values * np.exp2(e))
+
+    in1 = torch.from_numpy(
+        scaled(rng.standard_normal((kt * TILE, nt * TILE)), -20, 20).astype(np.float32)
     )
-    in0_rows = 8 if rows <= 8 else 16 if rows <= 16 else 32
-    device = _run(
-        0,
-        kt,
-        nt,
-        image,
-        DataFormat.Float32,
-        nt,
-        matmul=True,
-        in0_rows=in0_rows,
-        in0_image=_in0_tiles(in0.to(torch.float32).numpy()),
-        fidelity=fidelity,
-    )
-    _assert_matmul(device, in0.to(torch.float32), in1, fidelity)
+    in0 = _bf16(scaled(rng.uniform(-1.0, 1.0, size=(rows, kt * TILE)), -8, 8))
+    live = (in0 != 0).numpy()[:, :, None] & (in1 != 0).numpy()[None]
+    e = np.frexp(in0.numpy())[1][:, :, None] + np.frexp(in1.numpy())[1][None]
+    lanes = (rows, kt * TILE // 8, 8, nt * TILE)
+    live, e = live.reshape(lanes), e.reshape(lanes)
+    spread = np.where(live, e, -999).max(axis=2) - np.where(live, e, 999).min(axis=2)
+    assert (spread[live.sum(axis=2) > 1] >= 16).any() and not live.all()
+    _assert_matmul(_dest_srca_mm_run(in0, in1, fidelity), in0, in1, fidelity)
+
+
+@parametrize(fidelity=[MathFidelity.LoFi, MathFidelity.HiFi4])
+def test_dest_srca_mm_underflow(fidelity):
+    """Products and results below 2^-126: the golden's flushes against the FPU. Rows 0..15: products of about 2^-128
+    in the lanes k % 16 < 8, about 2^-94 in the others; rows 16..23: the small lanes only; rows 24..31: 2^-48 at k = 8
+    and 9 only, against in1 rows 8 and 9 of +-2^-74 and -31 / 32 of that, so their results cancel to +-2^-127.
+    """
+    (fidelity,) = fidelity
+    rows, kt, nt = 32, 3, 2
+    rng = np.random.default_rng(6100 + fidelity.value)
+    small_lane = np.arange(kt * TILE) % 16 < 8
+    in1 = rng.standard_normal((kt * TILE, nt * TILE))
+    in1 *= np.where(small_lane, 2.0**-64, 2.0**-30)[:, None]
+    in1[8] = rng.choice((-1.0, 1.0), size=nt * TILE) * 2.0**-74
+    in1[9] = -0.96875 * in1[8]
+    in0 = rng.uniform(-1.0, 1.0, size=(rows, kt * TILE)) * 2.0**-64
+    in0[16:24, ~small_lane] = 0
+    in0[24:] = 0
+    in0[24:, 8:10] = 2.0**-48
+    in0, in1 = _bf16(in0), torch.from_numpy(in1.astype(np.float32))
+    golden, exact = _mvmul_golden(in0, in1, fidelity), in0.double() @ in1.double()
+    assert (golden[:16] != 0).all() and (golden[24:] == 0).all() and (exact != 0).all()
+    _assert_matmul(_dest_srca_mm_run(in0, in1, fidelity), in0, in1, fidelity)
 
 
 @parametrize(fidelity=[MathFidelity.LoFi, MathFidelity.HiFi4])
@@ -342,24 +420,10 @@ def test_dest_srca_mm_overflow(fidelity):
     # 32 products of 2**124 overflow in the first K half; 2**123 at the second (2**127, then 2**128); 2**120 stays finite.
     for c, v in enumerate([2.0**124, -(2.0**124), 2.0**123, 2.0**120]):
         in1[:, 16 * c : 16 * (c + 1)] = v
-    in0 = torch.ones(TILE, TILE, dtype=torch.bfloat16)
-    image = b"".join(
-        _tilize(in1[:, TILE * t : TILE * (t + 1)].numpy()).tobytes() for t in range(nt)
-    )
-    device = _run(
-        0,
-        1,
-        nt,
-        image,
-        DataFormat.Float32,
-        nt,
-        matmul=True,
-        in0_image=_in0_tiles(in0.to(torch.float32).numpy()),
-        fidelity=fidelity,
-    )
-    golden = _mvmul_golden(in0.to(torch.float32), in1, fidelity)
+    in0 = torch.ones(TILE, TILE)
+    golden = _mvmul_golden(in0, in1, fidelity)
     assert (
         torch.isposinf(golden[:, :16]).all() and torch.isneginf(golden[:, 16:32]).all()
     )
     assert torch.isposinf(golden[:, 32:48]).all() and (golden[:, 48:] == 2.0**125).all()
-    _assert_matmul(device, in0.to(torch.float32), in1, fidelity)
+    _assert_matmul(_dest_srca_mm_run(in0, in1, fidelity), in0, in1, fidelity)

@@ -18,7 +18,13 @@ namespace ckernel::sfpu
 namespace gguf
 {
 
-using namespace ckernel::gguf;
+// The page facts (experimental/ckernel_gguf_page.h) that the decoders use.
+using ckernel::gguf::Format, ckernel::gguf::page_layout, ckernel::gguf::round_up, ckernel::gguf::code_lo_bits, ckernel::gguf::code_hi_bits,
+    ckernel::gguf::group_scales, ckernel::gguf::bfp_codes, ckernel::gguf::page_tile_rows;
+using ckernel::gguf::Q8_0, ckernel::gguf::Q4_0, ckernel::gguf::IQ4_NL, ckernel::gguf::MXFP4, ckernel::gguf::NVFP4, ckernel::gguf::Q6_K, ckernel::gguf::Q4_K,
+    ckernel::gguf::Q5_K, ckernel::gguf::Q3_K, ckernel::gguf::Q2_K, ckernel::gguf::IQ4_XS, ckernel::gguf::TQ2_0, ckernel::gguf::Q2_0, ckernel::gguf::Q1_0,
+    ckernel::gguf::IQ2_XXS, ckernel::gguf::IQ1_S, ckernel::gguf::IQ2_S, ckernel::gguf::IQ3_S, ckernel::gguf::IQ3_XXS, ckernel::gguf::IQ2_XS,
+    ckernel::gguf::IQ1_M, ckernel::gguf::Q4_1, ckernel::gguf::Q5_0, ckernel::gguf::Q5_1, ckernel::gguf::TQ1_0;
 
 // SFPTRANSP of LRegs 0..3 (4..7 are scratch). Uses all eight LRegs: no other value stays in an LReg across it.
 template <typename V>
@@ -50,22 +56,35 @@ sfpi_inline vFloat ufloat(const vUInt v)
 template <int FMT>
 struct traits; // ckernel_sfpu_gguf_decode.h
 
-// The page's code rows, before the scale fields.
+// Row where the scale fields start.
 template <int FMT>
 constexpr int scale_row()
 {
     return page_layout<static_cast<Format>(FMT)>().scale_offset / 64;
 }
 
+struct vUInt4
+{
+    vUInt r0, r1, r2, r3;
+};
+
+// Row group j of word-vector dst_reg[i] in rj, replicated to all SFPU row groups.
+sfpi_inline vUInt4 ldu_rep4(const int i)
+{
+    vUInt r0 = ldu(i), r1 = r0, r2 = r0, r3 = r0;
+    transp4(r0, r1, r2, r3);
+    return {r0, r1, r2, r3};
+}
+
 // Rows 4g..4g+3 of the scale fields, word parity p, each replicated to all SFPU row groups.
 template <int FMT>
 sfpi_inline void rep4(const int g, const int p, vUInt& r0, vUInt& r1, vUInt& r2, vUInt& r3)
 {
-    r0 = ldu(CO + scale_row<FMT>() / 2 + 2 * g + p);
-    r1 = r0;
-    r2 = r0;
-    r3 = r0;
-    transp4(r0, r1, r2, r3);
+    const vUInt4 r = ldu_rep4(CO + scale_row<FMT>() / 2 + 2 * g + p);
+    r0             = r.r0;
+    r1             = r.r1;
+    r2             = r.r2;
+    r3             = r.r3;
 }
 
 // rep4 into dst_reg[base + 0..3] of the output tile, which phase 2 overwrites.
@@ -295,9 +314,9 @@ sfpi_inline void body()
 #pragma GCC unroll 2
             for (int b = 0; b < 2; b++)
             {
-                const int pi   = pidx(a, b, T::has_h ? h : 0);
-                const vFloat S = sfpi::dst_reg[PS + pi];
-                const vFloat M = sfpi::dst_reg[PM + pi];
+                const int pi     = pidx(a, b, T::has_h ? h : 0);
+                const vFloat S   = sfpi::dst_reg[PS + pi];
+                const vFloat off = sfpi::dst_reg[PM + pi];
 // Two outputs per step, interleaved to hide the SFPMAD latency.
 #pragma GCC unroll 2
                 for (int s = 0; s < 4; s += 2)
@@ -306,8 +325,8 @@ sfpi_inline void body()
                     const int ob      = oa + 2;
                     const vFloat xa   = ufloat(code_at<FMT, CP>(oa, s < 2 ? l0 : l1));
                     const vFloat xb   = ufloat(code_at<FMT, CP>(ob, s < 2 ? l0 : l1));
-                    const vFloat va   = xa * S + M;
-                    const vFloat vb   = xb * S + M;
+                    const vFloat va   = xa * S + off;
+                    const vFloat vb   = xb * S + off;
                     sfpi::dst_reg[oa] = va;
                     sfpi::dst_reg[ob] = vb;
                 }
@@ -326,6 +345,12 @@ constexpr bool LOADMACRO = true;
 
 constexpr std::uint32_t LOAD_NONE      = 11; // SFPLOAD mode that loads nothing: the macro only takes the row
 constexpr std::uint32_t SHIFT_IMM_OF_C = 5;  // SFPSHFT: VD = LReg[VC] shifted by the immediate
+
+// SFPCONFIG of LoadMacroConfig.Misc (StoreMod0 0, UsesLoadMod0ForStore 0): every sub-unit's delays count cycles or
+// instructions (UnitDelayKind).
+constexpr std::uint32_t MACRO_MISC_CONFIG       = 8;
+constexpr std::uint32_t MACRO_MISC_DELAY_CYCLES = 0x000;
+constexpr std::uint32_t MACRO_MISC_DELAY_INSTRS = 0xF00;
 
 struct mslot
 {

@@ -31,9 +31,9 @@ static_assert(is_fp32_dest_acc_en, "gguf_decode_mm_perf: 32-bit DEST");
 //     sfpu_gguf_decode_group once per group;
 //   3 matmul: _llk_math_dest_srca_mm_ with GGUF_IN0_ROWS rows at MATH_FIDELITY, SrcA and SrcB set valid without data;
 //   4 copy: the unpack-to-DEST copy of a GGUF_PAGE_FACES-face 32-bit page, from the post to the end of the wait.
-constexpr bool STEP_DECODE = GGUF_STEP <= 2;
-constexpr bool STEP_MATMUL = GGUF_STEP == 3;
-constexpr bool STEP_COPY   = GGUF_STEP == 4;
+constexpr bool STEP_DECODE    = GGUF_STEP <= 2;
+constexpr bool STEP_MATMUL    = GGUF_STEP == 3;
+constexpr bool STEP_COPY      = GGUF_STEP == 4;
 constexpr std::uint32_t STEPS = LOOP_FACTOR * TILE_CNT;
 
 constexpr std::uint32_t PAGE_FORMAT = ckernel::to_underlying(DataFormat::UInt32);
@@ -50,8 +50,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 {
     {
         START_PERF_MEASURE("INIT")
-        _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-            PAGE_FORMAT, IN0_FORMAT, PAGE_FORMAT, IN0_FORMAT, FACE_R_DIM, FACE_R_DIM, GGUF_PAGE_FACES, IN0_FACES);
+        _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(PAGE_FORMAT, IN0_FORMAT, PAGE_FORMAT, IN0_FORMAT, FACE_R_DIM, FACE_R_DIM, GGUF_PAGE_FACES, IN0_FACES);
         _llk_unpack_A_init_<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, true>(
             0, 0, ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, GGUF_PAGE_FACES), PAGE_FORMAT, PAGE_FORMAT);
         PROFILER_SYNC();
@@ -66,8 +65,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             for (std::uint32_t i = 0; i < STEPS; i++)
             {
-                _llk_unpack_A_<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, true>(
-                    PERF_ADDRESS(PERF_INPUT_A, i), PAGE_FORMAT, PAGE_FORMAT);
+                _llk_unpack_A_<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, true>(PERF_ADDRESS(PERF_INPUT_A, i), PAGE_FORMAT, PAGE_FORMAT);
             }
         }
         PROFILER_SYNC();
@@ -133,9 +131,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (STEP_COPY)
         {
+            // The page tile of each slot set of gguf_decode_mm_test.cpp (its out_of(set) + 1).
+            const auto page_of = [](const std::uint32_t set) -> std::uint32_t { return set ? 5 : 2; };
             for (std::uint32_t i = 0; i < STEPS; i++)
             {
-                const std::uint32_t page = i & 1 ? 5 : 2;
+                const std::uint32_t page = page_of(i & 1);
                 _llk_math_dest_srca_mm_unpack_post_(page);
                 _llk_math_dest_srca_mm_unpack_wait_(page, GGUF_PAGE_FACES);
             }
