@@ -96,6 +96,10 @@ def test_tail_g1(mesh_device, monkeypatch):
         )
         shards[L] = PT.upload_dense(mesh_device, *host)
         res.setdefault("rel7_shapes", {})[L] = [list(map(int, t.shape)) for t in shards[L]]
+    # rel7's top-of-L1 floor simulated (wire r3, 12-03): TAILG1_L1_FLOOR bytes a core held at the top of L1 for the whole test (default
+    # 131072 > the ~91 KiB rel7 + P held at wire's crash [C]; 0 = off)
+    floor = PT.l1_floor(mesh_device, int(os.environ.get("TAILG1_L1_FLOOR", "131072")))
+    res["l1_floor_bytes"] = int(os.environ.get("TAILG1_L1_FLOOR", "131072"))
     prev = WS.install(PT.Rel7Weights(standalone=shards))
     try:
         settings.thaw()

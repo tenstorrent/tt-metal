@@ -963,3 +963,31 @@ def test_dry_request_writes_nothing():
     # and a real request right after still writes (the dry flag is per binding)
     _request_sigs(tt, tail, chunk, 2 * chunk + 300, pre_mc="dram")
     assert m.tap_n == {5: 2 * chunk + 300}
+
+
+# ==================================================================================================== wo_a grouped_matmul CBs fit the free L1 (wire r3, 12-03)
+def test_gmm_fit_tp_path():
+    from models.demos.deepseek_v41_flash_d_p.tt import gmm_fit as GF
+
+    a = b = o = 1088  # (bfloat8_b tiles: x, the weight, the output under GEMM_INPUTS=bfp8)
+    m, k, n, gx = (
+        1280,
+        4608,
+        1024,
+        11,
+    )  # (the TP path's wo_a at chunk 5120 on 4x8: M = the SP block, K = the zero head + 8 heads)
+    need4 = GF.cb_bytes(40, 4, 3, 4, a, b, o)
+    need2 = GF.cb_bytes(40, 4, 3, 2, a, b, o)
+    assert (
+        need4 == 4 * 40 * 4 * 1088 + 4 * 4 * 3 * 1088 + 40 * 3 * 4096 + 40 * 3 * 1088 == 1370624
+    )  # (~1.31 MiB: wire's clash)
+    # P alone (~1.4 MiB of CB room): the configured knobs
+    assert GF.choose(m, k, n, gx, a, b, o, 1_420_000, 4, 4) == (4, 4)
+    # rel7's top-of-L1 buffers in the process: depth 2 fits, depth 4 does not
+    assert GF.choose(m, k, n, gx, a, b, o, need4 - 1, 4, 4) == (4, 2)
+    # less room: narrower blocks; nothing fits -> None (the stock matmul)
+    r = GF.choose(m, k, n, gx, a, b, o, need2 - 1, 4, 4)
+    assert r is not None and r[1] == 2 and r[0] < 4 and GF.cb_bytes(40, r[0], 3, 2, a, b, o) <= need2 - 1
+    assert GF.choose(m, k, n, gx, a, b, o, 100_000, 4, 4) is None
+    # the sp32 shape (M = 160 own rows, 8 groups: per-group M 160) keeps its knobs at the old 1 MiB
+    assert GF.choose(160, 4096, 1024, gx, a, b, o, 1024 * 1024, 4, 4) == (4, 4)

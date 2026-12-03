@@ -129,6 +129,10 @@ def test_tail_g2(mesh_device, monkeypatch):
                 ck.weight(p + "wo_b.weight", torch.float32),
             ),
         )
+    # rel7's top-of-L1 floor simulated (wire r3, 12-03): TAILG2_L1_FLOOR bytes a core held at the top of L1 for the whole test (default
+    # 131072 > the ~91 KiB rel7 + P held at wire's crash [C]; 0 = off)
+    floor = PT.l1_floor(mesh_device, int(os.environ.get("TAILG2_L1_FLOOR", "131072")))
+    res["l1_floor_bytes"] = int(os.environ.get("TAILG2_L1_FLOOR", "131072"))
     prev = WS.install(PT.Rel7Weights(standalone=shards))
     try:
         settings.thaw()

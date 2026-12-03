@@ -766,6 +766,32 @@ class PTail:
         return tok, row
 
 
+# ------------------------------------------------------------------------------------------------------------------ test utility
+def l1_floor(mesh, nbytes: int):
+    """Tests: occupy the top ``nbytes`` of every worker core's L1 (one HEIGHT_SHARDED L1 buffer: L1 buffers sit at the top) the way
+    rel7's persistent L1 (global semaphores, CCL buffers) does in rel7's process, so a P op whose CBs would cross rel7's buffers fails
+    in a mock / device test without rel7's model (wire r3, 12-03: 1,479,872 = the lowest L1 buffer with rel7 + P in one process).
+    Keep the returned tensor alive for the test."""
+    import ttnn
+
+    if int(nbytes) <= 0:
+        return None
+    grid = mesh.compute_with_storage_grid_size()
+    crs = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
+    words = int(nbytes) // 4
+    return ttnn.allocate_tensor_on_device(
+        ttnn.Shape([grid.x * grid.y, words]),
+        ttnn.uint32,
+        ttnn.ROW_MAJOR_LAYOUT,
+        mesh,
+        ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(crs, [1, words], ttnn.ShardOrientation.ROW_MAJOR),
+        ),
+    )
+
+
 # ------------------------------------------------------------------------------------------------------------------------------- driver
 def run_request(
     p_model,
