@@ -449,7 +449,8 @@ class DnijPortRuntime:
             self._flush_ack_bridge()
             self.chunks["restored" if restored else "computed"] += 1
             logger.info(
-                f"[dnij port] chunk [{start}, {end}) slot {slot} last={last} burst_last={burst_last} in "
+                f"[dnij port] chunk [{start}, {end}) slot {slot} last={last} burst_last={burst_last} "
+                f"restored={restored} in "
                 f"{time.time() - t0:.3f} s (issue {t1 - t0:.3f} + sync {t2 - t1:.3f} + {n} acks {time.time() - t2:.3f})"
             )
             return None
