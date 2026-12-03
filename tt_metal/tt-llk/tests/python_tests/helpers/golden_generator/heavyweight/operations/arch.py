@@ -119,7 +119,7 @@ def get_golden(op: "Op", arch: ArchProfile, *args, **kwargs) -> Golden:
     if op not in _PIPELINES:
         raise ValueError(
             f"{op!r} is not an operation this package models. It has "
-            f"{', '.join(member.name for member in Op)}."
+            f"{', '.join(member.name for member in _PIPELINES)}."
         )
     archs = _VALIDATED_ON.get(op)
     if archs is not None and arch not in archs:
