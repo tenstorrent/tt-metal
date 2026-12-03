@@ -238,3 +238,37 @@ def test_sizes():
     assert fr.Geometry.contiguous(fr.LATENT, 128).bytes_per_bank(16) < 2**32
     assert fr.Geometry.pool(fr.LATENT).tensor_shape(757) == (757 * 78, 1, 256, 656)
     assert fr.Geometry.contiguous(fr.INDEX, 100).tensor_shape(1) == (21, 1, 25600, 128)
+
+
+def test_store_is_the_pool_and_the_slot_major_cache():
+    """frames.Store: one arithmetic for a frame-major pool (cap 1), the workbench (one slot) and a store of 8 slots:
+    its table entries are Geometry.pool's and the identity tables of Geometry.contiguous, and what a kernel adds
+    for a layer is the contiguous geometry's."""
+    from models.experimental.hy4_preview.fused.kv_store.frames import Store
+
+    for kind in fr.KINDS:
+        pool = Store(kind, 300, 1)  # frame-major
+        g = fr.Geometry.pool(kind)
+        assert pool.frames == 300 and pool.tensor_shape() == g.tensor_shape(300)
+        assert all(pool.base(f) == g.frame_base(f) for f in range(300))
+        assert pool.geometry.slot_bytes(5) == g.slot_bytes(5)
+        for cap in (4, 16, 96):
+            slots = Store(kind, 8, cap)  # 8 user slots of cap frames
+            c = fr.Geometry.contiguous(kind, cap)
+            assert slots.geometry == c and slots.tensor_shape() == c.tensor_shape(8) and slots.frames == 8 * cap
+            for user in range(8):
+                ids = slots.frames_of_slot(user)
+                assert slots.table(ids) == c.identity_table(user)
+                assert [slots.number(f) for f in ids] == [c.contiguous_frame(user, k) for k in range(cap)]
+            # every (slot, frame) is a frame of its own: distinct bases, a layer's shards never collide
+            shards = {
+                (slots.base(f) + c.slot_bytes(layer)) // kind.shard_bytes
+                for f in range(slots.frames)
+                for layer in range(kind.layers)
+            }
+            assert len(shards) == slots.frames * kind.layers == max(shards) + 1
+            bench = Store(kind, 1, cap)  # the workbench: frame = k
+            assert [bench.number(k) for k in range(cap)] == list(range(cap))
+        assert Store.of(kind, (8 * kind.layers, 1, 16 * fr.FRAME_ROWS, kind.width)) == Store(kind, 8, 16)
+    table = Store(fr.INDEX, 8, 4).table([5, 30, 2])
+    assert len(table) == fr.TABLE_FRAMES and table[3:] == [fr.UNMAPPED] * (fr.TABLE_FRAMES - 3)
