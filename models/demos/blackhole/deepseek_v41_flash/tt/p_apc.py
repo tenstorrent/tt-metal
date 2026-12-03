@@ -792,6 +792,7 @@ class PoneApc(APM.PagedApc):
         self.ks = self.hs = None
         self.d2d = None
         self.xr = None  # PoneXrow (build, with DSV41_APC_PAGED_XROW=1)
+        self.stage = {}  # layer -> the carry restore's staging (build)
         self.host_fallback = False
         self._auto_n = itertools.count()
         self.stats = dict(
@@ -872,6 +873,18 @@ class PoneApc(APM.PagedApc):
             for L, ix in ow.items():
                 if head_entries(ix, 0) and head_mode() != "0":
                     rebuild_head(ix, {}, 0, self._head_ids)  # (compile + the persistent ids tensor; all SKIP)
+            # (the carry restore's staging: one [1, 1, 128, 512] per layer of the parts, persistent; the restore into it is the (restore, lanes 1)
+            # program warmed above)
+            self.stage = {
+                L: ttnn.zeros(
+                    [1, 1, WINDOW, HALO_W],
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    device=m.md,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                for L in allL
+            }
             if xrow_on():
                 self.xr = PoneXrow(m, self.ks, self.hs, lat=xrow_lat)
                 self.xr.warm()
@@ -995,11 +1008,9 @@ class PoneApc(APM.PagedApc):
         )
         return new
 
-    def restore(self, user, plan, total, halo_dst=None, tokens=None):
-        """enqueue the device copies of a hit (CQ0, before P's first chunk): key blocks -> k_cache (+ k_head), halo records -> the store's
-        per-user halos ``halo_dst`` ({layer: [U, 1, 128, 512]}; None: no read side yet, TODO(store ST-3)); Engram history from
-        ``tokens``. -> seconds (host)."""
-        t0 = time.perf_counter()
+    def restore_keys(self, user, plan, total):
+        """the hit's key blocks -> the user's k_cache (+ k_head when it can decode in head mode). Before the store's bind: its KeyCache view
+        is rebuilt from k_cache at the bind (state/pone_apc_resume_contract.md)."""
         b = int(user)
         U = int(self.model.U)
         row, u = b // U, b % U
@@ -1011,19 +1022,48 @@ class PoneApc(APM.PagedApc):
             if ne:
                 rebuild_head(ix, {u: [row]}, min(ne, int(plan.hit_tokens) // int(ix.ratio)), self._head_ids)
                 self.stats["head_rebuilds"] += 1
-        if halo_dst is not None:
-            for part, slot in (("A", plan.halo_a), ("B", plan.halo_b)):
-                if part in self.hs.store and slot is not None and int(slot) >= 0:
-                    self.hs.run(part, "restore", U, {b: int(slot)}, halo_dst)
-                    if part == "B":
-                        self.bcarry[b] = int(plan.hit_tokens)
+
+    def restore_carry(self, user, plan, put_carry=None, halo_dst=None):
+        """the hit's halo records (part A; part B when the hit needs it) -> P's carry at h. ``put_carry(layer, rows, end)``: the store's ring write
+        for the bound user (ST-3: P's carry at a chunk start is read from rel7's rings): each layer's record is restored into a persistent staging
+        tensor (``stage``, [1, 1, 128, 512] per layer, the user's mesh row) and written to the user's ring slots of positions [h - 128, h). Else
+        ``halo_dst`` {layer: [U, 1, 128, 512]} (per-user halos, lane user % U). After the store's bind."""
+        b = int(user)
+        U = int(self.model.U)
+        h = int(plan.hit_tokens)
+        for part, slot in (("A", plan.halo_a), ("B", plan.halo_b)):
+            if part not in self.hs.store or slot is None or int(slot) < 0:
+                continue
+            if put_carry is not None:
+                self.hs.run(part, "restore", 1, {b // U: int(slot)}, self.stage)
+                for L in self.hs.layers[part]:
+                    put_carry(L, self.stage[L], h)
+            elif halo_dst is not None:
+                self.hs.run(part, "restore", U, {b: int(slot)}, halo_dst)
+            else:
+                continue
+            if part == "B":
+                self.bcarry[b] = h
+
+    def restore_host(self, user, plan, total, tokens):
+        """host state of the hit: rel7's Engram history [0, h) (rel7 parity) and the halo pin release"""
+        b = int(user)
         if tokens is not None:
             self.engram_history({b: plan}, [(b, tokens, int(plan.hit_tokens), int(total))])
-        self.idx.restored(self.rid[b])
-        dt = time.perf_counter() - t0
+
+    def restore(self, user, plan, total, halo_dst=None, tokens=None, put_carry=None):
+        """the whole restore in one call (keys, carry, host state) -> seconds (host); ApcBackend runs the pieces in the bind's order"""
+        t0 = time.perf_counter()
+        self.restore_keys(user, plan, total)
+        self.restore_carry(user, plan, put_carry=put_carry, halo_dst=halo_dst)
+        self.restore_host(user, plan, total, tokens)
+        self.restored_done(user, t0)
+        return time.perf_counter() - t0
+
+    def restored_done(self, user, t0):
+        self.idx.restored(self.rid[int(user)])
         self.stats["restores"] += 1
-        self.stats["restore_s"] += dt
-        return dt
+        self.stats["restore_s"] += time.perf_counter() - t0
 
     # ---- publish (after each P chunk is enqueued) -----------------------------------------------------------------------------
     def committing(self, user):
@@ -1183,21 +1223,41 @@ class ApcBackend:
 
     # PBackend
     def begin(self, user, rid, start, total, nocommit):
+        """the bind, in the resume contract's order (state/pone_apc_resume_contract.md): (1) APC bind (pages); (2) a hit's key blocks -> k_cache /
+        k_head; (3) the store's bind at h (page table; its views rebuilt from the pool and k_cache); (4) the hit's carry -> the user's rings
+        (``inner.put_carry``) or per-user halos (``inner.halo_dst``); (5) at the first chunk, with the tokens: P's slot id history [0, h)
+        (``inner.seed_history``) and rel7's Engram history. -> h"""
+        u = int(user)
         h, plan = self.apc.begin(user, rid, start, total, nocommit)
+        t0 = time.perf_counter()
+        if plan is not None:
+            self.apc.restore_keys(u, plan, total)
         self.inner.begin(user, rid, h, total, nocommit)
         if plan is not None:
-            dst = self.inner.halo_dst(int(user)) if hasattr(self.inner, "halo_dst") else None
-            self.pending_restore[int(user)] = (plan, int(total), dst)
-        self.pos[int(user)] = h
+            put = getattr(self.inner, "put_carry", None)
+            dst = self.inner.halo_dst(u) if (put is None and hasattr(self.inner, "halo_dst")) else None
+            self.apc.restore_carry(
+                u,
+                plan,
+                put_carry=(lambda L, rows, end: put(u, L, rows, end)) if put is not None else None,
+                halo_dst=dst,
+            )
+            self.pending_restore[u] = (plan, int(total), t0)
+        self.pos[u] = h
         if h < int(start) and os.environ.get("PONE_APC_CATCHUP", "0") == "1":
-            self.lag[int(user)] = (h, int(start))
+            self.lag[u] = (h, int(start))
         return h
 
     def _restore(self, user, tokens):
         got = self.pending_restore.pop(int(user), None)
         if got is not None:
-            plan, total, dst = got
-            self.apc.restore(user, plan, total, halo_dst=dst, tokens=tokens)
+            plan, total, t0 = got
+            h = int(plan.hit_tokens)
+            seed = getattr(self.inner, "seed_history", None)
+            if seed is not None and h > 0:
+                seed(int(user), tokens, h)
+            self.apc.restore_host(user, plan, total, tokens)
+            self.apc.restored_done(user, t0)
 
     def chunk(self, user, tokens, lo, hi, size, final, vis, want_logits):
         u = int(user)

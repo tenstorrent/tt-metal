@@ -598,6 +598,7 @@ def test_build_warms_every_program_and_frees_its_temporaries(fk):
         + list(pa.ks.tab.values())
         + list(pa.hs.store.values())
         + list(pa.hs.tabs.values())
+        + list(pa.stage.values())
     }
     others = (
         {t.buf.uid for t in p.halos.values()}
@@ -630,6 +631,7 @@ def test_build_without_store_halos_still_warms_the_restore(fk):
         + list(pa.ks.tab.values())
         + list(pa.hs.store.values())
         + list(pa.hs.tabs.values())
+        + list(pa.stage.values())
     }
     assert set(fk.live) - live0 == mine
 
@@ -1337,3 +1339,83 @@ def test_head_rebuild_warms_every_lane_and_frees_its_temporaries(monkeypatch):
         PA.rebuild_head(ix, {3: [1]}, 1024, cache)
         assert [c[1] for c in fk.calls if c[0] == "slice"] == [(3, 0, 0, 0)]
         assert set(fk.live) - base == ids
+
+
+# ==================================================================================================== the resume contract (state/pone_apc_resume_contract.md)
+class FakeRingP(FakeP):
+    """a store backend with ST-3's ring carry: ``put_carry(user, layer, rows, end)`` (the user's ring slots of [end - 128, end)) and
+    ``seed_history(user, tokens, h)`` (P's slot id history); no per-user halos"""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.rings, self.seeded = {}, {}
+
+    def halo_dst(self, user):  # (ST-3: no per-user halos)
+        raise AssertionError("halo_dst must not be used when the store writes rings")
+
+    def put_carry(self, user, layer, rows, end):
+        assert rows.is_allocated()
+        row = user // U
+        self.rings[(user, layer)] = (int(end), rows.d[(row, 2)].reshape(128, -1).clone())
+        self.calls.append(("put_carry", user, layer, int(end)))
+
+    def seed_history(self, user, tokens, h):
+        self.seeded[user] = (int(h), np.asarray(tokens)[: int(h)].copy())
+        self.calls.append(("seed", user, int(h)))
+
+
+def test_resume_contract_order_ring_carry_and_history(fk, monkeypatch):
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_apc as PA
+
+    m = FakeModel(fk)
+    pa = PA.PoneApc(m, log=m.log)
+    pa.install()
+    p = FakeRingP(fk, m, pa.parts)
+    be = PA.ApcBackend(p, pa)
+    pa.build(xrow_lat=FakeLat(m))
+    assert set(pa.stage) == set(pa.parts["A"])  # (one persistent staging a carry layer)
+    orig = pa.ks.run
+
+    def run(kind, entries):
+        p.calls.append(("ks", kind))
+        return orig(kind, entries)
+
+    monkeypatch.setattr(pa.ks, "run", run)
+    t1 = _toks(70, 6000)
+    p.calls.clear()
+    _request(be, m, 0, "t1", t1, 0)
+    assert not [c for c in p.calls if c[0] in ("put_carry", "seed")]  # (a miss: nothing restored, nothing seeded)
+    _abort(be, m, 0)
+    t2 = np.concatenate([t1, _toks(71, 1500)])
+    hit, _ = pa.hook.plan_hit("r", t2, len(t2))
+    user = pa.idx.reservation("r").user
+    p.calls.clear()
+    assert be.begin(user, "r", hit, len(t2), False) == hit
+    kinds = [c[0] for c in p.calls]
+    # (2) keys before (3) the store's bind, (4) the carry after it, one ring write a part-A layer at h
+    assert kinds.index("ks") < kinds.index("begin") < kinds.index("put_carry")
+    assert sorted(c[2] for c in p.calls if c[0] == "put_carry") == sorted(pa.parts["A"])
+    for L in pa.parts["A"]:
+        end, rows = p.rings[(user, L)]
+        assert end == hit and torch.equal(rows, carry_val(L, hit, t2)), L
+    assert user not in p.seeded  # (5) needs the tokens: the first chunk
+    lo, hi, size = _plan_chunks(hit, len(t2))[0]
+    be.chunk(user, t2, lo, hi, size, hi == len(t2), None, False)
+    assert p.seeded[user][0] == hit and np.array_equal(p.seeded[user][1], t2[:hit])
+    assert kinds.count("put_carry") == len(pa.parts["A"])
+    _abort(be, m, user)
+    _all_refs_zero(pa)
+
+
+def test_seed_history_sets_the_slot_history_and_image_sentinels():
+    from types import SimpleNamespace
+
+    from models.demos.deepseek_v41_flash_d_p.tt.resume import seed_history
+
+    st = SimpleNamespace(history=None, max_seq=4096, engram_where="device")
+    toks = torch.arange(100, 3100)
+    assert seed_history(st, toks, 0) == 0 and st.history is None
+    assert seed_history(st, toks, 2048, image_spans=[(1000, 50, "a"), (2040, 100, "b")], sentinel=-5) == 2048
+    assert torch.equal(st.history[:1000], toks[:1000]) and bool((st.history[1000:1050] == -5).all())
+    assert torch.equal(st.history[1050:2040], toks[1050:2040]) and bool((st.history[2040:2048] == -5).all())
+    assert bool((st.history[2048:] == 0).all()) and st.engram_where == "host"
