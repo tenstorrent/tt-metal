@@ -308,14 +308,24 @@ class TtMTPModule(LightweightModule):
         cache_name_prefix: str = "mtp_0",
         experts_per_chip: int = 8,
         model_cfg: type | None = None,
+        kv_only: bool = False,
+        hf_config=None,
     ) -> bool:
-        """Whether the whole module's cache (fused MTP + block + shared_head.norm) is present."""
+        """Whether the whole module's cache (fused MTP + block + shared_head.norm) is present.
+        ``kv_only``: the block is built kv-only (``TtPrefillBlock(kv_only=True)``: attn_norm, the KV projections and
+        its indexer's key side; ``hf_config`` says whether it owns an indexer)."""
         if not TtFusedMTP.check_cache_complete(cache_path, cache_name_prefix):
             return False
         if not TtDistributedRmsNorm.check_cache_complete(cache_path, f"{cache_name_prefix}.shared_head_norm"):
             return False
         return TtPrefillBlock.check_cache_complete(
-            cache_path, layer_idx, is_dense=False, experts_per_chip=experts_per_chip, model_cfg=without_ihc(model_cfg)
+            cache_path,
+            layer_idx,
+            is_dense=False,
+            experts_per_chip=experts_per_chip,
+            model_cfg=without_ihc(model_cfg),
+            kv_only=kv_only,
+            hf_config=hf_config,
         )
 
     def forward(self, embed: ttnn.Tensor, hidden: ttnn.Tensor, rope_tensors: dict, kvpe_cache, **fwd_kwargs):
@@ -436,6 +446,8 @@ class TtMTPPredictor(LightweightModule):
             if name in fwd_kwargs:
                 raise TypeError(f"{name} is owned by TtMTPPredictor and must not be passed through fwd_kwargs")
         share = self.index_share if index_share is None else bool(index_share)
+        if self.num_levels == 1 and getattr(self.module.layer, "kv_only", False):
+            share = False  # (ONE level whose block is built kv-only: it makes no top-k indices and none is asked for)
 
         xs, outs, normeds, per_level_indices = [], [], [], []
         shared_indices = None
