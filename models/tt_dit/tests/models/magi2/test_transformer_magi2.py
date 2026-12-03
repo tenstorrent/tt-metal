@@ -654,6 +654,33 @@ def test_expert_kernel_l1_cache(mesh_device):
 
 
 @GALAXY
+@pytest.mark.timeout(300)
+def test_canary_diag(mesh_device):
+    """MAGI2_CANARY's helpers run: canaries allocated, one written on purpose is reported, the others are not."""
+    saved = dict(tm.CANARY)
+    tm.CANARY.update(on=True, items=[], calls=0)
+    try:
+        tm._canary("a", mesh_device)
+        tm.CANARY["calls"] += 1
+        tm._canary("b", mesh_device)
+        call, site, rows, t = tm.CANARY["items"][-1]
+        ones = ttnn.ones(t.shape, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
+        ttnn.copy(ones, t)  # simulates a late writer
+        logs = []
+        handle = logger.add(lambda m: logs.append(str(m)), level="INFO")
+        try:
+            tm.canary_report("test")
+        finally:
+            logger.remove(handle)
+    finally:
+        tm.CANARY.clear()
+        tm.CANARY.update(saved)
+    hits = [m for m in logs if "CANARY test hit" in m]
+    logger.info(f"CANARY DIAG TEST: {logs}")
+    assert len(hits) == 1 and "'site': 'b'" in hits[0] and "'mb': 6.0" in hits[0], logs
+
+
+@GALAXY
 @pytest.mark.timeout(900)
 def test_moe_a2a_poison(mesh_device):
     """a35, step-1 NaN hypothesis: the MoE routing weights' all-to-all (CoreMultiHeadMoE._local_weights:
