@@ -45,24 +45,34 @@ Times are PST (the box clock is UTC; PST = UTC - 8 h).
   `ttp checks --target origin/ltx-rt` passed (4 checks, `state/runs/4330/checks.log`); ponytail lane: pass, one note
   (the comment, fixed).
 
+## Landed (run 4341)
+
+- Default-path job 317 (blx04 broker, 18:18-18:38 PST 12-02, tree b6a77fd244e6, no switch): load_switches hold no
+  `H3_SOL_ATTN`, requested Sol None, Sol schedule None, `T1180 kept` line says `pattern dddd`, steps
+  [6.565, 2.281, 2.285, 2.285], crc32 b3c52f3d = job 304's arm B seed 42. 1 passed. Device jobs used: 2 of 3 (304, 317).
+- Pushed: `ttp push --detach` from the `-land` branch, origin/ltx-rt = b6a77fd244e658b1e9f53b40cd31b5b95cfa887f
+  (about 18:44 PST 12-02; `git ls-remote origin refs/heads/ltx-rt` checked). `ttp note "landed: ..."` done.
+- Note to sulphur: 99f0ba16505759cb (commit link, dddd now, 2.27-2.30 s against 1.50 s, `H3_SOL_ATTN=1`, the page).
+- Page regenerated with the landing and job-317 lines; the two job logs and job 317's record are copied to
+  `/home/smarton/fasth3/private/v1t-ref-sol/logs/`.
+- Cleanup: `data/t1180/out-default/*.yuv` and both `tree-*` copies removed (69 MB of logs and records left; ledger
+  #7031 ends 2026-12-09, #7032 stays for the user).
+- Obligation o423: receipt filed.
+
 ## Running
 
-- Default-path job: blx04 broker job 317 (submitted 18:18 PST 12-02 by the detached chain `chain1180-default` of run
-  4330; rc `tt-project/state/runs/4330/chain1180-default.rc`, `tt-project/t1180/default.done`). It reads
-  `COMMIT.default` (b6a77fd244e6) when it starts; tree copy `data/t1180/tree-b6a77fd244e6`. Output:
-  `/home/smarton/fasth3/data/t1180/out-default/`. Device job 2 of at most 3.
+- VBench list `vb1180` (run 4330; rc `tt-project/state/runs/4330/vb1180.rc`): the 3 fast dimensions are scored on all
+  4 clips (arm A worse on none); motion_smoothness: a-s42 0.9952, the other 3 rows about 13.5 min each, expected over
+  about 19:25 PST 12-02.
 
 ## Next
 
-1. Job 317 over: `out-default/v1t-ex2-f4-a-s42.json` and `run.log`: no switch, "attention: dense ring", the
-   `T1180 kept` line says `pattern dddd`, crc32 against job 304's arm B seed 42 (b3c52f3d), tree b6a77fd244e6.
-   Failed: quote the log's last 20 lines and its first error line.
-2. From the `-land` branch: `git fetch origin ltx-rt`; tip still e3b106246098: `ttp push --detach`. Tip moved: rebase,
-   tests, checks again, and the default-path job again if the head's MiniMax H3 files changed (job 3 of 3).
-3. `ttp note "landed: <sha> ..."`, `ttp note --to sulphur` (commit link, dddd now, 2.27-2.30 s against 1.50 s,
-   `H3_SOL_ATTN=1` brings ddds back, the page's path).
-4. `reads1180.py` with the landing and job lines, `post1180.py page`; remove `data/t1180/out-default/*.yuv`,
-   `tree-*`; `ttp obligation receipt o423`; result.json.
+1. Once `ttp detach --check tt-project/state/runs/4330/vb1180.rc` passes, the daemon runs
+   `tt-project/t1180/finish1180.sh` model-free: `reads1180.py` + `post1180.py page` (the page gets the motion_smoothness
+   rows) and `final1180.py`, which writes the final `done` hand-off (the chat message with the VBench line) to
+   `$TTP_RESULT`. A wake after that script failed: read its output tail, fix, run it by hand with
+   `TTP_RESULT=$TTP_RUN_DIR/result.json`.
+2. Nothing else is open.
 
 Test command (from `/home/smarton/fasth3/data/t1180/tmp`):
 `L=<this worktree>; W=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t1140-land;
