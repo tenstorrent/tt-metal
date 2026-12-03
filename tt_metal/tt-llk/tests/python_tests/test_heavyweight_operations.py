@@ -383,8 +383,7 @@ def _int8_config(golden, tiles_per_output=1):
 def test_building_a_chain_does_not_warn_and_running_one_warns_once(monkeypatch):
     """`last_chain` invites rebuilding a chain to look at it, which should be free.
 
-    The warning also used to sit inside the per-tile loop, so a four-tile fold
-    raised it four times for one run.
+    Running warns once per run, however many tiles the fold has.
     """
     golden = EltwiseBinaryGolden(MathOperation.Elwmul, MathFidelity.HiFi4, arch=QUASAR)
     said = []
@@ -763,9 +762,8 @@ def test_a_second_operand_a_chain_never_reads_is_refused():
 
 @pytest.mark.parametrize("arch", [WORMHOLE, BLACKHOLE], ids=lambda a: a.name)
 def test_wormhole_and_blackhole_model_the_multiplier_split(arch):
-    """Their multiply runs as fidelity phases, so it no longer warns that the
-    product is exact and fidelity now changes the answer. Both were the other
-    way round before the split was modelled."""
+    """Their multiply runs as fidelity phases: no exact product warning, and
+    fidelity changes the answer."""
     torch.manual_seed(0)
     a, b = torch.randn(TILE), torch.randn(TILE)
     with warnings.catch_warnings(record=True) as caught:

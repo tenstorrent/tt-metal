@@ -190,10 +190,10 @@ L1Support · storage           decides WHAT: bytes↔values, and what a register
 `build_chain` produces `Step`s — a name, a closure, and declared reads/writes:
 
 ```
-0. l1_to_srcA(in0)       reads=['in0']           writes=['srcA']
-1. l1_to_srcB(in1)       reads=['in1']           writes=['srcB']
-2. eltwise:elwmul        reads=['srcA','srcB']   writes=['dest']
-3. dest_to_l1(out)       reads=['dest']          writes=['out']
+0. l1_to_srcA(in0)   reads=(In(0),)                  writes=(Reg.SRC_A,)
+1. l1_to_srcB(in1)   reads=(In(1),)                  writes=(Reg.SRC_B,)
+2. eltwise:elwmul    reads=(Reg.SRC_A, Reg.SRC_B)    writes=(Reg.DEST,)
+3. dest_to_l1(out)   reads=(Reg.DEST,)               writes=(Reg.OUT,)
 ```
 
 Steps 0, 1 and 3 call blocks; step 2 is the operation's own arithmetic. Nothing
@@ -258,25 +258,25 @@ class MyOpGolden(Golden):
     def build_chain(self, cfg: OpConfig) -> Chain:
         return (
             Chain([self.l1_to_srcA(cfg, source=self.source(0), index=0)])
-            .then(self.src_to_dest(cfg, self.apply, reads=("srcA",)))
-            .then(self.dest_to_l1(cfg, into="out"))
+            .then(self.src_to_dest(cfg, self.apply, reads=(Reg.SRC_A,)))
+            .then(self.dest_to_l1(cfg, into=Reg.OUT))
         )
 
     def apply(self, regs: Registers) -> torch.Tensor:
-        return regs["srcA"].abs()      # your maths, on register-precision values
+        return regs[Reg.SRC_A].abs()   # your maths, on register-precision values
 ```
 
-Then one factory, beside the others in
-[`operations/arch.py`](operations/arch.py):
+Then three rows in [`operations/arch.py`](operations/arch.py), no new function:
 
 ```python
-def get_my_op_golden(arch, *args, **kwargs):
-    return MyOpGolden(*args, arch=arch, **kwargs)
+Op.MyOp: MyOpGolden,                   # _PIPELINES
+Op.MyOp: (ChipArchitecture.QUASAR,),   # _VALIDATED_ON
+Op.MyOp: (),                           # OPERATION_ARGUMENTS
 ```
 
-It works on every architecture at once. Refuse there any that the op has not
-actually been checked on, by adding a row to `_VALIDATED_ON` the way
-`Op.EltwiseBinaryReuseDest` has one.
+The pipeline would run on any architecture, so `get_golden` refuses until
+`_VALIDATED_ON` names one. List only the architectures you actually checked,
+the way `Op.EltwiseBinaryReuseDest` names Quasar.
 
 No subclass: the architecture is an argument, so there is nothing for one to
 add. If your op multiplies, ask `self.blocks.fpu_*` for the phases and the operand
@@ -290,7 +290,7 @@ Three things to get right:
 2. **Accumulate with `accumulate=True`, not by summing yourself.** Rounding
    happens on every Dest write; accumulating at full precision and rounding
    once models an accumulator the hardware does not have.
-3. **Read operands from the registers, not the stimuli.** `regs["srcA"]` is
+3. **Read operands from the registers, not the stimuli.** `regs[Reg.SRC_A]` is
    already at src-register precision. Reaching back to the input tensor skips
    the unpacker's loss, which is the entire point of the model.
 
