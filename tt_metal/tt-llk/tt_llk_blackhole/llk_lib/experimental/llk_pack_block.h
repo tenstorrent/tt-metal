@@ -9,7 +9,6 @@
 #include "ckernel.h"
 #include "ckernel_globals.h"
 #include "ckernel_ops.h"
-#include "ckernel_template.h"
 #include "hal/mop.h"
 #include "hal/nop.h"
 #include "hal/pack.h"
