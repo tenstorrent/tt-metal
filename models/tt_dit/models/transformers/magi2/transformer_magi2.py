@@ -496,7 +496,7 @@ class CoreMultiHeadMoE(Module):
     def _expk_weights(self) -> tuple[ttnn.Tensor, ttnn.Tensor]:
         """The expert kernel's gate / up (interleaved, hidden-blocked) and down weights (expert_kernel.prepare_weights),
         made once."""
-        if self._expk_w is not None and self._expk_w[0].shape[-1] != 64 * expert_kernel.CFG["nb"]:
+        if self._expk_w is not None and self._expk_w[0].shape[-1] != 64 * expert_kernel.cfg()["nb"]:
             for t in self._expk_w:  # made for another hidden block size
                 ttnn.deallocate(t)
             self._expk_w = None

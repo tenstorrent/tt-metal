@@ -44,6 +44,15 @@ CFG = {
     "stamp": 0,  # 1: per-core wall-clock stamps into LAST_STAMP [ncores, 16] uint32 (timing tests)
 }
 
+# a35: the faster kernel configuration as one switch (pass A/B name "expkfast"), default off: its values override CFG
+FAST = {"on": os.environ.get("MAGI2_EXPK_FAST", "0") == "1", "cfg": {}}
+
+
+def cfg() -> dict:
+    """The kernel configuration in effect: CFG, with FAST["cfg"] on top when FAST is on."""
+    return {**CFG, **FAST["cfg"]} if FAST["on"] else CFG
+
+
 _PROGRAMS: dict[tuple, tuple] = {}
 LAST_STAMP: list = []  # [stamp tensor] of the last routed_experts call with CFG["stamp"]
 CB_STAMP = 9
@@ -59,7 +68,7 @@ def prepare_weights(w_gate: ttnn.Tensor, w_up: ttnn.Tensor, w_down_t: ttnn.Tenso
     """Row-major [.., groups * d, inter] gate / up / down-transposed weights (per device) -> the kernel's layout:
     gu TILE [groups * J * d, 2 * nb * 32]: row tile (g * J + j) * (d / 32) + k, column tiles gate, up of hidden tile
     j * nb + 0, then of j * nb + 1, ...; dn TILE [groups * inter, d] (down, hidden rows)."""
-    nb = nb or CFG["nb"]
+    nb = nb or cfg()["nb"]
     ht = inter // TILE
     assert ht % nb == 0 and nb % 2 == 0, (inter, nb)
     j = ht // nb
@@ -80,7 +89,8 @@ def routed_experts(x_rm: ttnn.Tensor, x_row_index: ttnn.Tensor, counts: ttnn.Ten
     row-major, gu / dn from prepare_weights -> y [groups * n, d] bf16 row-major in DRAM (region g at g * n)."""
     d = x_rm.shape[-1]
     inter = dn.shape[0] // groups
-    nb, mt_max, xrows, wcost, il = gu.shape[-1] // (2 * TILE), CFG["mt"], CFG["xrows"], CFG["wcost"], CFG["il"]
+    c = cfg()
+    nb, mt_max, xrows, wcost, il = gu.shape[-1] // (2 * TILE), c["mt"], c["xrows"], c["wcost"], c["il"]
     assert x_rm.dtype == ttnn.bfloat16 and x_rm.layout == ttnn.ROW_MAJOR_LAYOUT, (x_rm.dtype, x_rm.layout)
     assert gu.dtype == ttnn.bfloat16 and dn.dtype == ttnn.bfloat16
     assert d % TILE == 0 and inter % (TILE * nb) == 0
@@ -88,16 +98,16 @@ def routed_experts(x_rm: ttnn.Tensor, x_row_index: ttnn.Tensor, counts: ttnn.Ten
     y = ttnn.allocate_tensor_on_device(ttnn.Shape([groups * n, d]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, device,
                                        ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
     stamp = None
-    if CFG["stamp"]:
+    if c["stamp"]:
         grid = device.compute_with_storage_grid_size()
         stamp = ttnn.allocate_tensor_on_device(ttnn.Shape([grid.x * grid.y, STAMP_WORDS]), ttnn.uint32,
                                                ttnn.ROW_MAJOR_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
         LAST_STAMP[:] = [stamp]
     io = [x_rm, x_row_index, counts, gu, dn] + ([stamp] if stamp is not None else []) + [y]
     # The accessors' compile-time args depend on each tensor's memory config: part of the key and the program hash
-    key = (id(device), groups, n, d, inter, nb, mt_max, x_rm.shape[0], xrows, wcost, il, CFG["noact"], CFG["diag"],
-           CFG["stamp"], CFG["act"], CFG["rowmop"], CFG["wbuf"], _layouts(io))  # fmt: skip
-    kernels, cbs, phash = _PROGRAMS.get(key) or _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il)
+    key = (id(device), groups, n, d, inter, nb, mt_max, x_rm.shape[0], xrows, wcost, il, c["noact"], c["diag"],
+           c["stamp"], c["act"], c["rowmop"], c["wbuf"], _layouts(io))  # fmt: skip
+    kernels, cbs, phash = _PROGRAMS.get(key) or _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il, c)
     kernels[0].common_runtime_args = [t.buffer_address() for t in io[:5]]
     kernels[1].common_runtime_args = [y.buffer_address()] + ([stamp.buffer_address()] if stamp is not None else [])
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
@@ -336,7 +346,7 @@ def combine_idx(y: ttnn.Tensor, wl: ttnn.Tensor, tables, slots: int) -> ttnn.Ten
     return ttnn.generic_op(io, program)
 
 
-def _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il):
+def _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il, c):
     x_rm, x_row_index, counts, gu, dn = io[:5]
     y = io[-1]
     stamp = io[5] if len(io) == 7 else None
@@ -349,8 +359,8 @@ def _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il):
     defines = [
         ("EX_G", str(groups)), ("EX_N", str(n)), ("EX_DT", str(dt)), ("EX_NB", str(nb)), ("EX_J", str(ht // nb)),
         ("EX_MTMAX", str(mt_max)), ("EX_NCORES", str(ncores)), ("EX_GRID_Y", str(grid.y)),
-        ("EX_PLAN_CAP", str(plan_cap)), ("EX_IDX_BYTES", str(groups * n * 4)), ("EX_WCOST", str(wcost)), ("EX_IL", str(il)), ("EX_NOACT", str(CFG["noact"])),
-        ("EX_XN", str(x_rm.shape[0])), ("EX_DIAG", str(CFG["diag"])), ("EX_ACTFN", str(CFG["act"])), ("EX_ROWMOP", str(CFG["rowmop"])), ("EX_STAMP", "1" if stamp is not None else "0"),
+        ("EX_PLAN_CAP", str(plan_cap)), ("EX_IDX_BYTES", str(groups * n * 4)), ("EX_WCOST", str(wcost)), ("EX_IL", str(il)), ("EX_NOACT", str(c["noact"])),
+        ("EX_XN", str(x_rm.shape[0])), ("EX_DIAG", str(c["diag"])), ("EX_ACTFN", str(c["act"])), ("EX_ROWMOP", str(c["rowmop"])), ("EX_STAMP", "1" if stamp is not None else "0"),
     ]  # fmt: skip
 
     def cb(index, pages, dtype, page):
@@ -366,8 +376,8 @@ def _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il):
     gu_tiles, dn_tiles = dt * 2 * nb, nb * dt
     cbs = [
         cb(CB_XRM, xrows * dt, ttnn.bfloat16, BF16_TILE),
-        cb(CB_GU, CFG["wbuf"] * gu_tiles, ttnn.bfloat16, BF16_TILE),
-        cb(CB_DN, CFG["wbuf"] * dn_tiles, ttnn.bfloat16, BF16_TILE),
+        cb(CB_GU, c["wbuf"] * gu_tiles, ttnn.bfloat16, BF16_TILE),
+        cb(CB_DN, c["wbuf"] * dn_tiles, ttnn.bfloat16, BF16_TILE),
         cb(CB_X, mt_max * dt, ttnn.bfloat16, BF16_TILE),
         cb(CB_H, (2 if il else 1) * mt_max * nb, ttnn.bfloat16, BF16_TILE),
         cb(CB_PART, mt_max * dt, ttnn.float32, F32_TILE),

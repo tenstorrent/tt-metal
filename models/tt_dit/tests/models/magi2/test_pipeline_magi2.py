@@ -340,6 +340,10 @@ def test_preview_pass_time(mesh_device):
                 m._drop_fused()
 
         switches["expk"] = (_set_expk, lambda: [tm_mod.EXPERT_KERNEL["on"], tm_mod.COMBINE_KERNEL["on"]])
+        from models.tt_dit.models.transformers.magi2 import expert_kernel as expk_mod
+
+        # a35: the expert kernel's faster configuration (expert_kernel.FAST) off vs on
+        switches["expkfast"] = (lambda on: expk_mod.FAST.update(on=on), lambda: [expk_mod.FAST["on"], expk_mod.cfg()])
         switches["combk"] = (lambda on: tm_mod.COMBINE_KERNEL.update(on=on), lambda: tm_mod.COMBINE_KERNEL["on"])
         # routing index as kernels (bit-identical; a24): off vs on, the expert / combine kernels on
         switches["expidx"] = (lambda on: tm_mod.EXPIDX.update(on=on), lambda: tm_mod.EXPIDX["on"])
