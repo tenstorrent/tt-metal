@@ -2845,6 +2845,23 @@ def test_a42_dm(mesh_device):
         results[name] = r
         logger.info(f"A42 {name}: {r}")
 
+    # sl1: the streams in L1 (interleaved) vs DRAM: post (+ stats) and the pre mix reading them
+    from models.tt_dit.models.transformers.magi2 import mhc_mix as mix_mod
+    from models.tt_dit.models.transformers.magi2.mhc_stats import mhc_post_stats as mps1
+
+    for rows in (928, 1888):
+        xd = dev(torch.randn(rows, n4 * c, generator=gen))
+        xl = ttnn.to_memory_config(xd, ttnn.L1_MEMORY_CONFIG)
+        ys1 = dev(torch.randn(rows, c, generator=gen) * 4)
+        r41 = dev(torch.rand(rows, 16, generator=gen) ** 3 - 0.1)
+        hp1 = dev(torch.rand(rows, 24, generator=gen) * 2)
+        ph1 = dev(torch.randn(n4 * c, 24, generator=gen) / 100, ttnn.float32)
+        cmp(f"sl1_post[{rows}]",
+            lambda: mps1(xl, r41, ys1, hp1, ph1, post_off=n4, n=n4, defer=True, out_mem=ttnn.L1_MEMORY_CONFIG)[0],
+            lambda: mps1(xd, r41, ys1, hp1, ph1, post_off=n4, n=n4, defer=True)[0], time_ref=True)  # fmt: skip
+        cmp(f"sl1_premix[{rows}]", lambda: mix_mod.mhc_mix(xl, hp1, n4, n_out=1, mode=0),
+            lambda: mix_mod.mhc_mix(xd, hp1, n4, n_out=1, mode=0), time_ref=True)  # fmt: skip
+        ttnn.deallocate(xl)
     # qk_norm_rope timing diagnostics (928 rows, 6 heads; wrong results)
     def raw4(a, dtype):
         return ttnn.from_torch(a, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=mesh_device,
