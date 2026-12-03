@@ -71,6 +71,11 @@ returns 137.
 - **A rank never outlives its daemon**: if the daemon that started it dies, the rank gets SIGTERM, then SIGKILL the
   stop grace later.
 - **Ctrl-C at mpirun** is still prterun's kill (SIGTERM, then SIGKILL 250 ms later). Only tt-run makes it graceful.
+- **A RoCE rank checks its host first**: with an RDMA transport in `UCX_TLS` (tt-run `--transport roce`), the wrapper
+  checks this host for an ACTIVE RDMA port with its own verbs device in `/dev/infiniband`, and for UCX
+  (`libucp.so.0`), before the program starts. tt-run checks only the launch host; a host without them stops the job
+  with `[rank R] --transport roce: no ACTIVE RDMA port with its verbs device (/dev/infiniband) on this host (on HOST,
+  pid P); stopping the job (exit 1)` instead of a failure inside MPI_Init.
 - **A UCX rank gets its locked-memory limit**: with `UCX_TLS` set (tt-run `--transport roce`), the rank's soft
   `RLIMIT_MEMLOCK` is raised to the hard one, since RDMA buffers are registered in locked memory and Slurm hands ranks
   the submitting shell's soft limit (often 8 MB).

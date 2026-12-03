@@ -1,0 +1,5 @@
+#!/bin/bash
+# A launch agent standing in for ssh (PRRTE calls it as: <agent> <host> <prted command line...>): it runs the "remote"
+# host's daemon here, on a host without RDMA, so the remote host has no RDMA device (check_remote_host_without_rdma.sh).
+host="$1"; shift
+exec bash -c "$*"

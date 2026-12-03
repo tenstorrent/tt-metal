@@ -19,6 +19,10 @@ The transports:
 tt-run's own transport logic (the `--transport` resolution, the launch line, the rank environment) is unit-tested in
 tt-run's `test_ttrun.py` (`TestRoceTransport`).
 
+`check_remote_host_without_rdma.sh` covers a remote host without RDMA under `--transport roce`: the host is this one,
+reached through `agents/ssh_no_rdma` (a stand-in for ssh), and each rank's tt-run-rank must stop the job at once,
+naming the host and the missing RDMA device. It runs in the CPU-only lane, whose hosts have no RDMA.
+
 ## Running them
 
 One host (`-np 3` for layer 1; the rank binding gives layer 2 its two ranks):

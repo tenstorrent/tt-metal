@@ -363,7 +363,12 @@ if(ENABLE_DISTRIBUTED)
     endif()
     add_executable(tt-run-rank)
     target_sources(tt-run-rank PRIVATE src/tt_run_rank.cpp)
-    target_link_libraries(tt-run-rank PRIVATE Threads::Threads) # the guard's stderr drain
+    target_link_libraries(
+        tt-run-rank
+        PRIVATE
+            Threads::Threads
+            ${CMAKE_DL_LIBS}
+    ) # the guard's stderr drain; UCX check
     set_target_properties(
         tt-run-rank
         PROPERTIES

@@ -55,6 +55,7 @@
 #include <thread>
 #include <vector>
 
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <glob.h>
 #include <pthread.h>
@@ -698,6 +699,64 @@ void read_words(int fd, std::string& said, pid_t child) {
     }
 }
 
+std::string first_line(const std::string& path) {
+    std::string line;
+    if (FILE* f = std::fopen(path.c_str(), "r")) {
+        char buf[256] = {};
+        if (std::fgets(buf, sizeof buf, f) != nullptr) {
+            line = buf;
+            line.erase(line.find_last_not_of(" \r\n") + 1);
+        }
+        std::fclose(f);
+    }
+    return line;
+}
+
+// Why this host cannot run a RoCE rank (empty when it can, or when the rank is not on RDMA). tt-run checks only the
+// launch host; this runs on every host before the program starts, so a host without RDMA or UCX stops the job with its
+// name instead of failing in MPI_Init. The checks are tt-run's RoceTransport.detect_nic plus loading UCX.
+std::string roce_unavailable() {
+    const char* tls = std::getenv("UCX_TLS");
+    bool rdma = false;
+    for (std::string rest = tls != nullptr ? tls : ""; !rest.empty() && rest[0] != '^';) {
+        const std::string t = rest.substr(0, rest.find(','));
+        rdma = rdma || t == "ib" || t.starts_with("rc") || t.starts_with("ud") || t.starts_with("dc");
+        rest = rest.find(',') == std::string::npos ? "" : rest.substr(rest.find(',') + 1);
+    }
+    if (!rdma) {
+        return "";
+    }
+    std::vector<std::string> exposed;  // the NICs whose verbs device is in /dev/infiniband
+    glob_t verbs{};
+    if (::glob("/dev/infiniband/uverbs*", 0, nullptr, &verbs) == 0) {
+        for (size_t i = 0; i < verbs.gl_pathc; ++i) {
+            const std::string node = verbs.gl_pathv[i];
+            exposed.push_back(first_line("/sys/class/infiniband_verbs/" + node.substr(node.rfind('/') + 1) + "/ibdev"));
+        }
+    }
+    ::globfree(&verbs);
+    bool usable = false;
+    glob_t ports{};
+    if (::glob("/sys/class/infiniband/*/ports/*/state", 0, nullptr, &ports) == 0) {
+        for (size_t i = 0; i < ports.gl_pathc && !usable; ++i) {
+            const std::string state = ports.gl_pathv[i];
+            constexpr size_t kAt = sizeof("/sys/class/infiniband/") - 1;
+            const std::string nic = state.substr(kAt, state.find('/', kAt) - kAt);
+            usable = first_line(state).find("ACTIVE") != std::string::npos &&
+                     std::find(exposed.begin(), exposed.end(), nic) != exposed.end();
+        }
+    }
+    ::globfree(&ports);
+    if (!usable) {
+        return "no ACTIVE RDMA port with its verbs device (/dev/infiniband) on this host";
+    }
+    if (::dlopen("libucp.so.0", RTLD_LAZY | RTLD_LOCAL) == nullptr) {
+        const char* why = ::dlerror();
+        return std::string("UCX cannot be loaded on this host (") + (why != nullptr ? why : "libucp.so.0") + ")";
+    }
+    return "";
+}
+
 void disconnect() {
 #ifdef TT_RUN_RANK_HAS_PMIX
     if (g_job.tool) {
@@ -788,6 +847,13 @@ int main(int argc, char** argv) {
         if (struct rlimit lim{}; std::getenv("UCX_TLS") != nullptr && ::getrlimit(RLIMIT_MEMLOCK, &lim) == 0) {
             lim.rlim_cur = lim.rlim_max;
             ::setrlimit(RLIMIT_MEMLOCK, &lim);
+        }
+        if (const std::string why = roce_unavailable(); !why.empty()) {
+            const std::string line = "failed 1 --transport roce: " + why + "\n";
+            if (status_pipe[1] < 0 || ::write(status_pipe[1], line.data(), line.size()) < 0) {
+                std::fprintf(stderr, "tt-run-rank: %s", line.c_str() + 9);
+            }
+            ::_exit(1);
         }
         // Without O_CLOEXEC, so the program inherits them; never a variable inherited from outside, pointing at
         // nothing.
