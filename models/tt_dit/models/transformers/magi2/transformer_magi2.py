@@ -2332,7 +2332,7 @@ class PreviewLayer(Module):
                     s_new, ss, p = mhc_post_stats(s, h_res, y, hp, phi_f, post_off=n, n=n, fma=fma,
                                                   gather=self.layout.tp_gather_cols if fin else None,
                                                   direct=COLSPLIT["direct"], pair=pair, defer=defer,
-                                                  deep=deep)  # fmt: skip
+                                                  deep=deep, v3ss=bool(a36k.A36["postv3ss"]))  # fmt: skip
                     shape_key = (tuple(s.padded_shape), fma) + ((pair,) if pair in ("v2", "v3") else
                                                                 ("pair",) if pair else ())  # fmt: skip
                     if shape_key not in _POST_CHECKED:  # once per shape: the new streams bitwise as mhc_mix's mode 0
@@ -2349,6 +2349,22 @@ class PreviewLayer(Module):
                             else:
                                 LAYERFUSE["post"] = False
                             return ref
+                    v3ss_key = shape_key + ("v3ss", defer, bool(fin))
+                    if pair == "v3" and a36k.A36["postv3ss"] and v3ss_key not in _POST_CHECKED:
+                        # a42: the SFPI sum of squares' statistics bitwise as the tile-call ones (once per shape)
+                        _, ss2, p2 = mhc_post_stats(s, h_res, y, hp, phi_f, post_off=n, n=n, fma=fma,
+                                                    gather=self.layout.tp_gather_cols if fin else None,
+                                                    direct=COLSPLIT["direct"], pair=pair, defer=defer, deep=deep,
+                                                    v3ss=False)  # fmt: skip
+                        if defer:
+                            same = a36k.bitwise(ss.part, ss2.part)
+                        else:
+                            same = a36k.bitwise(ss, ss2) and a36k.bitwise(p, p2)
+                        _POST_CHECKED[v3ss_key] = same
+                        logger.info(f"a42 postv3ss self-check {v3ss_key}: statistics bitwise {same}")
+                        if not same:
+                            a36k.A36["postv3ss"] = False
+                            ss, p = ss2, p2
                     if local and not fin:
                         ss, p = self.layout.tp_sum(ss), self.layout.tp_sum(p)
                     layer._stats = (s_new, phi, ss, p)

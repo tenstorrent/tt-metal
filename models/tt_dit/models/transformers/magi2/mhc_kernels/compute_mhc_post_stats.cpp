@@ -282,6 +282,28 @@ void kernel_main() {
         cbp.reserve_back(1 + WT);
         pack_reconfig_data_format(CB_OUT, CB_PART);
         tile_regs_acquire();
+#if MHC_V3 && MHC_V3SS
+        // a42: the sum of squares as SFPI passes over 7 + 7 + 2 tiles in dest (same order and roundings)
+        static_assert(KC == 16, "MHC_V3SS: 16 tiles per unit");
+        copy_init(CB_SN);
+        for (uint32_t k = 0; k < 7; ++k) {
+            copy_tile(CB_SN, k, 1 + k);
+        }
+        MATH((SFPU_UNARY_INIT(unused)));
+        MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, magi_ss_f7, 0, VectorMode::RC_custom)));
+        copy_init(CB_SN);
+        for (uint32_t k = 0; k < 7; ++k) {
+            copy_tile(CB_SN, 7 + k, 1 + k);
+        }
+        MATH((SFPU_UNARY_INIT(unused)));
+        MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, magi_ss_m7, 0, VectorMode::RC_custom)));
+        copy_init(CB_SN);
+        for (uint32_t k = 0; k < 2; ++k) {
+            copy_tile(CB_SN, 14 + k, 1 + k);
+        }
+        MATH((SFPU_UNARY_INIT(unused)));
+        MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, magi_ss_m2, 0, VectorMode::RC_custom)));
+#else
         for (uint32_t k = 0; k < KC; ++k) {
             copy_init(CB_SN);
             copy_tile(CB_SN, k, D_X);
@@ -293,6 +315,7 @@ void kernel_main() {
                 addcmul_tile<DataFormat::Float32>(D_ACC, D_X, D_X, D_ACC, ONE);
             }
         }
+#endif
         tile_regs_commit();
         tile_regs_wait();
         pack_tile<true>(D_ACC, CB_PART, 0);

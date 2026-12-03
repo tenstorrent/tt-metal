@@ -52,5 +52,35 @@ inline void magi_post_v3_pair() {
     }
 }
 
+// The unit's sum of squares (compute_mhc_stats.cpp's order: acc = x_0 * x_0, then acc + x_k * x_k one tile after the
+// other; squares of bf16 values are exact, so each step rounds once as addcmul): acc in dest slot 0, the next
+// COUNT tiles in slots 1 .. COUNT. FIRST: acc starts as slot 1's square.
+template <int COUNT, bool FIRST>
+inline void magi_post_v3_sumsq() {
+    constexpr int PT = 32;
+#pragma GCC unroll 1
+    for (int p = 0; p < PT; p++) {
+        sfpi::vFloat x = sfpi::dst_reg[PT + p];
+        sfpi::vFloat acc;
+        if constexpr (FIRST) {
+            acc = x * x;
+        } else {
+            acc = sfpi::dst_reg[p];
+            acc = acc + x * x;
+        }
+#pragma GCC unroll 7
+        for (int i = 2; i <= COUNT; i++) {
+            x = sfpi::dst_reg[i * PT + p];
+            acc = acc + x * x;
+        }
+        sfpi::dst_reg[p] = acc;
+    }
+}
+
+// fixed-count wrappers (the SFPU call macros take a plain function name): 16 tiles = 7 + 7 + 2
+inline void magi_ss_f7() { magi_post_v3_sumsq<7, true>(); }
+inline void magi_ss_m7() { magi_post_v3_sumsq<7, false>(); }
+inline void magi_ss_m2() { magi_post_v3_sumsq<2, false>(); }
+
 }  // namespace ckernel::sfpu
 #endif  // TRISC_MATH

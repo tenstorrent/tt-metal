@@ -50,7 +50,8 @@ NEW_SET = ("nrs", "hsk", "skq", "rtw", "emb", "rte", "fincoef", "coef3")
 # postdeep: mhc_post_stats' stream / y CBs two units deep (reads overlap the stats phase; data movement only)
 # presk: the pre mix and the Sinkhorn kernel (hsk) as one op on disjoint cores (mhc_mix.mhc_mix_sk); bit-identical
 # prev3: the pre mix as one SFPI pass per column tile from a compact coefficient tile (mhc_mix mode 4); bit-identical
-A42_SET = ("postv3", "postdeep", "presk", "prev3")
+# postv3ss: with postv3, the stats' sum of squares as SFPI passes over 7 + 7 + 2 tiles (same order; bit-identical)
+A42_SET = ("postv3", "postdeep", "presk", "prev3", "postv3ss")
 _A42 = os.environ.get("MAGI2_A42", "0") == "1"
 A36 = {k: os.environ.get(f"MAGI2_A36_{k.upper()}",
                          "1" if (_ALL and k in ALL_SET + NEW_SET) or (_A42 and k in A42_SET) else "0") == "1"

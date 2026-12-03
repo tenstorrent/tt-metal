@@ -2869,6 +2869,9 @@ def test_a42_kernels(mesh_device):
             cmp(f"postv3[{rows},w{wcols}]", lambda: post(pair="v3"), lambda: post())
             cmp(f"postdeep[{rows},w{wcols}]", lambda: post(deep=True), lambda: post(), time_ref=False)
             cmp(f"postv3deep[{rows},w{wcols}]", lambda: post(pair="v3", deep=True), lambda: post(), time_ref=False)
+            cmp(f"postv3ss[{rows},w{wcols}]", lambda: post(pair="v3", v3ss=True), lambda: post(), time_ref=False)
+            cmp(f"postv3ssdeep[{rows},w{wcols}]", lambda: post(pair="v3", v3ss=True, deep=True), lambda: post(),
+                time_ref=False)  # fmt: skip
             if wcols == 24:  # the mix alone (reference timings: the pre mix, the post mix without stats)
                 hpre = dev(torch.rand(rows, 24, generator=gen) * 2)
                 results[f"premix_ms[{rows}]"] = _traced_ms(mesh_device, lambda: mix_mod.mhc_mix(xs, hpre, n4, n_out=1))

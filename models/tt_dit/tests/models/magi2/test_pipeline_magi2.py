@@ -478,7 +478,7 @@ def test_preview_pass_time(mesh_device):
                        ("postv2", "postv2"), ("router4", "router4"), ("nrs", "nrs"), ("hsk", "hsk"),
                        ("skq", "skq"), ("pmss", "pmss"), ("rtw", "rtw"), ("emb", "emb"),
                        ("rte", "rte"), ("fincoef", "fincoef"), ("coef3", "coef3"),
-                       ("postv3", "postv3"), ("postdeep", "postdeep"), ("presk", "presk"), ("prev3", "prev3")):  # fmt: skip
+                       ("postv3", "postv3"), ("postdeep", "postdeep"), ("presk", "presk"), ("prev3", "prev3"), ("postv3ss", "postv3ss")):  # fmt: skip
             switches[sw] = (lambda on, nm=nm: _a36([nm], on), a36_state)
         # "a42": a42's whole set (A42_SET) vs none
         switches["a42"] = (lambda on: _a36(list(a36_mod.A42_SET), on), a36_state)

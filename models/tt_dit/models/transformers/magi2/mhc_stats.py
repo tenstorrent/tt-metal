@@ -178,7 +178,8 @@ def _finish(part: ttnn.Tensor, ss: ttnn.Tensor, p: ttnn.Tensor, rt: int, nq: int
 
 def mhc_post_stats(s: ttnn.Tensor, h_res: ttnn.Tensor, y: ttnn.Tensor, post: ttnn.Tensor, phi: ttnn.Tensor, *,
                    post_off: int, n: int = 4, fma: bool = False, gather=None, direct: int = 0,
-                   pair: bool = False, defer: bool = False, deep: bool = False) -> tuple:  # fmt: skip
+                   pair: bool = False, defer: bool = False, deep: bool = False,
+                   v3ss: bool = False) -> tuple:  # fmt: skip
     """The mHC post mix s'_o = sum_i h_res[o, i] s_i + h_post[o] y (as mhc_mix(s, h_res, n, y=y, post=post, n_out=n,
     post_off=post_off), bit-identical) and mhc_stats(s', phi), the new streams read once. `fma`: the mix terms as
     mhc_mix mode 3 (one SFPU addcmul per term after the first; bit-identical by construction). `pair` (a36, n = 4):
@@ -232,11 +233,15 @@ def mhc_post_stats(s: ttnn.Tensor, h_res: ttnn.Tensor, y: ttnn.Tensor, post: ttn
         key += ("v3",)
     if deep:
         key += ("deep",)
+    v3ss = bool(v3ss) and v3 and kc == 16  # a42: the sum of squares as SFPI passes too (16 tiles per unit)
+    if v3ss:
+        key += ("v3ss",)
     hit = _PROGRAMS.get(key)
     if hit is None:
         _, cores = _plan(nq * j, grid)
         wd = [("MHC_GRID_Y", str(grid.y))] + ([("MHC_V2", "1")] if v2 else []) + ([("MHC_V3", "1")] if v3 else [])
-        cwd = wd + [("MHC_FMA", str(int(bool(fma)))), ("MHC_PAIR", str(int(pair)))]
+        cwd = wd + [("MHC_FMA", str(int(bool(fma)))), ("MHC_PAIR", str(int(pair)))] + (
+            [("MHC_V3SS", "1")] if v3ss else [])
         n_coef = n * n + n
         cbs = [_cb(CB_X, depth * n, ttnn.bfloat16, BF16_TILE, cores),
                _cb(CB_Y, depth, ttnn.bfloat16, BF16_TILE, cores),
