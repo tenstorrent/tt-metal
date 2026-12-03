@@ -1,0 +1,38 @@
+RULE-EXT for task #1226 (the chained-LightX2V pick over 16 clips and on a second start picture), written 04:33 PST 2026-12-03,
+before any clip of this task was rendered or opened. RULE.txt and RULE-TONE.txt of
+/home/smarton/fasth3/private/lx-chain-runaway are not changed; this is read beside them.
+
+The pick: task #1205's arm mlev085 (on each fed-back start picture: match luma mean, spread and saturation to the stream's
+first picture, then level detail to 0.85 of the first picture's, sigma 3; only the picture that conditions the model is
+treated, the frame-0 pin stays the picture as the client sent it).
+
+Chains (blx04 broker, task #1205's driver copied, LightX2V 4 forwards on base H3, H3_SOL_ATTN=0, MINIMAX_H3_LOWRES_STEPS=0,
+10 s, 1344x768, ltx-rt head 51a4e808fa4c, each next start frame the way a client gets it: frame-0 pin, x264 veryfast crf 17,
+last frame grabbed with ffmpeg's default colour conversion, which loses about 1.3 grey levels of mean luma a hop, task #1216):
+  A. ex4 (hedgehog), the pick, clips 9-16 continuing task #1205's clips 1-8, seeds 52-59.
+  B. second start picture: ex6 of /home/smarton/chat-int/deploy/monitor/mode_matrix_inputs (live action, outdoor daylight, a
+     woman sitting on a rock beside a yak; the alley picture with the sitting person is not in that folder), as served,
+     8 clips, seeds 44-51.
+  C. the same picture with the pick, 8 clips, same seeds (its clip 1 is B's clip 1).
+  D. only if A passes 1.6: target 0.80 on ex4, 16 clips.
+
+Measure: D = variance of the 4-neighbour Laplacian of the grey frame at 672x384 (tt-project/t1215/stat8.py), on each clip's
+last frame of the client export, as a share of the chain's own first start picture's (ex4/first.jpg for A and D,
+ex6/first.jpg for B and C). Tone by tt-project/t1220/tone1220.py against the same first picture.
+
+1. LEVEL OVER N CLIPS (N = 16 for A and D, 8 for C): the last clip's D is within 0.8 .. 1.25 of clip 1's D, and no clip's D
+   is above 1.6.
+2. TONE: RULE-TONE.txt clause (g), from clip 1's last frame to the last clip's last frame (luma mean within 8 levels,
+   spread within 10%, saturation within 10%, shares under 24 and over 232 within 3 points each). Luma mean is given raw and
+   net of the grab (plus 1.3 levels a hop: clip k's last frame has k-1 hops behind it); (g)'s 8 levels are read on the raw
+   figure, the net figure is given beside it.
+3. VISIBLY SOFT: by my look at the stills (whole frame and 1:1 crops) of clips 8, 12 and 16 of A, clips 1 and 8 of B and C,
+   and both sides of each join. First pass: the mean D over frames 0-24 of each clip (fold1220.py's first25); a clip under
+   0.8 there, or a middle-frame D under 0.8 (RULE.txt d), is looked at before anything is said of it.
+4. JOINS: RULE.txt (f) for the stream as rendered (the pin is the picture as sent): the change across each join is not over
+   1.5 x the as-served chain's median join change on the same picture (ex4: the limit 2.01 of task #1215; ex6: B's median).
+5. On the second picture the as-served row B is the control: if B does not run away there (last D under 1.25 x clip 1's and
+   no clip over 1.6), the pick has nothing to remedy on it and C is read only for harm (soft, tone, joins).
+
+HOLDS = A passes 1, 2, 3 and 4, and C passes 1, 2, 3 and 4. A miss is reported with its numbers, never rounded into a pass.
+The proposal goes to sulphur only if both hold. This rule is not rewritten after a clip is opened.
