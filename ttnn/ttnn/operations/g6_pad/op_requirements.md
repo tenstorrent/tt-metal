@@ -136,3 +136,18 @@ No SUPPORTED change.
 **Done when**: the two value tests pass; the other five either pass or are listed in the changelog with the assertion that makes them unsatisfiable for a replacement op; `test_g6_pad_ttnn_calls.py` covers the two value forms; golden suite and unit tests of `g6_pad` pass; no fallback, no call of `ttnn.pad(`.
 
 **Outcome**: no op change was needed. With the shim, g6_pad answers all 15 calls of the 7 tests, and every output equals torch (bfloat8_b: bit-exact against the quantised input plus the pad). None of the 7 is a g6_pad correctness bug. Each one fails on an assertion about native's own output or native's program-cache routing, so a replacement op cannot pass it; changelog Refinement 9 lists each test and its assertion. g6_pad keeps one program-cache entry per distinct program and hits it on the second call (`test_g6_pad_r9_failing_ttnn_forms`).
+
+
+### [ ] Refinement 10 — make the 6 ttnn tests pass that still fail with g6_pad (they pin ttnn.pad's own behaviour)
+
+**Type**: debug
+
+**Goal**: with `g6_pad` switched in for `ttnn.pad`, ttnn's own unit tests still have 6 failures (ids in `ttnn_unit_test_failures.txt`; no call is refused, `g6_pad` answers every one). The owner wants every one of them to pass, with `g6_pad` answering every call. The tests must stay unchanged. `ttnn.pad` and any other native ttnn op must not be called.
+
+**Task**: run each failing test with the shim that switches `ttnn.pad` to `g6_pad` (`tests/ttnn/unit_tests/operations/g6_pad/*shim*.py` if present, else a conftest that rebinds `ttnn.pad`) and read what its failing assertion needs. Sort them:
+1. **Output equal to what native returns, including native's own quirks** (stale values left in tile padding, a pad value packed through two bfloat16s, padded shape, memory config): make `g6_pad` return exactly the bits native returns for that call, quirk included, wherever the test compares with native's output.
+2. **Program-cache accounting and routing** (the number of program-cache entries after a call, that a second call adds none, that a forced path and the auto path share programs, that a call with an execution control such as use_multicore=False or sub_core_grids adds the entry the test expects): restructure the op's programs and its cache keys so the count the test expects comes out. Do this only where it costs no production case any speed: the A/B of the models' scenarios (`ab_stock` tests, the flagged perf case) must not get slower than stock anywhere it is faster today.
+3. **Anything that reads ttnn-internal state** (a counter, a flag or a binding that only ttnn's own implementation sets): look for a legitimate way an op can produce it; if there is none, say so in the changelog with the test id and the exact assertion.
+Do not edit the tests, do not mock or patch ttnn internals, do not call native ops to make a number come out, and do not make a production case slower to satisfy a count: where a test can only pass that way, stop and list it (test id, assertion, what it would cost in microseconds on which scenario) so that the owner can decide.
+
+**Done when**: every test in `ttnn_unit_test_failures.txt` passes with the shim, or is listed in the changelog with the assertion and the cost that blocks it; the golden suite and unit tests of `g6_pad` pass; no fallback and no call of `ttnn.pad(`; the A/B against stock shows no slower case. A new test pins each forms you changed.
