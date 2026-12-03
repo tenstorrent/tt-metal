@@ -126,9 +126,18 @@ def moe_block_enabled(model=None, moe_impl: Optional[str] = None) -> bool:
     return moe_impl_of(model, moe_impl) == BLOCK
 
 
+def moe_block_split_rows() -> bool:
+    """MOE_BLOCK_SPLIT_ROWS=1: the block's meshes open with half a row's payload, and the dispatch and the combine send
+    each row as two packets on its route (the combine's trailer with the second). Off by default. Perf (GLM-5.3 4x4
+    [RING,RING] 10240, 12-03): the combine +~240 us - its heavy ports' per-packet work doubles and becomes the bound."""
+    return os.environ.get("MOE_BLOCK_SPLIT_ROWS", "0") == "1"
+
+
 def moe_block_fabric_payload(emb_dim: int) -> int:
-    """Fabric payload bytes the block's combine needs: one row (emb_dim bf16) plus its trailer, 64-B aligned."""
-    return (2 * emb_dim + 32 + 63) // 64 * 64
+    """Fabric payload bytes the block's combine needs: one row (emb_dim bf16) plus its trailer, 64-B aligned - or half
+    a row plus the trailer with moe_block_split_rows, and never below one fp32 tile (the head's router logits packets)."""
+    row_bytes = emb_dim if moe_block_split_rows() else 2 * emb_dim
+    return max(4096, (row_bytes + 32 + 63) // 64 * 64)
 
 
 def moe_block_fabric_payload_size(model_cfg, fabric_payload: int, moe_impl: Optional[str] = None) -> int:
@@ -138,6 +147,8 @@ def moe_block_fabric_payload_size(model_cfg, fabric_payload: int, moe_impl: Opti
         return fabric_payload
     cfg = model_config_of(model_cfg)
     width = getattr(cfg, "ROUTED_EXPERT_HIDDEN_SIZE", None) or cfg.EMB_SIZE
+    if moe_block_split_rows():  # (not TtMoe's whole-token raise of the payload: the model's own and half a row)
+        fabric_payload = cfg.FABRIC_PAYLOAD_SIZE
     return max(fabric_payload, moe_block_fabric_payload(width))
 
 

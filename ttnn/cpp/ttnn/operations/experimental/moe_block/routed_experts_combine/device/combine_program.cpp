@@ -209,14 +209,27 @@ std::shared_ptr<const CombinePlan> make_combine_plan(
     const uint32_t N = mesh.topo.num_chips();
     TT_FATAL(N <= kMaxChips, "routed_experts_combine: {} chips > {}", N, kMaxChips);
     plan->row_slot = row_slot(in.row_elements);
-    // (the L1 hand-off's y writers write a row's columns at slot + column offset and its trailer at slot + row bytes:
-    // one fabric packet a row, so the payload must hold a row + 32 B, else the combine waits for trailers that never
-    // come)
-    TT_FATAL(
-        resources.fabric_max_payload_bytes() >= plan->row_slot.row_bytes + 32,
-        "routed_experts_combine: the fabric payload {} B < a row + its trailer ({} B)",
-        resources.fabric_max_payload_bytes(),
-        plan->row_slot.row_bytes + 32);
+    // (the L1 hand-off's y writers write a row's columns at slot + column offset and its trailer at slot + row bytes)
+    // Split rows: a row goes as row_pieces fabric packets on its one route, equal 64 B-multiple pieces, the trailer
+    // with the last (in order on the route, so the trailer lands last): 1 when a row + 32 B fit the payload, else the
+    // fewest that do (a mesh opened with half a row's payload: MOE_BLOCK_SPLIT_ROWS, moe_impl.py).
+    {
+        const uint32_t row_bytes = plan->row_slot.row_bytes;
+        const size_t payload = resources.fabric_max_payload_bytes();
+        uint32_t pieces = 1;
+        while (pieces <= kNumHeaders &&
+               (row_bytes % pieces != 0 || (row_bytes / pieces) % 64 != 0 || row_bytes / pieces + 32 > payload)) {
+            ++pieces;
+        }
+        TT_FATAL(
+            pieces <= kNumHeaders,
+            "routed_experts_combine: a row of {} B + its trailer does not split into <= {} pieces of the fabric payload "
+            "{} B",
+            row_bytes,
+            kNumHeaders,
+            payload);
+        plan->row_pieces = pieces;
+    }
 
     // the cores: the flat plan's free ones; the port count the ports-apart accumulators lose (combine_port_count)
     const auto grid = mesh_device.compute_with_storage_grid_size();
@@ -781,6 +794,7 @@ CombineHandles add_combine_program(
             {names::kIdleSnapshotRows, plan.credit_policy.idle_snapshot_rows},
             {names::kIdleSnapshotAgeCycles, plan.credit_policy.idle_snapshot_age_cycles},
             {names::kRowHeaderCount, kNumHeaders},
+            {names::kRowPieces, plan.row_pieces},
             {names::kRowHeaderStride, kHeaderStride},
             {names::kBarrierCallSlot, s_slot},
             {names::kYWriterWordsOffset, words_off},

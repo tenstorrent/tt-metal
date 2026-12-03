@@ -75,9 +75,12 @@ constexpr uint32_t CRED_THR = get_named_compile_time_arg_val(combine_names::kRet
 // (idle: CRED_IDLE rows, or CRED_AGE cycles old)
 constexpr uint32_t CRED_IDLE = get_named_compile_time_arg_val(combine_names::kIdleSnapshotRows),
                    CRED_AGE = get_named_compile_time_arg_val(combine_names::kIdleSnapshotAgeCycles);
-constexpr uint32_t LASTPB = row_bytes;  // the row's 32 B trailer (one fabric packet a row)
+constexpr uint32_t LASTPB = row_bytes;  // the row's 32 B trailer (sent with its last fabric packet)
 // rotating row headers: flush (and pop the sent pages) every NH
 constexpr uint32_t NH = get_named_compile_time_arg_val(combine_names::kRowHeaderCount);
+// split rows: fabric packets a row (2 when the payload holds only half a row + the trailer; the last carries it)
+constexpr uint32_t row_pieces = get_named_compile_time_arg_val(combine_names::kRowPieces);
+static_assert(row_pieces >= 1 && row_pieces <= NH, "a row's headers");
 constexpr uint32_t HSZ = get_named_compile_time_arg_val(combine_names::kRowHeaderStride);
 static_assert(sizeof(PACKET_HEADER_TYPE) <= HSZ, "header stride");
 constexpr uint32_t HW = sizeof(PACKET_HEADER_TYPE) / 4;
@@ -545,13 +548,17 @@ void kernel_main() {
         } else {
             dn = get_noc_addr(accumulator_x(home, o), accumulator_y(home, o), area + RINGS + dst * SLOT);
         }
-        constexpr uint32_t pb = row_bytes + 32;
-        auto* h = hdr_at(home, sent % NH);
-        h->to_noc_unicast_write(NocUnicastCommandHeader{dn}, pb);
-        conn.wait_for_empty_write_slot();
-        conn.send_current_slot_non_blocking(src, pb, reinterpret_cast<uint32_t>(h));
-        ++sent;
-        ++unflushed;
+        constexpr uint32_t piece_bytes = row_bytes / row_pieces;
+        for (uint32_t p = 0; p < row_pieces; ++p) {  // (the caller left room for all its headers: never a flush in
+                                                     // here - it would shift the skip-ahead mask under the caller)
+            const uint32_t packet_bytes = piece_bytes + (p + 1 == row_pieces ? 32 : 0);
+            auto* h = hdr_at(home, sent % NH);
+            h->to_noc_unicast_write(NocUnicastCommandHeader{dn + p * piece_bytes}, packet_bytes);
+            conn.wait_for_empty_write_slot();
+            conn.send_current_slot_non_blocking(src + p * piece_bytes, packet_bytes, reinterpret_cast<uint32_t>(h));
+            ++sent;
+            ++unflushed;
+        }
         used[ci] = u + 1;
         return true;
     };
@@ -569,7 +576,7 @@ void kernel_main() {
         if (lay_pend) {
             send_layouts();
         }
-        for (uint32_t j = 0; j < WIN && unflushed < NH && inj_done < n_inj; ++j) {
+        for (uint32_t j = 0; j < WIN && unflushed + row_pieces <= NH && inj_done < n_inj; ++j) {
             if (sentm >> j & 1u) {
                 continue;
             }
@@ -587,7 +594,7 @@ void kernel_main() {
                 did = true;
             }
         }
-        if (unflushed >= NH || (!did && unflushed)) {
+        if (unflushed + row_pieces > NH || (!did && unflushed)) {
             flush();
             did = true;
         }
