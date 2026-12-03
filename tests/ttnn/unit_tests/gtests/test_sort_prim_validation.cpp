@@ -75,4 +75,40 @@ TEST_F(SortPrimValidationFixture, PaddedSortDimKeepsPaddingIndicesOut) {
     EXPECT_LT(*std::max_element(indices.begin(), indices.end()), n);
 }
 
+// The composite rejects UINT16 indices for a sort dimension of more than 65536 before dispatch, so these call the
+// prim directly to reach its own check: UINT16 preallocated indices for 131072 elements raise, UINT32 ones don't.
+TEST_F(SortPrimValidationFixture, RejectsUint16IndicesForWideSortDim) {
+    auto& device = *device_;
+    const ttnn::Shape shape({1, 1, 32, 131072});
+    const auto input = ttnn::zeros(shape, DataType::BFLOAT16, ttnn::TILE_LAYOUT, device);
+    const auto values = ttnn::zeros(shape, DataType::BFLOAT16, ttnn::TILE_LAYOUT, device);
+    const auto indices = ttnn::zeros(shape, DataType::UINT16, ttnn::TILE_LAYOUT, device);
+    EXPECT_THROW(
+        ttnn::prim::sort(
+            input,
+            /*dim=*/-1,
+            /*descending=*/false,
+            /*stable=*/false,
+            input.memory_config(),
+            std::vector<std::optional<Tensor>>{values, indices},
+            /*sort_dim_padded=*/false),
+        std::exception);
+}
+
+TEST_F(SortPrimValidationFixture, AcceptsUint32IndicesForWideSortDim) {
+    auto& device = *device_;
+    const ttnn::Shape shape({1, 1, 32, 131072});
+    const auto input = ttnn::zeros(shape, DataType::BFLOAT16, ttnn::TILE_LAYOUT, device);
+    const auto values = ttnn::zeros(shape, DataType::BFLOAT16, ttnn::TILE_LAYOUT, device);
+    const auto indices = ttnn::zeros(shape, DataType::UINT32, ttnn::TILE_LAYOUT, device);
+    EXPECT_NO_THROW(ttnn::prim::sort(
+        input,
+        /*dim=*/-1,
+        /*descending=*/false,
+        /*stable=*/false,
+        input.memory_config(),
+        std::vector<std::optional<Tensor>>{values, indices},
+        /*sort_dim_padded=*/false));
+}
+
 }  // namespace ttnn::prim::test
