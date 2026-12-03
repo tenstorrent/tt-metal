@@ -5,31 +5,42 @@ REPORT-0030.txt, meas/, clips/, look/). Device data: /home/smarton/fasth3/data/t
 Drivers (tracked, branch fasth3-opt): tt-project/t1205/{drive_t1205.py,run1205.sh,chain1205.sh,runm1205.sh,drive_main1205.py,blx04-submit.sh}.
 Main's tree built by this task: tt-project/worktrees/t1205-main (ef845e9eb28a).
 
-## Findings so far (12-03 00:45)
-- The defect is one held frame in four (frame n repeats n-1 at n mod 4 = 3), mostly inside the first 100 frames; the "pops" are the scene's beats.
-- H = ltx-rt head 51a4e808fa4c, served env, cold load, exact job (blx04 job 366): lossless R 0.29, 12 held frames; served-recipe export R 0.18.
-  Reproduced on blx04. No brightness flash, no pop.
-- The hold is in the DiT's latents: the authors' VAE on CPU gives the same per-frame change as the device decode (hostdec.py).
-- Not from our branch, not LightX2V-only: task #1160's same-noise 10 s 1344x768 start-frame clips, lossless: main LightX2V 10 holds,
-  main HyperFlow 15, ltx-rt LightX2V 20, ltx-rt HyperFlow 14. The 5 s clips at 1344x768 (same trees): 1 and 0. 448x256 5 s clips
-  (device and the authors' code on CPU): none. So the fault comes with the 10 s length (meas/size-length-holds.txt).
-- Expected case 3b (main shows it too): smallest serving-side remedy with a pair.
+## State at 02:10 PST 12-03 (run 4439)
+Verdict on the exact job (hedgehog ex4 first+last, seed 44, 243 frames, noise sha 66c38c4a09d805db): blx04 reproduces the chat's
+fault, and tt-metal main and the served commit show the same on the same noise. So: no fix to land for this job; the answer is
+a remedy proposal with a pair. Table: repro/TABLE.txt (made by `python -I table.py` from meas/*.txt and meas/*.holds.txt).
+
+| arm | job | R lossless / export | held |
+|---|---|---|---|
+| ltx-rt head 51a4e808fa4c as served (lxh-e) | 366 | 0.29 / 0.18 | 12 |
+| tt-metal main ef845e9eb28a (mlx-e) | 370 | 0.33 / 0.18 | 12, same frames |
+| served commit 9cf21b09f31b (lxhs-e) | 379 | 0.34 / 0.20 | 12, same frames |
+| 8 forwards (lxhv-f8-e) | 378 | 0.39 / 0.24 | 13, more static flicker |
+| LCM sampler | 378 | 0.27 / 0.21 | 20 |
+| video shift 3.0 / 9.0 | 378 | 0.40 / 0.28 and 0.35 / 0.21 | 29 / 11 |
+| seed 45 | 378 | 0.31 / 0.21 | 16 |
+| 5 s (124 frames) | 378 | 0.63 / 0.59 | 0: clean |
+| CPU repair after decode, dejudder.py mid, on job 366's frames | none | 0.60 / 0.55 | 0 |
+
+- The f202 clip's index is 2 ahead of ours (ffmpeg repeats its first frame twice): same pattern, lowest at render n mod 8 = 3, 7.
+- The holds are in the DiT's latents on both trees (hostdec.py, latd.py), 10 s clips only.
+- Start-frame-only clip (not the order's job), same noise 3cf73970d8b8d41b: main 10 holds, R 0.69 / 0.58 (job 370); head 20 holds,
+  R 0.41 / 0.27 (job 366); served commit 21 holds, R 0.32 / 0.21 (job 379). Same places, shallower on main (look/*-a-s44.crops-8-23.png).
+  Bisect arms: job 387 (lxb: head + MINIMAX_H3_AGMM_MODE=balanced) and job 388 (lxq: head + the four matmul settings serving sets for
+  10Eros-Max V1: QKV hifi2, AGMM balanced, FF up lofi, SDPA lofi), each the a clip then the e clip.
+- Lengths 8, 6, 9, 7 s on the exact pictures: job 386 (lxhl).
+- Pair: repro/clips/pair4-lxh-e-s44-vs-mid.mp4 (as served left, repaired right, difference x8 under each).
+- chainm and chainb ended 143: stopped by me by pid (their jobs were no longer needed); job 376 was cancelled by id before it ran.
 
 ## Device jobs (blx04 broker; 12 jobs / 120 box-minutes allowed)
-- 366 H done (277 s). out/lxh/
-- 370 M (main ef845e9eb28a, exact job e + start-frame a + cross-decode of H's rows): chain `chainm`, out/mlx/
-- 373 S (served commit 9cf21b09f31b): chain `chains`, out/lxhs/
-- 376 b (head as served + MINIMAX_H3_AGMM_MODE=balanced): chain `chainb`, out/lxb/
-- chain `chainv` (label lxhv, remedy candidates in one load: f8, lcm, v30, v90, s45, n124): submits when the task has under 3 jobs
-  queued (retries every ~105 s, 30 tries from 00:37). out/lxhv/. Check tt-project/t1205/v.log.
-- Wait checks: ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/4409/chain{m,s,b,v}.rc
-
-## Reading a clip
-fasth3-cpu bash /home/smarton/fasth3/private/lx-fl-pops/repro/read1205.sh IN.yuv NAME  -> clips/NAME.mp4, .diff.mp4, look/, meas/NAME.txt
-python -I holds.py CLIP...  (from the repro folder; python_env/bin/python)
+366 (277 s), 370 (~600 s, exit 7 OutOfTime, clips kept), 373 (99 s, exit 6: my driver's guard), 378 (229 s), 379 (153 s),
+386, 387, 388 queued at 02:10 behind another project's job 380. 376 never ran.
+Readers (detached, run 4439): reads2 (386 and 387's clips), reads3 (388's); markers /home/smarton/fasth3/data/t1205/tmp/reads{2.l,2.b,3.q}.done.
 
 ## Next
-1. Read M (job 370): holds/pops on lossless and export; R <= 0.33 means main shows it on the exact job (3b).
-2. Read S, b, v clips; pick the smallest remedy meeting RULE.txt "clean"; build the labelled pair (H e clip left, remedy right).
-3. PROPOSAL.txt (or fix), TABLE.txt, note --reply 66fba9e8d523c0ac to sulphur, one notify, touch /home/smarton/fasth3/private/urgent-2698-answered.
-4. Owed: dated addenda to RULE.txt (23:44 header time; holds.py is a reading aid) and REPORT-0030.txt (H shows the cadence).
+1. When the markers exist: `python -I table.py` in the repro folder; look.py stills of lxb-a, lxq-a at 8-23 beside mlx-a's.
+2. Finish repro/PROPOSAL.txt (PENDING lines), `ttp note --reply 66fba9e8d523c0ac` to sulphur, one `ttp notify`, then
+   `touch /home/smarton/fasth3/private/urgent-2698-answered`. result.json with `no_push`.
+
+## Reading a clip
+fasth3-cpu bash /home/smarton/fasth3/data/t1205/tmp/read-one.sh IN.yuv NAME  -> clips/NAME.mp4, .diff.mp4, meas/NAME.txt, meas/NAME.holds.txt
