@@ -428,6 +428,17 @@ def test_preview_pass_time(mesh_device):
             expk_mod.FAST["cfg"].update({**fast_cfg0, **(expk_mod.DUO_CFG if on else {})})
 
         switches["expkduo"] = (_set_duo, lambda: [expk_mod.FAST["on"], expk_mod.cfg()])
+        # a40: FAST vs FAST + MAGI2_AB_EXPKX ("key=value+...", default sfpsem=1)
+        expkx_cfg = {k: int(v) for k, v in (kv.split("=") for kv in
+                                             os.environ.get("MAGI2_AB_EXPKX", "sfpsem=1").split("+") if kv)}  # fmt: skip
+
+        def _set_expkx(on):  # off: FAST with the A/B keys at FAST's values, else 0 (even if set by environment)
+            expk_mod.FAST["on"] = True
+            expk_mod.FAST["cfg"].clear()
+            off = {k: fast_cfg0.get(k, 0) for k in expkx_cfg}
+            expk_mod.FAST["cfg"].update({**fast_cfg0, **(expkx_cfg if on else off)})
+
+        switches["expkx"] = (_set_expkx, lambda: [expk_mod.FAST["on"], expk_mod.cfg()])
         switches["combk"] = (lambda on: tm_mod.COMBINE_KERNEL.update(on=on), lambda: tm_mod.COMBINE_KERNEL["on"])
         # routing index as kernels (bit-identical; a24): off vs on, the expert / combine kernels on
         switches["expidx"] = (lambda on: tm_mod.EXPIDX.update(on=on), lambda: tm_mod.EXPIDX["on"])
