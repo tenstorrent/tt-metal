@@ -13,6 +13,7 @@ from typing import Dict
 from filelock import FileLock
 from helpers.chip_architecture import ChipArchitecture
 
+from .arch_common import sfpu_common
 from .base_sfpu import Sfpu
 from .fuser_config import FuserConfig
 from .sfpu_node import SfpuNode
@@ -118,11 +119,13 @@ def _sfpu_kernel(config: FuserConfig) -> str:
     if config.global_config.architecture != ChipArchitecture.QUASAR:
         return ""
     headers = {"llk_sfpu_common.h"}
-    if config.global_config.sfpu_on_trisc3:
-        for op in config.pipeline:
-            for _, node in op._get_sfpu_nodes():
-                headers.update(node.get_headers())
-    calls = "".join(
+    for op in config.pipeline:
+        for _, node in op._get_sfpu_nodes():
+            headers.update(node.get_headers())
+    if config.global_config.skip_math_init:
+        headers.discard("sfpu_operations_quasar.h")
+    calls = sfpu_common.hw_configure_sfpu(config.global_config)
+    calls += "".join(
         op.sfpu(config.global_config, blocks)
         for op, blocks in zip(config.pipeline, config.pipeline_plans)
     )

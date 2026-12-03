@@ -136,8 +136,8 @@ inline void _build_alu_words_(const DataFormat srca, const DataFormat srcb, alu_
  * Returns immediately when the requested state is already programmed; otherwise builds the target words
  * and writes only the ones that differ from the cached words.
  *
- * Whole words are written, not per-field RMW: the registers are never read back, so the cached words are the only
- * known state and each word is stored in full via MMIO.
+ * Words 0 and 1 are written in full via MMIO, since the registers are never read back. The last word goes through
+ * cfg_rmw instead, because the SFPU thread's Fp32_enabled bit (@ref _llk_sfpu_hw_configure_) lives there too.
  *
  * @tparam TYPE: Which ALU format config type to program
  * @tparam EN_32BIT_DEST: Set to true to use math dest in 32bit mode (Float32/Int32)
@@ -163,6 +163,7 @@ inline void _configure_alu_cfg_(const DataFormat srca, const DataFormat srcb)
     _build_alu_words_<TYPE, EN_32BIT_DEST>(srca, srcb, target);
 
     constexpr std::uint32_t ACC_WORD = NUM_WORDS_ALU_FORMAT - 1;
+    static_assert(ALU_FORMAT_SPEC_REG_SrcA_val_ADDR32 + ACC_WORD == ALU_ACC_CTRL_Fp32_enabled_ADDR32);
 
     for (std::uint32_t i = 0; i < ACC_WORD; i++)
     {
