@@ -21,6 +21,12 @@ from models.demos.blackhole.deepseek_v41_flash.tt import trace_alloc_diag as _ta
 
 _tad.install()  # DSV41_TRACE_ALLOC_LOG=1
 _tad.install_upload_log()  # DSV41_TRACE_UPLOAD_LOG=1
+if os.environ.get("PONE_TRACE_OVERLAP", "off") != "off":
+    # (pone perf-trace §12, diagnosis only, default off: each trace's capture scratch against the allocator's blocks at every replay,
+    #  for every trace of the process (rel7's and P's): wraps ttnn.begin/end_trace_capture and execute_trace at import, before any capture)
+    from models.demos.deepseek_v41_flash_d_p.tt import trace_overlap as _tov  # noqa: E402
+
+    _tov.install()
 from models.demos.blackhole.deepseek_v41_flash.tt import prefill_single as _PS
 from models.demos.blackhole.deepseek_v41_flash.tt import trace_dump as _TD  # noqa: E402
 from models.demos.blackhole.deepseek_v41_flash.tt.h2d import h2d, recording, replay
