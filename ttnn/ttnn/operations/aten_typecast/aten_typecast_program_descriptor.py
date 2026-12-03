@@ -15,12 +15,21 @@ count, block extent, CB page counts, read depth, loop trip counts, walk offsets)
   BLOCK_TILES_CAP      cap on block_tiles (further capped by the DEST group, DEST_GROUP_TILES)
   BUFFER_DEPTH_BLOCKS  CB depth in blocks; every block the CB holds may be in flight on the reader's trid ring
   BANK_STAGGER         rotate each core's page walk so concurrent requests spread over the DRAM banks
-  BANK_AFFINITY        run each contiguous range on a core of the (row-major) core set near its banks' DRAM column
+  BANK_AFFINITY        run each range on a core of the (row-major) core set near its banks' DRAM column
                        (from BANK_AFFINITY_MIN_TILES tiles per core)
+  RANGE_ORDER          cut the ranges from the pages ordered by bank group (one DRAM column's banks by default), so
+                       a core reads and writes the banks of one DRAM column only (multi-block regime, DRAM input)
+  AFFINITY_ROWS        BANK_AFFINITY's cost model for grouped ranges (route length vs column distance)
 
 Pipeline (Refinement 3): the reader keeps read_depth blocks in flight, one NoC transaction id per block, and pushes
 each block as its id retires (all of a core's reads go up front when the CB holds its whole assignment); compute is
 one chain call per core synchronized per block (one block = one DEST group); the writer drains per block.
+
+Work split (Refinement 5): a core's range is a run of the pages ordered by bank group. With the group = all banks that
+is a contiguous run of pages, which touches every DRAM bank once it is longer than the bank count, so on a large tensor
+every core reads from and writes to both DRAM columns and half of its NoC routes cross the chip. With the group = one
+DRAM column's banks (RANGE_ORDER) a core's reads and writes stay on one DRAM column, and BANK_AFFINITY runs it next to
+that column. Every order is the same two-segment page walk (kernels/aten_typecast_page_walk.hpp) from core_segments().
 """
 
 from __future__ import annotations
@@ -44,6 +53,20 @@ BANK_AFFINITY = True
 # (page k -> bank k % banks) and the permutation measured +6% at (3, 50, 200); from two tiles per core it wins
 # (1.25x at (1, 128, 1024) bfloat16 -> float32).
 BANK_AFFINITY_MIN_TILES = 2
+# Page order the ranges are cut from (core_segments, range_group): "page" (contiguous pages), "dram_column" (a range
+# cycles over the banks of one DRAM column) or "bank" (one bank per range). A grouped order applies to DRAM input when
+# a contiguous range would span more than one group (tiles_per_core > group, the multi-block regime); below that a
+# contiguous range already sits inside one group and the split is Refinement 3's. "dram_column" at (1, 1, 2048, 2048)
+# vs "page": -16% bfloat16 -> float32 and -8 to -9% on every equal-page pair (no NoC1 write route crosses the chip
+# between the DRAM columns any more), even on the read-heavy pairs; "bank" ties it on write-heavy pairs but is +4 to
+# +17% on the others (a bank's whole read stream turns into one or two columns).
+RANGE_ORDER = "dram_column"
+# Affinity cost model for grouped ranges: route length of both streams (rows and columns, weighted by bytes) when
+# on; the eastward column distance only (Refinement 3's model, always used for contiguous ranges) when off. Off: the
+# column-only model packs each bank's ranges into whole columns (disjoint per bank), while the route-length model
+# packs them into row bands whose wrapped column routes overlap other banks' (measured 1.33-1.57x slower at
+# (1, 1, 2048, 2048) with bank-major ranges).
+AFFINITY_ROWS = False
 
 # ---- mechanism caps (hardware facts, not tunables) --------------------------------------------------------------
 # One block is one DEST group of the compute chain (per-block CB sync with BlockTailSync::FullBlock), so a block must
@@ -184,40 +207,64 @@ def plan_work(num_tiles: int, grid_cores: int) -> dict:
 
 @functools.lru_cache(maxsize=256)
 def affinity_cores(
-    num_tiles: int, tiles_per_core: int, num_cores: int, grid_x: int, grid_y: int, anchor_xs: tuple, affinity: bool
+    range_banks: tuple,
+    grid_x: int,
+    grid_y: int,
+    read_anchors: tuple,
+    write_anchors: tuple,
+    read_bytes: int,
+    write_bytes: int,
+    affinity: bool,
+    rows: bool,
 ) -> tuple:
-    """The logical core (x, y) that runs range k (tiles [k * tiles_per_core, ...)), for k = 0 .. num_cores - 1.
+    """The logical core (x, y) that runs range k, for k = 0 .. len(range_banks) - 1.
+
+    range_banks[k][b] is the number of range k's pages on DRAM bank b (core_segments).
 
     The core SET is always the first num_cores cores in row-major order (ttnn.num_cores_to_corerangeset(..., True)):
     the program's footprint sets its dispatch cost, which bounds the per-call time in a replayed trace (measured: a
     column-shaped set of the same 64 cores costs +1.7 us per traced call at (1, 128, 1024)). BANK_AFFINITY only permutes
     which range runs on which core of that set.
 
-    Read data travels from a DRAM bank to the core on NoC0 (+x) and write data from the core to the bank on NoC1
-    (-x), so both streams are shortest for a core just east of the bank's DRAM column. anchor_xs[b] is the logical
-    column of the worker the device names nearest to bank b (get_optimal_dram_bank_to_logical_worker_assignment);
-    a core's cost for bank b is its eastward column distance from that anchor (wrapped over the grid width), and a
-    range's cost is that summed over its pages' banks. Ranges are placed greedily, strongest preference first, each on
-    the cheapest free core of the set, so a range whose pages sit on one DRAM column runs next to that column instead
-    of sending its traffic across the chip. affinity off: range k on the k-th core. (The knob is an argument, not read
-    here, so the cache key covers it.)
+    Read data travels from bank b's NoC0 port to the core on NoC0 (east along the port's row, then south down the
+    core's column) and write data from the core to bank b's NoC1 port on NoC1 (north up the core's column, then west
+    along the port's row), so both streams are shortest for a core just east of the bank's DRAM column and just south
+    of its ports. read_anchors[b] / write_anchors[b] are the logical (x, y) of the worker the device names nearest to
+    bank b's NoC0 / NoC1 port (get_optimal_dram_bank_to_logical_worker_assignment). A core's cost for bank b is:
+      - rows off (Refinement 3): the eastward column distance from the read anchor, wrapped over the grid width;
+      - rows on (Refinement 5): the route length of each stream, eastward column distance plus southward row distance
+        from that stream's anchor (wrapped), weighted by the stream's bytes per page (read_bytes / write_bytes).
+    A range's cost is that summed over its pages' banks. Ranges are placed greedily, strongest preference first, each on
+    the cheapest free core of the set, so a range whose pages sit on few banks runs next to their ports instead of
+    sending its traffic across the chip. affinity off: range k on the k-th core. (The knobs are arguments, not read
+    here, so the cache key covers them.)
     """
+    num_cores = len(range_banks)
     all_cores = [(x, y) for y in range(grid_y) for x in range(grid_x)][:num_cores]
-    if not affinity or len(anchor_xs) <= 1:
+    if not affinity or len(read_anchors) <= 1:
         return tuple(all_cores)
-    nb = len(anchor_xs)
-    bank_cost = [[(x - ax) % grid_x for ax in anchor_xs] for x in range(grid_x)]
-    range_cost = []
-    for k in range(num_cores):
-        start = k * tiles_per_core
-        n = min(tiles_per_core, num_tiles - start)
-        pages_per_bank = [n // nb + (1 if (b - start) % nb < n % nb else 0) for b in range(nb)]
-        range_cost.append([sum(c * w for c, w in zip(pages_per_bank, bank_cost[x])) for x in range(grid_x)])
-    order = sorted(range(num_cores), key=lambda k: min(range_cost[k]) - max(range_cost[k]))  # stable: ties by k
+
+    def bank_cost(x, y, b):
+        (rx, ry), (wx, wy) = read_anchors[b], write_anchors[b]
+        if not rows:
+            return (x - rx) % grid_x
+        read_hops = (x - rx) % grid_x + (y - ry) % grid_y
+        write_hops = (x - wx) % grid_x + (y - wy) % grid_y
+        return read_bytes * read_hops + write_bytes * write_hops
+
+    nb = len(read_anchors)
+    core_bank_cost = {c: [bank_cost(c[0], c[1], b) for b in range(nb)] for c in all_cores}
+    range_cost = [
+        {c: sum(n * w for n, w in zip(pages_per_bank, costs)) for c, costs in core_bank_cost.items()}
+        for pages_per_bank in range_banks
+    ]
+    order = sorted(
+        range(num_cores), key=lambda k: min(range_cost[k].values()) - max(range_cost[k].values())
+    )  # stable: ties by k
     free = set(all_cores)
     placed = [None] * num_cores
     for k in order:
-        core = min(free, key=lambda c: (range_cost[k][c[0]], c[1], c[0]))
+        core = min(free, key=lambda c: (range_cost[k][c], c[1], c[0]))
         free.remove(core)
         placed[k] = core
     return tuple(placed)
@@ -234,6 +281,80 @@ def walk_offset(core_index: int, tiles_per_core: int, core_tiles: int, num_banks
         return 0
     g = math.gcd(tiles_per_core, num_banks)
     return ((core_index // (num_banks // g)) % g) % core_tiles
+
+
+@functools.lru_cache(maxsize=256)
+def core_segments(num_tiles: int, tiles_per_core: int, num_cores: int, num_banks: int, group: int) -> tuple:
+    """Each range's page walk and its pages per DRAM bank, (walk, pages_per_bank) for k = 0 .. num_cores - 1. The walk
+    words are the kernels' PageWalk runtime args (kernels/aten_typecast_page_walk.hpp):
+    (seg0_page, seg0_count, seg0_run_pos, seg1_page, seg1_count, seg1_run_pos, group, skip).
+
+    Page p of an interleaved buffer sits on bank p % nb. The pages are ordered by bank group (`group` consecutive banks,
+    group | nb): group 0's pages ascending (p % nb in [0, group)), then group 1's, ...; range k is positions
+    [k * tiles_per_core, ...) of that order. group = nb is plain contiguous pages (Refinement 3's split), group = 1 is
+    bank-major (one bank per range), and in between a range cycles over its group's banks only. A range spans at most
+    two groups (the caller keeps tiles_per_core <= every group's page count). A range inside one group starts
+    walk_offset() pages in and wraps (bank stagger over the group's banks); a range crossing into the next group is
+    walked in order. (The group is an argument, not read here, so the cache key covers it.)
+    """
+    nb = num_banks
+    assert nb % group == 0, f"aten_typecast: bank group {group} does not divide {nb} banks"
+    base, rem = divmod(num_tiles, nb)
+    num_groups = nb // group
+    count = [sum(base + (1 if b < rem else 0) for b in range(g * group, (g + 1) * group)) for g in range(num_groups)]
+    first = [sum(count[:g]) for g in range(num_groups)]
+
+    def page(g, j):  # the j-th page of group g
+        return (j // group) * nb + g * group + j % group
+
+    def banks(g, j, n):  # pages per bank of the group's positions [j, j + n)
+        return {g * group + o: n // group + (1 if (o - j) % group < n % group else 0) for o in range(group)}
+
+    out = []
+    for k in range(num_cores):
+        q0 = k * tiles_per_core
+        n = min(tiles_per_core, num_tiles - q0)
+        g = max(i for i in range(num_groups) if first[i] <= q0)
+        j = q0 - first[g]
+        c0 = min(n, count[g] - j)
+        c1 = n - c0
+        if c1 == 0:
+            off = walk_offset(k, tiles_per_core, n, group)
+            segs = ((page(g, j + off), n - off, (j + off) % group), (page(g, j), off, j % group))
+            per_bank = banks(g, j, n)
+        else:
+            assert g + 1 < num_groups and c1 <= count[g + 1], "aten_typecast: a range spans more than two bank groups"
+            segs = ((page(g, j), c0, j % group), (page(g + 1, 0), c1, 0))
+            per_bank = {**banks(g, j, c0), **banks(g + 1, 0, c1)}
+        walk = (*segs[0], *segs[1], group, nb - group)
+        out.append((walk, tuple(per_bank.get(b, 0) for b in range(nb))))
+    return tuple(out)
+
+
+def range_group(order: str, anchor_xs: tuple, num_tiles: int, tiles_per_core: int, dram_input: bool) -> int:
+    """The bank group of RANGE_ORDER for this call (see core_segments); nb (contiguous pages) when it does not apply.
+
+    "dram_column" groups the banks the device places in one DRAM column: consecutive banks with the same nearest worker
+    column (anchor_xs, from get_optimal_dram_bank_to_logical_worker_assignment), when every column holds the same
+    number of consecutive banks. A group applies only to DRAM input (page p on bank p % nb) and only when a contiguous
+    range would span more than one group (tiles_per_core > group).
+    """
+    nb = len(anchor_xs)
+    if order == "page" or not dram_input:
+        return nb
+    if order == "bank":
+        group = 1
+    elif order == "dram_column":
+        group = next((i for i in range(1, nb) if anchor_xs[i] != anchor_xs[0]), nb)
+        if nb % group or any(anchor_xs[b] != anchor_xs[b - b % group] for b in range(nb)):
+            return nb
+    else:
+        raise ValueError(f"aten_typecast: unknown RANGE_ORDER {order!r}")
+    # A range may span at most two groups: every group must hold at least a range's worth of pages.
+    base, rem = divmod(num_tiles, nb)
+    if tiles_per_core <= group or tiles_per_core > group * base:
+        return nb
+    return group
 
 
 def create_program_descriptor(x: ttnn.Tensor, out: ttnn.Tensor, recipe: int) -> ttnn.ProgramDescriptor:
@@ -256,16 +377,27 @@ def create_program_descriptor(x: ttnn.Tensor, out: ttnn.Tensor, recipe: int) -> 
     read_depth = plan["read_depth"]
 
     # One worker named nearest to each DRAM bank (the bank count is its length); sets the stagger and the affinity.
-    anchors = device.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0)
+    anchors = device.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0)  # nearest the read ports
+    write_anchors = device.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_1)  # the write ports
     num_dram_banks = len(anchors)
-    placed = affinity_cores(
+    group = range_group(
+        RANGE_ORDER,
+        tuple(a.x for a in anchors),
         num_tiles,
         tiles_per_core,
-        num_cores,
+        x.memory_config().buffer_type == ttnn.BufferType.DRAM,
+    )
+    segments = core_segments(num_tiles, tiles_per_core, num_cores, num_dram_banks, group)
+    placed = affinity_cores(
+        tuple(pages_per_bank for _, pages_per_bank in segments),
         grid.x,
         grid.y,
-        tuple(a.x for a in anchors),
+        tuple((a.x, a.y) for a in anchors),
+        tuple((a.x, a.y) for a in write_anchors),
+        in_page,
+        out_page,
         BANK_AFFINITY and tiles_per_core >= BANK_AFFINITY_MIN_TILES,
+        AFFINITY_ROWS and group < num_dram_banks,
     )
     cores = [ttnn.CoreCoord(x, y) for x, y in placed]
     core_set = ttnn.num_cores_to_corerangeset(num_cores, grid, True)  # the same row-major cores, permuted above
@@ -294,22 +426,11 @@ def create_program_descriptor(x: ttnn.Tensor, out: ttnn.Tensor, recipe: int) -> 
     compute_rt = ttnn.RuntimeArgs()
     x_addr = x.buffer_address()
     out_addr = out.buffer_address()
-    for k, core in enumerate(cores):
-        start_tile = k * tiles_per_core
-        core_tiles = min(tiles_per_core, num_tiles - start_tile)
+    for core, (walk, _) in zip(cores, segments):
+        core_tiles = walk[1] + walk[4]  # seg0_count + seg1_count
         num_blocks_this_core = _div_up(core_tiles, block_tiles)
-        offset = walk_offset(k, tiles_per_core, core_tiles, num_dram_banks)
-        reader_rt[core.x][core.y] = [
-            x_addr,
-            start_tile,
-            core_tiles,
-            num_blocks_this_core,
-            block_tiles,
-            offset,
-            cb_depth_blocks,
-            read_depth,
-        ]
-        writer_rt[core.x][core.y] = [out_addr, start_tile, core_tiles, num_blocks_this_core, block_tiles, offset]
+        reader_rt[core.x][core.y] = [x_addr, num_blocks_this_core, block_tiles, cb_depth_blocks, read_depth, *walk]
+        writer_rt[core.x][core.y] = [out_addr, num_blocks_this_core, block_tiles, *walk]
         compute_rt[core.x][core.y] = [num_blocks_this_core, block_tiles]
 
     # ---- kernels: one descriptor per RISC over the whole core set; CT args are core-uniform ----

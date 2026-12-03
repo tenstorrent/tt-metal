@@ -7,13 +7,30 @@ checkout's script does not accept --no-py-zones).
 One call per (shape, direction): device kernel time has no warm-up transient. Correctness is still asserted
 (exact), so a profiled run cannot report a number for a wrong kernel; but the --profile wrapper masks the exit code,
 so correctness is gated by the plain acceptance run, not this file.
+
+A/B a knob over every case: ATEN_TYPECAST_PERF_KNOBS="RANGE_ORDER='page'" scripts/run_safe_pytest.sh --profile <this>.
 """
+
+import ast
+import os
 
 import pytest
 import torch
 import ttnn
 
+import ttnn.operations.aten_typecast.aten_typecast_program_descriptor as pd
 from ttnn.operations.aten_typecast import aten_typecast
+
+
+@pytest.fixture(autouse=True)
+def _knob_overrides(monkeypatch):
+    """Opt-in A/B of the program-descriptor knobs over this whole driver: ATEN_TYPECAST_PERF_KNOBS="NAME=value,..."
+    (values are Python literals, e.g. RANGE_ORDER='page' or BANK_AFFINITY=False). Unset: the shipped knobs."""
+    for item in filter(None, os.environ.get("ATEN_TYPECAST_PERF_KNOBS", "").split(",")):
+        name, value = item.split("=", 1)
+        assert hasattr(pd, name), f"unknown knob {name}"
+        monkeypatch.setattr(pd, name, ast.literal_eval(value))
+
 
 _TORCH = {"float32": torch.float32, "bfloat16": torch.bfloat16, "int32": torch.int32}
 _TTNN = {"float32": ttnn.float32, "bfloat16": ttnn.bfloat16, "int32": ttnn.int32}
