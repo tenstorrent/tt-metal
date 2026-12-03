@@ -1,0 +1,7 @@
+ID=t1249-chain1249
+TASK=t1249
+CONFIG=t1249-v1ts
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1249
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1249/run1249.sh v1ts 570 ex4fl-10-f4-eu-s44-w,ex4fl-10-f4-eu-s44,ex4fl-10-f4r2-2p-s44-w,ex4fl-10-f4r2-2p-s44,ex4fl-10-f3r3-2p-s44-w,ex4fl-10-f3r3-2p-s44,ex4fl-10-f6r2-2p-s44-w,ex4fl-10-f6r2-2p-s44 -

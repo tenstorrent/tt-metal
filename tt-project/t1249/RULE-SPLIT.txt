@@ -1,0 +1,88 @@
+RULE-SPLIT.txt of task #1249, written 2026-12-03 10:26 PST, after job 474 was accepted by blx04's broker (10:24 PST,
+5 jobs ahead of it) and before it started: no clip of this task exists yet and none has been opened. Only the two
+input pictures (ex4 first and last, as the driver feeds them: /home/smarton/fasth3/data/t1236/frames/ex4-first.png and
+ex4-last.png, 1344x768) were looked at, to place the fur window. Never rewritten after a clip is opened; an addition
+is a new dated paragraph at the end that says what it adds.
+
+Question (user, message id 2848, part B): which split of the two-pass recipe to put on streams, ErosMax 10 s 1344x768
+first+last frame, within about 9.5 s a clip.
+
+(0) Arms and files
+One blx04 job, one model load, ErosMax low-step file v1t, ex4 first+last pictures, seed 44, 10 s, 1344x768, serving's
+load switches, MINIMAX_H3_DYNAMIC_LENGTH=0. Arms: one pass 4 as served (Euler, 4 forwards at full size); splits 4+2,
+3+3, 6+2 (a small LCM forwards at 896x512, the learned latent upscaler, b LCM forwards at 1344x768, refine denoise at
+the tree's default). "Same noise": the same seed and the same full-size draw in every arm; a split's first pass starts
+from that draw at its smaller size and its refine pass adds its own draw (the record holds each draw's sha256).
+Each arm is rendered twice; the first render is the warm-up and is not timed or measured, unless its frames are kept,
+in which case the spread between an arm's two renders is the noise floor and a difference inside it is "no change".
+Measured file: the served export (x264 veryfast crf 17, yuv420p, no sharpen) of the timed clip's lossless frames. Rows
+(a) and (b) are also given on the lossless frames, beside the export's. Verdicts read the export.
+Luma: the Y plane, TV range scaled to 0..255 ((Y-16)*255/219). The pictures: Y = 0.299R+0.587G+0.114B of the PNG.
+
+(a) Hair-scale detail
+hair(f) = mean of (Y - blur(Y, sigma 0.8))^2 at native 1344x768 (Gaussian blur, kernel out to 4 sigma, reflected
+borders). Row: hair(frame) / hair(start picture) at frames 0, 8, 24, 120, for two regions:
+  whole frame;
+  fur window x 256..431, y 464..639 (176x176): the hedgehog's belly fur in both pictures. If the hedgehog has left
+  the window at a frame (seen on the colour video), that cell is marked "moved" and is not read.
+(b) Edge-scale detail
+edge(f) = mean of (blur(Y, 0.8) - blur(Y, 3.0))^2, same form, same frames, same two regions.
+(c) Luma
+mean Y of the frame minus mean Y of the start picture (grey levels, whole frame), frames 0, 8, 24, 120.
+
+"Keeps the texture", in numbers (export; frames 8 and 24; frame 120 is reported, and read only if the framing has
+not moved):
+  K1, against the start picture: fur-window hair share >= 0.75 at frame 8 and at frame 24, and whole-frame hair share
+      >= 0.75 at both. Below 0.75 at either frame the arm "loses hair-scale texture"; the lower region is named.
+  K2, against one pass 4: fur-window hair share >= 1.15 x one pass 4's at frame 8 and at frame 24. Between 0.90 and
+      1.15: "same as one pass 4". Under 0.90: "softer than one pass 4".
+  Edge scale: a split is "softer at edge scale" when its edge share is under 0.90 x one pass 4's at frame 8 or 24
+      (either region).
+  Over-sharp: a hair share above 1.30 of the picture's at any of the four frames is named as a side effect (more
+      fine detail than the picture has; grain or ringing if the look shows it).
+  Soft start: fur-window hair share at frame 0 more than 10% under one pass 4's (the frame a chained stream joins on).
+If one pass 4 itself passes K1, the texture loss is not confirmed on this clip and the table says so.
+
+(d) Sign-text flicker (task 1236's rule (ii), unchanged)
+first.py "static text": mean |f[t+1]-f[t]| in grey levels, frames 24..last, window (1150,300,192), each frame's mean
+brightness step removed. R = split / one pass 4. removed R <= 0.60; reduced 0.60 < R <= 0.85; no change 0.85 < R < 1.15;
+worse R >= 1.15. Conditions: (i) the window is still in both clips (the sign stays in it, nothing crosses it, no
+camera move), seen on the colour video: if not, the number is not a wobble number and the cell says so; (ii) not
+bought with blur: Laplacian variance of the window (frames 24..last) at least 0.80 x one pass 4's, else "lower
+flicker, but softer lettering"; (iii) the look (crop pair at playback size) agrees with the number, else both are
+described and the cell is "not settled".
+Background: first.py "static leaves", window (0,270,192), the same measure. One pass 4 is the dense full-size arm. A
+split whose leaves number is above 1.15 x one pass 4's, or whose background a viewer sees swim, "swims" and is not
+picked.
+
+(e) Last frame against the last picture
+PSNR of the last frame's Y against the last picture's Y, and mean Y offset (grey levels); hair and edge shares of the
+last frame against the last picture's (both regions). "Meets it as well as one pass 4" when PSNR is not more than
+1.0 dB under one pass 4's and the offset is not more than 2 levels further from 0.
+Last 8 frames: d[t] = mean |f[t+1]-f[t]| (whole frame, mean brightness step removed) and s[t] = step of mean Y. A
+"jump" when a d[t] of the last 8 pairs is above 2 x the median d of the 24 pairs before them, or an |s[t]| is above
+1.5 levels; checked on a sheet of the last 8 frames.
+
+(f) Seconds per clip
+The timed render's wall time of the pipeline call (text encode to decoded frames and sound) from this job's record,
+with its stages: text encode, picture encode, first-pass forwards (steady forward x count, set-up apart), upscaler,
+refine forwards (the same), sound decode, video decode; residue = whole minus the sum, named. The export's encode
+runs on the host after the job and is timed apart. Every time is blx04's. None is measured on a Beanfield box.
+Stream line: "within" = 9.5 s or less on blx04; 9.5 to 9.7 s "at the line"; above 9.7 s "over by N s".
+
+(g) The pick
+A split is picked for streams when all of these hold:
+  1. it keeps the texture (K1) and is not softer than one pass 4 at hair scale (K2 not "softer") or edge scale;
+  2. it brings something one pass 4 lacks: K2 holds (>= 1.15 x), or one pass 4 fails K1 where the split passes;
+  3. no new artifact against one pass 4: sign-text flicker not "worse"; background does not swim; luma offset not
+     more than 2 levels further from the picture at frame 8, 24 or 120; no soft start; last frame meets the last
+     picture as well as one pass 4 and no jump in the last 8 frames that one pass 4 lacks; and the side-by-side look
+     shows nothing a viewer would call broken (a flash, a colour cast, a scene that falls apart, grain);
+  4. seconds per clip within or at the stream line.
+Among the splits that pass 1-4: the lowest seconds per clip. If two are within 0.2 s, the one with the higher
+fur-window hair share at frame 8.
+If splits pass 1-3 but none passes 4: no split is picked for streams at the 9.5 s line; the table names the fastest
+one that passes 1-3 with its seconds over the line, and what the fastest split loses.
+If no split passes 1-3: "none fits", with the numbers; one pass 4 stays.
+VBench is not run in this task: the pick is a recommendation from these rows and a side-by-side look, not a quality
+verdict. A new default or a serving change is sulphur's and the user's.
