@@ -357,7 +357,7 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingMultiCoreDefaultFac
     // field stayed at its default, which ComputeHardwareConfig's defaults reproduce exactly. The legacy
     // unpack_to_dest_mode vector was Default everywhere except v[c_0] = UnpackToDestFp32 when
     // fp32_llk_acc, i.e. UnpackToDest on the tilize input DFB (Default == UnpackToSrc is expressed by
-    // omitting the entry). Both compute KernelSpecs get the same config, as in legacy.
+    // omitting the entry).
     ComputeHardwareConfig compute_gen1{.enable_32_bit_dest = fp32_llk_acc};
     if (fp32_llk_acc) {
         compute_gen1.unpack_modes = ComputeHardwareConfig::ComputeUnpackModes{{IN, UnpackMode::UnpackToDest}};
@@ -383,7 +383,7 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingMultiCoreDefaultFac
         .source = "ttnn/cpp/ttnn/kernel/compute/tilize_metal2.cpp",
         // O3 explicitly: the legacy ComputeConfigDescriptor set no opt_level and so resolved to
         // O3, but Metal 2.0's type-agnostic CompilerOptions defaults to O2. Leaving it unset
-        // would drop a level on both compute specs' compile and link.
+        // would drop a level on the compute spec's compile and link.
         .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
         .dfb_bindings =
             {DFBBinding{
