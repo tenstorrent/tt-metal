@@ -23,7 +23,9 @@ import hashlib
 import json
 import os
 import re
+import math
 import signal
+import subprocess
 import time
 import zlib
 from pathlib import Path
@@ -60,6 +62,19 @@ FRAMES = {124: 5, 158: 6, 175: 7, 192: 8, 226: 9, 243: 10}  # frames of a clip: 
 # arm -> levels added to every RGB value of the start picture ("shadow": more in the dark, see start_picture)
 LIFT = {"a": 0, "b": 0, "e": 0, "c": 2, "d": 2, "g": 1, "h": 1, "s": "shadow", "t": "shadow"}
 CHAIN = {"b": "a", "d": "c", "h": "g", "t": "s"}  # arm -> the arm whose clip's last frame is its start picture
+# The chain of order o469 (a label lxhc*; rule: /home/smarton/fasth3/private/lx-fl-pops/repro/RULE-CHAIN.txt). A plan token is
+# <arm>-k<clip number>: start frame only, 243 frames, seed 43 + k; clip k > 1 starts from the last frame of the arm's clip k-1
+# as a client gets it (client_frame). arm -> what it changes: blur = Gaussian sigma (pixels) on every start picture before
+# conditioning (fed_back_only: the arm has no clip 1, its clip 2 starts from arm a's clip 1); aug = the keyframe's
+# conditioning strength (pm.MINIMAX_H3_KEYFRAME_NOISE_AUG, 0.999 in the tree) for the arm's clips; forwards; video_shift.
+ARMS = {"a": {}, "b06": {"blur": 0.6}, "b09": {"blur": 0.9}, "bf06": {"blur": 0.6, "fed_back_only": True},
+        "c95": {"aug": 0.95}, "c85": {"aug": 0.85}, "d": {"forwards": 8}, "e9": {"video_shift": 9.0}, "e3": {"video_shift": 3.0}}
+M601 = np.array([[65.481, 128.553, 24.966], [-37.797, -74.203, 112.0], [112.0, -93.786, -18.214]]) / 255.0
+O601 = np.array([16.0, 128.0, 128.0])
+PIN_HANDOFF_FRAMES = 8
+X264 = ["-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-pix_fmt", "yuv420p", "-x264-params",
+        "colorprim=bt709:transfer=bt709:colormatrix=smpte170m:range=tv", "-r", "24"]
+FFMPEG = "/usr/bin/ffmpeg"
 
 TREE_4X8 = (18944, 20224, 21760, 23296, 25088, 26880, 28928, 31232, 33536, 36096, 38912, 41984, 45312, 48896, 52736, 56832, 61184, 66048)
 LADDER = tuple(sorted(set(TREE_4X8) | set(range(20480, 70000, 2048)) | {76800, 77824, 120320}))
@@ -129,6 +144,44 @@ def last_frame_rgb(path):
     return np.clip(np.rint(rgb), 0, 255).astype(np.uint8), n - 1
 
 
+def soften(rgb, sigma):
+    """Gaussian blur of an RGB uint8 picture, each channel alone: sigma in pixels, edges repeated, rounded to 8 bit."""
+    from scipy.ndimage import gaussian_filter
+    out = np.stack([gaussian_filter(rgb[..., i].astype(np.float64), sigma, mode="nearest", truncate=4.0) for i in range(3)], -1)
+    return np.clip(np.rint(out), 0, 255).astype(np.uint8)
+
+
+def client_frame(source):
+    """The last frame of the kept clip `source` as a client gets it (as task 1203's measure1203.py --pin): serving's frame-0
+    pin with the clip's own start picture as it was before any softening (<source>.pin.png; ltx_server/h3.py
+    pin_first_frame), x264 veryfast crf 17, the last frame decoded by ffmpeg to RGB. Made once: <source>.client.png."""
+    png = ROOT / f"{source}.client.png"
+    if not png.exists():
+        size = HEIGHT * 3 // 2 * WIDTH
+        v = np.fromfile(ROOT / f"{source}.yuv", np.uint8)
+        n = v.size // size
+        assert n == 243 and v.size == n * size, f"{source}.yuv: {v.size} bytes is not 243 {WIDTH}x{HEIGHT} yuv420p frames"
+        v = v.reshape(n, HEIGHT * 3 // 2, WIDTH)
+        with Image.open(ROOT / f"{source}.pin.png") as im:
+            yuv = np.asarray(im.convert("RGB"), np.float64) @ M601.T + O601
+        planes = [yuv[..., 0]] + [yuv[..., i].reshape(HEIGHT // 2, 2, WIDTH // 2, 2).mean(axis=(1, 3)) for i in (1, 2)]
+        frame = np.concatenate([np.clip(np.rint(x), 0, 255).astype(np.uint8).ravel() for x in planes]).reshape(HEIGHT * 3 // 2, WIDTH)
+        res = frame.astype(np.float32) - v[0].astype(np.float32)
+        v[0] = frame
+        for i in range(1, PIN_HANDOFF_FRAMES):
+            v[i] = np.clip(np.rint(v[i].astype(np.float32) + 0.5 * (1.0 + math.cos(math.pi * i / PIN_HANDOFF_FRAMES)) * res), 0, 255)
+        mp4, tmp = ROOT / f"{source}.client.mp4", ROOT / f"{source}.client.tmp.png"
+        subprocess.run([FFMPEG, "-v", "error", "-y", "-threads", "8", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{WIDTH}x{HEIGHT}",
+                        "-r", "24", "-i", "-", *X264, str(mp4)], input=v.tobytes(), check=True, timeout=120)
+        subprocess.run([FFMPEG, "-v", "error", "-y", "-threads", "4", "-i", str(mp4), "-vf", f"select=eq(n\\,{n - 1})", "-vsync", "0",
+                        "-frames:v", "1", str(tmp)], stdin=subprocess.DEVNULL, check=True, timeout=120)
+        os.replace(tmp, png)
+    with Image.open(png) as im:
+        rgb = np.asarray(im.convert("RGB")).copy()
+    assert rgb.shape == (HEIGHT, WIDTH, 3), f"{png}: {rgb.shape}"
+    return rgb
+
+
 def _applied(pipeline):
     """The matmul fidelities and all-gather matmul mode the first transformer block holds after the load (best effort;
     task 1143's reader)."""
@@ -163,6 +216,15 @@ def clip_of(token):
     """ex4s-n<frames>-f<forwards>-a-s<seed>: arm a only (tree defaults, no switch set); 124 frames or 10 s (243)."""
     # a label lxhv (remedy candidates, head as served, one load) may add -lcm (the LCM sampler for this clip), -v<shift x 10>
     # (another video shift for this clip) and 8 forwards
+    if LABEL.startswith("lxhc"):  # the chain of order o469: <arm>-k<clip number> (ARMS)
+        m = re.fullmatch(r"([a-z]+\d*)-k([1-8])", token)
+        assert m and m.group(1) in ARMS, f"plan token {token!r}: <arm>-k<1..8>, arms {sorted(ARMS)}"
+        arm, k, what = m.group(1), int(m.group(2)), ARMS[m.group(1)]
+        assert k > 1 or not what.get("fed_back_only"), f"token {token}: arm {arm} starts at clip 2 (from arm a's clip 1)"
+        source = None if k == 1 else f"{LABEL}-{'a' if what.get('fed_back_only') and k == 2 else arm}-k{k - 1}"
+        return {"name": f"{LABEL}-{token}", "token": token, "case": "ex4", "dur": 10, "frames": 243, "forwards": what.get("forwards", ADAPTERS[MODEL][2]),
+                "mode": "a", "seed": 43 + k, "source": source, "variant": {"sampler": None, "video_shift": what.get("video_shift")},
+                "chain": {"arm": arm, "k": k, **what}}
     m = re.fullmatch(r"ex4s-n(\d+)-f(\d+)-([ae])-s(\d+)(?:-(lcm))?(?:-v(\d+))?", token)
     assert m, f"plan token {token!r}"
     frames, forwards, mode, seed = int(m.group(1)), int(m.group(2)), m.group(3), int(m.group(4))
@@ -180,6 +242,19 @@ def clip_of(token):
 
 def start_picture(c):
     """The arm's start picture as RGB uint8 (HEIGHT, WIDTH, 3), and where it came from."""
+    if c.get("chain"):  # the picture before any softening is kept as <name>.pin.png: the client's pin of this clip uses it
+        if c["source"]:
+            rgb = client_frame(c["source"])
+            origin = {"chained_from": c["source"], "frame": 242, "taken": "pin, x264 veryfast crf 17, last frame decoded"}
+        else:
+            with Image.open(FRAME) as im:
+                rgb = np.asarray(im.convert("RGB"))
+            origin = {"file": FRAME}
+        Image.fromarray(rgb).save(ROOT / f"{c['name']}.pin.png")
+        origin["pin_sha256"], sigma = _sha(rgb), c["chain"].get("blur")
+        if sigma:
+            rgb = soften(rgb, sigma)
+        return rgb, {**origin, "blur_sigma": sigma, "lift": 0}
     if c["source"]:
         rgb, index = last_frame_rgb(ROOT / f"{c['source']}.yuv")
         origin = {"chained_from": c["source"], "frame": index}
@@ -360,6 +435,9 @@ def test_t1205(mesh_device):
             pipeline.video_shift = variant["video_shift"]
         if variant.get("sampler"):
             os.environ["MINIMAX_H3_SAMPLER"] = variant["sampler"]
+        chain, aug0 = c.get("chain") or {}, pm.MINIMAX_H3_KEYFRAME_NOISE_AUG
+        if chain.get("aug"):  # the keyframe's conditioning strength for this clip (every use reads the module's name)
+            pm.MINIMAX_H3_KEYFRAME_NOISE_AUG = chain["aug"]
         t = clock["t0"] = time.perf_counter()
         try:
             out = pipeline(cases[c["case"]]["video_prompt"], seed=c["seed"], on_event=on_event, num_inference_steps=asked,
@@ -370,6 +448,7 @@ def test_t1205(mesh_device):
             end = time.perf_counter()
             logger.remove(sink)
             ran_shift, pipeline.video_shift = pipeline.video_shift, shift0
+            ran_aug, pm.MINIMAX_H3_KEYFRAME_NOISE_AUG = pm.MINIMAX_H3_KEYFRAME_NOISE_AUG, aug0
             os.environ.pop("MINIMAX_H3_SAMPLER", None) if variant.get("sampler") else None
             schedule = getattr(pipeline, "_sol_schedule", None)
         start = marks.get("denoising", [t])[0]
@@ -382,7 +461,7 @@ def test_t1205(mesh_device):
             pattern = "".join("L" if fs else "d" if f else "s" for f, fs in zip(flags[-forwards:], first[-forwards:]))
         rec = {
             "name": name, "token": c["token"], "case": c["case"], "kind": "start and end frame" if c["mode"] == "e" else "start frame", "seconds": c["dur"],
-            "seed": c["seed"], "forwards": forwards, "mode": c["mode"], "variant": variant, "video_shift_ran": ran_shift, "arm_env": {k: os.environ.get(k) for k in SET}, "start_picture": {**origin, "sha256": _sha(picture)},
+            "seed": c["seed"], "forwards": forwards, "mode": c["mode"], "variant": variant, "video_shift_ran": ran_shift, "chain": chain, "keyframe_noise_aug_ran": ran_aug, "arm_env": {k: os.environ.get(k) for k in SET}, "start_picture": {**origin, "sha256": _sha(picture)},
             "size": f"{WIDTH}x{HEIGHT}", "frames": c["frames"],
             "prompt_sha256": cases[c["case"]]["sha256"][:12], "prompt_chars": cases[c["case"]]["chars"], "weights": weights,
             "pattern_ran": pattern, "lowres_forwards": n_low, "lowres_latent": low.group(3) if low else None,
@@ -443,12 +522,14 @@ def test_t1205(mesh_device):
                 continue
             two = (c["mode"] == "e", c["frames"])  # a second keyframe or another length is a new packed shape: its first clip traces again
             need = 25.0 + c["forwards"] * 2.5 + (50.0 if two not in compiled else 0.0)
+            if c.get("chain"):  # the client path of the source clip (pin, x264, decode), and a changed arm's table writes
+                need += (12.0 if c["source"] else 0.0) + (15.0 if len(c["chain"]) > 2 else 0.0)
             if out_of_time(name, need):
                 break
             try:
                 render(c)
             except ValueError as e:  # a variant the pipeline refuses before its denoise: recorded, the other clips go on
-                if not any((c.get("variant") or {}).values()):
+                if not (any((c.get("variant") or {}).values()) or c.get("chain")):
                     raise
                 stopped.append(f"{name}: refused ({e})")
                 continue
