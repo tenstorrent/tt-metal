@@ -133,6 +133,17 @@ void PointToPointOp::validate(const operation_attributes_t& operation_attributes
             output_tensor.device() == mesh_device,
             "Output tensor must be allocated on same mesh device as input tensor");
     }
+
+    const auto& optional_intermediate_tensor = tensor_args.optional_intermediate_tensor;
+    if (optional_intermediate_tensor.has_value() && operation_attributes.send_coord != operation_attributes.receive_coord) {
+        const auto intermediate_spec = compute_output_specs(operation_attributes, tensor_args).at(0);
+        TT_FATAL(
+            optional_intermediate_tensor->tensor_spec() == intermediate_spec,
+            "Intermediate tensor spec {} does not match computed intermediate spec {}",
+            optional_intermediate_tensor->tensor_spec(),
+            intermediate_spec);
+    }
+
     const uint32_t l1_alignment = tt::tt_metal::hal::get_l1_alignment();
     const uint32_t input_page_size_bytes = input_tensor.tensor_spec().compute_page_size_bytes();
 

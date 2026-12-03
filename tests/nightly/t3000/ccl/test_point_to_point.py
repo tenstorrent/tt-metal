@@ -332,6 +332,34 @@ def test_point_to_point_optional_intermediate(mesh_device):
 
 @pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}], indirect=True)
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+def test_point_to_point_rejects_intermediate_with_input_layout(mesh_device):
+    shape, coords = ((1, 1, 32, 32), ((0, 0), (0, 1)))
+    devices = prod(list(mesh_device.shape))
+    multi_device_shape = tuple(s * (devices if i == 0 else 1) for i, s in enumerate(shape))
+    coord0, coord1 = (ttnn.MeshCoordinate(c) for c in coords)
+
+    input_tensor = ttnn.from_torch(
+        torch.zeros(multi_device_shape, dtype=torch.bfloat16),
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh_device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ShardTensorToMesh(mesh_device, dim=0),
+    )
+    # An intermediate that keeps the input's dtype and TILE layout does not have one packet per page.
+    stale_intermediate = ttnn.from_torch(
+        torch.zeros((2, 2048), dtype=torch.bfloat16),
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh_device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    with pytest.raises(RuntimeError, match="Intermediate tensor spec"):
+        ttnn.point_to_point(
+            input_tensor, coord0, coord1, topology=ttnn.Topology.Linear, intermediate_tensor=stale_intermediate
+        )
+
+
+@pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}], indirect=True)
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 def test_point_to_point_cache_hit_with_output_tensor(mesh_device):
     # Regression test for issue #45422. Two p2p invocations with the same coord pair
     # (so the second is a program-cache hit) but distinct input/output buffers, both

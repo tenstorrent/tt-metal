@@ -32,11 +32,6 @@ tt::tt_metal::ProgramDescriptor receive_program_factory(
     const auto [packet_size_bytes, num_pages_per_packet, num_page_segments, total_packets] =
         detail::compute_aligned_packet_dims(
             output_tensor.dtype(), output_page_size_bytes, output_num_pages, l1_alignment);
-    TT_FATAL(
-        intermediate_tensor.buffer()->page_size() == packet_size_bytes,
-        "Intermediate tensor page size {} must equal the packet size {}",
-        intermediate_tensor.buffer()->page_size(),
-        packet_size_bytes);
     // distribute work
     const CoreCoord use_cores = {1, 1};
 
