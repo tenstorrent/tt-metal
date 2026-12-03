@@ -98,11 +98,13 @@ tt::tt_metal::ProgramDescriptor build_multicast_descriptor_at(
     TT_FATAL(
         e_coord.has_value() || w_coord.has_value() || n_coord.has_value() || s_coord.has_value(),
         "No neighboring devices");
-    // An even ring's forward route reaches N/2 devices and its backward route N/2-1, so one link direction carries
-    // more. The writer can alternate packets with a route that swaps the two hop counts, on one ring axis of 4 or more
-    // devices: at 2 the swapped backward route has no hop, and two axes' 4 connections would need more packet headers
-    // than the writer's RISC has. It stays off: the done on the second route costs a fixed round trip per gather, and
-    // the bandwidth it gains only shows at sizes where unicast is selected.
+    // An even ring's forward route reaches N/2 devices and its backward route N/2-1. When on, the writer alternates
+    // packets with a route that swaps the two hop counts and sends done on every route (the reader waits for
+    // num_routes * (N-1)). Off because measured, it gained nothing and regressed slightly in edge cases: the second
+    // route's done costs a fixed round trip per gather, and its bandwidth gain only shows where unicast is selected.
+    // Kept as a switch to re-evaluate if that changes. Turning it on also needs the topology gate back: a single ring
+    // axis of an even N >= 4 (at 2 the swapped backward route has no hop; two axes' 4 connections need more packet
+    // headers than the writer's RISC has).
     constexpr bool load_balance_across_alt_routes = false;
     constexpr uint32_t num_routes = load_balance_across_alt_routes ? 2 : 1;
 
