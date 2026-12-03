@@ -17,6 +17,10 @@ records the step, the tt-metal version that wrote it and whatever the caller add
 
 With ``trainable_only`` a run saves only the parameters that take a gradient, with their optimizer state: a LoRA run
 writes its adapters, not the frozen base it loads from elsewhere at every start.
+
+``saver`` and ``loader`` are ``save`` and ``load`` on the step directory. A caller that lays its checkpoints out
+another way calls those two with a directory of its own: ``ttml.jobs`` keeps the state in ``ckpt-step-<N>/state``,
+next to the PEFT adapter or HuggingFace model it exports.
 """
 
 from __future__ import annotations
@@ -68,10 +72,9 @@ class DcpCheckpointing:
             trainer.config.checkpoint_dir, dcp.step_dir_name(trainer.step, trainer.config.checkpoint_prefix)
         )
 
-    def saver(self, trainer: Any, path: str | None = None) -> str:
-        """Save the trainer's state at its current step; returns the checkpoint directory. *path* (the file name the
-        trainer proposes) is ignored: a dcp checkpoint is a directory named by the step."""
-        directory = self.directory(trainer)
+    def save(self, trainer: Any, directory: str | os.PathLike) -> str:
+        """Save the trainer's state at its current step into the checkpoint *directory*; returns it."""
+        directory = os.fspath(directory)
         header = {**self.header, "step": int(trainer.step), "tt_metal_version": tt_metal_version()}
         dcp.save(
             directory,
@@ -82,20 +85,32 @@ class DcpCheckpointing:
             overwrite=True,
             trainable_only=self.trainable_only,
         )
-        if self.keep_last is not None:
-            self._rotate(trainer.config.checkpoint_dir, trainer.config.checkpoint_prefix)
         return directory
 
-    def loader(self, trainer: Any, path: str) -> int:
-        """Restore the trainer's state from the checkpoint directory *path*; returns its step."""
+    def load(self, trainer: Any, directory: str | os.PathLike) -> int:
+        """Restore the trainer's state from the checkpoint *directory*; returns its step."""
+        directory = os.fspath(directory)
         dcp.load(
-            path,
+            directory,
             model=trainer.model,
             optimizer=trainer.optimizer,
             dataloader=_stateful(trainer.train_dataloader),
             trainable_only=self.trainable_only,
         )
-        return int(dcp.read_header(path)["step"])
+        return int(dcp.read_header(directory)["step"])
+
+    def saver(self, trainer: Any, path: str | None = None) -> str:
+        """The trainer's ``checkpoint_saver``: ``save`` into the step's directory under its ``checkpoint_dir``, then
+        rotate; returns the directory. *path* (the file name the trainer proposes) is ignored: a dcp checkpoint is a
+        directory named by the step."""
+        directory = self.save(trainer, self.directory(trainer))
+        if self.keep_last is not None:
+            self._rotate(trainer.config.checkpoint_dir, trainer.config.checkpoint_prefix)
+        return directory
+
+    def loader(self, trainer: Any, path: str) -> int:
+        """The trainer's ``checkpoint_loader``: ``load`` from the checkpoint directory *path*; returns its step."""
+        return self.load(trainer, path)
 
     @staticmethod
     def latest(checkpoint_dir: str, prefix: str = "") -> str | None:
