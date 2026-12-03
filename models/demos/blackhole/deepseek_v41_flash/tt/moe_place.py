@@ -66,6 +66,17 @@ def assignment(layer_id):
     return validate(a)
 
 
+def p_router_perm(layer_id):
+    """(pone share S3: P reads these decode experts in place) P's router-row order: perm[b] = the expert rel7 holds at chip
+    b // 12, slot b % 12 - the (b % 12)-th smallest id e with a[e] == b // 12 (the stable argsort the weights are sharded
+    by), a = this layer's placement, sequential when off. P's MoE block puts its expert b on device b // 12 (row-major
+    mesh order, as rel7's shards) and permutes its router rows / bias / bias_vl by perm."""
+    a = assignment(layer_id) or sequential()
+    epc = NE // NCHIP
+    per = {d: sorted(e for e in range(NE) if a[e] == d) for d in range(NCHIP)}
+    return [per[b // epc][b % epc] for b in range(NE)]
+
+
 def tag(a):
     return "pl" + hashlib.sha1(",".join(map(str, a)).encode()).hexdigest()[:10]
 
