@@ -898,6 +898,46 @@ _BROKEN_TTML = {
     "missing_dependency": "import marker_missing_dependency",
 }
 
+_IMPORT_TTML_SCRIPT = textwrap.dedent(
+    """
+    import os, sys
+    if os.environ.get("TTML_TEST_BLOCK_TOP_LEVEL_TTML") == "1":
+        class _BlockTopLevel:
+            def find_spec(self, fullname, path, target=None):
+                if fullname == "_ttml":
+                    raise ModuleNotFoundError("No module named '_ttml'", name="_ttml")
+                return None
+
+        sys.meta_path.insert(0, _BlockTopLevel())
+    sys.path[:0] = [p for p in os.environ["TTML_TEST_SYS_PATH"].split(os.pathsep) if p]
+    try:
+        import ttml
+    except ImportError as e:
+        print("IMPORT_ERROR:", e, flush=True)
+    else:
+        print("IMPORTED:", ttml._ttml.__file__, ttml.ops.reshape.reshape.__name__, flush=True)
+    # Skip ttml's exit hooks: they open the cluster, which waits on the device this test process holds.
+    os._exit(0)
+    """
+)
+
+
+def _run_ttml_import_probe(sys_path_entries, *, block_top_level=False):
+    """Runs _IMPORT_TTML_SCRIPT in a fresh interpreter (this process has already imported the real _ttml)."""
+    env = os.environ.copy()
+    env["TTML_TEST_SYS_PATH"] = os.pathsep.join(str(p) for p in sys_path_entries)
+    if block_top_level:
+        env["TTML_TEST_BLOCK_TOP_LEVEL_TTML"] = "1"
+    else:
+        env.pop("TTML_TEST_BLOCK_TOP_LEVEL_TTML", None)
+    return subprocess.run(
+        [sys.executable, "-c", _IMPORT_TTML_SCRIPT],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
 
 def _import_ttml_with_broken_build_dir_ttml(tmp_path, failure, packaged):
     """Imports a copy of the ttml package in a fresh interpreter, with a broken _ttml first on sys.path.
@@ -912,22 +952,7 @@ def _import_ttml_with_broken_build_dir_ttml(tmp_path, failure, packaged):
     if packaged:
         extension = ttml._ttml.__file__
         (package / os.path.basename(extension)).symlink_to(extension)
-    script = textwrap.dedent(
-        f"""
-        import os, sys
-        sys.path[:0] = [{str(broken)!r}, {str(tmp_path / "site")!r}]
-        try:
-            import ttml
-        except ImportError as e:
-            print("IMPORT_ERROR:", e, flush=True)
-        else:
-            print("IMPORTED:", ttml._ttml.__file__, ttml.ops.reshape.reshape.__name__, flush=True)
-        # Skip ttml's exit hooks: they open the cluster, which waits on the device this test process holds.
-        os._exit(0)
-        """
-    )
-    # A fresh interpreter: this one has already imported the real _ttml.
-    return subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120)
+    return _run_ttml_import_probe([broken, tmp_path / "site"])
 
 
 @pytest.mark.parametrize("failure", list(_BROKEN_TTML))
@@ -953,21 +978,7 @@ def _import_ttml_with_broken_packaged_ttml(tmp_path, failure):
     package = tmp_path / "site" / "ttml"
     shutil.copytree(os.path.dirname(ttml.__file__), package, ignore=shutil.ignore_patterns("__pycache__", "_ttml*"))
     (package / "_ttml.py").write_text(_BROKEN_TTML[failure] + "\n")
-    script = textwrap.dedent(
-        f"""
-        import os, sys
-        sys.path[:0] = [{str(tmp_path / "site")!r}]
-        try:
-            import ttml
-        except ImportError as e:
-            print("IMPORT_ERROR:", e, flush=True)
-        else:
-            print("IMPORTED:", flush=True)
-        os._exit(0)
-        """
-    )
-    # A fresh interpreter: this one has already imported the real _ttml.
-    return subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120)
+    return _run_ttml_import_probe([tmp_path / "site"], block_top_level=True)
 
 
 @pytest.mark.parametrize("failure", list(_BROKEN_TTML))
