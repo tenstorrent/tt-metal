@@ -125,6 +125,57 @@ def tail_exact(n: int, starts: dict, l20_window: bool = False, keep: int = WIN) 
     return dict(window_rows=win_ok, taps=taps_ok, last128=out_ok, first_token=e[39] <= n - 1, rows=rows, e=e)
 
 
+def tip_of(n: int, block: int = 512) -> int:
+    """The APC tip: the last multiple of ``block`` <= n (the next turn's resume point)."""
+    return int(n) // block * block
+
+
+def halo_exact(n: int, starts: dict, at: int, l20_window: bool = False) -> bool:
+    """APC part B (apc F-A13): the halo record at block end ``at`` = every decoder layer's window rows [at - 128, at): exact iff each layer
+    20..39 ran there and its input is exact from at - 128."""
+    if at <= 0:
+        return True
+    e = exact_from(n, starts, l20_window)
+    lo = max(0, at - WIN)
+    return all(starts[L] <= lo and e[L - 1] <= lo for L in range(20, 40))
+
+
+def stair_search(
+    n: int,
+    tip: int | None = None,
+    shapes=(1024, 2048, 3072, 4096, 5120),
+    l20_window: bool = False,
+    need_tip: bool = True,
+):
+    """T-stair design (CPU): the cheapest per-layer chunk shape X_L (L = 20..39, non-increasing up the stack: each step takes the last rows
+    of the layer below; step start = n - X_L, 32-aligned down) such that everything decode / the drafter read is exact at n (tail_exact) and,
+    with ``need_tip``, the APC tip's part-B halo is exact (halo_exact at tip_of(n)). -> (rows, {layer: shape}) or None.
+    """
+    import itertools
+
+    tip = tip_of(n) if tip is None else int(tip)
+    best = None
+    S = sorted(shapes, reverse=True)
+    # a non-increasing sequence of 20 shapes = how many layers take each shape (compositions of 20 into len(S) parts)
+    for cut in itertools.combinations(range(20 + len(S) - 1), len(S) - 1):
+        counts, prev = [], -1
+        for c in cut + (20 + len(S) - 1,):
+            counts.append(c - prev - 1)
+            prev = c
+        seq = [x for x, k in zip(S, counts) for _ in range(k)]
+        rows = sum(seq)
+        if best is not None and rows >= best[0]:
+            continue
+        starts = {L: max(0, (n - x) // 32 * 32) for L, x in zip(range(20, 40), seq)}
+        r = tail_exact(n, starts, l20_window)
+        if not (r["window_rows"] and r["taps"] and r["last128"]):
+            continue
+        if need_tip and not halo_exact(n, starts, tip, l20_window):
+            continue
+        best = (rows, dict(zip(range(20, 40), seq)))
+    return best
+
+
 # --------------------------------------------------------------------------------------------------------------------------- weights
 def dense_host(
     wq_b: torch.Tensor, wo_a: torch.Tensor, wo_b: torch.Tensor, n_heads=64, head_dim=HEAD_DIM, groups=8, rank=1024

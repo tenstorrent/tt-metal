@@ -698,3 +698,21 @@ def test_decoder_halo_exactness_for_apc():
             )  # (the tip only: 134 rows + the 32-alignment of the last step; a block end further back has inexact decoder halos)
         else:
             assert back >= 512  # (uniform R = 3072: halos at block ends up to ~n - 512 and more are exact)
+
+
+# ==================================================================================================== T-stair anchored at the APC tip (apc F-A13)
+@pytest.mark.parametrize("d", [0, 100, 134, 159, 160, 287, 288, 415, 416, 511])
+def test_stair_tip_anchored(d):
+    """the cheapest legal per-layer shapes with decode exact at n AND the tip's part-B halo exact (apc PONE_APC_B_RULE=tip): the step
+    boundaries move with d = n - tip (layers move from the 1024 step into the 3072 step), never more than 45,056 rows"""
+    n = 100 * 1024 + d
+    rows, seq = PT.stair_search(n)
+    starts = {L: max(0, (n - x) // 32 * 32) for L, x in seq.items()}
+    r = PT.tail_exact(n, starts)
+    assert r["window_rows"] and r["taps"] and r["last128"] and PT.halo_exact(n, starts, PT.tip_of(n))
+    k3 = 5 + (d >= 160) + (d >= 288) + (d >= 416)  # layers on 3072 (the rest: 8 on 2048, 20 - 8 - k3 on 1024)
+    assert sorted(seq.values(), reverse=True) == [3072] * k3 + [2048] * 8 + [1024] * (12 - k3), (d, seq)
+    assert rows == 38912 + 2048 * (k3 - 5) <= 45056
+    # the n-anchored staircase misses the tip's halo once d > 134 + its last step's 32-alignment slack (apc: ~74 % of prompts)
+    st = PT.layer_starts(n, mode="stair")
+    assert PT.halo_exact(n, st, PT.tip_of(n)) == (d <= 134 + (n - 1024) % 32)
