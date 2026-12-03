@@ -176,6 +176,38 @@ R4. Then the 'Next step' list below (step 0 first).
 - When the hold is lifted by a spec line instead of the file: remove the hold line from `blx04-submit.sh` (temp file,
   `mv` over it) and commit with tp-commit.
 
+## RUN 4512 (06:55-07:20 PST 12-03): hold lifted, gate set to the coordinator's 372 G line, sequence relaunched, job 440
+
+- Spec update (urgent, message id 2802, 06:28 PST): the LCM hold is lifted; the coordinator made
+  `/home/smarton/fasth3/private/urgent-2779-rows-out` at 06:46 PST, so the hold line in `t1123/blx04-submit.sh` passes
+  (left in place, harmless). "Go on now with the two weight rebuilds (a leaf only with 372 G free on /home before it;
+  the 300 G floor stays)".
+- The sequence's own gate wanted 393 G (300 + 63 + margin 30) and /home had 376 G: the rows would never have started.
+  Three coordinator updates (01:14, 05:34, 07:02 PST) name 372 G, and a newer order beats the older spec step ("never
+  loosen it"), so `MARGIN_G` in `t1123/seq1123s.sh` went 30 -> 9 (372 = 300 + 63 + 9), commit 0cfb365735b9. This is a
+  deviation from the spec's step 4 as first written: say so in the hand-off. `seq1123s.sh --gate` after it: "376 G
+  free on /home, 1031 G in data, margin 9 G; 63 G more: room; 126 G more: no room" (so one leaf at a time holds).
+- To make the running sequence read the new margin I stopped my own two detached jobs with `ttp detach --stop`
+  (`look1197c`, then `seq1197c`, both of run 4477, both rc 137; no broker job of ours was in line, none ended) and
+  relaunched at 07:05 PST from run 4512:
+  `ttp detach seq1197d --idle-ok "waits on the blx04 broker" -- env TASKNO=1197 OBS="o408 o423 o379" CLIPNOTIFY=0 bash tt-project/t1123/seq1123s.sh v1nm025`
+  `ttp detach look1197d --idle-ok "waits on the rows' sequence, which waits on the blx04 broker" -- bash tt-project/t1123/lookfollow1123.sh /home/smarton/fasth3/tt-metal/tt-project/state/runs/4512/seq1197d.rc v1nm025lx v1nm025hf`
+  `wait1197.sh` now tests `runs/4512/seq1197d.rc` and `runs/4512/look1197d.rc`.
+- Checked before the relaunch: `fasth3-box-health blx04` rc 0, `ttp occupancy blx04` free, no t1123 job in line, base
+  `h3-layout/v1nm025` there, both leaves gone, MemAvailable 242 GB, device-lint rc 0 on both specs, killscan clean.
+- The lx chain first adopted old job 363 (cancelled in the queue on 12-02, no try), then submitted **blx04 job 440**
+  at 07:07 PST (row v1nm025lx's leaf-writing job; place 5, then 4, behind 436, 438, 439). Row v1nm025hf waits for it
+  (one leaf at a time).
+- Job count, no spare: 15 ran (351 and 357 are this task's). lx: 351 + 440 (leaf, ends exit 7 by design) + render = 3
+  = its row cap. hf: 357 + leaf job + render = 3 = its row cap. Task: 15 + 4 = 19 = CAP. A preempt of any of the four
+  ends that row at its cap (chain exit 16) or the task at 19 (exit 17): then report the row not rendered; the caps
+  stay as they are (update: "your caps unchanged").
+- Disk: 374 G free at 07:09 PST; after the lx leaf about 311 G. Under 300 G every FastH3 submit is refused by
+  device-lint until room is back (the coordinator's disk pass, task #1229): the row would wait, not break. The hf
+  leaf needs 372 G again: it starts only after lx's leaf is removed (the sequence does that when lx's clips are kept).
+- Next wake: the 'Next step' list below when `chains/look-v1nm025{lx,hf}.rc` exist. If `runs/4512/seq1197d.rc` exists
+  without them: read `runs/4512/seq1197d.log` and `chains/seq.log`'s tail, and `chains/v1nm025{lx,hf}.done`.
+
 ## Next step (the wake after `wait1197.sh` passes; written for `wait1197lx` by run 4380, still the list)
 
 0. Read `chains/v1nm025lx.results`, `chains/v1nm025hf.results`, `chains/look-v1nm025{lx,hf}.rc` and `chains/seq.log`'s
