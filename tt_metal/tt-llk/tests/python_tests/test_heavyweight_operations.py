@@ -580,8 +580,13 @@ def test_matmul_fidelity_changes_the_answer():
 # DataCopyGolden, the architecture bindings, and chain checking
 
 
-def test_datacopy_round_trips_its_input():
-    out = DataCopyGolden(arch=QUASAR).run(
+@pytest.mark.parametrize(
+    "arch", [QUASAR, BLACKHOLE, WORMHOLE], ids=["Quasar", "Blackhole", "Wormhole"]
+)
+def test_datacopy_round_trips_its_input(arch):
+    """The only test that runs DataCopyGolden's own chain, so the architectures
+    `_VALIDATED_ON` claims for it are the ones this is parametrized over."""
+    out = DataCopyGolden(arch=arch).run(
         [torch.full((TILE,), 1.5)], DataFormat.Float16_b, DataFormat.Float16_b
     )
     assert out.flatten().tolist() == [1.5] * TILE
