@@ -33,15 +33,22 @@ def mode() -> str:
 
 
 def _op_of(graph, idx: int) -> str:
-    """the op a graph node belongs to: the nearest function_start before it at a lower stacking level"""
-    lvl = int(graph[idx].get("stacking_level", 0) or 0) if isinstance(graph[idx], dict) else 0
+    """the op chain a graph node belongs to, outermost first ("ttnn::slice > tt::tt_metal::create_device_tensor"): the enclosing
+    function_start nodes found walking back, each at a lower stacking level than the last (at most 4)"""
+    node = graph[idx] if isinstance(graph[idx], dict) else {}
+    want = int(node.get("stacking_level", 0) or 0)
+    chain = []
     for j in range(idx - 1, -1, -1):
         n = graph[j]
         if not isinstance(n, dict) or n.get("node_type") != "function_start":
             continue
-        if int(n.get("stacking_level", 0) or 0) <= lvl:
-            return str(n.get("params", {}).get("name", "?"))
-    return "?"
+        lvl = int(n.get("stacking_level", 0) or 0)
+        if lvl <= want and (not chain or lvl < want):
+            chain.append(str(n.get("params", {}).get("name", "?")))
+            want = lvl
+            if lvl <= 0:
+                break
+    return " > ".join(reversed(chain[:4])) if chain else "?"
 
 
 def scratch_of(graph) -> list:
@@ -73,6 +80,34 @@ def scratch_of(graph) -> list:
         if size and k2 not in seen:
             seen.add(k2)
             out.append(dict(type=t, lo=addr, hi=addr + size, device=p.get("device_id"), op=_op_of(graph, i0)))
+    return out
+
+
+def kept_of(graph) -> list:
+    """graph-capture nodes -> [{type, lo, hi, device, op}]: the buffers allocated inside the span and NOT freed in it (alive after
+    the capture: under TRACE_SAFE only the caller's outputs may be; anything else is a leak whose address a replay owns)
+    """
+    live = {}
+    for idx, node in enumerate(graph or ()):
+        if not isinstance(node, dict) or node.get("node_type") not in ("buffer_allocate", "buffer_deallocate"):
+            continue
+        p = node.get("params", {})
+        t = BUFFER_TYPES.get(str(p.get("buffer_type")))
+        if t is None:
+            continue
+        addr = int(p.get("address", 0))
+        key = (p.get("device_id"), t, addr)
+        if node["node_type"] == "buffer_allocate":
+            live[key] = (int(p.get("max_size_per_bank") or p.get("size") or 0), idx)
+        else:
+            live.pop(key, None)
+    out = []
+    for (dev, t, addr), (size, idx) in sorted(live.items(), key=lambda kv: (str(kv[0][1]), kv[0][2])):
+        if (t, addr) in {
+            (x["type"], x["lo"]) for x in out
+        }:  # (one entry per range: the mesh's devices allocate in lock-step)
+            continue
+        out.append(dict(type=t, lo=addr, hi=addr + size, device=dev, op=_op_of(graph, idx)))
     return out
 
 
@@ -174,12 +209,35 @@ def install(ttnn=None, log=print) -> bool:
                 _STATE["open"].pop()
                 graph = ttnn.graph.end_graph_capture()
                 _STATE["scratch"][(id(device), str(tid))] = scratch_of(graph)
+                kept = kept_of(graph)
+                _STATE.setdefault("kept", {})[(id(device), str(tid))] = kept
+                if kept:
+                    log(
+                        f"PONE_TRACE_KEPT trace {tid}: {len(kept)} buffer(s) allocated in the capture and alive after it: {kept[:12]}"
+                    )
 
     def execute_trace(device, tid, *a, **k):
         sc = _STATE["scratch"].get((id(device), str(tid)))
-        if sc:
+        if (sc or _STATE.get("kept", {}).get((id(device), str(tid)))) and not _STATE.get("disabled"):
+            try:  # (a device without memory views, or a probe that fails: the check is off, the run goes on; said once)
+                if _STATE["probe"] is None and not probe(ttnn, device):
+                    raise RuntimeError("probe: a DRAM buffer's address is in no allocated block (base offset wrong)")
+                blocks = _views(ttnn, device)
+            except Exception as e:  # noqa: BLE001
+                _STATE["disabled"] = f"{type(e).__name__}: {str(e)[:200]}"
+                log(f"PONE_TRACE_OVERLAP disabled: {_STATE['disabled']}")
+                return execute(device, tid, *a, **k)
             _STATE["checks"] += 1
-            hits = overlaps(sc, _views(ttnn, device))
+            # (the trace writes its kept buffers' ranges too: they count as its footprint; a block that is exactly one of them is
+            # taken to be that buffer, still alive (its own memory, reported once as PONE_TRACE_KEPT); any other block over them is a
+            # hazard like one over the scratch)
+            kept = _STATE.get("kept", {}).get((id(device), str(tid)), ())
+            own = {(x["type"], x["lo"], x["hi"]) for x in kept}
+            hits = [
+                (sx, b)
+                for sx, b in overlaps(list(sc or ()) + list(kept), blocks)
+                if (sx["type"], b[0], b[1]) not in own
+            ]
             if hits:
                 report(tid, sc, hits, log)
                 if mode() == "strict":
@@ -206,4 +264,10 @@ def summary() -> dict:
         reports=len(_STATE["reports"]),
         overlaps=sum(r["n"] for r in _STATE["reports"]),
         probe=_STATE["probe"],
+        disabled=_STATE.get("disabled"),
+        kept={
+            k[1]: [(x["type"], x["lo"], x["hi"] - x["lo"], x["op"]) for x in v]
+            for k, v in _STATE.get("kept", {}).items()
+            if v
+        },
     )
