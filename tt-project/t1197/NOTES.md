@@ -30,7 +30,50 @@ Done:
     the look of row v1nm025lx is made or skipped, the follower ended, seq.log is silent for 30 min, or at 01:17.
 - No device job submitted by a model; the sequence submits them (0 of 6 so far at the hand-off).
 
-## Next step (the wake after `wait1197lx` ends)
+## RUN 4389 (22:00-22:20 PST 12-02): job 351's exit code fixed, row v1nm025lx started again, hand-off `waiting`
+
+- The wake found `chains/look-v1nm025lx.rc` = "skipped: row v1nm025lx ended with chain code 1": blx04 job 351
+  (row v1nm025lx's first job, 21:47-21:57 PST) ended "failed, exit 6", 0 clips, and the chain stopped (no retry on 6).
+- Cause, from `/home/smarton/fasth3/data/t1123/out/v1nm025lx.d/run.last.log`: the job converted the stack (214.4 s),
+  wrote the leaf (`"cache": "written", "load_s": 524.0`) and was then ended by the test's own clock,
+  first error line `E       Failed: Timeout (>555.0s) from pytest-timeout.`; pytest closed in 558.03 s with rc 1, 2 s
+  before the outer `timeout` (565 s) would have ended it with 124. run1123s.sh counted only 124/130/143 as the
+  resumable end (exit 7), so it returned 6. The four first jobs of task #1123 (242, 257, 299, 320) hit the same
+  pytest-timeout and ended 7. The device closed cleanly, no preempt, no model error. It is the expected leaf-writing
+  job with a wrong exit code: one failure of the row's first job, not two for the same reason.
+- Fix: `t1123/run1123s.sh` now returns 7 when run.last.log has the pytest-timeout line and no `E ...Error|Exception`
+  line (commit 2018adf92623), in place before job 357 (row v1nm025hf's first job) starts.
+- Row v1nm025lx again, for its render job (the leaf is on disk:
+  `/home/smarton/fasth3/data/t1123/dit_cache-v1nm025/minimax-h3/transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16_97b775707bb5_x1.0`):
+  `chains/look-v1nm025lx.rc` renamed `look-v1nm025lx.rc.skipped-job351`; detached from run 4389
+  (`tt-project/state/runs/4389/`):
+  - `chain1197lx` (pid 3730453): `env TASKNO=1197 OBS="o408 o423" CLIPNOTIFY=0 bash t1123/chain1123s.sh v1nm025lx
+    v1nm025lx.d alley-10-f4-d-s6,ex4s-10-f4-d-s44 - 3` (3 = one retry after a preempt; the row has used 1 job). Its
+    submit of `v1nm025lx.2` is refused while job 357 waits ("at most one of its jobs waits at a time") and is retried
+    every 300 s, up to 40 times: it goes in once 357 runs.
+  - `look1197lx` (pid 3756346): `lookfollow1123.sh <runs/4389/chain1197lx.rc> v1nm025lx` (the look when the row ends 0).
+  - Still alive from run 4380: `seq1197` (pgid 1905444; it drives row v1nm025hf, job 357) and `look1197` (pgid
+    1935862; it makes the look when row v1nm025hf ends 0; that look shows both arms if lx's clips are there).
+- Deviation from step 5 (one leaf at a time), caused by job 351's exit code: when job 357 writes the HyperFlow leaf,
+  two leaves (126 G) and the base are on disk until the sequence removes them. /home had 452 G free at 22:05 PST;
+  about 389 G after, above the 300 G line. The alternative (delete lx's leaf, write it again) costs 2 more jobs.
+  `seq1123s.sh --gate` at 22:05 PST: no room for a further 63 G write, so nothing else that writes a leaf starts.
+- Removal at the end: the sequence removes `h3-layout/v1nm025` and `dit_cache-v1nm025` when row v1nm025hf ends
+  clean and row v1nm025lx's `.done` is 0 with its clips exported. If lx ends after hf, they stay: remove them then
+  with literal paths (item 7 below), after both rows' clips are exported.
+- Jobs: 14 of 19 counted at 22:05 PST (351 the last ended; 357 queued). Left: lx 1 (2 with a preempt), hf 2.
+- `tp-commit --check` lists `tt-project/t1196/rows1196.py`: task #1196's file, not mine, not touched.
+- Wait: `bash tt-project/t1197/wait1197.sh 1796285291` (retry_when; exit 0 when both looks are there, one is 40
+  minutes old without the other, every detached job ended, or at 00:08 PST 12-03).
+
+## Next step (the wake after `wait1197.sh` passes; written for `wait1197lx` by run 4380, still the list)
+
+0. Read `chains/v1nm025lx.results`, `chains/v1nm025hf.results`, `chains/look-v1nm025{lx,hf}.rc` and `chains/seq.log`'s
+   tail first. A row whose job failed: quote the last 20 lines and the first error line of
+   `/home/smarton/fasth3/data/t1123/out/<row>.d/run.last.log`. A row whose first job failed twice for the same reason
+   gets no third try (report it not runnable). If lx's look was made before hf's clips existed, the hf look (made
+   later by `look1197`) covers both arms: use the newest sheets.
+
 
 1. `tail -20 tt-project/t1123/chains/seq.log`; `cat chains/v1nm025lx.ran chains/v1nm025lx.results
    chains/look-v1nm025lx.rc`. A first job that ends `failed exit 7` at its time limit after writing the leaf is the
