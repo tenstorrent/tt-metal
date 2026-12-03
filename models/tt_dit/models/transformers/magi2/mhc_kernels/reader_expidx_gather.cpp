@@ -100,9 +100,17 @@ void kernel_main() {
         }
         pos += k;
     }
+#if IX_NOPAD  // the expert kernel reads only the first counts[g] entries: write those (64-byte rounded) only
+    const uint32_t nbytes = pos == 0 ? 64 : (pos * 4 + 63) & ~63u;
+    for (uint32_t q = pos; q < nbytes / 4; ++q) {
+        run[q] = IX_HL * IX_N;
+    }
+#else
     for (; pos < IX_N; ++pos) {
         run[pos] = IX_HL * IX_N;
     }
-    noc.async_write(CoreLocalMem<uint32_t>(run_l1), xri_acc, IX_N * 4, {}, {.page_id = 0, .offset_bytes = me * IX_N * 4});
+    constexpr uint32_t nbytes = IX_N * 4;
+#endif
+    noc.async_write(CoreLocalMem<uint32_t>(run_l1), xri_acc, nbytes, {}, {.page_id = 0, .offset_bytes = me * IX_N * 4});
     noc.async_write_barrier();
 }

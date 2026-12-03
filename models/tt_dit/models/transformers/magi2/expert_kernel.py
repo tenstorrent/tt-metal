@@ -47,6 +47,7 @@ CFG = {
     "gallop": int(os.environ.get("MAGI2_EXPK_GALLOP", "0")),  # 1: the deal's budget search gallops up from its bound
     "cpipe": int(os.environ.get("MAGI2_EXPK_CPIPE", "0")),  # 1: combine_idx with the pipelined reader (same values)
     "cdense": int(os.environ.get("MAGI2_EXPK_CDENSE", "0")),  # 1: combine_idx as W @ (densely packed routed rows)
+    "iscan": int(os.environ.get("MAGI2_EXPK_ISCAN", "0")),  # 1: routing index scan / gather with less work
     "cdiag": 0,  # diagnostics of the dense combine only (wrong results): bit 1 no scan, 2 no math, 4 no writes  # 1: the deal's neighbour cores spread over the grid
     "wbuf": int(os.environ.get("MAGI2_EXPK_WBUF", "2")),  # weight blocks buffered (reader prefetch depth)  # 1: matmuls as one math MOP per reuse row (bit-identical)
     "noact": 0,  # diagnostic only: 1 skips the activation (wrong results), to time the SFPU's share
@@ -255,6 +256,8 @@ def routing_index(wl: ttnn.Tensor):
     xri = _u32(device, [1, g * n])
     defines = [("IX_HL", str(hl)), ("IX_N", str(n)), ("IX_T", str(t)), ("IX_P", str(p)), ("IX_LMAX", str(lmax)),
                ("IX_GRID_Y", str(grid.y))]  # fmt: skip
+    iscan = cfg()["iscan"]  # a35: scan skips all-zero face rows; gather writes the routed entries only (default off)
+    defines += [("IX_FASTSCAN", str(iscan)), ("IX_NOPAD", str(iscan))]
     acc = lambda x: ttnn.TensorAccessorArgs(x).get_compile_time_args()  # noqa: E731
 
     def cb(index, nbytes):
@@ -262,7 +265,7 @@ def routing_index(wl: ttnn.Tensor):
         return ttnn.CBDescriptor(total_size=nbytes, core_ranges=cores, format_descriptors=[
             ttnn.CBFormatDescriptor(buffer_index=index, data_format=ttnn.uint32, page_size=nbytes)])  # fmt: skip
 
-    key = ("expidx", id(device), hl, n, t, p, lmax, grid.x, grid.y, _layouts([wl]))
+    key = ("expidx", id(device), hl, n, t, p, lmax, grid.x, grid.y, iscan, _layouts([wl]))
     hit = _PROGRAMS.get(key)
     if hit is None:
         ntmax = t // p + (1 if t % p else 0)
