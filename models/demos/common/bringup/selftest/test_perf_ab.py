@@ -1,16 +1,20 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""F57: perf picks. The agent makes the change; the orchestrator runs the A/B report (change off and on: frozen tests,
-ladder rungs, one plain profile) with a fake command runner, then waits for the owner, whose decision it applies.
+"""F57: perf picks. The agent makes the change; the orchestrator runs the A/B report (change off and on: since F330 the
+timing items only, profiles, positions and executed-layer performance tests) with a fake command runner, then waits for
+the owner, whose decision it applies.
 And the profile guard: a perf pick whose frozen test failed in this attempt is never profiled. CPU only, no device."""
 
 import json
+import re
+import shlex
 import sys
 from pathlib import Path
 
 import pytest
 
+from models.demos.common.bringup.core import batch as B
 from models.demos.common.bringup.core import metrics as M
 from models.demos.common.bringup.orchestrator import DONE, HUMAN, Orchestrator, decide
 from models.demos.common.bringup.selftest.conftest import record_cmd
@@ -24,6 +28,10 @@ GATE = (
     f"--no-precompile --run-all {LADDER} && TT_METAL_DEVICE_PROFILER=1 BRINGUP_PROFILE_OPS=1 "
     f"scripts/run_safe_pytest.sh --run-all --no-precompile {PROFILE}"
 )
+POSITIONS = "models/demos/common/bringup/tests/test_positions.py"
+R_POS = f"scripts/run_safe_pytest.sh --no-precompile --run-all {POSITIONS}"
+# F330: a gate whose every unit is a timing item, so an A/B side covers the whole gate and F105 may reuse it
+TIMING_GATE = f"TT_METAL_DEVICE_PROFILER=1 scripts/run_safe_pytest.sh --run-all --no-precompile {PROFILE}"
 LADDER_SPEC = [
     {"name": "s64", "seq": 64, "chunk": 32},
     {"name": "last", "seq": 128, "chunk": 32, "golden": "full", "prefix_from_golden": True},
@@ -51,16 +59,29 @@ def pick(**kw):
 QUICK_LIMITS = {}
 
 
-def fake_runner(calls):
-    """Stands in for the device: the change (no TOY_FIDELITY) fails the component check and runs faster."""
+def fake_runner(calls, on_of=None):
+    """Stands in for the device: the change (no TOY_FIDELITY) fails the component check and runs faster. A batch
+    process (F259: an A/B side's shareable runs in one process, core/batch.py) runs its plan's entries as the single
+    runs they replace, each into its own results dir and log, and leaves the plan's results file as the real one does.
+    ``on_of(env)``: which side a run measures (default: the TOY_FIDELITY switch)."""
+    on_of = on_of or (lambda env: env.get("TOY_FIDELITY", "hifi2") == "hifi2")
 
-    def run_cmd(cmd, env, log):
-        on = env.get("TOY_FIDELITY", "hifi2") == "hifi2"
+    def one(cmd, env, log, append=False):
+        on = on_of(env)
         out = Path(env[M.RESULTS_ENV])
-        calls.append({"cmd": cmd, "on": on, "dir": out, "rung": env.get("BRINGUP_RUNG"), "ab": env.get("BRINGUP_AB")})
+        calls.append(
+            {"cmd": cmd, "on": on, "dir": out, "rung": env.get("BRINGUP_RUNG"), "ab": env.get("BRINGUP_AB"), "env": env}
+        )
         rec = {}
         text = ""
-        if "test_ladder.py" in cmd:
+        pos = re.search(r"\bBRINGUP_POS=(\d+)", cmd)
+        if pos:  # F230: one chunk at a position, metrics named _p<pos> as testing/profile.py does
+            rec = {"device_ms_total": 90.0 if on else 100.0, "device_ms_experts": 8.0 if on else 12.0}
+            rec.update(chunk_wall_ms=250.0 if on else 300.0, host_launch_ms=150.0 if on else 180.0)
+            rec = {f"{k}_p{pos.group(1)}": v for k, v in rec.items()}
+        elif "test_positions.py" in cmd:  # an executed-layer performance test: an A/B item on both sides (F285)
+            rec = {"steady_wall_ms_p64": 93.0 if on else 108.0}
+        elif "test_ladder.py" in cmd:
             rec = {"pcc_layer_L00": 0.999, "pcc_layer_L01": 0.990 if on else 0.995, "pcc_final_hidden": 0.99}
             rec.update(pcc_logits_tail=0.998, top1_match=1.0, top5_overlap=0.95 if on else 1.0)
         elif "BRINGUP_QUICK=1" in cmd:  # F122: one process a side
@@ -74,10 +95,28 @@ def fake_runner(calls):
             text = "FAIL auto_experts_L02_vs_cpu: rel=0.0168 rel_limit=0.0137 (rel 0.01677 > 0.01367)\n"
             text += "FAILED tests/test_c_x.py::test_component - AssertionError\n"
         out.mkdir(parents=True, exist_ok=True)
-        (out / "P.1.json").write_text(json.dumps({"metrics": {k: {"value": v} for k, v in rec.items()}}))
+        f = out / "P.1.json"  # a batch's runs of one item share its dir (the clean wall, then the profiled run)
+        data = json.loads(f.read_text()) if append and f.exists() else {"metrics": {}}
+        data["metrics"].update({k: {"value": v} for k, v in rec.items()})
+        f.write_text(json.dumps(data))
         log.parent.mkdir(parents=True, exist_ok=True)
-        log.write_text(f"$ {cmd}\n{text}")
+        with open(log, "a" if append else "w") as fh:
+            fh.write(f"$ {cmd}\n{text}")
         return 1 if (text and on) else 0
+
+    def run_cmd(cmd, env, log):
+        if f"{B.PLAN_ENV}=" not in cmd:
+            return one(cmd, env, log)
+        plan = Path(shlex.split(cmd.split(f"{B.PLAN_ENV}=")[1])[0])
+        res = {"running": None, "runs": {}}
+        for e in json.loads(plan.read_text())["entries"]:
+            pre = " ".join(f"{k}={v}" for k, v in e["env"].items() if k != M.RESULTS_ENV)
+            run = f"{pre} scripts/run_safe_pytest.sh --no-precompile --run-all {' '.join(e['args'])}".strip()
+            res["runs"][e["name"]] = {"rc": one(run, {**env, **e["env"]}, Path(e["log"]), append=True), "s": 1.0}
+        B.results_path(plan).write_text(json.dumps(res))
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text(f"$ {cmd}\n")
+        return next((r["rc"] for r in res["runs"].values() if r["rc"]), 0)
 
     return run_cmd
 
@@ -91,7 +130,7 @@ def mk(sandbox, monkeypatch, tmp_path):
     (sandbox.repo / "src/impl.txt").write_text("hifi4\n")
     sandbox.git("add", "src")
     sandbox.git("commit", "-q", "-m", "src")
-    sandbox.write_spec(ladder=LADDER_SPEC)
+    sandbox.write_spec(ladder=LADDER_SPEC, target={"seq": 128, "chunk": 32})  # a real spec's target (validated)
     calls, lines = [], []
 
     def make(tasks, actions):
@@ -127,27 +166,30 @@ def test_the_ab_report_runs_off_and_on_then_waits_for_the_owner(mk):
     st = o.led.state()["P.1"]
     assert "last_run" not in st  # no gate before or after the agent: the gate never ran
     d = o.run_dir / "ab" / "P.1"
-    # per config: the frozen test, the ladder at the gate's rung and at the spec's last rung, one plain profile
+    # F330: per config the timing items only, here the one plain profile; the frozen accuracy test and the ladder run
+    # on neither side (the 'off' side is the committed path, already judged; the accept gate judges the change once).
+    # F259: the profile's clean wall and its profiled run in one process a side, into the item's own dir
     got = [(c["on"], c["dir"].relative_to(d).as_posix()) for c in mk.calls]
-    names = ["test_c_x", "last", "full", "profile"]
-    assert got == [(False, f"old/{n}") for n in names] + [(True, f"new/{n}") for n in names]
+    assert got == [(False, "old/profile")] * 2 + [(True, "new/profile")] * 2, got
     assert all(c["ab"] == "1" for c in mk.calls)  # the profile guard lets the orchestrator's own profile through
-    assert [c["rung"] for c in mk.calls if "test_ladder.py" in c["cmd"]] == ["last", "full", "last", "full"]
+    assert not any("test_ladder.py" in c["cmd"] or "test_c_x" in c["cmd"] for c in mk.calls)
     prof = [c["cmd"] for c in mk.calls if "test_profile.py" in c["cmd"]]
     # F155: the profile measures with the real-time profiler (a clean wall run first, no device profiler build)
-    assert len(prof) == 2 and all("BRINGUP_PROFILE_OPS" not in c and "TT_METAL_DEVICE_PROFILER" not in c for c in prof)
-    assert all("BRINGUP_PROFILE_WALL=1" in c and "BRINGUP_WALL_CLEAN=1" in c for c in prof)
+    assert len(prof) == 4 and all("BRINGUP_PROFILE_OPS" not in c and "TT_METAL_DEVICE_PROFILER" not in c for c in prof)
+    assert ["BRINGUP_PROFILE_WALL=1" in c for c in prof] == [True, False] * 2  # F114: the clean wall first
+    assert ["BRINGUP_WALL_CLEAN=1" in c for c in prof] == [False, True] * 2
     rec = st["ab"]
     assert rec["table"] == str(d / "table.md") and rec["env"] == {"TOY_FIDELITY": "hifi4"}
-    assert rec["ladder"]["last"]["new"]["min layer PCC"] == 0.990 and rec["ladder"]["last"]["new"]["min layer"] == "L01"
+    assert rec["ladder"] == {} and rec["tests"] == {} and rec["determinism"] == {}
     assert rec["profile"]["new"]["device_ms_experts"] == 8.0 and rec["profile"]["old"]["device_ms_total"] == 100.0
-    assert rec["tests"]["test_c_x"]["new"]["rc"] == 1 and rec["tests"]["test_c_x"]["old"]["rc"] == 0
-    assert rec["gate_on"] == {"ok": False, "failing": ["test_c_x: exit code 1"]}  # thresholds hold, the test fails
+    # the thresholds the sides measured hold; the frozen test's verdict is the accept gate's
+    assert rec["gate_on"] == {"ok": True, "failing": [], "partial": True}
     table = (d / "table.md").read_text()
-    assert "apply or not" in table and "| test_c_x | FAIL (rc 1) | pass |" in table
-    assert "test_c_x on: FAIL auto_experts_L02_vs_cpu: rel=0.0168 rel_limit=0.0137" in table
-    assert "| min layer PCC | 0.9900 (L01) | 0.9950 (L01) | 0.9900 (L01) | 0.9950 (L01) |" in table
-    assert "| device_ms_experts (gate < 10) | 8.0 | 12.0 |" in table and "- test_c_x: exit code 1" in table
+    assert "apply or not" in table and "test_c_x" not in table and "min layer PCC" not in table
+    timing = next(x for x in table.splitlines() if x.startswith("Timing only"))
+    assert "resident runner" not in timing, timing  # F330: no runner serves the toy spec, the note says none
+    assert "(the thresholds these timing runs measured)" in table
+    assert "| device_ms_experts (gate < 10) | 8.0 | 12.0 |" in table
     assert "apply P.1 or not" in st["waiting"] and str(d / "table.md") in st["waiting"]
     # nothing reruns while the owner has not decided: no agent, no measurement
     n = len(mk.calls)
@@ -156,12 +198,13 @@ def test_the_ab_report_runs_off_and_on_then_waits_for_the_owner(mk):
 
 def test_a_side_whose_process_crashed_runs_once_more(mk):
     """F207: the old side's profile died of a bus error while loading weights (DeepSeek-V4.1 P.2); the report ran it
-    once more instead of recording the off side as failed."""
+    once more instead of recording the off side as failed. F259: the side's one process died; its unfinished runs ran
+    once more."""
     o = mk([pick()], CHANGE)
     real, crashed = o.run_cmd, []
 
-    def run_cmd(cmd, env, log):
-        if "test_profile.py" in cmd and env.get("TOY_FIDELITY") == "hifi4" and not crashed:
+    def run_cmd(cmd, env, log):  # F259: the profile runs in the side's one process; that process dies
+        if f"{B.PLAN_ENV}=" in cmd and env.get("TOY_FIDELITY") == "hifi4" and not crashed:
             crashed.append(cmd)
             log.parent.mkdir(parents=True, exist_ok=True)
             log.write_text("Fatal Python error: Bus error\n")
@@ -172,14 +215,15 @@ def test_a_side_whose_process_crashed_runs_once_more(mk):
     assert o.run() == HUMAN, mk.lines
     rec = o.led.state()["P.1"]["ab"]
     assert crashed and rec["profile"]["old"]["device_ms_total"] == 100.0, rec["profile"]
-    assert any("F207" in line for line in mk.lines)
-    assert list((o.run_dir / "ab" / "P.1" / "old" / "profile").glob("profile.crashed.log"))
+    assert any("the process died (Fatal Python error: Bus error); its unfinished runs once more" in x for x in mk.lines)
+    assert list((o.run_dir / "ab" / "P.1" / "old").glob("batch*.crashed.log"))
+    assert "F207" in (o.run_dir / "ab" / "P.1" / "old" / "profile" / "profile.log").read_text()
 
 
 def test_without_an_ab_switch_the_change_is_measured_on_only(mk):
     o = mk([pick(ab=None)], CHANGE)
     assert o.run() == HUMAN
-    assert [c["on"] for c in mk.calls] == [True] * 4
+    assert [(c["on"], c["dir"].parent.name) for c in mk.calls] == [(True, "new")] * 2  # the profile's two runs (F330)
     rec = o.led.state()["P.1"]["ab"]
     assert "no `ab` switch" in rec["note"] and "no `ab` switch" in (Path(rec["table"])).read_text()
 
@@ -325,7 +369,10 @@ def test_a_switch_the_code_never_reads_is_invalid(mk):
 
 
 def test_bit_identical_sides_are_flagged(mk):
-    o = mk([pick()], CHANGE)
+    """The switch changed nothing: every frozen test both sides ran gave the same metrics. F330: a side runs the gate's
+    executed-layer performance tests (test_positions.py), not its accuracy tests, so the check is on those."""
+    gate = f"scripts/run_safe_pytest.sh --no-precompile --run-all {POSITIONS} && {TIMING_GATE}"
+    o = mk([pick(gate={"cmd": gate, "metrics": {"device_ms_experts": "< 10"}})], CHANGE)
     run = fake_runner(mk.calls)
     o.run_cmd = lambda cmd, env, log: run(cmd, dict(env, TOY_FIDELITY="hifi4"), log)  # the switch does nothing
     assert o.run() == HUMAN
@@ -339,7 +386,7 @@ def test_a_measured_side_is_reused(mk):
     assert decide(o, "P.1", "rerun") == 0
     assert o.run() == HUMAN
     assert len(mk.calls) == n  # same code and switch: both sides reused, nothing re-run
-    assert sum(" reused (same code and switch)" in x for x in mk.lines) == 8  # F116: per run, 4 a side
+    assert sum(" reused (same code and switch)" in x for x in mk.lines) == 2  # F116: per run; F330: the profile a side
 
 
 def test_a_side_killed_before_any_test_is_measured_again_on_rerun(mk):
@@ -431,29 +478,7 @@ def before_mode(mk, sandbox, **kw):
         [pick(ab={"before": True, "env": {"TOY_TABLE": "resident"}}, ab_mode="quick", ab_positions=[51200], **kw)],
         CHANGE,
     )
-    real = o.run_cmd
-
-    def run_cmd(cmd, env, log):
-        tree = (sandbox.repo / "src/impl.txt").read_text().strip()
-        if "BRINGUP_POS=" in cmd:
-            on = tree == "hifi2"
-            mk.calls.append(
-                {"cmd": cmd, "on": on, "dir": Path(env[M.RESULTS_ENV]), "rung": None, "ab": env.get("TOY_TABLE")}
-            )
-            pos = cmd.split("BRINGUP_POS=")[1].split()[0]
-            rec = {"device_ms_total": 90.0 if on else 100.0, "device_ms_experts": 8.0 if on else 12.0}
-            rec.update(chunk_wall_ms=250.0 if on else 300.0, host_launch_ms=150.0 if on else 180.0)
-            out = Path(env[M.RESULTS_ENV])
-            out.mkdir(parents=True, exist_ok=True)
-            (out / "P.1.json").write_text(
-                json.dumps({"metrics": {f"{k}_p{pos}": {"value": v} for k, v in rec.items()}})
-            )
-            log.parent.mkdir(parents=True, exist_ok=True)
-            log.write_text(f"$ {cmd}\n")
-            return 0
-        return real(cmd, dict(env, TOY_FIDELITY=tree), log)
-
-    o.run_cmd = run_cmd
+    o.run_cmd = fake_runner(mk.calls, on_of=lambda env: (sandbox.repo / "src/impl.txt").read_text().strip() == "hifi2")
     return o
 
 
@@ -462,14 +487,15 @@ def test_a_merge_pick_measures_before_then_lets_the_agent_change_the_tree(mk, sa
     table with the position rows (device and host) on and off."""
     o = before_mode(mk, sandbox)
     assert o.run() == HUMAN, mk.lines
-    assert [c["on"] for c in mk.calls] == [False, False, True, True], mk.calls  # quick + p51200 before, then after
+    # quick + p51200 (its clean wall and its profiled run) before, then after: F259, one process a side
+    assert [c["on"] for c in mk.calls] == [False] * 3 + [True] * 3, mk.calls
     assert any("A/B before: measuring the tree before the change" in x for x in mk.lines)
     rec = o.led.state()["P.1"]["ab"]
     assert rec["positions"]["p51200"]["old"]["device_ms_total"] == 100.0
     assert rec["positions"]["p51200"]["new"]["host_launch_ms"] == 150.0
     table = Path(rec["table"]).read_text()
     assert "measured before the agent started" in table and "position 51,200" in table and "TOY_TABLE=resident" in table
-    assert [c["ab"] for c in mk.calls if "BRINGUP_POS=" in c["cmd"]] == ["resident", "resident"]  # ab.env, both sides
+    assert [c["env"].get("TOY_TABLE") for c in mk.calls if "BRINGUP_POS=" in c["cmd"]] == ["resident"] * 4  # ab.env
     assert "| device_ms_total | 90.0000 | 100.0000 | -10.0 |" in table, table
     assert not rec["note"], rec["note"]
 
@@ -504,7 +530,7 @@ def test_a_setting_name_switches_its_variable(mk, monkeypatch):
     monkeypatch.setattr(model_precision, "model_settings", lambda spec, fresh=False: [toy])
     o = mk([pick(ab={"env": {"FIDELITY": "hifi4"}, "change": {"FIDELITY": "hifi2"}})], CHANGE)
     assert o.run() == HUMAN, mk.lines
-    assert [c["on"] for c in mk.calls] == [False] * 4 + [True] * 4
+    assert [c["on"] for c in mk.calls] == [False] * 2 + [True] * 2  # the profile's two runs a side (F330, F259)
     rec = o.led.state()["P.1"]["ab"]
     assert rec["env"] == {"TOY_FIDELITY": "hifi4"} and rec["on"] == {"TOY_FIDELITY": "hifi2"} and not rec["note"]
     assert model_precision.switch_env(None, {"TOY_FIDELITY": "hifi2", "OTHER": "1"}) == (
@@ -548,12 +574,9 @@ def test_accepting_a_setting_switch_ships_it_as_the_default(tmp_path, monkeypatc
 def test_the_accept_reuses_the_on_side_when_the_code_is_unchanged(mk, sandbox):
     """F105: the accept gate takes the A/B 'on' side's measurement (same commands, same code, every command rc 0)
     instead of running the gate again (DeepSeek-V4.1 P.2: the accept repeated ~50 min of tests the A/B had just run);
-    a ledger commit in between (state, results, tasks.yaml) is no code change. Changed code: the gate runs."""
-    gate = (
-        f"BRINGUP_RUNG=last scripts/run_safe_pytest.sh --no-precompile --run-all {LADDER} && TT_METAL_DEVICE_PROFILER=1 "
-        f"scripts/run_safe_pytest.sh --run-all --no-precompile {PROFILE}"
-    )
-    o = mk([pick(gate={"cmd": gate, "metrics": {"device_ms_experts": "< 10"}})], CHANGE)
+    a ledger commit in between (state, results, tasks.yaml) is no code change. Changed code: the gate runs. F299 / F330:
+    only a gate of timing units, which a side covers whole (an accuracy unit runs in the accept gate)."""
+    o = mk([pick(gate={"cmd": TIMING_GATE, "metrics": {"device_ms_experts": "< 10"}})], CHANGE)
     assert o.run() == HUMAN, mk.lines
     n = len(mk.calls)
     sandbox.git("commit", "-q", "--allow-empty", "-m", "a ledger commit in between")
@@ -562,7 +585,7 @@ def test_the_accept_reuses_the_on_side_when_the_code_is_unchanged(mk, sandbox):
     assert len(mk.calls) == n  # nothing measured again
     assert o.led.status("P.1") == "PASS" and any("not run again" in ln for ln in mk.lines)
     got = M.load("P.1", o.led.results_dir)
-    assert got["device_ms_experts"]["value"] == 8.0 and got["pcc_layer_L01"]["value"] == 0.990  # on side, rung last
+    assert got["device_ms_experts"]["value"] == 8.0  # the on side's profile
     assert sandbox.git("show", "HEAD:src/impl.txt") == "hifi2"
 
 
@@ -577,11 +600,7 @@ def test_a_switch_only_accept_keeps_the_shipped_default(mk, sandbox, monkeypatch
     assert orch_mod.accept_defaults({"ab": {"change": {"X": "1"}, "keep_default": True}}) == {}
     seen = []
     monkeypatch.setattr(model_precision, "set_defaults", lambda spec, change: seen.append(dict(change)) or [])
-    gate = (
-        f"BRINGUP_RUNG=last scripts/run_safe_pytest.sh --no-precompile --run-all {LADDER} && TT_METAL_DEVICE_PROFILER=1 "
-        f"scripts/run_safe_pytest.sh --run-all --no-precompile {PROFILE}"
-    )
-    t = pick(gate={"cmd": gate, "metrics": {"device_ms_experts": "< 10"}})
+    t = pick(gate={"cmd": TIMING_GATE, "metrics": {"device_ms_experts": "< 10"}})  # F330: the side is the whole gate
     t["ab"] = dict(t["ab"], keep_default=True)
     o = mk([t], CHANGE)
     assert o.run() == HUMAN, mk.lines
@@ -644,7 +663,7 @@ def test_the_report_measures_an_earlier_attempts_change(mk, sandbox):
     o = mk([pick()], {})
     assert o.run() == HUMAN, mk.lines
     rec = o.led.state()["P.1"]["ab"]
-    assert "changed nothing" not in rec["note"] and len(mk.calls) == 8
+    assert "changed nothing" not in rec["note"] and len(mk.calls) == 4  # the profile's two runs a side (F330)
     assert "src/impl.txt" in rec["changed"]
 
 
@@ -683,20 +702,23 @@ def _apply_change(sandbox):
 
 
 def test_an_agents_measure_run_is_the_reports_on_side(mk, sandbox):
-    """F116: `orchestrator measure` runs the change-on side's frozen test as the report would; the report reuses it."""
+    """F116: `orchestrator measure` runs the change-on side's run as the report would; the report reuses it. F330: an
+    A/B item is a timing run (here the profile); the frozen accuracy test is none, so measure finds no run of it."""
     from models.demos.common.bringup.orchestrator import measure
 
     o = mk([pick()], CHANGE)
     _apply_change(sandbox)  # the agent's change, as its last edit left it
-    assert measure(o, "P.1", ["test_c_x"]) == 1  # the toy change fails its component check (rc 1)
+    assert measure(o, "P.1", ["test_c_x"]) == 1 and mk.calls == []  # not an A/B item: nothing runs
+    assert measure(o, "P.1", ["profile"]) == 0
     d = o.run_dir / "ab" / "P.1"
-    assert [(c["on"], c["dir"].relative_to(d).as_posix()) for c in mk.calls] == [(True, "new/test_c_x")]
+    assert [(c["on"], c["dir"].relative_to(d).as_posix()) for c in mk.calls] == [(True, "new/profile")] * 2
+    n = len(mk.calls)
     assert o.run() == HUMAN, mk.lines  # the mock agent writes the same change: the code key is unchanged
-    runs = [(c["on"], c["dir"].relative_to(d).as_posix()) for c in mk.calls[1:]]
-    assert (True, "new/test_c_x") not in runs and (True, "new/profile") in runs and (False, "old/test_c_x") in runs
-    assert any("test_c_x reused" in ln for ln in mk.lines)
+    runs = [(c["on"], c["dir"].relative_to(d).as_posix()) for c in mk.calls[n:]]
+    assert runs == [(False, "old/profile")] * 2, runs  # only the off side runs
+    assert any("A/B on: profile reused" in ln for ln in mk.lines)
     rec = o.led.state()["P.1"]["ab"]
-    assert rec["tests"]["test_c_x"]["new"]["rc"] == 1  # the reused result, in the table
+    assert rec["profile"]["new"]["device_ms_experts"] == 8.0  # the reused result, in the table
 
 
 def test_a_code_edit_after_measure_measures_again(mk, sandbox):
@@ -706,22 +728,28 @@ def test_a_code_edit_after_measure_measures_again(mk, sandbox):
         [pick()], {"P.1.perf.1.md": {"write": dict(CHANGE["P.1.perf.1.md"]["write"], **{"src/impl.txt": "hifi2b\n"})}}
     )
     _apply_change(sandbox)
-    measure(o, "P.1", ["test"])
+    measure(o, "P.1", ["profile"])
     assert o.run() == HUMAN, mk.lines  # the agent's last edit differs from what was measured
     d = o.run_dir / "ab" / "P.1"
-    assert [c["dir"].relative_to(d).as_posix() for c in mk.calls].count("new/test_c_x") == 2
+    walls = [c["dir"].relative_to(d).as_posix() for c in mk.calls if "BRINGUP_PROFILE_WALL=1" in c["cmd"]]
+    assert walls.count("new/profile") == 2  # measured, then measured again on the edited code
 
 
-def test_every_frozen_test_runs_on_both_sides_at_the_shipped_settings(mk):
-    """F137 (owner): no max-precision device run: the gate's frozen tests run on each side with that side's switch
-    (the F120 / F121 split, which took them from the side max precision pinned, is gone)."""
-    o = mk([pick()], CHANGE)
+def test_frozen_tests_run_on_both_sides_at_the_shipped_settings_only_when_they_time(mk):
+    """F137 (owner): no max-precision device run: a side's runs take that side's switch at the shipped settings (the
+    F120 / F121 split, which took them from the side max precision pinned, is gone). F330 (owner 2026-12-03): of the
+    gate's frozen tests a side runs the executed-layer performance tests only; an accuracy test (test_c_x) runs on
+    neither side, the accept gate judges it once."""
+    gate = f"scripts/run_safe_pytest.sh --run-all tests/test_c_x.py && {R_POS} && {TIMING_GATE}"
+    o = mk([pick(gate={"cmd": gate, "metrics": {"device_ms_experts": "< 10"}})], CHANGE)
     assert o.run() == HUMAN, mk.lines
     d = o.run_dir / "ab" / "P.1"
     runs = [(c["on"], c["dir"].relative_to(d).as_posix()) for c in mk.calls]
-    assert (False, "old/test_c_x") in runs and (True, "new/test_c_x") in runs
+    assert (False, "old/test_positions") in runs and (True, "new/test_positions") in runs
+    assert not any(n.endswith("/test_c_x") for _, n in runs)
+    assert all(c["on"] == (c["dir"].parent.name == "new") for c in mk.calls)  # each side at its own switch
     rec = o.led.state()["P.1"]["ab"]
-    assert rec["tests"]["test_c_x"]["new"]["rc"] == 1 and "shared" not in rec["tests"]["test_c_x"]["new"]
+    assert list(rec["tests"]) == ["test_positions"] and "shared" not in rec["tests"]["test_positions"]["new"]
     assert not hasattr(o, "gate_tests_side") and not hasattr(o, "switches_pinned")
 
 
@@ -895,17 +923,18 @@ def test_ab_table_shows_gated_test_metrics(tmp_path):
 def test_the_accept_runs_the_gate_when_the_ab_side_was_timing_only(mk, sandbox):
     """F299 (DeepSeek-V4.1 PB.BM / PB.KR): with a resident runner serving the spec an A/B side measures timing only
     (F285), so it never ran the gate's accuracy units; reusing it as the accept gate (F105) wrote results without their
-    metrics and the gate failed MISSING. Such a side is not reused: the accept gate runs."""
-    gate = (
-        f"BRINGUP_RUNG=last scripts/run_safe_pytest.sh --no-precompile --run-all {LADDER} && TT_METAL_DEVICE_PROFILER=1 "
-        f"scripts/run_safe_pytest.sh --run-all --no-precompile {PROFILE}"
-    )
+    metrics and the gate failed MISSING. Such a side is not reused: the accept gate runs. F330: a side is timing only
+    with or without the runner, so a gate with an accuracy unit (the ladder) is never reused (a timing gate is: F105's
+    test)."""
+    gate = f"BRINGUP_RUNG=last scripts/run_safe_pytest.sh --no-precompile --run-all {LADDER} && {TIMING_GATE}"
     o = mk([pick(gate={"cmd": gate, "metrics": {"device_ms_experts": "< 10"}})], CHANGE)
+    o.resident_serves = lambda: False
     assert o.run() == HUMAN, mk.lines
     assert decide(o, "P.1", "accept") == 0
     rec = o.led.state()["P.1"]["ab"]
-    assert o.ab_on_reuse(o.led.task("P.1"), rec) is not None  # a full side (no resident runner): reused, as F105
-    o.resident_serves = lambda: True  # the side now counts as timing only (the ladder is an accuracy item)
+    assert rec["ladder"] == {} and rec["profile"]["new"]["rc"] == 0  # the side ran the profile only
+    assert o.ab_on_reuse(o.led.task("P.1"), rec) is None  # no resident runner, still timing only (F330)
+    o.resident_serves = lambda: True
     assert o.ab_on_reuse(o.led.task("P.1"), rec) is None
 
 

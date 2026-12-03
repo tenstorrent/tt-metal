@@ -156,6 +156,11 @@ result, run only the delta), fix the framework at once (dev tree, selftest, live
 or rationalize the waste to the owner as "the framework does X". Every hour wasted is an hour of the owner's progress
 lost.
 
+**Never re-run correctness of the committed default path (owner, 2026-12-03).** Correctness measurements of the
+committed default path are recorded: results/*.json, `gate --status`, the reference records. Never run them again. An
+A/B's 'off' side measures timing only. Correctness is judged once, on the change. Before any device run, check whether
+a recorded result already answers the question.
+
 **The overseer queues; it never does the work (owner, 2026-10-30).** Every code change is a ledger task an agent
 does: a model fix, a perf idea, and also taking another branch or a code drop (a merge), as a fix job (`overseer fix`)
 or a perf pick in tasks.yaml. Every device measurement that judges the model or a change (a profile at positions, an

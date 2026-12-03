@@ -2395,8 +2395,8 @@ class Orchestrator:
         if True:  # F285 / F330: timing sides always
             out += [
                 "",
-                "Timing only (both sides on the resident runner, the executed layers): accuracy is judged once, by the "
-                "accept gate's fresh full-model process on the change-on side.",
+                "Timing only (both sides: profiles, positions and the gate's executed-layer performance tests, F285 / "
+                "F330): accuracy is judged once, by the accept gate's fresh full-model process on the change-on side.",
             ]
         if rec.get("quick"):  # F122
             out += ["", "## Quick A/B: the last chunk after the golden prefix, one process a side", ""]
@@ -2481,7 +2481,7 @@ class Orchestrator:
             for side, label in sides:
                 out += [f"- {label}: {c}" for c in (rec["determinism"].get(side) or {}).get("failed", [])]
         g = rec["gate_on"]
-        part = " (the thresholds the quick run measured)" if g.get("partial") else ""
+        part = " (the thresholds these timing runs measured)" if g.get("partial") else ""  # F330: quick or full
         out += ["", f"## Gate with the change on{part}: {'PASS' if g['ok'] else 'FAIL'}", ""]
         out += [f"- {x}" for x in g["failing"]]
         out += ["", f"Logs: {self.run_dir / 'ab' / task['id']}", ""]
@@ -2539,7 +2539,12 @@ class Orchestrator:
         # accept gate skipped the accuracy units and wrote results/<task>.json without their metrics: the gate then
         # failed MISSING on them. Reuse only a side that covered every unit of the gate; else the gate runs (its passed
         # units are still kept by their own records, F169)
-        if {n for n, *_ in self.ab_items(task, trim=False)} - {n for n, *_ in self.ab_items(task)}:
+        # F331: a gate unit, that is: an A/B-only ladder rung (the spec's last rung, or `last` for a gate without a
+        # ladder) is no unit of the gate, so a timing gate (every unit a profile / position / performance test) is
+        # still reused (F330 made every side timing only, and these rungs made F105 dead for every spec with a ladder)
+        kept_names = {n for n, *_ in self.ab_items(task)}
+        dropped = [k for n, k, *_ in self.ab_items(task, trim=False) if n not in kept_names]
+        if any(k != "ladder" or "test_ladder.py" in gate_command(task) for k in dropped):
             return None
         if kept.get("version") == 2:  # F116: per-run stamps; every run of the report's 'on' side, on this code
             items = kept.get("items", {})

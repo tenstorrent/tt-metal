@@ -232,6 +232,9 @@ You start with no memory of earlier steps. Everything you need is in the brief a
    (tt_ops_code_gen native_migrate, ~/repos/tt_ops_code_gen/native_migrate; hand port only where the tool cannot;
    the model's NATIVE_PORT_RULES.md where it has one). Never add a ttnn.bringup.prepare_program / run_prepared or any
    other "prepared program" (removed); a new program you write is a native op from the start.
+22. Never re-run correctness measurements of the committed default path (owner 2026-12-03). They are recorded:
+   results/*.json, `gate --status`, the reference records. An A/B's 'off' side measures timing only. Correctness is
+   judged once, on the change. Before any device run, check whether a recorded result already answers the question.
 
 ## Roles
 

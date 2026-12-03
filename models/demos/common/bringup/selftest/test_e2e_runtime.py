@@ -66,11 +66,21 @@ def test_a_removed_threshold_names_its_replacement(fx):
             harness.threshold(s, key)
 
 
-def test_no_runner_contract_test_takes_a_fixed_threshold():
+CONTRACT_MODELS = sorted({f.parents[3].name for f in MODELS.glob("*/tests/bringup/contract/*.py")})
+# models the owner will never run again: their contract tests are not kept up to date (one explicit skip each)
+RETIRED = {
+    "xing40_a4b_d_p": 'OWNER 2026-12-03: "I don\'t care about the old models really... I will never run" xing',
+}
+
+
+@pytest.mark.parametrize("model", CONTRACT_MODELS)
+def test_no_runner_contract_test_takes_a_fixed_threshold(model):
     """Every model's tests/bringup/contract/*.py: the KV limit is the drift's (e2e_limits), the server's own floors may
     stay as the server's rules; harness.threshold() is never called."""
+    if model in RETIRED:
+        pytest.skip(RETIRED[model])
     bad = []
-    for f in sorted(MODELS.glob("*/tests/bringup/contract/*.py")):
+    for f in sorted(MODELS.glob(f"{model}/tests/bringup/contract/*.py")):
         for n in ast.walk(ast.parse(f.read_text())):
             if isinstance(n, ast.Call) and getattr(n.func, "id", getattr(n.func, "attr", "")) == "threshold":
                 bad.append(f"{f.relative_to(MODELS)}:{n.lineno}")

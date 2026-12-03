@@ -391,7 +391,8 @@ def test_a_hang_in_the_batch_keeps_the_finished_runs_and_stops(mk, sandbox):
 
 def test_segments_with_their_own_switch_go_to_another_process(mk, sandbox):
     """DeepSeek-V4.1 P.32: the gate's profile item times positions under DS41_DECODER_SKIP=replay128 and =exact: one
-    process per switch value, the item's other runs with the side's own; 17 processes a side became 5."""
+    process per switch value, the item's other runs with the side's own; 17 processes a side became 5. F330: the
+    side's ladder rungs are the accept gate's, not the side's."""
     sandbox.write_spec(ladder=LADDER_SPEC, target={"seq": 128, "chunk": 32}, tests={"one_process": True})
     pos = lambda v: f"DS41_SKIP={v} BRINGUP_POS=64 {R} {T}test_profile.py"  # noqa: E731
     gate = {"cmd": f"BRINGUP_RUNG=last {R} {T}test_ladder.py && {R} {T}test_profile.py && {pos('a')} && {pos('b')}"}
@@ -401,9 +402,9 @@ def test_segments_with_their_own_switch_go_to_another_process(mk, sandbox):
     task = o.led.task("P.1")
     got = o.ab_measure(task, "old", {}, o.ab_base({}, {}, "P.1"), o.ab_code_key(task))
     assert [c[0] for c in calls] == ["batch"] * 3
-    assert calls[0][1] == ["last.0", "full.0", "profile.0", "profile.1"]  # ladders first, then the clean wall
+    assert calls[0][1] == ["profile.0", "profile.1"]  # the clean wall, then the profiled run
     assert calls[1][1] == ["profile.2", "profile.3"] and calls[2][1] == ["profile.4", "profile.5"]
-    assert got["profile"]["rc"] == 0 and got["last"]["rc"] == 0
+    assert got["profile"]["rc"] == 0 and "last" not in got and "full" not in got
 
 
 def test_off_every_run_is_its_own_process(mk, sandbox):

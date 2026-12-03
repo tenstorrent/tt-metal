@@ -2928,7 +2928,7 @@ gate's units never ran and results/<task>.json was written from the side's metri
 metric. Now ab_on_reuse returns None unless the side covered every gate unit (ab_items(task, trim=False) == the trimmed
 list); the accept gate then runs and keeps its passed units by their own records (F169). Selftest added to
 test_perf_ab.py (test_the_accept_runs_the_gate_when_the_ab_side_was_timing_only).
-OPEN: selftest/test_perf_ab.py has 15 failures in this checkout before F299 too (the fake runner's call dirs land under
+RESOLVED (F331): selftest/test_perf_ab.py had 15 failures in this checkout before F299 too (the fake runner's call dirs land under
 results/, not run_dir/ab: test_the_ab_report_runs_off_and_on_then_waits_for_the_owner's relative_to) - a harness
 regression from an earlier change, to bisect; F299 was verified end to end on PB.KR's accept instead.
 
@@ -3186,3 +3186,38 @@ folder, and every op it forks, copies to extend or copies to use as-is is create
 ## F330 (2026-12-03, owner): an A/B side measures timing only, runner or not
 
 - NB.1 ran determinism and the cross-branch identity on the A/B 'off' side: the committed default path, already judged by DS.4P / DS.Z8. A side now runs only the timing items (profiles, positions, executed-layer performance tests) whether a resident runner serves the spec or not; the accept gate judges the change once (orchestrator.py ab_timing_only, the gate-on estimate, the report note). Selftest: test_perf_ab.py::test_an_ab_side_measures_timing_only_without_a_resident_runner_too.
+
+## F331 (2026-12-03): selftests match the A/B logic again
+
+- Cause: test_perf_ab.py was written for one process per A/B run and for sides that ran every gate unit; F259 (one
+  process a side, on by default) and F285 / F330 (a side runs timing items only) changed both, and the tests were not
+  updated (the F299 OPEN note). The fake runner now runs a batch plan's entries as the single runs they replace, each
+  into its own results dir and log (the 3 relative_to errors); the toy spec has a target (seq 128, chunk 32), as every
+  validated spec does, so core/batch.hints needs no change (the 2 int(None) errors).
+- Code bug: orchestrator.ab_on_reuse (F299) refused every side with an A/B-only ladder rung (the spec's last rung, or
+  `last` for a gate without a ladder) as "not covering the gate"; after F330 that made F105's reuse dead for every spec
+  with a ladder, so the accept re-ran a timing gate the 'on' side had just measured. Now only a dropped gate unit
+  (a test, determinism, or a ladder when the gate runs one) refuses the reuse.
+- Report text: the timing-only note said "both sides on the resident runner" without one, and the gate verdict said
+  "the thresholds the quick run measured" on a full A/B; both now say what ran.
+- Tests (test_perf_ab.py unless named):
+  - test_the_ab_report_runs_off_and_on_then_waits_for_the_owner: stale (F330, F259): the profile only, its two runs in one process a side; no frozen test or ladder; gate_on partial PASS; the timing note names no runner.
+  - test_a_side_whose_process_crashed_runs_once_more: stale (F259): the side's one process dies; its unfinished runs run once more (batch*.crashed.log).
+  - test_without_an_ab_switch_the_change_is_measured_on_only: stale (F330): two runs (the profile's), 'on' only.
+  - test_the_switch_is_set_explicitly_on_both_sides: harness only (the fake runner's batch dirs); unchanged.
+  - test_bit_identical_sides_are_flagged: stale (F330): the check now on a frozen test a side still runs (test_positions.py, executed layers).
+  - test_a_measured_side_is_reused: stale (F330): 2 reuses (the profile a side), not 8.
+  - test_a_merge_pick_measures_before_then_lets_the_agent_change_the_tree: stale (F259): 3 runs a side (quick, the position's wall and profiled run); the fake reads the tree for the side.
+  - test_a_merge_picks_before_side_is_never_measured_on_the_changed_tree: toy spec target.chunk; unchanged.
+  - test_a_setting_name_switches_its_variable: stale (F330): 2 runs a side.
+  - test_the_accept_reuses_the_on_side_when_the_code_is_unchanged: stale (F299 / F330: only a timing gate is covered by a side) plus the ab_on_reuse bug above; a profile-only gate.
+  - test_a_switch_only_accept_keeps_the_shipped_default: stale (as F105's): a profile-only gate, reused by the accept.
+  - test_the_report_measures_an_earlier_attempts_change: stale (F330): 4 runs, not 8.
+  - test_an_agents_measure_run_is_the_reports_on_side: stale (F330): measure finds no frozen accuracy test; measures the profile, which the report reuses.
+  - test_a_code_edit_after_measure_measures_again: stale (F330): the same on the profile.
+  - test_every_frozen_test_runs_on_both_sides_at_the_shipped_settings -> test_frozen_tests_run_on_both_sides_at_the_shipped_settings_only_when_they_time: stale (F330): an executed-layer performance test runs on both sides, the accuracy test on neither; F137's no-pinned-side checks kept.
+  - test_the_accept_runs_the_gate_when_the_ab_side_was_timing_only: stale (F330): a ladder gate is never reused, runner or not.
+  - test_one_process.py::test_segments_with_their_own_switch_go_to_another_process: stale (F330): no ladder runs in the side's processes.
+  - test_e2e_runtime.py::test_no_runner_contract_test_takes_a_fixed_threshold: per model; xing40_a4b_d_p an explicit skip (owner 2026-12-03: "I don't care about the old models really... I will never run" xing); not fixed.
+- Rule (owner 2026-12-03), agents/bringup-engineer.md rule 22 and skill/bringup/SKILL.md section 4: never re-run
+  correctness measurements of the committed default path; check recorded results before any device run.
