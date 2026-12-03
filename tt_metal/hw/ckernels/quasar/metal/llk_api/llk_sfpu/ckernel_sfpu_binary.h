@@ -51,7 +51,7 @@ struct DivFloatMath {
     // needed in every mode, not just the non-approximate one.
     static void init_op() { _init_reciprocal_</*APPROXIMATION_MODE=*/false>(); }
 
-    // Special cases, as on BH: 0 / 0 -> NaN, x / 0 -> +-inf with the sign of x, x / x -> 1.0 exactly.
+    // Special cases: 0 / 0 -> NaN, x / 0 -> +-inf with the sign of x (both as on BH), x / +-x -> +-1.0 exactly.
     sfpi_inline static sfpi::vFloat apply(sfpi::vFloat in0, sfpi::vFloat in1) {
         constexpr int reciprocal_iterations = 2;  // Two Newton-Raphson iterations
         sfpi::vFloat result = in0 * _sfpu_reciprocal_<reciprocal_iterations>(in1);
@@ -121,7 +121,7 @@ inline void calculate_sfpu_binary(
     // ADD/SUB/RSUB narrow to bf16 only under NearestEven on a 16-bit Dest; MUL never does.
     constexpr bool round_to_bf16_rne = !is_fp32_dest_acc_en && dst_rounding_mode == DstRoundingMode::NearestEven;
     if constexpr (BINOP == BinaryOp::ADD && !round_to_bf16_rne) {
-        // Through the op type; it walks two rows per iteration itself.
+        // Through the op type; it walks two rows per iteration when ITERATIONS is even.
         SfpuDestOp<AddFloatMath<>, LAYOUT, ITERATIONS, TILE_SHAPE>::calculate(
             dst_index_in0, dst_index_in1, dst_index_out);
         return;

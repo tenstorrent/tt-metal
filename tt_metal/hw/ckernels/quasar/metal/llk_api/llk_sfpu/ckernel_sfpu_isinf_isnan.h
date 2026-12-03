@@ -18,7 +18,11 @@
 
 namespace ckernel::sfpu {
 
-// Programs ADDR_MOD_6 = {dest.incr = 2}; ADDR_MOD_6 is shared, so call this after any other init that programs it.
+/**
+ * @brief Programs ADDR_MOD_6 = {dest.incr = 2}.
+ *
+ * @note ADDR_MOD_6 is shared: call this after any other init that programs it.
+ */
 inline void isinf_isnan_init() {
     addr_mod_t{
         .srca = {.incr = 0},
@@ -84,7 +88,12 @@ struct math_for<op::IsinfIsnan<OPERATION>, LAYOUT> {
     using type = IsinfIsnanMath<OPERATION>;
 };
 
-// 1.0 where the predicate holds and 0.0 elsewhere, over ITERATIONS Dest row pairs. Call isinf_isnan_init first.
+/**
+ * @brief Writes 1.0 where the predicate holds and 0.0 elsewhere, over ITERATIONS Dest row pairs, in place.
+ *
+ * @tparam operation: One of isinf, isposinf, isneginf, isnan, isfinite.
+ * @note Call @ref isinf_isnan_init first; the store of 1.0 advances Dest through ADDR_MOD_6.
+ */
 template <
     SfpuType operation,
     bool APPROXIMATION_MODE,

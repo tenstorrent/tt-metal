@@ -47,8 +47,12 @@ sfpi_inline void _softsign_x2_(sfpi::vFloat& out0, sfpi::vFloat& out1, sfpi::vFl
     out1 = y1;
 }
 
-/** @brief Softsign math policy, out = x / (1 + |x|); APPROXIMATION_MODE: LUT-only reciprocal. */
-// ROWS == 2 (the Dest loop) runs the two rows interleaved (_softsign_x2_); only its second store may advance Dest.
+/**
+ * @brief Softsign math policy, out = x / (1 + |x|).
+ *
+ * @tparam APPROXIMATION_MODE: LUT-only reciprocal, no Newton steps.
+ * @tparam ROWS: 2 (the Dest loop) runs two rows interleaved (_softsign_x2_); only its second store may advance Dest.
+ */
 template <bool APPROXIMATION_MODE, int ROWS>
 struct SoftsignMath {
     static_assert(ROWS == 1 || ROWS == 2, "one row, or the row pair of the Dest loop");
@@ -90,7 +94,7 @@ struct math_for<op::Softsign<APPROXIMATION_MODE>, LAYOUT> {
     using type = SoftsignMath<APPROXIMATION_MODE, 1 /*ROWS*/>;
 };
 
-// Softsign of a Dest span in place, two rows per iteration (ITERATIONS even); call init_softsign<APPROXIMATION_MODE>.
+// Softsign of a Dest span in place, two rows per iteration (ITERATIONS even); call init_softsign first.
 template <bool APPROXIMATION_MODE, int ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_softsign() {
     static_assert(ITERATIONS % 2 == 0, "calculate_softsign processes two rows per iteration");

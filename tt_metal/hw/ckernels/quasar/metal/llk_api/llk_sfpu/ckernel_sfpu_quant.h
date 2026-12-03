@@ -56,7 +56,8 @@ template <QuantVariant>
 inline constexpr bool quant_unhandled_variant = false;
 
 // The init leaves: vConstFloatPrgm0 = RNE_MAGIC + zp_hi, vConstIntPrgm1 = bits(t) + QUANT_CLAMP_HI, vConstFloatPrgm2 =
-// the fp32 zero point added before the round (quant leaves it free). Other ops program the same constants.
+// requant's input zero point or dequant's negated zero point (quant leaves it free). Other ops program the same
+// constants.
 
 // Programs one constant; nothing may issue the cycle after SFPCONFIG.
 template <typename Const, typename Value>
@@ -73,7 +74,7 @@ sfpi_inline void _rne_clamp_init_(const std::uint32_t zp_bits) {
     // zp_lo = zp - zp_hi, then t = RNE_MAGIC - zp_lo.
     sfpi::vFloat zp_lo = zp - zp_hi;
     sfpi::vFloat t = Converter::as_float(RNE_MAGIC_FP32) - zp_lo;
-    // RNE_MAGIC + zp_hi. The rounding add uses this on its own, not folded into A*B.
+    // RNE_MAGIC + zp_hi, the addend of the rounding add.
     _quant_program_(sfpi::vConstFloatPrgm0, zp_hi + Converter::as_float(RNE_MAGIC_FP32));
     // bits(t) + HI.
     _quant_program_(sfpi::vConstIntPrgm1, sfpi::as<sfpi::vInt>(t) + QUANT_CLAMP_HI);
@@ -177,7 +178,13 @@ struct math_for<op::Dequant, LAYOUT> {
     static constexpr sfpi::DataLayout out_layout = sfpi::DataLayout::F32;
 };
 
-// Programs the constants from fp32 bits (Dequant: of -zero_point); redo after any op that writes vConstFloatPrgm0..2.
+/**
+ * @brief Programs the constants of a quant-family op.
+ *
+ * @param zero_point: fp32 bit pattern of the zero point (Dequant expects the bits of -zero_point).
+ * @param out_zero_point: fp32 bit pattern of Requant's output zero point; ignored by Quant / Dequant.
+ * @note Redo after any op that writes vConstFloatPrgm0..2.
+ */
 template <QuantVariant OP, bool SIGN_MAGNITUDE_FORMAT = false>
 inline void quant_family_init(const std::uint32_t zero_point, const std::uint32_t out_zero_point = 0) {
     if constexpr (OP == QuantVariant::Quant) {
@@ -194,7 +201,11 @@ inline void quant_family_init(const std::uint32_t zero_point, const std::uint32_
     }
 }
 
-// Quant-family op over Dest tiles; call quant_family_init with the same OP first.
+/**
+ * @brief Quant-family op over Dest tiles: operand A at dst_index_in0, the fp32 scale B at dst_index_in1.
+ *
+ * @note Call @ref quant_family_init with the same OP first.
+ */
 template <
     QuantVariant OP,
     int ITERATIONS = SFPU_ITERATIONS,

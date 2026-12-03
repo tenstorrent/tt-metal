@@ -170,7 +170,11 @@ struct math_for<op::Log1p, LAYOUT> {
     using type = Log1pMath<LAYOUT == sfpi::DataLayout::F32>;
 };
 
-// Log1p of a Dest span in place; APPROXIMATION_MODE and FAST_APPROX are ignored. Call log1p_init first.
+/**
+ * @brief Log1p of a Dest span in place; call @ref log1p_init first.
+ * @tparam APPROXIMATION_MODE Ignored
+ * @tparam FAST_APPROX Ignored
+ */
 template <
     bool APPROXIMATION_MODE,
     bool FAST_APPROX,
@@ -181,7 +185,11 @@ inline void calculate_log1p() {
     SfpuDestOp<Log1pMath<is_fp32_dest_acc_en>, LAYOUT, ITERATIONS>::calculate();
 }
 
-// Programs the constants of Log1pMath<is_fp32_dest_acc_en>; APPROXIMATION_MODE and FAST_APPROX are ignored.
+/**
+ * @brief Resets the counters and programs the constants of Log1pMath<is_fp32_dest_acc_en>.
+ * @tparam APPROXIMATION_MODE Ignored
+ * @tparam FAST_APPROX Ignored
+ */
 template <bool APPROXIMATION_MODE, bool FAST_APPROX, bool is_fp32_dest_acc_en>
 inline void log1p_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();

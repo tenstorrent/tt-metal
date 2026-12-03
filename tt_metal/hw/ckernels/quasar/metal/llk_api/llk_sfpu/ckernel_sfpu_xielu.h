@@ -131,7 +131,7 @@ struct XieluMath {
     // param0 / param1: alpha_p and alpha_n as fp32 bit patterns.
     sfpi_inline static Setup setup(const std::uint32_t param0, const std::uint32_t param1) { return {param0, param1}; }
 
-    // mul_a * mul_b + addend (MAD)
+    // mul_a * mul_b + addend in one SFPMAD, rounded to bfloat16 unless IS_FP32.
     sfpi_inline static sfpi::vFloat mad(sfpi::vFloat mul_a, sfpi::vFloat mul_b, sfpi::vFloat addend) {
         sfpi::vFloat result = mul_a * mul_b + addend;
         if constexpr (!IS_FP32) {
@@ -194,7 +194,7 @@ inline void calculate_xielu(const std::uint32_t param0, const std::uint32_t para
     using Math = XieluMath<is_fp32_dest_acc_en>;
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
     const auto setup = math_setup<Math>(param0, param1);
-    // Own loop, not SfpuDestOp: rolled (no unroll pragma), the row is too long to repeat per row.
+    // Own loop, not SfpuDestOp: the row is long and the shared Dest loop would unroll it.
     for (int d = 0; d < ITERATIONS; d++) {
         calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
         sfpi::dst_reg++;

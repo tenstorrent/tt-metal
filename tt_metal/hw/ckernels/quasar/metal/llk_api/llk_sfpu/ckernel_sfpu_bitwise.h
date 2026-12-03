@@ -105,7 +105,6 @@ inline void calculate_sfpu_unary_bitwise(const std::uint32_t value) {
     static_assert(
         DATA_FORMAT == DataFormat::Int32 || DATA_FORMAT == DataFormat::UInt16,
         "Unsupported data format for bitwise operation. Supported data formats are: Int32, UInt16");
-    // The U16 layout loads vUInt, the I32 layout vInt.
     constexpr sfpi::DataLayout layout =
         (DATA_FORMAT == DataFormat::UInt16) ? sfpi::DataLayout::U16 : sfpi::DataLayout::I32;
     using vType = std::conditional_t<layout == sfpi::DataLayout::U16, sfpi::vUInt, sfpi::vInt>;

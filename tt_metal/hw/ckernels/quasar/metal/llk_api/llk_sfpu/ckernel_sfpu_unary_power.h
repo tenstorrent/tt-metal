@@ -292,7 +292,7 @@ sfpi_inline sfpi::vFloat _sfpu_unary_power_61f_updated_(const sfpi::vFloat& base
     return y;
 }
 
-// The exponent unary power keeps in a register across the rows.
+// The exponent, kept in a register across the rows.
 struct UnaryPowerSetup {
     sfpi::vFloat pow;
 };

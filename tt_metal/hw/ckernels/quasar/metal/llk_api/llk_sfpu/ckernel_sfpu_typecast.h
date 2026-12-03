@@ -20,7 +20,7 @@
 namespace ckernel {
 namespace sfpu {
 
-// Format classes of the typecast datapath: in the SFPU a float loads to fp32 and an int to sign-magnitude int32.
+// Format classes of the typecast datapath: a float is converted as fp32 and an int as sign-magnitude int32.
 template <DataFormat FMT>
 inline constexpr bool _typecast_is_fp16_() {
     return FMT == DataFormat::Float16 || FMT == DataFormat::Float16_b;
@@ -76,7 +76,7 @@ using _typecast_value_t_ = std::conditional_t<
         std::conditional_t<FMT == DataFormat::UInt16 || FMT == DataFormat::UInt8, sfpi::vUInt, sfpi::vFloat>>>;
 
 // An 8-bit integer result in a 32-bit Dest is a whole Int32 word, sign-magnitude for Int8 and the value for UInt8:
-// the packer reads the tile as Int32 and narrows it to the L1 format (#67603).
+// the packer reads the tile as Int32 and narrows it to the L1 format.
 template <DataFormat FMT, bool EN_32BIT_DEST>
 inline constexpr bool _typecast_is_word_int8_() {
     return EN_32BIT_DEST && _typecast_is_int8_<FMT>();

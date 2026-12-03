@@ -114,7 +114,7 @@ inline void calculate_mask_posinf() {
     }
 }
 
-/** @brief Math of op::MaskPosinf on Dest and SrcS (inputs: data, mask), three separate tiles; float layouts only. */
+/** @brief Math of op::MaskPosinf on Dest and SrcS (inputs: data, mask), not in place; float layouts only. */
 template <sfpi::DataLayout LAYOUT>
 struct math_for<op::MaskPosinf, LAYOUT> {
     using type = MaskFloatMath<true /*POSINF*/, false /*IN_PLACE*/>;

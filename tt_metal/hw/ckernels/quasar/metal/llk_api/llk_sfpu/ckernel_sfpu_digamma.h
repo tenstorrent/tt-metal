@@ -70,7 +70,7 @@ struct DigammaMath {
     using value_type = sfpi::vFloat;
 
     static void init_op() {
-        // The reciprocal's Newton seed takes vConstFloatPrgm0/1/2; all three stay reserved for it.
+        // Programs vConstFloatPrgm0 = 2.0f, the Newton-Raphson constant of the reciprocal.
         _init_reciprocal_<false /*APPROXIMATION_MODE*/>();
     }
 
@@ -140,7 +140,7 @@ struct SfpuDestOp<DigammaMath, LAYOUT, ITERATIONS, TILE_SHAPE>
     static void calculate() { calculate_digamma<false /*APPROXIMATION_MODE*/, ITERATIONS, LAYOUT>(); }
 };
 
-// Reset the counters and program the reciprocal constants.
+// Reset the counters and program the reciprocal constant.
 template <bool APPROXIMATION_MODE>
 void digamma_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();

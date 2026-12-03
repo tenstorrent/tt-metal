@@ -65,7 +65,7 @@ inline constexpr bool erfc_bf16_whole_tile = false;
 struct ErfcMath {
     using value_type = sfpi::vFloat;
 
-    // Reciprocal constant of the rational evaluation.
+    // Programs nothing: the rational evaluation takes the LUT-only reciprocal (APPROX_RECIP), which reads no constant.
     static void init_op() { _init_reciprocal_<true /*APPROXIMATION_MODE*/>(); }
 
     sfpi_inline static sfpi::vFloat apply(sfpi::vFloat x) {
@@ -110,7 +110,7 @@ struct SfpuDestOp<ErfcMath, LAYOUT, ITERATIONS, TILE_SHAPE>
     static void calculate() { calculate_erfc<ITERATIONS, true /*is_fp32_dest_acc_en*/, LAYOUT>(); }
 };
 
-// Reset the counters and program the reciprocal constant.
+// Reset the counters; the LUT-only reciprocal has no constant to program.
 template <bool APPROXIMATION_MODE>
 void erfc_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();

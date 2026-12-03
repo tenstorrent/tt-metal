@@ -83,11 +83,20 @@ struct math_for<op::Gcd, LAYOUT> {
     using type = GcdMath<LAYOUT == sfpi::DataLayout::SM32>;
 };
 
-// Empty: the compiler records the gcd steps into the replay buffer inside every calculate_gcd call, so an op that
-// records its own body at init time must be re-initialised after a gcd.
+/**
+ * @brief Empty: the compiler records the gcd steps into the replay buffer inside every calculate_gcd call.
+ *
+ * @note An op that records its own body at init time must be re-initialised after a gcd.
+ */
 inline void calculate_gcd_init() {}
 
-// Elementwise Int32 gcd(|in0|, |in1|) of Dest tiles; the output may alias either input. Rows are walked by index.
+/**
+ * @brief Elementwise Int32 gcd(|in0|, |in1|) of Dest tiles, rows walked by index; the output tile may alias either
+ *        input.
+ *
+ * @tparam SIGN_MAGNITUDE_FORMAT: Dest holds sign-magnitude Int32.
+ * @note -2^31 is out of contract.
+ */
 template <
     bool SIGN_MAGNITUDE_FORMAT = false,
     int ITERATIONS = SFPU_ITERATIONS,

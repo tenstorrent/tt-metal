@@ -82,7 +82,11 @@ struct math_for<op::Recip<APPROXIMATION_MODE>, LAYOUT> {
     using type = RecipMath<APPROXIMATION_MODE, LAYOUT == sfpi::DataLayout::F32>;
 };
 
-// Reciprocal of a Dest span in place; call recip_init with the same template arguments first.
+/**
+ * @brief Reciprocal (1/x) of a Dest span in place.
+ *
+ * @note Call @ref recip_init with the same template arguments first.
+ */
 template <
     bool APPROXIMATION_MODE,
     bool EN_32BIT_DEST,

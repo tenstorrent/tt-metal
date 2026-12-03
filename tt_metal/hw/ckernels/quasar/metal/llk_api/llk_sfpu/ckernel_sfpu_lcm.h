@@ -75,11 +75,17 @@ struct math_for<op::Lcm<MAX_INPUT_BITS>, LAYOUT> {
         NoMath>;
 };
 
-// Empty: the compiler records the gcd steps into the replay buffer inside every calculate_lcm call, so an op that
-// records its body at init must be re-initialised after an lcm.
+/**
+ * @brief Empty: the compiler records the gcd steps into the replay buffer inside every calculate_lcm call.
+ * @note An op that records its body at init must be re-initialised after an lcm.
+ */
 inline void calculate_lcm_init() {}
 
-// Int32 lcm(|in0|, |in1|) over Dest, index-walked; out may alias either input. SIGN_MAGNITUDE_FORMAT: Dest holds SM32.
+/**
+ * @brief Element-wise Int32 lcm(|in0|, |in1|) over Dest, rows walked by index.
+ * @tparam SIGN_MAGNITUDE_FORMAT: Dest holds sign-magnitude Int32.
+ * @param dst_index_out: May alias either input.
+ */
 template <
     bool SIGN_MAGNITUDE_FORMAT = false,
     int MAX_INPUT_BITS = LCM_MAX_INPUT_BITS,
@@ -90,8 +96,8 @@ inline void calculate_lcm(
     static_assert(
         MAX_INPUT_BITS > 0 && MAX_INPUT_BITS <= LCM_MAX_INPUT_BITS, "lcm operands must fit a 15-bit magnitude budget");
 
-    // Explicit I32 layout for integer loads/stores (TEN-4674).
     using Math = LcmMath<SIGN_MAGNITUDE_FORMAT, MAX_INPUT_BITS>;
+    // Explicit I32 layout for integer loads/stores (TEN-4674).
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::I32, sfpi::vInt>>;
     constexpr std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
     calculate_operands<Math, ITERATIONS>(

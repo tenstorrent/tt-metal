@@ -117,8 +117,11 @@ struct math_for<op::I0, LAYOUT> {
     using type = I0Math<1 /*ROWS*/>;
 };
 
-// Programs vConstFloatPrgm0-2 = I0Series::A5, A4, A3 and ADDR_MOD_6 = {dest.incr = 4} (two sfpi rows) for calculate_i0.
-// Both are shared with other ops' inits: run it after any other SFPU op's init.
+/**
+ * @brief Programs vConstFloatPrgm0-2 = I0Series::A5, A4, A3 and ADDR_MOD_6 = {dest.incr = 4} (two sfpi rows) for
+ *        calculate_i0.
+ * @note Both are shared with other ops' inits: run it after any other SFPU op's init.
+ */
 inline void i0_init() {
     addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2 * SFP_DESTREG_STRIDE}}.set(ADDR_MOD_6);
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
@@ -126,7 +129,11 @@ inline void i0_init() {
     I0Math<1 /*ROWS*/>::init_op();
 }
 
-// I0(x) for ITERATIONS (even) Dest rows in place, two rows per trip. Call i0_init first.
+/**
+ * @brief I0(x) for ITERATIONS Dest rows in place, two rows per trip.
+ * @tparam ITERATIONS: Dest rows to process; must be even.
+ * @note Call i0_init first.
+ */
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_i0() {
     static_assert(ITERATIONS % 2 == 0, "calculate_i0 processes two rows per trip");

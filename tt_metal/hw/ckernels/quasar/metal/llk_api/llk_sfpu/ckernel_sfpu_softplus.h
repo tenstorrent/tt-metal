@@ -97,8 +97,12 @@ sfpi_inline sfpi::vFloat softplus_bf16_eval(sfpi::vFloat t, const float beta_rec
     return sfpi::convert<sfpi::vFloat16b>(beta_reciprocal * sp, sfpi::RoundMode::Nearest);
 }
 
-/** @brief Softplus math policy, 1/beta * ln(1 + exp(beta * x)); IS_FP32 takes the degree-8 polynomial plus exp tail. */
-// IN_PLACE: the lanes above the threshold (the op returns x there) already hold x and are not stored.
+/**
+ * @brief Softplus math policy, out = 1/beta * ln(1 + exp(beta * x)), and x where beta * x > threshold.
+ *
+ * @tparam IS_FP32: true takes the degree-8 polynomial plus exp tail, false the bf16 evaluation.
+ * @tparam IN_PLACE: the lanes above the threshold already hold x and are not stored.
+ */
 template <bool IS_FP32, bool IN_PLACE>
 struct SoftplusMath {
     using value_type = sfpi::vFloat;
@@ -180,7 +184,8 @@ inline void softplus_init() {
     SoftplusMath<is_fp32_dest_acc_en, true /*IN_PLACE*/>::init_op();
 }
 
-// Softplus of a Dest span in place; the values are fp32 bit patterns. Call softplus_init first, and after another init.
+// Softplus of a Dest span in place; the values are fp32 bit patterns. Call softplus_init first: the bf16 path reads
+// vConstFloatPrgm0/1/2, which another op's init overwrites.
 template <
     bool APPROXIMATION_MODE,
     bool is_fp32_dest_acc_en,

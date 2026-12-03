@@ -58,7 +58,8 @@ struct RdivMath {
     }
 };
 
-// Math of op::Rdiv on Dest and SrcS; two Newton steps on the F32 layout, one and a bf16 reciprocal elsewhere.
+// Math of op::Rdiv on Dest and SrcS. Without APPROXIMATION_MODE: two Newton steps on the F32 layout, elsewhere one
+// and the reciprocal rounded to bf16.
 template <bool APPROXIMATION_MODE, RoundingMode ROUNDING_MODE, sfpi::DataLayout LAYOUT>
 struct math_for<op::Rdiv<APPROXIMATION_MODE, ROUNDING_MODE>, LAYOUT> {
     using type = RdivMath<APPROXIMATION_MODE, LAYOUT == sfpi::DataLayout::F32, ROUNDING_MODE>;

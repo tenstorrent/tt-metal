@@ -84,7 +84,12 @@ inline void hardmish_init() {
     HardmishMath<false /*IS_FP32*/, DataFormat::Float16_b, 1 /*ROWS*/>::init_op();
 }
 
-// hardmish(x) on Dest in place, two rows per iteration (ITERATIONS even). Call hardmish_init first.
+/**
+ * @brief hardmish(x) on ITERATIONS Dest rows in place, two rows per iteration.
+ *
+ * @tparam ITERATIONS: Number of Dest rows to process; must be even.
+ * @note Call @ref hardmish_init first.
+ */
 template <
     bool APPROXIMATION_MODE,
     bool is_fp32_dest_acc_en,

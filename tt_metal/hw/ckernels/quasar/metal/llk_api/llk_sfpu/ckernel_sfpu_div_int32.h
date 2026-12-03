@@ -91,7 +91,7 @@ inline void calculate_div_int32(
     }
 }
 
-// Program the reciprocal constants.
+// Program the Newton-Raphson constant of the reciprocal.
 template <bool APPROXIMATION_MODE>
 inline void div_init() {
     DivInt32Math::init_op();

@@ -54,7 +54,7 @@ inline constexpr bool has_setup<MATH, std::void_t<decltype(&MATH::setup)>> = tru
 
 struct NoSetup {};
 
-// The type of that value: what MATH::setup returns, or NoSetup.
+// Type of the setup value: what MATH::setup returns, or NoSetup.
 template <typename MATH, typename = void>
 struct math_setup_type {
     using type = NoSetup;

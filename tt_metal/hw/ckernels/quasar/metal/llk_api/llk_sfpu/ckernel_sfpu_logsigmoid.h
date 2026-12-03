@@ -41,7 +41,7 @@ struct LogsigmoidMath {
         sfpi::vFloat d5;
     };
 
-    // d6..d8 are in vConstFloatPrgm0..2: no init that programs them (reciprocal, log, tanh) may run before the rows.
+    // d6..d8 go to vConstFloatPrgm0..2: no other init that writes them (reciprocal, log, tanh) may run before the rows.
     static void init_op() {
         sfpi::vConstFloatPrgm0 = LOGSIGMOID_D6;
         sfpi::vConstFloatPrgm1 = LOGSIGMOID_D7;

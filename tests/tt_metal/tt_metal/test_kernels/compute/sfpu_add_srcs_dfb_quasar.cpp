@@ -19,10 +19,10 @@ void kernel_main() {
     DataflowBuffer dfb_in(dfb::in);
     DataflowBuffer dfb_in1(dfb::in1);
     DataflowBuffer dfb_out(dfb::out);
-    constexpr uint32_t in_id = dfb::in;  // the DFB id is a compile-time constant: it names the tiles' format
+    constexpr uint32_t in0_id = dfb::in;  // the DFB id is a compile-time constant: it names the tiles' format
     constexpr uint32_t in1_id = dfb::in1;
     constexpr uint32_t out_id = dfb::out;
-    using AddOp = SfpuOp<op::Add<>, SfpuReg::SrcS, Unpack<in_id, in1_id>, Pack<out_id>>;
+    using AddOp = SfpuOp<op::Add<>, SfpuReg::SrcS, Unpack<in0_id, in1_id>, Pack<out_id>>;
     AddOp::init();
 
     for (uint32_t i = 0; i < num_entries; i++) {

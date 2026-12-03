@@ -60,7 +60,12 @@ struct math_for<op::Heaviside, LAYOUT> {
     using type = HeavisideMath;
 };
 
-// Heaviside of a Dest span in place; value is the result at v == 0, as fp32 bits. Call heaviside_init first.
+/**
+ * @brief Heaviside of a Dest span in place.
+ *
+ * @param value: The result at v == 0, as fp32 bits.
+ * @note Call @ref heaviside_init first: the last store advances Dest through the ADDR_MOD_6 it programs.
+ */
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_heaviside(const std::uint32_t value) {
     using Input = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;

@@ -76,16 +76,16 @@ template <typename Op>
 struct SfpuDestOpOneTile : SfpuDestOpCommon<Op> {
     /** @brief Check the Dest index and vector mode, then run Op on one Dest tile in place. */
     template <DstSync DST_SYNC, bool DST_ACCUM, typename... Params>
-    static void run(const DstIndex dst_index, const VectorMode vector_mode = VectorMode::RC, const Params... params) {
-        const std::uint32_t index = static_cast<std::uint32_t>(dst_index);
-        _sfpu_check_<DST_SYNC, DST_ACCUM, Op::tile_shape>(index, vector_mode);
+    static void run(
+        const std::uint32_t dst_index, const VectorMode vector_mode = VectorMode::RC, const Params... params) {
+        _sfpu_check_<DST_SYNC, DST_ACCUM, Op::tile_shape>(dst_index, vector_mode);
         if constexpr (sizeof...(Params) == 0) {
-            // The function itself, not a wrapper: the face walk then compiles as it did before values existed.
+            // No run-time values: the face walk takes the function itself, not a lambda wrapper.
             _llk_math_eltwise_unary_sfpu_params_<Op::tile_shape>(
-                *static_cast<void (*)()>(&Op::calculate), index, vector_mode);
+                *static_cast<void (*)()>(&Op::calculate), dst_index, vector_mode);
         } else {
             _llk_math_eltwise_unary_sfpu_params_<Op::tile_shape>(
-                [](const auto... values) { Op::calculate(values...); }, index, vector_mode, params...);
+                [](const auto... values) { Op::calculate(values...); }, dst_index, vector_mode, params...);
         }
     }
 };
@@ -103,25 +103,28 @@ struct SfpuDestOpBase<Op, 2> : SfpuDestOpCommon<Op> {
     /** @brief Run Op on two Dest tiles into a third; the output may be one of the inputs. */
     template <DstSync DST_SYNC, bool DST_ACCUM, typename... Params>
     static void run(
-        const DstIndex dst_index_in0,
-        const DstIndex dst_index_in1,
-        const DstIndex dst_index_out,
+        const std::uint32_t dst_index_in0,
+        const std::uint32_t dst_index_in1,
+        const std::uint32_t dst_index_out,
         const VectorMode vector_mode = VectorMode::RC,
         const Params... params) {
-        const std::uint32_t in0 = static_cast<std::uint32_t>(dst_index_in0);
-        const std::uint32_t in1 = static_cast<std::uint32_t>(dst_index_in1);
-        const std::uint32_t out = static_cast<std::uint32_t>(dst_index_out);
-        _sfpu_binary_check_<DST_SYNC, DST_ACCUM, Op::tile_shape>(in0, in1, out, vector_mode);
+        _sfpu_binary_check_<DST_SYNC, DST_ACCUM, Op::tile_shape>(
+            dst_index_in0, dst_index_in1, dst_index_out, vector_mode);
         if constexpr (sizeof...(Params) == 0) {
             _llk_math_eltwise_binary_sfpu_params_<Op::tile_shape>(
                 *static_cast<void (*)(std::uint32_t, std::uint32_t, std::uint32_t)>(&Op::calculate),
-                in0,
-                in1,
-                out,
+                dst_index_in0,
+                dst_index_in1,
+                dst_index_out,
                 vector_mode);
         } else {
             _llk_math_eltwise_binary_sfpu_params_<Op::tile_shape>(
-                [](const auto... values) { Op::calculate(values...); }, in0, in1, out, vector_mode, params...);
+                [](const auto... values) { Op::calculate(values...); },
+                dst_index_in0,
+                dst_index_in1,
+                dst_index_out,
+                vector_mode,
+                params...);
         }
     }
 };

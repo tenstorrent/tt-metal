@@ -21,7 +21,8 @@ namespace sfpu {
 struct SigmoidAppxMath {
     using value_type = sfpi::vFloat;
 
-    // Overwrites the SFPU constants in LReg9-11 with the table: no sfpi code that needs them may run before the rows.
+    // Overwrites the SFPU constants in LReg9-11 with the table: no sfpi code that needs them may run between this
+    // and the rows.
     static void init_op() {
         // Load the 3 fp8 LUT coefficient pairs into the LUT config registers. Written through
         // _sfpu_load_config32_ because the assembler rejects an sfpi SFPCONFIG to CREG 9 and 10

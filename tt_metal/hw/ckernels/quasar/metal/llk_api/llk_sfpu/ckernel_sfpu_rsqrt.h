@@ -62,7 +62,7 @@ inline void _init_rsqrt_() {
     }
 }
 
-/** @brief 1 / sqrt(x) math: full precision on a 32-bit register unless APPROXIMATION_MODE, else the LUT alone. */
+/** @brief 1 / sqrt(x) math: _sfpu_rsqrt_body_ on a 32-bit register without APPROXIMATION_MODE, else SFPNONLINEAR. */
 template <bool APPROXIMATION_MODE, bool EN_32BIT_DEST>
 struct RsqrtMath {
     using value_type = sfpi::vFloat;

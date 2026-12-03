@@ -184,14 +184,13 @@ inline void SfpuSrcsOpBase<Op, 2>::run(const std::uint32_t num_tiles, const Para
 template <typename MATH, sfpi::DataLayout LAYOUT, sfpi::DataLayout DEST_LAYOUT, sfpi::DataLayout OUT_LAYOUT>
 template <DstSync DST_SYNC, bool DST_ACCUM, typename... Params>
 inline void SfpuSrcsDestOp<MATH, LAYOUT, DEST_LAYOUT, OUT_LAYOUT>::run(
-    const DstIndex dst_index, const Params... params) {
+    const std::uint32_t dst_index, const Params... params) {
     constexpr trisc::DstTileShape tile_shape = trisc::DstTileShape::Tile32x32;
-    const std::uint32_t index = static_cast<std::uint32_t>(dst_index);
     LLK_ASSERT(
-        (index < trisc::get_dest_max_tiles<DST_SYNC, DST_ACCUM, tile_shape>()), "dst_index exceeds max dest tiles");
+        (dst_index < trisc::get_dest_max_tiles<DST_SYNC, DST_ACCUM, tile_shape>()), "dst_index exceeds max dest tiles");
     // The Dest tile is an offset from the lent section's base, so no config is written here: a write issued after
     // the unpack below would wait for it, and it finishes only with the SFPU work.
-    const int dest_tile = static_cast<int>(index << (trisc::get_dest_tile_size_log2(tile_shape) - 1));
+    const int dest_tile = static_cast<int>(dst_index << (trisc::get_dest_tile_size_log2(tile_shape) - 1));
 
     _llk_unpack_srcs_<1 /*INSTRN_COUNT*/>(trisc::BFD_ID_UNP2_SLICE0, 0 /*start_l1_tile_idx*/);
     _llk_pack_srcs_<1 /*INSTRN_COUNT*/>(trisc::BFD_ID_PACK1, 0 /*start_l1_tile_idx*/);

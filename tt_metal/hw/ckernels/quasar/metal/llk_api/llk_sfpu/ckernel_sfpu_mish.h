@@ -123,7 +123,8 @@ struct MishMath {
     }
 };
 
-// Math of op::Mish on Dest and SrcS: the fp32 exponential and a second Newton step on the F32 layout.
+// Math of op::Mish on Dest and SrcS: without APPROXIMATION_MODE, the F32 layout takes the fp32 exponential and a
+// second Newton step.
 template <bool APPROXIMATION_MODE, sfpi::DataLayout LAYOUT>
 struct math_for<op::Mish<APPROXIMATION_MODE>, LAYOUT> {
     using type = MishMath<APPROXIMATION_MODE, LAYOUT == sfpi::DataLayout::F32>;
@@ -139,7 +140,7 @@ inline void calculate_mish() {
     SfpuDestOp<MishMath<APPROXIMATION_MODE, is_fp32_dest_acc_en>, LAYOUT, ITERATIONS>::calculate();
 }
 
-// Programs the constants of MishMath: the exp coefficients differ between a 16-bit and a 32-bit Dest.
+// Programs the constants of MishMath: the exp coefficients depend on both template arguments.
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
 inline void mish_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();

@@ -199,8 +199,11 @@ using srcs_op_t = SfpuSrcsOp<
     resolve_sfpu_impl<IMPL, srcs_has_loadmacro<math_for_t<OP, srcs_math_layout<LAYOUT>>>>(),
     OUT_LAYOUT>;
 
-/** @brief SrcS op type whose first input is a Dest tile: out = MATH(dest, in), in from L1, out to L1. */
-// The SFPU thread must hold the Dest loan (_llk_tile_regs_borrow_) around run().
+/**
+ * @brief SrcS op type whose first input is a Dest tile: out = MATH(dest, in), in from L1, out to L1.
+ *
+ * @note The SFPU thread must hold the Dest loan (_llk_tile_regs_borrow_) around run().
+ */
 template <typename MATH, sfpi::DataLayout LAYOUT, sfpi::DataLayout DEST_LAYOUT, sfpi::DataLayout OUT_LAYOUT = LAYOUT>
 struct SfpuSrcsDestOp : SfpuSrcsOpBase<SfpuSrcsDestOp<MATH, LAYOUT, DEST_LAYOUT, OUT_LAYOUT>, 1 /*L1_INPUTS*/> {
     using Layout = SrcsLayout<LAYOUT>;
@@ -231,7 +234,7 @@ struct SfpuSrcsDestOp : SfpuSrcsOpBase<SfpuSrcsDestOp<MATH, LAYOUT, DEST_LAYOUT,
 
     // Run the op on Dest tile dst_index and one tile of the L1 buffers; DST_ACCUM is true for a 32-bit Dest.
     template <DstSync DST_SYNC, bool DST_ACCUM, typename... Params>
-    static void run(const DstIndex dst_index, const Params... params);
+    static void run(const std::uint32_t dst_index, const Params... params);
 };
 
 /** @brief The @ref SfpuSrcsDestOp of an op tag; the result is stored with @ref op_out_layout of the op. */

@@ -23,7 +23,7 @@
 namespace ckernel {
 namespace sfpu {
 
-// Two sigmoid implementations, not bit-equivalent: SFPNONLINEAR (`SigmoidMath`) and the polynomial `_sfpu_sigmoid_`.
+// Two sigmoid implementations, not bit-equivalent: SFPNONLINEAR (`SigmoidMath`) and the SFPI body `_sfpu_sigmoid_`.
 
 // Sigmoid of src_reg into dest_reg; work_reg is a scratch register.
 inline void _calculate_sigmoid_regs_(

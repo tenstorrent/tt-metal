@@ -25,9 +25,6 @@
 
 namespace ckernel::sfpu {
 
-// Approximate GELU, 6-segment LUT: passes are pipelined (4 slots each), the store advances Dest through ADDR_MOD_6.
-// Quasar cannot execute while recording, so the body is recorded, then replayed per pass.
-
 // Approximate GELU math: 0.5 * x + f(|x|), f from the SFPU LUT. init_op() overwrites the SFPU constants in LReg9-14
 // with the table: no sfpi code that needs them may run between it and the rows.
 struct GeluAppxMath {
@@ -63,7 +60,9 @@ inline constexpr unsigned GELU_APPX_REPLAY_START = 0;
 // Load, store, and the two instructions of GeluAppxMath::apply (LUT, MAD).
 inline constexpr unsigned GELU_APPX_REPLAY_LEN = 4;
 
-// Approximate GELU of a Dest span in place, pipelined across the passes. Call gelu_init with APPROXIMATION_MODE first.
+// Approximate GELU (6-segment LUT) of a Dest span in place. Call gelu_init with APPROXIMATION_MODE first.
+// Passes are pipelined (4 slots each) and the store advances Dest through ADDR_MOD_6. Quasar cannot execute while
+// recording, so the body is recorded, then replayed per pass.
 template <int ITERATIONS = SFPU_ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_gelu_appx() {
     static_assert(ITERATIONS >= 1, "calculate_gelu_appx needs at least one pass");
@@ -310,7 +309,11 @@ struct math_for<op::Gelu<APPROXIMATION_MODE>, LAYOUT> {
     using type = std::conditional_t<APPROXIMATION_MODE, GeluAppxMath, GeluMath<LAYOUT == sfpi::DataLayout::F32>>;
 };
 
-// Program the constants the selected GELU reads (and ADDR_MOD_6 for the LUT path); does not reset the counters.
+/**
+ * @brief Program the constants the selected GELU reads, and ADDR_MOD_6 for the LUT path.
+ *
+ * @note Does not reset the counters.
+ */
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
 inline void gelu_init() {
     if constexpr (APPROXIMATION_MODE) {
@@ -323,7 +326,11 @@ inline void gelu_init() {
     }
 }
 
-// GELU of a Dest span in place; call gelu_init with the same APPROXIMATION_MODE and is_fp32_dest_acc_en first.
+/**
+ * @brief GELU of a Dest span in place.
+ *
+ * @note Call @ref gelu_init with the same APPROXIMATION_MODE and is_fp32_dest_acc_en first.
+ */
 template <
     bool APPROXIMATION_MODE,
     bool is_fp32_dest_acc_en,
@@ -342,7 +349,7 @@ inline void calculate_gelu() {
             sfpi::dst_reg++;
         }
     } else {
-        // The shared loop: unroll 8 fills the SFPU pipeline across 8 independent dst-tile chains.
+        // The shared loop: unroll 8 fills the SFPU pipeline with 8 independent row chains.
         SfpuDestOp<Math, LAYOUT, ITERATIONS>::calculate();
     }
 }

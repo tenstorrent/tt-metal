@@ -506,11 +506,11 @@ struct CastFp32ToFp16a {};
 
 // Quantization.
 
-/** @brief int8-saturated round(in0 * in1) + zero point, in0 fp32, in1 the fp32 scale. TO: I32, or SM32 (SrcS). */
+/** @brief round(in0 * in1) + zero point, saturated to int8; in0 fp32, in1 the fp32 scale. TO: I32, or SM32 (SrcS). */
 template <sfpi::DataLayout TO>
 struct Quant {};
 
-/** @brief int8-saturated round(in0 * in1 + zero point) + output zero point, in0 Int32, in1 the fp32 scale. Dest. */
+/** @brief round(in0 * in1 + zero point) + output zero point, saturated to int8; in0 Int32, in1 the fp32 scale. Dest. */
 struct Requant {};
 
 /** @brief (in0 - zero point) * in1 as fp32, in0 Int32, in1 the fp32 scale. Dest. */

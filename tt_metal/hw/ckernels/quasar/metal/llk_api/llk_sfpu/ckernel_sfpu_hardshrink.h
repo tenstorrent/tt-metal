@@ -17,7 +17,11 @@
 
 namespace ckernel::sfpu {
 
-// Programs ADDR_MOD_6 (two sfpi rows per store). It is shared: call this after any other init that programs it.
+/**
+ * @brief Programs ADDR_MOD_6 = {dest.incr = 2 * SFP_ROWS}, two sfpi rows per store.
+ *
+ * @note ADDR_MOD_6 is shared: call this after any other init that programs it.
+ */
 inline void hardshrink_init() {
     addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2 * ckernel::math::SFP_ROWS}}.set(ADDR_MOD_6);
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
@@ -74,7 +78,12 @@ struct math_for<op::Hardshrink, LAYOUT> {
     using type = HardshrinkMath<false /*IN_PLACE*/, 1 /*ROWS*/>;
 };
 
-// Hardshrink over ITERATIONS (even) Dest rows in place; param0 is lambda as fp32 bits. Call hardshrink_init first.
+/**
+ * @brief hardshrink(x, lambda) = x if |x| > lambda, else 0, over ITERATIONS Dest rows (must be even), in place.
+ *
+ * @param param0: lambda as fp32 bits.
+ * @note Call @ref hardshrink_init first: the second store of each row pair advances Dest through ADDR_MOD_6.
+ */
 template <
     bool APPROXIMATION_MODE,
     int ITERATIONS,

@@ -101,11 +101,11 @@
 #define PACK(...)
 #endif
 
-// Quasar SFPU thread (TRISC3): runs SrcS ops. Expands to nothing on the other three threads.
+// Quasar SFPU thread (TRISC3). Expands to nothing on the other three threads.
 #if defined(ARCH_QUASAR) && defined(TRISC_ISOLATE_SFPU)
-#define SFPU_SRCS(...) __VA_ARGS__
+#define SFPU(...) __VA_ARGS__
 #else
-#define SFPU_SRCS(...)
+#define SFPU(...)
 #endif
 
 #ifdef TRISC_UNPACK
