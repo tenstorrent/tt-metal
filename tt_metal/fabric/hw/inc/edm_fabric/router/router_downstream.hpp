@@ -31,17 +31,20 @@ namespace fabric_router {
 // Downstreams of a VC
 // ---------------------------------------------------------------------------------------------------------------------
 
-// The host's downstream args exist per VC for the VCs that forward to other routers: VC0 and VC1
-// (VC<n>_DOWNSTREAM_EDM_SIZE, DOWNSTREAM_SENDER_NUM_BUFFERS_ARRAY, the runtime args' per-VC blocks).
-constexpr std::array<size_t, 2> DOWNSTREAM_EDM_COUNT_BY_VC = {VC0_DOWNSTREAM_EDM_SIZE, VC1_DOWNSTREAM_EDM_SIZE};
+// The host's downstream args exist per VC for the VCs that forward to other routers: VC0, VC1, and VC2 on inter-domain
+// fabrics (VC<n>_DOWNSTREAM_EDM_SIZE, DOWNSTREAM_SENDER_NUM_BUFFERS_ARRAY, the runtime args' per-VC blocks).
+constexpr std::array<size_t, 3> DOWNSTREAM_EDM_COUNT_BY_VC = {
+    VC0_DOWNSTREAM_EDM_SIZE, VC1_DOWNSTREAM_EDM_SIZE, VC2_DOWNSTREAM_EDM_SIZE};
 
 // The host's placement of this router's traffic on each downstream router, per VC that forwards to routers: 4 bits per
 // downstream entry (the host's compact order), holding the fabric position of the sender channel there that takes
 // traffic arriving from this router's direction (DOWNSTREAM_VC<n>_SENDER_POSITIONS). The host owns the placement: it
 // reads the channel off the downstream router's own producer-slot mapping, so the router does not derive it.
 constexpr uint32_t downstream_sender_position_bits = 4;
-constexpr std::array<uint32_t, 2> DOWNSTREAM_SENDER_POSITIONS_BY_VC = {
-    NAMED_CT_ARG("DOWNSTREAM_VC0_SENDER_POSITIONS"), NAMED_CT_ARG("DOWNSTREAM_VC1_SENDER_POSITIONS")};
+constexpr std::array<uint32_t, 3> DOWNSTREAM_SENDER_POSITIONS_BY_VC = {
+    NAMED_CT_ARG("DOWNSTREAM_VC0_SENDER_POSITIONS"),
+    NAMED_CT_ARG("DOWNSTREAM_VC1_SENDER_POSITIONS"),
+    NAMED_CT_ARG("DOWNSTREAM_VC2_SENDER_POSITIONS")};
 static_assert(
     MAX_NUM_SENDER_CHANNELS <= (1u << downstream_sender_position_bits),
     "a fabric position does not fit in a DOWNSTREAM_VC<n>_SENDER_POSITIONS field");
@@ -53,7 +56,10 @@ template <size_t VC>
 constexpr uint32_t live_downstreams() {
     if constexpr (is_2d) {
         return Routing2DCodec::live_downstreams<static_cast<eth_chan_directions>(my_direction)>(
-            DOWNSTREAM_EDM_COUNT_BY_VC[VC], is_intermesh_router, is_intramesh_router_on_edge);
+            DOWNSTREAM_EDM_COUNT_BY_VC[VC],
+            is_intermesh_router,
+            // VC2 over the domain's mesh turns by the domain's axes, which this router's facing doesn't give
+            is_intramesh_router_on_edge || (VC == 2 && vc2_domain));
     } else {
         // In 1d, we either have one downstream or none
         return DOWNSTREAM_EDM_COUNT_BY_VC[VC] > 0 ? 1u : 0u;
@@ -91,7 +97,7 @@ constexpr bool pair_has_one_destination(std::index_sequence<VCs...>) {
 // The downstream routers of VC, as the host sets them.
 template <size_t VC>
 struct DownstreamTraits {
-    static_assert(VC < DOWNSTREAM_EDM_COUNT_BY_VC.size(), "the host lists downstream routers for VC0 and VC1");
+    static_assert(VC < DOWNSTREAM_EDM_COUNT_BY_VC.size(), "the host lists downstream routers for VC0, VC1 and VC2");
     static constexpr size_t count = DOWNSTREAM_EDM_COUNT_BY_VC[VC];
     static constexpr uint32_t num_slots = DOWNSTREAM_SENDER_NUM_BUFFERS_ARRAY[VC];
     // The last slot's offset from the ring's base (the ring wraps after it).
@@ -108,7 +114,7 @@ struct DownstreamTraits {
     // downstream; a 1D downstream has one forwarding channel. Only forwarding_position's check reads it.
     template <size_t ENTRY>
     static constexpr size_t ranked_forwarding_position() {
-        constexpr size_t first = VC == 0 ? 1 : VC1_FABRIC_POSITION_START;
+        constexpr size_t first = VC == 0 ? 1 : VC == 1 ? VC1_FABRIC_POSITION_START : VC2_FABRIC_POSITION_START;
         if constexpr (is_2d) {
             constexpr size_t facing = static_cast<size_t>(downstream_direction(ENTRY));
             return first + compact_index_on(facing, static_cast<size_t>(my_direction));
@@ -138,9 +144,11 @@ struct DownstreamTraits {
     // Whether VC's forwards go to one destination for the whole run, which its forward buffer pair then keeps
     // (FullPresetForwards): the router picks no downstream at run time (not intermesh, not on a mesh's edge), and every
     // VC forwarded on the pair has one live downstream (every 1D router; an E/W-facing 2D router inside a mesh), the
-    // same. Otherwise the pair is partially preset, so no VC's commands overwrite another's preset.
+    // same. Otherwise the pair is partially preset, so no VC's commands overwrite another's preset. Not where VC2 over
+    // the domain's mesh is on the pair: its downstreams are the domain's, which the pair's owner VC may not have.
     static constexpr bool one_destination = !is_intermesh_router && !is_intermesh_router_on_edge &&
                                             !is_intramesh_router_on_edge &&
+                                            !(vc2_domain && ((CommandBuffers::vcs_on_forward_pair(VC) >> 2) & 1u)) &&
                                             pair_has_one_destination<VC>(std::make_index_sequence<MAX_NUM_VCS>{});
 
     static_assert(count > 0 && count <= max_downstreams);
@@ -501,11 +509,12 @@ private:
 };
 
 // The receiver's downstream connections: the downstream routers of each VC a receiver channel here forwards on
-// (any_forwards_on_vc: VC0's, VC1's), and UDM's relay, each where this router has it. In memory (the receiver loop
-// takes them by reference): only forwards touch them, so they stay out of the registers every packet needs.
+// (any_forwards_on_vc: VC0's, VC1's, VC2's), and UDM's relay, each where this router has it. In memory (the receiver
+// loop takes them by reference): only forwards touch them, so they stay out of the registers every packet needs.
 struct DownstreamConnections {
     [[no_unique_address]] Present<any_forwards_on_vc(0), Downstreams<0>, 0> vc0;
     [[no_unique_address]] Present<any_forwards_on_vc(1), Downstreams<1>, 1> vc1;
+    [[no_unique_address]] Present<any_forwards_on_vc(2), Downstreams<2>, 3> vc2;
     [[no_unique_address]] Present<udm_mode, Relay, 2> relay;
 
     // VC's downstream routers.
@@ -514,8 +523,10 @@ struct DownstreamConnections {
         static_assert(any_forwards_on_vc(VC));
         if constexpr (VC == 0) {
             return vc0;
-        } else {
+        } else if constexpr (VC == 1) {
             return vc1;
+        } else {
+            return vc2;
         }
     }
 };

@@ -478,10 +478,10 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseOptimizedProgramFac
     ComputeHardwareConfig compute_hw_config =
         ttnn::to_compute_hardware_config(operation_attributes.compute_kernel_config.value());
     // With a 32-bit DST every consumed 32-bit DFB needs an explicit unpack mode, and cb_intermed0 holds 32-bit
-    // partials under fp32 accumulation. UnpackToSrc, as in the 1D/2D factories: on Quasar UnpackToDest deadlocks
-    // (#62102). The reload between K blocks rounds the partials through SrcA (TF32).
+    // partials under fp32 accumulation. UnpackToDest reloads them between K blocks without loss; going through SrcA
+    // would round them to TF32. The compute kernel wraps the reload in tile_regs_borrow/return (#62102).
     if (fp32_dest_acc_en && interm0_data_format == tt::DataFormat::Float32) {
-        compute_hw_config.unpack_modes.emplace(RO_INTERM0_DFB, UnpackMode::UnpackToSrc);
+        compute_hw_config.unpack_modes.emplace(RO_INTERM0_DFB, UnpackMode::UnpackToDest);
     }
 
     // ---- Compute kernel(s) — one KernelSpec per core group, preserving the per-group block-count CTA ----
@@ -513,6 +513,16 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseOptimizedProgramFac
                 .accessor_name = "cb_in0_transposed",
                 .endpoint_type = DFBEndpointType::CONSUMER});
         }
+        // The matmul compute reads every input it consumes (in0, in1, bias, transposed in0) through SrcA/SrcB.
+        // With 32-bit Dest, Metal 2.0 needs an explicit unpack mode for each Float32 one, so state UnpackToSrc
+        // (the TT-1.x default) for all of them. emplace keeps the existing intermed0 entry.
+        auto hw_config = compute_hw_config;
+        for (const auto& binding : dfb_bindings) {
+            if (binding.endpoint_type == DFBEndpointType::CONSUMER) {
+                hw_config.unpack_modes.emplace(binding.dfb_spec_name, UnpackMode::UnpackToSrc);
+            }
+        }
+
         return KernelSpec{
             .unique_id = unique_id,
             .source =
@@ -540,7 +550,7 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseOptimizedProgramFac
                     {"untilize_out", (uint32_t)untilize_out},
                     {"get_batch_from_reader", 0u},
                 },
-            .hw_config = compute_hw_config,
+            .hw_config = std::move(hw_config),
         };
     };
 

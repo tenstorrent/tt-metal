@@ -74,8 +74,7 @@ def _is_excluded_route(variant: QuasarSfpuVariant) -> bool:
     # MX through Unpack-to-Dest returns garbage on emu-quasar for every op; MX runs via the FPU route.
     if variant.formats.input_format.is_mx_format() and variant.unpack_to_dest:
         return True
-    # ttsim does not implement unpacking fp32 into a 16-bit Dest yet; left out until it does.
-    return variant.formats.input_format.is_32_bit() and not variant.sfpu_src.is_32_bit()
+    return variant.unpacks_fp32_into_16bit_dest
 
 
 def _float_routes(formats_list):
