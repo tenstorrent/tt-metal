@@ -24,9 +24,16 @@ import socket
 import statistics
 from pathlib import Path
 
+import pytest
 import torch
 import ttnn
 from loguru import logger
+from tests.ttnn.unit_tests.operations.examples.perf_test_utils import (
+    check_regime,
+    interleaved_ns,
+    read_kernel_ns,
+    spread,
+)
 from ttnn.operations.examples.reduce_block import (
     DIMS,
     POLICIES,
@@ -53,7 +60,6 @@ def _cross_check(out_a, out_b, dim, atol, label):
 
 
 TILE = 32
-_DURATION_KEY = "DEVICE KERNEL DURATION [ns]"
 
 # Per-accum correctness tolerance (max abs err vs fp64 mean) — catches wiring/scale/tile-order bugs while
 # allowing the real bf16 quantization + accumulation error.
@@ -131,28 +137,16 @@ def _check(output, golden, dim, accum, label):
 # =============================================================================
 # In-process device-kernel timing (validated pattern)
 # =============================================================================
-def _read_kernel_ns(device):
-    ttnn.ReadDeviceProfiler(device)
-    total, found = 0.0, False
-    for programs in (ttnn.get_latest_programs_perf_data() or {}).values():
-        for program in programs:
-            entry = (getattr(program, "program_analyses_results", None) or {}).get(_DURATION_KEY)
-            if entry is not None:
-                total += float(entry.duration)
-                found = True
-    return total if found else None
-
-
 def _measure(device, runners, trials, kernel_iters):
     for run in runners.values():
         run()
     ttnn.synchronize_device(device)
-    _read_kernel_ns(device)
+    read_kernel_ns(device)
     samples = {key: [] for key in runners}
     for trial in range(trials + 1):
         for key, run in runners.items():
             run()
-            duration = _read_kernel_ns(device)
+            duration = read_kernel_ns(device)
             assert duration is not None, f"no profiler data for {key}"
             if trial:
                 samples[key].append(duration / kernel_iters)
@@ -325,19 +319,19 @@ def test_reduce_block_device_perf(device):
         Path(report_path).write_text(report)
 
 
-# 1-D reference (single-output) medians on this box's arch, reduced tiles = 1,2,4,8,16,32, fp32 accum,
-# from the reduce_accumulate report (Blackhole p150b). Used to confirm the 2-D block per-output cost is
+# 1-D reference (single-output) medians, reduced tiles = 1,2,4,8,16,32, fp32 accum, from the reduce_accumulate
+# report (Blackhole p150b 11x10 = 110 Tensix cores). Used to confirm the 2-D block per-output cost is
 # the SAME as the committed 1-D example at the same reduced tile-count.
 _REDUCED_SWEEP = (1, 2, 4, 8, 16, 32)
 _REF_1D_HELPER = {
-    "row": (296, 417, 647, 1109, 2033, 3884),
-    "col": (234, 298, 421, 665, 1155, 2140),
-    "scalar": (290, 414, 648, 1115, 2050, 3924),
+    "row": (230, 271, 347, 490, 780, 1361),
+    "col": (230, 295, 421, 664, 1154, 2134),
+    "scalar": (275, 374, 566, 951, 1721, 3262),
 }
 _REF_1D_FAST = {
-    "row": (538, 536, 552, 595, 665, 823),
-    "col": (444, 443, 459, 506, 576, 730),
-    "scalar": (614, 616, 632, 674, 745, 899),
+    "row": (462, 454, 469, 510, 581, 723),
+    "col": (423, 414, 429, 471, 542, 684),
+    "scalar": (535, 524, 543, 583, 655, 797),
 }
 # scalar: a 2-D arrangement (Ht, Wt) of R tiles into ONE output — squareish, to show cost tracks the total
 # reduced count R = Ht*Wt regardless of layout (the 1-D scalar was 1xR).
@@ -1305,3 +1299,76 @@ def test_reduce_block_within_tile_skip(device):
         out_c = run_op(x, variant="accumulate_via_add", dim=dim, Ht=Ht, Wt=Wt, NC=NC, accum="fp32", kernel_iters=2)
         ma_c = (_readout(out_c, dim) - golden).abs().max().item()
         assert ma_c > 1.0, f"collapse control {dim} ({Ht},{Wt},{NC}) matched to {ma_c:.4f} — skip is a no-op?"
+
+
+# =============================================================================
+# Regimes: where AccumulateViaAdd helps vs does not, vs the library reduce_tile
+# =============================================================================
+# (id, reduce dim, (Ht, Wt, NC) in tiles, kind, measured speedup per arch)
+#   speedup = reduce_tile_ns / accumulate_via_add_ns (baseline `reduce_tile`, lever `accumulate_via_add`; 1 Tensix
+#   core, sharded L1, bf16 in, fp32 accumulation, HiFi4, 200 in-kernel iters, ns per in-kernel iter).
+#   `accumulate_via_add_inline` is measured in the same interleaved rounds and only logged.
+#   measured = {"wh": Wormhole B0 n150, "bh": Blackhole p150b 11x10 = 110 Tensix cores (min-max over 3 passes)},
+#   from README.md "When it helps".
+# The bound is derived per arch from the number measured on THAT arch by `perf_test_utils.regime_bound`
+# (helps: about half the measured gain, at least the noise margin below it; does_not_help: at most the
+# measured value plus the noise margin, never below 1.0x). An arch with no measured number is logged, not
+# asserted; a missed bound gets one confirmation pass (pooled samples) before it fails. `measure` regimes
+# only log: their verdict differs between boards.
+_REGIME_TRIALS = 11
+_REGIME_KERNEL_ITERS = 200
+_REGIMES = [
+    ("helps_row_32t", "row", (2, 32, 1), "helps", {"wh": 2.09, "bh": 2.18}),
+    ("helps_col_32t", "col", (32, 2, 1), "helps", {"wh": 1.88, "bh": 3.83}),
+    ("helps_scalar_32t", "scalar", (4, 8, 1), "helps", {"wh": 3.04, "bh": 4.46}),
+    # WH ranges: the README's numbers (0.51x, 0.81x, scalar 1.02x) and bgd-lab-22 (WH B0 n150, 8x8 grid), 20 passes
+    # (0.69x, 0.98x, scalar 1.18x).
+    ("not_row_2t", "row", (4, 2, 1), "does_not_help", {"wh": (0.51, 0.69), "bh": 0.46}),
+    ("not_row_4t", "row", (2, 4, 1), "does_not_help", {"wh": (0.81, 0.98), "bh": 0.74}),
+    ("measure_col_4t", "col", (4, 2, 1), "measure", {"wh": 0.90, "bh": 1.19}),  # verdict differs by arch
+    ("measure_scalar_4t", "scalar", (2, 2, 1), "measure", {"wh": (1.02, 1.19), "bh": 1.19}),  # edge on WH, gain on BH
+]
+
+
+@pytest.mark.parametrize("regime", _REGIMES, ids=[r[0] for r in _REGIMES])
+def test_reduce_block_regimes(device, regime):
+    name, dim, shape, kind, measured = regime
+    Ht, Wt, NC = shape
+    x_dev, golden = _make_input(device, dim, Ht, Wt, NC)
+
+    def runner(variant, iters):
+        return lambda: run_op(x_dev, variant=variant, dim=dim, Ht=Ht, Wt=Wt, NC=NC, accum="fp32", kernel_iters=iters)
+
+    variants = ("reduce_tile", "accumulate_via_add", "accumulate_via_add_inline")
+    for variant in variants:
+        _check(runner(variant, 1)(), golden, dim, "fp32", f"{variant}/{dim} {shape}")
+
+    def measure():
+        samples = interleaved_ns(
+            device,
+            {v: runner(v, _REGIME_KERNEL_ITERS) for v in variants},
+            trials=_REGIME_TRIALS,
+            per_launch_divisor=_REGIME_KERNEL_ITERS,
+        )
+        inline_speedup = statistics.median(samples["reduce_tile"]) / statistics.median(
+            samples["accumulate_via_add_inline"]
+        )
+        logger.info(
+            f"{name}: accumulate_via_add_inline {spread(samples['accumulate_via_add_inline'])} ns, "
+            f"speedup vs reduce_tile {inline_speedup:.3f}x (logged only)"
+        )
+        return samples["reduce_tile"], samples["accumulate_via_add"]
+
+    reduced = {"row": Wt, "col": Ht, "scalar": Ht * Wt}[dim]
+    check_regime(
+        device,
+        name,
+        kind,
+        measured,
+        measure,
+        detail=(
+            f"dim={dim} shape (Ht, Wt, NC)={shape} tiles, {reduced} reduced tiles per output tile, "
+            f"{out_tile_count(dim, Ht, Wt, NC)} output tiles, 1 Tensix core, "
+            f"ns per in-kernel iter (of {_REGIME_KERNEL_ITERS})"
+        ),
+    )

@@ -1,0 +1,46 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+from .program_descriptor_with_inline_kernels import (
+    CASES,
+    ELTWISE_OPS,
+    FLAT_MODES,
+    PIECE_ORDERS,
+    PLACEMENTS,
+    REDUCE_ALGOS,
+    VARIANTS,
+    cb_bytes,
+    chunk_tiles,
+    create_program_descriptor,
+    flat_mode,
+    flat_tiles_applicable,
+    l1_sharded_memory_config,
+    narrow_matrices,
+    placement_of,
+    resolve_reduce_algo,
+    row_major_flat_tiles,
+    rows_per_block,
+    work_split,
+)
+
+__all__ = [
+    "CASES",
+    "ELTWISE_OPS",
+    "FLAT_MODES",
+    "PIECE_ORDERS",
+    "PLACEMENTS",
+    "REDUCE_ALGOS",
+    "VARIANTS",
+    "cb_bytes",
+    "chunk_tiles",
+    "create_program_descriptor",
+    "flat_mode",
+    "flat_tiles_applicable",
+    "l1_sharded_memory_config",
+    "narrow_matrices",
+    "placement_of",
+    "resolve_reduce_algo",
+    "row_major_flat_tiles",
+    "rows_per_block",
+    "work_split",
+]
