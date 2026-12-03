@@ -45,6 +45,9 @@ RING = int(os.environ.get("PSTORE_RING", "288"))
 HEAD_POS = int(
     os.environ.get("PSTORE_HEAD_POS", "4096")
 )  # (small: the later chunks skip the head slab, as past 32k in production)
+RINGLOAD = (
+    os.environ.get("PSTORE_RINGLOAD", "0") == "1"
+)  # ST-3: P's carry at h from the rings on device vs load_host + a chunk at h
 REBUILD = (
     os.environ.get("PSTORE_REBUILD", "0") == "1"
 )  # the views rebuilt at bind (needs PSTORE_VIEW=1 PSTORE_KEYBLOCK=1)
@@ -559,6 +562,76 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         logger.info(f"PSTORE {ID}: probe {probe}")
     model.sync()
     ok_carry_src = True
+    if RINGLOAD and MODE != "mock":
+        # (ST-3 [coordinator 12-03]: after run B's final carries (rings = fp8 of positions [n - 128, n)), two fresh P states at h = n:
+        # reference = load_host of the host fp8 values of those rows; device = load_ring_device through the store's RingCarryLoader.
+        # The ring rows of [h - 128, h) and the bookkeeping must be equal, then one chunk [h, h + CHUNK) from each state (the same
+        # tokens, the slot history seeded) must give bit-equal outputs on the rows < its end)
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_views import RingCarryLoader
+        from models.demos.deepseek_v41_flash_d_p.tt import ccl as pccl3
+        from models.demos.deepseek_v41_flash_d_p.tt import resume
+        from models.demos.deepseek_v41_flash_d_p.tt.common import SP_AXIS as SP3
+
+        h = NTOK
+        ld = RingCarryLoader(store, lambda t, out: pccl3.all_gather(t, 2, SP3, out=out))
+        store.attach_ring_loader(ld)
+        store.bind(USER, None, 0, NTOK)
+        ld.warm(sb.window[LAYERS[0]].ring.t)
+        sr, sdv = model.new_state(MAXSEQ), model.new_state(MAXSEQ)
+        rl = {}
+        t_ld = time.perf_counter()
+        for L in LAYERS:
+            sdv.window[L].load_ring_device(h, lambda rt, L=L: ld.load(L, h, rt))
+        model.sync()
+        res["ring_load_ms"] = round(1e3 * (time.perf_counter() - t_ld), 2)
+        for L in LAYERS:
+            sr.window[L].load_host(_fp8_of_bf16(carries[L]).to(torch.bfloat16), h - 128)
+            a, bb = sr.window[L].ring.host_rows(), sdv.window[L].ring.host_rows()
+            rows = torch.tensor([p % 192 for p in range(h - 128, h)])
+            same_rows = all(bool(torch.equal(a[k][rows], bb[k][rows])) for k in (0, R_ * C_ - 1))
+            ra, rd = sr.window[L].ring, sdv.window[L].ring
+            same_book = (ra.pos, ra.vend, ra.own) == (rd.pos, rd.vend, rd.own) and sdv.window[L].carry_ready(h)
+            rl[L] = dict(rows=same_rows, bookkeeping=bool(same_book))
+        store.finish()
+        res["ring_load"] = {str(k): v for k, v in rl.items()}
+        ok_ring = all(v["rows"] and v["bookkeeping"] for v in rl.values())
+        # one chunk at h from each state (the store bound at h: its views rebuilt; the same writes twice)
+        ext = torch.randint(100, 120000, (CHUNK,), generator=torch.Generator().manual_seed(77), dtype=torch.int64)
+        full = torch.cat([tokens, ext])
+        outs_h = {}
+        for name, stt in (("host", sr), ("device", sdv)):
+            resume.seed_history(stt, full, h)
+            store.bind(USER, None, h, h + CHUNK)
+            store.chunk(h, h + CHUNK, CHUNK)
+            ids = torch.full((CHUNK,), PAD_ID, dtype=torch.int64)
+            ids[:CHUNK] = ext
+            stt.note_tokens(ids, h, h + CHUNK)
+            model.begin_chunk(ids, h)
+            hh = model.embed(ids, h)
+            for i in LAYERS:
+                h2 = model.layer(i, hh, h, stt, end=h + CHUNK)
+                model.free(hh)
+                hh = h2
+            ht = getattr(hh, "streams", hh)
+            outs_h[name] = [ttnn.to_torch(ttnn.get_device_tensors(ht)[k]).float() for k in (0, R_ * C_ - 1)]
+            model.free(hh)
+            if settings.get("TRACE_SAFE") == "on":
+                model.end_chunk(stt)
+            model.sync()
+            store.finish()
+        res["chunk_at_h_bit_equal"] = all(torch.equal(x, y) for x, y in zip(outs_h["host"], outs_h["device"]))
+        ok_ring &= res["chunk_at_h_bit_equal"]
+        res[
+            "carry_format"
+        ] = "rings fp8 (rel7 pool dtype): the restored carry is fp8(bf16 rows); cold P's carry is the bf16 rows"
+        ok_carry_src &= ok_ring
+        logger.info(
+            f"PSTORE {ID}: ST-3 ring load {rl}, chunk at h bit-equal {res['chunk_at_h_bit_equal']}, {res['ring_load_ms']} ms"
+        )
+        sr.free()
+        sdv.free()
+        store.attach_ring_loader(None)
+        ld.free()
     if (
         MODE != "mock"
     ):  # (the final carries == the ring's rows [n - 128, n) read on the host from their owner chips, any n)
