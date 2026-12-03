@@ -503,7 +503,14 @@ void kernel_main() {
         if constexpr (balance) {
             return sparse_balance::unit_of(unit_table[1 + k]);
         } else {
-            return k;
+            // The factory's static permutation within each head (q_perm_stride; 1: identity).
+            constexpr uint32_t s = get_named_compile_time_arg_val("q_perm_stride");
+            if constexpr (s == 1) {
+                return k;
+            } else {
+                const uint32_t j = k % num_q_chunks;
+                return k - j + (j * s) % num_q_chunks;
+            }
         }
     };
     [[maybe_unused]] const auto swapped_in = [&](uint32_t k) -> bool {

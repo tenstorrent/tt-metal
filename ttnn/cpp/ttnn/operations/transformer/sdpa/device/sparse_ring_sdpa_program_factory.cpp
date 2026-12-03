@@ -4,6 +4,7 @@
 
 #include "ttnn/operations/transformer/sdpa/device/sparse_ring_sdpa_program_factory.hpp"
 
+#include <numeric>
 #include <string>
 #include "ttnn/operation.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
@@ -579,6 +580,27 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
     // The (batch, head, Q block) units are divided evenly across the cores, in flat order.
     const uint32_t all_heads_num_q_chunks = B * NH * num_local_q_chunks;
     const uint32_t max_q_per_core = tt::div_up(all_heads_num_q_chunks, num_cores);
+    // Static Q-block permutation within each head: position j of a head is Q block (j * q_perm_stride) % Q. The flat
+    // split hands each core a run of positions, so with a stride near Q / golden ratio (coprime to Q: a bijection)
+    // every core gets Q blocks spread over the whole head instead of one contiguous run. A policy whose dense rows
+    // are a prefix of each shard (MiniMax-H3's exempt prefix tiles) then loads a head group's cores evenly instead of
+    // piling the dense rows onto its first cores. Head groups, producers and the work per position are unchanged;
+    // with load balancing the unit tables place every block instead.
+    const uint32_t q_perm_stride = [&]() -> uint32_t {
+        const uint32_t q = num_local_q_chunks;
+        if (q < 3) {
+            return 1u;
+        }
+        const auto target = static_cast<uint32_t>(static_cast<double>(q) * 0.6180339887498949 + 0.5);
+        for (uint32_t d = 0; d < q; ++d) {
+            for (const uint32_t s : {target + d, target - d}) {
+                if (s > 1 && s < q && std::gcd(s, q) == 1) {
+                    return s;
+                }
+            }
+        }
+        return 1u;
+    }();
 
     log_debug(tt::LogOp, "max_q_per_core: {}", max_q_per_core);
 
@@ -1559,6 +1581,7 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         {"balance_sem_costs", balance_sems.costs},
         {"balance_sem_outputs", balance_sems.outputs},
         {"cb_balance", balance ? cbs.balance : cbs.q_in},
+        {"q_perm_stride", q_perm_stride},
     };
     for (auto* kernel : {&reader_kernel, &writer_kernel, &compute_kernel}) {
         kernel->named_compile_time_args = named_args;
