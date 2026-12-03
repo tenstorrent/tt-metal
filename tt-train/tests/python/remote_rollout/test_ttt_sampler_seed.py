@@ -17,8 +17,10 @@ def _run(monkeypatch, mesh_shape, seed):
 
         def spy(*args, **kwargs):
             out = prefill(*args, **kwargs)
-            sent.append(list(kwargs["sampling_params"].seed))
-            held.append([u for m in s.models for u in m.sampling.seed_manager.seeds[:2]])
+            seeds = getattr(kwargs.get("sampling_params"), "seed", None)
+            if seeds is not None:  # The generator's own warm-up prefill has no seed.
+                sent.append(list(seeds))
+                held.append([u for m in s.models for u in m.sampling.seed_manager.seeds[:2]])
             return out
 
         monkeypatch.setattr(s.generator, "prefill_forward_text", spy)
