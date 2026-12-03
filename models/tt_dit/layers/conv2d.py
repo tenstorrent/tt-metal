@@ -752,6 +752,8 @@ def configure_conv2d(
             module.slice_params = table
         if config_tensors_in_dram is not None:
             module.config_tensors_in_dram = config_tensors_in_dram
+        if blocking is not None or shape_blocking is not None:
+            module._release_prepared()  # the prepared weights depend on the blocking
         if blocking is not None:
             module.blocking = blocking
         if shape_blocking is not None:
