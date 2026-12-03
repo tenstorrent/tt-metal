@@ -331,3 +331,101 @@ tile writes; their justification is in the reader and writer kernel heads and in
   - A call the op cannot take (refused before any program is built: dtype, layout, rank, placement or an argument this op does not have) runs ttnn's own `embedding` and returns what ttnn returns, so the op never takes fewer calls than ttnn. `FALLBACK_CALLS` counts them; `NATIVE_FALLBACK = False` gives back the strict contract (a refusal raises). The golden suites and the unit tests of this op set it to False (conftest fixture `_strict_no_native_fallback`).
   - The signature helpers are named `_sig_refuse` / `_sig_same_placement`, so they cannot shadow an op's own `_refuse`.
 - **Tests**: golden and unit suites unchanged in what they check (strict contract); ttnn's own unit tests run against the op through a shim: see the group 6 notes.
+
+## Refinement 4 — g6_embedding answers every ttnn.embedding call itself (no native fallback)
+- Date: 2026-12-03
+- What was done: the native fallback is removed (`FALLBACK_CALLS`, `_prefer_native`, `_g6_embedding_strict` and
+  the `ttnn.embedding` call are gone). The public `g6_embedding` now has ttnn.embedding's signature
+  (`padding_idx`, `layout` defaulting to ROW_MAJOR, `embeddings_type`, `dtype`, `output_tensor`, `memory_config`,
+  `runtime_rows`, `queue_id`) and returns what ttnn returns. The values, shape, padded shape, dtype, layout and
+  memory config were checked against ttnn on every call form. Each call dispatches one program.
+  - Reused: the reader / writer / compute kernels, the plan, and the descriptor cache. Each new form is a
+    compile-time branch of the existing kernels:
+    - ROW_MAJOR result: no compute kernel. The writer consumes `cb_gathered_rows` and writes each valid token's
+      row chunk to its page (`store_rows_phase`).
+    - bf16 index: converted on device (`bf16_to_index`). A TILE bf16 index reads the 64 B windows of its face rows.
+    - TILE table: each unit's face-row windows land in `cb_weight_staging` (new, `2*w` tile pages, TILE table
+      only), then 32 B halves are copied locally. A direct 32 B DRAM read at an odd face row breaks the 64 B
+      alignment.
+    - D not a multiple of 32: Wt = ceil(D/32). The last chunk reads up to the 64 B-aligned page.
+    - Widths whose divisors are all too narrow or too wide for L1 (D = 8224): the chunk rule falls back to the
+      divisors that fit.
+    - bfloat8_b / float32 TILE result: Float16_b rows, a result-format output CB, and `fp32_dest_acc_en` plus
+      `bfp8_pack_precise`. The result is bit-equal to ttnn's typecast; a 16-bit DEST rounds some bfp8
+      mantissas up.
+    - Token split is off for non-bf16 results.
+    - Sharded (width / height / block) and L1 results go through the result TensorAccessor. A call with any
+      L1-resident tensor sizes its CBs against the L1 actually free below the lowest live buffer
+      (`ttnn.device.get_memory_view`). An all-DRAM call keeps BB-05.
+    - Preallocated result: written in place and returned as a `[B, S, D]` view, as ttnn returns it.
+    - Rank 1..4 index (middle extents 1) and a `[1.., V, D]` table.
+    - PADDED / BINARY give the same values as GENERIC in the forward pass. BINARY still requires a two-row
+      table, as ttnn does.
+    - Refusals carry ttnn's messages: zero shard shape, DRAM-sharded ROW_MAJOR result, one-row BINARY table.
+  - runtime_rows=True (TILE, interleaved result): S, the index's tile-rows and its page size are runtime args.
+    The core set is the full grid. The width split is the one for a full-grid length; there is one unit per
+    block, no token split and no tail. The index accessor's compile-time page word is zeroed (the reader
+    addresses with the runtime page size). One program serves every length and table row count. Batch, D and
+    index dtype miss, as in ttnn. Without the flag, the table row count is in the compile-time args, so a new
+    table misses, as in ttnn.
+  - SUPPORTED: `output_layout` += ROW_MAJOR, `runtime_rows` += True.
+  - Kept: `NATIVE_FALLBACK = False` as an inert constant. eval/golden_tests/g6_embedding/conftest.py
+    (read-only here) saves and restores it in an autouse fixture, and deleting the name would error every
+    golden test. Delete both together.
+- Accuracy achieved: bit-exact (exact gate) against ttnn.embedding on every call form, including bfloat8_b and
+  float32 results.
+- Golden test progress: slice run, 11/11 (all 9 loose cases + 2 registry cells); test_regression.py 3/4. The failing test,
+  `test_runtime_rows_true_refused`, pins the runtime_rows refusal this refinement removes by requirement. The
+  golden suite is read-only to this run; a human must turn that test into a supported case.
+- ttnn's own tests through the shim (`ttnn_embedding_shim.py`): 388 calls answered, 4 raised. The 4 are the
+  tests that expect ttnn's error. All tests pass except `test_embedding_fused_dynamic_table_rows_flat_cache[tile_table-hidden_embedding_dim={32,96}]`,
+  which asserts ttnn's 2 programs (untilize + embedding). g6 serves that call with 1 program, as the one-dispatch
+  rule requires. The comparison-mode bfloat8_b test is skipped in this environment; its form is
+  `test_g6_embedding_ttnn_calls.py::...[bfloat8_b_result]`. The WH-only tg_llama tests are skipped on this board.
+- Perf, production cells (test_g6_embedding_device_time.py; median of 3 fresh profiled runs; warm call; ns):
+
+  | case | before | after | delta |
+  |---|---|---|---|
+  | p1 16x4096 qwen1280 | 748006 | 744084 | -0.5 % |
+  | p2 8x4096 qwen1280 | 378684 | 379472 | +0.2 % |
+  | p3 16x1024 qwen1280 | 189219 | 189401 | +0.1 % |
+  | p4 1x3844 qwen1280 | 48964 | 49119 | +0.3 % |
+  | 16x4096 qwen64 | 98784 | 98465 | -0.3 % |
+  | 1x512 flux2560 | 16600 | 16704 | +0.6 % |
+
+  Every cell of more than 32 tiles is within ±1 %.
+
+  Ties at µs scale:
+  - 1x64 / 1x1 / 1x8 qwen1280: +2.3 / +2.5 / +1.3 %.
+  - 1x16 / 1x1 qwen64: +3.7 / +4.2 %, about 65 ns. The baseline's own run-to-run spread on these cells is up to
+    5 % (1x16 qwen64: 1707 vs 1790).
+
+  No cell is outside the noise band. One fix came from this measurement: the reader's index geometry is pinned
+  to compile-time constants again on the non-runtime path, so its per-unit divisions stay constant.
+- New paths vs stock (test_g6_embedding_new_paths_device_time.py, ns):
+
+  | case | g6 | stock | g6 / stock |
+  |---|---|---|---|
+  | RM result 9x512 D4096 | 184524 | 199996 | 0.92 |
+  | TILE index, RM result 8x256 D768 | 16384 | 19866 | 0.82 |
+  | bf16 index 1x2048 D16384 | 1250132 | 1333548 | 0.94 |
+  | width-sharded result 10x96 D2048 | 18413 | 77756 | 0.24 |
+  | runtime_rows 2x4736 D1344 | 120544 | 120767 | 1.00 |
+  | TILE table 1x4096 D96 | 53415 | 14127 | 3.78 (loses) |
+  | D=8224 1x64 | 34078 | 29739 | 1.15 (loses) |
+
+  Neither losing form is a production scenario. The TILE table pays a staging barrier and two local copies per
+  tile-column per token. D = 8224 is 257 tiles (prime), so it falls back to 64 B chunks.
+- Issues encountered:
+  - Stock's interleaved TensorAccessorArgs carry the aligned page size as a compile-time word. It was zeroed for
+    runtime_rows.
+  - A sharded L1 result clashed with the static CB region. The CB budget is now taken from the allocator's free
+    space.
+  - bfloat8_b rounding (fp32 DEST + bfp8_pack_precise).
+  - Tracy needed `TT_METAL_HOME=$PWD PYTHONPATH=$PWD` in this slot.
+- Tests added: `test_g6_embedding_ttnn_calls.py` (37 cases: every call form of ttnn_unit_test_refusals.md vs
+  ttnn.embedding, preallocated results, refusals, runtime_rows cache flatness), `ttnn_embedding_shim.py` (pytest
+  plugin for ttnn's tests), `test_g6_embedding_new_paths_device_time.py` (new-path vs stock timing). The refusal
+  tests in `test_g6_embedding.py` were narrowed to what is still refused (a float32 table, an index with a middle
+  extent ≠ 1, an int32 index, a [2, V, D] table, a non-float result dtype). The unit-test conftest no longer
+  toggles the removed fallback.

@@ -28,7 +28,53 @@ constexpr uint32_t main_token_split = get_compile_time_arg_val(5);  // cores sha
 constexpr bool any_dual_noc = get_compile_time_arg_val(6) != 0;     // the reader also reads on this RISC's NoC
 constexpr uint32_t tail_width_tiles = get_compile_time_arg_val(7);
 constexpr uint32_t tail_width_chunks = get_compile_time_arg_val(8);
-constexpr auto out_args = TensorAccessorArgs<9>();
+// Refinement 4: a ROW_MAJOR result. There is no compute kernel; this writer consumes the reader's gathered
+// rows (cb_output_tiles is then cb_gathered_rows) and writes each valid token's row chunk to its result
+// page (one page per token) at the chunk's column offset. out_page_bytes is the result's aligned page.
+constexpr bool rm_output = get_compile_time_arg_val(9) != 0;
+constexpr uint32_t ct_rows_per_image = get_compile_time_arg_val(10);
+constexpr uint32_t ct_tokens_per_image = get_compile_time_arg_val(11);
+constexpr auto out_args = TensorAccessorArgs<12>();
+
+template <uint32_t block_width_tiles, uint32_t width_chunks, uint32_t token_split, typename OutAcc>
+void store_rows_phase(
+    const OutAcc& out_acc,
+    uint32_t unit_begin,
+    uint32_t num_units,
+    const uint32_t rows_per_image,
+    const uint32_t tokens_per_image) {
+    constexpr uint32_t chunk_bytes = block_width_tiles * 32 * 2;
+    constexpr uint32_t sub_rows = 32 / token_split;
+    for (uint32_t j = 0; j < num_units; ++j) {
+        const uint32_t u = unit_begin + j;
+        const uint32_t wu = u / token_split;
+        const uint32_t tile_row = wu / width_chunks;
+        const uint32_t chunk = wu % width_chunks;
+        const uint32_t b = tile_row / rows_per_image;
+        const uint32_t r = tile_row % rows_per_image;
+        const uint32_t left = tokens_per_image - r * 32;
+        const uint32_t valid = left < 32 ? left : 32;
+        const uint32_t t0 = (u % token_split) * sub_rows;
+        const uint32_t t1 = (t0 + sub_rows) < valid ? (t0 + sub_rows) : valid;
+        const uint32_t col = chunk * chunk_bytes;
+        const uint32_t room = out_page_bytes - col;
+        const uint32_t bytes = room < chunk_bytes ? room : chunk_bytes;
+        const uint32_t first_page = b * tokens_per_image + r * 32;
+        {
+            G6_ZONE("store_wait_front");
+            cb_wait_front(cb_output_tiles, block_width_tiles);
+        }
+        {
+            G6_ZONE("store_rows_block");
+            const uint32_t l1_base = get_read_ptr(cb_output_tiles);
+            for (uint32_t t = t0; t < t1; ++t) {
+                noc_async_write(l1_base + t * chunk_bytes, out_acc.get_noc_addr(first_page + t, col), bytes);
+            }
+            noc_async_writes_flushed();
+        }
+        cb_pop_front(cb_output_tiles, block_width_tiles);
+    }
+}
 
 template <uint32_t block_width_tiles, uint32_t width_chunks, uint32_t token_split, typename OutAcc>
 void store_phase(const OutAcc& out_acc, uint32_t unit_begin, uint32_t num_units, uint32_t stagger) {
@@ -93,10 +139,19 @@ void kernel_main() {
     const uint32_t tail_pieces = get_arg_val<uint32_t>(5);
 
     const auto out_acc = TensorAccessor(out_args, out_addr, out_page_bytes);
-    store_phase<main_width_tiles, main_width_chunks, main_token_split>(out_acc, unit_begin, num_units, stagger);
-    {
-        G6_ZONE("store_tail_phase");
-        store_phase<tail_width_tiles, tail_width_chunks, 1>(out_acc, tail_begin, tail_pieces, stagger);
+    if constexpr (rm_output) {
+        const uint32_t tokens_per_image = ct_tokens_per_image;
+        const uint32_t rows_per_image = ct_rows_per_image;
+        store_rows_phase<main_width_tiles, main_width_chunks, main_token_split>(
+            out_acc, unit_begin, num_units, rows_per_image, tokens_per_image);
+        store_rows_phase<tail_width_tiles, tail_width_chunks, 1>(
+            out_acc, tail_begin, tail_pieces, rows_per_image, tokens_per_image);
+    } else {
+        store_phase<main_width_tiles, main_width_chunks, main_token_split>(out_acc, unit_begin, num_units, stagger);
+        {
+            G6_ZONE("store_tail_phase");
+            store_phase<tail_width_tiles, tail_width_chunks, 1>(out_acc, tail_begin, tail_pieces, stagger);
+        }
     }
     {
         G6_ZONE("store_final_barrier");

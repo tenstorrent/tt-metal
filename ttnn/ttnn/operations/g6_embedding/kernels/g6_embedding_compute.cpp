@@ -22,8 +22,11 @@ void kernel_main() {
     const uint32_t num_units = get_arg_val<uint32_t>(0);
     const uint32_t tail_pieces = get_arg_val<uint32_t>(1);
 
+    if (num_units == 0 && tail_pieces == 0) {
+        return;  // runtime_rows: a core past the last unit (the tilize helper asserts a non-empty block count)
+    }
     compute_kernel_hw_startup(cb_gathered_rows, cb_output_tiles);
-    {
+    if (num_units > 0) {
         G6_ZONE("tilize_block");
         compute_kernel_lib::tilize<block_width_tiles, cb_gathered_rows, cb_output_tiles>(num_units);
     }

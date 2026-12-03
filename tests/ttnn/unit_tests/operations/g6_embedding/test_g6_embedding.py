@@ -285,29 +285,23 @@ def _small_index(device, shape=(1, 8), dtype=ttnn.uint32, memory_config=ttnn.DRA
 
 
 def test_g6_embedding_refuses_unsupported_axis_values(device, expect_error):
+    """Refinement 4 widened output_layout and runtime_rows; the table dtype stays bfloat16 only."""
     torch.manual_seed(42)
-    idx, w = _small_index(device), _small_weight(device)
+    idx = _small_index(device)
+    w32 = ttnn.from_torch(torch.randn(32, 64), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
     with expect_error(SupportRefusal, "."):
-        g6_embedding(idx, w, layout=ttnn.TILE_LAYOUT, runtime_rows=True)
-    with expect_error(SupportRefusal, "."):
-        g6_embedding(idx, w, layout=ttnn.ROW_MAJOR_LAYOUT)
+        g6_embedding(idx, w32, layout=ttnn.TILE_LAYOUT)
 
 
 def test_g6_embedding_validation_errors(device, expect_error):
     torch.manual_seed(42)
     w = _small_weight(device)
     idx = _small_index(device)
-    with expect_error((ValueError, RuntimeError), "."):  # index rank 3
-        g6_embedding(_small_index(device, shape=(1, 1, 8)), w)
-    with expect_error((ValueError, RuntimeError), "."):  # index dtype not uint32
+    with expect_error((ValueError, RuntimeError), "."):  # index rank 3 with a middle extent != 1
+        g6_embedding(_small_index(device, shape=(1, 2, 8)), w)
+    with expect_error((ValueError, RuntimeError), "."):  # index dtype not uint32 / bfloat16
         g6_embedding(_small_index(device, dtype=ttnn.int32), w)
     with expect_error((ValueError, RuntimeError), "."):  # rank-3 weight with leading extent != 1
         g6_embedding(idx, _small_weight(device, shape=(2, 32, 64)))
-    with expect_error((ValueError, RuntimeError), "."):  # weight not ROW_MAJOR
-        g6_embedding(idx, _small_weight(device, layout=ttnn.TILE_LAYOUT))
-    with expect_error((ValueError, RuntimeError), "."):  # D not a multiple of 32
-        g6_embedding(idx, _small_weight(device, shape=(32, 48)))
-    with expect_error((ValueError, RuntimeError), "."):  # result placement not DRAM interleaved
-        g6_embedding(idx, w, memory_config=ttnn.L1_MEMORY_CONFIG)
-    with expect_error((ValueError, RuntimeError), "."):  # index not DRAM interleaved
-        g6_embedding(_small_index(device, memory_config=ttnn.L1_MEMORY_CONFIG), w)
+    with expect_error((ValueError, RuntimeError), "."):  # a TILE result dtype outside bfloat16 / bfloat8_b / float32
+        g6_embedding(idx, w, layout=ttnn.TILE_LAYOUT, dtype=ttnn.uint32)

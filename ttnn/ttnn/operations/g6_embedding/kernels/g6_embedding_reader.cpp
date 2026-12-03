@@ -56,9 +56,9 @@ constexpr uint32_t main_width_tiles = get_compile_time_arg_val(2);  // block_wid
 constexpr uint32_t main_width_chunks = get_compile_time_arg_val(3);
 constexpr uint32_t main_block_tile_rows = get_compile_time_arg_val(4);
 constexpr uint32_t index_slot_depth = get_compile_time_arg_val(5);
-constexpr uint32_t tensor_rows_per_image = get_compile_time_arg_val(6);
-constexpr uint32_t tokens_per_image = get_compile_time_arg_val(7);
-constexpr uint32_t index_page_bytes = get_compile_time_arg_val(8);
+constexpr uint32_t ct_rows_per_image = get_compile_time_arg_val(6);    // 0 with rows_at_runtime
+constexpr uint32_t ct_tokens_per_image = get_compile_time_arg_val(7);  // 0 with rows_at_runtime
+constexpr uint32_t ct_index_page_bytes = get_compile_time_arg_val(8);
 constexpr uint32_t weight_page_bytes = get_compile_time_arg_val(9);
 constexpr bool index_is_tile = get_compile_time_arg_val(10) != 0;    // regime R2: TILE index tensor
 constexpr uint32_t read_trid_depth = get_compile_time_arg_val(11);   // 0 = full barrier per block
@@ -76,13 +76,55 @@ constexpr uint32_t tail_width_chunks = get_compile_time_arg_val(16);
 constexpr uint32_t tail_block = get_compile_time_arg_val(17);
 constexpr bool tail_dual_noc = get_compile_time_arg_val(18) != 0;
 constexpr uint32_t slot_ring_stride = get_compile_time_arg_val(19);  // slots per ring block (max of the phases)
+// Refinement 4 (ttnn.embedding's call surface):
+//   index_is_bf16  : a bfloat16 index (its values are exact integers); converted on device, never on the host.
+//   weight_is_tile : a TILE table. Row v of it is face row v % 16 of faces {0,1} or {2,3} of tile-row v / 32,
+//                    32 B per face per tile-column. A 32 B DRAM read at an odd face row would break the 64 B
+//                    read alignment, so each unit first lands the 64 B windows holding its face rows in
+//                    cb_weight_staging (reader-private, never pushed), then copies the 32 B halves into the
+//                    gathered rows with local L1 reads.
+//   rows_at_runtime: runtime_rows=True; the index length (S, its tile-rows, the index page size) is read from
+//                    runtime args, so one program serves every length. batch and table_rows are compile-time
+//                    only so that the program cache keys on them as ttnn does (unused otherwise).
+constexpr bool index_is_bf16 = get_compile_time_arg_val(20) != 0;
+constexpr bool weight_is_tile = get_compile_time_arg_val(21) != 0;
+constexpr bool rows_at_runtime = get_compile_time_arg_val(22) != 0;
+[[maybe_unused]] constexpr uint32_t ct_batch = get_compile_time_arg_val(23);
+[[maybe_unused]] constexpr uint32_t ct_table_rows = get_compile_time_arg_val(24);
+constexpr uint32_t cb_weight_staging = get_compile_time_arg_val(25);
+constexpr uint32_t weight_width_tiles = get_compile_time_arg_val(26);  // tile-columns of a TILE table
 static_assert(!(main_dual_noc && read_trid_depth > 0), "dual_noc runs on the full-barrier block schedule only");
-constexpr auto index_args = TensorAccessorArgs<20>();
+static_assert(!(weight_is_tile && (main_dual_noc || tail_dual_noc)), "the staged TILE-table gather is single-NoC");
+static_assert(!(weight_is_tile && read_trid_depth > 0), "the staged TILE-table gather barriers per unit");
+constexpr auto index_args = TensorAccessorArgs<27>();
 constexpr auto weight_args = TensorAccessorArgs<index_args.next_compile_time_args_offset()>();
 
 constexpr uint32_t tile_height = 32;
 constexpr uint32_t slot_bytes = tile_height * sizeof(uint32_t);  // 32 indices
 constexpr uint32_t dram_read_align = 64;
+
+// A bfloat16 index holds an exact non-negative integer: mantissa (with its hidden bit) shifted by the exponent.
+inline uint32_t bf16_to_index(uint32_t bits) {
+    const uint32_t e = (bits >> 7) & 0xFF;
+    if ((bits & 0x8000) || e < 127) {
+        return 0;
+    }
+    const uint32_t m = (bits & 0x7F) | 0x80;
+    return e >= 134 ? (m << (e - 134)) : (m >> (134 - e));
+}
+
+// Token t of a slot. uint32: slot[t]. bf16 ROW_MAJOR: 16-bit element t. bf16 TILE: the slot holds the 64 B
+// window of the left face row at +0 and of the right face row at +64; `shift` is the face row's offset in it.
+inline uint32_t index_at(uint32_t slot_addr, uint32_t t, uint32_t shift) {
+    if constexpr (!index_is_bf16) {
+        return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot_addr)[t];
+    } else if constexpr (index_is_tile) {
+        const uint32_t addr = slot_addr + (t < 16 ? shift + t * 2 : 64 + shift + (t - 16) * 2);
+        return bf16_to_index(*reinterpret_cast<volatile tt_l1_ptr uint16_t*>(addr));
+    } else {
+        return bf16_to_index(reinterpret_cast<volatile tt_l1_ptr uint16_t*>(slot_addr)[t]);
+    }
+}
 
 // One phase of the block schedule: units [unit_begin, unit_begin + num_units) of the split
 // (block_width_tiles, width_chunks, token_split); unit u = (tile_row, chunk, token band).
@@ -101,10 +143,15 @@ void run_phase(
     uint32_t unit_begin,
     uint32_t num_units,
     uint32_t slot_ring_base,
-    uint64_t zeros_noc_addr) {
+    uint64_t zeros_noc_addr,
+    const uint32_t rt_rows_per_image,
+    const uint32_t rt_tokens_per_image) {
     if (num_units == 0) {
         return;
     }
+    // Compile-time constants unless rows_at_runtime: the per-unit divisions stay constant divisions.
+    const uint32_t tensor_rows_per_image = rows_at_runtime ? rt_rows_per_image : ct_rows_per_image;
+    const uint32_t tokens_per_image = rows_at_runtime ? rt_tokens_per_image : ct_tokens_per_image;
     constexpr uint32_t elem_bytes = 2;                                     // bf16
     constexpr uint32_t chunk_bytes = block_width_tiles * 32 * elem_bytes;  // one row chunk
     constexpr uint32_t zeros_bytes = MEM_ZEROS_SIZE;
@@ -160,7 +207,20 @@ void run_phase(
             const uint32_t b = tile_row / tensor_rows_per_image;
             const uint32_t r = tile_row % tensor_rows_per_image;
             const uint32_t dst = base + k * slot_bytes;
-            if constexpr (index_is_tile) {
+            if constexpr (index_is_tile && index_is_bf16) {
+                // bf16 TILE index: 16 tokens are a 32 B face row; read the 64 B-aligned window holding it
+                // (left face at +0, right face at +64 of the slot); index_at() applies the offset.
+                constexpr uint32_t face_dim = 16;
+                constexpr uint32_t face_bytes = face_dim * face_dim * 2;  // 512
+                const uint32_t tile_id = (b / tile_height) * tensor_rows_per_image + r;
+                const uint32_t row = b % tile_height;
+                const uint32_t offset = (row >= face_dim ? 2 * face_bytes : 0) + (row % face_dim) * face_dim * 2;
+                const uint32_t window = offset & ~(dram_read_align - 1);
+                noc_async_read(index_acc.get_noc_addr(tile_id, window), dst, dram_read_align);
+                if (valid_tokens(tile_row) > face_dim) {
+                    noc_async_read(index_acc.get_noc_addr(tile_id, window + face_bytes), dst + 64, dram_read_align);
+                }
+            } else if constexpr (index_is_tile) {
                 // R2: the 32 indices of unit (b, r) are row b%32 of index tile
                 // (b/32)*ceil(S/32) + r, i.e. one face row of the left face (cols 0-15) and one of
                 // the right face (cols 16-31). Two 64 B reads land them contiguously in the slot.
@@ -178,9 +238,10 @@ void run_phase(
                         index_acc.get_noc_addr(tile_id, offset + face_bytes), dst + face_row_bytes, face_row_bytes);
                 }
             } else {
+                constexpr uint32_t index_elem = index_is_bf16 ? 2 : sizeof(uint32_t);
                 const uint32_t bytes =
-                    (valid_tokens(tile_row) * sizeof(uint32_t) + dram_read_align - 1) & ~(dram_read_align - 1);
-                noc_async_read(index_acc.get_noc_addr(b, r * slot_bytes), dst, bytes);
+                    (valid_tokens(tile_row) * index_elem + dram_read_align - 1) & ~(dram_read_align - 1);
+                noc_async_read(index_acc.get_noc_addr(b, r * tile_height * index_elem), dst, bytes);
             }
         }
     };
@@ -205,22 +266,52 @@ void run_phase(
             if (!(k > 0 && ((u - 1) / token_split) / width_chunks == tile_row)) {
                 slot_k = k;
             }
-            volatile tt_l1_ptr uint32_t* slot =
-                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slots + slot_k * slot_bytes);
+            const uint32_t slot = slots + slot_k * slot_bytes;
+            // bf16 TILE index: the face row's offset inside its 64 B window (see fetch_index_block).
+            const uint32_t shift = ((tile_row / tensor_rows_per_image) % tile_height & 1) * 32;
             const uint32_t valid = valid_tokens(tile_row);
             const uint32_t col_offset = chunk * chunk_bytes;
             uint32_t dst = rows_base + k * unit_bytes + t0 * chunk_bytes;
             const uint32_t t_valid = valid < t1 ? valid : t1;
-            // gather_rows_block: the index value read in L1 is the table page id.
-            for (uint32_t t = t0; t < t_valid; ++t) {
-                on_read(row_packets);
-                if constexpr (dual_noc) {
-                    const uint8_t noc = (t & 1) ? row_noc_b : noc_index;
-                    noc_async_read(weight_acc.get_noc_addr(slot[t], col_offset, noc), dst, chunk_bytes, noc);
-                } else {
-                    noc_async_read(weight_acc.get_noc_addr(slot[t], col_offset), dst, chunk_bytes);
+            if constexpr (weight_is_tile) {
+                // TILE table: land the 64 B windows of every token's face rows, then copy the halves.
+                constexpr uint32_t face_bytes = 512;
+                const uint32_t staging = get_write_ptr(cb_weight_staging);
+                const uint32_t first_col = col_offset / (tile_height * elem_bytes);
+                for (uint32_t t = t0; t < t_valid; ++t) {
+                    const uint32_t v = index_at(slot, t, shift);
+                    const uint32_t rr = v % tile_height;
+                    const uint32_t window = (rr >= 16 ? 2 * face_bytes : 0) + ((rr % 16) & ~1u) * 32;
+                    uint32_t s = staging + (t - t0) * block_width_tiles * 128;
+                    for (uint32_t c = 0; c < block_width_tiles; ++c, s += 128) {
+                        const uint32_t tile = (v / tile_height) * weight_width_tiles + first_col + c;
+                        noc_async_read(weight_acc.get_noc_addr(tile, window), s, 64);
+                        noc_async_read(weight_acc.get_noc_addr(tile, window + face_bytes), s + 64, 64);
+                    }
                 }
-                dst += chunk_bytes;
+                noc_async_read_barrier();
+                for (uint32_t t = t0; t < t_valid; ++t) {
+                    const uint32_t half = (index_at(slot, t, shift) & 1) * 32;
+                    uint32_t s = staging + (t - t0) * block_width_tiles * 128;
+                    for (uint32_t c = 0; c < block_width_tiles; ++c, s += 128) {
+                        noc_async_read(get_noc_addr(s + half), dst + c * 64, 32);
+                        noc_async_read(get_noc_addr(s + 64 + half), dst + c * 64 + 32, 32);
+                    }
+                    dst += chunk_bytes;
+                }
+            } else {
+                // gather_rows_block: the index value read in L1 is the table page id.
+                for (uint32_t t = t0; t < t_valid; ++t) {
+                    on_read(row_packets);
+                    const uint32_t page = index_at(slot, t, shift);
+                    if constexpr (dual_noc) {
+                        const uint8_t noc = (t & 1) ? row_noc_b : noc_index;
+                        noc_async_read(weight_acc.get_noc_addr(page, col_offset, noc), dst, chunk_bytes, noc);
+                    } else {
+                        noc_async_read(weight_acc.get_noc_addr(page, col_offset), dst, chunk_bytes);
+                    }
+                    dst += chunk_bytes;
+                }
             }
             // fill_padding_block: rows past `valid` of a partial tile-row (core-local zeros).
             for (uint32_t t = (t_valid > t0 ? t_valid : t0); t < t1; ++t) {
@@ -333,6 +424,10 @@ void kernel_main() {
     const uint32_t num_units = get_arg_val<uint32_t>(3);
     const uint32_t tail_begin = get_arg_val<uint32_t>(4);  // first tail piece (virtual unit index)
     const uint32_t tail_pieces = get_arg_val<uint32_t>(5);
+    // rows_at_runtime: the index length and its page size are runtime args 6..8 (compile-time otherwise).
+    const uint32_t tokens_per_image = rows_at_runtime ? get_arg_val<uint32_t>(6) : ct_tokens_per_image;
+    const uint32_t tensor_rows_per_image = rows_at_runtime ? get_arg_val<uint32_t>(7) : ct_rows_per_image;
+    const uint32_t index_page_bytes = rows_at_runtime ? get_arg_val<uint32_t>(8) : ct_index_page_bytes;
 
     const auto index_acc = TensorAccessor(index_args, index_addr, index_page_bytes);
     const auto weight_acc = TensorAccessor(weight_args, weight_addr, weight_page_bytes);
@@ -350,10 +445,25 @@ void kernel_main() {
         main_block_tile_rows,
         main_token_split,
         main_dual_noc,
-        read_trid_depth>(index_acc, weight_acc, unit_begin, num_units, slot_ring_base, zeros_noc_addr);
+        read_trid_depth>(
+        index_acc,
+        weight_acc,
+        unit_begin,
+        num_units,
+        slot_ring_base,
+        zeros_noc_addr,
+        tensor_rows_per_image,
+        tokens_per_image);
     {
         G6_ZONE("tail_phase");
         run_phase<tail_width_tiles, tail_width_chunks, tail_block, 1, tail_dual_noc, 0>(
-            index_acc, weight_acc, tail_begin, tail_pieces, slot_ring_base, zeros_noc_addr);
+            index_acc,
+            weight_acc,
+            tail_begin,
+            tail_pieces,
+            slot_ring_base,
+            zeros_noc_addr,
+            tensor_rows_per_image,
+            tokens_per_image);
     }
 }
