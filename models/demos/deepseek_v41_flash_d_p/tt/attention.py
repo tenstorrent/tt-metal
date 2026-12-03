@@ -66,6 +66,8 @@ init_kvpe_cache); a (slot, layer) slab of the serving engine's 0_window_kv tenso
 
 from __future__ import annotations
 
+import os
+
 import torch
 from ttnn.bringup.grouped_matmul_ttnn import supported as gmm_supported
 
@@ -673,6 +675,42 @@ class WindowRing:
             if not whole:
                 dealloc(piece)
 
+    # pone F-S10: (rows, width, grid) whose put() slices are built (process-wide; every layer's ring shares them)
+    _WARMED = set()
+
+    @staticmethod
+    def slice_pieces(rows: int) -> list[tuple[int, int]]:
+        """Every (source row r, rows take) ``put`` can slice out of a [.., rows, width] source: r and take multiples of 32,
+        take >= 32, r + take <= rows, not the whole source (which put copies without a slice): put's pieces come from plan,
+        whose rows / positions are 32-aligned (asserted there)."""
+        return [
+            (r, take)
+            for r in range(0, rows, 32)
+            for take in range(32, rows - r + 1, 32)
+            if not (r == 0 and take == rows)
+        ]
+
+    def warm_slices(self, rows: int) -> int:
+        """pone F-S10 (wire pb5: slice @ put, bounds by ring slot / chip piece, built at a resumed chunk's start after rel7's
+        capture): build every ``slice_pieces(rows)`` slice of a [1, 1, rows, width] source once per process, at load
+        time (before rel7's first capture). A small finite set (14 at P's 160 own rows a chip). -> slices built now."""
+        key = (int(rows), int(self.width), str(self.cores))
+        if key in WindowRing._WARMED:
+            return 0
+        src = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, int(rows), self.width]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.mesh, DRAM
+        )
+        n = 0
+        for r, take in self.slice_pieces(int(rows)):
+            piece = ttnn.slice(
+                src, [0, 0, r, 0], [1, 1, r + take, self.width], memory_config=DRAM, sub_core_grids=self.cores
+            )
+            dealloc(piece)
+            n += 1
+        dealloc(src)
+        WindowRing._WARMED.add(key)
+        return n
+
     def plan(self, row0: int, p0: int, n: int, valid: int, owner: int | None) -> list[tuple[int, int, int]]:
         """Host only: ``put``'s bookkeeping, and its pieces [(source row, ring row, rows)] (one or two: the wrap) for
         the caller to copy (``put``, or ATTN_FUSE=on's fused window write, tt/window_send.WindowSend.fused)."""
@@ -762,6 +800,9 @@ class TtWindowCache:
             self.ring_owned = keep == "ring" or ring is None
             self.ring = WindowRing(mesh, self.WIDTH) if self.ring_owned else ring
         self.slab = slab
+        if self.ring is not None and os.environ.get("DS41_RING_WARM_SLICES", "1") == "1":
+            # (pone F-S10: write_own's / the pin's put slices of the chip's own rows, every bound, before rel7's capture)
+            self.ring.warm_slices(g.q_rows)
         # GLUE_FOLD=on (P.19): the previous chunk's kv rows (next start, [1, 1, S, 512] bf16 ROW_MAJOR) when it was
         # whole: the next chunk's carry is their last 128 rows (one slice instead of the cache read). Dropped by any
         # other write (another start, a host load) and by free().
