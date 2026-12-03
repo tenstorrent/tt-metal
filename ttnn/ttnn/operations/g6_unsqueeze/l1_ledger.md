@@ -79,3 +79,21 @@ Totals per call (p1): DRAM read 2048 B, DRAM write 32768 B, NoC cross-core 0 B, 
 > ~2x slower than (b) on one RISC. At these shapes the op is bound by output-write DRAM bytes once
 > each transaction is at least a face. (b) is the fastest of the three and stays the default.
 > Cheapest-traffic line, measured: 8192 B (segment) loses to 32768 B (face) on p1's transfer shape.
+
+## Relayout paths (Refinement 5): `row_split` and `elem_scatter`
+
+Same two CB ids (one private staging CB per data-movement RISC, ids 0/1), declared by
+`create_relayout_program_descriptor()`; only one path's program exists per call, so they never coexist with
+the face-move CBs. Unit = output tile (`row_split`) or element (`elem_scatter`); each RISC owns a contiguous
+unit range and walks it in blocks of `block_units` with `buffer_depth` staging sets.
+
+| CB | Capacity | Live set | Axis accounting | Page format | Producer | Consumer | Lifetime | Shares with / why not |
+|----|----------|----------|-----------------|-------------|----------|----------|----------|-----------------------|
+| `cb_relayout_stage_risc0` (id 0) | `buffer_depth · set_bytes + 64` B, page 64 B. `row_split`: `set_bytes = block_units · (tile_bytes + 2·128)`; `elem_scatter`: `set_bytes = block_units · 64 + align64(block_units·elem_bytes + nseg·128)`, `nseg = min(block_units, ceil(block_units/W)+1)` | `resident` (depth 1): one block; `streaming` (depth 2): block b written while b+1 lands | `{out_tile / element: spans → block_units; rows 1..31 of each tile image: zeroed once (NoC zero write), never rewritten; landing: one 128 B entry per (tile, half) / per row segment}` | input dtype (raw bytes; no compute) | reader-config kernel | same kernel (private scratch) | whole kernel | Not shared with id 1: concurrent on the other RISC. Landing is separate from the images / slots: the 64 B-aligned landing offset of a face row / segment generally differs from its destination offset (bf16 rows sit at 32 B mod 64), so an in-place land is not legal NoC-wise |
+| `cb_relayout_stage_risc1` (id 1) | same expression | same | same | same | writer-config kernel | same kernel | whole kernel | Not shared with id 0 (same reason) |
+
+`block_units` = the RISC's whole range when `buffer_depth · set_bytes` fits `L1_BUDGET_BYTES / 2 − 64`
+(`resident`, then depth 1), else the largest block that fits at depth 2 (`streaming`); `RELAYOUT_MAX_BLOCK_UNITS`
+pins it for tests. Data-movement budget: `row_split` reads 2 face rows (2·16·elem_bytes B) per output tile and
+writes each output tile once (whole tile, so native's zero padding is reproduced); `elem_scatter` reads every
+input element once (row segments) and writes one element-sized page per element. No re-reads.

@@ -307,3 +307,183 @@ def get_program_descriptor(input_tensor, output_tensor):
         _DESCRIPTOR_CACHE.move_to_end(key)
         _patch_buffer_addresses(entry[1], entry[0], input_tensor, output_tensor)
     return entry
+
+
+# ---------------------------------------------------------------------------
+# Relayout paths (Refinement 5): ROW_SPLIT (TILE, new axis before the last dim) and ELEM_SCATTER
+# (ROW_MAJOR, new last axis). Kernels: g6_unsqueeze_relayout.hpp, selected by the G6U_RELAYOUT define in
+# the same reader/writer sources. Unit = output tile (ROW_SPLIT) or element (ELEM_SCATTER); the units are
+# split across cores (contiguous range per core) and each core's range across its two data-movement RISCs.
+# ---------------------------------------------------------------------------
+
+RELAYOUT_MODES = {"row_split": 0, "elem_scatter": 1}
+RELAYOUT_BUFFER_DEPTH = 2  # staging sets per RISC (2: prefetch block b+1 while block b is moved/written)
+RELAYOUT_MAX_BLOCK_UNITS = None  # None = only the L1 cap bounds the block
+# Fewest units one RISC is given: below it, fewer cores are used (each launched core costs more than it saves).
+RELAYOUT_MIN_UNITS_PER_RISC = {"row_split": 1, "elem_scatter": 16}
+RISCS_PER_CORE = 2
+SLOT_ALIGN_BYTES = 64  # ELEM_SCATTER: one aligned L1 slot per element write (DRAM page alignment)
+
+G6UnsqueezeRelayoutPlan = namedtuple(
+    "G6UnsqueezeRelayoutPlan",
+    ["mode", "units", "num_cores", "core_ranges", "riscs", "block_units", "buffer_depth", "set_bytes", "consts"],
+)
+
+
+def _relayout_consts(mode, input_tensor):
+    """(H, Ht, Wt, W) of a ROW_SPLIT input; (W, 0, 0, 0) of an ELEM_SCATTER input."""
+    shape = [int(s) for s in input_tensor.shape]
+    W = shape[-1]
+    if mode == "elem_scatter":
+        return (W, 0, 0, 0)
+    H = shape[-2]
+    return (H, (H + TILE_W - 1) // TILE_W, (W + TILE_W - 1) // TILE_W, W)
+
+
+def _relayout_set_bytes(mode, block, elem_bytes, tile_bytes, W):
+    if mode == "row_split":
+        return block * tile_bytes + block * 2 * (2 * READ_ALIGN_SLACK_BYTES)
+    nseg = min(block, -(-block // W) + 1)
+    landing = block * elem_bytes + nseg * 2 * READ_ALIGN_SLACK_BYTES
+    landing = -(-landing // READ_ALIGN_SLACK_BYTES) * READ_ALIGN_SLACK_BYTES
+    return block * SLOT_ALIGN_BYTES + landing
+
+
+def select_relayout_plan(mode, input_tensor, output_tensor) -> G6UnsqueezeRelayoutPlan:
+    consts = _relayout_consts(mode, input_tensor)
+    out_shape = [int(s) for s in output_tensor.shape]
+    if mode == "row_split":
+        H, Ht, Wt, W = consts
+        units = (output_tensor.logical_volume() // W) * Wt  # one output tile row per input row
+    else:
+        units = output_tensor.logical_volume()
+    elem_bytes = input_tensor.element_size()
+    tile_bytes = output_tensor.buffer_aligned_page_size()
+
+    grid = input_tensor.device().compute_with_storage_grid_size()
+    min_units = RELAYOUT_MIN_UNITS_PER_RISC[mode] * RISCS_PER_CORE
+    num_cores = max(1, min(grid.x * grid.y, -(-units // min_units)))
+    if MAX_CORES is not None:
+        num_cores = min(num_cores, MAX_CORES)
+    core_pool, _ = _core_pool(num_cores, grid)
+    (n_used, all_cores, group_1, group_2, per_1, per_2) = ttnn.split_work_to_cores(core_pool, units, True)
+
+    riscs = [[], []]  # per RISC instance: [(core, start, count)]
+    start = 0
+    for group, per_core in ((group_1, per_1), (group_2, per_2)):
+        if per_core == 0:
+            continue
+        for core in ttnn.corerange_to_cores(group, None, True):
+            first = (per_core + 1) // 2
+            riscs[0].append((core, start, first))
+            riscs[1].append((core, start + first, per_core - first))
+            start += per_core
+    assert start == units, f"relayout split covers {start} of {units} units"
+    per_risc_max = max(c for r in riscs for _, _, c in r)
+
+    depth = RELAYOUT_BUFFER_DEPTH
+    budget = L1_BUDGET_BYTES // RISCS_PER_CORE - READ_ALIGN_SLACK_BYTES
+    W_scatter = consts[0]
+    block = per_risc_max if RELAYOUT_MAX_BLOCK_UNITS is None else min(per_risc_max, RELAYOUT_MAX_BLOCK_UNITS)
+    if depth * _relayout_set_bytes(mode, block, elem_bytes, tile_bytes, W_scatter) > budget:
+        # Largest block whose `depth` staging sets fit the per-RISC budget (set bytes grow with the block).
+        lo, hi = 1, block
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if depth * _relayout_set_bytes(mode, mid, elem_bytes, tile_bytes, W_scatter) <= budget:
+                lo = mid
+            else:
+                hi = mid - 1
+        block = lo
+    if per_risc_max <= block:
+        depth = 1  # resident: one block per RISC, no second set
+    set_bytes = _relayout_set_bytes(mode, block, elem_bytes, tile_bytes, W_scatter)
+    if depth * set_bytes > budget:
+        raise ValueError(f"g6_unsqueeze: L1 budget {L1_BUDGET_BYTES} B cannot stage one {mode} block")
+    return G6UnsqueezeRelayoutPlan(mode, units, n_used, all_cores, riscs, block, depth, set_bytes, consts)
+
+
+def create_relayout_program_descriptor(mode, input_tensor, output_tensor, plan) -> ttnn.ProgramDescriptor:
+    in_page = input_tensor.buffer_aligned_page_size()
+    out_page = output_tensor.buffer_aligned_page_size()
+    a7, a8, a9, a10 = plan.consts
+    landing_bytes = 0
+    if mode == "elem_scatter":
+        landing_bytes = plan.set_bytes - plan.block_units * SLOT_ALIGN_BYTES
+    accessor_ct = list(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
+    accessor_ct += list(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
+    cbs, kernels = [], []
+    for risc in range(RISCS_PER_CORE):
+        cb_id = _CB_FACE_STAGE[risc]
+        cbs.append(
+            ttnn.CBDescriptor(
+                total_size=plan.buffer_depth * plan.set_bytes + READ_ALIGN_SLACK_BYTES,
+                core_ranges=plan.core_ranges,
+                format_descriptors=[
+                    ttnn.CBFormatDescriptor(
+                        buffer_index=cb_id, data_format=input_tensor.dtype, page_size=READ_ALIGN_SLACK_BYTES
+                    )
+                ],
+            )
+        )
+        ct_args = [
+            RELAYOUT_MODES[mode],
+            plan.block_units,
+            plan.buffer_depth,
+            cb_id,
+            input_tensor.element_size(),
+            in_page,
+            out_page,
+            a7,
+            a8,
+            a9,
+            a10,
+            READ_ALIGN_SLACK_BYTES,
+            SLOT_ALIGN_BYTES,
+            landing_bytes,
+        ] + accessor_ct
+        rt_args = ttnn.RuntimeArgs()
+        for core, start, n in plan.riscs[risc]:
+            rt_args[core.x][core.y] = [start, n]
+        if risc == 0:
+            source, config = "g6_unsqueeze_reader.cpp", ttnn.ReaderConfigDescriptor()
+        else:
+            source, config = "g6_unsqueeze_writer.cpp", ttnn.WriterConfigDescriptor()
+        kernels.append(
+            ttnn.KernelDescriptor(
+                kernel_source=str(KERNEL_DIR / source),
+                core_ranges=plan.core_ranges,
+                compile_time_args=ct_args,
+                runtime_args=rt_args,
+                common_runtime_args=[0, 0],
+                defines=[("G6U_RELAYOUT", "1")],
+                config=config,
+            )
+        )
+    program_descriptor = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    _patch_buffer_addresses(program_descriptor, plan, input_tensor, output_tensor)
+    return program_descriptor
+
+
+def get_relayout_program_descriptor(mode, input_tensor, output_tensor):
+    """Cached (plan, descriptor) of a relayout path; a hit patches only the two buffer addresses."""
+    key = (
+        ("relayout", mode, int(output_tensor.logical_volume()))
+        + _cache_key(input_tensor)
+        + (
+            RELAYOUT_BUFFER_DEPTH,
+            RELAYOUT_MAX_BLOCK_UNITS,
+            tuple(sorted(RELAYOUT_MIN_UNITS_PER_RISC.items())),
+        )
+    )
+    entry = _DESCRIPTOR_CACHE.get(key)
+    if entry is None:
+        plan = select_relayout_plan(mode, input_tensor, output_tensor)
+        entry = (plan, create_relayout_program_descriptor(mode, input_tensor, output_tensor, plan))
+        _DESCRIPTOR_CACHE[key] = entry
+        if len(_DESCRIPTOR_CACHE) > DESCRIPTOR_CACHE_SIZE:
+            _DESCRIPTOR_CACHE.popitem(last=False)
+    else:
+        _DESCRIPTOR_CACHE.move_to_end(key)
+        _patch_buffer_addresses(entry[1], entry[0], input_tensor, output_tensor)
+    return entry

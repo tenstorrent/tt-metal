@@ -153,8 +153,10 @@ def test_refuses_dim(device, expect_error, dim):
 
 @pytest.mark.parametrize(
     "shape,dim",
-    [((1, 1, 1, 1, 512), 0), ((2, 512), 2), ((1, 64, 512), 3), ((2, 64), 1)],
-    ids=["rank5", "leading_dim_2", "two_rows_rank3", "tile_relayout_before_last"],
+    # ((2, 64), dim 1) — a TILE new axis before the last dim — is the row_split path since Refinement 5
+    # (test_g6_unsqueeze_ttnn_calls.py).
+    [((1, 1, 1, 1, 512), 0), ((2, 512), 2), ((1, 64, 512), 3)],
+    ids=["rank5", "leading_dim_2", "two_rows_rank3"],
 )
 def test_refuses_shape(device, expect_error, shape, dim):
     tt_x = to_device(make_input(shape), device)

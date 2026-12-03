@@ -259,7 +259,7 @@ Bullet 3 FAIL: golden responsible cells 0/9 below majority threshold.
 
 **Done when**: the gate passes — zero hangs in SUPPORTED, acceptance + refinement tests pass, golden majority with no regression.
 
-### [ ] Refinement 5 — g6_unsqueeze answers every ttnn.unsqueeze call itself (no native fallback)
+### [x] Refinement 5 — g6_unsqueeze answers every ttnn.unsqueeze call itself (no native fallback)
 
 **Type**: feature
 
@@ -273,3 +273,5 @@ Bullet 3 FAIL: golden responsible cells 0/9 below majority threshold.
 - The module has no fallback: `grep -n "ttnn\.unsqueeze(" ttnn/ttnn/operations/g6_unsqueeze/*.py` finds no call of the native op, and `NATIVE_FALLBACK` is gone.
 - ttnn's own unit tests that call `ttnn.unsqueeze` pass with the shim that switches `ttnn.unsqueeze` to `g6_unsqueeze` and every call is answered by `g6_unsqueeze` (the shim counts refusals; zero allowed).
 - The A/B against stock on the production scenarios shows no case that was faster before and is slower now; list the cases that tie or lose in the changelog.
+
+**Outcome**: done 2026-12-03. Two new program paths (`row_split`: TILE new axis before the last dim; `elem_scatter`: ROW_MAJOR new last axis), bf16 + fp32, DRAM + L1 interleaved; fallback deleted. ttnn's `test_unsqueeze.py` through the shim: 14/14, every call answered by g6_unsqueeze. Device kernel ns g6 vs stock: p1 930 vs 3267, p2 924 vs 3187 (face-move path unchanged), 57x83 d1 bf16 2284 vs 3510, 123x259 d-2 bf16 9340 vs 15269, (8732,) d1 RM bf16 5230 vs 630681, 2x3x64x96 d3 fp32 17739 vs 27336, 64x4096 d2 RM bf16 132179 vs 297686. No tie or loss. Remaining headroom (not pursued): row_split writes whole zero-padded tiles (32x the logical bytes — the exact native padding), elem_scatter issues one NoC write per element; a bank-strided coalesced write would cut the latter.

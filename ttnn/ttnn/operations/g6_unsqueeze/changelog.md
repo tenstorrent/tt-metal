@@ -198,3 +198,39 @@
   - A call the op cannot take (refused before any program is built: dtype, layout, rank, placement or an argument this op does not have) runs ttnn's own `unsqueeze` and returns what ttnn returns, so the op never takes fewer calls than ttnn. `FALLBACK_CALLS` counts them; `NATIVE_FALLBACK = False` gives back the strict contract (a refusal raises). The golden suites and the unit tests of this op set it to False (conftest fixture `_strict_no_native_fallback`).
   - The signature helpers are named `_sig_refuse` / `_sig_same_placement`, so they cannot shadow an op's own `_refuse`.
 - **Tests**: golden and unit suites unchanged in what they check (strict contract); ttnn's own unit tests run against the op through a shim: see the group 6 notes.
+
+## Refinement 5 — g6_unsqueeze answers every ttnn.unsqueeze call itself (no native fallback)
+- Date: 2026-12-03
+- What was done:
+  - Two new program paths, chosen by the `path` tagger: `row_split` (TILE, new axis just before the last
+    dim of a multi-row input: each input row becomes row 0 of its own output tile row, padding zeroed as
+    native does) and `elem_scatter` (ROW_MAJOR, new last axis: one element per output page). bfloat16 and
+    float32, DRAM or L1 interleaved, any leading dims. Kernels: `kernels/g6_unsqueeze_relayout.hpp`, compiled
+    into the existing reader/writer sources under the `G6U_RELAYOUT` define. Host: `select_relayout_plan` /
+    `create_relayout_program_descriptor` / `get_relayout_program_descriptor` (whole grid, contiguous unit range
+    per core, halved between the two data-movement RISCs, L1-capped block, depth-2 streaming; knobs
+    `RELAYOUT_BUFFER_DEPTH`, `RELAYOUT_MAX_BLOCK_UNITS`, `RELAYOUT_MIN_UNITS_PER_RISC`).
+  - An out-of-range dim raises `RuntimeError("... Dimension out of range ...")`, as native does.
+  - Native fallback removed: `NATIVE_FALLBACK`, `FALLBACK_CALLS`, `_prefer_native` and the `ttnn.unsqueeze`
+    call are gone; the public `g6_unsqueeze` is the strict entry point. The `_strict_no_native_fallback`
+    fixtures were removed from the unit and golden conftests (they read the deleted flag).
+  - SUPPORTED `path` += `row_split`, `elem_scatter`; EXCLUSIONS: only `{program, bfloat16}` remains (TILE new
+    last axis in bf16 — no ttnn test or model calls it). Golden: TARGET += bfloat16 / ROW_MAJOR, INPUTS += the
+    4 program-launching calls of ttnn's test_unsqueeze.py, helpers grade bf16 by int16 bits.
+  - Reused: the reader/writer kernel sources and their RISC split, `_core_pool` + `split_work_to_cores`, the
+    descriptor cache and address patching, the 64 B read-alignment constant. Added: the relayout header and
+    its host plan.
+- Accuracy achieved: bit-exact (values and tile padding equal to ttnn.unsqueeze's) on every call of
+  ttnn's test_unsqueeze.py and on fp32 / L1 / rank-4 / multi-block variants.
+- Golden test progress: 24/24 (20 prior + 4 new cells). Unit dir: 209 + new file all passing. ttnn's own
+  `tests/ttnn/unit_tests/base_functionality/test_unsqueeze.py` with `ttnn.unsqueeze` shimmed to
+  `g6_unsqueeze`: 14/14, every call answered by the op (no fallback exists).
+- A/B vs stock (device kernel ns, median of 3, ReadDeviceProfiler): p1 930 vs 3267; p2 924 vs 3187;
+  57x83 d1 bf16 TILE 2284 vs 3510; 123x259 d-2 bf16 TILE 9340 vs 15269; (8732,) d1 bf16 RM 5230 vs 630681;
+  2x3x64x96 d3 fp32 TILE 17739 vs 27336; 64x4096 d2 bf16 RM 132179 vs 297686. No case ties or loses. View
+  paths unchanged (no program either side).
+- Issues encountered: Tracy tools are absent from this build (`--profile` fails), so the A/B used the device
+  profiler via `ttnn.ReadDeviceProfiler` in a probe (probe_018/019).
+- Tests added: `test_g6_unsqueeze_ttnn_calls.py` (ttnn's 12 calls + 2 invalid dims vs ttnn.unsqueeze, padding
+  included; fp32/L1/rank-4 extras; poisoned input padding; pinned multi-block depth 1/2). `test_refuses_shape`
+  no longer lists `tile_relayout_before_last` (now the row_split path).
