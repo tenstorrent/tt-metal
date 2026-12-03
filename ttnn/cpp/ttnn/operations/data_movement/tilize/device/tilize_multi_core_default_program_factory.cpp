@@ -191,8 +191,8 @@ ttnn::device_operation::ProgramArtifacts TilizeMultiCoreDefaultProgramFactory::c
     kernels.push_back(writer);
     kernels.push_back(make_compute());
 
-    // Reader/writer span all_cores; each compute instance runs on its (disjoint) node group, so each
-    // node's INPUT/OUTPUT DFB instance still sees exactly one producer and one consumer (ordinary 1:1).
+    // Reader, writer and the one compute kernel span all_cores over the two (disjoint) node groups, so
+    // each node's INPUT/OUTPUT DFB instance still sees exactly one producer and one consumer (ordinary 1:1).
     Group<WorkUnitSpec> work_units;
     if (has_full) {
         work_units.push_back(WorkUnitSpec{
