@@ -1754,7 +1754,7 @@ struct from_json_t<std::array<T, N>> {
         [&array, &json_object]<size_t... Ns>(std::index_sequence<Ns...>) {
             (
                 [&array, &json_object] {
-                    const auto& element = json_object[Ns];
+                    const auto& element = json_object.at(Ns);
                     array[Ns] = from_json<T>(element);
                 }(),
                 ...);
@@ -1790,8 +1790,8 @@ variant_t variant_from_index(std::size_t index, const nlohmann::json& json_objec
 template <typename... Ts>
 struct from_json_t<std::variant<Ts...>> {
     std::variant<Ts...> operator()(const nlohmann::json& json_object) {
-        auto index = json_object["index"].get<std::size_t>();
-        return detail::variant_from_index<std::variant<Ts...>>(index, json_object["value"]);
+        auto index = json_object.at("index").get<std::size_t>();
+        return detail::variant_from_index<std::variant<Ts...>>(index, json_object.at("value"));
     }
 };
 
@@ -1943,7 +1943,7 @@ struct from_json_t<std::tuple<Ts...>> {
         [&tuple, &json_object]<std::size_t... Ns>(std::index_sequence<Ns...>) {
             (
                 [&tuple, &json_object] {
-                    const auto& element = json_object[Ns];
+                    const auto& element = json_object.at(Ns);
                     std::get<Ns>(tuple) = from_json<Ts>(element);
                 }(),
                 ...);
@@ -2000,9 +2000,16 @@ struct from_json_t<T> {
         reflect::for_each(
             [&object, &json_object](auto I) {
                 const auto& attribute_name = reflect::member_name<I>(object);
-                const auto& attribute = reflect::get<I>(object);
-                reflect::get<I>(object) =
-                    from_json<std::decay_t<decltype(attribute)>>(json_object[std::string{attribute_name}]);
+                using attribute_t = std::decay_t<decltype(reflect::get<I>(object))>;
+                const std::string key{attribute_name};
+                // A missing optional attribute keeps its default, so JSON written before the field existed still
+                // loads. Any other missing key raises instead of reading through the const operator[].
+                if constexpr (ttsl::is_specialization_v<attribute_t, std::optional>) {
+                    if (!json_object.contains(key)) {
+                        return;
+                    }
+                }
+                reflect::get<I>(object) = from_json<attribute_t>(json_object.at(key));
             },
             object);
         return object;

@@ -17,7 +17,10 @@ import ttnn
 
 # nanobind maps nlohmann exceptions to one of these depending on their base class.
 ERRORS = (RuntimeError, ValueError, TypeError, IndexError)
-MATCH = "json.exception"
+# A missing key must surface as .at()'s out_of_range error, not a type error from reading a null through the const
+# operator[], so a revert to operator[] fails these tests. A wrong type is a type_error.
+MISSING = r"out_of_range\.403"
+WRONG_TYPE = r"type_error\.302"
 
 ProgramConfig = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig
 
@@ -61,12 +64,28 @@ def _string_in0_block_w(d):
     d["in0_block_w"] = "abc"
 
 
-@pytest.mark.parametrize("mutate", [_missing_grid_x, _string_grid_x, _missing_in0_block_w, _string_in0_block_w])
-def test_program_config_from_json_malformed_raises(mutate, expect_error):
+@pytest.mark.parametrize(
+    "mutate, match",
+    [
+        (_missing_grid_x, MISSING),
+        (_string_grid_x, WRONG_TYPE),
+        (_missing_in0_block_w, MISSING),
+        (_string_in0_block_w, WRONG_TYPE),
+    ],
+)
+def test_program_config_from_json_malformed_raises(mutate, match, expect_error):
     d = copy.deepcopy(_config_dict())
     mutate(d)
-    with expect_error(ERRORS, MATCH):
+    with expect_error(ERRORS, match):
         ProgramConfig.from_json(json.dumps(d))
+
+
+def test_program_config_from_json_missing_optional_uses_default():
+    d = _config_dict()
+    assert "fused_activation" in d
+    del d["fused_activation"]
+    restored = ProgramConfig.from_json(json.dumps(d))
+    assert restored.fused_activation is None
 
 
 def _memory_config_dict():
@@ -88,12 +107,12 @@ def test_memory_config_json_round_trip():
 def test_memory_config_from_json_shard_spec_missing_field_raises(field, expect_error):
     _, d = _memory_config_dict()
     del d["shard_spec"][field]
-    with expect_error(ERRORS, MATCH):
+    with expect_error(ERRORS, MISSING):
         ttnn.MemoryConfig.from_json(json.dumps(d))
 
 
 def test_memory_config_from_json_missing_top_level_key_raises(expect_error):
     _, d = _memory_config_dict()
     del d["memory_layout"]
-    with expect_error(ERRORS, MATCH):
+    with expect_error(ERRORS, MISSING):
         ttnn.MemoryConfig.from_json(json.dumps(d))
