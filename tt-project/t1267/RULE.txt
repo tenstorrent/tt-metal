@@ -1,0 +1,85 @@
+RULE of task 1267: when our device renders the first+last-frame LightX2V job "the same as the authors' code"
+Written 2026-12-03 12:58 PST, before any clip of this task exists. Never rewritten after a result; later text is
+appended under a dated line and changes no limit.
+
+THE PAIRS
+  Job: base H3 + LightX2V fl2v v1.3, 4 forwards, first and last picture of ex4 (first.jpg, last.jpg, 1920x1088),
+  ex4's prompt, seed 44, adapter strength and shift as the card names.
+  CPU side: the authors' own code (Diffusers modular pipeline minimax_h3, workflow fl2va), fp32 on CPU.
+  Twin: our device on the ltx-rt tip with the tree's defaults, from the CPU side's saved start noise.
+  Size A: 448x256, 124 frames (last frame 123).   Size B: 1344x768, 39 frames (last frame 38).
+  A pair is VOID, not judged, when the twin's record does not say the start noise was equal to or replaced by the
+  reference's, or when its record shows another adapter, preset, forward count or shift than the CPU side's.
+  Both sides get the same picture files. Each side places a picture on the canvas with its own code. A measure
+  against a picture places it as the authors' code does (read from its source: the first picture resized to the
+  canvas with no crop, the last picture cover-cropped); the other placement is printed beside it.
+
+TWO FORMS OF EACH CLIP
+  Lossless frames (x264 crf 0 of the decoded frames): this form is JUDGED.
+  Served export (x264 veryfast crf 17, yuv420p, 24 fps, no sharpen, from the lossless frames): every measure is
+  printed on it too. Where the export gives another outcome on a line than the lossless frames, the line says so.
+
+FIRST PASS, printed, not judged
+  PSNR and PCC of the CPU clip against its twin on luma, at frames 0, 8, 24 and the last, and the mean over all.
+  The two sides differ in arithmetic (fp32 against the device's formats), so no limit is set on these.
+
+JUDGED LINES (luma in full-range grey levels 0-255 unless a line says otherwise)
+ 1 First-frame luma (task 1224's measure and margin).
+   D0 = mean((Y0 - (0.859 x pic + 16)) / 0.859), Y0 the studio-range luma of frame 0, pic the BT.601 luma of the
+   first picture. M2 = gain of the straight-line fit of frame 0 on the picture over 32x32 block means.
+   SAME when |D0 cpu - D0 twin| <= 0.6 grey levels and the two M2 gains are within 0.010.
+   Known on start-picture pairs: D0 -1.40 against -1.56 (LightX2V), tasks 1194 and 1224.
+ 2 Mean-luma curve over frames 0-24 (new).
+   m[n] = mean luma of frame n over the whole frame; c[n] = m[n] - m[0].
+   SAME when max over n = 1..24 of |c cpu[n] - c twin[n]| <= 1.0 grey level.
+   Why 1.0: the start-picture pairs of task 1194 read 0.15 (LightX2V) and 0.18 (HyperFlow) on this number; no
+   first+last-frame pair exists yet, so the limit is about five times that. The brightening the user's order of
+   message 2698 saw on device first+last-frame clips was about +10 by frame 8, ten times the limit.
+   Printed beside: c[8] and c[24] of each side, and max |m cpu[n] - m twin[n]|. If both sides brighten alike,
+   the brightening is the model's own on this job and not our device's; the table says which.
+ 3 Sharpness (task 1194's margin).
+   Three measures of a frame, each as a share of the same measure of the first picture: the Laplacian variance of
+   first.py (the picture passed through the same codec as the clip), the hair band (mean of (y - blur 0.8 px)^2)
+   and the edge band (mean of (blur 0.8 px - blur 3 px)^2), whole frame, at the clip's own size.
+   SAME when share cpu / share twin is within 0.85 to 1.15 at frames 0, 8, 24 and the last, for all three.
+   The margin was set for the Laplacian share at 1344x768; the two bands take it with no history of their own. A
+   line that fails on a band only, with the Laplacian share inside, is named "differs at hair scale" or "at edge
+   scale". The last frame is also printed as a share of the last picture's. Windows (sign text 1150,300,192;
+   leaves 0,270,192; fur 256,464,176; at size A scaled by 448/1344) and crops are printed, not judged.
+ 4 Last frame against the last picture (new).
+   DL = D0's formula on the last frame and the last picture. PL = PSNR of the last frame's luma against the last
+   picture's luma, in dB, as it is and with the mean difference removed.
+   SAME when |DL cpu - DL twin| <= 0.6 grey levels and |PL cpu - PL twin| <= 1.1 dB (PL as it is).
+   Why 1.1 dB: on task 1194's start-picture pairs the same number for frame 0 against the start picture differs
+   by 0.30 dB (LightX2V: 36.35 CPU, 36.05 twin) and 0.55 dB (HyperFlow: 34.80, 34.25); the limit is twice the
+   larger. No pair with a last picture exists yet, so this number has no history of its own.
+ 5 Cadence.
+   a) Task 1213's R, by its rule file (sha256 01769202ce03...): whole frame at 336x192, d[n] = mean |frame n -
+      frame n-1|, R = min/max of the medians of d by n mod 8; uneven R < 0.5, even R > 0.7, else in between.
+      DIFFERS when one side is uneven and the other even. Printed: R, the class and the weakest phase of each side.
+   b) Still-pixel ratio at frames 8k+1 (new). In the windows sign text (1150,300,192) and leaves (0,270,192),
+      scaled to the clip's width, s[n] = mean |g[n] - g[n-1]| with the window's own mean brightness step removed
+      (first.py's still-pixel change, kept per frame), for n >= 9.
+      Q = median of s[n] at n = 8k+1 over the median of s[n] at the other n.
+      A side has NO BORDER STEP when 0.8 <= Q <= 1.25.
+      SAME when both sides have no border step, or Q cpu / Q twin is within 0.67 to 1.5.
+      Why 1.5: the largest quotient of R between a CPU clip and its twin from the same noise in task 1213 is
+      0.81 / 0.57 = 1.42. Q itself has no history.
+   Size B has 39 frames: 4 border steps and under 4 whole groups. Its cadence lines are marked THIN. They are
+   judged, but a "differs" that rests on thin cadence lines alone is returned as an open point, not as the verdict.
+
+VERDICT, per size
+  SAME AS THE AUTHORS' CODE when lines 1 to 5 all read SAME on the lossless frames.
+  DIFFERS otherwise: the line, the frame and by how much, CPU number beside twin number.
+  A difference comes back as a proposal with the pair and its numbers. This task fixes nothing.
+
+PRINTED, NOT JUDGED
+  Luma gain and offset against the first picture at frames 0, 8, 24 and the last (dark.py's fit on still pixels),
+  and of the last frame against the last picture. dark.py and first.py rows as the tools print them.
+  A difference video under each colour video. Stills and crops at frames 0, 8, 24 and the last.
+  VBench's three fast dimensions for each clip, with "twin not worse" meaning no dimension more than 0.02 below
+  the CPU clip's.
+
+NOT COVERED
+  Motion (an AI reads stills and crops; nobody watches motion here), audio, other seeds, scenes and lengths, and
+  whether the authors' code itself renders this job well.
