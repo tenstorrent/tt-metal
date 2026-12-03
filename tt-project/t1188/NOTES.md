@@ -32,16 +32,43 @@ All times PST (logs print UTC; PST = UTC - 8 h). Run 4370 (`tt-project/state/run
 - Watcher `watch1188` reports the wait's progress model-free (o426), ends when `ref1188.rc` and `twin.done` exist.
 - Ledger: entry 7098 on blx04 (the data folder), until the task ends.
 
-## Next steps
+## State at 21:10 PST 2026-12-02 (hand-off of run 4370: waiting)
 
-1. Twin: when `twin.done` exists, read `out/s3.d/s3.d-ex4r-r-f49-t-s44.json`: `warnings` empty, 49 forwards, noise
-   `replaced` with the reference's hashes, sigma difference at most 1e-6, `four_off` true; and the `load_switches`
-   line of the broker log. A failed job: its last 20 log lines and first error line before any cause.
-2. Reference: when `ref1188.rc` exists and the log has `REF1188 ok`: `post1188.py` (through `fasth3-cpu`) makes the
-   twin's lossless frames from the yuv, both exports (x264 veryfast crf 17, no sharpen), measures M1-M5 of the rule,
-   crops and stills into `/home/smarton/fasth3/private/sulphur3/cpu-full/`.
-3. Open stills and crops, apply the rule, write TABLE.txt and CONCLUSION.txt there, `ttp notify --severity low` once
-   with the pair's paths, `ttp obligation receipt o426`.
-4. Hand-off hygiene: remove my copy of the Sulphur 3 leaf
+- Reference: forward 8 of 49 at 21:00 PST (about 220 s a forward), MemAvailable 291 GB at 21:04 PST (another task's
+  base-H3 CPU pair has started; the floor guard has not fired, no `floor.stopped`). Expected end about 23:45 PST.
+- Twin: blx04 job 345 still queued at 21:04 PST, third in the box's line (behind jobs 343 and 344 of tasks 1186 and
+  1191, job 340 of another project running). 0 box-minutes used so far. `twin.done` not there yet.
+- `post1188.py` (from task 1166's post script, set to this task's rule) is written and passes its own check:
+  `python -I post1188.py --test /home/smarton/fasth3/data/t1188/tmp/posttest` (a made-up R and T; the job-log lines
+  fail there by design). It writes TABLE.txt, numbers.json, clips/, diff/, crops/, sheet/ in the output folder and
+  prints the rule's number lines. It reads `vbench.txt` in the output folder when that exists.
+- `after1188.sh`, detached as `after1188` (log and rc in `tt-project/state/runs/4370/`): waits model-free for
+  `ref1188.rc` and `twin.done`, then runs `post1188.py` through `fasth3-cpu` (log
+  `/home/smarton/fasth3/data/t1188/tmp/post/post1188.log`) and scores both exports with VBench's three fast
+  dimensions (`fasth3-score --local --list /home/smarton/fasth3/data/t1188/vb/list.txt`, logs `vb/R.log`, `vb/T.log`,
+  `vb/list.log`). Exit 0: post ran. 3: the reference did not end clean. 4: 8 h ran out. 5: post1188.py failed.
+- The twin's driver keeps no final audio latent (video rows only): the rule's audio-latent PCC cannot be taken; the
+  waveform cosine is. Audio is reported, never deciding. Say so in TABLE.txt (the script does) and the conclusion.
+- `fasth3-cpu` lets one process a task run at a time: anything started through it waits until the reference ends.
+
+## Next steps (the wake after `after1188` ends)
+
+1. `cat tt-project/state/runs/4370/after1188.log`. Exit 3: read `ref1188.log` and `tt-project/t1188/floor.stopped`;
+   a floor stop is rerun with `ref1188.sh` under `ttp detach ref1188b` once MemAvailable is over 240 GB (kept
+   forwards are replayed), then `after1188.sh` again with the new rc. Twin chain exit not 0: quote the job's last 20
+   log lines and its first error line before any cause; at most 2 jobs and 15 box-minutes in all.
+2. Read TABLE.txt: the twin's validity list must be all `ok` (else no comparison by the rule; fix and rerun only if
+   a job is left). Record the jobs' box time from `tt-device-mcp status`.
+3. Open the stills and crops (`crops/frame-f0.png`, `frame-f8.png`, `frame-f21.png`, `W1..W3-f*.png`) myself; write
+   one line on what I see (rule lines d and i). Stills first, number second.
+4. VBench: read the `VB` lines of `vb/R.log` and `vb/T.log` (or the reason the wrapper refused 22 frames), write one
+   line into `/home/smarton/fasth3/private/sulphur3/cpu-full/vbench.txt`, rerun `post1188.py` (about 20 s).
+5. Write CONCLUSION.txt (one of the rule's four words; an AI read stills and crops, nobody watched motion, nobody
+   listened; what was not checked: one picture, one seed, 22 frames at 448x256, MiniMax H3's own sources not
+   re-read, the audio latent; RULE.txt's header time against its true write time; the CPU run's forward time and peak
+   memory beside the paper sizing). Rerun `post1188.py` once more so the sheet carries the conclusion.
+6. `ttp notify --severity low` once with the pair's paths; `ttp obligation receipt o426`.
+7. Hand-off hygiene: remove my copy of the Sulphur 3 leaf
    (`/home/smarton/fasth3/data/t1188/dit_cache/minimax-h3/comfy_pruned_s3_40225724328_resident_adaln`), the tree
-   copy, `jit-tip` and `tmp` contents by literal paths; `tp-commit --check`; result.json.
+   copy, `jit-tip` and `tmp` contents by literal paths (LEAVES.txt); `tp-commit --check`; result.json with
+   `no_push`.
