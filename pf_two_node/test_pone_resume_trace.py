@@ -67,8 +67,6 @@ def test_pone_resume_trace(mesh_device, device_params, monkeypatch):
         ("PONE_IDS_CALLER", "1"),
         ("PONE_STORE_KEY_IDS", "refresh"),
         ("PONE_STORE_IDS_DATA", "1"),
-        ("DS41_HISTORY_SRC", "view"),
-        ("DS41_INDEX_K_SOURCE", "store"),
         ("PONE_STORE_RESUME", "1"),
     ):
         monkeypatch.setenv(k, v)
@@ -91,6 +89,11 @@ def test_pone_resume_trace(mesh_device, device_params, monkeypatch):
     monkeypatch.setitem(S.data["target"], "seq", max_seq)
     t0 = time.time()
     P = PInProc(md, nslot=1, max_seq=max_seq)
+    # (the view reads switched on AFTER P's build: its compile warm-up runs under store_api.paused() with no store installed, and
+    # INDEX_K_SOURCE=store's key read needs one [M g0m_rs]; store's own device test switches them after the build the same way.
+    # Every view-path program is then built by E1, before any capture)
+    monkeypatch.setenv("DS41_HISTORY_SRC", "view")
+    monkeypatch.setenv("DS41_INDEX_K_SOURCE", "store")
     settings.refresh()
     rt = P.runtime
     d = SD._D(md, maxseq=max_seq, layers=list(range(P.n_layers)), head_pos=32768, pages=-(-(n + 256) // 128))
