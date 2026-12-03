@@ -197,7 +197,7 @@ def test_history_plus_zero_q_padding_equals_full_sliding_attention():
 import importlib  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
 
-from models.demos.muse_glimmer_30b.tt import generator_vllm as gv  # noqa: E402
+from models.demos.muse_glimmer_30b.tt import generator_vllm_base as gv  # noqa: E402
 
 
 class _FakeModel:
@@ -205,8 +205,12 @@ class _FakeModel:
         self.calls = []
         self.kv_caches = []
 
-    def prefill_forward_logits_tt(self, tokens, user_id, pt, pad_len=None, tail=256, sliding_pt=None, resume=None):
-        self.calls.append(dict(tokens=tokens, pt=pt, pad_len=pad_len, tail=tail, sliding_pt=sliding_pt, resume=resume))
+    def prefill_forward_logits_tt(
+        self, tokens, user_id, pt, pad_len=None, tail=256, sliding_pt=None, resume=None, fill_len=None
+    ):
+        self.calls.append(
+            dict(tokens=tokens, pt=pt, pad_len=pad_len, tail=tail, sliding_pt=sliding_pt, resume=resume, fill_len=fill_len)
+        )
         return "logits"
 
     def logits_to_torch(self, logits, n):
@@ -262,6 +266,7 @@ def test_first_prompt_prefills_whole_and_snapshots_its_ring(monkeypatch):
     prompt = torch.arange(5000)
     call = _run(a, prompt, cached=0, slot=3)
     assert call["resume"] is None and call["tokens"].shape[0] == 5000
+    assert call["fill_len"] == 5120  # the ring takes the prompt rounded to 256, not the coarse bucket
     live = a._row_ring[3]
     assert a.copies == [(live, gv.DECODE_B_PAD + 1)]  # snapshot of the slot's ring into the first retained ring
 
@@ -278,6 +283,7 @@ def test_second_turn_resumes_from_snapshot_with_shifted_tables(monkeypatch):
     live = a._row_ring[5]
     assert a.copies[0] == (gv.DECODE_B_PAD + 1, live)  # restore the retained ring into the slot's live ring first
     assert call["tokens"].tolist() == nxt[4864:].tolist()  # 3136 rows
+    assert call["fill_len"] == 3328
     assert call["pad_len"] >= 3136 and call["pad_len"] in a.buckets
     # full layers: the fill table starts at block 4864 / 64 = 76; blocks 76..77 are vLLM-cached -> null block 0
     kind, fill_row, width = r.full_fill_pt
@@ -313,6 +319,37 @@ def test_resumed_bucket_stays_inside_rope_tables(monkeypatch):
     nxt = torch.cat([prompt, torch.arange(1000)])
     call = _run(a, nxt, cached=129_984)
     assert call["resume"].start + call["pad_len"] <= 131072
+
+
+# ---- ring geometry: plain adapter (256-row pad) vs the DFlash2 engine (coarse prefill buckets) ----------------------------
+
+import os  # noqa: E402
+
+import pytest  # noqa: E402
+
+from models.demos.muse_glimmer_30b.tt.model_config import PREFILL_MAX_PAD, MuseGlimmerModelArgs, checkpoint_dir  # noqa: E402
+
+_CKPT = checkpoint_dir()
+needs_ckpt = pytest.mark.skipif(not os.path.exists(os.path.join(_CKPT, "config.json")), reason="checkpoint not available")
+
+
+@needs_ckpt
+def test_plain_adapter_ring_is_36_blocks_and_dflash_ring_is_unchanged():
+    plain = MuseGlimmerModelArgs.from_checkpoint(_CKPT, tp=4, max_seq_len=131072, ring_pad_rows=gv.RING_PAD_ROWS)
+    spec = MuseGlimmerModelArgs.from_checkpoint(_CKPT, tp=4, max_seq_len=131072)
+    assert plain.sliding_kv_blocks == 36 and plain.sliding_kv_blocks * plain.block_size == 2304
+    assert spec.ring_pad_rows == PREFILL_MAX_PAD
+    assert spec.sliding_kv_blocks == -(-(2048 + PREFILL_MAX_PAD) // spec.block_size) == 288  # as in the merge tree 6c2fd2caaac
+
+
+def test_ring_fill_len_is_the_prompt_rounded_to_256_and_fits_the_ring_pad():
+    for n in list(range(1, 700)) + [4200, 90_000, 130_944]:
+        f = gv._ring_fill_len(n)
+        assert f >= n and (f == 128 or f % 256 == 0)
+        assert f - n < max(256, 128)  # padded rows past the real ones never exceed the ring's 256 pad rows
+        # the window of the last real rows survives a fill of f rows into a ring of window + RING_PAD_ROWS rows
+        ring = 2048 + gv.RING_PAD_ROWS
+        assert f - ring <= n - 2048
 
 
 # ---- mid-prompt snapshots (segmented prefill) ----------------------------------------------------------------------
