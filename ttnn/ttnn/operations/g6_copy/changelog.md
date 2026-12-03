@@ -212,3 +212,43 @@ kernel-head comments state why the arming has no helper form.
   - A call the op cannot take (refused before any program is built: dtype, layout, rank, placement or an argument this op does not have) runs ttnn's own `copy` and returns what ttnn returns, so the op never takes fewer calls than ttnn. `FALLBACK_CALLS` counts them; `NATIVE_FALLBACK = False` gives back the strict contract (a refusal raises). The golden suites and the unit tests of this op set it to False (conftest fixture `_strict_no_native_fallback`).
   - The signature helpers are named `_sig_refuse` / `_sig_same_placement`, so they cannot shadow an op's own `_refuse`.
 - **Tests**: golden and unit suites unchanged in what they check (strict contract); ttnn's own unit tests run against the op through a shim: see the group 6 notes.
+
+## Refinement 4 — g6_copy answers every ttnn.copy call itself (no native fallback)
+- Date: 2026-12-03
+- What was done:
+  - Reused: the DRAM-interleaved page_copy path (reader/writer, bank-row plan, descriptor cache) is
+    unchanged byte for byte for every production case. The flat split (bank_rows=None) now also
+    serves an L1-interleaved copy (same memory config both sides); the cache key gained the buffer type.
+  - SUPPORTED dtype widened with uint16 and fp8_e4m3 (a dtype is only a page size to a byte copy);
+    EXCLUSIONS {int32, TILE} and {uint32, TILE} dropped (a tile page like any other).
+  - Added: sharded source regimes (one new kernel `kernels/g6_copy_shard.cpp`, built on NCRISC/NoC0 and
+    BRISC/NoC1, each moving a disjoint half of the shard's pages). The source shard is consumed in place
+    from a CB backed on the source buffer (`cb_descriptor_from_sharded_tensor`, zero-copy, no NoC fetch).
+    `shard_local` (identical L1 height/width/block-sharded memory configs): one self-aimed L1 -> L1 read
+    (kernel-lib `local_addr`) into a CB backed on the destination shard. `shard_to_pages` (L1 height-sharded
+    source -> interleaved destination, equal logical page size): each core writes its resident shard's
+    contiguous page range through the destination TensorAccessor. A separate kernel was needed: the
+    existing reader/writer pair is built around a DRAM fetch, which a resident shard does not have.
+    `shard_regime()` in the descriptor module is the single placement rule for validate() and dispatch.
+  - Native fallback removed: the public `g6_copy` is the strict entry point; `FALLBACK_CALLS`,
+    `_prefer_native` and every `ttnn.copy` call are gone. `NATIVE_FALLBACK = False` stays as an inert
+    attribute only because the read-only golden conftest (`eval/golden_tests/g6_copy/conftest.py`) saves
+    and restores it around every test (deleting it would error every golden test at fixture setup);
+    nothing reads it. The unit-test conftest's fallback fixture was removed.
+  - The refinement text also asks to widen the golden suite; `eval/golden_tests/` is read-only to this
+    agent, so the new call forms are pinned in the unit test instead (proposal for a human: add the
+    uint16 / fp8_e4m3 / int TILE / L1-sharded forms to feature_spec.py TARGET and LOOSE_CASES).
+  - Still refused (no ttnn test makes these calls): DRAM-sharded or ND-sharded sources, mixed placement
+    pairs other than L1 height-sharded -> interleaved (e.g. DRAM interleaved -> L1 interleaved), rank 5.
+- Accuracy achieved: bit-exact on every replayed ttnn.copy call (38/38 forms: the 27 refusals of
+  ttnn_unit_test_refusals.md plus the 11 previously accepted), compared with ttnn.copy run on the same source:
+  values, shape, padded shape, dtype, layout, memory config.
+- Golden test progress: targeted slice 9/9 (uint32, bfloat8_b, (16,12,128,128) fp32); the production path is
+  unchanged. Unit suite 393/393.
+- Perf: the DRAM-interleaved production path is byte-identical (same kernels, same plan, same CT args), so no
+  production case moved; nothing ties or loses that did not before. The new sharded paths cover cells of at most
+  32 tiles (ttnn's tests), below the perf-measurement floor.
+- Issues encountered: the golden conftest's NATIVE_FALLBACK dependency (see above).
+- Tests added: `tests/ttnn/unit_tests/operations/g6_copy/test_g6_copy_ttnn_calls.py` (every call form of
+  ttnn's test_copy.py on g6_copy vs ttnn.copy, plus a multi-shard height-sharded TILE -> DRAM case and an
+  L1-interleaved copy).

@@ -197,7 +197,7 @@ ablation: DRAM. Reads alone take 32.9 µs (382 GB/s), writes alone 43.6 µs (289
 DRAM efficiency (NoC1 write-run size / write-ack batching, read vs write bank phase ordering); not done because
 neither lever in scope touched the binding write half.
 
-### [ ] Refinement 4 — g6_copy answers every ttnn.copy call itself (no native fallback)
+### [x] Refinement 4 — g6_copy answers every ttnn.copy call itself (no native fallback)
 
 **Type**: feature
 

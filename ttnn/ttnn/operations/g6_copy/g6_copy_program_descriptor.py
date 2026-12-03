@@ -267,9 +267,8 @@ def _num_dram_banks(device):
 def _plan_for(tensor):
     grid = tensor.device().compute_with_storage_grid_size()
     device = tensor.device()
-    return _plan(
-        grid, tensor.buffer_num_pages(), tensor.buffer_aligned_page_size(), _num_dram_banks(device), _bank_rows(device)
-    )
+    bank_rows = _bank_rows(device) if _is_dram_interleaved(tensor.memory_config()) else None
+    return _plan(grid, tensor.buffer_num_pages(), tensor.buffer_aligned_page_size(), _num_dram_banks(device), bank_rows)
 
 
 def describe_plan(input_tensor):
@@ -387,8 +386,111 @@ _WRITER_INDEX = 1
 _DESCRIPTOR_CACHE = {}
 
 
+# ---------------------------------------------------------------------------
+# Sharded source (Refinement 4): the shard is already in its core's L1, consumed in place.
+# ---------------------------------------------------------------------------
+
+SHARD_KERNEL = "g6_copy_shard.cpp"
+CB_SOURCE_SHARD = 0
+CB_DESTINATION_SHARD = 1
+_DST_LOCAL_SHARD = 0
+_DST_PAGES = 1
+# RISCs that split one shard's pages (NCRISC on NoC0, BRISC on NoC1); 1 keeps the copy on NCRISC.
+SHARD_SPLIT_RISCS = 2
+
+
+def _is_dram_interleaved(memory_config):
+    return (
+        memory_config.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+        and memory_config.buffer_type == ttnn.BufferType.DRAM
+    )
+
+
+def shard_regime(input_tensor, output_tensor):
+    """None for an interleaved source (page_copy), else the shard plan: 'shard_local' when the
+    destination has the source's memory config, 'shard_to_pages' for a height-sharded source into an
+    interleaved destination. The single source of the placement rule for validate() and the dispatch."""
+    in_mc, out_mc = input_tensor.memory_config(), output_tensor.memory_config()
+    if not in_mc.is_sharded():
+        return None
+    if in_mc.buffer_type != ttnn.BufferType.L1 or in_mc.shard_spec is None:
+        raise ValueError(f"g6_copy: a sharded source must be legacy L1 sharded, got {in_mc}")
+    if in_mc == out_mc:
+        return "shard_local"
+    if in_mc.memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED and not out_mc.is_sharded():
+        if input_tensor.buffer_page_size() != output_tensor.buffer_page_size():
+            raise ValueError("g6_copy: source and destination page sizes differ")
+        return "shard_to_pages"
+    raise ValueError(f"g6_copy: memory configs differ: input {in_mc}, output {out_mc}")
+
+
+def _split_pages(num_pages, parts):
+    return _split(num_pages, max(1, parts))
+
+
+def _build_shard(input_tensor, output_tensor, regime):
+    in_mc = input_tensor.memory_config()
+    shard_spec = in_mc.shard_spec
+    cb_source = ttnn.cb_descriptor_from_sharded_tensor(CB_SOURCE_SHARD, input_tensor)
+    cbs = [cb_source]
+    page_stride = input_tensor.buffer_aligned_page_size()
+    shard_pages = cb_source.total_size // page_stride
+    row_wise = shard_spec.orientation == ttnn.ShardOrientation.ROW_MAJOR
+    cores = ttnn.corerange_to_cores(shard_spec.grid, None, row_wise)
+    tensor_pages = input_tensor.buffer_num_pages()
+
+    if regime == "shard_local":
+        cbs.append(ttnn.cb_descriptor_from_sharded_tensor(CB_DESTINATION_SHARD, output_tensor))
+        dst_mode = _DST_LOCAL_SHARD
+    else:
+        dst_mode = _DST_PAGES
+
+    per_riscv = [ttnn.RuntimeArgs() for _ in range(SHARD_SPLIT_RISCS)]
+    for shard_idx, core in enumerate(cores):
+        if dst_mode == _DST_LOCAL_SHARD:
+            # The whole shard slot, padding included: both buffers hold the same layout at the same place.
+            core_first, core_pages = 0, shard_pages
+        else:
+            core_first = min(shard_idx * shard_pages, tensor_pages)
+            core_pages = min(shard_pages, tensor_pages - core_first)
+        for r, (slot, n) in enumerate(_split_pages(core_pages, SHARD_SPLIT_RISCS)):
+            if dst_mode == _DST_LOCAL_SHARD:
+                per_riscv[r][core.x][core.y] = [slot * page_stride, n * page_stride]
+            else:
+                per_riscv[r][core.x][core.y] = [slot, core_first + slot, n]
+
+    accessor_args = ttnn.TensorAccessorArgs(output_tensor)
+    if len(accessor_args.get_common_runtime_args()) != 0:
+        raise RuntimeError("g6_copy: the tensor accessor needs common RT args, which collide with the op's")
+    compile_time_args = [
+        dst_mode,
+        CB_SOURCE_SHARD,
+        CB_DESTINATION_SHARD,
+        page_stride,
+        output_tensor.buffer_page_size(),
+        *accessor_args.get_compile_time_args(),
+    ]
+    configs = [ttnn.ReaderConfigDescriptor(), ttnn.WriterConfigDescriptor()][:SHARD_SPLIT_RISCS]
+    kernels = [
+        ttnn.KernelDescriptor(
+            kernel_source=str(KERNEL_DIR / SHARD_KERNEL),
+            core_ranges=shard_spec.grid,
+            compile_time_args=compile_time_args,
+            runtime_args=rt,
+            common_runtime_args=[output_tensor.buffer_address()],
+            config=config,
+        )
+        for rt, config in zip(per_riscv, configs)
+    ]
+    return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+
+
 def get_program_descriptor(input_tensor, output_tensor):
-    """The cached descriptor for this call, with this call's two buffer addresses patched in (BB-07)."""
+    """The cached descriptor for this call, with this call's two buffer addresses patched in (BB-07).
+    A sharded source builds its descriptor per call: its CBs are backed on this call's buffers."""
+    regime = shard_regime(input_tensor, output_tensor)
+    if regime is not None:
+        return _build_shard(input_tensor, output_tensor, regime)
     device = input_tensor.device()
     grid = device.compute_with_storage_grid_size()
     key = (
@@ -397,6 +499,7 @@ def get_program_descriptor(input_tensor, output_tensor):
         tuple(input_tensor.shape),
         input_tensor.dtype,
         input_tensor.layout,
+        input_tensor.memory_config().buffer_type,
         input_tensor.buffer_num_pages(),
         input_tensor.buffer_aligned_page_size(),
         L1_BUDGET_BYTES,
@@ -417,7 +520,8 @@ def get_program_descriptor(input_tensor, output_tensor):
             input_tensor.buffer_num_pages(),
             input_tensor.buffer_aligned_page_size(),
             _num_dram_banks(device),
-            _bank_rows(device),
+            # The bank-row placement is a DRAM-bank map; an L1-interleaved copy takes the flat split.
+            _bank_rows(device) if _is_dram_interleaved(input_tensor.memory_config()) else None,
         )
         descriptor = _build(input_tensor, output_tensor, plan)
         _DESCRIPTOR_CACHE[key] = descriptor
