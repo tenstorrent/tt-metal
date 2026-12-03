@@ -192,6 +192,7 @@ class _HostBook:
                 if x is not None and hasattr(x, "version"):
                     self._vbefore[(src, a)] = int(x.version)
         self._st, self._layers = st, list(layers)
+        self.slot_state = st  # (kept after stop(): the slot this chunk's capture baked; _ptrace_chunk's guard)
 
     def _wrap(self, obj, name, layer, rn):
         orig = getattr(obj, name)
@@ -371,7 +372,7 @@ class DS41PrefillRuntime:
             self.ptrace_why["no trace"] = self.ptrace_why.get("no trace", 0) + 1
             return False
         book = self._ptrace_books.get(key)
-        if book is not None and book._st is not st:  # (a capture bakes its slot's slab / window buffers: §11)
+        if book is not None and book.slot_state is not st:  # (a capture bakes its slot's slab / window buffers: §11)
             self.ptrace_why["trace of another slot"] = self.ptrace_why.get("trace of another slot", 0) + 1
             return False
         host = ttnn.from_torch(

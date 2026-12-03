@@ -882,8 +882,15 @@ def test_resume_at_h_keeps_the_start_and_zone_flag_needs_part_b(env, monkeypatch
         be.chunk(1, t, h, n, CH, True, None, False)
     be.carry_restored(1, "B", h, list(range(20, NL)))
     assert r.carry_b == h
+    p.runtime.ptraces = (
+        pt
+    ) = object()  # (traces on: the resumed request's first chunks run eager, the set restored after)
+    seen_pt = []
+    orig = p.runtime.prefill_chunk
+    p.runtime.prefill_chunk = lambda *a, **k: (seen_pt.append(p.runtime.ptraces), orig(*a, **k))[1]
     be.chunk(1, t, h, n, CH, True, None, False)
     assert p.runtime.calls[-1]["lo"] == h and p.runtime.calls[-1]["last"] is None
+    assert seen_pt == [None] and p.runtime.ptraces is pt and be.stats["resume_eager_chunks"] == 1
     assert be.first([1], False)[1][0] == 1000 + n % 997
 
 

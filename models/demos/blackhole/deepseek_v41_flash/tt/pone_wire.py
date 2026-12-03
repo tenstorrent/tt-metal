@@ -491,6 +491,17 @@ class PoneBackend:
         if no_snap:
             self.p.model._snapshot = _no_snapshot
             self.stats["snap_skipped_chunks"] = self.stats.get("snap_skipped_chunks", 0) + 1
+        # (a resumed request's chunk at h and the one after it run EAGER, PONE_WIRE_RESUME_EAGER_CHUNKS (default 2): each layer's window
+        # carry class at a resume (masked carry / rtail_end) is a host choice a capture would bake in; until perf-trace keys it)
+        pt_off = (
+            r.start > 0
+            and r.chunks < int(os.environ.get("PONE_WIRE_RESUME_EAGER_CHUNKS", "2"))
+            and getattr(rt, "ptraces", None) is not None
+        )
+        pt_saved = rt.ptraces if pt_off else None
+        if pt_off:
+            rt.ptraces = None
+            self.stats["resume_eager_chunks"] = self.stats.get("resume_eager_chunks", 0) + 1
         try:
             self.store.chunk(lo, hi, self.csize)
             inp = self._input(ids, lo, hi)
@@ -513,6 +524,8 @@ class PoneBackend:
             self._drop_last_out()
             raise
         finally:
+            if pt_off:
+                rt.ptraces = pt_saved
             if no_snap:
                 self.p.model.__dict__.pop("_snapshot", None)
             if inp is not None:
