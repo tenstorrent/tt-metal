@@ -116,3 +116,17 @@ All times PST (logs print UTC; PST = UTC - 8 h). Run 4370 (`tt-project/state/run
 - Wall time for the sizing line so far: first run 6257 s to forward 23 (plus about 240 s of the lost forward),
   second start from 22:40:31 PST.
 - Next steps: the list above (1-7), run dir 4394 for the logs; the hand-off goes to the waking run's own run dir.
+
+## State at 00:12 PST 2026-12-03 (hand-off of run 4419: waiting, nothing changed in the plan)
+
+- Run 4419 was woken at 00:08 PST while the probe still said not yet. Cause, from `tt-project/state/logs/daemon.log`:
+  `task 1188 wake gate: wake (event: its probe's answer changed since the gate's last skip)`: `wake1188b.sh` printed
+  the forward count, so its line changed with every forward. The wait's probe is now `wake1188c.sh` (same test, a
+  constant waiting line). Do not use `wake1188.sh` or `wake1188b.sh`.
+- Reference: 40 of 49 forwards kept at 00:05:51 PST (5120 s into the second start); the last four forwards took
+  373-513 s (other CPU runs share cores 16-23), 75.6 GB steady, 112.8 GB peak, 270-277 GB available, no second
+  floor stop. Likely end of the reference about 01:05 PST, `after1188` (table, VBench lines) about 01:20 PST;
+  conservative 01:50 PST.
+- The coordinator's 23:47 PST state entry for the urgent LightX2V orders says CPU chains run on (#1194, #1188):
+  nothing of this task was paused. No device job is left to submit (job 345 is done).
+- Next steps: the list above (1-7), run dir 4394 for the logs.
