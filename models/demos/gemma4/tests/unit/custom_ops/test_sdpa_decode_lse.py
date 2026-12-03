@@ -52,7 +52,12 @@ import ttnn
 from models.demos.gemma4.custom_ops.sdpa_decode_lse import SdpaDecodeLse
 from models.demos.gemma4.custom_ops.sdpa_decode_lse import planner as P
 from models.demos.gemma4.custom_ops.sdpa_prefill_splitk.op import SdpaPrefillSplitK
-from models.demos.gemma4.tt.attention.prefill import _lse_column, pair_prefill_contribution, pair_prefill_k_chunk
+from models.demos.gemma4.tt.attention.prefill import (
+    PAIR_PREFILL_Q_CHUNK,
+    _lse_column,
+    pair_prefill_contribution,
+    pair_prefill_k_chunk,
+)
 
 SINGLE_CHIP = [pytest.param(1, {"fabric_config": ttnn.FabricConfig.DISABLED}, id="single-chip")]
 # the pair: one (1, 2) mesh, fabric as test_factory.parametrize_mesh_with_fabric opens multi-chip meshes (the op
@@ -630,7 +635,8 @@ def test_sdpa_decode_lse_pair_merge_matches_full(mesh_device, device_params, B, 
             0,
             num_kv_heads=1,
             block_size=BLOCK,
-            k_chunk_size=pair_prefill_k_chunk(128, BLOCK),
+            q_chunk_size=PAIR_PREFILL_Q_CHUNK,
+            k_chunk_size=pair_prefill_k_chunk(128, BLOCK, q_chunk=PAIR_PREFILL_Q_CHUNK),  # the served causal call
             compute_kernel_config=pf_ckc,
             splits=1,
             merge=False,

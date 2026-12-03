@@ -1236,9 +1236,10 @@ def pair_prefill_k_chunk(tokens: int, page: int, q_chunk: int | None = None) -> 
     pages: ``GEMMA4_KV_PAIR_PREFILL_KCHUNK`` (default 128) when it is a multiple of ``page`` that divides ``tokens``
     and, for a causal call, its ``q_chunk`` (the op's causal rule), else one page. A K chunk may span pages: the prefix
     call reads the pages through the table, unmasked, and the causal own-chunk call reads the chunk's contiguous keys.
-    A 128-token chunk halves the per-chunk softmax / rescale work of 64-token pages. One BH chip, 8 Q heads x 4096
-    rows, head_dim 512, bfp8 K/V, HiFi4: 32K keys 35.5 -> 33.0 ms, 64K keys 71.9 -> 63.2 ms; the 4096-key causal
-    own-chunk call 4.39 -> 3.72 ms (torch PCC 0.99994 -> 0.99996). Read at call time; ``64``: one page per K chunk."""
+    A 128-token chunk halves the K-chunk steps (and their softmax rescales) of 64-token pages. One BH chip, 8 Q heads
+    x 4096 rows, head_dim 512, bfp8 K/V, HiFi4: the prefix call over 32K keys 35.5 -> 33.0 ms (torch PCC 0.99994 ->
+    0.99996), over 64K keys 71.9 -> 63.2 ms; the 4096-key causal own-chunk call 4.39 -> 3.72 ms (torch PCC 0.999991 ->
+    0.999995). Read at call time; ``64``: one page per K chunk."""
     want = int(os.environ.get(PAIR_PREFILL_KCHUNK_ENV, "128"))
     if want > 0 and want % page == 0 and tokens % want == 0 and (q_chunk is None or q_chunk % want == 0):
         return want

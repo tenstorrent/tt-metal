@@ -697,6 +697,16 @@ def test_experts_local_routed_skewed(mesh_device, reset_seeds, request, monkeypa
     tt_out_torch = ttnn.to_torch(ttnn.get_device_tensors(tt_output)[0]).reshape(-1, H).float()[:seq_len]
     passing, pcc_msg = compare_tensors(tt_out_torch, ref_output, pcc_threshold=0.99)
     assert passing, f"local routed experts (skewed) PCC too low: {pcc_msg}"
+    # sequence-parallel prefill defers the TP all-reduce: the call returns each chip's partial, whose sum over the
+    # chips is the full path's output (the reduce-scatter over rows sums the same partials)
+    from models.demos.gemma4.tt.ccl import deferred_tp_reduce
+
+    assert tt_experts.tp_partial_prefill(x_tt)
+    with deferred_tp_reduce():
+        partial = tt_experts(x_tt, (values_tt, idx_tt))
+    summed = sum(ttnn.to_torch(t).reshape(-1, H).float()[:seq_len] for t in ttnn.get_device_tensors(partial))
+    passing, pcc_msg = compare_tensors(summed, tt_out_torch, pcc_threshold=0.9999)
+    assert passing, f"deferred partials summed vs the full path: {pcc_msg}"
 
 
 @skip_if_not_moe
