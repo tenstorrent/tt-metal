@@ -1,0 +1,2 @@
+T1227 check ok: lxd on 51a4e808fa4cca47283d69986316456cc35e3467, build e73131f2687c957020102f8e93ead747e17b0cb2, plan a-d,pa-d,x2a-d,a-s,fa-d, optional pa-s, adapter /home/smarton/models/lightx2v-h3-turbo/minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16.safetensors, load switches H3_SOL_ATTN=1 MINIMAX_H3_LOWRES_STEPS=0 
+[chain] 2026-12-03 13:31:02 lxd.1: submitted job 426
