@@ -9,10 +9,20 @@ No code lands from this task (renders, measures, notes only).
   sha256 3cdc22c3e0a1...; STATE.txt rewritten after each job by state1216.sh; d-rows.txt/json; clips/).
 - Data folder: /home/smarton/fasth3/data/t1216 (machine change 7147, undo `rm -rf` of it): tree copy of ltx-rt
   51a4e808fa4c, link folders to the converted weights, kernel cache copied from task #1203's, out/hfhc/ the clips.
-- Chain: `ttp detach hfchain` in run 4447 -> chain1216.sh hfc hfhc <plan k1..k8> - 6 (at most 6 jobs, cap 6).
-  State hfc.state, results hfc.results, job ids hfc.ran, log hfc.log.
-- Jobs: 396 submitted 02:34 PST 12-03 (first submit try was refused: the copied submit script had lost its
-  executable bit; fixed, the chain's own retry submitted it).
+- Chain: `ttp detach hfchain2` in run 4451 -> chain1216.sh hfc hfhc <plan k1..k8> - 6 (at most 6 jobs, cap 6; the
+  first launch was `hfchain` in run 4447, ended with job 396's failure). State hfc.state, results hfc.results, job
+  ids hfc.ran, log hfc.log; the detached log is state/runs/4451/hfchain2.log, its end marker hfchain2.rc.
+- Jobs (box-minutes = runtime on the device):
+  - 396: submitted 02:34 PST 12-03 (first submit try was refused: the copied submit script had lost its executable
+    bit; fixed, the chain's own retry submitted it). Waited 1227 s in line, ran 20.8 s, failed (exit 6) before the
+    model load. First error line of /var/log/tt-device-broker/2026-12-03_103419_396.log:
+    `ValueError: bucket_ladder rungs (121620,) are not multiples of sp_factor * TILE = 256` (pipeline_minimax_h3.py:437,
+    from create_pipeline). Cause: this task's own typo in drive_t1216.py's bucket list (121620 for task #1203's
+    120320). Fixed 02:57 PST (commit 3b8ee6c52c2a); the 45 sizes checked: all multiples of 256, ascending. No clip.
+    0.3 box-minutes.
+  - 403: submitted 02:59 PST 12-03 as hfc.2, in line behind task #1205's job 397 (running) and job 401 (another
+    project). A 10 s start-frame clip should log `packed sequence ... -> bucket 76800`.
+- Count so far: 2 of 6 jobs, 0.3 of 45 box-minutes.
 
 ## Settings (W)
 - Leaf: the merged HyperFlow v1.0 leaf `transformer_resident_adaln_minimax_h3_hyperflow_8step_v1.0_9297f4505bfd_x1.0`
