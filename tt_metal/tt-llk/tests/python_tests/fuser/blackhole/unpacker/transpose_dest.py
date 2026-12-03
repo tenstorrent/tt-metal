@@ -15,6 +15,26 @@ class TransposeDestUnpacker(UnpackerA):
 
     golden_fn = staticmethod(unpack_transpose_dest_golden)
 
+    def perf_set_valid(
+        self,
+        operation: L1Operation,
+        config: GlobalConfig,
+        compute_unit: FpuNode,
+        block: BlockData,
+    ) -> str:
+        # Transpose-dest has no SrcA/SrcB input of its own (in0 is None): each tile's
+        # dummy-valid call in unpack() publishes one SrcA and one SrcB pulse.
+        return "_perf_unpack_loop_set_valid<true, true>(1);\n"
+
+    def perf_clear_valid(
+        self,
+        operation: L1Operation,
+        config: GlobalConfig,
+        compute_unit: FpuNode,
+        block: BlockData,
+    ) -> str:
+        return "_perf_math_loop_clear_valid<true, true>(1);\n"
+
     def init(
         self,
         operation: L1Operation,
