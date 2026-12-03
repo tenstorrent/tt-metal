@@ -52,6 +52,22 @@ Rewritten 23:20 PST 2026-12-02 at the hand-off of run 4412 (first written in run
   project's) ends; t1200's job 417 is ahead in the line. Step 0 below is done: go on from step 1 when
   `ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/4476/stage2b-1187.rc` passes.
 
+## Run 4495, 05:55-06:1x PST 12-03: yield for message id 2779, job 424 ended, measure and score run
+
+- The spec's newest Update (yield blx04 to the LCM order, message id 2779): until
+  `/home/smarton/fasth3/private/urgent-2779-rows-out` exists, no new blx04 job. Job 424 (arm bx) was already
+  running, so it finished (rule 1); nothing of ours was queued; no chain can submit more. `update:` note posted.
+- All eight jobs are used: 330, 331, 332, 341, 355, 359, 419 (bf, 229.2 s), 424 (bx, 306.5 s) = 8 of 8 jobs,
+  43.9 of 60 box-minutes. Job 364 was cancelled in the line and never ran. NO further blx04 job in this task.
+- Index rows checked (seed 44, start noise `3cf73970d8b8d41b`/`2661cf4b2d127018` on every arm):
+  bq job 359 QKV HiFi4 only, latent `a548f46891572aec`, 2.40 s a forward;
+  bf job 419 FF up HiFi4 only, latent `569b5837a756a761`, 2.45 s a forward;
+  bx job 424 SDPA HiFi4 only, latent `8e57b96f9f58d7c6`, 3.29 s a forward.
+- The weight leaf `.../t1187/dit_cache/minimax-h3/comfy_pruned_s3_40225724328_resident_adaln` (39 G) is REMOVED
+  (06:00 PST). No raw frames exist under the data folder (`out/s3*` holds logs and small records, 115 M).
+- `stage2b-1187` (pid 3278918) went on to the measure at 05:57 PST, then the score (bq, bf, bx; about 4 minutes a
+  clip) and `STAGE2 done:`. Step 1 below is done; step 5's leaf is done.
+
 ## Next steps, in order
 
 0. Once the probe passes (a light wake): from the project root
