@@ -529,6 +529,7 @@ class ColParallelLinear(Module):
                     mesh_axis=parallel_config.tensor_parallel.mesh_axis,
                     use_hyperparams=True,
                     use_persistent_buffer=use_persistent_buffer and persistent_buffer_rows is None,
+                    hyperparam_rows=persistent_buffer_rows,
                 )
 
             if self.chunks is not None:
