@@ -65,7 +65,7 @@ import torch
 
 import ttnn
 
-from . import ccl, cores, history_gather, host_alloc, index_keys
+from . import ccl, chunk_scalars, cores, history_gather, host_alloc, index_keys
 from . import mm_configs as mm
 from .ccl import dealloc
 from .common import DRAM, SP_AXIS, TP_AXIS, attn_compute_config, bf16_activations, cast, tp_sum
@@ -695,6 +695,13 @@ class TtServedRows:
 
     def _put_into(self, target: CacheSlab, slab: ttnn.Tensor, start: int, end: int) -> None:
         args = dict(layer_idx=target.row, num_layers=target.layers, cluster_axis=SP_AXIS, tp_axis=self.tp_axis)
+        meta = chunk_scalars.upkv_scalars(self.mesh, target.slot, self.ratio, start, end)
+        if meta is not None:  # pone perf-trace (PONE_P_TRACE=1): slot / start / valid end as persistent device scalars
+            slot, kv, valid = meta
+            ttnn.bringup.update_padded_kv_cache(
+                target.tensor, slab, slot, kv, valid_global=valid, **args, max_grid=max_grid()
+            )
+            return
         if self.ratio == 1:
             ttnn.bringup.update_padded_kv_cache(
                 target.tensor,

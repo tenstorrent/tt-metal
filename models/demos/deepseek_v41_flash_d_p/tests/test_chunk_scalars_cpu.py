@@ -151,3 +151,26 @@ def test_chunk_scalars_allocation_and_writes(monkeypatch, expect_error):
     with expect_error(ValueError, "a value outside uint32"):
         cs.write_words([0] * 63 + [1 << 32])
     CS._BY_MESH.clear()
+
+
+def test_upkv_scalars_values_match_the_deviceScalars_path(monkeypatch):
+    """compressor._put_into's metadata values: DeviceScalars (start // 32) x (32 // r) and ceil32(end) / 32 x (32 // r)"""
+    log = []
+    monkeypatch.setitem(sys.modules, "ttnn", _fake_ttnn(log))
+    monkeypatch.setenv("PONE_P_TRACE", "1")
+    mesh = object()
+    CS._BY_MESH.clear()
+    cs = CS.instance(mesh)
+    assert CS.upkv_scalars(mesh, 3, 2, 10240, 15360) is None  # (no chunk context yet: host path)
+    cs.begin_chunk(10240, 5120, end=14000)
+    assert CS.upkv_scalars(mesh, 3, 2, 10240, 15360) is None  # (another end: host path)
+    for r in (1, 2, 4):
+        slot, kv, valid = CS.upkv_scalars(mesh, 3, r, 10240, 14000)
+        assert slot.value == [3]
+        step = 32 // r
+        assert kv.value == [(10240 // 32) * step if r > 1 else 10240]
+        assert valid.value == [(-(-14000 // 32)) * step if r > 1 else 14000]
+    cs.begin_chunk(15360, 5120)  # (the next chunk rewrites every declared scalar)
+    slot, kv, valid = CS.upkv_scalars(mesh, 3, 2, 15360, 20480)
+    assert kv.value == [7680] and valid.value == [10240] and slot.value == [3]
+    CS._BY_MESH.clear()

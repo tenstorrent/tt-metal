@@ -126,6 +126,25 @@ def ix_bsel_blocks(ratio: int, capacity: int, chunk: int, block: int):
     return lambda c: kv(c) // int(block)
 
 
+def upkv_scalars(mesh, slot: int, ratio: int, start: int, end: int):
+    """update_padded_kv_cache's per-element-tensor form (pone perf-trace, PONE_P_TRACE=1): (slot, kv_actual_global,
+    valid_global) as persistent [1, 1] scalars in the cache's row units (start / ratio, ceil32(end) / ratio: what the
+    DeviceScalars path sliced; ratio 1: start, end), or None (off, or the chunk scalars do not hold this (start, end):
+    the caller keeps its host-scalar path). Declared at the first call (warm-up, before any capture)."""
+    cs = instance(mesh)
+    if cs is None or cs.ctx is None or cs.ctx["start"] != int(start) or cs.ctx["end"] != int(end) or start % 32:
+        return None
+    r = int(ratio)
+    slot_t = cs.declare(("const", int(slot)), lambda c, v=int(slot): v)
+    if r == 1:
+        kv = cs.declare(("upkv_start", 1), lambda c: c["start"])
+        valid = cs.declare(("upkv_end", 1), lambda c: c["end"])
+    else:
+        kv = cs.declare(("upkv_start", r), lambda c, r=r: c["start"] // r)
+        valid = cs.declare(("upkv_end", r), lambda c, r=r: _ceil32(c["end"]) // r)
+    return slot_t, kv, valid
+
+
 class ChunkScalars:
     """the device side of one mesh: ``table`` + named [1, 1] scalars (allocated at load, written by ``begin_chunk``)"""
 
