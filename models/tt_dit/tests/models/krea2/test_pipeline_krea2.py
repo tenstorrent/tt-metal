@@ -34,8 +34,8 @@ PROMPT = (
     "A tiny, russet-brown harvest mouse clings to a slender diagonal branch amid vibrant green lobed leaves "
     "and small round buds."
 )
-# A few points below the reference model's own score on PROMPT: 35.24 (CPU reference sample(), same seed).
-CLIP_FLOOR = 32.0
+# Reference scores on PROMPT, same seed and noise: CPU bf16 35.24, CPU fp32 33.73; TT scores 33.93, same image on reruns.
+CLIP_FLOOR = 33.0
 
 
 # A first run that builds the weight cache may need longer (KREA2_TEST_TIMEOUT, seconds).
