@@ -496,6 +496,8 @@ def test_store_api_slab_default_publishes_nothing(fk, monkeypatch):
     s.chunk(0, 64, 1024)
     out = s.finish()
     assert out["key_writes"] == 1 and out["chunks"] == 1 and s.binding is None
+    s.bind(3, 1, 0, 4096)  # (stats are per request)
+    assert s.finish()["key_writes"] == 0
     for f in ("kv_view", "key_view"):
         with pytest.raises(NotImplementedError, match="TODO\\(D1"):
             getattr(s, f)(2, 0, 64)

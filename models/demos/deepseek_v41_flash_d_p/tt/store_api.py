@@ -82,8 +82,11 @@ class Store:
         self.stats["chunks"] += 1
 
     def finish(self) -> dict:
+        """-> this request's stats (the counters restart at the next bind)."""
         b = self._bound()
         out = dict(self.stats, user=b.user, total=b.total)
+        for k, v in self.stats.items():
+            self.stats[k] = type(v)(0)
         self.binding = None
         return out
 

@@ -487,7 +487,6 @@ class PagedPStore(Store):
         self._pages = None
         for k in ("host_ms_chunk", "host_ms_latents", "host_ms_keys", "host_ms_carry"):
             out[k] = round(out[k], 2)
-            self.stats[k] = 0.0
         return out
 
     def free(self):
