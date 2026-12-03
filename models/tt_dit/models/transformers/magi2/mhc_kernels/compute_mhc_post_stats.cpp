@@ -50,6 +50,11 @@ constexpr uint32_t BF16 = static_cast<uint32_t>(DataFormat::Float16_b);
 constexpr uint32_t ONE = 0x3F800000u;
 constexpr uint32_t D_ACC = 0, D_X = 1;
 constexpr uint32_t D_COEF = 1, D_OPND = 2;
+}  // namespace
+// (file scope: inside kernel_main the anonymous-namespace F32 / BF16 names failed to parse as template arguments)
+constexpr uint32_t TC_F32 = static_cast<uint32_t>(DataFormat::Float32);
+constexpr uint32_t TC_BF16 = static_cast<uint32_t>(DataFormat::Float16_b);
+namespace {
 #if MHC_PAIR
 static_assert(N == 4, "MHC_PAIR: 4 streams (8 dest slots)");
 constexpr uint32_t P_X = 0, P_Y = 4, P_C = 5, P_ACC = 6;
@@ -131,9 +136,9 @@ void kernel_main() {
             MATH((SFPU_UNARY_INIT(unused)));
             MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
                 DST_SYNC_MODE, DST_ACCUM_MODE, magi_post_v2_mix, 0, VectorMode::RC_custom)));
-            typecast_tile_init<F32, BF16>();
+            typecast_tile_init<TC_F32, TC_BF16>();
             for (uint32_t o = 0; o < N; ++o) {
-                typecast_tile<F32, BF16>(o);
+                typecast_tile<TC_F32, TC_BF16>(o);
             }
             tile_regs_commit();
             tile_regs_wait();
@@ -195,8 +200,8 @@ void kernel_main() {
                     copy_tile(CB_BCAST, N_COMB + o, P_C);
                     addcmul_tile_init();
                     addcmul_tile<DataFormat::Float32>(acc, P_C, P_Y, acc, ONE);
-                    typecast_tile_init<F32, BF16>();
-                    typecast_tile<F32, BF16>(acc);
+                    typecast_tile_init<TC_F32, TC_BF16>();
+                    typecast_tile<TC_F32, TC_BF16>(acc);
                 }
                 tile_regs_commit();
                 tile_regs_wait();
