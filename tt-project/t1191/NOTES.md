@@ -60,32 +60,61 @@ on), 0.369, 0.275 (to_qkv alone), 0.358, 0.266 (four off); to_qkv alone vs four 
 four off vs four on -28% / -26%, detail +11% / +10%, +0.490 s a forward; to_qkv alone reaches 92% / 90%. By
 RULE-SEED42.txt's line seed 44 is HOLDS.
 
-## Jobs
+## Jobs (all three ended clean, exit 0; nothing was stopped or withdrawn)
 
-| chain | blx04 job | submitted (PST) | state | load_switches line |
-| ----- | --------- | --------------- | ----- | ------------------ |
-| a     | 344       | 12-02 20:37     | in line (6th) | (from the job log when it ran) |
-| b     | -         | after a ends    |       |                    |
-| c     | -         | after b ends    |       |                    |
+| chain | blx04 job | submitted (PST) | ended (PST) | load_switches line (job log, line 29) |
+| ----- | --------- | --------------- | ----------- | ------------------------------------- |
+| a     | 344       | 12-02 20:37     | 21:32       | `H3_SOL_ATTN=0 MINIMAX_H3_LOWRES_STEPS=0` |
+| b     | 353       | 12-02 21:33     | 22:02       | `H3_SOL_ATTN=0 MINIMAX_H3_AGMM_MODE=balanced MINIMAX_H3_FF_UP_MM_FIDELITY=lofi MINIMAX_H3_LOWRES_STEPS=0 MINIMAX_H3_QKV_MM_FIDELITY=hifi2 MINIMAX_H3_SDPA_MM_FIDELITY=lofi` |
+| c     | 358       | 12-02 22:02     | 23:02       | `H3_SOL_ATTN=0 MINIMAX_H3_AGMM_MODE=accurate MINIMAX_H3_FF_UP_MM_FIDELITY=hifi2 MINIMAX_H3_LOWRES_STEPS=0 MINIMAX_H3_QKV_MM_FIDELITY=hifi2 MINIMAX_H3_SDPA_MM_FIDELITY=hifi2` |
 
-Detached from run 4366: `seq` (pid 3208079, log `tt-project/state/runs/4366/seq.log`) and `own` (pid 3208480, log
-`/home/smarton/fasth3/data/t1191/own/own.log` and `tt-project/state/runs/4366/own.log`).
+Job logs: `/var/log/tt-device-broker/2026-12-03_043754_344.log`, `2026-12-03_053328_353.log`,
+`2026-12-03_060240_358.log` (job ids repeat over weeks: the newest log whose LABEL= matches). The clip record's
+`load_env` holds only part of the switches; the proof is the job log's line (`pairs/proof.json`, all three pairs ok).
+All three: tree 9cf21b09f31b, build 637749d9365e, plan ex4s-10-f8-a-s42, weights sha256 3b00e4c4ffc1..., the same
+start noise (video 8373e3a61427c5c3, audio 349daab088c9b032), pattern dddddddd, no low-res forward.
+
+Clips: `/home/smarton/fasth3/private/four-defaults/clips/{v1t,v1t.oq,v1t.b}-ex4s-10-f8-a-s42.mp4`; job records
+`/home/smarton/fasth3/data/t1191/out/{v1t,v1t.oq,v1t.b}/v1t-ex4s-10-f8-a-s42.json`; pairs
+`/home/smarton/fasth3/private/four-defaults/pairs/{v1t-qkv-s42,v1t-s42,v1t-qkv-off-s42}.mp4`, told in the chat by
+`ttp notify` (normal) at 22:04 (v1t-qkv-s42) and 23:06 PST (the other two).
+
+Detached from run 4366: `seq` (pid 3208079) and `own` (pid 3208480), both ended (0).
+
+## Result (run 4405)
+
+to_qkv at hifi2 alone does NOT hold its static-region gain on ErosMax 8 at seed 42: NO GAIN by RULE-SEED42.txt. No
+harm. The two seeds do not agree. No further seed, switch or model was started.
+
+| seed | arm | static text, leaves | detail f24, f120 | a forward (median s) | job |
+| ---- | --- | ------------------- | ---------------- | -------------------- | --- |
+| 44 | the four on | 0.498, 0.358 | 0.844, 0.910 | 1.808 | 227 |
+| 44 | to_qkv alone | 0.369, 0.275 (-26%, -23%) | 0.845, 0.880 | 1.829 | 237 |
+| 44 | the four off | 0.358, 0.266 (-28%, -26%) | 0.938, 1.002 | 2.298 | 232 |
+| 42 | the four on | 2.687, 0.801 | 0.881, 0.774 | 1.806 | 344 |
+| 42 | to_qkv alone | 2.550, 0.736 (-5%, -8%) | 0.899, 0.779 | 1.825 | 353 |
+| 42 | the four off | 1.949, 0.615 (-28%, -23%) | 1.015, 0.875 | 2.287 | 358 |
+
+- Crops (an AI read stills; nobody watched motion): to_qkv alone looks the same as the four on; the four off draws the
+  hedgehog a little more crisply; no frame-to-frame shimmer seen in any arm. The lines are in `mkreads1191.py`.
+- Camera caveat: seed 44's camera stands still, seed 42's pushes in, so at seed 42 the two windows hold camera motion
+  (2.687 against 0.498 in the four-on arm) and the four off pushes in a little less than the other two arms (PSNR four
+  on against four off 14.4 dB at frame 240). Seed 42 is a weaker test of shimmer than seed 44.
+- Cost from the job records (no timing run): to_qkv alone +0.019 s a forward (seed 44: +0.021), the four off +0.481
+  (+0.490). Reconcile per job (8 x median + first forward over the median + stages = whole clip, residue about 0.10 s
+  outside the section timers) is in TABLE.txt's block "Second seed (task 1191): cost from the job records". Whole-clip
+  seconds (38.8 / 33.6 / 43.3) are single first clips on a loaded host and are not comparable between arms.
+- Not checked: motion by a person, VBench (numbers and crops agree on the deciding pair), other cases or step counts,
+  a still-camera seed besides 44, the measure under camera motion.
+- Note to sulphur: reply in thread 41577993ce1d0c36, filed as `8fc98a2049226003` (text in
+  `/home/smarton/fasth3/data/t1191/tmp/note-sulphur.txt`): both seeds' numbers, no change asked during the freeze.
+- Proposal only (nothing started): after the demo freeze, a third seed whose camera stands still (check the four-on
+  strip first), the same three arms; and the four off as the tree default of v1t, which read a gain on both seeds for
+  +0.48 s a forward.
 
 ## Next step
 
-Wait on `bash tt-project/t1191/probe1191.sh` (exit 0 = a run is needed). On a wake with nothing to read: hand the wait
-back in one step with the same probe. When it passes:
-1. Read `tt-project/state/runs/4366/seq.log`, `a.done b.done c.done`, `*.ran` (job ids), `own/told/*`.
-2. Proof of each arm: `pairs/proof.json` and the `load_switches=` line in `/var/log/tt-device-broker/*_<job>.log`.
-3. Read the stills and crops of each pair (`/home/smarton/fasth3/private/four-defaults/pairs/`), write one line a pair
-   into `mkreads1191.py` (`mine`), the cost/reconcile and not-checked sections into its `sections`; run
-   mkreads1191.py, mkpairs1191.py, `page1191.sh table`; touch `own/read/<pair>` and `own/seen/<what>`.
-4. Cost from the job records only: per-forward median x 8 + stages = clip seconds, residue named.
-5. One note to sulphur as a reply: `ttp note --reply 41577993ce1d0c36 "<text>"` (under 4,000 characters, ends
-   `[Authored by AI]`, seed 42 beside seed 44, no change asked during the demo freeze).
-6. `ttp obligation receipt o423 "<evidence>"`, then the hand-off with `message` and `cells`.
-A failed chain (code in `<chain>.done`): quote the job log's last 20 lines and first error line; a fourth job only for
-a weight-cache leaf rebuild, said in a `ttp note` first.
+None in this task. Its hand-off is `tt-project/state/runs/4405/result.json`.
 
 ## Log
 
@@ -94,3 +123,9 @@ a weight-cache leaf rebuild, said in a `ttp note` first.
 - 20:33 scripts written and dry-checked (see Scripts). 20:37 box checks read-only: blx04 broker up, device not held,
   no live stream, 563 G free on /home, five jobs of other tasks in line; no ledger entry of blx04 is undone by this
   task. 20:37 `seq` and `own` detached; chain a submitted blx04 job 344 (timeout 600 s, preemptable), 6th in line.
+- 21:32 job 344 ended, 22:02 job 353, 23:02 job 358 (chain done 23:03). Pairs told 22:04 and 23:06.
+- Run 4405: all 18 crops and seed 44's strip read; reads and two sections written (`mkreads1191.py`), dry run showed
+  additions only (no line of tasks 1150 or 1168 removed), table and page regenerated; `own/read/<pair>` written.
+- 23:14 coordinator update for user order 2698 (pause research device jobs): nothing of this task was left to stop or
+  withdraw (job 358 had ended at 23:02); no new blx04 job; the rest was CPU-only. Acked with a `ttp note`.
+- Note to sulphur 8fc98a2049226003 sent; receipt on o423, progress on o408 and o379 recorded.
