@@ -147,6 +147,8 @@ def routed_experts(x_rm: ttnn.Tensor, x_row_index: ttnn.Tensor, counts: ttnn.Ten
     d = x_rm.shape[-1]
     inter = dn.shape[0] // groups
     c = cfg() if act is None else {**cfg(), "act": act}
+    if gu.dtype != ttnn.bfloat16 and os.environ.get("MAGI2_LP_EXPK_GRP", "0") != "1":
+        c = {**c, "grp": 0}  # a40 GRP: measured on the lossless path only; low precision keeps its own reads
     nb, mt_max, xrows, wcost, il = gu.shape[-1] // (2 * TILE), c["mt"], c["xrows"], c["wcost"], c["il"]
     fidelity = ttnn.MathFidelity.HiFi4 if fidelity is None else fidelity
     assert x_rm.dtype == ttnn.bfloat16 and x_rm.layout == ttnn.ROW_MAJOR_LAYOUT, (x_rm.dtype, x_rm.layout)
