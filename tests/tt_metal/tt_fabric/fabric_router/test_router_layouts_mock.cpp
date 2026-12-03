@@ -325,14 +325,17 @@ TEST_F(RouterLayoutMockTest, ChannelAllocationArgsMatchLayouts) {
                         EXPECT_TRUE(args.contains(fmt::format("VC{}_DOWNSTREAM_SENDER_NUM_BUFFERS", vc))) << where;
                     }
 
-                    // Per-channel args are emitted for the kernel's own channels only: every index below its count,
-                    // none from the count up to the widest router's.
-                    const auto expect_emitted_per_channel = [&](std::string_view pattern, uint32_t count, size_t max) {
-                        for (size_t c = 0; c < max; ++c) {
+                    // Per-channel args are emitted at every index of the kernel's tables (the router's maximum
+                    // sender count, the fabric's maximum receiver count), padded past its own channels, and none past
+                    // the tables.
+                    const auto expect_emitted_per_channel = [&](std::string_view pattern, size_t count) {
+                        for (size_t c = 0; c <= count; ++c) {
                             const std::string name = fmt::format(fmt::runtime(pattern), c);
                             EXPECT_EQ(args.contains(name), c < count) << where << ": " << name;
                         }
                     };
+                    const size_t max_sender_channels = builder.get_router_shape().max_sender_channels;
+                    ASSERT_LE(kernel_sender_positions, max_sender_channels) << where;
                     for (const std::string_view pattern :
                          {"LOCAL_SENDER_CH_{}_CONN_INFO_ADDR",
                           "IS_SENDER_CHANNEL_{}_SERVICED",
@@ -343,8 +346,7 @@ TEST_F(RouterLayoutMockTest, ChannelAllocationArgsMatchLayouts) {
                           "SENDER_CH_{}_IS_INJECTION",
                           "SENDER_CH_{}_ACK_NOC_ID",
                           "SENDER_CH_{}_ACK_CMD_BUF_ID"}) {
-                        expect_emitted_per_channel(
-                            pattern, kernel_sender_positions, builder_config::num_max_sender_channels);
+                        expect_emitted_per_channel(pattern, max_sender_channels);
                     }
                     for (const std::string_view pattern :
                          {"IS_RECEIVER_CHANNEL_{}_SERVICED",
@@ -356,14 +358,12 @@ TEST_F(RouterLayoutMockTest, ChannelAllocationArgsMatchLayouts) {
                           "RX_CH_{}_COMPLETION_GROUP_SIZE",
                           "RX_CH_{}_NUM_TRIDS",
                           "RX_CH_{}_TRID_START"}) {
-                        expect_emitted_per_channel(
-                            pattern, kernel_receivers, builder_config::num_max_receiver_channels);
+                        expect_emitted_per_channel(pattern, builder_config::num_max_receiver_channels);
                     }
                     // The landing flags exist only on 2D routers (the kernel reads them under FABRIC_2D).
                     expect_emitted_per_channel(
                         "IS_RECEIVER_CHANNEL_{}_INTERMESH_INGRESS",
-                        fabric_context.is_2D_routing_enabled() ? kernel_receivers : 0,
-                        builder_config::num_max_receiver_channels);
+                        fabric_context.is_2D_routing_enabled() ? builder_config::num_max_receiver_channels : 0);
                 }
             }
         }
