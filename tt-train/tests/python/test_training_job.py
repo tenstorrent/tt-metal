@@ -57,7 +57,9 @@ def _provider() -> InMemoryProvider:
     return InMemoryProvider(_examples(8, seed=0), _examples(3, seed=1))
 
 
-def _config(hf_dir, out=None, lora=True, **run) -> dict:
+def _config(hf_dir, out=None, lora=True, fmt=None, **run) -> dict:
+    """A small job; with *out*, checkpoints every 2 steps in *fmt* (by default the adapter of a LoRA run, the model of a
+    full fine-tune)."""
     config = {
         "model": {"name": str(hf_dir), "max_sequence_length": SEQ},
         "data": {"provider": "in_memory", "batch_size": 2},
@@ -67,7 +69,7 @@ def _config(hf_dir, out=None, lora=True, **run) -> dict:
     if lora:
         config["model"]["lora"] = {"r": 4, "alpha": 8, "target_modules": ["q_proj", "v_proj"]}
     if out is not None:
-        config["checkpoint"] = {"output_dir": str(out), "every": 2}
+        config["checkpoint"] = {"output_dir": str(out), "format": fmt or ("peft" if lora else "hf"), "every": 2}
     return config
 
 
@@ -109,6 +111,21 @@ def test_the_config_is_checked_field_by_field(hf_dir, expect_error):
         SFTJobConfig.model_validate({**_config(hf_dir), "model": {"name": str(hf_dir), "max_sequence_length": 50}})
     with expect_error(ValidationError, "learning_rate"):
         SFTJobConfig.model_validate({**_config(hf_dir), "learning_rate": 1e-3})
+
+
+def test_the_checkpoint_format_is_named_and_suits_the_run(hf_dir, expect_error):
+    for lora, fmt in [(True, "peft"), (True, "tt"), (False, "hf"), (False, "tt")]:
+        SFTJobConfig.model_validate(_config(hf_dir, "out", lora=lora, fmt=fmt))
+    with expect_error(ValidationError, "'peft' writes a LoRA adapter, so it needs model.lora"):
+        SFTJobConfig.model_validate(_config(hf_dir, "out", lora=False, fmt="peft"))
+    with expect_error(ValidationError, "adapters are not merged"):
+        SFTJobConfig.model_validate(_config(hf_dir, "out", lora=True, fmt="hf"))
+    unnamed = _config(hf_dir, "out")
+    del unnamed["checkpoint"]["format"]
+    with expect_error(ValidationError, "checkpoint.format"):
+        SFTJobConfig.model_validate(unnamed)
+    with expect_error(ValidationError, "'peft', 'hf' or 'tt'"):
+        SFTJobConfig.model_validate(_config(hf_dir, "out", fmt="auto"))
 
 
 @pytest.mark.parametrize("bad,error", [({"name": "/does/not/exist"}, "FileNotFoundError")], ids=["missing model"])
@@ -231,7 +248,8 @@ def test_a_job_runs_the_trainer_it_would_be_built_by_hand(hf_dir):
 
 
 @pytest.mark.requires_device
-def test_a_run_resumes_from_its_last_state(hf_dir, tmp_path):
+@pytest.mark.parametrize("fmt", ["peft", "tt"], ids=["peft_with_resume_state", "tt"])
+def test_a_run_resumes_from_its_last_state(hf_dir, tmp_path, fmt):
     straight = {}
 
     class Keep(JobCallback):
@@ -242,8 +260,9 @@ def test_a_run_resumes_from_its_last_state(hf_dir, tmp_path):
             self.into.update(_canonical(trainer.model))
 
     def config(out, steps):
-        c = _config(hf_dir, out, max_steps=steps, eval_on_start=False, eval_on_end=False)
-        c["checkpoint"]["resume_state"] = True
+        c = _config(hf_dir, out, fmt=fmt, max_steps=steps, eval_on_start=False, eval_on_end=False)
+        if fmt != "tt":  # a tt checkpoint is the state
+            c["checkpoint"]["resume_state"] = True
         return c
 
     _run(TrainingJob([Keep(straight)], dataset=_provider()), config(tmp_path / "straight", 4))
@@ -265,3 +284,19 @@ def test_a_full_fine_tune_saves_a_huggingface_model(hf_dir, tmp_path):
     _run(TrainingJob(dataset=_provider()), _config(hf_dir, tmp_path, lora=False, max_steps=2))
     files = {p.name for p in (tmp_path / "ckpt-step-2").iterdir()}
     assert {"model.safetensors", "config.json", "trainer_state.json"} <= files
+
+
+@pytest.mark.requires_device
+@pytest.mark.parametrize("lora", [True, False], ids=["lora", "full"])
+def test_a_tt_checkpoint_is_the_dcp_state_alone(hf_dir, tmp_path, lora):
+    _run(TrainingJob(dataset=_provider()), _config(hf_dir, tmp_path, lora=lora, fmt="tt", max_steps=2))
+    directory = tmp_path / "ckpt-step-2"
+    assert sorted(p.name for p in directory.iterdir()) == ["state", "trainer_state.json"]
+    assert json.loads((directory / "trainer_state.json").read_text())["format"] == "tt"
+    entries = dcp.read_index(str(directory / "state")).entries
+    weights = {key for key, entry in entries.items() if key.startswith("model/") and entry.role == "param"}
+    adapters = {key for key in weights if key.endswith(("lora_A", "lora_B"))}
+    if lora:
+        assert adapters and weights == adapters, "a LoRA run saves its adapters, not the frozen base"
+    else:
+        assert weights and not adapters, "a full fine-tune saves every weight"
