@@ -36,7 +36,11 @@ CB_BIAS, CB_OUT2 = 5, 17
 # a38: the pair kernels' per-step products as one SFPI pass over all accumulators of a unit (mhc_kernels/
 # magi_router_sfpu.hpp) instead of 2 x rows mul_binary_tile / addcmul_tile calls; the same SFPU multiply / SFPMAD per
 # element in the same order (bit-identical). MAGI2_ROUTER_SFPI=1; toggled by the pass test's A/B ("rsfpi").
-SFPI = {"on": os.environ.get("MAGI2_ROUTER_SFPI", "0") == "1"}
+# "compact" (MAGI2_ROUTER_SFPI=compact): the data-movement kernels write compact operand tiles (4 steps per tile,
+# each SFPU plane holding its broadcast operand) unpacked as they are, instead of 2 + rows broadcast unpacks per
+# step; the same arithmetic. A/B "rcompact".
+SFPI = {"on": os.environ.get("MAGI2_ROUTER_SFPI", "0") in ("1", "compact"),
+        "compact": os.environ.get("MAGI2_ROUTER_SFPI", "0") == "compact"}  # fmt: skip
 
 
 def router_logits(x_heads: ttnn.Tensor, gate: ttnn.Tensor, lanes: int = 16, pair: bool = False,
@@ -70,9 +74,9 @@ def router_logits(x_heads: ttnn.Tensor, gate: ttnn.Tensor, lanes: int = 16, pair
         out2 = ttnn.allocate_tensor_on_device(ttnn.Shape([1, h, r, e]), ttnn.float32, ttnn.TILE_LAYOUT, device,
                                               ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
         io = [x_heads, gate, bias, out, out2]
-    sfpi = pair and SFPI["on"]
+    sfpi = ("compact" if SFPI["compact"] else True) if pair and SFPI["on"] else False
     key = (id(device), h, rp, d, e, lanes) + tuple(t.memory_config().buffer_type for t in io) + (
-        (("pair", gr),) if pair else ()) + ((("epi",),) if bias is not None else ()) + ((("sfpi",),) if sfpi else ())
+        (("pair", gr),) if pair else ()) + ((("epi",),) if bias is not None else ()) + ((("sfpi", sfpi),) if sfpi else ())
     if pair:
         kernels, cbs, phash = _PROGRAMS.get(key) or _build2(key, x_heads, gate, out, h, rp, d, e, lanes, gr,
                                                             bias=bias, out2=out2, sfpi=sfpi)  # fmt: skip
@@ -148,7 +152,8 @@ def _build2(key, x, gate, out, h, rp, d, e, lanes, gr=1, bias=None, out2=None, s
     _, cores = _plan(total, grid)
     ncores = min(total, grid.x * grid.y)
     wd = [("RT_TOTAL", str(total)), ("RT_NCORES", str(ncores)), ("RT_GRID_Y", str(grid.y)), ("RT_GR", str(gr)),
-          ("RT_ROWS", str(rt))] + ([("RT_SFPI", "1")] if sfpi else [])  # fmt: skip
+          ("RT_ROWS", str(rt))] + ([("RT_COMPACT", "1")] if sfpi == "compact" else [("RT_SFPI", "1")] if sfpi
+                                   else [])  # fmt: skip
 
     def cb(index, tiles, dtype, page):
         return ttnn.CBDescriptor(

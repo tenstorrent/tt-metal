@@ -54,5 +54,42 @@ inline void magi_router_step_t() {
 inline void magi_router_first() { magi_router_step_t<RT_GR, true>(); }
 inline void magi_router_mad() { magi_router_step_t<RT_GR, false>(); }
 
+// RT_COMPACT: 4 steps per call from compact operand tiles (no broadcast unpacks): slot 0 = g, plane 8 s + 4 k + fcp
+// = g[j_s, expert tile k, columns 16 fc + 2 c + par] in lane (i, c) for every i (writer: reader_router_gate3.cpp);
+// slots 1 (, 2) = x of row tile ri, plane 8 s + frb = x[16 fr + 4 band + i, j_s] in lane (i, c) for every c
+// (writer_router_x3.cpp). Step s of the chunk: the same products / SFPMADs as magi_router_step_t, steps in order.
+template <int GR, bool FIRST>
+inline void magi_router_chunk_t() {
+    using namespace mrt;
+#pragma GCC unroll 1
+    for (int s = 0; s < 4; ++s) {
+#pragma GCC unroll 4
+        for (int fcp = 0; fcp < 4; ++fcp) {
+            const int fc = fcp >> 1, par = fcp & 1;
+            const sfpi::vFloat g0 = sfpi::dst_reg[8 * s + fcp];
+            const sfpi::vFloat g1 = sfpi::dst_reg[8 * s + 4 + fcp];
+#pragma GCC unroll 8
+            for (int frb = 0; frb < 8; ++frb) {
+                const int fr = frb >> 2, band = frb & 3;
+                const int p = (2 * fr + fc) * 8 + 2 * band + par;
+#pragma GCC unroll 2
+                for (int ri = 0; ri < GR; ++ri) {
+                    const sfpi::vFloat xv = sfpi::dst_reg[(1 + ri) * PT + 8 * s + frb];
+                    if (FIRST && s == 0) {
+                        sfpi::dst_reg[(4 + 2 * ri) * PT + p] = xv * g0;
+                        sfpi::dst_reg[(5 + 2 * ri) * PT + p] = xv * g1;
+                    } else {
+                        sfpi::dst_reg[(4 + 2 * ri) * PT + p] = xv * g0 + sfpi::dst_reg[(4 + 2 * ri) * PT + p];
+                        sfpi::dst_reg[(5 + 2 * ri) * PT + p] = xv * g1 + sfpi::dst_reg[(5 + 2 * ri) * PT + p];
+                    }
+                }
+            }
+        }
+    }
+}
+
+inline void magi_router_chunk_first() { magi_router_chunk_t<RT_GR, true>(); }
+inline void magi_router_chunk() { magi_router_chunk_t<RT_GR, false>(); }
+
 }  // namespace ckernel::sfpu
 #endif  // TRISC_MATH

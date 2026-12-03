@@ -877,21 +877,29 @@ def test_router_sfpi(mesh_device):
         for pair in (True, 4):
             for b in (None, bias):
                 res, outs = {}, {}
-                for on in (False, True):
-                    rk.SFPI["on"] = on
+                for mode in ("off", "sfpi", "compact"):
+                    rk.SFPI.update(on=mode != "off", compact=mode == "compact")
                     fn = lambda: rk.router_logits(x, gate, 16, pair=pair, bias=b)  # noqa: E731
-                    o = fn()
-                    outs[on] = [tensor.to_torch(t) for t in (o if isinstance(o, tuple) else (o,))]
+                    try:
+                        o = fn()
+                    except Exception as e:  # noqa: BLE001
+                        logger.warning(f"A38 router {mode} failed: {type(e).__name__}: {str(e)[:2000]}")
+                        ok = False
+                        continue
+                    outs[mode] = [tensor.to_torch(t) for t in (o if isinstance(o, tuple) else (o,))]
                     ttnn.synchronize_device(mesh_device)
                     t0 = time.perf_counter()
                     for _ in range(10):
                         fn()
                     ttnn.synchronize_device(mesh_device)
-                    res[on] = (time.perf_counter() - t0) * 1e5
-                same = all(torch.equal(a, c) for a, c in zip(outs[False], outs[True]))
-                diff = max((a - c).abs().max().item() for a, c in zip(outs[False], outs[True]))
-                ok = ok and same
-                logger.info(f"A38 router sfpi rows {rows} pair {pair} epi {b is not None}: bitwise {same} "
-                            f"(max diff {diff:.3g}), us per call off {res[False]:.1f} on {res[True]:.1f}")  # fmt: skip
-    rk.SFPI["on"] = False
+                    res[mode] = (time.perf_counter() - t0) * 1e5
+                for mode in ("sfpi", "compact"):
+                    if mode not in outs:
+                        continue
+                    same = all(torch.equal(a, c) for a, c in zip(outs["off"], outs[mode]))
+                    diff = max((a - c).abs().max().item() for a, c in zip(outs["off"], outs[mode]))
+                    ok = ok and same
+                    logger.info(f"A38 router {mode} rows {rows} pair {pair} epi {b is not None}: bitwise {same} "
+                                f"(max diff {diff:.3g}), us per call off {res['off']:.1f} {mode} {res[mode]:.1f}")  # fmt: skip
+    rk.SFPI.update(on=False, compact=False)
     assert ok

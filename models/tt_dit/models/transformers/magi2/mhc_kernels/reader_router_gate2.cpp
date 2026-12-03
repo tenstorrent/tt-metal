@@ -64,6 +64,40 @@ void kernel_main() {
             noc.async_read_barrier();
             cur = key;
         }
+#if RT_COMPACT
+        // a38: per 4 steps one compact g tile (magi_router_sfpu.hpp magi_router_chunk_t): plane q = 8 s + 4 k + fcp
+        // (fc = fcp / 2, par = fcp % 2), lane (i, c) = g[j_s, expert tile 2 ep + k, column 16 fc + 2 c + par] for
+        // i = 0..3, at element (q / 8) * 256 + ((q % 8) / 2 * 4 + i) * 16 + 2 c + q % 2
+        for (uint32_t lane = 0; lane < LANES; ++lane) {
+            for (uint32_t ch = 0; ch < STEPS / 4; ++ch) {
+                cbgb.reserve_back(1);
+                volatile tt_l1_ptr uint32_t* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_gb));
+                for (uint32_t s = 0; s < 4; ++s) {
+                    const uint32_t j = lane + LANES * (4 * ch + s);
+                    const uint32_t jr = j & 31;
+#pragma GCC unroll 1
+                    for (uint32_t kf = 0; kf < 8; ++kf) {
+                        const uint32_t k = kf >> 2, fc = (kf >> 1) & 1, par = kf & 1;
+                        // source: raw tile (k, j / 32) element (row jr, column 16 fc + 2 c + par)
+                        volatile tt_l1_ptr uint32_t* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+                            raw_base + (k * DT + (j >> 5)) * page) + ((jr >> 4) * 2 + fc) * 256 + (jr & 15) * 16 + par;
+                        const uint32_t q = 8 * s + kf;
+                        volatile tt_l1_ptr uint32_t* d = dst + (q >> 3) * 256 + ((q & 7) >> 1) * 64 + (q & 1);
+#pragma GCC unroll 8
+                        for (uint32_t c = 0; c < 8; ++c) {
+                            const uint32_t v = src[2 * c];
+                            d[2 * c] = v;
+                            d[16 + 2 * c] = v;
+                            d[32 + 2 * c] = v;
+                            d[48 + 2 * c] = v;
+                        }
+                    }
+                }
+                cbgb.push_back(1);
+            }
+        }
+        if (false)
+#endif
         for (uint32_t lane = 0; lane < LANES; ++lane) {
             for (uint32_t m = 0; m < STEPS; ++m) {
                 const uint32_t j = lane + LANES * m;

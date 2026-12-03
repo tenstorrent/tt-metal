@@ -24,7 +24,7 @@
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
 #endif
 #include "api/compute/compute_kernel_hw_startup.h"
-#if RT_SFPI
+#if RT_SFPI || RT_COMPACT
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
 #include "magi_router_sfpu.hpp"
 #endif
@@ -67,6 +67,30 @@ void kernel_main() {
         cbl.reserve_back(NT * LANES);
         for (uint32_t lane = 0; lane < LANES; ++lane) {
             tile_regs_acquire();
+#if RT_COMPACT
+            // a38: compact operand tiles (writer_router_x3.cpp / reader_router_gate3.cpp): per 4 steps one g tile
+            // (slot 0) and GR x tiles (slots 1, 2) unpacked as they are, one SFPI pass per chunk
+            // (magi_router_sfpu.hpp magi_router_chunk*): the same products / SFPMADs in the same order
+            for (uint32_t ch = 0; ch < STEPS / 4; ++ch) {
+                cbx.wait_front(GR);
+                cbg.wait_front(1);
+                copy_init(CB_GB);
+                copy_tile(CB_GB, 0, 0);
+                for (uint32_t ri = 0; ri < GR; ++ri) {
+                    copy_tile(CB_XB, ri, 1 + ri);
+                }
+                cbx.pop_front(GR);
+                cbg.pop_front(1);
+                MATH((SFPU_UNARY_INIT(unused)));
+                if (ch == 0) {
+                    MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+                        DST_SYNC_MODE, DST_ACCUM_MODE, magi_router_chunk_first, 0, VectorMode::RC_custom)));
+                } else {
+                    MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+                        DST_SYNC_MODE, DST_ACCUM_MODE, magi_router_chunk, 0, VectorMode::RC_custom)));
+                }
+            }
+#else
             for (uint32_t m = 0; m < STEPS; ++m) {
                 cbx.wait_front(GR);
                 cbg.wait_front(2);
@@ -105,6 +129,7 @@ void kernel_main() {
                 }
 #endif
             }
+#endif  // RT_COMPACT
             tile_regs_commit();
             tile_regs_wait();
             for (uint32_t i = 0; i < NT; ++i) {

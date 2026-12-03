@@ -77,6 +77,41 @@ void kernel_main() {
             noc.async_read_barrier();
             cur = hp;
         }
+#if RT_COMPACT
+        // a38: per 4 steps one compact x tile per row tile (magi_router_sfpu.hpp magi_router_chunk_t): plane
+        // q = 8 s + frb (fr = frb / 4, band = frb % 4), lane (i, c) = x[16 fr + 4 band + i, j_s] for c = 0..7, at
+        // element (q / 8) * 256 + ((q % 8) / 2 * 4 + i) * 16 + 2 c + q % 2 (fp32, exact)
+        for (uint32_t lane = 0; lane < LANES; ++lane) {
+            for (uint32_t ch = 0; ch < STEPS / 4; ++ch) {
+                cbxb.reserve_back(GR);
+                for (uint32_t ri = 0; ri < GR; ++ri) {
+                    volatile tt_l1_ptr uint32_t* dst =
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_xb) + ri * xb_page);
+                    for (uint32_t s = 0; s < 4; ++s) {
+                        const uint32_t j = lane + LANES * (4 * ch + s);
+                        const uint32_t jc = j & 31;
+                        volatile tt_l1_ptr uint16_t* src =
+                            reinterpret_cast<volatile tt_l1_ptr uint16_t*>(raw_base + (ri * DT + (j >> 5)) * x_page);
+#pragma GCC unroll 1
+                        for (uint32_t frb = 0; frb < 8; ++frb) {
+                            const uint32_t q = 8 * s + frb;
+                            const uint32_t t0 = 16 * (frb >> 2) + 4 * (frb & 3);
+                            volatile tt_l1_ptr uint32_t* d = dst + (q >> 3) * 256 + ((q & 7) >> 1) * 64 + (q & 1);
+#pragma GCC unroll 4
+                            for (uint32_t i = 0; i < 4; ++i) {
+                                const uint32_t v = static_cast<uint32_t>(src[tile_el(t0 + i, jc)]) << 16;
+                                volatile tt_l1_ptr uint32_t* di = d + i * 16;
+                                di[0] = v; di[2] = v; di[4] = v; di[6] = v;
+                                di[8] = v; di[10] = v; di[12] = v; di[14] = v;
+                            }
+                        }
+                    }
+                }
+                cbxb.push_back(GR);
+            }
+        }
+        if (false)
+#endif
         for (uint32_t lane = 0; lane < LANES; ++lane) {
             for (uint32_t m = 0; m < STEPS; ++m) {
                 const uint32_t j = lane + LANES * m;

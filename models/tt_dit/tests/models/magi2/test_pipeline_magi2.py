@@ -357,6 +357,11 @@ def test_preview_pass_time(mesh_device):
         switches["a38rsw"] = (lambda on: ccl_ops.update(rs_workers=rsw if on else 0), lambda: dict(ccl_ops))
         # a26 / a33: attention gate projection inside the qkv matmul (MAGI2_GQKV)
         switches["gqkv"] = (lambda on: tm_mod.GQKV.update(on=on), lambda: tm_mod.GQKV["on"])
+        # a38: router pair kernels with the per-step products as one SFPI pass (MAGI2_ROUTER_SFPI)
+        from models.tt_dit.models.transformers.magi2 import router_kernel as rk_mod
+
+        switches["rsfpi"] = (lambda on: rk_mod.SFPI.update(on=on, compact=False), lambda: dict(rk_mod.SFPI))
+        switches["rcompact"] = (lambda on: rk_mod.SFPI.update(on=on, compact=on), lambda: dict(rk_mod.SFPI))
         switches["a38ccl"] = (lambda on: ccl_ops.update(rs=on, ag=on, rs_workers=rsw if on else 0),
                               lambda: dict(ccl_ops))  # fmt: skip
         # a27: the mHC streams split by columns over TP (MAGI2_COLSPLIT); engaged = still on after the passes (a
