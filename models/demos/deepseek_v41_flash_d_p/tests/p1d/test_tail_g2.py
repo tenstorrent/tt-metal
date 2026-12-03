@@ -13,7 +13,7 @@ Arms (same tokens, same P model, the same rel7 objects; prev_cs re-initialised b
   B  layers TAILG2_REL (21-39) on rel7's dense shards (DENSE_SRC=rel7: the TP path, the zero-head adapter)  = the tail under test
   A  the same layers on P's own weights (sp32 modules swapped in)                                          = the reference
 Requests: TAILG2_NS (default 12017 = taps inside the last chunk, 2 zone chunks; 10317 = taps across two chunks), user TAILG2_USER (5).
-Checks (per request): first token A == B; logits row PCC >= TAILG2_PCC (0.999); taps (rel7's stash rows of the user) PCC >= 0.999 per tap
+Checks (per request): first token A vs B logged (not a gate: user policy 11-29, no exact-token-equality gate); logits row PCC >= TAILG2_PCC (0.999); taps (rel7's stash rows of the user) PCC >= 0.999 per tap
 layer, written exactly on the user's rows, tap_n == n; prev_cs rows (2 / 8 / 14) A == B bit-equal (they come from layers 2 / 8 / 14, before
 the tail) and == P's own projection row; other users / rows untouched.
 Latency: per arm, synced wall ms per request (median of TAILG2_REPS (3) after a warm-up), the zone chunks' and the other chunks' synced ms,
@@ -261,9 +261,9 @@ def test_tail_g2(mesh_device, monkeypatch):
             lat_rel7=b["lat"],
             lat_own=a["lat"],
         )
+        # (user policy 11-29: no exact-token-equality gate; the first tokens are logged, the gates are PCC / tap_n / prev_cs)
         good = (
-            rec["tok_equal"]
-            and rec["logits_pcc"] >= PCC_MIN
+            rec["logits_pcc"] >= PCC_MIN
             and min(rec["taps_pcc"]) >= PCC_MIN
             and rec["taps_cols_equal"]
             and rec["tap_n"] == (n, n)
