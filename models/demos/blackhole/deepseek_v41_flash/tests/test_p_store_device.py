@@ -286,6 +286,7 @@ def test_p_store(mesh_device, device_params, monkeypatch):
                 n_replays[0] += 1
             except RuntimeError as e:
                 replay_errors.append(str(e)[:2000])
+                logger.info(f"PSTORE {ID}: replay refused (full message follows)\n{e}")
 
     store.bind(USER, None, 0, NTOK)
     t1 = time.time()
@@ -307,7 +308,7 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         res["trace"] = dict(
             tracker_checks=guard.checks,
             leaks=sum(len(x[2]) for x in guard.leaks),
-            leak_detail=[(lab, {str(k): v for k, v in ids.items()}) for lab, _t, ids in guard.leaks][:20],
+            leak_detail=[(lab, {str(k): v[:2500] for k, v in ids.items()}) for lab, _t, ids in guard.leaks][:20],
             replays=n_replays[0],
             replay_errors=replay_errors[:3],
             trace_safe="on",

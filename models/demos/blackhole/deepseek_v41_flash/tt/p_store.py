@@ -252,8 +252,18 @@ class TraceGuard:
         after = self.snapshot()
         self.checks += 1
         found = []
+        try:  # (TT_METAL_TRACE_ALLOC_TRACEBACKS=1: the tracker keeps each tracked buffer's Python allocation stack)
+            from ttnn.tools.trace_allocation_tracker import TraceAllocationTracker as _T
+
+            tbs = dict(_T._tracebacks)
+        except Exception:  # noqa: BLE001
+            tbs = {}
         for tid in self.trace_ids:
-            new = {k: v for k, v in after[tid].items() if k not in self._before[tid]}
+            new = {
+                k: (v + ("\n  allocated at:\n" + tbs[k][-1500:] if k in tbs else ""))
+                for k, v in after[tid].items()
+                if k not in self._before[tid]
+            }
             if new:
                 found.append((label, tid, new))
         self._before = None
