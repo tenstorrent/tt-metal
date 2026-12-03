@@ -123,6 +123,9 @@ FORCE_INLINE void logits_to_m() {
     unary_bcast_init<BroadcastType::COL>(CB_IN_MM);
     unary_bcast<BroadcastType::COL>(CB_IN_MM, 0, D_S);
     unary_bcast_uninit<BroadcastType::COL>(CB_IN_MM);
+    // back to the matmul operand's format (fp32 -> tf32 source registers): the unpack-to-dest CBs' reconfig set the
+    // source format to fp32, which the steps' matmul does not reset
+    reconfig_data_format_srca(CB_A_MM);
     sub_binary_tile_init();
     sub_binary_tile(D_M, D_S, D_M, SK_VM);
     exp_tile_init<0u>();
@@ -145,7 +148,8 @@ FORCE_INLINE void logits_to_m() {
 }  // namespace
 
 void kernel_main() {
-    compute_kernel_hw_startup(CB_IN_MM, CB_K, CB_OUT);
+    // the matmul operands' formats (CB_A_MM: as CB_IN_MM without SK_LOGITS; with it CB_IN_MM unpacks to dest)
+    compute_kernel_hw_startup(CB_A_MM, CB_K, CB_OUT);
     const uint32_t core_i = get_absolute_logical_x() * MHC_GRID_Y + get_absolute_logical_y();
     const uint32_t count = MHC_TOTAL / MHC_NCORES + (core_i < MHC_TOTAL % MHC_NCORES ? 1 : 0);
     CircularBuffer cbk(CB_K);
