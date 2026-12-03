@@ -26,7 +26,7 @@ using namespace ckernel;
  * @tparam acc_to_dest: The math side accumulates the broadcast into dest, so it consumes a zeroed SrcA bank per tile.
  * @param buf_desc_id: Buffer descriptor for the UNPACR source.
  * @param tensor_shape: Face grid and face row dimension. A 32x32 tile is one L1 hardware tile; two-face shapes are one
- *        hardware tile per face and take the per-face path. COL and unpack_to_dest require 32x32.
+ *        hardware tile per face and take the per-face path. COL require 32x32.
  * @param num_tiles: Outer MOP loop count (tiles to unpack from L1).
  */
 template <BroadcastType BROADCAST_TYPE, bool EN_32BIT_DEST, bool unpack_to_dest = false, bool acc_to_dest = false>
@@ -95,6 +95,21 @@ inline void _llk_unpack_unary_broadcast_operands_mop_config_(const std::uint32_t
                 const std::uint32_t clr_unused_unpacr_engine = nop_insn_for_unused_unpacker_engine<UNP_SEL>();
                 temp.set_start_op(clr_unused_unpacr_engine);
             }
+            temp.program_bank0_sw_cntl(instrn_buffer);
+            return;
+        }
+    }
+
+    // Tiny tiles to Dest: copy each face (one L1 hardware tile) into its Dest face slot. Faces shorter than
+    // 8 rows take 8-row slots, the layout math and pack read, so Dest steps tiny_face_stride descriptor tiles.
+    if constexpr (unpack_to_dest && BROADCAST_TYPE != BroadcastType::COL)
+    {
+        if (num_faces != NUM_FACES)
+        {
+            ckernel_template temp(
+                MOP_OUTER_LOOP,
+                num_faces,
+                TT_OP_UNPACR_DEST_TILE_INC(tiny_face_stride(tensor_shape) /*Dst_Tile_Idx_Inc*/, 1 /*Src_Tile_Idx_Inc*/, buf_desc_id, 0 /*SetDatValid*/));
             temp.program_bank0_sw_cntl(instrn_buffer);
             return;
         }
@@ -198,7 +213,7 @@ inline void _llk_unpack_unary_broadcast_operands_mop_config_(const std::uint32_t
  *       BROADCAST_TYPE/EN_32BIT_DEST/unpack_to_dest/acc_to_dest.
  * @note With acc_to_dest, configure the SrcA unpacker format as well as SrcB (for example with _llk_unpack_configure_binary_).
  * @note @ref _llk_unpack_unary_broadcast_operands_ is the matching execute call on this thread.
- * @note COL broadcast and unpack_to_dest support only 32x32 tiles; other shapes fail an LLK_ASSERT.
+ * @note COL broadcast support only 32x32 tiles; other shapes fail an LLK_ASSERT.
  */
 template <BroadcastType BROADCAST_TYPE, bool EN_32BIT_DEST, bool unpack_to_dest = false, bool acc_to_dest = false>
 inline void _llk_unpack_unary_broadcast_operands_init_(const std::uint32_t buf_desc_id, const TensorShape& tensor_shape, const std::uint32_t num_tiles)
@@ -206,7 +221,6 @@ inline void _llk_unpack_unary_broadcast_operands_init_(const std::uint32_t buf_d
     const bool full_tile =
         tensor_shape.face_r_dim == MAX_FACE_R_DIM && tensor_shape.num_faces_r_dim == MAX_NUM_FACES_R_DIM && tensor_shape.num_faces_c_dim == MAX_NUM_FACES_C_DIM;
     LLK_ASSERT(BROADCAST_TYPE != BroadcastType::COL || full_tile, "Unary column broadcast requires 32x32 tiles");
-    LLK_ASSERT(!unpack_to_dest || full_tile, "Unary broadcast with unpack_to_dest requires 32x32 tiles");
     LLK_VALIDATE_TENSOR_SHAPE_UNPACK("_llk_unpack_unary_broadcast_operands_init_", tensor_shape);
 
     cfg_rmw(THCON_UNPACKER0_REG0_TRANSPOSE_RMW, 0);
