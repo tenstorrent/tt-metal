@@ -1,5 +1,31 @@
 # Task #1239 notes (Sulphur 3 at 50 steps: the tip's seven-off against job 142 and tt-metal main)
 
+FINAL checkpoint 11:35 PST 12-03 (run 4579): the task is finished; nothing is left to do at a wake.
+- Jobs: 3 of 3 used (463 driver bug, fixed in 3446512ad33b; 469 arm M, no clip; 476 arm A, clip kept). No job of this
+  task is queued or running on blx04; `go1239` ended 10:31 PST (go1239.done).
+- Arm A (blx04 job 476: tip b6a77fd244e6, seven-off + H3_VAE_ENCODER_BF16=1, same start noise) is job 142's render
+  bit for bit: latent hash f2e63b265b9bcc0c, frames crc32 ad7bac0f, audio hash d9e2826b3e13326d, the mp4 has the same
+  sha256 (4d738a052f6a7de4...). Measured row = d142's row; band B1 to B4 hold; verdict 'cause, reproduced'.
+- So commit 07d96d4d2f21 (float32 start-frame VAE encode) is the whole difference between job 142 and the tip's job
+  331. The weekly merge 0a817e50a13a and every other commit between the two trees change nothing in this render.
+  The commit is a deliberate accuracy change (start-picture latent closer to the authors' float32 CPU encode), not a
+  fault: no code fix is proposed. A tip seven-off render can serve as the full-steps baseline as it is.
+- Against main (job 163): the tip (26.24 dB before the cut) is no farther than job 142 (25.81 dB); same cut frame
+  114, same sign text, same look on the sheets. Job 331's leaves figure (0.209 against the 0.20 line) is one content
+  event at frames 32 to 53 (a hand enters the window's corner), not flicker; 0.131 with the corner left out.
+- Arm M (the tip set like main) has no clip: job 469 built the Sulphur 3 leaf (load 258.1 s) and the driver's guard
+  refused a clip it could not finish inside 600 s (exit 7). 'The tip set like main is main bit for bit' is unmeasured
+  on Sulphur 3 at 50 steps (on record only for base H3 with HyperFlow, task 1200, blx04 job 422). A rerun needs two
+  jobs (one builds the leaf, one renders) under a new task.
+- Clean-up: the 39 G transformer leaf was deleted 11:21 PST (/home free 433 G -> 471 G); the data folder (5.2 G) at
+  11:29 PST; ledger 7193 closed, 7194 (result files, ends 12-10) stays. `reserve-armA.ran` deleted.
+- For order 2867 (the two-pass upscaler, another task's): nothing of this task holds blx04; no job was queued,
+  stopped or changed for it.
+- Results: `/home/smarton/fasth3/private/sulphur3/tip-vs-main/` TABLE-TVM.txt (rows main, d142, d331, A),
+  TABLE-TVM.notes.txt, pairs/main-vs-A.mp4, main-vs-d142.mp4, main-vs-d331.mp4, look/, windows/, clips/, records/.
+  To rebuild the table from the kept measures: `stop1239.table(...)` over measure/tvm.json (python -I, any empty
+  working directory, through harness/bin/fasth3-cpu).
+
 Checkpoint 08:22 PST 12-03 (run 4522). Read this first at a wake; do not redo steps 0 to 2.
 
 Checkpoint 09:20 PST 12-03 (run 4551): nothing redone. Record step for task #1187 re-checked (git patch-id of
@@ -21,8 +47,9 @@ used (463). The #1187 record step is done (superseded by 51a4e808fa4c). Probe un
 ## Where things are
 - Output folder: `/home/smarton/fasth3/private/sulphur3/tip-vs-main/` (RULE-TVM.txt, never rewrite it;
   TABLE-TVM.txt, TABLE-TVM.notes.txt, INPUTS-TVM.txt, look/, measure/, windows/, pairs/; clips/ comes with the arms).
-- Data folder: `/home/smarton/fasth3/data/t1239/` (tree copy of ltx-rt b6a77fd244e6, caches as links and reflinks,
-  out/, tmp/). The Sulphur 3 transformer leaf (62-63 G) is built there by the first job and removed at the task's end.
+- Data folder: `/home/smarton/fasth3/data/t1239/` was removed at 11:29 PST 12-03 (ledger entry 7193 closed). The
+  jobs' small records are in the output folder's `records/` (s3.de/ job 476, s3.lm/ job 469, the three broker logs,
+  cases.json, the start picture, work/).
 - Scripts here: stop1239.py (measures: `stop1239.py numbers look pairs`), event1239.py, run1239.sh (job script),
   drive_t1239.py (pytest driver), post1239.py (export), blx04-submit.sh (submit, with the disk gate),
   chain1239.sh (one arm), go1239.sh (arm A, then arm M), probe1239.sh (retry_when).
@@ -70,17 +97,5 @@ used (463). The #1187 record step is done (superseded by 51a4e808fa4c). Probe un
   switch applied (A: vae_encoder_dtype bfloat16 and the bfloat16 leaf; M: 'denoise path: dynamic length').
 
 ## Next step at the wake
-1. `bash tt-project/t1239/probe1239b.sh`; read `c1239a2.done`, `c1239a2.results`, `c1239m.results`, `c1239a2.log`,
-   `c1239m.log`, `*.ran` (job ids only; the reserve line is no job). Arm M's clip may be in before arm A's.
-2. If jobs ran: `tt-device-mcp status -j <id>`; a failed job: quote its last 20 log lines and first error line.
-   Clips are exported by the chain (post1239.py) to `O/clips/` with `index.jsonl` rows (arms A, M).
-3. Measures through `harness/bin/fasth3-cpu`, python `-I` from `/home/smarton/fasth3/data/t1239/tmp`:
-   `stop1239.py numbers look pairs`; `/home/smarton/chat-run/dark.py` at frames 0, 8, 24, 120; arm M also an exact
-   frame compare with main's clip (max abs difference). Add the arms' rows and reads to TABLE-TVM.txt / the notes file.
-4. Remove the transformer leaf (`/home/smarton/fasth3/data/t1239/dit_cache/minimax-h3/comfy_pruned_s3_*_resident_adaln`)
-   and close the ledger entry; `ttp obligation progress o426`; hand off `done` with the final K line.
-5. If arm A never got its job in (15:00 PST wake, or chain rc 11/12): report arm A as not run (cell flip-encode
-   unrunnable or still queued), judge arm M if its clip is in, keep the K line from existing clips. If its job is
-   still in line, leave the chain running and hand off `waiting` on the same probe only if 18:00 PST can still be met.
-6. If `go1239` or `c1239a2` still runs with nothing left to do, stop it with `ttp detach --stop <name>` (it also
-   cancels that chain's broker job: only once the job ended). Delete `reserve-armA.ran` at the task's end.
+None: the task is finished (see the FINAL checkpoint at the top). The steps below this line in older copies
+of this file (probe, measures, leaf removal) are all done.
