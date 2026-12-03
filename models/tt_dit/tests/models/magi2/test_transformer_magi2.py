@@ -94,7 +94,10 @@ def _structured_hidden(n: int, width: int, gen: torch.Generator, rank: int = 32,
 def _device_topk(moe: tm.CoreMultiHeadMoE, n: int) -> torch.Tensor:
     """The device router's last top-k choice as [heads, n, k]."""
     idx = tensor.to_torch(moe.last_indices, mesh_axes=[None, TP_AXIS, SP_AXIS, None])
-    return idx[0, :, :n].long()
+    idx = idx[0, :, :n].long()
+    if moe.slot_expert is not None:  # a41 placement: slot ids -> expert ids
+        idx = torch.gather(moe.slot_expert.unsqueeze(1).expand(-1, idx.shape[1], -1), 2, idx)
+    return idx
 
 
 def _run_with_routing(core: torch.nn.Module, run, indices: torch.Tensor | None = None):
@@ -324,8 +327,7 @@ def test_preview_moe_layer(mesh_device):
     for fused in (True, False):
         core.fused_experts = fused
         out_perm = tok.to_host(moe(tok.to_device(x), tok.masks))
-        slots = _device_topk(core, tok.n)  # slot ids -> expert ids
-        experts = torch.gather(perm.unsqueeze(1).expand(-1, slots.shape[1], -1), 2, slots)
+        experts = _device_topk(core, tok.n)  # expert ids (mapped from the slots)
         same = (experts.sort(-1).values == dev_idx.sort(-1).values).all(-1).float().mean().item()
         ref = base if fused else out
         diff = float((out_perm - ref).abs().max())

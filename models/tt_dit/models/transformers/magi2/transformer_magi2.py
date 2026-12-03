@@ -895,9 +895,12 @@ class CoreMultiHeadMoE(Module):
 
     # ---- a41: expert placement over the SP devices (MOE_BALANCE)
     def _balance_sync(self) -> None:
-        """The placement MOE_BALANCE asks for this layer (or experts in id order), applied if it is not in effect."""
+        """The placement MOE_BALANCE asks for this layer (or experts in id order), applied if it is not in effect.
+        Modules without a layer index (unit tests) keep whatever set_placement set."""
+        if self.layer_idx is None:
+            return
         want = None
-        if MOE_BALANCE["on"] and self.layer_idx is not None:
+        if MOE_BALANCE["on"]:
             if MOE_BALANCE["placements"] is None:
                 path, pl = MOE_BALANCE["file"], {}
                 if path and os.path.exists(path):
