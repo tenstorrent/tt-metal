@@ -163,3 +163,24 @@ HyperFlow 1.10 to 1.13-1.15. Luma on ltx-rt: HyperFlow 0.859 x + 13.8, LightX2V 
   448x256: no device rows at 896x512 or 1120x640.
 - Detached jobs to keep until the chain ends: chain1185 and oblig1185 (run 4338), cpushare1185 (run 4352), wait1185
   (run 4357). Each ends by itself with the chain's rc file.
+
+## Run 4363 (12-02 20:09-20:40 PST): the chain ended with exit 3; the task ends with the sizing alone
+
+- chain1185 ended 20:09 PST with exit 3 ("stop: time"): LightX2V's forward 1 at 1344x768, 39 frames took 4301.4 s of
+  wall time (18:56:41 to 20:08:22 PST); 12 forwards + decodes + loads project to 16.23 h against 12 h. Peak memory of
+  the process 186.8 GB (VmHWM); MemAvailable lowest 106.6 GB (task #1190's forward ran beside it). The arm had 2.86 of
+  its 4 threads over the sampled half; alone the pair is still estimated at 12.2 to 15.1 h (forward 1's 12430-13770
+  CPU-s / 4, HyperFlow 22% slower as in #1124 for the upper end). Nothing of this task runs any more.
+- Conclusion 'not runnable at this size'. No frame was rendered, read or opened; no `ttp notify` (no clips).
+  Written: `/home/smarton/fasth3/private/hyperflow-8fwd/cpu-1344/TABLE.txt` and `CONCLUSION.txt`, with `records/`
+  (SIZING.json, logs, cpushare.tsv) and `latents/` (the start noise).
+- Kept for a rerun: `/home/smarton/fasth3/data/t1185/cpu-lx/` (forward00.pt, text-state.pt, noise; 45 MB; change
+  #7051 ends 12-16). The scratch `home/` is removed. A rerun needs SIZING.json moved aside and LIMIT_S
+  (sizing1185.py l.20) raised in a copy: the chain refuses to start while SIZING.json says stop.
+- Proposed, not started (a follow-up in the hand-off; needs a word on the 12 h cap): finish the same pair from the
+  forward on disk (13 to 17 h more on shared cores), then 39-frame device twins from the saved start noise. A smaller
+  size is the weaker choice: at 448x256 the pair read level on CPU and device (#1124), the gap comes with size.
+- Obligations o413 and o440: a milestone receipt each (the sizing), which leaves them open: the CPU comparison at
+  1344x768 does not exist.
+- Wake gate: filed as one `upstream:` follow-up in the hand-off, as the coordinator's update of 19:55 PST ordered;
+  nothing in the harness runtime was changed.
