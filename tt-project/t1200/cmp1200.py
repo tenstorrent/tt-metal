@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """t1200: the latents after every forward, compared on CPU. Run with -I.
 
+  Use cmp8_1200.py for the ranking against the authors' run: this script builds the authors' state after a
+  forward with the wrong sign of the step and leaves forward 8 out (found 12-03; TABLE.txt's section 5 block).
+
   cmp1200.py --out DIR [--ref REFDIR --twm DIR --two DIR] [--ffm DIR --ffo DIR]
 
   --ref REFDIR  the authors' CPU run (ref1200.py): noise-video.npy, noise-audio.npy, forward<NN>-x/xa/v/va.npy
