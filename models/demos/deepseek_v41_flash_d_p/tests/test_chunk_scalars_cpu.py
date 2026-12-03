@@ -215,6 +215,9 @@ def test_ring_pieces_and_snap_codes_match_the_recorded_values():
     # 1024 chunks (32 rows a chip): the last 128 rows on chips 28..31
     rrp, cp = CS.snap_codes(CS.ctx_of(4096, 1024), 32)
     assert [(cp >> (8 * b)) & 0xFF for b in range(4)] == [28, 29, 30, 31]
+    # [M argdiff g0m_ad8, 1024 (replicated bf16 window: owners "local")]: rrp at 1024 / 2048 recorded 1614815232 / 2692767808
+    assert CS.snap_codes(CS.ctx_of(1024, 1024), 32, owned=False) == [1614815232, 0xFEFEFEFE]
+    assert CS.snap_codes(CS.ctx_of(2048, 1024), 32, owned=False)[0] == 2692767808
     # (1024: the last 192 rows span 6 chips, > RING_PIECES: the fused write is not this size's path; refused loudly)
     with pytest.raises(ValueError, match="ring pieces: 6 > 4"):
         CS.ring_pieces(CS.ctx_of(4096, 1024), 32, 32)

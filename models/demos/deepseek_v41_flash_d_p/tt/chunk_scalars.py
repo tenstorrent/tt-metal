@@ -169,11 +169,12 @@ def ring_pieces(ctx: dict, q_rows: int, n: int) -> list:
     return vals + [0] * (3 * RING_PIECES - len(vals))
 
 
-def snap_codes(ctx: dict, q_rows: int, kv_block: int = 64) -> list:
+def snap_codes(ctx: dict, q_rows: int, kv_block: int = 64, owned: bool = True) -> list:
     """SnapshotSend's dynamic values (rrp, cp) of a FULL continued chunk whose ring holds its last 128 rows (every block
     of the snapshot written by this chunk, owner = the chip whose rows they are): blocks k0 = 0, 32, 64, 96 at positions
     p = cap - 128 + ((k0 - cap) mod 128), cap = end // kv_block x kv_block (attention.snapshot_cap); rrp packs p mod 192,
-    cp the owner chip, a byte a block (snapshot_send._call_dyn)."""
+    cp the owner chip, a byte a block (snapshot_send._call_dyn). ``owned`` False: the ring rows are on every chip (the
+    window's replicated "bf16" format below 128 query rows a chip, TtWindowCache.write): code 0xFE ("local")."""
     start, end = ctx["start"], ctx["end"]
     cap = int(end) // int(kv_block) * int(kv_block)
     if cap - SNAP < start:
@@ -182,7 +183,7 @@ def snap_codes(ctx: dict, q_rows: int, kv_block: int = 64) -> list:
     for b, k0 in enumerate(range(0, SNAP, 32)):
         p = cap - SNAP + ((k0 - cap) % SNAP)
         rrp |= (p % RING) << (8 * b)
-        cp |= ((p - start) // int(q_rows)) << (8 * b)
+        cp |= (((p - start) // int(q_rows)) if owned else 0xFE) << (8 * b)
     return [rrp, cp]
 
 

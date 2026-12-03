@@ -524,8 +524,12 @@ def _snap_codes_ind(mesh, g, send, blocks):
     if not hasattr(send, "call_ind"):
         return None
     kv = int(settings.get("KV_BLOCK_SIZE"))
+    own = g.q_rows >= WINDOW  # (below it the window is the replicated "bf16" format: every chip's ring holds the rows)
     return chunk_scalars.indirect_values(
-        mesh, "snap_codes", lambda c, q=g.q_rows, b=kv: chunk_scalars.snap_codes(c, q, b), list(send.packed(blocks))
+        mesh,
+        "snap_codes",
+        lambda c, q=g.q_rows, b=kv, o=own: chunk_scalars.snap_codes(c, q, b, o),
+        list(send.packed(blocks)),
     )
 
 
