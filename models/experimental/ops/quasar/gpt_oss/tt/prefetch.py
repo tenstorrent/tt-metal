@@ -68,9 +68,75 @@ def sparse_matmul(input_a, input_b, **kwargs):
     device = input_a.device()
     _ensure_started(device)
     pipes = _ensure_pipes(device, _sparse_ring_bytes(program_config, weight.dtype))
-    return ttnn.sparse_matmul(
-        input_a, weight, program_config=program_config, prefetcher_pipes=pipes, **kwargs
-    )
+    # The prefetcher reads the mask from device memory on its own schedule, after this call has returned, not in
+    # command-queue order. A mask this function makes (a DRAM copy or a per-group slice) must therefore stay
+    # allocated until the device is idle, or a later allocation can reuse its address and the prefetcher reads
+    # another mask: the number of experts then differs from nnz and the kernels deadlock.
+    temporaries = []
+    sparsity = kwargs.pop("sparsity")
+    moved = _dram_mask(sparsity)
+    if moved is not sparsity:
+        temporaries.append(moved)
+    sparsity = moved
+    # The mask may have been written by an earlier op (a repeat, a slice, the copy above) that has not run yet.
+    # The prefetcher reads it as soon as the request is queued, so it must be complete first.
+    ttnn.synchronize_device(device)
+    groups = 1
+    for i in range(len(input_a.shape) - 2):
+        groups *= input_a.shape[i]
+    if groups == 1 or kwargs.get("is_input_a_sparse", False):
+        out = ttnn.sparse_matmul(
+            input_a, weight, sparsity=sparsity, program_config=program_config, prefetcher_pipes=pipes, **kwargs
+        )
+        _release_after_idle(device, temporaries)
+        return out
+    # Over pipes the op reads one sparsity page, so each batch of input A (one tile group of tokens, with its own
+    # mask row) is a separate call, and the weights stream once per group.
+    a_shape = input_a.shape
+    nnz = kwargs.pop("nnz", None)
+    slices = []
+    for g in range(groups):
+        a_g = ttnn.slice(input_a, [0, g, 0, 0], [1, g + 1, a_shape[-2], a_shape[-1]])
+        row = ttnn.slice(sparsity, [0, 0, g, 0], [1, 1, g + 1, sparsity.shape[-1]])
+        s_g = _dram_mask(row)
+        temporaries += [a_g, row, s_g]
+        slices.append((a_g, s_g))
+    ttnn.synchronize_device(device)  # every mask is written before any request reads it
+    outs = []
+    for a_g, s_g in slices:
+        outs.append(
+            ttnn.sparse_matmul(
+                a_g,
+                weight,
+                sparsity=s_g,
+                nnz=None if nnz is None else nnz // groups,
+                program_config=program_config,
+                prefetcher_pipes=pipes,
+                **kwargs,
+            )
+        )
+    out = ttnn.concat(outs, dim=1)
+    for o in outs:
+        o.deallocate(True)
+    _release_after_idle(device, temporaries)
+    return out
+
+
+def _release_after_idle(device, temporaries) -> None:
+    """Wait for the device, then free ``temporaries`` (see the note in ``sparse_matmul``)."""
+    if not temporaries:
+        return
+    ttnn.synchronize_device(device)
+    for t in temporaries:
+        if t.is_allocated():
+            t.deallocate(True)
+
+
+def _dram_mask(mask):
+    """The prefetcher takes the group selector from DRAM (or one sharded L1 core), not interleaved L1."""
+    if mask.is_sharded() or mask.memory_config().buffer_type != ttnn.BufferType.L1:
+        return mask
+    return ttnn.to_memory_config(mask, ttnn.DRAM_MEMORY_CONFIG)
 
 
 def experimental_matmul(input_a, input_b, **kwargs):
@@ -200,9 +266,7 @@ def _weight_memory_config(device, shape, *, grouped: bool):
     k = int(shape[-2])
     n = int(shape[-1])
     n_per_node = n // NUM_PREFETCH_NODES
-    dram_grid = ttnn.CoreRangeSet(
-        {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(banks - 1, 0))}
-    )
+    dram_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(banks - 1, 0))})
     shard_shape = (
         [int(shape[-3]), k, n_per_node] if grouped and len(shape) >= 3 and int(shape[-3]) > 1 else [k, n_per_node]
     )
@@ -227,19 +291,19 @@ def _sparse_program_config(program_config, weight):
         per_core_n,
         weight.dtype,
     )
-    out_subblock_w = min(
-        1 if program_config is None else getattr(program_config, "out_subblock_w", 1), 8, per_core_n
-    )
+    out_subblock_w = min(1 if program_config is None else getattr(program_config, "out_subblock_w", 1), 8, per_core_n)
     while per_core_n % out_subblock_w != 0:
         out_subblock_w -= 1
+    per_core_m = 1 if program_config is None else program_config.per_core_M
+    # Over pipes each worker computes one output block, so the block is the whole per-core output.
     return ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
         compute_with_storage_grid_size=ttnn.CoreCoord(cols, rows),
         in0_block_w=in0_block_w,
         out_subblock_h=1,
         out_subblock_w=out_subblock_w,
-        out_block_h=1,
-        out_block_w=out_subblock_w,
-        per_core_M=1 if program_config is None else program_config.per_core_M,
+        out_block_h=per_core_m,
+        out_block_w=per_core_n,
+        per_core_M=per_core_m,
         per_core_N=per_core_n,
         fuse_batch=False,
         fused_activation=None,
@@ -338,9 +402,7 @@ def _receiver_grid(device) -> tuple[int, int]:
         return NUM_PREFETCH_NODES, 1
     if grid.y >= NUM_PREFETCH_NODES:
         return 1, NUM_PREFETCH_NODES
-    raise RuntimeError(
-        f"prefetch uses {NUM_PREFETCH_NODES} compute nodes; this device grid is {grid.x}x{grid.y}"
-    )
+    raise RuntimeError(f"prefetch uses {NUM_PREFETCH_NODES} compute nodes; this device grid is {grid.x}x{grid.y}")
 
 
 def _dram_banks(device) -> int:
@@ -352,9 +414,7 @@ def _dram_banks(device) -> int:
 
 
 def _core_ranges(cores: list[tuple[int, int]]):
-    return ttnn.CoreRangeSet(
-        [ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y)) for x, y in cores]
-    )
+    return ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y)) for x, y in cores])
 
 
 def _width_fits(weight) -> bool:
