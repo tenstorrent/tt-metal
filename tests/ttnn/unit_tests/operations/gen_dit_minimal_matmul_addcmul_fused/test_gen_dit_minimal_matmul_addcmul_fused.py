@@ -395,6 +395,47 @@ def test_contract_refusals(device, expect_error, case):
         gen_dit_minimal_matmul_addcmul_fused(tt_A, tt_B, 1.0, tt_R, tt_G, bias_tensor=tt_Z)
 
 
+# Stock's own refusal check (tests/ttnn/nightly/unit_tests/operations/experimental/test_minimal_matmul.py::
+# test_fused_ternary_per_batch_gate_refused), verbatim operands and config, with this op standing in for stock.
+STOCK_PER_BATCH_GATE_MSG = "fused_ternary_input_b broadcasts over the rows only when every upper dim is 1"
+
+
+def test_stock_per_batch_gate_refused(device, expect_error, monkeypatch):
+    monkeypatch.setattr(ttnn.experimental, "dit_minimal_matmul_addcmul_fused", gen_dit_minimal_matmul_addcmul_fused)
+    B, M, K, N = 2, 256, 512, 1024
+    compute_config = ttnn.init_device_compute_kernel_config(
+        device.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi2,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=True,
+    )
+    matmul_config = ttnn.MinimalMatmulConfig(
+        M_block_size=8,
+        K_block_size=8,
+        N_block_size=8,
+        subblock_h=2,
+        subblock_w=2,
+        compute_with_storage_grid_size=device.compute_with_storage_grid_size(),
+    )
+
+    def to_device(shape):
+        return ttnn.from_torch(torch.randn(shape), dtype=ttnn.bfloat16, device=device, layout=ttnn.TILE_LAYOUT)
+
+    tt_input, tt_weight = to_device((B, 1, M, K)), to_device((K, N))
+    tt_addcmul_a, tt_addcmul_b = to_device((B, 1, M, N)), to_device((B, 1, 1, N))
+    with expect_error(RuntimeError, STOCK_PER_BATCH_GATE_MSG):
+        ttnn.experimental.dit_minimal_matmul_addcmul_fused(
+            tt_input,
+            tt_weight,
+            1.0,
+            tt_addcmul_a,
+            tt_addcmul_b,
+            compute_kernel_config=compute_config,
+            config=matmul_config,
+        )
+
+
 def test_sharded_memory_config_without_shard_spec_refused(device, expect_error):
     tt_A = _to_device(torch.randn(64, 128), device, ttnn.bfloat16)
     tt_B = _to_device(torch.randn(128, 64), device, ttnn.bfloat16)

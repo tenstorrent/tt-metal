@@ -9,7 +9,7 @@ The public signature is stock `ttnn.experimental.dit_minimal_matmul_addcmul_fuse
      bias_tensor=None, *, config, memory_config, dtype, compute_kernel_config)
 
 Registry model (see eval/op_template.py): INPUT_TAGGERS, SUPPORTED, EXCLUSIONS and validate() are declared
-inline; the public entry point runs the contract checks (ValueError), then validate() (NotImplementedError
+inline; the public entry point runs the contract checks (ValueError; RuntimeError for a per-batch gate, as stock), then validate() (NotImplementedError
 subclasses), then allocates the output and dispatches the program descriptor (op_design.md, Validation order).
 
 The op picks its own work split, blocking and data movement from the shapes, dtypes, placements and device grid
@@ -204,7 +204,8 @@ def validate(
 
 
 # ---------------------------------------------------------------------------
-# Contract checks (ValueError, before the support gate; op_design.md Validation order step 1)
+# Contract checks (ValueError -- RuntimeError for a per-batch gate, stock's refusal -- before the support gate;
+# op_design.md Validation order step 1)
 # ---------------------------------------------------------------------------
 
 
@@ -247,7 +248,11 @@ def _check_contract(a, b, scalar, r, g, bias, memory_config, dtype):
         raise ValueError(f"{OP}: the gate's last dim must be N={n}, got {g_shape}")
     kind = tag_gate((a_shape, b_shape, g_shape), {})
     if kind == "per_batch":
-        raise ValueError(f"{OP}: a per-batch gate {g_shape} is refused (it broadcasts over the rows only)")
+        # Stock's refusal, type and sentence (Refinement 6): a stock caller's expect_error(RuntimeError, ...) matches.
+        raise RuntimeError(
+            f"{OP}: fused_ternary_input_b broadcasts over the rows only when every upper dim is 1; "
+            f"a per-batch gate {g_shape} is refused"
+        )
     if kind == "full" and (g_shape[-2] != m or _prod(g_shape[:-2]) != lead):
         raise ValueError(
             f"{OP}: a full gate must hold A's rows (dim -2 == {m}, folded leading dims == {lead}), got {g_shape}"

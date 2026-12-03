@@ -223,7 +223,7 @@ and `block_k` 3 makes the walk pack-bound, 357 µs. Next: two-half line turns to
 DRAM read on each turn's critical path). Not done because it changes the line stream every split-lines walk shares,
 for an estimated ~3 %.
 
-### [ ] Refinement 6 — Refuse a per-batch gate the way stock does
+### [x] Refinement 6 — Refuse a per-batch gate the way stock does
 
 **Type**: feature (validation)
 

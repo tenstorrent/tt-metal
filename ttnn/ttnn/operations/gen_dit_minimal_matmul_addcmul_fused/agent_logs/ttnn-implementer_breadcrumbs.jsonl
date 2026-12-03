@@ -22,3 +22,4 @@
 {"event":"test_run","status":"measured","case":"Qwen wo","ablations":{"out_stub":387.6,"res_stub":400.6,"both":351.4},"min_m_blocks_2":535.4,"ts":"2026-12-03T05:32:33+00:00"}
 {"event":"fix_applied","text":"STAGE_IN_OUTPUT_CB (B staging aliased into cb_output_tiles, +2 residual rows) + RESIDUAL_PREFETCH_SPREAD graduated; Qwen wo 449.8 -> 430.8 us","ts":"2026-12-03T05:32:33+00:00"}
 {"event":"test_run","status":"pass","tests":"unit 101 + r5 regimes 5, golden loose+feature 81/81, regression 12/12","ts":"2026-12-03T05:32:33+00:00"}
+{"event":"test_run","status":"pass","tests":"test_gen_dit_minimal_matmul_addcmul_fused.py -k refus (14 passed); test_translated.py -k per_batch_gate_refused (1 passed)","refinement":6,"ts":"2026-12-03T11:42:56+00:00"}

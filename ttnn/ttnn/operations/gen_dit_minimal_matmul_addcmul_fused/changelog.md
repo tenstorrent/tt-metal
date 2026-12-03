@@ -2882,3 +2882,22 @@ Tests (bh-qbge-20, tt-metal 33bde179040 with the four ops placed):
 |---|---|---|---|---|---|
 | `compute_kernel_lib::matmul_block` (and the LLK `_llk_math_matmul_` MOP under it) | capability | the row end of a reuse walk is a separate `SETRWC` after the row's last MVMUL; nothing folds the operand release into that MVMUL's clear bits. The helper / LLK also still write the DEST offset (SETC16) per output tile (the seed's bypass reason) | — (the walk was already raw; seed: helper 466,300 vs raw 441,500 on its focus). This round, previous raw walk: FLUX to_out 327,400 | 322,800 (fold alone, median of 3) | `kernels/gen_dit_minimal_matmul_addcmul_fused_kwalk.hpp:133` (`math_call`) |
 | `compute_kernel_lib::matmul_block` (`LastBlockTarget::Interm`) | capability | no hook per row group inside the LAST K-block: `NoPostKBlock` runs only after a whole K-block, so the caller cannot consume a row group's final partials (and run its epilogue) while the rest of the block is still being walked | — (helper path not measured: the walk was already raw). Previous raw walk with the whole-block epilogue: FLUX to_out 327,200 | 314,400 (with the fold, same session) | `kernels/gen_dit_minimal_matmul_addcmul_fused_kwalk.hpp:201` (`matmul_accumulate_interm` last K-block), `kernels/gen_dit_minimal_matmul_addcmul_fused_compute.cpp:303` (`EpilogueRowHook`) |
+
+## Refinement 6 — Refuse a per-batch gate the way stock does
+- Date: 2026-12-03
+- What was done: `_check_contract` now refuses a gate tagged `per_batch` (dim -2 == 1 with an upper dim > 1) with a
+  `RuntimeError` whose message is `gen_dit_minimal_matmul_addcmul_fused: fused_ternary_input_b broadcasts over the rows
+  only when every upper dim is 1; a per-batch gate [...] is refused` — stock's type and sentence, still before any
+  device work. Every other contract refusal stays a `ValueError`; SUPPORTED / EXCLUSIONS / kernels / program descriptor
+  untouched. op_design.md Validation order updated to match. Reused: the existing `tag_gate` contract branch / Added:
+  only the exception type and message.
+- Accuracy achieved: n/a (host-side refusal; no numerical path changed)
+- Golden test progress: unchanged (per-batch gates are `INVALID` in feature_spec.py, so no golden cell reaches the
+  refusal; last full run 2179 passed, 0 failed). Translated `test_fused_ternary_per_batch_gate_refused` passes.
+- Issues encountered: None
+- Tests added: `test_stock_per_batch_gate_refused` in `test_gen_dit_minimal_matmul_addcmul_fused.py` — stock's exact
+  operands (A (2,1,256,512), B (512,1024), residual (2,1,256,1024), gate (2,1,1,1024)), its HiFi2 / fp32-DEST compute
+  config and `MinimalMatmulConfig(8,8,8,2,2)`, with `ttnn.experimental.dit_minimal_matmul_addcmul_fused` monkeypatched to
+  this op, checked with `expect_error(RuntimeError, "fused_ternary_input_b broadcasts over the rows only when every
+  upper dim is 1")`. The existing `test_contract_refusals[gate_per_batch]` (accepts ValueError or RuntimeError with the
+  op-name prefix) still passes.
