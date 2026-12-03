@@ -186,33 +186,27 @@ struct DramBandwidthSample {
     uint64_t bytes = 0;
     uint64_t write_ticks = 0;
     uint64_t read_ticks = 0;
+    uint32_t clock_mhz = 0;  // real AICLK of this device, from mesh_device->get_clock_rate_mhz()
 };
 
 struct DramBandwidthSummary {
-    uint32_t clock_mhz = 0;  // real device AICLK, from mesh_device->get_clock_rate_mhz()
     std::vector<DramBandwidthSample> samples;
 };
 
 static void accumulate_bandwidth_summary(
     DramBandwidthSummary& dst, const DramMultiInstanceSummary& run, uint32_t clock_mhz, uint32_t device_id) {
-    if (clock_mhz != 0u) {
-        dst.clock_mhz = clock_mhz;
-    }
     for (const auto& entry : run.per_core_results) {
         const DramBaseResult& r = entry.result;
         const uint64_t bytes = static_cast<uint64_t>(r.words_checked) * sizeof(uint32_t);
         if (bytes == 0u) {
             continue;
         }
-        dst.samples.push_back(
-            DramBandwidthSample{device_id, r.bank_id, bytes, r.ncrisc_write_active_ticks, r.ncrisc_read_active_ticks});
+        dst.samples.push_back(DramBandwidthSample{
+            device_id, r.bank_id, bytes, r.ncrisc_write_active_ticks, r.ncrisc_read_active_ticks, clock_mhz});
     }
 }
 
 static void merge_bandwidth_summary(DramBandwidthSummary& dst, const DramBandwidthSummary& src) {
-    if (src.clock_mhz != 0u) {
-        dst.clock_mhz = src.clock_mhz;
-    }
     dst.samples.insert(dst.samples.end(), src.samples.begin(), src.samples.end());
 }
 
@@ -317,24 +311,28 @@ static void log_bandwidth_summary(const char* test_name, const DramBandwidthSumm
     if (bw.samples.empty()) {
         return;
     }
-    const uint32_t clock_mhz = bw.clock_mhz;
 
     // Effective per-(device,bank) bandwidth: sum bytes and ticks across all core-jobs on the bank.
-    std::map<std::pair<uint32_t, uint32_t>, std::array<uint64_t, 3>>
-        per_bank;  // {device_id, bank} -> {bytes, write_ticks, read_ticks}
+    // Each device converts its ticks with its own clock.
+    std::map<std::pair<uint32_t, uint32_t>, std::array<uint64_t, 4>>
+        per_bank;  // {device_id, bank} -> {bytes, write_ticks, read_ticks, clock_mhz}
     for (const auto& s : bw.samples) {
         auto& a = per_bank[{s.device_id, s.bank_id}];
         a[0] += s.bytes;
         a[1] += s.write_ticks;
         a[2] += s.read_ticks;
+        if (s.clock_mhz != 0u) {
+            a[3] = s.clock_mhz;
+        }
     }
 
-    log_info(tt::LogTest, "=== {} DRAM Bandwidth by bank (NCRISC noc_async, clock={} MHz) ===", test_name, clock_mhz);
+    log_info(tt::LogTest, "=== {} DRAM Bandwidth by bank (NCRISC noc_async) ===", test_name);
     log_info(
         tt::LogTest,
-        "| {:>10} | {:>4} | {:>14} | {:>10} | {:>10} | {:>9} | {:>9} |",
+        "| {:>10} | {:>4} | {:>9} | {:>14} | {:>10} | {:>10} | {:>9} | {:>9} |",
         "DeviceId",
         "Bank",
+        "Clock MHz",
         "Bytes",
         "Wr GB/s",
         "Rd GB/s",
@@ -346,14 +344,16 @@ static void log_bandwidth_summary(const char* test_name, const DramBandwidthSumm
         const uint32_t bank = key.second;
         const double w_bpc = dram_bw_bpc(a[0], a[1]);
         const double r_bpc = dram_bw_bpc(a[0], a[2]);
+        const uint32_t clock_mhz = static_cast<uint32_t>(a[3]);
         const double w_gbps = dram_bw_gbps(a[0], a[1], clock_mhz);
         const double r_gbps = dram_bw_gbps(a[0], a[2], clock_mhz);
 
         log_info(
             tt::LogTest,
-            "| {:>10} | {:>4} | {:>14} | {:>10.2f} | {:>10.2f} | {:>9.2f} | {:>9.2f} |",
+            "| {:>10} | {:>4} | {:>9} | {:>14} | {:>10.2f} | {:>10.2f} | {:>9.2f} | {:>9.2f} |",
             dev,
             bank,
+            clock_mhz,
             a[0],
             w_gbps,
             r_gbps,
@@ -380,8 +380,8 @@ static void log_bandwidth_summary(const char* test_name, const DramBandwidthSumm
     w_samples.reserve(bw.samples.size());
     r_samples.reserve(bw.samples.size());
     for (const auto& s : bw.samples) {
-        w_samples.push_back(dram_bw_gbps(s.bytes, s.write_ticks, clock_mhz));
-        r_samples.push_back(dram_bw_gbps(s.bytes, s.read_ticks, clock_mhz));
+        w_samples.push_back(dram_bw_gbps(s.bytes, s.write_ticks, s.clock_mhz));
+        r_samples.push_back(dram_bw_gbps(s.bytes, s.read_ticks, s.clock_mhz));
     }
 
     const double w_min = *std::min_element(w_samples.begin(), w_samples.end());
