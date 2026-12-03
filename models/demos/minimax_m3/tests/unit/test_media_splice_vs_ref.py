@@ -333,8 +333,8 @@ def test_full_size_tables_refill_in_place(mesh_device, device_params):
 @parametrize_mesh_with_fabric(mesh_shapes=[(1, 1), (2, 4), (8, 4)], linear_fabric=True)
 @pytest.mark.parametrize("shard_vocab_on_sp", [True, False], ids=["vocab_sharded_2d", "by_position_1d"])
 def test_fixed_height_buffers_stay_put(mesh_device, device_params, shard_vocab_on_sp):
-    """With fixed_height, a whole-chunk image, a small one and none refill the same table, lookup and is_img, as a
-    captured splice needs, and each forward gets only its own image rows."""
+    """With fixed_height, a whole-chunk image, a small one and none (twice) refill the same table, lookup and is_img,
+    as a captured splice needs, and each forward gets only its own image rows."""
     mesh_shape = tuple(mesh_device.shape)
     sp = mesh_shape[0]
     torch.manual_seed(0)
@@ -354,7 +354,7 @@ def test_fixed_height_buffers_stay_put(mesh_device, device_params, shard_vocab_o
     )
     addresses = lambda: [t.buffer_address() for t in (buffers.table, buffers.lookup, buffers.is_img)]
     before = addresses()
-    for images in ([(0, CHUNK)], [(10, 5)], []):
+    for images in ([(0, CHUNK)], [(10, 5)], [], []):
         refs = [MediaRef(0, s, s + n, bytes([i + 1]) * 32) for i, (s, n) in enumerate(images)]
         embs = {r.media_key: torch.randn(r.num_tokens, HIDDEN).to(torch.bfloat16) for r in refs}
         rows_of = lambda r: embs[r.media_key].view(torch.int16).numpy()

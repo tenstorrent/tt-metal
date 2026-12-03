@@ -63,6 +63,7 @@ class MediaSpliceBuffers:
         self.is_img = self._to_device(
             torch.zeros(1, 1, s_total, 1, dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self._is_img_dims
         )
+        self._has_images = False
         self._fixed_height = None
         if fixed_height:
             # Row 0, then at most one slot per position an SP row holds.
@@ -117,6 +118,12 @@ class MediaSpliceBuffers:
 
     # TODO(#66176): write each forward's image rows straight to each chip's shard, without the host table.
     def refill(self, plan: SplicePlan) -> None:
+        # Without images, where() keeps every token once is_img is all zeros, whatever lookup and the table hold.
+        if not plan.runs and self.table is not None:
+            if self._has_images:
+                self._write_is_img(plan.is_img)
+                self._has_images = False
+            return
         self.table, host, views = self.table_for(self._fixed_height or plan.height)
         cols = self.hidden // self.tp
         for sp_row, slot, rows in plan.runs:
@@ -127,9 +134,13 @@ class MediaSpliceBuffers:
             self._host(plan.lookup.reshape(self.sp, 1, -1), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self._sp_only),
             self.lookup,
         )
+        self._write_is_img(plan.is_img)
+        self._has_images = bool(plan.runs)
+
+    def _write_is_img(self, is_img: torch.Tensor) -> None:
         ttnn.copy_host_to_device_tensor(
             self._host(
-                plan.is_img.reshape(1, 1, -1, 1).to(torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self._is_img_dims
+                is_img.reshape(1, 1, -1, 1).to(torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self._is_img_dims
             ),
             self.is_img,
         )
