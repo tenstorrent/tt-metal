@@ -223,7 +223,6 @@ def _struct_mask_on():
     return os.environ.get("DSV41_STRUCTURED_SPEC", "0") == "1" or os.environ.get("DSV41_STRUCT_MASK", "0") == "1"
 
 
-@_register_mm
 def _idle_park_on():
     """DSV41_IDLE_POS_NEG=1 (default off; read per call): rows NOT in a verify call that belong to a prompt in progress (the plugin's chunked prefill, ``inprog.parked()``)
     run the verify block at their parked position ``end`` (like the plain decode step, vllm_state.build_decode_inputs), not at position 0. At base 0 the block's
@@ -248,6 +247,7 @@ def park_idle_rows(base, live_rows, parked, row_of=None):
     return out
 
 
+@_register_mm
 class DeepseekV41ForCausalLM(SupportsMultiModal):
     """tt-vllm-plugin model class (see the module docstring)."""
 
