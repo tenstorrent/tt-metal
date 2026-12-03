@@ -378,6 +378,15 @@ class VisionP:
             assert (
                 settings.get("ENGRAM_HOST_IMPL") == "cpp"
             ), "P_VIS: image rows are zeroed by the C++ hash (ENGRAM_HOST_IMPL=cpp)"
+            # (row -1 -> a zero row only in the C++ hash + the resident table's tiling: the served path, resident bfp8
+            # with ENGRAM_ASYNC + HOST_HIDE. The reference-hash paths and the mmap table's gather would hash or reject an
+            # image position instead.)
+            assert (
+                settings.get("ENGRAM_TABLE") == "resident" and settings.get("ENGRAM_ROWS") == "bfp8"
+            ), "P_VIS: the Engram zero rows need the resident bfp8 table (ENGRAM_TABLE=resident, ENGRAM_ROWS=bfp8)"
+            assert getattr(
+                self.model, "_host_hide", False
+            ), "P_VIS: Engram jobs must hash in C++ (ENGRAM_ASYNC=on, HOST_HIDE on)"
         self.sentinel = enable_engram_sentinel(self.model.engram) if self.model.engram else None
         self.cur = None  # (W, Kb) of the chunk running with images
         self._cur_mask = None
