@@ -367,22 +367,57 @@ def _write_entry_rows(exp, attn, b, e0, n, rows, k8, *, ratio, ent, idx):
         # out one ic-row block at a time (_write_idx_blocks); an aligned chunk keeps the two writes (same ops as before).
         # The entries' 8-row interleave only needs e0 and n on 16 rows.
         assert e0 % 16 == 0 and n % 16 == 0, (e0, n)
-        aligned = e0 % (2 * ic) == 0 and n % (2 * ic) == 0
         ent_c = _chip_major(rows, 8)
-        idx_c = _chip_major(k8, ic) if aligned else None
         for c in range(2):
             er = ttnn.slice(ent_c, [c, 0, 0, 0], [c + 1, 1, n // 2, HEAD_DIM])
             attn._write_rm(ent, er, b, c * S2 + e0 // 2)
             ttnn.deallocate(er)
-            if aligned:
-                kr = ttnn.slice(idx_c, [c, 0, 0, 0], [c + 1, 1, n // 2, INDEX_HEAD_DIM])
-                ttnn.kv_cache.fill_cache_for_user_(idx, kr, b, update_idx=c * S2 + e0 // 2)
-                ttnn.deallocate(kr)
         ttnn.deallocate(ent_c)
-        if aligned:
-            ttnn.deallocate(idx_c)
-        else:
-            _write_idx_blocks(idx, k8, b, e0, n, ic, S2)
+        _write_keys_cp2(idx, k8, b, e0, n, ic, S2)  # (DS41F-0183 lean 3: the key half, shared with _write_entry_halves)
+
+
+def _write_keys_cp2(idx, k8, b, e0, n, ic, S2):
+    """The index-key half of _write_entry_rows' CP2 branch (unchanged ops; the entry writes it used to interleave with
+    go to a different tensor, so the order does not change any byte)."""
+    if e0 % (2 * ic) == 0 and n % (2 * ic) == 0:
+        idx_c = _chip_major(k8, ic)
+        for c in range(2):
+            kr = ttnn.slice(idx_c, [c, 0, 0, 0], [c + 1, 1, n // 2, INDEX_HEAD_DIM])
+            ttnn.kv_cache.fill_cache_for_user_(idx, kr, b, update_idx=c * S2 + e0 // 2)
+            ttnn.deallocate(kr)
+        ttnn.deallocate(idx_c)
+    else:
+        _write_idx_blocks(idx, k8, b, e0, n, ic, S2)
+
+
+def _write_entry_halves(exp, attn, b, e0, n, halves, k8, *, ratio, ent, idx):
+    """DS41F-0183 lean restore 3 (CP2 only): _write_entry_rows for a host-prefix RESTORED chunk whose entry rows come
+    from the record already in the export's chip-major order -- ``halves`` [h0, h1], each [1, 1, n / 2, 512] bf16
+    ROW_MAJOR (what _chip_major(rows, 8)'s halves become after _write_rm's TILE -> ROW_MAJOR: exact moves), written by
+    the writer's update_padded_kv_cache pieces; the keys as _write_entry_rows (``k8`` bfp8 TILE). Consumes ``halves``.
+    """
+    assert cp2_split() and os.environ.get("V41_EXPORT_CP2_IDX", "1") != "0", "lean restore 3: the CP2 split export only"
+    S2 = exp.max_seq_len // ratio // 2
+    ic = index_split_chunk()
+    assert e0 % 16 == 0 and n % 16 == 0, (e0, n)
+    for c in range(2):
+        h, row = halves[c], c * S2 + e0 // 2
+        piece = attn._piece_rows(n // 2, row, int(ent.shape[2]))
+        pieces = (
+            [h]
+            if piece == n // 2
+            else [
+                ttnn.slice(h, [0, 0, j * piece, 0], [1, 1, (j + 1) * piece, HEAD_DIM]) for j in range(n // 2 // piece)
+            ]
+        )
+        try:
+            attn._write_rm_pieces(ent, pieces, b, row)
+        finally:
+            for p in pieces:
+                ttnn.deallocate(p)
+            if h.is_allocated():
+                ttnn.deallocate(h)
+    _write_keys_cp2(idx, k8, b, e0, n, ic, S2)
 
 
 def idx_block_writes(e0: int, n: int, ic: int, S2: int) -> list:

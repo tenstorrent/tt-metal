@@ -236,7 +236,19 @@ class HostPrefix:
         if not cp2_split():
             return []
         out = []
-        for idx, i in enumerate(wins):
+        xe_on, xw_on = _flag("DNIJ_RESTORE_XE", "1"), _flag(
+            "DNIJ_RESTORE_XW", "1"
+        )  # (bisect switches for lean 3 / lean 2)
+        for j, i in enumerate(
+            rt.sources if xe_on else []
+        ):  # lean restore 3: each source's entry rows, chip-major halves
+            p = parts[2 * j]
+            n, w = int(p.shape[-2]), int(p.shape[-1])
+            if w != 512 or n % 16:
+                return []
+            halves = p.reshape(n // 16, 2, 8, 512).permute(1, 0, 2, 3).reshape(2, n // 2, 512)
+            out += [(("xe", i, 0), halves[0].contiguous()), (("xe", i, 1), halves[1].contiguous())]
+        for idx, i in enumerate(wins if xw_on else []):
             p = parts[nkv + idx]
             if tuple(p.shape) != (192, 512):
                 return []  # (an unexpected record shape: the device path)
@@ -311,21 +323,27 @@ class HostPrefix:
             raise ValueError(f"host prefix: a record of {len(parts)} pieces, the model needs {nkv} + {len(wins)}")
         dev = self._bulk(st, parts, nkv, wins, end) if _flag(ENV_BULK, "1") else None
         xw = {key: dev.pop(key) for key in [key for key in (dev or {}) if isinstance(key, tuple)]}
+        xe = {}
+        for key in [key for key in xw if key[0] == "xe"]:
+            xe.setdefault(key[1], [None, None])[key[2]] = xw.pop(key)
         try:
-            self._restore_writes(rt, st, kv, slot, start, end, ids, parts, nkv, dev)
+            self._restore_writes(rt, st, kv, slot, start, end, ids, parts, nkv, dev, xe)
             if xw:
                 rt._export_windows_restored(st, slot, end, kv.export, xw)
             else:
                 rt._export_windows(st, slot, end, True, False, kv.export)
         finally:
-            for t in xw.values():  # (an error part way: the carries not handed over yet)
-                ttnn.deallocate(t)
+            for t in [*xw.values(), *(t for pair in xe.values() for t in pair)]:  # (an error part way: not handed over)
+                if t is not None and t.is_allocated():
+                    ttnn.deallocate(t)
 
-    def _restore_writes(self, rt, st, kv, slot, start, end, ids, parts, nkv, dev):
+    def _restore_writes(self, rt, st, kv, slot, start, end, ids, parts, nkv, dev, xe=None):
         from .runtime import _Chunk
 
         try:
             rt._ctx = ctx = _Chunk(slot, start, end, kv.export)
+            if xe:
+                ctx.host_ent = xe  # lean restore 3: _on_write takes each source's entries from these (and pops them)
             try:
                 k = 0
                 for i in rt.sources:

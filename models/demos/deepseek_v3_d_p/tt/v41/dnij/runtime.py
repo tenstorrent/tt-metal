@@ -67,6 +67,7 @@ from models.demos.deepseek_v3_d_p.tt.v41.kv_export import (
     HEAD_DIM,
     INDEX_HEAD_DIM,
     RING,
+    _write_entry_halves,
     _write_entry_rows,
     _write_window,
     build_v41_kv_chunk_table,
@@ -218,6 +219,17 @@ class DnijPortKv:
         return list(self.their.layer_ids)
 
 
+class _FromRecord:
+    """ctx.pending's marker for a restored chunk's entries (lean restore 3): nothing on the device to free yet."""
+
+    @staticmethod
+    def is_allocated() -> bool:
+        return False
+
+
+_FROM_RECORD = _FromRecord()
+
+
 @dataclass
 class _Chunk:
     """One computed chunk's export bookkeeping (the taps write while their model runs)."""
@@ -227,6 +239,7 @@ class _Chunk:
     end: int
     exp: object
     pending: dict = field(default_factory=dict)  # source layer -> its tilized entries, waiting for its keys
+    host_ent: dict = field(default_factory=dict)  # lean restore 3: source layer -> its record's chip-major entry halves
     done: dict = field(default_factory=dict)  # source layer -> (entries, keys) pairs written
 
 
@@ -570,12 +583,15 @@ class DnijPortRuntime:
             raise RuntimeError(
                 f"dnij port: layer {layer} rows [{e0}, {e0 + n}) past the export ({exp.max_seq_len // ratio})"
             )
-        t = ttnn.to_layout(rows_rm, ttnn.TILE_LAYOUT)
         if kind == "ckv":
             if layer in ctx.pending:
                 raise RuntimeError(f"dnij port: layer {layer}: a second entries write before its keys")
-            ctx.pending[layer] = t
+            if layer in ctx.host_ent:  # lean restore 3: the entries come from the record (host-prepared halves)
+                ctx.pending[layer] = _FROM_RECORD
+                return
+            ctx.pending[layer] = ttnn.to_layout(rows_rm, ttnn.TILE_LAYOUT)
             return
+        t = ttnn.to_layout(rows_rm, ttnn.TILE_LAYOUT)
         rows_t = ctx.pending.pop(layer, None)
         if rows_t is None:
             ttnn.deallocate(t)
@@ -583,10 +599,24 @@ class DnijPortRuntime:
         k8 = ttnn.typecast(t, ttnn.bfloat8_b)
         ttnn.deallocate(t)
         ent, idx_t = (exp.ent2, exp.idx2) if ratio == 2 else (exp.ent1, exp.idx1)
-        _write_entry_rows(
-            exp, self.writer, exp.ent_batch(slot, layer), e0, n, rows_t, k8, ratio=ratio, ent=ent, idx=idx_t
-        )
-        ttnn.deallocate(rows_t)
+        if rows_t is _FROM_RECORD:
+            _write_entry_halves(
+                exp,
+                self.writer,
+                exp.ent_batch(slot, layer),
+                e0,
+                n,
+                ctx.host_ent.pop(layer),
+                k8,
+                ratio=ratio,
+                ent=ent,
+                idx=idx_t,
+            )
+        else:
+            _write_entry_rows(
+                exp, self.writer, exp.ent_batch(slot, layer), e0, n, rows_t, k8, ratio=ratio, ent=ent, idx=idx_t
+            )
+            ttnn.deallocate(rows_t)
         ttnn.deallocate(k8)
         ctx.done[layer] = ctx.done.get(layer, 0) + 1
 
