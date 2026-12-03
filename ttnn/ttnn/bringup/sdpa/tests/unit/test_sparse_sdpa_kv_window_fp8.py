@@ -10,8 +10,9 @@ CB and are tilized into the same bf16 K tiles (fp8 -> bf16 exact). Covered here,
 - full and partial windows, top-k parts of 0 / 1 / 31 / 32 / 200 / 512: the output equals KV_WINDOW (BF16 kv + the
   same bf16 window) on the bf16 copy of the same fp8 values, bit for bit (H 32 / 64, full grid and the 110-core cap);
 - PCC >= 0.999 vs float64 on the exact values (fp8 history decoded, bf16 window);
-- deterministic (A, B, A x5); the refusals (record window, fp8 q, TOPK == k_chunk, fp32 DEST off, high_precision);
-- ttnn's host fp32 -> fp8 conversion is exact on the reference's values (read back equal)."""
+- deterministic (A, B, A x5); the refusals (record window, fp8 q, TOPK == k_chunk, fp32 DEST off, high_precision).
+(The bit-equality also shows ttnn's host fp8 conversion is exact on the reference's values: to_torch of an FP8_E4M3
+tensor is not supported on this tree, so it is not read back directly.)"""
 
 import importlib.util
 from pathlib import Path
@@ -88,15 +89,6 @@ def _op(device, q, win, hist, idx, sink, fmt, max_grid=None):
 def _diff_rows(got, exp):
     d = (got.float() != exp.float()).any(-1)[0]  # [H, S]
     return d, d.any(0).nonzero().flatten().tolist()
-
-
-def test_host_fp8_conversion_is_exact(device):
-    g = torch.Generator().manual_seed(11)
-    v = R.fp8_rows(64, K_DIM, g)
-    t = ttnn.from_torch(v.view(1, 1, 64, K_DIM), dtype=ttnn.fp8_e4m3, layout=ttnn.ROW_MAJOR_LAYOUT)
-    assert torch.equal(ttnn.to_torch(t).float().view(64, K_DIM), v)
-    td = ttnn.to_device(t, device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-    assert torch.equal(ttnn.to_torch(td).float().view(64, K_DIM), v)
 
 
 @pytest.mark.parametrize("grid", [None, (11, 10)], ids=["full_grid", "cap110"])

@@ -6,8 +6,9 @@ KV_WINDOW_FP8 (pone kern D2) on P's mesh setup: 4x8, FABRIC_1D_RING, fabric payl
 chunk sizes (q rows chunk / 32 a chip, 64 heads, window table [carry 128 | own rows], top-k 512, the 110-core grid,
 fp32 DEST) every window mode's program is built (validation, CB allocation under l1_small, JIT compile of reader /
 writer / compute) and enqueued: KV_WINDOW_FP8, ROW_BFP4 + bf16 window (P today), KV_WINDOW (bf16), FP8 without a window.
-Mock = no execution: outputs are not checked here (G1 does that on a device). Also: ttnn's host fp8 conversion is exact
-on the reference's values, and the refusals (host-side validation). Prints KERN_G0M lines; MOCK_OK at the end."""
+Mock = no execution: outputs are not checked here (G1 does that on a device). Also the refusals (host-side validation).
+(ttnn's fp8 conversion is checked in G1: to_torch of an FP8_E4M3 tensor is not supported on this tree, but the
+op's output bit-equal to KV_WINDOW on the bf16 copy shows the device holds the reference's exact values.) Prints KERN_G0M lines; MOCK_OK at the end."""
 
 import importlib.util
 from pathlib import Path
@@ -53,15 +54,6 @@ def _rep(t, mesh, dtype):
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
         mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
     )
-
-
-def test_host_fp8_conversion_is_exact():
-    g = torch.Generator().manual_seed(11)
-    v = R.fp8_rows(256, K_DIM, g)
-    t = ttnn.from_torch(v.view(1, 1, 256, K_DIM), dtype=ttnn.fp8_e4m3, layout=ttnn.ROW_MAJOR_LAYOUT)
-    back = ttnn.to_torch(t).float().view(256, K_DIM)
-    assert torch.equal(back, v)
-    logger.info(f"KERN_G0M host fp8 conversion exact on {v.numel()} values ({len(torch.unique(v))} distinct)")
 
 
 _PARAMS = [
