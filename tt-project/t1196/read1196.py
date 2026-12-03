@@ -94,9 +94,17 @@ for arm, what in ARMS.items():
     r = arms[arm]
     if r["rec"]:
         rec = r["rec"]
-        out(f"  {arm} ({what}): ran in blx04 job {rec.get('job')}, forward {rec.get('render_s')} s as the job's log prints it.")
+        out(f"  {arm} ({what}): ran in blx04 job {rec.get('job')}; its clip of {rec.get('forwards')} forwards took {rec.get('render_s')} s in the job's log.")
         out(f"       to_out in force: {json.dumps(rec.get('to_out_seen'))}")
-        out(f"       SDPA in force:   {json.dumps(rec.get('sdpa_seen'))}")
+        forced = rec.get("sdpa_chunks_forced")
+        if "sdpa" in (rec.get("settings") or []):
+            chunks = "q %s, k %s (forced: the kernel refused the tree's q 256, k 512)" % tuple(forced) if forced else "the tree's"
+            out("       the blocks' SDPA (from the driver's code, not recorded per call): HiFi4 in the compute config, "
+                f"fp32_dest_acc_en on, chunk sizes {chunks}.")
+        else:
+            out("       the blocks' SDPA (from the tree's code, not recorded per call): HiFi2 in the compute config, matmul "
+                "fidelity HiFi4 in the program config (the switch), fp32_dest_acc_en off, q 256, k 512 (2368 rows a device).")
+        out(f"       first ring attention call of the clip (the prompt encoder's, by its settings; not a block's): {json.dumps(rec.get('sdpa_seen'))}")
         if rec.get("warnings") or rec.get("errors"):
             out(f"       warnings: {rec.get('warnings') or 'none'}; errors: {rec.get('errors') or 'none'}")
     elif r["refused"]:
