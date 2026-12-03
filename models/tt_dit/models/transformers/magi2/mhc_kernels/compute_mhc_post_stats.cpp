@@ -123,7 +123,9 @@ void kernel_main() {
     // a42 "postrm": units u = r * NQ + q dealt in order over the cores (consecutive chunks of a row on one core), the
     // row's coefficient broadcasts made once per row tile, each unit's phi chunk at its own slot of CB_PHI (s * KC *
     // WT). The same per-unit arithmetic (the same partials, bit-identical)
-    static_assert(!MHC_V3 && !MHC_V2 && !MHC_PAIR, "MHC_RMAJOR: the mode 0 / 3 mix");
+#if MHC_V3 || MHC_V2 || MHC_PAIR
+#error "MHC_RMAJOR: the mode 0 / 3 mix only"
+#endif
     constexpr uint32_t UBASE = MHC_TOTAL / MHC_NCORES, UREM = MHC_TOTAL % MHC_NCORES;
     const uint32_t ucount = UBASE + (core_i < UREM ? 1 : 0);
     const uint32_t ustart = core_i * UBASE + (core_i < UREM ? core_i : UREM);
