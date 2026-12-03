@@ -449,6 +449,8 @@ def test_preview_pass_time(mesh_device):
         switches["expkx3"] = _expkx_switch("MAGI2_AB_EXPKX3", "xrmag=1+nomask=1+plan2=1")
         switches["expkx4"] = _expkx_switch("MAGI2_AB_EXPKX4", "gfold=1")
         switches["expkx5"] = _expkx_switch("MAGI2_AB_EXPKX5", "xrmag=1+nomask=1+plan2=1+gfold=1")
+        switches["expkx6"] = _expkx_switch("MAGI2_AB_EXPKX6", "wlbf16=1")
+        switches["expkx7"] = _expkx_switch("MAGI2_AB_EXPKX7", "xrmag=1+nomask=1+plan2=1+gfold=1+wlbf16=1")
         switches["combk"] = (lambda on: tm_mod.COMBINE_KERNEL.update(on=on), lambda: tm_mod.COMBINE_KERNEL["on"])
         # routing index as kernels (bit-identical; a24): off vs on, the expert / combine kernels on
         switches["expidx"] = (lambda on: tm_mod.EXPIDX.update(on=on), lambda: tm_mod.EXPIDX["on"])

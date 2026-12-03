@@ -1580,6 +1580,9 @@ class CoreMultiHeadMoE(Module):
                 w_bf16, in_dim=2, out_dim=3, num_links=lay.ccl_manager.num_links,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG, topology=lay.ccl_manager.topology, cluster_axis=lay.sp_axis,
             )  # fmt: skip
+            if (self.fused_experts and expert_kernel.wl_bf16_ok() and self._idx_path_static() and not NAN_WATCH["on"]
+                    and wl.layout == ttnn.TILE_LAYOUT and wl.shape[-1] == expert_kernel.IX_EC):  # fmt: skip
+                return wl  # a44 wlbf16: the index scan / combine read the bf16 weights (no typecast)
             return ttnn.typecast(wl, ttnn.float32)
         except Exception as e:  # noqa: BLE001 - any rejection: all-gather + selection matmul
             MOE_A2A["on"] = False

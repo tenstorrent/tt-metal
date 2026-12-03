@@ -46,7 +46,13 @@ void kernel_main() {
     constexpr uint32_t B = IX_T / IX_P, R = IX_T % IX_P;
 
     const auto y_acc = TensorAccessor(y_args, y_addr, ROW_BYTES);
-    const auto wl_acc = TensorAccessor(wl_args, wl_addr, TILE_BYTES);
+#ifndef WL_BF16
+#define WL_BF16 0
+#endif
+    // a44 WL_BF16 (with CMASK): wl in bfloat16 (no typecast op); a weight's fp32 bits = its bf16 bits << 16 (exact)
+    constexpr uint32_t WL_BYTES = 32 * 32 * (WL_BF16 ? 2 : 4);
+    static_assert(!WL_BF16 || CMASK, "WL_BF16 needs CMASK");
+    const auto wl_acc = TensorAccessor(wl_args, wl_addr, WL_BYTES);
     const auto cnt_acc = TensorAccessor(cnt_args, cnt_addr, ROW);
     const auto ltab_acc = TensorAccessor(ltab_args, ltab_addr, ROW);
 #if CMASK  // mtab [HL * T, 32] uint32 (same layout as ltab): token i's routed experts as bits (the index scan's)
@@ -88,7 +94,7 @@ void kernel_main() {
             }
             issued_chunk = h * IX_P + c;
         }
-        noc.async_read(wl_acc, CoreLocalMem<uint32_t>(buf_l1 + b * BUF), TILE_BYTES, {.page_id = tt}, {});
+        noc.async_read(wl_acc, CoreLocalMem<uint32_t>(buf_l1 + b * BUF), WL_BYTES, {.page_id = tt}, {});
         noc.async_read(ltab_acc, CoreLocalMem<uint32_t>(buf_l1 + b * BUF + TILE_BYTES), ROW, {.page_id = tt}, {});
 #if CMASK
         noc.async_read(mtab_acc, CoreLocalMem<uint32_t>(buf_l1 + b * BUF + TILE_BYTES + ROW), ROW, {.page_id = tt}, {});
@@ -128,11 +134,19 @@ void kernel_main() {
         for (uint32_t i = 0; i < 32; ++i) {
             uint32_t m = mrow[i];
             uint32_t n = 0;
+#if WL_BF16
+            const uint16_t* row = reinterpret_cast<const uint16_t*>(tile) + (i >> 4) * 512 + (i & 15) * 16;
+#else
             const uint32_t* row = tile + (i >> 4) * 512 + (i & 15) * 16;
+#endif
             while (m != 0) {
                 const uint32_t e = __builtin_ctz(m);
                 m &= m - 1;
+#if WL_BF16
+                const uint32_t bits = static_cast<uint32_t>(row[(e >> 4) * 256 + (e & 15)]) << 16;
+#else
                 const uint32_t bits = row[(e >> 4) * 256 + (e & 15)];
+#endif
                 const uint32_t r = (h * 32 + e) * IX_N + rank[e];
                 rank[e] = rank[e] + 1;
                 if (n < MAX_SLOTS && r < TABLE_ROWS) {

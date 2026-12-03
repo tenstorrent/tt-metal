@@ -80,6 +80,9 @@ CFG = {
     "plan2": int(os.environ.get("MAGI2_EXPK_PLAN2", "0")),
     # gfold 1: no gather pass; the expert reader reads the index scan's cnt table and per-chunk lists itself
     "gfold": int(os.environ.get("MAGI2_EXPK_GFOLD", "0")),
+    # wlbf16 1: the routing weights stay bf16 (no typecast after the all-to-all); the index scan / dense combine
+    # read bf16 (fp32 bits = bf16 bits << 16: the same values)
+    "wlbf16": int(os.environ.get("MAGI2_EXPK_WLBF16", "0")),
     "stamp": 0,  # 1: per-core wall-clock stamps into LAST_STAMP [ncores, 16] uint32 (timing tests)
 }
 
@@ -265,9 +268,17 @@ def combine(y: ttnn.Tensor, row_index: ttnn.Tensor, weights: ttnn.Tensor, skip_r
 IX_EC = 32  # local experts per head (one fp32 tile column of wl)
 
 
+def wl_bf16_ok() -> bool:
+    """a44 wlbf16: the routing index scan and the dense combine (with the scan's masks) read bf16 routing weights."""
+    c = cfg()
+    return bool(c["wlbf16"] and c["iscan"] and c["cdense"] and c["cmask"])
+
+
 def index_supported(wl: ttnn.Tensor) -> bool:
     """wl [1, hl, n, 32] fp32 TILE interleaved, n a multiple of 32, enough cores for one per expert + 1."""
-    if wl.layout != ttnn.TILE_LAYOUT or wl.dtype != ttnn.float32 or wl.memory_config().is_sharded():
+    if wl.layout != ttnn.TILE_LAYOUT or wl.memory_config().is_sharded():
+        return False
+    if wl.dtype != ttnn.float32 and not (wl.dtype == ttnn.bfloat16 and wl_bf16_ok()):
         return False
     if wl.shape[-1] != IX_EC or wl.shape[-2] % TILE or len(wl.shape) != 4:
         return False
@@ -313,8 +324,9 @@ def routing_index(wl: ttnn.Tensor, gfold: bool = False):
     iscan = cfg()["iscan"]  # a35: scan skips all-zero face rows; gather writes the routed entries only (default off)
     mask = int(bool(cfg()["cmask"] and cfg()["cdense"]))  # a35: per-tile routed-expert bit masks for the combine
     ntmax = t // p + (1 if t % p else 0)
+    bf16 = int(wl.dtype == ttnn.bfloat16)  # a44 wlbf16 (index_supported checked wl_bf16_ok)
     defines += [("IX_FASTSCAN", str(iscan)), ("IX_NOPAD", str(iscan)), ("IX_MASK", str(mask)),
-                ("IX_NTMAX", str(ntmax)), ("EX_FENCE", str(cfg()["fence"]))]  # fmt: skip
+                ("IX_NTMAX", str(ntmax)), ("EX_FENCE", str(cfg()["fence"])), ("IX_BF16", str(bf16))]  # fmt: skip
     mtab = _u32(device, [hl * t, IX_EC]) if mask else None
     acc = lambda x: ttnn.TensorAccessorArgs(x).get_compile_time_args()  # noqa: E731
 
@@ -324,6 +336,7 @@ def routing_index(wl: ttnn.Tensor, gfold: bool = False):
             ttnn.CBFormatDescriptor(buffer_index=index, data_format=ttnn.uint32, page_size=nbytes)])  # fmt: skip
 
     key = ("expidx", id(device), hl, n, t, p, lmax, grid.x, grid.y, iscan, mask, cfg()["fence"], _layouts([wl]))
+    key += ("bf16",) if bf16 else ()
     hit = _PROGRAMS.get(key + (bool(gfold),))
     if hit is None:
         scan = ttnn.KernelDescriptor(
@@ -379,7 +392,10 @@ def combine_idx(y: ttnn.Tensor, wl: ttnn.Tensor, tables, slots: int) -> ttnn.Ten
     pipe = pipe or dense
     cdiag = cfg()["cdiag"] if dense else 0
     fz = (cfg()["fence"], cfg()["czero"], cfg()["dzero"])
+    wl16 = int(wl.dtype == ttnn.bfloat16)  # a44 wlbf16: needs the dense reader with the scan's masks
+    assert not wl16 or (dense and mtab is not None), "bf16 routing weights: cdense + cmask"
     key = ("combine_idx", id(device), y.shape[0], d, hl, n, p, slots, pipe, dense, cdiag, fz, _layouts(io))
+    key += ("bf16",) if wl16 else ()
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
@@ -394,6 +410,7 @@ def combine_idx(y: ttnn.Tensor, wl: ttnn.Tensor, tables, slots: int) -> ttnn.Ten
             reader_src, compute_src = "reader_combine_dense.cpp", "compute_combine_dense.cpp"
             defines += [("CDIAG", str(cdiag))]  # diagnostics only (wrong results): 1 no scan, 2 no math, 4 no writes
             defines += [("CMASK", "1" if mtab is not None else "0")]  # routed experts from the scan's mask rows
+            defines += [("WL_BF16", str(wl16))]
         xrm_pages = (2 if pipe else 1) * slots * dt  # pipelined: the reader runs a token tile ahead
 
         def cb(index, pages, dtype, page):

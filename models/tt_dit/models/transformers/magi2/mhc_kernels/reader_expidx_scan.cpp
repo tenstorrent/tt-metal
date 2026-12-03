@@ -32,7 +32,11 @@ void kernel_main() {
     constexpr auto ltab_args = TensorAccessorArgs<cnt_args.next_compile_time_args_offset()>();
     constexpr auto list_args = TensorAccessorArgs<ltab_args.next_compile_time_args_offset()>();
 
-    constexpr uint32_t TILE_BYTES = 32 * 32 * 4;
+#ifndef IX_BF16
+#define IX_BF16 0
+#endif
+    // a44 IX_BF16: wl in bfloat16 (the all-to-all's output, no typecast): a face row is 8 words of 2 weights each
+    constexpr uint32_t TILE_BYTES = 32 * 32 * (IX_BF16 ? 2 : 4);
     constexpr uint32_t ROW = 32 * 4;  // one cnt / ltab row
     constexpr uint32_t B = IX_T / IX_P, R = IX_T % IX_P;
 
@@ -86,6 +90,44 @@ void kernel_main() {
 #if IX_MASK  // mtab row of the tile: token i's routed experts as bits (meta rows after the ltab rows)
         volatile tt_l1_ptr uint32_t* mrow = meta + 32 + (IX_NTMAX + k) * 32;
 #endif
+#if IX_BF16
+        for (uint32_t i = 0; i < 32; ++i) {
+            uint32_t mask = 0;
+            // row i: faces (i / 16) * 2 + 0 / 1 (256 bf16 = 128 words each), row i % 16 (8 words)
+            const uint32_t* row = const_cast<const uint32_t*>(tile) + (i >> 4) * 256 + (i & 15) * 8;
+            for (uint32_t half = 0; half < 2; ++half) {
+                const uint32_t* rw = row + half * 128;
+                uint32_t any = 0;
+#pragma GCC unroll 8
+                for (uint32_t q = 0; q < 8; ++q) {
+                    any |= rw[q];
+                }
+                if (any == 0) {
+                    continue;
+                }
+                for (uint32_t j = 0; j < 8; ++j) {
+                    const uint32_t w2 = rw[j];
+                    if (w2 == 0) {
+                        continue;
+                    }
+                    for (uint32_t s = 0; s < 2; ++s) {
+                        const uint32_t b16 = (w2 >> (16 * s)) & 0xFFFFu;
+                        if (b16 - 1u < 0x7F80u) {  // > 0 (positive, nonzero, not NaN)
+                            const uint32_t e = half * 16 + 2 * j + s;
+                            list[e * IX_LMAX + cnt[e]] = tok0 + i;
+                            cnt[e]++;
+                            mask |= 1u << e;
+                        }
+                    }
+                }
+            }
+#if IX_MASK
+            mrow[i] = mask;
+#else
+            (void)mask;
+#endif
+        }
+#else
         for (uint32_t i = 0; i < 32; ++i) {
 #if IX_MASK
             uint32_t mask = 0;
@@ -120,6 +162,7 @@ void kernel_main() {
             mrow[i] = mask;
 #endif
         }
+#endif
     }
     for (uint32_t e = 0; e < 32; ++e) {
         meta[e] = cnt[e];
