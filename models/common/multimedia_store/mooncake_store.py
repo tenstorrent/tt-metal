@@ -318,7 +318,7 @@ class MooncakeEmbeddingReader:
 
     def _grow_read_buffer(self, nbytes: int) -> None:
         """Make the read buffer at least nbytes, doubling it, or exactly nbytes when the doubled size cannot be
-        registered. A buffer that fails to register leaves none."""
+        registered. When neither size registers, no read buffer is left; a failed unregistration keeps the old one."""
         if nbytes <= self._read_buffer.nbytes:
             return
         doubled = max(nbytes, 2 * self._read_buffer.nbytes)
