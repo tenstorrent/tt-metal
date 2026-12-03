@@ -75,3 +75,27 @@ All times PST (logs print UTC; PST = UTC - 8 h). Run 4370 (`tt-project/state/run
    (`/home/smarton/fasth3/data/t1188/dit_cache/minimax-h3/comfy_pruned_s3_40225724328_resident_adaln`), the tree
    copy, `jit-tip` and `tmp` contents by literal paths (LEAVES.txt); `tp-commit --check`; result.json with
    `no_push`.
+
+## State at 22:25 PST 2026-12-02 (hand-off of run 4394: waiting)
+
+- The memory floor stopped the reference at 22:15:42 PST (`floor.stopped`): MemAvailable 57 GB. 23 of 49 forwards
+  are kept (`fwd-0..22.npy`); forward 24 was about 4 min in and is lost. First run: 6257 s to forward 23,
+  220-351 s a forward (slower once two other CPU runs shared cores 16-23), 115.5 GB peak, 78 GB steady.
+- Cause, from the logs: task 1196's CPU read (`tt-project/t1196/fwd1196.py`, pid 3941512) started at 22:13:29 PST
+  with 277 GB available and took about 220 GB while loading (130 GB after), beside the base-H3 pair of t1194
+  (pid 466815, 135 GB) and this reference. Its start check is 220 GB and does not count its own load peak. Told to
+  the coordinator by `ttp note` at 22:22 PST (ask: a further 1196 CPU read waits for this reference or for 300 GB).
+- Resume, model-free: `resume1188.sh`, detached in run 4394 under the job name `ref1188` (log
+  `tt-project/state/runs/4394/ref1188.log`, rc `.../4394/ref1188.rc`). It waits for 240 GB on three reads 20 s
+  apart, starts `ref1188.sh` (replays the kept forwards), keeps the 60 GB floor itself, starts again after a floor
+  stop (at most 6 starts, 10 h), reports the forward count every 60 min (ttp progress, o426). At 22:21 PST it was
+  waiting: MemAvailable 233-246 GB with both other runs loaded, so it most likely starts when 1196's read ends.
+- `after1188.sh` runs again, detached in run 4394 (`.../4394/after1188.log`, `.rc`), on that job's rc and log.
+- The wait's probe is now `wake1188b.sh` (exit 0 once after1188 of run 4394 ended, or after 3 h without a start).
+  `wake1188.sh` is the old one (it wakes on `floor.stopped`, which stays as the record): do not use it.
+- Twin: blx04 job 345 completed, exit 0, 127 s of box time (2.1 box-minutes; job 1 of at most 2). Log
+  `/var/log/tt-device-broker/2026-12-03_044831_345.log`: line 29 `load_switches=` with the seven switches, line 30
+  `request_switches='H3_SOL_ATTN=0 MINIMAX_H3_LOWRES_STEPS=0'`, line 120 `four off True`, HiFi4 on ff1, qkv and sdpa.
+  Outputs in `/home/smarton/fasth3/data/t1188/out/s3.d/` (lat, kf, yuv, aud, json). No frame opened yet.
+- Next steps: as the list above, with run dir 4394 in place of 4370. The CPU run's wall time for the sizing line is
+  the sum of the starts (first run 6257 s to forward 23, plus the lost part-forward, plus the resumed run's log).
