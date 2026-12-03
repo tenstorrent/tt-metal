@@ -538,3 +538,103 @@ def test_ptail_refuses_missing_prev_cs_row():
     out = _H(_own(tt, _bf(torch.randn(1024, 4096)), 1024, "bf16"), _own(tt, torch.randn(1024, 24), 1024, "f32"))
     with raises(RuntimeError, match="no projection row of layer 2"):
         tail.finish(out, 0)
+
+
+# ==================================================================================================== run_request (the model-direct driver)
+class _FakeP:
+    """P's model surface run_request uses; ``layer`` calls the tail hook as TtDS41Model.layer does"""
+
+    def __init__(self, chunk, fail_at=None):
+        from models.demos.deepseek_v41_flash_d_p.tt import tail_api
+
+        self.tail_api, self.chunk, self.fail_at = tail_api, chunk, fail_at
+        self.layers, self.decoder = list(range(40)), list(range(20, 40))
+        self.begins, self.freed, self.n_h = [], [], 0
+
+    def exact_rows(self):
+        return len(self.decoder) * 127 + 128
+
+    def begin_chunk(self, ids, lo, last=None):
+        self.begins.append((lo, last))
+
+    def embed(self, ids, lo):
+        self.n_h += 1
+        return ("h", lo, -1, self.n_h)
+
+    def layer(self, i, h, lo, st, end=None):
+        if self.tail_api._sink is not None:
+            self.tail_api.layer_in(i, h, lo, end)
+        if self.fail_at == (lo, i):
+            raise RuntimeError("device error")
+        self.n_h += 1
+        return ("h", lo, i, self.n_h)
+
+    def free(self, h):
+        self.freed.append(h)
+
+
+class _State:
+    def __init__(self):
+        self.notes = []
+
+    def note_tokens(self, ids, lo, hi):
+        self.notes.append((lo, hi))
+
+
+class _Sink:
+    def __init__(self):
+        self.calls = []
+
+    def bind(self, user, n, want_logits):
+        self.calls.append(("bind", user, n, want_logits))
+
+    def layer_in(self, i, h, lo, end):
+        if i in PT.TAP_LAYERS:
+            self.calls.append(("in", i, lo, end))
+
+    def proj_rows(self, *a):
+        pass
+
+    def finish(self, out, lo):
+        self.calls.append(("finish", out, lo))
+        return 7, None
+
+    def unbind(self):
+        self.calls.append(("unbind",))
+
+
+@pytest.mark.parametrize("chunk,n", [(5120, 12017), (5120, 10317), (1024, 5000), (5120, 300)])
+def test_run_request(chunk, n):
+    from models.demos.deepseek_v41_flash_d_p.tt import tail_api
+
+    p, st, sink = _FakeP(chunk), _State(), _Sink()
+    prev = tail_api.install("outer")
+    try:
+        tok, row, plan = PT.run_request(p, st, torch.arange(n), n, sink, user=3, want_logits=True)
+        assert tail_api.active() == "outer"  # (restored)
+    finally:
+        tail_api.install(prev)
+    assert tok == 7 and row is None and plan == PT.zone_plan(n, chunk)
+    assert p.begins == [(lo, last) for lo, _, last in plan] and st.notes == [(lo, hi) for lo, hi, _ in plan]
+    assert sink.calls[0] == ("bind", 3, n, True)
+    fin = sink.calls[-1]
+    assert fin[0] == "finish" and fin[2] == plan[-1][0] and fin[1][1:3] == (plan[-1][0], 39), fin
+    # the tap layers' inputs were offered on every chunk (the sink filters), in layer order
+    ins = [c for c in sink.calls if c[0] == "in"]
+    assert ins == [("in", i, lo, hi) for lo, hi, _ in plan for i in PT.TAP_LAYERS]
+    # every chunk's boundary freed except the one handed to finish, which run_request frees after it
+    assert fin[1] in p.freed and p.freed.count(fin[1]) == 1
+
+
+def test_run_request_error_unbinds():
+    from models.demos.deepseek_v41_flash_d_p.tt import tail_api
+
+    p, st, sink = _FakeP(5120, fail_at=(5120, 30)), _State(), _Sink()
+    prev = tail_api.install(None)
+    try:
+        with raises(RuntimeError, match="device error"):
+            PT.run_request(p, st, torch.arange(12017), 12017, sink)
+        assert tail_api.active() is None
+    finally:
+        tail_api.install(prev)
+    assert sink.calls[-1] == ("unbind",) and not any(c[0] == "finish" for c in sink.calls)
