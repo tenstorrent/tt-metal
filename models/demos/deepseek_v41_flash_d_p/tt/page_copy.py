@@ -236,6 +236,7 @@ constexpr auto s_args = TensorAccessorArgs<3>();
 constexpr auto d_args = TensorAccessorArgs<s_args.next_compile_time_args_offset()>();
 
 void kernel_main() {
+    PP_RESOLVE_SCALARS();  // (indirect values: iu / cs / valid from the chunk scalar table; empty in direct mode)
     const uint32_t src = get_arg_val<uint32_t>(0);  // [SP, 1, W] the server's order (every mesh row's), a page a row
     const uint32_t dst = get_arg_val<uint32_t>(1);  // [1, W] this chip's natural-order ids
     const uint32_t iu = get_arg_val<uint32_t>(2);   // (start mod W) / 32 (per-run value)
@@ -288,6 +289,7 @@ class IdsReorder:
         self.vmax = int(vocab) - 1
         self._gat = None
         self._pp = None
+        self._ipp = None  # (pone perf-trace: the indirect program, tt/indirect.py; built on the first ind() call)
 
     def _gather(self, inp: ttnn.Tensor) -> ttnn.Tensor:
         from . import ccl
@@ -353,6 +355,34 @@ class IdsReorder:
         s = int(start)
         iu, cs = (s % self.w) // 32, (s // self.w) % self.sp
         ttnn.bringup.run_prepared(self._pp, io, [iu, cs, max(0, min(int(valid), self.chunk))])
+        if src is not self._gat and src is not inp:
+            ttnn.deallocate(src)
+        return out
+
+    def ind(self, inp: ttnn.Tensor, iu, cs, valid, out: ttnn.Tensor | None = None) -> ttnn.Tensor:
+        """__call__ with iu = (start mod W) / 32, cs = (start / W) mod SP and valid (clamped to [0, chunk]) read on the
+        device from the chunk scalar table (pone perf-trace Blocker 1, tt/indirect.py: each an Ind, or an int constant).
+        ``out`` (optional): a persistent [1, W] uint32 DRAM tensor to write into (a trace may not allocate one per call);
+        default a new one, as __call__."""
+        from .indirect import split, table
+
+        assert int(inp.shape[-1]) == self.w and inp.dtype == ttnn.uint32, (inp.shape, inp.dtype)
+        src = self._gather(inp)
+        if out is None:
+            out = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, self.w]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self.mesh, DRAM
+            )
+        io = [src, out, table(self.mesh)]
+        if self._ipp is None:
+            self._ipp = ttnn.bringup.prepare_program(
+                self._build(src, out), io, [(0, 2), (0, 3), (0, 4)], indirect=[0, 1, 2], scalar_table=2
+            )
+            want = self.sp * (5 + 1 + 6)  # (src, dst, 3 specs; the table address + 3 (mul, add), a mesh row)
+            assert (
+                self._ipp.patch_count == want
+            ), f"IdsReorder.ind: {self._ipp.patch_count} patched slots, {want} expected"
+        specs, affine = split([iu, cs, valid])
+        ttnn.bringup.run_prepared(self._ipp, io, specs, affine=affine)
         if src is not self._gat and src is not inp:
             ttnn.deallocate(src)
         return out
