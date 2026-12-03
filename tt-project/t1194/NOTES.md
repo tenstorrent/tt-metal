@@ -75,3 +75,4 @@ Run 4375 (first run), started 20:41 PST 12-02. Run folder: /home/smarton/fasth3/
   - HyperFlow's 8 forwards started 01:37 PST 12-03; projected end of the chain 17.46 h of the 20 h cap = about
     14:26 PST 12-03 (at the latest 16:58 PST). Next wake: wake 2 above, on
     `ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/4375/wait1194end.rc`.
+- 12-03 02:57 PST, chain1194 (no model): HyperFlow 8 forwards forward 1 of 8 ended (4165 s; this process at most 186.9 GB, lowest host memory available in it 293.2 GB). Projected end of the whole chain: 14.77 h of the 20 h cap (go).
