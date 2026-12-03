@@ -1346,6 +1346,49 @@
    "DS.Z5#test_skip_positions": "PASS"
   }
  },
+ "DS.Z8": {
+  "attempts": 0,
+  "duration_s": 3381.0,
+  "history": [
+   {
+    "reused": [
+     "DS.Z8#test_determinism"
+    ],
+    "s": 3381.0,
+    "status": "PASS",
+    "t": "2026-12-03T17:01:48"
+   }
+  ],
+  "last_run": "2026-12-03T17:01:45",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/DS.Z8.log",
+  "rc": 0,
+  "reason": [],
+  "stamp": {
+   "reused": [
+    "DS.Z8#test_determinism"
+   ],
+   "units": {
+    "DS.Z8#test_chunk8192_reference": "1136b434a17924d1",
+    "DS.Z8#test_determinism": "adc0b1793f6959a4",
+    "DS.Z8#test_header_tail": "65dcf6f4e20fd9c4",
+    "DS.Z8#test_no_rebuild": "0eaf9e9bbf380db9",
+    "DS.Z8#test_packed_deep_sweep": "a8ebc046a6a1c2ed",
+    "DS.Z8#test_packed_fast_tier": "3104e4bbbff10b06",
+    "DS.Z8#test_stateless": "d199fdf827f70664"
+   }
+  },
+  "started": "2026-12-03T16:05:23",
+  "status": "PASS",
+  "units": {
+   "DS.Z8#test_chunk8192_reference": "PASS",
+   "DS.Z8#test_determinism": "PASS",
+   "DS.Z8#test_header_tail": "PASS",
+   "DS.Z8#test_no_rebuild": "PASS",
+   "DS.Z8#test_packed_deep_sweep": "PASS",
+   "DS.Z8#test_packed_fast_tier": "PASS",
+   "DS.Z8#test_stateless": "PASS"
+  }
+ },
  "EH.1": {
   "agent": {
    "defs": {
