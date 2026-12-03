@@ -1,1 +1,1 @@
-act=1+dnw=1+wcost=6+wauto=20+gallop=1/act=1+dnw=1+wcost=6+wauto=20+gallop=1+cdense=1
+act=1+dnw=1+wcost=6+wauto=20+gallop=1

@@ -363,7 +363,37 @@ def _expk_stamp_stats(s: torch.Tensor, exp_tiles=None) -> dict:
     return out
 
 
-@GALAXY
+def _traced_ms(mesh_device, fn, reps: int = 4) -> float:
+    """Device time per call (ms): reps calls captured in a trace, replayed 3 times (no host dispatch in the time).
+    The calls' outputs stay alive until the trace is released (nothing is allocated meanwhile)."""
+    import time
+
+    fn()
+    ttnn.synchronize_device(mesh_device)
+    outs = []
+    tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    for _ in range(reps):
+        outs.append(fn())
+    ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
+    ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
+    t0 = time.time()
+    for _ in range(3):
+        ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=False)
+    ttnn.synchronize_device(mesh_device)
+    ms = (time.time() - t0) * 1000 / (3 * reps)
+    ttnn.release_trace(mesh_device, tid)
+    del outs
+    return round(ms, 3)
+
+
+GALAXY_TRACE = pytest.mark.parametrize(
+    ("mesh_device", "device_params"),
+    [pytest.param((4, 8), {**ring_params_8k_req_exact_devices, "trace_region_size": 64_000_000}, id="4x8")],
+    indirect=True,
+)
+
+
+@GALAXY_TRACE
 @pytest.mark.timeout(3600)
 def test_expert_kernel_time(mesh_device):
     """Routed experts of the fused MoE path at the pass test's rows (n = 14,848 per head group and device): the
@@ -522,6 +552,27 @@ def test_expert_kernel_time(mesh_device):
                 res[f"error[{spec}]"] = f"{type(ex).__name__}: {str(ex)[:300]}"
             expert_kernel.CFG.clear()
             expert_kernel.CFG.update(default)
+        # device times (traced, no host dispatch): MAGI2_EXPK_TRACE="<spec>/<spec>..." configurations ("base" = CFG)
+        for spec in [c for c in os.environ.get("MAGI2_EXPK_TRACE", "").split("/") if c]:
+            if spec != "base":
+                expert_kernel.CFG.update({k: int(v) for k, v in (kv.split("=") for kv in spec.split("+"))})
+            try:
+                core._drop_fused()
+                res[f"dev_rows_ms[{spec}]"] = _traced_ms(mesh_device, lambda: core._routed_rows(x_rm, x_row_index,
+                                                                                                counts, n))  # fmt: skip
+                res[f"dev_full_ms[{spec}]"] = _traced_ms(mesh_device, lambda: core._fused_experts(x_all, wl, mask))
+                if expert_kernel.index_supported(wl):
+                    y_t = core._routed_rows(x_rm, x_row_index, counts, n)
+                    _, _, tables_t = expert_kernel.routing_index(wl)
+                    res[f"dev_index_ms[{spec}]"] = _traced_ms(mesh_device, lambda: expert_kernel.routing_index(wl))
+                    res[f"dev_combine_ms[{spec}]"] = _traced_ms(
+                        mesh_device, lambda: expert_kernel.combine_idx(y_t, wl, tables_t, min(core.top_k, ec)))
+                    ttnn.deallocate(y_t)
+            except Exception as ex:  # noqa: BLE001
+                res[f"error_trace[{spec}]"] = f"{type(ex).__name__}: {str(ex)[:300]}"
+            expert_kernel.CFG.clear()
+            expert_kernel.CFG.update(default)
+        core._drop_fused()
         logger.info(f"EXPERT KERNEL zipf {s}: {res}")
         results[f"zipf_{s}"] = res
     tm.EXPERT_KERNEL["on"] = True
