@@ -157,7 +157,7 @@ Rules: the output must equal native ttnn's output exactly (values, shape, padded
 
 **Outcome**: SUPPORTED[dtype] now holds uint32 and int32 (4-byte tiles move as whole pages; `_FACE_FORMAT` gives them 64 B face rows so the H<32 valid-row path applies). The only refused model form (Qwen uint32 TILE [1,1,32,128] DRAM interleaved -> same DRAM interleaved config, 5 calls/run) is a zero-program tie: native returns the input and so does ours (`output is input`, no program-cache entry). No model call launches a program in an int dtype, so there is no new device-ns to A/B; the bf16/bfp paths are byte-identical (only a dtype list and a dict entry changed), so the existing 105-scenario A/B stands. All 9 regime cases x {uint32, int32} are bit-equal to native `to_memory_config` (values, shape, padded shape, dtype, layout, memory config). float32 stays refused (the frozen acceptance test pins it as the refusal example; no model passes it). Next if a model ever passes int tensors through a launching form: measure them in the A/B harness — the movers are dtype-agnostic, so they should track the bf16 results scaled by page size.
 
-### [ ] Refinement 7 — g6_to_memory_config answers every ttnn.to_memory_config call itself (no native fallback)
+### [x] Refinement 7 — g6_to_memory_config answers every ttnn.to_memory_config call itself (no native fallback)
 
 **Type**: feature
 

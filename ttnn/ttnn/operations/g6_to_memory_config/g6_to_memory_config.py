@@ -331,6 +331,11 @@ def validate(input_tensor, memory_config):
     general path (g6_to_memory_config), whose plan needs the allocated output.
     """
     axes = _check_contract(input_tensor, memory_config, input_tensor.dtype)
+    return _validate_tile_grid(input_tensor, memory_config, axes)
+
+
+def _validate_tile_grid(input_tensor, memory_config, axes):
+    """The tile-grid regimes' domain and structure of a call whose contract passed; returns (cache key, plan)."""
     _check_fast_domain(input_tensor, memory_config, axes)
 
     # (5) Structure.
@@ -499,8 +504,7 @@ def g6_to_memory_config(
     axes = _check_contract(input_tensor, memory_config, out_dtype)
     if out_dtype == input_tensor.dtype:
         try:
-            _check_fast_domain(input_tensor, memory_config, axes)
-            key, plan = validate(input_tensor, memory_config)
+            key, plan = _validate_tile_grid(input_tensor, memory_config, axes)
         except ValueError:
             pass  # a call the tile-grid regimes do not take: the general path
         else:

@@ -5,9 +5,10 @@
 // g6_to_memory_config general path (Refinement 7): every placement both sides' TensorAccessors can address
 // (interleaved, legacy 2D sharded in either orientation, ND sharded), any rank, ROW_MAJOR or TILE, any dtype.
 //
-// Work is a flat range of items, item = (logical row r, output page k of that row):
+// Work is a flat range of items, item = (logical row r, output page k of that row, piece p of that page):
 //   TILE       row = one tile row of the logical tile grid, a page = one tile on both sides (page units = 1);
-//   ROW_MAJOR  row = one logical element row, a page = page_units elements (the row, or one shard's width of it).
+//   ROW_MAJOR  row = one logical element row, a page = page_units elements (the row, or one shard's width of it);
+//              a page larger than the L1 slot budget moves in pieces of piece_units elements (64 B multiples).
 // A row's page id on each side is its row index in that side's padded row grid times that side's pages per row,
 // plus the page column, so differing padded shapes (sharded ROW_MAJOR pads W to the shard width; ND shards may pad
 // outer dims) map through the logical row coordinates.
@@ -16,10 +17,10 @@
 //   0 in_page_units   1 out_page_units   2 w_units   3 items_per_row   4 in_pages_per_row   5 out_pages_per_row
 //   6 unit_bytes      7 in_page_bytes    8 out_page_bytes   9 block_pages
 //   10 cb_read (reader fills)   11 cb_write (writer drains)   12 cb_scratch (segment staging)   13 align
-//   14 row_rank   15 in_rows_identity   16 out_rows_identity
-//   17..24 logical row dims, 25..32 input padded row dims, 33..40 output padded row dims (outermost first,
+//   14 row_rank   15 in_rows_identity   16 out_rows_identity   17 piece_units   18 pieces_per_page
+//   19..26 logical row dims, 27..34 input padded row dims, 35..42 output padded row dims (outermost first,
 //          leading entries 1)
-//   41.. source TensorAccessorArgs, then target TensorAccessorArgs
+//   43.. source TensorAccessorArgs, then target TensorAccessorArgs
 // Runtime args: 0 first item, 1 item count. Common runtime args: 0 source base, 1 target base.
 
 #pragma once
@@ -47,14 +48,17 @@ constexpr uint32_t align = get_compile_time_arg_val(13);
 constexpr uint32_t row_rank = get_compile_time_arg_val(14);
 constexpr bool in_rows_identity = get_compile_time_arg_val(15) != 0;
 constexpr bool out_rows_identity = get_compile_time_arg_val(16) != 0;
+constexpr uint32_t piece_units = get_compile_time_arg_val(17);
+constexpr uint32_t pieces_per_page = get_compile_time_arg_val(18);
 
 constexpr uint32_t MAX_ROW_RANK = 8;
-constexpr uint32_t LOGICAL_DIMS = 17;
+constexpr uint32_t LOGICAL_DIMS = 19;
 constexpr uint32_t IN_DIMS = LOGICAL_DIMS + MAX_ROW_RANK;
 constexpr uint32_t OUT_DIMS = IN_DIMS + MAX_ROW_RANK;
 
-// An output page gathered from more than one input page (or from an offset inside one) when page widths differ.
-constexpr bool segmented = in_page_units != out_page_units;
+// An output page (piece) gathered from more than one input page, or from an offset inside one: page widths differ,
+// or pages move in pieces.
+constexpr bool segmented = in_page_units != out_page_units || pieces_per_page > 1;
 
 constexpr auto src_args = TensorAccessorArgs<OUT_DIMS + MAX_ROW_RANK>();
 constexpr auto dst_args = TensorAccessorArgs<src_args.next_compile_time_args_offset()>();
@@ -91,16 +95,31 @@ FORCE_INLINE uint32_t out_row_of(uint32_t r) {
     }
 }
 
-// Item i -> (row, page column); the caller steps both incrementally.
+// Item i -> (row, output page column, piece of that page); the caller steps it incrementally.
+// items_per_row = output pages per logical row x pieces_per_page.
 struct ItemCursor {
     uint32_t row;
     uint32_t col;
-    explicit ItemCursor(uint32_t item) : row(item / items_per_row), col(item % items_per_row) {}
+    uint32_t piece;
+    explicit ItemCursor(uint32_t item) :
+        row(item / items_per_row),
+        col(item % items_per_row / pieces_per_page),
+        piece(item % items_per_row % pieces_per_page) {}
     FORCE_INLINE void next() {
-        if (++col == items_per_row) {
-            col = 0;
-            ++row;
+        if (++piece == pieces_per_page) {
+            piece = 0;
+            if (++col * pieces_per_page == items_per_row) {
+                col = 0;
+                ++row;
+            }
         }
+    }
+    // First element column of this item's piece, and its end (clipped to the output page).
+    FORCE_INLINE uint32_t begin() const { return col * out_page_units + piece * piece_units; }
+    FORCE_INLINE uint32_t end() const {
+        const uint32_t piece_end = begin() + piece_units;
+        const uint32_t page_end = (col + 1) * out_page_units;
+        return piece_end < page_end ? piece_end : page_end;
     }
 };
 

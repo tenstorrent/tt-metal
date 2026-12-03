@@ -1014,7 +1014,8 @@ GENERAL_COMPUTE = KERNEL_DIR / "g6_to_memory_config_general_compute.cpp"
 # Block knobs of the general path; every CB size and trip count derives from these.
 GENERAL_BLOCK_PAGES = 8  # pages per NoC barrier / CB handshake
 GENERAL_CB_BLOCKS = 2  # blocks in flight per CB (reads of block b + 1 overlap the writes of block b)
-GENERAL_CB_BUDGET_BYTES = 256 * 1024  # op CB bytes per core; the block shrinks (to 1 page) to fit it
+GENERAL_CB_BUDGET_BYTES = 64 * 1024  # op CB bytes per core: blocks shrink (to 1 page) and big pages split to fit
+# it. Kept small: the CB region sits below every L1 tensor already resident on the core (an L1 output can be large).
 GENERAL_MAX_ROW_RANK = 8  # g6g::MAX_ROW_RANK
 GENERAL_CONVERT_FP32_DEST = False  # dtype conversion through a float32 DEST (rounds) instead of 16-bit (truncates)
 
@@ -1101,14 +1102,24 @@ def build_general_plan(input_tensor, output_tensor):
         raise ValueError(f"g6_to_memory_config: page sizes {in_page_bytes} and {out_page_bytes} differ")
 
     align = max(ttnn.get_dram_alignment(), ttnn.get_l1_alignment())
-    segmented = in_page_units != out_page_units
-    read_slot = _round_up(out_page_bytes if segmented else in_page_bytes, align)
-    write_slot = _round_up(out_page_bytes, align)
-    scratch_bytes = _round_up(align + min(in_page_bytes, out_page_bytes), align) if segmented else 0
+    # A ROW_MAJOR output page larger than one slot of the budget (GENERAL_CB_BLOCKS slots + the scratch) moves in
+    # pieces of piece_units elements, each a multiple of align bytes so every piece's target offset stays aligned.
+    piece_units, pieces_per_page = out_page_units, 1
+    if not tile:
+        max_piece_bytes = GENERAL_CB_BUDGET_BYTES // (GENERAL_CB_BLOCKS + 1) - align
+        if out_page_bytes > max_piece_bytes:
+            quantum = align // math.gcd(align, unit_bytes)  # elements per aligned step
+            piece_units = max(quantum, max_piece_bytes // unit_bytes // quantum * quantum)
+            pieces_per_page = math.ceil(out_page_units / piece_units)
+    segmented = in_page_units != out_page_units or pieces_per_page > 1
+    piece_bytes = piece_units * unit_bytes
+    read_slot = _round_up(piece_bytes if segmented else in_page_bytes, align)
+    write_slot = _round_up(piece_bytes if segmented else out_page_bytes, align)
+    scratch_bytes = _round_up(align + min(in_page_bytes, piece_bytes), align) if segmented else 0
     per_page = GENERAL_CB_BLOCKS * (read_slot + (write_slot if convert else 0))
     block_pages = max(1, min(GENERAL_BLOCK_PAGES, (GENERAL_CB_BUDGET_BYTES - scratch_bytes) // per_page))
 
-    items_per_row = math.ceil(w_units / out_page_units)
+    items_per_row = math.ceil(w_units / out_page_units) * pieces_per_page
     total = math.prod(logical) * items_per_row
     grid = input_tensor.device().compute_with_storage_grid_size()
     grid_cores = [(x, y) for y in range(grid.y) for x in range(grid.x)]
@@ -1145,6 +1156,8 @@ def build_general_plan(input_tensor, output_tensor):
             len(logical),
             rows_identity(in_padded),
             rows_identity(out_padded),
+            piece_units,
+            pieces_per_page,
         ]
         + [1] * pad
         + list(logical)

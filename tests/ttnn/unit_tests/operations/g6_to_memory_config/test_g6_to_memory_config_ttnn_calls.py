@@ -60,13 +60,24 @@ def _make(device, shape, dtype, layout, memory_config):
     return ttnn.from_torch(_torch_input(shape, dtype), dtype=dtype, layout=layout, device=device, memory_config=memory_config)
 
 
+def _result(tensor):
+    """Everything compared with ttnn's result: spec, placement and the values read back."""
+    return {
+        "shape": tuple(tensor.shape),
+        "padded_shape": tuple(tensor.padded_shape),
+        "dtype": tensor.dtype,
+        "layout": tensor.layout,
+        "memory_config": tensor.memory_config(),
+        "values": ttnn.to_torch(tensor),
+    }
+
+
 def _same(ours, native, exact=True):
-    assert tuple(ours.shape) == tuple(native.shape)
-    assert tuple(ours.padded_shape) == tuple(native.padded_shape)
-    assert ours.dtype == native.dtype
-    assert ours.layout == native.layout
-    assert ours.memory_config() == native.memory_config(), f"{ours.memory_config()} vs {native.memory_config()}"
-    a, b = ttnn.to_torch(ours), ttnn.to_torch(native)
+    ours = ours if isinstance(ours, dict) else _result(ours)
+    native = native if isinstance(native, dict) else _result(native)
+    for what in ("shape", "padded_shape", "dtype", "layout", "memory_config"):
+        assert ours[what] == native[what], f"{what}: {ours[what]} vs {native[what]}"
+    a, b = ours["values"], native["values"]
     if exact:
         assert torch.equal(a, b), f"max diff {(a.float() - b.float()).abs().max()}"
     else:
@@ -106,6 +117,9 @@ CASES = [
     ("legacy_to_nd_tile", [1, 2, 64, 128], ttnn.bfloat16, TILE, legacy(HS, (0, 0, 3, 0), (32, 128)), nd([1, 1, 64, 64], (0, 0, 3, 0))),
     ("nd_to_legacy_tile_bf8", [2, 64, 128], ttnn.bfloat8_b, TILE, nd([1, 64, 64], (0, 0, 3, 0)), legacy(WS, (0, 0, 3, 0), (128, 32))),
     ("rm_dram_nd_intra_row", [1, 3, 3 * 48 * 128], ttnn.bfloat16, RM, interleaved(), nd([1, 3, 64], (0, 0, 7, 0), buffer=DRAM)),
+    # pages larger than the L1 slot budget move in pieces (ttnn's *_large_row tests)
+    ("rm_large_row_to_nd_dram", [8, 229376], ttnn.bfloat16, RM, interleaved(), nd([32, 131072], (0, 0, 7, 0), buffer=DRAM)),
+    ("rm_large_row_dram_to_l1", [2, 200000], ttnn.bfloat16, RM, interleaved(), interleaved(L1)),
     # rank 5-8 (16x, 4x, 4x, 4x): interleaved DRAM -> DRAM of the same placement kind (smaller copies of the shapes)
     ("rank5", [4, 2, 8, 64, 16], ttnn.bfloat16, TILE, interleaved(), interleaved(L1)),
     ("rank6", [1, 2, 2, 4, 16, 64], ttnn.bfloat16, TILE, interleaved(L1), interleaved()),
@@ -139,9 +153,10 @@ def test_call_form_matches_native(device, case_id, shape, dtype, layout, in_conf
         pytest.skip("shard grid does not fit this device's worker grid")
     tt_input = _make(device, shape, dtype, layout, in_config)
     ours = g6_to_memory_config(tt_input, out_config)
-    native = ttnn.to_memory_config(tt_input, out_config)
-    _same(ours, native)
-    assert torch.equal(ttnn.to_torch(ours), ttnn.to_torch(tt_input))
+    ours_result = _result(ours)
+    assert torch.equal(ours_result["values"], ttnn.to_torch(tt_input))
+    ttnn.deallocate(ours)  # large L1 outputs: ttnn's own program must find the L1 it had before our call
+    _same(ours_result, ttnn.to_memory_config(tt_input, out_config))
 
 
 @pytest.mark.skipif(not hasattr(ttnn, "fp8_e4m3"), reason="no fp8_e4m3 in this ttnn")

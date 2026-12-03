@@ -4,8 +4,8 @@
 
 // g6_to_memory_config general path, reader (g6_to_memory_config_general.hpp): fills one cb_read slot per item.
 //   equal page widths  one NoC read of the whole source page into the slot, block_pages reads per barrier;
-//   differing widths   (ROW_MAJOR only) the output page is gathered segment by segment from the source pages it
-//                      overlaps: a segment whose source and slot addresses are congruent mod align lands in place,
+//   differing widths   (ROW_MAJOR only; also pages too large for one slot, moved in pieces) the output page piece is
+//                      gathered segment by segment from the source pages it overlaps: a segment whose source and slot addresses are congruent mod align lands in place,
 //                      any other is read aligned into cb_scratch and copied to its offset in the slot.
 // No kernel_lib helper applies: pages and page segments are moved as bytes.
 
@@ -17,7 +17,8 @@
 namespace {
 
 constexpr uint32_t read_slot_bytes =
-    ((g6g::segmented ? g6g::out_page_bytes : g6g::in_page_bytes) + g6g::align - 1) / g6g::align * g6g::align;
+    ((g6g::segmented ? g6g::piece_units * g6g::unit_bytes : g6g::in_page_bytes) + g6g::align - 1) / g6g::align *
+    g6g::align;
 
 // Copy len bytes in L1; both pointers and len are multiples of the element size (1, 2 or 4 bytes).
 FORCE_INLINE void l1_copy(uint32_t dst, uint32_t src, uint32_t len) {
@@ -42,10 +43,13 @@ FORCE_INLINE void l1_copy(uint32_t dst, uint32_t src, uint32_t len) {
     }
 }
 
+// The piece's logical columns [begin, min(end, w_units)) into the slot; columns past w_units (output padding) are
+// left as they are.
 template <typename Src>
-FORCE_INLINE void gather_page(const Src& src, uint32_t in_row_page, uint32_t col, uint32_t slot, uint32_t scratch) {
-    const uint32_t c0 = col * g6g::out_page_units;
-    const uint32_t c1 = c0 + g6g::out_page_units < g6g::w_units ? c0 + g6g::out_page_units : g6g::w_units;
+FORCE_INLINE void gather_piece(
+    const Src& src, uint32_t in_row_page, const g6g::ItemCursor& item, uint32_t slot, uint32_t scratch) {
+    const uint32_t c0 = item.begin();
+    const uint32_t c1 = item.end() < g6g::w_units ? item.end() : g6g::w_units;
     uint32_t c = c0;
     while (c < c1) {
         const uint32_t j = c / g6g::in_page_units;
@@ -93,7 +97,7 @@ void kernel_main() {
                 in_row_page = g6g::in_row_of(cursor.row) * g6g::in_pages_per_row;
             }
             if constexpr (g6g::segmented) {
-                gather_page(src, in_row_page, cursor.col, slot, scratch);
+                gather_piece(src, in_row_page, cursor, slot, scratch);
             } else {
                 noc_async_read(src.get_noc_addr(in_row_page + cursor.col), slot, g6g::in_page_bytes);
             }

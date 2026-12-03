@@ -12,6 +12,21 @@ Schema and audits: `.claude/references/l1-footprint-discipline.md`. Block axes (
 
 | `cb_bounce_ids` (bounce, dynamic split only) | `bounce_depth` pages of 16 B (`BOUNCE_ID_BYTES`) | the unit ids of the blocks in `cb_bounce_pages`, one per slot; equals capacity when the ring is full | `{page: n/a — one 32-bit unit id per block slot}` | `uint32` | reader (claimed unit id; `bounce_units` = done) | writer | bounce kernels, the whole call | not folded into `cb_bounce_pages`: a slot holds whole pages (bit-exact payload, NoC-written as runs), and a header word would break the page-aligned run writes; 48 B on 2183 |
 
+### General path (Refinement 7): every call outside the tile-grid regimes
+
+Budget: `GENERAL_CB_BUDGET_BYTES` (64 KiB) per core for all three CBs together. Slot sizes are rounded up to `align =
+max(DRAM, L1 alignment)` (64 B), so every slot is congruent with any page start for both memories.
+
+| CB | Capacity (pages) | Live set | Axis accounting | Page format | Producer | Consumer | Lifetime | Shares with / why not |
+|----|------------------|----------|-----------------|-------------|----------|----------|----------|-----------------------|
+| `cb_general_read` (CB 0) | `GENERAL_CB_BLOCKS · block_pages`, `block_pages = max(1, min(GENERAL_BLOCK_PAGES (8), (budget − scratch) / (GENERAL_CB_BLOCKS · slots per page)))`; slot = source page (equal page widths) or one output page piece (ROW_MAJOR segments) | two blocks: the reader fills block b + 1 while the writer (or the converter) drains block b; equals capacity | `{row: folded into item, page column: folded into item, piece: folded into item → block_pages per slot group}` | `uint32` for a pure move (bytes, never unpacked); the input dtype when the converter unpacks it | reader | writer (pure move) or compute (conversion) | general kernels, the whole call | not aliased onto the input or output: the source and target can be DRAM or another core's L1, and a NoC read lands only in the issuer's L1. Also the writer's CB in a pure move (one CB, no copy) |
+| `cb_general_write` (CB 1, dtype conversion only) | `GENERAL_CB_BLOCKS · block_pages` slots of the output tile | two blocks, as above | `{page: one converted tile per slot}` | output dtype (the packer's target) | compute (kernel_lib copy chain) | writer | general kernels, the whole call | not in place over `cb_general_read`: the input and output tile sizes differ (2048 / 4096 / 1088 B), so the pack of tile i would overrun the unread tile i + 1 |
+| `cb_general_scratch` (CB 2, ROW_MAJOR segments only) | one page of `align + min(source page, piece)` bytes | one segment, between its aligned read and its copy into the slot | `{segment: one source segment, realigned}` | `uint32` | reader | reader (RISC copy) | per segment, sequential | not a `cb_general_read` slot: a misaligned segment lands at its source's alignment offset and is then copied to a different offset of the slot, so source and destination would overlap |
+
+A ROW_MAJOR output page larger than `budget / (GENERAL_CB_BLOCKS + 1) − align` moves in pieces of `piece_units`
+elements (a multiple of `align` bytes), so the 64 KiB budget holds for any row width (ttnn's 256 KiB-page large-row
+tests). The budget is small on purpose: the CB region sits below every L1 tensor already resident on the core.
+
 The dynamic split also adds one program semaphore (`CLAIM_SEMAPHORE`, one L1-aligned word on every bounce core; only the
 counter core's copy, logical `(G_x / 2, G_y / 2)`, is used), re-initialized to 0 by every launch.
 
