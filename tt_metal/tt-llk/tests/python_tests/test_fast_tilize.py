@@ -105,7 +105,9 @@ def test_fast_tilize_bf16_to_fp32_exact(
 
 
 # Float16_b -> Bfp4_b under fp32_dest_acc_en: the Bfp4_b output gets a Float32
-# pack_src, so the fast tilize init switches its packer input to Float16_b too.
+# pack_src, so the init switches the packer input to Float16_b. Coverage only that
+# the switch keeps Bfp4_b output correct: Bfp4_b keeps 3 mantissa bits, so its
+# bytes are the same with or without the switch and this cannot catch a missing one.
 @skip_for_blackhole
 @pytest.mark.parametrize("dimensions", [(1, 1), (1, 2), (2, 3), (1, 5)])
 def test_fast_tilize_bf16_to_bfp4_b_dest_acc(dimensions):
@@ -202,9 +204,7 @@ def test_fast_tilize_uninit_then_normal_pack(tile_dimensions, width):
         tile_dimensions=tile_dimensions,
     )
     assert tile_cnt_A == width and tile_cnt_B == width
-    # set bit 0 of every Float32 datum of buffer B so its low 16 bits are never
-    # all zero, or the check could not tell a Float16_b packer input from a
-    # Float32 one (the golden below is built from this patched tensor)
+    # set bit 0 of every datum so a packer left at a Float16_b input always changes the result
     src_B = (
         (src_B.to(torch.float32).contiguous().view(torch.int32) | 1)
         .view(torch.float32)
