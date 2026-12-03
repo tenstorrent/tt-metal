@@ -374,12 +374,8 @@ ttnn::device_operation::ProgramArtifacts ReshapeViewTiledProgramFactory::create_
     // Resource names.
     const KernelSpecName READER{"reader"};
     const KernelSpecName WRITER{"writer"};
-    const DFBSpecName MAPPING{"mapping"};         // reader-produces /
-                                                  // writer-consumes
-                                                  // mapping-page FIFO
-    const DFBSpecName IN_TILES{"in_tiles"};       // reader-produces /
-                                                  // writer-consumes input-tile
-                                                  // FIFO
+    const DFBSpecName MAPPING{"mapping"};         // reader-produces / writer-consumes mapping-page FIFO
+    const DFBSpecName IN_TILES{"in_tiles"};       // reader-produces / writer-consumes input-tile FIFO
                                                   // (distinct from tensor::input, the input tensor)
     const ScratchpadSpecName WORKING{"working"};  // writer-private L1 scratch page
     const TensorParamName INPUT_T{"input"};
