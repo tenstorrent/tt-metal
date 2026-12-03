@@ -17,6 +17,7 @@ from models.demos.common.prefill.chunk_layout import pack_forward_tokens
 from models.demos.common.prefill.prefill_chunk import (
     PrefillChunk,
     forward_metadata_words,
+    media_refs_size_bytes,
     metadata_size_bytes,
     validate_chunks,
 )
@@ -143,6 +144,8 @@ class TtPrefillRuntimeConfig:
     # The MoE (tt/moe_impl.py): None = the model's default ($MOE_IMPL first); "block" / "ttmoe" force one. The runner
     # opens its mesh with the block's fabric payload (moe_impl.moe_block_fabric_payload_size).
     moe_impl: Optional[str] = None
+    # PREFILL_MEDIA_MAX_REFS: a first rank receives its chunk records followed by this many media refs.
+    media_max_refs: int = 0
 
     @property
     def sp_factor(self) -> int:
@@ -1224,6 +1227,19 @@ class TtPrefillRuntime:
             mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
         )
 
+    def _warm_metadata_msg(self, words: tuple) -> ttnn.Tensor:
+        """A received metadata message for the warm passes: ``words``, plus the media refs a first rank receives."""
+        refs = media_refs_size_bytes(self.config.media_max_refs) // 4 if self.config.is_first_rank else 0
+        return self._meta_words_dev(words + (0,) * refs)
+
+    def _leading_record(self, metadata_msg: ttnn.Tensor) -> ttnn.Tensor:
+        """metadata_msg's first words, as many as the persistent record holds. A first rank with media refs receives
+        its chunk records followed by the refs."""
+        width = self._trace_metadata_msg.shape[-1]
+        if metadata_msg.shape[-1] == width:
+            return metadata_msg
+        return ttnn.slice(metadata_msg, [0, 0, 0, 0], [1, 1, 1, width])
+
     def _metadata_from_msg(self, metadata_msg: ttnn.Tensor) -> None:
         """Populate the persistent metadata — packed record and per-element scalars — IN PLACE from the
         packed socket message ON DEVICE, with no device->host->device round trip.
@@ -1236,7 +1252,10 @@ class TtPrefillRuntime:
 
         The per-element slices read from the persistent copy rather than metadata_msg so both forms are
         guaranteed to carry the same chunk's words."""
-        ttnn.copy(metadata_msg, self._trace_metadata_msg)
+        record = self._leading_record(metadata_msg)
+        ttnn.copy(record, self._trace_metadata_msg)
+        if record is not metadata_msg:
+            ttnn.deallocate(record)
         # .scalars, not the whole tuple: ChunkMetadata's 4th field (Mistral's llama4_scale) is
         # persistent rather than per-chunk and has no word in the packed message.
         for i, dst in enumerate(self._trace_metadata.scalars):
@@ -1547,7 +1566,10 @@ class TtPrefillRuntime:
                     ttnn.copy(src, dst)
                     ttnn.deallocate(src)
         if metadata_msg is not None and metadata_msg is not self._trace_metadata_msg:
-            ttnn.copy(metadata_msg, self._trace_metadata_msg)
+            record = self._leading_record(metadata_msg)
+            ttnn.copy(record, self._trace_metadata_msg)
+            if record is not metadata_msg:
+                ttnn.deallocate(record)
         # A claimed top-k (claim_persistent_extras) is the persistent seed itself, which the drain filled.
         if indexer_indices is not None and not (
             self._extras_are_caller_filled and _same_buffer(indexer_indices, self._trace_indices_in)
@@ -1656,7 +1678,7 @@ class TtPrefillRuntime:
         self.model.set_trace_controller(controller)
         self._controller = controller
         # Warm the staging copies too: a program compiled after the capture can land on trace memory.
-        warm_md = self._meta_words_dev(words)
+        warm_md = self._warm_metadata_msg(words)
         self._stage_packed(
             self._packed_warm_input([empty] * n),
             [empty] * n,
@@ -1855,7 +1877,7 @@ class TtPrefillRuntime:
                 warm_mtp_tokens = self.make_mtp_tokens_input([0] * (chunk + self._num_mtp_tokens()))
             else:
                 warm_mtp_id_segments = self._mtp_zero_ids()
-        warm_metadata_msg = self._meta_words_dev(words)
+        warm_metadata_msg = self._warm_metadata_msg(words)
         self._stage_trace_inputs(
             self.make_chunk_input([0] * chunk), warm_metadata_msg, warm_mtp_tokens, warm_mtp_id_segments
         )

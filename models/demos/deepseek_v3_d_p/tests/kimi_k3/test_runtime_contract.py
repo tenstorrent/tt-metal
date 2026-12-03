@@ -103,7 +103,7 @@ def test_every_forward_call_binds_to_the_transformer():
 def _bare_transformer():
     """A TtKimiK3Transformer without __init__ (no device): only what forward reads before device work."""
     model = object.__new__(TtKimiK3Transformer)
-    model.media_refs_hook, model.is_balanced = None, False
+    model.media_refs_hook, model.is_balanced, model.traces_media = None, False, False
     return model
 
 
@@ -117,12 +117,23 @@ def test_forward_rejects_media_off_the_first_rank(expect_error):
         model.forward(object(), media_refs=(object(),))
 
 
+def test_forward_rejects_refs_while_splicing_from_staged_buffers(expect_error):
+    model = _bare_transformer()
+    model.is_first_rank = True
+    model.has_indexer = False
+    model.schedule = SimpleNamespace(num_mla_layers=0)
+    model.padding_side = "right"
+    model.traces_media = True
+    with expect_error(ValueError, "stage_traced_media"):
+        model.forward(object(), media_refs=(object(),))
+
+
 def test_forward_packed_rejects_traced_media(expect_error):
     model = _bare_transformer()
     model.forward_chunks = 1
     model.has_indexer = False
     model.is_first_rank = True
-    with expect_error(ValueError, "PREFILL_USE_TRACE"):
+    with expect_error(ValueError, "stage_traced_media"):
         model.forward_packed(object(), None, None, metadata=[object()], padding_config=object(), media_refs=(object(),))
 
 
@@ -408,6 +419,7 @@ def test_runtime_accepts_unaligned_end(monkeypatch):
     from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
 
     runtime = object.__new__(TtKimiK3Runtime)
+    runtime.model = SimpleNamespace(traces_media=False)
     parent_forward = create_autospec(TtPrefillRuntime.prefill_chunk)
     monkeypatch.setattr(TtPrefillRuntime, "prefill_chunk", parent_forward)
     runtime.prefill_chunk(object(), object(), 0, 0, 33)

@@ -316,7 +316,9 @@ assert not (MTP_LEVELS and DFLASH_ENABLED), "PREFILL_MTP_LEVELS>0 and PREFILL_DF
 assert (
     not MEDIA_MAX_REFS or ADAPTER.supports_media
 ), f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS}: model {ADAPTER.name!r} does not take media refs"
-assert not (MEDIA_MAX_REFS and USE_TRACE), "PREFILL_MEDIA_MAX_REFS>0 does not support PREFILL_USE_TRACE=1 yet"
+assert (
+    not (MEDIA_MAX_REFS and USE_TRACE) or ADAPTER.supports_media_trace
+), f"PREFILL_MEDIA_MAX_REFS>0 with PREFILL_USE_TRACE=1: model {ADAPTER.name!r} does not splice media under trace"
 assert not (MEDIA_MAX_REFS and MTP_LEVELS), "PREFILL_MEDIA_MAX_REFS>0 does not support PREFILL_MTP_LEVELS>0"
 # The H2D metadata is its own socket transfer to a fixed L1 address, not part of the token page; it only has to fit
 # one page. The service refuses a larger one at construction, and this check names PREFILL_MEDIA_MAX_REFS first.
@@ -932,7 +934,7 @@ def _lease_grant_receive(inbound: D2DBoundary) -> None:
 
 
 class SocketBuffers:
-    def __init__(self, metadata, tokens=None, overhang=None, send_record=None, extras=None):
+    def __init__(self, metadata, tokens=None, overhang=None, send_record=None, extras=None, ack_record=None):
         self.metadata = metadata
         # Only a buffer handed in here is ours to reuse; `metadata` is rebound per chunk otherwise.
         self._metadata_is_persistent = metadata is not None
@@ -941,7 +943,8 @@ class SocketBuffers:
         # Persistent destinations of the inbound D2D extra segments, in segment order, or None.
         self.extras = extras
         self.send_record = send_record
-        self.ack_record = None
+        # Traced: allocated before the capture; _ack_metadata refills it in place.
+        self.ack_record = ack_record
         self.per_chunk = PerChunkBuffers()
         self.drain_trace = None
         self.send_trace = None
@@ -1892,6 +1895,11 @@ def _serve_request(
         send_record=(
             _make_socket_metadata_buffer(mesh_device, D2D_METADATA_SIZE_BYTES)
             if traced and MTP_LEVELS and is_first_rank and outbound.activation is not None
+            else None
+        ),
+        ack_record=(
+            _make_socket_metadata_buffer(mesh_device, CHUNK_METADATA_SIZE_BYTES)
+            if traced and MEDIA_MAX_REFS and is_first_rank and use_d2h
             else None
         ),
     )

@@ -27,6 +27,7 @@ from loguru import logger
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
+from models.demos.common.prefill.media.splice import splice_media
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
 from models.demos.deepseek_v3_d_p.tt.attn_res.attn_res import TtAttnRes
 from models.demos.deepseek_v3_d_p.tt.attn_res.attn_res_stream import BLOCK_SIZE, TtAttnResWalk
@@ -151,12 +152,15 @@ class TtKimiK3Transformer(LightweightModule):
         self.padding_side = padding_side
         self.mesh_device = mesh_device
         self.sp_axis = sp_axis
+        self.tp_axis = tp_axis
         self.is_balanced = is_balanced
         # First rank only. TtKimiK3Runtime sets the reader, and the hook for one forward: the shared runtime's calls
         # into forward / forward_packed do not name media_refs. None leaves the token embedding as-is.
         self.media_embedding_reader = None
         self.media_refs_hook = None
         self._media_splice: Optional[KimiMediaSplice] = None
+        # enable_traced_media: every forward splices from the fixed buffers, refilled before each replay.
+        self.traces_media = False
         # Resolve once, here, rather than letting `None` reach a collective. The MoE's
         # `reduce_scatter_minimal_async` validates `topology == Ring or Linear` and a None is a
         # TT_FATAL eight frames deep in `all_reduce_async`. Everything below wants the per-axis pair
@@ -460,6 +464,9 @@ class TtKimiK3Transformer(LightweightModule):
         self._check_media(media_refs)
         if rows_of is None and self.media_embedding_reader is None:
             raise ValueError("media refs need a media_embedding_reader")
+        return self._media_splicer().apply(hidden, chunks, media_refs, rows_of=rows_of)
+
+    def _media_splicer(self) -> KimiMediaSplice:
         if self._media_splice is None:
             shape = tuple(self.mesh_device.shape)
             self._media_splice = KimiMediaSplice(
@@ -471,7 +478,20 @@ class TtKimiK3Transformer(LightweightModule):
                 tp_axis=self.tp_axis,
                 reader=self.media_embedding_reader,
             )
-        return self._media_splice.apply(hidden, chunks, media_refs, rows_of=rows_of)
+        return self._media_splice
+
+    def enable_traced_media(self, s_total: int) -> None:
+        """Splice on every forward from fixed buffers, so one capture serves forwards with and without images.
+        First rank only; call before the capture."""
+        if not self.is_first_rank:
+            raise ValueError("media is spliced on the first rank only")
+        self._media_splicer().allocate_fixed(s_total)
+        self.traces_media = True
+
+    def stage_traced_media(self, chunks, media_refs) -> None:
+        """Write the next replay's image rows into the fixed buffers (enable_traced_media)."""
+        self._check_media(media_refs)
+        self._media_splice.stage(chunks, media_refs)
 
     def warm_media(self, refs, chunk_size: int, n_chunks: int) -> None:
         """Compile the splice for one table height: embed zeros, splice zero rows, free. Does not run the layers or
@@ -593,13 +613,17 @@ class TtKimiK3Transformer(LightweightModule):
         # here made a `padding_side="left"` model mask the wrong end of every chunk.
         if padding_side is None:
             padding_side = self.padding_side
+        if media_refs and self.traces_media:
+            raise ValueError("a traced Kimi forward splices from the buffers stage_traced_media fills, not from refs")
         self._check_media(media_refs)
         if media_refs and (actual_start is None or actual_end is None):
             raise ValueError("a Kimi media splice needs the chunk's host bounds (actual_start, actual_end)")
 
         if self.is_first_rank:
             hidden, inherited = ttnn.unsqueeze_to_4D(self.embed(token_ids)), None
-            if media_refs:
+            if self.traces_media:
+                hidden = splice_media(hidden, self._media_splice.buffers)
+            elif media_refs:
                 hidden = self._splice_media(hidden, [PrefillChunk(cache_user_id, actual_start, actual_end)], media_refs)
             if self.inbound_planes > 1:
                 # A first rank past layer 0 exists only under the runner's PREFILL_PP_LAYER_OFFSET (capacity
@@ -708,7 +732,7 @@ class TtKimiK3Transformer(LightweightModule):
         seed_indexer_indices: part of the shared packed contract (GLM-5.3's indexer reuse). No K3 or K3.1 layer reuses
             another's top-k, so none cross a pipeline boundary and it must be None.
         media_refs: first rank only, stored image rows spliced over the token embeddings at those positions.
-            Empty leaves the embedding unchanged. A traced packed forward cannot take them.
+            Empty leaves the embedding unchanged. A traced forward takes none: it splices from the staged buffers.
         metadata / padding_config: the traced form. One ``(slot, actual_start, actual_end)`` device triple per
             chunk position replaces ``chunks`` (then None), and the runtime's persistent PackedPadding replaces the
             one built from the chunks. No acks. Without ``active_chunks`` every position runs (an empty one points
@@ -736,8 +760,8 @@ class TtKimiK3Transformer(LightweightModule):
             raise ValueError("a traced packed forward takes the persistent padding_config and no host acks")
         if active_chunks is not None and not (traced and 1 <= active_chunks <= n):
             raise ValueError(f"active_chunks={active_chunks} needs the traced form and 1..{n}")
-        if media_refs and traced:
-            raise ValueError("a traced Kimi forward cannot splice media; PREFILL_USE_TRACE=1 does not take media refs")
+        if media_refs and (traced or self.traces_media):
+            raise ValueError("a traced Kimi forward splices from the buffers stage_traced_media fills, not from refs")
         self._check_media(media_refs)
 
         attn_input_tap = None
@@ -749,7 +773,9 @@ class TtKimiK3Transformer(LightweightModule):
 
         if self.is_first_rank:
             hidden, inherited = ttnn.unsqueeze_to_4D(self.embed(token_ids)), None  # [1, 1, n * chunk_local, emb/tp]
-            if media_refs:
+            if self.traces_media:
+                hidden = splice_media(hidden, self._media_splice.buffers)
+            elif media_refs:
                 hidden = self._splice_media(hidden, chunks, media_refs)
             if self.inbound_planes > 1:
                 # A capacity probe past layer 0 (PREFILL_PP_LAYER_OFFSET), as in forward: no upstream rank sends the

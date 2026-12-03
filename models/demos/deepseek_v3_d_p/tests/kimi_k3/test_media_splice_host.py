@@ -9,7 +9,7 @@ import json
 import struct
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, create_autospec
 
 import numpy as np
 import pytest
@@ -35,11 +35,11 @@ PLACEHOLDER = PLACEHOLDER_TOKEN_ID
 SP_AXES = (0, 1)
 SP = 4
 MANIFESTS = Path(__file__).resolve().parents[2] / "tt" / "runners" / "manifests"
-# kimi_k3_1_media.json is kimi_k3_1_packed.json (SP axis 1, four 2560-token chunks per forward) with media on and
-# trace off: the runner refuses media refs under PREFILL_USE_TRACE=1. The reader comes from the deployment's env
-# (PREFILL_MEDIA_STORE_*, or PREFILL_MEDIA_STUB_EMBEDDINGS=1 for a stand-in), not from the manifest.
+# kimi_k3_1_media.json is kimi_k3_1_packed.json (SP axis 1, four 2560-token chunks per forward, traced) with media
+# on. The reader comes from the deployment's env (PREFILL_MEDIA_STORE_*, or PREFILL_MEDIA_STUB_EMBEDDINGS=1 for a
+# stand-in), not from the manifest.
 MEDIA_MANIFEST_BASE = "kimi_k3_1_packed"
-MEDIA_MANIFEST_DELTA = {"PREFILL_MEDIA_MAX_REFS": "4", "PREFILL_USE_TRACE": "0"}
+MEDIA_MANIFEST_DELTA = {"PREFILL_MEDIA_MAX_REFS": "4"}
 CHUNK_LOCAL = 32
 
 
@@ -64,15 +64,15 @@ def _manifest_env(name: str) -> dict:
 
 def test_media_manifest_is_kimi_k3_1_packed_with_media_on():
     """kimi_k3_1_media.json follows kimi_k3_1_packed.json (SP axis and forward budget included) and differs only by
-    the media keys and trace."""
+    the media keys."""
     base, media = _manifest_env(MEDIA_MANIFEST_BASE), _manifest_env("kimi_k3_1_media")
     assert media == {**base, **MEDIA_MANIFEST_DELTA}
     assert int(media["PREFILL_SP_AXIS"]) in SP_AXES
 
 
 def test_media_manifest_passes_the_runner_gates():
-    """What prefill_runner.py checks at import, for the media manifest: K3.1 takes media and packs eagerly with D2H
-    acks, and the forward's media refs fit the first rank's one H2D page."""
+    """What prefill_runner.py checks at import, for the media manifest: K3.1 takes media under trace and packs with
+    D2H acks, and the forward's media refs fit the first rank's one H2D page."""
     from models.demos.common.prefill.adapter import get_adapter
     from models.demos.common.prefill.prefill_chunk import (
         media_refs_capacity,
@@ -85,8 +85,8 @@ def test_media_manifest_passes_the_runner_gates():
     adapter = get_adapter(env["PREFILL_MODEL"])
     chunk, budget = int(env["PREFILL_CHUNK_SIZE"]), int(env["PREFILL_FORWARD_TOKENS_BUDGET"])
     forward_chunks, max_refs = budget // chunk, int(env["PREFILL_MEDIA_MAX_REFS"])
-    assert (forward_chunks, int(env["PREFILL_SP"]), env["PREFILL_USE_TRACE"]) == (4, SP, "0")
-    assert adapter.supports_media and max_refs > 0
+    assert (forward_chunks, int(env["PREFILL_SP"]), env["PREFILL_USE_TRACE"]) == (4, SP, "1")
+    assert adapter.supports_media and adapter.supports_media_trace and max_refs > 0
     refusals = packed_forward_refusals(
         forward_chunks,
         mtp_levels=0,
@@ -238,14 +238,14 @@ def test_runtime_pops_media_refs_and_refuses_them_off_the_first_rank(monkeypatch
     from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
 
     runtime = object.__new__(TtKimiK3Runtime)
-    runtime.model = SimpleNamespace(media_refs_hook=None)
+    runtime.model = SimpleNamespace(media_refs_hook=None, traces_media=False)
     runtime.media_embedding_reader = object()
     runtime.config = SimpleNamespace(is_first_rank=False, use_trace=False)
     with expect_error(ValueError, "non-first rank"):
-        runtime._arm_media((object(),))
+        runtime._arm_media((object(),), [])
     runtime.config = SimpleNamespace(is_first_rank=True, use_trace=True)
     with expect_error(ValueError, "PREFILL_USE_TRACE"):
-        runtime._arm_media((object(),))
+        runtime._arm_media((object(),), [])
 
     seen = {}
 
@@ -270,6 +270,31 @@ def test_runtime_pops_media_refs_and_refuses_them_off_the_first_rank(monkeypatch
     assert runtime.model.media_refs_hook is None
     chunks = [PrefillChunk(0, 0, 32)]
     assert runtime.prefill_forward(object(), object(), chunks, media_refs=(ref,)) == "ok"
+    assert runtime.model.media_refs_hook is None
+
+
+def test_traced_runtime_stages_every_forward_and_arms_no_hook(monkeypatch):
+    """Under trace the refs, or none, go into the captured splice's buffers before the replay; no hook is armed."""
+    from models.demos.deepseek_v3_d_p.tt.kimi_k3.runtime import TtKimiK3Runtime
+    from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
+
+    staged = []
+    runtime = object.__new__(TtKimiK3Runtime)
+    runtime.model = SimpleNamespace(
+        media_refs_hook=None, traces_media=True, stage_traced_media=lambda chunks, refs: staged.append((chunks, refs))
+    )
+    runtime.config = SimpleNamespace(
+        is_first_rank=True, use_trace=True, chunk_size=32, forward_chunks=1, num_users=1, max_seq_len=64
+    )
+    # Autospec keeps the shared signature, which prefill_chunk reads the host bounds from.
+    monkeypatch.setattr(TtPrefillRuntime, "prefill_chunk", create_autospec(TtPrefillRuntime.prefill_chunk))
+    monkeypatch.setattr(TtPrefillRuntime, "prefill_forward", create_autospec(TtPrefillRuntime.prefill_forward))
+    ref = MediaRef(0, 0, 4, stub_media_key(4, 0))
+    runtime.prefill_chunk(object(), object(), 0, 0, 32, media_refs=(ref,))
+    runtime.prefill_chunk(object(), object(), 0, 32, 64)
+    chunks = [PrefillChunk(0, 0, 32)]
+    runtime.prefill_forward(object(), object(), chunks, media_refs=(ref,))
+    assert staged == [([PrefillChunk(0, 0, 32)], (ref,)), ([PrefillChunk(0, 32, 64)], ()), (chunks, (ref,))]
     assert runtime.model.media_refs_hook is None
 
 
@@ -483,7 +508,7 @@ def test_a_refused_forward_does_not_leave_the_hook_armed(monkeypatch, expect_err
 
     monkeypatch.setattr(TtPrefillRuntime, "prefill_forward", failing)
     runtime = object.__new__(TtKimiK3Runtime)
-    runtime.model = SimpleNamespace(media_refs_hook=None)
+    runtime.model = SimpleNamespace(media_refs_hook=None, traces_media=False)
     runtime.media_embedding_reader = object()
     runtime.config = SimpleNamespace(
         is_first_rank=True, use_trace=False, chunk_size=32, forward_chunks=1, num_users=1, max_seq_len=64
