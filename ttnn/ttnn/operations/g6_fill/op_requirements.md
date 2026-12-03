@@ -58,7 +58,7 @@ The 2:1 cadence would put a perf refinement after the generality refinements. No
 - A perf refinement without a measurable device-ns gate is not a refinement.
 - verification_report.md (H3, Recommendations) records the conflict with the PERF FOCUS flag and the levers that are ready to file if the eval owners exempt this op from the threshold.
 
-### [ ] Refinement 2 — g6_fill answers every ttnn.fill call itself (no native fallback)
+### [x] Refinement 2 — g6_fill answers every ttnn.fill call itself (no native fallback)
 
 **Type**: feature
 
@@ -72,3 +72,5 @@ The 2:1 cadence would put a perf refinement after the generality refinements. No
 - The module has no fallback: `grep -n "ttnn\.fill(" ttnn/ttnn/operations/g6_fill/*.py` finds no call of the native op, and `NATIVE_FALLBACK` is gone.
 - ttnn's own unit tests that call `ttnn.fill` pass with the shim that switches `ttnn.fill` to `g6_fill` and every call is answered by `g6_fill` (the shim counts refusals; zero allowed).
 - The A/B against stock on the production scenarios shows no case that was faster before and is slower now; list the cases that tie or lose in the changelog.
+
+**Outcome**: landed. SUPPORTED widened to dtype {float32, int32, bfloat16, uint32, uint16}, alignment += tile_aligned, new placement axis {dram_interleaved, l1_interleaved}, any rank; output_tensor optional, memory_config accepted. New regime R3 (whole tiles) and multi-page R2 in the same writer kernel. `test_g6_fill_ttnn_calls.py` 85/85 bit-equal with ttnn.fill (values, shape, padded shape, dtype, layout, memory config, topology); ttnn's own fill tests under a ttnn.fill -> g6_fill shim: 69/69 pass, 142 calls, 0 refused; golden 19/19; unit dir green. Fallback deleted. A/B (device kernel ns, g6 vs stock): every case faster than stock, none tie or lose; production [512] 574 vs 1337 (576 before this change). Sharded placements are not taken (no ttnn fill test uses them) and are refused as UnsupportedAxisValue.

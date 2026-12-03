@@ -42,3 +42,41 @@
   - A call the op cannot take (refused before any program is built: dtype, layout, rank, placement or an argument this op does not have) runs ttnn's own `fill` and returns what ttnn returns, so the op never takes fewer calls than ttnn. `FALLBACK_CALLS` counts them; `NATIVE_FALLBACK = False` gives back the strict contract (a refusal raises). The golden suites and the unit tests of this op set it to False (conftest fixture `_strict_no_native_fallback`).
   - The signature helpers are named `_sig_refuse` / `_sig_same_placement`, so they cannot shadow an op's own `_refuse`.
 - **Tests**: golden and unit suites unchanged in what they check (strict contract); ttnn's own unit tests run against the op through a shim: see the group 6 notes.
+
+## Refinement 2 — g6_fill answers every ttnn.fill call itself (no native fallback)
+- Date: 2026-12-03
+- What was done:
+  - Public `g6_fill(input_tensor, fill_value, *, memory_config=None, output_tensor=None)` is the op itself. `NATIVE_FALLBACK`, `FALLBACK_CALLS`, `_g6_fill_strict` and the `ttnn.fill` call are deleted. So is the `_strict_no_native_fallback` fixture in the unit and golden conftests, which only switched the fallback off. The golden conftest edit is in the `tt_ops_code_gen` submodule. It is the one golden-suite change, and it was needed: the fixture read the deleted attribute. Golden INPUTS, cases and helpers are unchanged.
+  - Without `output_tensor`, the op allocates the output with `ttnn.allocate_tensor_on_device`: the input's shape, dtype and layout, in `memory_config` (default: the input's). The output is given the input's tensor topology, as ttnn.fill's output has, and is returned.
+  - SUPPORTED:
+    - dtype += bfloat16, uint32, uint16 (16-bit elements are a replicated 32-bit word)
+    - alignment += tile_aligned (the tagger now reads the `(shape[-2], shape[-1])` tile plane of any rank)
+    - new tagger axis `placement` ∈ {dram_interleaved, l1_interleaved}, taken from the output's memory config. Scenario dicts without the key default to DRAM interleaved, so golden cells are unchanged.
+    - any rank ≥ 1
+  - Value conversion has two modes.
+    - Output form (`output_tensor=`, the production call): keeps the rule-7 contract. A bool, a float for an integer tensor, or a value outside T's range is refused with ValueError. The golden refusal cases need this.
+    - Functional form: converts as ttnn.fill does, measured on device:
+      - float → int truncates toward zero; out of range gives 0x80000000
+      - unsigned dtypes wrap negative ints
+      - bfloat16 is the float32 value truncated to its upper 16 bits; -0.0 gives +0.0 and NaN gives 0x7f80
+      - a float overflowing float32 gives inf
+  - The kernel takes the fill word's sign bit(s) as a CT arg (ORed into e). The value itself stays a runtime arg. Opposite signs become distinct program-cache entries, as ttnn's `test_fill_signed_zero_program_cache` (#62557) requires. A sign change costs one compile.
+  - Kernel (the same single writer), generalized in its CT geometry:
+    - `unit_page_stride` is replaced by `units_per_page`: unit u is chunk `u % units_per_page` of page `u / units_per_page`, walked incrementally with no per-unit division. This gives multi-page ROW_MAJOR (R2 over every row page).
+    - New regime R3 writes whole tiles, padding included as ttnn.fill does, when the tile plane is taller than 1 row. R1 (row-0 segments) still serves every plane of height 1, which covers all production calls.
+    - The source run is seeded with ≤ `FILL_SEED_BYTES` (64) of RISC stores and doubled to its full length with core-local NoC writes, so no whole-tile CPU fill exists. R1 runs are ≤ 64 B, so they are built exactly as before.
+    - New knobs `TILE_RUN_CAP_BYTES` (None = one packet per tile) and `FILL_SEED_BYTES` are in `Knobs` / the cache key. `BLOCK_W_TILES` now also blocks R3.
+  - Reused: writer kernel, `cb_fill_row`, core split, descriptor cache, call-arg patching. Added: the R3 geometry, `units_per_page`, NoC doubling of the run, the sign CT arg, output allocation and the conversion modes.
+- Accuracy achieved: bit-exact (PCC=1.0, relative RMS=0) against ttnn.fill on every replayed call form. Shapes: (1,2) int32/uint32/uint16; (64,128) int32/uint32; (256,256) and (64,64) float32; (1,1,256,256) and (2,2) bfloat16; plus (3,5,7), (2,33,65), (4,1,40), (2,3,32,1000), (5,64,640) and (7,9) in TILE and ROW_MAJOR, L1 and DRAM.
+- Golden test progress: 19/19 passing (full g6_fill golden suite, `EVAL_CAPTURE_L1` unset).
+- Native-fallback shim (local `ttnn.fill` → `g6_fill` pytest plugin): ttnn's own `eltwise/test_fill.py`, `test_unary_ops_ttnn.py::test_fill`, `test_unary_category4_float32.py::test_fill` + `::test_fill_signed_zero_program_cache`, `test_unary_category4_bfloat16.py::test_fill_op` and `docs_examples/...::test_fill`: 69/69 pass. 142 calls, 0 refused.
+- A/B against stock (Blackhole, device kernel duration, median of 5 hot calls each, `TT_METAL_DEVICE_PROFILER`), g6 / stock ns:
+  - Production, output form: [512] 574/1337; [256] 540/1177; int32 RM [1] 381/1159; [196] 523/1144; [185] 508/1157; [207] 507/1181. Before this refinement [512] measured 576, so production is unchanged.
+  - ttnn test shapes: int32 (1,2) 466/1120; int32 (64,128) 939/1218; f32 (64,64) 907/1139; f32 (256,256) 1712/1973; bf16 (1,1,256,256) 1247/1465.
+  - Larger shapes: bf16 (8,1024,1024) 55094/87921; f32 (2048,2048) 57029/82646; f32 RM (64,1000) 1737/2077.
+  - Ties or losses: none.
+- Issues encountered:
+  - The golden conftest referenced the deleted `NATIVE_FALLBACK`. I removed that dead fixture; it is the only golden-suite file touched.
+  - Tracy tools are not built in this checkout (`--profile` fails), so the A/B uses the device profiler read back directly.
+  - Sharded placements are not taken, because no ttnn fill test uses them. They are refused with UnsupportedAxisValue and are a possible future placement value.
+- Tests added: `test_g6_fill_ttnn_calls.py` (85 replayed call forms, compared with ttnn.fill) and `test_g6_fill_ab_stock.py` (A/B correctness + profiler layout). In `test_g6_fill.py::test_refused_tensors`, the refusals of rank 2, bfloat16, L1, output None and a differing output placement are dropped, because these are supported now. Mismatched output shape, dtype and layout and host tensors are still refused.

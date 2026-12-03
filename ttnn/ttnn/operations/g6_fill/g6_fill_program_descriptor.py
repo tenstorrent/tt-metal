@@ -5,10 +5,13 @@
 
 The program has no reader and no compute kernel: nothing is read and nothing is computed
 on device. The regime only changes the scatter geometry the writer gets as CT args:
-- R1 (TILE): the unit is a tile page; the core writes its two row-0 segments (face 0 and
-  face 1).
-- R2 (ROW_MAJOR): the unit is a chunk of the single `4N`-byte page at offset
-  `k * rm_chunk_bytes`; the last chunk's length is ragged.
+- R1 (TILE, tile-plane height 1: rank 1 or shape[-2] == 1): the unit is a tile page; the core
+  writes its two row-0 segments (face 0 and face 1). Rows 1-31 are padding and are not written.
+- R3 (TILE, any other shape): the unit is a tile page, written whole (padding included, as
+  ttnn.fill does) in tile_bytes / tile_run_bytes writes of one constant run.
+- R2 (ROW_MAJOR): the unit is a chunk of one row page at offset `k * rm_chunk_bytes`; the last
+  chunk of every row is ragged. Units are page-major: unit u is chunk u % units_per_page of
+  page u // units_per_page.
 """
 
 from __future__ import annotations
@@ -22,24 +25,32 @@ KERNEL_DIR = Path(__file__).parent / "kernels"
 
 REGIME_TILE_ROW0 = "R1_tile_row0_segments"
 REGIME_RM_CHUNKS = "R2_rm_chunks"
+REGIME_TILE_FULL = "R3_tile_full"
 
 # Block-model knobs (op_design.md, Blocking Model). current_knobs() is their only reader, and
 # both the plan and the descriptor cache key take its result.
-# MAX_FILL_CORES caps the w_tiles split; None spreads it over the whole compute grid.
+# MAX_FILL_CORES caps the unit split; None spreads it over the whole compute grid.
 MAX_FILL_CORES = None
-# BLOCK_W_TILES caps the tiles of one R1 scatter block; None makes the block the core's whole
-# assignment, so every core runs exactly one block. R2 always runs one block per core.
+# BLOCK_W_TILES caps the tiles of one R1 / R3 scatter block; None makes the block the core's
+# whole assignment, so every core runs exactly one block. R2 always runs one block per core.
 BLOCK_W_TILES = None
 # R2 bytes per NoC write, which are also the bytes of cb_fill_row:
-# rm_chunk_bytes = min(align_up(4N, 16), RM_CHUNK_CAP_BYTES). Must be a multiple of 16 so every
-# chunk start stays congruent mod 16 with the CB base (the Blackhole DRAM-write rule).
+# rm_chunk_bytes = min(align_up(row_bytes, 16), RM_CHUNK_CAP_BYTES). Must be a multiple of 16 so
+# every chunk start stays congruent mod 16 with the CB base (the Blackhole DRAM-write rule).
 RM_CHUNK_CAP_BYTES = 2048
+# R3 bytes per NoC write (and of cb_fill_row): min(tile_bytes, TILE_RUN_CAP_BYTES). None writes
+# every tile in one packet from a whole-tile run. A power of two >= 64 otherwise.
+TILE_RUN_CAP_BYTES = None
+# Bytes of the run the writer builds with RISC word stores; the rest of the run is doubled
+# from it with core-local NoC writes (never a whole-tile RISC store loop). R1 runs (64 B for
+# float32) are at most this long, so they are built exactly as before.
+FILL_SEED_BYTES = 64
 # Where the NoC source run of e lives. "cb": built by the writer in cb_fill_row.
 # "common_args": e repeated once per segment word in the common runtime args, read in place,
 # so the program has no CB and no build stage (about 100 ns less device kernel time per call).
 # The default is "cb" because the graded eval run refuses a program whose L1 allocation peak
-# is zero, which is what "common_args" gives. R2 always uses "cb": its run of up to
-# rm_chunk_bytes / 4 words does not fit the common runtime-arg budget.
+# is zero, which is what "common_args" gives. R2 and R3 always use "cb": their runs do not fit
+# the common runtime-arg budget.
 FILL_ROW_SOURCE = "cb"
 FILL_ROW_SOURCES = ("cb", "common_args")
 # cb_fill_row holds a constant read by every write: one page is the whole live set.
@@ -52,7 +63,7 @@ CB_FILL_ROW = 0
 
 _TILE_SHAPE = (32, 32)
 _FACE_SHAPE = (16, 16)
-_ELEMENT_BYTES = 4
+_ELEMENT_BYTES = (2, 4)
 # Blackhole NOC_DRAM_WRITE_ALIGNMENT_BYTES: L1 source and DRAM destination congruent mod 16.
 _DRAM_WRITE_ALIGNMENT_BYTES = 16
 # NOC_MAX_BURST_SIZE (noc_parameters.h): the largest one-packet write.
@@ -66,6 +77,8 @@ class Knobs:
     fill_row_source: str
     fill_row_depth: int
     rm_chunk_cap_bytes: int
+    tile_run_cap_bytes: int | None
+    fill_seed_bytes: int
 
 
 def current_knobs() -> Knobs:
@@ -75,20 +88,22 @@ def current_knobs() -> Knobs:
         fill_row_source=FILL_ROW_SOURCE,
         fill_row_depth=FILL_ROW_DEPTH,
         rm_chunk_cap_bytes=RM_CHUNK_CAP_BYTES,
+        tile_run_cap_bytes=TILE_RUN_CAP_BYTES,
+        fill_seed_bytes=FILL_SEED_BYTES,
     )
 
 
 @dataclass(frozen=True)
 class ScatterGeometry:
     """Where the writes of unit u land: segment s of u is `segment_bytes` at byte
-    `u * unit_byte_stride + s * segment_stride_bytes` of page `u * unit_page_stride`, clamped
-    to the first `extent_bytes` of that page."""
+    `(u % units_per_page) * unit_byte_stride + s * segment_stride_bytes` of page
+    `u // units_per_page`, clamped to the first `extent_bytes` of that page."""
 
     num_units: int
     segment_bytes: int
     segments_per_unit: int
     segment_stride_bytes: int
-    unit_page_stride: int
+    units_per_page: int
     unit_byte_stride: int
     extent_bytes: int
 
@@ -104,39 +119,68 @@ class FillPlan:
     fill_row_source: str
     fill_row_depth: int
     fill_words: int
+    seed_bytes: int
     page_bytes: int
 
 
+def _plane_height(tensor) -> int:
+    shape = tuple(tensor.shape)
+    return 1 if len(shape) < 2 else int(shape[-2])
+
+
 def regime_of(tensor) -> str:
-    return REGIME_TILE_ROW0 if tensor.layout == ttnn.TILE_LAYOUT else REGIME_RM_CHUNKS
+    if tensor.layout != ttnn.TILE_LAYOUT:
+        return REGIME_RM_CHUNKS
+    return REGIME_TILE_ROW0 if _plane_height(tensor) == 1 else REGIME_TILE_FULL
 
 
-def _tile_row0_geometry(output_tensor, n: int, page_bytes: int) -> ScatterGeometry:
+def _check_tile(output_tensor):
     tile_shape = tuple(output_tensor.tile.tile_shape)
     face_shape = tuple(output_tensor.tile.face_shape)
     assert tile_shape == _TILE_SHAPE, f"g6_fill: tile shape {tile_shape}, expected {_TILE_SHAPE}"
     assert face_shape == _FACE_SHAPE, f"g6_fill: face shape {face_shape}, expected {_FACE_SHAPE}"
+    return tile_shape, face_shape
 
+
+def _tile_row0_geometry(output_tensor, element_bytes: int, page_bytes: int) -> ScatterGeometry:
+    tile_shape, face_shape = _check_tile(output_tensor)
     face_h, face_w = face_shape
     tile_w = tile_shape[1]
-    tensor_w_tiles = output_tensor.buffer_num_pages()
-    assert tensor_w_tiles == -(-n // tile_w), f"g6_fill: {tensor_w_tiles} pages for N={n}"
-    assert tensor_w_tiles < 2**32
+    num_tiles = output_tensor.buffer_num_pages()
+    assert num_tiles < 2**32
     return ScatterGeometry(
-        num_units=tensor_w_tiles,
-        segment_bytes=face_w * _ELEMENT_BYTES,
+        num_units=num_tiles,
+        segment_bytes=face_w * element_bytes,
         segments_per_unit=tile_w // face_w,
         # Positions 16..31 of row 0 are row 0 of face 1, one whole face after positions 0..15.
-        segment_stride_bytes=face_h * face_w * _ELEMENT_BYTES,
-        unit_page_stride=1,
+        segment_stride_bytes=face_h * face_w * element_bytes,
+        units_per_page=1,
         unit_byte_stride=0,
         extent_bytes=page_bytes,
     )
 
 
-def _rm_chunk_geometry(output_tensor, n: int, chunk_cap_bytes: int) -> ScatterGeometry:
-    row_bytes = n * _ELEMENT_BYTES
-    assert output_tensor.buffer_num_pages() == 1, f"g6_fill: {output_tensor.buffer_num_pages()} RM pages for [N]"
+def _tile_full_geometry(output_tensor, element_bytes: int, page_bytes: int, run_cap_bytes) -> ScatterGeometry:
+    tile_shape, _ = _check_tile(output_tensor)
+    tile_bytes = tile_shape[0] * tile_shape[1] * element_bytes
+    run_bytes = tile_bytes if run_cap_bytes is None else min(tile_bytes, int(run_cap_bytes))
+    assert run_bytes >= 64 and tile_bytes % run_bytes == 0, f"g6_fill: tile run {run_bytes} B for a {tile_bytes}-B tile"
+    num_tiles = output_tensor.buffer_num_pages()
+    assert num_tiles < 2**32
+    return ScatterGeometry(
+        num_units=num_tiles,
+        segment_bytes=run_bytes,
+        segments_per_unit=tile_bytes // run_bytes,
+        segment_stride_bytes=run_bytes,
+        units_per_page=1,
+        unit_byte_stride=0,
+        extent_bytes=page_bytes,
+    )
+
+
+def _rm_chunk_geometry(output_tensor, element_bytes: int, chunk_cap_bytes: int) -> ScatterGeometry:
+    row_bytes = int(output_tensor.shape[-1]) * element_bytes
+    num_pages = output_tensor.buffer_num_pages()
     assert output_tensor.buffer_page_size() == row_bytes, f"g6_fill: RM page {output_tensor.buffer_page_size()} B"
     assert row_bytes < 2**32
     assert (
@@ -148,12 +192,14 @@ def _rm_chunk_geometry(output_tensor, n: int, chunk_cap_bytes: int) -> ScatterGe
     arch = output_tensor.device().arch().name
     max_burst = _NOC_MAX_BURST_BYTES[arch]
     assert rm_chunk_bytes <= max_burst, f"g6_fill: rm_chunk_bytes {rm_chunk_bytes} > NOC_MAX_BURST_SIZE {max_burst}"
+    units_per_page = -(-row_bytes // rm_chunk_bytes)
+    assert num_pages * units_per_page < 2**32
     return ScatterGeometry(
-        num_units=-(-row_bytes // rm_chunk_bytes),
+        num_units=num_pages * units_per_page,
         segment_bytes=rm_chunk_bytes,
         segments_per_unit=1,
         segment_stride_bytes=0,
-        unit_page_stride=0,
+        units_per_page=units_per_page,
         unit_byte_stride=rm_chunk_bytes,
         extent_bytes=row_bytes,
     )
@@ -164,17 +210,22 @@ def make_plan(output_tensor, knobs: Knobs) -> FillPlan:
     regime = regime_of(output_tensor)
     assert knobs.fill_row_source in FILL_ROW_SOURCES, f"g6_fill: fill_row_source {knobs.fill_row_source!r}"
     assert knobs.fill_row_depth >= 1, f"g6_fill: fill_row_depth {knobs.fill_row_depth}"
+    assert (
+        knobs.fill_seed_bytes >= _DRAM_WRITE_ALIGNMENT_BYTES
+        and knobs.fill_seed_bytes % _DRAM_WRITE_ALIGNMENT_BYTES == 0
+    ), f"g6_fill: FILL_SEED_BYTES {knobs.fill_seed_bytes}"
     element_bytes = output_tensor.element_size()
-    assert element_bytes == _ELEMENT_BYTES, f"g6_fill: element size {element_bytes}, expected {_ELEMENT_BYTES}"
+    assert element_bytes in _ELEMENT_BYTES, f"g6_fill: element size {element_bytes}, expected one of {_ELEMENT_BYTES}"
 
-    n = int(output_tensor.shape[-1])
     page_bytes = output_tensor.buffer_aligned_page_size()
+    fill_row_source = "cb"
     if regime == REGIME_TILE_ROW0:
-        geometry = _tile_row0_geometry(output_tensor, n, page_bytes)
+        geometry = _tile_row0_geometry(output_tensor, element_bytes, page_bytes)
         fill_row_source = knobs.fill_row_source
+    elif regime == REGIME_TILE_FULL:
+        geometry = _tile_full_geometry(output_tensor, element_bytes, page_bytes, knobs.tile_run_cap_bytes)
     else:
-        geometry = _rm_chunk_geometry(output_tensor, n, knobs.rm_chunk_cap_bytes)
-        fill_row_source = "cb"
+        geometry = _rm_chunk_geometry(output_tensor, element_bytes, knobs.rm_chunk_cap_bytes)
 
     grid = output_tensor.device().compute_with_storage_grid_size()
     grid_cores = grid.x * grid.y
@@ -188,7 +239,7 @@ def make_plan(output_tensor, knobs: Knobs) -> FillPlan:
     )
 
     block = per_core_1
-    if regime == REGIME_TILE_ROW0 and knobs.block_w_tiles is not None:
+    if regime != REGIME_RM_CHUNKS and knobs.block_w_tiles is not None:
         block = max(1, min(int(knobs.block_w_tiles), per_core_1))
 
     return FillPlan(
@@ -200,7 +251,9 @@ def make_plan(output_tensor, knobs: Knobs) -> FillPlan:
         block_units=block,
         fill_row_source=fill_row_source,
         fill_row_depth=knobs.fill_row_depth,
-        fill_words=geometry.segment_bytes // element_bytes if fill_row_source == "common_args" else 1,
+        # The fill word is a 32-bit pattern (a 16-bit element is replicated in both halves).
+        fill_words=geometry.segment_bytes // 4 if fill_row_source == "common_args" else 1,
+        seed_bytes=min(geometry.segment_bytes, knobs.fill_seed_bytes),
         page_bytes=page_bytes,
     )
 
@@ -222,8 +275,13 @@ def common_args(plan: FillPlan, dst_addr: int, fill_bits: int) -> list:
     return [fill_bits] * plan.fill_words + [dst_addr]
 
 
-def create_program_descriptor(output_tensor, plan: FillPlan):
-    """Returns (ProgramDescriptor, writer KernelDescriptor); the caller patches the common args."""
+def create_program_descriptor(output_tensor, plan: FillPlan, sign_bits: int = 0):
+    """Returns (ProgramDescriptor, writer KernelDescriptor); the caller patches the common args.
+
+    sign_bits is the sign bit(s) of the fill word (0 for a non-negative value). The kernel ORs it
+    into e, so the value itself stays a runtime arg, but programs of opposite sign are distinct
+    program-cache entries, as ttnn.fill's are (#62557: +0.0 and -0.0 must not share a program).
+    """
     fill_row_in_common_args = plan.fill_row_source == "common_args"
     geometry = plan.geometry
     cbs = []
@@ -247,13 +305,15 @@ def create_program_descriptor(output_tensor, plan: FillPlan):
         geometry.segment_bytes,
         geometry.segments_per_unit,
         geometry.segment_stride_bytes,
-        geometry.unit_page_stride,
+        geometry.units_per_page,
         geometry.unit_byte_stride,
         geometry.extent_bytes,
         plan.page_bytes,
         plan.block_units,
         int(fill_row_in_common_args),
         plan.fill_words,
+        plan.seed_bytes,
+        sign_bits,
     ]
     writer_ct_args.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
 

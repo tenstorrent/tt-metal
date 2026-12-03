@@ -200,30 +200,14 @@ def test_refused_tensors(device, expect_error):
     out = _to_device(torch.zeros(shape), device, ttnn.float32, tile)
     before = ttnn.to_torch(out)
 
-    x_rank2 = _to_device(values.reshape(1, 196), device, ttnn.float32, tile)
-    out_rank2 = _to_device(torch.zeros(1, 196), device, ttnn.float32, tile)
-    _assert_refused(expect_error, x_rank2, out_rank2, "rank 2")
-
-    x_bf16 = _to_device(values, device, ttnn.bfloat16, tile)
+    # Rank > 1, bfloat16, L1 and an output placement other than the input's are supported since
+    # Refinement 2 (test_g6_fill_ttnn_calls.py); a mismatched output is still refused.
     out_bf16 = _to_device(torch.zeros(shape), device, ttnn.bfloat16, tile)
-    _assert_refused(expect_error, x_bf16, out_bf16, "bfloat16 tensors")
-
-    _assert_refused(expect_error, x, None, "output_tensor None")
     _assert_refused(expect_error, x, _to_device(torch.zeros(256), device, ttnn.float32, tile), "output shape differs")
     _assert_refused(expect_error, x, out_bf16, "output dtype differs")
     _assert_refused(
         expect_error, x, _to_device(torch.zeros(shape), device, ttnn.float32, row_major), "output layout differs"
     )
-    _assert_refused(
-        expect_error,
-        x,
-        _to_device(torch.zeros(shape), device, ttnn.float32, tile, ttnn.L1_MEMORY_CONFIG),
-        "output placement differs",
-    )
-
-    x_l1 = _to_device(values, device, ttnn.float32, tile, ttnn.L1_MEMORY_CONFIG)
-    out_l1 = _to_device(torch.zeros(shape), device, ttnn.float32, tile, ttnn.L1_MEMORY_CONFIG)
-    _assert_refused(expect_error, x_l1, out_l1, "L1 interleaved tensors")
 
     x_host = ttnn.from_torch(values, dtype=ttnn.float32, layout=tile)
     _assert_refused(expect_error, x_host, out, "input on host")

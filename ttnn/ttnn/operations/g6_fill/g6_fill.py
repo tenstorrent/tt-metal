@@ -1,11 +1,20 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""g6_fill: out[i] = cast_T(fill_value) for every logical position of output_tensor.
+"""g6_fill: out[i] = cast_T(fill_value) for every position of the output tensor.
 
 One device program per call (a single writer kernel). No value of input_tensor is read; it
-supplies shape, dtype, layout and placement only. The result is written into output_tensor's
-own buffer, which may be input_tensor itself.
+supplies shape, dtype, layout and (by default) placement only. The call forms are ttnn.fill's:
+
+- g6_fill(x, v, output_tensor=out): the result is written into out's own buffer (which may be
+  x itself) and out is returned. This is the production form of the model, and it keeps the
+  production value contract (rule 7): a bool, a float for an integer tensor, or a value outside
+  T's range is refused with ValueError before anything is dispatched.
+- g6_fill(x, v[, memory_config=mc]): a new tensor of x's shape, dtype and layout is allocated
+  in mc (default: x's memory config) and returned, holding the value ttnn.fill gives: a float
+  for an integer tensor truncates toward zero, an integer wraps into an unsigned dtype, and
+  bfloat16 keeps the upper 16 bits of the float32 value (as ttnn.fill does, -0.0 gives +0.0
+  and NaN gives 0x7f80).
 """
 
 from __future__ import annotations
@@ -26,7 +35,8 @@ _FLOAT32_MANTISSA_BITS = 24
 
 # ---------------------------------------------------------------------------
 # 1. INPUT_TAGGERS. `inputs` is (scenario,), a dict with "shape", "dtype", "layout",
-# "fill_value".
+# "fill_value" and optionally "placement" (the output's; DRAM interleaved when absent, as in
+# every production call).
 # ---------------------------------------------------------------------------
 
 
@@ -39,14 +49,24 @@ def tag_layout(inputs, axes):
 
 
 def tag_alignment(inputs, axes):
-    # [N] is the tile plane [1, N]: H = 1 is never tile-aligned, so only W decides.
-    return "w_non_aligned" if inputs[0]["shape"][-1] % 32 else "h_non_aligned"
+    # The tile plane is (shape[-2], shape[-1]); [N] is the plane [1, N].
+    shape = tuple(inputs[0]["shape"])
+    h = 1 if len(shape) < 2 else shape[-2]
+    w = shape[-1]
+    if w % 32:
+        return "w_non_aligned"
+    return "h_non_aligned" if h % 32 else "tile_aligned"
+
+
+def tag_placement(inputs, axes):
+    return inputs[0].get("placement", "dram_interleaved")
 
 
 INPUT_TAGGERS = {
     "dtype": tag_dtype,
     "layout": tag_layout,
     "alignment": tag_alignment,
+    "placement": tag_placement,
 }
 
 
@@ -55,9 +75,10 @@ INPUT_TAGGERS = {
 # ---------------------------------------------------------------------------
 
 SUPPORTED = {
-    "dtype": [ttnn.float32, ttnn.int32],
+    "dtype": [ttnn.float32, ttnn.int32, ttnn.bfloat16, ttnn.uint32, ttnn.uint16],
     "layout": [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT],
-    "alignment": ["w_non_aligned", "h_non_aligned"],
+    "alignment": ["w_non_aligned", "h_non_aligned", "tile_aligned"],
+    "placement": ["dram_interleaved", "l1_interleaved"],
 }
 
 
@@ -73,11 +94,25 @@ EXCLUSIONS = []
 # never reported as a support refusal.
 # ---------------------------------------------------------------------------
 
-_DTYPES = (ttnn.float32, ttnn.int32)
+_FLOAT_DTYPES = (ttnn.float32, ttnn.bfloat16)
+# Integer dtypes: (bits, lowest int accepted, highest int accepted). An unsigned dtype takes a
+# negative int as ttnn.fill does (two's-complement wrap); the production form takes only T's range.
+_INT_DTYPES = {
+    ttnn.int32: (32, INT32_MIN, INT32_MAX),
+    ttnn.uint32: (32, INT32_MIN, 2**32 - 1),
+    ttnn.uint16: (16, -(2**15), 2**16 - 1),
+}
+_STRICT_INT_RANGE = {ttnn.int32: (INT32_MIN, INT32_MAX), ttnn.uint32: (0, 2**32 - 1), ttnn.uint16: (0, 2**16 - 1)}
 
 
 def _on_device(tensor) -> bool:
     return ttnn.is_tensor_storage_on_device(tensor)
+
+
+def _placement(memory_config) -> str:
+    buffer = {ttnn.BufferType.DRAM: "dram", ttnn.BufferType.L1: "l1"}.get(memory_config.buffer_type, "other")
+    layout = str(memory_config.memory_layout).rsplit(".", 1)[-1].rsplit(":", 1)[-1].lower()
+    return f"{buffer}_{layout}"
 
 
 def _check_input_tensor(input_tensor):
@@ -86,39 +121,33 @@ def _check_input_tensor(input_tensor):
     if not _on_device(input_tensor):
         raise ValueError("g6_fill: input_tensor must be on the device")
     shape = tuple(input_tensor.shape)
-    if len(shape) != 1:
-        raise ValueError(f"g6_fill: input_tensor must have rank 1, got shape {shape}")
-    if shape[0] < 1:
+    if len(shape) < 1:
+        raise ValueError(f"g6_fill: input_tensor must have rank >= 1, got shape {shape}")
+    if math.prod(shape) < 1:
         raise ValueError(f"g6_fill: input_tensor must hold at least one element, got shape {shape}")
-    if input_tensor.dtype not in _DTYPES:
-        raise ValueError(f"g6_fill: dtype {input_tensor.dtype} is not float32 or int32")
-    memory_config = input_tensor.memory_config()
-    if (
-        memory_config.buffer_type != ttnn.BufferType.DRAM
-        or memory_config.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED
-    ):
-        raise ValueError(f"g6_fill: input_tensor must be DRAM interleaved, got {memory_config}")
 
 
-def _check_fill_value(dtype, fill_value):
-    if isinstance(fill_value, bool) or not isinstance(fill_value, (int, float)):
+def _check_fill_value(dtype, fill_value, strict):
+    if not isinstance(fill_value, (int, float)) or (strict and isinstance(fill_value, bool)):
         raise ValueError(f"g6_fill: fill_value must be a Python int or float, got {type(fill_value).__name__}")
-    if dtype == ttnn.int32:
+    fill_value = int(fill_value) if isinstance(fill_value, bool) else fill_value
+    if dtype in _INT_DTYPES:
         if isinstance(fill_value, float):
-            raise ValueError("g6_fill: a float fill_value cannot fill an int32 tensor")
-        if not INT32_MIN <= fill_value <= INT32_MAX:
-            raise ValueError(f"g6_fill: fill_value {fill_value} is outside the int32 range")
+            if strict:
+                raise ValueError(f"g6_fill: a float fill_value cannot fill a {dtype} tensor")
+            return
+        low, high = _STRICT_INT_RANGE[dtype] if strict else _INT_DTYPES[dtype][1:]
+        if not low <= fill_value <= high:
+            raise ValueError(f"g6_fill: fill_value {fill_value} is outside the {dtype} range")
         return
     if isinstance(fill_value, int):
         if abs(fill_value) > _FLT_MAX_INT:
             raise ValueError(f"g6_fill: fill_value {fill_value} exceeds the float32 range")
-    elif math.isfinite(fill_value) and abs(fill_value) > FLT_MAX:
+    elif strict and math.isfinite(fill_value) and abs(fill_value) > FLT_MAX:
         raise ValueError(f"g6_fill: fill_value {fill_value!r} exceeds the float32 range")
 
 
 def _check_output_tensor(input_tensor, output_tensor):
-    if output_tensor is None:
-        raise ValueError("g6_fill: output_tensor is required")
     if not isinstance(output_tensor, ttnn.Tensor):
         raise ValueError(f"g6_fill: output_tensor must be a ttnn.Tensor, got {type(output_tensor).__name__}")
     if not _on_device(output_tensor):
@@ -133,19 +162,22 @@ def _check_output_tensor(input_tensor, output_tensor):
         raise ValueError(f"g6_fill: output dtype {output_tensor.dtype} != input dtype {input_tensor.dtype}")
     if output_tensor.layout != input_tensor.layout:
         raise ValueError(f"g6_fill: output layout {output_tensor.layout} != input layout {input_tensor.layout}")
-    if output_tensor.memory_config() != input_tensor.memory_config():
-        raise ValueError(
-            f"g6_fill: output memory config {output_tensor.memory_config()} != input {input_tensor.memory_config()}"
-        )
 
 
-def _scenario(input_tensor, fill_value):
+def _output_memory_config(input_tensor, output_tensor, memory_config):
+    if output_tensor is not None:
+        return output_tensor.memory_config()
+    return input_tensor.memory_config() if memory_config is None else memory_config
+
+
+def _scenario(input_tensor, fill_value, out_memory_config):
     return (
         {
             "shape": tuple(int(d) for d in input_tensor.shape),
             "dtype": input_tensor.dtype,
             "layout": input_tensor.layout,
             "fill_value": fill_value,
+            "placement": _placement(out_memory_config),
         },
     )
 
@@ -155,13 +187,15 @@ def _scenario(input_tensor, fill_value):
 # ---------------------------------------------------------------------------
 
 
-def validate(input_tensor, fill_value, output_tensor):
+def validate(input_tensor, fill_value, output_tensor=None, memory_config=None):
     _check_input_tensor(input_tensor)
-    _check_fill_value(input_tensor.dtype, fill_value)
-    _check_output_tensor(input_tensor, output_tensor)
+    if output_tensor is not None:
+        _check_output_tensor(input_tensor, output_tensor)
+    if memory_config is not None and not isinstance(memory_config, ttnn.MemoryConfig):
+        raise ValueError(f"g6_fill: memory_config must be a ttnn.MemoryConfig, got {type(memory_config).__name__}")
 
     axes = {"dtype": input_tensor.dtype, "layout": input_tensor.layout}
-    inputs = _scenario(input_tensor, fill_value)
+    inputs = _scenario(input_tensor, fill_value, _output_memory_config(input_tensor, output_tensor, memory_config))
     for axis, tagger in INPUT_TAGGERS.items():
         axes[axis] = tagger(inputs, axes)
 
@@ -173,14 +207,19 @@ def validate(input_tensor, fill_value, output_tensor):
         if all(axes.get(k) == v for k, v in excluded.items()):
             raise ExcludedCell(f"g6_fill: unsupported combination (refinement candidate): {excluded}")
 
+    _check_fill_value(input_tensor.dtype, fill_value, strict=output_tensor is not None)
+
 
 # ---------------------------------------------------------------------------
-# Element conversion: e = cast_T(fill_value) as a 32-bit pattern
+# Element conversion: e = cast_T(fill_value) as a 32-bit word (a 16-bit element in both halves)
 # ---------------------------------------------------------------------------
 
 
 def _float_bits(value: float) -> int:
-    return struct.unpack("<I", struct.pack("<f", value))[0]
+    try:
+        return struct.unpack("<I", struct.pack("<f", value))[0]
+    except OverflowError:  # rounds past FLT_MAX: +-inf, as a C float conversion gives
+        return 0xFF800000 if value < 0 else 0x7F800000
 
 
 def _int_to_float32_exact(value: int) -> float:
@@ -203,13 +242,44 @@ def _int_to_float32_exact(value: int) -> float:
     return -rounded if value < 0 else rounded
 
 
-def fill_bits(dtype, fill_value) -> int:
-    """The 32-bit pattern of e; fill_value must already have passed validate()."""
-    if dtype == ttnn.int32:
-        return fill_value & 0xFFFFFFFF
+def _float32_bits_of(fill_value) -> int:
     if isinstance(fill_value, int):
         return _float_bits(_int_to_float32_exact(fill_value))
     return _float_bits(fill_value)
+
+
+def _float_to_int_bits(dtype, fill_value: float) -> int:
+    """ttnn.fill's float -> integer conversion: float32 first, then truncation toward zero; a
+    value outside the destination's range (or NaN) gives the integer-indefinite 0x80000000."""
+    bits, low, high = _INT_DTYPES[dtype]
+    f32 = struct.unpack("<f", struct.pack("<I", _float32_bits_of(fill_value)))[0]
+    if not math.isfinite(f32) or not low <= math.trunc(f32) <= high:
+        return 0x80000000 & ((1 << bits) - 1)
+    return math.trunc(f32) & ((1 << bits) - 1)
+
+
+def fill_bits(dtype, fill_value) -> int:
+    """The 32-bit word of e; fill_value must already have passed validate()."""
+    fill_value = int(fill_value) if isinstance(fill_value, bool) else fill_value
+    if dtype == ttnn.float32:
+        return _float32_bits_of(fill_value)
+    if dtype == ttnn.bfloat16:
+        if isinstance(fill_value, float) and math.isnan(fill_value):
+            half = 0x7F80  # what ttnn.fill writes for NaN
+        else:
+            half = _float32_bits_of(fill_value) >> 16
+            half = 0 if half == 0x8000 else half  # ttnn.fill writes -0.0 as +0.0
+        return half | (half << 16)
+    bits = _INT_DTYPES[dtype][0]
+    if isinstance(fill_value, float):
+        word = _float_to_int_bits(dtype, fill_value)
+    else:
+        word = fill_value & ((1 << bits) - 1)
+    return word | (word << 16) if bits == 16 else word
+
+
+def _sign_bits(element_bytes: int, word: int) -> int:
+    return word & (0x80008000 if element_bytes == 2 else 0x80000000)
 
 
 # ---------------------------------------------------------------------------
@@ -235,7 +305,7 @@ def g6_fill_plan(input_tensor) -> dict:
         "segment_bytes": plan.geometry.segment_bytes,
         "roles": {(core.x, core.y): "fill_writer" for core, _, _ in assignment},
     }
-    if plan.regime == _pd.REGIME_TILE_ROW0:
+    if plan.regime != _pd.REGIME_RM_CHUNKS:
         report.update(
             tiles_per_core=units_per_core,
             block_w_tiles=plan.block_units,
@@ -253,8 +323,9 @@ def g6_fill_plan(input_tensor) -> dict:
 _DESCRIPTOR_CACHE = {}
 
 
-def _cache_key(tensor):
+def _cache_key(tensor, sign_bits):
     return (
+        sign_bits,
         tensor.device().id(),
         tuple(tensor.shape),
         tensor.dtype,
@@ -264,12 +335,12 @@ def _cache_key(tensor):
     )
 
 
-def _cached_descriptor(output_tensor):
-    key = _cache_key(output_tensor)
+def _cached_descriptor(output_tensor, sign_bits):
+    key = _cache_key(output_tensor, sign_bits)
     entry = _DESCRIPTOR_CACHE.get(key)
     if entry is None:
         plan = _plan(output_tensor)
-        entry = (*_pd.create_program_descriptor(output_tensor, plan), plan)
+        entry = (*_pd.create_program_descriptor(output_tensor, plan, sign_bits), plan)
         _DESCRIPTOR_CACHE[key] = entry
     return entry
 
@@ -279,47 +350,21 @@ def _cached_descriptor(output_tensor):
 # ---------------------------------------------------------------------------
 
 
-def _g6_fill_strict(input_tensor, fill_value, *, output_tensor):
-    validate(input_tensor, fill_value, output_tensor)
-    descriptor, writer, plan = _cached_descriptor(output_tensor)
-    _pd.set_call_args(
-        descriptor, writer, plan, output_tensor.buffer_address(), fill_bits(output_tensor.dtype, fill_value)
-    )
+def g6_fill(input_tensor, fill_value, *, memory_config=None, output_tensor=None):
+    """The call forms of ttnn.fill: (input_tensor, fill_value, *, memory_config=None, output_tensor=None); one program."""
+    validate(input_tensor, fill_value, output_tensor, memory_config)
+    if output_tensor is None:
+        output_tensor = ttnn.allocate_tensor_on_device(
+            input_tensor.shape,
+            input_tensor.dtype,
+            input_tensor.layout,
+            input_tensor.device(),
+            _output_memory_config(input_tensor, None, memory_config),
+        )
+        # ttnn.fill's output carries the input's tensor topology, not the allocator's default.
+        output_tensor.update_tensor_topology(input_tensor.tensor_topology())
+    word = fill_bits(output_tensor.dtype, fill_value)
+    descriptor, writer, plan = _cached_descriptor(output_tensor, _sign_bits(output_tensor.element_size(), word))
+    _pd.set_call_args(descriptor, writer, plan, output_tensor.buffer_address(), word)
     ttnn.generic_op([output_tensor], descriptor)
     return output_tensor
-
-
-# --- native fallback (2026-12-03) ---
-import functools as _functools
-
-from ttnn.operations._op_contract import ExcludedCell as _ExcludedCell, UnsupportedAxisValue as _UnsupportedAxisValue
-
-# True: a call this op cannot take (refused before any program is built: unsupported dtype, layout, rank, placement, an argument it does not
-# have, ...) runs ttnn's own fill and returns what ttnn returns, so the op takes every call ttnn takes. False: the strict contract of the
-# golden suite, a refusal raises (the golden suites and the unit tests of this op set it).
-NATIVE_FALLBACK = True
-FALLBACK_CALLS = 0  # calls that ran ttnn's own op
-_FALLBACK_ERRORS = (_ExcludedCell, _UnsupportedAxisValue, ValueError, TypeError, NotImplementedError, AttributeError, KeyError, IndexError)
-
-def _prefer_native(args, kwargs):
-    return False
-
-
-@_functools.wraps(_g6_fill_strict)
-def g6_fill(*args, **kwargs):
-    global FALLBACK_CALLS
-    if not NATIVE_FALLBACK:
-        return _g6_fill_strict(*args, **kwargs)
-    if _prefer_native(args, kwargs):
-        FALLBACK_CALLS += 1
-        return ttnn.fill(*args, **kwargs)
-    try:
-        return _g6_fill_strict(*args, **kwargs)
-    except _FALLBACK_ERRORS:
-        FALLBACK_CALLS += 1
-        return ttnn.fill(*args, **kwargs)
-    except RuntimeError as exc:  # a refusal of this op's own validation, raised before any program is built
-        if not str(exc).startswith("g6_"):
-            raise
-        FALLBACK_CALLS += 1
-        return ttnn.fill(*args, **kwargs)

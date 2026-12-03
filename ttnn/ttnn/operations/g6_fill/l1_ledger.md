@@ -58,3 +58,12 @@ Chosen split: `w_tiles` across `min(tensor_w_tiles, max_fill_cores)` cores (R1);
 Total per call, DRAM tier: R1 writes `128 * tensor_w_tiles` B (2,048 / 1,024 / 896 / 896 / 768 B for `[512] / [256] / [207] / [196] / [185]`); R2 writes `4N` B (4 B for int32 `[1]`); reads 0 B. Cross-core tier: 0 B. Core-local: `2 * core_w_tiles` NoC source reads of 64 B per core, plus `segment_bytes` of stores with `"cb"`.
 
 > Cheapest-traffic split considered: `w_tiles` across cores. Delta 0 B on every tier against every other candidate: single core, segment split, and injector multicast (+64 B per receiver NoC). Implemented: `w_tiles` across cores. **The implemented split is the cheapest.** Traffic is invariant under the split; the remaining trade, occupancy against launch cost, is the grid-synchronization perf lamp in `op_design.md`, not a deferred regime.
+
+## Refinement 2 additions
+
+| CB | Capacity (pages) | Live set | Axis accounting | Page format | Producer | Consumer | Lifetime | Shares with / why not |
+|----|------------------|----------|-----------------|-------------|----------|----------|----------|-----------------------|
+| `cb_fill_row` (R3, whole tiles; always `"cb"`) | `fill_row_depth` (= 1) page of `min(tile_bytes, TILE_RUN_CAP_BYTES)` (default: one tile, 4096 B float32/int32/uint32, 2048 B bfloat16/uint16) | 1 page: the constant run reused for every tile | `{tiles: streams → the same run for every tile, tile_bytes: spans → one run (or tile_bytes / run cap segments)}` | output dtype | writer: `FILL_SEED_BYTES` (64 B) of RISC stores, then log2 doubling by core-local NoC writes | writer (NoC source of every tile write) | whole kernel | Shares with nothing: the only buffer in the program |
+| `cb_fill_row` (R2, multi-page) | unchanged: `min(align_up(row_bytes, 16), RM_CHUNK_CAP_BYTES)` | unchanged | `{rows: streams → one run for every row page, rm_bytes: spans}` | output dtype | writer (seed + NoC doubling above 64 B) | writer | whole kernel | Shares with nothing |
+
+Data-movement budget, R3: `output_tensor` is written once as whole tiles (`tile_bytes * num_tiles`), with padding included like ttnn.fill's. R2 multi-page: `row_bytes` per row page, with the alignment padding never written. Reads are still 0 B, and cross-core traffic is still 0 B.
