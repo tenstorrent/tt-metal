@@ -13,6 +13,8 @@
 #include <cstring>
 #include <exception>
 #include <thread>
+#include <type_traits>
+#include <variant>
 #include <unordered_set>
 
 #include <tt_stl/assert.hpp>
@@ -392,8 +394,13 @@ D2HStreamService::D2HStreamService(const std::shared_ptr<distributed::MeshDevice
                 composer_ = ttnn::distributed::create_mesh_composer(*mesh_device_, comp_cfg);
             }
         }
-        const auto& tcoords = topology.mesh_coords();
-        coords.assign(tcoords.begin(), tcoords.end());
+        // Only the chips this process drives: on a mesh several hosts share ([RING,RING] seam stage) each host
+        // builds its own service over its own chips and drains its own shards; the op skips the others.
+        for (const auto& c : topology.mesh_coords()) {
+            if (mesh_device_->is_local(c)) {
+                coords.push_back(c);
+            }
+        }
     } else {
         // Metadata-only (layer acks): every chip this process drives. On a mesh several hosts share ([RING,RING]
         // seam stage) the co-owners' chips are theirs; each host builds its own service if it needs one.
@@ -1200,7 +1207,10 @@ void D2HStreamService::read_from_tensor(ttsl::Span<std::byte> bytes, ttsl::Span<
         cfg_.global_spec->layout() == Layout::ROW_MAJOR,
         "D2HStreamService::read_from_tensor(span): global_spec must be ROW_MAJOR");
 
-    ttnn::Tensor host_tensor = (*mapper_)(make_zero_host_tensor(*cfg_.global_spec));
+    if (!span_host_tensor_.has_value()) {
+        span_host_tensor_ = (*mapper_)(make_zero_host_tensor(*cfg_.global_spec));
+    }
+    ttnn::Tensor& host_tensor = *span_host_tensor_;
     read_from_tensor(host_tensor, metadata);
 
     const size_t per_shard_bytes = per_shard_spec_->compute_packed_buffer_size_bytes();
@@ -1212,7 +1222,75 @@ void D2HStreamService::read_from_tensor(ttsl::Span<std::byte> bytes, ttsl::Span<
         return;
     }
 
-    TT_FATAL(composer_ != nullptr, "D2HStreamService::read_from_tensor: composer unavailable");
+    if (composer_ == nullptr) {
+        // Connector side (connect(): no MeshDevice, so no composer). Scatter every device shard straight into its
+        // slot of the row-major global span, from the mapper's placements: Shard(dim) on a mesh axis offsets that
+        // tensor dim by coord * shard extent; Replicate leaves it at 0 (every copy lands on the same bytes). One
+        // contiguous run per shard row; shards copied on a few threads.
+        const auto& placements = mapper_->config().placements;
+        const auto& gshape = cfg_.global_spec->logical_shape();
+        const auto& sshape = per_shard_spec_->logical_shape();
+        const size_t rank = gshape.rank();
+        TT_FATAL(
+            sshape.rank() == rank,
+            "D2HStreamService::read_from_tensor: shard rank {} != global rank {}",
+            sshape.rank(),
+            rank);
+        TT_FATAL(
+            gshape.volume() > 0 && expected % gshape.volume() == 0,
+            "D2HStreamService::read_from_tensor: bad element size");
+        const size_t elem = expected / gshape.volume();
+        const auto& dhb = host_tensor.host_storage().host_tensor().buffer();
+        const std::vector<distributed::MeshCoordinate> coords(dhb.shard_coords().begin(), dhb.shard_coords().end());
+        auto scatter = [&](const distributed::MeshCoordinate& coord) {
+            std::vector<size_t> off(rank, 0);
+            for (size_t m = 0; m < placements.size() && m < coord.dims(); ++m) {
+                std::visit(
+                    [&](auto&& arg) {
+                        using T = std::decay_t<decltype(arg)>;
+                        if constexpr (std::is_same_v<T, distributed::MeshMapperConfig::Shard>) {
+                            const int d = arg.dim < 0 ? arg.dim + static_cast<int>(rank) : arg.dim;
+                            off[d] = static_cast<size_t>(coord[m]) * sshape[d];
+                        }
+                    },
+                    placements[m]);
+            }
+            auto shard = dhb.get_shard(coord);
+            TT_FATAL(shard.has_value(), "D2HStreamService::read_from_tensor: shard missing after read");
+            const auto src = shard->view_bytes();
+            const size_t row_bytes = static_cast<size_t>(sshape[rank - 1]) * elem;
+            const size_t rows = sshape.volume() / sshape[rank - 1];
+            std::vector<size_t> idx(rank, 0);  // index over the shard's leading dims
+            for (size_t r = 0; r < rows; ++r) {
+                size_t rem = r, goff = 0, stride = 1;
+                for (size_t d = rank - 1; d-- > 0;) {
+                    idx[d] = rem % sshape[d];
+                    rem /= sshape[d];
+                }
+                // global row-major offset of (idx + off) with the last dim at off[rank-1]
+                goff = off[rank - 1];
+                stride = gshape[rank - 1];
+                for (size_t d = rank - 1; d-- > 0;) {
+                    goff += (idx[d] + off[d]) * stride;
+                    stride *= gshape[d];
+                }
+                std::memcpy(bytes.data() + goff * elem, src.data() + r * row_bytes, row_bytes);
+            }
+        };
+        const size_t nthreads = std::min<size_t>(coords.size(), 8);
+        std::vector<std::thread> pool;
+        for (size_t t = 0; t < nthreads; ++t) {
+            pool.emplace_back([&, t] {
+                for (size_t i = t; i < coords.size(); i += nthreads) {
+                    scatter(coords[i]);
+                }
+            });
+        }
+        for (auto& th : pool) {
+            th.join();
+        }
+        return;
+    }
     ttnn::Tensor composed = composer_->compose(host_tensor);
 
     // View composed bytes directly; to_vector<uint8_t>() rejects non-UINT8 dtypes.
