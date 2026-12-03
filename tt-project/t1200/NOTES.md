@@ -188,3 +188,49 @@ start TABLE.txt and index.html. Then wait on chain b (`ttp detach --check` on it
 
 blx04 jobs 2 of 10 (417 done, 9.2 box-minutes; 422 in line), flips 0 of 3, first-forward compares 0 of 2,
 notifies 0 of 3.
+
+## Run 4492 (05:10 to 06:05 PST 12-03)
+
+- Hold for the message id 2779 order (LCM on blx04): `blx04-submit.sh` exits 75 while
+  `/home/smarton/fasth3/private/urgent-2779-rows-out` is absent (commit 5a5cad2e7684). Both chains retry a refused
+  submit every 60 s, so they wait by themselves; nothing of ours was cancelled. Job 422 was already in line and ran.
+- **Like-main, job 422 (ended 05:47 PST): 'stays', and it is main's clip bit for bit** (raw frames crc32 ef02baeb and
+  audio sha256 dc98375e1851da3f, both equal to main job 334's record). It counts by RULE.txt: commit 51a4e808fa4c,
+  job 226's noise sha256, prompt sha256 f5588a0c87f7, 9-point grid, shifts 12 and 3, all 8 forwards dense, main's
+  switch values (its broker log, line 32 and 97). Both banner windows 0.999 lowest, no mid; crops at 60, 117 and
+  200 show the same lettering (an AI looked at them); the difference video equals main's.
+  So **'code with no switch' is ruled out**. What is left is one or more of the four settings the all-off leg
+  (job 343 = 226) has and main does not: `MINIMAX_H3_DYNAMIC_LENGTH` (0 against main's 1), `MINIMAX_H3_AGMM_MODE`
+  (accurate against balanced), `MINIMAX_H3_{QKV,FF_UP,SDPA}_MM_FIDELITY` (hifi4 against hifi2),
+  `H3_VAE_DECODER_MM_FIDELITY` (HiFi4 against unset). The dissolving clip is the one with the more exact settings.
+  The flips cover the first three (f3 sets all four fidelities, the VAE decoder's too).
+- Read tools, new: `read1200.sh ROW CLIP.mp4 LABEL` (banner numbers, temporal crops, sheets, the legs against main
+  and against job 226's clip, the difference video, first.py, method.py; all through fasth3-cpu; ends with
+  `read/ROW.done`), `tcrop1200.py`, `sheet1200.py`, `page1200.py` (index.html; rerun with every row:
+  `python -I page1200.py "lm=s3hf-ex4s-10-f8-lm-s44.mp4=<label>" "f1=s3hf-ex4s-10-f8-f1-s44.mp4=<label>" ...`).
+- The reference: my waiting wrappers `ref1200` and `ref1200b` were stopped (`ttp detach --stop`, my own jobs) and
+  `ref1200c` started (pid 3037436, log and rc `tt-project/state/runs/4492/ref1200c.{log,rc}`): `refgo1200.sh` runs
+  the like-main read first, then `refrun1200.sh` with `BLOCK_PAT=/t1188/` (the spec's gate: only task 1188's
+  reference blocks the start; before, any reference venv process did). **The reference started 05:52 PST**
+  (448x256, 22 frames, seed 44, 4 threads); output `/home/smarton/fasth3/data/t1200/ref/ex4-s44-f22/`, done marker
+  `DONE`. It holds the task's one fasth3-cpu place until it ends: the flip clips' exports queue behind it.
+- Result folder now: RULE.txt, TABLE.txt (rows main, all-off, like-main; flips 'waiting'), index.html, the like-main
+  clip, `read/lm-*`, `tcrop/`, `diff/`.
+- One `ttp notify` (normal) sent at 05:55 PST: code with no switch ruled out. Obligation o425 progress 05:55 PST.
+- Chain a is at flip f1 ("gates passed: jobs so far 2, box time used 733 s"), its submit refused by the hold.
+  After the flips it runs the second seed (e42 main, d42 ours all-off), then chain b runs the twins.
+
+Caps used (06:00 PST): blx04 jobs 2 of 10 (417 and 422, 733 s = 12.2 box-minutes of 90), flips 0 of 3,
+first-forward compares 0 of 2 (none needed: the like-main clip is main's), notifies 1 of 3.
+/home free: 350 G at 05:55 PST.
+
+Next model run (a flip with a mid, or all three flips posted, or a chain ended):
+1. For each flip clip in `hf8-cause/`: `bash tt-project/t1200/read1200.sh fN /home/smarton/fasth3/private/sulphur3/hf8-cause/s3hf-ex4s-10-f8-fN-s44.mp4 "<label>"`
+   (detached, one at a time: fasth3-cpu), check its record counts (noise, prompt, grid, dense, only the one switch
+   differs from job 422's line), look at the crops at 117-124, give the verdict by RULE.txt.
+2. A flip that 'changes' names the setting: `ttp notify` at once (2 left), TABLE.txt row, PROPOSAL.txt.
+   None changes alone: the cause is a combination or the VAE decoder fidelity alone is not it either (f3 has it);
+   say so; with flips left in the cap (3 used) the conclusion is then 'not named within the caps' for the single
+   setting, with the four-setting set named.
+3. When chain b ends: `authors-vs-device.txt` and the ranking by RULE.txt; second seed rows; CONCLUSION.txt;
+   page1200.py with all rows; delete the weight leaf after the last render that needs it (log here); o425 receipt.

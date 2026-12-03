@@ -5,7 +5,10 @@
 # Each forward's input, output and time values are saved as .npy beside the .pt files. From tt-project/t1194/refrun1194.sh:
 #   - the run goes through the project's CPU wrapper fasth3-cpu (nice 19, cores 16-23, at most 4 threads);
 #   - it starts only with START_GB (216: the sized peak of 115.5 GB plus 100) of host memory available and while no
-#     other fp32 reference (a process of the reference venv, any task's) runs (exit 75 if not; WAIT_MEM=1 waits, up to 8 h);
+#     other fp32 reference (a process of the reference venv) whose command line matches BLOCK_PAT runs (exit 75 if
+#     not; WAIT_MEM=1 waits, up to 8 h). BLOCK_PAT's default is every task's; BLOCK_PAT=/t1188/ is the spec's own
+#     gate ("not while task 1188's CPU reference still runs"), used from 05:50 PST 12-03 on: the default kept this
+#     small run behind task 1185's 1344x768 reference for hours;
 #   - its environment is emptied (no token of the worker's session reaches code that is not ours; the device mask is
 #     kept, so no device is visible) and its HOME is a scratch folder of this task;
 #   - it ends itself (exit 75, forwards on disk kept) once the host's available memory falls under FLOOR_GB (60):
@@ -25,10 +28,13 @@ extra=()
 [ -z "${DRY:-}" ] || extra+=(--dry)
 START_GB=${START_GB:-216}; FLOOR_GB=${FLOOR_GB:-60}
 free_gb() { awk '/^MemAvailable/ { print int($2 / 1048576) }' /proc/meminfo; }
-others() {  # other fp32 references: processes of the reference venv's python, any task's
-  local n=0 c
+BLOCK_PAT=${BLOCK_PAT:-venv-ref/bin/python}
+others() {  # other fp32 references that hold this one back: processes of the reference venv's python matching BLOCK_PAT
+  local n=0 c l
   for c in /proc/[0-9]*/cmdline; do
-    if { tr '\0' ' ' < "$c"; } 2>/dev/null | grep -q 'venv-ref/bin/python'; then n=$((n + 1)); fi
+    l=$({ tr '\0' ' ' < "$c"; } 2>/dev/null) || continue
+    case "$l" in *venv-ref/bin/python*) ;; *) continue ;; esac
+    if printf '%s' "$l" | grep -q -- "$BLOCK_PAT"; then n=$((n + 1)); fi
   done
   echo $n
 }
@@ -36,13 +42,13 @@ now() { TZ=America/Los_Angeles date '+%H:%M:%S PST'; }
 n=0
 if [ -z "${DRY:-}" ]; then
   until [ "$(free_gb)" -ge "$START_GB" ] && [ "$(others)" -lt 1 ]; do
-    [ -n "${WAIT_MEM:-}" ] || { echo "refrun1200 $(now): $(free_gb) GB available (needs $START_GB), $(others) other references (needs none): not started" >&2; exit 75; }
-    [ $n -gt 0 ] || echo "refrun1200 $(now): $(free_gb) GB available, $(others) other references: waiting for $START_GB GB and none" >&2
+    [ -n "${WAIT_MEM:-}" ] || { echo "refrun1200 $(now): $(free_gb) GB available (needs $START_GB), $(others) references matching $BLOCK_PAT (needs none): not started" >&2; exit 75; }
+    [ $n -gt 0 ] || echo "refrun1200 $(now): $(free_gb) GB available, $(others) references matching $BLOCK_PAT: waiting for $START_GB GB and none" >&2
     n=$((n + 1)); [ $n -le 480 ] || { echo "refrun1200 $(now): no room in 8 h: not started" >&2; exit 75; }
     sleep 60
   done
 fi
-echo "refrun1200 $(now): starting with $(free_gb) GB of host memory available, $(others) other references" >&2
+echo "refrun1200 $(now): starting with $(free_gb) GB of host memory available, $(others) references matching $BLOCK_PAT" >&2
 # The emptied environment keeps the device mask as this run has it (devices stay hidden: CPU only).
 MASK=(TT_VISIBLE_DEVICES="${TT_VISIBLE_DEVICES-}" TTP_NO_DEVICE="${TTP_NO_DEVICE-1}" TTP_DEVICE_MASK="${TTP_DEVICE_MASK-}")
 env -i PATH=/usr/bin:/bin HOME="$D/home" LANG=C.UTF-8 TTP_TASK_ID=1200 "${MASK[@]}" \
