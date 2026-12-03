@@ -85,7 +85,13 @@ class Flux2VaeDecoder(Module):
         channel_counts = [block_out_channels[-1], *block_out_channels[::-1]]
         eps = 1e-6
 
-        self.post_quant_conv = Linear(z_channels, z_channels, mesh_device=ctx.device)
+        # Its rows follow the image size, so with runtime_shapes it takes one
+        # matmul config for every row count. Otherwise the 1D kernel at up to
+        # 128 rows per chip (256x256 on a 2x4 mesh) and the blocks picked by
+        # the rows each compile a program of their own.
+        self.post_quant_conv = Linear(
+            z_channels, z_channels, mesh_device=ctx.device, row_independent_matmul_config=ctx.runtime_shapes
+        )
         self.conv_in = VaeConv2d(z_channels, channel_counts[0], kernel_size=3, padding=1, ctx=ctx)
 
         # A K chunk of 64 keeps the SDPA's second program, with its doubled Q
