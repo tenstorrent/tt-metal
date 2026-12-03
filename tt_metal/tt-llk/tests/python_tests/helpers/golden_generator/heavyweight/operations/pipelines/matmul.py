@@ -56,13 +56,31 @@ def _face_order_permutation() -> Tuple[torch.Tensor, torch.Tensor]:
     return to_logical.long(), to_face_order.long()
 
 
+@lru_cache(maxsize=None)
+def _k_face_indices(k_face: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Flat indices of the slice each operand contributes to one MVMUL.
+
+    ``(srcB columns, srcA rows)``, both reading straight from the face-ordered
+    register. The product only ever uses a 32x16 window of each operand, so
+    slicing the permutation once per K face and indexing with that reads half
+    the datums that permuting the whole tile and slicing the result would, for
+    the same numbers in the same positions.
+    """
+    to_logical, _ = _face_order_permutation()
+    rows = to_logical.reshape(TILE_DIM, TILE_DIM)
+    lo = k_face * K_FACE_DIM
+    hi = lo + K_FACE_DIM
+    return rows[:, lo:hi], rows[lo:hi, :]
+
+
 def tilize_kwargs() -> dict:
     """Shape arguments for the tilize/untilize helpers, for one full tile.
 
     Takes no geometry: a matmul here is always one 32x32 tile, and the helpers
     recompute ``num_faces``/``face_r_dim`` from ``tile_dimensions`` anyway, so
     forwarding a caller's geometry only looked as though it did something.
-    :meth:`MatmulGolden._as_tile` rejects any other shape before this is used.
+    :meth:`MatmulGolden._face_slice` rejects any other shape before this is
+    used.
     """
     return dict(
         dimensions=[TILE_DIM, TILE_DIM],
@@ -183,14 +201,18 @@ class MatmulGolden(Golden):
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _as_tile(values: torch.Tensor, geometry: Dict) -> torch.Tensor:
-        """A src register's contents as the logical matrix the FPU multiplies.
+    def _face_slice(
+        values: torch.Tensor, index: torch.Tensor, geometry: Dict
+    ) -> torch.Tensor:
+        """One operand's window of a K face, as the logical matrix to multiply.
 
         A src register holds its tile **face-ordered**, the way the unpacker
         wrote it, so a plain ``reshape(32, 32)`` is not the logical matrix: its
         row 0 is logical row 0 columns 0-15 followed by logical row 1 columns
         0-15. The leading entries of each row line up, which is exactly why the
-        wrong answer reads as a plausible one.
+        wrong answer reads as a plausible one. `index` comes from
+        :func:`_k_face_indices` and carries both the rearrangement and the
+        window.
 
         Rearranges without converting, so an integer register stays an integer
         one all the way into ``blocks.fpu_sum_of_products``.
@@ -207,11 +229,10 @@ class MatmulGolden(Golden):
                 f"A partial-face or multi-tile matmul is a block matmul over "
                 f"the inner dimension, which this golden does not model yet."
             )
-        to_logical, _ = _face_order_permutation()
-        return values[to_logical].reshape(TILE_DIM, TILE_DIM)
+        return values[index]
 
     @staticmethod
-    def _from_tile(matrix: torch.Tensor, geometry: Dict) -> torch.Tensor:
+    def _from_tile(matrix: torch.Tensor) -> torch.Tensor:
         """The logical result back in face order, which is how Dest holds it.
 
         Keeps the product's own type. An integer matmul accumulates in int64
@@ -246,13 +267,12 @@ class MatmulGolden(Golden):
         `k_face` selects the 16-wide slice of the inner dimension this MVMUL
         covers: columns of SrcB, rows of SrcA.
         """
-        lo = k_face * K_FACE_DIM
-        hi = lo + K_FACE_DIM
+        b_index, a_index = _k_face_indices(k_face)
         product = self.blocks.fpu_sum_of_products(
-            self._as_tile(srcB, geometry)[:, lo:hi],
-            self._as_tile(srcA, geometry)[lo:hi, :],
+            self._face_slice(srcB, b_index, geometry),
+            self._face_slice(srcA, a_index, geometry),
         )
-        return self._from_tile(product, geometry)
+        return self._from_tile(product)
 
     def apply(self, regs: Registers, *, geometry: Dict, k_face: int) -> torch.Tensor:
         """One K face's exact product, where the split is not modelled."""
