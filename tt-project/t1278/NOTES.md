@@ -171,3 +171,15 @@ in the scratch frames the fade already uses. No time was measured.
   because `tt-project/harness/checks/h3-host-tests.sh` does not list `test_temporal_stream_minimax_h3.py`
   (follow-up in the hand-off). The 27 tests of that file were run by exact id in step 3a.
 - Hand-off: done, nothing landed, `no_push`; result.json in run 4643.
+
+## First-pass rows: PSNR-Y and PCC against the float join (15:53 PST, `psnr1278.py`, `rows-psnr.json`)
+Luma, lossless frames 0-68 of the saved decodes, against L.cpu. "fade" = the 15 fade frames (17-21, 34-38, 51-55).
+| arm | PSNR-Y all | PCC all | PSNR-Y fade | PCC fade |
+|---|---|---|---|---|
+| L.join (old 8-bit join, CPU redo) | 65.08 | 0.999995 | 58.45 | 0.999978 |
+| L.new (commit 7a2733604bfa) | 63.52 | 0.999993 | 56.89 | 0.999968 |
+| L.dev (job 366's device frames) | 51.79 | 0.999905 | 51.60 | 0.999902 |
+Read: the new fade is 1.6 dB further from the float join on the fade frames than the old one. That is the price
+of the spread: a pixel's rounding error is up to 1 level with its own threshold, up to 0.5 with round-to-nearest
+(error power about twice). Both stay far above what the device's own decode reads against the CPU decode
+(51.6-51.8 dB), so the join's rounding is not what sets the device clip's PSNR. A first-pass cost, reported.
