@@ -20,6 +20,7 @@ from models.common.utility_functions import is_blackhole
 from models.demos.gemma4.tests.hf_reference_cache import hf_reference_cache_dir, hf_reference_key, hf_reference_logits
 from models.demos.gemma4.tt.async_decode import merge_async_ahead_decode_tokens
 from models.demos.gemma4.tt.attention import operations as ops
+from models.demos.gemma4.tt.attention.prefill import pair_prefill_k_chunk
 from models.demos.gemma4.tt.capacity import (
     BFP8_TILE_BYTES,
     core_split,
@@ -960,6 +961,7 @@ KNOBS = (
     "GEMMA4_PREFILL_SDPA_PROGCFG",
     "GEMMA4_PREFILL_SDPA_NARROW",
     "GEMMA4_PREFILL_SDPA_GLOBAL_FIDELITY",
+    "GEMMA4_KV_PAIR_PREFILL_KCHUNK",
     "GEMMA4_TEST_GRID",
 )
 
@@ -1055,6 +1057,17 @@ def test_wide_on_the_galaxy_grid_and_the_12b_defaults(monkeypatch):
     with pytest.raises(ValueError):  # allow-pytest.raises (pure)
         global_prefill_sdpa_fidelity()
     monkeypatch.delenv("GEMMA4_PREFILL_SDPA_GLOBAL_FIDELITY")
+    # GEMMA4_KV_PAIR_PREFILL_KCHUNK: the pair-sharded global layer's K chunk (128 tokens) where it is a page multiple
+    # dividing the keys and, on the causal call, its q chunk; else one page
+    assert [pair_prefill_k_chunk(t, 64) for t in (64, 128, 192, 32768, 4096)] == [64, 128, 64, 128, 128]
+    assert pair_prefill_k_chunk(4096, 64, q_chunk=128) == 128
+    monkeypatch.setenv("GEMMA4_KV_PAIR_PREFILL_KCHUNK", "64")
+    assert pair_prefill_k_chunk(32768, 64) == 64
+    monkeypatch.setenv("GEMMA4_KV_PAIR_PREFILL_KCHUNK", "96")  # not a page multiple: one page
+    assert pair_prefill_k_chunk(32768, 64) == 64
+    monkeypatch.setenv("GEMMA4_KV_PAIR_PREFILL_KCHUNK", "256")  # the prefix call takes it; 256 does not divide q 128
+    assert pair_prefill_k_chunk(32768, 64) == 256 and pair_prefill_k_chunk(4096, 64, q_chunk=128) == 64
+    monkeypatch.delenv("GEMMA4_KV_PAIR_PREFILL_KCHUNK")
     monkeypatch.setenv("GEMMA4_PREFILL_SDPA_PROGCFG", "0")  # the op defaults everywhere
     assert ops.prefill_sdpa_program_config(256, 2048, sliding_window=None, num_heads=8, device_grid=(13, 10)) is None
 
