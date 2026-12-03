@@ -61,11 +61,13 @@ CFG = {
 }
 
 # a35: the faster kernel configuration as one switch (pass A/B name "expkfast"), default off: its values override CFG
-# (a35, timing test at 160 W: routed rows 1.65 -> 1.25 / 1.39 / 1.22 ms at Zipf 1.2 / 0.6 / uniform, bit-identical):
-# SwiGLU in fewer SFPU instructions (same values), down weights read by the writer (both NoCs), the deal choosing
-# its weight cost per call, the cheaper budget search.
+# (a35, timing test at 160 W, traced device time of the whole routed part (index, rows, combine): 2.27-2.31 ->
+# 1.61-1.79 ms at Zipf 1.2 / 0.6 / uniform): SwiGLU in fewer SFPU instructions (same values), down weights read by
+# the writer (both NoCs), the deal choosing its weight cost per call, the cheaper budget search (rows bit-identical);
+# routing index scan skipping zero face rows + no padding writes (same routed entries); combine as one matmul over
+# the densely packed routed rows from the scan's bit masks (fp32 sums in another order: max |diff| 0.03, PCC 0.999998).
 FAST = {"on": os.environ.get("MAGI2_EXPK_FAST", "0") == "1",
-        "cfg": {"act": 1, "dnw": 1, "wcost": 6, "wauto": 20, "gallop": 1}}  # fmt: skip
+        "cfg": {"act": 1, "dnw": 1, "wcost": 6, "wauto": 20, "gallop": 1, "iscan": 1, "cdense": 1, "cmask": 1}}  # fmt: skip
 
 
 def cfg() -> dict:
