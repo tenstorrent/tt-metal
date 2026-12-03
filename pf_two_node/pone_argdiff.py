@@ -161,6 +161,33 @@ class Recorder:
         return r
 
 
+def kept(graph) -> list:
+    """graph-capture nodes -> [(type, address, size)] of buffers allocated inside the span and NOT freed in it (alive at the
+    span's end: the chunk's outputs and everything that crosses chunks, i.e. what a capture would keep; Blocker 4's list)"""
+    live = {}
+    for node in graph or ():
+        kind = node.get("node_type") if isinstance(node, dict) else None
+        if kind not in ("buffer_allocate", "buffer_deallocate"):
+            continue
+        p = node.get("params", {})
+        k = (p.get("device_id"), int(p.get("address", 0)), p.get("type"))
+        if kind == "buffer_allocate":
+            live[k] = int(p.get("size", 0))
+        else:
+            live.pop(k, None)
+    return sorted({(t, a, n) for (_, a, t), n in live.items()}, key=lambda x: (str(x[0]), x[1]))
+
+
+def attribute(kept_bufs: list, rows: list) -> list:
+    """kept buffers -> the recorded call whose output had that address (last writer), as (type, address, size, op@caller)"""
+    by = {}
+    for r in rows:
+        for a in r.get("out_addrs") or ():
+            if a is not None:
+                by[int(a)] = f"{r['op']}@{r['caller']}"
+    return [(t, a, n, by.get(a, "?")) for t, a, n in kept_bufs]
+
+
 def _paths(a, b, path=""):
     """leaf paths where two normalized values differ"""
     if type(a) is not type(b):

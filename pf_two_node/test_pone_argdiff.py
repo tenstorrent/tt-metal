@@ -62,6 +62,7 @@ def test_pone_argdiff(mesh_device, device_params):
     rec = AD.Recorder(ttnn).install()
     g = torch.Generator().manual_seed(5)
     runs = {}
+    kept_by = {}
     try:
         for rnd in range(2):  # round 0 warms (first-build programs, memos), round 1 is recorded
             for start in starts:
@@ -72,6 +73,9 @@ def test_pone_argdiff(mesh_device, device_params):
                 if hasattr(model, "wait_engram"):
                     model.wait_engram()
                 rec.phase, rec.on = "fwd", rnd == 1
+                gcap = rnd == 1 and os.environ.get("AD_GRAPH", "1") == "1"
+                if gcap:  # (the buffers the chunk leaves alive: Blocker 4's list)
+                    ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
                 h = model.embed(tokens)
                 h0 = h
                 for i in layers:
@@ -83,7 +87,15 @@ def test_pone_argdiff(mesh_device, device_params):
                         model.free(h)
                     h = h2
                 rec.on = False
+                graph = ttnn.graph.end_graph_capture() if gcap else None
                 ttnn.synchronize_device(md)
+                if gcap:
+                    kb = AD.attribute(AD.kept(graph), rec.rows)
+                    kept_by[start] = kb
+                    tot = {}
+                    for t, a, n, who in kb:
+                        tot[str(t)] = tot.get(str(t), 0) + n
+                    print(f"PONE_ARGDIFF kept {json.dumps(dict(start=start, buffers=len(kb), bytes=tot))}", flush=True)
                 model.free(h)
                 state.free()
                 if rnd == 1:
@@ -93,7 +105,7 @@ def test_pone_argdiff(mesh_device, device_params):
     finally:
         rec.uninstall()
     os.makedirs(OUT, exist_ok=True)
-    report = {"starts": starts, "ops": {s: len(r) for s, r in runs.items()}, "pairs": []}
+    report = {"starts": starts, "ops": {s: len(r) for s, r in runs.items()}, "pairs": [], "kept": kept_by}
     for a, b in zip(starts, starts[1:]):
         d = AD.diff(runs[a], runs[b])
         sm = AD.summary(d)

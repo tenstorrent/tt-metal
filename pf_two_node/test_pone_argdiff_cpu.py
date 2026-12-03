@@ -70,3 +70,20 @@ def test_shape_change_is_a_value_diff():
     b = [_row("ttnn.slice", [Tensor([1, 1, 2048, 64], 1)], {})]
     d = AD.diff(a, b)
     assert len(d["value"]) == 1 and d["value"][0]["diffs"][0][0].endswith(".tensor")
+
+
+def test_kept_and_attribution():
+    def node(kind, addr, size=0, typ="DRAM"):
+        return dict(node_type=kind, params=dict(device_id=0, address=addr, size=size, type=typ))
+
+    g = [
+        node("buffer_allocate", 100, 64),
+        node("buffer_allocate", 200, 32),
+        dict(node_type="function_start", params={}),
+        node("buffer_deallocate", 100),
+        node("buffer_allocate", 300, 16, "L1"),
+    ]
+    k = AD.kept(g)
+    assert k == [("DRAM", 200, 32), ("L1", 300, 16)]
+    rows = [dict(op="ttnn.add", caller="model.py:1:f", out_addrs=[200])]
+    assert AD.attribute(k, rows) == [("DRAM", 200, 32, "ttnn.add@model.py:1:f"), ("L1", 300, 16, "?")]
