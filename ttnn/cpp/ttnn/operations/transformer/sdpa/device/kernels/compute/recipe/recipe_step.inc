@@ -1912,7 +1912,8 @@ template <
     uint32_t cb_recip_scratch,
     uint32_t cb_normalized_out,
     bool independent_q_release = false>
-ALWI void sdpa_recipe_segment(RecipeAccumulatorState& state, uint32_t k_num_chunks, bool final_segment, bool release_q) {
+ALWI void sdpa_recipe_segment(
+    RecipeAccumulatorState& state, uint32_t k_num_chunks, bool final_segment, bool release_q) {
     static_assert(Sq_chunk_t >= 1 && Sq_chunk_t <= kRecipeMaxQTiles && vDHt <= DHt && vDHt >= 1);
     ASSERT(k_num_chunks > 0);
     auto& prev = state.prev;

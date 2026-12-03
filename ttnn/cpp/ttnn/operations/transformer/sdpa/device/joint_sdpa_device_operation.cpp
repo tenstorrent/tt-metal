@@ -68,7 +68,8 @@ tt::tt_metal::operation::OpPerformanceModelGeneral<Tensors> JointSDPADeviceOpera
 
     CoreCoord grid = args.program_config.has_value() ? args.program_config->compute_with_storage_grid_size
                                                      : output_tensor.device()->compute_with_storage_grid_size();
-    tt::tt_metal::MathFidelity fidelity = ttnn::operations::transformer::sdpa::detail::recipe_math_fidelity(args.precision, tensor_args.input_k.dtype());
+    tt::tt_metal::MathFidelity fidelity =
+        ttnn::operations::transformer::sdpa::detail::recipe_math_fidelity(args.precision, tensor_args.input_k.dtype());
 
     const uint32_t B = q_shape[0];
     const uint32_t NQH = q_shape[1];
