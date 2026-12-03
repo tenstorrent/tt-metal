@@ -1,10 +1,17 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""CPU (no ttnn): the chunk scalar table's word packing (tt/chunk_scalars.pack), pone perf-trace."""
+"""CPU (no ttnn: a fake module stands in): the chunk scalars of pone perf-trace (tt/chunk_scalars.py): the word packing,
+the chunk context, the stock-op value functions (== TtIndexer's host formulas), and ChunkScalars' allocation / write
+discipline (declare at load, one h2d per scalar per chunk, refused after the captures, off by default)."""
 
 import importlib.util
 import os
+import sys
+import types
+
+import pytest
+import torch
 
 _P = os.path.join(os.path.dirname(__file__), "..", "tt", "chunk_scalars.py")
 _spec = importlib.util.spec_from_file_location("chunk_scalars", _P)
@@ -41,5 +48,106 @@ def test_pack_refuses_unknown_names_bad_values_and_bad_store_length(expect_error
 def test_off_by_default(monkeypatch):
     monkeypatch.delenv("PONE_P_TRACE", raising=False)
     assert not CS.on()
+    assert CS.instance(object()) is None  # (no ttnn touched when off)
     monkeypatch.setenv("PONE_P_TRACE", "1")
     assert CS.on()
+
+
+def test_ctx_and_derived_words():
+    c = CS.ctx_of(133120, 5120)
+    assert c == dict(start=133120, end=138240, run_end=138240, chunk=5120, slot=0)
+    w = CS.words_of(c)
+    assert w[CS.P_WORDS["start"]] == 133120 and w[CS.P_WORDS["end"]] == 138240
+    assert w[CS.P_WORDS["wblock_k"]] == 0 and w[CS.P_WORDS["ring_off"]] == 133120 % 192
+    assert w[CS.P_WORDS["partial_len"]] == 5120
+    c = CS.ctx_of(1024, 5120, end=3000, slot=5)
+    w = CS.words_of(c, extra={"n_src2": 9})
+    assert w[CS.P_WORDS["wblock_k"]] == 32 and w[CS.P_WORDS["partial_len"]] == 1976 and w[CS.P_WORDS["slot"]] == 5
+    assert w[CS.P_WORDS["n_src2"]] == 9
+    for bad in [dict(start=16, chunk=1024), dict(start=0, chunk=1024, end=0), dict(start=0, chunk=1024, end=2048)]:
+        with pytest.raises(ValueError):
+            CS.ctx_of(**bad)
+
+
+def _host_kv_len(start, chunk, ratio, t):
+    """TtIndexer.scores' kv_len (tt/indexer.py), restated"""
+    end = start + chunk
+    return min(t, -(-(end // ratio) // 32) * 32)
+
+
+@pytest.mark.parametrize("ratio", [1, 2, 4])
+@pytest.mark.parametrize("chunk", [1024, 2048, 3072, 5120])
+def test_indexer_value_functions_match_the_host_formulas(ratio, chunk):
+    t = 1044480 // ratio
+    for start in [0, chunk, 7 * chunk, 131072 // chunk * chunk, 512 * 37, 1044480 - chunk]:
+        c = CS.ctx_of(start, chunk)
+        kv = _host_kv_len(start, chunk, ratio, t)
+        assert CS.ix_kv_len(ratio, t, chunk)(c) == kv
+        assert CS.ix_bsel_blocks(ratio, t, chunk, 32)(c) == kv // 32
+        if start % (32 * ratio) == 0:  # (the metadata path's domain: a tile-aligned key-row start)
+            assert CS.ix_start_rows(ratio)(c) * ratio == start and CS.ix_start_rows(ratio)(c) % 32 == 0
+
+
+class _FakeT:
+    _next = [0x1000]
+
+    def __init__(self, shape):
+        self.shape = shape
+        self.addr = _FakeT._next[0]
+        _FakeT._next[0] += 0x100
+        self.value = None
+
+    def buffer_address(self):
+        return self.addr
+
+
+def _fake_ttnn(log):
+    m = types.ModuleType("ttnn")
+    m.uint32 = "uint32"
+    m.ROW_MAJOR_LAYOUT = "rm"
+    m.DRAM_MEMORY_CONFIG = "dram"
+    m.PlacementReplicate = lambda: "rep"
+    m.MeshMapperConfig = lambda placements: ("cfg", tuple(placements))
+    m.create_mesh_mapper = lambda mesh, cfg: ("mapper", cfg)
+
+    def from_torch(t, dtype, layout, mesh_mapper):
+        assert t.dtype == torch.uint32 and dtype == "uint32" and layout == "rm"
+        return ("host", t.to(torch.int64).tolist())
+
+    def to_device(h, mesh, memory_config):
+        log.append(("alloc", len(h[1][0])))
+        return _FakeT((1, len(h[1][0])))
+
+    def copy_host_to_device_tensor(h, t):
+        log.append(("h2d", t.addr, h[1][0]))
+        t.value = h[1][0]
+
+    m.from_torch, m.to_device, m.copy_host_to_device_tensor = from_torch, to_device, copy_host_to_device_tensor
+    return m
+
+
+def test_chunk_scalars_allocation_and_writes(monkeypatch, expect_error):
+    log = []
+    monkeypatch.setitem(sys.modules, "ttnn", _fake_ttnn(log))
+    monkeypatch.setenv("PONE_P_TRACE", "1")
+    mesh = object()
+    cs = CS.instance(mesh)
+    assert CS.instance(mesh) is cs and log == [("alloc", 64)]
+    a = cs.declare(("ix_start", 2), CS.ix_start_rows(2))
+    b = cs.declare(("ix_kvlen", 2, 522240, 5120), CS.ix_kv_len(2, 522240, 5120))
+    assert cs.declare(("ix_start", 2), CS.ix_start_rows(2)) is a  # (re-declare: the same tensor, no allocation)
+    assert [e for e in log if e[0] == "alloc"] == [("alloc", 64), ("alloc", 1), ("alloc", 1)]
+    log.clear()
+    words = cs.begin_chunk(10240, 5120)
+    assert [e[0] for e in log] == ["h2d", "h2d", "h2d"]  # table + one per scalar, nothing allocated
+    assert cs.table.value == words and words[0] == 10240
+    assert a.value == [10240 // 2] and b.value == [_host_kv_len(10240, 5120, 2, 522240)]
+    assert cs.ctx["start"] == 10240
+    cs.frozen = True  # (the harness, after the P captures)
+    with expect_error(RuntimeError, "declared after the P captures"):
+        cs.declare(("ix_start", 4), CS.ix_start_rows(4))
+    with expect_error(KeyError, "no value function"):
+        cs.declare("n_src2")
+    with expect_error(ValueError, "a value outside uint32"):
+        cs.write_words([0] * 63 + [1 << 32])
+    CS._BY_MESH.clear()

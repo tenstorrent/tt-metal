@@ -62,7 +62,7 @@ import torch
 import ttnn
 from models.demos.common.bringup.testing import profiler
 
-from . import ccl, cores, index_keys
+from . import ccl, chunk_scalars, cores, index_keys
 from . import mm_configs as mm
 from .ccl import dealloc
 from .common import DRAM, SP_AXIS, TP_AXIS, attn_compute_config, cast, dense_dtype, gemm_dtype, gemm_input, tp_sum
@@ -258,6 +258,11 @@ class TtIndexer:
         if os.environ.get("PONE_P_TRACE", "0") == "1":
             crs = self.ccl.sub_device_crs
             self._ag_fixed = [ttnn.create_global_semaphore(mesh, crs, 0) for _ in range(2)]
+        # pone perf-trace Blocker 2 (PONE_P_TRACE=1): the score's start / kv_len and the top-k's valid length as device
+        # scalars (tt/chunk_scalars.py, declared per capacity in ``setup``: load time). Plain TtIndexer only (the
+        # source layers 2 / 8 / 14 of trace A); the candidate / re-index subclasses (the tail) keep the host values.
+        self._cs = chunk_scalars.instance(mesh) if type(self) is TtIndexer else None
+        self._vl = None  # (the call's kv_len tensor, its block count tensor or None): scores -> topk_of
         self.topology = ttnn.Topology.Linear  # FABRIC_2D: no wrap assumed on the SP axis (every box)
         self.num_links = 2 if mesh.arch() == ttnn.Arch.BLACKHOLE else 1
         # the q work unit divides the chip's query rows (indexer_score: whole q chunks): 64 at the seed's 1280 rows,
@@ -312,6 +317,28 @@ class TtIndexer:
             )
         if self.bsel_ok and block_select_on() and bsel_blocks(t) >= self.topk:
             self.bsel_buffers(t)  # (PB.BM: at load; a later switch on allocates at its first call)
+        if self._cs is not None:  # PONE_P_TRACE=1: this capacity's device scalars (load time, before any capture)
+            r = self.ratio
+            self._cs.declare(("ix_start", r), chunk_scalars.ix_start_rows(r))
+            self._cs.declare(("ix_kvlen", r, t, self.chunk), chunk_scalars.ix_kv_len(r, t, self.chunk))
+            self._cs.declare(
+                ("ix_nblk", r, t, self.chunk, BSEL_BLOCK), chunk_scalars.ix_bsel_blocks(r, t, self.chunk, BSEL_BLOCK)
+            )
+
+    def _meta(self, start: int, t: int) -> dict | None:
+        """PONE_P_TRACE=1: the score's metadata form (chunk_start_idx_tensor = start / r, valid_end_tensor = kv_len, key
+        rows: the trace-safe natural_query_blocks path of the fork) when the chunk scalars hold this chunk; sets
+        ``_vl`` for topk_of. None: the host-scalar call (off, a start not a multiple of 32 r, or a subclass)."""
+        self._vl = None
+        cs = self._cs
+        if cs is None or start % (32 * self.ratio) or not cs.has(("ix_kvlen", self.ratio, t, self.chunk)):
+            return None
+        assert cs.ctx is not None and cs.ctx["start"] == start and cs.ctx["chunk"] == self.chunk, (
+            f"indexer at {start}: the chunk scalars hold {cs.ctx} (ChunkScalars.begin_chunk before the chunk)"
+        )
+        kvl = cs.scalar(("ix_kvlen", self.ratio, t, self.chunk))
+        self._vl = (kvl, cs.scalar(("ix_nblk", self.ratio, t, self.chunk, BSEL_BLOCK)))
+        return dict(chunk_start_idx_tensor=cs.scalar(("ix_start", self.ratio)), valid_end_tensor=kvl)
 
     def bsel_buffers(self, t: int):
         """PB.BM: the block path's buffers for capacity ``t`` (setup at load; a buffer the other INDEXER_BMAX_COMPUTE
@@ -613,6 +640,7 @@ class TtIndexer:
             k_local = self._keys(cache, start)
             if shared:  # INDEXER_GLUE=on (P.16): the re-index layers score the same tiled keys (L24 = L20's)
                 self._memo[0].put(("keys", self._memo[1]), kkey, Kept(k_local) if k_kept else k_local)
+        meta = self._meta(start, t)  # PONE_P_TRACE=1: the trace-safe metadata form (None: host scalars)
         logits = ttnn.bringup.ring_indexer_score_dsa(
             q,
             kbuf,
@@ -624,11 +652,10 @@ class TtIndexer:
             cluster_axis=SP_AXIS,
             topology=self.topology,
             num_links=self.num_links,
-            chunk_start_idx=start,
             key_compression_ratio=self.ratio,
             program_config=self.score_cfg,
             compute_kernel_config=self.score_ckc,
-            kv_len=kv_len,
+            **(meta if meta is not None else dict(chunk_start_idx=start, kv_len=kv_len)),
             seq_subshard_axis=TP_AXIS if self.tp > 1 else None,
             block_cyclic_sp_axis=SP_AXIS,
             block_cyclic_chunk_local=self.key_rows,
@@ -645,11 +672,18 @@ class TtIndexer:
         """The 512 best keys per query of the chip's scores -> [1, 1, W, topk] uint32, gathered over TP (``local``:
         the chip's own [1, 1, Sq, topk]). ``bsel_t`` (PB.BM): the capacity whose block maxes the score op wrote: the
         block path."""
+        vl, self._vl = self._vl, None  # PONE_P_TRACE=1: the device kv_len / block count of this call (scores)
         if bsel_t is not None:
-            local = self.block_topk(logits, bsel_t, n=kv_len // BSEL_BLOCK, keys_vl=kv_len)
+            if vl is not None:
+                local = self.block_topk(logits, bsel_t, n_tensor=vl[1], keys_vl=vl[0])
+            else:
+                local = self.block_topk(logits, bsel_t, n=kv_len // BSEL_BLOCK, keys_vl=kv_len)
         else:
             profiler.signpost("indexer_topk")  # (PB.BM: the top-k its own section, on and off alike)
-            local = topk_large_indices(logits, k=self.topk, valid_length=kv_len)
+            if vl is not None:
+                local = topk_large_indices(logits, k=self.topk, valid_length_tensor=vl[0])
+            else:
+                local = topk_large_indices(logits, k=self.topk, valid_length=kv_len)
         if self.tp == 1 or self.local:
             return local
         out = ccl.all_gather(local, 2, TP_AXIS)  # [1, 1, W, topk]

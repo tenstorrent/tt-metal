@@ -59,7 +59,7 @@ import torch
 import ttnn
 from models.demos.common.bringup.reference.interface import Ctx, run_block
 
-from . import ccl, ffn_feed, history_gather, host_alloc, index_keys, lean
+from . import ccl, chunk_scalars, ffn_feed, history_gather, host_alloc, index_keys, lean
 from .attention import TtWindowAttention, TtWindowCache, WindowTables, attention_weights, snapshot_cap, window_keep
 from .ccl import dealloc
 from .collapse import TtHcCollapse
@@ -1534,6 +1534,10 @@ class TtDS41Model:
         index_keys.new_chunk()
         self._kpf_start = int(start)
         self._emb_ids = None
+        cs = chunk_scalars.instance(self.mesh)  # pone perf-trace (PONE_P_TRACE=1): this chunk's device scalars
+        if cs is not None:
+            v = self.chunk if valid is None else min(max(int(valid), 1), self.chunk)
+            cs.begin_chunk(start, self.chunk, end=int(start) + v)
         if not self.engram:
             return
         self.wait_engram()  # a job of the last chunk whose layer did not run: done before its tensor is freed

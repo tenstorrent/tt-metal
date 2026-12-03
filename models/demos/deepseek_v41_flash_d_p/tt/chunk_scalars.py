@@ -1,59 +1,89 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""pone perf-trace (relpf/pone/audit_trace.md, state/pone_trace_to_store.md, state/pone_kern_to_trace.md): the CHUNK SCALAR TABLE.
+"""pone perf-trace (relpf/pone/audit_trace.md, state/pone_trace_to_store.md, state/pone_kern_to_trace.md): the CHUNK SCALARS.
 
-One persistent uint32 [1, 64] tensor a mesh (DRAM, replicated), allocated at P's load (before rel7's first capture) and written by
-ONE host-to-device copy before every P chunk, eager or replayed. Every per-chunk value a captured P chunk needs is a word of it:
-  * kern's indirect-value mode (prepared programs: a value slot names a word, kernels read it through pone_scalars.hpp);
-  * the store's kernels (words 32-63, filled by PagedPStore.scalar_words);
-  * stock ops whose trace-safe form takes a 1-element device tensor (gathered_prefix_tensor, valid_length_tensor,
-    update_padded_kv_cache's metadata tensors, chunk_start_idx_tensor): ``scalar(name)`` gives a persistent [1, 1] uint32 tensor
-    that ``write`` refreshes with the same value (one small h2d each; their addresses are fixed, so a trace may capture them).
-The host computes every value into its own word (no device arithmetic): a word holds exactly what the runtime arg held before.
-Default off: nothing uses it unless PONE_P_TRACE=1."""
+Everything a captured P chunk needs that changes from chunk to chunk is DEVICE DATA here, written by host-to-device copies
+before every P chunk (eager or replayed; CQ0-ordered behind the previous chunk's work). Two forms, both allocated at P's load
+(before rel7's first capture) and never reallocated:
+  * the TABLE: one uint32 [1, 64] tensor a mesh (DRAM interleaved, replicated: one 256 B page at a fixed address).
+    Words 0-31 are P's (``P_WORDS``: base values; kern's indirect value slots derive theirs with a per-run
+    (shift, mul, add)), words 32-63 the store's (``PagedPStore.scalar_words``).
+  * named SCALARS: persistent [1, 1] uint32 tensors for stock ops whose trace-safe form reads a 1-element device tensor
+    (ring_indexer_score_dsa chunk_start_idx_tensor / valid_end_tensor, topk_large_indices valid_length_tensor,
+    block_max_bf16 n_tensor, update_padded_kv_cache's metadata tensors). A call site declares one at load with a VALUE
+    FUNCTION of the chunk context; ``begin_chunk`` evaluates every function and writes every scalar.
+The chunk context (``Ctx``): start, end (the real end), run_end, chunk (the model's chunk), slot. Values are computed on
+the host into exactly what the scalar / runtime arg held before (no device arithmetic beyond kern's affine).
+Default off: nothing is allocated or used unless PONE_P_TRACE=1 (``on``)."""
 
 from __future__ import annotations
 
 import os
 
 WORDS = 64
-# v0 word map (P: 0-31, store: 32-63)
-P_WORDS = {
-    "start": 0,
-    "end": 1,
-    "run_end": 2,
-    "chunk": 3,
-    "slot": 4,
-    "wblock_k": 5,
-    "ring_off": 6,
-    "partial_len": 7,
-    # 8-15: history entries n / prefetch extent per KV source 2 / 8 / 14 / 20
-    "n_src2": 8,
-    "n_src8": 9,
-    "n_src14": 10,
-    "n_src20": 11,
-    "h_src2": 12,
-    "h_src8": 13,
-    "h_src14": 14,
-    "h_src20": 15,
-    # 16-23: indexer
-    "kv_len_src2": 16,
-    "kv_len_src8": 17,
-    "kv_len_src14": 18,
-    "kv_len_src20": 19,
-    "bsel": 20,
-    "pool_width": 21,
-    # 24-31: Engram (ENGRAM_DEVICE=on)
-    "engram_start": 24,
-    "engram_valid": 25,
-}
 STORE_FIRST = 32
 U32 = 0xFFFFFFFF
 
 
+def _ceil32(x: int) -> int:
+    return -(-int(x) // 32) * 32
+
+
+# v0 word map (P: 0-31, store: 32-63): name -> (index, value function of the chunk context)
+_P_FNS = {
+    "start": (0, lambda c: c["start"]),
+    "end": (1, lambda c: c["end"]),
+    "run_end": (2, lambda c: c["run_end"]),
+    "chunk": (3, lambda c: c["chunk"]),
+    "slot": (4, lambda c: c["slot"]),
+    "wblock_k": (5, lambda c: (c["start"] % c["chunk"]) // 32),  # the chunk start's 32-row block within its chunk
+    "ring_off": (6, lambda c: c["start"] % 192),  # the window ring offset
+    "partial_len": (7, lambda c: c["end"] - c["start"]),
+    # 8-15: history entries n / prefetch extent per KV source 2 / 8 / 14 / 20 (wired with the history read)
+    "n_src2": (8, None),
+    "n_src8": (9, None),
+    "n_src14": (10, None),
+    "n_src20": (11, None),
+    "h_src2": (12, None),
+    "h_src8": (13, None),
+    "h_src14": (14, None),
+    "h_src20": (15, None),
+    # 16-23: indexer
+    "kv_len_src2": (16, None),
+    "kv_len_src8": (17, None),
+    "kv_len_src14": (18, None),
+    "kv_len_src20": (19, None),
+    "bsel": (20, None),
+    "pool_width": (21, None),
+    # 24-31: Engram (ENGRAM_DEVICE=on)
+    "engram_start": (24, None),
+    "engram_valid": (25, None),
+}
+P_WORDS = {k: v[0] for k, v in _P_FNS.items()}
+CTX_KEYS = ("start", "end", "run_end", "chunk", "slot")
+
+
 def on() -> bool:
     return os.environ.get("PONE_P_TRACE", "0") == "1"
+
+
+def ctx_of(start: int, chunk: int, end: int | None = None, run_end: int | None = None, slot: int = 0) -> dict:
+    """the chunk context (host ints): end defaults to start + chunk, run_end to end"""
+    start, chunk = int(start), int(chunk)
+    end = start + chunk if end is None else int(end)
+    run_end = end if run_end is None else int(run_end)
+    if start % 32 or chunk <= 0 or not start < end <= start + chunk or run_end < end:
+        raise ValueError(f"chunk context: start {start} end {end} run_end {run_end} chunk {chunk}")
+    return dict(start=start, end=end, run_end=run_end, chunk=chunk, slot=int(slot))
+
+
+def words_of(ctx: dict, extra: dict | None = None, store_words: list | None = None) -> list:
+    """the 64 table words of a chunk context: P's derivable words from ``ctx``, ``extra`` named P words (overrides),
+    the store's 32 words (CPU-testable, no ttnn)."""
+    vals = {k: f(ctx) for k, (_, f) in _P_FNS.items() if f is not None}
+    vals.update(extra or {})
+    return pack(vals, store_words)
 
 
 def pack(p_values: dict, store_words: list | None = None) -> list:
@@ -78,10 +108,28 @@ def pack(p_values: dict, store_words: list | None = None) -> list:
     return w
 
 
-class ChunkScalars:
-    """the device side: ``table`` [1, 64] uint32 + named [1, 1] scalars for stock ops' tensor forms (all allocated here, at load)"""
+# ------------------------------------------------------------------ the value functions of the stock-op call sites
+def ix_start_rows(ratio: int):
+    """ring_indexer_score_dsa chunk_start_idx_tensor (natural_query_blocks metadata): the chunk's first KEY ROW"""
+    return lambda c: c["start"] // ratio
 
-    def __init__(self, mesh, scalar_names=()):
+
+def ix_kv_len(ratio: int, capacity: int, chunk: int):
+    """the scored key rows = TtIndexer.scores' kv_len (min(t, ceil32((start + chunk) // ratio))): the score's
+    valid_end_tensor and the top-k's valid_length_tensor"""
+    return lambda c: min(int(capacity), _ceil32((c["start"] + int(chunk)) // ratio))
+
+
+def ix_bsel_blocks(ratio: int, capacity: int, chunk: int, block: int):
+    """the block path's valid blocks (block_max_bf16 n_tensor / the block top-k's valid_length_tensor)"""
+    kv = ix_kv_len(ratio, capacity, chunk)
+    return lambda c: kv(c) // int(block)
+
+
+class ChunkScalars:
+    """the device side of one mesh: ``table`` + named [1, 1] scalars (allocated at load, written by ``begin_chunk``)"""
+
+    def __init__(self, mesh):
         import torch
 
         import ttnn
@@ -92,10 +140,10 @@ class ChunkScalars:
             mesh, ttnn.MeshMapperConfig(placements=[ttnn.PlacementReplicate(), ttnn.PlacementReplicate()])
         )
         self.table = self._dev(torch.zeros(1, WORDS, dtype=torch.int64))
-        self._one = {}
-        for name in scalar_names:
-            self.declare(name)
+        self._one = {}  # key -> (tensor, value function)
         self.words = [0] * WORDS
+        self.ctx = None  # the context of the last begin_chunk (call sites check their start against it)
+        self.frozen = False  # set by the trace harness after the captures: no new scalar may be allocated
 
     def _host(self, t):
         import torch
@@ -109,18 +157,31 @@ class ChunkScalars:
         ttnn = self._ttnn
         return ttnn.to_device(self._host(t), self.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
-    def declare(self, name):
-        """a persistent [1, 1] uint32 device scalar mirroring P word ``name`` (load time only: no allocation after capture)"""
+    def declare(self, key, fn=None):
+        """a persistent [1, 1] uint32 device scalar ``key`` whose value is ``fn(ctx)`` (load time only: refused once
+        frozen). A str key naming a P word without ``fn`` mirrors that word. Re-declaring returns the same tensor."""
         import torch
 
-        if name not in P_WORDS:
-            raise KeyError(name)
-        if name not in self._one:
-            self._one[name] = self._dev(torch.zeros(1, 1, dtype=torch.int64))
-        return self._one[name]
+        hit = self._one.get(key)
+        if hit is not None:
+            return hit[0]
+        if fn is None:
+            if key not in _P_FNS or _P_FNS[key][1] is None:
+                raise KeyError(f"chunk scalar {key!r}: no value function")
+            fn = _P_FNS[key][1]
+        if self.frozen:
+            raise RuntimeError(f"chunk scalar {key!r} declared after the P captures (no allocation may follow them)")
+        t = self._dev(torch.zeros(1, 1, dtype=torch.int64))
+        self._one[key] = (t, fn)
+        if self.ctx is not None:  # (declared mid-request on an eager path: give it the current chunk's value now)
+            self._write_one(t, fn(self.ctx))
+        return t
 
-    def scalar(self, name):
-        return self._one[name]
+    def scalar(self, key):
+        return self._one[key][0]
+
+    def has(self, key) -> bool:
+        return key in self._one
 
     @property
     def tensor(self):
@@ -130,22 +191,48 @@ class ChunkScalars:
     def address(self) -> int:
         return int(self.table.buffer_address())
 
+    def _write_one(self, t, v: int):
+        import torch
+
+        v = int(v)
+        if not 0 <= v <= U32:
+            raise ValueError(f"chunk scalar value {v} is not a uint32")
+        self._ttnn.copy_host_to_device_tensor(self._host(torch.tensor([[v]], dtype=torch.int64)), t)
+
+    def begin_chunk(self, start, chunk, end=None, run_end=None, slot=0, extra=None, store_words=None) -> list:
+        """before a P chunk (eager or replay): the table and every declared scalar for this chunk, CQ0-ordered"""
+        ctx = ctx_of(start, chunk, end, run_end, slot)
+        words = words_of(ctx, extra, store_words)
+        self.write_words(words)
+        for t, fn in self._one.values():
+            self._write_one(t, fn(ctx))
+        self.ctx = ctx
+        return words
+
     def write(self, p_values: dict, store_words: list | None = None) -> list:
-        """before a P chunk (eager or replay): one h2d of the table + one per declared scalar (CQ0-ordered)"""
+        """the table only, from named P values (the scalars are not touched: use begin_chunk)"""
         return self.write_words(pack(p_values, store_words))
 
     def write_words(self, words: list) -> list:
-        """the 64 raw words (range-checked): one h2d of the table + one per declared scalar, CQ0-ordered"""
+        """the 64 raw words (range-checked): one h2d of the table, CQ0-ordered"""
         import torch
 
-        ttnn = self._ttnn
         words = [int(v) for v in words]
         if len(words) != WORDS or any(not 0 <= v <= U32 for v in words):
             raise ValueError(f"chunk scalar table: {len(words)} words or a value outside uint32")
         self.words = words
-        ttnn.copy_host_to_device_tensor(self._host(torch.tensor([self.words], dtype=torch.int64)), self.table)
-        for name, t in self._one.items():
-            ttnn.copy_host_to_device_tensor(
-                self._host(torch.tensor([[self.words[P_WORDS[name]]]], dtype=torch.int64)), t
-            )
-        return self.words
+        self._ttnn.copy_host_to_device_tensor(self._host(torch.tensor([words], dtype=torch.int64)), self.table)
+        return words
+
+
+_BY_MESH: dict = {}
+
+
+def instance(mesh):
+    """the mesh's ChunkScalars (made at the first call, which is P's load), or None when PONE_P_TRACE is off"""
+    if not on():
+        return None
+    hit = _BY_MESH.get(id(mesh))
+    if hit is None or hit.mesh is not mesh:
+        hit = _BY_MESH[id(mesh)] = ChunkScalars(mesh)
+    return hit
