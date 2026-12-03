@@ -14,8 +14,11 @@ from unittest import mock
 GALAXY_DIR = Path(__file__).resolve().parent.parent / "health_check_test_suite" / "galaxy"
 sys.path.insert(0, str(GALAXY_DIR))
 
+sys.path.insert(0, str(GALAXY_DIR.parent))
+
 import chunk_sched  # noqa: E402
 import load_line  # noqa: E402
+from tiers import parts_plan  # noqa: E402
 
 
 def _topup_class():
@@ -150,6 +153,37 @@ class TopUpOptionTests(unittest.TestCase):
         )
         self.assertIn("top-up on 1 chip(s)", s)
         self.assertIn("01:00.0 (tray 1) +4", s)
+
+
+class BusbarPartsTopUpTests(unittest.TestCase):
+    """The top-up options reach the bus-bar parts that run heavy ops, and only when asked for."""
+
+    def _loads(self, **knobs):
+        return {s.name: s for s in parts_plan("plain", **knobs) if s.argv and s.argv[0] == "chunk_load.py"}
+
+    def test_no_topup_option_by_default(self):
+        for st in self._loads().values():
+            for opt in ("--pre-ramp-s", "--pre-warm-s", "--topup-telem", "--topup-limits"):
+                self.assertNotIn(opt, st.argv)
+
+    def test_mix_and_heavy_get_the_pre_ramp_and_the_c8_files(self):
+        base = self._loads()
+        loads = self._loads(pre_ramp_s=40, pre_warm_s=30, topup_telem="c8_telemetry.txt", topup_limits="c8_limits.txt")
+        for name, st in loads.items():
+            a = st.argv
+            for opt, want in (
+                ("--pre-ramp-s", "40"),
+                ("--pre-warm-s", "30"),
+                ("--topup-telem", "c8_telemetry.txt"),
+                ("--topup-limits", "c8_limits.txt"),
+            ):
+                self.assertEqual(a[a.index(opt) + 1], want, (name, opt))
+            self.assertEqual(st.load_s, base[name].load_s + 70)  # the pre-ramp and its warm-up are part of the step
+
+    def test_pre_ramp_alone_passes_no_c8_files(self):
+        for st in self._loads(pre_ramp_s=40).values():
+            self.assertIn("--pre-ramp-s", st.argv)
+            self.assertNotIn("--topup-telem", st.argv)
 
 
 if __name__ == "__main__":
