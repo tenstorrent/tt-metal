@@ -220,6 +220,9 @@ MM_BIG_CFG: dict[tuple, tuple] = {  # job 254109 (b04u08, 160 W): ms current -> 
     (64, 96, *_BF): ("mm", 12, 10, 8, 8, 8, 2, 2),  # MoE output K-concat 1.76 -> 1.63
     (384, 2, *(("DataType.FLOAT32",) * 3)): ("mm", 12, 10, 8, 8, 2, 2, 2),  # post-adapter fp32 2.99 -> 2.30
 }
+# the low-precision configuration's bf8 weights (MM_BF8): the same blockings (not swept separately)
+MM_BIG_CFG.update({(k, n, a, "DataType.BFLOAT8_B", o): c for (k, n, a, w, o), c in list(MM_BIG_CFG.items())
+                   if w == "DataType.BFLOAT16"})  # fmt: skip
 
 
 def _big_matmul(x: ttnn.Tensor, w: ttnn.Tensor, compute, dtype):

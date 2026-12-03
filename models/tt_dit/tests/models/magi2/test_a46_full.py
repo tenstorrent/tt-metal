@@ -200,10 +200,14 @@ def _switches(model):
             a.sdpa_compute = sdpa_cfgs[on]
 
     sw["sdpalofi"] = (_sdpa_lofi, lambda: str(attns[0].sdpa_compute))
-    group = [k for k in ("mmbig", "mixrows", "modsplit", "colsplit") if k in sw]
-    sw["a46all"] = (lambda on: [sw[k][0](on) for k in group], lambda: [sw[k][1]() for k in group])
     if hasattr(lm, "MODSPLIT"):
         sw["modsplit"] = (lambda on: lm.MODSPLIT.update(on=on), lambda: dict(lm.MODSPLIT))
+    # LP: the exact pre-norms (norm_apply) instead of the fused LP norm, which lets the column-split residual engage
+    sw["lpexactnorm"] = (lambda on: model.set_low_precision(**model.low_precision_env("FUSED_NORM=0" if on else "")),
+                         lambda: [str(model.low_precision.get("fused_norm")) if model.low_precision else None,
+                                  all(layer.colsplit_ok() for layer in model.block.layers)])  # fmt: skip
+    group = [k for k in ("mmbig", "mixrows", "modsplit", "colsplit") if k in sw]
+    sw["a46all"] = (lambda on: [sw[k][0](on) for k in group], lambda: [sw[k][1]() for k in group])
     return sw
 
 
@@ -276,7 +280,7 @@ def test_full_ab(mesh_device):
             except Exception as e:  # noqa: BLE001 - recorded
                 res["error"] = f"{type(e).__name__}: {e}"
             res["after"] = state()
-            setter(name not in ("sdpalofi",))  # back to the default (a46's items: on; LP candidates: off)
+            setter(name not in ("sdpalofi", "lpexactnorm"))  # back to the default (a46's items: on; LP candidates: off)
             summary[f"{tag}:{name}"] = res
             logger.info(f"FULL AB {tag} {name}: {json.dumps(res, default=str)}")
     out_dir = os.environ.get("MAGI2_OUTPUT", "magi2_output")

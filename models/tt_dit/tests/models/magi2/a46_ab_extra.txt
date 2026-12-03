@@ -1,1 +1,1 @@
-a46all+mmbig+mixrows+modsplit+colsplit
+lp:mmbig+lp:lpexactnorm
