@@ -13,7 +13,8 @@ Keys (``key_of``):
             anything else (a partial last chunk, an APC resume at a non-chunk start) runs eager;
   * bsel    the indexers' block-select path (kv_len >= INDEXER_BLOCK_SELECT_MIN: a graph change, 2 buckets);
   * ring    start mod 192 for sizes whose window ring write is the legacy slice path (q_rows < 128 rows a chip: 1024,
-            2048 on 4x8; relpf/pone/audit_trace.md section 9.2), else -1.
+            2048, 3072 on 4x8; relpf/pone/audit_trace.md section 9.2), else -1. Chunk-aligned starts give 3 classes at
+            1024 / 2048 and one at 3072 (a multiple of 192).
 
 Order (section 9): P's warm-up (every key eager, SETTLE runs) before rel7's first capture (F-S10: no P program built after
 it); P's captures after rel7's last capture; ``freeze`` after them (no ChunkScalars allocation afterwards). A capture must
@@ -26,7 +27,9 @@ import time
 from dataclasses import dataclass
 
 RING = 192
-RING_ROWS_MIN = 128  # the fused window write's q_rows floor (attention.WindowTables: region format needs q_rows >= WINDOW)
+RING_ROWS_MIN = (
+    128  # the fused window write's q_rows floor (attention.WindowTables: region format needs q_rows >= WINDOW)
+)
 
 
 @dataclass(frozen=True)

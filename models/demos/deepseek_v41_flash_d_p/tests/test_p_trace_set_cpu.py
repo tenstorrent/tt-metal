@@ -9,8 +9,6 @@ import os
 import sys
 import types
 
-import pytest
-
 _P = os.path.join(os.path.dirname(__file__), "..", "tt", "p_trace_set.py")
 _spec = importlib.util.spec_from_file_location("p_trace_set", _P)
 PT = importlib.util.module_from_spec(_spec)
@@ -25,6 +23,8 @@ def test_keys():
     assert PT.key_of(2048, 3072, 1024, 32, False) == PT.TraceKey(1024, "cont", False, 2048 % 192)
     assert PT.key_of(131072, 132096, 1024, 32, False).ring == 131072 % 192
     assert len({PT.key_of(s, s + 1024, 1024, 32, False).ring for s in range(1024, 20 * 1024, 1024)}) == 3
+    # 3072: 96 rows a chip (bucketed), and 3072 is a multiple of 192: one class
+    assert {PT.key_of(s, s + 3072, 3072, 32, False).ring for s in range(3072, 20 * 3072, 3072)} == {0}
     assert PT.key_of(1024, 6144, 5120, 32, False) is None  # (a resume at a non-chunk start: eager)
     assert PT.key_of(5120, 9000, 5120, 32, False) is None  # (partial)
     assert PT.key_of(5120, 10240, 5120, 32, True, last=True) is None  # (the tail zone: trace B)
@@ -59,8 +59,12 @@ def _node(kind, a, n=0):
 
 def test_capture_replay_kept_and_freeze(expect_error):
     log = []
-    graph = [_node("buffer_allocate", 100, 64), _node("buffer_allocate", 200, 32), _node("buffer_deallocate", 100),
-             _node("buffer_allocate", 300, 8)]
+    graph = [
+        _node("buffer_allocate", 100, 64),
+        _node("buffer_allocate", 200, 32),
+        _node("buffer_deallocate", 100),
+        _node("buffer_allocate", 300, 8),
+    ]
     cs = types.SimpleNamespace(frozen=False)
     ts = PT.PTraceSet("mesh", ttnn=_fake(log, graph), cs=cs, log=lambda *_: None)
     k = PT.TraceKey(1024, "cont", False, 64)
