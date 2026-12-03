@@ -450,13 +450,13 @@ def _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il, c, fideli
         assert (nb * dt) % 2 == 0
         sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in range(4)]
         for me in range(ncores):
-            x, y = divmod(me, grid.y)
+            cx, cy = divmod(me, grid.y)
             pm = me ^ 1
             if pm >= ncores:  # odd core count: the last core has no partner (and no units)
                 pm = me
             p = device.worker_core_from_logical_core(ttnn.CoreCoord(pm // grid.y, pm % grid.y))
-            reader_rt[x][y] = [p.x, p.y]
-            writer_rt[x][y] = [p.x, p.y]
+            reader_rt[cx][cy] = [p.x, p.y]
+            writer_rt[cx][cy] = [p.x, p.y]
     if c["scatter"]:
         import math
 
