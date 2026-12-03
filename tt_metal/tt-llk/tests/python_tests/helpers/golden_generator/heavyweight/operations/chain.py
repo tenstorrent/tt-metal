@@ -10,7 +10,6 @@ about the hardware. The data-transfer blocks are turned into steps by
 
     unpack, unpack, math, pack                  a binary op
     unpack, math, pack, unpack, math, pack      two passes
-    Chain().repeat(8, [unpack, math, pack])     a loop
     unpack, math, pack, pack                    one result to two buffers
 
 Steps declare what they read and write, so a chain can be traced stage by stage
@@ -167,8 +166,7 @@ def summarise(value: Any) -> str:
 class Chain:
     """An ordered list of steps run over shared registers.
 
-    Build one by construction or with :meth:`then` / :meth:`repeat`. Chains also
-    concatenate with ``+``.
+    Build one by construction or with :meth:`then`.
     """
 
     def __init__(self, steps: Iterable[Step] = ()):
@@ -180,16 +178,6 @@ class Chain:
         """Append steps. Returns self, so calls read left to right."""
         self.steps.extend(steps)
         return self
-
-    def repeat(self, times: int, steps: Iterable[Step]) -> "Chain":
-        """Append `steps` `times` over a loop, unrolled."""
-        body = list(steps)
-        for _ in range(times):
-            self.steps.extend(body)
-        return self
-
-    def __add__(self, other: "Chain") -> "Chain":
-        return Chain(self.steps + other.steps)
 
     def __len__(self) -> int:
         return len(self.steps)

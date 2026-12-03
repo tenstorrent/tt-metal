@@ -112,15 +112,15 @@ def l1_to_srcA(self, cfg, source="in0", into="srcA", index=0, src_format=None):
 
 ## `Chain`
 
-An ordered list of steps run over shared registers. Build by construction, with
-`then` / `repeat`, or by concatenating with `+`.
+An ordered list of steps run over shared registers. Build by construction or
+with `then`. A pipeline that wants a loop writes a Python one and calls `then`
+per iteration, which is what every pipeline here does, since each iteration
+needs its own input slots.
 
 | Member | Notes |
 |---|---|
 | `Chain(steps=())` | |
 | `.then(*steps)` | Appends, returns `self`, so calls read left to right. |
-| `.repeat(times, steps)` | A loop, unrolled. **Re-runs the same step objects** — a body needing distinct inputs per iteration must be built with a comprehension giving each iteration its own steps. |
-| `chain_a + chain_b` | Concatenation. |
 | `len(chain)`, `iter(chain)` | |
 | `repr(chain)` | `Chain(l1_to_srcA(in0) -> datacopy -> dest_to_l1(out))` — what a failure prints. |
 
