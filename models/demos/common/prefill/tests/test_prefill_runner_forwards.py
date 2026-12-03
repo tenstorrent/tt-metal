@@ -213,6 +213,21 @@ def test_only_the_first_rank_acks_with_a_chunks_only_record(monkeypatch):
     assert runner._ack_metadata(later_rank, sockets, {}, d2h_service=object()) == "received record"
 
 
+def test_first_rank_refills_a_preallocated_ack_record(monkeypatch):
+    monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 2)
+    monkeypatch.setattr(runner, "FORWARD_CHUNKS", 1)
+    fills = []
+    monkeypatch.setattr(runner, "_fill_record", lambda record, words: fills.append(record))
+    monkeypatch.setattr(runner, "_device_record", None)
+    record = SimpleNamespace(is_allocated=lambda: True)
+    sockets = runner.SocketBuffers(metadata=None, ack_record=record)
+    first_rank = SimpleNamespace(config=SimpleNamespace(is_first_rank=True))
+    assert (
+        runner._ack_metadata(first_rank, sockets, {"chunks": [PrefillChunk(0, 0, C)]}, d2h_service=object()) is record
+    )
+    assert fills == [record]
+
+
 def test_first_rank_refuses_a_bad_forward(loop, expect_error):
     split = [PrefillChunk(0, 0, C), PrefillChunk(1, 0, C), PrefillChunk(0, C, 2 * C)]
     with expect_error(ValueError, "two separate runs"):

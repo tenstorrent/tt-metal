@@ -43,6 +43,7 @@ from models.demos.common.prefill.media.stub_keys import stub_media_key
 from models.demos.common.prefill.prefill_chunk import (
     MediaRef,
     PrefillChunk,
+    pack_forward_metadata,
     packed_forward_capabilities,
     packed_forward_refusals,
     validate_chunks,
@@ -89,6 +90,8 @@ PACKED_STATE_PCC = 0.998
 SINGLE_MODEL_OUTPUT_PCC = 0.99
 DISTINCT_USERS_MAX_PCC = 0.99
 TRACE_REGION_SIZE = 256 * 1024 * 1024
+# PREFILL_MEDIA_MAX_REFS of kimi_k3_1_media.json.
+MEDIA_MAX_REFS = 4
 # The model's L1_SMALL plus 512 B, as in the K3 test: the packed test builds a packed model and then a one-chunk model
 # on one device, and the eager pipeline test one rank and then two, and at the model's own size the later builds ran
 # out of L1_SMALL for an all-gather's global semaphores (galaxy 8x4, jobs 220836 and 221293), though the earlier
@@ -151,6 +154,19 @@ def _schedule4(mesh_device):
     return lengths, forwards
 
 
+def _schedule1(mesh_device):
+    """(user lengths, forwards) at one chunk per forward: two users' chunks interleaved, the last one partial."""
+    C = stage_layout(mesh_device).chunk
+    lengths = [2 * C, C + 704]
+    forwards = [
+        [PrefillChunk(0, 0, C)],
+        [PrefillChunk(1, 0, C)],
+        [PrefillChunk(0, C, 2 * C)],
+        [PrefillChunk(1, C, C + 704)],
+    ]
+    return lengths, forwards
+
+
 def _schedule4_full(mesh_device):
     """`_schedule4` behind one forward of four full chunks, one per user (every user's chunks move one chunk on):
     the forward in which every MoE row is real. Forwards with 4, 3, 1, 2, 4, 1, 3, 2 and 1 real chunks."""
@@ -172,6 +188,21 @@ def _media_refs(chunks, chunk_len):
         if not c.is_empty and c.actual_start < end and start < c.actual_end:
             refs.append(MediaRef(k, start, end, stub_media_key(end - start, c.slot_id)))
     return tuple(refs)
+
+
+def _received_metadata(mesh_device, chunks, refs):
+    """The first rank's socket record for a forward: its chunk records followed by MEDIA_MAX_REFS ref slots."""
+    words = torch.frombuffer(
+        bytearray(pack_forward_metadata(chunks, len(chunks), refs, MEDIA_MAX_REFS)), dtype=torch.int32
+    )
+    return ttnn.from_torch(
+        words.reshape(1, 1, 1, -1),
+        device=mesh_device,
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+    )
 
 
 def _streams(num_users, length):
@@ -433,6 +464,7 @@ def _rt_config(
     use_trace,
     forward_chunks=FORWARD_CHUNKS,
     model_cfg=DENSE_FFN_CONFIG,
+    media_max_refs=0,
 ):
     layout = stage_layout(mesh_device)
     return TtPrefillRuntimeConfig(
@@ -458,6 +490,7 @@ def _rt_config(
         first_layer_idx=first,
         is_first_rank=first == 0,
         is_last_rank=first + n == total,
+        media_max_refs=media_max_refs,
     )
 
 
@@ -473,6 +506,7 @@ def _runtime(
     runtime_cls=TtKimiK3Runtime,
     forward_chunks=FORWARD_CHUNKS,
     model_cfg=DENSE_FFN_CONFIG,
+    media_max_refs=0,
 ):
     """A K3.1 runtime over layers [first, first + n) of a ``total``-layer synthetic model, and its caches from the
     serving allocator (the index and KV caches with the traced scratch slot, the KDA slabs at num_users).
@@ -482,7 +516,9 @@ def _runtime(
         mesh_device,
         hf_config(),
         window(state_dict, first, n),
-        _rt_config(mesh_device, device_params, first, n, total, num_users, use_trace, forward_chunks, model_cfg),
+        _rt_config(
+            mesh_device, device_params, first, n, total, num_users, use_trace, forward_chunks, model_cfg, media_max_refs
+        ),
     )
     if model_cfg is not DENSE_FFN_CONFIG:
         use_synthetic_moe(rt.model, window(state_dict, first, n)["layers"])
@@ -497,7 +533,7 @@ def _runtime(
         use_trace=use_trace,
     )
     caches = KimiK31Adapter().allocate_kv_cache(mesh_device=mesh_device, hf_config=hf_config(), params=params)
-    assert params.num_users + (1 if use_trace else 0) == rt.config.cache_num_users
+    assert params.num_users + (1 if use_trace and forward_chunks > 1 else 0) == rt.config.cache_num_users
     return rt, caches
 
 
@@ -598,13 +634,14 @@ def _traced_matches_eager(mesh_device, device_params, schedule, num_layers, mode
     into slots 4..7: every forward replays its own capture, no replay compiles a program, and the KV, index cache
     and KDA carries are equal bit for bit.
 
-    ``schedule``: `_schedule`, `_schedule4` or `_schedule4_full`. ``model_cfg`` KimiK31Config (with
-    ``monkeypatch``): the model's MoE on synthetic weights. Its block must then run every forward in one call (no
+    ``schedule``: `_schedule1` (one chunk per forward, through prefill_chunk), `_schedule`, `_schedule4` or
+    `_schedule4_full`. ``model_cfg`` KimiK31Config (with ``monkeypatch``): the model's MoE on synthetic weights. Its block must then run every forward in one call (no
     splits), and each eager forward's MoE calls must count exactly its real rows' picks (real rows x
     NUM_EXPERTS_PER_TOKEN): a routed pad or empty-position row, or a dropped real row, changes the total.
 
-    ``media``: each forward also takes `_media_refs` from the stub reader; traced, the captured splice reads them from
-    the buffers refilled before each replay, eager they are spliced as the forward runs."""
+    ``media``: each forward also takes `_media_refs` from the stub reader, and traced its socket record with the refs
+    after the chunk records (`_received_metadata`); the captured splice reads them from the buffers refilled before
+    each replay, eager they are spliced as the forward runs."""
     real_moe = model_cfg is not DENSE_FFN_CONFIG
     lengths, forwards = schedule(mesh_device)
     forward_chunks = len(forwards[0])
@@ -624,6 +661,7 @@ def _traced_matches_eager(mesh_device, device_params, schedule, num_layers, mode
         True,
         forward_chunks=forward_chunks,
         model_cfg=model_cfg,
+        media_max_refs=MEDIA_MAX_REFS if media else 0,
     )
     if media:
         rt.media_embedding_reader = rt.model.media_embedding_reader = StubEmbeddingReader(hf_config().hidden_size)
@@ -637,8 +675,10 @@ def _traced_matches_eager(mesh_device, device_params, schedule, num_layers, mode
         if real_moe:
             _assert_moe_runs_in_one_call(model, mesh_device, forward_chunks)
         rt.capture_trace(caches)
-        _assert_skip_captures(rt)
-        replays = _count_replays(rt)
+        packed = forward_chunks > 1
+        if packed:
+            _assert_skip_captures(rt)
+            replays = _count_replays(rt)
         programs = mesh_device.num_program_cache_entries()
 
         def forward_input(chunks, user_of):
@@ -649,9 +689,27 @@ def _traced_matches_eager(mesh_device, device_params, schedule, num_layers, mode
 
         for f, chunks in enumerate(forwards):
             logger.info(f"[traced] forward {f}: {chunks}")
-            rt.prefill_forward(forward_input(chunks, lambda s: s), caches, chunks, media_refs=refs_of(chunks))
+            refs = refs_of(chunks)
+            msg = _received_metadata(mesh_device, chunks, refs) if media else None
+            if packed:
+                rt.prefill_forward(
+                    forward_input(chunks, lambda s: s), caches, chunks, metadata_msg=msg, media_refs=refs
+                )
+            else:
+                (c,) = chunks
+                tokens = _chunk_tokens(chunks, streams, lambda s: s, chunk_len)[0]
+                rt.prefill_chunk(
+                    rt.make_chunk_input(tokens),
+                    caches,
+                    slot_id=c.slot_id,
+                    actual_start=c.actual_start,
+                    actual_end=c.actual_end,
+                    metadata_msg=msg,
+                    media_refs=refs,
+                )
         ttnn.synchronize_device(mesh_device)
-        assert replays == _expected_replays(forwards), f"replays by real-chunk count {replays}"
+        if packed:
+            assert replays == _expected_replays(forwards), f"replays by real-chunk count {replays}"
         assert mesh_device.num_program_cache_entries() == programs, "a traced forward compiled a program"
 
         picks = _count_moe_picks(monkeypatch) if real_moe else []
@@ -661,15 +719,22 @@ def _traced_matches_eager(mesh_device, device_params, schedule, num_layers, mode
             ref = [
                 c if c.is_empty else PrefillChunk(c.slot_id + num_users, c.actual_start, c.actual_end) for c in chunks
             ]
-            inp = forward_input(ref, lambda s: s - num_users)
             del picks[:]
+            if packed:
+                inp = forward_input(ref, lambda s: s - num_users)
+                bounds = dict(chunks=ref)
+            else:
+                inp = rt.make_chunk_input(_chunk_tokens(ref, streams, lambda s: s - num_users, chunk_len)[0])
+                bounds = dict(
+                    actual_start=ref[0].actual_start, actual_end=ref[0].actual_end, cache_user_id=ref[0].slot_id
+                )
             out = model.forward(
                 inp,
                 caches.kvpe,
                 index_kv_cache=caches.index,
                 actual_isl=chunk_len,
-                chunks=ref,
                 media_refs=refs_of(chunks),
+                **bounds,
             )
             ttnn.deallocate(inp)
             if out is not None:
@@ -725,6 +790,18 @@ def test_k31_packed_traced_media_matches_eager(mesh_device, device_params):
     in forwards with an image's head, its tail, and none."""
     assert any(_media_refs(chunks, stage_layout(mesh_device).chunk) for chunks in _schedule4(mesh_device)[1])
     _traced_matches_eager(mesh_device, device_params, _schedule4, NUM_LAYERS, DENSE_FFN_CONFIG, media=True)
+
+
+@pytest.mark.timeout(3600)
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    placements(trace_region_size=TRACE_REGION_SIZE),
+    indirect=["mesh_device", "device_params"],
+)
+def test_k31_single_chunk_traced_media_matches_eager(mesh_device, device_params):
+    """test_k31_packed_traced_media_matches_eager at one chunk per forward (K3's shape): the single capture, through
+    prefill_chunk, with each user's image split over its two chunks."""
+    _traced_matches_eager(mesh_device, device_params, _schedule1, NUM_LAYERS, DENSE_FFN_CONFIG, media=True)
 
 
 @pytest.mark.timeout(3600)
