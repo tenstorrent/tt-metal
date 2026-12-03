@@ -298,6 +298,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "llk_lib_pack_wrappers.h"
 #include "llk_pack_common.h"
 
+// Pack output ring address. Stride by the real packed tile size (TILE_SIZE_PACK, 16 B units) like a dense
+// output buffer: a fixed 4096 B stride starts every tile at the same L1 bank offset as the unpacker's
+// reads and costs ~5% on Bfp8_b output when unpack is the bottleneck.
+constexpr std::uint32_t perf_pack_address(std::uint32_t tile_size_pack, std::uint32_t tile)
+{
+    return PERF_OUTPUT / 16 + (tile % PERF_RING_TILES) * tile_size_pack - 1;
+}
+
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -374,7 +382,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     _llk_packer_wait_for_math_done_();
                     for (std::uint32_t tile = 0; tile < NUM_TILES_IN_BLOCK; ++tile)
                     {
-                        _llk_pack_<dest_sync, is_fp32_dest_acc_en, ckernel::PackMode::Default>(tile, PERF_ADDRESS(PERF_OUTPUT, tile));
+                        _llk_pack_<dest_sync, is_fp32_dest_acc_en, ckernel::PackMode::Default>(tile, perf_pack_address(TILE_SIZE_PACK, tile));
                     }
                     _llk_pack_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
                 }
@@ -388,7 +396,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         _llk_packer_wait_for_math_done_();
                         for (std::uint32_t tile = 0; tile < NUM_TILES_IN_BLOCK; ++tile)
                         {
-                            const std::uint32_t addr = perf_ring ? PERF_ADDRESS(PERF_OUTPUT, tile) : L1_ADDRESS(buffer_Res[block * NUM_TILES_IN_BLOCK + tile]);
+                            const std::uint32_t addr =
+                                perf_ring ? perf_pack_address(TILE_SIZE_PACK, tile) : L1_ADDRESS(buffer_Res[block * NUM_TILES_IN_BLOCK + tile]);
                             _llk_pack_<dest_sync, is_fp32_dest_acc_en, ckernel::PackMode::Default>(DST_INDEX + tile, addr);
                         }
                         _llk_pack_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
