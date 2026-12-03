@@ -72,14 +72,15 @@ def prepare_weights(w_gate: ttnn.Tensor, w_up: ttnn.Tensor, w_down_t: ttnn.Tenso
 
 
 def routed_experts(x_rm: ttnn.Tensor, x_row_index: ttnn.Tensor, counts: ttnn.Tensor, gu: ttnn.Tensor,
-                   dn: ttnn.Tensor, n: int, groups: int, fidelity=None) -> ttnn.Tensor:  # fmt: skip
+                   dn: ttnn.Tensor, n: int, groups: int, fidelity=None, cfg: dict | None = None) -> ttnn.Tensor:  # fmt: skip
     """x_rm [rows, d] bf16 row-major, x_row_index [1, groups * n] uint32 row-major, counts [1, groups] uint32
     row-major, gu / dn from prepare_weights (bf16, or bfloat8_b in the low-precision configuration) -> y
     [groups * n, d] bf16 row-major in DRAM (region g at g * n). `fidelity`: the matmuls' math fidelity (default
     HiFi4, lossless; lower only in the low-precision configuration)."""
     d = x_rm.shape[-1]
     inter = dn.shape[0] // groups
-    nb, mt_max, xrows, wcost, il = gu.shape[-1] // (2 * TILE), CFG["mt"], CFG["xrows"], CFG["wcost"], CFG["il"]
+    c = {**CFG, **(cfg or {})}  # cfg: mt / xrows / wcost / il overrides (low-precision option MAGI2_LP_EXPK_CFG)
+    nb, mt_max, xrows, wcost, il = gu.shape[-1] // (2 * TILE), c["mt"], c["xrows"], c["wcost"], c["il"]
     fidelity = ttnn.MathFidelity.HiFi4 if fidelity is None else fidelity
     assert x_rm.dtype == ttnn.bfloat16 and x_rm.layout == ttnn.ROW_MAJOR_LAYOUT, (x_rm.dtype, x_rm.layout)
     assert gu.dtype == dn.dtype and gu.dtype in (ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b), (gu.dtype, dn.dtype)
@@ -91,7 +92,7 @@ def routed_experts(x_rm: ttnn.Tensor, x_row_index: ttnn.Tensor, counts: ttnn.Ten
     # The accessors' compile-time args depend on each tensor's memory config: part of the key and the program hash.
     # Weight dtype and fidelity are appended only when not the lossless ones (the lossless key / hash as before).
     lp = () if (gu.dtype, fidelity) == (ttnn.bfloat16, ttnn.MathFidelity.HiFi4) else (str(gu.dtype), str(fidelity))
-    key = (id(device), groups, n, d, inter, nb, mt_max, x_rm.shape[0], xrows, wcost, il, CFG["noact"], _layouts(io))
+    key = (id(device), groups, n, d, inter, nb, mt_max, x_rm.shape[0], xrows, wcost, il, c["noact"], _layouts(io))
     key += lp
     kernels, cbs, phash = _PROGRAMS.get(key) or _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il,
                                                         fidelity)  # fmt: skip
