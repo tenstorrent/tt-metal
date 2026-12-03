@@ -6,7 +6,11 @@
 
 #include "ckernel_globals.h"
 #include "ckernel_include.h"
+#include "hal/sync.h"
+#include "hal/tensix_counters.h"
+#include "hal/unpack.h"
 #include "llk_defs.h"
+#include "llk_unpack_common.h"
 
 using namespace ckernel;
 
@@ -25,11 +29,15 @@ using namespace ckernel;
  */
 inline void _llk_unpack_mul_reduce_scalar_switch_to_reduce_()
 {
-    TTI_SETADCZW(0b011, 0, 0, 0, 0, 0b1111);
-    semaphore_post(semaphore::UNPACK_SYNC);
+    namespace adc = hal::counters::adc;
+
+    adc::set<adc::AddrCounter {.channel0 = {.z = 0, .w = 0}, .channel1 = {.z = 0, .w = 0}}.for_clients<adc::Client::Unpacker0, adc::Client::Unpacker1>()>();
+    // semaphore_post(semaphore::UNPACK_SYNC) (MMIO)
+    hal::sync::semaphore::post<hal::sync::Access::MMIO, hal_lib::UNPACK_SYNC_SEM>();
     // Stall_Clr_Cntrl=1: wait on Unpackers[i].SrcBank -- the bank actually cleared and published --
     // not MatrixUnit.Src?Bank, which is a different bank once double-buffering reaches steady state.
-    TTI_UNPACR_NOP(p_srcs::SrcA, 0, 0, p_unpacr_nop::SET_DVALID, 0, 1, 0, 0, p_unpacr_nop::UNP_ZEROSRC);
-    TTI_UNPACR_NOP(p_srcs::SrcB, 0, 0, p_unpacr_nop::SET_DVALID, 0, 1, 0, 0, p_unpacr_nop::UNP_ZEROSRC);
-    t6_semaphore_get(semaphore::UNPACK_SYNC);
+    hal::unpack::Unpacker0.clear<hal::unpack::Clear {.handoff = hal::unpack::SrcHandoff::FlipAndSetDataValid}>();
+    hal::unpack::Unpacker1.clear<hal::unpack::Clear {.handoff = hal::unpack::SrcHandoff::FlipAndSetDataValid}>();
+    // t6_semaphore_get(semaphore::UNPACK_SYNC)
+    hal::sync::semaphore::get<hal_lib::UNPACK_SYNC_SEM>();
 }
