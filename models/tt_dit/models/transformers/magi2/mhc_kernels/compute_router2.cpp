@@ -125,6 +125,28 @@ void kernel_main() {
                 cbg.wait_front(1);
                 copy_init(CB_GB);
                 copy_tile(CB_GB, 0, 0);
+#if RT_GC2
+                // one row tile: two steps per SFPI pass (x of step s in slot 1, s + 1 in slot 2)
+                for (uint32_t s = 0; s < 4; s += 2) {
+                    cbx.wait_front(2);
+                    unary_bcast_init<BroadcastType::COL>(CB_XB);
+                    unary_bcast<BroadcastType::COL>(CB_XB, 0, 1);
+                    unary_bcast<BroadcastType::COL>(CB_XB, 1, 2);
+                    cbx.pop_front(2);
+                    MATH((SFPU_UNARY_INIT(unused)));
+                    if (ch == 0 && s == 0) {
+                        MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+                            DST_SYNC_MODE, DST_ACCUM_MODE, magi_router_gc2_first, 0, VectorMode::RC_custom)));
+                    } else if (s == 0) {
+                        MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+                            DST_SYNC_MODE, DST_ACCUM_MODE, magi_router_gc2_0, 0, VectorMode::RC_custom)));
+                    } else {
+                        MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+                            DST_SYNC_MODE, DST_ACCUM_MODE, magi_router_gc2_2, 0, VectorMode::RC_custom)));
+                    }
+                }
+                if (false)
+#endif
                 for (uint32_t s = 0; s < 4; ++s) {
                     cbx.wait_front(GR);
                     unary_bcast_init<BroadcastType::COL>(CB_XB);

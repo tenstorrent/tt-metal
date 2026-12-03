@@ -117,6 +117,41 @@ inline void magi_router_gc_t() {
     }
 }
 
+// RT_GC with one row tile (GR = 1): two steps S, S + 1 per pass, x of step S in slot 1 and of S + 1 in slot 2; each
+// accumulator plane loaded / stored once per two steps (the same SFPMADs in the same order)
+template <bool FIRST, int S>
+inline void magi_router_gc2_t() {
+    using namespace mrt;
+#pragma GCC unroll 2
+    for (int k = 0; k < 2; ++k) {
+#pragma GCC unroll 4
+        for (int fcp = 0; fcp < 4; ++fcp) {
+            const int fc = fcp >> 1, par = fcp & 1;
+            const sfpi::vFloat ga = sfpi::dst_reg[8 * S + 4 * k + fcp];
+            const sfpi::vFloat gb = sfpi::dst_reg[8 * (S + 1) + 4 * k + fcp];
+#pragma GCC unroll 8
+            for (int frb = 0; frb < 8; ++frb) {
+                const int fr = frb >> 2, band = frb & 3;
+                const int p = (2 * fr + fc) * 8 + 2 * band + par;
+                const sfpi::vFloat xa = sfpi::dst_reg[1 * PT + 16 * fr + 2 * band];
+                const sfpi::vFloat xb = sfpi::dst_reg[2 * PT + 16 * fr + 2 * band];
+                sfpi::vFloat a;
+                if constexpr (FIRST) {
+                    a = xa * ga;
+                } else {
+                    a = xa * ga + sfpi::dst_reg[(4 + k) * PT + p];
+                }
+                a = xb * gb + a;
+                sfpi::dst_reg[(4 + k) * PT + p] = a;
+            }
+        }
+    }
+}
+
+inline void magi_router_gc2_first() { magi_router_gc2_t<true, 0>(); }
+inline void magi_router_gc2_0() { magi_router_gc2_t<false, 0>(); }
+inline void magi_router_gc2_2() { magi_router_gc2_t<false, 2>(); }
+
 inline void magi_router_gc_first() { magi_router_gc_t<RT_GR, true, 0>(); }
 inline void magi_router_gc_0() { magi_router_gc_t<RT_GR, false, 0>(); }
 inline void magi_router_gc_1() { magi_router_gc_t<RT_GR, false, 1>(); }

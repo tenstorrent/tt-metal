@@ -243,6 +243,8 @@ def _build2(key, x, gate, out, h, rp, d, e, lanes, gr=1, bias=None, out2=None, s
         wd = wd + [("RT_EPI", "1"), ("RT_CB_BIAS", str(CB_BIAS)), ("RT_CB_OUT2", str(CB_OUT2))]
     if gc is not None:  # a38 RT_GC: the compact g tensor's accessor after the others, its address last
         wd = wd + [("RT_GC", "1"), ("RT_GC_CTA", str(len(reader_ct))), ("RT_GC_RTA", "2" if epi else "1")]
+        if gr == 1:  # two steps per SFPI pass (magi_router_gc2_t)
+            wd.append(("RT_GC2", "1"))
         reader_ct += ttnn.TensorAccessorArgs(gc).get_compile_time_args()
     compute_ct = [CB_GB, CB_XB, CB_OUT, dt, lanes, CB_LANE, log_lanes]
     compute_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
