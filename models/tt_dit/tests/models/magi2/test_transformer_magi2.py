@@ -188,6 +188,10 @@ class PreviewTokens:
 # ---------------------------------------------------------------- preview tests
 
 
+# a35 NaN diagnostics (opt-in: MAGI2_DIAG_TESTS=1), so the unit step stays under its 15 min
+DIAG_TESTS = pytest.mark.skipif(os.environ.get("MAGI2_DIAG_TESTS") != "1", reason="NaN diagnostic, MAGI2_DIAG_TESTS=1")
+
+
 @GALAXY
 @pytest.mark.timeout(1500)
 @pytest.mark.parametrize("layer_idx", [pytest.param(0, id="mm"), pytest.param(2, id="single")])
@@ -596,6 +600,7 @@ def test_expert_kernel_time(mesh_device):
 
 
 @GALAXY
+@DIAG_TESTS
 @pytest.mark.timeout(1200)
 def test_expert_kernel_l1_cache(mesh_device):
     """The expert kernel's reader must not read stale Blackhole RISC L1-cache lines (4 x 16 B, write-through; NoC
@@ -654,6 +659,7 @@ def test_expert_kernel_l1_cache(mesh_device):
 
 
 @GALAXY
+@DIAG_TESTS
 @pytest.mark.timeout(300)
 def test_nanwatch_diag(mesh_device):
     """MAGI2_NANWATCH's report with the second check and the reduce-scatter rows: a NaN planted in one row is found
@@ -683,6 +689,7 @@ def test_nanwatch_diag(mesh_device):
 
 
 @GALAXY
+@DIAG_TESTS
 @pytest.mark.timeout(300)
 def test_canary_diag(mesh_device):
     """MAGI2_CANARY's helpers run: canaries allocated, one written on purpose is reported, the others are not."""
@@ -710,6 +717,7 @@ def test_canary_diag(mesh_device):
 
 
 @GALAXY
+@DIAG_TESTS
 @pytest.mark.timeout(900)
 def test_moe_a2a_poison(mesh_device):
     """a35, step-1 NaN hypothesis: the MoE routing weights' all-to-all (CoreMultiHeadMoE._local_weights:
@@ -770,6 +778,7 @@ def test_moe_a2a_poison(mesh_device):
 
 
 @GALAXY_TRACE
+@DIAG_TESTS
 @pytest.mark.timeout(900)
 def test_moe_x_rm_gather(mesh_device):
     """a35: the MoE's row-major x for the expert kernel, [hl * n, d]: today all-gather of the tile x_heads over SP then
@@ -818,6 +827,7 @@ def test_moe_x_rm_gather(mesh_device):
 
 
 @GALAXY
+@DIAG_TESTS
 @pytest.mark.timeout(900)
 def test_expert_dest_poison(mesh_device):
     """a35, step-1 NaN: dest is not cleared between kernels, and the expert kernel's matmuls / the combine's
@@ -932,6 +942,8 @@ def test_expert_index_kernel(mesh_device):
     x_all = layout.replicated(torch.randn(1, hl, n, d, generator=gen), dtype=ttnn.bfloat16)
     dev_all = lambda t: [ttnn.to_torch(s) for s in ttnn.get_device_tensors(t)]  # noqa: E731
     saved = (tm.EXPERT_KERNEL["on"], tm.COMBINE_KERNEL["on"], tm.EXPIDX["on"])
+    fast_saved = expert_kernel.FAST["on"]
+    expert_kernel.FAST["on"] = False  # FAST's dense combine sums in another order: the bitwise check is for the default
     tm.EXPERT_KERNEL["on"] = tm.COMBINE_KERNEL["on"] = True
     results = {}
     try:
@@ -983,6 +995,7 @@ def test_expert_index_kernel(mesh_device):
             results[f"zipf_{s}"] = res
     finally:
         tm.EXPERT_KERNEL["on"], tm.COMBINE_KERNEL["on"], tm.EXPIDX["on"] = saved
+        expert_kernel.FAST["on"] = fast_saved
     out_dir = os.environ.get("MAGI2_OUTPUT")
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
