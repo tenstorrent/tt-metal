@@ -95,9 +95,7 @@ inline void _llk_math_fast_untilize_init_()
         _llk_math_reconfig_remap_(true);
     }
 
-    // Both fields of the word
-    hal::cfg::write<hal::cfg::Access::TensixCfgUnit>(
-        hal::cfg::set<hal::cfg::ClrDvalid::SrcA_Disable, hal::cfg::Sec::S0, 0>(), hal::cfg::set<hal::cfg::ClrDvalid::SrcB_Disable, hal::cfg::Sec::S0, 0>());
+    hal_lib::enable_src_dvalid_clear();
     hal_lib::reset_counters_abd_f(); // math::reset_counters(p_setrwc::SET_ABD_F)
     _llk_math_fast_untilize_configure_addrmod_();
 }

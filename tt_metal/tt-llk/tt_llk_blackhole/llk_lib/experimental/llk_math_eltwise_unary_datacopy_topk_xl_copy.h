@@ -58,9 +58,7 @@ inline void _llk_math_topk_xl_copy_init_([[maybe_unused]] const std::uint32_t ds
     // MOP for unpacking from srcA to dest
     mop::program(mop::loop(1, mop::loop(8, hal_lib::topk_xl_copy::ELWADD_COPY), hal_lib::topk_xl_copy::SETRWC_CLR_AB_SET_AB));
 
-    // Both fields of the word
-    cfg::write<cfg::Access::TensixCfgUnit>(
-        cfg::set<cfg::ClrDvalid::SrcA_Disable, cfg::Sec::S0, 0>(), cfg::set<cfg::ClrDvalid::SrcB_Disable, cfg::Sec::S0, 0>());
+    hal_lib::enable_src_dvalid_clear();
     hal_lib::reset_counters_abd_f();
 }
 

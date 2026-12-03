@@ -82,9 +82,7 @@ inline void _llk_math_top32_rm_init_([[maybe_unused]] const std::uint32_t num_fa
     const std::uint32_t num_rows = 8;
     llk_math_top32_rm_configure_mop<is_fp32_dest_acc_en, is_int_fpu_en>(num_rows, dst_format);
 
-    // Both fields of the word
-    cfg::write<cfg::Access::TensixCfgUnit>(
-        cfg::set<cfg::ClrDvalid::SrcA_Disable, cfg::Sec::S0, 0>(), cfg::set<cfg::ClrDvalid::SrcB_Disable, cfg::Sec::S0, 0>());
+    hal_lib::enable_src_dvalid_clear();
 
     hal_lib::reset_counters_abd_f();
 }
