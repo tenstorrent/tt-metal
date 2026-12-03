@@ -973,8 +973,8 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
 
     // The precision recipe owns the numerics (transformer/sdpa/device/recipe/sdpa_precision_policy.hpp).
     namespace recipes = ttnn::operations::transformer::sdpa::detail;
-    const recipes::PrecisionPolicy policy =
-        recipes::resolve_recipe_policy(input_tensor_q, gathered_input_tensor_k, args.precision, scale, args.program_config);
+    const recipes::PrecisionPolicy policy = recipes::resolve_recipe_policy(
+        input_tensor_q, gathered_input_tensor_k, args.precision, scale, args.program_config);
 
     CoreCoord grid_size = args.program_config.has_value() ? args.program_config->compute_with_storage_grid_size
                                                           : mesh_device->compute_with_storage_grid_size();
@@ -1043,8 +1043,8 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     // The writer drains the output in the rows compute packs (one per row); pairs of rows when the Q chunk is a whole
     // number of them, so a pair never straddles the output CB's wrap.
     const uint32_t writer_out_row_group_h = Sq_chunk_t % 2 == 0 ? 2 : 1;
-    // K split is not applied (as RingJointSDPA's sliding path): the recipes run every Q chunk's K chunks on its own core.
-    // Lanes still reject it (validate_on_program_cache_miss). Segmented accumulation is dense-only.
+    // K split is not applied (as RingJointSDPA's sliding path): the recipes run every Q chunk's K chunks on its own
+    // core. Lanes still reject it (validate_on_program_cache_miss). Segmented accumulation is dense-only.
     if (args.program_config.has_value() && args.program_config->k_splits > 1) {
         static std::once_flag ignored_once;
         std::call_once(ignored_once, [] {
@@ -1393,7 +1393,8 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         }
         for (auto& cb : desc.cbs) {
             if (cb.format_descriptors.front().buffer_index == recipe_ring_cb::out) {
-                cb.total_size = std::min<uint32_t>(cb.total_size, rows * vDHt * cb.format_descriptors.front().page_size);
+                cb.total_size =
+                    std::min<uint32_t>(cb.total_size, rows * vDHt * cb.format_descriptors.front().page_size);
             }
         }
         cb_bytes = recipes::recipe_cb_bytes(desc);
@@ -1405,7 +1406,8 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     }
     TT_FATAL(
         cb_bytes <= l1_available,
-        "Gemma4SlidingRingSDPA recipe needs {} bytes of L1 per core at Q{}/K{}, but only {} are available; use a smaller "
+        "Gemma4SlidingRingSDPA recipe needs {} bytes of L1 per core at Q{}/K{}, but only {} are available; use a "
+        "smaller "
         "Q or K chunk",
         cb_bytes,
         Sq_chunk_t * tt::constants::TILE_HEIGHT,
@@ -1413,8 +1415,8 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         l1_available);
     if (device->arch() == tt::ARCH::WORMHOLE_B0 &&
         recipes::named_arg(compute_recipe_kernel.named_compile_time_args, "recipe_fused") != 0) {
-        // Wormhole runs every ring K chunk on the reduce path, as RingJointSDPA (its fused chunks deadlock in the ring's
-        // one-chunk segments; open item there).
+        // Wormhole runs every ring K chunk on the reduce path, as RingJointSDPA (its fused chunks deadlock in the
+        // ring's one-chunk segments; open item there).
         desc.cbs.erase(std::remove_if(desc.cbs.begin(), desc.cbs.end(), recipes::recipe_fused_cb), desc.cbs.end());
         recipes::set_named_arg(compute_recipe_kernel.named_compile_time_args, "recipe_fused", 0);
     }
