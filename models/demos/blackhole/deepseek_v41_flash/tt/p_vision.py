@@ -78,6 +78,64 @@ def tower_update(vbook, requests, mm_spans=None, mesh_device=None, p_inflight=Fa
     return vbook.update_many(requests, mm_spans=mm_spans or None)
 
 
+def prepare_step(
+    vbook,
+    items,
+    rows_mm,
+    mm_spans=None,
+    salts=None,
+    hit_rows=(),
+    live_users=(),
+    align=None,
+    p_inflight=False,
+    sync=None,
+    mesh_device=None,
+    log=None,
+):
+    """rel7's per-step vision work (generator_vllm._prefill_interleaved, the vbook block) for a step whose pieces P computes, in one call.
+    ``items`` [(user, tokens [>= end], start, end)] of the step; ``rows_mm`` [(pixel_values, grids) or (None, None)] per item (``_mm_row``);
+    ``mm_spans`` {user: [(offset, length, identifier)]} (``_mm_spans``); ``salts`` [cache_salt or None] per item; ``hit_rows``: item indices that
+    start on a prefix hit; ``live_users``: users with a request already in progress (their vision state stays).
+    -> (items with piece ends cut so no piece ends inside an image span, skipped item indices (nothing to compute before the image),
+        {user: VisionSeq} of the users with images so far). Raises when a request carries images and there is no tower (DSV41_VISION=0).
+    """
+    items = list(items)
+    if any(pv is not None for pv, _ in rows_mm) and vbook is None:
+        raise ValueError("a request carries images but the server was started without image input (DSV41_VISION=1)")
+    skipped = set()
+    if vbook is None:
+        return items, skipped, {}
+    mm_spans = mm_spans or {}
+    for i, (p, t, st, e) in enumerate(items):
+        pv, gr = rows_mm[i]
+        if pv is None:
+            continue
+        cut = piece_end(mm_spans.get(p), e, align=align, tokens=t, grids=gr, vbook=vbook)
+        if cut < e:
+            if log is not None:
+                log(
+                    f"P vision: piece [{st}, {e}) of user {p} ends inside an image span: {'nothing to compute before the image' if cut <= st else f'shortened to [{st}, {cut})'}"
+                )
+            if cut <= st:
+                skipped.add(i)
+            else:
+                items[i] = (p, t, st, cut)
+    for (
+        i
+    ) in (
+        hit_rows
+    ):  # (a prefix hit starts a NEW request at start > 0: the user's previous vision state must not survive)
+        if i < len(items) and items[i][2] > 0 and items[i][0] not in live_users:
+            vbook.drop(items[i][0])
+    reqs = [
+        (p, t, e, rows_mm[i][0], rows_mm[i][1], st, None if salts is None else salts[i])
+        for i, (p, t, st, e) in enumerate(items)
+        if i not in skipped
+    ]
+    seqs = tower_update(vbook, reqs, mm_spans, mesh_device=mesh_device, p_inflight=p_inflight, sync=sync)
+    return items, skipped, {p: s for p, s in seqs.items() if s is not None}
+
+
 def check_shared_ccl(vision, model):
     """vision bug 1: the tower must run on the model's own CCLManager (no second manager after the model's persistent L1)"""
     ccl = getattr(vision, "ccl", None)

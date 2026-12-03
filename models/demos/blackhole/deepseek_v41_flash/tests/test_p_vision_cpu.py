@@ -273,3 +273,49 @@ def test_tower_shares_the_model_ccl():
     ), "init_vision must pass the model's CCLManager"
     for f in (os.path.join(TT, "p_vision.py"), os.path.join(TT, "vision.py"), os.path.join(P_TT, "vision_p.py")):
         assert "CCLManager(" not in open(f).read(), f
+
+
+# ---------------------------------------------------------------------------------------------------- one step, rel7's order
+def test_prepare_step_cuts_runs_the_tower_after_the_sync_and_skips():
+    toks, pv, grids, spans = _request()
+    ob, lb = spans[1][0], spans[1][1]
+    text = torch.randint(1, 1000, (3000,))
+    log = []
+
+    class Book(VisionBook):
+        def update_many(self, requests, mm_spans=None):
+            log.append(("tower", sorted(r[0] for r in requests)))
+            return super().update_many(requests, mm_spans=mm_spans)
+
+    vb = Book(_FakeVision(), IMG, cache_images=0)
+    items = [(3, toks, 0, ob + 10), (5, text, 0, 2048)]  # (user 3's piece ends inside image B)
+    rows = [(pv, grids), (None, None)]
+    out, skipped, seqs = PV.prepare_step(
+        vb, items, rows, {3: spans, 5: []}, align=512, p_inflight=True, sync=lambda: log.append(("sync",))
+    )
+    assert log == [("sync",), ("tower", [3, 5])]
+    assert out[0][3] == ob // 512 * 512 and out[1] == items[1] and not skipped
+    assert set(seqs) == {3} and len(seqs[3].spans) == 1  # (only image A lies before the cut end)
+    # a piece with nothing before the image: skipped, no tower work for it
+    log.clear()
+    vb2 = Book(_FakeVision(), IMG, cache_images=0)
+    out, skipped, seqs = PV.prepare_step(vb2, [(3, toks, ob - 20, ob + 10)], [(pv, grids)], {3: spans}, align=512)
+    assert skipped == {0} and seqs == {} and log == []
+
+
+def test_prepare_step_refuses_images_without_a_tower_and_drops_state_on_a_hit():
+    toks, pv, grids, spans = _request()
+    try:
+        PV.prepare_step(None, [(3, toks, 0, 100)], [(pv, grids)], {3: spans})
+        refused = False
+    except ValueError:
+        refused = True
+    assert refused
+    assert PV.prepare_step(None, [(3, toks, 0, 100)], [(None, None)]) == ([(3, toks, 0, 100)], set(), {})
+    vb = VisionBook(_FakeVision(), IMG, cache_images=0)
+    vb.update_many([(3, toks, toks.numel(), pv, grids, 0)], mm_spans={3: spans})
+    assert vb.get(3) is not None
+    PV.prepare_step(
+        vb, [(3, toks[:600], 512, 600)], [(None, None)], {3: []}, hit_rows=[0]
+    )  # (a new text request on user 3, a hit)
+    assert vb.get(3) is None
