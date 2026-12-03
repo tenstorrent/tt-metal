@@ -453,7 +453,7 @@ tt::tt_metal::ProgramDescriptor create_dispatch_program(
     const bool enable_sparse_mcast = is_1d_fabric && sparse_has_fabric && sparse_hops_fit;
     // Report sparse-mcast selection for BOTH layouts (this factory is unified via is_row_major). When
     // disabled, print each gate so the reason is obvious (2D fabric / no fabric / mesh too long).
-    log_warning(
+    log_debug(
         tt::LogOp,
         "[dispatch] sparse_mcast {} for {} input (topology={}, mesh={}x{}, num_links={}) "
         "[gates: fabric_1d={}, has_fabric={}, hops_fit={} (max_hops={} <= {})]",
