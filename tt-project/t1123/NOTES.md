@@ -5,7 +5,45 @@ clip; never rewritten). Working data: `/home/smarton/fasth3/data/t1123/` (ledger
 Tree: ltx-rt `2c54fa19e0ee180289df918657bcdc39161b0286` (copy `data/t1123/tree-2c54fa19e0ee`), build
 `637749d9365e50e6d6606036abca19e6577b39b5`.
 
-# RUN 4319 (written 17:30 PST 12-02): read this first, then the sections below
+# RUN 4340 (written 18:50 PST 12-02): read this first, then the sections below
+
+**ARM v1nlx is read** (ErosMax full file + LightX2V, 4 forwards; blx04 job 314, 18:32 PST; its leaf: job 299).
+Verdict by RULE.txt: **not clean** (hedgehog cell: blur against the clean end; ErosMax at full steps is softer still,
+so the adapter does not add it). Shimmer: none seen on the hedgehog's still sign, unclear on the alley (the camera
+moves). Flicker: none in the crop frames. Outside the rule: keeps the start scene and the readable sign all 243
+frames; darkens about 6 grey levels by frame 120 (reference 3); the alley is pale with warped, relief-textured walls
+(the same kind of look as ARM s3m025lx's alley). Entry in TABLE.txt's ADAPTER ROWS (copy before the edit:
+`/home/smarton/fasth3/data/t1123/TABLE.before-run4340.txt`); NOT RENDERED YET re-stamped 18:43 PST. Notified
+(normal); nothing to sulphur (no `clean` verdict). Obligation progress on o408, o379, o426, o425, o423 at 18:45 PST
+(next by 20:45 PST).
+
+- **The follower's first v1nlx look ended 127** (`taskset: failed to execute python: No such file or directory`: no
+  `python` on PATH in a detached job). Fixed: `lookfollow1123.sh` now calls
+  `/home/smarton/fasth3/tt-metal/python_env/bin/python -I`; the old follower (run 4319's, my own, pid 1868316) was
+  stopped with `ttp detach --stop lookfollow1123`, the failed markers moved to `chains/look-v1nlx.rc.run4319-127` and
+  `.log.run4319-127`, and the follower started again as **`lookfollow1123b`** (pid 633037, rc
+  `state/runs/4340/lookfollow1123b.rc`) for rows v1nlx and v1nhf. Its v1nlx look ended 0.
+- **Job 299 shows `failed exit 7` in the broker: not a failed arm.** It is the row's leaf-writing job reaching its
+  time limit after the leaf was written. First error line: `FAILED ...drive_t1123s_v1nlx.d_job.py::test_t1123s[blackhole-4x8]
+  - Failed: Timeout (>554.0s) from pytest-timeout.`; before it `T1123S transformer state read and converted in
+  226.2 s: 638 tensors`, and setup.jsonl says `"cache": "written"`. Job 314 then rendered both clips (exit 0).
+- **Jobs:** 12 of 14 submitted (160, 172, 183, 194, 228, 242, 257, 268, 287, 299, 314, 320). Row v1nhf started 18:35
+  PST: job **320** (leaf writer) first in blx04's line at 18:42 PST behind another tenant's job 318; its render job
+  will be the 13th. `seq1123w` (pid 3036261, rc `state/runs/4287/seq1123w.rc`) drives it: never stop it.
+- **A timed, model-free progress step** runs detached: `progress1123.sh 1796272200` (`ttp detach progress1123`, pid
+  1071102, rc `state/runs/4340/progress1123.rc`): at 20:30 PST, if `chains/look-v1nhf.rc` is not there, it records
+  obligation progress on the five obligations with the row's state and the sequence's last log line. Nothing else.
+- **The wait:** `waitlook1123.sh v1nhf <state/runs/4287/seq1123w.rc> <state/runs/4340/lookfollow1123b.rc>`.
+- **At the wake for v1nhf** (`chains/look-v1nhf.rc` = 0): read `chains/look-v1nhf.log` and the sheets
+  `crops/adapters/v1n-<case>-{A,B,own,frames}.png` (the look writes them again with ARM v1nhf's row; ARM v1nlx's
+  numbers stay in TABLE.txt), judge by RULE.txt beside the two ends, beside ErosMax at full steps and beside ARM
+  v1nlx, add ARM v1nhf to TABLE.txt (copy the table first), re-stamp NOT RENDERED YET, `ttp notify`, obligation
+  progress, a note to sulphur only for verdict `clean`. Then the task is done with a follow-up for the two ErosMax +
+  Mystic 0.25 rows (v1nm025lx, v1nm025hf: 4 more jobs, 17 against the cap of 14). If `look-v1nhf.rc` is not 0 or
+  says `skipped`: read `chains/v1nhf.results` and `chains/seq.log`, quote the job log's last 20 lines and first
+  error line before naming a cause.
+
+# RUN 4319 (written 17:30 PST 12-02)
 
 Woken with nothing new to read: 8 rows in clips/index.jsonl, all 8 read (run 4306); `seq1123w` alive (last log line
 17:13 PST); blx04 job 299 (row v1nlx, ErosMax full file + LightX2V 4) is first in the broker's line at 17:27 PST

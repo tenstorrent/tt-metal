@@ -19,7 +19,7 @@ for row in "$@"; do
   rc=$(cat $C/$row.done)
   if [ "$rc" != 0 ] || [ ! -e $C/$row.exported ]; then echo "skipped: row $row ended with chain code ${rc:-none}, exported file $([ -e $C/$row.exported ] && echo there || echo missing) ($(now))" > $M; continue; fi
   S=$(mktemp -d)
-  (cd $S && $D/../harness/bin/fasth3-cpu python -I $D/look1123a.py v1n) > $C/look-$row.log 2>&1; rc=$?
+  (cd $S && $D/../harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I $D/look1123a.py v1n) > $C/look-$row.log 2>&1; rc=$?
   rmdir $S 2> /dev/null
   echo $rc > $M.tmp && mv $M.tmp $M
 done
