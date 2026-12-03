@@ -371,7 +371,7 @@ struct DramEndpointTable {
 std::vector<DramViewEntry> dram_views_in_channel_order(
     const YAML::Node& device_descriptor_yaml, uint32_t dram_harvesting_mask, size_t num_dram_channels) {
     std::vector<DramViewEntry> views;
-    for (const auto& dram_view : device_descriptor_yaml["dram_views"]) {
+    for (const YAML::Node& dram_view : device_descriptor_yaml["dram_views"]) {
         const size_t channel = dram_view["channel"].as<size_t>();
         if (is_dram_channel_harvested(dram_harvesting_mask, channel)) {
             continue;
