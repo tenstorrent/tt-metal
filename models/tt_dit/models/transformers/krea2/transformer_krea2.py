@@ -231,6 +231,18 @@ class KreaTransformerBlock(Module):
         h = self.ff2(self._gather_hidden(h), compute_kernel_config=self.matmul_config)
         return ttnn.addcmul(x, postgate, h, value=1.0)
 
+    def _center_keys(self, k: ttnn.Tensor) -> ttnn.Tensor:
+        """Subtract one vector per kv head from every key: the mean of the first tile of keys on each SP device.
+
+        softmax(q.(k_j - c)) equals softmax(q.k_j) for any c shared by all keys, so this is exact. Some heads have
+        near-constant keys (block 0: |mean| ~600, spread 0.3-10), which puts raw scores near 3.5e5. Ring SDPA reads
+        scores and its running max as TF32 when it subtracts the max and merges ring steps, and loses those heads.
+        After centering, the scores are the spread within a row. k - c is exact in bf16 for keys near c.
+        """
+        rows = ttnn.slice(k, [0, 0, 0, 0], [k.shape[0], k.shape[1], ttnn.TILE_SIZE, k.shape[3]])
+        rows = self.ccl_manager.all_gather(rows, dim=2, mesh_axis=self.sp_axis, use_hyperparams=False)
+        return ttnn.subtract(k, ttnn.mean(rows, dim=2, keepdim=True))
+
     def _attention(self, x: ttnn.Tensor, *, cos: ttnn.Tensor, sin: ttnn.Tensor, logical_n: int) -> ttnn.Tensor:
         x = self._gather_hidden(x)
         q, gate = self.to_qg(x, compute_kernel_config=self.matmul_config)  # [1, L/sp, local heads * hd] each
@@ -255,6 +267,7 @@ class KreaTransformerBlock(Module):
         v, _, _ = ttnn.experimental.nlp_create_qkv_heads(
             ttnn.unsqueeze(v, 0), num_heads=self.n_local_kv_heads, num_kv_heads=0, transpose_k_heads=False
         )
+        k = self._center_keys(k)
 
         # GQA is refused with joint tensors, so the joint inputs stay None: text is in the main sequence.
         out, _joint, _lse = ttnn.transformer.ring_joint_scaled_dot_product_attention(
