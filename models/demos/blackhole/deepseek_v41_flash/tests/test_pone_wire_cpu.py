@@ -386,7 +386,12 @@ def mk(ft=None, nl=NL, owner=own_owner, defer=False):
     def payload(ids, lo, hi):
         return ft.from_torch(torch.as_tensor(ids[lo:hi]), device=_MD())
 
-    be = PW.PoneBackend(m, p, st, tl, tt=ft, payload=payload, log=lambda s: None, carry=fake_select_carry(ft))
+    scratch = ft.from_torch(
+        torch.zeros(1, 1, 128, W), device=_MD()
+    )  # (the snapshot_n scratch: served.alloc_served on the device)
+    be = PW.PoneBackend(
+        m, p, st, tl, tt=ft, payload=payload, log=lambda s: None, carry=fake_select_carry(ft), snap_scratch=scratch
+    )
     return ft, m, p, st, tl, be
 
 
@@ -456,7 +461,7 @@ def test_compose_env_off_and_on(env):
         and e["DSV41_PONE_SIZES"] == "5120"
         and e["BRINGUP_HF"] == "/ckpt"
         and e["PONE_STORE_CARRY_SRC"] == "auto"
-        and e["PONE_STORE_SNAP_AT"] == "n"
+        and "PONE_STORE_SNAP_AT" not in e  # (not composed until a device ring gate passes, g3c 12:21Z)
         and e["DS41_TP_Q_CHAIN"] == "on"
         and e["DS41_TP_WO_A_K0"] == "on"
         and "DS41_TP_OUT_CHAIN" not in e

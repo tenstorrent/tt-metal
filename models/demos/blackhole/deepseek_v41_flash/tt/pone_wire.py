@@ -94,11 +94,9 @@ def composed_flags(environ=None):
             "auto",
             "final carries from the store: snapshot page copy at n % 64 == 0, else the mesh select",
         ),
-        (
-            "PONE_STORE_SNAP_AT",
-            "n",
-            "the carry for any n from the snapshot + the owner's rows [cap, n) (no mesh select)",
-        ),
+        # (PONE_STORE_SNAP_AT=n, the carry for any n from the snapshot + the owner's rows [cap, n): NOT composed. g3c's device ring gate failed
+        # with an interleaved scratch (12:21Z); the scratch is now ND-sharded like P's slab; composed again once a device gate passes. The
+        # switch is read per call: a run may set it per rep, the programs are warmed either way)
         (
             "PONE_WIRE_SNAP_FINAL",
             "1",
@@ -242,7 +240,20 @@ class PoneBackend:
     """
 
     def __init__(
-        self, m, p, store, tail, *, slots=1, R=None, log=print, tt=None, payload=None, engram=None, carry=None
+        self,
+        m,
+        p,
+        store,
+        tail,
+        *,
+        slots=1,
+        R=None,
+        log=print,
+        tt=None,
+        payload=None,
+        engram=None,
+        carry=None,
+        snap_scratch=None,
     ):
         if tt is None:
             import ttnn as tt
@@ -272,16 +283,10 @@ class PoneBackend:
         # the request's final carries: the store's (store_api.final_carry, PONE_STORE_CARRY_SRC; tests pass a stand-in). PONE_STORE_SNAP_AT=n:
         # the persistent 128-row scratch of store_api.snapshot_n_carry (allocated here, before rel7's captures)
         self._final_carry = carry
-        self.snap_scratch = None
-        if os.environ.get("PONE_STORE_SNAP_AT", "cap") == "n":
-            self.snap_scratch = tt.from_torch(
-                torch.zeros(1, 1, WINDOW, 512, dtype=torch.bfloat16),
-                dtype=tt.bfloat16,
-                layout=tt.ROW_MAJOR_LAYOUT,
-                device=self.md,
-                memory_config=tt.DRAM_MEMORY_CONFIG,
-                mesh_mapper=tt.ReplicateTensorToMesh(self.md),
-            )
+        # (always under PONE: the switch is read per call). P's served-slab geometry: [1, 1, 128, 512] bf16 ROW_MAJOR, DRAM ND-sharded in
+        # 32-row shards (served.alloc_served): SnapshotSend's port cores write whole rows of one shard per packet; an interleaved target (one row
+        # a page) is mis-addressed (g3c [M]: the owned blocks' rows wrong, local blocks right)
+        self.snap_scratch = snap_scratch if snap_scratch is not None else self._new_scratch()
         # PONE_WIRE_SNAP_FINAL=1: P's served snapshots only on the request's final chunk (a zone chunk before it would write all 40, rewritten)
         self.snap_final = os.environ.get("PONE_WIRE_SNAP_FINAL", "0") == "1"
         self.stats = dict(
@@ -567,6 +572,28 @@ class PoneBackend:
         6000,  # a cold full zone chunk, then a continued partial one
     )
 
+    def _new_scratch(self):
+        from models.demos.deepseek_v41_flash_d_p.tt.served import alloc_served
+
+        return alloc_served(self.md, 512, WINDOW, 32, 1, dedup=False)
+
+    def _warm_snapshot_n(self):
+        """build store_api.snapshot_n_carry's programs (the owner-only send into the scratch's geometry, the scratch -> carry_buf page copy)
+        before rel7's captures, whatever PONE_STORE_SNAP_AT is now (it is read per call); junk rows into the store's carry_buf
+        """
+        from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+        rt = self.p.runtime
+        wc = rt.state(self.p.kv, 0).window[rt.layer_ids[0]]
+        if (
+            self.snap_scratch is None
+            or getattr(wc, "snap", None) is None
+            or getattr(wc.tables, "snapshot_send", lambda: None)() is None
+        ):
+            return False
+        store_api.snapshot_n_carry(wc, 0, self.store.carry_buf, self.snap_scratch, warm=True)
+        return True
+
     def warm(self, user, sizes=None):
         """junk requests on a FREE user (no APC binding: the pool's anonymous one, released afterwards) through the whole path: every
         program of P's chunk kinds, the store's writes, the ring gather, the tail (taps, prev_cs, head greedy + logits) is built
@@ -590,6 +617,7 @@ class PoneBackend:
                 self.first([user], False)
                 m.release_user(user)
                 getattr(m, "tap_n", {}).pop(int(user), None)
+            self.stats["snapshot_n_warm"] = self._warm_snapshot_n()
             self.tt.synchronize_device(self.md)
         finally:
             self.engram = eng
