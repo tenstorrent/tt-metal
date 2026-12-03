@@ -45,7 +45,9 @@ RING = int(os.environ.get("PSTORE_RING", "288"))
 HEAD_POS = int(
     os.environ.get("PSTORE_HEAD_POS", "4096")
 )  # (small: the later chunks skip the head slab, as past 32k in production)
-TRACE = os.environ.get("PSTORE_TRACE", "0") == "1"  # pone D7 gate: needs TT_METAL_TRACE_ALLOC_TRACKING=1 in the process env
+TRACE = (
+    os.environ.get("PSTORE_TRACE", "0") == "1"
+)  # pone D7 gate: needs TT_METAL_TRACE_ALLOC_TRACKING=1 in the process env
 ID = f"{'trace-' if TRACE else ''}L{'-'.join(map(str, LAYERS))}-{R_}x{C_}-{CHUNK}-n{NTOK}-{MODE}-{os.environ.get('PONE_STORE_KEYS', 'fp4')}"
 PAD_ID = 0xFFFFFFFF
 
@@ -97,7 +99,9 @@ def _fp8_bytes_host(x_bf16):
     """host bf16 [n, 512] -> rel7's fp8 bytes (uint8 [n, 512])"""
     from pf_two_node.zc_emit import bf16_to_fp8_bytes
 
-    return torch.from_numpy(np.ascontiguousarray(bf16_to_fp8_bytes(x_bf16.contiguous().view(torch.int16).numpy()))).reshape(x_bf16.shape)
+    return torch.from_numpy(
+        np.ascontiguousarray(bf16_to_fp8_bytes(x_bf16.contiguous().view(torch.int16).numpy()))
+    ).reshape(x_bf16.shape)
 
 
 def _fp8_dev_bytes(md, t, r):
@@ -105,7 +109,9 @@ def _fp8_dev_bytes(md, t, r):
     from models.demos.blackhole.deepseek_v41_flash.tt.kx_raw_copy import row_copy_raw
 
     n, w = int(t.shape[-2]), int(t.shape[-1])
-    u8 = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, n, w]), ttnn.uint8, ttnn.ROW_MAJOR_LAYOUT, md, ttnn.DRAM_MEMORY_CONFIG)
+    u8 = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, n, w]), ttnn.uint8, ttnn.ROW_MAJOR_LAYOUT, md, ttnn.DRAM_MEMORY_CONFIG
+    )
     ids = ttnn.from_torch(
         torch.arange(n, dtype=torch.int32).reshape(1, n),
         device=md,
@@ -297,8 +303,13 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     guard = replay = None
     if TRACE:  # ---- pone D7 gate: a stand-in for rel7's traces, captured after everything persistent exists
         from models.demos.blackhole.deepseek_v41_flash.tt.p_store import TraceGuard
-        x_in = ttnn.from_torch(torch.ones(1, 1, 32, 32), device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
-        y_w = ttnn.multiply(ttnn.add(x_in, x_in), 0.5)  # (warm the stand-in's programs: no program build inside a capture)
+
+        x_in = ttnn.from_torch(
+            torch.ones(1, 1, 32, 32), device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT
+        )
+        y_w = ttnn.multiply(
+            ttnn.add(x_in, x_in), 0.5
+        )  # (warm the stand-in's programs: no program build inside a capture)
         ttnn.deallocate(y_w)
         model.sync()
         tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
@@ -319,16 +330,63 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     t1 = time.time()
     _run(model, tokens, sb, store=store, guard=guard, replay=replay)
     carries = {}
+    cdiag = (
+        []
+    )  # (trace mode: the carry(cap) leak of g1_t2, per layer: which path, what stays alive, which dealloc left its tensor)
+    spy_log = []
     if guard is not None:
+        from models.demos.deepseek_v41_flash_d_p.tt import attention as _att
+        from models.demos.deepseek_v41_flash_d_p.tt import ccl as _ccl
+
+        _orig_dealloc = _att.dealloc
+
+        def _spy(t):
+            was = t.is_allocated()
+            addr = t.buffer_address() if was else None
+            _orig_dealloc(t)
+            spy_log.append((addr, was, t.is_allocated(), id(t) in _ccl._KEEP, addr in _ccl._PINNED))
+
+        monkeypatch.setattr(_att, "dealloc", _spy)
         guard.begin()
     for L in LAYERS:
-        c = sb.window[L].carry(NTOK)
+        wc = sb.window[L]
+        if guard is not None:
+            tail = getattr(wc, "_tail", None)
+            d0, n0 = guard.snapshot(), len(spy_log)
+            path = dict(
+                L=L,
+                keep=wc.keep,
+                ring=wc.ring is not None,
+                tail0=None if tail is None else tail[0],
+                tail_keep=tail is not None and tail[1] is wc._keep_buf,
+                pending=getattr(wc, "_pending", None) is not None,
+            )
+        c = wc.carry(NTOK)
+        if guard is not None:
+            d1 = guard.snapshot()
+            path["alive_after_carry"] = sorted(set(d1[tid]) - set(d0[tid]))
+            path["c_addr"] = c.buffer_address() if c.is_allocated() else None
         if MODE != "mock":
             carries[L] = _dev(c, 0, 0).reshape(128, 512).to(torch.bfloat16)
         store.put_carry(L, c, NTOK)
-        if c is not sb.window[L].tables.zero_carry and c.is_allocated():
+        if c is not wc.tables.zero_carry and c.is_allocated():
             ttnn.deallocate(c)
+        if guard is not None:
+            import gc
+
+            gc.collect()
+            d2 = guard.snapshot()
+            path["alive_after_free"] = sorted(set(d2[tid]) - set(d0[tid]))
+            path["c_freed"] = not c.is_allocated()
+            path["deallocs"] = len(spy_log) - n0
+            path["dealloc_kept"] = [
+                x for x in spy_log[n0:] if x[1] and x[2]
+            ]  # (addr, was, still allocated, in _KEEP, in _PINNED)
+            cdiag.append(path)
+            logger.info(f"PSTORE {ID}: carry diag {path}")
     if guard is not None:
+        res["carry_diag"] = cdiag
+        res["pinned"] = sorted(_ccl._PINNED)
         guard.check("carries")
         replay()
         model.sync()
@@ -436,7 +494,10 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     store.bind(USER, None, 0, NTOK)  # (the views read the bound user's pages)
     kvv = PV.KVView(store, max_rows={1: MAXSEQ, 2: MAXSEQ // 2}, step=1024)
     kyv = PV.KeyView(
-        store, lambda t, dim, axis: pccl.all_gather(t, dim, TP_AXIS if axis == 1 else SP_AXIS), max_entries=MAXSEQ, step=2048
+        store,
+        lambda t, dim, axis: pccl.all_gather(t, dim, TP_AXIS if axis == 1 else SP_AXIS),
+        max_entries=MAXSEQ,
+        step=2048,
     )
     views = {}
     for L in sorted(ref):
@@ -544,7 +605,21 @@ def test_p_store_time(mesh_device, device_params, monkeypatch):
     res["trace_safe_boot"] = boot_ts
     # store = the defaults (PONE_STORE_KEY_IDS=static, PONE_STORE_EMB_TILE=1, 64 scatter cores); store_max = scatter on the whole grid;
     # store_old = the key path before (exact key ids uploaded a chunk, RM embedding + to_layout), same boot
-    order = [(n, r_) for r_ in range(reps) for n in ("store", "noexp", "store_max", "store_old", "store_ts", "store_nokeys", "store_nolat", "store_cast", "store_lut")]
+    order = [
+        (n, r_)
+        for r_ in range(reps)
+        for n in (
+            "store",
+            "noexp",
+            "store_max",
+            "store_old",
+            "store_ts",
+            "store_nokeys",
+            "store_nolat",
+            "store_cast",
+            "store_lut",
+        )
+    ]
     order += [(n, r_) for r_ in range(reps) for n in ("store_synced", "noexp_synced")]
     for name0, rep in order:
         name = f"{name0}#{rep}"
@@ -558,9 +633,15 @@ def test_p_store_time(mesh_device, device_params, monkeypatch):
         monkeypatch.setenv("PONE_STORE_EMB_TILE", "0" if name0 == "store_old" else "1")
         # (TRACE_SAFE: the boot's value (DS41_TRACE_SAFE at the state build, its keep buffers allocated then); store_ts flips it)
         flip = {"on": "off", "off": "on"}[boot_ts]
-        monkeypatch.setenv("PONE_STORE_SKIP", {"store_nokeys": "keys", "store_nolat": "latents"}.get(name0, ""))  # (timing split)
-        monkeypatch.setenv("PONE_STORE_LAT_CAST", os.environ.get("PSTORE_CAST", "rm") if name0 == "store_cast" else "off")
-        monkeypatch.setenv("PONE_STORE_LAT_KERNEL", "lut" if name0 == "store_lut" else os.environ.get("PSTORE_LAT_KERNEL", "stock"))
+        monkeypatch.setenv(
+            "PONE_STORE_SKIP", {"store_nokeys": "keys", "store_nolat": "latents"}.get(name0, "")
+        )  # (timing split)
+        monkeypatch.setenv(
+            "PONE_STORE_LAT_CAST", os.environ.get("PSTORE_CAST", "rm") if name0 == "store_cast" else "off"
+        )
+        monkeypatch.setenv(
+            "PONE_STORE_LAT_KERNEL", "lut" if name0 == "store_lut" else os.environ.get("PSTORE_LAT_KERNEL", "stock")
+        )
         monkeypatch.setenv("DS41_TRACE_SAFE", flip if name0 == "store_ts" else boot_ts)
         settings.refresh()
         if name0.startswith("noexp"):
@@ -588,8 +669,22 @@ def test_p_store_time(mesh_device, device_params, monkeypatch):
         res["passes"][name] = tm
         logger.info(f"PSTORE_TIME {name}: {tm}")
     meds = {}
-    for name0 in ("store", "noexp", "store_max", "store_old", "store_ts", "store_nokeys", "store_nolat", "store_cast", "store_lut", "store_synced", "noexp_synced"):
-        got_ = [res["passes"][f"{name0}#{r_}"]["ms_per_chunk"] for r_ in range(reps) if f"{name0}#{r_}" in res["passes"]]
+    for name0 in (
+        "store",
+        "noexp",
+        "store_max",
+        "store_old",
+        "store_ts",
+        "store_nokeys",
+        "store_nolat",
+        "store_cast",
+        "store_lut",
+        "store_synced",
+        "noexp_synced",
+    ):
+        got_ = [
+            res["passes"][f"{name0}#{r_}"]["ms_per_chunk"] for r_ in range(reps) if f"{name0}#{r_}" in res["passes"]
+        ]
         if not got_:
             continue
         v = sorted(got_)
