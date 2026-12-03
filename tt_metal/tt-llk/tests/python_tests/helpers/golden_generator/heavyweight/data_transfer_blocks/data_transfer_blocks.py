@@ -19,6 +19,7 @@ See `README.md` for what each block models and why.
 from typing import FrozenSet, Optional, Tuple, Union
 
 import torch
+from helpers.chip_architecture import ChipArchitecture
 from helpers.format_config import DataFormat
 from helpers.llk_params import (
     DestAccumulation,
@@ -219,14 +220,16 @@ class DataTransferBlocks:
         return self.arch.l1.dest_formats
 
     @property
-    def promotes_outlier_to_32_bit_dest(self) -> bool:
-        """Whether the harness promotes this architecture's outlier combination.
+    def chip_architecture(self) -> ChipArchitecture:
+        """The chip these blocks model.
 
-        An exponent-B input with a Float16 output runs with a 32-bit Dest
-        everywhere except Quasar. The operations layer needs it to resolve
-        ``dest_acc``.
+        The operations layer resolves ``dest_acc`` with the harness's own
+        :func:`helpers.data_format_inference.effective_dest_acc`, which takes
+        an architecture. Reading it from the blocks rather than letting that
+        function fall back to the chip this session targets means a host test
+        driving another architecture's tables gets that architecture's answer.
         """
-        return self.arch.pack.promotes_outlier_to_32_bit_dest
+        return self.arch.l1.arch
 
     def src_format(self, l1_format: DataFormat) -> DataFormat:
         """The src-register storage format the unpacker lands `l1_format` in."""

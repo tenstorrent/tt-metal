@@ -18,6 +18,7 @@ import warnings
 
 import pytest
 import torch
+from helpers.chip_architecture import ChipArchitecture
 from helpers.format_config import DataFormat
 from helpers.golden_generator.heavyweight.data_transfer_blocks import (
     BlackholeDataTransferBlocks,
@@ -56,6 +57,30 @@ def _tile_of(*values):
 
 def _bits(t):
     return t.float().view(torch.int32)
+
+
+# ---------------------------------------------------------------------------
+# Architecture identity
+
+
+def test_the_blocks_name_the_chip_their_pack_promotion_implies():
+    """The chip these blocks model, and the invariant that reading it rests on.
+
+    The operations layer resolves ``dest_acc`` with ``effective_dest_acc``,
+    which promotes the outlier combination on every architecture but Quasar,
+    while :meth:`Pack.check_outlier_promotion` keeps its own flag. The two
+    agree only while every non-Quasar architecture sets that flag, so pin it
+    here rather than meeting the disagreement as golden arithmetic.
+    """
+    for blocks, chip in (
+        (QUASAR, ChipArchitecture.QUASAR),
+        (WORMHOLE, ChipArchitecture.WORMHOLE),
+        (BLACKHOLE, ChipArchitecture.BLACKHOLE),
+    ):
+        assert blocks.chip_architecture == chip
+        assert blocks.arch.pack.promotes_outlier_to_32_bit_dest == (
+            chip != ChipArchitecture.QUASAR
+        )
 
 
 # ---------------------------------------------------------------------------

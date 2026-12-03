@@ -100,6 +100,7 @@ per fidelity phase, which only Quasar models here.
 | `dest_to_l1(dest_values, l1_format, dest_format, *, relu_type, relu_threshold, edge_mask, stoch_rnd, **geometry)` | The T2 pack, mirroring `l1_to_srcA`. |
 | `pack_to_l1` and `unpack_from_l1` | L1 access, format-checked against the architecture. |
 | `supports(l1_format)` and `supported_dest_formats` | What this architecture can read, and what it can hold in Dest. |
+| `chip_architecture` | Which chip these blocks model. The operations layer passes it to the harness's `effective_dest_acc` so the promotion follows the golden's architecture rather than the one the session targets. |
 | `fpu_*` (seven methods) | Not transfers. These are what the FPU **computes**, and how its multiplier behaves. They are forwarded one at a time so an operation never holds the unit. See [The FPU computes](#the-fpu-computes). |
 
 `src_format` on the unpack blocks overrides the storage format the unpacker
@@ -774,7 +775,7 @@ what an exponent-B input resolves to without accumulation.
 Model it as written and the golden runs bf16 against a device running fp32. That
 is a real precision gap, and it arrives as an arithmetic disagreement rather
 than a wiring mistake. See `promotes_outlier_to_32_bit_dest` in
-[The blocks](#the-blocks).
+[Where an architecture plugs in](#where-an-architecture-plugs-in).
 
 ## `UnmodelledHardwareWarning`
 
