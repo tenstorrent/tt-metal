@@ -198,8 +198,7 @@ SPARSE_STAGE void produce_k_chunk(uint32_t rows) {
                     UNPACK(get_local_cb_interface(cb::k_rope_rm).fifo_rd_ptr =
                                get_local_cb_interface(cb::k_rm).fifo_rd_ptr + slab * rope_slab_units +
                                rope_offset_16b;);
-                    tilize_slab_strided<cb::k_rope_rm, k>(
-                        rope_tiles, 0, vd_tiles * k_tiles + row_tile + slab, k_tiles);
+                    tilize_slab_strided<cb::k_rope_rm, k>(rope_tiles, 0, vd_tiles * k_tiles + row_tile + slab, k_tiles);
                 }
                 UNPACK(get_local_cb_interface(cb::k_rope_rm).fifo_rd_ptr =
                            get_local_cb_interface(cb::k_rm).fifo_rd_ptr;);
@@ -207,52 +206,54 @@ SPARSE_STAGE void produce_k_chunk(uint32_t rows) {
                 CircularBuffer(cb::k_rm).pop_front(dq_slab_group * tt::constants::TILE_HEIGHT);
             }
         } else {
-        for (uint32_t row_tile = 0; row_tile < rows; ++row_tile) {
-            CircularBuffer(cb::k_rm).wait_front(tt::constants::TILE_HEIGHT);
-            CircularBuffer(cb::k_scale).wait_front(scale_blocks);
-            {
-                // Two passes: tilize the FP8 latent (BF16, exact), then multiply by the FP32 row scales.
-                reconfig_data_format_srca(cb::k_rm);
-                pack_reconfig_data_format(cb::k_latent);
-                tilize_init(cb::k_rm, latent_physical_ct, cb::k_latent);
-                CircularBuffer(cb::k_latent).reserve_back(vd_tiles);
-                tilize_slab_strided<cb::k_rm, cb::k_latent>(vd_tiles, 0, 0, 1);
-                CircularBuffer(cb::k_latent).push_back(vd_tiles);
-                tilize_uninit(cb::k_rm, cb::k_latent);
-                CircularBuffer(cb::k_latent).wait_front(vd_tiles);
-                reconfig_data_format(cb::k_latent, cb::k_scale);
-                pack_reconfig_data_format(k);
-                mul_bcast_cols_init(cb::k_latent, cb::k_scale);
-                for (uint32_t block = 0; block < scale_blocks; ++block) {
-                    for (uint32_t tile = 0; tile < tiles_per_scale_block; ++tile) {
-                        const uint32_t col = block * tiles_per_scale_block + tile;
-                        tile_regs_acquire();
-                        mul_tiles_bcast_cols(cb::k_latent, cb::k_scale, col, block, 0);
-                        tile_regs_commit();
-                        tile_regs_wait();
-                        pack_tile<true>(0, k, col * k_tiles + row_tile);
-                        tile_regs_release();
+            for (uint32_t row_tile = 0; row_tile < rows; ++row_tile) {
+                CircularBuffer(cb::k_rm).wait_front(tt::constants::TILE_HEIGHT);
+                CircularBuffer(cb::k_scale).wait_front(scale_blocks);
+                {
+                    // Two passes: tilize the FP8 latent (BF16, exact), then multiply by the FP32 row scales.
+                    reconfig_data_format_srca(cb::k_rm);
+                    pack_reconfig_data_format(cb::k_latent);
+                    tilize_init(cb::k_rm, latent_physical_ct, cb::k_latent);
+                    CircularBuffer(cb::k_latent).reserve_back(vd_tiles);
+                    tilize_slab_strided<cb::k_rm, cb::k_latent>(vd_tiles, 0, 0, 1);
+                    CircularBuffer(cb::k_latent).push_back(vd_tiles);
+                    tilize_uninit(cb::k_rm, cb::k_latent);
+                    CircularBuffer(cb::k_latent).wait_front(vd_tiles);
+                    reconfig_data_format(cb::k_latent, cb::k_scale);
+                    pack_reconfig_data_format(k);
+                    mul_bcast_cols_init(cb::k_latent, cb::k_scale);
+                    for (uint32_t block = 0; block < scale_blocks; ++block) {
+                        for (uint32_t tile = 0; tile < tiles_per_scale_block; ++tile) {
+                            const uint32_t col = block * tiles_per_scale_block + tile;
+                            tile_regs_acquire();
+                            mul_tiles_bcast_cols(cb::k_latent, cb::k_scale, col, block, 0);
+                            tile_regs_commit();
+                            tile_regs_wait();
+                            pack_tile<true>(0, k, col * k_tiles + row_tile);
+                            tile_regs_release();
+                        }
                     }
+                    CircularBuffer(cb::k_latent).pop_front(vd_tiles);
                 }
-                CircularBuffer(cb::k_latent).pop_front(vd_tiles);
+                CircularBuffer(cb::k_scale).pop_front(scale_blocks);
+                // cb::k_rope_rm is a format-only BF16 view of the packed slab: its UNPACK read pointer follows the
+                // owner.
+                UNPACK(get_local_cb_interface(cb::k_rope_rm).fifo_rd_ptr =
+                           get_local_cb_interface(cb::k_rm).fifo_rd_ptr;);
+                reconfig_data_format_srca(cb::k_rope_rm);
+                pack_reconfig_data_format(k);
+                tilize_init(cb::k_rope_rm, rope_physical_ct, k);
+                uint32_t saved_rd_ptr = 0;
+                UNPACK({
+                    auto& iface = get_local_cb_interface(cb::k_rope_rm);
+                    saved_rd_ptr = iface.fifo_rd_ptr;
+                    iface.fifo_rd_ptr = saved_rd_ptr + rope_offset_16b;
+                });
+                tilize_slab_strided<cb::k_rope_rm, k>(rope_tiles, 0, vd_tiles * k_tiles + row_tile, k_tiles);
+                UNPACK(get_local_cb_interface(cb::k_rope_rm).fifo_rd_ptr = saved_rd_ptr;);
+                tilize_uninit(cb::k_rope_rm, k);
+                CircularBuffer(cb::k_rm).pop_front(tt::constants::TILE_HEIGHT);
             }
-            CircularBuffer(cb::k_scale).pop_front(scale_blocks);
-            // cb::k_rope_rm is a format-only BF16 view of the packed slab: its UNPACK read pointer follows the owner.
-            UNPACK(get_local_cb_interface(cb::k_rope_rm).fifo_rd_ptr = get_local_cb_interface(cb::k_rm).fifo_rd_ptr;);
-            reconfig_data_format_srca(cb::k_rope_rm);
-            pack_reconfig_data_format(k);
-            tilize_init(cb::k_rope_rm, rope_physical_ct, k);
-            uint32_t saved_rd_ptr = 0;
-            UNPACK({
-                auto& iface = get_local_cb_interface(cb::k_rope_rm);
-                saved_rd_ptr = iface.fifo_rd_ptr;
-                iface.fifo_rd_ptr = saved_rd_ptr + rope_offset_16b;
-            });
-            tilize_slab_strided<cb::k_rope_rm, k>(rope_tiles, 0, vd_tiles * k_tiles + row_tile, k_tiles);
-            UNPACK(get_local_cb_interface(cb::k_rope_rm).fifo_rd_ptr = saved_rd_ptr;);
-            tilize_uninit(cb::k_rope_rm, k);
-            CircularBuffer(cb::k_rm).pop_front(tt::constants::TILE_HEIGHT);
-        }
         }
     } else {
         // BF16 or FP8 rows, d_tiles wide (a step-staged short step's zero rows too).
