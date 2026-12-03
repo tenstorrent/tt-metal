@@ -1,6 +1,6 @@
 # Task #1239 notes (Sulphur 3 at 50 steps: the tip's seven-off against job 142 and tt-metal main)
 
-Checkpoint 08:25 PST 12-03 (run 4522). Read this first at a wake; do not redo steps 0 to 2.
+Checkpoint 08:22 PST 12-03 (run 4522). Read this first at a wake; do not redo steps 0 to 2.
 
 ## Where things are
 - Output folder: `/home/smarton/fasth3/private/sulphur3/tip-vs-main/` (RULE-TVM.txt, never rewrite it;
@@ -28,7 +28,7 @@ Checkpoint 08:25 PST 12-03 (run 4522). Read this first at a wake; do not redo st
 - It runs chain A (label s3.de, plan ex4s-10-f49-de-s44, at most 2 jobs), then chain M (s3.lm, ex4s-10-f49-lm-s44) with
   the jobs left of 3. Chain M is skipped if chain A never got a job in.
 - The submit waits on disk room: blx04-submit.sh exits 75 while the leaf is not built and /home has under 372 GiB free
-  (306 GiB at 08:18 PST). chain_job retries every 60 s, 360 times (about 6 h), then chain A ends rc 11.
+  (306 GiB at 08:18 PST, 368 GiB at 08:21 PST: the figure moves with other tasks' files). chain_job retries every 60 s, 360 times (about 6 h), then chain A ends rc 11.
 - Probe: `bash tt-project/t1239/probe1239.sh go1239` (exit 1 while it runs, 0 once it ended).
 
 ## What each result means
