@@ -79,6 +79,11 @@ def composed_flags(environ=None):
             "1",
             "first token / logits read non-blocking behind the head, one wait at the step's end",
         ),
+        (
+            "PONE_STORE_CARRY_SRC",
+            "auto",
+            "final carries from the store: snapshot page copy at n % 64 == 0, else the mesh select",
+        ),
         ("DSV41_PONE_SIZES", "5120", "Phase A: P runs its 5120 geometry only (pad rows masked)"),
         ("BRINGUP_CHUNK", "5120", "P's chunk"),
     ]
@@ -144,6 +149,10 @@ def check_env(environ=None, layers=None):
             bad.append(f"{name}={env.get(name)!r} (needs {want})")
     if env.get("DS41_ROPE_SRC") == "rel7" and env.get("DSV41_ROPE_SHARD", "1") != "0":
         bad.append("DS41_ROPE_SRC=rel7 needs DSV41_ROPE_SHARD=0")
+    if env.get("PONE_STORE_CARRY_SRC") == "ring":
+        bad.append(
+            "PONE_STORE_CARRY_SRC=ring builds programs per cap pattern on the request path, after rel7's captures (F-S10)"
+        )
     if env.get("DSV41_APC_PAGED", "0") == "1" and env.get("DSV41_PONE_APC", "0") != "1":
         bad.append("DSV41_APC_PAGED=1 needs DSV41_PONE_APC=1 (rel7's PagedApc commits rel7's prefill state)")
     if bad:
@@ -155,27 +164,12 @@ def check_env(environ=None, layers=None):
 
 
 def ring_select_ids(ring, n, chips):
-    """int64 [128]: for carry row i (position p = n - 128 + i) the row of the mesh-gathered ring ([chips x 192, 512], chip-linear)
-    holding p: owner x 192 + p % 192 (owner None = every chip holds it: chip 0's copy); 0 for p < 0 (put_carry skips those rows).
-    ``ring``: P's WindowRing bookkeeping (pos / vend / own per 32-row block). Raises when the ring does not hold [max(0, n - 128), n).
+    """int64 [128]: carry row i (position p = n - 128 + i) -> its row of the mesh-gathered ring (owner x 192 + p % 192). The store's
+    ``store_api.ring_select_ids`` (F-W1, moved there with the carry path, ssinghal/pone-store 94bb72edbf3); kept here for the wire's G0.
     """
-    n = int(n)
-    lo = max(0, n - WINDOW)
-    a = lo // 32 * 32
-    if n > 0 and not ring.holds(a, n):
-        blocks = [(j, ring.pos[j], ring.vend[j], ring.own[j]) for j in range(len(ring.pos))]
-        raise ValueError(f"pone wire: the ring does not hold positions [{a}, {n}) (blocks {blocks})")
-    out = torch.zeros(WINDOW, dtype=torch.long)
-    nb = len(ring.pos)
-    for i in range(WINDOW):
-        p = n - WINDOW + i
-        if p < 0:
-            continue
-        o = ring.own[(p // 32) % nb]
-        c = 0 if o is None else int(o)
-        assert 0 <= c < chips, (c, chips)
-        out[i] = c * RING + p % RING
-    return out
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+    return store_api.ring_select_ids(ring, n, chips)
 
 
 def zone_flag(lo, hi, total, R, start=0, chunk=5120):
@@ -221,7 +215,9 @@ class PoneBackend:
     (tests inject one).
     """
 
-    def __init__(self, m, p, store, tail, *, slots=1, R=None, log=print, tt=None, payload=None, engram=None):
+    def __init__(
+        self, m, p, store, tail, *, slots=1, R=None, log=print, tt=None, payload=None, engram=None, carry=None
+    ):
         if tt is None:
             import ttnn as tt
         self.tt, self.m, self.p, self.store, self.tail, self.log = tt, m, p, store, tail, log
@@ -247,18 +243,10 @@ class PoneBackend:
         self.engram = (os.environ.get("PONE_WIRE_ENGRAM", "1") == "1") if engram is None else bool(engram)
         rows, cols = (int(v) for v in tuple(self.md.shape))
         self.chips = rows * cols
-        # the ring select's persistent id table (replicated; refreshed by h2d when the owners change: one program for every n)
-        self.sel_ids = tt.from_torch(
-            torch.zeros(1, WINDOW, dtype=torch.int32),
-            dtype=tt.uint32,
-            layout=tt.ROW_MAJOR_LAYOUT,
-            device=self.md,
-            memory_config=tt.DRAM_MEMORY_CONFIG,
-            mesh_mapper=tt.ReplicateTensorToMesh(self.md),
-        )
-        self._sel_cur = None
+        # the request's final carries: the store's (store_api.final_carry, PONE_STORE_CARRY_SRC; tests pass a stand-in)
+        self._final_carry = carry
         self.stats = dict(
-            requests=0, chunks=0, zone_chunks=0, carries=0, aborts=0, sel_h2d=0, host_ms_chunk=0.0, host_ms_final=0.0,
+            requests=0, chunks=0, zone_chunks=0, carries=0, aborts=0, host_ms_chunk=0.0, host_ms_final=0.0,
             inflight_wait_ms=0.0, first_wait_ms=0.0,
         )  # fmt: skip
 
@@ -403,31 +391,6 @@ class PoneBackend:
             row = torch.where(m, torch.full_like(row, int(st.DEAD)), row)
         st.cache[u, lo:hi] = row
 
-    def _ring_rows(self, wc, n):
-        """layer ``wc``'s window rows of positions [n - 128, n): [1, 1, 128, 512] bf16 ROW_MAJOR on every chip (module docstring)"""
-        tt = self.tt
-        ring = wc.ring
-        sel = ring_select_ids(ring, n, self.chips)
-        key = tuple(int(v) for v in sel)
-        if key != self._sel_cur:
-            host = tt.from_torch(
-                sel.reshape(1, WINDOW).to(torch.int32),
-                dtype=tt.uint32,
-                layout=tt.ROW_MAJOR_LAYOUT,
-                mesh_mapper=tt.ReplicateTensorToMesh(self.md),
-            )
-            tt.copy_host_to_device_tensor(host, self.sel_ids)
-            self._sel_cur = key
-            self.stats["sel_h2d"] += 1
-        tl = tt.to_layout(ring.t, tt.TILE_LAYOUT, memory_config=tt.DRAM_MEMORY_CONFIG)
-        g = wc._gather_all(tl)  # [1, 1, chips x 192, 512] TILE, chip-linear
-        rm = tt.to_layout(g, tt.ROW_MAJOR_LAYOUT, memory_config=tt.DRAM_MEMORY_CONFIG)
-        table = tt.reshape(rm, [self.chips * RING, int(ring.t.shape[-1])])
-        rows = tt.embedding(self.sel_ids, table, layout=tt.ROW_MAJOR_LAYOUT)  # [1, 128, 512]
-        out = tt.reshape(rows, [1, 1, WINDOW, int(ring.t.shape[-1])])
-        self._free(tl, g, rm, table, rows, keep=(out, ring.t))
-        return out
-
     def _free(self, *ts, keep=()):
         """free each distinct buffer once, never one of ``keep`` (a reshape / layout no-op may alias its input)"""
         kept = {k.buffer_address() for k in keep if k is not None and k.is_allocated()}
@@ -441,16 +404,36 @@ class PoneBackend:
             self.tt.deallocate(t)
 
     def carries(self, u, r):
-        """every built layer's window rows [n - 128, n) -> rel7's rings of user u (the store's put_carry: ring slots p % R, the rest zeroed)"""
+        """every built layer's window rows [n - 128, n) -> rel7's rings of user u (the store's put_carry: ring slots p % R, the rest zeroed).
+        The rows come from the store's ``final_carry`` (ssinghal/pone-store 94bb72edbf3, PONE_STORE_CARRY_SRC, composed auto): the served
+        snapshot by one page copy when it holds exactly [n - 128, n) (n a multiple of 64), else the ring gathered over the mesh + one select
+        through the store's persistent id table (exact for any n, F-W1). Fixed shapes either way: warmed by ``warm``'s requests (17,920 and
+        2,560 end on a block, 6,000 does not)."""
+        from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+        fc = self._final_carry or store_api.final_carry
+        src = store_api.carry_source()
         st = self.p.runtime.state(self.p.kv, r.slot)
         n = r.total
         for L in self.p.runtime.layer_ids:
-            rows = self._ring_rows(st.window[L], n)
+            wc = st.window[L]
+            rows, order, owned = fc(wc, n, self.store, src)
             try:
-                self.store.put_carry(int(L), rows, n, order="natural")
+                self.store.put_carry(int(L), rows, n, order=order)
             finally:
-                self._free(rows)
+                if owned:
+                    self._free_carry(wc, rows)
             self.stats["carries"] += 1
+            self.stats[f"carry_{order}"] = self.stats.get(f"carry_{order}", 0) + 1
+
+    def _free_carry(self, wc, rows):
+        """free a carry the caller owns unless it aliases the window cache's own buffers (the ring path's shared zero carry or a full-range
+        slice of its kept tail; p7_inproc._free_carry's rule)"""
+        own = [getattr(getattr(wc, "tables", None), "zero_carry", None), getattr(getattr(wc, "ring", None), "t", None)]
+        tail = getattr(wc, "_tail", None)
+        if tail is not None:
+            own.append(tail[1])
+        self._free(rows, keep=tuple(x for x in own if x is not None))
 
     def _final(self, u, r, want_logits):
         """after the request's last chunk: rings, first token / taps / prev_cs (the tail), the store's finish; the slot is free again"""
@@ -564,7 +547,6 @@ class PoneBackend:
             self.tt.synchronize_device(self.md)
         finally:
             self.engram = eng
-            self._sel_cur = None
         return time.perf_counter() - t0
 
 

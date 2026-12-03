@@ -386,8 +386,32 @@ def mk(ft=None, nl=NL, owner=own_owner, defer=False):
     def payload(ids, lo, hi):
         return ft.from_torch(torch.as_tensor(ids[lo:hi]), device=_MD())
 
-    be = PW.PoneBackend(m, p, st, tl, tt=ft, payload=payload, log=lambda s: None)
+    be = PW.PoneBackend(m, p, st, tl, tt=ft, payload=payload, log=lambda s: None, carry=fake_select_carry(ft))
     return ft, m, p, st, tl, be
+
+
+def fake_select_carry(ft):
+    """store_api.select_carry's algorithm on the fakes (the store's own G0 checks the real one against the ring at any n): the ring
+    gathered over the mesh, ONE embedding through a persistent id table built from store_api.ring_select_ids. -> final_carry's
+    (rows, "natural", owned=True)"""
+    sel_t = ft.from_torch(torch.zeros(1, 128, dtype=torch.int32), device=_MD())
+
+    def carry(wc, n, store, src):
+        sel = PW.ring_select_ids(wc.ring, n, CHIPS)
+        ft.copy_host_to_device_tensor(ft.from_torch(sel.reshape(1, 128).to(torch.int32)), sel_t)
+        tl = ft.to_layout(wc.ring.t, ft.TILE_LAYOUT)
+        g = wc._gather_all(tl)
+        rm = ft.to_layout(g, ft.ROW_MAJOR_LAYOUT)
+        table = ft.reshape(rm, [CHIPS * 192, int(wc.ring.t.shape[-1])])
+        rows = ft.embedding(sel_t, table, layout=ft.ROW_MAJOR_LAYOUT)
+        out = ft.reshape(rows, [1, 1, 128, int(wc.ring.t.shape[-1])])
+        for t in (tl, g, rm, rows):  # (each distinct buffer once: reshapes alias)
+            if t.is_allocated() and t.buf["uid"] != out.buf["uid"]:
+                ft.deallocate(t)
+        return out, "natural", True
+
+    carry.sel_t = sel_t
+    return carry
 
 
 def toks(seed, n):
@@ -431,6 +455,8 @@ def test_compose_env_off_and_on(env):
         and e["P7_P_LAYERS"] == "40"
         and e["DSV41_PONE_SIZES"] == "5120"
         and e["BRINGUP_HF"] == "/ckpt"
+        and e["PONE_STORE_CARRY_SRC"] == "auto"
+        and e["DSV41_PONE_DEFER_READ"] == "1"
     )
     assert e["DS41_HISTORY_GATHER"] == "full" and "DS41_HISTORY_GATHER" not in got  # (an explicit value wins)
     assert PW.check_env(e)
@@ -460,6 +486,7 @@ def test_compose_env_off_and_on(env):
         {"DS41_TRACE_SAFE": "off"},
         {"DS41_ROPE_SRC": "rel7", "DSV41_ROPE_SHARD": "1"},
         {"DSV41_APC_PAGED": "1", "DSV41_PONE_APC": "0"},
+        {"PONE_STORE_CARRY_SRC": "ring"},
     ],
 )
 def test_check_env_refuses_contradictions(env, expect_error, bad):
@@ -621,6 +648,53 @@ def test_deferred_read_pending_at_abort_is_waited_and_freed(env):
     assert tl.pending and tl.pending[0].waits == 0
     assert pp.abort(u) == "FINAL"
     assert tl.pending[0].waits == 1 and not be.done
+    assert set(ft.live) == base, f"leaked {sorted(set(ft.live) - base)}"
+
+
+def test_carries_go_through_the_stores_final_carry(env, monkeypatch):
+    """default (no stand-in): every layer's carry is store_api.final_carry(wc, n, store, carry_source()); a store-owned buffer
+    (snapshot order, owned False) is handed to put_carry and never freed, an owned one (natural order) is freed after put_carry
+    """
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api as SA
+
+    ft, m, p, st, tl, be = mk()
+    be._final_carry = None
+    fsc = fake_select_carry(ft)
+    keep = ft.from_torch(torch.zeros(1, 1, 128, W), device=_MD())  # (the store's carry_buf)
+    base = set(ft.live)
+    calls = []
+
+    def final_carry(wc, n, store, src):
+        calls.append((n, store is st, src))
+        if n % 64 == 0:
+            return keep, "snapshot", False
+        rows, _, owned = fsc(wc, n, store, "auto")
+        return rows, "natural", owned
+
+    monkeypatch.setattr(SA, "final_carry", final_carry)
+    monkeypatch.setenv("DS41_STORE", "paged")
+    monkeypatch.delenv("PONE_STORE_CARRY_SRC", raising=False)
+    orders = []
+    put = st.put_carry
+
+    def put_carry(L, rows, end, order="natural"):
+        orders.append(order)
+        if order == "natural":
+            return put(L, rows, end, order)
+        assert rows is keep and rows.is_allocated()
+
+    st.put_carry = put_carry
+    pp = pp_of(be)
+    for k, n in enumerate((2 * CH + 64 * 3, 2 * CH + 77)):  # (one request ends on a block, one does not)
+        calls.clear()
+        orders.clear()
+        serve(pp, k, f"c{k}", toks(k, n))
+        assert calls == [(n, True, "auto")] * NL
+        assert orders == (["snapshot"] if n % 64 == 0 else ["natural"]) * NL
+    assert keep.is_allocated()
+    assert be.stats["carry_snapshot"] == NL and be.stats["carry_natural"] == NL
+    for u in (0, 1):
+        pp.abort(u)
     assert set(ft.live) == base, f"leaked {sorted(set(ft.live) - base)}"
 
 
