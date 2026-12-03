@@ -108,13 +108,13 @@ def embedding(mesh_device, table, shard_vocab_on_sp):
     )
 
 
-def device_tokens(mesh_device, tokens):
+def device_tokens(mesh_device, tokens, on_device=True):
     return ttnn.from_torch(
         tokens.reshape(1, 1, -1),
-        device=mesh_device,
+        device=mesh_device if on_device else None,
         dtype=ttnn.uint32,
         layout=ttnn.ROW_MAJOR_LAYOUT,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG if on_device else None,
         mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=(2, None)),
     )
 
@@ -333,8 +333,8 @@ def test_full_size_tables_refill_in_place(mesh_device, device_params):
 @parametrize_mesh_with_fabric(mesh_shapes=[(1, 1), (2, 4), (8, 4)], linear_fabric=True)
 @pytest.mark.parametrize("shard_vocab_on_sp", [True, False], ids=["vocab_sharded_2d", "by_position_1d"])
 def test_fixed_height_buffers_stay_put(mesh_device, device_params, shard_vocab_on_sp):
-    """With fixed_height, a whole-chunk image, a small one and none (twice) refill the same table, lookup and is_img,
-    as a captured splice needs, and each forward gets only its own image rows."""
+    """With fixed_height, a whole-chunk image, a small one and none (twice) refill the same table, lookup and is_img
+    between replays of one captured embedding and splice, and each replay gets only its own image rows."""
     mesh_shape = tuple(mesh_device.shape)
     sp = mesh_shape[0]
     torch.manual_seed(0)
@@ -354,24 +354,33 @@ def test_fixed_height_buffers_stay_put(mesh_device, device_params, shard_vocab_o
     )
     addresses = lambda: [t.buffer_address() for t in (buffers.table, buffers.lookup, buffers.is_img)]
     before = addresses()
+    tokens_dev = device_tokens(mesh_device, torch.zeros(CHUNK, dtype=torch.int32))
+    forward = lambda: ttnn.unsqueeze_to_4D(emb.forward(tokens_dev, media_fn=lambda: buffers))
+    ttnn.deallocate(forward())
+    trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    x = forward()
+    ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+    programs = mesh_device.num_program_cache_entries()
     for images in ([(0, CHUNK)], [(10, 5)], [], []):
         refs = [MediaRef(0, s, s + n, bytes([i + 1]) * 32) for i, (s, n) in enumerate(images)]
         embs = {r.media_key: torch.randn(r.num_tokens, HIDDEN).to(torch.bfloat16) for r in refs}
         rows_of = lambda r: embs[r.media_key].view(torch.int16).numpy()
         buffers.refill(plan_media_splice(refs, chunks, rows_of, sp, CHUNK // sp, by_position=not shard_vocab_on_sp))
         tokens = torch.randint(0, VOCAB, (CHUNK,), dtype=torch.int32)
+        ttnn.copy_host_to_device_tensor(device_tokens(mesh_device, tokens, on_device=False), tokens_dev)
         want = F.embedding(tokens.long(), table)
         for r in refs:
             want[r.start_pos : r.end_pos] = embs[r.media_key]
 
-        x = emb.forward(device_tokens(mesh_device, tokens), media_fn=lambda: buffers)
-        if len(x.shape) == 3:
-            x = ttnn.unsqueeze_to_4D(x)
+        ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=False)
+        ttnn.synchronize_device(mesh_device)
         got = ttnn.to_torch(
             x, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, mesh_shape=mesh_shape, dims=(2, 3))
         ).reshape(CHUNK, -1)[:, :HIDDEN]
         assert torch.equal(got, want), f"images {images}"
-        assert addresses() == before, "a refill moved a buffer a captured splice reads"
+        assert addresses() == before, "a refill moved a buffer the captured splice reads"
+    assert mesh_device.num_program_cache_entries() == programs, "a refill or replay compiled a program"
+    ttnn.release_trace(mesh_device, trace_id)
 
 
 @pytest.mark.parametrize("shard_vocab_on_sp", [True, False], ids=["vocab_sharded_2d", "by_position_1d"])
