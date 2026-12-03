@@ -65,6 +65,7 @@ import torch
 
 import ttnn
 
+from . import tail_api  # (pone Ph3)
 from . import ccl, cores, history_gather, host_alloc, index_keys, store_api
 from . import mm_configs as mm
 from .ccl import dealloc
@@ -943,6 +944,7 @@ class TtCompressor:
         self.k_norm = TtDistributedRmsNorm(mesh, w["k_norm"].float()[permk], cfg.eps, split=False, dtype=kdt)
         self.glue_partial = indexer_glue() and settings.get("HC_TP_SUM") == "gather_add"  # P.16 (tt/ccl.tp_sum)
         self.pool_site = None  # TINY_KERNELS (P.24): pair_pool's load-time output site (tt/host_alloc.reserve_forks)
+        self.layer = None  # (pone Ph3: the KV source's layer id, set by the block; tail_api.proj_rows)
 
     def _mm(self, a: ttnn.Tensor, b: ttnn.Tensor, dtype=ttnn.float32) -> ttnn.Tensor:
         return mm.linear(a, b, site="compressor", dtype=dtype, compute_kernel_config=self.ckc, memory_config=DRAM)
@@ -1007,6 +1009,8 @@ class TtCompressor:
             part = self._mm(x, self.proj_w, dtype=pdt)
             p = tp_sum(self.mesh, part)
             dealloc(part)
+        if tail_api._sink is not None:  # pone Ph3: prev_cs = the projection row of the prompt's last token
+            tail_api.proj_rows(self.layer, p, start)
         if r > 1:
             pooled = self._pool(p)
             dealloc(p)

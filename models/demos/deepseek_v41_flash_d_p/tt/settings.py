@@ -1491,6 +1491,38 @@ TABLE = {
         "its traces between P's chunks: a buffer allocated after a capture and alive at a replay can be overwritten by it. "
         "Values are rebuilt from persistent state: bit-identical. off = the path before",
     ),
+    "DENSE_SRC": Setting(
+        "own",
+        ("own", "rel7"),
+        "pone Ph3 (relpf/pone/PLAN.md, track tail; default own until Phase 6): where the attention projections wq_b / "
+        "wo_a / wo_b of the layers in DENSE_SRC_LAYERS come from (tt/weight_source.py). own = P's own upload (the path "
+        "before, bit-identical). rel7 = rel7's resident decode tensors in the same process (identical column shards, "
+        "audit_share F4): those layers run P's TP projection path (ATTN_SP32_PROJ off for them only) with one zero "
+        "head in front of wo_a's input (rel7's wo_a has 512 zero rows first)",
+    ),
+    "DENSE_SRC_LAYERS": Setting(
+        "21-39",
+        None,
+        "pone Ph3: the layers DENSE_SRC applies to ('21-39', '0-39', '21,22', ...)",
+    ),
+    "EXPERTS_SRC": Setting(
+        "own",
+        ("own", "rel7"),
+        "pone Ph3 / D5 (user 2026-12-03: one shared routed-expert copy, rel7's ring-40 layout re-quantized d_mse): "
+        "own = P's laid-out copy (the path before). rel7 = the layers in EXPERTS_SRC_LAYERS read rel7's decode expert "
+        "weights in place, P loads none of its own (consumer: share track; refused at load until it lands)",
+    ),
+    "EXPERTS_SRC_LAYERS": Setting(
+        "0-39",
+        None,
+        "pone Ph3 / D5: the layers EXPERTS_SRC applies to",
+    ),
+    "ROPE_SRC": Setting(
+        "own",
+        ("own", "rel7"),
+        "pone Ph3 (audit_share S5): own = P's RoPE tables. rel7 = rel7's CompactRope tables (bit-identical values, "
+        "ROPE_SHARD=0 only): TODO, refused until the consumer lands",
+    ),
     "WINDOW_RING_CORES": Setting(
         8,
         None,
