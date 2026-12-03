@@ -16,7 +16,7 @@ RING = 192  # tt/attention.RING (the window ring's rows)
 
 
 def ring_host(rows, p0):
-    """tt/attention.TtWindowCache.ring_host's arrangement (the oracle for the bulk restore's window pieces)."""
+    """tt/attention.TtWindowCache.ring_upload_rows' arrangement (the oracle for the bulk restore's window pieces)."""
     n = rows.shape[0]
     b = -(-(p0 + n) // 32) * 32
     lo, hi = max(p0, b - RING), b
@@ -57,7 +57,7 @@ def build(monkeypatch, budget=64):
 
     monkeypatch.setattr(FakeWindow, "_ring_natural", ring, raising=False)
     monkeypatch.setattr(FakeWindow, "load_host", load, raising=False)
-    monkeypatch.setattr(FakeWindow, "ring_host", staticmethod(ring_host), raising=False)
+    monkeypatch.setattr(FakeWindow, "ring_upload_rows", staticmethod(ring_host), raising=False)
     monkeypatch.setattr(FakeWindow, "truncate", lambda self, pos: None, raising=False)
     st = inner.state(kv.their, 0)
     for c in st.window.values():
@@ -156,3 +156,23 @@ def test_under_budget_computes_without_reporting_reuse(monkeypatch):
     assert rt.host_prefix.store.no_chunks
     assert rt.chunks == {"computed": 2, "restored": 0, "empty": 0}
     assert reports == [(0, 0), (0, 0)] and len(acks) == 80
+
+
+def test_window_cache_methods_are_unique():
+    """CPU guard (DS41F-0183, 12-03 18:38): a method added to tt/attention.py's TtWindowCache / WindowRing under a name the
+    class already defines is silently replaced by the later definition -- the bulk restore's first device check died on
+    exactly that (a static ``ring_host`` shadowed by the reference's ``ring_host(length, window)``; the CPU fakes stub both).
+    The real module needs ttnn, so its source is parsed here instead."""
+    import ast
+
+    src = Path(__file__).resolve().parents[3] / "deepseek_v41_flash_d_p" / "tt" / "attention.py"
+    tree = ast.parse(src.read_text())
+    seen = {}
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name in ("TtWindowCache", "WindowRing"):
+            names = [f.name for f in node.body if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))]
+            dups = sorted({n for n in names if names.count(n) > 1})
+            assert not dups, f"{node.name} defines {dups} more than once"
+            seen[node.name] = names
+    assert set(seen) == {"TtWindowCache", "WindowRing"}
+    assert "ring_upload_rows" in seen["TtWindowCache"] and "ring_host" in seen["TtWindowCache"]

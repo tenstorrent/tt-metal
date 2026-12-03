@@ -1524,7 +1524,7 @@ class TtWindowCache:
 
     # ------------------------------------------------------------------ harness / serving boundary (host)
     @staticmethod
-    def ring_host(rows: torch.Tensor, p0: int) -> torch.Tensor:
+    def ring_upload_rows(rows: torch.Tensor, p0: int) -> torch.Tensor:
         """Host [RING, 512] float32: rows [n, 512] of positions [p0, p0 + n) at their ring rows, zeros elsewhere -- the
         tensor ``load_host`` uploads on the ring path (DS41F-0183 bulk restore: the caller uploads it in one batch)."""
         n = rows.shape[0]
@@ -1537,7 +1537,7 @@ class TtWindowCache:
 
     def load_host(self, rows: torch.Tensor, p0: int, up: ttnn.Tensor | None = None) -> None:
         """Write host rows [n, 512] at positions [p0, p0 + n) (p0 % 32 == 0) through the device write path. ``up``
-        (ring path only; DS41F-0183 bulk restore): the device copy of ``ring_host(rows, p0)`` [1, 1, RING, 512] bf16
+        (ring path only; DS41F-0183 bulk restore): the device copy of ``ring_upload_rows(rows, p0)`` [1, 1, RING, 512] bf16
         ROW_MAJOR on every chip, already uploaded by the caller (consumed here) -- the same bytes this method would upload.
         """
         g = self.geo
@@ -1558,7 +1558,7 @@ class TtWindowCache:
                 j = (q // 32) % ring.BLOCKS
                 ring.pos[j], ring.vend[j] = q, q + m
             if up is None:
-                host = self.ring_host(rows, p0)
+                host = self.ring_upload_rows(rows, p0)
                 up = _upload(self.mesh, host.view(1, 1, RING, self.WIDTH), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
             slice_write(up, ring.t, [0, 0, 0, 0], [1, 1, RING, self.WIDTH], [1, 1, 1, 1])
             dealloc(up)

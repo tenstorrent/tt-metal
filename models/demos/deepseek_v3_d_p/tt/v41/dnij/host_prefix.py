@@ -223,13 +223,14 @@ class HostPrefix:
 
     def _bulk(self, st, parts, nkv, wins, end) -> dict:
         """{piece index: device tensor}: every piece of a record in one batch per row width (module comment). The KV
-        pieces keep their shape; a window piece becomes its ring's ``ring_host`` arrangement [1, 1, RING, 512]."""
+        pieces keep their shape; a window piece becomes its ring's ``ring_upload_rows`` arrangement [1, 1, RING, 512].
+        """
         groups = {}  # width -> [(piece index, host rows [n, width] bf16, device shape)]
         for k, p in enumerate(parts):
             if k < nkv:
                 h, shape = p.reshape(-1, p.shape[-1]), tuple(p.shape)
             else:
-                ring = type(st.window[wins[k - nkv]]).ring_host(p, end - 192)
+                ring = type(st.window[wins[k - nkv]]).ring_upload_rows(p, end - 192)
                 h, shape = ring, (1, 1) + tuple(ring.shape)
             if h.dtype != torch.bfloat16 and not torch.equal(h.to(torch.bfloat16).float(), h.float()):
                 raise ValueError(f"host prefix: piece {k} is not bf16-exact ({h.dtype}); the bulk batch is bf16")
