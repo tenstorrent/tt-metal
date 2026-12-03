@@ -480,8 +480,14 @@ class Magi2Pipeline:
         self.audio_sample_rate = full["sample_rate"]
         cfg = full["model"]["pretransform"]["config"]["decoder"]["config"]
         keys = ("out_channels", "channels", "latent_dim", "c_mults", "strides", "final_tanh")
-        chip = self.mesh_device.create_submesh(ttnn.MeshShape(1, 1))
-        self.mesh_device.quiesce_devices()  # the submesh holds the command queues from here (see encode_prompts)
+        # MAGI2_AUDIO_CHUNKED=1: on the whole mesh, the clip split over the devices in overlapping time windows
+        # (OobleckDecoder.forward_chunked); else on one chip.
+        self.audio_chunked = os.environ.get("MAGI2_AUDIO_CHUNKED", "0") == "1"
+        if self.audio_chunked:
+            chip = self.mesh_device
+        else:
+            chip = self.mesh_device.create_submesh(ttnn.MeshShape(1, 1))
+            self.mesh_device.quiesce_devices()  # the submesh holds the command queues from here (see encode_prompts)
         self.audio_chip = chip
         self.audio_decoder = OobleckDecoder(mesh_device=chip, **{k: cfg[k] for k in keys if k in cfg})
         prefix = "pretransform.model.decoder."
@@ -495,9 +501,14 @@ class Magi2Pipeline:
         from scipy.signal import resample
 
         t0 = time.time()
-        wave = self.audio_decoder(audio_latent[0].T.unsqueeze(0).float())  # (1, 2, A * 2048)
+        lat = audio_latent[0].T.unsqueeze(0).float()
+        if getattr(self, "audio_chunked", False):
+            wave = self.audio_decoder.forward_chunked(lat)  # (1, 2, A * 2048)
+        else:
+            wave = self.audio_decoder(lat)
         audio = wave[0].T.numpy()
-        self.audio_chip.quiesce_devices()
+        if not getattr(self, "audio_chunked", False):
+            self.audio_chip.quiesce_devices()
         self.timings["audio_decode_s"] = time.time() - t0
         t0 = time.time()
         audio = resample(audio, int(audio.shape[0] * 441 / 512)).astype(np.float32)

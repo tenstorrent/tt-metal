@@ -114,18 +114,33 @@ def test_vae_decode_time(mesh_device):
 def test_audio_decode_time(mesh_device):
     """Oobleck on 10 s of audio latent (250 frames): load, first call, warm calls (MAGI2_AUDIO_REPS, default 2)."""
     reps = int(os.environ.get("MAGI2_AUDIO_REPS", 2))
+    # MAGI2_AUDIO_AB=1: first the whole-mesh time-chunked decoder (MAGI2_AUDIO_CHUNKED=1; it must come first: the
+    # one-chip decoder's submesh takes the command queues), then the one-chip default; waveforms compared.
+    modes = ["chunked", "one_chip"] if os.environ.get("MAGI2_AUDIO_AB") == "1" else [
+        "chunked" if os.environ.get("MAGI2_AUDIO_CHUNKED") == "1" else "one_chip"]
     pipe = Magi2Pipeline(mesh_device, _ckpt())
-    t0 = time.time()
-    pipe.load_audio_decoder()
-    load_s = time.time() - t0
     latent = torch.randn(1, AUDIO_FRAMES, 64, generator=torch.Generator().manual_seed(1))
-    runs = []
-    for r in range(reps):
-        audio = pipe.decode_audio(latent)
-        runs.append({"decode_s": pipe.timings["audio_decode_s"], "resample_s": pipe.timings["audio_resample_s"]})
-        logger.info(f"audio decode {r}: {runs[-1]}, samples {audio.shape}")
-    _record("audio", {"latent_frames": AUDIO_FRAMES, "samples": list(audio.shape), "load_s": load_s,
-                      "first": runs[0], "warm": runs[1:]})  # fmt: skip
+    result, waves = {"latent_frames": AUDIO_FRAMES}, {}
+    for mode in modes:
+        os.environ["MAGI2_AUDIO_CHUNKED"] = "1" if mode == "chunked" else "0"
+        pipe.audio_decoder = None
+        t0 = time.time()
+        pipe.load_audio_decoder()
+        load_s = time.time() - t0
+        runs = []
+        for r in range(reps):
+            audio = pipe.decode_audio(latent)
+            runs.append({"decode_s": pipe.timings["audio_decode_s"], "resample_s": pipe.timings["audio_resample_s"]})
+            logger.info(f"audio decode [{mode}] {r}: {runs[-1]}, samples {audio.shape}")
+        waves[mode] = torch.from_numpy(audio).float()
+        result[mode] = {"samples": list(audio.shape), "load_s": load_s, "first": runs[0], "warm": runs[1:]}
+    if len(waves) == 2:
+        a, b = waves["one_chip"].flatten(), waves["chunked"].flatten()
+        result["chunked_vs_one_chip"] = {"pcc": float(torch.corrcoef(torch.stack([a, b]))[0, 1]),
+                                         "max_abs_diff": float((a - b).abs().max()),
+                                         "rel_rmse": float((a - b).pow(2).mean().sqrt() / a.std())}  # fmt: skip
+        logger.info(f"AB AUDIO {result['chunked_vs_one_chip']}")
+    _record("audio", result)
 
 
 @MESH
