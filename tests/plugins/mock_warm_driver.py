@@ -48,9 +48,15 @@ WARM_ARGS = [
 # In the warm process: shorter limits for tests whose time after their ops is validation loops on the mock's
 # zeros (all of test_mpwi's kernels are queued within 5 s; 30 s cost the pool group 22 min for no kernel), ...
 SHORT_TIMEOUTS = {"tests/ttnn/unit_tests/operations/pool/test_mpwi.py": 5}
-# ... and tests left out of the warm: this one runs FinishQueuedBuilds in its body, which then builds everything
-# queued before it, longer on fewer CPUs than any per-test limit allows. Its one kernel builds in the real run.
-NOT_IN_WARM = {"tests/ttnn/unit_tests/base_functionality/test_dry_run.py::test_dry_run_queues_kernel_builds"}
+# ... and tests left out of the warm, by node id without parameters or by file. test_dry_run_queues_kernel_builds runs
+# FinishQueuedBuilds in its body, which then builds everything queued before it, longer on fewer CPUs than any per-test
+# limit allows; its one kernel builds in the real run. The mock warm's and the board snapshot's own tests run pytest or
+# Metal in processes of their own, so the warm gains no kernel from them (on N300 one waited out the 30 s limit).
+NOT_IN_WARM = {
+    "tests/ttnn/unit_tests/base_functionality/test_dry_run.py::test_dry_run_queues_kernel_builds",
+    "tests/ttnn/unit_tests/base_functionality/test_mock_warm.py",
+    "tests/ttnn/unit_tests/base_functionality/test_mock_board_snapshot.py",
+}
 # In the warm process: the file of node ids it runs.
 NODE_IDS = "TT_METAL_MOCK_WARM_NODE_IDS"
 OPEN_FILES = 65536
@@ -181,7 +187,11 @@ def pytest_collection_modifyitems(session, config, items):
         return
     wanted = set(Path(ids_file).read_text().splitlines())
     collected = [item for item in items if item.nodeid in wanted]
-    selected = [item for item in collected if item.nodeid.split("[", 1)[0] not in NOT_IN_WARM]
+    selected = [
+        item
+        for item in collected
+        if item.nodeid.split("[", 1)[0] not in NOT_IN_WARM and item.nodeid.split("::", 1)[0] not in NOT_IN_WARM
+    ]
     deselected = [item for item in items if item not in selected]
     if deselected:
         config.hook.pytest_deselected(items=deselected)
