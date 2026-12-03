@@ -190,10 +190,25 @@ def _low_precision_compare(model, batched_pass) -> dict:
         model.release_trace()
         for m in model.moes():  # the pipeline's routed-expert path (fused unless MAGI2_FUSED_EXPERTS=0)
             m.fused_experts = os.environ.get("MAGI2_FUSED_EXPERTS", "1") == "1"
+        # MAGI2_LP_REF_OLDOPS=1: the lossless reference on the fused op + post_combine_reduce (expert / combine
+        # kernels off for it only; the low-precision configurations then run with them as set)
+        from models.tt_dit.models.transformers.magi2 import transformer_magi2 as tm
+
+        old_ops = os.environ.get("MAGI2_LP_REF_OLDOPS") == "1"
+        saved = (tm.EXPERT_KERNEL["on"], tm.COMBINE_KERNEL["on"])
+        if old_ops:
+            tm.EXPERT_KERNEL["on"] = tm.COMBINE_KERNEL["on"] = False
         batched_pass()
         ref =[tuple(t.clone() for t in o) for o in batched_pass()[1]]
         lossless = [batched_pass()[0] for _ in range(2)]
-        out_all["lossless_batched_cfg_pass_s"] = lossless
+        out_all["lossless_batched_cfg_pass_s" + ("_old_ops" if old_ops else "")] = lossless
+        tm.EXPERT_KERNEL["on"], tm.COMBINE_KERNEL["on"] = saved
+        if old_ops:
+            batched_pass()
+            lossless = [batched_pass()[0] for _ in range(2)]
+            out_all["lossless_batched_cfg_pass_s"] = lossless
+            for m in model.moes():  # the old op's weights (DRAM)
+                m._drop_fused()
         for name, spec in sweep:
             try:
                 model.set_low_precision(**model.low_precision_env(spec))
