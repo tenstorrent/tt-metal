@@ -69,7 +69,8 @@ struct Gemma4SlidingRingSDPAParams {
         uint32_t kv_cache_layer_idx = 0,
         std::optional<uint32_t> sliding_window_size = std::nullopt,
         bool circular_kv_cache = false,
-        ttnn::operations::transformer::SDPAPrecision precision = ttnn::operations::transformer::SDPAPrecision::STANDARD) :
+        ttnn::operations::transformer::SDPAPrecision precision =
+            ttnn::operations::transformer::SDPAPrecision::STANDARD) :
         joint_strategy(std::move(joint_strategy)),
         scale(scale),
         is_causal(is_causal),
