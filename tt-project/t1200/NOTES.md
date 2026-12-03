@@ -470,4 +470,6 @@ Woken when `wait-end.sh` passed (chain b ended 11:13 PST). All renders are done:
 Nothing is left to run. Follow-ups are named in the hand-off, none started.
 - 12:10 PST: corrected one sentence on job 475's log in CONCLUSION.txt, TABLE.txt and here (the log has one
   error-level Op line, 'mesh_partition ... already shards dim 0', that the completed jobs print too; no failed-test
-  line); page rebuilt. Next and last step: result.json in run 4578.
+  line); page rebuilt. Runner guard fixed (runtw1200.sh now reads pytest's summary line only, commit
+  cf2e1459fffb; line 103 in the texts is the line as of commit 96923913561c). cmp1200.py's header points to
+  cmp8_1200.py (commit 6a97dc889321). result.json written in run 4578: the task is finished.
