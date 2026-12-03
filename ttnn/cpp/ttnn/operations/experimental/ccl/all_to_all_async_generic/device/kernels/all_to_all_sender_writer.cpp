@@ -446,12 +446,9 @@ void write_data(
                 noc_obj.async_writes_flushed();
             }
 
-            // a35 (MAGI-2 step-1 NaN): flush = true: the receiving router waits for the data writes' acknowledgements
-            // before the completion semaphore increment, so the receiver cannot finish the op (and the next op read
-            // the output) before the data has landed. With false, the increment may overtake the writes.
             pkt_hdr->to_noc_fused_unicast_write_atomic_inc(
                 NocUnicastAtomicIncFusedCommandHeader(
-                    {dest_addrs[parts_count - 1], output_semaphore_noc_addr_in_pkt, 1, true}),
+                    {dest_addrs[parts_count - 1], output_semaphore_noc_addr_in_pkt, 1, false}),
                 payload_sizes[parts_count - 1]);
             perform_payload_send(*target_connection, l1_read_addr, payload_sizes[parts_count - 1], pkt_hdr);
         } else {
