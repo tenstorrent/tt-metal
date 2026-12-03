@@ -33,9 +33,17 @@ from helpers.golden_generator.heavyweight.data_transfer_blocks.l1_codec import (
     tile_bytes_for,
 )
 from helpers.golden_generator.heavyweight.data_transfer_blocks.storage import (
+    FP32_MANTISSA_BITS,
     to_dest_storage,
+    truncate_mantissa,
 )
-from helpers.llk_params import DestAccumulation, PackerReluType, StochasticRounding
+from helpers.llk_params import (
+    DestAccumulation,
+    MathFidelity,
+    MathOperation,
+    PackerReluType,
+    StochasticRounding,
+)
 
 QUASAR = QuasarDataTransferBlocks()
 WORMHOLE = WormholeDataTransferBlocks()
@@ -46,6 +54,11 @@ ONE_TILE_GEOMETRY = dict(num_faces=4, face_r_dim=16)
 # Two faces of a single row: a 1x32 tile, the smallest shape where BFP's
 # 16-exponent minimum pads the stride beyond the datum count.
 ONE_ROW_TILE_GEOMETRY = dict(num_faces=2, face_r_dim=1)
+
+
+def _arch_id(blocks):
+    """The architecture's name, for a parametrize id."""
+    return blocks.chip_architecture.name.capitalize()
 
 
 def _tile_of(*values):
@@ -876,3 +889,164 @@ def test_the_srcs_slice_layout_follows_the_src_width_not_dest_acc(l1_format):
     ]
     assert read[0].numel() == TILE
     assert torch.equal(read[0].float(), read[1].float())
+
+
+# ---------------------------------------------------------------------------
+# The FPU's per-architecture constants
+#
+# These pin the values, they do not establish them. Whether the split is (4, 6)
+# and the multiplier reaches 9 bits is a hardware question settled by card
+# dumps, and it is recorded in `arch.py` beside each value. What these tests
+# add is that nothing can change one of them silently: before them, swapping
+# the split, widening the multiplier or flipping a tie rule left the whole
+# host suite green, so the constants the package makes its claims about were
+# resting on nothing.
+
+
+def _mantissa_width(sliced, original):
+    """How many mantissa bits of `original` survive in `sliced`."""
+    return next(
+        bits
+        for bits in range(FP32_MANTISSA_BITS + 1)
+        if torch.equal(truncate_mantissa(original, bits), sliced)
+    )
+
+
+#: Every mantissa bit set, so any truncation width shows up as a different value.
+ALL_MANTISSA_BITS = torch.tensor([float.fromhex("0x1.fffffep0")])
+
+
+@pytest.mark.parametrize(
+    "blocks, srcA_bits, srcB_bits",
+    [(QUASAR, 7, 7), (WORMHOLE, 4, 6), (BLACKHOLE, 4, 6)],
+    ids=["Quasar", "Wormhole", "Blackhole"],
+)
+def test_the_multiplier_takes_this_many_mantissa_bits_per_phase(
+    blocks, srcA_bits, srcB_bits
+):
+    """The first phase's window, which is the mantissa split written out.
+
+    Swapping the two numbers is the mutation this catches: `(6, 4)` on
+    Wormhole and Blackhole is as plausible as `(4, 6)` to a reader and gives a
+    different answer on every multiply.
+    """
+    first_A, first_B = blocks.fpu_operand_halves(
+        ALL_MANTISSA_BITS, ALL_MANTISSA_BITS, 0
+    )
+    assert _mantissa_width(first_A, ALL_MANTISSA_BITS) == srcA_bits
+    assert _mantissa_width(first_B, ALL_MANTISSA_BITS) == srcB_bits
+
+
+@pytest.mark.parametrize(
+    "blocks, reach",
+    [(QUASAR, None), (WORMHOLE, 9), (BLACKHOLE, 9)],
+    ids=["Quasar", "Wormhole", "Blackhole"],
+)
+def test_the_multiplier_reaches_this_far_into_srcA(blocks, reach):
+    """srcA is truncated before the split on some architectures, so the bits
+    past the multiplier's reach are missing from *every* phase and no fidelity
+    recovers them. Summing the halves shows what the multiplier ever saw."""
+    halves = [
+        blocks.fpu_operand_halves(ALL_MANTISSA_BITS, ALL_MANTISSA_BITS, phase)[0]
+        for phase in (0, 1)
+    ]
+    seen = halves[0] + halves[1]
+    expected = (
+        ALL_MANTISSA_BITS
+        if reach is None
+        else truncate_mantissa(ALL_MANTISSA_BITS, reach)
+    )
+    assert torch.equal(seen, expected)
+
+
+@pytest.mark.parametrize(
+    "blocks, rounded",
+    [(QUASAR, 1.0), (BLACKHOLE, 1.0 + 2**-7)],
+    ids=["Quasar_to_even", "Blackhole_away"],
+)
+def test_a_16_bit_dest_write_rounds_a_tie_this_way(blocks, rounded):
+    """`BF16_TIE` is an exact half ULP of bf16 above 1.0, whose kept bit is
+    even, so the two rounding modes land on different values. Wormhole is left
+    out on purpose: its rule is unmeasured, and
+    `test_a_pack_that_rounds_an_unmeasured_tie_says_so` covers that it warns
+    rather than picking one."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UnmodelledHardwareWarning)
+        out = blocks.src_to_dest(torch.full((4,), BF16_TIE), DataFormat.Float16_b)
+    assert out[0].item() == rounded
+
+
+# ---------------------------------------------------------------------------
+# The arithmetic itself
+
+
+@pytest.mark.parametrize("blocks", [QUASAR, WORMHOLE, BLACKHOLE], ids=_arch_id)
+def test_elementwise_keeps_its_operands_in_order(blocks):
+    """Subtraction is the only one of the three that is not commutative, so it
+    is the only one where swapping srcA and srcB is invisible to a test that
+    checks the operation ran at all."""
+    srcA = torch.tensor([5.0, 1.0, -2.0])
+    srcB = torch.tensor([3.0, 1.0, 4.0])
+    assert blocks.fpu_elementwise(MathOperation.Elwsub, srcA, srcB).tolist() == [
+        2.0,
+        0.0,
+        -6.0,
+    ]
+    assert blocks.fpu_elementwise(MathOperation.Elwadd, srcA, srcB).tolist() == [
+        8.0,
+        2.0,
+        2.0,
+    ]
+    assert blocks.fpu_elementwise(MathOperation.Elwmul, srcA, srcB).tolist() == [
+        15.0,
+        1.0,
+        -8.0,
+    ]
+
+
+@pytest.mark.parametrize("blocks", [QUASAR, WORMHOLE, BLACKHOLE], ids=_arch_id)
+def test_an_integer_product_is_computed_wide_enough_not_to_wrap(blocks):
+    """torch's narrow integer types wrap, and the hardware's accumulator does
+    not. 100 * 100 in Int8 wraps to 16."""
+    srcA = torch.tensor([100, -100], dtype=torch.int8)
+    srcB = torch.tensor([100, 100], dtype=torch.int8)
+    assert blocks.fpu_elementwise(MathOperation.Elwmul, srcA, srcB).tolist() == [
+        10000,
+        -10000,
+    ]
+
+
+@pytest.mark.parametrize("blocks", [QUASAR, WORMHOLE, BLACKHOLE], ids=_arch_id)
+def test_the_product_network_multiplies_srcB_rows_by_srcA_columns(blocks):
+    """Transposing the two is the mutation this catches. Both operands are
+    square here on purpose, so a transposed product still has the right shape
+    and only the numbers give it away."""
+    srcB_rows = torch.tensor([[1.0, 2.0], [0.0, 1.0]])
+    srcA_cols = torch.tensor([[1.0, 0.0], [3.0, 1.0]])
+    assert blocks.fpu_sum_of_products(srcB_rows, srcA_cols).tolist() == [
+        [7.0, 2.0],
+        [3.0, 1.0],
+    ]
+
+
+@pytest.mark.parametrize(
+    "math_fidelity, phases",
+    [
+        (MathFidelity.LoFi, 1),
+        (MathFidelity.HiFi2, 2),
+        (MathFidelity.HiFi3, 3),
+        (MathFidelity.HiFi4, 4),
+    ],
+    ids=lambda value: value.name if hasattr(value, "name") else str(value),
+)
+@pytest.mark.parametrize("blocks", [QUASAR, WORMHOLE, BLACKHOLE], ids=_arch_id)
+def test_a_multiply_runs_this_many_phases_at_each_fidelity(
+    blocks, math_fidelity, phases
+):
+    """What fidelity buys, which is the whole reason the phase loop exists.
+
+    Collapsing every fidelity to one phase leaves a plausible-looking product
+    and makes the setting do nothing, and the phase indices have to start at 0
+    because that is the one phase a non-finite operand is carried on.
+    """
+    assert list(blocks.fpu_phases(math_fidelity)) == list(range(phases))
