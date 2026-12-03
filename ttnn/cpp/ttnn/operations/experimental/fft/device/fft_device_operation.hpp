@@ -14,6 +14,7 @@
 #include "fft_device_operation_types.hpp"
 #include "single_tile_stockham_factory.hpp"
 #include "batched_stockham_factory.hpp"
+#include "single_pass_large_stockham_factory.hpp"
 
 namespace ttnn::experimental::prim {
 
@@ -29,11 +30,14 @@ struct FFTDeviceOperation {
     // Program factories.  All N > 1024 pow-2 (two/three-pass), non-pow-2
     // (Bluestein), and IFFT paths are handled by the C++ composite router
     // in fft.cpp before prim::fft is invoked, so this variant only needs
-    // the two small-N Stockham factories.
-    //   - SingleTileStockhamFactory : forward FFT, B == 1, N in [2, 1024]
-    //   - BatchedStockhamFactory    : forward FFT, B  > 1 OR complex input,
-    //                                 N in [2, 1024]
-    using program_factory_t = std::variant<SingleTileStockhamFactory, BatchedStockhamFactory>;
+    // the small-N Stockham factories plus the new single-pass-large path.
+    //   - SingleTileStockhamFactory      : forward FFT, B == 1, N in [2, 1024]
+    //   - BatchedStockhamFactory         : forward FFT, B  > 1 OR complex,
+    //                                      N in [2, 1024]
+    //   - SinglePassLargeStockhamFactory : forward FFT, large_single_pass=true,
+    //                                      N in (1024, 8192] (WH budget)
+    using program_factory_t =
+        std::variant<SingleTileStockhamFactory, BatchedStockhamFactory, SinglePassLargeStockhamFactory>;
 
     static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
@@ -48,10 +52,13 @@ struct FFTDeviceOperation {
 namespace ttnn::prim {
 
 // Public entry point used by the op-API layer (fft.cpp).
+// `large_single_pass=true` routes to SinglePassLargeStockhamFactory for
+// pow-2 N in (1024, 8192] and bypasses the small-N validation.
 std::tuple<Tensor, Tensor> fft(
     const Tensor& input_real,
     bool inverse,
     const std::optional<Tensor>& input_imag,
-    ttnn::experimental::prim::FFTPrecision precision = ttnn::experimental::prim::FFTPrecision::Precise);
+    ttnn::experimental::prim::FFTPrecision precision = ttnn::experimental::prim::FFTPrecision::Precise,
+    bool large_single_pass = false);
 
 }  // namespace ttnn::prim

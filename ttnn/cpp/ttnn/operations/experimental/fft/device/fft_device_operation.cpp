@@ -40,12 +40,22 @@ FFTDeviceOperation::program_factory_t FFTDeviceOperation::select_program_factory
         dt == tt::tt_metal::DataType::FLOAT32 || dt == tt::tt_metal::DataType::BFLOAT16,
         "prim::fft: only Float32 and BFloat16 inputs are supported (got {}).",
         static_cast<int>(dt));
-    TT_FATAL(
-        is_pow2(N) && N >= 2u && N <= 1024u,
-        "prim::fft: only pow-2 N in [2, 1024] reaches this dispatcher; "
-        "N={} should have been routed via fft_two_pass / fft_three_pass_auto / "
-        "bluestein_dispatch in fft.cpp.",
-        N);
+    // N validation:
+    //   - Default (large_single_pass = false): N in [2, 1024]  ← existing contract
+    //   - large_single_pass = true           : N in (1024, 8192]  ← new fast path
+    if (attrs.large_single_pass) {
+        TT_FATAL(
+            is_pow2(N) && N > 1024u && N <= 8192u,
+            "prim::fft(large_single_pass): N={} must be a power of two in (1024, 8192].",
+            N);
+    } else {
+        TT_FATAL(
+            is_pow2(N) && N >= 2u && N <= 1024u,
+            "prim::fft: only pow-2 N in [2, 1024] reaches this dispatcher; "
+            "N={} should have been routed via fft_two_pass / fft_three_pass_auto / "
+            "bluestein_dispatch in fft.cpp.",
+            N);
+    }
     TT_FATAL(
         is_pow2(B) && B >= 1u,
         "prim::fft: the product of the leading dimensions B={} must be a positive power of two. "
@@ -60,6 +70,11 @@ FFTDeviceOperation::program_factory_t FFTDeviceOperation::select_program_factory
         TT_FATAL(
             imag.dtype() == dt && imag.layout() == input.layout() && imag.padded_shape() == shape,
             "prim::fft: input_imag must match input_real in dtype/layout/shape.");
+    }
+    if (attrs.large_single_pass) {
+        return SinglePassLargeStockhamFactory{};
+    }
+    if (attrs.input_imag_provided) {
         return BatchedStockhamFactory{};
     }
     if (B == 1u) {
@@ -87,11 +102,18 @@ void FFTDeviceOperation::validate_on_program_cache_miss(
 
     const uint32_t N = shape[-1];
     TT_FATAL(N >= 2u, "fft: FFT length N must be >= 2 (got {}).", N);
-    TT_FATAL(
-        N <= 1024u,
-        "prim::fft: N={} out of small-N range (2..1024).  Large-N routing "
-        "should have intercepted this in fft.cpp.",
-        N);
+    if (attrs.large_single_pass) {
+        TT_FATAL(
+            N > 1024u && N <= 8192u,
+            "prim::fft(large_single_pass): N={} must be in (1024, 8192].",
+            N);
+    } else {
+        TT_FATAL(
+            N <= 1024u,
+            "prim::fft: N={} out of small-N range (2..1024).  Large-N routing "
+            "should have intercepted this in fft.cpp.",
+            N);
+    }
 
     if (attrs.inverse) {
         TT_FATAL(attrs.input_imag_provided, "fft (inverse): both real and imag spectrum tensors required.");
@@ -142,13 +164,15 @@ std::tuple<Tensor, Tensor> fft(
     const Tensor& input_real,
     bool inverse,
     const std::optional<Tensor>& input_imag,
-    ttnn::experimental::prim::FFTPrecision precision) {
+    ttnn::experimental::prim::FFTPrecision precision,
+    bool large_single_pass) {
     using OperationType = ttnn::experimental::prim::FFTDeviceOperation;
 
     OperationType::operation_attributes_t attrs{
         .inverse = inverse,
         .precision = precision,
         .input_imag_provided = input_imag.has_value(),
+        .large_single_pass = large_single_pass,
     };
     const auto& shape = input_real.padded_shape();
     const uint32_t N = static_cast<uint32_t>(shape[-1]);
@@ -156,9 +180,11 @@ std::tuple<Tensor, Tensor> fft(
     for (int d = 0; d < static_cast<int>(shape.size()) - 1; ++d) {
         B *= static_cast<uint32_t>(shape[d]);
     }
-    // Build the twiddle table only after these checks. get_cached_batch_plan
-    // writes N/2 entries into each 1024-wide tile, so N > 1024 corrupts the heap
-    // before launch() reaches validate_on_program_cache_miss.
+    // Build the twiddle table only after these checks.  For the small-N
+    // path, get_cached_batch_plan writes N/2 entries into each 1024-wide
+    // tile, so N > 1024 would corrupt the heap before launch() reaches
+    // validate_on_program_cache_miss.  The large path uses a separate
+    // multi-tile twiddle generator (get_cached_single_pass_large_plan).
     TT_FATAL(
         input_real.layout() == tt::tt_metal::Layout::ROW_MAJOR,
         "prim::fft: only ROW_MAJOR layout is supported.");
@@ -166,24 +192,41 @@ std::tuple<Tensor, Tensor> fft(
         input_real.dtype() == tt::tt_metal::DataType::FLOAT32 ||
             input_real.dtype() == tt::tt_metal::DataType::BFLOAT16,
         "prim::fft: only Float32 and BFloat16 inputs are supported.");
-    TT_FATAL(
-        fft_stockham::is_pow2(N) && N >= 2u && N <= 1024u,
-        "prim::fft: N={} must be a power of two in [2, 1024].",
-        N);
+    if (large_single_pass) {
+        TT_FATAL(
+            fft_stockham::is_pow2(N) && N > 1024u && N <= 8192u,
+            "prim::fft(large_single_pass): N={} must be a power of two in (1024, 8192].",
+            N);
+    } else {
+        TT_FATAL(
+            fft_stockham::is_pow2(N) && N >= 2u && N <= 1024u,
+            "prim::fft: N={} must be a power of two in [2, 1024].",
+            N);
+    }
     TT_FATAL(
         fft_stockham::is_pow2(B) && B >= 1u,
         "prim::fft: the product of the leading dimensions B={} must be a positive power of two. "
         "Pad those dimensions up to the next power of two, run the FFT, then slice the padding off.",
         B);
     auto md = input_real.device()->get_mesh_device();
-    auto twiddles = fft_stockham::get_cached_batch_plan(md, N);
+    // Pick the appropriate twiddle cache for the routed factory.
+    ttnn::Tensor tw_r, tw_i;
+    if (large_single_pass) {
+        auto plan = fft_stockham::get_cached_single_pass_large_plan(md, N);
+        tw_r = plan->tw_r;
+        tw_i = plan->tw_i;
+    } else {
+        auto plan = fft_stockham::get_cached_batch_plan(md, N);
+        tw_r = plan->tw_r;
+        tw_i = plan->tw_i;
+    }
     auto zeros = input_imag.has_value() ? nullptr : fft_stockham::get_cached_zero_imag(md, input_real.dtype(), B);
 
     OperationType::tensor_args_t args{
         .input_real = input_real,
         .input_imag = input_imag.has_value() ? *input_imag : zeros->zero,
-        .tw_real = twiddles->tw_r,
-        .tw_imag = twiddles->tw_i};
+        .tw_real = std::move(tw_r),
+        .tw_imag = std::move(tw_i)};
 
     return ttnn::device_operation::launch<OperationType>(attrs, args);
 }
