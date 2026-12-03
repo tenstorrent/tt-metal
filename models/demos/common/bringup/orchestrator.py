@@ -112,7 +112,7 @@ from models.demos.common.bringup.knowledge import check as kcheck
 from models.demos.common.bringup.knowledge import usage as kusage
 from models.demos.common.bringup.plan import approvals
 from models.demos.common.bringup.plan import op_request as OR
-from models.demos.common.bringup.testing import accuracy_guard, cards, model_precision, ops_lint
+from models.demos.common.bringup.testing import accuracy_guard, cards, fork_scope, model_precision, ops_lint
 from models.demos.common.bringup.testing import serving as SV
 from models.demos.common.bringup.testing import settings_lint
 from models.demos.common.bringup.testing.noise_floor import TAPS_FILE
@@ -1121,6 +1121,18 @@ class Orchestrator:
                 rel(self.spec, self.spec.model_dir),
                 list(self.last_changed),
                 self.spec.bringup_dir / "BREADCRUMBS.md",
+                ns=self.spec.get("forks.namespace"),
+            )
+        ]
+        # F327: a model with forks.namespace calls only its own forks (ttnn.bringup.<ns>.*) and stock ttnn, and changes
+        # no other model's fork folder and no legacy flat fork (opt-in: nothing for a model without the key)
+        problems += [
+            f"fork scope: {v}"
+            for v in fork_scope.violations(
+                self.spec.repo,
+                rel(self.spec, self.spec.model_dir),
+                self.spec.get("forks.namespace"),
+                sorted(set(self.last_changed) | set(self.changed_under(task))),
             )
         ]
         # F170 (audit item 10): only the knowledge-file errors this attempt introduced are its problems (a pre-existing

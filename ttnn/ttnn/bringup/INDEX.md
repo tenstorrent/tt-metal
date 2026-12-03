@@ -1,32 +1,54 @@
 # Derived TTNN ops (bring-up forks)
 
-When a model bring-up needs a change to an existing TTNN op, the op is forked here and changed here. The original op
-is never edited. Each fork registers as `ttnn.bringup.<op>`, alongside the original.
+When a model bring-up needs a change to an existing TTNN op, the op is copied here and changed here. The original op
+is never edited.
 
-Before forking, check this list. If the op is already here, reuse the fork, and put any new change behind an option
-whose default keeps the fork's current behaviour. Each fork's `CHANGELOG.md` lists its source path and SHA, and every
-change made to it (what, why, which model and task).
+Every model has its own fork folder, `ttnn/ttnn/bringup/<ns>/`, where `<ns>` is the short namespace its spec declares
+(`forks: {namespace: <ns>}`, e.g. `ds41`). Each of its ops is a folder `<ns>/<op>/`, registered as
+`ttnn.bringup.<ns>.<op>`, and is made for and tested with that model only. An op enters a model's folder only as a
+copy, in one of three ways:
+- forked from a stock TTNN op;
+- copied from another model's folder, or from a legacy flat fork, to extend it;
+- copied from there to use as-is.
 
-Python ops (a ProgramDescriptor op in a subfolder, no C++ build) are listed in `PYTHON_OPS` in `__init__.py`;
-`ttnn.bringup.<name>` loads and registers them on first use. Their own unit suite lives in `<fork>/tests/unit/`; the
-model cases (bring-up task O.1) are the top-level `tests/test_*.py`.
+A model never calls, shares or edits another model's copy or a legacy flat fork; those are sources to copy from. The
+copy is cleaned to what the model uses and named without model history (no `_<model>`, no `_v2`); its `README.md`
+records where it came from (`## Origin`). For a model whose spec declares `forks.namespace`, the orchestrator refuses
+an agent step that calls another `ttnn.bringup.*` op or changes another fork folder
+(`models/demos/common/bringup/testing/fork_scope.py`).
+
+The flat folders `ttnn/ttnn/bringup/<op>/` (list "Legacy flat forks" below) are the legacy shared forks, registered as
+`ttnn.bringup.<op>`. Models without `forks.namespace` still call the ones they use; no new op is added there.
+
+Before forking, check this list: a model's own section first (extend its op behind an option), then the other models'
+sections and the legacy list (copy the op into your folder). Each fork's `CHANGELOG.md` lists its origin (source path
+and SHA) and every change made to it (what, why, which task).
+
+Python ops (a ProgramDescriptor op in a subfolder, no C++ build) are listed in `PYTHON_OPS`: a model's in
+`<ns>/__init__.py` (`ttnn.bringup.<ns>.<name>`), the legacy ones in `__init__.py`; they load and register on first
+use. Their own unit suite lives in `<fork>/tests/unit/`; the model cases (bring-up task O.1) are the top-level
+`tests/test_*.py`.
 
 How to fork: `models/demos/common/bringup/skill/bringup-fork-op/SKILL.md`. In short: `python
-ttnn/ttnn/bringup/fork_op.py <source op folder> --model <model> --task <task>`, then make the change, fill the
-changelog, `./build_metal.sh`, and run the fork's tests (`<fork>/tests/`). Each fork also carries a best-effort selection of its
-source op's own tests (`tests/source.yaml`, run in place with `testing/fork_source.py`; baseline in
-`tests/source_baseline.json`). Every model that calls a fork adds a
-random-input case to those tests for each call it makes: `models/demos/common/bringup/skill/bringup-fork-tests/SKILL.md`
-(bring-up task O.1).
+ttnn/ttnn/bringup/fork_op.py <stock op folder> --model <ns> --task <task>` (or `--from <bring-up op folder>`), then
+clean the copy, make the change, fill the changelog, `./build_metal.sh`, and run the fork's tests (`<fork>/tests/`). A
+fork of a stock op also carries a best-effort selection of its source op's own tests (`tests/source.yaml`, run in place
+with `testing/fork_source.py`; baseline in `tests/source_baseline.json`). The model adds a random-input case to those
+tests for each call it makes: `models/demos/common/bringup/skill/bringup-fork-tests/SKILL.md` (bring-up task O.1).
 
 A person decides later whether a fork is ported back to the original op. When it is (or the original op now covers
 the same problem), the fork is deleted, its users are switched back, and it is listed under "Retired forks" and
 in `RETIRED_OPS` (`__init__.py`), so a model's fork-call capture made before that still reads (`fork_cases.py`).
 
+## Model forks
+
+One section per model namespace, `### \`ttnn.bringup.<ns>.*\` (<ns>/): <model>`, made by fork_op.py with the model's
+first op; each entry as in the legacy list, its folder `<ns>/<op>`. This section stays above "Retired forks".
+
 ## Retired forks
 
 Deleted; use the op named instead. Their history is in git (the fork's CHANGELOG.md before the retiring commit).
-This section stays above `## Ops`: fork_op.py appends new forks at the end of the file.
+This section stays above the legacy list: op-gen (plan/op_export.py) appends its ops at the end of the file.
 
 - retired `ttnn.bringup.nlp_concat_heads`, `ttnn.bringup.slice_write`, `ttnn.bringup.nlp_create_qkv_heads` /
   `nlp_create_q_heads_split` (forks nlp_concat_heads, slice_write, nlp_create_qkv_heads; 2026-12-01, owner Phase 1
@@ -72,9 +94,10 @@ This section stays above `## Ops`: fork_op.py appends new forks at the end of th
   `models/demos/glm53_flash_d_p/tests/test_all_gather_stock.py` (bit-exact, on the stock op). The Python prototype and
   its `plan()` moved to `fabric_reduce_scatter_ttnn/fabric_all_gather_py.py` (fabric_reduce_scatter plans with it).
 
-## Ops
+## Legacy flat forks
 
-Each folder's `README.md` has what the op does, its options, measured numbers, limits, a sample call and the models
+Shared forks `ttnn.bringup.<op>` (folder `<op>/`), called by models without `forks.namespace`; a source to copy from
+for every model. Each folder's `README.md` has what the op does, its options, measured numbers, limits, a sample call and the models
 that use it. Its `CHANGELOG.md` has the source path and SHA and every change.
 
 - `ttnn.bringup.unified_routed_expert_moe` (unified_routed_expert_ffn): all local experts' gated FFN (down(act(x Wg, x Wu))) over the flat dispatched buffer in one program; adds GeluTanh, weights_transposed ([N, K] weights); precision only (rule 7): opt-in high_precision.

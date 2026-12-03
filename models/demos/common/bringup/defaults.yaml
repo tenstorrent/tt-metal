@@ -89,3 +89,7 @@ perf:
 
 intake:
   accuracy_tokens: 2048    # tokens the HF sanity scores for its accuracy floor
+
+forks:
+  namespace: null          # F327 (owner 2026-12-03): the model's fork folder ttnn/ttnn/bringup/<namespace>/ (ttnn.bringup.<namespace>.*);
+                           # set: the orchestrator refuses calls to other ttnn.bringup ops and edits of other fork folders

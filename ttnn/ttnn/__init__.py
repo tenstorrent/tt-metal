@@ -462,15 +462,23 @@ _bringup = create_module_if_not_exists("ttnn.bringup")
 for _name in dir(ttnn._ttnn.operations.bringup):
     if not _name.startswith("_") and not _name.endswith("_t") and not hasattr(_bringup, _name):
         setattr(_bringup, _name, getattr(ttnn._ttnn.operations.bringup, _name))
-# A fork bound as a nanobind submodule (ttnn.bringup.<name>): its ops were registered into a module of that name
-# above; add the submodule's classes and functions beside them (the registered ops win).
-for _name in dir(ttnn._ttnn.operations.bringup):
-    _sub = getattr(ttnn._ttnn.operations.bringup, _name)
-    if isinstance(_sub, ModuleType) and not _name.startswith("_"):
-        _mod = create_module_if_not_exists(f"ttnn.bringup.{_name}")
-        for _attr in dir(_sub):
-            if not _attr.startswith("_") and not hasattr(_mod, _attr):
-                setattr(_mod, _attr, getattr(_sub, _attr))
+# A nanobind submodule (ttnn.bringup.<name>: a fork bound as one, or a model namespace ttnn.bringup.<ns> and the
+# submodules of its forks): its ops were registered into a module of that name above; add the submodule's classes and
+# functions beside them (the registered ops win).
+
+
+def _attach_bringup_submodules(cpp_module, py_name):
+    for _name in dir(cpp_module):
+        _sub = getattr(cpp_module, _name)
+        if isinstance(_sub, ModuleType) and not _name.startswith("_"):
+            _mod = create_module_if_not_exists(f"{py_name}.{_name}")
+            for _attr in dir(_sub):
+                if not _attr.startswith("_") and not hasattr(_mod, _attr):
+                    setattr(_mod, _attr, getattr(_sub, _attr))
+            _attach_bringup_submodules(_sub, f"{py_name}.{_name}")
+
+
+_attach_bringup_submodules(ttnn._ttnn.operations.bringup, "ttnn.bringup")
 
 import ttnn.operations
 

@@ -42,12 +42,19 @@ Deployment target and boxes (F64). Without these keys the box the spec names is 
 
 The run's box becomes ``box`` (so every ``box.*`` reader sees it) and its ``overrides`` (spec keys) are merged into
 the spec. ``target`` stays this run's context at the model's real dimensions. ``raw`` is the file as written.
+
+Model-scoped forks (F327): ``forks: {namespace: <ns>}`` gives the model its own fork folder ttnn/ttnn/bringup/<ns>/,
+registered as ttnn.bringup.<ns>.<op> (ttnn/ttnn/bringup/fork_op.py --model <ns>). <ns> is a short lower-case
+identifier, unique across the specs under models/demos/*/bringup/ (a seeded run's ledger spec shares its model's), and
+not a legacy flat fork's folder name. With it, the orchestrator refuses an agent step that calls another
+``ttnn.bringup.*`` op or changes another model's or a legacy fork's folder (testing/fork_scope.py).
 """
 
 from __future__ import annotations
 
 import getpass
 import importlib
+import keyword
 import os
 import re
 from pathlib import Path
@@ -156,6 +163,12 @@ def _resolve(raw: dict) -> dict:
     data = _merge(raw, over)
     data["box"] = box
     return data
+
+
+FORKS_NS = re.compile(r"[a-z][a-z0-9_]{0,15}")  # F327: forks.namespace, e.g. ds41
+FORKS_DIR = "ttnn/ttnn/bringup"
+FORKS_NS_MARKER = "namespace_nanobind.cpp"  # a model namespace folder (testing/fork_scope.py MARKER)
+FORKS_NS_RESERVED = {"bringup", "ttnn", "tests", "common"}
 
 
 GOLDEN_MIRROR_FILE = "mirror.json"  # F260: per golden dir, its files (size, mtime_ns) for the node-local mirror
@@ -562,6 +575,44 @@ class Spec:
             errs.append(f"ladder rung {SEED_RUNG!r}: layers must be the seed's {s.layers()}")
         return errs
 
+    def _validate_forks(self) -> list[str]:
+        """F327: ``forks: {namespace: <ns>}``: an identifier, no legacy fork folder's name, unique across the specs under
+        models/demos/*/bringup/ (spec.yaml and ledgers/*/spec.yaml; specs of this model's own model_dir share it)."""
+        if "forks" not in self.raw:
+            return []
+        f = self.raw["forks"]
+        if not isinstance(f, dict) or set(f) != {"namespace"}:
+            return ["forks must be {namespace: <short lower-case identifier>} (the model's fork folder, F327)"]
+        ns = f["namespace"]
+        if not isinstance(ns, str) or not FORKS_NS.fullmatch(ns) or keyword.iskeyword(ns) or ns in FORKS_NS_RESERVED:
+            return [
+                f"forks.namespace {ns!r}: a short lower-case identifier ([a-z][a-z0-9_]*, at most 16 characters, not "
+                f"{sorted(FORKS_NS_RESERVED)}), e.g. ds41"
+            ]
+        errs = []
+        d = self.repo / FORKS_DIR / ns
+        if d.is_dir() and not (d / FORKS_NS_MARKER).is_file():
+            errs.append(f"forks.namespace {ns!r}: {FORKS_DIR}/{ns} is a legacy fork's folder; pick another name")
+        mine = self.data.get("model_dir", f"models/demos/{self.model}")
+        demos = self.repo / "models" / "demos"
+        for p in sorted([*demos.glob("*/bringup/spec.yaml"), *demos.glob("*/bringup/ledgers/*/spec.yaml")]):
+            if self.path and p.resolve() == self.path:
+                continue
+            try:
+                other = yaml.safe_load(p.read_text()) or {}
+            except (OSError, yaml.YAMLError):
+                continue
+            if not isinstance(other, dict) or not isinstance(other.get("forks"), dict):
+                continue
+            if other.get("model_dir", f"models/demos/{other.get('model')}") == mine:
+                continue
+            if other["forks"].get("namespace") == ns:
+                errs.append(
+                    f"forks.namespace {ns!r} is already {other.get('model')}'s ({p.relative_to(self.repo)}): every "
+                    "model has its own fork folder"
+                )
+        return errs
+
     # ---- validation
     def validate(self) -> list[str]:
         """Schema errors for a model spec (empty list = valid)."""
@@ -588,6 +639,7 @@ class Spec:
             errs.append("box.mesh must be [rows, cols]")
         errs += self._validate_prior()
         errs += self._validate_seed()
+        errs += self._validate_forks()
         for k in ("seq", "chunk"):
             if not isinstance(self.get(f"target.{k}"), int):
                 errs.append(f"target.{k} must be an int")

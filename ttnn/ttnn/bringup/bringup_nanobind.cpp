@@ -3,7 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Python bindings of the derived bring-up ops (INDEX.md): ttnn._ttnn.operations.bringup, re-exported as
-// ttnn.bringup. fork_op.py adds one declaration and one call per fork between the markers.
+// ttnn.bringup. The legacy flat forks bind here (FORKED OPS). Each model namespace (ttnn/ttnn/bringup/<ns>/) is a
+// submodule ttnn._ttnn.operations.bringup.<ns>, re-exported as ttnn.bringup.<ns>, whose forks bind in
+// <ns>/namespace_nanobind.cpp; fork_op.py adds the namespace here (MODEL NAMESPACES) with its first fork.
 
 #include <nanobind/nanobind.h>
 
@@ -68,6 +70,8 @@ namespace ttnn::operations::bringup::embedding {
 void bind_embedding(nb::module_& mod);
 }
 // END FORKED OPS (fork_op.py)
+// BEGIN MODEL NAMESPACES (fork_op.py)
+// END MODEL NAMESPACES (fork_op.py)
 // New ops (not made by fork_op.py)
 namespace ttnn::operations::bringup::gather_engine {
 void bind_gather_engine(nb::module_& mod);
@@ -99,6 +103,8 @@ void py_module(nb::module_& mod) {
     // END FORKED OPS (fork_op.py)
     // ttnn.bringup.gather_engine: deepseek_v41_flash_d_p GE.1's device-side gather engine (gather_engine_ttnn/)
     ::ttnn::operations::bringup::gather_engine::bind_gather_engine(mod);
+    // BEGIN MODEL NAMESPACES (fork_op.py)
+    // END MODEL NAMESPACES (fork_op.py)
 }
 
 }  // namespace ttnn::bringup

@@ -64,11 +64,20 @@ You start with no memory of earlier steps. Everything you need is in the brief a
    Any other step with no TTNN op is tagged CPU in `components.yaml` too, never hidden in a module. The ladder and the
    profile count host round-trips inside each layer call on warm chunks (`host_transfers_per_layer`), and the ladder
    gates it at 0.
-6. Never edit an existing TTNN op. If a step needs an op changed (a feature or a bug fix), use the bring-up forks in
-   `ttnn/ttnn/bringup/`, following `models/demos/common/bringup/skill/bringup-fork-op/SKILL.md`. Check `INDEX.md` there
-   first: if the op is already forked, call the fork (`ttnn.bringup.<op>`) and extend it, with any new behaviour behind
-   an option whose default keeps the fork's current behaviour. Otherwise fork it with `ttnn/ttnn/bringup/fork_op.py`,
-   and carry a best-effort selection of the source op's own tests with a recorded baseline (skill section 2b).
+6. Never edit an existing TTNN op, and never edit another model's fork. Your model's forks live in its own folder
+   `ttnn/ttnn/bringup/<ns>/`, `<ns>` being the spec's `forks.namespace`, and are called as `ttnn.bringup.<ns>.<op>`;
+   follow `models/demos/common/bringup/skill/bringup-fork-op/SKILL.md`. If a step needs an op changed (a feature or a
+   bug fix), check `ttnn/ttnn/bringup/INDEX.md` first: an op in your model's section is extended there, with any new
+   behaviour behind an option whose default keeps its current behaviour; an op in another model's section or in the
+   legacy flat list is copied into your folder (`ttnn/ttnn/bringup/fork_op.py --from <its folder> --model <ns>`), then
+   used or extended; anything else is forked from stock TTNN (`fork_op.py <stock op folder> --model <ns>`), with a
+   best-effort selection of the source op's own tests and a recorded baseline (skill section 2b). A copy is cleaned to
+   what the model uses and named without model history (no `_<model>`, no `_v2`). Your model's code (`tt/`,
+   `bringup/hooks.py`, its tests) calls `ttnn.bringup.<ns>.*` and stock ttnn only; the orchestrator refuses a line that
+   names another `ttnn.bringup.*` op and a change to another model's fork folder or a legacy flat fork (F327). A model
+   whose spec has no `forks.namespace` calls the legacy flat forks it already uses (`ttnn.bringup.<op>`) and, when it
+   needs an op forked or changed, reports that the spec needs a `forks.namespace` (the owner sets it) instead of
+   adding or changing a flat fork.
    Record every change in the fork's `CHANGELOG.md` (what, why, model and task, files), keep its `README.md` (options,
    measured, limits, used by) and its `INDEX.md` entry current, build (`./build_metal.sh`, fix any build errors), and run the fork's tests. When you extend an existing
    fork, iterate on a few targeted tests and the model's gate, then run the fork's full regression once, with the new
@@ -172,13 +181,14 @@ You start with no memory of earlier steps. Everything you need is in the brief a
    ttnn.bringup.rms_norm is much faster than stock ttnn.rms_norm). For every op a step needs, in this order:
    1. `ttnn/ttnn/bringup/INDEX.md`: the bring-up ops (AI-generated, imported or changed for earlier models, often
       faster and more precise than the library op), one entry each with the stock ops to consider it instead of; the
-      op's `README.md` says what it does, its options, measured numbers and limits. Use one that fits; one that nearly
-      fits is extended behind an option, and one that is slow or imprecise for this model is optimized or fixed there
+      op's `README.md` says what it does, its options, measured numbers and limits. Use one that fits: your model's own
+      op directly, another model's or a legacy one as a copy in your folder (rule 6). One that nearly fits is extended
+      behind an option in your copy, and one that is slow or imprecise for this model is optimized or fixed there
       (bringup-fork-op skill), never worked around. Calling a stock op an INDEX entry lists under "Consider instead
       of" needs one line in the model's BREADCRUMBS.md, `stock <ttnn.op> instead of <ttnn.bringup.op>: <reason>`;
       the orchestrator checks every call you add (F113).
    2. Only then the TTNN library (`ttnn.*`, `ttnn.experimental.*`); a library op that needs changing is forked into
-      `ttnn/ttnn/bringup/`, never edited in place.
+      your model's folder `ttnn/ttnn/bringup/<ns>/`, never edited in place.
    3. Composing a path from smaller ops is the last resort: never for one a fork or TTNN already has (an RMS norm from
       multiply / add / rsqrt, a softmax from exp / sum / reciprocal); record in BREADCRUMBS.md why 1 and 2 did not fit.
 17. No parity-only rounding (owner rule). The goal is a fast model on our hardware, not the reference GPU's number

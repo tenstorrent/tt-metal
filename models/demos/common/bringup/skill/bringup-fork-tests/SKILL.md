@@ -5,8 +5,11 @@ description: The test-update pass for derived bring-up ops (ttnn.bringup.*, ttnn
 
 # Derived-op tests: one case per call a model makes
 
-Each fork in `ttnn/ttnn/bringup/<fork>/` carries its own tests, and every model that uses the fork adds to them. The
-fork's tests then cover everything any model asked of it, and a change made for one model fails if it breaks another.
+Each fork carries its own tests. A model's fork `ttnn/ttnn/bringup/<ns>/<op>/` (its spec's `forks.namespace`) is
+that model's alone: its tests hold the model's cases, and they cover everything the model asks of it. A legacy flat
+fork `ttnn/ttnn/bringup/<op>/` is shared by the models without `forks.namespace` that call it: each adds its cases,
+so a change made for one model fails if it breaks another. Below, `<fork>` is the fork's folder under
+`ttnn/ttnn/bringup`: `<ns>/<op>` or `<op>`.
 
 Inputs are random: `torch.randn` for floating-point data. Never load a model's real activations, goldens, KV caches
 or checkpoint weights.
@@ -48,8 +51,9 @@ ttnn/ttnn/bringup/<fork>/tests/
   test_<fork>.py   one parametrized test over CASES
 ```
 
-Create the files if the fork has none yet; otherwise append to `cases.py` only. Never edit or remove another model's
-case, and never loosen its tolerance. A case dict holds:
+Create the files if the fork has none yet; otherwise append to `cases.py` only. In a legacy flat fork, never edit or
+remove another model's case, and never loosen its tolerance. A model's own fork copied from another holds only this
+model's cases (the copy drops the others). A case dict holds:
 
 | key | value |
 |---|---|
@@ -103,11 +107,11 @@ state left over from the previous call shows up here long before a tolerance doe
 ```python
 from models.demos.common.bringup.testing import determinism
 
-run_a = lambda: ttnn.bringup.<op>(*inputs_a, **kwargs)     # returns ttnn tensors; every device's shard is compared
+run_a = lambda: ttnn.bringup.<ns>.<op>(*inputs_a, **kwargs)     # returns ttnn tensors; every device's shard is compared
 out = run_a()
 # ... the reference check on out, as before ...
 inputs_b = build_inputs(case, seed=case["seed"] + 1)       # built once, before the repeats
-determinism.assert_deterministic(run_a, lambda: ttnn.bringup.<op>(*inputs_b, **kwargs), first=out, label=case["id"])
+determinism.assert_deterministic(run_a, lambda: ttnn.bringup.<ns>.<op>(*inputs_b, **kwargs), first=out, label=case["id"])
 ```
 
 - Keep it cheap: build A's and B's device inputs once and reuse them; no reference work inside the repeats. The
@@ -122,7 +126,7 @@ determinism.assert_deterministic(run_a, lambda: ttnn.bringup.<op>(*inputs_b, **k
 
 - One mesh per session: `ttnn.open_mesh_device(ttnn.MeshShape(*mesh))` with `ttnn.FabricConfig.FABRIC_2D`, the same
   device parameters the model uses (e.g. `l1_small_size`). Group cases by mesh shape.
-- Build the inputs, run `ttnn.bringup.<op>(...)` with the case's arguments, bring the result to torch, and compare it
+- Build the inputs, run `ttnn.bringup.<ns>.<op>(...)` (`ttnn.bringup.<op>(...)` for a legacy flat fork) with the case's arguments, bring the result to torch, and compare it
   with `reference.py`.
 - Parametrize over `CASES`, with `ids=[c["id"] for c in CASES]`.
 - Load `cases.py` and `reference.py` by file path (`importlib.util.spec_from_file_location`), not with `import`. Every
@@ -144,5 +148,5 @@ python -m models.demos.common.bringup.testing.fork_cases --capture <fork_calls.j
 
 The run must report `fork_calls_uncovered == 0` and `fork_tests_failed == 0`; a case without the determinism check
 (section 4b) counts as not done. This is the gate of task O.1.
-`--run-tests` runs every case of every fork the model uses, other models' cases included. Commit `fork_calls.json`
+`--run-tests` runs every case of every fork the model uses (a legacy flat fork's other models' cases included). Commit `fork_calls.json`
 with the tests: it is the record of what the model needs from each fork.

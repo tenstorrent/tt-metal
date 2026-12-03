@@ -8,6 +8,8 @@ num_layers: $num_layers
 prior: null                        # models/demos/<slug> of an earlier bring-up of this checkpoint (other mesh or config):
                                    #   shares its hf/ and goldens, briefs list its files (`new --prior` writes this)
 layers: all                        # or a subset, e.g. "0-1,29" (a subset result is never reported as full-model)
+forks: {namespace: $forks_namespace}  # short id (e.g. ds41): this model's forks live in ttnn/ttnn/bringup/<id>/, called as
+                                   #   ttnn.bringup.<id>.<op>; unique across models (F327)
 # Planning for a bigger deployment box (F64): replace `box` with deploy / boxes / run, e.g.
 #   deploy: {box: galaxy_8x4, seq: 1048576, chunk: 8192}   # the system the plan is for
 #   boxes:                                                 # every box the model may run on

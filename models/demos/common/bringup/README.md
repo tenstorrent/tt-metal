@@ -73,7 +73,7 @@ Other commands: `$B status`, `$B rerun --from <task>` (resets it and everything 
 | integrate | L.<rung> | script (fix agent on failure) | per-layer trail, state, final hidden, top-5, and the served KV format (`state_bits_*`) |
 | contract | K.1 | agent | engine API (layout, table, acks, input, read-back) plus the runner contract tests |
 | perf | X.1, X.2, P.*, X.3 | script + person + agent | profile; each pick decided by the owner on its A/B report; final 56k check |
-| fork tests | O.1 | agent | a test case for every `ttnn.bringup` call the model makes |
+| fork tests | O.1 | agent | a test case for every `ttnn.bringup` call the model makes (`ttnn.bringup.<ns>.*` for a model with `forks.namespace`) |
 | settings | Z.1 | `settings-audit` agent (smaller model) | settings lint over the whole model, an accuracy rung, all contract tests |
 | all fork tests | F.1 | agent | every fork's every test (unit, every model's cases, original-op tests), strictly; a failure is fixed or owner-waived (F199) |
 
@@ -96,8 +96,14 @@ Other commands: `$B status`, `$B rerun --from <task>` (resets it and everything 
   an older device path is never a criterion; bring-up ops before stock TTNN; packer L1 accumulation is not fp32
   accumulation unless the packer writes fp32; a deferred part of an owner rule is queued at once, never left in a
   hand-off.
-- **Forks** (`ttnn/ttnn/bringup`): behaviour comes in as op arguments set from the model's settings; an environment
-  knob only for diagnostics, marked `diagnostic` on its line.
+- **Forks** (`ttnn/ttnn/bringup`, `ttnn/ttnn/bringup/INDEX.md`): every model has its own fork folder
+  `ttnn/ttnn/bringup/<ns>/`, `<ns>` being its spec's `forks: {namespace: <ns>}` (e.g. `ds41`); its ops register as
+  `ttnn.bringup.<ns>.<op>` and are made for and tested with that model only. An op enters the folder only as a copy
+  (`ttnn/ttnn/bringup/fork_op.py --model <ns>`): forked from stock TTNN, or copied (`--from`) from another model's
+  folder or a legacy flat fork `ttnn/ttnn/bringup/<op>/`, to extend or to use as-is; the copy is cleaned to what the
+  model uses and named without model history. Models never share or edit another model's copy. The legacy flat forks
+  (`ttnn.bringup.<op>`) serve the models without `forks.namespace`. Behaviour comes in as op arguments set from the
+  model's settings; an environment knob only for diagnostics, marked `diagnostic` on its line.
 
 ## Serving contract (F58)
 
@@ -242,6 +248,11 @@ paths may be relative to the artifact root, so only `paths.art` changes per host
   freeze without a review agent when their sweep passes (`agents.component_review`, `agents.swap_review`).
 - An agent step fails if the tree changed outside the brief's paths, a command reached the device without a safe
   runner, the known-issues file lost its format, or a changed file reads the environment outside `tt/settings.py`.
+- F327: for a model whose spec declares `forks.namespace`, an agent step also fails on a line it adds to the model's
+  code (`tt/`, `bringup/hooks.py`, `tests/`) that names a `ttnn.bringup.*` op outside `ttnn.bringup.<ns>`, and on a
+  change to another model's fork folder or a legacy flat fork (`testing/fork_scope.py`; each refusal gives file:line
+  and the rule). `python -m models.demos.common.bringup.testing.fork_scope --spec <spec>` checks every line of the
+  model's code. Models without the key are not checked.
 - Component tests and fork tests check bitwise determinism: A, B, A, then A until 5 runs, every A byte-identical
   (`testing/determinism.py`; `tests.determinism_repeats`, `tests.nondeterministic` for a step exempt with its reason).
 - Every model-level device gate (tasks.yaml `device: true` with a framework ladder / profile / positions / contract /

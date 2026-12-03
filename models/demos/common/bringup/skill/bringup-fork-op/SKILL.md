@@ -1,57 +1,87 @@
 ---
 name: bringup-fork-op
-description: Fork an existing TTNN op into ttnn/ttnn/bringup (registered as ttnn.bringup.<op>) when a model bring-up needs the op changed, whether a feature or a bug fix. Covers checking INDEX.md for an existing fork, running fork_op.py, making the change behind an option, the changelog, the build and its usual errors, switching the model to the fork, and testing it. Use instead of ever editing an op under ttnn/cpp.
+description: Copy an op into the model's own fork folder ttnn/ttnn/bringup/<ns> (registered as ttnn.bringup.<ns>.<op>) when a model bring-up needs it changed or needs a bring-up op another model made, whether a feature or a bug fix. Covers checking INDEX.md (the model's own ops, other models' and legacy ops to copy), running fork_op.py from stock TTNN or --from a bring-up op, cleaning the copy, making the change behind an option, the changelog, the build and its usual errors, switching the model to the copy, and testing it. Use instead of ever editing an op under ttnn/cpp or another model's fork.
 ---
 
-# Fork a TTNN op for a bring-up
+# Fork an op for a bring-up
 
-A bring-up never edits an existing TTNN op. When a step needs an op to behave differently (a missing feature, a
-precision option, a bug on this mesh shape), the op is copied to `ttnn/ttnn/bringup/<op>/` and changed there. The
-copy registers as `ttnn.bringup.<python name>` beside the original. Later, a person decides whether the change is
-ported back to the original, and then deletes the fork.
+A bring-up never edits an existing TTNN op, and never edits another model's fork. Every model has its own fork folder
+`ttnn/ttnn/bringup/<ns>/`, where `<ns>` is its spec's `forks.namespace` (e.g. `ds41`). When a step needs an op to
+behave differently (a missing feature, a precision option, a bug on this mesh shape), or needs a bring-up op another
+model made, the op is copied into that folder and changed there. The copy registers as `ttnn.bringup.<ns>.<python
+name>`, is made for and tested with this model only, and no other model calls it. Later, a person decides whether the
+change is ported back to the original, and then deletes the fork.
 
-## 1. Reuse before you fork
+An op enters the model's folder only as a copy, in one of three ways:
+- forked from a stock TTNN op;
+- copied from another model's folder, or from a legacy flat fork `ttnn/ttnn/bringup/<op>/`, to extend it;
+- copied from there to use as-is.
 
-Read `ttnn/ttnn/bringup/INDEX.md` (one entry per op, with the stock ops to consider it instead of). If the op is
-listed:
-- call the fork (`ttnn.bringup.<op>`, and `ttnn.bringup.<Enum>` for its enums);
-- read its `README.md` (what it does, options, measured, limits) and `CHANGELOG.md`: the change you need may already
-  be there;
-- extend it if not.
+The copy is cleaned to what the model uses (options, code paths, tests and cases other models needed go) and named
+without model history: no `_<model>` and no `_v2` in folder, op or option names.
 
-Forks are shared by every model that uses them. A new behaviour must sit behind an argument or enum value whose
-default keeps the fork's current behaviour, so the models already using it do not change. Never fork the same op
-twice.
+## 1. Look before you fork
 
-## 2. Fork
+Read `ttnn/ttnn/bringup/INDEX.md`: one section per model namespace, then the legacy flat forks, one entry per op with
+the stock ops to consider it instead of.
+- The op is in your model's section: call it (`ttnn.bringup.<ns>.<op>`, and `ttnn.bringup.<ns>.<Enum>` for its
+  enums), read its `README.md` (what it does, options, measured, limits) and `CHANGELOG.md`, and extend it there if the
+  change you need is not in it yet.
+- The op is in another model's section or in the legacy list: it is a source to copy from, never to call or edit.
+  Copy it with `fork_op.py --from` (section 2), then use or extend the copy.
+- Otherwise fork the stock op (section 2).
+
+Never copy the same op into your folder twice: one folder per op of the model.
+
+## 2. Fork or copy
 
 ```
-python ttnn/ttnn/bringup/fork_op.py <source op folder> --model <model> --task <task id>
+# from stock TTNN (a C++ op folder)
+python ttnn/ttnn/bringup/fork_op.py <stock op folder> --model <ns> --task <task id>
 # e.g. ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/dispatch
+
+# from a bring-up op: a legacy flat fork, or another model's copy
+python ttnn/ttnn/bringup/fork_op.py --from ttnn/ttnn/bringup/<op> --model <ns> --task <task id> [--name <op>] [--as-is]
+python ttnn/ttnn/bringup/fork_op.py --from ttnn/ttnn/bringup/<other ns>/<op> --model <ns> --task <task id>
 ```
 
-The source must be a C++ op folder. When it has no `CMakeLists.txt` of its own (it is a subfolder of a larger
-target, e.g. `transformer/sdpa` in `ttnn_op_transformer`), the script writes one for the fork. It copies the folder
-and makes it a separate op:
-- Namespaces: the op's C++ namespace moves under `ttnn::operations::bringup`. Every other namespace the copy declares
-  (for example `ttnn::prim`, where device ops register their prim function) nests one level deeper, as `N::bringup`.
-  Without this, the two copies clash at link time.
-- CMake: the target becomes `ttnn_op_bringup_<folder>`, with alias `TTNN::Ops::Bringup::<Folder>`. Host `.cpp` files
-  that the source had compiled from ttnn's central `sources.cmake` go into this target.
-- Paths: kernel paths and fork-internal `#include`s point at the copy.
-- Python: the op binds under `ttnn.bringup.`, registered in `bringup_nanobind.cpp`.
-- Records: it writes `CHANGELOG.md` (source path and SHA), a `README.md` skeleton and an `INDEX.md` entry; fill in
-  both before you finish.
+`--name` names the folder without model history (default: the source folder's name); a folder that is a Python package
+(has an `__init__.py`) never takes its op's name, or the package would shadow `ttnn.bringup.<ns>.<op>`. `--as-is`
+records that the copy is used unchanged. The script makes the copy a separate op of the model:
+- Namespaces: the op's C++ namespace moves under `ttnn::operations::bringup::<ns>`. Every other namespace the copy
+  declares (for example `ttnn::prim`, where device ops register their prim function) nests as `N::bringup::<ns>`; a
+  bring-up source's `::bringup` (or `::bringup::<other ns>`) becomes `::bringup::<ns>`. Without this, the copies clash
+  at link time.
+- CMake: the target becomes `ttnn_op_bringup_<ns>_<folder>`, with alias `TTNN::Ops::Bringup::<Ns>::<Folder>`. Host
+  `.cpp` files that a stock source had compiled from ttnn's central `sources.cmake` go into this target. When a stock
+  source has no `CMakeLists.txt` of its own (a subfolder of a larger target, e.g. `transformer/sdpa` in
+  `ttnn_op_transformer`), the script writes one.
+- Paths: kernel paths, install destinations and the copy's `#include`s point at the copy; a relative include that
+  leaves the source folder points at the same file from the new place.
+- Python: the op binds under `ttnn.bringup.<ns>.`, registered in `<ns>/namespace_nanobind.cpp`; a Python op is listed
+  in `<ns>/__init__.py` `PYTHON_OPS`. The op's own names in the copied code, tests and docs follow.
+- The model's folder: with its first op the script creates `<ns>/__init__.py`, `<ns>/namespace_nanobind.cpp`,
+  `<ns>/CMakeLists.txt`, the submodule in `bringup_nanobind.cpp` and the model's `INDEX.md` section.
+- Records: it writes `CHANGELOG.md` and a `README.md` skeleton that record the origin (source path and SHA, and how
+  the op entered), an `INDEX.md` entry in the model's section and, for a stock source, `tests/source.yaml`. Fill in
+  all of them before you finish.
 
-It prints any line still pointing at the source's sibling ops. Those are dependencies the fork shares with the
-original; leave them unless your change needs them.
+It prints every line still pointing outside the copy: a stock source's sibling ops, or another bring-up op (a legacy
+fork's op, the shared `ttnn.bringup._contract` / `_testing` helpers). Shared stock dependencies stay. A call into
+another bring-up op is copied too (another `--from`) or replaced; the shared helpers stay.
+
+Then clean the copy: drop what the model does not use (options, branches, kernels, tests), and from a bring-up
+source the other models' records it carried (`tests/cases.py` entries of other models, `tests/source_baseline.json`,
+which you re-record).
 
 ## 2b. Carry the source op's tests (best-effort)
 
 A fork must keep passing what its source op was tested on, not only the calls our models make. Otherwise a later model
 with another shape or placement can hit a regression nobody saw. The source op's tests stay where they are: the fork
 lists a selection in `tests/source.yaml` (fork_op.py writes the skeleton with the swap map), and
-`testing/fork_source.py` runs them in place with the original op's name pointing at the fork.
+`testing/fork_source.py` runs them in place with the original op's name pointing at the fork. A copy of a bring-up op
+brings the source's `tests/source.yaml` along, its swap map naming the copy: keep the entries that cover what the
+model uses and re-record the baseline (step 5).
 
 An op's tests are scattered and mostly mixed with other ops' (rms_norm's sit in 8+ places, mostly in files that also
 test layernorm), so pick a reasonable set, not an exhaustive one:
@@ -79,9 +109,9 @@ test layernorm), so pick a reasonable set, not an exhaustive one:
    (`testing/cards.py`), so a selection recorded on one box runs on another. Do not write card ids anywhere.
 4. Complete the `swap:` map. Every Python name the tests reach, including enum types they pass, points at the fork.
    If the tests also hand that enum to original ops, keep it and convert at the fork op instead: a swap value
-   `{op: ttnn.bringup.<op>, convert_enums: {ttnn.<Enum>: ttnn.bringup.<Enum>}}` maps each original-enum argument to
+   `{op: ttnn.bringup.<ns>.<op>, convert_enums: {ttnn.<Enum>: ttnn.bringup.<ns>.<Enum>}}` maps each original-enum argument to
    the fork enum's member of the same name (see `ttnn/ttnn/bringup/unified_routed_expert_ffn/tests/source.yaml`).
-5. Record the baseline: `python -m models.demos.common.bringup.testing.fork_source --fork <fork> --record`. It runs the
+5. Record the baseline: `python -m models.demos.common.bringup.testing.fork_source --fork <ns>/<op> --record`. It runs the
    selection on the original op and on the fork, and writes `tests/source_baseline.json`. Everything runs in the
    foreground, so when the selection is long, record one entry at a time (`--record --entry N`; the results merge into
    the baseline). The swap also hands the fork the source op's golden function, because upstream tests take their
@@ -96,9 +126,9 @@ for `ttnn.rms_norm`): the replaced op's tests are its source tests.
 
 ## 3. Change it
 
-Make the change in the fork only. Keep it as small as the need; the smaller the diff, the easier the port back.
-Forks are shared, so extending one must never change what it already does. Follow this recipe for every change to an
-existing fork, whether it is a new feature, a new argument, a new output or a bug fix:
+Make the change in the model's copy only. Keep it as small as the need; the smaller the diff, the easier the port
+back. Extending the copy must never change what the model already gets from it. Follow this recipe for every change
+to an existing op of the model, whether it is a new feature, a new argument, a new output or a bug fix:
 
 1. **Know the baseline; don't rerun it.** The fork's last known state is on record: the source tests in
    `tests/source_baseline.json`, and the model cases, which passed at their last O.1. Rerun a baseline before
@@ -121,8 +151,8 @@ existing fork, whether it is a new feature, a new argument, a new output or a bu
    setting then gets its case through task O.1 (skill `bringup-fork-tests`).
 5. **Then the full regression, once, option off.** Only after step 3 passes:
    - the fork's unit suite (`tests/unit/`, if it has one);
-   - the source-test check, `python -m models.demos.common.bringup.testing.fork_source --fork <fork>`;
-   - every model's cases, `scripts/run_safe_pytest.sh --run-all ttnn/ttnn/bringup/<fork>/tests/test_*.py`.
+   - the source-test check, `python -m models.demos.common.bringup.testing.fork_source --fork <ns>/<op>`;
+   - the model's cases, `scripts/run_safe_pytest.sh --run-all ttnn/ttnn/bringup/<ns>/<op>/tests/test_*.py`.
    Every test must pass. A failing test is never accepted because it failed before (owner, 2026-10-27: "same
    failures as the baseline" let 12 crashing tests stand for 16 days): fix it, or stop and show the owner, who alone
    may waive it (`tests.fork_waivers`). List every skip with its reason in your report; a skip that is not "this
@@ -133,7 +163,7 @@ existing fork, whether it is a new feature, a new argument, a new output or a bu
 6. **Record it.** Add a `CHANGELOG.md` entry (below), and update the `README.md` and the `INDEX.md` entry.
 
 A bug fix that has to change the default behaviour is the one exception to step 2. Say so in the changelog, and
-rerun every model's cases in step 5: they are exactly the models the fix changes.
+rerun the model's cases in step 5.
 - Kernels compile at run time, so kernel-only edits need no build. Host code (program factory, device operation,
   bindings) does.
 
@@ -151,11 +181,11 @@ Then the fork's `README.md` (the current contract; the changelog is the history)
 `models/demos/common/bringup/testing/ops_lint.py` checks: `## What it does` (for a fork: only what it adds or fixes
 over the stock op), `## Consider it instead of`, `## Options` (each with its default), `## Measured` (numbers with
 box, shapes and the file they come from; "not measured" otherwise), `## Limits`, `## How to call`, `## Used by`. And
-its `INDEX.md` entry, one line plus the stock ops to consider it instead of:
+its `INDEX.md` entry in the model's section, one line plus the stock ops to consider it instead of:
 
 ```
-- `ttnn.bringup.<op>` (<folder>): <what it does, one line>.
-  Consider instead of: <stock op>, <stock op>. -> <folder>/README.md
+- `ttnn.bringup.<ns>.<op>` (<ns>/<folder>): <what it does, one line>.
+  Consider instead of: <stock op>, <stock op>. -> <ns>/<folder>/README.md
 ```
 
 ## 4. Build
@@ -171,11 +201,17 @@ the fork and relinks ttnn. If a build dies halfway, run it again before reading 
 | `duplicate symbol` at link | the copy declares a namespace fork_op.py did not nest | nest it as `N::bringup` and qualify the references to its symbols |
 | `no member named 'X' in namespace 'ttnn::prim'` (or another nested namespace) | a relative qualification (`prim::X`, `transformer::X` from a sibling namespace) that the nesting did not rewrite | add the `::bringup` (`prim::bringup::X`); a type the fork shares with a sibling op (e.g. `SDPAProgramConfig`) goes back to the source's namespace |
 | `undefined symbol ... bringup::<op>` on `import ttnn` | a host `.cpp` is not in the fork's target | add it with `target_sources(<target> PRIVATE <file>)` |
+| `type ... is already registered` (nanobind) on `import ttnn` | the copy binds a C++ type from outside the copy (a stock type) that its source also binds | bind it once: drop the copy's `nb::class_` / `nb::enum_` of that type and use the source's |
 
 ## 5. Use it from the model
 
-- Call `ttnn.bringup.<op>` where the model called the original. Enums and constants the op binds are there too, for
-  example `ttnn.bringup.RoutedExpertActivation`. The originals' enums are different Python types; do not mix them.
+- Call `ttnn.bringup.<ns>.<op>` where the model called the original (or the other model's op). Enums and constants the
+  op binds are there too, for example `ttnn.bringup.<ns>.RoutedExpertActivation`. The originals' enums are different
+  Python types; do not mix them.
+- The model's code (`tt/`, `bringup/hooks.py`, its tests) names only `ttnn.bringup.<ns>.*` and stock ttnn: the
+  orchestrator refuses a line that names another `ttnn.bringup.*` op, and a change to another model's fork folder or to
+  a legacy flat fork (`testing/fork_scope.py`). `python -m models.demos.common.bringup.testing.fork_scope --spec
+  <spec>` lists every such line in the model's code.
 - If the model reached the op through a Python wrapper that hard-codes the original (e.g. `TtDispatchModule`), keep the
   wrapper for its setup, and call the fork directly with the wrapper's attributes (see `_dispatch` / `_combine` in
   `models/demos/mimo_v2_6_d_p/tt/experts.py`). Do not edit the wrapper.
@@ -185,14 +221,13 @@ the fork and relinks ttnn. If a build dies halfway, run it again before reading 
 - Run the model's own gate: its accuracy must not change beyond what the change intends.
 - Give the fork a test case for every call the model makes. That is the `bringup-fork-tests` skill
   (`models/demos/common/bringup/skill/bringup-fork-tests/SKILL.md`), with random inputs.
-- Run the fork's whole test folder, not only your cases: `scripts/run_safe_pytest.sh --run-all
-  ttnn/ttnn/bringup/<fork>/tests`. Another model's case failing means your change broke that model. When you extended
-  an existing fork, this is step 5 of the recipe in section 3: run it once, after the targeted tests and the model's
-  gate pass, not after every edit.
+- Run the op's whole test folder, not only your cases: `scripts/run_safe_pytest.sh --run-all
+  ttnn/ttnn/bringup/<ns>/<op>/tests`. When you extended an existing op of the model, this is step 5 of the recipe in
+  section 3: run it once, after the targeted tests and the model's gate pass, not after every edit.
 
 ## 7. For the reviewer
 
-`git diff -w --no-index <source folder> ttnn/ttnn/bringup/<fork>` shows everything. That is the mechanical renames,
-plus whitespace from the repo's formatters, plus the real changes. To see only the real changes, fork the unchanged
-source again under a scratch name (`--name <fork>_chk`), diff the two, then delete the scratch fork and restore
-`INDEX.md` and `bringup_nanobind.cpp`.
+`git diff -w --no-index <source folder> ttnn/ttnn/bringup/<ns>/<op>` shows everything. That is the mechanical
+renames, plus whitespace from the repo's formatters, plus the cleaning and the real changes. To see only those, copy
+the unchanged source again under a scratch name (`--name <op>_chk`), diff the two, then delete the scratch copy and
+restore `INDEX.md` and `<ns>/namespace_nanobind.cpp` (and `<ns>/__init__.py` for a Python op).

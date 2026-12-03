@@ -3,7 +3,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """ttnn.bringup: derived ops of model bring-ups (INDEX.md).
 
-The C++ forks are bound from ttnn._ttnn.operations.bringup and attached here by ttnn's auto-registration. The Python
+Each model's forks live in its namespace package ttnn.bringup.<ns> (a subfolder with namespace_nanobind.cpp, e.g.
+ttnn/ttnn/bringup/ds41/), made for and called by that model only; ``ttnn.bringup.<ns>`` imports that package on first
+use, and its own __init__.py registers its Python forks. The flat entries below are the legacy forks.
+
+The legacy C++ forks are bound from ttnn._ttnn.operations.bringup and attached here by ttnn's auto-registration. The Python
 forks (a ProgramDescriptor op in a subfolder) are listed in PYTHON_OPS: ``ttnn.bringup.<name>`` loads the subfolder on
 first use and registers the function as a ttnn operation named ``ttnn.bringup.<name>``, so the profiler and the
 fork-call capture see it like any other op. Nothing here imports at ``import ttnn`` time.
@@ -92,6 +96,12 @@ _stable_arg_reprs()
 
 
 def __getattr__(name):
+    from pathlib import Path
+
+    if (Path(__file__).resolve().parent / name / "namespace_nanobind.cpp").is_file():  # a model namespace package
+        import importlib
+
+        return importlib.import_module(f"{__name__}.{name}")
     if name in RETIRED_OPS:
         raise AttributeError(f"ttnn.bringup.{name} is a retired fork: use {RETIRED_OPS[name]}")
     if name not in PYTHON_OPS:

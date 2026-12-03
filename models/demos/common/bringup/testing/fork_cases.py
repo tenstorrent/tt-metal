@@ -61,6 +61,20 @@ def op_to_fork() -> dict[str, str]:
             if isinstance(node, ast.Assign) and any(getattr(t, "id", None) == "PYTHON_OPS" for t in node.targets):
                 for name, (folder, _fn) in ast.literal_eval(node.value).items():
                     out[f"ttnn.bringup.{name}"] = folder
+    # F327: a model namespace's forks, ttnn.bringup.<ns>.<op> -> <ns>/<folder>
+    from models.demos.common.bringup.testing.fork_scope import namespaces
+
+    for ns in namespaces(FORKS):
+        bind = re.compile(r'bind_function<\s*"(\w+)"\s*,\s*"ttnn\.bringup\.' + ns + r'\."\s*>')
+        for f in sorted((FORKS / ns).glob("*/*_nanobind.cpp")):
+            text = f.read_text()
+            for op in bind.findall(text) + DEF.findall(text):
+                out.setdefault(f"ttnn.bringup.{ns}.{op}", f"{ns}/{f.parent.name}")
+        ninit = FORKS / ns / "__init__.py"
+        for node in ast.parse(ninit.read_text()).body if ninit.exists() else []:
+            if isinstance(node, ast.Assign) and any(getattr(t, "id", None) == "PYTHON_OPS" for t in node.targets):
+                for name, (folder, _fn) in ast.literal_eval(node.value).items():
+                    out[f"ttnn.bringup.{ns}.{name}"] = f"{ns}/{folder}"
     return out
 
 

@@ -489,6 +489,7 @@ def _new_from_prior(a):
         data["contract"]["adapter"] = model
     for k in ("bringup_dir", "art"):
         data.get("paths", {}).pop(k, None)
+    data["forks"] = {"namespace": "$forks_namespace"}  # F327: its own fork folder, never the prior's (validate refuses)
     (b / "spec.yaml").write_text(
         f"# {model}: {data['hf_id']} on mesh {mesh[0]}x{mesh[1]}, from the prior bring-up {a.prior} "
         f"(mesh {prior.mesh[0]}x{prior.mesh[1]}). Written by `new --prior`; review, then approve intake.\n"

@@ -107,10 +107,12 @@ Ask in one message for what you cannot find out yourself, with defaults proposed
 1. `$B new --model <slug> --hf-id <id>`, then fill `models/demos/<slug>/bringup/spec.yaml` (the template comments say
    what each field is): the interview answers, `hf.revision`, `hf.parity_seq` longer than any sliding window,
    `text.wrap`, `intake.smoke`, `agents.rules`, `agents.read` (HF modeling file for the reference role, similar repo
-   models for plan and implement), `dashboard.styles`.
+   models for plan and implement), `dashboard.styles`, and `forks.namespace`: a short id for the model's own fork
+   folder (`ttnn/ttnn/bringup/<id>/`, ops called as `ttnn.bringup.<id>.<op>`; e.g. `ds41`), unique across models.
    With a prior bring-up: `$B new --prior <prior slug> --mesh R,C` instead. It copies the prior's spec with `prior` set
    and the new mesh, and writes hooks that reuse the prior's CPU side; the R.* tasks then pass on their first check
-   and the G.* tasks reuse the prior's goldens. Review every copied field (the box name, rules, reads).
+   and the G.* tasks reuse the prior's goldens. Review every copied field (the box name, rules, reads), and give it its own `forks.namespace` (the copy leaves
+   a placeholder that validation refuses).
    **tt-d-gen build**, only when `serving.require_engine` is true, as soon as the path is known and in parallel with everything else: start the `dgen-build` agent
    in the background (Agent tool, `subagent_type: dgen-build`, prompt: `REPO=<path>`). It clones or pulls tt-d-gen and
    builds its engine bindings next to it (`<path>-build/`); it never touches the device or the model repo, so it runs

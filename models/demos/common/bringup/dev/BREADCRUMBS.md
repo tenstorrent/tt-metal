@@ -3135,3 +3135,31 @@ its first 8x4 run (VF.1). `validate` now reports every contract_tests.yaml test 
 - F325 (2026-12-03, DeepSeek-V4.1 VF.2): dashboard export crashed on chunk_seconds_c8192_from0 (int() of a suffixed name); only chunk_seconds_c<N> is parsed now.
 
 - F326 (2026-12-03, DeepSeek-V4.1 PL.1): a results record over the repo's 500 KB hook limit (results/PL.1.json, 811 KB) stays on disk, out of the gate commit (the hook refused PL.1's passed gate). Selftest: test_core.py::test_a_results_record_over_the_hook_limit_stays_out_of_the_commit.
+
+## F327 (2026-12-03, owner): model-scoped forks
+Owner: stop forking ops into one shared bring-up folder and extending them for every model; every model gets its own
+folder, and every op it forks, copies to extend or copies to use as-is is created there, named for that model only
+("ttnn.bringup.ds41"; no maintenance commitment, easier to mainline).
+- Spec: `forks: {namespace: <ns>}` (core/spec.py `_validate_forks`): a lower-case identifier of at most 16
+  characters, not a keyword or a legacy fork folder's name, unique across models/demos/*/bringup/{spec.yaml,
+  ledgers/*/spec.yaml} (specs of the same model_dir share it). defaults.yaml `forks.namespace: null`; the spec template
+  asks for it, `new --prior` leaves a placeholder that validation refuses.
+- ttnn/ttnn/bringup/fork_op.py `--model <ns>` writes ttnn/ttnn/bringup/<ns>/<op>/ from a stock op (positional) or
+  `--from` a legacy flat fork / another model's copy (`--as-is` recorded); README.md `## Origin` and CHANGELOG.md record
+  source path and SHA. C++ namespace ttnn::operations::bringup::<ns> (other namespaces nest as N::bringup::<ns>),
+  target ttnn_op_bringup_<ns>_<op>, alias TTNN::Ops::Bringup::<Ns>::<Op>, Python prefix "ttnn.bringup.<ns>.". The
+  first op creates <ns>/__init__.py (PYTHON_OPS), <ns>/namespace_nanobind.cpp (the folder's marker), <ns>/CMakeLists.txt,
+  the submodule in bringup_nanobind.cpp (MODEL NAMESPACES markers) and the model's INDEX.md section ("## Model forks").
+  ttnn/ttnn/bringup/CMakeLists.txt links a namespace's BRINGUP_NAMESPACE_TARGETS; ttnn.bringup.<ns> imports the package
+  (ttnn/ttnn/bringup/__init__.py), ttnn/ttnn/__init__.py attaches nested nanobind submodules recursively. The legacy
+  flat forks and their registration are unchanged. Not built here (CPU only): the first DeepSeek move batch builds it.
+- Lint (testing/fork_scope.py, orchestrator after ops_lint; only for specs with forks.namespace): a line the step adds
+  to the model's tt/, bringup/hooks.py or tests/ naming a ttnn.bringup.* outside ttnn.bringup.<ns> (attribute, import,
+  bare `ttnn.bringup`), and a change under another namespace folder or a legacy / new flat fork folder, are refused
+  with file:line and the rule. `python -m models.demos.common.bringup.testing.fork_scope --spec <spec>` scans every
+  line. ops_lint reads <ns>/<op> folders and offers other models' ops (to copy) only to scoped models; fork_cases /
+  fork_suite find namespace forks.
+- Docs: skill bringup-fork-op and bringup-fork-tests, agents/bringup-engineer.md rules 6 and 16, INDEX.md, README.md.
+  No spec declares forks.namespace yet: DeepSeek's migration (ds41) runs as its own ledger tasks.
+  Selftest: selftest/test_fork_scope.py (spec field, fork_op.py from stock / legacy / another model's copy / Python op on
+  a temp tree, refusals, the lint, the orchestrator wiring).

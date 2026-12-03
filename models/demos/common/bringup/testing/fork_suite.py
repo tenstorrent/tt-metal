@@ -40,7 +40,12 @@ FORKS = REPO / "ttnn" / "ttnn" / "bringup"
 
 
 def all_forks() -> list[str]:
-    return sorted(p.parent.name for p in FORKS.glob("*/tests") if p.is_dir())
+    """Every fork with tests: legacy flat forks <op>, and model namespaces' <ns>/<op> (F327)."""
+    from models.demos.common.bringup.testing.fork_scope import namespaces
+
+    flat = [p.parent.name for p in FORKS.glob("*/tests") if p.is_dir()]
+    scoped = [f"{ns}/{p.parent.name}" for ns in namespaces(FORKS) for p in (FORKS / ns).glob("*/tests") if p.is_dir()]
+    return sorted(flat + scoped)
 
 
 def unit(fork: str, runner=None, box=None) -> dict:

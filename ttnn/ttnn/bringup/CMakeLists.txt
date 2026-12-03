@@ -1,12 +1,19 @@
 # Derived ("forked") TTNN ops of agentic model bring-ups; see INDEX.md. Every subfolder with a CMakeLists.txt is
-# one fork, made by fork_op.py (target ttnn_op_bringup_<folder>). ttnncpp links TTNN::Ops::Bringup.
+# either one legacy flat fork (target ttnn_op_bringup_<folder>) or a model namespace (a folder with
+# namespace_nanobind.cpp: its CMakeLists.txt adds the model's forks, targets ttnn_op_bringup_<ns>_<op>, and returns
+# them in BRINGUP_NAMESPACE_TARGETS). fork_op.py makes both kinds of fork. ttnncpp links TTNN::Ops::Bringup.
 file(GLOB children RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/*/CMakeLists.txt)
 list(SORT children)
 set(bringup_targets "")
 foreach(child ${children})
     get_filename_component(dir ${child} DIRECTORY)
+    set(BRINGUP_NAMESPACE_TARGETS "")
     add_subdirectory(${dir})
-    list(APPEND bringup_targets ttnn_op_bringup_${dir})
+    if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${dir}/namespace_nanobind.cpp)
+        list(APPEND bringup_targets ${BRINGUP_NAMESPACE_TARGETS})
+    else()
+        list(APPEND bringup_targets ttnn_op_bringup_${dir})
+    endif()
 endforeach()
 
 add_library(ttnn_op_bringup INTERFACE)
