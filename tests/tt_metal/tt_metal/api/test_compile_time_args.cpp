@@ -24,6 +24,7 @@
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
+#include "impl/program/program_impl.hpp"
 
 using namespace tt;
 using namespace tt::tt_metal;
@@ -178,4 +179,87 @@ TEST_F(CompileTimeArgsTest, TensixTestNamedCompileTimeArgsExceedingArgvLimit) {
         << "'very_long_parameter_name_that_someone_could_potentially_use_to_try_to_break_the_kernel' should be 456";
     ASSERT_EQ(results[2], compile_time_args[2]) << "'buffer_size' should be 1024";
     ASSERT_EQ(results[3], compile_time_args[3]) << "\"\" should be 3";
+}
+
+namespace {
+
+constexpr const char* kIndexedKernelPath =
+    "tests/tt_metal/tt_metal/test_kernels/misc/named_compile_time_args_indexed_kernel.cpp";
+
+// CH_{i}_VAL = 100 + i for i in [0, num_channels), plus names that are close to those but must never match.
+std::unordered_map<std::string, uint32_t> make_indexed_named_args(uint32_t num_channels) {
+    std::unordered_map<std::string, uint32_t> named_args = {
+        {"NUM_CH", num_channels},
+        {"CH_01_VAL", 9001},   // leading zero
+        {"CH_1_VALUE", 9002},  // longer suffix
+        {"XCH_1_VAL", 9003},   // longer prefix
+        {"CH_1_VAL_X", 9004},  // text after the suffix
+    };
+    for (uint32_t i = 0; i < num_channels; i++) {
+        named_args.emplace("CH_" + std::to_string(i) + "_VAL", 100 + i);
+    }
+    return named_args;
+}
+
+}  // namespace
+
+// Eleven channels so that CH_1_VAL and CH_10_VAL are both present and each index reads its own value. The masked read
+// (named_ct_arg_array_if, offset 1) takes CH_{i + 1}_VAL at even i below 10 and the fill value (0xFFFFFFFF) elsewhere;
+// at i = 10 it would need CH_11_VAL, which is not passed, so the kernel builds only if the indices the mask leaves out
+// are not looked up.
+TEST_F(CompileTimeArgsTest, TensixTestNamedCompileTimeArgsIndexed) {
+    auto mesh_device = get_mesh_device();
+    CoreCoord core = {0, 0};
+    auto& cq = mesh_device->mesh_command_queue();
+    auto device_range = distributed::MeshCoordinateRange(mesh_device->shape());
+    distributed::MeshWorkload workload;
+    Program program = CreateProgram(*mesh_device);
+    workload.add_program(device_range, std::move(program));
+    auto& program_ = workload.get_programs().at(device_range);
+
+    const uint32_t write_addr = mesh_device->allocator()->get_base_allocator_addr(tt_metal::HalMemType::L1);
+    const uint32_t num_channels = 11;
+
+    CreateKernel(
+        program_,
+        kIndexedKernelPath,
+        core,
+        DataMovementConfig{
+            .processor = DataMovementProcessor::RISCV_0,
+            .noc = NOC::RISCV_0_default,
+            .defines = {{"WRITE_ADDRESS", std::to_string(write_addr)}},
+            .named_compile_args = make_indexed_named_args(num_channels)});
+    distributed::EnqueueMeshWorkload(cq, workload, false);
+    distributed::Finish(cq);
+
+    std::vector<uint32_t> results;
+    slow_dispatch::ReadFromL1(*mesh_device, core, write_addr, (1 + 2 * num_channels) * sizeof(uint32_t), results);
+
+    ASSERT_EQ(results[0], num_channels);
+    for (uint32_t i = 0; i < num_channels; i++) {
+        EXPECT_EQ(results[1 + i], 100 + i) << "CH_" << i << "_VAL";
+        const bool present = i % 2 == 0 && i + 1 < num_channels;
+        EXPECT_EQ(results[1 + num_channels + i], present ? 100 + i + 1 : 0xFFFFFFFF) << "masked index " << i;
+    }
+}
+
+// With CH_10_VAL left out, reading index 10 must fail the build rather than match CH_1_VAL.
+TEST_F(CompileTimeArgsTest, TensixTestNamedCompileTimeArgsIndexedMissingNameFailsToCompile) {
+    auto mesh_device = get_mesh_device();
+    Program program = CreateProgram(*mesh_device);
+
+    auto named_args = make_indexed_named_args(11);
+    named_args.erase("CH_10_VAL");
+
+    CreateKernel(
+        program,
+        kIndexedKernelPath,
+        CoreCoord{0, 0},
+        DataMovementConfig{
+            .processor = DataMovementProcessor::RISCV_0,
+            .noc = NOC::RISCV_0_default,
+            .defines = {{"WRITE_ADDRESS", "0"}},
+            .named_compile_args = named_args});
+
+    EXPECT_ANY_THROW(program.impl().compile(mesh_device.get()));
 }

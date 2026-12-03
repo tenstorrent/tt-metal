@@ -1024,19 +1024,7 @@ MasterRouterCandidate FabricEriscDatamoverBuilder::describe_master_router_candid
     };
 }
 
-/*
- * Channel allocations CT args schema (ChannelAllocations format):
- * 1) Alignment tag (0xabcd1234)
- * 2) num_entries: total channel data entries (sender + receiver)
- * 3) Per-entry data: [base_addr, num_slots] × num_entries
- * 4) Sender channel-to-entry index mapping (NUM_SENDER_CHANNELS entries)
- * 5) Receiver channel-to-entry index mapping (NUM_RECEIVER_CHANNELS entries)
- *
- * Then remote channel allocations block (same format, receiver-only), then downstream sender data.
- */
-
-FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_compile_time_args(
-    uint32_t risc_id) const {
+std::unordered_map<std::string, uint32_t> FabricEriscDatamoverBuilder::get_compile_time_args(uint32_t risc_id) const {
     TT_ASSERT(inter_domain_ || this->local_fabric_node_id != this->peer_fabric_node_id);
     // The router's shape, which the kernel reads back from these args (read_router_shape) and walks its runtime args by
     const RouterShape router_shape = this->get_router_shape();
@@ -1401,8 +1389,8 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
     named_args["UDM_MODE"] = router_shape.udm_mode ? 1 : 0;
     named_args["LOCAL_RELAY_NUM_BUFFERS"] = this->udm_mode ? this->local_tensix_relay_num_buffers : 0;
 
-    // --- Sender channel connection info addresses (always emit MAX entries) ---
-    for (size_t i = 0; i < max_sender_channels; i++) {
+    // --- Sender channel connection info addresses (one per sender channel) ---
+    for (size_t i = 0; i < num_sender_channels; i++) {
         named_args[fmt::format("LOCAL_SENDER_CH_{}_CONN_INFO_ADDR", i)] =
             static_cast<uint32_t>(config.sender_channels_worker_conn_info_base_address[i]);
     }
@@ -1414,12 +1402,12 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
     named_args["NOTIFY_WORKER_OF_READ_COUNTER_UPDATE_SRC_ADDR"] =
         static_cast<uint32_t>(config.notify_worker_of_read_counter_update_src_address);
 
-    // --- Channel servicing flags (always emit MAX entries) ---
-    for (size_t i = 0; i < max_sender_channels; i++) {
+    // --- Channel servicing flags (one per channel) ---
+    for (size_t i = 0; i < num_sender_channels; i++) {
         named_args[fmt::format("IS_SENDER_CHANNEL_{}_SERVICED", i)] =
             static_cast<uint32_t>(this->is_sender_channel_serviced_[risc_id][i]);
     }
-    for (size_t i = 0; i < builder_config::num_max_receiver_channels; i++) {
+    for (size_t i = 0; i < num_receiver_channels; i++) {
         named_args[fmt::format("IS_RECEIVER_CHANNEL_{}_SERVICED", i)] =
             static_cast<uint32_t>(this->is_receiver_channel_serviced_[risc_id][i]);
     }
@@ -1487,95 +1475,83 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
         named_args["MESH_X_SIZE"] = mesh_shape[1];
         // Both carrier VCs accept intermesh landings: neighboring workers inject on VC0, so landings
         // are not confined to VC1. VC2 is excluded by builder policy.
-        for (size_t i = 0; i < builder_config::num_max_receiver_channels; i++) {
+        for (size_t i = 0; i < num_receiver_channels; i++) {
             const bool lands_vc2 = inter_domain_ && i == (num_receiver_channels == 2 ? 1u : 2u);
             named_args[fmt::format("IS_RECEIVER_CHANNEL_{}_INTERMESH_INGRESS", i)] =
                 ((is_inter_mesh && i < 2) || lands_vc2) ? 1 : 0;
         }
     }
 
-    // --- Sender channel per-channel arrays (always emit MAX entries; 0 for unused) ---
-    for (size_t i = 0; i < max_sender_channels; i++) {
-        const bool has_static_peer =
-            (i < num_sender_channels) ? this->sender_channel_connection_liveness_check_disable_array[i] : false;
+    // --- Sender channel per-channel arrays (one per sender channel) ---
+    for (size_t i = 0; i < num_sender_channels; i++) {
+        const bool has_static_peer = this->sender_channel_connection_liveness_check_disable_array[i];
         named_args[fmt::format("SENDER_CH_{}_LIVE_CHECK_SKIP", i)] =
-            (i < num_sender_channels) ? static_cast<uint32_t>(has_static_peer || should_force_internal_sender_skip(i))
-                                      : 0;
+            static_cast<uint32_t>(has_static_peer || should_force_internal_sender_skip(i));
     }
-    for (size_t i = 0; i < max_sender_channels; i++) {
+    for (size_t i = 0; i < num_sender_channels; i++) {
         // Gate the bringup wait on trimming: a trimmed sender channel is never stepped, so it must
         // not wait for its upstream receiver to open the connection (a fully-trimmed receiver never
         // opens). Safe because a serviced static sender implies its upstream receiver forwarded
         // during capture and is therefore still serviced.
         // (Kernel-side gating exists only in the multi-TXQ branch of wait_for_static_connection_to_ready;
         // the common non-multi-TXQ branch intentionally has no serviced gate.)
-        named_args[fmt::format("SENDER_CH_{}_WAIT_STATIC_CONNECTION", i)] =
-            (i < num_sender_channels) ? static_cast<uint32_t>(
-                                            this->sender_channel_connection_liveness_check_disable_array[i] &&
-                                            this->is_sender_channel_serviced_[risc_id][i])
-                                      : 0;
+        named_args[fmt::format("SENDER_CH_{}_WAIT_STATIC_CONNECTION", i)] = static_cast<uint32_t>(
+            this->sender_channel_connection_liveness_check_disable_array[i] &&
+            this->is_sender_channel_serviced_[risc_id][i]);
     }
-    for (size_t i = 0; i < max_sender_channels; i++) {
+    for (size_t i = 0; i < num_sender_channels; i++) {
         named_args[fmt::format("SENDER_CH_{}_WORKER_CONNECTION_SEMAPHORE_ADDR", i)] =
-            (i < num_sender_channels && is_worker_channel(i))
-                ? static_cast<uint32_t>(config.sender_channels_connection_semaphore_address[i])
-                : 0;
+            is_worker_channel(i) ? static_cast<uint32_t>(config.sender_channels_connection_semaphore_address[i]) : 0;
     }
     // Which sender channel positions are worker channels (is_worker_channel above), whether or not trimming services
     // them. LIVE_CHECK_SKIP is the connection protocol, which differs from the role on a channel trimming forces on.
-    for (size_t i = 0; i < max_sender_channels; i++) {
-        named_args[fmt::format("SENDER_CH_{}_IS_WORKER_CHANNEL", i)] =
-            (i < num_sender_channels) ? static_cast<uint32_t>(is_worker_channel(i)) : 0;
+    for (size_t i = 0; i < num_sender_channels; i++) {
+        named_args[fmt::format("SENDER_CH_{}_IS_WORKER_CHANNEL", i)] = static_cast<uint32_t>(is_worker_channel(i));
     }
-    for (size_t i = 0; i < max_sender_channels; i++) {
+    for (size_t i = 0; i < num_sender_channels; i++) {
         named_args[fmt::format("SENDER_CH_{}_IS_INJECTION", i)] =
-            (i < num_sender_channels)
-                ? static_cast<uint32_t>(this->sender_channel_is_traffic_injection_channel_array.at(i))
-                : 0;
+            static_cast<uint32_t>(this->sender_channel_is_traffic_injection_channel_array.at(i));
     }
-    for (size_t i = 0; i < max_sender_channels; i++) {
+    for (size_t i = 0; i < num_sender_channels; i++) {
         named_args[fmt::format("SENDER_CH_{}_ACK_NOC_ID", i)] =
-            (i < num_sender_channels) ? static_cast<uint32_t>(config.sender_channel_ack_noc_ids[i]) : 0;
+            static_cast<uint32_t>(config.sender_channel_ack_noc_ids[i]);
     }
     // A worker channel's credits go out on a command buffer of their own, so the router can keep it programmed for
     // them: VC0's worker channel on WR, VC2's on WR_REG. Every other channel keeps the config's (the atomics buffer).
     using NocCmdBuf = FabricEriscDatamoverConfig::NocCmdBuf;
     const bool rd_cmd_buf_unused_by_receiver =
         !should_risc_service_receiver_channels(config.arch, config.num_riscv_cores, risc_id);
-    for (size_t i = 0; i < max_sender_channels; i++) {
+    for (size_t i = 0; i < num_sender_channels; i++) {
         NocCmdBuf ack_cmd_buf = config.sender_channel_ack_cmd_buf_ids[i];
-        if (i < num_sender_channels && is_host_rdma_channel(i)) {
+        if (is_host_rdma_channel(i)) {
             ack_cmd_buf = rd_cmd_buf_unused_by_receiver ? NocCmdBuf::RD_CMD_BUF : NocCmdBuf::WR_CMD_BUF;
-        } else if (i < num_sender_channels && is_worker_channel(i)) {
+        } else if (is_worker_channel(i)) {
             ack_cmd_buf =
                 i == get_worker_connected_sender_channel() ? NocCmdBuf::WR_CMD_BUF : NocCmdBuf::WR_REG_CMD_BUF;
         }
-        named_args[fmt::format("SENDER_CH_{}_ACK_CMD_BUF_ID", i)] =
-            (i < num_sender_channels) ? static_cast<uint32_t>(ack_cmd_buf) : 0;
+        named_args[fmt::format("SENDER_CH_{}_ACK_CMD_BUF_ID", i)] = static_cast<uint32_t>(ack_cmd_buf);
     }
 
-    // --- Receiver channel per-channel arrays (always emit MAX entries; 0 for unused) ---
-    for (size_t i = 0; i < builder_config::num_max_receiver_channels; i++) {
+    // --- Receiver channel per-channel arrays (one per receiver channel) ---
+    for (size_t i = 0; i < num_receiver_channels; i++) {
         named_args[fmt::format("RX_CH_{}_FWD_NOC_ID", i)] =
-            (i < num_receiver_channels) ? static_cast<uint32_t>(config.receiver_channel_forwarding_noc_ids[i]) : 0;
+            static_cast<uint32_t>(config.receiver_channel_forwarding_noc_ids[i]);
     }
-    for (size_t i = 0; i < builder_config::num_max_receiver_channels; i++) {
+    for (size_t i = 0; i < num_receiver_channels; i++) {
         named_args[fmt::format("RX_CH_{}_FWD_DATA_CMD_BUF_ID", i)] =
-            (i < num_receiver_channels) ? static_cast<uint32_t>(config.receiver_channel_forwarding_data_cmd_buf_ids[i])
-                                        : 0;
+            static_cast<uint32_t>(config.receiver_channel_forwarding_data_cmd_buf_ids[i]);
     }
-    for (size_t i = 0; i < builder_config::num_max_receiver_channels; i++) {
+    for (size_t i = 0; i < num_receiver_channels; i++) {
         named_args[fmt::format("RX_CH_{}_FWD_SYNC_CMD_BUF_ID", i)] =
-            (i < num_receiver_channels) ? static_cast<uint32_t>(config.receiver_channel_forwarding_sync_cmd_buf_ids[i])
-                                        : 0;
+            static_cast<uint32_t>(config.receiver_channel_forwarding_sync_cmd_buf_ids[i]);
     }
-    for (size_t i = 0; i < builder_config::num_max_receiver_channels; i++) {
+    for (size_t i = 0; i < num_receiver_channels; i++) {
         named_args[fmt::format("RX_CH_{}_LOCAL_WRITE_NOC_ID", i)] =
-            (i < num_receiver_channels) ? static_cast<uint32_t>(config.receiver_channel_local_write_noc_ids[i]) : 0;
+            static_cast<uint32_t>(config.receiver_channel_local_write_noc_ids[i]);
     }
-    for (size_t i = 0; i < builder_config::num_max_receiver_channels; i++) {
+    for (size_t i = 0; i < num_receiver_channels; i++) {
         named_args[fmt::format("RX_CH_{}_LOCAL_WRITE_CMD_BUF_ID", i)] =
-            (i < num_receiver_channels) ? static_cast<uint32_t>(config.receiver_channel_local_write_cmd_buf_ids[i]) : 0;
+            static_cast<uint32_t>(config.receiver_channel_local_write_cmd_buf_ids[i]);
     }
     named_args["EDM_NOC_VC_FORWARD"] = config.edm_noc_vc_forward;
     named_args["EDM_NOC_VC_LOCAL_WRITE"] = config.edm_noc_vc_local_write;
@@ -1655,8 +1631,7 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
     }
 
     // Receiver transaction IDs, per receiver channel: its completion group size, its number of IDs and its first ID,
-    // from the channel's final slot count and whether it is credited slot by slot (fabric_trid_allocator.hpp). Unused
-    // channels: 1 / 0 / 0.
+    // from the channel's final slot count and whether it is credited slot by slot (fabric_trid_allocator.hpp).
     {
         namespace trids = tt::tt_fabric::trid_allocator;
         std::vector<trids::ReceiverChannel> receivers;
@@ -1685,30 +1660,25 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
             this->local_fabric_node_id,
             this->my_eth_channel,
             ids.error.value_or(""));
-        for (size_t c = 0; c < builder_config::num_max_receiver_channels; ++c) {
-            const bool used = c < ids.channels.size();
-            named_args[fmt::format("RX_CH_{}_COMPLETION_GROUP_SIZE", c)] =
-                used ? static_cast<uint32_t>(ids.channels[c].group_size) : 1;
-            named_args[fmt::format("RX_CH_{}_NUM_TRIDS", c)] =
-                used ? static_cast<uint32_t>(ids.channels[c].num_ids) : 0;
-            named_args[fmt::format("RX_CH_{}_TRID_START", c)] = used ? static_cast<uint32_t>(ids.channels[c].start) : 0;
-            if (used) {
-                const trids::ChannelIds& ch = ids.channels[c];
-                log_debug(
-                    tt::LogFabric,
-                    "Fabric receiver transaction IDs: fabric node {}, Ethernet channel {}, RX_CH_{}: {} slots in "
-                    "groups of {}{}: {} groups, IDs {}..{} ({})",
-                    this->local_fabric_node_id,
-                    this->my_eth_channel,
-                    c,
-                    receivers[c].slots,
-                    ch.group_size,
-                    receivers[c].credit_each_slot ? " (credited per slot)" : "",
-                    ch.groups,
-                    ch.start,
-                    ch.start + ch.num_ids - 1,
-                    ch.num_ids >= ch.groups ? "one per group" : fmt::format("shared: group & {}", ch.num_ids - 1));
-            }
+        for (size_t c = 0; c < ids.channels.size(); ++c) {
+            const trids::ChannelIds& ch = ids.channels[c];
+            named_args[fmt::format("RX_CH_{}_COMPLETION_GROUP_SIZE", c)] = static_cast<uint32_t>(ch.group_size);
+            named_args[fmt::format("RX_CH_{}_NUM_TRIDS", c)] = static_cast<uint32_t>(ch.num_ids);
+            named_args[fmt::format("RX_CH_{}_TRID_START", c)] = static_cast<uint32_t>(ch.start);
+            log_debug(
+                tt::LogFabric,
+                "Fabric receiver transaction IDs: fabric node {}, Ethernet channel {}, RX_CH_{}: {} slots in "
+                "groups of {}{}: {} groups, IDs {}..{} ({})",
+                this->local_fabric_node_id,
+                this->my_eth_channel,
+                c,
+                receivers[c].slots,
+                ch.group_size,
+                receivers[c].credit_each_slot ? " (credited per slot)" : "",
+                ch.groups,
+                ch.start,
+                ch.start + ch.num_ids - 1,
+                ch.num_ids >= ch.groups ? "one per group" : fmt::format("shared: group & {}", ch.num_ids - 1));
         }
     }
 
@@ -1746,25 +1716,20 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
     named_args["SENDER_CREDIT_AMORTIZATION_FREQUENCY"] = sender_amort_freq;
     named_args["RECEIVER_CREDIT_AMORTIZATION_FREQUENCY"] = receiver_amort_freq;
 
-    // ===== Build positional args (channel allocations + downstream data) =====
-    std::vector<uint32_t> ct_args;
-
-    // Emit local channel allocations
+    // Channel allocations: this router's channels, then the link peer's receivers its senders write into
     auto* static_alloc_ptr = dynamic_cast<FabricStaticSizedChannelsAllocator*>(config.channel_allocator.get());
     TT_FATAL(static_alloc_ptr != nullptr, "Channel allocator must be a FabricStaticSizedChannelsAllocator");
-    static_alloc_ptr->emit_channel_allocations_ct_args(ct_args, num_sender_channels, num_receiver_channels);
+    const std::array<size_t, builder_config::MAX_NUM_VCS> kernel_sender_channels_per_vc = {
+        actual_sender_channels_vc0, actual_sender_channels_vc1, actual_sender_channels_vc2};
+    static_alloc_ptr->emit_channel_allocations_ct_args(
+        named_args, kernel_sender_channels_per_vc, num_sender_channels, num_receiver_channels);
+    emit_peer_receiver_allocations_ct_args(named_args, peer_layout, *static_alloc_ptr, num_receiver_channels);
 
-    // Emit remote channel allocations
-    ct_args.push_back(0xabaddad6);
-    emit_peer_receiver_allocations_ct_args(ct_args, peer_layout, *static_alloc_ptr, num_receiver_channels);
-
-    // Downstream sender data
-    ct_args.push_back(0xabaddad7);
-    receiver_channel_to_downstream_adapter->emit_ct_args(ct_args, config.num_fwd_paths);
-    ct_args.push_back(0xabaddad9);
+    // Downstream sender channel slot counts
+    receiver_channel_to_downstream_adapter->emit_ct_args(named_args);
 
     validate_router_config(config.arch, named_args);
-    return {std::move(ct_args), std::move(named_args)};
+    return named_args;
 }
 
 FabricRouterDiagnosticBufferMap FabricEriscDatamoverConfig::get_telemetry_and_metadata_buffer_map() const {
