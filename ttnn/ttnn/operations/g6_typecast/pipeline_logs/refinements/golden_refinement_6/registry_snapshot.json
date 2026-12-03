@@ -1,0 +1,58 @@
+{
+  "supported": {
+    "dtype": [
+      "BFLOAT16",
+      "FLOAT32",
+      "BFLOAT8_B",
+      "BFLOAT4_B",
+      "INT32",
+      "UINT32",
+      "UINT16",
+      "UINT8",
+      "INT8",
+      "FP8_E4M3"
+    ],
+    "output_dtype": [
+      "BFLOAT16",
+      "FLOAT32",
+      "BFLOAT8_B",
+      "BFLOAT4_B",
+      "INT32",
+      "UINT32",
+      "UINT16",
+      "UINT8",
+      "INT8",
+      "FP8_E4M3"
+    ],
+    "layout": [
+      "TILE",
+      "ROW_MAJOR"
+    ],
+    "buffer": [
+      "dram",
+      "l1"
+    ],
+    "alignment": [
+      "tile_aligned",
+      "w_non_aligned",
+      "h_non_aligned"
+    ],
+    "rank": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8
+    ]
+  },
+  "exclusions": [],
+  "invalid": [
+    {
+      "output_dtype": "BFLOAT8_B",
+      "layout": "ROW_MAJOR"
+    }
+  ]
+}
