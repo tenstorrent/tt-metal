@@ -42,7 +42,6 @@ inline void _llk_unpack_AB_sub_bcast_col_init_custom_(const ckernel::TensorShape
 // Custom blocked unpack: one SrcB tile + ct_dim SrcA tiles.
 inline void _llk_unpack_AB_sub_bcast_col_custom_(const std::uint32_t address_a, const std::uint32_t address_b, const std::uint32_t ct_dim = 1)
 {
-    namespace hcfg   = hal::cfg;
     namespace sync   = hal::sync;
     namespace adc    = hal::counters::adc;
     namespace unpack = hal::unpack;
@@ -65,16 +64,15 @@ inline void _llk_unpack_AB_sub_bcast_col_custom_(const std::uint32_t address_a, 
     // Stall unpacker until pending CFG writes from Trisc have completed
     sync::wait::stall<sync::StallTarget::Unpack, sync::StallCondition::RiscvAccessProcessed>();
 
-    constexpr unpack::Transfer unpack_srcb {.handoff = unpack::SrcHandoff::FlipAndSetDataValid};
-    constexpr unpack::Transfer unpack_srca {.handoff = unpack::SrcHandoff::FlipAndSetDataValid};
+    constexpr unpack::Transfer unpack_tile {.handoff = unpack::SrcHandoff::FlipAndSetDataValid};
 
     // Unpack srcB once (it will be reused via broadcast for all srcA tiles)
-    unpack::Unpacker1.transfer<unpack_srcb>();
+    unpack::Unpacker1.transfer<unpack_tile>();
 
     // Unpack srcA tiles sequentially
     for (std::uint32_t i = 0; i < ct_dim; i++)
     {
-        unpack::Unpacker0.transfer<unpack_srca>();
+        unpack::Unpacker0.transfer<unpack_tile>();
         // SrcA ch0_w += 1
         adc::set<adc::AddrCounter {.action = adc::Action::Increment, .channel0 = {.w = 1}}.for_clients<adc::Client::Unpacker0>()>();
     }
