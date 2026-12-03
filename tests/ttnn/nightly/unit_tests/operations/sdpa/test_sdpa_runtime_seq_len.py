@@ -132,6 +132,21 @@ def test_sdpa_runtime_seq_len_rejects_causal(device, expect_error) -> None:
         ttnn.transformer.scaled_dot_product_attention(t, t, t, is_causal=True, runtime_seq_len=True)
 
 
+# A sharded output's accessor takes its shape at compile time.
+def test_sdpa_runtime_seq_len_rejects_sharded_output(device, expect_error) -> None:
+    t = ttnn.from_torch(torch.randn(1, 1, 64, 64), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    memory_config = ttnn.create_sharded_memory_config(
+        [64, 64],
+        core_grid=ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))}),
+        strategy=ttnn.ShardStrategy.HEIGHT,
+        use_height_and_width_as_shard_shape=True,
+    )
+    with expect_error(RuntimeError, "sharded output"):
+        ttnn.transformer.scaled_dot_product_attention(
+            t, t, t, is_causal=False, memory_config=memory_config, runtime_seq_len=True
+        )
+
+
 # fp32_dest_acc_en=False selects the streaming compute path, which bakes the K
 # length into its kernel.
 def test_sdpa_runtime_seq_len_rejects_streaming(device, expect_error) -> None:
