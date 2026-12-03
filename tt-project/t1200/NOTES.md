@@ -127,3 +127,64 @@ blx04 jobs 0 of 10, box-minutes 0 of 90, flips 0 of 3, first-forward compares 0 
 ## Caps used (00:18 PST 12-03)
 
 blx04 jobs 0 of 10, box-minutes 0 of 90, flips 0 of 3, first-forward compares 0 of 2, notifies 0 of 3.
+
+## Run 4474 (04:37 PST 12-03 on): the pause is over, both chains and the reference are started
+
+State at 05:30 PST 12-03. Three detached jobs of run 4474 are alive; none needs a model run to go on.
+
+1. Chain a, `chain1200.sh` (state `s3hfc.*` here; log and rc `tt-project/state/runs/4474/chain1200.{log,rc}`).
+   - 04:38 PST started; /home 389 G free.
+   - Leaf job 417 (tt-metal main, Sulphur 3 + HyperFlow 8 transformer leaf): queued 04:39, ran 04:54-05:04 PST,
+     exit 0, 553.4 s on the box. Leaf ok: 535 files, names and sizes 4e8e162e9d0726a9; /home 321 G after it.
+     The leaf: `/home/smarton/fasth3/data/t1200/dit_cache-main-s3hf/minimax-h3/transformer_resident_adaln_minimax_h3_hyperflow_8step_v1.0_9297f4505bfd_x1.0`
+     (ours' cache dir links to it). It is deleted by a model run, never by a chain, after the last render that needs it.
+   - Like-main job 422 submitted 05:06 PST; at 05:23 PST first in line behind job 420 (another project's).
+   - After it, by itself: export and banner numbers (`post`), `s3hfc.branch` (stays | changes | undecided), the
+     three flips f1 f2 f3 when `stays`, then the second seed (e42 on main, d42 on ours) when its room check passes,
+     last line of `s3hfc.results`: "chain a done ...".
+2. The authors' code on CPU, `refwait1200.sh` -> `refrun1200.sh` -> `ref1200.py` (log and rc
+   `tt-project/state/runs/4474/ref1200.{log,rc}`): started its gates at 05:06 PST; it waits, model-free, for two
+   other tasks' references to end and for memory (216 GB wanted, 343 GB there at 05:06 PST). Output
+   `/home/smarton/fasth3/data/t1200/ref/ex4-s44-f22` (empty until it starts): `noise-*.npy` at the draw,
+   `forwardNN-{x,xa,v,va,timestep}.npy` per forward, `record.json`, `DONE`.
+3. Chain b, `chaintw1200.sh` (state `s3hft.*` here; log and rc `tt-project/state/runs/4474/chaintw1200.{log,rc}`),
+   started 05:23 PST. It waits for chain a's end, then:
+   - only when `s3hfc.branch` is `changes`: the first-forward compare, jobs ffm (main) and ffo (ours set like main)
+     at 1344x768 from job 226's noise, latents after every forward kept, then `cmp1200.py`
+     (`hf8-cause/main-vs-ours-states-ff.txt`). `undecided` is left to a model run.
+   - waits for the reference's `noise-video.npy` and `noise-audio.npy`, then the twins twm (main) and two (ours,
+     every switchable change off) at 448x256, 22 frames, from the reference's start noise;
+   - waits for the reference's `DONE` (6 h at most), then `cmp1200.py`: `hf8-cause/authors-vs-device.txt`
+     (per forward, each leg against the authors' state; which is closer) and `main-vs-ours-states-tw.txt`.
+   It counts chain a's jobs with its own (10 jobs, 5400 box seconds for the task).
+   **Never start chain a again while chain b runs**: chain a counts only its own jobs.
+
+New files of this run (all in this folder): `drive_tw1200.py` (the driver of the four state-saving jobs: it replaces
+the tree's drawn noise by a given one, keeps the latents after each forward as `<NAME>.fwdNN.npy` / `.afwdNN.npy`,
+the decode's rows, a record `<NAME>.json`), `runtw1200.sh` (job script: `<commit> <budget | check> <twm|two|ffm|ffo>`;
+exit 0 kept, 7 out of time, 3 an input missing), `cmp1200.py` (the CPU compare; reads only .npy with pickle off and
+the JSON records; finds how the authors' forward-0 input holds the video by matching it against the saved noise;
+tested on made-up arrays in both layouts), `chaintw1200.sh`, `refwait1200.sh`.
+Outputs: `/home/smarton/fasth3/data/t1200/out/s3hf.<variant>/`.
+
+Things to know:
+- Block outputs are not saved: the two trees' transformer internals differ, and a per-block read-back for
+  1344x768 does not fit one 600 s job with one model load. The compare is per forward (8 states a leg).
+- `fasth3-cpu` holds one lock a task (`tt-project/state/fasth3-score/cpu.t1200`): the reference, chain a's `post`
+  steps and `cmp1200.py` run one after another. Whichever starts first delays the others (the reference is
+  sized at about 245 s a forward plus the load). No deadlock; accepted, not steered.
+- `runtw1200.sh <commit> check twm|two` exits 3 until the reference's noise files exist: expected.
+- Risks of the twins: 448x256 kernels compile inside the job (exit 7 means one more job, the kernels stay);
+  tt-metal main at 22 frames is unproven here.
+- /home: 389 G before the leaf, 321 G after, 355 G at 05:25 PST (others freed room). The submit check refuses
+  under 300 G.
+
+Next model run (when chain a ends): read `s3hfc.results` and `s3hfc.branch`; look at the like-main clip's banner
+by RULE.txt (crops at frames 0, 60, 112, 120, 128, 180, 242 against main job 334 and ours job 226; difference
+sheets); if a flip names the setting, or the branch is `changes`, send the one `ttp notify` with clip paths;
+start TABLE.txt and index.html. Then wait on chain b (`ttp detach --check` on its rc).
+
+## Caps used (05:30 PST 12-03)
+
+blx04 jobs 2 of 10 (417 done, 9.2 box-minutes; 422 in line), flips 0 of 3, first-forward compares 0 of 2,
+notifies 0 of 3.
