@@ -1,0 +1,29 @@
+PAIR1236 v1tf-seed2 text: static one pass 2.923 two-pass 1.193 R 0.408 | Laplacian (frames 24 on) 87.7 against 170.0, ratio 1.938 | drift f24 to last 39.33 against 33.28
+PAIR1236 v1tf-seed2 leaves: static one pass 0.855 two-pass 2.99 R 3.497 | Laplacian (frames 24 on) 52.7 against 70.5, ratio 1.338 | drift f24 to last 37.89 against 49.63
+PAIR1236 v1tf-scene2 text: static one pass 0.702 two-pass 0.264 R 0.376 | Laplacian (frames 24 on) 290.0 against 426.8, ratio 1.472 | drift f24 to last 49.59 against 7.53
+PAIR1236 v1tf-scene2 poster: static one pass 0.669 two-pass 0.916 R 1.369 | Laplacian (frames 24 on) 206.3 against 344.8, ratio 1.671 | drift f24 to last 18.21 against 18.97
+PAIR1236 v1tf-fl text: static one pass 0.44 two-pass 0.309 R 0.702 | Laplacian (frames 24 on) 149.5 against 245.3, ratio 1.641 | drift f24 to last 2.99 against 3.21
+PAIR1236 v1tf-fl leaves: static one pass 0.304 two-pass 0.26 R 0.855 | Laplacian (frames 24 on) 47.2 against 65.6, ratio 1.39 | drift f24 to last 2.7 against 2.44
+CELL1236 v1tf-seed2: sign text static one pass 2.923 two-pass 1.193 R 0.41 -> removed by the numbers (Laplacian ratio 1.938; the look decides conditions a and c)
+  leaves: static one pass 0.855 two-pass 2.99 ratio 3.50 | Laplacian ratio 1.338
+  still pixels: one pass 0.764 two-pass 1.263 (still share 0.324 / 0.168)
+  sharpness one pass / two-pass: f0 0.905 / 1.089 f1 0.807 / 1.02 f2 0.807 / 1.035 f3 0.775 / 1.028 f4 0.841 / 1.113 f6 0.809 / 1.097 f8 0.878 / 1.198 f12 0.873 / 1.26 f16 0.84 / 1.202 f24 0.848 / 1.24 f120 0.771 / 1.056
+  luma mean against the start picture one pass / two-pass: f0 -6.3 / -4.1 f8 -5.3 / -3.3 f24 -6.0 / -4.7 f120 -4.4 / -3.0
+  v1tf-ex4s-10-f6-eu-s42: forwards 6 arm eu seed 42 pictures {'image': '/home/smarton/fasth3/data/t1236/frames/ex4-first.png'} lowres 0 at None refine 0 | render 35.083 s (not a cost row: no warm-up twin) | warnings []
+  v1tf-ex4s-10-f8-2p-s42: forwards 8 arm 2p seed 42 pictures {'image': '/home/smarton/fasth3/data/t1236/frames/ex4-first.png'} lowres 8 at 32x56 refine 3 | render 16.879 s (not a cost row: no warm-up twin) | warnings []
+CELL1236 v1tf-scene2: sign text static one pass 0.702 two-pass 0.264 R 0.38 -> removed by the numbers (Laplacian ratio 1.472; the look decides conditions a and c)
+  poster: static one pass 0.669 two-pass 0.916 ratio 1.37 | Laplacian ratio 1.671
+  still pixels: one pass 0.321 two-pass 0.412 (still share 0.475 / 0.825)
+  sharpness one pass / two-pass: f0 0.762 / 0.919 f1 0.733 / 0.931 f2 0.737 / 0.984 f3 0.729 / 0.988 f4 0.752 / 1.018 f6 0.715 / 1.01 f8 0.73 / 1.05 f12 0.721 / 1.074 f16 0.714 / 1.084 f24 0.702 / 1.138 f120 0.768 / 1.31
+  luma mean against the start picture one pass / two-pass: f0 -5.2 / -4.8 f8 -4.0 / -5.4 f24 -4.2 / -5.6 f120 -6.8 / -5.0
+  v1tf-ex1s-10-f6-eu-s44: forwards 6 arm eu seed 44 pictures {'image': '/home/smarton/fasth3/data/t1236/frames/ex1-first.png'} lowres 0 at None refine 0 | render 18.788 s (not a cost row: no warm-up twin) | warnings []
+  v1tf-ex1s-10-f8-2p-s44: forwards 8 arm 2p seed 44 pictures {'image': '/home/smarton/fasth3/data/t1236/frames/ex1-first.png'} lowres 8 at 32x56 refine 3 | render 14.816 s (not a cost row: no warm-up twin) | warnings []
+CELL1236 v1tf-fl: sign text static one pass 0.44 two-pass 0.309 R 0.70 -> reduced by the numbers (Laplacian ratio 1.641; the look decides conditions a and c)
+  leaves: static one pass 0.304 two-pass 0.26 ratio 0.86 | Laplacian ratio 1.39
+  still pixels: one pass 0.865 two-pass 0.688 (still share 0.757 / 0.751)
+  sharpness one pass / two-pass: f0 0.881 / 1.063 f1 0.844 / 1.026 f2 0.86 / 1.082 f3 0.846 / 1.073 f4 0.875 / 1.112 f6 0.864 / 1.076 f8 0.88 / 1.143 f12 0.897 / 1.226 f16 0.897 / 1.224 f24 0.907 / 1.192 f120 0.856 / 1.287
+  luma mean against the start picture one pass / two-pass: f0 -6.3 / -4.0 f8 -5.5 / -3.2 f24 -6.4 / -3.9 f120 -6.5 / -5.1
+  v1tf-ex4fl-10-f6-eu-s44: forwards 6 arm eu seed 44 pictures {'image': '/home/smarton/fasth3/data/t1236/frames/ex4-first.png', 'last_image': '/home/smarton/fasth3/data/t1236/frames/ex4-last.png'} lowres 0 at None refine 0 | render 15.139 s (not a cost row: no warm-up twin) | warnings []
+  v1tf-ex4fl-10-f8-2p-s44: forwards 8 arm 2p seed 44 pictures {'image': '/home/smarton/fasth3/data/t1236/frames/ex4-first.png', 'last_image': '/home/smarton/fasth3/data/t1236/frames/ex4-last.png'} lowres 8 at 32x56 refine 3 | render 19.683 s (not a cost row: no warm-up twin) | warnings []
+  v1tf-ex4fl-10-f6-eu-s44 against the last picture (grey, full-range decode): f242 mean -6.3 PSNR 29.8 | f241 mean -6.3 PSNR 29.3 | f234 mean -6.3 PSNR 21.7 | f218 mean -6.4 PSNR 19.7
+  v1tf-ex4fl-10-f8-2p-s44 against the last picture (grey, full-range decode): f242 mean -3.6 PSNR 32.5 | f241 mean -3.6 PSNR 32.0 | f234 mean -4.1 PSNR 22.3 | f218 mean -3.6 PSNR 20.2

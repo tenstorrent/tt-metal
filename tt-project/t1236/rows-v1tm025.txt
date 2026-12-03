@@ -1,0 +1,2 @@
+post v1tm025 exit 0: 4 clips exported; 2 pair lines; log tt-project/t1236/post-v1tm025.log 08:20:02 PST
+vbench v1tm025 exit 0: 2 of 2 rows scored; logs /home/smarton/fasth3/private/two-pass-erosmax/rows/vbench/ 08:28:11 PST

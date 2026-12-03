@@ -120,3 +120,24 @@
   MINIMAX_H3_LOWRES_UPSCALER file; cells: ErosMax start-picture jobs; off switch: MINIMAX_H3_LOWRES_STEPS unset; cost
   +1.12 s a clip, soft first 3 frames; nothing lands in serving before the 11:00 PST demo (user msg 2825).
 - Obligation o475: receipt recorded 08:34 PST. Run 4517 handed off `waiting` on after1236f (rows-v1tf.txt).
+
+## Run 4549, 09:20 PST 12-03: follow-up cells read, final hand-off
+- Job 453 (chain1236f) completed exit 0: submitted 08:28 PST, on the device 08:57-09:01 PST, 6 clips under v1tf,
+  MINIMAX_H3_DYNAMIC_LENGTH=0 in all six. Jobs used 3 of 6 (444, 445, 453), about 12 of 60 box-minutes. Nothing of this
+  task runs or waits on blx04.
+- Verdicts by RULE-2P.txt, on the export (rows in TABLE-2P.txt under FOLLOW-UP ROWS; numbers rows/table-v1tf.txt):
+  seed 44 R 0.599 removed by 0.001; seed2 (ex4 seed 42) R 0.41 not answered, the camera moves in both clips, and in
+  the two-pass clip the wall sign fades out between frames 96 and 144; scene2 (ex1 seed 44) R 0.376 not answered, the
+  one-pass camera moves over frames 25-150 (frames 160..last, both still: 0.72); first-last R 0.702 reduced.
+  Count: removed 1, reduced 1, not answered 2. "Removed" is not shown on the second seed or scene; the two-pass
+  flicker (0.26-0.31) is above the LightX2V level (0.14-0.17): reduced, not removed.
+- Extra reads on the lossless frames (extra1236.py; rows/extra-v1tf.txt and .json in the result folder): a flicker
+  step every 17 frames in both arms, on the export and the lossless frames (the video VAE's chunk is 17 pixel frames,
+  packing.py line 49; cause not tested); per pixel on the lossless frames the still pairs are nearly level (R 0.93),
+  on 8x8 block means R 0.75-0.79, on the export 0.60-0.70.
+- motion_smoothness (ErosMax, seed 44): two-pass 0.99607, one pass at 8 Euler forwards 0.99565.
+- The 'Two-pass:' notice of run 4517 was not resent (update of 08:41 PST). tt-project/t1123/page1123.py is not this
+  task's file and is no longer modified in the root.
+- Default-on: not proposed. The follow-up cells do not agree on "removed"; the change is named in result.json's
+  followups as held for the user's word, with its settings, off switch, cost and caveats.
+- Nothing is left to do for this task.
