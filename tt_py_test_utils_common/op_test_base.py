@@ -153,7 +153,8 @@ class OpTestBase:
     #       per core, the layout the program config fixes (matmul 2D / 1D)
     #   nd_core_config = the matmul program config the test passes (2D or 1D multicast): the same blocks, read from
     #       the config, including the window origin of a config restricted to a window (matmul_window.py)
-    #   nd_core_capture = "conv2d" (+ nd_conv_out_hw = (output height, output width)): conv2d picks its shard layout
+    #   nd_core_capture = "conv2d" (+ nd_conv_out_hw = (output height, output width), set from conv2d's own
+    #       return_output_dim on each call): conv2d picks its shard layout
     #       and DRAM slices at run time. The reference run is observed with graph capture (it does not change
     #       execution) and its slices give the map; check iterations reuse it, uncaptured, so the measured load is
     #       the plain op's. That assumes the op picks the same layout every call (same shapes, program cache).
@@ -228,8 +229,15 @@ class OpTestBase:
             }
         shape = tuple(out.shape)
         if graph is not None:
-            slices = nd_core_map.conv_slices_from_graph(graph)
-            return self._cached_layout(("conv2d", shape, repr(slices)), lambda: self._conv_layout(shape, slices))
+            slices, whole = nd_core_map.conv_slices_from_graph(graph)
+            if slices or whole:
+                key = ("conv2d", shape, repr(slices), repr(whole))
+                return self._cached_layout(key, lambda: self._conv_layout(shape, slices, whole))
+            # neither sliced nor moved to DRAM: the output stayed sharded, and its own shard spec is the map
+            mc = out.memory_config()
+            if mc.is_sharded():
+                return self._cached_layout(("shard", shape, str(mc)), lambda: self._shard_layout(shape, mc))
+            raise ValueError("graph capture shows no conv output slice and the output is not sharded")
         config = getattr(self, "nd_core_config", None)
         if config is not None:
             return self._cached_layout(("matmul", repr(config)), lambda: self._matmul_layout(config))
@@ -250,20 +258,27 @@ class OpTestBase:
             "reason": f"{mc.memory_layout} {mc.buffer_type} output and the test declares no core map for it",
         }
 
-    def _conv_layout(self, shape, slices):
+    def _check_layout(self, out, act):
+        """The layout a check iteration attributes with: a captured test reuses its reference run's (check iterations
+        run uncaptured), every other test reads it from this call's output."""
+        if not getattr(self, "nd_core_capture", None):
+            return self._layout_for(out)
+        return self.nd_reference_layouts.get(act) or {
+            "kind": "none",
+            "signature": "unknown",
+            "reason": "the reference run's captured layout is unknown",
+        }
+
+    def _conv_layout(self, shape, slices, whole):
+        def spec(layout, shard, grid, row_major):
+            return f"{layout} {tuple(shard)} on {grid} {'ROW' if row_major else 'COL'}_MAJOR"
+
+        if whole is not None:  # one piece, moved to DRAM interleaved from the cores that computed it
+            owner, cores = nd_core_map.owner_sharded(shape, *whole)
+            return {"kind": "owner", "owner": owner, "cores": cores, "signature": f"conv2d whole {spec(*whole)}"}
         out_h, out_w = self.nd_conv_out_hw
-        if not slices:
-            raise ValueError("graph capture shows no conv output slice (no SliceWrite / ShardedToInterleaved)")
-        rows = 1
-        for d in shape[:-1]:
-            rows *= d
-        batch = rows // (out_h * out_w)
-        slices = [(0, batch, 0, out_h, 0, out_w) + s[6:] if s[0] is None else s for s in slices]
         owner, cores = nd_core_map.owner_conv_slices(shape, out_h, out_w, slices)
-        sig = "conv2d " + "; ".join(
-            f"n{n0}-{n1} h{h0}-{h1} w{w0}-{w1} {l} {tuple(sh)} on {g} {'ROW' if rm else 'COL'}_MAJOR"
-            for n0, n1, h0, h1, w0, w1, l, sh, g, rm in slices
-        )
+        sig = "conv2d " + "; ".join(f"n{s[0]}-{s[1]} h{s[2]}-{s[3]} w{s[4]}-{s[5]} {spec(*s[6:])}" for s in slices)
         return {"kind": "owner", "owner": owner, "cores": cores, "signature": sig}
 
     @staticmethod
@@ -820,14 +835,7 @@ class OpTestBase:
                     check_layout = None
                     if attribute:
                         try:  # this check's output -> core map, from this op call (captured layouts: the reference's)
-                            if getattr(self, "nd_core_capture", None):
-                                check_layout = self.nd_reference_layouts.get(current_act_tensor) or {
-                                    "kind": "none",
-                                    "signature": "unknown",
-                                    "reason": "the reference run's captured layout is unknown",
-                                }
-                            else:
-                                check_layout = self._layout_for(out)
+                            check_layout = self._check_layout(out, current_act_tensor)
                             self._note_layout(i, check_layout)
                         except Exception as e:
                             logger.warning(f"ND layout lookup failed at iteration {i}: {e!r}")
