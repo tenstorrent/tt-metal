@@ -51,3 +51,8 @@ over 49 forwards, or a fault in one forward or a range of them.
 
 - 05:26 PST chain1214-pf launched; its first submit was refused (blx04-submit.sh was not executable); fixed with
   chmod +x at 05:28 PST, the chain retries by itself every 180 s.
+- 05:29:50 PST the chain submitted blx04 job 425 (broker log `/var/log/tt-device-broker/2026-12-03_132950_425.log`),
+  place 4 in the queue behind jobs 420 (running), 422, 423, 424. Box-minutes used so far: 0. Run 4475 handed off
+  `waiting` on `ttp detach --check tt-project/state/runs/4475/chain1214-pf.rc`.
+- post1214.py: the latent chain check (latent after step N against the input of forward N+1) was made report-only
+  before any device result (RULE.txt's V4 does not name it; V5 guards the split); point 3's first item is settled.
