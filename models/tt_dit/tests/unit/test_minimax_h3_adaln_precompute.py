@@ -13,6 +13,7 @@ allocated only while no trace is live and never reallocated.
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -30,6 +31,8 @@ from models.tt_dit.models.transformers.minimax_h3.transformer_block_minimax_h3 i
     NUM_MODULATION_PARAMS,
 )
 from models.tt_dit.pipelines.minimax_h3 import pipeline_minimax_h3 as pm
+from models.tt_dit.pipelines.minimax_h3.pdd_minimax_h3 import PDD_HEADS
+from models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3_pdd import MiniMaxH3PDDPipeline
 from models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3_turbo import MiniMaxH3TurboPipeline
 from models.tt_dit.utils.tracing import Tracer
 
@@ -456,6 +459,28 @@ def test_a_turbo_adapters_time_embedder_edits_reach_the_host_state(tmp_path):
     assert {f"time_embedder.{key}" for key in host} == set(device)
     for key, value in host.items():
         assert torch.equal(value, device[f"time_embedder.{key}"]), key
+
+
+def test_a_pdd_students_small_reads_come_from_its_export(tmp_path):
+    """A PDD student's transformer lives in its export, and `weights_dir` may hold no transformer at all."""
+    generator = torch.Generator().manual_seed(0)
+    tensors = {f"time_embedder.{key}": value for key, value in _time_embedder_state(generator).items()}
+    for head in PDD_HEADS.values():
+        tensors |= {f"{head}.weight": torch.randn(6, 8, generator=generator), f"{head}.bias": torch.randn(6)}
+    shard = "diffusion_pytorch_model-00001-of-00001.safetensors"
+    (tmp_path / "export").mkdir()
+    save_file(tensors, str(tmp_path / "export" / shard))
+    index = tmp_path / "export" / "diffusion_pytorch_model.safetensors.index.json"
+    index.write_text(json.dumps({"weight_map": dict.fromkeys(tensors, shard)}))
+    pipeline = object.__new__(MiniMaxH3PDDPipeline)
+    pipeline.weights_dir, pipeline.transformer_subfolder = tmp_path / "base", "transformer_ref"
+    pipeline._pdd_transformer_dir = tmp_path / "export"
+
+    read = {f"time_embedder.{key}": value for key, value in pipeline._time_embedder_state().items()}
+    read |= pipeline._read_widened_heads()
+    assert set(read) == set(tensors)
+    for key, value in tensors.items():
+        assert torch.equal(read[key], value), key
 
 
 def test_prepare_modulation_hands_the_hosts_temb_to_the_blocks_and_leaves_it_to_the_caller(monkeypatch):

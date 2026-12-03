@@ -2093,11 +2093,16 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         tensors = self._read_checkpoint_tensors([f"time_embedder.{key}" for key in TIME_EMBEDDER_KEYS])
         return {key: tensors[f"time_embedder.{key}"].float() for key in TIME_EMBEDDER_KEYS}
 
+    @property
+    def _transformer_dir(self) -> Path:
+        """The folder the transformer's checkpoint is read from."""
+        return self.weights_dir / self.transformer_subfolder
+
     def _read_checkpoint_tensors(self, keys: list[str]) -> dict[str, torch.Tensor]:
         """A few named tensors from the transformer partition, without reading the other 62 GB."""
         from safetensors import safe_open
 
-        directory = self.weights_dir / self.transformer_subfolder
+        directory = self._transformer_dir
         index = directory / "diffusion_pytorch_model.safetensors.index.json"
         if index.is_file():
             weight_map = json.loads(index.read_text())["weight_map"]

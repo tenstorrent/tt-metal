@@ -20,7 +20,6 @@ from pathlib import Path
 
 import torch
 from loguru import logger
-from safetensors import safe_open
 
 from ...layers.linear import Linear
 from ...models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3Transformer3DModel
@@ -95,15 +94,14 @@ class MiniMaxH3PDDPipeline(MiniMaxH3Pipeline):
 
     # ------------------------------------------------------------------ weights
 
+    @property
+    def _transformer_dir(self) -> Path:
+        return self._pdd_transformer_dir
+
     def _read_widened_heads(self) -> dict[str, torch.Tensor]:
-        index = json.loads((self._pdd_transformer_dir / "diffusion_pytorch_model.safetensors.index.json").read_text())
-        tensors = {}
-        for head in PDD_HEADS.values():
-            for name in ("weight", "bias"):
-                key = f"{head}.{name}"
-                with safe_open(str(self._pdd_transformer_dir / index["weight_map"][key]), framework="pt") as handle:
-                    tensors[key] = handle.get_tensor(key)
-        return tensors
+        return self._read_checkpoint_tensors(
+            [f"{head}.{name}" for head in PDD_HEADS.values() for name in ("weight", "bias")]
+        )
 
     def _read_config(self, subfolder: str) -> dict:
         if subfolder != self.transformer_subfolder:
