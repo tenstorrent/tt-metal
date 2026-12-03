@@ -18,8 +18,9 @@ from loguru import logger
 from ttnn.tools import trace_allocation_tracker
 
 import ttnn
+from models.common.tests.vllm_stubs import stub_vllm_if_missing
 from models.common.utility_functions import comp_pcc
-from models.demos.blackhole.qwen36.tests.test_factory import parametrize_mesh_tp
+from models.demos.blackhole.qwen36.tests.test_factory import model_path, parametrize_mesh_tp
 from models.demos.blackhole.qwen36.tt.model import Qwen36Model
 
 N_LAYERS = 8
@@ -52,6 +53,14 @@ def _padded_decode_batch(num_active, width):
     return tokens, positions
 
 
+def _import_qwen36_vllm(monkeypatch):
+    """Import the vLLM adapter, stubbing vLLM where it is not installed (the tt-metal unit-test runner)."""
+    stub_vllm_if_missing(monkeypatch)
+    from models.demos.blackhole.qwen36.tt.qwen36_vllm import Qwen36ForCausalLM
+
+    return Qwen36ForCausalLM
+
+
 def test_bucket_selection():
     """The runner pads to max_num_seqs and marks pad rows with position -1."""
     for width in (8, 32):
@@ -67,9 +76,131 @@ def test_bucket_selection():
     logger.info("PASSED: bucket selection picks smallest pow2 >= num_active and never drops active rows")
 
 
-def test_unsupported_device_sampling_fails_at_startup(expect_error):
-    from models.demos.blackhole.qwen36.tt.qwen36_vllm import Qwen36ForCausalLM
+def test_positional_slot_remap_keeps_full_width_and_moves_no_gdn_state(monkeypatch):
+    """GDN state lives in vLLM KV cache blocks, so a row move needs no GDN state gather; the step keeps full width
+    because the sampler's slot remap indexes the full slot space."""
+    Qwen36ForCausalLM = _import_qwen36_vllm(monkeypatch)
+    from models.tt_transformers.tt.generator import Generator
 
+    remaps = []
+    forwarded = []
+    model = SimpleNamespace(
+        num_devices=2,
+        args=SimpleNamespace(max_batch_size=4),
+        sampling=None,
+        _remap_gdn_slots=remaps.append,
+    )
+    wrapper = Qwen36ForCausalLM.__new__(Qwen36ForCausalLM)
+    wrapper.model = [model]
+    wrapper.data_parallel = 1  # read by Generator.__del__
+    monkeypatch.setenv("TT_DECODE_BUCKETING", "1")
+    monkeypatch.setattr(
+        Generator,
+        "decode_forward",
+        lambda self, *args, **kwargs: forwarded.append((args, kwargs)) or "output",
+    )
+    tokens, positions = _padded_decode_batch(1, 4)
+    slot_remap = [0, 1, 2, 3]
+
+    result = Qwen36ForCausalLM.decode_forward(
+        wrapper,
+        tokens,
+        positions,
+        None,
+        None,
+        True,
+        True,
+        None,
+        None,
+        None,
+        slot_remap,
+        reload_inputs=True,
+        reload_page_table=False,
+        reload_sampling_params=False,
+        reset_sampling_state=False,
+    )
+
+    assert result == "output"
+    assert remaps == []
+    assert forwarded[0][0][0].shape[0] == 4
+
+
+@pytest.mark.parametrize("sampling", ["host", "device"])
+@pytest.mark.parametrize("passing", ["keyword", "positional"])
+def test_condense_rewrites_the_gdn_page_index_before_decode(monkeypatch, sampling, passing):
+    """#51982 with GDN state in vLLM KV cache blocks: a batch condense must point every row at its request's state
+    blocks before the decode reads them, whether the step samples on host or device. The adapter sets the page index
+    from mamba_state (the blocks of each row after the move) and moves no state; mamba_state is not forwarded."""
+    Qwen36ForCausalLM = _import_qwen36_vllm(monkeypatch)
+    from models.tt_transformers.tt.generator import Generator
+
+    events = []
+    model = SimpleNamespace(
+        num_devices=4,
+        args=SimpleNamespace(max_batch_size=8),
+        sampling=None,
+        _remap_gdn_slots=lambda remap: events.append(("remap", list(remap))),
+        gdn_blocks=SimpleNamespace(set_decode_blocks=lambda state: events.append(("index", state))),
+    )
+    wrapper = Qwen36ForCausalLM.__new__(Qwen36ForCausalLM)
+    wrapper.model = [model]
+    wrapper.data_parallel = 1  # read by Generator.__del__
+
+    def fake_decode(self, *args, **kwargs):
+        assert "mamba_state" not in kwargs
+        remap = kwargs["slot_remap"] if "slot_remap" in kwargs else args[9]
+        tokens = kwargs["tokens"] if "tokens" in kwargs else args[0]
+        events.append(("decode", list(remap), int(tokens.shape[0])))
+        return "output"
+
+    monkeypatch.setenv("TT_DECODE_BUCKETING", "1")
+    monkeypatch.setattr(Generator, "decode_forward", fake_decode)
+
+    # Slots 0-3 held A, B, C, D; B finished and D was condensed into B's row. Three rows stay live
+    # in an 8-wide batch, so plain bucketing would shrink this step to width 4.
+    tokens, positions = _padded_decode_batch(3, 8)
+    slot_remap = [0, 3, 2, 3, 4, 5, 6, 7]
+    mamba_state = object()
+    sampling_params = SimpleNamespace() if sampling == "device" else None
+    reload = dict(reload_inputs=True, reload_page_table=False, reload_sampling_params=False, reset_sampling_state=False)
+
+    if passing == "keyword":
+        result = Qwen36ForCausalLM.decode_forward(
+            wrapper,
+            tokens=tokens,
+            start_pos=positions,
+            page_table=None,
+            kv_cache=None,
+            sampling_params=sampling_params,
+            slot_remap=slot_remap,
+            mamba_state=mamba_state,
+            **reload,
+        )
+    else:
+        result = Qwen36ForCausalLM.decode_forward(
+            wrapper,
+            tokens,
+            positions,
+            None,
+            None,
+            True,
+            True,
+            sampling_params,
+            None,
+            None,
+            slot_remap,
+            mamba_state=mamba_state,
+            **reload,
+        )
+
+    assert result == "output"
+    # The index is set once, before the forward; no GDN state moves; the remap still reaches Generator (seed RNG);
+    # the step keeps full width because the remap indexes the full slot space.
+    assert events == [("index", mamba_state), ("decode", slot_remap, 8)]
+
+
+def test_unsupported_device_sampling_fails_at_startup(expect_error, monkeypatch):
+    Qwen36ForCausalLM = _import_qwen36_vllm(monkeypatch)
     model = SimpleNamespace(
         sampling=None,
         mesh_device=SimpleNamespace(shape=(1, 1)),
@@ -158,8 +289,8 @@ def test_bucket_trace_teardown_releases_all_stores(monkeypatch):
     generator.model_args = [SimpleNamespace(mesh_device="mesh")]
     generator.mesh_device = "mesh"
     generator.data_parallel = 1
-    width1 = ({True: {0: 11}}, {}, {})
-    width8 = ({True: {0: 88}}, {}, {})
+    width1 = ({True: {0: 11}}, {}, {}, {})
+    width8 = ({True: {0: 88}}, {}, {}, {})
     generator._bucket_trace_store = {1: width1, 8: width8}
     generator.trace_ids_decode = width8[0]
 
@@ -172,6 +303,291 @@ def test_bucket_trace_teardown_releases_all_stores(monkeypatch):
     generator.trace_ids_decode = {}
     generator.model = []
     del generator
+
+
+def _decode_warmup_harness(monkeypatch):
+    """Qwen adapter + real Generator staging/capture code, with device work stubbed out."""
+    from models.tt_transformers.tt.generator import Generator
+
+    monkeypatch.setenv("TT_DECODE_BUCKETING", "1")
+    monkeypatch.setattr(ttnn, "synchronize_device", lambda *_: None)
+    events = []
+    Qwen36ForCausalLM = _import_qwen36_vllm(monkeypatch)
+    gen = object.__new__(Qwen36ForCausalLM)
+    gen.model = [
+        SimpleNamespace(
+            num_devices=4,
+            args=SimpleNamespace(max_batch_size=8),
+            sampling=SimpleNamespace(set_trace_bucket=lambda _: None),
+        )
+    ]
+    gen.mesh_device = object()
+    gen.data_parallel = 1
+    gen.live_traces = 0
+
+    def prepare(tokens, current_pos, page_table=None, kv_cache=None, on_device_sampling=False, **kwargs):
+        events.append(("prepare", tokens.shape[0], on_device_sampling, gen.live_traces))
+        prepared = {"width": tokens.shape[0], "num_blocks": page_table.shape[1], "sampling": on_device_sampling}
+        if kwargs.get("return_compile_output"):
+            prepared["compile_output"] = None
+        return prepared
+
+    def record(prepared):
+        assert prepared["width"] == gen.capture_width, "capture consumed another width's staged inputs"
+        events.append(("record", prepared["width"], prepared["sampling"], gen.live_traces))
+        gen.live_traces += 1
+        return {0: gen.live_traces}, "out", "in"
+
+    gen._uses_prefetcher = lambda: False
+    gen._decode_forward_no_trace_text = lambda *args, **kwargs: None
+    gen._prepare_decode_trace_text = prepare
+    gen._record_decode_trace_text = record
+
+    def dispatch(
+        self,
+        tokens=None,
+        start_pos=None,
+        page_table=None,
+        kv_cache=None,
+        enable_trace=True,
+        sampling_params=None,
+        prepare_trace=False,
+        skip_trace_precompile=False,
+        **_,
+    ):
+        # Mirrors Generator.decode_forward / _decode_forward_trace_text capture-vs-stage dispatch.
+        kw = dict(page_table=page_table, kv_cache=kv_cache, on_device_sampling=sampling_params is not None)
+        if enable_trace:
+            if not self.trace_ids_decode[kw["on_device_sampling"]]:
+                self.capture_width = tokens.shape[0]
+                ids, out, *inputs = self._capture_decode_trace_text(
+                    tokens, start_pos, skip_precompile=skip_trace_precompile, **kw
+                )
+                self.trace_ids_decode[kw["on_device_sampling"]] = ids
+                self.trace_inputs_decode[kw["on_device_sampling"]] = inputs
+                self.trace_output_decode[kw["on_device_sampling"]] = out
+        elif prepare_trace:
+            self._prepare_decode_trace_variant(tokens, start_pos, **kw)
+
+    monkeypatch.setattr(Generator, "decode_forward", dispatch)
+    return gen, events
+
+
+def _release_harness(gen):
+    gen._bucket_trace_store = {}
+    gen.trace_ids_decode = {}
+    gen.model = []
+
+
+def test_decode_warmup_stages_every_width_before_capture(monkeypatch):
+    """#56474: eager warmup stages every width x sampling variant; trace warmup only records them."""
+    gen, events = _decode_warmup_harness(monkeypatch)
+    warmup = dict(kv_cache=None, max_batch_size=8, num_blocks=4, can_sample_on_device=True)
+    try:
+        gen.warmup_model_decode(enable_trace=False, **warmup)
+        gen.live_traces += 1  # the plugin records the prefill trace between the two phases
+        gen.warmup_model_decode(enable_trace=True, **warmup)
+    finally:
+        _release_harness(gen)
+
+    expected = {(width, sampling) for width in (1, 2, 4, 8) for sampling in (False, True)}
+    prepares = [event for event in events if event[0] == "prepare"]
+    assert sorted((w, s) for _, w, s, _ in prepares) == sorted(expected)
+    assert all(live == 0 for *_, live in prepares), f"staged behind a live trace: {prepares}"
+    assert sorted((w, s) for kind, w, s, _ in events if kind == "record") == sorted(expected)
+
+
+def test_decode_warmup_restages_when_num_blocks_changes(monkeypatch):
+    """A repeated eager warmup with a new page-table width replaces the staged inputs of every width."""
+    gen, events = _decode_warmup_harness(monkeypatch)
+    try:
+        gen.warmup_model_decode(
+            enable_trace=False, kv_cache=None, max_batch_size=8, num_blocks=4, can_sample_on_device=False
+        )
+        gen.warmup_model_decode(
+            enable_trace=False, kv_cache=None, max_batch_size=8, num_blocks=8, can_sample_on_device=False
+        )
+        staged = {width: entry[3][False]["num_blocks"] for width, entry in gen._bucket_trace_store.items()}
+    finally:
+        _release_harness(gen)
+
+    assert len([event for event in events if event[0] == "prepare"]) == 8
+    assert staged == {1: 8, 2: 8, 4: 8, 8: 8}
+
+
+def _warmup_model(calls, max_batch_size):
+    """A stand-in model whose prefill trace preparation and capture record their calls."""
+    model = SimpleNamespace(
+        num_devices=4,
+        args=SimpleNamespace(max_batch_size=max_batch_size),
+        _chunked_trace_id=None,
+        _masked_traces_recorded=False,
+    )
+
+    def record(device):
+        calls.append("record")
+        model._chunked_trace_id = 7
+
+    def record_masked():
+        calls.append("record masked")
+        model._masked_traces_recorded = True
+
+    model.prepare_prefill_trace_chunked = lambda device, page_table, chunk_size: calls.append(
+        ("prepare", tuple(page_table.shape))
+    )
+    model.record_prefill_trace_chunked = record
+    model.prepare_prefill_traces_masked = lambda: calls.append("prepare masked")
+    model.record_prefill_traces_masked = record_masked
+    model.gdn_blocks = SimpleNamespace(
+        warmup=lambda: calls.append("blocks"), record_traces=lambda: calls.append("block traces")
+    )
+    return model
+
+
+def test_prefill_warmup_prepares_eagerly_and_only_records_when_traced(monkeypatch):
+    """#56474: the eager call allocates/compiles prefill (the chunk trace and the masked-bucket traces); the traced
+    call records on the same buffers. Both phases compile the GDN state-block programs (idempotent) before any trace
+    can be captured after them."""
+    Qwen36ForCausalLM = _import_qwen36_vllm(monkeypatch)
+    calls = []
+    model = _warmup_model(calls, 8)
+    wrapper = SimpleNamespace(model=[model], mesh_device="mesh", _PER_ROW_ROPE_DELTA=False)
+    kv_cache = [(SimpleNamespace(shape=(100, 1, 64, 128)), None)]
+
+    Qwen36ForCausalLM.warmup_model_prefill(wrapper, kv_cache, False)
+    Qwen36ForCausalLM.warmup_model_prefill(wrapper, kv_cache, True)
+    Qwen36ForCausalLM.warmup_model_prefill(wrapper, kv_cache, True)
+
+    prepare = ("prepare", (1, 128))
+    assert calls == [
+        prepare,
+        "prepare masked",
+        "blocks",
+        prepare,
+        "prepare masked",
+        "record",
+        "record masked",
+        "blocks",
+        "block traces",
+    ]
+    # A chunk trace recorded without the masked-bucket traces is kept; only those are recorded.
+    calls.clear()
+    model._masked_traces_recorded = False
+    Qwen36ForCausalLM.warmup_model_prefill(wrapper, kv_cache, True)
+    assert calls == [prepare, "prepare masked", "record masked", "blocks", "block traces"]
+
+
+@pytest.mark.parametrize("max_batch_size, per_row_rope_delta", [(1, False), (8, True)])
+def test_prefill_warmup_warms_vision_before_any_trace(monkeypatch, max_batch_size, per_row_rope_delta):
+    """A vision program first created after trace capture can be overwritten by a trace replay, so the eager prefill
+    warmup of a launch that serves visual requests (B=1, or the MTP class at any B) runs the vision tower first and
+    the traced call does not run it again."""
+    Qwen36ForCausalLM = _import_qwen36_vllm(monkeypatch)
+    calls = []
+    model = _warmup_model(calls, max_batch_size)
+    wrapper = SimpleNamespace(
+        model=[model],
+        mesh_device="mesh",
+        warmup_vision=lambda: calls.append("vision"),
+        _PER_ROW_ROPE_DELTA=per_row_rope_delta,
+    )
+    kv_cache = [(SimpleNamespace(shape=(100, 1, 64, 128)), None)]
+
+    Qwen36ForCausalLM.warmup_model_prefill(wrapper, kv_cache, False)
+    Qwen36ForCausalLM.warmup_model_prefill(wrapper, kv_cache, True)
+
+    prepare = ("prepare", (1, 128))
+    assert calls == [
+        "vision",
+        prepare,
+        "prepare masked",
+        "blocks",
+        prepare,
+        "prepare masked",
+        "record",
+        "record masked",
+    ] + ["blocks", "block traces"]
+
+
+def test_vision_warmup_covers_each_patch_bucket_once(monkeypatch):
+    """warmup_vision runs one image per vision patch bucket up to the warmup limit, and each image lands in the
+    bucket DropInVisionTransformer pads it to ((n // 2048 + 1) * 2048)."""
+    Qwen36ForCausalLM = _import_qwen36_vllm(monkeypatch)
+    monkeypatch.setattr(ttnn, "deallocate", lambda t: None)
+    monkeypatch.setattr(ttnn, "synchronize_device", lambda d: None)
+    patches = []
+
+    def get_image_features(pixels, grid):
+        assert pixels.shape == (int(grid.prod()), 3 * 2 * 16 * 16)
+        patches.append(int(grid.prod()))
+        return "rows"
+
+    vc = SimpleNamespace(in_channels=3, temporal_patch_size=2, patch_size=16)
+    model = SimpleNamespace(
+        vision_model=object(),
+        vision_args=SimpleNamespace(hf_config=SimpleNamespace(vision_config=vc)),
+        get_image_features=get_image_features,
+    )
+    wrapper = SimpleNamespace(model=[model], mesh_device="mesh", _vision_warmup_patches=8191)
+
+    Qwen36ForCausalLM.warmup_vision(wrapper)
+
+    assert [(n // 2048 + 1) * 2048 for n in patches] == [2048, 4096, 6144, 8192]
+    assert wrapper._vision_warmed_bucket == 8192
+
+
+def test_visual_input_above_the_warmed_vision_bucket_is_refused(monkeypatch, expect_error):
+    """An image or video of a prefill row whose patch bucket was not warmed raises before the vision tower runs, also
+    when the row's other item fits; an input inside the warmed buckets runs."""
+    Qwen36ForCausalLM = _import_qwen36_vllm(monkeypatch)
+    gen = SimpleNamespace(_vision_warmed_bucket=8192, _row_visual=Qwen36ForCausalLM._row_visual)
+    gen._check_vision_bucket = lambda grid: Qwen36ForCausalLM._check_vision_bucket(gen, grid)
+    ran = []
+    model = SimpleNamespace(
+        vision_rows=lambda tokens, image=None, video=None: ran.append(
+            tuple(int(g[1].prod()) if g is not None else None for g in (image, video))
+        )
+        or "rows"
+    )
+
+    def vision_rows(*items):
+        """The vision rows of one prefill row with the items (kind, t, h, w), in vllm-tt-plugin's per-row lists."""
+        kwargs = {}
+        for key, kind in (("pixel_values", "image"), ("pixel_values_videos", "video")):
+            kwargs[key] = [[torch.zeros(t * h * w, 8) if k == kind else None for k, t, h, w in items]]
+            kwargs[f"{kind}_grid_thw"] = [[torch.tensor([t, h, w]) if k == kind else None for k, t, h, w in items]]
+        return Qwen36ForCausalLM._row_vision_rows(gen, model, kwargs, 0, torch.zeros(4))
+
+    assert vision_rows(("image", 1, 80, 102)) == "rows"  # 8160 patches: bucket 8192
+    with expect_error(ValueError, "Vision input of 8192 patches needs vision bucket 10240"):
+        vision_rows(("image", 1, 64, 128))
+    with expect_error(ValueError, "max_pixels"):
+        vision_rows(("image", 1, 32, 32), ("video", 4, 64, 64))
+    assert vision_rows(("image", 1, 32, 32), ("video", 2, 32, 32)) == "rows"
+    assert ran == [(8160, None), (1024, 2048)]
+
+
+def test_prefill_prepare_is_idempotent_and_record_requires_it(monkeypatch, expect_error):
+    """prepare_prefill_trace_chunked re-runs only for new args; record needs a prior prepare."""
+    released, prepared = [], []
+    monkeypatch.setattr(ttnn, "release_trace", lambda device, trace_id: released.append(trace_id))
+    model = SimpleNamespace(num_devices=4, _chunked_prepared_key=None, _chunked_trace_id=None)
+
+    model._prepare_prefill_trace_chunked_tp = lambda device, page_table, chunk_size, warmup: prepared.append(
+        tuple(page_table.shape)
+    )
+    page_table = torch.zeros(1, 64, dtype=torch.int32)
+
+    with expect_error(AssertionError, "prepare_prefill_trace_chunked first"):
+        Qwen36Model.record_prefill_trace_chunked(model, "mesh")
+    Qwen36Model.prepare_prefill_trace_chunked(model, "mesh", page_table)
+    Qwen36Model.prepare_prefill_trace_chunked(model, "mesh", page_table)
+    model._chunked_trace_id = 5
+    Qwen36Model.prepare_prefill_trace_chunked(model, "mesh", page_table)
+    assert prepared == [(1, 64)] and model._chunked_trace_id == 5 and released == []
+
+    Qwen36Model.prepare_prefill_trace_chunked(model, "mesh", torch.zeros(1, 128, dtype=torch.int32))
+    assert prepared == [(1, 64), (1, 128)] and released == [5] and model._chunked_trace_id is None
 
 
 @pytest.mark.parametrize("width", [1, 2, 4, 8])
@@ -915,3 +1331,117 @@ def test_all_buckets_fit_trace_region(mesh_device, reset_seeds, ensure_gc):
         model.sampling.reset_trace()
     for tid in tids.values():
         ttnn.release_trace(mesh_device, tid)
+
+
+@pytest.mark.timeout(900)
+@torch.no_grad()
+@_parametrize_traced()
+@pytest.mark.parametrize("prefill_first", [True, False], ids=["prefill_first", "decode_first"])
+@pytest.mark.parametrize("sampling", [False, True], ids=["host_sampling", "device_sampling"])
+def test_vllm_warmup_leaves_no_late_allocations(
+    mesh_device, prefill_first, sampling, reset_seeds, ensure_gc, monkeypatch
+):
+    """#56474: after the two-phase vLLM warmup (either order, host or device sampling) every trace replays clean.
+    The adapter allocates through allocate_kv_cache_per_layer, as vllm-tt-plugin does, with the GDN state of each row
+    in its own KV cache blocks. Between the replays it also runs what prefix caching (mamba_cache_mode "align") adds: a
+    prefill that writes a checkpoint, a prefix hit that restores the checkpoint, and a decode step whose rows cross
+    into new state blocks. Every partial last chunk, and every prompt up to one chunk, replays a masked-bucket trace."""
+    if not trace_allocation_tracker.TRACE_ALLOC_TRACKING:
+        pytest.skip("needs TT_METAL_TRACE_ALLOC_TRACKING=1")
+    from models.common.sampling.sampling_params import SamplingParams
+    from models.demos.blackhole.qwen36.tests.gdn_block_helpers import PluginLayout
+
+    bmax = 8
+    model = Qwen36Model.from_pretrained(
+        mesh_device, max_batch_size=bmax, max_seq_len=CTX, n_layers=N_LAYERS, hf_model=model_path()
+    )
+    if sampling and model.sampling is None:
+        pytest.skip("on-device sampling unsupported on this mesh")
+    Qwen36ForCausalLM = _import_qwen36_vllm(monkeypatch)
+    gen = Qwen36ForCausalLM([model], [model.args], mesh_device)
+    gen._tt_allow_decode_trace_buffer_reuse = False  # let the tracker see the decode trace inputs too
+    probe = PluginLayout.for_model(model, num_blocks=1)
+    bpu = -(-CTX // probe.block_size)
+    # Block 0 is the null block; row u owns bpu attention blocks and one state block per GDN group.
+    per_row = bpu + probe.num_groups
+    # Then 3 more blocks per GDN group: a prefill checkpoint, the destination of a prefix hit, and a crossing target.
+    extra = 1 + bmax * per_row
+    layout = PluginLayout.for_model(model, num_blocks=extra + 3 * probe.num_groups)
+    kv_cache = gen.allocate_kv_cache_per_layer(layout.per_layer_specs)
+    page_table = torch.stack(
+        [torch.arange(1 + u * per_row, 1 + u * per_row + bpu, dtype=torch.int32) for u in range(bmax)]
+    )
+    state_blocks = [tuple(1 + u * per_row + bpu + g for g in range(layout.num_groups)) for u in range(bmax)]
+    ckpt, hit, cross = (tuple(extra + k * layout.num_groups + g for g in range(layout.num_groups)) for k in range(3))
+    prefill_kw = dict(kv_cache=kv_cache, can_sample_on_device=False)
+    decode_kw = dict(kv_cache=kv_cache, max_batch_size=bmax, num_blocks=bpu, can_sample_on_device=sampling)
+    gen.warmup_model_prefill(enable_trace=False, **prefill_kw)
+    gen.warmup_model_decode(enable_trace=False, **decode_kw)
+    record = [
+        lambda: gen.warmup_model_prefill(enable_trace=True, **prefill_kw),
+        lambda: gen.warmup_model_decode(enable_trace=True, **decode_kw),
+    ]
+    for step in record if prefill_first else record[::-1]:
+        step()
+
+    T = 2048 + 100  # one traced chunk plus a masked tail
+    prompt = torch.randint(1, 1000, (1, T), dtype=torch.int64)
+    long_prompt = torch.randint(1, 1000, (1, 4096), dtype=torch.int64)
+    greedy = SamplingParams(temperature=[0.0] * bmax, top_k=[1] * bmax, top_p=[1.0] * bmax)
+    sampled = SamplingParams(temperature=[1.0] * bmax, top_k=[10] * bmax, top_p=[0.9] * bmax)
+    params = [greedy, sampled] if sampling else [None]
+
+    def decode(width, sampling_params, rows=None, starts=None, dests=None, **kwargs):
+        start_pos = torch.full((bmax,), -1, dtype=torch.int32)
+        start_pos[:width] = T
+        rows = list(range(bmax)) if rows is None else rows
+        flags = dict(
+            reload_inputs=True,
+            reload_page_table=False,
+            reload_sampling_params=sampling_params is not None,
+            reset_sampling_state=False,
+        )
+        flags.update(kwargs)
+        gen.decode_forward(
+            torch.zeros(bmax, 1, dtype=torch.int32),
+            start_pos,
+            page_table=page_table[rows],
+            kv_cache=kv_cache,
+            enable_trace=True,
+            read_from_device=True,
+            sampling_params=sampling_params,
+            mamba_state=layout.step_state(
+                dests or [state_blocks[r] if i < width else None for i, r in enumerate(rows)], bmax, start_blocks=starts
+            ),
+            **flags,
+        )
+
+    for _ in range(2):  # every trace replays after every other one
+        gen.prefill_forward(
+            prompt, page_table[:1], kv_cache, [T], mamba_state=layout.step_state(state_blocks[:1], bmax)
+        )
+        for sampling_params in params:
+            for width in (1, 2, 4, 8):
+                decode(width, sampling_params)
+        # A batch condense that moves every slot; device sampling state must be reloaded with it.
+        remap = torch.tensor([*range(1, bmax), 0], dtype=torch.int32)
+        decode(bmax, params[-1], rows=remap.tolist(), slot_remap=remap, reset_sampling_state=sampling)
+        # Prefix caching: a prefill that writes its state after 2048 tokens into the checkpoint blocks, a prefix hit
+        # that resumes there, and a decode step in which row 0 crosses from the hit's blocks into new ones.
+        for start, kw in ((0, dict(checkpoints=[(2048, ckpt)])), (2048, dict(start_blocks=[ckpt]))):
+            state = layout.step_state([hit], bmax, **kw)
+            gen.prefill_forward(prompt, page_table[:1], kv_cache, [T], start_pos=[start], mamba_state=state)
+        decode(1, params[-1], starts=[hit] + [None] * (bmax - 1), dests=[cross] + [None] * (bmax - 1))
+        # Checkpoints inside the prompt's last chunk, which that chunk's masked-bucket trace computes: after a replayed
+        # chunk, and in a whole last chunk.
+        for end in (2048 + layout.block_size + 100, 4096):
+            state = layout.step_state(
+                [hit], bmax, checkpoints=[((end - 1) // layout.block_size * layout.block_size, ckpt)]
+            )
+            gen.prefill_forward(long_prompt, page_table[:1], kv_cache, [end], mamba_state=state)
+        # Prompts up to one chunk replay a masked-bucket trace from zero state, with a checkpoint when a block
+        # boundary falls inside them.
+        for end in (600, 2000):
+            p = (end - 1) // layout.block_size * layout.block_size
+            state = layout.step_state([hit], bmax, checkpoints=[(p, ckpt) if p else None])
+            gen.prefill_forward(long_prompt, page_table[:1], kv_cache, [end], mamba_state=state)

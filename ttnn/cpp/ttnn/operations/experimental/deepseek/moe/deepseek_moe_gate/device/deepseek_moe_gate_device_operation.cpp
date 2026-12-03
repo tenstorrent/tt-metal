@@ -6,9 +6,7 @@
 
 #include <tt_stl/assert.hpp>
 
-#include <tt-metalium/buffer.hpp>
-
-#include "deepseek_moe_gate_program_descriptor_builder.hpp"
+#include <tt-metalium/memory/buffer/buffer.hpp>
 
 namespace ttnn::operations::experimental::deepseek::moe::deepseek_moe_gate {
 

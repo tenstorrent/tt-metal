@@ -25,14 +25,16 @@ constexpr auto to_underlying(T t) noexcept
     return static_cast<std::underlying_type_t<T>>(t);
 }
 
-enum Srcs
+// Source register selector, written into instruction fields (e.g. UNPACR Unpack_block_selection).
+// Plain integer constants rather than an enum class so they can be used directly as encoding values.
+struct p_srcs
 {
-    SrcA = 0,
-    SrcB = 1,
-    SrcC = 2
+    constexpr static std::uint32_t SrcA = 0;
+    constexpr static std::uint32_t SrcB = 1;
+    constexpr static std::uint32_t SrcC = 2;
 };
 
-enum register_space_e
+enum class register_space_e
 {
     TDMA_REGS     = 0x0,
     LOCAL_REGS    = 0x1,
@@ -44,7 +46,7 @@ enum register_space_e
 // quasar/tt_t6_trisc_map.h, which backs mailbox_base[4] in ckernel.h. Note hal_2xx_common.cpp's
 // COMPILE_FOR_TRISC=<processor_id> is the cluster-GLOBAL id (NEO_n_COMPUTE_m = n*4 + m, see
 // QuasarComputeProcessor in impl/kernels/kernel.hpp); it only agrees with this enum modulo 4.
-enum ThreadId
+enum class ThreadId
 {
     UnpackThreadId      = 0,
     MathThreadId        = 1,
@@ -78,6 +80,63 @@ enum class BinaryOp : std::uint8_t
     DEQUANT,
     ATAN2,
     COPY_DEST,
+    LOGSIGMOID,
+    ISCLOSE,
+    MASK,
+    MASK_POSINF,
+    INT_MASK,
+    FMOD,
+    REMAINDER,
+    POW,
+    BITWISE_AND,
+    BITWISE_OR,
+    BITWISE_XOR,
+    FMOD_INT32,
+    REMAINDER_INT32,
+    RSUB_INT32,
+    DIV_INT32,
+    DIV_INT32_FLOOR,
+    INT_SUM_ADD,
+    CLAMPED_SILU_GLU,
+    SITU_GLU,
+    REMAINDER_UINT32,
+    LGAMMA_STIRLING_FP32,
+    ADD_TOP_ROW,
+    RSHFT,
+    LSHFT,
+    LOGICAL_RSHFT,
+    LOGADDEXP,
+    LOGADDEXP2,
+    GCD,
+    LCM,
+    RESHUFFLE_ROWS,
+    RSUB,
+    MUL_SM_SHIFT23,
+    GEGLU_TANH,
+    MOE_GATE_SQRT_SOFTPLUS_ADD_BIAS,
+};
+
+enum class DataLayout
+{
+    TILE      = 0,
+    ROW_MAJOR = 1
+};
+
+enum class ActivationType
+{
+    Celu        = 0,
+    Elu         = 1,
+    Gelu        = 2,
+    Hardtanh    = 3,
+    Hardsigmoid = 4,
+};
+
+// Rounding applied to an SFPU float result (rdiv), as on Blackhole.
+enum class RoundingMode : std::uint8_t
+{
+    None  = 0,
+    Trunc = 1,
+    Floor = 2,
 };
 
 // For instructions that address lower/upper 16 bits of a register

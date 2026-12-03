@@ -11,12 +11,13 @@
 
 #include <fmt/ranges.h>
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include "llrt/rtoptions.hpp"
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -46,28 +47,10 @@ constexpr uint32_t kSlotCreditedQuietGroup = 2;
 constexpr uint32_t kNumHandshakeDispatchSlots = 3;
 constexpr uint32_t kNumHandshakeWorkerSlots = 1;
 
-// Depth of the two FDS input-bus register arrays: one TENSIX_TO_DISPATCH register per NEO wire on
-// the dispatch side, one DISPATCH_TO_TENSIX register per dispatch instance on the NEO side. The
-// generated register headers name the individual registers but emit no count.
-constexpr uint32_t kNumNeoWires = 32;
-constexpr uint32_t kNumDispatchInstances = 3;
-
 // Depth of the group register arrays, which both sides carry one of. Group 0 is the idle value on
 // the wire, and groups 14 and 15 are the ready tokens of the kernels' initial handshake, leaving
 // groups 1..13 to hand out.
 constexpr uint32_t kNumAssignableGroups = 13;
-
-// Every lane of a register array of the given depth, for masks that enable all of them.
-constexpr uint32_t all_lanes_mask(uint32_t num_lanes) {
-    return (num_lanes >= 32) ? ~uint32_t{0} : ((uint32_t{1} << num_lanes) - 1);
-}
-
-// The wire-to-core mapping is not established, so a targeted mask cannot distinguish "wrong wire"
-// from "no transport at all". Enabling every lane covers the whole mapping space in one run. Each
-// kernel scans the lanes its mask names rather than a count of its own, so these also bound the
-// kernels' scan loops.
-constexpr uint32_t kWorkerMask = all_lanes_mask(kNumNeoWires);
-constexpr uint32_t kDispatchMask = all_lanes_mask(kNumDispatchInstances);
 
 constexpr uint32_t kGroupId = 1;
 // A timeout, not a wait: every loop exits as soon as its signal lands, so this is spent only on a
@@ -99,6 +82,11 @@ std::string fds_tests_skip_reason(const distributed::MeshDevice& mesh_device) {
         return "No dispatch engines detected.";
     }
     return {};
+}
+
+bool are_group_status_registers_sticky() {
+    const auto ip_variant = MetalContext::instance().get_cluster().get_quasar_ip_variant();
+    return ip_variant != IpVariant::GRENDEL;
 }
 
 std::string fds_kernel_path(const std::string& kernel_name) {
@@ -190,7 +178,7 @@ FdsProgramResult run_fds_program(distributed::MeshDevice& mesh_device, FdsProgra
     std::vector<uint32_t> cleared_dispatch(spec.num_dispatch_slots, 0);
     std::vector<uint32_t> cleared_worker(spec.num_worker_slots, 0);
 
-    Program program = CreateProgram();
+    Program program = CreateProgram(mesh_device);
     for (const CoreCoord& core : spec.dispatch_cores) {
         slow_dispatch::WriteToL1(mesh_device, core, dispatch_l1, cleared_dispatch, CoreType::DISPATCH);
         detail::CreateDispatchEngineKernel(
@@ -257,9 +245,7 @@ HandshakeResult run_handshake(
             quiet_group_mask |= 1u << set.group_id;
         }
         worker_groups.push_back(WorkerGroup{
-            .cores = set.cores,
-            .args = {
-                {"group_id", set.group_id}, {"dispatch_mask", kDispatchMask}, {"poll_iterations", kPollIterations}}});
+            .cores = set.cores, .args = {{"group_id", set.group_id}, {"poll_iterations", kPollIterations}}});
     }
 
     const FdsProgramResult program_result = run_fds_program(
@@ -269,7 +255,6 @@ HandshakeResult run_handshake(
             .dispatch_kernel = fds_kernel_path("quasar_dispatch_engine_signal.cpp"),
             .dispatch_args =
                 {{"group_id", signalled_group},
-                 {"worker_mask", kWorkerMask},
                  {"done_threshold", done_threshold},
                  {"num_workers", num_workers},
                  {"quiet_group_mask", quiet_group_mask},
@@ -508,7 +493,6 @@ TEST_F(QuasarFdsFixture, DispatchEngineConsecutivePhases) {
                 .dispatch_kernel = fds_kernel_path("quasar_fds_phases_dispatch.cpp"),
                 .dispatch_args =
                     {{"group_id", kGroupId},
-                     {"worker_mask", kWorkerMask},
                      {"done_threshold", workers.num_cores()},
                      {"num_phases", kNumPhases},
                      {"poll_iterations", kPollIterations}},
@@ -517,10 +501,7 @@ TEST_F(QuasarFdsFixture, DispatchEngineConsecutivePhases) {
                 .worker_groups = {WorkerGroup{
                     .cores = workers,
                     .args =
-                        {{"group_id", kGroupId},
-                         {"dispatch_mask", kDispatchMask},
-                         {"num_phases", kNumPhases},
-                         {"poll_iterations", kPollIterations}}}},
+                        {{"group_id", kGroupId}, {"num_phases", kNumPhases}, {"poll_iterations", kPollIterations}}}},
                 .num_worker_slots = kNumSlots});
         log_fds_program(result);
 
@@ -551,14 +532,12 @@ TEST_F(QuasarFdsFixture, DispatchEngineCaptureIsChangeTriggered) {
             FdsProgram{
                 .dispatch_cores = {dispatch_core},
                 .dispatch_kernel = fds_kernel_path("quasar_fds_capture_dispatch.cpp"),
-                .dispatch_args =
-                    {{"group_id", kGroupId}, {"worker_mask", kWorkerMask}, {"poll_iterations", kPollIterations}},
+                .dispatch_args = {{"group_id", kGroupId}, {"poll_iterations", kPollIterations}},
                 .worker_kernel = fds_kernel_path("quasar_fds_capture_worker.cpp"),
                 .worker_groups = {WorkerGroup{
                     .cores = kSingleWorkerCore,
                     .args =
                         {{"group_id", kGroupId},
-                         {"dispatch_mask", kDispatchMask},
                          {"silence_iterations", kSilenceIterations},
                          {"poll_iterations", kPollIterations}}}},
                 .num_worker_slots = kNumWorkerSlots});
@@ -574,7 +553,8 @@ TEST_F(QuasarFdsFixture, DispatchEngineCaptureIsChangeTriggered) {
 // Status, count and the interrupt are recomputed from the input registers every cycle; nothing
 // accumulates. The dispatch-side kernel asserts the three observable consequences: the enable mask
 // filters counting but never status, the count falls back to zero when the input registers are
-// cleared under held senders, and group 0's status is nothing but the live map of idle lanes.
+// cleared under held senders, and, where group status is live, group 0's status is nothing but the
+// map of idle lanes.
 TEST_F(QuasarFdsFixture, DispatchEngineCountIsDerived) {
     // Slots of quasar_fds_derived_count_dispatch.cpp.
     constexpr uint32_t kSlotCountUnderEmptyEnable = 1;
@@ -593,18 +573,14 @@ TEST_F(QuasarFdsFixture, DispatchEngineCountIsDerived) {
                 .dispatch_kernel = fds_kernel_path("quasar_fds_derived_count_dispatch.cpp"),
                 .dispatch_args =
                     {{"group_id", kGroupId},
-                     {"worker_mask", kWorkerMask},
                      {"num_workers", workers.num_cores()},
                      {"silence_iterations", kSilenceIterations},
-                     {"poll_iterations", kPollIterations}},
+                     {"poll_iterations", kPollIterations},
+                     {"group_status_is_live", static_cast<uint32_t>(!are_group_status_registers_sticky())}},
                 .num_dispatch_slots = kNumSlots,
                 .worker_kernel = fds_kernel_path("quasar_fds_worker_signal.cpp"),
                 .worker_groups = {WorkerGroup{
-                    .cores = workers,
-                    .args =
-                        {{"group_id", kGroupId},
-                         {"dispatch_mask", kDispatchMask},
-                         {"poll_iterations", kPollIterations}}}},
+                    .cores = workers, .args = {{"group_id", kGroupId}, {"poll_iterations", kPollIterations}}}},
                 .num_worker_slots = kNumHandshakeWorkerSlots});
         log_fds_program(result);
 
@@ -643,7 +619,6 @@ TEST_F(QuasarFdsFixture, DispatchEngineConcurrentEngines) {
             .dispatch_kernel = fds_kernel_path("quasar_dispatch_engine_signal.cpp"),
             .dispatch_args =
                 {{"group_id", kGroupId},
-                 {"worker_mask", kWorkerMask},
                  {"done_threshold", kDonesPerEngine},
                  {"num_workers", kDonesPerEngine},
                  {"quiet_group_mask", 0},
@@ -654,7 +629,6 @@ TEST_F(QuasarFdsFixture, DispatchEngineConcurrentEngines) {
                 .cores = kSingleWorkerCore,
                 .args =
                     {{"group_id", kGroupId},
-                     {"dispatch_mask", kDispatchMask},
                      {"num_engines", static_cast<uint32_t>(engines.size())},
                      {"poll_iterations", kPollIterations}}}},
             .num_worker_slots = kNumWorkerSlots});
@@ -690,13 +664,12 @@ TEST_F(QuasarFdsFixture, DispatchEngineDeglitchFilter) {
             FdsProgram{
                 .dispatch_cores = {dispatch_core},
                 .dispatch_kernel = fds_kernel_path("quasar_fds_filter_dispatch.cpp"),
-                .dispatch_args = {{"worker_mask", kWorkerMask}, {"poll_iterations", kPollIterations}},
+                .dispatch_args = {{"poll_iterations", kPollIterations}},
                 .worker_kernel = fds_kernel_path("quasar_fds_filter_worker.cpp"),
                 .worker_groups = {WorkerGroup{
                     .cores = kSingleWorkerCore,
                     .args =
-                        {{"dispatch_mask", kDispatchMask},
-                         {"long_filter", kLongFilter},
+                        {{"long_filter", kLongFilter},
                          {"floor_filter", kFloorFilter},
                          {"silence_iterations", kSilenceIterations},
                          {"poll_iterations", kPollIterations}}}},
@@ -739,14 +712,12 @@ TEST_F(QuasarFdsFixture, DispatchEngineAutoDispatchDone) {
             FdsProgram{
                 .dispatch_cores = {dispatch_core},
                 .dispatch_kernel = fds_kernel_path("quasar_fds_auto_done_dispatch.cpp"),
-                .dispatch_args =
-                    {{"group_id", group_id}, {"worker_mask", kWorkerMask}, {"poll_iterations", kPollIterations}},
+                .dispatch_args = {{"group_id", group_id}, {"poll_iterations", kPollIterations}},
                 .worker_kernel = fds_kernel_path("quasar_fds_auto_done_worker.cpp"),
                 .worker_groups = {WorkerGroup{
                     .cores = kSingleWorkerCore,
                     .args =
                         {{"group_id", group_id},
-                         {"dispatch_mask", kDispatchMask},
                          {"auto_dispatch_cycles", kAutoDispatchCycles},
                          {"poll_iterations", kPollIterations}}}},
                 .num_worker_slots = kNumWorkerSlots});
@@ -790,18 +761,14 @@ TEST_F(QuasarFdsFixture, DispatchEngineAutoDispatchPacing) {
                 .dispatch_cores = {dispatch_core},
                 .dispatch_kernel = fds_kernel_path("quasar_fds_auto_pacing_dispatch.cpp"),
                 .dispatch_args =
-                    {{"worker_mask", kWorkerMask},
-                     {"burst_length", kBurstLength},
+                    {{"burst_length", kBurstLength},
                      {"auto_dispatch_cycles", kAutoDispatchCycles},
                      {"poll_iterations", kPollIterations}},
                 .num_dispatch_slots = kNumDispatchSlots,
                 .worker_kernel = fds_kernel_path("quasar_fds_record_worker.cpp"),
                 .worker_groups = {WorkerGroup{
                     .cores = kSingleWorkerCore,
-                    .args =
-                        {{"dispatch_mask", kDispatchMask},
-                         {"burst_length", kBurstLength},
-                         {"poll_iterations", kPollIterations}}}},
+                    .args = {{"burst_length", kBurstLength}, {"poll_iterations", kPollIterations}}}},
                 .num_worker_slots = kSlotFirstValue + kBurstLength});
         log_fds_program(result);
 
@@ -831,6 +798,8 @@ TEST_F(QuasarFdsFixture, DispatchEngineAutoDispatchOutboxMismatch) {
     // word.
     constexpr uint32_t kSlotObservedValue = 1;
     constexpr uint32_t kNumWorkerSlots = 2;
+    // fds_outbox::kFormsAlias in quasar_fds_common.h.
+    constexpr uint32_t kFormsAlias = 0x5A5A0062;
 
     for (const CoreCoord& dispatch_core : all_dispatch_engine_cores(this->device())) {
         SCOPED_TRACE("dispatch engine " + dispatch_core.str());
@@ -839,20 +808,17 @@ TEST_F(QuasarFdsFixture, DispatchEngineAutoDispatchOutboxMismatch) {
             FdsProgram{
                 .dispatch_cores = {dispatch_core},
                 .dispatch_kernel = fds_kernel_path("quasar_fds_outbox_mismatch_dispatch.cpp"),
-                .dispatch_args =
-                    {{"worker_mask", kWorkerMask},
-                     {"auto_dispatch_cycles", kAutoDispatchCycles},
-                     {"poll_iterations", kPollIterations}},
+                .dispatch_args = {{"auto_dispatch_cycles", kAutoDispatchCycles}, {"poll_iterations", kPollIterations}},
                 .worker_kernel = fds_kernel_path("quasar_fds_outbox_mismatch_worker.cpp"),
                 .worker_groups = {WorkerGroup{
                     .cores = kSingleWorkerCore,
-                    .args =
-                        {{"dispatch_mask", kDispatchMask},
-                         {"silence_iterations", kSilenceIterations},
-                         {"poll_iterations", kPollIterations}}}},
+                    .args = {{"silence_iterations", kSilenceIterations}, {"poll_iterations", kPollIterations}}}},
                 .num_worker_slots = kNumWorkerSlots});
         log_fds_program(result);
 
+        if (result.dispatch[0].status[kSlotResult] == kFormsAlias) {
+            GTEST_SKIP() << "The OFFSET and ADDR forms are the same address";
+        }
         EXPECT_EQ(result.dispatch[0].status[kSlotResult], kComplete);
         const std::vector<uint32_t>& worker_status = result.workers[0].status;
         EXPECT_EQ(worker_status[kSlotResult], kComplete)
@@ -882,7 +848,6 @@ TEST_F(QuasarFdsFixture, DispatchEngineInterruptOnDoneThreshold) {
                 .dispatch_kernel = fds_kernel_path("quasar_fds_interrupt_dispatch.cpp"),
                 .dispatch_args =
                     {{"group_id", group_id},
-                     {"worker_mask", kWorkerMask},
                      {"done_threshold", workers.num_cores()},
                      {"num_workers", workers.num_cores()},
                      {"silence_iterations", kSilenceIterations},
@@ -890,11 +855,7 @@ TEST_F(QuasarFdsFixture, DispatchEngineInterruptOnDoneThreshold) {
                 .num_dispatch_slots = kNumDispatchSlots,
                 .worker_kernel = fds_kernel_path("quasar_fds_worker_signal.cpp"),
                 .worker_groups = {WorkerGroup{
-                    .cores = workers,
-                    .args =
-                        {{"group_id", group_id},
-                         {"dispatch_mask", kDispatchMask},
-                         {"poll_iterations", kPollIterations}}}},
+                    .cores = workers, .args = {{"group_id", group_id}, {"poll_iterations", kPollIterations}}}},
                 .num_worker_slots = kNumHandshakeWorkerSlots});
         log_fds_program(result);
 
@@ -937,18 +898,13 @@ TEST_F(QuasarFdsFixture, DispatchEngineInterruptIsEquality) {
                 .dispatch_kernel = fds_kernel_path("quasar_fds_interrupt_equality_dispatch.cpp"),
                 .dispatch_args =
                     {{"group_id", kGroupId},
-                     {"worker_mask", kWorkerMask},
                      {"num_workers", num_workers},
                      {"silence_iterations", kSilenceIterations},
                      {"poll_iterations", kPollIterations}},
                 .num_dispatch_slots = kNumDispatchSlots,
                 .worker_kernel = fds_kernel_path("quasar_fds_worker_signal.cpp"),
                 .worker_groups = {WorkerGroup{
-                    .cores = workers,
-                    .args =
-                        {{"group_id", kGroupId},
-                         {"dispatch_mask", kDispatchMask},
-                         {"poll_iterations", kPollIterations}}}},
+                    .cores = workers, .args = {{"group_id", kGroupId}, {"poll_iterations", kPollIterations}}}},
                 .num_worker_slots = kNumHandshakeWorkerSlots});
         log_fds_program(result);
 
@@ -958,9 +914,7 @@ TEST_F(QuasarFdsFixture, DispatchEngineInterruptIsEquality) {
             << dispatch_status[kSlotStatusObservedAtArm];
         EXPECT_EQ(dispatch_status[kSlotInterruptCount], 1u)
             << "status observed at arm=0x" << std::hex << dispatch_status[kSlotStatusObservedAtArm];
-        EXPECT_EQ(
-            static_cast<uint32_t>(__builtin_popcount(dispatch_status[kSlotStatusObservedAtArm] & kWorkerMask)),
-            num_workers)
+        EXPECT_EQ(static_cast<uint32_t>(__builtin_popcount(dispatch_status[kSlotStatusObservedAtArm])), num_workers)
             << "status observed at arm=0x" << std::hex << dispatch_status[kSlotStatusObservedAtArm];
         for (const CoreStatus& worker : result.workers) {
             EXPECT_EQ(worker.status[kSlotResult], kComplete)
@@ -985,17 +939,13 @@ TEST_F(QuasarFdsFixture, DispatchEngineInterruptCompleteWithoutClearRePends) {
                 .dispatch_kernel = fds_kernel_path("quasar_fds_interrupt_repend_dispatch.cpp"),
                 .dispatch_args =
                     {{"group_id", kGroupId},
-                     {"worker_mask", kWorkerMask},
                      {"silence_iterations", kSilenceIterations},
                      {"poll_iterations", kPollIterations}},
                 .num_dispatch_slots = kNumDispatchSlots,
                 .worker_kernel = fds_kernel_path("quasar_fds_worker_signal.cpp"),
                 .worker_groups = {WorkerGroup{
                     .cores = kSingleWorkerCore,
-                    .args =
-                        {{"group_id", kGroupId},
-                         {"dispatch_mask", kDispatchMask},
-                         {"poll_iterations", kPollIterations}}}},
+                    .args = {{"group_id", kGroupId}, {"poll_iterations", kPollIterations}}}},
                 .num_worker_slots = kNumHandshakeWorkerSlots});
         log_fds_program(result);
 
@@ -1024,7 +974,6 @@ TEST_F(QuasarFdsFixture, DispatchEngineInterruptResetStateStorm) {
                 .dispatch_kernel = fds_kernel_path("quasar_fds_interrupt_storm_dispatch.cpp"),
                 .dispatch_args =
                     {{"group_id", kGroupId},
-                     {"worker_mask", kWorkerMask},
                      {"silence_iterations", kSilenceIterations},
                      {"poll_iterations", kPollIterations}},
                 .num_dispatch_slots = kNumDispatchSlots,
@@ -1057,7 +1006,6 @@ TEST_F(QuasarFdsFixture, WorkerInterruptOnGo) {
                 .dispatch_kernel = fds_kernel_path("quasar_dispatch_engine_signal.cpp"),
                 .dispatch_args =
                     {{"group_id", kGroupId},
-                     {"worker_mask", kWorkerMask},
                      {"done_threshold", 1},
                      {"num_workers", 1},
                      {"quiet_group_mask", 0},
@@ -1066,10 +1014,7 @@ TEST_F(QuasarFdsFixture, WorkerInterruptOnGo) {
                 .worker_kernel = fds_kernel_path("quasar_fds_interrupt_worker.cpp"),
                 .worker_groups = {WorkerGroup{
                     .cores = kSingleWorkerCore,
-                    .args =
-                        {{"group_id", kGroupId},
-                         {"dispatch_mask", kDispatchMask},
-                         {"poll_iterations", kPollIterations}}}},
+                    .args = {{"group_id", kGroupId}, {"poll_iterations", kPollIterations}}}},
                 .num_worker_slots = kNumWorkerSlots});
         log_fds_program(result);
 
@@ -1105,18 +1050,13 @@ TEST_F(QuasarFdsFixture, DispatchEngineInterruptEnableIsPerGroup) {
                 .dispatch_args =
                     {{"group_id", kGroupId},
                      {"quiet_group_id", kQuietGroupId},
-                     {"worker_mask", kWorkerMask},
                      {"num_workers", workers.num_cores()},
                      {"silence_iterations", kSilenceIterations},
                      {"poll_iterations", kPollIterations}},
                 .num_dispatch_slots = kNumDispatchSlots,
                 .worker_kernel = fds_kernel_path("quasar_fds_worker_signal.cpp"),
                 .worker_groups = {WorkerGroup{
-                    .cores = workers,
-                    .args =
-                        {{"group_id", kGroupId},
-                         {"dispatch_mask", kDispatchMask},
-                         {"poll_iterations", kPollIterations}}}},
+                    .cores = workers, .args = {{"group_id", kGroupId}, {"poll_iterations", kPollIterations}}}},
                 .num_worker_slots = kNumHandshakeWorkerSlots});
         log_fds_program(result);
 
@@ -1130,5 +1070,134 @@ TEST_F(QuasarFdsFixture, DispatchEngineInterruptEnableIsPerGroup) {
             EXPECT_EQ(worker.status[kSlotResult], kComplete)
                 << "worker on core " << worker.core.str() << " result=" << worker.status[kSlotResult];
         }
+    }
+}
+
+// The three tests below run the firmware's machine-external interrupt dispatcher
+// (internal/tt-2xx/machine_external_interrupts.h) from a dispatch engine kernel. The kernels raise
+// their own PLIC sources through FDS groups left at the reset threshold, so no worker kernel runs.
+
+// Two PLIC sources with a handler each share the machine-external interrupt: every claim reaches the
+// handler registered for its source, the claim is completed so the source can fire again, an
+// unregistered source goes quiet, and the mie helpers gate delivery.
+TEST_F(QuasarFdsFixture, DispatchEngineExternalInterruptRoutesBySource) {
+    // Slots of quasar_external_interrupt_routing_dispatch.cpp.
+    constexpr uint32_t kSecondGroupId = 2;
+    constexpr uint32_t kSlotFirstCount = 1;
+    constexpr uint32_t kSlotFirstSource = 2;
+    constexpr uint32_t kSlotSecondCount = 3;
+    constexpr uint32_t kSlotSecondSource = 4;
+    constexpr uint32_t kNumDispatchSlots = 5;
+    // Deliveries the kernel provokes on each source when every step passes.
+    constexpr uint32_t kFirstDeliveries = 4;
+    constexpr uint32_t kSecondDeliveries = 2;
+
+    for (const CoreCoord& dispatch_core : all_dispatch_engine_cores(this->device())) {
+        SCOPED_TRACE("dispatch engine " + dispatch_core.str());
+        const FdsProgramResult result = run_fds_program(
+            this->device(),
+            FdsProgram{
+                .dispatch_cores = {dispatch_core},
+                .dispatch_kernel = fds_kernel_path("quasar_external_interrupt_routing_dispatch.cpp"),
+                .dispatch_args =
+                    {{"group_id", kGroupId},
+                     {"second_group_id", kSecondGroupId},
+                     {"silence_iterations", kSilenceIterations},
+                     {"poll_iterations", kPollIterations}},
+                .num_dispatch_slots = kNumDispatchSlots,
+                .worker_kernel = "",
+                .worker_groups = {}});
+        log_fds_program(result);
+
+        const std::vector<uint32_t>& dispatch_status = result.dispatch[0].status;
+        EXPECT_EQ(dispatch_status[kSlotResult], kComplete)
+            << "result=" << std::hex << dispatch_status[kSlotResult] << std::dec
+            << " first source: count=" << dispatch_status[kSlotFirstCount]
+            << " handed=" << dispatch_status[kSlotFirstSource]
+            << " second source: count=" << dispatch_status[kSlotSecondCount]
+            << " handed=" << dispatch_status[kSlotSecondSource];
+        EXPECT_EQ(dispatch_status[kSlotFirstCount], kFirstDeliveries);
+        EXPECT_EQ(dispatch_status[kSlotFirstSource], 16u + kGroupId);
+        EXPECT_EQ(dispatch_status[kSlotSecondCount], kSecondDeliveries);
+        EXPECT_EQ(dispatch_status[kSlotSecondSource], 16u + kSecondGroupId);
+    }
+}
+
+// A source that is enabled at the PLIC with no handler registered: the dispatcher completes the
+// claim and disables that source alone, and the registered source is still delivered.
+TEST_F(QuasarFdsFixture, DispatchEngineExternalInterruptDisablesUnregisteredSource) {
+    // Slots and skip code of quasar_external_interrupt_unregistered_dispatch.cpp.
+    constexpr uint32_t kUnregisteredGroupId = 2;
+    constexpr uint32_t kSlotRegisteredCount = 1;
+    constexpr uint32_t kSlotRegisteredSource = 2;
+    constexpr uint32_t kNumDispatchSlots = 3;
+    constexpr uint32_t kAssertsEnabled = 0x5A5A0090;
+
+    for (const CoreCoord& dispatch_core : all_dispatch_engine_cores(this->device())) {
+        SCOPED_TRACE("dispatch engine " + dispatch_core.str());
+        const FdsProgramResult result = run_fds_program(
+            this->device(),
+            FdsProgram{
+                .dispatch_cores = {dispatch_core},
+                .dispatch_kernel = fds_kernel_path("quasar_external_interrupt_unregistered_dispatch.cpp"),
+                .dispatch_args =
+                    {{"group_id", kGroupId},
+                     {"second_group_id", kUnregisteredGroupId},
+                     {"poll_iterations", kPollIterations}},
+                .num_dispatch_slots = kNumDispatchSlots,
+                .worker_kernel = "",
+                .worker_groups = {}});
+        log_fds_program(result);
+
+        const std::vector<uint32_t>& dispatch_status = result.dispatch[0].status;
+        if (dispatch_status[kSlotResult] == kAssertsEnabled) {
+            GTEST_SKIP() << "The dispatcher asserts on an unregistered source, which hangs the core when kernel "
+                            "asserts are compiled in. Run without the watcher and without lightweight asserts.";
+        }
+        EXPECT_EQ(dispatch_status[kSlotResult], kComplete)
+            << "result=" << std::hex << dispatch_status[kSlotResult] << std::dec
+            << " registered source: count=" << dispatch_status[kSlotRegisteredCount]
+            << " handed=" << dispatch_status[kSlotRegisteredSource];
+        EXPECT_EQ(dispatch_status[kSlotRegisteredCount], 1u);
+        EXPECT_EQ(dispatch_status[kSlotRegisteredSource], 16u + kGroupId);
+    }
+}
+
+// A claim left open by an earlier program holds its source back at the PLIC. Registering a handler
+// for the source has to release it, or the source never reaches the handler.
+TEST_F(QuasarFdsFixture, DispatchEngineExternalInterruptRegisterReleasesStaleClaim) {
+    // Slots and skip code of quasar_external_interrupt_stale_claim_dispatch.cpp.
+    constexpr uint32_t kSlotInterruptCount = 1;
+    constexpr uint32_t kSlotClaimedSource = 2;
+    constexpr uint32_t kNumDispatchSlots = 3;
+    constexpr uint32_t kClaimDoesNotBlock = 0x5A5A00A1;
+
+    for (const CoreCoord& dispatch_core : all_dispatch_engine_cores(this->device())) {
+        SCOPED_TRACE("dispatch engine " + dispatch_core.str());
+        const FdsProgramResult result = run_fds_program(
+            this->device(),
+            FdsProgram{
+                .dispatch_cores = {dispatch_core},
+                .dispatch_kernel = fds_kernel_path("quasar_external_interrupt_stale_claim_dispatch.cpp"),
+                .dispatch_args =
+                    {{"group_id", kGroupId},
+                     {"silence_iterations", kSilenceIterations},
+                     {"poll_iterations", kPollIterations}},
+                .num_dispatch_slots = kNumDispatchSlots,
+                .worker_kernel = "",
+                .worker_groups = {}});
+        log_fds_program(result);
+
+        const std::vector<uint32_t>& dispatch_status = result.dispatch[0].status;
+        if (dispatch_status[kSlotResult] == kClaimDoesNotBlock) {
+            GTEST_SKIP() << "This PLIC delivered a source again while its claim was still open, so there is no "
+                            "stale claim for a registration to release.";
+        }
+        EXPECT_EQ(dispatch_status[kSlotResult], kComplete)
+            << "result=" << std::hex << dispatch_status[kSlotResult] << std::dec
+            << " interrupt count=" << dispatch_status[kSlotInterruptCount]
+            << " claimed source=" << dispatch_status[kSlotClaimedSource];
+        EXPECT_EQ(dispatch_status[kSlotInterruptCount], 1u);
+        EXPECT_EQ(dispatch_status[kSlotClaimedSource], 16u + kGroupId);
     }
 }

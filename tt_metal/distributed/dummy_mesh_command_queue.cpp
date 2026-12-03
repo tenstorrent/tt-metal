@@ -5,9 +5,9 @@
 #include "dummy_mesh_command_queue.hpp"
 #include <distributed/mesh_device_impl.hpp>
 #include "tt_metal/impl/threading/thread_pool.hpp"
-#include <mesh_device.hpp>
-#include <mesh_event.hpp>
-#include <mesh_workload.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/execution/mesh_event.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 
 namespace tt::tt_metal::distributed {
 
@@ -100,7 +100,6 @@ void DummyMeshCommandQueue::finish(ttsl::Span<const SubDeviceId> /*sub_device_id
 void DummyMeshCommandQueue::reset_worker_state(
     bool /*reset_launch_msg_state*/,
     uint32_t /*num_sub_devices*/,
-    const vector_aligned<uint32_t>& /*go_signal_noc_data*/,
     const std::vector<std::pair<CoreRangeSet, uint32_t>>& /*core_go_message_mapping*/,
     ttsl::Span<const uint32_t> /*workers_per_sub_device*/) {
     // No-op for inactive rank

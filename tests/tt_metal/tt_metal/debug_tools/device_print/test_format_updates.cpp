@@ -41,8 +41,8 @@ class DevicePrintFormatUpdatesFixture : public DevicePrintFixture {
 public:
     void TestFormatUpdate(
         const std::string& kernel_path,
-        stl::Span<std::string_view> expected_format_messages,
-        stl::Span<const uint32_t> runtime_args = {}) {
+        ttsl::Span<std::string_view> expected_format_messages,
+        ttsl::Span<const uint32_t> runtime_args = {}) {
         const std::string elf_file_path = CompileKernel(kernel_path, runtime_args);
 
         // Same reader the DEVICE_PRINT server uses (DevicePrintParser::get_parser_for_elf). It also
@@ -130,6 +130,7 @@ TEST_F(DevicePrintFormatUpdatesFixture, PrintBasicTypes) {
         "bf16_t: {0,w}\n"sv,
         "Reordered args: {3,?} {2,h} {1,i} {0,q}\n"sv,
         "Reordered args: {3,?} {2,h} {1,i} {0,q}\n"sv,
+        "Repeated args: {0,I} {1,h} {0,I:#x} {1,h}\n"sv,
     };
 
     TestFormatUpdate(

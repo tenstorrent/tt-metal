@@ -26,12 +26,20 @@ using namespace ckernel::math;
  * @note The SFPU reads ALU_FORMAT_SPEC_REG1_SrcB (the SrcB ALU format, programmed unpack-side on Blackhole, not here) to
  *       interpret data it loads from DEST. For SFPU work, ensure that format's exponent family (BF16 vs FP16) matches
  *       the data in DEST (tt-llk #951).
+ * @note Establishes the ADDR_MOD_6/7 invariants (dest += 2 / zero advance) this thread's SFPU ops assume.
+ *       Any op that reprograms either slot must restore its invariant before returning.
  */
 template <bool is_fp32_dest_acc_en = false>
 inline void _llk_math_hw_configure_(const std::uint32_t srca_data_format, const std::uint32_t srcb_data_format)
 {
     // SFPU_Fp32_enabled (written below) is read by SFPLOAD/SFPSTORE (MOD0_FMT_SRCB), so the SFPU must drain too.
     TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::MATH | p_stall::WAIT_SFPU);
+
+    // ADDR_MOD_7 is invariant state: zero advance, so it behaves like a NOOP.
+    addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0}}.set(ADDR_MOD_7);
+    // ADDR_MOD_6 is invariant state: dest += 2, so it behaves like dst_reg++.
+    addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
+
     // Configure ZEROACC to auto-detect destination bank (non-legacy mode).
     cfg_reg_rmw_tensix<DEST_ACCESS_CFG_zeroacc_absolute_tile_mode_RMW>(0);
     std::uint32_t int8_math_enabled = is_int8_or_int32_format(srca_data_format) || is_int8_or_int32_format(srcb_data_format);
@@ -39,6 +47,7 @@ inline void _llk_math_hw_configure_(const std::uint32_t srca_data_format, const 
 
     cfg_reg_rmw_tensix<ALU_ACC_CTRL_Fp32_enabled_RMW>(is_fp32_dest_acc_en);
     cfg_reg_rmw_tensix<ALU_ACC_CTRL_SFPU_Fp32_enabled_RMW>(is_fp32_dest_acc_en);
+    LLK_ASSERT_BLOCK(llk_assert_fp32_dest_acc_en = is_fp32_dest_acc_en);
 
     // Establish the no-override baseline for the SrcA/SrcB ALU format-select fields (ADDR32=0),
     // consumed by the FPU (SrcA) and SFPU (SrcB) on this thread: clear SrcA_val/override and
@@ -115,6 +124,30 @@ inline void _llk_math_dest_section_done_()
 }
 
 /**
+ * @brief Clear the acquired DST section from MATH instead of clearing it on PACK release.
+ *
+ * Call immediately after acquiring the section, before any DST writes, and use PACK release without clearing throughout the kernel.
+ * DST writes must stay between acquire and commit; commit drains them before the next acquisition.
+ * Unpack-to-DST must wait for MATH's ready signal; there must be no independent DST writer.
+ */
+template <DstSync Dst, bool is_fp32_dest_acc_en>
+inline void _llk_math_clear_dest_section_()
+{
+    // Startup or the preceding commit has already drained this thread's DST writes.
+    if constexpr (Dst == DstSync::SyncFull)
+    {
+        TTI_ZEROACC(p_zeroacc::CLR_ALL, is_fp32_dest_acc_en, 0, ADDR_MOD_1, 0);
+    }
+    else
+    {
+        static_assert(Dst == DstSync::SyncHalf);
+        TT_ZEROACC(p_zeroacc::CLR_HALF, is_fp32_dest_acc_en, 0, ADDR_MOD_1, dest_offset_id % 2);
+    }
+    // Do not let SFPU writes or an unpack-to-DST ready signal overtake the clear.
+    TTI_STALLWAIT(p_stall::STALL_SFPU | p_stall::STALL_SYNC, p_stall::MATH);
+}
+
+/**
  * @brief Initialize the math/pack synchronization semaphore and reset the destination section base.
  *
  * Waits for any in-flight packs to finish, then seeds the MATH_PACK semaphore (max count 1 for SyncFull, 2 for
@@ -134,14 +167,14 @@ inline void _llk_math_pack_sync_init_()
     {
         TTI_SEMINIT(1, 0, p_stall::SEMAPHORE_1);
         reset_dest_offset_id();
-        set_dest_section_base<StartZero>();
+        set_dest_section_base<DstStart::StartZero>();
     }
     else
     {
         static_assert(Dst == DstSync::SyncHalf);
         TTI_SEMINIT(2, 0, p_stall::SEMAPHORE_1);
         reset_dest_offset_id();
-        set_dest_section_base<StartZero>();
+        set_dest_section_base<DstStart::StartZero>();
     }
 }
 

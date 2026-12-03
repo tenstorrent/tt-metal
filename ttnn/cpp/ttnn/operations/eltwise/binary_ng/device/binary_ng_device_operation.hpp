@@ -11,8 +11,8 @@
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/operations/eltwise/binary_ng/types.hpp"
 #include "ttnn/operations/eltwise/unary/common/unary_op_types.hpp"
-#include <tt-metalium/sub_device_types.hpp>
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/mesh/sub_device_types.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/experimental/program_descriptor_patching.hpp>
 #include "ttnn/distributed/types.hpp"
 namespace ttnn::operations::binary_ng {
@@ -30,6 +30,11 @@ enum class SubtileBroadcastType {
 };
 
 SubtileBroadcastType get_subtile_broadcast_type(uint32_t a_h, uint32_t a_w, uint32_t b_h, uint32_t b_w);
+
+// unary::utils::without_runtime_scalars of each activation: what the program cache keys in their place, since
+// the compute kernel reads those scalars from runtime args.
+ttsl::SmallVector<unary::EltwiseUnaryWithParam> without_runtime_scalars(
+    ttsl::Span<const unary::EltwiseUnaryWithParam> activations);
 
 struct BinaryNgDeviceOperation {
     using spec_return_value_t = tt::tt_metal::TensorSpec;
@@ -68,6 +73,8 @@ struct BinaryNgDeviceOperation {
         // Sharded output's shape in pages on the accessor path. The inputs' equivalent rides in
         // tensor_args_t::to_hash(); the output has no Tensor at hash time, so it is carried here.
         std::optional<tt::tt_metal::Shape> c_tensor_shape_in_pages;
+        // Parameters of the op being run, for ops that take any; empty for ops that do not.
+        std::optional<binary::BinaryOpParams> op_params;
 
         DataType get_dtype() const;
 
@@ -97,14 +104,16 @@ struct BinaryNgDeviceOperation {
             "a_shard_volume",
             "b_shard_volume",
             "c_shard_volume",
-            "c_tensor_shape_in_pages");
+            "c_tensor_shape_in_pages",
+            "op_params");
 
         auto attribute_values() const {
             return std::make_tuple(
                 binary_op_type,
-                lhs_activations,
-                rhs_activations,
-                (is_where_op || is_quant_op) ? ttnn::SmallVector<unary::EltwiseUnaryWithParam>{} : post_activations,
+                without_runtime_scalars(lhs_activations),
+                without_runtime_scalars(rhs_activations),
+                (is_where_op || is_quant_op) ? ttsl::SmallVector<unary::EltwiseUnaryWithParam>{}
+                                             : without_runtime_scalars(post_activations),
                 memory_config,
                 get_dtype(),
                 compute_kernel_config,
@@ -122,7 +131,8 @@ struct BinaryNgDeviceOperation {
                 a_shard_volume,
                 b_shard_volume,
                 c_shard_volume,
-                c_tensor_shape_in_pages);
+                c_tensor_shape_in_pages,
+                binary_op_type == BinaryOpType::BIAS_GELU ? op_params : std::optional<binary::BinaryOpParams>{});
         }
     };
 

@@ -6,7 +6,7 @@ import ttnn
 import torch
 import pytest
 from loguru import logger
-from models.common.utility_functions import (
+from tt_py_test_utils_common.utility_functions import (
     is_wormhole_b0,
     is_blackhole,
 )
@@ -373,7 +373,9 @@ def test_conv_transpose2d_fp32_accum_auto_default(device):
 
     # Run 1: WITHOUT explicit compute_config (auto-default behavior)
     # Default from get_conv_default_compute_kernel_config() is:
-    # math_fidelity=HiFi4, math_approx_mode=true, fp32_dest_acc_en=true (for FP32xFP32), packer_l1_acc=false
+    # math_fidelity=HiFi4 (HiFi3 on Wormhole), math_approx_mode=true, fp32_dest_acc_en=true (for FP32xFP32),
+    # packer_l1_acc=false. Wormhole uses HiFi3 because of hardware bug #38306 with HiFi4 + fp32_dest_acc_en.
+    default_fidelity = ttnn.MathFidelity.HiFi3 if is_wormhole_b0() else ttnn.MathFidelity.HiFi4
     tt_output_auto = ttnn.conv_transpose2d(
         input_tensor=tt_input,
         weight_tensor=tt_weight,
@@ -392,10 +394,10 @@ def test_conv_transpose2d_fp32_accum_auto_default(device):
     )
 
     # Run 2: WITH explicit fp32_dest_acc_en=True (matching expected default)
-    # Must match all default params: MathFidelity::HiFi4, math_approx_mode=true, packer_l1_acc=false
+    # Must match all default params: default_fidelity, math_approx_mode=true, packer_l1_acc=false
     compute_config_true = ttnn.init_device_compute_kernel_config(
         device.arch(),
-        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_fidelity=default_fidelity,
         math_approx_mode=True,
         fp32_dest_acc_en=True,
         packer_l1_acc=False,
@@ -422,7 +424,7 @@ def test_conv_transpose2d_fp32_accum_auto_default(device):
     # Keep all other params same as default, only change fp32_dest_acc_en
     compute_config_false = ttnn.init_device_compute_kernel_config(
         device.arch(),
-        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_fidelity=default_fidelity,
         math_approx_mode=True,
         fp32_dest_acc_en=False,
         packer_l1_acc=False,
@@ -900,3 +902,26 @@ def test_conv_transpose2d_replicate_pad_bfloat8b_weights(device):
         padding=(1, 1),
         weights_dtype=ttnn.bfloat8_b,
     )
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 32768}], indirect=True)
+def test_conv_transpose2d_zero_stride_raises(device, expect_error):
+    x = ttnn.from_torch(torch.randn(1, 1, 64, 32).bfloat16(), layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    w = ttnn.from_torch(torch.randn(32, 32, 3, 3).bfloat16(), dtype=ttnn.bfloat16)
+    with expect_error(RuntimeError, "stride must be greater than 0"):
+        ttnn.conv_transpose2d(
+            input_tensor=x,
+            weight_tensor=w,
+            device=device,
+            in_channels=32,
+            out_channels=32,
+            batch_size=1,
+            input_height=8,
+            input_width=8,
+            kernel_size=(3, 3),
+            stride=(0, 1),
+            padding=(1, 1),
+            output_padding=(0, 0),
+            dilation=(1, 1),
+            groups=1,
+        )

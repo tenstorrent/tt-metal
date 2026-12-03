@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include <memory>
 #include <optional>
 
@@ -13,13 +13,13 @@ namespace basic_tests::CoreRange {
 
 TEST_F(CoreCoordFixture, CPU_TestCoreRangeIntersects) {
     EXPECT_TRUE(this->cr1.intersects(this->cr5));
-    EXPECT_EQ(this->cr1.intersection(this->cr5).value(), ::CoreRange({1, 0}, {1, 1}));
+    EXPECT_EQ(this->cr1.intersection(this->cr5).value(), tt::tt_metal::CoreRange({1, 0}, {1, 1}));
 
     EXPECT_TRUE(this->sc1.intersects(this->cr6));
     EXPECT_EQ(this->sc1.intersection(this->cr6).value(), this->sc1);
 
     EXPECT_TRUE(this->cr4.intersects(this->cr5));
-    EXPECT_EQ(this->cr4.intersection(this->cr5).value(), ::CoreRange({1, 0}, {5, 4}));
+    EXPECT_EQ(this->cr4.intersection(this->cr5).value(), tt::tt_metal::CoreRange({1, 0}, {5, 4}));
 
     EXPECT_TRUE(this->cr1.intersects(this->cr6));
     EXPECT_EQ(this->cr1.intersection(this->cr6).value(), this->cr1);

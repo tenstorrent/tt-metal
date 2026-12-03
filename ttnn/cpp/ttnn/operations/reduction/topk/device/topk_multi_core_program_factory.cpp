@@ -4,8 +4,8 @@
 
 #include "ttnn/operations/reduction/topk/device/topk_device_operation.hpp"
 
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include "tt_stl/assert.hpp"
 #include "ttnn/operations/reduction/topk/device/topk_utils.hpp"
 #include "ttnn/operations/reduction/reduce_op_validation.hpp"
@@ -148,7 +148,7 @@ tt::tt_metal::ProgramDescriptor TopKDeviceOperation::TopKMultiCoreProgramFactory
     const std::uint32_t index_tile_size = tile_size(index_cb_data_format);
     const std::uint32_t compute_tile_size = tile_size(compute_cb_data_format);
 
-    const auto* device = &input_tensor.mutable_device();
+    const auto& device = input_tensor.device();
 
     const auto input_shape = input_tensor.padded_shape();
     const std::uint32_t tile_height = input_tensor.tensor_spec().tile().get_height();
@@ -157,14 +157,14 @@ tt::tt_metal::ProgramDescriptor TopKDeviceOperation::TopKMultiCoreProgramFactory
 
     // Determine optimal core configuration based on input dimensions, K value, and memory constraints
     const auto [num_cores, local_topk_input_size, rem, final_topk_input_size, selected_x, selected_y] = cores_utilized(
-        input_shape[args.dim],       // Total width dimension
-        64,                          // Minimum elements per core (LLK requirement)
-        input_shape[args.dim] / 2,   // Maximum elements per core (load balancing)
-        args.k,                      // TopK value
-        first_core_range,            // Available core grid
-        device->l1_size_per_core(),  // L1 memory per core
-        value_tile_size,             // Value tile memory footprint
-        index_tile_size,             // Index tile memory footprint
+        input_shape[args.dim],      // Total width dimension
+        64,                         // Minimum elements per core (LLK requirement)
+        input_shape[args.dim] / 2,  // Maximum elements per core (load balancing)
+        args.k,                     // TopK value
+        first_core_range,           // Available core grid
+        device.l1_size_per_core(),  // L1 memory per core
+        value_tile_size,            // Value tile memory footprint
+        index_tile_size,            // Index tile memory footprint
         tile_width);
 
     constexpr bool select_cores_row_wise = false;
@@ -190,7 +190,7 @@ tt::tt_metal::ProgramDescriptor TopKDeviceOperation::TopKMultiCoreProgramFactory
     validate_reduce_op_program_grid(
         "TopK multi-core",
         all_cores_range_set,
-        device->compute_with_storage_grid_size(),
+        device.compute_with_storage_grid_size(),
         &first_core_range_set,
         false,
         {});
@@ -420,6 +420,9 @@ tt::tt_metal::ProgramDescriptor TopKDeviceOperation::TopKMultiCoreProgramFactory
     };
     KernelDescriptor::Defines reader_local_defines(
         reader_specialization_defines_map.begin(), reader_specialization_defines_map.end());
+    for (const auto& define : topk_width_padding_defines(tensor_args.input, args.largest)) {
+        reader_local_defines.push_back(define);
+    }
 
     KernelDescriptor reader_local_desc;
     reader_local_desc.kernel_source =
@@ -433,8 +436,8 @@ tt::tt_metal::ProgramDescriptor TopKDeviceOperation::TopKMultiCoreProgramFactory
     // Final reader - Local TopK Results Aggregation Coordinator
     // Responsibility: Coordinate reception of TopK results from all local cores
     // Uses semaphore protocol to synchronize with multiple sender cores
-    CoreCoord local_cores_physical_start = device->worker_core_from_logical_core(local_cores.at(0));
-    CoreCoord local_cores_physical_end = device->worker_core_from_logical_core(local_cores.at(num_cores - 2u));
+    CoreCoord local_cores_physical_start = device.worker_core_from_logical_core(local_cores.at(0));
+    CoreCoord local_cores_physical_end = device.worker_core_from_logical_core(local_cores.at(num_cores - 2u));
     const std::vector<std::uint32_t> reader_final_compile_time_args = {
         static_cast<std::uint32_t>(receiver_semaphore_id),         // Semaphore for coordinating data reception
         static_cast<std::uint32_t>(sender_semaphore_id),           // Semaphore for tracking transmission completion
@@ -469,7 +472,7 @@ tt::tt_metal::ProgramDescriptor TopKDeviceOperation::TopKMultiCoreProgramFactory
     // Local writer - Local TopK Results Transmission
     // Responsibility: Send local TopK results from each core to final aggregation core
     // Implements sender side of semaphore-based synchronization protocol
-    const CoreCoord final_cores_physical = device->worker_core_from_logical_core(final_core);
+    const CoreCoord final_cores_physical = device.worker_core_from_logical_core(final_core);
     const std::vector<std::uint32_t> writer_local_compile_time_args = {
         static_cast<std::uint32_t>(receiver_semaphore_id),   // Semaphore to check final core readiness
         static_cast<std::uint32_t>(sender_semaphore_id),     // Semaphore to signal transmission completion
@@ -511,6 +514,11 @@ tt::tt_metal::ProgramDescriptor TopKDeviceOperation::TopKMultiCoreProgramFactory
     writer_final_desc.core_ranges = final_cores_range_set;  // Runs only on final aggregation core
     writer_final_desc.compile_time_args = std::move(writer_final_compile_time_args);
     writer_final_desc.config = WriterConfigDescriptor{};
+    if (args.prefetcher_signal_addr.has_value()) {
+        // Only the final core writes the outputs, so its writer raises the signal once.
+        writer_final_desc.defines.emplace_back(
+            "TOPK_PREFETCHER_SIGNAL_ADDR", std::to_string(args.prefetcher_signal_addr.value()));
+    }
 
     // Local compute - Local Width Chunk Bitonic Sorting
     // Responsibility: Perform bitonic sort on assigned width chunk to extract local TopK

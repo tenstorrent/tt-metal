@@ -167,7 +167,7 @@ def test_sfpu_ids_without_mathoperation_group_by_the_part_before_the_format():
 def test_keyed_ids_group_by_their_op_fields():
     m = "perf_sfpu_reduce_quasar.py"
     ids = [
-        f"quasar/{m}::test_r[reduce_pool:{p}-formats:{f}->{f}-mathop:{o}-dimension_combinations:[32, 64]]"
+        f"quasar/{m}::test_r[pool_type:{p}-formats:{f}->{f}-mathop:{o}-dimension_combinations:[32, 64]]"
         for p in ("Average", "Max")
         for o in ("ReduceColumn", "ReduceRow")
         for f in ("Float32", "Float16_b")
@@ -185,7 +185,7 @@ def test_keyed_ids_group_by_their_op_fields():
 def test_ids_naming_no_op_fall_back_to_one_entry_per_test():
     m = "perf_sfpu_where_quasar.py"
     ids = [
-        f"quasar/{m}::test_w[formats_dest_acc:QuasarSfpuVariant(formats=InputOutputFormat[A:{f}])-vector_mode:{v}]"
+        f"quasar/{m}::test_w[format_variant:QuasarSfpuVariant(formats=InputOutputFormat[A:{f}])-vector_mode:{v}]"
         for f in ("Float32", "Float16_b")
         for v in ("None_", "RC")
     ]

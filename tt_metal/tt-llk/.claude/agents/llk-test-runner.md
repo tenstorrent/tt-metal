@@ -21,7 +21,7 @@ The skill passes you:
 - `test_file` (e.g. `test_sfpu_square_quasar.py`)
 - `arch` (`quasar`, `blackhole`, `wormhole`)
 - `command` (`count` | `compile` | `simulate` | `run`)
-- options (any combination of `--k`, `--test-id`, `--maxfail`, `--no-split`, `--port`)
+- options (any combination of `--k`, `--test-id`, `--maxfail`, `--no-split`)
 
 ## Pre-Flight
 
@@ -36,7 +36,7 @@ bash .claude/scripts/run_test.sh <command> \
     --worktree "<worktree>" \
     --arch <arch> \
     --test <test_file> \
-    [--maxfail N] [--k EXPR] [--test-id ID] [--no-split] [--port PORT]
+    [--maxfail N] [--k EXPR] [--test-id ID] [--no-split]
 ```
 
 Call it synchronously — never `run_in_background`. It is one blocking call that returns a terminal verdict; there is no resume loop. Pass the Bash-tool maximum `timeout: 600000` as a backstop (the 2-minute default is shorter than a Quasar boot); the run bounds itself via hang detection, so this ceiling is not the real limit.

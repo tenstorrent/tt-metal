@@ -4,10 +4,12 @@
 
 #include "rtoptions.hpp"
 #include "llrt/hal.hpp"  // Hal — needed for ParseAllFeatureEnv, ParseFeatureEnv, ParseFeatureRiscvMask
+#include "perf_counters/router_counters_types.h"
 
 #include <algorithm>
 #include <bit>
 #include <cctype>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -16,14 +18,16 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_set>
+#include <utility>
 #include <enchantum/enchantum.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt-logger/tt-logger.hpp>
-#include <umd/device/types/core_coordinates.hpp>
+#include <tt-umd/types/core_coordinates.hpp>
 #include <experimental/fabric/control_plane.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <system_mesh.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/discovery/system_mesh.hpp>
 
 // NOLINTBEGIN(bugprone-branch-clone)
 
@@ -55,10 +59,13 @@ enum class EnvVarID {
     TT_METAL_LOGS_PATH,                       // Path for generated logs and debug output
     TT_METAL_SIMULATOR,                       // Path to simulator executable
     TT_METAL_MOCK_CLUSTER_DESC_PATH,          // Mock cluster descriptor path
+    TT_METAL_CLUSTER_ID,                      // Cluster id to stamp on the discovered cluster descriptor
     TT_METAL_EMULE_MODE,                      // Enable emulated mode (SWEmuleChip with real memory I/O)
     TT_METAL_VISIBLE_DEVICES,                 // Comma-separated list of visible device IDs
     ARCH_NAME,                                // Architecture name (simulation mode)
     TT_MESH_GRAPH_DESC_PATH,                  // Custom fabric mesh graph descriptor
+    TT_MESH_ID,                               // Mesh this process binds to in the mesh graph descriptor
+    TT_MESH_HOST_RANK,                        // Host rank of this process within its mesh
     TT_METAL_FACTORY_SYSTEM_DESCRIPTOR_PATH,  // Factory System Descriptor (FSD) path
     TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE,  // Core grid override
 
@@ -86,16 +93,18 @@ enum class EnvVarID {
     TT_METAL_WATCHER_TEST_MODE,         // Enable watcher test mode
     TT_METAL_KERNEL_MAP,                // Enable kernel build mapping
     TT_METAL_DISPATCH_DATA_COLLECTION,  // Enable dispatch debug data collection
+    TT_METAL_HOST_TRANSFER_STATS,       // Report host <-> device transfer time and volume at teardown
     TT_METAL_GTEST_ETH_DISPATCH,        // Use Ethernet cores for dispatch in tests
     TT_METAL_TENSIX_DISPATCH_CORES,     // Quasar: force interim Tensix dispatch cores from core descriptor YAML
+    TT_METAL_DISABLE_FDS,               // Quasar: send dispatch-engine go/done over the NOC instead of FDS
+    TT_METAL_NOC_ATT,                   // Quasar: NoC address-translation-table map for device traffic
     TT_METAL_SKIP_LOADING_FW,           // Skip firmware loading
-    TT_METAL_DISABLE_XIP_DUMP,          // Disable XIP dump
-
     // ========================================
     // HARDWARE CONFIGURATION
     // ========================================
     TT_METAL_ENABLE_HW_CACHE_INVALIDATION,              // Enable HW cache invalidation
     TT_METAL_DISABLE_RELAXED_MEM_ORDERING,              // Disable relaxed memory ordering
+    TT_METAL_DISABLE_L1_ECC_HALT,                       // Disable the Blackhole L1 ECC halt
     TT_METAL_ENABLE_GATHERING,                          // Enable instruction gathering
     TT_METAL_FABRIC_BW_TELEMETRY,                       // Enable fabric bandwidth telemetry
     TT_METAL_FABRIC_TELEMETRY,                          // Enable fabric telemetry
@@ -104,7 +113,10 @@ enum class EnvVarID {
     TT_METAL_FABRIC_TRIMMING_PROFILE,                   // Path to channel trimming profile YAML for import
     TT_METAL_FABRIC_TRIMMING_OVERRIDE,                  // Path to channel trimming global override YAML
     TT_METAL_ENABLE_FABRIC_VC2,                         // Enable fabric VC2 (neighbour exchange)
+    TT_METAL_ENABLE_FABRIC_HOST_RDMA,                   // Enable the host_rdma sender channel (host-injected traffic)
     TT_METAL_ENABLE_FABRIC_MESH_PASS_THROUGH,           // Enable experimental VC1 inter-mesh pass-through
+    TT_METAL_FABRIC_GRAPH_BUILDER,                      // Build fabric routers from the fabric graph
+    TT_METAL_FABRIC_INTER_DOMAIN,                       // Inter-domain routers on unused links leaving the domain
     TT_METAL_FORCE_REINIT,                              // Force context reinitialization
     TT_METAL_DISABLE_FABRIC_TWO_ERISC,                  // Disable fabric 2-ERISC mode
     TT_METAL_LOG_KERNELS_COMPILE_COMMANDS,              // Log kernel compilation commands
@@ -119,8 +131,11 @@ enum class EnvVarID {
     TT_METAL_DISABLE_SFPLOADMACRO,                      // Disable use of SFPLOADMACRO instructions
     TT_METAL_DRAM_BACKED_CQ,                            // Store command queues in device DRAM
     TT_METAL_SIMULATOR_DIRECT_TENSOR_WRITES,            // Simulator tensor preload bypasses FD CQ copies
+    TT_METAL_SIMULATOR_SERVE_OVER_SOCKETS,              // Serve simulated chips over sockets
+    TT_METAL_SIMULATOR_DRAM_UNCAPPED,                   // Quasar emulator: address all the DRAM the descriptor declares
     TT_METAL_QUASAR_NOC_API_VERSION,                    // Quasar NOC API version
     TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES,  // Override Blackhole DRAM programmable cores
+    TT_METAL_DRAM_KERNEL_SEATS,                         // The only Blackhole DRAM cores metal takes, as bank:noc seats
     TT_METAL_MEASURE_DFB_INIT_TIME,  // Temporary DFB init rdcycle instrumentation (deprecate once device profiler
                                      // covers this).
     TT_METAL_TDP_LIMIT_WATTS,        // Firmware throttler TDP limit [W] (Blackhole)
@@ -132,16 +147,24 @@ enum class EnvVarID {
     TT_METAL_STREAMING_PROFILER,                   // Enable the streaming device profiler (excludes the DRAM one)
     TT_METAL_STREAMING_PROFILER_TRACY,             // Enable Tracy output for the streaming profiler
     TT_METAL_STREAMING_PROFILER_SYNC_EVENTS,       // Enable sync events profiling
+    TT_METAL_STREAMING_PROFILER_SYNC_CHECK,        // Measure the clock sync's chip-to-chip accuracy
     TT_METAL_STREAMING_PROFILER_INLINE_ENABLED,    // Enable zone markers inlining
     TT_METAL_STREAMING_PROFILER_DRAM_MB,           // Streaming profiler per-relay GDDR spool ring, MiB
     TT_METAL_STREAMING_PROFILER_FIFO_MB,           // Streaming profiler host FIFO per D2H socket, MiB
     TT_METAL_STREAMING_PROFILER_OPS_CSV,           // Streaming profiler ops CSV path
     TT_METAL_STREAMING_PROFILER_ZONE_CSV,          // Streaming profiler zone CSV path
     TT_METAL_DEVICE_PROFILER_DISPATCH,             // Enable dispatch core profiling
+    TT_METAL_DEVICE_PROFILER_IDLE_ETH,             // Read the idle ethernet cores
     TT_METAL_PROFILER_SYNC,                        // Enable synchronous profiling
     TT_METAL_DEVICE_PROFILER_NOC_EVENTS,           // Enable NoC events profiling
     TT_METAL_DEVICE_PROFILER_NOC_EVENTS_RPT_PATH,  // NoC events report path
     TT_METAL_PROFILE_PERF_COUNTERS,                // Enable Performance Counter profiling
+    TT_METAL_PROFILE_DRAM_COUNTERS,                // Measure DRAM traffic per program from the DRAM tile counters
+    TT_METAL_PROFILE_ETH_COUNTERS,                 // Measure ethernet link traffic from the queue and link counters
+    TT_METAL_PROFILE_RISCV_PMC,                    // Enable RISC-V baby-core HPM counters
+    TT_METAL_PROFILE_RISCV_PMC_DM,                 // Event selects of the Quasar data-movement cores
+    TT_METAL_PROFILE_NOC_COUNTERS,                 // Per-launch NoC interface event counters
+    TT_METAL_PROFILE_ROUTER_COUNTERS,              // Per-launch NoC router packet and flit counters
     TT_METAL_MEM_PROFILER,                         // Enable memory/buffer profiling
     TT_METAL_TRACE_PROFILER,                       // Enable trace profiling
     TT_METAL_PROFILER_TRACE_TRACKING,              // Enable trace tracking
@@ -217,6 +240,7 @@ enum class EnvVarID {
     TT_METAL_DPRINT_FILE,                           // Debug print output file
     TT_METAL_DPRINT_ONE_FILE_PER_RISC,              // Separate file per RISC-V processor
     TT_METAL_DPRINT_PREPEND_DEVICE_CORE_RISC,       // Prepend device/core/RISC info
+    TT_METAL_DPRINT_TAG_FIRMWARE,                   // Tag the lines that firmware printed
     TT_METAL_DEVICE_PRINT_DISPATCH_STALL_US,        // dispatch_s DevicePrintDispatch stall-detection period (us)
     TT_METAL_DEVICE_PRINT_DISPATCH_FULL_US,         // dispatch_s DevicePrintDispatch full-dispatch period (us)
     TT_METAL_DEVICE_PRINT_DISPATCH_L1_CACHE_BYTES,  // dispatch_s DevicePrintDispatch L1 cache size override (bytes)
@@ -253,6 +277,7 @@ enum class EnvVarID {
     // ========================================
     TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS,  // Timeout for fabric router sync in milliseconds
     TT_METAL_FABRIC_OPT_LEVEL,               // Override fabric kernel compiler optimization level
+    TT_METAL_FABRIC_DISABLE_INTERMESH_VC,    // Carry inter-mesh traffic on VC0, with no VC1
     TT_TOPOLOGY_SOLVER_ENGINE,               // sat|dfs: topology mapping backend (fabric)
 
     // ========================================
@@ -270,11 +295,12 @@ enum class EnvVarID {
     TT_METAL_TRACE_ALLOC_TRACKING,            // Enable per-trace unsafe allocation accounting
     TT_METAL_TRACE_ALLOC_TRACEBACKS,          // Capture diagnostics for unsafe trace allocations
     TT_METAL_TRACE_ALLOC_SKIP_PROGRAM_CACHE,  // Exclude program-cache buffers from trace accounting
+    TT_METAL_SOCKET_COOWNERS_MIRROR,          // Every co-owner of a shared mesh builds matching sockets
 
     // ========================================
     // SHM TRACKING
     // ========================================
-    TT_METAL_SHM_TRACKING_DISABLED,  // Disable shared memory tracking for tt-smi
+    TT_METAL_SHM_TRACKING_DISABLED,  // Shared memory tracking for memory monitor tools (0 enables it)
     TT_METAL_SHM_VERBOSE,            // Enable verbose logging for SHM tracking
 };
 
@@ -294,6 +320,20 @@ std::string normalize_path(const char* path, const std::string& subdir = "") {
 // Helper function to check if environment variable value is "1" (enabled)
 bool is_env_enabled(const char* value) { return value && value[0] == '1'; }
 
+// "1" enables a host capture with its idle calibration, "raw" without it, "0" leaves it off.
+void parse_capture_option(const char* name, const char* value, bool& enabled, bool& calibrate) {
+    const std::string_view text(value);
+    if (text == "raw") {
+        enabled = true;
+        calibrate = false;
+    } else if (text == "1") {
+        enabled = true;
+        calibrate = true;
+    } else if (text != "0") {
+        TT_THROW("{} must be 0, 1 or raw, got '{}'.", name, text);
+    }
+}
+
 std::string trim_copy(const std::string& input) {
     auto first = std::find_if_not(input.begin(), input.end(), [](unsigned char ch) { return std::isspace(ch); });
     if (first == input.end()) {
@@ -307,6 +347,32 @@ std::string trim_copy(const std::string& input) {
 std::string to_lower_copy(std::string value) {
     std::transform(value.begin(), value.end(), value.begin(), [](unsigned char ch) { return std::tolower(ch); });
     return value;
+}
+
+// One to max_count comma separated values, hex or decimal; strtoull rather than sscanf because selects routinely have
+// bit 31 set.
+std::vector<uint32_t> parse_u32_list(const char* name, const char* value, size_t max_count) {
+    std::vector<uint32_t> out;
+    const char* cursor = value;
+    while (true) {
+        char* end = nullptr;
+        errno = 0;
+        const unsigned long long parsed = std::strtoull(cursor, &end, 0);
+        const bool ok = end != cursor && errno == 0 && parsed <= std::numeric_limits<uint32_t>::max() &&
+                        (*end == '\0' || (*end == ',' && out.size() + 1 < max_count));
+        if (!ok) {
+            TT_THROW(
+                "{}=\"{}\" could not be parsed. Expected one to {} comma separated 32-bit integers (hex accepted).",
+                name,
+                value,
+                max_count);
+        }
+        out.push_back(static_cast<uint32_t>(parsed));
+        if (*end == '\0') {
+            return out;
+        }
+        cursor = end + 1;
+    }
 }
 
 std::string to_upper_copy(std::string value) {
@@ -390,15 +456,36 @@ RunTimeOptions::RunTimeOptions() : system_kernel_dir("/usr/share/tenstorrent/ker
     // TT_METAL_DISABLE_MULTI_AERISC override) intact so that HAL construction and kernel compilation match
     // what a real device would produce. Architecture gating still happens downstream (only Blackhole's HAL
     // acts on the flag). The simulator and emule backends cannot model dual-erisc, so force it off for them.
+    // ttsim exits on any access to the ECC registers, so the L1 ECC halt is forced off too.
     if (this->runtime_target_device_ == tt::TargetDevice::Simulator ||
         this->runtime_target_device_ == tt::TargetDevice::Emule) {
         log_info(tt::LogMetal, "Disabling multi-erisc mode with simulator/emule target device");
         this->enable_2_erisc_mode = false;
+        this->disable_l1_ecc_halt = true;
     }
 
     TT_FATAL(
         !(get_feature_enabled(RunTimeDebugFeatureDprint) && get_profiler_enabled()),
         "Cannot enable both debug printing and profiling");
+    if (!get_profiler_riscv_pmc_enabled() && (profiler_riscv_pmc_dm_event3 | profiler_riscv_pmc_dm_event4 |
+                                              profiler_riscv_pmc_dm_event5 | profiler_riscv_pmc_dm_event6) != 0) {
+        log_warning(tt::LogMetal, "TT_METAL_PROFILE_RISCV_PMC_DM is ignored without TT_METAL_PROFILE_RISCV_PMC.");
+    }
+    // The counter captures write markers into the device profiler buffers. Trace-only profiling points every Tensix
+    // RISC at the first RISC's buffer, where the markers collide.
+    const std::pair<const char*, bool> marker_captures[] = {
+        {"TT_METAL_PROFILE_RISCV_PMC", get_profiler_riscv_pmc_enabled()},
+        {"TT_METAL_PROFILE_NOC_COUNTERS", get_profiler_noc_counters_enabled()},
+        {"TT_METAL_PROFILE_ROUTER_COUNTERS", get_profiler_router_counters_enabled()},
+    };
+    for (const auto& [env_name, enabled] : marker_captures) {
+        TT_FATAL(
+            !(enabled && get_streaming_profiler_enabled()),
+            "{} writes into the device profiler buffers and cannot be combined with TT_METAL_STREAMING_PROFILER.",
+            env_name);
+        TT_FATAL(
+            !(enabled && get_profiler_trace_only()), "{} cannot be combined with TT_METAL_TRACE_PROFILER.", env_name);
+    }
     // The DRAM (TT_METAL_DEVICE_PROFILER) and streaming (TT_METAL_STREAMING_PROFILER) device profilers are
     // mutually exclusive modes: their device producers overlay the same L1 profiler region with different
     // layouts, and their hosts would both drive it. Refuse here, at MetalContext construction, before any
@@ -410,6 +497,23 @@ RunTimeOptions::RunTimeOptions() : system_kernel_dir("/usr/share/tenstorrent/ker
     TT_FATAL(
         !(get_feature_enabled(RunTimeDebugFeatureDprint) && get_streaming_profiler_enabled()),
         "Cannot enable both debug printing and the streaming profiler");
+    // The streaming profiler places its kernels on DRAM cores by bank layout, so metal must take all of them.
+    TT_FATAL(
+        !(get_streaming_profiler_enabled() && !get_dram_kernel_seats().empty()),
+        "TT_METAL_STREAMING_PROFILER cannot be combined with TT_METAL_DRAM_KERNEL_SEATS: the streaming profiler "
+        "needs every DRAM core");
+    // The NOC debug dump only reads the profiler's DRAM buffers, so data that trace-only or accumulate profiling keeps
+    // in L1 would never reach the host.
+    TT_FATAL(
+        !(get_experimental_noc_debug_dump_enabled() && (get_profiler_trace_only() || get_profiler_accumulate())),
+        "TT_METAL_NOC_DEBUG_DUMP cannot be combined with TT_METAL_TRACE_PROFILER or TT_METAL_PROFILER_ACCUMULATE: "
+        "the debug dump only reads the profiler DRAM buffers, and those modes keep part of their data in L1.");
+    if (get_profiler_noc_counters_enabled() && get_profiler_perf_counter_mode() != 0) {
+        log_warning(
+            tt::LogMetal,
+            "TT_METAL_PROFILE_NOC_COUNTERS writes its markers while the Tensix counter window of "
+            "TT_METAL_PROFILE_PERF_COUNTERS is open, which can move that window's L1 counters.");
+    }
 }
 
 const RunTimeOptions::TraceAllocationOptions& RunTimeOptions::get_trace_allocation_options() {
@@ -478,7 +582,7 @@ const std::string& RunTimeOptions::get_system_kernel_dir() const { return this->
 // Uses switch statement for efficient dispatch
 //
 // IMPORTANT: Most cases assume 'value' is non-null (enforced by InitializeFromEnvVars loop guard).
-// Only TT_METAL_RISCV_DEBUG_INFO explicitly handle nullptr
+// Only TT_METAL_JIT_ANALYTICS explicitly handles nullptr
 // for default value initialization.
 
 void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
@@ -534,18 +638,29 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
             }
             break;
 
+        // TT_METAL_CLUSTER_ID
+        // Cluster id UMD stamps on the cluster descriptor it discovers: a unique string naming the
+        // group of accelerators behind a common host / controller / root complex. Leave unset on
+        // bare metal, where UMD's gethostname() already names that group. Set it in a container or a
+        // VM, where gethostname() names the container or the guest instead.
+        // Default: unset (UMD uses the OS hostname)
+        // Usage: export TT_METAL_CLUSTER_ID=bh-glx-110-c01u02
+        case EnvVarID::TT_METAL_CLUSTER_ID:
+            // Exported but empty is a launcher accident, not a request for an empty cluster id, and
+            // UMD throws on one. Treat it as unset so such a run still gets the OS hostname.
+            if (value[0] != '\0') {
+                this->cluster_id = std::string(value);
+            }
+            break;
+
         // TT_METAL_EMULE_MODE
         // Enable emulated mode: creates SWEmuleChip (with real memory-backed I/O)
         // instead of MockChip.  Requires TT_METAL_MOCK_CLUSTER_DESC_PATH to be set.
-        // Automatically forces slow dispatch mode.
+        // Dispatch follows TT_METAL_SLOW_DISPATCH_MODE as on silicon: set, slow dispatch; unset, fast dispatch,
+        // where emulated devices get tt-emule's mesh command queue.
         // Default: Disabled
         // Usage: export TT_METAL_EMULE_MODE=1
-        case EnvVarID::TT_METAL_EMULE_MODE:
-            this->runtime_target_device_ = tt::TargetDevice::Emule;
-            // Emulated mode requires slow dispatch (no HWCommandQueue)
-            this->using_slow_dispatch = true;
-            this->fast_dispatch = false;
-            break;
+        case EnvVarID::TT_METAL_EMULE_MODE: this->runtime_target_device_ = tt::TargetDevice::Emule; break;
 
         // TT_METAL_VISIBLE_DEVICES
         // Comma-separated list of device IDs to make visible to the runtime.
@@ -566,6 +681,16 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         case EnvVarID::TT_MESH_GRAPH_DESC_PATH:
             this->is_custom_fabric_mesh_graph_desc_path_set = true;
             this->custom_fabric_mesh_graph_desc_path = std::string(value);
+            break;
+
+        // Mesh this process binds to in the mesh graph descriptor. Set per rank by tt-run; default mesh 0.
+        case EnvVarID::TT_MESH_ID:
+            this->fabric_mesh_id = tt::tt_fabric::MeshId{static_cast<uint32_t>(std::stoul(value))};
+            break;
+
+        // Host rank of this process within its mesh. Set per rank by tt-run; default host rank 0.
+        case EnvVarID::TT_MESH_HOST_RANK:
+            this->fabric_mesh_host_rank = tt::tt_fabric::MeshHostRankId{static_cast<uint32_t>(std::stoul(value))};
             break;
 
         // TT_METAL_FACTORY_SYSTEM_DESCRIPTOR_PATH
@@ -680,6 +805,13 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // Usage: export TT_METAL_DISPATCH_DATA_COLLECTION=1
         case EnvVarID::TT_METAL_DISPATCH_DATA_COLLECTION: this->enable_dispatch_data_collection = true; break;
 
+        // TT_METAL_HOST_TRANSFER_STATS
+        // Record the bytes and time of host <-> device transfers and log a summary when the context tears down.
+        // Under fast dispatch, each recorded transfer adds two events to the command queue.
+        // Default: false (not recorded). Set to '0' to disable, any other value enables it.
+        // Usage: export TT_METAL_HOST_TRANSFER_STATS=1
+        case EnvVarID::TT_METAL_HOST_TRANSFER_STATS: this->enable_host_transfer_stats = strcmp(value, "0") != 0; break;
+
         // TT_METAL_GTEST_ETH_DISPATCH
         // Use Ethernet cores for dispatch in tests.
         // Default: Worker cores (default dispatch type)
@@ -698,6 +830,39 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
                 tt::LogDevice,
                 "TT_METAL_TENSIX_DISPATCH_CORES=1: using interim Tensix dispatch cores from core descriptor YAML");
             break;
+
+        // TT_METAL_DISABLE_FDS
+        // Quasar: dispatch engines send workers their go signals, and take their completions, over the NOC rather than
+        // through FDS signalling, even where each dispatch engine serves one command queue. For simulators without the
+        // PLIC FDS needs, such as ttsim.
+        // Temporary: remove this option once ttsim supports FDS, expected soon.
+        // Default: false (FDS whenever each dispatch engine serves one command queue)
+        // Usage: export TT_METAL_DISABLE_FDS=1
+        case EnvVarID::TT_METAL_DISABLE_FDS:
+            this->disable_fds = is_env_enabled(value);
+            if (this->disable_fds) {
+                log_info(tt::LogDevice, "TT_METAL_DISABLE_FDS=1: dispatch engines signal workers over the NOC");
+            }
+            break;
+
+        // TT_METAL_NOC_ATT
+        // Quasar: the NoC address-translation-table (ATT) map device traffic is composed against.
+        // "off", "none" or "0" force plain XY addressing. When unset, XY addressing is used except
+        // that MetalEnvImpl defaults the qsr.s1 emulator model to, grendel_qsr1. Unknown map names
+        // are rejected by the Quasar HAL when the JIT defines are generated. On a simulator,
+        // quasar_aether_2x3 is switched to quasar_aether_2x3_uncapped when
+        // TT_METAL_SIMULATOR_DRAM_UNCAPPED=1, and naming quasar_aether_2x3_uncapped sets that option.
+        // Default: unset
+        // Usage: export TT_METAL_NOC_ATT=grendel_qsr1
+        case EnvVarID::TT_METAL_NOC_ATT: {
+            this->noc_att_specified_ = true;
+            std::string lowered(value);
+            std::transform(
+                lowered.begin(), lowered.end(), lowered.begin(), [](unsigned char ch) { return std::tolower(ch); });
+            this->noc_att_map_ =
+                (lowered == "off" || lowered == "none" || lowered == "0") ? std::string() : std::string(value);
+            break;
+        }
 
         // TT_METAL_SKIP_LOADING_FW
         // Skip loading firmware during device initialization.
@@ -720,6 +885,12 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // Default: false (relaxed ordering enabled)
         // Usage: export TT_METAL_DISABLE_RELAXED_MEM_ORDERING=1
         case EnvVarID::TT_METAL_DISABLE_RELAXED_MEM_ORDERING: this->disable_relaxed_memory_ordering = true; break;
+
+        // TT_METAL_DISABLE_L1_ECC_HALT
+        // Do not halt a Blackhole Tensix BRISC on an L1 ECC error.
+        // Default: false (halt enabled on Blackhole silicon)
+        // Usage: export TT_METAL_DISABLE_L1_ECC_HALT=1
+        case EnvVarID::TT_METAL_DISABLE_L1_ECC_HALT: this->disable_l1_ecc_halt = is_env_enabled(value); break;
 
         // TT_METAL_ENABLE_GATHERING
         // Enable data gathering on Blackhole.
@@ -776,6 +947,12 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // Usage: export TT_METAL_ENABLE_FABRIC_VC2=1
         case EnvVarID::TT_METAL_ENABLE_FABRIC_VC2: this->enable_fabric_vc2 = true; break;
 
+        // TT_METAL_ENABLE_FABRIC_HOST_RDMA
+        // Enables host-initiated RDMA over the fabric.
+        // Default: false
+        // Usage: export TT_METAL_ENABLE_FABRIC_HOST_RDMA=1
+        case EnvVarID::TT_METAL_ENABLE_FABRIC_HOST_RDMA: this->enable_fabric_host_rdma = is_env_enabled(value); break;
+
         // TT_METAL_ENABLE_FABRIC_MESH_PASS_THROUGH
         // EXPERIMENTAL: Enables VC1 inter-mesh pass-through routing (e.g. A->B->C), where inter-mesh
         // (VC1) traffic is forwarded across intermediate meshes instead of sinking at the first mesh
@@ -785,6 +962,20 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // Default: false
         // Usage: export TT_METAL_ENABLE_FABRIC_MESH_PASS_THROUGH=1
         case EnvVarID::TT_METAL_ENABLE_FABRIC_MESH_PASS_THROUGH: this->enable_fabric_mesh_pass_through = true; break;
+
+        // TT_METAL_FABRIC_GRAPH_BUILDER
+        // EXPERIMENTAL: Builds fabric routers from the fabric graph (tt_metal/fabric/graph) instead of the
+        // stock builder. Tensix mux/UDM fabrics still use the stock builder.
+        // Default: false
+        // Usage: export TT_METAL_FABRIC_GRAPH_BUILDER=1
+        case EnvVarID::TT_METAL_FABRIC_GRAPH_BUILDER: this->fabric_graph_builder = true; break;
+
+        // TT_METAL_FABRIC_INTER_DOMAIN
+        // EXPERIMENTAL: Inter-domain routers on unused eth links that leave the domain.
+        // Needs TT_METAL_FABRIC_GRAPH_BUILDER=1.
+        // Default: false
+        // Usage: export TT_METAL_FABRIC_INTER_DOMAIN=1
+        case EnvVarID::TT_METAL_FABRIC_INTER_DOMAIN: this->fabric_inter_domain = is_env_enabled(value); break;
 
         // RELIABILITY_MODE
         // Sets the fabric reliability mode (STRICT, RELAXED, or DYNAMIC).
@@ -905,6 +1096,24 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
             this->simulator_direct_tensor_writes = is_env_enabled(value);
             break;
 
+        // TT_METAL_SIMULATOR_SERVE_OVER_SOCKETS
+        // Expose each simulated chip over a per-chip socket so a separate process (a debug tool) can
+        // attach to this run as a client.
+        // Default: false (disabled)
+        // Usage: export TT_METAL_SIMULATOR_SERVE_OVER_SOCKETS=1
+        case EnvVarID::TT_METAL_SIMULATOR_SERVE_OVER_SOCKETS:
+            this->simulator_serve_over_sockets = is_env_enabled(value);
+            break;
+
+        // TT_METAL_SIMULATOR_DRAM_UNCAPPED
+        // Skip the DRAM clamp on Quasar emulator models that back less DRAM than their soc descriptor
+        // declares, so the whole descriptor size can be addressed. Offsets above the
+        // backing wrap onto the low DRAM. Under ATT, map quasar_aether_2x3 is switched to
+        // quasar_aether_2x3_uncapped.
+        // Default: false
+        // Usage: export TT_METAL_SIMULATOR_DRAM_UNCAPPED=1
+        case EnvVarID::TT_METAL_SIMULATOR_DRAM_UNCAPPED: this->simulator_dram_uncapped = is_env_enabled(value); break;
+
         // TT_METAL_QUASAR_NOC_API_VERSION
         // Set the NOC API version for Quasar.
         // Default: 2 (use NOC API v2)
@@ -924,6 +1133,52 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         case EnvVarID::TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES:
             this->blackhole_dram_programmable_cores_override = is_env_enabled(value);
             break;
+
+        // TT_METAL_DRAM_KERNEL_SEATS
+        // The only Blackhole DRAM cores metal takes for its kernels, on every chip, as a comma-separated list of
+        // bank:noc seats (a bank's NoC0 seat is its NOC1-endpoint core, its NoC1 seat its free core). Every other
+        // DRAM core is left untouched, for the DRISC service.
+        // Default: unset (metal takes every DRAM core it can program)
+        // Usage: export TT_METAL_DRAM_KERNEL_SEATS=3:1,7:0
+        case EnvVarID::TT_METAL_DRAM_KERNEL_SEATS: {
+            const auto parse_number = [&](std::string_view text, std::string_view seat) {
+                TT_FATAL(
+                    !text.empty() &&
+                        std::all_of(text.begin(), text.end(), [](unsigned char c) { return std::isdigit(c) != 0; }) &&
+                        text.size() <= 4,
+                    "TT_METAL_DRAM_KERNEL_SEATS: '{}' is not a bank:noc seat (in '{}')",
+                    seat,
+                    value);
+                return static_cast<uint32_t>(std::stoul(std::string(text)));
+            };
+            std::string_view rest(value);
+            while (true) {
+                const size_t comma = rest.find(',');
+                const std::string_view seat = rest.substr(0, comma);
+                const size_t colon = seat.find(':');
+                TT_FATAL(
+                    colon != std::string_view::npos,
+                    "TT_METAL_DRAM_KERNEL_SEATS: '{}' is not a bank:noc seat (in '{}')",
+                    seat,
+                    value);
+                const uint32_t bank = parse_number(seat.substr(0, colon), seat);
+                const uint32_t noc = parse_number(seat.substr(colon + 1), seat);
+                TT_FATAL(noc < 2, "TT_METAL_DRAM_KERNEL_SEATS: seat '{}' names NoC {}, not 0 or 1", seat, noc);
+                const std::pair<uint32_t, uint32_t> parsed{bank, noc};
+                TT_FATAL(
+                    std::find(this->dram_kernel_seats.begin(), this->dram_kernel_seats.end(), parsed) ==
+                        this->dram_kernel_seats.end(),
+                    "TT_METAL_DRAM_KERNEL_SEATS: seat '{}' is listed twice (in '{}')",
+                    seat,
+                    value);
+                this->dram_kernel_seats.push_back(parsed);
+                if (comma == std::string_view::npos) {
+                    break;
+                }
+                rest.remove_prefix(comma + 1);
+            }
+            break;
+        }
 
         // TT_METAL_MEASURE_DFB_INIT_TIME
         // Enables rdcycle-based DFB init timing slots in device firmware (Quasar only).
@@ -1007,6 +1262,16 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
             this->streaming_profiler_sync_events_enabled = is_env_enabled(value);
             break;
 
+        // TT_METAL_STREAMING_PROFILER_SYNC_CHECK
+        // Measures the chip-to-chip accuracy of the clock sync, logs it each time a profiled mesh device closes and
+        // plots it in Tracy. Uses one more idle Ethernet core per chip on top of the two the streaming profiler always
+        // uses, and costs fabric bandwidth. Requires TT_METAL_STREAMING_PROFILER.
+        // Default: false
+        // Usage: export TT_METAL_STREAMING_PROFILER_SYNC_CHECK=1
+        case EnvVarID::TT_METAL_STREAMING_PROFILER_SYNC_CHECK:
+            this->streaming_profiler_sync_check_enabled = is_env_enabled(value);
+            break;
+
         // TT_METAL_STREAMING_PROFILER_INLINE_ENABLED
         // This is enabled by default. Disabling inlining of kernel zone-marker emit path to
         // reduce kernel size overhead from profiler instrumentation. This is useful for
@@ -1077,6 +1342,18 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
             break;
         }
 
+        // TT_METAL_DEVICE_PROFILER_IDLE_ETH
+        // Reads the idle ethernet profiler buffers on Blackhole, as TT_METAL_PROFILE_RISCV_PMC also does.
+        // Other architectures log a warning and read nothing. Requires TT_METAL_DEVICE_PROFILER=1.
+        // Default: 0 (idle ethernet cores are not read)
+        // Usage: export TT_METAL_DEVICE_PROFILER_IDLE_ETH=1
+        case EnvVarID::TT_METAL_DEVICE_PROFILER_IDLE_ETH: {
+            if (this->profiler_enabled && is_env_enabled(value)) {
+                this->profile_idle_eth_cores = true;
+            }
+            break;
+        }
+
         // TT_METAL_PROFILER_SYNC
         // Enables synchronous profiling mode for more accurate timing.
         // Default: false (asynchronous profiling)
@@ -1120,6 +1397,7 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
 
         // TT_METAL_PROFILE_PERF_COUNTERS
         // Bitfield selecting perf counter groups. Only one L1 bank bit may be set per run.
+        // Bits 16-24 select the Quasar l1_client event counter, subport*8 + event (0 = off).
         // Default: 0 (disabled)
         // Usage: export TT_METAL_PROFILE_PERF_COUNTERS=47
         case EnvVarID::TT_METAL_PROFILE_PERF_COUNTERS:
@@ -1138,6 +1416,140 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
                 this->profiler_enabled = true;
             }
             break;
+
+        // TT_METAL_PROFILE_DRAM_COUNTERS
+        // Snapshots the NIU slave counters of every DRAM tile around each slow-dispatch program and writes the
+        // deltas to dram_traffic.csv. "1" also measures the idle drift of other agents' traffic once per device, "raw"
+        // skips that. Does not need the device profiler. Default: disabled.
+        // See tt_metal/tt-llk/docs/performance_counters/dram_counters.md.
+        // Usage: export TT_METAL_PROFILE_DRAM_COUNTERS=1
+        case EnvVarID::TT_METAL_PROFILE_DRAM_COUNTERS: {
+            parse_capture_option(
+                "TT_METAL_PROFILE_DRAM_COUNTERS",
+                value,
+                this->profiler_dram_counters_enabled,
+                this->profiler_dram_counters_calibrate);
+            break;
+        }
+
+        // TT_METAL_PROFILE_ETH_COUNTERS
+        // Ethernet link counters per slow-dispatch program and per run; "raw" skips the idle rate measurement.
+        // See tt_metal/tt-llk/docs/performance_counters/eth_counters.md.
+        // Usage: export TT_METAL_PROFILE_ETH_COUNTERS=1
+        case EnvVarID::TT_METAL_PROFILE_ETH_COUNTERS: {
+            parse_capture_option(
+                "TT_METAL_PROFILE_ETH_COUNTERS",
+                value,
+                this->profiler_eth_counters_enabled,
+                this->profiler_eth_counters_calibrate);
+            break;
+        }
+
+        // TT_METAL_PROFILE_RISCV_PMC
+        // RISC-V performance monitor of the cores that carry one: BRISC, NCRISC, TRISC0/1/2 and active ethernet
+        // ERISC0 on Blackhole, the TRISCs and data-movement cores on Quasar. Value is the mhpmevent3 and optional
+        // mhpmevent4 select, comma separated, hex or decimal (eight 4-bit pipeline-domain nibbles each). See
+        // tt_metal/tt-llk/docs/performance_counters/riscv_pmc.md.
+        // Default: disabled
+        // Usage: export TT_METAL_PROFILE_RISCV_PMC=0x10110111,0xA0000000
+        case EnvVarID::TT_METAL_PROFILE_RISCV_PMC: {
+            const std::vector<uint32_t> ev = parse_u32_list("TT_METAL_PROFILE_RISCV_PMC", value, 2);
+            const uint32_t ev3 = ev[0];
+            const uint32_t ev4 = ev.size() > 1 ? ev[1] : 0;
+            if (ev3 == 0 && ev4 == 0) {
+                TT_THROW(
+                    "TT_METAL_PROFILE_RISCV_PMC has both event selects zero, which leaves both "
+                    "counters disabled in hardware. Unset the variable instead.");
+            }
+            if (ev3 == ev4) {
+                TT_THROW("TT_METAL_PROFILE_RISCV_PMC gives both counters the same select {:#x}.", ev3);
+            }
+            this->profiler_riscv_pmc_event3 = ev3;
+            this->profiler_riscv_pmc_event4 = ev4;
+            this->profiler_riscv_pmc_enabled = true;
+            this->profiler_enabled = true;
+            break;
+        }
+
+        // TT_METAL_PROFILE_RISCV_PMC_DM
+        // Quasar data-movement cores only: their mhpmevent3 to mhpmevent6 selects, (event mask << 8) | event set,
+        // comma separated, one to four values. Only read together with TT_METAL_PROFILE_RISCV_PMC. Unset leaves
+        // the counters idle, so only mcycle and minstret are captured on those cores.
+        // Usage: export TT_METAL_PROFILE_RISCV_PMC_DM=0x201,0x801,0x202,0x402
+        case EnvVarID::TT_METAL_PROFILE_RISCV_PMC_DM: {
+            std::vector<uint32_t> ev = parse_u32_list("TT_METAL_PROFILE_RISCV_PMC_DM", value, 4);
+            for (size_t i = 0; i < ev.size(); ++i) {
+                for (size_t j = i + 1; j < ev.size(); ++j) {
+                    if (ev[i] != 0 && ev[i] == ev[j]) {
+                        TT_THROW("TT_METAL_PROFILE_RISCV_PMC_DM gives two counters the same select {:#x}.", ev[i]);
+                    }
+                }
+            }
+            ev.resize(4, 0);
+            this->profiler_riscv_pmc_dm_event3 = ev[0];
+            this->profiler_riscv_pmc_dm_event4 = ev[1];
+            this->profiler_riscv_pmc_dm_event5 = ev[2];
+            this->profiler_riscv_pmc_dm_event6 = ev[3];
+            break;
+        }
+
+        // TT_METAL_PROFILE_NOC_COUNTERS
+        // Per-launch deltas of the NoC interface (NIU) event counters of each Tensix tile: requests and data words,
+        // both NoCs, captured by one core per tile. Value is a group mask, hex or decimal: 1 master (issued
+        // requests and data words), 2 slave (served ones), 4 atomics; "on" selects master and slave. See
+        // tt_metal/tt-llk/docs/performance_counters/noc_counters.md. Hardware counter totals per launch, unlike
+        // TT_METAL_DEVICE_PROFILER_NOC_EVENTS, which records each NoC call a kernel makes. Default: disabled
+        // Usage: export TT_METAL_PROFILE_NOC_COUNTERS=3
+        case EnvVarID::TT_METAL_PROFILE_NOC_COUNTERS: {
+            uint32_t mask = 3;
+            if (std::strcmp(value, "on") != 0) {
+                mask = parse_u32_list("TT_METAL_PROFILE_NOC_COUNTERS", value, 1)[0];
+                if (mask > 7) {
+                    TT_THROW(
+                        "TT_METAL_PROFILE_NOC_COUNTERS=\"{}\" is not a group mask. Expected \"on\" or an integer "
+                        "of 1 (master), 2 (slave) and 4 (atomics) bits, e.g. 3.",
+                        value);
+                }
+            }
+            if (mask != 0) {
+                this->profiler_noc_counters_groups = mask;
+                this->profiler_enabled = true;
+            }
+            break;
+        }
+
+        // TT_METAL_PROFILE_ROUTER_COUNTERS
+        // Per-launch NoC router counters of each Tensix tile: "on" or a mask.
+        // See tt_metal/tt-llk/docs/performance_counters/router_counters.md.
+        // Default: disabled
+        // Usage: export TT_METAL_PROFILE_ROUTER_COUNTERS=0x30002
+        case EnvVarID::TT_METAL_PROFILE_ROUTER_COUNTERS: {
+            constexpr unsigned long kVcBits = llk::perf::router::VC_MASK_ALL;
+            constexpr unsigned long kBankBits = llk::perf::router::BANKS_ALL;
+            constexpr unsigned long kPerVc = llk::perf::router::PER_VC;
+            unsigned long mask = llk::perf::router::OPTION_ALL;
+            if (std::strcmp(value, "on") != 0) {
+                mask = parse_u32_list("TT_METAL_PROFILE_ROUTER_COUNTERS", value, 1)[0];
+                if (mask > (kVcBits | kBankBits | kPerVc)) {
+                    TT_THROW(
+                        "TT_METAL_PROFILE_ROUTER_COUNTERS=\"{}\" is not an option mask. Expected \"on\" or an "
+                        "integer of virtual channel bits 0-15, port bits 16-23 and the keep-apart bit 24.",
+                        value);
+                }
+                if (mask != 0 && ((mask & kVcBits) == 0 || (mask & kBankBits) == 0)) {
+                    TT_THROW(
+                        "TT_METAL_PROFILE_ROUTER_COUNTERS={:#x} selects {}. Set at least one of the bits 0-15 and one "
+                        "of the bits 16-23.",
+                        mask,
+                        (mask & kVcBits) == 0 ? "no virtual channel" : "no port");
+                }
+            }
+            if (mask != 0) {
+                this->profiler_router_counters_mask = static_cast<uint32_t>(mask);
+                this->profiler_enabled = true;
+            }
+            break;
+        }
 
         // TT_METAL_TRACE_PROFILER
         // Enables trace profiler for detailed execution tracing.
@@ -1329,7 +1741,7 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // Usage: export TT_METAL_OPERATION_TIMEOUT_SECONDS=30.0
         case EnvVarID::TT_METAL_OPERATION_TIMEOUT_SECONDS: {
             float timeout_duration = std::stof(value);
-            this->timeout_duration_for_operations = std::chrono::duration<float>(timeout_duration);
+            this->set_timeout_duration_for_operations(std::chrono::duration<float>(timeout_duration));
             break;
         }
 
@@ -1546,20 +1958,11 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
             break;
 
         // TT_METAL_RISCV_DEBUG_INFO
-        // Enable RISC-V debug info. Defaults to inspector setting, override with 0/1.
-        // Default: Inherits from inspector setting
+        // Enable RISC-V debug info (-g). Any value but 0 enables it.
+        // Default: the Inspector setting; on a simulator, off unless DPRINT is on or
+        // TT_METAL_SIMULATOR_SERVE_OVER_SOCKETS=1 (get_riscv_debug_info_enabled())
         // Usage: export TT_METAL_RISCV_DEBUG_INFO=1  # or =0 to disable
-        case EnvVarID::TT_METAL_RISCV_DEBUG_INFO: {
-            bool enable_riscv_debug_info = this->get_inspector_enabled();  // Default from inspector
-            if (value) {
-                enable_riscv_debug_info = true;  // Default to true if set
-                if (strcmp(value, "0") == 0) {
-                    enable_riscv_debug_info = false;  // Only "0" = false
-                }
-            }
-            this->set_riscv_debug_info_enabled(enable_riscv_debug_info);
-            break;
-        }
+        case EnvVarID::TT_METAL_RISCV_DEBUG_INFO: this->set_riscv_debug_info_enabled(strcmp(value, "0") != 0); break;
 
         // TT_METAL_JIT_ANALYTICS_
         // Enable JIT compiler state information. Disable state by default; override with 1.
@@ -1766,6 +2169,14 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
             // Handled by ParseFeatureEnv() - this is for documentation
             break;
 
+        // TT_METAL_DPRINT_TAG_FIRMWARE
+        // Starts each line that firmware printed, rather than a kernel, with "[FW] ". Set to '1' to enable.
+        // Default: false (no tag)
+        // Usage: export TT_METAL_DPRINT_TAG_FIRMWARE=1
+        case EnvVarID::TT_METAL_DPRINT_TAG_FIRMWARE:
+            // Handled by ParseFeatureEnv() - this is for documentation
+            break;
+
         // TT_METAL_LIGHTWEIGHT_KERNEL_ASSERTS
         // Enables lightweight kernel assertions. If watcher asserts are enabled, they take precedence.
         // Default: false (disabled)
@@ -1870,6 +2281,12 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
             break;
         }
 
+        // TT_METAL_FABRIC_DISABLE_INTERMESH_VC: carry inter-mesh traffic on VC0 (no VC1) and turn on
+        // the D2D stream relay. Only safe if inter-mesh traffic cannot form a buffer cycle. Default: 0
+        case EnvVarID::TT_METAL_FABRIC_DISABLE_INTERMESH_VC:
+            this->disable_fabric_intermesh_vc = is_env_enabled(value);
+            break;
+
         // TT_TOPOLOGY_SOLVER_ENGINE
         // If set to sat/1/true/yes, topology mapping uses the SAT backend when solver_engine is Auto (same rule as
         // tt::tt_fabric::topology_mapping_use_sat_engine). Value is snapshotted here at Metal init.
@@ -1878,15 +2295,6 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
             const std::string lowered = to_lower_copy(trim_copy(std::string(value)));
             this->topology_mapping_use_sat_engine_ =
                 lowered == "sat" || lowered == "1" || lowered == "true" || lowered == "yes";
-            break;
-        }
-
-        // TT_METAL_DISABLE_XIP_DUMP
-        // Disable XIP dump
-        // Default: false
-        // Usage: export TT_METAL_DISABLE_XIP_DUMP=1
-        case EnvVarID::TT_METAL_DISABLE_XIP_DUMP: {
-            this->disable_xip_dump = is_env_enabled(value);
             break;
         }
 
@@ -1964,6 +2372,19 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // Usage: export TT_METAL_ALLOCATOR_MODE_HYBRID=1
         case EnvVarID::TT_METAL_ALLOCATOR_MODE_HYBRID: this->allocator_mode_hybrid = is_env_enabled(value); break;
 
+        // TT_METAL_SOCKET_COOWNERS_MIRROR
+        // Every rank co-owning a mesh builds a matching socket of the same shape in the same order, so lockstep socket
+        // buffers and service-core claims are symmetric across the co-owners. The caller vouches for that.
+        // Accepts exactly 0 or 1.
+        // Default: false
+        // Usage: export TT_METAL_SOCKET_COOWNERS_MIRROR=1
+        case EnvVarID::TT_METAL_SOCKET_COOWNERS_MIRROR: {
+            const std::string_view flag(value);
+            TT_FATAL(flag == "0" || flag == "1", "TT_METAL_SOCKET_COOWNERS_MIRROR must be 0 or 1, got '{}'.", flag);
+            this->socket_coowners_mirror = flag == "1";
+            break;
+        }
+
         // These process-wide settings are parsed together by get_trace_allocation_options(). That snapshot may be
         // initialized before this instance exists and is explicitly touched at the start of the constructor.
         case EnvVarID::TT_METAL_TRACE_ALLOC_TRACKING:
@@ -1971,10 +2392,22 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         case EnvVarID::TT_METAL_TRACE_ALLOC_SKIP_PROGRAM_CACHE: break;
 
         // TT_METAL_SHM_TRACKING_DISABLED
-        // Disable shared memory tracking for tt-smi.
-        // Default: 0 (SHM tracking enabled)
-        // Usage: export TT_METAL_SHM_TRACKING_DISABLED=1
-        case EnvVarID::TT_METAL_SHM_TRACKING_DISABLED: this->shm_tracking_disabled = is_env_enabled(value); break;
+        // Write per-device allocation stats to /dev/shm/tt_device_<chip_unique_id>_memory for memory monitor tools.
+        // Only the exact value 0 enables tracking.
+        // Default: unset (SHM tracking disabled)
+        // Usage: export TT_METAL_SHM_TRACKING_DISABLED=0
+        case EnvVarID::TT_METAL_SHM_TRACKING_DISABLED: {
+            const std::string_view setting(value);
+            this->shm_tracking_disabled = setting != "0";
+            if (setting != "0" && setting != "1") {
+                log_warning(
+                    tt::LogMetal,
+                    "TT_METAL_SHM_TRACKING_DISABLED=\"{}\" is not 0 or 1. SHM tracking stays off. Set it to 0 to "
+                    "turn tracking on.",
+                    setting);
+            }
+            break;
+        }
 
         // TT_METAL_SHM_VERBOSE
         // Enable verbose logging for SHM tracking.
@@ -2006,13 +2439,23 @@ void RunTimeOptions::InitializeFromEnvVars() {
         TT_THROW("TT_METAL_EMULE_MODE=1 requires TT_METAL_MOCK_CLUSTER_DESC_PATH to be set");
     }
 
+    // On a simulator TT_METAL_SIMULATOR_DRAM_UNCAPPED and the quasar_aether_2x3_uncapped map imply each
+    // other: the option moves an ATT run of quasar_aether_2x3 to the map whose DRAM window covers the
+    // descriptor's 1 GiB, and naming that map lifts the DRAM clamp.
+    if (this->get_simulator_enabled()) {
+        if (this->simulator_dram_uncapped && this->noc_att_map_ == "quasar_aether_2x3") {
+            this->noc_att_map_ = "quasar_aether_2x3_uncapped";
+            log_info(
+                tt::LogDevice,
+                "TT_METAL_SIMULATOR_DRAM_UNCAPPED=1: TT_METAL_NOC_ATT map quasar_aether_2x3 switched to "
+                "quasar_aether_2x3_uncapped");
+        } else if (this->noc_att_map_ == "quasar_aether_2x3_uncapped") {
+            this->simulator_dram_uncapped = true;
+        }
+    }
+
     // Set inspector log path
     this->inspector_settings.log_path = std::filesystem::path(this->get_logs_dir()) / "generated/inspector";
-
-    // TT_METAL_RISCV_DEBUG_INFO: Inherit from inspector if not explicitly set
-    if (std::getenv("TT_METAL_RISCV_DEBUG_INFO") == nullptr) {
-        HandleEnvVar(EnvVarID::TT_METAL_RISCV_DEBUG_INFO, nullptr);
-    }
 
     // TT_METAL_JIT_ANALYTICS: Inherit from inspector if not explicitly set
     if (std::getenv("TT_METAL_JIT_ANALYTICS") == nullptr) {
@@ -2182,6 +2625,38 @@ void RunTimeOptions::ParseAllFeatureEnv(const tt_metal::Hal& hal) {
     for (int i = 0; i < RunTimeDebugFeatureCount; i++) {
         ParseFeatureEnv((RunTimeDebugFeatures)i, hal);
     }
+    if (get_profiler_router_counters_enabled()) {
+        TT_FATAL(
+            hal.get_arch() != tt::ARCH::WORMHOLE_B0,
+            "TT_METAL_PROFILE_ROUTER_COUNTERS is only supported on Blackhole and Quasar: Wormhole has no router "
+            "counters.");
+        // Ports and NoCs per tile, as in the router_counters_<arch>.h tables.
+        const bool quasar = hal.get_arch() == tt::ARCH::QUASAR;
+        const uint32_t ports = quasar ? 8 : 2;
+        const uint32_t nocs = quasar ? 1 : 2;
+        const uint32_t mask = get_profiler_router_counters_mask();
+        const uint32_t selected_ports = std::popcount((mask >> llk::perf::router::BANK_SHIFT) & ((1u << ports) - 1u));
+        TT_FATAL(
+            selected_ports != 0,
+            "TT_METAL_PROFILE_ROUTER_COUNTERS={:#x} selects no port: this architecture has {} (bits 16 to {}).",
+            mask,
+            ports,
+            15 + ports);
+        const uint32_t channels = std::popcount(mask & llk::perf::router::VC_MASK_ALL);
+        const uint32_t values = nocs * selected_ports * ((mask & llk::perf::router::PER_VC) != 0 ? channels : 1u);
+        TT_FATAL(
+            values <= llk::perf::router::MAX_VALUES,
+            "TT_METAL_PROFILE_ROUTER_COUNTERS={:#x} captures {} values per launch, at most {} fit. Select fewer ports "
+            "or channels, or clear bit 24.",
+            mask,
+            values,
+            llk::perf::router::MAX_VALUES);
+        if (quasar) {
+            log_warning(
+                tt::LogMetal,
+                "TT_METAL_PROFILE_ROUTER_COUNTERS: the Quasar router counters are not verified on silicon.");
+        }
+    }
 }
 
 void RunTimeOptions::ParseFeatureEnv(RunTimeDebugFeatures feature, const tt_metal::Hal& hal) {
@@ -2212,6 +2687,7 @@ void RunTimeOptions::ParseFeatureEnv(RunTimeDebugFeatures feature, const tt_meta
     ParseFeatureFileName(feature, feature_env_prefix + "_FILE");
     ParseFeatureOneFilePerRisc(feature, feature_env_prefix + "_ONE_FILE_PER_RISC");
     ParseFeaturePrependDeviceCoreRisc(feature, feature_env_prefix + "_PREPEND_DEVICE_CORE_RISC");
+    ParseFeatureTagFirmware(feature, feature_env_prefix + "_TAG_FIRMWARE");
 
     // Set feature enabled if the user asked for any feature cores, chips, or nodes
     feature_targets[feature].enabled = false;
@@ -2453,6 +2929,11 @@ void RunTimeOptions::ParseFeaturePrependDeviceCoreRisc(RunTimeDebugFeatures feat
     char* env_var_str = std::getenv(env_var.c_str());
     feature_targets[feature].prepend_device_core_risc =
         (env_var_str != nullptr) ? (strcmp(env_var_str, "1") == 0) : true;
+}
+
+void RunTimeOptions::ParseFeatureTagFirmware(RunTimeDebugFeatures feature, const std::string& env_var) {
+    char* env_var_str = std::getenv(env_var.c_str());
+    feature_targets[feature].tag_firmware = (env_var_str != nullptr) && (strcmp(env_var_str, "1") == 0);
 }
 
 std::string RunTimeOptions::get_watcher_hash() const {

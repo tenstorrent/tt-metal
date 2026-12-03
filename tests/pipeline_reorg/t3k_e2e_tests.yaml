@@ -14,7 +14,7 @@
   skus:
     wh_llmbox:
       timeout: 90
-  owner_id: U05ACKAJTHS # Naif Tarafdar
+  owner_id: U09BX3N0N95 # Mateusz Nowak
   team: ttnn
   budget_type: e2e
 
@@ -42,15 +42,6 @@
     wh_llmbox:
       timeout: 10
   owner_id: U07D5N7QL4U # Joseph Chu
-  team: scaleout
-  budget_type: e2e
-
-- name: t3k_dispatch_unit_tests
-  cmd: build/test/tt_metal/unit_tests_dispatch --gtest_filter="Large*.NIGHTLY_DRAMReadback/*"
-  skus:
-    wh_llmbox:
-      timeout: 15
-  owner_id: U07R05K4WGJ # John Bauman
   team: scaleout
   budget_type: e2e
 

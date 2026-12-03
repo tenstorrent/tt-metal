@@ -10,7 +10,7 @@
 #include "tt_stl/reflection.hpp"
 
 #include "welford_reduce_device_operation_types.hpp"
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 
 namespace ttnn::prim::qsr {
 
@@ -51,7 +51,7 @@ ttnn::Tensor welford_reduce(
     const std::optional<tt::tt_metal::DataType>& output_dtype,
     const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
     bool correction,
-    const std::optional<CoreRangeSet>& sub_core_grids,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
     uint32_t reduce_batch_size = 1);
 
 }  // namespace ttnn::prim::qsr

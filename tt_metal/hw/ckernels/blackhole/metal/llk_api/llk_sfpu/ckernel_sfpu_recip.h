@@ -11,14 +11,13 @@
 #include "ckernel_defs.h"
 #include "llk_math_eltwise_unary_sfpu.h"
 #include "sfpi.h"
-#include "lltt.h"
 using namespace sfpi;
 
 namespace ckernel {
 namespace sfpu {
-
 // Computes the reciprocal of a floating point value x.
-template <int max_iter = 2>
+// normalized=true requires a finite input with magnitude in [1, 2).
+template <int max_iter = 2, bool normalized = false>
 sfpi_inline sfpi::vFloat sfpu_reciprocal_iter(const sfpi::vFloat x) {
     // sfpi::approx_recip(x) will return ±0 for x = ±inf or x ≥ ±2**126, and ±inf for x = ±0.
     sfpi::vFloat y = sfpi::approx_recip(x);
@@ -31,7 +30,14 @@ sfpi_inline sfpi::vFloat sfpu_reciprocal_iter(const sfpi::vFloat x) {
         // Equivalently, we could use v_if (t >= 2.0) instead, but SFPI doesn't support SFPLE/SFPGT at the moment.
         sfpi::vFloat t = x * y - sfpi::vConstFloatPrgm0;
 
-        if constexpr (max_iter > 1) {
+        if constexpr (normalized) {
+            // Normalized operands cannot trigger the exceptional reciprocal cases.
+            y = y * -t - 0.0f;
+            if constexpr (max_iter > 1) {
+                t = x * y - sfpi::vConstFloatPrgm0;
+                y = y * -t - 0.0f;
+            }
+        } else if constexpr (max_iter > 1) {
             sfpi::vFloat y1 = y * -t - 0.0f;
             // If t=NaN, then t>=0.  This check consumes the SFPNOP slot of the preceding SFPMAD.
             v_if(t < 0) {
@@ -190,18 +196,18 @@ inline void _calculate_reciprocal_fast_24b_5c_(const int iterations) {
     // 2 |      |                        |                         |         |
     // 3 |      |                        |                         | [z]     |
 
-    lltt::replay(0, 4);
+    TTI_REPLAY(0, 4, 0, 0);
     TTI_SFPLOAD(7, 0, ADDR_MOD_6, 0);
 
 #pragma GCC unroll 7
     for (int d = 0; d < iterations - 1; d++) {
-        lltt::replay(0, 5);
+        TTI_REPLAY(0, 5, 0, 0);
     }
 
     TTI_SFPNOP;
-    lltt::replay(1, 1);
+    TTI_REPLAY(1, 1, 0, 0);
     TTI_SFPNOP;
-    lltt::replay(3, 2);
+    TTI_REPLAY(3, 2, 0, 0);
 
     TTI_SFPNOP;
     TTI_SFPNOP;
@@ -392,13 +398,11 @@ void recip_init() {
     // SFPU replay slots 0-5. Reinitialize another SFPU macro/replay owner before using it again.
     // Scalar/first-column sfpu_reciprocal_iter callers only need generic unary SFPU init plus
     // sfpu_reciprocal_init; they must not pay for or clobber state with this full-tile setup.
-    // Common SFPU init inlined (SFPU config register + ADDR_MOD_7 + reciprocal's ADDR_MOD_6 + counter
-    // reset), then the op-specific reciprocal setup below -- one self-contained init, matching exp_init.
+    // Common SFPU init (SFPU config register + counter reset), then the
+    // op-specific reciprocal setup below -- one self-contained init, matching exp_init.
     // SDPA runs reciprocal in its softmax after matmul/exp, so the general SFPU state is re-established
-    // here, not just reset. Reciprocal uses ADDR_MOD_6 (dest incr 2) on Blackhole.
+    // here, not just reset. Reciprocal uses ADDR_MOD_6 (dest incr 2) on Blackhole, at its invariant.
     sfpu::_init_sfpu_config_reg();
-    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0}}.set(ADDR_MOD_7);
-    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
     math::reset_counters(p_setrwc::SET_ABD_F);
     sfpu_reciprocal_init<false>();  // set vConstFloatPrgm0 for sfpu_reciprocal_iter
     if constexpr (APPROXIMATION_MODE) {

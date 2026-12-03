@@ -32,3 +32,13 @@ compile_flags.txt
 # Codegen run logs/artifacts (in-repo LOG_DIR when /proj_sw is absent)
 codegen/logs/
 .codegen_run_state.json
+
+# Artifacts of the SFPU accuracy sweep: the per-comparison measurements
+# --ulp-measure records, its JUnit report, and the headroom report folds them into.
+# Neither belongs in the tree — the budget table is the only checked-in record of a
+# measurement.
+ulp_measurements.jsonl
+ulp_headroom_report.md
+ulp_sweep_junit.xml
+.test_durations
+.perf_split_durations

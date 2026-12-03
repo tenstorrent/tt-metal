@@ -6,14 +6,11 @@
 
 #include "api/compute/common_globals.h"
 #ifdef TRISC_MATH
-#ifndef ARCH_QUASAR
 #include "ckernel_sfpu_elu.h"
-#endif
 #include "llk_math_eltwise_unary_sfpu_macros.h"
 #endif
 
 namespace ckernel {
-#ifndef ARCH_QUASAR
 // clang-format off
 /**
  * Performs element-wise computation of elu (relu(x) + slope*(exp(x) - 1)*(x <= 0 )) on each element of a tile
@@ -32,6 +29,19 @@ namespace ckernel {
 // clang-format on
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void elu_tile(uint32_t idst, uint32_t param0) {
+    MATH(if constexpr (ckernel::sfpu::elu_bf16_whole_tile && !is_fp32_dest_acc_en) {
+        if (param0 == ckernel::sfpu::elu_bf16_slope_bits) {
+            SFPU_UNARY_CALL(
+                DST_SYNC_MODE,
+                is_fp32_dest_acc_en,
+                calculate_elu,
+                (APPROX, is_fp32_dest_acc_en, 32 /*ITERATIONS*/),
+                idst,
+                VectorMode::None,
+                param0);
+            return;
+        }
+    });
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE, is_fp32_dest_acc_en, calculate_elu, (APPROX, is_fp32_dest_acc_en), idst, VectorMode::RC, param0));
 }
@@ -39,5 +49,4 @@ ALWI void elu_tile(uint32_t idst, uint32_t param0) {
  * Please refer to documentation for any_init.
  */
 ALWI void elu_tile_init() { MATH(SFPU_UNARY_INIT(elu)); }
-#endif
 }  // namespace ckernel

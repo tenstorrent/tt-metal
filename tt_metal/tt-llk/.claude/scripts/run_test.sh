@@ -7,8 +7,9 @@
 # detected from a log stall and killed gracefully, so the call always returns.
 #
 # Two device paths:
-#   quasar              Aether VCS/emulator — pytest --run-simulator --port;
-#                       tt-exalens boots, runs, tears down. HANG = post-ready
+#   quasar              Aether VCS/emulator — pytest --run-simulator; the UMD
+#                       simulation host (tt-exalens server on bases before the
+#                       UMD switch) boots, runs, tears down. HANG = post-ready
 #                       log stall. QSR_SIM_BACKEND selects vcs|emu.
 #   blackhole/wormhole  real silicon (/dev/tenstorrent). HANG = TENSIX TIMED OUT
 #                       or log stall; recovered with llk_triage.py + tt-smi -r.
@@ -48,7 +49,7 @@
 #                     "<arch>/" rootdir prefix is stripped automatically.
 #   --no-split        Combined compile+run in one pytest invocation.
 #   --jobs     N      compile parallelism (default 15).
-#   --port     PORT   tt-exalens server port (default 5556).
+#   --port     PORT   Deprecated, ignored: the UMD simulation host needs no port.
 #   --sim-path PATH   Override TT_UMD_SIMULATOR_PATH.
 #   --lock     FILE   Global lock file (default /tmp/tt-llk-test.lock).
 #   --log-dir  DIR    Append the run's output to <DIR>/run.log (compile output to
@@ -73,7 +74,7 @@ shift 2>/dev/null || true
 
 WORKTREE="" ARCH="" TEST_FILE=""
 MAXFAIL="10" K_FILTER="" TEST_ID=""
-PORT="5556" JOBS="15"
+JOBS="15"
 LOCKFILE="" SIM_PATH="" LOG_DIR=""
 RESULT_JSON_OUT=""
 NO_SPLIT="false" VERBOSE="false"
@@ -82,11 +83,11 @@ STALL=""
 # Tunables (rarely overridden).
 WATCH_INTERVAL="${WATCH_INTERVAL:-5}"   # seconds between log-stall checks
 GRACE_SECS="${GRACE_SECS:-30}"          # wait after SIGINT before SIGKILL
-# tt-exalens readiness marker as it appears in the PYTEST log (the "[4B MODE]"
-# string lives only in the separate tt-exalens.log, not here). The helper logs
-# "tt-exalens ready (PID …)" to the pytest stream; match that (keep [4B MODE] as
-# a fallback for 4B-mode configs that surface it).
-READY_RE='tt-exalens ready|\[4B MODE\]'
+# Simulator readiness marker as it appears in the PYTEST log. The UMD simulation
+# host logs "Simulation host ready (PID …)"; worktrees whose base predates the UMD
+# switch log "tt-exalens ready (PID …)" instead (the "[4B MODE]" string lives only
+# in the separate tt-exalens.log; kept as a fallback for 4B-mode configs).
+READY_RE='Simulation host ready|tt-exalens ready|\[4B MODE\]'
 QSR_SIM_BACKEND="${QSR_SIM_BACKEND:-emu}"
 EMU_HOST="${EMU_HOST:-${QSR_AETHER_HOST:-${SSH_MACHINE_NAME:-soc-l-12}}}"
 
@@ -98,7 +99,7 @@ while [[ $# -gt 0 ]]; do
     --maxfail)   MAXFAIL="$2";   shift 2 ;;
     --k)         K_FILTER="$2";  shift 2 ;;
     --test-id)   TEST_ID="$2";   shift 2 ;;
-    --port)      PORT="$2";      shift 2 ;;
+    --port)      shift 2 ;;
     --jobs)      JOBS="$2";      shift 2 ;;
     --lock)      LOCKFILE="$2";  shift 2 ;;
     --sim-path)  SIM_PATH="$2";  shift 2 ;;
@@ -644,7 +645,7 @@ _hw_hang_cleanup() {
 # ── Consumer (run on device/emulator) with hang watchdog ───────────────────────
 
 # Run pytest in the background, watch its log for a stall, and on a hang send
-# SIGINT so conftest's handler tears tt-exalens down gracefully (releasing the
+# SIGINT so conftest's handler tears the simulation host down gracefully (releasing the
 # remote emulator), escalating to SIGKILL if pytest ignores it. Sets/clears the
 # global CONSUMER_PID (the EXIT trap uses it). Returns the classified exit code.
 _run_consumer() {
@@ -656,18 +657,13 @@ _run_consumer() {
   CONSUMER_SIGNAL="" CONSUMER_INFRA_CODE=""
 
   local -a flags=(-rN "--maxfail=${MAXFAIL}" --junitxml "$CONSUMER_JUNIT")
-  [[ "$MODE" == "simulator" ]] && flags+=(--run-simulator "--port=${PORT}")
+  [[ "$MODE" == "simulator" ]] && flags+=(--run-simulator)
   [[ "$NO_SPLIT" == "false" ]] && flags+=(--compile-consumer)
 
   if [[ "$MODE" == "simulator" ]]; then
     export NNG_SOCKET_ADDR="$NNG_ADDR" NNG_SOCKET_LOCAL_PORT="$NNG_LOCAL" NNG_SOCKET_NAME="$RUN_TAG"
     export TT_UMD_SIMULATOR_PATH="$SIM_PATH"
     export SSH_MACHINE_NAME="$EMU_HOST"
-    # Free this run's port before booting tt-exalens.
-    local stale; stale="$(lsof -ti :"$PORT" 2>/dev/null || true)"
-    [[ -n "$stale" ]] && echo "$stale" | xargs -r kill -9 2>/dev/null || true
-    pkill -9 -f "tt-exalens.*--port=${PORT}" 2>/dev/null || true
-    sleep 1
   fi
 
   ( CHIP_ARCH="$ARCH" pytest "${flags[@]}" "${TARGET[@]}" ) >>"$log" 2>&1 &
@@ -685,7 +681,7 @@ _run_consumer() {
       if [[ $((now - mtime)) -ge "$STALL" ]]; then
         : > "$hangflag"
         # Graceful: conftest turns SIGINT/SIGTERM into KeyboardInterrupt →
-        # pytest_sessionfinish/atexit → ExalensServer.stop() sends `exit`.
+        # pytest_sessionfinish/atexit → the simulation host's stop().
         kill -INT "$CONSUMER_PID" 2>/dev/null
         local waited=0
         while kill -0 "$CONSUMER_PID" 2>/dev/null && [[ $waited -lt $GRACE_SECS ]]; do
@@ -716,9 +712,9 @@ _run_consumer() {
   # kernel cannot run before the emulator is up.
   local code
   if [[ -f "$hangflag" ]] && [[ "$MODE" == "simulator" ]] && ! grep -qE "$READY_RE" "$log" 2>/dev/null; then
-    # Stalled before tt-exalens ever reported ready → a boot wedge, not a kernel
+    # Stalled before the simulator ever reported ready → a boot wedge, not a kernel
     # hang. Transient (emulator congestion) → ENV so the caller may retry.
-    echo "[run_test] ENV: stalled before tt-exalens became ready (boot wedge)" >&2
+    echo "[run_test] ENV: stalled before the simulator became ready (boot wedge)" >&2
     [[ -x "$REAP" ]] && bash "$REAP" --arch "$ARCH" --emu-host "$EMU_HOST" --lock "$LOCKFILE" --tag "$RUN_TAG" --force >&2 2>&1 || true
     CONSUMER_TIMED_OUT="true" CONSUMER_INFRA_CODE="emulator_boot_stalled"
     code=3
@@ -732,7 +728,7 @@ _run_consumer() {
     CONSUMER_TIMED_OUT="true" CONSUMER_INFRA_CODE="execution_stalled"
     code=5
   elif [[ "$MODE" == "simulator" && $rc -ne 0 ]] && ! grep -qE "$READY_RE" "$log" 2>/dev/null; then
-    echo "[run_test] ENV: tt-exalens never became ready" >&2
+    echo "[run_test] ENV: the simulator never became ready" >&2
     [[ -x "$REAP" ]] && bash "$REAP" --arch "$ARCH" --emu-host "$EMU_HOST" --lock "$LOCKFILE" --tag "$RUN_TAG" --force >&2 2>&1 || true
     CONSUMER_INFRA_CODE="emulator_not_ready"
     code=3
@@ -917,7 +913,7 @@ _run_under_lock() {
 
 CONSUMER_PID=""
 # On any script exit — including a harness SIGTERM/SIGINT — if the consumer is
-# still alive we are dying abnormally: tear it down gracefully so tt-exalens
+# still alive we are dying abnormally: tear it down gracefully so the simulator
 # releases the remote emulator, escalate + reap if it ignores the signal. Normal
 # completion clears CONSUMER_PID, so this no-ops.
 _cleanup() {

@@ -6,7 +6,7 @@
 
 #include <string_view>
 
-#include <tt-metalium/base_types.hpp>
+#include <tt-metalium/workload/specification/compute_modes.hpp>
 
 #include "unary_backward_op_types.hpp"
 
@@ -16,8 +16,9 @@ namespace ttnn::operations::unary_backward {
 // The shared program factory reads this and nothing else, so adding an op is one table row
 // plus one compute kernel -- no new device operation, program factory or validation.
 struct UnaryBackwardKernelSpec {
-    // Repo-relative path to the compute kernel. It receives grad_output on c_0, input on c_1
-    // and writes the input gradient to c_2, with per_core_tile_cnt in runtime arg 0.
+    // Repo-relative path to the compute kernel. It binds grad_output as dfb::grad_out, input as
+    // dfb::input and the input gradient as dfb::grad_in, and reads the named runtime arg
+    // per_core_tile_cnt.
     std::string_view compute_kernel_path;
 
     // Kernels that keep intermediates in DEST need HiFi4 to be worth fusing; a gradient whose
@@ -29,6 +30,10 @@ struct UnaryBackwardKernelSpec {
     // float32 where the composite had to round each one back to the operand dtype in L1. Costs
     // half the DEST slots (8 -> 4 for bfloat16), so it is per-op rather than blanket.
     bool force_fp32_dest_acc = false;
+    // Kernel to use instead of compute_kernel_path when DEST accumulates in float32, which halves
+    // the DEST slots (8 -> 4 in SyncHalf). A gradient whose chain needs more than four live tiles
+    // supplies a variant that fits; empty means compute_kernel_path fits either way.
+    std::string_view compute_kernel_path_fp32_dest;
 };
 
 const UnaryBackwardKernelSpec& get_kernel_spec(UnaryBackwardOpType op_type);

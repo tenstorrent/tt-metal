@@ -3,11 +3,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "binary_nanobind.hpp"
-#include <tt-metalium/sub_device_types.hpp>
+#include <tt-metalium/mesh/sub_device_types.hpp>
 
 #include <array>
 #include <string>
 #include <optional>
+#include <type_traits>
 #include <utility>
 
 #include <fmt/format.h>
@@ -57,6 +58,9 @@ constexpr auto kRelationalDtypes =
     "BFLOAT16, BFLOAT8_B, BFLOAT4_B, FLOAT32, INT32, UINT32 (range: [0, 4294967295]), UINT16 (range: [0, 65535]), "
     "UINT8 "
     "(cast to UINT16)";
+constexpr auto kSubtractDtypes =
+    "BFLOAT16, BFLOAT8_B, BFLOAT4_B, FLOAT32, INT32, UINT32 (range: [0, 4294967295]), UINT16 (range: [0, 65535]), "
+    "UINT8 (range: [0, 255]), INT8 (range: [-128, 127])";
 constexpr auto kFloatAndInt32Dtypes = "BFLOAT16, BFLOAT8_B, BFLOAT4_B, FLOAT32, INT32";
 constexpr auto kFloatAndInt32UInt32Dtypes =
     "BFLOAT16, BFLOAT8_B, BFLOAT4_B, FLOAT32, INT32, UINT32 (range: [0, 4294967295])";
@@ -74,7 +78,14 @@ constexpr auto kDivideInplaceDtypes = "BFLOAT16, BFLOAT8_B, BFLOAT4_B, FLOAT32";
 
 constexpr auto kMixedFloatFamilyFootnote =
     R"doc(Operands may mix float-family dtypes (BFLOAT16, BFLOAT8_B, BFLOAT4_B, FLOAT32); all other dtype pairs must match.)doc";
+constexpr auto kSubtractDtypeFootnote =
+    R"doc(Operands may mix float-family dtypes (BFLOAT16, BFLOAT8_B, BFLOAT4_B, FLOAT32); all other dtype pairs must match.
+
+            UINT8 and INT8 results are returned in the input dtype and wrap modulo 256 on overflow. A scalar operand must be an integer within the dtype's range. Output activations run on the wrapped result. Input activations are not supported for these dtypes.)doc";
 constexpr auto kSameDtypeRequiredFootnote = R"doc(Operands must have the same dtype.)doc";
+constexpr auto kBitwiseScalarFootnote = R"doc(Operands must have the same dtype.
+
+            The scalar :attr:`input_b` must be representable in the input dtype: [-2147483648, 2147483647] for INT32, [0, 4294967295] for UINT32, and [0, 65535] for UINT16.)doc";
 constexpr auto kInt32FloatScalarPromotionNote =
     R"doc(An INT32 tensor with a floating-point scalar is promoted to FLOAT32 before computation, including integral-valued floats such as `2.0`. The default output dtype is FLOAT32. Use an integer scalar (for example, `2` instead of `2.0`) to retain integer-scalar semantics.)doc";
 constexpr auto kIscloseMixedDtypeFootnote = R"doc(The only allowed mixed-dtype pair is FLOAT32 with BFLOAT16.)doc";
@@ -97,13 +108,16 @@ constexpr auto kAdditiveFastApproxPostNote =
 constexpr auto kMultiplyFastApproxPostNote =
     R"doc(When :attr:`fast_and_approximate_mode` is `True` for bfloat16 datatype, the operation uses FPU implementation for better performance.
         When :attr:`fast_and_approximate_mode` is `False` for bfloat16 datatype, the operation uses SFPU with the result rounded to nearest even (RNE).)doc";
+constexpr auto kBiasGeluFastApproxPostNote =
+    R"doc(When :attr:`fast_and_approximate_mode` is `True`, the gelu is computed with the fast lookup-table approximation.
+        When it is `False` (default), the accurate gelu is used, matching the default of :attr:`ttnn.gelu`.)doc";
 constexpr auto kDivideFastApproxPostNote =
     R"doc(When :attr:`fast_and_approximate_mode` is `True`, operation assumes that :attr:`input_tensor_b` is not zero.
         When :attr:`fast_and_approximate_mode` is `False` (default), operation properly handles division by zero.
         When the inputs are INT32, the outputs are FLOAT32 and output datatype conversion is not supported.)doc";
 constexpr auto kDivFastApproxPostNote =
     R"doc(With INT32 tensor operands or an INT32 tensor and an integer scalar, rounding_mode `None` produces a FLOAT32 output and output datatype conversion is not supported, while `floor` and `trunc` produce an INT32 output.
-        For these INT32 operands with rounding_mode `floor` or `trunc`, division by zero and INT32_MIN / -1 are undefined, regardless of :attr:`fast_and_approximate_mode`.
+        For these INT32 operands with rounding_mode `floor` or `trunc`, division by zero is undefined and INT32_MIN / -1 wraps to INT32_MIN, regardless of :attr:`fast_and_approximate_mode`.
         For floating-point division (including promoted INT32 inputs), when :attr:`fast_and_approximate_mode` is `True`, operation assumes that :attr:`input_tensor_b` is not zero for fast approximation.
         When :attr:`fast_and_approximate_mode` is `False` (default), floating-point division properly handles division by zero (accurate mode).)doc";
 constexpr auto kMultiplyInplaceFastApproxPostNote =
@@ -160,6 +174,16 @@ using InplaceTensorFn = Tensor (*)(
 using BitwiseScalarFn = Tensor (*)(
     const Tensor&,
     int32_t,
+    const std::optional<MemoryConfig>&,
+    const std::optional<Tensor>&,
+    ttsl::Span<const unary::EltwiseUnaryWithParam>,
+    ttsl::Span<const unary::EltwiseUnaryWithParam>,
+    ttsl::Span<const unary::EltwiseUnaryWithParam>,
+    const std::optional<CoreRangeSet>&,
+    const std::optional<tt::tt_metal::SubDeviceId>&);
+using BitwiseUInt32ScalarFn = Tensor (*)(
+    const Tensor&,
+    uint32_t,
     const std::optional<MemoryConfig>&,
     const std::optional<Tensor>&,
     ttsl::Span<const unary::EltwiseUnaryWithParam>,
@@ -718,7 +742,11 @@ void bind_binary_with_float_param(
         nb::arg("output_tensor") = nb::none());
 }
 
-template <ttnn::unique_string Name, typename TensorScalarFn, typename TensorTensorFn>
+template <
+    ttnn::unique_string Name,
+    typename TensorScalarFn,
+    typename TensorTensorFn,
+    typename TensorUInt32ScalarFn = std::nullptr_t>
 void bind_bitwise_binary_ops_operation(
     nb::module_& mod,
     const std::string& description,
@@ -727,7 +755,8 @@ void bind_bitwise_binary_ops_operation(
     TensorTensorFn tensor_tensor_fn,
     const std::string& info = ". ",
     const std::string& supported_dtype = "BFLOAT16",
-    const std::string& note = " ") {
+    const std::string& note = " ",
+    TensorUInt32ScalarFn tensor_uint32_scalar_fn = nullptr) {
     auto doc = fmt::format(
         R"doc(
         {2}
@@ -774,11 +803,9 @@ void bind_bitwise_binary_ops_operation(
         note,
         BINARY_BROADCAST_DOC);
 
-    ttnn::bind_function<Name>(
-        mod,
-        doc.c_str(),
-        ttnn::overload_t(
-            tensor_scalar_fn,
+    auto scalar_overload = [](auto fn) {
+        return ttnn::overload_t(
+            fn,
             nb::arg("input_tensor_a"),
             nb::arg("input_b"),
             nb::kw_only(),
@@ -788,19 +815,32 @@ void bind_bitwise_binary_ops_operation(
             nb::arg("input_tensor_a_activations") = nb::cast(ttsl::Span<const unary::EltwiseUnaryWithParam>{}),
             nb::arg("input_tensor_b_activations") = nb::cast(ttsl::Span<const unary::EltwiseUnaryWithParam>{}),
             nb::arg("sub_core_grids") = nb::none(),
-            nb::arg("sub_device_id") = nb::none()),
-        ttnn::overload_t(
-            tensor_tensor_fn,
-            nb::arg("input_tensor_a"),
-            nb::arg("input_tensor_b"),
-            nb::kw_only(),
-            nb::arg("memory_config") = nb::none(),
-            nb::arg("output_tensor") = nb::none(),
-            nb::arg("activations") = nb::cast(ttsl::Span<const unary::EltwiseUnaryWithParam>{}),
-            nb::arg("input_tensor_a_activations") = nb::cast(ttsl::Span<const unary::EltwiseUnaryWithParam>{}),
-            nb::arg("input_tensor_b_activations") = nb::cast(ttsl::Span<const unary::EltwiseUnaryWithParam>{}),
-            nb::arg("sub_core_grids") = nb::none(),
-            nb::arg("sub_device_id") = nb::none()));
+            nb::arg("sub_device_id") = nb::none());
+    };
+    auto tensor_overload = ttnn::overload_t(
+        tensor_tensor_fn,
+        nb::arg("input_tensor_a"),
+        nb::arg("input_tensor_b"),
+        nb::kw_only(),
+        nb::arg("memory_config") = nb::none(),
+        nb::arg("output_tensor") = nb::none(),
+        nb::arg("activations") = nb::cast(ttsl::Span<const unary::EltwiseUnaryWithParam>{}),
+        nb::arg("input_tensor_a_activations") = nb::cast(ttsl::Span<const unary::EltwiseUnaryWithParam>{}),
+        nb::arg("input_tensor_b_activations") = nb::cast(ttsl::Span<const unary::EltwiseUnaryWithParam>{}),
+        nb::arg("sub_core_grids") = nb::none(),
+        nb::arg("sub_device_id") = nb::none());
+
+    // The uint32 overload must follow the int32 one so negative and small scalars keep the int32 path.
+    if constexpr (std::is_same_v<TensorUInt32ScalarFn, std::nullptr_t>) {
+        ttnn::bind_function<Name>(mod, doc.c_str(), scalar_overload(tensor_scalar_fn), tensor_overload);
+    } else {
+        ttnn::bind_function<Name>(
+            mod,
+            doc.c_str(),
+            scalar_overload(tensor_scalar_fn),
+            scalar_overload(tensor_uint32_scalar_fn),
+            tensor_overload);
+    }
 }
 
 template <ttnn::unique_string Name, typename Fn>
@@ -1471,6 +1511,62 @@ Tensor multiply_fast_approx_tensor_tensor(
         sub_device_id);
 }
 
+Tensor bias_gelu_fast_approx_tensor_scalar(
+    const Tensor& input_tensor_a,
+    unary::ScalarVariant value,
+    bool fast_and_approximate_mode,
+    const std::optional<const DataType>& dtype,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<ttnn::Tensor>& output_tensor,
+    ttsl::Span<const unary::EltwiseUnaryWithParam> activations,
+    ttsl::Span<const unary::EltwiseUnaryWithParam> input_tensor_a_activations,
+    ttsl::Span<const unary::EltwiseUnaryWithParam> input_tensor_b_activations,
+    const std::optional<CoreRangeSet>& sub_core_grids,
+    const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id = std::nullopt) {
+    return ttnn::bias_gelu(
+        input_tensor_a,
+        value,
+        dtype,
+        memory_config,
+        output_tensor,
+        ttsl::Span<const unary::EltwiseUnaryWithParam>(activations.data(), activations.size()),
+        ttsl::Span<const unary::EltwiseUnaryWithParam>(
+            input_tensor_a_activations.data(), input_tensor_a_activations.size()),
+        ttsl::Span<const unary::EltwiseUnaryWithParam>(
+            input_tensor_b_activations.data(), input_tensor_b_activations.size()),
+        sub_core_grids,
+        sub_device_id,
+        fast_and_approximate_mode);
+}
+
+Tensor bias_gelu_fast_approx_tensor_tensor(
+    const Tensor& input_tensor_a,
+    const Tensor& input_tensor_b,
+    bool fast_and_approximate_mode,
+    const std::optional<const DataType>& dtype,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<ttnn::Tensor>& output_tensor,
+    ttsl::Span<const unary::EltwiseUnaryWithParam> activations,
+    ttsl::Span<const unary::EltwiseUnaryWithParam> input_tensor_a_activations,
+    ttsl::Span<const unary::EltwiseUnaryWithParam> input_tensor_b_activations,
+    const std::optional<CoreRangeSet>& sub_core_grids,
+    const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id = std::nullopt) {
+    return ttnn::bias_gelu(
+        input_tensor_a,
+        input_tensor_b,
+        dtype,
+        memory_config,
+        output_tensor,
+        ttsl::Span<const unary::EltwiseUnaryWithParam>(activations.data(), activations.size()),
+        ttsl::Span<const unary::EltwiseUnaryWithParam>(
+            input_tensor_a_activations.data(), input_tensor_a_activations.size()),
+        ttsl::Span<const unary::EltwiseUnaryWithParam>(
+            input_tensor_b_activations.data(), input_tensor_b_activations.size()),
+        sub_core_grids,
+        sub_device_id,
+        fast_and_approximate_mode);
+}
+
 Tensor divide_fast_approx_tensor_scalar(
     const Tensor& input_tensor_a,
     unary::ScalarVariant value,
@@ -1553,6 +1649,8 @@ Tensor divide_fast_approx_tensor_tensor(
         sub_device_id);
 }
 
+// An op with no scalar-first form passes nullptr as scalar_tensor_fn: that overload, and the
+// Args text describing it, are then dropped at compile time.
 template <ttnn::unique_string Name, typename TensorScalarFn, typename TensorTensorFn, typename ScalarTensorFn>
 void bind_binary_operation_with_fast_approx(
     nb::module_& mod,
@@ -1560,11 +1658,12 @@ void bind_binary_operation_with_fast_approx(
     const std::string& math,
     TensorScalarFn tensor_scalar_fn,
     TensorTensorFn tensor_tensor_fn,
-    ScalarTensorFn scalar_tensor_fn,
+    [[maybe_unused]] ScalarTensorFn scalar_tensor_fn,
     const std::string& supported_dtype = "BFLOAT16",
     const std::string& note = " ",
     const std::string& post_note = " ",
     bool fast_approx_default = false) {
+    constexpr bool has_scalar_first = !std::is_null_pointer_v<ScalarTensorFn>;
     auto doc = fmt::format(
         R"doc(
         {2}
@@ -1573,8 +1672,7 @@ void bind_binary_operation_with_fast_approx(
             {3}
 
         Args:
-            input_tensor_a (ttnn.Tensor or Number): the input tensor, or the left operand when a Number.
-            input_tensor_b (ttnn.Tensor or Number): the input tensor. At least one of the two operands must be a tensor; there is no scalar-scalar overload.
+            {9}
 
         Keyword args:
             fast_and_approximate_mode (bool, optional): Use the fast and approximate mode. Defaults to `{8}`.
@@ -1614,40 +1712,45 @@ void bind_binary_operation_with_fast_approx(
         note,
         BINARY_BROADCAST_DOC,
         post_note,
-        fast_approx_default ? "True" : "False");
+        fast_approx_default ? "True" : "False",
+        has_scalar_first
+            ? R"doc(input_tensor_a (ttnn.Tensor or Number): the input tensor, or the left operand when a Number.
+            input_tensor_b (ttnn.Tensor or Number): the input tensor. At least one of the two operands must be a tensor; there is no scalar-scalar overload.)doc"
+            : R"doc(input_tensor_a (ttnn.Tensor): the input tensor.
+            input_tensor_b (ttnn.Tensor or Number): the input tensor.)doc");
 
-    ttnn::bind_function<Name>(
-        mod,
-        doc.c_str(),
-        ttnn::overload_t(
-            tensor_scalar_fn,
-            nb::arg("input_tensor_a"),
-            nb::arg("input_tensor_b"),
-            nb::kw_only(),
-            nb::arg("fast_and_approximate_mode") = fast_approx_default,
-            nb::arg("dtype") = nb::none(),
-            nb::arg("memory_config") = nb::none(),
-            nb::arg("output_tensor") = nb::none(),
-            nb::arg("activations") = nb::cast(ttsl::Span<const unary::EltwiseUnaryWithParam>{}),
-            nb::arg("input_tensor_a_activations") = nb::cast(ttsl::Span<const unary::EltwiseUnaryWithParam>{}),
-            nb::arg("input_tensor_b_activations") = nb::cast(ttsl::Span<const unary::EltwiseUnaryWithParam>{}),
-            nb::arg("sub_core_grids") = nb::none(),
-            nb::arg("sub_device_id") = nb::none()),
-        ttnn::overload_t(
-            tensor_tensor_fn,
-            nb::arg("input_tensor_a"),
-            nb::arg("input_tensor_b"),
-            nb::kw_only(),
-            nb::arg("fast_and_approximate_mode") = fast_approx_default,
-            nb::arg("dtype") = nb::none(),
-            nb::arg("memory_config") = nb::none(),
-            nb::arg("output_tensor") = nb::none(),
-            nb::arg("activations") = nb::cast(ttsl::Span<const unary::EltwiseUnaryWithParam>{}),
-            nb::arg("input_tensor_a_activations") = nb::cast(ttsl::Span<const unary::EltwiseUnaryWithParam>{}),
-            nb::arg("input_tensor_b_activations") = nb::cast(ttsl::Span<const unary::EltwiseUnaryWithParam>{}),
-            nb::arg("sub_core_grids") = nb::none(),
-            nb::arg("sub_device_id") = nb::none()),
-        ttnn::overload_t(
+    auto tensor_scalar_overload = ttnn::overload_t(
+        tensor_scalar_fn,
+        nb::arg("input_tensor_a"),
+        nb::arg("input_tensor_b"),
+        nb::kw_only(),
+        nb::arg("fast_and_approximate_mode") = fast_approx_default,
+        nb::arg("dtype") = nb::none(),
+        nb::arg("memory_config") = nb::none(),
+        nb::arg("output_tensor") = nb::none(),
+        nb::arg("activations") = nb::cast(ttsl::Span<const unary::EltwiseUnaryWithParam>{}),
+        nb::arg("input_tensor_a_activations") = nb::cast(ttsl::Span<const unary::EltwiseUnaryWithParam>{}),
+        nb::arg("input_tensor_b_activations") = nb::cast(ttsl::Span<const unary::EltwiseUnaryWithParam>{}),
+        nb::arg("sub_core_grids") = nb::none(),
+        nb::arg("sub_device_id") = nb::none());
+    auto tensor_tensor_overload = ttnn::overload_t(
+        tensor_tensor_fn,
+        nb::arg("input_tensor_a"),
+        nb::arg("input_tensor_b"),
+        nb::kw_only(),
+        nb::arg("fast_and_approximate_mode") = fast_approx_default,
+        nb::arg("dtype") = nb::none(),
+        nb::arg("memory_config") = nb::none(),
+        nb::arg("output_tensor") = nb::none(),
+        nb::arg("activations") = nb::cast(ttsl::Span<const unary::EltwiseUnaryWithParam>{}),
+        nb::arg("input_tensor_a_activations") = nb::cast(ttsl::Span<const unary::EltwiseUnaryWithParam>{}),
+        nb::arg("input_tensor_b_activations") = nb::cast(ttsl::Span<const unary::EltwiseUnaryWithParam>{}),
+        nb::arg("sub_core_grids") = nb::none(),
+        nb::arg("sub_device_id") = nb::none());
+
+    if constexpr (has_scalar_first) {
+        // Declared inside the branch: overload_t(nullptr, ...) compiles but cannot be bound.
+        auto scalar_tensor_overload = ttnn::overload_t(
             scalar_tensor_fn,
             nb::arg("input_tensor_a"),
             nb::arg("input_tensor_b"),
@@ -1660,7 +1763,12 @@ void bind_binary_operation_with_fast_approx(
             nb::arg("input_tensor_a_activations") = nb::cast(ttsl::Span<const unary::EltwiseUnaryWithParam>{}),
             nb::arg("input_tensor_b_activations") = nb::cast(ttsl::Span<const unary::EltwiseUnaryWithParam>{}),
             nb::arg("sub_core_grids") = nb::none(),
-            nb::arg("sub_device_id") = nb::none()));
+            nb::arg("sub_device_id") = nb::none());
+        ttnn::bind_function<Name>(
+            mod, doc.c_str(), tensor_scalar_overload, tensor_tensor_overload, scalar_tensor_overload);
+    } else {
+        ttnn::bind_function<Name>(mod, doc.c_str(), tensor_scalar_overload, tensor_tensor_overload);
+    }
 }
 
 template <ttnn::unique_string Name, typename Fn>
@@ -1996,8 +2104,15 @@ void bind_power(nb::module_& mod, const std::string& note = "") {
                  - Layouts
                * - BFLOAT16, BFLOAT8_B, BFLOAT4_B, FLOAT32
                  - TILE, ROW_MAJOR
+               * - INT32, UINT32, UINT16 (non-negative integer scalar exponent)
+                 - TILE
 
-            If the input tensor is ROW_MAJOR layout, it will be internally converted to TILE layout.
+            If a floating-point input tensor is ROW_MAJOR layout, it will be internally converted to TILE layout.
+            Integer inputs with exponent 0 or 1 may use ROW_MAJOR or TILE layout. For larger exponents, integer inputs
+            must use the default 32x32 TILE layout. Integer inputs require a scalar exponent with an integral value;
+            tensor exponents and non-integral exponents are rejected for them.
+            Integer exponents larger than 1 are not supported on Quasar.
+            Integer results wrap modulo 2^32 (2^16 for UINT16) on overflow.
 
             {2}
         )doc",
@@ -2110,8 +2225,8 @@ void py_module(nb::module_& mod) {
         &detail::subtract_fast_approx_tensor_scalar,
         &detail::subtract_fast_approx_tensor_tensor,
         &detail::subtract_fast_approx_scalar_tensor,
-        detail::kArithmeticFpuDtypes,
-        detail::kMixedFloatFamilyFootnote,
+        detail::kSubtractDtypes,
+        detail::kSubtractDtypeFootnote,
         detail::kAdditiveFastApproxPostNote,
         /*fast_approx_default*/ true);
 
@@ -2121,8 +2236,8 @@ void py_module(nb::module_& mod) {
         R"doc(\mathrm{{input\_tensor\_a}}_i - \mathrm{{input\_tensor\_b}}_i)doc",
         static_cast<detail::InplaceFastApproxScalarFn>(&ttnn::subtract_),
         static_cast<detail::InplaceFastApproxTensorFn>(&ttnn::subtract_),
-        detail::kArithmeticFpuDtypes,
-        detail::kMixedFloatFamilyFootnote,
+        detail::kSubtractDtypes,
+        detail::kSubtractDtypeFootnote,
         detail::kAdditiveFastApproxPostNote,
         /*fast_approx_default*/ true,
         /*lhs_arg_name*/ "input_tensor_a",
@@ -2248,15 +2363,16 @@ void py_module(nb::module_& mod) {
         detail::kArithmeticFpuDtypes,
         detail::kMixedFloatFamilyFootnote);
 
-    detail::bind_binary_operation<"bias_gelu">(
+    detail::bind_binary_operation_with_fast_approx<"bias_gelu">(
         mod,
         R"doc(Computes bias_gelu of :attr:`input_tensor_a` and :attr:`input_tensor_b` and returns the tensor with the same layout as :attr:`input_tensor_a`)doc",
         R"doc(\mathrm{{output\_tensor}} = \verb|bias_gelu|(\mathrm{{input\_tensor\_a,input\_tensor\_b}}))doc",
-        static_cast<detail::BinaryOpTensorScalarFn>(&ttnn::bias_gelu),
-        static_cast<detail::BinaryOpTensorTensorFn>(&ttnn::bias_gelu),
-        ". ",
+        &detail::bias_gelu_fast_approx_tensor_scalar,
+        &detail::bias_gelu_fast_approx_tensor_tensor,
+        /*scalar_tensor_fn*/ nullptr,
         detail::kFloatOnlyDtypes,
-        detail::kSameDtypeRequiredFootnote);
+        detail::kSameDtypeRequiredFootnote,
+        detail::kBiasGeluFastApproxPostNote);
 
     detail::bind_binary_operation_with_fast_approx<"multiply">(
         mod,
@@ -2310,7 +2426,8 @@ void py_module(nb::module_& mod) {
         static_cast<detail::BitwiseTensorFn>(&ttnn::bitwise_and),
         ". ",
         detail::kBitwiseShiftDtypes,
-        detail::kSameDtypeRequiredFootnote);
+        detail::kBitwiseScalarFootnote,
+        static_cast<detail::BitwiseUInt32ScalarFn>(&ttnn::detail::bitwise_and_uint32_scalar));
 
     detail::bind_bitwise_binary_ops_operation<"bitwise_or">(
         mod,
@@ -2320,7 +2437,8 @@ void py_module(nb::module_& mod) {
         static_cast<detail::BitwiseTensorFn>(&ttnn::bitwise_or),
         ". ",
         detail::kBitwiseShiftDtypes,
-        detail::kSameDtypeRequiredFootnote);
+        detail::kBitwiseScalarFootnote,
+        static_cast<detail::BitwiseUInt32ScalarFn>(&ttnn::detail::bitwise_or_uint32_scalar));
 
     detail::bind_bitwise_binary_ops_operation<"bitwise_xor">(
         mod,
@@ -2330,7 +2448,8 @@ void py_module(nb::module_& mod) {
         static_cast<detail::BitwiseTensorFn>(&ttnn::bitwise_xor),
         ". ",
         detail::kBitwiseShiftDtypes,
-        detail::kSameDtypeRequiredFootnote);
+        detail::kBitwiseScalarFootnote,
+        static_cast<detail::BitwiseUInt32ScalarFn>(&ttnn::detail::bitwise_xor_uint32_scalar));
 
     detail::bind_bitwise_binary_ops_operation<"bitwise_left_shift">(
         mod,

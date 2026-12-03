@@ -3,15 +3,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <random>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/tilize_utils.hpp>
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/data_formats/tilize_utils.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include <bmm_op.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include "tt-metalium/core_coord.hpp"
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include "tt-metalium/vocabulary/core_coord.hpp"
 
 using namespace tt::constants;
 using namespace std;
@@ -69,7 +69,7 @@ void matmul_single_core(
     distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue();
     distributed::MeshWorkload workload;
     distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(mesh_device->shape());
-    Program program{};
+    Program program = CreateProgram(*mesh_device);
     // Core range from x: [0, 0] to y: [0, 0] (single core at {0, 0})
     CoreCoord core({0, 0});
 
@@ -100,7 +100,7 @@ void matmul_single_core(
     // the compute kernel is using the other tile). This number can be adjusted based on the use case. But geberally
     // diminishing returns observed after several tiles.
     tt::DataFormat cb_data_format = tt::DataFormat::Float16_b;
-    MathFidelity math_fidelity = MathFidelity::HiFi4;
+    tt::tt_metal::MathFidelity math_fidelity = tt::tt_metal::MathFidelity::HiFi4;
     uint32_t src0_cb_index = CBIndex::c_0;
     uint32_t num_input_tiles = 2;
     CircularBufferConfig cb_src0_config =

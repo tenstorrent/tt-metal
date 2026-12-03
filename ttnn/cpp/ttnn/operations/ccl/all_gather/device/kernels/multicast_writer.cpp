@@ -53,8 +53,9 @@ void kernel_main() {
     const uint32_t num_output_chunks = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t device_idx = get_arg_val<uint32_t>(arg_idx++);
     const address_t barrier_sem = get_arg_val<uint32_t>(arg_idx++);
-    const uint8_t barrier_sem_noc0_x = get_arg_val<uint32_t>(arg_idx++);
-    const uint8_t barrier_sem_noc0_y = get_arg_val<uint32_t>(arg_idx++);
+    const address_t done_sem = get_arg_val<uint32_t>(arg_idx++);
+    const uint8_t sem_noc0_x = get_arg_val<uint32_t>(arg_idx++);
+    const uint8_t sem_noc0_y = get_arg_val<uint32_t>(arg_idx++);
     const uint8_t line_hops = get_arg_val<uint32_t>(arg_idx++);
     const uint8_t rect_e_hops = get_arg_val<uint32_t>(arg_idx++);
     const uint8_t rect_w_hops = get_arg_val<uint32_t>(arg_idx++);
@@ -135,6 +136,27 @@ void kernel_main() {
                 0u,    // ignore
                 1u});  // increment 1
     }
+    // With alternating routes the data reaches a device over both the primary and the alternate route (on an even
+    // ring the opposite device gets this kernel's packets one way and the other kernel's the other way), and fabric
+    // keeps packets in order only along one route. So the completion increment also goes out on the alternate route,
+    // after that route's last data; the reader waits for both (done_wait_value).
+    uint8_t sem_route_id_alt = 0;
+    if constexpr (enable_fabric && load_balance_across_alt_routes) {
+        sem_route_id_alt = PacketHeaderPool::allocate_header_n(num_connections);
+        uint8_t starts_alt[1] = {1};
+
+        fabric_api::fabric_multicast_noc_unicast_atomic_inc_set_state<
+            UnicastAtomicIncUpdateMask::Val | UnicastAtomicIncUpdateMask::Flush>(
+            fabric_connection,
+            sem_route_id_alt,
+#ifndef FABRIC_2D
+            starts_alt,
+#endif
+            ranges_alt,
+            tt::tt_fabric::NocUnicastAtomicIncCommandHeader{
+                0u,    // ignore
+                1u});  // increment 1
+    }
 
     // Initialization barrier:
     // In some cases we don't have a guarantee that the output tensor has been allocated
@@ -147,8 +169,7 @@ void kernel_main() {
     // Writer fires sem increment backward, and implicitly gets blocked waiting for CB to
     // contain valid data.
     if constexpr (do_init_barrier && enable_fabric) {
-        uint64_t barrier_sem_noc_addr_in_pkt =
-            safe_get_noc_addr(barrier_sem_noc0_x, barrier_sem_noc0_y, barrier_sem, 0);
+        uint64_t barrier_sem_noc_addr_in_pkt = safe_get_noc_addr(sem_noc0_x, sem_noc0_y, barrier_sem, 0);
         fabric_api::fabric_multicast_noc_unicast_atomic_inc_with_state<UnicastAtomicIncUpdateMask::DstAddr>(
             fabric_connection,
             sem_route_id,
@@ -233,12 +254,17 @@ void kernel_main() {
     // Reader fires sem increment forward, and also owns sem wait + decrement.
     // Writer fires sem increment backward, and exits immediately.
     if constexpr (enable_fabric) {
-        uint64_t barrier_sem_noc_addr_in_pkt =
-            safe_get_noc_addr(barrier_sem_noc0_x, barrier_sem_noc0_y, barrier_sem, 0);
+        uint64_t done_sem_noc_addr_in_pkt = safe_get_noc_addr(sem_noc0_x, sem_noc0_y, done_sem, 0);
         fabric_api::fabric_multicast_noc_unicast_atomic_inc_with_state<UnicastAtomicIncUpdateMask::DstAddr>(
             fabric_connection,
             sem_route_id,
-            tt::tt_fabric::NocUnicastAtomicIncCommandHeader{barrier_sem_noc_addr_in_pkt, 0});
+            tt::tt_fabric::NocUnicastAtomicIncCommandHeader{done_sem_noc_addr_in_pkt, 0});
+        if constexpr (load_balance_across_alt_routes) {
+            fabric_api::fabric_multicast_noc_unicast_atomic_inc_with_state<UnicastAtomicIncUpdateMask::DstAddr>(
+                fabric_connection,
+                sem_route_id_alt,
+                tt::tt_fabric::NocUnicastAtomicIncCommandHeader{done_sem_noc_addr_in_pkt, 0});
+        }
     }
 
     if constexpr (enable_fabric) {

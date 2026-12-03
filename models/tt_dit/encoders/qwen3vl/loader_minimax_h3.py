@@ -117,6 +117,9 @@ def build_minimax_h3_text_encoder(
     is_fsdp: bool = True,
     num_layers: int = MINIMAX_H3_TEXT_ENCODER_LAYER,
     load_weights: bool = True,
+    kv_gather_capacity: int | None = None,
+    use_persistent_ccl_buffers: bool = True,
+    dynamic_length: bool = False,
 ) -> tuple[Qwen3VlTextEncoder, dict]:
     """Build the conditioner at truncated depth, tapped at its last layer, and load its weights.
 
@@ -158,41 +161,44 @@ def build_minimax_h3_text_encoder(
         # massive-activation rows 102 and 128, at no measurable cost (1184.2 vs 1183.2 ms/forward).
         # Scoped here so other Qwen3-VL users (Ideogram-4) keep the tt_dit-wide default.
         high_fidelity_linears=True,
+        kv_gather_capacity=kv_gather_capacity,
+        use_persistent_ccl_buffers=use_persistent_ccl_buffers,
+        dynamic_length=dynamic_length,
     )
 
     if load_weights:
-        load_minimax_h3_text_encoder_weights(
+        cache.load_model(
             encoder,
-            weights_dir,
-            parallel_config=parallel_config,
-            mesh_device=mesh_device,
-            is_fsdp=is_fsdp,
-            num_layers=num_layers,
+            **minimax_h3_text_encoder_spec(
+                weights_dir,
+                parallel_config=parallel_config,
+                mesh_device=mesh_device,
+                is_fsdp=is_fsdp,
+                num_layers=num_layers,
+            ),
         )
 
     return encoder, config
 
 
-def load_minimax_h3_text_encoder_weights(
-    encoder: Qwen3VlTextEncoder,
+def minimax_h3_text_encoder_spec(
     weights_dir: str | os.PathLike,
     *,
     parallel_config,
     mesh_device,
     is_fsdp: bool = True,
     num_layers: int = MINIMAX_H3_TEXT_ENCODER_LAYER,
-) -> None:
-    """Upload the truncated conditioner through ``cache.load_model``. Reload-safe."""
-    cache.load_model(
-        encoder,
-        model_name="minimax-h3",
-        subfolder="text_encoder",
-        parallel_config=parallel_config,
-        mesh_shape=tuple(mesh_device.shape),
-        mesh_device=mesh_device,
-        is_fsdp=is_fsdp,
-        get_torch_state_dict=lambda: load_minimax_h3_text_state_dict(weights_dir, num_layers=num_layers),
-    )
+) -> dict:
+    """The ``cache.load_model`` keywords of the truncated conditioner."""
+    return {
+        "model_name": "minimax-h3",
+        "subfolder": "text_encoder",
+        "parallel_config": parallel_config,
+        "mesh_shape": tuple(mesh_device.shape),
+        "mesh_device": mesh_device,
+        "is_fsdp": is_fsdp,
+        "get_torch_state_dict": lambda: load_minimax_h3_text_state_dict(weights_dir, num_layers=num_layers),
+    }
 
 
 _VISION_PREFIX = "model.visual."
@@ -247,6 +253,8 @@ def build_minimax_h3_vision_tower(
     ccl_manager=None,
     load_weights: bool = True,
     high_fidelity_linears: bool = True,
+    kv_gather_capacity: int | None = None,
+    use_persistent_ccl_buffers: bool = True,
 ) -> tuple[Qwen3VlVisionModel, dict]:
     """Build the released vision tower and load its weights. Returns `(tower, vision_config)`.
 
@@ -277,6 +285,8 @@ def build_minimax_h3_vision_tower(
         parallel_config=parallel_config,
         ccl_manager=ccl_manager,
         high_fidelity_linears=high_fidelity_linears,
+        kv_gather_capacity=kv_gather_capacity,
+        use_persistent_ccl_buffers=use_persistent_ccl_buffers,
     )
     if load_weights:
         # Strict: `pos_embed.weight` is popped to the host by `_prepare_torch_state` and every other

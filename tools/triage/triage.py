@@ -85,6 +85,7 @@ import sys
 from ttexalens.context import Context, to_noc_id
 from ttexalens.device import Device
 from ttexalens.coordinate import OnChipCoordinate
+from ttexalens.hardware.risc_debug import RiscLocation
 from ttexalens.elf import ElfVariable
 from ttexalens.umd_device import TimeoutDeviceRegisterError
 from typing import Any, Callable, Iterable, TypeVar, cast
@@ -727,6 +728,12 @@ def log_check_location(location: OnChipCoordinate, success: bool, message: str) 
         log_entry(CheckEntry(message=message, type=CheckType.ERROR, device=location.device, location=location))
 
 
+def risc_display_name(risc_location: RiscLocation) -> str:
+    """Name a core for output: "trisc0", or "trisc0 (NEO 2)" where the name repeats per NEO."""
+    neo = f" (NEO {risc_location.neo_id})" if risc_location.neo_id is not None else ""
+    return f"{risc_location.risc_name}{neo}"
+
+
 def log_check_risc(risc_name: str, location: OnChipCoordinate, success: bool, message: str) -> None:
     if not success:
         log_entry(
@@ -961,11 +968,10 @@ def _patch_risc_debug() -> None:
     More info at tt-exalens:#908
     """
 
+    from ttexalens.exceptions import RestrictedMemoryAccessError
     from ttexalens.hardware.baby_risc_debug import BabyRiscDebugHardware
-    from triage_session import get_triage_session
-
-    def is_affected_by_cont_bug(device) -> bool:
-        return bool(device.is_wormhole() or device.is_blackhole())
+    from ttexalens.memory_access import create_l1_memory_access
+    from triage_session import get_triage_session, is_affected_by_cont_bug
 
     original_hw_cont = BabyRiscDebugHardware.cont
     original_hw_continue_without_debug = BabyRiscDebugHardware.continue_without_debug
@@ -981,14 +987,30 @@ def _patch_risc_debug() -> None:
         else original_hw_continue_without_debug(self)
     )
 
+    fence_mask = 0x707F
+    fence_match = 0x000F  # pause is a fence too
+
     def patched_halt(self):
         session = get_triage_session()
-        location = self.risc_info.noc_block.location
-        risc_name = self.risc_info.risc_name
-        already_halted_by_triage = session.is_halted_core(location, risc_name)
+        risc_location = RiscLocation(self.risc_info.noc_block.location, self.risc_info.neo_id, self.risc_info.risc_name)
+        already_halted_by_triage = session.is_halted_core(risc_location)
         if not already_halted_by_triage:
             original_hw_halt(self)
-            session.add_halted_core(location, risc_name)
+            session.add_halted_core(risc_location)
+            if self.risc_info.noc_block.device.is_blackhole():
+                # A Blackhole core halted right after a fence (or pause) wedges on a debug memory read: tt-exalens#1332
+                risc_debug = self.risc_info.noc_block.get_risc_debug(self.risc_info.risc_name, self.risc_info.neo_id)
+                l1_mem_access = create_l1_memory_access(self.risc_info.noc_block.location)
+                instruction = bytearray(4)
+                for _ in range(4):
+                    try:
+                        l1_mem_access.read(risc_debug.get_pc() - 4, instruction)
+                    except RestrictedMemoryAccessError:
+                        break
+                    # Keep stepping while the instruction before the PC is a fence or pause
+                    if int.from_bytes(instruction, "little") & fence_mask != fence_match:
+                        break
+                    risc_debug.step()
 
     BabyRiscDebugHardware.halt = patched_halt  # type: ignore[method-assign]
 

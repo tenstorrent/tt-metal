@@ -35,8 +35,8 @@ constexpr std::uint32_t replay_buf_offset = 16; // split replay buffer usage bet
 // The flag is a math-ALU concern: only read by MOVA2D/MOVB2D/MOVB2A/MVMUL/ELWADD/ELWMUL (the math
 // thread), never by the SFPU. Crucially, NO instruction changes it as a side effect -- it moves only
 // on an explicit cfg_reg_rmw. So the math thread owns it and we simply track its real value: each op
-// sets the value it needs, and an already-correct value is a no-op (skip the pipe-draining STALLWAIT +
-// RMW). src_zero_flag_hw caches that physical value (0xff = unknown, only at power-on).
+// sets the value it needs, and an already-correct value is a no-op (skip the RMW). src_zero_flag_hw
+// caches that physical value (0xff = unknown, only at power-on).
 //
 // What each op wants:
 //   FP compute (matmul / eltwise-binary / reduce compute-phase) and format reconfigs -> the
@@ -54,12 +54,14 @@ static std::uint32_t src_zero_flag_hw       = 0xff; // last value written to the
 static std::uint32_t src_zero_flag_srca_fmt = 0xff; // cached operand formats feeding the compute default
 static std::uint32_t src_zero_flag_srcb_fmt = 0xff;
 
-// The one writer. Out-of-line so the STALLWAIT + RMW exist in a single copy (code size — a matmul
-// kernel otherwise overflows its slot).
+// The one writer. Out-of-line so the write exists in a single copy (code size — a matmul kernel
+// otherwise overflows its slot).
+// No STALLWAIT: every reader (SrcB zero-flag generation, the SrcA MOV path) latches this flag when its
+// FPU instruction issues and carries it down the pipe, so the write cannot change an instruction already
+// in flight. The SFPU never reads it.
 inline __attribute__((noinline)) void _apply_src_zero_flag_(const std::uint32_t value)
 {
     src_zero_flag_hw = value;
-    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::MATH | p_stall::WAIT_SFPU);
     cfg_reg_rmw_tensix<ALU_ACC_CTRL_Zero_Flag_disabled_src_RMW>(value);
 }
 
@@ -88,7 +90,7 @@ inline void _configure_src_zero_flag_(const bool disable)
 
 // FP compute / format reconfig: the flag follows the operand formats. Reads the cached SrcA/SrcB formats
 // -- maintained by the reconfig sites, the only places the SrcA/SrcB format actually changes -- and applies
-// the operand-driven value, skipping the pipe-draining write when the flag already holds it (the steady
+// the operand-driven value, skipping the write when the flag already holds it (the steady
 // state in hot loops). Takes no format args and stores nothing, so the inlined fast path at every init site
 // stays tiny AND the caches can never diverge (they are refreshed on every format change, independent of
 // whether the resulting flag value changed).
@@ -206,7 +208,7 @@ inline void move_a2d_fixed_face(const std::uint8_t addrmod)
 template <std::uint32_t SrcReg>
 inline void wait_bank_valid()
 {
-    if constexpr (SrcReg == Srcs::SrcA)
+    if constexpr (SrcReg == p_srcs::SrcA)
     {
         TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::MATH | p_stall::SRCA_VLD);
     }
@@ -219,7 +221,7 @@ inline void wait_bank_valid()
 template <std::uint32_t SrcReg>
 inline void clear_bank_valid()
 {
-    if constexpr (SrcReg == Srcs::SrcA)
+    if constexpr (SrcReg == p_srcs::SrcA)
     {
         TTI_SETRWC(p_setrwc::CLR_A, 0, 0, 0, 0, p_setrwc::SET_A);
     }
@@ -262,14 +264,14 @@ inline void set_dst_write_addr(std::uint32_t tile_index)
 {
     static_assert(
         tile_shape == DstTileShape::Tile32x32 || tile_shape == DstTileShape::Tile32x16 || tile_shape == DstTileShape::Tile16x16, "Invalid tile shape");
-    static_assert(DstTileShape::Tile32x32 == 0, "DstTileShape::Tile32x32 must equal 0");
-    static_assert(DstTileShape::Tile32x16 == 1, "DstTileShape::Tile32x16 must equal 1");
-    static_assert(DstTileShape::Tile16x16 == 2, "DstTileShape::Tile16x16 must equal 2");
-    static_assert(DstTileSizeLog2[DstTileShape::Tile32x32] == 6, "DstTileSizeLog2[Tile32x32] must equal 6");
-    static_assert(DstTileSizeLog2[DstTileShape::Tile32x16] == 5, "DstTileSizeLog2[Tile32x16] must equal 5");
-    static_assert(DstTileSizeLog2[DstTileShape::Tile16x16] == 4, "DstTileSizeLog2[Tile16x16] must equal 4");
+    static_assert(to_underlying(DstTileShape::Tile32x32) == 0, "DstTileShape::Tile32x32 must equal 0");
+    static_assert(to_underlying(DstTileShape::Tile32x16) == 1, "DstTileShape::Tile32x16 must equal 1");
+    static_assert(to_underlying(DstTileShape::Tile16x16) == 2, "DstTileShape::Tile16x16 must equal 2");
+    static_assert(DstTileSizeLog2[to_underlying(DstTileShape::Tile32x32)] == 6, "DstTileSizeLog2[Tile32x32] must equal 6");
+    static_assert(DstTileSizeLog2[to_underlying(DstTileShape::Tile32x16)] == 5, "DstTileSizeLog2[Tile32x16] must equal 5");
+    static_assert(DstTileSizeLog2[to_underlying(DstTileShape::Tile16x16)] == 4, "DstTileSizeLog2[Tile16x16] must equal 4");
 
-    std::uint32_t dst_index = tile_index << DstTileSizeLog2[tile_shape];
+    std::uint32_t dst_index = tile_index << DstTileSizeLog2[to_underlying(tile_shape)];
     dst_index               = dst_index + get_dest_buffer_base();
     if constexpr (unpack_destination == UnpackDestination::DestReg)
     {

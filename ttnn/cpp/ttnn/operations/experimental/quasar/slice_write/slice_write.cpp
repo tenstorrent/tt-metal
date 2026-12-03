@@ -5,9 +5,9 @@
 #include "slice_write.hpp"
 #include "device/slice_write_device_operation.hpp"
 #include <tt_stl/assert.hpp>
-#include "tt-metalium/constants.hpp"
+#include "tt-metalium/data_formats/tile_constants.hpp"
 #include <tt-logger/tt-logger.hpp>
-#include "tt-metalium/math.hpp"
+#include "tt-metalium/utils/math.hpp"
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/creation/creation.hpp"
 #include "ttnn/operations/experimental/quasar/to_layout/to_layout_op.hpp"
@@ -20,9 +20,9 @@ namespace ttnn::operations::experimental::quasar {
 ttnn::Tensor slice_write(
     const ttnn::Tensor& input_tensor,
     ttnn::Tensor& output_tensor,
-    const ttnn::SmallVector<uint32_t>& begins,
-    const ttnn::SmallVector<uint32_t>& ends,
-    const ttnn::SmallVector<uint32_t>& step) {
+    const ttsl::SmallVector<uint32_t>& begins,
+    const ttsl::SmallVector<uint32_t>& ends,
+    const ttsl::SmallVector<uint32_t>& step) {
     const auto& logical_input_shape = input_tensor.logical_shape();
     const auto& padded_input_shape = input_tensor.padded_shape();
     const auto& padded_output_shape = output_tensor.padded_shape();
@@ -42,6 +42,24 @@ ttnn::Tensor slice_write(
 
     bool rm_only_not_sharded = (input_tensor.layout() == Layout::TILE || output_tensor.layout() == Layout::TILE) &&
                                !(input_tensor.is_sharded() || (output_tensor.is_sharded() && !no_step));
+    if (tt::tt_metal::is_mx(input_tensor.dtype()) || tt::tt_metal::is_mx(output_tensor.dtype())) {
+        // Only the TILE-sharded-input factory is MX-correct: it copies whole tiles at the tile size of the
+        // (shared) dtype. Everything else untilizes to row-major (no MX layout) or moves sub-tile pieces.
+        TT_FATAL(
+            input_tensor.dtype() == output_tensor.dtype(),
+            "Quasar slice_write copies tiles verbatim, so MX input ({}) and output ({}) must share one dtype.",
+            input_tensor.dtype(),
+            output_tensor.dtype());
+        TT_FATAL(
+            !rm_only_not_sharded && input_tensor.layout() == Layout::TILE && output_tensor.layout() == Layout::TILE &&
+                input_tensor.is_sharded() && no_step,
+            "Quasar slice_write on MX tensors supports only a sharded TILE input written into a TILE output with "
+            "unit steps: other paths round-trip through row-major, which MX tiles do not have.");
+        TT_FATAL(
+            begins.size() >= 2 && begins[begins.size() - 1] % tt::constants::TILE_WIDTH == 0 &&
+                begins[begins.size() - 2] % tt::constants::TILE_HEIGHT == 0,
+            "Quasar slice_write on MX tensors needs tile-aligned begins in the last two dims (whole-tile copies).");
+    }
     ttnn::Tensor input = input_tensor;
     if (rm_only_not_sharded) {
         input = ttnn::operations::experimental::quasar::to_layout(input_tensor, Layout::ROW_MAJOR);
@@ -51,7 +69,7 @@ ttnn::Tensor slice_write(
     const bool tiled = input.layout() == Layout::TILE;
     bool on_device = input.storage_type() == StorageType::DEVICE;
 
-    ttnn::SmallVector<uint32_t> padded_ends = ends;
+    ttsl::SmallVector<uint32_t> padded_ends = ends;
     if (tiled && ends.size() >= 2) {
         // Only pad the last two dimensions for tiled layout
         size_t rank = ends.size();
@@ -60,8 +78,8 @@ ttnn::Tensor slice_write(
         padded_ends[rank - 1] =
             std::max(tt::round_up(ends[rank - 1], tt::constants::TILE_WIDTH), tt::constants::TILE_WIDTH);
     }
-    ttnn::SmallVector<uint32_t> actual_shape_vec;
-    ttnn::SmallVector<uint32_t> padded_shape_vec;
+    ttsl::SmallVector<uint32_t> actual_shape_vec;
+    ttsl::SmallVector<uint32_t> padded_shape_vec;
     actual_shape_vec.reserve(ends.size());
     padded_shape_vec.reserve(ends.size());
 

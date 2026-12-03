@@ -13,10 +13,11 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/dispatch_core_common.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/mesh/dispatch_core_config.hpp>
 #include <tt-metalium/experimental/context/metal_env.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
+#include "impl/drisc_service/seat_lock.hpp"
 #include "llrt/core_descriptor_types.hpp"
 #include "tt_metal/llrt/hal.hpp"
 #include "tt_metal/llrt/tt_cluster.hpp"
@@ -24,6 +25,7 @@
 
 namespace tt::tt_fabric {
 class ControlPlane;
+struct FabricTensixSessionInputs;
 }  // namespace tt::tt_fabric
 
 namespace tt::tt_metal::distributed {
@@ -43,9 +45,19 @@ public:
 
     llrt::RunTimeOptions& get_rtoptions();
     const Hal& get_hal();
+    const Hal& get_hal() const;
     Cluster& get_cluster();
+    const Cluster& get_cluster() const;
     distributed::SystemMesh& get_system_mesh();
     const MetalEnvDescriptor& get_descriptor() const;
+
+    // Why the DRAM programmable cores are off, for errors from code that needs them; empty while they are on.
+    const std::string& get_dram_cores_off_reason() const { return dram_cores_off_reason_; }
+
+    // Requested fabric configuration (configure_fabric). Distinct from get_fabric_config(), which is the runtime
+    // value and may differ after the dispatch fallback enables fabric.
+    const FabricSettings& get_fabric_settings() const { return fabric_desc_; }
+    void configure_fabric(const FabricSettings& fabric);
 
     bool check_use_count_zero() const;
 
@@ -61,6 +73,9 @@ public:
     tt_fabric::FabricManagerMode get_fabric_manager() const;
     uint8_t get_num_fabric_active_routing_planes() const;
 
+    // Internal reconfigure used by the legacy SetFabricConfig path. Ignores the configure_fabric freeze and may
+    // rebuild the control plane, which invalidates the system mesh. Prefer enable_fabric_for_dispatch when fabric
+    // must be turned on for dispatch without changing an already-published system mesh.
     // Returns true if updated
     bool set_fabric_config(
         tt_fabric::FabricConfig fabric_config,
@@ -71,9 +86,13 @@ public:
         tt_fabric::FabricUDMMode fabric_udm_mode = tt_fabric::FabricUDMMode::DISABLED,
         tt_fabric::FabricManagerMode fabric_manager = tt_fabric::FabricManagerMode::DEFAULT,
         tt_fabric::FabricRouterConfig router_config = tt_fabric::FabricRouterConfig{});
-    void set_fabric_tensix_config(tt_fabric::FabricTensixConfig fabric_tensix_config);
+
+    // Enables FABRIC_1D for dispatch when the user left fabric disabled. Rebuilds the control plane when one
+    // already exists, but keeps a published system mesh: DISABLED and FABRIC_1D describe the same mesh. Fatals if
+    // the rebuilt mesh would differ.
+    void enable_fabric_for_dispatch();
     void initialize_fabric_config();
-    void initialize_fabric_tensix_datamover_config();
+    void initialize_fabric_tensix_datamover_config(const tt_fabric::FabricTensixSessionInputs& inputs);
     void teardown_fabric_config();
 
     // --- Control plane ---
@@ -132,6 +151,10 @@ private:
     std::unique_ptr<llrt::RunTimeOptions> rtoptions_;
     std::unique_ptr<Cluster> cluster_;
     std::unique_ptr<Hal> hal_;
+    // Held while the DRAM programmable cores are on, so no DRISC service starts on a core metal resets. Released
+    // after cluster_ closes.
+    std::vector<internal::drisc_service::SeatLock> dram_core_seat_locks_;
+    std::string dram_cores_off_reason_;
 
     std::atomic<int> use_count_{0};
 
@@ -141,6 +164,9 @@ private:
     std::optional<int> registered_context_id_ = std::nullopt;
 
     // --- Fabric config state ---
+    // What configure_fabric was asked for. fabric_config_ below is the runtime value.
+    FabricSettings fabric_desc_ = {};
+
     tt_fabric::FabricConfig fabric_config_ = tt_fabric::FabricConfig::DISABLED;
     tt_fabric::FabricReliabilityMode fabric_reliability_mode_ =
         tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE;
@@ -149,6 +175,8 @@ private:
     tt_fabric::FabricManagerMode fabric_manager_ = tt_fabric::FabricManagerMode::DEFAULT;
     tt_fabric::FabricRouterConfig fabric_router_config_ = tt_fabric::FabricRouterConfig{};
     uint8_t num_fabric_active_routing_planes_ = 0;
+    tt_fabric::MeshId fabric_mesh_id_ = tt_fabric::MeshId{0};
+    tt_fabric::MeshHostRankId fabric_host_rank_ = tt_fabric::MeshHostRankId{0};
     std::map<tt_fabric::FabricNodeId, ChipId> logical_mesh_chip_id_to_physical_chip_id_mapping_;
     std::optional<std::string> custom_mesh_graph_desc_path_ = std::nullopt;
 
@@ -168,6 +196,8 @@ private:
 
     void construct_control_plane(const std::filesystem::path& mesh_graph_desc_path);
     void construct_control_plane();
+    // The current fabric settings, bundled for the ControlPlane constructor.
+    FabricSettings control_plane_config() const;
     void initialize_control_plane_impl();
 
     struct QuasarDispatchCoresCacheKey {

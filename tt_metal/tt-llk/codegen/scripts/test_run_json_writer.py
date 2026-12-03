@@ -705,7 +705,7 @@ def test_cardless_collection_guard_precedes_device_initialization():
     for operation in (
         "override_gprs_used_by_tensix_dump()",
         "tt_exalens_init.init_ttexalens(",
-        "ExalensServer(",
+        "SimulationServer(",
     ):
         assert configure.index(operation) > guard
 

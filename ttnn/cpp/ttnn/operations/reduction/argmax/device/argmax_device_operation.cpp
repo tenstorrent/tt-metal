@@ -83,6 +83,10 @@ ArgMaxDeviceOperation::program_factory_t ArgMaxDeviceOperation::select_program_f
 
 void ArgMaxDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
+    ttnn::prim::validate_reduce_op_default_tile(tensor_args.input, "ArgMax", "the input");
+    if (tensor_args.optional_output_tensor.has_value()) {
+        ttnn::prim::validate_reduce_op_default_tile(*tensor_args.optional_output_tensor, "ArgMax", "the output");
+    }
     const auto& input_tensor_a = tensor_args.input;
     const auto input_layout = input_tensor_a.layout();
 
@@ -98,6 +102,14 @@ void ArgMaxDeviceOperation::validate_on_program_cache_miss(
                 input_tensor_a.dtype() == DataType::UINT16,
             "Only BFLOAT16, FLOAT32, INT32, UINT32, and UINT16 are supported for inputs with ROW_MAJOR layout, got {}",
             input_tensor_a.dtype());
+        // Quasar: the kernel-side DataFormat enum has no UInt32, and the UInt32 input branches are compiled
+        // out (#ifndef ARCH_QUASAR in argmax_common.hpp / reader_argmax_interleaved_multicore.cpp), so a
+        // UINT32 input cannot build on Quasar. Reject it here with a clear message instead of a cryptic
+        // unsupported-DFB / kernel compile failure. BFLOAT16/FLOAT32/INT32/UINT16 inputs are unaffected, and
+        // the UINT32 *output* is remapped to the byte-identical RawUInt32 in the multicore factory.
+        TT_FATAL(
+            !(input_tensor_a.dtype() == DataType::UINT32 && input_tensor_a.device()->arch() == tt::ARCH::QUASAR),
+            "ArgMax does not support UINT32 inputs on Quasar; cast to INT32 (or use BFLOAT16/FLOAT32/UINT16).");
     } else {
         TT_FATAL(
             input_tensor_a.dtype() == DataType::BFLOAT16 || input_tensor_a.dtype() == DataType::FLOAT32,
@@ -143,6 +155,17 @@ void ArgMaxDeviceOperation::validate_on_program_cache_miss(
             optional_output_tensor.value().layout() == Layout::ROW_MAJOR,
             "Output tensor must have ROW_MAJOR layout, got {}",
             optional_output_tensor.value().layout());
+
+        // Only page size and page count must match; rank may differ for the shared sampling buffer.
+        const auto expected_shape = ttnn::Shape(get_output_shape(input_tensor_a, args.dim, args.keepdim));
+        const auto& actual_shape = optional_output_tensor.value().logical_shape();
+        const auto page_width = [](const ttnn::Shape& shape) -> uint32_t { return shape.rank() > 0 ? shape[-1] : 1; };
+        TT_FATAL(
+            actual_shape.volume() == expected_shape.volume() && page_width(actual_shape) == page_width(expected_shape),
+            "Preallocated output tensor is not page-compatible with the reduction result! Got : {}, "
+            "expected: {} (or any shape with the same volume and last dimension)",
+            actual_shape,
+            expected_shape);
     }
 
     if (args.dim.has_value()) {
@@ -172,6 +195,8 @@ void ArgMaxDeviceOperation::validate_on_program_cache_miss(
 
     if (uses_multicore_path(args, tensor_args)) {
         if (args.sub_core_grids.has_value()) {
+            TT_FATAL(
+                args.sub_core_grids->num_cores() > 0, "Multicore argmax sub_core_grids must contain at least one core");
             TT_FATAL(
                 args.sub_core_grids->ranges().size() <= 2,
                 "Multicore argmax only supports up to 2 core grid ranges, but got {} ranges",

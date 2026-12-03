@@ -17,8 +17,9 @@ Notes:
   to what the seq adapter does internally.
 * The fused op runs at chunk_size=32 (chunk=128 exceeds the L1 CB budget). chunk size is an
   internal tiling choice; the result is identical to chunk=128. At 32 each per-chunk WY matrix
-  is a single 32x32 tile whose (I + strictly_lower)^-1 is computed by the 16x16-blocked inverse
-  (mirroring FLA solve_tril's merge_16x16_to_32x32) — numerically exact-to-PCC across seeds.
+  is a single 32x32 tile whose (I + strictly_lower)^-1 the op's wy_inverse computes: AUTO is the
+  SFPU forward-substitution solve on Blackhole, HORNER the 16x16-blocked inverse (mirroring FLA
+  solve_tril's merge_16x16_to_32x32) — both numerically exact-to-PCC across seeds.
   chunk_size=64 splits the WY matrix into a 2x2 tile-block whose bottom-right 32x32 sub-block can
   be ill-conditioned enough that the fp32 block inverse loses precision on some chunks; 32 avoids
   that with identical math (see tests/.../test_gdn_phased_perchunk.py).
@@ -94,17 +95,24 @@ def chunk_gated_delta_rule_fused_adapter(
     device=None,
     cached_masks=None,  # unused (the fused op builds its own constants)
     valid_len=None,  # scalar: zero padded positions >= valid_len (masked-bucket prefill)
-    qkv_head_dims=None,  # (Nk, Dk, Nv, Dv) when q/k/v are flat
+    qkv_head_dims=None,  # (Nk, Dk, Nv, Dv) when q/k/v are flat; Dv != Dk passes num_key_heads=Nk to the op
     return_o_bh=False,  # True: return o as [B*Nv, T, V]; else [B, T, Nv, V]
     const_tiles=None,  # (eye, tril, ones, masks) device tensors built once by the caller (layer);
     # passed to the op so it stays stateless. Required under trace (the op's internal build does a
     # host upload, illegal under trace); if None, the op builds them eagerly.
+    program_config=None,  # ttnn.ChunkGdnFusedProgramConfig / ChunkGdnPhasedProgramConfig / ChunkGdnMono...:
+    # None: the op's own dispatch — fused or phased depending on the cost model.
+    wy_inverse=None,  # ttnn.ChunkGdnWyInverse.HORNER / FORWARD_SUBSTITUTION / AUTO: the WY-inverse arithmetic. None = the
+    # op's AUTO (the forward-substitution solve on Blackhole at chunk 32, Horner elsewhere).
+    masks=None,  # (beta/g mask float32 [B,T,1], q/k/v mask [B,T,1] in q's dtype): device tensors holding the masks
+    # that valid_len builds on the host, applied with the same multiplies but no host write (a captured trace); the
+    # caller owns them
 ):
     global _logged_path
     if not _logged_path:
         logger.info(
             "[GDN] fused chunk_gated_delta_rule active: "
-            f"path={'PHASED (chunk-parallel prep + V-block scan)' if phased_enabled() else 'monolithic'}, "
+            f"program_config={program_config if program_config is not None else 'None (the op picks fused/phased by its cost model)'}, "
             f"chunk_size={_FUSED_CHUNK_SIZE}, flat_qkv={flat_qkv_enabled()}, "
             f"input q/k/v dtype={q.dtype}/{k.dtype}/{v.dtype}"
         )
@@ -134,7 +142,7 @@ def chunk_gated_delta_rule_fused_adapter(
     beta = ttnn.reshape(beta, [B, T, Nv])
     g = ttnn.reshape(g, [B, T, Nv])
 
-    # Host L2-norm q/k (skipped when in-kernel norm via QWEN_GDN_QK_NORM / flat QKV — required for flat).
+    # Host L2-norm q/k; with flat QKV the prep kernel normalizes in-kernel instead (required for flat).
     if not flat_qkv_enabled():
         q = l2_norm_ttnn(q, dim=-1)
         k = l2_norm_ttnn(k, dim=-1)
@@ -143,11 +151,78 @@ def chunk_gated_delta_rule_fused_adapter(
             q = ttnn.to_memory_config(q, ttnn.DRAM_MEMORY_CONFIG)
             k = ttnn.to_memory_config(k, ttnn.DRAM_MEMORY_CONFIG)
 
+    q, k, v, beta, g = mask_delta_inputs(q, k, v, beta, g, valid_len=valid_len, masks=masks, device=device)
+
+    s0 = None
+    if initial_state is not None:
+        s0 = ttnn.reshape(initial_state, [B, Nv, Dk, Dv])
+        if s0.dtype != ttnn.float32:
+            s0 = ttnn.typecast(s0, ttnn.float32)
+
+    # Flat q/k with Dk != Dv (e.g. the sequence-parallel fold's augmented value, Dv' = Dk + Dv): the op cannot read the key
+    # head count off a flat width (it assumes K == V), so pass it. Only then is the kwarg sent: every Dk == Dv call stays
+    # identical to before (and keeps working on a library without ``num_key_heads``).
+    _extra_kwargs = {"num_key_heads": Nk} if (qkv_head_dims is not None and Dk != Dv) else {}
+
+    # output_head_major=return_o_bh: skip token<->head permute when caller wants [BH,T,V].
+    _eye, _tril, _ones, _masks = const_tiles if const_tiles is not None else (None, None, None, None)
+    o, final_state = ttnn.transformer.chunk_gated_delta_rule(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        scale=scale,
+        initial_state=s0,
+        output_final_state=True,
+        chunk_size=_FUSED_CHUNK_SIZE,
+        output_head_major=return_o_bh,
+        program_config=program_config,
+        eye=_eye,
+        tril=_tril,
+        ones=_ones,
+        masks=_masks,
+        **({"wy_inverse": wy_inverse} if wy_inverse is not None else {}),
+        **_extra_kwargs,
+    )
+
+    if return_o_bh:
+        # Op already returned head-major [B*Nv, T, Dv] in TILE — nothing to relayout.
+        pass
+    else:
+        # Token-major [B, T, Nv, Dv]; op returns ROW_MAJOR, tilize to match the seq adapter.
+        o = ttnn.to_layout(o, ttnn.TILE_LAYOUT)
+
+    # Final state is returned fp32 (the validated default; matches the seq path and the op's fp32 s0).
+    if final_state.dtype != ttnn.float32:
+        final_state = ttnn.typecast(final_state, ttnn.float32)
+
+    return o, final_state
+
+
+def mask_delta_inputs(q, k, v, beta, g, valid_len=None, masks=None, device=None):
+    """(q, k, v, beta, g) as chunk_gated_delta_rule_fused_adapter hands them to the op: with ``masks`` or a
+    ``valid_len`` below T, every token past the real ones gets beta = g = 0 (an identity state update) and zero q / k / v;
+    otherwise the inputs as given. beta and g are [B, T, Nv]."""
+    B, T = q.shape[0], q.shape[1]
     # valid_len: zero beta/g past pad so state updates are identity; final_state = state at valid_len.
     # Scalar (one length for all rows) or a per-row list/tuple of B lengths (grouped batched prefill:
     # each user its own real length within the shared bucket).
     _is_per_row = isinstance(valid_len, (list, tuple))
-    if _is_per_row or (valid_len is not None and valid_len < T):
+    if masks is not None:
+        _dram = ttnn.DRAM_MEMORY_CONFIG
+        _m, _mq = masks
+        if valid_len is not None or len(q.shape) != 3 or _mq.dtype != q.dtype:
+            raise ValueError(
+                f"device masks replace valid_len for flat q/k/v of their dtype (valid_len={valid_len}, "
+                f"q {tuple(q.shape)} {q.dtype}, q/k/v mask {_mq.dtype})"
+            )
+        beta = ttnn.multiply(beta, _m, memory_config=_dram)
+        g = ttnn.multiply(g, _m, memory_config=_dram)
+        q = ttnn.multiply(q, _mq, memory_config=_dram)
+        k = ttnn.multiply(k, _mq, memory_config=_dram)
+        v = ttnn.multiply(v, _mq, memory_config=_dram)
+    elif _is_per_row or (valid_len is not None and valid_len < T):
         _dram = ttnn.DRAM_MEMORY_CONFIG  # op CBs clash with L1 inputs at small buckets
         _mt = torch.zeros(B, T, 1, dtype=torch.float32)
         if _is_per_row:
@@ -167,40 +242,4 @@ def chunk_gated_delta_rule_fused_adapter(
         ttnn.deallocate(_m)
         ttnn.deallocate(_mq)
 
-    s0 = None
-    if initial_state is not None:
-        s0 = ttnn.reshape(initial_state, [B, Nv, Dk, Dv])
-        if s0.dtype != ttnn.float32:
-            s0 = ttnn.typecast(s0, ttnn.float32)
-
-    # output_head_major=return_o_bh: skip token<->head permute when caller wants [BH,T,V].
-    _eye, _tril, _ones, _masks = const_tiles if const_tiles is not None else (None, None, None, None)
-    o, final_state = ttnn.transformer.chunk_gated_delta_rule(
-        q,
-        k,
-        v,
-        g,
-        beta,
-        scale=scale,
-        initial_state=s0,
-        output_final_state=True,
-        chunk_size=_FUSED_CHUNK_SIZE,
-        output_head_major=return_o_bh,
-        eye=_eye,
-        tril=_tril,
-        ones=_ones,
-        masks=_masks,
-    )
-
-    if return_o_bh:
-        # Op already returned head-major [B*Nv, T, Dv] in TILE — nothing to relayout.
-        pass
-    else:
-        # Token-major [B, T, Nv, Dv]; op returns ROW_MAJOR, tilize to match the seq adapter.
-        o = ttnn.to_layout(o, ttnn.TILE_LAYOUT)
-
-    # Final state is returned fp32 (the validated default; matches the seq path and the op's fp32 s0).
-    if final_state.dtype != ttnn.float32:
-        final_state = ttnn.typecast(final_state, ttnn.float32)
-
-    return o, final_state
+    return q, k, v, beta, g

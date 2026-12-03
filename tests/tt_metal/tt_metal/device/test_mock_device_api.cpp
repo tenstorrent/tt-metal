@@ -4,13 +4,13 @@
 
 #include <gtest/gtest.h>
 #include <tt-metalium/experimental/mock_device/mock_device.hpp>
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/fabric/control_plane.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/experimental/sockets/d2h_socket.hpp>
 #include <tt-metalium/experimental/sockets/h2d_socket.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <umd/device/types/arch.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-umd/types/arch.hpp>
 
 #include <cstdlib>
 #include <optional>
@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "impl/context/metal_context.hpp"
+#include "context/metal_env_accessor.hpp"
 #include "impl/profiler/profiler_state.hpp"
 #include "impl/profiler/profiler_state_manager.hpp"
 #include "llrt/get_platform_architecture.hpp"
@@ -186,10 +187,12 @@ TEST_F(MockDeviceAPIFixture, FabricProgramIsCompiledOnMockWithTensixMux) {
     tt::tt_fabric::SetFabricConfig(tt::tt_fabric::FabricConfig::DISABLED);
 }
 
+class MockDeviceSocketFixture : public MockDeviceAPIFixture, public ::testing::WithParamInterface<tt::ARCH> {};
+
 // Nothing on mock advances the bytes_acked counter H2D credit accounting polls, so without the
 // self-ack the host wedges once it has written one FIFO's worth. Several FIFOs must go through.
-TEST_F(MockDeviceAPIFixture, H2DSocketWritesDoNotDeadlockOnMock) {
-    experimental::configure_mock_mode(tt::ARCH::WORMHOLE_B0, 1);
+TEST_P(MockDeviceSocketFixture, H2DSocketWritesDoNotDeadlockOnMock) {
+    experimental::configure_mock_mode(GetParam(), 1);
     auto mesh_device = distributed::MeshDevice::create_unit_mesh(0);
 
     constexpr uint32_t kFifoSize = 2048;
@@ -218,8 +221,8 @@ TEST_F(MockDeviceAPIFixture, H2DSocketWritesDoNotDeadlockOnMock) {
 
 // The D2H mirror: nothing produces data, so bytes_sent never advances and read() blocks forever.
 // The payload is meaningless under mock; what matters is that the host path completes.
-TEST_F(MockDeviceAPIFixture, D2HSocketReadsDoNotDeadlockOnMock) {
-    experimental::configure_mock_mode(tt::ARCH::WORMHOLE_B0, 1);
+TEST_P(MockDeviceSocketFixture, D2HSocketReadsDoNotDeadlockOnMock) {
+    experimental::configure_mock_mode(GetParam(), 1);
     auto mesh_device = distributed::MeshDevice::create_unit_mesh(0);
 
     constexpr uint32_t kFifoSize = 2048;
@@ -262,7 +265,13 @@ TEST_F(MockDeviceAPIFixture, D2HSocketReadsDoNotDeadlockOnMock) {
     mesh_device->close();
 }
 
-class MockDeviceProfilerFixture : public ::testing::Test {
+INSTANTIATE_TEST_SUITE_P(
+    MockArch,
+    MockDeviceSocketFixture,
+    ::testing::Values(tt::ARCH::WORMHOLE_B0, tt::ARCH::BLACKHOLE, tt::ARCH::QUASAR),
+    ::testing::PrintToStringParamName());
+
+class MockDeviceProfilerFixture : public ::testing::TestWithParam<tt::ARCH> {
 protected:
     void SetUp() override {
 #if !defined(TRACY_ENABLE)
@@ -301,8 +310,8 @@ protected:
 };
 
 // Verify that the device profiler is not enabled on mock device.
-TEST_F(MockDeviceProfilerFixture, CPU_DeviceProfilerIsNotStartedOnMockDevice) {
-    experimental::configure_mock_mode(tt::ARCH::WORMHOLE_B0, 1);
+TEST_P(MockDeviceProfilerFixture, CPU_DeviceProfilerIsNotStartedOnMockDevice) {
+    experimental::configure_mock_mode(GetParam(), 1);
 
     ASSERT_TRUE(MetalContext::instance().rtoptions().get_profiler_enabled())
         << "Test expects device profiler option to be enabled.";
@@ -310,7 +319,7 @@ TEST_F(MockDeviceProfilerFixture, CPU_DeviceProfilerIsNotStartedOnMockDevice) {
 
     // Even though profiling was requested, getDeviceProfilerState() must report it as disabled for
     // a mock/emulated context.
-    EXPECT_FALSE(getDeviceProfilerState(MetalContext::instance().get_context_id()))
+    EXPECT_FALSE(getDeviceProfilerState(MetalEnvAccessor(MetalContext::instance().get_env()).impl()))
         << "getDeviceProfilerState() must be false for a mock context even when profiling is "
            "requested";
 
@@ -325,5 +334,11 @@ TEST_F(MockDeviceProfilerFixture, CPU_DeviceProfilerIsNotStartedOnMockDevice) {
         << "Device profiler was started on mock device " << mock_device_id
         << " -- the profiler must be skipped for mock/emulated clusters";
 }
+
+INSTANTIATE_TEST_SUITE_P(
+    MockArch,
+    MockDeviceProfilerFixture,
+    ::testing::Values(tt::ARCH::WORMHOLE_B0, tt::ARCH::BLACKHOLE, tt::ARCH::QUASAR),
+    ::testing::PrintToStringParamName());
 
 }  // namespace tt::tt_metal

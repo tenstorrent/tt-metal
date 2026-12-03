@@ -2,6 +2,11 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+// NOTE: A Metal 2.0 fork of this kernel lives beside it, as
+// eltwise_sfpu_metal2.cpp. Ops ported to Metal 2.0 bind the fork; this file serves
+// the consumers still on the legacy API. Until the last of them migrates and
+// this file is retired, changes here likely belong in the fork too.
+
 #include <cstdint>
 #include "api/compute/common.h"
 #include "api/compute/tile_move_copy.h"
@@ -31,7 +36,9 @@ void kernel_main() {
         dfb_in.wait_front(1);
         dfb_out.reserve_back(1);
 
+        tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
         copy_tile(cb_input, 0, 0);
+        tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
 
 #ifdef SFPU_OP_CHAIN_0
         SFPU_OP_CHAIN_0

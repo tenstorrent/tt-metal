@@ -12,13 +12,98 @@ import os
 import torch
 from loguru import logger
 from tqdm import tqdm
+from ttnn.tools import trace_allocation_tracker
 
 import ttnn
 from models.common.rmsnorm import RMSNorm
+from models.demos.blackhole.qwen36.tt import tp_common as tpc
+from models.demos.blackhole.qwen36.tt.decode_allreduce import get_decode_allreduce
 from models.demos.blackhole.qwen36.tt.layer import Qwen36DecoderLayer
 from models.demos.blackhole.qwen36.tt.model_config import Qwen36ModelArgs
 from models.demos.blackhole.qwen36.tt.rope import Qwen36RoPESetup
+from models.demos.blackhole.qwen36.tt.spec_argmax_fused import LANES, FusedShardArgmax
+from models.demos.blackhole.qwen36.tt.spec_sample import VerifySampler, with_draws
+from models.demos.blackhole.qwen36.tt.spec_step import (
+    VERIFY_POSITIONS,
+    VERIFY_ROPE,
+    VERIFY_STEP_ROWS,
+    VERIFY_TOKENS,
+    pack_u32_rows,
+    pack_width,
+    rope_rows,
+    rope_table_rows,
+)
 from models.tt_transformers.tt.common import Mode, get_block_size, num_blocks_in_seq
+
+
+def spec_kv_write_conflicts(page_tables, positions, T, block_size, across_calls=False):
+    """Cross-user collisions of the grouped verify KV write. Call j writes candidate j of every
+    user (one user per core) to the 32-row cache tile (page_tables[u][pos // block_size],
+    (pos % block_size) // 32) at pos = positions[u] + j; two users on the same tile in the same
+    call race (read-modify-write, one update lost). Writes to block 0 (vLLM's null block: padding rows,
+    padded columns past a row's reservation) are junk by design and skipped. Users with a negative position
+    are skipped.
+    ``across_calls``: the multi-row write (TPAttention._write_kv_multirow) writes all T candidates of every user in
+    one call, so two users collide on a tile at any pair of candidates (j, j'), not only at the same j.
+    Returns [(j, u_first, u_second, block, tile)], empty when the write is safe."""
+    rows = page_tables.tolist() if isinstance(page_tables, torch.Tensor) else [list(r) for r in page_tables]
+    conflicts = []
+    owner = {}  # (block, tile) -> first user that writes it in call j, or in any call when across_calls
+    for j in range(T):
+        if not across_calls:
+            owner = {}
+        for u, p in enumerate(positions):
+            if int(p) < 0:
+                continue
+            pos = int(p) + j
+            if pos // block_size >= len(rows[u]):
+                raise IndexError(f"user {u} writes position {pos}, past its {len(rows[u])}-block page table")
+            blk = int(rows[u][pos // block_size])
+            if blk == 0:
+                continue
+            key = (blk, (pos % block_size) // ttnn.TILE_SIZE)
+            first = owner.setdefault(key, u)
+            if first != u:
+                conflicts.append((j, first, u, *key))
+    return conflicts
+
+
+def _page_table_rows(page_tables):
+    """int32 contiguous [B, nb] torch rows from a tensor or array-like (1-D is one user's row)."""
+    pt = torch.as_tensor(page_tables)
+    return (pt.reshape(1, -1) if pt.dim() == 1 else pt).to(torch.int32).contiguous()
+
+
+class _MaskedPrefillTrace:
+    """The captured masked-bucket prefill of one bucket (Qwen36Model.prepare_prefill_traces_masked): its persistent
+    inputs, which a replay restages, and per variant (0: plain, L: with a prefill checkpoint after L tokens) the trace id
+    and the trace outputs (hidden [1, 1, bucket, dim / TP], logits [1, 1, vocab])."""
+
+    def __init__(self, bucket, blocks):
+        self.bucket = bucket
+        self.blocks = blocks  # width of the chunk page table: KV blocks that the bucket's rows can fill
+        self.tok = self.cos = self.sin = self.csi = self.full_pt = self.chunk_pt = self.sel = None
+        self.sel_dtype = None
+        self.masks = None  # gdn.tp.PrefillMasks
+        self.checkpoints = {}  # L -> gdn.tp.PrefillCheckpoint.buffers, for each KV block boundary L inside the bucket
+        self.trace_ids = {}
+        self.outputs = {}
+
+    def variants(self):
+        return (0, *sorted(self.checkpoints))
+
+    def free(self):
+        for t in (self.tok, self.cos, self.sin, self.csi, self.full_pt, self.chunk_pt, self.sel):
+            if t is not None:
+                ttnn.deallocate(t)
+        for part in (self.masks, *self.checkpoints.values()):
+            if part is not None:
+                part.free()
+        self.checkpoints = {}
+        for out in self.outputs.values():
+            for t in out:
+                ttnn.deallocate(t)
+        self.outputs = {}
 
 
 class Qwen36Model:
@@ -29,6 +114,8 @@ class Qwen36Model:
         self.device = mesh_device
         self.mesh_device = mesh_device  # Generator reads model.mesh_device
         self.num_devices = mesh_device.get_num_devices()
+        if tpc.is_2d_mesh(mesh_device):
+            self.num_devices = args.num_devices  # the TP degree (mesh axis 1); rows replicate or split the sequence
         # CCL for multi-device all-reduce; None on single device (ops no-op).
         if self.num_devices > 1:
             from models.tt_transformers.tt.ccl import TT_CCL
@@ -36,11 +123,14 @@ class Qwen36Model:
             self.tt_ccl = TT_CCL(mesh_device)
         else:
             self.tt_ccl = None
+        # The replicated decode residual (decode_allreduce.py), or None; shared with every layer through tt_ccl.
+        self._decode_ar = get_decode_allreduce(args, self.tt_ccl)
         self.configuration = args  # Generator reads model.configuration.max_seq_len
         self.sampling_dp = 1
-        # RoPE is host-recomputed each step, so refresh all decode trace inputs.
-        self._tt_vllm_always_refresh_decode_trace_inputs = True
-        # On-device sampling: allowlist 1x4/1x8 TP only — vocab/TP must fit Top-K's 64K shard limit (TP=2 does not).
+        # Rope is host-recomputed each step, so callers explicitly request a
+        # full input reload. Sampling does not alias the decode token input.
+        self._tt_supports_decode_token_feedback = False
+        # Reuses the vocab-sharded lm_head as the sampler's shard: needs divisible vocab; 64K = top-k limit.
         mesh_shape = tuple(int(dim) for dim in mesh_device.shape)
         self._supports_on_device_sampling = (
             mesh_shape in ((1, 4), (1, 8))
@@ -111,11 +201,30 @@ class Qwen36Model:
                 else {}
             ),
         )
+        # Speculative-decode feed contract (see spec_feed_rows): the MTP drafter is fed the OUTPUT of
+        # this final norm, not the residual stream before it. spec_norm is that norm with the
+        # trailing all-gather off, so its output keeps the fractured [1,1,*,dim/tp] shape/dtype the
+        # drafter already consumes.
+        self.spec_norm = None
         if self.num_devices > 1:
             # TP: DistributedNorm all-gathers fractured hidden for LM head.
             from models.tt_transformers.tt.distributed_norm import DistributedNorm
 
             self.norm = DistributedNorm(self.norm, args, tt_ccl=self.tt_ccl, TG=args.is_galaxy)
+            # Same RMSNorm object (no weight duplication), all-gather disabled. Only valid when the
+            # PREFILL norm is the distributed (stats-gathered) form, whose inner output is already
+            # fractured to dim/tp; a gather-then-norm PREFILL would hand back the full width instead.
+            if args.is_distributed_norm(Mode.PREFILL):
+                self.spec_norm = DistributedNorm(
+                    self.norm.norm, args, tt_ccl=self.tt_ccl, TG=args.is_galaxy, enable_all_gather=False
+                )
+        else:
+            # Single device: the plain RMSNorm's full-dim output IS the fractured form.
+            self.spec_norm = self.norm
+        assert self.spec_norm is not None, (
+            "the spec feed contract needs the fractured-output distributed final norm "
+            "(args.is_distributed_norm(Mode.PREFILL) is False on this mesh/dim)"
+        )
 
         # LM head [in,out]. Mesh: vocab-sharded (dim=-1); _lm_head all-gathers logits.
         # M=1 decode is weight-read-bound (~1.3GB/token), so sharding cuts bandwidth;
@@ -130,7 +239,7 @@ class Qwen36Model:
             )
         if self._lmhead_vocab_sharded:
             # Separate cache (.vshard): as_tensor ignores mesh_mapper on reload.
-            lm_mapper = ttnn.ShardTensorToMesh(mesh_device, dim=-1)
+            lm_mapper = tpc.tp_shard_mapper(mesh_device, -1)
             lm_cache = tensor_cache_path / "output.weight.vshard" if tensor_cache_path else None
         else:
             lm_mapper = ttnn.ReplicateTensorToMesh(mesh_device) if self.num_devices > 1 else None
@@ -152,13 +261,11 @@ class Qwen36Model:
         self._paged_kv_caches = None
         # Positions in self.layers of full-attn layers (not checkpoint indices); drives KV cache bind.
         self._attention_layer_indices = [pos for pos, layer in enumerate(self.layers) if layer.is_full_attention]
-        self._deltanet_external_states = None  # (recurrent, conv) tuples; set by allocate_kv_caches
-        # Shared zero buffers for in-place DN reset between traced replays.
-        self._dn_zero_recurrent = None
-        self._dn_zero_conv = None
         # Chunk-outer trace: one all-layer chunk captured, replayed per chunk via DMA inputs.
         # Persistent buffers below; addresses baked into trace.
         self._chunked_trace_id = None
+        self._chunked_prepared_key = None
+        self._gdn_slot_ops_warmed = False
         self._chunked_trace_output = None
         self._chunked_chunk_size = None
         self._chunk_token_buf = None
@@ -179,10 +286,21 @@ class Qwen36Model:
         self._bucket_cos_buf = None
         self._bucket_sin_buf = None
         self._gdn_batched_prev = None  # batched GDN bindings saved during bucket-trace capture
+        # Captured masked-bucket prefill (prepare_prefill_traces_masked): bucket -> _MaskedPrefillTrace, the GDN
+        # workspace the traces read, and the host tensors of the last replay's inputs (held until the device is idle;
+        # of every replay while hold_masked_trace_inputs holds them).
+        self._masked_traces = {}
+        self._masked_traces_recorded = False
+        self._masked_trace_gdn = None
+        self._masked_trace_refs = []
+        self._masked_trace_hold = False
         # Persistent B=1 GDN prefill scratch (batched serving): allocated once at warmup, its buffer
         # addresses are baked into the chunk-prefill trace and reused by every prefill_paged_slots
         # replay, so it is never freed/reallocated (only zeroed in place). See _bind_gdn_prefill_scratch.
         self._gdn_prefill_scratch = None
+        # gdn_block_state.GdnBlockState when the GDN request state lives in vLLM KV cache blocks
+        # (Qwen36ForCausalLM.allocate_kv_cache_per_layer); the GDN layers then keep only a batch-1 prefill workspace.
+        self.gdn_blocks = None
 
         # Optional vision tower (DropInVisionTransformer), attached lazily by
         # init_vision_model() for the multimodal serving path. None on the text-only path.
@@ -198,23 +316,27 @@ class Qwen36Model:
         self._vis_mask_buf = None  # [1, chunk_size, 1] bf16, 1 at image positions else 0
         self._vis_zero_mask_host = None  # cached host zero mask for the clear (text/tail) path
 
+        # MTP (multi-token prediction) drafter head for speculative decode. Built only when the
+        # checkpoint ships mtp.* weights AND the config declares an MTP head. Its own paged KV
+        # cache is allocated alongside the base caches in allocate_kv_caches.
+        self.mtp = None
+        self._mtp_kv_cache = None
+        if getattr(args, "has_mtp", False) and "mtp.fc.weight" in state_dict:
+            from models.demos.blackhole.qwen36.tt.mtp import Qwen36MTP
+
+            logger.info("Building MTP (multi-token prediction) drafter head...")
+            self.mtp = Qwen36MTP(
+                mesh_device, args, state_dict, parent=self, tensor_cache_path=tensor_cache_path, tt_ccl=self.tt_ccl
+            )
+
     def init_vision_model(self, reference_visual=None, vision_args=None, dtype=ttnn.bfloat8_b, debug=False):
         """Build and attach the TT vision tower (DropInVisionTransformer).
 
-        The vision tower runs on the SAME mesh as the text model. It still needs the HF
-        reference visual for the patch embed / positional-interpolation steps that are not
-        ported to TT; if ``reference_visual`` is not supplied it is loaded here via
-        ``VisionModelArgs.reference_vision_model``. Idempotent — returns the existing tower
-        if already built.
-
-        Args:
-            reference_visual: HF ``model.model.visual`` to wrap. Loaded internally if None.
-            vision_args (VisionModelArgs): vision config on this mesh. Built internally if None.
-            dtype (ttnn.dtype): compute dtype for the vision weights.
-            debug (bool): run the reference vision path alongside and log PCC.
-
-        Returns:
-            DropInVisionTransformer: the attached vision tower.
+        Runs on the SAME mesh as the text model. Still needs the HF reference visual for patch embed
+        / positional-interpolation (not ported to TT); if ``reference_visual`` is None it is loaded
+        via ``VisionModelArgs.reference_vision_model``. Idempotent — returns the existing tower if
+        already built. ``vision_args`` / ``dtype`` default internally; ``debug`` runs the reference
+        path alongside and logs PCC.
         """
         if self.vision_model is not None:
             return self.vision_model
@@ -236,17 +358,10 @@ class Qwen36Model:
     def get_image_features(self, pixel_values, image_grid_thw):
         """Run the vision tower over a single user's images.
 
-        Mirrors the HF reference's ``get_image_features`` seam: pixel patches in, packed
-        image embeddings out — one row per image-placeholder token, ready to be spliced
-        into the text embeddings by ``_scatter_vision_tokens``.
-
-        Args:
-            pixel_values (torch.Tensor): patchified pixels ``[num_patches, patch_dim]``.
-            image_grid_thw (torch.Tensor): per-image grid ``(t, h, w)``, ``[num_images, 3]``.
-
-        Returns:
-            ttnn.Tensor: ``[num_image_tokens, H]`` image embeddings, hidden-fractured along
-            the last dim on a mesh (same sharding as the text embeddings).
+        Mirrors HF ``get_image_features``: pixel patches in, packed image embeddings out — one row
+        per image-placeholder token, ready for ``_scatter_vision_tokens``. ``pixel_values`` is
+        ``[num_patches, patch_dim]``; ``image_grid_thw`` is per-image ``(t,h,w)`` ``[num_images, 3]``.
+        Returns ``[num_image_tokens, H]``, hidden-fractured on a mesh like the text embeddings.
         """
         assert self.vision_model is not None, "init_vision_model() must be called before get_image_features()"
         # Stash the grid (as an IMAGE grid) so the prefill paths can build M-RoPE position ids for
@@ -254,49 +369,73 @@ class Qwen36Model:
         # Clear any stale video grid so the modality (and thus the placeholder token id) is image.
         self._req_image_grid_thw = image_grid_thw
         self._req_video_grid_thw = None
-        image_features = self.vision_model.forward(pixel_values, grid_thw=image_grid_thw)
-        # The vision tower returns [1, B, S, H]; flatten the leading (batch/seq) dims to the
-        # packed [num_image_tokens, H] rows the text-model splice (_scatter_vision_tokens /
-        # _set_vision_merge) expects. The hidden dim is unchanged so the mesh hidden-fracture
-        # is preserved. B == 1 for now.
-        hidden = image_features.shape[-1]
-        return ttnn.reshape(image_features, (-1, hidden))
+        # host_trim: every device op of the tower depends only on the padded patch bucket, and the packed
+        # [num_image_tokens, H] rows (hidden-fractured) are trimmed on the host, so a new image size creates no
+        # program after the serving traces are captured.
+        return self.vision_model.forward(pixel_values, grid_thw=image_grid_thw, host_trim=True)
 
     def get_video_features(self, pixel_values_videos, video_grid_thw):
         """Run the vision tower over a single user's video frames.
 
-        Mirrors the HF reference's ``get_video_features`` seam, which is just ``get_image_features``
-        on the video pixels/grid — the vision tower forward is identical for image and video. The
-        only differences are downstream: M-RoPE treats the grid as a VIDEO grid (split per frame by
-        timestamps, modality==2), and the embeddings splice into ``video_token_id`` placeholders
-        rather than ``image_token_id``. Both are selected by stashing the grid here as a video grid.
-
-        Args:
-            pixel_values_videos (torch.Tensor): patchified video pixels ``[num_patches, patch_dim]``.
-            video_grid_thw (torch.Tensor): per-video grid ``(t, h, w)``, ``[num_videos, 3]``.
-
-        Returns:
-            ttnn.Tensor: ``[num_video_tokens, H]`` video embeddings, hidden-fractured along the last
-            dim on a mesh (same sharding as the text embeddings).
+        Same forward as ``get_image_features`` on the video pixels/grid. Downstream differs: M-RoPE
+        treats the grid as VIDEO (split per frame by timestamps, modality==2), and embeddings splice
+        into ``video_token_id`` placeholders. Stashing the grid here as a video grid selects both.
+        ``pixel_values_videos`` ``[num_patches, patch_dim]``; ``video_grid_thw`` ``[num_videos, 3]``.
+        Returns ``[num_video_tokens, H]``, hidden-fractured on a mesh like the text embeddings.
         """
         assert self.vision_model is not None, "init_vision_model() must be called before get_video_features()"
         # Stash the grid as a VIDEO grid; clear any stale image grid so the modality (and the
         # placeholder token id) is video.
         self._req_video_grid_thw = video_grid_thw
         self._req_image_grid_thw = None
-        video_features = self.vision_model.forward(pixel_values_videos, grid_thw=video_grid_thw)
-        hidden = video_features.shape[-1]
-        return ttnn.reshape(video_features, (-1, hidden))
+        return self.vision_model.forward(pixel_values_videos, grid_thw=video_grid_thw, host_trim=True)
 
-    def _vision_placeholder_token_id(self):
-        """The input-id the current request's vision embeddings splice into: ``video_token_id`` for
-        a video request (video grid stashed), else ``image_token_id``. The vision-splice paths
-        (_scatter_vision_tokens / _set_vision_merge / _vis_row_offset_for) use this to locate the
-        placeholder positions, mirroring HF's ``input_ids == image_token_id`` /
-        ``input_ids == video_token_id`` masks."""
+    def _vision_placeholder_mask(self, token_ids):
+        """True at the tokens that the current request's vision rows splice into: ``image_token_id`` when an image
+        grid is stashed, ``video_token_id`` when a video grid is, ``image_token_id`` when neither is. The vision rows
+        are packed in the order of these tokens (vision_rows). The vision-splice paths (_scatter_vision_tokens /
+        _set_vision_merge / _vis_row_offset_for) use this to locate the placeholder positions, mirroring HF's
+        ``input_ids == image_token_id`` / ``input_ids == video_token_id`` masks."""
+        cfg = self.args.hf_config
+        ids = []
+        if self._req_image_grid_thw is not None or self._req_video_grid_thw is None:
+            ids.append(int(cfg.image_token_id))
         if self._req_video_grid_thw is not None:
-            return int(self.args.hf_config.video_token_id)
-        return int(self.args.hf_config.image_token_id)
+            ids.append(int(cfg.video_token_id))
+        return torch.isin(token_ids, torch.tensor(ids, dtype=token_ids.dtype))
+
+    def vision_rows(self, token_ids, image=None, video=None):
+        """Run the vision tower over one prompt's images and videos and return the host rows that its prefill splices
+        (vision_rows_host): one row per image or video placeholder token, in the order of the tokens, or None for a
+        text prompt. ``image`` and ``video`` are (pixel values [num_patches, patch_dim], grid_thw [n, 3]) or None.
+        ``token_ids`` holds the prompt from position 0 through at least its last placeholder token. Stashes both
+        grids, which select the prompt's M-RoPE table (_build_request_rope) and placeholder tokens
+        (_vision_placeholder_mask). Raises ValueError when a modality's rows and placeholder tokens differ in number.
+        """
+        cfg = self.args.hf_config
+        rows = {}
+        # Each forward allocates its rows on device, so each modality is read to the host before the next forward.
+        if image is not None:
+            rows[int(cfg.image_token_id)] = self.vision_rows_host(self.get_image_features(*image))
+        if video is not None:
+            rows[int(cfg.video_token_id)] = self.vision_rows_host(self.get_video_features(*video))
+        self._req_image_grid_thw = None if image is None else image[1]
+        self._req_video_grid_thw = None if video is None else video[1]
+        if not rows:
+            return None
+        ids = torch.as_tensor(token_ids).reshape(-1)
+        placeholders = ids[self._vision_placeholder_mask(ids)]
+        for token, r in rows.items():
+            n = int((placeholders == token).sum())
+            if n != int(r.shape[0]):
+                raise ValueError(f"the prompt has {n} placeholder tokens {token} for {int(r.shape[0])} vision rows")
+        if len(rows) == 1:
+            return next(iter(rows.values()))
+        first = next(iter(rows.values()))
+        packed = torch.empty(int(placeholders.numel()), first.shape[-1], dtype=first.dtype)
+        for token, r in rows.items():
+            packed[placeholders == token] = r
+        return packed
 
     def _build_request_rope(self, token_ids, vision_tokens):
         """Stage the per-request RoPE for this prefill: M-RoPE (3D position ids + rope_delta) when
@@ -311,19 +450,13 @@ class Qwen36Model:
     def _alloc_vision_merge_buffers(self, device, chunk_size):
         """Allocate the persistent vision-splice buffers used by the traced prefill path.
 
-        ``_vis_buf`` holds the image embeddings placed at their token positions (zeros elsewhere);
-        ``_vis_mask_buf`` is the 0/1 image mask. Both are zero-initialised, so the ttnn.where baked
-        into the captured forward is the identity until a real multimodal request stages them.
-        Allocating before warmup means the where compiles in the warmup pass (and is then
-        captured), never at request time.
-
-        Shapes/sharding match the activations of the forward that consumes them:
-          - single device: vis [1, chunk_size, dim], mask [1, chunk_size, 1] (the 3D embd output);
-          - TP: vis [1, 1, chunk_size, dim] HIDDEN-SHARDED across the mesh exactly like embd
-            fractures its output (ShardTensor2dMesh dims=(None, -1)), so each device's where sees
-            its own [.., dim/TP] vision columns; mask [1, 1, chunk_size, 1] REPLICATED (it
-            broadcasts over the sharded hidden dim). DropInVisionTransformer fractures its output
-            the same way, so the per-device columns line up.
+        ``_vis_buf`` holds image embeddings at their token positions (zeros elsewhere);
+        ``_vis_mask_buf`` is the 0/1 mask. Both start zero so the captured ttnn.where is identity
+        until a multimodal request stages them. Allocate before warmup so the where compiles in the
+        warmup pass (then captured), never at request time. Shapes match the consuming activations:
+        single device vis [1, chunk_size, dim] / mask [1, chunk_size, 1]; TP vis [1,1,chunk_size,dim]
+        HIDDEN-SHARDED like embd (ShardTensor2dMesh dims=(None,-1)), mask [1,1,chunk_size,1] REPLICATED
+        (broadcasts over sharded hidden). DropInVisionTransformer fractures the same way so columns line up.
         """
         if self._vis_buf is not None:
             return
@@ -376,19 +509,14 @@ class Qwen36Model:
     def _apply_vision_merge(self, x, length):
         """Final text-vs-vision SELECTION of the trace-safe splice: where(mask, vision, x).
 
-        This is NOT a scatter and is not a substitute for one. The scatter — placing the n
-        (variable) vision rows at their n image positions — already happened on host in
-        _set_vision_merge, which is why ``_vis_buf`` here is a FULL [1, chunk_size, dim] buffer
-        (image rows at their positions, zeros elsewhere), the same length as ``x``, NOT the raw
-        [n, dim] vision tensor. So n << seq_len (a few image tokens in a long text prompt) is fine:
-        the [.,1] mask broadcasts over the hidden dim and is 1 only at those n positions, so
-        out == vision there and out == x (text) everywhere else (mask==0 is the exact identity).
-
-        The placement is forced onto the host because aligning a variable n to fixed positions is
-        inherently variable-shape; any on-device form (ttnn.scatter / pad / slice-copy) recompiles
-        per request and would clobber the parked trace. ``length`` selects the segment (chunk_size
-        for a full chunk, bucket for the masked path); the buffers slice down to it. No-op when the
-        buffers are unallocated (text-only / non-traced deployment, which uses the device scatter)."""
+        Not a scatter: host ``_set_vision_merge`` already placed the n vision rows at their image
+        positions, so ``_vis_buf`` is a FULL [1, chunk_size, dim] buffer the same length as ``x``,
+        not the raw [n, dim] vision tensor. The [.,1] mask is 1 only at those n positions, so
+        out == vision there and out == x elsewhere (mask==0 is identity). Placement is on host
+        because aligning variable n is variable-shape; any on-device scatter/pad/slice-copy would
+        recompile per request and clobber the parked trace. ``length`` selects the segment
+        (chunk_size vs bucket); no-op when buffers are unallocated (text-only / device-scatter path).
+        """
         if self._vis_buf is None:
             return x
         if self._vis_buf.shape.rank == 4:
@@ -405,19 +533,15 @@ class Qwen36Model:
         return out
 
     def _set_vision_merge(self, ids_host, vision_tokens, vis_row_offset=0):
-        """Stage the persistent vision buffers for the next forward (host -> device copy only;
-        no program compiles). ``vision_tokens`` None clears the mask (the where becomes identity,
-        for text-only requests); otherwise the packed image rows are read back to host, placed at
-        their token positions in a zero [1, chunk_size, dim] buffer, and uploaded along with the
-        0/1 mask. ``ids_host`` is the segment's token ids (torch), used to locate the image
-        placeholders (== hf_config.image_token_id).
-
-        ``vis_row_offset`` is the number of image-placeholder tokens that appear in the prompt
-        BEFORE this segment, i.e. the index of the first packed vision row belonging to it. A
-        large image whose placeholders span multiple prefill chunks (or spill into the tail) is
-        thus spliced correctly: each segment consumes its own slice
-        ``vis_host[vis_row_offset : vis_row_offset + n]`` of the packed rows. A segment with no
-        image placeholders (text-only chunk / tail) clears the mask (identity merge)."""
+        """Stage the persistent vision buffers for the next forward (host -> device copy only; no
+        program compiles). ``vision_tokens`` None clears the mask (where becomes identity); otherwise
+        packed image rows are read back to host, placed at their token positions in a zero
+        [1, chunk_size, dim] buffer, and uploaded with the 0/1 mask. ``ids_host`` locates image
+        placeholders (_vision_placeholder_mask). ``vis_row_offset`` is the count of image
+        placeholders before this segment, so a large image spanning chunks splices
+        ``vis_host[vis_row_offset : vis_row_offset + n]``. A segment with no placeholders clears
+        the mask (identity merge).
+        """
         if self._vis_buf is None:
             # Fail loudly rather than silently drop the image: a multimodal request must run on a
             # path with the trace-safe buffers (capture_prefill_trace_chunked, single device) or
@@ -431,7 +555,7 @@ class Qwen36Model:
         cs = self._vis_buf.shape[-2]  # seq dim: dim 1 (3D single) / dim 2 (4D TP)
         Hg = self.args.dim  # global hidden (the buffer's last dim is dim/TP on a mesh)
         flat = ids_host.reshape(-1)
-        pos = torch.nonzero(flat[:cs] == self._vision_placeholder_token_id(), as_tuple=False).reshape(-1)
+        pos = torch.nonzero(self._vision_placeholder_mask(flat[:cs]), as_tuple=False).reshape(-1)
         n = int(pos.numel())
         # No image placeholders in this segment (text-only chunk, or a tail that holds none of the
         # image rows): the merge is the identity, so just clear the mask.
@@ -447,12 +571,7 @@ class Qwen36Model:
         # the hidden fracture, so the round-trip gather->place->reshard preserves the per-device
         # columns. ConcatMeshToTensor(dim=1) over the 2D [rows, dim/TP] is the inverse of the
         # dims=(None,-1) hidden shard used on re-upload.
-        if tp:
-            vis_host = ttnn.to_torch(vision_tokens, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh_device, dim=1)).to(
-                torch.bfloat16
-            )
-        else:
-            vis_host = ttnn.to_torch(vision_tokens).to(torch.bfloat16)  # [num_image_tokens, Hg]
+        vis_host = self.vision_rows_host(vision_tokens)  # [num_image_tokens, Hg]
         seg = vis_host[vis_row_offset : vis_row_offset + n]
         if tp:
             shard = ttnn.ShardTensor2dMesh(self.mesh_device, dims=(None, -1), mesh_shape=self.args.cluster_shape)
@@ -481,6 +600,19 @@ class Qwen36Model:
             ttnn.from_torch(mask, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT), self._vis_mask_buf
         )
 
+    def vision_rows_host(self, vision_tokens):
+        """The packed vision rows as one host bf16 tensor [num_image_tokens, dim] (what _set_vision_merge splices); a
+        host tensor passes through. A traced prefill reads the rows once, before its first replay: the vision tower
+        allocates the device rows per request, after the traces were captured, so a replay can overwrite them before
+        a later chunk splices them."""
+        if vision_tokens is None or isinstance(vision_tokens, torch.Tensor):
+            return vision_tokens
+        if self.num_devices > 1:
+            return ttnn.to_torch(vision_tokens, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh_device, dim=1)).to(
+                torch.bfloat16
+            )
+        return ttnn.to_torch(vision_tokens).to(torch.bfloat16)
+
     def _vis_row_offset_for(self, token_ids, chunk_start):
         """Packed-vision-row offset for the prefill segment starting at absolute position
         ``chunk_start``: the number of image-placeholder tokens before it. The vision rows are
@@ -488,28 +620,56 @@ class Qwen36Model:
         owns — used to splice a large image whose placeholders span multiple chunks / the tail."""
         if chunk_start <= 0:
             return 0
-        return int((token_ids[:, :chunk_start] == self._vision_placeholder_token_id()).sum())
+        return int(self._vision_placeholder_mask(token_ids[:, :chunk_start]).sum())
 
     def switch_mode(self, mode):
         """Generator mode-change hook; no-op (no prefetcher)."""
         return None
 
-    def _lm_head(self, x):
+    def _lm_head(self, x, out_dtype=None):
         """LM-head matmul. Vocab-sharded mesh: partial logits + all-gather to full replicated.
-        Single device: plain matmul."""
-        logits = ttnn.linear(x, self.lm_head_weight)
-        if self._lmhead_vocab_sharded:
-            from models.tt_transformers.tt.ccl import tt_all_gather
+        Single device: plain matmul.
 
-            logits = tt_all_gather(
-                logits,
-                self.mesh_device,
-                self.tt_ccl,
-                cluster_axis=None,
-                dim=len(logits.shape) - 1,
-                topology=self.args.ccl_topology(),
+        out_dtype: leave None (default) for the base/verify path — losslessness is defined by the
+        BASE argmax, so that call must stay byte-identical. The MTP drafter passes float32: its
+        argmax only has to rank candidates, and at bf16 4.7-5.5% of draft rejections at 8k/32k were
+        EXACT ties in the drafter's own logits, i.e. tokens thrown away to a rounding coin flip."""
+        kw, ccl_kw = {}, {}
+        if out_dtype is not None:
+            # HiFi2 matches the bfloat8_b weight; fp32 dest accumulation is what actually keeps the
+            # extra bits. packer_l1_acc is off simply because that is the combination measured.
+            kw = dict(
+                dtype=out_dtype,
+                compute_kernel_config=ttnn.init_device_compute_kernel_config(
+                    self.device.arch(),
+                    math_fidelity=ttnn.MathFidelity.HiFi2,
+                    fp32_dest_acc_en=True,
+                    packer_l1_acc=False,
+                ),
             )
+            # tt_all_gather defaults its CCL dtype to bfloat16 and TYPECASTS anything else on the
+            # way in. That is load-bearing twice over: it would put the bf16 ties straight back, and
+            # the fp32 -> bf16 cast on this [1,1,B,vocab/tp] tensor actually returns garbage (the
+            # drafter's argmax came back with an out-of-range id). Gather at the head's own dtype.
+            ccl_kw = dict(dtype=out_dtype)
+        logits = ttnn.linear(x, self.lm_head_weight, **kw)
+        if self._lmhead_vocab_sharded:
+            logits = self._gather_vocab(logits, **ccl_kw)
         return logits
+
+    def _gather_vocab(self, shard, **ccl_kw):
+        """All-gather of a vocab-sharded LM-head output to the full replicated vocab row (frees ``shard``)."""
+        from models.tt_transformers.tt.ccl import tt_all_gather
+
+        return tt_all_gather(
+            shard,
+            self.mesh_device,
+            self.tt_ccl,
+            cluster_axis=None,
+            dim=len(shard.shape) - 1,
+            topology=self.args.ccl_topology(),
+            **ccl_kw,
+        )
 
     def _final_norm_decode(self, x):
         """Final RMSNorm before the LM head (TP decode).
@@ -518,7 +678,11 @@ class Qwen36Model:
         tensor -> single tile-row -> 1 core (~80us/token). Passing the framework's 'lm_head' norm
         config runs the sharded multi-core norm across lm_head_core_grid instead; output_mem_config
         is forced back to DRAM so the LM-head matmul input is byte-identical (layout-only change).
+
+        A full-width x is the replicated decode residual (decode_allreduce.py): its local norm, no gather.
         """
+        if self._decode_ar is not None and x.shape[-1] == self.args.dim:
+            return self._decode_ar.final_norm(x, self.norm.norm)
         if self.num_devices > 1:
             nc = dict(self.args.get_norm_config("lm_head", Mode.DECODE))
             nc["output_mem_config"] = ttnn.DRAM_MEMORY_CONFIG
@@ -534,6 +698,7 @@ class Qwen36Model:
         n_layers=None,
         layer_indices=None,
         hf_model=None,
+        enable_mtp=None,
     ):
         # HF_MODEL env var (hub or local path) is canonical; hf_model sets it for back-compat.
         if hf_model is not None:
@@ -541,14 +706,17 @@ class Qwen36Model:
 
             os.environ["HF_MODEL"] = hf_model
 
+        # enable_mtp: None -> QWEN36_MTP env if set, else on for dense / off for MoE checkpoints;
+        # False -> no MTP head/weights/KV.
         args = Qwen36ModelArgs(
             mesh_device=device,
             max_batch_size=max_batch_size,
             max_seq_len=max_seq_len,
+            enable_mtp=enable_mtp,
         )
 
         # layer_indices: run only these checkpoint layers (e.g. [0,3,31]) for profiling.
-        # Each keeps its real type via full attention_type_list. Overrides n_layers truncation.
+        # Each keeps its real type via full attention_type_list; n_layers below takes the first N layers instead.
         if layer_indices is not None:
             layer_indices = list(layer_indices)
             assert layer_indices, "layer_indices must be non-empty"
@@ -558,8 +726,10 @@ class Qwen36Model:
             args.layer_indices = layer_indices
             args.n_layers = len(layer_indices)
         elif n_layers is not None:
+            # Keep attention_type_list whole: n_layers alone decides how many layers get built
+            # (list(range(args.n_layers))); each kept index's type is unchanged either way, and MTP
+            # needs a real full_attention index from this list -- truncating below 4 layers drops it.
             args.n_layers = n_layers
-            args.attention_type_list = args.attention_type_list[:n_layers]
 
         # NOTE: the warm-ttnn-cache HF-load skip is DISABLED for qwen3.6.
         # Its Gated-DeltaNet loader consumes conv weights on the host without a cache_file_name --
@@ -685,34 +855,13 @@ class Qwen36Model:
     def _scatter_vision_tokens(self, x, token_ids, vision_tokens):
         """Splice vision-model embeddings into the text token embeddings, on device.
 
-        On-device equivalent of the HF reference's
-        ``inputs_embeds.masked_scatter(image_mask, image_embeds)``. The embedding is
-        flattened to ``[rows, H]``; the packed ``vision_tokens`` are placed into a zero
-        buffer at the image-placeholder rows with a dim-0 ``ttnn.scatter``, then merged
-        with the text embeddings via
-        ``ttnn.where(special_image_mask, vision, text)``. The embeddings/vision never
-        leave the device. No-op when ``vision_tokens`` is None or the prompt has no
-        image tokens (the text-only path).
-
-        The image-placeholder mask and placement positions are computed on host from the
-        token ids (which already live on host at every call site), mirroring the HF
-        reference's ``special_image_mask = input_ids == self.config.image_token_id``, then
-        uploaded. The two tiny derived tensors uploaded are the ``[n, H]`` scatter index
-        (hidden-sharded on a mesh, like the embedding activations) and the ``[rows, 1]``
-        where-predicate (replicated on a mesh — it broadcasts over the sharded hidden dim).
-
-        Args:
-            x (ttnn.Tensor): text embeddings from ``self.embd`` — ``[B, T, H]`` (the
-                raw embedding output), hidden fractured along the last dim on a mesh.
-            token_ids (torch.Tensor): the prefill token ids (``input_ids``), ``[B, T]`` on
-                host; image placeholders are the entries equal to ``hf_config.image_token_id``.
-            vision_tokens (ttnn.Tensor): ``[num_image_tokens, H]`` produced by the
-                vision tower (fractured along hidden on a mesh, like ``x``), one row
-                per image placeholder token.
-
-        Returns:
-            ttnn.Tensor: same logical shape / layout / sharding as ``x`` with the
-            vision embeddings scattered in.
+        On-device HF ``masked_scatter``: flatten ``x`` to ``[rows, H]``, ``ttnn.scatter`` packed
+        ``vision_tokens`` into a zero buffer at image-placeholder rows, then ``ttnn.where(mask, vision, text)``.
+        Embeddings/vision never leave the device. No-op if ``vision_tokens`` is None or the prompt has no
+        image tokens. Mask/placement come from host token ids (``input_ids == image_token_id``); uploaded
+        are the ``[n, H]`` scatter index (hidden-sharded like activations) and the ``[rows, 1]``
+        where-predicate (replicated; broadcasts over sharded hidden). ``x`` is ``[B,T,H]`` from
+        ``self.embd``; ``vision_tokens`` is ``[num_image_tokens, H]``. Returns same shape/layout/sharding as ``x``.
         """
         if vision_tokens is None:
             return x
@@ -726,7 +875,7 @@ class Qwen36Model:
         # special_image_mask = input_ids == image_token_id, computed on host from the
         # token ids and uploaded. torch.nonzero gives the placement positions directly.
         flat_ids = token_ids.reshape(-1)
-        mask_bool = flat_ids == self._vision_placeholder_token_id()
+        mask_bool = self._vision_placeholder_mask(flat_ids)
         pos = torch.nonzero(mask_bool, as_tuple=False).reshape(-1)
         n = int(pos.numel())
         if n == 0:
@@ -791,7 +940,7 @@ class Qwen36Model:
             return self.prefill_layer_chunked(token_ids, chunk_size=2048, vision_tokens=vision_tokens)
 
         # Short sequences (<=1024)
-        self.reset_state(batch_size=B)
+        self.reset_state()
 
         token_ids_ttnn = ttnn.from_torch(token_ids, dtype=ttnn.uint32, device=self.device)
         x = self.embd(token_ids_ttnn)
@@ -815,7 +964,7 @@ class Qwen36Model:
         DeltaNet uses larger chunk_size (256 vs 64) to limit Neumann-series error
         (4096 tokens -> 16 sub-chunks, PCC >0.98). page_table enables paged prefill."""
         B, T = token_ids.shape
-        self.reset_state(batch_size=B)
+        self.reset_state()
 
         token_ids_ttnn = ttnn.from_torch(token_ids, dtype=ttnn.uint32, device=self.device)
         x = self.embd(token_ids_ttnn)
@@ -847,7 +996,7 @@ class Qwen36Model:
                     # (slices the staged per-request table for multimodal; 1D RoPE otherwise).
                     cos, sin = self.rope.get_prefill_rot_mats(chunk_start, chunk_end - chunk_start)
 
-                    block_size = 64
+                    block_size = get_block_size(self._paged_kv_caches)
                     chunk_blocks_end = math.ceil(chunk_end / block_size)
                     chunk_page_table = page_table[:, chunk_start // block_size : chunk_blocks_end]
                     chunk_page_table_tt = ttnn.from_torch(
@@ -937,21 +1086,33 @@ class Qwen36Model:
 
         return logits
 
-    def _forward_decode(self, token_ids_buf, cos, sin, cur_pos_tensor, page_table, sharded_lm_head=False):
+    def _forward_decode(
+        self, token_ids_buf, cos, sin, cur_pos_tensor, page_table, sharded_lm_head=False, return_hidden=False
+    ):
         """Trace-safe paged decode. All inputs are device tensors.
 
         sharded_lm_head=True: return the pre-gather vocab-sharded logits (no all-gather)
         for the on-device sampler, which does its own cross-device top-k + gather.
+        return_hidden=True: also return the last-decoder-layer output (pre final norm),
+        fractured [1,1,B,dim/tp] — the seed the MTP drafter head consumes. Returns
+        (logits, hidden) in that case.
         """
         x = self.embd(token_ids_buf)
         if self.num_devices > 1:
             # TP expects [1,1,B,dim_frac]; embd yields [B,1,dim_frac].
             x = ttnn.reshape(x, (1, 1, x.shape[0] * x.shape[1], x.shape[-1]))
-        for layer in self.layers:
+        _cap = getattr(self, "_capture_layer", None)
+        for _li, layer in enumerate(self.layers):
             if layer.is_full_attention:
                 x = layer.forward(x, cos, sin, position_tensor=cur_pos_tensor, page_table=page_table, mode="decode")
             else:
                 x = layer.forward(x, mode="decode")
+            if _cap is not None and _li == _cap:  # debug: capture hidden after layer _cap
+                self._cap_rec = ttnn.clone(x, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        # Independent clone of the live last-layer output: the MTP head consumes this hidden on a
+        # LATER forward and all-gathers it, so it must survive the final norm + lm_head below (a
+        # to_memory_config is a no-op alias when x is already DRAM, so the norm would free it).
+        hidden = ttnn.clone(x, memory_config=ttnn.DRAM_MEMORY_CONFIG) if return_hidden else None
         x = self._final_norm_decode(x)
         if sharded_lm_head or self._ondev_argmax:
             # Pre-gather vocab-sharded logits (on-device sampling / greedy argmax).
@@ -959,7 +1120,1319 @@ class Qwen36Model:
         else:
             logits = self._lm_head(x)
         ttnn.deallocate(x)
+        if return_hidden:
+            return logits, hidden
         return logits
+
+    def ttnn_mtp_prefill_forward(
+        self, hidden_states, tokens, chunk_start, page_table_torch, valid_len=None, flex_sdpa=True
+    ):
+        """Warm the MTP drafter's KV over a whole prompt CHUNK in ONE forward.
+
+        The drafter is a single full-attention decoder layer, so its KV fills like the base model's —
+        one call per 2048-token chunk instead of one decode step per token (what the reference
+        proposer does). ``hidden_states`` [1,1,S,dim/tp] fractured is the base per-position
+        pre-final-norm hidden for this chunk. ``tokens`` torch [1,S] int32: slot i is fused with
+        the token at i+1 (the draft loop's shift pairing). ``chunk_start`` is the absolute position
+        of row 0. ``page_table_torch`` [1, num_blocks] is the MTP layer's own KV page table.
+        ``valid_len``: real rows in this chunk; chunk blocks past them point at the MTP scratch block
+        so padding rows never write K/V into real blocks. ``flex_sdpa``: device chunk_start tensor,
+        one SDPA program per bucket for any chunk position.
+        """
+        assert self.mtp is not None, "MTP head not built (has_mtp/config?)"
+        S = tokens.shape[-1]
+        dev = self.device
+        rep = ttnn.ReplicateTensorToMesh(dev)
+        tok_tt = ttnn.from_torch(
+            tokens.to(torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, mesh_mapper=rep
+        )
+        # Same absolute positions as the base chunk, so the same RoPE table slice applies.
+        cos_t, sin_t = self._rope_tp_cos_sin_torch(chunk_start, S)
+        cos = ttnn.from_torch(cos_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, mesh_mapper=rep)
+        sin = ttnn.from_torch(sin_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, mesh_mapper=rep)
+        block_size = get_block_size(self._paged_kv_caches)
+        blk0 = chunk_start // block_size
+        blkN = num_blocks_in_seq(chunk_start + S, block_size)
+        pt_full = ttnn.from_torch(
+            page_table_torch, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, mesh_mapper=rep
+        )
+        pt_chunk_torch = page_table_torch[:, blk0:blkN].contiguous()
+        if valid_len is not None:
+            pt_chunk_torch = pt_chunk_torch.clone()
+            keep = max(0, -(-(chunk_start + valid_len) // block_size) - blk0)
+            pt_chunk_torch[:, keep:] = int(self.mtp.attention.paged_k.shape[0]) - 1  # scratch block
+        pt_chunk = ttnn.from_torch(
+            pt_chunk_torch, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, mesh_mapper=rep
+        )
+        csi = None
+        if flex_sdpa:
+            assert chunk_start % 128 == 0, f"flex SDPA needs chunk_start % 128 == 0, got {chunk_start}"
+            csi = ttnn.from_torch(
+                torch.tensor([chunk_start], dtype=torch.int32),
+                dtype=ttnn.int32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=dev,
+                mesh_mapper=rep,
+            )
+        out = self.mtp.forward_prefill(
+            hidden_states,
+            tok_tt,
+            cos,
+            sin,
+            pt_full,
+            chunk_page_table=pt_chunk,
+            chunk_start_idx=chunk_start,
+            chunk_start_idx_tensor=csi,
+        )
+        for t in (tok_tt, cos, sin, pt_full, pt_chunk, csi, out):
+            if t is not None:
+                ttnn.deallocate(t)
+
+    def prefill_for_spec(self, token_ids, page_table, actual_len, on_chunk, slot=0):
+        """Chunked prompt prefill for speculative decode; hands each chunk's hidden to ``on_chunk``.
+
+        Uses the same 2048-token chunking as the demo. Prefilling the whole prompt as one masked
+        bucket put every length above the largest bucket outside the validated envelope (L1
+        circular-buffer clash at 2642, slice overflow at 8192), so spec could not run 4k/8k/16k.
+        ``on_chunk(hidden, chunk_start, valid_len)`` runs before each chunk's hidden is freed, so
+        the MTP drafter can warm KV one forward per chunk. hidden is [1,1,bucket,dim/tp]; rows >=
+        valid_len are padding. Returns next-token logits at actual_len-1 (device, replicated).
+
+        ``slot``: GDN decode row this user's state ends up in; ``page_table`` is that user's [1, nb] row
+        either way. The prefill itself is B=1, so slot > 0 (or any batched GDN binding) runs it on the
+        persistent B=1 scratch and copies the result on device into row ``slot`` with TPGatedDeltaNet.write_slot,
+        leaving the other users' rows intact (as prefill_paged_slots does). A B=1 model
+        (max_batch_size == 1, slot 0) prefills in place.
+        """
+        assert self.num_devices > 1, "prefill_for_spec is the TP path"
+        assert 0 <= slot < self.args.max_batch_size, f"slot {slot} out of range [0,{self.args.max_batch_size})"
+        if self.args.max_batch_size > 1:
+            dn_layers = [layer.attention for layer in self.layers if not layer.is_full_attention]
+            dram = ttnn.DRAM_MEMORY_CONFIG
+            prev = self._bind_gdn_prefill_scratch()
+            try:
+                logits = self._prefill_for_spec_b1(token_ids, page_table, actual_len, on_chunk)
+                snap = [
+                    (
+                        ttnn.clone(dn.rec_state, memory_config=dram),
+                        [ttnn.clone(c, memory_config=dram) for c in dn.conv_states],
+                    )
+                    for dn in dn_layers
+                ]
+            finally:
+                self._unbind_gdn_prefill_scratch(prev)
+            for dn, (rec, convs) in zip(dn_layers, snap):
+                dn.write_slot(slot, rec, convs)  # consumes the clones
+            return logits
+        return self._prefill_for_spec_b1(token_ids, page_table, actual_len, on_chunk)
+
+    def _prefill_for_spec_b1(self, token_ids, page_table, actual_len, on_chunk):
+        """prefill_for_spec's body: one B=1 prompt into whatever GDN state is currently bound."""
+        chunk_size = self._chunked_chunk_size or 2048
+        num_full = actual_len // chunk_size
+        tail_real = actual_len - num_full * chunk_size
+        self._build_request_rope(token_ids[:, :actual_len], None)
+
+        if num_full == 0:
+            logits, hidden = self.prefill_masked_bucket(
+                token_ids[:, :actual_len], page_table, actual_len=actual_len, chunk_start=0, return_hidden=True
+            )
+            on_chunk(hidden, 0, actual_len)
+            self._release_prefill_hidden(hidden)
+            return logits
+
+        self._reset_gdn_state_for_new_sequence()
+        last_hidden = None
+        for c in range(num_full):
+            cs = c * chunk_size
+            if last_hidden is not None:
+                ttnn.deallocate(last_hidden)
+            last_hidden = self._forward_prefill_chunk_masked_tp(
+                token_ids[:, cs : cs + chunk_size],
+                chunk_size,
+                cs,
+                page_table,
+                chunk_size,
+                flex_sdpa=True,
+                full_chunk=True,
+            )
+            ttnn.synchronize_device(self.device)
+            # Not the last chunk, or there is a tail after it: the base hidden is consumed here.
+            if c < num_full - 1 or tail_real > 0:
+                on_chunk(last_hidden, cs, chunk_size)
+        if tail_real > 0:
+            ttnn.deallocate(last_hidden)
+            cs = num_full * chunk_size
+            logits, hidden = self.prefill_masked_bucket(
+                token_ids[:, cs:actual_len], page_table, actual_len=tail_real, chunk_start=cs, return_hidden=True
+            )
+            on_chunk(hidden, cs, tail_real)
+            self._release_prefill_hidden(hidden)
+            return logits
+        # Exact multiple of chunk_size: the last chunk supplies both the logits and the last hidden.
+        logits = self._masked_bucket_logits_tp(last_hidden, chunk_size, chunk_size)
+        on_chunk(last_hidden, (num_full - 1) * chunk_size, chunk_size)
+        ttnn.deallocate(last_hidden)
+        return logits
+
+    def ttnn_mtp_decode_forward(
+        self,
+        hidden_states,
+        token_id,
+        position,
+        page_table,
+        sharded_lm_head=False,
+        need_logits=True,
+        rope_deltas=None,
+    ):
+        """One MTP draft step over B rows at absolute ``position``. Builds the partial-RoPE cos/sin
+        for the MTP positions (base + rope_delta), then runs the drafter head.
+
+        hidden_states : fractured [1,1,B,dim/tp] — the base's drafter feed (spec_feed_rows: the
+                        fractured final-norm output) or the previous MTP step's next_hidden
+                        (chaining).
+        token_id      : the token at each row's ``position``. int (B=1), list[int] of length B, or a
+                        device [B,1] uint32 tensor (on-device draft chaining).
+        position      : int (all rows at the same slot) or list[int] of length B (one per user).
+        page_table    : device int32 page table [B, nb] for the MTP layer's own KV cache.
+        rope_deltas   : one M-RoPE delta per row (its request's), or None: every row takes rope.rope_delta.
+        Returns (logits, next_hidden).
+        """
+        from models.demos.blackhole.qwen36.tt.attention.rope_tp import rot_mats_decode
+
+        assert self.mtp is not None, "MTP head not built (has_mtp/config?)"
+        pos_list = [int(p) for p in position] if isinstance(position, (list, tuple, torch.Tensor)) else [int(position)]
+        deltas = [self.rope.rope_delta] * len(pos_list) if rope_deltas is None else [int(d) for d in rope_deltas]
+        if len(deltas) != len(pos_list):
+            raise ValueError(f"{len(deltas)} M-RoPE deltas for {len(pos_list)} positions")
+        cos, sin = rot_mats_decode(
+            self.device,
+            self.args.rope_head_dim,
+            self.args.max_seq_len,
+            self.args.rope_theta,
+            torch.tensor([p + d for p, d in zip(pos_list, deltas)], dtype=torch.int32),
+        )
+        rep = ttnn.ReplicateTensorToMesh(self.device)
+        # A device [B,1] uint32 token_id (on-device draft chaining) is used as is, skipping a host round trip.
+        if isinstance(token_id, ttnn.Tensor):
+            tok = token_id
+        else:
+            _ids = [int(t) for t in token_id] if isinstance(token_id, (list, tuple, torch.Tensor)) else [int(token_id)]
+            assert len(_ids) == len(pos_list), f"{len(_ids)} tokens for {len(pos_list)} positions"
+            tok = ttnn.from_torch(
+                torch.tensor(_ids, dtype=torch.int32).reshape(len(_ids), 1),
+                dtype=ttnn.uint32,
+                device=self.device,
+                mesh_mapper=rep,
+            )
+        cur_pos_tt = ttnn.from_torch(
+            torch.tensor(pos_list, dtype=torch.int32), dtype=ttnn.int32, device=self.device, mesh_mapper=rep
+        )
+        return self.mtp.forward_decode(
+            hidden_states,
+            tok,
+            cur_pos_tt,
+            cos,
+            sin,
+            page_table,
+            sharded_lm_head=sharded_lm_head,
+            need_logits=need_logits,
+        )
+
+    def spec_feed_rows(self, rows):
+        """Map base per-position hidden rows to what the MTP drafter is fed (the spec "feed contract").
+
+        ``rows`` is [1,1,*,dim/tp] fractured bf16: residual leaving the last decoder layer, BEFORE
+        the final norm. Every site that hands base hidden to the drafter (prompt warm, seed, verify
+        rows -> reseed / anchor) goes through here. Returns a NEW tensor — the OUTPUT of the base
+        final norm, kept fractured to dim/tp by ``spec_norm`` (same weights, no trailing all-gather).
+        Matching chain-side half: Qwen36MTP.forward_decode feeds back mtp.norm's output. Caller owns
+        both tensors and frees ``rows`` when the result ``is not rows``. Trace-safe (fixed-shape norm).
+        """
+        return self.spec_norm(rows, mode=Mode.PREFILL)
+
+    # ------------------------------------------------------------------------------------------
+    # Traced speculative verify (the eager-loop fix). The verify forward is a fixed-shape forward over
+    # exactly B users x T = K+1 candidate tokens, so — like the per-user bucket prefill trace
+    # (capture_prefill_trace_bucket) — it can be captured once and replayed, turning the loop's
+    # dominant cost from host-launched-per-op (eager) to a single execute_trace. The GDN recurrent
+    # path is trace-safe (persistent pad + fixed-address GDN state buffers + a fixed per-token
+    # state ring); B*T is constant across replays (unlike variable-length prompts), so every shape
+    # in it bakes into the trace (there is no GDN mask: no padded rows).
+    #
+    # Row layout (the invariant the whole spec stack shares): B*T <= TILE_SIZE rows of one decode
+    # tile, user-major, so row r = u*T + j is user u's candidate j. Full attention sees every row as
+    # a pseudo-user (per-row KV write at its own absolute position) folded into per-user SDPA
+    # groups; GDN reshapes the rows to [B, T, C], a plain reshape because the rows are user-major.
+    #
+    # The commit is a deferred select, not a device phase: after readback the host writes each
+    # user's accepted-prefix index mi_u into two small shared device selectors (_vfy_state_idx,
+    # _vfy_conv_sel) before the next replay. The recurrent kernel then starts user u from ring
+    # block mi_u and the conv1d from window row mi_u, so nothing is copied between iterations.
+    # ------------------------------------------------------------------------------------------
+    def _rope_tp_cos_sin_decode_torch(self, positions, deltas=None):
+        """Torch cos/sin [1, B, 1, rope_head_dim] in the DECODE rope layout — one rotation per ROW.
+
+        Byte-identical to what prepare_decode_inputs_host builds for a decode step at those positions
+        (same inv_freq / outer / cat / bf16 cast). The hybrid verify pushes its candidates through the
+        DECODE attention kernel as B pseudo-users, so it needs this per-row table, not the
+        prefill table of positions 0..S-1 (_verify_cos_sin_torch lays it out as [1,1,B,rd]). ``deltas``: one M-RoPE
+        delta per row (its request's), or None: every row takes rope.rope_delta."""
+        rd = self.args.rope_head_dim
+        pos_vec = positions.to(torch.int32).reshape(-1)
+        # RoPE position is the KV position offset by rope_delta (0 for text); same as decode.
+        if deltas is None:
+            rope_pos_vec = pos_vec + self.rope.rope_delta
+        else:
+            deltas = torch.as_tensor(deltas, dtype=torch.int32).reshape(-1)
+            if deltas.shape != pos_vec.shape:
+                raise ValueError(f"{deltas.numel()} M-RoPE deltas for {pos_vec.numel()} positions")
+            rope_pos_vec = pos_vec + deltas
+        B = rope_pos_vec.shape[0]
+        inv_freq = 1.0 / (self.args.rope_theta ** (torch.arange(0, rd, 2).float() / rd))
+        freqs = torch.outer(rope_pos_vec.float(), inv_freq)  # [B, rd/2], per-row rotation
+        emb = torch.cat([freqs, freqs], dim=-1)
+        cos = emb.cos().reshape(1, B, 1, rd).to(torch.bfloat16)
+        sin = emb.sin().reshape(1, B, 1, rd).to(torch.bfloat16)
+        return cos, sin
+
+    def _verify_cos_sin_torch(self, row_positions, deltas=None):
+        """_rope_tp_cos_sin_decode_torch's values (with the same ``deltas``) as [1, 1, R, rope_head_dim]: the layout
+        the attention layers' partial RoPE rotates in (apply_partial_rope_decode), so no layer reshapes the verify's
+        cos / sin."""
+        rd = self.args.rope_head_dim
+        return tuple(t.reshape(1, 1, -1, rd) for t in self._rope_tp_cos_sin_decode_torch(row_positions, deltas))
+
+    def rope_table_rows(self):
+        """Rows of the device RoPE tables (rope_rm_tables): the rows they were built with, or before that
+        spec_step.rope_table_rows of max_seq_len."""
+        built = getattr(self, "_rope_rows", None)
+        return rope_table_rows(self.args.max_seq_len) if built is None else built
+
+    def rope_row_deltas(self, n, deltas=None):
+        """The M-RoPE delta of each of ``n`` rows for rope_rows: ``deltas`` (one per row), or rope.rope_delta for every
+        row, the rule of _rope_tp_cos_sin_decode_torch."""
+        if deltas is None:
+            return int(self.rope.rope_delta)
+        deltas = [int(d) for d in deltas]
+        if len(deltas) != n:
+            raise ValueError(f"{len(deltas)} M-RoPE deltas for {n} positions")
+        return deltas
+
+    def rope_rm_tables(self, reach=0):
+        """(cos, sin) bf16 ROW_MAJOR [rope_table_rows, rope_head_dim], replicated in DRAM. Row i holds
+        _rope_tp_cos_sin_decode_torch of RoPE position i (KV position plus M-RoPE delta), so rope_lookup returns the
+        bytes the host would stage. Built on first use, for max_seq_len or ``reach`` (the KV positions the paged
+        tables reach, which can pass max_seq_len), whichever is larger; the callers build them before any trace
+        capture."""
+        if getattr(self, "_rope_rm", None) is None:
+            rows, rd = rope_table_rows(max(int(self.args.max_seq_len), int(reach))), self.args.rope_head_dim
+            self._rope_rows = rows
+            positions = torch.arange(rows, dtype=torch.int32)
+            tables = self._rope_tp_cos_sin_decode_torch(positions, torch.zeros(rows, dtype=torch.int32))
+            self._rope_rm = tuple(
+                ttnn.from_torch(
+                    t.reshape(rows, rd).contiguous(),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    device=self.device,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    mesh_mapper=ttnn.ReplicateTensorToMesh(self.device),
+                )
+                for t in tables
+            )
+        return self._rope_rm
+
+    def rope_lookup(self, table_rows, n, row_view=False):
+        """cos, sin [1, 1, n, rope_head_dim] bf16 TILE of the RoPE table rows ``table_rows`` ([1, n] uint32 ROW_MAJOR on
+        the device), in the layout apply_partial_rope_decode rotates in. ``row_view``: [1, 1, n * TILE_SIZE,
+        rope_head_dim] instead, each row repeated over its tile (rope_tp.rope_rows_to_row_view), the layout of the row
+        view that rotates without transposes. The caller frees both."""
+        from models.demos.blackhole.qwen36.tt.attention.rope_tp import rope_rows_to_row_view
+
+        rd = self.args.rope_head_dim
+        out = []
+        for table in self.rope_rm_tables():
+            row = ttnn.embedding(table_rows, table, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            out.append(ttnn.reshape(row, (1, 1, n, rd)))
+        if row_view:
+            repeat_mat = self._rope_row_repeat(n)
+            rows = out
+            out = [rope_rows_to_row_view(t, repeat_mat) for t in rows]
+            for t in rows:
+                ttnn.deallocate(t)
+        return out[0], out[1]
+
+    def _rope_row_repeat(self, n):
+        """rope_tp.rope_row_repeat_matrix(n) replicated in DRAM, kept for the model's life. Built on first use: the warm
+        pass of each verify body runs before its capture, so no trace writes it."""
+        from models.demos.blackhole.qwen36.tt.attention.rope_tp import rope_row_repeat_matrix
+
+        mats = getattr(self, "_rope_row_mats", None)
+        if mats is None:
+            mats = self._rope_row_mats = {}
+        if n not in mats:
+            mats[n] = ttnn.from_torch(
+                rope_row_repeat_matrix(n).reshape(1, 1, n * ttnn.TILE_SIZE, n),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.device),
+            )
+        return mats[n]
+
+    def _residual_ar(self, rows):
+        """The DecodeResidualAllReduce a verify forward of ``rows`` rows runs on, or None for the fractured residual:
+        the replicated residual is one tile of rows, and its GDN path exists only with the GDN state in vLLM KV cache
+        blocks (bound before any verify trace is captured)."""
+        if self._decode_ar is None or rows > ttnn.TILE_SIZE:
+            return None
+        if any(layer.attention.state_blocks is None for layer in self.layers if not layer.is_full_attention):
+            return None
+        return self._decode_ar
+
+    def _spec_tail(self, x):
+        """Shared tail of the verify and seed bodies: residual ``x`` [1,1,R,dim] (freed here) ->
+        (logits [1,1,R,vocab] replicated per device, feed [1,1,R,dim/tp] fractured).
+
+        The bucket is exactly the R real rows, so there is no row-select. ``feed`` is the post-norm
+        drafter feed (spec_feed_rows); its programs are the inner norm's, already compiled by the
+        self.norm call."""
+        logits, feed, _ = self._spec_tail_ids(x, None)
+        return logits, feed
+
+    def _spec_tail_ids(self, x, shard_ids, logits=True):
+        """_spec_tail, and ``shard_ids(shard)`` run on this device's vocab shard of the logits (vocab-sharded head only).
+        Returns (logits, feed, ids): ids is shard_ids' result, or None without a sharded head or ``shard_ids``. With
+        ids, logits is the vocab shard that shard_ids read, not all-gathered (_lm_head_ids); ``logits`` False frees
+        that shard and returns logits None.
+
+        A full-width x is the replicated decode residual: the final norm is its local norm and the feed is this
+        device's dim/tp span of its output (mesh_partition, as Qwen36MTP.forward_decode re-fractures)."""
+        if self._decode_ar is not None and x.shape[-1] == self.args.dim:
+            normed = self._final_norm_decode(x)  # [1,1,R,dim] DRAM, replicated
+            ttnn.deallocate(x)
+            out, ids = self._lm_head_ids(normed, shard_ids, logits)
+            feed = ttnn.mesh_partition(normed, dim=3, cluster_axis=1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            ttnn.deallocate(normed)
+            return out, feed, ids
+        rows = ttnn.clone(x, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(x)
+        normed = self.norm(rows, mode=Mode.PREFILL)  # -> full [1,1,R,dim]
+        out, ids = self._lm_head_ids(normed, shard_ids, logits)
+        ttnn.deallocate(normed)
+        feed = self.spec_feed_rows(rows)
+        if feed is not rows:
+            ttnn.deallocate(rows)
+        return out, feed, ids
+
+    def _lm_head_ids(self, normed, shard_ids, logits=True):
+        """(logits, ids) of the full-width ``normed`` rows: ``shard_ids`` runs on this device's vocab shard (vocab-sharded
+        head only). When it returns ids, logits is that shard [1,1,R,vocab/tp]: a caller that needs the full row
+        all-gathers it (_verify_logits). Otherwise logits is the replicated [1,1,R,vocab] row and ids None.
+        ``logits`` False: logits is None when the shard gave the ids (the shard is freed)."""
+        if shard_ids is None or not self._lmhead_vocab_sharded:
+            return self._lm_head(normed), None
+        shard = ttnn.linear(normed, self.lm_head_weight)
+        ids = shard_ids(shard)
+        if ids is None:
+            return self._gather_vocab(shard), None
+        if not logits:
+            ttnn.deallocate(shard)
+            return None, ids
+        return shard, ids
+
+    def _verify_logits(self, shard):
+        """The verify's replicated logits [1,1,R,vocab] bf16 TILE: the vocab all-gather of a copy of ``shard``, the vocab
+        shard the verify trace keeps. The copy is needed because tt_all_gather frees its input."""
+        return self._gather_vocab(ttnn.clone(shard, memory_config=ttnn.DRAM_MEMORY_CONFIG))
+
+    def _forward_verify_bucket_tp(self, n_users, tables=None, logits=True):
+        """Trace body: recurrent verify over the persistent B*T-row bucket buffers -> per-position
+        logits + hidden. Reads only fixed-address buffers so it is trace-capturable. Full-attention
+        layers run the decode flash kernel with the rows as pseudo-users (see capture_verify_trace).
+        GDN stays on seq-dim recurrent verify per user (batch dim is not a valid recurrence axis) and
+        takes its per-user starting state through the two shared selectors. The rows' tokens, KV positions and RoPE
+        table rows come from the step buffer _vfy_step_buf (spec_step), cos and sin from rope_lookup. Returns (logits,
+        rows, ids, logits_rm): ``rows`` is the drafter feed [1,1,B*T,dim/tp] bf16 (spec_feed_rows). With the fused
+        per-shard argmax, ``logits`` is this device's vocab shard [1,1,B*T,vocab/tp] and ``logits_rm`` None; without
+        it, ``logits`` is replicated [1,1,B*T,vocab] and ``logits_rm`` the ROW_MAJOR bf16 copy the argmax needs, kept
+        for the logits readback.
+
+        ``tables``: (per-row, per-user, per-group) page tables of the n_users users, in place of the persistent
+        B-user buffers (_verify_bucket_body). ``logits`` False: the ids come from the fused per-shard argmax, and
+        logits and logits_rm are None (the shard is freed).
+        """
+        T = self._vfy_T
+        rows = n_users * T
+        pt_rows, pt_users, pt_groups = (
+            (self._vfy_kvpt_buf, self._vfy_kvpt_users, self._vfy_kvpt1_buf) if tables is None else tables
+        )
+        step = self._vfy_step_buf
+        tokens = ttnn.slice(step, (VERIFY_TOKENS, 0), (VERIFY_TOKENS + 1, rows))
+        positions = ttnn.slice(step, (VERIFY_POSITIONS, 0), (VERIFY_POSITIONS + 1, rows))
+        kvpos = ttnn.reshape(ttnn.typecast(positions, ttnn.int32), (rows,))
+        ttnn.deallocate(positions)
+        rope_idx = ttnn.slice(step, (VERIFY_ROPE, 0), (VERIFY_ROPE + 1, rows))
+        cos, sin = self.rope_lookup(rope_idx, rows, row_view=True)
+        ttnn.deallocate(rope_idx)
+        x = self.embd(tokens)
+        ttnn.deallocate(tokens)
+        x = ttnn.reshape(x, (1, 1, rows, x.shape[-1]))
+        x = ttnn.to_memory_config(x, ttnn.DRAM_MEMORY_CONFIG)
+        dar = self._residual_ar(rows)
+        if dar is not None:
+            x = dar.enter(x)  # every layer and _spec_tail then run on the replicated residual
+        for layer in self.layers:
+            if layer.is_full_attention:
+                # Hybrid verify: every row is a pseudo-user of its own sequence. cur_pos for row u*T+j is
+                # p_u+j, so the decode SDPA's causal bound gives that row exactly [0, p_u+j]; the candidate
+                # rows above it are written but masked out. alias_kv_write=True because a user's T rows
+                # share one page table (see TPAttention._write_kv_aliased). At n_users > 1 the write goes
+                # out per candidate (T calls of n_users rows, one per user) and _vfy_kvpt_users, the
+                # [B, nb] per-user table, is reused by every group.
+                x_new = layer.forward(
+                    x,
+                    cos=cos,
+                    sin=sin,
+                    mode="decode",
+                    position_tensor=kvpos,
+                    page_table=pt_rows,
+                    alias_kv_write=True,
+                    spec_user_page_table=pt_users,
+                    # The SDPA read folds those rows into a few batch rows (spec_multi_pos_tiles: groups
+                    # of 4 candidates, n_users x the single-user split), so the KV cache streams out of
+                    # DRAM once per group per layer instead of once per row. The op wants one aliased
+                    # page-table row per group; the per-row KV write above still needs the full row-count
+                    # alias table. A T with no L1-fitting split (7, 11, ...) uses the legacy per-row call.
+                    spec_verify_mode=True,
+                    spec_page_table=pt_groups,
+                    n_users=n_users,
+                )
+            else:
+                x_new = layer.forward(
+                    x,
+                    mode="prefill",
+                    chunk_size=self.args.gdn_chunk_size,
+                    valid_len=rows,
+                    gdn_recurrent=True,
+                    decode_cfg=True,
+                    n_users=n_users,
+                    state_blk_idx=self._vfy_state_idx,
+                    conv_sel=self._vfy_conv_sel,
+                )
+            ttnn.deallocate(x)
+            x = x_new
+        for t in (kvpos, cos, sin):
+            ttnn.deallocate(t)
+        if not logits:
+            _, rows_out, ids = self._spec_tail_ids(x, self._vfy_shard_ids, logits=False)
+            if ids is None:
+                raise RuntimeError("a verify without logits needs the fused per-shard argmax of its vocab shard")
+            return None, rows_out, ids, None
+        # Greedy acceptance compares token ids, so argmax the verify rows inside the trace and read back
+        # B*T uint32 instead of B*T x vocab floats. The fused per-shard argmax (tt/spec_argmax_fused.py) takes the ids
+        # from each device's vocab shard: [1,1,1,32] uint32 ROW_MAJOR, lane r = row r. A greedy step reads nothing
+        # else, so the trace ends at the shard; the logits traces (record_verify_trace) all-gather and untilize it only
+        # for a step that samples or reads the logits.
+        logits, rows_out, ids = self._spec_tail_ids(x, self._vfy_shard_ids)
+        if ids is not None:
+            return logits, rows_out, ids, None
+        # Without a fused shard argmax, ttnn.argmax needs ROW_MAJOR input (a TILE tensor takes a single-core internal
+        # untilize that is hopeless at this vocab width). No 32-row pad: the multicore argmax is correct below a full
+        # tile of rows, and padding would multiply the bytes untilize and argmax touch (see mtp.argmax_last).
+        u = ttnn.untilize(logits, use_multicore=True)
+        ids = ttnn.argmax(u, dim=-1, keepdim=False)  # [1,1,B*T] uint32 ROW_MAJOR
+        # `u` is NOT deallocated: it is handed back as the ROW_MAJOR logits copy. The logits readback
+        # reads THAT instead of the TILE `logits`, which costs an untilize on host.
+        return logits, rows_out, ids, u
+
+    def _vfy_shard_ids(self, shard):
+        """The verify's argmax ids from this device's vocab shard of the logits (fused per-shard argmax), or None when
+        the shard cannot take it; the verify body then argmaxes the gathered logits."""
+        fused = getattr(self, "_vfy_argmax_fused", None)
+        if fused is None:
+            fused = self._vfy_argmax_fused = FusedShardArgmax(self.mesh_device, self.vocab_size, self.num_devices)
+        return fused(shard, LANES) if fused.supports(shard) is None else None
+
+    def _verify_bucket_body(self, b, ids_out, rows_out):
+        """Trace body of verify row bucket ``b`` < B: the verify of users 0 .. b-1 alone, on the B-user step buffer,
+        page tables and GDN verify tables, handed over to the B-user outputs. ``ids_out`` takes its argmax lanes (lanes
+        past b*T hold no row) and ``rows_out`` its drafter feed rows, with every row past them zero, so the step trace,
+        the drafter and the chain program read the outputs of a B-user verify whose users from b on are padding.
+        Returns the bucket's vocab shard of the logits [1, 1, b*T, vocab/tp] when the verify has a device sampler (its
+        bucket sampler trace draws from it, _bucket_sample_body), else None: no logits verify reads it."""
+        T, nb = self._vfy_T, self._vfy_nb
+        owned = []
+
+        def head(buf, n):
+            # A full-span slice would alias the persistent table itself.
+            if n == int(buf.shape[0]):
+                return buf
+            t = ttnn.slice(buf, (0, 0), (n, nb))
+            owned.append(t)
+            return t
+
+        groups = int(self._vfy_att0.spec_sdpa_groups(T, b))
+        tables = (head(self._vfy_kvpt_buf, b * T), head(self._vfy_kvpt_users, b), head(self._vfy_kvpt1_buf, groups))
+        sample = self._vfy_sampler is not None
+        shard, feed, ids, _ = self._forward_verify_bucket_tp(n_users=b, tables=tables, logits=sample)
+        for t in owned:
+            ttnn.deallocate(t)
+        ttnn.copy(ids, ids_out)
+        full = ttnn.concat([feed, self._vfy_bucket_zeros[b]], dim=2, memory_config=rows_out.memory_config())
+        ttnn.copy(full, rows_out)
+        for t in (ids, feed, full):
+            ttnn.deallocate(t)
+        return shard
+
+    def _bucket_sample_body(self, shard):
+        """Trace body of a verify row bucket's sampler: the device sampler over the b*T rows of the bucket's vocab
+        ``shard``, which writes the B-user draws buffer (VerifySampler.body)."""
+        self._vfy_sampler.body(shard)
+
+    def _warm_verify_buckets(self, buckets, ids_out, rows_out):
+        """Allocate the zero feed rows of every verify row bucket, and run its body and, with a device sampler, its
+        sampler body once into the warm pass's B-user outputs ``ids_out`` and ``rows_out``, so their captures compile
+        nothing. Returns the buckets, ascending."""
+        B, T = self._vfy_B, self._vfy_T
+        buckets = tuple(sorted({int(b) for b in buckets}))
+        bad = [b for b in buckets if not 1 <= b < B or self._vfy_att0.spec_sdpa_groups(T, b) > self._vfy_spec_groups]
+        if bad:
+            raise ValueError(f"verify row buckets {bad} are not below the decode width {B}")
+        width = int(rows_out.shape[-1])
+        self._vfy_bucket_zeros = {
+            b: ttnn.zeros(
+                [1, 1, (B - b) * T, width],
+                dtype=rows_out.dtype,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            for b in buckets
+        }
+        for b in buckets:
+            shard = self._verify_bucket_body(b, ids_out, rows_out)
+            if shard is not None:
+                self._bucket_sample_body(shard)
+                ttnn.deallocate(shard)
+        return buckets
+
+    def _vfy_row_positions(self, positions):
+        """Per-ROW absolute positions for the user-major bucket: row u*T + j is positions[u] + j."""
+        T = self._vfy_T
+        return torch.tensor([int(positions[u]) + j for u in range(self._vfy_B) for j in range(T)], dtype=torch.int32)
+
+    def _vfy_page_table_host(self, pt):
+        """Host forms (torch int32, matching the device buffers) of the verify's
+        persistent page-table buffers (_vfy_kvpt_buf, _vfy_kvpt_users, _vfy_kvpt1_buf), in that
+        order. ``pt``: int32 [B, nb], one row per user.
+
+        * per-row [B*T, nb]: row u*T+j is user u's block table (repeat_interleave, since the rows are
+          user-major); read by the per-row KV write and the legacy per-row SDPA.
+        * per-user [B, nb]: row u = user u's blocks, for the grouped aliased KV write. Group j holds
+          rows {u*T + j}, one per user, so one persistent buffer serves all T groups
+          (TPAttention._write_kv_aliased).
+        * per-group [spec_sdpa_groups, nb]: one row per candidate group, for the fused spec SDPA
+          (spec_multi_pos_tiles), which splits each user's T candidates across spec_sdpa_groups(T, B)/B
+          batch rows and wants one aliased page-table row per group. The per-row KV write must not
+          slice a narrower table full-span (a full-span ttnn.slice aliases its input), so both
+          row-count forms are kept.
+        """
+        T, B, G = self._vfy_T, self._vfy_B, self._vfy_spec_groups
+        pt = pt.to(torch.int32)
+        if G >= B and G % B == 0:
+            pt1 = pt.repeat_interleave(G // B, dim=0)
+        else:
+            pt1 = pt[:1].repeat(G, 1)  # fused path off: the buffer exists but is unread
+        return pt.repeat_interleave(T, dim=0).contiguous(), pt.contiguous(), pt1.contiguous()
+
+    def _vfy_check_kv_writes(self, pt, positions):
+        """Refuse a verify whose KV write would put two users on one 32-row cache tile, for block tables ``pt``
+        [B, nb] and first verify slots ``positions``. The rule is the multi-row write's (spec_kv_write_conflicts with
+        across_calls=True), which also covers the T-call grouped write of a verify that _forward_verify_ok refuses."""
+        bad = spec_kv_write_conflicts(
+            pt, positions, self._vfy_T, get_block_size(self._paged_kv_caches), across_calls=True
+        )
+        if bad:
+            raise RuntimeError(
+                f"the spec verify KV write needs distinct (block, 32-row tile) per user, but {len(bad)} collide; "
+                f"first (candidate j, user, user, block, tile): {bad[:4]}. Set QWEN36_SPEC_KV_GROUP_WRITE=0 to fall "
+                f"back to the per-row write."
+            )
+
+    def release_verify_trace(self):
+        """Drop the captured verify trace. No-op when nothing is captured.
+
+        The trace bakes in the paged KV caches' addresses and every GDN layer's _spec_ring /
+        _verify_win_buf, all of which allocate_kv_caches + prepare_spec_verify re-allocate, so it
+        must never outlive them: free_kv_caches calls this, and so does a re-capture.
+        """
+        for name in ("_vfy_trace_id", "_vfy_gather_trace_id", "_vfy_rm_trace_id", "_vfy_sample_trace_id"):
+            if getattr(self, name, None) is not None:
+                ttnn.release_trace(self.mesh_device, getattr(self, name))
+                setattr(self, name, None)
+        for name in ("_vfy_bucket_traces", "_vfy_bucket_sample_traces"):
+            for trace_id in (getattr(self, name, None) or {}).values():
+                ttnn.release_trace(self.mesh_device, trace_id)
+            setattr(self, name, {})
+        self._vfy_bucket_shards = {}
+
+    @staticmethod
+    def _fit_spec_page_table(pt, nb):
+        """Host page table -> int32 contiguous [B, nb]: [w] is one row; zero-padded when w < nb (never
+        touched while positions stay inside the real table), clipped when w > nb."""
+        pt = pt if isinstance(pt, torch.Tensor) else torch.as_tensor(pt)
+        pt = pt.reshape(1, -1) if pt.dim() == 1 else pt
+        pt = pt.to(torch.int32)
+        w = int(pt.shape[1])
+        if w < nb:
+            pt = torch.nn.functional.pad(pt, (0, nb - w))
+        elif w > nb:
+            pt = pt[:, :nb]
+        return pt.contiguous()
+
+    def capture_verify_trace(self, page_tables, T, warm_positions):
+        """One-shot wrapper: release any trace, force a re-prepare, then prepare_verify_trace +
+        record_verify_trace. Prefer preparing and recording once at startup."""
+        self.release_verify_trace()
+        self._vfy_prepared_key = None
+        self.prepare_verify_trace(page_tables, T, warm_positions)
+        self.record_verify_trace()
+
+    def prepare_verify_trace(self, page_tables, T, warm_positions, sample=False, buckets=()):
+        """Allocate and compile everything the verify trace needs without capturing (warmup phase 1);
+        record_verify_trace captures it (phase 2); verify_traced replays it.
+        Bucket is a fixed B x T (T = len([pending] + drafts) per user, B = max_batch_size users).
+        GDN state is carried (not reset): the trace advances a per-token ring in place and the host
+        points the next replay at each user's accepted slot (mi) instead of copying anything back.
+        ``page_tables``: torch int32 [B, num_blocks], one row per user, staged here; verify_traced
+        keeps them unless it is handed new ``page_tables`` (continuous batching).
+        ``warm_positions``: B absolute positions the two throwaway warmup/capture passes write KV at.
+        Capture happens after prompt prefill (so those programs cannot clobber the parked trace), so
+        point the writes past each user's prompt frontier; the first real verify overwrites them.
+        ``sample``: also compile the device sampler over the verify's logits (spec_sample.VerifySampler), which
+        record_verify_trace captures as a trace of its own and verify_traced(sample_plan=...) replays.
+        ``buckets``: user counts b < B (GDN state in vLLM KV cache blocks only) whose verify of users 0 .. b-1
+        record_verify_trace also captures (_verify_bucket_body), with ``sample`` also its sampler trace
+        (_bucket_sample_body); verify_enqueue(bucket=b) replays it. They need the fused per-shard argmax ids; without
+        them no bucket is prepared (_vfy_buckets).
+        Idempotent for the same (B, T, nb, sample, buckets); a different key releases any live trace first.
+        """
+        from models.demos.blackhole.qwen36.tt.attention.tp import KV_GROUP_WRITE_OK
+        from models.demos.blackhole.qwen36.tt.gdn.tp import spec_conv_sel, spec_state_blk_idx
+
+        assert self.num_devices > 1, "traced verify is the TP path"
+        assert self._paged_kv_caches is not None, "allocate_kv_caches first"
+        pt = _page_table_rows(page_tables)
+        B = int(pt.shape[0])
+        nb = int(pt.shape[1])
+        # B is the model's decode width, not a per-request choice: GDN's fused recurrent decode and
+        # its batched state are both allocated at max_batch_size, and the verify shares them.
+        assert B == self.args.max_batch_size, (
+            f"verify runs the full decode width: page_tables has {B} rows, max_batch_size is "
+            f"{self.args.max_batch_size}"
+        )
+        assert len(warm_positions) == B, f"warm_positions needs one position per user ({B})"
+        rows = B * T
+        # One decode tile carries every row of every user: the hard cap on B*(K+1) (nlp_create /
+        # concat_heads_decode cap at 32 users, and every decode matmul config is a single tile row).
+        assert rows <= ttnn.TILE_SIZE, f"verify bucket {B} users x T={T} = {rows} rows exceeds one tile"
+        # The TILE_SIZE bucket runs the DECODE matmul config so every layer takes the DRAM-sharded
+        # decode kernels and the weight load is amortized across the B*T tokens (a 32-row M-tile
+        # costs the same as a 1-row one; the 128-row prefill bucket is compute-bound even at T=1).
+        # Not bit-exact with a prefill-config verify (different matmul kernels round near-ties
+        # differently), so spec need not reproduce target greedy exactly.
+        # Hybrid verify skips chunked prefill SDPA (6 cores serially scanning KV; it int-divides
+        # chunk_start by 32, so an unaligned anchor drops up to 31 recent tokens). Candidates go
+        # through decode flash as pseudo-users: write all K/V, then one SDPA-decode with per-row
+        # cur_pos so row u*T+j attends [0, p_u+j]. Causality is free and the KV scan spreads over
+        # the full grid.
+        key = (B, T, nb, bool(sample), tuple(sorted(int(b) for b in buckets)))
+        if getattr(self, "_vfy_prepared_key", None) == key and getattr(self, "_vfy_step_buf", None) is not None:
+            return
+        dev = self.device
+        rep = ttnn.ReplicateTensorToMesh(dev)
+
+        # A re-prepare must not leave the old trace parked: its buffers are about to be replaced
+        # (prepare_spec_verify reallocates on a shape change) and its id would leak.
+        self.release_verify_trace()
+        self._vfy_prepared_key = None
+        self._vfy_T, self._vfy_B = T, B
+        self._vfy_nb = nb
+
+        # The persistent per-replay input buffer (address baked into the trace): the rows' tokens, KV positions (KV is
+        # written position-exact, paged_update_cache at absolute slots) and RoPE table rows, staged per replay by
+        # verify_traced in one copy. The hybrid verify feeds the DECODE attention kernel one rotation per ROW at that
+        # row's own position, looked up from the RoPE tables, which hold the host math of the plain decode step, so the
+        # two paths' rotations are byte-identical and near-ties round the same way.
+        self.rope_rm_tables(reach=nb * get_block_size(self._paged_kv_caches))
+        self._vfy_step_buf = ttnn.from_torch(
+            self._vfy_step_host([[0] * T] * B, warm_positions, None),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=dev,
+            mesh_mapper=rep,
+        )
+        self._vfy_sampler = None
+        if sample:
+            shards = self.num_devices if self._lmhead_vocab_sharded else 1
+            self._vfy_sampler = VerifySampler(dev, B, T, self.vocab_size, shards=shards)
+        # Grouped aliased KV write (TPAttention._write_kv_aliased): checked here for the warm passes and on
+        # every replay (verify_traced), while the tables are still torch; see spec_kv_write_conflicts.
+        self._vfy_pt_host = pt.clone()
+        self._vfy_kv_grouped = B > 1 and T > 1 and KV_GROUP_WRITE_OK
+        if self._vfy_kv_grouped:
+            self._vfy_check_kv_writes(pt, warm_positions)
+        # The three persistent page-table buffers (see _vfy_page_table_host) are allocated before the
+        # warmup so their addresses bake into the trace; verify_traced(page_tables=...) re-stages them
+        # in place.
+        _att0 = next(layer.attention for layer in self.layers if layer.is_full_attention)
+        # A verify row bucket keeps the full-width verify's SDPA core split, so its rows round as there.
+        for layer in self.layers:
+            if layer.is_full_attention:
+                layer.attention.spec_sdpa_split_users = B
+        _spec_groups = int(_att0.spec_sdpa_groups(T, B))
+        self._vfy_spec_groups = _spec_groups
+        self._vfy_kvpt_buf, self._vfy_kvpt_users, self._vfy_kvpt1_buf = (
+            ttnn.from_torch(h, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, mesh_mapper=rep)
+            for h in self._vfy_page_table_host(pt)
+        )
+
+        gdn = [layer.attention for layer in self.layers if not layer.is_full_attention]
+        assert gdn, "the hybrid verify needs GDN layers"
+        self._vfy_att0 = _att0
+        if self.gdn_blocks is not None:
+            # The GDN state is in vLLM KV cache blocks: each GDN layer's verify reads its start state from, and
+            # writes every token's state to, the blocks of the verify tables (GdnBlockState.set_verify_blocks), which
+            # point at the null block until the first verify. No ring, window or selector exists.
+            assert (
+                self.gdn_blocks.verify_tokens == T
+            ), f"the GDN verify tables are bound for T = {self.gdn_blocks.verify_tokens}, the verify trace has T = {T}"
+            self._vfy_state_idx = self._vfy_conv_sel = None
+            self.gdn_blocks.clear_verify_blocks()
+            self._warm_verify_body(B, buckets)
+            ttnn.synchronize_device(dev)
+            self._vfy_prepared_key = key
+            return
+        if buckets:
+            raise ValueError("verify row buckets need the GDN state in vLLM KV cache blocks")
+
+        # The deferred commit's two selectors, shared by all GDN layers (pure index / one-hot data, so one
+        # pair of buffers is staged per iteration instead of one per layer). state_blk_idx picks each
+        # (user, v-head)'s starting block in the per-token state ring; conv_sel picks each user's conv
+        # window rows out of [E_prev | new qkv]. Both start at mi = 0 for every user, as the seed leaves them.
+        Nv, Kc = gdn[0].Nv, gdn[0].K
+        self._vfy_Nv, self._vfy_Kc = Nv, Kc
+        _mi0 = [0] * B
+        self._vfy_state_idx = ttnn.from_torch(
+            spec_state_blk_idx(_mi0, B, Nv),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=dev,
+            mesh_mapper=rep,
+        )
+        self._vfy_conv_sel = ttnn.from_torch(
+            spec_conv_sel(_mi0, B, T, Kc),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=dev,
+            mesh_mapper=rep,
+        )
+
+        # Allocate each GDN layer's spec-verify buffers (per-token state ring + conv window) before
+        # the warmup pass: the trace bakes their addresses in, and nothing may allocate later.
+        for dn in gdn:
+            dn.prepare_spec_verify(B, T)
+
+        # Throwaway seed, only to fill the program cache. The spec loop calls seed_spec_state() again after
+        # this capture (the warmup/capture passes below overwrite the ring and the window), and that call
+        # must be a pure cache hit: a program compiled while a trace is parked lands its kernel binaries
+        # in memory the replay writes over. Safe now: rec_state and the conv window are valid and the
+        # verify writes neither, so this only fills the spec buffers with contents the real seed overwrites.
+        for dn in gdn:
+            dn.seed_spec_state()
+        ttnn.synchronize_device(dev)
+
+        # Warmup outside the trace compiles every program (a compile during replay clobbers the trace);
+        # the capture pass runs in record_verify_trace. Both passes overwrite the ring and the conv window;
+        # the spec loop calls dn.seed_spec_state() after capture, which re-initialises token-slot 0 from
+        # the live decode state, and the first replay then runs at mi = 0.
+        self._warm_verify_body(B)
+        ttnn.synchronize_device(dev)
+        self._vfy_prepared_key = key
+
+    def _warm_verify_body(self, B, buckets=()):
+        """One eager pass of the verify body, of the logits traces' bodies when the verify ends at the vocab shard, of
+        the device sampler over the shard (or the logits of a verify that gathers itself) and of every bucket's body
+        (_warm_verify_buckets), only to compile their programs before any capture; the outputs are dropped. Notes
+        whether the ids come out as the fused argmax's [1, 1, 1, 32] uint32 lanes, the input the one-enqueue step's
+        acceptance is compiled for and the lanes a bucket hands over."""
+        outs = self._forward_verify_bucket_tp(n_users=B)
+        ids = outs[2]
+        self._vfy_ids_lanes = (
+            tuple(int(d) for d in ids.shape) == (1, 1, 1, ttnn.TILE_SIZE)
+            and ids.dtype == ttnn.uint32
+            and ids.layout == ttnn.ROW_MAJOR_LAYOUT
+        )
+        extra = []
+        if outs[3] is None:
+            logits = self._verify_logits(outs[0])
+            extra = [logits, ttnn.untilize(logits, use_multicore=True)]
+        if self._vfy_sampler is not None:
+            self._vfy_sampler.body(outs[0])  # writes the sampler's own persistent draws buffer
+        self._vfy_buckets = ()
+        if buckets and self._vfy_ids_lanes:
+            self._vfy_buckets = self._warm_verify_buckets(buckets, ids, outs[1])
+        elif buckets:
+            logger.info(
+                "verify row buckets off: they hand over the fused per-shard argmax lanes, which this head lacks"
+            )
+        for t in (*outs, *extra):
+            if t is not None:
+                ttnn.deallocate(t)
+
+    def record_verify_trace(self):
+        """Capture the verify trace over the buffers prepare_verify_trace allocated (warmup phase 2).
+        With ``sample`` prepared, also the sampler trace, which reads the verify's vocab shard (_vfy_shard_out), or its
+        replicated logits (_vfy_logits_out) when the verify gathers them itself.
+        Idempotent: a live trace is kept."""
+        assert getattr(self, "_vfy_prepared_key", None) is not None, "call prepare_verify_trace first"
+        if getattr(self, "_vfy_trace_id", None) is not None:
+            return
+        dev = self.device
+        B, T = self._vfy_B, self._vfy_T
+        rows = B * T
+        _att0 = self._vfy_att0
+        _spec_groups = self._vfy_spec_groups
+        _kv_grouped = self._vfy_kv_grouped
+
+        self._vfy_trace_id = ttnn.begin_trace_capture(dev, cq_id=0)
+        logits, self._vfy_rows_out, self._vfy_ids_out, logits_rm = self._forward_verify_bucket_tp(n_users=B)
+        ttnn.end_trace_capture(dev, self._vfy_trace_id, cq_id=0)
+        self._vfy_shard_out = self._vfy_gather_trace_id = self._vfy_rm_trace_id = None
+        if logits_rm is None:
+            # The verify trace ends at the vocab shard. Two traces of their own build the logits from it, replayed by
+            # verify_enqueue right after the verify trace and only for a step that reads the logits: the all-gather
+            # and the ROW_MAJOR copy.
+            self._vfy_shard_out = logits
+            self._vfy_gather_trace_id = ttnn.begin_trace_capture(dev, cq_id=0)
+            logits = self._verify_logits(self._vfy_shard_out)
+            ttnn.end_trace_capture(dev, self._vfy_gather_trace_id, cq_id=0)
+            self._vfy_rm_trace_id = ttnn.begin_trace_capture(dev, cq_id=0)
+            logits_rm = ttnn.untilize(logits, use_multicore=True)
+            ttnn.end_trace_capture(dev, self._vfy_rm_trace_id, cq_id=0)
+        self._vfy_logits_out, self._vfy_logits_rm_out = logits, logits_rm
+        if self._vfy_sampler is not None:
+            # A trace of its own, replayed only by a verify of a device-sampled step with a sampled row.
+            self._vfy_sample_trace_id = ttnn.begin_trace_capture(dev, cq_id=0)
+            self._vfy_sampler.body(self._vfy_logits_out if self._vfy_shard_out is None else self._vfy_shard_out)
+            ttnn.end_trace_capture(dev, self._vfy_sample_trace_id, cq_id=0)
+        self._vfy_capture_count = getattr(self, "_vfy_capture_count", 0) + 1
+        buckets = getattr(self, "_vfy_buckets", ())
+        if buckets:
+            self._log_trace_region("the verify trace")
+        self._vfy_bucket_traces, self._vfy_bucket_sample_traces, self._vfy_bucket_shards = {}, {}, {}
+        for b in buckets:
+            self._vfy_bucket_traces[b] = ttnn.begin_trace_capture(dev, cq_id=0)
+            shard = self._verify_bucket_body(b, self._vfy_ids_out, self._vfy_rows_out)
+            ttnn.end_trace_capture(dev, self._vfy_bucket_traces[b], cq_id=0)
+            if shard is None:
+                continue
+            # The bucket trace's vocab shard stays allocated: its sampler trace, replayed right after it, reads it.
+            self._vfy_bucket_shards[b] = shard
+            self._vfy_bucket_sample_traces[b] = ttnn.begin_trace_capture(dev, cq_id=0)
+            self._bucket_sample_body(shard)
+            ttnn.end_trace_capture(dev, self._vfy_bucket_sample_traces[b], cq_id=0)
+        if buckets:
+            sampled = " and their sampler traces" if self._vfy_bucket_sample_traces else ""
+            logger.info(f"Verify row bucket traces{sampled} captured for {list(buckets)} of {B} users")
+            self._log_trace_region(f"the verify row bucket traces{sampled}")
+        # Fused grouped SDPA read (spec_multi_pos_tiles) or the legacy per-row call; a T with no
+        # L1-fitting split (7, 11, ...) stays legacy.
+        _fused = _att0.spec_sdpa_enabled(T)
+        _how = (
+            f"FUSED spec_multi_pos_tiles ({_spec_groups} groups x Tg={rows // _spec_groups})"
+            if _fused
+            else f"legacy {rows} pseudo-users"
+        )
+        _pack = _att0._spec_pack_heads(rows // _spec_groups) if _fused else 0
+        if _pack:
+            _how += f", q packed ({rows // _spec_groups} x {_pack} rows per tile)"
+        if _att0._forward_verify_ok(rows, self._vfy_kvpt_buf, True, self._vfy_kvpt1_buf, B, self._vfy_kvpt_users):
+            _kvw = f"MULTI-ROW (one K and V call per layer, {T} rows per user)"
+        elif self._vfy_kv_grouped:
+            _kvw = f"GROUPED ({T} calls x {B} rows per K/V per layer)"
+        else:
+            _kvw = f"per-row ({rows} calls per K/V per layer)"
+        logger.info(
+            f"Verify trace (B={B} users x T={T} = {rows} rows) captured "
+            f"successfully! verify SDPA: {_how}; verify KV write: {_kvw}"
+        )
+
+    def verify_traced(
+        self,
+        tokens,
+        positions,
+        mi_prev,
+        read_logits=False,
+        page_tables=None,
+        inactive=None,
+        rope_deltas=None,
+        sample_plan=None,
+        bucket=None,
+        after_enqueue=None,
+    ):
+        """Replay the captured verify trace for B users x T candidates.
+
+        ``tokens``: B lists of T ids ([pending] + drafts per user). ``positions``: B ints, user u's
+        first verify slot this iteration (row u*T+j lands at positions[u]+j). ``mi_prev``: B ints,
+        each user's accepted-prefix index from the previous iteration (0 right after the seed). It
+        is the whole commit: it selects user u's starting recurrent state (ring block) and conv
+        window rows, so no state is copied between iterations.
+
+        Returns (ids: B*T host ints, feed_rows: the trace's persistent [1,1,B*T,dim/tp] drafter feed,
+        logits: torch [B*T, vocab] or None). ``read_logits`` pulls the full logits to host (for the
+        sampler; greedy needs only the in-trace argmax ids). It reads the ROW_MAJOR copy
+        (_vfy_logits_rm_out) with no cast, which avoids a host untilize; the sampler converts to
+        float32 lazily per row.
+
+        ``sample_plan`` (spec_sample.sampling_plan; the trace must be prepared with ``sample``): each row the plan
+        samples returns the device sampler's draw in place of its argmax id.
+
+        ``page_tables``: int32 [B, num_blocks] block tables (array-like; 1-D only for B == 1), one
+        row per user. When given, every persistent page-table buffer is re-staged for this replay if the table differs
+        from the staged one, with columns clipped or padded with block 0 (vLLM's null block) to the captured width.
+        None keeps the tables staged last. A KV write that would put two users on the same (block, 32-row tile) at any
+        two candidates (block 0 excepted; _vfy_check_kv_writes) raises RuntimeError before anything is staged.
+        The MTP drafter's own table (``SpeculativeDecoder.mtp_pt``) is a separate buffer this argument does
+        not touch. ``inactive``: length-B bools; those users are skipped by the KV-write collision check only
+        (their rows write the null block). ``rope_deltas``: B ints, user u's M-RoPE delta for all of its T rows;
+        None: every row takes rope.rope_delta.
+
+        ``feed_rows`` is the trace's own output buffer: do not deallocate it, and finish with it
+        before the next replay (the spec loop reads its anchor rows and reseeds the drafter within
+        the iteration).
+
+        With the GDN state in vLLM KV cache blocks (gdn_blocks), ``mi_prev`` is not used: the caller writes the verify
+        tables (GdnBlockState.set_verify_blocks) before the replay.
+
+        ``bucket``: replay the verify row bucket of that many users instead (verify_enqueue), with ``sample_plan`` its
+        sampler trace; no logits can be read from it.
+
+        ``after_enqueue``: called after the replays are enqueued and before the wait, for device work that reads and
+        writes nothing the verify does; its host dispatch overlaps the replay, and the wait covers it.
+        """
+        if read_logits and bucket is not None and int(bucket) != self._vfy_B:
+            raise ValueError("a verify row bucket makes no logits to read")
+        self.verify_enqueue(
+            tokens,
+            positions,
+            mi_prev,
+            page_tables=page_tables,
+            inactive=inactive,
+            rope_deltas=rope_deltas,
+            sample_plan=sample_plan,
+            bucket=bucket,
+            read_logits=read_logits,
+        )
+        if after_enqueue is not None:
+            after_enqueue()
+        T, B = self._vfy_T, self._vfy_B
+        rows = B * T
+        ttnn.synchronize_device(self.device)
+
+        # Replicated ids (the trace argmaxed the replicated logits): one replica is the whole answer,
+        # and it is B*T uint32 instead of B*T x vocab floats.
+        ids = ttnn.to_torch(ttnn.get_device_tensors(self._vfy_ids_out)[0]).reshape(-1)
+        if sample_plan is not None:
+            ids = with_draws(ids[:rows].reshape(B, T), self._vfy_sampler.read(), sample_plan).reshape(-1)
+        ids = [int(v) for v in ids[:rows]]
+        lt = None
+        if read_logits:
+            lt = ttnn.to_torch(ttnn.get_device_tensors(self._vfy_logits_rm_out)[0])
+            lt = lt.reshape(-1, self.vocab_size)[:rows]
+        return ids, self._vfy_rows_out, lt
+
+    def verify_enqueue(
+        self,
+        tokens,
+        positions,
+        mi_prev,
+        page_tables=None,
+        inactive=None,
+        rope_deltas=None,
+        sample_plan=None,
+        accept_rows=None,
+        step_staged=False,
+        bucket=None,
+        read_logits=False,
+    ):
+        """verify_traced's staging and replays (the verify trace; with ``read_logits`` the logits traces
+        record_verify_trace captured; with ``sample_plan`` the sampler trace), enqueued without waiting; the
+        caller enqueues what follows and reads the outputs (_vfy_ids_out, the sampler's draws, _vfy_rows_out, with
+        ``read_logits`` _vfy_logits_rm_out). ``accept_rows``: {spec_step STEP_* row: B ints}, the rows of the step
+        buffer that only the device acceptance reads (spec_accept.StepAccept), staged in the same copy; None stages
+        zeros. ``step_staged``: a chain program (spec_chain.ChainInputs) enqueued before wrote the step buffer, so
+        ``tokens`` and ``positions`` are not staged, and the caller checked the grouped KV write over every position
+        the rows can take. A ``sample_plan`` without seeds (spec_sample.chained_sampling_plan) stages no seeds: the
+        chain program wrote them. ``bucket`` (None or B: the B-user trace): replay the trace of verify row bucket
+        ``bucket`` (_verify_bucket_body), which runs users 0 .. bucket-1 only, and with ``sample_plan`` the bucket's
+        sampler trace (_bucket_sample_body); every user from ``bucket`` on must be ``inactive``, and no logits can be
+        read."""
+        assert getattr(self, "_vfy_trace_id", None) is not None, "call record_verify_trace first"
+        T, B = self._vfy_T, self._vfy_B
+        if sample_plan is not None and self._vfy_sampler is None:
+            raise ValueError("verify_traced(sample_plan=...) needs a verify trace prepared with sample=True")
+        bucketed = bucket is not None and int(bucket) != B
+        trace_id = self._vfy_trace_id
+        if bucketed:
+            trace_id = self._vfy_bucket_trace(int(bucket), inactive, sample_plan, read_logits)
+        assert len(tokens) == B, f"expected {B} users, got {len(tokens)}"
+        assert all(len(t) == T for t in tokens), f"expected {T} tokens per user"
+        assert len(positions) == B and len(mi_prev) == B, "one position and one mi per user"
+        dev = self.device
+        rep = ttnn.ReplicateTensorToMesh(dev)
+
+        # Page tables: normalise to the captured width (clip, or pad with the null block 0) and check
+        # the grouped KV write before staging anything, so a refused replay leaves the device alone.
+        pt = self._vfy_pt_host
+        if page_tables is not None:
+            pt = torch.as_tensor(page_tables)
+            assert pt.dim() == 2 or (pt.dim() == 1 and B == 1), "page_tables must be [B, nb] (1-D only for B == 1)"
+            pt = _page_table_rows(pt)
+            assert pt.shape[0] == B, f"page_tables has {pt.shape[0]} rows, expected {B} users"
+            W = int(self._vfy_pt_host.shape[1])
+            pt = pt[:, :W]
+            if pt.shape[1] < W:
+                pt = torch.cat([pt, torch.zeros(B, W - pt.shape[1], dtype=torch.int32)], dim=1)
+            pt = pt.contiguous()
+        if self._vfy_kv_grouped and not step_staged:
+            chk = positions if inactive is None else [-1 if x else int(p) for p, x in zip(positions, inactive)]
+            self._vfy_check_kv_writes(pt, chk)
+        # Only this method and prepare_verify_trace write the table buffers, so an unchanged table is not copied again.
+        if page_tables is not None and not torch.equal(pt, self._vfy_pt_host):
+            bufs = (self._vfy_kvpt_buf, self._vfy_kvpt_users, self._vfy_kvpt1_buf)
+            for host, buf in zip(self._vfy_page_table_host(pt), bufs):
+                _h = ttnn.from_torch(host, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=None, mesh_mapper=rep)
+                ttnn.copy_host_to_device_tensor(_h, buf)
+            self._vfy_pt_host = pt.clone()  # the caller may reuse its table tensor
+
+        # The rows' tokens, positions and RoPE table rows, and the acceptance rows: one copy into the step buffer.
+        if not step_staged:
+            _h = ttnn.from_torch(
+                self._vfy_step_host(tokens, positions, rope_deltas, accept_rows),
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=None,
+                mesh_mapper=rep,
+            )
+            ttnn.copy_host_to_device_tensor(_h, self._vfy_step_buf)
+        if self.gdn_blocks is None:
+            self._stage_verify_selectors(mi_prev, B, rep)
+        if sample_plan is not None:
+            self._vfy_sampler.stage(sample_plan)
+
+        ttnn.execute_trace(dev, trace_id, cq_id=0, blocking=False)
+        if bucketed:
+            if sample_plan is not None:
+                ttnn.execute_trace(dev, self._vfy_bucket_sample_traces[int(bucket)], cq_id=0, blocking=False)
+            return
+        if read_logits and self._vfy_gather_trace_id is not None:
+            ttnn.execute_trace(dev, self._vfy_gather_trace_id, cq_id=0, blocking=False)
+        if read_logits and self._vfy_rm_trace_id is not None:
+            ttnn.execute_trace(dev, self._vfy_rm_trace_id, cq_id=0, blocking=False)
+        if sample_plan is not None:
+            ttnn.execute_trace(dev, self._vfy_sample_trace_id, cq_id=0, blocking=False)
+
+    def _vfy_bucket_trace(self, bucket, inactive, sample_plan, read_logits=False):
+        """The trace of verify row bucket ``bucket``, or ValueError when the step needs more: a live user at or past
+        ``bucket`` (the bucket would leave it unverified, its ids stale), device draws without the bucket's sampler
+        trace, or logits to read (the logits traces gather the vocab shard that only the B-user trace writes)."""
+        traces = getattr(self, "_vfy_bucket_traces", None) or {}
+        if bucket not in traces:
+            raise ValueError(f"no verify row bucket of {bucket} users (captured: {sorted(traces)})")
+        if sample_plan is not None and bucket not in (getattr(self, "_vfy_bucket_sample_traces", None) or {}):
+            raise ValueError(f"the verify row bucket of {bucket} users has no sampler trace for the device sampler")
+        if read_logits:
+            raise ValueError("a verify row bucket makes no logits to read")
+        if inactive is None or not all(bool(x) for x in list(inactive)[bucket:]):
+            raise ValueError(f"the verify row bucket of {bucket} users leaves out a live user at or past row {bucket}")
+        return traces[bucket]
+
+    def _vfy_step_host(self, tokens, positions, rope_deltas, accept_rows=None):
+        """The verify step buffer's rows (spec_step) of B users x T tokens: ``tokens`` B lists of T ids, ``positions`` user
+        u's first verify slot (row u*T + j sits at positions[u] + j, which doubles as the decode SDPA's per-row cur_pos and
+        makes the hybrid verify causal), ``rope_deltas`` B ints (None: every row takes rope.rope_delta). Rows are
+        user-major, the row-major flatten of the B x T token lists."""
+        T, B = self._vfy_T, self._vfy_B
+        tok = torch.tensor([int(t) for row in tokens for t in row], dtype=torch.int32)
+        pos = self._vfy_row_positions(positions)
+        deltas = None if rope_deltas is None else [int(d) for d in rope_deltas for _ in range(T)]
+        ridx = rope_rows(pos, self.rope_row_deltas(B * T, deltas), self.rope_table_rows())
+        rows = [[0] * B for _ in range(VERIFY_STEP_ROWS)]
+        rows[VERIFY_TOKENS], rows[VERIFY_POSITIONS], rows[VERIFY_ROPE] = tok, pos, ridx
+        for row, values in (accept_rows or {}).items():
+            rows[row] = values
+        return pack_u32_rows(rows, width=pack_width(B * T))
+
+    def _stage_verify_selectors(self, mi_prev, B, rep):
+        """The deferred commit (see prepare_verify_trace): where each user's recurrence and conv window resume in the
+        model-owned ring. Two small host-built tensors, shared by every GDN layer."""
+        from models.demos.blackhole.qwen36.tt.gdn.tp import spec_conv_sel, spec_state_blk_idx
+
+        T = self._vfy_T
+        _h = ttnn.from_torch(
+            spec_state_blk_idx(mi_prev, B, self._vfy_Nv),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=None,
+            mesh_mapper=rep,
+        )
+        ttnn.copy_host_to_device_tensor(_h, self._vfy_state_idx)
+        _h = ttnn.from_torch(
+            spec_conv_sel(mi_prev, B, T, self._vfy_Kc),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=None,
+            mesh_mapper=rep,
+        )
+        ttnn.copy_host_to_device_tensor(_h, self._vfy_conv_sel)
+
+    def _forward_seed_bucket_tp(self, token_buf, kvpos, kvpt, cos, sin, n_users):
+        """``_forward_verify_bucket_tp`` at T = 1: the seed's device body, one row per user.
+
+        The same forward as the verify trace body, layer for layer, with two differences that T = 1
+        forces:
+          * GDN takes ``gdn_seed=True`` -> forward_seed_recurrent, which advances the durable state;
+            the ring and E_prev it would otherwise read do not exist yet (capture_verify_trace
+            allocates them after the seed).
+          * the rows are B different users, one candidate each, so the KV write is the ordinary
+            batched paged_update_cache (``alias_kv_write=False``): the per-row loop exists only
+            because a user's T candidates share a page table and collide on a cache tile.
+            ``spec_verify_mode`` is moot: spec_sdpa_enabled(1) is False, so the verify body would
+            take the legacy per-row SDPA call here too.
+
+        Everything else (decode-config norms, the per-row decode SDPA with per-row cur_pos, the final
+        norm + LM head + spec_feed_rows tail) is the verify body's. Runs eagerly and before any trace
+        capture, so every program it compiles is safe.
+
+        Returns (logits [1,1,B,vocab] replicated, feed [1,1,B,dim/tp] fractured).
+        """
+        x = self.embd(token_buf)
+        x = ttnn.reshape(x, (1, 1, n_users, x.shape[-1]))
+        x = ttnn.to_memory_config(x, ttnn.DRAM_MEMORY_CONFIG)
+        for layer in self.layers:
+            if layer.is_full_attention:
+                x_new = layer.forward(
+                    x,
+                    cos=cos,
+                    sin=sin,
+                    mode="decode",
+                    position_tensor=kvpos,
+                    page_table=kvpt,
+                    n_users=n_users,
+                )
+            else:
+                x_new = layer.forward(
+                    x,
+                    mode="prefill",
+                    chunk_size=self.args.gdn_chunk_size,
+                    valid_len=n_users,
+                    gdn_recurrent=True,
+                    gdn_seed=True,
+                    decode_cfg=True,
+                    n_users=n_users,
+                )
+            ttnn.deallocate(x)
+            x = x_new
+        return self._spec_tail(x)
+
+    def seed_spec_step(self, tokens, positions, page_tables):
+        """One eager verify-style forward over B users, T = 1: the spec loop's seed, and the only
+        place the base model runs outside the verify trace once a generation starts.
+
+        Consumes each user's first predicted token at its own absolute position and returns
+        (logits: torch [B, vocab] host, feed_rows: ttnn [1,1,B,dim/tp]). The inputs are staged
+        as capture_verify_trace stages the trace's, at one row per user instead of T:
+        tokens [1,B] uint32, cur_pos/KV slot [B] int32, page table [B,nb], per-row decode RoPE from
+        _rope_tp_cos_sin_decode_torch. The feed rows go through spec_feed_rows, so the drafter is
+        handed the tensor the verify's rows would have produced.
+
+        The seed is verify-style rather than a plain decode step because it writes the GDN state the
+        whole generation resumes from, and the decode path builds its conv differently from the
+        verify: a K-tap shift-register MAC versus the packed KDA conv over each user's [K, C] window
+        (gdn _kda_conv_packed). The two are not bit-equal, so a decode-formulated seed hands the loop
+        a state its own formulation would never have produced, and greedy near-ties fork off the
+        trajectory the verify would have taken.
+        """
+        assert self.num_devices > 1, "seed_spec_step is the TP path"
+        assert not self._ondev_argmax, "seed_spec_step reads gathered logits; on-device argmax is off on the spec path"
+        B = len(tokens)
+        assert B == self.args.max_batch_size, f"seed runs the full decode width ({self.args.max_batch_size}), got {B}"
+        assert len(positions) == B, "one position per user"
+        assert B <= ttnn.TILE_SIZE, f"the seed is one decode tile: {B} users"
+        assert self._paged_kv_caches is not None, "allocate_kv_caches first"
+        pt = _page_table_rows(page_tables)
+        assert pt.shape[0] == B, f"page_tables must have one row per user, got {tuple(pt.shape)}"
+
+        dev = self.device
+        rep = ttnn.ReplicateTensorToMesh(dev)
+        toks = torch.tensor([int(t) for t in tokens], dtype=torch.int32).reshape(1, B)
+        pos = torch.tensor([int(p) for p in positions], dtype=torch.int32)
+        token_buf = ttnn.from_torch(toks, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, mesh_mapper=rep)
+        # Absolute cache slot per row, doubling as the decode SDPA's cur_pos (the verify trace's positions at T = 1).
+        kvpos = ttnn.from_torch(pos, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, mesh_mapper=rep)
+        kvpt = ttnn.from_torch(pt, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, mesh_mapper=rep)
+        cos_t, sin_t = self._rope_tp_cos_sin_decode_torch(pos)
+        cos = ttnn.from_torch(cos_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, mesh_mapper=rep)
+        sin = ttnn.from_torch(sin_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, mesh_mapper=rep)
+
+        logits, feed = self._forward_seed_bucket_tp(token_buf, kvpos, kvpt, cos, sin, B)
+        # _lm_head all-gathers, so the logits are replicated across the TP mesh: read one replica
+        # instead of concatenating every rank (the idiom process_output_decode uses).
+        lt = ttnn.to_torch(ttnn.get_device_tensors(logits)[0]).reshape(-1, self.vocab_size)[:B].float()
+        ttnn.deallocate(logits)
+        for t in (token_buf, kvpos, kvpt, cos, sin):
+            ttnn.deallocate(t)
+        return lt, feed
+
+    def decode_step_paged(self, token_id, pos, page_table):
+        """One paged base decode at absolute ``pos`` (B=1), returning host logits + the pre-final-norm
+        hidden. Advances GDN (recurrent) + writes paged KV at ``pos``.
+
+        page_table : torch [1, num_blocks] identity table.
+        Returns (logits [vocab] host float, hidden [1,1,1,dim/tp] fractured device — the MTP seed).
+        """
+        from models.demos.blackhole.qwen36.tt.attention.rope_tp import rot_mats_decode
+
+        rep = ttnn.ReplicateTensorToMesh(self.device) if self.num_devices > 1 else None
+        mk = dict(mesh_mapper=rep) if rep is not None else {}
+        tok = ttnn.from_torch(
+            torch.tensor([[int(token_id)]], dtype=torch.int32), dtype=ttnn.uint32, device=self.device, **mk
+        )
+        cos, sin = rot_mats_decode(
+            self.device,
+            self.args.rope_head_dim,
+            self.args.max_seq_len,
+            self.args.rope_theta,
+            torch.tensor([pos + self.rope.rope_delta], dtype=torch.int32),
+        )
+        cur_pos_tt = ttnn.from_torch(torch.tensor([pos], dtype=torch.int32), dtype=ttnn.int32, device=self.device, **mk)
+        pt = ttnn.from_torch(page_table, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device)
+        logits, hidden = self._forward_decode(tok, cos, sin, cur_pos_tt, pt, return_hidden=True)
+        if self._ondev_argmax:
+            # _forward_decode returned the PRE-gather vocab-sharded logits; the ranks are different
+            # vocab slices, so they really do have to be concatenated to rebuild the full row.
+            lt = ttnn.to_torch(logits, mesh_composer=ttnn.ConcatMeshToTensor(self.device, dim=0))
+        else:
+            # _lm_head all-gathered: the logits are REPLICATED, so read one replica instead of
+            # pulling every rank back only to drop all but the first (process_output_decode's idiom).
+            lt = ttnn.to_torch(ttnn.get_device_tensors(logits)[0])
+        ttnn.deallocate(logits)
+        lt = lt.reshape(-1)[: self.vocab_size].float()
+        return lt, hidden
 
     def _forward_prefill_chunk(
         self, token_buf, cos_buf, sin_buf, chunk_start_idx_tensor, full_page_table, chunk_page_table
@@ -1004,12 +2477,26 @@ class Qwen36Model:
         return cos, sin
 
     def _forward_prefill_chunk_tp(
-        self, token_buf, cos_buf, sin_buf, chunk_start_idx_tensor, full_page_table, chunk_page_table
+        self,
+        token_buf,
+        cos_buf,
+        sin_buf,
+        chunk_start_idx_tensor,
+        full_page_table,
+        chunk_page_table,
+        seq_len=None,
+        gdn_capture_state=True,
+        gdn_carry_state=True,
+        sp=None,
     ):
         """TP trace-safe single-chunk prefill (replicated persistent buffers).
         Full chunk (valid_len==chunk_size); flexible SDPA via device chunk_start_idx.
-        Returns hidden [1,1,chunk_size,dim]."""
-        chunk_size = self._chunked_chunk_size
+        seq_len: tokens in token_buf (default _chunked_chunk_size); another size serves a prefill-only bucket.
+        gdn_capture_state=False skips the GDN decode-state (conv_states) refresh, for prefill-only traces.
+        gdn_carry_state=False: GDN layers start from zero state and drop their final state (prefill-only bucket traces).
+        sp: tt/sp.py SeqParallel; token_buf/cos/sin hold this row's seq_len tokens of a sequence split over mesh rows.
+        Returns hidden [1,1,seq_len,dim]."""
+        chunk_size = self._chunked_chunk_size if seq_len is None else seq_len
         x = self.embd(token_buf)
         x = ttnn.reshape(x, (1, 1, chunk_size, x.shape[-1]))
         x = ttnn.to_memory_config(x, ttnn.DRAM_MEMORY_CONFIG)
@@ -1027,43 +2514,74 @@ class Qwen36Model:
                     page_table=full_page_table,
                     chunk_page_table=chunk_page_table,
                     chunk_start_idx_tensor=chunk_start_idx_tensor,
+                    sp=sp,
                 )
             else:
                 # valid_len=None: no GDN mask; trace-safe static conv capture (matches valid_len==chunk_size).
-                x_new = layer.forward(x, mode="prefill", chunk_size=self.args.gdn_chunk_size, valid_len=None)
+                x_new = layer.forward(
+                    x,
+                    mode="prefill",
+                    chunk_size=self.args.gdn_chunk_size,
+                    valid_len=None,
+                    gdn_capture_state=gdn_capture_state,
+                    gdn_carry_state=gdn_carry_state,
+                    sp=sp,
+                )
             ttnn.deallocate(x)
             x = x_new
         return x
 
-    def capture_prefill_trace_chunked(
-        self, device, page_table, chunk_size=2048, warmup_masked_buckets=True, capture_chunk_trace=True
-    ):
+    def capture_prefill_trace_chunked(self, device, page_table, chunk_size=2048, warmup_masked_buckets=True):
         """Capture one chunk's all-layer prefill as a trace; replayed per chunk.
 
         Chunk-outer prefill stays under the 4 GiB trace limit at long context.
-        Flexible SDPA (runtime chunk_start) makes one trace serve all chunk positions.
+        Flexible SDPA (runtime chunk_start) makes one trace serve all chunk positions."""
+        self.prepare_prefill_trace_chunked(device, page_table, chunk_size, warmup_masked_buckets)
+        self.record_prefill_trace_chunked(device)
 
-        capture_chunk_trace=False warms the masked-bucket programs but skips parking the chunk trace.
-        The batched (B>1) vLLM path passes capture_chunk_trace=True with the PERSISTENT B=1 prefill
-        scratch bound (_bind_gdn_prefill_scratch), so the trace bakes that scratch's addresses and
-        long prompts replay the traced chunk path per user (prefill_paged_slots rebinds the scratch)."""
+    def prepare_prefill_trace_chunked(self, device, page_table, chunk_size=2048, warmup_masked_buckets=True):
+        """Allocate + compile everything the chunk trace needs. No-op if already prepared for these args."""
+        key = (chunk_size, tuple(page_table.shape), bool(warmup_masked_buckets))
+        if self._chunked_prepared_key == key:
+            return
+        if self._chunked_trace_id is not None:
+            ttnn.release_trace(device, self._chunked_trace_id)
+            self._chunked_trace_id = None
         if self.num_devices > 1:
-            return self._capture_prefill_trace_chunked_tp(
-                device,
-                page_table,
-                chunk_size=chunk_size,
-                warmup_masked_buckets=warmup_masked_buckets,
-                capture_chunk_trace=capture_chunk_trace,
+            self._prepare_prefill_trace_chunked_tp(device, page_table, chunk_size, warmup_masked_buckets)
+        else:
+            self._prepare_prefill_trace_chunked_single(device, page_table, chunk_size, warmup_masked_buckets)
+        self._chunked_prepared_key = key
+
+    def record_prefill_trace_chunked(self, device):
+        """Capture the chunk trace on prepare_prefill_trace_chunked's buffers; allocates nothing outside capture."""
+        assert self._chunked_prepared_key is not None, "Call prepare_prefill_trace_chunked first"
+        if self._chunked_trace_id is not None:
+            ttnn.release_trace(device, self._chunked_trace_id)
+            self._chunked_trace_id = None
+        tp = self.num_devices > 1
+        self._reset_gdn_state_for_new_sequence()
+        forward = self._forward_prefill_chunk_tp if tp else self._forward_prefill_chunk
+        # The trace output is read right after each replay, before any other trace can run.
+        with trace_allocation_tracker.corruptible_allocation_scope(device):
+            self._chunked_trace_id = ttnn.begin_trace_capture(device, cq_id=0)
+            self._chunked_trace_output = forward(
+                self._chunk_token_buf,
+                self._chunk_cos_buf,
+                self._chunk_sin_buf,
+                self._chunk_start_idx_tensor,
+                self._chunk_full_page_table_buf,
+                self._chunk_page_table_buf,
             )
-        assert self._deltanet_external_states is not None, "Call allocate_kv_caches first"
+            ttnn.end_trace_capture(device, self._chunked_trace_id, cq_id=0)
+        logger.info(f"Chunked prefill trace{' (TP)' if tp else ''} captured successfully!")
+
+    def _prepare_prefill_trace_chunked_single(self, device, page_table, chunk_size, warmup_masked_buckets):
+        assert self._paged_kv_caches is not None, "Call allocate_kv_caches first"
         assert chunk_size % 128 == 0, f"chunk_size {chunk_size} must be a multiple of 128"
         B = 1
         block_size = get_block_size(self._paged_kv_caches)
         blocks_per_chunk = chunk_size // block_size
-
-        if self._chunked_trace_id is not None:
-            ttnn.release_trace(device, self._chunked_trace_id)
-            self._chunked_trace_id = None
 
         self._chunked_chunk_size = chunk_size
 
@@ -1102,25 +2620,8 @@ class Qwen36Model:
             device=device,
         )
 
-        # Bind GDN to persistent external state; enable in-place carry across replays.
-        for layer, (ext_rec, ext_conv) in zip(
-            (l for l in self.layers if not l.is_full_attention), self._deltanet_external_states
-        ):
-            dn = layer.attention
-            dn.recurrent_state = ext_rec
-            dn.fused_conv_state = ext_conv
-            dn.conv_state_q = None
-            dn.conv_state_k = None
-            dn.conv_state_v = None
-            if dn.split_conv_state is not None:
-                for buf in dn.split_conv_state:
-                    ttnn.deallocate(buf)
-                dn.split_conv_state = None
-            dn._chunk_inplace_state = True
-        self._init_dn_zero_buffers()
-
         # Warmup outside trace: compile per-chunk programs.
-        self._reset_dn_state_inplace()
+        self._reset_gdn_state_for_new_sequence()
         warmup_out = self._forward_prefill_chunk(
             self._chunk_token_buf,
             self._chunk_cos_buf,
@@ -1136,36 +2637,18 @@ class Qwen36Model:
         # Dummy prefills dirty state/KV; reset below before capture.
         if warmup_masked_buckets:
             self.warmup_prefill_masked_buckets(page_table)
+        self._reset_gdn_state_for_new_sequence()
 
-        # Capture trace.
-        self._reset_dn_state_inplace()
-        self._chunked_trace_id = ttnn.begin_trace_capture(device, cq_id=0)
-        self._chunked_trace_output = self._forward_prefill_chunk(
-            self._chunk_token_buf,
-            self._chunk_cos_buf,
-            self._chunk_sin_buf,
-            self._chunk_start_idx_tensor,
-            self._chunk_full_page_table_buf,
-            self._chunk_page_table_buf,
-        )
-        ttnn.end_trace_capture(device, self._chunked_trace_id, cq_id=0)
-        logger.info("Chunked prefill trace captured successfully!")
+    def _prepare_prefill_trace_chunked_tp(self, device, page_table, chunk_size, warmup_masked_buckets):
+        """TP fork of _prepare_prefill_trace_chunked_single.
 
-    def _capture_prefill_trace_chunked_tp(
-        self, device, page_table, chunk_size=2048, warmup_masked_buckets=True, capture_chunk_trace=True
-    ):
-        """TP fork of capture_prefill_trace_chunked.
-
-        Replicated persistent buffers; rope_tp cos/sin; GDN uses _stable_state (not external buffers).
+        Replicated persistent buffers; rope_tp cos/sin; GDN uses its module-owned state.
         Trace replays _forward_prefill_chunk_tp."""
-        assert self._deltanet_external_states is not None, "Call allocate_kv_caches first"
+        assert self._paged_kv_caches is not None, "Call allocate_kv_caches first"
         assert chunk_size % 128 == 0, f"chunk_size {chunk_size} must be a multiple of 128"
         block_size = get_block_size(self._paged_kv_caches)
         blocks_per_chunk = chunk_size // block_size
 
-        if self._chunked_trace_id is not None:
-            ttnn.release_trace(device, self._chunked_trace_id)
-            self._chunked_trace_id = None
         self._chunked_chunk_size = chunk_size
 
         # Allocate the hidden-sharded vision-splice buffers BEFORE warmup so the fixed-shape
@@ -1224,29 +2707,7 @@ class Qwen36Model:
         # Warmup masked-bucket/tail programs outside trace (same GDN mode; avoids trace clobber).
         if warmup_masked_buckets:
             self.warmup_prefill_masked_buckets(page_table)
-
-        if not capture_chunk_trace:
-            # Batched (B>1) vLLM path: masked-bucket programs are warmed above; skip parking the
-            # chunk trace (it would bake the B=1 prefill scratch that is freed after warmup, and
-            # batched serving handles short prompts only). num_full==0 prompts never need it.
-            self._chunked_trace_id = None
-            self._reset_gdn_state_for_new_sequence()
-            logger.info("Masked-bucket prefill programs (TP) warmed; chunk trace skipped (batched path).")
-            return
-
-        # Capture trace.
         self._reset_gdn_state_for_new_sequence()
-        self._chunked_trace_id = ttnn.begin_trace_capture(device, cq_id=0)
-        self._chunked_trace_output = self._forward_prefill_chunk_tp(
-            self._chunk_token_buf,
-            self._chunk_cos_buf,
-            self._chunk_sin_buf,
-            self._chunk_start_idx_tensor,
-            self._chunk_full_page_table_buf,
-            self._chunk_page_table_buf,
-        )
-        ttnn.end_trace_capture(device, self._chunked_trace_id, cq_id=0)
-        logger.info("Chunked prefill trace (TP) captured successfully!")
 
     # ----------------------------------------------------------------------- #
     # Traced batched SHORT-prompt prefill (B=32 / ISL<=128)
@@ -1275,19 +2736,21 @@ class Qwen36Model:
                     dn.conv_states,
                     dn.conv_carry,
                     dn._zero_conv0,
-                    dn._stable_state,
+                    # _zero_rec is B-shaped like _zero_conv0 and travels with the binding: reset_state_inplace
+                    # copies it into rec_state, and a [B,...] zero over a [1,...] scratch (or the reverse) is a
+                    # hard shape TT_FATAL.
+                    dn._zero_rec,
                 )
             )
             # reset_state allocates against self.B, so set B=1 first.
             dn.B = 1
             dn.reset_state()  # builds rec_state [1,Nv,Dk,Dv], conv_states[*] [1,1,D], conv_carry, _zero_conv0
-            dn._stable_state = True  # in-place carry so the trace's baked addresses survive replays
         return prev
 
     def _restore_gdn_batched(self, prev):
         """Restore the batched [B,...] GDN bindings saved by _alloc_gdn_scratch_b1 and free
         the B=1 scratch, so decode reads the assembled batched state."""
-        for dn, B_b, rec_b, conv_b, carry_b, zero0_b, stable_b in prev:
+        for dn, B_b, rec_b, conv_b, carry_b, zero0_b, zerorec_b in prev:
             # Free the B=1 scratch allocated for the prefill trace.
             if dn.rec_state is not None:
                 ttnn.deallocate(dn.rec_state)
@@ -1297,13 +2760,15 @@ class Qwen36Model:
                 ttnn.deallocate(dn.conv_carry)
             if dn._zero_conv0 is not None:
                 ttnn.deallocate(dn._zero_conv0)
+            if dn._zero_rec is not None:
+                ttnn.deallocate(dn._zero_rec)
             # Rebind the batched decode buffers.
             dn.B = B_b
             dn.rec_state = rec_b
             dn.conv_states = conv_b
             dn.conv_carry = carry_b
             dn._zero_conv0 = zero0_b
-            dn._stable_state = stable_b
+            dn._zero_rec = zerorec_b
 
     def _ensure_gdn_prefill_scratch(self):
         """Allocate the PERSISTENT B=1 GDN prefill scratch once (idempotent).
@@ -1322,11 +2787,26 @@ class Qwen36Model:
             dn = layer.attention
             # reset_state allocates fresh B=1 buffers and assigns them WITHOUT freeing the current
             # (batched) ones, so save+restore the batched bindings and keep the scratch handles alive.
-            saved = (dn.B, dn.rec_state, dn.conv_states, dn.conv_carry, dn._zero_conv0, dn._stable_state)
+            # _zero_rec is saved and restored with the rest of the binding (see _alloc_gdn_scratch_b1).
+            saved = (
+                dn.B,
+                dn.rec_state,
+                dn.conv_states,
+                dn.conv_carry,
+                dn._zero_conv0,
+                dn._zero_rec,
+            )
             dn.B = 1
             dn.reset_state()  # builds rec_state [1,Nv,Dk,Dv], conv_states[*] [1,1,D], conv_carry, _zero_conv0
-            scratch.append((dn, dn.rec_state, dn.conv_states, dn.conv_carry, dn._zero_conv0))
-            dn.B, dn.rec_state, dn.conv_states, dn.conv_carry, dn._zero_conv0, dn._stable_state = saved
+            scratch.append((dn, dn.rec_state, dn.conv_states, dn.conv_carry, dn._zero_conv0, dn._zero_rec))
+            (
+                dn.B,
+                dn.rec_state,
+                dn.conv_states,
+                dn.conv_carry,
+                dn._zero_conv0,
+                dn._zero_rec,
+            ) = saved
         self._gdn_prefill_scratch = scratch
 
     def _bind_gdn_prefill_scratch(self):
@@ -1336,26 +2816,37 @@ class Qwen36Model:
         allocating a throwaway per call (so the chunk trace's baked addresses stay valid)."""
         self._ensure_gdn_prefill_scratch()
         prev = []
-        for dn, rec, conv, carry, zero0 in self._gdn_prefill_scratch:
-            prev.append((dn, dn.B, dn.rec_state, dn.conv_states, dn.conv_carry, dn._zero_conv0, dn._stable_state))
+        for dn, rec, conv, carry, zero0, zerorec in self._gdn_prefill_scratch:
+            prev.append(
+                (
+                    dn,
+                    dn.B,
+                    dn.rec_state,
+                    dn.conv_states,
+                    dn.conv_carry,
+                    dn._zero_conv0,
+                    dn._zero_rec,
+                )
+            )
             dn.B = 1
             dn.rec_state = rec
             dn.conv_states = conv
             dn.conv_carry = carry
             dn._zero_conv0 = zero0
-            dn._stable_state = True  # in-place carry so the trace's baked addresses survive replays
+            # The scratch's own [1,...] zero state: reset_state_inplace copies it into the bound rec_state.
+            dn._zero_rec = zerorec
         return prev
 
     def _unbind_gdn_prefill_scratch(self, prev):
         """Rebind the batched [B,...] decode buffers saved by _bind_gdn_prefill_scratch, WITHOUT freeing
         the persistent scratch (unlike _restore_gdn_batched, whose scratch is throwaway)."""
-        for dn, B_b, rec_b, conv_b, carry_b, zero0_b, stable_b in prev:
+        for dn, B_b, rec_b, conv_b, carry_b, zero0_b, zerorec_b in prev:
             dn.B = B_b
             dn.rec_state = rec_b
             dn.conv_states = conv_b
             dn.conv_carry = carry_b
             dn._zero_conv0 = zero0_b
-            dn._stable_state = stable_b
+            dn._zero_rec = zerorec_b
 
     def _snapshot_gdn_scratch(self):
         """Snapshot the B=1 GDN scratch (host torch) to restore around the throwaway capture run."""
@@ -1392,19 +2883,13 @@ class Qwen36Model:
                 ttnn.deallocate(cc)
 
     def capture_prefill_trace_bucket(self, device, page_table, bucket=128):
-        """Capture ONE B=1 full-bucket prefill trace (all-layer forward, valid_len=None) for
-        batched serving of prompts whose length is EXACTLY the bucket. GDN points at a B=1
-        scratch. Replay once per user via prefill_traced_bucket_batched.
-
-        Only full-bucket prompts are traced: valid_len cannot be masked inside a trace, so a
-        short prompt would pad through the GDN recurrence and corrupt the decode state. Callers
-        route actual_len < bucket prompts to eager prefill_paged_peruser.
-
-        Args:
-          device: mesh device.
-          page_table: torch.Tensor [1, bpu] int32 — one user's row (buffer width fixed across
-            replays; each replay DMAs a different user's row in).
-          bucket: fixed bucket length (128 for ISL==128; must be a multiple of 128).
+        """Capture ONE B=1 full-bucket prefill trace (all-layer forward, valid_len=None) for batched
+        serving of prompts whose length is EXACTLY the bucket. GDN points at a B=1 scratch. Replay
+        once per user via prefill_traced_bucket_batched. Only full-bucket prompts are traced:
+        valid_len cannot be masked inside a trace, so a short prompt would pad through the GDN
+        recurrence and corrupt decode state. Callers route actual_len < bucket to eager
+        prefill_paged_peruser. ``page_table`` torch [1, bpu] int32 — one user's row (buffer width
+        fixed; each replay DMAs a different user's row). ``bucket`` must be a multiple of 128.
         """
         assert self.num_devices > 1, "capture_prefill_trace_bucket is the TP (num_devices>1) path"
         assert self._paged_kv_caches is not None, "Call allocate_kv_caches first"
@@ -1548,16 +3033,15 @@ class Qwen36Model:
             self._gdn_batched_prev = None
 
     def prefill_traced_bucket_batched(self, token_ids_list, page_table, valid_lens=None):
-        """Traced batched short-prompt prefill: replay the captured B=1 full-bucket trace once
-        per user, stitching each replay's B=1 GDN state into row u of the batched [B,...] decode
-        buffer. Attention fills each user's physical blocks via the per-user page-table row
-        (batch_idx=0 baked into the trace). Returns a list of B device logits [1, 1, vocab].
-
-        CORRECTNESS CONTRACT: every user's actual_len MUST equal the captured bucket. The trace
-        runs valid_len=None (no GDN mask); for a short prompt padded to the bucket that would push
-        padding tokens through the GDN recurrence and corrupt the decode state. Short prompts must
-        be routed to eager prefill_paged_peruser. Asserts actual_len == bucket and never pads.
-        Call capture_prefill_trace_bucket first; release_prefill_trace_bucket before decode.
+        """Traced batched short-prompt prefill: replay the captured B=1 full-bucket trace once per
+        user, stitching each replay's B=1 GDN state into row u of the batched [B,...] decode buffer.
+        Attention fills each user's physical blocks via the per-user page-table row (batch_idx=0
+        baked into the trace). Returns a list of B device logits [1, 1, vocab]. Every user's
+        actual_len MUST equal the captured bucket: the trace runs valid_len=None (no GDN mask), so
+        a short prompt padded to the bucket would push padding through the GDN recurrence and
+        corrupt decode state. Short prompts go to eager prefill_paged_peruser. Asserts
+        actual_len == bucket and never pads. Call capture_prefill_trace_bucket first;
+        release_prefill_trace_bucket before decode.
         """
         assert self.num_devices > 1, "prefill_traced_bucket_batched is the TP (num_devices>1) path"
         assert getattr(self, "_bucket_trace_id", None) is not None, "Call capture_prefill_trace_bucket first"
@@ -1663,7 +3147,7 @@ class Qwen36Model:
                 self._restore_gdn_batched(self._gdn_batched_prev)
                 self._gdn_batched_prev = None
 
-        # Assemble the per-user states into row u in place (_stable_state path).
+        # Assemble the per-user states into row u in place.
         self._assemble_per_user_gdn(per_user_rec, per_user_conv)
 
         # Re-upload the per-user logits as stable device tensors after all allocations.
@@ -1672,7 +3156,7 @@ class Qwen36Model:
     def _assemble_per_user_gdn(self, per_user_rec, per_user_conv):
         """Stitch B per-user B=1 GDN states (host torch) into row u of the batched [B,...] decode
         buffers via assemble_batched_state. The batched GDN bindings MUST already be rebound (writes
-        in place under _stable_state). Shared by prefill_traced_bucket_batched/prefill_chunked_peruser.
+        in place). Shared by prefill_traced_bucket_batched/prefill_chunked_peruser.
 
         per_user_rec[u][li]:  host rec_state snapshot for user u, GDN layer li (mesh dim 0 = devices).
         per_user_conv[u][li]: list of K host conv_states snapshots for user u, GDN layer li.
@@ -1734,24 +3218,15 @@ class Qwen36Model:
 
     def prefill_paged_slots(self, token_ids_list, page_table, empty_slots, valid_lens=None):
         """vLLM continuous-batching TP prefill: prefill each new request into ITS decode slot.
-
-        The per-slot analogue of prefill_paged_peruser for online serving. Under vLLM a new
-        request is prefilled while the other decode slots are live, so each user's B=1 state must
-        land in row empty_slots[u] WITHOUT disturbing the others (GDN state is a fixed [B,...]
-        buffer indexed by slot, not paged). Mirrors prefill_traced_bucket_batched's machinery —
-        bind a B=1 GDN scratch, run the trace-safe pre-warmed masked-bucket prefill per user,
-        snapshot its B=1 state — but writes each snapshot into its slot via write_slot (preserving
-        the live rows) instead of assembling the whole batch. Attention fills each user's physical
-        blocks via its page-table row (the same blocks decode reads via the decode page table).
-
-        token_ids_list: list of N torch.Tensor [1, T_u].
-        page_table:     torch.Tensor [N, max_blocks] int32 — row u = request u's blocks.
-        empty_slots:    list of N ints — request u's persistent decode slot.
-        valid_lens:     optional list of N real token counts (defaults to each T_u).
-        Returns:        list of N host torch logits [1, 1, vocab_size] (one per request, in call order).
-
-        Call allocate_kv_caches(batch_size=B) + the batched warmup first. Any prompt length is served:
-        prefill_traced_chunked chunks long prompts via pre-warmed programs (no post-park compile).
+        Per-slot analogue of prefill_paged_peruser: a new request is prefilled while other decode
+        slots are live, so each user's B=1 state must land in row empty_slots[u] WITHOUT disturbing
+        the others (GDN is a fixed [B,...] buffer indexed by slot, not paged). Each request runs B=1 on
+        the persistent GDN scratch (pre-warmed masked bucket / chunk trace), then its state is cloned on
+        device and written into its slot with write_slot (preserving live rows) before the next request.
+        Attention fills each user's blocks via its page-table row. ``token_ids_list`` N [1,T_u];
+        ``page_table`` [N, max_blocks]; ``empty_slots`` N ints; ``valid_lens`` optional. Returns N host
+        torch logits [1,1,vocab] in call order. Call allocate_kv_caches(batch_size=B) + batched warmup
+        first; long prompts use prefill_traced_chunked via pre-warmed programs (no post-park compile).
         """
         assert self.num_devices > 1, "prefill_paged_slots is the TP (num_devices>1) path"
         N = len(token_ids_list)
@@ -1760,72 +3235,71 @@ class Qwen36Model:
         assert pt.shape[0] == N, "page_table must have one row per request"
         comp = ttnn.ConcatMeshToTensor(self.mesh_device, dim=0)
         dn_states = [layer.attention for layer in self.layers if not layer.is_full_attention]
+        dram = ttnn.DRAM_MEMORY_CONFIG
 
-        # Bind the persistent B=1 GDN prefill scratch: prefill runs B=1 and its per-sequence reset
-        # would otherwise zero the batched [B,...] decode buffer (clobbering the live rows). This is
-        # the SAME scratch whose addresses the chunk-prefill trace baked at warmup, so the traced
-        # long-prompt path replays correctly; short prompts use the masked bucket on the same scratch.
-        prev = self._bind_gdn_prefill_scratch()
         host_logits = []
-        per_user_rec = []
-        per_user_conv = []
-        try:
-            for u in range(N):
-                toks = token_ids_list[u]
-                assert toks.shape[0] == 1, f"request {u}: token_ids must be [1, T_u]"
-                actual = int(valid_lens[u]) if valid_lens is not None else toks.shape[1]
-                assert actual >= 1, f"request {u}: empty prompt (actual_len={actual})"
-                # Trace-safe prefill into the B=1 scratch: prefill_traced_chunked runs short prompts in
-                # one masked-bucket forward and chunks longer ones; GDN state carries + is snapshotted below.
+        for u in range(N):
+            toks = token_ids_list[u]
+            assert toks.shape[0] == 1, f"request {u}: token_ids must be [1, T_u]"
+            actual = int(valid_lens[u]) if valid_lens is not None else toks.shape[1]
+            assert actual >= 1, f"request {u}: empty prompt (actual_len={actual})"
+            # Bind the persistent B=1 GDN prefill scratch: prefill runs B=1 and its per-sequence reset
+            # would otherwise zero the batched [B,...] decode buffer (clobbering the live rows). This is
+            # the SAME scratch whose addresses the chunk-prefill trace baked at warmup, so the traced
+            # long-prompt path replays correctly; short prompts use the masked bucket on the same scratch.
+            prev = self._bind_gdn_prefill_scratch()
+            try:
+                # prefill_traced_chunked runs short prompts in one masked-bucket forward and chunks longer ones.
                 lg = self.prefill_traced_chunked(toks[:, :actual], pt[u : u + 1], actual_len=actual)
                 host_logits.append(
                     ttnn.to_torch(lg, mesh_composer=comp).reshape(-1, self.args.vocab_size)[:1].float().view(1, 1, -1)
                 )
                 ttnn.deallocate(lg)
-                # Snapshot this user's B=1 scratch state (host round trip — the next user's reset
-                # overwrites the scratch in place; see prefill_traced_bucket_batched for why not clone).
-                per_user_rec.append([ttnn.to_torch(dn.rec_state, mesh_composer=comp) for dn in dn_states])
-                per_user_conv.append(
-                    [[ttnn.to_torch(c, mesh_composer=comp) for c in dn.conv_states] for dn in dn_states]
-                )
-        finally:
-            # Always rebind the batched decode buffers (a mid-loop assert must not leave GDN on scratch).
-            # Does NOT free the scratch — it persists for the next request and keeps the trace valid.
-            self._unbind_gdn_prefill_scratch(prev)
-
-        # Write each user's snapshot into its decode slot, preserving the other live rows.
-        for u in range(N):
-            self._write_gdn_slot(int(empty_slots[u]), per_user_rec[u], per_user_conv[u])
+                # write_slot consumes these clones below, before the next request's chunk-trace replay
+                # could overwrite them (see prefill_traced_bucket_batched).
+                snap = [
+                    (
+                        ttnn.clone(dn.rec_state, memory_config=dram),
+                        [ttnn.clone(c, memory_config=dram) for c in dn.conv_states],
+                    )
+                    for dn in dn_states
+                ]
+            finally:
+                # Always rebind the batched decode buffers (a mid-call assert must not leave GDN on scratch).
+                # Does NOT free the scratch — it persists for the next request and keeps the trace valid.
+                self._unbind_gdn_prefill_scratch(prev)
+            for dn, (rec, convs) in zip(dn_states, snap):
+                dn.write_slot(int(empty_slots[u]), rec, convs)  # preserves the other live rows
         return host_logits
 
-    def _write_gdn_slot(self, slot, rec_snap, conv_snap):
-        """Upload one request's B=1 GDN state snapshot (host torch, per GDN layer) and write it
-        into decode `slot` of the batched buffers via TPGatedDeltaNet.write_slot (preserving the
-        other live rows). Shapes/mappers mirror _assemble_per_user_gdn (mesh dim 0 = devices).
-
-        rec_snap[li]:  host [num_devices, Nv, Dk, Dv]; conv_snap[li]: list of K host [num_devices, 1, D].
-        """
-        mapper = ttnn.ShardTensorToMesh(self.mesh_device, dim=0)
-        dn_layers = [layer.attention for layer in self.layers if not layer.is_full_attention]
-        for li, dn in enumerate(dn_layers):
-            rec = ttnn.from_torch(
-                rec_snap[li],
-                dtype=dn.rec_state.dtype,
-                layout=ttnn.TILE_LAYOUT,
-                device=self.mesh_device,
-                mesh_mapper=mapper,
-            )
-            convs = [
-                ttnn.from_torch(
-                    conv_snap[li][m],
-                    dtype=dn.conv_states[m].dtype,
-                    layout=ttnn.TILE_LAYOUT,
-                    device=self.mesh_device,
-                    mesh_mapper=mapper,
-                )
-                for m in range(dn.K)
+    def warmup_gdn_slot_ops(self):
+        """Compile the per-slot GDN state edits (write_slot per slot, remap_slots) before any trace is live."""
+        if self._gdn_slot_ops_warmed:
+            return
+        dn_states = [layer.attention for layer in self.layers if not layer.is_full_attention]
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        prev = self._bind_gdn_prefill_scratch()
+        try:
+            # The prefill paths' device copy: clone from the bound scratch, then write_slot.
+            dev_snaps = [
+                [
+                    (
+                        ttnn.clone(dn.rec_state, memory_config=dram),
+                        [ttnn.clone(c, memory_config=dram) for c in dn.conv_states],
+                    )
+                    for dn in dn_states
+                ]
+                for _ in range(self.args.max_batch_size)
             ]
-            dn.write_slot(slot, rec, convs)
+        finally:
+            self._unbind_gdn_prefill_scratch(prev)
+        for slot in range(self.args.max_batch_size):
+            for dn, (r, cs) in zip(dn_states, dev_snaps[slot]):
+                dn.write_slot(slot, r, cs)
+        # A full permutation touches every row, so one remap compiles every gather program.
+        self._remap_gdn_slots(list(range(self.args.max_batch_size))[::-1])
+        ttnn.synchronize_device(self.mesh_device)
+        self._gdn_slot_ops_warmed = True
 
     def _remap_gdn_slots(self, remap):
         """Apply a vLLM batch-condense slot_remap to every GDN layer's batched decode state
@@ -1836,24 +3310,38 @@ class Qwen36Model:
             if not layer.is_full_attention:
                 layer.attention.remap_slots(remap)
 
+    def set_gdn_fused_decode(self, enabled: bool) -> None:
+        """Select the GDN decode recurrence for EVERY GDN layer: the single fused device op
+        (``fused_recurrent_gated_delta_rule``) when ``enabled``, else the composite op chain.
+
+        Spec decode requires the fused op: the traced verify advances GDN with it, and decode must
+        use identical math or greedy near-ties flip between the two paths (acceptance measured
+        2.82 -> 2.00 / 3 when they disagreed at ~1e-5). The fused op is also faster per layer
+        (0.345 vs 0.541 ms eager) and closer to the FLA reference, but today it supports only the
+        full batch width (B == max_batch_size). This is the ONE place the switch flips: it is a
+        visible, model-scoped choice, never a side effect of building a SpeculativeDecoder, because
+        on a shared model it changes every later plain decode as well.
+        """
+        for layer in self.layers:
+            if not layer.is_full_attention:
+                layer.attention.use_fused_recurrent_decode = bool(enabled)
+
+    @property
+    def gdn_fused_decode(self) -> bool:
+        """True when every GDN layer decodes with the fused recurrent op (see set_gdn_fused_decode)."""
+        gdn = [layer.attention for layer in self.layers if not layer.is_full_attention]
+        return bool(gdn) and all(dn.use_fused_recurrent_decode for dn in gdn)
+
     def prefill_chunked_peruser(self, token_ids_list, page_table, valid_lens=None):
         """Batched per-user LONG-prefill (TP, eager). Runs the single-user chunk-outer path
         (prefill_traced_chunked) for each user into a B=1 GDN scratch, then stitches each user's
-        final GDN state into row u of the batched [B,...] decode buffers.
-
-        Handles ANY prompt length with exact valid_len masking (no last-token padding through the
-        GDN recurrence): short -> masked bucket; long -> chunk-outer + masked tail. The long-prompt
-        counterpart to prefill_traced_bucket_batched (full-bucket-only) and prefill_paged_peruser
-        (single-pass). Call allocate_kv_caches(batch_size=B) first.
-
-        token_ids_list: list of B torch.Tensor [1, T_u] (lengths may differ).
-        page_table:      torch.Tensor [B, max_blocks_per_seq] int32 — row u = user u's blocks.
-                         IMPORTANT: max_blocks_per_seq MUST be a multiple of 8. The chunked SDPA
-                         reads each row as a ROW_MAJOR int32 stick requiring stick_size
-                         (width * 4 bytes) % 32 == 0, i.e. width % 8 == 0. A misaligned width
-                         makes the SDPA read the wrong KV.
-        valid_lens:      optional list of B ints (real token counts); defaults to each T_u.
-        Returns:         list of B ttnn logits [1, 1, vocab] (replicated; at valid_len-1).
+        final GDN state into row u of the batched [B,...] decode buffers. Handles ANY prompt length
+        with exact valid_len masking (no last-token padding through GDN): short -> masked bucket;
+        long -> chunk-outer + masked tail. Long-prompt counterpart to prefill_traced_bucket_batched
+        (full-bucket-only) and prefill_paged_peruser (single-pass). Call allocate_kv_caches(batch_size=B)
+        first. ``token_ids_list`` B [1, T_u]; ``page_table`` [B, max_blocks_per_seq] — width MUST be
+        a multiple of 8 (chunked SDPA reads each row as a ROW_MAJOR int32 stick; stick_size
+        (width*4) % 32 == 0, else it reads the wrong KV). ``valid_lens`` optional. Returns B ttnn logits [1,1,vocab] (replicated; at valid_len-1).
         """
         assert self.num_devices > 1, "prefill_chunked_peruser is the TP (num_devices>1) path"
         assert self._paged_kv_caches is not None, "Call allocate_kv_caches first"
@@ -1922,7 +3410,7 @@ class Qwen36Model:
         """Eager final partial-chunk prefill (< chunk_size). GDN zero-pads to 128-multiple internally
         (not bucket padding). Returns hidden [1,T_tail_padded,hidden_size]."""
         T_tail = token_slice.shape[1]
-        block_size = 64
+        block_size = get_block_size(self._paged_kv_caches)
         tok = ttnn.from_torch(
             token_slice.to(torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device
         )
@@ -1967,7 +3455,15 @@ class Qwen36Model:
         return ((length + 127) // 128) * 128
 
     def _forward_prefill_chunk_masked(
-        self, token_buf, valid_len, chunk_start, page_table, bucket, flex_sdpa=True, vision_tokens=None
+        self,
+        token_buf,
+        valid_len,
+        chunk_start,
+        page_table,
+        bucket,
+        flex_sdpa=True,
+        vision_tokens=None,
+        checkpoint_len=None,
     ):
         """Single masked fixed-bucket prefill forward over `bucket` positions.
 
@@ -1975,8 +3471,17 @@ class Qwen36Model:
         Returns hidden [1,bucket,hidden] or [1,1,bucket,hidden] (TP)."""
         if self.num_devices > 1:
             return self._forward_prefill_chunk_masked_tp(
-                token_buf, valid_len, chunk_start, page_table, bucket, flex_sdpa=flex_sdpa, vision_tokens=vision_tokens
+                token_buf,
+                valid_len,
+                chunk_start,
+                page_table,
+                bucket,
+                flex_sdpa=flex_sdpa,
+                vision_tokens=vision_tokens,
+                checkpoint_len=checkpoint_len,
             )
+        if checkpoint_len:
+            raise ValueError("a prefill checkpoint inside a masked-bucket forward needs a TP mesh")
         block_size = get_block_size(self._paged_kv_caches)
         tok = ttnn.from_torch(
             token_buf.to(torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device
@@ -2024,60 +3529,101 @@ class Qwen36Model:
         return x
 
     def _forward_prefill_chunk_masked_tp(
-        self, token_buf, valid_len, chunk_start, page_table, bucket, flex_sdpa=True, vision_tokens=None
+        self,
+        token_buf,
+        valid_len,
+        chunk_start,
+        page_table,
+        bucket,
+        flex_sdpa=True,
+        vision_tokens=None,
+        full_chunk=False,
+        checkpoint_len=None,
+        inputs=None,
+        checkpoint=False,
     ):
         """TP (num_devices>1) masked fixed-bucket single-chunk prefill forward.
 
         flex_sdpa=True: flexible chunked SDPA (serving). flex_sdpa=False: host-int path (debug).
-        Fills K/V for real blocks only. Returns hidden [1,1,bucket,dim]."""
-        block_size = get_block_size(self._paged_kv_caches)
-        tok = ttnn.from_torch(
-            token_buf.to(torch.int32),
-            dtype=ttnn.uint32,
-            device=self.device,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(self.device),
-        )
+        Fills K/V for real blocks only. Returns hidden [1,1,bucket,dim].
+        checkpoint_len: every GDN layer also computes its state after the first checkpoint_len tokens
+        (TPGatedDeltaNet.prefill_checkpoint).
+        inputs: a _MaskedPrefillTrace. The forward then reads the inputs that a replay staged in its persistent tensors
+        instead of token_buf, valid_len, chunk_start, page_table and checkpoint_len, and makes no host write, so it can
+        be captured; ``checkpoint`` (a token count L, 0 for none) adds the trace's checkpoint after L tokens. The tensors
+        stay allocated."""
+        if inputs is not None:
+            tok, cos, sin, csi_tensor = inputs.tok, inputs.cos, inputs.sin, inputs.csi
+            full_pt, chunk_pt = inputs.full_pt, inputs.chunk_pt
+            # The device chunk start places the SDPA; the host int only sizes a page table narrower than full_pt.
+            chunk_start = 0
+            gdn = dict(
+                valid_len=None,
+                gdn_masks=inputs.masks,
+                gdn_checkpoint=inputs.checkpoints[checkpoint] if checkpoint else None,
+            )
+        else:
+            tok = ttnn.from_torch(
+                token_buf.to(torch.int32),
+                dtype=ttnn.uint32,
+                device=self.device,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.device),
+            )
         x = self.embd(tok)
         x = ttnn.reshape(x, (1, 1, bucket, x.shape[-1]))
         x = ttnn.to_memory_config(x, ttnn.DRAM_MEMORY_CONFIG)
-        ttnn.deallocate(tok)
+        if inputs is None:
+            ttnn.deallocate(tok)
         # Trace-safe vision splice (fixed-shape where over the hidden-sharded persistent buffers,
         # sliced to bucket; identity when the mask is zero). The caller stages the buffers
         # (prefill_masked_bucket -> _set_vision_merge). No-op until a trace is captured.
         x = self._apply_vision_merge(x, length=bucket)
-        # rope_tp cos/sin for absolute positions [chunk_start, chunk_start+bucket).
-        cos_t, sin_t = self._rope_tp_cos_sin_torch(chunk_start, bucket)
-        cos = ttnn.from_torch(
-            cos_t,
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=self.device,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(self.device),
-        )
-        sin = ttnn.from_torch(
-            sin_t,
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=self.device,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(self.device),
-        )
-        full_pt = ttnn.from_torch(page_table, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device)
-        blk0 = chunk_start // block_size
-        blkN = num_blocks_in_seq(chunk_start + valid_len, block_size)
-        chunk_pt = ttnn.from_torch(
-            page_table[:, blk0:blkN].contiguous(), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device
-        )
-        csi_tensor = (
-            ttnn.from_torch(
-                torch.tensor([chunk_start], dtype=torch.int32),
+        ck = None
+        if inputs is None:
+            block_size = get_block_size(self._paged_kv_caches)
+            # rope_tp cos/sin for absolute positions [chunk_start, chunk_start+bucket).
+            cos_t, sin_t = self._rope_tp_cos_sin_torch(chunk_start, bucket)
+            cos = ttnn.from_torch(
+                cos_t,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.device,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.device),
+            )
+            sin = ttnn.from_torch(
+                sin_t,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.device,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.device),
+            )
+            full_pt = ttnn.from_torch(page_table, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device)
+            blk0 = chunk_start // block_size
+            blkN = num_blocks_in_seq(chunk_start + valid_len, block_size)
+            chunk_pt = ttnn.from_torch(
+                page_table[:, blk0:blkN].contiguous(),
                 dtype=ttnn.int32,
                 layout=ttnn.ROW_MAJOR_LAYOUT,
                 device=self.device,
             )
-            if flex_sdpa
-            else None
-        )
-        for layer in self.layers:
+            csi_tensor = (
+                ttnn.from_torch(
+                    torch.tensor([chunk_start], dtype=torch.int32),
+                    dtype=ttnn.int32,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    device=self.device,
+                )
+                if flex_sdpa
+                else None
+            )
+            if checkpoint_len:
+                from models.demos.blackhole.qwen36.tt.gdn.tp import PrefillCheckpoint
+
+                ck = PrefillCheckpoint(self.device, bucket, checkpoint_len, self.args.gdn_conv_kernel_size)
+            # full_chunk: GDN takes the traced body's conv (KDA) so eager == traced
+            gdn = dict(valid_len=None if full_chunk else valid_len, gdn_checkpoint=ck)
+        _cap = getattr(self, "_capture_layer", None)
+        for _li, layer in enumerate(self.layers):
             if layer.is_full_attention:
                 x_new = layer.forward(
                     x,
@@ -2091,9 +3637,13 @@ class Qwen36Model:
                     valid_len=valid_len,  # unused by full attention
                 )
             else:
-                x_new = layer.forward(x, mode="prefill", chunk_size=self.args.gdn_chunk_size, valid_len=valid_len)
+                x_new = layer.forward(x, mode="prefill", chunk_size=self.args.gdn_chunk_size, **gdn)
             ttnn.deallocate(x)
             x = x_new
+            if _cap is not None and _li == _cap:  # debug: capture hidden after layer _cap
+                self._cap_chunk = ttnn.clone(x, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        if inputs is not None:
+            return x
         # Deallocate per-chunk inputs; only hidden survives (avoids OOM in eager 64k loop).
         ttnn.deallocate(cos)
         ttnn.deallocate(sin)
@@ -2101,6 +3651,8 @@ class Qwen36Model:
         ttnn.deallocate(chunk_pt)
         if csi_tensor is not None:
             ttnn.deallocate(csi_tensor)
+        if ck is not None:
+            ck.free()
         return x
 
     def prefill_masked_bucket(
@@ -2113,36 +3665,44 @@ class Qwen36Model:
         flex_sdpa=True,
         vision_tokens=None,
         vis_row_offset=0,
+        return_hidden=False,
+        stage_rope=True,
+        checkpoint_len=None,
     ):
         """Masked fixed-bucket prefill for a segment of `actual_len` real tokens.
 
-        Pads the segment up to a fixed bucket length, runs all layers ONCE, and masks the GDN
-        recurrent + conv state so they reflect exactly `actual_len` real tokens — numerically
-        equivalent to the eager exact-length path (prefill_paged) but using one of only a few
-        bucket-sized programs instead of compiling a fresh program per prompt length. That
-        bounded program set is what makes warmup able to compile every code path before a trace
-        is parked, so a short request can never trigger the compile-clobbers-trace hang.
-
-        `chunk_start` is the segment's absolute start position (0 for a from-scratch short
-        prompt; num_full*chunk_size for the tail of a long prompt — the carried GDN/KV state
-        must already be in place). `vis_row_offset` is the number of image-placeholder tokens
-        before this segment (so a tail that holds the bottom of a large image splices the right
-        slice of the packed vision rows). Returns ttnn.Tensor (host) [1, 1, vocab_size]: the
-        logit after position actual_len-1.
+        Pads to a fixed bucket, runs all layers ONCE, and masks GDN recurrent + conv state to exactly
+        `actual_len` real tokens — numerically equivalent to eager exact-length (prefill_paged) but
+        using one of a few bucket-sized programs, so warmup can compile every path before a trace is
+        parked (avoids the compile-clobbers-trace hang). ``return_hidden`` also returns per-position
+        pre-final-norm hidden [1,1,bucket,dim/tp] (MTP KV-warming; caller deallocates). ``chunk_start``
+        is the segment's absolute start (0 for a short prompt; num_full*chunk_size for a long tail —
+        carried GDN/KV must already be in place). ``vis_row_offset`` is image-placeholder tokens before this segment.
+        ``stage_rope`` False keeps the RoPE table the caller staged (prefill_traced_chunked, from the whole prompt).
+        ``checkpoint_len`` (TP): every GDN layer also computes its state after the segment's first checkpoint_len
+        tokens (TPGatedDeltaNet.prefill_checkpoint).
+        TP with a captured masked-bucket trace for the bucket (record_prefill_traces_masked): the forward and the
+        logits replay it with the same operations; a returned hidden is then the trace's output, which the caller
+        hands to _release_prefill_hidden instead of freeing it.
+        Returns host [1,1,vocab] logits at actual_len-1.
         """
         B_batch, _ = token_ids.shape
         assert B_batch == 1, "masked-bucket prefill is single-sequence"
         if bucket is None:
             bucket = self._mask_bucket_for(actual_len)
         assert 1 <= actual_len <= bucket, f"actual_len {actual_len} not in [1, {bucket}]"
+        traced = self._masked_prefill_trace(bucket, checkpoint_len) if flex_sdpa else None
 
         if chunk_start == 0:
-            # chunk_start==0: new sequence, re-zero GDN. chunk_start>0: tail, keep carried state.
-            self._reset_gdn_state_for_new_sequence()
+            # chunk_start==0: new sequence, re-zero GDN (a replay starts from zero state itself). chunk_start>0: tail,
+            # keep carried state.
+            if traced is None:
+                self._reset_gdn_state_for_new_sequence()
             # Stage the per-request RoPE for this segment (M-RoPE for multimodal, 1D for text).
             # Only at the sequence start; a carried tail (chunk_start>0) keeps the table the
             # long-prompt entry (prefill_traced_chunked) already staged.
-            self._build_request_rope(token_ids[:, :actual_len], vision_tokens)
+            if stage_rope:
+                self._build_request_rope(token_ids[:, :actual_len], vision_tokens)
 
         real = token_ids[:, :actual_len].to(torch.int32)
         if bucket > actual_len:
@@ -2157,13 +3717,30 @@ class Qwen36Model:
         # the where is the identity. No-op without buffers.
         self._set_vision_merge(token_buf, vision_tokens, vis_row_offset)
 
+        if traced is not None:
+            hidden, logits = self._replay_masked_trace(
+                traced, token_buf, page_table, actual_len, chunk_start, checkpoint_len
+            )
+            return (logits, hidden) if return_hidden else logits
+
         hidden = self._forward_prefill_chunk_masked(
-            token_buf, actual_len, chunk_start, page_table, bucket, flex_sdpa=flex_sdpa, vision_tokens=vision_tokens
+            token_buf,
+            actual_len,
+            chunk_start,
+            page_table,
+            bucket,
+            flex_sdpa=flex_sdpa,
+            vision_tokens=vision_tokens,
+            checkpoint_len=checkpoint_len,
         )
         ttnn.synchronize_device(self.device)
 
         if self.num_devices > 1:
-            return self._masked_bucket_logits_tp(hidden, actual_len, bucket)
+            logits = self._masked_bucket_logits_tp(hidden, actual_len, bucket)
+            if return_hidden:
+                return logits, hidden
+            ttnn.deallocate(hidden)
+            return logits
 
         # One-hot matmul for last row (fixed program per bucket; slice would recompile per length).
         sel = torch.zeros(1, 1, bucket, dtype=torch.float32)
@@ -2174,21 +3751,29 @@ class Qwen36Model:
         x_last = ttnn.to_memory_config(x_last, ttnn.DRAM_MEMORY_CONFIG)
         x_last = self.norm(x_last, mode=Mode.PREFILL)
         logits = self._lm_head(x_last)
+        if return_hidden:
+            return logits.cpu(), hidden
+        ttnn.deallocate(hidden)
         return logits.cpu()
 
-    def _masked_bucket_logits_tp(self, hidden, actual_len, bucket):
-        """TP: one-hot select row actual_len-1, norm, lm_head. Returns replicated [1,1,vocab]."""
-        sel = torch.zeros(1, 1, 1, bucket, dtype=torch.float32)
-        sel[0, 0, 0, actual_len - 1] = 1.0
-        sel_tt = ttnn.from_torch(
-            sel,
-            dtype=hidden.dtype,
-            layout=ttnn.TILE_LAYOUT,
-            device=self.device,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(self.device),
-        )
+    def _masked_bucket_logits_tp(self, hidden, actual_len, bucket, sel=None):
+        """TP: one-hot select row actual_len-1, norm, lm_head. Returns replicated [1,1,vocab].
+        sel: a device tensor holding that one-hot ([1,1,1,bucket], hidden's dtype) in place of actual_len (a captured
+        trace); the caller owns it."""
+        sel_tt = sel
+        if sel is None:
+            sel_host = torch.zeros(1, 1, 1, bucket, dtype=torch.float32)
+            sel_host[0, 0, 0, actual_len - 1] = 1.0
+            sel_tt = ttnn.from_torch(
+                sel_host,
+                dtype=hidden.dtype,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.device,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.device),
+            )
         x_last = ttnn.matmul(sel_tt, hidden)  # [1, 1, 1, dim]
-        ttnn.deallocate(sel_tt)
+        if sel is None:
+            ttnn.deallocate(sel_tt)
         x_last = ttnn.to_memory_config(x_last, ttnn.DRAM_MEMORY_CONFIG)
         x_last = self.norm(x_last, mode=Mode.PREFILL)
         logits = self._lm_head(x_last)
@@ -2197,15 +3782,13 @@ class Qwen36Model:
     def warmup_prefill_masked_buckets(self, page_table, buckets=None):
         """Compile every masked-bucket prefill program up front, so a request never compiles after
         a trace is parked (a post-park compile clobbers the trace -> second-request hang, #48536).
-
-        Two program kinds:
-          * bucket-keyed (SDPA / GDN mask / norm / MLP-or-MoE): one per (bucket, is_full). Warmed
-            by a dummy forward at each bucket, once masked (actual_len < bucket) and once full (==).
-          * fill-width-keyed (paged_fill_cache): hashes on the fill shape, so it recompiles per
-            fill width. Warmed directly by _warmup_paged_fill_widths (no full forward).
-
-        MUST run in GDN serving state, before any trace is parked (capture_prefill_trace_chunked
-        calls this just before begin_trace_capture). page_table must cover the largest bucket."""
+        Two program kinds: bucket-keyed (SDPA / GDN mask / norm / MLP-or-MoE), one per (bucket,
+        is_full), warmed by a dummy forward at each bucket once masked and once full; and
+        fill-width-keyed (paged_fill_cache), hashed on fill shape, warmed by
+        _warmup_paged_fill_widths (no full forward). MUST run in GDN serving state, before any
+        trace is parked (capture_prefill_trace_chunked calls this just before begin_trace_capture).
+        page_table must cover the largest bucket.
+        """
         if buckets is None:
             buckets = self._PREFILL_MASK_BUCKETS
         block_size = get_block_size(self._paged_kv_caches)
@@ -2223,7 +3806,20 @@ class Qwen36Model:
                 self.prefill_masked_bucket(toks, page_table, actual_len=actual_len, bucket=bucket)
         # Fill-width-keyed programs: warm every width directly (no full forward).
         self._warmup_paged_fill_widths(page_table, buckets, block_size)
+        if self.gdn_blocks is not None:
+            self._warmup_prefill_checkpoints(page_table, buckets, block_size)
         ttnn.synchronize_device(self.device)
+
+    def _warmup_prefill_checkpoints(self, page_table, buckets, block_size):
+        """Compile the extra GDN programs of a prefill checkpoint inside a masked-bucket forward
+        (TPGatedDeltaNet.forward_prefill ``checkpoint``) with one checkpointed forward per KV block boundary inside a
+        bucket: vLLM places checkpoints on block boundaries, and the forward splits its delta rule there, so the
+        programs key on the bucket and the checkpoint position. The GDN layers keep the last forward's checkpoint for
+        GdnBlockState.warmup, which compiles its block write."""
+        for bucket in sorted(buckets):
+            for length in range(block_size, bucket, block_size):
+                toks = torch.zeros(1, bucket, dtype=torch.int32)
+                self.prefill_masked_bucket(toks, page_table, actual_len=bucket, bucket=bucket, checkpoint_len=length)
 
     def _warmup_paged_fill_widths(self, page_table, buckets, block_size):
         """Warm the per-fill-width programs in TPAttention.forward_prefill_paged's KV-fill sub-path
@@ -2274,52 +3870,333 @@ class Qwen36Model:
                 ttnn.deallocate(pt)
             ttnn.deallocate(k_full)
 
-    def prefill_traced_chunked(self, token_ids, page_table, actual_len, vision_tokens=None):
-        """Prefill by replaying the captured per-chunk trace for each FULL 2048-token chunk,
-        then processing the final partial chunk eagerly with minimal padding.
+    # ----------------------------------------------------------------------- #
+    # Captured masked-bucket prefill
+    # ----------------------------------------------------------------------- #
+    # An eager masked-bucket forward dispatches every operation of all layers from the host, which costs more than the
+    # device time of a 2048-token forward at TP=8. One trace per bucket (and one more per KV block boundary inside the
+    # bucket, which also computes the prefill checkpoint at that boundary) serves every length, start position and
+    # page table: the operations are those of the eager masked forward, and what the eager forward builds on the host
+    # from those values (tokens, RoPE rows, page tables, the GDN masks and the logits row) is staged into persistent
+    # inputs before each replay. The trace starts by copying its
+    # initial GDN state (zeros or the workspace) from persistent buffers, so a new sequence costs no copies. K / V
+    # rows past the real blocks of the chunk page table go to the null block 0, which holds no request's data.
 
-        Only the real prompt (token_ids[:, :actual_len]) is processed; any bucket padding in
-        token_ids is ignored. Full chunks (num_full = actual_len // chunk_size) are replayed
-        from the trace; the remaining tail (< chunk_size tokens) is run eagerly so the GDN
-        kernel zero-pads it to the next multiple of 128 (matching the non-traced path) instead
-        of repeating the bucket padding through the recurrence — which corrupts the decode
-        state at long context. actual_len is the real prompt length; the next-token logit is
-        extracted at actual_len-1. Returns ttnn.Tensor (host) [1, 1, vocab_size].
+    def _gdn_layers(self):
+        return [layer.attention for layer in self.layers if not layer.is_full_attention]
 
-        vision_tokens (multimodal) are spliced trace-safely: the captured forward runs a
-        FIXED-shape ttnn.where(mask, vision, text) over persistent buffers (_vis_buf /
-        _vis_mask_buf) that this method stages per chunk via copy_host_to_device — no program
-        compiles at request time, so the parked trace is never clobbered. Each chunk (and the tail)
-        splices its own slice of the packed vision rows (vis_row_offset = image tokens before the
-        chunk), so a large image whose placeholders span multiple chunks is handled; a segment with
-        no image tokens clears the mask (the where becomes the identity). Works on both single
-        device (3D buffers) and TP (4D hidden-sharded buffers; the vision rows are gathered to full
-        hidden on host in _set_vision_merge, placed along seq, then re-sharded — see
-        _alloc_vision_merge_buffers).
+    def _gdn_workspace(self):
+        return tuple(t for dn in self._gdn_layers() for t in (dn.rec_state, dn.conv_carry))
+
+    def _log_trace_region(self, label):
+        """Log the bytes of the trace region in use; never raises."""
+        try:
+            view = ttnn.get_memory_view(self.mesh_device, ttnn.BufferType.TRACE)
+            used = int(view.total_bytes_allocated_per_bank) * int(view.num_banks)
+            cap = int(view.total_bytes_per_bank) * int(view.num_banks)
+        except Exception as e:  # noqa: BLE001 - a log line only
+            logger.info(f"Trace region use after {label}: unavailable ({e})")
+            return
+        logger.info(f"Trace region use after {label}: {used / 2**20:.1f} of {cap / 2**20:.0f} MiB")
+
+    def prepare_prefill_traces_masked(self):
+        """Allocate the persistent inputs of the captured masked-bucket prefill of every bucket in
+        _PREFILL_MASK_BUCKETS, and the GDN layers' trace buffers, and compile every program of the traced forward by
+        running it eagerly on them. record_prefill_traces_masked captures the traces. TP, after
+        prepare_prefill_trace_chunked (the traces use its page-table width and vision-splice buffers) and before any
+        trace capture, with the batch-1 GDN workspace bound as prefills run. Idempotent."""
+        from models.demos.blackhole.qwen36.tt.gdn.tp import PrefillCheckpoint, PrefillMasks
+
+        if self._masked_traces:
+            return
+        if self.num_devices < 2 or self._chunked_prepared_key is None:
+            raise ValueError("the masked-bucket prefill traces need a TP mesh and prepare_prefill_trace_chunked first")
+        device = self.device
+        block_size = get_block_size(self._paged_kv_caches)
+        kconv = self.args.gdn_conv_kernel_size
+        buf_blocks = int(self._chunk_full_page_table_buf.shape[-1])
+        buckets = sorted(self._PREFILL_MASK_BUCKETS)
+        if self._vis_buf is None:
+            self._alloc_vision_merge_buffers(device, self.prefill_chunk_size)
+        for dn in self._gdn_layers():
+            dn.alloc_prefill_trace_buffers(checkpoint=buckets[-1] > block_size)
+        rep = ttnn.ReplicateTensorToMesh(device)
+
+        def up(t, dtype, layout):
+            return ttnn.from_torch(t, dtype=dtype, layout=layout, device=device, mesh_mapper=rep)
+
+        traces = {}
+        for b in buckets:
+            tr = _MaskedPrefillTrace(b, -(-b // block_size))
+            tr.tok = up(torch.zeros(1, b, dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+            cos_t, sin_t = self._rope_tp_cos_sin_torch(0, b)
+            tr.cos = up(cos_t, ttnn.bfloat16, ttnn.TILE_LAYOUT)
+            tr.sin = up(sin_t, ttnn.bfloat16, ttnn.TILE_LAYOUT)
+            tr.csi = up(torch.zeros(1, dtype=torch.int32), ttnn.int32, ttnn.ROW_MAJOR_LAYOUT)
+            tr.full_pt = up(torch.zeros(1, buf_blocks, dtype=torch.int32), ttnn.int32, ttnn.ROW_MAJOR_LAYOUT)
+            tr.chunk_pt = up(torch.zeros(1, tr.blocks, dtype=torch.int32), ttnn.int32, ttnn.ROW_MAJOR_LAYOUT)
+            tr.masks = PrefillMasks(device, b, kconv)
+            for length in range(block_size, b, block_size):  # vLLM's checkpoints are on block boundaries
+                tr.checkpoints[length] = PrefillCheckpoint.buffers(device, b, kconv, length)
+            traces[b] = tr
+        # The logits row selector has the hidden's dtype, as _masked_bucket_logits_tp builds it.
+        hidden = self._forward_prefill_chunk_masked_tp(None, None, 0, None, buckets[0], inputs=traces[buckets[0]])
+        for tr in traces.values():
+            tr.sel_dtype = hidden.dtype
+            tr.sel = up(torch.zeros(1, 1, 1, tr.bucket, dtype=torch.float32), hidden.dtype, ttnn.TILE_LAYOUT)
+        ttnn.deallocate(hidden)
+        # Each variant twice: a capture must find every program compiled and every lazily allocated buffer allocated.
+        # The eager operations around a replay (staging the initial state, copying the logits out) compile here too.
+        for dn in self._gdn_layers():
+            dn.stage_prefill_init(carry=True)
+            dn.stage_prefill_init(carry=False)
+        for tr in traces.values():
+            for checkpoint in tr.variants():
+                for _ in range(2):
+                    hidden, logits = self._masked_trace_body(tr, checkpoint)
+                    ttnn.deallocate(ttnn.clone(logits))
+                    ttnn.deallocate(hidden)
+                    ttnn.deallocate(logits)
+        ttnn.synchronize_device(device)
+        self._reset_gdn_state_for_new_sequence()
+        self._masked_traces = traces
+        self._masked_trace_gdn = self._gdn_workspace()
+        logger.info(
+            f"Masked-bucket prefill traces prepared: buckets {buckets}, with a prefill checkpoint after "
+            f"{ {b: sorted(traces[b].checkpoints) for b in buckets if traces[b].checkpoints} } tokens"
+        )
+
+    def record_prefill_traces_masked(self):
+        """Capture the traces that prepare_prefill_traces_masked prepared. Allocates only the trace outputs, which a
+        replay's caller reads before the next replay. Idempotent."""
+        if not self._masked_traces:
+            raise ValueError("call prepare_prefill_traces_masked first")
+        if self._masked_traces_recorded:
+            return
+        device = self.device
+        with trace_allocation_tracker.corruptible_allocation_scope(device):
+            for tr in self._masked_traces.values():
+                for checkpoint in tr.variants():
+                    tid = ttnn.begin_trace_capture(device, cq_id=0)
+                    tr.outputs[checkpoint] = self._masked_trace_body(tr, checkpoint)
+                    ttnn.end_trace_capture(device, tid, cq_id=0)
+                    tr.trace_ids[checkpoint] = tid
+        self._reset_gdn_state_for_new_sequence()
+        self._masked_traces_recorded = True
+        self._log_trace_region("the masked-bucket prefill traces")
+
+    def release_prefill_traces_masked(self):
+        """Release the masked-bucket prefill traces, their inputs and outputs, and the GDN layers' trace buffers; later
+        masked-bucket prefills run eagerly."""
+        if not getattr(self, "_masked_traces", None):
+            return
+        ttnn.synchronize_device(self.device)
+        self._masked_trace_refs = []
+        for tr in self._masked_traces.values():
+            for tid in tr.trace_ids.values():
+                ttnn.release_trace(self.device, tid)
+            tr.free()
+        for dn in self._gdn_layers():
+            dn.free_prefill_trace_buffers()
+        self._masked_traces = {}
+        self._masked_traces_recorded = False
+        self._masked_trace_gdn = None
+
+    def _masked_trace_body(self, tr, checkpoint):
+        """The captured forward and logits of tr; returns (hidden, logits)."""
+        for dn in self._gdn_layers():
+            dn.load_prefill_init()
+        hidden = self._forward_prefill_chunk_masked_tp(None, None, 0, None, tr.bucket, inputs=tr, checkpoint=checkpoint)
+        return hidden, self._masked_bucket_logits_tp(hidden, None, tr.bucket, sel=tr.sel)
+
+    def _masked_prefill_trace(self, bucket, checkpoint_len):
+        """The _MaskedPrefillTrace that serves a masked-bucket prefill of ``bucket`` with or without a checkpoint, or
+        None (eager): no trace captured for it, a debug layer capture, or a GDN workspace other than the one the
+        traces read (the batched prefill scratch)."""
+        if not getattr(self, "_masked_traces_recorded", False):
+            return None
+        tr = self._masked_traces.get(bucket)
+        if tr is None or int(checkpoint_len or 0) not in tr.trace_ids:
+            return None
+        if getattr(self, "_capture_layer", None) is not None:
+            return None
+        if any(a is not b for a, b in zip(self._gdn_workspace(), self._masked_trace_gdn, strict=True)):
+            return None
+        return tr
+
+    def _replay_masked_trace(self, tr, token_buf, page_table, actual_len, chunk_start, checkpoint_len):
+        """Stage tr's inputs for ``actual_len`` real tokens of token_buf from ``chunk_start`` (a new sequence at 0,
+        otherwise continuing from the GDN workspace) and replay it. The caller has staged the RoPE table and the
+        vision-splice buffers. Returns (hidden: the trace's output, logits: a copy the caller frees)."""
+        from models.demos.blackhole.qwen36.tt.gdn.tp import PrefillMasks
+
+        bucket, kconv = tr.bucket, self.args.gdn_conv_kernel_size
+        block_size = get_block_size(self._paged_kv_caches)
+        if chunk_start % block_size:
+            raise ValueError(f"a masked-bucket prefill from {chunk_start} starts inside a {block_size}-token KV block")
+        variant = int(checkpoint_len or 0)
+        if variant >= actual_len:
+            raise ValueError(f"a prefill checkpoint after {variant} tokens needs a prefill of more than {actual_len}")
+        # The eager forward fills the real blocks [blk0, blkN) only; the trace fills tr.blocks blocks, the rest in
+        # the null block 0.
+        width = int(tr.full_pt.shape[-1])
+        blk0 = chunk_start // block_size
+        blkN = num_blocks_in_seq(chunk_start + actual_len, block_size)
+        row = page_table[:1].to(torch.int32)
+        if row.shape[1] < blkN:
+            raise ValueError(f"a page table of {row.shape[1]} blocks does not hold the prefill's {blkN} blocks")
+        pad = max(width, blk0 + tr.blocks) - row.shape[1]
+        if pad > 0:
+            row = torch.cat([row, torch.zeros(1, pad, dtype=torch.int32)], dim=1)
+        chunk_row = row[:, blk0 : blk0 + tr.blocks].clone()
+        chunk_row[:, blkN - blk0 :] = 0
+
+        if self._masked_trace_refs and not getattr(self, "_masked_trace_hold", False):
+            # The previous replay's input copies may still read their host tensors.
+            ttnn.synchronize_device(self.device)
+            self._masked_trace_refs = []
+        for dn in self._gdn_layers():
+            dn.stage_prefill_init(carry=chunk_start > 0)
+
+        rep = ttnn.ReplicateTensorToMesh(self.device)
+        refs = self._masked_trace_refs
+
+        def stage(t, dtype, layout, buf):
+            host = ttnn.from_torch(t, dtype=dtype, layout=layout, device=None, mesh_mapper=rep)
+            ttnn.copy_host_to_device_tensor(host, buf)
+            refs.append(host)
+
+        rm, tile = ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT
+        stage(token_buf.to(torch.int32), ttnn.uint32, rm, tr.tok)
+        cos_t, sin_t = self._rope_tp_cos_sin_torch(chunk_start, bucket)
+        stage(cos_t, ttnn.bfloat16, tile, tr.cos)
+        stage(sin_t, ttnn.bfloat16, tile, tr.sin)
+        stage(torch.tensor([chunk_start], dtype=torch.int32), ttnn.int32, rm, tr.csi)
+        stage(row[:, :width].contiguous(), ttnn.int32, rm, tr.full_pt)
+        stage(chunk_row, ttnn.int32, rm, tr.chunk_pt)
+        for t, buf, dtype in zip(
+            PrefillMasks.host_tensors(bucket, actual_len, kconv),
+            (tr.masks.conv_select, tr.masks.gate_mask, tr.masks.qkv_mask),
+            PrefillMasks.dtypes(),
+        ):
+            stage(t, dtype, tile, buf)
+        sel = torch.zeros(1, 1, 1, bucket, dtype=torch.float32)
+        sel[0, 0, 0, actual_len - 1] = 1.0
+        stage(sel, tr.sel_dtype, tile, tr.sel)
+        if not getattr(self, "_masked_trace_logged", False):
+            self._masked_trace_logged = True
+            logger.info(f"Masked-bucket prefill trace replay active (first: bucket {bucket}, checkpoint {variant})")
+        ttnn.execute_trace(self.device, tr.trace_ids[variant], cq_id=0, blocking=False)
+        for dn in self._gdn_layers():
+            dn.note_traced_prefill(bool(variant))
+        hidden, logits = tr.outputs[variant]
+        return hidden, ttnn.clone(logits)
+
+    def hold_masked_trace_inputs(self, hold):
+        """``hold`` True: a masked-bucket trace replay restages its trace's inputs without first waiting for the
+        device, so that the rows of a prefill step enqueue back to back; the device still runs every copy after the
+        replays before it (one command queue). The host tensors of every replay's input copies are kept until
+        release_masked_trace_inputs. False: a replay waits again before it restages (kept tensors stay kept)."""
+        self._masked_trace_hold = bool(hold)
+
+    def release_masked_trace_inputs(self):
+        """Free the host tensors of the replays' input copies. Only after a wait for the device past the last
+        masked-bucket replay enqueued before this call."""
+        self._masked_trace_refs = []
+
+    def _release_prefill_hidden(self, hidden):
+        """Free a hidden from prefill_masked_bucket(return_hidden=True), unless it is a captured trace's output."""
+        for tr in self._masked_traces.values() if getattr(self, "_masked_traces", None) else ():
+            if any(hidden is out[0] for out in tr.outputs.values()):
+                return
+        ttnn.deallocate(hidden)
+
+    @property
+    def prefill_chunk_size(self):
+        """Tokens per chunk of prefill_traced_chunked: the captured chunk trace's size, 2048 before a capture."""
+        return self._chunked_chunk_size or 2048
+
+    def prefill_traced_chunked(
+        self,
+        token_ids,
+        page_table,
+        actual_len,
+        vision_tokens=None,
+        on_chunk=None,
+        start_pos=0,
+        rope_token_ids=None,
+        checkpoint_pos=0,
+    ):
+        """Prefill by replaying the captured per-chunk trace for each FULL 2048-token chunk, then
+        processing the final partial chunk as one masked-bucket forward (prefill_masked_bucket: a
+        captured trace per bucket when record_prefill_traces_masked ran, else eager). Only the real prompt
+        (token_ids[:, :actual_len]) is processed. The tail (< chunk_size) masks the GDN state to its real
+        tokens instead of repeating bucket padding through the recurrence (which
+        corrupts decode state at long context). Next-token logit is at actual_len-1; returns host
+        [1,1,vocab]. vision_tokens splice trace-safely: captured forward runs a FIXED-shape
+        ttnn.where(mask, vision, text) over persistent buffers staged per chunk via copy_host_to_device
+        (no request-time compiles). Each chunk/tail splices its packed-vision slice (vis_row_offset =
+        image tokens before it); no image tokens -> identity mask. Works on single device (3D) and TP (4D hidden-sharded; see _set_vision_merge / _alloc_vision_merge_buffers).
+
+        ``on_chunk(hidden, chunk_start, valid_len)`` (TP traced only; same contract as prefill_for_spec):
+        called per full chunk right after its replay is enqueued, then for the tail / short prompt.
+        hidden is the pre-final-norm [1,1,2048,dim/tp]; on_chunk must NOT free it (it is the trace's
+        persistent output), and must enqueue its reads before returning (the next replay overwrites it).
+
+        ``start_pos > 0`` (TP) continues a prefill: it computes tokens [start_pos, actual_len) from the GDN state that
+        the batch-1 workspace (rec_state, conv_carry) already holds, attending over the KV cache that the page table
+        holds for [0, start_pos). token_ids still starts at position 0. start_pos must be a multiple of the KV block
+        size: paged_fill_cache writes a chunk from the first row of its first block. A multimodal continuation splices
+        the vision rows of its own image tokens, which the vision rows of the image tokens before start_pos precede.
+
+        ``rope_token_ids`` (default token_ids[:, :actual_len]) are the tokens the request's RoPE table is built from:
+        the M-RoPE positions of an image need all of the image's tokens, so a multimodal prefill that runs in segments
+        passes the whole prompt for each segment, including one that ends inside an image.
+
+        ``checkpoint_pos > 0`` (TP): every GDN layer also computes its state after checkpoint_pos tokens
+        (TPGatedDeltaNet.prefill_checkpoint) in the masked-bucket forward of the prefill's last chunk, which must
+        contain it. When that last chunk is a full one, it runs as a masked-bucket forward instead of a chunk-trace
+        replay.
         """
         # Default to the standard 2048-token chunk when no trace is captured (e.g. the TP MVP,
         # which serves <=2048 prompts entirely via the masked bucket below and so needs no chunk
         # trace). The chunk trace is only required once there is at least one full chunk to replay.
-        chunk_size = self._chunked_chunk_size or 2048
+        chunk_size = self.prefill_chunk_size
+        vision_tokens = self.vision_rows_host(vision_tokens)  # before the first replay (see vision_rows_host)
         B, T = token_ids.shape
-        assert 1 <= actual_len <= T, f"actual_len {actual_len} not in [1, {T}]"
+        assert 0 <= start_pos < actual_len <= T, f"need 0 <= start_pos {start_pos} < actual_len {actual_len} <= {T}"
         block_size = get_block_size(self._paged_kv_caches)
+        if start_pos:
+            assert self.num_devices > 1, "a prefill continues at start_pos > 0 only on the TP path"
+            assert start_pos % block_size == 0, f"start_pos {start_pos} is not on a {block_size}-token KV block"
         blocks_per_chunk = chunk_size // block_size
-        num_full = actual_len // chunk_size
-        tail_real = actual_len - num_full * chunk_size
+        num_full = (actual_len - start_pos) // chunk_size
+        tail_real = actual_len - start_pos - num_full * chunk_size
+        checkpoint_len = None
+        if checkpoint_pos:
+            if self.num_devices < 2:
+                raise ValueError("a prefill checkpoint inside the forward needs a TP mesh")
+            if tail_real == 0:
+                num_full, tail_real = num_full - 1, chunk_size
+            tail_start = actual_len - tail_real
+            if not tail_start < checkpoint_pos < actual_len:
+                raise ValueError(
+                    f"prefill checkpoint after {checkpoint_pos} tokens is not inside the last chunk "
+                    f"[{tail_start}, {actual_len}) of a prefill from {start_pos}"
+                )
+            checkpoint_len = checkpoint_pos - tail_start
         assert (
             num_full == 0 or self.num_devices > 1 or self._chunked_trace_id is not None
         ), "Call capture_prefill_trace_chunked first"
 
         # Stage the per-request RoPE once for the whole prompt (M-RoPE for multimodal, 1D for text).
         # The chunk-replay loops + the masked tail then slice this sequence-indexed table by chunk
-        # position, and decode offsets by the stored rope_delta. (The num_full==0 short path below
-        # re-stages it inside prefill_masked_bucket; that is idempotent.)
-        self._build_request_rope(token_ids[:, :actual_len], vision_tokens)
+        # position, and decode offsets by the stored rope_delta.
+        self._build_request_rope(token_ids[:, :actual_len] if rope_token_ids is None else rope_token_ids, vision_tokens)
 
         # Short prompt (no full chunks): route the whole prompt through the SAME masked
         # fixed-bucket path the long-prompt tail uses. chunk_start=0 makes prefill_masked_bucket
-        # do the sequence-start GDN reset and run one masked forward — there is no trace to replay,
+        # start from zero GDN state and run one masked forward; there is no chunk to replay,
         # so the chunk-input plumbing below is skipped. This is the single bucketed+masked path
         # shared by short prompts and the long-prompt tail; prefill_dispatch routes every traced
         # prefill here so the short/long seam is defined once.
@@ -2343,15 +4220,40 @@ class Qwen36Model:
                     )
                 elif page_table.shape[1] > buf_blocks:
                     page_table = page_table[:, :buf_blocks]
-            return self.prefill_masked_bucket(
-                token_ids[:, :actual_len], page_table, actual_len=actual_len, chunk_start=0, vision_tokens=vision_tokens
+            short = dict(
+                actual_len=tail_real,
+                chunk_start=start_pos,
+                vision_tokens=vision_tokens,
+                vis_row_offset=self._vis_row_offset_for(token_ids, start_pos),
+                stage_rope=False,
+                checkpoint_len=checkpoint_len,
             )
+            if on_chunk is not None:
+                logits, hidden = self.prefill_masked_bucket(
+                    token_ids[:, start_pos:actual_len], page_table, return_hidden=True, **short
+                )
+                on_chunk(hidden, start_pos, tail_real)
+                self._release_prefill_hidden(hidden)
+                return logits
+            return self.prefill_masked_bucket(token_ids[:, start_pos:actual_len], page_table, **short)
 
+        assert on_chunk is None or (
+            self.num_devices > 1 and self._chunked_trace_id is not None
+        ), "on_chunk needs the TP traced chunk path"
         if self.num_devices > 1:
             # TP long prompt: traced replay preferred; eager masked-bucket fallback if no trace.
             if self._chunked_trace_id is not None:
                 return self._prefill_traced_chunked_tp(
-                    token_ids, page_table, actual_len, num_full, chunk_size, tail_real, vision_tokens=vision_tokens
+                    token_ids,
+                    page_table,
+                    actual_len,
+                    num_full,
+                    chunk_size,
+                    tail_real,
+                    vision_tokens=vision_tokens,
+                    on_chunk=on_chunk,
+                    start_pos=start_pos,
+                    checkpoint_len=checkpoint_len,
                 )
             # Eager fallback: flexible qk=64 SDPA matches traced path.
             return self._prefill_chunked_eager_tp(
@@ -2363,6 +4265,8 @@ class Qwen36Model:
                 tail_real,
                 flex_sdpa=True,
                 vision_tokens=vision_tokens,
+                start_pos=start_pos,
+                checkpoint_len=checkpoint_len,
             )
 
         # Re-zero GDN once; carries across replays + masked tail (chunk_start>0 skips reset).
@@ -2456,15 +4360,26 @@ class Qwen36Model:
         return logits.cpu()
 
     def _prefill_chunked_eager_tp(
-        self, token_ids, page_table, actual_len, num_full, chunk_size, tail_real, flex_sdpa=True, vision_tokens=None
+        self,
+        token_ids,
+        page_table,
+        actual_len,
+        num_full,
+        chunk_size,
+        tail_real,
+        flex_sdpa=True,
+        vision_tokens=None,
+        start_pos=0,
+        checkpoint_len=None,
     ):
-        """TP eager long-prompt prefill via warmed bucket=chunk_size programs.
-        Returns logits [1,1,vocab] at actual_len-1."""
+        """TP eager long-prompt prefill via warmed bucket=chunk_size programs, from start_pos (see
+        prefill_traced_chunked). Returns logits [1,1,vocab] at actual_len-1."""
         # Re-zero GDN at sequence start; tail (chunk_start>0) keeps carried state.
-        self._reset_gdn_state_for_new_sequence()
+        if start_pos == 0:
+            self._reset_gdn_state_for_new_sequence()
         last_hidden = None
         for c in range(num_full):
-            cs = c * chunk_size
+            cs = start_pos + c * chunk_size
             if last_hidden is not None:
                 ttnn.deallocate(last_hidden)
             # Stage the vision buffers: each chunk splices its own slice of the packed vision rows
@@ -2480,7 +4395,7 @@ class Qwen36Model:
             ttnn.synchronize_device(self.device)
         if tail_real > 0:
             ttnn.deallocate(last_hidden)
-            cs = num_full * chunk_size
+            cs = start_pos + num_full * chunk_size
             return self.prefill_masked_bucket(
                 token_ids[:, cs:actual_len],
                 page_table,
@@ -2489,6 +4404,7 @@ class Qwen36Model:
                 flex_sdpa=flex_sdpa,
                 vision_tokens=vision_tokens,
                 vis_row_offset=self._vis_row_offset_for(token_ids, cs),
+                checkpoint_len=checkpoint_len,
             )
         # Exact multiple of chunk_size: logit from last full chunk.
         logits = self._masked_bucket_logits_tp(last_hidden, chunk_size, chunk_size)
@@ -2496,9 +4412,19 @@ class Qwen36Model:
         return logits
 
     def _prefill_traced_chunked_tp(
-        self, token_ids, page_table, actual_len, num_full, chunk_size, tail_real, vision_tokens=None
+        self,
+        token_ids,
+        page_table,
+        actual_len,
+        num_full,
+        chunk_size,
+        tail_real,
+        vision_tokens=None,
+        on_chunk=None,
+        start_pos=0,
+        checkpoint_len=None,
     ):
-        """TP traced chunk-outer prefill: replay the captured per-chunk trace
+        """TP traced chunk-outer prefill from start_pos (see prefill_traced_chunked): replay the captured per-chunk trace
         (_forward_prefill_chunk_tp) for each FULL chunk, then run the partial tail through the
         masked bucket. The TP analog of the single-device loop in prefill_traced_chunked: each
         chunk's inputs are DMA'd into the REPLICATED persistent buffers via
@@ -2511,7 +4437,8 @@ class Qwen36Model:
         rep = ttnn.ReplicateTensorToMesh(self.device)
 
         # Re-zero GDN once; carries across replays + tail (chunk_start>0 skips reset).
-        self._reset_gdn_state_for_new_sequence()
+        if start_pos == 0:
+            self._reset_gdn_state_for_new_sequence()
 
         # Pad/clip page_table to captured width; write once (constant across chunks).
         buf_blocks = int(self._chunk_full_page_table_buf.shape[-1])
@@ -2544,7 +4471,7 @@ class Qwen36Model:
         _SYNC_EVERY = 8 if _overlap else 1
         _host_refs = []  # keep host tensors alive until the next sync frees their DMAs
         for c in range(num_full):
-            cs = c * chunk_size
+            cs = start_pos + c * chunk_size
             tok_host = ttnn.from_torch(
                 token_ids[:, cs : cs + chunk_size].to(torch.int32),
                 dtype=ttnn.uint32,
@@ -2593,6 +4520,9 @@ class Qwen36Model:
             )
 
             ttnn.execute_trace(self.device, self._chunked_trace_id, cq_id=0, blocking=False)
+            if on_chunk is not None:
+                # Enqueued before the next replay (same cq), so it reads this chunk's output; no host sync.
+                on_chunk(self._chunked_trace_output, cs, chunk_size)
 
             # Bound in-flight depth; after a sync the completed DMAs' host tensors can be released.
             if (c + 1) % _SYNC_EVERY == 0:
@@ -2611,7 +4541,21 @@ class Qwen36Model:
 
         # Tail via masked bucket, or _masked_bucket_logits_tp if no tail (TP 4D hidden).
         if tail_real > 0:
-            cs = num_full * chunk_size
+            cs = start_pos + num_full * chunk_size
+            if on_chunk is not None:
+                logits, hidden = self.prefill_masked_bucket(
+                    token_ids[:, cs:actual_len],
+                    page_table,
+                    actual_len=tail_real,
+                    chunk_start=cs,
+                    vision_tokens=vision_tokens,
+                    vis_row_offset=self._vis_row_offset_for(token_ids, cs),
+                    return_hidden=True,
+                    checkpoint_len=checkpoint_len,
+                )
+                on_chunk(hidden, cs, tail_real)
+                self._release_prefill_hidden(hidden)
+                return logits
             return self.prefill_masked_bucket(
                 token_ids[:, cs:actual_len],
                 page_table,
@@ -2619,73 +4563,26 @@ class Qwen36Model:
                 chunk_start=cs,
                 vision_tokens=vision_tokens,
                 vis_row_offset=self._vis_row_offset_for(token_ids, cs),
+                checkpoint_len=checkpoint_len,
             )
         return self._masked_bucket_logits_tp(self._chunked_trace_output, chunk_size, chunk_size)
 
-    def reset_state(self, batch_size=None):
-        """Reset layer state for a new sequence (eager/pre-trace path; trace uses _reset_dn_state_inplace)."""
+    def reset_state(self):
+        """Reset layer state for a new sequence."""
         for layer in self.layers:
             if layer.is_full_attention:
                 layer.attention.reset_cache()
             else:
-                layer.attention.reset_state(batch_size)
+                layer.attention.reset_state_inplace()
 
     def _reset_gdn_state_for_new_sequence(self):
         """Zero GDN recurrent+conv at sequence start.
 
         Trace capture runs forward twice; GDN state is non-idempotent. Must re-zero before each
-        real sequence. In-place buffers (_chunk_inplace_state) use _reset_dn_state_inplace."""
-        if self.num_devices > 1:
-            # TP: reset_state_inplace preserves decode-trace baked addresses.
-            for layer in self.layers:
-                if not layer.is_full_attention:
-                    layer.attention.reset_state_inplace()
-            return
-        inplace = any(
-            (not l.is_full_attention) and getattr(l.attention, "_chunk_inplace_state", False) for l in self.layers
-        )
-        if inplace:
-            self._reset_dn_state_inplace()
-        else:
-            self.reset_state(batch_size=1)
-
-    def _reset_dn_state_inplace(self):
-        """Zero DN state in place via pre-allocated zero buffers (trace addresses fixed)."""
-        assert self._dn_zero_recurrent is not None, "Call _init_dn_zero_buffers first"
+        real sequence."""
         for layer in self.layers:
-            if layer.is_full_attention:
-                continue
-            dn = layer.attention
-            ttnn.copy(self._dn_zero_recurrent, dn.recurrent_state)
-            ttnn.copy(self._dn_zero_conv, dn.fused_conv_state)
-            # split_conv_state rebuilt lazily on first decode.
-            if dn.split_conv_state is not None:
-                for buf in dn.split_conv_state:
-                    ttnn.deallocate(buf)
-                dn.split_conv_state = None
-
-    def _init_dn_zero_buffers(self):
-        """Allocate shared zero buffers for DN recurrent and conv shapes."""
-        if self._dn_zero_recurrent is not None:
-            return
-        # First DN layer defines shared zero-buffer shapes.
-        first_dn = next(layer.attention for layer in self.layers if not layer.is_full_attention)
-        rec_shape = list(first_dn.recurrent_state.shape)
-        conv_shape = list(first_dn.fused_conv_state.shape)
-        self._dn_zero_recurrent = ttnn.zeros(
-            rec_shape,
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=self.device,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
-        self._dn_zero_conv = ttnn.zeros(
-            conv_shape,
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=self.device,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
+            if not layer.is_full_attention:
+                layer.attention.reset_state_inplace()
 
     def set_paged_kv_caches(self, kv_caches):
         """Attach paged KV caches to the 8 attention layers."""
@@ -2696,7 +4593,9 @@ class Qwen36Model:
 
     def allocate_kv_caches(self, kv_cache_shape, dtype, batch_size=1):
         """Allocate caches for all 32 layers. Returns only the attention KV caches (for vLLM)."""
-        assert self._deltanet_external_states is None, "allocate_kv_caches already called; deallocate first"
+        assert self._paged_kv_caches is None, "allocate_kv_caches already called; deallocate first"
+        # GDN reset_state frees the spec ring/E_prev a prepared verify trace points at.
+        self._vfy_prepared_key = None
         # QWEN_SDPA_BF8: bf8 paged KV for SDPA; halves KV memory (gated — validate PCC at long ctx).
         if os.environ.get("QWEN_SDPA_BF8", "0") == "1":
             dtype = ttnn.bfloat8_b
@@ -2709,49 +4608,77 @@ class Qwen36Model:
             v_cache = ttnn.zeros(kv_cache_shape, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=self.device)
             kv_caches.append([k_cache, v_cache])
         self.set_paged_kv_caches(kv_caches)
-
-        self._deltanet_external_states = []
-        for layer in self.layers:
-            if not layer.is_full_attention:
-                dn = layer.attention
-                rec = ttnn.from_torch(
-                    torch.zeros(batch_size, dn.num_v_heads, dn.head_k_dim, dn.head_v_dim, dtype=torch.bfloat16),
-                    dtype=ttnn.bfloat16,
-                    layout=ttnn.TILE_LAYOUT,
-                    device=self.device,
-                )
-                conv = ttnn.from_torch(
-                    torch.zeros(
-                        batch_size,
-                        dn.conv_kernel_size - 1,
-                        dn.cfg.q_dim + dn.cfg.k_dim + dn.cfg.v_dim,
-                        dtype=torch.bfloat16,
-                    ),
-                    dtype=ttnn.bfloat16,
-                    layout=ttnn.TILE_LAYOUT,
-                    device=self.device,
-                )
-                dn.set_external_state(rec, conv)
-                self._deltanet_external_states.append((rec, conv))
-
+        self._allocate_mtp_kv_cache(kv_cache_shape, dtype, batch_size, replicate=False)
         return kv_caches
 
-    def free_kv_caches(self):
-        """Release KV caches + GDN state for a fresh generation run."""
-        if self._deltanet_external_states is None:
+    def _allocate_mtp_kv_cache(self, kv_cache_shape, dtype, batch_size, replicate):
+        """Allocate + bind the MTP drafter's own paged KV cache (one full-attention layer).
+
+        Separate from the base caches (own page table); shape matches a base attention layer except
+        for ONE EXTRA BLOCK at the end. That extra block is the spec-decode batched reseed's
+        scratch: padding rows point their whole page-table row at the cache's extra last block
+        (index ``num_blocks``, derived from the cache size, never from the page table's width) so
+        their (discarded) KV write lands somewhere harmless. A block of its own — instead of
+        borrowing the sequence's last one — lets a sequence use the full ``num_blocks x block_size``
+        span (needed at 256k: 262016 prompt + 100 new vs 4096 x 64 = 262144). The page table never
+        names that block; only the reseed's padding rows do. No-op with no MTP head. Fixed address + _stable_state for decode-trace reuse.
+        """
+        if self.mtp is None:
             return
+
+        mtp_cache_shape = [kv_cache_shape[0] + 1, *kv_cache_shape[1:]]
+
+        def _mk():
+            if replicate:
+                return ttnn.as_tensor(
+                    torch.zeros(mtp_cache_shape, dtype=torch.bfloat16),
+                    device=self.device,
+                    dtype=dtype,
+                    layout=ttnn.TILE_LAYOUT,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    mesh_mapper=ttnn.ReplicateTensorToMesh(self.device),
+                )
+            return ttnn.zeros(mtp_cache_shape, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=self.device)
+
+        mtp_k, mtp_v = _mk(), _mk()
+        self.mtp.attention.set_paged_kv_cache(mtp_k, mtp_v)
+        self.mtp.attention.B = batch_size
+        self.mtp.attention._stable_state = True
+        self._mtp_kv_cache = [mtp_k, mtp_v]
+
+    def free_kv_caches(self):
+        """Release KV caches for a fresh generation run."""
+        # The verify trace bakes in the paged KV caches freed below and the GDN spec buffers that the
+        # next allocate_kv_caches -> reset_state drops, so it goes even when the KV-cache marker is
+        # already clear (hence before the early-out).
+        eng = getattr(self, "_spec_engine", None)
+        if eng is not None:
+            eng.shutdown()  # also releases the verify trace
+            self._spec_engine = None
+        self.release_verify_trace()
+        # Force prepare_verify_trace to re-allocate against the new caches.
+        self._vfy_prepared_key = None
+        if self._paged_kv_caches is None:
+            return
+        self.release_prefill_traces_masked()
         if getattr(self, "_chunked_trace_id", None) is not None:
             ttnn.release_trace(self.device, self._chunked_trace_id)
             self._chunked_trace_id = None
-        for rec, conv in self._deltanet_external_states:
-            ttnn.deallocate(rec)
-            ttnn.deallocate(conv)
-        self._deltanet_external_states = None
+        self._chunked_prepared_key = None
+        if self.gdn_blocks is not None:
+            self.gdn_blocks.release()
+            self.gdn_blocks = None
         if getattr(self, "_paged_kv_caches", None) is not None:
             for k_cache, v_cache in self._paged_kv_caches:
                 ttnn.deallocate(k_cache)
                 ttnn.deallocate(v_cache)
             self._paged_kv_caches = None
+        if getattr(self, "_mtp_kv_cache", None) is not None:
+            for cache in self._mtp_kv_cache:
+                ttnn.deallocate(cache)
+            self._mtp_kv_cache = None
+            if self.mtp is not None:
+                self.mtp.attention.use_paged = False
 
     def _allocate_kv_caches_tp(self, kv_cache_shape, dtype, batch_size):
         """TP paged KV allocation (B=1). Replicated per device; GDN self-manages state."""
@@ -2772,10 +4699,7 @@ class Qwen36Model:
             if not layer.is_full_attention:
                 layer.attention.B = batch_size
                 layer.attention.reset_state()
-                # Fixed-address GDN state for decode trace compatibility.
-                layer.attention._stable_state = True
-        # Marker for re-entry assert; TP GDN state lives in module, not external buffers.
-        self._deltanet_external_states = []
+        self._allocate_mtp_kv_cache(kv_cache_shape, dtype, batch_size, replicate=True)
         return kv_caches
 
     def _prefill_paged_tp(self, token_ids, page_table, valid_len=None, vision_tokens=None, gdn_collect=False):
@@ -2827,15 +4751,12 @@ class Qwen36Model:
     def prefill_paged_peruser(self, token_ids_list, page_table, valid_lens=None):
         """Batched per-user TP prefill (the batched serving contract).
 
-        Prefills B users into ONE shared paged KV cache + the batched GDN decode state, one user at
-        a time. Each user's full-attention layers fill their own blocks via the per-user page-table
-        row; each GDN layer collects that user's from-scratch state, stitched into row u of the
-        batched decode buffers by finalize_pending(). Call allocate_kv_caches(batch_size=B) first.
-
-        token_ids_list: list of B torch.Tensor [1, T_u] (lengths may differ).
-        page_table:      torch.Tensor [B, max_blocks_per_seq] int32 — row u = user u's blocks.
-        valid_lens:      optional list of B ints (real token counts); defaults to each T_u.
-        Returns:         list of B ttnn logits [1, 1, vocab_size] (one per user, at valid_len-1).
+        Prefills B users into ONE shared paged KV cache + batched GDN decode state, one user at a
+        time. Full-attention layers fill each user's blocks via the per-user page-table row; each
+        GDN layer collects that user's from-scratch state, stitched into row u of the batched
+        decode buffers by finalize_pending(). Call allocate_kv_caches(batch_size=B) first.
+        ``token_ids_list`` B [1, T_u]; ``page_table`` [B, max_blocks_per_seq]; ``valid_lens``
+        optional. Returns B ttnn logits [1,1,vocab] (one per user, at valid_len-1).
         """
         assert self.num_devices > 1, "prefill_paged_peruser is the TP (num_devices>1) path"
         B = len(token_ids_list)
@@ -2872,10 +4793,20 @@ class Qwen36Model:
             if layer.is_full_attention:
                 continue
             dn = layer.attention
-            prev.append((dn, dn.B, dn.rec_state, dn.conv_states, dn.conv_carry, dn._zero_conv0, dn._stable_state))
+            # Same 7-field binding as _alloc_gdn_scratch_b1 (_restore_gdn_batched unpacks both).
+            prev.append(
+                (
+                    dn,
+                    dn.B,
+                    dn.rec_state,
+                    dn.conv_states,
+                    dn.conv_carry,
+                    dn._zero_conv0,
+                    dn._zero_rec,
+                )
+            )
             dn.B = bg
             dn.reset_state()  # builds rec_state [bg,Nv,Dk,Dv], conv_states[*] [1,bg,D], carry, zero0
-            dn._stable_state = True  # forward_prefill_batched writes state in place under this flag
         return prev
 
     def _assemble_groups_gdn_dev(self, group_rec_dev, group_conv_dev):
@@ -2883,7 +4814,7 @@ class Qwen36Model:
         forward_prefill_batched) into the full [B,...] batched decode buffers via device-side
         concat — no host round-trip. rec: concat groups along dim 0 -> [B,Nv,Dk,Dv]; conv_states[m]:
         concat groups along dim 1 -> [1,B,D]. The batched GDN bindings MUST already be rebound
-        (writes in place under _stable_state). Row u == user u because groups are contiguous
+        (writes in place). Row u == user u because groups are contiguous
         (group g = users [g*group_size : ...])."""
         dn_layers = [layer.attention for layer in self.layers if not layer.is_full_attention]
         ng = len(group_rec_dev)
@@ -2906,19 +4837,13 @@ class Qwen36Model:
     def prefill_paged_grouped(self, token_ids_list, page_table, valid_lens=None, group_size=4):
         """Grouped batched SHORT-prompt prefill (single-pass, every valid_len <= one GDN bucket):
         process users in groups of <= group_size through ONE hybrid forward per group instead of B
-        sequential B=1 forwards. Within a group the GDN layers run BATCHED (forward_prefill_batched,
-        per-row valid_len masking — bit-exact per user, see test_gdn_tp_batched_prefill) and the
-        full-attention layers run PER-USER (attention prefill is B=1 only). Groups of <=4 respect the
-        GDN kernel cap BH=B*Nv_tp<=32. Numerically the batched GDN + per-user attention is the same
-        math as prefill_paged_peruser, so per-user output (incl. DIFFERENT prompts/lengths) is
-        unchanged; it just amortizes the underutilized GDN over the group.
-
-        token_ids_list: list of B torch.Tensor [1, T_u] (lengths may differ).
-        page_table:      torch.Tensor [B, blocks_per_user] int32 (row u = user u's blocks).
-        valid_lens:      optional list of B ints; defaults to each T_u. Every valid_len MUST be <=
-                         the derived bucket (a single GDN chunk-set); callers route longer prompts
-                         to the chunked path.
-        Returns:         list of B ttnn logits [1, 1, vocab] (prefill_paged_peruser contract).
+        sequential B=1 forwards. Within a group GDN runs BATCHED (forward_prefill_batched, per-row
+        valid_len masking — bit-exact, see test_gdn_tp_batched_prefill) and full-attention runs
+        PER-USER (attention prefill is B=1 only). Groups of <=4 respect the GDN kernel cap
+        BH=B*Nv_tp<=32. Same math as prefill_paged_peruser (including different prompts/lengths);
+        it just amortizes underutilized GDN over the group. ``token_ids_list`` B [1, T_u];
+        ``page_table`` [B, blocks_per_user]; ``valid_lens`` optional — every valid_len MUST be <=
+        the derived bucket; longer prompts go to the chunked path. Returns B ttnn logits [1,1,vocab].
         """
         assert self.num_devices > 1, "prefill_paged_grouped is the TP (num_devices>1) path"
         assert self._paged_kv_caches is not None, "Call allocate_kv_caches first"
@@ -3085,15 +5010,9 @@ class Qwen36Model:
     def prefill_paged(self, token_ids, page_table, valid_len=None, vision_tokens=None):
         """Prefill using paged attention for long sequences, concat for short.
 
-        For T > 1024: uses paged prefill (paged_fill_cache + chunked_sdpa)
-        via prefill_layer_chunked with page_table.
-        For T <= 1024: uses direct concat prefill + post-hoc paged cache fill.
-
-        Args:
-            token_ids: torch.Tensor [B, T] token IDs
-            page_table: torch.Tensor or ttnn.Tensor [B, max_blocks_per_seq] int32
-        Returns:
-            logits: ttnn.Tensor [B, 1, vocab_size]
+        T > 1024: paged prefill (paged_fill_cache + chunked_sdpa) via prefill_layer_chunked with
+        page_table. T <= 1024: direct concat prefill + post-hoc paged cache fill. ``token_ids``
+        [B, T]; ``page_table`` [B, max_blocks_per_seq] int32. Returns logits [B, 1, vocab_size].
         """
         if self.num_devices > 1:
             return self._prefill_paged_tp(token_ids, page_table, valid_len=valid_len, vision_tokens=vision_tokens)
@@ -3104,7 +5023,7 @@ class Qwen36Model:
         self._build_request_rope(token_ids[:, :valid_len] if valid_len else token_ids, vision_tokens)
         # Keep page_table as torch.Tensor for CPU slicing in prefill_layer_chunked.
         page_table_torch = page_table if isinstance(page_table, torch.Tensor) else ttnn.to_torch(page_table)
-        self.reset_state(batch_size=B)
+        self.reset_state()
 
         # Concat-based prefill for SDPA.
         if T > 1024:
@@ -3132,26 +5051,6 @@ class Qwen36Model:
             page_table_torch, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device
         )
         self._fill_paged_cache_from_prefill(page_table_device)
-
-        # Fuse DeltaNet conv states for decode.
-        for layer in self.layers:
-            if not layer.is_full_attention:
-                dn = layer.attention
-                if dn.fused_conv_state is None and dn.conv_state_q is not None:
-                    dn.fused_conv_state = ttnn.concat([dn.conv_state_q, dn.conv_state_k, dn.conv_state_v], dim=2)
-                    dn.fused_conv_state = ttnn.to_layout(dn.fused_conv_state, ttnn.TILE_LAYOUT)
-
-        # Copy DeltaNet state into external pre-allocated buffers.
-        if self._deltanet_external_states is not None:
-            dn_idx = 0
-            for layer in self.layers:
-                if not layer.is_full_attention:
-                    dn = layer.attention
-                    ext_rec, ext_conv = self._deltanet_external_states[dn_idx]
-                    ttnn.copy(dn.recurrent_state, ext_rec)
-                    if dn.fused_conv_state is not None:
-                        ttnn.copy(dn.fused_conv_state, ext_conv)
-                    dn_idx += 1
 
         return logits
 
@@ -3306,7 +5205,7 @@ class Qwen36Model:
                 saved.append(
                     {
                         "recurrent": ttnn.to_torch(dn.recurrent_state),
-                        "conv": ttnn.to_torch(dn.fused_conv_state) if dn.fused_conv_state is not None else None,
+                        "conv": ttnn.to_torch(dn.fused_conv_state),
                     }
                 )
         return saved
@@ -3323,11 +5222,9 @@ class Qwen36Model:
                 )
                 ttnn.copy(restored, dn.recurrent_state)
                 ttnn.deallocate(restored)
-                if saved["conv"] is not None:
-                    restored_conv = ttnn.from_torch(
-                        saved["conv"], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-                    )
-                    ttnn.copy(restored_conv, dn.fused_conv_state)
-                    ttnn.deallocate(restored_conv)
-                    dn._restore_split_conv_from_fused()
+                restored_conv = ttnn.from_torch(
+                    saved["conv"], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
+                )
+                ttnn.copy(restored_conv, dn.fused_conv_state)
+                ttnn.deallocate(restored_conv)
                 idx += 1

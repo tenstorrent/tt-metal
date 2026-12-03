@@ -6,11 +6,7 @@
 
 #include <tt_stl/assert.hpp>
 
-#include <tt-metalium/buffer.hpp>
-
-#include "ttnn/operation.hpp"  // tt::tt_metal::operation::hash_operation
-
-#include "generalized_moe_gate_program_descriptor_builder.hpp"
+#include <tt-metalium/memory/buffer/buffer.hpp>
 
 namespace ttnn::operations::experimental::deepseek::moe::generalized_moe_gate {
 

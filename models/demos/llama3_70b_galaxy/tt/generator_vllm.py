@@ -162,12 +162,15 @@ def input_processor_for_qwen_text(ctx, inputs):
 
 # @INPUT_REGISTRY.register_input_processor(input_processor_for_llama_text)
 class LlamaForCausalLM(Generator):
+    decode_input_update_contract = 1
+
     # Class-level capabilities
     model_capabilities = {
         "supports_async_decode": True,
         "supports_prefix_caching": True,
         "supports_sample_on_device": True,
         "max_device_top_k": 32,
+        "folds_dp_into_lanes": True,
     }
 
     def __init__(self, *args, **kwargs):
@@ -215,10 +218,13 @@ class LlamaForCausalLM(Generator):
 
 # @INPUT_REGISTRY.register_input_processor(input_processor_for_qwen_text)
 class QwenForCausalLM(Generator):
+    decode_input_update_contract = 1
+
     # Class-level capabilities
     model_capabilities = {
         "supports_sample_on_device": True,
         "max_device_top_k": 32,
+        "folds_dp_into_lanes": True,
     }
 
     def __init__(self, *args, **kwargs):

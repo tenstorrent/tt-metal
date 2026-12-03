@@ -2004,6 +2004,7 @@ execute_step_copy_sim_logs() {
     local _L; _L="$(_LOG)"
     local ta; ta="$(sg TARGET_ARCH)"
     cp tests/python_tests/${ta}/emu_*_.log     "$_L/" 2>/dev/null || true
+    cp tests/python_tests/${ta}/sim-host.log   "$_L/" 2>/dev/null || true
     cp tests/python_tests/${ta}/tt-exalens.log "$_L/" 2>/dev/null || true
 }
 

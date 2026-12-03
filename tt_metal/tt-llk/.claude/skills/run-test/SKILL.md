@@ -41,7 +41,7 @@ Examples:
 - `--rerun` — skip compile, simulate only (uses prior compile-producer artifacts)
 - `--compile-only` — compile-producer only, no simulate
 - `--no-split` — combined compile+run in one pytest invocation (issue-solver tests)
-- `--port <N>` — simulator port (default 5556)
+- `--port <N>` — deprecated and ignored: the UMD simulation host needs no port
 - `--stall <secs>` — log-stall seconds that mark a hang (default 180 emulator, 1800 emulator with `ENABLE_WAVEFORM=1`, 300 silicon)
 
 ## Blocking call, hang-bounded
@@ -86,7 +86,7 @@ If `--arch` is not provided, infer in this order:
        test_file: {test_file}
        arch:      {arch}
        command:   {compile|simulate|run|count}
-       options:   {whatever applies from --k / --test-id / --maxfail / --no-split / --port}
+       options:   {whatever applies from --k / --test-id / --maxfail / --no-split}
    ```
 
 4. **Relay** the agent's verdict to the user. On FAIL or COMPILE_FAIL, suggest `/debug-kernel`. On HANG, surface the diagnosis and stop — don't auto-retry (the same hang reappears; the script already reset the device / reaped the emulator job). On ENV_ERROR, one retry is acceptable (the emulator may have been transiently congested); a persistent ENV_ERROR needs a human.

@@ -52,8 +52,10 @@ inline void deepseek_moe_gate_eltwise_binary_reuse_dest_as_src()
     {
         TTI_STALLWAIT(
             p_stall::STALL_MATH,
-            p_stall::WAIT_SFPU | p_stall::SRCA_VLD); // MOVD2A for a whole face assumes unpacker will set a dummy
-                                                     // data_valid, so we want to wait on that
+            p_stall::MATH | p_stall::WAIT_SFPU |
+                p_stall::SRCA_VLD); // MOVD2A for a whole face assumes unpacker will set a dummy
+                                    // data_valid, so we want to wait on that. MATH: this sequence replays as the MOP's start op right
+                                    // after its end op cleared both banks; the flip must land before SRCA_VLD is sampled.
         TTI_MOVD2A(0, p_mova2d::MATH_HALO_ROWS + 0, ADDR_MOD_1, p_movd2a::MOV_4_ROWS, 0);
         TTI_MOVD2A(0, p_mova2d::MATH_HALO_ROWS + 4, ADDR_MOD_1, p_movd2a::MOV_4_ROWS, 4);
         TTI_MOVD2A(0, p_mova2d::MATH_HALO_ROWS + 8, ADDR_MOD_1, p_movd2a::MOV_4_ROWS, 8);
@@ -63,8 +65,10 @@ inline void deepseek_moe_gate_eltwise_binary_reuse_dest_as_src()
     {
         TTI_STALLWAIT(
             p_stall::STALL_MATH,
-            p_stall::WAIT_SFPU | p_stall::SRCB_VLD); // MOVD2B for a whole face assumes unpacker will set a dummy
-                                                     // data_valid, so we want to wait on that
+            p_stall::MATH | p_stall::WAIT_SFPU |
+                p_stall::SRCB_VLD); // MOVD2B for a whole face assumes unpacker will set a dummy
+                                    // data_valid, so we want to wait on that. MATH: this sequence replays as the MOP's start op right
+                                    // after its end op cleared both banks; the flip must land before SRCB_VLD is sampled.
         TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + 0, ADDR_MOD_1, p_movd2b::MOV_4_ROWS, 0);
         TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + 4, ADDR_MOD_1, p_movd2b::MOV_4_ROWS, 4);
         TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + 8, ADDR_MOD_1, p_movd2b::MOV_4_ROWS, 8);
@@ -130,7 +134,7 @@ inline void deepseek_moe_gate_eltwise_binary_configure_mop(const std::uint32_t a
             ckernel::math::replay_buf_offset, // replay buffer offset
             5,
             [] { deepseek_moe_gate_eltwise_binary_reuse_dest_as_src<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(); });
-        std::uint32_t replay_instr = lltt::replay_insn(math::replay_buf_offset, 5);
+        std::uint32_t replay_instr = TT_OP_REPLAY(math::replay_buf_offset, 5, 0, 0);
         ckernel_template tmp(outerloop, innerloop, math_op);
         tmp.set_start_op(replay_instr);
         tmp.set_end_op(TT_OP_SETRWC(p_setrwc::CLR_AB, p_setrwc::CR_AB, 0, 0, 0, p_setrwc::SET_AB));

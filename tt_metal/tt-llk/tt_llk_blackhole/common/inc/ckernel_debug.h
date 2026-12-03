@@ -18,13 +18,20 @@ namespace ckernel
 
 struct dbg_cfgreg
 {
-    constexpr static std::uint32_t THREAD_0_CFG    = 0; // Thread 0 config
-    constexpr static std::uint32_t THREAD_1_CFG    = 1; // Thread 1 config
-    constexpr static std::uint32_t THREAD_2_CFG    = 2; // Thread 2 config
-    constexpr static std::uint32_t HW_CFG_0        = 3; // Hardware config state 0
-    constexpr static std::uint32_t HW_CFG_1        = 4; // Hardware config state 1
-    constexpr static std::uint32_t HW_CFG_SIZE     = 187;
-    constexpr static std::uint32_t THREAD_CFG_SIZE = THD_STATE_SIZE;
+    constexpr static std::uint32_t THREAD_0_CFG = 0; // Thread 0 config
+    constexpr static std::uint32_t THREAD_1_CFG = 1; // Thread 1 config
+    constexpr static std::uint32_t THREAD_2_CFG = 2; // Thread 2 config
+    constexpr static std::uint32_t HW_CFG_0     = 3; // Hardware config state 0
+    constexpr static std::uint32_t HW_CFG_1     = 4; // Hardware config state 1
+    // Debug read index = word offset from TENSIX_CFG_BASE: Config[2][HW_CFG_SIZE], ConfigDualWrite[DUAL_WRITE_SIZE], ThreadConfig[3][THREAD_CFG_SIZE].
+    constexpr static std::uint32_t HW_CFG_BANKS     = 2;                                            // HW_CFG_0 and HW_CFG_1
+    constexpr static std::uint32_t THREAD_CFG_BANKS = 3;                                            // THREAD_0_CFG to THREAD_2_CFG
+    constexpr static std::uint32_t HW_CFG_SIZE      = CFG_STATE_SIZE * 4;                           // Words in one hardware config state bank
+    constexpr static std::uint32_t DUAL_WRITE_SIZE  = HW_CFG_SIZE;                                  // Words in the dual-write window
+    constexpr static std::uint32_t THREAD_CFG_SIZE  = THD_STATE_SIZE;                               // Words in one thread config bank
+    constexpr static std::uint32_t THREAD_CFG_BASE  = HW_CFG_BANKS * HW_CFG_SIZE + DUAL_WRITE_SIZE; // First thread config bank
+    constexpr static std::uint32_t MAX_INDEX        = 0x7ff;                                        // Largest index the debug read selector encodes
+    static_assert(THREAD_CFG_BASE + THREAD_CFG_BANKS * THREAD_CFG_SIZE - 1 <= MAX_INDEX, "thread config banks exceed the debug read index space");
 };
 
 struct dbg_array_id
@@ -41,7 +48,7 @@ struct dbg_daisy_id
     constexpr static std::uint32_t INSTR_ISSUE_2 = 6;
 };
 
-typedef struct
+struct dbg_bus_cntl_t
 {
     std::uint32_t sig_sel    : 16;
     std::uint32_t daisy_sel  : 8;
@@ -49,55 +56,55 @@ typedef struct
     std::uint32_t reserved_0 : 1;
     std::uint32_t en         : 1;
     std::uint32_t reserved_1 : 2;
-} dbg_bus_cntl_t;
+};
 
-typedef union
+union dbg_bus_cntl_u
 {
     std::uint32_t val;
     dbg_bus_cntl_t f;
-} dbg_bus_cntl_u;
+};
 
 ;
 
-typedef struct
+struct dbg_array_rd_en_t
 {
     std::uint32_t en       : 1;
     std::uint32_t reserved : 31;
-} dbg_array_rd_en_t;
+};
 
-typedef union
+union dbg_array_rd_en_u
 {
     std::uint32_t val;
     dbg_array_rd_en_t f;
-} dbg_array_rd_en_u;
+};
 
-typedef struct
+struct dbg_array_rd_cmd_t
 {
     std::uint32_t row_addr    : 12;
     std::uint32_t row_32b_sel : 4;
     std::uint32_t array_id    : 3;
     std::uint32_t bank_id     : 1;
     std::uint32_t reserved    : 12;
-} dbg_array_rd_cmd_t;
+};
 
-typedef union
+union dbg_array_rd_cmd_u
 {
     std::uint32_t val;
     dbg_array_rd_cmd_t f;
-} dbg_array_rd_cmd_u;
+};
 
-typedef struct
+struct dbg_soft_reset_t
 {
     std::uint32_t unp      : 2;
     std::uint32_t pack     : 4;
     std::uint32_t reserved : 26;
-} dbg_soft_reset_t;
+};
 
-typedef union
+union dbg_soft_reset_u
 {
     std::uint32_t val;
     dbg_soft_reset_t f;
-} dbg_soft_reset_u;
+};
 
 ;
 
@@ -113,14 +120,14 @@ inline void dbg_thread_halt()
         // Notify math thread that unpack thread is idle
         mailbox_write(ThreadId::MathThreadId, 1);
         // Wait for math thread to complete debug dump
-        volatile std::uint32_t temp = mailbox_read(ThreadId::MathThreadId);
+        (void)mailbox_read(ThreadId::MathThreadId);
     }
     else if constexpr (thread_id == ThreadId::MathThreadId)
     {
         // Wait for all instructions on the running thread to complete
         tensix_sync();
         // Wait for unpack thread to complete
-        volatile std::uint32_t temp = mailbox_read(ThreadId::UnpackThreadId);
+        (void)mailbox_read(ThreadId::UnpackThreadId);
         // Wait for previous packs to finish
         while (semaphore_read(semaphore::MATH_PACK) > 0)
         {
@@ -207,7 +214,7 @@ inline void dbg_copy_dest_tile(
         volatile elem_t *dest_array = reinterpret_cast<volatile elem_t *>(RISCV_DEST_START_ADDR);
         if constexpr (op == DbgDestTileOp::Write)
         {
-            const volatile elem_t *src = reinterpret_cast<const volatile elem_t *>(buffer);
+            const volatile elem_t *src = static_cast<const volatile elem_t *>(buffer);
             for (std::uint32_t i = 0; i < TILE_ELEMENTS; ++i)
             {
                 dest_array[offset + i] = src[i];
@@ -215,7 +222,7 @@ inline void dbg_copy_dest_tile(
         }
         else
         {
-            volatile elem_t *dst = reinterpret_cast<volatile elem_t *>(buffer);
+            volatile elem_t *dst = static_cast<volatile elem_t *>(buffer);
             for (std::uint32_t i = 0; i < TILE_ELEMENTS; ++i)
             {
                 dst[i] = dest_array[offset + i];
@@ -244,6 +251,15 @@ inline void dbg_copy_dest_tile(
     }
 }
 
+// SFPLOAD/SFPSTORE mode that moves a dest row through an LReg without conversion: the raw 32-bit mode
+// when the SFPU sees dest as 32-bit, else the raw 16-bit mode. The implied mode converts, and its FP32
+// form flushes denormal bit patterns, which small Int32 values are.
+// Reads the config from the RISC, so queued config writes must have landed first.
+inline InstrModLoadStore dbg_dest_row_save_mode()
+{
+    return (cfg_read(ALU_ACC_CTRL_SFPU_Fp32_enabled_ADDR32) & ALU_ACC_CTRL_SFPU_Fp32_enabled_MASK) ? InstrModLoadStore::INT32 : InstrModLoadStore::UINT16;
+}
+
 inline void dbg_get_array_row(const std::uint32_t array_id, const std::uint32_t row_addr, std::uint32_t *rd_data)
 {
     // Dest offset is added to row_addr to dump currently used half of the dest accumulator (SyncHalf dest mode)
@@ -253,8 +269,13 @@ inline void dbg_get_array_row(const std::uint32_t array_id, const std::uint32_t 
         dest_offset = (dest_offset_id == 1) ? DEST_REGISTER_HALF_SIZE : 0;
     }
 
+    // The same mode must save and restore the borrowed row; read it once, after queued config writes land.
+    InstrModLoadStore save_mode = InstrModLoadStore::UINT16;
     if (array_id == dbg_array_id::SRCA)
     {
+        tensix_sync();
+        save_mode = dbg_dest_row_save_mode();
+
         // Save dest row
         // When SrcA array is selected we need to copy row from src register into dest to be able to dump data
         // Dump from SrcA array is not supported
@@ -271,12 +292,17 @@ inline void dbg_get_array_row(const std::uint32_t array_id, const std::uint32_t 
 
         // Clear counters
         TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_ABD_F);
-        TTI_SFPLOAD(p_sfpu::LREG3, 0, 0, 0); // Save dest addr 0 (even cols) to LREG_3
-        TTI_SFPLOAD(p_sfpu::LREG3, 0, 0, 2); // Save dest addr 0 (odd cols)  to LREG_3
+        TT_SFPLOAD(p_sfpu::LREG3, save_mode, 0 /*sfpu_addr_mode*/, 0 /*dest_reg_addr*/); // Save dest addr 0 (even cols) to LREG_3
+        TT_SFPLOAD(p_sfpu::LREG4, save_mode, 0 /*sfpu_addr_mode*/, 2 /*dest_reg_addr*/); // Save dest addr 0 (odd cols)  to LREG_4
 
         TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::SFPU1);
 
-        // Move to the last used bank
+        // Move to the last used bank. NOTE: this hands the bank being left to the unpackers as
+        // well as flipping -- see CLEARDVALID's model -- so across this bracket's two flips BOTH
+        // SrcA banks end up owned by the unpackers and the caller's SrcA validity is not restored.
+        // Flipping without giving the bank away needs SETRWC under CLR_DVALID_SrcA_Disable; the
+        // SETDVALID pairing used by the SrcB branch below is not the answer here, as SETDVALID is
+        // documented as unsupported on Blackhole.
         TTI_CLEARDVALID(0b01, 0);
 
         // Copy single row from SrcA[row_addr] to dest location 0
@@ -362,8 +388,8 @@ inline void dbg_get_array_row(const std::uint32_t array_id, const std::uint32_t 
     // Restore dest row
     if (array_id == dbg_array_id::SRCA)
     {
-        TTI_SFPSTORE(p_sfpu::LREG3, 0, 0, 0); // Restore dest addr 0 (even cols) from LREG_3
-        TTI_SFPSTORE(p_sfpu::LREG3, 0, 0, 2); // Restore dest addr 0 (odd cols) from LREG_3
+        TT_SFPSTORE(p_sfpu::LREG3, save_mode, 0 /*sfpu_addr_mode*/, 0 /*dest_reg_addr*/); // Restore dest addr 0 (even cols) from LREG_3
+        TT_SFPSTORE(p_sfpu::LREG4, save_mode, 0 /*sfpu_addr_mode*/, 2 /*dest_reg_addr*/); // Restore dest addr 0 (odd cols) from LREG_4
         // Move to the current bank
         TTI_CLEARDVALID(1, 0);
     }
@@ -381,13 +407,13 @@ inline std::uint32_t dbg_read_cfgreg(const std::uint32_t cfgreg_id, const std::u
         case dbg_cfgreg::THREAD_0_CFG:
         case dbg_cfgreg::THREAD_1_CFG:
         case dbg_cfgreg::THREAD_2_CFG:
-            hw_base_addr = 2 * dbg_cfgreg::HW_CFG_SIZE + cfgreg_id * dbg_cfgreg::THREAD_CFG_SIZE;
+            hw_base_addr = dbg_cfgreg::THREAD_CFG_BASE + cfgreg_id * dbg_cfgreg::THREAD_CFG_SIZE;
             break;
         default:
             break;
     }
 
-    std::uint32_t hw_addr = hw_base_addr + (addr & 0x7ff); // hw address is 4-byte aligned
+    std::uint32_t hw_addr = hw_base_addr + (addr & dbg_cfgreg::MAX_INDEX); // addr is a word index within the bank
     reg_write(RISCV_DEBUG_REG_TENSIX_CREG_READ, hw_addr);
 
     wait(1);

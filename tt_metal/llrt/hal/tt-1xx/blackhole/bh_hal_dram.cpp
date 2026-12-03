@@ -5,9 +5,9 @@
 #define HAL_BUILD tt::tt_metal::blackhole::dram
 #define COMPILE_FOR_DRISC
 
-#include "tt_align.hpp"
+#include <tt-metalium/utils/math.hpp>
 #include "hostdev/dev_msgs.h"
-#include "hostdev/fabric_telemetry_msgs.h"
+#include "hostdevcommon/fabric_telemetry_msgs.h"
 #include "hostdev/realtime_profiler_msgs.h"
 using namespace tt::tt_metal::blackhole::dram;
 
@@ -16,9 +16,9 @@ using namespace tt::tt_metal::blackhole::dram;
 
 #include "blackhole/bh_hal.hpp"
 #include "dev_mem_map.h"
-#include "hal_types.hpp"
+#include "llrt/hal_types.hpp"
 #include "llrt/hal.hpp"
-#include <umd/device/types/core_coordinates.hpp>
+#include <tt-umd/types/core_coordinates.hpp>
 
 #define GET_DRISC_MAILBOX_ADDRESS_HOST(x) \
     (reinterpret_cast<std::uint64_t>(&(reinterpret_cast<mailboxes_t*>(MEM_DRISC_MAILBOX_BASE)->x)))
@@ -83,7 +83,7 @@ HalCoreInfoType create_dram_mem_map() {
     mem_map_sizes[static_cast<std::size_t>(HalL1MemAddrType::KERNEL_CONFIG)] = MEM_DRISC_KERNEL_CONFIG_SIZE;
     mem_map_sizes[static_cast<std::size_t>(HalL1MemAddrType::UNRESERVED)] =
         MEM_DRISC_L1_SIZE - mem_map_bases[static_cast<std::size_t>(HalL1MemAddrType::UNRESERVED)];
-    mem_map_sizes[static_cast<std::size_t>(HalL1MemAddrType::GO_MSG)] = sizeof(go_msg_t) * go_message_num_entries;
+    mem_map_sizes[static_cast<std::size_t>(HalL1MemAddrType::GO_MSG)] = sizeof(go_ring_t) * go_message_num_entries;
     mem_map_sizes[static_cast<std::size_t>(HalL1MemAddrType::GO_MSG_INDEX)] = sizeof(std::uint32_t);
     mem_map_sizes[static_cast<std::size_t>(HalL1MemAddrType::LAUNCH_MSG_BUFFER_RD_PTR)] = sizeof(std::uint32_t);
     mem_map_sizes[static_cast<std::size_t>(HalL1MemAddrType::BANK_TO_NOC_SCRATCH)] = MEM_DRISC_BANK_TO_NOC_SIZE;
@@ -92,8 +92,6 @@ HalCoreInfoType create_dram_mem_map() {
 
     // No FW mailbox on DRAM cores
     std::vector<uint32_t> fw_mailbox_addr(static_cast<std::size_t>(FWMailboxMsg::COUNT), 0);
-
-    constexpr DeviceAddr DRAM_L1_NOC_OFFSET = 0x2000000000ULL;
 
     std::vector<std::vector<HalJitBuildConfig>> processor_classes = {
         // DM
@@ -104,7 +102,7 @@ HalCoreInfoType create_dram_mem_map() {
              .fw_launch_addr = DRISC_RESET_PC,
              .fw_launch_addr_value = MEM_DRISC_FIRMWARE_BASE,
              .memory_load = ll_api::memory::Loading::CONTIGUOUS,
-             .l1_noc_offset = DRAM_L1_NOC_OFFSET},
+             .l1_noc_offset = MEM_DRISC_L1_NOC_OFFSET},
         },
     };
     std::vector<std::vector<std::pair<std::string, std::string>>> processor_classes_names = {

@@ -20,9 +20,9 @@ Execution model: RISC-V cores push instructions to corresponding coprocessor thr
 | `tt_llk_wormhole_b0/` | Wormhole B0 — llk_lib, instructions, common headers |
 | `tt_llk_blackhole/` | Blackhole — same structure as WH |
 | `tt_llk_quasar/` | Quasar — different file naming (semantic, not letter-based) |
-| `tests/python_tests/` | Python test suite |
+| `tests/python_tests/` | Python test suite (card jobs collect this tree) |
+| `tests/hardware_free/` | Host-only tests; run with `tests/run_hardware_free.sh` |
 | `tests/sources/` | C++ test source files |
-| `tests/hw_specific/` | Architecture-specific test files |
 | `docs/` | Documentation |
 
 ### Architecture File Naming
@@ -39,13 +39,19 @@ Execution model: RISC-V cores push instructions to corresponding coprocessor thr
 | Trigger | Skill | What it does |
 |---------|-------|--------------|
 | Architecture, instruction, or LLK questions | `arch-lookup` (`.claude/skills/arch-lookup/SKILL.md`) | Orchestrates sage agents in parallel, aggregates results |
+| Planning, adding, changing, or reviewing anything under `tests/` | `test-development` (`.claude/skills/test-development/SKILL.md`) | Classifies the test type and architecture, inventories functional/perf coverage, and routes to the owning authoring and validation skills |
+| Creating, extending, repairing, or reviewing a functional test | `functional-test` (`.claude/skills/functional-test/SKILL.md`) | Covers new `test_*.py` + `*_test.cpp` pairs, new functions in existing modules, goldens/configs, and the required perf-coverage outcome |
 | Running tests | `run-test` (`.claude/skills/run-test/SKILL.md`) | Dispatches llk-test-runner with correct scenario flags |
 | Debugging kernel errors | `debug-kernel` (`.claude/skills/debug-kernel/SKILL.md`) | Dispatches llk-debugger with inferred arch/kernel type |
 | Inspecting VCS/FSDB waves for a Quasar runtime failure | `llk-wave-debug` (`.claude/skills/llk-wave-debug/SKILL.md`) | Runs deterministic private waveform diagnosis and reports evidence (Quasar only) |
 | Porting kernels between architectures | `port-kernel` (`.claude/skills/port-kernel/SKILL.md`) | Launches source + target sages, reads test harness |
-| Creating or repairing Quasar perf tests | `quasar-perf-test` (`.claude/skills/quasar-perf-test/SKILL.md`) | Reuses correctness tests, wires `PerfConfig`, implements `PerfRunType` paths, and selects tile/dimension coverage via `PERF_TILE_SIZES` |
-| Generating or refreshing a performance report | `perf-report` (`.claude/skills/perf-report/SKILL.md`) | Runs the producer/consumer perf sweep, combines `perf_data` CSVs, and validates schema, coverage, and metric plausibility |
+| Choosing the sweep axes of a Quasar functional test | `quasar-test-coverage` (`.claude/skills/quasar-test-coverage/SKILL.md`) | Picks input dimensions (incl. dest bank switching), MX format pairs, and math fidelity so variants buy coverage; perf inherits the sweep |
+| Creating, unifying, repairing, or reviewing a perf test (any architecture) | `perf-test` (`.claude/skills/perf-test/SKILL.md`) | One kernel and one runner for functional and perf, isolates as slices of `L1_TO_L1`, dvalid accounting; per-architecture references and the shared perf facts. `quasar-perf-test` routes here |
+| Checking that sweeps line up (test vs perf, BH vs QSR) | `perf-coverage` (`.claude/skills/perf-coverage/SKILL.md`) | Runs `compare_test_and_perf.py`, classifies differences, unbundles composite axes |
+| Generating or refreshing a performance report | `perf-report` (`.claude/skills/perf-report/SKILL.md`) | Runs `run-test --perf`, validates schema, row count, plausibility and determinism, records provenance |
+| Comparing a perf test against the branch point | `perf-regression-check` (`.claude/skills/perf-regression-check/SKILL.md`) | Runs `perf_compare_commits.sh`; separates real deltas from deterministic layout sensitivity |
 | Analyzing performance-report CSV parameter impact | `perf-parameter-impact` (`.claude/skills/perf-parameter-impact/SKILL.md`) | Builds paired, bottleneck-aware Canvas reports for formats, fidelity, dimensions, accumulation, indexing, and related parameters |
+| Writing, trimming, or reviewing code comments | `code-comments` (`.claude/skills/code-comments/SKILL.md`) | Keeps comments to durable why/constraint/invariant, grounds hardware claims, scopes TODOs; defers docstrings to `doxygen-style.md` |
 | TensorShape / tile-size API conversion or coverage | `tensor-shape` (`.claude/skills/tensor-shape/SKILL.md`) | Plumbs `TensorShape` through lib/API, TRISC coverage, review checklist |
 
 Trigger examples for `arch-lookup`:
@@ -57,6 +63,7 @@ Trigger examples for `arch-lookup`:
 ## Coding Style
 
 - **`const` placement**: write `const <type>` (e.g. `const uint32_t x`), never `<type> const` (e.g. `uint32_t const x`). Semantics are identical, but the codebase uses `const <type>` everywhere — match it. Applies to all type qualifiers in the same position (e.g. `volatile`, `constexpr` modifiers on declarations).
+- **Literal arguments in HAL**: prefer existing named constants or enums for hardware modes. Otherwise, label numeric and boolean arguments in function/instruction calls and template instantiations with the declared parameter name immediately after the literal: `0 /*Shamt*/`, `false /*IsSrcB*/`, `wait(1 /*cycles*/)`. Declarations/defaults, arithmetic, assertions, and descriptor tables with a documented field layout need no redundant labels.
 
 ### Documentation
 
@@ -71,12 +78,27 @@ We use lightweight Doxygen docstrings — high-signal, low-noise (`@brief`, `@pa
 
 ## Test Infrastructure
 
+For any change under `tests/`, start with `test-development`; it routes
+functional, perf, Quasar, fuser, accuracy, hardware-free, and out-of-tree
+work to the correct contract.
+
 ### Two-Phase Test Flow
-1. **Compile-producer**: `pytest --compile-producer -n N -x ./test_name.py` — compiles all variants in parallel
-2. **Compile-consumer**: `pytest --compile-consumer -x ./test_name.py` — runs compiled variants on hardware
+`run-test` owns both phases and the simulator/silicon lock:
+1. **Compile-producer** compiles selected variants in parallel.
+2. **Compile-consumer** runs the matching artifacts on the target.
+
+Use `/run-test <test_file> --arch <arch>` for both phases,
+`--compile-only` for the producer, `--rerun` for the consumer, and `--count`
+for collection without compiling or opening a device. Do not invoke the
+underlying `pytest` phases directly. SFPU ULP and accuracy workflows are the
+documented exception: their `--ulp-emit`, `--ulp-measure`, and accuracy
+`--mode` flows use the raw `pytest` commands in `tests/SFPU_ULP.md` and
+`docs/tests/accuracy_tests.md` because `run-test` does not expose those flags.
 
 ### Key Concepts
-- `CHIP_ARCH` env var selects the target architecture (`blackhole`, `wormhole`, `quasar`)
+- Target architecture, first match: `CHIP_ARCH` if set; else the simulator's `soc_descriptor.yaml` when `--run-simulator` is on the command line or in `PYTEST_ADDOPTS` (this includes a `--compile-producer` step); else the card the harness runs on (UMD logical device 0); else that descriptor on a host with no card. The card wins over `TT_METAL_SIMULATOR` / `TT_UMD_SIMULATOR_PATH` unless `--run-simulator` is passed, so a producer on a card host still needs `CHIP_ARCH` or `--run-simulator` to target the simulator
+- Under `--run-simulator` the descriptor is the only answer: with none, the run stops instead of compiling for the card. A ttsim `.so` that ships no descriptor (UMD reads its architecture out of the image) is the one case that needs `CHIP_ARCH` there
+- `CHIP_ARCH` is not a way to retarget a run. A session that will touch a device fails at `pytest_configure` if `CHIP_ARCH` disagrees with the card (or, under `--run-simulator`, the descriptor) it is about to run on. Set it where nothing is there to answer: hardware-free runs, the cross-arch host tools, and `--compile-producer` for a simulator on a card host
 - Tests run from the `tests/` directory
 - Test isolation: tests can affect each other via HW state leaking between kernel reconfigurations (reconfig escapes)
 - Key files: `tests/python_tests/conftest.py`, `tests/python_tests/helpers/test_config.py`
@@ -87,6 +109,22 @@ When tests fail with `TENSIX TIMED OUT`, the device may be hung. Reset with:
 tt-smi -r  # reset device
 ```
 Only reset for runtime failures (TIMEOUT, runtime ASSERTION). Never reset for compile errors or reconfig escapes — resetting masks reconfig bugs.
+
+### The Fuser Is the Reference
+`tests/python_tests/fuser/` defines what a correct LLK result is. Do not change it to make a kernel pass. If a kernel change disagrees with the fuser, fix the kernel, or stop and report the disagreement to the fuser owners.
+
+Do not change:
+- The fuser framework: the `.py` files directly in `fuser/` (`config_parser`, `validator`, `sweep`, `kernel_generator`, `pipeline_plan`, `golden_check`, `operand`, `base_*`, `*_node`, ...)
+- `fuser/golden/`, the reference results
+- Validation rules in `fuser/<arch>/parser.py` (allowed tile shapes and formats, `reject(...)` and `require_*` rules) and existing op entries
+- Existing op generators in `fuser/<arch>/{fpu,sfpu,packer,unpacker}/`
+- Existing YAML configs in `fuser/tests/`: no edits, deletions or looser `atol`/`rtol`
+- The harness entry points `test_fused.py`, `quasar/test_fused_quasar.py`, `perf_fused.py` and `quasar/perf_fused_quasar.py`: add no tests there; fuser cases come from YAML configs
+
+Allowed:
+- New YAML configs in `fuser/tests/` for new coverage
+- Registering a new op: adding it to the op lists in `fuser/<arch>/parser.py` and adding a generator file, without changing existing entries
+- When the same change alters an LLK function's signature, the smallest edit to the generator call that passes the new argument; say so in the PR description
 
 ## Metal Integration
 

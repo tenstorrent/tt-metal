@@ -16,7 +16,7 @@ import pandas as pd
 import pytest
 
 from ..chip_architecture import ChipArchitecture
-from ..counters import read_counters
+from ..counters import read_counters, read_family_counters
 from ..device import BootMode
 from ..format_config import FormatConfig
 from ..llk_params import DestAccumulation, L1Accumulation, PerfRunType
@@ -24,13 +24,14 @@ from ..logger import logger
 from ..metrics import compute_metrics, export_counters, export_metrics
 from ..profiler import Profiler, ProfilerData
 from ..stimuli_config import StimuliConfig
-from ..test_config import BuildMode, ProfilerBuild, TestConfig
+from ..test_config import LLK_CODE_SHIFT, BuildMode, ProfilerBuild, TestConfig
 from ..test_variant_parameters import (
     LOOP_FACTOR,
     PERF_RUN_TYPE,
     RuntimeParameter,
     TemplateParameter,
 )
+from . import window_hash
 from .schema import (
     FLAG_HEADERS,
     FORMAT_HEADERS,
@@ -48,11 +49,15 @@ from .schema import (
 )
 from .test_schemas import PERF_TEST_SCHEMAS, PERF_TEST_SCHEMAS_QSR
 
+CODE_SHIFTS = [int(s) for s in os.environ.get("LLK_CODE_SHIFTS", "").split()]
+
 # Zone/marker names emitted by MEASURE_PERF_COUNTERS, in ID order. These must
 # match the marker values the kernels record; a mismatch silently empties the
 # TILE_LOOP mask in postprocess_tile_loop (no KeyError raised).
 INIT_MARKER = "INIT"
 TILE_LOOP_MARKER = "TILE_LOOP"
+# counters.h counted_zones: a bit per fixed zone id (ZONE_ID_INIT 0, ZONE_ID_TILE_LOOP 1)
+COUNT_INIT, COUNT_TILE_LOOP = 1 << 0, 1 << 1
 
 
 def read_perf_zone_names_from_elf(elf_dir: Path) -> list[str] | None:
@@ -75,10 +80,9 @@ ALL_PERF_RUN_TYPES = [
     PerfRunType.UNPACK_ISOLATE,
     PerfRunType.MATH_ISOLATE,
     PerfRunType.PACK_ISOLATE,
-    PerfRunType.L1_CONGESTION,
 ]
 
-# Run-type → kernel components for the ELF_SIZE column. L1_CONGESTION omitted.
+# Run-type → kernel components for the ELF_SIZE column.
 _CODE_SIZE_COMPONENTS = {
     PerfRunType.L1_TO_L1: ["unpack", "math", "pack"],
     PerfRunType.UNPACK_ISOLATE: ["unpack"],
@@ -442,11 +446,11 @@ def _run_id() -> str:
     return tag if attempt == "1" else f"{tag}-{attempt}"
 
 
-VALID_PIPELINES = ("pr", "nightly", "baseline")
+VALID_PIPELINES = ("pr", "nightly", "baseline", "merge_baseline")
 
 
 def _pipeline(event: str) -> str:
-    """Which pipeline produced this run: ``pr``, ``nightly`` or ``baseline``.
+    """Which pipeline produced this run: one of ``VALID_PIPELINES``.
 
     Read from PIPELINE when the workflow says so; otherwise inferred from the
     GitHub event, which can only tell a PR from everything else.
@@ -721,54 +725,47 @@ def assert_zones_dont_overlap(profiler_data: ProfilerData) -> None:
     how the perf kernels are written, not of the profiler, so it lives here and runs once per run.
 
     Within a thread a zone that contains another is a wrapper (trisc.cpp's KERNEL), not a phase.
-    Quasar has no entry rendezvous yet.
     """
-    if TestConfig.CHIP_ARCH == ChipArchitecture.QUASAR:
+    raw = profiler_data.zones().raw()
+    starts = raw[raw["type"] == "ZONE_START"]
+    if starts.empty:
         return
-    # The profiler view pairs every ZONE_START with the ZONE_END that follows it.
-    zones = profiler_data.zones().frame()
-    if zones.empty:
-        return
-    zones = zones.assign(finish=zones["timestamp"] + zones["duration"])
+    begins = starts["timestamp"].to_numpy()
+    ends = raw[raw["type"] == "ZONE_END"]["timestamp"].to_numpy()
     # Identity is the name: marker_id is a per-callsite hash, different on every thread.
-    span = (
-        zones.groupby([MARKER, "thread"])
-        .agg(begin=("timestamp", "min"), finish=("finish", "max"))
-        .reset_index()
-    )
-    wrappers = set()
-    for _, group in span.groupby("thread"):
-        rows = group.to_dict("records")
-        for a in rows:
-            for b in rows:
-                if (
-                    a is not b
-                    and a["begin"] <= b["begin"] <= b["finish"] <= a["finish"]
-                ):
-                    wrappers.add(a[MARKER])
-    phases = (
-        span[~span[MARKER].isin(wrappers)]
-        .groupby(MARKER)
-        .agg(first_open=("begin", "min"), last_close=("finish", "max"))
-        .sort_values("first_open")
-        .reset_index()
-    )
+    span = {}
+    for key, begin, finish in zip(zip(starts[MARKER], starts["thread"]), begins, ends):
+        b, f = span.get(key, (begin, finish))
+        span[key] = (min(b, begin), max(f, finish))
+    wrappers = {
+        a
+        for (a, ta), (ba, fa) in span.items()
+        for (b, tb), (bb, fb) in span.items()
+        if ta == tb and a != b and ba <= bb <= fb <= fa
+    }
+    phases = {}
+    for (marker, _), (begin, finish) in span.items():
+        if marker not in wrappers:
+            b, f = phases.get(marker, (begin, finish))
+            phases[marker] = (min(b, begin), max(f, finish))
     prev = None
-    for row in phases.itertuples(index=False):
+    for marker, (first_open, last_close) in sorted(
+        phases.items(), key=lambda p: (p[1][0], p[0])
+    ):
         if (
             prev is not None
-            and row.marker not in NON_RENDEZVOUS_MARKERS
-            and prev.last_close > row.first_open
+            and marker not in NON_RENDEZVOUS_MARKERS
+            and prev[1] > first_open
         ):
             raise AssertionError(
-                f"Zones overlap across threads: the last {prev.marker} closed at "
-                f"{prev.last_close} but the first {row.marker} opened at {row.first_open}, "
-                f"{prev.last_close - row.first_open} cycles earlier. Both windows therefore "
+                f"Zones overlap across threads: the last {prev[0]} closed at "
+                f"{prev[1]} but the first {marker} opened at {first_open}, "
+                f"{prev[1] - first_open} cycles earlier. Both windows therefore "
                 f"cover time belonging to the other phase. The usual cause is a kernel opening "
                 f"its zones with ZONE_SCOPED instead of START_PERF_MEASURE, which is what "
                 f"supplies the cross-thread rendezvous at zone entry."
             )
-        prev = row
+        prev = (marker, last_close)
 
 
 RUN_TYPE_PRESETS = {
@@ -837,6 +834,7 @@ PROFILER_READOUT_HOOKS: list[Callable[[PerfRunType, int, ProfilerData], None]] =
 class PerfConfig(TestConfig):
     # === STATIC VARIABLES ===
     TEST_COUNTER: ClassVar[int] = 0
+    SHIFT_REPORTS: ClassVar[dict] = {}
     COUNTER_REPORT: ClassVar[Any] = None  # Set by counter_report fixture
 
     def __init__(
@@ -854,6 +852,8 @@ class PerfConfig(TestConfig):
         l1_acc=L1Accumulation.No,
         skip_build_header: bool = False,
         compile_time_formats: bool = False,
+        requires_vector_ext: bool = False,
+        include_dirs: list = None,
     ):
 
         # Some tests compile LOOP_FACTOR in (a template), most pass it at run time.
@@ -891,11 +891,15 @@ class PerfConfig(TestConfig):
             l1_acc,
             skip_build_header,
             compile_time_formats,
+            requires_vector_ext=requires_vector_ext,
+            include_dirs=include_dirs,
         )
 
     @staticmethod
     def _dataclass_name_and_values(obj):
         """Return (name, value) pairs for dataclass fields, used as columns for the report."""
+        if getattr(obj, "perf_report_compile_only", False):
+            return []
         return [(f.name, getattr(obj, f.name)) for f in fields(obj)]
 
     @staticmethod
@@ -1018,13 +1022,55 @@ class PerfConfig(TestConfig):
                 f"zone handshakes."
             )
 
+    def _read_counters_of_launch(
+        self, variant_counter_results, run_index, variant_family_results
+    ):
+        # A counted zone without its readout raises (counters.py) and fails the test instead of leaving a blank window.
+        if TestConfig.counted_zones_address() is None:
+            return  # ttsim: no launch word, nothing counts
+        counter_results = read_counters(
+            location=TestConfig.TENSIX_LOCATION,
+            zones=self.counted_zones,
+            token=self.launch_token,
+        )
+        counter_results["run_index"] = run_index
+        variant_counter_results.append(counter_results)
+        # The RISC-V monitor and tile counters take no part in the Tensix metrics: they only reach the raw counters CSV.
+        family_results = read_family_counters(
+            location=TestConfig.TENSIX_LOCATION,
+            zones=self.counted_zones,
+            token=self.launch_token,
+            run_type=self.current_run_type,
+            # The launch rows are read once per run, in the TILE_LOOP launch the timing comes from.
+            tile_counters=bool(self.counted_zones & COUNT_TILE_LOOP),
+        )
+        if not family_results.empty:
+            family_results["run_index"] = run_index
+            variant_family_results.append(family_results)
+
     def run(self, perf_report: PerfReport, run_count=1):
         if not self.run_configs:
             pytest.skip("LLK_PERF_RUN_TYPES selects none of this test's run types")
+        if not CODE_SHIFTS:
+            self._run_at_position(perf_report, run_count, first=True, last=True)
+            return
+        try:
+            for i, shift in enumerate(CODE_SHIFTS):
+                TestConfig.CODE_SHIFT = shift
+                self._run_at_position(
+                    perf_report if i == 0 else PerfConfig.SHIFT_REPORTS[shift],
+                    run_count,
+                    first=i == 0,
+                    last=i == len(CODE_SHIFTS) - 1,
+                )
+        finally:
+            TestConfig.CODE_SHIFT = LLK_CODE_SHIFT
 
+    def _run_at_position(self, perf_report: PerfReport, run_count, first, last):
         results = []
         counter_results_list = []
         code_sizes = {}
+        window_rows = []
 
         if TestConfig.BUILD_MODE in [BuildMode.PRODUCE, BuildMode.DEFAULT]:
             for templates, runtimes, run_type in self.run_configs:
@@ -1042,7 +1088,9 @@ class PerfConfig(TestConfig):
                 self.build_elfs()
 
         if TestConfig.BUILD_MODE == BuildMode.PRODUCE:
-            pytest.skip(TestConfig.SKIP_JUST_FOR_COMPILE_MARKER)
+            if last:
+                pytest.skip(TestConfig.SKIP_JUST_FOR_COMPILE_MARKER)
+            return
 
         PerfConfig.TEST_COUNTER += 1
 
@@ -1062,6 +1110,8 @@ class PerfConfig(TestConfig):
             elf_dir = (
                 TestConfig.ARTEFACTS_DIR / self.test_name / self.variant_id / "elf"
             )
+            if TestConfig.BUILD_MODE == BuildMode.CONSUME and not elf_dir.is_dir():
+                pytest.skip("no ELFs: the compile session did not reach this test")
             components = _CODE_SIZE_COMPONENTS.get(run_type)
             # 4-TRISC tests include SFPU_ISOLATE; L1_TO_L1 code size must count sfpu.elf too.
             if run_type == PerfRunType.L1_TO_L1 and any(
@@ -1073,16 +1123,32 @@ class PerfConfig(TestConfig):
                     TestConfig.get_elf_text_size(elf_dir / f"{c}.elf")
                     for c in components
                 )
+                window_rows += [
+                    (
+                        run_type.name,
+                        c,
+                        (
+                            window_hash.fingerprint(
+                                TestConfig.OBJDUMP, elf_dir / f"{c}.elf"
+                            )
+                            if window_hash.enabled() and first
+                            else ""
+                        ),
+                    )
+                    for c in components
+                ]
 
             variant_raw_data = []
             variant_counter_results = []
+            variant_family_results = []
+            # The measured launches count TILE_LOOP only: INIT's readout would sit between INIT and TILE_LOOP.
+            self.counted_zones = (
+                COUNT_TILE_LOOP if TestConfig.ENABLE_PERF_COUNTERS else 0
+            )
             for run_index in range(run_count):
                 self.write_runtimes_to_L1()
                 self.run_elf_files()
                 self.wait_for_tensix_operations_finished()
-                # Counter config is written by BRISC from built-in array (local L1 write).
-                # Python NOC write is skipped to avoid L1 controller state change that
-                # causes ~7 cycle overhead on Float16 unpack operations.
 
                 profiler_data = Profiler.get_data(
                     self.test_name, self.variant_id, TestConfig.TENSIX_LOCATION
@@ -1092,32 +1158,31 @@ class PerfConfig(TestConfig):
                 assert_zones_dont_overlap(profiler_data)
 
                 if TestConfig.ENABLE_PERF_COUNTERS:
-                    try:
-                        counter_results = read_counters(
-                            location=TestConfig.TENSIX_LOCATION
-                        )
-                        if counter_results is not None and not counter_results.empty:
-                            counter_results["run_index"] = run_index
-                            variant_counter_results.append(counter_results)
-                    except Exception as e:
-                        logger.warning("Error reading counters: {}", e)
+                    self._read_counters_of_launch(
+                        variant_counter_results, run_index, variant_family_results
+                    )
 
                 # Tag profiler data with run index for proper L1-to-L1 pairing
                 profiler_data.df["run_index"] = run_index
                 variant_raw_data.append(profiler_data)
 
+            if TestConfig.ENABLE_PERF_COUNTERS:
+                # INIT counts in launches of its own, the same code up to INIT's end; their timing is not used.
+                self.counted_zones = COUNT_INIT
+                for run_index in range(run_count):
+                    self.write_runtimes_to_L1()
+                    self.run_elf_files()
+                    self.wait_for_tensix_operations_finished()
+                    self._read_counters_of_launch(
+                        variant_counter_results, run_index, variant_family_results
+                    )
+            self.counted_zones = 0
+
             get_stats = Profiler.STATS_FUNCTION[run_type]
             stats_df = get_stats(ProfilerData.concat(variant_raw_data))
-            # A WC build intentionally suppresses ZONE_SCOPED timing events and
-            # emits counter metrics instead. Quasar excludes the WC TRISC flag,
-            # so it still requires wall-clock stats even when counters are requested.
-            counter_only_build = (
-                TestConfig.ENABLE_PERF_COUNTERS
-                and TestConfig.CHIP_ARCH != ChipArchitecture.QUASAR
-            )
-            if not stats_df.empty or not counter_only_build:
-                PerfConfig._validate_profiler_stats(stats_df, run_type)
-                results.append(stats_df)
+            # Both builds record the zones' wall clock; a run without it fails, counters on included.
+            PerfConfig._validate_profiler_stats(stats_df, run_type)
+            results.append(stats_df)
 
             if variant_counter_results:
                 all_counters = pd.concat(variant_counter_results, ignore_index=True)
@@ -1144,7 +1209,9 @@ class PerfConfig(TestConfig):
                     and PerfConfig.COUNTER_REPORT is not None
                 ):
                     counter_csv_df = export_counters(
-                        all_counters,
+                        pd.concat(
+                            [all_counters, *variant_family_results], ignore_index=True
+                        ),
                         run_type_name=run_type.name,
                         zone_names=zone_names,
                     )
@@ -1162,6 +1229,20 @@ class PerfConfig(TestConfig):
             self.passed_runtimes,
         )
         perf_report.append(combined, label=self.test_name)
+        if first:
+            window_hash.write_rows(
+                TestConfig.perf_run_dir(),
+                self.test_name,
+                PerfConfig._build_sweep_frame(
+                    code_sizes,
+                    self.formats_config,
+                    self.unpack_to_dest,
+                    self.dest_acc,
+                    self.passed_templates,
+                    self.passed_runtimes,
+                ),
+                window_rows,
+            )
 
         # Append raw counter data to the separate counter report
         if counter_results_list and PerfConfig.COUNTER_REPORT is not None:

@@ -2,18 +2,19 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <buffer.hpp>
-#include <circular_buffer.hpp>
-#include <global_circular_buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer.hpp>
+#include <tt-metalium/memory/cross_program/global_circular_buffer.hpp>
+#include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 #include <array>
 #include <string>
 
 #include <tt_stl/assert.hpp>
 #include "impl/buffers/circular_buffer.hpp"
 #include "impl/buffers/global_circular_buffer_impl.hpp"
-#include "circular_buffer_config.hpp"
-#include "circular_buffer_constants.h"
-#include "tile.hpp"
+#include "tt-metalium/workload/legacy/circular_buffer_config.hpp"
+#include "tt-metalium/workload/legacy/circular_buffer_constants.h"
+#include "tt-metalium/data_formats/tile.hpp"
 
 namespace tt::tt_metal {
 // We use 16 bits to store tiles_received and tiles_acked.
@@ -31,8 +32,14 @@ CircularBufferImpl::CircularBufferImpl(const CoreRangeSet& core_range_set, const
     TT_FATAL(
         this->config_.remote_buffer_indices().empty(),
         "Remote buffer indices are not supported without a GlobalCircularBuffer");
-    if (globally_allocated()) {
-        globally_allocated_address_ = config.globally_allocated_address().value();
+    if (globally_allocated() && !cb_buffer_is_unbound(config_)) {
+        // The config holds Buffer::address(), which is wrong for a per-core buffer; resolve on this CB's cores.
+        // Without a backing buffer (e.g. a config rebuilt from a trace), keep the stored address.
+        if (config_.shadow_global_buffer != nullptr) {
+            this->assign_global_address();
+        } else {
+            globally_allocated_address_ = config_.globally_allocated_address().value();
+        }
     }
 }
 
@@ -54,9 +61,11 @@ CircularBufferImpl::CircularBufferImpl(
     this->set_global_circular_buffer(global_circular_buffer);
 }
 
+// Merges the descriptor's core ranges as ProgramImpl::add_circular_buffer does, so a program built from a
+// ProgramDescriptor initializes its CBs with the same multicasts as one built with CreateCircularBuffer.
 CircularBufferImpl::CircularBufferImpl(const CBDescriptor& descriptor) :
     id_(reinterpret_cast<uintptr_t>(this)),
-    core_ranges_(descriptor.core_ranges),
+    core_ranges_(descriptor.core_ranges.merge_ranges()),
     config_(descriptor),
     locally_allocated_address_(std::nullopt) {
     this->validate_set_config_attributes();
@@ -69,8 +78,13 @@ CircularBufferImpl::CircularBufferImpl(const CBDescriptor& descriptor) :
             "Remote buffer indices should be specified when using a GlobalCircularBuffer");
         this->set_global_circular_buffer(*descriptor.global_circular_buffer);
     } else {
-        if (globally_allocated()) {
-            globally_allocated_address_ = config_.globally_allocated_address().value();
+        if (globally_allocated() && !cb_buffer_is_unbound(config_)) {
+            // See the constructor above.
+            if (config_.shadow_global_buffer != nullptr) {
+                this->assign_global_address();
+            } else {
+                globally_allocated_address_ = config_.globally_allocated_address().value();
+            }
         }
     }
 }
@@ -169,22 +183,59 @@ uint32_t CircularBufferImpl::address() const {
     if (not locally_allocated_address_.has_value() and not this->globally_allocated()) {
         TT_THROW("Circular buffer has not been allocated, cannot request address at this time!");
     }
+    check_bound();
 
     return this->globally_allocated() ? globally_allocated_address_ : locally_allocated_address_.value();
 }
 
+void CircularBufferImpl::check_bound() const {
+    TT_FATAL(
+        !cb_buffer_is_unbound(config_),
+        "Circular buffer {} on {} is backed by a buffer that is not bound: bind it "
+        "(UpdateDynamicCircularBufferAddress, or apply a program descriptor that names it) before launching the "
+        "program",
+        this->id_,
+        this->core_ranges_.str());
+}
+
+void CircularBufferImpl::set_total_size(uint32_t total_size) {
+    config_.set_total_size(total_size);
+    ++config_generation_;
+}
+
+void CircularBufferImpl::set_page_size(uint8_t buffer_index, uint32_t page_size) {
+    config_.set_page_size(buffer_index, page_size);
+    ++config_generation_;
+}
+
+void CircularBufferImpl::set_global_buffer(const Buffer& buffer, uint32_t total_size, uint32_t address_offset) {
+    // Resolve first so a rejected buffer leaves the CB unchanged.
+    const DeviceAddr base_address =
+        experimental::per_core_allocation::get_shard_base_address(buffer, this->core_ranges_);
+    config_.set_globally_allocated_address_and_total_size(buffer, total_size, address_offset);
+    set_global_base_address(base_address);
+}
+
 void CircularBufferImpl::assign_global_address() {
-    globally_allocated_address_ = config_.shadow_global_buffer->address() + config_.address_offset();
+    // Buffer::address() is only the first core's for a per-core buffer; use this CB's cores.
+    set_global_base_address(
+        experimental::per_core_allocation::get_shard_base_address(*config_.shadow_global_buffer, this->core_ranges_));
+}
+
+void CircularBufferImpl::set_global_base_address(DeviceAddr base_address) {
+    globally_allocated_address_ = base_address + config_.address_offset();
+    ++config_generation_;
 }
 
 void CircularBufferImpl::set_global_circular_buffer(const experimental::GlobalCircularBuffer& global_circular_buffer) {
     TT_FATAL(
         global_circular_buffer.impl().all_cores().contains(this->core_ranges_),
         "Specified cores are not contained in associated GlobalCircularBuffer");
-    this->config().set_globally_allocated_address(global_circular_buffer.cb_buffer());
+    config_.set_globally_allocated_address(global_circular_buffer.cb_buffer());
     this->shadow_global_circular_buffer_ = &global_circular_buffer;
     this->globally_allocated_address_ = global_circular_buffer.buffer_address();
     this->global_circular_buffer_config_address_ = global_circular_buffer.config_address();
+    ++config_generation_;
 }
 
 DeviceAddr CircularBufferImpl::config_address() const { return this->global_circular_buffer_config_address_; }

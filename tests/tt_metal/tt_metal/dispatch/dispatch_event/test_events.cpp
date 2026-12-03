@@ -6,16 +6,16 @@
 #include <fmt/base.h>
 #include <cstddef>
 #include <cstdint>
-#include <tt-metalium/host_api.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
 #include "tt_metal/distributed/mesh_event_impl.hpp"
 #include <memory>
 #include <vector>
 
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/buffer_types.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include "allocator/allocator.hpp"
 #include "command_queue_fixture.hpp"
-#include <tt-metalium/device.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
 #include "device/device_manager.hpp"
 #include "impl/dispatch/dispatch_settings.hpp"
 #include "impl/dispatch/system_memory_manager.hpp"
@@ -23,6 +23,7 @@
 #include <tt-logger/tt-logger.hpp>
 #include "impl/context/metal_context.hpp"
 #include "tt_metal/impl/dispatch/kernels/cq_commands.hpp"
+#include "distributed/mesh_device_impl.hpp"
 
 namespace tt::tt_metal {
 
@@ -33,21 +34,6 @@ constexpr uint32_t completion_queue_page_size = DispatchSettings::TRANSFER_PAGE_
 
 enum class DataMovementMode : uint8_t { WRITE = 0, READ = 1 };
 
-void read_completion_queue_event_id(
-    const SystemMemoryManager& sysmem, ChipId mmio_device_id, uint16_t channel, uint32_t byte_addr, uint32_t& out) {
-    auto& cluster = MetalContext::instance().get_cluster();
-    if (sysmem.is_dram_backed()) {
-        const uint32_t dram_channel = MetalContext::instance()
-                                          .device_manager()
-                                          ->get_active_device(sysmem.get_device_id())
-                                          ->allocator_impl()
-                                          ->get_dram_channel_from_bank_id(sysmem.get_dram_region_bank_id());
-        cluster.read_dram_vec(&out, sizeof(uint32_t), sysmem.get_device_id(), dram_channel, byte_addr);
-    } else {
-        cluster.read_sysmem(&out, sizeof(uint32_t), byte_addr, mmio_device_id, channel);
-    }
-}
-
 TEST_F(UnitMeshCQEventFixture, TestEventsDataMovementWrittenToCompletionQueueInOrder) {
     size_t num_buffers = 100;
     uint32_t page_size = 2048;
@@ -56,16 +42,12 @@ TEST_F(UnitMeshCQEventFixture, TestEventsDataMovementWrittenToCompletionQueueInO
     uint32_t last_read_address = 0;
     auto mesh_device = this->devices_[0];
     auto& cq = mesh_device->mesh_command_queue();
-    auto* device = mesh_device->get_devices()[0];
+    auto* device = mesh_device->impl().get_devices()[0];
 
     for (const DataMovementMode data_movement_mode : {DataMovementMode::READ, DataMovementMode::WRITE}) {
         auto start = std::chrono::system_clock::now();
 
         uint32_t completion_queue_base = device->sysmem_manager().get_completion_queue_read_ptr(0);
-        ChipId mmio_device_id =
-            tt::tt_metal::MetalContext::instance().get_cluster().get_associated_mmio_device(device->id());
-        uint16_t channel =
-            tt::tt_metal::MetalContext::instance().get_cluster().get_assigned_channel_for_device(device->id());
 
         vector<std::shared_ptr<distributed::MeshBuffer>> buffers;
         for (size_t i = 0; i < num_buffers; i++) {
@@ -90,7 +72,7 @@ TEST_F(UnitMeshCQEventFixture, TestEventsDataMovementWrittenToCompletionQueueInO
             for (size_t i = 0; i < num_buffers; i++) {
                 uint32_t host_addr =
                     last_read_address + (i * completion_queue_page_size) + completion_queue_event_offset;
-                read_completion_queue_event_id(device->sysmem_manager(), mmio_device_id, channel, host_addr, event);
+                device->sysmem_manager().backing().read_cq_memory(&event, sizeof(uint32_t), host_addr);
                 EXPECT_EQ(event, ++expected_event_id);  // Event ids start at 1
             }
         } else if (data_movement_mode == DataMovementMode::READ) {
@@ -98,7 +80,7 @@ TEST_F(UnitMeshCQEventFixture, TestEventsDataMovementWrittenToCompletionQueueInO
                 // Extra entry in the completion queue is from the buffer read data.
                 uint32_t host_addr =
                     completion_queue_base + ((2 * i + 1) * completion_queue_page_size) + completion_queue_event_offset;
-                read_completion_queue_event_id(device->sysmem_manager(), mmio_device_id, channel, host_addr, event);
+                device->sysmem_manager().backing().read_cq_memory(&event, sizeof(uint32_t), host_addr);
                 EXPECT_EQ(event, ++expected_event_id);  // Event ids start at 1
                 last_read_address = host_addr - completion_queue_event_offset + completion_queue_page_size;
             }
@@ -242,7 +224,7 @@ TEST_F(UnitMeshCQEventFixture, TestEventsEventsQueryBasic) {
 TEST_F(UnitMeshCQEventFixture, TestEventsMixedWriteBufferRecordWaitSynchronize) {
     auto mesh_device = this->devices_[0];
     auto& cq = mesh_device->mesh_command_queue();
-    auto* device = mesh_device->get_devices()[0];
+    auto* device = mesh_device->impl().get_devices()[0];
     const size_t num_buffers = 2;
     const uint32_t page_size = 2048;
     vector<uint32_t> page(page_size / sizeof(uint32_t));
@@ -253,10 +235,6 @@ TEST_F(UnitMeshCQEventFixture, TestEventsMixedWriteBufferRecordWaitSynchronize) 
     auto start = std::chrono::system_clock::now();
 
     uint32_t completion_queue_base = device->sysmem_manager().get_completion_queue_read_ptr(0);
-    ChipId mmio_device_id =
-        tt::tt_metal::MetalContext::instance().get_cluster().get_associated_mmio_device(device->id());
-    uint16_t channel =
-        tt::tt_metal::MetalContext::instance().get_cluster().get_assigned_channel_for_device(device->id());
     for (size_t i = 0; i < num_buffers; i++) {
         log_debug(tt::LogTest, "i: {} - Going to record event, write, wait, synchronize.", i);
         auto event = std::make_shared<distributed::MeshEvent>(cq.enqueue_record_event_to_host());
@@ -281,7 +259,7 @@ TEST_F(UnitMeshCQEventFixture, TestEventsMixedWriteBufferRecordWaitSynchronize) 
     uint32_t event_id;
     for (size_t i = 0; i < num_buffers * num_events_per_cq; i++) {
         uint32_t host_addr = completion_queue_base + (i * completion_queue_page_size) + completion_queue_event_offset;
-        read_completion_queue_event_id(device->sysmem_manager(), mmio_device_id, channel, host_addr, event_id);
+        device->sysmem_manager().backing().read_cq_memory(&event_id, sizeof(uint32_t), host_addr);
         EXPECT_EQ(event_id, ++expected_event_id);
     }
 

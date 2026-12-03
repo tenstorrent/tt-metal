@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <memory>
+#include <tt-umd/types/noc_id.hpp>
 #include <vector>
 #include <optional>
 #include <limits>
@@ -14,13 +15,12 @@
 #include <tt-metalium/experimental/dispatch_telemetry.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt_stl/assert.hpp>
-#include <umd/device/tt_device/tt_device.hpp>
-#include <umd/device/types/xy_pair.hpp>
+#include <tt-umd/tt_device/tt_device.hpp>
+#include <tt-umd/types/xy_pair.hpp>
 
 #include "impl/dispatch/dispatch_telemetry.hpp"
 #include <hostdevcommon/dispatch_telemetry_types.hpp>
-#include "llrt/tt_cluster.hpp"
-#include "umd/device/types/core_coordinates.hpp"
+#include <tt-umd/types/core_coordinates.hpp>
 
 namespace tt::tt_metal {
 
@@ -28,27 +28,27 @@ namespace {
 
 struct SMCRuntimeTelemetryBuffer {
     tt_xy_pair arc_core;
-    uint32_t addr = 0;
+    uint64_t addr = 0;
     uint32_t size = 0;
 };
 
 std::optional<SMCRuntimeTelemetryBuffer> discover_smc_dispatch_telemetry_control(tt::umd::TTDevice& tt_device) {
-    tt::umd::FirmwareInfoProvider* firmware_info_provider = nullptr;
+    tt::umd::DeviceFirmware* firmware = nullptr;
     try {
-        // Throws when the device has no firmware info provider (ex: simulators)
+        // Throws when the device has no firmware module (ex: simulators)
         // Dispatch telemetry is best-effort: any failure to reach the SMC/firmware side must degrade to
         // "unavailable" rather than propagate, otherwise it would break device init/close on devices that
         // don't back a firmware info provider.
-        firmware_info_provider = tt_device.get_firmware_info_provider();
+        firmware = tt_device.get_device_firmware();
     } catch (...) {
         log_warning(
-            tt::LogMetal, "Dispatch telemetry SMC buffer unavailable (no firmware info provider, e.g. simulator)");
+            tt::LogMetal, "Dispatch telemetry SMC buffer unavailable (no device firmware, e.g. simulator)");
     }
-    if (firmware_info_provider == nullptr) {
+    if (firmware == nullptr) {
         return std::nullopt;
     }
 
-    auto size = firmware_info_provider->get_runtime_telemetry_buffer_size();
+    auto size = firmware->get_runtime_telemetry_buffer_size();
     if (!size.has_value() || size.value() == 0) {
         log_debug(tt::LogMetal, "Dispatch telemetry SMC buffer is unavailable");
         return std::nullopt;
@@ -62,14 +62,19 @@ std::optional<SMCRuntimeTelemetryBuffer> discover_smc_dispatch_telemetry_control
         return std::nullopt;
     }
 
-    auto addr = firmware_info_provider->get_runtime_telemetry_buffer_address();
+    auto addr = firmware->get_runtime_telemetry_buffer_address();
     // 0 is unpublished, not a valid buffer. Same class of versim trap as L1 addr_offset == 0.
     if (!addr.has_value() || addr.value() == 0) {
         log_warning(tt::LogMetal, "Dispatch telemetry SMC buffer address is unavailable or invalid");
         return std::nullopt;
     }
 
-    return SMCRuntimeTelemetryBuffer{.arc_core = tt_device.get_arc_core(), .addr = addr.value(), .size = size.value()};
+    umd::CoreCoord arc_core = tt_device.get_soc_descriptor().get_cores(CoreType::ARC).front();
+    return SMCRuntimeTelemetryBuffer{
+        .arc_core =
+            tt_device.get_soc_descriptor().translate_chip_coord_to_translated(arc_core, umd::get_selected_noc_id()),
+        .addr = addr.value(),
+        .size = size.value()};
 }
 
 template <typename T>
@@ -304,20 +309,20 @@ private:
             };
 
             cq_entries.push_back(CoreEntry{
-                .role = CoreRole::PREFETCH,
-                .virtual_core = smc_xy_to_virtual_core(core_coords.prefetch_xy),
-                .cq_id = cq});
+                    .role = CoreRole::PREFETCH,
+                    .virtual_core = smc_xy_to_virtual_core(core_coords.prefetch_xy),
+                    .cq_id = cq});
             cq_entries.push_back(CoreEntry{
-                .role = CoreRole::DISPATCH,
-                .virtual_core = smc_xy_to_virtual_core(core_coords.dispatch_xy),
-                .cq_id = cq});
+                    .role = CoreRole::DISPATCH,
+                    .virtual_core = smc_xy_to_virtual_core(core_coords.dispatch_xy),
+                    .cq_id = cq});
 
             if (core_coords.dispatch_s_xy != dispatch_telemetry_types::INVALID_SMC_DISPATCH_CORE_COORDS) {
                 // TODO: Handle dispatch_s telemetry once SMC-discovered dispatch_s data is consumed here.
                 cq_entries.push_back(CoreEntry{
-                    .role = CoreRole::DISPATCH_S,
-                    .virtual_core = smc_xy_to_virtual_core(core_coords.dispatch_s_xy),
-                    .cq_id = cq});
+                        .role = CoreRole::DISPATCH_S,
+                        .virtual_core = smc_xy_to_virtual_core(core_coords.dispatch_s_xy),
+                        .cq_id = cq});
             }
 
             entries_per_active_cq.push_back(std::move(cq_entries));
@@ -386,35 +391,35 @@ public:
 
         auto get_work_times = [&](const std::vector<dispatch_telemetry_types::DispatchCoreTelemetry>&
                                       dispatch_core_telemetry_per_cq,
-                                  double& total_work_runtime,  // Cumulative of all work performed
-                                  uint64_t& elapsed_device_time) {
-            for (const auto& dispatch_telemetry : dispatch_core_telemetry_per_cq) {
-                // Uncompress the averaged work time
-                total_work_runtime += dispatch_telemetry.avg_work_runtime_per_worker * total_number_of_cores;
+                double& total_work_runtime,  // Cumulative of all work performed
+                uint64_t& elapsed_device_time) {
+                for (const auto& dispatch_telemetry : dispatch_core_telemetry_per_cq) {
+                    // Uncompress the averaged work time
+                    total_work_runtime += dispatch_telemetry.avg_work_runtime_per_worker * total_number_of_cores;
 
-                for (size_t i = 0; i < dispatch_telemetry_types::MAX_SUB_DEVICES; ++i) {
-                    if (dispatch_telemetry.workers_per_sub_device[i] == 0) {
-                        continue;
-                    }
+                    for (size_t i = 0; i < dispatch_telemetry_types::MAX_SUB_DEVICES; ++i) {
+                        if (dispatch_telemetry.workers_per_sub_device[i] == 0) {
+                            continue;
+                        }
 
-                    // This value is already cumulative
-                    uint64_t sub_device_running_work_time = dispatch_telemetry.current_sub_device_work_runtime[i];
+                        // This value is already cumulative
+                        uint64_t sub_device_running_work_time = dispatch_telemetry.current_sub_device_work_runtime[i];
 
-                    const bool workers_are_in_flight =
-                        dispatch_telemetry.completion_count[i] < dispatch_telemetry.workers_per_sub_device[i];
-                    if (workers_are_in_flight) {
-                        uint32_t in_flight_worker_count =
-                            dispatch_telemetry.workers_per_sub_device[i] - dispatch_telemetry.completion_count[i];
-                        sub_device_running_work_time +=
+                        const bool workers_are_in_flight =
+                            dispatch_telemetry.completion_count[i] < dispatch_telemetry.workers_per_sub_device[i];
+                        if (workers_are_in_flight) {
+                            uint32_t in_flight_worker_count =
+                                dispatch_telemetry.workers_per_sub_device[i] - dispatch_telemetry.completion_count[i];
+                            sub_device_running_work_time +=
                             in_flight_worker_count *
                             (dispatch_telemetry.current_timestamp - dispatch_telemetry.last_work_launch_timestamp[i]);
+                        }
+                        total_work_runtime += static_cast<double>(sub_device_running_work_time);
                     }
-                    total_work_runtime += static_cast<double>(sub_device_running_work_time);
+                    uint64_t current_timestamp = dispatch_telemetry.current_timestamp;
+                    elapsed_device_time = std::max(elapsed_device_time, current_timestamp);
                 }
-                uint64_t current_timestamp = dispatch_telemetry.current_timestamp;
-                elapsed_device_time = std::max(elapsed_device_time, current_timestamp);
-            }
-        };
+            };
 
         double delta_total_work_runtime = 0;
         uint64_t delta_elapsed_device_time = 0;
@@ -437,8 +442,6 @@ public:
         const double avg_work_runtime_per_core = delta_total_work_runtime / static_cast<double>(total_number_of_cores);
         const float core_efficiency = static_cast<float>(avg_work_runtime_per_core / delta_elapsed_device_time);
 
-        // ACTIVE_ETH cores still contribute worker-cycles while N is tensix-only, so the raw
-        // ratio can exceed 1.0. Clamp rather than treating that as a telemetry error.
         TT_ASSERT(core_efficiency >= 0.0f, "If core_efficiency is less than 0%, there is an issue with the telemetry");
         return std::clamp(core_efficiency, 0.0f, 1.0f);
     }

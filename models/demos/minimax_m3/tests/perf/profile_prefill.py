@@ -17,7 +17,7 @@ single chunk profiles both classes; the report separates them by the layer tag.
 
 What you get per zone: summed DEVICE KERNEL DURATION [ns] per device (with the across-device skew),
 op count, bytes moved (from the CSV's input/output shapes + dtypes) and the implied GB/s. Parse with
-    python3 models/demos/minimax_m3/tests/perf/parse_zone_perf.py <ops_perf_results_*.csv> --html report.html
+    python3 models/demos/minimax_m3/tests/perf/visualize_zones.py <ops_perf_results_*.csv>
 
 Zone list — dense layer: input_norm, attn/{qkv_proj,split_heads,qk_norm,rope,kv_write,
 ring_joint_sdpa,concat_heads,o_proj,ccl_out_allreduce}, post_attn_norm, mlp/{gate_up_proj,swiglu,
@@ -93,6 +93,7 @@ from loguru import logger  # noqa: E402
 
 import ttnn  # noqa: E402
 from models.demos.minimax_m3.tt.ccl import L1_SMALL_SIZE  # noqa: E402
+from models.demos.minimax_m3.tt.moe import shared_overlap  # noqa: E402
 from models.demos.minimax_m3.utils.fabric_env import ccl_topology_from_env, fabric_config_from_env  # noqa: E402
 
 
@@ -109,10 +110,6 @@ def _raise_nproc_limit():
         except (ValueError, OSError) as e:
             print(f"[zone-prof] WARNING: could not raise RLIMIT_NPROC (soft={soft}): {e}", file=sys.stderr)
 
-
-# MSA layers pick the top-16 of 128-token blocks; topk_large_indices aborts with fewer than 16 blocks,
-# so a chunk must cover at least this many tokens. Keep in sync with tt/attention/msa.py.
-MSA_MIN_TOKENS = 16 * 128  # 2048
 
 # sparse_attention_freq marks layers 0-2 dense and 3-59 sparse (tt/layer.py).
 FIRST_SPARSE_LAYER = 3
@@ -145,8 +142,9 @@ def plan(chunk: int, cache: int):
     chunks (the runtime fills the cache one chunk at a time, so a partial prefix is not reachable),
     and `total` is the cache capacity the KV cache must be allocated for.
     """
-    assert chunk % 1024 == 0, f"chunk ({chunk}) must be a multiple of 1024 (MSA needs S%1024==0)"
-    assert chunk >= MSA_MIN_TOKENS, f"chunk ({chunk}) below the MSA floor {MSA_MIN_TOKENS}"
+    # Whole 128-token MSA blocks per SP rank (SP <= 8). A cold chunk below the 2048-token top-k window reads
+    # the KV cache, so there is no 2048 floor.
+    assert chunk > 0 and chunk % 1024 == 0, f"chunk ({chunk}) must be a positive multiple of 1024"
     n_prefix = cache // chunk
     cache_aligned = n_prefix * chunk
     n_chunks = n_prefix + 1
@@ -272,6 +270,9 @@ def main():
     stage = int(os.getenv("PROFILE_STAGE", "0"))
     assert stages in (1, 2, 4), f"PROFILE_STAGES must be 1, 2 or 4 (got {stages})"
     assert 0 <= stage < stages, f"PROFILE_STAGE={stage} out of range for {stages} stages"
+    n_media = int(os.getenv("PROFILE_MEDIA", "0"))
+    media_tokens = int(os.getenv("PROFILE_MEDIA_TOKENS", "576"))
+    assert n_media * media_tokens <= chunk, f"PROFILE_MEDIA={n_media} images of {media_tokens} tokens exceed the chunk"
     fabric_config = fabric_config_from_env()
 
     n_chunks, cache, total = plan(chunk, cache_req)
@@ -338,6 +339,13 @@ def main():
 
         runtime._on_layer_complete = on_layer_complete
 
+        if n_media:
+            from models.demos.minimax_m3.multimodal.stub_reader import StubEmbeddingReader
+
+            # Before compile(), which warms the splice only when a reader is installed.
+            runtime.media_embedding_reader = StubEmbeddingReader(hf_config.hidden_size)
+            print(f"[zone-prof] media reader: StubEmbeddingReader(hidden={hf_config.hidden_size})", flush=True)
+
         # --- 1. WARMUP: JIT-compiles every op and populates the program cache. Its ops land in the CSV
         # too, but outside the `profiled_chunk` zone, so the parser drops them.
         print(f"[zone-prof] warmup / compile ({num_layers}L, SP={sp} x TP={tp} + EP={sp * tp}) ...", flush=True)
@@ -347,10 +355,22 @@ def main():
 
         tokens = load_tokens(total)
 
-        def prefill_chunk(c):
+        def media_refs_for(c):
+            from models.demos.common.prefill.media.stub_keys import stub_media_key
+            from models.demos.common.prefill.prefill_chunk import MediaRef
+
+            a = c * chunk
+            return [
+                MediaRef(0, a + i * media_tokens, a + (i + 1) * media_tokens, stub_media_key(media_tokens, i))
+                for i in range(n_media)
+            ]
+
+        def prefill_chunk(c, media_refs=()):
             a = c * chunk
             inp = runtime.make_chunk_input(tokens[a : a + chunk])
-            out = runtime.prefill_chunk(inp, kv_cache, slot_id=0, actual_start=a, actual_end=a + chunk)
+            out = runtime.prefill_chunk(
+                inp, kv_cache, slot_id=0, actual_start=a, actual_end=a + chunk, media_refs=media_refs
+            )
             if out is not None:  # a non-last stage returns the hidden state meant for the next stage
                 out.deallocate(True)
 
@@ -383,6 +403,7 @@ def main():
             else "no reads inside the chunk — op-to-op latency is clean"
         )
         print(
+            f"[zone-prof] media: {n_media} x {media_tokens}-token refs on the profiled chunk\n"
             f"[zone-prof] profiling the final chunk: {chunk} tok @ {cache} cache "
             f"(zones {'ON' if ZONES_ENABLED else 'OFF'}, {read_note}) ...",
             flush=True,
@@ -391,7 +412,7 @@ def main():
         state["in_chunk"] = True
         t0 = time.perf_counter()
         with zone("profiled_chunk", COARSE):
-            prefill_chunk(n_chunks - 1)
+            prefill_chunk(n_chunks - 1, media_refs=media_refs_for(n_chunks - 1))
             ttnn.synchronize_device(mesh)
         wall = time.perf_counter() - t0
         state["in_chunk"] = False
@@ -404,14 +425,15 @@ def main():
             f"  wall-clock: {wall*1e3:.1f} ms  ({chunk_reads} profiler reads inside the chunk, "
             f"{prefix_reads} before it)\n"
             f"  device-kernel time per zone: parse the ops CSV with\n"
-            f"    python3 models/demos/minimax_m3/tests/perf/parse_zone_perf.py "
-            f"<generated/profiler/reports/*/ops_perf_results_*.csv> --html zones.html",
+            f"    python3 models/demos/minimax_m3/tests/perf/visualize_zones.py "
+            f"<generated/profiler/reports/*/ops_perf_results_*.csv>",
             flush=True,
         )
         print("[zone-prof] DONE", flush=True)
     finally:
         # Sub-mesh first: closing the parent runs a final profiler read on the parent's command queue,
         # and MeshDevice::close then refuses to close a mesh whose child still holds an in-use queue.
+        shared_overlap.release_all()
         for sub in galaxy.get_submeshes():
             ttnn.close_mesh_device(sub)
         ttnn.close_mesh_device(galaxy)

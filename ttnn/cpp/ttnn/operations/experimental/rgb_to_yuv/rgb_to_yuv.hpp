@@ -6,6 +6,7 @@
 
 #include <optional>
 #include <tuple>
+#include <tt_stl/assert.hpp>
 #include "ttnn/tensor/tensor.hpp"
 #include "device/rgb_to_yuv_device_op_types.hpp"
 
@@ -50,6 +51,7 @@ inline prim::YUVCoefficients yuv_coefficients(YUVColorSpace color_space, RGBRang
             kr = 0.2627f;
             kb = 0.0593f;
             break;
+        default: TT_THROW("Unsupported YUV color space");
     }
     const float kg = 1.f - kr - kb;
 
@@ -94,7 +96,8 @@ std::tuple<Tensor, Tensor, Tensor> rgb_to_yuv(
     RGBRange input_range = RGBRange::MinusOneToOne,
     YUVRange output_range = YUVRange::Limited,
     const std::optional<prim::YUVCoefficients>& coefficients = std::nullopt,
-    const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt);
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt,
+    bool wide_rows = false);
 
 // BT.601 / BT.709 coefficients for input ∈ [-1, 1] → limited-range uint8.
 inline prim::YUVCoefficients yuv_bt601_coefficients() {

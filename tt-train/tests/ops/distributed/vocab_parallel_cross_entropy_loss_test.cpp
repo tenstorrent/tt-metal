@@ -6,21 +6,18 @@
 
 #include <cstdint>
 #include <random>
-#include <umd/device/cluster.hpp>
+#include <stdexcept>
+#include <string>
 
 #include "autograd/auto_context.hpp"
 #include "core/system_utils.hpp"
 #include "core/tt_tensor_utils.hpp"
 #include "ops/distributed/losses.hpp"
 #include "ops/losses.hpp"
+#include "test_utils/mesh_utils.hpp"
 #include "ttnn/distributed/distributed_tensor.hpp"
-#include "ttnn_fixed/distributed/tt_metal.hpp"
 
 namespace {
-
-auto check_board_is_n300() {
-    return tt::umd::Cluster::create_cluster_descriptor()->get_board_type(0) == tt::BoardType::N300;
-}
 
 // Reference: standard cross-entropy loss = mean_over_positions( log_normalizer − target_logit )
 //   log_normalizer = global_max + log(sum(exp(x − global_max)))
@@ -141,19 +138,9 @@ xt::xarray<float> cross_entropy_grad_reference_per_position(
 
 }  // namespace
 
-class ShardedCrossEntropyLossTest : public ::testing::Test {
+class ShardedCrossEntropyLossTest : public ttml::test_utils::Mesh1x2Fixture {
 protected:
-    void SetUp() override {
-        if (!check_board_is_n300()) {
-            GTEST_SKIP() << "Skipping N300 specific tests";
-        }
-        ttml::ttnn_fixed::distributed::enable_fabric(2U);
-        ttml::autograd::ctx().open_device(tt::tt_metal::distributed::MeshShape(1, 2));
-        ttml::autograd::ctx().set_seed(42);
-    }
-
-    void TearDown() override {
-        ttml::autograd::ctx().close_device();
+    ShardedCrossEntropyLossTest() : Mesh1x2Fixture(/*seed=*/42) {
     }
 };
 
@@ -774,4 +761,43 @@ TEST_F(ShardedCrossEntropyLossTest, NoneReductionSummedMatchesMean) {
     const float mean_val = mean_xt[0](0, 0, 0, 0);
     const float none_summed = static_cast<float>(xt::sum(none_xt[0])()) / static_cast<float>(B * S);
     EXPECT_NEAR(mean_val, none_summed, 5e-2F);
+}
+
+// The loss takes each device's columns as its own slice of the vocab, so it refuses logits laid out any other way
+// across the TP axis. Replicated logits (from a head that gathers its output) would count the vocab once per device and
+// put the loss log(tp) too high. Logits sharded along the sequence hold no slice of the vocab at all.
+TEST_F(ShardedCrossEntropyLossTest, RefusesLogitsNotShardedAlongTheVocab) {
+    SKIP_FOR_WATCHER();
+
+    using namespace ttml;
+    using Placement = tt::tt_metal::distributed::MeshMapperConfig::Placement;
+    using Replicate = tt::tt_metal::distributed::MeshMapperConfig::Replicate;
+    using Shard = tt::tt_metal::distributed::MeshMapperConfig::Shard;
+
+    auto* device = &autograd::ctx().get_device();
+    const uint32_t B = 1U, S = 64U, V = 64U;
+
+    // The targets are sharded like the logits' positions, so the shape checks pass and only the layout is refused.
+    auto expect_refused = [&](Placement logits_placement, Placement targets_placement, const std::string& layout) {
+        auto logits_mapper = ttnn::distributed::TensorToMesh::create(
+            *device, {.placements = ttsl::SmallVector<Placement>{Replicate{}, logits_placement}});
+        auto targets_mapper = ttnn::distributed::TensorToMesh::create(
+            *device, {.placements = ttsl::SmallVector<Placement>{Replicate{}, targets_placement}});
+        auto logits = autograd::create_tensor(
+            core::from_xtensor<float, ttnn::DataType::BFLOAT16>(
+                xt::xarray<float>(xt::zeros<float>({B, 1U, S, V})), device, ttnn::Layout::TILE, &logits_mapper),
+            true);
+        auto targets = autograd::create_tensor(
+            core::from_xtensor<uint32_t, ttnn::DataType::UINT32>(
+                xt::xarray<uint32_t>(xt::zeros<uint32_t>({B, S})), device, ttnn::Layout::ROW_MAJOR, &targets_mapper),
+            false);
+        try {
+            ops::distributed::vocab_parallel_cross_entropy_loss(logits, targets, /*cluster_axis=*/1U);
+            ADD_FAILURE() << "vocab_parallel_cross_entropy_loss took " << layout << " logits";
+        } catch (const std::runtime_error& error) {
+            EXPECT_NE(std::string(error.what()).find("there they are " + layout), std::string::npos) << error.what();
+        }
+    };
+    expect_refused(Replicate{}, Replicate{}, "replicated");
+    expect_refused(Shard{2}, Shard{1}, "sharded along dim 2");
 }

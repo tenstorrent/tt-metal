@@ -6,14 +6,16 @@
 #include <chrono>
 #include <csignal>
 #include <cstdint>
+#include <tt-metalium/discovery/cluster.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/memory_reporter.hpp>
+#include <tt-metalium/observability/memory_reporter.hpp>
 
 #include "autograd/auto_context.hpp"
 #include "autograd/tensor.hpp"
 #include "core/clip_grad_norm.hpp"
 #include "core/distributed/distributed.hpp"
 #include "core/distributed/socket_manager.hpp"
+#include "core/parameter_dtype.hpp"
 #include "core/tt_tensor_utils.hpp"
 #include "datasets/dataloader.hpp"
 #include "datasets/in_memory_token_dataset.hpp"
@@ -27,7 +29,6 @@
 #include "ops/binary_ops.hpp"
 #include "ops/distributed/losses.hpp"
 #include "ops/losses.hpp"
-#include "optimizers/remote_optimizer.hpp"
 #include "tokenizers/char_tokenizer.hpp"
 #include "ttnn/distributed/create_socket.hpp"
 #include "ttnn/distributed/distributed_tensor.hpp"
@@ -35,6 +36,7 @@
 #include "ttnn_fixed/trivial_ttnn_ops.hpp"
 #include "utils.hpp"
 #include "utils/memory_utils.hpp"
+#include "utils/training_utils.hpp"
 
 namespace {
 
@@ -123,7 +125,7 @@ uint64_t get_number_of_parameters(Model &model, bool tp) {
     auto parameters = get_model_parameters(model);
     uint64_t num_params = 0;
     for (const auto &[name, tensor_ptr] : parameters) {
-        auto tensor = tensor_ptr->get_value();
+        const auto &tensor = tensor_ptr->get_value(ttml::autograd::PreferredPrecision::NATIVE);
         auto params_in_tensor = tensor.logical_volume();
         if (tp && (contains(name, "fc") || contains(name, "linear") || contains(name, "mlp/w"))) {
             auto tp_size = ttml::autograd::ctx().get_parallelism_context().get_tp_size();
@@ -174,6 +176,8 @@ struct TrainingConfig {
 TrainingConfig parse_config(const YAML::Node &yaml_config) {
     TrainingConfig config;
     auto training_config = yaml_config["training_config"];
+    // A typo under precision stops the run here, before the model is built.
+    ttml::core::validate_precision_config(training_config);
     config.project_name = training_config["project_name"].as<std::string>("tt_train_nano_gpt");
     config.seed = training_config["seed"].as<uint32_t>();
     config.model_save_interval = training_config["model_save_interval"].as<uint32_t>(config.model_save_interval);
@@ -216,9 +220,16 @@ MultihostConfig parse_multihost_config(const YAML::Node &yaml_config) {
         throw std::runtime_error("Unknown socket type: " + socket_type_str);
     }
 
+    const auto pipeline_parallel_config = multihost_config["pipeline_parallel_config"];
+    if (config.enable_mpi && !pipeline_parallel_config) {
+        throw std::runtime_error(
+            "multihost_config.enabled requires pipeline_parallel_config: nano_gpt's multihost mode runs pipeline "
+            "parallel training only.");
+    }
+
     ttml::autograd::ctx().initialize_socket_manager(config.socket_type);
 
-    if (auto pipeline_parallel_config = multihost_config["pipeline_parallel_config"]) {
+    if (pipeline_parallel_config) {
         config.pipeline_parallel_config =
             ttml::models::distributed::pipeline_parallel_llama::read_config(pipeline_parallel_config);
     }
@@ -235,6 +246,7 @@ struct DeviceConfig {
     bool enable_ddp = false;
     bool enable_tp = false;
     bool enable_cp = false;
+    bool cp_reuse_forward_kv = false;
 };
 
 DeviceConfig parse_device_config(const YAML::Node &yaml_config) {
@@ -247,6 +259,7 @@ DeviceConfig parse_device_config(const YAML::Node &yaml_config) {
     config.enable_ddp = device_node["enable_ddp"].as<bool>(false);
     config.enable_tp = device_node["enable_tp"].as<bool>(false);
     config.enable_cp = device_node["enable_cp"].as<bool>(false);
+    config.cp_reuse_forward_kv = device_node["cp_reuse_forward_kv"].as<bool>(false);
 
     auto mesh_shape_node = device_node["mesh_shape"];
     bool multidevice = config.enable_ddp || config.enable_tp || config.enable_cp;
@@ -304,10 +317,6 @@ inline int get_mpi_rank_or_zero() {
     auto &ctx = ttml::autograd::ctx();
     auto distributed_ctx = ctx.get_distributed_context();
     return distributed_ctx ? *distributed_ctx->rank() : 0;
-}
-
-inline bool is_three_tier_training(const MultihostConfig &config) {
-    return config.enable_mpi && !is_pipeline_parallel_enabled(config);
 }
 
 inline bool is_last_pipeline_stage(const MultihostConfig &config) {
@@ -393,13 +402,17 @@ int main(int argc, char **argv) {
         multihost_config = parse_multihost_config(YAML::LoadFile(multihost_config_name));
     }
 
+    if (is_pipeline_parallel_enabled(multihost_config)) {
+        optimizer_node["allow_empty_param_groups"] = true;
+    }
+
     // Calculate total number of devices from mesh shape (handles both 1D and 2D meshes)
     uint32_t num_devices = 1;
     for (uint32_t i = 0; i < device_config.mesh_shape.dims(); ++i) {
         num_devices *= device_config.mesh_shape[i];
     }
 
-    // enable fabric config for 3-tier architecture, tp, ddp, cp
+    // enable fabric config for fabric sockets between hosts, tp, ddp, cp
     if (multihost_config.socket_type == SocketType::FABRIC || device_config.enable_tp || device_config.enable_ddp ||
         device_config.enable_cp) {
         fmt::print("Enabling fabric\n");
@@ -431,6 +444,7 @@ int main(int argc, char **argv) {
         fmt::println("Device config:");
         fmt::println("  Tensor parallel enabled: {}", device_config.enable_tp);
         fmt::println("  Context parallel enabled: {}", device_config.enable_cp);
+        fmt::println("  CP reuse forward K/V: {}", device_config.cp_reuse_forward_kv);
         fmt::println("  Distributed data-parallel enabled: {}", device_config.enable_ddp);
         fmt::println("  Mesh shape: {}", device_config.mesh_shape);
         fmt::println("  Device IDs: {}", device_config.device_ids);
@@ -438,7 +452,9 @@ int main(int argc, char **argv) {
         ttml::autograd::ctx().initialize_parallelism_context(
             {.enable_ddp = device_config.enable_ddp,
              .enable_tp = device_config.enable_tp,
-             .enable_cp = device_config.enable_cp});
+             .cp = device_config.enable_cp ? std::make_optional(ttml::autograd::ContextParallelConfig{
+                                                 .reuse_forward_kv = device_config.cp_reuse_forward_kv})
+                                           : std::nullopt});
     }
 
     if (multihost_config.enable_mpi) {
@@ -470,7 +486,6 @@ int main(int argc, char **argv) {
 
     auto schedule_func = schedulers.at(training_config.scheduler_type);
 
-    fmt::print("Max steps {}\n", training_config.max_steps);
     fmt::print("Batch size {}\n", training_config.batch_size);
     fmt::print("Gradient accumulation steps {}\n", training_config.gradient_accumulation_steps);
     fmt::print("Total batch size {}\n", training_config.batch_size * training_config.gradient_accumulation_steps);
@@ -534,12 +549,20 @@ int main(int argc, char **argv) {
     auto dataset = create_dataset(text_or_tokens, sequence_length, model_config);
 
     fmt::print("Dataset size: {}\n", dataset.get_size());
-    if (dataset.get_size() == 0) {
-        throw std::runtime_error(fmt::format(
-            "Dataset is empty: {} holds fewer than sequence_length + 1 = {} tokens",
-            training_config.data_path,
-            sequence_length + 1));
-    }
+    const auto [steps_per_epoch, effective_max_steps] = compute_training_steps(
+        dataset,
+        training_config.data_path,
+        sequence_length,
+        training_config.batch_size,
+        training_config.gradient_accumulation_steps,
+        training_config.max_steps,
+        training_config.num_epochs);
+    fmt::print("Steps per epoch {:.2f}\n", steps_per_epoch);
+    fmt::print(
+        "Effective max steps {} (max_steps {}, num_epochs {})\n",
+        effective_max_steps,
+        training_config.max_steps,
+        training_config.num_epochs);
 
     struct CachedHostData {
         std::vector<uint32_t> data;
@@ -687,6 +710,18 @@ int main(int argc, char **argv) {
         ttml::utils::MemoryUsageTracker::snapshot("MODEL_CREATION");
     }
 
+    // Before anything is loaded and the optimizer is created (see core::store_trainable_parameters_as for the load
+    // order). Save-and-exit exports the weights in the dtype the model builds, so it skips the conversion.
+    if (save_and_exit_path.empty()) {
+        if (auto master_dtype =
+                ttml::core::apply_precision_config(yaml_config["training_config"], get_model_parameters(model))) {
+            fmt::print("Master dtype: {}\n", *master_dtype);
+        }
+        if (auto reduce_dtype = ttml::autograd::ctx().get_gradient_reduce_dtype()) {
+            fmt::print("Reduce dtype: {}\n", *reduce_dtype);
+        }
+    }
+
     if (!safetensors_path.empty()) {
         fmt::print("Loading model from safetensors path: {}\n", safetensors_path);
         model->load_from_safetensors(safetensors_path);
@@ -714,37 +749,18 @@ int main(int argc, char **argv) {
 
     fmt::print("Total parameters: {}\n", get_number_of_parameters(model, device_config.enable_tp));
 
-    auto select_optimizer =
-        [&model, &optimizer_node, &multihost_config]() -> std::unique_ptr<ttml::optimizers::OptimizerBase> {
-        if (is_three_tier_training(multihost_config)) {
-            return std::make_unique<ttml::optimizers::RemoteOptimizer>(
-                get_model_parameters(model), multihost_config.num_mh_workers);
-        }
-        return ttml::optimizers::create_optimizer(optimizer_node, get_model_parameters(model));
-    };
-
-    auto optimizer = select_optimizer();
+    auto optimizer = ttml::optimizers::create_optimizer(optimizer_node, get_model_parameters(model));
 
     if (optimizer->get_name() == "NoOp") {
         fmt::print("WARNING: Using NoOp optimizer - parameters will NOT be updated.\n");
-    } else if (is_three_tier_training(multihost_config)) {
-        fmt::println("Remote optimizer configured!");
     } else {
         fmt::print("Optimizer: {}\n", optimizer->get_name());
         // TODO: Replace with print_stats() after #38756 is resolved
-        fmt::print("    Learning rate: {}\n", optimizer->get_lr());
+        fmt::print("    Learning rates: {}\n", optimizer->get_group_lrs());
     }
-    auto scheduler = schedule_func(optimizer.get(), training_config.max_steps);
+    auto scheduler = schedule_func(optimizer.get(), effective_max_steps);
 
-    if (is_three_tier_training(multihost_config)) {
-        auto *optimizer_ptr = dynamic_cast<ttml::optimizers::RemoteOptimizer *>(optimizer.get());
-        if (!optimizer_ptr) {
-            throw std::runtime_error("Optimizer is not RemoteOptimizer");
-        }
-        fmt::println("[worker] Remote optimizer receiving weights from rank {}", multihost_config.num_mh_workers);
-        optimizer_ptr->receive_weights();
-        fmt::println("[worker] Remote optimizer received weights from rank {}", multihost_config.num_mh_workers);
-    } else if (optimizer->get_name() == "NoOp") {
+    if (optimizer->get_name() == "NoOp") {
         fmt::print("Skipping training state load (NoOp optimizer)\n");
     } else {
         // otherwise proceed with normal loading training state if necessary
@@ -762,7 +778,7 @@ int main(int argc, char **argv) {
     }
 
     if (multihost_config.enable_mpi && training_config.use_clip_grad_norm) {
-        throw std::logic_error("Clip grad norm is not supported with 3 tier training");
+        throw std::logic_error("Clip grad norm is not supported with multihost training");
     }
 
     if (device_config.enable_ddp) {
@@ -786,7 +802,6 @@ int main(int argc, char **argv) {
         return loss_float / static_cast<float>(loss_xtensors.size());
     };
 
-    const uint32_t num_epochs = training_config.num_epochs;
     const uint32_t accumulation_steps = training_config.gradient_accumulation_steps;
     auto gradient_accumulator_helper = GradientAccumulator(accumulation_steps);
 
@@ -807,7 +822,8 @@ int main(int argc, char **argv) {
     const bool use_vocab_parallel_loss = device_config.enable_tp;
 
     // Training loop
-    for (uint32_t epoch = 0; num_epochs == 0 || epoch < num_epochs; ++epoch) {
+    uint32_t completed_epochs = ttml::utils::epochs_completed(optimizer->get_steps(), steps_per_epoch);
+    while (optimizer->get_steps() < effective_max_steps) {
         for (auto [features, target, masks] : train_dataloader) {
             ttml::autograd::ctx().get_profiler().read_results(device, "dataloader_step_done");
 
@@ -851,8 +867,7 @@ int main(int argc, char **argv) {
             if (gradient_accumulator_helper.should_step()) {
                 // synchronize gradients for multi-device case, no-op if single device
                 auto parameters = get_model_parameters(model);
-                if ((device_config.enable_ddp || device_config.enable_cp) &&
-                    !is_three_tier_training(multihost_config)) {
+                if (device_config.enable_ddp || device_config.enable_cp) {
                     ttml::core::distributed::synchronize_gradients(parameters);
                 }
                 ttml::autograd::ctx().get_profiler().read_results(device, "gradient_sync_done");
@@ -882,10 +897,18 @@ int main(int argc, char **argv) {
                         average_loss,
                         (double)duration / 1000,
                         device->num_program_cache_entries());
+                    const uint32_t epochs_now = ttml::utils::epochs_completed(global_step, steps_per_epoch);
+                    while (completed_epochs < epochs_now) {
+                        ++completed_epochs;
+                        if (multihost_config.enable_mpi) {
+                            fmt::print("[Rank {}] ", *ttml::autograd::ctx().get_distributed_context()->rank());
+                        }
+                        fmt::print("Epoch {} completed\n", completed_epochs);
+                    }
                 }
 
                 if (!multihost_config.enable_mpi) {
-                    // save training state if it's not 3 tier training
+                    // multihost runs don't save the training state
                     if (!model_config.model_path.empty() && training_config.model_save_interval > 0 &&
                         global_step % training_config.model_save_interval == 0) {
                         save_training_state(
@@ -896,7 +919,7 @@ int main(int argc, char **argv) {
                 ttml::autograd::ctx().get_profiler().read_results(
                     device, fmt::format("iteration_{}", global_step), /* dump_results */ true);
 
-                if (global_step >= training_config.max_steps) {
+                if (global_step >= effective_max_steps) {
                     break;
                 }
 
@@ -913,13 +936,10 @@ int main(int argc, char **argv) {
                 }
             }
         }
-        if (optimizer->get_steps() >= training_config.max_steps) {
-            break;
-        }
     }
 
     if (!multihost_config.enable_mpi) {
-        // save training state if it's not 3 tier training
+        // multihost runs don't save the training state
         if (!model_config.model_path.empty()) {
             save_training_state(
                 model_config.model_path, model, scheduler, model_config.model_type, optimizer->get_name());
@@ -930,7 +950,7 @@ int main(int argc, char **argv) {
     auto duration = std::chrono::duration_cast<std::chrono::microseconds>(end_timer - start_timer).count();
     fmt::print(
         "{} Steps training time: {} s, cache entries: {}\n",
-        training_config.max_steps,
+        effective_max_steps,
         (double)duration / 1000000.,
         device->num_program_cache_entries());
 

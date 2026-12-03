@@ -14,11 +14,16 @@
 #include <vector>
 
 #include <tt-metalium/experimental/dispatch_context.hpp>
-#include <tt-metalium/hal_types.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 
 #include "device_fixture.hpp"
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include "impl/program/slow_dispatch.hpp"
+#include "distributed/mesh_device_impl.hpp"
 
 namespace tt::tt_metal {
 
@@ -26,7 +31,7 @@ namespace {
 
 constexpr uint32_t MARKER = 0xC0FFEE01;
 // One data-movement kernel that writes its second runtime arg to the L1 address in its first.
-constexpr const char* MARKER_KERNEL = "tests/tt_metal/tt_metal/test_kernels/misc/write_l1_marker.cpp";
+constexpr const char* MARKER_KERNEL = "tests/tt_metal/tt_metal/test_kernels/misc/write_l1_marker_named_args.cpp";
 
 uint32_t read_word(IDevice* device, const CoreCoord& core, uint32_t addr) {
     std::vector<uint32_t> words;
@@ -39,20 +44,33 @@ uint32_t read_word(IDevice* device, const CoreCoord& core, uint32_t addr) {
 // Slow dispatch only: the fixture skips otherwise.
 TEST_F(MeshDeviceFixture, TensixConfigureProgramWithoutLaunchInstallsButDoesNotRun) {
     for (const auto& mesh : devices_) {
-        IDevice* device = mesh->get_devices().at(0);
+        auto* device = mesh->impl().get_devices().at(0);
         const CoreCoord core{0, 0};
         // Nothing is allocated in this test, so the allocator's base is free scratch.
         const auto addr = static_cast<uint32_t>(device->allocator()->get_base_allocator_addr(HalMemType::L1));
         std::vector<uint32_t> zero{0};
         detail::WriteToDeviceL1(device, core, addr, zero);
 
-        Program program = CreateProgram();
-        KernelHandle kernel = CreateKernel(
-            program,
-            MARKER_KERNEL,
-            core,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default});
-        SetRuntimeArgs(program, kernel, core, {addr, MARKER});
+        // Metal 2.0 program. config_1xx applies only on Wormhole/Blackhole and is ignored on Quasar.
+        const KernelSpecName MARKER_KERNEL_NAME{"write_l1_marker"};
+        KernelSpec kernel_spec{
+            .unique_id = MARKER_KERNEL_NAME,
+            .source = MARKER_KERNEL,
+            .runtime_arg_schema = {.runtime_arg_names = {"address", "value"}},
+            .hw_config = DataMovementHardwareConfig{
+                .config_1xx = DataMovementHardwareConfig::DataMovement1XXConfig{
+                    .processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default}}};
+        ProgramSpec spec{
+            .name = "configure_without_launch",
+            .kernels = {kernel_spec},
+            .work_units = {{.name = "main", .kernels = {MARKER_KERNEL_NAME}, .target_nodes = core}},
+        };
+        Program program(*mesh, spec);
+        ProgramRunArgs run_args;
+        run_args.kernel_run_args = {ProgramRunArgs::KernelRunArgs{
+            .kernel = MARKER_KERNEL_NAME,
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(core, {{"address", addr}, {"value", MARKER}})}};
+        program.set_program_run_args(run_args);
 
         // Configured: the launch message names a binary, but the kernel has not run.
         experimental::ConfigureProgramWithoutLaunch(device, program);
@@ -70,7 +88,8 @@ TEST_F(MeshDeviceFixture, TensixConfigureProgramWithoutLaunchInstallsButDoesNotR
         EXPECT_EQ(again.launch_kernel_config(), cfg.launch_kernel_config());
 
         // The same program, launched for real, runs.
-        detail::LaunchProgram(device, program);
+        slow_dispatch::LaunchProgramAsync(*device, program, /*force_slow_dispatch=*/false);
+        slow_dispatch::WaitProgramDone(*device, program);
         EXPECT_EQ(read_word(device, core, addr), MARKER) << "the same program launched normally writes the marker";
     }
 }

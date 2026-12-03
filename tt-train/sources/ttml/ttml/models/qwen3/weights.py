@@ -13,8 +13,8 @@ Contents:
 
   - Weight permutation / inverse-permutation helpers (HF <-> ttml layout)
   - ``build_weight_mapping_single``: HF -> ttml parameter name mapping
-  - ``torch_to_ttml``: torch tensor -> bfloat16 TILE ttml tensor, with an
-    optional ``mapper`` for FSDP-distributed upload
+  - ``torch_to_ttml``: torch tensor -> TILE ttml tensor (bfloat16 unless ``dtype``
+    says otherwise), with an optional ``mapper`` for FSDP-distributed upload
   - ``load_weights_from_hf``: HF state-dict -> ttml Qwen3 model, supporting both
     the single-device / replicated path (``sharded=False``) and the
     FSDP-sharded, already-materialized path (``sharded=True``)
@@ -230,23 +230,23 @@ def expected_fused_load_shape(config, hf_name: str, tie_word_embeddings: bool = 
 # =====================================================================
 
 
-def torch_to_ttml(t: torch.Tensor, mapper: Any = None) -> "ttml.autograd.Tensor":
-    """Convert a torch tensor to a bfloat16 TILE tensor on the active device.
+def torch_to_ttml(
+    t: torch.Tensor, mapper: Any = None, dtype: ttnn.DataType = ttnn.DataType.BFLOAT16
+) -> "ttml.autograd.Tensor":
+    """Convert a torch tensor to a TILE tensor of ``dtype`` (bfloat16 by default) on the active device.
 
     When ``mapper`` is ``None`` the tensor is uploaded to a single device (or
     replicated by the default mesh behaviour) -- the original eager path. When a
     ``mapper`` (a ``ttnn`` mesh mapper) is provided the full host tensor is
     distributed across the mesh according to the mapper's placements, so an
     FSDP-sharded parameter only ever lands on device as its per-device slice
-    (the full weight stays in host RAM). This mirrors how
-    ``ttml.fsdp._shard_replicated_param`` redistributes via
-    ``Tensor.from_numpy(full_np, TILE, dtype, mapper)``.
+    (the full weight stays in host RAM).
     """
     if mapper is not None:
         full_np = t.float().numpy()
-        return ttml.autograd.Tensor.from_numpy(full_np, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16, mapper)
+        return ttml.autograd.Tensor.from_numpy(full_np, ttnn.Layout.TILE, dtype, mapper)
     device = ttml.autograd.AutoContext.get_instance().get_device()
-    ttnn_host = ttnn.from_torch(t, dtype=ttnn.bfloat16)
+    ttnn_host = ttnn.from_torch(t, dtype=dtype)
     ttnn_dev = ttnn.to_device(ttnn_host, device)
     ttnn_tiled = ttnn.tilize_with_zero_padding(ttnn_dev)
     return ttml.autograd.create_tensor(ttnn_tiled)
@@ -276,13 +276,13 @@ def load_weights_from_hf(
       runs serially in the main thread (concurrent device ops race on the
       program-cache binary commit -- same as the sharded path below).
 
-    - ``sharded=True`` (lazy + FSDP path): the model has already been
-      ``fully_shard``-ed and materialized, so each parameter is allocated
-      already-sharded. Each HF weight is uploaded distributed to match the
+    - ``sharded=True`` (FSDP path): the model has already been
+      ``fully_shard``-ed (and materialized, if built lazily), so each parameter
+      is already sharded. Each HF weight is uploaded distributed to match the
       destination parameter's existing placements, so the full unsharded weight
       never lands on a single device (only its per-device slice does; the full
-      tensor stays in host RAM). The materialized parameter's value is swapped
-      in place via ``set_value`` so any FSDP markers attached to the autograd
+      tensor stays in host RAM). The materialized parameter's value is loaded
+      in place via ``assign`` so any FSDP markers attached to the autograd
       tensor at materialize time are preserved. The device transfer runs
       serially in the main thread (concurrent device ops race on the
       program-cache binary commit), so only the CPU prep is threaded.
@@ -319,20 +319,14 @@ def load_weights_from_hf(
     sharded_mappers: dict = {}
     if sharded:
         device = ttml.autograd.AutoContext.get_instance().get_device()
-        replicate_mapper = ttml.core.distributed.replicate_tensor_to_mesh_mapper(device)
+        replicate_mapper = ttml.core.distributed.replicate_to_mesh_mapper(device)
         for name in ttml_params:
             sharding = Sharding.from_tensor(ttml_params[name])
             mapper = sharding.derive_mapper()
             if mapper is not None and not sharding.is_fully_replicated:
-                # The param is genuinely sharded on some mesh axis. Scale the
-                # local per-device shape back up to the global shape on each
-                # sharded dim using the live distribution shape, writing it back
-                # into ``ttml_shapes`` so ``_prepare_hf_weights`` pads to the global shape
-                # (the mapper re-slices the per-device shards). Then reuse the
-                # mapper Sharding built from that same topology.
-                for axis_idx, placement in enumerate(sharding.placements):
-                    if isinstance(placement, ttnn.PlacementShard):
-                        ttml_shapes[name][placement.dim] *= sharding.dist_shape[axis_idx]
+                # Sharded on some mesh axis: ``_prepare_hf_weights`` pads to the global shape and the mapper
+                # slices out each device's shard.
+                ttml_shapes[name] = sharding.global_shape
                 sharded_mappers[name] = mapper
             else:
                 # Replicated (any param fully_shard leaves un-sharded) or
@@ -417,13 +411,13 @@ def load_weights_from_hf(
             # the device transfer below runs serially in the main thread (TTNN
             # device ops are not thread-safe -- see the note in ``_prepare_hf_weights``).
             param = ttml_params[ttml_name]
-            if sharded:
-                # ``prepared`` is the padded GLOBAL-shape host weight (see above).
-                # Distribute it with the param's precomputed mapper (FSDP-shard or
-                # replicate), then swap the value in place to preserve FSDP markers.
-                param.set_value(torch_to_ttml(prepared, mapper=sharded_mappers[ttml_name]).get_value())
-            else:
-                param.assign(torch_to_ttml(prepared))
+            # Built in the dtype the param is stored in, so an fp32 param keeps the exact values.
+            dtype = param.dtype()
+            # When sharded, ``prepared`` is the padded GLOBAL-shape host weight (see above), distributed with the
+            # param's precomputed mapper (FSDP-shard or replicate). assign() swaps the value in place, which keeps
+            # the FSDP markers.
+            mapper = sharded_mappers[ttml_name] if sharded else None
+            param.assign(torch_to_ttml(prepared, mapper=mapper, dtype=dtype))
             loaded += 1
 
     print(f"  Qwen3 weight loading: {loaded} loaded, {len(skipped)} skipped")

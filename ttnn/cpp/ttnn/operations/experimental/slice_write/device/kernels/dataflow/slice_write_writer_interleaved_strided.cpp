@@ -32,8 +32,15 @@ void kernel_main() {
 #endif
     tt_l1_ptr uint32_t* num_unpadded_sticks = (tt_l1_ptr uint32_t*)(get_arg_addr(9));
     volatile tt_l1_ptr uint32_t* num_padded_sticks = num_unpadded_sticks + num_dims;
-    volatile tt_l1_ptr uint32_t* id_per_dim = num_padded_sticks + num_dims;
-    volatile tt_l1_ptr uint32_t* rev_stride = id_per_dim + num_dims;
+    volatile tt_l1_ptr uint32_t* id_per_dim_args = num_padded_sticks + num_dims;
+    volatile tt_l1_ptr uint32_t* rev_stride = id_per_dim_args + num_dims;
+    // Copied out of the RTA block: Metal 2.0 runtime args are read-only (get_vararg is by value).
+    constexpr uint32_t max_num_dims = 8;  // ttnn::MAX_NUM_DIMENSIONS
+    ASSERT(num_dims <= max_num_dims);
+    uint32_t id_per_dim[max_num_dims];
+    for (uint32_t j = 0; j < num_dims; j++) {
+        id_per_dim[j] = id_per_dim_args[j];
+    }
 
 #ifdef DEBUG
     DPRINT("num_input_sticks_per_dim: ");
@@ -68,7 +75,10 @@ void kernel_main() {
 
     Noc noc;
     experimental::CB cb_in(cb_id_in);
+#ifdef LAST_DIM_STRIDED
+    // cb_id_out is only allocated (and only used) when the last dim is strided.
     experimental::CB cb_out(cb_id_out);
+#endif
 
     uint32_t dst_stick_id = start_id;
     uint32_t src_stick_id = start_id;
@@ -78,14 +88,21 @@ void kernel_main() {
 #ifdef LAST_DIM_STRIDED
         // read output rows in batches if striding on last dim
         cb_out.reserve_back(num_read_per_barrier);
+        uint32_t read_offset = 0;
+        // Read-back must not consume the write loop's id_per_dim.
+        uint32_t src_id_per_dim[max_num_dims];
+        for (uint32_t j = 0; j < num_dims; j++) {
+            src_id_per_dim[j] = id_per_dim[j];
+        }
         for (uint32_t i = 0; i < num_read_per_barrier and sticks_read < num_sticks_per_core; ++i) {
             sticks_read++;
-            noc.async_read(s0, cb_out, output_stick_size, {.page_id = src_stick_id}, {});
+            noc.async_read(s0, cb_out, output_stick_size, {.page_id = src_stick_id}, {.offset_bytes = read_offset});
+            read_offset += output_stick_size;
             src_stick_id += rev_stride[1];
             for (uint32_t j = 0; j < num_dims; j++) {
-                id_per_dim[j]++;
-                if (id_per_dim[j] == num_unpadded_sticks[j]) {
-                    id_per_dim[j] = 0;
+                src_id_per_dim[j]++;
+                if (src_id_per_dim[j] == num_unpadded_sticks[j]) {
+                    src_id_per_dim[j] = 0;
                     src_stick_id += num_padded_sticks[j];
                 } else {
                     break;

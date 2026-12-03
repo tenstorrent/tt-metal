@@ -35,8 +35,9 @@ _HERE = Path(__file__).resolve().parent
 _LLK = _HERE.parents[1]
 SKIP_MODULES = {"perf_fused_quasar.py"}  # fused pipelines, not one kernel
 _OP_RE = re.compile(r"MathOperation\.([A-Za-z0-9_]+)")
-# key:value ids (e.g. reduce): the fields that name the operation.
-_KEYED_RE = re.compile(r"\b(reduce_pool|mathop|op):([A-Za-z0-9_]+)")
+# key:value ids (e.g. reduce): the fields that name the operation. reduce_pool is the
+# pre-#66084 spelling of pool_type, kept for worktrees on older bases.
+_KEYED_RE = re.compile(r"\b(pool_type|reduce_pool|mathop|op):([A-Za-z0-9_]+)")
 _FORMAT_RE = re.compile(r"^(Float|Int|UInt|Bfp|Tf32|MxFp|Bfloat|Lf8)")
 
 

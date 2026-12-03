@@ -19,7 +19,7 @@ from ttnn import (
     ConcatMesh2dToTensor,
     MeshToTensor,
 )
-from models.common.utility_functions import nearest_32
+from tt_py_test_utils_common.utility_functions import nearest_32
 
 
 @pytest.mark.skip("1D device mesh not supported")
@@ -1392,7 +1392,6 @@ def test_line_all_gather_column_major(mesh_device):
         full_tensor, mesh_mapper=ShardTensor2dMesh(mesh_device, mesh_shape=(rows, cols), dims=(-1, -2))
     )
     ttnn_tensor = ttnn.to_device(ttnn_tensor, mesh_device)
-    ttnn.visualize_mesh_device(mesh_device, tensor=ttnn_tensor)
     ttnn_tensor = ttnn.all_gather(ttnn_tensor, dim=3, cluster_axis=0)
     tt_outputs = [ttnn.to_torch(shard) for shard in ttnn.get_device_tensors(ttnn_tensor.cpu())]
     for output in tt_outputs[1:]:

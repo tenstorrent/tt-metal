@@ -8,7 +8,7 @@
 # on its own.
 #
 # Two device paths:
-#   quasar              emulator — pytest --run-simulator --port; tt-exalens boots,
+#   quasar              emulator — pytest --run-simulator; the simulation host boots,
 #                       runs, tears down. HANG = post-ready log stall.
 #   blackhole/wormhole  real silicon (/dev/tenstorrent). HANG = TENSIX TIMED OUT
 #                       or log stall; recovered with llk_triage.py + tt-smi -r.
@@ -46,7 +46,7 @@
 #                     "<arch>/" rootdir prefix is stripped automatically.
 #   --no-split        Combined compile+run in one pytest invocation.
 #   --jobs     N      compile parallelism (default 15).
-#   --port     PORT   tt-exalens server port (default 5556).
+#   --port     PORT   Deprecated, ignored: the UMD simulation host needs no port.
 #   --sim-path PATH   Override TT_UMD_SIMULATOR_PATH.
 #   --lock     FILE   Global lock file (default /tmp/tt-llk-test.lock).
 #   --log-dir  DIR    Append the run's output to <DIR>/run.log (compile output to
@@ -68,7 +68,7 @@ shift 2>/dev/null || true
 
 WORKTREE="" ARCH="" TEST_FILE=""
 MAXFAIL="10" K_FILTER="" TEST_ID=""
-PORT="5556" JOBS="15"
+JOBS="15"
 LOCKFILE="" SIM_PATH="" LOG_DIR=""
 NO_SPLIT="false" VERBOSE="false"
 STALL=""
@@ -80,7 +80,7 @@ GRACE_SECS="${GRACE_SECS:-30}"          # wait after SIGINT before SIGKILL
 # string lives only in the separate tt-exalens.log, not here). The helper logs
 # "tt-exalens ready (PID …)" to the pytest stream; match that (keep [4B MODE] as
 # a fallback for 4B-mode configs that surface it).
-READY_RE='tt-exalens ready|\[4B MODE\]'
+READY_RE='Simulation host ready|tt-exalens ready|\[4B MODE\]'
 EMU_HOST="${EMU_HOST:-${SSH_MACHINE_NAME:-soc-l-12}}"
 NNG_LOCAL_BASE="5555"                   # local NNG bind (infra-forwarded; fixed)
 DBD_BASE="54910"                        # non-Docker legacy debuda port
@@ -93,7 +93,7 @@ while [[ $# -gt 0 ]]; do
     --maxfail)   MAXFAIL="$2";   shift 2 ;;
     --k)         K_FILTER="$2";  shift 2 ;;
     --test-id)   TEST_ID="$2";   shift 2 ;;
-    --port)      PORT="$2";      shift 2 ;;
+    --port)      shift 2 ;;
     --jobs)      JOBS="$2";      shift 2 ;;
     --lock)      LOCKFILE="$2";  shift 2 ;;
     --sim-path)  SIM_PATH="$2";  shift 2 ;;
@@ -291,17 +291,12 @@ _run_consumer() {
   local hangflag="${log}.hang"
 
   local -a flags=(-rN "--maxfail=${MAXFAIL}")
-  [[ "$MODE" == "simulator" ]] && flags+=(--run-simulator "--port=${PORT}")
+  [[ "$MODE" == "simulator" ]] && flags+=(--run-simulator)
   [[ "$NO_SPLIT" == "false" ]] && flags+=(--compile-consumer)
 
   if [[ "$MODE" == "simulator" ]]; then
     export NNG_SOCKET_ADDR="$NNG_ADDR" NNG_SOCKET_LOCAL_PORT="$NNG_LOCAL" NNG_SOCKET_NAME="$RUN_TAG"
     export TT_UMD_SIMULATOR_PATH="$SIM_PATH"
-    # Free this run's port before booting tt-exalens.
-    local stale; stale="$(lsof -ti :"$PORT" 2>/dev/null || true)"
-    [[ -n "$stale" ]] && echo "$stale" | xargs -r kill -9 2>/dev/null || true
-    pkill -9 -f "tt-exalens.*--port=${PORT}" 2>/dev/null || true
-    sleep 1
   fi
 
   ( CHIP_ARCH="$ARCH" pytest "${flags[@]}" "${TARGET[@]}" ) >>"$log" 2>&1 &
@@ -348,7 +343,7 @@ _run_consumer() {
   if [[ -f "$hangflag" ]] && [[ "$MODE" == "simulator" ]] && ! grep -qE "$READY_RE" "$log" 2>/dev/null; then
     # Stalled before tt-exalens ever reported ready → a boot wedge, not a kernel
     # hang. Transient (emulator congestion) → ENV so the caller may retry.
-    echo "[run_test] ENV: stalled before tt-exalens became ready (boot wedge)" >&2
+    echo "[run_test] ENV: stalled before the simulator became ready (boot wedge)" >&2
     [[ -x "$REAP" ]] && bash "$REAP" --arch "$ARCH" --emu-host "$EMU_HOST" --force >&2 2>&1 || true
     code=3
   elif [[ -f "$hangflag" ]]; then
@@ -360,7 +355,7 @@ _run_consumer() {
     fi
     code=5
   elif [[ "$MODE" == "simulator" && $rc -ne 0 ]] && ! grep -qE "$READY_RE" "$log" 2>/dev/null; then
-    echo "[run_test] ENV: tt-exalens never became ready" >&2
+    echo "[run_test] ENV: the simulator never became ready" >&2
     [[ -x "$REAP" ]] && bash "$REAP" --arch "$ARCH" --emu-host "$EMU_HOST" --force >&2 2>&1 || true
     code=3
   elif [[ "$MODE" == "hardware" && $rc -ne 0 ]] && grep -qF "TENSIX TIMED OUT" "$log" 2>/dev/null; then

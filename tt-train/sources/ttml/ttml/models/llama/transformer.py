@@ -8,10 +8,12 @@ from __future__ import annotations
 
 from typing import Callable, Optional
 
+import ttnn
 import ttml
 from ttml.modules import AbstractModuleBase, Parameter, RunMode, LinearLayer, ColumnParallelLinear, RowParallelLinear
 
 from .gqattn import GroupedQueryAttention
+from ttml.parallel import TPStrategy, mark_partial
 
 
 def compute_swiglu_intermediate_size(hidden_size: int, multiple_of: int = 256) -> int:
@@ -67,53 +69,64 @@ class LlamaMLP(AbstractModuleBase):
         embedding_size: int,
         intermediate_size: Optional[int] = None,
         dropout: float = 0.0,
-        use_tp: bool = False,
+        tp_strategy: TPStrategy = TPStrategy.NONE,
         down_proj_init: Optional[Callable] = None,
     ) -> None:
         super().__init__()
 
+        use_tp = tp_strategy.tensor_parallel
+        sequence_parallel = tp_strategy.sequence_parallel
+
         self.embedding_size = embedding_size
         self.dropout_prob = dropout
-        self.use_tp = use_tp
 
         if intermediate_size is None:
             intermediate_size = compute_swiglu_intermediate_size(embedding_size)
 
-        if use_tp:
-            # Gate (w1) and up (w3) projections are column-parallel (output sharded);
-            # down projection (w2) is row-parallel (input sharded).  The pair
-            # eliminates a gather/scatter round-trip between w1/w3 and w2.
-            self.w1 = ColumnParallelLinear(
-                embedding_size,
-                intermediate_size,
-                has_bias=False,
-                gather_output=False,
-                axis_name="tp",
+        # Fused gate+up: on one device the rows are [gate | up]. Under TP, device d takes a contiguous
+        # slice and reads it as [gate_d | up_d], so the full weight is
+        # [gate_0 | up_0 | gate_1 | up_1 | ...] and its row order changes with the TP size.
+        # ttml.checkpointing re-shards it without knowing this order
+        # (https://github.com/tenstorrent/tt-metal/issues/60900); ttml.distributed_checkpointing knows it from the
+        # fused_segments declared below.
+        gate_up_size = 2 * intermediate_size
+
+        # Each device's gate|up half is I/tp wide and must stay tile-aligned, or the packed
+        # SwiGLU op's two halves straddle a tile boundary.
+        tp_size = ttml.mesh().axis_size("tp") if use_tp else 1
+        if intermediate_size % tp_size != 0:
+            raise ValueError(
+                f"intermediate_size ({intermediate_size}) must be divisible by the tensor-parallel size ({tp_size})"
             )
-            self.w3 = ColumnParallelLinear(
+        if (intermediate_size // tp_size) % ttnn.TILE_SIZE != 0:
+            raise ValueError(
+                f"intermediate_size per device ({intermediate_size // tp_size}) must be a "
+                f"multiple of {ttnn.TILE_SIZE} so the packed gate|up halves stay tile-aligned"
+            )
+
+        if use_tp:
+            self.w_gate_up = ColumnParallelLinear(
                 embedding_size,
-                intermediate_size,
+                gate_up_size,
                 has_bias=False,
                 gather_output=False,
+                sequence_parallel=sequence_parallel,
                 axis_name="tp",
+                # Global segment sizes of the fused [gate | up] weight, so checkpoints can reshard it across TP sizes.
+                fused_segments=(intermediate_size, intermediate_size),
             )
             self.w2 = RowParallelLinear(
                 intermediate_size,
                 embedding_size,
                 has_bias=False,
                 weight_init=down_proj_init,
-                input_is_parallel=True,
+                sequence_parallel=sequence_parallel,
                 axis_name="tp",
             )
         else:
-            self.w1 = LinearLayer(
+            self.w_gate_up = LinearLayer(
                 embedding_size,
-                intermediate_size,
-                False,
-            )
-            self.w3 = LinearLayer(
-                embedding_size,
-                intermediate_size,
+                gate_up_size,
                 False,
             )
             self.w2 = LinearLayer(
@@ -132,22 +145,9 @@ class LlamaMLP(AbstractModuleBase):
         Returns:
             Output tensor after MLP
         """
-        if not self.use_tp:
-            dropout_prob = 0.0 if self.get_run_mode() == RunMode.EVAL else self.dropout_prob
-            return ttml.ops.swiglu.swiglu(
-                input,
-                self.w1.weight.tensor,
-                self.w2.weight.tensor,
-                self.w3.weight.tensor,
-                dropout_prob,
-            )
-
-        # TP path: ColumnParallelLinear / RowParallelLinear inject collectives
-        # between matmuls, which the fused op cannot express.
-        swished = ttml.ops.unary.silu(self.w1(input))
-        gate = self.w3(input)
-        gated = ttml.ops.binary.mul(swished, gate)
-        x = self.w2(gated)
+        gu = self.w_gate_up(input)
+        h = ttml.ops.swiglu_packed.swiglu_packed(gu)
+        x = self.w2(h)
 
         if self.get_run_mode() == RunMode.TRAIN and self.dropout_prob > 0.0:
             x = ttml.ops.dropout.dropout(x, self.dropout_prob)
@@ -168,9 +168,11 @@ class LlamaBlock(AbstractModuleBase):
         mlp_dropout: float = 0.0,
         intermediate_size: Optional[int] = None,
         attention_bias: bool = False,
-        use_tp: bool = False,
+        rms_norm_eps: float = 1e-5,
+        tp_strategy: TPStrategy = TPStrategy.NONE,
         out_proj_init: Optional[Callable] = None,
         down_proj_init: Optional[Callable] = None,
+        use_composite_sdpa: bool = False,
     ) -> None:
         super().__init__()
 
@@ -178,11 +180,15 @@ class LlamaBlock(AbstractModuleBase):
             hidden_size,
             intermediate_size,
             mlp_dropout,
-            use_tp=use_tp,
+            tp_strategy=tp_strategy,
             down_proj_init=down_proj_init,
         )
-        self.attention_norm = RMSNormLayer(hidden_size)
-        self.mlp_norm = RMSNormLayer(hidden_size)
+        self.attention_norm = RMSNormLayer(hidden_size, rms_norm_eps)
+        self.mlp_norm = RMSNormLayer(hidden_size, rms_norm_eps)
+        if tp_strategy.sequence_parallel:
+            # They normalize the sequence-sharded stream, so each sees only its rank's tokens.
+            mark_partial(self.attention_norm, "tp")
+            mark_partial(self.mlp_norm, "tp")
         self.attention = GroupedQueryAttention(
             embedding_size=hidden_size,
             num_heads=num_attention_heads,
@@ -190,8 +196,9 @@ class LlamaBlock(AbstractModuleBase):
             dropout=attention_dropout,
             rope_params=rope_params,
             bias_linears=attention_bias,
-            use_tp=use_tp,
+            tp_strategy=tp_strategy,
             out_proj_init=out_proj_init,
+            use_composite_sdpa=use_composite_sdpa,
         )
 
     def forward(
@@ -201,10 +208,11 @@ class LlamaBlock(AbstractModuleBase):
         kv_cache: Optional[ttml.models.KvCache] = None,
         layer_idx: Optional[int] = None,
         new_tokens: Optional[int] = None,
+        rope_positions: Optional[ttml.ops.rope.RotaryEmbeddingPositions] = None,
     ) -> ttml.autograd.Tensor:
         residual = input
         h = self.attention_norm(input)
-        h = self.attention(h, mask, kv_cache, layer_idx, new_tokens)
+        h = self.attention(h, mask, kv_cache, layer_idx, new_tokens, rope_positions)
         h = ttml.ops.binary.add(h, residual)
 
         residual = h

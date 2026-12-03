@@ -157,7 +157,7 @@ an unavailable backend as `PERF_ENV_ERROR` without a worker retry.
 | math matmul / matmul | `perf_math_matmul.py` / `perf_matmul.py` |
 | general reduce | `perf_reduce.py` |
 | math / unpack transpose | `perf_transpose_dest.py` / `perf_unpack_transpose.py` |
-| pack untilize / destination bank | `perf_pack_untilize.py` / `perf_pack_dest_bank.py` |
+| pack untilize / destination bank | `perf_pack_untilize.py` / `perf_pack_l1_acc.py` |
 | fast or unpack tilize | `perf_fast_tilize.py`, `perf_fast_tilize_full.py`, or `perf_unpack_tilize.py` |
 | fast untilize | `perf_fast_untilize.py` |
 | broadcast / unpack-a broadcast | `perf_eltwise_bcast_col_custom.py` / `perf_unpack_a_bcast_eltwise.py` |
