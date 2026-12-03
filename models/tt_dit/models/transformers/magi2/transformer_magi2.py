@@ -2681,8 +2681,8 @@ class Magi2PreviewTransformer(Module):
                     fused=get("FUSED", "1") == "1", fused_norm=opt("FUSED_NORM"), fused_qk=opt("FUSED_QK", "0"),
                     bf16_swiglu=get("BF16_SWIGLU", "0") == "1",
                     bf8_hidden=get("BF8_HIDDEN", "0") == "1", sdpa_fidelity=fid("SDPA"),
-                    expk_fidelity=fid("EXPK", "HiFi4") if get("EXPK", "HiFi4") != "0" else None,
-                    moe_kcat=get("KCAT", "1") == "1", mm_bf8=get("MM", "0") == "1",
+                    expk_fidelity=fid("EXPK", "LoFi") if get("EXPK", "LoFi") != "0" else None,
+                    moe_kcat=get("KCAT", "1") == "1", mm_bf8=get("MM", "1") == "1",
                     lofi_linears=[s for s in get("LOFI", "").split("/") if s], lp_idx=get("IDX", "1") == "1",
                     expk_bf4=get("EXPK_BF4", "0") == "1")  # fmt: skip
 
@@ -2706,10 +2706,12 @@ class Magi2PreviewTransformer(Module):
         `sdpa_fidelity`: attention at this fidelity (default HiFi2);
         `expk_fidelity`: the routed experts on the expert kernel (expert_kernel.py, bf8 weights with `bf8_weights`,
         fp32 dest / partials) at this fidelity instead of the fused op (`expert_fidelity` then applies to the
-        tiered path only). MAGI2_LP_EXPK=HiFi4 (default; HiFi2 / LoFi no faster) / HiFi2 / LoFi,
+        tiered path only). MAGI2_LP_EXPK=LoFi (default since 252564: -8 ms, PCC as HiFi4) / HiFi4 / HiFi2 (cond audio
+        PCC 0.985 in 252564),
         0 = the fused op; `moe_kcat`: the MoE output linears as one K-concatenated matmul (MOE_KCAT) with bf8 weights
         too (MAGI2_LP_KCAT=1, default);
-        `mm_bf8`: the MM matmul blockings for bf8 weights too (MAGI2_LP_MM; process-wide, off when LP is off);
+        `mm_bf8`: the MM matmul blockings for bf8 weights too (MAGI2_LP_MM=1 default since 252564: -4 ms, PCC as off;
+        process-wide, off when LP is off);
         `lofi_linears`: linears whose attribute name contains one of these strings at LoFi instead of `fidelity`
         (MAGI2_LP_LOFI="qkv/fc1", "/"-separated; the MoE output K-concat follows merge_linear);
         `lp_idx`: with the expert kernel, the routing index / combine_idx kernels as lossless (MAGI2_LP_IDX=1, default;
