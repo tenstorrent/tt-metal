@@ -122,6 +122,34 @@ def test_pone_runtime_trace(mesh_device, device_params, monkeypatch):
         print(f"PONE_RTRACE pass {name} walls {walls}", flush=True)
         return snaps, walls
 
+    def pipelined(name):
+        """the request as serving runs it: no sync and no read-back between chunks (the host half of chunk k + 1 may
+        run during chunk k's device work); one sync at the end -> ms a chunk, and the last chunk's rings"""
+        inps = []
+        ttnn.synchronize_device(md)
+        tw = time.time()
+        for k in range(NCH):
+            lo, hi = k * chunk, (k + 1) * chunk
+            inp = C.payload_tensor(md, R.server_payload(ids[lo : lo + chunk], lo, hi, chunk=chunk, sp=P.sp))
+            rt.prefill_chunk(
+                inp,
+                kv,
+                slot_id=0,
+                actual_start=lo,
+                actual_end=hi,
+                request_id=0,
+                last=False,
+                global_write_start=lo,
+                req_ids=ids,
+            )
+            inps.append(inp)
+        ttnn.synchronize_device(md)
+        ms = round((time.time() - tw) * 1e3 / NCH, 2)
+        for t in inps:
+            ttnn.deallocate(t)
+        print(f"PONE_RTRACE pass {name} pipelined {ms} ms a chunk", flush=True)
+        return rings(), ms
+
     def same(a, b):
         return [all(torch.equal(x[i], y[i]) for i in x) and set(x) == set(y) for x, y in zip(a, b)]
 
@@ -131,6 +159,8 @@ def test_pone_runtime_trace(mesh_device, device_params, monkeypatch):
         e2, w_e = request("E2")
         rec["eager_deterministic"] = same(e1, e2)
         rec["eager_ms"] = w_e
+        e3, rec["eager_pipelined_ms"] = pipelined("E3")
+        rec["e3_last_equal"] = same([e3], [e2[-1]])[0]
         rt.enable_ptraces(graph_check=os.environ.get("RT_GRAPH", "0") == "1")
         rt.ptrace_capture = True
         t1, w_t1 = request("T1")
@@ -141,6 +171,8 @@ def test_pone_runtime_trace(mesh_device, device_params, monkeypatch):
         t2, w_t2 = request("T2")
         rec["traced_ms"] = w_t2
         rec["t2_equal"] = same(t2, e2)
+        t3, rec["traced_pipelined_ms"] = pipelined("T3")
+        rec["t3_last_equal"] = same([t3], [e2[-1]])[0]
         rec["keys"] = [str(k) for k in rt.ptraces.traces]
         rec["graph_check"] = bool(getattr(rt.ptraces, "graph_check", False))
         if rec["graph_check"]:
