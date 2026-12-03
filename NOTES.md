@@ -59,20 +59,20 @@ Times are PST (the box clock is UTC; PST = UTC - 8 h).
   #7031 ends 2026-12-09, #7032 stays for the user).
 - Obligation o423: receipt filed.
 
-## Running
+## Closed (run 4365, 20:11-20:25 PST 12-02)
 
-- VBench list `vb1180` (run 4330; rc `tt-project/state/runs/4330/vb1180.rc`): the 3 fast dimensions are scored on all
-  4 clips (arm A worse on none); motion_smoothness: a-s42 0.9952, the other 3 rows about 13.5 min each, expected over
-  about 19:25 PST 12-02.
-
-## Next
-
-1. Once `ttp detach --check tt-project/state/runs/4330/vb1180.rc` passes, the daemon runs
-   `tt-project/t1180/finish1180.sh` model-free: `reads1180.py` + `post1180.py page` (the page gets the motion_smoothness
-   rows) and `final1180.py`, which writes the final `done` hand-off (the chat message with the VBench line) to
-   `$TTP_RESULT`. A wake after that script failed: read its output tail, fix, run it by hand with
-   `TTP_RESULT=$TTP_RUN_DIR/result.json`.
-2. Nothing else is open.
+- VBench list `vb1180` ended rc 0 at 19:25 PST 12-02: all 4 dimensions scored on all 4 clips (`data/t1180/vb/*.log`).
+  Two-seed means, Sol arm / all dense: subject consistency 0.9704 / 0.9704, background consistency 0.9610 / 0.9619,
+  imaging quality 0.6816 / 0.6792, motion smoothness 0.9953 / 0.9954 (per seed 0.9952, 0.9955 / 0.9951, 0.9957).
+  The Sol arm is worse on none; the page and `reads.json` carry the rows.
+- `finish1180.sh` did not hang: the daemon started it 26 times between 19:25:04 and 20:10:29 PST 12-02 (daemon.log,
+  "running its on_pass_cmd model-free"); each start ended in under a second and wrote a valid `done` hand-off to
+  `state/runs/4341/on_pass/result.json`, but the daemon never recorded it. In the same window its tick step
+  `probe_waiting` was stopped 25 times at its 30 s budget, held 35-36 s in `slop.py` `review_block`. No copy was
+  running at 20:13 PST (process list, `ttp detach --list`). Run 4365 wrote the final hand-off itself and filed the
+  upstream follow-up; nothing was changed in the harness.
+- The task branch is not published on origin (notes only; the code is on ltx-rt as b6a77fd244e6).
+- Nothing is open.
 
 Test command (from `/home/smarton/fasth3/data/t1180/tmp`):
 `L=<this worktree>; W=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t1140-land;
