@@ -1,0 +1,82 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+#
+# SPDX-License-Identifier: Apache-2.0
+"""CPU (no ttnn: a fake stands in): pone perf-trace's chunk trace set (tt/p_trace_set.py): the keys, the capture / replay
+order, the kept-buffer check, freeze."""
+
+import importlib.util
+import os
+import sys
+import types
+
+import pytest
+
+_P = os.path.join(os.path.dirname(__file__), "..", "tt", "p_trace_set.py")
+_spec = importlib.util.spec_from_file_location("p_trace_set", _P)
+PT = importlib.util.module_from_spec(_spec)
+sys.modules["p_trace_set"] = PT  # (dataclasses resolve their module through sys.modules)
+_spec.loader.exec_module(PT)
+
+
+def test_keys():
+    # 5120 on 4x8: 160 rows a chip (fused ring write: no ring bucket); 1024: 32 rows a chip (bucket by start mod 192)
+    assert PT.key_of(0, 5120, 5120, 32, False) == PT.TraceKey(5120, "cold", False, -1)
+    assert PT.key_of(10240, 15360, 5120, 32, True) == PT.TraceKey(5120, "cont", True, -1)
+    assert PT.key_of(2048, 3072, 1024, 32, False) == PT.TraceKey(1024, "cont", False, 2048 % 192)
+    assert PT.key_of(131072, 132096, 1024, 32, False).ring == 131072 % 192
+    assert len({PT.key_of(s, s + 1024, 1024, 32, False).ring for s in range(1024, 20 * 1024, 1024)}) == 3
+    assert PT.key_of(1024, 6144, 5120, 32, False) is None  # (a resume at a non-chunk start: eager)
+    assert PT.key_of(5120, 9000, 5120, 32, False) is None  # (partial)
+    assert PT.key_of(5120, 10240, 5120, 32, True, last=True) is None  # (the tail zone: trace B)
+    assert PT.key_of(5120, 10240, 5120, 32, False, last=None) is None  # (not told: eager)
+
+
+class _T:
+    def __init__(self, a):
+        self.a = a
+
+    def buffer_address(self):
+        return self.a
+
+
+def _fake(log, graph):
+    m = types.ModuleType("ttnn")
+    m.graph = types.SimpleNamespace(
+        RunMode=types.SimpleNamespace(NORMAL="normal"),
+        begin_graph_capture=lambda mode: log.append("graph_begin"),
+        end_graph_capture=lambda: (log.append("graph_end"), graph)[1],
+    )
+    m.begin_trace_capture = lambda mesh, cq_id: (log.append("begin"), 7)[1]
+    m.end_trace_capture = lambda mesh, tid, cq_id: log.append(("end", tid))
+    m.execute_trace = lambda mesh, tid, cq_id, blocking: log.append(("exec", tid, blocking))
+    m.release_trace = lambda mesh, tid: log.append(("release", tid))
+    return m
+
+
+def _node(kind, a, n=0):
+    return dict(node_type=kind, params=dict(device_id=0, address=a, size=n, type="DRAM"))
+
+
+def test_capture_replay_kept_and_freeze(expect_error):
+    log = []
+    graph = [_node("buffer_allocate", 100, 64), _node("buffer_allocate", 200, 32), _node("buffer_deallocate", 100),
+             _node("buffer_allocate", 300, 8)]
+    cs = types.SimpleNamespace(frozen=False)
+    ts = PT.PTraceSet("mesh", ttnn=_fake(log, graph), cs=cs, log=lambda *_: None)
+    k = PT.TraceKey(1024, "cont", False, 64)
+    rec = ts.capture(k, lambda: log.append("prepare"), lambda: _T(300))
+    assert log[:3] == ["prepare", "graph_begin", "begin"] and ("end", 7) in log
+    assert rec.kept == [("DRAM", 200, 32)]  # (300 is the output: allowed)
+    log.clear()
+    assert ts.run(k, lambda: log.append("prepare")) is True
+    assert log == ["prepare", ("exec", 7, False)]
+    assert ts.run(PT.TraceKey(5120, "cont", False, -1), lambda: None) is False
+    assert ts.run(None, lambda: None) is False and ts.stats == {"captured": 1, "replayed": 1, "eager": 2}
+    with expect_error(ValueError, "captured twice"):
+        ts.capture(k, lambda: None, lambda: None)
+    ts.freeze()
+    assert cs.frozen
+    with expect_error(RuntimeError, "after freeze"):
+        ts.capture(PT.TraceKey(2048, "cold", False, 0), lambda: None, lambda: None)
+    ts.release_all()
+    assert ("release", 7) in log and not ts.traces
