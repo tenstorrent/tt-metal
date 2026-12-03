@@ -1,0 +1,209 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+#
+# SPDX-License-Identifier: Apache-2.0
+"""pone perf-trace (relpf/pone/audit_trace.md §12): a trace's SCRATCH against the allocator's blocks at each of its replays.
+
+A replay writes into the addresses its capture used as scratch (buffers allocated and freed inside the capture). Those addresses were
+free when the capture ended, so any buffer the allocator holds over them at a replay was allocated after the capture and is
+overwritten by it: hazard <=> (allocated blocks at the replay) n (the trace's scratch ranges) != {} (same buffer type, bank
+address space). No per-buffer bookkeeping beyond that.
+
+``install()`` (PONE_TRACE_OVERLAP=log | strict; off: nothing is wrapped) wraps ttnn.begin_trace_capture / end_trace_capture /
+execute_trace once for the process, so every trace is covered (P's and rel7's):
+  begin    opens a graph capture (a caller's own graph capture around it, e.g. PTraceSet.capture's graph_check, nests outside);
+  end      closes it: the trace's scratch = every buffer_allocate node freed in the span, [address, address + max_size_per_bank)
+           (the per-bank reservation: exact for interleaved, an upper bound for sharded), with its allocating op;
+  execute  first reads ttnn.get_memory_view(device, DRAM / L1 / L1_SMALL).block_table (block addresses are relative to the
+           allocator's base: ttnn.get_allocator_base_address is added; checked once against a probe buffer) and reports every
+           allocated block overlapping the trace's scratch; strict raises before the replay.
+Diagnostic only (a memory view per replay): never on by default."""
+
+from __future__ import annotations
+
+import os
+
+BUFFER_TYPES = {"0": "DRAM", "1": "L1", "3": "L1_SMALL"}  # (BufferType enum values in the graph nodes' "buffer_type")
+_STATE = {"installed": False, "scratch": {}, "open": [], "reports": [], "checks": 0, "base": {}, "probe": None}
+
+
+def mode() -> str:
+    v = os.environ.get("PONE_TRACE_OVERLAP", "off")
+    assert v in ("off", "log", "strict"), f"PONE_TRACE_OVERLAP={v}"
+    return v
+
+
+def _op_of(graph, idx: int) -> str:
+    """the op a graph node belongs to: the nearest function_start before it at a lower stacking level"""
+    lvl = int(graph[idx].get("stacking_level", 0) or 0) if isinstance(graph[idx], dict) else 0
+    for j in range(idx - 1, -1, -1):
+        n = graph[j]
+        if not isinstance(n, dict) or n.get("node_type") != "function_start":
+            continue
+        if int(n.get("stacking_level", 0) or 0) <= lvl:
+            return str(n.get("params", {}).get("name", "?"))
+    return "?"
+
+
+def scratch_of(graph) -> list:
+    """graph-capture nodes -> [{type, lo, hi, device, op}]: the buffers allocated AND freed inside the span (bank address
+    ranges [address, address + max_size_per_bank)); one entry per (type, lo, hi, device) (re-allocations of a range merged)
+    """
+    live, out, seen = {}, [], set()
+    for idx, node in enumerate(graph or ()):
+        if not isinstance(node, dict):
+            continue
+        kind = node.get("node_type")
+        if kind not in ("buffer_allocate", "buffer_deallocate"):
+            continue
+        p = node.get("params", {})
+        t = BUFFER_TYPES.get(str(p.get("buffer_type")))
+        if t is None:
+            continue
+        addr = int(p.get("address", 0))
+        key = (p.get("device_id"), t, addr)
+        if kind == "buffer_allocate":
+            size = int(p.get("max_size_per_bank") or p.get("size") or 0)
+            live[key] = (size, idx)
+            continue
+        hit = live.pop(key, None)
+        if hit is None:  # (a buffer allocated before the span, freed in it: its range was the caller's, not scratch)
+            continue
+        size, i0 = hit
+        k2 = (t, addr, addr + size, p.get("device_id"))
+        if size and k2 not in seen:
+            seen.add(k2)
+            out.append(dict(type=t, lo=addr, hi=addr + size, device=p.get("device_id"), op=_op_of(graph, i0)))
+    return out
+
+
+def blocks_of(table, base: int = 0) -> list:
+    """a memory view's block_table -> [(lo, hi)] of the allocated blocks, absolute (+ the allocator's base)"""
+    out = []
+    for b in table or ():
+        if str(b.get("allocated", "")).lower() not in ("yes", "true", "1"):
+            continue
+        lo = int(b["address"]) + int(base)
+        out.append((lo, lo + int(b["size"])))
+    return sorted(out)
+
+
+def overlaps(scratch, blocks_by_type) -> list:
+    """[(scratch entry, (lo, hi) of the allocated block)] for every allocated block overlapping a scratch range of its type"""
+    out = []
+    for s in scratch:
+        for lo, hi in blocks_by_type.get(s["type"], ()):
+            if lo < s["hi"] and s["lo"] < hi:
+                out.append((s, (lo, hi)))
+    return out
+
+
+def _views(ttnn, device) -> dict:
+    out = {}
+    for name in ("DRAM", "L1", "L1_SMALL"):
+        bt = getattr(ttnn.BufferType, name, None)
+        if bt is None:
+            continue
+        try:
+            view = ttnn.get_memory_view(device, bt)
+        except Exception:  # noqa: BLE001 (a type this device has no allocator for)
+            continue
+        base = _STATE["base"].get(name)
+        if base is None:
+            try:
+                base = int(ttnn.get_allocator_base_address(device, bt))
+            except Exception:  # noqa: BLE001
+                base = 0
+            _STATE["base"][name] = base
+        out[name] = blocks_of(view.block_table, base)
+    return out
+
+
+def probe(ttnn, device) -> bool:
+    """once: a DRAM buffer's address must fall inside one allocated block of the view (the base offset is right)"""
+    if _STATE["probe"] is not None:
+        return _STATE["probe"]
+    t = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, 32, 1024]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
+    )
+    a = int(t.buffer_address())
+    ok = any(lo <= a < hi for lo, hi in _views(ttnn, device).get("DRAM", ()))
+    ttnn.deallocate(t)
+    _STATE["probe"] = ok
+    return ok
+
+
+def report(tid, scratch, hits, log=print) -> dict:
+    r = dict(
+        trace=str(tid),
+        n=len(hits),
+        hits=[
+            dict(type=s["type"], scratch=[s["lo"], s["hi"]], scratch_op=s["op"], block=[lo, hi])
+            for s, (lo, hi) in hits[:20]
+        ],
+    )
+    _STATE["reports"].append(r)
+    log(f"PONE_TRACE_OVERLAP {r}")
+    return r
+
+
+def install(ttnn=None, log=print) -> bool:
+    """wrap ttnn's trace entry points once (PONE_TRACE_OVERLAP log | strict). -> True when installed."""
+    if _STATE["installed"] or mode() == "off":
+        return _STATE["installed"]
+    if ttnn is None:
+        import ttnn as _t
+
+        ttnn = _t
+    begin, end, execute = ttnn.begin_trace_capture, ttnn.end_trace_capture, ttnn.execute_trace
+
+    def begin_trace_capture(device, *a, **k):
+        ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
+        _STATE["open"].append(device)
+        try:
+            return begin(device, *a, **k)
+        except BaseException:
+            _STATE["open"].pop()
+            ttnn.graph.end_graph_capture()
+            raise
+
+    def end_trace_capture(device, tid, *a, **k):
+        try:
+            return end(device, tid, *a, **k)
+        finally:
+            if _STATE["open"]:
+                _STATE["open"].pop()
+                graph = ttnn.graph.end_graph_capture()
+                _STATE["scratch"][(id(device), str(tid))] = scratch_of(graph)
+
+    def execute_trace(device, tid, *a, **k):
+        sc = _STATE["scratch"].get((id(device), str(tid)))
+        if sc:
+            _STATE["checks"] += 1
+            hits = overlaps(sc, _views(ttnn, device))
+            if hits:
+                report(tid, sc, hits, log)
+                if mode() == "strict":
+                    raise RuntimeError(
+                        f"PONE_TRACE_OVERLAP: trace {tid}: {len(hits)} allocated block(s) over its scratch"
+                    )
+        return execute(device, tid, *a, **k)
+
+    ttnn.begin_trace_capture, ttnn.end_trace_capture, ttnn.execute_trace = (
+        begin_trace_capture,
+        end_trace_capture,
+        execute_trace,
+    )
+    _STATE["installed"] = True
+    log(f"PONE_TRACE_OVERLAP installed ({mode()})")
+    return True
+
+
+def summary() -> dict:
+    return dict(
+        checks=_STATE["checks"],
+        traces=len(_STATE["scratch"]),
+        scratch_ranges=sum(len(v) for v in _STATE["scratch"].values()),
+        reports=len(_STATE["reports"]),
+        overlaps=sum(r["n"] for r in _STATE["reports"]),
+        probe=_STATE["probe"],
+    )

@@ -19,6 +19,7 @@ PONE_STORE_KEY_IDS, P7_P_LAYERS (21 under DECODER_SKIP=decode)."""
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 
@@ -59,6 +60,9 @@ def test_pone_store_trace(mesh_device, device_params, monkeypatch):
     from pf_two_node.p7_inproc import PInProc
 
     md = mesh_device
+    from models.demos.deepseek_v41_flash_d_p.tt import trace_overlap as TOV
+
+    TOV.install()  # (§12: PONE_TRACE_OVERLAP=log | strict: every capture's scratch vs the allocator's blocks at each replay)
     monkeypatch.setenv("DS41_STORE", "paged")
     monkeypatch.setenv("PONE_IDS_CALLER", "1")
     if os.environ.get("PONE_STORE_KEY_IDS") is None:
@@ -66,10 +70,15 @@ def test_pone_store_trace(mesh_device, device_params, monkeypatch):
     if os.environ.get(settings.env_name("ENGRAM_TABLE")) is None:
         monkeypatch.setenv(settings.env_name("ENGRAM_TABLE"), str(settings.table["ENGRAM_TABLE"].default))
     chunk = int(S.get("target.chunk"))
-    cap = NCH * chunk
+    # (pone M1: ST_SIZE = the request's chunk size, a lane of a multi-size P (PONE_P_SIZES) when it is not the main one)
+    size = int(os.environ.get("ST_SIZE", str(chunk)))
+    cap = NCH * size
+    # (ST_SEQ_SIZES: the sizes whose lcm sets max_seq, so a single-size reference run and a multi-size run share every shape)
+    seq_sizes = os.environ.get("ST_SEQ_SIZES", "") + "," + os.environ.get("PONE_P_SIZES", "")
+    lcm = math.lcm(chunk, size, *[int(x) for x in seq_sizes.split(",") if x.strip()])
     # (a whole number of chunks, a multiple of 4 of them: PONE_P_TRACE_HIST=full gathers every source's whole capacity, rows a
     #  chip = chunks x stripe / ratio, which must be a multiple of 32 for ckv_bfp4_rows: 3072 with 43 chunks gave 2064)
-    max_seq = -(-max(cap + chunk, 131072) // (4 * chunk)) * 4 * chunk
+    max_seq = -(-max(cap + chunk, 131072) // (4 * lcm)) * 4 * lcm
     if os.environ.get("PT_ART"):  # (the runtime loads its own spec: the art override there too)
         from models.demos.deepseek_v41_flash_d_p.tt.runners import adapter as AD
 
@@ -87,7 +96,7 @@ def test_pone_store_trace(mesh_device, device_params, monkeypatch):
     settings.refresh()
     rt = P.runtime
     d = SD._D(md, maxseq=max_seq, layers=list(range(P.n_layers)), head_pos=32768, pages=-(-(cap + 256) // 128))
-    store = PS.PagedPStore(d, chunk_sizes=(P.chunk,))
+    store = PS.PagedPStore(d, chunk_sizes=tuple(sorted({P.chunk, size})))
     store.warm()
     user, mrow = SD.USER, SD.USER // SD.U
     hdr = dict(
@@ -121,22 +130,34 @@ def test_pone_store_trace(mesh_device, device_params, monkeypatch):
         )
         cols = d.gather(rr, mrow)
         out["store_rings"] = torch.stack([cols[c] for c in range(len(cols))])
-        st = rt.state(P.kv, 0)
+        with P.as_size(size):  # (the request's size: that lane's slot state)
+            st = rt.state(P.kv, 0)
         for i, c in st.window.items():
             r = getattr(c, "ring", None)
             if r is not None and getattr(r, "t", None) is not None:
                 out[f"ring{i}"] = ttnn.to_torch(ttnn.get_device_tensors(r.t)[0]).clone()
         return out
 
+    chunk_keys = []  # (the trace key each chunk got: start -> its window carry pattern / class)
+    _key_of = rt._ptrace_key
+
+    def _rec_key(st_, start, *a, **k):
+        key = _key_of(st_, start, *a, **k)
+        chunk_keys.append((int(start), None if key is None else f"{key.kind}/{key.ring}/{key.bsel}/{key.win}"))
+        return key
+
+    rt._ptrace_key = _rec_key
+
     def run(name, rid):
+        chunk_keys.clear()
         tw = time.time()
-        tm = P.prefill_store(rid, ids[: cap + 1], cap, store, user=user)
+        tm = P.prefill_store(rid, ids[: cap + 1], cap, store, user=user, size=size)
         ttnn.synchronize_device(md)
         wall = round((time.time() - tw) * 1e3 / NCH, 2)
         sn = snap()
         store.pool.release(int(user))
         store.pool.sync_page_table()
-        print(f"PONE_STRACE pass {name} {wall} ms a chunk (prefill_store {tm})", flush=True)
+        print(f"PONE_STRACE pass {name} {wall} ms a chunk (prefill_store {tm}); keys {chunk_keys}", flush=True)
         return sn, wall
 
     def bits(x):  # (bit patterns: NaN rows, e.g. never-written fp8 pool rows, compare equal to themselves)
@@ -216,6 +237,7 @@ def test_pone_store_trace(mesh_device, device_params, monkeypatch):
             print(
                 "PONE_STRACE traceback\n" + "".join(traceback.format_exc().splitlines(keepends=True)[-60:]), flush=True
             )
+        rec["trace_overlap"] = TOV.summary()
         print(f"PONE_STRACE {json.dumps(rec)}", flush=True)
         os.makedirs(OUT, exist_ok=True)
         with open(os.path.join(OUT, "pone_strace.json"), "w") as f:
@@ -228,22 +250,67 @@ def test_pone_store_trace(mesh_device, device_params, monkeypatch):
         e1, _ = run("E1", 7500)
         e2, rec["eager_ms"] = run("E2", 7501)
         rec["eager_deterministic"] = diff(e1, e2)
-        rt.enable_ptraces()
-        rt.ptrace_capture = True
-        t1, rec["t1_ms"] = run("T1", 7502)
-        rt.ptrace_capture = False
-        rt.ptraces.freeze()
-        rec["t1_vs_eager"] = diff(t1, e2)
-        t2, rec["traced_ms"] = run("T2", 7503)
-        rec["t2_vs_eager"] = diff(t2, e2)
-        rec["keys"] = [str(k) for k in rt.ptraces.traces]
-        rec["stats"] = dict(rt.ptraces.stats)
-        rec["why_eager"] = dict(rt.ptrace_why)
+        ref_mode = os.environ.get("ST_REF_MODE", "")
+        if ref_mode:  # (pone M1: a lane vs a single-size build of the same size, across two processes: item hashes)
+            import hashlib
+
+            hp = os.path.join(os.environ["ST_REF_DIR"], f"st_ref_{size}_{NCH}.json")
+            hs = {k: hashlib.sha256(bits(v).numpy().tobytes()).hexdigest() for k, v in e2.items()}
+            if ref_mode == "save":
+                os.makedirs(os.path.dirname(hp), exist_ok=True)
+                with open(hp, "w") as f:
+                    json.dump(hs, f)
+                rec["ref_saved"] = hp
+            else:
+                ref = json.load(open(hp))
+                bad = sorted(k for k in ref if hs.get(k) != ref[k])
+                rec["vs_single_size"] = dict(equal=not bad and set(ref) == set(hs), differ=bad[:24], n=len(ref))
+        if (
+            os.environ.get("ST_NO_TRACE", "0") != "1"
+        ):  # (ST_NO_TRACE=1: the eager passes only; a MOCK cannot capture traces: the
+            # simulated device segfaults in begin_trace_capture [M g0m_lane .46 12-03])
+            rt.enable_ptraces()
+            rt.ptrace_capture = True
+            t1, rec["t1_ms"] = run("T1", 7502)
+            rt.ptrace_capture = False
+            rt.ptraces.freeze()
+            rec["t1_vs_eager"] = diff(t1, e2)
+            planted = []
+            if os.environ.get("ST_OVERLAP_PLANT", "0") == "1" and TOV.mode() != "off":
+                # (§12 gate (b): buffers allocated after the captures and alive at the T2 replays, sized like the largest DRAM
+                # scratch ranges: they should land in freed scratch and be reported; junk the replays may overwrite)
+                print(f"PONE_STRACE overlap before plant {TOV.summary()}", flush=True)
+                sc = sorted(
+                    (x for v in TOV._STATE["scratch"].values() for x in v if x["type"] == "DRAM"),
+                    key=lambda x: x["lo"] - x["hi"],
+                )
+                for x in sc[:8]:
+                    rows = max(1, (x["hi"] - x["lo"]) * 8 // 1024)  # (per-bank bytes x 8 DRAM banks, 1 KiB rows)
+                    planted.append(
+                        ttnn.allocate_tensor_on_device(
+                            ttnn.Shape([1, 1, rows, 512]),
+                            ttnn.bfloat16,
+                            ttnn.ROW_MAJOR_LAYOUT,
+                            md,
+                            ttnn.DRAM_MEMORY_CONFIG,
+                        )
+                    )
+                rec["planted"] = len(planted)
+            t2, rec["traced_ms"] = run("T2", 7503)
+            for x in planted:
+                ttnn.deallocate(x)
+            rec["t2_vs_eager"] = diff(t2, e2)
+            rec["keys"] = [str(k) for k in rt.ptraces.traces]
+            rec["stats"] = dict(rt.ptraces.stats)
+            rec["why_eager"] = dict(rt.ptrace_why)
     except Exception as e:  # noqa: BLE001 - a blocker is a finding
         import traceback
 
         rec["error"] = f"{type(e).__name__}: {str(e)[:800]}"
-        print("PONE_STRACE traceback\n" + "".join(traceback.format_exc().splitlines(keepends=True)[-60:]), flush=True)
+        tb = traceback.format_exc().splitlines(keepends=True)
+        print("PONE_STRACE traceback (head)\n" + "".join(tb[:40]), flush=True)
+        print("PONE_STRACE traceback\n" + "".join(tb[-60:]), flush=True)
+    rec["trace_overlap"] = TOV.summary()
     print(f"PONE_STRACE {json.dumps(rec)}", flush=True)
     os.makedirs(OUT, exist_ok=True)
     with open(os.path.join(OUT, "pone_strace.json"), "w") as f:

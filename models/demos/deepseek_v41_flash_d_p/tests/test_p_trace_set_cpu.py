@@ -187,3 +187,97 @@ def test_window_carry_pattern_in_the_key():
     assert ka.win == a and kb.win == b and ka != kb
     key, why = PT.chunk_key(5120, 32, 10240, 15360, False, False, win_sig=None, **ok)
     assert key is None and why == "window cache state unknown"
+
+
+def test_runtime_size_lanes_swap_and_restore(expect_error):
+    """pone M1: DS41PrefillRuntime.as_size swaps the per-size members (model, geometry, run params, gap feed, slot states, the
+    pinned ids input) for the body and restores the main ones; what the body made (a slot state) stays the lane's; the main
+    size or None swaps nothing; an unknown size refuses; lanes do not nest"""
+    import types
+
+    from models.demos.deepseek_v41_flash_d_p.tt.runners import adapter as AD
+
+    rt = object.__new__(AD.DS41PrefillRuntime)
+    main = dict(
+        model="m5120",
+        geo="g5120",
+        config=types.SimpleNamespace(chunk_size=5120),
+        gap_feed=None,
+        _states={},
+        _ptrace_ids="i5120",
+    )
+    for k, v in main.items():
+        setattr(rt, k, v)
+    rt._lane, rt._lanes = None, {}
+    rt._lanes[1024] = dict(
+        model="m1024",
+        geo="g1024",
+        config=types.SimpleNamespace(chunk_size=1024),
+        gap_feed=None,
+        _states={},
+        _ptrace_ids="i1024",
+    )
+    assert rt.sizes() == [5120, 1024]
+    with rt.as_size(1024):
+        assert (rt.model, rt.geo, rt.config.chunk_size, rt._ptrace_ids, rt._lane) == (
+            "m1024",
+            "g1024",
+            1024,
+            "i1024",
+            1024,
+        )
+        rt._states[("kv", 0)] = "state1024"
+        with rt.as_size(1024):  # (the lane already in: no swap)
+            assert rt.model == "m1024" and rt._lane == 1024
+        with expect_error(AssertionError, "inside as_size"):
+            with rt.as_size(2048):
+                pass
+    assert (rt.model, rt.geo, rt.config.chunk_size, rt._ptrace_ids, rt._lane) == ("m5120", "g5120", 5120, "i5120", None)
+    assert rt._states == {} and rt._lanes[1024]["_states"] == {("kv", 0): "state1024"}
+    with rt.as_size(5120):
+        assert rt.model == "m5120"
+    with rt.as_size(None):
+        assert rt.model == "m5120"
+    with expect_error(ValueError, "not served"):
+        with rt.as_size(3072):
+            pass
+    assert rt._lane is None and rt.model == "m5120"
+
+
+def test_host_book_rekeys_kept_tails():
+    """§11 (chain_m1_46b st_lsave1024 [M .46]: at 1024 a cont chunk after a replay saw its kept tail at the capture's position, so
+    _win_sig gave a new key whose 'carry from the cache' programs were never warmed: TT_FATAL in the capture). The host book
+    re-keys TtWindowCache._tail_blocks / _tail (persistent buffers only) to the replay's chunk end; a chunk-allocated tail is
+    dropped (the next chunk reads its carry from the cache)"""
+    import types
+
+    from models.demos.deepseek_v41_flash_d_p.tt.runners import adapter as AD
+
+    tb, kb, tmp = object(), object(), object()
+
+    def cache():
+        return types.SimpleNamespace(
+            skip=lambda *a: None,
+            computed=lambda *a: None,
+            _after_ring_write=lambda *a: None,
+            ring=None,
+            pin=None,
+            rtail_end=None,
+            snap_cap=None,
+            _tail_blocks=None,
+            _tail=None,
+            _tail_buf=tb,
+            _keep_buf=kb,
+        )
+
+    st = types.SimpleNamespace(window={0: cache(), 1: cache()}, compress={})
+    book = AD._HostBook(st, [0, 1], 5120, 10240)
+    st.window[0]._tail_blocks, st.window[0]._tail = (10240, tb), (10240, kb)  # (the captured chunk keeps its tails)
+    st.window[1]._tail = (10240, tmp)  # (not a persistent buffer)
+    book.stop()
+    model = types.SimpleNamespace(_kpf_start=1, _engram_dev=None, _engram_share=None)
+    st2 = types.SimpleNamespace(window={0: cache(), 1: cache()}, compress={})
+    st2.window[1]._tail = (5120, tmp)
+    book.apply(model, st2, 20480, 25600)
+    assert st2.window[0]._tail_blocks == (25600, tb) and st2.window[0]._tail == (25600, kb)
+    assert st2.window[1]._tail is None and st2.window[1]._tail_blocks is None
