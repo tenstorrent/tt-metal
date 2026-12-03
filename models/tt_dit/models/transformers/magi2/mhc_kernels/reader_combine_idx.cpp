@@ -119,6 +119,13 @@ void kernel_main() {
             nslots[i] = k;
             s_max = k > s_max ? k : s_max;
         }
+#if CZERO_REFRESH
+        // the zero row again for every token tile (its L1 is written once otherwise and read all kernel long)
+        for (uint32_t i = 0; i < ROW_BYTES / 4; ++i) {
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(zero_l1)[i] = 0;
+        }
+        EX_STORE_FENCE();
+#endif
         cbm.reserve_back(1);
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbm.get_write_ptr())[0] = s_max;
         EX_STORE_FENCE();  // the store lands in L1 before the compute can see the page

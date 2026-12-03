@@ -92,6 +92,52 @@ COMBINE_KERNEL = {"on": os.environ.get("MAGI2_COMBINE_KERNEL", "1") != "0"}
 # (expert_kernel.routing_index / combine_idx), instead of _fused_inputs' index ops and the combine row index; needs
 # both kernels above. Bit-identical; 0.560-0.584 -> 0.508-0.510 s per CFG step (job 251657). MAGI2_EXPIDX=0 to turn off.
 EXPIDX = {"on": os.environ.get("MAGI2_EXPIDX", "1") != "0"}
+# Diagnostic (a30's, copied by a35): MAGI2_NANWATCH=1 keeps per fused-path call device-side per-row non-finite flags
+# of x_all and the output, read at the pipeline's per-step diag (steps 1-3), no host syncs in the pass.
+NAN_WATCH = {"on": os.environ.get("MAGI2_NANWATCH", "0") == "1", "items": []}
+
+
+def _nonfinite_rows(t: ttnn.Tensor) -> ttnn.Tensor:
+    """[.., R, C] -> [1, 1, R', 1] fp32: per row (heads flattened into rows), the count of non-finite values."""
+    t = t if t.layout == ttnn.TILE_LAYOUT else ttnn.to_layout(t, ttnn.TILE_LAYOUT)
+    t = ttnn.reshape(t, [1, 1, t.shape[-2] * (t.shape[1] if len(t.shape) == 4 else 1), t.shape[-1]])
+    bad = ttnn.typecast(ttnn.logical_not(ttnn.isfinite(t)), ttnn.float32)
+    return ttnn.sum(bad, dim=3, keepdim=True)
+
+
+def _slots_per_row(mask: ttnn.Tensor) -> ttnn.Tensor:
+    """mask [1, hl, n, ec] -> [1, 1, hl * n, 1] fp32: this device's routed experts per (head, token)."""
+    m = ttnn.sum(ttnn.typecast(mask, ttnn.float32) if mask.dtype != ttnn.float32 else mask, dim=3, keepdim=True)
+    return ttnn.reshape(m, [1, 1, m.shape[1] * m.shape[2], 1])
+
+
+def nanwatch_report(label: str) -> None:
+    """Logs per call kept since the last report the devices with non-finite input rows / output and, for the first
+    bad calls, the bad rows (head, token) per device with their routed-slot counts."""
+    items, NAN_WATCH["items"] = NAN_WATCH["items"], []
+    if not items:
+        return
+    host = lambda s: [ttnn.to_torch(d).float().reshape(-1) for d in ttnn.get_device_tensors(s)]  # noqa: E731
+    summary, details = [], []
+    for i, (xr, orow, slots, n) in enumerate(items):
+        xs, os_ = host(xr), host(orow)
+        dx = [d for d, v in enumerate(xs) if v.gt(0).any()]
+        do = [d for d, v in enumerate(os_) if v.gt(0).any()]
+        summary.append((i, len(dx), len(do)))
+        if do and len(details) < 6:
+            sl = host(slots)
+            for d in do[:3]:
+                bad = torch.nonzero(os_[d].gt(0)).flatten()
+                hd, tk = (bad // n).tolist(), (bad % n).tolist()
+                details.append(dict(call=i, dev=d, bad_rows=int(len(bad)), x_bad_rows=int(xs[d].gt(0).sum()),
+                                    first=list(zip(hd[:8], tk[:8])), token_min=min(tk), token_max=max(tk),
+                                    slots=[int(sl[d][r]) for r in bad[:8].tolist()],
+                                    bad_rows_unrouted=int((sl[d][bad] == 0).sum()), n=n))  # fmt: skip
+    bad_calls = [s for s in summary if s[1] or s[2]]
+    logger.info(f"NANWATCH {label}: {len(summary)} MoE calls; (call, devices with non-finite x, devices with "
+                f"non-finite out): {bad_calls[:16]}")  # fmt: skip
+    for dd in details:
+        logger.info(f"NANWATCH {label} detail: {dd}")
 # mHC statistics of the streams (row sum of squares + the projection to the 24 coefficients) as one split-K
 # generic_op over all cores (mhc_stats.py) instead of row_sumsq (one core per row-tile) + the narrow matmul;
 # a different fp32 summation order only. MAGI2_LAYERFUSE=0 restores the separate ops; "on" is toggled by the A/B.
@@ -1244,6 +1290,9 @@ class CoreMultiHeadMoE(Module):
         mask = ttnn.gtz(wl)
         if self.fused_experts:  # one fused expert op, counts on device (no host read)
             combined = self._fused_experts(x_all, wl, mask)
+            if NAN_WATCH["on"]:
+                NAN_WATCH["items"].append((_nonfinite_rows(x_all), _nonfinite_rows(combined), _slots_per_row(mask),
+                                           x_all.shape[2]))  # fmt: skip
             if sec:
                 sec.mark("combine")
             out = lay.ccl_manager.reduce_scatter(combined, dim=2, mesh_axis=lay.sp_axis)  # [1, hl, R, d]

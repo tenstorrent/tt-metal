@@ -50,6 +50,10 @@ CFG = {
     # 1 (default): invalidate the Blackhole RISC L1 cache before reading NoC-written counts / ids (a35's NaN fix);
     # 0 only to reproduce the old behaviour in the cache test
     "inval": int(os.environ.get("MAGI2_EXPK_INVAL", "1")),
+    # 1 (default): fence RISC stores before the NoC writes / CB pushes that hand them on; 0: the old kernels
+    "fence": int(os.environ.get("MAGI2_EXPK_FENCE", "1")),
+    # 1 (default): the combine re-zeroes its zero row for every token tile; 0: once per kernel (old)
+    "czero": int(os.environ.get("MAGI2_EXPK_CZERO", "1")),
     "iscan": int(os.environ.get("MAGI2_EXPK_ISCAN", "0")),  # 1: routing index scan / gather with less work
     "cmask": int(os.environ.get("MAGI2_EXPK_CMASK", "0")),  # 1 (with cdense): combine reads the index scan's masks
     "cdiag": 0,  # diagnostics of the dense combine only (wrong results): bit 1 no scan, 2 no math, 4 no writes  # 1: the deal's neighbour cores spread over the grid
@@ -128,7 +132,7 @@ def routed_experts(x_rm: ttnn.Tensor, x_row_index: ttnn.Tensor, counts: ttnn.Ten
     io = [x_rm, x_row_index, counts, gu, dn] + ([stamp] if stamp is not None else []) + [y]
     # The accessors' compile-time args depend on each tensor's memory config: part of the key and the program hash
     key = (id(device), groups, n, d, inter, nb, mt_max, x_rm.shape[0], xrows, wcost, il, c["noact"], c["diag"],
-           c["stamp"], c["act"], c["rowmop"], c["wbuf"], c["rot"], c["jrot"], c["scatter"], c["dnw"], c["actmath"], c["wauto"], c["gallop"], c["inval"], _layouts(io))  # fmt: skip
+           c["stamp"], c["act"], c["rowmop"], c["wbuf"], c["rot"], c["jrot"], c["scatter"], c["dnw"], c["actmath"], c["wauto"], c["gallop"], c["inval"], c["fence"], _layouts(io))  # fmt: skip
     kernels, cbs, phash = _PROGRAMS.get(key) or _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il, c)
     kernels[0].common_runtime_args = [t.buffer_address() for t in io[:5]]
     kernels[1].common_runtime_args = [y.buffer_address(), stamp.buffer_address() if stamp is not None else 0,
@@ -266,7 +270,7 @@ def routing_index(wl: ttnn.Tensor):
     mask = int(bool(cfg()["cmask"] and cfg()["cdense"]))  # a35: per-tile routed-expert bit masks for the combine
     ntmax = t // p + (1 if t % p else 0)
     defines += [("IX_FASTSCAN", str(iscan)), ("IX_NOPAD", str(iscan)), ("IX_MASK", str(mask)),
-                ("IX_NTMAX", str(ntmax))]  # fmt: skip
+                ("IX_NTMAX", str(ntmax)), ("EX_FENCE", str(cfg()["fence"]))]  # fmt: skip
     mtab = _u32(device, [hl * t, IX_EC]) if mask else None
     acc = lambda x: ttnn.TensorAccessorArgs(x).get_compile_time_args()  # noqa: E731
 
@@ -275,7 +279,7 @@ def routing_index(wl: ttnn.Tensor):
         return ttnn.CBDescriptor(total_size=nbytes, core_ranges=cores, format_descriptors=[
             ttnn.CBFormatDescriptor(buffer_index=index, data_format=ttnn.uint32, page_size=nbytes)])  # fmt: skip
 
-    key = ("expidx", id(device), hl, n, t, p, lmax, grid.x, grid.y, iscan, mask, _layouts([wl]))
+    key = ("expidx", id(device), hl, n, t, p, lmax, grid.x, grid.y, iscan, mask, cfg()["fence"], _layouts([wl]))
     hit = _PROGRAMS.get(key)
     if hit is None:
         scan = ttnn.KernelDescriptor(
@@ -327,7 +331,8 @@ def combine_idx(y: ttnn.Tensor, wl: ttnn.Tensor, tables, slots: int) -> ttnn.Ten
     dense = cfg()["cdense"] or mtab is not None  # the mask rows: dense reader only
     pipe = pipe or dense
     cdiag = cfg()["cdiag"] if dense else 0
-    key = ("combine_idx", id(device), y.shape[0], d, hl, n, p, slots, pipe, dense, cdiag, _layouts(io))
+    fz = (cfg()["fence"], cfg()["czero"])
+    key = ("combine_idx", id(device), y.shape[0], d, hl, n, p, slots, pipe, dense, cdiag, fz, _layouts(io))
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
@@ -335,6 +340,7 @@ def combine_idx(y: ttnn.Tensor, wl: ttnn.Tensor, tables, slots: int) -> ttnn.Ten
         _, cores = _plan(total, grid)
         defines = _work_defines(total, grid) + [("EX_SLOTS", str(slots)), ("IX_T", str(n // TILE)),
                                                 ("IX_P", str(p)), ("IX_N", str(n))]  # fmt: skip
+        defines += [("EX_FENCE", str(fz[0])), ("CZERO_REFRESH", str(fz[1]))]
         reader_src = "reader_combine_idx2.cpp" if pipe else "reader_combine_idx.cpp"
         compute_src = "compute_combine.cpp"
         if dense:  # routed rows packed densely, out = W @ Y (reader_combine_dense.cpp)
@@ -406,7 +412,7 @@ def _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il, c):
         ("EX_PLAN_CAP", str(plan_cap)), ("EX_IDX_BYTES", str(groups * n * 4)), ("EX_WCOST", str(wcost)), ("EX_IL", str(il)), ("EX_NOACT", str(c["noact"])),
         ("EX_XN", str(x_rm.shape[0])), ("EX_DIAG", str(c["diag"])), ("EX_ACTFN", str(c["act"])), ("EX_ROWMOP", str(c["rowmop"])), ("EX_STAMP", "1" if stamp is not None else "0"),
         ("EX_ROT", str(c["rot"])), ("EX_JROT", str(c["jrot"])), ("EX_DNW", str(c["dnw"])),
-        ("EX_ACTMATH", str(c["actmath"])), ("EX_WAUTO", str(c["wauto"])), ("EX_GALLOP", str(c["gallop"])), ("EX_INVAL", str(c["inval"])),
+        ("EX_ACTMATH", str(c["actmath"])), ("EX_WAUTO", str(c["wauto"])), ("EX_GALLOP", str(c["gallop"])), ("EX_INVAL", str(c["inval"])), ("EX_FENCE", str(c["fence"])),
     ]  # fmt: skip
     if c["scatter"]:
         import math

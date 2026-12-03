@@ -314,6 +314,13 @@ class Magi2Pipeline:
                             f"{int((~vu.isfinite()).sum())}/{int((~latent.isfinite()).sum())}, std vc {vc.float().std():.3f} "
                             f"vu {vu.float().std():.3f} latent {latent.std():.3f} absmax {latent.abs().max():.2f}, "
                             f"MoE pairs (every 6th layer) {pairs}")  # fmt: skip
+                from models.tt_dit.models.transformers.magi2 import transformer_magi2 as _tm  # a30's NANWATCH
+
+                if i < 3:
+                    _tm.nanwatch_report(f"step {i + 1}")
+                else:
+                    _tm.NAN_WATCH["on"] = False
+                    _tm.NAN_WATCH["items"] = []
             logger.info(f"step {i + 1}/{num_inference_steps} t={int(t)}: {(time.time() - t0) / (i + 1):.1f} s/step")
         model.release_trace()
         self.timings["preview_denoise_s"] = time.time() - t0
