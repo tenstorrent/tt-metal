@@ -90,3 +90,18 @@ Each lever is a compile-time or host switch, so several can be measured in one p
   - Early first run on every issuer: +5% on P.
 - Bottleneck now: 53 of 64 P cores finish issuing >350 cycles before their data lands, and end times cluster at ~1750 cycles whatever the launch time. P is link-bound on NoC1's westward row links, fed below saturation, plus ~450 ns of dispatch-side launch skew. The late-launched west cores remain issue-bound (~250 cycles of setup before the first read).
 - Next to try: link-aware NoC/route assignment priced with the request-injection term Refinement 1 named, now that issue cost has dropped and cross-NoC switches may pay. Not tried here: it is a NoC-assignment change (Refinement 1's lever) that needs new calibration, and the cut shape still measured +8–18% with stateful reads.
+
+### [ ] Refinement 3 — g6_reshard answers every ttnn.reshard call itself (no native fallback)
+
+**Type**: feature
+
+**Goal**: `g6_reshard` must take every call that ttnn's own unit tests make to `ttnn.reshard` and return what `ttnn.reshard` returns (values, shape, padded shape, dtype, layout, memory config, tensor topology), with its own program(s), and never by running `ttnn.reshard` or another native ttnn op. The first measurement (run r19, native fallback switched off) found 2 of 2 calls refused, in 1 different reasons; they are listed with their counts in `ttnn_unit_test_refusals.md` in this op's folder. Today the public `g6_reshard` entry point only looks complete because it falls back to `ttnn.reshard` when its strict entry point (`_g6_reshard_strict`) refuses.
+
+**Task**: read `ttnn_unit_test_refusals.md` and ttnn's tests for the op (`tests/ttnn/unit_tests/operations/**/test_*reshard*.py` and every other test that calls `ttnn.reshard`), then widen the op until none of those calls is refused: every dtype, layout, rank, shape, memory placement (interleaved, sharded, DRAM, L1), argument and keyword form that ttnn's tests use. Widen SUPPORTED in the contract and the golden suite (cases that are expected refusals today become supported cases with bit-exact or tolerance checks as ttnn's tests do). Where ttnn returns a view or the input itself (no device program), return the same. Keep every case that is faster than stock faster than stock; a new path must be as fast as stock or faster on the production scenarios of the models, and the flagged perf case must not regress. Then remove the native fallback: the public `g6_reshard` is the strict entry point (delete `NATIVE_FALLBACK`, `FALLBACK_CALLS` and the `ttnn.reshard` call).
+
+**Done when**:
+- A new unit test `test_g6_reshard_ttnn_calls.py` replays every call form of `ttnn_unit_test_refusals.md` (shape, dtype, layout, memory config, arguments) and compares with `ttnn.reshard` run on the same input; it fails before the change and passes after.
+- The golden suite and the unit tests of `g6_reshard` pass on healthy chips (reset the chips first).
+- The module has no fallback: `grep -n "ttnn\.reshard(" ttnn/ttnn/operations/g6_reshard/*.py` finds no call of the native op, and `NATIVE_FALLBACK` is gone.
+- ttnn's own unit tests that call `ttnn.reshard` pass with the shim that switches `ttnn.reshard` to `g6_reshard` and every call is answered by `g6_reshard` (the shim counts refusals; zero allowed).
+- The A/B against stock on the production scenarios shows no case that was faster before and is slower now; list the cases that tie or lose in the changelog.
