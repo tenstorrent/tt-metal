@@ -1378,6 +1378,12 @@ class TtDS41Model:
     def rope(self, ratio: int) -> RopeTable:
         key = bool(ratio)
         if key not in self._rope:
+            ext = weight_source.rope("yarn" if key else "plain")  # pone Ph3 (ROPE_SRC=rel7): rel7's [P, 64] tables
+            if ext is not None:
+                from .rope import SharedRopeTable
+
+                self._rope[key] = SharedRopeTable(self.mesh, ext, self.max_seq)
+                return self._rope[key]
             probe = next(i for i in range(self.cfg.n_layers) if bool(self.cfg.ratio(i)) == key)
             self._rope[key] = RopeTable(self.mesh, rope_freqs(self.cfg, probe), self.max_seq)
         return self._rope[key]

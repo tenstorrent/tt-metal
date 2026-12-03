@@ -125,6 +125,46 @@ def test_tail_g1(mesh_device, monkeypatch):
         own_att[L] = o
     logger.info(f"TAILG1 {rid}: loaded in {res['load_s']} s (P layers {LAYERS}, rel7 dense {REL})")
 
+    # ---- ROPE_SRC=rel7's consumer (SharedRopeTable): its rows == P's own RopeTable rows, bit for bit (TAILG1_ROPE, default on)
+    if os.environ.get("TAILG1_ROPE", "1") == "1":
+        import ttnn
+        from models.demos.deepseek_v41_flash_d_p.reference.ds41_ref import rope_table
+        from models.demos.deepseek_v41_flash_d_p.tt.kv import rope_freqs
+        from models.demos.deepseek_v41_flash_d_p.tt.rope import RopeTable, SharedRopeTable, pair_table
+
+        seq = int(S.data["target"]["seq"])
+        rope_eq = {}
+        for kind, probe in (("plain", 0), ("yarn", REL[0])):
+            fr = rope_freqs(cfg, probe)
+            own = RopeTable(mesh_device, fr, seq)
+            c2, s2 = pair_table(rope_table(fr.float(), torch.arange(own.max_seq)))
+
+            def up(t):
+                return ttnn.from_torch(
+                    t.to(torch.bfloat16).contiguous(),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    device=mesh_device,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+                )
+
+            sh = SharedRopeTable(mesh_device, {"cos": up(c2), "sin": up(s2)}, seq)
+            for start in [x for x in (0, chunk, 2 * chunk) if x + chunk <= seq]:
+                for tp in (False, True):
+                    a, b = own.rows(start, chunk, tp_split=tp), sh.rows(start, chunk, tp_split=tp)
+                    if MODE != "mock":
+                        rope_eq[f"{kind}@{start}{'/tp' if tp else ''}"] = all(
+                            torch.equal(ttnn.to_torch(x), ttnn.to_torch(y))
+                            for ta, tb in zip(a, b)
+                            for x, y in zip(ttnn.get_device_tensors(ta), ttnn.get_device_tensors(tb))
+                        )
+                    own.free(*a)
+                    sh.free(*b)
+        res["rope_shared_bit_equal"] = rope_eq
+        logger.info(f"TAILG1 {rid}: SharedRopeTable rows == RopeTable rows: {rope_eq}")
+        assert MODE == "mock" or all(rope_eq.values()), rope_eq
+
     g = torch.Generator().manual_seed(2468)
     tokens = torch.randint(100, 120000, (ntok,), generator=g, dtype=torch.int64)
 

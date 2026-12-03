@@ -117,7 +117,6 @@ def rope(kind: str) -> dict | None:
     """The rope tables of ``kind`` ("plain" | "yarn") from rel7 (ROPE_SRC=rel7), else None."""
     if rope_source() != "rel7":
         return None
-    raise NotImplementedError(
-        "DS41_ROPE_SRC=rel7: TODO(share S5 / tail): a RopeTable whose rows come from rel7's CompactRope (ROW_MAJOR "
-        "[P, 64], ROPE_SHARD=0); state/pone_share_to_tail.md"
-    )
+    d = _need("ROPE_SRC", kind).rope(str(kind))
+    assert "cos" in d and "sin" in d, f"rel7 rope provider: {sorted(d)}"
+    return dict(d)

@@ -126,7 +126,18 @@ class Rel7Weights:
         raise KeyError(f"rel7 model has no layer {layer}")
 
     def rope(self, kind: str) -> dict:
-        raise NotImplementedError("Rel7Weights.rope: TODO(share S5 / tail)")
+        """rel7's CompactRope tables of ``kind`` ("plain": the window-only layers; "yarn": the compressed layers, rel7's ratio-1 step
+        group): {"cos", "sin"} [P, 64] bf16 ROW_MAJOR, replicated (DSV41_ROPE_SHARD=0 only; values = P's pair_table, audit_share §7).
+        standalone: the tables given at construction (tests)."""
+        if self.standalone is not None:
+            return dict(self.standalone["rope"][kind])
+        groups = self.m.step_groups
+        g = groups[0] if kind == "plain" else groups.get(1, groups.get(2))
+        r = getattr(g, "rope", None)
+        assert (
+            r is not None and not r.sharded
+        ), "ROPE_SRC=rel7 needs rel7's compact rope tables, replicated (DSV41_ROPE_SHARD=0)"
+        return {"cos": r.t["C"], "sin": r.t["S"]}
 
 
 def upload_dense(mesh, wq, wa, wb, dtype=None):

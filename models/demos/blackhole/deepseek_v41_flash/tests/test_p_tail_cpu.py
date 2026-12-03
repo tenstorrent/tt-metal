@@ -305,6 +305,9 @@ def test_weight_source(monkeypatch):
             def experts(self, L):
                 return {"w0_w1": ("w01", L), "w2": ("w2", L)}
 
+            def rope(self, kind):
+                return {"cos": ("c", kind), "sin": ("s", kind)}
+
         WS.install(Prov())
         assert WS.dense(20) is None and WS.dense(22)["wq_b"] == ("q", 22) and WS.dense(22)["lead"] == 512
         monkeypatch.setenv("DS41_DENSE_SRC_LAYERS", "21,22")
@@ -312,8 +315,7 @@ def test_weight_source(monkeypatch):
         monkeypatch.setenv("DS41_EXPERTS_SRC", "rel7")
         assert all(WS.experts(i)["w2"] == ("w2", i) for i in (0, 20, 39))  # D5: every layer by default
         monkeypatch.setenv("DS41_ROPE_SRC", "rel7")
-        with raises(NotImplementedError):
-            WS.rope("yarn")
+        assert WS.rope("yarn") == {"cos": ("c", "yarn"), "sin": ("s", "yarn")}
         with raises(ValueError):
             monkeypatch.setenv("DS41_DENSE_SRC", "bogus")
             WS.dense_source(21)
