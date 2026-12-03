@@ -154,12 +154,13 @@ def timed(call, device, reps):
 CASES = [
     # P's mode today (ROW_BFP4 + bf16 window), P's per-chip shape at chunk 5120 on 4x8 (160 rows, 64 heads, 110 cores)
     dict(id="row_bfp4_p", mode="row_bfp4", H=64, S=160, Tw=288, T=8192, fp32=True, grid=(11, 10), seed=1),
-    dict(id="row_bfp4_h32_d16", mode="row_bfp4", H=32, S=30, Tw=256, T=4096, fp32=False, grid=None, seed=2),
+    # (H 64 throughout: the image's SFPI 7.93.0 ICEs on H 32 compute kernels, docs/sfpi_ice [M .32 05:28Z])
+    dict(id="row_bfp4_d16", mode="row_bfp4", H=64, S=30, Tw=256, T=4096, fp32=False, grid=None, seed=2),
     dict(id="row_bfp4_rec8win", mode="row_bfp4_rec8win", H=64, S=60, Tw=256, T=4096, fp32=True, grid=None, seed=3),
     dict(id="kv_window_bf16_p", mode="kv_window_bf16", H=64, S=160, Tw=288, T=8192, fp32=True, grid=(11, 10), seed=4),
-    dict(id="kv_window_bf16_d16", mode="kv_window_bf16", H=32, S=30, Tw=256, T=4096, fp32=False, grid=None, seed=5),
+    dict(id="kv_window_bf16_d16", mode="kv_window_bf16", H=64, S=30, Tw=256, T=4096, fp32=False, grid=None, seed=5),
     dict(id="fp8_plain_p", mode="fp8_plain", H=64, S=160, Tw=288, T=8192, fp32=True, grid=(11, 10), seed=6),
-    dict(id="fp8_plain_h32", mode="fp8_plain", H=32, S=30, Tw=256, T=4096, fp32=True, grid=None, seed=7),
+    dict(id="fp8_plain_full", mode="fp8_plain", H=64, S=30, Tw=256, T=4096, fp32=True, grid=None, seed=7),
     dict(id="bf16_plain_p", mode="bf16_plain", H=64, S=160, Tw=288, T=8192, fp32=True, grid=(11, 10), seed=8),
     dict(id="row_bfp8_p", mode="row_bfp8", H=64, S=160, Tw=288, T=8192, fp32=True, grid=(11, 10), seed=9),
 ]
@@ -187,7 +188,27 @@ def main(device=None):
                 saved = torch.load(f)
                 d = saved["inputs"]
             call = make_call(case, d, device)
-            out = ttnn.to_torch(call()).clone()
+            try:
+                out = ttnn.to_torch(call()).clone()
+            except (
+                RuntimeError
+            ) as e:  # a kernel the toolchain cannot build (e.g. the SFPI ICE): recorded, compared across builds
+                if "Failed to generate binaries" not in str(e) and "build failed" not in str(e):
+                    raise
+                err = str(e).splitlines()[0][:300]
+                row = dict(id=case["id"], mode=mode, compile_error=err)
+                if mode == "save":
+                    torch.save(dict(case=case, inputs=d, compile_error=err), f)
+                elif "compile_error" not in saved:
+                    bad += 1  # built on the base, not on this build: a regression
+                results.append(row)
+                print("PONE_KERN_REGRESS " + json.dumps(row), flush=True)
+                continue
+            if mode == "check" and "compile_error" in saved:
+                row = dict(id=case["id"], mode=mode, note="the base build could not compile this case; this build can")
+                results.append(row)
+                print("PONE_KERN_REGRESS " + json.dumps(row), flush=True)
+                continue
             out2 = ttnn.to_torch(call()).clone()
             det = _bits_equal(out, out2)
             sync_ms, pipe_ms = timed(call, device, reps)

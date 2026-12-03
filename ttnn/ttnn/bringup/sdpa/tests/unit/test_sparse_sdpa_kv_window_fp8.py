@@ -133,7 +133,7 @@ def test_partial_window(device):
 def test_indexed_cache(device):
     """cache_batch_idx offsets the fp8 history only (the window has no batch): slot 1 of a [2,1,T,K] cache equals the
     single-slot op on that slot's rows."""
-    H, S, T = 32, 6, 1024
+    H, S, T = 64, 6, 1024  # (H 64: the image's SFPI ICEs on H 32 kernels, docs/sfpi_ice)
     q, win, hist, idx, sink = _inputs(H, S, 256, T, lambda s: WIN, lambda s: [0, 5, 512][s % 3], seed=3)
     other = R.fp8_rows(T, K_DIM, torch.Generator().manual_seed(4))
     F = ttnn.bringup.SparseKVFormat.FP8_E4M3
