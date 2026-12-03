@@ -2447,3 +2447,57 @@ Tests (bh-qbge-20, tt-metal 33bde179040 with the four ops placed):
 - Tests added: `test_regime_sharded_addcmul` in `test_gen_dit_minimal_matmul_addcmul_fused_regimes.py`: 8 cases, with
   the residual and / or the gate height / width / block sharded over up to the whole grid, on R1a multi-K-block, R1a
   full gate, R1a split lines, R1b-bank (2), R1e (2) and R1g.
+
+## Refinement 3 — Speed up PERF FOCUS 1: Qwen-Image 2.1 attention-out wo (4096 × 4096 × 4096, LoFi)
+- Date: 2026-12-03
+- What was done:
+  - **Measured breakdown first** (device zones, BH p300c 11 × 10, Phase 0 plan R1a fixed lines 10 × 11, one 13 × 12
+    block, 22 K-blocks of 6): 526.0 µs = K-walk 385 µs (every core) + tail 141 µs (epilogue p50 95 / max 140, paced by
+    the reader's residual stream of 8/13 of R, then its tail-write share). Compute-only (`GM_ABLATE_DM`) walk: 263 µs.
+    The walk was the larger gap: the readers never waited on CB space (`rd_reserve` 1 µs) while the fixed-line R1a
+    walk serializes each K-block's A round, then its B round, on the one reader RISC of every core (~17.5 µs per
+    K-block against 12 µs of compute). The tail (~55 MB: the output + the un-prefetched residual) runs at ~400 GB/s,
+    i.e. DRAM-bound with nothing to hide under.
+  - **Graduated: the split lines on more R1a walks** (op_design.md regime R1a, `kernels/line_stream.hpp`, no kernel
+    change). Two gate knobs in `_r1a_split_shape`: `R1A_SPLIT_MIN_RATIO` 0.7 -> 0.4 and new `R1A_SPLIT_A_LINE_MAX` = 5
+    (was hard-coded `a_line <= b_line`; the A line, which moves to the writer RISC / NoC1, may now be up to 5x the B
+    line). Qwen wo (ratio 0.50, A / B 1.08) now walks the split lines: 32 K-blocks of 4 (the staging buffers come out
+    of `block_k`), walk 385 -> 321 µs (compute-only at `block_k` 4: 270 µs), tail unchanged.
+  - **Measured, parked as live knobs at a byte-identical default** (each correct: Qwen wo PCC 0.999754, rel RMS
+    0.01896, identical to the default plan):
+    - `RESIDUAL_FIRST_K_FLOOR` (0 = off; lamp (a), S5 before S2): narrows `block_k` down to the knob to buy residual
+      rows. Fixed lines, all of R (`block_k` 4): 555 µs (walk +73, tail −44). Split lines, `block_k` 3 (11 of 13 rows):
+      452.4 / 448.7 / 451.0 µs vs 458.0 / 459.4 / 460.3 — −1.8 %, inside the noise band; `block_k` 2 (all of R): 540 µs.
+      The walk pays per K-block about what the tail saves.
+    - `MIN_M_BLOCKS` (1 = off; lamp (b), `nb_m = 2`): 549 µs (the split moves to 10 × 10, 7 × 13 blocks; B crosses
+      DRAM twice per column line, walk 436+ µs).
+    - `R1A_PREFETCH_RAW_WALK` (False = off): lets the R1a injector prefetch (`R1A_INJECTOR_AHEAD`) run on the raw
+      1 × sb_w K-walk by dropping its head ramp. On the fixed lines 526 -> 521 µs (flat: the read barrier left the walk,
+      `rd_barrier` 143 -> 6 µs, but the A -> B round alternation stayed). Superseded on Qwen wo by the split lines.
+  - `TAIL_NC_PCT` re-swept on the split-line plan (lamp "Residual stream RISC"): 0 / 20 / 36 / 45 % -> 474 / 471 /
+    458 / 467 µs; 36 stays. The line-stream knobs too (`R1A_LINE_WINDOW` 1 / 3: 461 / 466, `R1A_SPLIT_RAMP` False 465,
+    `R1A_LINE_STARTUP_SHARE` 0: 462): defaults stay.
+  - Reused: the whole split-lines regime (kernels, staging CBs, the L1 solve's staging price). Added: two gate knobs,
+    three parked knobs (`_residual_first`, the S2 `MIN_M_BLOCKS` extent, the `k_head_ramp` carve-out), a guard perf
+    test.
+- Device kernel time (µs, one fresh run each; Qwen wo median of 3), before -> after:
+  - **Qwen-Image wo 4096³ LoFi: 526.0 -> 459.4 (−12.7 %)** (roofline 322.8, stock 719.8).
+  - Other model calls whose plan flipped to the split lines: FLUX.2-dev to_out 2048 378.1 -> 359.0, klein to_out 2048
+    140.5 -> 121.2, Qwen w_down 1514.5 -> 1278.0, FLUX.2-dev M = 8192 1358.6 -> 1329.4, klein M = 8192 462.1 -> 429.8.
+    Unchanged plans: Wan 480p / 720p (A line 5.9x B), the bank-local prompt calls.
+  - Guard set (`test_..._guard_perf.py`, old gate -> new): R1a 16-bit DEST Qwen wo 543.6 -> 494.5 (now split);
+    R1a mid M HiFi4 full gate + bias 1024 × 2048 × 2048 108.6 -> 110.4 (prefetch -> split, +1.7 %: noise band, three
+    runs each); unchanged plans within noise: full gate Qwen wo 624.3 / 623.4, A in L1 201.4 / 197.3, R1b-bank
+    100.2 / 101.0–104.8 (same program; that cell jitters), R1e 95.8 / 95.5, R1g 233.3 / 233.5.
+- Accuracy achieved: Qwen wo (LoFi, fp32 DEST) PCC 0.999754, relative RMS 0.0190 — unchanged by the blocking (the split
+  lines only change who reads and multicasts). Golden `test_op_loose` 10/10 pass.
+- Golden test progress (targeted slices; the harness runs the full suite): loose 10/10, feature + regression 83/83,
+  translated 38/38, `test_op` bf16 / fp32-DEST cells 32/32; unit dir (main + regimes) 80/80.
+- Bottleneck now: the tail. After the walk (321 µs) every core still moves its 13 × 12 output and 8 of 13 residual
+  rows (~55 MB) with no compute to hide under, ~135 µs at ~400 GB/s. L1 is the limit on prefetching R: `cb_partials`
+  (fp32, 624 KB) is 43 % of the budget, and the split lines' staging takes the rest of the slack. Next: Refinement 5's
+  output-streaming walk (the output and residual move under the walk).
+- Issues encountered: the remote JIT farm still fails to LTO-link these compute kernels (precompile reports compile
+  errors); the real runs compile locally and pass.
+- Tests added: `test_gen_dit_minimal_matmul_addcmul_fused_guard_perf.py` (7 regime / layout / placement guard cases
+  with a plan print and a PCC check, knob overrides through the environment as in the loose perf probe).

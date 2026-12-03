@@ -116,7 +116,7 @@ equals the chosen per-core region, `residual_rows = block_m` by construction) st
 **Done when**: `SUPPORTED["addcmul_memory"]` holds both values; the 9 sharded feature cells pass; the golden suite is
 otherwise unchanged (0 loud categories); the interleaved perf-focus cases do not regress.
 
-### [ ] Refinement 3 — Speed up PERF FOCUS 1: Qwen-Image 2.1 attention-out wo (4096 × 4096 × 4096, LoFi)
+### [x] Refinement 3 — Speed up PERF FOCUS 1: Qwen-Image 2.1 attention-out wo (4096 × 4096 × 4096, LoFi)
 
 **Type**: perf
 
@@ -147,6 +147,16 @@ No SUPPORTED change.
 `test_op_loose` precision gate still holds, the golden suite is green, and there is no regression across the
 config-spanning guard set (one representative per distinct kernel path × layout × placement: R1a fixed / split lines,
 R1b-bank, R1e, R1g, 16-bit DEST, full gate, L1-placed operands).
+
+**Outcome**: 526.0 -> 459.4 µs device kernel (−12.7 %; roofline 322.8, stock 719.8). The walk, not the tail, moved:
+the fixed R1a lines serialized each K-block's A round then B round on one reader RISC (walk 385 µs vs 263 compute-only);
+widening the split-line gate (`R1A_SPLIT_MIN_RATIO` 0.4, new `R1A_SPLIT_A_LINE_MAX` 5) puts Qwen wo on the split lines
+(32 K-blocks of 4, walk 321 µs) and also speeds FLUX.2-dev to_out 378 -> 359, klein to_out 140 -> 121, Qwen w_down
+1514 -> 1278. The named tail levers were measured and parked as live knobs: `RESIDUAL_FIRST_K_FLOOR` (S5 before S2;
+−1.8 % at `block_k` 3, noise band, the walk loses what the tail gains), `MIN_M_BLOCKS` = 2 (+20 %, B's second
+crossing), `TAIL_NC_PCT` (36 stays), `R1A_PREFETCH_RAW_WALK` (flat on the fixed lines). Bottleneck now: the tail, ~135
+µs of DRAM-bound output + 8/13 of the residual (~55 MB) after the walk; L1 cannot hold more of R (`cb_partials` fp32
+624 KB + split staging). Next: Refinement 5's output-streaming walk, which moves that traffic under the walk.
 
 ### [ ] Refinement 4 — Speed up PERF FOCUS 2: FLUX.2-dev attention to_out (2048 × 6144 × 3072, HiFi2)
 

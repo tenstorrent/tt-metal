@@ -129,3 +129,17 @@ S1–S4 solve with `residual_rows = ADDCMUL_MIN_ROWS`; S5 then raises `residual_
   Wan 480p 11 x 10 rect_t, region 47 x 8, two 24-row M-blocks (B twice per column line); FLUX M = 8192 10 x 11, region
   26 x 9, two 13-row M-blocks; FLUX to_out 2048 one 6 x 10 block. The epilogue operands cross DRAM once on every plan,
   as budgeted; the rows `grid_m'` times.
+
+## Refinement 3 reconciliation (2026-12-03)
+
+- **No CB added, resized by formula only.** The split-line gate widened (`R1A_SPLIT_MIN_RATIO` 0.7 -> 0.4,
+  `R1A_SPLIT_A_LINE_MAX` = 5: the A line may be up to 5x the B line), so more R1a walks carry `S = 1` (staging 6 / 7,
+  one K-block of each operand). The solve already prices `S`, so its staging comes out of `block_k`:
+  Qwen wo 10 x 11, region 13 x 12 = one block, **32 K-blocks of 4** (was 22 of 6), `residual_rows` 5 of 13 as
+  before. Per core: rings 2 · 4 · (13 + 12) · 2 KB = 200 KB, staging 100 KB, `cb_partials` 624 KB, output ring 48 KB,
+  gate row 24 KB, residual 5 · 12 · 2 KB = 120 KB -- 1.40 MB of the 1.46 MB budget.
+- **Data-movement budget unchanged**: A and B still cross DRAM once per row / column line (the split lines rotate
+  which line core reads, not how often), R and the output once. The ~8/13 of R not prefetched still trails the walk.
+- **Parked knobs (0 / 1 = byte-identical)**: `RESIDUAL_FIRST_K_FLOOR` (narrow `block_k` to buy residual rows: at 3,
+  Qwen wo holds 11 of 13 rows) and `MIN_M_BLOCKS` (S2 in >= N M-blocks: at 2, `cb_partials` halves to 7 x 13 but B
+  crosses DRAM twice per column line).

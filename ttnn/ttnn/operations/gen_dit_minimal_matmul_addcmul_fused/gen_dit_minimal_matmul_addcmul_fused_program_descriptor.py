@@ -82,6 +82,16 @@ PRICE_TRAILING_EPILOGUE = False
 # The reader's non-blocking residual prefetch: at most this many residual (+ full gate) tile rows issued after each
 # K delivery, into free slots only (a K delivery never waits on residual space).
 PREFETCH_ROWS_PER_DELIVERY = 1
+# S5 before S2 (Refinement 3, op_design.md perf lamp "Overlap (epilogue tail)" (a)): on a multi-K-block walk whose S5
+# left part of the block's residual (+ full gate) to trail the walk, narrow block_k -- down to this many tiles, never
+# below what the whole block's residual needs, the block and the walk's regime unchanged -- and give the L1 it frees to
+# the residual rows, so more of the residual is read during the K-walk and less trails it. 0: off (the plain S1-S5
+# order).
+RESIDUAL_FIRST_K_FLOOR = 0
+# S2's M-blocks per core (Refinement 3, op_design.md perf lamp "Overlap (epilogue tail)" (b)): a K-walk region is walked
+# in at least this many M-blocks, so every block but the last writes its output (and reads its residual) under the next
+# block's walk, at the cost of B re-delivered once per extra M-block. 1: the whole region in one block.
+MIN_M_BLOCKS = 1
 
 # ---- Blocking knobs ----
 # Smallest K-block the solve accepts (clamped to tensor_k_tiles). 4 (op_design.md lamp "BLOCK_K_FLOOR"): with the
@@ -126,6 +136,11 @@ R1A_PREFETCH_MIN_RATIO = 2.0
 # M = 2048 144.5 -> 137.7 us, FLUX.2-dev to_out 386 -> 378, Qwen w_down 1566 -> 1544, the rest within 0.5%). The split
 # lines keep their window [R1A_SPLIT_MIN_RATIO, R1A_PREFETCH_MIN_RATIO).
 R1A_PREFETCH_FALLBACK_RATIO = 0.5
+# Refinement 3: the injector prefetch on the raw K-walk (1 x sb_w subblocks), which otherwise runs the head ramp (the two
+# cannot share a walk: the ramp reshapes the deliveries the prefetch issues a K-block ahead). True: a deep-ring R1a walk
+# (the prefetch's rings, solved by choose_blocking) drops the ramp and takes the prefetch. False: the ramp everywhere
+# it is expressible (the prefetch then runs on the helper walk only).
+R1A_PREFETCH_RAW_WALK = False
 # R1a split lines (Refinement 16, kernels/line_stream.hpp). The R1a reader ran both lines: per K-block it received
 # (or read + multicast) A, then B, so a core acked B(kb) only after A(kb) landed, and ONE fixed core per line issued
 # every tile read of its line (text encoder / Qwen3.8 M = 512: a B line is 1920 bfp4 tile reads at ~35 RISC cycles
@@ -140,7 +155,16 @@ R1A_SPLIT_LINES = True
 # (text encoder qkv / o_proj, Qwen3.8 M = 512 rows) -15..-26 %; 0.73 (Qwen3.8 M = 1024 qkvg / in_proj / down) -2..-10 %;
 # 0.65 (Qwen3.8 qkvg M = 4096) +6 %; 0.52-0.55 (out_proj M = 1024 / 2048 / 4096, compute- and output-bound) flat to
 # +3 %. Above R1A_PREFETCH_MIN_RATIO the fixed injectors' prefetch keeps the walk (see _r1a_split_shape).
-R1A_SPLIT_MIN_RATIO = 0.7
+# 0.4 (Refinement 3, measured on this op, fixed -> split, device us, BH p300c): Qwen-Image wo 4096^3 LoFi (ratio 0.50) 526.0 -> 459.4 (the fixed walk's A -> B round
+# alternation on one RISC was the walk: 385 -> 321 us against a 270 us compute-only walk), FLUX.2-dev to_out (0.65)
+# 378.1 -> 359.0, FLUX.2-dev M = 8192 (0.44) 1358.6 -> 1329.4; the seed's 0.7 left all three on the fixed lines.
+R1A_SPLIT_MIN_RATIO = 0.4
+# The A line moves to the writer RISC: the split lines take a walk whose A line (bytes per row line) is at most this
+# multiple of its B line. 1.0 was the seed's "A must be the lighter line" (FLUX proj_out 2048x3072x128, A line 6x B:
+# 69 -> 84 us on the split lines). 5.0 (Refinement 3, measured fixed -> split, device us): Qwen-Image wo (A / B 1.08)
+# 526.0 -> 459.4, Qwen-Image w_down 4096x12288x4096 (1.33) 1514.5 -> 1278.0, klein to_out M = 2048 (1.2) 140.5 -> 121.2,
+# FLUX.2-dev M = 8192 (2.9) 1358.6 -> 1329.4, klein M = 8192 (4.8) 462.1 -> 429.8.
+R1A_SPLIT_A_LINE_MAX = 5.0
 R1A_SPLIT_ACT_NOC = ttnn.NOC.NOC_1  # the writer RISC's NoC (BRISC, WriterConfigDescriptor)
 # The Perf 2 K head ramp (kernels/gen_dit_minimal_matmul_addcmul_fused_kschedule.hpp) on every split-lines walk, the helper walk included:
 # the first rounds are a third .. five sixths of a K-block, so round 0's read and multicast land early.
@@ -893,6 +917,8 @@ def k_head_ramp(blk: "Blocking", mode: int, split: bool = False):
     raw_walk = blk.sb_h == 1 and not (blk.weight_resident or blk.act_resident)
     if mode == 2 or blk.weight_resident or blk.act_resident or blk.num_k_blocks <= 1:
         return False, False
+    if mode == 1 and not split and _prefetch_rings(blk) and R1A_PREFETCH_RAW_WALK:
+        return False, False  # the injector prefetch's walk (R1A_PREFETCH_RAW_WALK)
     if mode == 1 and not raw_walk and not (split and R1A_SPLIT_RAMP):
         return False, False
     return True, raw_walk
@@ -938,8 +964,13 @@ def r1a_prefetch(geom: Geometry, grid: GridChoice, blk: "Blocking"):
         and blk.num_k_blocks > 1
         and not (blk.weight_resident or blk.act_resident)
         and not k_head_ramp(blk, mode)[0]
-        and blk.depth_act == blk.depth_weight >= R1A_PREFETCH_DEPTH  # one ring depth addresses both
+        and _prefetch_rings(blk)
     )
+
+
+def _prefetch_rings(blk: "Blocking"):
+    """The operand rings are the injector prefetch's (one ring depth addresses both)."""
+    return R1A_INJECTOR_AHEAD > 1 and blk.depth_act == blk.depth_weight >= R1A_PREFETCH_DEPTH
 
 
 def staging_bytes(geom: Geometry, blk: "Blocking"):
@@ -959,12 +990,14 @@ def _r1a_split_shape(geom: Geometry, grid: GridChoice, blk: "Blocking"):
     ):
         return False
     walk, _, core_read, _ = split_cost_terms(geom, grid, blk)
-    # The A line moves to the writer RISC (NoC1), so it must be the lighter line: FLUX proj_out 2048x3072x128 (A line
-    # 1.18 MB per line vs 196 KB of B; A injectors ~2x the K-walk at HiFi4, ~4x at HiFi2) measured 69 -> 84 us at
-    # HiFi4 on the split lines (at HiFi2 the fixed injectors' prefetch keeps it: >= R1A_PREFETCH_MIN_RATIO).
+    # The A line moves to the writer RISC (NoC1), so it must not be much the heavier line (R1A_SPLIT_A_LINE_MAX): FLUX
+    # proj_out 2048x3072x128 (A line 1.18 MB per line vs 196 KB of B; A injectors ~2x the K-walk at HiFi4, ~4x at
+    # HiFi2) measured 69 -> 84 us at HiFi4 on the split lines (at HiFi2 the fixed injectors' prefetch keeps it:
+    # >= R1A_PREFETCH_MIN_RATIO).
     a_line = grid.core_m_tiles * geom.tensor_k_tiles * geom.a_tile_bytes
     b_line = grid.core_n_tiles * geom.tensor_k_tiles * geom.b_tile_bytes
-    return a_line <= b_line and R1A_SPLIT_MIN_RATIO * walk <= core_read < R1A_PREFETCH_MIN_RATIO * walk
+    ratio_ok = R1A_SPLIT_MIN_RATIO * walk <= core_read < R1A_PREFETCH_MIN_RATIO * walk
+    return a_line <= R1A_SPLIT_A_LINE_MAX * b_line and ratio_ok
 
 
 def r1a_split(geom: Geometry, grid: GridChoice, blk: "Blocking"):
@@ -1656,7 +1689,41 @@ def choose_blocking(geom: Geometry, grid: GridChoice, budget: int) -> Blocking:
             blk = replace(blk, write_batch=batch)
             base += DEPTH_OUT * (batch - 1) * row_group_bytes
             break
-    return _solve_residual_rows(geom, grid, blk, base, budget)
+    return _residual_first(geom, grid, _solve_residual_rows(geom, grid, blk, base, budget), budget)
+
+
+def _residual_first(geom: Geometry, grid: GridChoice, blk: Blocking, budget: int) -> Blocking:
+    """RESIDUAL_FIRST_K_FLOOR: the solved multi-K-block walk with block_k narrowed (to the larger of the knob and the
+    block_k that fits the whole block's residual) and S5 re-run on the L1 that frees. Kept only when it buys residual
+    rows and the walk's regime (operand mode, split lines, injector prefetch, head ramp) is unchanged; else `blk`."""
+    bm, bn = blk.block_m_tiles, blk.block_n_tiles
+    if RESIDUAL_FIRST_K_FLOOR <= 0 or blk.num_k_blocks <= 1 or blk.rows_resident >= bm:
+        return blk
+    if blk.weight_resident or blk.act_resident or blk.r1g:
+        return blk
+    da, dw = blk.depth_act, blk.depth_weight
+    # Everything but the K-proportional rings (and the split lines' staging) and the residual rows above the minimum.
+    extra = DEPTH_OUT * (blk.write_batch - 1) * blk.sb_h * bn * geom.o_tile_bytes
+    fixed = _footprint(geom, bm, bn, 0, True, depth_weight=dw, depth_act=da) + extra
+    per_k = da * bm * geom.a_tile_bytes + dw * bn * geom.b_tile_bytes
+    if blk.line_staging:
+        per_k += bm * geom.a_tile_bytes + bn * geom.b_tile_bytes  # staging_bytes: one K-block of each operand
+    whole_rows = max(0, bm - blk.min_residual_rows) * bn * geom.row_bytes_per_col
+    bk_whole = (budget - fixed - whole_rows) // per_k if budget >= fixed + whole_rows else 0
+    bk_max = min(blk.block_k_tiles, max(bk_whole, min(geom.tensor_k_tiles, RESIDUAL_FIRST_K_FLOOR)))
+    if bk_max >= blk.block_k_tiles:
+        return blk
+    bk, nkb, last = _k_split(geom.tensor_k_tiles, bk_max)
+    cand = replace(blk, block_k_tiles=bk, num_k_blocks=nkb, last_block_k_tiles=last, residual_rows=0)
+    cand = _solve_residual_rows(geom, grid, cand, fixed + bk * per_k, budget)
+    mode = operand_mode(geom, grid, blk)
+    same = (
+        operand_mode(geom, grid, cand) == mode
+        and r1a_split(geom, grid, cand) == r1a_split(geom, grid, blk)
+        and r1a_prefetch(geom, grid, cand) == r1a_prefetch(geom, grid, blk)
+        and k_head_ramp(cand, mode, blk.line_staging) == k_head_ramp(blk, mode, blk.line_staging)
+    )
+    return cand if same and cand.rows_resident > blk.rows_resident else blk
 
 
 def _solve_residual_rows(geom: Geometry, grid: GridChoice, blk: Blocking, used: int, budget: int) -> Blocking:
@@ -1725,10 +1792,11 @@ def _choose_blocking(geom: Geometry, grid: GridChoice, budget: int, depths=None)
     if r1g is not None:
         return r1g
 
-    # S2: whole region, K-walk with the accumulator.
-    bk_max = _block_k_max(geom, cm, cn, budget, depths)
+    # S2: whole region, K-walk with the accumulator (in at least MIN_M_BLOCKS M-blocks).
+    bm2 = _cdiv(cm, max(1, MIN_M_BLOCKS))
+    bk_max = _block_k_max(geom, bm2, cn, budget, depths)
     if bk_max >= k_floor:
-        return _make_blocking(geom, cm, cn, bk_max, depths)
+        return _make_blocking(geom, bm2, cn, bk_max, depths)
 
     # S3: shrink the output block; minimize A/B re-reads, ties to the larger block. SPLIT_COST_MODEL
     # (Refinement 11): minimize the block's split_cost instead -- it prices the padded work of a block that
