@@ -592,6 +592,59 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         logger.info(f"PSTORE {ID}: probe {probe}")
     model.sync()
     ok_carry_src = True
+    if (
+        MODE != "mock"
+    ):  # (the final carries == the ring's rows [n - 128, n) read on the host from their owner chips, any n)
+        eq = {}
+        for L in LAYERS:
+            want = sb.window[L]._ring_natural(NTOK - 128, NTOK).to(torch.bfloat16)
+            eq[L] = bool(torch.equal(carries[L][max(0, 128 - NTOK) :], want[max(0, 128 - NTOK) :]))
+        res["carry_eq_ring_host"] = eq
+        ok_carry_src = all(eq.values())
+        if NTOK % 64 == 0 and CSRC in ("snapshot", "auto"):  # (aligned: also == the ring path's; after the last replay)
+            eq2 = {}
+            for L in LAYERS:
+                c = sb.window[L].carry(NTOK)
+                eq2[L] = bool(torch.equal(_dev(c, 0, 0).reshape(128, 512).to(torch.bfloat16), carries[L]))
+                if c is not sb.window[L].tables.zero_carry and c.is_allocated():
+                    ttnn.deallocate(c)
+            res["carry_snapshot_eq_ring"] = eq2
+            ok_carry_src &= all(eq2.values())
+    res["run_b_s"] = round(time.time() - t1, 2)
+    res["stand_in_outputs_alive"] = keep_alive is not None and all(t.is_allocated() for t in keep_alive)
+    if (
+        pad_pre
+    ):  # (after run B: pool rows of entries >= n untouched; key-slab entries >= n: which changed (by design KC-1's static
+        # ids write a chunk's whole tiles, zeros past its complete groups; exact ids only the partial tile))
+        pool_post = _fp8_dev_bytes(mesh_device, d.pool.pool, mrow).reshape(-1, 512)
+        padr = {}
+        for (kind, L), v in pad_pre.items():
+            if kind == "pool":
+                e, before = v
+                after = pool_post[d.pool.phys_rows(USER, L, e)]
+                padr[f"pool{L}_rows_ge_n_untouched"] = bool(torch.equal(after, before))
+                padr[f"pool{L}_rows_ge_n_changed"] = int((after != before).any(dim=1).sum())
+        for L, ix in d.index_owner.items():
+            r = int(ix.ratio)
+            En = NTOK // r
+            ch, maxe = 0, -1
+            for c in range(C_):
+                a, b = _dev(ix.k_cache, mrow, c).float()[u, 0], pad_pre[("keys", L)][c][u, 0]
+                slots = torch.arange(a.shape[0])
+                ent = slots * C_ + c  # (cs: entry e on column e % C_ at slot e // C_)
+                m = ent >= En
+                diff = (a != b).any(dim=1) & m
+                ch += int(diff.sum())
+                if bool(diff.any()):
+                    maxe = max(maxe, int(ent[diff].max()))
+            padr[f"keys{L}_entries_ge_n_changed"] = ch
+            padr[f"keys{L}_last_changed_entry"] = maxe
+            padr[f"keys{L}_n_entries"] = En
+        res["pad_writes"] = padr
+        logger.info(f"PSTORE {ID}: pad writes (positions >= n): {padr}")
+    res["store"] = store.finish()
+    store_api.install(prev)
+    ok_ring_all = True
     if RINGLOAD and MODE != "mock":
         # (ST-3 [coordinator 12-03]: after run B's final carries (rings = fp8 of positions [n - 128, n)), two fresh P states at h = n:
         # reference = load_host of the host fp8 values of those rows; device = load_ring_device through the store's RingCarryLoader.
@@ -605,6 +658,7 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         h = NTOK
         ld = RingCarryLoader(store, lambda t, out: pccl3.all_gather(t, 2, SP3, out=out))
         store.attach_ring_loader(ld)
+        prev_ring = store_api.install(store)  # (the chunk at h publishes to the store)
         store.bind(USER, None, 0, NTOK)
         ld.warm(sb.window[LAYERS[0]].ring.t)
         sr, sdv = model.new_state(MAXSEQ), model.new_state(MAXSEQ)
@@ -690,7 +744,7 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         res[
             "carry_format"
         ] = "rings fp8 (rel7 pool dtype): the restored carry is fp8(bf16 rows); cold P's carry is the bf16 rows"
-        ok_carry_src &= ok_ring
+        ok_ring_all = ok_ring
         logger.info(
             f"PSTORE {ID}: ST-3 ring load {rl}, chunk at h bit-equal {res['chunk_at_h_bit_equal']}, {res['ring_load_ms']} ms"
         )
@@ -698,58 +752,7 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         sdv.free()
         store.attach_ring_loader(None)
         ld.free()
-    if (
-        MODE != "mock"
-    ):  # (the final carries == the ring's rows [n - 128, n) read on the host from their owner chips, any n)
-        eq = {}
-        for L in LAYERS:
-            want = sb.window[L]._ring_natural(NTOK - 128, NTOK).to(torch.bfloat16)
-            eq[L] = bool(torch.equal(carries[L][max(0, 128 - NTOK) :], want[max(0, 128 - NTOK) :]))
-        res["carry_eq_ring_host"] = eq
-        ok_carry_src = all(eq.values())
-        if NTOK % 64 == 0 and CSRC in ("snapshot", "auto"):  # (aligned: also == the ring path's; after the last replay)
-            eq2 = {}
-            for L in LAYERS:
-                c = sb.window[L].carry(NTOK)
-                eq2[L] = bool(torch.equal(_dev(c, 0, 0).reshape(128, 512).to(torch.bfloat16), carries[L]))
-                if c is not sb.window[L].tables.zero_carry and c.is_allocated():
-                    ttnn.deallocate(c)
-            res["carry_snapshot_eq_ring"] = eq2
-            ok_carry_src &= all(eq2.values())
-    res["run_b_s"] = round(time.time() - t1, 2)
-    res["stand_in_outputs_alive"] = keep_alive is not None and all(t.is_allocated() for t in keep_alive)
-    if (
-        pad_pre
-    ):  # (after run B: pool rows of entries >= n untouched; key-slab entries >= n: which changed (by design KC-1's static
-        # ids write a chunk's whole tiles, zeros past its complete groups; exact ids only the partial tile))
-        pool_post = _fp8_dev_bytes(mesh_device, d.pool.pool, mrow).reshape(-1, 512)
-        padr = {}
-        for (kind, L), v in pad_pre.items():
-            if kind == "pool":
-                e, before = v
-                after = pool_post[d.pool.phys_rows(USER, L, e)]
-                padr[f"pool{L}_rows_ge_n_untouched"] = bool(torch.equal(after, before))
-                padr[f"pool{L}_rows_ge_n_changed"] = int((after != before).any(dim=1).sum())
-        for L, ix in d.index_owner.items():
-            r = int(ix.ratio)
-            En = NTOK // r
-            ch, maxe = 0, -1
-            for c in range(C_):
-                a, b = _dev(ix.k_cache, mrow, c).float()[u, 0], pad_pre[("keys", L)][c][u, 0]
-                slots = torch.arange(a.shape[0])
-                ent = slots * C_ + c  # (cs: entry e on column e % C_ at slot e // C_)
-                m = ent >= En
-                diff = (a != b).any(dim=1) & m
-                ch += int(diff.sum())
-                if bool(diff.any()):
-                    maxe = max(maxe, int(ent[diff].max()))
-            padr[f"keys{L}_entries_ge_n_changed"] = ch
-            padr[f"keys{L}_last_changed_entry"] = maxe
-            padr[f"keys{L}_n_entries"] = En
-        res["pad_writes"] = padr
-        logger.info(f"PSTORE {ID}: pad writes (positions >= n): {padr}")
-    res["store"] = store.finish()
-    store_api.install(prev)
+        store_api.install(prev_ring)
     srcs = [L for L in (2, 8, 14, 20) if L in LAYERS]
     nch = len(_chunks())
     assert res["store"]["latent_writes"] == len(srcs) * nch and res["store"]["key_writes"] == len(srcs) * nch, res[
@@ -1003,7 +1006,7 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         median=med, reps={k: [round(x, 2) for x in v] for k, v in lat_ms.items()}
     )
     res["store_overhead_pct"] = round(100.0 * (med["paged"] - med["slab"]) / med["slab"], 2)
-    ok &= ok_carry_src
+    ok &= ok_carry_src and ok_ring_all
     if (
         VIEW or KBLOCK
     ) and "p_out_b_vs_a" in res:  # (D2's fp8 history vs P's bfp4 records: no gross issue; the benchmark is the bar)
