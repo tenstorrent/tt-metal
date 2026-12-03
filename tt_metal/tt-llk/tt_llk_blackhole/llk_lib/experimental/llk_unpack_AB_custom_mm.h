@@ -13,6 +13,7 @@
 #include "ckernel_template.h"
 #include "cunpack_common.h"
 #include "experimental/llk_custom_mm_common.h"
+#include "experimental/llk_unpack_custom_mm_common.h"
 #include "hal/cfg.h"
 #include "hal/mop.h"
 #include "hal/nop.h"
@@ -26,62 +27,13 @@
 using namespace ckernel;
 using namespace ckernel::unpacker;
 
-// The custom_mm UNPACR encodings and the counter reset, shared with llk_unpack_AB_compressed_custom_mm.h; the guard
-// keeps a translation unit that includes both to one definition.
-#ifndef HAL_PORT_CUSTOM_MM_UNPACK_OPS_DEFINED_
-#define HAL_PORT_CUSTOM_MM_UNPACK_OPS_DEFINED_
-
-namespace hal_lib
-{
-
-// A full weight tile into SrcA, no counter increments, set dvalid.
-inline constexpr hal::Operation custom_mm_unpack_a = hal::unpack::Unpacker0.operation().transfer(hal::unpack::Transfer {
-    .context = hal::unpack::Context::explicit_context(0, 0),
-    .handoff = hal::unpack::SrcHandoff::FlipAndSetDataValid,
-});
-
-// First SrcB face, CH0 Z += 1 and CH1 Z += 1, keep the bank.
-inline constexpr hal::Operation custom_mm_unpack_b_face0 = hal::unpack::Unpacker1.operation().transfer(hal::unpack::Transfer {
-    .increments = {.channel0 = {.z = 1}, .channel1 = {.z = 1}},
-    .context    = hal::unpack::Context::explicit_context(0, 0),
-    .handoff    = hal::unpack::SrcHandoff::Keep,
-});
-
-// Second SrcB face, CH0 Y += 1 and CH1 Z += 3 (wraps back to row 0), set dvalid.
-inline constexpr hal::Operation custom_mm_unpack_b_face1 = hal::unpack::Unpacker1.operation().transfer(hal::unpack::Transfer {
-    .increments = {.channel0 = {.y = 1}, .channel1 = {.z = 3}},
-    .context    = hal::unpack::Context::explicit_context(0, 0),
-    .handoff    = hal::unpack::SrcHandoff::FlipAndSetDataValid,
-});
-
-// Z and W of both channels, then Y of both channels, for both unpackers.
-inline __attribute__((always_inline)) void custom_mm_reset_unpack_counters()
-{
-    namespace adc = hal::counters::adc;
-    adc::set<adc::AddrCounter {.channel0 = {.z = 0, .w = 0}, .channel1 = {.z = 0, .w = 0}}.for_clients<adc::Client::Unpacker0, adc::Client::Unpacker1>()>();
-    adc::set<adc::AddrCounter {.channel0 = {.y = 0}, .channel1 = {.y = 0}}.for_clients<adc::Client::Unpacker0, adc::Client::Unpacker1>()>();
-}
-
-// Zero both SrcB banks once both are free. It must run alone: a both-bank SrcB clear drops SrcA writes that
-// unpacker 0 makes while it runs.
-inline __attribute__((always_inline)) void custom_mm_clear_srcb_both_banks()
-{
-    namespace sync = hal::sync;
-    sync::wait::stall<sync::StallTarget::Unpack, sync::StallCondition::Unpacker0Idle | sync::StallCondition::Unpacker1Idle>();
-    hal::unpack::experimental::clear_both_banks<hal::unpack::experimental::BothBanksClear {}>(hal::unpack::Unpacker1);
-    sync::wait::stall<sync::StallTarget::Unpack, sync::StallCondition::Unpacker1Idle>();
-}
-
-} // namespace hal_lib
-#endif // HAL_PORT_CUSTOM_MM_UNPACK_OPS_DEFINED_
-
 namespace hal_lib
 {
 
 // Second SrcB face for custom_mm, CH0 Y += 1 and no CH1 increment (the k-tile ends in a CH1 Z reset), set dvalid.
 inline constexpr hal::Operation custom_mm_unpack_b_face1_no_wrap = hal::unpack::Unpacker1.operation().transfer(hal::unpack::Transfer {
     .increments = {.channel0 = {.y = 1}},
-    .context    = hal::unpack::Context::explicit_context(0, 0),
+    .context    = hal::unpack::Context::explicit_context(0 /*configuration_context*/, 0 /*address_counter_context*/),
     .handoff    = hal::unpack::SrcHandoff::FlipAndSetDataValid,
 });
 
@@ -299,6 +251,7 @@ constexpr std::uint32_t CUSTOM_MM_MAX_KT_PER_WALK = 255;
  * Splits kt_dim into ceil(kt_dim / CUSTOM_MM_MAX_KT_PER_WALK) SrcB face walks whose lengths differ by at most one.
  * Each walk sets the SrcB base, waits for its UNPACRs to issue and resets the counters. The SrcA base carries over.
  *
+ * @param bank: Cfg state bank of the unpack thread, through which the SrcA/SrcB base addresses and SCRATCH_SEC0/1 are written.
  * @param address_a: L1 address of the first weight tile (SrcA), in 16-byte words.
  * @param address_b: L1 address of the first activation tile (SrcB), in 16-byte words.
  * @param tile_size_b: L1 stride between activation k-tiles, in 16-byte words. Above CUSTOM_MM_MAX_KT_PER_WALK k-tiles

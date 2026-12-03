@@ -177,7 +177,7 @@ inline void custom_mm_configure_narrow_mop(const std::uint32_t operandB_face_r_d
     constexpr std::uint32_t mvmul_end_tile  = hal_lib::custom_mm_mvmul_op<hal::AddressModifier::AddrMod2, hal::fpu::SourceRelease::SrcA>;
     constexpr std::uint32_t mvmul_end_block = hal_lib::custom_mm_mvmul_op<hal::AddressModifier::AddrMod3, hal::fpu::SourceRelease::Both>;
 
-    // The last_inner op is never issued with an outer count of 1 (the HAL refuses that patch), so only last_outer is set.
+    // last_inner is not patched: with an outer count of 1 the expander never issues it.
     hal::mop::program(hal::mop::loop(1 /*outer*/, hal::mop::loop(ct_dim, mvmul_base, mvmul_end_tile)).patch(hal::mop::last_outer, mvmul_end_block));
 }
 
@@ -238,7 +238,7 @@ inline void custom_mm_configure_mop(const std::uint32_t operandB_face_r_dim, con
     // For the last ct_dim iteration we run 4 MVMULs from mvmul_base and mvmul_end_block
     // (clearing both SrcA and SrcB and moving back to the beginning of Dest for next inner dim)
 
-    // The last_inner op is never issued with an outer count of 1 (the HAL refuses that patch), so only last_outer is set.
+    // last_inner is not patched: with an outer count of 1 the expander never issues it.
     hal::mop::program(hal::mop::loop(1 /*outer*/, hal::mop::loop(ct_dim, mvmul_base, mvmul_end_tile)).patch(hal::mop::last_outer, mvmul_end_block));
 }
 

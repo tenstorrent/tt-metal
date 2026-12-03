@@ -28,10 +28,10 @@ using namespace ckernel;
 namespace hal_lib
 {
 
-// p_setrwc::CLR_NONE / CLR_AB as an FPU source release.
+// A p_setrwc::CLR_* clear mode as an FPU source release; the two share one encoding.
 constexpr hal::fpu::SourceRelease reduce_release(const std::uint32_t clear_mode)
 {
-    return clear_mode == p_setrwc::CLR_AB ? hal::fpu::SourceRelease::Both : hal::fpu::SourceRelease::None;
+    return static_cast<hal::fpu::SourceRelease>(clear_mode);
 }
 
 constexpr hal::Operation reduce_mvmul(const std::uint32_t clear_mode, const hal::AddressModifier addr_mod, const std::uint16_t dst)
@@ -287,9 +287,8 @@ inline void reduce_configure_mop(const ckernel::TensorShape& tensor_shape)
         constexpr std::uint32_t inner_loop_len = to_underlying(math_fidelity);
         constexpr std::uint16_t dst            = (dim == ReduceDim::REDUCE_SCALAR) ? 4 : 0;
 
-        // Always GAPOOL, as production. Production also sets the last-inner-loop op (MopCfg word 8) to the ADDR_MOD_0
-        // GAPOOL; with an outer count of 1 the expander never issues it, and the HAL rejects that patch, so word 8 keeps
-        // the ADDR_MOD_1 GAPOOL.
+        // GAPOOL (PoolType::SUM) for every pool type. last_inner is not patched: with an outer count of 1 the expander
+        // never issues it.
         hal::mop::program(
             hal::mop::loop(1, hal::mop::loop(inner_loop_len, hal_lib::reduce_pool(PoolType::SUM, p_setrwc::CLR_NONE, hal::AddressModifier::AddrMod1, dst)))
                 .patch(hal::mop::last_outer, hal_lib::reduce_pool(PoolType::SUM, p_setrwc::CLR_NONE, hal::AddressModifier::AddrMod0, dst)));
@@ -526,9 +525,7 @@ inline void _llk_math_reduce_init_(const ckernel::TensorShape& tensor_shape)
 
     namespace cfg = hal::cfg;
 
-    // The whole word, both disable bits
-    cfg::write<cfg::Access::TensixCfgUnit>(
-        cfg::set<cfg::ClrDvalid::SrcA_Disable, cfg::Sec::S0, 0>(), cfg::set<cfg::ClrDvalid::SrcB_Disable, cfg::Sec::S0, 0>());
+    hal_lib::enable_src_dvalid_clear();
 
     hal_lib::reset_counters_abd_f();
 

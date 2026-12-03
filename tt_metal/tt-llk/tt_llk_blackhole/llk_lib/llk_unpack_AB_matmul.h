@@ -42,12 +42,14 @@ template <hal::unpack::Engine E>
 struct MatmulUnpackOps
 {
     // Whole tile
-    static constexpr hal::Operation tile = hal::unpack::Unpacker {E}.operation().transfer<matmul_unpack(0, hal::unpack::SrcHandoff::FlipAndSetDataValid)>();
+    static constexpr hal::Operation tile =
+        hal::unpack::Unpacker {E}.operation().transfer<matmul_unpack(0 /*z_increment*/, hal::unpack::SrcHandoff::FlipAndSetDataValid)>();
     // Partial face, first half
-    static constexpr hal::Operation face_keep = hal::unpack::Unpacker {E}.operation().transfer<matmul_unpack(1, hal::unpack::SrcHandoff::Keep)>();
+    static constexpr hal::Operation face_keep =
+        hal::unpack::Unpacker {E}.operation().transfer<matmul_unpack(1 /*z_increment*/, hal::unpack::SrcHandoff::Keep)>();
     // Partial face, second half
     static constexpr hal::Operation face_valid =
-        hal::unpack::Unpacker {E}.operation().transfer<matmul_unpack(1, hal::unpack::SrcHandoff::FlipAndSetDataValid)>();
+        hal::unpack::Unpacker {E}.operation().transfer<matmul_unpack(1 /*z_increment*/, hal::unpack::SrcHandoff::FlipAndSetDataValid)>();
 };
 
 using MatmulUnpackA = MatmulUnpackOps<hal::unpack::Engine::Unpacker0>; // SrcA
