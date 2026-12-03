@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 
 import pytest
 import torch
@@ -563,9 +564,21 @@ def test_ring_sdpa_perf(mesh_device):
             managers[links] = CCLManager(mesh_device=mesh_device, num_links=links, topology=ttnn.Topology.Ring)
         return managers[links]
 
+    def variant(label):
+        """PERF_VARIANTS entry, or parsed from ring|local_q<q>k<k>[_w<width>][_p<pack>][_l<links>][_col][_unc][_h<heads>]."""
+        if label in PERF_VARIANTS:
+            return PERF_VARIANTS[label]
+        m = re.fullmatch(r"(ring|local)_q(\d+)k(\d+)((?:_(?:w\d+|p\d+|l\d+|col|unc|h\d+))*)", label)
+        assert m, f"unknown SDPA perf label {label}"
+        parts = [p for p in m[4].split("_") if p]
+        opts = {{"w": "width", "p": "pack", "l": "links"}[p[0]]: int(p[1:]) for p in parts if p[0] in "wpl"}
+        heads = next((int(p[1:]) for p in parts if p[0] == "h"), 24)
+        reserve = "none" if m[1] == "local" else ("column" if "col" in parts else "row")
+        return (m[1], int(m[2]), int(m[3]), reserve, "uncond" if "unc" in parts else "cond", heads, opts)
+
     results, base_out = {}, {}
     for label in labels:
-        kind, qc, kc, reserve, case, heads, *extra = PERF_VARIANTS[label]
+        kind, qc, kc, reserve, case, heads, *extra = variant(label)
         opts = extra[0] if extra else {}
         tq, tk, tv, (fk, fv), sink = device_inputs(case, heads)
         try:
