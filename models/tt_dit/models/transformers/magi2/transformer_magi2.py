@@ -95,6 +95,9 @@ EXPIDX = {"on": os.environ.get("MAGI2_EXPIDX", "1") != "0"}
 # Diagnostic (a30's, copied by a35): MAGI2_NANWATCH=1 keeps per fused-path call device-side per-row non-finite flags
 # of x_all and the output, read at the pipeline's per-step diag (steps 1-3), no host syncs in the pass.
 NAN_WATCH = {"on": os.environ.get("MAGI2_NANWATCH", "0") == "1", "items": []}
+# a35: the fused MoE path's row-major x ([hl * n, d] for the expert kernel / unified op) by to_layout of this device's
+# rows before the SP all-gather (row-major gather) instead of to_layout of all n gathered rows (the same values).
+MOE_XRM = {"on": os.environ.get("MAGI2_MOE_XRM", "0") == "1"}
 
 
 def _nonfinite_rows(t: ttnn.Tensor) -> ttnn.Tensor:
@@ -1277,7 +1280,10 @@ class CoreMultiHeadMoE(Module):
         # Every row of the ring for this head group; then this device's experts on all of them.
         from .layers_magi2 import CCL_HYPER
 
-        x_all = lay.ccl_manager.all_gather(x_heads, dim=2, mesh_axis=lay.sp_axis, use_hyperparams=CCL_HYPER["on"])
+        x_gather = x_heads
+        if MOE_XRM["on"] and self.fused_experts:  # row-major gather: _fused_experts' to_layout becomes a no-op
+            x_gather = ttnn.to_layout(x_heads, ttnn.ROW_MAJOR_LAYOUT)
+        x_all = lay.ccl_manager.all_gather(x_gather, dim=2, mesh_axis=lay.sp_axis, use_hyperparams=CCL_HYPER["on"])
         w_bf16 = to_bf16(weights)
         mm = lambda t, w, dt=ttnn.float32: ttnn.matmul(t, w, dtype=dt, compute_kernel_config=self.compute)  # noqa: E731
         wl = self._local_weights(w_bf16) if MOE_A2A["on"] and lay.sp > 1 else None
