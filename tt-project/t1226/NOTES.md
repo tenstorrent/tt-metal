@@ -69,6 +69,12 @@ Rule written before any clip: `RULE-EXT.txt` (04:33 PST 12-03, sha256 3a00bdcc82
   `sheets/t1226-ex4-s2-mlev085-*`. Log and rc: `tt-project/state/runs/4472/chain1226e.{log,rc}`. plan-e passed the
   driver's input check at 05:23 PST. Judge by `RULE-EXT-E.txt`.
 
+- REPORT.md: section N (between P and T) holds A's and B's rows, readings and the look. Still to do there: replace the two
+  lines 'C. ...: not rendered yet' and 'E. ...: not rendered yet' with their rows, update line P's 'Limits of this evidence'
+  paragraph, the 'shown nowhere' line and STATE.txt ('not run by anyone', 'Limits'). Dated copies exist
+  (REPORT-1220-0408.md, STATE-1220-0408.txt).
+- Commits f77ba8cfcb08 and 09044cebacb6 lack the Co-Authored-By trailer (not amended: the root's branch is shared).
+
 ## Next step (the wake reads and judges)
 1. `afterbc.rc` exists: read `<report>/t1226/rows-all.txt` (C) and `refold1226.log`; look at
    `sheets/t1226-ex6-mlev085-*` beside B's; read C's match gains; check the three pair files and a frame of the pair.
