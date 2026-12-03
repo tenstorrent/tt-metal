@@ -4,6 +4,7 @@ Per start: begin_chunk once (host: engram rows, ids) outside the trace; the engr
 layer 0's embedding made once (a fixed input); WARM untraced runs; SETTLE runs until WeightedCombine sees no new address-keyed
 descriptor; capture; RUNS replays. Measures [M]: untraced vs traced wall (synced, median), replay == untraced (torch.equal of the
 last layer's streams), trace region MiB/bank (ttnn BufferType.TRACE) and the DRAM held after the capture.
+TR_SAVE / TR_CMP (dirs): save the eager output per (chunk, start, layers) / compare against a saved one (bit-equal, max abs).
 Env: TR_NLAYERS (3: layers 0..2 = window-only 0, engram 1, the first KV / index source 2), TR_STARTS (chunk,131072-ish), TR_WARM (6),
 TR_RUNS (8), TR_REGION (bytes, 400 MiB a device), PT_ART, BRINGUP_CHUNK. -> 'PONE_TRACE {json}' lines + PT_OUT/pone_trace.jsonl."""
 
@@ -164,6 +165,12 @@ def test_pone_trace1(mesh_device, device_params):
                     model.free(out)
             ref = host(out)
             model.free(out)
+            if os.environ.get("TR_SAVE"):  # (the reference of another run's TR_CMP: a flag-off vs flag-on check)
+                torch.save(ref, os.path.join(os.environ["TR_SAVE"], f"ref_{chunk}_{start}_{nsub}.pt"))
+            if os.environ.get("TR_CMP"):
+                other = torch.load(os.path.join(os.environ["TR_CMP"], f"ref_{chunk}_{start}_{nsub}.pt"))
+                rec["eager_bit_equal_vs_cmp"] = bool(torch.equal(other, ref))
+                rec["eager_maxabs_vs_cmp"] = float((other - ref).abs().max())
             settle, quiet = 0, 0
             while quiet < SETTLE and settle < 40:
                 before = n_seen()
