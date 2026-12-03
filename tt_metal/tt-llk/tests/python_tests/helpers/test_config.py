@@ -1541,9 +1541,11 @@ class TestConfig:
 
         if self.profiler_build == ProfilerBuild.Yes:
             OPTIONS_COMPILE += "-DLLK_PROFILER "
-            # Marker ids hash __FILE__; strip the checkout location so they do not depend on it.
-            for root in self.path_roots()["<llk>"]:
-                OPTIONS_COMPILE += f"{shlex.quote(f'-fmacro-prefix-map={root}/=')} "
+            # Marker ids hash __FILE__; strip the checkout and build locations so they do not depend on them.
+            # The build root last: it can sit inside the checkout and the last matching map wins.
+            for tag in ("<llk>", "<artefacts>"):
+                for root in self.path_roots()[tag]:
+                    OPTIONS_COMPILE += f"{shlex.quote(f'-fmacro-prefix-map={root}/=')} "
 
         if os.environ.get("TT_METAL_DISABLE_SFPLOADMACRO") == "1":
             OPTIONS_COMPILE += "-DDISABLE_SFPLOADMACRO "
