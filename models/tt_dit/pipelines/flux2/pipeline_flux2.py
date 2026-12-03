@@ -303,7 +303,7 @@ class Flux2Pipeline(PipelineAPIMixin):
             {
                 "get_torch_state_dict": self._torch_transformer.state_dict,
                 "model_name": os.path.basename(self.checkpoint_name),
-                "subfolder": "transformer",
+                "subfolder": Flux2Transformer.WEIGHT_CACHE_SUBFOLDER,
                 "parallel_config": self._parallel_config,
                 "mesh_shape": tuple(self._mesh_device.shape),
                 "mesh_device": self._mesh_device,
