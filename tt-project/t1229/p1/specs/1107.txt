@@ -1,0 +1,17 @@
+#1107 Harness: the exabox-conn watcher keeps one episode per outage (no new issue on every run)
+kind: harness   status: queued   tier: standard (task_add)
+start_why: held by the user's study pause: only landing work runs, at most 4 workers (user msg #1371)
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+Goal: schedule `exabox-conn` (the keeper of FastH3's one shared ssh connection to exabox; script harness/bin/fasth3-exabox-conn) opened 4 issues in 24 h under one key kind (`exabox-login-conn`; episodes in PST: 17:41 and 18:59 on 11-30, 11:25 and 12:28 on 12-01), each with no recorded end. The daemon's noisy-watcher line in the 12:28 PST 12-01 digest says it keeps closing and reopening, or starts a new episode on every run. The rule is in references/watchers.md of the tt-project-harness skill: report the condition on every run while it holds, and start a new episode only once it cleared and came back.
+Do: read that reference and the script's observation lines; find why an episode ends without a clear (a text that changes between runs with no stable `key`, a run that prints nothing while the route is still down, or an exit code read as a failed run); fix the script so one outage is one episode: the same `key` and one line on every run while the route is down, nothing once it is up.
+Keep what correction #1120 set: `diagnose` prints its `load:`, `verdict:` and `evidence:` lines; it opens nothing while the keeper's backoff runs and at most one bare TCP connection otherwise; all FastH3 ssh to exabox stays on the one shared connection, one attempt at a time. Test with a stubbed route or the script's own dry inputs, never with repeated real logins. Never touch the tunnel, the user's machine or another project's files; write nothing under ~/.ssh.
+Acceptance: two consecutive runs with the route down print the same key and open no second issue (show both JSON lines); a run with the route up prints none; `ttp schedules FastH3` shows the schedule healthy.
+Delivery: commit in the harness repo (tt-project/harness is its own git repo; no push; the commit message ends with the Co-Authored-By line). Commit each tracked tt-project/ file changed in the project root with `tt-project/harness/bin/tp-commit`, and `tp-commit --check` lists none of yours at hand-off.
+Context: exabox was down from 12:06 PST 12-01: the tunnel port 127.0.0.1:22788 on blx04 had no listener; another project (Quad) owns its recovery. Restrictions restated: no device job, no speed measurement or profiling, no LTX work.
+conclusion: what caused the repeated episodes and the fix, with the two test lines.
+Return: the commit id, the cause, the test output.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

@@ -1,0 +1,20 @@
+#1207 harness: class fix for correction #2698, correction #2700, correction #2706 (relayed urgent LightX2V orders flagged as repeats): looks and pairs cover the input shapes serving runs, and a served-quali
+kind: harness   status: queued   tier: standard (task_add)
+start_why: user msg #1371 (study pause): class-fix harness tasks wait on it; safety: the user's pause
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+Class fix for correction #2698, correction #2700, correction #2706 (22:41, 22:45 and 23:01 PST 12-02, relayed urgent orders on LightX2V's first+last-frame glitches, flagged as repeats of earlier messages). Never cancel this task: its cite is what links the corrections to a fix.
+The miss: by 22:41 PST 12-02 FastH3 had no LightX2V clip of its own in the shape the streams run (first+last frame, 10 s, 1344x768, chained, through the in-place adapter swap); every look and pair that day used start-frame or text clips from a cold load, so pops at latent-frame boundaries on a serving box were never seen in our checks. The person who runs the streams had reported it at 09:26 and 12:11 PST; no FastH3 task owned it until the user's order. The orders themselves are applied by two urgent tasks and three ledger orders.
+Class: (1) a quality look or pair of a served model covers the input shapes serving really runs: each mode of serving's mode matrix (/home/smarton/chat-int/deploy/monitor/mode_matrix_inputs, read only), first+last frame and a chained pair included, and the load path serving uses (swap as well as cold load); (2) a third party's complaint about served quality gets an owner task the turn it is known to this project.
+Build: a read-only lint in tt-project/harness/bin (one JSON line {text, severity, key} per open quality spec of a served model whose look cases name no first+last-frame case or no swap-path arm; exit 1 if any), a schedule line for the daily review, and the two rules as a short section in the coordinator's charter notes. If an earlier harness task already covers part of it, link it with `ttp task FastH3 relink-fix`. Commit in the harness repo (no push). Return: the files, the lint's first output, what it cannot see.
+cells: lint, schedule, notes
+
+## Update
+Also covers correction #2710 (about 23:10 PST 12-02, relayed, flagged as a repeat: the user re-stated the order of the checks: the weight compare first, the cadence against tt-metal main second, a chained four-clip test third, with a report time). Same class: the hard check the user named runs first and is reported by its time; looks cover chained clips; a first finding goes out by its time (the 23:30 PST one went out at about 23:45 PST). Link it with `ttp task FastH3 relink-fix` if the record needs it.
+
+## Update
+Added 01:54 PST 12-03 (coordinator): as its first step this task also runs, from the project root, `ttp task FastH3 relink-fix 2698 1207 --why "relayed urgent order flagged as a correction; its class fix is this task"`, then the same command for 2706 and for 2710 (correction #2698, correction #2706, correction #2710), so the Course check's 'correction none refused' line names a fix. The coordinator could not run it itself: every wake of its session starts compacted and answers batch-first.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

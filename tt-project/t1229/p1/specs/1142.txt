@@ -1,0 +1,14 @@
+#1142 harness: link correction #2385 (relayed order for full-steps baselines of the finetunes, tagged as a repeat of message 971) to its class fix
+kind: harness   status: queued   tier: light (task_add)
+start_why: user msg #1371 (study pause: at most 4 workers, only on landing work); class-fix harness tasks wait on the user's restart marker; safety: the user's pause
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+correction #2385 is a relayed new order (full-steps baselines for Sulphur 3, ErosMax and Mystic; the alley re-render) that the daemon tagged as a repeat of message 971. It corrects no fact this project stated; it was applied in full in the turn it arrived (order recorded in the ledger from message id 2385, a new code task, steers to the open tasks, a scoped charter exception). Its class fix already exists: the standing memory entry on relayed orders against the record (name: preference-relayed-orders-vs-the-record-class-fix-for-user-).
+Do, from /home/smarton/fasth3/tt-metal: (1) run `tt-project/harness/bin/ttp task FastH3 relink-fix 2385 <this task's id> --why "relayed new order tagged as a repeat; applied in full the turn it arrived; class fix is the standing relayed-orders memory entry"`; (2) check read-only with coursecheck.recurring(db, 1) and correction.digest_lines(db, now) from the harness runtime that correction #2385 no longer shows as unfixed; (3) change no file unless the check shows a gap; a changed harness file is committed in tt-project/harness (no push).
+Never cancel this task: its cite of correction #2385 is what keeps the recurring-mistake line off.
+no_push: harness only, nothing for the push branch.
+Return: one line: linked or not, with the command's output.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

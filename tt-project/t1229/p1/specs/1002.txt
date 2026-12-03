@@ -1,0 +1,24 @@
+#1002 Class fix for correction #1574: a passing, reversible default lands at once; a tentative remark is no hold
+kind: harness   status: queued   tier: standard (task_add)
+start_why: user msg #1371: only landing work takes a worker until the user restarts study work
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+correction #1574 (the user's chat message of about 17:10 PST 11-28, chat say-de8f5c40; the daemon tagged it a likely correction).
+
+Goal: a note in the coordinator's prompt notes so this class does not recur.
+
+Context:
+- At 11:01 PST 11-28 (message id 1532) the user's chat quoted the user: "maybe we need to stop doing the low res first step as well." The coordinator recorded an open condition "the user's word that low-res continues" and held every new low-res cell on it.
+- By 15:36 PST the final background-stability table showed the first-3 low-res arm steadier than full resolution (0.81x over 4 camera-motion pairs), VBench and the look passed, and message id 1552 (13:58 PST) had already named another cause for the swimming (the Mystic weights). The 17:09 PST reply still said "I'm not turning first 3 on ... Say continue and it lands."
+- The user's chat answered (message id 1574): "continue, land it on ltx-rt. Steve's remark about stopping the low-res first step was a guess at the cause of the swimming; that cause is now known and is not low-res".
+
+Steps:
+1. Add a section '(FastH3, correction #1574)' to the project's coordinator prompt notes (the file that holds the other '(FastH3, correction #NNNN)' sections; follow their form): (a) a hold whose only cite is a tentative user remark ("maybe", "might", a guess at a cause) records as its `open condition:` the evidence that would answer the remark, never "the user's word"; (b) the turn that evidence is in and passes, the landing is queued (reversible, off switch kept) and the reply says it is landing, with the numbers and the off switch, and that the user can say stop; (c) a reply never says "say continue and it lands" for a passing, reversible default.
+2. Run `tt-project/harness/bin/ttp task FastH3 relink-fix 1574 <this task's id> --why "class fix for correction #1574"`.
+
+Acceptance: the section is in the prompt notes; relink-fix ran; committed in the harness repo (no remote push), the commit message ending with the line `Co-Authored-By: Claude <noreply@anthropic.com>`; `tt-project/harness/bin/tp-commit --check` lists none of your files.
+Return: the commit and the section's text.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

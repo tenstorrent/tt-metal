@@ -1,0 +1,19 @@
+#942 Harness: sort work by what reaches serving; served-commit lag check (correction #1371, correction #1377, correction #1380)
+kind: harness   status: queued   tier: standard (task_add)
+start_why: user msg #1371: 'run at most 4 workers, only on landing work'; a harness chore no landing needs waits for the user's word, not a clock
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+Class fix for correction #1371, correction #1377, correction #1380 (FastH3 chat, evening of 11-27).
+Miss: on 11-27 FastH3 spent about $3,400 in a day under a speed order while nothing new went live: the serving boxes ran ltx-rt commit 4901c7667a3, 36 commits behind the branch tip, and no reply said so. Most workers ran measurements, tables and searches; finished changes waited for a device check behind them. The user's words (correction #1371): 'Ship, don't study.' 'Only work that lands in serving within a day counts.' 'run at most 4 workers, only on landing work.' Correction #1377 and correction #1380 were relayed updates to a comparison order the user believed was already owned ('where's my chili comparison'); they were later withdrawn (another project renders it), so only their class matters: a comparison, table or page the user asks for gets an owner task and a due in the turn it is asked.
+Fix, the smallest that holds (think like ponytail):
+1. A charter note 'Ship first (FastH3, correction #1371, correction #1377, correction #1380)': (a) every task spec under a speed order carries a line `lands: <what reaches ltx-rt, and by when>`; a task without it is study and does not start while the Restrictions' 'Ship, don't study' section is in force; (b) a finished change's review and device check outrank every measurement in the device queue's rank map; (c) every speed reply says which ltx-rt commit serving runs and how far behind the tip it is; (d) a comparison, table or page the user asks for gets an owner task and a due in the same turn, after `ttp said <its words> --all-projects` shows whether another project already owns it.
+2. A read-only script `fasth3-served-lag` in the harness bin folder: one JSON line {text, severity, key} when the served ltx-rt tree on the project host (read its HEAD only; never write there) is more than 10 commits or 12 hours behind origin/ltx-rt, with the count and the oldest unserved commit's time; exit 1 then, else 0. Add it to the daily review's list.
+3. A read-only script `fasth3-lands-lint` in the harness bin folder: one JSON line per open, non-harness task spec that names o93 or a later speed order and has no `lands:` line; exit 1 if any. Add it to the daily review's list.
+Acceptance: both scripts run on today's state and print the expected lines on a fixture; the note is in the project's charter notes; commit in the harness repo with tt-project/harness/bin/tp-commit (no push); `tp-commit --check` lists none of your files. CPU only: no device job and no cluster call. Never cancel this task: its cite holds the Course check's 'recurring mistake' line off.
+
+## Update
+Also covers correction #1382 (21:54 PST 11-27; the user's words: "stop your Chili renders (#1373/#1377/#1380) and don't start exabox jobs for them"). Class: several relayed orders on one deliverable within minutes, each replacing the last, and messages that arrive while a turn runs. Fix: a turn's first tool call lists user messages newer than the digest's newest (`ttp said "pass everything without my word" -n 3 --days 1`), and a render, comparison or exabox order is queued only on the newest word. The 22:24 PST wake found messages 1388 and 1392 this way before sending a re-scope they would have overridden.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

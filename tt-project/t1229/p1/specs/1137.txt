@@ -1,0 +1,14 @@
+#1137 harness: link correction #2375 (relayed order on first-frame blur, sharpness and darkening of LightX2V and HyperFlow, tagged a repeat of message 971) to its class fix
+kind: harness   status: queued   tier: light (task_add)
+start_why: safety: the user's pause (user msg #1371: at most 4 workers, only on landing work); a harness link task is no landing work
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+Goal: link correction #2375 to the class fix that already exists, so the Course check's 'recurring mistake' line stops for it.
+Context: message 2375 (00:50 PST 12-02, relayed by the chat agent in chat c3897f6) was tagged `likely correction: repeats #971`. It corrects no fact this project stated: it carries the user's verdict after his own renders (HyperFlow's shimmer looks fixed) and three open points (first-frame blur on HyperFlow, LightX2V sharpening over its first frames, slight darkening in both), with the relayer's plan. The coordinator applied it in full in the turn it was answered: an order recorded, tasks #1124, #1135 and #1122 steered, a new code task for the darkening, a scoped Restrictions exception from message 2334's words. The class (a relayed order checked against the record and applied in full the turn it arrives) is fixed by the standing memory entry on relayed orders against the record (its name starts `preference-relayed-orders-vs-the-record-class-fix-for-user-`) and by harness tasks #1069, #1095 and #1116.
+Do: (1) confirm with `tt-project/harness/bin/ttp memory FastH3 --search "relayed orders"` that the entry exists; (2) run `tt-project/harness/bin/ttp task FastH3 relink-fix 2375 <this task's id> --why "correction #2375: a relayed order tagged as a repeat of message 971; applied in full the turn it was answered; the class fix is the standing memory on relayed orders against the record"`; (3) check with the read-only calls `coursecheck.recurring(db, 1)` and `correction.digest_lines(db, now)` from the harness runtime that correction #2375 no longer shows as unfixed; (4) if the repeat tag itself is wrong (the message repeats nothing of message 971), write one `upstream:` follow-up naming the detector; change nothing here.
+Acceptance: relink-fix recorded; no project file changed besides this task's notes; commit any tracked tt-project/ file you change with `tt-project/harness/bin/tp-commit`, and `tp-commit --check` lists none of yours at hand-off. Never cancel this task: its cite of correction #2375 holds the 'recurring mistake' line off.
+Restrictions restated: harness work only; no device job, no build, no push (a harness change commits in tt-project/harness, which has no remote).
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

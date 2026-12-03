@@ -1,0 +1,24 @@
+#1116 harness: link correction #2263 (relayed order for start and last frame with reference pictures, flagged as a repeated request) to its class fix
+kind: harness   status: queued   tier: standard (task_add)
+start_why: user msg #1371 (study pause: at most 4 workers, only on landing work); class-fix harness tasks wait on the user's restart marker; safety: the user's pause
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+correction #2263: the 18:30 PST 12-01 relayed order (start frame and last frame together with reference pictures on the H3 models) arrived flagged as a repeated request. The order itself was applied in the turn it arrived: a scoped Restrictions exception, the order recorded, a pinned code task queued, a first reply in the chat.
+
+Do:
+1. Check the record: `tt-project/harness/bin/ttp said first last frame reference --all-projects -n 20` and this project's chat log. Was this order given to FastH3 before 12-01?
+   - If yes: name the message, say why no task took it, and add the detector that would have caught it: a read-only daily-review line (one JSON line {text, severity, key} each) for a user order in this project's chat that has no obligation and no task after 24 h.
+   - If no (it was said in another project's chat only): no new detector; the class is a relayed new order flagged as a likely correction that corrects no fact we stated, and its class fix is the standing memory entry on relayed orders against the record.
+2. Link it: find the task that made that class fix (`ttp memory FastH3 --search relayed orders`), then `ttp task FastH3 relink-fix 2263 <that task> --why "<one line>"`.
+3. Commit any harness change in tt-project/harness (its own git repository; no push). Commit tracked tt-project/ files with tt-project/harness/bin/tp-commit; `tp-commit --check` lists none of yours at hand-off.
+
+This task is never cancelled: its cite of correction #2263 is what keeps the recurring-mistake line off.
+conclusion: whether the order reached FastH3 before 12-01, and what was linked or added.
+Return: the finding, the relink command's output, any commit.
+
+## Update
+Finding 19:28 PST 12-01 (coordinator's read of `ttp said first last frame reference --all-projects -n 8`): message id 2263 is the only FastH3 chat message on this topic. The four older hits are sulphur's (its msgs 5433, 2518, 2320, 2318) and none is an order to FastH3. So check first whether the order went only to the chat agent or to another project, before adding any detector here.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

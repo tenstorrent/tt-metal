@@ -1,0 +1,14 @@
+#1004 fasth3-landed-watch: one stable key with episodes instead of a key per commit
+kind: harness   status: queued   tier: standard (task_add)
+start_why: user msg #1371: only landing work runs ('Cut spend: run at most 4 workers, only on landing work.'); this harness clean-up is no landing work (safety: the user's pause)
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+Friction: the daily digest's 'Noisy command watchers' line names schedule `fasth3-landed-watch` (script bin/fasth3-landed-watch in the harness repo tt-project/harness): it prints key `landed-<sha>` for each commit, so every landing is a new key and the watcher is counted as noisy.
+Fix: print one stable key (for example `landed-ltx-rt`) whose text lists the commits a push from this repository put on ltx-rt and that were not yet reported (sha, subject, PST time from the ref log), so each commit is still reported exactly once and within a minute (the user's rule, correction #1423: 'Post each commit the minute it is on ltx-rt.'). Keep the script read-only: it reads the ref log of the local origin/ltx-rt ref and does no fetch. Keep its small state file where it is today.
+Check: a dry run against the current ref log prints one JSON line {text, severity, key} with the stable key, or nothing; exit code 0 or 1. Two landings between two runs give one line naming both.
+Deliver: commit in the harness repo (no remote, no push). Return: the commit and a sample line.
+Restated rule: no device job, no code landing on ltx-rt, no LTX work.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

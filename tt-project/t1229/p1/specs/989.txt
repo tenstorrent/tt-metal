@@ -1,0 +1,12 @@
+#989 Fix the ponytail lane's findings on #960
+kind: code   status: queued   tier: standard (task_add)
+start_why: user msg #1371: at most 4 workers, only on landing work; this is a test-only clean-up of commits already on ltx-rt (6a722c89c07, b8c2bb48649) and gates no landing
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+Task #960's head b8c2bb486491 passed its checks, so this did not stop it landing: the ponytail lane failed it: models/tt_dit/tests/models/minimax_h3/test_sol_schedule_minimax_h3.py:123-131: test_a_new_prompt_length_keeps_the_denoise_traces is built from hand-written stubs. It uses SimpleNamespace for the transformer and request state and lambdas for _release_denoise_traces and _log, so it tests the stubs' wi; models/tt_dit/tests/models/minimax_h3/test_sol_schedule_minimax_h3.py:34: the H3_SOL_TAU row only checks that policy.sol_schedule reads the env var (`float(env.get("H3_SOL_TAU", base.tau))`). That makes it an env-parsing test. Drop the row.; models/tt_dit/tests/models/minimax_h3/test_sol_schedule_
+Fix each finding that still holds on the landed code; one that a quoted user order in the task's spec asks for is in scope: close it as such.
+Context: follow-up of task #960.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

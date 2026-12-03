@@ -1,0 +1,67 @@
+#923 FastH3 Preview with NVIDIA's exact Sol settings: 10 s like-for-like time and quality check (o93)
+kind: work   status: queued   tier: standard (task_add)
+retry_when: /home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/3322/post923b.rc
+start_why: Paused by the user, user msg #1371 (about 21:05 PST 11-27): 'Only work that lands in serving within a day counts.' 'run at most 4 workers, only on landing work.' FastH3 Preview is not a served model; 
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+Goal: the like-for-like row of the gap table. FastH3 Preview v1 (full MiniMax-H3 with the 4-step `dense-datafree` adapter merged) at 10 s, 1344x768, 243 frames, 4 forwards, run on blx04 with NVIDIA's exact Sol policy, timed and judged for quality against dense. Serves order o93.
+urgent: the user's words (message id 1332, verbatim): "yes, run the 10 s quality check of FastH3 Preview with NVIDIA's exact Sol settings; the like-for-like row is needed." This lifts his earlier stop on runs with this checkpoint for this check.
+differs from #790: 790 timed FastH3 Preview + Sol at 8.87 s with our own Sol settings on a busy host and gave no quality verdict; this runs NVIDIA's exact policy, with a quality verdict and the table row.
+no_push: measurement, sheet and notes only.
+Context:
+- NVIDIA's 3.73 s for this clip (Sol-H3 README.md:55 in the official repo copy under tt-project/state/runs/3048/src/sana/models/minimax_h3/Sol-H3/) is Sol attention on full MiniMax-H3 with the Preview v1 dense-datafree adapter merged, four forwards, one pass at 1344x768, 243 frames. Its policy (h3_runtime/engine.py:326-334): tau 1.0, first forward dense, blocks 0-1 dense, prefix sinks; pooled term on (sparse_attention.py:729). Read those lines yourself and cite them.
+- Local adapter: /home/smarton/models/fasth3-preview-v1-lora (dense-datafree/adapter_model.safetensors, merged, alpha 64). Our switches: H3_SOL_ATTN, H3_SOL_TAU, H3_SOL_DENSE_STEPS, H3_SOL_DENSE_LAYERS, H3_SOL_SINKS (models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py).
+- The gap table's estimate for this run: about 9.6 s on a busy host, 8.9 s on a quiet one (not run). Its stack model under that policy: denoise 6.490 = 1.706 + 3 x 1.5855 + 0.027; an earlier run showed the first forward at 2329 ms against the 1706 expected.
+Do:
+1. Map NVIDIA's policy onto our switches exactly; list each setting beside ours, and the model card's recommended settings beside what we run. A setting we cannot express is named with its likely effect.
+2. State the job count and box-minutes, then run batched blx04 jobs: dense and Sol arms, text and image jobs, seeds 0-4 at 10 s, clips saved. If box time allows in the same jobs, one more arm: Sol with LoFi attention matmuls (MINIMAX_H3_SDPA_MM_FIDELITY), time and first-pass numbers only.
+3. Timing: per-step and whole-clip for each arm, with the host load at the time.
+4. Quality: VBench through `harness/bin/fasth3-score`, a side-by-side sheet at /home/smarton/fasth3/private/fasth3-preview-sol-sheet/index.html (dense beside Sol, same seeds and frames), audio after sulphur's served export path.
+5. Put the measured clip time and its gap to 3.73 s into the like-for-like row of the gap table (its markdown source is in task 879's folder on the project branch; rebuild the page /home/smarton/fasth3/private/gap-table/index.html with the script beside it).
+sources: official repo and primary papers of each in-scope model read; each vendor claim cited.
+model card: the card of each in-scope model as served read; its recommended settings (resolution, steps, sparsity, passes, upscaler) listed beside what we run; each difference is an arm or has a reason.
+verdict: PSNR/PCC/audio cosine are a first pass; video: VBench not worse than dense plus a side-by-side look (visible artifacts or tile seams fail); audio: its own quality (loudness, clipping, noise, speech/sync where there is speech) for dense and the arm alike, not similarity to dense; a first-pass miss is reported, never a drop.
+reconcile: per-step x steps + stages = whole clip, residue named.
+gap: clip time against the target (3.7 s for the 10 s clip); each open cut with seconds per clip, measured or estimated; the gap left.
+cells: policy_map, dense_text, dense_image, sol_text, sol_image, lofi_arm, vbench, sheet, audio, table_row
+conclusion: the clip time with NVIDIA's exact policy against 3.73 s, the quality verdict with the sheet path, and what in the remaining gap is ours to cut.
+Rules (binding; restated from the charter): this is work under the user's attention and e2e speed exception (message id 971); it starts nothing else. No LTX model work of any kind. Device jobs on blx04 only through its broker, from your own submit wrapper copied from a recent task folder's blx04 wrapper (it runs the project's locked submit script inside `ttp lock blx04-device`), `--preemptable`, at most 600 s a job, after `ttp occupancy blx04 --step test`, one at a time, batched (one model load, many arms and seeds). Users of blx04 go first: your job may be refused or preempted (exit 75); retry, never work around it. Never 1200 for any timeout, cap or job length. No profiler build on blx04. blx06 is lent out: touch nothing there. Never use blx01, blx03 or g15blx02. No exabox job while `df -i /data` there (through `harness/bin/fasth3-exabox-conn`) shows under 200,000 free inodes (43,717 at 19:21 PST 11-27). CPU work on blx04 stays on cores 16-31 and 48-63; at most 4 scoring processes at once across all tasks (message id 1108). Read `~/tt-metal-ltx-rt*` and /home/smarton/sulphur only. No raw `git push`, no PR. Commit each tracked tt-project/ file you change with `tt-project/harness/bin/tp-commit`; `tp-commit --check` lists none of yours at hand-off. Record progress with `ttp note` at least every 2 h.
+
+## Obligation o172 (urgent, owed to the user)
+User msg #1332: run the 10 s quality and time check of FastH3 Preview with NVIDIA's exact Sol settings (the like-for-like row); keep going on the Sol-H3-VAE port beside the decoder cuts; find the missing 0.7-1.0 s beyond today's list (text encode, set-up, host gaps between steps, the first step's extra cost).
+This task is a required owner. Record durable progress with evidence (a commit, a file, a URL) at least every 2 h: `ttp obligation progress o172 "<evidence>"`. Once the deliverable exists and you checked it: `ttp obligation receipt o172 "<evidence>"`. Running, waiting or finishing this task without a receipt leaves it owed.
+
+## Obligation o93 (urgent, owed to the user)
+User #971: optimize attention and make e2e times much faster. Research how SOL and other NVIDIA sparse attention skip work, make them as fast on TT (tile grouping, LLK sub-tiles), with Opus. Send a plan with top candidates and expected gains first, then start; report each finding with before/after per-step and e2e numbers; serving changes land on ltx-rt with an off switch.
+This task is a required owner. Record durable progress with evidence (a commit, a file, a URL) at least every 2 h: `ttp obligation progress o93 "<evidence>"`. Once the deliverable exists and you checked it: `ttp obligation receipt o93 "<evidence>"`. Running, waiting or finishing this task without a receipt leaves it owed.
+
+### Obligation o93 milestone plan
+Due: 2026-11-26 23:30 PST. Required evidence: #763's ranked plan (top candidates, sized gains, code-task specs, answer to the 32-thread vs 32x32-tile question) sent to chat say-de8f5c40.
+After checking it, record `ttp obligation receipt o93 "<evidence>" --milestone plan`; this satisfies only this milestone.
+
+### Obligation o93 milestone gap
+Due: 2026-11-27 14:00 PST. Required evidence: #764's before/after per-step numbers for dense vs SOL on 10Eros 6 s and 10 s on blx04, with broker job ids and the cause of the 0.99x.
+After checking it, record `ttp obligation receipt o93 "<evidence>" --milestone gap`; this satisfies only this milestone.
+
+### Obligation o93 milestone k1160-breakdown
+Due: 2026-11-27 12:30 PST. Required evidence: Per-call table from a device profile on exabox: compute, ring K/V transfer, mask pass, sync waits and the rest, summing to the unprofiled sparse call, with the fixed and per-kept parts.
+After checking it, record `ttp obligation receipt o93 "<evidence>" --milestone k1160-breakdown`; this satisfies only this milestone.
+
+### Obligation o93 milestone k1160-sizing
+Due: 2026-11-27 13:30 PST. Required evidence: Sized saving per call, per sparse step and per 10 s clip, with memory fit, for the sparse ring and for the head-parallel all-to-all layout, reported to the user's chat.
+After checking it, record `ttp obligation receipt o93 "<evidence>" --milestone k1160-sizing`; this satisfies only this milestone.
+
+### Obligation o93 milestone k1212-vsa-sizing
+Due: 2026-11-27 20:00 PST. Required evidence: the VSA sizing table (ms per call, per sparse step and per 10 s clip at 10% kept, memory fit, agent-days) beside the Sol, sparse ring and head-parallel rows, with a yes/no on beating Sol on TT, replied in the user's chat.
+After checking it, record `ttp obligation receipt o93 "<evidence>" --milestone k1212-vsa-sizing`; this satisfies only this milestone.
+
+
+## Update
+Paused by the user, user msg #1371 (about 21:05 PST 11-27): 'Only work that lands in serving within a day counts.' 'run at most 4 workers, only on landing work.' FastH3 Preview is not a served model; its detached job's files stay on disk for the read-out. Held until he says resume (marker state/user-restart-study); the user was told at 22:25 PST.
+
+summary:
+Not measured yet: the runs are queued on blx04. Done so far: NVIDIA's Sol-H3 policy read line by line and mapped onto our switches (tt-project/t923/POLICY.md: tau 1.0, first forward dense, blocks 0-1 dense, prefix sinks, pooled term on; every setting matches except hardware, GPU transport quantisation and a few block-edge details, each named with its likely effect), the Preview v1 adapter merged into full MiniMax-H3 on CPU, and the device chain started: its first job (weight-cache fill, blx04 broker job 961) was submitted at 20:27 PST after waiting behind other FastH3 jobs. Plan: 4 jobs, about 30 box-minutes (at most 6 jobs, 60 box-minutes; each job at most 600 s): dense and Sol arms, text and image jobs, seeds 0-4 at 10 s, plus one Sol arm with LoFi attention matmuls. VBench scoring (through fasth3-score), the side-by-side sheet, the sound measures after sulphur's export path and the timing reconcile run detached behind the chain (post923b); the sheet script was dry-tested on stand-in clips. The next run reads the results, looks at the frames, writes the verdict and puts the measured clip time into the gap table's like-for-like row. Order o174 (step cache for 10Eros-Max Non-Turbo) changed nothing for this task; the 20:23 PST pace notice was acked and this run kept short after it.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

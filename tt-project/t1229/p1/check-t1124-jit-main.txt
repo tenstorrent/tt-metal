@@ -1,0 +1,56 @@
+CHECK /home/smarton/fasth3/data/t1124/jit-main at 2026-12-03 05:16:46 PST, /home free 361519 M
+drwxrwxr-x 1 smarton smarton 92 2026-12-02 10:39 /home/smarton/fasth3/data/t1124/jit-main
+tt-metal-cache
+tt-metal-cache721253017192913126
+du: 3000M; files 21063; hard-linked files 0
+btrfs (total exclusive shared, bytes): 3113193472  3113193472           0  /home/smarton/fasth3/data/t1124/jit-main
+-- lines of open tasks' files naming t1124 (this task's own left out):
+/home/smarton/fasth3/tt-metal/tt-project/t1224/clips1224.json:11: {"name": "authors-cpu-hf8-448", "what": "the authors' code on CPU, fp32, HyperFlow 8, start frame, 448x256, 124 frames, seed 44 (task 1124)", "picture": "/home/smarton/fasth3/data/t1124/ex4-firs
+/home/smarton/fasth3/tt-metal/tt-project/t1224/clips1224.json:12: {"name": "twin-hf8-448", "what": "its device twin: tree 3159993419c8 (before the fp32 VAE encoder), HyperFlow 8, dense, the same start noise (blx04 job 136, task 1124)", "picture": "/home/smarto
+/home/smarton/fasth3/tt-metal/tt-project/t1224/clips1224.json:13: {"name": "authors-cpu-lx4-448", "what": "the authors' code on CPU, fp32, LightX2V 4, start frame, 448x256, 124 frames, seed 44 (task 1124)", "picture": "/home/smarton/fasth3/data/t1124/ex4-first
+/home/smarton/fasth3/tt-metal/tt-project/t1224/clips1224.json:14: {"name": "twin-lx4-448", "what": "its device twin: tree 3159993419c8 (before the fp32 VAE encoder), LightX2V 4, dense, the same start noise (blx04 job 225, task 1124)", "picture": "/home/smarton
+/home/smarton/fasth3/tt-metal/tt-project/t1224/stage_e.sh:11:  "$R/harness/bin/fasth3-cpu" /home/smarton/fasth3/data/t1124/venv-ref/bin/python -I -B "$R/t1136/stage_e.py" \
+/home/smarton/fasth3/tt-metal/tt-project/t1224/stage1224.sh:8:  "$R/harness/bin/fasth3-cpu" /home/smarton/fasth3/data/t1124/venv-ref/bin/python -I -B "$R/t1224/stage1224.py" "$part" "$O" || exit 1
+/home/smarton/fasth3/tt-metal/tt-project/t1224/clips1224c.json:2: {"name": "main-hf8-448", "what": "tt-metal main ef845e9eb28a on the device, HyperFlow 8, dense, 448x256, 124 frames, the authors' start noise (blx04 job 173, task 1124)", "picture": "/home/smart
+/home/smarton/fasth3/tt-metal/tt-project/t1224/clips1224c.json:3: {"name": "main-lx4-448", "what": "tt-metal main ef845e9eb28a on the device, LightX2V 4, dense, 448x256, 124 frames, the authors' start noise (blx04 job 127, task 1124)", "picture": "/home/smarto
+/home/smarton/fasth3/tt-metal/tt-project/t1224/stage1224.py:2:"""stage1224.py: the CPU stage runs of task #1224 (fp32, the authors' VAE class; run with t1124's venv-ref
+/home/smarton/fasth3/tt-metal/tt-project/t1224/hf1344.sh:17:"$R/harness/bin/fasth3-cpu" /home/smarton/fasth3/data/t1124/venv-ref/bin/python -I -B "$R/t1224/stage1224.py" hf "$O/stage1224" || exit 1
+/home/smarton/fasth3/data/t1224/served/rows.json:604:  "picture": "/home/smarton/fasth3/data/t1124/ex4-first-448x256.png",
+/home/smarton/fasth3/data/t1224/served/rows.json:636:  "picture": "/home/smarton/fasth3/data/t1124/ex4-first-448x256.png",
+/home/smarton/fasth3/data/t1224/served/rows.json:668:  "picture": "/home/smarton/fasth3/data/t1124/ex4-first-448x256.png",
+/home/smarton/fasth3/data/t1224/served/rows.json:700:  "picture": "/home/smarton/fasth3/data/t1124/ex4-first-448x256.png",
+/home/smarton/fasth3/data/t1224/served/rows.json:732:  "picture": "/home/smarton/fasth3/data/t1124/ex4-first-448x256.png",
+/home/smarton/fasth3/data/t1224/served/rows.json:764:  "picture": "/home/smarton/fasth3/data/t1124/ex4-first-448x256.png",
+/home/smarton/fasth3/data/t1224/served/rows.json:796:  "picture": "/home/smarton/fasth3/data/t1124/ex4-first-448x256.png",
+/home/smarton/fasth3/data/t1224/served/rows.json:828:  "picture": "/home/smarton/fasth3/data/t1124/ex4-first-448x256.png",
+/home/smarton/fasth3/data/t1224/main448/rows.json:28:  "picture": "/home/smarton/fasth3/data/t1124/ex4-first-448x256.png",
+/home/smarton/fasth3/data/t1224/main448/rows.json:60:  "picture": "/home/smarton/fasth3/data/t1124/ex4-first-448x256.png",
+/home/smarton/fasth3/data/t1224/main448/rows.json:92:  "picture": "/home/smarton/fasth3/data/t1124/ex4-first-448x256.png",
+/home/smarton/fasth3/data/t1224/main448/rows.json:124:  "picture": "/home/smarton/fasth3/data/t1124/ex4-first-448x256.png",
+/home/smarton/fasth3/tt-metal/tt-project/t1214/prep1214.sh:59:(cd $R/tmp && /home/smarton/fasth3/tt-metal/python_env/bin/python -I - $Q/t1166/cases.json $R $Q/t1124/ex4-prompt.txt <<'PY'
+/home/smarton/fasth3/tt-metal/tt-project/t1200/refrun1200.sh:17:D=/home/smarton/fasth3/data/t1200/ref; R=/home/smarton/fasth3/data/t1124
+/home/smarton/fasth3/tt-metal/tt-project/t1200/NOTES.md:103:  - base: `tt-project/t1124/drive_t1124.py` + `run1124.sh` (two trees, 448x256; variants e = main, d = ours all-off)
+/home/smarton/fasth3/tt-metal/tt-project/t1200/NOTES.md:120:  - authors' layout (seen in `/home/smarton/fasth3/data/t1124/ref-ex4-hf`): the transformer's input is tokens
+/home/smarton/fasth3/tt-metal/tt-project/t1200/drive_tw1200.py:17:From tt-project/t1124/drive_t1124.py and t1200/drive_ours1200.py. Copied into the tree for one broker job and removed
+/home/smarton/fasth3/tt-metal/tt-project/t1200/drive_tw1200.py:64:    IMAGE = "/home/smarton/fasth3/data/t1124/ex4-first-448x256.png"  # the reference's start frame file
+/home/smarton/fasth3/tt-metal/tt-project/t1200/runtw1200.sh:65:case $VAR in tw*) IMG=/home/smarton/fasth3/data/t1124/ex4-first-448x256.png ;; *) IMG=$R/frames/ex4-first.png ;; esac
+/home/smarton/fasth3/tt-metal/tt-project/t1194/refrun1194.sh:16:D=/home/smarton/fasth3/data/t1185; R=/home/smarton/fasth3/data/t1124; A=/home/smarton/models/lightx2v-h3-turbo
+/home/smarton/fasth3/tt-metal/tt-project/t1194/post1194.sh:5:D=/home/smarton/fasth3/data/t1185; R=/home/smarton/fasth3/data/t1124
+/home/smarton/fasth3/tt-metal/tt-project/t1194/chain1194.sh:22:D=/home/smarton/fasth3/data/t1185; R=/home/smarton/fasth3/data/t1124
+/home/smarton/fasth3/tt-metal/tt-project/t1194/drive_t1194.py:175:    from seed 44) beside the tree's own first draw; where they differ the CPU run's replaces it (drive_t1124.py)."""
+/home/smarton/fasth3/tt-metal/tt-project/t1194/LEAVES.txt:13:/home/smarton/fasth3/data/t1124/venv-ref                     the reference venv (diffusers 0.40.0, torch 2.14.0+cpu); nothing is installed into it
+/home/smarton/fasth3/tt-metal/tt-project/t1194/LEAVES.txt:14:/home/smarton/fasth3/data/t1124/src-gh-hyperflow/repo/src    the HyperFlow authors' code (untrusted: read with python -I from another folder)
+/home/smarton/fasth3/tt-metal/tt-project/t1194/between1194.sh:9:D=/home/smarton/fasth3/data/t1185; R=/home/smarton/fasth3/data/t1124
+   (36 lines in all; 0 name t1124/jit-main itself)
+-- symlinks into it: 0 in the scan of 12-03 05:09:15 PST, 0 made since (depth 4)
+-- processes naming it: none
+-- open files under it: none
+-- running or queued FastH3 broker jobs:   419         👤 smarton  3m44s    [PREEMPTABLE 10min] bash /home/smarton/fasth3/tt-metal/tt-project/t1187/run1187.
+  2  422         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1200/runo1200
+  3  423         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1226/run1226.
+   job of task 1187: files naming t1124/jit-main: none; variables set to /home/smarton/fasth3/data/t1124: none
+   job of task 1200: files naming t1124/jit-main: none; variables set to /home/smarton/fasth3/data/t1124: /home/smarton/fasth3/tt-metal/tt-project/t1200/refrun1200.sh:17:D=/home/smarton/fasth3/data/t1200/ref; R=/home/smarton/fasth3/data/t1124
+   job of task 1226: files naming t1124/jit-main: none; variables set to /home/smarton/fasth3/data/t1124: none
+CHECK STOP: /home/smarton/fasth3/data/t1124/jit-main is named
+-- stop read by hand (task #1229, 05:17 PST 12-03): the only stop is tt-project/t1200/refrun1200.sh:17 setting R to the whole folder data/t1124; that script uses R only as $R/ex4-prompt.txt, $R/ex4-first-448x256.png, $R/venv-ref and $R/src-gh-hyperflow (its lines 19, 20, 49, 50); no file of tasks 1187, 1194, 1197, 1200, 1205, 1214, 1224 or 1226 names t1124/jit*. Taken as ok:
+CHECK ok: /home/smarton/fasth3/data/t1124/jit-main

@@ -1,0 +1,33 @@
+#968 Push checks run the MiniMax H3 unit tests under models/tt_dit/tests/unit (review 947, finding 2)
+kind: harness   status: queued   tier: standard (task_add)
+start_why: user msg #1371: only landing work takes a worker; no landing needs this check change
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+Goal: the push checks for origin/ltx-rt also run the MiniMax H3 unit tests under models/tt_dit/tests/unit, so tests a landing adds there are run and not reported as skipped.
+Context (review 947's finding 2 on 11-28, low priority; data from a review hand-off): the LTX unit-test check collects only models/tt_dit/tests/unit/test_ltx_*.py, and the H3 host-test check collects six named files under models/tt_dit/tests/models/minimax_h3. So the nine models/tt_dit/tests/unit/test_minimax_h3_*.py files (the prompt-window tests of the ref2va set-up fix among them once it lands) run in no push check, and `ttp checks` reports the rerun of added tests there as skipped. The finding in full: `ttp task FastH3 show 966`, finding 2.
+Steps:
+1. Run all nine files on origin/ltx-rt the way the H3 host-test check runs its files (python_env, --noconftest, -p fasth3_ltx_unit_fixtures). List which pass and how long they take.
+2. Add the files that pass to the H3 host-test check, or add one new entry to delivery.push_checks scoped to H3 paths with `if_changed`, and `if_exists` for a file that is not on ltx-rt yet. A file that fails on origin/ltx-rt is reported with its error; it is not added and not hidden behind a blanket skip.
+3. Run `ttp checks --target origin/ltx-rt` once and report its time before and after.
+Acceptance: the check runs those files on origin/ltx-rt and passes; no existing check is weakened or rescoped; the change is a commit in the harness repo (no remote push); tracked tt-project files committed with tp-commit, `tp-commit --check` lists none of yours at hand-off.
+Rules: H3 only; LTX work is stopped, so touch no LTX test or LTX check. No device job. Never `pytest -m 'not device'`: name exact files. This task opens and changes no PR.
+Held until the user restarts study work (message id 1371: only landing work takes a worker).
+
+## Update
+added 13:20 PST 12-01 (coordinator; from the review of task #1104, run 4022; same class as this task). tt-project/harness/checks/h3-host-tests.sh lists six H3 host test files and not models/tt_dit/tests/models/minimax_h3/test_latent_upscaler_minimax_h3.py (on ltx-rt since 131ab76fe28e; torch-only; passes by hand), so `ttp checks` skipped the rerun of that change's added tests. Add the file to the script's list (rename a temp file over the script; commit with tp-commit if tracked). Then list every test_*.py under models/tt_dit/tests/models/minimax_h3/ that the script does not run, add each that runs on the host under `--noconftest -p fasth3_ltx_unit_fixtures`, and name the ones left out and why. No device job. This task's wait is unchanged (user msg #1371).
+
+## Update
+Added 15:00 PST 12-01 (follow-up 9043 of done task #1106, folded in here): `tt-project/harness/checks/ltx-unit-tests.sh` collects no test from `models/tt_dit/tests/models/minimax_h3/test_latent_upscaler_minimax_h3.py`, so `ttp checks` skipped the 2 tests that commit 2c54fa19e0ee added. Add that file to the check script; it runs under `--noconftest -p fasth3_ltx_unit_fixtures` with PYTHONPATH `tt-project/harness/checks` (6 tests passed that way on 2c54fa19e0ee per #1106's hand-off; check). The FrameNorm docstring nit in `latent_upscaler_minimax_h3.py` (about line 181) is left to the next code change that touches that file.
+
+## Update
+Also (follow-up 9774 from review task #1149, 12-02; folded in here): add models/tt_dit/tests/models/minimax_h3/test_h3_adapter_loader_minimax_h3.py to tt-project/harness/checks/h3-host-tests.sh (lines 21-30 list the H3 CPU test files), the way the optional files are added there (`$(ls ... 2>/dev/null)`), so a head without the file still passes. Check that it passes with the script's own command form (17 passed, 1 skipped on commit e73131f2687c) and that the added-tests rerun of ltx-unit-tests.sh selects ids from it. Commit in the harness repo with tp-commit; no push.
+
+## Update
+Takes up follow-up 9877 (the same change as follow-up 9774): add models/tt_dit/tests/models/minimax_h3/test_h3_adapter_loader_minimax_h3.py to tt-project/harness/checks/h3-host-tests.sh so the H3 push checks collect the adapter-loader tests.
+
+## Update
+Also for this task (part 4 of follow-up 10019, from review task #1156 on commit 946933ca6e94): add to tt-project/harness/checks/h3-host-tests.sh, by test id, the tests of models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py that pass against python_env's installed ttnn (8 fail there on kwargs the installed ttnn lacks: test_ring_sdpa_flag_beats_default, test_bucketed_attention_pins, 4 cases of test_ff_up_and_qkv_flags, 2 of test_vae_decoder_matmul_fidelity).
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

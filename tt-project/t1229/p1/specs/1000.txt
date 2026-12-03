@@ -1,0 +1,24 @@
+#1000 Class fix for correction #1552: ask the other side for its numbers before a spec orders a diagnostic it is already measuring
+kind: harness   status: queued   tier: standard (task_add)
+start_why: user msg #1371: only landing work takes a worker until the user restarts study work
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+correction #1552 (the user's chat message of 13:58 PST 11-28, chat say-de8f5c40; the daemon tagged it a likely correction).
+
+Goal: a note in the coordinator's prompt notes so this class does not recur.
+
+Context:
+- At 11:01 PST 11-28 (message id 1532) the relayer wrote that the user's chat agent "is measuring the same on F3 now and will send you its numbers". At 13:50 PST the coordinator still ordered the background-stability task to render fixture 4 with prompt enhancement: a diagnostic of a clip the chat agent was already measuring. At 13:58 PST the user's chat wrote: "Two facts from my quality runs so you do not duplicate them." and "drop task 990's prompt-enhancement test unless you have evidence against (1)". The render was dropped before it ran (update of 14:20 PST).
+- Second miss in the same message: the daemon's speed-complaint detector matched the word 'slowly' inside a quoted prompt clause and queued two priority-1 throughput tasks (one took a worker for two runs and changed nothing; the second was cancelled) and tried to raise the worker limit the user set. That part is tt-project runtime: the coordinator sent it upstream as note 9fbae4140376eda0. This task only records the note's state (`tt-project/harness/bin/ttp note --status 9fbae4140376eda0`). Do not edit tt-project/harness/runtime.
+- Third miss: two landings (14:34 PST and 15:42 PST) were posted in the chat over two hours and over one hour late because several wakes ran reads before any batch, and drafts written for an older state had to be redone when tasks ended or the daemon queued a continue task meanwhile.
+
+Steps:
+1. Add a section '(FastH3, correction #1552)' to the project's coordinator prompt notes (the file that holds the other '(FastH3, correction #NNNN)' sections; follow their form): (a) when a user or relayer message says another agent or project is measuring a clip, a setting or a cause, a spec orders no diagnostic of the same thing before a `ttp note` asked that side for its numbers and the answer is in or 60 minutes passed; the spec then names what the other side covers and what is left. (b) The wake habit line gains `ttp said "will send you" -n 3` beside the newest-message read. (c) A task the daemon queues from a detector (speed complaint, throughput) is decided in the wake it appears: cancelled when it is no landing work under message id 1371 or names only limits the user or the charter set. (d) A landing's chat post goes out before any other read of that wake; a wake makes at most one state read before its batch. (e) Before a task_add for a done task's left-over rows, the open-task list is checked for a continue task the daemon queued, and its automatic wait is checked.
+2. Run `tt-project/harness/bin/ttp task FastH3 relink-fix 1552 <this task's id> --why "class fix for correction #1552"`.
+
+Acceptance: the section is in the prompt notes; relink-fix ran; committed in the harness repo (no remote push), the commit message ending with the line `Co-Authored-By: Claude <noreply@anthropic.com>`; `tt-project/harness/bin/tp-commit --check` lists none of your files.
+Return: the commit, the section's text, the note's status.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

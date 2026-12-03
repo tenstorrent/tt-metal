@@ -1,0 +1,19 @@
+#1130 Class fix for correction #2323, correction #2327, correction #2328, correction #2329: compare orders get an owner the turn they arrive; a reference is code that is not ours
+kind: harness   status: queued   tier: standard (task_add)
+start_why: safety: the user's pause (user msg #1371: at most 4 workers, only on landing work); a harness class fix is no landing work
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+Class fix for correction #2323, correction #2327, correction #2328, correction #2329 (FastH3). Never cancel this task: its cites hold the Course check's 'recurring mistake' line off.
+Misses:
+- correction #2329: the user's 14:25 PST 12-01 order to compare against a CPU render got no task and no ledger entry of its own; it was answered with our own torch port stepping with our own loop. No reference made with code that is not ours existed when he asked again at 22:28 PST 12-01.
+- correction #2323 and correction #2327: the full-attention comparison arms kept the tree's low-res first steps, so they were not main's settings; the first proof job was planned as a large batch with crops ahead of any posted clip.
+- correction #2328: HyperFlow's card names Sol-Attn as optional and not its default; our tree shipped it on without the card's own default set beside ours.
+Change (harness repo only; commit there, no push; no device jobs; no code on ltx-rt):
+1. A charter note section 'Compare orders and references (FastH3)': (a) a user's 'compare against X' or 'check X' order gets its own task and its own ledger entry in the turn it arrives, and the reply names both; (b) a reference means X's own code (the authors' pipeline and loader, ComfyUI's own loader and sampler), never our port; a run of our port is labelled 'our port, our loop'; (c) every comparison has a row rendered as served and names each arm's attention mode and every speed default still on; (d) a first proof job is one job, its clips posted before any crops or reading; (e) before a speed default ships for a model, the card's own default for that feature is quoted beside ours.
+2. `bin/fasth3-compare-lint` (read-only; one JSON line {text, severity, key} per finding; exit 1 if any; run by the daily review): an open order whose text says 'compare', 'reference' or 'check' and has no owner task; an open task spec that says 'reference' with neither 'code that is not ours' nor 'our port'; a spec with a full-attention arm and no line naming the speed defaults still on.
+3. Run `ttp task FastH3 relink-fix 2323 <this task's id> --why "class fix: compare orders and references"`, and the same for 2327, 2328 and 2329.
+Acceptance: the section is in the coordinator's charter notes; the lint runs on today's open specs and lists only real findings; the four relink-fix calls are done; the change is committed in the harness repo and `tp-commit --check` lists none of yours.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

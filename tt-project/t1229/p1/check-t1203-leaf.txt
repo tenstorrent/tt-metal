@@ -1,0 +1,18 @@
+CHECK /home/smarton/fasth3/data/t1203/dit_cache/minimax-h3/comfy_pruned_10Eros_Max_h3_8stepTURBO_beta7_fix1_40265608072_resident_adaln at 2026-12-03 05:11:57 PST, /home free 320920 M
+drwxrwxrwx 1 smarton ttdev 48 2026-12-03 09:03 /home/smarton/fasth3/data/t1203/dit_cache/minimax-h3/comfy_pruned_10Eros_Max_h3_8stepTURBO_beta7_fix1_40265608072_resident_adaln
+TP4_0_SP8_1_mesh4x8_bf16
+du: 39543M; files 531; hard-linked files 0
+btrfs (total exclusive shared, bytes): 41463156736  41463156736           0  /home/smarton/fasth3/data/t1203/dit_cache/minimax-h3/comfy_pruned_10Eros_Max_h3_8stepTURBO_beta7_fix1_40265608072_resident_adaln
+-- lines of open tasks' files naming t1203 (this task's own left out):
+/home/smarton/fasth3/tt-metal/tt-project/t1200/NOTES.md:93:  'no clean build of main' and an own build is the way (`worktrees/t1203-main` is at the commit but not built).
+   (1 lines in all; 0 name t1203/dit_cache/minimax-h3/comfy_pruned_10Eros_Max_h3_8stepTURBO_beta7_fix1_40265608072_resident_adaln itself)
+-- symlinks into it: 0 in the scan of 12-03 05:09:15 PST, 0 made since (depth 4)
+-- processes naming it: none
+-- open files under it: none
+-- running or queued FastH3 broker jobs:   418         👤 smarton  6m52s    [PREEMPTABLE 10min] bash /home/smarton/fasth3/tt-metal/tt-project/t1226/run1226.
+  1  419         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1187/run1187.
+  3  422         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1200/runo1200
+   job of task 1187: files naming t1203/dit_cache/minimax-h3/comfy_pruned_10Eros_Max_h3_8stepTURBO_beta7_fix1_40265608072_resident_adaln: none; variables set to /home/smarton/fasth3/data/t1203: none
+   job of task 1200: files naming t1203/dit_cache/minimax-h3/comfy_pruned_10Eros_Max_h3_8stepTURBO_beta7_fix1_40265608072_resident_adaln: none; variables set to /home/smarton/fasth3/data/t1203: none
+   job of task 1226: files naming t1203/dit_cache/minimax-h3/comfy_pruned_10Eros_Max_h3_8stepTURBO_beta7_fix1_40265608072_resident_adaln: none; variables set to /home/smarton/fasth3/data/t1203: none
+CHECK ok: /home/smarton/fasth3/data/t1203/dit_cache/minimax-h3/comfy_pruned_10Eros_Max_h3_8stepTURBO_beta7_fix1_40265608072_resident_adaln

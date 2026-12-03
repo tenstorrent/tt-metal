@@ -1,0 +1,12 @@
+#1012 Terminal-Bench pre-flight: docker compose plugin missing for the bench this project owns
+kind: harness   status: queued   tier: light (task_add)
+start_why: user msg #1371: only landing work runs until the user restarts study work; the bench is no landing
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+The Terminal-Bench cycles (schedules `terminalbench` and `model-bench`) failed their pre-flight 3 times in a row on 11-28: `docker compose version` fails and no working docker-compose plugin is in /home/smarton/.tt-project/model-bench/terminalbench/compose, /home/smarton/.docker/cli-plugins or /usr/local/lib/docker/cli-plugins.
+Find where the pre-flight looks for compose and why it is missing now (removed, moved, or never there). Restore a docker compose v2 plugin in the bench's own folder /home/smarton/.tt-project/model-bench/terminalbench/compose, with no sudo, no system package change and nothing under credential folders; a downloaded binary goes into a new empty directory first and is checked against the release's published sha256. Verify with the pre-flight itself. Record a change to the box with `ttp machines change add`. If it needs sudo or a download the box cannot make, hand off blocked and name what is missing.
+Return: the cause, what was restored and the pre-flight's result. Commit harness changes in the harness repo (no push).
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

@@ -1,0 +1,22 @@
+#1126 Class fix for correction #2312, correction #2316: a shimmer measure is no verdict until it reads the user's verdicts right; every claim carries temporal crops and a served-default row
+kind: harness   status: queued   tier: standard (task_add)
+start_why: user msg #1371 (study pause: at most 4 workers, only on landing work); class-fix harness tasks wait on the user's restart marker; safety: the user's pause
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+Context: correction #2312 (21:35 PST 12-01, the user's own renders): our measure read HyperFlow as clean while HyperFlow at 8 forwards and 10Eros-Max shimmer, flicker and blur in motion; replies quoted shimmer_p90 as a reading and nobody had watched the clips. correction #2316 (the chat agent's lead, 12-01): every HyperFlow and LightX2V pair of ours was rendered all dense while the tree serves Sol-Attn by default, so nothing compared what users get with dense. The earlier class fix for correction #1905 (a quality table of a served model starts from the served default cell) is still unstarted on the study pause and its rule lived only in that week's specs: say in your notes why it did not hold here.
+
+Fix the class in this project's harness:
+1. A worker rule in the project's charter notes: a shimmer, flicker or blur claim comes with temporal crops (a textured 256 px region, 8 consecutive frames, 4x, the same region on both arms) and playable pairs; no measure is quoted as a verdict until it reads the user's own verdicts right (HyperFlow 8 and 10Eros-Max Turbo 8 shimmer; LightX2V 4 and base H3 clean); a hand-off says whether anyone watched motion.
+2. A spec line for every quality or bug-hunt spec of a served model: `served-default: a row rendered with the tree's defaults and no override, beside all dense, per model`.
+3. A read-only lint, run by the daily review, that prints one JSON line {text, severity, key} per open task spec or memory decision that quotes shimmer_p90, tex_ratio or bgstab beside 'clean', 'equal' or 'same' with no crops path, or that orders a quality comparison of a served model with no served-default line; exit 1 if any.
+4. Link both corrections to this task: `ttp task FastH3 relink-fix 2312 <this task> --why "..."` and the same for 2316.
+
+Acceptance: the lint exits 1 on a sample spec with the stale wording and 0 once fixed; its output on today's open specs is in the hand-off. Commit in the harness repo (no push); commit tracked tt-project/ files with tp-commit; `tp-commit --check` lists none of yours.
+Return: files changed, the lint's output, the relink lines.
+
+## Update
+Also covers correction #2323 (the chat agent's addition of 22:13 PST 12-01, tagged a repeat of message 971): the served defaults are more than Sol. Serving keeps low-res first steps too, so the proof job's all-dense arm still carried a speed default. Add to the rule and the lint: a served-default row is rendered from serving's own request settings; a full-attention reference row also turns the other speed defaults off or names each one still on; a quality comparison spec of a served model carries the line `defaults-on: each row names every ltx-rt speed default still on`. Link it as well: `ttp task FastH3 relink-fix 2323 <this task> --why "..."`.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

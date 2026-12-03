@@ -1,0 +1,18 @@
+#1217 harness: link correction #2747 (relayed re-target of the LightX2V remedy, tagged as a repeat of message 971), correction #2698, correction #2706, correction #2710 to their class fix; one upstream note
+kind: harness   status: queued   tier: standard (task_add)
+start_why: user msg #1371 (study pause: at most 4 workers, only on landing work); class-fix harness tasks wait on the user's restart marker; safety: the user's pause
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+Class-fix link for correction #2747, correction #2698, correction #2706, correction #2710.
+differs from #1207: task #1207 is the class fix itself (how relayed urgent orders are applied) and was added before message 2747; this task only links the four corrections to it and files one upstream note.
+Context: message 2747 (02:11 PST 12-03, relayed by the chat agent) is a new order that re-targets the LightX2V remedy work; the daemon tagged it 'likely correction: repeats #971'. It corrects no fact FastH3 stated and repeats nothing in message 971 (an attention-speed order of 11-26). Messages 2698, 2706 and 2710 (22:41 to 23:10 PST 12-02) were tagged the same way. The standing memory entry 'Relayed orders vs the record' is their class fix; the Course check keeps listing them as 'correction none refused' because no record links them. The coordinator could not run the relink itself: every wake of its session starts compacted and answers batch-first.
+Steps (harness repo only; nothing pushed; no device job, no code branch):
+1. From the project root: `ttp task FastH3 relink-fix 2747 1207 --why "relayed new order (re-target of the LightX2V remedy) tagged as a repeat of message 971; its class fix is task 1207 and the standing memory entry on relayed orders"`, then the same command for 2698, 2706 and 2710 with a matching --why. If relink-fix refuses task 1207 for 2747 because that task is older than the message, relink 2747 to this task instead. Never cancel task 1207.
+2. Read-only check that the lines stop: call coursecheck.recurring(db, 1) and correction.digest_lines(db, now) from the harness runtime and paste the result in your notes.
+3. One `upstream:` follow-up for the tt-project maintainers: the repeat detector tags relayed urgent orders that share no content with message 971 as its repeats (examples: 2698, 2706, 2710, 2747; give each message's first sentence and 971's), with the detector's file and line if you find it under harness/runtime/ttp (read only).
+Return: the four relink results, the check's output, the upstream follow-up's title. conclusion: whether the four corrections are linked and the Course check lines stop.
+Commit tracked tt-project files you change with tt-project/harness/bin/tp-commit; `tp-commit --check` lists none of yours at hand-off.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

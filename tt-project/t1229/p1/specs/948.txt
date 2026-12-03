@@ -1,0 +1,17 @@
+#948 continue: #893 4-forward verdict on 10Eros-Max, relaunch after the 23:15 PST reboot, 10 s first
+kind: work   status: queued   tier: standard (parent_copy)
+start_why: Paused by the user, user msg #1371 (about 21:05 PST 11-27): 'Only work that lands in serving within a day counts.' The 4-against-8-forwards verdict lands nothing: 4-step is already served. Held on the
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+urgent: the gap table ranks this as the largest cut to the user's target and it has no verdict.
+Continue FastH3 task #893 (verdict: 10Eros-Max 4 forwards against 8, 6 s and 10 s, 5 seeds; obligation o93; user msgs #1281 and #1320: the 10 s cell first, reported the moment its look and VBench are in). Give this run a real budget: run 3370 had $0.84 left and could only hand off.
+State: the host rebooted at 23:15 PST 11-27 and killed #893's detached chain (tt-project/t893/chain893.sh) and its scoring. Nothing was relaunched or checked after the reboot. Read tt-project/t893/NOTES.md first (sections 'Post-processing files', 'Found so far', 'Next step'); data is under /home/smarton/fasth3/data/t893; sheet folder /home/smarton/fasth3/private/steps4-sheet/.
+Do: 1. Read-only: tt-project/harness/bin/fasth3-box-health blx04, ttp occupancy blx04 --step test, tail tt-project/t893/chain893.jobs and chain893.log, bash tt-project/t893/wait893.sh 10fast. 2. Relaunch what is left: the chain with ttp detach chain893 --idle-ok "waits on the blx04 broker" (chainlib adopts jobs recorded in chain893.state: never submit a duplicate, never rerun a finished render; the 10 s dense render d243 was still refused by the one-job gate, device-lint each job script, at most 600 s a job, --preemptable), and scoring with tt-project/harness/bin/fasth3-score --list on the list vblist893.py writes (it skips clips already scored), 10 s Sol cells first. 3. Follow NOTES.md 'Next step': 10 s verdict (VBench against the 8-forward clip of the same seed, look at the strips and two full-size pairs, look893.json, sheet893.py), ttp note it at once, then the 6 s cells, audio after sulphur's served export, clip times reconciled, the gap line against 3.7 s, the model card line, the exact preset of each passing cell as a follow-up (default-on change and note to sulphur), and the chat-ready message with PST times. Known so far: 6 s dense text audio is 4.1 LU quieter at 4 forwards after the served export (more than the 2 LU of user msg #1371): report it with the sheet, with an open condition line if it holds.
+Rules: H3 only; blx04 only through its broker, users first; never 1200 of anything; never blx06, blx01, blx03, g15blx02; scoring only through fasth3-score; exabox only through tt-project/exabox/submit.sh and fasth3-exabox-conn; CPU work on cores 16-31 and 48-63; no PR, no raw git push; no_push (clips, scores and notes only); tracked tt-project files through tp-commit.
+
+## Update
+From the coordinator, 00:06 PST 11-28: this task also carries the missing cells of task 949 (cancelled as its duplicate); 10 s cells first. On record so far: 10 s Sol 13.11 s at 8 forwards against 7.38 s at 4; VBench fast dimensions in for 2 of 5 seeds of the 10 s text job, none worse.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

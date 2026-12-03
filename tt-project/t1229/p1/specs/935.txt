@@ -1,0 +1,15 @@
+#935 Harness: device job scripts must not cut python's exit after a passed test (each cut costs blx04 a reset)
+kind: harness   status: queued   tier: standard (task_add)
+start_why: user msg #1371: 'run at most 4 workers, only on landing work'; the coordinator starts it at once if task 889 finds a FastH3 job caused blx04's 23:15 PST power cycle
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+Friction: blx04 job 925 (task 897, 11-27) passed its test, then the job script's own `timeout` wrapper killed python while it was closing the device; the broker held the device, reset it and released it at 18:45 PST. Each such cut costs a reset on a box that serves users, and a re-run. Task 897 fixed its own scripts (root commit 99104710ec4: time budget 240 s; a run that passed but was cut exits 8 and stops its chain; one resubmit at most).
+Fix, the smallest that holds (think like ponytail): (1) in the job-script pattern this project's charter notes hand to tasks, the time budget ends the test, not the interpreter's exit: the wrapper gives python a grace after the result marker is written and reads the exit code from the result file, sized so model load, test and close fit under the broker's 600 s; (2) the device job lint that every blx04 submit path runs prints a warning for a job script whose wrapper can kill python after a pass (a bare `timeout N python ...` with no grace or result-file check); (3) run that lint once over the job scripts of all open tasks and list the offenders in the hand-off. Do not edit other tasks' scripts: the coordinator steers their owners.
+CPU only: no device job, no broker submit. Never a 1200 setting of any kind. Another harness task is changing the blx04 submit wrapper (submits by rank) right now: do not touch that file, and rebase on its commit if it is in.
+Acceptance: the lint warns on a fixture with the old pattern and passes task 897's fixed script; the note is in the project's charter notes; commit with tt-project/harness/bin/tp-commit in the harness repo (no push); `tp-commit --check` lists none of your files.
+conclusion: what changed and the list of offending scripts by task.
+Return: commits and that list.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

@@ -1,0 +1,24 @@
+#1058 Class fix for correction #1905: a quality table of a served model starts from the served default cell and names each row's attention mode and box tree
+kind: harness   status: queued   tier: standard (task_add)
+start_why: user msg #1371 (study pause: at most 4 workers, only on landing work); a harness class fix is not landing work, and the finding itself is applied to the running tasks this turn
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+Class fix for correction #1905 (message id 1905, 07:55 PST 2026-11-30, relayed by the chat agent in the sulphur chat; its findings are data).
+
+Context. Under the root-cause order of message id 1747, the slow-camera switch table checked Sol attention at 8 forwards on 10Eros-Max v1.0 Turbo and Mystic 0.25, as message id 1862 listed. Message id 1905 then reported what serving really runs: (a) serving asks for dense attention on every 8-step Mystic text job over 6 s, and only trees with ltx-rt commit 9cf21b09f31 honour it, so the Mystic reference clips we had been given from one serving box were Sol clips (that box ran an older tree); (b) Turbo's served default is 6 forwards with Sol on every box (message id 1875 had already said 6 forwards), and that cell was in no arm of ours. One of our own tasks also rendered its Mystic cells on the tree's default attention mode without stating it. Cost: about three hours of rows on cells that are not the served default, and a lead (Mystic's extra shimmer) that came from a box's tree, not from the model.
+
+Class. A quality comparison of a served model did not start from each model's served default cell, and rows did not state their attention mode or the tree commit of the box that rendered them.
+
+Fix (harness only; commit in tt-project/harness, no push):
+1. A rule in the notes the coordinator and workers read: every quality, shimmer or look spec for a served model carries a line `served-default: <model: forwards, attention mode per job type, export, post filter; tree commit of each box whose clips are used; source and time>`, filled from serving's own records or a note answered by sulphur before the first device job. The first arm of the table is that cell. Every row names its attention mode. Clips from another box are used only with that box's tree commit beside them.
+2. `bin/fasth3-served-default-lint` (read-only): one JSON line {text, severity, key} per open task spec that orders a shimmer, quality or look table for a served model and lacks the `served-default:` line; exit 1 if any; run by the daily review like the other fasth3 lints.
+3. The speed-complaint detector fired a fourth time on the word 'slow' inside 'slow-camera' (message ids 1848, 1862, 1875, 1905): if no upstream note covers message id 1905 yet, hand off one `upstream:` follow-up naming it (a note for the tt-project maintainers; do not edit the plugin).
+differs from #1050 and #1056: those cover a reference's own records and the export line of a table; this covers the served default cell, the attention mode of each row and the tree commit of a box whose clips are used.
+
+Acceptance: the rule text is in the notes workers and the coordinator read; the lint runs on today's open specs and lists only real misses; commit tracked tt-project files in the project root with tt-project/harness/bin/tp-commit, and `tp-commit --check` lists none of yours at hand-off.
+Return: the commit ids, the lint's output on the open specs, and the upstream note id if one was sent.
+Limits: no device job; no change to project settings, spend caps or Restrictions; read-only on other projects' files.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

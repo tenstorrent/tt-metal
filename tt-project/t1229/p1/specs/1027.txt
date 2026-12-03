@@ -1,0 +1,20 @@
+#1027 Harness: an urgent render reuses an existing driver, is queued first and sized from device minutes (correction #1734)
+kind: harness   status: queued   tier: standard (task_add)
+start_why: held by the user's pause on non-landing work (user msg #1371: at most 4 workers, only on landing work)
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+correction #1734 (the user's relayed message of 19:34 PST 11-29): "21:00 PST is too slow for 48 clips that take about 7 minutes of device time. Reuse task 1022's driver as it is, with a new cases.json (the 4 prompts, seeds 42-44) and T1022_ARMS for D, F, T, S, and submit it now; no new review or scoring before the clips."
+
+Miss: at 19:33 PST 11-29 the coordinator answered an urgent render order (48 clips of the user's old test cases for the low-res first-2 look) with a plan for a fresh task with its own harness and a first estimate of 21:00 PST, and spent the first minutes on reads for the order's side questions before queuing anything. The clips are about 7 minutes of device time and a driver for the same model, size and arms existed in task 1022's folder. The render task was queued only at about 19:50 PST.
+
+Fix (harness repo only: commit there, never push):
+1. A FastH3 prompt note 'Urgent renders and measurements reuse a driver (FastH3, correction #1734)', in the same place as the project's other notes that carry correction ids (#795, #799, #802): (a) on an urgent render or measurement order the first action after the first-finding post is the task_add, with a lean spec naming the newest finished task whose driver covers the model, size and arms, and listing only what changes; reads for side questions come after it or go to the worker; (b) the first estimate is computed, never guessed: clips x seconds a clip + about 3 minutes a model load a job + the queue ahead on the box, and the post gives those numbers; (c) no review, lean-code lane, scoring or sheet before the clips unless the order asks for one; (d) the miss above with its times.
+2. bin/fasth3-render-eta CLIPS SECONDS_A_CLIP [JOBS] (read-only): prints one line with the device minutes, the model loads, the blx04 queue ahead as the broker's status shows it, and a finish time in PST. A host test with fixed inputs (the queue read replaced by a variable).
+3. If the correction record of message 1734 is not linked to this task, run `ttp task FastH3 relink-fix 1734 <this task id> --why "<what was added>"`.
+
+Acceptance: the note text is in the coordinator's prompt notes; the script's test passes; `tp-commit --check` lists none of yours.
+conclusion: what was added, with the harness commit.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

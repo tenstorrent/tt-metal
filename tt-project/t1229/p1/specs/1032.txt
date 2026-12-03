@@ -1,0 +1,20 @@
+#1032 Class fix (correction #1761, correction #1763): a relayed reorder reaches running device chains in the same turn; a reference arm's step count is checked against the model card
+kind: harness   status: queued   tier: standard (task_add)
+start_why: held by the user's study pause (user msg #1371: at most 4 workers, only on landing work); the orders themselves are applied to the running tasks already
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+Goal: two class fixes in FastH3's harness (commit in tt-project/harness, no push), for correction #1761 and correction #1763.
+
+Context: at 21:04 PST 11-29 a relayed urgent message (correction #1761) reordered device work: the parity job first, the old-case render cut to two arms. Two minutes earlier the coordinator had told the root-cause tasks to hold their device jobs until the render's 48 clips existed, following the message before it. At 21:08 PST a second message (correction #1763) showed, from the weights header and the scheduler code, that the 10Eros-Max v1.0 Turbo file is an 8-step Turbo that our dense reference arm ran at 4 forwards with shift 12, and asked for a shift table. The model-card rule (correction #1075) already asks every plan for a named model to list the card's recommended settings beside what we run; the low-res look's dense arm ran 4 forwards on a file whose card says 8-12 steps, and no spec listed that difference.
+
+Do:
+1. Add to the coordinator's project notes (the charter-note file that carries the other class fixes): a relayed reorder is applied in the same turn to every running chain it touches (own queued jobs withdrawn, arm lists cut, release order set), and a hold the coordinator set from an older message is re-read against the newest message before it is sent.
+2. A read-only lint `bin/fasth3-card-steps-lint`, run by the daily review: one JSON line {text, severity, key} per open task spec that names a quality look, a reference arm or a dense arm for a named model and lacks the `model card:` acceptance line; exit 1 if any.
+
+Acceptance: the note text is in place; the lint passes a spec that has the line and flags one without it; `tt-project/harness/bin/tp-commit --check` lists none of yours; the hand-off names the commit ids and the undo.
+conclusion: one paragraph saying what changed and how to undo it.
+no_push: harness only. No device jobs.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

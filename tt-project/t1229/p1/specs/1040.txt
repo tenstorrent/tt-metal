@@ -1,0 +1,15 @@
+#1040 Class fix for correction #1829: a lead in our own rows gets its confirm-and-land task the turn it is posted
+kind: harness   status: queued   tier: standard (task_add)
+start_why: user msg #1371 (Ship, don't study: at most 4 workers, only on landing work); it starts when the user restarts study work
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+Class fix for correction #1829 (message id 1829, 01:18 PST 11-30, flagged a likely correction). Never cancel this task: its cite holds the Course check's 'recurring mistake' line off.
+Miss: at 00:38 and 01:08 PST 11-30 the coordinator posted the single-pass sweep's rows in which LCM beat Euler in every pair (8 forwards 0.136 against 0.169; 12 forwards 0.116 against 0.143) and still kept the LCM sampler, a worker's follow-up proposal, waiting for the sweep's final table and the parity verdict. The chat agent had to order it at 01:18 PST; the case itself is fixed by the LCM landing task queued at 01:45 PST.
+Do: 1. Add a charter note through the harness, headed 'A lead gets its landing task the turn it is posted (FastH3, correction #1829)': when a reply or a memory decision reports an arm of ours ahead of the served default in every pair of a table, the same turn queues its confirm-and-land task (its check against the vendor's reference, its measure on what the user complained about, its default-on landing with a switch back), or records an `open condition:` line naming what could change that arm's own verdict; a later table that only adds rows is no such condition. Include the miss with its times. 2. A read-only lint `bin/fasth3-lead-lint`, run by the daily review: one JSON line {text, severity, key} per memory decision or open follow-up that keeps a sampler, preset or arm waiting while a result note of the last 48 h says that arm is ahead 'in every pair' or 'in all pairs' and no open task owns it; exit 1 if any. A test with one hit and one miss. 3. Commit in the harness repo (no push); commit tracked tt-project files with tt-project/harness/bin/tp-commit. 4. If the correction record does not name this task as its fix, run `ttp task FastH3 relink-fix 1829 <this task's id> --why "class fix: lead lint and charter note"`.
+No device job, no model work. This loosens no Restriction.
+conclusion: the note's text, the lint's path and its test output.
+Return: those three and the harness commit.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

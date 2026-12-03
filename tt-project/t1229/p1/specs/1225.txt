@@ -1,0 +1,25 @@
+#1225 PR 66680 (draft, FastH3's own): merge tt-metal main into its branch to clear the stale-base CI failure, CPU checks
+kind: code   status: running   tier: standard (task_add)
+start_why: safety: Restriction (at most 4 workers at once, message id 1371): reader #1222 ends by 04:15 PST and frees a place; a draft PR's upkeep is not urgent
+start_after: 1796301647.0
+
+spec:
+pr_branch: ttp/t711-draft-pr-to-tt-metal-main-h3-denoise-pre
+Goal: tenstorrent/tt-metal draft PR 66680 (https://github.com/tenstorrent/tt-metal/pull/66680, '[Performance] MiniMax-H3: reuse the denoise preamble's per-shape tensors across requests', base main, head a428516beb69 at about 03:40 PST 12-03) has a failed check that its own diff does not cause. Bring current main into its branch so CI runs on a fresh base.
+Context:
+- Standing duty: FastH3 babysits its own open PRs (message id 1024). This PR ports a speed gain the project already measured (message id 494): readiness work only.
+- The failed check is a models unit-test job on a Blackhole runner (run https://github.com/tenstorrent/tt-metal/actions/runs/46652176674): the job timed out, and a group_norm test in the common TT-DiT unit tests failed on a channel-count and tile-width assert. By task 1208's read (tt-project/state/runs/4457/result.json) and task 1221's (tt-project/state/runs/4461/result.json) the PR's diff touches no group_norm code, and its base 6e05edfdd307 is old: main changed group_norm since.
+- Task 1221 did the same merge for PR 66861 at 03:34 PST 12-03 and its review published it (tt-project/state/runs/4465/result.json): follow the same steps.
+Steps:
+1. Confirm the branch: `git ls-remote origin` shows this pr_branch at the PR's head (anonymous REST read of the PR). If the PR's head branch has another name, stop and hand off with the right name.
+2. On the PR branch: `git fetch origin main`, then `git merge origin/main` as a merge commit. Never rebase, squash or force-push. Resolve any conflict keeping both sides whole, and list each kept hunk.
+3. Show the PR's diff against main is unchanged in substance (same files, same added and removed lines).
+4. The PR's CPU tests by exact test id through tt-project/harness/bin/fasth3-cpu (never `pytest -m 'not device'`); pre-commit on files the merge touched by hand; `ttp checks`.
+5. Do not publish: the independent review publishes with `ttp push --own --detach` if it passes, then reads which checks ran on the new head and says whether the failed one is gone.
+Rules that bind: no device job; no speed measurement of any kind; the PR stays a draft; request no reviewers; edit its description only where the merge makes a line untrue; gh on this host was logged out on purpose: do not log in; GitHub reads go by anonymous REST or `ttp gh-queue run`. AGENTS.md: 'Do not claim you ran anything you did not run.' If the merge brings C++ into a file the PR touches, say so.
+Return: the merge commit, kept hunks, test ids and results, and anything else on the PR that needs an owner.
+conclusion: PR 66680's branch holds current main at head <sha> and its CPU tests pass, or what still blocks it.
+cells: merge, cpu-tests
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

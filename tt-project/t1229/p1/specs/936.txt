@@ -1,0 +1,19 @@
+#936 Harness: class fix for correction #1346: a gain accepted on one model is sized and queued for every served model of its kind in the same turn
+kind: harness   status: queued   tier: standard (task_add)
+start_why: user msg #1371: 'run at most 4 workers, only on landing work'; a harness chore no landing needs waits for the user's word, not a clock
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+correction #1346 (user's words, verbatim, 19:44 PST 11-27): "Re #1343: good. Apply the same step cache to 10Eros-Max Non-Turbo (also a many-step model, now the 'Full steps' choice) and to Mystic Full once sulphur adds it; same careful threshold, same quality checks, default on where it holds. And you can pass everything without my word!"
+Miss: the 11-27 evening reply on the step cache (1.96x at 6 s on the 50-step H3, task 774) queued its default only for that model. Sulphur also serves 10Eros-Max Non-Turbo at 50 steps (mode h3-10eros-max-nt, file v1n.safetensors, FULL_STEPS = 50 in /home/smarton/sulphur/ltx-server/ltx_server/h3.py), and nothing was sized or queued for it; the user had to order it. The case itself is fixed (two tasks queued at 20:10 PST 11-27: Non-Turbo now, Mystic Full deferred on sulphur adding it). This task fixes the class.
+Fix, the smallest that would have caught it (think like ponytail):
+1. A charter note for the coordinator and workers, 'A gain on one model goes to every served model of its kind (FastH3, correction #1346)': in the turn a result reports a switch, preset or cache passing on one model, list sulphur's served H3 modes by kind (many-step: 20 steps or more; few-step) and for each mode of the same kind queue its test task (same threshold, same quality checks, default on where it holds, preset to sulphur) or write why it does not apply; a model sulphur has not added yet gets a deferred task on a read-only probe of sulphur's tree plus a note to sulphur. Every hand-off that reports such a pass names the other modes of its kind.
+2. A read-only script in the harness bin folder that prints one line per H3 mode sulphur serves: mode, model file, default steps, kind. It reads sulphur's ltx_server files only (never writes there, never imports them: parse the text) and exits 0.
+3. Only if cheap: extend the default-on lint so a memory decision or open task spec that reports a pass on one model prints a JSON line {text, severity, key} when another served mode of the same kind has no open task and no recorded reason; exit 1 if any. If this is noisy on today's records, leave it out and say so.
+Also record in the note the related rule already in memory: a relayed new order flagged 'likely correction' that corrects no fact we stated is applied in full that turn.
+CPU only; no device job. Commit with tt-project/harness/bin/tp-commit in the harness repo (no push); `tp-commit --check` lists none of your files.
+conclusion: what the note, script and lint do, and their output on today's records.
+Return: commits, the script's output, the lint's output if built.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

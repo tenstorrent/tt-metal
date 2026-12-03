@@ -1,0 +1,21 @@
+#1084 Class fix for correction #2073, correction #2074: a cut's hit condition on the asker's real traffic is confirmed, or every figure is given with and without it; a relayed answer that arrives late is ch
+kind: harness   status: queued   tier: standard (task_add)
+start_why: user msg #1371 (study pause: only landing work runs, at most 4 workers); class-fix harness tasks wait on the user's restart marker; safety: the user's pause
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+Class fix for correction #2073, correction #2074 (chat c3897f6; both relayed by the chat agent; flagged as likely corrections).
+
+The miss: at 19:18 PST 11-30 the coordinator asked the chat agent whether its stream clips repeat their prompt ("Do your stream clips do that?") and queued the prompt-reuse build in the same turn. The answer was written at 19:30 PST (every clip has a new prompt; do not build prompt-encoding reuse) but was logged in this project only at about 00:03 PST 12-01. By then the build was on ltx-rt (a851b7656b8b, pushed 20:17 PST 11-30, on by default, same bytes) and three chat replies (20:16, 20:36 and 23:45 PST) had given stacked stream-clip figures that counted 0.29 s of reuse (7.7 s instead of about 8.0 s). The next message then had to order every arm timed without prompt reuse.
+
+Fix (harness repo only; commit there, no push):
+1. Worker and coordinator rule in the project's prompt notes: a spec, reply or memory decision that adds cuts together for a named workload carries the line `workload: each cut's hit condition on the asker's real traffic confirmed by the asker or their records, else every figure given with and without it`. A build whose payoff hangs on an unanswered question to the asker is queued only when it is useful either way, and its spec says which figure holds if the answer is no.
+2. `bin/fasth3-workload-lint` (read-only): one JSON line {text, severity, key} per open task spec or memory decision that sums cuts for a stream or serving workload ('stack', 'together', 'sized') and has no `workload:` line; exit 1 if any. Add it to the daily review's lint list.
+3. Find out from the harness runtime and the chat log why the message written at 19:30 PST was logged about 4.5 h later (the relayer sent it late, or the daemon held it). A tt-project gap goes out as an `upstream:` note with the evidence; the relayer's own delay is written into the rule above as: a relayed answer that arrives after work was built on the open question is checked against what was built since, in the turn it arrives.
+4. If the records do not link the two messages to this task, run `ttp task FastH3 relink-fix 2073 <this task> --why "..."` and the same for 2074.
+Acceptance: the rule is in the prompt notes; the lint runs clean or lists only real hits; step 3's finding is written with its evidence.
+Never cancel this task: its cite is what holds the Course check's 'recurring mistake' line off.
+Limits: harness files only; reads of project state through `ttp`; no device job, no code change in tt-metal, no LTX work, no speed measurement or profiling. Tracked tt-project files are committed with tt-project/harness/bin/tp-commit.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

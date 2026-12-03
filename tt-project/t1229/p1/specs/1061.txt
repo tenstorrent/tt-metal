@@ -1,0 +1,20 @@
+#1061 Class fix for correction #1948, correction #1953, correction #1956: bisect where a visible artifact is absent, with a measure checked on the user's examples, before mitigation arms; every wake digest 
+kind: harness   status: queued   tier: standard (task_add)
+start_why: user msg #1371: class-fix harness work is no landing work and waits on the user's study pause (safety: the user's pause)
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+Class fix for correction #1948, correction #1953, correction #1956 (FastH3).
+Misses:
+(a) correction #1948: on 11-29 and 11-30 the project answered the user's verdict that the dense output is noisy and shimmery with mitigation arms (an LCM sampler, exact math, a 3-step refine pass), all scored with one measure (the worst tenth of a shimmer score) that was never checked against what the user sees. After watching the refine pairs the user said the refine is a hack and ordered a return to basics: other models, the tree without the server, tt-metal main. The chat agent's fine-detail measures then showed that none of our switches moved the fur noise.
+(b) correction #1953 and correction #1956 added to and re-ordered that urgent order while the coordinator left three wake digests (12:33, 12:49 and 12:57 PST 11-30) without a batch, one of them answered with plain text. The first task for the order started about 35 minutes after it arrived and a promised 12:58 PST task list was late.
+Fix:
+1. A charter note 'Visible artifacts: bisect before mitigating': a spec for an artifact the user reports seeing carries a line `where-absent: <reference code, tt-metal main, another model, the model card's recipe: checked or queued>` and a line `measure-check: the measure separates the user's bad example from his good one`; a mitigation arm is queued only beside those rows, never instead of them.
+2. A read-only lint `bin/fasth3-bisect-lint`, run by the daily review: one JSON line {text, severity, key} per open task spec that orders a mitigation arm for a visible artifact and lacks those two lines; exit 1 if any; with a self-test.
+3. A coordinator prompt note: every wake digest gets its batch in the same turn; an urgent first finding is posted before any read; plain text is never an answer to a digest.
+4. A read-only check `bin/fasth3-digest-gap`: one JSON line when an urgent message is open and the last coordinator batch is older than 15 minutes; with a self-test.
+5. Run `ttp task FastH3 relink-fix <message id> <this task> --why "..."` for message ids 1948, 1953 and 1956.
+Commit in the harness repo only (no push; never `ttp push`). Acceptance: the note, the two scripts with their self-tests passing, `tp-commit --check` clean, the three relinks recorded. This loosens no Restriction.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

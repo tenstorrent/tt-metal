@@ -1,0 +1,73 @@
+#926 Sparse ring attention: plan per head on the head's own cores and tune the fixed-split exit, to cut the K/Q wait and the uneven chip load (o93, o167)
+kind: code   status: queued   tier: standard (task_add)
+retry_when: /home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/3336/chain926.rc /home/smarton/fasth3/tt-metal/tt-project/state/runs/3336/after926.rc
+start_why: Paused by user msg #1371 ('Only work that lands in serving within a day counts.'): per-head planning is a measurement line with no landing ready, held until the user restarts study work. Start no new 
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+Goal: the balance planning of `ttnn.transformer.sparse_ring_sdpa` runs per head on that head's own cores instead of on one core a chip, and the fixed-split early exit is tuned, with the same op output, a measured time per call and per 10 s clip, handed to review to land on origin `ltx-rt`. Serves orders o93 and o167.
+urgent: the user's words (message id 1320, verbatim): "put that effort on the K/Q wait and the uneven core/chip load".
+differs from #905: 905 changes how K/V pieces are dealt to cores; differs from #901: 901 caches the plan on held masks; differs from #912: 912 only measures the K/Q wait floor. This task changes where and when the planning runs.
+Context (task 891's marks on exabox; 10 s shape, Sol mask of step 5 layer 24, 21.8% kept; ms a call, 48 calls a step, about 350 sparse calls a 10 s clip): the balance pre-pass is 1.12 = planning 0.88 (the balance kernel computing on one core a chip; `plan_unit_tables` alone 0.72) + waiting for the SDPA cores' cost reads 0.21 + cost exchange between chips 0.012 + writing and releasing the tables 0.011. `plan_unit_tables` runs in full on 28 chips and leaves by its fixed-split early exit (`kStaticSlack`) on 4 chips (17, 21, 25, 29): those save 0.78 ms of planning and then wait 0.86 ms longer for K/Q. Only 8 chips import rows. The K/Q wait falls from 1.35 ms on the lightest quarter of cores to 0.79 ms on the heaviest. The first K/V slices from other chips arrive at 2.23-2.28 ms whatever the mask. Of an 11.65 ms call, sync waits are 2.91: wait for K/Q 0.97, popping K/V 0.25, the chip's last core 1.05, the slowest chip 0.63. Task 912 measures the 0.79 ms floor on exabox now: read its result when it is in, do not wait for it. The swap-overlap cut is dropped by the user (0.04 s a clip): no work on it.
+Where: ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/sparse_ring_balance.cpp, sparse_ring_balance_plan.hpp; test tests/nightly/blackhole/sdpa/test_sparse_ring_sdpa.py.
+Do:
+1. A short design note first: planning per head on the head's own cores, the expected ms a call and seconds a clip, and what it does to the K/Q wait on the 4 early-exit chips.
+2. Build it. A/B the early-exit threshold (values around today's, and off) for the time a call and the K/Q wait.
+3. Same-output test on the existing test's cases (identical tables or identical op output); CPU build; exact CPU test ids.
+4. Device: an unprofiled per-call A/B and a 10 s clip A/B (10Eros-Max, Sol on) in batched preemptable blx04 jobs. Marks on exabox only if `df -i /data` there shows over 200,000 free inodes and a healthy node is free; otherwise say the marks were not run.
+5. If it is faster with the same output, it is on by default and goes to review for landing; if not, report the numbers and leave it off.
+reconcile: per-step x steps + stages = whole clip, residue named.
+ab-check: each bucket beside the earlier A/B of the same stage (task, saving per step); profiler overhead a bucket; a gap is reconciled or named.
+gap: clip time against the target (3.7 s for the 10 s clip); each open cut with seconds per clip, measured or estimated; the gap left.
+cells: design, build, cpu_tests, same_output, exit_threshold_ab, per_call_ab, clip_ab_10s
+conclusion: ms a call and seconds a 10 s clip saved by per-head planning and by the exit threshold, measured, and whether it is on by default.
+Rules (binding; restated from the charter): this is work under the user's attention and e2e speed exception (message id 971); it starts nothing else. No LTX model work of any kind. Device jobs on blx04 only through its broker, from your own submit wrapper copied from a recent task folder's blx04 wrapper (it runs the project's locked submit script inside `ttp lock blx04-device`), `--preemptable`, at most 600 s a job, after `ttp occupancy blx04 --step test`, one at a time, batched; state the job count and box-minutes before the first submit. Users of blx04 go first: your job may be refused or preempted (exit 75); retry, never work around it. Never 1200 for any timeout, cap or job length. No profiler build on blx04. blx06 is lent out: touch nothing there. Never use blx01, blx03 or g15blx02. Exabox only through `harness/bin/fasth3-exabox-conn` (one shared connection; no ssh of your own) and self-ending Slurm batch jobs of at most 30 minutes, never 20, never on a drained, reserved or held node. CPU builds on blx04 stay on cores 16-31 and 48-63. Build C++ changes before hand-off. No raw `git push`, no PR to main; the branch is based on origin `ltx-rt` and landing goes through the daemon's review. Commit each tracked tt-project/ file you change with `tt-project/harness/bin/tp-commit`; `tp-commit --check` lists none of yours at hand-off. Record progress with `ttp note` at least every 2 h.
+
+## Obligation o171 (urgent, owed to the user)
+User msg #1320: the swap-overlap cut (0.04 s a clip) is dropped; that effort goes to the K/Q wait and the uneven core/chip load of the sparse ring attention call. Each cell or piece lands alone the moment its own check passes; landings are not bundled.
+This task is a required owner. Record durable progress with evidence (a commit, a file, a URL) at least every 2 h: `ttp obligation progress o171 "<evidence>"`. Once the deliverable exists and you checked it: `ttp obligation receipt o171 "<evidence>"`. Running, waiting or finishing this task without a receipt leaves it owed.
+
+## Obligation o167 (urgent, owed to the user)
+User msg #1281 (17:30 PST 11-27): go after every gap-table row at once, not one by one: the 4-forward quality verdict at 10 s first, then member tables, plan cache for held masks, evening out the load across cores and chips, and the VAE decode toward 0.4 s; each lands as soon as it passes; the table is updated with measured numbers as they land; target 3.7 s or better at 10 s.
+This task is a required owner. Record durable progress with evidence (a commit, a file, a URL) at least every 2 h: `ttp obligation progress o167 "<evidence>"`. Once the deliverable exists and you checked it: `ttp obligation receipt o167 "<evidence>"`. Running, waiting or finishing this task without a receipt leaves it owed.
+
+## Obligation o93 (urgent, owed to the user)
+User #971: optimize attention and make e2e times much faster. Research how SOL and other NVIDIA sparse attention skip work, make them as fast on TT (tile grouping, LLK sub-tiles), with Opus. Send a plan with top candidates and expected gains first, then start; report each finding with before/after per-step and e2e numbers; serving changes land on ltx-rt with an off switch.
+This task is a required owner. Record durable progress with evidence (a commit, a file, a URL) at least every 2 h: `ttp obligation progress o93 "<evidence>"`. Once the deliverable exists and you checked it: `ttp obligation receipt o93 "<evidence>"`. Running, waiting or finishing this task without a receipt leaves it owed.
+
+### Obligation o93 milestone plan
+Due: 2026-11-26 23:30 PST. Required evidence: #763's ranked plan (top candidates, sized gains, code-task specs, answer to the 32-thread vs 32x32-tile question) sent to chat say-de8f5c40.
+After checking it, record `ttp obligation receipt o93 "<evidence>" --milestone plan`; this satisfies only this milestone.
+
+### Obligation o93 milestone gap
+Due: 2026-11-27 14:00 PST. Required evidence: #764's before/after per-step numbers for dense vs SOL on 10Eros 6 s and 10 s on blx04, with broker job ids and the cause of the 0.99x.
+After checking it, record `ttp obligation receipt o93 "<evidence>" --milestone gap`; this satisfies only this milestone.
+
+### Obligation o93 milestone k1160-breakdown
+Due: 2026-11-27 12:30 PST. Required evidence: Per-call table from a device profile on exabox: compute, ring K/V transfer, mask pass, sync waits and the rest, summing to the unprofiled sparse call, with the fixed and per-kept parts.
+After checking it, record `ttp obligation receipt o93 "<evidence>" --milestone k1160-breakdown`; this satisfies only this milestone.
+
+### Obligation o93 milestone k1160-sizing
+Due: 2026-11-27 13:30 PST. Required evidence: Sized saving per call, per sparse step and per 10 s clip, with memory fit, for the sparse ring and for the head-parallel all-to-all layout, reported to the user's chat.
+After checking it, record `ttp obligation receipt o93 "<evidence>" --milestone k1160-sizing`; this satisfies only this milestone.
+
+### Obligation o93 milestone k1212-vsa-sizing
+Due: 2026-11-27 20:00 PST. Required evidence: the VSA sizing table (ms per call, per sparse step and per 10 s clip at 10% kept, memory fit, agent-days) beside the Sol, sparse ring and head-parallel rows, with a yes/no on beating Sol on TT, replied in the user's chat.
+After checking it, record `ttp obligation receipt o93 "<evidence>" --milestone k1212-vsa-sizing`; this satisfies only this milestone.
+
+
+## Update
+update (coordinator, 20:35 PST 11-27): task 912's K/Q wait split is in (root checkout commit 6a88a28fbca; its ANSWER write-up is in the t912 folder). On the real Sol mask on ltx-rt the wait is 1.064 ms a call = 0.014 before a core's first step + 0.250 at the first step of the 15 later ring iterations (the K stream starts only after the plan; ceiling 0.05-0.09 s a 10 s clip) + 0.768 in the other 347 steps (a head group's cores take each K/V piece in lock step; each chip's heaviest core still waits 0.50 ms a call; 0.18-0.27 s a clip, the same time as cut B2's row, counted there) + 0.006 Q + 0.027 the split's clock reads. Nothing waits on ring shard arrival (0.002 ms). Aim your per-head planning and exit tuning at the 0.77 ms lock-step wait and size every change against these numbers (ab-check). Also yours as owner of the K/Q wait row: put this split into the gap table's K/Q wait row and mark row D as dropped by the user (message id 1320; measured ceiling 0.005 s a clip) in the t879 gap notes, rebuild the page the way that folder's notes say, and commit with tp-commit. Ack with `ttp note "update: ..."`.
+
+## Update
+urgent: stop order from the user, message id 1371 (about 21:05 PST 11-27), user's words (verbatim): 'Ship, don't study.' 'Pause the VAE port, the missing-time search and further profiling tables unless they directly gate that goal.' 'run at most 4 workers, only on landing work.' Do now, in this order: (1) start no new device job, build or experiment; cancel only your own queued broker or Slurm jobs that have not started; (2) commit what you have (tracked tt-project files with tt-project/harness/bin/tp-commit; code on your branch); (3) hand off within 10 minutes as blocked with the reason 'paused by the user, message id 1371', listing each candidate commit, what it would save per 10 s clip (measured or estimated) and what is left before it could land. Exception: if you hold a commit that is finished, CPU-tested and needs only a review and one device check to land a measured saving on the served 4-step or 8-step path, name it first as 'ready to land'.
+
+## Update
+Paused by user msg #1371 ('Only work that lands in serving within a day counts.'): per-head planning is a measurement line with no landing ready, held until the user restarts study work. Start no new device job; a job already in blx04's queue ends at rank 3, behind every landing check.
+
+summary:
+Per-head-group planning is built and committed on the task branch (97d36a86b4a, base origin ltx-rt 006e48b30d3): each head group's unit tables are planned on the group's first core, the balance core only sends the group's unit costs; A/B switches select the old path and the exit slack. Host gtest of the new planner passes 4/4 (against the base header it does not compile: no member named 'leads_group'), the host build passed (rc 0, 21:40 PST 11-27), device-lint on the job script passed. The blx04 per-call A/B (5 arms x 3 rounds, 3-6 preemptable jobs of at most 600 s, about 30-38 box-minutes) is detached as chain926 and waits its turn in the FastH3 queue (rank 3, t914 first, at 21:55 PST); after926 then starts the 10 s clip A/B (2-5 jobs, about 12-50 box-minutes). No device number yet: nothing is on by default. Gap table: #912's K/Q wait split is in row wait-for-kq and row D is marked dropped (root commit d108a8ed586).
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it
+code route arm: claude (pin)

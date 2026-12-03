@@ -1,0 +1,18 @@
+#1031 Class fix (correction #1743, correction #1747): after a host reboot, urgent chains are checked and the chat told; a look's reference arm needs a parity record
+kind: harness   status: queued   tier: standard (task_add)
+start_why: held by the user's study pause (user msg #1371: at most 4 workers, only on landing work)
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+Class fix for correction #1743, correction #1747 (FastH3 harness; commit in the harness repo, no push).
+
+correction #1743 (20:17 PST 11-29): the device box was power-cycled by its broker at 20:08-20:12 PST. The urgent render's queued job was marked expired and its chain died. The coordinator did not check or tell the chat; the user's chat agent found it first. A status reply the coordinator had sent at 20:06 PST was held by the chat's one-hour status gap and never reached the user, and three wakes after the reboot got no batch at all.
+Fix to build: (a) a read-only check `bin/fasth3-reboot-chains`, run on the host-reboot event and by a command schedule every 5 minutes for an hour after one: for each open task with an `urgent:` line it prints one JSON line {text, severity, key} when the task's detached chain has no rc file and no live chain process, or its last broker job is expired; exit 1 if any. (b) A charter note 'After a host reboot': in the first wake after one, the coordinator runs the check, wakes each listed task (`wake_now`), and posts one line in the order's chat with PST times by `ttp urgent-reply` or a reply that carries `order`, so the status gap cannot hold it. (c) The chain template treats a job the broker expired across a reboot as no try (task 1026's worker did this by hand in its own chain on 11-29; move it into harness/templates/chain/chainlib.sh with a host test).
+
+correction #1747 (20:23 PST 11-29): the user found the dense arm itself broken ("the dense already looks horrible."). Every look had judged arms against our own device dense arm, by AI on stills; the dense arm was never compared with the torch reference pipeline or played back.
+Fix to build: (d) a read-only lint `bin/fasth3-parity-lint`, run by the daily review: one JSON line {text, severity, key} per open quality or landing spec whose reference arm (model, resolution, length, step count) has no parity record; exit 1 if any. A parity record is a file under /home/smarton/fasth3/private/ named in a small table bin/fasth3-parity-records.json: torch reference against device dense with the same starting noise, per-frame PSNR and a side-by-side clip, and its yes or no. (e) A charter note 'Reference arms': a look's bar is the torch reference or a parity-checked dense arm, the first look of a new model, length or step count includes playback of whole clips, and a verdict says who looked.
+
+Acceptance: both scripts exist with host tests, the two charter notes are in place, the daily review runs the lint, and `ttp task FastH3 relink-fix` links 1743 and 1747 to this task. Return the commit ids.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

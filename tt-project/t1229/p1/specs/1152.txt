@@ -1,0 +1,17 @@
+#1152 Harness: class fix for correction #2483: an arm labelled every-change-off is checked against its job record, layout-triggered speed defaults included
+kind: harness   status: queued   tier: standard (task_add)
+start_why: safety: the user's pause (user msg #1371: at most 4 workers, only on landing work); a harness class fix is no landing work, like tasks #1126, #1130, #1133 and #1134
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+correction #2483 (06:13 PST 12-02, a relayed order with the chat agent's context): our Sulphur 3 clips were told to the chat as rendered with our speed defaults disabled (replies of 04:50 and 05:19 PST 12-02), while their job records set only H3_SOL_ATTN=0 and MINIMAX_H3_LOWRES_STEPS=0. Every ComfyUI-layout H3 file also builds with four speed defaults that those two do not turn off (balanced matmul mode; LoFi on the to_qkv, feed-forward-up and ring-attention matmuls; off switches MINIMAX_H3_AGMM_MODE=accurate and MINIMAX_H3_QKV_MM_FIDELITY, MINIMAX_H3_FF_UP_MM_FIDELITY, MINIMAX_H3_SDPA_MM_FIDELITY at hifi2, read when the model is built). The user had asked on 12-01 whether our optimization attempts were disabled; for these files they were not, and the label stayed wrong for hours.
+Class: an arm is labelled as ours with every change off from the switches someone typed, not from what the build really ran; speed defaults that a file layout turns on are missed.
+Fix, in the harness repo (tt-project/harness; commit there, no push):
+1. bin/fasth3-arm-labels (read-only): for each clip row of an index.jsonl given as argument, compare the row's label (arm name, page caption) with the env in its job record. One JSON line {text, severity, key} per row whose label says every change off, defaults off or dense while the record lacks any of: H3_SOL_ATTN=0, MINIMAX_H3_LOWRES_STEPS=0, MINIMAX_H3_STEP_CACHE=0 where a step cache entry exists, and, for a ComfyUI-layout transformer file, the four off switches above; exit 1 if any. The list of switches lives in one table at the top of the script, with a comment on where each default is turned on.
+2. One line of worker-spec boilerplate in the coordinator's charter notes: every render spec says that each arm's switches are copied from the job record by script, layout-triggered speed defaults included, and that an arm called ours with every change off is checked with bin/fasth3-arm-labels before its clip is posted.
+3. A small test with two sample rows (one right, one missing the four).
+Acceptance: the script flags a sample row with only the first two switches on a ComfyUI-layout file and passes a row with them all set; `tp-commit --check` clean; the harness commit's sha in the hand-off.
+Notes: a harness task commits in the harness repo and publishes nothing on a code branch. It reads job records and index files only and starts no device job. This task is the class fix the Course check reads for correction #2483: never cancel it.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

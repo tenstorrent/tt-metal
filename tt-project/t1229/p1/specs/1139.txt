@@ -1,0 +1,13 @@
+#1139 harness: link correction #2377 (relayed order on the sulphur variants as stackable Eros and Mystic options, tagged a repeat of message 971) to its class fix
+kind: harness   status: queued   tier: light (task_add)
+start_why: safety: the user's pause (user msg #1371: ship, don't study; class-fix harness tasks wait for it)
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+no_push: harness record only.
+Context: the chat agent relayed a user order at about 01:00 PST 12-02 (correction #2377; the daemon tagged it a likely correction repeating message 971). It corrects no fact this project stated: it is a new order (are the sulphur variants fixed like HyperFlow; Mystic and Eros as stackable options on base H3; is the sulphur model correct). The coordinator applied it in full in the turn it was handled: the order was recorded, tasks 1123 and 1125 were restarted, a question task was added and the Restrictions exception was sent. Its class, a relayed order to be applied in full the turn it arrives, is covered by the standing memory entry on relayed orders against the record.
+Do: 1. Check that the entry exists: `tt-project/harness/bin/ttp memory FastH3 --search "relayed orders"`. 2. Run `tt-project/harness/bin/ttp task FastH3 relink-fix 2377 <this task's id> --why "correction #2377 is a relayed new order applied in full the turn it was handled; its class fix is the standing memory entry on relayed orders against the record"`. 3. Return the command's output line.
+Acceptance: the Course check no longer lists correction #2377 as lacking a class fix. Never cancel this task: its cite of correction #2377 is what holds the 'recurring mistake' line off.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

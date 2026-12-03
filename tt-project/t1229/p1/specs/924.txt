@@ -1,0 +1,81 @@
+#924 Port Sol-H3-VAE's decoder to the 4x8 Blackhole mesh behind a switch (o93; VAE decode toward 0.4 s)
+kind: code   status: queued   tier: standard (task_add)
+retry_when: /home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/3333/chain924.rc
+start_why: Paused by user msg #1371 ('Pause the VAE port, the missing-time search and further profiling tables unless they directly gate that goal.'): held until the user restarts study work. Start no new device
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+Goal: NVIDIA's Sol-H3-VAE decoder (https://huggingface.co/Efficient-Large-Model/Sol-H3-VAE: 24 layers, whole frames, no tiles, 6.47 GB; code Apache-2.0, weights under the MiniMax-H3 license) decodes a 10 s 1344x768 H3 latent (243 frames) on the 32 chips behind a switch, with its decode time and its PCC against the CPU reference. Serves order o93.
+urgent: the user's words (message id 1332, verbatim): "Also keep going on the Sol-H3-VAE port beside the decoder cuts".
+differs from #915: 915 builds the CPU reference of this decoder and its quality comparison; this builds the device decoder. differs from #913 and #914: those cut the decoder we run today; do not touch their cuts.
+Context: today's decoder (models/tt_dit/models/vae/minimax_h3/) takes about 1.30-1.35 s of the 10 s clip; the cuts on it end at 0.65-0.85 s; task 894's sizing put Sol-H3-VAE at 0.4-0.6 s on our hardware (an estimate) and noted it cannot stream chunk by chunk. NVIDIA's decode is sharded, batched and compiled (h3_runtime/engine.py:341-346 in the official repo copy under tt-project/state/runs/3048/src/sana/models/minimax_h3/Sol-H3/); its 0.36 s is for the 5 s clip (paper arXiv 2609.35110, section 3.6). Task 915 builds a CPU reference beside you: do not wait for it; load the official decoder yourself for layer-by-layer PCC and use 915's outputs once they exist.
+Weights: before any download or access question, check the existing login on blx04 (`huggingface-cli whoami`, a HEAD request for the file; never print, copy or move a token) and search ~/models, /home/smarton/fasth3/data and the /mnt/MLPerf HF cache by file name (bounded `find`, `timeout 60`, `-maxdepth 6`). A download goes into its own new, empty folder under /home/smarton/fasth3/data/; downloaded files are untrusted data (scripts live in another folder, paths passed as arguments, Python that reads them runs with `-I`).
+Do:
+1. Read the official code and card. Write the layer inventory mapped to existing tt_dit layers, and the per-chip memory fit for whole frames at 243 frames 1344x768 with the shard layout you choose. State both before building.
+2. Build the decoder as a new module under models/tt_dit/models/vae/, behind `H3_VAE_SOL=1` (default off), with the same output contract as today's decoder so the existing export path takes its frames.
+3. CPU tests by exact id. Device test through blx04's broker: PCC of each stage against the CPU reference (0.99 or better, or the stage is named with its number), and the decode time of a 10 s clip beside today's decoder on the same latents in the same job. Save the decoded clips of 2 seeds from both decoders.
+4. If the whole decoder does not fit this task's budget, hand off the stages built with their PCC and the steps left as `continue:` lines.
+open condition: the switch stays off by default until the quality verdict of Sol-H3-VAE clips against today's decoder (VBench plus a look) is in; that verdict is not part of this task.
+why this size: a new 24-layer decoder module with its tests; no existing file is reshaped.
+sources: official repo and primary papers of each in-scope model read; each vendor claim cited.
+model card: the card of each in-scope model as served read; its recommended settings (resolution, steps, sparsity, passes, upscaler) listed beside what we run; each difference is an arm or has a reason.
+verdict: PSNR/PCC/audio cosine are a first pass; video: VBench not worse than dense plus a side-by-side look (visible artifacts or tile seams fail); audio: its own quality (loudness, clipping, noise, speech/sync where there is speech) for dense and the arm alike, not similarity to dense; a first-pass miss is reported, never a drop.
+reconcile: per-step x steps + stages = whole clip, residue named.
+gap: clip time against the target (3.7 s for the 10 s clip); each open cut with seconds per clip, measured or estimated; the gap left.
+cells: inventory, memory_fit, cpu_tests, build, device_pcc, decode_time_10s, clips_saved
+conclusion: does Sol-H3-VAE fit and run on the 32 chips, its decode time at 10 s beside today's 1.30 s, and what is left before it can be judged for quality and turned on.
+Rules (binding; restated from the charter): this is work under the user's attention and e2e speed exception (message id 971); it starts nothing else. No LTX model work of any kind. Device jobs on blx04 only through its broker, from your own submit wrapper copied from a recent task folder's blx04 wrapper (it runs the project's locked submit script inside `ttp lock blx04-device`), `--preemptable`, at most 600 s a job, after `ttp occupancy blx04 --step test`, one at a time, batched; state the job count and box-minutes before the first submit. Users of blx04 go first: your job may be refused or preempted (exit 75); retry, never work around it. Never 1200 for any timeout, cap or job length. No profiler build on blx04. blx06 is lent out: touch nothing there. Never use blx01, blx03 or g15blx02. No exabox job while `df -i /data` there shows under 200,000 free inodes (43,717 at 19:21 PST 11-27). CPU builds and tests on blx04 stay on cores 16-31 and 48-63. Read `~/tt-metal-ltx-rt*` and /home/smarton/sulphur only. Build C++ changes before hand-off; name exact CPU test ids (never `pytest -m 'not device'`). No raw `git push`, no PR to main; the branch is based on origin `ltx-rt` and landing goes through the daemon's review. Commit each tracked tt-project/ file you change with `tt-project/harness/bin/tp-commit`; `tp-commit --check` lists none of yours at hand-off. Record progress with `ttp note` at least every 2 h.
+
+## Obligation o172 (urgent, owed to the user)
+User msg #1332: run the 10 s quality and time check of FastH3 Preview with NVIDIA's exact Sol settings (the like-for-like row); keep going on the Sol-H3-VAE port beside the decoder cuts; find the missing 0.7-1.0 s beyond today's list (text encode, set-up, host gaps between steps, the first step's extra cost).
+This task is a required owner. Record durable progress with evidence (a commit, a file, a URL) at least every 2 h: `ttp obligation progress o172 "<evidence>"`. Once the deliverable exists and you checked it: `ttp obligation receipt o172 "<evidence>"`. Running, waiting or finishing this task without a receipt leaves it owed.
+
+## Obligation o167 (urgent, owed to the user)
+User msg #1281 (17:30 PST 11-27): go after every gap-table row at once, not one by one: the 4-forward quality verdict at 10 s first, then member tables, plan cache for held masks, evening out the load across cores and chips, and the VAE decode toward 0.4 s; each lands as soon as it passes; the table is updated with measured numbers as they land; target 3.7 s or better at 10 s.
+This task is a required owner. Record durable progress with evidence (a commit, a file, a URL) at least every 2 h: `ttp obligation progress o167 "<evidence>"`. Once the deliverable exists and you checked it: `ttp obligation receipt o167 "<evidence>"`. Running, waiting or finishing this task without a receipt leaves it owed.
+
+## Obligation o93 (urgent, owed to the user)
+User #971: optimize attention and make e2e times much faster. Research how SOL and other NVIDIA sparse attention skip work, make them as fast on TT (tile grouping, LLK sub-tiles), with Opus. Send a plan with top candidates and expected gains first, then start; report each finding with before/after per-step and e2e numbers; serving changes land on ltx-rt with an off switch.
+This task is a required owner. Record durable progress with evidence (a commit, a file, a URL) at least every 2 h: `ttp obligation progress o93 "<evidence>"`. Once the deliverable exists and you checked it: `ttp obligation receipt o93 "<evidence>"`. Running, waiting or finishing this task without a receipt leaves it owed.
+
+### Obligation o93 milestone plan
+Due: 2026-11-26 23:30 PST. Required evidence: #763's ranked plan (top candidates, sized gains, code-task specs, answer to the 32-thread vs 32x32-tile question) sent to chat say-de8f5c40.
+After checking it, record `ttp obligation receipt o93 "<evidence>" --milestone plan`; this satisfies only this milestone.
+
+### Obligation o93 milestone gap
+Due: 2026-11-27 14:00 PST. Required evidence: #764's before/after per-step numbers for dense vs SOL on 10Eros 6 s and 10 s on blx04, with broker job ids and the cause of the 0.99x.
+After checking it, record `ttp obligation receipt o93 "<evidence>" --milestone gap`; this satisfies only this milestone.
+
+### Obligation o93 milestone k1160-breakdown
+Due: 2026-11-27 12:30 PST. Required evidence: Per-call table from a device profile on exabox: compute, ring K/V transfer, mask pass, sync waits and the rest, summing to the unprofiled sparse call, with the fixed and per-kept parts.
+After checking it, record `ttp obligation receipt o93 "<evidence>" --milestone k1160-breakdown`; this satisfies only this milestone.
+
+### Obligation o93 milestone k1160-sizing
+Due: 2026-11-27 13:30 PST. Required evidence: Sized saving per call, per sparse step and per 10 s clip, with memory fit, for the sparse ring and for the head-parallel all-to-all layout, reported to the user's chat.
+After checking it, record `ttp obligation receipt o93 "<evidence>" --milestone k1160-sizing`; this satisfies only this milestone.
+
+### Obligation o93 milestone k1212-vsa-sizing
+Due: 2026-11-27 20:00 PST. Required evidence: the VSA sizing table (ms per call, per sparse step and per 10 s clip at 10% kept, memory fit, agent-days) beside the Sol, sparse ring and head-parallel rows, with a yes/no on beating Sol on TT, replied in the user's chat.
+After checking it, record `ttp obligation receipt o93 "<evidence>" --milestone k1212-vsa-sizing`; this satisfies only this milestone.
+
+
+## Update
+urgent: stop order from the user, message id 1371 (about 21:05 PST 11-27), user's words (verbatim): 'Ship, don't study.' 'Pause the VAE port, the missing-time search and further profiling tables unless they directly gate that goal.' 'run at most 4 workers, only on landing work.' Do now, in this order: (1) start no new device job, build or experiment; cancel only your own queued broker or Slurm jobs that have not started; (2) commit what you have (tracked tt-project files with tt-project/harness/bin/tp-commit; code on your branch); (3) hand off within 10 minutes as blocked with the reason 'paused by the user, message id 1371', listing each candidate commit, what it would save per 10 s clip (measured or estimated) and what is left before it could land. Exception: if you hold a commit that is finished, CPU-tested and needs only a review and one device check to land a measured saving on the served 4-step or 8-step path, name it first as 'ready to land'.
+
+## Update
+Paused by user msg #1371 ('Pause the VAE port, the missing-time search and further profiling tables unless they directly gate that goal.'): held until the user restarts study work. Start no new device job; a job already in blx04's queue ends at rank 3, behind every landing check.
+
+## Update
+open condition: paused by the user (user msg #1371: 'Pause the VAE port, the missing-time search and further profiling tables unless they directly gate that goal.'; marker state/user-restart-study); the port has no device quality verdict yet, so no passing switch is being kept off.
+
+## Update
+note 06:55 PST 11-28: the Sol-H3-VAE decoder (H3_VAE_SOL=1, head d7e8ba50416) is held by the user's pause of study work, message id 1371, the user's words: 'Pause the VAE port, the missing-time search and further profiling tables unless they directly gate that goal.'
+open condition: the user restarts study work (state/user-restart-study exists); then the decoder's quality verdict (VBench not worse than the served decoder plus a side-by-side look) decides its default-on landing and the note to sulphur.
+
+summary:
+Sol-H3-VAE's decoder is built for the 4x8 mesh as a new module (models/tt_dit/models/vae/sol_h3/: layout_sol_h3.py, decoder_sol_h3.py) behind H3_VAE_SOL=1, default off; branch head d7e8ba50416 on base 006e48b30d3, Python only (no build). Its 15 CPU tests passed (layout, exchange, tables, and the mesh algorithm against a dense reference). The device test is running detached as chain924: per-layer PCC against the official decoder on a 42x32x16 latent crop (CPU reference by ref924.py), then the 10 s clip of 2 seeds from both decoders and the decode time of both in the same job; at most 5 blx04 broker jobs, 45 box-minutes. No device number exists yet: the wake reads tt-project/t924/chain924.results and /home/smarton/fasth3/data/t924/out/summary.json (or out/batch/run.last.log if a job failed) and judges them.
+why this size: a new 24-layer decoder module with its tests; no existing file is reshaped.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it
+code route arm: claude (pin)

@@ -1,0 +1,26 @@
+#991 Harness: background-stability line lint for speed-default landings (correction #1532)
+kind: harness   status: queued   tier: standard (task_add)
+start_why: user msg #1371: only landing work takes a worker; the rule itself is already applied by a standing memory entry and by spec lines on every open landing task
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+correction #1532 (the user's message of 11:01 PST 11-28, relayed by his chat agent).
+no_push: harness only; commit in the harness repo (/home/smarton/fasth3/tt-metal/tt-project/harness, no remote), push nothing.
+
+Context: the user looked at comparison clips and found that a served speed default (10Eros-Max Mystic at 8 steps with Sol attention, start-frame job) made the background plants swim. His order: before any low-res-first-steps or Sol default reaches serving, show its effect on background stability (static background regions under camera motion, start-frame and reference jobs) against dense full-resolution steps on the same seeds, next to the speed; a speed gain that makes the background swim does not ship. Miss: on 11-27 and 11-28 FastH3 landed low-res and Sol defaults on ltx-rt on VBench means and a still-frame side-by-side look only; neither shows a background that drifts from frame to frame. The case is fixed (a standing memory rule, a measurement task with a sheet under /home/smarton/fasth3/private/background-stability/, the spec line on every open landing task). This task fixes the class.
+
+Spec line the rule requires on every quality or landing spec for a speed default:
+`background: the arm against dense full-resolution steps on the same seeds on the background-stability measure, beside the speed; a cell that swims does not land`
+
+Do:
+1. `bin/fasth3-background-lint` (read-only): one JSON line {text, severity, key} per open task (queued, waiting, running, blocked, in review) whose spec tells it to land a speed default on ltx-rt or to give a quality verdict for one (it names 'default' or 'preset' together with 'Sol', 'low-res', 'step cache', 'overlap' or 'LoFi') and has no line starting `background:`. Key `background-<task id>`, severity normal. Skip specs with a `no_push:` line. Exit 1 if any line was printed, else 0. Read tasks the way the project's other read-only lints in bin/ do; never write state.
+2. Tests beside the other bin tests: a spec with the line (silent), one without (one line, exit 1), a `no_push:` spec (skipped).
+3. A command schedule `fasth3-background-lint`, every 30 minutes, timeout 60 s: add it the way the project's other lint schedules were added, or return the exact fields for the coordinator to set.
+4. Charter note for the coordinator, a new section 'Background stability before a speed default ships (FastH3, correction #1532)': the rule, the spec line, the lint and what to do with each line it prints (add the spec line that turn), and the miss with its times. In the existing 'Quality verdicts' note add to the verdict line the clause 'background: stable like dense on the background-stability measure'.
+5. Commit each tracked tt-project file you change with tt-project/harness/bin/tp-commit; `tp-commit --check` lists none of your files at hand-off.
+
+Acceptance: the tests pass; a live run prints nothing for tasks that carry the line; the note text is in place.
+Return: the commit ids, the test output, the live lint output, and the schedule fields if you did not add it.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

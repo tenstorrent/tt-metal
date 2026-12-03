@@ -1,0 +1,24 @@
+#1144 Harness: FastH3's blx04 disk gate must not pass when its size scan times out (keep the last good figure)
+kind: harness   status: queued   tier: standard (task_add)
+start_why: safety: the user's pause (user msg #1371: at most 4 workers, only on landing work). A harness fix no landing needs tonight: the data folder was at 964 G of the 1150 G line at 02:41 PST and the 30-minu
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+Goal: tt-project/harness/bin/fasth3-blx04-disk is FastH3's own disk gate on every device submit path of the project host (exit 75 when /home has under 300 G free or the folder /home/smarton/fasth3/data is over 1150 G). Today it passes when it cannot measure: it runs `timeout 120 du -sxBG /home/smarton/fasth3/data`; on a cold cache the scan does not finish in 120 s (seen twice on 2026-12-02 at about 02:15 PST by the clean-up task #1141, run 4132), the figure is then empty and the script exits 0, so the 1150 G line is not enforced. Warm, the scan took 23 s at 964 G.
+Fix, the smallest that works (ponytail lens: no new schedule unless the figure cannot be kept fresh otherwise):
+1. Store the last good figure with its time in a state file under tt-project/state/.
+2. When the scan times out, use the stored figure: exit 75 if it is over the line, else pass and print the figure and its age.
+3. When there is no stored figure at all: pass with a printed warning line and start one scan with no short limit through `ttp detach` that stores the figure. Never fail closed for hours: urgent device work goes through this gate.
+4. Print the figure on every pass, so tasks can quote it.
+5. Read what the schedule `fasth3-data-warn` measures, so both use one figure where that is simple.
+6. A test that uses FASTH3_DISK_DATA_GB and a faked timeout.
+Acceptance: the test passes; a faked timeout with a stored figure over the line exits 75; with one under the line exits 0 and prints figure and age; with no stored figure exits 0 with the warning; the 300 G and 1150 G lines are unchanged.
+Rules: no device job, no model run, never delete data. Do not run `du` on the data folder more than once by hand (cold it takes minutes). Commit in tt-project/harness (its own git repo, no push, no remote). Commit each tracked tt-project/ file changed in the project root with tt-project/harness/bin/tp-commit, and `tp-commit --check` lists none of yours at hand-off.
+Context: follow-up 9564 of task #1141. Return: the commit, the test's output and one line on what the gate now does on a timed-out scan.
+conclusion: one line saying what the gate does on a timed-out scan, with the test that shows it.
+
+## Update
+Added 14:05 PST 12-02 by the coordinator (held with the rest of this task): the watcher script `fasth3-data-warn` still says in its text that the disk check refuses over 1150 G in the data folder. The line is 1300 G since harness commit 7143bc02. Change that text to 1300 together with any test that pins it, in the same harness commit (no push).
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

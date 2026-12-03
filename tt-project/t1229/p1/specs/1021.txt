@@ -1,0 +1,19 @@
+#1021 Harness: reference arm proved dense in quality specs (correction #1656)
+kind: harness   status: queued   tier: standard (task_add)
+start_why: held by the user's study pause (user msg #1371: 'Ship, don't study'): a harness class fix that no landing needs today; task 1020's spec already carries the rule for the open case
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+Goal: the class fix for correction #1656.
+Miss: on 11-29 task 1006's comparison for the 10Eros-Max v1.0 Turbo 10 s text low-res default called its reference arm 'low-res off, full resolution', but that arm still ran Sol on its last forward (1.25 s against 1.78 s dense). The 03:29 PST chat post then gave the background number only against the previous default (1.06x), not against dense full-resolution steps (1.30x). The user's rule (message id 1532) names dense full-resolution steps as the reference. Message id 1656 (03:52 PST 11-29), user's words (verbatim): 'Make the reference arm truly dense and full resolution this time.'
+Do:
+1. Add to the project's worker rules and coordinator notes (where the required spec lines are listed): every quality or landing spec that compares an arm against dense carries the line `reference: each switch that sets it listed (H3_SOL_ATTN=0, MINIMAX_H3_LOWRES_STEPS=0, MINIMAX_H3_STEP_CACHE=0 as they apply); proved dense and full resolution from the job log per clip (no sparse forward, no low-res stage, no cached step) before any number is reported`. A hand-off table names for each arm the switches set and the seconds of each forward. A chat line 'against dense' is written only from such a table.
+2. Add a read-only lint, bin/fasth3-reference-lint, run by the daily review like the other FastH3 lints: one JSON line {text, severity, key} per open task spec that orders a quality comparison against dense or full resolution (it says 'against dense' or 'dense full-resolution', or has a 'background:' line) and lacks the `reference:` line; exit 1 if any. Add a host test for it beside the other lint tests.
+3. If the correction's record does not already name this task as its fix, run `ttp task FastH3 relink-fix 1656 <this task id> --why "reference-arm rule and lint"`.
+Acceptance: the lint flags a sample spec without the line and passes one with it; its test passes; the rule text is in the notes; `tp-commit --check` lists none of yours.
+Delivery: commit in the harness repo (tt-project/harness; no remote push). Commit each tracked tt-project/ file changed in the project root with tt-project/harness/bin/tp-commit, and `tp-commit --check` lists none of yours at hand-off. This task opens and changes no PR, runs no device job and takes no measurement.
+Return: the commit, the lint's output on today's open specs and the list of specs it flags.
+Context: FastH3 runs under 'Ship, don't study' (message id 1371), so this task waits for the user's restart of study work. Do not cancel it: its cite of correction #1656 is what the course check reads.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

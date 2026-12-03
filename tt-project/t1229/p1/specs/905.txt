@@ -1,0 +1,77 @@
+#905 Sparse ring attention: check the load model on a device, then deal a head's work evenly per K/V piece (cut B2; o93)
+kind: code   status: queued   tier: standard (task_add)
+start_why: Study row paused by user msg #1371 ('Only work that lands in serving within a day counts.'); held on the user's marker.
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+Goal: say from a device whether evening the load across cores and chips shortens the sparse ring attention call and, if it does, build the per-piece deal (B2), measure it and land it on ltx-rt. Serves o93 (message id 971: "optimize attention and make e2e times much faster") and message id 1281.
+urgent: the user ordered every gap-table row at once (message id 1281, 17:30 PST 11-27).
+differs from #874: task 874 sized B2 on a CPU time model only and shelved it pending one device timing job; this task runs that device job and builds B2. Go/no-go on record (17:50 PST 11-27): go, because the user named this row; the stop check is step 3.
+
+Context:
+- User's words (message id 1281, verbatim): "Re #1280 gap table: go after every row at once, not one by one: the 4-forward quality verdict at 10 s first (biggest cut, 5.7 s), then member tables once a call, plan cache for held masks, evening out the load across cores and chips, and the VAE decode toward 0.4 s. Each lands as soon as it passes, and the table is updated with measured numbers as they land. Target 3.7 s or better at 10 s."
+- Target: NVIDIA's 3.7 s for the 10 s 1344x768 10Eros-Max clip (8 B300 GPUs; Sol attention, 4 forwards). Ours on ltx-rt: 13.15 s with Sol at 8 forwards, 7.50 s at 4 forwards, 6.13 s with low-res first steps. Gap table: /home/smarton/fasth3/private/gap-table/index.html.
+- Known (task 874, done; tt-project/t874/MESSAGE.md and the model code beside it; result tt-project/state/runs/3240/result.json): a Python port of the balance plan plus a fitted time model reproduces the device profile on mask Sol step 5 layer 24 (chain end times r 0.974; last core of the slowest chip 11.77 ms predicted, 11.80 measured). In that profile a chip's last core ends 1.05 ms after its mean core and the slowest chip 0.63 ms after the mean chip (breakdown: tt-project/t872/ANSWER.md; ceiling of the row 0.67 s per 10 s clip).
+  - B1 (a step-aware unit cost in today's planner) saves nothing: -0.49 ms a call mean over 10 masks. A head's one-head cores run in lock step on one K/V stream, so evening totals does not help. Do not rebuild it.
+  - B2 (deal a head's units evenly per K/V piece, lock-step aware): modelled 0.26 ms a call median, 0.76 mean (0.10-0.31 s per 10 s clip at 8 forwards), bound 0.97. Most of the mean comes from one mask the model was never checked on: step 1 layer 0, predicted 16.8 ms a call.
+  - B3 (less load on two-head cores): bound 0.08 ms a call. Not worth building.
+  alternatives sized: B1, B3, C, C2 in tt-project/t874/MESSAGE.md.
+- Chain cost so far: tasks 840, 872 and 874 (874 alone $31.83).
+- Base: start now, do not wait for task 871. Base your branch on the head of branch ttp/t871-land-main-s-66705-faster-pooled-entry-bi (ee405fbbaf9 = ltx-rt 98bac7b10f3 + main's #66705 + the row-max cut) and rebase onto origin/ltx-rt before hand-off. Two other tasks edit the same op in parallel (member-table build in `step_pieces`; plan cache): keep your change local to the balance planner.
+
+Steps:
+1. Now, one batched blx04 broker job: unprofiled call time of masks /home/smarton/fasth3/data/t764/masks/f243/mask_sol_step1_layer0.npz, mask_sol_step1_layer48.npz and mask_sol_step5_layer24.npz on the current kernel, 60 replays each (method as task 873's job 897, named in tt-project/state/runs/3246/result.json). The model predicts 16.8, 12.8 and 11.76 ms.
+2. While that job waits: design B2 in the balance planner (the balance plan header and the balance dataflow kernel; find them with `git grep -ln balance -- ttnn/cpp/ttnn/operations/transformer/sdpa`) and run it through task 874's model on its 10 masks.
+3. Stop check before building further: if the device times are within 10% of the model and B2's modelled saving on these masks is under 0.2 ms a call (0.08 s per 10 s clip), stop and report the numbers as a proposal; the user decides whether the row is dropped, you do not close it. Otherwise build B2, CPU build, device-free tests by exact id, and one batched blx04 job old against new on the 3 masks plus an output compare (the attention output must stay bit-identical: the deal only changes which core computes a unit).
+4. If it saves 0.2 ms a call or more: one standard 10 s 10Eros-Max clip with H3_SOL_ATTN=1 before and after (same seed), then hand off for review and landing, on by default.
+
+cells: model-s1l0, model-s1l48, model-s5l24, b2-ab, b2-identical, b2-e2e-10s
+reconcile: per-step x steps + stages = whole clip, residue named
+ab-check: each bucket beside the earlier A/B of the same stage (task, saving per step); profiler overhead a bucket; a gap is reconciled or named
+gap: clip time against the target (3.7 s for the 10 s clip); each open cut with seconds per clip, measured or estimated; the gap left
+
+Rules (binding): device jobs only through blx04's broker, after `ttp occupancy blx04 --step test`, one at a time, `--preemptable`, batched (one model load, all arms and repetitions), at most 600 s a job; never a 1200 s timeout, a 20 min job or any other 1200 setting; users go first on blx04 and a preempted job is resubmitted; no profiler build on blx04. Exabox has no free node of ours tonight (all three are in other users' jobs): queue nothing there and never preempt or touch another user's job. Never blx06, blx01, blx03 or g15blx02. No LTX model work. Name exact CPU test ids, never `pytest -m 'not device'`. Read-only on ~/tt-metal-ltx-rt* and /home/smarton/sulphur. No raw git push and no PR to main: the daemon's review lands the change on ltx-rt with `ttp push` after one standard e2e on the exact landing head. CPU work on cores 16-23 through fasth3-cpu. Commit each tracked tt-project file you change with tt-project/harness/bin/tp-commit; `tp-commit --check` lists none of yours at hand-off. Record progress with `ttp note` at least every 2 h.
+
+Return: measured against predicted ms a call for the 3 masks; B2's modelled and measured saving per call, per sparse step and per 10 s clip at 8 and at 4 forwards; the identical-output result; the e2e pair; the head; the row's measured number for the gap table.
+conclusion: whether evening the load is worth landing, with measured seconds per clip, or the numbers behind a proposal to stop.
+
+## Obligation o167 (urgent, owed to the user)
+User msg #1281 (17:30 PST 11-27): go after every gap-table row at once, not one by one: the 4-forward quality verdict at 10 s first, then member tables, plan cache for held masks, evening out the load across cores and chips, and the VAE decode toward 0.4 s; each lands as soon as it passes; the table is updated with measured numbers as they land; target 3.7 s or better at 10 s.
+This task is a required owner. Record durable progress with evidence (a commit, a file, a URL) at least every 2 h: `ttp obligation progress o167 "<evidence>"`. Once the deliverable exists and you checked it: `ttp obligation receipt o167 "<evidence>"`. Running, waiting or finishing this task without a receipt leaves it owed.
+
+## Obligation o93 (urgent, owed to the user)
+User #971: optimize attention and make e2e times much faster. Research how SOL and other NVIDIA sparse attention skip work, make them as fast on TT (tile grouping, LLK sub-tiles), with Opus. Send a plan with top candidates and expected gains first, then start; report each finding with before/after per-step and e2e numbers; serving changes land on ltx-rt with an off switch.
+This task is a required owner. Record durable progress with evidence (a commit, a file, a URL) at least every 2 h: `ttp obligation progress o93 "<evidence>"`. Once the deliverable exists and you checked it: `ttp obligation receipt o93 "<evidence>"`. Running, waiting or finishing this task without a receipt leaves it owed.
+
+### Obligation o93 milestone plan
+Due: 2026-11-26 23:30 PST. Required evidence: #763's ranked plan (top candidates, sized gains, code-task specs, answer to the 32-thread vs 32x32-tile question) sent to chat say-de8f5c40.
+After checking it, record `ttp obligation receipt o93 "<evidence>" --milestone plan`; this satisfies only this milestone.
+
+### Obligation o93 milestone gap
+Due: 2026-11-27 14:00 PST. Required evidence: #764's before/after per-step numbers for dense vs SOL on 10Eros 6 s and 10 s on blx04, with broker job ids and the cause of the 0.99x.
+After checking it, record `ttp obligation receipt o93 "<evidence>" --milestone gap`; this satisfies only this milestone.
+
+### Obligation o93 milestone k1160-breakdown
+Due: 2026-11-27 12:30 PST. Required evidence: Per-call table from a device profile on exabox: compute, ring K/V transfer, mask pass, sync waits and the rest, summing to the unprofiled sparse call, with the fixed and per-kept parts.
+After checking it, record `ttp obligation receipt o93 "<evidence>" --milestone k1160-breakdown`; this satisfies only this milestone.
+
+### Obligation o93 milestone k1160-sizing
+Due: 2026-11-27 13:30 PST. Required evidence: Sized saving per call, per sparse step and per 10 s clip, with memory fit, for the sparse ring and for the head-parallel all-to-all layout, reported to the user's chat.
+After checking it, record `ttp obligation receipt o93 "<evidence>" --milestone k1160-sizing`; this satisfies only this milestone.
+
+### Obligation o93 milestone k1212-vsa-sizing
+Due: 2026-11-27 20:00 PST. Required evidence: the VSA sizing table (ms per call, per sparse step and per 10 s clip at 10% kept, memory fit, agent-days) beside the Sol, sparse ring and head-parallel rows, with a yes/no on beating Sol on TT, replied in the user's chat.
+After checking it, record `ttp obligation receipt o93 "<evidence>" --milestone k1212-vsa-sizing`; this satisfies only this milestone.
+
+
+## Update
+urgent: stop order from the user, message id 1371 (about 21:05 PST 11-27), user's words (verbatim): 'Ship, don't study.' 'Pause the VAE port, the missing-time search and further profiling tables unless they directly gate that goal.' 'run at most 4 workers, only on landing work.' This kernel experiment (K/Q wait, core and chip load) is paused. Do now, in this order: (1) start no new device job, build or experiment; cancel only your own queued broker or Slurm jobs that have not started; (2) commit what you have (tracked tt-project files with tt-project/harness/bin/tp-commit; code on your branch); (3) hand off within 10 minutes as blocked with the reason 'paused by the user, message id 1371', listing each candidate commit, what it would save per 10 s clip (measured or estimated) and what is left before it could land. Exception: if you hold a commit that is finished, CPU-tested and needs only a review and one device check to land a measured saving on the served 4-step or 8-step path, name it first as 'ready to land'.
+
+## Update
+Study row paused by user msg #1371 ('Only work that lands in serving within a day counts.'); held on the user's marker.
+
+summary:
+What it has: the device is within 2-4% of the model on its own kernels (15.90, 12.01 and 11.76 ms a call measured against 16.43, 12.52 and 11.50 modelled); the per-piece deal (B2) models at about 0.05 s a 10 s clip under the 3-dense-step preset, with #912's K/Q wait (0.18-0.27 s) counted once in that row. Model: tt-project/t900/b2model905.py. No code.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

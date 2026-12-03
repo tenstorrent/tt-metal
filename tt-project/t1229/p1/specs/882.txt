@@ -1,0 +1,21 @@
+#882 Trim the worker prompt to within 1.5x of its template (39 KB against 24 KB)
+kind: harness   status: queued   tier: standard (task_add)
+start_why: user msg #1371: 'run at most 4 workers, only on landing work'; a harness chore no landing needs waits for the user's word, not a clock
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+The project's worker prompt (harness/prompts/worker.md) is 39 KB, 1.64x the template's 24 KB; the limit is 1.5x (36 KB). Trim it under 36 KB without losing a rule: (1) drop FastH3 sections that restate what the template or a standing memory entry already says, leaving a one-line pointer; (2) merge sections on the same topic (exabox jobs, scoring, A/B timing, verdict lines); (3) keep every rule that cites a user message or a correction, with its cite and the user's quoted words verbatim; (4) keep every required spec line (reconcile, ab-check, verdict, gap, sources, model card) word for word. Commit in the harness repo (no push). Return: sizes before and after, the list of what moved or merged, and any rule you could not shorten with the reason.
+
+## Update
+Added 14:05 PST 12-02 by the coordinator. The same pause holds these parts (message id 1371: only landing work takes a worker); nothing here starts earlier. Three more parts. Each hands back exact texts for the coordinator to apply; a worker changes neither the charter nor memory.
+(A) Limit cites. Run `tt-project/harness/bin/fasth3-limit-cites` once (read-only). Daily review run 4081 (tt-project/state/runs/4081/result.json) listed six lines; the 1150 G data-folder decision was retired on 12-02, so five may be left: the charter Policies line 'Notify the user only for decisions, reviews, merges, funds and outages.'; the charter Resources line on the old data location that ends 'large data goes only where the Restrictions allow.'; the charter Resources line 'LTX code: the tt-metal ltx-rt branch ... (read-only for us; hands off).'; the memory decision 'Export rule' of 01:45 PST 12-01; the memory fact 'Mystic serving moves to the 0.25 fuse'. For each line the script prints, run `ttp said <its topic words> --all-projects` and hand back: the item's exact text (for `quote`, or the memory entry's exact bracketed name), and either that text with the user's message id and words added, or the proposal to drop the limit with the reason.
+(B) Pinned memory. Workers see 5 of the 26 entries meant for them (pinned for workers 14,217 of 3,866 chars); the coordinator's pinned entries take 11,419 of 12,000 chars. List each pinned entry (exact bracketed name, audience, chars) and hand back merged or shortened replacement texts with the names each replaces, sized to fit both budgets: same kind, a standing entry stays standing, every quoted user sentence kept word for word, no rule dropped or loosened.
+(C) Charter size. If the charter is over its size limit, hand back per item the exact text and a shorter one that drops or loosens no rule; Restrictions items are only merged word for word.
+Return the three lists in the hand-off as text ready for `charter_update` (`quote`, `text`) and `memory_add` (`supersedes`).
+conclusion: the three lists, with what was found for each cite.
+
+## Update
+Prep list addition (daily review, run 4372): the limit-cites lint lists charter lines 13, 22 and 32 and the memory entries decision-export-rule-coordinator-decision-01-45-pst-12-01 and fact-mystic-serving-moves-to-the-0-25-fuse-decided-by. For each: draft the user-message cite it needs, or the text with the limit taken out. Drafts only; the coordinator applies them.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

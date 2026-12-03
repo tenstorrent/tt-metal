@@ -1,0 +1,18 @@
+#1038 Class fix for correction #1795: a measure is compared only between like clips (pixel size, export encode), and a relayed retraction reaches specs, memory and chat in the same turn
+kind: harness   status: queued   tier: standard (task_add)
+start_why: held by the user's study pause (user msg #1371: only landing work runs)
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+correction #1795 (22:33 PST 11-29, the chat agent's message): the 768x768 shimmer result it had relayed at 21:27 PST was a measuring artifact (shimmer.py's band is in pixels, so clips of different pixel sizes do not compare). The coordinator had repeated those numbers as a yardstick beside our own 1344x768 rows, in a chat reply, a memory decision and the specs of tasks 1029, 1030 and 1033. Task 1030 found a second trap of the same class that night: the export encode alone moves the number (one render: 0.283 lossless, 0.160 pipeline preset, 0.134 as a medium crf 20 copy).
+Goal: this class does not recur.
+1. A charter note 'Measures compare like with like (FastH3, correction #1795)': before a reply, spec or memory entry sets two numbers of one measure side by side, both come from clips of the same pixel size and the same export encode, or the text says which differs and that they do not compare. A number relayed from another project or box is given as data with its size and encode, never as a yardstick, until one of our clips was measured the same way. A relayed retraction is applied in the turn it arrives: the memory entry corrected, each open spec that carries the claim updated, each chat reply that used it corrected in one line.
+2. A read-only lint `bin/fasth3-likeforlike-lint` (run by the daily review): one JSON line {text, severity, key} per open task spec that orders a shimmer or other per-pixel measure and lacks a line starting `like-for-like:`; exit 1 if any.
+3. The measurement spec lines in the charter notes get: 'like-for-like: same pixel size (resize first) and same export encode for every number compared; anything else is named as not comparable'.
+Acceptance: the note is in the coordinator and worker prompts; the lint runs clean on open specs that carry the line and flags one test spec without it; if the correction record does not name this task as its fix, run `ttp task FastH3 relink-fix 1795 <this task> --why "class fix"`. Commit in the harness repo (no push). Commit each tracked tt-project/ file changed in the project root with tt-project/harness/bin/tp-commit; `tp-commit --check` lists none of yours at hand-off.
+
+## Update
+Also fold in (proposed by task 1030's hand-off, 22:42 PST 11-29): shimmer numbers name their export encode. The same render read 0.283 lossless, 0.160 in the pipeline export preset (x264 ultrafast crf 20) and 0.134 as a page's medium crf 20 copy (/home/smarton/fasth3/private/dense-parity-v1t/ladder/shimmer_by_encode.jsonl). Fix: our shimmer scripts (copies in task folders of the read-only /home/smarton/chat-run/shimmer.py; never edit that file) write the measured clip's encoder settings (from ffprobe: codec, encoder tag or preset, crf when present, pixel size) into each json line; pages and result notes name the encode beside every shimmer number; the like-for-like lint also flags an open spec that compares shimmer numbers without naming pixel size and encode; one worker rule line in the charter note.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

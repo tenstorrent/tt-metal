@@ -1,0 +1,14 @@
+#1069 harness: link correction #2011 (relayed streaming order flagged as a repeat) to its class fix
+kind: harness   status: queued   tier: standard (task_add)
+start_why: user msg #1371 (study pause): class-fix harness tasks wait on it; safety: the user's pause
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+correction #2011: the relayed order of 18:06 PST 11-30 (single-box streaming) was flagged 'likely correction: repeats #971'. It corrects no fact we stated: it is a new order under the same goal (end-to-end speed). It was applied in full in the turn it arrived: first finding posted in its chat, an order recorded, three tasks queued side by side. The class fix exists already: the standing memory entry on relayed orders against the record (a relayed new order flagged 'likely correction' that corrects no fact is applied in full that turn).
+
+Do: run `tt-project/harness/bin/ttp task FastH3 relink-fix 2011 <this task's id> --why "new order under the goal of message 971, no fact corrected; class fix is the standing memory entry on relayed orders"`. Then check read-only, with `coursecheck.recurring(db, 1)` and `correction.digest_lines(db, now)` from the harness runtime, that message 2011 is no longer listed. Change nothing else. If a tracked tt-project/ file changed, commit it with `tt-project/harness/bin/tp-commit`.
+
+conclusion: one line: whether the Course check still lists correction #2011.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

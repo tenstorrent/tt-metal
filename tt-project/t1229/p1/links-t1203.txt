@@ -1,0 +1,8 @@
+/home/smarton/fasth3/data/t1216/tmp/cf/src.yuv	/home/smarton/fasth3/data/t1203/out/lxhc/lxhc-ex4s-n243-f4-e-s44-k1.yuv
+/home/smarton/fasth3/data/t1216/tmp/cf/src.start.png	/home/smarton/fasth3/data/t1203/out/lxhc/lxhc-ex4s-n243-f4-e-s44-k1.start.png
+/home/smarton/fasth3/data/t1216/tmp/ds/t-k1.yuv	/home/smarton/fasth3/data/t1203/out/lxhc/lxhc-ex4s-n243-f4-e-s44-k1.yuv
+/home/smarton/fasth3/data/t1216/tmp/ds/t-k1.start.png	/home/smarton/fasth3/data/t1203/out/lxhc/lxhc-ex4s-n243-f4-e-s44-k1.start.png
+/home/smarton/fasth3/data/t1216/tmp/ds/t-k1.json	/home/smarton/fasth3/data/t1203/out/lxhc/lxhc-ex4s-n243-f4-e-s44-k1.json
+/home/smarton/fasth3/data/t1216/tmp/ds/t-k2.yuv	/home/smarton/fasth3/data/t1203/out/lxhc/lxhc-ex4s-n243-f4-e-s44-k2.yuv
+/home/smarton/fasth3/data/t1216/tmp/ds/t-k2.start.png	/home/smarton/fasth3/data/t1203/out/lxhc/lxhc-ex4s-n243-f4-e-s44-k2.start.png
+/home/smarton/fasth3/data/t1216/tmp/ds/t-k2.json	/home/smarton/fasth3/data/t1203/out/lxhc/lxhc-ex4s-n243-f4-e-s44-k2.json

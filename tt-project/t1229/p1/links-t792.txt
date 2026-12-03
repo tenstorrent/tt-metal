@@ -1,0 +1,2 @@
+/home/smarton/fasth3/data/t914/rehearse/out/default	/home/smarton/fasth3/data/t792/out/seam/o64
+/home/smarton/fasth3/data/t914/rehearse/out/o32	/home/smarton/fasth3/data/t792/out/seam/o32

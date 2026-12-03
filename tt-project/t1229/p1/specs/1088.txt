@@ -1,0 +1,21 @@
+#1088 Class fix for correction #2086: playable clips for the user's look use the served export recipe, and a new page's base clip is checked on shimmer against the last clip the user accepted
+kind: harness   status: queued   tier: standard (task_add)
+start_why: safety: the user's pause (user msg #1371: at most 4 workers, only on landing work); a harness class fix is not landing work
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+Class fix for correction #2086 (chat c3897f6, 01:28 PST 12-01).
+
+Miss: a page for the user's look was built from our stream clips whose base arm (4 forwards, 3 dense + 1 sparse) already carried a speed cut, exported x264 ultrafast crf 20. Every verdict on those clips compared an arm against that base, never against the all-dense clip the user had accepted on the page before, so the background shimmer the base added went unreported. The user's words in that message: "it's hard to judge quality with all that shimmer. fix that first." and "What made it so much worse than the previous page we looked at???"
+
+Fix, in the harness repo (tt-project/harness; commit there, no push):
+1. Rule lines for every quality or look spec, in the worker prompt and the coordinator's notes: `export: the served stream recipe (x264 veryfast crf 17, no sharpen) for every playable clip, from lossless frames` and `anchor: the last clip the user accepted on the same case and seed beside the new base, with shimmer_p90; a base arm that carries a speed cut is never the only reference`.
+2. A read-only detector bin/fasth3-export-lint: one JSON line {text, severity, key} per open task spec that orders playable clips or pairs and lacks the export line or the anchor line; exit 1 if any; added to the daily review's checks.
+3. A section in the coordinator's notes in the style of the other FastH3 sections: the miss, the two lines, the detector.
+4. Run `ttp task FastH3 relink-fix 2086 <this task's id> --why "export and anchor lines plus fasth3-export-lint"`.
+
+Acceptance: the lint flags a sample spec without the lines and passes one with them; hand-off lists the changed files; `tp-commit --check` lists none of yours.
+Never cancel this task: its cite of correction #2086 holds the recurring-mistake line off.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

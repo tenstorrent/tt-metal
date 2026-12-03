@@ -1,0 +1,61 @@
+#937 waste: cut coordinator wakes over the limit ($514.61 in 24 h)
+kind: harness   status: queued   tier: standard (task_add)
+start_why: user msg #1371: 'run at most 4 workers, only on landing work'; a harness chore no landing needs waits for the user's word, not a clock
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+The daily waste ledger put this project's avoidable spend at $1313.43 of $5340.33 (20%) in the last 24 h, over the 10% target. The largest bucket is coordinator wakes over the limit: $514.61 over 60 run(s), most in tasks none named.
+
+Find why this project spent it (their runs, hand-offs and reviews; `ttp waste --json`), fix the cause in this project's own harness, prompts, config or schedules, and say what changed with the before and after figures. A fault in tt-project itself goes in an `upstream:` follow-up, not here. Never retry the same approach.
+conclusion: the cause and the fix, with figures.
+Flagged runs: 2946, 2947, 2948, 2949, 2954, 2960, 2964, 2965, 2966, 2970, 2974, 2989, 2999, 3008, 3013, 3020, 3023, 3031, 3033, 3040, 3043, 3053, 3055, 3058, 3061, 3062, 3066, 3071, 3077, 3080, 3082, 3086, 3087, 3088, 3098, 3099, 3105, 3119, 3130, 3137, 3145, 3150, 3162, 3166, 3174, 3180, 3186, 3191, 3200, 3204, 3219, 3228, 3235, 3242, 3255, 3271, 3280, 3292, 3304, 3323
+
+## Update
+The template upgrade committed the live harness's uncommitted changes as 9845ae30410e ("local harness changes before template upgrade": project.json). If they are an earlier attempt's edits of this task, continue from that commit (`git show 9845ae30410e`) instead of redoing them.
+
+## Update
+The template upgrade committed the live harness's uncommitted changes as a10adb433241 ("local harness changes before template upgrade": project.json). If they are an earlier attempt's edits of this task, continue from that commit (`git show a10adb433241`) instead of redoing them.
+
+
+## Update
+Guard for this task: never change a config value the user set (coordinator.session.compact_growth_tokens is the user's 100000, set by cli on 11-13; your try at 225000 was refused). Propose such a change in the hand-off instead. Commit only inside the harness repo (tt-project/harness) and write only there and in your own task folder: runs 3345, 3347 and 3349 ended with no hand-off and wrote outside both.
+
+## Update
+The template upgrade committed the live harness's uncommitted changes as 90e83779c17e ("local harness changes before template upgrade": project.json). If they are an earlier attempt's edits of this task, continue from that commit (`git show 90e83779c17e`) instead of redoing them.
+
+## Update
+The template upgrade committed the live harness's uncommitted changes as a4b98977b12e ("local harness changes before template upgrade": project.json). If they are an earlier attempt's edits of this task, continue from that commit (`git show a4b98977b12e`) instead of redoing them.
+
+## Update
+The template upgrade committed the live harness's uncommitted changes as d4975a9d25e3 ("local harness changes before template upgrade": project.json). If they are an earlier attempt's edits of this task, continue from that commit (`git show d4975a9d25e3`) instead of redoing them.
+
+## Update
+The template upgrade committed the live harness's uncommitted changes as 9c2e4c0791a8 ("local harness changes before template upgrade": project.json). If they are an earlier attempt's edits of this task, continue from that commit (`git show 9c2e4c0791a8`) instead of redoing them.
+
+## Update
+The template upgrade committed the live harness's uncommitted changes as 6b667f0b1c3d ("local harness changes before template upgrade": project.json). If they are an earlier attempt's edits of this task, continue from that commit (`git show 6b667f0b1c3d`) instead of redoing them.
+
+## Update
+The template upgrade committed the live harness's uncommitted changes as 34c593f603f4 ("local harness changes before template upgrade": checks/h3-host-tests.sh). If they are an earlier attempt's edits of this task, continue from that commit (`git show 34c593f603f4`) instead of redoing them.
+
+## Update
+The template upgrade committed the live harness's uncommitted changes as 18cdf85c5297 ("local harness changes before template upgrade": project.json). If they are an earlier attempt's edits of this task, continue from that commit (`git show 18cdf85c5297`) instead of redoing them.
+
+## Update
+The template upgrade committed the live harness's uncommitted changes as adb45af50755 ("local harness changes before template upgrade": project.json). If they are an earlier attempt's edits of this task, continue from that commit (`git show adb45af50755`) instead of redoing them.
+
+## Update
+The template upgrade committed the live harness's uncommitted changes as 0cb72fb373cf ("local harness changes before template upgrade": bin/fasth3-blx04-ranks.json). If they are an earlier attempt's edits of this task, continue from that commit (`git show 0cb72fb373cf`) instead of redoing them.
+
+## Update
+The template upgrade committed the live harness's uncommitted changes as cda57a2a62ea ("local harness changes before template upgrade": project.json). If they are an earlier attempt's edits of this task, continue from that commit (`git show cda57a2a62ea`) instead of redoing them.
+
+## Update
+The template upgrade committed the live harness's uncommitted changes as b757528c4062 ("local harness changes before template upgrade": project.json). If they are an earlier attempt's edits of this task, continue from that commit (`git show b757528c4062`) instead of redoing them.
+
+
+summary:
+routed run 3349 on chat (zai-org/GLM-5.3) bounced: needs Opus: guard: it writes outside its worktree: /home/smarton/fasth3/tt-metal/tt-project/state/runs/{r} (python3 -c inline code that writes); requeued on the core provider at Opus, no attempt spent
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

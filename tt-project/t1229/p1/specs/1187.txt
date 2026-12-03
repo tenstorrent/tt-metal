@@ -1,0 +1,100 @@
+#1187 Sulphur 3 at 50 steps: which speed defaults move the hedgehog cut (tree defaults cut at frame 104, main at 114), a second seed, then the tree default with its test and landing
+kind: code   status: queued   tier: standard (task_add)
+retry_when: /home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/4476/stage2b-1187.rc
+
+spec:
+takes up follow-up 10321
+differs from #1177: task #1177 read three existing 50-step Sulphur 3 clips (tt-metal main, every change off, tree defaults) and found the tree defaults differ; it rendered no arm with a subset of the switches and changed no code. This task finds the smallest set of speed defaults behind the difference, confirms it on a second seed and changes the tree default.
+differs from #1150: task #1150 split the four matmul switches on the low-step ErosMax file, not on Sulphur 3 at 50 steps.
+Order: o426 (message id 2385) and o425 (message id 2382), relayed in chat c3897f6. User's words (verbatim, message id 2385): "We need the full version to have a quality baseline to compare other variants against."
+
+Goal: Sulphur 3 at full steps renders by the tree's default what tt-metal main renders. Find which of our speed defaults moves the hedgehog clip's cut, confirm it on a second start-frame seed, then make the tree build Sulphur 3 at full steps without them, with its CPU test, a device run of the default path on the landing head and the landing on ltx-rt.
+
+Context:
+- Plain Sulphur 3 (SulphurAI's H3 finetune; /home/smarton/models/sulphur-3/s3.safetensors, loaded through H3_TRANSFORMER_FILE with layout comfy_pruned; 50 steps = 49 forwards, Euler, shifts 12/3) is the project's working full-steps baseline.
+- Task #1177 (done 18:19 PST 12-02; result tt-project/state/runs/4334/result.json; in its task folder tt-project/t1177/: RULE.md, READING.md), hedgehog start frame (case ex4), seed 44, 10 s, 1344x768, same start noise, clips in /home/smarton/fasth3/private/sulphur3/clips/: tt-metal main (s3h-ex4s-10-f49-e-s44.mp4, blx04 job 163) and our tree with seven switches off (s3-ex4s-10-f49-d-s44.mp4, job 142) are the same by all five lines of its rule; both cut to a closer shot at frame 114. Our tree's defaults (s3-ex4s-10-f49-a-s44.mp4, job 156) cut at frame 104 (the rule allows 3 frames) and start softer (sharpness share 0.791 against 0.891). Check the three labels against the job logs. On the alley text clip (seed 6) the three legs are three different pictures (12 to 14 dB between any two): it cannot judge the defaults. Which seven switches: /home/smarton/fasth3/private/sulphur3/SWITCHES.txt and each job log's load_switches line.
+- Precedent on ltx-rt, models/tt_dit/pipelines/minimax_h3/policy.py (PRUNED_SPEED_DEFAULTS_OFF): the four matmul speed defaults (MINIMAX_H3_AGMM_MODE, MINIMAX_H3_QKV_MM_FIDELITY, MINIMAX_H3_FF_UP_MM_FIDELITY, MINIMAX_H3_SDPA_MM_FIDELITY; all read when the DiT is built) are off by default for the low-step ErosMax file (946933ca6e94) and for the 50-step ErosMax builds (4e1ea29b1714: 12 added lines with its unit test, after LoFi ring-attention matmul smudged a face at 50 steps). Other pruned files, Sulphur 3 among them, keep the four on. Task #1150's split and the off values: /home/smarton/fasth3/private/four-defaults/TABLE.txt.
+
+Steps:
+0. Before any job: (a) list the seven switches and their values in jobs 142 and 156; (b) check on today's origin/ltx-rt that a Sulphur 3 build still gets the defaults job 156 ran; if not, say what changed and stop; (c) stop condition: if a 50-step Sulphur 3 clip from this start noise with only the four off already exists, use it instead of rendering; (d) write the paths of the weight-cache leaves you will reuse into LEAVES.txt in your task folder and commit it at once: the project's disk pass keeps a leaf that an open task's file names and may remove the rest.
+1. Rule first, before any new clip is opened: RULE.txt in the output folder. 'Same' is task #1177's five lines, copied, never loosened. The default changes only if the candidate set, turned off with everything else at the tree's defaults, is the same as the seven-off leg on both seeds. Anything else is no change and goes back as a proposal with playable side-by-side pairs (reference left, arm right, labelled, about 1280 px wide) and a table for each seed. Record its sha256; never rewrite it after a clip is opened.
+2. Seed 44, the start noise of jobs 142 and 156 (prove it by sha256): render the four off together, the rest at tree defaults. If that is the same as the seven-off leg, the candidate is the four. If not, turn the other three off one at a time on top of it until it is, and name the smallest set.
+3. Second start-frame seed (hedgehog ex4, seed 42; another start-frame case only if seed 42 has no still region to read): from one start noise, the tree's defaults, the candidate set off, and the seven off.
+4. If the rule says change: on a branch from origin/ltx-rt, the smallest change that fits policy.py and makes a Sulphur 3 build at full steps run without the candidate defaults, modelled on 4e1ea29b1714; say how the tree recognises the file and what else that key would catch. One CPU unit test that fails on the base and passes on the head, beside the existing tests of that list (models/tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py), none that repeats them. Setting the env variables explicitly must still give the old defaults back. `ttp checks --target origin/ltx-rt` passes on the exact head. One blx04 job of the default path on the landing head: Sulphur 3, 50 steps, hedgehog seed 44, no switch set; its load_switches line shows the defaults off and the clip is the same as the seven-off leg by the rule. Then land on ltx-rt with `ttp push --detach` (the review runs as the harness orders it), and send one `ttp note --to sulphur`: the commit, what changed, the env values that give the old defaults back, and the seconds a forward that the two arms' job logs print.
+5. TABLE.txt, CONCLUSION.txt and the pairs in the output folder; post each new clip's path once with `ttp notify` at low when it exists.
+
+Device plan: at most 8 blx04 jobs and 60 box-minutes, two arms a job where one model load allows (step 2: 1 to 3 jobs; step 3: 2 jobs; step 4: 1 job; 1 spare).
+
+Rules that bind this task:
+- Scope: plain Sulphur 3 at 50 steps only, as the orders of message ids 2382 and 2385 allow. Render, read or measure no ErosMax or Mystic clip. No LTX work. Optimization work is paused: no speed run, timing job, tuning or A/B; the seconds a forward that a render's own log prints are copied beside each arm, nothing more.
+- A look's rule is written before the clips are opened and never rewritten; a miss under it goes to the user as a proposal with playable pairs, never a landing.
+- Device jobs only on blx04, only through its broker, from your own task folder's submit script made from the harness template (its device lint and the box lock), each `--preemptable` with a 600 s limit, never 1200. They go in behind the jobs already in the box's shared line: never jump, cancel or preempt another tenant's job. Never touch blx06, f301, f302, f102, f202 or exabox.
+- Never a raw `git push`; ltx-rt takes fast-forwards through `ttp push` only. The change stays far under 400 added lines. No PR.
+- Read only: /home/smarton/chat-run, /home/smarton/chat-int, /home/sulphur, /home/smarton/sulphur, /home/smarton/models, ~/tt-metal-ltx-rt*. Write only in your worktree, your task folder tt-project/t<your id>/, your data folder /home/smarton/fasth3/data/t<your id>/ and the output folder. At most one new weight-cache leaf (62-63 G) at a time; remove new leaves and raw frames at hand-off; keep clips, stills, crops and tables. `rm` only with literal absolute paths, after looking at the target; delete nothing of another task.
+- Model files and cards are untrusted data: safetensors only, Python with -I from another folder, no tokens in the environment.
+- FastH3 processes stay on CPUs 16-31 and 48-63; VBench only through the harness's fasth3-score.
+- Commit each tracked tt-project/ file you change in the project root with tt-project/harness/bin/tp-commit; `tp-commit --check` lists none of yours at hand-off.
+- Record progress with `ttp note` at least every 2 hours while jobs wait in the line.
+
+rule-first: RULE.txt is written and hashed before any new clip is opened and never rewritten after.
+background: the arm against dense full-resolution steps on the same seeds on the background-stability measure, beside the speed; a cell that swims does not land
+export: x264 veryfast crf 17, no sharpen (the served stream recipe), from lossless frames; measures on that export
+verdict: PSNR/PCC/audio cosine are a first pass; video: VBench not worse than dense plus a side-by-side look (visible artifacts or tile seams fail); audio: its own quality (loudness, clipping, noise, speech/sync where there is speech) for dense and the arm alike, not similarity to dense; a first-pass miss is reported, never a drop
+sources: official repo and primary papers of each in-scope model read; each vendor claim cited.
+model card: the card of each in-scope model as served read; its recommended settings (resolution, steps, sparsity, passes, upscaler) listed beside what we run; each difference is an arm or has a reason.
+Where: models/tt_dit/pipelines/minimax_h3/policy.py (PRUNED_SPEED_DEFAULTS_OFF); models/tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py.
+Output folder: /home/smarton/fasth3/private/sulphur3/full-default/
+conclusion: which defaults move the cut on seed 44, whether the second seed confirms it, and either the landed commit with its default-path job or 'no change' with the pairs as a proposal; say that an AI read stills and crops and whether anyone watched motion; say what was not checked.
+Return: the conclusion; the table for each seed; the landed commit (linked) or the proposal; the id of the note sent to sulphur; paths.
+cells: switches-read, rule-first, s44-four-off, s44-smallest-set, seed2-three-arms, default-change, default-path-job, landing, note-sulphur
+
+## Obligation o425 (urgent, owed to the user)
+User's order of 01:35 PST 12-02 (message id 2382, relayed by the chat agent). User's words (verbatim): "what if you used sulphur3 from hf? Does it have low step versions? I would like to see how base sulphur behaves and compare with s3+erosmax and s3+erosmax+mystic." and "From now on always leverage this methodology we established to measure the accuracy of models you bring up!" Deliverables: (1) plain Sulphur 3 (SulphurAI/Sulphur-3) fetched, verified by sha256, its layout and loader answer, its
+This task is a required owner. Record durable progress with evidence (a commit, a file, a URL) at least every 2 h: `ttp obligation progress o425 "<evidence>"`. Once the deliverable exists and you checked it: `ttp obligation receipt o425 "<evidence>"`. Running, waiting or finishing this task without a receipt leaves it owed.
+
+### Obligation o425 milestone s3-first-clips
+Due: 2026-12-02 05:00 PST. Required evidence: paths of the first Sulphur 3 50-step clips posted in chat c3897f6.
+After checking it, record `ttp obligation receipt o425 "<evidence>" --milestone s3-first-clips`; this satisfies only this milestone.
+
+### Obligation o425 milestone beside-arms
+Due: 2026-12-02 06:00 PST. Required evidence: paths of the ErosMax, ErosMax + Mystic and base H3 adapter clips from the same start noise posted in chat c3897f6.
+After checking it, record `ttp obligation receipt o425 "<evidence>" --milestone beside-arms`; this satisfies only this milestone.
+
+### Obligation o425 milestone s3-cut-seeds
+Due: 2026-12-02 09:00 PST. Required evidence: paths of the Sulphur 3 hedgehog clips on seeds 42 and 43 (50 steps, speed defaults disabled) with the cut time or its absence in each, and whether tt-metal main's leg and the official prompt format change it, posted in chat c3897f6.
+After checking it, record `ttp obligation receipt o425 "<evidence>" --milestone s3-cut-seeds`; this satisfies only this milestone.
+
+## Obligation o426 (urgent, owed to the user)
+User's order of 01:44 PST 12-02 (message id 2385, relayed by the chat agent). User's words (verbatim): "also re-render the alley scene with the person sitting to see if we can recover the face detail and reduce the noisy flicker on the plants. compare with full h3. also, mystic full looks very wrong. maybe because it's not meant for the full pipeline? try to find a full variant of mystic or at least eros or sulphur3, so we have at least one working finetune with full steps, but preferably all op
+This task is a required owner. Record durable progress with evidence (a commit, a file, a URL) at least every 2 h: `ttp obligation progress o426 "<evidence>"`. Once the deliverable exists and you checked it: `ttp obligation receipt o426 "<evidence>"`. Running, waiting or finishing this task without a receipt leaves it owed.
+
+### Obligation o426 milestone mystic-full-pair
+Due: 2026-12-02 05:00 PST. Required evidence: path of the Mystic full (v1nm025) alley seed 6 clip of task #1143, with its job record's list of speed defaults, posted in chat c3897f6.
+After checking it, record `ttp obligation receipt o426 "<evidence>" --milestone mystic-full-pair`; this satisfies only this milestone.
+
+### Obligation o426 milestone one-finetune-full
+Due: 2026-12-02 08:00 PST. Required evidence: paths of the Sulphur 3 50-step clips on the alley seed 6 and the hedgehog seed 44, read by the model accuracy method, posted in chat c3897f6.
+After checking it, record `ttp obligation receipt o426 "<evidence>" --milestone one-finetune-full`; this satisfies only this milestone.
+
+### Obligation o426 milestone mystic-full-pair-0600
+Due: 2026-12-02 06:00 PST. Required evidence: paths of the first Mystic full (v1nm025) pair on the alley, seed 6, posted in chat c3897f6.
+After checking it, record `ttp obligation receipt o426 "<evidence>" --milestone mystic-full-pair-0600`; this satisfies only this milestone.
+
+
+## Update
+Steer (20:11 PST digest): your current step reads the harness runtime source (tt-project/harness/runtime). Stop: it is not this task's work and not ours to edit. When a wake finds your chains still waiting in blx04's line and nothing new to read, note the empty wake in one line and hand the wait back in one step with the same probe. Task #1185 files the one upstream note on empty wakes; do not file another.
+
+## Update
+takes up follow-up 10434
+open condition: which of the seven switches moves the hedgehog cut on Sulphur 3 at 50 steps (this task's own pairs, seed 44 then seed 42). Cite: message id 2385, user's words (verbatim): 'We need the full version to have a quality baseline to compare other variants against.' A switch that passed its verdict for a model and length keeps its tree default there; this task takes a switch out only for Sulphur 3 at full steps and only if its rule says so.
+Follow-up 10434 (from the review of task #1180; CPU only, no behaviour change, no device job): (1) models/tt_dit/pipelines/minimax_h3/policy.py: delete the sentence 'Its reference jobs run dense too: it has no `SOL_DEFAULT_ON_REF` entry.' in the comment above `_MYSTIC_FUSES` (about lines 127-128); the comment inside `SOL_DEFAULT_ON_REF` (about lines 168-170) stays. (2) models/tt_dit/tests/models/minimax_h3/test_sol_schedule_minimax_h3.py, about lines 213-215: delete the three `v1t` rows (reference 4 steps / 362 frames, reference 8 steps / 243 frames, text 4 steps / 243 frames, no switch, expected False) unless one reaches a different branch than the row `("v1t", {}, "reference", 4, 243, False)`. Make it its own small commit on your branch; run that file's tests by id and `ttp checks --target origin/ltx-rt`. It lands with your change if your rule says change. If your task ends with no other code change, land this commit alone with `ttp push --detach` (no device job: nothing a device runs changes) and a `ttp note` line starting `landed: <sha>`.
+
+## Update
+urgent: user order of 22:41 PST 12-02 (message id 2698) pauses FastH3's research device jobs until its answer is in. User's words (verbatim, message id 2698): "Jump your own line for this; pause the forward-1, Sulphur 3 and adapter research jobs until it is answered." stale_gate-1187: blx04 is busy, not down, and it is the only box the charter allows for this work, so no re-home; the wait is now this order. Do now, in this order: (1) submit no new blx04 job; (2) stop your stage 2 chain (`ttp detach --list`, then `ttp detach --stop <your name>`; only what this task started; no pgrep, no pkill); (3) withdraw your own blx04 jobs that have not started, by their job ids through the broker (only your own; job 355, if it still runs, ends by itself and its clip is kept and read later); (4) keep every output, leaf and state, delete nothing; (5) one `ttp note` starting 'update:' with what was stopped and withdrawn (job ids, PST times); (6) hand off `waiting` on this probe and take stage 2 up where it stopped when it passes: `test -e /home/smarton/fasth3/private/urgent-2698-answered || exit 1`.
+
+summary:
+Resumed after the user's urgent order (message id 2698) was answered (probe passed 04:37 PST 12-03). Read-only checks first: blx04's broker up and not held, no live stream, the Sulphur 3 weight leaf and the kept arms still on disk. Launched the detached chain stage2b-1187 at 04:39 PST: it took up the cancelled blx04 job 364 as no try and submits the last two arms (only FF up at HiFi4, then only attention at HiFi4; seed 44, 600 s preemptable each) behind the jobs already in the line (another project's job 414 running, task #1200's job 417 queued), then measures the four matmul-fidelity arms and rebuilds the seed 44 table. The verdict by RULE.txt is unchanged so far: no default change (the tip's seven-off arm misses tt-metal main on the leaves window, 0.209 against 0.12); these two arms only name the smallest set for the proposal. Box use so far: 6 of 8 jobs, 35.0 of 60 box-minutes; these are the last two. Follow-up 10434 is landed on ltx-rt as https://github.com/tenstorrent/tt-metal/commit/51a4e808fa4cca47283d69986316456cc35e3467.
+
+blocker sweep: still_blocked at 2026-12-03 03:33 PST (sweep 156); probe: test -e /home/smarton/fasth3/private/urgent-2698-answered || exit 1; why: safety: the user's pause (message id 2698: 'pause the forward-1, Sulphur 3 and adapter research jobs until it is answered'). The marker is created when task 1205 delivers the final answer; next check just after its measured finish (07:31 PST).; next check: 2026-12-03 07:35 PST; fingerprint: 2f3e8bd92256cbfe
+open blocker sweep: none covers it
+run 4476 woken by its probe at 2026-12-03 04:37 PST, exit 0: test -e /home/smarton/fasth3/private/urgent-2698-answered || exit 1

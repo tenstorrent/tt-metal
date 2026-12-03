@@ -1,0 +1,34 @@
+#1195 Mystic fuses (v1tm, v1tm025), reference jobs: Sol on the last forward against every forward dense on a still shot from one start noise; take out each tree-default entry that is not clean
+kind: code   status: queued   tier: standard (task_add)
+start_why: user msg #2334 (base models first): a Sol pair on the Mystic fuses is variant work that the exceptions of message ids 2377, 2382, 2385 and 2483 do not name, by the coordinator's reading; held on the u
+start_when: test -e state/user-restart-variants || exit 1
+
+spec:
+takes up follow-up 10415
+differs from #1180: #1180 judged the low-step ErosMax file (v1t) only; this is the same pair for the Mystic fuses' entries.
+Held: this is variant work. It starts only when the user's base-models-first order (message id 2334) ends; the exceptions of message ids 2377, 2382, 2385 and 2483 do not name a Sol pair on the Mystic fuses, by the coordinator's reading. If you are started, check `ttp said variants` first and say in your first note which message lifted the hold.
+
+Goal: decide by a rule written first whether Sol attention on the last forward of reference jobs adds background flicker on a still shot for the Mystic fuses (v1tm, v1tm025), and take each entry that is not clean out of the tree default, as task #1180 did for v1t.
+
+Context (worker data): task #1180 (done) found that Sol on the last forward makes a still background change about 1.2 times as much from frame to frame on v1t reference jobs (10 s, a still shot, seeds 42 and 44; seed 42: median r 1.216 over 5 still windows, not clean; seed 44 undecided, which counts as not clean). VBench saw no difference (two-seed means, Sol arm / every forward dense: 0.9704/0.9704, 0.9610/0.9619, 0.6816/0.6792, 0.9953/0.9954). Its change is on ltx-rt as b6a77fd244e6: v1t's entry removed from SOL_DEFAULT_ON_REF in models/tt_dit/pipelines/minimax_h3/policy.py, with a CPU test. The fuses' entries in SOL_DEFAULT_ON_REF were judged on camera-motion seeds with VBench and the background-stability sheet only; no frame-difference video of a still shot was read for them. Rule, page and tools: /home/smarton/fasth3/private/v1t-ref-sol/ (RULE.txt, index.html) and tt-project/t1180 (the driver, post1180.py, blx04-submit.sh). Its whole result: `ttp task FastH3 show 1180`.
+
+Steps:
+0. Read SOL_DEFAULT_ON_REF on the ltx-rt tip and list each entry of the two fuses (file, forwards). An entry whose weight file is not on blx04 is reported, not rendered. If no entry is left, end with that answer.
+1. rule-first: the pass line is /home/smarton/fasth3/private/v1t-ref-sol/RULE.txt as it stands, copied with its hash into your own output folder before any clip is opened; never rewrite it.
+2. For each listed entry: the pair from one start noise, tree default against H3_SOL_ATTN=0, case ex2 (the still shot task #1180 used), seeds 42 and 44, 10 s, 1344x768, each arm proved from its job log's load_switches line. Batch the arms and seeds that fit one model load. At most 6 blx04 jobs and 60 box-minutes in total (leaf rebuilds and the landing job count), each `--preemptable`, 600 s, never 1200, through your own copy of tt-project/t1180's blx04-submit.sh, behind what is already in the box's line; never on a box serving users. No timing run; the only time figure is the device seconds each arm's job log shows.
+3. Export, measure with tt-project/t1180's post1180.py and /home/smarton/chat-run/method.py (run with `-I`), read the crops; each clip playable on its own with its frame-difference video under it. Judge by the rule. Say that an AI read stills and crops and whether anyone watched motion.
+4. For each entry that is not clean: remove it from SOL_DEFAULT_ON_REF with a row in the list's existing CPU test (no new test file), one commit per fuse. Run `ttp checks --target origin/ltx-rt`, one default-path blx04 job on the landing head, then land on ltx-rt with `ttp push --detach` and write a `ttp note` line starting `landed: <sha>`. One note to sulphur (`ttp note --to sulphur`, ending `[Authored by AI]`) with the commit, what changes for reference jobs and that H3_SOL_ATTN still overrides per job; never ask sulphur to probe or change a serving box. A clean entry stays, with its pair on the page.
+5. Page and TABLE.txt in your output folder; one `ttp notify` (normal) per fuse with the verdict and paths.
+
+Lines that bind:
+- export: x264 veryfast crf 17, no sharpen (the served stream recipe), from lossless frames; measures on that export
+- verdict: PSNR/PCC/audio cosine are a first pass; video: VBench not worse than dense plus a side-by-side look (visible artifacts or tile seams fail); audio: its own quality (loudness, clipping, noise, speech/sync where there is speech) for dense and the arm alike, not similarity to dense; a first-pass miss is reported, never a drop
+- background: the arm against dense full-resolution steps on the same seeds on the background-stability measure, beside the speed; a cell that swims does not land
+- conclusion: per entry 'clean, stays' or 'not clean, removed', with the numbers and paths behind it.
+- Restrictions restated: only the two Mystic fuses' reference jobs; no other variant clip. No speed measurement, tuning or A/B beyond reading the job logs (the optimization pause). Never 1200. Device jobs only through blx04's broker, never on a box serving users; nothing of ours touches f301, f302, f102 or f202. Weight files under /home/sulphur/models are read only.
+- Write only under your task folder, /home/smarton/fasth3/data/<your task folder's name>/ (record it with `ttp machines change add blx04 ...`) and /home/smarton/fasth3/private/mystic-ref-sol/. Never write under /home/smarton/chat-run, /home/smarton/chat-int, /home/smarton/sulphur or ~/tt-metal-ltx-rt*.
+- Commit each tracked tt-project/ file you change with tt-project/harness/bin/tp-commit; `tp-commit --check` lists none of yours at hand-off.
+cells: v1tm-s42, v1tm-s44, v1tm025-s42, v1tm025-s44
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

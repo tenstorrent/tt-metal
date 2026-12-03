@@ -1,0 +1,18 @@
+#1133 Class fix for correction #2332, correction #2334: base models are proved first; a user's list of checks becomes ledger rows with owners
+kind: harness   status: queued   tier: standard (task_add)
+start_why: safety: the user's pause (user msg #1371: only landing work takes a worker); a harness class fix is no landing work
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+Class fix for correction #2332, correction #2334 (FastH3). Never cancel this task: its cites hold the Course check's 'recurring mistake' line off.
+Misses:
+- correction #2334: the hunt for the 8-forward shimmer went to the sulphur variants (10Eros-Max, Turbo, Mystic) before LightX2V and HyperFlow on base H3 were proved right against tt-metal main, against a tree with every optimization of ours off, against the served path and against a CPU reference with the authors' code; the weights and setup were never checked against the official repos. The user had asked for these checks several times.
+- correction #2332: the CPU references of the 22:28 PST 12-01 order had no worker of their own while four tasks filled the worker limit; they were folded into running tasks and their start times were late.
+Change (harness repo only; commit there, no push; no device jobs; no code on ltx-rt):
+1. A charter note section 'Base models first (FastH3)': (a) before any work on a variant or add-on of a model, a base sheet exists for the base model and each adapter in scope: files by sha256 against the official repo, settings against the card, and four versions from one start noise (main, ours with every optimization off, ours as served, a CPU reference with the authors' code), looked at with crops; (b) each check the user names in a message ('check X', 'compare with Y', 'do you even have Z') becomes its own row in the order's ledger entry with an owner task in the same turn, and the reply lists the rows; (c) an urgent order that needs a worker when all are in use gets its own task at once when a scoped exception to the worker limit covers it; else the reply names the limit and the exact command that lifts it.
+2. `bin/fasth3-base-first-lint` (read-only; one JSON line {text, severity, key} per finding; exit 1 if any; run by the daily review): an open task spec that renders a variant (10Eros, Turbo, Mystic) while no base sheet path is on record; an open order whose user text names a check with no owner task for it.
+3. Run `ttp task FastH3 relink-fix 2332 <this task's id> --why "class fix: base models first; checks as ledger rows"`, and the same for 2334.
+Acceptance: the section is in the coordinator's charter notes; the lint runs on today's open specs and lists only real findings; both relink-fix calls are done; the change is committed in the harness repo and `tp-commit --check` lists none of yours.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

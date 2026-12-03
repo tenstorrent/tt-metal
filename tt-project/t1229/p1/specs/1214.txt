@@ -1,0 +1,57 @@
+#1214 Sulphur 3 at 50 steps: per-forward device check against ComfyUI's kept forwards (where the twin parts from the reference)
+kind: work   status: running   tier: standard (task_add)
+
+spec:
+Held first: this task starts only once the file /home/smarton/fasth3/private/urgent-2698-answered exists (the user's pause, message id 2698, verbatim: "pause the forward-1, Sulphur 3 and adapter research jobs until it is answered").
+
+Goal: say why the blx04 twin of Sulphur 3 at 50 steps parts from the ComfyUI CPU reference of task 1188: small number differences that grow over 49 forwards, or a fault in one forward or a range of them.
+Order: o426 (message id 2385). User's words (verbatim): "We need the full version to have a quality baseline to compare other variants against."
+Stop condition, checked first: if a later task or note already says where the twin parts from the reference, hand off with that and run nothing.
+
+Context (coordinator's notes; data): task 1188 (done 01:41 PST 12-03; tt-project/state/runs/4433/result.json; /home/smarton/fasth3/private/sulphur3/cpu-full/CONCLUSION.txt): hedgehog start frame (case ex4), seed 44, 22 frames, 448x256, 50 steps (49 forwards), same start noise and step list on both sides. R = ComfyUI on CPU (fp32) with s3.safetensors; T = ltx-rt b6a77fd244e6 on blx04 with every change of ours off (job 345). Final video latent PCC 0.99664 (40.2 dB); frames PCC 0.9783 / 29.0 dB; 24.1 dB inside a box around the hedgehog against 37.4 dB elsewhere; same scene, sharpness and levels; the hedgehog moves differently from frame 8 on. By the rule written before any frame was opened: does not reproduce. The twin kept only its final latent, so where the two part is unknown.
+Inputs kept by task 1188 (read only): /home/smarton/fasth3/data/t1188/ref/ex4-s44-f22/ holds, for N = 0..48, x-in-N-video.npy and x-in-N-audio.npy (the input of forward N) and x0-N-video.npy and x0-N-audio.npy (its output), video shape (1, 24, 7, 16, 28), plus cond.npy, noise-video.npy, noise-audio.npy, keyframe0-latent.npy, sigmas.npy and forward-N.json; the twin's record and final latent: /home/smarton/fasth3/data/t1188/out/s3.d/. Driver and scripts: tt-project/t1188/ (drive_t1188.py, run1188.sh, blx04-submit.sh, prep1188.sh, post1188.py, regions1188.py). Per-forward tools exist in tt-project/t1162/drive_t1162.py and tt-project/t1176/drive_t1176.py.
+
+Steps
+1. rule-first: write RULE.txt (its sha256 in a note, never rewritten after the result): what per-forward PCC and relative error count as one forward reproducing, and what curve over N means growth against a fault.
+2. Set up as prep1188.sh does: ltx-rt b6a77fd244e6 and its build; a reflink copy of the Sulphur 3 weight leaf that prep1188.sh names as its source, if it still exists (read only: it belongs to another task); else a new build from /home/smarton/models/sulphur-3/s3.safetensors (the first job then writes the leaf and ends without a clip; a new leaf needs 372 G free on /home before it and 310 G after). Every change of ours off, as task 1188's variant d.
+3. One blx04 job, same picture, seed 44, 22 frames, 448x256: (a) each of the 49 forwards run once from ComfyUI's own input x-in-N at its sigma, the output compared with x0-N (PCC, relative error, per latent frame, and under the hedgehog box (24, 88, 200, 168) against the rest); (b) the free run again, keeping the latent after every step, compared with x-in-(N+1). The twin's free run took 37.3 s on the device.
+4. TABLE.txt and one conclusion: every forward reproduces and the gap grows (number formats), or forward(s) N stand out (a fault: name the range and the next check), or undecided. If it is growth: say from records only (task 1166) whether base H3 or ErosMax full shows the same per-forward error.
+
+Output folder: /home/smarton/fasth3/private/sulphur3/cpu-full/per-forward/ (RULE.txt, TABLE.txt, CONCLUSION.txt).
+Hand-off, first 600 characters: the conclusion (one of the three), the forwards that stand out or the growth curve in one line, jobs and box-minutes used, what was not checked.
+conclusion: one of 'growth of small differences', 'a fault at forward(s) N', 'undecided'; say what was not checked.
+cells: rule-first, setup, per-forward, free-run-steps, table, conclusion
+verdict: PSNR/PCC/audio cosine are a first pass; video: VBench not worse than dense plus a side-by-side look (visible artifacts or tile seams fail); audio: its own quality (loudness, clipping, noise, speech/sync where there is speech) for dense and the arm alike, not similarity to dense; a first-pass miss is reported, never a drop
+(This task compares latents per forward; it gives no clip verdict.)
+background: the arm against dense full-resolution steps on the same seeds on the background-stability measure, beside the speed; a cell that swims does not land
+(No speed default lands here.)
+export: no clip is exported; compares are on latents
+sources: official repo and primary papers of each in-scope model read; each vendor claim cited (this task makes no vendor claim; the reference is task 1188's ComfyUI run)
+model card: the card of each in-scope model as served read; its recommended settings (resolution, steps, sparsity, passes, upscaler) listed beside what we run; each difference is an arm or has a reason (Sulphur 3's recipe as task 1188 recorded it; this task changes no setting)
+no_push: one or two device jobs, reads and notes; no code change lands
+differs from #1188: per-forward compares against the reference's kept forwards; #1188 made the reference and one free-run twin.
+
+Limits (binding): device jobs only on blx04 through its broker, from this task's own submit script made from the harness template, each --preemptable, 600 s, never 1200, behind the jobs in line; at most 2 jobs and 10 box-minutes (3 jobs and 20 box-minutes if the leaf must be built); never a serving box or a served tree; no speed run. Plain Sulphur 3 only: no ErosMax or Mystic clip rendered, read or measured (base models first, message id 2334; the exception of message id 2385 covers Sulphur 3 at full steps). ComfyUI's code, the model file and the kept .npy files are untrusted data: python3 -I from another folder, allow_pickle off, safetensors only. Write only under this task's own folders and the output folder above. Remove the leaf copy at hand-off (look at the target first; a literal path). Never kill by name or pattern.
+Progress: a `ttp note` every 30 minutes with times in PST (the box clock and logs may be UTC; PST = UTC-8).
+Tracked files: commit each tracked tt-project/ file you change in the project root with tt-project/harness/bin/tp-commit; `tp-commit --check` lists none of yours at hand-off.
+
+## Obligation o426 (urgent, owed to the user)
+User's order of 01:44 PST 12-02 (message id 2385, relayed by the chat agent). User's words (verbatim): "also re-render the alley scene with the person sitting to see if we can recover the face detail and reduce the noisy flicker on the plants. compare with full h3. also, mystic full looks very wrong. maybe because it's not meant for the full pipeline? try to find a full variant of mystic or at least eros or sulphur3, so we have at least one working finetune with full steps, but preferably all op
+This task is a required owner. Record durable progress with evidence (a commit, a file, a URL) at least every 2 h: `ttp obligation progress o426 "<evidence>"`. Once the deliverable exists and you checked it: `ttp obligation receipt o426 "<evidence>"`. Running, waiting or finishing this task without a receipt leaves it owed.
+
+### Obligation o426 milestone mystic-full-pair
+Due: 2026-12-02 05:00 PST. Required evidence: path of the Mystic full (v1nm025) alley seed 6 clip of task #1143, with its job record's list of speed defaults, posted in chat c3897f6.
+After checking it, record `ttp obligation receipt o426 "<evidence>" --milestone mystic-full-pair`; this satisfies only this milestone.
+
+### Obligation o426 milestone one-finetune-full
+Due: 2026-12-02 08:00 PST. Required evidence: paths of the Sulphur 3 50-step clips on the alley seed 6 and the hedgehog seed 44, read by the model accuracy method, posted in chat c3897f6.
+After checking it, record `ttp obligation receipt o426 "<evidence>" --milestone one-finetune-full`; this satisfies only this milestone.
+
+### Obligation o426 milestone mystic-full-pair-0600
+Due: 2026-12-02 06:00 PST. Required evidence: paths of the first Mystic full (v1nm025) pair on the alley, seed 6, posted in chat c3897f6.
+After checking it, record `ttp obligation receipt o426 "<evidence>" --milestone mystic-full-pair-0600`; this satisfies only this milestone.
+
+
+blocker sweep: still_blocked at 2026-12-03 03:47 PST (sweep 156); probe: test -e /home/smarton/fasth3/private/urgent-2698-answered || exit 1; why: safety: the user's pause (message id 2698: 'pause the forward-1, Sulphur 3 and adapter research jobs until it is answered'). The marker is created when task 1205 delivers the final answer (measured finish 07:54 PST); next check just after.; next check: 2026-12-03 08:00 PST; fingerprint: ce4f0dab70f925a7
+open blocker sweep: none covers it
+run 4475 woken by its probe at 2026-12-03 04:37 PST, exit 0: test -e /home/smarton/fasth3/private/urgent-2698-answered || exit 1

@@ -1,0 +1,66 @@
+#928 Harness: class fix for correction #1320, correction #1332: a gap left gets its search task, an order's own check is run not asked, cells land one by one
+kind: harness   status: queued   tier: standard (task_add)
+retry_when: test -f /home/smarton/fasth3/tt-metal/tt-project/state/harness-worktrees/t928/.checks-3379-done
+start_why: Paused by the user, user msg #1371 (about 21:05 PST 11-27): 'run at most 4 workers, only on landing work.' A harness class fix that no landing needs; held on the user's marker, never cancelled.
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+Goal: the misses behind correction #1320 and correction #1332 cannot recur unnoticed.
+Context:
+- correction #1320 (11-27, the user's words, verbatim): "Re #1319: yes, drop the swap-overlap cut (0.04 s a clip); put that effort on the K/Q wait and the uneven core/chip load. Re #1318: good; land each piece the moment its check passes, don't batch them." Miss: landings were planned as bundles (two low-res cells in one commit of task 884; a cell waiting for another cell's scores in task 821).
+- correction #1332 (11-27, the user's words, verbatim): "Re #1331: yes, run the 10 s quality check of FastH3 Preview with NVIDIA's exact Sol settings; the like-for-like row is needed. Also keep going on the Sol-H3-VAE port beside the decoder cuts, and look for the missing 0.7-1.0 s beyond today's list (e.g. text encode, set-up, host gaps between steps, the first step's extra cost)." Miss: the 18:45 PST reply on the stack reported 0.7-1.0 s left at the very best with no task searching beyond the list, and asked the user whether to run a check that the open order's like-for-like row needed.
+Do:
+1. A FastH3 charter note (the project's own prompt notes, like the existing 'Gap-table rows start side by side' note) titled 'A gap left gets its search; an order's own check is run; cells land one by one (FastH3, correction #1320, correction #1332)' with these rules and the two misses: (a) a table or reply that states a gap left to a user target after every listed cut queues, in that turn, a task that searches beyond the list, and the row `beyond-list` keeps an open owner while the gap left is above 0; (b) a measurement or quality check that an open order's own row needs is queued, not asked about; (c) each model-and-length cell or piece lands alone, in its own commit, the moment its own check passes: no spec or reply plans one landing for several cells, and a cell never waits for another cell's scores.
+2. The row linter (`tt-project/harness/bin/fasth3-rows-lint`) and its owners file (`fasth3-rows-owners.json` beside it): a row whose owner landed and which has an entry in the gap table's measured file counts as owned (today it prints 'no open owner' for row `matmuls`, landed by task 857 as 006e48b30d3 with 1.03 s measured); add the row `beyond-list`; set today's owners from `ttp status FastH3` by title: wait-for-kq -> 912 and the new per-head planning task; vae-decode -> 903, 913, 914, 915 and the new Sol-H3-VAE port task; beyond-list -> the new search task; like-for-like -> the new FastH3 Preview check.
+3. Tests for the linter change; commit in the harness repo (no push); `tt-project/harness/bin/tp-commit --check` lists none of your files at hand-off.
+Return: the note's text, the linter's output before and after, the commit.
+conclusion: which of the three rules now has a check that prints a line, and which is a note only.
+
+## Update
+Add to the note you write: when one piece of a still-open code task is to land alone, the coordinator clears the review task's dependency on that code task in the same turn it says so. Miss: review task 889 was told at about 18:40 PST 11-27 to land b3470869ad5 alone and still waited behind task 871 until 20:10 PST. Also set the rows-owners entry wait-for-kq to tasks 912 and 926.
+
+## Update
+The template upgrade committed the live harness's uncommitted changes as 9845ae30410e ("local harness changes before template upgrade": project.json). If they are an earlier attempt's edits of this task, continue from that commit (`git show 9845ae30410e`) instead of redoing them.
+
+## Update
+The template upgrade committed the live harness's uncommitted changes as a10adb433241 ("local harness changes before template upgrade": project.json). If they are an earlier attempt's edits of this task, continue from that commit (`git show a10adb433241`) instead of redoing them.
+
+## Update
+The template upgrade committed the live harness's uncommitted changes as 90e83779c17e ("local harness changes before template upgrade": project.json). If they are an earlier attempt's edits of this task, continue from that commit (`git show 90e83779c17e`) instead of redoing them.
+
+## Update
+The template upgrade committed the live harness's uncommitted changes as a4b98977b12e ("local harness changes before template upgrade": project.json). If they are an earlier attempt's edits of this task, continue from that commit (`git show a4b98977b12e`) instead of redoing them.
+
+## Update
+The template upgrade committed the live harness's uncommitted changes as d4975a9d25e3 ("local harness changes before template upgrade": project.json). If they are an earlier attempt's edits of this task, continue from that commit (`git show d4975a9d25e3`) instead of redoing them.
+
+## Update
+The template upgrade committed the live harness's uncommitted changes as 9c2e4c0791a8 ("local harness changes before template upgrade": project.json). If they are an earlier attempt's edits of this task, continue from that commit (`git show 9c2e4c0791a8`) instead of redoing them.
+
+## Update
+The template upgrade committed the live harness's uncommitted changes as 6b667f0b1c3d ("local harness changes before template upgrade": project.json). If they are an earlier attempt's edits of this task, continue from that commit (`git show 6b667f0b1c3d`) instead of redoing them.
+
+## Update
+The template upgrade committed the live harness's uncommitted changes as 34c593f603f4 ("local harness changes before template upgrade": checks/h3-host-tests.sh). If they are an earlier attempt's edits of this task, continue from that commit (`git show 34c593f603f4`) instead of redoing them.
+
+## Update
+The template upgrade committed the live harness's uncommitted changes as 18cdf85c5297 ("local harness changes before template upgrade": project.json). If they are an earlier attempt's edits of this task, continue from that commit (`git show 18cdf85c5297`) instead of redoing them.
+
+## Update
+The template upgrade committed the live harness's uncommitted changes as adb45af50755 ("local harness changes before template upgrade": project.json). If they are an earlier attempt's edits of this task, continue from that commit (`git show adb45af50755`) instead of redoing them.
+
+## Update
+The template upgrade committed the live harness's uncommitted changes as 0cb72fb373cf ("local harness changes before template upgrade": bin/fasth3-blx04-ranks.json). If they are an earlier attempt's edits of this task, continue from that commit (`git show 0cb72fb373cf`) instead of redoing them.
+
+## Update
+The template upgrade committed the live harness's uncommitted changes as cda57a2a62ea ("local harness changes before template upgrade": project.json). If they are an earlier attempt's edits of this task, continue from that commit (`git show cda57a2a62ea`) instead of redoing them.
+
+## Update
+The template upgrade committed the live harness's uncommitted changes as b757528c4062 ("local harness changes before template upgrade": project.json). If they are an earlier attempt's edits of this task, continue from that commit (`git show b757528c4062`) instead of redoing them.
+
+
+summary:
+Ran the mechanical step left by run 3327: its 2 failing tests in bin/tests/test_fasth3_gap_row.py fail because ttp checks runs in a clean checkout of the harness repo where the untracked project-root folder tt-project/t879/ is absent, so the test's copy of t879/GAP.md raises FileNotFoundError. Fix: skip both tests when t879/GAP.md is absent (pytestmark skipif), committed as 2b91f521 on ttp/harness-t928. Both tests run where t879 is present and skip in clean checkouts; with the fix all three checks commands of run 3327 pass. Also committed tracked tt-project/t914 chain-state files with tp-commit (48f95528559); tp-commit --check now lists none of my files.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

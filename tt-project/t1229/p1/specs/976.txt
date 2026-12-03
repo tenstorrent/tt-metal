@@ -1,0 +1,24 @@
+#976 Re-planned review of task 791's row-parallel to_out: read job 076, one arm-pair per job, verdict, landing with the switch not on
+kind: review   status: queued   tier: standard (task_add)
+start_why: user msg #1371: 'Only work that lands in serving within a day counts.' The switch is not on by default and no landing in serving needs it; the user's pause on study work holds it
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+differs from #809: re-planned after four failed reviews in 48 h in this lineage (tasks 782, 791, 806, 809): job 076's failure is read first and the A/B runs as one arm-pair per job. It starts only when the user restarts study work.
+Goal: a verdict on task 791's row-parallel to_out (switch MINIMAX_H3_TO_OUT_ROW_PARALLEL) and, on a pass, its landing on ltx-rt with the switch left as it is (not on).
+Context:
+- Landing head 33316b3dd06c98efb3d6ac0671ebca9745f41ff6 on branch ttp/t809-land-791-to-out-rp-r2, unpushed; `ttp checks` passed on it on 11-28. Rebase it onto the current ltx-rt first.
+- Review 809 ended with no verdict when its budget ran out (state/runs/3444/result.json). Its 10 s A/B job (blx04 broker job 076, submitted 05:12 PST 11-28) ended 'status failed exit 3' after 576 s; the output folder /home/smarton/fasth3/data/t809/out/batch-f243 was never made. Unread: the broker's log of job 076 and /home/smarton/fasth3/data/t809/post809.out.
+- Task 791 measured 22 ms a step at 6 s and 30 ms at 10 s, about 0.2 s a 10 s clip at 8 steps.
+- Open question from review 809: the audio vocoder's trace guard raises on a traced decode of a shape with no prepared audio CCL while another shape's trace is live. Say whether this change touches that path.
+Steps: 1. read job 076's log and post809.out and name the cause. 2. rebase; build a tree for the head. 3. A/B rows at 6 s and 10 s, one arm-pair per preemptable broker job (at most 600 s, never 1200 s), against task 791's numbers. 4. quality. 5. one e2e on the landing head. 6. on a pass publish with `ttp push --detach`, then `ttp note "landed: <sha> <what>"` and a note to sulphur.
+- cells: to-out-6s, to-out-10s
+- reconcile: per-step x steps + stages = whole clip, residue named
+- ab-check: each bucket beside the earlier A/B of the same stage (task, saving per step); profiler overhead a bucket; a gap is reconciled or named
+- verdict: PSNR/PCC/audio cosine are a first pass; video: VBench not worse than dense plus a side-by-side look (visible artifacts or tile seams fail); audio: its own quality (loudness, clipping, noise, speech/sync where there is speech) for dense and the arm alike, not similarity to dense; a first-pass miss is reported, never a drop
+- gap: clip time against the target (3.7 s for the 10 s clip); each open cut with seconds per clip, measured or estimated; the gap left
+- conclusion: the cause of job 076's failure, the A/B rows, the verdict and the landed commit or why not.
+Restrictions restated: device jobs only through blx04's broker, preemptable, users first; no 1200 setting; never `pytest -m 'not device'`; all LTX model work is stopped. This task opens and changes no PR.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

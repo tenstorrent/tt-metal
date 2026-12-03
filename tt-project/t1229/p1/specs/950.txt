@@ -1,0 +1,15 @@
+#950 Harness: correction #1382, correction #1388, correction #1392: a turn lists newer user messages first and applies a relayed order in full that turn
+kind: harness   status: queued   tier: standard (task_add)
+start_why: user msg #1371: 'run at most 4 workers, only on landing work'; a harness task no landing needs waits for the user's word
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+Goal: the class behind correction #1382, correction #1388 and correction #1392 has one recorded fix, and each record is linked to it.
+Context: on 11-27 the user's relayed orders at 21:54 PST (correction #1382), 22:24 PST (correction #1388) and 22:44 PST (correction #1392) arrived while the coordinator was answering an older digest. Each was flagged 'likely correction' (a repeat of message id 971, same class as message id 975), though none corrects a fact FastH3 stated: each is a new order. The coordinator applied each in full in its next turn. The Course check refuses a summary-only reason twice within 7 days ('correction none refused'), and the earlier class task for correction #1371, correction #1377 and correction #1380 was added before the 22:24 and 22:44 messages, so it does not count for them. Never cancel or edit that earlier task.
+The class fix: (a) a coordinator turn's first tool call lists user messages newer than the digest's newest (`ttp said "pass everything without my word" -n 3 --days 1`, full text with `--json`), and the turn answers every one; (b) a relayed new order flagged 'likely correction' that corrects no fact we stated is applied in full that turn, citing memory rule M-ff6c as its class fix.
+Steps: 1. Read the project's charter notes in the harness repo. If rules (a) and (b) are both there, change nothing in them; else add them as one short section with the miss (the three messages and times above). 2. Run `tt-project/harness/bin/ttp task FastH3 relink-fix 1382 <this task's id> --why "<one line>"`, and the same for 1388 and 1392. 3. Check read-only that the Course check no longer lists them: call `coursecheck.recurring(db, 1)` and `correction.digest_lines(db, now)` from the harness runtime and quote the output in the hand-off.
+Limits: CPU only; no device job, no broker submit, no exabox. Edit only files in the harness repo (/home/smarton/fasth3/tt-metal/tt-project/harness); commit with tt-project/harness/bin/tp-commit (no push); `tp-commit --check` lists none of your files at hand-off. This task opens and changes no PR.
+Return: the section added (or 'already present'), the three relink-fix outputs, the Course check lines.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

@@ -1,0 +1,100 @@
+#901 Sparse ring attention: keep each layer's plan across steps when the mask is held (plan cache; o93; follow-up of task 872)
+kind: code   status: queued   tier: standard (task_add)
+retry_when: bash /home/smarton/fasth3/tt-metal/tt-project/worktrees/t901/tt-project/t901/probe901.sh
+start_why: qwait-901-own: paused by the user, user msg #1371 (about 21:05 PST 11-27): 'Ship, don't study.' 'Only work that lands in serving within a day counts.' The plan cache (at most 0.53 s a clip, 598 added 
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+Goal (order o93): when the Sol mask is held across steps, stop rebuilding the plan inside the sparse ring attention op on every call: keep each layer's plan (balance pre-pass result, step plan pages, member tables) from the step that built it and reuse it.
+
+Context:
+- User's words (message id 1221): 'if the 2.34 ms is real, reusing or caching the mask is the cheapest cut.' Target: NVIDIA's 3.7 s for the 10 s 1344x768 clip; 1.55x over dense per sparse step needs the sparse step to drop from 1414 to 1217 ms (dense 1886 ms), about 4 ms a call.
+- Task 872's reconcile (tt-project/t872/ANSWER.md), sparse call at the 10 s shape, 11.78 ms a call on main, 50 sparse calls a step: the mask pass is 2.28 ms a call = balance pre-pass 1.13 (compute/sparse_ring_sdpa.cpp:146, behind reader :495 and balance :101, :154, :253) + mask read and step plan 0.39 (compute/sparse_ring_streaming.hpp:1126, :1135, behind reader :608-698) + member tables 0.77 (step_pieces at sparse_ring_streaming.hpp:1310). All three run inside the op on every call, so the model-level held-mask test of task 773 never skipped them.
+- Sizing from task 872: a plan cache needs held masks; 34 MB a chip in DRAM for 50 layers; saving up to 1.52 ms a call = 76 ms a step = 0.53 s per 10 s clip (350 calls); about 4 agent-days. Held-mask quality was unknown when this was queued.
+
+Stop condition, checked first (go/no-go): read the results of tasks 890 (10 s A/B: Sol against held masks against a host-delay control, with the held clips' quality verdict) and 891 (profile marks inside the balance kernel) with `ttp task FastH3 show <id>` and their result.json. If held masks fail the quality verdict, or the parts a cache can skip come to under 0.2 s per 10 s clip, do not code: hand off the numbers as a proposal to the user with `breakdown: <path to the profile table>` and `alternatives sized: <list>`. The line stays open; only the user drops it.
+
+Steps if go:
+1. Design note: where the plan lives (DRAM pages per layer and chip), how a held mask is recognised, how the cache is invalidated when the mask changes, memory check against 34 MB a chip.
+2. Code behind a switch, default off until its device test passes; then on by default with the off switch kept.
+3. CPU tests by exact id. Device test: output with the cache on is bit-identical to off for a held mask.
+4. Unprofiled timing A/B at the 10 s shape with a real Sol mask, 60 replays an arm, as one batched job; then one clip-level A/B at 10 s.
+Where: ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/ (compute and dataflow sparse ring files), sparse_ring_balance_plan.hpp, sparse_ring_sdpa_program_factory.cpp, models/tt_dit/models/transformers/minimax_h3/sol_prepass.py.
+cells: cache-off-10s, cache-on-10s
+ab-check: each bucket beside the earlier A/B of the same stage (task, saving per step); profiler overhead a bucket; a gap is reconciled or named.
+reconcile: per-step x steps + stages = whole clip, residue named.
+gap: clip time against the target (3.7 s for the 10 s clip); each open cut with seconds per clip, measured or estimated; the gap left.
+verdict: PSNR/PCC/audio cosine are a first pass; video: VBench not worse than dense plus a side-by-side look (visible artifacts or tile seams fail); audio: its own quality (loudness, clipping, noise, speech/sync where there is speech) for dense and the arm alike, not similarity to dense; a first-pass miss is reported, never a drop.
+
+Delivery: ltx-rt through its review: fast-forward by `ttp push` after one standard e2e through a broker on the exact landing head.
+Return: go/no-go with its numbers; if go: ms a call, ms a step and seconds per 10 s clip before and after, the commit, follow-ups.
+
+Restrictions (binding): all LTX work is stopped by the user; never use a 1200 setting on any box (no 1200 MHz, 1200 s or 20 min job); blx06 and held boxes are off limits; blx04 device jobs only through its broker after `ttp occupancy blx04 --step test`, one at a time, `--preemptable`, 600 s, batched, users first, never take the box from a user or a live stream, no profiler build on blx04 (profiles run on exabox only); exabox only as self-ending Slurm batch jobs through tt-project/exabox/submit.sh, at most 30 minutes and never 20, never preempt, never a node drained, reserved or held for others, at most 4 nodes, all ssh over tt-project/harness/bin/fasth3-exabox-conn (no own route, parallel ssh or retry loop); scoring only through tt-project/harness/bin/fasth3-score; no PR to main, no raw git push; never `pytest -m 'not device'`; commit tracked tt-project files with tt-project/harness/bin/tp-commit (`tp-commit --check` lists none of yours at hand-off).
+
+## Obligation o93 (urgent, owed to the user)
+User #971: optimize attention and make e2e times much faster. Research how SOL and other NVIDIA sparse attention skip work, make them as fast on TT (tile grouping, LLK sub-tiles), with Opus. Send a plan with top candidates and expected gains first, then start; report each finding with before/after per-step and e2e numbers; serving changes land on ltx-rt with an off switch.
+This task is a required owner. Record durable progress with evidence (a commit, a file, a URL) at least every 2 h: `ttp obligation progress o93 "<evidence>"`. Once the deliverable exists and you checked it: `ttp obligation receipt o93 "<evidence>"`. Running, waiting or finishing this task without a receipt leaves it owed.
+
+### Obligation o93 milestone plan
+Due: 2026-11-26 23:30 PST. Required evidence: #763's ranked plan (top candidates, sized gains, code-task specs, answer to the 32-thread vs 32x32-tile question) sent to chat say-de8f5c40.
+After checking it, record `ttp obligation receipt o93 "<evidence>" --milestone plan`; this satisfies only this milestone.
+
+### Obligation o93 milestone gap
+Due: 2026-11-27 14:00 PST. Required evidence: #764's before/after per-step numbers for dense vs SOL on 10Eros 6 s and 10 s on blx04, with broker job ids and the cause of the 0.99x.
+After checking it, record `ttp obligation receipt o93 "<evidence>" --milestone gap`; this satisfies only this milestone.
+
+### Obligation o93 milestone k1160-breakdown
+Due: 2026-11-27 12:30 PST. Required evidence: Per-call table from a device profile on exabox: compute, ring K/V transfer, mask pass, sync waits and the rest, summing to the unprofiled sparse call, with the fixed and per-kept parts.
+After checking it, record `ttp obligation receipt o93 "<evidence>" --milestone k1160-breakdown`; this satisfies only this milestone.
+
+### Obligation o93 milestone k1160-sizing
+Due: 2026-11-27 13:30 PST. Required evidence: Sized saving per call, per sparse step and per 10 s clip, with memory fit, for the sparse ring and for the head-parallel all-to-all layout, reported to the user's chat.
+After checking it, record `ttp obligation receipt o93 "<evidence>" --milestone k1160-sizing`; this satisfies only this milestone.
+
+### Obligation o93 milestone k1212-vsa-sizing
+Due: 2026-11-27 20:00 PST. Required evidence: the VSA sizing table (ms per call, per sparse step and per 10 s clip at 10% kept, memory fit, agent-days) beside the Sol, sparse ring and head-parallel rows, with a yes/no on beating Sol on TT, replied in the user's chat.
+After checking it, record `ttp obligation receipt o93 "<evidence>" --milestone k1212-vsa-sizing`; this satisfies only this milestone.
+
+
+## Update
+urgent: the user ordered every gap-table row at once (message id 1281, 17:30 PST 11-27: "go after every row at once, not one by one ... plan cache for held masks ... Each lands as soon as it passes"). Start now; do not wait for tasks 890, 891 or 842.
+- Code the plan cache, its CPU build, device-free tests by exact id and the unprofiled timing A/B now. The held-mask quality verdict (task 890's A/B at 10 s, expected about 19:00 PST 11-27) decides only whether held masks go on by default: read its result before your hand-off; if it is not in, hand off the cache behind the held-mask switch with the timing numbers.
+- Task 891's profile marks inside the balance kernel are not needed to code this; exabox has no free node of ours tonight, so nothing of yours goes there.
+- Base your branch on the head of branch ttp/t871-land-main-s-66705-faster-pooled-entry-bi (ee405fbbaf9 = ltx-rt 98bac7b10f3 + main's #66705 + the row-max cut; same kernel files) and rebase onto origin/ltx-rt before hand-off (ltx-rt moved to d7b4928b5ca at about 17:30 PST). Two other tasks edit the same kernel in parallel (member-table build in step_pieces; the per-piece load deal in the balance planner): keep your change local to the plan's storage and lookup.
+- Device jobs: blx04's broker only, preemptable, batched, at most 600 s a job, never any 1200 setting; no profiler build on blx04.
+gap: clip time against the target (3.7 s for the 10 s clip); each open cut with seconds per clip, measured or estimated; the gap left
+
+## Update
+From task 891 (done 19:08 PST): the 1.12 ms balance pre-pass is planning (0.88 ms in the balance kernel on one core a chip, `plan_unit_tables` alone 0.72 ms; 0.21 ms waiting for cost reads). A plan cache for held masks should skip the balance kernel's planning, not only the SDPA cores' mask read and step plan (0.39 ms). If yours does not yet, name that as the step left in your hand-off with its estimate (at most 1.10 ms a call, about 0.26 s a 10 s clip net); do not start a rebuild past your budget.
+
+Folded follow-up from #912 (same file tt-project/exabox/submit.sh): Sparse ring K/V stream: design and L1 budget for receivers more than one piece ahead, with the iteration's first piece sent before the plan (only if #905's B2 leaves 0.2 ms a call or more of K wait)
+Run only after #905 reports and only if its B2 arm still shows 0.2 ms a call or more of mid-iteration K wait on each chip's heaviest core (compute slot 54 of branch ttp/t912-continue-per-step-marks-for-the-k-q-wait, c076546c5a2; today 0.50 on ltx-rt, 0.27 on main; tt-project/t912/ANSWER.md sections 3-4). Repo tt-metal, kernels ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/sparse_ring_reader.cpp (K/V stream loop about :860-985; the comment at :867 says why credits run one piece ahead today). CPU only first: design per-receiver credits so a fast receiver can run N pieces ahead without a multicast overwriting a page a slow core has not popped, and size the extra K/V pages against L1 with tt-project/t820/l1budget820.py; add the iteration's first K/V fetch and send before the mask read and step plan (measured ceiling 0.14 ms a call on a chip's heaviest core, 0.25 mean). Go to code and one exabox A/B only if the sized saving is 0.2 ms a call or more with identical output; else hand off the numbers as a proposal to the user. ab-check: each bucket beside the earlier A/B of the same stage (task, saving per step); profiler overhead a bucket; a gap is reconciled or named. gap: clip time against the target (3.7 s for the 10 s clip); each open cut with seconds per clip, measured or estimated; the gap left. Never on blx04; exabox only through tt-project/exabox/submit.sh.
+
+## Update
+urgent: the blx04 queue for rank-3 chains is over an hour.
+update (coordinator, 20:35 PST 11-27): your op-level A/B (60 replays an arm, no model load) may also go to exabox if a build of your head fits there: one self-ending Slurm batch job through the project's exabox submit script on bh-glx-120-a06u08 (the only usable device node; shared; at most 30 minutes, never 20; never preempt; no salloc), only through the shared connection tool fasth3-exabox-conn (never `ssh exabox-login`). First read `df -i /data` through it: under 200,000 free inodes, stage nothing new and stay on blx04. Whichever gives the op-level A/B first counts; cancel the other. The clip-level A/B (cache-off-10s, cache-on-10s) stays on blx04. Ack with `ttp note "update: ..."`.
+
+## Update
+qwait-901-own: paused by the user, user msg #1371 (about 21:05 PST 11-27): 'Ship, don't study.' 'Only work that lands in serving within a day counts.' The plan cache (at most 0.53 s a clip, 598 added lines, its chain refused) cannot land within a day; no review is queued for its head 824b7a46bf0f. Held until he says resume (marker state/user-restart-study).
+
+## Update
+update (coordinator, 11:40 PST 11-28; size check, key size-901):
+why this size: head 824b7a46bf0f sits on the old ltx-rt base 006e48b30d3 and carries task 871's two commits under the plan cache's own two (a9964190733 and 11b30934a98: +336/-67 lines over 17 files), so it adds 598 lines against today's ltx-rt.
+Beyond its title the head holds those two commits of task 871, the change it was built on. Before any push: rebase onto the ltx-rt tip, drop what of task 871 is already there, and count again; push only your own commits. If they still add over 400 lines, list what they hold with the order that covers each before the lean-code check runs on that exact head. The task stays held as it is (study pause, message id 1371).
+
+summary:
+Plan cache for held Sol masks is coded behind H3_SOL_HOLD=1 (default off) and now rebased onto ltx-rt 006e48b30d3: code commits a9964190733 and 11b30934a98 (+336/-67 lines, 17 files) on top of task 871's two commits; its 2 CPU tests pass on the rebased head (2 passed in 2.19 s). Update 2 answered: a reuse call already skips the balance kernel's planning (readers take their unit tables from the saved plan page, the balance core reads the saved partner page and runs only the swap exchange, no cost page goes round the ring), so the whole 1.13 ms balance pre-pass is the target; what is left uncached is the mask read and step plan (0.39 ms a call) and the member tables (0.77). No number is measured yet: no device job of this task had ever run, because my own submit wrapper refused whenever any FastH3 job ran or waited (60+ refusals) and two copies of the chain ran at once. I stopped the old drivers, routed the submit through fasth3-blx04-locked-run (rank 3, now on the waiting list) and relaunched both chains at 20:10 PST: device tests and the op-level A/B (60 replays an arm), then the clip-level A/B (cells cache-off-10s, cache-on-10s). Task 890's held-mask verdict is not in (queued), so the cache stays behind the switch. Clip time today: 13.15 s Sol on ltx-rt, about 12.1 s with #857's matmul gain, 8.39 s over the 3.73 s target; this cut is estimated at 0.26 s a clip net (at most 0.385 s), unmeasured.
+
+followups:
+[
+  {
+    "title": "Sparse ring K/V stream: receivers more than one piece ahead, first piece sent before the plan (folded from #912; o93)",
+    "spec": "Repo tt-metal, base origin/ltx-rt. Run only after task #905 reports, and only if its B2 arm still shows 0.2 ms a call or more of mid-iteration K wait on each chip's heaviest core (compute slot 54 of branch ttp/t912-continue-per-step-marks-for-the-k-q-wait, c076546c5a2; 0.50 on ltx-rt, 0.27 on main; tt-project/t912/ANSWER.md sections 3-4). CPU only first: design per-receiver credits; size the extra K/V pages against L1 with tt-project/t820/l1budget820.py; first K/V fetch before the mask read (ceiling 0.14 ms a call on the heaviest core, 0.25 mean). Code and one exabox A/B only if the sized saving is 0.2 ms a call or more with identical output; else hand off a proposal. Never on blx04; exabox only through tt-project/exabox/submit.sh. ab-check: each bucket beside the earlier A/B of the same stage (task, saving per step); profiler overhead a bucket; a gap is reconciled or named. gap: clip time against the target (3.7 s for the 10 s clip); each open cut with seconds per clip, measured or estimated; the gap left."
+  }
+]
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it
+proposed follow-ups (id: title):
+- (no id: it came after the cap on follow-ups proposed one by one, or was filed as an upstream note): Sparse ring K/V stream: receivers more than one piece ahead, first piece sent before the plan (folded from #912; o93)
+code route arm: claude (pin)

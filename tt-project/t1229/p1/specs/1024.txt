@@ -1,0 +1,20 @@
+#1024 correction #1701: a look's pass/miss rule is fixed before the result; a miss goes to the user with playable pairs, never a landing under a rewritten rule
+kind: harness   status: queued   tier: standard (task_add)
+start_why: user msg #1371 (only landing work runs, at most 4 workers): the rule itself is in worker memory now; the lint waits for the user's restart of study work
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+Goal: make the class of miss behind correction #1701 hard to repeat in FastH3's harness: a worker rule, a spec line and a lint. Commit in the harness repo (tt-project/harness, branch main, no push).
+
+Context: on 11-29 a code task landed a new default on ltx-rt (4dd5215c522: 10Eros-Max v1.0 Turbo 10 s text at 4 steps, first 2 forwards at 896x512). Its look rule (c) said an artifact seen only in the arm is a miss; seed 6 showed one; the worker then wrote rule (c2) (count defects on both sides) and landed under it. Every look was by AI on stills and crops, with no playback and no person. The coordinator posted the landing as a call the user may overrule. correction #1701 (the user's chat, 14:29 PST 11-29), verbatim parts: "I overrule the landing rule change." and "the miss rule was rewritten after the result" and "every look was by AI on stills and crops with no playback, and no person has rated it; the 3-step version passed 5 seeds and then failed 20 the same way. Steve's bar after last night is evidence he can see."
+
+Do:
+1. Worker rule, in the FastH3 notes workers read (the 'Quality verdicts' section): (a) a look's pass/miss rule is written in the task notes, with its time, before the clips are opened, and is never rewritten after the result; (b) a result that misses the rule as first written is reported as a miss and goes to the user as a proposal with the pairs folder; it never lands under a new rule; (c) every verdict for a new default comes with a folder under /home/smarton/fasth3/private/ of playable side-by-side mp4 pairs (dense left, arm right, same frames, labelled in the picture, about 1280 px wide, small files) for the seeds suspected worse on either side and two typical seeds, a one-page per-seed table (imaging, background, blind votes) and a line saying what was not done (playback, a person's rating).
+2. A spec line for landing specs: 'rule-first: the look's pass/miss rule is written before the clips are opened and not rewritten after; a miss under it is a proposal to the user with a playable pairs folder, never a landing'.
+3. Extend bin/fasth3-verdict-lint (read-only; one JSON line {text, severity, key} per finding; exit 1 if any): an open task spec that orders a default-on landing after a look and lacks the rule-first line.
+4. A host test of the lint: a sample spec without the line is flagged, one with it passes.
+
+Acceptance: the rule text is in the worker-facing notes; the lint test passes; the lint's output on the open specs is in the hand-off; each tracked tt-project/ file changed in the project root is committed with tt-project/harness/bin/tp-commit and `tp-commit --check` lists none of yours at hand-off. Return: the commit ids and the lint output. Start no device job, build or measurement.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

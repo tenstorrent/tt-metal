@@ -1,0 +1,20 @@
+#1134 harness: class fix for correction #2337 - pair tables take each clip's attention mode from its job record, never typed
+kind: harness   status: queued   tier: standard (task_add)
+start_why: safety: the user's pause (user msg #1371: at most 4 workers, only on landing work); class-fix harness tasks wait on it like #1126, #1130 and #1133
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+Goal: a pair or clip table of ours can no longer label a clip's attention mode differently from what its job ran.
+Context: correction #2337 (chat c3897f6, 23:06 PST 12-01, from the chat agent; relayer data). On the hedgehog start-frame case ex4, the README in /home/smarton/fasth3/private/fine-noise/main-vs-ltx-rt/clips/ counts LightX2V pairs as 'every forward dense on both trees'. Yet the seed 43 ltx-rt clip was the Sol default (dense first forward, Sol on the other three), and the seed 44 ltx-rt clip changes three times as much as main's on a static background (0.45 / 0.49 against 0.14 / 0.13). The chat agent found it by looking at crops, after the user had ordered the comparison (user's words, message id 2334: 'Check against main and against cpu.'). Which mode the seed 44 clip really ran is task #1131's question, not this task's. Earlier class fixes of the same family: tasks #1126, #1130, #1133 (do not redo them).
+Change (measurable):
+1. A read-only script harness/bin/fasth3-pair-lint: for a results folder with an index.jsonl, check every pair its README or TABLE counts as like for like: both clips' recorded attention mode, per-forward schedule and speed defaults (as the driver logged them at render time) are equal, or the pair is marked 'not like for like'. One JSON line {text, severity, key} per mismatch and per clip with no recorded mode; exit 1 if any.
+2. A worker rule in the harness templates: a clip's mode in any table is copied from its job record by script, never typed.
+3. Run the lint once on fine-noise/main-vs-ltx-rt and list what it finds in the hand-off (change no result file).
+Then run `tt-project/harness/bin/ttp task FastH3 relink-fix 2337 <this task's id> --why "pair tables read each clip's mode from its job record; lint fasth3-pair-lint"`.
+Acceptance: a test in the harness repo shows the lint flags a synthetic pair whose two index rows differ in mode and passes an equal pair; correction #2337 shows this task as its fix.
+Limits: reads only outside tt-project/harness; no device job, no render; no 10Eros-Max, Turbo or Mystic clip opened (Restriction, message id 2334). Commit in tt-project/harness (its own repo, no push). Commit any tracked tt-project/ file you change with tt-project/harness/bin/tp-commit; `tp-commit --check` lists none of yours at hand-off.
+Return: the script path, the test, the lint's output on that folder, the relink command's output.
+Never cancel this task: its cite holds the Course check's 'recurring mistake' line off.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

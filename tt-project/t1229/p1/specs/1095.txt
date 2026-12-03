@@ -1,0 +1,18 @@
+#1095 harness: class fix for correction #2109 (a relayed two-pass order tagged as a repeat of message 971): model card line on every quality spec, with a lint
+kind: harness   status: queued   tier: standard (task_add)
+start_why: safety: the user's pause (user msg #1371: at most 4 workers, only on landing work); a harness class fix is not landing work
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+correction #2109: message id 2109 (02:50 PST 12-01, chat c3897f6, relayed by the chat agent) was tagged by the daemon as a likely correction that repeats message 971. It corrects no fact this project stated: it is a new lead (the 10Eros-Max card's two-pass recipe with a learned latent upscaler) and it reverses the relayer's own earlier stop of that recipe (messages 1862 and 1863, 11-30). The coordinator applied it in full the same turn (a pinned priority-1 task under o364).
+Class: a model card names a setting (passes, first-pass resolution, upscaler) that we do not run and that no arm covers. A rule for the class exists: the coordinator prompt note 'Model cards in plans (FastH3, correction #1075)'. It covers research and plan specs only; the bug-hunt work specs of 11-30 and 12-01 carried no model card line, so the card's two-pass never came up as an arm.
+Do:
+1. Find that note in the harness repository (grep for 'Model cards in plans'). Extend it: every work or code spec that judges the quality of a named model (10Eros-Max, Mystic, HyperFlow, LightX2V, base H3) carries the model card line too. Add the miss with its time.
+2. Add a read-only lint `bin/fasth3-card-lint` in the harness bin folder, run by the daily review like the other lints: one JSON line {text, severity, key} per open task spec that names one of those models with 'shimmer', 'flicker' or 'quality' and lacks a 'model card:' line; exit 1 if any.
+3. Run `ttp task FastH3 relink-fix 2109 <this task's id> --why "<one line>"`.
+4. Commit in the harness repository (tt-project/harness is its own git repository; no push).
+Never cancel this task: its cite is what holds the Course check's 'recurring mistake' line off.
+Return: the note's new text, the lint's path with a sample run, the relink output.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

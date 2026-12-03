@@ -1,0 +1,17 @@
+#1011 Class fix for correction #1613: a small-sample miss on a large gain gets a 20-seed check; no cell ordering when all cells are cheap to render
+kind: harness   status: queued   tier: standard (task_add)
+start_why: user msg #1371: only landing work runs until the user restarts study work; this class fix is no landing
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+Class fix for correction #1613 (the user's message of 21:31 PST 11-28).
+Misses: (1) chat replies on the evening of 11-28 (the 21:13 PST one among them) reported the 10 s step-cache cells of 10Eros-Max Non-Turbo as not holding from 5 pairs a cell ('2 of 5 clips softer') for a gain of 96.1 -> 43.9 s, with no per-seed numbers. The user: "how much softer? try 20 seeds before and after and make sure the problem is real." (2) Replies and task 1007's spec put the 15 s Mystic cells in an order, one behind another. The user: "just re-render, including with chili" (the relayer: do not spend time ordering cells). (3) Camera-motion test prompts relied on a camera clause the serving code appended; it is off since ltx-server main 57385d8f7.
+Fix, in the FastH3 harness (commit in the harness repo; no push):
+(a) a coordinator prompt note 'Small-sample misses on a large gain': a cell whose speed gain is over 20% and whose quality check misses on fewer than 10 pairs is reported as a first result with per-seed numbers (sharpness, VBench imaging, how many are softer and by how much), and its 20-seed check is queued in the same turn; no reply or spec gives such a cell a final verdict before that.
+(b) a read-only lint `bin/fasth3-smallsample-lint` (run by the daily review): one JSON line {text, severity, key} per open task spec or memory decision that reports a miss on '5 pairs', '5 seeds' or 'N of 5' beside a gain over 20% and names no 20-seed follow-up; exit 1 if any.
+(c) the same note: when every cell of a matrix renders within about 3 box-hours, specs render them all in batched jobs; no spec or reply orders cells or asks for an order.
+(d) every quality spec with camera-motion clips carries the line 'camera: each test prompt names its own camera move'.
+Acceptance: the note is in the coordinator's prompt notes; the lint runs on the current records with no false line; both committed. If the correction's record does not name this task, run `ttp task FastH3 relink-fix 1613 <this task> --why "class fix for correction #1613"`. Never cancel this task: its cite keeps the recurring-mistake line off.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

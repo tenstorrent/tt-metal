@@ -1,0 +1,29 @@
+#1228 question: task 1205's final hand-off for the chat: its rule's verdict on the pick, the note to sulphur, the 29-against-23 grey level reconcile (read only)
+kind: question   status: done   tier: standard (task_add)
+
+spec:
+urgent: the chat (c3897f6) is owed these lines from a finished hand-off. Read only: no render, no device job, nothing written outside your own task folder.
+Goal: one short answer for the chat, answer first, under 900 characters, figures labelled by task.
+Read whole: tt-project/state/runs/4471/result.json (task 1205's final hand-off) and tt-project/state/runs/4455/result.json (task 1220's fold).
+Report, in this order:
+V: how task 1205's own chain rule reads the pick (arm mlev085: each fed-back frame matched in luma mean, spread and saturation to the stream's first picture, then its detail levelled to 0.85 of it) beside the coordinator's rule (level = the last clip's detail within 0.8-1.25 of clip 1's and no clip above 1.6): which clause differs, and its own look at the stills. At 03:58 PST its table read 'neither' while task 1220's fold passed the arm.
+S: whether a note to sulphur went out from task 1205 (its line S; confirm with `ttp note --status <id>`): the id, the time and what it told them. If none went out, say so plainly in the first line of your result.
+R: the reference-mode clip (blx04 job 411): what the hand-off says beyond 'dark in the middle'.
+L: task 1220's reconcile of the 29 grey levels HyperFlow 8 loses over 8 clips (16.5 at each clip's first frame, 10.4 in the frame grab, 2.1 inside the clips) with the 23 between clip ends.
+X: what the hand-off lists as left, and the reasons its cells swap-path and bisect are unrunnable.
+Say 'not in the file' where a line is missing; never estimate. Put the key lines first in your result.
+Context: user's words (verbatim, message id 2747): "find the smallest change that keeps a chained LightX2V stream's detail level over 8 clips without making a single clip visibly soft". The chat got the pick and its rows at 04:23 PST and the pairs' paths after that: do not repeat rows already sent, give only what is new.
+no_push: read only
+conclusion: the five lines above.
+cells: read
+
+summary:
+V: task #1205's own rule still reads 'neither' on the pick; the coordinator's passes. Same clause, "no clip above 1.6", on another scale: its measure reads about 1.2x the chat's, so clips 1, 5-8 read 1.72 1.63 1.70 1.72 1.88. Rule not rewritten. Its look at stills (clips 1, 4, 8, join 7-8): level with a creep, none visibly soft; not watched at speed.
+S: sent 04:36 PST, both read by sulphur: note 0518899e14029d27 (the pick as text for their client or serving, limits, both verdicts) and f3feedce75cff822 (R).
+R (job 411): no pops or flash, cadence 0.43 against 0.29; luma 122, 65 over frames 28-120, 121 at the end. Cause unknown.
+L: not in task #1220's file. Task #1216's rows: 29 is from the start picture (127.0 to 98.0), 23 from clip 1's end (121.4).
+X: left: R's cause, default-on (another task). swap-path: fault shows without the swap. bisect: main and head show the same held frames.
+Sources: tt-project/state/runs/4471/result.json (task #1205's final hand-off: lines V, S, R, X, cells_unrunnable), tt-project/state/runs/4455/result.json (task #1220's fold: it passes the arm on the chat's scale, 1.02 and highest 1.48, and has no grey-level reconcile, only 'grey 123 -> 99'), tt-project/state/runs/4462/result.json and /home/smarton/fasth3/private/hyperflow-chain8/hop-rows.txt (task #1216: the 16.5 / 10.4 / 2.1 split is its own, over all 8 clips from the start picture 127.0 to clip 8's end 98.0; clip 1's end is 121.4, so the 23 leaves out clip 1's own 5.6). `ttp note --status` on both ids returned 'delivered: sulphur's daemon read note ...'; the send times (04:36:28 and 04:36:40 PST) are from run 4471's output log. The L subtraction is mine from task #1216's recorded rows, not a line in either hand-off. Read only: nothing rendered, submitted or changed.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it

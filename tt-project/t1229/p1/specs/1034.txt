@@ -1,0 +1,18 @@
+#1034 Class fix for correction #1773, correction #1774: card rows for reference arms, and a re-ranked suspect list reaches the running tasks the same turn
+kind: harness   status: queued   tier: standard (task_add)
+start_why: user msg #1371 (study pause: at most 4 workers, only on landing work)
+start_when: test -e state/user-restart-study || exit 1
+
+spec:
+Class fix for correction #1773, correction #1774 (the chat agent's messages of about 21:25 and 21:27 PST 11-29, both flagged as repeats of user #971). Never cancel this task: its cite holds the recurring-mistake line off.
+Miss: (a) The 10Eros-Max card advises a first pass around 0.4-0.6 MP plus an upscale pass, and 8-12 steps. FastH3 served and judged the v1.0 Turbo as one pass at 1344x768 (1.03 MP) with 4 forwards and used that arm as the reference of its looks, although the charter note 'Model cards in plans (correction #1075)' already orders the card's resolution, steps and passes beside what we run. Task #1030's approximation list named the card line at 21:10 PST 11-29; no arm for it was queued in that turn, and the chat agent measured it himself (768x768 single pass: shimmer 0.083 at 8 forwards against 0.138 at 1344x768). (b) His re-ranking of the suspects reached the running tasks one wake late: the wake digest of 21:20 PST got no batch.
+Build:
+1. `harness/cards/<model>.json` for each served model (steps, sampler, shift, first-pass resolution range, passes, upscaler; URL and section for each), starting with 10Eros-Max v1.0 Turbo from task #1030's notes.
+2. `bin/fasth3-card-lint` (read-only; added to the daily review): one JSON line {text, severity, key} per open task spec that names a reference or dense arm of a model with a card file and has no `card:` line stating each difference from the card with its arm or its reason; exit 1 if any.
+3. A charter note section 'Card rows for reference arms (FastH3, correction #1773, correction #1774)': a result note that lists a difference from the card gets its arm queued in the same turn; a look's reference arm is first set beside the card row; a relayed re-ranking of suspects is applied to the running tasks' device order in the turn it arrives.
+4. Run `ttp task FastH3 relink-fix` for both corrections to this task.
+Commit in the harness repo (no push). Commit tracked tt-project/ files changed in the project root with `tt-project/harness/bin/tp-commit`; `tp-commit --check` lists none of yours at hand-off.
+conclusion: the lint's output on the open specs of that day, and the card file's rows beside what is served.
+
+blocker sweep: none (no blocker sweep recorded an outcome for this task in the last 30 days)
+open blocker sweep: none covers it
