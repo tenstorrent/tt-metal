@@ -724,6 +724,76 @@ def test_preview_layer_profile(mesh_device):
 
 @MESH
 @pytest.mark.timeout(900)
+def test_full_size_step_time(mesh_device):
+    """One CFG step (cond + uncond in one pass, the pipeline's default path) at the model's full clip length
+    (MAGI2_SECONDS, default 10 s) with the real weights and random text features: untraced and traced time after a
+    warm-up, lossless, then the low-precision configuration (MAGI2_FULL_LP=0 skips it). Writes full_step.json."""
+    seconds = float(os.environ.get("MAGI2_SECONDS", FULL_SECONDS))
+    traced_too = os.environ.get("MAGI2_FULL_TRACE", "1") == "1"
+    pipe = Magi2Pipeline(mesh_device, _ckpt())
+    pipe.load_transformer(os.environ.get("MAGI2_DIT_CACHE"))
+    model, cfg = pipe.transformer, pipe.config
+    model.speculate, model.trace = False, False
+    (t_len, h, w), n_audio = pipe.latent_shape(seconds, WIDTH, HEIGHT)
+    gen = torch.Generator().manual_seed(SEED)
+    texts = [torch.randn(n, 5120, generator=gen) * 0.5 for n in TEXT_TOKENS]
+    tv = torch.randn(t_len * h * w, cfg.z_dim, generator=gen)
+    ta = torch.randn(n_audio, cfg.audio_channels, generator=gen)
+    seqs = [model.sequence((t_len, h, w), n_audio, n) for n in TEXT_TOKENS]
+    rows = [model.prepare_text(s, x) for s, x in zip(seqs, texts)]
+    pair, pair_rows = PreviewSequencePair(*seqs), model.pair_text_rows(rows)
+    logger.info(f"full size {seconds} s: latent {(t_len, h, w)}, audio {n_audio}, tokens {[s.n for s in seqs]}")
+
+    def step():
+        t0 = time.time()
+        out = model.forward_cfg(pair, pair_rows, tv, ta, 500.0)
+        ttnn.synchronize_device(mesh_device)
+        dt = time.time() - t0
+        logger.info(f"full-size CFG step {dt:.3f} s (trace {model.trace})")
+        return dt, out
+
+    def measure(tag):
+        res = {}
+        model.trace = False
+        model.release_trace()
+        res["first_s"] = step()[0]  # compile, plans, per-n constants
+        res["untraced_s"] = [step()[0] for _ in range(2)]
+        if traced_too:
+            try:
+                ref = [tuple(t.clone() for t in o) for o in step()[1]]
+                model.trace = True
+                res["capture_s"] = step()[0]
+                res["traced_s"] = [step()[0] for _ in range(2)]
+                out = step()[1]
+                res["traced_max_diff"] = [float((a - b).abs().max()) for o1, o2 in zip(ref, out) for a, b in zip(o1, o2)]
+            except Exception as e:  # noqa: BLE001 - recorded; the untraced numbers stand
+                res["trace_error"] = f"{type(e).__name__}: {e}"
+                logger.warning(f"full-size traced step failed: {res['trace_error']}")
+            model.trace = False
+            model.release_trace()
+        logger.info(f"FULL SIZE {tag} {json.dumps(res)}")
+        return res
+
+    summary = {"seconds": seconds, "latent": [t_len, h, w], "audio_tokens": n_audio, "tokens": [s.n for s in seqs],
+               "lossless": measure("lossless")}  # fmt: skip
+    if os.environ.get("MAGI2_FULL_LP", "1") == "1":
+        try:
+            model.set_low_precision(**model.low_precision_env())
+            model.prepare_expert_weights()
+            summary["low_precision_config"] = model.low_precision
+            summary["low_precision"] = measure("low_precision")
+        except Exception as e:  # noqa: BLE001
+            summary["lp_error"] = f"{type(e).__name__}: {e}"
+            logger.warning(f"full-size low precision failed: {summary['lp_error']}")
+    out_dir = os.environ.get("MAGI2_OUTPUT", "magi2_output")
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, "full_step.json"), "w") as f:
+        json.dump(summary, f, indent=1, default=str)
+    logger.info(f"FULL SIZE STEP {json.dumps(summary, default=str)}")
+
+
+@MESH
+@pytest.mark.timeout(900)
 def test_text_encoder_time(mesh_device):
     """Text encoder load (from its weight cache) and encode time for the test prompts: part of the pipeline test's
     time budget."""
