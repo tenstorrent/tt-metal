@@ -404,11 +404,11 @@ def to_dest_storage(
     """Round `values` to what a Dest slot can hold.
 
     The FPU writes no denormal, so anything below the format's smallest normal
-    lands as zero. `ties_away` is per architecture; ``None`` is the deliberate
-    "nobody has measured this one", and falls back to the IEEE ties-to-even
-    torch gives. Whoever holds the ``None`` warns -- see
-    :func:`.units.warn.warn_dest_ties_unmodelled` -- so this takes it rather
-    than a ``bool()`` that would lose the distinction here.
+    lands as zero. `ties_away` is per architecture. ``None`` means nobody has
+    measured this one, and it falls back to the IEEE ties-to-even torch gives.
+    It arrives as ``None`` rather than as a ``bool()``, because the bool would
+    lose that distinction before the caller holding it gets to warn. See
+    :func:`.units.warn.warn_dest_ties_unmodelled`.
     """
     if not isinstance(values, torch.Tensor):
         values = torch.tensor(values)

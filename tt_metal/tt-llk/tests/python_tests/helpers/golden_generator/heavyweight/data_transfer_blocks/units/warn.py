@@ -63,10 +63,10 @@ def warn_dest_ties_unmodelled(
 ) -> None:
     """Warn if this Dest write can observe a rounding mode nobody has measured.
 
-    ``ties_away=None`` is the deliberate "unknown", so both writers of Dest --
-    the FPU and the packer -- gate on it here rather than each deciding for
-    itself. Quiet until it matters: the two modes agree except on a datum
-    landing half an ULP from both neighbours.
+    ``ties_away=None`` is the deliberate "unknown". Both writers of Dest, the
+    FPU and the packer, gate on it here rather than each deciding for itself.
+    It stays quiet until it matters, because the two modes agree except on a
+    datum landing half an ULP from both neighbours.
     """
     if ties_away is not None:
         return
