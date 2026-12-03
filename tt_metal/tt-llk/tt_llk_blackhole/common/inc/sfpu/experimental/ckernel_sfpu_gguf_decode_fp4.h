@@ -17,7 +17,9 @@ namespace gguf
 
 using namespace ckernel::gguf;
 
-// E8M0 scale times 0.5 (ggml's GGML_E8M0_TO_FP32_HALF): 2^(e - 128).
+// E8M0 scale times 0.5 (ggml's GGML_E8M0_TO_FP32_HALF): 2^(e - 128). Equal to ggml's values for e >= 2 only: e = 0 / 1
+// give a subnormal, which the SFPU reads as 0, so such a block decodes to zeros (ggml: kv 2^(e - 128), normal for the
+// larger kv).
 sfpi_inline vFloat e8m0_half(const vUInt e)
 {
     vUInt v = (e - 1u) << 23;

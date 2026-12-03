@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // SFPU decoders of GGUF weight formats: one page (experimental/ckernel_gguf_page.h) to one Float32 [K][N] tile in DEST,
-// scales applied, equal to ggml's dequantization. Needs a 32-bit DEST (fp32_dest_acc_en).
+// scales applied, equal to ggml's dequantization (MXFP4: for E8M0 scales e >= 2, e8m0_half). Needs a 32-bit DEST
+// (fp32_dest_acc_en).
 
 #pragma once
 
@@ -328,7 +329,8 @@ constexpr bool sfpu_gguf_decode_body_macro_stores()
  * @param rows: As @ref sfpu_gguf_decode_tile; the same value as the group's tile calls.
  * @note Call before the first tile of a group that @ref sfpu_gguf_decode_tile decodes at dst_index and rows; nothing
  *       else may write scratch tile dst_index + 2 (entries 0..15) or tile dst_index + 1 past its page until the
- *       group ends. Q4_K, Q5_K, Q3_K: overwrites programmable constants 0 and 1.
+ *       group ends. Q4_K, Q5_K, Q3_K: overwrites programmable constants 0 and 1. Its tiles' rows must be in the
+ *       current DEST section, as for @ref sfpu_gguf_decode_tile.
  */
 template <int FMT, int DELTA = 0>
 inline void sfpu_gguf_decode_group(const std::uint32_t dst_index, const std::uint32_t rows = 0)
@@ -471,6 +473,8 @@ inline void sfpu_gguf_decode_group_copy(const std::uint32_t dst_index, const std
  *              output tile and the scratch tile move with it.
  * @note Needs a 32-bit DEST and @ref sfpu_gguf_decode_init (Q4_K, Q5_K, Q3_K, Q2_K: and @ref sfpu_gguf_decode_group
  *       for the tile's group). Overwrites the programmable constants and may record into the replay buffer.
+ * @note The rows of tiles dst_index to dst_index + 2 (dst_index + 3 when rows > 0) must be in the current DEST
+ *       section: the decoder adds the section's base but checks no bound (half sync, 32-bit DEST: four tiles).
  */
 template <int FMT, bool PARAMS = true, bool BODY = true, bool BESIDE_UNPACK = true>
 inline void sfpu_gguf_decode_tile(const std::uint32_t dst_index, const std::uint32_t ti, const std::uint32_t rows = 0)
