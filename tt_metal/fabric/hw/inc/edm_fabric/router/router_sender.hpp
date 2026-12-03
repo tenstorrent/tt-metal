@@ -1130,9 +1130,7 @@ __attribute__((noinline)) void run() {
 // serviced or not: its free-slots register at its slot count, its first-level-ack and completion registers at 0 where
 // its VC takes stream credits.
 __attribute__((noinline)) void init_channel_streams() {
-    constexpr size_t own_channels =
-        ACTUAL_VC0_SENDER_CHANNELS + ACTUAL_VC1_SENDER_CHANNELS + ACTUAL_VC2_SENDER_CHANNELS;
-    for_each_index<own_channels>([](auto ch) {
+    for_each_index<OWN_SENDER_CHANNELS>([](auto ch) {
         constexpr size_t CH = decltype(ch)::value;
         constexpr size_t position = fabric_position_for_compact_sender(CH);
         init_ptr_val<sender_free_slots_streams[position]>(SENDER_NUM_BUFFERS_ARRAY[CH]);

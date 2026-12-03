@@ -63,6 +63,11 @@ constexpr size_t MAX_NUM_SENDER_CHANNELS_VC1 = ACTUAL_VC1_SENDER_CHANNELS;
 constexpr size_t MAX_NUM_SENDER_CHANNELS_VC2 = ACTUAL_VC2_SENDER_CHANNELS;
 constexpr size_t VC1_LOCAL_CHANNEL_START = ACTUAL_VC0_SENDER_CHANNELS;
 constexpr size_t VC2_LOCAL_CHANNEL_START = ACTUAL_VC0_SENDER_CHANNELS + ACTUAL_VC1_SENDER_CHANNELS;
+// The sender channels this router has: the compact indices [0, OWN_SENDER_CHANNELS) are valid, and
+// fabric_position_for_compact_sender is only meaningful for them. NUM_SENDER_CHANNELS can be larger: it is the fabric's
+// configured width for this router family, which a narrower router does not fill.
+constexpr size_t OWN_SENDER_CHANNELS =
+    ACTUAL_VC0_SENDER_CHANNELS + ACTUAL_VC1_SENDER_CHANNELS + ACTUAL_VC2_SENDER_CHANNELS;
 
 // The shared sender free-slots table is fabric-flat: every router uses the same host-assigned VC base
 // offsets, so a downstream lookup can resolve another router's register through this router's table.
@@ -264,7 +269,7 @@ static_assert(
 // sends), and on each downstream router the channel it forwards into (whose copy it takes a slot from as it forwards).
 constexpr std::array<bool, MAX_NUM_SENDER_CHANNELS> is_fabric_position_used = [] {
     std::array<bool, MAX_NUM_SENDER_CHANNELS> used{};
-    for (size_t ch = 0; ch < NUM_SENDER_CHANNELS; ch++) {
+    for (size_t ch = 0; ch < OWN_SENDER_CHANNELS; ch++) {
         used[fabric_position_for_compact_sender(ch)] = true;
     }
     for (size_t vc = 0; vc < MAX_NUM_VCS; vc++) {
