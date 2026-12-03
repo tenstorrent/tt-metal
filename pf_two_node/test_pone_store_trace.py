@@ -60,6 +60,9 @@ def test_pone_store_trace(mesh_device, device_params, monkeypatch):
     from pf_two_node.p7_inproc import PInProc
 
     md = mesh_device
+    from models.demos.deepseek_v41_flash_d_p.tt import trace_overlap as TOV
+
+    TOV.install()  # (§12: PONE_TRACE_OVERLAP=log | strict: every capture's scratch vs the allocator's blocks at each replay)
     monkeypatch.setenv("DS41_STORE", "paged")
     monkeypatch.setenv("PONE_IDS_CALLER", "1")
     if os.environ.get("PONE_STORE_KEY_IDS") is None:
@@ -223,6 +226,7 @@ def test_pone_store_trace(mesh_device, device_params, monkeypatch):
             print(
                 "PONE_STRACE traceback\n" + "".join(traceback.format_exc().splitlines(keepends=True)[-60:]), flush=True
             )
+        rec["trace_overlap"] = TOV.summary()
         print(f"PONE_STRACE {json.dumps(rec)}", flush=True)
         os.makedirs(OUT, exist_ok=True)
         with open(os.path.join(OUT, "pone_strace.json"), "w") as f:
@@ -260,7 +264,30 @@ def test_pone_store_trace(mesh_device, device_params, monkeypatch):
             rt.ptrace_capture = False
             rt.ptraces.freeze()
             rec["t1_vs_eager"] = diff(t1, e2)
+            planted = []
+            if os.environ.get("ST_OVERLAP_PLANT", "0") == "1" and TOV.mode() != "off":
+                # (§12 gate (b): buffers allocated after the captures and alive at the T2 replays, sized like the largest DRAM
+                # scratch ranges: they should land in freed scratch and be reported; junk the replays may overwrite)
+                print(f"PONE_STRACE overlap before plant {TOV.summary()}", flush=True)
+                sc = sorted(
+                    (x for v in TOV._STATE["scratch"].values() for x in v if x["type"] == "DRAM"),
+                    key=lambda x: x["lo"] - x["hi"],
+                )
+                for x in sc[:8]:
+                    rows = max(1, (x["hi"] - x["lo"]) * 8 // 1024)  # (per-bank bytes x 8 DRAM banks, 1 KiB rows)
+                    planted.append(
+                        ttnn.allocate_tensor_on_device(
+                            ttnn.Shape([1, 1, rows, 512]),
+                            ttnn.bfloat16,
+                            ttnn.ROW_MAJOR_LAYOUT,
+                            md,
+                            ttnn.DRAM_MEMORY_CONFIG,
+                        )
+                    )
+                rec["planted"] = len(planted)
             t2, rec["traced_ms"] = run("T2", 7503)
+            for x in planted:
+                ttnn.deallocate(x)
             rec["t2_vs_eager"] = diff(t2, e2)
             rec["keys"] = [str(k) for k in rt.ptraces.traces]
             rec["stats"] = dict(rt.ptraces.stats)
@@ -270,6 +297,7 @@ def test_pone_store_trace(mesh_device, device_params, monkeypatch):
 
         rec["error"] = f"{type(e).__name__}: {str(e)[:800]}"
         print("PONE_STRACE traceback\n" + "".join(traceback.format_exc().splitlines(keepends=True)[-60:]), flush=True)
+    rec["trace_overlap"] = TOV.summary()
     print(f"PONE_STRACE {json.dumps(rec)}", flush=True)
     os.makedirs(OUT, exist_ok=True)
     with open(os.path.join(OUT, "pone_strace.json"), "w") as f:
