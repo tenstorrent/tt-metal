@@ -81,6 +81,12 @@ RF["kc"] = int(os.environ.get("MAGI2_RF_KC", "0"))
 # 10x10 is 18 % faster (34.5 vs 42.2 ms per call, bit-identical; 11x10 39 ms)
 _g = os.environ.get("MAGI2_RF_GRID", "")
 RF["grid"] = tuple(int(v) for v in _g.split("x")) if _g else None
+# The accepted bundle (a45): MAGI2_REFINER_FAST=1 = row-split layout, fused residual add + sumsq, attention without
+# K/V chains at K chunk 256 on a 10x10 worker grid (the individual MAGI2_RF_* switches still override when set)
+if os.environ.get("MAGI2_REFINER_FAST", "0") == "1":
+    RF.update(on=True, rows=os.environ.get("MAGI2_RF_ROWS", "1") == "1",
+              addss=os.environ.get("MAGI2_RF_ADDSS", "1") == "1", nochain=os.environ.get("MAGI2_RF_NOCHAIN", "1") == "1",
+              kc=int(os.environ.get("MAGI2_RF_KC", "256")), grid=RF["grid"] or (10, 10))  # fmt: skip
 
 
 def _set_chains() -> None:
