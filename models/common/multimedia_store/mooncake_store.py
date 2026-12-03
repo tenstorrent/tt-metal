@@ -331,26 +331,36 @@ class MooncakeEmbeddingReader:
             self.stats.read_buffer_bytes = 0
         try:
             self._register_read_buffer(dict.fromkeys((max(nbytes, 2 * old_nbytes), nbytes)))
-        except Exception:
+        except StoreUnavailable:
             if old_nbytes:
                 try:
                     self._register_read_buffer([old_nbytes])
-                except Exception:
-                    logger.exception(f"[media_embedding_reader] registering the {old_nbytes} B read buffer again")
+                    logger.warning(f"[media_embedding_reader] read buffer kept at {old_nbytes} B: growing it failed")
+                except StoreUnavailable:
+                    logger.exception(
+                        f"[media_embedding_reader] registering the {old_nbytes} B read buffer again failed; reads from "
+                        "other hosts now register a buffer of their own"
+                    )
             raise
+        logger.info(f"[media_embedding_reader] read buffer is now {self._read_buffer.nbytes} B")
 
     def _register_read_buffer(self, sizes) -> None:
-        """Register a new read buffer of the first of sizes that registers."""
+        """Register a new read buffer of the first of sizes that registers; raises StoreUnavailable with the last
+        size's failure, whether Mooncake returned an error code or raised."""
         for size in sizes:
-            buffer = np.empty(size, dtype=np.uint8)
-            rc = self._client.register_buffer(buffer.ctypes.data, size)
+            try:
+                buffer = np.empty(size, dtype=np.uint8)
+                rc = self._client.register_buffer(buffer.ctypes.data, size)
+            except Exception as e:
+                error = StoreUnavailable(f"registering a {size} B read buffer raised {e!r}")
+                continue
             if rc == 0:
                 break
+            error = StoreUnavailable(f"registering a {size} B read buffer failed: {rc}")
         else:
-            raise StoreUnavailable(f"registering a {size} B read buffer failed: {rc}")
+            raise error
         self._read_buffer = buffer
         self.stats.read_buffer_bytes = size
-        logger.info(f"[media_embedding_reader] read buffer is now {size} B")
 
     def _read_remote(self, remote: list[tuple[int, str, int, int]], results: list) -> None:
         """Reads the remote requests' ranges in one batched transfer into the read buffer and stores a view of each in
