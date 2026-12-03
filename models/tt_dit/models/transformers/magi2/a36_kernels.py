@@ -29,8 +29,9 @@ import ttnn
 from .mhc_mix import KERNEL_DIR, TILE, _plan, _work_defines, f32_bits
 
 _ALL = os.environ.get("MAGI2_A36", "0") == "1"
-# MAGI2_A36=1 turns on all but "dm" (no gain, job 252018) and "postpair" (superseded by "postv2")
-ALL_SET = ("swiglu", "gate", "qk", "coefres", "router2", "postv2", "router4")
+# MAGI2_A36=1 turns on all but "dm" (no gain, job 252018), "postpair" and "postv2" (bit-identical but slower in the
+# pass: 252066 postv2 0.4656 -> 0.4719 s, postpair 0.4711 -> 0.4748)
+ALL_SET = ("swiglu", "gate", "qk", "coefres", "router2", "router4")
 # nrs: MultiModalityRMSNorm.exact's (ss / dim + eps) and rsqrt inside norm_apply; hsk: MHCSinkhorn.from_affine's max,
 # subtract, exp, Sinkhorn steps, slice and bf16 typecast as one op (mhc_mix.mhc_sinkhorn_steps(logits=True))
 # skq: hsk's Sinkhorn kernel on half token-tiles (SFPU on one face, twice the cores; mhc_mix.mhc_sinkhorn_steps)
@@ -44,7 +45,7 @@ ALL_SET = ("swiglu", "gate", "qk", "coefres", "router2", "postv2", "router4")
 # coef3: the coefficient pass (and coefres) on the multi-modality layers too (select_rows in the kernel)
 NEW_SET = ("nrs", "hsk", "skq", "rtw", "emb", "rte", "fincoef", "coef3")
 A36 = {k: os.environ.get(f"MAGI2_A36_{k.upper()}", "1" if _ALL and k in ALL_SET + NEW_SET else "0") == "1"
-       for k in ALL_SET + NEW_SET + ("postpair", "dm", "pmss")}  # fmt: skip
+       for k in ALL_SET + NEW_SET + ("postv2", "postpair", "dm", "pmss")}  # fmt: skip
 CHECKED: dict = {}  # (name, shape key) -> bitwise equal to the ttnn chain on the first call
 
 F32_TILE, BF16_TILE = TILE * TILE * 4, TILE * TILE * 2
