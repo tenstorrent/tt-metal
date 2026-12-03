@@ -57,9 +57,8 @@ class Flux3KleinTransformerBlock(Module):
             per_head_norm=True,
             is_fsdp=is_fsdp,
             shard_prompt=False,
-            ring_sdpa_q_chunk_max=128,
-            ring_sdpa_exp_approx=True,
-            sdpa_fp32_dest_acc=True,
+            # Was HiFi2 with FP32 DEST.
+            sdpa_precision=ttnn.SDPAPrecision.BALANCED,
         )
 
         self.norm = DistributedLayerNorm(
