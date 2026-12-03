@@ -23,6 +23,9 @@ import os
 
 WORDS = 128  # one 512 B page (state/pone_kern_to_trace.md ~06:30Z): P 0-31 + 64-127, the store 32-63
 STORE_FIRST, STORE_END = 32, 64
+P_FREE = 8  # the first word of P's named ranges (0-7: the base values)
+# words_for allocates 8-31 first (below kern's 64-word reach), then 64-127 (needs the 512 B read)
+_RANGES = ((P_FREE, STORE_FIRST), (STORE_END, WORDS))
 U32 = 0xFFFFFFFF
 
 
@@ -40,25 +43,7 @@ _P_FNS = {
     "wblock_k": (5, lambda c: (c["start"] % c["chunk"]) // 32),  # the chunk start's 32-row block within its chunk
     "ring_off": (6, lambda c: c["start"] % 192),  # the window ring offset
     "partial_len": (7, lambda c: c["end"] - c["start"]),
-    # 8-15: history entries n / prefetch extent per KV source 2 / 8 / 14 / 20 (wired with the history read)
-    "n_src2": (8, None),
-    "n_src8": (9, None),
-    "n_src14": (10, None),
-    "n_src20": (11, None),
-    "h_src2": (12, None),
-    "h_src8": (13, None),
-    "h_src14": (14, None),
-    "h_src20": (15, None),
-    # 16-23: indexer
-    "kv_len_src2": (16, None),
-    "kv_len_src8": (17, None),
-    "kv_len_src14": (18, None),
-    "kv_len_src20": (19, None),
-    "bsel": (20, None),
-    "pool_width": (21, None),
-    # 24-31: Engram (ENGRAM_DEVICE=on)
-    "engram_start": (24, None),
-    "engram_valid": (25, None),
+    # 8-31: named ranges (ChunkScalars.words_for: the non-affine values of kern's indirect slots), then 64-127
 }
 P_WORDS = {k: v[0] for k, v in _P_FNS.items()}
 CTX_KEYS = ("start", "end", "run_end", "chunk", "slot")
@@ -205,11 +190,17 @@ class ChunkScalars:
         )
         self.table = self._dev(torch.zeros(1, WORDS, dtype=torch.int64))
         self._one = {}  # key -> (tensor, value function)
-        self._ext = {}  # name -> (first word, count, value function -> list of count ints): the 64-127 extension
-        self._ext_next = STORE_END
+        self._ext = {}  # name -> (first word, count, value function -> list of count ints): P's named ranges
+        self._ext_next = [lo for lo, _ in _RANGES]  # (the next free word of each range)
         self.words = [0] * WORDS
         self.ctx = None  # the context of the last begin_chunk (call sites check their start against it)
         self.frozen = False  # set by the trace harness after the captures: no new scalar may be allocated
+        try:  # kern's indirect values (tt/indirect.py) read this table: register it (no-op where that module is absent)
+            from . import indirect as _indirect
+
+            _indirect.set_table(mesh, self.table)
+        except ImportError:
+            pass
 
     def _host(self, t):
         import torch
@@ -244,9 +235,9 @@ class ChunkScalars:
         return t
 
     def words_for(self, name, count: int, fn) -> int:
-        """``count`` table words in P's extension (64-127) for ``name``, filled by ``fn(ctx)`` (a list of ``count``
-        ints) at every begin_chunk; returns the first word's index (load time; re-asking returns the same words).
-        The non-affine values of kern's indirect slots (ring pieces, snapshot codes, band counts) live here."""
+        """``count`` consecutive table words for ``name`` in P's named ranges (8-31 first, then 64-127), filled by
+        ``fn(ctx)`` (a list of ``count`` ints) at every begin_chunk; returns the first word's index (load time; re-asking
+        returns the same words). The non-affine values of kern's indirect slots (ring pieces, snapshot codes) live here."""
         hit = self._ext.get(name)
         if hit is not None:
             if hit[1] != count:
@@ -254,12 +245,13 @@ class ChunkScalars:
             return hit[0]
         if self.frozen:
             raise RuntimeError(f"chunk words {name!r} asked after the P captures")
-        if self._ext_next + count > WORDS:
-            raise ValueError(f"chunk words {name!r}: {count} more do not fit (next {self._ext_next}, table {WORDS})")
-        base = self._ext_next
-        self._ext[name] = (base, int(count), fn)
-        self._ext_next += int(count)
-        return base
+        for k, (lo, hi) in enumerate(_RANGES):
+            if self._ext_next[k] + int(count) <= hi:
+                base = self._ext_next[k]
+                self._ext_next[k] += int(count)
+                self._ext[name] = (base, int(count), fn)
+                return base
+        raise ValueError(f"chunk words {name!r}: {count} more do not fit (free {self._ext_next}, ranges {_RANGES})")
 
     def scalar(self, key):
         return self._one[key][0]

@@ -26,10 +26,10 @@ def test_word_map_is_p_range_and_unique():
 
 
 def test_pack_places_named_values_and_store_words():
-    w = CS.pack({"start": 131072, "end": 136192, "chunk": 5120, "kv_len_src20": 136192}, [7] * 32)
+    w = CS.pack({"start": 131072, "end": 136192, "chunk": 5120, "partial_len": 5120}, [7] * 32)
     assert len(w) == CS.WORDS
     assert w[CS.P_WORDS["start"]] == 131072 and w[CS.P_WORDS["end"]] == 136192 and w[CS.P_WORDS["chunk"]] == 5120
-    assert w[CS.P_WORDS["kv_len_src20"]] == 136192
+    assert w[CS.P_WORDS["partial_len"]] == 5120
     assert w[CS.STORE_FIRST : CS.STORE_END] == [7] * 32 and w[CS.STORE_END :] == [0] * (CS.WORDS - CS.STORE_END)
     assert w[CS.P_WORDS["slot"]] == 0
 
@@ -61,9 +61,9 @@ def test_ctx_and_derived_words():
     assert w[CS.P_WORDS["wblock_k"]] == 0 and w[CS.P_WORDS["ring_off"]] == 133120 % 192
     assert w[CS.P_WORDS["partial_len"]] == 5120
     c = CS.ctx_of(1024, 5120, end=3000, slot=5)
-    w = CS.words_of(c, extra={"n_src2": 9})
+    w = CS.words_of(c, extra={"run_end": 4000})
     assert w[CS.P_WORDS["wblock_k"]] == 32 and w[CS.P_WORDS["partial_len"]] == 1976 and w[CS.P_WORDS["slot"]] == 5
-    assert w[CS.P_WORDS["n_src2"]] == 9
+    assert w[CS.P_WORDS["run_end"]] == 4000
     for bad in [dict(start=16, chunk=1024), dict(start=0, chunk=1024, end=0), dict(start=0, chunk=1024, end=2048)]:
         with pytest.raises(ValueError):
             CS.ctx_of(**bad)
@@ -147,7 +147,7 @@ def test_chunk_scalars_allocation_and_writes(monkeypatch, expect_error):
     with expect_error(RuntimeError, "declared after the P captures"):
         cs.declare(("ix_start", 4), CS.ix_start_rows(4))
     with expect_error(KeyError, "no value function"):
-        cs.declare("n_src2")
+        cs.declare("nope")
     with expect_error(ValueError, "a value outside uint32"):
         cs.write_words([0] * (CS.WORDS - 1) + [1 << 32])
     CS._BY_MESH.clear()
@@ -184,11 +184,15 @@ def test_extension_words(monkeypatch, expect_error):
     cs = CS.instance(object())
     a = cs.words_for("ring_pieces", 12, lambda c: [c["start"] % 192] * 12)
     b = cs.words_for("snap", 2, lambda c: [c["end"], 7])
-    assert a == CS.STORE_END and b == a + 12 and cs.words_for("ring_pieces", 12, None) == a
+    assert a == CS.P_FREE and b == a + 12 and cs.words_for("ring_pieces", 12, None) == a
+    c = cs.words_for("more", 11, lambda c: [1] * 11)  # (words 8-21 used: 11 more would pass 31 -> the 64-127 range)
+    assert c == CS.STORE_END
+    assert cs.words_for("fits", 10, lambda c: [2] * 10) == 22  # (8-31 still has 22-31)
     with expect_error(ValueError, "asked, 12 given"):
         cs.words_for("ring_pieces", 3, None)
     w = cs.begin_chunk(10240, 5120)
     assert w[a : a + 12] == [10240 % 192] * 12 and w[b : b + 2] == [15360, 7] and cs.table.value == w
+    assert w[c : c + 11] == [1] * 11 and w[22:32] == [2] * 10
     assert w[CS.STORE_FIRST : CS.STORE_END] == [0] * 32  # (the store's words untouched)
     with expect_error(ValueError, "do not fit"):
         cs.words_for("big", CS.WORDS, None)
