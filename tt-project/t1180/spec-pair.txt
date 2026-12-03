@@ -1,0 +1,7 @@
+ID=t1180-pair
+TASK=t1180
+CONFIG=t1180-v1t-ref-pair
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1180
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1180/run1180.sh 570 pair ex2-f4-a-s42,ex2-f4-a-s44,ex2-f4-b-s42,ex2-f4-b-s44
