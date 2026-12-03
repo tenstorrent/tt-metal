@@ -56,7 +56,7 @@ ADAPTERS = {"hf": (12.0, 3.0, 8, "9297f4505bfd"), "lx": (6.0, 3.0, 4, "97b775707
 MODEL = LABEL[:2]
 # tt-metal main's start noise (task #1108, blx04 job 053, results.jsonl): (seconds, seed) -> video, audio
 MAIN_NOISE = {(10, 44): {"video": "3cf73970d8b8d41b", "audio": "2661cf4b2d127018"}}
-FRAMES = {124: 5, 243: 10}  # frames of a clip: its seconds as served (124 frames is the served 5 s clip)
+FRAMES = {124: 5, 158: 6, 175: 7, 192: 8, 226: 9, 243: 10}  # frames of a clip: its seconds as served (124 frames is the served 5 s clip)
 # arm -> levels added to every RGB value of the start picture ("shadow": more in the dark, see start_picture)
 LIFT = {"a": 0, "b": 0, "e": 0, "c": 2, "d": 2, "g": 1, "h": 1, "s": "shadow", "t": "shadow"}
 CHAIN = {"b": "a", "d": "c", "h": "g", "t": "s"}  # arm -> the arm whose clip's last frame is its start picture
@@ -267,7 +267,9 @@ def test_t1205(mesh_device):
     assert str(weights).startswith(ADAPTERS[MODEL][3]) and pipeline.transformer_file is None, (weights, pipeline.transformer_file)
     assert (getattr(pipeline, "hyperflow", None) is not None) == (MODEL == "hf"), LABEL
     assert preset == {"hf": "hyperflow", "lx": "lightx2v"}[MODEL], preset
-    assert vae.dtype == ttnn.float32, f"the VAE encoder is {vae.dtype}, not float32: this is not the landed default"
+    # label lxhs is the served commit 9cf21b09f31b, from before the float32 encoder landed: its default is bfloat16
+    want = ttnn.bfloat16 if LABEL == "lxhs" else ttnn.float32
+    assert vae.dtype == want, f"the VAE encoder is {vae.dtype}, not {want}: this is not this commit's default"
     trace_audio = pipeline.trace_audio
     pipeline._warming_audio_trace, pipeline.trace_audio = trace_audio, False
 
