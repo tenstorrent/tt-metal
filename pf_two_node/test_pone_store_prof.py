@@ -57,7 +57,9 @@ def test_pone_store_prof(mesh_device, device_params, monkeypatch):
         monkeypatch.setenv("PONE_STORE_KEY_IDS", "refresh")
     chunk = int(S.get("target.chunk"))
     cap = NCH * chunk
-    max_seq = -(-max(cap + chunk, 131072) // chunk) * chunk
+    # (a whole number of chunks, a multiple of 4 of them: PONE_P_TRACE_HIST=full gathers every source's whole capacity, rows a
+    #  chip = chunks x stripe / ratio, which must be a multiple of 32 for ckv_bfp4_rows: 3072 with 43 chunks gave 2064)
+    max_seq = -(-max(cap + chunk, 131072) // (4 * chunk)) * 4 * chunk
     paths = S.data.setdefault("paths", {})
     paths.pop("tt_cache_shared", None)
     if os.environ.get("PT_ART"):
@@ -81,10 +83,29 @@ def test_pone_store_prof(mesh_device, device_params, monkeypatch):
     g = torch.Generator().manual_seed(31)
     toks = [torch.randint(100, 120000, (chunk,), generator=g, dtype=torch.int64) for _ in range(NCH)]
 
+    calls = (
+        []
+    )  # (label, first op id, end op id): the store's own calls in the profiled chunk (op names are not in the eager report)
+
+    def _wrap(name):
+        orig = getattr(store, name)
+
+        def rec(layer, *a, **k):
+            a0 = int(_ttnn.get_device_operation_id())
+            out = orig(layer, *a, **k)
+            calls.append((f"{name}:L{layer}", a0, int(_ttnn.get_device_operation_id())))
+            return out
+
+        return rec
+
     def request(arm, mark_last):
         state = model.new_state(max_seq)
         prev = store_api.install(store)
         marks, walls = [], []
+        wrapped = arm == "store" and mark_last
+        if wrapped:
+            for nm in ("write_latents", "write_keys"):
+                setattr(store, nm, _wrap(nm))
         try:
             if arm == "store":
                 store.bind(user, None, 0, cap, False)
@@ -123,8 +144,13 @@ def test_pone_store_prof(mesh_device, device_params, monkeypatch):
                 walls.append(round((time.time() - tw) * 1e3, 2))
                 ttnn.ReadDeviceProfiler(md)
         finally:
+            if wrapped:
+                for nm in ("write_latents", "write_keys"):
+                    delattr(store, nm)
             store_api.install(prev)
             if arm == "store":
+                if getattr(store, "binding", None) is not None:
+                    store.finish()  # (the request's binding ends, as prefill_store's)
                 store.pool.release(int(user))
                 store.pool.sync_page_table()
             state.free()
@@ -140,6 +166,9 @@ def test_pone_store_prof(mesh_device, device_params, monkeypatch):
             os.makedirs(OUT, exist_ok=True)
             json.dump(marks, open(os.path.join(OUT, f"opmarks_{arm}.json"), "w"))
             rec[f"{arm}_ops"] = marks[-1][1] - marks[0][1]
+            if arm == "store":
+                lo_, hi_ = marks[0][1], marks[-1][1]
+                json.dump([c for c in calls if lo_ <= c[1] < hi_], open(os.path.join(OUT, "opcalls_store.json"), "w"))
     except Exception as e:  # noqa: BLE001 - a blocker is a finding
         import traceback
 

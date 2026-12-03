@@ -56,7 +56,7 @@ def test_pone_runtime_trace(mesh_device, device_params, monkeypatch):
     chunk = int(S.get("target.chunk"))
     cap = NCH * chunk
     max_seq = (
-        int(os.environ.get("P_MAXSEQ", "0")) or -(-max(cap + chunk, 131072) // chunk) * chunk
+        int(os.environ.get("P_MAXSEQ", "0")) or -(-max(cap + chunk, 131072) // (4 * chunk)) * 4 * chunk
     )  # (a whole number of chunks)
     assert max_seq % chunk == 0, (max_seq, chunk)
     if os.environ.get("PT_ART"):  # (the runtime loads its own spec (adapter.bringup_spec): the same art override there)

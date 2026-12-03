@@ -782,6 +782,154 @@ def test_paged_store_ids_refreshed_once_a_chunk(fk, monkeypatch):
     assert st.stats["h2d"] - n1 == 2
 
 
+# ==================================================================================================== P chunk traces (pone perf-trace §11)
+def _replay_pass(fk, monkeypatch, S, cs, n_tok, head_pos, traced, key_plan):
+    """One request of ``n_tok`` tokens through a fresh store (DS41_STORE=paged, PONE_STORE_KEY_IDS=refresh). ``traced``: P's chunk
+    traces emulated. A capture runs the chunk's writes AND records the store's device calls with their arguments as a trace
+    bakes them (``_key_ops``: which copies, into which slab, the base offsets; the latent scatter's ids / base); a replay runs
+    only the host half (``chunk``: the id tables' h2d) and re-runs the recorded calls on the persistent source rows (new
+    contents, same buffers). Keys as P's runtime makes them (p_trace_set.chunk_key): cold / cont, full chunks only (the
+    partial last chunk eager), plus the store's plan (store_api.chunk_plan) unless ``key_plan`` is False (the key before the fix).
+    -> (the model's store items, the number of captures, the number of replays)"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+    U, b = 2, 5
+    d = _dmodel(fk, U, cs, num_pages=320, max_ctx=8192, head_pos=head_pos)
+    _fragment(d.pool, [x for x in range(ROWS * U) if x != b], {x: 900 + 311 * x for x in range(ROWS * U)}, seed=3)
+    st = PS.PagedPStore(d, chunk_sizes=(S,))
+    src = {}
+    for L in (2, 8, 14, 20):
+        r = PS.SRC_RATIO[L]
+        src[("latents", L)] = _rep(fk, torch.zeros(S // r, 8), [1, 1, S // r, 512])
+        src[("keys", L)] = _rep(fk, torch.zeros(S // r, 128), [1, 1, S // r, 128])
+    po = sys.modules["models.demos.blackhole.deepseek_v41_flash.tt.paged_ops"]
+    key_ops, scatter = st._key_ops, po.paged_scatter_rows
+    rec = []
+
+    def rec_key_ops(
+        ix, keys_dev, n, tabs, append=None
+    ):  # (wire merge: the store's _key_ops takes append= since ST-2's views)
+        rec.append((key_ops, (ix, keys_dev, n, dict(tabs)), {"append": append}))
+        return key_ops(ix, keys_dev, n, tabs, append=append)
+
+    def rec_scatter(*a, **k):
+        rec.append((scatter, a, k))
+        return scatter(*a, **k)
+
+    traces, n_rep = {}, 0
+    store_api.install(st)
+    st.bind(b, None, 0, n_tok)
+    for lo in range(0, n_tok, S):
+        hi = min(lo + S, n_tok)
+        st.chunk(lo, hi, S)
+        for (kind, L), t in src.items():  # (P's compressor output for this chunk: new contents, same buffers)
+            r = PS.SRC_RATIO[L]
+            x = _lat_rows(L, lo, hi, S, r) if kind == "latents" else _key_rows(L, lo, hi, S, r)
+            for k in t.d:
+                t.d[k].copy_(x)
+        key = None
+        if traced and hi == lo + S and hi < n_tok:
+            plan = store_api.chunk_plan(lo)
+            assert plan is not None, "refresh ids: every chunk's plan is device data"
+            key = ("cold" if lo == 0 else "cont",) + ((plan,) if key_plan else ())
+        if key is not None and key in traces:
+            for fn, a, k in traces[key]:
+                fn(*a, **k)
+            n_rep += 1
+            continue
+        if key is not None:
+            rec.clear()
+            monkeypatch.setattr(st, "_key_ops", rec_key_ops)
+            monkeypatch.setattr(po, "paged_scatter_rows", rec_scatter)
+        for (kind, L), t in src.items():
+            assert store_api.publish((kind, L), t, lo, hi)
+        if key is not None:
+            monkeypatch.setattr(st, "_key_ops", key_ops)
+            monkeypatch.setattr(po, "paged_scatter_rows", scatter)
+            traces[key] = list(rec)
+    st.finish()
+    store_api.install(None)
+    items = {"pool": d.pool.pool.d}
+    for L, ix in d.index_owner.items():
+        items[f"k_cache{L}"] = ix.k_cache.d
+        if ix.k_head is not None:
+            items[f"k_head{L}"] = ix.k_head.d
+    items = {nm: {k: v.clone() for k, v in dd.items()} for nm, dd in items.items()}
+    return items, len(traces), n_rep
+
+
+def _items_differ(a, b):
+    return sorted(nm for nm in a if any(not torch.equal(a[nm][k], b[nm][k]) for k in a[nm]))
+
+
+@pytest.mark.parametrize("cs", [True, False])
+@pytest.mark.parametrize("arm", ["key_without_plan", "exact", "fixed"])
+def test_paged_store_traced_across_head_slab_end(fk, monkeypatch, arm, cs):
+    """pone perf-trace §11 (wire's k_head bug [M g3e / g3p vs rel7]): P's chunk traces with the store, over a request that
+    crosses the head slab's end (a straddling chunk, then chunks past it), traced == eager on every store item (the pool,
+    every owner's k_cache and k_head, all users and mesh rows).
+      key_without_plan (the key before the fix) + PONE_STORE_IDS_DATA=0: the cont trace captured on a head chunk replays its head
+          write on the chunks past the head with the straddling chunk's ids -> k_head differs (the bug, reproduced);
+      exact (IDS_DATA=0, the plan in the key): the chunks past the head are their own replay class (one more capture);
+      fixed (IDS_DATA=1, store's 23aa6ff85be): every chunk issues the same writes (an all-SKIP head write past the head):
+          one cont trace for all of them. Eager is the same under IDS_DATA 0 and 1."""
+    monkeypatch.setenv("DS41_STORE", "paged")
+    monkeypatch.setenv("PONE_STORE_KEY_IDS", "refresh")
+    S, head_pos = 1024, 2048  # n_head 1056 (ratio 2), 2080 (ratio 1): chunk [2048, 3072) straddles both
+    n_tok = 5 * S + 640  # cold, head, straddling, 2 past the head (one capture + one replay at least), partial last
+    monkeypatch.setenv("PONE_STORE_IDS_DATA", "0")
+    ref, _, _ = _replay_pass(fk, monkeypatch, S, cs, n_tok, head_pos, traced=False, key_plan=True)
+    if arm == "fixed":  # (eager under IDS_DATA=1 writes the same bytes: an all-SKIP head write writes nothing)
+        monkeypatch.setenv("PONE_STORE_IDS_DATA", "1")
+        eager_fixed, _, _ = _replay_pass(fk, monkeypatch, S, cs, n_tok, head_pos, traced=False, key_plan=True)
+        assert not _items_differ(ref, eager_fixed)
+    monkeypatch.setenv("PONE_STORE_IDS_DATA", "1" if arm == "fixed" else "0")
+    got, n_cap, n_rep = _replay_pass(
+        fk, monkeypatch, S, cs, n_tok, head_pos, traced=True, key_plan=arm != "key_without_plan"
+    )
+    bad = _items_differ(ref, got)
+    if arm == "key_without_plan" and cs:
+        assert bad == ["k_head14", "k_head2", "k_head20", "k_head8"], bad
+        assert (n_cap, n_rep) == (2, 3)
+        return
+    assert not bad, bad
+    two_classes = arm == "exact" and cs  # (exact: the chunks past the head are a class of their own)
+    assert (n_cap, n_rep) == ((3, 2) if two_classes else (2, 3)), (n_cap, n_rep)
+
+
+def test_paged_store_trace_plan(fk, monkeypatch):
+    """trace_plan: None unless bound and ``chunk`` ran for that start; None under static ids where a base is a host value"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+    monkeypatch.setenv("DS41_STORE", "paged")
+    monkeypatch.setenv("PONE_STORE_KEY_IDS", "refresh")
+    d = _dmodel(fk, 2, True)
+    st = PS.PagedPStore(d, chunk_sizes=(1024,))
+    assert st.trace_plan() is None
+    st.bind(5, None, 0, 4096)
+    assert st.trace_plan() is None  # (no chunk yet)
+    st.chunk(0, 1024, 1024)
+    p0 = st.trace_plan(0)
+    assert p0 == (1024, (2, (True, True, "k_head")), (1, (True, True, "k_head")))
+    assert st.trace_plan(1024) is None  # (the tables are for the chunk at 0)
+    store_api.install(st)
+    assert store_api.chunk_plan(0) == p0
+    with store_api.paused():
+        assert store_api.chunk_plan(0) == ("paused",)
+    store_api.install(None)
+    assert store_api.chunk_plan(0) is None
+    st.finish()
+    monkeypatch.setenv("PONE_STORE_KEY_IDS", "static")
+    st.bind(5, None, 0, 4096)  # (local user 1: a static table's base is never 0)
+    st.chunk(0, 1024, 1024)
+    assert st.trace_plan(0) is None
+    st.finish()
+    monkeypatch.setenv("DS41_STORE", "slab")
+    assert store_api.chunk_plan(0) == ()
+
+
 # ==================================================================================================== the driver (PInProc.store_steps)
 class _Win:
     def __init__(self, fk, L):

@@ -1690,7 +1690,14 @@ class TtWindowAttention:
             self._own_weights(mesh, w, wdim)
         # the sink in sparse_sdpa's units (it multiplies by the op's scale, 1 here): every head on every chip
         sink = w["attn_sink"].float().reshape(1, 1, 1, self.heads)
-        self.sink = _upload(mesh, sink, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
+        from . import weight_share as WS
+        from .common import _LOADING
+
+        self.sink = WS.shared(
+            mesh,
+            WS.key(_LOADING["layer"], "attn.sink", sink.shape),
+            lambda: _upload(mesh, sink, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT),
+        )
 
     def _bind_rel7(self, mesh, ext: dict) -> None:
         """pone Ph3 (DENSE_SRC=rel7): bind rel7's resident shards (never freed by P): wq_b [1, 1, q_lora, H/TP 512],
@@ -1737,7 +1744,15 @@ class TtWindowAttention:
         assert torch.equal(wq_b.bfloat16().float(), wq_b), "wq_b must be bf16-exact"
         wq_b_t = wq_b.t().reshape(1, 1, -1, self.heads * self.d).contiguous()
         # DENSE_WEIGHTS (P.13): bf16 (exact fp8 values) or bfloat8_b (the checkpoint's 8-bit width)
-        self.wq_b = _upload(mesh, wq_b_t, dense_dtype(wq_b_t, "attn.wq_b"), ttnn.TILE_LAYOUT, wdim((None, 3)))
+        from . import weight_share as WS
+        from .common import _LOADING
+
+        L = _LOADING["layer"]  # (pone M1: sibling models of other chunk sizes reuse these tensors, tt/weight_share.py)
+        self.wq_b = WS.shared(
+            mesh,
+            WS.key(L, "attn.wq_b", wq_b_t.shape, wdim((None, 3))),
+            lambda: _upload(mesh, wq_b_t, dense_dtype(wq_b_t, "attn.wq_b"), ttnn.TILE_LAYOUT, wdim((None, 3))),
+        )
         # wo_a [groups * rank, hpg * 512] -> [1, groups, hpg * 512, rank], groups split over TP; bf16-exact
         wo_a = w["wo_a"].float().view(self.groups, self.rank, -1)
         assert torch.equal(wo_a.bfloat16().float(), wo_a), "wo_a must be bf16-exact"
@@ -1746,12 +1761,20 @@ class TtWindowAttention:
         ):  # each head's input columns in the order the bf16 output writes: [nope | re | ro]
             wo_a = wo_a.view(self.groups, self.rank, self.hpg, self.d)[..., perm].reshape(self.groups, self.rank, -1)
         wo_a_t = wo_a.transpose(1, 2).unsqueeze(0).contiguous()
-        self.wo_a = _upload(mesh, wo_a_t, dense_dtype(wo_a_t, "attn.wo_a"), ttnn.TILE_LAYOUT, wdim((None, 1)))
+        self.wo_a = WS.shared(
+            mesh,
+            WS.key(L, "attn.wo_a", wo_a_t.shape, wdim((None, 1))),
+            lambda: _upload(mesh, wo_a_t, dense_dtype(wo_a_t, "attn.wo_a"), ttnn.TILE_LAYOUT, wdim((None, 1))),
+        )
         # wo_b [H, groups * rank] -> [groups * rank, H], K (the chip's groups) split over TP
         wo_b = w["wo_b"].float()
         assert torch.equal(wo_b.bfloat16().float(), wo_b), "wo_b must be bf16-exact"
         wo_b_t = wo_b.t().reshape(1, 1, -1, wo_b.shape[0]).contiguous()
-        self.wo_b = _upload(mesh, wo_b_t, dense_dtype(wo_b_t, "attn.wo_b"), ttnn.TILE_LAYOUT, wdim((None, 2)))
+        self.wo_b = WS.shared(
+            mesh,
+            WS.key(L, "attn.wo_b", wo_b_t.shape, wdim((None, 2))),
+            lambda: _upload(mesh, wo_b_t, dense_dtype(wo_b_t, "attn.wo_b"), ttnn.TILE_LAYOUT, wdim((None, 2))),
+        )
         self.hidden = wo_b.shape[0]
 
     # ------------------------------------------------------------------ parts

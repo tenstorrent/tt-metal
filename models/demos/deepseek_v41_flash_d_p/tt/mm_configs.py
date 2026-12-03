@@ -840,8 +840,9 @@ def _site_config(x, w, dtype, ckc, batched: bool = False, rule: bool = True):
         _SITE_MEMO[0] = snap
         _SITE_MEMO[1] = {}
     memo = _SITE_MEMO[1]
-    key = (id(w), id(ckc), dtype, x.dtype, batched, rule, snap.get("MM_TUNED160"))
     shape = x.shape
+    # (x's shape in the key: one weight at two chunk sizes, PONE_P_SIZES siblings, keeps one entry per size, no thrash)
+    key = (id(w), id(ckc), dtype, x.dtype, batched, rule, snap.get("MM_TUNED160"), tuple(shape))
     hit = memo.get(key)
     if hit is not None and hit[0] is w and hit[1] is ckc and hit[2] == shape:
         return hit[3]

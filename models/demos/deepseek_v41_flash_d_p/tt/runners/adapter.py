@@ -325,6 +325,7 @@ class DS41PrefillRuntime:
 
     def _ptrace_key(self, st, start, run_end, last, sink, d2h, V, ids, dev_ids):
         """The chunk's trace key, or None (eager; the reason counted in ``ptrace_why``)."""
+        from .. import store_api
         from ..p_trace_set import chunk_key
         from ..settings import settings
 
@@ -353,6 +354,7 @@ class DS41PrefillRuntime:
                 not any(getattr(b, "engram_kv", None) is not None for b in model.blocks.values())
                 or bool(getattr(model, "_engram_share", None))
             ),
+            store_plan=store_api.chunk_plan(start),
         )
         if key is None:
             self.ptrace_why[why] = self.ptrace_why.get(why, 0) + 1
@@ -367,6 +369,10 @@ class DS41PrefillRuntime:
         ttnn, model, ts = self._ttnn, self.model, self.ptraces
         if key not in ts.traces and not (self.ptrace_capture and not ts.frozen):
             self.ptrace_why["no trace"] = self.ptrace_why.get("no trace", 0) + 1
+            return False
+        book = self._ptrace_books.get(key)
+        if book is not None and book._st is not st:  # (a capture bakes its slot's slab / window buffers: §11)
+            self.ptrace_why["trace of another slot"] = self.ptrace_why.get("trace of another slot", 0) + 1
             return False
         host = ttnn.from_torch(
             ids.reshape(-1).long().clamp(0, model.vocab - 1).to(torch.int32).reshape(model.sp, model.chunk // model.sp),

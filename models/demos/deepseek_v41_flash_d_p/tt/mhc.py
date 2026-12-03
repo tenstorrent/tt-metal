@@ -87,14 +87,20 @@ class TtHcMixes:
         # (axis 1), replicated over mesh rows (axis 0): chip (r, c) holds its [4 x H/TP, 32] block.
         fn_t = torch.zeros(HC * hidden, W, dtype=torch.float32)
         fn_t[:, :NG] = streams_cols_to_chip_major(fn, hidden, tp).T
-        self.fn_t = from_torch(
-            fpu_weight(fn_t).reshape(1, 1, HC * hidden, W),  # in1 = srcA: 9 mantissa bits at HiFi4, RNE (DS41-42)
-            dtype=ttnn.float32,
-            layout=ttnn.TILE_LAYOUT,
-            device=mesh,
-            memory_config=DRAM,
-            mesh_mapper=ttnn.ShardTensor2dMesh(
-                mesh, mesh_shape=tuple(mesh.shape), dims=(None, None if self.rows else 2)
+        from . import weight_share as WS
+
+        self.fn_t = WS.shared(  # (pone M1: sibling models of other chunk sizes reuse it, tt/weight_share.py)
+            mesh,
+            WS.site_key("TtHcMixes.fn_t", fn_t.shape, self.rows),
+            lambda: from_torch(
+                fpu_weight(fn_t).reshape(1, 1, HC * hidden, W),  # in1 = srcA: 9 mantissa bits at HiFi4, RNE (DS41-42)
+                dtype=ttnn.float32,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh,
+                memory_config=DRAM,
+                mesh_mapper=ttnn.ShardTensor2dMesh(
+                    mesh, mesh_shape=tuple(mesh.shape), dims=(None, None if self.rows else 2)
+                ),
             ),
         )
         self.sinkhorn = settings.get("HC_SINKHORN")
@@ -107,13 +113,19 @@ class TtHcMixes:
             return
         # fpu: the Sinkhorn kernel's constants (SEL_pre / post / comb with the scales folded in, the bases, RB / CB).
         consts = build_consts(SimpleNamespace(n=HC), scale.float().reshape(-1), base.float().reshape(-1))
-        self.consts = from_torch(
-            consts.reshape(8, W, W).contiguous(),
-            dtype=ttnn.float32,
-            layout=ttnn.TILE_LAYOUT,
-            device=mesh,
-            memory_config=DRAM,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+        from . import weight_share as WS
+
+        self.consts = WS.shared(
+            mesh,
+            WS.site_key("TtHcMixes.consts", consts.shape),
+            lambda: from_torch(
+                consts.reshape(8, W, W).contiguous(),
+                dtype=ttnn.float32,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh,
+                memory_config=DRAM,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+            ),
         )
 
     def partial_row(self, x: ttnn.Tensor) -> ttnn.Tensor:

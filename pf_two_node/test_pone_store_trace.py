@@ -7,7 +7,14 @@ of ST_CHUNKS whole chunks, user USER.
 After each pass: the user's pool latents of every KV source (rel7's paged_gather_rows over the page table, every column of the
 user's mesh row), the key owners' k_cache / k_head (whole tensors) and P's window rings. T1 / T2 == E2 bit-equal?
 The store's key ids: PONE_STORE_KEY_IDS (default here: refresh, exact ids as device data: store's trace-ready mode).
-'PONE_STRACE {json}'. Env: ST_CHUNKS (4), PONE_STORE_KEY_IDS, P7_P_LAYERS (21 under DECODER_SKIP=decode)."""
+ST_ARMS (audit_trace.md §11, the head slab's end: ST_CHUNKS >= 8 at 5120 crosses it at 32,832 tokens): a comma list of trace
+arms run after E1 / E2 (PONE_STORE_IDS_DATA=0) and E3 (eager under IDS_DATA=1: must equal E2), each with a fresh trace set
+(T1 capture + T2 frozen):
+  noplan  PONE_P_TRACE_STORE_KEY=0 (the key before the fix) + IDS_DATA=0: expected to differ in k_head (wire g3e);
+  exact   the store plan in the key + IDS_DATA=0 (the chunks past the head slab: their own class);
+  fixed   the plan in the key + IDS_DATA=1 (store 23aa6ff85be: an all-SKIP head write past the head: one cont class).
+Items also include the store's ring rows of the user (put_carry). 'PONE_STRACE {json}'. Env: ST_CHUNKS (4), ST_ARMS,
+PONE_STORE_KEY_IDS, P7_P_LAYERS (21 under DECODER_SKIP=decode)."""
 
 from __future__ import annotations
 
@@ -60,7 +67,9 @@ def test_pone_store_trace(mesh_device, device_params, monkeypatch):
         monkeypatch.setenv(settings.env_name("ENGRAM_TABLE"), str(settings.table["ENGRAM_TABLE"].default))
     chunk = int(S.get("target.chunk"))
     cap = NCH * chunk
-    max_seq = -(-max(cap + chunk, 131072) // chunk) * chunk
+    # (a whole number of chunks, a multiple of 4 of them: PONE_P_TRACE_HIST=full gathers every source's whole capacity, rows a
+    #  chip = chunks x stripe / ratio, which must be a multiple of 32 for ckv_bfp4_rows: 3072 with 43 chunks gave 2064)
+    max_seq = -(-max(cap + chunk, 131072) // (4 * chunk)) * 4 * chunk
     if os.environ.get("PT_ART"):  # (the runtime loads its own spec: the art override there too)
         from models.demos.deepseek_v41_flash_d_p.tt.runners import adapter as AD
 
@@ -106,6 +115,12 @@ def test_pone_store_trace(mesh_device, device_params, monkeypatch):
                 out[f"{nm}{L}"] = torch.cat(
                     [ttnn.to_torch(t).float().reshape(-1) for t in ttnn.get_device_tensors(getattr(o, nm))]
                 )
+        pool, u = d.pool, user % d.U
+        rr = torch.cat(
+            [pool.ring_base(k) + u * pool.ring_rows + torch.arange(pool.ring_rows) for k in range(pool.n_ring_layers)]
+        )
+        cols = d.gather(rr, mrow)
+        out["store_rings"] = torch.stack([cols[c] for c in range(len(cols))])
         st = rt.state(P.kv, 0)
         for i, c in st.window.items():
             r = getattr(c, "ring", None)
@@ -124,11 +139,91 @@ def test_pone_store_trace(mesh_device, device_params, monkeypatch):
         print(f"PONE_STRACE pass {name} {wall} ms a chunk (prefill_store {tm})", flush=True)
         return sn, wall
 
+    def bits(x):  # (bit patterns: NaN rows, e.g. never-written fp8 pool rows, compare equal to themselves)
+        x = x.contiguous()
+        return (
+            x.view({2: torch.int16, 4: torch.int32, 8: torch.int64}[x.element_size()]) if x.is_floating_point() else x
+        )
+
     def diff(a, b):
-        bad = sorted(k for k in a if k not in b or not torch.equal(a[k], b[k]))
-        return dict(equal=not bad, differ=bad[:20], n=len(a))
+        bad = sorted(k for k in a if k not in b or a[k].shape != b[k].shape or not torch.equal(bits(a[k]), bits(b[k])))
+        out = dict(equal=not bad, differ=bad[:20], n=len(a))
+        nan = {
+            k: int(torch.isnan(v).sum()) for k, v in a.items() if v.is_floating_point() and bool(torch.isnan(v).any())
+        }
+        if nan:
+            out["nan_elems"] = nan  # (bitwise compare: NaNs count as equal when their bits are)
+        if bad:
+            out["n_bits_differ"] = {
+                k: int((bits(a[k]) != bits(b[k])).sum()) for k in bad[:20] if k in b and a[k].shape == b[k].shape
+            }
+        if (
+            "store_rings" in bad and a["store_rings"].shape == b["store_rings"].shape
+        ):  # (which column / ring slot / row)
+            R_ = int(d.pool.ring_rows)
+            rows = (bits(a["store_rings"]) != bits(b["store_rings"])).any(-1).nonzero().tolist()
+            out["store_rings_rows"] = dict(
+                n=len(rows),
+                slots=sorted({r // R_ for _, r in rows}),
+                cols=sorted({c for c, _ in rows}),
+                first=[(c, r // R_, r % R_) for c, r in rows[:12]],
+            )
+        return out
 
     rec = dict(hdr)
+    arms = [a for a in os.environ.get("ST_ARMS", "").split(",") if a]
+    if arms:
+        from models.demos.deepseek_v41_flash_d_p.tt import chunk_scalars
+        from models.demos.deepseek_v41_flash_d_p.tt.p_trace_set import PTraceSet
+
+        rec["arms"] = {}
+        try:
+            monkeypatch.setenv("PONE_STORE_IDS_DATA", "0")
+            e1, _ = run("E1", 7500)
+            e2, rec["eager_ms"] = run("E2", 7501)
+            rec["eager_deterministic"] = diff(e1, e2)
+            monkeypatch.setenv("PONE_STORE_IDS_DATA", "1")
+            e3, rec["eager_fixed_ms"] = run("E3", 7502)
+            rec["eager_fixed_vs_exact"] = diff(e3, e2)
+            rt.enable_ptraces()
+            for k, arm in enumerate(arms):
+                assert arm in ("noplan", "exact", "fixed"), arm
+                monkeypatch.setenv("PONE_STORE_IDS_DATA", "1" if arm == "fixed" else "0")
+                monkeypatch.setenv("PONE_P_TRACE_STORE_KEY", "0" if arm == "noplan" else "1")
+                if k:  # (a fresh trace set: no trace of the previous arm is replayed)
+                    rt.ptraces.release_all()
+                    cs_ = chunk_scalars.instance(md)
+                    cs_.frozen = False  # (as at boot: the capture pass runs before the freeze)
+                    rt.ptraces = PTraceSet(md, cs=cs_)
+                    rt._ptrace_books, rt.ptrace_why = {}, {}
+                a = {}
+                rt.ptrace_capture = True
+                t1, a["t1_ms"] = run(f"T1-{arm}", 7510 + 2 * k)
+                rt.ptrace_capture = False
+                rt.ptraces.freeze()
+                a["t1_vs_eager"] = diff(t1, e2)
+                t2, a["traced_ms"] = run(f"T2-{arm}", 7511 + 2 * k)
+                a["t2_vs_eager"] = diff(t2, e2)
+                a["keys"] = [str(x) for x in rt.ptraces.traces]
+                a["stats"] = dict(rt.ptraces.stats)
+                a["why_eager"] = dict(rt.ptrace_why)
+                rec["arms"][arm] = a
+                print(f"PONE_STRACE arm {arm} {json.dumps(a)}", flush=True)
+        except Exception as e:  # noqa: BLE001 - a blocker is a finding
+            import traceback
+
+            rec["error"] = f"{type(e).__name__}: {str(e)[:800]}"
+            print(
+                "PONE_STRACE traceback\n" + "".join(traceback.format_exc().splitlines(keepends=True)[-60:]), flush=True
+            )
+        print(f"PONE_STRACE {json.dumps(rec)}", flush=True)
+        os.makedirs(OUT, exist_ok=True)
+        with open(os.path.join(OUT, "pone_strace.json"), "w") as f:
+            json.dump(rec, f, indent=1)
+        if getattr(rt, "ptraces", None) is not None:
+            rt.ptraces.release_all()
+        assert "error" not in rec, rec["error"]
+        return
     try:
         e1, _ = run("E1", 7500)
         e2, rec["eager_ms"] = run("E2", 7501)

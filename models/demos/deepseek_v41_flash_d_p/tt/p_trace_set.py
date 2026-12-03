@@ -23,8 +23,9 @@ keep nothing allocated from inside it but the persistent outputs: ``capture`` gr
 
 from __future__ import annotations
 
+import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 RING = 192
 RING_ROWS_MIN = (
@@ -38,6 +39,7 @@ class TraceKey:
     kind: str
     bsel: bool
     ring: int
+    store: tuple = ()  # the store's write plan (tt/store_api.chunk_plan): no replay crosses a plan change (§11)
 
 
 def ring_bucketed(chunk: int, n_chips: int) -> bool:
@@ -72,10 +74,13 @@ def chunk_key(
     dev_ids: bool,
     trace_safe: bool,
     engram_ok: bool,
+    store_plan=(),
 ):
     """(key, None) for a chunk the runtime replays from a trace (tt/runners/adapter.py ``_run``), else (None, reason):
     every per-chunk input of the traced path must be device data written by the host half (ChunkScalars, the load-time
     Engram inputs, the persistent ids input), and nothing of the chunk may outlive it (TRACE_SAFE's end_chunk inside).
+    ``store_plan`` (tt/store_api.chunk_plan): the store's write plan for the chunk, part of the key (a capture bakes which
+    store copies run into which slab); None = not traceable.
     """
     for bad, why in (
         (acks, "acks (per-layer sink / d2h)"),
@@ -88,12 +93,15 @@ def chunk_key(
         (not trace_safe, "TRACE_SAFE off"),
         (not engram_ok, "Engram rows not in load-time inputs"),
         (bsel is None, "block-select undecided"),
+        (store_plan is None, "store writes not trace-ready (host-baked plan, e.g. PONE_STORE_KEY_IDS=static)"),
     ):
         if bad:
             return None, why
     key = key_of(start, run_end, chunk, n_chips, bool(bsel), last=last)
     if key is None:
         return None, "not a full continued / cold chunk, or the tail zone"
+    if store_plan and os.environ.get("PONE_P_TRACE_STORE_KEY", "1") != "0":  # (=0: TEST ONLY, the pre-§11 key)
+        key = replace(key, store=tuple(store_plan))
     return key, None
 
 

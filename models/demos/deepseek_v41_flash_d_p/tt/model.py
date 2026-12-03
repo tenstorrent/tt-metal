@@ -59,7 +59,17 @@ import torch
 import ttnn
 from models.demos.common.bringup.reference.interface import Ctx, run_block
 
-from . import ccl, chunk_scalars, ffn_feed, history_gather, host_alloc, index_keys, lean, tail_api, weight_source  # (pone Ph3)
+from . import (  # (pone Ph3)
+    ccl,
+    chunk_scalars,
+    ffn_feed,
+    history_gather,
+    host_alloc,
+    index_keys,
+    lean,
+    tail_api,
+    weight_source,
+)
 from .attention import TtWindowAttention, TtWindowCache, WindowTables, attention_weights, snapshot_cap, window_keep
 from .ccl import dealloc
 from .collapse import TtHcCollapse
@@ -659,9 +669,10 @@ class TtDS41Block:
             self.engram_add = build_engram_add(mesh, ck, cfg, i, rows=model.rows, own_rows=self.own)
         # MoE
         self.moe_block = None
-        if tail_of is not None:  # (P.31: the main block's MoE layer at the tail chunk, its weights shared)
-            assert settings.get("MOE_IMPL") == "block", "DECODER_SKIP=replay128 needs MOE_IMPL=block"
-            self.moe_block = tail_of.blocks[i].moe_block.at_chunk(model.chunk)
+        src = tail_of if tail_of is not None else getattr(model, "size_of", None)
+        if src is not None:  # (P.31 / pone M1: the main block's MoE layer at this chunk, its routed weights shared)
+            assert settings.get("MOE_IMPL") == "block", "DECODER_SKIP=replay128 / a sibling size needs MOE_IMPL=block"
+            self.moe_block = src.blocks[i].moe_block.at_chunk(model.chunk)
             self.router = self.experts = self.shared = None
         elif settings.get("MOE_IMPL") == "block":  # (tt/MOE_BLOCK.md: one MoEBlock call in the experts step)
             from .moe_block_adapter import build_moe_block_layer
@@ -1084,6 +1095,19 @@ class TtDS41Block:
 
 
 # ============================================================================================= model
+def multi_size_sizes(main_chunk: int) -> list:
+    """pone M1: PONE_P_SIZES (e.g. "5120,1024"): the chunk sizes one P instance serves; [] = one size (the default:
+    nothing recorded, nothing shared). The main model is the largest; the others are its siblings (build_size)."""
+    import os
+
+    v = os.environ.get("PONE_P_SIZES", "")
+    sizes = sorted({int(x) for x in v.split(",") if x.strip()}, reverse=True)
+    if len(sizes) <= 1:
+        return []
+    assert int(main_chunk) in sizes, f"PONE_P_SIZES {sizes}: the main model's chunk {main_chunk} must be one of them"
+    return sizes
+
+
 class TtDS41Model:
     """The device modules of the requested layers plus the embedding and the final norm, and the load-time tables
     they share. ``layers``: sorted layer ids (a reader layer's sources must be among them)."""
@@ -1099,9 +1123,31 @@ class TtDS41Model:
         hasher=None,
         weight_cache=None,
         tail_of: "TtDS41Model | None" = None,
+        size_of: "TtDS41Model | None" = None,
     ):
         """``tail_of`` (DECODER_SKIP=replay128, P.31): this model is the decoder tail of that model (its decoder layers
-        at the tail chunk; ``build_tail``): no embedding, no decoder skip of its own."""
+        at the tail chunk; ``build_tail``): no embedding, no decoder skip of its own.
+        ``size_of`` (pone M1, relpf/pone/audit_trace.md §10): this model is a sibling of that one at another chunk size:
+        every checkpoint-derived device weight, the embedding, the rope tables, the Engram host tables and the routed
+        experts are the main model's (by reference, tt/weight_share.py); geometry, tables and buffers its own. The main
+        model records its weights when PONE_P_SIZES names more than its own size."""
+        import contextlib
+
+        from . import weight_share as WS
+
+        if size_of is not None:
+            assert tail_of is None and size_of.size_of is None, "a sibling of a main model only"
+            ctx = WS.reusing(mesh)
+        elif multi_size_sizes(int(chunk)):
+            ctx = WS.recording(mesh)
+        else:
+            ctx = contextlib.nullcontext()
+        set_load_layer(None)
+        with ctx:
+            self._init(mesh, model_path, layers, max_seq, chunk, lm_head, hasher, weight_cache, tail_of, size_of)
+        set_load_layer(None)
+
+    def _init(self, mesh, model_path, layers, max_seq, chunk, lm_head, hasher, weight_cache, tail_of, size_of):
         from models.demos.deepseek_v41_flash_d_p.reference.ds41_ref import Config
         from models.demos.deepseek_v41_flash_d_p.reference.weights import Checkpoint, EngramTable
 
@@ -1120,6 +1166,8 @@ class TtDS41Model:
         self.ck = ck = Checkpoint(self.path)
         self.layers = sorted(layers)
         self.tail_of = tail_of
+        self.size_of = size_of
+        self.sizes = {}  # pone M1: chunk -> sibling model (build_size), on the main model
         self.max_seq, self.chunk = int(max_seq), int(chunk)
         self.sp, self.tp = mesh.shape[SP_AXIS], mesh.shape[TP_AXIS]
         assert self.chunk % (32 * self.sp * self.tp) == 0, (self.chunk, tuple(mesh.shape))
@@ -1158,7 +1206,9 @@ class TtDS41Model:
         self.state = None
         # engram (host input): hasher + memory-mapped tables, rows sent in begin_chunk
         self.engram = {}
-        if any(cfg.is_engram(i) for i in self.layers):
+        if size_of is not None:  # (pone M1: the main model's host tables and hasher, by reference)
+            self.engram = {i: size_of.engram[i] for i in self.layers if i in size_of.engram}
+        elif any(cfg.is_engram(i) for i in self.layers):
             hasher = hasher or engram_hasher(self.path, cfg)
             self.engram = {
                 i: TtEngramRows(mesh, hasher, EngramTable(ck, i), i) for i in self.layers if cfg.is_engram(i)
@@ -1216,7 +1266,9 @@ class TtDS41Model:
         self.engram_dev = None
         self._emb_ids = None
         self.engram_dev_load_s = None
-        if self.engram and tail_of is None and self.sp * self.tp > 1:
+        if self.engram and tail_of is None and size_of is not None:
+            assert size_of.engram_dev is None, "pone M1: a sibling model with ENGRAM_DEVICE's tables is not built yet"
+        elif self.engram and tail_of is None and self.sp * self.tp > 1:
             ed = importlib.import_module(__package__ + ".engram_device")  # (not the package attribute: DS41-311)
 
             # owner 2026-11-19: the tables (6.6 GB a chip, ~6 min) only when the device path is wanted at load:
@@ -1253,6 +1305,8 @@ class TtDS41Model:
         # embedding: [V, H/TP] bf16 ROW_MAJOR per chip (the chip's hidden columns), replicated over SP
         if tail_of is not None:  # (P.31: the decoder tail takes its input from the main model's layers)
             self.vocab, self.embed_w = tail_of.vocab, None
+        elif size_of is not None:  # (pone M1: the main model's embedding, by reference)
+            self.vocab, self.embed_w = size_of.vocab, size_of.embed_w
         else:
             emb = ck.get("embed.weight")
             assert emb.dtype == torch.bfloat16, emb.dtype  # the device copy is then exact
@@ -1384,6 +1438,8 @@ class TtDS41Model:
 
     # ------------------------------------------------------------------ load-time shared tables
     def rope(self, ratio: int) -> RopeTable:
+        if self.size_of is not None:  # (pone M1: the main model's tables, sized for its max_seq)
+            return self.size_of.rope(ratio)
         key = bool(ratio)
         if key not in self._rope:
             ext = weight_source.rope("yarn" if key else "plain")  # pone Ph3 (ROPE_SRC=rel7): rel7's [P, 64] tables
@@ -1397,6 +1453,8 @@ class TtDS41Model:
         return self._rope[key]
 
     def compress_rope(self, ratio: int) -> CompressRope:
+        if self.size_of is not None:  # (pone M1: the main model's tables)
+            return self.size_of.compress_rope(ratio)
         if ratio not in self._crope:
             probe = next(i for i in range(self.cfg.n_layers) if self.cfg.ratio(i) == ratio)
             self._crope[ratio] = CompressRope(self.mesh, rope_freqs(self.cfg, probe), self.max_seq, ratio)
@@ -1406,6 +1464,27 @@ class TtDS41Model:
         if self._sparse is None:
             self._sparse = SparseIndexTables(self.mesh, self.tables, self.cfg.index_topk)
         return self._sparse
+
+    # ------------------------------------------------------------------ pone M1: sibling sizes
+    def build_size(self, chunk: int) -> "TtDS41Model":
+        """The sibling of this (main) model at ``chunk`` (load time, before rel7's first capture): its own geometry,
+        tables and buffers, every weight this model's (tt/weight_share.py). Built once per size."""
+        chunk = int(chunk)
+        if chunk == self.chunk:
+            return self
+        if chunk not in self.sizes:
+            assert self.size_of is None and self.tail_of is None, "build_size on the main model"
+            self.sizes[chunk] = TtDS41Model(
+                self.mesh,
+                self.path,
+                self.layers,
+                self.max_seq,
+                chunk,
+                lm_head=False,
+                weight_cache=self.weight_cache,
+                size_of=self,
+            )
+        return self.sizes[chunk]
 
     # ------------------------------------------------------------------ DECODER_SKIP=replay128 (P.31): the tail
     def build_tail(self) -> "TtDS41Model | None":
