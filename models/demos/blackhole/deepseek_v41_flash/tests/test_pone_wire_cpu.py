@@ -912,6 +912,42 @@ def test_split_log_one_line_per_request(env, monkeypatch):
     assert not any(x.startswith("pone wire split: ") for x in lines)
 
 
+def test_busy_slot_hands_the_request_back_to_retry_later(env, monkeypatch, expect_error):
+    """rr (coordinator 12-03 ~22:30Z: no RAISE out of a step): when the one P slot's holder cannot park (here an image request), a new
+    request's begin raises PD.PBusy; PPrefill ends that request's life (nothing computed), calls the retry hook with its id (the plugin's
+    request_retry_later) and reports the row as (0, None) in ``retried``; the holder is untouched. A parked request whose next piece finds no
+    slot is handed back the same way (its parked state and halos dropped). Without the hook PBusy stays loud."""
+    monkeypatch.setenv("PONE_WIRE_RESUME", "1")
+    ft, m, p, st, tl, be = mk()
+    st.resume_ok = lambda: True
+    st.switch_halos = type("H", (), {"held": {}})()
+    p.seed_history = lambda *a, **k: None
+    p.carry_restored = lambda *a, **k: None
+    asked = []
+    cap = PD.PCapacity(step_tokens=CH, sizes=(CH,), step_users=1, inflight=2)
+    pp = PD.PPrefill(be, cap, release_user=None, log=lambda s: None, retry=asked.append)
+    nA, nB = 3 * CH + 700, 2 * CH + 300
+    tA, tB = toks(1, nA), toks(2, nB)
+    pp.run([(1, tA, 0, CH)], {1: nA}, {1: False}, {1: "A"}, None, False)
+    be.req[1].img = True  # (the holder cannot park)
+    out = pp.run([(2, tB, 0, CH)], {2: nB}, {2: False}, {2: "B"}, None, False)
+    assert out[2] == (0, None) and pp.retried == {2} and asked == ["B"]
+    assert pp.lc.state(2) == PD.FREE and 2 not in be.req and be.req[1].pos == CH  # (B computed nothing; A untouched)
+    # a parked request's piece with the slot held by an unparkable one: handed back too
+    be.req[1].img = False
+    pp.run([(2, tB, 0, CH)], {2: nB}, {2: False}, {2: "B"}, None, False)  # (parks A)
+    assert 1 in be.parked
+    be.req[2].img = True
+    out = pp.run([(1, tA, CH, 2 * CH)], {1: nA}, {1: False}, {1: "A"}, None, False)
+    assert out[1] == (0, None) and pp.retried == {1} and asked == ["B", "A"]
+    assert 1 not in be.parked and pp.lc.state(1) == PD.FREE and be.req[2].pos == CH
+    # without the hook: loud
+    pp.retry = None
+    with expect_error(PD.PBusy, "no free P slot"):
+        pp.run([(3, tA, 0, CH)], {3: nA}, {3: False}, {3: "C"}, None, False)
+    assert pp.lc.state(3) == PD.FREE
+
+
 def test_park_unpark_round_robin_on_one_slot(env, monkeypatch, expect_error):
     """coordinator 12-03 ~17:45Z (sched's Phase B: rr, quantum, MAX_PARTIAL 0, one P slot): B's begin parks the partial A at its chunk end c
     (A's part-A window carries at c through the store = rel7's rings + the switch halos, the store's binding finished, the tail's empty
@@ -1052,6 +1088,33 @@ def test_capture_traces_runs_one_junk_request_while_capturing_then_freezes(env):
     )
     assert be.capture_traces(7) is None  # (frozen: once a process)
     assert set(ft.live) == base and m.released == [7]
+
+
+def test_capture_traces_captures_the_resumed_class_in_phase_b(env, monkeypatch):
+    """Phase B (resume_ok, switch halos; PONE_WIRE_RESUME_EAGER_CHUNKS=0 as composed): the capture pass's junk request parks after its
+    first chunk and unparks at the next (perf-trace's resumed junk request), so the chunk at the unpark point (its own TraceKey.win class)
+    runs while the runtime captures, not eager; out["resumed_class"] says so. Phase A: no park (unchanged)."""
+    monkeypatch.setenv("PONE_WIRE_RESUME", "1")
+    monkeypatch.setenv("PONE_WIRE_RESUME_EAGER_CHUNKS", "0")
+    ft, m, p, st, tl, be = mk()
+    st.resume_ok = lambda: True
+    st.switch_halos = type("H", (), {"held": {}})()
+    p.seed_history = lambda *a, **k: None
+    p.carry_restored = lambda *a, **k: None
+    rt = p.runtime
+    rt.ptraces, rt.ptrace_capture, rt.ptrace_why = FakeTraceSet(), False, {}
+    seen = []
+    orig = rt.prefill_chunk
+
+    def chunk(*a, **k):
+        seen.append((k["actual_start"], rt.ptraces is not None and rt.ptrace_capture))
+        return orig(*a, **k)
+
+    rt.prefill_chunk = chunk
+    out = be.capture_traces(7)
+    assert out["resumed_class"] is True and be.stats["parks"] == 1 and be.stats["unparks"] == 1
+    assert seen[1] == (CH, True)  # (the chunk at the unpark point: captured, not eager)
+    assert be.parked == {} and be.free_slots == [0]
 
 
 @pytest.mark.parametrize("n", [10317, 12017, 2 * CH + 77, 17920, 6000, 100])

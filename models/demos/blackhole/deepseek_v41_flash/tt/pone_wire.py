@@ -800,7 +800,10 @@ class PoneBackend:
                 self.park(v)
                 return
         busy = {b: (r.rid, why.get(b)) for b, r in self.req.items()}
-        raise RuntimeError(
+        from models.demos.blackhole.deepseek_v41_flash.tt.pone_driver import PBusy
+
+        # (PBusy: PPrefill hands the request back to the plugin to retry later (rr: no RAISE out of the step); without the plugin's hook it stays loud)
+        raise PBusy(
             f"pone wire: no free P slot for request {rid} (user {u}): {self.slots} P slot(s), busy (rid, why not parked) {busy}"
         )
 
@@ -991,14 +994,16 @@ class PoneBackend:
         c0 = int(self.md.num_program_cache_entries()) if hasattr(self.md, "num_program_cache_entries") else None
         n = self.TRACE_REQUEST or 3 * self.csize + self.csize // 2
         rt.ptrace_capture = True
+        p0 = self.stats.get("parks", 0)
         try:
-            self.warm(user, sizes=(n,))
+            self.warm(user, sizes=(n,), park=True)
         finally:
             rt.ptrace_capture = False
             pt.freeze()
         c1 = int(self.md.num_program_cache_entries()) if c0 is not None else None
         out = dict(traces=[str(k) for k in getattr(pt, "traces", {})], why=dict(getattr(rt, "ptrace_why", {}) or {}),
-                   new_programs=None if c0 is None else c1 - c0, s=round(time.perf_counter() - t0, 2))  # fmt: skip
+                   new_programs=None if c0 is None else c1 - c0, s=round(time.perf_counter() - t0, 2),
+                   resumed_class=self.stats.get("parks", 0) > p0)  # fmt: skip
         self.stats["trace_capture"] = out
         self.log(f"pone wire: P traces captured {out}")
         if out["new_programs"]:
@@ -1121,13 +1126,16 @@ class PoneBackend:
         store_api.snapshot_n_carry(wc, 0, self.store.carry_buf, self.snap_scratch, warm=True)
         return True
 
-    def warm(self, user, sizes=None):
+    def warm(self, user, sizes=None, park=None):
         """junk requests on a FREE user (no APC binding: the pool's anonymous one, released afterwards) through the whole path: every
         program of P's chunk kinds, the store's writes, the ring gather, the tail (taps, prev_cs, head greedy + logits) is built
         before rel7's first capture. Nothing is published. -> seconds."""
         t0 = time.perf_counter()
         m = self.m
-        park_warm = sizes is None  # (the boot warm parks and unparks its first request once: those programs before rel7's captures)
+        # (park: the first request parks after its first chunk and unparks at the next (Phase B: can_park): the boot warm (default) builds
+        # those programs before rel7's captures; capture_traces (park=True) captures the resumed chunk's own class, so a chunk at an APC
+        # hit's h or an unpark's c replays too (perf-trace 6197ba9da92's recipe: a resumed junk request in the capture pass))
+        park_warm = (sizes is None) if park is None else bool(park)
         if sizes is None:
             from models.demos.blackhole.deepseek_v41_flash.tt import p_tail as PT
 
