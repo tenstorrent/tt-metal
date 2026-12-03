@@ -16,6 +16,7 @@ sliding window over latent frames (`TurboVAED._sliding_window_decode`) stay with
 
 from __future__ import annotations
 
+import os
 import time
 from typing import Sequence
 
@@ -460,6 +461,10 @@ class TurboVAEDDecoder(Module):
         t1 = time.time()
 
         y_tt, logical_h, logical_w = self.forward_device(x_tt, is_first_chunk, logical_h, logical_w)
+        if os.environ.get("MAGI2_VAE_SLICE_OUT", "0") == "1":
+            # only the valid channels (12 of the 32 conv_out writes) go to the host: same values, 2.7x fewer bytes
+            b, t, h, w, _ = y_tt.shape
+            y_tt = ttnn.slice(y_tt, [0, 0, 0, 0, 0], [b, t, h, w, self.out_channels * self.patch_size**2])
         if self.sync_stats:
             ttnn.synchronize_device(self.mesh_device)
         t2 = time.time()
