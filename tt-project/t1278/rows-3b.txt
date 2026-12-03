@@ -1,0 +1,97 @@
+== step 3b: job 366's latents, task 1254's saved decodes, joined by /home/smarton/fasth3/tt-metal/tt-project/worktrees/t1278 ==
+1344x768, frames 0-68, t0 9 (7 samples at 17k and 17k+1, 3 at 17k+3: thin)
+
+new join against task 1254's old 8-bit join, all planes, 73 frames: frames that differ [18, 19, 20, 21, 35, 36, 37, 38, 52, 53, 54, 55], largest |difference| 1; frames that differ outside the fade frames: none
+
+L.cpu  lossless   frames 69, t0 9
+  text    at 1.081 rest 0.696 excess +0.386 (n_at 7)  R17 1.55  controls 13/15/19 1.05 0.92 0.98  shows it  | phase 3 0.96, 5 1.45, 9 1.27, 13 1.18
+  leaves  at 0.999 rest 0.577 excess +0.422 (n_at 7)  R17 1.73  controls 13/15/19 1.03 0.87 0.95  shows it  | phase 3 1.00, 5 1.62, 9 1.41, 13 1.30
+  grid    median of the 23 still boxes of 28: rest 0.457 excess +0.395  R17 2.03  controls 13/15/19 1.03 0.86 0.93  shows it  | boxes: shows it 21, weak 1, does not 1  | phase 3 1.00, 5 1.68, 9 1.38, 13 1.23
+  profile by t mod 17, text   1.46 1.68 0.99 0.96 0.95 1.45 0.91 0.96 0.91 1.27 0.90 0.95 0.88 1.18 0.92 0.91 0.89
+  profile by t mod 17, leaves 1.60 1.91 0.89 1.00 1.15 1.62 0.76 0.82 0.90 1.41 1.00 0.83 0.94 1.30 0.81 0.75 0.87
+L.cpu  export   frames 69, t0 9
+  text    at 0.203 rest 0.113 excess +0.090 (n_at 7)  R17 1.79  controls 13/15/19 0.92 0.35 1.42  shows it  | phase 3 2.20, 5 1.63, 9 0.97, 13 0.32
+  leaves  at 0.204 rest 0.188 excess +0.016 (n_at 7)  R17 1.08  controls 13/15/19 0.94 0.53 1.13  does not  | phase 3 1.85, 5 1.99, 9 1.07, 13 0.69
+  grid    median of the 23 still boxes of 28: rest 0.126 excess +0.126  R17 1.96  controls 13/15/19 0.94 0.43 1.22  shows it  | boxes: shows it 18, weak 3, does not 2  | phase 3 1.98, 5 1.78, 9 0.92, 13 0.42
+  profile by t mod 17, text   1.67 1.95 1.95 2.20 1.81 1.63 1.44 1.47 0.71 0.97 0.67 0.59 0.58 0.32 0.28 0.56 0.87
+  profile by t mod 17, leaves 0.98 1.22 1.26 1.85 1.66 1.99 1.02 1.05 0.76 1.07 1.12 0.64 0.77 0.69 0.51 0.48 0.78
+
+L.join  lossless   frames 69, t0 9
+  text    at 1.077 rest 0.702 excess +0.375 (n_at 7)  R17 1.53  controls 13/15/19 1.04 0.92 1.00  shows it  | phase 3 1.11, 5 1.42, 9 1.26, 13 1.17
+  leaves  at 0.998 rest 0.590 excess +0.408 (n_at 7)  R17 1.69  controls 13/15/19 1.01 0.85 1.00  shows it  | phase 3 1.29, 5 1.58, 9 1.38, 13 1.27
+  grid    median of the 23 still boxes of 28: rest 0.468 excess +0.380  R17 1.98  controls 13/15/19 1.00 0.84 0.99  shows it  | boxes: shows it 21, weak 1, does not 1  | phase 3 1.35, 5 1.62, 9 1.33, 13 1.20
+  profile by t mod 17, text   1.45 1.65 0.99 1.11 0.95 1.42 0.90 0.95 0.90 1.26 0.90 0.94 0.87 1.17 0.92 0.90 0.88
+  profile by t mod 17, leaves 1.56 1.86 0.91 1.29 1.17 1.58 0.74 0.81 0.88 1.38 0.97 0.81 0.91 1.27 0.79 0.73 0.85
+L.join  export   frames 69, t0 9
+  text    at 0.209 rest 0.116 excess +0.094 (n_at 7)  R17 1.81  controls 13/15/19 0.90 0.39 1.59  shows it  | phase 3 2.60, 5 1.70, 9 0.98, 13 0.31
+  leaves  at 0.202 rest 0.189 excess +0.013 (n_at 7)  R17 1.07  controls 13/15/19 0.94 0.54 1.18  does not  | phase 3 1.96, 5 1.94, 9 1.08, 13 0.69
+  grid    median of the 23 still boxes of 28: rest 0.126 excess +0.113  R17 2.00  controls 13/15/19 0.92 0.45 1.26  shows it  | boxes: shows it 17, weak 4, does not 2  | phase 3 2.30, 5 1.79, 9 0.91, 13 0.46
+  profile by t mod 17, text   1.72 1.94 2.04 2.60 1.69 1.70 1.45 1.24 0.67 0.98 0.56 0.61 0.63 0.31 0.29 0.51 0.81
+  profile by t mod 17, leaves 0.97 1.19 1.26 1.96 1.64 1.94 1.02 1.06 0.74 1.08 1.15 0.66 0.75 0.69 0.48 0.48 0.73
+
+L.new  lossless   frames 69, t0 9
+  text    at 1.090 rest 0.702 excess +0.388 (n_at 7)  R17 1.55  controls 13/15/19 1.05 0.91 1.00  shows it  | phase 3 1.00, 5 1.47, 9 1.26, 13 1.17
+  leaves  at 1.012 rest 0.587 excess +0.425 (n_at 7)  R17 1.73  controls 13/15/19 1.03 0.85 0.98  shows it  | phase 3 1.06, 5 1.65, 9 1.39, 13 1.28
+  grid    median of the 23 still boxes of 28: rest 0.464 excess +0.397  R17 2.02  controls 13/15/19 1.03 0.84 0.96  shows it  | boxes: shows it 21, weak 1, does not 1  | phase 3 1.06, 5 1.70, 9 1.35, 13 1.21
+  profile by t mod 17, text   1.45 1.69 1.02 1.00 0.99 1.47 0.90 0.95 0.90 1.26 0.90 0.94 0.87 1.17 0.91 0.90 0.88
+  profile by t mod 17, leaves 1.57 1.93 0.94 1.06 1.20 1.65 0.74 0.81 0.88 1.39 0.98 0.81 0.92 1.28 0.80 0.73 0.86
+L.new  export   frames 69, t0 9
+  text    at 0.204 rest 0.113 excess +0.091 (n_at 7)  R17 1.81  controls 13/15/19 0.88 0.38 1.47  shows it  | phase 3 2.31, 5 1.74, 9 0.96, 13 0.32
+  leaves  at 0.203 rest 0.187 excess +0.015 (n_at 7)  R17 1.08  controls 13/15/19 0.94 0.55 1.19  does not  | phase 3 1.85, 5 1.97, 9 1.12, 13 0.68
+  grid    median of the 23 still boxes of 28: rest 0.123 excess +0.128  R17 2.03  controls 13/15/19 0.92 0.45 1.15  shows it  | boxes: shows it 19, weak 2, does not 2  | phase 3 1.87, 5 1.84, 9 0.94, 13 0.45
+  profile by t mod 17, text   1.71 1.95 1.92 2.31 1.74 1.74 1.45 1.31 0.67 0.96 0.69 0.65 0.62 0.32 0.30 0.50 0.87
+  profile by t mod 17, leaves 0.94 1.28 1.25 1.85 1.63 1.97 1.04 1.06 0.74 1.12 1.12 0.65 0.77 0.68 0.50 0.48 0.79
+
+L.dev  lossless   frames 69, t0 9
+  text    at 1.123 rest 0.726 excess +0.397 (n_at 7)  R17 1.55  controls 13/15/19 1.05 0.91 1.00  shows it  | phase 3 1.09, 5 1.47, 9 1.28, 13 1.18
+  leaves  at 1.043 rest 0.613 excess +0.430 (n_at 7)  R17 1.70  controls 13/15/19 1.02 0.85 0.99  shows it  | phase 3 1.26, 5 1.62, 9 1.40, 13 1.29
+  grid    median of the 23 still boxes of 28: rest 0.495 excess +0.400  R17 1.93  controls 13/15/19 1.01 0.83 0.99  shows it  | boxes: shows it 21, weak 1, does not 1  | phase 3 1.31, 5 1.62, 9 1.35, 13 1.23
+  profile by t mod 17, text   1.46 1.66 1.01 1.09 0.95 1.47 0.90 0.95 0.90 1.28 0.88 0.93 0.87 1.18 0.90 0.90 0.87
+  profile by t mod 17, leaves 1.59 1.85 0.91 1.26 1.15 1.62 0.74 0.80 0.87 1.40 0.95 0.81 0.91 1.29 0.78 0.74 0.85
+L.dev  export   frames 69, t0 9
+  text    at 0.243 rest 0.127 excess +0.116 (n_at 7)  R17 1.92  controls 13/15/19 0.95 0.38 1.55  shows it  | phase 3 2.44, 5 1.62, 9 0.94, 13 0.36
+  leaves  at 0.212 rest 0.196 excess +0.017 (n_at 7)  R17 1.08  controls 13/15/19 0.97 0.52 1.21  does not  | phase 3 1.94, 5 1.96, 9 1.02, 13 0.70
+  grid    median of the 23 still boxes of 28: rest 0.136 excess +0.133  R17 2.04  controls 13/15/19 0.94 0.45 1.28  shows it  | boxes: shows it 19, weak 2, does not 2  | phase 3 2.18, 5 1.69, 9 0.92, 13 0.54
+  profile by t mod 17, text   1.92 1.92 2.04 2.44 1.67 1.62 1.45 1.41 0.71 0.94 0.64 0.54 0.60 0.36 0.35 0.56 0.77
+  profile by t mod 17, leaves 0.98 1.22 1.30 1.94 1.59 1.96 1.03 1.08 0.81 1.02 1.10 0.67 0.72 0.70 0.51 0.43 0.81
+
+PASS LINES, lossless: L.new against L.cpu:
+  leaves  phase 3 1.058 against 0.997 (+0.061)   R17 1.725 against 1.731 (-0.006)   OVER 0.05
+  grid    phase 3 1.059 against 1.002 (+0.057)   R17 2.019 against 2.034 (-0.015)   OVER 0.05
+  text    phase 3 0.996 against 0.965 (+0.031)   R17 1.553 against 1.555 (-0.002)   within 0.05
+  step 3b: MISS (leaves and grid; the text window is given, not judged)
+
+before, lossless: L.join (old 8-bit join) against L.cpu:
+  leaves  phase 3 1.293 against 0.997 (+0.296)   R17 1.691 against 1.731 (-0.040)   OVER 0.05
+  grid    phase 3 1.348 against 1.002 (+0.346)   R17 1.982 against 2.034 (-0.052)   OVER 0.05
+  text    phase 3 1.107 against 0.965 (+0.142)   R17 1.535 against 1.555 (-0.020)   OVER 0.05
+
+before, lossless: L.dev (job 366's frames) against L.cpu:
+  leaves  phase 3 1.264 against 0.997 (+0.267)   R17 1.702 against 1.731 (-0.029)   OVER 0.05
+  grid    phase 3 1.307 against 1.002 (+0.305)   R17 1.925 against 2.034 (-0.109)   OVER 0.05
+  text    phase 3 1.091 against 0.965 (+0.126)   R17 1.547 against 1.555 (-0.008)   OVER 0.05
+
+export (given, not a pass line): L.new against L.cpu:
+  leaves  phase 3 1.849 against 1.850 (-0.001)   R17 1.083 against 1.085 (-0.002)   within 0.05
+  grid    phase 3 1.868 against 1.984 (-0.116)   R17 2.027 against 1.955 (+0.072)   OVER 0.05
+  text    phase 3 2.310 against 2.203 (+0.107)   R17 1.811 against 1.792 (+0.019)   OVER 0.05
+
+export, before: L.join against L.cpu:
+  leaves  phase 3 1.956 against 1.850 (+0.106)   R17 1.067 against 1.085 (-0.018)   OVER 0.05
+  grid    phase 3 2.304 against 1.984 (+0.320)   R17 2.005 against 1.955 (+0.050)   OVER 0.05
+  text    phase 3 2.598 against 2.203 (+0.395)   R17 1.810 against 1.792 (+0.018)   OVER 0.05
+
+s by frame around the seams (leaves window; frames 16-22, 33-39, 50-56):
+  L.cpu  0.606 1.039 1.192 0.532 0.784 0.990 1.148 | 0.485 0.897 1.074 0.527 0.483 0.502 0.876 | 0.464 0.877 1.041 0.473 0.460 0.499 0.785
+  L.join 0.606 1.039 1.185 0.555 0.980 1.012 1.149 | 0.485 0.897 1.073 0.553 0.663 0.529 0.868 | 0.464 0.877 1.041 0.497 0.647 0.522 0.781
+  L.new  0.606 1.039 1.222 0.575 0.835 1.029 1.181 | 0.485 0.897 1.104 0.572 0.526 0.549 0.910 | 0.464 0.877 1.070 0.517 0.501 0.541 0.819
+
+Grain check: 8-bit join minus float join (L.cpu), luma, on the fade frames of seams (17, 34, 51). still-box = grid box 10 at (576, 192, 192), the lowest rest of L.cpu's still boxes.
+  text      new: largest 1; share of pixels that differ at fade frames 0-4 [0.0, 0.1751, 0.2097, 0.2099, 0.1718]; same pixels at seams 1 and 2, over chance: x1.142; spread of the difference: one frame 0.4377, mean of 12 fade frames 0.2279 (if independent 0.1264); correlation of that mean with the thresholds 0.7659
+  text      old: largest 1; share of pixels that differ at fade frames 0-4 [0.0, 0.1167, 0.149, 0.1498, 0.1142]; same pixels at seams 1 and 2, over chance: x1.105; spread of the difference: one frame 0.3639, mean of 12 fade frames 0.0958 (if independent 0.1051); correlation of that mean with the thresholds 0.0003
+  leaves    new: largest 1; share of pixels that differ at fade frames 0-4 [0.0, 0.1958, 0.23, 0.2274, 0.1935]; same pixels at seams 1 and 2, over chance: x1.102; spread of the difference: one frame 0.4601, mean of 12 fade frames 0.2449 (if independent 0.1328); correlation of that mean with the thresholds 0.7957
+  leaves    old: largest 1; share of pixels that differ at fade frames 0-4 [0.0, 0.1322, 0.1588, 0.1584, 0.1303]; same pixels at seams 1 and 2, over chance: x1.058; spread of the difference: one frame 0.3807, mean of 12 fade frames 0.1008 (if independent 0.1099); correlation of that mean with the thresholds -0.0054
+  still-box new: largest 1; share of pixels that differ at fade frames 0-4 [0.0, 0.0877, 0.1075, 0.1102, 0.0793]; same pixels at seams 1 and 2, over chance: x1.321; spread of the difference: one frame 0.31, mean of 12 fade frames 0.1409 (if independent 0.0895); correlation of that mean with the thresholds 0.5986
+  still-box old: largest 1; share of pixels that differ at fade frames 0-4 [0.0, 0.0572, 0.0864, 0.0869, 0.0512]; same pixels at seams 1 and 2, over chance: x1.278; spread of the difference: one frame 0.2651, mean of 12 fade frames 0.0745 (if independent 0.0765); correlation of that mean with the thresholds 0.0005
+
+strips: /home/smarton/fasth3/private/flicker-17/t1278/diff-text.png, /home/smarton/fasth3/private/flicker-17/t1278/zoom-text.png, /home/smarton/fasth3/private/flicker-17/t1278/diff-leaves.png, /home/smarton/fasth3/private/flicker-17/t1278/zoom-leaves.png, /home/smarton/fasth3/private/flicker-17/t1278/diff-still-box.png, /home/smarton/fasth3/private/flicker-17/t1278/zoom-still-box.png
