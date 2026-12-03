@@ -317,7 +317,9 @@ def test_p_store(mesh_device, device_params, monkeypatch):
 
         kvcache = PVK.KVCache(store)
         kvcache.warm()
-        if REBUILD:  # (the rebuild at bind: its gather over the mesh rows; its programs before any capture)
+        if (
+            REBUILD or RINGLOAD
+        ):  # (a bind at h > 0 rebuilds the views (the RINGLOAD arm binds at h): its gathers + programs first)
             from models.demos.deepseek_v41_flash_d_p.tt import ccl as pccl1
             from models.demos.deepseek_v41_flash_d_p.tt.common import SP_AXIS as SP1
 
@@ -331,7 +333,7 @@ def test_p_store(mesh_device, device_params, monkeypatch):
 
         kblock = PVB.BlockKeyCache(store, CHUNK, MAXSEQ)
         kblock.warm()
-        if REBUILD:
+        if REBUILD or RINGLOAD:  # (a bind at h > 0 rebuilds the views: the chunk at h of the RINGLOAD arm binds at h)
             from models.demos.deepseek_v41_flash_d_p.tt import ccl as pccl2
             from models.demos.deepseek_v41_flash_d_p.tt.common import SP_AXIS as SP2
             from models.demos.deepseek_v41_flash_d_p.tt.common import TP_AXIS as TP2
