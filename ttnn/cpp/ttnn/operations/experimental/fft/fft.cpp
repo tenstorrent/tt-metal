@@ -365,6 +365,59 @@ bool two_pass_eligible(const ttnn::Tensor& input_real) {
     return dtype_ok && layout_ok && is_pow2(N) && N > 1024u && N <= (1u << 20) && is_pow2(B) && B >= 1u;
 }
 
+// ── Single-pass-large eligibility ──────────────────────────────────────
+// Motivation (Borys's suggestion, Nov 2026): for pow-2 N in (1024, N_max]
+// with large-enough batch, the row + full twiddle table fit in L1.  The
+// two-pass route's 3 transposes + between-pass twiddle become pure overhead
+// in this regime.
+//
+// N_max per architecture (ceiling where row + twiddle still fit in L1):
+//   - WH (1.4 MB L1): N_max =  8192
+//   - BH (1.5 MB L1): N_max = 16384
+//
+// Batch threshold: B >= 16.  Below this, two-pass wins because it
+// parallelises within one FFT across all 64 cores, whereas single-pass
+// only uses one core per FFT (B cores total).
+//
+// Scope v1: fp32 only, forward only.  bf16 and inverse fall through to
+// two-pass for now.
+//
+// PHASE 2 NOTE: The downstream fft_single_pass_large() currently forwards
+// to fft_two_pass(); this gate is active but the fast path is not yet
+// implemented.  Enabling the gate here first proves routing works with
+// zero behavioural risk.
+bool single_pass_large_eligible(const ttnn::Tensor& input_real, bool inverse) {
+    const auto& shape = input_real.padded_shape();
+    if (shape.size() < 1) {
+        return false;
+    }
+    const uint32_t N = static_cast<uint32_t>(shape[-1]);
+    uint32_t B = 1u;
+    for (int d = 0; d < static_cast<int>(shape.size()) - 1; ++d) {
+        B *= static_cast<uint32_t>(shape[d]);
+    }
+    const auto dt = input_real.dtype();
+    const bool dtype_ok = (dt == tt::tt_metal::DataType::FLOAT32);  // fp32 only in v1
+    const bool layout_ok = input_real.layout() == tt::tt_metal::Layout::ROW_MAJOR;
+    if (inverse || !dtype_ok || !layout_ok) {
+        return false;
+    }
+    if (!is_pow2(N) || N <= 1024u) {
+        return false;
+    }
+    // Arch-aware N ceiling.  Preflight already restricts us to WORMHOLE_B0,
+    // so we only gate on the WH budget here; BH entry point will relax to
+    // 16384 when added.
+    constexpr uint32_t kNMaxWH = 8192u;
+    if (N > kNMaxWH) {
+        return false;
+    }
+    if (!is_pow2(B) || B < 16u) {
+        return false;
+    }
+    return true;
+}
+
 // Three-pass eligible: pow-2 N in (1M, 1G].
 // apply_twiddles_xl uses streaming twiddle computation for N > 2^20,
 // so no L1 twiddle table overflow occurs for AGGRESSIVE large-N cases.
@@ -1139,6 +1192,21 @@ static void preflight_fft_input(
     }
 }
 
+// ── Single-pass-large forwarder (PHASE 2) ──────────────────────────────
+// For now this function just forwards to fft_two_pass so that enabling
+// the dispatch gate is a no-op.  In Phase 3+ this will build its own
+// program via SinglePassLargeStockhamFactory.
+static std::tuple<ttnn::Tensor, ttnn::Tensor> fft_single_pass_large(
+    const ttnn::Tensor& input_real,
+    std::optional<ttnn::Tensor> input_imag,
+    FFTPrecision precision,
+    bool inverse) {
+    // Phase 2: forward to two-pass unchanged.  Everything downstream of
+    // fft_single_pass_large_eligible() is the same program as before, so
+    // tests must stay green after wiring in the gate.
+    return fft_two_pass(input_real, input_imag, precision, inverse);
+}
+
 // Internal router that assumes the input is already normalized: ROW_MAJOR
 // layout, pow-2 batch, rank >= 2. The three public entries (fft real,
 // fft complex, ifft) normalize their inputs then call this.
@@ -1148,6 +1216,12 @@ static std::tuple<ttnn::Tensor, ttnn::Tensor> fft_route(
     FFTPrecision precision,
     bool inverse) {
     const uint32_t N_last = static_cast<uint32_t>(real_in.padded_shape()[-1]);
+    // Gate for the single-pass-large fast path.  Takes priority over
+    // two-pass for the (fp32, pow-2, 1024 < N <= 8K, B >= 16) regime where
+    // the row + full twiddle table fit in L1.  Phase 2 forwards to two-pass.
+    if (single_pass_large_eligible(real_in, inverse)) {
+        return fft_single_pass_large(real_in, imag_in, precision, inverse);
+    }
     if (two_pass_eligible(real_in)) {
         return fft_two_pass(real_in, imag_in, precision, inverse);
     }
