@@ -178,8 +178,9 @@ def test_p_apc_ops(mesh_device):
     # ---- publish-like saves of A: blocks [0, 10) then [10, nb)
     ks.run("save", {A: (0, slots[:10])})
     replay("key save 0-10")
-    ks.run("save", {A: (10, slots[10:nb])})
-    replay("key save 10-nb")
+    for i0 in range(10, nb, 10):  # (as the commits of 5120-token chunks: 10 blocks a call)
+        ks.run("save", {A: (i0, slots[i0 : i0 + 10])})
+    replay("key saves 10-nb")
     # ---- restore into B
     ks.run("load", {B: (0, slots[:nb])})
     replay("key load")

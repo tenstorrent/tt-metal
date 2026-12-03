@@ -452,9 +452,10 @@ def _plan_chunks(st, e, sizes=(1024, 2048, 3072, 4096, 5120)):
 
 
 def _request(be, m, user, rid, toks, start, total=None, stop_after=None):
-    """PPrefill's backend calls for one request (begin, chunks, first); ``stop_after``: chunks to run before returning (an abort follows)"""
+    """PPrefill's backend calls for one request (begin, chunks from the start begin returns (sched A-10), first); ``stop_after``: chunks to run
+    before returning (an abort follows)"""
     total = len(toks) if total is None else total
-    be.begin(user, rid, start, total, False)
+    start = be.begin(user, rid, start, total, False)
     for k, (lo, hi, size) in enumerate(_plan_chunks(start, total)):
         if stop_after is not None and k >= stop_after:
             return "PREFILL" if k else "BOUND"
@@ -780,7 +781,30 @@ def test_abort_planned_cancelled_expired_and_rejected(fk):
     _all_refs_zero(pa)
 
 
-def test_lost_reservation_computes_from_zero(fk):
+def test_lost_reservation_begin_returns_zero(fk, expect_error):
+    """sched A-10: begin returns the effective start (0 for a lost hit); a driver that still sends the planned start fails loudly"""
+    m, pa, p, be = _mk(fk)
+    t0 = _toks(14, 6000)
+    _request(be, m, 0, "base", t0, 0)
+    _abort(be, m, 0)
+    t = np.concatenate([t0, _toks(15, 2000)])
+    hit, _ = pa.hook.plan_hit("L", t, len(t))
+    user = pa.idx.reservation("L").user
+    pa.idx.cancel_user(user)  # (lost before the bind)
+    assert be.begin(user, "L", hit, len(t), False) == 0 and pa.stats["lost"] == 1
+    with expect_error(RuntimeError, "re-plan from begin"):
+        be.chunk(user, t, hit, len(t), 4096, True, None, False)
+    _abort(be, m, user)
+    _all_refs_zero(pa)
+    hit2, _ = pa.hook.plan_hit("L2", t, len(t))
+    user2 = pa.idx.reservation("L2").user
+    assert be.begin(user2, "L2", hit2, len(t), False) == hit2  # (an honoured hit: the planned start)
+    _abort(be, m, user2)
+    _all_refs_zero(pa)
+
+
+def test_lost_reservation_catchup_stopgap(fk, monkeypatch):
+    monkeypatch.setenv("PONE_APC_CATCHUP", "1")
     m, pa, p, be = _mk(fk)
     t0 = _toks(14, 6000)
     _request(be, m, 0, "base", t0, 0)
@@ -790,7 +814,9 @@ def test_lost_reservation_computes_from_zero(fk):
     user = pa.idx.reservation("L").user
     pa.idx.cancel_user(user)  # (lost before the bind)
     p.calls.clear()
-    _request(be, m, user, "L", t, hit)
+    be.begin(user, "L", hit, len(t), False)  # (a driver without A-10: chunks from the planned start)
+    for lo, hi, size in _plan_chunks(hit, len(t)):
+        be.chunk(user, t, lo, hi, size, hi == len(t), None, False)
     assert p.begun[user] == 0 and pa.stats["lost"] == 1
     chunks = [c for c in p.calls if c[0] == "chunk"]
     assert chunks[0][2] == 0 and chunks[-1][3] == len(t) and be.stats["catchup_chunks"] >= 1
@@ -799,7 +825,8 @@ def test_lost_reservation_computes_from_zero(fk):
     _all_refs_zero(pa)
 
 
-def test_lost_image_hit_raises(fk, expect_error):
+def test_lost_image_hit_raises(fk, expect_error, monkeypatch):
+    monkeypatch.setenv("PONE_APC_CATCHUP", "1")
     m, pa, p, be = _mk(fk)
     t0 = _toks(16, 6000)
     _request(be, m, 0, "base", t0, 0)

@@ -842,8 +842,10 @@ class ApcBackend:
       resume_ok() -> bool                            the store resumes P at write_from (ST-2: history, keys, carry from the store)
 
     ``begin`` binds the APC first (the pool allocator needs the request id), then ``inner.begin`` at the effective start (the store's bind
-    grows the pages to the total and syncs the page table), then the restore. A lost reservation (h < start) is computed here, before
-    the driver's first chunk (text only; an image request raises: its stripped pixels are gone, the plugin must restart it from 0).
+    grows the pages to the total and syncs the page table), then the restore, and RETURNS the effective start h (sched A-10: PPrefill
+    re-plans a text request from h < start, an image request restarts from 0 through the plugin). Every chunk must start where the
+    user's P state ends (a driver that ignored h would compute without history: raises). ``PONE_APC_CATCHUP=1`` (stopgap, default off):
+    a driver without A-10 gets [h, start) computed inside its first chunk call instead (text only; an image request raises).
     ``drop`` forgets the host plan; the APC references go back through the pool release (Model.release_user), once.
     """
 
@@ -853,7 +855,7 @@ class ApcBackend:
         self.pending_restore = (
             {}
         )  # user -> (plan, total): restored at the first chunk (it has the tokens for the Engram history)
-        self.img = set()
+        self.pos = {}  # user -> where its P state ends (the next chunk starts here)
         if hasattr(inner, "resume_ok"):
             apc.set_resume(inner.resume_ok)
         self.stats = {"catchup_chunks": 0}
@@ -865,7 +867,8 @@ class ApcBackend:
         if plan is not None:
             dst = self.inner.halo_dst(int(user)) if hasattr(self.inner, "halo_dst") else None
             self.pending_restore[int(user)] = (plan, int(total), dst)
-        if h < int(start):
+        self.pos[int(user)] = h
+        if h < int(start) and os.environ.get("PONE_APC_CATCHUP", "0") == "1":
             self.lag[int(user)] = (h, int(start))
         return h
 
@@ -891,12 +894,18 @@ class ApcBackend:
         return self._one(u, tokens, lo, hi, size, final, vis, want_logits)
 
     def _one(self, u, tokens, lo, hi, size, final, vis, want_logits):
+        at = self.pos.get(u)
+        if at is not None and int(lo) != at:
+            raise RuntimeError(
+                f"pone APC: chunk [{lo}, {hi}) of user {u}, its P state ends at {at} (a lost prefix hit: the driver must re-plan from begin()'s start, sched A-10)"
+            )
         tap = self.apc.tap_at(u, lo, hi, final)
         armed = tap is not None and hasattr(self.inner, "tap_arm") and bool(self.inner.tap_arm(u, tap))
         if tap is not None and not armed:
             self.apc.stats["tap_missed"] += 1
         try:
             ev = self.inner.chunk(u, tokens, lo, hi, size, final, vis, want_logits)
+            self.pos[u] = int(hi)
             if self.apc.committing(u):
                 hr = getattr(self.inner, "halo_rows", None)
                 held = []
@@ -941,4 +950,5 @@ class ApcBackend:
         u = int(user)
         self.lag.pop(u, None)
         self.pending_restore.pop(u, None)
+        self.pos.pop(u, None)
         self.inner.drop(u)
