@@ -63,9 +63,17 @@ void kernel_main() {
 
     uint32_t cur = 0xFFFFFFFFu;
     for (uint32_t u = start; u < start + count; ++u) {
+#if RT_GRES
+        // a42 "rgres": u = (head * EP + ep) * RTP + rp (reader_router_gate2.cpp); x re-read per unit (cur = hp)
+        const uint32_t gk = u / RTP;
+        const uint32_t hh = gk / EP, ep = gk - (gk / EP) * EP;
+        const uint32_t rp = u - gk * RTP, r0 = rp * GR;
+        const uint32_t hp = hh * RTP + rp;
+#else
         const uint32_t hp = u / EP;
         const uint32_t ep = u - hp * EP;
         const uint32_t hh = hp / RTP, r0 = (hp - hh * RTP) * GR;
+#endif
         if (hp != cur) {
             for (uint32_t ri = 0; ri < GR; ++ri) {
                 const uint32_t r = r0 + ri < RT ? r0 + ri : RT - 1;

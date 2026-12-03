@@ -148,6 +148,42 @@ inline void magi_router_gc2_t() {
     }
 }
 
+// a42 RT_GC4 (one row tile): the 4 steps of a compact g tile in ONE pass with the accumulators held in an LREG across
+// them: slot 0 = g (plane 8 s + 4 k + fcp), slots 1 .. 4 = x of steps 0 .. 3 (COLUMN broadcast), accumulators of
+// expert tile k in slot 5 + k. Per accumulator plane: the same products / SFPMADs in step order (bit-identical).
+template <bool FIRST>
+inline void magi_router_gc4_t() {
+    using namespace mrt;
+#pragma GCC unroll 1
+    for (int frb = 0; frb < 8; ++frb) {
+        const int fr = frb >> 2, band = frb & 3;
+        const int xp = 16 * fr + 2 * band;
+        const sfpi::vFloat x0 = sfpi::dst_reg[1 * PT + xp], x1 = sfpi::dst_reg[2 * PT + xp];
+        const sfpi::vFloat x2 = sfpi::dst_reg[3 * PT + xp], x3 = sfpi::dst_reg[4 * PT + xp];
+#pragma GCC unroll 4
+        for (int fcp = 0; fcp < 4; ++fcp) {
+            const int fc = fcp >> 1, par = fcp & 1;
+            const int p = (2 * fr + fc) * 8 + 2 * band + par;
+#pragma GCC unroll 2
+            for (int k = 0; k < 2; ++k) {
+                sfpi::vFloat a;
+                if constexpr (FIRST) {
+                    a = x0 * sfpi::dst_reg[4 * k + fcp];
+                } else {
+                    a = x0 * sfpi::dst_reg[4 * k + fcp] + sfpi::dst_reg[(5 + k) * PT + p];
+                }
+                a = x1 * sfpi::dst_reg[8 + 4 * k + fcp] + a;
+                a = x2 * sfpi::dst_reg[16 + 4 * k + fcp] + a;
+                a = x3 * sfpi::dst_reg[24 + 4 * k + fcp] + a;
+                sfpi::dst_reg[(5 + k) * PT + p] = a;
+            }
+        }
+    }
+}
+
+inline void magi_router_gc4_first() { magi_router_gc4_t<true>(); }
+inline void magi_router_gc4() { magi_router_gc4_t<false>(); }
+
 inline void magi_router_gc2_first() { magi_router_gc2_t<true, 0>(); }
 inline void magi_router_gc2_0() { magi_router_gc2_t<false, 0>(); }
 inline void magi_router_gc2_2() { magi_router_gc2_t<false, 2>(); }

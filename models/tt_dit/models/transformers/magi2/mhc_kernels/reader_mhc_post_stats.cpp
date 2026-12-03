@@ -64,6 +64,78 @@ void kernel_main() {
     Noc noc;
     CircularBuffer cbx(cb_x), cby(cb_y), cbraw(cb_raw), cbcol(cb_col), cbphi(cb_phi);
 
+#if MHC_RMAJOR
+    // a42 "postrm": units u = r * NQ + q dealt in order (compute_mhc_post_stats.cpp); each unit's phi chunk at slot s,
+    // the coefficient column tiles once per row tile, then the unit's stream / y tiles
+    {
+        constexpr uint32_t UBASE = MHC_TOTAL / MHC_NCORES, UREM = MHC_TOTAL % MHC_NCORES;
+        const uint32_t ucount = UBASE + (core_i < UREM ? 1 : 0);
+        const uint32_t ustart = core_i * UBASE + (core_i < UREM ? core_i : UREM);
+        constexpr uint32_t KCW = N * CC * WT;
+        cbphi.reserve_back(ucount * KCW);
+        for (uint32_t s = 0; s < ucount; ++s) {
+            const uint32_t qq = (ustart + s) % MHC_NQ;
+            for (uint32_t o = 0; o < N; ++o) {
+                for (uint32_t cl = 0; cl < CC; ++cl) {
+                    for (uint32_t w = 0; w < WT; ++w) {
+                        noc.async_read(s_phi, cbphi, phi_page, {.page_id = (o * CT + qq * CC + cl) * WT + w},
+                                       {.offset_bytes = (s * KCW + (o * CC + cl) * WT + w) * phi_page});
+                    }
+                }
+            }
+        }
+        noc.async_read_barrier();
+        cbphi.push_back(ucount * KCW);
+        cbraw.reserve_back(2);  // private scratch, never pushed
+        const uint32_t rbase = get_write_ptr(cb_raw);
+        volatile tt_l1_ptr uint16_t* cw = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(rbase);
+        volatile tt_l1_ptr uint16_t* pw = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(rbase + raw_page);
+        bool zeroed = false;
+        uint32_t cur_r = 0xFFFFFFFFu;
+        for (uint32_t s = 0; s < ucount; ++s) {
+            const uint32_t u = ustart + s;
+            const uint32_t r = u / MHC_NQ, qq = u - r * MHC_NQ;
+            if (r != cur_r) {
+                noc.async_read(s_comb, cbraw, raw_page, {.page_id = r}, {.offset_bytes = 0});
+                noc.async_read(s_post, cbraw, raw_page, {.page_id = r}, {.offset_bytes = raw_page});
+                noc.async_read_barrier();
+                cbcol.reserve_back(N_COEF);
+                const uint32_t col_base = get_write_ptr(cb_col);
+                if (!zeroed) {
+                    noc.async_write_zeros(cbcol, N_COEF * col_page);
+                    noc.write_zeros_l1_barrier();
+                    zeroed = true;
+                }
+                for (uint32_t k = 0; k < N_COEF; ++k) {
+                    volatile tt_l1_ptr uint16_t* src = (k < N_COMB) ? cw : pw;
+                    const uint32_t kc = (k < N_COMB) ? k : k - N_COMB + POST_OFF;
+                    volatile tt_l1_ptr uint16_t* dst =
+                        reinterpret_cast<volatile tt_l1_ptr uint16_t*>(col_base + k * col_page);
+                    for (uint32_t t = 0; t < 32; ++t) {
+                        dst[tile_word(t, 0)] = src[tile_word(t, kc)];
+                    }
+                }
+                cbcol.push_back(N_COEF);
+                cur_r = r;
+            }
+            for (uint32_t cl = 0; cl < CC; ++cl) {
+                const uint32_t c = qq * CC + cl;
+                cbx.reserve_back(N);
+                for (uint32_t i = 0; i < N; ++i) {
+                    noc.async_read(s_x, cbx, x_page, {.page_id = (r * N + i) * CT + c}, {.offset_bytes = i * x_page});
+                }
+                cby.reserve_back(1);
+                noc.async_read(s_y, cby, y_page, {.page_id = r * CT + c}, {.offset_bytes = 0});
+                noc.async_read_barrier();
+                cbx.push_back(N);
+                cby.push_back(1);
+            }
+        }
+        (void)q;
+        (void)j;
+        return;
+    }
+#endif
     cbphi.reserve_back(N * CC * WT);
     for (uint32_t o = 0; o < N; ++o) {
         for (uint32_t cl = 0; cl < CC; ++cl) {
@@ -86,7 +158,40 @@ void kernel_main() {
         noc.async_read(s_comb, cbraw, raw_page, {.page_id = r}, {.offset_bytes = 0});
         noc.async_read(s_post, cbraw, raw_page, {.page_id = r}, {.offset_bytes = raw_page});
         noc.async_read_barrier();
-#if MHC_V2
+#if MHC_V3
+        // a42 "postv3": 6 compact bf16 coefficient tiles (magi_post_v3_sfpu.hpp): tile 3 h + m, m = 0 / 1: h_res row
+        // o = 2 h + m (coefficient k = i), m = 2: h_post of outputs 2 h, 2 h + 1 (k = 0, 1; k = 2, 3 zero); element
+        // (t, c) = coefficient k = 2 (c / 16) + c % 2 of row t, written as 32-bit pairs (c even, c odd)
+        static_assert(N == 4, "MHC_V3: 4 streams");
+        cbcol.reserve_back(6);
+        {
+            volatile tt_l1_ptr uint32_t* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_col));
+            for (uint32_t m = 0; m < 6; ++m) {
+                const uint32_t h = m / 3, mm = m - 3 * (m / 3);
+                for (uint32_t t = 0; t < 32; ++t) {
+                    for (uint32_t fc = 0; fc < 2; ++fc) {
+                        uint32_t lo = 0, hi = 0;
+                        if (mm < 2) {
+                            const uint32_t kc = (2 * h + mm) * N + 2 * fc;
+                            lo = comb_w[tile_word(t, kc)];
+                            hi = comb_w[tile_word(t, kc + 1)];
+                        } else if (fc == 0) {
+                            lo = post_w[tile_word(t, POST_OFF + 2 * h)];
+                            hi = post_w[tile_word(t, POST_OFF + 2 * h + 1)];
+                        }
+                        const uint32_t word = lo | (hi << 16);
+                        const uint32_t base = m * 512 + ((t >> 4) * 2 + fc) * 128 + (t & 15) * 8;
+                        for (uint32_t w = 0; w < 8; ++w) {
+                            dst[base + w] = word;
+                        }
+                    }
+                }
+            }
+        }
+        cbcol.push_back(6);
+        (void)col_zeroed;
+        (void)col_page;
+#elif MHC_V2
         // a36: one compact coefficient tile (magi_post_v2_sfpu.hpp): coefficient k of token t at plane k, lane
         // l = 8 (t % 4) + t / 4, element (k / 8) * 256 + (((k % 8) / 2) * 4 + l / 8) * 16 + 2 (l % 8) + k % 2
         cbcol.reserve_back(1);
@@ -124,6 +229,23 @@ void kernel_main() {
         cbcol.push_back(N_COEF);
 #endif
 
+#if MHC_PRB
+        // a42 "postrb": the unit's CC column positions under one read barrier (CB_X / CB_Y hold two units)
+        cbx.reserve_back(CC * N);
+        cby.reserve_back(CC);
+        for (uint32_t cl = 0; cl < CC; ++cl) {
+            const uint32_t c = q * CC + cl;
+            for (uint32_t i = 0; i < N; ++i) {
+                noc.async_read(s_x, cbx, x_page, {.page_id = (r * N + i) * CT + c},
+                               {.offset_bytes = (cl * N + i) * x_page});
+            }
+            noc.async_read(s_y, cby, y_page, {.page_id = r * CT + c}, {.offset_bytes = cl * y_page});
+        }
+        noc.async_read_barrier();
+        cbx.push_back(CC * N);
+        cby.push_back(CC);
+        if (false)
+#endif
         for (uint32_t cl = 0; cl < CC; ++cl) {
             const uint32_t c = q * CC + cl;
             cbx.reserve_back(N);

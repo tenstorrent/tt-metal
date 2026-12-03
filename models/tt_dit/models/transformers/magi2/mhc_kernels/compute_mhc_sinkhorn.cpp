@@ -150,7 +150,10 @@ FORCE_INLINE void logits_to_m() {
 void kernel_main() {
     // the matmul operands' formats (CB_A_MM: as CB_IN_MM without SK_LOGITS; with it CB_IN_MM unpacks to dest)
     compute_kernel_hw_startup(CB_A_MM, CB_K, CB_OUT);
-    const uint32_t core_i = get_absolute_logical_x() * MHC_GRID_Y + get_absolute_logical_y();
+#ifndef MHC_CORE_OFF
+#define MHC_CORE_OFF 0
+#endif
+    const uint32_t core_i = get_absolute_logical_x() * MHC_GRID_Y + get_absolute_logical_y() - MHC_CORE_OFF;
     const uint32_t count = MHC_TOTAL / MHC_NCORES + (core_i < MHC_TOTAL % MHC_NCORES ? 1 : 0);
     CircularBuffer cbk(CB_K);
     cbk.wait_front(2);  // tile 0: column sums, tile 1: row sums
