@@ -64,17 +64,20 @@ Measured with the bring-up's own benchmark `tests/perf/perf.py` (commit af586409
 traced output checked equal to the eager output). This model traces its own forward, so run the script with
 `PPLX_TRACE=0` to let it capture the trace:
 
-| ISL 512 | perf.py avg latency | tok/s (B x 512) | Bring-up, same script and device |
-|---|---|---|---|
-| B8 | 13.77 ms | 297,363 | 221.4 ms |
-| B16 | 24.00 ms | 341,290 | 434.1 ms |
-| B32 | 41.98 ms | 390,323 | 1036.5 ms |
+| ISL 512 | perf.py avg latency | tok/s (B x 512) | Target tok/s (latency) | Fraction of target | Bring-up, same script and device |
+|---|---|---|---|---|---|
+| B8 | 13.77 ms | 297,363 | 389,000 (10.52 ms) | 0.76 | 221.4 ms |
+| B16 | 24.00 ms | 341,290 | 380,000 (21.58 ms) | 0.90 | 434.1 ms |
+| B32 | 41.98 ms | 390,323 | 378,000 (43.30 ms) | **1.03** (above target) | 1036.5 ms |
 
 ```bash
 PPLX_TRACE=0 pytest models/demos/pplx_embed_v2_context/tests/perf/perf.py::test_perf -s   # perf.py from the bring-up branch
 ```
 
-Measured with `tests/perf/bench.py` (real-text contextual documents, every shape gated against HF fp32):
+Measured with `tests/perf/bench.py` (real-text contextual documents, every shape gated against HF fp32). This bench is
+stricter than perf.py: each timed call also copies fresh inputs into the trace buffers and returns fresh outputs, and
+tok/s counts only valid tokens (documents are about 4 % shorter than the nominal ISL), so its numbers read about 7 %
+lower than perf.py's for the same code (512x32: 0.967 here, 1.03 above):
 
 | ISL | Batch | ms | tok/s | Target tok/s | Fraction of target | min cosine | mean cosine |
 |---|---|---|---|---|---|---|---|
