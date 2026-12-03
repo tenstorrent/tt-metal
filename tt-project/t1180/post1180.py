@@ -122,9 +122,22 @@ def proof():
         recs = {}
         for arm in ARMS:
             r = json.loads((OUT / "clips" / f"{name(arm, seed)}.json").read_text())
+            # Job 304's driver labelled a clip with no Sol schedule in force "ssss": `_is_sol_dense_step` answers False
+            # when Sol is off, and the driver read that as sparse. Such a clip ran the dense ring on every forward: its
+            # record says `sol_schedule` None and carries the pipeline's own line "attention: dense ring".
+            # The pipeline prints its "attention:" line only when the attention in force changes, so the one in force
+            # for a clip is the last such line of the job log above the clip's "kept" line.
+            above = text.split(f"T1180 kept {name(arm, seed)}:")[0]
+            r["attention_in_force"] = re.findall(r"attention: [^\n]*", above)[-1]
+            if r.get("sol_schedule") == "None":
+                assert r["attention_in_force"] == "attention: dense ring", r["attention_in_force"]
+                r = {**r, "driver_label": r["pattern_ran"], "pattern_ran": "d" * int(r["forwards"])}
+            else:
+                assert r["attention_in_force"].startswith("attention: Sol-Attn"), r["attention_in_force"]
             recs[arm] = r
             out["clips"][name(arm, seed)] = {k: r.get(k) for k in (
-                "arm", "arm_env", "load_switches", "requested_sol", "sol_schedule", "pattern_ran", "dense_calls", "noise_sha256",
+                "arm", "arm_env", "load_switches", "requested_sol", "sol_schedule", "pattern_ran", "driver_label", "attention_in_force", "dense_calls", "log",
+                "noise_sha256",
                 "step_s", "render_s", "crc32", "audio_sha256", "luma_mean", "luma_std", "sampling_rate", "fps")}
         why = [f"arm {arm}: pattern {recs[arm].get('pattern_ran')}, wanted {WANT[arm]}" for arm in ARMS if recs[arm].get("pattern_ran") != WANT[arm]]
         same = bool(recs["a"].get("noise_sha256")) and recs["a"]["noise_sha256"] == recs["b"]["noise_sha256"]
@@ -135,7 +148,7 @@ def proof():
     for k, v in out["pairs"].items():
         print(f"POST1180 pair {k}: counts {v['counts']} {v['why']} noise {v['noise_sha256']}")
     for k, v in out["clips"].items():
-        print(f"POST1180 {k}: pattern {v['pattern_ran']}, arm env {v['arm_env']}, steps {v['step_s']}, requested {v['requested_sol']}")
+        print(f"POST1180 {k}: pattern {v['pattern_ran']} ({v['attention_in_force']}), arm env {v['arm_env']}, steps {v['step_s']}, requested {v['requested_sol']}")
 
 
 def font(size):

@@ -178,14 +178,15 @@ def test_t1180(mesh_device):
             for k in ARMS[arm]:
                 os.environ.pop(k, None)
         start = marks.get("denoising", [t])[0]
-        flags = req.get("dense_steps", [])
+        flags, sol = req.get("dense_steps", []), getattr(pipeline, "_sol_schedule", None)
         rec = {
             "name": name, "token": c["token"], "case": c["case"], "seed": c["seed"], "forwards": forwards, "size": f"{WIDTH}x{HEIGHT}",
             "arm": arm, "arm_env": arm_env, "load_switches": switches, "requested_sol": asked,
             "frames": N, "weights": weights, "block0": block0, "dense_calls": flags,
-            "pattern_ran": "".join("d" if f else "s" for f in flags[-forwards:]),
+            # No Sol schedule in force: every forward ran the dense ring (`_is_sol_dense_step` answers False then).
+            "pattern_ran": "d" * forwards if sol is None else "".join("d" if f else "s" for f in flags[-forwards:]),
             "noise_sha256": req.get("noise_sha256"),
-            "sol_schedule": str(getattr(pipeline, "_sol_schedule", None)), "num_inference_steps": forwards + 1,
+            "sol_schedule": str(sol), "num_inference_steps": forwards + 1,
             "render_s": round(end - t, 3), "to_denoise_s": round(start - t, 3),
             "step_s": [round(y - x, 3) for x, y in zip([start, *steps], steps)], "log": lines[:60],
         }

@@ -1,0 +1,7 @@
+ID=t1180-default
+TASK=t1180
+CONFIG=t1180-v1t-ref-default
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1180
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1180/run1180.sh 570 default ex2-f4-a-s42
