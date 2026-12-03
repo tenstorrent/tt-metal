@@ -18,10 +18,7 @@ import torch
 import ttnn
 from models.demos.common.prefill.media.stub_keys import stub_media_key
 from models.demos.common.prefill.prefill_chunk import MediaRef, PrefillChunk, validate_media_refs
-from models.demos.deepseek_v3_d_p.tests.kimi_k3.media_helpers import (
-    assert_placeholder_positions,
-    chip_major_ids,
-)
+from models.demos.deepseek_v3_d_p.tests.kimi_k3.media_helpers import assert_placeholder_positions, chip_major_ids
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_splice import KimiMediaSplice
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_stub_reader import StubEmbeddingReader
 from models.demos.deepseek_v3_d_p.tt.tt_parallel_embedding import TtParallelEmbedding

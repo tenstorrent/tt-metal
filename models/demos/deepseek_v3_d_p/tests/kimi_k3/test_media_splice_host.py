@@ -895,13 +895,13 @@ def test_traced_runtime_validates_before_staging(monkeypatch, expect_error):
     )
     runtime.media_embedding_reader = object()
     runtime.config = SimpleNamespace(
-        is_first_rank=True, use_trace=True, chunk_size=32, forward_chunks=2, num_users=2, max_seq_len=64
+        is_first_rank=True, use_trace=True, chunk_size=32, forward_chunks=2, num_users=2, max_seq_len=128
     )
     monkeypatch.setattr(TtPrefillRuntime, "prefill_forward", lambda self, *a, **k: "ok")
     chunks = [PrefillChunk(0, 0, 32), PrefillChunk(1, 0, 32)]
     with expect_error(ValueError, "does not overlap"):
         runtime.prefill_forward(object(), object(), chunks, media_refs=(MediaRef(0, 40, 48, stub_media_key(8, 0)),))
-    with pytest.raises(ValueError):  # slot 0's chunks are not one run of consecutive chunks
+    with expect_error(ValueError, "does not continue"):  # slot 0's chunks are not one run of consecutive chunks
         runtime.prefill_forward(object(), object(), [PrefillChunk(0, 0, 32), PrefillChunk(0, 64, 96)])
     assert staged == []
 
