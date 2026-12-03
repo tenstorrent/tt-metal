@@ -28,6 +28,7 @@ SUBSETS = [
 WARM = int(os.environ.get("TR_WARM", "6"))
 RUNS = int(os.environ.get("TR_RUNS", "8"))
 SETTLE = 2
+PROF = os.environ.get("TR_PROF", "0") == "1"  # (tracy: drain the device profiler after every synced run / replay; op-id marks)
 REGION = int(os.environ.get("TR_REGION", str(400 * 1024 * 1024)))
 OUT = os.environ.get("PT_OUT", "/tmp")
 MESH = (4, 8)
@@ -122,7 +123,11 @@ def test_pone_trace1(mesh_device, device_params):
                 model.take_engram_rows = take
             h0 = model.embed(tokens)
 
-            def fwd():
+            marks = []
+
+            def fwd(mark=False):
+                from ttnn import _ttnn
+
                 if getattr(state, "memo", None) is not None:
                     state.memo.clear()
                 model.steady_state(
@@ -130,6 +135,8 @@ def test_pone_trace1(mesh_device, device_params):
                 )  # (host only: every run takes the kept-tail carry path, as test_pone_time's runs)
                 h = h0
                 for i in sub:
+                    if mark:  # (tracy: capture-time device-op ids at each layer start; replays keep them)
+                        marks.append((f"L{i}", int(_ttnn.get_device_operation_id())))
                     h2 = model.layer(i, h, start, state)
                     if not isinstance(getattr(h2, "streams", h2), ttnn.Tensor):  # decode skip: layer 20 = KV head only
                         model.free(h2) if hasattr(h2, "tensors") else None
@@ -151,6 +158,8 @@ def test_pone_trace1(mesh_device, device_params):
                 ttnn.synchronize_device(md)
                 if k >= WARM:
                     walls.append((time.time() - tw) * 1e3)
+                if PROF:
+                    ttnn.ReadDeviceProfiler(md)
                 if k < WARM + RUNS - 1:
                     model.free(out)
             ref = host(out)
@@ -160,16 +169,26 @@ def test_pone_trace1(mesh_device, device_params):
                 before = n_seen()
                 model.free(fwd())
                 settle += 1
+                if PROF:
+                    ttnn.synchronize_device(md)
+                    ttnn.ReadDeviceProfiler(md)
                 quiet = quiet + 1 if n_seen() == before else 0
             ttnn.synchronize_device(md)
             d0, t0_ = _mib(md, ttnn.BufferType.DRAM), _mib(md, ttnn.BufferType.TRACE)
             if getattr(state, "memo", None) is not None:
                 state.memo.clear()
+            if PROF:
+                ttnn.ReadDeviceProfiler(md)
             tid = ttnn.begin_trace_capture(md, cq_id=0)
             try:
-                tout = fwd()
+                tout = fwd(mark=PROF)
             finally:
                 ttnn.end_trace_capture(md, tid, cq_id=0)
+            if PROF:
+                from ttnn import _ttnn
+
+                marks.append(("END", int(_ttnn.get_device_operation_id())))
+                json.dump(marks, open(os.path.join(OUT, f"opmarks_{chunk}_{start}_{nsub}.json"), "w"))
             ttnn.synchronize_device(md)
             d1, t1_ = _mib(md, ttnn.BufferType.DRAM), _mib(md, ttnn.BufferType.TRACE)
             tw_ = []
@@ -179,6 +198,8 @@ def test_pone_trace1(mesh_device, device_params):
                 ttnn.synchronize_device(md)
                 if k >= 2:
                     tw_.append((time.time() - tw) * 1e3)
+                if PROF:
+                    ttnn.ReadDeviceProfiler(md)
             got = host(tout)
             ttnn.release_trace(md, tid)
             rec.update(
