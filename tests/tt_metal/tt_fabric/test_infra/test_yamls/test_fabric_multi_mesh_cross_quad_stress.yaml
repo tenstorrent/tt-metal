@@ -1,0 +1,131 @@
+# Fabric cross-quad stress suite (multi-mesh, inter-mesh traffic only).
+#
+# Use with the <N>x32x4 configs (N in 2..9), where each 32x4 torus mesh is one quad of 4 BH
+# galaxies, after every quad has passed the 4x32 stability run on its own. That run already
+# covers the same-host and quad-ring cables, so every pattern here is mesh_scope: inter_mesh and
+# only moves traffic over the cables between quads (port 6 on SC36 4x4 cabling).
+#
+# Two kinds of traffic:
+#   - CrossQuadNeighborExchange: the control plane's neighbour pairs, filtered to pairs in
+#     different meshes. These are the two chips at the ends of each cross-quad cable, so every
+#     cable is driven directly, whichever exit chip routing would pick.
+#   - CrossQuadAllToAll: every chip sends to every chip in every other mesh. The traffic goes
+#     through the fabric routers and exit-node routing on its way to the cross-quad cables, which
+#     is the path that stalled in DIIM-866.
+#
+# Packet counts are sized per cable, not per sender, so each cross-quad cable gets about the
+# same load as a 32-axis link in the 4x32 run (test_fabric_2d_torus_stability.yaml):
+#   - 4x32 torus all_to_all: ~512 (src, dst) pairs per link x 20,000 packets = ~10.2M
+#     packets per link per direction for each ntype/size combination.
+#   - Inter-mesh all_to_all: 128 x 128 = 16,384 pairs per mesh pair in each direction, all over
+#     2 cables (~8,192 pairs per cable). 10.2M / 8,192 = 1,250 packets per pair.
+#   - Neighbour exchange: one pair per direction per cable, so the full 10.2M goes in one flow.
+# Copying the 20,000-per-pair count from the stability file would put ~16x that load on each
+# cross-quad cable.
+#
+# The two _short groups are also at the end of test_fabric_multi_mesh_sanity_common.yaml, the
+# default config for <N>x32x4, so every default <N>x32x4 run includes one cross-quad stress pass.
+# Keep the two copies in step. This file adds the 10-pass _long groups for bring-up and RMA.
+#
+# _short / _long only set the time budget, as in the stability file:
+#   - quick check:      --filter 'name.*_short'
+#   - bring-up / RMA:   no filter (runs both)
+#
+# Usage:
+#   tools/scaleout/exabox/run_fabric_tests.sh --config 9x32x4 --hosts <36 hosts> \
+#       --test-config tests/tt_metal/tt_fabric/test_infra/test_yamls/test_fabric_multi_mesh_cross_quad_stress.yaml
+Tests:
+
+# ================================================
+# Direct cable stress: chips on both ends of each cross-quad cable
+# ================================================
+
+  - name: "CrossQuadNeighborExchange_short"
+    enable_flow_control: true
+    sync: true
+    fabric_setup:
+      topology: Torus
+      torus_config: XY
+      num_links: max
+
+    top_level_iterations: 1
+
+    parametrization_params:
+      ntype: [unicast_write, atomic_inc, fused_atomic_inc, unicast_scatter_write]
+      size: [2048, 4096]
+
+    defaults:
+      ftype: unicast
+      num_packets: 10000000
+
+    patterns:
+      - type: neighbor_exchange
+        mesh_scope: inter_mesh
+
+  - name: "CrossQuadNeighborExchange_long"
+    enable_flow_control: true
+    sync: true
+    fabric_setup:
+      topology: Torus
+      torus_config: XY
+      num_links: max
+
+    top_level_iterations: 10
+
+    parametrization_params:
+      ntype: [unicast_write, atomic_inc, fused_atomic_inc, unicast_scatter_write]
+      size: [2048, 4096]
+
+    defaults:
+      ftype: unicast
+      num_packets: 10000000
+
+    patterns:
+      - type: neighbor_exchange
+        mesh_scope: inter_mesh
+
+# ================================================
+# Routed stress: every chip to every chip in the other meshes
+# ================================================
+
+  - name: "CrossQuadAllToAll_short"
+    enable_flow_control: true
+    sync: true
+    fabric_setup:
+      topology: Mesh
+      num_links: max
+
+    top_level_iterations: 1
+
+    parametrization_params:
+      ntype: [unicast_write, atomic_inc, fused_atomic_inc, unicast_scatter_write]
+      size: [2048, 4096]
+
+    defaults:
+      ftype: unicast
+      num_packets: 1250
+
+    patterns:
+      - type: all_to_all
+        mesh_scope: inter_mesh
+
+  - name: "CrossQuadAllToAll_long"
+    enable_flow_control: true
+    sync: true
+    fabric_setup:
+      topology: Mesh
+      num_links: max
+
+    top_level_iterations: 10
+
+    parametrization_params:
+      ntype: [unicast_write, atomic_inc, fused_atomic_inc, unicast_scatter_write]
+      size: [2048, 4096]
+
+    defaults:
+      ftype: unicast
+      num_packets: 1250
+
+    patterns:
+      - type: all_to_all
+        mesh_scope: inter_mesh
