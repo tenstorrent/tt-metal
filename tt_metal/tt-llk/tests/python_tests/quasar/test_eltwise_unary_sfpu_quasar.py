@@ -1629,7 +1629,7 @@ _TTSIM_DROPOUT_CFG_REASON = (
 
 
 def _skip_ttsim_dropout(request, mathop):
-    if mathop == MathOperation.Dropout and request.config.getoption("--run-simulator"):
+    if mathop == MathOperation.Dropout and TestTargetConfig().runs_on_ttsim():
         pytest.skip(_TTSIM_DROPOUT_CFG_REASON)
 
 
