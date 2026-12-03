@@ -97,6 +97,13 @@ protected:
         return *direction;
     }
 
+    // The number of fabric links of fixture_device() in `direction`.
+    uint32_t fixture_num_links(tt_fabric::RoutingDirection direction) const {
+        const auto& control_plane = devices_.at(0)->impl().metal_context().get_control_plane();
+        return static_cast<uint32_t>(
+            control_plane.get_active_fabric_eth_channels_in_direction(fixture_fabric_node_id(), direction).size());
+    }
+
 private:
     static constexpr std::array kDirections = {
         tt_fabric::RoutingDirection::E,
@@ -209,15 +216,14 @@ inline std::vector<uint32_t> LegacyConnectionArgsForTest(
     return args;
 }
 
-// Not a public API: the runtime args of kernel `kernel_name` on `node` of the device at `device`, as that device reads
+// Not a public API: the runtime args of the kernel `kernel` on `node` of the device at `device`, as that device reads
 // them: the Program's runtime args, with the workload's per-device values of that device on top.
 inline std::vector<uint32_t> KernelRuntimeArgsOnDeviceForTest(
     distributed::MeshWorkload& workload,
-    const std::string& kernel_name,
+    KernelHandle kernel,
     const distributed::MeshCoordinate& device,
     const NodeCoord& node) {
     auto& [range, program] = *workload.get_programs().begin();
-    const KernelHandle kernel = program.impl().get_kernel_handle(kernel_name);
     std::vector<uint32_t> args = program.impl().get_kernel(kernel)->runtime_args(node);
     const distributed::PerDeviceRuntimeArgs* per_device = workload.impl().per_device_runtime_args(range);
     if (per_device == nullptr) {
@@ -231,6 +237,16 @@ inline std::vector<uint32_t> KernelRuntimeArgsOnDeviceForTest(
         }
     }
     return args;
+}
+
+// Not a public API: KernelRuntimeArgsOnDeviceForTest of the kernel named `kernel_name`.
+inline std::vector<uint32_t> KernelRuntimeArgsOnDeviceForTest(
+    distributed::MeshWorkload& workload,
+    const std::string& kernel_name,
+    const distributed::MeshCoordinate& device,
+    const NodeCoord& node) {
+    const KernelHandle kernel = workload.get_programs().begin()->second.impl().get_kernel_handle(kernel_name);
+    return KernelRuntimeArgsOnDeviceForTest(workload, kernel, device, node);
 }
 
 // Not a public API: KernelRuntimeArgsOnDeviceForTest of kernel "writer".

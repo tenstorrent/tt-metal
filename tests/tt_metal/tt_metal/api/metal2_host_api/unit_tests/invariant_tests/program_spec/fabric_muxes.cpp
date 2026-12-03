@@ -24,6 +24,7 @@ using test_helpers::MakeFabricConnectionForTest;
 using test_helpers::MakeFabricMuxForTest;
 using test_helpers::MakeSpecWithFabricMuxForTest;
 using test_helpers::ProgramSpecFabric1DTest;
+using test_helpers::ProgramSpecFabric2DTest;
 using test_helpers::ProgramSpecFabricDisabledTest;
 using ::testing::AllOf;
 using ::testing::HasSubstr;
@@ -83,6 +84,26 @@ TEST_F(ProgramSpecFabric1DTest, CPU_TwoFabricMuxBindingsWithOneAccessorNameFail)
         ThrowsMessage<std::runtime_error>(HasSubstr("Kernel 'client' has duplicate fabric mux accessor_name 'mux'")));
 }
 
+TEST_F(ProgramSpecFabric1DTest, CPU_KernelBindingOneFabricMuxTwiceFails) {
+    // A kernel binds a fabric mux at most once.
+    ProgramSpec spec = MakeSpecWithFabricMuxForTest(MakeFabricMuxForTest(fixture_neighbour_direction()));
+    spec.kernels[0].advanced_options.fabric_mux_bindings.push_back(experimental::FabricMuxBinding{
+        .fabric_mux_spec_name = experimental::FabricMuxSpecName{"mux"}, .accessor_name = "other"});
+    EXPECT_THAT(
+        [&] { distributed::MeshWorkload(fixture_device(), spec); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("Kernel 'client' binds FabricMuxSpec 'mux' more than once")));
+}
+
+TEST_F(ProgramSpecFabric1DTest, CPU_FabricMuxAccessorNameThatIsNotAnIdentifierFails) {
+    // The accessor name of a fabric mux binding is a valid C++ identifier.
+    ProgramSpec spec = MakeSpecWithFabricMuxForTest(MakeFabricMuxForTest(fixture_neighbour_direction()));
+    spec.kernels[0].advanced_options.fabric_mux_bindings[0].accessor_name = "to-receiver";
+    EXPECT_THAT(
+        [&] { distributed::MeshWorkload(fixture_device(), spec); },
+        ThrowsMessage<std::runtime_error>(
+            HasSubstr("fabric mux accessor_name 'to-receiver' must be a valid C++ identifier")));
+}
+
 TEST_F(ProgramSpecFabric1DTest, CPU_KernelOnFabricMuxNodeFails) {
     // The Program runs none of its own kernels on a mux node.
     ProgramSpec spec =
@@ -119,19 +140,59 @@ TEST_F(ProgramSpecFabric1DTest, CPU_TwoFabricMuxesOnOneNodeFail) {
         ThrowsMessage<std::runtime_error>(HasSubstr("FabricMuxSpecs 'mux' and 'other' run on the same node")));
 }
 
-TEST_F(ProgramSpecFabric1DTest, CPU_V2FabricMuxWithMoreThan64ClientsFails) {
+TEST_F(ProgramSpecFabric1DTest, CPU_V2FabricMuxWith65ClientsFails) {
     // A V2 mux has at most 64 clients; each node of each client kernel is one client.
     ProgramSpec spec = MakeSpecWithFabricMuxForTest(
-        MakeFabricMuxForTest(fixture_neighbour_direction(), experimental::FabricMuxSpecV2Config{}),
-        NodeRange({1, 0}, {7, 4}));
+        MakeFabricMuxForTest(fixture_neighbour_direction(), experimental::FabricMuxSpecV2Config{}));
     KernelSpec second_client = test_helpers::MakeMinimalGen1DMKernel("second_client", DataMovementProcessor::RISCV_1);
     second_client.advanced_options.fabric_mux_bindings = spec.kernels[0].advanced_options.fabric_mux_bindings;
     spec.kernels.push_back(second_client);
     spec.work_units = {
-        test_helpers::MakeMinimalWorkUnit("work_unit", NodeRange({1, 0}, {7, 4}), {"client", "second_client"})};
+        test_helpers::MakeMinimalWorkUnit("work_unit", NodeRange({0, 1}, {7, 4}), {"client", "second_client"}),
+        test_helpers::MakeMinimalWorkUnit("extra_client", NodeCoord{1, 0}, {"client"})};
     EXPECT_THAT(
         [&] { distributed::MeshWorkload(fixture_device(), spec); },
-        ThrowsMessage<std::runtime_error>(HasSubstr("FabricMuxSpec 'mux' has 70 clients, but a V2 fabric mux")));
+        ThrowsMessage<std::runtime_error>(HasSubstr("FabricMuxSpec 'mux' has 65 clients, but a V2 fabric mux")));
+}
+
+TEST_F(ProgramSpecFabric1DTest, CPU_V2FabricMuxWith64ClientsIsAccepted) {
+    // A V2 mux accepts 64 clients, its maximum.
+    const NodeRange client_nodes({0, 1}, {7, 4});
+    ProgramSpec spec = MakeSpecWithFabricMuxForTest(
+        MakeFabricMuxForTest(fixture_neighbour_direction(), experimental::FabricMuxSpecV2Config{}), client_nodes);
+    KernelSpec second_client = test_helpers::MakeMinimalGen1DMKernel("second_client", DataMovementProcessor::RISCV_1);
+    second_client.advanced_options.fabric_mux_bindings = spec.kernels[0].advanced_options.fabric_mux_bindings;
+    spec.kernels.push_back(second_client);
+    spec.work_units = {test_helpers::MakeMinimalWorkUnit("work_unit", client_nodes, {"client", "second_client"})};
+    EXPECT_NO_THROW(distributed::MeshWorkload(fixture_device(), spec));
+}
+
+TEST_F(ProgramSpecFabric1DTest, CPU_V1FabricMuxWith65ClientsFails) {
+    // A V1 mux has at most 64 clients; each node of each client kernel is one client.
+    ProgramSpec spec = MakeSpecWithFabricMuxForTest(MakeFabricMuxForTest(fixture_neighbour_direction()));
+    KernelSpec second_client = test_helpers::MakeMinimalGen1DMKernel("second_client", DataMovementProcessor::RISCV_1);
+    second_client.advanced_options.fabric_mux_bindings = spec.kernels[0].advanced_options.fabric_mux_bindings;
+    spec.kernels.push_back(second_client);
+    spec.work_units = {
+        test_helpers::MakeMinimalWorkUnit("work_unit", NodeRange({0, 1}, {7, 4}), {"client", "second_client"}),
+        test_helpers::MakeMinimalWorkUnit("extra_client", NodeCoord{1, 0}, {"client"})};
+    EXPECT_THAT(
+        [&] { distributed::MeshWorkload(fixture_device(), spec); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("FabricMuxSpec 'mux' has 65 clients, but a V1 fabric mux")));
+}
+
+TEST_F(ProgramSpecFabric1DTest, CPU_V1FabricMuxWith64ClientsIsAccepted) {
+    // A V1 mux accepts 64 clients, its maximum.
+    const NodeRange client_nodes({0, 1}, {7, 4});
+    const experimental::FabricMuxSpecV1Config config{
+        .termination_master = {.kernel = KernelSpecName{"client"}, .node = NodeCoord{0, 1}}};
+    ProgramSpec spec =
+        MakeSpecWithFabricMuxForTest(MakeFabricMuxForTest(fixture_neighbour_direction(), config), client_nodes);
+    KernelSpec second_client = test_helpers::MakeMinimalGen1DMKernel("second_client", DataMovementProcessor::RISCV_1);
+    second_client.advanced_options.fabric_mux_bindings = spec.kernels[0].advanced_options.fabric_mux_bindings;
+    spec.kernels.push_back(second_client);
+    spec.work_units = {test_helpers::MakeMinimalWorkUnit("work_unit", client_nodes, {"client", "second_client"})};
+    EXPECT_NO_THROW(distributed::MeshWorkload(fixture_device(), spec));
 }
 
 TEST_F(ProgramSpecFabric1DTest, CPU_FabricMuxWithZeroBuffersPerChannelFails) {
@@ -177,6 +238,35 @@ TEST_F(ProgramSpecFabric1DTest, CPU_FabricMuxTargetWithoutNeighbourFails) {
     EXPECT_THAT(
         [&] { distributed::MeshWorkload(fixture_device(), spec); },
         ThrowsMessage<std::runtime_error>(HasSubstr("FabricMuxSpec 'mux'")));
+}
+
+TEST_F(ProgramSpecFabric1DTest, CPU_FabricMuxOnLinkPastTheLastLinkFails) {
+    // A mux uses a link that its target direction has.
+    experimental::FabricMuxSpec mux = MakeFabricMuxForTest(fixture_neighbour_direction());
+    mux.link = fixture_num_links(fixture_neighbour_direction());
+    ProgramSpec spec = MakeSpecWithFabricMuxForTest(mux);
+    EXPECT_THAT(
+        [&] { distributed::MeshWorkload(fixture_device(), spec); },
+        ThrowsMessage<std::runtime_error>(
+            AllOf(HasSubstr("FabricMuxSpec 'mux'"), HasSubstr("uses link " + std::to_string(mux.link)))));
+}
+
+TEST_F(ProgramSpecFabric1DTest, CPU_FabricMuxWithPeerTargetOn1DFabricFails) {
+    // On a 1D fabric, a mux names its target as a routing direction.
+    ProgramSpec spec = MakeSpecWithFabricMuxForTest(MakeFabricMuxForTest(fixture_neighbour_fabric_node_id()));
+    EXPECT_THAT(
+        [&] { distributed::MeshWorkload(fixture_device(), spec); },
+        ThrowsMessage<std::runtime_error>(
+            HasSubstr("FabricMuxSpec 'mux' has a peer target, but the fabric is not in a 2D mode")));
+}
+
+TEST_F(ProgramSpecFabric2DTest, CPU_FabricMuxWithDirectionTargetOn2DFabricFails) {
+    // On a 2D fabric, a mux names its target as a peer fabric node.
+    ProgramSpec spec = MakeSpecWithFabricMuxForTest(MakeFabricMuxForTest(fixture_neighbour_direction()));
+    EXPECT_THAT(
+        [&] { distributed::MeshWorkload(fixture_device(), spec); },
+        ThrowsMessage<std::runtime_error>(
+            HasSubstr("FabricMuxSpec 'mux' has a direction target, but the fabric is not in a 1D mode")));
 }
 
 TEST_F(ProgramSpecFabric1DTest, CPU_FabricMuxAndFabricConnectionOnOneLinkFail) {
