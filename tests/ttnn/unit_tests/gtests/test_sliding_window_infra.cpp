@@ -158,13 +158,6 @@ TEST(ExternalHaloSpec, RejectsWindowsOutsideTheImage) {
     EXPECT_ANY_THROW(external_halo_spec(
         conv3x3(1, 4, 2, {1, 1, 1, 0}),
         ExternalHaloWindow{.col_offset = 3, .boundary_w = 8, .dev_pad_left = 1, .dev_pad_right = 1}));
-    // Right pad: only at the device's right edge, no wider than the device pad.
-    const ExternalHaloWindow right_edge{.col_offset = 6, .boundary_w = 8, .dev_pad_left = 1, .dev_pad_right = 1};
-    EXPECT_NO_THROW(external_halo_spec(conv3x3(1, 4, 2, {1, 1, 0, 1}), right_edge));
-    EXPECT_ANY_THROW(external_halo_spec(conv3x3(1, 4, 2, {1, 1, 0, 2}), right_edge));
-    EXPECT_ANY_THROW(external_halo_spec(
-        conv3x3(1, 4, 2, {1, 1, 0, 1}),
-        ExternalHaloWindow{.col_offset = 3, .boundary_w = 8, .dev_pad_left = 1, .dev_pad_right = 1}));
     // Replicate padding would replace the border the boundary supplies.
     auto replicate = conv3x3(1, 4, 2, {1, 1, 1, 1});
     replicate.padding_mode = PaddingMode::Replicate;

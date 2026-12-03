@@ -618,15 +618,8 @@ ExternalHaloSpec external_halo_spec(const SlidingWindowConfig& config, const Ext
             spec.pad_left,
             window.col_offset,
             window.dev_pad_left);
-        const uint32_t right_gap = window.boundary_w - window.col_offset - spec.in_w;
-        TT_FATAL(
-            spec.pad_right <= window.dev_pad_right + right_gap && (right_gap == 0 || spec.pad_right == 0),
-            "external halo window: right pad {} at columns [{}, {}) of {} (device pad {})",
-            spec.pad_right,
-            window.col_offset,
-            window.col_offset + spec.in_w,
-            window.boundary_w,
-            window.dev_pad_right);
+        // No right-pad rule: conv DRAM width slicing pads a slice on the right to round its output to whole tiles and
+        // drops those columns, so a right pad past the boundary's columns reads zeros by design.
     } else {
         TT_FATAL(window.col_offset == 0, "external halo window: col_offset needs boundary_w");
     }
