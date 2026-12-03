@@ -29,4 +29,5 @@ cat $T | cut -c1-400
 $P/harness/bin/tp-commit "tt-project: t1275 job A's level rows in the notes
 
 Co-Authored-By: Claude <noreply@anthropic.com>" tt-project/t1275/NOTES.md > /dev/null 2>&1 || echo "ROWSA1275: the notes commit failed (rows are in NOTES.md)"
+$P/harness/bin/ttp progress report --key jobA result "task 1275 job A level rows: $(cut -c1-330 $T | head -n 2 | tr "\n" " ")" > /dev/null 2>&1 || true
 echo "ROWSA1275: done"

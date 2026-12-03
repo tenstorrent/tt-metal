@@ -186,3 +186,27 @@ out/mainc-fp-d/*), '## Job A rows' below; run post1275.sh if the chain did not (
 job C against job 514, TABLE.txt, the page under /home/smarton/fasth3/private/lx-ref-dark/shift/); look at the
 crops, pairs and difference videos; verdicts by RULE.txt; step 6 estimate; hand-off lines C/S/H/T/M/E/J/P/X;
 ttp obligation receipt o413. If a clip is missing: read the job's last 20 log lines and first error line first.
+
+## State at 15:55 PST (appended; the chain is running)
+- Chain launched 15:43 PST: `ttp detach chain1275 --idle-ok "waits on the blx04 broker"`, pid 377609. Its own log:
+  tt-project/t1275/chain1275.log; results: chain1275.results; state: chain1275.state; end marker: chain1275.done.
+  Detach log and rc: tt-project/state/runs/4636/chain1275.{log,rc}. Wait probe:
+  `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/4636/chain1275.rc`
+  A1 is refused by the line rule while task 1253's jobs are queued or running (asks again each minute): as designed.
+- post1275.py + post1275.sh written and dry-run (44 s through fasth3-cpu, existing base-model clips standing in, into
+  /home/smarton/fasth3/data/t1275/tmp/dry: table, rows.json, page, crops, step and pair videos all made). The chain
+  runs post1275.sh at its end. It reads the clips that exist; a missing clip is 'no clip', not an error.
+  Eye read: after looking at crop-detail.png, crop-static.png, S-with-step.mp4, ours-with-step.mp4, pair-S-ours.mp4
+  write tt-project/t1275/look.json {"crops_no_loss": true|false, "no_flashing": true|false, "notes": "..."} and rerun
+  `tt-project/harness/bin/fasth3-cpu bash tt-project/t1275/post1275.sh`: rule 3's rows then carry the verdict.
+  Page: /home/smarton/fasth3/private/lx-ref-dark/shift/{index.html,TABLE.txt,rows.json}.
+- rowsA1275.sh now also sends `ttp progress report --key jobA result` (obligation o413 stays on time).
+- Step 6 estimate (not started, as ordered). Source: /home/smarton/fasth3/data/t1227/ref/ex4-plain-s44/progress.jsonl
+  and record.json: the authors' code at 448x256 x 124 frames on 4 threads took 1214.5, 1144.7, 1633.9 and 1154.0 s
+  for its 4 forwards (mean 1287 s), 220.6 s for the text encode, 5879 s for the whole call (103.5 min with the load).
+  Rows there: video 37 x 8 x 14 = 4144, pictures 2 x 112, audio 414: 4782. At 896x512 x 158: video 49 x 16 x 28 =
+  21952 (job 477's 1344x768 x 158 latent is 49392 = 49 x 1008 rows), pictures 2 x 448, other 798 (job 477's
+  52206 - 49392 - 2016): 23646 rows, 4.94 times as many. A forward then takes between 4.94 x 1287 s = 1.8 h (cost
+  linear in rows) and 4.94^2 x 1287 s = 8.7 h (self-attention's square law): 4 forwards 7 to 35 h; VAE and export
+  about 730 s x 4 x 158/124 = 1 h; text 4 min. E: about 8 to 36 hours on 4 threads, most likely 15 to 20 h; memory
+  is the second risk (a 23646-row attention map is 2.2 GB per head in float32). Not measured: an estimate.
