@@ -302,7 +302,15 @@ def test_ring_attention_sink(mesh_device, tokens, inputs):
     pad = lambda t: torch.nn.functional.pad(t, (0, 0, 0, padded - tokens))
     axes = [None, TP_AXIS, SP_AXIS, None]
     tq, tk, tv = (tensor.from_torch(pad(t), device=mesh_device, mesh_axes=axes) for t in (q, k, v))
-    program_config, compute, ccl_manager, offset = _sdpa_setup(mesh_device, 256, 512, "row", "hifi2")
+    # MAGI2_SDPA "<q>,<k>[,<pack>[,<width>]]" (the model's switch): test that config instead of 256 / 512
+    sdpa_env = [int(x) for x in os.environ.get("MAGI2_SDPA", "").split(",") if x]
+    qc, kc = (sdpa_env[0], sdpa_env[1]) if sdpa_env else (256, 512)
+    grid = mesh_device.compute_with_storage_grid_size()
+    worker = (sdpa_env[3], grid.y - 1) if len(sdpa_env) > 3 and sdpa_env[3] else None
+    program_config, compute, ccl_manager, offset = _sdpa_setup(mesh_device, qc, kc, "row", "hifi2", worker)
+    if len(sdpa_env) > 2 and sdpa_env[2]:
+        program_config.min_blocked_pack_tiles = sdpa_env[2]
+    logger.info(f"ring attention sink test: q {qc} k {kc}, worker {worker or 'full'}")
     run = lambda s, cfg=compute: tensor.to_torch(
         ops.ring_attention_with_sink(
             tq, tk, tv, s, ccl_manager=ccl_manager, sp_axis=SP_AXIS, logical_n=tokens, scale=scale,
