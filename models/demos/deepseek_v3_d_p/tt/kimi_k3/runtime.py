@@ -195,7 +195,8 @@ class TtKimiK3Runtime(TtPrefillRuntime):
         logger.info(f"Kimi media splice warmed table heights {warmed}")
 
     def release_trace(self) -> None:
-        """The runner's pre-close hook: the shared release, then close the media embedding reader. Idempotent."""
+        """The runner's pre-close hook: the shared release, then close the media embedding reader. Idempotent.
+        A failed close is logged, not raised, so it cannot abort device teardown."""
         try:
             super().release_trace()
         finally:
@@ -206,7 +207,10 @@ class TtKimiK3Runtime(TtPrefillRuntime):
                 traced.release()
             reader, self.media_embedding_reader = self.media_embedding_reader, None
             if reader is not None:
-                reader.close()
+                try:
+                    reader.close()
+                except Exception:
+                    logger.exception("[kimi_k3] closing the media embedding reader")
 
     def kv_migration_stages(self, kv_caches, first_layer_idx=None, num_my_layers=None):
         """One stage per table config, always, in config order: kvpe, the DSA index cache when the model has

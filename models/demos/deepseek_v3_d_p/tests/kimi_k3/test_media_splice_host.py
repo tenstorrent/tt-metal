@@ -401,6 +401,19 @@ def test_release_trace_closes_the_reader_once(monkeypatch):
     assert runtime.media_embedding_reader is None
 
 
+def test_release_trace_logs_a_failed_reader_close(monkeypatch):
+    from models.demos.deepseek_v3_d_p.tt.kimi_k3.runtime import TtKimiK3Runtime
+    from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
+
+    monkeypatch.setattr(TtPrefillRuntime, "release_trace", lambda self: None)
+    runtime = object.__new__(TtKimiK3Runtime)
+    runtime.media_embedding_reader = reader = Mock()
+    reader.close.side_effect = OSError("store")
+    runtime.release_trace()
+    reader.close.assert_called_once()
+    assert runtime.media_embedding_reader is None
+
+
 def _media_run_params():
     from models.demos.common.prefill.adapter import PrefillRunParams
 
