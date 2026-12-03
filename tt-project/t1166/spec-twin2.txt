@@ -1,0 +1,7 @@
+ID=t1166-twin2
+TASK=t1166
+CONFIG=t1166-v1n-twin
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1166
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1166/run1166.sh v1n.r 570 ex4r-r-f49-t-s44

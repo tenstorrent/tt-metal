@@ -233,8 +233,10 @@ def frames_pair(a, b):
 
 def job_of(key):
     """The chain's state file names the broker job; its log has the job script's load_switches line."""
-    state = HERE / f"{key}.state"
-    ids = [x.split()[-1] for x in state.read_text().splitlines() if " job " in x.replace("\t", " ")] if state.exists() else []
+    # <key>2.state is the second round (jobs 276 and 277 of the first ended at the tree's served-length check, no clip).
+    ids = []
+    for state in (HERE / f"{key}.state", HERE / f"{key}2.state"):
+        ids += [x.split()[-1] for x in state.read_text().splitlines() if " job " in x.replace("\t", " ")] if state.exists() else []
     lines = []
     for i in ids:
         for log in sorted(Path("/var/log/tt-device-broker").glob(f"*_{i}.log")):
@@ -247,6 +249,8 @@ def validity(rec, label, key):
     noise, sig = rec.get("noise") or {}, rec.get("sigmas_ref") or {}
     ref_sha = hashlib.sha256(np.load(REF / "noise-video.npy", allow_pickle=False).astype("<f4").tobytes()).hexdigest()[:16]
     ids, lines = job_of(key)
+    # only the log of the job that made the kept clip proves its load
+    lines = [x for x in lines if x.startswith(f"job {rec.get('job')}:")]
     setup = D / "out" / label / "setup.jsonl"
     loads = [json.loads(x) for x in setup.read_text().splitlines() if '"kind": "load"' in x] if setup.exists() else []
     expected_file = {"v1n.r": "v1n.safetensors", "h3.r": "none"}[label]

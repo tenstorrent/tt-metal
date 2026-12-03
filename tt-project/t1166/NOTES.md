@@ -26,7 +26,38 @@ Three clips, same start frame (ex4 hedgehog, `/home/smarton/fasth3/data/t1166/fr
   `card-recipe` cell has nothing to render (report it in `cells_unrunnable` with that reason).
 - `post1166.py` (the compare) is written and passed its made-up-data self-test (`--test DIR`).
 
+## State at the second hand-off (2026-12-02 16:10 PST, run 4296)
+
+- R is done (15:55 PST): `REF1166 ok`, rc 0, 49 forwards in 13399 s, decode 216 s; latent-video (1, 24, 7, 16, 28) sha256
+  dba5db420af95ed2. Outputs in `/home/smarton/fasth3/data/t1166/ref/ex4-s44-f22/` (22 frames, `done.json`).
+- First device round failed, both exit 6, before any forward and with no clip: twin job 277
+  (`/var/log/tt-device-broker/2026-12-02_223817_277.log`, 88.6 s) and yardstick job 276 (`..._223812_276.log`, 125.9 s).
+  First error line of both: `ValueError: num_frames 22 aligns to 22 (0.92 s); served lengths are 107 to 362 frames (4 to
+  15 s)` (`policy.validate_num_frames`, called from `pipeline.__call__` through `policy.validate_request`). The loads were
+  fine (v1n 70.0 s, base H3 107.1 s); 32 of 32 chips after. A driver fault: #1125's twins were 107 and 124 frames long.
+- Driver fix (`drive_t1166.py`): exactly the reference clip's 22 frames are let past `policy.validate_num_frames` (put
+  back in `finally`; the clip record says so in `length_guard`); every other count still gets the tree's check. Also the
+  four-off table now expects `sdpa_fidelity` `None` (the op's own HiFi2 when the four are off, same as base H3's first
+  block): jobs 276 and 277 logged `four off False` only because the table asked for the string `MathFidelity.HiFi2`.
+  Checked on CPU: collect-only run, the `check` plan, the guard refusing 39 and passing 22, and the length helpers at 7
+  latent frames (37 audio latents, 1 decode chunk). Device behaviour at this length is unproven until job 293 runs.
+- Second round, submitted 16:03 PST: twin = blx04 job 293 (chain key `twin2`: `spec-twin2.txt`, `twin2.log`,
+  `twin2.state`, exit code in `twin2.done`), yardstick = job 294 (key `y2`). Queue places 8 and 9 behind job 281 (running)
+  and 286-292; each is at most 600 s, so likely done about 17:20-17:50 PST. Detached from run 4296:
+  `chain1166-twin2`, `chain1166-y2`, `watch1166b` (rc files in `tt-project/state/runs/4296/`).
+- That makes 4 submitted jobs against the spec's "1 to 3": say so in the hand-off (two ended in about 2 min each on the
+  driver fault, no forward). Y is rerun because the rule cannot say "soft at this size" without it.
+- `post1166.py` now reads the job ids of both rounds (`<key>.state` and `<key>2.state`) and proves the load only from the
+  log of the job that made the kept clip (`rec["job"]`). Self-test passed again after the edit.
+- If job 293 fails again: quote its last 20 log lines and its first error line. If the device cannot run 22 frames at
+  all (trace capture, AdaLN tables or decode at 7 latent frames), report `device-twin` as unrunnable at this length with
+  that reason, conclude NOT DECIDED by the rule, show R's own numbers only, and put the longer twin in a follow-up
+  (a CPU reference at 107 frames is over the 6 h limit: #1143's sizing).
+
 ## Next steps (in order)
+
+0. Second round: `cat tt-project/t1166/twin2.done tt-project/t1166/y2.done` (0 each); job logs
+   `/var/log/tt-device-broker/*_293.log` and `*_294.log`. Where step 1 says `twin.done`, `y.done`, read these.
 
 1. `cat tt-project/state/runs/4247/ref1166.rc` (0) and `grep -c 'REF1166 ok' tt-project/state/runs/4247/ref1166.log` (1);
    `cat tt-project/t1166/twin.done tt-project/t1166/y.done` (0 each); job ids from `twin.state`, `y.state`.
