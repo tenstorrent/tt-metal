@@ -27,10 +27,10 @@ from models.demos.blackhole.deepseek_v41_flash.tt import vllm_state as VS
 U = 2  # B=8 over 4 mesh rows
 
 
-def _rows(slots, ctx):
+def _rows(slots, ctx, users_per_row=U):
     out = {}
     for q in slots.live:
-        out[q // U] = out.get(q // U, 0) + ctx.get(q, 0)
+        out[q // users_per_row] = out.get(q // users_per_row, 0) + ctx.get(q, 0)
     return out
 
 
@@ -224,7 +224,7 @@ def _simulate(monkeypatch, mode, seed, n_req=24, B=8, closed=False, check=None):
                 c["ctx"], c["turns"] = n_ctx, c["turns"] - 1
                 if c["turns"] > 0:
                     queue.append((step + 1 + rng.randrange(0, 4), owner[rid]))
-        rows = _rows(a.slots, PD.live_context(a))
+        rows = _rows(a.slots, PD.live_context(a), a.U)
         worst.append(max(rows.values(), default=0))
         step += 1
     assert not queue and not s.requests and done == total, f"trace {seed} did not drain in {step} steps"
