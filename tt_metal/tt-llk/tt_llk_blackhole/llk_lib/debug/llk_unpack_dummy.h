@@ -16,6 +16,8 @@
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "ckernel_ops.h"
+#include "hal/sync.h"
+#include "hal/unpack.h"
 
 /**
  * @brief Flush the SrcA bank: STALLWAIT on SrcA-clear then a clear-SrcA UNPACR_NOP (no CB read, no DEST
@@ -31,6 +33,6 @@
  */
 inline void llk_unpack_dummy([[maybe_unused]] const std::uint32_t dfb_id)
 {
-    TTI_STALLWAIT(ckernel::p_stall::STALL_UNPACK, ckernel::p_stall::SRCA_CLR);
-    TTI_UNPACR_NOP(ckernel::p_srcs::SrcA, 0, 0, 0, 0, 0, 0, ckernel::p_unpacr_nop::CLR_SRC_0, ckernel::p_unpacr_nop::CLR_SRC);
+    hal::sync::wait::stall<hal::sync::StallTarget::Unpack, hal::sync::StallCondition::SrcACleared>();
+    hal::unpack::Unpacker0.clear<hal::unpack::Clear {.handoff = hal::unpack::SrcHandoff::Keep, .wait = hal::unpack::ClearWait::MatrixBank}>();
 }
