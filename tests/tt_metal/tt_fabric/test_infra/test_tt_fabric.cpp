@@ -176,6 +176,10 @@ int main(int argc, char** argv) {
     uint32_t groups_skipped_mesh_passthrough = 0;
     uint32_t groups_skipped_unsupported = 0;
     uint32_t groups_skipped_topology = 0;
+    uint32_t groups_skipped_no_inter_mesh_pairs = 0;
+    // Inter-mesh-only groups that found no inter-mesh pairs on a multi-mesh system. They would
+    // otherwise run with no traffic and pass, so they fail the run instead.
+    std::vector<std::string> groups_failed_no_inter_mesh_pairs;
     uint32_t tests_executed = 0;
     // Per-group outcome (name, status) for the end-of-run report, in execution order.
     std::vector<std::pair<std::string, std::string>> group_results;
@@ -201,6 +205,16 @@ int main(int argc, char** argv) {
                 test_config.name);
             groups_skipped_mesh_passthrough++;
             group_results.emplace_back(test_config.name, "SKIP:mesh_passthrough");
+            continue;
+        }
+        if (builder.should_skip_test_for_no_inter_mesh_pairs(test_config)) {
+            log_warning(
+                tt::LogTest,
+                "Skipping Test Group: {} because every pattern is mesh_scope: inter_mesh and this is a "
+                "single-mesh system, so there are no inter-mesh pairs to test",
+                test_config.name);
+            groups_skipped_no_inter_mesh_pairs++;
+            group_results.emplace_back(test_config.name, "SKIP:no_inter_mesh_pairs");
             continue;
         }
         log_info(tt::LogTest, "Running Test Group: {}", test_config.name);
@@ -293,6 +307,25 @@ int main(int argc, char** argv) {
             }
             if (perf_bd::enabled()) {
                 perf_bd::Collector::get().add_phase("build_tests", perf_bd::ms_since(build_t0));
+            }
+
+            // A multi-mesh system where an inter-mesh-only group found no inter-mesh pairs: no inter-mesh
+            // links are live (or the meshes are not adjacent). Fail the group rather than run it with no
+            // traffic. Senders are built from the global pair lists, so every rank takes this branch.
+            // built_tests can be empty when a fine-grained --filter (e.g. size.1024) drops every case;
+            // that is not a missing-pairs problem, so it is left alone.
+            if (TestConfigBuilder::is_inter_mesh_only(test_config) && !built_tests.empty() &&
+                std::all_of(built_tests.begin(), built_tests.end(), [](const auto& built_test) {
+                    return built_test.senders.empty();
+                })) {
+                log_error(
+                    tt::LogTest,
+                    "Test Group: {} found no inter-mesh pairs on a multi-mesh system. Every pattern is "
+                    "mesh_scope: inter_mesh, but no inter-mesh links are live between adjacent meshes.",
+                    test_config.name);
+                groups_failed_no_inter_mesh_pairs.push_back(test_config.name);
+                group_results.back().second = "FAIL:no_inter_mesh_pairs";
+                break;
             }
 
             // Enable telemetry for both benchmark and latency modes to ensure buffer clearing
@@ -459,20 +492,23 @@ int main(int argc, char** argv) {
     const auto total_groups = raw_test_configs.size();
     const auto groups_skipped_total = groups_skipped_filter + groups_skipped_platform +
                                       groups_skipped_mesh_passthrough + groups_skipped_unsupported +
-                                      groups_skipped_topology;
+                                      groups_skipped_topology + groups_skipped_no_inter_mesh_pairs;
     const auto& failed_tests = test_context.get_all_failed_tests();
+    const bool has_no_inter_mesh_pair_failures = !groups_failed_no_inter_mesh_pairs.empty();
 
     log_info(tt::LogTest, "=========== TEST RUN SUMMARY ===========");
     log_info(tt::LogTest, "Test groups: {} total, {} ran, {} skipped", total_groups, tests_ran, groups_skipped_total);
     if (groups_skipped_total > 0) {
         log_info(
             tt::LogTest,
-            "  skipped breakdown: filter={}, platform={}, mesh_passthrough={}, unsupported_config={}, topology={}",
+            "  skipped breakdown: filter={}, platform={}, mesh_passthrough={}, unsupported_config={}, topology={}, "
+            "no_inter_mesh_pairs={}",
             groups_skipped_filter,
             groups_skipped_platform,
             groups_skipped_mesh_passthrough,
             groups_skipped_unsupported,
-            groups_skipped_topology);
+            groups_skipped_topology,
+            groups_skipped_no_inter_mesh_pairs);
     }
     log_info(tt::LogTest, "Per-group results:");
     for (const auto& [group_name, group_status] : group_results) {
@@ -485,8 +521,17 @@ int main(int argc, char** argv) {
             log_error(tt::LogTest, "  - {}", failed_test);
         }
     }
+    if (has_no_inter_mesh_pair_failures) {
+        log_error(tt::LogTest, "Groups with no inter-mesh pairs on a multi-mesh system:");
+        for (const auto& group_name : groups_failed_no_inter_mesh_pairs) {
+            log_error(tt::LogTest, "  - {}", group_name);
+        }
+    }
     if (test_context.has_test_failures()) {
         log_error(tt::LogTest, "Result: FAILED - some tests failed golden comparison validation");
+    } else if (has_no_inter_mesh_pair_failures) {
+        // Keep the success marker out of the log: run_fabric_tests.sh counts it as a pass.
+        log_error(tt::LogTest, "Result: FAILED - inter-mesh-only test group(s) found no inter-mesh pairs");
     } else if (device_opened) {
         // NOTE: keep this exact phrase. External harnesses (tools/scaleout/exabox/
         // run_fabric_tests.sh and analyze_fabric_results.py) count occurrences of
@@ -504,12 +549,26 @@ int main(int argc, char** argv) {
                 "Check that the filter matches at least one test name.",
                 total_groups);
         }
+        // Same guard when the filter kept only inter-mesh-only groups and they were skipped for lack
+        // of inter-mesh pairs, e.g. --filter 'name.CrossQuad*' on a single-mesh 4x32 run.
+        if (total_groups > 0 && groups_skipped_no_inter_mesh_pairs > 0 &&
+            groups_skipped_filter + groups_skipped_no_inter_mesh_pairs == total_groups) {
+            TT_THROW(
+                "No tests ran: the {} group(s) left after the --filter expression only send inter-mesh traffic, "
+                "and this is a single-mesh system. Run them on a multi-mesh config (e.g. <N>x32x4).",
+                groups_skipped_no_inter_mesh_pairs);
+        }
     }
     log_info(tt::LogTest, "========================================");
 
     // Fail the run (non-zero exit) if any tests failed validation.
     if (test_context.has_test_failures()) {
         TT_THROW("Some tests failed golden comparison validation. See summary above.");
+    }
+    if (has_no_inter_mesh_pair_failures) {
+        TT_THROW(
+            "{} inter-mesh-only test group(s) found no inter-mesh pairs on a multi-mesh system. See summary above.",
+            groups_failed_no_inter_mesh_pairs.size());
     }
     return 0;
 }
