@@ -91,36 +91,52 @@ def _layers(spec):
     return tuple(sorted(set(out)))
 
 
+def tail_on():
+    """the tail track's switch (``PONE_TAIL=1``: P runs layers 20-39 in the zone, D4)"""
+    return os.environ.get("PONE_TAIL", "0") == "1"
+
+
 def part_layers():
-    """{"A": layers whose carry exists at every chunk end, "B": layers run only inside the zone (empty: no part B yet)}.
-    PONE_APC_PART_A (default 0-19: P's layers 0-19 run on every chunk under DECODER_SKIP=decode; TODO(D4): 0-20 when layer 20
-    runs in full), PONE_APC_PART_B (default empty; TODO(tail): the layers the tail runs in the zone)."""
+    """{"A": layers whose carry exists at every chunk end, "B": layers run only inside the zone (empty: no part B)}. D4 (user 12-03): R = 3072, layer 20
+    KV-only outside the zone (no window rows there) -> A = 0-19 (PONE_APC_PART_A), B = 20-39 with the tail (PONE_APC_PART_B; default 20-39 when
+    PONE_TAIL=1, else empty)."""
     a = _layers(os.environ.get("PONE_APC_PART_A", "0-19"))
-    b = _layers(os.environ.get("PONE_APC_PART_B", ""))
+    b = _layers(os.environ.get("PONE_APC_PART_B", "20-39" if tail_on() else ""))
     assert not set(a) & set(b), (a, b)
     return {"A": a, "B": b}
 
 
 def zone_tokens():
-    """the zone R (tokens before the prompt end that run part B; TODO(D4)): PONE_APC_ZONE, else DSV41_PF_REPLAY. 0 = every layer runs
-    on every chunk: part B is empty and no hit needs a halo B (the index's zone 0 puts p0 at the prompt's last block).
-    """
+    """the zone R (the prompt's last R tokens run part B): PONE_APC_ZONE, else the tail's PONE_TAIL_R (default 3072, D4) when PONE_TAIL=1, else 0 (no
+    tail: part B empty, and zone 0 puts p0 at the prompt's last block: no hit needs a halo B)."""
     v = os.environ.get("PONE_APC_ZONE")
     if v is None:
-        v = os.environ.get("DSV41_PF_REPLAY", "0")
+        v = os.environ.get("PONE_TAIL_R", "3072") if tail_on() else "0"
     return max(0, int(v))
 
 
-def halo_b_ok(s, total):
-    """may a halo B record be published at block end ``s`` of a prompt of ``total`` tokens (state/pone_apc_to_tail.md)? PONE_APC_B_RULE: ``zone`` (default:
-    n - s <= PONE_APC_B_EXACT, default 2579: the uniform zone's exact range), ``exact:<k>`` (n - s <= k: the staircase anchored at n, k = 134), ``tip`` (only the
-    tip: a staircase anchored at the tip). The index's own zone rule (block start inside the zone) applies on top."""
+B_EXACT_ROWS = (
+    19 * 127 + 128
+)  # (tail's p_tail.halo_exact, uniform zone: layer L's input exact from zf + (L - 19) 127; rows [s - 128, s) of 20-39)
+
+
+def halo_b_ok(s, total, zf=None, carried=None):
+    """may a halo B record (layers 20-39's window rows [s - 128, s)) be published at block end ``s`` of a prompt of ``total`` tokens (state/pone_apc_to_tail.md,
+    tail's p_tail.halo_exact)? ``zf``: the start of this request's first zone chunk (None: no zone chunk ran yet); ``carried``: the decoder layers' carry was
+    restored at that position (a resume with a halo B record: their rows are complete from there). PONE_APC_B_RULE: ``zone`` (default, D4's uniform zone: exact
+    iff s >= zf + 2541 (B_EXACT_ROWS); everywhere when zf == 0 or after a restored carry), ``exact:<k>`` (n - s <= k: a staircase anchored at n), ``tip`` (only the
+    tip: the staircase anchored at the tip, T-stair). The index's own zone rule (block start inside the zone) applies on top.
+    """
     rule = os.environ.get("PONE_APC_B_RULE", "zone")
     if rule == "tip":
         return int(s) == tip_of(total)
     if rule.startswith("exact:"):
         return int(total) - int(s) <= int(rule.split(":", 1)[1])
-    return int(total) - int(s) <= int(os.environ.get("PONE_APC_B_EXACT", "2579"))
+    if carried is not None and int(s) > int(carried):
+        return True
+    if zf is None:
+        return False
+    return int(zf) == 0 or int(s) >= int(zf) + int(os.environ.get("PONE_APC_B_EXACT_ROWS", str(B_EXACT_ROWS)))
 
 
 def env_sizes():
@@ -782,6 +798,8 @@ class PoneApc(APM.PagedApc):
         self.info, self.ktok = {}, {}
         self.image_token_id = None
         self.last_halo = {}  # user -> position of its request's last halo A record (thinning)
+        self.zf = {}  # user -> start of its request's first zone chunk (part B exactness)
+        self.bcarry = {}  # user -> the position its decoder layers' carry was restored at (a halo B restore)
         self._resume_fn = None  # () -> bool: the store resumes P at a hit (ST-2 / ST-3); None = no
         self._head_ids = {}
         self.hook = PoneHook(self)
@@ -908,6 +926,8 @@ class PoneApc(APM.PagedApc):
                     self.noc.add(b)
                 self.model.pool.allocs[b // self.model.U].adopt(b, plan.page_ids)
                 self.last_halo[b] = start
+                self.zf.pop(b, None)
+                self.bcarry.pop(b, None)
                 self.stats["hits"] += 1
                 self.stats["hit_tokens"] += start
                 return start, plan
@@ -922,6 +942,8 @@ class PoneApc(APM.PagedApc):
         self.model.pool.release(b)
         self.bind_new(b, rid, total, nocommit=nocommit)
         self.last_halo[b] = 0
+        self.zf.pop(b, None)
+        self.bcarry.pop(b, None)
         return 0, None
 
     def xrow_copy(self, b, rid, plan, total):
@@ -990,6 +1012,8 @@ class PoneApc(APM.PagedApc):
             for part, slot in (("A", plan.halo_a), ("B", plan.halo_b)):
                 if part in self.hs.store and slot is not None and int(slot) >= 0:
                     self.hs.run(part, "restore", U, {b: int(slot)}, halo_dst)
+                    if part == "B":
+                        self.bcarry[b] = int(plan.hit_tokens)
         if tokens is not None:
             self.engram_history({b: plan}, [(b, tokens, int(plan.hit_tokens), int(total))])
         self.idx.restored(self.rid[b])
@@ -1037,6 +1061,8 @@ class PoneApc(APM.PagedApc):
         if not ends:
             return []
         tip = tip_of(total)
+        if b not in self.zf and self.zone > 0 and int(hi) > int(total) - self.zone:
+            self.zf[b] = int(lo)  # (the request's first zone chunk: the decoder layers run from here)
         ent = self.ktok.get(b)
         if ent is None or ent[0] is not tokens:
             t = tokens if isinstance(tokens, torch.Tensor) else torch.as_tensor(np.asarray(tokens))
@@ -1056,7 +1082,11 @@ class PoneApc(APM.PagedApc):
                     total,
                     salt=self._salt(b),
                     halo=want,
-                    halo_b=None if (self.halo_b_on() and halo_b_ok(s, total)) else False,
+                    halo_b=(
+                        None
+                        if (self.halo_b_on() and halo_b_ok(s, total, self.zf.get(b), self.bcarry.get(b)))
+                        else False
+                    ),
                 )
             except (KeyError, ValueError) as ex:
                 self.log(f"pone APC: no commit for user {b} at {s}: {ex}")
@@ -1095,6 +1125,8 @@ class PoneApc(APM.PagedApc):
     def drop_user(self, user):
         super().drop_user(user)
         self.last_halo.pop(int(user), None)
+        self.zf.pop(int(user), None)
+        self.bcarry.pop(int(user), None)
 
     def line(self):
         s = self.idx.stats()

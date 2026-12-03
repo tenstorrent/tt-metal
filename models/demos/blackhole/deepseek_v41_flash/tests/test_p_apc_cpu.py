@@ -1205,3 +1205,51 @@ def test_halo_b_rule(fk, monkeypatch, rule, b_records):
     assert used_b == b_records, (rule, used_b)
     _abort(be, m, 0)
     _all_refs_zero(pa)
+
+
+# ==================================================================================================== D4 (user 12-03): R = 3072, layer 20 KV-only outside the zone
+def test_d4_defaults_follow_the_tail(fk, monkeypatch):
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_apc as PA
+
+    monkeypatch.delenv("PONE_APC_PART_A")  # (the fixture's small part A for the fakes)
+    assert PA.zone_tokens() == 0 and PA.part_layers() == {"A": tuple(range(20)), "B": ()}
+    monkeypatch.setenv("PONE_TAIL", "1")
+    assert PA.zone_tokens() == 3072 and PA.part_layers() == {"A": tuple(range(20)), "B": tuple(range(20, 40))}
+    monkeypatch.setenv("PONE_TAIL_R", "4096")
+    assert PA.zone_tokens() == 4096
+    monkeypatch.setenv("PONE_APC_ZONE", "2048")
+    assert PA.zone_tokens() == 2048
+
+
+def test_halo_b_ok_is_tails_halo_exact():
+    """uniform zone from zf: layers 20-39's rows [s - 128, s) exact iff s >= zf + 19 x 127 + 128 (tail's p_tail.halo_exact); zf 0 = from the start; a restored
+    carry makes them exact after it"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_apc as PA
+
+    assert PA.B_EXACT_ROWS == 2541
+    assert not PA.halo_b_ok(8192, 9000, zf=None)
+    assert PA.halo_b_ok(5120 + 2541, 9000, zf=5120) and not PA.halo_b_ok(5120 + 2540, 9000, zf=5120)
+    assert PA.halo_b_ok(512, 3000, zf=0)
+    assert PA.halo_b_ok(6656, 9000, zf=6144, carried=6144) and not PA.halo_b_ok(6144, 9000, zf=6144, carried=6144)
+    # D4 with P's 5120 chunks: the tip is always exact (tip >= n - 511, zf <= n - 3072)
+    for n in range(4096, 30000, 97):
+        zf = max(0, (n - 3072) // 5120 * 5120)
+        assert PA.halo_b_ok(PA.tip_of(n), n, zf=zf), n
+
+
+def test_halo_b_records_follow_the_zone_start(fk, monkeypatch):
+    """a short zone chunk: its end lies within 2541 rows of the zone start (no B record there, A only); the tip is far enough (B record)"""
+    monkeypatch.setenv("PONE_APC_PART_B", "4-5")
+    monkeypatch.setenv("PONE_APC_ZONE", "3072")
+    monkeypatch.setenv("DSV41_APC_PAGED_HALO_B", "8")
+    m, pa, p, be = _mk(fk)
+    t = _toks(61, 9000)  # zone: positions >= 5928
+    be.begin(0, "z", 0, 9000, False)
+    for lo, hi, size in ((0, 5120, 5120), (5120, 6144, 1024), (6144, 9000, 3072)):
+        be.chunk(0, t, lo, hi, size, hi == 9000, None, False)
+    assert pa.zf[0] == 5120
+    used_b = pa.idx.caps["b"] - pa.idx.stats()["rows"][0]["halo_b_free"]
+    used_a = pa.idx.caps["a"] - pa.idx.stats()["rows"][0]["halo_a_free"]
+    assert used_b == 1 and used_a == 3, (used_a, used_b)  # (A at 5120, 6144 and the tip 8704; B at the tip only)
+    _abort(be, m, 0)
+    _all_refs_zero(pa)
