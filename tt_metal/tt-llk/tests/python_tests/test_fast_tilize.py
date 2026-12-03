@@ -104,10 +104,8 @@ def test_fast_tilize_bf16_to_fp32_exact(
     assert_exact_widening(golden_tensor, res_tensor)
 
 
-# Float16_b -> Bfp4_b under fp32_dest_acc_en: the Bfp4_b output gets a Float32
-# pack_src, so the init switches the packer input to Float16_b. Coverage only that
-# the switch keeps Bfp4_b output correct: Bfp4_b keeps 3 mantissa bits, so its
-# bytes are the same with or without the switch and this cannot catch a missing one.
+# Float16_b -> Bfp4_b under fp32_dest_acc_en, coverage only: Bfp4_b keeps 3 mantissa
+# bits, so its bytes are the same with or without the init switch to Float16_b.
 @skip_for_blackhole
 @pytest.mark.parametrize("dimensions", [(1, 1), (1, 2), (2, 3), (1, 5)])
 def test_fast_tilize_bf16_to_bfp4_b_dest_acc(dimensions):
