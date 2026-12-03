@@ -80,16 +80,27 @@ void kernel_main() {
     cbidx.reserve_back(1);
     const uint32_t idx_l1 = cbidx.get_write_ptr();
 
+    // EX_ROT: each core issues a block's tile reads from a different starting tile (same data, same CB layout), so
+    // the cores running pieces of one expert at the same time do not all hit the same DRAM bank at once.
+#if EX_ROT
+    const uint32_t gu_rot = (me * 11) % GU_TILES, dn_rot = (me * 5) % DN_TILES;
+#else
+    constexpr uint32_t gu_rot = 0, dn_rot = 0;
+#endif
     auto read_block = [&](uint32_t g, uint32_t j) {
         cbgu.reserve_back(GU_TILES);
         cbdn.reserve_back(DN_TILES);
 #if !(EX_DIAG & 1)  // diagnostic: no weight reads
         const uint32_t gu_page = (g * EX_J + j) * GU_TILES;
-        for (uint32_t i = 0; i < GU_TILES; ++i) {
+        for (uint32_t k = 0; k < GU_TILES; ++k) {
+            uint32_t i = k + gu_rot;
+            i = i < GU_TILES ? i : i - GU_TILES;
             noc.async_read(gu_acc, cbgu, TILE_BYTES, {.page_id = gu_page + i}, {.offset_bytes = i * TILE_BYTES});
         }
         const uint32_t dn_page = (g * HT + j * EX_NB) * EX_DT;
-        for (uint32_t i = 0; i < DN_TILES; ++i) {
+        for (uint32_t k = 0; k < DN_TILES; ++k) {
+            uint32_t i = k + dn_rot;
+            i = i < DN_TILES ? i : i - DN_TILES;
             noc.async_read(dn_acc, cbdn, TILE_BYTES, {.page_id = dn_page + i}, {.offset_bytes = i * TILE_BYTES});
         }
         noc.async_read_barrier();
@@ -101,7 +112,14 @@ void kernel_main() {
     for (uint32_t u = 0; u < units; ++u) {
         volatile tt_l1_ptr uint32_t* unit = plan + 1 + u * experts_plan::kUnitWords;
         const uint32_t g = unit[0], row0 = unit[1], mt = unit[2], rows = unit[3];
-        read_block(g, 0);
+        // EX_JROT: the hidden blocks in a per-core rotated order (the compute only sees "first block" / "next"): the
+        // cores sharing an expert read different blocks at a time; changes the down's fp32 summation order only
+#if EX_JROT
+        const uint32_t jr = (me + 3 * u) % EX_J;
+#else
+        constexpr uint32_t jr = 0;
+#endif
+        read_block(g, jr);
         // this unit's x row ids: entries g * n + row0 ... (+ rows), read from a 64-byte aligned start
         const uint32_t first_byte = (g * EX_N + row0) * 4;
         const uint32_t start = first_byte & ~63u;
@@ -129,7 +147,8 @@ void kernel_main() {
             cbx.push_back(EX_DT);
         }
         for (uint32_t j = 1; j < EX_J; ++j) {
-            read_block(g, j);
+            const uint32_t jj = j + jr;
+            read_block(g, jj < EX_J ? jj : jj - EX_J);
         }
     }
 }

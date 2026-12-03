@@ -95,7 +95,9 @@ void kernel_main() {
     s[8] = samples;
     s[9] = throttled;
     s[10] = *throttle;
-    for (uint32_t i = 11; i < 16; ++i) {
+    s[11] = units > 0 ? plan[1] : 0xFFFFFFFFu;  // first unit's expert
+    s[12] = units > 0 ? plan[1 + (units - 1) * 4] : 0xFFFFFFFFu;  // last unit's expert
+    for (uint32_t i = 13; i < 16; ++i) {
         s[i] = 0;
     }
     noc.async_write(CoreLocalMem<uint32_t>(s_l1), s_acc, 64, {}, {.page_id = me});

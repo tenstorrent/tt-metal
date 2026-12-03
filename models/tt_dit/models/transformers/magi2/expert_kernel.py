@@ -37,6 +37,8 @@ CFG = {
     # SwiGLU SFPU routine: 0 the op's (swiglu_sfpu.h); 1 the same math in fewer instructions; 2 with the exp_21f exp
     "act": int(os.environ.get("MAGI2_EXPK_ACT", "0")),
     "rowmop": int(os.environ.get("MAGI2_EXPK_ROWMOP", "0")),
+    "rot": int(os.environ.get("MAGI2_EXPK_ROT", "0")),  # 1: per-core rotated tile read order in a block (same data)
+    "jrot": int(os.environ.get("MAGI2_EXPK_JROT", "0")),  # 1: per-core rotated hidden block order (fp32 sum order)
     "wbuf": int(os.environ.get("MAGI2_EXPK_WBUF", "2")),  # weight blocks buffered (reader prefetch depth)  # 1: matmuls as one math MOP per reuse row (bit-identical)
     "noact": 0,  # diagnostic only: 1 skips the activation (wrong results), to time the SFPU's share
     # diagnostics only (wrong results): bit 1 no weight reads, 2 no matmuls / activation, 4 plan only (no units)
@@ -106,7 +108,7 @@ def routed_experts(x_rm: ttnn.Tensor, x_row_index: ttnn.Tensor, counts: ttnn.Ten
     io = [x_rm, x_row_index, counts, gu, dn] + ([stamp] if stamp is not None else []) + [y]
     # The accessors' compile-time args depend on each tensor's memory config: part of the key and the program hash
     key = (id(device), groups, n, d, inter, nb, mt_max, x_rm.shape[0], xrows, wcost, il, c["noact"], c["diag"],
-           c["stamp"], c["act"], c["rowmop"], c["wbuf"], _layouts(io))  # fmt: skip
+           c["stamp"], c["act"], c["rowmop"], c["wbuf"], c["rot"], c["jrot"], _layouts(io))  # fmt: skip
     kernels, cbs, phash = _PROGRAMS.get(key) or _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il, c)
     kernels[0].common_runtime_args = [t.buffer_address() for t in io[:5]]
     kernels[1].common_runtime_args = [y.buffer_address()] + ([stamp.buffer_address()] if stamp is not None else [])
@@ -361,6 +363,7 @@ def _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il, c):
         ("EX_MTMAX", str(mt_max)), ("EX_NCORES", str(ncores)), ("EX_GRID_Y", str(grid.y)),
         ("EX_PLAN_CAP", str(plan_cap)), ("EX_IDX_BYTES", str(groups * n * 4)), ("EX_WCOST", str(wcost)), ("EX_IL", str(il)), ("EX_NOACT", str(c["noact"])),
         ("EX_XN", str(x_rm.shape[0])), ("EX_DIAG", str(c["diag"])), ("EX_ACTFN", str(c["act"])), ("EX_ROWMOP", str(c["rowmop"])), ("EX_STAMP", "1" if stamp is not None else "0"),
+        ("EX_ROT", str(c["rot"])), ("EX_JROT", str(c["jrot"])),
     ]  # fmt: skip
 
     def cb(index, pages, dtype, page):

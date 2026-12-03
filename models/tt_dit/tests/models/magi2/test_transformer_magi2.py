@@ -324,7 +324,7 @@ def _zipf_routing(hl: int, n: int, e: int, ec: int, k: int, s: float, gen: torch
     return out
 
 
-def _expk_stamp_stats(s: torch.Tensor) -> dict:
+def _expk_stamp_stats(s: torch.Tensor, exp_tiles=None) -> dict:
     """Per-core stamps of the expert kernel (expert_kernel.CFG["stamp"]; one device) -> load-balance summary in wall
     clock ticks from the earliest reader start: plan time, first output, end; least-squares end ~ a * tiles + b *
     units + c over the cores that did work."""
@@ -350,6 +350,16 @@ def _expk_stamp_stats(s: torch.Tensor) -> dict:
     out["throttle_flag_end"] = sorted(set(s[:, 10].tolist()))[:4]
     worst = int(end.argmax())
     out["worst_core"] = {"tiles": int(tiles[worst]), "units": int(units[worst])}
+    if exp_tiles is not None:  # end time vs the row tiles of the core's first expert (shared hot experts?)
+        g0 = s[:, 11]
+        et = torch.tensor([int(exp_tiles[int(g)]) if 0 <= int(g) < len(exp_tiles) else 0 for g in g0.tolist()])
+        out["worst_core"]["first_expert_tiles"] = int(et[worst])
+        hot = busy & (et > 24)
+        out["end_mean_hot_shared"] = int(end[hot].mean()) if hot.any() else 0
+        out["end_mean_other"] = int(end[busy & ~hot].mean()) if (busy & ~hot).any() else 0
+        out["hot_shared_cores"] = int(hot.sum())
+        out["raw"] = [[int(tiles[i]), int(units[i]), int(end[i]) // 1000, int(et[i]), int(g0[i]) & 0xFFFF]
+                      for i in range(s.shape[0])]  # fmt: skip
     return out
 
 
@@ -477,8 +487,10 @@ def test_expert_kernel_time(mesh_device):
                 res[f"routed_rows_ms[{spec}]"] = round((time.time() - t0) * 100, 3)
                 if expert_kernel.CFG["stamp"]:
                     res[f"stamps[{spec}]"] = _expk_stamp_stats(
-                        ttnn.to_torch(ttnn.get_device_tensors(expert_kernel.LAST_STAMP[0])[0]))
-                    logger.info(f"EXPERT KERNEL stamps [{spec}]: {res[f'stamps[{spec}]']}")
+                        ttnn.to_torch(ttnn.get_device_tensors(expert_kernel.LAST_STAMP[0])[0]),
+                        ((loads + 31) // 32).flatten().tolist())
+                    logger.info(f"EXPERT KERNEL stamps [{spec}]: "
+                                f"{ {k: v for k, v in res[f'stamps[{spec}]'].items() if k != 'raw'} }")  # fmt: skip
                 o = first(core._fused_experts(x_all, wl, mask)).flatten()
                 res[f"pcc_vs_off[{spec}]"] = round(torch.corrcoef(torch.stack([o, b]))[0, 1].item(), 8)
             except Exception as ex:  # noqa: BLE001 - e.g. L1 too small for a configuration
