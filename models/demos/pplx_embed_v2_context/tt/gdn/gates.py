@@ -23,6 +23,7 @@ KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 TILE = 32
 TB = {ttnn.bfloat16: 2048, ttnn.float32: 4096, ttnn.bfloat8_b: 1088}  # page sizes by format
 GATES_FID = ttnn.MathFidelity.HiFi4  # exact products in the fp32 dest
+GATES_FID_BF8 = ttnn.MathFidelity.HiFi2  # bit-exact with HiFi4 for bfp8 x times bf16 W
 # added to g at the first token of a sequence folded behind another one (gdn_fold): exp(-20) ~ 2e-9 resets the
 # recurrence state there; -20 rather than -60 keeps the rounding of the chunk's cumulative g small
 G_RESET = -20.0
@@ -112,7 +113,8 @@ class GdnGates:
             runtime_args=wr_rt,
             config=ttnn.WriterConfigDescriptor(),
         )
-        cc = ttnn.ComputeConfigDescriptor(math_fidelity=GATES_FID, math_approx_mode=False, fp32_dest_acc_en=True)
+        fid = GATES_FID_BF8 if x.dtype == ttnn.bfloat8_b else GATES_FID
+        cc = ttnn.ComputeConfigDescriptor(math_fidelity=fid, math_approx_mode=False, fp32_dest_acc_en=True)
         compute = ttnn.KernelDescriptor(
             kernel_source=os.path.join(KDIR, "gates_compute.cpp"),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,

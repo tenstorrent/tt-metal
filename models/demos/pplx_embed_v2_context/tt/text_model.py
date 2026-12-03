@@ -32,6 +32,7 @@ from models.common.lightweightmodule import LightweightModule
 from models.demos.pplx_embed_v2_context.tt.config import TILE, PrecisionConfig, TextConfig, round_up
 from models.demos.pplx_embed_v2_context.tt.decoder_layer import DecoderLayer
 from models.demos.pplx_embed_v2_context.tt.embedding import Embedding
+from models.demos.pplx_embed_v2_context.tt.policy import pick
 from models.demos.pplx_embed_v2_context.tt.rms_norm import RMSNorm
 from models.demos.pplx_embed_v2_context.tt.rope import RotaryEmbedding
 from models.demos.pplx_embed_v2_context.tt.weights import require, substate
@@ -112,7 +113,7 @@ SPAD_ALIGN_MAX_GROW = (0.04, 0.07, 0.09)
 ROPE_ARANGE_MAX = 8192
 # Dtype of the fused add+norm output that feeds every token mixer (block float: the mixers' projections read it
 # more than once).
-MIXER_X_DTYPE = ttnn.bfloat8_b
+MIXER_X_DTYPE = pick(ttnn.bfloat8_b, ttnn.bfloat16)
 
 
 def spad_for(batch: int, seq_len: int, pad_multiple: int = TILE) -> int:

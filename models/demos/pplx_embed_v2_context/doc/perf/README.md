@@ -11,21 +11,41 @@ goal is to touch DRAM as few times as possible per layer and to keep the cores b
 ## Precision policy
 
 Set in `tt/config.py` (`PrecisionConfig`), `tt/mlp.py` and `tt/decoder_layer.py`. Each choice stays within the
-accuracy bar (per chunk cosine >= 0.99 vs HF fp32, mean >= 0.995).
+accuracy bar (per chunk cosine >= 0.99 vs HF fp32, mean >= 0.995). These are the fast policy; short spans use the
+precise one described at the end of this section.
 
 - Residual stream: bf16 (halves the bytes of every residual read, write and norm).
 - Projection weights: bfp8 (MLP gate/up, GDN and attention projections). Projection inputs of the token mixers
   and of the MLP are bfp8 too, which halves the unpack bytes of the matmuls that read them.
 - Matmul fidelity: LoFi for the GDN and attention projections and the MLP down projection; HiFi2 for the MLP
-  gate/up and for the qkv and z GDN input projections of layers 0 and 2, where LoFi used too much of the budget. FP32 DST
-  accumulation everywhere, with packer L1 accumulation for the ttnn projection matmuls.
+  gate/up and the GDN output projection. FP32 DST accumulation everywhere, with packer L1 accumulation for the ttnn
+  projection matmuls.
 - MLP hidden activations (after SwiGLU) are bfp8.
 - Norm statistics, the GDN recurrence state and the recurrence math are fp32. Norm gamma in the fused add +
   RMSNorm is bf16 for the row-owning matmul's norm prologue (fp32 elsewhere), whose multiplies run at HiFi2.
 - Attention: q, k, v and the sigmoid gate in bfp8, SDPA at HiFi2 (LoFi at S_pad <= 1024 on the batched core),
   key-padding mask in bfp4.
-- The recurrence output `o` is bf16 and the gated norm runs at HiFi4: HiFi2 pushed the cosine of very short rows
-  (a few tokens per document) below the bar.
+- The recurrence output `o` is bf16 and the gated norm runs at HiFi3 (the recurrence prep also at HiFi3).
+- Short spans: pooling over a span of a few tokens exposes the per-token error that long spans average away, and some
+  tokens are ill-conditioned (a small error anywhere flips their final state), so on them every cut above adds up.
+  Spans of 17 tokens or more hold a cosine of at least 0.9956 on the fast policy; a multi-chunk document set with
+  chunks of 1-5 tokens fell to 0.953. Rows with short spans therefore run on a precise twin of the model
+  (`tt/precise.py`): the same code imported a second time with `tt/policy.py` set to the precise policy, which gives an
+  fp32 residual, bf16 weights and activations, HiFi4 everywhere, fp32 gate/up accumulation, exact-softmax matmul
+  attention with unfused projections, the GDN through `chunk_gated_delta_rule` with a separate conv, and unfused add +
+  RMSNorm. On that set the cosine rises to 0.998. The twin is built on first use and shares nothing with the fast
+  model's modules.
+- Routing is per row and uses span and row lengths only (documents: the chunk token spans; queries: the whole row). A
+  row takes the twin if it has a valid span shorter than 9 tokens (any row length: spans of 1-8 tokens fail often and
+  badly on the fast path in long rows), or a valid span shorter than 32 tokens in a row of fewer than 64 valid
+  tokens. Chunks of 9-16 tokens in longer rows stay on the fast path. Routing per row rather than per batch keeps
+  ordinary document batches that merely have one short final chunk on the fast path.
+- Mixed batches: the rows are split into a fast sub-batch and a twin sub-batch (`SplitInputs` in `tt/model.py`), each
+  trimmed to its own longest row, and the two outputs are concatenated on device. The fast sub-batch runs through the
+  trace. The twin runs eagerly; the first time it sees an input shape the fast traces are released, because the twin
+  allocates persistent tensors lazily and one allocated after a capture could land in a trace's freed intermediates.
+  The fast path re-captures afterwards. Twin rows are several times slower per token than fast rows, so only rows that
+  need the precision take them.
 
 ## Trace
 
@@ -120,3 +140,21 @@ SDPA over `[B, heads, S_pad, D]` with key padding handled by a mask:
   the same reason); on an 11x10 grid a 16384-row stream is already too large and stays in DRAM.
 - The embedding output (the first residual) is produced in L1 under the same rule.
 - Small tables (rope cos/sin rows for positions up to 8192) are gathered from precomputed device tables.
+
+## Small batches
+
+At 8 and 16 rows of 512 tokens (4096 to 8192 packed rows) the projections and the recurrence do not fill the device
+with the large-batch configurations, so the following differ from the 32-row case:
+
+- Recurrence folding (`gdn_fold` in `tt/gated_deltanet.py`): sequences of a small batch are folded behind each other
+  into longer rows (the smallest fold with fold x S at most 8192 whose recurrence fits one wave of 32 heads, else the
+  largest fold that fits), with the state reset at each sequence start, so the recurrence runs with more rows in
+  flight.
+- Norm gamma folding: the fused add + RMSNorm reader fetches only row 0 of the row-replicated fp32 gamma and
+  replicates it in L1 instead of reading 128 KB of full gamma tiles per core, which made the op DRAM-bound at small
+  row counts. The result is bit-identical.
+- Small-M matmul configs (`tt/mm_config.py`, `tt/mlp.py`): block sizes tuned for at most 4096 rows (for example a
+  wider N block for the LoFi SwiGLU matmul), and an additional tuned-block check before the attention gate matmul falls
+  back to a 2D multicast linear.
+- The row-owning matmul's norm prologue (`tt/mm_row.py`) and the fused qkv + q/k norm + RoPE reader (`tt/qkv_nr.py`)
+  read their gamma rows the same way.

@@ -141,7 +141,10 @@ def qkv_norm_rope(x, w, cos, sin_signed, gamma_q, gamma_k, *, num_heads, num_kv_
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
             compile_time_args=[kt, nt, PW, nt // PW, num_cores, dt, *_acc(x), *_acc(w), *_acc(cos), *_acc(sin_signed),
-                               *_acc(gamma_q), *_acc(gamma_k)],
+                               *_acc(gamma_q), *_acc(gamma_k),
+                               # gammas ([32, D], equal rows) are read as row 0 per face + local replication
+                               int(all(t.dtype == ttnn.float32 and tuple(t.padded_shape)[-2] == TILE
+                                       for t in (gamma_q, gamma_k)))],
             runtime_args=rd_rt,
             config=ttnn.ReaderConfigDescriptor(),
         ),

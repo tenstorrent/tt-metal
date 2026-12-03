@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-// pplx GDN fused gated norm, compute ( Vt <= 4 tiles per item, one dest acquire per pass):
+// pplx GDN fused gated norm, compute (Vt <= 4 tiles per item, one dest acquire per pass):
 //   sq  = o * o                                   -> cb_sq (fp32)
 //   inv = rsqrt(sq @ (1/V) + eps)                 -> cb_inv (fp32, every column = the row's value)
 //   s   = silu(z)                                 -> cb_s (fp32)
@@ -61,7 +61,7 @@ void kernel_main() {
         }
         silu_tile_init();
         for (uint32_t vt = 0; vt < Vt; vt++) {
-            silu_tile<false>(vt);  // bf16-grade SiLU (cheaper exp; z is bfp8 / bf16 anyway)
+            silu_tile<false>(vt);  // bf16-grade SiLU: z is bfp8 / bf16 anyway
         }
         tile_regs_commit();
         tile_regs_wait();

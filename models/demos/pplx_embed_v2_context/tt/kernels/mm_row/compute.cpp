@@ -8,14 +8,14 @@
 // on the PACK thread's half of DST (minimal_matmul's matmul_blocks_swiglu technique, its swiglu_sfpu.hpp), so the SFPU
 // overlaps the math thread's next row.
 // Rows go through DST in groups of rt (rt x pw <= the DST half); a short last group re-inits the matmul.
-// CTAs: Kt, pw, n_panels, swiglu, block_float_out, rt, NORM, inv_w (fp32 bits), eps (fp32 bits), norm fidelity, MASK.
+// CTAs: Kt, pw, n_panels, swiglu, block_float_out, rt, NORM, inv_w (fp32 bits), eps (fp32 bits), norm fidelity, MASK
 // RTAs: nrows
-// NORM (residual add + RMSNorm in the prologue): x is not read from DRAM. For each owned row the reader streams h
-// (the residual) and d (the delta) in; here y = h + d (FPU, rounded once to bf16 = the residual dtype) goes to the
-// writer (y is written back into the residual) and to a one-row y CB; y^2 (FPU) -> sq CB; rstd =
-// rsqrt(sum(y^2) / K + eps) (reduce + SFPU); x = y * rstd * gamma is packed straight into the resident x CB. The
-// norm's FPU multiplies run at their own fidelity (NFID template, HiFi4 by default) while the matmul keeps the
-// kernel's MATH_FIDELITY (LoFi): the LLK calls below are the compute API's, with the fidelity made explicit.
+// NORM (residual add + RMSNorm in the prologue): x is not read from DRAM. For each owned row the reader streams h (the
+// residual) and d (the delta) in; here y = h + d (FPU, rounded once to bf16 = the residual dtype) goes to the writer
+// (y is written back into the residual) and to a one-row y CB; y^2 (FPU) -> sq CB; rstd = rsqrt(sum(y^2) / K + eps)
+// (reduce + SFPU); x = y * rstd * gamma is packed straight into the resident x CB. The norm's FPU multiplies run at
+// their own fidelity (NFID) while the matmul keeps the kernel's MATH_FIDELITY: the LLK calls below are the compute
+// API's, with the fidelity made explicit.
 #include <cstdint>
 
 #include "api/compute/compute_kernel_api.h"
@@ -96,8 +96,8 @@ void kernel_main() {
     // MASK: rstd *= token mask (per row 0/1, column 0 of c_6, one tile per owned row): padded rows of x become exact
     // zeros (the GDN conv relies on zero qkv rows between packed sequences)
     constexpr bool MASK = get_compile_time_arg_val(10) != 0;
-    // RL1 (bf16 DEST only): each tile's row sum in its own DST slot, accumulated in fp32 in L1 by the packer (c_28,
-    // packer L1 accumulation), then copied back to DST for eps + rsqrt: no bf16 accumulation chain
+    // sum(y^2) in bf16 DEST: each tile's row sum goes through its own DST slot and is accumulated in fp32 in L1 by the
+    // packer (c_28), then copied back to DST for eps + rsqrt: no bf16 accumulation chain
     constexpr bool RL1 = !DST_ACCUM_MODE;
     constexpr uint32_t pwo = swiglu ? pw / 2 : pw;
     constexpr uint32_t PT = Kt * pw;
@@ -279,8 +279,7 @@ void kernel_main() {
     if constexpr (swiglu) {
         PACK((minimal_matmul_swiglu_tile_init()));
     }
-    auto do_rows = [&](uint32_t r, uint32_t h) {
-        constexpr uint32_t ct = pw;
+    auto do_rows = [&](uint32_t r, uint32_t h, uint32_t ct) {
         tile_regs_acquire();
         matmul_block_k<true>(in0, in1, r * Kt, 0, 0, false, ct, h, Kt, Kt, pw);
         tile_regs_commit();
@@ -294,7 +293,7 @@ void kernel_main() {
                 PACK((minimal_matmul_swiglu_tile<bfo>(i, i + 1, i)));
             }
             PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
-            // one tile per reservation (the writer consumes single tiles)
+            // one tile per reservation
             for (uint32_t i = 0; i < h; ++i) {
                 for (uint32_t w = 0; w < ct; w += 2) {
                     cb_y.reserve_back(1);
@@ -322,7 +321,7 @@ void kernel_main() {
             if (h != rt) {
                 matmul_block_init<true>(in0, in1, false, pw, h, Kt);
             }
-            do_rows(r, h);
+            do_rows(r, h, pw);
             if (h != rt) {
                 matmul_block_init<true>(in0, in1, false, pw, rt, Kt);
             }

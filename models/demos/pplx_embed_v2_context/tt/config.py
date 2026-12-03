@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 
 import ttnn
 
+from models.demos.pplx_embed_v2_context.tt.policy import pick
+
 TILE = 32
 
 HF_MODEL_ID = "perplexity-ai/pplx-embed-v2-context-0.6b"
@@ -146,6 +148,11 @@ class PrecisionConfig:
     weight_dtype: dtype of the projection weights (block float; HiFi2 projections, LoFi for the GDN and
         attention projections).
     q/k/v entering SDPA and the GDN kernel are bfloat16 or block float (both kernels only accept those).
+    The defaults are the fast policy; tt/policy.py selects the precise one (fp32 residual, bf16 weights, HiFi4,
+    matmul attention) used for short spans.
+
+    attention_impl: "fast" = the fused attention path (rows above 8192 positions use the matmul core), "matmul" =
+    exact-softmax attention from fp32-accumulating matmuls per query block with unfused projections.
 
     sdpa_fidelity: fidelity of the exact-softmax matmul attention used for rows above 8192 positions
     (GatedAttention._attention_matmul). SDPA keeps its running output and softmax statistics in bfloat16
@@ -158,19 +165,20 @@ class PrecisionConfig:
     32 runs the flat path with the in-kernel norm.
     """
 
-    residual_dtype: ttnn.DataType = ttnn.bfloat16
+    residual_dtype: ttnn.DataType = pick(ttnn.bfloat16, ttnn.float32)
     activation_dtype: ttnn.DataType = ttnn.bfloat16
     # Block-float projection weights; packer_l1_acc on for the projection matmuls (fp32 partials accumulate
     # in L1 across K blocks instead of reloading through dest).
-    weight_dtype: ttnn.DataType = ttnn.bfloat8_b
+    weight_dtype: ttnn.DataType = pick(ttnn.bfloat8_b, ttnn.bfloat16)
     norm_weight_dtype: ttnn.DataType = ttnn.float32
-    matmul_fidelity: ttnn.MathFidelity = ttnn.MathFidelity.LoFi
+    matmul_fidelity: ttnn.MathFidelity = pick(ttnn.MathFidelity.LoFi, ttnn.MathFidelity.HiFi4)
     sdpa_fidelity: ttnn.MathFidelity = ttnn.MathFidelity.HiFi4
     elementwise_fidelity: ttnn.MathFidelity = ttnn.MathFidelity.HiFi4
     # Long-context token chunking (TextModel.prepare_inputs default): GDN recurrence steps of this many
     # tokens (state + conv history carried) and MLP blocks of this many rows. Exact (see README).
     token_chunk: int | None = 16384
     gdn_chunk: int = 64
+    attention_impl: str = pick("fast", "matmul")
     attn_score_budget_bytes: int = 2 * 1024**3
     matmul_ckc: ttnn.WormholeComputeKernelConfig = field(init=False)
     sdpa_ckc: ttnn.WormholeComputeKernelConfig = field(init=False)

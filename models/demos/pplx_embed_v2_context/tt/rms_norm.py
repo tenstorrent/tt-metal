@@ -20,7 +20,12 @@ import ttnn
 from models.common.lazy_weight import LazyWeight
 from models.common.lightweightmodule import LightweightModule
 from models.demos.pplx_embed_v2_context.tt.config import PrecisionConfig
+from models.demos.pplx_embed_v2_context.tt.policy import pick
 from models.demos.pplx_embed_v2_context.tt.weights import norm_weight
+
+
+# add_forward fuses the residual add and the norm into one generic_op; the precise policy uses ttnn.add + ttnn.rms_norm.
+FUSED_ADD_NORM = pick(True, False)
 
 
 @dataclass
@@ -111,7 +116,7 @@ class RMSNorm(LightweightModule):
         """(y, n) = (a + b, rms_norm(a + b)); y in a's dtype (into a's buffer when y_inplace, else in
         y_memory_config, default a's), n in out_dtype in DRAM. Fused generic_op when possible."""
         self.load_device_weights()
-        if self.gamma_fused is None and self.config.gamma_src is not None:
+        if FUSED_ADD_NORM and self.gamma_fused is None and self.config.gamma_src is not None:
             from models.demos.pplx_embed_v2_context.tt import fused_norm
 
             self.gamma_fused = fused_norm.make_gamma(self.config.gamma_src, self.weight.device(), zero_centered=False)

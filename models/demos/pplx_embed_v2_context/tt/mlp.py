@@ -10,7 +10,8 @@ Token-wise: padded rows produce values that the caller ignores.
 
 gate and up are one tile-pair-interleaved [gate|up] weight (bfloat8_b); silu(gate) * up is fused into that matmul
 (tt/mm_row.py row_matmul with the SwiGLU epilogue, or ttnn.experimental.minimal_matmul(fuse_swiglu=True) for shapes
-the row matmul does not take). The intermediate h is bfloat8_b; the down projection is LoFi.
+the row matmul does not take). Fast policy: bfloat8_b weights and intermediate, LoFi gate/up and down projections
+(HiFi2 gate/up outside the LoFi layers).
 """
 
 from __future__ import annotations
@@ -26,13 +27,18 @@ from models.common.lightweightmodule import LightweightModule
 from models.demos.pplx_embed_v2_context.tt import mm_config as mc
 from models.demos.pplx_embed_v2_context.tt import mm_row
 from models.demos.pplx_embed_v2_context.tt.config import TILE, PrecisionConfig, TextConfig
+from models.demos.pplx_embed_v2_context.tt.policy import pick
 from models.demos.pplx_embed_v2_context.tt.weights import linear_weight, require
 
-WEIGHT_DTYPE = ttnn.bfloat8_b
-H_DTYPE = ttnn.bfloat8_b  # SwiGLU output (written by gate/up, read by down; 117 MB in bf16 per layer at 16k rows)
-GATE_UP_FIDELITY = "hifi2"
-GATE_UP_LOFI_LAYERS = range(12)  # gate/up run LoFi in these layers
-DOWN_FIDELITY = "lofi"
+# The fast policy is given first, the precise one (bf16 weights and intermediate, HiFi4, fp32 gate/up accumulation,
+# no add+norm prologue) second.
+WEIGHT_DTYPE = pick(ttnn.bfloat8_b, ttnn.bfloat16)
+H_DTYPE = pick(ttnn.bfloat8_b, ttnn.bfloat16)  # SwiGLU output (written by gate/up, read by down; 117 MB in bf16 per layer at 16k rows)
+GATE_UP_FIDELITY = pick("hifi2", "hifi4")
+GATE_UP_LOFI_LAYERS = pick(range(12), ())  # gate/up run LoFi in these layers
+DOWN_FIDELITY = pick("lofi", "hifi4")
+GATE_UP_FP32_ACC = pick(False, True)  # fp32 DST accumulation of the fused gate/up matmul
+ADDNORM = pick(True, False)  # add + RMSNorm in the SwiGLU row_matmul's prologue
 
 
 def _layer_of(prefix: str) -> int | None:
@@ -41,14 +47,20 @@ def _layer_of(prefix: str) -> int | None:
 
 
 def minimal_config(device, M: int, which: str, swiglu_fid: str | None = None):
-    """Tuned ttnn.experimental.minimal_matmul blocks for the bfloat8_b weights: swiglu (K 1024, N 7168) and down
-    (K 3584, N 1024). LoFi takes larger M blocks (8, 16, 4)."""
+    """Tuned ttnn.experimental.minimal_matmul blocks: swiglu (K 1024, N 7168) and down (K 3584, N 1024). LoFi takes
+    larger M blocks (8, 16, 4); small M (at most 4096 rows) takes a wider N block."""
     grid = device.compute_with_storage_grid_size()
     if which == "swiglu":
-        lofi = (swiglu_fid or GATE_UP_FIDELITY) == "lofi"
+        if (swiglu_fid or GATE_UP_FIDELITY) == "lofi":
+            mb, kb, nb, sh, sw = (4, 16, 8, 1, 2) if M <= 4096 else (8, 16, 4, 1, 4)
+        else:
+            mb, kb, nb, sh, sw = 4, 16, 4, 1, 4
+    elif WEIGHT_DTYPE == ttnn.bfloat16:
+        mb, kb, nb, sh, sw = 8, 8, 4, 4, 1
+    elif DOWN_FIDELITY == "lofi":
+        mb, kb, nb, sh, sw = 8, 16, 4, 1, 4
     else:
-        lofi = DOWN_FIDELITY == "lofi"
-    mb, kb, nb, sh, sw = (8, 16, 4, 1, 4) if lofi else ((4, 16, 4, 1, 4) if which == "swiglu" else (4, 8, 4, 1, 4))
+        mb, kb, nb, sh, sw = 4, 8, 4, 1, 4
     return ttnn.MinimalMatmulConfig(
         M_block_size=mb, K_block_size=kb, N_block_size=nb, subblock_h=sh, subblock_w=sw,
         compute_with_storage_grid_size=grid,
@@ -132,16 +144,16 @@ class MLP(LightweightModule):
         out_dtype = out_dtype or p.residual_dtype
         dev = x.device()
         M, H, I = x.shape[-2], self.config.hidden_size, self.config.intermediate_size
-        if mm_row.use_row(dev, M, H, 2 * I, x.dtype, self.w_gate_up.dtype, False, swiglu=True):
+        if mm_row.use_row(dev, M, H, 2 * I, x.dtype, self.w_gate_up.dtype, GATE_UP_FP32_ACC, swiglu=True):
             h = mm_row.row_matmul(x, self.w_gate_up, out_dtype=H_DTYPE, fidelity=self._gate_up_fid(),
-                                  fp32_acc=False, swiglu=True)
+                                  fp32_acc=GATE_UP_FP32_ACC, swiglu=True)
         else:
             h = ttnn.experimental.minimal_matmul(
                 x,
                 self.w_gate_up,
                 fuse_swiglu=True,
                 config=minimal_config(dev, M, "swiglu", self._gate_up_fid()),
-                compute_kernel_config=mc.ckc(self._gate_up_fid(), False, True),
+                compute_kernel_config=mc.ckc(self._gate_up_fid(), GATE_UP_FP32_ACC, True),
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 dtype=H_DTYPE,
             )
@@ -151,11 +163,11 @@ class MLP(LightweightModule):
 
     def can_addnorm(self, h: ttnn.Tensor, d: ttnn.Tensor, x_dtype) -> bool:
         """forward_addnorm possible (SwiGLU row_matmul with the add+RMSNorm prologue)."""
-        if self.config.precision is None:
+        if not ADDNORM or self.config.precision is None:
             return False
         self.load_device_weights()
         M, H, I = h.shape[-2], self.config.hidden_size, self.config.intermediate_size
-        return mm_row.use_norm(h.device(), M, H, 2 * I, x_dtype, self.w_gate_up.dtype, False, True, h, d)
+        return mm_row.use_norm(h.device(), M, H, 2 * I, x_dtype, self.w_gate_up.dtype, GATE_UP_FP32_ACC, True, h, d)
 
     def forward_addnorm(self, h: ttnn.Tensor, d: ttnn.Tensor, norm, x_dtype, yres: ttnn.Tensor,
                         out_dtype: ttnn.DataType | None = None) -> ttnn.Tensor:
@@ -168,7 +180,7 @@ class MLP(LightweightModule):
         M = h.shape[-2]
         gamma = norm.gamma_for_prologue(mm_row.NORM_GAMMA_DTYPE)
         hh = mm_row.row_matmul(None, self.w_gate_up, out_dtype=H_DTYPE, fidelity=self._gate_up_fid(),
-                               fp32_acc=False, swiglu=True,
+                               fp32_acc=GATE_UP_FP32_ACC, swiglu=True,
                                norm=dict(h=h, d=d, gamma=gamma, eps=norm.config.eps, x_dtype=x_dtype, yres=yres))
         out = self._down(hh, M, dev, out_dtype)
         ttnn.deallocate(hh)

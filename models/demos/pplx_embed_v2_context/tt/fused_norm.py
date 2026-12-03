@@ -21,6 +21,7 @@ from pathlib import Path
 import torch
 
 import ttnn
+from models.demos.pplx_embed_v2_context.tt.policy import pick
 
 TILE = 32
 KERNEL_DIR = Path(__file__).resolve().parent / "kernels" / "add_rms_norm"
@@ -78,8 +79,8 @@ def add_rms_norm(
     return _run(a, b, gamma, eps, norm_dtype, memory_config, y_inplace, y_memory_config)
 
 
-# HiFi2 and 32-tile output CBs (the output CB depth lets compute run ahead of the writer)
-FIDELITY = ttnn.MathFidelity.HiFi2
+# HiFi2 (HiFi4 under the precise policy) and 32-tile output CBs (the output CB depth lets compute run ahead of the writer)
+FIDELITY = pick(ttnn.MathFidelity.HiFi2, ttnn.MathFidelity.HiFi4)
 READ_BLK = 8  # tiles per read chunk when fused
 WRITE_BLK = 4  # tiles per writer flush
 OUT_DEPTH = 32  # output CB tiles
@@ -143,7 +144,8 @@ def _run(a, b, gamma, eps, norm_dtype, memory_config, y_inplace, y_memory_config
         kernel_source=str(KERNEL_DIR / "reader.cpp"),
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
         core_ranges=all_cores,
-        compile_time_args=[wt, blk, int(fuse_add), rblk, *_accessor(a), *_accessor(b_t), *_accessor(gamma)],
+        compile_time_args=[wt, blk, int(fuse_add), rblk, *_accessor(a), *_accessor(b_t), *_accessor(gamma),
+                           int(gamma.dtype == ttnn.float32 and tuple(gamma.padded_shape)[-2] == TILE)],
         runtime_args=[((c.x, c.y), [a_addr, b_addr, cnt, start, g_addr]) for c, cnt, start in work],
         config=ttnn.ReaderConfigDescriptor(),
     )

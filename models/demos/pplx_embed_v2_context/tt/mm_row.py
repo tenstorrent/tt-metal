@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Row-owning matmul, one ttnn.generic_op. Kernels: tt/kernels/mm_row/.
+"""Row-owning matmul, one ttnn.generic_op . Kernels: tt/kernels/mm_row/.
 
     y = row_matmul(x, w, out_dtype=ttnn.bfloat8_b, fidelity="lofi", fp32_acc=False, swiglu=True)
 
@@ -19,6 +19,7 @@ import struct
 from pathlib import Path
 
 import ttnn
+from models.demos.pplx_embed_v2_context.tt.policy import pick
 
 TILE = 32
 KDIR = Path(__file__).resolve().parent / "kernels" / "mm_row"
@@ -53,9 +54,8 @@ def _acc(t):
     return list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
 
 
-SENDERS = 1  # weight-panel sender cores (each reads + multicasts Kt / S panel rows)
 SLOTS = 2  # weight panel slots per core (pipeline depth)
-# wide non-SwiGLU outputs (GDN qkv, N = 6144, write-bound) take a 3rd slot
+# wide non-SwiGLU outputs (GDN qkv, N = 6144, bf16 out: write-bound) take a 3rd slot
 SLOTS_WIDE_NT = 192
 
 
@@ -63,12 +63,11 @@ def _slots(Nt, swiglu):
     return 3 if not swiglu and Nt >= SLOTS_WIDE_NT else SLOTS
 
 
-# NORM prologue (residual add + RMSNorm inside the matmul, see row_matmul(norm=...)): CB bytes on top of the matmul's
-# (h / d chunks, y out, y row Kt, y^2 row Kt, gamma Kt, rstd + scaler). gamma is rounded to bf16 on the host (cheaper
-# than fp32 gamma, same accuracy); h / d CBs hold 2 chunks of rblk tiles.
+# Prologue (residual add + RMSNorm inside the matmul, see row_matmul(norm=...)): CB bytes on top of the matmul's
+# (h / d chunks 2 x rblk, y out 2 x rblk, y row Kt, y^2 row Kt, gamma Kt, rstd + scaler)
 NORM_GAMMA_DTYPE = ttnn.bfloat16
 NORM_RBLK = 4
-NORM_AB_DEPTH = 2
+NORM_AB_DEPTH = 2  # h / d CBs: chunks of rblk tiles
 
 
 def norm_cb_bytes(Kt, h_dtype=ttnn.bfloat16, d_dtype=ttnn.bfloat16, g_dtype=None):
@@ -83,8 +82,8 @@ def plan(device, M, K, N, x_dtype, w_dtype, fp32_acc, swiglu, pw=None, norm=Fals
     g = _grid(device)
     G = g.x * g.y
     Mt, Kt, Nt = math.ceil(M / TILE), math.ceil(K / TILE), math.ceil(N / TILE)
-    rmax = Mt // G + 2  # conservative x CB size (the exact size with the prologue)
-    if norm:
+    rmax = Mt // G + 2  # x CB rows: the busiest core's rows plus margin
+    if norm:  # the exact x CB size
         rmax = Mt // G + (1 if Mt % G else 0)
     max_pw = 4 if fp32_acc else 8
     cands = [pw] if pw else [p for p in (8, 4, 2, 1) if p <= max_pw]
@@ -95,34 +94,52 @@ def plan(device, M, K, N, x_dtype, w_dtype, fp32_acc, swiglu, pw=None, norm=Fals
         cb = (rmax * Kt * _tb(x_dtype) + _slots(Nt, swiglu) * Kt * p * _tb(w_dtype)
               + _out_depth(swiglu, norm) * rt * p * 2048)
         if norm:
-            cb += norm_cb_bytes(Kt) + (0 if fp32_acc else 4096)  # fp32 row-sum accumulator tile
+            cb += norm_cb_bytes(Kt) + (0 if fp32_acc else 4096)  # fp32 row-sum tile of the bf16-DEST reduce
         if cb <= CB_BUDGET:
             return p, rmax, cb, rt
     return None
 
 
-
 # Routing (tt/mm_config.py, tt/mlp.py, tt/attention.py): the row-owning matmul for K <= ROW_MAX_K at >= ROW_MIN_RPC
 # tile rows per core (M = 16384 = 4.3 rows/core on 12x10); below that the single weight stream (~15 GB/s) loses to
 # minimal_matmul. K = 2048 / 3584 (o / out / down) lose: every core reads all its x rows before its first full-K panel.
+# Row-owning matmul is off on the precise path.
+ROW_ENABLED = pick(True, False)
 ROW_MAX_K = 1024
-ROW_GATE = True  # attention gate projection on row_matmul (tt/attention.py)
 ROW_MIN_RPC = 4
-NORM_FID = "hifi2"  # fidelity of the prologue's multiplies
-NORM_MAX_M = 16384  # larger row counts take the separate add + norm program (prologue hung at 32768 rows)
 
 
 def _out_depth(swiglu, norm=False):
-    # output CB = depth * rt * pwo tiles: deeper lets the matmul run ahead of the (write-bound) writer; SwiGLU is
-    # compute-bound (2), the prologue's CBs leave room for 12
+    # output CB = depth * rt * pwo tiles; deeper lets the matmul run ahead of the (write-bound) writer. The add+norm
+    # prologue uses 12: 16 leaves no room for its CBs.
     return 2 if swiglu else (12 if norm else 16)
+
+
+# Prologue limits: shapes outside the stressed row counts keep the separate add+norm program.
+NORM_MAX_M = 16384
+NORM_MAX_RPC = 5  # tile rows per core
+NORM_FID = pick("hifi2", "hifi4")  # the norm's multiply fidelity
+
+
+def _grow0(norm) -> int:
+    """Bytes per datum of the gamma ([32, K], equal rows) read as 64 B per face + local replication, else 0."""
+    if norm is None:
+        return 0
+    gm = norm["gamma"]
+    if tuple(gm.padded_shape)[-2] != TILE or gm.layout != ttnn.TILE_LAYOUT:
+        return 0
+    return {ttnn.bfloat16: 2, ttnn.float32: 4}.get(gm.dtype, 0)
 
 
 def use_norm(device, M, K, N, x_dtype, w_dtype, fp32_acc, swiglu, h, d) -> bool:
     """row_matmul(norm=...) possible: whole tile rows, bf16 h and d of shape [.., M, K] (TILE)."""
-    if M > NORM_MAX_M:
+    if not ROW_ENABLED:
         return False
-    if swiglu and fp32_acc:  # SwiGLU + prologue with fp32 DEST is refused (hung once)
+    if M > NORM_MAX_M:
+        # the prologue hung at 32768 rows; only the stressed row counts take it
+        return False
+    if swiglu and fp32_acc:
+        # SwiGLU + prologue with fp32 DEST hung once at 32768 rows
         return False
     if h.dtype != ttnn.bfloat16 or d.dtype != ttnn.bfloat16 or h.layout != ttnn.TILE_LAYOUT or d.layout != ttnn.TILE_LAYOUT:
         return False
@@ -130,6 +147,10 @@ def use_norm(device, M, K, N, x_dtype, w_dtype, fp32_acc, swiglu, h, d) -> bool:
         return False
     g = _grid(device)
     if math.ceil(M / TILE) < ROW_MIN_RPC * g.x * g.y or N % TILE:
+        return False
+    if math.ceil(math.ceil(M / TILE) / (g.x * g.y)) > NORM_MAX_RPC:
+        # a stray write appeared at 10 tile rows per core (11x10); the stressed row counts give <= 5 per core on
+        # 11x10 / 12x10, so the guard is grid-relative
         return False
     pn = plan(device, M, K, N, x_dtype, w_dtype, fp32_acc, swiglu, norm=True)
     p0 = plan(device, M, K, N, x_dtype, w_dtype, fp32_acc, swiglu)
@@ -149,7 +170,7 @@ def use_dual_norm(device, M, K, N1, N2, x_dtype, w_dtype, fp32_acc, h, d, fideli
 
 
 def use_row(device, M, K, N, x_dtype, w_dtype, fp32_acc, swiglu=False, fidelity=None) -> bool:
-    if K > ROW_MAX_K or K % TILE or N % TILE:
+    if not ROW_ENABLED or K > ROW_MAX_K or K % TILE or N % TILE:
         return False
     g = _grid(device)
     if math.ceil(M / TILE) < ROW_MIN_RPC * g.x * g.y:
@@ -205,7 +226,7 @@ def row_matmul(x, w, *, out_dtype=ttnn.bfloat16, fidelity="lofi", fp32_acc=True,
         raise ValueError(f"row_matmul: no plan for M={M} K={K} N={N} N2={N2}")
     pw, _, _, rt = pl
     slots = _slots(Nt + Nt2, swiglu)
-    S = next(v for v in (SENDERS, 4, 2, 1) if Kt % v == 0)
+    S = 1  # weight-panel sender cores
     n_panels = (Nt + Nt2) // pw
     P1 = Nt // pw
     pwo = pw // 2 if swiglu else pw
@@ -223,7 +244,6 @@ def row_matmul(x, w, *, out_dtype=ttnn.bfloat16, fidelity="lofi", fp32_acc=True,
         out_shape2[-1] = N2
         y2 = ttnn.allocate_tensor_on_device(ttnn.Shape(out_shape2), out_dtype, ttnn.TILE_LAYOUT, device,
                                             memory_config or ttnn.DRAM_MEMORY_CONFIG)
-    base, extra = divmod(Mt, G)
     lo = device.worker_core_from_logical_core(ttnn.CoreCoord(0, 0))
     hi = device.worker_core_from_logical_core(ttnn.CoreCoord(g.x - 1, g.y - 1))
     sender_cores = list(ttnn.corerange_to_cores(cores, row_wise=True))[:S]
@@ -244,14 +264,14 @@ def row_matmul(x, w, *, out_dtype=ttnn.bfloat16, fidelity="lofi", fp32_acc=True,
     else:
         norm_rt, norm_acc = [], [v for _ in range(4) for v in _acc(y)]
     rd_acc_n = len(norm_acc) - len(_acc(norm["yres"] if norm is not None else y))  # h, d, gamma accessors
+    base, extra = divmod(Mt, G)
     row = 0
     for i, c in enumerate(ttnn.corerange_to_cores(cores, row_wise=True)):
         n = base + (1 if i < extra else 0)
         me = i if i < S else S
-        rect = [lo.x, lo.y, hi.x, hi.y]
-        rd_rt.append(((c.x, c.y), [x.buffer_address(), w.buffer_address(), row, n, me, *rect,
-                                   (w2 if dual else w).buffer_address(), *snd_rt,
-                                   *norm_rt[:3], *([mask.buffer_address()] if mask is not None else [])]))
+        rd_rt.append(((c.x, c.y), [x.buffer_address(), w.buffer_address(), row, n, me, lo.x, lo.y, hi.x, hi.y,
+                                   (w2 if dual else w).buffer_address(), *snd_rt, *norm_rt[:3],
+                                   *([mask.buffer_address()] if mask is not None else [])]))
         wr_rt.append(((c.x, c.y), [y.buffer_address(), row, n, (y2 if dual else y).buffer_address(), *norm_rt,
                                    *([n_out.buffer_address()] if n_out is not None else [])]))
         cp_rt.append(((c.x, c.y), [n]))
@@ -260,17 +280,18 @@ def row_matmul(x, w, *, out_dtype=ttnn.bfloat16, fidelity="lofi", fp32_acc=True,
     kernels = [
         ttnn.KernelDescriptor(kernel_source=str(KDIR / "reader.cpp"),
                               source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=cores,
-                              compile_time_args=[Kt, Nt, pw, n_panels, G, S, P1 if dual else n_panels, Nt2,
-                                                 int(norm is not None), *_acc(x), *_acc(w),
+                              compile_time_args=[Kt, Nt, pw, n_panels, G, S, slots,
+                                                 P1 if dual else n_panels, Nt2, int(norm is not None),
+                                                 *_acc(x), *_acc(w),
                                                  *_acc(w2 if dual else w), min(NORM_RBLK, Kt), *norm_acc[:rd_acc_n],
-                                                 *_acc(mask if mask is not None else y), int(mask is not None)],
+                                                 *_acc(mask if mask is not None else y), int(mask is not None),
+                                                 _grow0(norm)],
                               runtime_args=rd_rt,
                               config=ttnn.ReaderConfigDescriptor()),
         ttnn.KernelDescriptor(kernel_source=str(KDIR / "writer.cpp"),
                               source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=cores,
                               compile_time_args=[Nto, pwo, n_panels, P1 if dual else n_panels, Nt2,
-                                                 int(norm is not None)
-                                                 | (4 if norm is not None and norm.get("n_out") is not None else 0),
+                                                 int(norm is not None) | (4 if norm is not None and norm.get("n_out") is not None else 0),
                                                  Kt, min(NORM_RBLK, Kt),
                                                  *_acc(y), *_acc(y2 if dual else y), *norm_acc, *_acc(n_out or y)],
                               runtime_args=wr_rt,
@@ -304,9 +325,11 @@ def row_matmul(x, w, *, out_dtype=ttnn.bfloat16, fidelity="lofi", fp32_acc=True,
         ttnn.generic_op([x, w, w2, y2, y], ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems))
         return y, y2
     if norm is not None:
-        io = [norm["h"], norm["d"], norm["gamma"], w] + ([] if norm["yres"] is norm["h"] else [norm["yres"]]) + (
-            [n_out] if n_out is not None else []) + ([mask] if mask is not None else []) + [y]
+        io = [norm["h"], norm["d"], norm["gamma"], w] + ([w2] if dual else []) + (
+            [] if norm["yres"] is norm["h"] else [norm["yres"]]) + ([n_out] if n_out is not None else []) + (
+            [mask] if mask is not None else []) + (
+            [y2] if dual else []) + [y]
         ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems))
-        return y
+        return (y, y2) if dual else y
     ttnn.generic_op([x, w, y], ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems))
     return y

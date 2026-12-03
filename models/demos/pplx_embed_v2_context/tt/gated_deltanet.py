@@ -53,6 +53,7 @@ from models.demos.pplx_embed_v2_context.tt.gdn.gated_norm import GatedNorm
 from models.demos.pplx_embed_v2_context.tt.gdn.gates import GdnGates
 from models.demos.pplx_embed_v2_context.tt import mm_config as mc
 from models.demos.pplx_embed_v2_context.tt.config import PrecisionConfig, TextConfig
+from models.demos.pplx_embed_v2_context.tt.policy import PRECISE
 from models.demos.pplx_embed_v2_context.tt.rms_norm import RMSNorm
 from models.demos.pplx_embed_v2_context.tt.weights import linear_weight, require, row_vector
 
@@ -65,22 +66,24 @@ V2_WAVE_HEADS = 32
 _PRIM = ttnn._ttnn.operations.transformer
 
 # Recurrence row folding: f consecutive rows run as one sequence of f*S tokens (g = -20 at each sequence's first token,
-# set by the gates kernel, resets the state there), f = the largest divisor of B with f*S <= V2_FOLD_LEN: fewer, longer
-# heads fill chunk_gated_delta_rule's producer/receiver pipelines better.
+# set by the gates kernel, resets the state there): fewer, longer heads fill chunk_gated_delta_rule's producer/receiver
+# pipelines better. f = the smallest fold with f*S <= V2_FOLD_LEN whose recurrence still fits one wave of the
+# recurrence port ((B / f) * HV <= V2_FOLD_HEADS heads), else the largest fold with f*S <= V2_FOLD_LEN.
 V2_FOLD_LEN = 8192
+V2_FOLD_HEADS = 32
 
 
-def gdn_fold(b: int, s: int) -> int:
+def gdn_fold(b: int, s: int, hv: int = 16) -> int:
     if s >= V2_FOLD_LEN:
         return 1
-    return max(f for f in range(1, b + 1) if b % f == 0 and f * s <= V2_FOLD_LEN)
+    fits = [f for f in range(1, b + 1) if b % f == 0 and f * s <= V2_FOLD_LEN]
+    one_wave = [f for f in fits if (b // f) * hv <= V2_FOLD_HEADS]
+    return min(one_wave) if one_wave else max(fits)
 
 
-def _proj_fid(name, p, hifi2_names=()):
-    """Projection fidelity: the policy's (p.matmul_fidelity), except names in hifi2_names (per-layer policy, set by
-    DecoderLayer) and the out projection, which are at least HiFi2: it writes straight into the residual stream."""
-    if name in hifi2_names:
-        return ttnn.MathFidelity.HiFi2
+def _proj_fid(name, p):
+    """Projection fidelity: the policy's (p.matmul_fidelity), except the out projection, which is at least HiFi2:
+    it writes straight into the residual stream."""
     if name == "out" and p.matmul_fidelity == ttnn.MathFidelity.LoFi:
         return ttnn.MathFidelity.HiFi2
     return p.matmul_fidelity
@@ -224,14 +227,18 @@ class GatedDeltaNet(LightweightModule):
             dev = self.neg_exp_a.device()
             self.const_tiles = gdn_const_tiles(dev, self.chunk)
             self.const_tiles32 = self.const_tiles if self.chunk == 32 else gdn_const_tiles(dev, 32)
+            # fused-path ops; the precise policy runs the reference path only
+            fused = not PRECISE
             self.gnorm = (
-                GatedNorm(dev, c.norm_w_torch, c.norm_eps, c.num_v_heads) if c.norm_w_torch is not None else None
+                GatedNorm(dev, c.norm_w_torch, c.norm_eps, c.num_v_heads)
+                if fused and c.norm_w_torch is not None
+                else None
             )
-            self.gates = GdnGates(dev, *c.gates_torch, c.num_v_heads) if c.gates_torch is not None else None
+            self.gates = GdnGates(dev, *c.gates_torch, c.num_v_heads) if fused and c.gates_torch is not None else None
             self.conv2 = (
                 GdnConv2(dev, c.conv_w_torch, c.num_k_heads, c.head_k_dim, c.head_k_dim**-0.5)
-                if c.conv_w_torch is not None and c.num_k_heads == c.num_v_heads and c.head_k_dim == c.head_v_dim == 128
-                and c.conv_kernel == 4
+                if fused and c.conv_w_torch is not None and c.num_k_heads == c.num_v_heads
+                and c.head_k_dim == c.head_v_dim == 128 and c.conv_kernel == 4
                 else None
             )
             self.rec = GdnRec(dev) if self.conv2 is not None else None
@@ -284,8 +291,8 @@ class GatedDeltaNet(LightweightModule):
         p = self.config.precision
         if not (token_chunk is None or token_chunk >= s) or not self._fused_ok(x_dtype, s):
             return None
-        fq = _proj_fid("qkv", p, getattr(self, "proj_hifi2", ()))
-        fz = _proj_fid("z", p, getattr(self, "proj_hifi2", ()))
+        fq = _proj_fid("qkv", p)
+        fz = _proj_fid("z", p)
         if fq != fz or self.w_z_only.dtype != self.w_qkv_only.dtype:
             return None
         return dict(w=self.w_qkv_only, w2=self.w_z_only, out_dtype=ttnn.bfloat8_b, fidelity=fq)
@@ -357,9 +364,9 @@ class GatedDeltaNet(LightweightModule):
         s = n // b
         # the padded rows of x are zeroed in x itself (only row tiles with padding are rewritten); x is the decoder's
         # normed input, deallocated right after the mixer (tt/decoder_layer.py), so nobody else reads it
-        fold = gdn_fold(b, s)
+        fold = gdn_fold(b, s, self.config.num_v_heads)
         beta, g, _ = self.gates(x, b, s, token_mask, inplace=True, fold=fold)
-        fq, fz = _proj_fid("qkv", p, getattr(self, "proj_hifi2", ())), _proj_fid("z", p, getattr(self, "proj_hifi2", ()))
+        fq, fz = _proj_fid("qkv", p), _proj_fid("z", p)
         if pre is not None:
             # qkv, z already computed by DUAL with the add+norm prologue (tt/decoder_layer.py); x here is that op's
             # normed (and pad-masked) output, read only by the gates kernel

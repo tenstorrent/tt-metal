@@ -7,7 +7,8 @@
 //
 // Adapted from models/experimental/chronos_forecast/ops/add_rms_norm: also reads the
 // gamma row (Wt tiles, rows replicated) once.
-// Compile-time args: Wt, blk, fuse_add, TensorAccessorArgs(a), TensorAccessorArgs(b), TensorAccessorArgs(gamma)
+// Compile-time args: Wt, blk, fuse_add, rblk, TensorAccessorArgs(a), TensorAccessorArgs(b), TensorAccessorArgs(gamma),
+//                    gamma_row0 (fp32 gamma with equal rows: read row 0 only, replicate in L1)
 // Runtime args: a_addr, b_addr, num_rows, start_row, gamma_addr
 
 #include <stdint.h>
@@ -32,6 +33,7 @@ void kernel_main() {
     constexpr auto a_args = TensorAccessorArgs<4>();
     constexpr auto b_args = TensorAccessorArgs<a_args.next_compile_time_args_offset()>();
     constexpr auto g_args = TensorAccessorArgs<b_args.next_compile_time_args_offset()>();
+    constexpr bool gamma_row0 = get_compile_time_arg_val(g_args.next_compile_time_args_offset()) != 0;
     constexpr uint32_t gamma_cb_id = tt::CBIndex::c_3;
 
     constexpr uint32_t a_cb_id = tt::CBIndex::c_0;
@@ -64,10 +66,39 @@ void kernel_main() {
     const uint32_t g_tile_bytes = get_tile_size(gamma_cb_id);
     const auto g = TensorAccessor(g_args, gamma_addr);
     cb_gamma.reserve_back(Wt);
-    for (uint32_t j = 0; j < Wt; ++j) {
-        noc.async_read(g, cb_gamma, g_tile_bytes, {.page_id = j}, {.offset_bytes = j * g_tile_bytes});
+    if constexpr (gamma_row0) {
+        // gamma is [32, W] fp32 with all 32 rows equal. Reading all Wt full tiles on every core makes the op
+        // DRAM-bound at small row counts, so read only row 0 of faces 0 / 1 of each tile (2 x 64 B: the W values)
+        // and replicate it locally (L1 -> L1 NOC copies): rows [0, r) -> [r, 2r) within faces 0 / 1 for
+        // r = 1, 2, 4, 8, then faces 0 / 1 -> 2 / 3. The CB holds the same bytes as the full read.
+        constexpr uint32_t ROW = 64;     // one fp32 face row: 16 x 4 B
+        constexpr uint32_t FACE = 1024;  // one fp32 face: 16 x 16 x 4 B
+        const uint32_t gbase = cb_gamma.get_write_ptr();
+        for (uint32_t j = 0; j < Wt; ++j) {
+            const uint32_t dst = gbase + j * g_tile_bytes;
+            noc_async_read(g.get_noc_addr(j, 0), dst, ROW);
+            noc_async_read(g.get_noc_addr(j, FACE), dst + FACE, ROW);
+        }
+        noc_async_read_barrier();
+        for (uint32_t r = 1; r < 16; r <<= 1) {
+            for (uint32_t j = 0; j < Wt; ++j) {
+                const uint32_t t = gbase + j * g_tile_bytes;
+                noc_async_read(get_noc_addr(t), t + r * ROW, r * ROW);
+                noc_async_read(get_noc_addr(t + FACE), t + FACE + r * ROW, r * ROW);
+            }
+            noc_async_read_barrier();
+        }
+        for (uint32_t j = 0; j < Wt; ++j) {
+            const uint32_t t = gbase + j * g_tile_bytes;
+            noc_async_read(get_noc_addr(t), t + 2 * FACE, 2 * FACE);
+        }
+        noc_async_read_barrier();
+    } else {
+        for (uint32_t j = 0; j < Wt; ++j) {
+            noc.async_read(g, cb_gamma, g_tile_bytes, {.page_id = j}, {.offset_bytes = j * g_tile_bytes});
+        }
+        noc.async_read_barrier();
     }
-    noc.async_read_barrier();
     cb_gamma.push_back(Wt);
 
     // Chunks of rblk tiles of a (and b) per barrier (CBs hold 2 chunks: the next chunk streams in while compute

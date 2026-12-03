@@ -8,7 +8,7 @@
 // panels (Kt x pw tiles) that the sender core reads once and multicasts to all cores.
 // Added: the reduce scaler tile, the q/k norm gammas (Dt fp32 tiles each) and the owned rows' cos / signed sin tiles
 // (resident, Dt per row) for the norm + RoPE epilogue.
-// CTAs: Kt, Nt, pw, n_panels, num_cores, Dt, TensorAccessorArgs x, w, cos, sin, gq, gk
+// CTAs: Kt, Nt, pw, n_panels, num_cores, Dt, TensorAccessorArgs x, w, cos, sin, gq, gk, GROW0
 // RTAs: x, w, cos, sin, gq, gk addrs, row0, nrows, is_sender, sender_x, sender_y, mc_x0, mc_y0, mc_x1, mc_y1
 
 #include <stdint.h>
@@ -49,6 +49,9 @@ void kernel_main() {
     constexpr auto s_args = TensorAccessorArgs<c_args.next_compile_time_args_offset()>();
     constexpr auto gq_args = TensorAccessorArgs<s_args.next_compile_time_args_offset()>();
     constexpr auto gk_args = TensorAccessorArgs<gq_args.next_compile_time_args_offset()>();
+    // fp32 gammas [32, D] with equal rows -> read row 0 of faces 0 / 1 and replicate locally (no 2 x Dt full
+    // tiles per core from DRAM; bit-identical)
+    constexpr bool GROW0 = get_compile_time_arg_val(gk_args.next_compile_time_args_offset()) != 0;
     constexpr uint32_t PT = Kt * pw;
 
     Noc noc;
@@ -127,9 +130,34 @@ void kernel_main() {
         if (p == 0) {
             cb_gq.reserve_back(Dt);
             cb_gk.reserve_back(Dt);
-            for (uint32_t j = 0; j < Dt; ++j) {
-                noc.async_read(gqa, cb_gq, gbytes, {.page_id = j}, {.offset_bytes = j * gbytes});
-                noc.async_read(gka, cb_gk, gbytes, {.page_id = j}, {.offset_bytes = j * gbytes});
+            if constexpr (GROW0) {
+                constexpr uint32_t ROW = 64, FACE = 1024;  // fp32 face row / face
+                const uint32_t bq = cb_gq.get_write_ptr(), bk = cb_gk.get_write_ptr();
+                for (uint32_t j = 0; j < Dt; ++j) {
+                    noc_async_read(gqa.get_noc_addr(j, 0), bq + j * gbytes, ROW);
+                    noc_async_read(gqa.get_noc_addr(j, FACE), bq + j * gbytes + FACE, ROW);
+                    noc_async_read(gka.get_noc_addr(j, 0), bk + j * gbytes, ROW);
+                    noc_async_read(gka.get_noc_addr(j, FACE), bk + j * gbytes + FACE, ROW);
+                }
+                noc_async_read_barrier();
+                for (uint32_t r = 1; r < 16; r <<= 1) {
+                    for (uint32_t j = 0; j < 2 * Dt; ++j) {
+                        const uint32_t t = (j < Dt ? bq : bk) + (j % Dt) * gbytes;
+                        noc_async_read(get_noc_addr(t), t + r * ROW, r * ROW);
+                        noc_async_read(get_noc_addr(t + FACE), t + FACE + r * ROW, r * ROW);
+                    }
+                    noc_async_read_barrier();
+                }
+                for (uint32_t j = 0; j < 2 * Dt; ++j) {
+                    const uint32_t t = (j < Dt ? bq : bk) + (j % Dt) * gbytes;
+                    noc_async_read(get_noc_addr(t), t + 2 * FACE, 2 * FACE);
+                }
+                // (the barrier below also covers these)
+            } else {
+                for (uint32_t j = 0; j < Dt; ++j) {
+                    noc.async_read(gqa, cb_gq, gbytes, {.page_id = j}, {.offset_bytes = j * gbytes});
+                    noc.async_read(gka, cb_gk, gbytes, {.page_id = j}, {.offset_bytes = j * gbytes});
+                }
             }
             if (nrows > 0) {
                 cb_cos.reserve_back(nrows * Dt);

@@ -22,7 +22,7 @@ import ttnn
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 TILE = 32
 TB = {ttnn.bfloat16: 2048, ttnn.float32: 4096, ttnn.bfloat8_b: 1088}
-FID = ttnn.MathFidelity.HiFi4  # HiFi2 drops the per-chunk cosine of very short rows below 0.99
+FID = ttnn.MathFidelity.HiFi3  # HiFi2 drops the per-chunk cosine of very short rows below 0.99
 
 
 class GatedNorm:

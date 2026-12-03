@@ -4,9 +4,9 @@
 // Row-owning matmul, output writer (RISCV_1, NOC_1): for each weight panel and each owned row, pwo output tiles
 // (pwo = pw, or pw / 2 with the SwiGLU epilogue) at columns p * pwo ...
 // DUAL: panels p >= P1 go to y2 (Nto2 tiles wide) at column (p - P1) * pwo; P1 = n_panels and y2 = y otherwise.
-// CTAs: Nto (output width in tiles), pwo, n_panels, P1, Nto2, flags (bit0 NORM, bit2 NOUT), Kt, rblk,
-//       TensorAccessorArgs(y), (y2), (h), (d), (g), (yres), (n_out)
-// RTAs: y_addr, row0, nrows, y2_addr, then with NORM: h, d, gamma, yres [, n_out] addresses
+// CTAs: Nto (output width in tiles), pwo, n_panels, P1, Nto2, flags (1 = NORM, 4 = NOUT), Kt, rblk,
+//       TensorAccessorArgs(y), (y2), (h), (d), (gamma), (yres), (n_out)
+// RTAs: y_addr, row0, nrows, y2_addr, then NORM: h, d, gamma, yres, n_out addresses
 // NORM (add+RMSNorm prologue): before the outputs, the sums y (c_17, chunks of rblk tiles) of every owned row are
 // written to yres (= h for the in-place residual update: every core reads its own rows (reader) before the compute
 // produces their sums).
@@ -27,6 +27,7 @@ void kernel_main() {
     constexpr uint32_t P1 = get_compile_time_arg_val(3);
     constexpr uint32_t Nto2 = get_compile_time_arg_val(4);
     constexpr bool NORM = (get_compile_time_arg_val(5) & 1) != 0;
+    constexpr bool NOUT = (get_compile_time_arg_val(5) & 4) != 0;
     constexpr uint32_t Kt = get_compile_time_arg_val(6);
     constexpr uint32_t rblk = get_compile_time_arg_val(7);
     constexpr auto y_args = TensorAccessorArgs<8>();
@@ -48,9 +49,9 @@ void kernel_main() {
             noc.async_write(cb_y, ya2, yb, {.offset_bytes = off}, {.page_id = grow * Nto2 + (p - P1) * pwo + c});
         }
     };
-    auto write_row = [&](uint32_t grow, uint32_t p) {
+    auto write_row = [&](uint32_t grow, uint32_t p, uint32_t c0, uint32_t c1) {
         // one tile at a time (the compute pushes single tiles; see compute.cpp)
-        for (uint32_t c = 0; c < pwo; ++c) {
+        for (uint32_t c = c0; c < c1; ++c) {
             cb_y.wait_front(1);
             put(grow, p, c, 0);
             noc.async_writes_flushed();
@@ -64,8 +65,7 @@ void kernel_main() {
         const auto ra = TensorAccessor(r_args, get_arg_val<uint32_t>(7));
         constexpr uint32_t CPR = Kt / rblk;  // chunks per row
         // NOUT: after each row's sums, that row of the normed x (resident x CB c_0, never popped: read in place) is
-        // written to n_out (RTA [8]) for other consumers of the normed input (GDN gates)
-        constexpr bool NOUT = (get_compile_time_arg_val(5) & 4) != 0;
+        // written to n_out for other consumers of the normed input (GDN gates)
         CircularBuffer cb_xr(tt::CBIndex::c_0);
         const uint32_t xb = get_tile_size(tt::CBIndex::c_0);
         const auto na = TensorAccessor(n_args, NOUT ? get_arg_val<uint32_t>(8) : 0);
@@ -90,7 +90,7 @@ void kernel_main() {
     }
     for (uint32_t p = 0; p < n_panels; ++p) {
         for (uint32_t r = 0; r < nrows; ++r) {
-            write_row(row0 + r, p);
+            write_row(row0 + r, p, 0, pwo);
         }
     }
     noc.async_write_barrier();

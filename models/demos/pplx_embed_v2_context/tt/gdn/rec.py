@@ -38,7 +38,7 @@ class GdnRec:
         g = device.compute_with_storage_grid_size()
         self.gx, self.gy = g.x, g.y
         self._plans = {}
-        self.prep_fid = ttnn.MathFidelity.HiFi4  # producers' prep
+        self.prep_fid = ttnn.MathFidelity.HiFi3  # producers' prep
         self.scan_fid = ttnn.MathFidelity.HiFi3  # receivers' scan
 
     def fits(self, BH, NC, Vt=4):

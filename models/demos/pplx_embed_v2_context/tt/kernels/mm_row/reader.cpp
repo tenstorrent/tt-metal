@@ -11,10 +11,11 @@
 // it; semaphore 0 on a sender counts the other cores' "slot free" increments, semaphore 1 + s is "slice s valid".
 // DUAL (two weights, two outputs: GDN qkv + z over the same x): panels p < P1 come from w (Nt wide), the rest from
 // w2 (Nt2 wide); P1 = n_panels and w2 = w otherwise.
-// CTAs: Kt, Nt (w width in tiles), pw, n_panels, num_cores, S, P1, Nt2, NORM, TensorAccessorArgs(x), (w), (w2).
-//       NORM: no x reads (the reader streams h + d and the compute normalizes into the x CB).
+// NORM: no x reads (the reader streams h + d and the compute normalizes them into the x CB).
+// CTAs: Kt, Nt (w width in tiles), pw, n_panels, num_cores, S, P1, Nt2, NORM, TensorAccessorArgs(x), (w), (w2);
+//       then rblk, TensorAccessorArgs(h), (d), (gamma), (mask), MASK, GROW0
 // RTAs: x_addr, w_addr, row0, nrows, my_sender (S = not a sender), mc_x0, mc_y0, mc_x1, mc_y1 (NOC_0 coords),
-//       w2_addr, sender NOC coords x0, y0, ..., x_{S-1}, y_{S-1}, then with NORM: h, d, gamma[, mask] addresses
+//       w2_addr, sender NOC coords x0, y0, ..., x_{S-1}, y_{S-1}, then NORM: h, d, gamma, mask addresses
 #include <stdint.h>
 
 #include "api/dataflow/dataflow_api.h"
@@ -39,13 +40,13 @@ void kernel_main() {
     constexpr uint32_t n_panels = get_compile_time_arg_val(3);
     constexpr uint32_t num_cores = get_compile_time_arg_val(4);
     constexpr uint32_t S = get_compile_time_arg_val(5);
-    constexpr uint32_t P1 = get_compile_time_arg_val(6);
-    constexpr uint32_t Nt2 = get_compile_time_arg_val(7);
-    constexpr bool NORM = get_compile_time_arg_val(8) != 0;  // x comes from the compute's add+norm prologue
-    constexpr auto x_args = TensorAccessorArgs<9>();
+    constexpr uint32_t SLOTS = get_compile_time_arg_val(6);
+    constexpr uint32_t P1 = get_compile_time_arg_val(7);
+    constexpr uint32_t Nt2 = get_compile_time_arg_val(8);
+    constexpr bool NORM = get_compile_time_arg_val(9) != 0;  // x comes from the compute's add+norm prologue
+    constexpr auto x_args = TensorAccessorArgs<10>();
     constexpr auto w_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto w2_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
-    // NORM: CTAs after w2's accessor: rblk, TensorAccessorArgs(h), (d), (gamma); RTAs after the sender coords: h, d, gamma
     constexpr uint32_t NA = w2_args.next_compile_time_args_offset();
     constexpr uint32_t rblk = get_compile_time_arg_val(NA);
     constexpr auto h_args = TensorAccessorArgs<NA + 1>();
@@ -53,6 +54,8 @@ void kernel_main() {
     constexpr auto g_args = TensorAccessorArgs<d_args.next_compile_time_args_offset()>();
     constexpr auto m_args = TensorAccessorArgs<g_args.next_compile_time_args_offset()>();
     constexpr bool MASK = get_compile_time_arg_val(m_args.next_compile_time_args_offset()) != 0;
+    // gamma [32, K] has equal rows -> read 64 B of row 0 per face and replicate locally (GROW0 = bytes per datum)
+    constexpr uint32_t GROW0 = get_compile_time_arg_val(m_args.next_compile_time_args_offset() + 1);
     constexpr uint32_t PT = Kt * pw;
     constexpr uint32_t KS = Kt / S;  // panel rows per sender slice
 
@@ -116,10 +119,36 @@ void kernel_main() {
             }
             cb_scaler.push_back(1);
             cb_gamma.reserve_back(Kt);
-            for (uint32_t j = 0; j < Kt; ++j) {
-                noc.async_read(ga, cb_gamma, gb, {.page_id = j}, {.offset_bytes = j * gb});
+            if constexpr (GROW0 == 2 || GROW0 == 4) {
+                // (as tt/kernels/add_rms_norm/reader.cpp): 64 B of the first face rows of faces 0 / 1 from
+                // DRAM (rows are equal), then L1 -> L1 doubling within the faces and faces 0 / 1 -> 2 / 3
+                constexpr uint32_t ROW = 16 * GROW0, FACE = 256 * GROW0;
+                const uint32_t gbase = cb_gamma.get_write_ptr();
+                for (uint32_t j = 0; j < Kt; ++j) {
+                    const uint32_t dst = gbase + j * gb;
+                    noc_async_read(ga.get_noc_addr(j, 0), dst, 64);
+                    noc_async_read(ga.get_noc_addr(j, FACE), dst + FACE, 64);
+                }
+                noc_async_read_barrier();
+                for (uint32_t r = 64 / ROW; r < 16; r <<= 1) {
+                    for (uint32_t j = 0; j < Kt; ++j) {
+                        const uint32_t t = gbase + j * gb;
+                        noc_async_read(get_noc_addr(t), t + r * ROW, r * ROW);
+                        noc_async_read(get_noc_addr(t + FACE), t + FACE + r * ROW, r * ROW);
+                    }
+                    noc_async_read_barrier();
+                }
+                for (uint32_t j = 0; j < Kt; ++j) {
+                    const uint32_t t = gbase + j * gb;
+                    noc_async_read(get_noc_addr(t), t + 2 * FACE, 2 * FACE);
+                }
+                noc_async_read_barrier();
+            } else {
+                for (uint32_t j = 0; j < Kt; ++j) {
+                    noc.async_read(ga, cb_gamma, gb, {.page_id = j}, {.offset_bytes = j * gb});
+                }
+                noc.async_read_barrier();
             }
-            noc.async_read_barrier();
             cb_gamma.push_back(Kt);
             CircularBuffer cb_m(tt::CBIndex::c_6);
             const auto ma = TensorAccessor(m_args, MASK ? get_arg_val<uint32_t>(nb + 3) : 0);

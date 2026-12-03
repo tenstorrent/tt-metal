@@ -253,6 +253,12 @@ def _minimal_block_config(device, M: int, K: int, N: int, lofi: bool = False):
     elif K >= 2 * N:
         # at LoFi and M > 4096 (the attention o-proj, K 2048 N 1024, bfp8 x) M8K8N8 2x2 beats M4K8N4 1x4
         blocks = (8, 8, 8, 2, 2) if lofi and M > 4096 else (4, 8, 4, 1, 4)
+    elif nt >= 128 and lofi and M <= 4096:
+        # small batches (GDN qkv, N 6144, LoFi): the 2D ttnn.linear config wins
+        return None
+    elif nt >= 128 and M <= 4096:
+        # small batches (GDN qkv, N 6144, HiFi2): M2K8N8 1x4
+        blocks = (2, 8, 8, 1, 4)
     elif nt >= 128:  # N >= 4096
         blocks = (4, 8, 16, 2, 2) if M <= 4096 else (8, 16, 4, 2, 2)
     elif M <= 4096:

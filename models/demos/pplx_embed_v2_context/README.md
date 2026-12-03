@@ -56,7 +56,8 @@ supported). Timed: the device forward from prepared device inputs, through trace
 `ttnn.synchronize_device`. Not timed: tokenization, input upload, readback. Inputs are contextual documents of
 several chunks each (HF `prepare_inputs`); every iteration uses freshly prepared inputs.
 
-All numbers below are measured on a Blackhole p150, not estimated; only the "Target" column is an estimate.
+All numbers below are measured on a Blackhole p150 with a 12x10 worker grid, not estimated; only the "Target" column
+is an estimate.
 
 Measured with the bring-up's own benchmark `tests/perf/perf.py` (commit af586409750a on the bring-up branch: B rows of
 512 random token ids, task "query", one trace of the whole text path, average of 10 trace replays after 3 warmups,
@@ -65,9 +66,9 @@ traced output checked equal to the eager output). This model traces its own forw
 
 | ISL 512 | perf.py avg latency | tok/s (B x 512) | Bring-up, same script and device |
 |---|---|---|---|
-| B8 | 18.02 ms | 227,328 | 221.4 ms |
-| B16 | 30.18 ms | 271,418 | 434.1 ms |
-| B32 | 45.25 ms | 362,086 | 1036.5 ms |
+| B8 | 16.09 ms | 254,528 | 221.4 ms |
+| B16 | 27.77 ms | 295,044 | 434.1 ms |
+| B32 | 43.87 ms | 373,446 | 1036.5 ms |
 
 ```bash
 PPLX_TRACE=0 pytest models/demos/pplx_embed_v2_context/tests/perf/perf.py::test_perf -s   # perf.py from the bring-up branch
@@ -77,20 +78,30 @@ Measured with `tests/perf/bench.py` (real-text contextual documents, every shape
 
 | ISL | Batch | ms | tok/s | Target tok/s | Fraction of target | min cosine | mean cosine |
 |---|---|---|---|---|---|---|---|
-| 512 | 8 | 18.47 | 211,787 | 389,000 | 0.544 | 0.99683 | 0.99771 |
-| 512 | 16 | 30.85 | 253,729 | 380,000 | 0.668 | 0.99683 | 0.99770 |
-| 512 | 32 | 46.00 | 340,294 | 378,000 | 0.900 | 0.99557 | 0.99702 |
-| 1024 | 8 | 31.62 | 253,485 | 375,000 | 0.676 | 0.99620 | 0.99715 |
-| 1024 | 16 | 47.79 | 335,389 | 365,000 | 0.919 | 0.99527 | 0.99677 |
-| 1024 | 32 | 131.66 | 243,507 | 364,000 | 0.669 | 0.99732 | 0.99799 |
-| 2048 | 8 | 52.52 | 308,462 | 349,000 | 0.884 | 0.99632 | 0.99735 |
-| 2048 | 16 | 141.99 | 228,155 | 339,000 | 0.673 | 0.99723 | 0.99791 |
-| 2048 | 32 | 301.49 | 214,914 | 337,000 | 0.638 | 0.99710 | 0.99791 |
+| 512 | 8 | 16.64 | 235,085 | 389,000 | 0.604 | 0.99680 | 0.99763 |
+| 512 | 16 | 28.78 | 271,971 | 380,000 | 0.716 | 0.99680 | 0.99756 |
+| 512 | 32 | 44.96 | 348,155 | 378,000 | 0.921 | 0.99581 | 0.99697 |
+| 1024 | 8 | 29.53 | 271,387 | 375,000 | 0.724 | 0.99605 | 0.99667 |
+| 1024 | 16 | 46.77 | 342,766 | 365,000 | 0.939 | 0.99453 | 0.99667 |
+| 1024 | 32 | 130.94 | 244,844 | 364,000 | 0.673 | 0.99719 | 0.99788 |
+| 2048 | 8 | 51.42 | 315,060 | 349,000 | 0.903 | 0.99620 | 0.99728 |
+| 2048 | 16 | 141.38 | 229,139 | 339,000 | 0.676 | 0.99720 | 0.99788 |
+| 2048 | 32 | 296.82 | 218,298 | 337,000 | 0.648 | 0.99694 | 0.99785 |
 
 tok/s counts valid (unpadded) tokens; the documents are about 4 % shorter than the nominal ISL. Cosine is vs HF fp32
-CPU, the worse of the projected float vectors and the int8 output, per chunk (min) and over all chunks (mean); a
-ragged batch of 8 documents (60-2000 tokens) gives min 0.99751, a batch of 32 documents of about 16 tokens gives
-min 0.99160. The fastest shapes are those with 16,384 rows (batch x padded length): above that the residual stream no
+CPU, the worse of the projected float vectors and the int8 output, per chunk (min) and over all chunks (mean). On top
+of the shapes above, a ragged batch of 8 documents (60-2000 tokens) gives min 0.99733, 32 documents of about 16 tokens
+in 3-8 chunks give min 0.99987, 8 single-chunk documents of 1-64 tokens give min 0.99703, and 32 documents of 3-6
+chunks of 1-5 tokens give min 0.99788 (0.953 with the fast path alone).
+
+Short spans take a more precise path, chosen per row (see the precision policy below). A row runs on it if one of its
+chunks is shorter than 9 tokens, or shorter than 32 tokens in a row of fewer than 64 tokens. A batch with such rows and
+ordinary rows is split in two: the ordinary rows run the fast traced path and the short rows run the precise path
+eagerly, and their outputs are joined on device. The precise path is several times slower per token, so the rows that
+take it are the cost of the accuracy: the document shapes above have no such row, and their cosines are 0.9945 or
+better. Between 9 and 16 tokens, chunks in long rows still run on the fast path, where a few chunks have been seen
+below 0.99 in stress sets of random short chunks (worst 0.948).
+The fastest fast-path shapes are those with 16,384 rows (batch x padded length): above that the residual stream no
 longer fits in L1 and the fused add + RMSNorm prologues are off; below it the device is not filled.
 
 The targets are 80 % of an estimated pure math / DRAM roofline per shape (BFP8 weights, LoFi). They are estimates,
@@ -98,10 +109,13 @@ not guarantees.
 
 Test status of this path: `tests/perf/bench.py` gates every shape at the embedding level (cosine >= 0.99 per chunk,
 mean >= 0.995). Several functional-stage tests in `tests/pcc` compare raw hidden states against HF fp32 with a PCC
-bar of 0.995 written for the fp32-residual bring-up; with the bf16 residual and bfp8 weights they measure 0.96-0.993
-(0.962 for the 128-token case) and 0.883 for one batch with a 77-token row, which is still under investigation.
-`test_text_model_chunked_equals_unchunked` (0.987 / 0.990 vs 0.9999) and `test_text_model_long` at 16k / 32k tokens
-(0.982 / 0.986) miss the same bar. The cross-modal and README ranking tests compare near-ties and flip between runs.
+bar of 0.995 written for the fp32-residual bring-up; with the bf16 residual and bfp8 weights they measure 0.966-0.994
+(0.967 for the 128-token case) and 0.852 for one batch with a 77-token row, which is still under investigation.
+`test_text_model_chunked_equals_unchunked` (0.987 / 0.988 vs 0.9999), `test_text_model_fallback_audit` (0.980; its
+no-torch-call and no-host-conversion checks pass) and `test_text_model_long` at 16k / 32k tokens (0.982 / 0.986) miss
+the same bar. In the last full run of `tests/pcc` on an 11x10 grid, 145 tests passed, 8 were skipped and these 13
+tests plus `test_model_cross_modal` failed. The cross-modal and README ranking tests compare near-ties and flip
+between runs (28 of 2175 band pairs swapped, the largest HF gap 0.0057 against the 0.005 tolerance).
 
 Run (from the tt-metal root, with the python environment active):
 
@@ -118,7 +132,9 @@ python models/demos/pplx_embed_v2_context/tests/perf/profile_forward.py --batch 
 What makes it fast (design: [doc/perf](doc/perf/README.md)):
 
 - Precision policy: bf16 residual stream, bfp8 weights and mixer / MLP inputs, LoFi projections (HiFi2 where the
-  accuracy budget needs it), fp32 statistics and recurrence state.
+  accuracy budget needs it), fp32 statistics and recurrence state. Rows with a very short chunk run a precise twin
+  of the model (fp32 residual, bf16 weights, HiFi4, exact attention), because short spans expose per-token error that
+  long spans average out.
 - Metal trace: one captured program sequence per input shape, replayed with persistent input buffers.
 - Gated DeltaNet on `ttnn.generic_op` kernels: fused causal conv + SiLU + q/k L2 norm, a fused chunked
   recurrence, and a fused gated RMSNorm; gates computed in one pass over the input.
@@ -145,6 +161,8 @@ reference/hf_reference.py   HF fp32 CPU reference with per-layer hooks (reused b
 reference/hf_vision_reference.py  HF fp32 vision-tower reference (per-block captures, test images)
 reference/hf_e2e_reference.py     HF encode / encode_queries / encode_images reference + e2e cases
 tt/model.py                 full model: image merge, half-step 3D MRoPE, stack, head (doc/full_model)
+tt/policy.py                fast / precise numerical policy flag read by the modules at import
+tt/precise.py               short-span routing and the precise twin (a second import of the package)
 tt/pooling.py               span pooling, contextual projection, int8 quantization, L2 normalize
 tt/vision/                  vision tower: input prep, patch / pos embed, 2D rotary, LayerNorm,
                             attention, MLP, block, merger, VisionModel (doc/functional_vision)
@@ -153,7 +171,7 @@ tt/weights.py               checkpoint access, LazyWeight builders (setup only)
 tt/embedding.py             token embedding
 tt/rms_norm.py              RMSNorm (zero-centered Qwen3.5 form and the plain GDN form)
 tt/rope.py                  partial interleaved MRoPE (device cos/sin gather) + rotate-half apply
-tt/attention.py             gated full attention, bidirectional, block-diagonal windowed SDPA
+tt/attention.py             gated full attention, bidirectional, block-diagonal windowed SDPA, precise variant
 tt/gated_deltanet.py        Gated DeltaNet prefill: causal conv + chunked delta rule + gated norm
 tt/mlp.py                   SiLU-gated MLP
 tt/decoder_layer.py         decoder layer, both kinds

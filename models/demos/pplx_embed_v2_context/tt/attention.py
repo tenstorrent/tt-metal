@@ -27,6 +27,9 @@ Implementation
     the SDPA kernel keeps bf16 running statistics.
   * gate projection + sigmoid * attn + o projection run in one generic_op (tt/gated_proj.py) when the shape
     fits, else row-owning / minimal matmuls.
+  * PrecisionConfig.attention_impl "matmul" (the precise twin, tt/precise.py) selects PreciseGatedAttention
+    instead: unfused projections, torch-order q/k channels, exact-softmax attention from fp32 matmuls at every
+    row length.
 
 Contract
   forward(x, cos, sin, cu_window_seqlens, out_dtype=None, inputs=None)
@@ -56,7 +59,13 @@ from models.demos.pplx_embed_v2_context.tt.key_mask import key_mask
 from models.demos.pplx_embed_v2_context.tt.qk_norm_rope import qk_norm_rope
 from models.demos.pplx_embed_v2_context.tt.qkv_nr import plan as qkv_plan
 from models.demos.pplx_embed_v2_context.tt.qkv_nr import qkv_norm_rope
-from models.demos.pplx_embed_v2_context.tt.rope import wide_rope_permutation, widen_cos_sin
+from models.demos.pplx_embed_v2_context.tt.rms_norm import RMSNorm
+from models.demos.pplx_embed_v2_context.tt.rope import (
+    apply_rotary,
+    narrow_cos_sin,
+    wide_rope_permutation,
+    widen_cos_sin,
+)
 from models.demos.pplx_embed_v2_context.tt.weights import linear_weight, require
 
 _FID_NAME = {
@@ -102,6 +111,8 @@ class AttentionConfig:
     max_positions: int  # longest sequence (row) the matmul attention path is sized for
     hidden_size: int
     precision: PrecisionConfig
+    q_norm: RMSNorm | None = None  # PreciseGatedAttention only (the fast path folds the norms into the gammas)
+    k_norm: RMSNorm | None = None
 
 
 class GatedAttention(LightweightModule):
@@ -121,6 +132,10 @@ class GatedAttention(LightweightModule):
         prefix="",
     ) -> "GatedAttention":
         """state: the layer's `self_attn.` substate."""
+        if precision.attention_impl == "matmul":
+            return PreciseGatedAttention.from_state_dict_precise(state, cfg, device, precision, cache_dir, prefix)
+        if precision.attention_impl != "fast":
+            raise ValueError(f"unknown attention_impl {precision.attention_impl}")
         dt = precision.weight_dtype
         d, nq, nkv = cfg.head_dim, cfg.num_attention_heads, cfg.num_key_value_heads
         perm = wide_rope_permutation(d, cfg.rotary_dim)
@@ -483,11 +498,13 @@ class GatedAttention(LightweightModule):
         # gate projection without epilogue; the sigmoid is applied to the gate operand inside the multiply
         if mc.mm_row.use_row(x.device(), m, kk, n, x.dtype, self.w_gate.dtype, True):
             gate = mc.mm_row.row_matmul(x, self.w_gate, out_dtype=ATTN_DT, fidelity=self.mm_fid, fp32_acc=True)
+        elif (gcfg := mc.minimal_block_config(x.device(), m, kk, n)) is None:
+            gate = self._linear(x, self.w_gate, ATTN_DT)  # no tuned minimal_matmul blocks: 2D multicast linear
         else:
             gate = ttnn.experimental.minimal_matmul(
                 x,
                 self.w_gate,
-                config=mc.minimal_block_config(x.device(), m, kk, n),
+                config=gcfg,
                 fused_activation=None,
                 compute_kernel_config=self.mm_ckc,
                 memory_config=dram,
@@ -608,3 +625,115 @@ class GatedAttention(LightweightModule):
                 ttnn.deallocate(kb)
         ttnn.deallocate(qs)
         return concat_many(outs, dim=2)
+
+
+class PreciseGatedAttention(GatedAttention):
+    """Attention of the precise twin: unfused projections in torch channel order, q/k RMSNorm and rotary as separate
+    ops, and `_attention_matmul` (exact softmax from fp32-accumulating matmuls) at every row length.
+
+    forward takes the same arguments as GatedAttention.forward; `inputs` (TextInputs) is required."""
+
+    @classmethod
+    def from_state_dict_precise(
+        cls, state, cfg: TextConfig, device, precision: PrecisionConfig, cache_dir=None, prefix=""
+    ) -> "PreciseGatedAttention":
+        dt = precision.weight_dtype
+        q_w, g_w = split_q_gate(require(state, "q_proj.weight", prefix), cfg.num_attention_heads, cfg.head_dim)
+        qkv_w = torch.cat([q_w, require(state, "k_proj.weight", prefix), require(state, "v_proj.weight", prefix)], 0)
+
+        def norm(name):
+            return RMSNorm.from_weight(
+                require(state, f"{name}.weight", prefix),
+                eps=cfg.rms_norm_eps,
+                zero_centered=True,
+                device=device,
+                precision=precision,
+                cache_dir=cache_dir,
+                name=f"{prefix}{name}",
+            )
+
+        return cls(
+            AttentionConfig(
+                w_qkv=linear_weight(qkv_w, device, dt, cache_dir, f"{prefix}qkv"),
+                w_gate=linear_weight(g_w, device, dt, cache_dir, f"{prefix}gate"),
+                w_o=linear_weight(require(state, "o_proj.weight", prefix), device, dt, cache_dir, f"{prefix}o_proj"),
+                num_heads=cfg.num_attention_heads,
+                num_kv_heads=cfg.num_key_value_heads,
+                head_dim=cfg.head_dim,
+                rotary_dim=cfg.rotary_dim,
+                max_positions=cfg.max_position_embeddings,
+                hidden_size=cfg.hidden_size,
+                precision=precision,
+                q_norm=norm("q_norm"),
+                k_norm=norm("k_norm"),
+            )
+        )
+
+    def load_device_weights(self) -> None:
+        if self._loaded:
+            return
+        c = self.config
+        self.w_qkv = c.w_qkv.get_device_weight()
+        self.w_gate = c.w_gate.get_device_weight()
+        self.w_o = c.w_o.get_device_weight()
+        c.q_norm.load_device_weights()
+        c.k_norm.load_device_weights()
+        # ones column block appended to V so one matmul yields the softmax numerator and denominator
+        self.ones_col = ttnn.from_torch(
+            torch.ones(1, c.num_kv_heads, c.max_positions, TILE),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.w_o.device(),
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        self._loaded = True
+
+    def forward(self, x, cos, sin, cu_window_seqlens, out_dtype=None, inputs=None):
+        if inputs is None:
+            raise ValueError("attention_impl='matmul' needs the TextInputs (row lengths, key bias)")
+        self.load_device_weights()
+        c = self.config
+        p = c.precision
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        narrowed = cos.shape[-1] != c.rotary_dim
+        if narrowed:  # head_dim-wide permuted tables (RotaryEmbedding wide_head_dim) -> partial tables
+            cos, sin = narrow_cos_sin(cos, sin, c.rotary_dim)
+
+        # q/k/v are bfloat16 like the fast path's long-row core
+        qkv = ttnn.linear(x, self.w_qkv, compute_kernel_config=p.matmul_ckc, memory_config=dram, dtype=ttnn.bfloat16)
+        q, k, v = ttnn.experimental.nlp_create_qkv_heads(
+            qkv, num_heads=c.num_heads, num_kv_heads=c.num_kv_heads, transpose_k_heads=False, memory_config=dram
+        )  # q [1, nq, N, D], k/v [1, nkv, N, D]
+        ttnn.deallocate(qkv)
+
+        qn = c.q_norm(q)
+        ttnn.deallocate(q)
+        kn = c.k_norm(k)
+        ttnn.deallocate(k)
+        q = apply_rotary(qn, cos, sin, c.rotary_dim)
+        ttnn.deallocate(qn)
+        k = apply_rotary(kn, cos, sin, c.rotary_dim)
+        ttnn.deallocate(kn)
+        if narrowed:
+            ttnn.deallocate(cos)
+            ttnn.deallocate(sin)
+
+        attn = self._attention_matmul(q, k, v, inputs)
+        ttnn.deallocate(q)
+        ttnn.deallocate(k)
+        ttnn.deallocate(v)
+        o = ttnn.experimental.nlp_concat_heads(attn, memory_config=dram)  # [1, 1, N, nq * D]
+        ttnn.deallocate(attn)
+
+        gate = ttnn.linear(x, self.w_gate, compute_kernel_config=p.matmul_ckc, memory_config=dram, dtype=ttnn.float32)
+        gate_s = ttnn.sigmoid(gate, memory_config=dram)
+        ttnn.deallocate(gate)
+        gated = ttnn.multiply(o, gate_s, memory_config=dram, dtype=p.activation_dtype)
+        ttnn.deallocate(o)
+        ttnn.deallocate(gate_s)
+
+        out = ttnn.linear(
+            gated, self.w_o, compute_kernel_config=p.matmul_ckc, memory_config=dram, dtype=out_dtype or p.residual_dtype
+        )
+        ttnn.deallocate(gated)
+        return out

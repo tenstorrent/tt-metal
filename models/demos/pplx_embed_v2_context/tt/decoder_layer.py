@@ -27,6 +27,7 @@ from models.demos.pplx_embed_v2_context.tt.chunking import map_row_blocks
 from models.demos.pplx_embed_v2_context.tt.config import PrecisionConfig, TextConfig
 from models.demos.pplx_embed_v2_context.tt.gated_deltanet import GatedDeltaNet
 from models.demos.pplx_embed_v2_context.tt.mlp import MLP
+from models.demos.pplx_embed_v2_context.tt.policy import pick
 from models.demos.pplx_embed_v2_context.tt.rms_norm import RMSNorm
 from models.demos.pplx_embed_v2_context.tt.weights import require, substate
 
@@ -38,10 +39,9 @@ RESID_L1_KB = 280
 # The L1 residual is used only for rows up to this padded length: longer rows run attention configs (k_chunk 256
 # windowed SDPA) whose CBs clash with it.
 RESID_L1_MAX_SPAD = 2048
-# GDN input projections (qkv, z) of these layers run at HiFi2 instead of the LoFi projection policy: tiny chunks
-# (1-2 tokens) are the most precision-sensitive inputs.
-GDN_PROJ_HIFI2_NAMES = ("qkv", "z")
-GDN_PROJ_HIFI2_LAYERS = {0, 2}
+# The residual add and the following RMSNorm run as one fused generic_op (tt/fused_norm.py) at both points of a layer;
+# the precise policy uses separate ttnn ops.
+FUSED_ADD_NORM = pick(True, False)
 
 
 class PendingAddNorm:
@@ -79,8 +79,6 @@ class DecoderLayer(LightweightModule):
             mixer = GatedDeltaNet.from_state_dict(
                 substate(layer_state, "linear_attn"), cfg, device, precision, cache_dir, prefix + "linear_attn."
             )
-            if layer_idx in GDN_PROJ_HIFI2_LAYERS:
-                mixer.proj_hifi2 = GDN_PROJ_HIFI2_NAMES
         else:
             mixer = GatedAttention.from_state_dict(
                 substate(layer_state, "self_attn"), cfg, device, precision, cache_dir, prefix + "self_attn."
@@ -223,7 +221,8 @@ class DecoderLayer(LightweightModule):
     def _fusable(self, h: ttnn.Tensor, delta: ttnn.Tensor, inputs) -> bool:
         p = self.precision
         return (
-            h.dtype == p.residual_dtype
+            FUSED_ADD_NORM
+            and h.dtype == p.residual_dtype
             and delta.dtype == p.residual_dtype
             and tuple(delta.shape) == tuple(h.shape)
             and (inputs.token_chunk is None or h.shape[-2] <= inputs.token_chunk)
@@ -248,7 +247,7 @@ class DecoderLayer(LightweightModule):
         m = self.mix(x, inputs, pre=pre)
         ttnn.deallocate(x)
         if self._fusable(h, m, inputs):
-            x_dt = ttnn.bfloat8_b  # MLP input (post_attention_layernorm output)
+            x_dt = pick(ttnn.bfloat8_b, p.activation_dtype)  # MLP input (post_attention_layernorm output)
             if self.mlp.can_addnorm(h, m, x_dt):
                 # post_attention add+RMSNorm inside the SwiGLU row_matmul's prologue (no normed-x round trip,
                 # no separate add+norm program); the sum goes where _fused_add_norm would put it
