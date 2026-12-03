@@ -93,6 +93,33 @@ def _fp8_of_bf16(x_bf16):
     return torch.from_numpy(np.ascontiguousarray(b)).view(torch.float8_e4m3fn).to(torch.bfloat16).reshape(x_bf16.shape)
 
 
+def _fp8_bytes_host(x_bf16):
+    """host bf16 [n, 512] -> rel7's fp8 bytes (uint8 [n, 512])"""
+    from pf_two_node.zc_emit import bf16_to_fp8_bytes
+
+    return torch.from_numpy(np.ascontiguousarray(bf16_to_fp8_bytes(x_bf16.contiguous().view(torch.int16).numpy()))).reshape(x_bf16.shape)
+
+
+def _fp8_dev_bytes(md, t, r):
+    """an fp8 ROW_MAJOR tensor's bytes on mesh row r (to_torch refuses FP8_E4M3: a raw row copy into uint8 first)"""
+    from models.demos.blackhole.deepseek_v41_flash.tt.kx_raw_copy import row_copy_raw
+
+    n, w = int(t.shape[-2]), int(t.shape[-1])
+    u8 = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, n, w]), ttnn.uint8, ttnn.ROW_MAJOR_LAYOUT, md, ttnn.DRAM_MEMORY_CONFIG)
+    ids = ttnn.from_torch(
+        torch.arange(n, dtype=torch.int32).reshape(1, n),
+        device=md,
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(md),
+    )
+    row_copy_raw(u8, t, ids, n)
+    h = _dev(u8, r, 0).reshape(-1).to(torch.uint8)
+    ttnn.deallocate(u8)
+    ttnn.deallocate(ids)
+    return h
+
+
 def _dev(t, r, c):
     return ttnn.to_torch(ttnn.get_device_tensors(t)[r * C_ + c])
 
@@ -400,6 +427,42 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         rings[L] = eq
         ok &= eq == C_
     res["rings_bit_equal_cols"] = rings
+    # ---- ST-2 views (tt/p_views.py, common to every D1 option): KVView raw fp8 rows == the pool's bytes of the user's entries
+    # (host fp8 of P's rows), KeyView == the keys read from the slabs above (natural order); on the user's mesh row
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+    from models.demos.deepseek_v41_flash_d_p.tt import ccl as pccl
+    from models.demos.deepseek_v41_flash_d_p.tt.common import SP_AXIS, TP_AXIS
+
+    store.bind(USER, None, 0, NTOK)  # (the views read the bound user's pages)
+    kvv = PV.KVView(store, max_rows={1: MAXSEQ, 2: MAXSEQ // 2}, step=1024)
+    kyv = PV.KeyView(
+        store, lambda t, dim, axis: pccl.all_gather(t, dim, TP_AXIS if axis == 1 else SP_AXIS), max_entries=MAXSEQ, step=2048
+    )
+    views = {}
+    for L in sorted(ref):
+        r = PS.SRC_RATIO[L]
+        E = NTOK // r
+        out, nb = kvv.build(L, E)
+        want8 = _fp8_bytes_host(got[L][0][:E].to(torch.bfloat16))
+        got8 = _fp8_dev_bytes(mesh_device, out, mrow)[: E * 512].reshape(E, 512)
+        v = dict(kv_rows=E, kv_bit_equal=bool(torch.equal(got8, want8)))
+        if L in d.index_owner:
+            ix = d.index_owner[L]
+            kc = {c: _dev(ix.k_cache, mrow, c).float() for c in range(C_)}
+            nat = torch.zeros(E, 128)
+            for c in range(C_):
+                nc = -(-(E - c) // C_)
+                nat[c::C_] = kc[c][u, 0, :nc]
+            for nn in (E, min(E, int(ix.n_head) - 32)):
+                kt = kyv.build(L, nn)
+                v[f"key_view_{nn}_equal"] = bool(torch.equal(_dev(kt, mrow, 0).float().reshape(-1, 128)[:nn], nat[:nn]))
+                ttnn.deallocate(kt)
+        views[L] = v
+        ok &= all(x for k, x in v.items() if k != "kv_rows")
+    store.finish()
+    kvv.free()
+    kyv.free()
+    res["views"] = views
     sb.free()
     # ---- latency (user rule 2026-12-03): PSTORE_REPS (>= 3) reps of each mode, PIPELINED (no per-chunk sync, one sync at the end of the
     # request), wall ms a chunk = request wall / chunks; a fresh state each rep, the store re-bound (no key capture: the timed path)

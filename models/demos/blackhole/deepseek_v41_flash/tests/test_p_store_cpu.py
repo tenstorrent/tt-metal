@@ -165,6 +165,12 @@ class FakeTTNN(types.ModuleType):
         v = _T(shape, {k: x.reshape(*shape[:-1], x.shape[-1]) for k, x in t.d.items()}, t.dtype, t.layout, buf=t.buf)
         return v  # a VIEW: same buffer
 
+    def slice(self, t, a, b, memory_config=None):
+        _need(t)
+        idx = tuple(slice(int(x), int(y)) for x, y in zip(a, b))
+        d = {k: x[idx].clone() for k, x in t.d.items()}
+        return self._dev([int(y) - int(x) for x, y in zip(a, b)], d, t.dtype, t.layout)
+
     def to_layout(self, t, layout):
         _need(t)
         return self._dev(t.shape, {k: x.clone() for k, x in t.d.items()}, t.dtype, layout)
@@ -959,3 +965,116 @@ def test_lut_kernel_word_packing_matches_rel7_bytes():
             w[i] = e(a & 0xFFFF) | (e(a >> 16) << 8) | (e(bb & 0xFFFF) << 16) | (e(bb >> 16) << 24)
         got = w[:128].view(np.uint8)
         assert np.array_equal(got, bf16_to_fp8_bytes(row)), "packing differs"
+
+
+# ==================================================================================================== ST-2 views (tt/p_views.py)
+@pytest.mark.parametrize("U", [1, 2, 4])
+def test_view_rows_match_rel7_phys_rows(fk, U):
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+
+    users = list(range(ROWS * U))
+    tokens = {b: 4000 + 733 * b for b in users}
+    need = max(sum(-(-tokens[b] // 128) for b in users if b // U == r) for r in range(ROWS))
+    pool = _pool(U, num_pages=need + 8)
+    _fragment(pool, users, tokens, seed=U)
+    for b in users:
+        pages = PS.user_page_row(pool, b)
+        for L in (2, 8, 14, 20):
+            n = tokens[b] // PS.SRC_RATIO[L]
+            ids = PV.view_rows(pages, L, n, n + 100)
+            assert torch.equal(ids[:n], pool.phys_rows(b, L, torch.arange(n))) and bool((ids[n:] == PS.SKIP).all())
+
+
+@pytest.mark.parametrize("cols", [8, 4])
+def test_key_natural_ids_invert_rel7_column_layout(cols):
+    """the gathered column-sharded slab (column c's local slots at rows c nl ..) put in natural order = the keys"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+
+    nb, nl = 32 * cols * 3, 32 * 3
+    keys = torch.randn(nb, 16)
+    slab = keys.reshape(nl, cols, 16).permute(1, 0, 2)  # [cols, nl, 16]: DSV41DecodeIndexer.load_keys' layout of one user
+    gathered = slab.reshape(cols * nl, 16)
+    ids = PV.key_natural_ids(nb, nl, cols).reshape(-1).long()
+    assert torch.equal(gathered[ids], keys)
+
+
+def _fake_views(fk, monkeypatch):
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+
+    def gather_raw(pool, ids, out, n, c0=0, base_row=0, n_cores=64, g=8):
+        _need(pool, ids, out)
+        assert c0 % 16 == 0
+        for k in out.d:
+            idv = ids.d[k].reshape(-1)[c0 : c0 + n].long()
+            m = idv != -1
+            O, P = out.d[k].reshape(-1, out.d[k].shape[-1]), pool.d[k].reshape(-1, pool.d[k].shape[-1])
+            rows = torch.arange(c0, c0 + n)[m]
+            O[rows] = P[idv[m] + base_row]
+        fk.calls.append(("gather_raw", n, c0))
+
+    monkeypatch.setattr(PV, "gather_raw", gather_raw)
+
+    def all_gather(t, dim, axis):  # over the mesh columns (axis 1): every column chip gets the row's column blocks in order
+        _need(t)
+        assert axis == 1
+        d = {}
+        for (r, c) in t.d:
+            d[(r, c)] = torch.cat([t.d[(r, cc)] for cc in range(COLS)], dim=dim)
+        shape = list(t.shape)
+        shape[dim] *= COLS
+        return fk._dev(shape, d, t.dtype, t.layout)
+
+    return all_gather
+
+
+@pytest.mark.parametrize("cs", [True, False])
+def test_views_return_what_the_store_wrote(fk, monkeypatch, cs):
+    """after the store's writes of a 3-chunk prompt: KVView rows [0, n) == the chunk rows of every source (natural order, the
+    user's mesh row), KeyView == the keys in natural order (head range: from k_head; past it: k_cache gathered over the
+    columns and de-interleaved); no temporary left"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+    monkeypatch.setenv("DS41_STORE", "paged")
+    monkeypatch.setenv("PONE_STORE_KEYS", "bf16")
+    all_gather = _fake_views(fk, monkeypatch)
+    U, b, S = 2, 5, 1024
+    d = _dmodel(fk, U, cs, max_ctx=8192, head_pos=1024)
+    st = PS.PagedPStore(d, chunk_sizes=(S,))
+    kv = PV.KVView(st, max_rows={1: 8192, 2: 4096}, step=1024)
+    kview = PV.KeyView(st, all_gather, max_entries=8192, step=256 * 4)
+    n_tok = 3 * S
+    store_api.install(st)
+    st.bind(b, None, 0, n_tok)
+    nat_lat, nat_key = {}, {}
+    for lo in range(0, n_tok, S):
+        st.chunk(lo, lo + S, S)
+        for L in (2, 8, 14, 20):
+            r = PS.SRC_RATIO[L]
+            la, ke = _lat_rows(L, lo, lo + S, S, r), _key_rows(L, lo, lo + S, S, r)
+            nat_lat.setdefault(L, []).append(la)
+            nat_key.setdefault(L, []).append(ke)
+            store_api.publish(("latents", L), _rep(fk, la, [1, 1, S // r, 512]), lo, lo + S)
+            store_api.publish(("keys", L), _rep(fk, ke, [1, 1, S // r, 128]), lo, lo + S)
+    alive = set(fk.live)
+    mrow, u = b // U, b % U
+    for L in (2, 8, 14, 20):
+        r = PS.SRC_RATIO[L]
+        E = n_tok // r
+        out, nb = kv.build(L, E)
+        assert nb >= E
+        want = torch.cat(nat_lat[L])[:E]
+        for c in range(COLS):
+            assert torch.equal(out.d[(mrow, c)].reshape(-1, 8)[:E], want), (L, c)
+        keys_all = torch.cat(nat_key[L])[:E]
+        for n in (E, min(E, 200)):  # (past the head range and inside it)
+            kt = kview.build(L, n)
+            for c in range(COLS):
+                assert torch.equal(kt.d[(mrow, c)].reshape(-1, 128)[:n], keys_all[:n]), (L, n, c)
+            fk.deallocate(kt)
+    assert set(fk.live) == alive  # (views: persistent outputs only, temporaries freed)
+    st.finish()
+    kv.free()
+    kview.free()
