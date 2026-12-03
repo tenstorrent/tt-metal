@@ -21,7 +21,11 @@
 //     per block (nominal: rows / columns past the tensor are pushed unread; the writer discards their outputs). They
 //     do not depend on the K-sum, so after each K delivery the reader issues up to PREFETCH_ROWS_PER_DELIVERY rows into
 //     FREE slots only (non-blocking: a delivery never waits on residual space; trid GM_RES_TRID, retired at the next
-//     delivery); the rest streams after the block's last delivery (blocking reserves). While it waits for residual
+//     delivery); the rest streams after the block's last delivery (blocking reserves). The prefetch schedule
+//     (Refinement 4, host RESIDUAL_PREFETCH_FROM / RESIDUAL_PREFETCH_SPREAD -> GM_PREFETCH_FROM / GM_PREFETCH_SPREAD):
+//     no row is issued before delivery GM_PREFETCH_FROM (clamped so the prefetchable rows still fit the walk), so the
+//     residual stays off DRAM while the operand rings fill; SPREAD paces the rows evenly over the deliveries left.
+//     While it waits for residual
 //     space this reader serves any posted tail-write batch (tail_split.hpp), so the writer's wait on the reader's
 //     share and the reader's wait on residual space can never close a cycle.
 //
@@ -401,7 +405,9 @@ void kernel_main() {
                 t_row0 + t_blk_r0 + blk_row,
                 t_blk_col,
                 t_blk_cols,
-                [&](uint32_t n) { return tail_split::reader_owns(n, t_blk_cols, t_pol); },
+                [&](uint32_t n) {
+                    return tail_split::reader_owns(n, t_blk_cols, t_pol, t_blk_col + n * GM_OUT_STRIDE);
+                },
                 GM_OUT_STRIDE);
         }
         noc_async_writes_flushed();  // the reader's share left L1
@@ -476,6 +482,27 @@ void kernel_main() {
 #ifndef GM_PREFETCH_ROWS
 #define GM_PREFETCH_ROWS 1
 #endif
+#ifndef GM_PREFETCH_FROM
+#define GM_PREFETCH_FROM 0
+#endif
+#ifndef GM_PREFETCH_SPREAD
+#define GM_PREFETCH_SPREAD 0
+#endif
+    // Prefetch schedule: rows due by the end of K delivery kb (one block's deliveries, KS::n). FROM 0 / SPREAD 0 is
+    // the plain one-row-per-delivery prefetch (due(kb) = kb + 1 never binds: one row issues per call at most).
+    constexpr uint32_t pf_rows = residual_rows < block_m_tiles ? residual_rows : block_m_tiles;
+    constexpr uint32_t pf_from_max = KS::n > pf_rows ? KS::n - pf_rows : 0;
+    constexpr uint32_t pf_from = GM_PREFETCH_FROM < pf_from_max ? GM_PREFETCH_FROM : pf_from_max;
+    constexpr uint32_t pf_span = KS::n - pf_from;
+    auto epi_due = [&](uint32_t kb) -> uint32_t {
+        if (kb < pf_from) {
+            return 0;
+        }
+        if constexpr (GM_PREFETCH_SPREAD != 0) {
+            return ((kb - pf_from + 1) * pf_rows + pf_span - 1) / pf_span;
+        }
+        return (kb - pf_from + 1) * GM_PREFETCH_ROWS;
+    };
     uint32_t epi_next = 0;     // rows of the current block pushed or in flight
     bool epi_pending = false;  // one row read in flight (GM_RES_TRID), its slots reserved, not pushed yet
     auto epi_room = [&]() {
@@ -528,10 +555,10 @@ void kernel_main() {
     };
     // prefetch_epilogue_rows: after a K delivery, up to GM_PREFETCH_ROWS rows into FREE slots only (never blocks a
     // delivery). The row in flight is retired (pushed) at the next call, so its read overlaps the next delivery.
-    auto epi_prefetch = [&](uint32_t trow0, uint32_t blk_rows, uint32_t out_col, uint32_t blk_cols) {
+    auto epi_prefetch = [&](uint32_t kb, uint32_t trow0, uint32_t blk_rows, uint32_t out_col, uint32_t blk_cols) {
         for (uint32_t p = 0; p < GM_PREFETCH_ROWS; ++p) {
             epi_flush();
-            if (epi_next >= block_m_tiles || !epi_room()) {
+            if (epi_next >= block_m_tiles || epi_next >= epi_due(kb) || !epi_room()) {
                 return;
             }
             epi_issue(trow0, blk_rows, out_col, blk_cols);
@@ -705,10 +732,17 @@ void kernel_main() {
         block_k_tiles,
         GM_LINE_WINDOW,
         GM_LINE_STARTUP>;
+    // Injector stagger (GM_LINE_STAGGER = the core's column-region width in tiles, 0 = off): a B column line's
+    // virtual round offset is its column-region index (every core of the line shares col0).
+#ifndef GM_LINE_STAGGER
+#define GM_LINE_STAGGER 0
+#endif
+    const uint32_t b_line_off = GM_LINE_STAGGER != 0 ? col0 / (GM_LINE_STAGGER != 0 ? GM_LINE_STAGGER : 1) : 0;
     [[maybe_unused]] BLine b_line(
         r1a_split ? nb_m * nb_n * KS::n : 0,
-        r1a_split ? gm_line::first_turn<b_line_span>(mc_weight) : b_line_span,
-        r1a_split ? get_write_ptr(GM_LINE_STAGE_CB) : 0);
+        r1a_split ? gm_line::first_turn<b_line_span>(mc_weight, b_line_off) : b_line_span,
+        r1a_split ? get_write_ptr(GM_LINE_STAGE_CB) : 0,
+        b_line_off);
 
     for (uint32_t mb = 0; mb < nb_m; ++mb) {
         const uint32_t blk_r0 = mb * block_m_tiles;
@@ -756,7 +790,7 @@ void kernel_main() {
                         b_line_receiver,
                         b_line_read,
                         (gm_ks::ramp ? k_valid * block_n_tiles : weight_block_tiles) * b_tile_bytes);
-                    epi_prefetch(a_row_base, blk_rows, out_col, blk_cols);
+                    epi_prefetch(kb, a_row_base, blk_rows, out_col, blk_cols);
                 } else {
                     // B residency: the core's one B block (one K-block, its whole column range)
                     // is read on the first M-block only; compute keeps it fronted for the rest.
@@ -904,7 +938,7 @@ void kernel_main() {
                         cb_push_back(cb_weight_tiles, weight_block_tiles);
                     }
                     ++r1a_seq;
-                    epi_prefetch(a_row_base, blk_rows, out_col, blk_cols);
+                    epi_prefetch(kb, a_row_base, blk_rows, out_col, blk_cols);
                 }
             }
 

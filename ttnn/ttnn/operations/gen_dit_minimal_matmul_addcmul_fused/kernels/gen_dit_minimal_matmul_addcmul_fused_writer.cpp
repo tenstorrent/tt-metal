@@ -346,10 +346,17 @@ void kernel_main() {
         block_k_tiles,
         GM_LINE_WINDOW,
         GM_LINE_STARTUP>;
+    // Injector stagger (GM_LINE_STAGGER = the core's row-region height in tiles, 0 = off): an A row line's virtual
+    // round offset is its row-region index (every core of the line shares row0).
+#ifndef GM_LINE_STAGGER
+#define GM_LINE_STAGGER 0
+#endif
+    const uint32_t a_line_off = GM_LINE_STAGGER != 0 ? row0 / (GM_LINE_STAGGER != 0 ? GM_LINE_STAGGER : 1) : 0;
     [[maybe_unused]] ALine a_line(
         act_line ? act_rounds : 0,
-        act_line ? gm_line::first_turn<a_line_span>(mc_act) : a_line_span,
-        act_line ? get_write_ptr(GM_LINE_STAGE_CB) : 0);
+        act_line ? gm_line::first_turn<a_line_span>(mc_act, a_line_off) : a_line_span,
+        act_line ? get_write_ptr(GM_LINE_STAGE_CB) : 0,
+        a_line_off);
 
     // tail_writes_both_nocs: the post / done words (semaphores, zero-initialized).
     [[maybe_unused]] uint32_t tail_seq = 0;
@@ -549,7 +556,10 @@ void kernel_main() {
                                 row0 + blk_r0 + blk_row,
                                 blk_col,
                                 blk_cols,
-                                [&](uint32_t n) { return !tail || !tail_split::reader_owns(n, blk_cols, tail_pol); },
+                                [&](uint32_t n) {
+                                    return !tail ||
+                                           !tail_split::reader_owns(n, blk_cols, tail_pol, blk_col + n * GM_OUT_STRIDE);
+                                },
                                 GM_OUT_STRIDE);
                         }
                         noc_async_writes_flushed();  // slot is free once the writes left L1

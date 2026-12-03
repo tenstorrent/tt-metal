@@ -82,6 +82,12 @@ PRICE_TRAILING_EPILOGUE = False
 # The reader's non-blocking residual prefetch: at most this many residual (+ full gate) tile rows issued after each
 # K delivery, into free slots only (a K delivery never waits on residual space).
 PREFETCH_ROWS_PER_DELIVERY = 1
+# The prefetch's schedule (Refinement 4): no residual row is issued before K delivery RESIDUAL_PREFETCH_FROM of a block
+# (the reader clamps it so every prefetchable row still fits the walk), so the residual does not compete with the
+# operand rings' fill for DRAM; RESIDUAL_PREFETCH_SPREAD paces the rows evenly over the deliveries left instead of one
+# per delivery. 0 / False: one row per delivery from the first delivery.
+RESIDUAL_PREFETCH_FROM = 5
+RESIDUAL_PREFETCH_SPREAD = False
 # S5 before S2 (Refinement 3, op_design.md perf lamp "Overlap (epilogue tail)" (a)): on a multi-K-block walk whose S5
 # left part of the block's residual (+ full gate) to trail the walk, narrow block_k -- down to this many tiles, never
 # below what the whole block's residual needs, the block and the walk's regime unchanged -- and give the L1 it frees to
@@ -169,6 +175,10 @@ R1A_SPLIT_ACT_NOC = ttnn.NOC.NOC_1  # the writer RISC's NoC (BRISC, WriterConfig
 # The Perf 2 K head ramp (kernels/gen_dit_minimal_matmul_addcmul_fused_kschedule.hpp) on every split-lines walk, the helper walk included:
 # the first rounds are a third .. five sixths of a K-block, so round 0's read and multicast land early.
 R1A_SPLIT_RAMP = True
+# Injector stagger (Refinement 4, kernels/line_stream.hpp): each line's rotation is offset by its index among the
+# parallel lines, so a round's injectors form a diagonal instead of one physical row (A) / column (B). False: every line
+# starts its rotation at its first core.
+R1A_LINE_STAGGER = True
 # Rounds ahead over which a split-lines injector spreads its turn's reads (kernels/line_stream.hpp, issue pacing).
 R1A_LINE_WINDOW = 2
 # ... and at round 0 a later turn spreads its share over this many extra rounds (round 0's own read stays ahead).
@@ -287,8 +297,17 @@ TAIL_NC_PCT = 36
 # NoC0 endpoint from NoC1 (375 us) -- cross-NoC endpoint use, and the mirror case (NoC0 into the NoC1 endpoints)
 # corrupted DRAM; the NoC0 endpoint is CMFW's telemetry port (SYS-1419). False: TAIL_NC_PCT on every core.
 TAIL_POLICY = True
+# Tail bank route knob (Refinement 4, bank_route_policy; R1 / R1a, DRAM interleaved output, Blackhole). On the plain
+# splits every core's tail row spans all the banks, and the TAIL_NC_PCT column cut sends ~2/3 of it on NoC1 whatever the
+# bank: from the east half of the grid the tiles of the west-column banks crossed the whole grid westward on NoC1 (FLUX.2
+# to_out 2048x6144x3072: epilogue 18 us at x <= 7, 30-39 us at x >= 10, a smooth x / y gradient). True: each tail tile
+# goes on the NoC with fewer hops to its own bank (per-core bank mask, both RISCs on their own NoC's endpoints).
+# False: TAIL_NC_PCT on every core.
+TAIL_BANK_ROUTE = False
 # NoC torus (columns, rows) per arch, for bank_tail_policy's hop counts (Blackhole only: measured there).
 TAIL_POLICY_TORUS = {"BLACKHOLE": (17, 12)}
+# ... and its DRAM columns (virtual x), for bank_route_policy's endpoint (the DRAM column nearest a bank's worker).
+TAIL_POLICY_DRAM_COLS = {"BLACKHOLE": (0, 9)}
 # Subblock tie-break knob (same DEST area): True prefers the square-most subblock (fewest operand
 # unpacks per K step). Measured on PERF FOCUS 1 (LoFi, block 6x28): 2x2 477.8 us vs 1x4 463.7 us, so
 # the wide subblock stays the default.
@@ -2156,6 +2175,10 @@ def _build_program(tensors, compute_config, scalar_bits, device, geom, grid, blk
     reader_args = {}  # core -> reader runtime args (placed per role group below)
     bank_cols = bank_core_columns(geom, grid, gx) if grid.placement == "bank" else None
     tail_pol = bank_tail_policy(dg, grid, bank_cols, out)  # TAIL_POLICY: per-core tail reader share
+    perm = bank_perm_defines(dg, grid, blk, b, out, bias, zone)
+    # TAIL_BANK_ROUTE: per-core bank mask of the reader's tail tiles (GM_TAIL_POLICY 2), same runtime-arg slot.
+    route_pol = bank_route_policy(dg, grid, out, cores, perm) if tail_pol is None else None
+    tail_pol = tail_pol if route_pol is None else route_pol
     for i, j, core in cores:
         row0 = i * grid.core_m_tiles
         rows_valid = min(grid.core_m_tiles, geom.tensor_m_tiles - row0)
@@ -2261,6 +2284,10 @@ def _build_program(tensors, compute_config, scalar_bits, device, geom, grid, blk
             ("GM_LINE_WINDOW", str(R1A_LINE_WINDOW)),
             ("GM_LINE_STARTUP", str(R1A_LINE_STARTUP_SHARE)),
         ]
+        if R1A_LINE_STAGGER:  # a line's offset = its region index: col0 / core_n (B lines), row0 / core_m (A lines)
+            for k in readers:
+                k.defines = list(k.defines) + [("GM_LINE_STAGGER", str(grid.core_n_tiles))]
+            writer.defines = list(writer.defines) + [("GM_LINE_STAGGER", str(grid.core_m_tiles))]
     elif b_mcast:
         _attach_r1_b_mcast(descriptor, readers, device)
     else:
@@ -2296,8 +2323,12 @@ def _build_program(tensors, compute_config, scalar_bits, device, geom, grid, blk
             ttnn.attach_absent_mcast(writer, name)
     _attach_tail_split(descriptor, readers, writer, core_ranges, blk, bn, geom, out)
     if tail_pol is not None:
+        route = route_pol is not None
         for k in (*readers, writer):
-            k.defines = list(k.defines) + [("GM_TAIL_POLICY", "1")]
+            k.defines = list(k.defines) + [("GM_TAIL_POLICY", "2" if route else "1")]
+            if route:
+                banks = ttnn.get_memory_view(out.device(), ttnn.BufferType.DRAM).num_banks
+                k.defines = list(k.defines) + [("GM_TAIL_BANKS", str(banks))]
     if grid.placement == "bank":
         unit, U, _ = bank_classes(geom)
         for k in readers:
@@ -2308,6 +2339,12 @@ def _build_program(tensors, compute_config, scalar_bits, device, geom, grid, blk
             ]
         writer.defines = list(writer.defines) + [("GM_OUT_STRIDE", str(U))]
     _attach_k_head_ramp(readers, compute, blk, mode, writer if split else None)
+    if RESIDUAL_PREFETCH_FROM or RESIDUAL_PREFETCH_SPREAD:
+        for k in readers:
+            k.defines = list(k.defines) + [
+                ("GM_PREFETCH_FROM", str(RESIDUAL_PREFETCH_FROM)),
+                ("GM_PREFETCH_SPREAD", "1" if RESIDUAL_PREFETCH_SPREAD else "0"),
+            ]
     ragged = blk.block_n_tiles % blk.sb_w != 0
     if ragged:
         compute.defines = list(compute.defines) + [("GM_RAGGED_N", "1")]
@@ -2315,7 +2352,6 @@ def _build_program(tensors, compute_config, scalar_bits, device, geom, grid, blk
         defs = [("GM_R1A_AHEAD", str(R1A_INJECTOR_AHEAD)), ("GM_R1A_DEPTH", str(min(blk.depth_act, blk.depth_weight)))]
         for k in readers:
             k.defines = list(k.defines) + defs
-    perm = bank_perm_defines(dg, grid, blk, b, out, bias, zone)
     if perm:
         for k in (*readers, writer):
             k.defines = list(k.defines) + perm
@@ -2344,9 +2380,32 @@ def bank_tail_policy(geom: Geometry, grid: GridChoice, bank_cols, out):
     banks = geom.b_banks
     if not banks or geom.out_n_tiles % banks:
         return None
-    dev = out.device()
-    torus = TAIL_POLICY_TORUS.get(str(dev.arch()).split(".")[-1])
-    if torus is None:
+    hops = _bank_hops(out.device(), banks)
+    if hops is None:
+        return None
+    pol = {}
+    for (x, y), (col0, w) in bank_cols.items():
+        if not w:
+            pol[(x, y)] = (0,)
+            continue
+        h0, h1 = hops((x, y), col0 % banks)
+        pol[(x, y)] = (w if h0 < h1 else 0 if h1 < h0 else (w * TAIL_NC_PCT) // 100,)
+    return pol
+
+
+def _bank_hops(dev, banks, adjacent=False):
+    """hops((x, y) logical core, bank) -> (NoC0 hops, NoC1 hops) to the bank's NoC0 / NoC1 DRAM endpoint on the
+    NoC torus (TAIL_POLICY_TORUS), or None on an arch without a known torus / bank map.
+
+    Hops in virtual NoC coordinates: a bank's NoC0 / NoC1 endpoint is the DRAM column just west of its optimal NoC0 /
+    NoC1 worker, in that worker's row. NoC0 (the reader) runs east then south to the NoC0 endpoint, NoC1 (the writer)
+    north then west to the NoC1 endpoint. `adjacent` (bank_route_policy): the endpoint is instead the DRAM column
+    (TAIL_POLICY_DRAM_COLS) nearest the worker -- on Blackhole the middle-column banks' optimal workers sit WEST of
+    their DRAM column (worker x 7, DRAM x 9)."""
+    arch = str(dev.arch()).split(".")[-1]
+    torus = TAIL_POLICY_TORUS.get(arch)
+    dram_cols = TAIL_POLICY_DRAM_COLS.get(arch)
+    if torus is None or (adjacent and dram_cols is None):
         return None
     nx, ny = torus
     virt = lambda c: (lambda v: (v.x, v.y))(dev.worker_core_from_logical_core(c))
@@ -2355,20 +2414,49 @@ def bank_tail_policy(geom: Geometry, grid: GridChoice, bank_cols, out):
     if len(w0) != banks or len(w1) != banks:
         return None
 
-    def hops1(c, wk):  # NoC1: -y, then -x to the DRAM column west of the worker
-        return (c[1] - wk[1]) % ny + (c[0] - wk[0]) % nx + 0.5
+    def hops(core, u):
+        c = virt(ttnn.CoreCoord(*core))
+        if adjacent:
+            e0x = min(dram_cols, key=lambda d: abs(d - w0[u][0]))
+            e1x = min(dram_cols, key=lambda d: abs(d - w1[u][0]))
+            h0 = (e0x - c[0]) % nx + (w0[u][1] - c[1]) % ny  # NoC0: +x, then +y
+            h1 = (c[1] - w1[u][1]) % ny + (c[0] - e1x) % nx  # NoC1: -y, then -x
+            return h0, h1
+        h1 = (c[1] - w1[u][1]) % ny + (c[0] - w1[u][0]) % nx + 0.5  # NoC1: -y, then -x
+        h0 = ((w0[u][0] - c[0]) % nx - 0.5) % nx + (w0[u][1] - c[1]) % ny  # NoC0: +x, then +y
+        return h0, h1
 
-    def hops0(c, wk):  # NoC0: +x to the DRAM column west of the worker, then +y
-        return ((wk[0] - c[0]) % nx - 0.5) % nx + (wk[1] - c[1]) % ny
+    return hops
 
+
+def bank_route_policy(geom: Geometry, grid: GridChoice, out, cores, perm):
+    """TAIL_BANK_ROUTE: {(x, y): (bank mask,)} for an interleaved DRAM output whose tile row is a whole number of bank
+    rounds (a tile's bank is then its column's: page = row * out_n + col), on an arch with a known NoC torus; the
+    reader (NoC0) writes the tail tiles of the banks its NoC reaches in fewer hops than the writer's NoC1 (ties
+    alternate by bank). None otherwise (TAIL_NC_PCT). Not on the bank-local split (bank_tail_policy owns it) nor under
+    a bank permutation whose tail split is keyed by slot rather than natural column."""
+    if not TAIL_BANK_ROUTE or grid.placement in ("bank", "zones"):
+        return None
+    mc = out.memory_config()
+    if mc.buffer_type != ttnn.BufferType.DRAM or mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
+        return None
+    perm = dict(perm)
+    if perm and not (perm["GM_BANK_PERM"] in ("1", "3") and perm["GM_PERM_OWNS_NAT"] == "1"):
+        return None
+    banks = ttnn.get_memory_view(out.device(), ttnn.BufferType.DRAM).num_banks
+    if not banks or banks > 32 or geom.out_n_tiles % banks:
+        return None
+    hops = _bank_hops(out.device(), banks, adjacent=True)
+    if hops is None:
+        return None
     pol = {}
-    for (x, y), (col0, w) in bank_cols.items():
-        if not w:
-            pol[(x, y)] = (0,)
-            continue
-        c, u = virt(ttnn.CoreCoord(x, y)), col0 % banks
-        h1, h0 = hops1(c, w1[u]), hops0(c, w0[u])
-        pol[(x, y)] = (w if h0 < h1 else 0 if h1 < h0 else (w * TAIL_NC_PCT) // 100,)
+    for _, _, core in cores:
+        mask = 0
+        for u in range(banks):
+            h0, h1 = hops((core.x, core.y), u)
+            if h0 < h1 or (h0 == h1 and u % 2):
+                mask |= 1 << u
+        pol[(core.x, core.y)] = (mask,)
     return pol
 
 

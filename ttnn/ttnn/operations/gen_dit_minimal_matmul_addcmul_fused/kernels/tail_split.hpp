@@ -32,8 +32,15 @@
 // split with a DRAM output -- the reader's tile count of every tail row, instead of TAIL_NC_PCT -- arrives as one
 // runtime arg right after the output chunk table, on both RISCs. Each RISC keeps its own NoC's DRAM endpoints.
 // Absent (0): TAIL_NC_PCT.
+// GM_TAIL_POLICY = 2 (Refinement 4, host TAIL_BANK_ROUTE): the bank route for an interleaved DRAM output whose row
+// width is a whole number of bank rounds (so a tile's bank is its column's, GM_TAIL_BANKS banks): the runtime arg is a
+// per-core mask over the banks -- the reader (NoC0) writes the tiles whose bank its NoC reaches in fewer hops, the
+// writer (NoC1) the rest. Each RISC keeps its own NoC's DRAM endpoints.
 #ifndef GM_TAIL_POLICY
 #define GM_TAIL_POLICY 0
+#endif
+#ifndef GM_TAIL_BANKS
+#define GM_TAIL_BANKS 1
 #endif
 // TAIL_SPLIT_BLOCKS (Refinement 4, host R1G_SPLIT_WRITES): how many of the core's trailing blocks (row-major (m-block,
 // n-block) order, the writer's order) are split. 1 = the last block only (the tail split proper, served after the
@@ -56,7 +63,7 @@ FORCE_INLINE uint32_t first_split_block(uint32_t total) {
 
 // The per-core tail policy (GM_TAIL_POLICY), or the defaults.
 struct Policy {
-    uint32_t reader_tiles;  // GM_TAIL_POLICY: the reader's tiles of every tail row (else unused)
+    uint32_t reader_tiles;  // GM_TAIL_POLICY 1: the reader's tiles of every tail row; 2: its bank mask (else unused)
 };
 
 // Reads the policy's runtime arg at `arg` (advanced) under GM_TAIL_POLICY; else the default, nothing read.
@@ -68,10 +75,12 @@ FORCE_INLINE Policy read_policy(uint32_t& arg) {
     }
 }
 
-// Does the reader (NCRISC) own tile n of a row of blk_cols valid tiles?
-FORCE_INLINE bool reader_owns(uint32_t n, uint32_t blk_cols, const Policy& p) {
+// Does the reader (NCRISC) own tile n of a row of blk_cols valid tiles (output column `col`)?
+FORCE_INLINE bool reader_owns(uint32_t n, uint32_t blk_cols, const Policy& p, uint32_t col) {
     if constexpr (mode == 1) {
-        if constexpr (GM_TAIL_POLICY != 0) {
+        if constexpr (GM_TAIL_POLICY == 2) {
+            return ((p.reader_tiles >> (col % GM_TAIL_BANKS)) & 1u) != 0;
+        } else if constexpr (GM_TAIL_POLICY != 0) {
             return n < p.reader_tiles;
         } else {
             return n < (blk_cols * TAIL_NC_PCT) / 100;

@@ -25,6 +25,11 @@
 // issuing every turn as soon as staging allowed put the whole walk's operand on the wire at once (round 0 landed after
 // ~40 us, round 1 after ~29); issuing a whole turn one round ahead delayed that round's ack by the ~6 us issue.
 // Chunk reads carry transaction id TRID and are retired by it alone, at the send.
+// Injector stagger (Refinement 4, host R1A_LINE_STAGGER): every core of a line walks round r as virtual round r + off,
+// `off` the same on the whole line (its index among the parallel lines), so round r's injectors form a diagonal over
+// the grid instead of one physical row / column whose DRAM reads and multicasts share the same NoC links. The rotating
+// channel only maps a round to its sender (round % span), so a line-wide offset is consistent; off = 0 is the plain
+// rotation.
 //
 // Contract: the operand CB is exactly DEPTH K-blocks of BLOCK_TILES pages and this RISC is its only producer; rounds
 // are called in order 0, 1, .. total - 1; `read(r, l1, k_lo, k_hi)` issues K rows [k_lo, k_hi) of round r's K-block
@@ -53,10 +58,12 @@ public:
     static_assert(DEPTH >= 1 && SPAN >= 1 && TRID >= 1 && K_ROWS >= 1 && WINDOW >= 1);
 
     // `phase`: this core's first turn (< SPAN), or SPAN when it never sends.
-    FORCE_INLINE Stream(uint32_t total, uint32_t phase, uint32_t stage_l1) :
+    // `off`: the line's virtual round offset (injector stagger), the same on every core of the line.
+    FORCE_INLINE Stream(uint32_t total, uint32_t phase, uint32_t stage_l1, uint32_t off = 0) :
         ring_base_(total != 0 ? get_write_ptr(CB) : 0),
         stage_(stage_l1),
         total_(total),
+        off_(off),
         pending_(phase < SPAN ? phase : total) {}
 
     FORCE_INLINE uint32_t slot(uint32_t r) const { return ring_base_ + (r % DEPTH) * BLOCK_BYTES; }
@@ -90,7 +97,7 @@ public:
             done_ = 0;  // staging is free again
         } else {
             MaybeDeviceZoneScope("line_recv");
-            receiver->receive(r);
+            receiver->receive(r + off_);
             cb_push_back(CB, BLOCK_TILES);
         }
     }
@@ -108,6 +115,7 @@ private:
     uint32_t ring_base_;
     uint32_t stage_;
     uint32_t total_;
+    uint32_t off_;
     uint32_t seq_ = 0;   // rounds walked
     uint32_t pending_;   // this core's next turn (>= seq_), or >= total_
     uint32_t done_ = 0;  // K rows of pending_ issued so far
@@ -121,11 +129,11 @@ FORCE_INLINE void round_if(Line& line, Noc noc, Sender& sender, Receiver& receiv
     }
 }
 
-// This core's first turn on a rotating channel (SPAN when it never sends).
+// This core's first turn on a rotating channel (SPAN when it never sends); `off`: the line's virtual round offset.
 template <uint32_t SPAN, typename Mc>
-FORCE_INLINE uint32_t first_turn(const Mc& mc) {
+FORCE_INLINE uint32_t first_turn(const Mc& mc, uint32_t off = 0) {
     for (uint32_t r = 0; r < SPAN; ++r) {
-        if (mc.should_send(r)) {
+        if (mc.should_send(r + off)) {
             return r;
         }
     }
