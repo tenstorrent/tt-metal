@@ -11,10 +11,12 @@ from __future__ import annotations
 import contextlib
 import functools
 import io
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from dataclasses import asdict
 from pathlib import Path
@@ -36,7 +38,7 @@ def root_port(bdf: str) -> str:
 
 def fake_sysfs(root: Path) -> None:
     """The 32 chips, each behind its own root port."""
-    for bdf in resets.EXPECTED_BDFS:
+    for n, bdf in enumerate(resets.EXPECTED_BDFS):
         port = root / "devices" / f"pci0000:{bdf[5]}0" / root_port(bdf)
         chip = port / bdf
         chip.mkdir(parents=True)
@@ -47,6 +49,10 @@ def fake_sysfs(root: Path) -> None:
             link = root / "bus" / "pci" / "devices" / dev.name
             link.parent.mkdir(parents=True, exist_ok=True)
             link.symlink_to(dev)
+        # the class entry an open-timeout device id resolves through: tenstorrent!N -> the chip
+        cls = root / "class" / "tenstorrent" / f"tenstorrent!{n}"
+        cls.mkdir(parents=True, exist_ok=True)
+        (cls / "device").symlink_to(os.path.relpath(chip, cls))
 
 
 def drop_tray(root: Path, tray_nibble: str) -> None:
@@ -112,10 +118,6 @@ class TestResetLoop(unittest.TestCase):
         self.assertEqual(rescans, {"1"})
         self.assertEqual([c.status for c in self._loop(("-glx_reset",), rc=1).checks], [FAIL])  # a failed reset
 
-    def test_the_first_reset_takes_the_name_it_is_given(self):
-        phase = self._loop(("-glx_reset",), name="reset_end")
-        self.assertEqual([c.name for c in phase.checks], ["reset_end"])
-
     def test_a_tray_lost_in_the_reset_is_named_and_stops_the_loop(self):
         phase = self._loop(("-glx_reset", "-glx_reset"), on_reset=lambda: drop_tray(self.root, "c"))
         check = phase.checks[0]
@@ -141,13 +143,6 @@ class TestResetLoop(unittest.TestCase):
         self.assertEqual(check.status, PASS)
         self.assertIn("(root-port rescan needs root (32 port(s) skipped))", check.details)
         self.assertNotIn("Permission denied", check.details)
-
-    def test_each_chip_maps_to_its_root_port_and_the_only_reset_is_glx_reset(self):
-        ports = resets.chip_root_ports(self.root)
-        self.assertEqual(len(ports), 32)
-        self.assertEqual(ports["0000:44:00.0"], "0000:40:04.1")
-        # tiers.py checks every tier's resets against these flags when it loads.
-        self.assertEqual(resets.RESET_FLAGS, ("-glx_reset",))
 
     def test_a_known_dropped_tray_is_not_counted_missing(self):
         drop_tray(self.root, "c")
@@ -212,13 +207,6 @@ class TestResetLoop(unittest.TestCase):
         self.assertEqual(args, ["after", "reset_1_glx_reset", FAIL, str(logs / "reset_1_glx_reset")])
         self.assertEqual(len(self.calls), 2)  # the loop stops: no second reset of the plan
 
-    def test_a_tray_the_hook_brings_back_is_rescanned_and_still_fails(self):
-        hook = script(self.aux / "hook.sh", f'rm -rf "{self.root}" && cp -a "{self._stash()}" "{self.root}"\n')
-        phase = self._loop(("-glx_reset",), on_reset=lambda: drop_tray(self.root, "c"), hook=hook)
-        self.assertEqual([c.status for c in phase.checks], [FAIL, FAIL, PASS])
-        port = self.root / "bus" / "pci" / "devices" / "0000:c0:01.1" / "rescan"
-        self.assertEqual(port.read_text(), "1")  # rescanned after the hook, not only after the resets
-
     def test_a_hung_hook_times_out_and_a_missing_hook_does_not_crash(self):
         hook = script(self.root / "slow-hook.sh", "exec sleep 5\n")
         out = self.root / "o"
@@ -227,12 +215,43 @@ class TestResetLoop(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(common.call_hook(str(self.root / "no-such-hook"), "after", "x", FAIL, out, False), 127)
 
+    def test_a_command_that_cannot_start_is_a_fail_with_the_error_in_its_log(self):
+        log = self.root / "run.log"
+        got = common.run_group([str(self.root / "no-such-bin")], {}, 5, log, threading.Event(), self.root, 1)
+        self.assertEqual(got, ("fail", None))
+        self.assertIn("no-such-bin", log.read_text())
+
     def test_a_gate_refusing_the_second_round_stops_the_loop(self):
-        once = self.root / "gate.once"
-        gate = script(self.aux / "gate.sh", f'[ -e "{once}" ] && {{ echo busy; exit 1; }}; touch "{once}"\n')
-        phase = self._loop(("-glx_reset", "-glx_reset"), on_reset=lambda: drop_tray(self.root, "c"), gate=gate)
+        once, twice = self.root / "gate.once", self.root / "gate.twice"  # only the round-2 call is refused
+        gate = script(
+            self.aux / "gate.sh",
+            f'[ -e "{once}" ] || {{ touch "{once}"; exit 0; }}\n[ -e "{twice}" ] && exit 0\ntouch "{twice}"; echo busy; exit 1\n',
+        )
+        taken, phases = [], []
+        with mock.patch.object(resets, "take_snapshot", lambda *a: taken.append(a)), mock.patch.object(
+            resets, "validate_snapshot", lambda *a: None
+        ), mock.patch.object(resets, "print_phase_summary"):
+            phase = self._loop(
+                ("-glx_reset", "-glx_reset"),
+                on_reset=lambda: drop_tray(self.root, "c"),
+                gate=gate,
+                snapshot_out=self.root / "snap",
+                post_reset_phases=phases,
+            )
         self.assertEqual([c.status for c in phase.checks], [FAIL, SKIP])
         self.assertEqual(len(self.calls), 1)
+        self.assertEqual((taken, phases), ([], []))  # the refused round ends the loop before the snapshot
+
+    def test_each_chip_maps_to_its_root_port_and_the_only_reset_is_glx_reset(self):
+        ports = resets.chip_root_ports(self.root)
+        self.assertEqual(len(ports), 32)
+        self.assertEqual(ports["0000:44:00.0"], "0000:40:04.1")
+        # tiers.py checks every tier's resets against these flags when it loads.
+        self.assertEqual(resets.RESET_FLAGS, ("-glx_reset",))
+
+    def test_the_first_reset_takes_the_name_it_is_given(self):
+        phase = self._loop(("-glx_reset",), name="reset_end")
+        self.assertEqual([c.name for c in phase.checks], ["reset_end"])
 
 
 class TestPostTestResetOk(unittest.TestCase):

@@ -82,6 +82,15 @@ def tray_boxes(coord_tray, trays):
     return out
 
 
+def gather_senders(i, rows, cols, ax):
+    """Chip i of the joined chip list (rows x cols chips per lane, lanes in order; the full mesh is one lane) ->
+    the senders of its all-gather on axis ax, in gather order: (joined index, row, column in its lane)."""
+    n = rows * cols
+    base, (r, c) = i - i % n, divmod(i % n, cols)
+    rc = [(q, c) for q in range(rows)] if ax == 0 else [(r, q) for q in range(cols)]
+    return [(base + sr * cols + sc, sr, sc) for sr, sc in rc]
+
+
 def describe(trays, chips, all_trays=TRAYS):
     """The log line: the loaded trays with their chips' BDFs, and the trays left enumerated but unloaded."""
 

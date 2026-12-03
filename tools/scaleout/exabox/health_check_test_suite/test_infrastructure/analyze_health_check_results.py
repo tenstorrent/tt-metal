@@ -76,7 +76,7 @@ EXCLUDED_CHECKS = {"snapshot_capture"}
 # for triage. The qsfp_* and eth_status_* entries name the ports at fault
 # ("ubb=2/asic=1/eth=6 -> ...", "UBB2/U6 ch4 (TRACE P9, dev 13)"), which is the
 # whole value of the row: truncated to 140 they say a link is down without
-# saying which.
+# saying which. erisc_debug names the ELFs a host still needs.
 DETAIL_RICH = {
     "pcie_gen",
     "gddr_speed",
@@ -99,7 +99,18 @@ DETAIL_RICH = {
     "eth_status_cable_lanes",
     "eth_status_cable_trays_alike",
     "eth_status_cabling",
+    "links_pair",
+    "links_sweep",
+    "tray_power",
+    "pcie_enum_count",
+    "pcie_aer_diff",
+    "asic_thermal_precheck",
+    "erisc_debug",
 }
+
+# every bus-bar check (diag/busbar.py BUSBAR: a step's own check, its hang/numeric/link faults) names its chips
+# or step; a prefix, since the step names come from the tier's BUSBAR_STEPS or busbar_parts.
+BUSBAR_PREFIX = "busbar_"
 
 # numeric forensic checks: dropped from checks_fact, folded into runs rollups.
 GDDR_INFO_PREFIX = "gddr_info_"
@@ -368,7 +379,7 @@ def checks_rows(report: dict, meta: dict):
         tp, tf = _testcases(c)
         ran = isinstance(tp, int) and (tp + tf) > 0
         executed = 0 if (cat == "stress_test" and not ran) else 1
-        cap = 400 if name in DETAIL_RICH else 140
+        cap = 400 if name in DETAIL_RICH or name.startswith(BUSBAR_PREFIX) else 140
         rows.append(
             {
                 "schema_version": meta["schema_version"],
@@ -529,7 +540,7 @@ def _validate(runs, checks):
     """Validate emitted rows against the Pydantic schema (health_check_models)
     when importable. Best-effort: logs drift, never blocks CSV production."""
     try:
-        from utils.health_check_models import RunRecord, CheckRecord
+        from utils.health_check_models import CheckRecord, RunRecord
     except Exception:
         return
     bad = 0
@@ -575,6 +586,7 @@ def analyze(
     discard=None,
     discard_reason=None,
     run_id_suffix="",
+    timestamp=None,
 ):
     """Translate a normalized diag_report.json dict into runs.csv (+ checks.csv).
 
@@ -585,9 +597,12 @@ def analyze(
     A truthy ``discard`` (e.g. run_health_check.py --exclude) forces discard=1 with
     ``discard_reason`` so a full end-to-end dev run still uploads but stays out of
     the fleet dashboards; it takes precedence over the report's own dry_run flag.
+
+    ``timestamp`` (ISO 8601 UTC) dates the rows; it defaults to now. Pass the run's own
+    time when analyzing a run after the fact, as ship_manual_runs.py does.
     """
     os.makedirs(csv_output_dir, exist_ok=True)
-    ts = now_iso()
+    ts = timestamp or now_iso()
     # run_id_suffix disambiguates the pre-reboot row from the post-reboot one
     # (Slurm reuses the job id on requeue); slurm_job_id column stays the raw id.
     base = os.path.join(csv_output_dir, f"health_check_{hostname}_{slurm_job_id}{run_id_suffix}")

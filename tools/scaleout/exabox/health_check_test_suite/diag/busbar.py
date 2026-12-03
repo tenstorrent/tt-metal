@@ -60,6 +60,7 @@ SYS = Path("/sys")
 GALAXY_DIR = SUITE_DIR / "galaxy"  # the programs of a "part" step (tiers.parts_plan)
 READBACKS = ("chunk_sched.py", "numeric_report.py")  # the readback programs a galaxy_dir needs too
 READBACK_S = 60  # each readback report's own bound
+PINPOINT_S = 300  # the numeric pinpoint's own time budget after a numeric FAIL
 TAIL_LINES = 40  # the part's own last lines, where a CCL error shows
 CCL_ERR = re.compile(
     r"Timed out while waiting for active ethernet core|\| *critical *\|.*erisc"
@@ -175,20 +176,64 @@ def _load_sched(path: Path):
     return mod
 
 
+def _rows(path: Path) -> list[dict]:
+    """The JSON rows of a part's rows.jsonl (none when it is missing); a line that is not a row is skipped."""
+    out = []
+    for ln in path.read_text(errors="replace").splitlines() if path.is_file() else ():
+        try:
+            r = json.loads(ln)
+        except ValueError:
+            continue
+        if isinstance(r, dict):
+            out.append(r)
+    return out
+
+
+def chunk_of(rows: Path, gdir: Path | None = None, numeric: bool = False) -> dict:
+    """{"chunk": k, "chunks": n} (1-based) from chunk_sched's rows of the part: the first chunk whose verify read a chip
+    wrong when ``numeric``, else the chunk the load was in when it stopped; {} for a step with no chunk rows."""
+    sched, rs = _chunk_sched(gdir), _rows(rows)
+    n = sched.nchunks(rs)
+    firsts = [c["first_chunk"] for c in sched.numeric([r for r in rs if r.get("event") == "verify"]).values()]
+    ks = [k for k in firsts if k is not None] if numeric else []
+    ks = ks or [r["k"] for r in rs if r.get("event") == "chunk" and isinstance(r.get("k"), int)][-1:]
+    return {"chunk": min(ks) + 1, "chunks": n} if ks and n else {}
+
+
+def numeric_pinpoint(tt_metal: Path, bad: dict[str, str], out: Path, gdir: Path | None = None) -> list[str]:
+    """After a numeric FAIL: numeric_pinpoint.py narrows each failing chip's fault to a unit, core and k/N
+    (the load's step has ended, the devices are free); its NUMERIC-PINPOINT lines, [] when it cannot run."""
+    g = Path(gdir or GALAXY_DIR)
+    out.mkdir(parents=True, exist_ok=True)
+    numeric, result = out / "numeric.txt", out / "pinpoint.json"
+    numeric.write_text("".join(f"NUMERIC FAIL {b} (tray ?): {why}\n" for b, why in bad.items()))
+    py = resolve_triage_python(tt_metal)
+    try:
+        subprocess.run(
+            [py, str(g / "numeric_pinpoint.py"), "--numeric", str(numeric), "--result", str(result)],
+            capture_output=True,
+            text=True,
+            timeout=PINPOINT_S + READBACK_S,
+            cwd=g,
+        )
+        r = subprocess.run(
+            [sys.executable, str(g / "pinpoint_verdict.py"), "report", str(numeric), "-", str(result)],
+            capture_output=True,
+            text=True,
+            timeout=READBACK_S,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [ln for ln in r.stdout.splitlines() if ln.startswith("NUMERIC-PINPOINT ")]
+
+
 def link_fault(tail: list[str], rows: Path, gdir: Path | None = None) -> bool:
     """True when a failed part step is a CCL failure: chunk_sched's per-chip numeric over its rows names CCL parts
     alone on every chip that mismatched, or a CCL or hang error is in the part's own last lines, which count whatever
     the verify says. A chip that fails a chip-local part, or mismatches with no part named, is a numeric fault and
     spreads h3 to the others; a plain error is not a link fault."""
     sched = _chunk_sched(gdir)
-    verifies = []
-    for ln in rows.read_text(errors="replace").splitlines() if rows.is_file() else ():
-        try:
-            r = json.loads(ln)
-        except ValueError:
-            continue
-        if isinstance(r, dict) and r.get("event") == "verify":
-            verifies.append(r)
+    verifies = [r for r in _rows(rows) if r.get("event") == "verify"]
     bad = [c for c in sched.numeric(verifies).values() if c["parts"] or c["mismatched"]]
     if bad and all(c["parts"] and c["parts"] <= sched.CCL_PARTS for c in bad):
         return True
@@ -431,6 +476,7 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdi
         if status == "hang":
             capture_events(phase, False, logs_dir, datetime.fromtimestamp(t0, timezone.utc))
             chip = hung_chip(text, bdfs)
+            data.update(chunk_of(logs_dir / st.name / "rows.jsonl", gdir))
             kill_process_group(proc, STOP_GRACE_S)
             why = f"{chip or 'a chip'} hung in {st.name}, access stopped -> CHIP/BOARD (log {log_path})"
             _add(phase, BUSBAR_HANG, FAIL, why, data=data, parts=[chip] if chip else [], ip="asic")
@@ -449,6 +495,8 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdi
             data["vdd_min_mv"] = {b: vmin[b] for b in bad if b in vmin}
             at = "; ".join(f"{b} AICLK {data['aiclk_mhz'].get(b, '?')} MHz, vdd_min {vmin.get(b, '?')} mV" for b in bad)
             why = f"{', '.join(bad)} wrong output in {st.name} ({at}): {next(iter(bad.values()))}"
+            data.update(chunk_of(logs_dir / st.name / "rows.jsonl", gdir, numeric=True))
+            data["pinpoint"] = [] if stop.is_set() else numeric_pinpoint(tt_metal, bad, logs_dir / st.name, gdir)
             _add(phase, BUSBAR_NUMERIC, FAIL, why, data=data, parts=sorted(bad), ip="asic")
         else:
             ok = status == "ok" and not part_fails

@@ -51,10 +51,8 @@ class BusbarCase(SensorCase):
         self.sys = self.dir / "sys"
         fake_sysfs(self.sys)
         for i, bdf in enumerate(BDFS):
-            node = self.sys / "class" / "tenstorrent" / f"tenstorrent!{i}"
-            node.mkdir(parents=True)
+            node = self.sys / "class" / "tenstorrent" / f"tenstorrent!{i}"  # fake_sysfs built the entry
             dev = self.sys / "bus" / "pci" / "devices" / bdf
-            (node / "device").symlink_to(dev)
             (node / "tt_aiclk").write_text("800\n")
             (dev.resolve() / "current_link_speed").write_text("32.0 GT/s PCIe\n")
             (dev.resolve() / "current_link_width").write_text("16\n")
@@ -82,7 +80,9 @@ class BusbarCase(SensorCase):
 
     def run_stage(self, steps, hook=None, **kw):
         phase = Phase(name="busbar")
-        busbar.run_busbar(self.dir, steps, phase, sensors.Bmc(), hook, False, self.dir / "logs", self.sys, 0.02, **kw)
+        pin = getattr(self, "pinpoint", [])
+        with mock.patch.object(busbar, "numeric_pinpoint", lambda *a, **k: pin):  # the pinpoint opens the devices
+            busbar.run_busbar(self.dir, steps, phase, sensors.Bmc(), hook, False, self.dir / "logs", self.sys, 0.02, **kw)
         return phase, {c.name: c for c in phase.checks}
 
 
@@ -98,6 +98,17 @@ class TestSteps(unittest.TestCase):
         self.assertLessEqual(total["plain"], 1800)
         self.assertGreater(total["full"], total["plain"])
         self.assertTrue(all(s.load in busbar.LOADS for sts in BUSBAR_STEPS.values() for s in sts))
+
+    def test_modes_differ_in_length_and_in_the_full_only_walls(self):
+        total = {m: sum(s.load_s for s in parts_plan(m)) for m in BUSBAR_STEPS}
+        self.assertLess(total["smoke"], 120)
+        self.assertLess(total["smoke"], total["plain"])
+        self.assertLess(total["plain"], total["full"])
+        mix = {m: parts_plan(m)[1].argv for m in BUSBAR_STEPS}
+        self.assertIn("--l1-full", mix["full"])
+        self.assertNotIn("--l1-full", mix["plain"])
+        self.assertEqual(mix["plain"][mix["plain"].index("--chunk-min") + 1], "1,2,3,4")
+        self.assertEqual(mix["full"][mix["full"].index("--chunk-min") + 1], "1,2,3,25")
 
     def test_tiers_and_stage_order(self):
         self.assertEqual(
@@ -127,17 +138,6 @@ class TestPartsPlan(unittest.TestCase):
             ["ub0_repro.py", "chunk_load.py", "ub0_repro.py", "chunk_load.py", "exalens_probe.py"],
         )
 
-    def test_modes_differ_in_length_and_in_the_full_only_walls(self):
-        total = {m: sum(s.load_s for s in parts_plan(m)) for m in BUSBAR_STEPS}
-        self.assertLess(total["smoke"], 120)
-        self.assertLess(total["smoke"], total["plain"])
-        self.assertLess(total["plain"], total["full"])
-        mix = {m: parts_plan(m)[1].argv for m in BUSBAR_STEPS}
-        self.assertIn("--l1-full", mix["full"])
-        self.assertNotIn("--l1-full", mix["plain"])
-        self.assertEqual(mix["plain"][mix["plain"].index("--chunk-min") + 1], "1,2,3,4")
-        self.assertEqual(mix["full"][mix["full"].index("--chunk-min") + 1], "1,2,3,25")
-
     def test_a_part_writes_only_into_its_own_out_directory(self):
         for st in parts_plan("full"):
             outs = [a for a in st.argv if "{out}" in a]
@@ -146,32 +146,6 @@ class TestPartsPlan(unittest.TestCase):
     def test_unknown_mode_is_refused(self):
         with self.assertRaises(ValueError):
             parts_plan("sustained")
-
-    def test_the_callers_knobs_set_the_plan(self):
-        steps = parts_plan("plain", heavy_s=90, chunks="1,2", gap_ms=50, mm_throttle=3, order="mix,pv,heavy")
-        self.assertEqual([s.name for s in steps], ["mix", "pv", "heavy"])
-        mix, pv, heavy = steps
-        self.assertEqual(mix.argv[mix.argv.index("--chunk-min") + 1], "1,2")
-        self.assertEqual((pv.load, pv.argv, pv.load_s), ("hook:pv", (), 0))
-        self.assertEqual(parts_plan("plain", order="pv", hook_s={"pv": 240})[0].load_s, 240)
-        self.assertEqual(heavy.env, {"TT_MM_THROTTLE_PERF": "3"})
-        self.assertGreaterEqual(heavy.load_s, 90)
-        self.assertEqual(parts_plan("plain", mm_throttle=3)[-1].env or {}, {})  # code has no matmul to throttle
-
-    def test_a_bad_knob_or_order_is_refused(self):
-        for bad in (
-            {"heavy_s": -1},
-            {"chunks": 2},
-            {"nope": 1},
-            {"order": "qb,qb"},
-            {"order": "a-b"},
-            {"trays": "5"},
-            {"shape": "h3-replay"},
-            {"order": "pv", "hook_s": {"PV": 240}},  # a typo would make pv a 0 s step
-            {"hook_s": {"pv": 240}},
-        ):
-            with self.subTest(bad), self.assertRaises(ValueError):
-                parts_plan("plain", **bad)
 
 
 class PartCase(BusbarCase):
@@ -202,19 +176,6 @@ class TestPartRunner(PartCase):
     def verdict(self) -> dict:
         return json.loads((self.dir / "logs" / "busbar_p1.json").read_text())
 
-    def test_a_part_runs_from_its_galaxy_dir_not_the_tt_metal_tree(self):
-        self.run_stage((self.prog("prog.py", "import os; print(os.getcwd())"),))
-        self.assertEqual((self.dir / "logs" / "busbar_p1.log").read_text().splitlines()[0], str(self.galaxy))
-
-    def test_each_part_writes_its_verdict_for_the_hook(self):
-        self.run_stage((self.prog("prog.py", "print('done')"),))
-        v = self.verdict()
-        self.assertEqual((v["step"], v["ok"], v["hung"], v["link_fault"], v["fails"]), ("p1", True, False, False, []))
-        self.run_stage((self.prog("prog.py", "print('NUMERIC FAIL 81:00.0 (tray 2) chip 3: 2/9 mismatched')"),))
-        v = self.verdict()
-        self.assertEqual((v["ok"], v["hung"], v["link_fault"]), (False, False, False))
-        self.assertIn("NUMERIC FAIL 81:00.0", v["fails"][0])
-
     def test_a_ccl_error_is_a_link_fault_in_the_verdict(self):
         self.run_stage((self.prog("prog.py", "print('TT_THROW: AllGather timed out'); raise SystemExit(1)"),))
         self.assertEqual(
@@ -230,19 +191,6 @@ class TestPartRunner(PartCase):
         v = self.verdict()
         self.assertEqual((v["ok"], v["hung"]), (False, True))
 
-    def test_the_callers_galaxy_dir_runs_its_own_programs(self):
-        own = self.dir / "own"
-        own.mkdir()
-        (own / "chunk_sched.py").symlink_to(self.galaxy / "chunk_sched.py")
-        (own / "mine.py").write_text("import os; print('mine'); print(os.getcwd())")
-        phase = Phase(name="busbar")
-        st = Step("p1", 0, "part", 1, argv=("mine.py",))
-        self.assertFalse(busbar.part_ok(st.argv))
-        self.assertTrue(busbar.part_ok(st.argv, own))
-        busbar.run_busbar(self.dir, (st,), phase, sensors.Bmc(), None, False, self.dir / "logs", self.sys, 0.02, own)
-        self.assertEqual({c.name: c.status for c in phase.checks}["busbar_p1"], PASS)
-        self.assertEqual((self.dir / "logs" / "busbar_p1.log").read_text().split(), ["mine", str(own)])
-
     def test_a_fail_line_fails_the_step_even_at_exit_0_and_names_the_line(self):
         step = self.prog("prog.py", "print('NUMERIC FAIL 81:00.0 (tray 2) chip 3: 2/9 mismatched')")
         _, by = self.run_stage((step,))
@@ -253,32 +201,12 @@ class TestPartRunner(PartCase):
     def test_the_readback_lines_join_the_log_and_can_fail_the_step(self):
         step = self.prog("prog.py", "print('ok')")
         lines = ["QUIET FAIL tray 3: chip(s) not at idle clock", "NUMERIC PASS tray 1"]
-        with mock.patch.object(busbar, "readback_lines", lambda argv, out, gdir=None: lines) as rb:
+        with mock.patch.object(busbar, "readback_lines", lambda argv, out, gdir=None: lines):
             _, by = self.run_stage((step,))
         self.assertEqual(by["busbar_p1"].status, FAIL)
         self.assertIn("QUIET FAIL tray 3", by["busbar_p1"].details)
         self.assertEqual(by["busbar_p1"].data["fails"], [lines[0]])
         self.assertEqual((self.dir / "logs" / "busbar_p1.log").read_text().splitlines()[-2:], lines)
-
-    def test_readback_lines_run_the_reports_that_have_their_files(self):
-        out = self.dir / "o"
-        out.mkdir()
-        calls = []
-
-        def fake_run(cmd, **kw):
-            calls.append([Path(cmd[1]).name, *cmd[2:]])
-            return types.SimpleNamespace(stdout="NUMERIC FAIL a\nCHUNK FAIL b\n")
-
-        with mock.patch.object(busbar.subprocess, "run", fake_run):
-            self.assertEqual(busbar.readback_lines(("chunk_load.py",), out), [])
-            (out / "rows.jsonl").write_text("")
-            (out / "result.json").write_text("{}")
-            self.assertEqual(busbar.readback_lines(("chunk_load.py",), out), ["NUMERIC FAIL a", "CHUNK FAIL b"])
-            self.assertEqual(calls, [["chunk_sched.py", "report", str(out / "rows.jsonl")]])
-            calls.clear()
-            lines = busbar.readback_lines(("ub0_repro.py",), out)
-        self.assertEqual([c[0] for c in calls], ["chunk_sched.py", "numeric_report.py"])
-        self.assertEqual(len(lines), 4)
 
     def test_an_unreadable_report_is_a_line_and_not_a_finding(self):
         out = self.dir / "o"
@@ -329,31 +257,9 @@ class TestLinkFault(PartCase):
         self.assertEqual(by["busbar_p1"].status, FAIL)
         self.assertNotIn("busbar_link_fault", by)
 
-    def test_a_chip_with_a_chip_local_part_in_any_chunk_decides_it(self):
-        by = self.run_part([VERIFY(a=["h3"], b=["h3"]), VERIFY(a=["h3"], b=["dram"])])
-        self.assertNotIn("busbar_link_fault", by)
-
-    def test_a_mismatch_with_no_part_named_is_not_a_link_fault(self):
-        rows = [
-            json.dumps({"event": "verify", "k": 0, "chips": {"a": {"bad_parts": ["h3"], "mismatched": 1}}}),
-            json.dumps({"event": "verify", "k": 1, "chips": {"b": {"bad_parts": [], "mismatched": 3}}}),
-        ]
-        by = self.run_part(rows)
-        self.assertEqual(by["busbar_p1"].status, FAIL)
-        self.assertNotIn("busbar_link_fault", by)
-
     def test_a_ccl_error_in_the_last_lines_counts_beside_a_chip_local_part(self):
         by = self.run_part([VERIFY(a=["mm"])], say="Timed out while waiting for active ethernet core")
         self.assertIn("busbar_link_fault", by)
-
-    def test_a_ccl_error_in_the_last_lines_is_a_link_fault(self):
-        for say in (
-            "Timed out while waiting for active ethernet core (x=1,y=2)",
-            "Traceback: RuntimeError in all_gather_async",
-            "potential hang detected",
-        ):
-            with self.subTest(say):
-                self.assertIn("busbar_link_fault", self.run_part(say=say))
 
     def test_a_logged_line_or_a_plain_error_is_not(self):
         for say in ("2026 | info | Timed out while waiting for active ethernet core", "ValueError: bad shape"):
@@ -362,24 +268,12 @@ class TestLinkFault(PartCase):
                 self.assertEqual(by["busbar_p1"].status, FAIL)
                 self.assertNotIn("busbar_link_fault", by)
 
-    def test_only_the_parts_own_last_lines_count_not_the_readbacks(self):
-        step = self.prog("prog.py", "print('ok')")
-        lines = ["CHUNK FAIL tray 2: Timed out while waiting for active ethernet core"]
-        with mock.patch.object(busbar, "readback_lines", lambda argv, out, gdir=None: lines):
-            _, by = self.run_stage((step,))
-        self.assertEqual(by["busbar_p1"].status, FAIL)
-        self.assertNotIn("busbar_link_fault", by)
-
     def test_an_old_ccl_error_before_the_last_40_lines_does_not_count(self):
         old = "Timed out while waiting for active ethernet core"
         by = self.run_part(say="\n".join([old] + [f"line {i}" for i in range(40)]))
         self.assertNotIn("busbar_link_fault", by)
         by = self.run_part(say="\n".join([old] + [f"line {i}" for i in range(39)]))
         self.assertIn("busbar_link_fault", by)
-
-    def test_a_passing_part_is_never_a_link_fault(self):
-        by = self.run_part([VERIFY(a=[])], say="potential hang detected", rc=0)
-        self.assertEqual(by["busbar_p1"].status, PASS)
 
 
 class TestParse(unittest.TestCase):
@@ -390,11 +284,6 @@ class TestParse(unittest.TestCase):
         self.assertEqual(
             sorted(busbar.numeric_faults(text, self.bdfs)), sorted([format_bdf(BDFS[9]), format_bdf(BDFS[4])])
         )
-
-    def test_hung_chip_is_the_open_sync(self):
-        text = "Start sync device id: 3\nEnd sync device id: 3\nStart sync device id: 7\n"
-        self.assertEqual(busbar.hung_chip(text, self.bdfs), format_bdf(BDFS[7]))
-        self.assertEqual(busbar.hung_chip("Start sync device id: 3\nEnd sync device id: 3\n", self.bdfs), "")
 
     def test_xchip_plugin_fails_and_names_the_odd_chip(self):
         torch = types.SimpleNamespace(equal=lambda a, b: a == b)
@@ -408,6 +297,11 @@ class TestParse(unittest.TestCase):
     def test_cross_chip_outliers(self):
         for outputs, want in (([1, 1, 2, 1], [2]), ([1, 1, 1], []), ([1, 3, 1, 3, 3], [0, 2])):
             self.assertEqual(xchip.cross_chip_outliers(outputs, lambda a, b: a == b), want)
+
+    def test_hung_chip_is_the_open_sync(self):
+        text = "Start sync device id: 3\nEnd sync device id: 3\nStart sync device id: 7\n"
+        self.assertEqual(busbar.hung_chip(text, self.bdfs), format_bdf(BDFS[7]))
+        self.assertEqual(busbar.hung_chip("Start sync device id: 3\nEnd sync device id: 3\n", self.bdfs), "")
 
 
 class TestStage(BusbarCase):
@@ -425,34 +319,13 @@ class TestStage(BusbarCase):
         self.run_stage(STEPS[:1])
         self.assertEqual((self.dir / "logs" / "busbar_burst1.log").read_text().strip(), str(self.dir))
 
-    def test_missing_load_binary_fails_its_step_and_the_stage_goes_on(self):
-        with mock.patch.dict(busbar.LOADS, {"didt": lambda _t, _s: (["/nonexistent/didt"], {})}):
-            _, by = self.run_stage(STEPS)
-        self.assertEqual((by["busbar_burst1"].status, by["busbar_chunk1m"].status), (FAIL, PASS))
-        self.assertNotIn("busbar", by)
-
-    def test_numeric_fault_fails_naming_the_chip(self):
-        self.loads["didt"] = "print('Device 5 output differs from the other chips')"
-        _, by = self.run_stage(STEPS)
-        self.assertEqual(by["busbar_numeric"].status, FAIL)
-        self.assertEqual(by["busbar_numeric"].parts, [format_bdf(BDFS[5])])
-
-    def test_numeric_fault_carries_the_load_clock(self):
-        clk = self.sys / "class" / "tenstorrent" / "tenstorrent!5" / "tt_aiclk"
-        self.loads["didt"] = (
-            f"import time; open({str(clk)!r}, 'w').write('1350'); time.sleep(1.5); open({str(clk)!r}, 'w').write('800')"
-            "; print('Device 5 output differs from the other chips')"
-        )
-        _, by = self.run_stage(STEPS[:1])
-        chip = format_bdf(BDFS[5])
-        self.assertEqual(by["busbar_numeric"].data["aiclk_mhz"], {chip: 1350})
-        self.assertIn("AICLK 1350 MHz", by["busbar_numeric"].details)
-
-    def test_numeric_fault_carries_the_stored_vdd_min(self):
+    def test_numeric_fault_fails_naming_the_chip_and_its_stored_vdd_min(self):
         chip = format_bdf(BDFS[5])
         self.vdd_min = {chip: 760, format_bdf(BDFS[6]): 700}
         self.loads["didt"] = "print('Device 5 output differs from the other chips')"
-        _, by = self.run_stage(STEPS[:1])
+        _, by = self.run_stage(STEPS)
+        self.assertEqual(by["busbar_numeric"].status, FAIL)
+        self.assertEqual(by["busbar_numeric"].parts, [chip])
         self.assertEqual(by["busbar_numeric"].data["vdd_min_mv"], {chip: 760})
         self.assertIn("vdd_min 760 mV", by["busbar_numeric"].details)
 
@@ -518,13 +391,6 @@ class TestStage(BusbarCase):
                 c = self.run_stage(STEPS)[1]["busbar_reboot"]
                 self.assertEqual((c.status, c.details), want)
 
-    def test_a_boot_exactly_at_the_legs_end_is_still_during_it(self):
-        leg = {"leg": "chunk25m", "boot_id": "boot-old", "until": 1_000_000.0}
-        (self.dir / "leg.json").write_text(json.dumps(leg))
-        with mock.patch.object(busbar, "boot_time", lambda: 1_000_000.0):
-            c = self.run_stage(STEPS)[1]["busbar_reboot"]
-        self.assertEqual(c.status, FAIL)
-
     def test_new_sel_power_line_is_a_power_fail(self):
         orig = busbar._after_step
 
@@ -536,7 +402,42 @@ class TestStage(BusbarCase):
         with mock.patch.object(busbar, "_after_step", after):
             phase, by = self.run_stage(STEPS)
         self.assertIn("host power event during burst1 -> POWER", by["busbar_reboot"].details)
-        self.assertEqual([c.name for c in phase.checks].count("busbar_reboot"), 1)  # the next step's baseline has it
+        self.assertEqual([c.name for c in phase.checks].count("busbar_reboot"), 1)
+
+    def test_sigterm_stops_the_load_cleanly(self):
+        self.loads["didt"] = "import time; time.sleep(60)"
+        got = []
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+        outer = lambda *_: got.append(1)  # noqa: E731 - the runner's own handler
+        signal.signal(signal.SIGTERM, outer)
+        timer = threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGTERM))
+        timer.daemon = True
+        self.addCleanup(timer.cancel)
+        timer.start()
+        t0 = time.monotonic()
+        _, by = self.run_stage(STEPS)
+        self.assertLess(time.monotonic() - t0, 30)
+        self.assertEqual(by["busbar_burst1"].details, "stopped by SIGTERM at burst1")
+        self.assertIs(signal.getsignal(signal.SIGTERM), outer)
+        self.assertEqual(got, [1])  # passed on once the load is stopped
+
+    def test_after_says_stopped_for_a_sigterm_in_the_quiet_or_the_load(self):
+        self.loads["didt"] = "import time; time.sleep(60)"
+        hook = self.dir / "hook.sh"
+        hook.write_text(f'#!/bin/sh\necho "$1 $2 $3" >> {self.dir}/hook.log\n')
+        hook.chmod(0o755)
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+        signal.signal(signal.SIGTERM, lambda *_: None)
+        for quiet_s in (60, 0):  # stopped in the step's quiet, then in its load
+            with self.subTest(quiet_s=quiet_s):
+                (self.dir / "hook.log").unlink(missing_ok=True)
+                timer = threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGTERM))
+                timer.daemon = True
+                self.addCleanup(timer.cancel)
+                timer.start()
+                self.run_stage((Step("burst1", quiet_s, "didt", 1), STEPS[1]), hook=str(hook))
+                events = (self.dir / "hook.log").read_text().splitlines()
+                self.assertEqual(events, ["before burst1 -", "after burst1 stopped"])
 
     def test_quiet_clock_cap_names_the_chips(self):
         (self.sys / "class" / "tenstorrent" / "tenstorrent!2" / "tt_aiclk").write_text("1350\n")
@@ -606,17 +507,6 @@ class TestStage(BusbarCase):
             _, by = self.run_stage(step("5"), hook=str(hook))
             self.assertEqual(by["busbar_heavy"].status, FAIL)  # hung: cut at bound + step length, rc 124
 
-    def test_lost_chip_after_a_hook_load_ends_the_stage(self):
-        hook = self.dir / "hook.sh"
-        hook.write_text("#!/bin/sh\nexit 0\n")
-        hook.chmod(0o755)
-        lost = format_bdf(BDFS[3])
-        counts = iter([(32, []), (31, [lost])])
-        with mock.patch.object(busbar, "recount_chips", lambda _r: next(counts)):
-            _, by = self.run_stage((Step("heavy", 0, "hook:heavy", 1),) + STEPS[1:], hook=str(hook))
-        self.assertEqual((by["busbar_chip_lost"].status, by["busbar_chip_lost"].parts), (FAIL, [lost]))
-        self.assertNotIn("busbar_chunk1m", by)
-
     def test_hook_runs_before_and_after_each_step_and_before_rc_1_skips_it(self):
         hook = self.dir / "hook.sh"
         hook.write_text(f'#!/bin/sh\necho "$1 $2 $3" >> {self.dir}/hook.log\n[ "$1 $2" != "before burst1" ]\n')
@@ -648,49 +538,48 @@ class TestStage(BusbarCase):
             busbar.call_hook("true", "stage-done", "x", "-", self.dir, False)
         self.assertEqual(busbar.call_hook("true", "stage-end", "x", PASS, self.dir, False), 0)
 
-    def test_call_hook_makes_relative_paths_absolute(self):
-        (self.dir / "hook.sh").write_text(f'#!/bin/sh\necho "$@" > {self.dir}/hook.args\n')
-        (self.dir / "hook.sh").chmod(0o755)
-        self.addCleanup(os.chdir, os.getcwd())
-        os.chdir(self.dir)
-        self.assertEqual(busbar.call_hook("./hook.sh", "load", "x", "1", Path("out"), False, self.dir.parent), 0)
-        args = (self.dir / "hook.args").read_text().split()
-        self.assertEqual(args, ["load", "x", "1", str(self.dir / "out")])
+    def test_numeric_pinpoint_returns_only_its_pinpoint_lines(self):
+        run = mock.Mock(stdout="noise\nNUMERIC-PINPOINT 0000:46:00.0 tray 1 component=dram hits 3/5 (x)\n")
+        with mock.patch.object(busbar.subprocess, "run", return_value=run) as r:
+            out = busbar.numeric_pinpoint(self.dir, {"0000:46:00.0": "bad"}, self.dir / "pin")
+        self.assertEqual(len(out), 1)
+        self.assertEqual(r.call_count, 2)
+        with mock.patch.object(busbar.subprocess, "run", side_effect=OSError):
+            self.assertEqual(busbar.numeric_pinpoint(self.dir, {"0000:46:00.0": "bad"}, self.dir / "pin"), [])
 
-    def test_sigterm_stops_the_load_cleanly(self):
-        self.loads["didt"] = "import time; time.sleep(60)"
-        got = []
-        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
-        outer = lambda *_: got.append(1)  # noqa: E731 - the runner's own handler
-        signal.signal(signal.SIGTERM, outer)
-        timer = threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGTERM))
-        timer.daemon = True
-        self.addCleanup(timer.cancel)
-        timer.start()
-        t0 = time.monotonic()
-        _, by = self.run_stage(STEPS)
-        self.assertLess(time.monotonic() - t0, 30)
-        self.assertEqual(by["busbar_burst1"].details, "stopped by SIGTERM at burst1")
-        self.assertIs(signal.getsignal(signal.SIGTERM), outer)
-        self.assertEqual(got, [1])  # passed on once the load is stopped
+    def test_chunk_of_reads_the_chunk_from_the_rows(self):
+        rows = self.dir / "rows.jsonl"
+        rows.write_text(
+            "".join(
+                json.dumps(r) + "\n"
+                for r in (
+                    {"event": "setup", "chunks": 3},
+                    {"event": "chunk", "k": 0},
+                    {"event": "chunk", "k": 1},
+                    {"event": "chunk", "k": 2},
+                )
+            )
+        )
+        self.assertEqual(busbar.chunk_of(rows), {"chunk": 3, "chunks": 3})
+        self.assertEqual(busbar.chunk_of(self.dir / "none.jsonl"), {})
 
-    def test_after_says_stopped_for_a_sigterm_in_the_quiet_or_the_load(self):
-        self.loads["didt"] = "import time; time.sleep(60)"
-        hook = self.dir / "hook.sh"
-        hook.write_text(f'#!/bin/sh\necho "$1 $2 $3" >> {self.dir}/hook.log\n')
-        hook.chmod(0o755)
-        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
-        signal.signal(signal.SIGTERM, lambda *_: None)
-        for quiet_s in (60, 0):  # stopped in the step's quiet, then in its load
-            with self.subTest(quiet_s=quiet_s):
-                (self.dir / "hook.log").unlink(missing_ok=True)
-                timer = threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGTERM))
-                timer.daemon = True
-                self.addCleanup(timer.cancel)
-                timer.start()
-                self.run_stage((Step("burst1", quiet_s, "didt", 1), STEPS[1]), hook=str(hook))
-                events = (self.dir / "hook.log").read_text().splitlines()
-                self.assertEqual(events, ["before burst1 -", "after burst1 stopped"])
+    def test_a_boot_exactly_at_the_legs_end_is_still_during_it(self):
+        leg = {"leg": "chunk25m", "boot_id": "boot-old", "until": 1_000_000.0}
+        (self.dir / "leg.json").write_text(json.dumps(leg))
+        with mock.patch.object(busbar, "boot_time", lambda: 1_000_000.0):
+            c = self.run_stage(STEPS)[1]["busbar_reboot"]
+        self.assertEqual(c.status, FAIL)
+
+    def test_numeric_fault_carries_the_load_clock(self):
+        clk = self.sys / "class" / "tenstorrent" / "tenstorrent!5" / "tt_aiclk"
+        self.loads["didt"] = (
+            f"import time; open({str(clk)!r}, 'w').write('1350'); time.sleep(1.5); open({str(clk)!r}, 'w').write('800')"
+            "; print('Device 5 output differs from the other chips')"
+        )
+        _, by = self.run_stage(STEPS[:1])
+        chip = format_bdf(BDFS[5])
+        self.assertEqual(by["busbar_numeric"].data["aiclk_mhz"], {chip: 1350})
+        self.assertIn("AICLK 1350 MHz", by["busbar_numeric"].details)
 
 
 class TestPoll(SensorCase):

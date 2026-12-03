@@ -188,7 +188,15 @@ def pair_test(
             ]
         else:
             failed += _round(d, r, disc, seconds, tt_metal, sys_root)
-    what = "; ".join(f"{f['pair']} (channels {','.join(map(str, f['channels']))}): {f['why']}" for f in failed)
+
+    # B4: a per-link fix line: each failed pair says whether its ends are QSFP-DD ports (a cable
+    # to reseat or replace) or trace ports (that tray's board), with the port pair and channels.
+    def fix(f: dict) -> str:
+        qsfp = [e for e in f["ends"] if "QSFP-DD" in e]
+        how = "reseat, then replace, the QSFP-DD cable" if qsfp else "the trace ports point at the tray board"
+        return f"{f['pair']} (channels {','.join(map(str, f['channels']))}): {f['why']}; fix: {how}"
+
+    what = "; ".join(fix(f) for f in failed)
     if missed:
         what = "; ".join(filter(None, (what, f"{len(missed)} of {n} pairs not reached in the {cap_s:g} s cap")))
     status = FAIL if failed else SKIP if missed else PASS

@@ -48,10 +48,10 @@ def chip_label(device_id, r: int, c: int) -> str:
     """'<BDF> (UBBn/Un)' when the chip's PCI address reads, else 'device id D'; with its mesh position."""
     where = f"mesh r{r} c{c}"
     try:
+        from diag.eth_status import sysfs_chip_bdfs
         from diag.galaxy import format_bdf
 
-        link = SYS / "class" / "tenstorrent" / f"tenstorrent!{device_id}" / "device"
-        return f"{format_bdf(link.resolve().name)}, {where}"
+        return f"{format_bdf(sysfs_chip_bdfs(SYS)[int(device_id)])}, {where}"
     except Exception:  # noqa: BLE001 - a label must never fail the check
         return f"device id {device_id}, {where}"
 

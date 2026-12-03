@@ -346,6 +346,12 @@ ttnn::device_operation::ProgramArtifacts UntilizeWithHaloProgramFactory::create_
     Group<KernelSpec> kernels;
 
     if (!skip_untilize) {
+        // A Float32 input with 32-bit Dest must name its unpack mode. Unpack it straight into Dest, as the
+        // untilize op does, so the untilize copies the values exactly (SrcA would round them to TF32).
+        ComputeHardwareConfig compute_hw = ttnn::to_compute_hardware_config(operation_attributes.compute_kernel_config);
+        if (in_df == tt::DataFormat::Float32 && compute_hw.enable_32_bit_dest) {
+            compute_hw.unpack_modes.emplace(SRC_DFB, tt::tt_metal::UnpackMode::UnpackToDest);
+        }
         KernelSpec compute{
             .unique_id = COMPUTE,
             .source = std::filesystem::path(kComputeKernelPath),
@@ -363,7 +369,7 @@ ttnn::device_operation::ProgramArtifacts UntilizeWithHaloProgramFactory::create_
             .compile_time_args =
                 {{"tiles_per_row", ntiles_per_block}, {"block_size", clamped_block_size_height / TILE_HEIGHT}},
             .runtime_arg_schema = {.runtime_arg_names = {"total_blocks"}},
-            .hw_config = ttnn::to_compute_hardware_config(operation_attributes.compute_kernel_config),
+            .hw_config = std::move(compute_hw),
         };
         kernels.push_back(std::move(compute));
     }

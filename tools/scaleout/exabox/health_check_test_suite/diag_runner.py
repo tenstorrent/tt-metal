@@ -8,8 +8,8 @@
 
 Orchestrates: tt-smi snapshot validation, direct FW-telemetry-table reads,
 reset stability loop, tt-metal deployment-test gtest invocation, the kmd_triage
-first-step tools, the tt-triage ETH status read, and — where the host has the
-package — the QSFP tests and the sys-triage bundle.
+first-step tools, the tt-triage ETH status read, the QSFP tests and the
+sys-triage bundle where the host has the package, and the ERISC debug dump.
  Emits a single JSON pass/fail report.
 
 This file holds the CLI and the order the phases run in. What each tier runs is
@@ -56,7 +56,9 @@ from diag.captures import (  # noqa: E402
 from diag.common import call_hook, default_tt_metal_path, log, print_phase_line, print_phase_summary  # noqa: E402
 from diag.device_tests import run_tests  # noqa: E402
 from diag.end_open import END_FABRIC, run_end_open  # noqa: E402
+from diag.erisc_debug import DEFAULT_ERISC_ELF_DIR, run_erisc_debug  # noqa: E402
 from diag.eth_status import run_eth_status  # noqa: E402
+from diag.firmware import firmware_check  # noqa: E402
 from diag.eth_summary import SUMMARY_FILE, render_eth_summary  # noqa: E402
 from diag.links import PAIR_S, SWEEP_S, SweepSkipped, run_links  # noqa: E402
 from diag.model import FAIL, PASS, SKIP, WARN, Check, Phase  # noqa: E402
@@ -86,8 +88,10 @@ from tiers import (  # noqa: E402
     BUSBAR_STEPS,
     DEPRECATED_TIER_ALIASES,
     SMOKE_S,
+    STEPS,
     TIERS,
     select_stages,
+    select_tests,
     smoke_cut,
     stage_config,
 )
@@ -174,6 +178,20 @@ def build_diag_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     ap.add_argument(
+        "--skip-erisc-debug",
+        action="store_true",
+        help="Skip the ERISC debug dump entirely.",
+    )
+    ap.add_argument(
+        "--erisc-elf-dir",
+        type=Path,
+        default=DEFAULT_ERISC_ELF_DIR,
+        help=(
+            "ETH FW release ELFs (eth_init-vX.Y.Z.elf) for the ERISC debug dump. Default: %(default)s. "
+            "A chip whose ELF is not there is not inspected, and the phase names the ELF it needs."
+        ),
+    )
+    ap.add_argument(
         "--input-snapshot", type=Path, help="Use pre-captured tt-smi snapshot JSON instead of live tt-smi call."
     )
     ap.add_argument(
@@ -190,6 +208,12 @@ def build_diag_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="After a run that loaded the chips, clear the tray HSCs' fault latches once per HSC with PMBus "
         "CLEAR_FAULTS, none when any HSC reads OFF (default: report them and keep them as found).",
+    )
+    ap.add_argument(
+        "--tests",
+        help="Run only the named tests of the tier (comma-separated): a test name, or a bus-bar step as busbar_<step> "
+        f"(e.g. busbar_burst1, busbar_chunk1m; busbar_{STEPS[0]}, busbar_{STEPS[-1]}), or 'busbar' for all of them. "
+        "Like --stage-order, but by test name; the tier's own stage order still runs.",
     )
     ap.add_argument(
         "--stage-order",
@@ -321,7 +345,7 @@ def stage_captures(output_dir: Path, cfg: dict, lines: list[str]) -> Callable[[s
             *(["--cpld-dump", cfg["cpld_dump"]] if cfg.get("cpld_dump") else []),
         ]
     )
-    for stale in ("state.json", "findings.live"):  # a new run, not the last one's baselines and findings
+    for stale in ("state.json", "findings.live", "peaks.live"):  # a new run, not the last one's baselines and findings
         (output_dir / "captures" / stale).unlink(missing_ok=True)
 
     bmc = CaptureBmc(args.ipmitool, args.i2c_lock)
@@ -379,13 +403,17 @@ def run_diag(
     bmc_password: str | None = None,
     hsc_clear: bool = False,
     stage_order: str | None = None,
+    tests: str | None = None,
     reset_gate: str | None = None,
     hook: str | None = None,
     stage_config: dict | None = None,
+    skip_erisc_debug: bool = False,
+    erisc_elf_dir: Path = DEFAULT_ERISC_ELF_DIR,
     output: Path = Path("diag_report.json"),
     snapshot_out: Path = Path("/tmp/diag_snapshot.json"),
 ) -> tuple[int, dict]:
-    """Run the full pipeline (snapshot → resets → gtests → retest → bus-bar → triage → ETH status → QSFP tests → sys-triage).
+    """Run the full pipeline (snapshot → resets → gtests → retest → bus-bar → triage → ETH status → QSFP tests → sys-triage
+    → ERISC debug).
 
     Programmatic entry point equivalent to the CLI: writes the JSON report to
     *output* (gtest logs to ``<output_dir>/logs/``) and returns
@@ -398,6 +426,13 @@ def run_diag(
     if tier not in TIERS:
         raise ValueError(f"unknown tier {tier!r}; expected one of: {', '.join(TIERS)}")
     plan = TIERS[tier]
+    busbar_steps: tuple | None = None  # --tests: the bus-bar steps to run, None keeps the mode's own
+    if tests is not None:
+        plan, picked = select_tests(plan, tests)
+        if picked:
+            full = BUSBAR_STEPS[plan.load_mode]
+            busbar_steps = tuple(s for s in full if s.name in picked)
+        log(f"--tests: running {', '.join(plan.tests) or 'no tests'}")
     if stage_order is not None:
         plan = select_stages(plan, stage_order)
         log(f"--stage-order: running {stage_order}")
@@ -555,9 +590,11 @@ def run_diag(
     # Phase 3: gtest
     test_phase = Phase(name="tests")
     t0 = time.time()
+    if plan.firmware_reads and not skip_tests and not dry_run:  # reads only, before the load
+        _guarded(test_phase, "firmware_reads", WARN, lambda: test_phase.add(firmware_check(logs_dir / "firmware")))
     if skip_tests:
         test_phase.add(Check(name="tests", status=SKIP, details="--skip-tests"))
-    elif not plan.tests:
+    elif not plan.tests and not plan.firmware_reads:
         test_phase.add(Check(name="tests", status=SKIP, details=f"no tests for tier '{tier}'", ip="other"))
     else:
         _start("tests")
@@ -577,7 +614,7 @@ def run_diag(
         else:
 
             def _retest() -> None:
-                snap_phase = run_retest(
+                snap_phases = run_retest(
                     tt_smi_path,
                     tt_metal_path,
                     plan.retest,
@@ -589,8 +626,10 @@ def run_diag(
                     snap_out_for_resets,
                     gate=reset_gate,
                     hook=hook,
+                    boots=dict(plan.retest_boots),
                 )
-                if snap_phase is not None:
+                # In round order: normalize_health_report() judges the run on the last.
+                for snap_phase in snap_phases:
                     report["phases"][snap_phase.name] = asdict(snap_phase)
 
             _guarded(retest_phase, "retest", FAIL, _retest)
@@ -605,7 +644,9 @@ def run_diag(
             busbar_phase.add(Check(name="busbar", status=SKIP, details="--skip-tests"))
         else:
             _start("busbar")
-            steps = cfg.get("busbar_steps") or BUSBAR_STEPS[plan.load_mode]
+            steps = (
+                busbar_steps if busbar_steps is not None else cfg.get("busbar_steps") or BUSBAR_STEPS[plan.load_mode]
+            )
             _guarded(
                 busbar_phase,
                 "busbar",
@@ -850,6 +891,26 @@ def run_diag(
         )
     _finish(report, sys_triage_phase, t0, summary=True, all_skip_stays_skip=True)
 
+    # Phase 9: the ERISC debug dump. Last, because it opens every chip and
+    # because what it records is the state everything above left, failed tests
+    # included. It reads and never halts the cores. Forensics, so it never votes.
+    erisc_phase = Phase(name="erisc_debug", gates=False)
+    t0 = time.time()
+    if skip_erisc_debug:
+        erisc_phase.add(Check(name="erisc_debug", status=SKIP, details="--skip-erisc-debug", ip="other"))
+    elif not plan.erisc_debug:
+        erisc_phase.add(
+            Check(name="erisc_debug", status=SKIP, details=f"no ERISC debug dump for tier '{tier}'", ip="other")
+        )
+    else:
+        _guarded(
+            erisc_phase,
+            "erisc_debug",
+            SKIP,
+            lambda: run_erisc_debug(tt_metal_path, erisc_phase, dry_run, logs_dir, erisc_elf_dir),
+        )
+    _finish(report, erisc_phase, t0, summary=True, all_skip_stays_skip=True)
+
     ended = datetime.now(timezone.utc)
     report["ended_utc"] = ended.isoformat()
     report["total_duration_s"] = (ended - started).total_seconds()
@@ -897,6 +958,13 @@ def main() -> int:
             select_stages(TIERS[DEPRECATED_TIER_ALIASES.get(args.tier, args.tier)], args.stage_order)
         except ValueError as e:
             ap.error(str(e))
+    if args.tests is not None:
+        if args.stage_order is not None:
+            ap.error("--tests and --stage-order both pick the tests: give one")
+        try:
+            select_tests(TIERS[DEPRECATED_TIER_ALIASES.get(args.tier, args.tier)], args.tests)
+        except ValueError as e:
+            ap.error(str(e))
     rc, _report = run_diag(
         tier=args.tier,
         dry_run=args.dry_run,
@@ -920,9 +988,12 @@ def main() -> int:
         bmc_password=args.bmc_password,
         hsc_clear=args.hsc_clear,
         stage_order=args.stage_order,
+        tests=args.tests,
         reset_gate=args.reset_gate,
         hook=args.hook,
         stage_config=cfg,
+        skip_erisc_debug=args.skip_erisc_debug,
+        erisc_elf_dir=args.erisc_elf_dir,
         output=args.output,
         snapshot_out=args.snapshot_out,
     )

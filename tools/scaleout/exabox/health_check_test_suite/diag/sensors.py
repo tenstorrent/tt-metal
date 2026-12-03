@@ -81,6 +81,11 @@ class TrayPower:
     bricks: dict[str, tuple[float | None, float | None]] = field(default_factory=dict)
 
 
+# sudo -n's own refusals, matched on any stderr line: some have no "sudo:" prefix, and a warning such as "unable to
+# resolve host" can come first. Any other failed call is an ordinary failure and keeps the route.
+SUDO_REFUSED = ("a password is required", "is not allowed to", "is not in the sudoers")
+
+
 class Bmc:
     """The in-band BMC route; ``why`` says why there is none, and once set nothing more is sent."""
 
@@ -145,10 +150,12 @@ class Bmc:
             return None
         if cp.returncode:
             err = (cp.stderr or "").strip().splitlines()
-            if err and err[0].startswith("sudo:"):
-                self.why = f"no root, and sudo -n ipmitool was refused ({err[0]})"
-            elif err and err[0].startswith("Could not open device"):
-                self.why = f"no BMC device ({err[0]})"
+            refused = [e for e in err if any(t in e for t in SUDO_REFUSED)]
+            no_device = [e for e in err if e.startswith("Could not open device")]
+            if refused:
+                self.why = f"no root, and sudo -n ipmitool was refused ({refused[0]})"
+            elif no_device:
+                self.why = f"no BMC device ({no_device[0]})"
             return None
         try:
             return [int(x, 16) for x in cp.stdout.split()]

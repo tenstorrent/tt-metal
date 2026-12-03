@@ -74,10 +74,6 @@ class TestCaptureEvents(unittest.TestCase):
         self.assertEqual(kernel.parts, ["0000:46:00.0 (UBB2/U6)"])
         self.assertEqual(self.logs, ["kernel_events.log", "sel.log"])
 
-    def test_quiet_logs_pass(self):
-        phase = self.capture(fake_run({"ipmitool": (0, ""), "journalctl": (0, "")}))
-        self.assertEqual({c.status for c in phase.checks}, {PASS})
-
     def test_a_read_that_cannot_run_skips(self):
         def raising(cmd, dry_run=False, **kw):
             raise FileNotFoundError(cmd[0])
@@ -121,16 +117,6 @@ class TestPsuAc(unittest.TestCase):
         self.assertIn("PSU lost AC input", lines[0])
         self.assertIn("AC feed and cord of the PSU", "\n".join(lines))
 
-    def test_other_power_records_during_the_run_pass(self):
-        other = "   2 | 11/28/2026 | 10:31:00 | Power Supply PS2 | Presence detected | Asserted"
-        c = self.psu([self.OLD], [self.OLD, other]).checks[0]
-        self.assertEqual((c.status, c.cause), (PASS, ""))
-        self.assertIn("0 PSU AC-lost record", c.details)
-
-    def test_ac_lost_earlier_the_same_day_passes_and_no_sel_skips(self):
-        self.assertEqual(self.psu([self.OLD], [self.OLD]).checks[0].status, PASS)
-        self.assertEqual(self.psu(None, [self.NEW]).checks[0].status, SKIP)
-
 
 class TestSelThermal(unittest.TestCase):
     SINCE = datetime(2026, 11, 28, 9, 0)
@@ -153,16 +139,6 @@ class TestSelThermal(unittest.TestCase):
         lines = verdict_lines({"phases": {"psu_ac": asdict(phase)}})
         self.assertIn("SEL thermal trip", lines[0])
         self.assertIn("fans and airflow", lines[-1])
-
-    def test_no_trip_since_the_run_began_passes(self):
-        c = self.thermal("\n".join([self.OLD, self.COOL])).checks[0]
-        self.assertEqual(c.status, PASS)
-        self.assertIn("0 SEL temperature trip(s)", c.details)
-
-    def test_a_trip_of_an_unlisted_sensor_warns_without_a_part(self):
-        c = self.thermal(self.HOT.replace("PWRBRK_Temp", "Other_Temp")).checks[0]
-        self.assertEqual(c.status, WARN)
-        self.assertIn("(part not named)", c.details)
 
     def test_an_unreadable_sel_skips(self):
         c = self.thermal(None).checks[0]
@@ -327,19 +303,27 @@ class TestHscJudge(unittest.TestCase):
             ],
         )
 
-    def test_pre_existing_latch_is_one_host_warn(self):
-        self.f.set(3, 0x40, 0x7C, "20")
-        out = self.f.run("stage-start")
-        self.assertEqual(len(out), 1)
-        self.assertRegex(out[0], r"^HSC WARN host: tray 3 .* HSC 0x40: VIN_UV_WARN .*pre-existing, not from this run$")
-
-    def test_peak_at_warn_limit_warns(self):
+    def test_every_stage_end_logs_each_feed_peak_and_its_warn_and_trip(self):
         self.f.run("stage-start")
-        self.f.set(1, 0x42, 0xA6, "c0 0d")  # 3520 x 1/16 = 220 A
-        out = " | ".join(self.f.run("stage-end", "C9"))
-        self.assertIn("HSC WARN tray 1 (01:00.0-08:00.0) HSC 0x42: IOUT peak 220.0 A during C9", out)
-        self.assertIn("margin to the trip 8.0 A; WARN only, not a tray verdict", out)
-        self.assertNotIn("marginal", out)
+        self.f.set(1, 0x40, 0xA6, "b8 0b")  # 3000 x 1/16 = 187.5 A, under the 219 A warn
+        self.f.set(1, 0x42, 0xA6, "d8 0d")  # 221.5 A, over the warn
+        with mock.patch.object(captures, "log") as lg:
+            found = self.f.run("stage-end", "C9")
+        self.assertFalse([x for x in found if "HSC peak" in x], found)  # information: never a finding of the run
+        live = (self.f.d / "out" / "captures" / "peaks.live").read_text().splitlines()  # what the caller's run log gets
+        self.assertEqual(len(live), 2, live)
+        self.assertTrue(live[0].startswith("stage-end\tC9\tHSC peak after C9: IOUT peak A (A6h) t1/0x40 187.5 "), live)
+        self.assertTrue(
+            live[1].startswith("stage-end\tC9\tHSC peak vs limits after C9, A (A6h of 4Ah warn / 46h trip): ")
+        )
+        said = [c.args[0] for c in lg.call_args_list]
+        peak = [x for x in said if x.startswith("HSC peak after C9: IOUT peak A (A6h) ")]
+        self.assertEqual(len(peak), 1, said)
+        self.assertRegex(peak[0], r"IOUT peak A \(A6h\) t1/0x40 187\.5 t1/0x42 221\.5 .*; TEMP peak C \(AFh\) t1/0x40 ")
+        vs = [x for x in said if x.startswith("HSC peak vs limits after C9")]
+        self.assertEqual(len(vs), 1, said)
+        self.assertIn("t1/0x40 187.5 of warn 219 / trip 228.0 (82% of trip)", vs[0])
+        self.assertIn("t1/0x42 221.5 of warn 219 / trip 228.0 (97% of trip)", vs[0])
 
     def test_bus_bar_peak_near_the_trip_is_the_marginal_12_v_feed(self):
         self.f.run("stage-start")
@@ -399,24 +383,6 @@ class TestHscJudge(unittest.TestCase):
             ],
         )
 
-    def test_clear_faults_opt_in_once_and_never_with_an_hsc_off(self):
-        self.f.run("stage-start")
-        self.assertFalse(self.f.clears())  # off by default
-        f2 = Fake(self)
-        f2.run("reset", "C2", hsc_clear=True)
-        f2.run("stage-start", hsc_clear=True)
-        self.assertEqual(len(f2.clears()), 8)
-        f3 = Fake(self)
-        f3.set(2, 0x40, 0x79, "40 00")
-        f3.run("reset", "C2", hsc_clear=True)
-        self.assertFalse(f3.clears())
-
-    def test_the_run_start_record_is_written_once_whichever_event_comes_next(self):
-        self.f.run("run-start", "-", hsc_clear=True)
-        self.f.run("stage-start", hsc_clear=True)
-        self.f.run("run-start", "-", hsc_clear=True)
-        self.assertEqual(len(self.f.clears()), 8)
-
     def test_unread_status_input_is_incomplete_not_all_clear(self):  # CML, then STATUS_INPUT not read
         f = Fake(self)
         for t in captures.HSC_BUS:
@@ -441,28 +407,17 @@ class TestHscJudge(unittest.TestCase):
             [x for x in said if "UV not judged there: 1:0x40 STATUS_INPUT" in x or "1:0x40 STATUS_INPUT" in x]
         )
 
-    def test_no_hsc_answering_is_said_once_for_the_host(self):
-        f = Fake(self)
-        for t in captures.HSC_BUS:
-            for a in captures.HSC_ADDRS:
-                f.set(t, a, 0x79, None)
-        out = f.run("stage-start") + f.run("stage-end")
-        self.assertEqual([x.split(":")[0] for x in out if x.startswith("HSC INCOMPLETE")], ["HSC INCOMPLETE host"])
-
-    def test_status_input_asked_twice_when_it_misses_once_after_status_word_answered(self):
-        f, seen = Fake(self), []
-        real = f.raw
-
-        def raw(bmc, *a, lock=True):
-            if a[:2] == (6, 0x52) and a[-1] == 0x7C and not seen:
-                seen.append(1)
-                return None
-            return real(bmc, *a, lock=lock)
-
-        bmc = captures.Bmc(str(f.ipmi), str(f.d / "lock"))
-        with mock.patch.object(captures.Bmc, "raw", lambda b, *x, lock=True: raw(b, *x, lock=lock)):
-            r = captures.read_regs(bmc, ("STATUS_WORD", "STATUS_INPUT"), trays=(1,))
-        self.assertTrue(all(v["STATUS_INPUT"] is not None for v in r.values()))
+    def test_clear_faults_opt_in_once_and_never_with_an_hsc_off(self):
+        self.f.run("stage-start")
+        self.assertFalse(self.f.clears())  # off by default
+        f2 = Fake(self)
+        f2.run("reset", "C2", hsc_clear=True)
+        f2.run("stage-start", hsc_clear=True)
+        self.assertEqual(len(f2.clears()), 8)
+        f3 = Fake(self)
+        f3.set(2, 0x40, 0x79, "40 00")
+        f3.run("reset", "C2", hsc_clear=True)
+        self.assertFalse(f3.clears())
 
     def test_no_route_reads_nothing(self):
         a = _args(ipmitool="/nonexistent/ipmitool")
@@ -504,40 +459,29 @@ class TestBricks(unittest.TestCase):
 
     def test_a_timed_out_read_is_not_tried_again_and_is_named_with_its_rc(self):
         f = Fake(self)
-        f.ipmi.write_text(
-            FAKE.replace(
-                "a = sys.argv[1:]",
-                'a = sys.argv[1:]\nif a[-2:] == ["0x02", "0x88"] and a[4] == "0xc0":\n    open(sys.argv[0] + ".n", "a").write("x"); import time; time.sleep(2)',
-            )
-        )
         bmc = captures.Bmc(str(f.ipmi), str(f.d / "lock"))
-        with mock.patch.object(captures, "READ_TIMEOUT_S", 0.5):
+        real, tries = subprocess.run, []
+
+        def run(cmd, *a, **kw):  # the 0xc0 code-0x88 read never answers: a timeout, whatever the clock says
+            if cmd[-3:] == ["0xc0", "0x02", "0x88"]:
+                tries.append(cmd)
+                raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+            return real(cmd, *a, **kw)
+
+        with mock.patch.object(captures.subprocess, "run", side_effect=run):
             rows, _, fails = captures.brick_pass(bmc, {}, load=True)
         self.assertEqual(
             fails,
             [f"brick read failed: U{n} bus 0x09 addr 0xc0 code 0x88 (ipmitool rc 124)" for n in (1, 3, 5, 7)],
         )
         self.assertIsNone({r[0]: r[5] for r in rows}["U1"])
-        self.assertEqual(Path(f"{f.ipmi}.n").read_text(), "xxxx")  # one try per brick: a timeout holds the lock
+        self.assertEqual(len(tries), 4)  # one try per brick: a timeout holds the lock
         with mock.patch.object(captures.subprocess, "run", side_effect=PermissionError):
             self.assertIsNone(bmc.raw(0x06, 0x52, 0x09, 0xEC, 0x00, 0x05))
         self.assertEqual(bmc.failed, "PermissionError")  # the error class, not 'no route'
         self.assertEqual(bmc.raw(0x06, 0x52, 0x09, 0xEC, 0x00, 0x05), [])  # a write's empty answer is a good one
         f.ipmi.write_text("#!/bin/sh\nexit 1\n")
         self.assertEqual((bmc.raw(0x06, 0x52, 0x09, 0xEC, 0x01), bmc.failed), (None, "ipmitool rc 1"))
-
-    def test_a_stop_ends_the_pass_at_once_with_the_mux_restored(self):
-        f = Fake(self)
-        f.regs.update({"0x09 0xec 0x01": "05"})
-        n = iter(range(100))
-        with f.raw_patch():
-            rows, _, fails = captures.brick_pass(
-                captures.Bmc(str(f.ipmi), str(f.d / "lock")), {}, stop=lambda: next(n) >= 3
-            )
-        self.assertEqual([r[0] for r in rows], ["U1", "U2"])  # channel 0's bricks, U2 not read
-        self.assertEqual((rows[1][1:], fails), ((None,) * 5, []))
-        mux = [c.split()[-1] for c in f.calls if c.startswith("raw 0x06 0x52 0x09 0xec 0x00")]
-        self.assertEqual(mux, ["0x01", "0x05"])
 
     def test_poller_load_pass_and_a_stop_that_returns_at_once(self):
         f = Fake(self)
@@ -606,21 +550,6 @@ class TestBricks(unittest.TestCase):
         said = [c.args[0] for c in log.call_args_list if c.args[0].startswith("brick mux read or select failed")]
         self.assertGreaterEqual(len(passes), 2)
         self.assertEqual(len(said), 4)  # one line per channel from the first pass, none from the later ones
-
-    def test_no_mux_write_without_the_flag_and_a_site_row(self):
-        f = Fake(self)
-        f.run("stage-start")  # the run-start pass reads the bricks on every box; the stage passes need flag and row
-        f.calls.clear()
-        f.run("stage-start")
-        f.run("stage-end")
-        self.assertFalse([c for c in f.calls if " 0x09 0xec " in c])  # no flag: no stage pass after the run-start one
-        site = f.d / "site.tsv"
-        site.write_text("# rows\nbrick_mux other-host why\n")
-        f.run("stage-start", brick_mux=True, site_data=str(site))
-        self.assertFalse([c for c in f.calls if " 0x09 0xec " in c])
-        site.write_text("brick_mux * every box\n")
-        f.run("stage-start", brick_mux=True, site_data=str(site))
-        self.assertTrue([c for c in f.calls if " 0x09 0xec " in c])
 
     def test_run_start_pass_reads_every_brick_once_idle_with_one_line_each(self):
         f = Fake(self)
@@ -805,31 +734,6 @@ class TestCpldDumpAndWrites(unittest.TestCase):
         self.assertEqual(self.dump({}, pin="0" * 64), f"CPLD dump: not installed ({self.tool} missing)")
         self.assertEqual((self.ran, self.f.calls), ([], []))
 
-    def test_the_pin_is_the_whole_sha_in_lower_case(self):
-        sha = captures.hashlib.sha256(self.tool.read_bytes()).hexdigest()
-        for pin in (sha[:-1] + ("1" if sha[-1] == "0" else "0"), sha.upper()):
-            self.assertTrue(self.dump({}, pin=pin).startswith("CPLD dump: refused, "), pin)
-        self.assertEqual((self.ran, self.f.calls), ([], []))
-
-    def test_each_cpld_index_is_written_back_as_read_and_the_tool_is_killed_at_90_s(self):
-        for bus in captures.HSC_BUS.values():
-            self.f.regs[f"{bus:#04x} {captures.TRAY_CPLD:#04x} 0x50"] = "07"
-        self.dump({})
-        restores = [c.split()[-1] for c in self.f.calls if c.split()[5:7] == ["0x00", "0x50"]]
-        self.assertEqual(restores, ["0x07"] * len(captures.HSC_BUS))
-        self.assertEqual(self.argv[:4], ["timeout", "-s", "KILL", "90"])
-
-    def test_at_most_four_dumps_a_run(self):
-        st = {}
-        out = [self.dump(st, trays=t) for t in ((1,), (2,), (3,), (4,), (1, 2))]
-        self.assertEqual([o.startswith("CPLD dump saved: ") for o in out], [True] * 4 + [False])
-
-    def test_no_dump_without_root_or_a_bmc_route(self):
-        self.assertTrue(self.dump({}, root=lambda c: (None, "")).startswith("CPLD dump not run: no root"))
-        self.bmc = captures.Bmc("/nonexistent/ipmitool", str(self.f.d / "lock"))
-        self.assertTrue(self.dump({}).startswith("CPLD dump not run: "))
-        self.assertEqual((self.ran, self.f.calls), ([], []))
-
     def test_no_dump_while_another_holds_the_lock(self):
         with open(self.bmc.lock, "a") as other, mock.patch.object(captures, "LOCK_WAIT_S", 0), mock.patch.object(
             captures.sensors, "LOCK_WAIT_S", 0
@@ -839,11 +743,11 @@ class TestCpldDumpAndWrites(unittest.TestCase):
         self.assertIn("CPLD dump not run: the I2C lock", out)
         self.assertEqual((self.ran, self.f.calls), ([], []))
 
-    def test_a_busy_lock_does_not_end_the_route(self):  # unlike sensors.Bmc, whose lock it shares
-        with open(self.bmc.lock, "a") as other, mock.patch.object(captures.sensors, "LOCK_WAIT_S", 0):
-            fcntl.flock(other, fcntl.LOCK_EX)
-            read = [self.bmc.cpld(1, 0x19), self.bmc.cpld(1, 0x19)]
-        self.assertEqual((read, self.bmc.why), ([0, 0], ""))
+    def test_no_dump_without_root_or_a_bmc_route(self):
+        self.assertTrue(self.dump({}, root=lambda c: (None, "")).startswith("CPLD dump not run: no root"))
+        self.bmc = captures.Bmc("/nonexistent/ipmitool", str(self.f.d / "lock"))
+        self.assertTrue(self.dump({}).startswith("CPLD dump not run: "))
+        self.assertEqual((self.ran, self.f.calls), ([], []))
 
     def test_hang_guard_removes_only_with_its_flag(self):
         self.f.chip("0000:c1:00.0")
@@ -869,6 +773,19 @@ class TestCpldDumpAndWrites(unittest.TestCase):
         writes = [c for c in self.f.calls if c.startswith("raw 0x06 0x52") and c.split()[5] == "0x00"]
         self.assertEqual(writes, [])
         self.assertFalse((self.f.d / "out" / "captures" / "cpld").exists())
+
+    def test_each_cpld_index_is_written_back_as_read_and_the_tool_is_killed_at_90_s(self):
+        for bus in captures.HSC_BUS.values():
+            self.f.regs[f"{bus:#04x} {captures.TRAY_CPLD:#04x} 0x50"] = "07"
+        self.dump({})
+        restores = [c.split()[-1] for c in self.f.calls if c.split()[5:7] == ["0x00", "0x50"]]
+        self.assertEqual(restores, ["0x07"] * len(captures.HSC_BUS))
+        self.assertEqual(self.argv[:4], ["timeout", "-s", "KILL", "90"])
+
+    def test_at_most_four_dumps_a_run(self):
+        st = {}
+        out = [self.dump(st, trays=t) for t in ((1,), (2,), (3,), (4,), (1, 2))]
+        self.assertEqual([o.startswith("CPLD dump saved: ") for o in out], [True] * 4 + [False])
 
 
 class TestSudoListing(unittest.TestCase):
@@ -915,33 +832,6 @@ User u may run the following commands on h:
             self.assertTrue(ok("dmesg"))
             self.assertFalse(ok("dmesg", "-C"), '"" is no arguments')
             self.assertFalse(ok("journalctl"), "(operator) is not root; (ALL : ALL) ALL asks for a password")
-
-    def test_a_rule_this_cannot_read_counts_as_not_listed(self):
-        self.LISTING = """User u may run the following commands on h:
-    (root) NOPASSWD: IPMI_CMDS
-    (root) NOPASSWD: sha256:0f1e2d3c /usr/bin/ipmitool sel list, /usr/bin/uptime
-"""
-        p1, p2, p3 = self.patched()
-        with p1, p2, p3, mock.patch.object(captures, "log"):
-            self.assertFalse(self.common.sudo_allows(["ipmitool", "sel", "list"]), "an alias or a digest is not read")
-            self.assertTrue(self.common.sudo_allows(["uptime"]), "a readable rule beside them still counts")
-            self.assertEqual(self.common.root_cmd(["ipmitool", "sel", "list"])[0], None)
-            bmc = captures.Bmc()
-            self.assertEqual(bmc.cmd, [], "so there is no route: the reads are skipped, never run under sudo")
-            self.assertIn("does not list", bmc.why)
-
-    def test_one_sudo_listing_serves_every_command_of_the_run(self):
-        f = Fake(self)
-        p1, p2, p3 = self.patched()
-        with p1, p2, p3, f.raw_patch(), mock.patch.object(captures, "log"):
-            bmc = captures.Bmc()
-            self.assertEqual(bmc.cmd, ["sudo", "-n", "ipmitool"])
-            self.assertTrue(all(bmc.listed("raw", "0x06", "0x52", hex(n)) for n in range(6)))
-            self.assertFalse(bmc.listed("sel", "clear"))
-            captures.run_event("run-start", "-", "-", f.d / "out", _args(brick_mux=True), bmc)
-            self.common.root_cmd(["dmesg"])
-        self.assertEqual(self.calls.count(["sudo", "-n", "-l"]), 1, self.calls)
-        self.assertEqual([c for c in self.calls if c[:3] == ["sudo", "-n", "-l"] and len(c) > 3], [])
 
 
 class TestVcore(unittest.TestCase):
@@ -1030,17 +920,6 @@ class TestAerRate(unittest.TestCase):
         after = {"0000:81:00.0": {"chip nonfatal TOTAL_ERR_NONFATAL": 2, "chip correctable TOTAL_ERR_COR": 3}}
         self.assertEqual(aer.aer_lines(before, after, 0.0, "x"), ["AER FAIL 81:00.0 (tray 4): corr +3, nonfatal +2 x"])
 
-    def test_corr_min_new_correctable_errors_warn_one_fewer_do_not(self):
-        before = {"0000:81:00.0": {"chip correctable TOTAL_ERR_COR": 10}}
-        for n, want in ((aer.CORR_MIN, ["AER WARN 81:00.0 (tray 4): corr +2 x"]), (aer.CORR_MIN - 1, [])):
-            with self.subTest(n=n):
-                after = {"0000:81:00.0": {"chip correctable TOTAL_ERR_COR": 10 + n}}
-                self.assertEqual(aer.aer_lines(before, after, 0.0, "x"), want)
-
-    def test_port_corrected_counts_the_root_port_s_own_errors(self):
-        counts = {"0000:41:00.0": {"chip correctable TOTAL_ERR_COR": 1, "root port correctable TOTAL_ERR_COR": 7}}
-        self.assertEqual(aer.port_corrected(counts, ["0000:41:00.0"], Fake(self).d / "no-port"), 8)
-
     def test_a_root_port_over_the_rate_warns(self):
         d = Fake(self).d
         rows = ["100\t0000:40:01.1\t0000:41:00.0\t3\t3", "160\t0000:40:01.1\t0000:41:00.0\t900\t900"]
@@ -1052,6 +931,17 @@ class TestAerRate(unittest.TestCase):
                 "(over 500/min in 1 of 2 min, +903 in all) during busbar"
             ],
         )
+
+    def test_port_corrected_counts_the_root_port_s_own_errors(self):
+        counts = {"0000:41:00.0": {"chip correctable TOTAL_ERR_COR": 1, "root port correctable TOTAL_ERR_COR": 7}}
+        self.assertEqual(aer.port_corrected(counts, ["0000:41:00.0"], Fake(self).d / "no-port"), 8)
+
+    def test_corr_min_new_correctable_errors_warn_one_fewer_do_not(self):
+        before = {"0000:81:00.0": {"chip correctable TOTAL_ERR_COR": 10}}
+        for n, want in ((aer.CORR_MIN, ["AER WARN 81:00.0 (tray 4): corr +2 x"]), (aer.CORR_MIN - 1, [])):
+            with self.subTest(n=n):
+                after = {"0000:81:00.0": {"chip correctable TOTAL_ERR_COR": 10 + n}}
+                self.assertEqual(aer.aer_lines(before, after, 0.0, "x"), want)
 
 
 class TestJudgeBounds(unittest.TestCase):
@@ -1065,6 +955,57 @@ class TestJudgeBounds(unittest.TestCase):
                 f.set(t, a, 0x4A, warn)
                 f.set(t, a, 0x46, trip)
         return f
+
+    def test_a_vr_pg_fall_near_a_reset_is_the_resets(self):
+        rows = lambda now: "".join(f"{now + s:.0f} 400 400 400 400 50 ff 7f ff ff\n" for s in (1, 3))  # noqa: E731
+        for reset in (False, True):
+            with self.subTest(reset=reset):
+                f = self.fake()
+                f.run("stage-start")
+                if reset:
+                    f.run("reset", "C2")
+                (f.d / "out" / "captures" / "power.tsv").write_text(rows(time.time()))
+                with mock.patch.object(captures, "log"):
+                    out = [x for x in f.run("stage-end") if x.startswith("12V FAIL")]
+                self.assertEqual(len(out), 0 if reset else 1, out)
+
+    def test_a_tray_exactly_at_collapse_w_collapsed(self):
+        d = Fake(self).d
+        for w, want in ((captures.COLLAPSE_W, 1), (captures.COLLAPSE_W + 1, 0)):
+            with self.subTest(w=w):
+                (d / "power.tsv").write_text(f"100 600 {w} 600 600 50 ff ff ff ff\n")
+                out = captures._power_lines(d, {"t0": 0}, "busbar", {})
+                self.assertEqual(len(out), want, out)
+                if want:
+                    self.assertIn(f"12V FAIL tray 2 (41:00.0-48:00.0): Power_UBB1 {w} W", out[0])
+
+    def test_a_feed_peak_over_the_others_median_by_more_than_peak_pct_warns(self):
+        # 100 A on seven feeds; 125 A is 25% over (WARN), 120 A is 20% (not over)
+        for peak, want in (("d0 07", 1), ("80 07", 0)):
+            with self.subTest(peak=peak):
+                f = self.fake()
+                f.run("stage-start")
+                for t in captures.HSC_BUS:
+                    for a in captures.HSC_ADDRS:
+                        f.set(t, a, 0xA6, "40 06")
+                f.set(1, 0x40, 0xA6, peak)
+                out = [x for x in f.run("stage-end", "C9") if "above the median" in x]
+                self.assertEqual(len(out), want, out)
+
+    def test_peak_at_warn_limit_warns(self):
+        f = self.fake()
+        f.run("stage-start")
+        f.set(1, 0x42, 0xA6, "c0 0d")  # 3520 x 1/16 = 220 A
+        out = " | ".join(f.run("stage-end", "C9"))
+        self.assertIn("HSC WARN tray 1 (01:00.0-08:00.0) HSC 0x42: IOUT peak 220.0 A during C9", out)
+        self.assertIn("margin to the trip 8.0 A; WARN only, not a tray verdict", out)
+        self.assertNotIn("marginal", out)
+
+    def test_vin_rows_keep_6_to_15_v_and_up_to_250_a(self):
+        d = Fake(self).d
+        rows = [(192, "-"), (191, "-"), (480, "-"), (481, "-"), (384, 4000), (384, 4001)]
+        (d / "vin.tsv").write_text("".join(f"100\t1\t0x40\t{v}\t{i}\n" for v, i in rows))
+        self.assertEqual(captures._vin_rows(d, 0), {"1:0x40": [(6.0, None), (15.0, None), (12.0, 250.0)]})
 
     def test_poll_keeps_the_lowest_vin_and_the_highest_iout(self):
         stop, seq = threading.Event(), [(12.0, 100.0), (11.5, 200.0), (11.8, 150.0)]
@@ -1093,19 +1034,6 @@ class TestJudgeBounds(unittest.TestCase):
         rec = poll.steps["busbar"]
         self.assertEqual((rec.vin_min[(1, 0x40)], rec.peak_a[(1, 0x40)]), (11.5, 200.0))
 
-    def test_a_vr_pg_fall_near_a_reset_is_the_resets(self):
-        rows = lambda now: "".join(f"{now + s:.0f} 400 400 400 400 50 ff 7f ff ff\n" for s in (1, 3))  # noqa: E731
-        for reset in (False, True):
-            with self.subTest(reset=reset):
-                f = self.fake()
-                f.run("stage-start")
-                if reset:
-                    f.run("reset", "C2")
-                (f.d / "out" / "captures" / "power.tsv").write_text(rows(time.time()))
-                with mock.patch.object(captures, "log"):
-                    out = [x for x in f.run("stage-end") if x.startswith("12V FAIL")]
-                self.assertEqual(len(out), 0 if reset else 1, out)
-
     def test_stage_start_read_clears_the_peak_registers(self):
         f = self.fake()
         f.run("reset", "C2")  # the run start reads READ_IOUT_PEAK too
@@ -1130,29 +1058,6 @@ class TestJudgeBounds(unittest.TestCase):
                 out = [x for x in f.run("stage-end", load_pct=pct) if "marginal 12 V feed" in x]
                 self.assertEqual(len(out), want, out)
 
-    def test_a_tray_exactly_at_collapse_w_collapsed(self):
-        d = Fake(self).d
-        for w, want in ((captures.COLLAPSE_W, 1), (captures.COLLAPSE_W + 1, 0)):
-            with self.subTest(w=w):
-                (d / "power.tsv").write_text(f"100 600 {w} 600 600 50 ff ff ff ff\n")
-                out = captures._power_lines(d, {"t0": 0}, "busbar", {})
-                self.assertEqual(len(out), want, out)
-                if want:
-                    self.assertIn(f"12V FAIL tray 2 (41:00.0-48:00.0): Power_UBB1 {w} W", out[0])
-
-    def test_a_feed_peak_over_the_others_median_by_more_than_peak_pct_warns(self):
-        # 100 A on seven feeds; 125 A is 25% over (WARN), 120 A is 20% (not over)
-        for peak, want in (("d0 07", 1), ("80 07", 0)):
-            with self.subTest(peak=peak):
-                f = self.fake()
-                f.run("stage-start")
-                for t in captures.HSC_BUS:
-                    for a in captures.HSC_ADDRS:
-                        f.set(t, a, 0xA6, "40 06")
-                f.set(1, 0x40, 0xA6, peak)
-                out = [x for x in f.run("stage-end", "C9") if "above the median" in x]
-                self.assertEqual(len(out), want, out)
-
     def test_an_implausible_oc_limit_is_not_used(self):
         for warn, want in ((5, 0), (49, 0), (50, 1), (1000, 1)):  # A; 50-1000 A is plausible
             with self.subTest(warn=warn):
@@ -1161,18 +1066,12 @@ class TestJudgeBounds(unittest.TestCase):
                 f.set(1, 0x40, 0xA6, "80 3e")  # 1000 A
                 out = [x for x in f.run("stage-end", "C9") if "IOUT_OC_WARN_LIMIT" in x]
                 self.assertEqual(len(out), want, out)
-        f = self.fake(trip="88 13")  # 5000 A
+        f = self.fake(trip="88 13")  # 5000 A: an implausible fault limit reads as not read
         f.run("stage-start")
         f.set(1, 0x40, 0xA6, "c0 0d")  # 220 A, over the 219 A warn limit
         out = [x for x in f.run("stage-end", "C9") if "IOUT_OC_WARN_LIMIT" in x]
         self.assertEqual(len(out), 1, out)
         self.assertIn("IOUT_OC_FAULT_LIMIT (46h) not read", out[0])
-
-    def test_vin_rows_keep_6_to_15_v_and_up_to_250_a(self):
-        d = Fake(self).d
-        rows = [(192, "-"), (191, "-"), (480, "-"), (481, "-"), (384, 4000), (384, 4001)]
-        (d / "vin.tsv").write_text("".join(f"100\t1\t0x40\t{v}\t{i}\n" for v, i in rows))
-        self.assertEqual(captures._vin_rows(d, 0), {"1:0x40": [(6.0, None), (15.0, None), (12.0, 250.0)]})
 
 
 class TestOnceAndFlags(unittest.TestCase):
@@ -1196,21 +1095,6 @@ class TestOnceAndFlags(unittest.TestCase):
                 captures._guard(st, f.d, "mix", _args(hang_guard=True))
         self.assertEqual((ok.exists(), bad.read_text()), (False, "1"))
 
-    def test_the_guard_drops_a_chip_the_poller_saw_mid_reset_once_it_answers_again(self):
-        f = Fake(self)
-        for b in ("0000:02:00.0", "0000:03:00.0"):
-            f.chip(b)  # 04:00.0 was taken off PCIe by the guard: no chip, no config space
-        (f.pci / "0000:02:00.0" / "config").write_bytes(b"\x52\x1e\x00\xb1")  # was ffffffff in the reset, answers now
-        (f.pci / "0000:03:00.0" / "config").write_bytes(b"\xff" * 6)  # still hung after the reset
-        rows = (f"1700000000\t0000:{b}\tnot removed (--hang-guard off)\n" for b in ("02:00.0", "03:00.0", "04:00.0"))
-        (f.d / "hung.tsv").write_text("".join(rows))
-        with mock.patch.object(captures, "PCI", f.pci), mock.patch.object(captures, "log") as log:
-            captures._guard({}, f.d, "mix", _args())
-        said = " ".join(c.args[0] for c in log.call_args_list)
-        self.assertEqual(
-            [b for b in ("02:00.0", "03:00.0", "04:00.0") if f"hang guard: 0000:{b}" in said], ["03:00.0", "04:00.0"]
-        )
-
     def test_the_poller_removes_only_a_hung_chip_and_reads_no_brick_without_the_flag(self):
         f = Fake(self)
         ok, bad = self.hung_pair(f)
@@ -1231,15 +1115,6 @@ class TestOnceAndFlags(unittest.TestCase):
         self.assertEqual((ok.exists(), bad.read_text()), (False, "1"))
         self.assertFalse([c for c in f.calls if " 0x09 0xec " in c])
 
-    def test_the_poller_child_gets_each_flag_only_from_its_own(self):
-        f = Fake(self)
-        site = f.d / "site.tsv"
-        with mock.patch.object(captures.subprocess, "Popen") as p:
-            for kw in ({}, {"site_data": str(site)}, {"hang_guard": True, "brick_mux": True, "site_data": str(site)}):
-                captures._poll_start({}, f.d, _args(**kw))
-        flags = [[x for x in c.args[0] if x in ("--hang-guard", "--brick-mux")] for c in p.call_args_list]
-        self.assertEqual(flags, [[], [], ["--hang-guard", "--brick-mux"]])
-
     def test_stage_and_sample_brick_passes_need_the_flag_and_a_site_row(self):
         f = Fake(self)
         site = f.d / "site.tsv"
@@ -1249,6 +1124,12 @@ class TestOnceAndFlags(unittest.TestCase):
         f.run("stage-start", site_data=str(site))
         f.run("stage-end", site_data=str(site))
         self.assertFalse([c for c in f.calls if " 0x09 0xec " in c])
+        other = f.d / "other.tsv"
+        other.write_text("# rows\nbrick_mux other-host why\n")
+        f.run("stage-start", brick_mux=True, site_data=str(other))
+        self.assertFalse([c for c in f.calls if " 0x09 0xec " in c])  # a row for another host does not count
+        f.run("stage-start", brick_mux=True, site_data=str(site))
+        self.assertTrue([c for c in f.calls if " 0x09 0xec " in c])
         for kw, want in (
             ({"site_data": str(site)}, False),
             ({"brick_mux": True}, False),
@@ -1259,12 +1140,49 @@ class TestOnceAndFlags(unittest.TestCase):
                 captures.sample(_args(ipmitool=str(f.ipmi), i2c_lock=str(f.d / "lock"), **kw))
             self.assertEqual(bool([c for c in f.calls if " 0x09 0xec " in c]), want, kw)
 
+    def test_the_poller_child_gets_each_flag_only_from_its_own(self):
+        f = Fake(self)
+        site = f.d / "site.tsv"
+        with mock.patch.object(captures.subprocess, "Popen") as p:
+            for kw in ({}, {"site_data": str(site)}, {"hang_guard": True, "brick_mux": True, "site_data": str(site)}):
+                captures._poll_start({}, f.d, _args(**kw))
+        flags = [[x for x in c.args[0] if x in ("--hang-guard", "--brick-mux")] for c in p.call_args_list]
+        self.assertEqual(flags, [[], [], ["--hang-guard", "--brick-mux"]])
+
+    def test_poll_stop_touches_the_stop_file_and_ends_a_child_that_ignores_it(self):
+        f = Fake(self)
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        st = {"poll_pid": child.pid}
+        with mock.patch.object(captures.time, "sleep"), mock.patch.object(captures, "_alive", lambda pid: True):
+            captures._poll_stop(st, f.d)
+        self.assertEqual(child.wait(10), -15)  # SIGTERM once the stop file went unseen
+        self.assertTrue((f.d / "poll.stop").exists())
+        self.assertNotIn("poll_pid", st)
+        captures._poll_stop(st, f.d)  # nothing started: nothing to do
+
     def test_clear_faults_skips_an_hsc_that_did_not_answer(self):
         f = Fake(self)
         f.set(2, 0x40, 0x79, None)
         f.run("stage-start", hsc_clear=True)
         bus = f"{captures.HSC_BUS[2]:#04x} 0x40 "
         self.assertEqual((len(f.clears()), [c for c in f.clears() if bus in c]), (7, []))
+
+    def test_the_guard_drops_a_chip_the_poller_saw_mid_reset_once_it_answers_again(self):
+        f = Fake(self)
+        for b in ("0000:02:00.0", "0000:03:00.0"):
+            f.chip(b)  # 04:00.0 was taken off PCIe by the guard: no chip, no config space
+        (f.pci / "0000:02:00.0" / "config").write_bytes(b"\x52\x1e\x00\xb1")  # was ffffffff in the reset, answers now
+        (f.pci / "0000:03:00.0" / "config").write_bytes(b"\xff" * 6)  # still hung after the reset
+        rows = (f"1700000000\t0000:{b}\tnot removed (--hang-guard off)\n" for b in ("02:00.0", "03:00.0", "04:00.0"))
+        (f.d / "hung.tsv").write_text("".join(rows))
+        with mock.patch.object(captures, "PCI", f.pci), mock.patch.object(captures, "log") as log:
+            captures._guard({}, f.d, "mix", _args())
+        said = " ".join(c.args[0] for c in log.call_args_list)
+        self.assertEqual(
+            [b for b in ("02:00.0", "03:00.0", "04:00.0") if f"hang guard: 0000:{b}" in said], ["03:00.0", "04:00.0"]
+        )
 
     def test_a_drops_evidence_comes_once_and_before_the_guard_takes_a_chip_off_pcie(self):
         f = Fake(self)

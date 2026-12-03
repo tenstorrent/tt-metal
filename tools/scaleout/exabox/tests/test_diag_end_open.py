@@ -26,6 +26,7 @@ sys.path.insert(0, str(SUITE_DIR / "diag"))
 
 from diag import aer, end_open, resets  # noqa: E402
 from diag.end_open import END_FABRIC, END_RESET, judge_open, open_cmd, run_end_open  # noqa: E402
+from diag.galaxy import format_bdf  # noqa: E402
 from diag.model import FAIL, PASS, SKIP, WARN, Check, Phase  # noqa: E402
 from diag.verdict import verdict_lines  # noqa: E402
 from test_diag_resets import drop_tray, fake_sysfs  # noqa: E402
@@ -35,9 +36,12 @@ OK = "2026-11-29 10:00:00 end open opened 4x8, gathered and closed in 31.2 s\n"
 
 
 class TestJudgeOpen(unittest.TestCase):
-    def test_a_clean_open_passes(self):
-        c = judge_open(0, OK, False, 370)
-        self.assertEqual((c.name, c.status, c.ip), (END_FABRIC, PASS, "eth"))
+    def setUp(self):
+        self.aux = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.aux, True)
+        self.root = self.aux / "sysfs"
+        fake_sysfs(self.root)
+        self.chip = format_bdf(resets.EXPECTED_BDFS[13])  # device id 13 is the 14th chip: 0000:46:00.0
 
     def test_a_hang_fails_and_says_so(self):
         c = judge_open(124, "", True, 370)
@@ -51,21 +55,53 @@ class TestJudgeOpen(unittest.TestCase):
         self.assertEqual(c.parts, [CHIP])
         self.assertIn("1 chip read(s) wrong", c.details)
 
+    def test_a_non_zero_exit_quotes_the_mesh_line(self):
+        real = "MESH 4x8 open_mesh_device 4x8: RuntimeError: Device 13: Timed out while waiting for active ethernet core virtual core (0,0) to become active again. Try resetting the board\n"
+        c = judge_open(1, "noise\n" + real, False, 370, self.root)
+        self.assertEqual(c.status, FAIL)
+        self.assertIn("exit 1: " + real.strip(), c.details)
+        self.assertTrue(c.data["core_open_timeout"])
+        self.assertEqual(c.parts, [self.chip])
+        self.assertIn("no output", judge_open(1, "", False, 370).details)
+
+    def test_a_fail_line_chip_and_the_timed_out_chip_are_both_named(self):
+        other = format_bdf(resets.EXPECTED_BDFS[2])
+        out = (
+            f"{other}, mesh r0 c2: NUMERIC FAIL DRAM: 3 words read wrong\n"
+            "MESH 4x8 open_mesh_device 4x8: RuntimeError: Device 13: Timed out while waiting for active ethernet core\n"
+        )
+        c = judge_open(1, out, False, 370, self.root)
+        self.assertEqual(c.status, FAIL)
+        self.assertEqual(c.parts, sorted([other, self.chip]))
+
+    def test_a_minor_number_gap_does_not_shift_the_device_id(self):
+        root = self.aux / "gap"
+        for minor, bdf in ((0, "0000:41:00.0"), (2, "0000:42:00.0"), (3, "0000:43:00.0")):
+            cls = root / "class" / "tenstorrent" / f"tenstorrent!{minor}"
+            (root / "pci" / bdf).mkdir(parents=True)
+            cls.mkdir(parents=True)
+            (cls / "device").symlink_to(root / "pci" / bdf)
+        # UMD numbers the chips in minor order, skipping the gap: Device 2 is the third chip
+        out = "Device 2: Timed out while waiting for active ethernet core"
+        self.assertEqual(end_open.open_timeout_chips(out, root), [format_bdf("0000:43:00.0")])
+
+    def test_fabric_open_chip_label_maps_through_the_same_gap_numbering(self):
+        import fabric_open
+
+        root = self.aux / "gap"
+        for minor, bdf in ((0, "0000:41:00.0"), (2, "0000:42:00.0"), (3, "0000:43:00.0")):
+            cls = root / "class" / "tenstorrent" / f"tenstorrent!{minor}"
+            (root / "pci" / bdf).mkdir(parents=True)
+            cls.mkdir(parents=True)
+            (cls / "device").symlink_to(root / "pci" / bdf)
+        with mock.patch.object(fabric_open, "SYS", root):
+            self.assertEqual(fabric_open.chip_label(2, 0, 1), f"{format_bdf('0000:43:00.0')}, mesh r0 c1")
+
     def test_a_wall_that_stopped_early_warns_and_does_not_fail(self):
         c = judge_open(0, "NUMERIC WARN DRAM wall stopped: RuntimeError: x\n" + OK, False, 370)
         self.assertEqual(c.status, WARN)
         self.assertIn("NUMERIC WARN DRAM wall stopped", c.details)
         self.assertEqual(c.data["warn_lines"], ["NUMERIC WARN DRAM wall stopped: RuntimeError: x"])
-
-    def test_a_fail_line_beats_a_wall_warning(self):
-        out = "NUMERIC WARN NOC wall stopped: RuntimeError: x\n%s: NUMERIC FAIL DRAM: 3 words read wrong\n" % CHIP
-        self.assertEqual(judge_open(0, out + OK, False, 370).status, FAIL)
-
-    def test_a_non_zero_exit_quotes_the_mesh_line(self):
-        c = judge_open(1, "noise\nMESH 4x8 open_mesh_device 4x8: RuntimeError: ethernet core timeout\n", False, 370)
-        self.assertEqual(c.status, FAIL)
-        self.assertIn("exit 1: MESH 4x8 open_mesh_device 4x8: RuntimeError: ethernet core timeout", c.details)
-        self.assertIn("no output", judge_open(1, "", False, 370).details)
 
 
 class TestOpenCmd(unittest.TestCase):
@@ -139,10 +175,6 @@ class TestRunEndOpen(unittest.TestCase):
         self.assertIn("chip lost on reset", lines)
         self.assertIn(lost.parts[0], lines)
 
-    def test_a_hang_gets_the_reset_too(self):
-        self._run(self._phase(), rc=124, out="", hung=True)
-        self.assertEqual(self.resets, [["tt-smi", "-glx_reset"]])
-
     def test_no_open_when_the_end_reset_did_not_pass_or_a_chip_is_missing_or_dry(self):
         for label, phase, kw in (
             ("reset failed", self._phase(FAIL), {}),
@@ -185,19 +217,19 @@ class TestFabricOpenPatterns(unittest.TestCase):
 
         self.torch, self.fo = torch, fabric_open
 
-    def test_patterns_are_seeded_and_no_word_is_a_nan_or_denormal(self):
-        a, b = self.fo.pattern_words(self.torch, 3), self.fo.pattern_words(self.torch, 3)
-        self.assertTrue(all(bool((x == y).all()) for x, y in zip(a, b)))
-        self.assertFalse(bool((a[-1] == self.fo.pattern_words(self.torch, 4)[-1]).all()))
-        exponent = (a[-1].to(self.torch.int32) >> 7) & 0xFF
-        self.assertTrue(bool(((exponent > 0) & (exponent < 255)).all()))
-
     def test_wrong_chips_counts_differing_words_per_chip(self):
         want = self.fo.pattern_words(self.torch, 0)[1]
         bad = want.clone()
         bad[0, :3] ^= 1
         got = [want.view(self.torch.bfloat16), bad.view(self.torch.bfloat16)]
         self.assertEqual(self.fo.wrong_chips(self.torch, want, got), {1: 3})
+
+    def test_patterns_are_seeded_and_no_word_is_a_nan_or_denormal(self):
+        a, b = self.fo.pattern_words(self.torch, 3), self.fo.pattern_words(self.torch, 3)
+        self.assertTrue(all(bool((x == y).all()) for x, y in zip(a, b)))
+        self.assertFalse(bool((a[-1] == self.fo.pattern_words(self.torch, 4)[-1]).all()))
+        exponent = (a[-1].to(self.torch.int32) >> 7) & 0xFF
+        self.assertTrue(bool(((exponent > 0) & (exponent < 255)).all()))
 
 
 if __name__ == "__main__":

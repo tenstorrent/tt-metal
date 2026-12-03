@@ -17,8 +17,9 @@ from typing import Callable
 
 from .aer import END_AER, check_aer, read_aer
 from .common import SUITE_DIR, kill_process_group, log, run_group, write_command_log
-from .eth_status import resolve_triage_python
+from .eth_status import resolve_triage_python, sysfs_chip_bdfs
 from .model import FAIL, PASS, SKIP, WARN, Check, Phase
+from .galaxy import format_bdf
 from .resets import POST_TEST_RESET_OK, recount_chips, reset_loop
 from .snapshot import resolve_tt_smi
 
@@ -30,6 +31,12 @@ DBI_WALL_S = NOC_WALL_S = 10  # the walls' default caps, in s
 KILL_GRACE_S = 10
 FAIL_LINE = re.compile(r"\b[A-Z][A-Z0-9]* FAIL\b")
 WARN_LINE = re.compile(r"\bNUMERIC WARN\b")  # a wall that stopped early: its chips were not all read
+CORE_OPEN_TIMEOUT = re.compile(
+    r"Timed out while waiting for active ethernet core", re.IGNORECASE
+)  # F15's other half: llrt's own text
+OPEN_TIMEOUT_CHIP = re.compile(
+    r"Device (\d+): Timed out while waiting for active ethernet core"
+)  # the device id the message names
 MESH_LINE = re.compile(r"^MESH \d+x\d+ .*")
 CHIP_RE = re.compile(r"\b[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7] \(UBB\d+/U\d+\)")
 
@@ -62,13 +69,21 @@ def run_open(cmd: list[str], env: dict, bound_s: float) -> tuple[int, str, bool]
     return (p.returncode if p else 127), out, False
 
 
-def judge_open(rc: int, out: str, hung: bool, bound_s: float) -> Check:
+def open_timeout_chips(out: str, sys_root: Path = Path("/sys")) -> list[str]:
+    """The chips the open's core timeout names: llrt speaks in device ids ("Device 13: Timed out..."),
+    so the id is mapped to its BDF as eth_status does (UMD's chip numbering), then format_bdf names it."""
+    bdfs = sysfs_chip_bdfs(sys_root)
+    return [format_bdf(bdfs[d]) for d in sorted({int(m) for m in OPEN_TIMEOUT_CHIP.findall(out)}) if d in bdfs]
+
+
+def judge_open(rc: int, out: str, hung: bool, bound_s: float, sys_root: Path = Path("/sys")) -> Check:
     """END_FABRIC from the open's end: FAIL on a hang, a non-zero exit, or a '<WORD> FAIL' line; WARN on a
     'NUMERIC WARN' line (a wall stopped early, so its chips were not all read); else PASS."""
     lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
     fails = [ln for ln in lines if FAIL_LINE.search(ln)]
     warns = [ln for ln in lines if WARN_LINE.search(ln)]
-    parts = sorted({m for ln in fails for m in CHIP_RE.findall(ln)})
+    parts = sorted({m for ln in fails for m in CHIP_RE.findall(ln)} | set(open_timeout_chips(out, sys_root)))
+    # the timed-out chip joins the FAIL-line chips: the open can time out after other chips already failed
     if hung:
         say = f"fabric open hung: no exit in {bound_s:.0f} s, killed"
     elif fails:
@@ -84,7 +99,13 @@ def judge_open(rc: int, out: str, hung: bool, bound_s: float) -> Check:
         name=END_FABRIC,
         status=FAIL if hung or fails or rc else WARN if warns else PASS,
         details=say,
-        data={"rc": rc, "hung": hung, "fail_lines": fails[:20], "warn_lines": warns[:20]},
+        data={
+            "rc": rc,
+            "hung": hung,
+            "fail_lines": fails[:20],
+            "warn_lines": warns[:20],
+            "core_open_timeout": bool(CORE_OPEN_TIMEOUT.search(out)),
+        },
         ip="eth",
         parts=parts,
     )
@@ -119,7 +140,7 @@ def run_end_open(
     rc, out, hung = opener(cmd, env, bound_s)
     dt = time.time() - t0
     write_command_log(logs_dir / f"{END_FABRIC}.log", " ".join(cmd), rc, dt, out, "")
-    check = judge_open(rc, out, hung, bound_s)
+    check = judge_open(rc, out, hung, bound_s, sys_root)
     phase.add(check)
     check_aer(phase, before, read_aer(sys_root), name=END_AER, window="the end open")
     if check.status == FAIL:

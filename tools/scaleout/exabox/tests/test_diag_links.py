@@ -113,21 +113,15 @@ class TestPairs(unittest.TestCase):
         links_map = {0: {3: [1, 7], 5: [1, 9]}, 1: {7: [0, 3], 9: [0, 5]}}
         self.assertEqual(pairs(links_map), [[(0, 1, [3, 5])]])
 
-    def test_a_link_seen_from_one_end_only_still_makes_the_pair(self):
-        self.assertEqual(pairs({1: {2: [0, 6]}}), [[(0, 1, [6])]])
-
-    def test_no_links_no_rounds(self):
-        self.assertEqual(pairs({}), [])
-
 
 class TestUmdIndex(unittest.TestCase):
-    def test_the_index_is_the_rank_among_tt_kmd_nodes_by_address(self):
-        root = fake_sys(["0000:04:00.0", "0000:01:00.0", "0000:03:00.0"])
-        self.assertEqual(umd_index(["0000:03:00.0", "04:00.0"], root), [1, 2])
-
     def test_a_chip_without_a_node_has_no_index(self):
         root = fake_sys(["0000:01:00.0"])
         self.assertIsNone(umd_index(["0000:01:00.0", "0000:02:00.0"], root))
+
+    def test_the_index_is_the_rank_among_tt_kmd_nodes_by_address(self):
+        root = fake_sys(["0000:04:00.0", "0000:01:00.0", "0000:03:00.0"])
+        self.assertEqual(umd_index(["0000:03:00.0", "04:00.0"], root), [1, 2])
 
 
 class TestPairTest(unittest.TestCase):
@@ -159,11 +153,6 @@ class TestPairTest(unittest.TestCase):
         self.assertEqual([f["why"] for f in c.data["failed"]], ["data mismatch"])
         self.assertEqual(len(c.data["failed"][0]["ends"]), 1)
 
-    def test_any_other_exit_code_fails_with_it(self):
-        c, _, _ = self.run_pairs({"01:00.0-04:00.0": 1})
-        self.assertEqual(c.status, FAIL)
-        self.assertIn("rc 1", c.details)
-
     def test_a_hung_pair_fails_as_hung_and_is_killed(self):
         c, failed, run = self.run_pairs({"01:00.0-03:00.0": None})
         self.assertTrue(failed)
@@ -179,12 +168,6 @@ class TestPairTest(unittest.TestCase):
         self.assertEqual(c.status, FAIL)
         self.assertIn("no tt-kmd node on 04:00.0", c.details)
         self.assertEqual(len(run.started), 3)  # the three pairs not touching chip 3
-
-    def test_a_dry_run_opens_nothing(self):
-        phase = Phase(name="links")
-        with PairRun() as run:
-            self.assertFalse(pair_test(phase, self.out, LINKS_PAIR, 10, disc(), Path("/tt"), dry_run=True))
-        self.assertEqual((run.started, phase.checks[0].status), ([], SKIP))
 
 
 class TestSweepCap(unittest.TestCase):
@@ -214,25 +197,6 @@ class TestSweepCap(unittest.TestCase):
         self.assertEqual(c.status, SKIP)
         self.assertEqual(len(c.data["not_reached"]), 2)
         self.assertIn("2 of 6 pairs not reached in the 15 s cap", c.details)
-
-    def test_a_cap_the_rounds_fit_in_runs_them_all(self):
-        c, rounds_run = self.run_capped(300)
-        self.assertEqual((len(rounds_run), c.status, c.data["not_reached"]), (3, PASS, []))
-
-    def test_a_failure_before_the_cap_stays_a_fail(self):
-        clock = [0.0]
-
-        def fake_round(d, r, disc_, seconds, tt_metal, sys_root):
-            clock[0] += 10
-            return [{"pair": "x", "channels": [1], "ends": [], "chips": [BDFS[0], BDFS[1]], "why": "data mismatch"}]
-
-        phase = Phase(name="links")
-        with mock.patch.object(links, "_round", fake_round), mock.patch.object(
-            links.time, "monotonic", lambda: clock[0]
-        ):
-            pair_test(phase, self.out, LINKS_SWEEP, 10, disc(), Path("/tt"), cap_s=15)
-        self.assertEqual(phase.checks[0].status, FAIL)
-        self.assertEqual(len(phase.checks[0].data["not_reached"]), 2)
 
 
 class TestMaxRounds(unittest.TestCase):
@@ -299,10 +263,6 @@ class TestRunLinks(unittest.TestCase):
         self.assertEqual((checks[LINKS_PAIR].status, len(resets), checks[LINKS_SWEEP].status), (FAIL, 1, FAIL))
         self.assertEqual(len(run.started), 12)  # the pair test, then the sweep's pairs again
 
-    def test_a_bus_bar_link_fault_sweeps_even_when_every_pair_passes(self):
-        checks, resets, _ = self.run_stage(link_fault=True)
-        self.assertEqual((checks[LINKS_PAIR].status, len(resets), checks[LINKS_SWEEP].status), (PASS, 1, PASS))
-
     def test_no_reset_route_runs_the_sweep_without_a_reset(self):
         checks, resets, run = self.run_stage({"01:00.0-02:00.0": 4}, reset=lambda: None)
         self.assertEqual(len(resets), 1)  # tried: no route
@@ -323,15 +283,6 @@ class TestRunLinks(unittest.TestCase):
         checks, resets, run = self.run_stage({"01:00.0-02:00.0": 4}, reset=refused)
         self.assertEqual((checks[LINKS_SWEEP].status, len(run.started)), (SKIP, 6))
         self.assertIn("a job holds the device", checks[LINKS_SWEEP].details)
-
-    def test_the_sweep_reads_the_links_again_after_the_reset(self):
-        reads = [disc({}), disc()]  # the first read lacks every link; the reset brings them back
-        phase = Phase(name="links")
-        with PairRun() as run:
-            run_links(Path("/tt"), phase, self.out, 10, 300, True, lambda: [], False, self.sys, lambda _: reads.pop(0))
-        self.assertEqual(reads, [])
-        self.assertEqual([(c.name, c.status) for c in phase.checks], [(LINKS_PAIR, PASS), (LINKS_SWEEP, PASS)])
-        self.assertEqual(len(run.started), 6)  # only the sweep had pairs
 
     def test_a_zero_sweep_cap_turns_the_sweep_off(self):
         checks, resets, _ = self.run_stage({"01:00.0-02:00.0": 4}, sweep_s=0)

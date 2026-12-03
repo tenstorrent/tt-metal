@@ -1902,6 +1902,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 "mesh_shape": tuple(self.mesh_device.shape),
                 "mesh_device": self.mesh_device,
                 "get_torch_state_dict": lambda: load_minimax_h3_vision_state_dict(self.weights_dir / "text_encoder"),
+                "create_cache": False,
             },
         )
         if self._audio_encoder is not None:

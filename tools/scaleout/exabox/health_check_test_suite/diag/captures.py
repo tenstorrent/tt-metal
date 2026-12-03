@@ -605,6 +605,29 @@ def _vin_rows(d: Path, t0: float) -> dict[str, list[tuple[float, float | None]]]
     return out
 
 
+def _peak_lines(step: str, peaks: dict, pk: dict, lims: dict) -> list[str]:
+    """The stage's per-feed IOUT peak (A6h) and TEMP peak (AFh) always, and each feed's peak against its warn (4Ah) and trip (46h) limits."""
+    if not peaks:  # no stage-start: no stage peak to report
+        return []
+    tok = lambda k: f"t{k.replace(':', '/')}"  # noqa: E731
+    cur = " ".join(f"{tok(k)} {pk[k]:.1f}" if k in pk else f"{tok(k)} not read" for k in peaks)
+    tmp = " ".join(
+        f"{tok(k)} {r['READ_TEMP_PEAK']}" if r.get("READ_TEMP_PEAK") is not None else f"{tok(k)} not read"
+        for k, r in peaks.items()
+    )
+    out = [f"HSC peak after {step}: IOUT peak A (A6h) {cur}; TEMP peak C (AFh) {tmp}"]
+    rows = []
+    for k, p in pk.items():
+        w, f = (_plaus(lims.get(k, {}).get(n)) for n in ("IOUT_OC_WARN_LIMIT", "IOUT_OC_FAULT_LIMIT"))
+        rows.append(
+            f"{tok(k)} {p:.1f} of warn {f'{w:.0f}' if w else 'not read'} / trip {f'{f:.1f}' if f else 'not read'}"
+            + (f" ({p / f * 100:.0f}% of trip)" if f else "")
+        )
+    if rows:
+        out.append(f"HSC peak vs limits after {step}, A (A6h of 4Ah warn / 46h trip): " + "; ".join(rows))
+    return out
+
+
 def _judge(step: str, before: dict, after: dict, peaks: dict, samples: dict, st: dict, args, pset: dict) -> list[str]:
     out, info, named, sag, fails, loaded, refs = [], [], set(st.setdefault("named", [])), {}, {}, {}, {}
     # the bus-bar stage judges its feeds when its load was reached
@@ -663,6 +686,8 @@ def _judge(step: str, before: dict, after: dict, peaks: dict, samples: dict, st:
                 info.append(f"HSC sag information {line}, over {SAG_INFO_MOHM} mOhm: information only, not a warn")
     pk = {k: r["READ_IOUT_PEAK"] * IOUT_LSB for k, r in peaks.items() if r.get("READ_IOUT_PEAK") is not None}
     n_before = len(out)
+    st["peak_lines"] = _peak_lines(step, peaks, pk, lims)  # not findings: _stage_end files them in captures/peaks.live
+    info += st["peak_lines"]
     for k, p in pk.items():
         w, f = (_plaus(lims.get(k, {}).get(n)) for n in ("IOUT_OC_WARN_LIMIT", "IOUT_OC_FAULT_LIMIT"))
         if w and p >= w:
@@ -1353,6 +1378,9 @@ def _stage_end(bmc: Bmc, st: dict, d: Path, step: str, status: str, args) -> lis
         after = _regs(bmc, ("STATUS_WORD", "STATUS_INPUT", "READ_VIN", "READ_IOUT"))
         before = s["before"] if s else st["run"].get("cleared") or st["run"]["regs"]  # no stage-start: the whole run
         out += _judge(step, before, after, peaks, _vin_rows(d, s["t0"]) if s else {}, st, args, s["pset"] if s else {})
+        if lines := st.pop("peak_lines", []):  # the peak lines for the caller's run log (info, never a finding)
+            with suppress(OSError), (d / "peaks.live").open("a", encoding="utf-8") as f:
+                f.writelines(f"stage-end\t{step}\t{ln}\n" for ln in lines)
     if s:
         if ln := load_line(d, s["t0"], step):
             log(ln)

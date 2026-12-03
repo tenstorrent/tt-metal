@@ -1,0 +1,66 @@
+---
+# package_integration_test builds against the system protobuf to check it coexists with tt-metalium's own.
+jobs:
+  - id: ttnn-examples-n150-asan
+    name: TT-NN SDK examples n150 (ASan)
+    description: "Build and run the PR Gate tt-nn SDK examples on one n150, apt-installed on the basic-dev image"
+    timeout: 1h30m
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: basic-dev-image
+          image: basic-dev
+        accelerator:
+          type: n150
+          count: 1
+        resources:
+          requests:
+            cpu: '8'
+            memory: 16Gi
+            ephemeral-storage: 30Gi
+          limits:
+            cpu: '8'
+            memory: 16Gi
+            ephemeral-storage: 30Gi
+    packages:
+      artifacts:
+        - from-job: asan-build
+          name: packages-ubuntu-24.04-amd64-ASan-x86_64-linux-clang-20-libstdcpp
+          install: [tt-metalium, tt-metalium-dev, tt-nn, tt-nn-dev, tt-nn-examples]
+      distro: [libprotobuf-dev]
+    env:
+      - name: TT_METAL_CACHE
+        value: /tmp/tt-metal-cache
+      - name: PRODUCT
+        value: tt-nn
+      - name: ASAN_BUILD
+        value: 'true'
+      - name: ASAN_OPTIONS
+        value: "detect_leaks=0:color=always"
+      - name: LSAN_OPTIONS
+        value: "suppressions=/usr/share/tt-metalium/lsan.supp"
+      - name: TT_METAL_HOME
+        value: /usr/libexec/tt-metalium
+      - name: TT_METAL_WATCHER
+        value: '5'
+      - name: TT_METAL_WATCHER_TEST_MODE
+        value: '1'
+      - name: CC
+        value: clang-20
+      - name: CXX
+        value: clang++-20
+      - name: CMAKE_BUILD_PARALLEL_LEVEL
+        value: '8'
+    steps:
+      - id: examples
+        kind: shell
+        timeout: 15m
+        shell:
+          run:
+            - mkdir -p "$TT_METAL_CACHE"
+            # ASan runtime lives in the clang resource dir.
+            - >-
+              export LD_LIBRARY_PATH="$(clang-20 -print-resource-dir)/lib/linux${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}";
+              ulimit -n 4096; ./tests/scripts/run_sdk_examples.sh

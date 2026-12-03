@@ -60,6 +60,20 @@ from .snapshot_checks import (
 )
 
 # Cause classes: one is printed before the repair of every lost chip or tray.
+# The fault families of the summary, in a fixed order.
+FAMILY_NAME = {
+    "POWER": "power",
+    "POWER-DOWNSTREAM": "power (downstream)",
+    "PCIE/LINK": "PCIe",
+    "CHIP/BOARD": "chip/board",
+    "eth": "Ethernet",
+    "gddr": "GDDR",
+    "numeric": "numeric",
+    "thermal": "thermal",
+    "other": "other",
+}
+FAMILY_ORDER = ("POWER", "POWER-DOWNSTREAM", "PCIE/LINK", "eth", "gddr", "CHIP/BOARD", "numeric", "thermal", "other")
+NUMERIC_ROWS = ("F18", "F19", "F20")
 CAUSES = ("POWER", "POWER-DOWNSTREAM", "PCIE/LINK", "CHIP/BOARD", "UNKNOWN")
 TRAYS = (1, 2, 3, 4)
 CHIPS_PER_TRAY = 8
@@ -73,6 +87,7 @@ class Row(NamedTuple):
     cause: str  # the cause class printed before the repair ("" for none); a cause the reads set wins
     do: str  # the repair; "that tray" becomes the tray when every chip at fault is on one
     when: Callable[[dict], bool] | None = None  # a row with a test is tried before the rows without
+    why: str = ""  # one sentence of what the finding means, printed between the fault and the repair
 
 
 SHORT_BDF = re.compile(r"(?<![0-9a-f:])([0-9a-f]{2}:[0-9a-f]{2}\.[0-7])\b", re.IGNORECASE)  # '84:00.0', no PCI domain
@@ -143,6 +158,7 @@ ROWS: dict[str, Row] = {
         "POWER",
         "replace that tray's bus bar set, then that tray if it still drops",
         lambda c: _power_fail(c) and not _latch_only(c),
+        why="the tray's 12 V sagged or tripped under load: its bus bar, contacts or hot-swap controller",
     ),
     "F02": Row(
         "HSC under-voltage latch set during the run",
@@ -150,12 +166,14 @@ ROWS: dict[str, Row] = {
         "POWER",
         "watch that tray's 12 V feed; if its under-voltage latch sets again, replace its bus bar set",
         lambda c: _power_fail(c) and _latch_only(c),
+        why="the 12 V feed sagged without a trip: marginal power, the stage before a drop",
     ),
     "F03": Row(
         "power brick output left at 12.00 V",
         (BUSBAR_BRICK_VOUT,),
         "POWER",
         "set every brick's output voltage to 12.24 V or 12.35 V, then re-run",
+        why="the bricks were left at the factory setting, so every load rides close to the 12 V undervoltage threshold",
     ),
     "F04": Row(
         "bad bus bar",
@@ -163,6 +181,7 @@ ROWS: dict[str, Row] = {
         "POWER",
         f"fix that tray's 12 V feed: replace its bus bar set, then {_REGLOW}",
         _cause("POWER"),
+        why="chips went missing while their tray's 12 V was lost: power, not the chips",
     ),
     "F05": Row(
         "tray missing",
@@ -170,6 +189,7 @@ ROWS: dict[str, Row] = {
         "UNKNOWN",
         f"{_REGLOW}; if still missing, reseat that tray, then replace it",
         lambda c: not c.get("cause") and any(n >= CHIPS_PER_TRAY for n in _trays(c).values()),
+        why="a whole tray left the bus and nothing else explains it: reseat and recount first",
     ),
     "F06": Row(
         "chip lost on reset",
@@ -178,6 +198,7 @@ ROWS: dict[str, Row] = {
         f"{_REGLOW}; if it is lost on reset again, replace that tray's board",
         lambda c: c.get("cause") == "CHIP/BOARD"
         or (_named(RESET_LOST, c["name"]) and c.get("cause") != "POWER-DOWNSTREAM"),
+        why="the chip answered before the reset and not after: the reset path or the chip itself",
     ),
     "F07": Row(
         "chip drops off PCIe with 12 V good",
@@ -185,12 +206,14 @@ ROWS: dict[str, Row] = {
         "POWER-DOWNSTREAM",
         "that tray's 12 V is good but a VR's power-good is low: replace that tray's board",
         _cause("POWER-DOWNSTREAM"),
+        why="the tray's 12 V was good, so a regulator's power-good dropped: the tray board",
     ),
     "F08": Row(
         "chip missing: PCIe link never trains",
         LOST,
         "PCIE/LINK",
         f"{_REGLOW}; if still missing, swap that tray's host PCIe cable with a neighbour tray's",
+        why="the PCIe link to the host never trained: slot, cable or board, not a load fault",
     ),
     "F09": Row(
         "PCIe correctable errors",
@@ -198,19 +221,28 @@ ROWS: dict[str, Row] = {
         "PCIE/LINK",
         "reseat that tray's host PCIe cable; swap it with a neighbour tray's: if the errors follow the tray, "
         "replace that tray's board",
+        why="the link collected correctable errors at a high rate: the PCIe path, not the chip",
     ),
-    "F10": Row("PCIe width or speed low", (PCIE_GEN, PCIE_LANE_WIDTH, BUSBAR_PCIE_LINK), "PCIE/LINK", _PCIE),
+    "F10": Row(
+        "PCIe width or speed low",
+        (PCIE_GEN, PCIE_LANE_WIDTH, BUSBAR_PCIE_LINK),
+        "PCIE/LINK",
+        _PCIE,
+        why="the PCIe link negotiated down: cable, slot or retimer",
+    ),
     "F11": Row(
         "PCIe bandwidth low",
         _tests(PCIE_READ, PCIE_WRITE),
         "PCIE/LINK",
         "check the link width and speed, then swap that tray's host PCIe cable with a neighbour tray's",
+        why="the PCIe link carries less than it should: wrong width, speed or a noisy path",
     ),
     "F12": Row(
         "in-box Ethernet link hang under load",
         (BUSBAR_LINK_FAULT, LINKS_PAIR, LINKS_SWEEP),
         "",
         "tt-smi -glx_reset and re-run; if the CCLs fail again, check the in-box Ethernet links of the tray that drops",
+        why="an Ethernet link stalled under the load: the link or one of its two end chips",
     ),
     "F13": Row(
         "Ethernet trace ports down",
@@ -218,6 +250,7 @@ ROWS: dict[str, Row] = {
         "CHIP/BOARD",
         "a trace port stays inside the tray: replace that tray's board",
         _says("TRACE port"),
+        why="an on-board trace port is down: inside the tray, no cable to swap",
     ),
     "F14": Row(
         "inter-host QSFP-DD link down or bad data",
@@ -225,13 +258,25 @@ ROWS: dict[str, Row] = {
         "PCIE/LINK",
         "reseat, then replace, the QSFP-DD cable on those ports",
         _says("QSFP-DD"),
+        why="a faceplate QSFP-DD link is down or corrupt: cable first, then the two end ports",
+    ),
+    "F15": Row(
+        "Ethernet core open timeout with the QSFP peer down",
+        (END_FABRIC,),
+        "",
+        "check the QSFP-DD cable of the peer the open timed out on, then the two end ports",
+        lambda c: c["status"] == FAIL
+        and c.get("data", {}).get("core_open_timeout")
+        and c["data"].get("qsfp_peer_down"),
+        "the open waited on a link whose far end never came up: the cable or the peer's port, not this chip",
     ),
     "F16": Row(
         "fabric set-up hang or whole-box stall",
         (END_FABRIC,),
         "",
         "re-run; if it repeats, see end_fabric.log for the chip or link it names",
-        lambda c: c["status"] == FAIL,  # a WARN is a stopped end-open, not a hang
+        lambda c: c["status"] == FAIL,  # a WARN is a stopped end-open and not a hang
+        why="the fabric would not open after the reset: one chip or link blocking the whole mesh",
     ),
     "F18": Row(
         "numeric errors with vdd_min already raised",
@@ -239,75 +284,121 @@ ROWS: dict[str, Row] = {
         "CHIP/BOARD",
         "vdd_min is already raised: replace that tray's board",
         lambda c: min(_per_chip(c, "vdd_min_mv"), default=0) >= VMIN_RAISED_MV,
+        why="numeric errors at a vdd_min already raised: margin no longer explains it",
     ),
     # F19 also covers numeric errors at Vmin (F17): same compare, same vdd_min repair.
-    "F19": Row("bf16/bf8 DIDT numeric errors", _tests(DIDT_MATMUL_GALAXY) + (BUSBAR_NUMERIC,), "CHIP/BOARD", _VMIN),
+    "F19": Row(
+        "bf16/bf8 DIDT numeric errors",
+        _tests(DIDT_MATMUL_GALAXY) + (BUSBAR_NUMERIC,),
+        "CHIP/BOARD",
+        _VMIN,
+        why="the chip computed wrong at stock voltage: its margin, not its neighbour's",
+    ),
     "F20": Row(
         f"numeric errors above {QUIET_MHZ} MHz",
         (BUSBAR_NUMERIC,),
         "CHIP/BOARD",
         _VMIN,
         lambda c: max(_per_chip(c, "aiclk_mhz"), default=0) > QUIET_MHZ,
+        why="numeric errors above the quiet clock: voltage margin, not the clock",
     ),
-    "F21": Row("GDDR fault", GDDR, "CHIP/BOARD", _BOARD),
+    "F21": Row(
+        "GDDR fault",
+        GDDR,
+        "CHIP/BOARD",
+        _BOARD,
+        why="the memory or its training failed on that chip",
+    ),
     "F22": Row(
         "GDDR DBI errors on old firmware",
         (GDDR_DBI_FW,),
         "",
         "flash firmware 19.17.1 or newer to every chip, then re-run",
+        why="old board firmware trips the DBI checks; firmware 19.17.1 fixes it",
     ),
     "F24": Row(
         "chip hangs under load",
         (BUSBAR_HANG,),
         "CHIP/BOARD",
         "tt-smi -glx_reset and re-run; if that chip hangs again, replace that tray's board",
+        lambda c: bool(c.get("parts")),
+        "a chip stopped answering under load while the others kept going: the chip or its power",
     ),
     "F25": Row(
-        "host rebooted under load", (BUSBAR_REBOOT,), "POWER", "check the host's PSUs and power feed against the SEL"
+        "host rebooted under load",
+        (BUSBAR_REBOOT,),
+        "POWER",
+        "check the host's PSUs and power feed against the SEL",
+        why="the host itself rebooted under load: its own power, not the devices",
     ),
     "F26": Row(
         "chip clock stays high at idle",
         (BUSBAR_QUIET_CLOCK,),
         "",
         "flash the same firmware bundle to every chip and re-run; if it repeats, replace that tray's board",
+        why="the clock never settled to idle: firmware or a stuck PLL",
     ),
-    "F27": Row("overheating", (ASIC_THERMAL_PRECHECK,), "", "check that tray's fans and airflow"),
+    "F27": Row(
+        "overheating",
+        (ASIC_THERMAL_PRECHECK,),
+        "",
+        "check that tray's fans and airflow",
+        why="the chip was already too hot to load safely",
+    ),
     "F28": Row(
         "PSU lost AC input",
         (PSU_AC_LOST,),
         "POWER",
         "check the AC feed and cord of the PSU the SEL names, then replace that PSU; re-run",
+        why="a PSU lost its AC feed while the run was on",
     ),
-    "F29": Row("NOC data errors", _tests(NOC_INTEGRITY), "CHIP/BOARD", _BOARD),
+    "F29": Row(
+        "NOC data errors",
+        _tests(NOC_INTEGRITY),
+        "CHIP/BOARD",
+        _BOARD,
+        why="the NoC route dropped or corrupted data between chips",
+    ),
     "F30": Row(
         "Ethernet bandwidth low",
         _tests(ETH_BANDWIDTH),
         "",
         "reseat, then replace, the cable on the slow link; a slow trace port points at that tray's board",
+        why="an Ethernet link carries far less than its rate",
     ),
     "F31": Row(
         "Ethernet data corrupted",
         _tests(ETH_DATA_INTEGRITY),
         "",
         "replace the cable on the corrupting link; corruption on a trace port points at that tray's board",
+        why="an Ethernet link delivers corrupted data",
     ),
     "F32": Row(
         "HSC poll gaps",
         (BUSBAR_HSC_POLL,),
         "",
         "the 12 V feed was not watched for the gaps: re-run; if they repeat, check the BMC's load and its I2C bus",
+        why="the BMC was too busy to keep the 12 V watched",
     ),
     "F33": Row(
         "SEL thermal trip",
         (SEL_THERMAL,),
         "",
         "check the fans and airflow of the part the SEL names (power brick, PCIe retimer, PSU, inlet air)",
+        why="a part hit its thermal trip during the run",
+    ),
+    "F34": Row(
+        "whole box stalled under load",
+        (BUSBAR_HANG,),
+        "",
+        "re-run the stage and capture the hung state of every chip before any reset; replace nothing on this alone",
+        lambda c: not c.get("parts"),
+        "every chip stopped together, none first (launch counts moved in lockstep): software or the fabric, not one chip",
     ),
 }
 
 # Known fault ids with no row of their own, and why.
 NOT_DETECTED = {
-    "F15": "Ethernet core open timeout while the QSFP peer is down: not detected yet",
     "F17": "numeric errors at a marginal Vmin: graded as F19",
     "F23": "GDDR address alias: graded as F21",
 }
@@ -419,6 +510,31 @@ def _tray_lines(faults: list[dict], known: Collection[int], unread: set[int], in
     return out
 
 
+def _qsfp_peer_down(report: dict, chips: Collection[str]) -> bool:
+    """True when eth_status found a faceplate QSFP-DD link down on one of *chips*, the open's own chips: the open
+    waited on a link whose far end never came up. A QSFP-DD link down on another chip is that chip's own fault
+    and never turns an open timeout into a cable fault."""
+    down = [
+        item
+        for p in report["phases"].values()
+        for c in p["checks"]
+        if c["name"] == f"{ETH_STATUS}links_down" and c["status"] in (FAIL, WARN)
+        # the per-item texts live in the findings
+        for item in [f["text"] for f in (c.get("data") or {}).get("findings", ())]
+        if "QSFP-DD port" in item
+    ]
+    return any(chip in text for text in down for chip in chips)
+
+
+def _stage_tag(name: str, c: dict) -> str:
+    """A bus-bar fault names its step and, from the check's data, the chunk it was found in."""
+    if name != "busbar":
+        return name
+    d = c.get("data") or {}
+    chunk = f"chunk{d['chunk']}/{d['chunks']}, " if d.get("chunk") else ""
+    return f"{name}({chunk}{c['name'].removeprefix('busbar_')})"
+
+
 def verdict_lines(report: dict, known_dropped: Collection[int] = ()) -> list[str]:
     """Fault, Cause and Repair lines per WARN/FAIL check of a gating phase (one per check and chips, the stages that
     found it named, at most CAP per tray, FAILs first), the Evidence lines, one line per tray, the final verdict
@@ -437,13 +553,23 @@ def verdict_lines(report: dict, known_dropped: Collection[int] = ()) -> list[str
                 unread |= set(_trays(c)) or set(TRAYS)
             if error and c["details"] == error:
                 continue  # the crash itself: INCOMPLETE below, not a fault of the unit
+            if (
+                c["name"] == END_FABRIC
+                and c["status"] == FAIL
+                and (c.get("data") or {}).get("core_open_timeout")
+                # F15: the open's core timeout and a QSFP link down on it. FAIL only: core_open_timeout is also
+                # set on a WARN (a wall stopped early with the timeout text in its output), which is not a hang.
+                and _qsfp_peer_down(report, _chips(c))
+            ):
+                c = {**c, "data": {**(c.get("data") or {}), "qsfp_peer_down": True}}
             key = (c["name"], c["status"], tuple(c.get("parts") or ()))
             trays = set(_trays(c))
             if c["status"] in (FAIL, WARN) and not (trays and trays <= set(known_dropped)):
                 faults.setdefault(key, c)
                 times[key] += 1
                 if name not in stages.setdefault(key, []):
-                    stages[key].append(name)
+                    # A bus-bar fault names its step in the stage tag (the check name is busbar_<step>).
+                    stages[key].append(_stage_tag(name, c))
     unread -= set(known_dropped)
 
     rows = {k: row_of(c) for k, c in faults.items()}
@@ -474,8 +600,22 @@ def verdict_lines(report: dict, known_dropped: Collection[int] = ()) -> list[str
         )
         if cause:
             lines.append(f"  Cause: {cause}")
+        if row and row.why:
+            lines.append(f"  What: {row.why}")  # what the finding means, in one sentence
+        for pin in (c.get("data") or {}).get("pinpoint", ()):  # the numeric pinpoint: unit, core and k/N per chip
+            lines.append(f"  Where: {pin.removeprefix('NUMERIC-PINPOINT ')}")
         lines.append(f"  Repair: {do}")
     lines += [f"  ... {n} more fault(s) on UBB{t}: all are in the report's checks" for t, n in sorted(hidden.items())]
+    # One line per fault family with a fault. A fault joins the family of its
+    # row's cause class; a row with no cause class joins by its checks' IP block (eth, gddr, thermal).
+    fam = Counter()
+    for k in faults:
+        rid, row = rows[k]
+        cause = faults[k].get("cause") or (row.cause if row else "")
+        ip = "PCIE/LINK" if faults[k].get("ip") == "pcie" else faults[k].get("ip", "other")
+        fam["numeric" if rid in NUMERIC_ROWS else cause or ip] += 1
+    lines += [f"Family {FAMILY_NAME.get(k, k)}: {n} fault(s)" for k in FAMILY_ORDER if (n := fam.get(k))]
+
     captures = report["phases"].get("captures", {}).get("checks", [])
     lines += [f"Evidence: {_one_line(c, 200)}" for c in captures if c["status"] == WARN]
     lines += _tray_lines(list(faults.values()), known_dropped, unread, incomplete, ran)

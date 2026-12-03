@@ -513,6 +513,16 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseOptimizedProgramFac
                 .accessor_name = "cb_in0_transposed",
                 .endpoint_type = DFBEndpointType::CONSUMER});
         }
+        // The matmul compute reads every input it consumes (in0, in1, bias, transposed in0) through SrcA/SrcB.
+        // With 32-bit Dest, Metal 2.0 needs an explicit unpack mode for each Float32 one, so state UnpackToSrc
+        // (the TT-1.x default) for all of them. emplace keeps the existing intermed0 entry.
+        auto hw_config = compute_hw_config;
+        for (const auto& binding : dfb_bindings) {
+            if (binding.endpoint_type == DFBEndpointType::CONSUMER) {
+                hw_config.unpack_modes.emplace(binding.dfb_spec_name, UnpackMode::UnpackToSrc);
+            }
+        }
+
         return KernelSpec{
             .unique_id = unique_id,
             .source =
@@ -540,7 +550,7 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseOptimizedProgramFac
                     {"untilize_out", (uint32_t)untilize_out},
                     {"get_batch_from_reader", 0u},
                 },
-            .hw_config = compute_hw_config,
+            .hw_config = std::move(hw_config),
         };
     };
 

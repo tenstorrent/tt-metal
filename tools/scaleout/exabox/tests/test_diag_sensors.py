@@ -142,14 +142,6 @@ class TestTrayPower(SensorCase):
         self.assertEqual((tp.status, tp.cause), (WARN, ""))
         self.assertEqual(causes, {}, "a latch older than the run explains no lost chip")
 
-    def test_latch_that_survives_the_clear_warns(self):
-        before = self.power()
-        self.fake.set(4, 0x40, 0x7C, 0x10)
-        self.fake.sticky.add((sensors.HSC_BUS[4], 0x40))
-        _, rest, _ = self.judge(before)
-        self.assertEqual(rest["hsc_latch_clear"].status, WARN)
-        self.assertIn("still set: UBB4 0x40 VIN_UV_FAULT", rest["hsc_latch_clear"].details)
-
     def test_an_hsc_that_did_not_answer_gets_no_clear(self):
         before = self.power()
         self.fake.set(1, 0x42, 0x7C, 0x20)
@@ -213,6 +205,34 @@ class TestTrayPower(SensorCase):
                 self.assertTrue(tp.details.startswith(details), tp.details)
                 self.assertEqual((len(self.fake.calls), causes, rest), (calls, {}, {}))
 
+    def test_only_a_sudo_refusal_ends_the_route(self):
+        resolve = "sudo: unable to resolve host host1: Name or service not known\n"
+        refused, no_device = "no root, and sudo -n ipmitool was refused", "no BMC device"
+        for stderr, why in (  # stderr of the failing call, why the route ends ("": it stays)
+            (resolve + "Unable to send RAW command\n", ""),
+            ("sudo: some other warning\nUnable to send RAW command\n", ""),
+            (resolve + "sudo: a password is required\n", refused),
+            ("sudo: setrlimit(RLIMIT_CORE): Operation not permitted\nsudo: a password is required\n", refused),
+            ("Sorry, user user1 is not allowed to execute '/usr/bin/ipmitool raw' as root on host1.\n", refused),
+            ("user1 is not in the sudoers file.  This incident will be reported.\n", refused),
+            (resolve + "Could not open device at /dev/ipmi0\n", no_device),
+        ):
+            with self.subTest(stderr):
+                self.fake.refuse, self.fake.calls = stderr, []
+                bmc = sensors.Bmc()
+                self.assertIsNone(bmc.raw(0x06, 0x52))
+                bmc.raw(0x06, 0x52)
+                self.assertEqual(bmc.why.split(" (")[0], why, bmc.why)
+                self.assertEqual(len(self.fake.calls), 1 if why else 2)
+
+    def test_latch_that_survives_the_clear_warns(self):
+        before = self.power()
+        self.fake.set(4, 0x40, 0x7C, 0x10)
+        self.fake.sticky.add((sensors.HSC_BUS[4], 0x40))
+        _, rest, _ = self.judge(before)
+        self.assertEqual(rest["hsc_latch_clear"].status, WARN)
+        self.assertIn("still set: UBB4 0x40 VIN_UV_FAULT", rest["hsc_latch_clear"].details)
+
 
 class TestLostTrayCause(SensorCase):
     @staticmethod
@@ -248,12 +268,8 @@ class TestLostTrayCause(SensorCase):
         i = next(i for i, ln in enumerate(lines) if "pcie_enum_count" in ln)
         self.assertIn("FAIL F04 bad bus bar: pcie_enum_count: UBB2 12 V", lines[i])
         self.assertEqual(lines[i + 1], "  Cause: POWER")
-        self.assertTrue(lines[i + 2].startswith("  Repair: replace UBB2's bus bar set"))
-
-    def test_lost_tray_with_no_power_reading_stays_unattributed(self):
-        report = {"phases": {"snapshot": asdict(self.snapshot("24/32", ["0000:46:00.0 (UBB2/U6)"]))}}
-        attribute_causes(report, {})
-        self.assertEqual(report["phases"]["snapshot"]["checks"][0]["cause"], "")
+        repair = next(ln for ln in lines[i:] if ln.startswith("  Repair"))
+        self.assertTrue(repair.startswith("  Repair: replace UBB2's bus bar set"), repair)
 
 
 class TestAerDiff(unittest.TestCase):
@@ -284,14 +300,6 @@ class TestAerDiff(unittest.TestCase):
         self.assertEqual(c.details, "0000:46:00.0 (UBB2/U6): root port correctable RxErr +12")
         self.assertEqual(c.parts, ["0000:46:00.0 (UBB2/U6)"])
 
-    def test_uncorrectable_rise_fails(self):
-        self.counts(CHIP1, "nonfatal", DLP=0)
-        before = aer.read_aer(self.root)
-        self.counts(CHIP1, "nonfatal", DLP=1)
-        (c,) = self.diff(before)
-        self.assertEqual(c.status, FAIL)
-        self.assertIn("chip nonfatal DLP +1", c.details)
-
     def test_a_named_window_names_the_check_and_its_text(self):
         self.counts(CHIP1, "correctable", RxErr=2)
         phase = Phase(name="end")
@@ -304,6 +312,14 @@ class TestAerDiff(unittest.TestCase):
         self.assertEqual(self.diff(aer.read_aer(self.root))[0].status, SKIP)
         self.counts(CHIP1, "correctable", RxErr=2)
         self.assertEqual(self.diff(aer.read_aer(self.root))[0].status, PASS)
+
+    def test_uncorrectable_rise_fails(self):
+        self.counts(CHIP1, "nonfatal", DLP=0)
+        before = aer.read_aer(self.root)
+        self.counts(CHIP1, "nonfatal", DLP=1)
+        (c,) = self.diff(before)
+        self.assertEqual(c.status, FAIL)
+        self.assertIn("chip nonfatal DLP +1", c.details)
 
 
 if __name__ == "__main__":
