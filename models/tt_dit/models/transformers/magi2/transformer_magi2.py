@@ -89,8 +89,10 @@ EXPERT_KERNEL = {"on": os.environ.get("MAGI2_EXPERT_KERNEL", "1") != "0"}
 COMBINE_KERNEL = {"on": os.environ.get("MAGI2_COMBINE_KERNEL", "1") != "0"}
 # Diagnostic: the first MAGI2_EXPK_CHECK fused-path calls check x_row_index / counts against the routing on host
 # (expert_kernel.check_index; MAGI2_EXPK_CHECK_DEVICES devices, default 1). Off (0) by default.
-# Diagnostic: device synchronizations around the kernels (MAGI2_EXPK_SYNC, comma list of pre = before the expert
-# kernel, mid = after it, precomb = before the combine kernel, post = after it), to locate a timing-dependent fault.
+# Diagnostic: device synchronizations around the kernels (MAGI2_EXPK_SYNC, comma list of inputs = after the index ops,
+# before the expert weights; wfirst = right after the expert weights are made (first call per layer only); pre =
+# before the expert kernel, mid = after it, precomb = before the combine kernel, post = after it), to locate a
+# timing-dependent fault.
 EXPK_SYNC = set(filter(None, os.environ.get("MAGI2_EXPK_SYNC", "").split(",")))
 EXPK_CHECK = {"calls": int(os.environ.get("MAGI2_EXPK_CHECK", "0")),
               "devices": int(os.environ.get("MAGI2_EXPK_CHECK_DEVICES", "1"))}  # fmt: skip
@@ -506,6 +508,8 @@ class CoreMultiHeadMoE(Module):
             hl, ec, d, inter = self.local_heads, self.local_experts, self.d, self.inter
             self._expk_w = expert_kernel.prepare_weights(self.w_gate.data, self.w_up.data, self.w_down_t.data,
                                                          hl * ec, d, inter)  # fmt: skip
+            if "wfirst" in EXPK_SYNC:  # only on the call that just made them (once per layer)
+                ttnn.synchronize_device(self.layout.mesh_device)
         return self._expk_w
 
     @staticmethod
@@ -610,6 +614,8 @@ class CoreMultiHeadMoE(Module):
         op (also in the low-precision configuration)."""
         g_count = self.local_heads * self.local_experts
         if EXPERT_KERNEL["on"] and self.fused_compute is None and not self.bf8_experts:
+            if "inputs" in EXPK_SYNC:  # after _fused_inputs, before the weights (made on the first call)
+                ttnn.synchronize_device(self.layout.mesh_device)
             gu, dn = self._expk_weights()
             if "pre" in EXPK_SYNC:
                 ttnn.synchronize_device(self.layout.mesh_device)
