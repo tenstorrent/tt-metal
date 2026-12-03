@@ -248,7 +248,9 @@ ttnn::device_operation::ProgramArtifacts IndexedFillProgramFactory::create_progr
     // Use shard geometry for the shard_local path, full aligned pages for the generic path.
     const uint32_t kernel_page_size =
         is_shard_local ? shard_page_size : (is_native ? page_size : generic_aligned_page_size);
-    const uint32_t kernel_rounded_page_size = is_shard_local ? tt::round_up(shard_page_size, 32u)
+    // Shard-local: the data DFB is borrowed from the output, whose shard stores rows packed, so
+    // entries are exactly one shard page (tile sizes are already multiples of 32B).
+    const uint32_t kernel_rounded_page_size = is_shard_local ? shard_page_size
                                               : is_native    ? rounded_page_size
                                                              : generic_aligned_page_size;
     const uint32_t batch_size_in_pages = is_shard_local ? shard_ppb : inner_count;

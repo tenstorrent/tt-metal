@@ -9,6 +9,8 @@
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
 
 #include "ttnn/operations/data_movement/common/synthesize_output_shard_spec.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
@@ -169,6 +171,16 @@ bool is_shard_local_indexed_fill(
     if (a_shard.orientation != tt::tt_metal::ShardOrientation::ROW_MAJOR ||
         out_shard.orientation != tt::tt_metal::ShardOrientation::ROW_MAJOR) {
         return false;
+    }
+
+    // ROW_MAJOR shard rows are stored packed and read through direct L1 addresses, so each row
+    // must start on an L1 NoC alignment boundary (e.g. a 40-byte row would not).
+    if (input_a_spec.layout() == tt::tt_metal::Layout::ROW_MAJOR) {
+        const uint32_t row_bytes =
+            a_shard.shape[1] * tt::datum_size(tt::tt_metal::datatype_to_dataformat_converter(input_a_spec.data_type()));
+        if (row_bytes % tt::tt_metal::hal::get_l1_alignment() != 0) {
+            return false;
+        }
     }
 
     if (layout == TensorMemoryLayout::BLOCK_SHARDED) {
