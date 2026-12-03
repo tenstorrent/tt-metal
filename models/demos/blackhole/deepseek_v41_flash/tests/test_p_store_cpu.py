@@ -35,12 +35,20 @@ class _Buf:
         self.uid, self.alive = _Buf.n, True
 
 
+class _Shape(tuple):
+    """ttnn.Shape as the store may use it: int indices, iteration, len; NO slices (ttnn.Shape.__getitem__ takes an int)"""
+
+    def __getitem__(self, i):
+        assert isinstance(i, int), "ttnn.Shape takes no slice"
+        return tuple.__getitem__(self, i)
+
+
 class _T:
     """A mesh tensor: logical ``shape`` (per device), per-device data ``d`` {(r, c): torch tensor} (512-wide rows are carried as 8 values to keep
     the test small: the row copies never look inside a row). ``buf`` is shared by views."""
 
     def __init__(self, shape, d, dtype="bf16", layout="rm", buf=None, host=False):
-        self.shape, self.d, self.dtype, self.layout = list(shape), d, dtype, layout
+        self.shape, self.d, self.dtype, self.layout = _Shape(int(v) for v in shape), d, dtype, layout
         self.buf, self.host = buf or _Buf(), host
 
     def is_allocated(self):

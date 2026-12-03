@@ -402,7 +402,7 @@ class PagedPStore(Store):
         from models.demos.blackhole.deepseek_v41_flash.tt.paged_ops import paged_scatter_rows
 
         b = self._bound()
-        assert tuple(int(v) for v in rows.shape[-2:]) == (WINDOW, 512), rows.shape
+        assert (int(rows.shape[-2]), int(rows.shape[-1])) == (WINDOW, 512), rows.shape  # (ttnn.Shape: no slices)
         R = int(self.pool.ring_rows)
         car, zero = ring_ids(end, R)
         tag = (b.user, "ring", int(end))
