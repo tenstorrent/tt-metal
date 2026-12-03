@@ -103,3 +103,56 @@ No SUPPORTED change.
 **Done when**: each of Qwen 2184, 2179 and 2182 measures within 1.35× of its DRAM roofline, and Qwen 2183 improves on its post-Refinement-2 number without losing the ≤ 276.48 µs bound; or a measured `/perf-ceiling-dm` result shows that the remaining gap is at the data-movement ceiling. In both cases the exact gate holds, the golden suite is green, and the Refinement 2 guard set shows no regression.
 
 **Outcome**: staged coalesced reads (one DRAM read per bank run into `cb_bounce_stage`, then an L1 reorder to page order; gated to pages under 1024 B, i.e. bf4b) plus `BOUNCE_STAGED_DEPTH = 6` take Qwen 2183 from 294.8 to 260.2 µs (1.27× the 204.8 µs roofline), 2184 233.0 → 203.2 (≤ 218.2), 2179 157.7 → 141.3 (≤ 155.5), 2182 58.8 → 52.1 (≤ 60.5), 2178 25.2 → 22.4 µs. All are medians of 3, bit-exact; bf16 / bf8b bounce paths are unchanged within noise. Measured and parked: `BOUNCE_NOC_SWAP` (every grid subset is a loss, 278–385 µs) and stage chunks below a block (noise). Not built: trid overlap of the reorder, which is off the critical path (ablating it: 274 vs 269 µs). Bottleneck now: readers finish by 150 µs; writers bind at 259 µs max vs 189 µs median. The cause is NoC arbitration unfairness that grows with each mover's distance along shared paths (writes-only into half the DRAM banks: 15 → 103 µs per core), not DRAM bandwidth (365 of 460.8 GB/s). Next: a rate-balanced or dynamic (shared-counter) bounce assignment. Not done because it changes the work split, beyond this heading's T1/T2 knobs.
+
+### [x] Refinement 4 — Speed up the bf4b DRAM -> DRAM width-sharded cases and the decode-size conversions
+
+**Type**: perf
+
+**Goal**: reduce the largest remaining gaps in the Every-case table (device kernel ns, BH, 110 cores, stock ttnn is the baseline):
+- Q2179 `[5120, 9216]` bfloat4_b TILE DRAM -> WIDTH_SHARDED DRAM: 142.0 us against a roofline of 115.2 us, 192 calls; Q2181 `[4352, 5120]`: 64.3 us against 54.4 us; Q2180 `[5120, 4608]`: 68.6 us against 57.6 us.
+- Q2177 `[1, 128, 5120]` bfloat16 DRAM -> L1 interleaved: 3.5 us against 2.8 us, 4 416 calls; Q2078 `[16, 128, 5120]`: 42.9 us against 45.5 us (already at the roofline).
+- Decode-size cases Q2163 1.2 us against 0.5 us (3 840 calls) and Q2162 1.5 us against 0.2 us (1 920 calls): remove fixed per-launch cost (core range count, runtime arguments, kernel groups).
+Keep the Refinement 6 early returns (no program where stock returns its input) intact. No SUPPORTED change.
+
+**Done when**: Q2179, Q2181, Q2180, Q2177, Q2163 and Q2162 are faster than now, the golden suite is green, every case is still faster than stock ttnn, the zero-program unit test (g6_slice/test_g6_zero_program_forms.py) still passes, and no other case gets slower by more than 3 %.
+
+**Outcome**: four levers, all measured on device in the same session as their off settings.
+- Dynamic bounce split (16-page units claimed from a shared counter, ring depth 3, bf4b only): Q2179 143.5 → 124.3 µs (1.08× roofline), Q2181 63.7 → 57.8, Q2180 67.8 → 61.1, 2183 259.5 → 217.4, 2184 203.4 → 176.4.
+- Per-page NoC plan for pushes into L1 interleaved from owners on ≥ 3 rows: Q2162 1230 → 1064 ns; Panoptic 36 / 28 / 25 −33 / −25 / −17%.
+- One-page runs on fan-out L1 reshards: Q2163 993 → 951 ns.
+- Host-supplied L1 bank id for bank walks: Q2177 3274 → 3221 ns; Q2089 −10%.
+
+The guard set is within noise, and everything is bit-exact. Parked (measured losses or noise): host run addresses, bank-core pulls from L1 shards, fan-out pushes.
+
+Bottleneck now:
+- 2179: writes bind (writes alone 94.6 µs, reads alone 71.0, all-stub floor 27.3 from claim round trips and handshakes).
+- 2177: DRAM-bound plus a ~270 ns launch floor.
+- 2163 / 2162: source egress per NoC (~40 B/ns).
+
+Next: prefetch the next claim to hide ~1 µs atomic round trips on the reader. Not done because the reader is not the binding half.
+
+### [x] Refinement 5 — Beat stock on the three INTERLEAVED L1 -> WIDTH_SHARDED L1 decode cases (Q2064, Q2127, Q2161)
+
+**Type**: perf
+
+**Goal**: three single-program decode cases of Qwen3.8-27B are slower than stock ttnn in every one of 9 re-time pairs (3 profiler sessions x 61 launches, side order alternated; data `/localdev/pmilojevic/campaign/group6/ab/to_memory_config_r7/retime61/`, device kernel ns, BH, 110 cores):
+- Q2064 `[1, 1, 16, 4352]` bfloat16 TILE INTERLEAVED/L1 -> WIDTH_SHARDED/L1 (896 calls per pass): stock about 958 ns, ours about 976 ns (0.982x).
+- Q2127 `[1, 1, 8, 4352]` (1 280 calls): stock about 958 ns, ours 970 ns (0.987x).
+- Q2161 `[1, 1, 1, 4352]` (1 920 calls): stock about 958 ns, ours about 971 ns (0.986x).
+The gap is 12 to 20 ns on a call of about 1 us, so it is per-call setup (runtime arguments, number of core ranges, kernel groups, work done before the first transaction), not data movement. Find what our program does in these calls that stock's does not and remove it. Make all three clearly faster than stock (the target is at least 3 % below stock in every session). Keep the Refinement 4 gains (Q2163, Q2162, Q2179, Q2181, Q2180, Q2183, Q2177 and the Panoptic cases) and the Refinement 6 early returns; the guard is the full A/B in `/localdev/pmilojevic/campaign/group6/ab/to_memory_config_r7/` (`ab_final.json`).
+
+**Done when**: Q2064, Q2127 and Q2161 are faster than stock in a re-time of at least 3 sessions x 61 launches with alternating side order; the golden suite is green; every other case of the A/B is still faster than stock and none is more than 3 % slower than in `ab_final.json`; the zero-program unit test (tests/ttnn/unit_tests/operations/g6_slice/test_g6_zero_program_forms.py) still passes.
+
+**Outcome**: the gap was not per-call setup. An ablation showed an empty owner kernel at 87 ns, the address walk alone at 385 ns and the full call at 970 ns, with h = 1 costing what h = 16 does: the pull was bound per transaction (17 serial reads on one RISC, each address an interleaved divide by 110 banks). Now each owner's pages go to both RISCs, one per NoC (`PULL_L1_BANK_MOVERS = 2`, L1-interleaved sources only), and the host hands each page's bank core and offset (`PULL_L1_BANK_ADDRESSES`). Re-time, 3 sessions x 61 launches, alternating side order, device ns medians: Q2064 stock 957/957/959 vs ours 887/887/883 (0.92-0.93x), Q2127 959/959/956 vs 753/753.5/753 (0.785x), Q2161 958.5/959.5/957 vs 669/669.5/668 (0.698x). Full A/B: all 105 cases are faster than stock and none is more than 3 % slower than `ab_final.json`. What binds now is the latency of 8-9 serial reads per RISC (the walk without reads is 265 ns). Q2064 still scales with bytes per read (576 B -> 669, 768 B -> 753, 1024 B -> 886 ns). Things that did not help: two movers on DRAM-interleaved sources were up to 68 % slower (Q2092 / Q2099), so they are gated off; a push by every L1 bank core into the sharded target took 1728 / 1391 / 1158 ns (full-grid launch plus sharded address math). A next attempt could split each owner's pages over helper cores near the sources, but that needs a write by a non-owner core and a second launch group. Not tried: the target is met with a wide margin.
+
+### [x] Refinement 6 — Accept uint32 (and every dtype the models pass)
+
+**Type**: perf
+
+**Goal**: g6_to_memory_config refuses 5 Qwen3.8-27B calls per run (`dtype=DataType.UINT32 not in SUPPORTED [bfloat16, bfloat8_b, bfloat4_b]`, see `refusals` in `/localdev/pmilojevic/e2e/results/qwen_dt6_on_stats.json`, the forms in `/localdev/pmilojevic/e2e/probe_data/qwen_scen.json`), so the shim runs them natively. Support uint32 (and int32 if a model call uses it) with the layouts and memory configs of those calls, with output equal to native's. Where native returns the input (equal memory config) the op already returns it (Refinement 6 of an earlier round): keep that. Where native launches a program, ours must be faster than stock.
+
+Rules: the output must equal native ttnn's output exactly (values, shape, padded shape, dtype, layout, memory config, tensor topology). Where native serves a call with no device program, this op launches no program either (a tie is the best a creation op can do there; list those forms in the changelog). Where native launches a program, ours must be faster. Do not call the op itself through the public name `ttnn.to_memory_config` from inside the op (a model shim may replace that name by this op): reach native through the API it is built on. No case that is faster than stock today may become slower, and the golden suite stays green.
+
+**Done when**: the refused forms run through g6_to_memory_config in the Qwen shim run (refusal list empty); unit tests prove uint32 outputs equal native's; the A/B of the new forms plus the existing 105 scenarios (harness in `/localdev/pmilojevic/campaign/group6/ab/to_memory_config_r7/`) shows every case faster than stock or a zero-program tie; the golden suite is green.
+
+**Outcome**: SUPPORTED[dtype] now holds uint32 and int32 (4-byte tiles move as whole pages; `_FACE_FORMAT` gives them 64 B face rows so the H<32 valid-row path applies). The only refused model form (Qwen uint32 TILE [1,1,32,128] DRAM interleaved -> same DRAM interleaved config, 5 calls/run) is a zero-program tie: native returns the input and so does ours (`output is input`, no program-cache entry). No model call launches a program in an int dtype, so there is no new device-ns to A/B; the bf16/bfp paths are byte-identical (only a dtype list and a dict entry changed), so the existing 105-scenario A/B stands. All 9 regime cases x {uint32, int32} are bit-equal to native `to_memory_config` (values, shape, padded shape, dtype, layout, memory config). float32 stays refused (the frozen acceptance test pins it as the refusal example; no model passes it). Next if a model ever passes int tensors through a launching form: measure them in the A/B harness — the movers are dtype-agnostic, so they should track the bf16 results scaled by page size.

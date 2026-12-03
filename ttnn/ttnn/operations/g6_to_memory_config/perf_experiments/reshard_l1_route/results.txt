@@ -1,0 +1,62 @@
+base q2073 new knobs= OK=0 rc=0
+base q2073 new knobs= OK=1 rc=0 launches=11 median=3547.0 min=3496 max=3647
+a q2073 new knobs=PUSH_NOC=0 OK=1 rc=0 launches=11 median=1568.0 min=1531 max=1592
+b q2073 new knobs=PUSH_NOC=0,SHARD_RUNS=1 OK=1 rc=0 launches=11 median=1609.0 min=1582 max=1653
+c q2073 new knobs=SHARD_DIRECTION=pull,SHARD_RUNS=1 OK=1 rc=0 launches=11 median=1419.0 min=1391 max=1442
+stock q2073 stock knobs= OK=1 rc=0 launches=11 median=1289.0 min=1280 max=1316
+c_ablread q2073 new knobs=SHARD_DIRECTION=pull,SHARD_RUNS=1,ABLATE_DEFINES=G6_ABLATE_READ OK=0 rc=0 launches=11 median=525.0 min=497 max=549
+c2 q2073 new knobs=SHARD_DIRECTION=pull,SHARD_RUNS=1,MOVERS_PER_OWNER=2 OK=1 rc=0 launches=11 median=1836.0 min=1751 max=1979
+c2s q2073 new knobs=SHARD_DIRECTION=pull,SHARD_RUNS=1,MOVERS_PER_OWNER=2,SECOND_SAME_NOC=1 OK=1 rc=0 launches=11 median=1446.0 min=1421 max=1460
+c_ablwalk q2073 new knobs=SHARD_DIRECTION=pull,SHARD_RUNS=1,ABLATE_DEFINES=G6_ABLATE_WALK OK=0 rc=0 launches=11 median=393.0 min=373 max=405
+dplan q2073 new knobs=SHARD_DIRECTION=pull,SHARD_RUNS=1,NOC_PLAN=1 OK=1 rc=0 launches=11 median=1108.0 min=1070 max=1236
+base q2070 new knobs= OK=1 rc=0 launches=11 median=3656.0 min=3613 max=3736
+stock q2070 stock knobs= OK=1 rc=0 launches=11 median=1809.0 min=1736 max=1972
+dplan q2070 new knobs=SHARD_DIRECTION=pull,SHARD_RUNS=1,NOC_PLAN=1 OK=1 rc=0 launches=11 median=1169.0 min=1095 max=1221
+c q2070 new knobs=SHARD_DIRECTION=pull,SHARD_RUNS=1 OK=1 rc=0 launches=11 median=1414.0 min=1381 max=1479
+pushplan q2073 new knobs=SHARD_RUNS=1,NOC_PLAN=1 OK=1 rc=0 launches=11 median=1363.0 min=1218 max=1637
+a q2070 new knobs=PUSH_NOC=0 OK=1 rc=0 launches=11 median=1639.0 min=1607 max=1688
+b q2070 new knobs=PUSH_NOC=0,SHARD_RUNS=1 OK=1 rc=0 launches=11 median=1656.0 min=1610 max=1709
+base q2067 new knobs= OK=1 rc=0 launches=11 median=2914.0 min=2813 max=3030
+stock q2067 stock knobs= OK=1 rc=0 launches=11 median=3184.0 min=2983 max=3246
+rec q2067 new knobs=SHARD_DIRECTION=pull,SHARD_RUNS=1,NOC_PLAN=1 OK=1 rc=0 launches=11 median=1263.0 min=1141 max=1326
+fewer q2067 new knobs=SHARD_DIRECTION=fewer,SHARD_RUNS=1,NOC_PLAN=1 OK=1 rc=0 launches=11 median=1224.0 min=1156 max=1320
+base q2130 new knobs= OK=1 rc=0 launches=11 median=2935.0 min=2853 max=3021
+rec q2130 new knobs=SHARD_DIRECTION=pull,SHARD_RUNS=1,NOC_PLAN=1 OK=1 rc=0 launches=11 median=1257.0 min=1107 max=1316
+stock q2130 stock knobs= OK=1 rc=0 launches=11 median=3081.0 min=2888 max=3309
+base q2163 new knobs= OK=1 rc=0 launches=11 median=2919.0 min=2862 max=2995
+rec q2163 new knobs=SHARD_DIRECTION=pull,SHARD_RUNS=1,NOC_PLAN=1 OK=1 rc=0 launches=11 median=1231.0 min=1110 max=1332
+stock q2163 stock knobs= OK=1 rc=0 launches=11 median=3074.0 min=2862 max=3302
+base q2081 new knobs= OK=1 rc=0 launches=11 median=3559.0 min=3499 max=3623
+rec q2081 new knobs=SHARD_DIRECTION=pull,SHARD_RUNS=1,NOC_PLAN=1 OK=1 rc=0 launches=11 median=1107.0 min=1056 max=1246
+stock q2081 stock knobs= OK=1 rc=0 launches=11 median=1285.0 min=1271 max=1316
+base q2136 new knobs= OK=1 rc=0 launches=11 median=3587.0 min=3501 max=3650
+rec q2136 new knobs=SHARD_DIRECTION=pull,SHARD_RUNS=1,NOC_PLAN=1 OK=1 rc=0 launches=11 median=1132.0 min=1082 max=1258
+stock q2136 stock knobs= OK=1 rc=0 launches=11 median=1287.0 min=1273 max=1314
+base q2172 new knobs= OK=1 rc=0 launches=11 median=3567.0 min=3503 max=3637
+rec q2172 new knobs=SHARD_DIRECTION=pull,SHARD_RUNS=1,NOC_PLAN=1 OK=1 rc=0 launches=11 median=1130.0 min=1092 max=1221
+stock q2172 stock knobs= OK=1 rc=0 launches=11 median=1295.0 min=1275 max=1318
+base q2133 new knobs= OK=1 rc=0 launches=11 median=3654.0 min=3606 max=3696
+rec q2133 new knobs=SHARD_DIRECTION=pull,SHARD_RUNS=1,NOC_PLAN=1 OK=1 rc=0 launches=11 median=1176.0 min=1093 max=1224
+stock q2133 stock knobs= OK=1 rc=0 launches=11 median=1868.0 min=1707 max=1956
+base q2166 new knobs= OK=1 rc=0 launches=11 median=3653.0 min=3601 max=3730
+rec q2166 new knobs=SHARD_DIRECTION=pull,SHARD_RUNS=1,NOC_PLAN=1 OK=1 rc=0 launches=11 median=1124.0 min=1096 max=1252
+stock q2166 stock knobs= OK=1 rc=0 launches=11 median=1796.0 min=1724 max=1869
+base q2157 new knobs= OK=1 rc=0 launches=11 median=306.0 min=304 max=307
+rec q2157 new knobs=SHARD_DIRECTION=pull,SHARD_RUNS=1,NOC_PLAN=1 OK=1 rc=0 launches=11 median=306.0 min=304 max=312
+stock q2157 stock knobs= OK=1 rc=0 launches=11 median=355.0 min=350 max=364
+base q2158 new knobs= OK=1 rc=0 launches=11 median=304 min=315 max=412
+rec q2158 new knobs=SHARD_DIRECTION=pull,SHARD_RUNS=1,NOC_PLAN=1 OK=1 rc=0 launches=11 median=311.0 min=304 max=313
+stock q2158 stock knobs= OK=1 rc=0 launches=11 median=356.0 min=349 max=364
+base q2063 new knobs= OK=1 rc=0 launches=11 median=1123.0 min=1107 max=1149
+rec q2063 new knobs=SHARD_DIRECTION=pull,SHARD_RUNS=1,NOC_PLAN=1 OK=1 rc=0 launches=11 median=975 min=1064 max=1388
+stock q2063 stock knobs= OK=1 rc=0 launches=11 median=1190.0 min=1170 max=1199
+base q2071 new knobs= OK=1 rc=0 launches=11 median=3132.0 min=3061 max=3233
+rec q2071 new knobs=SHARD_DIRECTION=pull,SHARD_RUNS=1,NOC_PLAN=1 OK=1 rc=0 launches=11 median=3100.0 min=2976 max=3253
+stock q2071 stock knobs= OK=1 rc=0 launches=11 median=3242.0 min=3183 max=3397
+base p7 new knobs= OK=1 rc=0 launches=11 median=0 min=80 max=172504
+rec p7 new knobs=SHARD_DIRECTION=pull,SHARD_RUNS=1,NOC_PLAN=1 OK=1 rc=0 launches=11 median=0 min=80 max=166727
+# corrections (the old positional parse misread device-only reports; values read from ops_csv summary by hand):
+fix base q2158 new knobs= OK=1 median=305.0 min=304 max=315
+fix rec q2063 new knobs=SHARD_DIRECTION=pull,SHARD_RUNS=1,NOC_PLAN=1 OK=1 median=1028.0 min=975 max=1064
+fix base p7 new knobs= OK=1 median=15626.0 min=15493 max=15971
+fix rec p7 new knobs=SHARD_DIRECTION=pull,SHARD_RUNS=1,NOC_PLAN=1 OK=1 median=15147.0 min=14906 max=15422

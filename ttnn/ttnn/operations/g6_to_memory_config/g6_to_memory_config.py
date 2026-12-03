@@ -84,8 +84,9 @@ _SCHEMES = ["interleaved", "height_sharded", "width_sharded", "block_sharded"]
 
 SUPPORTED = {
     # Pages move whole, so a block format is just a smaller page: page_size comes from
-    # buffer_aligned_page_size() and the bounce CB takes the input dtype.
-    "dtype": [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b],
+    # buffer_aligned_page_size() and the bounce CB takes the input dtype. uint32 / int32 tiles are
+    # 4-byte pages moved the same way (Refinement 6: the Qwen uint32 index tensors).
+    "dtype": [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b, ttnn.uint32, ttnn.int32],
     "layout": [ttnn.TILE_LAYOUT],
     "rank": [2, 3, 4],
     "alignment": ["tile_aligned", "h_non_aligned"],
@@ -202,6 +203,7 @@ def _cache_key(input_tensor, memory_config):
         descriptor_module.MOVERS_PER_OWNER,
         descriptor_module.NOC_PLAN_MAX_RUNS,
         descriptor_module.NOC_PLAN_MAX_TOTAL_RUNS,
+        descriptor_module.NOC_PLAN_FANOUT_RUN_PAGES,
         descriptor_module.PUSH_SPLIT_MANY_ROWS,
         descriptor_module.PUSH_SPLIT_ONE_ROW,
         descriptor_module.PUSH_SPLIT_MIN_ROWS,
@@ -214,9 +216,24 @@ def _cache_key(input_tensor, memory_config):
         descriptor_module.BOUNCE_STAGE_PAGES,
         descriptor_module.BOUNCE_STAGE_BELOW_PAGE_BYTES,
         descriptor_module.BOUNCE_NOC_SWAP,
+        descriptor_module.BOUNCE_CLAIM_PAGES,
+        descriptor_module.BOUNCE_CLAIM_DEPTH,
+        descriptor_module.BANK_HINT,
+        descriptor_module.PUSH_BANK_NOC_PLAN,
+        descriptor_module.PUSH_BANK_PLAN_MIN_ROWS,
+        descriptor_module.RUN_ADDRESS_MAX_RUNS,
+        descriptor_module.PULL_L1_BANK_MOVERS,
+        descriptor_module.PULL_L1_BANK_ADDRESSES,
+        descriptor_module.SHARDED_TO_BANK_PULL,
+        descriptor_module.FANOUT_PUSH_RATIO,
         tuple(descriptor_module.ABLATE_DEFINES),
         descriptor_module.STAGE_ZONES,
         descriptor_module.L1_OP_BUDGET_BYTES,
+        descriptor_module.VALID_FACE_ROWS,
+        descriptor_module.VALID_SEGMENT_ALIGN,
+        descriptor_module.VALID_SEGMENT_SPAN,
+        descriptor_module.VALID_SEGMENT_STATE,
+        int(input_tensor.shape[-2]),
     )
 
 
@@ -311,7 +328,7 @@ def _check_dram_alignment(input_tensor, output_tensor):
             )
 
 
-def g6_to_memory_config(input_tensor: ttnn.Tensor, memory_config: ttnn.MemoryConfig) -> ttnn.Tensor:
+def _g6_to_memory_config_impl(input_tensor: ttnn.Tensor, memory_config: ttnn.MemoryConfig) -> ttnn.Tensor:
     """Return input_tensor's values, shape, dtype and TILE layout, placed as memory_config names."""
     key, plan = validate(input_tensor, memory_config)
 
@@ -345,3 +362,60 @@ def plan_of(input_tensor: ttnn.Tensor, memory_config: ttnn.MemoryConfig) -> dict
     """
     _, plan = validate(input_tensor, memory_config)
     return {k: v for k, v in plan.items() if k != "core_args"}
+
+
+# --- ttnn call signature (2026-12-03) ---
+
+def _sig_refuse(op, **given):
+    """ValueError for every argument given a value that is not its default and that this op cannot honour."""
+    bad = {k: v for k, v in given.items() if v is not None}
+    if bad:
+        raise ValueError(f"%s: {', '.join(bad)} not supported (ttnn takes them; this op keeps the input's placement and dtype)" % op)
+
+
+def _sig_same_placement(op, input_tensor, memory_config):
+    """memory_config None or equal to the input's: the placement every one of this op's programs writes."""
+    if memory_config is not None and memory_config != input_tensor.memory_config():
+        raise ValueError(f"{op}: memory_config {memory_config} differs from the input's {input_tensor.memory_config()}: not supported")
+
+def _g6_to_memory_config_strict(input_tensor, memory_config, dtype=None, output_tensor=None):
+    if dtype is not None and dtype != input_tensor.dtype:
+        raise ValueError(f"g6_to_memory_config: dtype {dtype} differs from the input's {input_tensor.dtype}: not supported")
+    _sig_refuse("g6_to_memory_config", output_tensor=output_tensor)
+    return _g6_to_memory_config_impl(input_tensor, memory_config)
+
+
+# --- native fallback (2026-12-03) ---
+import functools as _functools
+
+from ttnn.operations._op_contract import ExcludedCell as _ExcludedCell, UnsupportedAxisValue as _UnsupportedAxisValue
+
+# True: a call this op cannot take (refused before any program is built: unsupported dtype, layout, rank, placement, an argument it does not
+# have, ...) runs ttnn's own to_memory_config and returns what ttnn returns, so the op takes every call ttnn takes. False: the strict contract of the
+# golden suite, a refusal raises (the golden suites and the unit tests of this op set it).
+NATIVE_FALLBACK = True
+FALLBACK_CALLS = 0  # calls that ran ttnn's own op
+_FALLBACK_ERRORS = (_ExcludedCell, _UnsupportedAxisValue, ValueError, TypeError, NotImplementedError, AttributeError, KeyError, IndexError)
+
+def _prefer_native(args, kwargs):
+    return False
+
+
+@_functools.wraps(_g6_to_memory_config_strict)
+def g6_to_memory_config(*args, **kwargs):
+    global FALLBACK_CALLS
+    if not NATIVE_FALLBACK:
+        return _g6_to_memory_config_strict(*args, **kwargs)
+    if _prefer_native(args, kwargs):
+        FALLBACK_CALLS += 1
+        return ttnn.to_memory_config(*args, **kwargs)
+    try:
+        return _g6_to_memory_config_strict(*args, **kwargs)
+    except _FALLBACK_ERRORS:
+        FALLBACK_CALLS += 1
+        return ttnn.to_memory_config(*args, **kwargs)
+    except RuntimeError as exc:  # a refusal of this op's own validation, raised before any program is built
+        if not str(exc).startswith("g6_"):
+            raise
+        FALLBACK_CALLS += 1
+        return ttnn.to_memory_config(*args, **kwargs)

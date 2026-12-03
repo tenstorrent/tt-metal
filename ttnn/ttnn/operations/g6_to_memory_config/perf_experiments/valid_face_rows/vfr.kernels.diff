@@ -1,0 +1,117 @@
+diff -ru ../../kernels/g6_to_memory_config_common.hpp g6v/kernels/g6_to_memory_config_common.hpp
+--- ../../kernels/g6_to_memory_config_common.hpp	2026-12-01 21:45:10.985302564 +0100
++++ g6v/kernels/g6_to_memory_config_common.hpp	2026-12-02 00:12:22.957403838 +0100
+@@ -97,13 +97,29 @@
+ constexpr uint32_t claim_semaphore = 0;
+ constexpr uint32_t run_address_at = get_compile_time_arg_val(22);
+ constexpr uint32_t run_cap_pages = get_compile_time_arg_val(23);
+-constexpr auto src_args = TensorAccessorArgs<24>();
++// 24 seg_count: 0 = every transfer moves whole pages; S = each page moves only S byte segments (seg_off[i],
++// seg_len[i]) at the same offsets on both sides: the face rows that hold logical rows (tensor H < 32), padded to
++// 64 B. A run of n pages becomes n * S transfers; the target's padding rows keep whatever its L1/DRAM held.
++// 25..32 (off, len) of segments 0..3.
++constexpr uint32_t seg_count = get_compile_time_arg_val(24);
++constexpr uint32_t seg_off[4] = {
++    get_compile_time_arg_val(25), get_compile_time_arg_val(27), get_compile_time_arg_val(29), get_compile_time_arg_val(31)};
++constexpr uint32_t seg_len[4] = {
++    get_compile_time_arg_val(26), get_compile_time_arg_val(28), get_compile_time_arg_val(30), get_compile_time_arg_val(32)};
++// 33 seg_state: 1 = the segments of a run (or page) go out through the one-packet stateful path: the remote NoC
++// coordinate and the length are set once per run, each segment then writes only its two addresses (all segments
++// the same length; otherwise the plain path).
++constexpr bool seg_uniform = seg_count != 0 && (seg_count < 2 || seg_len[1] == seg_len[0]) &&
++                             (seg_count < 3 || seg_len[2] == seg_len[0]) && (seg_count < 4 || seg_len[3] == seg_len[0]);
++constexpr bool seg_state = get_compile_time_arg_val(33) != 0 && seg_uniform;
++constexpr auto src_args = TensorAccessorArgs<34>();
+ constexpr auto dst_args = TensorAccessorArgs<src_args.next_compile_time_args_offset()>();
+
+ static_assert(walk <= WALK_BOUNCE, "unknown walk");
+ static_assert(movers_per_owner >= 1 && mover_index < movers_per_owner, "mover_index out of range");
+ static_assert(bounce_order <= BOUNCE_STORAGE_ORDER, "unknown bounce order");
+ static_assert(pull_window_trids <= 15, "transaction ids 1..15");
++static_assert(seg_count <= 4, "at most 4 valid segments per page");
+
+ // The L1 bank this core holds: the bank whose entry in the firmware's bank -> NoC node table names this core. The
+ // interleaved accessor builds a bank's address as l1_bank_to_noc_xy[noc][bank] << NOC_ADDR_COORD_SHIFT | offset and
+@@ -157,12 +173,49 @@
+ constexpr bool ablate_write = false;
+ #endif
+
++// The valid segments of `pages` consecutive pages (seg_count != 0), same offsets on both sides: one one-packet
++// transfer per segment. seg_state: the remote core and length are programmed once, each segment writes its addresses.
++template <bool PULL>
++FORCE_INLINE void move_valid(uint64_t remote, uint32_t local, uint32_t pages) {
++    if constexpr (seg_state) {
++        const uint32_t remote_lo = static_cast<uint32_t>(remote);
++        if constexpr (PULL) {
++            noc_async_read_one_packet_set_state(remote, seg_len[0]);
++        } else {
++            noc_async_write_one_packet_set_state(remote, seg_len[0]);
++        }
++        for (uint32_t at = 0; at < pages * page_size; at += page_size) {
++#pragma GCC unroll 4
++            for (uint32_t s = 0; s < seg_count; ++s) {
++                if constexpr (PULL) {
++                    noc_async_read_one_packet_with_state(remote_lo + at + seg_off[s], local + at + seg_off[s]);
++                } else {
++                    noc_async_write_one_packet_with_state(local + at + seg_off[s], remote_lo + at + seg_off[s]);
++                }
++            }
++        }
++    } else {
++        for (uint32_t at = 0; at < pages * page_size; at += page_size) {
++#pragma GCC unroll 4
++            for (uint32_t s = 0; s < seg_count; ++s) {
++                if constexpr (PULL) {
++                    noc_async_read_one_packet(remote + at + seg_off[s], local + at + seg_off[s], seg_len[s]);
++                } else {
++                    noc_async_write_one_packet(local + at + seg_off[s], remote + at + seg_off[s], seg_len[s]);
++                }
++            }
++        }
++    }
++}
++
+ // One page between this core's L1 and a remote NoC address: pull reads it into `local`, push writes it from there.
+ // The page_size template bound selects the one-packet path (no burst loop).
+ template <bool PULL>
+ FORCE_INLINE void move_page(uint64_t remote, uint32_t local) {
+     if constexpr (PULL ? ablate_read : ablate_write) {
+         sink(remote, local);
++    } else if constexpr (seg_count != 0) {
++        move_valid<PULL>(remote, local, 1);
+     } else if constexpr (PULL) {
+         noc_async_read<page_size>(remote, local, page_size);
+     } else {
+@@ -175,6 +228,8 @@
+ FORCE_INLINE void move_run(uint64_t remote, uint32_t local, uint32_t bytes) {
+     if constexpr (PULL ? ablate_read : ablate_write) {
+         sink(remote, local + bytes);
++    } else if constexpr (seg_count != 0) {
++        move_valid<PULL>(remote, local, bytes / page_size);
+     } else if constexpr (PULL) {
+         noc_async_read(remote, local, bytes);
+     } else {
+diff -ru ../../kernels/g6_to_memory_config_reader.cpp g6v/kernels/g6_to_memory_config_reader.cpp
+--- ../../kernels/g6_to_memory_config_reader.cpp	2026-12-01 21:31:44.658974710 +0100
++++ g6v/kernels/g6_to_memory_config_reader.cpp	2026-12-01 23:30:29.781250234 +0100
+@@ -65,7 +65,7 @@
+                 noc_async_read_set_trid(trid);
+             }
+ #ifndef G6_ABLATE_READ
+-            noc_async_read(src.get_noc_addr(page), g6::local_slot(dst.get_noc_addr(page)), g6::page_size);
++            g6::move_page<true>(src.get_noc_addr(page), g6::local_slot(dst.get_noc_addr(page)));
+ #else
+             g6::sink(src.get_noc_addr(page), g6::local_slot(dst.get_noc_addr(page)));
+ #endif
+diff -ru ../../kernels/g6_to_memory_config_writer.cpp g6v/kernels/g6_to_memory_config_writer.cpp
+--- ../../kernels/g6_to_memory_config_writer.cpp	2026-12-01 21:31:44.662974675 +0100
++++ g6v/kernels/g6_to_memory_config_writer.cpp	2026-12-01 23:30:29.781250234 +0100
+@@ -45,7 +45,7 @@
+ #ifndef G6_ABLATE_WALK
+         for (uint32_t page = bank + g6::mover_index * NUM_L1_BANKS; page < g6::num_pages; page += stride) {
+ #ifndef G6_ABLATE_WRITE
+-            noc_async_write(g6::local_slot(src.get_noc_addr(page)), dst.get_noc_addr(page), g6::page_size);
++            g6::move_page<false>(dst.get_noc_addr(page), g6::local_slot(src.get_noc_addr(page)));
+ #else
+             g6::sink(dst.get_noc_addr(page), g6::local_slot(src.get_noc_addr(page)));
+ #endif

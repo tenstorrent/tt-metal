@@ -8,7 +8,9 @@ page, 0 = the whole run, N = runs capped at N). `BOUNCE_TARGET_ORDER` assigns mo
 sharded target's storage order instead of page-id ranges. `BOUNCE_BANK_STAGGER` rotates each mover's walk so
 movers start on different target shards. `BOUNCE_READ_COALESCE` / `BOUNCE_STAGE_BELOW_PAGE_BYTES` /
 `BOUNCE_STAGE_PAGES` read an interleaved source one run per bank into cb_bounce_stage and reorder it in L1;
-`BOUNCE_NOC_SWAP` moves part of the grid's reads to NoC1 and writes to NoC0. A knob may change speed, never
+`BOUNCE_NOC_SWAP` moves part of the grid's reads to NoC1 and writes to NoC0. `BOUNCE_CLAIM_PAGES` /
+`BOUNCE_CLAIM_DEPTH` make a staged bounce claim BOUNCE_CLAIM_PAGES-page blocks from a shared counter (dynamic
+split) instead of a static page range per core. A knob may change speed, never
 values: every variant is checked bit-exact, including ragged edge shards of DRAM width-, height- and
 block-sharded targets.
 """
@@ -69,6 +71,8 @@ _DEFAULTS = {
     "BOUNCE_STAGE_BELOW_PAGE_BYTES": 1024,
     "BOUNCE_STAGE_PAGES": 0,
     "BOUNCE_NOC_SWAP": "none",
+    "BOUNCE_CLAIM_PAGES": 16,
+    "BOUNCE_CLAIM_DEPTH": 3,
 }
 
 # variant: knob overrides on top of _DEFAULTS
@@ -82,6 +86,10 @@ VARIANTS = {
     # Stage every page size, in chunks of 5 pages: ragged chunks and runs of one page per bank.
     "staged_all": {"BOUNCE_STAGE_BELOW_PAGE_BYTES": 1 << 20, "BOUNCE_STAGE_PAGES": 5},
     "noc_swap": {"BOUNCE_NOC_SWAP": "checker"},
+    # Staged bounce on the static split (the dynamic split's default is 16-page claims).
+    "static_split": {"BOUNCE_CLAIM_PAGES": 0},
+    # Dynamic split with odd 5-page claims (units cut across banks and target runs; ragged last unit), depth 2.
+    "claims_small": {"BOUNCE_CLAIM_PAGES": 5, "BOUNCE_CLAIM_DEPTH": 2},
 }
 
 
@@ -114,11 +122,21 @@ def test_bounce_knobs_exact(device, monkeypatch, case, variant):
     assert plan["bounce_order"] == ("target_storage" if knobs["BOUNCE_TARGET_ORDER"] and sharded_target else "page")
     staged = knobs["BOUNCE_READ_COALESCE"] and plan["page_size"] < knobs["BOUNCE_STAGE_BELOW_PAGE_BYTES"]
     assert (plan["bounce_stage_pages"] > 0) == staged
-    expected_depth = descriptor_module.BOUNCE_STAGED_DEPTH if staged else descriptor_module.BOUNCE_DEPTH
+    dynamic = knobs["BOUNCE_CLAIM_PAGES"] > 0 and staged and plan["bounce_order"] == "page"
+    if dynamic:
+        expected_depth = knobs["BOUNCE_CLAIM_DEPTH"] or descriptor_module.BOUNCE_STAGED_DEPTH
+        assert plan["bounce_block_pages"] == knobs["BOUNCE_CLAIM_PAGES"]
+        assert plan["bounce_units"] == -(-plan["num_pages"] // plan["bounce_block_pages"])
+    else:
+        expected_depth = descriptor_module.BOUNCE_STAGED_DEPTH if staged else descriptor_module.BOUNCE_DEPTH
+        assert plan["bounce_units"] == 0
     assert plan["bounce_depth"] == expected_depth
     assert plan["cb_bounce_pages"] == expected_depth * plan["bounce_block_pages"]
     assert plan["bounce_noc_swap"] == knobs["BOUNCE_NOC_SWAP"]
 
-    output = g6_to_memory_config(tt_input, out_config)
-    assert output.memory_config() == out_config
-    assert torch.equal(ttnn.to_torch(output), ttnn.to_torch(tt_input))
+    expected = ttnn.to_torch(tt_input)
+    # Twice: the second launch reuses the cached program, so the claim counter must start over at 0.
+    for _ in range(2):
+        output = g6_to_memory_config(tt_input, out_config)
+        assert output.memory_config() == out_config
+        assert torch.equal(ttnn.to_torch(output), expected)
