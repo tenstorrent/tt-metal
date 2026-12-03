@@ -4,6 +4,10 @@
 
 // MAGI-2 mHC Sinkhorn: the column-sum and row-sum matrices (one fp32 tile each) once, then per token-tile r of this
 // core the tile m[r] (exp of the logits) into both m CBs (one feeds the matmul, one the exact fp32 copy to dest).
+// SK_LOGITS (a36 "hsk"): m holds the logits h and common arg 3 the row maxima mx ([.., T, 1] fp32): h -> cb_cp,
+// mx -> cb_mm (the compute kernel makes exp(h - mx) itself).
+// SK_HALF (a36 "skq"): unit u = token-tile u / 2, its rows 16 * (u % 2) ... + 15 (face 2 * (u % 2)) read into face 0
+// of the CB page; the CB pages' other faces are zeroed once here and never written again.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -41,20 +45,42 @@ void kernel_main() {
     cbk.push_back(2);
 
 #if SK_LOGITS
-    // a36 "hsk": m holds the logits h, common arg 3 the row maxima mx ([.., T, 1] fp32): h -> cb_cp, mx -> cb_mm
-    const auto s_mx = TensorAccessor(m_args, get_common_arg_val<uint32_t>(3));
+    const auto s_mm = TensorAccessor(m_args, get_common_arg_val<uint32_t>(3));
+#else
+    const auto& s_mm = s_m;
 #endif
+
+#if SK_HALF
+    constexpr uint32_t FACE = 1024;  // fp32 face bytes
+    cbmm.reserve_back(2);
+    cbcp.reserve_back(2);
+    {
+        volatile tt_l1_ptr uint32_t* za = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_mm));
+        volatile tt_l1_ptr uint32_t* zb = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_cp));
+        for (uint32_t i = 0; i < 2 * page / 4; ++i) {
+            za[i] = 0;
+            zb[i] = 0;
+        }
+    }
+    for (uint32_t u = start; u < start + count; ++u) {
+        const uint32_t r = u >> 1, off = (u & 1) * 2 * FACE;
+        cbmm.reserve_back(1);
+        cbcp.reserve_back(1);
+        noc_async_read(s_mm.get_noc_addr(r, off), get_write_ptr(cb_mm), FACE);
+        noc_async_read(s_m.get_noc_addr(r, off), get_write_ptr(cb_cp), FACE);
+        noc_async_read_barrier();
+        cbmm.push_back(1);
+        cbcp.push_back(1);
+    }
+#else
     for (uint32_t r = start; r < start + count; ++r) {
         cbmm.reserve_back(1);
         cbcp.reserve_back(1);
-#if SK_LOGITS
-        noc.async_read(s_mx, cbmm, page, {.page_id = r}, {.offset_bytes = 0});
-#else
-        noc.async_read(s_m, cbmm, page, {.page_id = r}, {.offset_bytes = 0});
-#endif
+        noc.async_read(s_mm, cbmm, page, {.page_id = r}, {.offset_bytes = 0});
         noc.async_read(s_m, cbcp, page, {.page_id = r}, {.offset_bytes = 0});
         noc.async_read_barrier();
         cbmm.push_back(1);
         cbcp.push_back(1);
     }
+#endif
 }

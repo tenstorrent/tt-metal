@@ -387,8 +387,11 @@ def test_preview_pass_time(mesh_device):
         a36_state = lambda: (dict(a36_mod.A36), {f"{k}{list(s)}": v for (k, s), v in a36_mod.CHECKED.items()})  # noqa: E731
         for sw, nm in (("qkfuse", "qk"), ("swigluk", "swiglu"), ("gatek", "gate"), ("coefres", "coefres"),
                        ("postpair", "postpair"), ("router2", "router2"), ("a36dm", "dm"),
-                       ("postv2", "postv2"), ("router4", "router4"), ("nrs", "nrs"), ("hsk", "hsk")):  # fmt: skip
+                       ("postv2", "postv2"), ("router4", "router4"), ("nrs", "nrs"), ("hsk", "hsk"),
+                       ("skq", "skq")):  # fmt: skip
             switches[sw] = (lambda on, nm=nm: _a36([nm], on), a36_state)
+        # "a36new": the three of a36's second round together (nrs, hsk, skq)
+        switches["a36new"] = (lambda on: _a36(list(a36_mod.NEW_SET), on), a36_state)
         # "a36": the set to turn on (dm: no gain in 252018; postpair: superseded by postv2)
         a36_set = list(a36_mod.ALL_SET)
         switches["a36"] = (lambda on: _a36(a36_set, on), a36_state)
@@ -653,13 +656,14 @@ def test_preview_layer_profile(mesh_device):
     if "MAGI2_FUSED_PROF" in os.environ:  # 1: routed experts as one fused op (the default), 0: the tiered path
         for m in _moes(model):
             m.fused_experts = os.environ["MAGI2_FUSED_PROF"] == "1"
-    # MAGI2_PROF_AB=a36: the profiled forward twice, the a36 kernels off then on (warm-ups for both first)
+    # MAGI2_PROF_AB=a36: the profiled forward twice, the a36 kernels (ALL_SET + NEW_SET) off then on (warm-ups for
+    # both first)
     prof_ab = os.environ.get("MAGI2_PROF_AB", "") == "a36"
     if prof_ab:
         from models.tt_dit.models.transformers.magi2 import a36_kernels as a36_mod
 
         def _a36(on):
-            for nm in a36_mod.ALL_SET:
+            for nm in a36_mod.ALL_SET + a36_mod.NEW_SET:
                 a36_mod.A36[nm] = on and all(v for (k, _), v in a36_mod.CHECKED.items() if k == nm)
 
         _a36(True)

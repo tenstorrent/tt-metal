@@ -2111,6 +2111,13 @@ def test_a36_kernels(mesh_device):
         # hsk: from_affine's subtract / exp / steps / slice / typecast in the Sinkhorn kernel (after ttnn.max)
         hr_l = mhc_coef(ss, p, c7, res=True)[2]
         cmp(f"hsk[{rows}]", lambda: sk.from_affine_bf16(hr_l), lambda: lm.to_bf16(sk.from_affine(hr_l)))
+        # skq: the Sinkhorn kernel from the logits on half token-tiles vs whole tiles
+        from models.tt_dit.models.transformers.magi2.mhc_mix import mhc_sinkhorn_steps
+
+        mxl = ttnn.max(hr_l, dim=-1, keepdim=True)
+        skargs = (sk.col_sum, sk.row_sum, sk.num_iters, sk.eps)
+        cmp(f"skq_hsk[{rows}]", lambda: mhc_sinkhorn_steps(hr_l, *skargs, mx=mxl, half=True),
+            lambda: mhc_sinkhorn_steps(hr_l, *skargs, mx=mxl, half=False))
         # nrs: exact's (ss / dim + eps) and rsqrt inside norm_apply (pre-norm width 3072, bf16 and fp32 out)
         xr = dev(torch.randn(rows, 3072, generator=gen) * torch.exp(torch.randn(rows, 1, generator=gen)))
         wr = dev((1 + torch.randn(3072, generator=gen) * 0.1).view(1, 3072).expand(32, 3072).contiguous(), ttnn.float32)

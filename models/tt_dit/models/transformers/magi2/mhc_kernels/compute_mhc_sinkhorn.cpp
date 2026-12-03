@@ -44,6 +44,28 @@ constexpr uint32_t EPS_BITS = get_compile_time_arg_val(7);
 
 constexpr uint32_t D_M = 0, D_S = 1;
 
+#if SK_HALF
+// a36 "skq": a work unit is half a token-tile (16 token rows; the reader puts them in face 0, the other faces stay
+// zero), so the SFPU ops run on face 0 only (VectorMode::None) and twice the cores share the tiles. Rows are
+// independent (each row is one n x n matrix; K is block diagonal with zeros between the real columns and the pad).
+constexpr VectorMode SK_VM = VectorMode::None;
+#else
+constexpr VectorMode SK_VM = VectorMode::RC;
+#endif
+
+FORCE_INLINE void div_vm(uint32_t a, uint32_t b, uint32_t o) {
+    // div_binary_tile's call with the vector mode as a parameter
+    MATH((SFPU_BINARY_CALL(
+        DST_SYNC_MODE,
+        DST_ACCUM_MODE,
+        calculate_sfpu_binary_div,
+        (APPROX, ckernel::BinaryOp::DIV, 8, DST_ACCUM_MODE),
+        a,
+        b,
+        o,
+        SK_VM)));
+}
+
 FORCE_INLINE void step(uint32_t in_mm, uint32_t in_cp, uint32_t k_tile, uint32_t out_a, uint32_t out_b) {
     CircularBuffer cbmm(in_mm), cbcp(in_cp), cba(out_a), cbb(out_b);
     cbmm.wait_front(1);
@@ -54,9 +76,13 @@ FORCE_INLINE void step(uint32_t in_mm, uint32_t in_cp, uint32_t k_tile, uint32_t
     copy_init(in_cp);
     copy_tile(in_cp, 0, D_M);
     binop_with_scalar_tile_init();
-    add_unary_tile(D_S, EPS_BITS);
+    add_unary_tile(D_S, EPS_BITS, SK_VM);
     div_binary_tile_init();
+#if SK_HALF
+    div_vm(D_M, D_S, D_M);
+#else
     div_binary_tile(D_M, D_S, D_M);
+#endif
 #if SK_LOGITS
     if (out_a == CB_OUT) {  // the last step: rounded to bf16 in dest (as ttnn.typecast), packed to the bf16 output
         typecast_tile_init<F32, BF16>();
@@ -98,9 +124,9 @@ FORCE_INLINE void logits_to_m() {
     unary_bcast<BroadcastType::COL>(CB_IN_MM, 0, D_S);
     unary_bcast_uninit<BroadcastType::COL>(CB_IN_MM);
     sub_binary_tile_init();
-    sub_binary_tile(D_M, D_S, D_M);
+    sub_binary_tile(D_M, D_S, D_M, SK_VM);
     exp_tile_init<0u>();
-    exp_tile<0u>(D_M);
+    exp_tile<0u>(D_M, SK_VM);
     tile_regs_commit();
     cbmx.pop_front(1);
     cbh.pop_front(1);
