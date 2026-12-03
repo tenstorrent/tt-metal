@@ -83,7 +83,7 @@ static float pad_value_as_float(const PadValue& pad_value, DataType dtype) {
 
 // True if the inner-2D of `shape` is not tile-aligned, i.e. the tiled output has implicit padding lanes.
 static bool has_inner_2d_tile_padding(const ttnn::Shape& shape) {
-    TT_ASSERT(shape.rank() >= 2, "has_inner_2d_tile_padding requires rank >= 2");
+    TT_FATAL(shape.rank() >= 2, "has_inner_2d_tile_padding requires rank at least 2 but rank is {}", shape.rank());
     return (shape[-1] % tt::constants::TILE_WIDTH != 0) || (shape[-2] % tt::constants::TILE_HEIGHT != 0);
 }
 
@@ -382,6 +382,14 @@ ttnn::Tensor reshape_tiled(
     bool explicit_memory_config,
     const bool skip_padding_fill,
     const bool pad_value_explicit) {
+    TT_FATAL(
+        !tt::tt_metal::is_mx(tensor.dtype()),
+        "Quasar reshape of MX tensors ({}) supports only metadata-only views (unchanged last dim and a "
+        "tile-aligned or unchanged second-to-last dim); reshapes that change the tile structure copy sub-tile "
+        "face rows and need an MX-aware kernel. Got {} -> {}.",
+        tensor.dtype(),
+        tensor.logical_shape(),
+        logical_shape);
     // fill_implicit_tile_padding takes float; integer pad is not bit-exact for all dtypes/values.
     const float fill_value = detail::pad_value_as_float(pad_value, tensor.dtype());
     // squeeze input tensor and requested shape to 3D

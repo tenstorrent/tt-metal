@@ -306,7 +306,7 @@ void kernel_main() {
     // RoCC buffer), so restore the firmware-default VC (1) through the NOC API. Unlike the path below, this also
     // rewrites the read address/length state; the NOC API has no VC-only restore yet.
     noc.set_async_read_state<NocOptions::CUSTOM_VC, NOC_MAX_BURST_SIZE>(
-        dram_bank, in1_page_size, {.bank_id = dram_bank_id, .addr = in1_tensor_addr}, NocOptVals{.vc = 1});
+        dram_bank, in1_page_size, {.bank_id = dram_bank_id, .offset_bytes = 0}, NocOptVals{.vc = 1});
 #else
     // Restore only NCRISC read_cmd_buf NOC_CTRL VC to firmware default (VC=1, set in noc_init); a full
     // set_async_read_state would also clobber NOC_TARG_ADDR_* / NOC_AT_LEN_BE sticky regs that the next kernel's

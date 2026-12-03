@@ -402,6 +402,65 @@ def test_conditional_zones():
         assert {"BRISC", "NCRISC"} <= riscs and any(r.startswith("TRISC") for r in riscs), f"{name} on {sorted(riscs)}"
 
 
+@pytest.mark.skipif(
+    os.environ.get("ARCH_NAME", "") != "blackhole", reason="the RISC-V performance counters exist on Blackhole here"
+)
+@pytest.mark.parametrize("accumulate", [False, True], ids=["per_launch_flush", "accumulate"])
+def test_riscv_pmc(accumulate):
+    """TT_METAL_PROFILE_RISCV_PMC on a known kernel: every captured core reports the NOPs it ran, and counter 3,
+    armed with EX_INST_RET, counts the same retired instructions as minstret.
+
+    test_riscv_pmc.cpp runs NOP_COUNT NOPs on BRISC, NCRISC and the three TRISCs of one core. Each launch adds only
+    the capture's own few instructions to the count. Every launch must report, also under TT_METAL_PROFILER_ACCUMULATE,
+    where the buffer fills across launches and the markers have to survive the early flush."""
+    NOP_COUNT = 2000  # test_riscv_pmc.cpp
+    LAUNCHES = 60  # test_riscv_pmc.cpp
+    MAX_CAPTURE_OVERHEAD = 200
+    EX_INST_RET = 0x80000
+
+    os.environ["TT_METAL_PROFILE_RISCV_PMC"] = f"{EX_INST_RET:#x}"
+    if accumulate:
+        os.environ["TT_METAL_PROFILER_ACCUMULATE"] = "1"
+    try:
+        run_device_profiler_test(testName="build/test/tt_metal/tools/profiler/test_riscv_pmc", noPostProcess=True)
+    finally:
+        os.environ.pop("TT_METAL_PROFILE_RISCV_PMC", None)
+        os.environ.pop("TT_METAL_PROFILER_ACCUMULATE", None)
+
+    csv_path = PROFILER_LOGS_DIR / "profile_log_device.csv"
+    assert os.path.isfile(csv_path), f"no device log at {csv_path}"
+    df = pd.read_csv(csv_path, skiprows=1, header=0, na_filter=False)
+    chip, x, y, risc, timer, time, data, run, zone, kind = (df.columns[i] for i in (0, 1, 2, 3, 4, 5, 6, 7, 10, 11))
+    rows = [
+        {
+            "device_id": r[chip],
+            "run_host_id": r[run],
+            "core_x": r[x],
+            "core_y": r[y],
+            "risc_type": str(r[risc]).strip(),
+            "marker_id": r[timer],
+            "record_time": r[time],
+            "data": r[data],
+            "zone_name": str(r[zone]).strip(),
+            "type": str(r[kind]).strip(),
+        }
+        for _, r in df.iterrows()
+    ]
+    from tracy.perf_counter_analysis import decode_riscv_pmc_markers
+
+    decoded = decode_riscv_pmc_markers(rows, "blackhole")
+    assert decoded is not None, "no RISC-V counter markers in the device log"
+    assert set(decoded["risc_type"]) == {"BRISC", "NCRISC", "TRISC_0", "TRISC_1", "TRISC_2"}
+    launches = decoded.groupby("risc_type").size()
+    assert set(launches) == {LAUNCHES}, f"launches reporting per RISC: {launches.to_dict()}"
+    for r in decoded.itertuples():
+        assert r.event3 == "EX_INST_RET", r
+        assert NOP_COUNT <= r.minstret <= NOP_COUNT + MAX_CAPTURE_OVERHEAD, (r.risc_type, r.minstret)
+        # Counter 3 and minstret retire the same instructions; the two reads sit a few instructions apart.
+        assert abs(r.riscv_ex_inst_ret_per_instr_ratio - 1.0) < 0.01, (r.risc_type, r.riscv_ex_inst_ret_per_instr_ratio)
+        assert r.window == "kernel" and r.wrapped is False
+
+
 def wildcard_match(pattern, words):
     if not pattern.endswith("*"):
         return [word for word in words if pattern == word]
