@@ -21,8 +21,9 @@ using namespace sfpi;
 
 namespace ckernel::sfpu {
 
-// Whether sin_tile, cos_tile and tan_tile run as one SFPU call over the whole tile.
-inline constexpr bool trig_whole_tile = false;
+// sin_tile, cos_tile and tan_tile: one SFPU call per face.
+inline constexpr int trig_tile_iterations = 8;
+inline constexpr VectorMode trig_tile_vector_mode = VectorMode::RC;
 
 template <bool is_fp32_dest_acc_en>
 sfpi_inline sfpi::vFloat _sfpu_reciprocal_gt0_(sfpi::vFloat x) {

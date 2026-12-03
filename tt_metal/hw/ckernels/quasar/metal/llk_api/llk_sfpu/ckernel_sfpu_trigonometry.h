@@ -18,8 +18,9 @@
 
 namespace ckernel::sfpu {
 
-// Whether sin_tile, cos_tile and tan_tile run as one SFPU call over the whole tile.
-inline constexpr bool trig_whole_tile = true;
+// sin_tile, cos_tile and tan_tile: one SFPU call covers the whole tile.
+inline constexpr int trig_tile_iterations = 32;
+inline constexpr VectorMode trig_tile_vector_mode = VectorMode::None;
 
 template <bool is_fp32_dest_acc_en>
 sfpi_inline sfpi::vFloat _sfpu_reciprocal_gt0_(sfpi::vFloat x) {
@@ -193,9 +194,8 @@ inline void _calculate_tangent_rows_(P0T p0, C... c) {
 
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_tangent() {
-    // Constants loaded once per call. A row leaves 3 LRegs free on fp32 Dest and 4 on
-    // 16-bit Dest; one more does not compile
-    // ("there are too few lregs to hold live values").
+    // Constants loaded once per call. A row leaves 3 LRegs free on fp32 Dest and 4 on 16-bit Dest;
+    // one more does not compile ("there are too few lregs to hold live values").
     const float P0 = -0x1.92p+0f;
     if constexpr (is_fp32_dest_acc_en) {
         const sfpi::vFloat c6 = TanPoly::FP32_C6;
