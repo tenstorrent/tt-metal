@@ -537,3 +537,96 @@ def test_g6_pad_matches_ttnn_pad(device, case):
         assert torch.equal(got, reference), f"max diff vs torch {(got.double() - reference.double()).abs().max()}"
         if not torch.equal(native_vals, reference):
             print(f"[{name}] note: ttnn.pad differs from torch here; g6_pad matches torch")
+
+
+# --- Refinement 9: the forms of the 7 ttnn pad tests that still fail with g6_pad (ttnn_unit_test_failures.txt) ---
+# Each of those tests asserts a native-internal fact (native's program-cache routing, or a golden taken from native
+# where native differs from torch). Here the same calls are checked against torch, plus g6_pad's own cache contract:
+# one program-cache entry per distinct program, reused on the second call.
+def _past_tile_grid_input(device):
+    x = torch.rand([1, 1, 32, 32], dtype=torch.bfloat16)
+    rm = ttnn.from_torch(x, dtype=BF16, layout=R, device=device)
+    return x, ttnn.tilize_with_val_padding(rm, [1, 1, 64, 64], 7.0)
+
+
+R9_CASES = [
+    # test_pad_rm_small_to_large_width[... (49290, 0) ... use_multicore=False]: native writes the padding after the
+    # data (#56323, strict xfail), so the test XPASSes strictly with a correct op.
+    (
+        "rm_front_49290_single_core",
+        [1, 1, 1, 1985],
+        BF16,
+        R,
+        DRAM,
+        ((0, 0), (0, 0), (0, 0), (49290, 0)),
+        0,
+        {"use_multicore": False},
+    ),
+    (
+        "rm_front_49290_multicore",
+        [1, 1, 1, 1985],
+        BF16,
+        R,
+        DRAM,
+        ((0, 0), (0, 0), (0, 0), (49290, 0)),
+        0,
+        {"use_multicore": True},
+    ),
+    # test_pad_with_program_cache[TILE-BFLOAT8_B-value=1]: values pass; native counts 3 programs (typecast, pad,
+    # typecast), a single dispatch counts 1.
+    ("bf8b_tile_value1_16x3x224x224", [16, 3, 224, 224], BF8, T, DRAM, ((0, 1), (0, 32), (0, 32)), 1, {}),
+    ("bf8b_tile_value0_16x3x224x224", [16, 3, 224, 224], BF8, T, DRAM, ((0, 1), (0, 32), (0, 32)), 0, {}),
+    # test_pad_codegen_auto_keeps_execution_controls_on_native[single_core / sub_core_grids] and
+    # test_pad_auto_routes_to_codegen[hw_partial_fp32]: native's single-core fp32 pad rounds 1.5 to 1.5019 (#54223).
+    (
+        "fp32_hw_partial_single_core",
+        [1, 1, 45, 70],
+        FP32,
+        T,
+        DRAM,
+        [[0, 0], [0, 0], [0, 30], [0, 30]],
+        1.5,
+        {"use_multicore": False},
+    ),
+    (
+        "fp32_hw_partial_sub_core_grids",
+        [1, 1, 45, 70],
+        FP32,
+        T,
+        DRAM,
+        [[0, 0], [0, 0], [0, 30], [0, 30]],
+        1.5,
+        {"sub_core_grids": _crs(0, 0, 1, 1)},
+    ),
+    ("fp32_hw_partial_auto", [1, 1, 45, 70], FP32, T, DRAM, [[0, 0], [0, 0], [0, 30], [0, 30]], 1.5, {}),
+    # test_pad_auto_routes_to_codegen[falcon7b_decode_c]
+    ("falcon7b_decode_c", [1, 71, 32, 64], BF16, T, L1, [[0, 0], [0, 25], [0, 0], [0, 0]], 0.0, {}),
+    # test_pad_codegen_declines_input_padded_past_tile_grid: native's golden keeps the stale 7.0 tile padding.
+    ("input_padded_past_tile_grid", None, BF16, T, DRAM, [[0, 0], [0, 0], [0, 0], [0, 32]], 0.0, {}),
+]
+
+
+@pytest.mark.parametrize("case", R9_CASES, ids=[c[0] for c in R9_CASES])
+def test_g6_pad_r9_failing_ttnn_forms(device, case):
+    name, shape, dtype, layout, mc, padding, value, kwargs = case
+    torch.manual_seed(0)
+    if shape is None:
+        tx, x = _past_tile_grid_input(device)
+    else:
+        tx = _torch_input(dtype, shape)
+        x = ttnn.from_torch(tx, dtype=dtype, layout=layout, device=device, memory_config=mc)
+        if dtype == BF8:  # reference from the quantised input: only the pad is under test
+            tx = ttnn.to_torch(x).float()
+    torch_pad = [p for lo_hi in reversed([tuple(p) for p in padding]) for p in reversed(lo_hi)]
+    torch_pad = [torch_pad[i ^ 1] for i in range(len(torch_pad))]  # (lo, hi) per dim, last dim first
+    ref = torch.nn.functional.pad(tx, torch_pad, mode="constant", value=value)
+
+    device.clear_program_cache()
+    for i in range(2):
+        got = ttnn.to_torch(g6_pad(x, padding, value, **kwargs))
+        assert got.shape == ref.shape
+        if dtype == BF8:
+            assert torch.equal(got.float(), ref), f"[{name}] max diff vs torch {(got.float() - ref).abs().max()}"
+        else:
+            assert torch.equal(got, ref), f"[{name}] max diff vs torch {(got.double() - ref.double()).abs().max()}"
+        assert device.num_program_cache_entries() == 1, f"[{name}] call {i}: one program expected, cached once"
