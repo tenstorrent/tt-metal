@@ -327,7 +327,7 @@
 <p>Int8 takes a different circular-buffer convention per architecture, because the two SFPU implementations disagree on how an Int8 byte in L1 is encoded:</p>
 <ul class="simple">
 <li><p>Wormhole/Blackhole: declare the circular buffers as UInt8 instead of Int8, so the raw 2’s complement byte is zero-extended instead of being decoded as sign-magnitude, and put Dest in 32 bit mode, which is enforced by a static_assert. The kernels below do the sign handling themselves on that raw byte.</p></li>
-<li><p>Quasar: declare the circular buffers as Int8 and unpack the source to Dest. Int8 is a native Dest format there and its datums are sign-magnitude, which is what the shared kernel’s SM8 load and store decode, so the byte needs no reinterpretation on that path. Sign-magnitude has no -128, so the range is [-127, 127].</p></li>
+<li><p>Quasar: declare the circular buffers as Int8 and unpack the source to Dest. Int8 is a native Dest format there and its datums are sign-magnitude, which is what the shared kernel’s SM8 load and store decode, so the byte needs no reinterpretation on that path. Sign-magnitude has no -128, so the range is [-127, 127]. In a 32-bit Dest the datum is a whole word the packer reads as Int32 instead (#67811).</p></li>
 </ul>
 
 <p>Return value: None</p>
