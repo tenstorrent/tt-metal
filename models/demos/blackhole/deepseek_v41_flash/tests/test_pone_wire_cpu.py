@@ -1,0 +1,700 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""G0 (pone wire, CPU, no device, no ttnn import): tt/pone_wire.py composed under tt/pone_driver.PPrefill.
+
+  * composition of the flags (DSV41_PONE=1: setdefault, explicit values win, contradictions refused; off: nothing);
+  * the zone flags of every chunk == tail's p_tail.zone_plan (DECODER_SKIP=exact, R = 3072) for many prompt lengths;
+  * the ring hand-off: every layer's window rows [n - 128, n) for ANY n (also n % 64 != 0, n < 128) from the owner chip's copy
+    (the other chips hold stale rows) -> the store's put_carry in natural order; a ring that misses a row is refused;
+  * per-user lifecycle through PPrefill (one P chunk per prefill step, as the plugin's step unit): store bound once per
+    request with the total, the tail bound and finished on the final chunk's start, keep_last_out only on the final chunk,
+    the Engram history row == the token map of the prompt, the first token, the slot free again;
+  * abort / preempt in every state (BOUND, PREFILL, FINAL, DECODE): the store's and the tail's binding, the P slot and a kept
+    last output released; the next request on the user works; a second request while one is in prefill is refused (Phase A);
+  * allocation order: everything the backend keeps is made in its constructor; a request leaves no device tensor alive
+    (fake ttnn live set back to the constructor's); P's input of every chunk is freed;
+  * the APC wrapper: ApcBackend(PoneBackend) with a stand-in APC (bind before the store, publish after each chunk, no hits
+    while the store cannot resume), rel7's own PagedApc refused.
+
+    PYTHONPATH=<stub ttnn dir>:<tree> python -m pytest --noconftest -p no:cacheprovider -q tests/test_pone_wire_cpu.py
+"""
+
+import os
+
+import numpy as np
+import pytest
+import torch
+
+from models.demos.blackhole.deepseek_v41_flash.tt import p_tail as PT
+from models.demos.blackhole.deepseek_v41_flash.tt import pone_driver as PD
+from models.demos.blackhole.deepseek_v41_flash.tt import pone_wire as PW
+from models.demos.deepseek_v41_flash_d_p.tt import store_api, tail_api
+
+SP, TP = 4, 8
+CHIPS = SP * TP
+CH = 5120
+OWN = CH // CHIPS  # P's own-rows block (160 rows a chip at 5120 on 4x8)
+W = 4  # window row width in the fake (the real rows are 512 wide; nothing here looks inside a row)
+NL = 40
+
+
+# ============================================================================================================ fake ttnn (data per chip)
+class _T:
+    n = 0
+
+    def __init__(self, ft, d, host=False, dtype=None, layout=None, alias=None):
+        _T.n += 1
+        self.ft, self.d, self.host, self.dtype, self.layout = ft, d, host, dtype, layout
+        self.buf = alias.buf if alias is not None else {"uid": _T.n, "alive": True}
+        if not host and alias is None:
+            ft.live[self.buf["uid"]] = self
+
+    @property
+    def shape(self):
+        return tuple(self.d[0].shape)
+
+    def is_allocated(self):
+        return self.buf["alive"]
+
+    def buffer_address(self):
+        return self.buf["uid"]
+
+
+class FT:
+    ROW_MAJOR_LAYOUT, TILE_LAYOUT, DRAM_MEMORY_CONFIG = "rm", "tile", "dram"
+    uint32, bfloat16 = "u32", "bf16"
+
+    def __init__(self):
+        self.live = {}
+        self.events = 0
+        self.h2d = 0
+
+    def ReplicateTensorToMesh(self, md):
+        return ("rep",)
+
+    def from_torch(self, x, dtype=None, layout=None, device=None, memory_config=None, mesh_mapper=None):
+        return _T(self, [x.clone() for _ in range(CHIPS)], host=device is None, dtype=dtype, layout=layout)
+
+    def copy_host_to_device_tensor(self, host, dev):
+        assert host.host and dev.is_allocated() and host.shape == dev.shape, (host.shape, dev.shape)
+        for c in range(CHIPS):
+            dev.d[c].copy_(host.d[c])
+        self.h2d += 1
+
+    def deallocate(self, t):
+        assert t.buf["alive"], "double free"
+        t.buf["alive"] = False
+        self.live.pop(t.buf["uid"], None)
+
+    def to_layout(self, t, layout, memory_config=None):
+        assert t.is_allocated()
+        return _T(self, [x.clone() for x in t.d], dtype=t.dtype, layout=layout)
+
+    def reshape(self, t, shape):
+        assert t.is_allocated()
+        return _T(self, [x.reshape(shape) for x in t.d], dtype=t.dtype, layout=t.layout, alias=t)
+
+    def embedding(self, ids, table, layout=None):
+        assert ids.is_allocated() and table.is_allocated()
+        return _T(
+            self, [table.d[c][ids.d[c].long().reshape(-1)].unsqueeze(0).clone() for c in range(CHIPS)], layout=layout
+        )
+
+    def record_event(self, md, cq):
+        self.events += 1
+        return ("ev", self.events)
+
+    def event_synchronize(self, ev):
+        pass
+
+    def synchronize_device(self, md):
+        pass
+
+
+class _MD:
+    shape = (SP, TP)
+
+
+# ============================================================================================================ fake P (runtime, rings)
+def wval(L, p):
+    """the window row P computes for position p of layer L (a function of both)"""
+    return torch.full((W,), float(L * 1_000_000 + p))
+
+
+class FakeRing:
+    """WindowRing's bookkeeping (pos / vend / own per 32-row block, d_p tt/attention.WindowRing.plan / holds) over per-chip data: an owned
+    block is written on its owner chip only (the others keep stale rows), an unowned (None) one on every chip"""
+
+    BLOCKS = PW.RING // 32
+
+    def __init__(self, ft):
+        self.ft = ft
+        self.t = ft.from_torch(torch.full((1, 1, PW.RING, W), -7.0), device=_MD())
+        self.reset()
+
+    def reset(self):
+        self.pos, self.vend, self.own = [None] * self.BLOCKS, [0] * self.BLOCKS, [None] * self.BLOCKS
+
+    def holds(self, p0, p1):
+        for p in range(p0, p1, 32):
+            j = (p // 32) % self.BLOCKS
+            if self.pos[j] != p or self.vend[j] < min(p + 32, p1):
+                return False
+        return True
+
+    def write(self, L, p0, n, valid, owner):
+        for q in range(p0, p0 + n, 32):
+            j = (q // 32) % self.BLOCKS
+            self.pos[j], self.vend[j], self.own[j] = q, max(q, min(q + 32, valid)), owner
+            rows = torch.stack([wval(L, p) if p < valid else torch.zeros(W) for p in range(q, q + 32)])
+            for c in range(CHIPS):
+                tgt = self.t.d[c][0, 0, q % PW.RING : q % PW.RING + 32]
+                tgt.copy_(rows if owner is None or owner == c else torch.full_like(rows, -1.0))
+
+
+class FakeWC:
+    def __init__(self, ft):
+        self.ft = ft
+        self.ring = FakeRing(ft)
+
+    def _gather_all(self, t):
+        """[1, 1, n, W] per chip -> [1, 1, CHIPS n, W] on every chip, chip-linear (d_p TtWindowCache._gather_all)"""
+        cat = torch.cat([t.d[c] for c in range(CHIPS)], dim=-2)
+        return _T(self.ft, [cat.clone() for _ in range(CHIPS)], layout=t.layout)
+
+
+class _Cfg:
+    def __init__(self, max_seq, chunk):
+        self.max_seq_len, self.chunk_size = max_seq, chunk
+
+
+class FakeRuntime:
+    """d_p DS41PrefillRuntime: prefill_chunk writes every layer's window rows of the chunk (DECODER_SKIP=exact: the decoder layers 20-39
+    only on zone chunks, their windows truncated at the zone's first chunk), keeps the last output when asked"""
+
+    def __init__(self, ft, owner, nl=NL, max_seq=1044480, decoder_from=20):
+        self.ft, self.config = ft, _Cfg(max_seq, CH)
+        self.layer_ids = list(range(nl))
+        self.decoder = [L for L in self.layer_ids if L >= decoder_from]
+        self.states = {}
+        self.calls = []
+        self.keep_last_out, self.last_out = False, None
+        self.owner = owner  # (L, q - lo) -> owner chip or None
+        self.expect_store = self.expect_tail = None
+        self.state(None, 0)  # (the slot's window rings: P's load-time buffers)
+
+    def state(self, kv, slot):
+        if slot not in self.states:
+            st = type("S", (), {})()
+            st.window = {L: FakeWC(self.ft) for L in self.layer_ids}
+            self.states[slot] = st
+        return self.states[slot]
+
+    def prefill_chunk(
+        self,
+        inp,
+        kv,
+        *,
+        slot_id,
+        actual_start,
+        actual_end,
+        request_id=0,
+        last=None,
+        global_write_start=None,
+        req_ids=None,
+    ):
+        assert inp.is_allocated() and global_write_start == actual_start
+        assert store_api.active() is self.expect_store, "the store must be installed for the chunk"
+        assert tail_api.active() is self.expect_tail, "the tail must be installed for the chunk"
+        lo, hi = int(actual_start), int(actual_end)
+        self.calls.append(dict(slot=slot_id, lo=lo, hi=hi, last=last, keep=self.keep_last_out, ids=req_ids is not None))
+        st = self.state(kv, slot_id)
+        if lo == 0:  # (a request starts: start class 0 everywhere)
+            st.dec_started = False
+            for wc in st.window.values():
+                wc.ring.reset()
+        zone_first = last is None and not getattr(st, "dec_started", False)
+        for L in self.layer_ids:
+            if L in self.decoder and last is False:
+                continue
+            wc = st.window[L]
+            if L in self.decoder and zone_first:
+                wc.ring.reset()  # (the decoder's windows truncated at the zone's first chunk)
+            for q in range(lo, hi, 32):
+                wc.ring.write(L, q, 32, hi, self.owner(L, q - lo))
+        if last is None:
+            st.dec_started = True
+        if self.keep_last_out:
+            self.last_out = self.ft.from_torch(torch.full((1, 4), float(hi)), device=_MD())
+
+
+class FakeModelP:
+    def __init__(self, ft, decoder):
+        self.ft, self.decoder = ft, decoder
+
+    def free(self, h):
+        self.ft.deallocate(h)
+
+
+class FakeP:
+    def __init__(self, ft, owner, nl=NL, max_seq=1044480):
+        self.runtime = FakeRuntime(ft, owner, nl=nl, max_seq=max_seq)
+        self.model = FakeModelP(ft, self.runtime.decoder)
+        self.kv, self.chunk, self.sp, self.ids_ctx = object(), CH, SP, object()
+
+
+# ============================================================================================================ fake store / tail / rel7
+class FakeStore:
+    def __init__(self, ft):
+        self.ft, self.binding = ft, None
+        self.carry = {}  # (user, layer) -> (end, rows [128, W] of chip 0)
+        self.log = []
+
+    def bind(self, user, row, write_from, total, in_zone=False):
+        assert self.binding is None, f"already bound to {self.binding}"
+        self.binding = store_api.Binding(user, user // 2 if row is None else row, write_from, total, in_zone)
+        self.log.append(("bind", user, total))
+        return self.binding
+
+    def chunk(self, lo, hi, S):
+        assert self.binding is not None and hi <= self.binding.total and S == CH
+        self.log.append(("chunk", self.binding.user, lo, hi))
+
+    def put_carry(self, L, rows, end, order="natural"):
+        assert self.binding is not None and order == "natural" and rows.is_allocated()
+        assert rows.shape == (1, 1, 128, W), rows.shape
+        for c in range(1, CHIPS):
+            assert torch.equal(rows.d[c], rows.d[0]), "the carry must be the same on every chip"
+        self.carry[(self.binding.user, L)] = (end, rows.d[0].reshape(128, W).clone())
+
+    def finish(self):
+        b, self.binding = self.binding, None
+        self.log.append(("finish", b.user))
+        return {"user": b.user}
+
+
+class FakeTail:
+    def __init__(self, ft):
+        self.ft, self.req = ft, None
+        self.log = []
+
+    def bind(self, user, n, want_logits=False):
+        assert self.req is None, f"PTail: request {self.req} still bound"
+        self.req = dict(user=int(user), n=int(n), want_logits=bool(want_logits))
+        self.log.append(("bind", user, n))
+
+    def unbind(self):
+        self.req = None
+        self.log.append(("unbind",))
+
+    def finish(self, last_out, last_start):
+        r = self.req
+        assert r is not None and last_out is not None and last_out.is_allocated()
+        n = r["n"]
+        assert last_start <= n - 1 < last_start + CH, (last_start, n)
+        self.log.append(("finish", r["user"], n, last_start, r["want_logits"]))
+        self.req = None
+        return 1000 + n % 997, (torch.full((8,), float(n)) if r["want_logits"] else None)
+
+
+class FakeSt:
+    def __init__(self, B, cap):
+        self.cache = torch.zeros(B, cap, dtype=torch.long)
+        self.token_map = (torch.arange(50000) * 7) % 1013
+
+
+class FakeRel7:
+    def __init__(self, ft, B=8):
+        self.md, self.B, self.U = _MD(), B, B // SP
+        self.host_rows = object()
+        self.hasher = type("H", (), {})()
+        self.hasher.st = FakeSt(B, 70000)
+        self.tap_n = {}
+        self.released = []
+        self.__dict__["apc_paged"] = None
+
+    def release_user(self, b):
+        self.released.append(int(b))
+
+    def log(self, s):
+        pass
+
+
+def own_owner(L, o):
+    """P's OWN_ROWS: the chip computing the row at chunk offset o; the decoder layers' rings replicated (variety: both read paths)"""
+    return None if L >= 30 else (o // OWN) % CHIPS
+
+
+@pytest.fixture
+def expect_error():
+    """Local stand-in of the repo conftest fixture (this hardware-free file runs with ``--noconftest``; the repo conftest opens a device)."""
+    import contextlib
+    import re
+
+    @contextlib.contextmanager
+    def expect_error_(error, message=""):
+        try:
+            yield
+        except error as e:
+            assert re.search(message, str(e)), f"{e!r} does not match {message!r}"
+        else:
+            raise AssertionError(f"{error} not raised")
+
+    return expect_error_
+
+
+@pytest.fixture
+def env(monkeypatch):
+    for k in list(os.environ):
+        if k.startswith(("DSV41_", "DS41_", "PONE_", "P7_", "BRINGUP_")):
+            monkeypatch.delenv(k, raising=False)
+    yield monkeypatch
+
+
+def mk(ft=None, nl=NL, owner=own_owner):
+    ft = ft or FT()
+    m = FakeRel7(ft)
+    p = FakeP(ft, owner, nl=nl)
+    st, tl = FakeStore(ft), FakeTail(ft)
+    p.runtime.expect_store, p.runtime.expect_tail = st, tl
+
+    def payload(ids, lo, hi):
+        return ft.from_torch(torch.as_tensor(ids[lo:hi]), device=_MD())
+
+    be = PW.PoneBackend(m, p, st, tl, tt=ft, payload=payload, log=lambda s: None)
+    return ft, m, p, st, tl, be
+
+
+def toks(seed, n):
+    return torch.from_numpy(np.random.default_rng(seed).integers(1, 40000, n).astype(np.int64))
+
+
+def pp_of(be):
+    cap = PD.PCapacity(step_tokens=CH, sizes=(CH,), step_users=1, inflight=2)
+    return PD.PPrefill(be, cap, release_user=None, log=lambda s: None)
+
+
+def serve(pp, u, rid, t, start=0, stop_after=None, want_logits=False):
+    """the plugin's steps for one request: one piece of <= 5120 per prefill step (non-final pieces exactly 5120)"""
+    n = int(t.numel())
+    lo, k, out = start, 0, None
+    while lo < n:
+        if stop_after is not None and k >= stop_after:
+            return None
+        hi = min(lo + CH, n)
+        out = pp.run([(u, t, lo, hi)], {u: n}, {u: hi == n}, {u: rid}, None, want_logits)
+        lo, k = hi, k + 1
+    return out
+
+
+# ============================================================================================================ tests
+def test_compose_env_off_and_on(env):
+    e = {}
+    assert PW.compose_env(e, log=lambda s: None) == {} and e == {}
+    e = {
+        "DSV41_PONE": "1",
+        "DSV41_ROPE_SHARD": "0",
+        "DSV41_APC_PAGED": "1",
+        "DS41_HISTORY_GATHER": "full",
+        "DSV41_CKPT": "/ckpt",
+    }
+    got = PW.compose_env(e, log=lambda s: None)
+    assert e["DS41_STORE"] == "paged" and e["DS41_DECODER_SKIP"] == "exact" and e["DS41_PREFILL_END"] == "end"
+    assert e["DS41_DENSE_SRC"] == "rel7" and e["DS41_EXPERTS_SRC"] == "rel7" and e["DS41_ROPE_SRC"] == "rel7"
+    assert (
+        e["DSV41_PONE_APC"] == "1"
+        and e["P7_P_LAYERS"] == "40"
+        and e["DSV41_PONE_SIZES"] == "5120"
+        and e["BRINGUP_HF"] == "/ckpt"
+    )
+    assert e["DS41_HISTORY_GATHER"] == "full" and "DS41_HISTORY_GATHER" not in got  # (an explicit value wins)
+    assert PW.check_env(e)
+    e2 = {"DSV41_PONE": "1"}
+    PW.compose_env(e2, log=lambda s: None)
+    assert (
+        e2["DS41_ROPE_SRC"] == "own" and "DSV41_PONE_APC" not in e2
+    )  # (rope shard on: P's own tables; no paged APC: no PoneApc)
+    # Phase A overrides of rel7-prefill-era catalog values (logged), only under DSV41_PONE=1
+    lines = []
+    e3 = {"DSV41_PONE": "1", "DSV41_APC_PAGED_XROW": "1", "DSV41_UNI_COPY_LAYERS": "auto"}
+    PW.compose_env(e3, log=lines.append)
+    assert (
+        e3["DSV41_APC_PAGED_XROW"] == "0" and e3["DSV41_UNI_COPY_LAYERS"] == "" and any("overrides" in s for s in lines)
+    )
+    e4 = {"DSV41_APC_PAGED_XROW": "1", "DSV41_UNI_COPY_LAYERS": "auto"}
+    PW.compose_env(e4, log=lines.append)
+    assert e4 == {"DSV41_APC_PAGED_XROW": "1", "DSV41_UNI_COPY_LAYERS": "auto"}
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"DS41_STORE": "slab"},
+        {"DS41_DECODER_SKIP": "decode"},
+        {"DS41_PREFILL_END": "cap"},
+        {"DS41_TRACE_SAFE": "off"},
+        {"DS41_ROPE_SRC": "rel7", "DSV41_ROPE_SHARD": "1"},
+        {"DSV41_APC_PAGED": "1", "DSV41_PONE_APC": "0"},
+    ],
+)
+def test_check_env_refuses_contradictions(env, expect_error, bad):
+    e = {"DSV41_PONE": "1", "DSV41_ROPE_SHARD": "0", **bad}
+    PW.compose_env(e, log=lambda s: None)
+    with expect_error(ValueError, "DSV41_PONE=1"):
+        PW.check_env(e)
+
+
+@pytest.mark.parametrize("n", [100, 2560, 2668, 3072, 5120, 5121, 6000, 8191, 10240, 12017, 17920, 189336, 1044480])
+def test_zone_flags_equal_the_tails_zone_plan(env, n):
+    plan = PT.zone_plan(n, CH)
+    lo = 0
+    for zlo, zhi, last in plan:
+        assert (lo, min(lo + CH, n)) == (zlo, zhi)
+        assert PW.zone_flag(zlo, zhi, n, PT.zone_rows()) is last
+        lo = zhi
+
+
+@pytest.mark.parametrize("n", [1, 64, 127, 128, 129, 1000, 5120, 5121, 5183, 6000, 10239, 12017])
+def test_ring_select_owner_rows_for_any_n(env, n):
+    ft = FT()
+    wc = FakeWC(ft)
+    lo = (n - 1) // CH * CH
+    if lo:  # (the chunk before: its last rows may be in the window)
+        for q in range(lo - CH, lo, 32):
+            wc.ring.write(3, q, 32, lo, own_owner(3, q - (lo - CH)))
+    for q in range(lo, n, 32):
+        wc.ring.write(3, q, 32, n, own_owner(3, q - lo))
+    sel = PW.ring_select_ids(wc.ring, n, CHIPS)
+    cat = torch.cat([wc.ring.t.d[c][0, 0] for c in range(CHIPS)])
+    for i in range(128):
+        p = n - 128 + i
+        if p >= 0:
+            assert torch.equal(cat[int(sel[i])], wval(3, p)), (n, i, p)
+
+
+def test_ring_select_refuses_missing_rows(env, expect_error):
+    ft = FT()
+    wc = FakeWC(ft)
+    for q in range(5120, 5120 + 64, 32):
+        wc.ring.write(0, q, 32, 5120 + 64, 0)
+    with expect_error(ValueError, "does not hold"):
+        PW.ring_select_ids(wc.ring, 5120 + 200, CHIPS)
+
+
+@pytest.mark.parametrize("n", [1000, 2560, 5120, 5121, 6000, 12017, 17920, 23000])
+def test_request_through_pprefill(env, n):
+    ft, m, p, st, tl, be = mk()
+    base = set(ft.live)
+    pp = pp_of(be)
+    t = toks(n, n)
+    u, rid = 5, f"r{n}"
+    out = serve(pp, u, rid, t, want_logits=(n % 2 == 1))
+    assert out[u][0] == 1000 + n % 997 and (out[u][1] is not None) == (n % 2 == 1)
+    assert pp.lc.state(u) == "DECODE"
+    # one P chunk a step, zone flags = zone_plan, keep_last_out only on the final chunk, ids from the caller
+    plan = PT.zone_plan(n, CH)
+    calls = p.runtime.calls
+    assert [(c["lo"], c["hi"], c["last"]) for c in calls] == plan
+    assert [c["keep"] for c in calls] == [False] * (len(plan) - 1) + [True] and all(c["ids"] for c in calls)
+    # the store: bound once with the total, every chunk, finished; the tail: bound once, finished on the final chunk's start
+    assert (
+        st.log[0] == ("bind", u, n)
+        and st.log[-1] == ("finish", u)
+        and [x for x in st.log if x[0] == "bind"] == [st.log[0]]
+    )
+    assert [x[2:] for x in st.log if x[0] == "chunk"] == [(lo, hi) for lo, hi, _ in plan]
+    assert tl.log == [("bind", u, n), ("finish", u, n, plan[-1][0], n % 2 == 1)]
+    # rings: every layer's rows [n - 128, n) exactly (the owner's copy), natural order
+    for L in range(NL):
+        end, rows = st.carry[(u, L)]
+        assert end == n
+        for i in range(128):
+            pos = n - 128 + i
+            if pos >= 0:
+                assert torch.equal(rows[i], wval(L, pos)), (L, i, pos)
+    # Engram history = rel7's token map of the prompt
+    assert torch.equal(m.hasher.st.cache[u, :n], m.hasher.st.token_map[t])
+    # nothing left alive, the slot free, the hooks uninstalled
+    assert set(ft.live) == base, f"leaked {sorted(set(ft.live) - base)}"
+    assert be.free_slots == [0] and not be.req and p.runtime.last_out is None and not p.runtime.keep_last_out
+    assert store_api.active() is None and tail_api.active() is None
+
+
+def test_requests_in_sequence_reuse_the_slot(env):
+    ft, m, p, st, tl, be = mk()
+    pp = pp_of(be)
+    for k, (u, n) in enumerate([(0, 7000), (1, 12345), (0, 300)]):
+        if pp.lc.state(u) != "FREE":
+            pp.abort(u)
+        out = serve(pp, u, f"q{k}", toks(k, n))
+        assert out[u][0] == 1000 + n % 997
+        assert st.carry[(u, 39)][0] == n
+    assert be.stats["requests"] == 3 and be.stats["aborts"] == 0
+
+
+@pytest.mark.parametrize("stop_after", [0, 1, 2, 3, "final", "decode"])
+def test_abort_in_every_state_releases(env, stop_after):
+    ft, m, p, st, tl, be = mk()
+    base = set(ft.live)
+    pp = pp_of(be)
+    u, n = 3, 3 * CH + 2560
+    t = toks(1, n)
+    if stop_after == "decode":
+        serve(pp, u, "a", t)
+        want = "DECODE"
+    elif stop_after == "final":
+        # the final step's chunk enqueued and finished on the device side, the first token not taken yet: abort between
+        for lo in range(0, n - 2560, CH):
+            pp.run([(u, t, lo, lo + CH)], {u: n}, {u: False}, {u: "a"})
+        be.chunk(u, t, n - 2560, n, CH, True, None, False)  # (FINAL on the backend: done[u] holds the token)
+        pp.lc.enqueue(u, n - 2560, n, True)
+        want = "FINAL"
+    else:
+        if stop_after == 0:
+            pp.lc.bind(u, "a", 0, n)
+            be.begin(u, "a", 0, n, False)
+            want = "BOUND"
+        else:
+            serve(pp, u, "a", t, stop_after=stop_after)
+            want = "PREFILL"
+    assert pp.lc.state(u) == want
+    assert pp.abort(u) == want
+    assert st.binding is None and tl.req is None and be.free_slots == [0] and not be.req and not be.done
+    assert p.runtime.last_out is None and not p.runtime.keep_last_out
+    assert set(ft.live) == base, f"leaked {sorted(set(ft.live) - base)}"
+    # the user takes the next request
+    out = serve(pp, u, "b", toks(2, 4000))
+    assert out[u][0] == 1000 + 4000 % 997
+
+
+def test_second_request_while_one_is_in_prefill_is_refused(env, expect_error):
+    ft, m, p, st, tl, be = mk()
+    pp = pp_of(be)
+    serve(pp, 0, "long", toks(0, 3 * CH), stop_after=1)
+    with expect_error(RuntimeError, "no free P slot"):
+        serve(pp, 1, "other", toks(1, 1000))
+
+
+def test_chunk_contract_checks(env, expect_error):
+    ft, m, p, st, tl, be = mk()
+    t = toks(0, 9000)
+    be.begin(2, "x", 0, 9000, False)
+    with expect_error(RuntimeError, "P state ends at 0"):
+        be.chunk(2, t, 5120, 9000, CH, True, None, False)
+    with expect_error(ValueError, "geometry only"):
+        be.chunk(2, t, 0, 2048, 2048, False, None, False)
+    with expect_error(ValueError, "final"):
+        be.chunk(2, t, 0, 5120, CH, True, None, False)
+    with expect_error(NotImplementedError):
+        be.chunk(2, t, 0, 5120, CH, False, object(), False)
+    be.drop(2)
+    with expect_error(ValueError, "P7_P_MAXSEQ"):
+        be.begin(2, "y", 0, 2_000_000, False)
+    assert be.free_slots == [0] and st.binding is None
+
+
+def test_start_above_zero_is_computed_from_zero_and_replanned(env):
+    """Phase A: no resume (P reads its own slab); a piece that starts at h > 0 for a new request is recomputed from 0 (PPrefill A-10)"""
+    ft, m, p, st, tl, be = mk()
+    assert be.resume_ok() is False
+    pp = pp_of(be)
+    n = 12000
+    t = toks(3, n)
+    pp.run([(4, t, 5120, 10240)], {4: n}, {4: False}, {4: "h"})
+    assert [(c["lo"], c["hi"]) for c in p.runtime.calls] == [(0, 5120), (5120, 10240)]
+    assert pp.position(4) == 10240
+    out = pp.run([(4, t, 10240, n)], {4: n}, {4: True}, {4: "h"})
+    assert out[4][0] == 1000 + n % 997
+
+
+def test_warm_runs_every_chunk_kind_and_leaves_nothing(env):
+    ft, m, p, st, tl, be = mk()
+    base = set(ft.live)
+    be.warm(7)
+    kinds = {(c["lo"] == 0, c["last"], c["hi"] - c["lo"] == CH) for c in p.runtime.calls}
+    # cold / continued x zone / non-zone x full / partial (the cold non-zone partial chunk does not exist: a request < R is all zone)
+    assert {
+        (True, False, True),
+        (False, False, True),
+        (False, None, True),
+        (False, None, False),
+        (True, None, False),
+        (True, None, True),
+    } <= kinds
+    assert m.released == [7, 7, 7] and not m.hasher.st.cache.any()  # (no Engram history written by the junk requests)
+    assert set(ft.live) == base and be.free_slots == [0] and st.binding is None and tl.req is None
+
+
+def test_ladder_rung_without_decoder_runs_every_layer(env):
+    ft, m, p, st, tl, be = mk(nl=4)
+    assert not be.decoder
+    pp = pp_of(be)
+    n = 11000
+    out = serve(pp, 6, "rung", toks(9, n))
+    assert out[6][0] == 1000 + n % 997
+    assert all(c["last"] is None for c in p.runtime.calls) and sorted(L for (u, L) in st.carry if u == 6) == [
+        0,
+        1,
+        2,
+        3,
+    ]
+
+
+# ---- the APC wrapper ---------------------------------------------------------------------------------------------------------------------
+class StandInApc:
+    """the PoneApc surface ApcBackend uses (begin / tap_at / committing / commit / set_resume / stats), with the order of calls"""
+
+    def __init__(self, st):
+        self.st, self.calls, self.stats = st, [], {"tap_missed": 0, "taps": 0}
+        self.resume = None
+
+    def set_resume(self, fn):
+        self.resume = fn
+
+    def begin(self, user, rid, start, total, nocommit):
+        assert self.st.binding is None, "the APC binds BEFORE the store"
+        self.calls.append(("begin", user, start))
+        return 0, None
+
+    def tap_at(self, user, lo, hi, final):
+        return None
+
+    def committing(self, user):
+        return True
+
+    def commit(self, user, tokens, lo, hi, carry_rows=None, tap_rows=None, tapped_at=None):
+        self.calls.append(("commit", user, lo, hi, carry_rows is None))
+        return []
+
+
+def test_apc_wrapper_order_and_no_hits(env):
+    from models.demos.blackhole.deepseek_v41_flash.tt.p_apc import ApcBackend
+
+    ft, m, p, st, tl, be = mk()
+    apc = StandInApc(st)
+    wb = ApcBackend(be, apc, sizes=(CH,))
+    assert apc.resume is not None and apc.resume() is False  # (the hook plans no hit while P cannot resume)
+    pp = pp_of(wb)
+    n = 12000
+    out = serve(pp, 2, "w", toks(4, n))
+    assert out[2][0] == 1000 + n % 997
+    assert apc.calls == [
+        ("begin", 2, 0),
+        ("commit", 2, 0, 5120, True),
+        ("commit", 2, 5120, 10240, True),
+        ("commit", 2, 10240, n, True),
+    ]
+    pp.abort(2)
+    assert be.free_slots == [0]
+
+
+def test_rel7_paged_apc_is_refused(env, expect_error):
+    class NotPone:
+        pass
+
+    m = FakeRel7(FT())
+    m.__dict__["apc_paged"] = NotPone()
+    with expect_error(ValueError, "PagedApc"):
+        PW.apc_of(m)
+    m.__dict__["apc_paged"] = None
+    assert PW.apc_of(m) is None

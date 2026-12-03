@@ -839,6 +839,8 @@ class Model:
         (tt/prefill_dyn.py of the prefill model + ``PagedStateSink.update``). ``enable_trace=False``: the same dynamic chunk driven eagerly (compile / reference).
         Traced-chunk prefill is the default (verified at 40 layers, ISL 128); DSV41_PREFILL_DYN=0 selects the eager per-chunk reference path.
         """
+        # (pone: stays 0 when every prefill runs on P)
+        self.rel7_prefill_calls = getattr(self, "rel7_prefill_calls", 0) + 1
         if (
             self.Up != self.U
         ):  # fewer prefill slots than decode users: the batch is prefilled slot group by slot group (prefill_interleaved)
@@ -1974,6 +1976,12 @@ class Model:
         )
         return pa
 
+    def pone_backend(self, vision_install=None):
+        """pone (DSV41_PONE=1, tt/pone_wire.py): the P prefill backend of tt/pone_driver.PPrefill, built on this model before its first trace capture"""
+        from models.demos.blackhole.deepseek_v41_flash.tt import pone_wire
+
+        return pone_wire.build_backend(self, vision_install=vision_install, log=self.log)
+
     def _pre_capture(self):
         """everything that must exist before a chunk-trace capture: the key hand-off buffers / programs and the paged-APC stores (see ``capture_dyn``)"""
         if os.environ.get("DSV41_PRECAPTURE_WARM", "1") == "1":
@@ -2048,6 +2056,8 @@ class Model:
         (``pf_bucket_of``): a new prompt takes the smallest context that holds it when its first call is certainly the whole prompt, otherwise the largest; a continuation stays in its context, a
         prompt that outgrows it is recomputed from position 0 in a larger one (always correct). Each group is one ``_prefill_interleaved_one`` call on its context.
         """
+        # (pone: stays 0 when every prefill runs on P)
+        self.rel7_prefill_calls = getattr(self, "rel7_prefill_calls", 0) + 1
         pm = self.prefill_model
         if self.__dict__.get("_up1") is not None:
             t_pick = time.perf_counter()

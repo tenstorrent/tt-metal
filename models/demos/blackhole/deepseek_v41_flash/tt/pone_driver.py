@@ -138,7 +138,8 @@ def plugin_capabilities(alignment, cap=None):
         "prefill_step_requests": int(cap.step_users),
         "prefill_request_ids": True,
         "prefill_lookahead": True,
-        "max_partial_prefills": 0,
+        # (0: no cap. pone wire Phase A (P reads its own slab: one P slot = one request in prefill) needs DSV41_PONE_MAX_PARTIAL=1)
+        "max_partial_prefills": int(os.environ.get("DSV41_PONE_MAX_PARTIAL", "0")),
         "prefill_first_step_tokens": 0,
         **fabric_capability(),
     }

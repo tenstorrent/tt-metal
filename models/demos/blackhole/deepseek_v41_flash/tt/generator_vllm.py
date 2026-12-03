@@ -294,6 +294,10 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
         if tt_data_parallel != 1:
             raise ValueError("DeepSeek-V4.1-Flash does not support data parallelism (tt_data_parallel must be 1)")
         B = VS.padded_batch(max_batch_size)
+        if PD.enabled():  # pone: the composed P-only flags (tt/pone_wire.py) before the model reads its build-time ones
+            from models.demos.blackhole.deepseek_v41_flash.tt import pone_wire as _pw
+
+            _pw.compose_env(log=logger.info)
         ckpt = _resolve_weights_dir(hf_config)
         if ckpt is not None:
             os.environ.setdefault(
@@ -838,6 +842,10 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
                 logger.info(
                     f"DSV4.1 prefix caching ON: snapshot policy {apc.policy}, host budget {apc.store.budget / 2**30:.1f} GiB"
                 )
+        if PD.enabled():  # pone: the composed P-only flags (tt/pone_wire.py) before the APC and the P backend read them
+            from models.demos.blackhole.deepseek_v41_flash.tt import pone_wire as _pw
+
+            _pw.compose_env(log=logger.info)
         self.paged = None
         if _apc_paged_on() and hasattr(self.m, "enable_apc_paged"):
             self.paged = self.m.enable_apc_paged(free_fn=self._free_users_of_row)

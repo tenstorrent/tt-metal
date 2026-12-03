@@ -1,0 +1,657 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""pone wire (relpf/pone, track "wire"): ``DSV41_PONE=1`` end to end. Every prefill of the rel7 process runs on P
+(models/demos/deepseek_v41_flash_d_p) through the pieces the pone tracks built; this module only composes them.
+
+    PPrefill (sched, tt/pone_driver.py)           one prefill step: chunk plan, lifecycle, in-flight bound, first tokens
+      ApcBackend (apc, tt/p_apc.py)               bind / publish around every chunk (rel7's paged APC on P's state)
+        PoneBackend (here)                        the device work of one request on P:
+          PInProc (store, pf_two_node/p7_inproc)  P's runtime + KV slot(s) on rel7's mesh (40 layers, DECODER_SKIP=exact)
+          PagedPStore (store, tt/p_store.py)      every chunk's latents / keys into rel7's pool and key slabs (ST-1)
+          PTail (tail, tt/p_tail.py)              layers 20-39 on the zone (R = 3072, D4) on rel7's dense / experts / rope,
+                                                  the drafter taps, prev_cs, the first token from rel7's head
+          the ring hand-off (here)                every layer's window rows [n - 128, n) -> rel7's rings
+          the Engram history (here)               rel7's host n-gram history of the user (decode hashes from it)
+
+Phase A (the first demo, coordinator 12-03): P still READS its own slab and window caches between chunks (one P slot =
+one request in prefill at a time); it WRITES everything decode needs into rel7's store. ``resume_ok()`` is False, so the
+APC publishes but plans no hits (store ST-2 / ST-3 and decision D1 come first: Phase B). rel7's own prefill is never
+called on this path (``Model.rel7_prefill_calls`` stays 0).
+
+Switches: ``DSV41_PONE=1`` (default off) composes the flags below with ``compose_env`` (setdefault: an explicit value in
+the environment wins, a contradicting one is refused by ``check_env``). ``DSV41_PONE_P_SLOTS`` (1): P's KV slots (Phase
+A: only 1 is supported, ST-5 binds the store per user). ``PONE_WIRE_RING`` (gather, default): the ring hand-off source.
+``PONE_WIRE_WARM`` (1): the junk requests before rel7's first capture. ``PONE_WIRE_ENGRAM`` (1): the Engram history.
+
+The ring hand-off. Decode needs every layer's window rows of positions [n - 128, n) in rel7's ring slots p % R. P's
+served snapshot (store_api.snapshot_carry, the store's default source) holds [cap - 128, cap) with cap = n // 64 x 64
+(KV_BLOCK_SIZE, P's disaggregated-decode contract, where decode recomputes [cap, n) itself): rows [cap, n) are missing
+for every n % 64 != 0. P's ring path (``TtWindowCache.carry``) builds programs per cap pattern and assumes a 32-aligned
+end. So the wire reads the layer's 192-row ring (32-row blocks, each held by its owner chip or by every chip) with one
+fixed-shape gather over the mesh and one embedding select through a persistent id table (host bookkeeping -> ids: the
+owner's copy of position p is row owner x 192 + p % 192): the exact rows [n - 128, n), natural order, for any n, with
+no program that depends on n (warmed before rel7's capture). Cost [E]: two all_gathers of 192 KiB a chip + a 6 MiB
+untilize a layer, x 40 layers, once a request.
+
+Allocation rule (TRACKS.md): P's build, the store, the tail, the APC stores, the select ids and every program (the junk
+requests of ``warm``) exist before rel7's first trace capture (``generator_vllm.__init__`` builds the backend before
+``warm_serving``); a chunk frees everything it made before it returns.
+"""
+
+from __future__ import annotations
+
+import os
+import time
+
+import numpy as np
+import torch
+
+WINDOW = 128
+RING = 192  # P's window ring rows (d_p tt/attention.RING)
+EXACT_ROWS = 2668  # P's DECODER_SKIP=exact rule (20 decoder layers x 127 + 128): tt/p_tail.zone_plan
+
+# ---- environment ------------------------------------------------------------------------------------------------------------------------
+
+
+def enabled():
+    return os.environ.get("DSV41_PONE", "0") == "1"
+
+
+def composed_flags(environ=None):
+    """[(name, value, why)] the flags DSV41_PONE=1 turns on (Phase A). Values that depend on other settings are resolved here."""
+    env = os.environ if environ is None else environ
+    rope = "rel7" if env.get("DSV41_ROPE_SHARD", "1") == "0" else "own"
+    out = [
+        ("DS41_STORE", "paged", "P's chunk rows also go to rel7's pool / key slabs (store ST-1)"),
+        ("DS41_TRACE_SAFE", "on", "nothing of a P chunk outlives it (rel7's decode replays run between P chunks)"),
+        ("DS41_DECODER_SKIP", "exact", "layers 20-39 run on the zone chunks only (tail F-T1, D4)"),
+        ("DS41_PREFILL_END", "end", "P computes through n - 1 (first token, taps)"),
+        ("DS41_DENSE_SRC", "rel7", "layers 21-39 on rel7's dense shards (tail T3)"),
+        ("DS41_EXPERTS_SRC", "rel7", "ONE routed-expert copy: rel7's ring tensors (D5, share S1)"),
+        ("DS41_ROPE_SRC", rope, "rel7's compact rope tables (tail T11; only with DSV41_ROPE_SHARD=0)"),
+        ("DS41_HISTORY_GATHER", "rows_axes", "P's history gather on FABRIC_1D_RING (pfab)"),
+        ("DS41_COMBINE_RELAY_DEPTH", "4", "relay depth 4 until the hang is closed (PLAN Ph4)"),
+        ("P7_P_LAYERS", "40", "P builds every layer (the tail zone runs 20-39)"),
+        ("PONE_TAIL", "1", "the APC's part B = the decoder layers (p_apc.part_layers)"),
+        ("PONE_IDS_CALLER", "1", "the chunk's ids from the request, no device read-back (H1-1)"),
+        ("DSV41_PONE_SIZES", "5120", "Phase A: P runs its 5120 geometry only (pad rows masked)"),
+        ("BRINGUP_CHUNK", "5120", "P's chunk"),
+    ]
+    if env.get("DSV41_APC_PAGED", "0") == "1":
+        out.append(
+            ("DSV41_PONE_APC", "1", "the paged APC on P's state (tt/p_apc.py); rel7's PagedApc expects rel7's prefill")
+        )
+    if env.get("DSV41_CKPT"):
+        out.append(("BRINGUP_HF", env["DSV41_CKPT"], "P reads the same checkpoint"))
+    return out
+
+
+# rel7-prefill-era values of the catalog env the composed path overrides (logged): Phase A plans no prefix hit, so no cross-row copy
+# (PoneXrow and rel7's d2d buffers are not composed yet); rel7's prefill-only unified expert copy costs DRAM P needs (P reads the decode
+# ring tensors: audit-base's single-process config).
+PHASE_A_FORCE = (
+    ("DSV41_APC_PAGED_XROW", "0", "Phase A plans no hits: no cross-row copies"),
+    ("DSV41_UNI_COPY_LAYERS", "", "rel7's prefill-only expert copy off (P reads the decode ring tensors)"),
+)
+
+
+# a value the composed path cannot run with (refused when set explicitly)
+_REQUIRED = {
+    "DS41_STORE": "paged",
+    "DS41_DECODER_SKIP": "exact",
+    "DS41_PREFILL_END": "end",
+    "DS41_TRACE_SAFE": "on",
+    "P7_P_LAYERS": "40",
+}
+
+
+def compose_env(environ=None, log=print):
+    """``DSV41_PONE=1``: set every composed flag that is not set yet (``setdefault``). -> {name: value} set here. A no-op when off."""
+    env = os.environ if environ is None else environ
+    if env.get("DSV41_PONE", "0") != "1":
+        return {}
+    done = {}
+    for name, val, why in composed_flags(env):
+        if name not in env:
+            env[name] = val
+            done[name] = val
+    forced = {}
+    for name, val, why in PHASE_A_FORCE:
+        if env.get(name, val) != val:
+            forced[name] = (env[name], val)
+        env[name] = val
+    if done:
+        log(f"pone wire: DSV41_PONE=1 composed {done}")
+    if forced:
+        log(f"pone wire: DSV41_PONE=1 (Phase A) overrides {forced} (old -> new)")
+    return done
+
+
+def check_env(environ=None, layers=None):
+    """Refuse a contradicting explicit value (-> ValueError naming it). ``layers``: P's layer count when it is not 40 (the
+    ladder's rungs: P7_P_LAYERS=4 / 21 run P on layers 0..k-1 only)."""
+    env = os.environ if environ is None else environ
+    bad = []
+    for name, want in _REQUIRED.items():
+        if name == "P7_P_LAYERS" and layers is not None:
+            continue
+        if env.get(name) != want:
+            bad.append(f"{name}={env.get(name)!r} (needs {want})")
+    if env.get("DS41_ROPE_SRC") == "rel7" and env.get("DSV41_ROPE_SHARD", "1") != "0":
+        bad.append("DS41_ROPE_SRC=rel7 needs DSV41_ROPE_SHARD=0")
+    if env.get("DSV41_APC_PAGED", "0") == "1" and env.get("DSV41_PONE_APC", "0") != "1":
+        bad.append("DSV41_APC_PAGED=1 needs DSV41_PONE_APC=1 (rel7's PagedApc commits rel7's prefill state)")
+    if bad:
+        raise ValueError("DSV41_PONE=1: " + "; ".join(bad))
+    return True
+
+
+# ---- host math (torch only) -----------------------------------------------------------------------------------------------------------------
+
+
+def ring_select_ids(ring, n, chips):
+    """int64 [128]: for carry row i (position p = n - 128 + i) the row of the mesh-gathered ring ([chips x 192, 512], chip-linear)
+    holding p: owner x 192 + p % 192 (owner None = every chip holds it: chip 0's copy); 0 for p < 0 (put_carry skips those rows).
+    ``ring``: P's WindowRing bookkeeping (pos / vend / own per 32-row block). Raises when the ring does not hold [max(0, n - 128), n).
+    """
+    n = int(n)
+    lo = max(0, n - WINDOW)
+    a = lo // 32 * 32
+    if n > 0 and not ring.holds(a, n):
+        blocks = [(j, ring.pos[j], ring.vend[j], ring.own[j]) for j in range(len(ring.pos))]
+        raise ValueError(f"pone wire: the ring does not hold positions [{a}, {n}) (blocks {blocks})")
+    out = torch.zeros(WINDOW, dtype=torch.long)
+    nb = len(ring.pos)
+    for i in range(WINDOW):
+        p = n - WINDOW + i
+        if p < 0:
+            continue
+        o = ring.own[(p // 32) % nb]
+        c = 0 if o is None else int(o)
+        assert 0 <= c < chips, (c, chips)
+        out[i] = c * RING + p % RING
+    return out
+
+
+def zone_flag(lo, hi, total, R, start=0, chunk=5120):
+    """P's begin_chunk ``last`` for chunk [lo, hi) of a request of ``total`` tokens computed from ``start`` on P's ``chunk`` grid (tail
+    p_tail.zone_plan): None = a zone chunk (every layer), False = layers 0-19 + layer 20's KV head. On the zone's first chunk, raises
+    when it is not exact (zone_plan's rule: it must start at 0 or at or before total - 2668)."""
+    lo, hi, total, start = int(lo), int(hi), int(total), int(start)
+    z = max(start, total - int(R))
+    if hi <= z:
+        return False
+    first = start + (z - start) // int(chunk) * int(chunk)
+    if lo == first and first > 0 and first > total - EXACT_ROWS:
+        if first == start:
+            raise ValueError(
+                f"pone wire: a request starting at {start} with {total} tokens has its tail zone at its start: the decoder layers' "
+                "carry before it is not restored (TODO(Ph2): HaloStore halos of layers 20-39)"
+            )
+        raise ValueError(
+            f"pone wire: tail zone first chunk {first} > n - {EXACT_ROWS} = {total - EXACT_ROWS} (R {R} too small)"
+        )
+    return None
+
+
+# ---- the inner backend -----------------------------------------------------------------------------------------------------------------------
+
+
+class _Req:
+    __slots__ = ("rid", "slot", "total", "pos", "nocommit", "ids", "zone_lo", "last_lo", "chunks", "t0", "tail_bound")
+
+    def __init__(self, rid, slot, total, nocommit):
+        self.rid, self.slot, self.total, self.pos, self.nocommit = rid, int(slot), int(total), 0, bool(nocommit)
+        self.ids, self.zone_lo, self.last_lo, self.chunks = None, None, None, 0
+        self.t0, self.tail_bound = time.perf_counter(), False
+
+
+class PoneBackend:
+    """``PBackend`` (tt/pone_driver.py) of Phase A: the device work of a request on P, written into rel7's store.
+
+    ``m``: rel7's model (md, U, pool, hasher / host_rows, sink.taps, tap_n). ``p``: P's in-process runner (``runtime``, ``kv``,
+    ``chunk``, ``sp``, ``ids_ctx``, ``model``). ``store``: the PagedPStore. ``tail``: the PTail (taps, prev_cs, the first token from
+    rel7's head on P's last layer output; with fewer than 21 P layers (the ladder's rungs 0-3 / 0-20) there is no decoder and every
+    chunk runs every built layer). ``tt``: ttnn (a fake in the CPU tests). ``payload``: (ids np int64, lo, hi) -> P's device input
+    (tests inject one).
+    """
+
+    def __init__(self, m, p, store, tail, *, slots=1, R=None, log=print, tt=None, payload=None, engram=None):
+        if tt is None:
+            import ttnn as tt
+        self.tt, self.m, self.p, self.store, self.tail, self.log = tt, m, p, store, tail, log
+        self.md = m.md
+        self.csize = int(p.chunk)  # (P's chunk geometry)
+        self.slots = int(slots)
+        if self.slots != 1:
+            raise ValueError(
+                f"DSV41_PONE_P_SLOTS={slots}: Phase A runs one request in prefill at a time (the store binds one request; ST-5)"
+            )
+        if R is None:
+            from models.demos.blackhole.deepseek_v41_flash.tt import p_tail as PT
+
+            R = PT.zone_rows()
+        self.R = int(R)
+        self.free_slots = list(range(self.slots))
+        # (P's decoder layers 20-39 built: the zone flags of DECODER_SKIP=exact; none (the ladder's rungs): every chunk runs every layer)
+        self.decoder = bool(getattr(p.model, "decoder", None))
+        self.req = {}
+        self.done = {}
+        self.last = {}
+        self._payload = payload
+        self.engram = (os.environ.get("PONE_WIRE_ENGRAM", "1") == "1") if engram is None else bool(engram)
+        rows, cols = (int(v) for v in tuple(self.md.shape))
+        self.chips = rows * cols
+        # the ring select's persistent id table (replicated; refreshed by h2d when the owners change: one program for every n)
+        self.sel_ids = tt.from_torch(
+            torch.zeros(1, WINDOW, dtype=torch.int32),
+            dtype=tt.uint32,
+            layout=tt.ROW_MAJOR_LAYOUT,
+            device=self.md,
+            memory_config=tt.DRAM_MEMORY_CONFIG,
+            mesh_mapper=tt.ReplicateTensorToMesh(self.md),
+        )
+        self._sel_cur = None
+        self.stats = dict(
+            requests=0, chunks=0, zone_chunks=0, carries=0, aborts=0, sel_h2d=0, host_ms_chunk=0.0, host_ms_final=0.0
+        )
+
+    # ---- PBackend --------------------------------------------------------------------------------------------------------------------------
+    def resume_ok(self):
+        """Phase A: P reads its own slab between chunks, so a start at h > 0 cannot read [0, h) from the store (ST-2 / ST-3): no hits."""
+        return False
+
+    def begin(self, user, rid, start, total, nocommit):
+        u, start, total = int(user), int(start), int(total)
+        if u in self.req:
+            raise RuntimeError(f"pone wire: user {u} begins request {rid} while it holds request {self.req[u].rid}")
+        if start > 0:
+            # (a start the APC did not honour as a hit, or no APC: Phase A computes from 0; PPrefill re-plans a text request from 0 (A-10))
+            self.log(f"pone wire: request {rid} on user {u} asked to start at {start}: Phase A computes it from 0")
+        if not self.free_slots:
+            busy = {b: r.rid for b, r in self.req.items()}
+            raise RuntimeError(
+                f"pone wire: no free P slot for request {rid} (user {u}): Phase A runs {self.slots} request(s) in prefill at a time, busy {busy}"
+            )
+        maxp = int(self.p.runtime.config.max_seq_len)
+        if total > maxp:
+            raise ValueError(f"pone wire: request {rid} has {total} tokens, P is built for {maxp} (P7_P_MAXSEQ)")
+        slot = self.free_slots.pop(0)
+        try:
+            self.store.bind(u, None, 0, total, True)
+        except BaseException:
+            self.free_slots.insert(0, slot)
+            raise
+        self.req[u] = _Req(rid, slot, total, nocommit)
+        self.stats["requests"] += 1
+        return 0
+
+    def _ids(self, r, tokens):
+        if r.ids is None:
+            t = tokens.reshape(-1) if hasattr(tokens, "reshape") else np.asarray(tokens).reshape(-1)
+            t = t[: r.total]
+            r.ids = (t.numpy() if isinstance(t, torch.Tensor) else np.asarray(t)).astype(np.int64)
+            if r.ids.size < r.total:
+                raise ValueError(f"pone wire: request {r.rid}: {r.ids.size} tokens given for a sequence of {r.total}")
+        return r.ids
+
+    def _input(self, ids, lo, hi):
+        if self._payload is not None:
+            return self._payload(ids, lo, hi)
+        from models.demos.deepseek_v41_flash_d_p.tests.bringup.contract import caches as C
+        from models.demos.deepseek_v41_flash_d_p.tests.bringup.contract import server_rules as SR
+
+        return C.payload_tensor(
+            self.md, SR.server_payload(ids[lo : lo + self.csize], lo, hi, chunk=self.csize, sp=int(self.p.sp))
+        )
+
+    def chunk(self, user, tokens, lo, hi, size, final, vis, want_logits):
+        from models.demos.deepseek_v41_flash_d_p.tt import store_api, tail_api
+
+        tt = self.tt
+        u, lo, hi = int(user), int(lo), int(hi)
+        r = self.req.get(u)
+        if r is None:
+            raise RuntimeError(f"pone wire: chunk [{lo}, {hi}) of user {u} with no request bound (begin first)")
+        if lo != r.pos:
+            raise RuntimeError(
+                f"pone wire: chunk [{lo}, {hi}) of user {u} (request {r.rid}): its P state ends at {r.pos}"
+            )
+        if int(size) != self.csize or not lo < hi <= lo + self.csize:
+            raise ValueError(
+                f"pone wire: chunk [{lo}, {hi}) as size {size}: Phase A runs P's {self.csize} geometry only (DSV41_PONE_SIZES)"
+            )
+        if bool(final) != (hi == r.total):
+            raise ValueError(f"pone wire: chunk [{lo}, {hi}) final={final}, the request ends at {r.total}")
+        if vis is not None:
+            raise NotImplementedError("pone wire: image chunks on P are the next step (P_VIS; vision_install)")
+        t0 = time.perf_counter()
+        ids = self._ids(r, tokens)
+        last = zone_flag(lo, hi, r.total, self.R, chunk=self.csize) if self.decoder else None
+        if last is None and r.zone_lo is None:
+            r.zone_lo = lo
+        if final:
+            r.last_lo = lo
+        rt = self.p.runtime
+        if self.tail is not None and not r.tail_bound:
+            self.tail.bind(u, r.total, bool(want_logits))
+            r.tail_bound = True
+        prev_s = store_api.install(self.store)
+        prev_t = tail_api.install(self.tail) if self.tail is not None else None
+        inp = None
+        try:
+            self.store.chunk(lo, hi, self.csize)
+            inp = self._input(ids, lo, hi)
+            rt.keep_last_out = bool(final)
+            kw = {"req_ids": ids} if getattr(self.p, "ids_ctx", None) is not None else {}
+            rt.prefill_chunk(
+                inp,
+                self.p.kv,
+                slot_id=r.slot,
+                actual_start=lo,
+                actual_end=hi,
+                request_id=0,
+                last=last,
+                global_write_start=lo,
+                **kw,
+            )
+        except BaseException:
+            rt.keep_last_out = False
+            self._drop_last_out()
+            raise
+        finally:
+            if inp is not None:
+                tt.deallocate(inp)
+            store_api.install(prev_s)
+            if self.tail is not None:
+                tail_api.install(prev_t)
+        if self.engram:
+            self._engram(u, ids, lo, hi)
+        r.pos = hi
+        r.chunks += 1
+        self.stats["chunks"] += 1
+        self.stats["zone_chunks"] += last is None
+        ev = tt.record_event(self.md, 0)
+        self.stats["host_ms_chunk"] += 1e3 * (time.perf_counter() - t0)
+        if final:
+            self.done[u] = self._final(u, r, bool(want_logits))
+        return ev
+
+    def _engram(self, u, ids, lo, hi):
+        """rel7's host n-gram history of user u, positions [lo, hi) (decode hashes the new token with it; image positions DEAD: TODO vis)"""
+        m = self.m
+        if getattr(m, "host_rows", None) is None or getattr(m, "hasher", None) is None:
+            return
+        st = m.hasher.st
+        cap = int(st.cache.shape[1])
+        if hi > cap:
+            raise ValueError(f"pone wire: Engram history capacity {cap} < {hi}")
+        st.cache[u, lo:hi] = st.token_map[torch.from_numpy(ids[lo:hi])]
+
+    def _ring_rows(self, wc, n):
+        """layer ``wc``'s window rows of positions [n - 128, n): [1, 1, 128, 512] bf16 ROW_MAJOR on every chip (module docstring)"""
+        tt = self.tt
+        ring = wc.ring
+        sel = ring_select_ids(ring, n, self.chips)
+        key = tuple(int(v) for v in sel)
+        if key != self._sel_cur:
+            host = tt.from_torch(
+                sel.reshape(1, WINDOW).to(torch.int32),
+                dtype=tt.uint32,
+                layout=tt.ROW_MAJOR_LAYOUT,
+                mesh_mapper=tt.ReplicateTensorToMesh(self.md),
+            )
+            tt.copy_host_to_device_tensor(host, self.sel_ids)
+            self._sel_cur = key
+            self.stats["sel_h2d"] += 1
+        tl = tt.to_layout(ring.t, tt.TILE_LAYOUT, memory_config=tt.DRAM_MEMORY_CONFIG)
+        g = wc._gather_all(tl)  # [1, 1, chips x 192, 512] TILE, chip-linear
+        rm = tt.to_layout(g, tt.ROW_MAJOR_LAYOUT, memory_config=tt.DRAM_MEMORY_CONFIG)
+        table = tt.reshape(rm, [self.chips * RING, int(ring.t.shape[-1])])
+        rows = tt.embedding(self.sel_ids, table, layout=tt.ROW_MAJOR_LAYOUT)  # [1, 128, 512]
+        out = tt.reshape(rows, [1, 1, WINDOW, int(ring.t.shape[-1])])
+        self._free(tl, g, rm, table, rows, keep=(out, ring.t))
+        return out
+
+    def _free(self, *ts, keep=()):
+        """free each distinct buffer once, never one of ``keep`` (a reshape / layout no-op may alias its input)"""
+        kept = {k.buffer_address() for k in keep if k is not None and k.is_allocated()}
+        for t in ts:
+            if t is None or not t.is_allocated():
+                continue
+            a = t.buffer_address()
+            if a in kept:
+                continue
+            kept.add(a)
+            self.tt.deallocate(t)
+
+    def carries(self, u, r):
+        """every built layer's window rows [n - 128, n) -> rel7's rings of user u (the store's put_carry: ring slots p % R, the rest zeroed)"""
+        st = self.p.runtime.state(self.p.kv, r.slot)
+        n = r.total
+        for L in self.p.runtime.layer_ids:
+            rows = self._ring_rows(st.window[L], n)
+            try:
+                self.store.put_carry(int(L), rows, n, order="natural")
+            finally:
+                self._free(rows)
+            self.stats["carries"] += 1
+
+    def _final(self, u, r, want_logits):
+        """after the request's last chunk: rings, first token / taps / prev_cs (the tail), the store's finish; the slot is free again"""
+        t0 = time.perf_counter()
+        rt = self.p.runtime
+        try:
+            self.carries(u, r)
+            tok, row = None, None
+            if self.tail is not None:
+                # (the chunk holding position n - 1: P's last layer output kept by keep_last_out; want_logits of the final chunk)
+                self.tail.req["want_logits"] = bool(want_logits)
+                tok, row = self.tail.finish(rt.last_out, r.last_lo)
+                r.tail_bound = False
+            sstats = self.store.finish()
+        finally:
+            rt.keep_last_out = False
+            self._drop_last_out()
+        self._release(u, r)
+        self.stats["host_ms_final"] += 1e3 * (time.perf_counter() - t0)
+        self.last = dict(user=u, rid=r.rid, total=r.total, chunks=r.chunks, zone_lo=r.zone_lo, store=sstats,
+                         s=round(time.perf_counter() - r.t0, 4))  # fmt: skip
+        return tok, row
+
+    def _drop_last_out(self):
+        rt = self.p.runtime
+        lo = getattr(rt, "last_out", None)
+        if lo is not None:
+            self.p.model.free(lo)
+            rt.last_out = None
+
+    def _release(self, u, r):
+        self.req.pop(u, None)
+        if r.slot not in self.free_slots:
+            self.free_slots.append(r.slot)
+            self.free_slots.sort()
+
+    def wait(self, ev):
+        self.tt.event_synchronize(ev)
+
+    def first(self, users, want_logits):
+        out = {}
+        for u in users:
+            if int(u) not in self.done:
+                raise RuntimeError(f"pone wire: no first token for user {u} (its last chunk did not run)")
+            out[int(u)] = self.done.pop(int(u))
+        return out
+
+    def drop(self, user):
+        """finish / abort / preempt (host only; pages and the APC binding go back through Model.release_user): the store's and the
+        tail's binding, the P slot and a kept last output. P's slot state needs nothing: the next request starts at 0 there.
+        """
+        u = int(user)
+        self.done.pop(u, None)
+        r = self.req.get(u)
+        if r is None:
+            return
+        self.stats["aborts"] += 1
+        try:
+            if r.tail_bound and self.tail is not None:
+                self.tail.unbind()
+            if self.store.binding is not None and self.store.binding.user == u:
+                self.store.finish()
+        finally:
+            self.p.runtime.keep_last_out = False
+            self._drop_last_out()
+            self._release(u, r)
+
+    # ---- before rel7's first capture ---------------------------------------------------------------------------------------------------------
+    WARM_REQUESTS = (
+        3 * 5120
+        + 2560,  # cold / continued non-zone chunks, a continued first zone chunk, a continued partial zone chunk
+        2560,  # a cold partial zone chunk (the whole request in the zone)
+        6000,  # a cold full zone chunk, then a continued partial one
+    )
+
+    def warm(self, user, sizes=None):
+        """junk requests on a FREE user (no APC binding: the pool's anonymous one, released afterwards) through the whole path: every
+        program of P's chunk kinds, the store's writes, the ring gather, the tail (taps, prev_cs, head greedy + logits) is built
+        before rel7's first capture. Nothing is published. -> seconds."""
+        t0 = time.perf_counter()
+        m = self.m
+        sizes = self.WARM_REQUESTS if sizes is None else sizes
+        eng = self.engram
+        self.engram = False
+        try:
+            for k, n in enumerate(sizes):
+                if n > int(self.p.runtime.config.max_seq_len):
+                    continue
+                ids = torch.full((n,), 100 + k, dtype=torch.long)
+                self.begin(user, None, 0, n, True)
+                lo = 0
+                while lo < n:
+                    hi = min(lo + self.csize, n)
+                    self.chunk(user, ids, lo, hi, self.csize, hi == n, None, k % 2 == 1)
+                    lo = hi
+                self.first([user], False)
+                m.release_user(user)
+                getattr(m, "tap_n", {}).pop(int(user), None)
+            self.tt.synchronize_device(self.md)
+        finally:
+            self.engram = eng
+            self._sel_cur = None
+        return time.perf_counter() - t0
+
+
+# ---- P's in-process runner with the vision hook -------------------------------------------------------------------------------------------
+
+
+def _pinproc_cls():
+    from pf_two_node.p7_inproc import PInProc
+
+    class WirePInProc(PInProc):
+        """PInProc (store track) with the vision track's install hook between P's ``build_runtime`` and its compile (before rel7's
+        first capture): ``vision_install(runtime)`` (pone_driver.vision_install_hook, P_VIS=1)."""
+
+        vision_install = None
+
+        def _build(self, mesh_device, nslot, max_seq, n_layers):
+            hook = type(self).vision_install
+            if hook is None:
+                return super()._build(mesh_device, nslot, max_seq, n_layers)
+            from models.demos.common.prefill import adapter as AD
+
+            orig = AD.get_adapter
+
+            def patched(name):
+                a = orig(name)
+                b0 = a.build_runtime
+
+                def build_runtime(**kw):
+                    rt = b0(**kw)
+                    rt.vision = hook(rt)
+                    return rt
+
+                a.build_runtime = build_runtime
+                return a
+
+            AD.get_adapter = patched
+            try:
+                return super()._build(mesh_device, nslot, max_seq, n_layers)
+            finally:
+                AD.get_adapter = orig
+
+    return WirePInProc
+
+
+# ---- the factory (Model.pone_backend) -----------------------------------------------------------------------------------------------------
+
+
+def apc_of(m):
+    """rel7's paged APC when it runs on P's state (PoneApc), None without the paged APC; rel7's own PagedApc is refused (it commits
+    rel7's prefill state and its supported() needs rel7's prefill trace)."""
+    pa = m.__dict__.get("apc_paged") if hasattr(m, "__dict__") else None
+    if pa is None:
+        return None
+    from models.demos.blackhole.deepseek_v41_flash.tt.p_apc import PoneApc
+
+    if not isinstance(pa, PoneApc):
+        raise ValueError(
+            "pone wire: rel7's PagedApc is on (DSV41_APC_PAGED=1 without DSV41_PONE_APC=1): it commits rel7's prefill state"
+        )
+    return pa
+
+
+def wrap_apc(m, inner, sizes, log=print):
+    """the APC around the inner backend (ApcBackend: bind before the store's bind, publish after each chunk, A-10 starts), its stores
+    built now (before rel7's capture; idempotent: rel7's warm_serving calls build() again). No paged APC: the inner backend.
+    """
+    pa = apc_of(m)
+    if pa is None:
+        return inner
+    from models.demos.blackhole.deepseek_v41_flash.tt.p_apc import ApcBackend
+
+    pa.build()
+    return ApcBackend(inner, pa, sizes=sizes, log=log)
+
+
+def build_backend(m, vision_install=None, log=print):
+    """-> the PBackend of ``DSV41_PONE=1`` on rel7's model ``m``: ApcBackend(PoneBackend) when rel7 runs the paged APC (PoneApc), else
+    the PoneBackend. Builds P (40 layers, or P7_P_LAYERS for the ladder), the store, the tail and warms every program; call it
+    before rel7's first trace capture (generator_vllm.__init__ does, through pone_driver.build)."""
+    t0 = time.perf_counter()
+    compose_env(log=log)
+    nl = int(os.environ.get("P7_P_LAYERS", "40"))
+    check_env(layers=None if nl == 40 else nl)
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_tail as PT
+    from models.demos.blackhole.deepseek_v41_flash.tt import pone_driver as PD
+    from models.demos.deepseek_v41_flash_d_p.tt import weight_source
+
+    cap = PD.PCapacity.from_env()
+    if cap.sizes != (cap.step_tokens,):
+        raise ValueError(
+            f"pone wire: Phase A runs P's {cap.step_tokens} geometry only, DSV41_PONE_SIZES gives {cap.sizes}"
+        )
+    apc_of(m)  # (refuse rel7's own PagedApc before P is built)
+    weight_source.install(PT.Rel7Weights(m))
+    slots = int(os.environ.get("DSV41_PONE_P_SLOTS", "1"))
+    max_seq = int(os.environ.get("P7_P_MAXSEQ", "1044480"))
+    Cls = _pinproc_cls()
+    Cls.vision_install = vision_install
+    p = Cls(m.md, nslot=slots, max_seq=max_seq, log=log, n_layers=nl)
+    t_p = time.perf_counter()
+    tail = PT.PTail(m, p.chunk)
+    store = PS.PagedPStore(m, chunk_sizes=(p.chunk,))
+    store.warm()
+    inner = PoneBackend(m, p, store, tail, slots=slots, log=log)
+    t_w = 0.0
+    if os.environ.get("PONE_WIRE_WARM", "1") == "1":
+        u = int(os.environ.get("PONE_WIRE_WARM_USER", str(int(m.B) - 1)))
+        t_w = inner.warm(u)
+    be = wrap_apc(m, inner, cap.sizes, log)
+    if hasattr(m, "mem_report"):
+        m.mem_report("pone wire: P + store + tail built and warmed (before rel7's captures)")
+    log(
+        f"pone wire: backend {type(be).__name__}({type(inner).__name__}) ready: P {nl} layers x {slots} slot(s) at {max_seq} "
+        f"(build {t_p - t0:.1f} s, warm {t_w:.1f} s, total {time.perf_counter() - t0:.1f} s); tail R {inner.R}, decoder {inner.decoder}"
+    )
+    return be
