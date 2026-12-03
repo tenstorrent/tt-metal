@@ -443,7 +443,7 @@ def test_matmul_computes_arg0_at_arg1_not_its_transpose():
     """Operand routing and product order have to agree, and both are load-bearing.
 
     `OPERAND_REGISTERS` puts arg0 in SrcB and `_product` computes SrcB @ SrcA.
-    Flipping one without the other transposes the result -- wrong everywhere but
+    Flipping one without the other transposes the result, wrong everywhere but
     still plausible, which is how it was last caught. A non-symmetric operand is
     what makes the two distinguishable at all.
     """
