@@ -55,10 +55,10 @@ def test_pone_argdiff(mesh_device, device_params):
     if os.environ.get("PT_ART"):
         paths["art"] = os.environ["PT_ART"]
     S.data["target"]["seq"] = max(int(S.data["target"]["seq"]), max(starts) + 2 * chunk)
-    layers = list(range(NL))
+    layers = [int(v) for v in os.environ["AD_LAYERS"].split(",")] if os.environ.get("AD_LAYERS") else list(range(NL))
     t0 = time.time()
     model = S.hooks().device_model(md, S, layers, lm_head=False)
-    print(f"PONE_ARGDIFF load {NL} layers in {time.time() - t0:.1f} s, PONE_P_TRACE={os.environ.get('PONE_P_TRACE', '0')}")
+    print(f"PONE_ARGDIFF load layers {layers} in {time.time() - t0:.1f} s, PONE_P_TRACE={os.environ.get('PONE_P_TRACE', '0')}")
     rec = AD.Recorder(ttnn).install()
     g = torch.Generator().manual_seed(5)
     runs = {}
