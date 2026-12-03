@@ -4,12 +4,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Collection, Sequence
 
 import torch
 
 import ttnn
-from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate
 
 CHUNK_SIZE = 32
 PROTOCOL_NAMES = ("v_beta", "kd", "q_decay", "intra", "k_dec_t", "final_decay", "t_inv")
@@ -208,42 +208,6 @@ def run_summary(
         )
     assert summaries.dtype == ttnn.bfloat16
     return summaries
-
-
-def assert_runtime_contract(
-    inputs: Sequence[ttnn.Tensor],
-    run: Callable[[], list[ttnn.Tensor]],
-    expected: Sequence[torch.Tensor],
-    *,
-    names: Sequence[str],
-    dtypes: Sequence[ttnn.DataType],
-    shapes: Sequence[tuple[int, ...]],
-    nrmse_threshold: float,
-    pcc_threshold: float = 0.999,
-    expected_memory_config: ttnn.MemoryConfig = ttnn.DRAM_MEMORY_CONFIG,
-) -> list[ttnn.Tensor]:
-    snapshots = tuple(ttnn.to_torch(tensor).clone() for tensor in inputs)
-    first = run()
-    assert len(first) == len(expected)
-    input_addresses = {tensor.buffer_address() for tensor in inputs}
-    output_addresses = set()
-    for output, dtype, shape in zip(first, dtypes, shapes, strict=True):
-        assert output.dtype == dtype
-        assert output.layout == ttnn.TILE_LAYOUT
-        assert output.memory_config() == expected_memory_config
-        assert tuple(output.shape) == shape
-        assert output.buffer_address() not in input_addresses
-        output_addresses.add(output.buffer_address())
-    assert len(output_addresses) == len(first)
-
-    for name, golden, first_tt in zip(names, expected, first, strict=True):
-        actual = ttnn.to_torch(first_tt)
-        assert_accurate(
-            golden.float(), actual.float(), name=name, pcc_threshold=pcc_threshold, nrmse_threshold=nrmse_threshold
-        )
-    for index, (snapshot, tensor) in enumerate(zip(snapshots, inputs, strict=True)):
-        assert_equal(snapshot, ttnn.to_torch(tensor), name=f"input {index} immutability", bitwise=True)
-    return first
 
 
 def assert_outputs_accurate(
