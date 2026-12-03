@@ -70,3 +70,11 @@ Spec cells not run under the one-comparison bound: four-off, length, rung-pair, 
   (env in "Load lines" above; templates t1200/runo1200.sh, t1227/run1227.sh), only if a job and box-minutes are left; else X:.
   Job failed/cut (exit 7) -> a rerun is job 2 (kernel cache kept), then the deciding job goes to X:.
   Then tp-commit m1.* chain files + NOTES.md (chain ended), tp-commit --check.
+
+## Card read (step 1, done 13:40 PST 12-03, web only, no device)
+- Repo: https://huggingface.co/lightx2v/Minimax-h3-Turbo ; its file list has minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16.safetensors (1.38 GB).
+- The card and the ModelTC/MiniMax-H3-Turbo README give no row for this file: trained size and length are not stated.
+  Nearest row, "Ref2VA Turbo 4-step v0.1": training resolution 544p, mixed aspect ratio, shifts 12 / 3, 4 steps.
+  "768p / 1344x768" with shifts 6 / 3 appears only on the FL2VA 768p rows. Frame rule 17n+5 at 24 fps, default 5 s (124 frames).
+  Nothing on darkening, brightness or long clips. Reference pictures: the authors trained with resize mode "match".
+- So the card neither supports nor rules out "the model's own" at 1344x768 x 158; the main comparison (job 514) stays the test.
