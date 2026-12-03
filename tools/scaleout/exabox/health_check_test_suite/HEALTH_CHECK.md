@@ -409,8 +409,8 @@ the run before any stage (`tiers.stage_config`):
 - `smoke`: `true` (also set by a `busbar_parts` mode of `smoke`) shortens a run to seconds without dropping a code
   path: the tier's pre-test resets become its first one and the retest is not run (the end reset stays), each bus-bar
   step's wait for idle clocks is capped at `tiers.SMOKE_S` (a chip still over the idle clock is logged, not a WARN),
-  the load programs calibrate each part once (`--calib-reps 1`, default 3), and the links stage's pair test and sweep run
-  their first round only.
+  and the links stage's pair test and sweep run their first round only. The load programs calibrate each part once
+  (`--calib-reps 1`, default 3) only when the parts plan's mode is `smoke`; `smoke: true` with another mode keeps 3.
 - `galaxy_dir`: a directory whose programs the part steps run in place of `galaxy/`, for a caller that keeps its own.
 - `pair_s`, `sweep_s`: the links stage's seconds per pair test (default 10) and its sweep's cap (default 300, 0 turns
   the sweep off).
