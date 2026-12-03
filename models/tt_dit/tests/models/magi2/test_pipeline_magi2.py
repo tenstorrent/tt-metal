@@ -1413,6 +1413,105 @@ def test_refiner_ab(mesh_device):
 
 
 @MESH
+@pytest.mark.timeout(1500)
+def test_refiner_op_times(mesh_device):
+    """Without tracy (a45 diagnosis): one warm refiner layer (single-modality layer 2 of a 3-layer model, cond
+    sequence) at MAGI2_SECONDS (default 10 s), every ttnn op synchronized and timed on the host, summed per op name;
+    per configuration in MAGI2_PROF_CFGS / prof_configs.txt (_refiner_switch tokens)."""
+    from collections import defaultdict
+
+    from models.tt_dit.models.transformers.magi2 import refiner_rows as rr
+    from models.tt_dit.models.transformers.magi2 import transformer_magi2_refiner as rm
+    from models.tt_dit.models.transformers.magi2.transformer_magi2_refiner import Magi2RefinerTransformer
+
+    seconds = float(os.environ.get("MAGI2_SECONDS", FULL_SECONDS))
+    pipe = Magi2Pipeline(mesh_device, _ckpt())
+    model = Magi2RefinerTransformer(pipe.layout, num_layers=3)
+    model.load_cache(_refiner_cache())
+    (t_len, _, _), _ = pipe.latent_shape(seconds, WIDTH, HEIGHT)
+    thw = pipe.refiner_latent_shape(t_len)
+    gen = torch.Generator().manual_seed(SEED)
+    text = torch.randn(TEXT_TOKENS[0], 5120, generator=gen) * 0.5
+    seq = model.sequence(thw, TEXT_TOKENS[0])
+    model._set_k_chunk(seq.k_chunk)
+    rows = model.prepare_text(seq, text)
+    tv = torch.randn(thw[0] * thw[1] * thw[2], 48, generator=gen)
+    x = torch.zeros(seq.n, model.pre_adapter.channels[0])
+    x[: seq.n_video, :48] = tv[seq.video_order]
+    h0 = ttnn.add(ttnn.multiply(model.pre_adapter.video_embedder(seq.to_device(x), dtype=ttnn.float32),
+                                seq.masks[0]), rows)  # fmt: skip
+    spec = os.environ.get("MAGI2_PROF_CFGS", "base")
+    cfg_file = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(os.environ.get("MAGI2_OUTPUT", ".")))),
+                            "workers", "a45-refiner", "prof_configs.txt")  # fmt: skip
+    if os.path.exists(cfg_file):
+        spec = open(cfg_file).read().strip() or spec
+    h_rs = {}
+
+    def run_layer(i):
+        if rm.RF["rows"]:
+            if "x" not in h_rs:
+                rseq = seq._rows = rr.RowSeq(seq)
+                h_rs["seq"] = rseq
+                h_rs["x"] = ttnn.multiply(model.pre_adapter.video_embedder(rseq.upload(x), dtype=ttnn.float32),
+                                          rseq.masks[0])  # fmt: skip
+            return rr.layer_forward_rows(model.layers[i], h_rs["x"], seq, h_rs["seq"], rm.RF)
+        return model.layers[i](h0, seq.rope, seq.masks, seq.routing, seq.rows.padded_len)
+
+    # the op entry points the refiner layer uses
+    targets = [(ttnn, n) for n in ("matmul", "linear", "add", "multiply", "typecast", "slice", "permute", "reshape",
+                                    "concat", "sum", "rsqrt", "sigmoid", "clamp", "repeat_interleave", "generic_op",
+                                    "reduce_scatter", "all_gather")]  # fmt: skip
+    targets += [(ttnn.experimental, n) for n in ("nlp_create_qkv_heads", "nlp_concat_heads", "minimal_matmul",
+                                                  "all_to_all_async_generic", "reduce_scatter_minimal_async",
+                                                  "all_gather_async", "minimal_matmul_strided_reduce_scatter_async")]
+    targets += [(ttnn.transformer, "sparse_ring_sdpa")]
+    targets = [(m, n) for m, n in targets if hasattr(m, n)]
+
+    for cfg in re.split(r"[,:]", spec):
+        _refiner_switch(cfg, model)
+        try:
+            for _ in range(2):  # compile, warm
+                ttnn.deallocate(run_layer(2))
+            ttnn.synchronize_device(mesh_device)
+            t0 = time.time()
+            ttnn.deallocate(run_layer(2))
+            ttnn.synchronize_device(mesh_device)
+            plain = time.time() - t0
+        except Exception:  # noqa: BLE001
+            logger.exception(f"OP TIMES {cfg} failed")
+            continue
+        acc = defaultdict(lambda: [0.0, 0])
+        saved = []
+        for mod, name in targets:
+            fn = getattr(mod, name)
+
+            def timed(*a, _fn=fn, _name=name, **k):
+                ttnn.synchronize_device(mesh_device)
+                t1 = time.time()
+                out = _fn(*a, **k)
+                ttnn.synchronize_device(mesh_device)
+                acc[_name][0] += time.time() - t1
+                acc[_name][1] += 1
+                return out
+
+            saved.append((mod, name, fn))
+            setattr(mod, name, timed)
+        try:
+            ttnn.synchronize_device(mesh_device)
+            t0 = time.time()
+            ttnn.deallocate(run_layer(2))
+            ttnn.synchronize_device(mesh_device)
+            synced = time.time() - t0
+        finally:
+            for mod, name, fn in saved:
+                setattr(mod, name, fn)
+        table = sorted(((n, round(1000 * v[0], 1), v[1]) for n, v in acc.items()), key=lambda r: -r[1])
+        logger.info(f"OP TIMES {cfg}: layer {1000 * plain:.1f} ms (synchronized per op: {1000 * synced:.1f} ms); "
+                    f"per op name [name, ms, calls]: {table}")  # fmt: skip
+    _refiner_switch("base")
+
+
+@MESH
 @pytest.mark.timeout(1200)
 def test_refiner_layer_profile(mesh_device):
     """Device profile (run under tracy) of warm refiner layers at MAGI2_SECONDS (default 10 s: 63x68x120, the
