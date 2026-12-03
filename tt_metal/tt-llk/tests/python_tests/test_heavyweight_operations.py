@@ -19,11 +19,14 @@ from helpers.golden_generator.heavyweight.operations import (
     BLACKHOLE,
     QUASAR,
     WORMHOLE,
+    Chain,
     DataCopyGolden,
     EltwiseBinaryGolden,
     EltwiseBinaryReuseDestGolden,
     In,
     MatmulGolden,
+    Reg,
+    Registers,
 )
 from helpers.llk_params import (
     DestAccumulation,
@@ -218,6 +221,43 @@ def test_whole_tiles_still_run_on_both_paths():
     a, b = torch.full((2 * TILE,), 1.0), torch.full((2 * TILE,), 2.0)
     assert _eltwise_add(a[:TILE], b[:TILE]).float().unique().tolist() == [3.0]
     assert _eltwise_add(a, b, num_tiles_per_output=2).float().unique().tolist() == [6.0]
+
+
+# ---------------------------------------------------------------------------
+# Golden.l1_to_dest
+
+
+@pytest.mark.parametrize(
+    "arch", [QUASAR, BLACKHOLE, WORMHOLE], ids=["Quasar", "Blackhole", "Wormhole"]
+)
+@pytest.mark.parametrize(
+    "l1_format", [DataFormat.Float32, DataFormat.Int32], ids=["Float32", "Int32"]
+)
+def test_the_l1_to_dest_step_widens_dest_for_a_32_bit_format(arch, l1_format):
+    """A 32-bit Dest is the only Dest this step is for, so it has to ask for one.
+
+    Left at the default, `dest_acc` is False and the unpacker reads the pair as a
+    caller asking to widen a 16-bit Dest, which it refuses. Reading it off the Dest
+    format is what `l1_to_srcS` next door already does.
+    """
+    geometry = dict(num_faces=4, face_r_dim=16)
+    golden = DataCopyGolden(arch=arch)
+    _, cfg = golden._make_config(
+        l1_format,
+        l1_format,
+        operands=1,
+        geometry=geometry,
+        tiles_per_output=1,
+        dest_format=None,
+        dest_acc=True,
+        pack_effects={},
+    )
+    chain = Chain([golden.l1_to_dest(cfg), golden.dest_to_l1(cfg, into=Reg.OUT)])
+    values = torch.arange(TILE, dtype=torch.float32) - TILE // 2
+    l1 = golden.blocks.pack_to_l1(values, l1_format, **geometry)
+    out = chain.run(Registers({In(0): l1}), result=Reg.OUT)
+    back = golden.blocks.unpack_from_l1(out, l1_format, **geometry).float()
+    assert torch.equal(back, values)
 
 
 # ---------------------------------------------------------------------------

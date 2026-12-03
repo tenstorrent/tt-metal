@@ -304,10 +304,18 @@ class Golden:
         format where this one takes the Dest format.
         """
         l1_format = cfg.in_formats[index]
+        # Read off the Dest format, the way l1_to_srcS does. Left at the
+        # default, a 32-bit Dest is refused as a 16-bit one the caller asked
+        # to widen.
+        dest_acc = cfg.dest_format in DEST_32_BIT_FORMATS
 
         def run(regs: Registers) -> None:
             regs[into] = self.blocks.l1_to_dest(
-                regs[source], l1_format, cfg.dest_format, **cfg.geometry
+                regs[source],
+                l1_format,
+                cfg.dest_format,
+                dest_acc=dest_acc,
+                **cfg.geometry,
             )
 
         return Step(f"l1_to_dest({source})", run, reads=(source,), writes=(into,))
