@@ -1,0 +1,38 @@
+sound (324000, 2) 32000 10.125 s
+sound (324000, 2) 32000 10.125 s
+sound (324000, 2) 32000 10.125 s
+sound (324000, 2) 32000 10.125 s
+PAIR1236 v1tm025 text: static one pass 1.317 two-pass 3.575 R 2.715 | Laplacian (frames 24 on) 57.1 against 154.7, ratio 2.709 | drift f24 to last 32.46 against 43.45
+PAIR1236 v1tm025 leaves: static one pass 0.795 two-pass 4.788 R 6.023 | Laplacian (frames 24 on) 27.6 against 42.6, ratio 1.543 | drift f24 to last 52.67 against 45.52
+== v1tm025: records 4: v1tm025-ex4s-10-f8-2p-s44-w (warm-up, 16.163 s), v1tm025-ex4s-10-f8-2p-s44 (timed, 14.047 s), v1tm025-ex4s-10-f8-eu-s44-w (warm-up, 37.661 s), v1tm025-ex4s-10-f8-eu-s44 (timed, 16.946 s)
+  v1tm025-ex4s-10-f8-2p-s44-w: steps [1.376, 0.757, 0.757, 0.74, 0.734, 0.751, 0.731, 0.65, 3.792, 1.911, 1.836] | before 0.29 | sections {'encoder': 0.011, 'vae_encode': 0.19, 'denoising': 14.037, 'audio': 0.552, 'vae': 1.283} | host {'MemFree': 8.9, 'MemAvailable': 231.1, 'load1': 44.33837890625} | cache misses {'encoder': 0, 'vae_encode': 0, 'denoising': 63, 'audio': 0, 'vae': 0} | noise [{'video': '3cf73970d8b8d41b', 'audio': '2661cf4b2d127018'}, {'video': 'fb451f5d4df5f55f', 'audio': 'ad62ba7407ab6a7c'}] | latent 74775ce74284f396 crc 30d86deb
+     two-pass log: ['learned latent upscale to 84x48: 1.425s', 'refine pass: 3 forwards from sigma 0.813'] | first pass 8 forwards at latent 32x56 | refine sigmas [0.813, 0.618, 0.347, 0.0] | sampler ['sampler: lcm, 8 steps', 'sampler: lcm, 3 steps']
+  v1tm025-ex4s-10-f8-2p-s44: steps [0.921, 0.741, 0.713, 0.743, 0.721, 0.726, 0.72, 0.633, 2.457, 1.901, 1.847] | before 0.268 | sections {'encoder': 0.01, 'vae_encode': 0.184, 'denoising': 12.126, 'audio': 0.371, 'vae': 1.281} | host {'MemFree': 10.5, 'MemAvailable': 231.4, 'load1': 39.2607421875} | cache misses {'encoder': 0, 'vae_encode': 0, 'denoising': 0, 'audio': 0, 'vae': 0} | noise [{'video': '3cf73970d8b8d41b', 'audio': '2661cf4b2d127018'}, {'video': 'fb451f5d4df5f55f', 'audio': 'ad62ba7407ab6a7c'}] | latent 74775ce74284f396 crc 30d86deb
+     two-pass log: ['learned latent upscale to 84x48: 0.312s', 'refine pass: 3 forwards from sigma 0.813'] | first pass 8 forwards at latent 32x56 | refine sigmas [0.813, 0.618, 0.347, 0.0] | sampler ['sampler: lcm, 8 steps', 'sampler: lcm, 3 steps']
+  v1tm025-ex4s-10-f8-eu-s44-w: steps [4.819, 1.817, 1.822, 1.824, 1.826, 1.83, 1.829, 1.832] | before 9.087 | sections {'encoder': 6.501, 'vae_encode': 2.485, 'denoising': 17.643, 'audio': 6.092, 'vae': 4.837} | host {'MemFree': 3.5, 'MemAvailable': 236.0, 'load1': 51.35205078125} | cache misses {'encoder': 70, 'vae_encode': 139, 'denoising': 80, 'audio': 207, 'vae': 88} | noise [{'video': '3cf73970d8b8d41b', 'audio': '2661cf4b2d127018'}] | latent 09da11e33f5d802e crc a0aff08b
+  v1tm025-ex4s-10-f8-eu-s44: steps [1.916, 1.824, 1.828, 1.823, 1.827, 1.825, 1.828, 1.827] | before 0.538 | sections {'encoder': 0.372, 'vae_encode': 0.085, 'denoising': 14.715, 'audio': 0.385, 'vae': 1.308} | host {'MemFree': 6.6, 'MemAvailable': 230.9, 'load1': 47.31982421875} | cache misses {'encoder': 0, 'vae_encode': 0, 'denoising': 0, 'audio': 0, 'vae': 0} | noise [{'video': '3cf73970d8b8d41b', 'audio': '2661cf4b2d127018'}] | latent 09da11e33f5d802e crc a0aff08b
+
+COST (timed render of each arm; seconds)
+  v1tm025-ex4s-10-f8-2p-s44: before the first forward 0.27 (text encode 0.01, start-picture encode 0.18) + pass 1 at latent 32x56: 8 x 0.721 = 5.77, set-up 0.20 + upscaler - + pass 2 set-up 0.58 + pass 2: 3 x 1.874 = 5.62 + sound decode 0.37 + video decode 1.28 (device 0.73, joining 0.01) + residue 0.00 = pipeline call 14.05; export encode on the host 1.87; whole clip 15.91 | steps sum 12.12, denoise section 12.13 | host {'MemFree': 10.5, 'MemAvailable': 231.4, 'load1': 39.2607421875}
+  v1tm025-ex4s-10-f8-eu-s44: before the first forward 0.54 (text encode 0.37, start-picture encode 0.09) + 8 x 1.827 = 14.62, set-up 0.09 + sound decode 0.39 + video decode 1.31 (device 0.69, joining 0.01) + residue 0.02 = pipeline call 16.95; export encode on the host 1.65; whole clip 18.59 | steps sum 14.70, denoise section 14.71 | host {'MemFree': 6.6, 'MemAvailable': 230.9, 'load1': 47.31982421875}
+  two-pass less one pass: pipeline call -2.90 s (0.83 x); whole clip with export -2.68 s; target 3.7 s for the 10 s clip: one pass +13.25 s over, two-pass +10.35 s over (pipeline call)
+
+MEASURES (on the exports; method.py)
+  v1tm025-ex4s-10-f8-2p-s44: static text 3.06 leaves 4.106 still 2.402 (still share 0.145) | sharp f0 1.055 f8 1.061 f24 1.104 f120 1.238 | luma mean against the picture f0 -4.2 f8 -4.0 f24 -4.8 f120 -4.1 | fit f0 a 1.012 b -5.4 f8 a 1.008 b -4.5 f24 a 1.01 b -4.9 f120 a 1.008 b -5.3 | chroma {'0': [-1.0, 0.2], '24': [-1.2, 0.4], '120': [-2.7, 2.9]}
+  v1tm025-ex4s-10-f8-2p-s44-w: static text 3.06 leaves 4.106 still 2.402 (still share 0.145) | sharp f0 1.055 f8 1.061 f24 1.104 f120 1.238 | luma mean against the picture f0 -4.2 f8 -4.0 f24 -4.8 f120 -4.1 | fit f0 a 1.012 b -5.4 f8 a 1.008 b -4.5 f24 a 1.01 b -4.9 f120 a 1.008 b -5.3 | chroma {'0': [-1.0, 0.2], '24': [-1.2, 0.4], '120': [-2.7, 2.9]}
+  v1tm025-ex4s-10-f8-eu-s44: static text 1.127 leaves 0.689 still 1.08 (still share 0.075) | sharp f0 0.883 f8 0.829 f24 0.726 f120 0.672 | luma mean against the picture f0 -6.2 f8 -5.5 f24 -7.0 f120 -11.6 | fit f0 a 1.011 b -6.8 f8 a 1.009 b -5.9 f24 a 1.007 b -5.8 f120 a 0.997 b -5.6 | chroma {'0': [-0.3, 0.3], '24': [0.3, 0.7], '120': [-0.3, 5.4]}
+  v1tm025-ex4s-10-f8-eu-s44-w: static text 1.127 leaves 0.689 still 1.08 (still share 0.075) | sharp f0 0.883 f8 0.829 f24 0.726 f120 0.672 | luma mean against the picture f0 -6.2 f8 -5.5 f24 -7.0 f120 -11.6 | fit f0 a 1.011 b -6.8 f8 a 1.009 b -5.9 f24 a 1.007 b -5.8 f120 a 0.997 b -5.6 | chroma {'0': [-0.3, 0.3], '24': [0.3, 0.7], '120': [-0.3, 5.4]}
+
+VERDICT BY THE NUMBERS (RULE-2P.txt; the look decides conditions a and c)
+  sign text: one pass 1.127 two-pass 3.06 R 2.72 -> worse; render-to-render spread 0.000 (warm-up and timed renders the same latent: {'eu': True, '2p': True})
+  text window: Laplacian variance (frames 24 on) one pass 57.1 two-pass 154.7 ratio 2.709 | picture's window 196.3 (full range) | drift f24 to last 32.46 / 43.45 | half-size static 1.24 / 3.348 | median 1.214 / 3.336 | largest steps {'102': 19.66, '119': 2.31, '51': 2.18, '68': 1.98, '32': 1.98} / {'102': 9.55, '123': 9.17, '119': 8.87, '74': 8.78, '82': 8.52}
+  leaves window: Laplacian variance (frames 24 on) one pass 27.6 two-pass 42.6 ratio 1.543 | picture's window 47.8 (full range) | drift f24 to last 52.67 / 45.52 | half-size static 0.739 / 4.573 | median 0.57 / 4.485 | largest steps {'102': 49.47, '119': 1.33, '221': 1.21, '222': 1.09, '239': 0.96} / {'111': 11.02, '139': 10.95, '135': 10.89, '131': 10.83, '115': 10.82}
+  leaves: one pass 0.689 two-pass 4.106 ratio 5.96 -> worse (spread 0.000)
+  still pixels: one pass 1.08 two-pass 2.402 ratio 2.22
+  sharpness f0: one pass 0.883 two-pass 1.055 ratio 1.19 -> sharper
+  sharpness f8: one pass 0.829 two-pass 1.061 ratio 1.28 -> sharper
+  sharpness f24: one pass 0.726 two-pass 1.104 ratio 1.52 -> sharper
+  luma f0: mean against the picture one pass -6.2 two-pass -4.2 -> same
+  luma f8: mean against the picture one pass -5.5 two-pass -4.0 -> same
+  luma f24: mean against the picture one pass -7.0 two-pass -4.8 -> nearer the picture
+  luma f120: mean against the picture one pass -11.6 two-pass -4.1 -> nearer the picture

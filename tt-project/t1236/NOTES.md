@@ -79,3 +79,30 @@
   one pass 8 Euler 16.88 s (steps 1.91 + 7 x 1.823), one pass 6 Euler 12.93 s, two-pass 14.05 s (pass 1: 0.87 + 7 x
   0.72 at latent 32x56; upscaler 0.297; pass 2: 2.44, 1.96, 1.84; sound 0.39; decode 1.28), two-pass warm-up 57.65 s
   (cold upscaler 35.9 s). No warnings; timed clips have 0 program cache misses; warm-up and timed latents equal.
+
+## State at 08:45 PST 12-03 (run 4517): both ordered pairs measured, table written, notify queued, follow-up launched
+- Jobs 444 (ErosMax, 8 clips) and 445 (Mystic, 4 clips) completed exit 0; post steps exit 0 (08:18, 08:20 PST).
+- /home/smarton/fasth3/private/two-pass-erosmax/TABLE-2P.txt written 08:35 PST with every required line. Key rows:
+  C: two-pass 14.05 s against 12.93 s as served (6 forwards; +1.12 s), 16.88 s (8), 9.27 s (4); Mystic 14.05 against
+  16.95 s. W: sign text 0.273 against 0.455 as served, unrounded R 0.5992 (rows/unrounded.txt, unrounded1236.py):
+  "removed" by the rule's line by 0.001, R 0.614 against 8 forwards; conditions a, b, c hold on stills, crops and time
+  slices; plainly about 40% less, a residue left. D: luma two-pass -3.9/-3.3/-4.7/-4.5 against as served
+  -6.1/-5.4/-6.5/-7.4. M: Mystic luma -4.1 against -11.6 at frame 120; its sign-text read is not answered (camera moves
+  in both clips).
+- VBench at 08:25 PST: only the one-pass rows (v1t eu: subject 0.982, background 0.987, imaging 0.785; v1tm025 eu:
+  0.950, 0.950, 0.771). after1236e / after1236m still score the two-pass rows (and motion_smoothness for v1t); their
+  second lines land in rows-v1t.txt / rows-v1tm025.txt. TABLE-2P.txt's verdict line says "still being scored".
+- `ttp notify --severity normal "Two-pass: ..."` sent 08:38 PST (queued: it goes out when the run ends).
+- Follow-up (rule (vi)) launched 08:40 PST: `ttp detach chain1236f` (label v1tf, one blx04 job, 6 clips: seed2, scene2,
+  first-last, each 6-forward one pass + two-pass) and `ttp detach after1236f` (post1236f.sh, then one line in
+  tt-project/t1236/rows-v1tf.txt). rc files tt-project/state/runs/4517/{chain1236f,after1236f}.rc. Jobs used so far: 2
+  of 6 (about 8 box-minutes of 60).
+
+## Next step (a standard wake: it reads and judges)
+1. rows-v1tf.txt has a line: read /home/smarton/fasth3/private/two-pass-erosmax/rows/table-v1tf.txt (CELL1236 lines)
+   and tt-project/t1236/chain1236f.results. A failed job: quote its last 20 log lines and first error line. A cell with
+   no clip = "not run".
+2. Look per cell before any word: sheets/v1tf-<cell>-open.png, crops/v1tf-<cell>-text-frames.png, -text-slices.png
+   (rule (ii) a, b, c). Add the cells and the VBench two-pass rows (rows/vbench/*.log) to TABLE-2P.txt under FOLLOW-UP.
+3. Commit rows-*.txt, post-*.log, vb-*, chain1236f.* with tp-commit once their writers ended; `tp-commit --check`;
+   result.json `done` with the C, W, D, P, M, X lines and the cells.
