@@ -268,12 +268,15 @@ GQKV = {"on": os.environ.get("MAGI2_GQKV", "0") == "1"}
 # (slot j on SP device j // 32) from measured routing statistics (`moe_placement`), applied to the router gate columns,
 # the expert bias and the three expert weights (`CoreMultiHeadMoE.set_placement`): the same experts, routing and
 # products; only the bf16 sum of a token's expert outputs over the devices changes order (the reduce-scatter).
-# MAGI2_MOE_BALANCE=1 with MAGI2_MOE_BALANCE_FILE (a MAGI2_MOE_LOADSTATS file); "on" is read at each MoE call (the
-# pass test's A/B "balance" toggles it; each toggle permutes the weights on device, ~ seconds).
+# MAGI2_MOE_BALANCE=1; the placement from MAGI2_MOE_BALANCE_FILE: a MAGI2_MOE_LOADSTATS file (fitted at first use) or
+# a placement table (.json as moe_placement_4x8.json, shipped: fitted on the fox test prompt's 100-step statistics,
+# the default). "on" is read at each MoE call (A/B "balance" toggles it; each toggle permutes the weights on device).
+# Measured: pipeline fox prompt 0.449 -> 0.438 s per CFG step (253713, -2.3 %); pass test random input -0.7 %.
 # MAGI2_MOE_LOADSTATS=<path>: every MoE call's per-expert routed rows read to the host and saved at exit (a host read
 # per call: statistics runs only), unless the file already exists (collect once, then reuse it in later steps).
 MOE_BALANCE = {"on": os.environ.get("MAGI2_MOE_BALANCE", "0") == "1",
-               "file": os.environ.get("MAGI2_MOE_BALANCE_FILE", ""),
+               "file": os.environ.get("MAGI2_MOE_BALANCE_FILE",
+                                      os.path.join(os.path.dirname(__file__), "moe_placement_4x8.json")),
                "wcost": float(os.environ.get("MAGI2_MOE_BALANCE_WCOST", "2")),  # per routed expert, in row tiles
                "placements": None}  # fmt: skip
 _LOADSTATS_PATH = os.environ.get("MAGI2_MOE_LOADSTATS", "")
@@ -365,6 +368,15 @@ def moe_placement(loads: torch.Tensor, tp: int, sp: int, wcost: float = 2.0, ite
 def moe_placements(path: str, tp: int, sp: int, wcost: float = 2.0) -> dict[int, torch.Tensor]:
     """{layer index: slot_expert [H, E]} from a MAGI2_MOE_LOADSTATS file (calls (layer index, rows, loads [H, E])),
     cached next to it (<path>.placement_<tp>x<sp>_w<wcost>.pt)."""
+    if path.endswith(".json"):  # a placement table
+        import json
+
+        with open(path) as f:
+            doc = json.load(f)
+        if (doc["tp"], doc["sp"]) != (tp, sp):
+            logger.warning(f"MoE placement table {path} is for tp x sp {doc['tp']} x {doc['sp']}, not {tp} x {sp}")
+            return {}
+        return {int(k): torch.tensor(v, dtype=torch.long) for k, v in doc["placement"].items()}
     cache = f"{path}.placement_{tp}x{sp}_w{wcost:g}.pt"
     if os.path.exists(cache):
         return torch.load(cache)
