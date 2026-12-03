@@ -86,6 +86,28 @@ Tensor handle_zero_volume_matmul(
     return output_tensor;
 }
 
+// Torch-style batch broadcasting with a batched B: gives the lower-rank input leading size-1 dims (a view).
+std::optional<std::pair<Tensor, Tensor>> align_batch_ranks(const Tensor& input_tensor_a, const Tensor& input_tensor_b) {
+    const auto& a_shape = input_tensor_a.logical_shape();
+    const auto& b_shape = input_tensor_b.logical_shape();
+    const bool ranks_differ_with_batched_b =
+        a_shape.rank() >= 2 && b_shape.rank() >= 2 && a_shape.rank() != b_shape.rank() && is_input_batched(b_shape);
+    if (!ranks_differ_with_batched_b) {
+        return std::nullopt;
+    }
+    const auto rank = std::max(a_shape.rank(), b_shape.rank());
+    auto to_rank = [rank](const Tensor& tensor) {
+        auto with_leading_ones = [rank](const ttnn::Shape& shape) {
+            ttsl::SmallVector<uint32_t> dims(rank - shape.rank(), 1);
+            dims.insert(dims.end(), shape.cbegin(), shape.cend());
+            return ttnn::Shape(dims);
+        };
+        return ttnn::reshape(
+            tensor, with_leading_ones(tensor.logical_shape()), with_leading_ones(tensor.padded_shape()));
+    };
+    return std::make_pair(to_rank(input_tensor_a), to_rank(input_tensor_b));
+}
+
 }  // namespace detail
 
 std::optional<UnaryWithParam> get_fused_activation(const std::optional<const Activation>& activation) {
@@ -273,8 +295,9 @@ static ttnn::Tensor bound_matmul(
             };
             const bool move_a = lacks_2d_shard_spec(input_tensor_a);
             const Tensor a = move_a ? to_dram(input_tensor_a) : input_tensor_a;
-            const bool move_b = lacks_2d_shard_spec(input_tensor_b) &&
-                                !auto_config_reads_nd_dram_b(a, input_tensor_b, bias, parameters, optional_output_tensor);
+            const bool move_b =
+                lacks_2d_shard_spec(input_tensor_b) &&
+                !auto_config_reads_nd_dram_b(a, input_tensor_b, bias, parameters, optional_output_tensor);
             if (move_a || move_b) {
                 return bound_matmul(
                     a, move_b ? to_dram(input_tensor_b) : input_tensor_b, bias, parameters, optional_output_tensor);
@@ -300,6 +323,10 @@ static ttnn::Tensor bound_matmul(
             parameters.transpose_a,
             parameters.transpose_b,
             bias);
+    }
+
+    if (auto aligned = detail::align_batch_ranks(input_tensor_a, input_tensor_b)) {
+        return bound_matmul(aligned->first, aligned->second, bias, parameters, optional_output_tensor);
     }
 
     //----------------------------------------------------------------------------------------------
@@ -370,12 +397,29 @@ static ttnn::Tensor bound_matmul(
         }
     }
 
-    // With a user core grid the activation is fused into the kernel, which would apply it before a
-    // post-processed bias. In that case keep it out of the kernel and apply it after the bias instead.
-    std::optional<UnaryWithParam> trailing_activation;
+    // A fused activation runs in the kernel, before a post-processed bias. With a post-processed bias, take
+    // the program config's fused_activation out of the kernel and apply it after the bias, followed by the
+    // activation argument, which a user core grid would also fuse.
+    std::vector<unary::EltwiseUnaryWithParam> trailing_activations;
+    if (post_process_bias && parameters.program_config.has_value()) {
+        MatmulProgramConfig program_config = parameters.program_config.value();
+        std::visit(
+            [&](auto& config) {
+                if constexpr (requires { config.fused_activation; }) {
+                    if (config.fused_activation.has_value()) {
+                        trailing_activations.push_back(
+                            utilities::with_fused_activation_defaults(config.fused_activation.value()));
+                        config.fused_activation = std::nullopt;
+                    }
+                }
+            },
+            program_config);
+        parameters.program_config = program_config;
+    }
     if (parameters.user_fused_activation.has_value() &&
         (!parameters.user_core_coord.has_value() || post_process_bias)) {
-        trailing_activation = parameters.user_fused_activation;
+        trailing_activations.push_back(
+            utilities::with_fused_activation_defaults(parameters.user_fused_activation.value()));
         parameters.user_fused_activation = std::nullopt;
     }
 
@@ -421,13 +465,33 @@ static ttnn::Tensor bound_matmul(
 
     // Apply bias as post-processing if needed
     if (post_process_bias) {
+        // binary_ng broadcasts only up to rank 6, so for an unbatched bias the batch dims are folded into one.
+        auto fold_batch = [](const Tensor& tensor) {
+            const auto& logical = tensor.logical_shape();
+            const auto& padded = tensor.padded_shape();
+            const uint32_t batch = logical.volume() / (logical[-2] * logical[-1]);
+            return ttnn::reshape(
+                tensor, ttnn::Shape({batch, logical[-2], logical[-1]}), ttnn::Shape({batch, padded[-2], padded[-1]}));
+        };
+        const bool fold = output_tensor.logical_shape().rank() > 6 && !detail::is_input_batched(bias->logical_shape());
+        std::optional<Tensor> add_output_tensor = optional_output_tensor;
+        Tensor add_bias = bias.value();
+        if (fold) {
+            output_tensor = fold_batch(output_tensor);
+            if (add_output_tensor.has_value()) {
+                add_output_tensor = fold_batch(*add_output_tensor);
+            }
+            if (add_bias.logical_shape().rank() > 2) {
+                add_bias = fold_batch(add_bias);
+            }
+        }
         output_tensor = ttnn::add(
             output_tensor,
-            bias.value(),
+            add_bias,
             /*output_dtype=*/std::nullopt,
             optional_output_tensor.has_value() ? optional_output_tensor->memory_config()
                                                : output_tensor.memory_config(),
-            optional_output_tensor);
+            add_output_tensor);
     }
 
     const auto& matmul_shape = utilities::compute_matmul_output_shape(
@@ -450,9 +514,10 @@ static ttnn::Tensor bound_matmul(
         output_tensor = ttnn::reshape(output_tensor, result_shape);
     }
 
-    if (trailing_activation.has_value()) {
-        output_tensor = ttnn::unary_chain(
-            output_tensor, {trailing_activation.value()}, output_tensor.memory_config(), optional_output_tensor);
+    // One op each: some activations run in a dedicated kernel and cannot share a unary chain.
+    for (const auto& activation : trailing_activations) {
+        output_tensor =
+            ttnn::unary_chain(output_tensor, {activation}, output_tensor.memory_config(), optional_output_tensor);
     }
 
     return output_tensor;

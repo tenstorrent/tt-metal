@@ -14,14 +14,14 @@
 #include <unordered_map>
 #include <vector>
 
-#include "allocator.hpp"
+#include "tt-metalium/mesh/allocator.hpp"
 #include "impl/allocator/persistent_l1_arena.hpp"
-#include <tt-metalium/hal_types.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
 #include "llrt/hal_types.hpp"
-#include "sub_device.hpp"
-#include "sub_device_types.hpp"
+#include "tt-metalium/mesh/sub_device.hpp"
+#include "tt-metalium/mesh/sub_device_types.hpp"
 #include <impl/context/context_types.hpp>
-#include <tt-metalium/mesh_trace_id.hpp>
+#include <tt-metalium/vocabulary/mesh_trace_id.hpp>
 
 namespace tt::tt_metal::distributed {
 struct MeshTraceBuffer;
@@ -73,6 +73,10 @@ public:
     const std::vector<SubDeviceId>& get_sub_device_stall_group() const;
     void set_sub_device_stall_group(ttsl::Span<const SubDeviceId> sub_device_ids);
     void reset_sub_device_stall_group();
+
+    // Replaces the default manager's full-grid sub-devices after the device's compute grid changes, which manual
+    // fast dispatch does when it claims or releases the dispatch cores. The global allocator is left as is.
+    void reset_full_grid_sub_devices(ttsl::Span<const SubDevice> sub_devices);
 
 private:
     void validate_sub_devices() const;

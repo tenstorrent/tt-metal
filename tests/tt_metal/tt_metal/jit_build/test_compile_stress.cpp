@@ -14,9 +14,15 @@
 // to this client via TT_METAL_COMPILE_STRESS_SEED), letting the multi-client
 // harness dial in workload overlap between clients.
 //
-// Mock-mode only: the fixture calls experimental::configure_mock_mode and the
+// Mock mode (default): the fixture calls experimental::configure_mock_mode and the
 // test asserts the cluster target is Mock, so multiple clients can run on one
-// host without contending on UMD driver locks.
+// host without contending on UMD driver locks. TT_METAL_COMPILE_STRESS_MOCK=0
+// compiles against the attached device instead.
+//
+// Wormhole/Blackhole keep using the legacy host API because that path feeds the
+// per-arch timing goldens (jit_build suite in tests/perf/suites.yaml,
+// goldens/jit_build.json). Quasar rejects the legacy kernel API, so it builds
+// each program from a Metal 2.0 ProgramSpec instead.
 //
 // Configuration (env vars):
 //   TT_METAL_COMPILE_STRESS_NUM_KERNELS     total kernels                 (default 1000)
@@ -30,6 +36,8 @@
 //                                             across clients              (default 0)
 //   TT_METAL_COMPILE_STRESS_CLIENT_ID       informational client tag      (default 0)
 //   TT_METAL_COMPILE_STRESS_OUTPUT          if set, path for JSON result
+//   TT_PERF_OUTPUT                          if set, path for the tests/perf
+//                                             contract result (compile_ms)
 //   TT_METAL_COMPILE_STRESS_T_ZERO_NS       harness-internal rendezvous;
 //                                             unix-epoch ns to sleep until
 //                                             after warmup                (default unset)
@@ -60,14 +68,18 @@
 #include <fmt/format.h>
 #include <tt_stl/span.hpp>
 
-#include <tt-metalium/circular_buffer_config.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
 #include <tt-metalium/experimental/mock_device/mock_device.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include "impl/metal2_host_api/program_spec/program_spec_internal.hpp"
 #include "impl/program/program_impl.hpp"
 #include "common/env_lib.hpp"
 #include "common/tt_backend_api_types.hpp"
 #include "impl/context/metal_context.hpp"
+#include "perf/perf_contract.hpp"
 
 using namespace tt;
 using namespace tt::tt_metal;
@@ -161,6 +173,74 @@ Program create_compute_program(
     return program;
 }
 
+// Gen2 DFBs require a producer and consumer per node, so a shared reader/writer pair feeds and
+// drains them. Uses BuildProgramFromSpec (no eager compile) so the timed section still compiles
+// in parallel.
+Program create_quasar_compile_stress_program(
+    distributed::MeshDevice& mesh_device,
+    const std::string& program_name,
+    uint32_t grid_x,
+    uint32_t grid_y,
+    ttsl::Span<const std::array<uint32_t, 2>> compile_args_slice) {
+    const DFBSpecName in_dfb{"stress_in_dfb"};
+    const DFBSpecName out_dfb{"stress_out_dfb"};
+    const KernelSpecName reader{"stress_reader"};
+    const KernelSpecName writer{"stress_writer"};
+    const std::string dm_kernel_dir = "tests/tt_metal/tt_metal/test_kernels/dataflow/unit_tests/dram/";
+    const std::string compute_kernel = "tests/tt_metal/tt_metal/test_kernels/compute/eltwise_copy_2_0.cpp";
+    constexpr tt::DataFormat data_format = tt::DataFormat::Float16_b;
+    const uint32_t entry_size = tt::tile_size(data_format);
+
+    ProgramSpec spec{.name = program_name};
+    for (const DFBSpecName& dfb : {in_dfb, out_dfb}) {
+        spec.dataflow_buffers.push_back({
+            .unique_id = dfb,
+            .entry_size = entry_size,
+            .num_entries = 2,
+            .data_format_metadata = data_format,
+        });
+    }
+    spec.kernels.push_back({
+        .unique_id = reader,
+        .source = dm_kernel_dir + "direct_reader_unary_2_0.cpp",
+        .dfb_bindings = {ProducerOf(in_dfb, "out")},
+        .runtime_arg_schema = {.runtime_arg_names = {"src_addr", "src_bank_id", "num_tiles", "dram_page_stride"}},
+        .hw_config = DataMovementHardwareConfig{},
+    });
+    spec.kernels.push_back({
+        .unique_id = writer,
+        .source = dm_kernel_dir + "direct_writer_unary_2_0.cpp",
+        .dfb_bindings = {ConsumerOf(out_dfb, "in")},
+        .runtime_arg_schema = {.runtime_arg_names = {"dst_addr", "dst_bank_id", "num_tiles", "dram_page_stride"}},
+        .hw_config = DataMovementHardwareConfig{},
+    });
+
+    size_t k = 0;
+    for (uint32_t y = 0; y < grid_y && k < compile_args_slice.size(); y++) {
+        for (uint32_t x = 0; x < grid_x && k < compile_args_slice.size(); x++) {
+            const auto& args = compile_args_slice[k];
+            const KernelSpecName compute{fmt::format("stress_compute_{}", k)};
+            KernelSpec compute_spec{
+                .unique_id = compute,
+                .source = compute_kernel,
+                .dfb_bindings = {ConsumerOf(in_dfb, "in"), ProducerOf(out_dfb, "out")},
+                .compile_time_args = {{"per_core_tile_cnt", 1u}},
+                .hw_config = ComputeHardwareConfig{},
+            };
+            compute_spec.advanced_options.compile_time_varargs = {args[0], args[1]};
+            spec.kernels.push_back(std::move(compute_spec));
+            spec.work_units.push_back({
+                .name = fmt::format("stress_wu_{}", k),
+                .kernels = {reader, writer, compute},
+                .target_nodes = NodeCoord(x, y),
+            });
+            k++;
+        }
+    }
+
+    return BuildProgramFromSpec(mesh_device, distributed::MeshCoordinateRange(mesh_device.shape()), spec);
+}
+
 struct StressResult {
     uint32_t client_id;
     uint32_t private_seed;
@@ -229,6 +309,12 @@ TEST_F(CompileStressFixture, DISABLED_TensixCompileStress) {
             "CompileStressFixture expects mock device; got target_type={}.",
             target_device_type_to_string(target));
     } else {
+        // Program::compile skips the JIT on Emule, so it would time nothing.
+        TT_FATAL(
+            target == tt::TargetDevice::Silicon || target == tt::TargetDevice::Simulator,
+            "CompileStressFixture real mode needs a silicon or simulator target; got target_type={}. "
+            "Use TT_METAL_COMPILE_STRESS_MOCK=1 for a mock run.",
+            target_device_type_to_string(target));
         // Real mode compiles for the attached device (TT_METAL_COMPILE_STRESS_ARCH
         // does not steer CompileProgram), so a runner/arch mismatch would gate
         // e.g. Wormhole kernels against the Blackhole golden. Fail fast instead.
@@ -295,9 +381,17 @@ TEST_F(CompileStressFixture, DISABLED_TensixCompileStress) {
     const std::string kernel_path = "tests/tt_metal/tt_metal/test_kernels/compute/eltwise_copy_3m.cpp";
     CoreRange all_cores(CoreCoord(0, 0), CoreCoord(grid_x - 1, grid_y - 1));
 
+    const bool is_quasar = device->arch() == tt::ARCH::QUASAR;
+
     // Warmup initialises JIT infrastructure and the remote-server connection.
     // UINT32_MAX as the id keeps this kernel's hash out of the production set.
-    {
+    if (is_quasar) {
+        // Use the same helper as the timed programs so the shared reader/writer builds are cached beforehand.
+        const std::array<uint32_t, 2> warmup_args{UINT32_MAX, private_seed};
+        Program warmup = create_quasar_compile_stress_program(
+            *device, "compile_stress_warmup", 1, 1, ttsl::Span<const std::array<uint32_t, 2>>(&warmup_args, 1));
+        warmup.impl().compile(device);
+    } else {
         Program warmup = CreateProgram(*device);
         CircularBufferConfig cb0 =
             CircularBufferConfig(8 * single_tile_size, {{tt::CBIndex::c_0, tt::DataFormat::Float16_b}})
@@ -319,8 +413,13 @@ TEST_F(CompileStressFixture, DISABLED_TensixCompileStress) {
         uint32_t id_end = std::min(id_begin + cores_per_program, target_num_kernels);
         auto slice =
             ttsl::Span<const std::array<uint32_t, 2>>(compile_args_per_kernel.data() + id_begin, id_end - id_begin);
-        programs.push_back(
-            create_compute_program(*device, all_cores, single_tile_size, kernel_path, grid_x, grid_y, slice));
+        if (is_quasar) {
+            programs.push_back(create_quasar_compile_stress_program(
+                *device, fmt::format("compile_stress_{}", p), grid_x, grid_y, slice));
+        } else {
+            programs.push_back(
+                create_compute_program(*device, all_cores, single_tile_size, kernel_path, grid_x, grid_y, slice));
+        }
     }
 
     // T_ZERO rendezvous: harness sets a wall-clock target so all clients enter
@@ -385,6 +484,14 @@ TEST_F(CompileStressFixture, DISABLED_TensixCompileStress) {
         };
         write_result_json(output_path, result);
         log_info(LogTest, "Wrote stress result JSON to {}", output_path);
+    }
+
+    const std::string perf_output_path = tt::parse_env<std::string>("TT_PERF_OUTPUT", "");
+    if (!perf_output_path.empty()) {
+        tt::perf::write_result(
+            perf_output_path,
+            {{"compile_ms", {"ms", tt::perf::Better::Lower, tt::perf::Aggregate::Min}}},
+            {{fmt::format("compile/num_kernels:{}", target_num_kernels), {{"compile_ms", total_elapsed_ms}}}});
     }
 
     ASSERT_EQ(static_cast<uint32_t>(programs.size()), num_programs);

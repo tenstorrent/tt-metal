@@ -5,15 +5,16 @@
 #include "topk_large_indices_program_factory.hpp"
 #include "kernels/topk_large_indices_runtime_args.hpp"
 
-#include <tt-metalium/base_types.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/workload/specification/compute_modes.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/utils/math.hpp>
 
 #include <optional>
 #include <tuple>
+#include <vector>
 
 namespace ttnn::operations::experimental::topk_large_indices::program {
 
@@ -56,9 +57,14 @@ RuntimeShapeArgs get_runtime_shape_args(const Tensor& input, std::optional<uint3
         .input_row_bytes = n * input.element_size()};
 }
 
-tt::tt_metal::TensorAccessorArgs interleaved_accessor_args(const Tensor& tensor) {
-    return tensor.buffer()->is_dram() ? tt::tt_metal::TensorAccessorArgs::create_dram_interleaved()
-                                      : tt::tt_metal::TensorAccessorArgs::create_l1_interleaved();
+// Appends `tensor`'s accessor compile-time args. The page size goes to a runtime arg (RuntimePageSize), keeping it out
+// of the kernel binary, so one build serves every row width. That runtime arg is never set: the kernels pass page
+// sizes to their accessors explicitly and never read it.
+void append_accessor_args(std::vector<uint32_t>& compile_time_args, const Tensor& tensor) {
+    const auto args =
+        tt::tt_metal::TensorAccessorArgs(tensor.mesh_tensor(), tensor_accessor::ArgConfig::RuntimePageSize)
+            .get_compile_time_args();
+    compile_time_args.insert(compile_time_args.end(), args.begin(), args.end());
 }
 
 uint32_t rows_for_core(
@@ -87,8 +93,11 @@ void set_runtime_args(
     reader_args[topk_common_args::input_row_bytes] = runtime_args.input_row_bytes;
     tt::tt_metal::GetCommonRuntimeArgs(program, shared.compute_kernel_id)[topk_common_args::compute_search_length] =
         runtime_args.search_len;
-    // The row assignment depends on the row count and, through the column split, on the searched chunk count.
-    const uint32_t num_chunks = tt::div_up(runtime_args.search_len, shared.llk_k);
+    // The row assignment depends on the row count and, through the column split, on the chunk count. It uses the
+    // physical width, as in metadata mode: the kernels bound each row (or half row) by search_len on the device, so
+    // a new valid_length changes only the common args above, not every core's.
+    const uint32_t input_width = input.logical_shape()[-1];
+    const uint32_t num_chunks = tt::div_up(input_width, shared.llk_k);
     if (shared.num_rows == runtime_args.num_rows && shared.num_chunks == num_chunks) {
         return;
     }
@@ -358,17 +367,17 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
     }
 
     std::vector<uint32_t> reader_compile_args = {cb_in, input_chunk_bytes, input_tile_bytes, tiles_per_sequence};
-    interleaved_accessor_args(input).append_to(reader_compile_args);
+    append_accessor_args(reader_compile_args, input);
     // Keep this block fixed-width so the kernel can use direct compile-argument offsets. The scalar path's
     // placeholders and duplicate input accessor are compiled out.
     reader_compile_args.push_back(has_meta ? 1u : 0u);
     reader_compile_args.push_back(has_meta ? cb_meta : 0u);
     reader_compile_args.push_back(has_meta ? operation_attributes.valid_length_offset : 0u);
-    interleaved_accessor_args(has_meta ? *tensor_args.valid_length_tensor : input).append_to(reader_compile_args);
+    append_accessor_args(reader_compile_args, has_meta ? *tensor_args.valid_length_tensor : input);
     // Real-token-end block: accessor only (placeholder when absent). No presence flag -- metadata mode is
     // one flag now, and the kernel reads presence from the common arg's VALUE (0 = uncapped).
     const bool has_vend = tensor_args.has_valid_end_metadata();
-    interleaved_accessor_args(has_vend ? *tensor_args.valid_end_tensor : input).append_to(reader_compile_args);
+    append_accessor_args(reader_compile_args, has_vend ? *tensor_args.valid_end_tensor : input);
 
     // The reader streams the input rows from DRAM, the heavy traffic; the writer emits k indices per row and
     // the row-split survivor hand-off, so it takes whichever NoC the reader leaves free.
@@ -436,7 +445,7 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
         source_slices_per_row,
         output_slices_per_row,
         indices_slice_bytes};
-    interleaved_accessor_args(indices).append_to(writer_compile_args);
+    append_accessor_args(writer_compile_args, indices);
     writer_compile_args.push_back(cb_landing);
     writer_compile_args.push_back(cb_send);
     writer_compile_args.push_back(credit_semaphore_id);

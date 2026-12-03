@@ -8,7 +8,7 @@ compare_test_and_perf.py --cross-arch lines the reports up axis by axis. Rows pa
 where both architectures accept the config; the rest stay one-sided:
 
 - Blackhole only: the Bfp8_b formats.
-- Quasar only: the 1x32 and 16x16 tiles, and MxFp4.
+- Quasar only: MxFp4.
 """
 
 from .format_config import DataFormat, InputOutputFormat
@@ -33,8 +33,9 @@ WHBH_EXTENSION_FORMATS = SHARED_EXTENSION_FORMATS + [
     InputOutputFormat(DataFormat.Bfp8_b, DataFormat.Bfp8_b),
     InputOutputFormat(DataFormat.Float16_b, DataFormat.Bfp8_b),
 ]
-# Quasar picks its tile shapes per format in reduce_tile_dimensions (32x16 included).
-WHBH_EXTENSION_TILE_DIMENSIONS = [(32, 16)]
+# The WH/BH functional test already runs these tiles, and Quasar sweeps them too, so
+# the perf rows pair.
+WHBH_EXTENSION_TILE_DIMENSIONS = [(32, 16), (16, 16), (1, 32)]
 EXTENSION_POOL_TYPES = [ReducePool.Average]
 
 PERF_POOL_TYPES = CORE_POOL_TYPES + EXTENSION_POOL_TYPES
@@ -91,6 +92,6 @@ def perf_math_fidelities(pool_type, valid_fidelities=None):
     ]
 
 
-def perf_input_dimensions(tile_dimensions, tile_count=PERF_TILE_COUNT):
-    """Stack ``tile_count`` tiles vertically so every tile shape runs the same tile count."""
-    return [tile_dimensions[0] * tile_count, tile_dimensions[1]]
+def perf_input_dimensions(tile_dimensions, tile_cnt=PERF_TILE_COUNT):
+    """Stack ``tile_cnt`` tiles vertically so every tile shape runs the same tile count."""
+    return [tile_dimensions[0] * tile_cnt, tile_dimensions[1]]
