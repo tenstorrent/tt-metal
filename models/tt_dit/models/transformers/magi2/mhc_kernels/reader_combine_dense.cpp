@@ -112,7 +112,11 @@ void kernel_main() {
             rank[e] = pre[e] + ltrow[e];
         }
         uint32_t npairs = 0;
+#if CDIAG & 1  // diagnostic: no scan (no routed rows)
+        for (uint32_t i = 0; i < 0; ++i) {
+#else
         for (uint32_t i = 0; i < 32; ++i) {
+#endif
             const uint32_t* row = tile + (i >> 4) * 512 + (i & 15) * 16;
             uint32_t n = 0;
             for (uint32_t e = 0; e < 32; ++e) {

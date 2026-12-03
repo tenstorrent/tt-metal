@@ -46,7 +46,8 @@ CFG = {
     "wauto": int(os.environ.get("MAGI2_EXPK_WAUTO", "0")),
     "gallop": int(os.environ.get("MAGI2_EXPK_GALLOP", "0")),  # 1: the deal's budget search gallops up from its bound
     "cpipe": int(os.environ.get("MAGI2_EXPK_CPIPE", "0")),  # 1: combine_idx with the pipelined reader (same values)
-    "cdense": int(os.environ.get("MAGI2_EXPK_CDENSE", "0")),  # 1: combine_idx as W @ (densely packed routed rows)  # 1: the deal's neighbour cores spread over the grid
+    "cdense": int(os.environ.get("MAGI2_EXPK_CDENSE", "0")),  # 1: combine_idx as W @ (densely packed routed rows)
+    "cdiag": 0,  # diagnostics of the dense combine only (wrong results): bit 1 no scan, 2 no math, 4 no writes  # 1: the deal's neighbour cores spread over the grid
     "wbuf": int(os.environ.get("MAGI2_EXPK_WBUF", "2")),  # weight blocks buffered (reader prefetch depth)  # 1: matmuls as one math MOP per reuse row (bit-identical)
     "noact": 0,  # diagnostic only: 1 skips the activation (wrong results), to time the SFPU's share
     # diagnostics only (wrong results): bit 1 no weight reads, 2 no matmuls / activation, 4 plan only (no units)
@@ -312,7 +313,8 @@ def combine_idx(y: ttnn.Tensor, wl: ttnn.Tensor, tables, slots: int) -> ttnn.Ten
     pipe = cfg()["cpipe"]
     dense = cfg()["cdense"]
     pipe = pipe or dense
-    key = ("combine_idx", id(device), y.shape[0], d, hl, n, p, slots, pipe, dense, _layouts(io))
+    cdiag = cfg()["cdiag"] if dense else 0
+    key = ("combine_idx", id(device), y.shape[0], d, hl, n, p, slots, pipe, dense, cdiag, _layouts(io))
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
@@ -324,6 +326,7 @@ def combine_idx(y: ttnn.Tensor, wl: ttnn.Tensor, tables, slots: int) -> ttnn.Ten
         compute_src = "compute_combine.cpp"
         if dense:  # routed rows packed densely, out = W @ Y (reader_combine_dense.cpp)
             reader_src, compute_src = "reader_combine_dense.cpp", "compute_combine_dense.cpp"
+            defines += [("CDIAG", str(cdiag))]  # diagnostics only (wrong results): 1 no scan, 2 no math, 4 no writes
         xrm_pages = (2 if pipe else 1) * slots * dt  # pipelined: the reader runs a token tile ahead
 
         def cb(index, pages, dtype, page):
