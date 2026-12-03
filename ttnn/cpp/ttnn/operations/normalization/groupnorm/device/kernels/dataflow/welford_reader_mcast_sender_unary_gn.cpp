@@ -49,6 +49,8 @@ void kernel_main() {
     const std::uint32_t pad_row_valid_rows = get_common_arg_val<std::uint32_t>(gn_size_args::PAD_ROW_VALID_ROWS);
     const float pad_stats_scale =
         __builtin_bit_cast(float, get_common_arg_val<std::uint32_t>(gn_size_args::PAD_STATS_SCALE));
+    const float mesh_pad_stats_scale =
+        __builtin_bit_cast(float, get_common_arg_val<std::uint32_t>(gn_size_args::MESH_PAD_STATS_SCALE));
 #else
     constexpr std::uint32_t num_mcast_cores = get_named_compile_time_arg_val("num_cores_per_mcast_group");
     constexpr std::uint32_t per_core_M = get_named_compile_time_arg_val("per_core_M");
@@ -456,6 +458,13 @@ void kernel_main() {
             if (pad_row_valid_rows < tile_height) {
                 global_result = unpad_welford_stats(global_result, pad_stats_scale);
             }
+#ifndef GN_DISTRIBUTED_AG
+            // Without a cross-device merge, these are already the group's
+            // statistics over the mesh.
+            if (mesh_pad_stats_scale > 1.0f) {
+                global_result = unpad_welford_stats(global_result, mesh_pad_stats_scale);
+            }
+#endif
 #else
             auto global_result =
                 combine_welford_stats<num_mcast_cores, num_channels_per_group * num_rows_per_group, global_stride>(
@@ -605,7 +614,21 @@ void kernel_main() {
 #endif
         auto out_ptr = global_base_ptr;
         for (uint32_t m = 0; m < num_groups; ++m) {
-#ifdef GN_RUNTIME_SIZE_ARGS
+#if defined(GN_RUNTIME_SIZE_ARGS) && !defined(GN_DISTRIBUTED_AG_2D)
+            // The last merge: the statistics now cover the whole mesh. The
+            // correction takes them before they are rounded to bfloat16.
+            WelfordStats<std::uint16_t> merged;
+            {
+                const auto merged_fp32 = combine_welford_stats_fp32<stick_stride_u16>(
+                    gathered_u16 + m * 2, gathered_u16 + m * 2 + 1, ring_size, count_per_device);
+                merged = mesh_pad_stats_scale > 1.0f
+                             ? unpad_welford_stats(merged_fp32, mesh_pad_stats_scale)
+                             : make_welford_stats<std::uint16_t>(
+                                   fp32_to_bf16_truncate(merged_fp32.mean),
+                                   fp32_to_bf16_truncate(merged_fp32.variance),
+                                   merged_fp32.count);
+            }
+#elif defined(GN_RUNTIME_SIZE_ARGS)
             auto merged = combine_welford_stats<stick_stride_u16>(
                 gathered_u16 + m * 2, gathered_u16 + m * 2 + 1, ring_size, count_per_device);
 #else
@@ -666,11 +689,19 @@ void kernel_main() {
         auto second_gathered_u16 = reinterpret_cast<volatile uint16_t*>(second_gbase);
         out_ptr = global_base_ptr;
         for (uint32_t m = 0; m < num_groups; ++m) {
-            auto merged = combine_welford_stats<stick_stride_u16>(
+            // The last merge: the statistics now cover the whole mesh. The
+            // correction takes them before they are rounded to bfloat16.
+            const auto merged_fp32 = combine_welford_stats_fp32<stick_stride_u16>(
                 second_gathered_u16 + m * 2,
                 second_gathered_u16 + m * 2 + 1,
                 second_ring_size,
                 count_per_device * ring_size);
+            const auto merged = mesh_pad_stats_scale > 1.0f
+                                    ? unpad_welford_stats(merged_fp32, mesh_pad_stats_scale)
+                                    : make_welford_stats<std::uint16_t>(
+                                          fp32_to_bf16_truncate(merged_fp32.mean),
+                                          fp32_to_bf16_truncate(merged_fp32.variance),
+                                          merged_fp32.count);
             auto p_out_means = reinterpret_cast<volatile uint16_t*>(out_ptr);
             auto p_out_vars = reinterpret_cast<volatile uint16_t*>(out_ptr + single_tile_size_bytes);
             p_out_means[0] = merged.mean;
