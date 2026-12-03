@@ -37,6 +37,18 @@ RemoteCompileCoordinator::RemoteCompileCoordinator(
     TT_FATAL(!endpoints_.empty(), "RemoteCompileCoordinator requires at least one endpoint");
 }
 
+RemoteCompileCoordinator::RemoteCompileCoordinator(
+    std::vector<std::string> endpoints, uint64_t build_key, std::vector<FirmwareSource> firmware) :
+    endpoints_(std::move(endpoints)),
+    context_id_(DEFAULT_CONTEXT_ID),
+    device_build_id_(0),
+    build_key_(build_key),
+    firmware_(std::move(firmware)),
+    sessions_(endpoints_.size()),
+    pending_by_endpoint_(endpoints_.size()) {
+    TT_FATAL(!endpoints_.empty(), "RemoteCompileCoordinator requires at least one endpoint");
+}
+
 RemoteCompileCoordinator::~RemoteCompileCoordinator() = default;
 
 void RemoteCompileCoordinator::submit(
@@ -83,7 +95,9 @@ void RemoteCompileCoordinator::submit(
 }
 
 void RemoteCompileCoordinator::finish() {
-    // Phase 1: Collect responses per endpoint, write ELFs and markers, fulfill dedup promises.
+    // Phase 1: Collect responses per endpoint, write ELFs and markers, fulfill dedup promises. Every endpoint is
+    // collected before the first error is rethrown: a promise left unfulfilled would stay in the dedup cache.
+    std::exception_ptr first_error;
     for (std::size_t ep_idx = 0; ep_idx < pending_by_endpoint_.size(); ++ep_idx) {
         auto& pending = pending_by_endpoint_[ep_idx];
         if (pending.empty()) {
@@ -136,8 +150,13 @@ void RemoteCompileCoordinator::finish() {
                     pend.dedup_promise->set_exception(ex);
                 }
             }
-            throw;
+            if (!first_error) {
+                first_error = ex;
+            }
         }
+    }
+    if (first_error) {
+        std::rethrow_exception(first_error);
     }
 
     // Phase 2: Wait for any dedup'd kernels fulfilled by other coordinator instances.
@@ -162,21 +181,31 @@ const jit_server::UploadFirmwareRequest& RemoteCompileCoordinator::get_firmware_
     std::lock_guard lock(s_fw_gate_mutex_);
     auto it = s_fw_cache_.find(build_key_);
     if (it == s_fw_cache_.end()) {
-        const auto& dev_env =
-            MetalContext::instance(context_id_).build_env_manager().get_device_build_env(device_build_id_);
+        std::vector<FirmwareSource> sources;
+        if (firmware_) {
+            sources = *firmware_;
+        } else {
+            const auto& dev_env =
+                MetalContext::instance(context_id_).build_env_manager().get_device_build_env(device_build_id_);
+            for (const auto& fw_state : dev_env.firmware_build_states) {
+                sources.push_back(
+                    {.target_name = fw_state.get_target_name(),
+                     .path = fw_state.get_weakened_firmware_name(),
+                     .is_kernel_object = fw_state.get_firmware_is_kernel_object()});
+            }
+        }
 
         jit_server::UploadFirmwareRequest req;
         req.build_key = build_key_;
-        for (const auto& fw_state : dev_env.firmware_build_states) {
-            const auto& fw_path = fw_state.get_weakened_firmware_name();
-            if (!fs::exists(fw_path)) {
+        for (const auto& source : sources) {
+            if (!fs::exists(source.path)) {
                 continue;
             }
             jit_server::FirmwareArtifact artifact;
-            artifact.target_name = fw_state.get_target_name();
-            artifact.file_name = fs::path(fw_path).filename().string();
-            artifact.is_kernel_object = fw_state.get_firmware_is_kernel_object();
-            artifact.data = tt::jit_build::utils::read_file_bytes(fw_path);
+            artifact.target_name = source.target_name;
+            artifact.file_name = fs::path(source.path).filename().string();
+            artifact.is_kernel_object = source.is_kernel_object;
+            artifact.data = tt::jit_build::utils::read_file_bytes(source.path);
             req.artifacts.push_back(std::move(artifact));
         }
         it = s_fw_cache_.emplace(build_key_, std::move(req)).first;

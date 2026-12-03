@@ -10,6 +10,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -44,6 +45,16 @@ class RemoteCompileCoordinator {
 public:
     RemoteCompileCoordinator(
         std::vector<std::string> endpoints, ContextId context_id, ChipId device_build_id, uint64_t build_key);
+    // One firmware artifact the kernels of a build key link against, as the server needs it.
+    struct FirmwareSource {
+        std::string target_name;
+        std::string path;  // the weakened firmware file on this host
+        bool is_kernel_object = false;
+    };
+    // A coordinator that looks nothing up: the firmware artifacts of `build_key` are named by the caller. For kernel
+    // builds queued by a dry run, which may run when the device, its build environment or its context are gone.
+    RemoteCompileCoordinator(
+        std::vector<std::string> endpoints, uint64_t build_key, std::vector<FirmwareSource> firmware);
     ~RemoteCompileCoordinator();
 
     RemoteCompileCoordinator(const RemoteCompileCoordinator&) = delete;
@@ -70,6 +81,8 @@ private:
     ContextId context_id_;
     ChipId device_build_id_;
     uint64_t build_key_;
+    // When set, the firmware request is made from these and context_id_ / device_build_id_ are not read.
+    std::optional<std::vector<FirmwareSource>> firmware_;
 
     // -- Per-batch state (between submit/finish) --
     // submit() is called sequentially from the program compile loop;
