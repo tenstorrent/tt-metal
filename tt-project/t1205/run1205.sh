@@ -52,6 +52,7 @@ export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3 MINIMAX_H3_DYNAMIC_
 # the arm's switches by label suffix (after lx): h = as served for adapter modes (sulphur ltx_server/h3.py OFF_ENV)
 case $LABEL in
 lxh*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 T1205_SET=MINIMAX_H3_LOWRES_STEPS,H3_SOL_ATTN ;;
+lxb*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 MINIMAX_H3_AGMM_MODE=balanced T1205_SET=MINIMAX_H3_LOWRES_STEPS,H3_SOL_ATTN,MINIMAX_H3_AGMM_MODE ;;  # as served, with tt-metal main's all-gather matmul mode
 lxd*) export T1205_SET= ;;  # the tree's defaults, no switch
 *) echo "T1205_INPUT unknown label $LABEL"; exit 2 ;;
 esac

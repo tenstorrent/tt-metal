@@ -161,10 +161,18 @@ def _try(read):
 
 def clip_of(token):
     """ex4s-n<frames>-f<forwards>-a-s<seed>: arm a only (tree defaults, no switch set); 124 frames or 10 s (243)."""
-    m = re.fullmatch(r"ex4s-n(\d+)-f(\d+)-([ae])-s(\d+)", token)
+    # a label lxhv (remedy candidates, head as served, one load) may add -lcm (the LCM sampler for this clip), -v<shift x 10>
+    # (another video shift for this clip) and 8 forwards
+    m = re.fullmatch(r"ex4s-n(\d+)-f(\d+)-([ae])-s(\d+)(?:-(lcm))?(?:-v(\d+))?", token)
     assert m, f"plan token {token!r}"
     frames, forwards, mode, seed = int(m.group(1)), int(m.group(2)), m.group(3), int(m.group(4))
+    variant = {"sampler": m.group(5), "video_shift": int(m.group(6)) / 10.0 if m.group(6) else None}
     assert frames in FRAMES and policy.get_num_frames(FRAMES[frames]) == frames, f"token {token}: {frames} frames is not a clip of {FRAMES}"
+    if LABEL.startswith("lxhv"):
+        assert forwards in (4, 8), f"token {token}: 4 or 8 forwards"
+        return {"name": f"{LABEL}-{token}", "token": token, "case": "ex4", "dur": FRAMES[frames], "frames": frames,
+                "forwards": forwards, "mode": mode, "seed": seed, "source": None, "variant": variant}
+    assert not any(variant.values()), f"token {token}: variants only under a label lxhv"
     assert forwards == ADAPTERS[MODEL][2], f"token {token}: {LABEL} runs {ADAPTERS[MODEL][2]} forwards"
     return {"name": f"{LABEL}-{token}", "token": token, "case": "ex4", "dur": FRAMES[frames], "frames": frames,
             "forwards": forwards, "mode": mode, "seed": seed, "source": None}
@@ -344,6 +352,12 @@ def test_t1205(mesh_device):
         host = _host()
         error = out = None
         asked_schedule = pipeline._requested_sol_schedule()
+        variant = c.get("variant") or {}
+        shift0 = pipeline.video_shift
+        if variant.get("video_shift"):
+            pipeline.video_shift = variant["video_shift"]
+        if variant.get("sampler"):
+            os.environ["MINIMAX_H3_SAMPLER"] = variant["sampler"]
         t = clock["t0"] = time.perf_counter()
         try:
             out = pipeline(cases[c["case"]]["video_prompt"], seed=c["seed"], on_event=on_event, num_inference_steps=asked,
@@ -353,6 +367,8 @@ def test_t1205(mesh_device):
         finally:
             end = time.perf_counter()
             logger.remove(sink)
+            ran_shift, pipeline.video_shift = pipeline.video_shift, shift0
+            os.environ.pop("MINIMAX_H3_SAMPLER", None) if variant.get("sampler") else None
             schedule = getattr(pipeline, "_sol_schedule", None)
         start = marks.get("denoising", [t])[0]
         flags, first = req.get("dense_steps", []), req.get("first_stage", [])
@@ -364,7 +380,7 @@ def test_t1205(mesh_device):
             pattern = "".join("L" if fs else "d" if f else "s" for f, fs in zip(flags[-forwards:], first[-forwards:]))
         rec = {
             "name": name, "token": c["token"], "case": c["case"], "kind": "start and end frame" if c["mode"] == "e" else "start frame", "seconds": c["dur"],
-            "seed": c["seed"], "forwards": forwards, "mode": c["mode"], "arm_env": {k: os.environ.get(k) for k in SET}, "start_picture": {**origin, "sha256": _sha(picture)},
+            "seed": c["seed"], "forwards": forwards, "mode": c["mode"], "variant": variant, "video_shift_ran": ran_shift, "arm_env": {k: os.environ.get(k) for k in SET}, "start_picture": {**origin, "sha256": _sha(picture)},
             "size": f"{WIDTH}x{HEIGHT}", "frames": c["frames"],
             "prompt_sha256": cases[c["case"]]["sha256"][:12], "prompt_chars": cases[c["case"]]["chars"], "weights": weights,
             "pattern_ran": pattern, "lowres_forwards": n_low, "lowres_latent": low.group(3) if low else None,
@@ -423,11 +439,17 @@ def test_t1205(mesh_device):
             if c["source"] and not (ROOT / f"{c['source']}.json").exists():
                 stopped.append(f"{name}: its source clip {c['source']} is not kept")
                 continue
-            two = c["mode"] == "e"  # a second keyframe is a new packed shape: its first clip traces again
+            two = (c["mode"] == "e", c["frames"])  # a second keyframe or another length is a new packed shape: its first clip traces again
             need = 25.0 + c["forwards"] * 2.5 + (50.0 if two not in compiled else 0.0)
             if out_of_time(name, need):
                 break
-            render(c)
+            try:
+                render(c)
+            except ValueError as e:  # a variant the pipeline refuses before its denoise: recorded, the other clips go on
+                if not any((c.get("variant") or {}).values()):
+                    raise
+                stopped.append(f"{name}: refused ({e})")
+                continue
             compiled.add(two)
     except KeyboardInterrupt as e:
         stopped.append(f"stopped by a signal ({e})")
