@@ -10,8 +10,10 @@
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
 
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/allocator.hpp>
+#include <algorithm>
+
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
 #include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
 
@@ -28,8 +30,8 @@ namespace ttnn::operations::experimental::quasar {
  */
 Tensor create_ghost_tensor(const Tensor& input_tensor) {
     const auto& mesh_buffer = input_tensor.mesh_buffer();
-    auto ghost_mesh_buffer = tt::tt_metal::distributed::MeshBuffer::create(
-        mesh_buffer.global_config(), mesh_buffer.device_local_config(), mesh_buffer.device(), mesh_buffer.address());
+    auto ghost_mesh_buffer = tt::tt_metal::distributed::MeshBuffer::create_view(
+        mesh_buffer, mesh_buffer.device_local_config(), mesh_buffer.device(), mesh_buffer.address());
     return Tensor(mesh_tensor_from_buffer_with_topology(
         std::move(*ghost_mesh_buffer), input_tensor.tensor_spec(), input_tensor.tensor_topology()));
 }
@@ -93,7 +95,8 @@ inline Tensor move_impl(const Tensor& input_tensor, const std::optional<MemoryCo
         output_tensor.mesh_buffer().device_local_size(),
         output_tensor.mesh_buffer().page_size(),
         num_l1_banks,
-        hal::get_l1_alignment());
+        std::max(
+            {hal::get_l1_alignment(), ghost_input_tensor.buffer()->alignment(), output_tensor.buffer()->alignment()}));
 
     if (move_within_same_mem_space) {
         switch (input_mem_config.buffer_type()) {

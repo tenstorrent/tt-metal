@@ -1254,6 +1254,32 @@ def test_linear_broadcast_bias_ranks(device, m, k, n, bias_rank):
     assert_with_pcc(torch_output, output, pcc=0.99)
 
 
+@pytest.mark.parametrize("preallocated", [False, True])
+@pytest.mark.parametrize("memory_config", [ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG])
+@pytest.mark.parametrize("bias_shape", [[1, 1], [1, 64], [64], [1], [1, 1, 64]])
+@pytest.mark.parametrize("a_shape", [[3, 2, 2, 2, 2, 64, 64], [2, 3, 2, 2, 2, 2, 64, 64]])
+def test_linear_unbatched_bias_rank_above_6(device, a_shape, bias_shape, memory_config, preallocated):
+    """An unbatched bias on a rank 7-8 output; the bias add broadcasts only up to rank 6 unless batch dims fold."""
+    torch.manual_seed(0)
+    torch_input = torch.randn(a_shape, dtype=torch.bfloat16)
+    torch_weight = torch.randn((64, 64), dtype=torch.bfloat16)
+    torch_bias = torch.randn(bias_shape, dtype=torch.bfloat16)
+    torch_output = torch_input @ torch_weight + torch_bias
+
+    def to_device(tensor):
+        return ttnn.from_torch(tensor, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config)
+
+    output_tensor = to_device(torch.zeros(torch_output.shape, dtype=torch.bfloat16)) if preallocated else None
+    result = ttnn.linear(
+        to_device(torch_input),
+        to_device(torch_weight),
+        bias=to_device(torch_bias),
+        memory_config=memory_config,
+        optional_output_tensor=output_tensor,
+    )
+    assert_with_pcc(torch_output, ttnn.to_torch(output_tensor if preallocated else result), pcc=0.999)
+
+
 def _skip_unless_fused_full_mn_tiny_tile_supported(transpose_tile, tile_w, tile_h):
     if not is_tiny_tile_combo_supported(transpose_tile, tile_w, tile_h, True) and is_llk_assert_enabled():
         pytest.skip("Unsupported tiny-tile combination (see _TINY_TILE_SUPPORTED_COMBOS).")
@@ -1618,6 +1644,114 @@ def test_linear_batched_reuse_row_vector_bias_post_processed_correct(device, dty
     assert_with_pcc(torch_output, output, pcc)
 
 
+def _exact_batched_linear_inputs():
+    """A = [I | I] per batch, integer weights and bias: every value and partial sum is exact in bfloat16."""
+    m, k, n = 64, 128, 64
+    a = torch.cat([torch.eye(m), torch.eye(m)], dim=-1).expand(1, 2, m, k).contiguous()
+    i, j = torch.arange(k).view(k, 1), torch.arange(n).view(1, n)
+    w = torch.stack([((i + (c + 1) * j + 3 * c) % 7) - 3 for c in range(2)]).float().view(1, 2, k, n)
+    bias = ((torch.arange(n) % 5) - 2).float().view(1, 1, 1, n)
+    return a, w, bias
+
+
+@pytest.mark.parametrize("config_type", ["2d_mcast", "1d_mcast_in0"])
+@pytest.mark.parametrize("with_activation_arg", [False, True], ids=["fused_only", "fused_and_activation_arg"])
+def test_linear_fused_activation_after_post_processed_bias(device, config_type, with_activation_arg):
+    """Batched weights put the bias in a post-matmul add. The program config's fused_activation has to run after
+    that add, as activation(A @ B + bias), not activation(A @ B) + bias (#67353). An activation argument runs after
+    it."""
+    a, w, bias = _exact_batched_linear_inputs()
+    relu = ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU)
+    if config_type == "2d_mcast":
+        program_config = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+            compute_with_storage_grid_size=(2, 2),
+            in0_block_w=2,
+            out_subblock_h=1,
+            out_subblock_w=1,
+            per_core_M=1,
+            per_core_N=1,
+            transpose_mcast=False,
+            fuse_batch=False,
+            fused_activation=relu,
+        )
+    else:
+        program_config = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+            compute_with_storage_grid_size=(2, 1),
+            in0_block_w=2,
+            out_subblock_h=1,
+            out_subblock_w=1,
+            per_core_M=2,
+            per_core_N=1,
+            fuse_batch=False,
+            fused_activation=relu,
+            mcast_in0=True,
+        )
+    put = lambda t: ttnn.from_torch(t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+
+    expected = torch.relu(a @ w + bias)
+    activation = None
+    if with_activation_arg:
+        activation = "silu"
+        expected = torch.nn.functional.silu(expected)
+    result = ttnn.linear(put(a), put(w), bias=put(bias), program_config=program_config, activation=activation)
+    output = ttnn.to_torch(result).float()
+    if with_activation_arg:
+        assert_with_pcc(expected, output, 0.999)
+    else:
+        assert torch.equal(output, expected)
+
+
+def _batched_2d_mcast_config(fused_activation):
+    return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+        compute_with_storage_grid_size=(2, 2),
+        in0_block_w=2,
+        out_subblock_h=1,
+        out_subblock_w=1,
+        per_core_M=1,
+        per_core_N=1,
+        transpose_mcast=False,
+        fuse_batch=False,
+        fused_activation=fused_activation,
+    )
+
+
+@pytest.mark.parametrize(
+    "op_type, golden",
+    [
+        (ttnn.UnaryOpType.SOFTPLUS, torch.nn.functional.softplus),
+        (ttnn.UnaryOpType.SELU, torch.nn.functional.selu),
+        (ttnn.UnaryOpType.HARDTANH, torch.nn.functional.hardtanh),
+    ],
+    ids=["softplus", "selu", "hardtanh"],
+)
+def test_linear_deferred_fused_activation_keeps_default_params(device, op_type, golden):
+    """A parameterless fused_activation moved after a post-processed bias gets the kernel's default parameters."""
+    a, w, bias = _exact_batched_linear_inputs()
+    a, w = a / 4, w / 4
+    put = lambda t: ttnn.from_torch(t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    config = _batched_2d_mcast_config(ttnn.UnaryWithParam(op_type))
+    output = ttnn.to_torch(ttnn.linear(put(a), put(w), bias=put(bias), program_config=config)).float()
+    assert_with_pcc(golden(a @ w + bias), output, 0.999)
+
+
+@pytest.mark.parametrize(
+    "op_type, golden",
+    [
+        (ttnn.UnaryOpType.LOGSIGMOID, torch.nn.functional.logsigmoid),
+        (ttnn.UnaryOpType.HARDSWISH, torch.nn.functional.hardswish),
+    ],
+    ids=["logsigmoid", "hardswish"],
+)
+def test_linear_deferred_activations_run_in_order(device, op_type, golden):
+    """fused_activation, then an activation argument that runs in its own kernel, both after the bias."""
+    a, w, bias = _exact_batched_linear_inputs()
+    a, w = a / 4, w / 4
+    put = lambda t: ttnn.from_torch(t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    config = _batched_2d_mcast_config(ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU))
+    output = ttnn.linear(put(a), put(w), bias=put(bias), program_config=config, activation=ttnn.UnaryWithParam(op_type))
+    assert_with_pcc(golden(torch.relu(a @ w + bias)), ttnn.to_torch(output).float(), 0.999)
+
+
 def test_linear_batched_reuse_fused_bias_program_cache(device):
     """Fused bias stays correct across a program-cache hit with a different bias buffer.
 
@@ -1768,3 +1902,60 @@ def test_linear_in0_column_offset_rejects_invalid_window(
     config = _in0_column_window_config(1, 1, 4) if program_config == "mcast2d" else None
     with expect_error(RuntimeError, message):
         ttnn.linear(wide, weight, program_config=config, transpose_a=transpose_a, in0_column_offset=offset)
+
+
+@pytest.mark.parametrize(
+    "shape_a, shape_b, transpose_a, transpose_b",
+    [
+        ((96, 95), (511, 95), False, True),
+        ((128, 64), (128, 96), True, False),
+    ],
+)
+@pytest.mark.parametrize("use_bias", [True, False])
+@pytest.mark.parametrize("preallocated_output", [True, False])
+def test_linear_l1_host_transpose(device, shape_a, shape_b, transpose_a, transpose_b, use_bias, preallocated_output):
+    """
+    On L1 these shapes select a config that transposes on the host.
+    The output shape must still follow the requested transpose, or the bias add or the preallocated output check fails.
+    """
+    torch.manual_seed(0)
+    torch_a = torch.randn(shape_a, dtype=torch.bfloat16)
+    torch_b = torch.randn(shape_b, dtype=torch.bfloat16)
+    torch_output = (torch_a.T if transpose_a else torch_a) @ (torch_b.T if transpose_b else torch_b)
+    torch_bias = torch.randn((1, torch_output.shape[-1]), dtype=torch.bfloat16)
+    if use_bias:
+        torch_output = torch_output + torch_bias
+
+    input_tensor_a = ttnn.from_torch(
+        torch_a, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.L1_MEMORY_CONFIG
+    )
+    input_tensor_b = ttnn.from_torch(
+        torch_b, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.L1_MEMORY_CONFIG
+    )
+    bias = ttnn.from_torch(
+        torch_bias, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.L1_MEMORY_CONFIG
+    )
+
+    output = ttnn.from_torch(
+        torch.zeros(torch_output.shape, dtype=torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+    )
+
+    output_tensor = ttnn.linear(
+        input_tensor_a,
+        input_tensor_b,
+        bias=bias if use_bias else None,
+        transpose_a=transpose_a,
+        transpose_b=transpose_b,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+        optional_output_tensor=output if preallocated_output else None,
+    )
+    output_tensor = ttnn.to_torch(output_tensor)
+
+    assert output_tensor.shape == torch_output.shape
+    assert_numeric_metrics(
+        torch_output, output_tensor, pcc_threshold=0.999, check_ulp=False, check_frobenius=False, check_allclose=False
+    )
