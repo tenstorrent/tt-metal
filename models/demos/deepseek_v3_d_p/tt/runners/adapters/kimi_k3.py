@@ -65,8 +65,9 @@ class KimiK3Adapter(MLAPrefillAdapter):
 
     # Image rows spliced into the first rank's token embeddings (kimi_k3/media_splice.py). K3.1 inherits this.
     # The reader is the media embedding store (Mooncake), or the stub reader with PREFILL_MEDIA_STUB_EMBEDDINGS=1
-    # (_open_media_reader). The vision encoder is not started here. Trace stays off: prefill_runner.py refuses
-    # PREFILL_MEDIA_MAX_REFS together with PREFILL_USE_TRACE.
+    # (_open_media_reader). The vision encoder is not started here. Traced media is K3.1's only
+    # (supports_traced_media): K3's packed trace is not runner-driven, so prefill_runner.py refuses
+    # PREFILL_MEDIA_MAX_REFS together with PREFILL_USE_TRACE for K3.
     supports_media = True
 
     # Dedups the MLA KV cache only. PREFILL_TP_SHARD_KV=0 rolls back to the TP-replicated cache.

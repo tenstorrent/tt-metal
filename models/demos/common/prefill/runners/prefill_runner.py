@@ -316,7 +316,21 @@ assert not (MTP_LEVELS and DFLASH_ENABLED), "PREFILL_MTP_LEVELS>0 and PREFILL_DF
 assert (
     not MEDIA_MAX_REFS or ADAPTER.supports_media
 ), f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS}: model {ADAPTER.name!r} does not take media refs"
-assert not (MEDIA_MAX_REFS and USE_TRACE), "PREFILL_MEDIA_MAX_REFS>0 does not support PREFILL_USE_TRACE=1 yet"
+# Traced media: a model that splices under trace (supports_traced_media), packed forwards (the first rank's traced
+# record then takes the chunk metadata without the refs, _ack_metadata), and D2H acks, as kimi_k3_1_media.json runs.
+assert not (
+    MEDIA_MAX_REFS
+    and USE_TRACE
+    and not (
+        getattr(ADAPTER, "supports_traced_media", False)
+        and FORWARD_CHUNKS > 1
+        and os.environ.get("PREFILL_LAYER_ACK_D2H", "0") == "1"
+    )
+), (
+    f"PREFILL_MEDIA_MAX_REFS>0 with PREFILL_USE_TRACE=1 needs a model that splices under trace "
+    f"({ADAPTER.name!r}: {getattr(ADAPTER, 'supports_traced_media', False)}), packed forwards "
+    f"(PREFILL_FORWARD_TOKENS_BUDGET over PREFILL_CHUNK_SIZE) and PREFILL_LAYER_ACK_D2H=1"
+)
 assert not (MEDIA_MAX_REFS and MTP_LEVELS), "PREFILL_MEDIA_MAX_REFS>0 does not support PREFILL_MTP_LEVELS>0"
 # The H2D metadata is its own socket transfer to a fixed L1 address, not part of the token page; it only has to fit
 # one page. The service refuses a larger one at construction, and this check names PREFILL_MEDIA_MAX_REFS first.
@@ -812,7 +826,12 @@ def _ack_metadata(runtime, sockets, meta: dict, d2h_service) -> ttnn.Tensor:
     """Metadata passed as metadata_msg: on the first rank with media refs, D2H acks and one chunk per forward, the
     chunk's 12 B ack record, refilled every forward (the received metadata also carries the refs); otherwise the
     received metadata. At several chunks per forward that is not the ack: prefill_forward builds a 12 B record per
-    chunk."""
+    chunk. A traced packed first rank with media refs (SocketBuffers' pre-allocated ack_record) gets the forward's chunk
+    metadata without the refs instead: the traced runtime copies metadata_msg into its persistent record."""
+    if MEDIA_MAX_REFS and FORWARD_CHUNKS > 1 and sockets.ack_record is not None and runtime.config.is_first_rank:
+        words = torch.tensor(forward_metadata_words(meta["chunks"], FORWARD_CHUNKS), dtype=torch.int32)
+        _fill_record(sockets.ack_record, words.reshape(1, 1, 1, -1))
+        return sockets.ack_record
     if not (MEDIA_MAX_REFS and FORWARD_CHUNKS == 1 and d2h_service is not None and runtime.config.is_first_rank):
         return sockets.metadata
     words = torch.tensor(forward_metadata_words(meta["chunks"], 1), dtype=torch.int32).reshape(1, 1, 1, -1)
@@ -940,7 +959,7 @@ def _lease_grant_receive(inbound: D2DBoundary) -> None:
 
 
 class SocketBuffers:
-    def __init__(self, metadata, tokens=None, overhang=None, send_record=None, extras=None):
+    def __init__(self, metadata, tokens=None, overhang=None, send_record=None, extras=None, ack_record=None):
         self.metadata = metadata
         # Only a buffer handed in here is ours to reuse; `metadata` is rebound per chunk otherwise.
         self._metadata_is_persistent = metadata is not None
@@ -949,7 +968,8 @@ class SocketBuffers:
         # Persistent destinations of the inbound D2D extra segments, in segment order, or None.
         self.extras = extras
         self.send_record = send_record
-        self.ack_record = None
+        # The first rank's media-free record (_ack_metadata). Traced packed: allocated here, before the capture.
+        self.ack_record = ack_record
         self.per_chunk = PerChunkBuffers()
         self.drain_trace = None
         self.send_trace = None
@@ -1934,6 +1954,12 @@ def _serve_request(
         send_record=(
             _make_socket_metadata_buffer(mesh_device, D2D_METADATA_SIZE_BYTES)
             if traced and MTP_LEVELS and is_first_rank and outbound.activation is not None
+            else None
+        ),
+        # A traced packed first rank's media-free chunk record (_ack_metadata), allocated before the capture.
+        ack_record=(
+            _make_socket_metadata_buffer(mesh_device, CHUNK_METADATA_SIZE_BYTES)
+            if traced and MEDIA_MAX_REFS and is_first_rank and FORWARD_CHUNKS > 1
             else None
         ),
     )
