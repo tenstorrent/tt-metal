@@ -19,7 +19,8 @@ constexpr uint16_t RISCV_PMC_EVENTS_UPPER_PROFILER_ID = 9096;  // (mhpmevent6 <<
 // the launch from the TRISC release to the dataflow-buffer drain.
 #if (defined(ARCH_BLACKHOLE) || defined(ARCH_QUASAR)) && !defined(FW_BUILD) && !defined(DISPATCH_KERNEL) && \
     (defined(COMPILE_FOR_BRISC) || defined(COMPILE_FOR_NCRISC) || defined(COMPILE_FOR_TRISC) ||             \
-     (defined(COMPILE_FOR_AERISC) && COMPILE_FOR_AERISC == 0) || defined(COMPILE_FOR_DM))
+     (defined(COMPILE_FOR_AERISC) && COMPILE_FOR_AERISC == 0) ||                                            \
+     (defined(COMPILE_FOR_IDLE_ERISC) && COMPILE_FOR_IDLE_ERISC == 0) || defined(COMPILE_FOR_DM))
 #define RISCV_PMC_CORE 1
 #elif defined(ARCH_QUASAR) && defined(FW_BUILD) && defined(COMPILE_FOR_DM)
 #define RISCV_PMC_CORE 1

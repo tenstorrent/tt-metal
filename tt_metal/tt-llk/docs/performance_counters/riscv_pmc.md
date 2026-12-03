@@ -7,13 +7,15 @@ Reference for the performance monitor inside the RISC-V cores of a Tensix tile a
 | Architecture | Core | Counters present | Captured by `TT_METAL_PROFILE_RISCV_PMC` | Window the deltas cover |
 |---|---|---|---|---|
 | Blackhole | BRISC, NCRISC, TRISC0, TRISC1, TRISC2 | yes: `mcycle`, `minstret`, `mhpmcounter3/4` | yes | `kernel_main()` / `run_kernel()` |
-| Blackhole | active ethernet tile ERISC0 | yes: same core and CSRs as the baby cores | yes | `kernel_main()` |
+| Blackhole | active ethernet tile ERISC0 | yes: the same CSRs respond as on the baby cores (measured) | yes | `kernel_main()` |
+| Blackhole | idle ethernet tile ERISC0 | yes: the same CSRs respond as on the baby cores (measured) | yes, see below | `kernel_main()` |
 | Quasar | TRISC0..3 of each Neo | yes: same CSR set, two extra events (section 6) | yes | `run_kernel()` |
 | Quasar | DM2..DM7 (the DMs that run a kernel) | yes: `mcycle`, `minstret`, `mhpmcounter3..6` (section 7) | yes | `kernel_main()` |
 | Quasar | DM0 | yes, as above | yes | the launch: TRISC release to the end of the dataflow-buffer drain. DM0 runs no kernel |
 | Quasar | DM1 | yes, as above | no | none |
 | Wormhole | all RISC-V cores | no: the cores implement no performance counter CSRs | no | none |
-| Blackhole | idle ethernet tile, subordinate ERISC1, DRAM tile RISC | same core design | not captured | none |
+| Blackhole | subordinate ERISC1 of an ethernet tile | same core design | no, see below | none |
+| Blackhole | DRAM tile RISC (DRISC) | same core design | no, see below | none |
 
 Every window is entered after the CRT init and the go message, so rows of different cores are comparable except DM0, whose rows carry `window` = `launch` on the host.
 
@@ -22,6 +24,8 @@ The Blackhole baby-core CSR list in the public ISA documentation
 contains `mcycle`, `minstret`, `mhpmcounter3/4`, `mhpmevent3/4` and `mcountinhibit` at the addresses used here. Quasar TRISCs use the same core design with the same CSR addresses. The Quasar data-movement cores are 64-bit cores with the standard counter CSRs. Both Quasar families run in machine mode.
 
 Wormhole RISC-V cores have no `mcycle`, `minstret` or `mhpm*` CSRs, so the option fails the JIT build on Wormhole instead of producing empty data.
+
+The ISA page of the Blackhole ethernet baby cores lists no CSRs ([tt-isa-documentation#92](https://github.com/tenstorrent/tt-isa-documentation/issues/92)), so the ethernet counters rest on a measurement against the kernel wall-clock zone. The device profiler reads the idle ethernet cores with the option set, or with `TT_METAL_DEVICE_PROFILER_IDLE_ETH=1` alone, and their `ERISC-IDLE-FW` and kernel zones then appear in the device log. A card without cabling has all its ethernet tiles idle. The counts cover everything the core runs during the kernel, including base-firmware work when an active ethernet kernel hands the core to it. Two cores have the counters and are not captured: the subordinate ERISC1 needs a Tracy `ERISC1` lane ([#67735](https://github.com/tenstorrent/tt-metal/issues/67735)), and the DRAM tile RISC needs device profiler support for DRISC ([#67736](https://github.com/tenstorrent/tt-metal/issues/67736)).
 
 ## 2. Where the definitions live
 
@@ -149,6 +153,6 @@ Worth arming: `MEM_INS_BUF_WRITE` and `MEM_STALL_ANY` on TRISCs, the stall union
 ## 11. Known limitations
 
 - Quasar capture on silicon is not covered. The validation evidence is in the pull request description.
-- Idle ethernet and ERISC1 capture need the host profiler to read those cores first.
+- ERISC1 capture needs an `ERISC1` lane in the tracy submodule ([#67735](https://github.com/tenstorrent/tt-metal/issues/67735)). DRISC capture needs a DRISC device profiler first ([#67736](https://github.com/tenstorrent/tt-metal/issues/67736)).
 - The capture relies on counters 5 and 6 reading zero on the baby cores and on `mcountinhibit` leaving the counters running at reset, neither of which the public ISA states.
 - The MEM L1 read request and local cache hit events do not follow the core's own L1 reads while the L0 data cache is disabled, which is the firmware default.

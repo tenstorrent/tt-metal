@@ -154,6 +154,7 @@ enum class EnvVarID {
     TT_METAL_STREAMING_PROFILER_OPS_CSV,           // Streaming profiler ops CSV path
     TT_METAL_STREAMING_PROFILER_ZONE_CSV,          // Streaming profiler zone CSV path
     TT_METAL_DEVICE_PROFILER_DISPATCH,             // Enable dispatch core profiling
+    TT_METAL_DEVICE_PROFILER_IDLE_ETH,             // Read the idle ethernet cores
     TT_METAL_PROFILER_SYNC,                        // Enable synchronous profiling
     TT_METAL_DEVICE_PROFILER_NOC_EVENTS,           // Enable NoC events profiling
     TT_METAL_DEVICE_PROFILER_NOC_EVENTS_RPT_PATH,  // NoC events report path
@@ -1337,6 +1338,18 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
             // Only enable dispatch profiling if device profiler is also enabled
             if (this->profiler_enabled && is_env_enabled(value)) {
                 this->profile_dispatch_cores = true;
+            }
+            break;
+        }
+
+        // TT_METAL_DEVICE_PROFILER_IDLE_ETH
+        // Reads the idle ethernet profiler buffers on Blackhole, as TT_METAL_PROFILE_RISCV_PMC also does.
+        // Other architectures log a warning and read nothing. Requires TT_METAL_DEVICE_PROFILER=1.
+        // Default: 0 (idle ethernet cores are not read)
+        // Usage: export TT_METAL_DEVICE_PROFILER_IDLE_ETH=1
+        case EnvVarID::TT_METAL_DEVICE_PROFILER_IDLE_ETH: {
+            if (this->profiler_enabled && is_env_enabled(value)) {
+                this->profile_idle_eth_cores = true;
             }
             break;
         }
