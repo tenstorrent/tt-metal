@@ -16,6 +16,7 @@ from tt_py_test_utils_common.utility_functions import run_for_blackhole, skip_wi
 from tests.ttnn.nightly.unit_tests.operations.experimental.kda import kda_performance_model_test_utils as perf_model
 from tests.ttnn.profiling.realtime_profiler_utils import profile_realtime_program
 from models.demos.deepseek_v3_d_p.tests.measure.determinism import assert_deterministic
+from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import assert_runtime_contract
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
 
 pytestmark = [
@@ -183,23 +184,20 @@ def _production_compute_config(device: ttnn.Device) -> ttnn.DeviceComputeKernelC
     )
 
 
-def test_chain_affine_transforms_contract(zero_actual_start, device: ttnn.Device) -> None:
-    case = _SMALL_CASE
-    host = _host_inputs(case.batch_heads, case.key_dim, case.value_dim)
-    transforms_tt, initial_tt = _device_inputs(*host, device)
-    snapshots = (ttnn.to_torch(transforms_tt).clone(), ttnn.to_torch(initial_tt).clone())
+# The contract test's case: the small shape at the default input seed.
+_CONTRACT_CASES = {_SMALL_CASE.case_id: _SMALL_CASE}
 
-    first = _run(transforms_tt, initial_tt, actual_start=zero_actual_start)
-    for output in first:
-        assert output.dtype == ttnn.float32
-        assert output.layout == ttnn.TILE_LAYOUT
-        assert output.memory_config() == ttnn.DRAM_MEMORY_CONFIG
-        assert tuple(ttnn.to_torch(output).shape) == (case.batch_heads, case.key_dim, case.value_dim)
-        assert output.buffer_address() not in (transforms_tt.buffer_address(), initial_tt.buffer_address())
-    assert first[0].buffer_address() != first[1].buffer_address()
 
-    assert_equal(snapshots[0], ttnn.to_torch(transforms_tt), name="transforms immutability", bitwise=True)
-    assert_equal(snapshots[1], ttnn.to_torch(initial_tt), name="initial_state immutability", bitwise=True)
+@pytest.mark.parametrize("case", list(_CONTRACT_CASES))
+def test_chain_affine_transforms_contract(zero_actual_start, device: ttnn.Device, case: str) -> None:
+    shape = _CONTRACT_CASES[case]
+    transforms_tt, initial_tt = _device_inputs(*_host_inputs(shape.batch_heads, shape.key_dim, shape.value_dim), device)
+    assert_runtime_contract(
+        (transforms_tt, initial_tt),
+        lambda: _run(transforms_tt, initial_tt, actual_start=zero_actual_start),
+        dtypes=(ttnn.float32, ttnn.float32),
+        shapes=((shape.batch_heads, shape.key_dim, shape.value_dim),) * 2,
+    )
 
 
 # Input seed of the small case per case: the accuracy test's, and the contract test's (the helper's default).
