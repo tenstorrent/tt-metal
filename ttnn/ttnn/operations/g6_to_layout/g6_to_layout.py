@@ -22,7 +22,7 @@ from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
 
 from .g6_to_layout_program_descriptor import G6ToLayoutProgram, ShardPlacement, compute_plan
 from . import g6_to_layout_program_descriptor as descriptor_module
-from .g6_to_layout_generic_descriptor import BLOCK_FLOAT, ELEM_BYTES, G6GenericProgram, worker_cores
+from .g6_to_layout_generic_descriptor import BLOCK_FLOAT, G6GenericProgram, worker_cores
 
 # ---------------------------------------------------------------------------
 # 1. INPUT_TAGGERS — every axis is projected from the scenario dict `(scenario,)`

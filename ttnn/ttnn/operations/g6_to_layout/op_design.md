@@ -374,3 +374,15 @@ R1 allocates indices 0 and 1, R2 only index 2, R3/R4 indices 0, 1 and 3, R5/R6 i
 | Program build cache (BB-07) | memoize the descriptor on (shape, input dtype/layout/memory config incl. the shard spec's grid, shard shape and orientation, target layout, output dtype, output memory config, grid); a hit only rebinds buffer addresses in RT args and, for a sharded input, the shard-backed `cb_tile_window` |
 | Dispatch (BB-01/02) | `ttnn.allocate_tensor_on_device(shape, out_dtype, layout, device, out_mem_cfg)` then exactly one `ttnn.generic_op([input, output], descriptor)`; no other ttnn op, host transform, or device tensor |
 | Zones (BB-21) | `DeviceZoneScopedN` around every named block operation and every blocking wait (`cb_reserve_back`, `cb_wait_front`, trid waits, flush, barriers) in the zone build only |
+
+## Refinement 7 addendum — generic_relayout (regime 8)
+
+Every device call the seven specialised regimes do not take (a dtype of 1/2/4 bytes other than bf16, a sharded or ND-sharded
+output, a width / ND-sharded or bf16-sharded input, a non-zero `pad_value`, `sub_core_grids`, a dtype change other than
+bf16 → bfloat8_b) runs `generic_relayout` (`g6_to_layout_generic_descriptor.py`). Blocking: unit = one tile-row × at most
+`GENERIC_BLOCK_TILES` tile columns (independent axes only, contiguous unit runs per core over the grid or the caller's
+`sub_core_grids`); reader → `cb_generic_in` → [compute `copy` on a dtype change → `cb_generic_out`] → writer. Both sides are
+TensorAccessor page ids (TILE: tile grid of the padded tensor; ROW_MAJOR: row × page-of-shard-width), so placement never
+enters the kernels. The reorder is a DM-RISC pass between a bounce area (pieces at their page address's low 6 bits) and the
+tile faces; the tile padding is filled with `pad_value`'s bits. Host tensors are re-laid out on the host; same-layout calls
+return the input. Measured cost and the next lever (Tensix tilize/untilize for this regime's reorder): changelog, Refinement 7.

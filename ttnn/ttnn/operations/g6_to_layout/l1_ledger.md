@@ -119,3 +119,21 @@ Per flagged case (bytes across the input/output memory boundary):
 Totals per tier, any shape: DRAM (or L1 bank) = live input face rows + logical output bytes, each once (R7: whole output slots instead of logical bytes, ×`out_slot_bytes / (2·W)` = 10.7× on 308, traded for 40× fewer write transactions); cross-core NoC = 0; core-local L1 = one extra pass over the input's live bytes (R1, R5; R7 over the live row prefixes).
 
 > Cheapest-traffic split considered: every candidate split (S1 tile range, S2 height, S3 width, S4 2-D) moves identical bytes per tier — 1 input crossing, 1 output crossing, 0 cross-core — so the delta is 0 B per tier; they differ only in write-transaction count (S2 ≤ S1 + 64/core ≤ S4 ≤ S3). Implemented: S1, which is also the cheapest in bytes and the only split that fills the grid for every golden shape. Nothing is deferred on traffic grounds. The one byte-level alternative, `same_bank_slot_writes` (more output bytes, fewer write transactions), is built as R7 (Refinement 3): on case 308 it writes 10.7× the logical output bytes and is 3.0× faster, because 4.19 M sub-slot DRAM writes cost more than 256 MiB of slot runs.
+
+## Refinement 7 — generic_relayout (its own program: its CBs never coexist with R1–R7's)
+
+`generic_relayout` takes every device call the specialised regimes do not (dtypes of 1/2/4 bytes, any rank, sharded or
+ND-sharded input or output, `pad_value`, `sub_core_grids`, a dtype change). Knobs (`g6_to_layout_generic_descriptor.py`):
+`GENERIC_BLOCK_TILES = 8` tile columns per unit (`block_tiles`, halved until the CBs fit `GENERIC_L1_BYTES = 192 KiB`),
+`GENERIC_DEPTH = 2`. `e` = element bytes of the ROW_MAJOR side, `P` = elements per ROW_MAJOR page.
+
+| CB | Capacity (pages) | Live set | Axis accounting | Page format | Producer | Consumer | Lifetime | Shares with / why not |
+|----|------------------|----------|-----------------|-------------|----------|----------|----------|-----------------------|
+| `cb_generic_in` (idx 0) | `generic_depth · block_tiles` pages × (TILE input: its tile page; ROW_MAJOR input: `1024 · e`) | 2 units: the reader lands / assembles unit `k+1` while the writer (or the conversion compute) drains unit `k` | `{tile_row: streams → 1, tile_col: spans → block_tiles}` | input dtype | reader (tile reads, or the RISC's tile assembly from row pieces) | writer, or compute when the dtype changes | whole kernels; `block_tiles` pages per unit (nominal, ragged tail uses a prefix) | none: it is the unit's tiles, concurrently live with the bounce area of the side that touches rows; with no dtype change the writer drains it directly (no second tile CB) |
+| `cb_generic_out` (idx 1, only on a dtype change) | `generic_depth · block_tiles` pages × output tile page (TILE output) or `1024 · e` | 2 units: compute packs one while the writer drains the other | as above | output dtype | compute (kernel_lib `copy`) | writer | whole kernels | none: the format conversion is unpack → pack, which needs distinct input and output CBs |
+| `cb_generic_bounce` (idx 2) | 1 page × `64 + 32 · (block_tiles · 32 · e + 63 · (ceil(block_tiles · 32 / P) + 1))` B | one unit's row pieces (32 rows × the unit's columns, each piece at its page address's low 6 bits) | `{tile_row: spans → 32 rows, tile_col: spans → block_tiles · 32 · e}` | raw bytes, RISC + NoC only | the ROW_MAJOR side's kernel (reader for ROW_MAJOR → TILE, writer otherwise) | same kernel | whole kernel, reused per unit after the unit's barrier / flush | none: a piece's L1 address must agree with its page address modulo 64 (DRAM) / 16 (L1), which the tile faces' addresses do not; private to one kernel (no handshake) |
+
+Per core, bf16, no dtype change: 2 · 8 · 2048 + (64 + 32 · (512 + 63 · 2)) = 32768 + 20480 = 53248 B; fp32 with a conversion
+CB: 2 · 8 · 4096 · 2 + 32 · (1024 + 126) + 64 = 167936 B (≤ 192 KiB). Data movement: each input page read once, each output
+page written once (row pieces cut at page edges), cross-core NoC = only the sharded side's remote shards, core-local = one RISC
+pass over every byte (the reorder). The cost of that pass is the finding of Refinement 7 (see changelog).

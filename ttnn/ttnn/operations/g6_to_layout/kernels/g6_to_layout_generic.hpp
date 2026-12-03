@@ -84,12 +84,26 @@ FORCE_INLINE uint32_t piece_slot(uint32_t cursor, uint64_t noc_addr) {
     return cursor + ((static_cast<uint32_t>(noc_addr) - cursor) & (PIECE_ALIGN - 1));
 }
 
+// The RISC moves the reorder's bytes; its L1 loads have a latency of several cycles, so the word path issues
+// four independent loads before their stores (the bytes were landed by the NoC behind a barrier and an
+// invalidate_l1_cache, and are read by the NoC only after a later flush, so no volatile access is needed).
 FORCE_INLINE void copy_bytes(uint32_t dst, uint32_t src, uint32_t n) {
     if (((dst | src | n) & 3) == 0) {
-        volatile tt_l1_ptr uint32_t* d = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst);
-        volatile tt_l1_ptr uint32_t* s = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src);
-        for (uint32_t i = 0; i < n / 4; ++i) {
-            d[i] = s[i];
+        tt_l1_ptr uint32_t* d = reinterpret_cast<tt_l1_ptr uint32_t*>(dst);
+        const tt_l1_ptr uint32_t* s = reinterpret_cast<const tt_l1_ptr uint32_t*>(src);
+        uint32_t words = n / 4;
+        while (words >= 4) {
+            const uint32_t a = s[0], b = s[1], c = s[2], e = s[3];
+            d[0] = a;
+            d[1] = b;
+            d[2] = c;
+            d[3] = e;
+            s += 4;
+            d += 4;
+            words -= 4;
+        }
+        while (words-- > 0) {
+            *d++ = *s++;
         }
     } else if (((dst | src | n) & 1) == 0) {
         volatile tt_l1_ptr uint16_t* d = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(dst);

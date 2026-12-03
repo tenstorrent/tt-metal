@@ -1,1 +1,2 @@
 {"event":"test_run","status":"pass","test":"tests/ttnn/unit_tests/operations/g6_to_layout/test_*.py","detail":"384 passed incl. 75 ttnn call forms; generic_relayout added, fallback removed","ts":"2026-12-03T17:02:40+01:00"}
+{"event":"test_run","status":"pass","detail":"ttnn shim 1942 pass + 8 xfail, 0 refusals; golden 91/91; unit 140 pass","ts":"2026-12-03T17:30:33+01:00"}

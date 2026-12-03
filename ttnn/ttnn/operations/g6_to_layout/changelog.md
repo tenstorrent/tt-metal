@@ -928,3 +928,64 @@ Artifacts: `perf_experiments/{r7_noc_split,r7_dual_noc_traffic,to_tile_live_face
   - The signature helpers are named `_sig_refuse` / `_sig_same_placement`, so they cannot shadow an op's own `_refuse`.
   - TILE outputs whose last two dims are not multiples of 32 run ttnn's own to_layout: ttnn zero-fills the tile padding and this op leaves it unwritten.
 - **Tests**: golden and unit suites unchanged in what they check (strict contract); ttnn's own unit tests run against the op through a shim: see the group 6 notes.
+
+## Refinement 7 — g6_to_layout answers every ttnn.to_layout call itself (no native fallback)
+- Date: 2026-12-03
+- What was done:
+  - **No fallback.** `NATIVE_FALLBACK`, `FALLBACK_CALLS`, `_prefer_native` and every `ttnn.to_layout` call are gone; the public
+    `g6_to_layout` has ttnn.to_layout's signature (`layout, dtype, memory_config, sub_core_grids, pad_value`) and routes each call:
+    same layout → the input itself (no program, R6); host tensor → re-laid out on the host (to_torch / from_torch with the tile and
+    pad value; stock launches no program either); a call the specialised regimes R1–R7 take (bf16 / bfloat8_b, interleaved output,
+    interleaved input or a bfloat8_b height/block shard in whole tiles, zero padding, whole grid) → R1–R7 as before (ranks 0/1 run
+    as `[1, W]`, ranks ≥ 5 fold their leading dims like rank 3/4); every other device call → **generic_relayout**.
+  - **generic_relayout** (new: `g6_to_layout_generic_descriptor.py`, `kernels/g6_to_layout_generic{.hpp,_reader.cpp,_writer.cpp,_compute.cpp}`):
+    any element size of 1/2/4 bytes (bf16, fp32, int32, uint32, uint16, uint8, fp8_e4m3), any rank, interleaved / height / width /
+    block / ND-sharded input and output (both sides through TensorAccessor page ids; ROW_MAJOR pages cut at the shard width), any
+    `pad_value` (the padded tiles are filled with its bits), `sub_core_grids` (the program runs on exactly those cores). Work unit:
+    one tile-row × ≤ `GENERIC_BLOCK_TILES` (8) tile columns, contiguous unit runs per core over the whole grid. Row pieces move
+    through a bounce area at the page address's low 6 bits (the NoC alignment rule), the DM RISC moves face-row runs between it
+    and the tiles. A dtype change (fp8_e4m3 → fp32 / bf16 / bfloat8_b / bfloat4_b, bfloat8_b shard → bf16 shard) adds one
+    compute kernel: kernel_lib `copy` from the input-format CB to the output-format CB (32-bit DEST for 4-byte or fp8 operands).
+  - **Stock's errors answered as stock**: a TILE → ROW_MAJOR call from an interleaved input carrying tile padding into a sharded
+    output raises stock's `untilize_with_unpadding` RuntimeError (ttnn's own tests xfail(strict) on it).
+  - **Tile padding is stock's zeros** in `row_major_to_tile` too (R5 used to leave it unwritten; ttnn's pad-value tests read it
+    back with `untilize_with_unpadding`): the reader zeroes the stage padding like R6 and the writer stores whole tiles. The
+    live-face-rows form is kept as the knob `TO_TILE_PADDING_UNWRITTEN` (default False).
+  - Contract: SUPPORTED widened to dtypes {bf16, bfloat8_b, bfloat4_b, fp32, int32, uint32, uint16, int8, uint8, fp8_e4m3} (input
+    and output), memory layouts {INTERLEAVED, HEIGHT, WIDTH, BLOCK, ND_SHARDED}, rank 0..8; EXCLUSIONS empty (the bf16 shard cells
+    run generic_relayout, a byte copy, bit-identical). The golden suite (`eval/golden_tests/g6_to_layout`, production cells only)
+    is unchanged except its conftest's fallback fixture, which now tolerates the removed flag.
+- Accuracy achieved: bit-exact against `ttnn.to_layout` on the same input for every replayed form (values, shape, padded shape,
+  dtype, layout, memory config, topology, and the whole padded tile grid of TILE outputs); block-float outputs (fp8 → bfloat8_b /
+  bfloat4_b) within ttnn's test PCC (0.999 / 0.98). Production forms unchanged (golden exact gates).
+- ttnn's own tests through the shim (`G6_SHIM=1 G6_SHIM_OPS=to_layout`, the 1950 test ids of r19 that call to_layout, 4 chunks):
+  1942 passed + 8 xfail(strict) exactly as with stock, **5346 calls answered by g6_to_layout, 0 refusals** (r19: 940 of 2688
+  refused, 11 failing: host tensors, pad values, the zero-padding default; all pass now).
+- Perf (device kernel ns, BH, same profiler session, `test_g6_to_layout_r7_padding_ab.py`): the production ragged ROW_MAJOR → TILE
+  forms, padding unwritten (before) / stock's zeros (now) / stock: c270 1,161 / 1,146 / 20,210; c289 973 / 1,085 / 10,439; c291
+  950 / 1,159 / 9,262; c310 933 / 1,103 / 8,041; c312 1,035 / 1,108 / 9,249; c1989 2,021 / 5,475 / 27,104; c1991 1,462 / 2,376 /
+  22,670; c2022 1,325 / 3,375 / 14,180; c2024 1,144 / 1,734 / 21,701. Every production form that was faster than stock is still
+  faster (now 4–18× under stock); before this refinement these nine forms ran ttnn.to_layout through the fallback in the models.
+  - Ties (no device program, the most a no-op can do): same-layout calls (Qwen `[1,128,5120]` TILE→TILE ×8, FLUX `[1,1024,1024,3]`
+    TILE→TILE ×3 per pass) and host tensors. Losses on production scenarios: none (no model call reaches generic_relayout; the
+    model shim runs refused only same-layout calls, fixed in R6).
+  - generic_relayout vs stock on ttnn unit-test forms (`test_g6_to_layout_generic_ab.py`, g6 / stock): fp32 `[1,3,128,32]` RM→TILE
+    10,859 / 1,994; int32 `[1,8,1500,64]` RM→TILE 85,001 / 30,965; int32 `[1,8,1504,64]` TILE→RM 74,553 / 20,341; bf16 pad 1.5
+    `[30,62]` 14,780 / 2,441; sub_core_grids `[512,512]` 40,939 / 6,831; width-sharded `[1,1,256,32768]` TILE→RM 407,028 / 8,357;
+    ND `[4,6,32,32]` 8,295 / 2,198. These lose: the reorder is a RISC load/store pass (≈0.3 B/cycle per core; the width-sharded
+    form is writer-RISC bound, BRISC 407 µs with NCRISC waiting). Four-word unrolled copies took ~20 % off (fp32 13,319 → 10,859,
+    width 490,292 → 407,028). Next lever (not done here: none of these is a model form, and the refinement's perf rule is on the
+    production scenarios): do the reorder on the Tensix like R1/R5 — unpack-tilize / pack-untilize through UInt16 (bf16, uint16) or
+    32-bit CBs, the DM kernels only placing row pieces into the stage (most pieces already satisfy the NoC alignment rule, the
+    bounce stays for the rest) — and split the remaining RISC work over both DM RISCs.
+- Golden test progress: 91/91 (full suite, after the change).
+- Issues encountered: (1) ttnn's int8 to_layout tests are host-only (stock has no int8 device tilize), so the replay test checks
+  int8 on host tensors. (2) fp8_e4m3 unpack needs a 32-bit DEST (`fp32_dest_acc_en`). (3) A precompile collect pass records each
+  test twice in the shim plugin's jsonl (the first record from the no-dispatch pass); the counts above use the last record per id.
+  (4) The tracy wrapper needs `TT_METAL_HOME` set to this checkout.
+- Tests added: `test_g6_to_layout_ttnn_calls.py` (50 device forms, one per refusal reason of `ttnn_unit_test_refusals.md` and the
+  traced categories, plus 24 host-tensor forms and a no-fallback source check: compared with ttnn.to_layout on the same input;
+  every device form was refused before), `test_g6_to_layout_r7_padding_ab.py` (A/B + zero-padding check of the nine ragged
+  production forms), `test_g6_to_layout_generic_ab.py` (A/B of generic_relayout forms). Changed: `test_g6_to_layout.py` (rank 5 and
+  a sharded memory_config are now accepted and equal stock), `test_g6_to_layout_bf8b_sharded.py` (a bf16 shard now runs
+  generic_relayout, bit-exact).

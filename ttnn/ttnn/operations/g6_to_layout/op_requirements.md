@@ -185,7 +185,7 @@ Rules for every form this refinement adds: the output must equal native ttnn's o
 
 **Outcome**: same-layout calls return the input with no program (a tie with stock, the most a no-op can do). The Panoptic mismatch was the bfp8 rounding: stock rounds once, half up, for rows wider than one tile, and ours double-rounded. It is fixed with `bfp8_pack_precise` for those rows (`bfp8_pack_precise_for`), the SFPU mantissa pass removed (R6 back on the tilize helper), and the tile padding zeroed like stock's. The output is bit-identical to stock, padding included, on every row of 1..32 tiles tried. Device ns g6 / stock, before → after: c16 1,101 → 1,176 / 10,334; Q3 1,741 → 1,552 / 2,287; [1,2,70,208] 1,956 → 2,442 / 8,436; [1,1024,512] 7,514 → 6,873 / 6,536 (was already slower than stock, not a model form). The ragged forms are now bound by the padding zeros (26 rows plus per-live-row 32-B column tails). Next lever: zero a stage slot's padding once and re-zero only what a later block's live rows overwrote. Not done because every model form is already ≥ 2× under stock. Stock's lone double-rounded tile on some 33+-tile rows and R5's unwritten bf16 padding are recorded in the changelog.
 
-### [ ] Refinement 7 — g6_to_layout answers every ttnn.to_layout call itself (no native fallback)
+### [x] Refinement 7 — g6_to_layout answers every ttnn.to_layout call itself (no native fallback)
 
 **Type**: feature
 
@@ -199,3 +199,5 @@ Rules for every form this refinement adds: the output must equal native ttnn's o
 - The module has no fallback: `grep -n "ttnn\.to_layout(" ttnn/ttnn/operations/g6_to_layout/*.py` finds no call of the native op, and `NATIVE_FALLBACK` is gone.
 - ttnn's own unit tests that call `ttnn.to_layout` pass with the shim that switches `ttnn.to_layout` to `g6_to_layout` and every call is answered by `g6_to_layout` (the shim counts refusals; zero allowed).
 - The A/B against stock on the production scenarios shows no case that was faster before and is slower now; list the cases that tie or lose in the changelog.
+
+**Outcome**: no fallback left; every device call outside R1–R7 runs generic_relayout (any 1/2/4-byte dtype, rank, sharded / ND placement, pad value, sub_core_grids, dtype change via a compute copy), host tensors are converted on the host, and R5 now writes stock's zero tile padding. ttnn's 1950 to_layout tests through the shim: 1942 pass + 8 xfail(strict) like stock, 5346 calls answered, 0 refusals; golden 91/91. The nine ragged production RM→TILE forms stay 4–18× under stock (e.g. c1989 5,475 vs 27,104 ns). generic_relayout itself is RISC-copy bound and slower than stock on the unit-test forms (width-sharded [1,1,256,32768] 407 vs 8.4 µs); next lever: Tensix tilize/untilize for its reorder (no model form reaches it).
