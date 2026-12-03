@@ -754,6 +754,10 @@
   "cross_branch_mismatch_5120": 0,
   "cross_branch_repeat_mismatch_5120": 0
  },
+ "DS.1": {
+  "selftest_failed": 0,
+  "selftest_passed": 11
+ },
  "FIX.46": {
   "determinism_max_abs_diff": 0.0
  },

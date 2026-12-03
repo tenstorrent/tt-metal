@@ -1,0 +1,58 @@
+{
+ "used": [
+  {
+   "id": "DS41-402",
+   "how": "ckv_round_bfp4.hpp is included by root path from the rope chain, unpack_fp8_rows and ckv_bfp4: the plan puts one copy in ds41/common/kernels (B1) and points each copy there",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-399",
+   "how": "fabric_all_gather_py.py is a live planner (ccl.py _num_banks, glm53 plan), not a dead generic route: the plan copies its planner part into ds41/host/fabric_plan.py and keeps the original for glm53",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-179",
+   "how": "the core audit classifies Python-built and fork programs by name: led to checking test_core_audit's name classifier for the renames (DS41-467)",
+   "traced": true,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "how a model namespace registers end to end (fork_op.py ensure_namespace + ttnn/__init__.py _attach_bringup_submodules + bringup/__init__.py __getattr__) and that a Python package folder named like its op hides the C++ op: now DS41-467 and the report's build section",
+  "which model functions probe fork options through __doc__ (now DS41-466)",
+  "that CC.1's test_core_audit.py names the retired combine_rf, which the CL.1 tree lint counts as a dead MoE reference: the DS.1 gate fails on HEAD (now DS41-468)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "report-only step (inventory and plan, no code change); the plan pads, duplicates or inflates no work; it only copies, cleans and renames ops"
+  }
+ ],
+ "cited_only": [
+  "DS41-466",
+  "DS41-467",
+  "DS41-468"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "DS.1",
+  "role": "fix",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-03T10:59:48",
+  "head": "951bfea5411",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/DS.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/DS.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/DS.1.fix.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md"
+  ]
+ }
+}

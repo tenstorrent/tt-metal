@@ -2380,3 +2380,23 @@
   BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode CORES_TAG=_cc1_5120 scripts/run_safe_pytest.sh --run-all
   --no-precompile models/demos/deepseek_v41_flash_d_p/tests/perf/test_core_audit.py"`; gate
   `PYTHONPATH=$PWD python -m models.demos.common.bringup gate CC.1 --spec $BRINGUP_SPEC --check`.
+
+## DS.1 (fix.1, 2026-12-03): ds41 op folder inventory and move plan (report only)
+
+- What: results/DS.1_report.md. It has one row per custom op folder DS41 calls (20), the 9 native ops and the binding
+  the branch added outside ttnn/ttnn/bringup, the Python-built programs, how `ttnn.bringup.ds41` registers, and a move
+  plan in 8 batches (B0-B7). No code change, no device.
+- Method: AST scan of every `ttnn.bringup.*` call in tt/ (kwargs and file:line); kwargs passed through dicts read by
+  hand (mhc.py collapse_kwargs / feed_kwargs, norm.py `_fork`). Other users from a grep of `models/demos/*/tt`. Stock
+  means origin/main d20579bf5ff (merge base d8954a394ca; the branch's own C++ = `git diff d8954a394ca HEAD`).
+  Shipped = the settings.py defaults plus CC.1P's packed switches.
+- Gotchas found: the spec has no `forks.namespace`; doc-string probes (DS41-466); the core audit's name classifier
+  and package shadowing (DS41-467); `ckv_bfp4` / `bfp_round` still `generic_op` but off the shipped paths (P1.8);
+  `grouped_matmul_ttnn/bank.py:32` imports moe_block_ttnn; `ckv_round_bfp4.hpp` is included from 3 places by root path.
+- `bringup/results/fork_calls.json` is from 2026-11-18 (stale); B0 records it again before any cleaning.
+- Untracked leftovers `ttnn/ttnn/bringup/{fabric_all_gather_ttnn,moe_grouped_topk}/` (only `__pycache__`), not touched.
+- Rule 20: no per-chunk value touched (report only).
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate DS.1 --spec $BRINGUP_SPEC --check`.
+- Gate: `gate DS.1 --check` FAIL, not from this step's files. tree_import_errors = 0 (ok, 1658 modules), but the
+  test's dead-MoE-reference check finds `"combine_rf"` in `tests/perf/test_core_audit.py:75` (added by CC.1
+  910018dc83c), on this checkout and on model_bringup (DS41-468). The fix is a one-word test edit outside DS.1's paths.

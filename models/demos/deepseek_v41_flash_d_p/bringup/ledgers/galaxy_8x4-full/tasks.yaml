@@ -2267,3 +2267,50 @@ tasks:
   brief:
     prior_work: CC.1
     details: Gate only. A failure goes to the overseer.
+- id: DS.1
+  title: 'OWNER 2026-12-03: inventory and move plan for the ds41 op folder (ttnn/ttnn/bringup/ds41, ttnn.bringup.ds41.*): every custom op DeepSeek-V4.1 Flash calls, its origin, what of it DS41 uses, what
+    goes, its new name (report only)'
+  step: perf
+  role: fix
+  precheck: false
+  device: false
+  ab_mode: none
+  deps:
+  - CC.1P
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/DS.1_report.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md
+  gate:
+    cmd: scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/selftest/test_fork_scope.py
+    metrics: {}
+  brief:
+    prior_work: 'ttnn/ttnn/bringup/INDEX.md; ttnn/ttnn/bringup/fork_op.py; the op provenance list (models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md, known_issues.md); results/MN.1_report.md and results/FIX.49_report.md
+      (standalone DS4.1: what came from llk_helper_library); results/CC.1_report.md'
+    details: 'OWNER 2026-12-03: "I need to break the habit of forking ops into the bringup folder and then changing them indefinitely so they are adapted to every model I bring up. Every model gets a folder
+      in bringup, every op (forked from TTNN, OR found in the bringup folder working for other models and extended, OR used as-is) gets created in that folder. ... a DS41 folder in bringup, and every custom
+      op it uses moved there. This means cleaning the op from any stuff NOT used by deepseek 4.1 flash. Also renaming (_xing refers to the xing model ...: no xing-only stuff left). The op names suggest
+      they are made / tested for ds41 only (no maintenance commitment): ttnn.bringup.ds41." And: "everything we did to stock MoE is DS41-specific, so it should be moved there. Any cpp ops that DS41 bringup
+      process generated should also be in ds41."
+
+      This task is the INVENTORY AND PLAN only (code reading, no device, no code change). Write results/DS.1_report.md with one row per op DeepSeek''s code calls (tt/, bringup/hooks.py, its tests'' model
+      path) that is not stock TTNN on origin/main @ d20579bf5ff:
+
+      - every ttnn.bringup.* op (Python and C++), the MoE fork (moe_block and the forks it calls: dispatch, combine, moe_ag, moe_grouped_topk, flat_routed_expert, unified_routed_expert_ffn, ...), every
+      C++ op or binding the branch added outside ttnn/ttnn/bringup for DS41 (ttnn/cpp/ttnn/operations, ttnn/cpp/ttnn-nanobind, e.g. the native device ops and the fabric binding), and the Python-built programs
+      (chunk_program etc.);
+
+      - for each: current path and registered name; origin (stock op it forks, another model''s fork, llk_helper_library, or generated for DS41); other models that call it (grep models/demos/*/tt); the
+      options / modes / code paths DS41 reaches at its shipped settings (5120 default, the packed 8192 switches) and those it does not (other models'' options, xing-only modes, dead arms), with file:line;
+      the kernels / program factories that only the unused paths reach; its tests and which shapes are DS41''s;
+
+      - the new name ttnn.bringup.ds41.<op> (no model history in names: no _xing, no _v2 unless two exist) and new path ttnn/ttnn/bringup/ds41/<op>/;
+
+      - what happens to the original: stays (another model or llk_helper_library uses it: the owner does not want helper-library code removed) or deleted (DS41 was its only user);
+
+      - the build: how ttnn.bringup.ds41 registers (one nanobind submodule; CMake), and anything that blocks a copy (shared kernel headers, _contract.py, _testing helpers: copy what ds41 needs into the
+      folder).
+
+      End with a move plan in batches (each batch one gated task: bit-identical against the CC.1 references bt_cc1_5120 / bt_cc1_8192 / bt_cc1_8192_decode, determinism 0, no rebuild, the op tests of the
+      moved ops on DS41''s shapes only), smallest risk first, and the estimated size of each. Plain words, a table per batch, no history.'
