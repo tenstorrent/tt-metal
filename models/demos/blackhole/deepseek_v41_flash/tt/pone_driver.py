@@ -15,7 +15,10 @@ token of a piece that does not end its prompt); a step with a final item syncs a
 
 Nothing here touches the device. The device work sits behind ``PBackend`` (the store / apc / tail tracks build it; ``PLAN.md`` Ph1-Ph3):
 
-    begin(user, rid, start, total, nocommit)   bind the request to the user's pages; start > 0 = an APC hit or a preempted request's own blocks: restore (KeyStore -> k_cache, halos)
+    begin(user, rid, start, total, nocommit) -> h or None    bind the request to the user's pages; start > 0 = an APC hit or a preempted request's own blocks: restore (KeyStore -> k_cache,
+                                               halos). Returns the start P really computes from (A-10; None = ``start``): h < start when the hit was lost between ``place()``
+                                               and the bind (reservation TTL / cancel): a text request is re-planned from h, an image request restarts from position 0
+                                               through the plugin (``request_restart_from_zero``; vLLM stripped the pixels of the images below the hit)
     chunk(user, tokens, lo, hi, size, final, vis, want_logits) -> event   enqueue P on [lo, hi) as one chunk of ``size`` (a legal P chunk >= hi - lo, pad rows masked), write back
                                                through the page table, publish the 512-blocks that end in it (APC commit; never for a nocommit binding); no device read.
                                                ``vis``: None for a text request, else the chunk's ``vision_p.VisChunk`` (``p_vision.chunk_vis(seq, lo, size)``) for the
@@ -315,6 +318,17 @@ class PLifecycle:
         life.state = DECODE
         self.counts["decode"] += 1
 
+    def rebase(self, user, start):
+        """A-10: the backend bound a BOUND life (no chunk yet) at ``start`` below its planned start (a lost prefix hit): the life starts there."""
+        life = self.lives.get(int(user))
+        if life is None or life.state != BOUND or life.chunks:
+            raise PLifecycleError(f"rebase of user {user} in state {self.state(user)}")
+        if not 0 <= int(start) <= life.start:
+            raise PLifecycleError(f"rebase of user {user} to {start}: outside [0, {life.start}]")
+        life.start = life.pos = int(start)
+        life.reported = -1
+        self.counts["rebase"] = self.counts.get("rebase", 0) + 1
+
     def abort(self, user):
         """-> the state the user was in (FREE: nothing to do). Any state -> FREE."""
         user = int(user)
@@ -367,8 +381,12 @@ class NoBackend:
 class PPrefill:
     """The P-only prefill driver (module docstring). ``backend``: a ``PBackend``; ``cap``: ``PCapacity``; ``release_user``: optional callable(user) that returns pages + APC binding on abort."""
 
-    def __init__(self, backend, cap=None, release_user=None, log=print, chunk_vis=None):
+    def __init__(self, backend, cap=None, release_user=None, log=print, chunk_vis=None, restart=None):
         self.backend = backend
+        # (A-10: callable(request id) that restarts a request from position 0 with all its images: the plugin's request_restart_from_zero; ``restarted``: the users
+        # of the last ``run`` whose request was handed back that way (they computed nothing))
+        self.restart = restart
+        self.restarted = set()
         self.cap = cap or PCapacity.from_env()
         self.release_user = release_user
         self.log = log
@@ -418,6 +436,7 @@ class PPrefill:
         never publishes (default: every image request in ``vis``; the adapter passes the vision track's ``bind_policy``: keyed image requests commit like text).
         """
         items = [PItem(*it) for it in items]
+        self.restarted = set()
         users = [it.user for it in items]
         if len(set(users)) != len(users):
             raise ValueError(f"a user appears twice in one prefill step: {users}")
@@ -442,7 +461,24 @@ class PPrefill:
                 # ``vis`` holds every image request of the step (value: its VisionSeq so far, or None): bound nocommit (never published / resumed, PLAN.md J)
                 noc = (u in nocommit) if nocommit is not None else (vis is not None and u in vis)
                 self.lc.bind(u, rid, st, total, nocommit=noc)
-                self.backend.begin(u, rid, st, total, noc)
+                got = self.backend.begin(u, rid, st, total, noc)
+                h = st if got is None else int(got)
+                if h != st:  # A-10: the backend could not honour the start (a lost prefix hit)
+                    if not 0 <= h < st:
+                        self.abort(u)
+                        raise PLifecycleError(
+                            f"backend began user {u} (request {rid}) at {h}, the piece starts at {st}"
+                        )
+                    if vis is not None and u in vis:
+                        self._restart_from_zero(u, rid, st)
+                        out[u] = (0, None)
+                        continue
+                    self.log(
+                        f"pone: request {rid} on user {u}: its prefix hit at {st} was lost; P computes it from {h}"
+                    )
+                    self.lc.rebase(u, h)
+                    self.stats["lost_starts"] = self.stats.get("lost_starts", 0) + 1
+                    st = h
             img = vis is not None and u in vis
             for ch in plan_chunks(st, e, self.cap.sizes):
                 self._throttle()
@@ -491,6 +527,22 @@ class PPrefill:
             out[u] = got[u]
             self.lc.decoding(u)
         return out
+
+    def _restart_from_zero(self, u, rid, st):
+        """A-10, an image request whose hit was lost at bind time: vLLM stripped the pixels of the images below ``st``, so P cannot compute [0, st) here; the
+        request computes nothing, its life ends, and the plugin restarts it from 0 with every image (the vis-rejected row's path). Loud without the hook / request id.
+        """
+        self.abort(u)
+        if self.restart is None or rid is None:
+            raise ValueError(
+                f"pone: image request {rid} on user {u} lost its prefix hit at {st}; it needs a restart from 0 and there is no restart hook / request id"
+            )
+        self.restart(rid)
+        self.restarted.add(u)
+        self.stats["restarts"] = self.stats.get("restarts", 0) + 1
+        self.log(
+            f"pone: image request {rid} (user {u}) lost its prefix hit at {st}: restarted from position 0 with every image"
+        )
 
     def _chunk_vis(self, seq, lo, n):
         if self.chunk_vis is None:
@@ -576,7 +628,7 @@ def build(gen):
     gen_log(
         f"pone ON: every prefill runs on P ({type(backend).__name__}); step {cap.step_tokens} tokens, sizes {cap.sizes}, {cap.step_users} request(s) per step, {cap.inflight} chunk(s) in flight"
     )
-    return PPrefill(backend, cap, release_user=None, log=gen_log)
+    return PPrefill(backend, cap, release_user=None, log=gen_log, restart=_restart_hook)
 
 
 def gen_log(msg):
@@ -607,6 +659,15 @@ def _resume_from_own_blocks(gen, i, rid, toks, total, st):
             paged.idx.cancel(rid)
         return None
     return plan.user, int(plan.hit_tokens)
+
+
+def _restart_hook(rid):
+    """A-10: PPrefill's restart (an image request whose hit was lost at bind time) -> the plugin's ``request_restart_from_zero``; loud without it"""
+    try:
+        from vllm_tt_plugin.prefix_hooks import request_restart_from_zero
+    except ImportError as e:
+        raise ValueError(f"pone: image request {rid} needs a restart from 0 and the plugin has no restart hook") from e
+    request_restart_from_zero(rid)
 
 
 def _request_restarts(rejected, request_ids, phys):
@@ -817,6 +878,8 @@ def prefill_forward(
     run = [it for i, it in enumerate(items) if i not in skipped and i not in restart]
     if run:
         res = gen.pp.run(run, total_map, final_map, rid_map, vis_map, want_logits, nocommit=noc_users)
+        # (A-10: rows whose request P handed back to the plugin for a restart from 0 computed nothing: like the vis-rejected rows)
+        restart = set(restart) | {i for i in range(N) if phys[i] in getattr(gen.pp, "restarted", ())}
     else:
         res, gen.pp.last = {}, {"skipped": len(skipped), "restart": len(restart)}
     for i in restart:  # (nothing computed; the plugin drops this row's token and preempts the request)

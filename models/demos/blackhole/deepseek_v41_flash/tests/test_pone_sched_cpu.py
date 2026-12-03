@@ -832,3 +832,171 @@ def test_rejected_image_row_restarts_from_zero(monkeypatch):
     monkeypatch.setitem(sys.modules, "vllm_tt_plugin.prefix_hooks", SimpleNamespace())  # (a plugin without the hook)
     with pytest.raises(ValueError, match="restart hook"):  # allow-pytest.raises: CPU test with --noconftest
         _call(a, [(2, "IMG2", t, 4096, 6000)], mm={"pv": ["px"], "spans": [IMG_SPAN]})
+
+
+# ---- A-10: the backend's begin() returns the start P really computes from (a lost prefix hit) --------------------------------------------------------------------------------
+
+
+class LosingBackend(FakeBackend):
+    """``begin`` cannot honour the start of the request ids in ``lose`` (binds them at 0); others: the start (``none``: returns None, a backend without A-10)"""
+
+    def __init__(self, lose=(), none=False):
+        super().__init__()
+        self.lose, self.none = set(lose), none
+
+    def begin(self, user, rid, start, total, nocommit):
+        super().begin(user, rid, start, total, nocommit)
+        if self.none:
+            return None
+        return 0 if rid in self.lose else start
+
+
+def test_a10_lost_text_hit_is_replanned_from_zero():
+    lines = []
+    be = LosingBackend({"a"})
+    pp = PD.PPrefill(be, _cap(), log=lines.append)
+    t = _tok(9000)
+    out = pp.run([(1, t, 6144, 9000)], {1: 9000}, {1: True}, {1: "a"})
+    assert [(c[2], c[3], c[4]) for c in be.calls if c[0] == "chunk"] == [(0, 5120, 5120), (5120, 9000, 4096)]
+    assert out[1][0] == 101 and pp.lc.state(1) == PD.DECODE and pp.lc.life(1).start == 0
+    assert pp.stats["lost_starts"] == 1 and pp.lc.counts["rebase"] == 1 and any("was lost" in l for l in lines)
+    pp.lc.check()
+
+
+@pytest.mark.parametrize("none", [False, True])
+def test_a10_honoured_start_and_old_backends_unchanged(none):
+    be = LosingBackend(none=none)
+    pp = PD.PPrefill(be, _cap())
+    t = _tok(9000)
+    pp.run([(1, t, 6144, 9000)], {1: 9000}, {1: True}, {1: "a"})
+    assert [(c[2], c[3]) for c in be.calls if c[0] == "chunk"] == [(6144, 9000)]
+    assert pp.lc.life(1).start == 6144 and "lost_starts" not in pp.stats
+
+
+def test_a10_lost_image_hit_restarts_from_zero():
+    asked = []
+    be = LosingBackend({"img"})
+    pp = PD.PPrefill(be, _cap(), restart=asked.append, chunk_vis=lambda seq, lo, n: ("vis", lo, n))
+    t, t2 = _tok(9000), _tok(3000, 3)
+    out = pp.run(
+        [(1, t, 6144, 9000), (2, t2, 0, 3000)],
+        {1: 9000, 2: 3000},
+        {1: True, 2: True},
+        {1: "img", 2: "txt"},
+        vis={1: None},
+    )
+    assert asked == ["img"] and out[1] == (0, None) and out[2][0] == 102 and pp.restarted == {1}
+    assert (
+        pp.lc.state(1) == PD.FREE
+        and ("drop", 1) in be.calls
+        and not [c for c in be.calls if c[0] == "chunk" and c[1] == 1]
+    )
+    assert pp.stats["restarts"] == 1
+    pp.lc.check()
+
+
+def test_a10_lost_image_hit_without_restart_hook_is_loud():
+    be = LosingBackend({"img"})
+    pp = PD.PPrefill(be, _cap(), chunk_vis=lambda seq, lo, n: None)
+    with pytest.raises(ValueError, match="no restart hook"):  # allow-pytest.raises: CPU test with --noconftest
+        pp.run([(1, _tok(9000), 6144, 9000)], {1: 9000}, {1: True}, {1: "img"}, vis={1: None})
+    assert pp.lc.state(1) == PD.FREE
+
+
+def test_a10_begin_past_the_start_raises():
+    class Ahead(FakeBackend):
+        def begin(self, user, rid, start, total, nocommit):
+            return start + 512
+
+    pp = PD.PPrefill(Ahead(), _cap())
+    with pytest.raises(PD.PLifecycleError, match="piece starts at"):  # allow-pytest.raises: CPU test with --noconftest
+        pp.run([(1, _tok(9000), 6144, 9000)], {1: 9000}, {1: True}, {1: "a"})
+    assert pp.lc.state(1) == PD.FREE
+
+
+def test_a10_rebase_only_before_the_first_chunk():
+    lc = PD.PLifecycle()
+    lc.bind(0, "r", 4096, 9000)
+    with pytest.raises(PD.PLifecycleError):  # allow-pytest.raises: CPU test with --noconftest
+        lc.rebase(0, 5000)
+    lc.rebase(0, 0)
+    lc.enqueue(0, 0, 5120, False)
+    with pytest.raises(PD.PLifecycleError):  # allow-pytest.raises: CPU test with --noconftest
+        lc.rebase(0, 0)
+    lc.check()
+
+
+class LosingIndexBackend(IndexBackend):
+    """the real block index: a reservation lost before the bind -> bind at 0 (bind_new), begin returns 0 (as tt/p_apc.PoneApc.begin)"""
+
+    def begin(self, user, rid, start, total, nocommit):
+        FakeBackend.begin(self, user, rid, start, total, nocommit)
+        plan = self.idx.bind(rid, start, user=user, prompt_len=total) if start > 0 else None
+        h = start
+        if plan is None or plan.hit_tokens != start:
+            self.idx.release(rid)
+            plan = self.idx.bind(rid, 0, user=user, prompt_len=total)
+            h = 0
+        self.rid[user] = rid
+        if nocommit:
+            self.nocommit.add(user)
+        return h
+
+
+def test_a10_lost_reservation_on_the_real_index_drains():
+    idx = _index()
+    be = LosingIndexBackend(idx)
+    pp = PD.PPrefill(be, _cap(), release_user=be.release)
+    t = _tok(12000, seed=9)
+    pp.run([(0, t, 0, 5120)], {0: 12000}, {0: False}, {0: "a"})
+    pp.run([(0, t, 5120, 10240)], {0: 12000}, {0: False}, {0: "a"})
+    pp.abort(0)
+    plan = idx.plan_hit("b", t.numpy(), 12000, max_hit=12000)
+    assert plan.hit_tokens == 10240
+    idx.cancel_user(plan.user)  # (lost between place() and the bind)
+    n0 = len(be.calls)
+    out = pp.run([(plan.user, t, 10240, 12000)], {plan.user: 12000}, {plan.user: True}, {plan.user: "b"})
+    assert out[plan.user][0] == 100 + plan.user and pp.lc.life(plan.user).start == 0
+    assert [(c[2], c[3]) for c in be.calls[n0:] if c[0] == "chunk"] == [(0, 5120), (5120, 10240), (10240, 12000)]
+    pp.abort(plan.user)
+    _drained(idx)
+
+
+def test_a10_adapter_skips_the_book_of_a_restarted_image_row(monkeypatch):
+    """an image row whose (reserved) hit is lost at bind time: the plugin's restart hook gets its id, the row returns 0, its token book / tracker are not updated"""
+    import sys
+
+    monkeypatch.setenv("DSV41_PONE_IMAGES", "1")
+    asked = []
+    pv = _FakePV()
+    _with_fake_pv(monkeypatch, pv)
+    monkeypatch.setitem(sys.modules, "vllm_tt_plugin", SimpleNamespace())
+    monkeypatch.setitem(
+        sys.modules, "vllm_tt_plugin.prefix_hooks", SimpleNamespace(request_restart_from_zero=asked.append)
+    )
+    orig = PD.place
+
+    def place_with_hit(gen, toks, starts, ends, empty_slots, request_ids=None, totals=None):
+        phys, eff, hits = orig(gen, toks, [0] * len(ends), ends, empty_slots, request_ids, totals)
+        return (
+            phys,
+            [int(x) for x in starts],
+            set(i for i, st in enumerate(starts) if int(st) > 0),
+        )  # (as a reserved APC hit)
+
+    monkeypatch.setattr(PD, "place", place_with_hit)
+    a = FakeAdapter()
+    a.be = LosingBackend({"IMG"})
+    a.pp = PD.PPrefill(a.be, _cap(), restart=PD._restart_hook)
+    a.pp.chunk_vis = pv.chunk_vis
+    out = _call(
+        a,
+        [(0, "IMG", _tok(7000, 13), 4096, 7000), (1, "TXT", _tok(3000, 12), 0, 3000)],
+        mm={"pv": ["px", None], "spans": [IMG_SPAN, []]},
+    )
+    p_img, p_txt = a.slots.physical(0), a.slots.physical(1)
+    assert asked == ["IMG"] and out.tolist() == [0, 100 + p_txt]
+    assert a.pp.lc.state(p_img) == PD.FREE and a.pp.restarted == {p_img}
+    assert int(a.book.n[p_img]) == 0 and p_img not in a.inprog.parked() and int(a.book.n[p_txt]) == 3000
+    a.release_request(0)  # (the plugin preempts IMG)
+    assert p_img not in a.slots.live
