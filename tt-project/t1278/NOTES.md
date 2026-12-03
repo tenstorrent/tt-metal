@@ -117,7 +117,7 @@ Grain (new and old join minus float join, luma, the 12 fade frames of 3 seams):
   dots, new denser), no repeated pattern from frame to frame. Only the x128 mean-signed panel of the still box
   shows a finer salt-and-pepper texture for new than for old. Not a visible grain; reported, as the spec asks.
 
-## Step 3b check: other threshold patterns (15:45 PST) - the miss is not the luck of seed 0
+## Step 3b check: other threshold patterns (15:41 PST) - the miss is not the luck of seed 0
 `seeds1278.py <tree> 1 2 3` (rows-3b-seeds.json): the same join with the pattern drawn from seeds 1, 2, 3.
 No seed is picked by its result; the commit keeps seed 0. Lossless frames 0-68, t0 9, against L.cpu:
 
@@ -131,7 +131,7 @@ No seed is picked by its result; the commit keeps seed 0. Lossless frames 0-68, 
 All four read +0.054 to +0.062 at phase 3 in leaves and grid: the rest is what any 8-bit fade of 8-bit
 chunks leaves (rounding twice), not this pattern.
 
-## Steps 4-6: not run (decided 15:46 PST)
+## Steps 4-6: not run (decided 15:43 PST)
 - Step 3b missed its line, and the spec says: "If a test misses: land nothing and return the numbers as a
   proposal." So there is no landing head for step 5's "device test on the exact landing head".
 - The line was not free either: at 15:37 PST the blx04 broker showed job 527 (task 1277) running and jobs 528
@@ -152,3 +152,15 @@ B. For "within 0.05" on the saved decodes, the overlap frames must be blended be
    decode and add work per chunk; not this task's change.
 The change in A adds one float add of a per-pixel pattern per fade frame on the host (5 of every 17 frames),
 in the scratch frames the fade already uses. No time was measured.
+
+## Wrap-up (15:47 PST)
+- Independent review (fresh context, opus, the spec and `git diff 68ead95632ea..7a2733604bfa` only): pass, two
+  nits. (1) the first decode at a new frame shape lets up to 8 join threads each build the pattern once (about
+  30 MB of temporary memory a thread, one time); drawing it as uint8 would shrink that but changes the pattern,
+  so it was left for the landing task, which reruns the rows anyway. (2) of the three new tests only
+  `test_one_level_apart_...` fails on the old code; the other two guard what must not change.
+- `ttp slop --diff 68ead95632ea..HEAD`: "models: magic +4" (256, 0.5 in the pattern; 0, 255 were there).
+- `ttp checks` on 7a2733604bfa: started 15:45 PST, result in the run folder (state/runs/4643/checks.out).
+- State at hand-off: nothing landed, nothing pushed, no device job, no note to sulphur. The branch
+  `ttp/t1278-fix-the-device-s-8-bit-chunk-join-puts-t` holds the one code commit; it must not go to ltx-rt
+  without the decision in "Proposal".
