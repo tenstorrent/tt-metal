@@ -1,0 +1,41 @@
+RULE.txt of task #1230, written 2026-12-03 06:00 PST, before any new clip of this task existed (job A not submitted).
+The only clips read before it are the kept Euler exports of tasks 1150/1168 (step 0, labelled as such). Never rewritten
+after a result; an addition is a new dated paragraph at the end that says what it adds.
+
+(i) How each row is read
+Clips: 10 s (243 frames), 1344x768, seed 44, case ex4 (hedgehog), rendered as serving at ltx-server 875cd5289 renders
+the mode, with one thing changed between the two clips of a pair: MINIMAX_H3_SAMPLER=euler against =lcm. The start
+noise of a pair must be the same (sha256 in each record); a pair whose noise differs is not a pair and is said so.
+Measured file: the served export of the lossless frames (x264 veryfast crf 17, yuv420p, no sharpen); every row says
+"served export". The lossless frames are kept beside it.
+Tools, chat's own, run unchanged: /home/smarton/chat-run/method.py, dark.py, first.py, start picture
+/home/smarton/chat-int/deploy/monitor/mode_matrix_inputs/ex4/first.jpg.
+  luma offset f0 f8 f24 f120: method.py "luma" mean of frame n against the start picture on still pixels, in grey
+      levels (negative = darker than the picture); the gain is its fit slope a (Y[n] = a*Ypic + b).
+      dark.py's "frame n vs frame 0" fit is given beside it: the drift after the anchor itself.
+  detail f0 f8 f24 f120: method.py "sharp": Laplacian variance of frame n as a share of the start picture's.
+  flicker: method.py static_still (frames 24..end, per-frame mean step removed), with first.py's two regions,
+      sign text (1150,300,192) and leaves (0,270,192).
+Per arm (forwards count) the conclusion words mean:
+  darkening removed: LCM's luma offset at frames 8, 24 and 120 is each within 2 grey levels of its own frame 0 AND
+      nearer the picture than Euler's at each. "reduced": nearer the picture than Euler's by 1 level or more at each
+      of the three frames, but not within 2 of frame 0. Else "not removed".
+  blur removed: LCM's detail at frames 8, 24 and 120 is each 0.94 or more of the picture's (the low end serving
+      quotes for Chili). "reduced": above Euler's by more than 5% at each of the three. Else "not removed".
+  more flicker than Euler: LCM's static_still above 1.10 x Euler's (the ratio is given either way).
+  A word is used only where the stills (frames 0, 8, 24, 120 beside the start picture) agree with the numbers.
+
+(ii) "Safe" for LCM at 4 forwards with first+last frames (a stream clip) and with a reference
+LCM is safe in a cell when all of these hold against the Euler clip of the same job and noise:
+  1. anchored frames match their pictures as well as under Euler: luma offset within 2 grey levels of Euler's and
+     detail within 10% of Euler's (first+last: frame 0 against first.jpg and the last frame against last.jpg, the
+     same fit and Laplacian share over the whole frame, the picture cover-cropped to 1344x768 as the request sends it;
+     a plain reference picture is not an anchored frame, so for it this point compares frames 0, 8, 24 and 120 of the
+     LCM clip with the Euler clip's: mean luma within 2 levels... of Euler's is NOT required there, only reported);
+  2. no stretch of more than 10 frames with mean luma under 0.85 x frame 0's;
+  3. no single-frame flash: no frame whose mean luma is more than 3 grey levels from the mean of its two neighbours;
+  4. still-pixel flicker (static_still) not more than 1.25 x Euler's;
+  5. nothing visibly wrong on the stills (frames 0, 8, 24, 120, the last frame; first+last also the frames around
+     any jump of the mean-luma curve).
+One failed point = not safe, with the figure that decided. A cell whose clip could not be rendered (no weight leaf,
+no time on the box) is "not tested on the device", never "safe".
