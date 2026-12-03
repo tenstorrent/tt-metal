@@ -912,7 +912,10 @@ def test_minimal_matmul_strided_reduce_scatter_counters_move_on_cache_hit(
 @pytest.mark.parametrize(
     "device_params, topology",
     [
-        ({"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING}, ttnn.Topology.Ring),
+        (
+            {"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING, "trace_region_size": 16 * 1024 * 1024},
+            ttnn.Topology.Ring,
+        ),
     ],
     indirect=["device_params"],
     ids=["fabric_ring"],
@@ -926,7 +929,9 @@ def test_minimal_matmul_strided_reduce_scatter_moved_buffers_on_cache_hit(
     rewrite), move one tensor at a time, and finally run on reallocated tensors. Each output must match torch and, byte
     for byte, a fresh-cache run of the same inputs. Every call runs one program merged over the ring's devices.
     rows_free: an explicit worker count keeps the rows out of the key, so sets D and E (640 rows) hit the entry built
-    at 512 rows, alternating with A (D -> A -> E -> D), and the reallocated set has 640 rows."""
+    at 512 rows, alternating with A (D -> A -> E -> D), and the reallocated set has 640 rows.
+    fixed_rows: dispatch retargets the recorded slots in place, so the hits then go on around a trace capture + replay
+    and around loading another set of sub-devices and back, each still byte-equal to a fresh-cache run."""
     import torch
 
     K, N = 256, 512
@@ -1003,10 +1008,7 @@ def test_minimal_matmul_strided_reduce_scatter_moved_buffers_on_cache_hit(
     )
     calls = [0]
 
-    def run(pick):
-        """Runs `pick` (slot -> set) and returns the per-device MM and RS outputs; the RS output is a set's buffer,
-        so it is read back before a later call overwrites it. The MM output is checked unwindowed only (windowed, it
-        holds the last blocks per core)."""
+    def launch(pick):
         dev = {name: sets[pick[name]][1][name] for name in slots}
         s = calls[0] % 2
         calls[0] += 1
@@ -1034,9 +1036,19 @@ def test_minimal_matmul_strided_reduce_scatter_moved_buffers_on_cache_hit(
             mm_progress_counters=dev["progress"],
             mm_credit_counters=dev.get("credit"),
         )
-        ttnn.synchronize_device(mesh_device)
+        return mm_out, rs_out
+
+    def per_device(mm_out, rs_out):
         outs = [rs_out] if mm_window_blocks is not None else [rs_out, mm_out]
-        return mm_out, rs_out, [[ttnn.to_torch(t) for t in ttnn.get_device_tensors(o)] for o in outs]
+        return [[ttnn.to_torch(t) for t in ttnn.get_device_tensors(o)] for o in outs]
+
+    def run(pick):
+        """Runs `pick` (slot -> set) and returns the per-device MM and RS outputs; the RS output is a set's buffer,
+        so it is read back before a later call overwrites it. The MM output is checked unwindowed only (windowed, it
+        holds the last blocks per core)."""
+        mm_out, rs_out = launch(pick)
+        ttnn.synchronize_device(mesh_device)
+        return mm_out, rs_out, per_device(mm_out, rs_out)
 
     def fresh_run(pick, label):
         """A fresh-cache run of `pick`, checked against torch; returns its per-device outputs."""
@@ -1103,7 +1115,40 @@ def test_minimal_matmul_strided_reduce_scatter_moved_buffers_on_cache_hit(
         ttnn.deallocate(t)
     all_c = all_of("C")
     _, _, realloc_hit = hit(all_c)
-    assert_matches_fresh(realloc_hit, fresh_run(all_c, "reallocated"), "reallocated")
+    fresh_c = fresh_run(all_c, "reallocated")
+    assert_matches_fresh(realloc_hit, fresh_c, "reallocated")
+    if len(rows) > 1:
+        return
+
+    all_b = all_of("B")
+    fresh_b = fresh_run(all_b, "B")
+    mesh_device.disable_and_clear_program_cache()
+    mesh_device.enable_program_cache()
+    run(all_c)
+    assert_matches_fresh(hit(all_b)[2], fresh_b, "hit before the trace")
+    entries = mesh_device.num_program_cache_entries()
+    trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    traced = launch(all_c)
+    ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+    try:
+        assert mesh_device.num_program_cache_entries() == entries, "the trace capture was not a program-cache hit"
+        ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=False)
+        ttnn.synchronize_device(mesh_device)
+        assert_matches_fresh(per_device(*traced), fresh_c, "trace replay")
+        assert_matches_fresh(hit(all_b)[2], fresh_b, "hit after the trace capture")
+        assert_matches_fresh(hit(all_c)[2], fresh_c, "second hit after the trace capture")
+        ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=False)
+        ttnn.synchronize_device(mesh_device)
+        assert_matches_fresh(per_device(*traced), fresh_c, "trace replay after eager hits")
+    finally:
+        ttnn.release_trace(mesh_device, trace_id)
+
+    other = mesh_device.create_sub_device_manager([ttnn.SubDevice([all_cores])], 0)
+    mesh_device.load_sub_device_manager(other)
+    mesh_device.clear_loaded_sub_device_manager()
+    mesh_device.remove_sub_device_manager(other)
+    assert_matches_fresh(hit(all_b)[2], fresh_b, "hit after a sub-device switch")
+    assert_matches_fresh(hit(all_c)[2], fresh_c, "second hit after a sub-device switch")
 
 
 # Production blockings the models adopted from the 2026-08-24 windowed-handoff sweep (see
