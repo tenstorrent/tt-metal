@@ -73,7 +73,9 @@ FOLD_MHC_NORM = os.environ.get("MAGI2_MHC_FOLD", "1") != "0"
 # reordered, see rope_head_perm), v head split and head merge by the nlp head ops, sigmoid gate and swiglu7 fused.
 FAST_SUBLAYERS = os.environ.get("MAGI2_FAST_SUBLAYERS", "1") != "0"
 # a42 "presk": cores given to the Sinkhorn kernel beside the pre mix (mhc_mix.mhc_mix_sk); the mix gets the rest
-PRESK_CORES = int(os.environ.get("MAGI2_A42_SKCORES", "58"))
+# (shared host a42k1, 928 / 1888 rows: 58 cores 0.105 / 0.195 ms, 40: 0.100 / 0.180, 29: 0.098 / 0.178; the two ops
+# 0.143 / 0.225)
+PRESK_CORES = int(os.environ.get("MAGI2_A42_SKCORES", "29"))
 FUSED_QK = os.environ.get("MAGI2_FUSED_QK", "0") == "1"  # fused q / k norm + RoPE: fewer ops, not lossless
 # Ring attention program config "<q chunk>,<k chunk>[,<min_blocked_pack_tiles>[,<worker grid width>]]" (a34; unset:
 # 128,256, op default pack (0 = default), full width). Lossless: online-softmax order only. Pass A/B name for the same

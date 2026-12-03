@@ -51,11 +51,15 @@ NEW_SET = ("nrs", "hsk", "skq", "rtw", "emb", "rte", "fincoef", "coef3")
 # presk: the pre mix and the Sinkhorn kernel (hsk) as one op on disjoint cores (mhc_mix.mhc_mix_sk); bit-identical
 # prev3: the pre mix as one SFPI pass per column tile from a compact coefficient tile (mhc_mix mode 4); bit-identical
 # postv3ss: with postv3, the stats' sum of squares as SFPI passes over 7 + 7 + 2 tiles (same order; bit-identical)
-A42_SET = ("postv3", "postdeep", "presk", "prev3", "postv3ss")
+# Shared host a42k1: presk bitwise and faster (0.143 -> 0.098 ms at 928 rows); prev3 bitwise, ~no gain (the pre mix
+# is DRAM bound: 0.088 -> 0.086 ms); postv3 / postv3ss NOT bitwise and no faster (0.262 -> 0.281 ms: the post mix
+# is DRAM bound too, 0.185 ms without the stats), postdeep bitwise but slower (0.334 ms): those three stay out.
+A42_SET = ("presk", "prev3")
+A42_OFF = ("postv3", "postdeep", "postv3ss")
 _A42 = os.environ.get("MAGI2_A42", "0") == "1"
 A36 = {k: os.environ.get(f"MAGI2_A36_{k.upper()}",
                          "1" if (_ALL and k in ALL_SET + NEW_SET) or (_A42 and k in A42_SET) else "0") == "1"
-       for k in ALL_SET + NEW_SET + ("postv2", "postpair", "dm", "pmss") + A42_SET}  # fmt: skip
+       for k in ALL_SET + NEW_SET + ("postv2", "postpair", "dm", "pmss") + A42_SET + A42_OFF}  # fmt: skip
 CHECKED: dict = {}  # (name, shape key) -> bitwise equal to the ttnn chain on the first call
 # MAGI2_A36_SELFCHECK=0: no first-call comparison against the ttnn chains (each costs the chain's ops, their first
 # compile and a device-to-host read of device 0's shards; the kernels are bit-identical in test_a36_kernels)
