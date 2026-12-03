@@ -242,7 +242,6 @@ def test_core_count_not_capped_by_output_tiles(device):
         [0, 1024],  # zero entry
         [-2, -512],  # entry below -1, product still equals the element count
         [-1, -1, 1024],  # more than one -1
-        [1, 1, 1, 16, 64],  # output rank 5
         [],  # output rank 0
     ],
 )
@@ -252,10 +251,21 @@ def test_invalid_shape(target, device, expect_error):
         g6_reshape(ttnn_input, target)
 
 
-def test_invalid_input_rank(device, expect_error):
-    ttnn_input = _to_device(_random_input((1, 1, 1, 16, 64)), device)
-    with expect_error((ValueError, RuntimeError), ""):
-        g6_reshape(ttnn_input, [16, 64])
+# Refinement 7: ranks above 4 are native's (and now g6_reshape's): views and copies alike.
+@pytest.mark.parametrize(
+    "in_shape, target",
+    [
+        ((16, 1, 64), [1, 1, 1, 16, 64]),  # view (last two dims kept)
+        ((1, 1, 1, 16, 64), [16, 64]),  # view from a rank-5 input
+        ((1, 1, 90, 20, 32), [1, 1, 90, 20, 2, 16]),  # rank 5 -> 6 copy
+        ((2, 3, 8, 32), [2, 3, 4, 2, 32]),  # rank 4 -> 5 copy
+    ],
+)
+def test_rank_above_4(in_shape, target, device):
+    torch_input = _random_input(in_shape)
+    out = g6_reshape(_to_device(torch_input, device), target)
+    assert list(out.shape) == target
+    assert torch.equal(ttnn.to_torch(out), torch_input.reshape(target))
 
 
 # Every golden shape is one block per mover on the full grid, so the block loop, the depth-2 slot

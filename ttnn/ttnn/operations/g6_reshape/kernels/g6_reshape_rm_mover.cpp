@@ -72,13 +72,20 @@ void kernel_main() {
     // read straight into staging (one read per input row, landing at its stream offset) and every output page is
     // written straight from staging. No image, no permute, no CPU copy.
     constexpr bool kPageRuns = get_compile_time_arg_val(23) != 0;
-    constexpr auto in_args = TensorAccessorArgs<24>();
+    // Refinement 7 per-page writes (linear fold): every output page is its own write group, written with its exact
+    // valid bytes. Used when the output is sharded (pages p and p + NB are not neighbours in one bank) or its buffer
+    // alignment is below kAlign (a kAlign-granular slot write would run past the page into its bank neighbour).
+    constexpr bool kPerPage = get_compile_time_arg_val(24) != 0;
+    constexpr auto in_args = TensorAccessorArgs<25>();
     constexpr auto out_args = TensorAccessorArgs<in_args.next_compile_time_args_offset()>();
 
-    constexpr uint32_t kNumBanks = kL1Banks ? NUM_L1_BANKS : NUM_DRAM_BANKS;
+    // Write groups of the linear fold: one per bank (pages p, p + NB, ... are consecutive slots of one bank), or one
+    // per page (kPerPage: a stride no page index reaches, so each group holds exactly one page).
+    constexpr uint32_t kNumBanks = kPerPage ? 0x10000000 : (kL1Banks ? NUM_L1_BANKS : NUM_DRAM_BANKS);
     // Group write addresses precomputed in the read shadow (DRAM: NB entries); L1 banks are many, so their
-    // addresses are computed at the write instead of in a bank-sized stack array.
-    constexpr uint32_t kGroupSlots = kL1Banks ? 1 : kNumBanks;
+    // addresses are computed at the write instead of in a bank-sized stack array (per-page groups likewise).
+    constexpr bool kAddrAtWrite = kL1Banks || kPerPage;
+    constexpr uint32_t kGroupSlots = kAddrAtWrite ? 1 : kNumBanks;
     constexpr uint32_t kAtomElems = kAlign / kElem;
     constexpr uint32_t kInPageBytes = kWIn * kElem;
     constexpr uint32_t kOutPageBytes = kWOut * kElem;
@@ -86,6 +93,7 @@ void kernel_main() {
     static_assert(kAlign <= 0xFF, "plan entries hold a copy length in 8 bits");
     static_assert(kElem == 2 || kElem == 4, "rm_row_gather moves 2- or 4-byte elements");
     static_assert(!kSharedRead || (kLinearFold && kStageDepth == 1), "the shared read stages one linear-fold block");
+    static_assert(!kPerPage || (kLinearFold && !kPageRuns), "per-page writes are a linear-fold store mode");
     static_assert(
         !kBankSplit || (kSharedRead && kAtomsPerPage == 1 && kNumBanks % kMovers == 0),
         "the bank split needs the shared read, whole-page atoms and NB a multiple of the mover count");
@@ -301,7 +309,7 @@ void kernel_main() {
             auto group_addr = [&](uint32_t g) -> uint64_t {
                 return out.get_noc_addr(span_page + g, (g == 0 ? blk_chunk : 0) * kAlign, noc);
             };
-            if constexpr (!kL1Banks) {
+            if constexpr (!kAddrAtWrite) {
                 for (uint32_t g = kGroup0; g < num_groups; g += kGroupStep) {
                     group_dst[g] = group_addr(g);
                 }
@@ -385,12 +393,13 @@ void kernel_main() {
                     }
                     g6_reshape::fence_image(last_byte);
                     uint64_t dst;
-                    if constexpr (kL1Banks) {
+                    if constexpr (kAddrAtWrite) {
                         dst = group_addr(g);
                     } else {
                         dst = group_dst[g];
                     }
-                    noc_async_write(group_img, dst, img - group_img, noc);
+                    // Per-page: the page's valid bytes only (its last chunk may be partial), never past its end.
+                    noc_async_write(group_img, dst, kPerPage ? last_byte + 1 - group_img : img - group_img, noc);
                 }
                 ASSERT(img - image_base == n_atoms * kAlign);
                 ASSERT(img - image_base <= kImageSlotBytes);

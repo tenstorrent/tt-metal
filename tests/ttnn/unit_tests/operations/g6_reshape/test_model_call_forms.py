@@ -7,6 +7,8 @@ launches any, and its output must equal native's: values bit for bit, shape, pad
 and tensor topology. Forms g6_reshape still refuses (ROW_MAJOR sharded copies) must refuse before dispatch with a
 SupportRefusal, so a caller falls back to native.
 """
+import math
+
 import pytest
 import torch
 import ttnn
@@ -103,11 +105,21 @@ FORMS = [
     ("bs-copy", (1, 1, 64, 256), BF16, TILE, _shard("b", (1, 1), [32, 128]), (1, 1, 128, 128), None, False),
 ]
 
-# Forms g6_reshape refuses (native copies them in a way it does not reproduce yet): the refusal must come before
-# any dispatch, as a SupportRefusal (a NotImplementedError, which the model shim catches and runs natively).
-REFUSED = [
-    ("hs-rm-copy", (1, 1, 64, 64), BF16, RM, _shard("h", (1, 0), [32, 64]), (1, 1, 32, 128)),
+FORMS += [
+    # Refinement 7: ROW_MAJOR sharded copies, in native's output shard placement.
+    ("hs-rm-copy", (1, 1, 64, 64), BF16, RM, _shard("h", (1, 0), [32, 64]), (1, 1, 32, 128), None, False),
 ]
+
+# Forms g6_reshape refuses (native copies them in a way it does not reproduce yet): the refusal must come before
+# any dispatch, as a SupportRefusal. Refinement 7: none left.
+REFUSED = []
+
+
+def _volume_relabel(in_shape, shape, padded):
+    """Native serves a three-argument relabel whose logical volume differs from the input's as a view; Python cannot
+    build that view (ttnn.view keeps the logical volume), so g6_reshape copies the buffer's pages in one program
+    (Refinement 7)."""
+    return padded is not None and math.prod(shape) != math.prod(in_shape)
 
 
 def _programs(fn):
@@ -154,7 +166,15 @@ def test_model_call_form_matches_native(device, form):
     ref, ref_progs = _programs(lambda: ttnn.reshape(x, *args))
     got, got_progs = _programs(lambda: g6_reshape(x, *args))
 
-    if not ref_progs:
+    if not ref_progs and _volume_relabel(in_shape, shape, padded):
+        assert got_progs == ["GenericOpDeviceOperation"], f"g6 relabel copy launched {got_progs}"
+        assert got.buffer_address() != x.buffer_address()
+        g, r = ttnn.to_torch(got).contiguous(), ttnn.to_torch(ref).contiguous()
+        assert torch.equal(
+            got.cpu().to_torch_with_padded_shape().view(torch.int16),
+            ref.cpu().to_torch_with_padded_shape().view(torch.int16),
+        ), "the relabel copy's buffer differs from native's view"
+    elif not ref_progs:
         assert not got_progs, f"native launches no program, g6_reshape launched {got_progs}"
         assert got.buffer_address() == x.buffer_address(), "native returns a view of the input's buffer; g6 copied"
     else:
@@ -170,7 +190,10 @@ def test_model_call_form_matches_native(device, form):
     assert g.shape == r.shape and torch.equal(g, r), "values differ from native"
 
 
-@pytest.mark.parametrize("form", REFUSED, ids=[f[0] for f in REFUSED])
+@pytest.mark.skipif(not REFUSED, reason="Refinement 7: no refused form left")
+@pytest.mark.parametrize(
+    "form", REFUSED or [("none", None, None, None, None, None)], ids=[f[0] for f in REFUSED] or ["none"]
+)
 def test_unsupported_copy_refuses_before_dispatch(device, form, expect_error):
     _, in_shape, dtype, layout, placement, shape = form
     x = _input(device, in_shape, dtype, layout, placement)
