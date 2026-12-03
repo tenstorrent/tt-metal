@@ -1270,9 +1270,16 @@ def test_refiner_pass_time(mesh_device):
     assert finite
 
 
-def _refiner_switch(cfg: str) -> None:
+def _refiner_switch(cfg: str, model=None) -> None:
     """a45 refiner A/B configurations: '+'-joined tokens. base (all off), rf (MAGI2_RF fast layer), hpc<N> (q heads
-    per sparse_ring_sdpa call), mmrs (fused matmul + reduce-scatter)."""
+    per sparse_ring_sdpa call), mmrs (fused matmul + reduce-scatter), mm (minimal_matmul), addss (fused residual
+    add + sumsq), rows (row-split layout); lp2 / lp0 (low precision, bf8 weights, HiFi2 / LoFi linears and
+    attention; irreversible: put them last)."""
+    toks0 = set(cfg.split("+"))
+    if model is not None and (toks0 & {"lp2", "lp0"}):
+        f = ttnn.MathFidelity.LoFi if "lp0" in toks0 else ttnn.MathFidelity.HiFi2
+        if getattr(model, "low_precision", None) is None or model.low_precision.get("fidelity") != str(f):
+            model.set_low_precision(fidelity=f, sdpa_fidelity=f, bf8_weights=True)
     from models.tt_dit.models.transformers.magi2 import layers_magi2 as lm
     from models.tt_dit.models.transformers.magi2 import transformer_magi2_refiner as rm
 
@@ -1321,7 +1328,7 @@ def test_refiner_ab(mesh_device):
 
     results, ref_out = {}, None
     for cfg in configs:
-        _refiner_switch(cfg)
+        _refiner_switch(cfg, model)
         try:
             first, outs = cfg_pass()
             times = [cfg_pass()[0] for _ in range(n_pass)]
@@ -1419,7 +1426,7 @@ def test_refiner_layer_profile(mesh_device):
         return ms
 
     for cfg in re.split(r"[,:]", spec):
-        _refiner_switch(cfg)
+        _refiner_switch(cfg, model)
         try:
             warm = [call(i) for i in order]
         except Exception:  # noqa: BLE001 - the other configurations still get profiled

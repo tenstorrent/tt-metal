@@ -150,7 +150,8 @@ class RowWeights:
                 h = t * hq + j
                 e[t * gl + j, h * HEAD_DIM : (h + 1) * HEAD_DIM] = 1.0
         self.expand = lay.replicated(e.view(1, 1, lay.tp * gl, self.heads * HEAD_DIM), dtype=ttnn.bfloat16)
-        self.compute = att.compute
+        self.compute = att.linear_qkv.compute  # the linears' (low precision: its fidelity)
+        self.gate_compute = att.compute  # HiFi4 (the 0/1 expand of the gate)
 
 
 def _linear(rw: RowWeights, x: ttnn.Tensor, w: ttnn.Tensor, masks, *, minimal: bool) -> ttnn.Tensor:
@@ -193,7 +194,7 @@ def layer_forward_rows(layer, x: ttnn.Tensor, seq, rseq: RowSeq, rf: dict) -> tt
     ttnn.deallocate(att_out)
     out = ttnn.experimental.nlp_concat_heads(o_r)
     ttnn.deallocate(o_r)
-    gate = ttnn.matmul(g, rw.expand, dtype=ttnn.float32, compute_kernel_config=rw.compute)
+    gate = ttnn.matmul(g, rw.expand, dtype=ttnn.float32, compute_kernel_config=rw.gate_compute)
     ttnn.deallocate(g)
     gated = att.gate_out(out, gate)
     ttnn.deallocate(out)

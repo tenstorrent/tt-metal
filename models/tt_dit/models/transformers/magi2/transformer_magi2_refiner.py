@@ -394,6 +394,38 @@ class Magi2RefinerTransformer(Module):
         self.k_chunk = k_chunk
         self.rope_bands = None  # the checkpoint's pre_adapter.rope.bands, for RefinerSequence
 
+    @staticmethod
+    def low_precision_env() -> dict:
+        """MAGI2_RLP_FIDELITY (HiFi2 default / LoFi / HiFi4), MAGI2_RLP_SDPA (attention fidelity, default HiFi2),
+        MAGI2_RLP_BF8 (bf8 weights, default 1)."""
+        f = lambda name, d: getattr(ttnn.MathFidelity, os.environ.get(name, d))  # noqa: E731
+        return {"fidelity": f("MAGI2_RLP_FIDELITY", "HiFi2"), "sdpa_fidelity": f("MAGI2_RLP_SDPA", "HiFi2"),
+                "bf8_weights": os.environ.get("MAGI2_RLP_BF8", "1") == "1"}  # fmt: skip
+
+    def set_low_precision(self, *, fidelity=ttnn.MathFidelity.HiFi2, sdpa_fidelity=ttnn.MathFidelity.HiFi2,
+                          bf8_weights: bool = True) -> None:  # fmt: skip
+        """The refiner's lossy configuration (a45; the pipeline applies it with MAGI2_LOW_PRECISION=1): the layers'
+        linears at `fidelity` (fp32 accumulation kept) with bfloat8_b weights, the window attention at
+        `sdpa_fidelity`. Norms, RoPE, residual (fp32) and the adapters stay as they are. Row-split weights are made
+        again from the new ones."""
+        dev = self.layout.mesh_device
+        mk = lambda fid, acc=True: ttnn.init_device_compute_kernel_config(  # noqa: E731
+            dev.arch(), math_fidelity=fid, math_approx_mode=False, fp32_dest_acc_en=acc, packer_l1_acc=acc)
+        cfg, sdpa_cfg = mk(fidelity), mk(sdpa_fidelity, False)
+        for layer in self.layers:
+            att, mlp = layer.attention, layer.mlp
+            for lin in (att.linear_qkv, att.linear_g, att.linear_proj, mlp.up_gate_proj, mlp.down_proj):
+                lin.compute = cfg
+                if bf8_weights and lin.weight.dtype == ttnn.bfloat16:
+                    w = ttnn.typecast(lin.weight.data, ttnn.bfloat8_b)
+                    lin.weight.dtype = ttnn.bfloat8_b
+                    lin.weight.data = w
+            att.sdpa_compute = sdpa_cfg
+            layer.__dict__.pop("_rows_w", None)
+        self.low_precision = {"fidelity": str(fidelity), "sdpa_fidelity": str(sdpa_fidelity),
+                              "bf8_weights": bf8_weights}  # fmt: skip
+        logger.info(f"refiner DiT low-precision configuration: {self.low_precision}")
+
     def sequence(self, video_thw: tuple[int, int, int], n_text: int) -> RefinerSequence:
         return RefinerSequence(self.layout, video_thw, n_text, rope_bands=self.rope_bands)
 
@@ -403,7 +435,7 @@ class Magi2RefinerTransformer(Module):
             return
         for layer in self.layers:
             attn = layer.attention
-            attn.program_config, attn.sdpa_compute, attn.ccl_offset = sdpa_setup(
+            attn.program_config, _, attn.ccl_offset = sdpa_setup(  # sdpa_compute kept (low precision may set it)
                 self.layout.mesh_device, q_chunk=SPARSE_BLOCK, k_chunk=k_chunk, reserve="column", worker=WORKER_GRID
             )
         self.k_chunk = k_chunk
