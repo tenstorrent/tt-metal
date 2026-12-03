@@ -59,6 +59,9 @@ LEAF=$E/$LEAF/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json
 O=$R/out/$LABEL
 export T1203_ROOT=$O T1203_LABEL=$LABEL T1203_CASES=$R/cases.json T1203_FRAME=$R/frames/ex4-first.png T1203_END=$R/frames/ex4-last.png T1203_PLAN=$PLAN T1203_OPT=$OPT
 LEAFNEED=$LEAF; [ $LABEL != erb ] || LEAFNEED=
+# T1203_PRELEAF=1 (eros1203b.sh): the chain job is queued behind the leaf job before the leaf exists, so the check before
+# the submit does not ask for it; the job itself still does (exit 3 in seconds when the leaf job did not write it).
+[ "$BUDGET" != check ] || [ -z "$T1203_PRELEAF" ] || LEAFNEED=
 for f in $Q7 $Q7.sha256ok $LEAFNEED $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so $MINIMAX_H3_MODEL_PATH/transformer \
   $E/text_encoder/TP4_0_SP8_1_mesh4x8_bf16_FSDP $E/vae_decoder_t7_h16_w16_pxdenorm/TP1_0_mesh4x8_fp32_c42e2d98bd5de \
   $E/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3/TP1_0_mesh4x8_fp32 $E/vision_tower/TP4_0_SP8_1_mesh4x8_bf16_c219b85170ae1 \
