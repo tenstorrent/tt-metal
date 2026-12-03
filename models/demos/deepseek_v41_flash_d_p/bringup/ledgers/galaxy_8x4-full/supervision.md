@@ -1788,3 +1788,6 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
 
 ## 02:12 UTC: final verification part 1 (5120, 40 layers) PASS (518f19d20ad)
 - 14/14: err_final_hidden 0.1334 (limit 0.2422; was 0.1362 on 2026-11-19), top-5 1.0, determinism 0, contract 0, outside history, cross-branch vs old model_bringup 0 mismatches, served compressed KV, KV layout, adapter acks, test_cache_starts (updated), runner contract / smoke, tt-d-gen jazpur/dsv4-disag runner. 13 device opens (11 safe-runner: contract tests not BATCH_SHARED, framework item). RAM avail 282 GB. Next: part 2 (8192).
+
+## 02:47 UTC: final verification part 2 (8192, 40 layers) PASS (7e2e19856b2)
+- 6/6: 8192 accuracy vs reference (from 0 and last), cross-branch vs bt_cv1_8192 (default and CROSS_SKIP=decode), stateless, header tail, determinism. One shared load (32 min). Next: part 3 (5120 perf ladder steady + resumed, no-rebuild).

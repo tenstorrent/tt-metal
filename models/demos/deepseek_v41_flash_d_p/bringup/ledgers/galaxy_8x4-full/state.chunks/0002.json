@@ -5848,6 +5848,41 @@
    "VF.2#test_stateless": "PASS"
   }
  },
+ "VF.3": {
+  "attempts": 0,
+  "duration_s": 376.9,
+  "history": [
+   {
+    "reused": [
+     "VF.3#test_determinism"
+    ],
+    "s": 376.9,
+    "status": "PASS",
+    "t": "2026-12-03T02:56:44"
+   }
+  ],
+  "last_run": "2026-12-03T02:56:41",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/VF.3.log",
+  "rc": 0,
+  "reason": [],
+  "stamp": {
+   "reused": [
+    "VF.3#test_determinism"
+   ],
+   "units": {
+    "VF.3#test_determinism": "9ffecd52f23cca47",
+    "VF.3#test_no_rebuild": "f9285222eb2c6650",
+    "VF.3#test_skip_positions": "70babe9b7b42a40a"
+   }
+  },
+  "started": "2026-12-03T02:50:24",
+  "status": "PASS",
+  "units": {
+   "VF.3#test_determinism": "PASS",
+   "VF.3#test_no_rebuild": "PASS",
+   "VF.3#test_skip_positions": "PASS"
+  }
+ },
  "WA.0": {
   "attempts": 0,
   "duration_s": 35.5,
