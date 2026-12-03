@@ -1,6 +1,7 @@
 #!/bin/bash
 # Task 1226: commit arm E's chain records in the project root once the waiter chain1226e2 has ended.
-# Model-free (result.json's on_pass_cmd): the records must not stay modified in the root until the wake.
+# The wake runs it as its first step (an on_pass_cmd must write the hand-off itself, and this task's wake has to
+# look at stills): the records must not stay modified in the root.
 # Commits only these paths, on the root's branch, through tp-commit. Always exits 0.
 cd /home/smarton/fasth3/tt-metal || exit 0
 paths=()

@@ -123,5 +123,6 @@ Rule written before any clip: `RULE-EXT.txt` (04:33 PST 12-03, sha256 3a00bdcc82
 5. rc 8 (the file never came) or 3-7: say so; arm E goes to a follow-up, the answer stands without it.
 6. Keep in the final result.json the follow-up filed in run 4501's hand-off: a remedy that survives a change of scene
    (a cap on the match: mean within about 5 levels, gains within 0.9-1.1, the ex4 range; or a reference that follows the
-   scene), ex6 re-rendered from the same noise and ex4 re-checked. `commit-e.sh` (result.json's on_pass_cmd) commits
-   `chain1226e.*` model-free once the waiter has ended.
+   scene), ex6 re-rendered from the same noise and ex4 re-checked. FIRST step of the wake: `bash tt-project/t1226/commit-e.sh`
+   (commits `chain1226e.*`; run 4501's hand-off was refused for naming it as on_pass_cmd, which must write the hand-off
+   itself; the wake has to look at stills, so there is no on_pass_cmd).
