@@ -128,3 +128,17 @@ def test_chunk_key_reasons():
     assert PT.chunk_key(5120, 32, 0, 5120, False, False, store_plan=("paused",), **ok)[0].store == ("paused",)
     assert PT.chunk_key(5120, 32, 10240, 12000, False, False, **ok)[0] is None  # (partial)
     assert PT.chunk_key(5120, 32, 10240, 15360, None, False, **ok)[0] is None  # (the tail zone: not told / every layer)
+
+
+def test_host_book_keeps_its_slot_state():
+    """the runtime's slot guard (adapter._ptrace_chunk: a trace replays only on the slot state it was captured on) reads
+    _HostBook.slot_state, which must survive stop() (stop drops its working reference; device gate 03b25629cb0 [M]: every
+    replay refused as 'trace of another slot' when the guard read that one)"""
+    import types
+
+    from models.demos.deepseek_v41_flash_d_p.tt.runners import adapter as AD
+
+    st = types.SimpleNamespace(window={}, compress={})
+    book = AD._HostBook(st, [], 5120, 10240)
+    book.stop()
+    assert book.slot_state is st
