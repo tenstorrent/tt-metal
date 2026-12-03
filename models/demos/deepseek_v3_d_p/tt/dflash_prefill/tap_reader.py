@@ -17,8 +17,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import socket
+import struct
 import threading
 import time
+import zlib
 
 import numpy as np
 
@@ -97,6 +100,49 @@ class TapStream:
         return positions, taps[:, order][:, :, self.hidden_cols]
 
 
+# One frame per chunk and stage: this header, then the real rows [n_taps, rows, hidden_cols] bf16 bits.
+FRAME = struct.Struct("<4sIIIIIIIQI")  # magic, stage, slot, pos_start, pos_end, n_taps, rows, hidden_cols, nbytes, crc32
+FRAME_MAGIC = b"DFT1"
+
+
+class TapSender:
+    """TCP sender of one stage's frames to the drafter host (tap_receiver.py)."""
+
+    def __init__(self, dest: str, stage: int, checksum: bool):
+        host, port = dest.rsplit(":", 1)
+        self.stage = stage
+        self.checksum = checksum
+        t0 = time.time()
+        while True:
+            try:
+                self.sock = socket.create_connection((host, int(port)), timeout=600)
+                break
+            except OSError:
+                if time.time() - t0 > 1800:
+                    raise
+                time.sleep(1)
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 64 << 20)
+        self.send_s = 0.0
+        self.crc_s = 0.0
+        self.bytes = 0
+
+    def send(self, slot: int, start: int, end: int, rows: np.ndarray) -> None:
+        rows = np.ascontiguousarray(rows)
+        buf = memoryview(rows).cast("B")
+        t0 = time.perf_counter()
+        crc = zlib.crc32(buf) if self.checksum else 0
+        t1 = time.perf_counter()
+        hdr = FRAME.pack(FRAME_MAGIC, self.stage, slot, start, end, rows.shape[0], rows.shape[1], rows.shape[2],
+                         buf.nbytes, crc)
+        self.sock.sendall(hdr)
+        self.sock.sendall(buf)
+        t2 = time.perf_counter()
+        self.crc_s += t1 - t0
+        self.send_s += t2 - t1
+        self.bytes += FRAME.size + buf.nbytes
+
+
 def drain(sid: str, a, spec) -> None:
     s = TapStream(sid, a.timeout_s)
     warm = s.info["warmup_transfers"]
@@ -110,6 +156,8 @@ def drain(sid: str, a, spec) -> None:
     n = 0
     t_first = None
     real_tokens = 0
+    sender = TapSender(a.send_to, int(sid.rsplit("stage", 1)[-1]), a.checksum) if a.send_to else None
+    cpu0 = os.times()
     while True:
         t0 = time.perf_counter()
         (slot, start, end), taps = s.read()
@@ -128,6 +176,9 @@ def drain(sid: str, a, spec) -> None:
                 np.savez(os.path.join(dump_dir, f"s{slot}_{start}_{end}.npz"), taps=rows, positions=positions,
                          hidden_cols=s.hidden_cols)
             dumped.add((slot, start, end))
+        if sender is not None:
+            positions, rows = s.real_rows(taps, start, end)
+            sender.send(slot, start, end, rows)
         t2 = time.perf_counter()
         print(
             f"[tap-reader] {sid} transfer {n}: slot {slot} [{start}, {end}) read {(t1 - t0) * 1e3:.1f} ms "
@@ -142,6 +193,18 @@ def drain(sid: str, a, spec) -> None:
                 f"({real_tokens * len(s.layers) * s.hidden * 2 / wall / 1e9:.3f} GB/s real-row payload)",
                 flush=True,
             )
+            c = os.times()
+            cpu = (c.user - cpu0.user) + (c.system - cpu0.system)
+            print(
+                f"[tap-reader] {sid} CPU {cpu:.1f} s = {100 * cpu / wall:.0f}% of one core (process, all threads)"
+                + (
+                    f"; sent {sender.bytes / 1e9:.2f} GB, sendall {sender.send_s:.1f} s, crc {sender.crc_s:.1f} s, "
+                    f"{sender.bytes / wall / 1e9:.3f} GB/s over wall"
+                    if sender is not None
+                    else ""
+                ),
+                flush=True,
+            )
         if a.max_transfers and n >= a.max_transfers:
             break
 
@@ -154,6 +217,8 @@ def main() -> None:
     ap.add_argument("--timeout-s", type=float, default=3600)
     ap.add_argument("--max-transfers", type=int, default=0)
     ap.add_argument("--log-every", type=int, default=10)
+    ap.add_argument("--send-to", default="", help="host:port of tap_receiver.py: send every chunk's real rows there")
+    ap.add_argument("--checksum", action="store_true", help="crc32 each frame's payload for the receiver to check")
     a = ap.parse_args()
     spec = {int(k): int(v) for k, v in json.load(open(a.dump_spec)).items()} if a.dump_spec else None
     sids = [x for x in a.service_id.split(",") if x]
