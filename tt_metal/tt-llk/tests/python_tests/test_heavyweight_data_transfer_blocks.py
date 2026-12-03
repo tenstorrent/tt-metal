@@ -4,14 +4,14 @@
 """Host-side guards for the heavyweight golden's data-transfer blocks.
 
 No kernel, no device. Each transfer boundary in
-``helpers/golden_generator/heavyweight/data_transfer_blocks`` encodes a hardware rule --
+``helpers/golden_generator/heavyweight/data_transfer_blocks`` encodes a hardware rule:
 how much mantissa survives, which format pairs are legal, what Dest can hold, how the
-packer narrows a ReLU threshold -- and a wrong rule makes the golden confidently wrong.
+packer narrows a ReLU threshold. A wrong rule makes the golden confidently wrong.
 These tests pin each rule in isolation, with every expected value written out here rather
 than computed by the code under test.
 
-They pin the rules as documented; agreement with silicon is established end to end by the
-tests that use the golden.
+They pin the rules as documented. Agreement with silicon is established end to end by
+the tests that use the golden.
 """
 
 import warnings
@@ -63,7 +63,7 @@ def _bits(t):
 
 
 def test_float32_into_srca_truncates_to_ten_mantissa_bits():
-    # 1 + 2^-10 + 2^-11 would round up to 1 + 2^-9; the unpacker truncates.
+    # 1 + 2^-10 + 2^-11 would round up to 1 + 2^-9, but the unpacker truncates.
     # Tf32 stated explicitly: a Float32 input does not name its own src family.
     l1 = QUASAR.pack_to_l1(
         _tile_of(1 + 2**-10 + 2**-11, -(1 + 2**-10 + 2**-23)), DataFormat.Float32
@@ -75,7 +75,7 @@ def test_float32_into_srca_truncates_to_ten_mantissa_bits():
 
 def test_a_defaulted_wide_float_src_format_is_refused():
     """The device picks Float16 or Float16_b from the output format when
-    dest_acc is off, and both clip where Tf32 would not -- so the input alone
+    dest_acc is off, and both clip where Tf32 would not, so the input alone
     does not determine the register family, exactly as dest_format_for says."""
     l1 = QUASAR.pack_to_l1(_tile_of(1.0), DataFormat.Float32)
     with pytest.raises(  # allow-pytest.raises: host-only test
@@ -631,7 +631,7 @@ def test_a_pack_that_rounds_an_unmeasured_tie_says_so():
 
 # An integer Dest narrows by saturation, not by wrapping. A plain torch cast
 # gives 200 -> -56 for Int8, and a float beyond int32's range casts to an
-# undefined value; the hardware clamps instead.
+# undefined value. The hardware clamps instead.
 INTEGER_SATURATION_CASES = [
     (DataFormat.Int8, 200.0, 127),
     (DataFormat.Int8, -200.0, -127),
@@ -690,7 +690,7 @@ def test_a_narrow_integer_src_reaches_a_wide_dest(blocks, l1_format):
 
 # An integer Dest accumulates exactly on the device. float32 holds integers
 # only to 2^24, so accumulating there drops the low bits of a wide Dest value
-# before it is narrowed back -- and can push an in-range sum past INT32_MAX,
+# before it is narrowed back, and can push an in-range sum past INT32_MAX,
 # where the saturation clamp then pins it.
 INTEGER_ACCUMULATE_CASES = [
     (16777217, 1, 16777218),
@@ -769,8 +769,8 @@ def test_the_unpacker_does_not_widen_into_a_32_bit_dest(l1_format):
 
 @pytest.mark.parametrize("fraction", [0.75, 0.6], ids=["0.75ulp", "0.6ulp"])
 def test_unpack_to_dest_truncates_rather_than_rounding(fraction):
-    """There is no rounding stage in the unpack datapath -- unlike the FPU's
-    write to Dest -- so a value above half a bf16 ULP still truncates down."""
+    """There is no rounding stage in the unpack datapath, unlike the FPU's
+    write to Dest, so a value above half a bf16 ULP still truncates down."""
     value = 1.0 + fraction * 2.0**-7
     l1 = QUASAR.pack_to_l1(
         torch.full((TILE,), value, dtype=torch.float32),
@@ -785,8 +785,8 @@ def test_unpack_to_dest_truncates_rather_than_rounding(fraction):
 
 
 # DestAccumulation has no __bool__, so the enum passed through **geometry used
-# to pick the 32-bit SrcS layout for BOTH members -- 1280 bytes where No wants
-# 1152 -- and the read back then decoded one tile in the wrong layout without
+# to pick the 32-bit SrcS layout for BOTH members, 1280 bytes where No wants
+# 1152, and the read back then decoded one tile in the wrong layout without
 # complaining.
 @pytest.mark.parametrize(
     "dest_acc, expected_bytes",
@@ -832,8 +832,8 @@ def test_the_enum_and_the_bool_round_trip_identically():
     assert torch.equal(out[0], out[1])
 
 
-# MxFp8R and MxFp8P are the only MX formats the packer lays out in SrcS slices;
-# the others raise NotImplementedError for use_srcs.
+# MxFp8R and MxFp8P are the only MX formats the packer lays out in SrcS slices.
+# The others raise NotImplementedError for use_srcs.
 @pytest.mark.parametrize(
     "l1_format", [DataFormat.MxFp8R, DataFormat.MxFp8P], ids=lambda f: f.name
 )
