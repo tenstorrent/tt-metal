@@ -50,16 +50,37 @@ def is_image_request(mm_spans=None, pixel_values=None):
 
 
 def img_keys_on():
-    return os.environ.get("DSV41_APC_IMG_KEYS", "0") == "1"
+    """``DSV41_P_IMG_KEYS=1`` (default 0; pone PLAN J: off): image requests on P keyed by image identifier. Deliberately NOT rel7's
+    DSV41_APC_IMG_KEYS / TT_MM_PREFIX_KEYS, which rel7's catalog env turns on (rel7 keys image prompts in its own caches).
+    """
+    return os.environ.get("DSV41_P_IMG_KEYS", "0") == "1"
 
 
 def bind_policy(mm_spans=None, pixel_values=None):
     """-> {"nocommit": bool, "may_resume": bool} for the request's binding in the paged store / APC. Image requests: nocommit and never resumed
-    (P serves them cold; their pieces still run on P). DSV41_APC_IMG_KEYS=1 would key them by image identifier; it stays off on the P path.
+    (P serves them cold; their pieces still run on P), whatever rel7's DSV41_APC_IMG_KEYS says; DSV41_P_IMG_KEYS=1 (off) would key them instead.
     """
     img = is_image_request(mm_spans, pixel_values)
     keyed = img and img_keys_on()
     return {"nocommit": img and not keyed, "may_resume": (not img) or keyed}
+
+
+def check_cold_image(p, start, spans, grids, live):
+    """P serves image requests cold. A NEW image request (``live`` False) that starts past 0, or whose pixels vLLM stripped (fewer images with
+    pixels than placeholder spans: the images inside vLLM's prefix hit), means vLLM read its prefix cache for an image request - P would recompute
+    from 0 without those pixels and answer without the images (the 10-31 bug). That needs the plugin's skip_reading_prefix_cache for multimodal
+    requests: TT_MM_PREFIX_KEYS=0 and TT_MM_PREFIX_CACHE=0. Raises ValueError (a configuration error, never served wrong).
+    """
+    if not spans or img_keys_on():
+        return
+    if live:  # (a request already in progress: its first piece was checked; vLLM hits only at a request's start)
+        return
+    n_px = 0 if grids is None else len(grids)
+    if int(start) > 0 or (grids is not None and n_px < len(spans)):
+        raise ValueError(
+            f"P vision: image request on user {p} starts at {start} with {n_px} of {len(spans)} images' pixels: vLLM served it a prefix hit, "
+            "but P serves image requests cold (set TT_MM_PREFIX_KEYS=0 and TT_MM_PREFIX_CACHE=0: the plugin's skip_reading_prefix_cache)"
+        )
 
 
 def tower_update(vbook, requests, mm_spans=None, mesh_device=None, p_inflight=False, sync=None):
@@ -106,8 +127,10 @@ def prepare_step(
     if vbook is None:
         return items, skipped, {}
     mm_spans = mm_spans or {}
+    live_users = set(live_users)
     for i, (p, t, st, e) in enumerate(items):
         pv, gr = rows_mm[i]
+        check_cold_image(p, st, mm_spans.get(p), gr if pv is not None else None, p in live_users)
         if pv is None:
             continue
         cut = piece_end(mm_spans.get(p), e, align=align, tokens=t, grids=gr, vbook=vbook)

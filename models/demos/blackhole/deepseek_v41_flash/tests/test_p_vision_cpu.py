@@ -198,8 +198,33 @@ def test_image_requests_are_nocommit_and_never_resume(monkeypatch):
     assert PV.bind_policy(None) == {"nocommit": False, "may_resume": True}
     monkeypatch.setenv(
         "DSV41_APC_IMG_KEYS", "1"
-    )  # (keyed by image identifier: not the P configuration, shown for the rule's shape)
+    )  # (rel7's catalog env turns it on: P's policy must not follow it - PLAN J)
+    monkeypatch.setenv("TT_MM_PREFIX_KEYS", "1")
+    assert PV.bind_policy([(5, 22, "A")]) == {"nocommit": True, "may_resume": False}
+    monkeypatch.setenv("DSV41_P_IMG_KEYS", "1")  # (P's own switch, off by default: keyed by image identifier)
     assert PV.bind_policy([(5, 22, "A")]) == {"nocommit": False, "may_resume": True}
+
+
+def test_a_vllm_prefix_hit_on_an_image_request_is_refused(monkeypatch):
+    """the 10-31 bug on the P path: vLLM reads its prefix cache for an image request (TT_MM_PREFIX_KEYS=1), strips the pixels of the cached
+    images and starts past 0; P serves image requests cold, so it must refuse (never answer without the images)"""
+    monkeypatch.delenv("DSV41_P_IMG_KEYS", raising=False)
+    toks, pv, grids, spans = _request()
+    vb = VisionBook(_FakeVision(), IMG, cache_images=0)
+
+    def refused(items, rows, live=()):
+        try:
+            PV.prepare_step(vb, items, rows, {3: spans}, live_users=live)
+            return False
+        except ValueError:
+            return True
+
+    one = pv[: 8 * 8]  # (image A's pixels only: B's stripped)
+    assert refused([(3, toks, 2048, 4096)], [(pv, grids)])  # (a hit start on a new request)
+    assert refused([(3, toks, 0, 4096)], [(one, torch.tensor([grids[0]]))])  # (pixels stripped)
+    assert refused([(3, toks, 4096, 6000)], [(None, None)])  # (every image inside the hit: no pixels at all)
+    assert not refused([(3, toks, 0, 2048)], [(pv, grids)])  # (cold: fine)
+    assert not refused([(3, toks, 2048, 4096)], [(None, None)], live=(3,))  # (a continuation piece: fine)
 
 
 def test_image_salt_separates_keys():
@@ -299,7 +324,9 @@ def test_prepare_step_cuts_runs_the_tower_after_the_sync_and_skips():
     # a piece with nothing before the image: skipped, no tower work for it
     log.clear()
     vb2 = Book(_FakeVision(), IMG, cache_images=0)
-    out, skipped, seqs = PV.prepare_step(vb2, [(3, toks, ob - 20, ob + 10)], [(pv, grids)], {3: spans}, align=512)
+    out, skipped, seqs = PV.prepare_step(
+        vb2, [(3, toks, ob - 20, ob + 10)], [(pv, grids)], {3: spans}, align=512, live_users=(3,)
+    )  # (a continuation piece)
     assert skipped == {0} and seqs == {} and log == []
 
 
