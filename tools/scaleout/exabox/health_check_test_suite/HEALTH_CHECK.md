@@ -95,7 +95,7 @@ BMC_IP=... BMC_USER=... BMC_PASSWORD=... \
 | `flash` | none | — | — | 2 reads, 30 s apart | — | yes, if installed and BMC credentials set | snapshot + 2 triage reads + 30 s + sys-triage | Quick ETH link health, the unit read as found |
 | `daily` | `tt-smi -glx_reset` × 2, then `-glx_reset` after the tests | eth_link_up + eth_bandwidth + gddr_fast (DRAM_TEST_FAST=1) + pcie_read + pcie_write + didt_runner_daily (~7 min) + the [galaxy load](#the-galaxy-load) at `smoke`: `busbar` (the `qb`, `mix`, `step`, `heavy` and `code` steps, ~1 min planned) + `links` (pair link test, sweep on a fault, fabric open/close) + HSC input-voltage and chip recount around the tests; ETH status after each reset | host_side + device_side | — | yes, if installed | — | ~12 min + galaxy load (~10 min at `smoke`, estimated) + triage + ~7 min (more when the DIDT screen fails; tier limit 120 min); over the 30-minute fleet wall | The scheduled fleet run |
 | `weekly` | `tt-smi -glx_reset` × 3, then `-glx_reset` after the tests | eth_link_up + eth_bandwidth + eth_data_integrity + noc_integrity + pcie_read + pcie_write + full gddr matrix (3 DramDeployment tests) + gddr_retention (pytest, ~42 s) + gddr_act_c3 (pytest, ~10.3 min) + fabric_all_gather_matmul_galaxy (pytest, ~1 min measured) + didt_runner_weekly (~18-28 min, up to its 120 min step timeout when ND chips get a VF sweep) + the galaxy load at `plain` (~19 min planned) + HSC input-voltage and chip recount around the tests; ETH status after each reset; then `tt-smi -glx_reset`, a snapshot and the GDDR and eth tests that passed, again, then 3 more rounds of `tt-smi -glx_reset`, a snapshot and gddr_retention (~1.4 min each), so gddr_retention sees 5 boots | host_side + device_side | — | yes, if installed | — | ~65 min + galaxy load (~30 min at `plain`, estimated) + triage + ~7 min (up to ~3.5 h when DIDT screens fail; tier limit 240 min); over the 30-minute fleet wall | Every test, less often |
-| `full` | as `weekly` | as `weekly`, with gddr_act_all (pytest, ~25.5 min) in place of gddr_act_c3, which the retest after the reset runs again too, and the galaxy load at `full` (~56 min planned) | host_side + device_side, then the AER diff over the whole run (`pcie_aer`, the last phase) | yes | yes, if installed | yes, if installed and BMC credentials set | `weekly`'s other tests + ~30 min + galaxy load (~65 min at `full`, estimated) + triage + ~7 min + ETH status + sys-triage | A unit with an issue: everything, for the logs on its DIIM ticket |
+| `full` | as `weekly` | as `weekly`, with gddr_act_all (pytest, ~25.5 min) in place of gddr_act_c3, which the retest after the reset runs again too, and the galaxy load at `full` (~56 min planned) | host_side + device_side, then the AER diff over the whole run (`pcie_aer`, the last phase) | yes | yes, if installed | yes, if installed and BMC credentials set | `weekly`'s other tests + ~30 min + galaxy load (~65 min at `full`, estimated) + triage + ~7 min + ETH status + sys-triage | A unit with an issue: everything, for the logs on its bug report |
 | `pre_bmc_reboot` | none | — | host_side + device_side | — | yes, if installed | yes, if installed and BMC credentials set | snapshot + triage + ~7 min + sys-triage | Collect data before a BMC reboot |
 | `post_bmc_reboot` | none | — | host_side + device_side | — | yes, if installed | yes, if installed and BMC credentials set | snapshot + triage + ~7 min + sys-triage | Collect data after a BMC reboot; for now the same as `pre_bmc_reboot` |
 
@@ -872,8 +872,8 @@ It runs on `flash`, `full`, `pre_bmc_reboot` and `post_bmc_reboot` only, as
 their last step. On `pre_bmc_reboot` the bundle is the record of the unit's state
 before the BMC power cycles it, and the vuart and scratch reads are worth most on
 a unit nothing has reset since it misbehaved, as on `flash`; on `post_bmc_reboot`
-it records the state the reboot left; on `full` it rounds out the logs for a DIIM
-ticket. It follows the ETH status read and the QSFP tests because it opens every
+it records the state the reboot left; on `full` it rounds out the logs for a bug report,
+and it follows the ETH status read and the QSFP tests because it opens every
 chip, so nothing may run beside it. The other tiers record it as **SKIP** with
 the reason.
 
@@ -1024,7 +1024,7 @@ tray) and `cause` by IP block. A missing chip is `UNKNOWN` until the
 |---|---|---|
 | `board_rev` | All chips' `board_info.board_id` share one known prefix → `RevA/B` (`00000471…`) or `RevC` (`00000473…`). Sets the per-rev expected values for `gddr_speed` and `pcie_gen` below. | **FAIL** if mixed-rev across chips, or any chip has an unrecognised prefix. Downstream rev-dependent checks SKIP. |
 
-Per-rev hardware expectations (Confluence SYS-4055):
+Per-rev hardware expectations (the Confluence revision table):
 
 | Rev | board_id prefix | GDDR speed | PCIe gen (U6 only) |
 |---|---|---|---|

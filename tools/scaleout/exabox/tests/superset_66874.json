@@ -1,5 +1,334 @@
 {
  "covered": {
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--beat": {
+   "by": "--beat",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_run_busbar_runs_only_the_steps_named",
+   "why": "a part option of the step argv that tiers.parts_plan builds"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--budget-s": {
+   "by": "--budget-s",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_run_busbar_runs_only_the_steps_named",
+   "why": "a part option of the step argv that tiers.parts_plan builds"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--burst-gap-ms": {
+   "by": "--burst-gap-ms",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_run_busbar_runs_only_the_steps_named",
+   "why": "a part option of the step argv that tiers.parts_plan builds"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--burst-s": {
+   "by": "--burst-s",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_run_busbar_runs_only_the_steps_named",
+   "why": "a part option of the step argv that tiers.parts_plan builds"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--burst-steps": {
+   "by": "--burst-steps",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_run_busbar_runs_only_the_steps_named",
+   "why": "a part option of the step argv that tiers.parts_plan builds"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--chunk-min": {
+   "by": "--chunk-min",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_run_busbar_runs_only_the_steps_named",
+   "why": "a part option of the step argv that tiers.parts_plan builds"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--code": {
+   "by": "--code",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_run_busbar_runs_only_the_steps_named",
+   "why": "a part option of the step argv that tiers.parts_plan builds"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--cqs": {
+   "by": "--cqs",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_run_busbar_runs_only_the_steps_named",
+   "why": "a part option of the step argv that tiers.parts_plan builds"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--cursor-file": {
+   "by": "--cursor-file",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_run_busbar_runs_only_the_steps_named",
+   "why": "a part option of the step argv that tiers.parts_plan builds"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--cycles": {
+   "by": "--cycles",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_run_busbar_runs_only_the_steps_named",
+   "why": "a part option of the step argv that tiers.parts_plan builds"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--dbi-wall-s": {
+   "by": "--dbi-wall-s",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_run_busbar_runs_only_the_steps_named",
+   "why": "a part option of the step argv that tiers.parts_plan builds"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--gap-s": {
+   "by": "--gap-s",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_run_busbar_runs_only_the_steps_named",
+   "why": "a part option of the step argv that tiers.parts_plan builds"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--heavy": {
+   "by": "--heavy",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_run_busbar_runs_only_the_steps_named",
+   "why": "a part option of the step argv that tiers.parts_plan builds"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--heavy-check-each": {
+   "by": "--heavy-check-each",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_run_busbar_runs_only_the_steps_named",
+   "why": "a part option of the step argv that tiers.parts_plan builds"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--heavy-cols-rotate": {
+   "by": "--heavy-cols-rotate",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_run_busbar_runs_only_the_steps_named",
+   "why": "a part option of the step argv that tiers.parts_plan builds"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--heavy-n": {
+   "by": "--heavy-n",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_run_busbar_runs_only_the_steps_named",
+   "why": "a part option of the step argv that tiers.parts_plan builds"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--heavy-ops": {
+   "by": "--heavy-ops",
+   "in": "tools/scaleout/exabox/health_check_test_suite/diag_runner.py",
+   "kind": "relocated",
+   "test": "test_a_tier_without_a_load_refuses_them",
+   "why": "a diag_runner bus-bar option in 67606 (BUSBAR_CLI_KNOBS)"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--heavy-pcie-mb": {
+   "by": "--heavy-pcie-mb",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_run_busbar_runs_only_the_steps_named",
+   "why": "a part option of the step argv that tiers.parts_plan builds"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--heavy-s": {
+   "by": "--heavy-s",
+   "in": "tools/scaleout/exabox/health_check_test_suite/diag_runner.py",
+   "kind": "relocated",
+   "test": "test_a_tier_without_a_load_refuses_them",
+   "why": "a diag_runner bus-bar option in 67606 (BUSBAR_CLI_KNOBS)"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--heavy-x": {
+   "by": "--heavy-x",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_run_busbar_runs_only_the_steps_named",
+   "why": "a part option of the step argv that tiers.parts_plan builds"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--heavy-x-ops": {
+   "by": "--heavy-x-ops",
+   "in": "tools/scaleout/exabox/health_check_test_suite/diag_runner.py",
+   "kind": "relocated",
+   "test": "test_a_tier_without_a_load_refuses_them",
+   "why": "a diag_runner bus-bar option in 67606 (BUSBAR_CLI_KNOBS)"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--heavy-x-s": {
+   "by": "--heavy-x-s",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_run_busbar_runs_only_the_steps_named",
+   "why": "a part option of the step argv that tiers.parts_plan builds"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--idle-s": {
+   "by": "--idle-s",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_run_busbar_runs_only_the_steps_named",
+   "why": "a part option of the step argv that tiers.parts_plan builds"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--l1-full": {
+   "by": "--l1-full",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_run_busbar_runs_only_the_steps_named",
+   "why": "a part option of the step argv that tiers.parts_plan builds"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--l1-wall-s": {
+   "by": "--l1-wall-s",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_run_busbar_runs_only_the_steps_named",
+   "why": "a part option of the step argv that tiers.parts_plan builds"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--load": {
+   "by": "--load",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_run_busbar_runs_only_the_steps_named",
+   "why": "a part option of the step argv that tiers.parts_plan builds"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--mm-throttle": {
+   "by": "--mm-throttle",
+   "in": "tools/scaleout/exabox/health_check_test_suite/diag_runner.py",
+   "kind": "relocated",
+   "test": "test_a_tier_without_a_load_refuses_them",
+   "why": "a diag_runner bus-bar option in 67606 (BUSBAR_CLI_KNOBS)"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--noc-wall-s": {
+   "by": "--noc-wall-s",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_run_busbar_runs_only_the_steps_named",
+   "why": "a part option of the step argv that tiers.parts_plan builds"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--numeric-every": {
+   "by": "--numeric-every",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_run_busbar_runs_only_the_steps_named",
+   "why": "a part option of the step argv that tiers.parts_plan builds"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--out": {
+   "by": "--out",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_run_busbar_runs_only_the_steps_named",
+   "why": "a part option of the step argv that tiers.parts_plan builds"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--parts": {
+   "by": "--parts",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_run_busbar_runs_only_the_steps_named",
+   "why": "a part option of the step argv that tiers.parts_plan builds"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--pcie-every": {
+   "by": "--pcie-every",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_run_busbar_runs_only_the_steps_named",
+   "why": "a part option of the step argv that tiers.parts_plan builds"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--rf-wall-s": {
+   "by": "--rf-wall-s",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_run_busbar_runs_only_the_steps_named",
+   "why": "a part option of the step argv that tiers.parts_plan builds"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--rows": {
+   "by": "--rows",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_run_busbar_runs_only_the_steps_named",
+   "why": "a part option of the step argv that tiers.parts_plan builds"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--rw-after": {
+   "by": "--rw-after",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_run_busbar_runs_only_the_steps_named",
+   "why": "a part option of the step argv that tiers.parts_plan builds"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--rw-s": {
+   "by": "--rw-s",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_run_busbar_runs_only_the_steps_named",
+   "why": "a part option of the step argv that tiers.parts_plan builds"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--rw-wall-s": {
+   "by": "--rw-wall-s",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_run_busbar_runs_only_the_steps_named",
+   "why": "a part option of the step argv that tiers.parts_plan builds"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--scope": {
+   "by": "--scope",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_run_busbar_runs_only_the_steps_named",
+   "why": "a part option of the step argv that tiers.parts_plan builds"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--sfpu-act": {
+   "by": "--sfpu-act",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_run_busbar_runs_only_the_steps_named",
+   "why": "a part option of the step argv that tiers.parts_plan builds"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--sfpu-par": {
+   "by": "--sfpu-par",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_run_busbar_runs_only_the_steps_named",
+   "why": "a part option of the step argv that tiers.parts_plan builds"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--sfpu-vote": {
+   "by": "--sfpu-vote",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_run_busbar_runs_only_the_steps_named",
+   "why": "a part option of the step argv that tiers.parts_plan builds"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--telem": {
+   "by": "--telem",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_run_busbar_runs_only_the_steps_named",
+   "why": "a part option of the step argv that tiers.parts_plan builds"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--trays": {
+   "by": "--trays",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_run_busbar_runs_only_the_steps_named",
+   "why": "a part option of the step argv that tiers.parts_plan builds"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--wait-quiet-min": {
+   "by": "--wait-quiet-min",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_run_busbar_runs_only_the_steps_named",
+   "why": "a part option of the step argv that tiers.parts_plan builds"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::DIDT_OPS": {
+   "by": "DIDT_OPS",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_smoke_caps_each_length",
+   "why": "same constant, now in tiers"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::DIDT_X_OPS": {
+   "by": "DIDT_X_OPS",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_smoke_caps_each_length",
+   "why": "same constant, now in tiers"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::FAIL_LINE": {
+   "by": "FAIL_LINE",
+   "in": "tools/scaleout/exabox/health_check_test_suite/diag/end_open.py",
+   "kind": "relocated",
+   "test": "test_fail_line",
+   "why": "same pattern, imported by busbar from end_open"
+  },
   "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::LOAD_TESTS": {
    "by": "run_busbar",
    "kind": "relocated",
@@ -24,6 +353,33 @@
    "test": "test_run_busbar_runs_only_the_steps_named",
    "why": "67606 plans bus-bar steps in tiers.parts_plan and runs them in busbar._run_steps; same steps, the knobs are tiers.parts_plan(**over)"
   },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::SETUP_S": {
+   "by": "BRINGUP_S",
+   "kind": "relocated",
+   "test": "test_a_hung_step_leaves_nothing_running",
+   "why": "the mesh-open allowance a step gets on top of its planned length is busbar.BRINGUP_S"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::SMOKE_S": {
+   "by": "SMOKE_S",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_smoke_caps_each_length",
+   "why": "same constant, now in tiers"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::STEPS": {
+   "by": "STEPS",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_smoke_caps_each_length",
+   "why": "step names are derived in tiers from the planned steps"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::Step": {
+   "by": "Step",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_smoke_caps_each_length",
+   "why": "same record, now in tiers"
+  },
   "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::_burst": {
    "by": "run_busbar",
    "kind": "relocated",
@@ -36,11 +392,37 @@
    "test": "test_run_busbar_runs_only_the_steps_named",
    "why": "67606 plans bus-bar steps in tiers.parts_plan and runs them in busbar._run_steps; same steps, the knobs are tiers.parts_plan(**over)"
   },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::_load": {
+   "by": "run_busbar",
+   "kind": "not_a_check",
+   "test": null,
+   "why": "a local variable or private helper of 66874's runner; the load argv is built by tiers.parts_plan and busbar.part_cmd"
+  },
   "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::_overrides": {
    "by": "run_busbar",
    "kind": "relocated",
    "test": "test_run_busbar_runs_only_the_steps_named",
    "why": "67606 plans bus-bar steps in tiers.parts_plan and runs them in busbar._run_steps; same steps, the knobs are tiers.parts_plan(**over)"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::full": {
+   "by": "full",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_smoke_caps_each_length",
+   "why": "the mode names are tiers.parts_plan modes"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::line": {
+   "by": "run_busbar",
+   "kind": "not_a_check",
+   "test": null,
+   "why": "a local variable or private helper of 66874's runner; the load argv is built by tiers.parts_plan and busbar.part_cmd"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::plan": {
+   "by": "parts_plan",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
+   "kind": "relocated",
+   "test": "test_smoke_caps_each_length",
+   "why": "66874 diag.busbar.plan is tiers.parts_plan"
   },
   "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::run_step": {
    "by": "run_busbar",
@@ -48,8 +430,21 @@
    "test": "test_run_busbar_runs_only_the_steps_named",
    "why": "67606 plans bus-bar steps in tiers.parts_plan and runs them in busbar._run_steps; same steps, the knobs are tiers.parts_plan(**over)"
   },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::s": {
+   "by": "run_busbar",
+   "kind": "not_a_check",
+   "test": null,
+   "why": "a local variable or private helper of 66874's runner; the load argv is built by tiers.parts_plan and busbar.part_cmd"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::ub0": {
+   "by": "run_busbar",
+   "kind": "not_a_check",
+   "test": null,
+   "why": "a local variable or private helper of 66874's runner; the load argv is built by tiers.parts_plan and busbar.part_cmd"
+  },
   "tools/scaleout/exabox/health_check_test_suite/diag/links.py::fabric_open": {
    "by": "run_end_open",
+   "in": "tools/scaleout/exabox/health_check_test_suite/diag/end_open.py",
    "kind": "relocated",
    "test": "test_the_run_ends_with_the_end_open_after_the_end_reset",
    "why": "the whole-box fabric open and close is diag/end_open.py run_end_open, run at the end of every mode"
@@ -60,6 +455,17 @@
    "test": "test_cpld_banner_is_not_a_warning",
    "why": "67606 never runs tt-smi -r, so the old-CPLD banner of -r cannot appear; the banner is still not a warning"
   },
+  "tools/scaleout/exabox/health_check_test_suite/diag/resets.py::cpld_auto_recover": {
+   "kind": "dropped",
+   "why": "check of the tt-smi -r CPLD auto-recover path; 67606 never resets with tt-smi -r, so the check is gone with the path"
+  },
+  "tools/scaleout/exabox/health_check_test_suite/diag/resets.py::host_fru_info": {
+   "by": "host_fru_info",
+   "in": "tools/scaleout/exabox/health_check_test_suite/diag/snapshot.py",
+   "kind": "relocated",
+   "test": "test_each_reset_and_hook_event_runs_the_captures",
+   "why": "emitted by diag/snapshot.py in 67606"
+  },
   "tools/scaleout/exabox/health_check_test_suite/diag/resets.py::pcie_bdfs": {
    "by": "answering_bdfs",
    "kind": "relocated",
@@ -68,6 +474,7 @@
   },
   "tools/scaleout/exabox/health_check_test_suite/diag_runner.py::_run_galaxy_load": {
    "by": "run_busbar",
+   "in": "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py",
    "kind": "relocated",
    "test": "test_a_bus_bar_fault_makes_the_links_test_sweep",
    "why": "the galaxy load is the bus-bar stage (busbar.run_busbar), links sweep after a fault"
@@ -78,89 +485,11 @@
    "test": "test_sweep_reset_says_why_it_skips",
    "why": "the reset before the links sweep is diag_runner._links_reset"
   },
-  "tools/scaleout/exabox/health_check_test_suite/galaxy/chunk_load.py::inj_check": {
-   "by": "HEAVY_OPS",
-   "kind": "not_a_check",
-   "test": null,
-   "why": "test-only TRAY_INJECT readbacks; none of these judges a chip"
-  },
-  "tools/scaleout/exabox/health_check_test_suite/galaxy/chunk_load.py::inj_loc": {
-   "by": "HEAVY_OPS",
-   "kind": "not_a_check",
-   "test": null,
-   "why": "test-only TRAY_INJECT readbacks; none of these judges a chip"
-  },
-  "tools/scaleout/exabox/health_check_test_suite/galaxy/chunk_load.py::inj_rc": {
-   "by": "HEAVY_OPS",
-   "kind": "not_a_check",
-   "test": null,
-   "why": "test-only TRAY_INJECT readbacks; none of these judges a chip"
-  },
-  "tools/scaleout/exabox/health_check_test_suite/galaxy/chunk_load.py::inj_read": {
-   "by": "HEAVY_OPS",
-   "kind": "not_a_check",
-   "test": null,
-   "why": "test-only TRAY_INJECT readbacks; none of these judges a chip"
-  },
   "tools/scaleout/exabox/health_check_test_suite/galaxy/chunk_sched.py::kw_why_line": {
    "by": "report",
    "kind": "not_a_check",
    "test": null,
    "why": "explanation text under a LOAD line when a chunk's box kW is under 12 (power-limit ceiling or stall); it judges no chip, and the bus-bar stage sets CHUNK_KW_TARGET=0 (kW is not its target)"
-  },
-  "tools/scaleout/exabox/health_check_test_suite/galaxy/code_readback.py::_inject": {
-   "by": "want",
-   "kind": "not_a_check",
-   "test": null,
-   "why": "test-only TRAY_INJECT hook (galaxy/tray_inject.py is carried); the 67606 check functions are driven by fake chips in tests; the hook flips a read-back, it judges nothing"
-  },
-  "tools/scaleout/exabox/health_check_test_suite/galaxy/dram_dbi.py::inject": {
-   "by": "want",
-   "kind": "not_a_check",
-   "test": null,
-   "why": "test-only TRAY_INJECT hook (galaxy/tray_inject.py is carried); the 67606 check functions are driven by fake chips in tests; the hook flips a read-back, it judges nothing"
-  },
-  "tools/scaleout/exabox/health_check_test_suite/galaxy/dram_dbi.py::window_inject": {
-   "by": "want",
-   "kind": "not_a_check",
-   "test": null,
-   "why": "test-only TRAY_INJECT hook (galaxy/tray_inject.py is carried); the 67606 check functions are driven by fake chips in tests; the hook flips a read-back, it judges nothing"
-  },
-  "tools/scaleout/exabox/health_check_test_suite/galaxy/l1_march.py::inject": {
-   "by": "want",
-   "kind": "not_a_check",
-   "test": null,
-   "why": "test-only TRAY_INJECT hook (galaxy/tray_inject.py is carried); the 67606 check functions are driven by fake chips in tests; the hook flips a read-back, it judges nothing"
-  },
-  "tools/scaleout/exabox/health_check_test_suite/galaxy/l1_march.py::inject_src": {
-   "by": "want",
-   "kind": "not_a_check",
-   "test": null,
-   "why": "test-only TRAY_INJECT hook (galaxy/tray_inject.py is carried); the 67606 check functions are driven by fake chips in tests; the hook flips a read-back, it judges nothing"
-  },
-  "tools/scaleout/exabox/health_check_test_suite/galaxy/noc_a2a.py::inject": {
-   "by": "want",
-   "kind": "not_a_check",
-   "test": null,
-   "why": "test-only TRAY_INJECT hook (galaxy/tray_inject.py is carried); the 67606 check functions are driven by fake chips in tests; the hook flips a read-back, it judges nothing"
-  },
-  "tools/scaleout/exabox/health_check_test_suite/galaxy/noc_a2a.py::mc_inject": {
-   "by": "want",
-   "kind": "not_a_check",
-   "test": null,
-   "why": "test-only TRAY_INJECT hook (galaxy/tray_inject.py is carried); the 67606 check functions are driven by fake chips in tests; the hook flips a read-back, it judges nothing"
-  },
-  "tools/scaleout/exabox/health_check_test_suite/galaxy/numeric_dram.py::inject": {
-   "by": "want",
-   "kind": "not_a_check",
-   "test": null,
-   "why": "test-only TRAY_INJECT hook (galaxy/tray_inject.py is carried); the 67606 check functions are driven by fake chips in tests; the hook flips a read-back, it judges nothing"
-  },
-  "tools/scaleout/exabox/health_check_test_suite/galaxy/rf_walk.py::inject": {
-   "by": "want",
-   "kind": "not_a_check",
-   "test": null,
-   "why": "test-only TRAY_INJECT hook (galaxy/tray_inject.py is carried); the 67606 check functions are driven by fake chips in tests; the hook flips a read-back, it judges nothing"
   },
   "tools/scaleout/exabox/health_check_test_suite/tiers.py::galaxy_load": {
    "by": "parts_plan",
@@ -168,20 +497,68 @@
    "test": "test_every_tier_with_the_didt_runner_runs_it_after_the_other_device_tests",
    "why": "the galaxy load is the bus-bar stage plan (parts_plan); the DIDT runner runs right before it"
   },
+  "tools/scaleout/exabox/tests/test_diag_galaxy_load.py::--heavy-ops": {
+   "by": "--heavy-ops",
+   "in": "tools/scaleout/exabox/tests/test_diag_runner_busbar_options.py",
+   "kind": "test_renamed",
+   "test": "test_a_tier_without_a_load_refuses_them",
+   "why": "the test of this option moved to test_diag_runner_busbar_options.py"
+  },
+  "tools/scaleout/exabox/tests/test_diag_galaxy_load.py::--heavy-s": {
+   "by": "--heavy-s",
+   "in": "tools/scaleout/exabox/tests/test_diag_runner_busbar_options.py",
+   "kind": "test_renamed",
+   "test": "test_a_tier_without_a_load_refuses_them",
+   "why": "the test of this option moved to test_diag_runner_busbar_options.py"
+  },
+  "tools/scaleout/exabox/tests/test_diag_galaxy_load.py::--mm-throttle": {
+   "by": "--mm-throttle",
+   "in": "tools/scaleout/exabox/tests/test_diag_runner_busbar_options.py",
+   "kind": "test_renamed",
+   "test": "test_a_tier_without_a_load_refuses_them",
+   "why": "the test of this option moved to test_diag_runner_busbar_options.py"
+  },
+  "tools/scaleout/exabox/tests/test_diag_galaxy_load.py::--out": {
+   "by": "--out",
+   "in": "tools/scaleout/exabox/tests/test_diag_busbar.py",
+   "kind": "test_renamed",
+   "test": "test_a_boot_exactly_at_the_legs_end_is_still_during_it",
+   "why": "the test of this option moved to test_diag_busbar.py"
+  },
+  "tools/scaleout/exabox/tests/test_diag_galaxy_load.py::fake": {
+   "by": "test_a_bus_bar_fault_makes_the_links_test_sweep",
+   "kind": "not_a_check",
+   "test": null,
+   "why": "a local helper of one 66874 test; the test itself is carried"
+  },
+  "tools/scaleout/exabox/tests/test_diag_galaxy_load.py::start": {
+   "by": "test_a_bus_bar_fault_makes_the_links_test_sweep",
+   "kind": "not_a_check",
+   "test": null,
+   "why": "a local helper of one 66874 test; the test itself is carried"
+  },
   "tools/scaleout/exabox/tests/test_diag_resets.py::FAKE_TT_SMI": {
    "by": "reset_loop",
    "kind": "test_renamed",
    "test": "test_each_reset_and_hook_event_runs_the_captures",
    "why": "fixture of the -r path; the 67606 tests fake tt-smi inside TestResetLoop"
   },
+  "tools/scaleout/exabox/tests/test_diag_resets.py::run_fake": {
+   "by": "test_a_check_only_the_initial_snapshot_ran_is_not_a_change",
+   "kind": "not_a_check",
+   "test": null,
+   "why": "a local helper of one 66874 test; the test itself is carried"
+  },
   "tools/scaleout/exabox/tests/test_diag_resets.py::test_capture_after_failed_initial_still_warns": {
    "by": "fold_post_reset_snapshots",
+   "in": "tools/scaleout/exabox/health_check_test_suite/diag/resets.py",
    "kind": "test_renamed",
    "test": "test_a_check_only_the_initial_snapshot_ran_is_not_a_change",
    "why": "TestFoldPostResetSnapshots covers the post-reset snapshot fold"
   },
   "tools/scaleout/exabox/tests/test_diag_resets.py::test_changed_status_still_warns": {
    "by": "fold_post_reset_snapshots",
+   "in": "tools/scaleout/exabox/health_check_test_suite/diag/resets.py",
    "kind": "test_renamed",
    "test": "test_a_check_only_the_initial_snapshot_ran_is_not_a_change",
    "why": "TestFoldPostResetSnapshots covers the post-reset snapshot fold"
@@ -194,12 +571,14 @@
   },
   "tools/scaleout/exabox/tests/test_diag_resets.py::test_fru_info_in_first_snapshot_only_is_stable": {
    "by": "fold_post_reset_snapshots",
+   "in": "tools/scaleout/exabox/health_check_test_suite/diag/resets.py",
    "kind": "test_renamed",
    "test": "test_a_check_only_the_initial_snapshot_ran_is_not_a_change",
    "why": "TestFoldPostResetSnapshots covers the post-reset snapshot fold"
   },
   "tools/scaleout/exabox/tests/test_diag_resets.py::test_no_snapshot_captured_is_skip": {
    "by": "fold_post_reset_snapshots",
+   "in": "tools/scaleout/exabox/health_check_test_suite/diag/resets.py",
    "kind": "test_renamed",
    "test": "test_a_check_only_the_initial_snapshot_ran_is_not_a_change",
    "why": "TestFoldPostResetSnapshots covers the post-reset snapshot fold"
@@ -224,66 +603,89 @@
   },
   "tools/scaleout/exabox/tests/test_diag_tiers.py::test_skip_flags_skip_the_retest": {
    "by": "run_retest",
+   "in": "tools/scaleout/exabox/health_check_test_suite/diag/retest.py",
    "kind": "test_renamed",
    "test": "test_run_diag_wires_order_gate_and_hook",
    "why": ""
   },
   "tools/scaleout/exabox/tests/test_diag_tiers.py::test_the_didt_runner_runs_right_before_the_galaxy_load": {
    "by": "DIDT_RUNNERS",
+   "in": "tools/scaleout/exabox/health_check_test_suite/diag/device_tests.py",
    "kind": "test_renamed",
    "test": "test_every_tier_with_the_didt_runner_runs_it_after_the_other_device_tests",
    "why": ""
   },
   "tools/scaleout/exabox/tests/test_diag_tiers.py::test_tier_choices_follow_tiers": {
    "by": "TIERS",
+   "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",
    "kind": "test_renamed",
    "test": "test_run_health_check_tier_choices",
    "why": ""
   },
+  "tools/scaleout/exabox/tests/test_health_check_csv.py::_step": {
+   "by": "test_a_chip_is_judged_against_its_own_limit",
+   "kind": "not_a_check",
+   "test": null,
+   "why": "a local helper of one 66874 test; the test itself is carried"
+  },
+  "tools/scaleout/exabox/tests/test_health_check_csv.py::setUp": {
+   "by": "test_a_chip_is_judged_against_its_own_limit",
+   "kind": "not_a_check",
+   "test": null,
+   "why": "a local helper of one 66874 test; the test itself is carried"
+  },
   "tools/scaleout/exabox/tests/test_health_check_csv.py::test_a_chip_lost_under_the_load_is_a_pcie_failure": {
    "by": "cause_for",
+   "in": "tools/scaleout/exabox/health_check_test_suite/test_infrastructure/analyze_health_check_results.py",
    "kind": "test_renamed",
    "test": "test_rows_name_their_cause_and_part_and_fit_the_schema",
    "why": ""
   },
   "tools/scaleout/exabox/tests/test_health_check_csv.py::test_a_failed_step_keeps_the_chip_it_names": {
    "by": "cause_for",
+   "in": "tools/scaleout/exabox/health_check_test_suite/test_infrastructure/analyze_health_check_results.py",
    "kind": "test_renamed",
    "test": "test_rows_name_their_cause_and_part_and_fit_the_schema",
    "why": ""
   },
   "tools/scaleout/exabox/tests/test_health_check_csv.py::test_bus_bar_steps_that_ran_are_executed_stress_tests": {
    "by": "cause_for",
+   "in": "tools/scaleout/exabox/health_check_test_suite/test_infrastructure/analyze_health_check_results.py",
    "kind": "test_renamed",
    "test": "test_every_bus_bar_check_keeps_its_detail",
    "why": ""
   },
   "tools/scaleout/exabox/tests/test_health_check_csv.py::test_from_a_report_written_before_the_thermal_check_changed": {
    "by": "_max_asic_temp",
+   "in": "tools/scaleout/exabox/health_check_test_suite/test_infrastructure/analyze_health_check_results.py",
    "kind": "test_renamed",
    "test": "test_from_the_thermal_check_or_none",
    "why": ""
   },
   "tools/scaleout/exabox/tests/test_health_check_csv.py::test_from_the_thermal_check": {
    "by": "_max_asic_temp",
+   "in": "tools/scaleout/exabox/health_check_test_suite/test_infrastructure/analyze_health_check_results.py",
    "kind": "test_renamed",
    "test": "test_from_the_thermal_check_or_none",
    "why": ""
   },
   "tools/scaleout/exabox/tests/test_health_check_csv.py::test_links_checks_are_eth": {
    "by": "cause_for",
+   "in": "tools/scaleout/exabox/health_check_test_suite/test_infrastructure/analyze_health_check_results.py",
    "kind": "test_renamed",
    "test": "test_links_up_with_the_heartbeats_stopped_pass",
    "why": ""
   },
   "tools/scaleout/exabox/tests/test_health_check_csv.py::test_none_when_no_reading": {
    "by": "_max_asic_temp",
+   "in": "tools/scaleout/exabox/health_check_test_suite/test_infrastructure/analyze_health_check_results.py",
    "kind": "test_renamed",
    "test": "test_from_the_thermal_check_or_none",
    "why": ""
   },
   "tools/scaleout/exabox/tests/test_health_check_csv.py::test_the_checks_around_the_tests_keep_their_own_category": {
    "by": "cause_for",
+   "in": "tools/scaleout/exabox/health_check_test_suite/test_infrastructure/analyze_health_check_results.py",
    "kind": "test_renamed",
    "test": "test_rows_name_their_cause_and_part_and_fit_the_schema",
    "why": ""
@@ -2352,5 +2754,164 @@
    ],
    "options": []
   }
+ },
+ "literals": {
+  "tools/scaleout/exabox/health_check_test_suite/diag/aer.py": [
+   "pcie_aer_delta"
+  ],
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py": [
+   "full"
+  ],
+  "tools/scaleout/exabox/health_check_test_suite/diag/device_tests.py": [
+   "daily",
+   "deployment_binary_present",
+   "weekly"
+  ],
+  "tools/scaleout/exabox/health_check_test_suite/diag/erisc_debug.py": [
+   "erisc_debug"
+  ],
+  "tools/scaleout/exabox/health_check_test_suite/diag/eth_status.py": [
+   "eth_status_builtin_links",
+   "eth_status_cable_lanes",
+   "eth_status_cable_trays_alike",
+   "eth_status_cabling",
+   "eth_status_crc_errors",
+   "eth_status_err_stat",
+   "eth_status_fec_uncorrected",
+   "eth_status_heartbeat",
+   "eth_status_links_down",
+   "eth_status_pcie_gate",
+   "eth_status_port_state",
+   "eth_status_read",
+   "eth_status_retrains"
+  ],
+  "tools/scaleout/exabox/health_check_test_suite/diag/eth_summary.py": [
+   "pcie_enum_count"
+  ],
+  "tools/scaleout/exabox/health_check_test_suite/diag/galaxy.py": [
+   "gddr_speed",
+   "pcie_gen"
+  ],
+  "tools/scaleout/exabox/health_check_test_suite/diag/hsc.py": [
+   "hsc_input_status"
+  ],
+  "tools/scaleout/exabox/health_check_test_suite/diag/links.py": [
+   "links_pair",
+   "links_sweep"
+  ],
+  "tools/scaleout/exabox/health_check_test_suite/diag/qsfp.py": [
+   "qsfp_board_rev",
+   "qsfp_collect"
+  ],
+  "tools/scaleout/exabox/health_check_test_suite/diag/qsfp_ingest.py": [
+   "qsfp_cage_gaps",
+   "qsfp_collection_failures",
+   "qsfp_collection_partial",
+   "qsfp_eth_counters",
+   "qsfp_findings",
+   "qsfp_inventory",
+   "qsfp_link_asymmetry",
+   "qsfp_link_training",
+   "qsfp_miscabled",
+   "qsfp_missing_channel",
+   "qsfp_modules",
+   "qsfp_outside_channel",
+   "qsfp_partner_disagreement"
+  ],
+  "tools/scaleout/exabox/health_check_test_suite/diag/resets.py": [
+   "cpld_auto_recover",
+   "host_fru_info",
+   "post_reset_state_stable",
+   "post_test_reset",
+   "post_test_reset_ok",
+   "snapshot_capture"
+  ],
+  "tools/scaleout/exabox/health_check_test_suite/diag/retest.py": [
+   "retest",
+   "retest_more_boots",
+   "retest_reset_ok",
+   "snapshot_capture"
+  ],
+  "tools/scaleout/exabox/health_check_test_suite/diag/snapshot.py": [
+   "host_fru_info"
+  ],
+  "tools/scaleout/exabox/health_check_test_suite/diag/snapshot_checks.py": [
+   "asic_location_per_ubb",
+   "asic_thermal_precheck",
+   "bdf_topology",
+   "board_rev",
+   "c8_telemetry",
+   "dram_status",
+   "enabled_gddr_full",
+   "eth_links_up",
+   "eth_speed",
+   "gddr_bist_per_channel",
+   "gddr_speed",
+   "gddr_training_per_channel",
+   "harvesting_state",
+   "pcie_gen",
+   "pcie_lane_width",
+   "physical_vs_fw_location"
+  ],
+  "tools/scaleout/exabox/health_check_test_suite/diag/sys_triage.py": [
+   "sys_triage"
+  ],
+  "tools/scaleout/exabox/health_check_test_suite/diag/triage.py": [
+   "triage"
+  ],
+  "tools/scaleout/exabox/health_check_test_suite/diag_runner.py": [
+   "erisc_debug",
+   "eth_status",
+   "eth_status_read",
+   "pcie_aer",
+   "pcie_enum_count_after_tests",
+   "post_test_reset",
+   "qsfp_collect",
+   "qsfp_tests",
+   "reset_loop",
+   "retest",
+   "snapshot",
+   "snapshot_capture",
+   "sys_triage",
+   "tests",
+   "triage"
+  ],
+  "tools/scaleout/exabox/health_check_test_suite/test_infrastructure/analyze_health_check_results.py": [
+   "fw_bundle_version_consistent",
+   "links_fabric"
+  ],
+  "tools/scaleout/exabox/health_check_test_suite/test_infrastructure/run_health_check.py": [
+   "flash",
+   "post_bmc_reboot",
+   "pre_bmc_reboot"
+  ],
+  "tools/scaleout/exabox/health_check_test_suite/tiers.py": [
+   "busbar",
+   "busbar_",
+   "daily",
+   "deploy",
+   "device_side",
+   "didt_runner_daily",
+   "didt_runner_weekly",
+   "eth_bandwidth",
+   "eth_link_up",
+   "fabric_all_gather_matmul_galaxy",
+   "flash",
+   "full",
+   "gddr_act_all",
+   "gddr_act_c3",
+   "gddr_fast",
+   "gddr_full",
+   "gddr_retention",
+   "host_side",
+   "light",
+   "medium",
+   "plain",
+   "post_bmc_reboot",
+   "pre_bmc_reboot",
+   "pre_reboot",
+   "smoke",
+   "weekly"
+  ]
  }
 }

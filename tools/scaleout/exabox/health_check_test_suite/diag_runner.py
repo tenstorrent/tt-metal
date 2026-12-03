@@ -138,7 +138,7 @@ def _with_cli_knobs(args, chosen) -> str:
 def build_diag_arg_parser() -> argparse.ArgumentParser:
     """Build the diag CLI parser. Exposed so callers (e.g. run_health_check's
     subprocess wrapper) can introspect the accepted flags and stay in sync."""
-    ap = argparse.ArgumentParser(description="SYS-4365 diag tool")
+    ap = argparse.ArgumentParser(description="diag tool")
     ap.add_argument("--tier", choices=[*TIERS, *DEPRECATED_TIER_ALIASES], required=True)
     ap.add_argument("--dry-run", action="store_true", help="Print intended subprocess calls; skip destructive steps.")
     ap.add_argument(

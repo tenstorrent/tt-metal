@@ -3,15 +3,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Test-only fault injection for timing the numeric and memory checks.
 
-Off unless TRAY_INJECT is set; run.sh, every mode and the bundle never set it. Only the checks' compare functions read
+Off unless TRAY_INJECT is set; no mode or bundle sets it. Only the checks' compare functions read
 it, through want(): with TRAY_INJECT unset want() returns None and every compare runs on the data the device returned,
-unchanged, so no check is skipped or shortened. When it is set, run.sh prints
-'TRAY_INJECT active: not a verdict' and the run's verdict is INCOMPLETE, never PASS.
+unchanged, so no check is skipped or shortened. A runner that sets it must print
+'TRAY_INJECT active: not a verdict' and report INCOMPLETE, never PASS.
 
 TRAY_INJECT holds one or more specs separated by spaces or ';', each a comma list of key=value fields:
     check=<G3|G3b|N1|N2|N2m|N3|N4|N5|N7|DIDT|mix|C1|all>,bdf=<BDF>[,core=<x>-<y>][,after=<k>][,bit=<b>]
   check  which compare function corrupts its read-back data (all: every one; C1: the SPI image checksum computed
-         from the chip's boot-fs read, fleet/fw_reads.py; N2m: the semaphore count
+         from the chip's boot-fs read; N2m: the semaphore count
          N2's multicast leg recorded, noc_a2a.py).
   bdf    the target chip ('05:00.0' or '0000:05:00.0').
   core   the logical core x-y to corrupt where the check judges per core (default: the check's first core).
@@ -146,7 +146,7 @@ def flip_np(s, a, idx=0):
     return a
 
 
-if __name__ == "__main__":  # run.sh: validate TRAY_INJECT before any device step (exit 2 and the reason on a bad spec)
+if __name__ == "__main__":  # validate TRAY_INJECT before any device step (exit 2 and the reason on a bad spec)
     try:
         for x in specs():
             print(

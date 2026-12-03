@@ -240,7 +240,7 @@ def validate_snapshot(snap: dict, phase: Phase) -> str | None:
     # RevA/B (board_id 00000471xxxxxxxx): 14G GDDR, Gen4 PCIe.
     # RevC   (board_id 00000473xxxxxxxx): 16G GDDR, Gen5 PCIe.
     # Mixed-rev or unknown-prefix board_ids => FAIL here, downstream
-    # rev-dependent checks => SKIP. Spec: Confluence SYS-4055.
+    # rev-dependent checks => SKIP.
     rev, per_rev_bdfs = detect_board_rev(devs)
     rev_dist = {k: len(v) for k, v in per_rev_bdfs.items()}
     if rev is not None:

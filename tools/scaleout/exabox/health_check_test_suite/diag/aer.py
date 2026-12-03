@@ -122,6 +122,18 @@ def aer_new(before: dict, after: dict) -> dict[str, dict[str, int]]:
     return new
 
 
+def judge(new: dict, hours: float) -> tuple[dict, dict]:
+    """The chips of *new* (aer_new's result) that FAIL (new nonfatal or fatal errors) and those that WARN (correctable
+    ones at CORR_MIN and CORR_PER_HOUR, and not already FAIL)."""
+    bad = {b: d for b, d in new.items() if d.get("nonfatal") or d.get("fatal")}
+    noisy = {
+        b: d
+        for b, d in new.items()
+        if d.get("corr", 0) >= CORR_MIN and d["corr"] >= CORR_PER_HOUR * hours and b not in bad
+    }
+    return bad, noisy
+
+
 def unread(*reads: dict) -> dict[str, list[str]]:
     """The counters of each chip that one of *reads* did not have (a chip missing from a read misses them all)."""
     chips = {b for r in reads for b in r}
@@ -165,12 +177,7 @@ def aer_check(new: dict, hours: float, chips: int = 0, missing: dict | None = No
     """Uncorrectable new errors FAIL, correctable ones at CORR_MIN and CORR_PER_HOUR WARN, and so do counters
     *missing* at the start or the end of the window: errors on them were not counted."""
     missing = missing or {}
-    bad = {b: d for b, d in new.items() if d.get("nonfatal") or d.get("fatal")}
-    noisy = {
-        b: d
-        for b, d in new.items()
-        if d.get("corr", 0) >= CORR_MIN and d["corr"] >= CORR_PER_HOUR * hours and b not in bad
-    }
+    bad, noisy = judge(new, hours)
     status = FAIL if bad else WARN if noisy or missing else PASS
     named = {b: new[b] for b in [*bad, *noisy]}
     not_read = [f"{b}: {', '.join(ks)} not read" for b, ks in missing.items()]
@@ -238,17 +245,15 @@ def aer_lines(before: dict, after: dict, hours: float, when: str) -> list[str]:
     """'AER FAIL 81:00.0 (tray 4): nonfatal +1 <when>' per chip between two read_aer reads: FAIL on uncorrectable new
     errors, WARN on correctable ones at CORR_MIN and CORR_PER_HOUR. A count that went down was restarted (the chip
     dropped off and came back): it all counts, and so does every count of a chip that was not in *before*."""
-    new = {}
-    for bdf, now in after.items():
-        delta = {}
-        for kind, sev in SEVERITY.items():
-            n, was = total(now, "chip", sev), total(before.get(bdf, {}), "chip", sev) or 0
-            if n is not None and n != was:
-                delta[kind] = n - was if n >= was else n
-        if delta:
-            new[bdf] = delta
-    bad = [b for b, d in new.items() if d.get("nonfatal") or d.get("fatal")]
-    noisy = [b for b, d in new.items() if CORR_MIN <= d.get("corr", 0) >= CORR_PER_HOUR * hours and b not in bad]
+
+    def totals(read: dict) -> dict[str, dict[str, int]]:
+        return {
+            b: {k: n for k, sev in SEVERITY.items() if (n := total(counts, "chip", sev)) is not None}
+            for b, counts in read.items()
+        }
+
+    new = aer_new(totals(before), totals(after))
+    bad, noisy = judge(new, hours)
     return [
         f"AER {'FAIL' if b in bad else 'WARN'} {b.split(':', 1)[-1]} (tray {(parse_bdf_physical(b) or (None,))[0]}): "
         + ", ".join(f"{k} +{n}" for k, n in new[b].items())

@@ -33,7 +33,7 @@
 #                   and the galaxy load at full length
 #                   + AER errors over the run + ETH status read
 #                   + sys-triage bundle, if the host has the package and BMC credentials:
-#                   everything, for the logs on a DIIM ticket
+#                   everything, for the logs on a bug report
 #   pre_bmc_reboot  data collection before a BMC reboot, no resets: snapshot
 #                   + triage (host_side + device_side)
 #                   + QSFP tests (ETH link, cabling and module state), if the host has the package
@@ -71,7 +71,7 @@ Tiers:
                   + HSC and chip recount around the tests + post-test reset + triage + QSFP tests
   full            weekly with gddr_act_all in place of gddr_act_c3 and the galaxy load at
                   full length + AER errors over the run + ETH status + sys-triage:
-                  everything, for the logs on a DIIM ticket
+                  everything, for the logs on a bug report
   pre_bmc_reboot  Data collection before a BMC reboot: snapshot + triage + QSFP tests
                   + sys-triage. No resets, no tests.
   post_bmc_reboot The same as pre_bmc_reboot for now, run after the BMC reboot.

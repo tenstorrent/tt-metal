@@ -398,7 +398,7 @@ TIERS: dict[str, Tier] = {
     # weekly with gddr_act_all (superset of gddr_act_c3) and the galaxy load at
     # full length, plus the AER errors over the run, the ETH status read and the
     # sys-triage bundle: everything, for a unit with an issue, so the run's logs
-    # can go straight on its DIIM ticket.
+    # can go straight on its bug report.
     "full": replace(
         _WEEKLY,
         tests=tuple("gddr_act_all" if t == "gddr_act_c3" else t for t in _WEEKLY.tests),
