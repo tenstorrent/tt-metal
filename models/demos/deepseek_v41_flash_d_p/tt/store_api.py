@@ -355,3 +355,22 @@ def key_block_view(role: tuple):
     kind, layer = role
     assert kind == "keys", role
     return st.key_block_view(int(layer))
+
+
+# ---- ST-3: the window carry at a resume point h, from the store's rings (device)
+def load_window_carry(windows, layers, h: int, store) -> int:
+    """At a resume at h (after the rings hold [h - 128, h): the APC's halo restore, or put_carry at a user switch): every listed
+    layer's P window cache loads its carry from the store's rings on the device (``store.ring_loader``: rel7's p_views.RingCarryLoader)
+    with load_host's bookkeeping (TtWindowCache.load_ring_device), so the chunk at h reads it (carry_ready) instead of truncating.
+    ``windows``: {layer: TtWindowCache} (P's slot state's window caches). -> layers loaded."""
+    ld = getattr(store, "ring_loader", None)
+    if ld is None:
+        raise RuntimeError(
+            "load_window_carry: the store has no ring_loader (rel7 p_views.RingCarryLoader, attach_ring_loader)"
+        )
+    n = 0
+    for L in layers:
+        wc = windows[int(L)]
+        wc.load_ring_device(int(h), lambda ring_t, L=int(L): ld.load(L, int(h), ring_t))
+        n += 1
+    return n

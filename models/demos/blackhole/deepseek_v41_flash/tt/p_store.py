@@ -406,6 +406,7 @@ class PagedPStore(Store):
         self.key_cache = None  # (PONE_KEYVIEW=cache: attach_key_cache)
         self.kv_cache = None  # (D1 (a): attach_kv_cache)
         self.key_block = None  # (ST2-P3: attach_key_block)
+        self.ring_loader = None  # (ST-3: attach_ring_loader)
         self.scalars = None  # (perf-trace's chunk scalar table: attach_scalars)
         self.carry_buf = ttnn.allocate_tensor_on_device(
             ttnn.Shape([1, 1, WINDOW, 512]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.md, ttnn.DRAM_MEMORY_CONFIG
@@ -773,6 +774,10 @@ class PagedPStore(Store):
         """The index owner ``layer``'s natural-order bfp8 key view (KeyCache)."""
         assert self.key_cache is not None, "key_view: no KeyCache attached (attach_key_cache)"
         return self.key_cache.view(int(layer))
+
+    def attach_ring_loader(self, ld):
+        """p_views.RingCarryLoader (ST-3): P's window carry at a resume point read from the user's rings on device. None: off."""
+        self.ring_loader = ld
 
     def attach_key_block(self, kb):
         """p_views.BlockKeyCache (ST2-P3, INDEX_K_SOURCE=store): every key write also places the chunk's tiles in P's block-cyclic

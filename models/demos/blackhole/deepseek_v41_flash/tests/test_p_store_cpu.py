@@ -1961,3 +1961,50 @@ def test_lat_once_same_pool_and_views(fk, monkeypatch, ids_data):
     test_kv_cache_append_every_chip(fk, monkeypatch, 1024)
     kinds = [c[0] for c in fk.calls]
     assert kinds.count("copy_offs") >= 16 and "paged_scatter_rows" not in kinds, sorted(set(kinds))
+
+
+# ==================================================================================================== ST-3: the window carry from the rings
+@pytest.mark.parametrize("h", [512, 4096, 6144 + 512, 100 * 64])
+@pytest.mark.parametrize("R", [288, 192])
+def test_ring_carry_loader(fk, monkeypatch, h, R):
+    """RingCarryLoader: after put_carry wrote positions [h - 128, h) to the user's rings (a request end / user switch / the APC's halo
+    restore), P's ring tensor gets exactly those rows at p % 192 on EVERY chip (fp8 -> bf16, broadcast over the mesh rows), other ring
+    rows as they were; the copy's source start and destination rows are device data; nothing is allocated by a load"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+
+    _stub_p_window(fk, monkeypatch)
+    _fake_views(fk, monkeypatch)
+    monkeypatch.setattr(PS, "copy_offs", _fake_copy_offs(fk))
+    bc = _fake_bcast_sp(fk)
+
+    def gather_out(t, out):
+        g = bc(t)
+        for k in out.d:
+            out.d[k].copy_(g.d[k].reshape(out.d[k].shape))
+        fk.deallocate(g)
+        return out
+
+    U, b, L = 2, 5, 7
+    d = _dmodel(fk, U, True, R=R)
+    st = PS.PagedPStore(d, chunk_sizes=(1024,))
+    ld = PV.RingCarryLoader(st, gather_out)
+    st.attach_ring_loader(ld)
+    ring = fk._dev([1, 1, 192, 512], {k: torch.full((192, 8), -9.0) for k in fk._keys()}, "bf16", "rm")
+    ld.warm(ring)
+    assert bool(all((ring.d[k] == -9.0).all() for k in ring.d))  # (warm: nothing moves)
+    nat = torch.stack([torch.full((8,), float(p) + 0.5) for p in range(h - 128, h)])
+    st.bind(b, None, 0, h)
+    st.put_carry(L, _rep(fk, nat, [1, 1, 128, 512]), h, order="natural")
+    live = set(fk.live)
+    ld.load(L, h, ring)
+    assert set(fk.live) == live
+    st.finish()
+    for k in ring.d:
+        got = ring.d[k].reshape(192, 8)
+        for i, p in enumerate(range(h - 128, h)):
+            assert torch.equal(got[p % 192], nat[i]), (k, p)
+        held = {p % 192 for p in range(h - 128, h)}
+        for row in range(192):
+            if row not in held:
+                assert bool((got[row] == -9.0).all()), (k, row)

@@ -266,6 +266,27 @@ class PInProc:
             except StopIteration as e:
                 return e.value
 
+    # ---- the resume hooks the backend forwards (apc's resume contract rows 4 / 5 / 8; state/pone_apc_resume_contract.md)
+    def seed_history(self, slot, tokens, h, image_spans=None, sentinel=None):
+        """Row 8: P's slot id history [0, h) from the request's tokens (Engram tails of the chunk at h; d_p tt/resume.seed_history)."""
+        from models.demos.deepseek_v41_flash_d_p.tt import resume
+
+        return resume.seed_history(self.runtime.state(self.kv, slot), tokens, int(h), image_spans, sentinel)
+
+    def put_carry(self, store, layer, rows, end):
+        """Row 4: a layer's window rows [end - 128, end) ([1, 1, 128, 512] bf16 ROW_MAJOR, natural order) -> the bound user's rings."""
+        return store.put_carry(int(layer), rows, int(end), order="natural")
+
+    def carry_restored(self, store, slot, part, h, layers):
+        """Rows 4-5 (ST-3): after the rings hold [h - 128, h) (the APC's halo restore of ``part``, or put_carry at a user switch),
+        P's window caches of ``layers`` load that carry from the rings on the device (store.ring_loader), with load_host's
+        bookkeeping, so the chunk at h reads it. Part B (20-39): the tail's (its zone windows); loaded here when listed.
+        """
+        from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+        st = self.runtime.state(self.kv, slot)
+        return store_api.load_window_carry(st.window, layers, int(h), store)
+
     def warm_store(self, store, user, n_chunks=2):
         """pone D6: one store-path request of junk ids on a FREE ``user`` (n_chunks whole chunks + a partial one), before
         rel7's first capture: every program and every lazily made buffer of the store path (P's chunk kinds: cold, continued,
