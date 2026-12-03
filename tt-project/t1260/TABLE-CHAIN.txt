@@ -5,7 +5,8 @@ as served on a chain of four first+last-frame clips. Written 2026-12-03 about 13
 VERDICT
  At the joins of a 4-clip chain, 4 small + 2 full does NOT hold against one pass 4: right after every join its
  hedgehog head dips (head pulse +4.3, +6.8, +7.7 px at clips 2, 3, 4; one pass 4: -0.9, -1.4, -1.4 px; by the rule
- 3 px counts as a dip), and the dip grows along the chain. The look agrees. Do not put 4 + 2 on streams as it is.
+ 3 px counts as a dip), and the rule's figure grows along the chain (the dip itself is about 21 px deep at each
+ join). The look agrees. Do not put 4 + 2 on streams as it is.
 
 WHAT WAS RUN
  One blx04 job (broker job 488, 12:34:34 - 12:38:54 PST 12-03, completed, exit 0), tree copy of ltx-rt 51a4e808fa4c,
@@ -83,8 +84,8 @@ L. LAST FRAME AGAINST ITS LAST PICTURE (PSNR, luma offset in grey levels)
 
 WHAT THIS MEANS
  4+2 is better than one pass 4 on flicker, on the last frame and on the join frame itself, and it costs the same
- time. It fails on one thing: the head moves down and softens in the first quarter second after each join, and
- more so with each clip of the chain. A viewer of a stream would see the hedgehog nod at every join.
+ time. It fails on one thing: the head moves down and softens in the first quarter second after each join,
+ about as deep at every join (21 px) and a frame earlier in clips 3 and 4. A viewer of a stream would see the hedgehog nod at every join.
  Task 1249 found the same dip on single clips (frames 2-5); the chain does not cure it.
 
 NOT KNOWN
