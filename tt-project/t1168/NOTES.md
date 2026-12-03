@@ -92,6 +92,36 @@ change (no_push).
   the length is under 4,000 characters, then send it once). If e fails or never runs, send it without that line and
   say so.
 
+## State (19:55 PST 12-02, run 4355: chain e read, the note sent, the task ends)
+
+- Chain e ran: blx04 job 322, `v1tm025.oq`, seed 42, exit 0, ended 19:32. Its `load_switches=` line names
+  `MINIMAX_H3_QKV_MM_FIDELITY=hifi2` with the other three at their on values (balanced, lofi, lofi). The watcher
+  told the chat pair m8-qkv-s42 at 19:35 and ended; proof ok for m8-qkv-s42 and m8-qkv-off-s42.
+- Both seed-42 to_qkv pairs are read (12 crop sheets), the reads are in `mkreads1168.py`, the table and the page
+  are rebuilt (commits 671a9795134b and 418a1baee9c8). `patch_post1168.py`: the script's by-the-numbers line no
+  longer says a read "is still to be read" under pairs whose read exists.
+  - m8-qkv-s42 (to_qkv alone against the four on, seed 42): no gain; detail +1% / +4% (mixed), brightness small,
+    static regions WORSE by the rule's margin (text +34%, leaves +63%). The frame-difference images agree (B changes
+    more from frame 60 on); the temporal crops are steady in both, so it is the picture drifting and re-framing, not
+    shimmer inside 8 frames. PSNR 15.6 dB at frame 120: different pictures by mid-clip. 1.827 against 1.808 s a
+    forward (+0.15 s a clip).
+  - m8-qkv-off-s42 (the other three on top of to_qkv, seed 42; for information): detail GAIN (+16% / +10%), static
+    small (+35% / +8%), 2.290 against 1.827 s a forward (+3.70 s a clip).
+- Result for ErosMax + Mystic 8: to_qkv alone helps on neither seed (44: nothing; 42: static worse by the
+  numbers); all four off is no gain on either seed (42: sharper, static 81% / 76% worse). For ErosMax 8: to_qkv
+  and ring attention off together are no stand-in for all four off (see run 4346).
+- What sulphur serves (read-only look at `/home/smarton/sulphur/ltx-server/ltx_server/h3.py`, `BASE_MATMUL_ENV`):
+  `MINIMAX_H3_QKV_MM_FIDELITY=hifi2` with the other three at their on values, for every 10Eros-Max V1 mode
+  (`EROS_V1_FILES`: ErosMax, Mystic, their non-Turbo builds and r2v twins), set per mode at a DiT build.
+- The one note to sulphur is sent: inbox id 89c42b9296a0a8c4, sha256 dcb0c15c1775, 3,923 characters stored. Its
+  text is `note-sulphur-draft.txt` as it stands. It asks (sulphur's call) to serve the ErosMax + Mystic 8 file
+  without `MINIMAX_H3_QKV_MM_FIDELITY=hifi2` and to keep it on ErosMax.
+- Data folder `/home/smarton/fasth3/data/t1168` (4.5 G, 4.2 G of it the kernel cache copy `jit`) is kept under
+  blx04 ledger entry 7007 (ends 2026-12-09): a second-seed check of to_qkv alone on ErosMax 8 could reuse it.
+- Not checked: nobody watched motion; an AI read stills; one scene; one clip an arm; two seeds on Mystic, one on
+  ErosMax; no VBench and no background sheet; no timing run (cost is the job records' forwards times 8); audio
+  not judged.
+
 ## Arms, jobs and pairs
 
 | chain | label | token | arm | cell |
@@ -100,7 +130,7 @@ change (no_push).
 | b | v1tm025 | ex4s-10-f8-a-s42 | ErosMax + Mystic 8, seed 42, the four on | mystic8-on-s42 |
 | c | v1tm025.b | ex4s-10-f8-a-s42 | ErosMax + Mystic 8, seed 42, the four off | mystic8-off-s42 |
 | d | v1t.oqx | ex4s-10-f8-a-s44 | ErosMax 8, seed 44, to_qkv and SDPA hifi2 together | v1t8-qkv-sdpa-s44 |
-| e | v1tm025.oq | ex4s-10-f8-a-s42 | optional fifth: seed 42, to_qkv alone | none |
+| e | v1tm025.oq | ex4s-10-f8-a-s42 | optional fifth: seed 42, to_qkv alone (ran: job 322) | none |
 
 Pairs (`pairs1168.json`, made by `mkpairs1168.py` from task #1150's list plus these):
 
@@ -128,17 +158,8 @@ Pairs (`pairs1168.json`, made by `mkpairs1168.py` from task #1150's list plus th
   header lines, a `rendered:` line per own pair, this task's "not made yet" blocks and the second-look sections.
   Backups of the files as task #1150 left them: `/home/smarton/fasth3/data/t1168/tmp/before/`.
 
-## Next run (woken by `probe1168.sh`)
+## Next run
 
-1. `tail tt-project/state/runs/4259/seq.log`, `cat tt-project/t1168/*.results`, `ls /home/smarton/fasth3/data/t1168/own/told`.
-   A chain that ended with a failure code: quote the job log's last 20 lines and first error line, then decide.
-   Mark what was handled in `/home/smarton/fasth3/data/t1168/own/seen/<what>`.
-2. Check each arm in `/home/smarton/fasth3/private/four-defaults/pairs/proof.json` (ok, `load_switches`,
-   `first_block_off`, same noise). A clip whose line does not show the arm is not used.
-3. Read the crops of each new pair (`crops/<pair>-detail.png`, `-temporal-sign`, `-temporal-flowers`,
-   `-framediff-text`, `-framediff-leaves`, `-strip`), write the reads in `mkreads1168.py` (`mine`), rerun
-   `mkreads1168.py`, `mkpairs1168.py`, `page1168.sh table`, and `touch own/read/<pair>`. Say nobody watched motion.
-4. One `ttp note --to sulphur` (under 4,000 characters, ends "[Authored by AI]"): whether to_qkv alone helps,
-   harms or does nothing on ErosMax + Mystic 8, with numbers and clip paths; a request only if a pair shows a harm
-   or a gain. Then `ttp obligation progress o423` or the receipt, and the hand-off with `message` for the chat.
-5. Commit changed tracked files with `tp-commit`; `tp-commit --check` must list none.
+Nothing is left for this task. All five chains ran and are read, the note to sulphur is sent, and no process of
+the task runs (the watcher ended at 19:35). To rebuild the table and page: `mkreads1168.py`, `mkpairs1168.py`,
+`./page1168.sh table`.
