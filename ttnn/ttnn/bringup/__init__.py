@@ -23,17 +23,11 @@ PYTHON_OPS = {
     "fabric_reduce_scatter": ("fabric_reduce_scatter_ttnn", "fabric_reduce_scatter"),
     # bf16 TILE rows -> 320 B bfloat4_b / 576 B bfloat8_b row records, SFPU-rounded to nearest even (deepseek_v41_flash_d_p
     # compressed / window KV)
-    "ckv_bfp4": ("ckv_bfp4_ttnn", "ckv_bfp4"),
     # bf16 TILE -> bfloat4_b / bfloat8_b TILE rounded to nearest even (deepseek_v41_flash_d_p index keys / query)
-    "bfp_round": ("ckv_bfp4_ttnn", "bfp_round"),
     # a ROW_MAJOR bf16 row tensor's rows (a served cache slab) -> bfloat4_b row records, tilized on the core, source row /
     # record row / row count runtime values (deepseek_v41_flash_d_p MB.4, the history pack)
-    "ckv_bfp4_rows": ("ckv_bfp4_ttnn", "ckv_bfp4_rows"),
     # an exact block pre-selected top-k's data-movement steps: each row's chosen blocks of scores, and the second
     # top-k's positions back to key ids (deepseek_v41_flash_d_p PB.BM, INDEXER_BLOCK_SELECT)
-    "block_gather": ("block_select_ttnn", "block_gather"),
-    "block_keys": ("block_select_ttnn", "block_keys"),
-    "block_max_bf16": ("block_select_ttnn", "block_max_bf16"),
 }
 
 # Retired forks (INDEX.md, "Retired forks"): python name -> what replaced it. The fork's folder and binding are gone; a
