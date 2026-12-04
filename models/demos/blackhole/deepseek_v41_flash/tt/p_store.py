@@ -771,6 +771,31 @@ class PagedPStore(Store):
         self._rb_iter, self._rb_done = None, lambda: None
         return self.finish()
 
+    def warm_rebuild_traces(self, ag_tp_out=None, ag_sp_out=None, capture=False):
+        """lever 1 for every attached view in one call (coordinator 12-04: the per-size key caches, e.g. the 1024 lane's, follow the
+        late-capture path too): each view's rebuild pieces warmed (persistent buffers + every program, before rel7's first capture) with
+        ``capture`` (default False: capture_rebuild_traces() after rel7's last capture) - the KV cache and EVERY attached block key cache
+        (the bound one and the per-size ones). ``ag_tp_out`` / ``ag_sp_out``: P's gathers with out=, set on a view that has none yet.
+        Views already warmed are skipped (a key cache warms only its missing groups). -> views warmed"""
+        n = 0
+        kv = self.kv_cache
+        if kv is not None and hasattr(kv, "warm_rebuild_trace") and getattr(kv, "_tr", None) is None:
+            if getattr(kv, "_bcast_out", None) is None and ag_sp_out is not None:
+                kv.set_broadcast_out(ag_sp_out)
+            kv.warm_rebuild_trace(capture=capture)
+            n += 1
+        seen = set()
+        for v in [self.key_block, *self.key_blocks.values()]:
+            if v is None or id(v) in seen or not hasattr(v, "warm_rebuild_trace"):
+                continue
+            seen.add(id(v))
+            if getattr(v, "_g_tp_out", None) is None and ag_tp_out is not None and ag_sp_out is not None:
+                v.set_gathers_out(ag_tp_out, ag_sp_out)
+            k0 = len(v._trs)
+            v.warm_rebuild_trace(capture=capture)
+            n += int(len(v._trs) > k0 or (capture and k0 > 0))
+        return n
+
     def capture_rebuild_traces(self):
         """lever 1 in the served boot (coordinator 12-04, g4e trackgate F-S10): the attached views' rebuild pieces, warmed with
         warm_rebuild_trace(capture=False) before rel7's first capture, captured NOW: call once after rel7's LAST capture (with P's chunk

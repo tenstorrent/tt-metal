@@ -2846,6 +2846,97 @@ def test_per_size_rebuild_at_bind(fk, monkeypatch, batch):
             assert torch.equal(kbs[5120].view(L).d[k], snap5[L][k]), (L, k)
 
 
+@pytest.mark.parametrize("loc", ["0", "1"])
+def test_per_size_rebuild_late_capture(fk, monkeypatch, loc):
+    """coordinator 12-04 (the 1024 lane, later): the per-size key caches follow the late-capture path: store.warm_rebuild_traces() warms
+    the KV cache and BOTH block key caches (5120 + 1024) with capture=False (no trace, every group prepared, idempotent); a 1024-lane
+    resume before the capture rebuilds eagerly; store.capture_rebuild_traces() captures every view (KV + both caches' groups; the KV
+    capture allocates nothing, the keys only their kept outputs; again: 0); resumes on either lane then replay; every lane's rows
+    == the eager reference (TRACE off), the other lane's cache untouched by a lane's resume. loc=1: lever 3 too."""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+
+    monkeypatch.setenv("DS41_STORE", "paged")
+    monkeypatch.setenv("PONE_STORE_KEYS", "bf16")
+    monkeypatch.setenv("PONE_STORE_REBUILD_BATCH", "1")
+    monkeypatch.setenv("PONE_STORE_REBUILD_TRACE_PIECE", "2048")
+    monkeypatch.setenv("PONE_STORE_REBUILD_CAPTURE", "1")
+    monkeypatch.setenv("PONE_STORE_REBUILD_KEYS_LOCALSEL", loc)
+    monkeypatch.setattr(PS, "copy_multi", _fake_copy_multi(fk))
+    monkeypatch.setattr(PS, "copy_runs", _fake_copy_runs(fk))
+    b, n_tok, h = 5, 4 * 1024 + 512, 2048
+    got = {}
+    for on in ("0", "1"):
+        monkeypatch.setenv("PONE_STORE_REBUILD_TRACE", on)
+        st, kbs = _two_size_store(fk, monkeypatch, (1024, 5120))  # (5120 attached last)
+        tst, rec = _trace_emu(fk, monkeypatch)
+        monkeypatch.setattr(PV, "gather_raw", rec(PV.gather_raw))
+        monkeypatch.setattr(PS, "copy_multi", rec(PS.copy_multi))
+        for nm in ("typecast", "to_layout", "reshape", "embedding"):
+            monkeypatch.setattr(fk, nm, rec(getattr(fk, nm)))
+        all_gather = _fake_views(fk, monkeypatch)
+        g_tp, g_sp = (lambda t: all_gather(t, 2, 1)), _fake_bcast_sp(fk)
+        for kb in kbs.values():
+            kb.warm_rebuild_all()
+        kvc = PV.KVCache(st)
+        kvc.set_broadcast(g_sp)
+        kvc.warm()
+        kvc.warm_rebuild_all()
+        st.attach_kv_cache(kvc)
+        if on == "1":
+            assert st.warm_rebuild_traces(rec(_into(fk, g_tp)), rec(_into(fk, g_sp)), capture=False) == 3
+            assert not tst["traces"] and kvc._tr is not None and all(kb._trs for kb in kbs.values())
+            assert all("tid" not in tr for kb in kbs.values() for tr in kb._trs.values())
+            assert st.warm_rebuild_traces(capture=False) == 0  # (idempotent)
+        res = {}
+        for lane in (1024, 5120):
+            _key_request(fk, st, b, lane, n_tok, size=lane)
+        for k_ in ("pre", "post"):
+            if on == "0" and k_ == "post":
+                break
+            if k_ == "post":
+                live0 = set(fk.live)
+                n = st.capture_rebuild_traces()
+                assert n == 1 + sum(len(kb._trs) for kb in kbs.values()), n
+                keep = {t.buf.uid for kb in kbs.values() for tr in kb._trs.values() for t in tr["keep"]}
+                assert set(fk.live) - live0 == keep and keep
+                assert st.capture_rebuild_traces() == 0
+            for lane in (1024, 5120):
+                other = 5120 if lane == 1024 else 1024
+                for L in kbs[lane].buf:
+                    for k in kbs[lane].view(L).d:
+                        kbs[lane].view(L).d[k].fill_(SENT)
+                snap = {L: {k: v.clone() for k, v in kbs[other].view(L).d.items()} for L in kbs[other].buf}
+                r0, live = len(tst["replays"]), set(fk.live)
+                st.bind(b, None, h, n_tok, size=lane)
+                sf = st.finish()
+                assert set(fk.live) == live
+                if on == "1":
+                    eager = sf.get("rebuild_eager_pieces", 0)
+                    reps = len(tst["replays"]) - r0
+                    npc = sf["rebuild_kv_pieces"] + sf["rebuild_key_pieces"]
+                    assert (eager, reps) == ((npc, 0) if k_ == "pre" else (0, npc)), (k_, lane, eager, reps, npc)
+                for L in kbs[other].buf:
+                    for k in snap[L]:
+                        assert torch.equal(kbs[other].view(L).d[k], snap[L][k]), (lane, L, k)
+                res[(k_, lane)] = {L: {k: v.clone() for k, v in kbs[lane].view(L).d.items()} for L in kbs[lane].buf}
+        got[on] = res
+        if on == "1":
+            for kb in kbs.values():
+                kb.free()
+            kvc.free()
+            assert not tst["traces"]
+    for (k_, lane), views in got["1"].items():
+        ref = got["0"][("pre", lane)]
+        for L in views:
+            r = PS.SRC_RATIO[L]
+            q, row = PV.block_rows(torch.arange(h // r), lane, ROWS, r)
+            for k in views[L]:
+                rows = row[q == k[0]]
+                a, bb = ref[L][k].reshape(-1, 128), views[L][k].reshape(-1, 128)
+                assert torch.equal(a[rows], bb[rows]), (k_, lane, L, k)
+
+
 def test_bind_at_h_rebuilds_views_and_resume_gate(fk, monkeypatch):
     """bind(write_from = h > 0) rebuilds every attached view before P's first chunk; resume_ok() needs both read views with their
     gathers set and PONE_STORE_RESUME=1 (P's ST-3 / tail state pending)"""
