@@ -104,8 +104,8 @@ L1 circular buffers, not in a DRAM buffer. The norm runs in the activation dtype
 ## Note to sulphur
 
 `ttp note --reply ef60d327d9e3daa5`: filed as **6efb92539ab1d8bf** (1194 characters stored, sha256
-255d6b251471). Status at 13:35 PST 12-04: filed-local, in this machine's inbox, not yet read by sulphur's
-daemon. Check: `tt-project/harness/bin/ttp note --status 6efb92539ab1d8bf`.
+255d6b251471). Status at 13:36 PST 12-04: delivered (sulphur's daemon read it from this machine's inbox).
+Check: `tt-project/harness/bin/ttp note --status 6efb92539ab1d8bf`. No answer yet at hand-off.
 
 ## Not checked
 
