@@ -710,6 +710,8 @@ class PoneBackend:
             raise
         if defer:
             self.stats["rebuild_deferred"] = self.stats.get("rebuild_deferred", 0) + int(self.rebuild_pending())
+        if h > 0:
+            self._bind_line("resume bind", u, rid, h, total)
         if sp is not None:
             sp["bind_ms"] = round(1e3 * (time.perf_counter() - t_b), 2)
             if defer:
@@ -1165,6 +1167,15 @@ class PoneBackend:
             kw["keys"], kw["src"] = keys, src
         return self.store.bind(u, None, int(h), int(total), True, **kw)
 
+    def _bind_line(self, what, u, rid, h, total):
+        """one log line per resume bind / unpark (sched's rr report counts them): the store's rebuild of this bind, kv_from / keys_from ==
+        h means nothing was rebuilt (VIEW_PREFIX kept the views)"""
+        st = getattr(self.store, "stats", {}) or {}
+        self.log(
+            f"pone wire: {what} user {u} (request {rid}) at {h} of {total}: rebuild kv_from {st.get('rebuild_kv_from')} keys_from "
+            f"{st.get('rebuild_keys_from')} h {st.get('rebuild_h')}{' deferred' if self.rebuild_pending() else ''}"
+        )
+
     def rebuild_pending(self):
         """a deferred rebuild (bind(defer_rebuild=True)) still has pieces to enqueue"""
         f = getattr(self.store, "rebuild_pending", None)
@@ -1239,6 +1250,7 @@ class PoneBackend:
             raise
         r.eager_left = int(os.environ.get("PONE_WIRE_RESUME_EAGER_CHUNKS", "2"))
         self._sp_add(u, "unpark_ms", t0)
+        self._bind_line(f"unparked ({r.park_mode})", u, r.rid, r.pos, r.total)
         self.stats["unparks"] = self.stats.get("unparks", 0) + 1
         self.stats["host_ms_unpark"] = self.stats.get("host_ms_unpark", 0.0) + 1e3 * (time.perf_counter() - t0)
 

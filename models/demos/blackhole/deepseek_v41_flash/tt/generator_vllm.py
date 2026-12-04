@@ -2136,6 +2136,14 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
         if hasattr(self.m, "reset_prefix_cache"):
             self.m.reset_prefix_cache()
 
+    def pone_prebind(self, rid, user, hit, total):
+        """pone (store lever 4 pre-bind; sched's plugin runner hand_prebinds, before the forward): tt/pone_driver.prebind_hook"""
+        return PD.prebind_hook(self, rid, user, hit, total)
+
+    def pone_prebind_cancel(self, rid, why="cancel"):
+        """pone (pre-bind cancel from the plugin's runner, model thread): tt/pone_driver.prebind_cancel"""
+        return PD.prebind_cancel(self, rid, why)
+
     def release_request(self, slot):
         """The plugin finished / preempted the request of logical ``slot``: free its pages (the model user is reused by the next prefill into that slot)."""
         hostopt.PF.bump()  # (DSV41_HOSTOPT_PREFETCH: a prefetched feed of the old live set is stale)

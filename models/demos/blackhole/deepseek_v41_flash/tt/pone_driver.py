@@ -781,6 +781,10 @@ class PPrefill:
         self.stats["prebinds"] = self.stats.get("prebinds", 0) + 1
         return h
 
+    def prebound_user(self, rid):
+        """pone wire hunk (pre-bind): the user a request is pre-bound on (no piece yet), else None"""
+        return next((u for u, r in self._prebound.items() if r == rid), None) if rid is not None else None
+
     def rebuild_tick(self):
         """pone wire hunk (store lever 4): called after each of D's decode replays (generator decode_forward): the next pieces of the bound
         request's deferred rebuild (PONE_WIRE_DEFER_REBUILD=1, PoneBackend.rebuild_step); no-op without one.
@@ -916,6 +920,49 @@ def _resume_from_own_blocks(gen, i, rid, toks, total, st):
             paged.idx.cancel(rid)
         return None
     return plan.user, int(plan.hit_tokens)
+
+
+def prebind_hook(gen, rid, user, hit, total):
+    """pone wire hunk (pre-bind, sched's plugin 2957b0c: the runner's hand_prebinds, model thread, before the step's forward): pre-bind
+    request ``rid`` at its APC hit. ``user`` -1: the user of rid's reservation (the plan_hit the scheduler just made; HitPlan.user, the
+    global physical user). -> h or None (declined: no P driver, no reservation, a hit other than the reservation's, PPrefill.prebind's
+    own declines)."""
+    pp = getattr(gen, "pp", None)
+    if pp is None:
+        return None
+    u = int(user)
+    if u < 0:
+        a = getattr(getattr(pp, "backend", None), "apc", None)
+        idx = getattr(a, "idx", None)
+        plan = idx.reservation(rid) if idx is not None else None
+        if plan is None or int(plan.user) < 0 or int(plan.hit_tokens) != int(hit):
+            k = "prebind_declined_no_reservation"
+            pp.stats[k] = pp.stats.get(k, 0) + 1
+            return None
+        u = int(plan.user)
+    return pp.prebind(u, rid, int(hit), int(total), nocommit=False, tokens=None)
+
+
+def prebind_cancel(gen, rid, why="cancel"):
+    """pone wire hunk (pre-bind cancel, model thread): a pre-bound request that will not take its first piece as planned (aborted while
+    waiting, its TTL expired, its hit changed at admission): P's binding goes (PPrefill.abort: the store's deferred plan dropped), the APC
+    index binding goes (idx.release: pins, pages, user), the user's pages go (Model.release_user, as release_request). -> True when rid
+    was pre-bound. The scheduler must not re-plan rid before this ran (one step later)."""
+    pp = getattr(gen, "pp", None)
+    u = pp.prebound_user(rid) if pp is not None else None
+    if u is None:
+        return False
+    pp.abort(u)
+    a = getattr(getattr(pp, "backend", None), "apc", None)
+    if getattr(a, "idx", None) is not None:
+        a.idx.release(rid)
+    if hasattr(gen.m, "release_user"):
+        gen.m.release_user(u)
+    else:
+        gen.m.pool.release(u)
+    pp.stats["prebind_cancelled"] = pp.stats.get("prebind_cancelled", 0) + 1
+    pp.log(f"pone: pre-bound request {rid} (user {u}) cancelled ({why}): P binding, APC binding and pages released")
+    return True
 
 
 def _retry_hook():

@@ -1478,6 +1478,42 @@ def test_prebind_at_a_decode_step_then_the_first_piece_skips_the_bind(env, monke
     assert not be.rebuild_pending() and pp._prebound == {} and pp.lc.state(1) == PD.FREE
 
 
+def test_prebind_hook_resolves_the_user_and_cancel_releases(env, monkeypatch):
+    """sched's plugin 2957b0c sends user -1: PD.prebind_hook takes the user of rid's reservation (HitPlan.user; declined without one or
+    for another hit); PD.prebind_cancel (model thread) aborts P's binding (store.abort drops the plan), releases the APC index binding and
+    the user's pages; a request that is not pre-bound is left alone. The resume bind logs sched's counted line."""
+    import types
+
+    monkeypatch.setenv("PONE_WIRE_RESUME", "1")
+    monkeypatch.setenv("PONE_WIRE_DEFER_REBUILD", "1")
+    n, h = 3 * CH + 3000, 2 * CH
+    ft, m, p, st, tl, be = mk()
+    _deferring_store(st, pieces=3)
+    lines = []
+    be.log = lines.append
+    pp = pp_of(be)
+    rel, idx_rel = [], []
+
+    class Idx:
+        def reservation(self, rid):
+            return types.SimpleNamespace(user=1, hit_tokens=h) if rid in ("a", "b") else None
+
+        def release(self, rid):
+            idx_rel.append(rid)
+
+    be.apc = types.SimpleNamespace(idx=Idx())
+    gen = types.SimpleNamespace(pp=pp, m=types.SimpleNamespace(release_user=rel.append))
+    assert PD.prebind_hook(gen, "z", -1, h, n) is None and pp.stats["prebind_declined_no_reservation"] == 1
+    assert PD.prebind_hook(gen, "a", -1, h + 512, n) is None and pp.stats["prebind_declined_no_reservation"] == 2
+    assert PD.prebind_hook(gen, "a", -1, h, n) == h and pp.prebound_user("a") == 1 and be.rebuild_pending()
+    assert any(x.startswith(f"pone wire: resume bind user 1 (request a) at {h} of {n}: rebuild kv_from") for x in lines)
+    assert PD.prebind_cancel(gen, "nope") is False and rel == [] and idx_rel == []
+    assert PD.prebind_cancel(gen, "a", "ttl") is True
+    assert rel == [1] and idx_rel == ["a"] and not be.rebuild_pending() and pp.lc.state(1) == PD.FREE and pp.prebound_user("a") is None
+    assert ("abort", 1) in st.log and pp.stats["prebind_cancelled"] == 1
+    assert PD.prebind_hook(gen, "b", -1, h, n) == h  # (the user is free again)
+
+
 def test_view_prefix_keys_and_src_at_every_bind(env, monkeypatch):
     """VIEW_PREFIX plumbing (store 60ac9510753): with PONE_STORE_VIEW_PREFIX=1 PPrefill passes the request's token ids as keys to a backend
     whose begin takes them; a cold bind's src is its own rid, a resume without the APC's src passes None (the store rebuilds in full), an
