@@ -21,6 +21,7 @@
 #include "impl/context/context_descriptor.hpp"
 #include "impl/context/metal_context.hpp"
 #include "impl/dispatch/dispatch_core_manager.hpp"
+#include "impl/dispatch/dry_run_device.hpp"
 #include "llrt.hpp"
 #include "program/program_impl.hpp"
 #include "program/slow_dispatch.hpp"
@@ -559,6 +560,14 @@ std::unique_ptr<Program> FabricFirmwareInitializer::compile_fabric(
     if (!build) {
         // Compile failure mostly comes from Nebula (TG)
         log_trace(tt::LogMetal, "Did not build fabric on Device {}", dev->id());
+        return nullptr;
+    }
+    if (internal::dry_run::active(dev)) {
+        // A mock in a dry run, which only compiles fabric to warm the cache: the routers' builds are queued with the
+        // other programs' (tt-metalium/experimental/dry_run.hpp), and there is no program to configure.
+        build->builder->create_kernels();
+        build->program->impl().queue_builds(
+            dev, descriptor_->env_impl().get_control_plane().get_fabric_context().get_rtoptions().get_fast_dispatch());
         return nullptr;
     }
     auto fabric_program = tt::tt_fabric::compile_fabric_program(descriptor_->env_impl(), dev, std::move(*build));
