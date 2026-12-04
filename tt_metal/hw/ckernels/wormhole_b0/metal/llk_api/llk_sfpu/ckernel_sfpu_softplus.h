@@ -49,9 +49,7 @@ namespace ckernel::sfpu {
 //       cast -> MAD ... -> setexp) and stalls when run alone. That stall
 //       rationale and the figure below were measured on Blackhole. Wormhole
 //       keeps a degree-4 h (Blackhole is degree 3) and yh/round-to-nearest
-//       exponent extraction. LReg[9] is read-only
-//       and SFPSWAP only writes LReg below 8, so the constant is not clobbered.
-//       The late second write is the Wormhole SFPSWAP itself.
+//       exponent extraction.
 //       Measured on Blackhole over all 65536 bf16 encodings, scoring the
 //       49,711 whose exact answer is a normal bf16: max 0.52 ULP end-to-end.
 // ======================================================================
