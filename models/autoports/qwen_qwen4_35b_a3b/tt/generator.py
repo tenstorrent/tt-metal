@@ -131,6 +131,7 @@ class Qwen4Generator:
         self.book = GC.SamplingBook(32)
         self.pos = [-1] * 32  # host mirror of each slot's current position (advanced per replayed step)
         self.fresh = {}  # slot -> (end, (ctx0, ctx1)) of a final prefill not yet reloaded into a decode row
+        self.idle_at = {}  # slot -> PLE ring counter when the slot's (continuing) request went idle
         self.ple_store = {}  # vLLM block id -> (ple_ctx [2] long, ple_conv [8192, 9] fp32)
         self.out_bufs, self.out_i = [], 0
         self.timing = dict(prefill_rows=0, prefill_s=0.0, state_copy_s=0.0, decode_steps=0, remaps=0)
@@ -374,6 +375,32 @@ class Qwen4Generator:
                 dev[(c + k) % 9, u] = conv[:, k].float()
         self._ring_write(dev)
 
+    def _ring_idle(self, new_pos, nb):
+        """idle rows keep their PLE ring rows while the batch-uniform counter advances (ple_sfpu masking): a continuing
+        request that went idle at counter c0 and runs again at c1 gets its 9 rows rotated by c1 - c0"""
+        from models.autoports.qwen_qwen4_35b_a3b.tt.mk import ple_stage as PS
+
+        was = {i for i in range(32) if self.pos[i] >= 0}
+        now = {i for i in range(nb) if new_pos[i] >= 0}
+        if not (was - now) and not (now & set(self.idle_at)):
+            return
+        c = PS.read_step(self.ple)
+        for s_ in was - now:
+            self.idle_at[s_] = c
+        rot = {}
+        for s_ in now:
+            if s_ in self.fresh:
+                self.idle_at.pop(s_, None)
+            elif s_ in self.idle_at:
+                k = (c - self.idle_at.pop(s_)) % 9
+                if k:
+                    rot[s_] = k
+        if rot:
+            dev, c_ = self._ring_read()
+            for s_, k in rot.items():
+                dev[:, s_] = torch.roll(dev[:, s_], k, 0)  # new[(c0 + k') + k] = old[c0 + k']
+            self._ring_write(dev)
+
     # ------------------------------------------------------------------------------------------------ decode
     def _remap(self, remap):
         """slot i takes old slot j's state: GDN rows (device page copies via the null block 0 region as the cycle
@@ -419,6 +446,7 @@ class Qwen4Generator:
         self.book.permute(remap)
         self.pos = [self.pos[j] for j in remap] + self.pos[n:]
         self.fresh = {i: self.fresh[j] for i, j in enumerate(remap) if j in self.fresh}
+        self.idle_at = {i: self.idle_at[j] for i, j in enumerate(remap) if j in self.idle_at}
         self.timing["remaps"] += 1
         self.timing["state_copy_s"] += time.time() - t0
 
@@ -449,6 +477,7 @@ class Qwen4Generator:
                 else:
                     raise RuntimeError(f"decode reload row {i} at position {p}: no n-gram context (device row at "
                                        f"{int(dev_rows[i, HS.S_POS])}, no fresh prefill)")  # fmt: skip
+            self._ring_idle(pos, nb)
             self.fresh = {}
             if sampling is not None:
                 for i in range(nb):
