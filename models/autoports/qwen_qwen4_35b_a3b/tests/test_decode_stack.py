@@ -151,14 +151,25 @@ def gaps(args, mesh, st, ds, B):
 
             print(f"  qsa layer {L} phases (B {B}):", flush=True)
             QS.phase_report(st.qsa_stage.read(t, "ts")[0], B)
-    for (kind, L), prog in zip(
-        ds.keys, ds.programs
-    ):  # per-stage ends inside the traced step (test_mk_head.stage_times)
-        if kind in ("head", "ple") and prog.marks() is not None:
-            from models.autoports.qwen_qwen4_35b_a3b.tests.test_mk_head import stage_times
-
-            print(f"  {kind} stages (us from its first kernel start, max over chips): "
-                  + ", ".join(f"{n} {t:.1f}" for n, t in stage_times(prog)), flush=True)  # fmt: skip
+    for kind, h in (("ple", getattr(ds, "ple_handle", None)), ("head", ds.head)):  # per-stage ends in the trace
+        if h is None or h.prog.marks() is None:
+            continue
+        slot = getattr(h, "mark_slot", None) or {}  # dense_marks: {stage index: mark slot}
+        best = {}
+        for m in h.prog.marks().values():
+            starts = [int(v[w]) for v in m.values() for w in (96, 97) if int(v[w]) > 0]
+            if not starts:
+                continue
+            t0 = min(starts)
+            for st_ in h.prog.b.stages:
+                k = slot.get(st_.index, st_.index if not slot else None)
+                if k is None:
+                    continue
+                ends = [int(v[o + k]) for v in m.values() for o in (0, 32, 64) if int(v[o + k]) > 0]
+                if ends:
+                    best[st_.name] = max(best.get(st_.name, 0.0), ((max(ends) - t0) % (1 << 32)) / 1350.0)
+        print(f"  {kind} stages (us from its first kernel start, max over chips): "
+              + ", ".join(f"{n} {t:.1f}" for n, t in best.items()), flush=True)  # fmt: skip
     ds.release()
 
 
