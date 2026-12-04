@@ -6,9 +6,8 @@
 No kernel, no device. Two things here rot without failing, so each gets a test
 rather than a convention.
 
-* A warning blaming the wrong file. A hard-coded ``stacklevel`` is a claim
-  about the call stack, any new layer makes it wrong, and a wrong one raises
-  nothing. This package had six such constants and they disagreed.
+* A warning blaming the wrong file. A hard-coded ``stacklevel`` raises nothing
+  when it is wrong. This package had six such constants and they disagreed.
 * A step builder reaching a block by a name built from a string, which fails
   at run time on one path only.
 """

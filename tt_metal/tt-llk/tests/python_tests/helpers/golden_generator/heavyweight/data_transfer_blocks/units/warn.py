@@ -25,10 +25,9 @@ class UnmodelledHardwareWarning(RuntimeWarning):
     """A hardware behaviour this golden knowingly does not reproduce."""
 
 
-#: Frames inside the heavyweight golden are internal plumbing. A warning raised
-#: in one of them is about something a caller outside it asked for, so the first
-#: frame out here is the one to blame. Public because the tests, and the lint
-#: that pushes warn sites at :func:`caller_stacklevel`, use the same boundary.
+#: Frames inside the golden are plumbing, so a warning raised in one belongs to
+#: the first caller outside it. Public because the tests and the warn-site lint
+#: use the same boundary.
 HEAVYWEIGHT_ROOT = os.path.dirname(
     os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 )
@@ -41,15 +40,9 @@ def caller_stacklevel() -> int:
 
         warnings.warn(..., UnmodelledHardwareWarning, stacklevel=caller_stacklevel())
 
-    The level is counted, not hard-coded. A constant assumes a fixed number of
-    wrappers between a unit and the caller. Get that number wrong and nothing
-    fails, the warning just points at the wrong file. See `README.md`, "Who a
-    warning blames".
-
-    The boundary is the whole golden, not the blocks alone. Stopping at the
-    blocks blamed the first ``operations/`` frame it reached, which is golden
-    internals rather than the caller, and a warn site outside the blocks blamed
-    its own line.
+    Counted, not hard-coded. A wrong constant does not fail, it just blames the
+    wrong file. The boundary is the whole golden, since stopping at the blocks
+    blamed ``operations/`` frames. See `README.md`, "Who a warning blames".
     """
     frame = inspect.currentframe()
     if frame is None:

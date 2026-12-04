@@ -828,14 +828,12 @@ def pcc_threshold(
 ) -> float:
     """The PCC gate :func:`passed_test` applies to this output format.
 
-    A function rather than a constant because three formats do not take the
-    default, and those are exactly the ones a debugging aid gets asked about.
-    The mismatch report calls this, so it can only ever quote the gate that ran.
+    A function, not a constant, because three formats do not take the default
+    and those are the ones a debugging aid gets asked about. The mismatch
+    report calls this so it can only quote the gate that ran.
 
-    Iterating L1 to L1 more than once accumulates loss, since each run's result
-    is the next one's input. There is no accuracy model for that. The heuristic
-    is to compound the gate, which bites hardest where the datum is already
-    truncated the most.
+    Each L1-to-L1 iteration feeds its result to the next, accumulating loss.
+    With no accuracy model for that, the heuristic is to compound the gate.
     """
     if output_data_format == DataFormat.Bfp8_b:
         return pow(DEFAULT_PCC_THRESHOLD, L1_to_L1_iterations)

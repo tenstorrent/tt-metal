@@ -66,12 +66,9 @@ REUSE_DEST_FORMATS = input_output_formats(
     ],
 ) + quasar_mx_smoke(DataFormat.MxFp4, DataFormat.Float16_b)
 
-#: Input formats whose one-step LoFi gate has a measurement behind it. That
-#: measurement came from the emulator, not a card. One representable step is
-#: the width where the two are most likely to disagree, on a tie or a flush.
-#: Treat a LoFi failure here as a question for silicon before calling it a bug,
-#: and widen this set only once the same sweep has run on hardware. No CI job
-#: runs this test against a device, so nothing re-takes the measurement.
+#: Input formats whose one-step LoFi gate has a measurement behind it, taken on
+#: the emulator rather than a card and never re-taken by CI. Treat a failure
+#: here as a question for silicon, and widen the set only after a hardware run.
 ULP_GATED_INPUT_FORMATS = frozenset({DataFormat.Float16, DataFormat.Float16_b})
 
 # 32x32 is the pre-existing shape and the no-regression guard.
@@ -217,10 +214,8 @@ def test_eltwise_binary_reuse_dest_quasar(
     src_A_t = src_A_tilized.flatten()
     src_B_t = src_B_tilized.flatten()
 
-    # Left unquantized: the golden packs these to L1 below and the StimuliConfig
-    # writes those exact bytes back, so quantizing here would only round twice.
-    # The tensors survive to L1 only on a run that computes no golden, and
-    # nothing compares those.
+    # Left unquantized, since the golden packs these below and the StimuliConfig
+    # writes those exact bytes back. Only a run with no golden keeps the tensors.
     stimuli_A, stimuli_B = src_A_t, src_B_t
 
     golden_dest = []
@@ -328,11 +323,9 @@ def test_eltwise_binary_reuse_dest_quasar(
     # Verify results match golden
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
 
-    # LoFi runs bit exact on this sweep, so one representable step is the right
-    # gate. The 5% tolerance it replaces is loose enough that a device zeroing
-    # every datum below 0.05 still passes. HiFi keeps the tolerance, since its
-    # fidelity phases accumulate and drift tens of steps. ULP_GATED_INPUT_FORMATS
-    # lists the inputs with a measurement behind them.
+    # LoFi runs bit exact here, and the 5% tolerance it replaces would pass a
+    # device that zeroed every datum below 0.05. HiFi keeps the tolerance,
+    # since its fidelity phases drift tens of steps.
     max_ulp = (
         1
         if math_fidelity == MathFidelity.LoFi

@@ -157,10 +157,9 @@ def test_the_l1_lattice_truncates_onto_a_value_the_format_holds(
     """Truncation moves toward zero and lands on the format's grid.
 
     The grid is read off the bits, not by truncating twice, which a rule that
-    keeps one bit too many would also survive. Spacing is all this checks.
-    Range is not, and an out-of-range input comes back out of range. The codec
-    answers NaN there rather than the format's maximum, which
-    :func:`test_the_e4m3_codec_overflows_rather_than_saturating` pins.
+    keeps one bit too many would survive. Spacing only, so an out-of-range
+    input comes back out of range, pinned by
+    :func:`test_the_e4m3_codec_overflows_rather_than_saturating`.
     """
     keep = L1_MANTISSA_BITS[l1_format]
     values = _distribution(distribution)
@@ -218,13 +217,10 @@ def test_the_early_round_is_torch_s_cast_away_from_its_three_departures(
 ):
     """Off a tie, a denormal and a non-finite, it is plain round-to-nearest.
 
-    Those three are the documented departures. Everywhere else torch's cast is
-    the authority, so any extra narrowing shows up here.
-
-    Restricted to `dtype`'s normal range. The model keeps fp32's exponent and
-    trims the mantissa, while the cast switches to its own denormal grid below
-    the boundary and to infinity above it. Outside that window the two answer
-    different questions rather than disagree.
+    Those three are the documented departures, so torch's cast is the authority
+    everywhere else. Restricted to `dtype`'s normal range, because outside it
+    the model trims a mantissa while the cast switches grids, which makes them
+    answer different questions rather than disagree.
     """
     values = _distribution(distribution)
     reference = values.to(dtype).to(torch.float32)
@@ -302,17 +298,11 @@ DEST_REFERENCE_DTYPE = {
 def test_dest_storage_is_an_independent_cast_plus_the_flush(dest_format, distribution):
     """With ties left to IEEE, the flush is the only thing the model adds.
 
-    The two halves carry different weight, so read them separately rather than
-    as one cross-validation.
-
-    Rounding is differential. The reference casts through numpy and ml_dtypes
-    rather than torch, so neither side runs the other's code and a hand-rolled
-    narrowing has to match a second implementation of the same IEEE rule.
-
-    The flush is not. No library reproduces a hardware FTZ, so the rule is
-    restated here. That half is a regression guard. It pins the threshold at
-    the target's smallest normal and catches the flush being dropped or moved,
-    and says nothing about whether the threshold is right.
+    The two halves carry different weight. Rounding is differential: the
+    reference casts through numpy and ml_dtypes, not torch, so neither side
+    runs the other's code. The flush is not, since no library reproduces a
+    hardware FTZ, so that half only guards against the flush being dropped or
+    moved and says nothing about the threshold being right.
     """
     values = _distribution(distribution)
     target = format_dict[dest_format]
@@ -554,9 +544,8 @@ def test_the_e4m3_codec_overflows_rather_than_saturating():
     it.
 
     The answer is NaN, not the largest finite value, so a Blackhole pack of an
-    out-of-range datum to Fp8_e4m3 puts NaN in L1. Whether the device agrees is
-    unverified. This pins the model's side so a change shows up here instead of
-    as a silent NaN in a sweep.
+    out-of-range datum puts NaN in L1. Whether the device agrees is unverified.
+    This pins the model's side so a change shows up here, not as a silent NaN.
     """
     values = torch.tensor(
         [

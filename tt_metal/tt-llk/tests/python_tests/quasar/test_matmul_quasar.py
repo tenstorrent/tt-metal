@@ -274,15 +274,12 @@ def heavyweight_golden_applies(
 ):
     """Whether the heavyweight golden models this parametrization.
 
-    A single 32x32 tile each way, no transpose, no MX, no 2x register format,
-    which is the slice compared against hardware. The golden's own
-    ``_MODELLED_ON`` table is a weaker claim, that the pipeline is modelled and
-    host tests check it, so it does not narrow to this. Anything outside stays
-    on the existing golden, which serves the whole sweep.
-
-    That hardware comparison was run by hand. The only CI job that selects
-    ``quasar`` compiles these tests and never executes them, so this set records
-    a past measurement rather than something CI keeps honest.
+    A single 32x32 tile each way, no transpose, no MX, no 2x register format.
+    That is the slice compared against hardware, narrower than ``_MODELLED_ON``
+    which only claims the pipeline is modelled. Anything outside stays on the
+    existing golden. The comparison was run by hand, and the one CI job
+    selecting ``quasar`` compiles without running, so this records a past
+    measurement rather than something CI keeps honest.
     """
     return (
         rt_dim == ct_dim == kt_dim == 1
@@ -489,12 +486,9 @@ def test_matmul(
             skip_if_direct_golden_unsupported("the heavyweight matmul golden")
             if should_compute_direct_golden():
                 generate_golden = get_golden(Op.Matmul, QUASAR, math_fidelity)
-                # Packed once and shared, as the eltwise test does. The golden
-                # reads these images and the StimuliConfig writes the same bytes
-                # verbatim, so the two sides cannot drift apart.
-                # One list for both calls, so the pack and the decode cannot
-                # disagree about an operand. heavyweight_golden_applies admits
-                # only matching formats today, but this survives it widening.
+                # Packed once and shared, so the StimuliConfig writes the same
+                # bytes the golden read. One format list for both calls, so the
+                # pack and the decode cannot disagree about an operand.
                 operand_formats = [formats.input_format, formats.input_format_B]
                 stimuli_A, stimuli_B = generate_golden.pack_stimuli(
                     [stimuli_A, stimuli_B], operand_formats

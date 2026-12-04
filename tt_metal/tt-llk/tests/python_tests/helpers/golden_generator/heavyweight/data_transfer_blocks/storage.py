@@ -206,9 +206,7 @@ _FLOAT_LAYOUT = {
 
 #: The output FTZ floor per format, copied from the existing golden rather than
 #: imported, so changing one does not silently move the other. Float16's entry
-#: is its smallest *subnormal*, not its smallest normal. That is narrower than
-#: the other two and is reproduced as found rather than reasoned about.
-#: Anything absent takes 1e-37, the same default.
+#: is its smallest *subnormal*, reproduced as found. Absent formats take 1e-37.
 _OUTPUT_FTZ_THRESHOLD = {
     DataFormat.Float32: float(torch.finfo(torch.float32).tiny),
     DataFormat.Float16_b: float(torch.finfo(torch.bfloat16).tiny),
@@ -223,10 +221,9 @@ def flush_output_subnormals(
     """Zero subnormal-magnitude results, the last thing a run does.
 
     The block-float codec rounds a zero datum up to the smallest magnitude its
-    shared exponent can hold, so a block scaled near the floor comes back
-    holding ~5.9e-39 where Dest held 0. The packers do not flush that
-    themselves. That is why it lands here and covers every output format, not
-    just the block floats. Integers have no subnormals.
+    shared exponent can hold, so a block near the floor comes back holding
+    ~5.9e-39 where Dest held 0. No packer flushes that itself, so it lands here
+    and covers every output format. Integers have no subnormals.
     """
     if out_format.is_integer():
         return values
@@ -403,13 +400,11 @@ def truncate_to_l1_lattice(
 ) -> Optional[torch.Tensor]:
     """Quantize toward zero onto `l1_format`'s lattice, or None if unmodelled.
 
-    Used for a packer that truncates where the codec would round, so the
-    codec's own conversion afterwards has no rounding left to do. Spacing
-    only. Range is untouched, and the codec still decides what happens past
-    the format's maximum, which for Fp8_e4m3 is an overflow to NaN above 464
-    rather than a saturation. Returns None for formats with no lattice here:
-    the MX family, and the block floats, which go through
-    :func:`round_to_block_lattice` instead.
+    For a packer that truncates where the codec would round, leaving the codec
+    no rounding to do. Spacing only, so range is the codec's call, and for
+    Fp8_e4m3 that means overflow to NaN above 464 rather than saturation.
+    Returns None for the MX family and the block floats, which go through
+    :func:`round_to_block_lattice`.
     """
     keep = L1_MANTISSA_BITS.get(l1_format)
     if keep is None:

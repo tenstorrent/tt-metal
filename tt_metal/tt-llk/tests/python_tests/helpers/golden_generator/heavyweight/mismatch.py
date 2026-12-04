@@ -64,16 +64,14 @@ def describe_mismatch(
 ) -> str:
     """Rank a golden-vs-device disagreement by lattice steps.
 
-    `output_format` selects the lattice. A format with no MX-float model falls
-    back to absolute error and claims no tolerance. `dest` is the golden's
-    pre-pack Dest and `dest_format` the format it was held in. The
-    flush-to-zero line needs both, since the floor differs by ~2^112 between
-    fp16 and bf16.
+    `output_format` selects the lattice, and a format with no MX-float model
+    falls back to absolute error. `dest` is the golden's pre-pack Dest and
+    `dest_format` the format it was held in, both needed for the flush-to-zero
+    line because the floor differs by ~2^112 between fp16 and bf16.
 
-    Pass the same `max_ulp`, `near_zero_atol`, `flush_subnormals` and
-    `L1_to_L1_iterations` you gave :func:`passed_test`. A step budget replaces
-    the tolerance and PCC gates there, so a report that did not know about one
-    would rank by a tolerance that never ran and name a gate that was skipped.
+    Pass the same gate arguments you gave :func:`passed_test`. A step budget
+    replaces the tolerance and PCC there, so a report that did not know would
+    name gates that never ran.
     """
     g = golden.flatten().float()
     a = actual.flatten().float()
