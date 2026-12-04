@@ -52,9 +52,15 @@ def test_step_phases(mesh_device):
             res[k] = round(1000 * (now - t), 2)
             t = now
 
-        host = [model._noisy_rows(s, tv, ta) for s in pair.seqs]
-        mark("host_noisy_rows_ms")
-        x = pair.rows(host)
+        from models.tt_dit.models.transformers.magi2 import transformer_magi2 as tm
+
+        if tm.PAIR_IO["on"]:
+            mark("host_noisy_rows_ms")
+            x = pair.noisy_rows_io(tv, ta, model.pre_adapter.channels[0])
+        else:
+            host = [model._noisy_rows(s, tv, ta) for s in pair.seqs]
+            mark("host_noisy_rows_ms")
+            x = pair.rows(host)
         mark("rows_issue_ms")
         sync()
         mark("rows_sync_ms")
@@ -78,11 +84,29 @@ def test_step_phases(mesh_device):
         res["sum_ms"] = round(sum(v for k, v in res.items() if k != "block_ms"), 2)
         return res
 
+    from models.tt_dit.models.transformers.magi2 import transformer_magi2 as tm
+
     first = step()
-    steps = [round(step(), 4) for _ in range(3)]
-    ph = [phases() for _ in range(3)]
-    steps += [round(step(), 4) for _ in range(2)]
-    out = {"first_s": first, "step_s": steps, "phases": ph}
+    out = {"first_s": first}
+    # input rows: the PAIR_IO path vs rows(_noisy_rows), bitwise
+    x_ref = pair.rows([model._noisy_rows(s, tv, ta) for s in pair.seqs])
+    x_new = pair.noisy_rows_io(tv, ta, model.pre_adapter.channels[0])
+    to_t = lambda t: model.layout.rows_to_torch(t).float()  # noqa: E731
+    out["rows_io_equal"] = None if x_new is None else bool(torch.equal(to_t(x_ref), to_t(x_new)))
+    prev = None
+    for tag, on in (("off", False), ("on", True), ("off2", False), ("on2", True)):
+        tm.PAIR_IO["on"] = on
+        step()  # warm (on: new programs)
+        res = model.forward_cfg(pair, pair_rows, tv, ta, 500.0)
+        diff = None if prev is None else [float((a - b).abs().max()) for o1, o2 in zip(prev, res) for a, b in zip(o1, o2)]
+        res2 = model.forward_cfg(pair, pair_rows, tv, ta, 500.0)
+        same = [float((a - b).abs().max()) for o1, o2 in zip(res, res2) for a, b in zip(o1, o2)]
+        prev = res2
+        steps = [round(step(), 4) for _ in range(3)]
+        ph = [phases() for _ in range(2)]
+        out[tag] = {"step_s": steps, "max_diff_vs_prev_config": diff, "max_diff_repeat": same, "phases": ph}
+        logger.info(f"A55 {tag} {json.dumps(out[tag])}")
+    tm.PAIR_IO["on"] = False
     logger.info(f"A55 STEP PHASES {json.dumps(out)}")
     out_dir = os.environ.get("MAGI2_OUTPUT", "magi2_output")
     os.makedirs(out_dir, exist_ok=True)
