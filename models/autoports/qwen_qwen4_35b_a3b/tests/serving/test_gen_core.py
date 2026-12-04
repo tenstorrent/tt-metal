@@ -36,6 +36,30 @@ def test_state_entries_fit_block_region():
         assert set(s[:, 0].tolist()) == set(range(slot * 128, slot * 128 + 128))
 
 
+def test_xfer_table_resolves_like_state_entries():
+    """the relative one-launch table (page_copy.cpp) resolves, with the call's bases, to the per-layer entries"""
+    lay = [(1000, 2000, 3000), (4000, 5000, 6000)]
+    for to_block in (True, False, None):
+        t = GC.xfer_table(lay, to_block)
+        assert t.shape == (2 * (128 + 72), 8)
+        base = torch.tensor(GC.bases(slot_a=3, block=7, slot_b=9))
+        sp = (t[:, 2] & 0x0FFFFFFF) + base[t[:, 2] >> 28]
+        dp = (t[:, 6] & 0x0FFFFFFF) + base[t[:, 6] >> 28]
+        unit, doff = t[:, 7] >> 16, t[:, 7] & 0xFFFF
+        assert ((unit == 4096) | (unit == GC.REC_UNIT)).all()
+        assert (t[:, 3] + unit <= t[:, 1]).all() and (doff + unit <= t[:, 5]).all()  # no unit straddles a page
+        if to_block is None:
+            s, r = GC.slot_copy_entries([(3, 9)])
+        else:
+            s, r = GC.state_copy_entries(3, 7, to_block)
+        ref = torch.cat([s, r])
+        got = torch.stack([sp, t[:, 3], dp, doff], 1)
+        assert torch.equal(got[:200], ref) and torch.equal(got[200:], ref)
+        assert (t[:128, 0] == (1000 if to_block is not False else 3000)).all()
+        assert (t[128:200, 0] == (2000 if to_block is not False else 3000)).all()
+        assert (t[200:328, 4] == (6000 if to_block else 4000)).all()
+
+
 def test_slot_copy_entries_units():
     s, r = GC.slot_copy_entries([(2, 5)])
     assert s.shape == (128, 4) and r.shape == (72, 4)
@@ -113,4 +137,5 @@ def test_sampling_book():
 def test_dram_plan():
     p = GC.dram_plan(slots=32)
     assert p["pool_tokens"] % GC.VB == 0 and p["pool_tokens"] > 0
-    assert GC.dram_plan(slots=32, prefill_weights_gb=0.5)["pool_tokens"] > p["pool_tokens"]
+    own = GC.dram_plan(slots=32, prefill_weights_gb=9.0)["pool_tokens"]  # prefill with its own expert copy
+    assert GC.dram_plan(slots=32, prefill_weights_gb=0.5)["pool_tokens"] > own

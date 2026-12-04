@@ -39,6 +39,7 @@ from models.autoports.qwen_qwen4_35b_a3b.tt.mk import ksrc
 
 MF = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 COPY_KERNEL = os.path.join(MF, "kernels", "prefill", "qsa_pf_copy.cpp")
+MULTI_KERNEL = os.path.join(MF, "kernels", "gen", "page_copy.cpp")
 COPY_SCR = 1024 + 8 * 4096  # per RISC (qsa_pf_copy.cpp: table page + NBUF x UNIT_MAX)
 QSA_LAYERS = tuple(range(3, 40, 4))
 PLE_LAYER = 1
@@ -70,20 +71,23 @@ class PageCopier:
         self.mesh = mesh
         g = mesh.compute_with_storage_grid_size()
         # 16 cores (2 rows of 8): a state move is ~200 x 4 KiB pages, host runtime-arg work grows with the core count
-        nx, ny = min(8, int(g.x)), 2
+        nx, ny = min(8, int(g.x)), 4
         self.cores = [ttnn.CoreCoord(x, y) for y in range(ny) for x in range(nx)]
         self.crs = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(nx - 1, ny - 1))])
         self.src_code = ksrc.inline_source(COPY_KERNEL)
+        self.multi_code = None
         self.tables = {}
 
     def table(self, key, ent: torch.Tensor):
         """key None: not cached (the caller deallocates)"""
         if key is not None and key in self.tables:
             return self.tables[key]
-        n = ent.shape[0]
-        npg = max(1, (n + 63) // 64)
-        t = torch.zeros(npg * 64, 4, dtype=torch.int64)
+        n, w = ent.shape
+        epp = 256 // w  # entries per 1 KiB page
+        npg = max(1, (n + epp - 1) // epp)
+        t = torch.zeros(npg * epp, w, dtype=torch.int64)
         t[:n] = ent
+        t = torch.where(t >= (1 << 31), t - (1 << 32), t)
         h = ttnn.from_torch(t.reshape(npg, 256).to(torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
                             mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))  # fmt: skip
         d = ttnn.to_device(h, self.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
@@ -94,6 +98,36 @@ class PageCopier:
                 ttnn.deallocate(self.tables.pop(k)[0])
         self.tables[key] = (d, n)
         return self.tables[key]
+
+    def multi(self, tbl, base: list, keep=()):
+        """kernels/gen/page_copy.cpp: one launch over a table of 8-word entries (any tensors; pages relative to the
+        call's bases, gen_core.xfer_table). keep: tensors the table addresses (kept alive / listed as io)"""
+        tdev, n = tbl
+        if n == 0:
+            return
+        nr = 2 * len(self.cores)
+        per = (n + nr - 1) // nr
+        rts = []
+        for risc in range(2):
+            rt = ttnn.RuntimeArgs()
+            for i, c in enumerate(self.cores):
+                r = 2 * i + risc
+                e0, e1 = min(n, r * per), min(n, (r + 1) * per)
+                rt[c.x][c.y] = [tdev.buffer_address(), e0, e1, risc * COPY_SCR] + [int(b) for b in base]
+            rts.append(rt)
+        if self.multi_code is None:
+            self.multi_code = ksrc.inline_source(MULTI_KERNEL)
+        cb = ttnn.CBDescriptor(total_size=2 * COPY_SCR, core_ranges=self.crs, format_descriptors=[
+            ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=2 * COPY_SCR)])  # fmt: skip
+        kd = lambda rt, cfg: ttnn.KernelDescriptor(  # noqa: E731
+            kernel_source=self.multi_code, source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+            core_ranges=self.crs, compile_time_args=[], runtime_args=rt, defines=[], config=cfg)  # fmt: skip
+        dm = lambda p, noc: ttnn.DataMovementConfigDescriptor(processor=p, noc=noc)  # noqa: E731
+        prog = ttnn.ProgramDescriptor(
+            kernels=[kd(rts[0], dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.RISCV_0_default)),
+                     kd(rts[1], dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.RISCV_1_default))],
+            semaphores=[], cbs=[cb])  # fmt: skip
+        ttnn.generic_op([tdev, keep[0] if keep else tdev], prog)
 
     def copy(self, src, dst, tbl, unit: int, src_page: int, dst_page: int):
         tdev, n = tbl
@@ -191,7 +225,10 @@ class Qwen4Generator:
         self.ple = self.ds.ple_handle.ple
         t2 = time.time()
         xp = None
-        if os.environ.get("QWEN4_PREFILL_XP_FROM_DECODE", "1") == "1":  # prefill experts = the decode bank tensors
+        # QWEN4_PREFILL_XP=loop: v0 per-expert ttnn matmuls (own expert copy; no L1-resident expert block: the experts
+        # kernel's ~1.2 MB of static CBs clash with the decode stack's live L1 tensors, see SERVING.md 10)
+        xp_mode = os.environ.get("QWEN4_PREFILL_XP", "kernel")
+        if xp_mode == "kernel" and os.environ.get("QWEN4_PREFILL_XP_FROM_DECODE", "1") == "1":
             xp = {}
             for L, h in self.ds.handles.items():
                 it = h.weights.man["items"]["moe_xp"]
@@ -199,7 +236,7 @@ class Qwen4Generator:
                 assert it["mc"]["layout"] == "WIDTH_SHARDED" and it["mc"]["orient"] == "ROW_MAJOR", it["mc"]
                 xp[L] = h.weights["moe_xp"]
         self.pf = self.PF.Prefill(self.mesh, qsa=QsaPrefill(self.mesh, st), ple_dev=PleTableView(self.ds.ple_table),
-                                  xp_banks=xp)  # fmt: skip
+                                  xp_banks=xp, opts=self.PF.Opts(xp=xp_mode))  # fmt: skip
         t3 = time.time()
         for _ in range(NOUT):
             self.out_bufs.append(ttnn.from_torch(torch.zeros(32, 16, dtype=torch.int32), dtype=ttnn.uint32,
@@ -255,18 +292,15 @@ class Qwen4Generator:
     def _gdn_xfer(self, layers, slot: int, block: int, to_block: bool):
         """GDN state of `layers` between DeviceState slot rows and vLLM block `block` (aliased in the kv tensors)"""
         t0 = time.time()
-        s_ent, r_ent = GC.state_copy_entries(slot, block, to_block)
-        ts = self.copier.table(("s", slot, block, to_block), s_ent)
-        tr = self.copier.table(("r", slot, block, to_block), r_ent)
-        for L in layers:
-            rec_t, s_t = self.state.gdn[L]
-            kv = self.state.qsa[self.gdn_qsa[L]]["kv"]
-            if to_block:
-                self.copier.copy(s_t, kv, ts, 4096, 4096, 4096)
-                self.copier.copy(rec_t, kv, tr, GC.REC_UNIT, GC.REC_PAGE, 4096)
-            else:
-                self.copier.copy(kv, s_t, ts, 4096, 4096, 4096)
-                self.copier.copy(kv, rec_t, tr, GC.REC_UNIT, 4096, GC.REC_PAGE)
+        key = ("x", tuple(layers), to_block)
+        if key not in self.copier.tables:
+            lay = []
+            for L in layers:
+                rec_t, s_t = self.state.gdn[L]
+                lay.append((s_t.buffer_address(), rec_t.buffer_address(),
+                            self.state.qsa[self.gdn_qsa[L]]["kv"].buffer_address()))  # fmt: skip
+            self.copier.table(key, GC.xfer_table(lay, to_block))
+        self.copier.multi(self.copier.tables[key], GC.bases(slot_a=slot, block=block))
         self.timing["state_copy_s"] += time.time() - t0
 
     def _groups(self, mamba_state):
@@ -439,13 +473,12 @@ class Qwen4Generator:
                 elif src == "tmp":
                     self._gdn_xfer(list(self.gdn_qsa), dst, 0, to_block=False)
                 else:
-                    s_ent, r_ent = GC.slot_copy_entries([(src, dst)])
-                    ts = self.copier.table(("ss", src, dst), s_ent)
-                    tr = self.copier.table(("sr", src, dst), r_ent)
-                    for L in self.gdn_qsa:
-                        rec_t, s_t = self.state.gdn[L]
-                        self.copier.copy(s_t, s_t, ts, 4096, 4096, 4096)
-                        self.copier.copy(rec_t, rec_t, tr, GC.REC_UNIT, GC.REC_PAGE, GC.REC_PAGE)
+                    key = ("xs", tuple(self.gdn_qsa))
+                    if key not in self.copier.tables:
+                        lay = [(self.state.gdn[L][1].buffer_address(), self.state.gdn[L][0].buffer_address(), 0)
+                               for L in self.gdn_qsa]  # fmt: skip
+                        self.copier.table(key, GC.xfer_table(lay, None))
+                    self.copier.multi(self.copier.tables[key], GC.bases(slot_a=src, slot_b=dst))
         # QSA tails [32, 512] per layer (host RMW)
         for L in QL:
             tails = self.state.read_qsa(L, "tail")

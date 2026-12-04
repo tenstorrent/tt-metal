@@ -75,6 +75,40 @@ def state_copy_entries(slot: int, block: int, to_block: bool):
     return s, rec
 
 
+# multi-tensor copy tables (kernels/gen/page_copy.cpp): page bases by kind, filled per call
+K_NONE, K_S_A, K_R_A, K_BLOCK, K_S_B, K_R_B = 0, 1, 2, 3, 4, 5
+
+
+def bases(slot_a: int = 0, block: int = 0, slot_b: int = 0) -> list:
+    return [0, slot_a * S_TILES, slot_a * REC_ROWS, block * PAGES_PER_VB, slot_b * S_TILES, slot_b * REC_ROWS, 0, 0]
+
+
+def xfer_table(layers: list, to_block: bool | None):
+    """one table for every GDN layer's state move. layers: [(s_addr, rec_addr, kv_addr)] per layer.
+    to_block True: slot A -> block; False: block -> slot A; None: slot A -> slot B. -> int64 [n, 8]"""
+    ent = []
+    for s_a, r_a, kv_a in layers:
+        for k in range(S_TILES):
+            slot = (s_a, 4096, k | (K_S_A << 28), 0)
+            if to_block is None:
+                ent.append((*slot, s_a, 4096, k | (K_S_B << 28), 0 | (4096 << 16)))
+                continue
+            blk = (kv_a, KV_PAGE, k | (K_BLOCK << 28), 0)
+            src, dst = (slot, blk) if to_block else (blk, slot)
+            ent.append((*src, dst[0], dst[1], dst[2], dst[3] | (4096 << 16)))
+        for r in range(REC_ROWS):
+            for q in range(REC_PAGE // REC_UNIT):
+                slot = (r_a, REC_PAGE, r | (K_R_A << 28), q * REC_UNIT)
+                if to_block is None:
+                    ent.append((*slot, r_a, REC_PAGE, r | (K_R_B << 28), q * REC_UNIT | (REC_UNIT << 16)))
+                    continue
+                off = S_TILES * KV_PAGE + r * REC_PAGE + q * REC_UNIT
+                blk = (kv_a, KV_PAGE, (off // KV_PAGE) | (K_BLOCK << 28), off % KV_PAGE)
+                src, dst = (slot, blk) if to_block else (blk, slot)
+                ent.append((*src, dst[0], dst[1], dst[2], dst[3] | (REC_UNIT << 16)))
+    return torch.tensor(ent, dtype=torch.int64)
+
+
 def slot_copy_entries(moves: list):
     """moves [(src_slot, dst_slot)] within one layer's slot tensors -> (S entries unit 4096, rec entries unit 512)
     (pages 4096 / 4608)"""
