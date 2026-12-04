@@ -1078,6 +1078,11 @@ def test_moe_r2_step_time(mesh_device):
 
     res, outs = {"tokens": [s.n for s in seqs]}, {}
     for name in os.environ.get("MAGI2_R2_AB", "off,r2,r2nb,off,r2,r2nb").split(","):
+        if (name != "off") != tmod.R2["on"]:  # switch: drop every layer's routed-expert weights, make the new ones
+            for m in model.moes():
+                m._drop_fused()
+            tmod.R2["on"] = name != "off"
+            model.prepare_expert_weights()
         tmod.R2["on"], tmod.R2["balance"] = name != "off", name == "r2"
         calls = tmod.R2["calls"]
         _, out = step()  # warm-up (compile, weights on a switch)
