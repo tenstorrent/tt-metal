@@ -227,10 +227,9 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
     };
     throw_if_any("first-level ACK", first_level_ack_problems(channels.logical, vc0_first_level_ack));
     const bool has_rings = topology == Topology::Ring || topology == Topology::Torus;
-    const bool inter_domain_fabric = fabric_context.get_builder_context().get_intermesh_vc_config().inter_domain;
     throw_if_any(
         "bubble flow control", bubble_flow_control_problems(channels.logical, channels.enters_ring, [&](uint32_t vc) {
-            return has_rings && builder_config::bubble_flow_control_enabled_on_vc(vc, inter_domain_fabric);
+            return has_rings && builder_config::bubble_flow_control_enabled_on_vc(vc);
         }));
 
     // physical: addresses from the stock allocator, then the legacy link pairings
