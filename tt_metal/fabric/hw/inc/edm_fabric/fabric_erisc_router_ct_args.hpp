@@ -97,13 +97,16 @@ constexpr uint32_t sender_channel_7_free_slots_stream_id = NAMED_CT_ARG("SENDER_
 constexpr uint32_t sender_channel_8_free_slots_stream_id = NAMED_CT_ARG("SENDER_CHANNEL_8_FREE_SLOTS_STREAM_ID");
 // Reachable once VC0 is five wide: VC2's sender then sits at flat index 9 rather than 8.
 constexpr uint32_t sender_channel_9_free_slots_stream_id = NAMED_CT_ARG("SENDER_CHANNEL_9_FREE_SLOTS_STREAM_ID");
-// Positions 10..12: a forwarding VC2's senders (inter-domain); other fabrics' MAX_NUM_SENDER_CHANNELS stops at 10.
+// Positions 10..13: past VC0, VC1 and a forwarding VC2 (inter-domain fabrics, with a relay sender); other fabrics'
+// MAX_NUM_SENDER_CHANNELS stops at 10.
 constexpr uint32_t sender_channel_10_free_slots_stream_id =
     NAMED_CT_ARG_OR("SENDER_CHANNEL_10_FREE_SLOTS_STREAM_ID", tt::tt_fabric::k_unused_stream_id);
 constexpr uint32_t sender_channel_11_free_slots_stream_id =
     NAMED_CT_ARG_OR("SENDER_CHANNEL_11_FREE_SLOTS_STREAM_ID", tt::tt_fabric::k_unused_stream_id);
 constexpr uint32_t sender_channel_12_free_slots_stream_id =
     NAMED_CT_ARG_OR("SENDER_CHANNEL_12_FREE_SLOTS_STREAM_ID", tt::tt_fabric::k_unused_stream_id);
+constexpr uint32_t sender_channel_13_free_slots_stream_id =
+    NAMED_CT_ARG_OR("SENDER_CHANNEL_13_FREE_SLOTS_STREAM_ID", tt::tt_fabric::k_unused_stream_id);
 constexpr uint32_t tensix_relay_local_free_slots_stream_id = NAMED_CT_ARG("TENSIX_RELAY_LOCAL_FREE_SLOTS_STREAM_ID");
 constexpr uint32_t MULTI_RISC_TEARDOWN_SYNC_STREAM_ID = NAMED_CT_ARG("MULTI_RISC_TEARDOWN_SYNC_STREAM_ID");
 constexpr uint32_t ETH_RETRAIN_LINK_SYNC_STREAM_ID = NAMED_CT_ARG("ETH_RETRAIN_LINK_SYNC_STREAM_ID");
@@ -114,7 +117,7 @@ constexpr uint32_t ETH_RETRAIN_LINK_SYNC_STREAM_ID = NAMED_CT_ARG("ETH_RETRAIN_L
 constexpr size_t MAX_NUM_SENDER_CHANNELS = NAMED_CT_ARG("MAX_NUM_SENDER_CHANNELS");
 // Every sender channel position a router can have (the per-position tables below list them all, then keep the
 // first MAX_NUM_SENDER_CHANNELS).
-constexpr size_t SENDER_CHANNEL_POSITIONS = 13;
+constexpr size_t SENDER_CHANNEL_POSITIONS = 14;
 static_assert(MAX_NUM_SENDER_CHANNELS <= SENDER_CHANNEL_POSITIONS);
 constexpr size_t MAX_NUM_RECEIVER_CHANNELS = NAMED_CT_ARG("MAX_NUM_RECEIVER_CHANNELS");
 constexpr size_t MAX_NUM_VCS = NAMED_CT_ARG("MAX_NUM_VCS");
@@ -174,7 +177,8 @@ constexpr std::array<uint32_t, SENDER_CHANNEL_POSITIONS> sender_free_slots_strea
     sender_channel_9_free_slots_stream_id,
     sender_channel_10_free_slots_stream_id,
     sender_channel_11_free_slots_stream_id,
-    sender_channel_12_free_slots_stream_id};
+    sender_channel_12_free_slots_stream_id,
+    sender_channel_13_free_slots_stream_id};
 constexpr std::array<uint32_t, MAX_NUM_SENDER_CHANNELS> sender_free_slots_streams =
     take_first_n_elements<MAX_NUM_SENDER_CHANNELS, SENDER_CHANNEL_POSITIONS, uint32_t>(
         sender_free_slots_streams_positions_);
@@ -382,6 +386,7 @@ constexpr size_t local_sender_channel_9_connection_info_addr = NAMED_CT_ARG("LOC
 constexpr size_t local_sender_channel_10_connection_info_addr = NAMED_CT_ARG_OR("LOCAL_SENDER_CH_10_CONN_INFO_ADDR", 0);
 constexpr size_t local_sender_channel_11_connection_info_addr = NAMED_CT_ARG_OR("LOCAL_SENDER_CH_11_CONN_INFO_ADDR", 0);
 constexpr size_t local_sender_channel_12_connection_info_addr = NAMED_CT_ARG_OR("LOCAL_SENDER_CH_12_CONN_INFO_ADDR", 0);
+constexpr size_t local_sender_channel_13_connection_info_addr = NAMED_CT_ARG_OR("LOCAL_SENDER_CH_13_CONN_INFO_ADDR", 0);
 // The same, by channel: each sender channel's connection info (its worker's location, the read counter a disconnected
 // worker's credits go to), in L1 at compile-time addresses.
 constexpr std::array<size_t, SENDER_CHANNEL_POSITIONS> sender_connection_info_addrs_positions_ = {
@@ -397,7 +402,8 @@ constexpr std::array<size_t, SENDER_CHANNEL_POSITIONS> sender_connection_info_ad
     local_sender_channel_9_connection_info_addr,
     local_sender_channel_10_connection_info_addr,
     local_sender_channel_11_connection_info_addr,
-    local_sender_channel_12_connection_info_addr};
+    local_sender_channel_12_connection_info_addr,
+    local_sender_channel_13_connection_info_addr};
 constexpr std::array<size_t, MAX_NUM_SENDER_CHANNELS> sender_connection_info_addrs =
     take_first_n_elements<MAX_NUM_SENDER_CHANNELS, SENDER_CHANNEL_POSITIONS, size_t>(
         sender_connection_info_addrs_positions_);
@@ -416,7 +422,8 @@ constexpr std::array<size_t, SENDER_CHANNEL_POSITIONS> worker_connection_semapho
     NAMED_CT_ARG("SENDER_CH_9_WORKER_CONNECTION_SEMAPHORE_ADDR"),
     NAMED_CT_ARG_OR("SENDER_CH_10_WORKER_CONNECTION_SEMAPHORE_ADDR", 0),
     NAMED_CT_ARG_OR("SENDER_CH_11_WORKER_CONNECTION_SEMAPHORE_ADDR", 0),
-    NAMED_CT_ARG_OR("SENDER_CH_12_WORKER_CONNECTION_SEMAPHORE_ADDR", 0)};
+    NAMED_CT_ARG_OR("SENDER_CH_12_WORKER_CONNECTION_SEMAPHORE_ADDR", 0),
+    NAMED_CT_ARG_OR("SENDER_CH_13_WORKER_CONNECTION_SEMAPHORE_ADDR", 0)};
 constexpr std::array<size_t, MAX_NUM_SENDER_CHANNELS> worker_connection_semaphore_addrs =
     take_first_n_elements<MAX_NUM_SENDER_CHANNELS, SENDER_CHANNEL_POSITIONS, size_t>(
         worker_connection_semaphore_addrs_positions_);
@@ -455,6 +462,7 @@ constexpr std::array<bool, SENDER_CHANNEL_POSITIONS> is_sender_channel_worker_po
     static_cast<bool>(NAMED_CT_ARG_OR("SENDER_CH_10_IS_WORKER_CHANNEL", 0)),
     static_cast<bool>(NAMED_CT_ARG_OR("SENDER_CH_11_IS_WORKER_CHANNEL", 0)),
     static_cast<bool>(NAMED_CT_ARG_OR("SENDER_CH_12_IS_WORKER_CHANNEL", 0)),
+    static_cast<bool>(NAMED_CT_ARG_OR("SENDER_CH_13_IS_WORKER_CHANNEL", 0)),
 };
 constexpr std::array<bool, MAX_NUM_SENDER_CHANNELS> is_sender_channel_worker =
     take_first_n_elements<MAX_NUM_SENDER_CHANNELS, SENDER_CHANNEL_POSITIONS, bool>(is_sender_channel_worker_positions_);
@@ -472,6 +480,7 @@ constexpr std::array<bool, SENDER_CHANNEL_POSITIONS> is_sender_channel_serviced_
     static_cast<bool>(NAMED_CT_ARG_OR("IS_SENDER_CHANNEL_10_SERVICED", 0)),
     static_cast<bool>(NAMED_CT_ARG_OR("IS_SENDER_CHANNEL_11_SERVICED", 0)),
     static_cast<bool>(NAMED_CT_ARG_OR("IS_SENDER_CHANNEL_12_SERVICED", 0)),
+    static_cast<bool>(NAMED_CT_ARG_OR("IS_SENDER_CHANNEL_13_SERVICED", 0)),
 };
 constexpr std::array<bool, MAX_NUM_SENDER_CHANNELS> is_sender_channel_serviced =
     take_first_n_elements<MAX_NUM_SENDER_CHANNELS, SENDER_CHANNEL_POSITIONS, bool>(
@@ -693,6 +702,7 @@ static constexpr std::array<bool, SENDER_CHANNEL_POSITIONS> sender_ch_live_check
     static_cast<bool>(NAMED_CT_ARG_OR("SENDER_CH_10_LIVE_CHECK_SKIP", 0)),
     static_cast<bool>(NAMED_CT_ARG_OR("SENDER_CH_11_LIVE_CHECK_SKIP", 0)),
     static_cast<bool>(NAMED_CT_ARG_OR("SENDER_CH_12_LIVE_CHECK_SKIP", 0)),
+    static_cast<bool>(NAMED_CT_ARG_OR("SENDER_CH_13_LIVE_CHECK_SKIP", 0)),
 };
 constexpr std::array<bool, NUM_SENDER_CHANNELS> sender_ch_live_check_skip =
     take_first_n_elements<NUM_SENDER_CHANNELS, SENDER_CHANNEL_POSITIONS, bool>(sender_ch_live_check_skip_all_);
@@ -711,6 +721,7 @@ static constexpr std::array<bool, SENDER_CHANNEL_POSITIONS> sender_ch_wait_stati
     static_cast<bool>(NAMED_CT_ARG_OR("SENDER_CH_10_WAIT_STATIC_CONNECTION", 0)),
     static_cast<bool>(NAMED_CT_ARG_OR("SENDER_CH_11_WAIT_STATIC_CONNECTION", 0)),
     static_cast<bool>(NAMED_CT_ARG_OR("SENDER_CH_12_WAIT_STATIC_CONNECTION", 0)),
+    static_cast<bool>(NAMED_CT_ARG_OR("SENDER_CH_13_WAIT_STATIC_CONNECTION", 0)),
 };
 constexpr std::array<bool, NUM_SENDER_CHANNELS> sender_ch_wait_static_connection =
     take_first_n_elements<NUM_SENDER_CHANNELS, SENDER_CHANNEL_POSITIONS, bool>(sender_ch_wait_static_connection_all_);
@@ -733,6 +744,7 @@ static constexpr std::array<bool, SENDER_CHANNEL_POSITIONS> sender_channel_is_tr
     static_cast<bool>(NAMED_CT_ARG_OR("SENDER_CH_10_IS_INJECTION", 0)),
     static_cast<bool>(NAMED_CT_ARG_OR("SENDER_CH_11_IS_INJECTION", 0)),
     static_cast<bool>(NAMED_CT_ARG_OR("SENDER_CH_12_IS_INJECTION", 0)),
+    static_cast<bool>(NAMED_CT_ARG_OR("SENDER_CH_13_IS_INJECTION", 0)),
 };
 constexpr std::array<bool, NUM_SENDER_CHANNELS> sender_channel_is_traffic_injection_channel =
     take_first_n_elements<NUM_SENDER_CHANNELS, SENDER_CHANNEL_POSITIONS, bool>(
@@ -756,6 +768,7 @@ static constexpr std::array<size_t, SENDER_CHANNEL_POSITIONS> sender_channel_ack
     static_cast<size_t>(NAMED_CT_ARG_OR("SENDER_CH_10_ACK_NOC_ID", 0)),
     static_cast<size_t>(NAMED_CT_ARG_OR("SENDER_CH_11_ACK_NOC_ID", 0)),
     static_cast<size_t>(NAMED_CT_ARG_OR("SENDER_CH_12_ACK_NOC_ID", 0)),
+    static_cast<size_t>(NAMED_CT_ARG_OR("SENDER_CH_13_ACK_NOC_ID", 0)),
 };
 constexpr std::array<size_t, NUM_SENDER_CHANNELS> sender_channel_ack_noc_ids =
     take_first_n_elements<NUM_SENDER_CHANNELS, SENDER_CHANNEL_POSITIONS, size_t>(sender_channel_ack_noc_ids_all_);
@@ -774,6 +787,7 @@ static constexpr std::array<uint8_t, SENDER_CHANNEL_POSITIONS> sender_channel_ac
     static_cast<uint8_t>(NAMED_CT_ARG_OR("SENDER_CH_10_ACK_CMD_BUF_ID", 0)),
     static_cast<uint8_t>(NAMED_CT_ARG_OR("SENDER_CH_11_ACK_CMD_BUF_ID", 0)),
     static_cast<uint8_t>(NAMED_CT_ARG_OR("SENDER_CH_12_ACK_CMD_BUF_ID", 0)),
+    static_cast<uint8_t>(NAMED_CT_ARG_OR("SENDER_CH_13_ACK_CMD_BUF_ID", 0)),
 };
 constexpr std::array<uint8_t, NUM_SENDER_CHANNELS> sender_channel_ack_cmd_buf_ids =
     take_first_n_elements<NUM_SENDER_CHANNELS, SENDER_CHANNEL_POSITIONS, uint8_t>(sender_channel_ack_cmd_buf_ids_all_);
@@ -997,6 +1011,7 @@ constexpr std::array<uint32_t, MAX_NUM_SENDER_CHANNELS> to_sender_packets_acked_
                                                        tt::tt_fabric::k_unused_stream_id,
                                                        tt::tt_fabric::k_unused_stream_id,
                                                        tt::tt_fabric::k_unused_stream_id,
+                                                       tt::tt_fabric::k_unused_stream_id,
                                                        tt::tt_fabric::k_unused_stream_id});
 
 // data section
@@ -1014,7 +1029,8 @@ constexpr std::array<uint32_t, MAX_NUM_SENDER_CHANNELS> to_sender_packets_comple
             to_sender_8_pkts_completed_id,
             // Position 9 is VC2's sender: worker-type, so no router completion. The exemption follows
             // the channel type, not the position -- flat 8 is a router-type VC1 sender, named above.
-            // Positions 10..12 are a forwarding VC2's senders, on counters.
+            // Positions 10..13 are a forwarding VC2's senders, on counters.
+            tt::tt_fabric::k_unused_stream_id,
             tt::tt_fabric::k_unused_stream_id,
             tt::tt_fabric::k_unused_stream_id,
             tt::tt_fabric::k_unused_stream_id,

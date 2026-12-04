@@ -255,7 +255,12 @@ std::vector<std::string> bubble_flow_control_problems(
     for (const auto& e : graph.edges) {
         const auto& from = graph.channels[e.from];
         const auto& to = graph.channels[e.to];
-        if (to.vc < from.vc) {
+        // A relay (or split) into a perimeter router's relay sender (VC0) may come off any VC: that sender only sends
+        // over its link, into the peer domain's VC2 receiver, so nothing it waits on waits back on this domain's VCs.
+        const bool into_relay_sender = e.transport == Transport::Noc && from.kind == ChannelKind::Sender &&
+                                       graph.routers[to.router].port.capability == EdgeCapability::INTERDOMAIN &&
+                                       is_relay_sender(graph, to);
+        if (to.vc < from.vc && !into_relay_sender) {
             problems.push_back(fmt::format(
                 "{} VC{} {} feeds {}'s VC{}: a lower VC",
                 graph.routers[from.router].id,

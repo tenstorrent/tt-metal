@@ -969,13 +969,15 @@ TEST(FabricGraphPerimeter, NoLinksNoPorts) {
 
 const auto kP300 = tt::tt_metal::ClusterType::P300;
 
-Lowered lower_with_perimeter(const std::vector<UnusedLink>& links) {
+// with_vc1: the fabric also carries VC1 (a domain of several meshes)
+Lowered lower_with_perimeter(const std::vector<UnusedLink>& links, bool with_vc1 = false) {
     MeshGraph mesh_graph(kP300, metal_mgd("p300_mesh_graph_descriptor.textproto").string());
     auto ports = ports_from_mesh_graph(mesh_graph, {});
     const auto open = ports_from_perimeter(perimeter_ports(links, ports, mesh_graph, Topology::Mesh));
     ports.insert(ports.end(), open.begin(), open.end());
     auto vc_config = vc2_only();
     vc_config.vc2_forwards = true;
+    vc_config.requires_vc1 = with_vc1;
     const WiringOptions options{
         .topology = Topology::Mesh,
         .vc_config = vc_config,
@@ -1153,6 +1155,100 @@ TEST(FabricGraphRelay, OnlyARouterTakingARelayHasTheRelaySender) {
             builder_config::num_sender_channels_2d_vc0_inter_domain)
             << id;
     }
+}
+
+// With VC1, the down link's router relays its VC1 senders too: every sender, both VCs, into the one relay sender (VC0)
+TEST(FabricGraphRelay, WithVc1BothVcsRelayIntoTheRelaySender) {
+    const auto [ports, g, rules] = lower_with_perimeter({unused(0, 8, 7), down(0, 9, 7)}, /*with_vc1=*/true);
+    const auto live = *g.find_router("m0.c0.N.p0");
+    const auto relaying = *g.find_router("m0.c0.N.p1");
+    std::set<uint32_t> relayed_vcs;
+    const auto relays = relays_from(g, "m0.c0.N.p1");
+    EXPECT_EQ(relays.size(), g.channels_of(relaying, ChannelKind::Sender).size());
+    for (const auto& [from, to] : relays) {
+        relayed_vcs.insert(g.channels[from].vc);
+        EXPECT_EQ(g.channels[to].router, live);
+        EXPECT_EQ(g.channels[to].vc, 0u);
+        EXPECT_TRUE(is_relay_sender(g, g.channels[to]));
+    }
+    EXPECT_EQ(relayed_vcs, (std::set<uint32_t>{0, 1}));
+    EXPECT_TRUE(find_problems(g, *rules, ValidationLimits{}).empty());
+    // VC1 into the relay sender (VC0) is no bubble flow control problem: that sender only leaves the domain
+    EXPECT_TRUE(bubble_flow_control_problems(g, std::vector<bool>(g.channels.size(), false), [](uint32_t) {
+                    return false;
+                }).empty());
+
+    // the routers' sender positions fit the fabric's ceiling: VC0 with the relay sender, VC1 and a forwarding VC2
+    auto cg = lower_to_channels(g, Topology::Mesh);
+    auto options = k2D;
+    options.vc_config.requires_vc1 = true;
+    options.vc_config.vc2_forwards = true;
+    legacy_stock_sender_counts(cg, options);
+    EXPECT_EQ(cg.sender_counts[live][0], builder_config::num_sender_channels_2d_vc0_inter_domain);
+    std::array<uint32_t, builder_config::MAX_NUM_VCS> widest{};
+    for (const auto& counts : cg.sender_counts) {
+        for (size_t vc = 0; vc < counts.size(); ++vc) {
+            widest[vc] = std::max(widest[vc], counts[vc]);
+        }
+    }
+    EXPECT_LE(widest[0] + widest[1] + widest[2], builder_config::num_max_sender_channels);
+}
+
+// The relay sender's exemption is that edge only: every other way down from VC1 to VC0 is still a problem.
+TEST(FabricGraphRelay, WithVc1OtherEdgesIntoALowerVcAreStillProblems) {
+    const auto [ports, g, rules] = lower_with_perimeter({unused(0, 8, 7), down(0, 9, 7)}, /*with_vc1=*/true);
+    const auto live = *g.find_router("m0.c0.N.p0");
+    const auto lower_vc = [](const LogicalGraph& graph) {
+        const auto problems =
+            bubble_flow_control_problems(graph, std::vector<bool>(graph.channels.size(), false), [](uint32_t) {
+                return false;
+            });
+        return std::count_if(problems.begin(), problems.end(), [](const std::string& p) {
+            return p.find("a lower VC") != std::string::npos;
+        });
+    };
+    ASSERT_EQ(lower_vc(g), 0);
+
+    // one channel of each kind: a VC1 sender of the relaying router, the live router's worker and a VC0 forwarding
+    // sender that is not a relay sender, and a domain router's VC1 receiver and VC0 receiver
+    std::optional<ChannelIndex> relaying_vc1, live_worker, domain_vc1_rx, domain_vc0_rx, vc0_forwarding;
+    for (const auto& [from, to] : relays_from(g, "m0.c0.N.p1")) {
+        if (g.channels[from].vc == 1) {
+            relaying_vc1 = from;
+        }
+    }
+    for (ChannelIndex c = 0; c < g.channels.size(); ++c) {
+        const auto& ch = g.channels[c];
+        const bool domain = g.routers[ch.router].port.capability != EdgeCapability::INTERDOMAIN;
+        if (ch.router == live && ch.kind == ChannelKind::Sender && ch.injection) {
+            live_worker = c;
+        } else if (domain && ch.kind == ChannelKind::Receiver && ch.vc == 1) {
+            domain_vc1_rx = c;
+        } else if (domain && ch.kind == ChannelKind::Receiver && ch.vc == 0) {
+            domain_vc0_rx = c;
+        } else if (ch.kind == ChannelKind::Sender && ch.vc == 0 && !ch.injection && !is_relay_sender(g, ch)) {
+            vc0_forwarding = c;
+        }
+    }
+    ASSERT_TRUE(relaying_vc1.has_value());
+    ASSERT_TRUE(live_worker.has_value());
+    ASSERT_TRUE(domain_vc1_rx.has_value());
+    ASSERT_TRUE(domain_vc0_rx.has_value());
+    ASSERT_TRUE(vc0_forwarding.has_value());
+
+    const auto with_edge = [&](ChannelIndex from, ChannelIndex to, Transport transport) {
+        auto h = g;
+        h.edges.push_back(LogicalEdge{.from = from, .to = to, .transport = transport});
+        return lower_vc(h);
+    };
+    EXPECT_EQ(with_edge(*domain_vc1_rx, *vc0_forwarding, Transport::Noc), 1) << "forwarding from VC1 into VC0";
+    EXPECT_EQ(with_edge(*relaying_vc1, *live_worker, Transport::Noc), 1) << "into a perimeter router's worker, not relay";
+    EXPECT_EQ(with_edge(*relaying_vc1, *domain_vc0_rx, Transport::Eth), 1) << "over a link into VC0";
+
+    // a relay sender's edge counts only into a perimeter router: the same edges into a domain router are problems
+    auto h = g;
+    h.routers[live].port.capability = EdgeCapability::INTRAMESH_CARDINAL;
+    EXPECT_GT(lower_vc(h), 0) << "VC1 into a VC0 relay sender off the perimeter";
 }
 
 TEST(FabricGraphRelay, ValidationRejectsARelayOffItsSide) {
