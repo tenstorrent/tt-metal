@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -23,8 +24,18 @@ sys.path.insert(0, str(TESTS_DIR))
 sys.path.insert(0, str(SUITE_DIR / "diag"))
 
 from diag import links  # noqa: E402
-from diag.links import LINKS_PAIR, LINKS_SWEEP, SweepSkipped, pair_test, pairs, run_links, umd_index  # noqa: E402
-from diag.model import FAIL, PASS, SKIP, Check, Phase  # noqa: E402
+from diag.galaxy import UBB_ETH_PORTS, expected_bdf  # noqa: E402
+from diag.links import (
+    LINKS_PAIR,
+    LINKS_SWEEP,
+    SweepSkipped,
+    cable_check,
+    pair_test,
+    pairs,
+    run_links,
+    umd_index,
+)  # noqa: E402
+from diag.model import FAIL, PASS, SKIP, WARN, Check, Phase  # noqa: E402
 from tiers import TIERS, select_stages, stage_config  # noqa: E402
 
 BDFS = {0: "0000:01:00.0", 1: "0000:02:00.0", 2: "0000:03:00.0", 3: "0000:04:00.0"}
@@ -114,6 +125,76 @@ class TestPairs(unittest.TestCase):
     def test_a_pair_carries_its_channels_on_the_lower_chip(self):
         links_map = {0: {3: [1, 7], 5: [1, 9]}, 1: {7: [0, 3], 9: [0, 5]}}
         self.assertEqual(pairs(links_map), [[(0, 1, [3, 5])]])
+
+
+P13, P12 = [[1, 3], [2, 4]], [[1, 2], [3, 4]]
+# Neutral layouts: ports 9 and 13 close a ring; ports 10 and 14 do not.
+LAYOUTS = [
+    {"name": "a", "cables": {"9": P13, "13": P13, "10": P12, "14": P12}, "ring": [9, 13]},
+    {"name": "b", "cables": {"9": P12, "13": P12, "10": P13, "14": P13}, "ring": [9, 13]},
+]
+
+
+def cable_disc(up) -> dict:
+    """Trays 1-4 with ASICs 3, 4, 7, 8 each; *up* is a list of (port, tray, tray) cables seen on both lanes."""
+    ids = {(t, a): i for i, (t, a) in enumerate((t, a) for t in (1, 2, 3, 4) for a in (3, 4, 7, 8))}
+    links: dict = {i: {} for i in ids.values()}
+    for p, a, b in up:
+        for asic, ch in UBB_ETH_PORTS[("QSFP_DD", p)]:
+            links[ids[(a, asic)]][ch] = [ids[(b, asic)], ch]
+            links[ids[(b, asic)]][ch] = [ids[(a, asic)], ch]
+    return {"bdfs": {i: expected_bdf(t, a) for (t, a), i in ids.items()}, "links": links}
+
+
+class TestCableCheck(unittest.TestCase):
+    ALL = [(p, a, b) for p, ps in ((9, P13), (13, P13), (10, P12), (14, P12)) for a, b in ps]
+
+    def check(self, up, layouts=LAYOUTS):
+        return cable_check(cable_disc(up), layouts)
+
+    def test_every_cable_of_the_layout_up_is_a_pass(self):
+        c = self.check(self.ALL)
+        self.assertEqual((c.status, c.data["layout"], c.data["missing"]), (PASS, "a", []))
+
+    def test_a_missing_cable_is_a_warn_naming_both_ends(self):
+        c = self.check([k for k in self.ALL if k != (14, 3, 4)])
+        self.assertEqual(c.status, WARN)
+        (m,) = c.data["missing"]
+        self.assertEqual((m["port"], m["trays"], m["ring"]), (14, [3, 4], False))
+        a, b = m["ends"][0]["a"], m["ends"][0]["b"]
+        self.assertEqual((a["tray"], a["asic"], a["port"], a["bdf"]), (3, 7, "QSFP P14", "0000:c7:00.0"))
+        self.assertEqual((b["tray"], b["asic"], b["bdf"]), (4, 7, "0000:87:00.0"))
+        self.assertEqual(len(c.data["link_ends"]), 2)  # both lanes of the port
+
+    def test_a_missing_cable_on_a_ring_port_is_a_fail(self):
+        c = self.check([k for k in self.ALL if k != (9, 1, 3)])
+        self.assertEqual((c.status, [m["port"] for m in c.data["missing"]]), (FAIL, [9]))
+
+    def test_a_missing_ring_cable_on_an_unconfirmed_layout_is_a_warn_not_judged(self):
+        c = self.check([k for k in self.ALL if k != (9, 1, 3)], [{**LAYOUTS[0], "confirmed": False}])
+        self.assertEqual((c.status, [m["port"] for m in c.data["missing"]]), (WARN, [9]))
+        self.assertIn("not confirmed, absent cables not judged", c.details)
+
+    def test_a_chip_off_the_bus_does_not_make_its_cable_absent(self):
+        d = cable_disc([k for k in self.ALL if k[1:] != (3, 4)])
+        d["bdfs"] = {i: b for i, b in d["bdfs"].items() if not b.startswith("0000:8")}  # tray 4 gone
+        self.assertEqual(cable_check(d, LAYOUTS).status, PASS)
+
+    def test_lanes_no_layout_expects_are_layout_unknown_with_the_lanes_seen(self):
+        c = self.check(self.ALL + [(10, 1, 4)])
+        self.assertEqual((c.status, c.data["unknown"]), (WARN, True))
+        self.assertIn("layout unknown", c.details)
+        self.assertIn("tray 1<->4 port 10", c.details)
+
+    def test_run_links_judges_cables_only_with_layouts(self):
+        for layouts, names in ((None, [LINKS_PAIR]), (LAYOUTS, ["links_cables", LINKS_PAIR])):
+            phase = Phase(name="links")
+            with PairRun():
+                run_links(
+                    Path("/tt"), phase, Path(tempfile.mkdtemp()), 10, 0, False, lambda: [], False,
+                    fake_sys([]), lambda _: cable_disc(self.ALL), cable_layouts=layouts,
+                )  # fmt: skip
+            self.assertEqual([c.name for c in phase.checks], names)
 
 
 class TestUmdIndex(unittest.TestCase):
@@ -390,8 +471,10 @@ class TestRunnerWiring(unittest.TestCase):
             for c in busbar_checks:
                 phase.add(c)
 
-        def links_stage(tt_metal, phase, out, pair_s, sweep_s, link_fault, reset, dry_run, max_rounds=None):
-            seen.update(link_fault=link_fault, pair_s=pair_s, max_rounds=max_rounds)
+        def links_stage(
+            tt_metal, phase, out, pair_s, sweep_s, link_fault, reset, dry_run, max_rounds=None, cable_layouts=None
+        ):
+            seen.update(link_fault=link_fault, pair_s=pair_s, max_rounds=max_rounds, cable_layouts=cable_layouts)
             try:  # the stage's own call, while the fakes are in place
                 seen["missing"] = reset()
             except SweepSkipped as e:
@@ -431,6 +514,20 @@ class TestRunnerWiring(unittest.TestCase):
     def test_a_smoke_run_limits_the_pair_test_to_its_first_round(self):
         self.assertIsNone(self.run_with([])["max_rounds"])
         self.assertEqual(self.run_with([], cfg='{"pair_s": 3, "smoke": true}')["max_rounds"], 1)
+
+    def test_cable_layouts_reach_the_links_stage_and_are_checked(self):
+        self.assertIsNone(self.run_with([])["cable_layouts"])
+        cfg = json.dumps({"pair_s": 3, "cable_layouts": LAYOUTS})
+        self.assertEqual(self.run_with([], cfg=cfg)["cable_layouts"], LAYOUTS)
+        for bad in (
+            {"name": "x", "cables": {"9": [[1, 5]]}},
+            {"name": "x", "cables": {"3": [[1, 2]]}},
+            {"cables": {}},
+            {"name": "x", "cables": {}, "ring": ["9"]},
+            {"name": "x", "cables": {}, "confirmed": "no"},
+        ):
+            with self.assertRaises(ValueError):
+                stage_config(json.dumps({"cable_layouts": [bad]}))
 
     def test_the_sweep_reset_has_its_own_check_name_and_returns_the_missing_chips(self):
         seen = self.run_with([], recount=("31", ["0000:03:00.0"]))

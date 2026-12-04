@@ -46,6 +46,7 @@ from typing import NamedTuple
 
 from diag.busbar import GALAXY_DIR, LOADS, READBACKS, hook_load, part_ok
 from diag.device_tests import BENCHES, DIDT_RUNNERS, PYTESTS, TESTS
+from diag.links import CABLE_PORTS
 from diag.resets import RESET_FLAGS
 from diag.triage import TRIAGE_TOOLS
 
@@ -585,6 +586,7 @@ STAGE_CONFIG_KEYS = (
     "busbar_parts",
     "pair_s",
     "sweep_s",
+    "cable_layouts",
     "end_delay_s",
     "end_dbi_wall_s",
     "end_noc_wall_s",
@@ -598,6 +600,22 @@ STAGE_CONFIG_KEYS = (
     "galaxy_dir",
     "smoke",
 )
+
+
+def _cable_layouts_ok(v) -> bool:
+    """cable_layouts: a list of {"name": str, "cables": {port: [[tray, tray], ...]}, optional "ring": [port, ...], optional "confirmed": bool}."""
+    pair = lambda p: isinstance(p, list) and len(p) == 2 and all(t in (1, 2, 3, 4) for t in p)  # noqa: E731
+    port = lambda p: isinstance(p, str) and p.isdigit() and int(p) in CABLE_PORTS  # noqa: E731
+    return isinstance(v, list) and all(
+        isinstance(x, dict)
+        and isinstance(x.get("name"), str)
+        and isinstance(x.get("cables"), dict)
+        and all(port(p) and isinstance(ps, list) and all(map(pair, ps)) for p, ps in x["cables"].items())
+        and isinstance(x.get("ring", []), list)
+        and all(r in CABLE_PORTS for r in x.get("ring", []))
+        and isinstance(x.get("confirmed", True), bool)
+        for x in v
+    )
 
 
 def stage_config(text: str) -> dict:
@@ -667,6 +685,7 @@ def stage_config(text: str) -> dict:
     bad += [] if cfg.get("known_dropped_tray") in (None, 1, 2, 3, 4) else ["known_dropped_tray (1-4)"]
     for k in ("pair_s", "sweep_s"):
         bad += [] if num(cfg.get(k, 0)) else [f"{k} (a number >= 0)"]
+    bad += [] if _cable_layouts_ok(cfg.get("cable_layouts", [])) else ["cable_layouts (HEALTH_CHECK.md)"]
     bad += [] if num(cfg.get("end_delay_s", 0)) else ["end_delay_s (a number >= 0)"]
     for k in ("end_dbi_wall_s", "end_noc_wall_s"):
         bad += [] if num(cfg.get(k, 0)) else [f"{k} (a number >= 0)"]

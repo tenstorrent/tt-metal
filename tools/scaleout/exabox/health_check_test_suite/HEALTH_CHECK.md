@@ -415,6 +415,12 @@ the run before any stage (`tiers.stage_config`):
 - `galaxy_dir`: a directory whose programs the part steps run in place of `galaxy/`, for a caller that keeps its own.
 - `pair_s`, `sweep_s`: the links stage's seconds per pair test (default 10) and its sweep's cap (default 300, 0 turns
   the sweep off).
+- `cable_layouts`: a list of the QSFP-DD cable layouts a box may have, each `{"name", "cables": {"<port>": [[tray, tray],
+  ...]}, "ring": [<port>, ...], "confirmed": <bool>}` (ports 9, 10, 13, 14 carry the cables the ETH channel checks do not judge; `ring` lists
+  the ports whose cable closes a ring). With it the links stage adds `links_cables`: the layout closest to the lanes UMD
+  found, one WARN per absent cable naming both ends by tray, port, ASIC and BDF, FAIL when that port is in `ring` (a WARN, not judged, on a layout with `"confirmed": false`), and
+  "layout unknown" with the lanes seen when lanes are up that the closest layout does not expect. Without it nothing
+  is judged. The layouts are the caller's data, not part of the suite.
 - `end_delay_s`: seconds to wait after the end stage's `tt-smi -glx_reset`, before the tray power read.
 - `end_dbi_wall_s`, `end_noc_wall_s`: seconds (default 10 each, 0 off) of the end open's DRAM and DRAM-to-L1-to-DRAM
   pattern walls. `end_noc_wall_s` also caps the per-core NOC walk that follows (`galaxy/noc_walk.py`: every Tensix core

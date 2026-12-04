@@ -582,7 +582,7 @@ class TestLinks(unittest.TestCase):
             else:
                 phase.add(Check(name="reset_links_glx", status=FAIL if reset_fails else PASS, details=""))
 
-        def fake_links(tt_metal, phase, out, pair_s, sweep_s, fault, reset, dry_run, max_rounds=None):
+        def fake_links(tt_metal, phase, out, pair_s, sweep_s, fault, reset, dry_run, max_rounds=None, **kw):
             got["order"].append("links")
             phase.add(Check(name="links_pair", status=FAIL, details="pair 00-01 failed", ip="eth"))
             got["fault"] = fault

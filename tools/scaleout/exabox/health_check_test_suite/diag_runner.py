@@ -852,6 +852,7 @@ def run_diag(
                     _links_reset,
                     dry_run,
                     max_rounds=1 if smoke else None,
+                    cable_layouts=cfg.get("cable_layouts"),
                 ),
             )
         _finish(report, links_phase, t0, summary=True, all_skip_stays_skip=True)

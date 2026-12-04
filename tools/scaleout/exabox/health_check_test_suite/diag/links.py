@@ -11,6 +11,9 @@ sweep  after a link or CCL failure or a hang (in the pair test or a bus-bar step
        run (no tt-smi) the sweep runs on the chips as they are; a refused reset gate or a chip still missing after the
        reset ends it
 
+The QSFP-DD cables of ports 9, 10, 13, 14 are judged only against cable layouts the caller passes in as data (stage
+config cable_layouts); with none, they are not judged.
+
 Ethernet bandwidth is judged once, by the tests' eth_bandwidth: the pair test judges data and hangs only.
 """
 from __future__ import annotations
@@ -25,8 +28,8 @@ from typing import Callable
 
 from .busbar import GALAXY_DIR, SETUP_ERR, STOP_GRACE_S, hardware_error
 from .common import emit_result, emit_running, kill_process_group, log
-from .galaxy import format_bdf
-from .model import FAIL, PASS, SETUP_ERROR, SKIP, Check, Phase
+from .galaxy import UBB_ETH_PORT_OF, UBB_ETH_PORTS, format_bdf, parse_bdf_physical
+from .model import FAIL, PASS, SETUP_ERROR, SKIP, WARN, Check, Phase
 from .naming import chip, link_end
 
 LINKS_PAIR, LINKS_SWEEP = "links_pair", "links_sweep"
@@ -118,6 +121,65 @@ def name_chips(report: dict) -> None:
             named = {b: n for b in bdfs if (n := chip(b))["tray"] is not None}
             c["bdf"], c["tray"], c["asic"] = ([n[k] for n in named.values()] for k in ("bdf", "tray", "asic"))
             c["link_ends"] = ends
+
+
+CABLE_PORTS = (9, 10, 13, 14)
+
+
+def cable_check(disc: dict, layouts: list[dict]) -> Check:
+    """links_cables: the closest of the caller's *layouts* ({"name", "cables": {port: [[tray, tray], ...]}, "ring": [port,
+    ...]}) to the lanes up on CABLE_PORTS (fewest expected lanes absent plus lanes not its own; a tie to the layout with
+    more lanes). One WARN per absent cable, both ends by tray, port, ASIC and BDF; FAIL when it is on a ring port of a
+    layout not marked "confirmed": false (that layout's absent cables are WARNs, not judged); WARN
+    'layout unknown' with the lanes seen when the closest leaves lanes unexplained. A lane is absent only when both its
+    chips are on PCIe."""
+    on = {c: parse_bdf_physical(b) for c, b in disc["bdfs"].items()}
+    bdf = {on[c]: b for c, b in disc["bdfs"].items() if on[c]}
+    up = set()  # (port, lower tray, higher tray, ASIC, channel)
+    for c, m in disc["links"].items():
+        for ch, (rc, rch) in m.items():
+            if on.get(c) and on.get(rc) and on[c][0] < on[rc][0]:
+                e, f = UBB_ETH_PORT_OF.get((on[c][1], ch)), UBB_ETH_PORT_OF.get((on[rc][1], rch))
+                if e == f and e and e[0] == "QSFP_DD" and e[1] in CABLE_PORTS:
+                    up.add((e[1], on[c][0], on[rc][0], on[c][1], ch))
+    fits = []
+    for i, lay in enumerate(layouts):
+        want = {
+            (int(p), a, b, asic, ch)
+            for p, pairs_ in lay["cables"].items()
+            for a, b in pairs_
+            for asic, ch in UBB_ETH_PORTS[("QSFP_DD", int(p))]
+            if (a, asic) in bdf and (b, asic) in bdf
+        }
+        fits.append((len(want - up) + len(up - want), -len(want), i, want))
+    _, _, i, want = min(fits)
+    name, ring = layouts[i]["name"], layouts[i].get("ring", [])
+    missing = []
+    for p, a, b in sorted({k[:3] for k in want - up}):
+        lanes = sorted(k[3:] for k in want - up if k[:3] == (p, a, b))
+        ends = [{"a": link_end(bdf[(a, asic)], ch), "b": link_end(bdf[(b, asic)], ch)} for asic, ch in lanes]
+        missing.append({"port": p, "trays": [a, b], "ring": p in ring, "ends": ends})
+    unknown = up - want
+    seen = ", ".join(f"tray {a}<->{b} port {p} ASIC U{asic} ch {ch}" for p, a, b, asic, ch in sorted(up))
+    confirmed = layouts[i].get("confirmed", True)
+    status = FAIL if confirmed and any(m["ring"] for m in missing) else WARN if missing or unknown else PASS
+    details = (
+        f"cable layout {name}{'' if confirmed else ' (not confirmed, absent cables not judged)'}: {len(missing)} cables absent"
+        + (f"; layout unknown, lanes up: {seen}" if unknown else "")
+    )
+    return Check(
+        name="links_cables",
+        status=status,
+        ip="eth",
+        details=details[:400],
+        data={
+            "layout": name,
+            "missing": missing,
+            "unknown": bool(unknown),
+            "seen": seen,
+            "link_ends": [e for m in missing for e in m["ends"]],
+        },
+    )
 
 
 def _start_pair(d: Path, lab: str, idx: list[int], seconds: int, tt_metal: Path) -> subprocess.Popen:
@@ -270,14 +332,17 @@ def run_links(
     sys_root: Path = Path("/sys"),
     find: Callable[[Path], dict] = discover,
     max_rounds: int | None = None,
+    cable_layouts: list[dict] | None = None,
 ) -> None:
-    """The pair test, then, when it failed or *link_fault* (a bus-bar step's link or CCL failure or hang) and *sweep_s* is
+    """With *cable_layouts*, the cable check, then the pair test, then, when it failed or *link_fault* (a bus-bar step's link or CCL failure or hang) and *sweep_s* is
     set, the sweep. *max_rounds* limits both tests to their first rounds (smoke). *reset* runs tt-smi -glx_reset with
     its rescan and recount: the chips still missing, or None where no reset can run (the sweep then runs without one);
     it raises SweepSkipped when the reset gate refused it. A *link_fault* sweeps even when the first discovery failed (a
     hang can leave the chips unreadable until that reset).
     """
     disc = _discover(phase, LINKS_PAIR, tt_metal, dry_run, find)
+    if disc is not None and cable_layouts and not dry_run:
+        phase.add(cable_check(disc, cable_layouts))
     failed = disc is not None and pair_test(
         phase, out, LINKS_PAIR, pair_s, disc, tt_metal, dry_run, sys_root, max_rounds=max_rounds
     )
