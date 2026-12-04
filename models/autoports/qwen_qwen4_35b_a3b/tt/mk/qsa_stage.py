@@ -74,7 +74,7 @@ N_SEM = 7
 # top-k round-1 histogram reducers (qsa_common.hpp QSA_RED_MODE): 0 off, 1 two dependent pulls, 2 one pull per reducer
 RED_MODE = int(os.environ.get("QSA_RED", "0"))
 # W4: selection straight to the attention cores + Q read before barrier 2 (qsa_common.hpp QSA_W4)
-W4 = int(os.environ.get("QSA_W4", "0"))
+W4 = int(os.environ.get("QSA_W4", "1"))
 W2 = int(os.environ.get("QSA_W2", "0"))  # attention exp of <= 3 chunks in one DST acquire (qsa_compute.hpp)
 SEM_NAMES = ("BAR", "REL", "NC", "BR", "OWN", "PART", "X")
 
