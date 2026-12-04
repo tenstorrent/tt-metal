@@ -749,7 +749,6 @@ class BlockTopKRouting:
             topology=ccl.topology,
             cluster_axis=self.sp_axis,
             barrier_semaphore=None,
-            num_workers_per_link=1,
         )
 
     def reduce(self, q: ttnn.Tensor, k: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor]:
