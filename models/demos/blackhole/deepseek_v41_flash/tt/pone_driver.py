@@ -112,12 +112,14 @@ def lane_max():
     return int(v) if v is not None and str(v).strip() else 1024
 
 
-def request_size(start, total, sizes):
+def request_size(start, total, sizes, image=False):
     """the ONE chunk size a request runs, end to end (P's slot state and KV slots are per size: d_p DS41PrefillRuntime.add_size): the smallest
     of ``sizes`` when the part P computes, total - start, is at most ``lane_max()``, else the largest. With one size: that size.
-    """
+    ``image`` (an image request, tail 12-04): always the largest. P's VisionP is the main model's (its selector, override buffers, warmed
+    programs and the chunk it checks, vision_p.VisionP.begin: n = the main model's chunk), so an image chunk on the lane kills the engine
+    (c9z g4k2 / g4l2 / g4kd [M]: "P_VIS: VisChunk [0, +1024) for the chunk [0, +5120)")."""
     sizes = sorted(int(s) for s in sizes)
-    if len(sizes) > 1 and int(total) - int(start) <= lane_max():
+    if len(sizes) > 1 and not image and int(total) - int(start) <= lane_max():
         return sizes[0]
     return sizes[-1]
 
@@ -518,6 +520,7 @@ class PPrefill:
         # first piece then skips the bind)
         self._prebound = {}
         self._rsize = {}  # (DSV41_PONE_LANE: user -> (request id, its ONE chunk size), set at its begin: request_size)
+        self._image_ok = None  # (whether backend.begin takes image=: _image_kw)
         self._begin_kw = None  # (pone wire hunk, VIEW_PREFIX: whether backend.begin takes keys=)
         self.released_at = {}  # (user -> monotonic time its request finished in DECODE: placement's hold rows)
         self._inflight = deque()
@@ -590,10 +593,21 @@ class PPrefill:
                 )
                 self.abort(u)
                 life = None
+            img = vis is not None and u in vis
             if life is not None and self._prebound.get(u) == rid and rid is not None and life.chunks == 0:
                 # (pone wire hunk, pre-bind: the bind ran at a decode step; a piece at the bound start (or above it: the prebind's lost hit,
                 # P computes from there) continues; one below it aborts and binds again)
-                if st < life.pos:
+                got_ = self._rsize.get(u)
+                if img and lane_on() and got_ is not None and got_[0] == rid and got_[1] != max(self.cap.sizes):
+                    # (tail 12-04: the prebind (a decode step) did not know it is an image request and bound it on the lane; image
+                    #  requests run at the main size: bound again)
+                    self.log(
+                        f"pone: prebound image request {rid} (user {u}) on the {got_[1]} lane: bound again at the main size"
+                    )
+                    self.stats["prebind_lost_image"] = self.stats.get("prebind_lost_image", 0) + 1
+                    self.abort(u)
+                    life = None
+                elif st < life.pos:
                     self.log(
                         f"pone: prebound request {rid} (user {u}) at {life.pos}, its first piece starts at {st}: bound again"
                     )
@@ -610,13 +624,15 @@ class PPrefill:
                 noc = (u in nocommit) if nocommit is not None else (vis is not None and u in vis)
                 self.lc.bind(u, rid, st, total, nocommit=noc)
                 try:
-                    got = self.backend.begin(u, rid, st, total, noc, **self._keys_kw(it.tokens, total))
+                    got = self.backend.begin(
+                        u, rid, st, total, noc, **self._keys_kw(it.tokens, total), **self._image_kw(img)
+                    )
                 except PBusy as e:
                     self._retry_later(u, rid, st, e)
                     out[u] = (0, None)
                     continue
                 h = st if got is None else int(got)
-                self._size_at(u, rid, h, total)
+                self._size_at(u, rid, h, total, image=img)
                 if h != st:  # A-10: the backend could not honour the start (a lost prefix hit)
                     if not 0 <= h < st:
                         self.abort(u)
@@ -633,11 +649,10 @@ class PPrefill:
                     self.lc.rebase(u, h)
                     self.stats["lost_starts"] = self.stats.get("lost_starts", 0) + 1
                     st = h
-            img = vis is not None and u in vis
             if not final:
                 self._check_zone_cut(u, rid, st, e, total)
             busy = False
-            for k_ch, ch in enumerate(plan_chunks(st, e, self._sizes_for(u, rid, st, total), total=total)):
+            for k_ch, ch in enumerate(plan_chunks(st, e, self._sizes_for(u, rid, st, total, image=img), total=total)):
                 self._throttle()
                 last = final and ch.hi == e
                 # (text: None; an image request: the chunk's VisChunk)
@@ -812,13 +827,14 @@ class PPrefill:
         self.stats["prebinds"] = self.stats.get("prebinds", 0) + 1
         return h
 
-    def _size_at(self, u, rid, h, total):
+    def _size_at(self, u, rid, h, total, image=False):
         """DSV41_PONE_LANE: the request's ONE chunk size from where the backend began it (h: its hit, or 0 when Phase A recomputes), the same
-        rule the backend applies at its begin (request_size), so every chunk the plan hands it has that size"""
+        rule the backend applies at its begin (request_size; ``image``: the main size, begin(image=True) tells the backend), so every chunk
+        the plan hands it has that size"""
         if lane_on():
-            self._rsize[int(u)] = (rid, request_size(h, total, self.cap.sizes))
+            self._rsize[int(u)] = (rid, request_size(h, total, self.cap.sizes, image=image))
 
-    def _sizes_for(self, u, rid, st, total):
+    def _sizes_for(self, u, rid, st, total, image=False):
         """the sizes plan_chunks may use for user u's piece: the lane's per-request size (one size end to end), else every legal size (as before:
         full chunks of the largest, the smallest that holds the rest)"""
         if not lane_on():
@@ -827,9 +843,26 @@ class PPrefill:
         if (
             got is None or got[0] != rid
         ):  # (no begin seen for this request here: the rule at the piece's start, as the backend's)
-            got = (rid, request_size(st, total, self.cap.sizes))
+            got = (rid, request_size(st, total, self.cap.sizes, image=image))
             self._rsize[int(u)] = got
         return (got[1],)
+
+    def _image_kw(self, image):
+        """{"image": True} for backend.begin of an image request when the backend (and the backend it wraps, ApcBackend.inner) takes it:
+        the backend then sizes the request at the main size as _size_at does (request_size(image=True)); else {} (text, or a backend
+        without the argument: one size, or a test stand-in)"""
+        if not image:
+            return {}
+        if self._image_ok is None:
+            import inspect
+
+            def takes(fn):
+                ps = inspect.signature(fn).parameters
+                return "image" in ps or any(q.kind == q.VAR_KEYWORD for q in ps.values())
+
+            inner = getattr(self.backend, "inner", None)
+            self._image_ok = takes(self.backend.begin) and (inner is None or takes(inner.begin))
+        return {"image": True} if self._image_ok else {}
 
     def preunpark(self, rid):
         """pone wire hunk (rr switch pre-bind, coordinator 12-04 ~06:40Z): a PARKED request's next P step bound one decode step early: the

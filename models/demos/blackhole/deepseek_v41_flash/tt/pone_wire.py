@@ -986,7 +986,7 @@ class PoneBackend:
         ok = getattr(self.store, "resume_ok", None)
         return bool(ok()) if callable(ok) else True
 
-    def begin(self, user, rid, start, total, nocommit, keys=None, src=None):
+    def begin(self, user, rid, start, total, nocommit, keys=None, src=None, image=False):
         u, start, total = int(user), int(start), int(total)
         if u in self.req:
             raise RuntimeError(f"pone wire: user {u} begins request {rid} while it holds request {self.req[u].rid}")
@@ -1011,7 +1011,8 @@ class PoneBackend:
             st0 = {k: v for k, v in getattr(self.store, "stats", {}).items() if str(k).startswith("host_ms_bind")}
         t_b = time.perf_counter()
         defer = h > 0 and os.environ.get("PONE_WIRE_DEFER_REBUILD", "0") == "1"
-        size = self._request_size(h, total)
+        # (an image request: the main size, P's VisionP is the main model's)
+        size = self._request_size(h, total, image=image)
         try:
             # (VIEW_PREFIX: a cold bind's bytes are its own; a hit's are the APC entry's creator's (src from ApcBackend), unknown -> None)
             self._bind_store(
@@ -1054,13 +1055,14 @@ class PoneBackend:
         self.stats["requests"] += 1
         return h
 
-    def _request_size(self, h, total):
-        """the request's ONE chunk size (the driver's plan uses the same rule from the same (h, total): pone_driver.request_size); the main
-        size without the lane"""
+    def _request_size(self, h, total, image=False):
+        """the request's ONE chunk size (the driver's plan uses the same rule from the same (h, total, image): pone_driver.request_size); the
+        main size without the lane, and for an image request (begin(image=True) from the driver: VisionP is the main model's)
+        """
         from models.demos.blackhole.deepseek_v41_flash.tt import pone_driver as PD
 
         if len(self.sizes) > 1 and PD.lane_on():
-            return PD.request_size(h, total, self.sizes)
+            return PD.request_size(h, total, self.sizes, image=image)
         return self.csize
 
     def _sized(self, size):
@@ -1152,6 +1154,12 @@ class PoneBackend:
         if vis is not None and getattr(self.p.runtime, "vision", None) is None:
             raise RuntimeError(
                 "pone wire: an image chunk, but P has no VisionP (P_VIS=1 + DSV41_VISION=1 install it at P's build)"
+            )
+        if vis is not None and rs != self.csize:
+            # (tail 12-04, c9z g4k2 [M]: VisionP is the main model's; an image request runs at the main size: begin(image=True))
+            raise RuntimeError(
+                f"pone wire: an image chunk [{lo}, {hi}) of request {r.rid} on the {rs} lane: image requests run at P's main size "
+                f"{self.csize} (the driver's begin(image=True))"
             )
         t0 = time.perf_counter()
         ids = self._ids(r, tokens)

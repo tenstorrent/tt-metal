@@ -1466,9 +1466,10 @@ def _deferring_store(st, pieces):
     st.plan = 0
     bind0, chunk0, finish0 = st.bind, st.chunk, st.finish
 
-    def bind(user, row, write_from, total, in_zone=False, tag=None, defer_rebuild=False):
+    def bind(user, row, write_from, total, in_zone=False, tag=None, defer_rebuild=False, size=None):
         st.binds.append(dict(write_from=int(write_from), defer_rebuild=bool(defer_rebuild)))
-        b = bind0(user, row, write_from, total, in_zone, tag)
+        kw = {} if size is None else {"size": size}  # (FakeLaneStore: per size)
+        b = bind0(user, row, write_from, total, in_zone, tag, **kw)
         if int(write_from) > 0:
             if defer_rebuild:
                 st.plan = pieces
@@ -2534,6 +2535,141 @@ def test_lane_chunk_of_another_size_refused(env, expect_error):
     with expect_error(ValueError, "geometry only"):
         be.chunk(2, t, 0, 700, CH, True, None, False)
     be.drop(2)
+
+
+class _MainVisionP:
+    """vision_p.VisionP's check at begin: P_VIS is installed on the MAIN model (VisionP.install: runtime.model, its chunk), and
+    adapter._run calls ``V.begin(vis, start)`` with no size, so n = the main model's chunk (vision_p.py VisionP.begin)
+    """
+
+    def __init__(self):
+        self.seen = []
+
+    def begin(self, vc, start, n=None):
+        n = int(n or CH)
+        if vc is not None:
+            assert vc.n == n and vc.start == int(
+                start
+            ), f"P_VIS: VisChunk [{vc.start}, +{vc.n}) for the chunk [{start}, +{n})"
+        self.seen.append((int(start), n))
+
+
+def _with_vision(p):
+    """P with VisionP installed: every prefill call with an image chunk goes through VisionP.begin first (as adapter._run does)"""
+    V = _MainVisionP()
+    p.runtime.vision = V
+    orig = p.runtime.prefill_chunk
+
+    def prefill(*a, **k):
+        if k.get("vis") is not None:
+            V.begin(k["vis"], k["actual_start"])
+        return orig(*a, **k)
+
+    p.runtime.prefill_chunk = prefill
+    return V
+
+
+def _serve_img(pp, u, rid, t, spans, start=0):
+    n = int(t.numel())
+    pp.chunk_vis = lambda seq, lo, size: _VC(lo, size, spans)
+    lo, out = start, None
+    while lo < n:
+        hi = min(lo + CH, n)
+        out = pp.run([(u, t, lo, hi)], {u: n}, {u: hi == n}, {u: rid}, {u: "seq"}, False)
+        lo = hi
+    return out
+
+
+def test_lane_image_chunk_reaches_visionp_at_the_main_size_only(env):
+    """the c9z failure (g4k2 / g4l2 / g4kd [M]): an image chunk planned on the 1024 lane reaches VisionP, which is the main model's:
+    "P_VIS: VisChunk [0, +1024) for the chunk [0, +5120)" (reproduced on the fake: P at the lane, a 1024 VisChunk)"""
+    env.setenv("DSV41_PONE_LANE", "1")
+    ft, m, p, st, tl, be = mk_lane()
+    _with_vision(p)
+    inp = ft.from_torch(torch.zeros(LANE), device=_MD())
+    with p.as_size(LANE):
+        msg = r"P_VIS: VisChunk \[0, \+1024\) for the chunk \[0, \+5120\)"
+        with pytest.raises(AssertionError, match=msg):  # allow-pytest.raises: --noconftest G0
+            p.runtime.prefill_chunk(inp, p.kv, slot_id=0, actual_start=0, actual_end=700, vis=_VC(0, LANE, [(10, 50)]))
+
+
+@pytest.mark.parametrize("n", [700, 1024, 9000])
+def test_lane_image_request_runs_the_main_size(env, n):
+    """tail 12-04 (coordinator: every image request killed the engine on c9z): with the lane on, an image request runs at P's main size end
+    to end, a short one the lane's rule would take (700, 1024) and a long one; the driver's plan (request_size(image=True)) and the wire
+    (begin(image=True)) agree, VisionP sees main-size chunks only; a text request of the same length still takes the lane
+    """
+    env.setenv("DSV41_PONE_LANE", "1")
+    ft, m, p, st, tl, be = mk_lane()
+    V = _with_vision(p)
+    pp = pp_lane(be)
+    u, t, spans = 2, toks(31, n), [(5, 120), (n - 200, n - 150)]
+    out = _serve_img(pp, u, "img", t, spans)
+    assert out[u][0] == 1000 + n % 997
+    calls = p.runtime.calls
+    assert calls and all(c["size"] == CH and c["vis"] is not None for c in calls), [(c["lo"], c["size"]) for c in calls]
+    assert [(c["lo"], c["hi"], c["last"]) for c in calls] == PT.zone_plan(n, CH)
+    assert V.seen and all(sz == CH for _, sz in V.seen)
+    assert ("size", u, CH) in st.log and be.last_size[u] == CH
+    # (a text request of the same length: the lane, as before)
+    k0 = len(calls)
+    serve(pp, 3, "txt", toks(32, n))
+    want = LANE if n <= 1024 else CH
+    assert all(c["size"] == want and c["vis"] is None for c in p.runtime.calls[k0:])
+
+
+def test_lane_image_request_size_rule(env):
+    S = (LANE, CH)
+    assert PD.request_size(0, 700, S) == LANE and PD.request_size(0, 700, S, image=True) == CH
+    assert PD.request_size(5120, 6000, S, image=True) == CH and PD.request_size(0, 300, (CH,), image=True) == CH
+
+
+def test_lane_wire_refuses_an_image_chunk_on_the_lane(env, expect_error):
+    """the wire's own check before P (instead of VisionP's assert deep in the adapter): a request begun without image=True on the lane that
+    then gets an image chunk is refused with the reason"""
+    env.setenv("DSV41_PONE_LANE", "1")
+    ft, m, p, st, tl, be = mk_lane()
+    _with_vision(p)
+    t = toks(33, 700)
+    be.begin(1, "x", 0, 700, True)
+    assert be.req[1].size == LANE
+    with expect_error(RuntimeError, "image requests run at P's main size"):
+        be.chunk(1, t, 0, 700, LANE, True, _VC(0, LANE, [(5, 50)]), False)
+    assert p.runtime.calls == []
+    be.drop(1)
+    be.begin(1, "y", 0, 700, True, image=True)
+    assert be.req[1].size == CH
+
+
+def test_lane_prebound_image_request_bound_again_at_the_main_size(env, monkeypatch):
+    """a prebind (a decode step) does not know the request has images: a resume it bound on the lane is aborted and bound again at the main
+    size by its first piece (prebind_lost_image), whose chunks then run at 5120"""
+    env.setenv("DSV41_PONE_LANE", "1")
+    monkeypatch.setenv("PONE_WIRE_RESUME", "1")
+    monkeypatch.setenv("PONE_WIRE_DEFER_REBUILD", "1")
+    monkeypatch.setenv("PONE_TAIL_RESUME_B", "1")
+    n, h = CH + 700, CH
+    ft, m, p, st, tl, be = mk_lane()
+    _deferring_store(st, pieces=2)
+    V = _with_vision(p)
+    p.seed_history = lambda slot, tokens, h_, *a: None
+    p.carry_restored = lambda store, slot, part, h_, layers, rows=None: None
+    orig_begin = be.begin
+
+    # (ApcBackend's begin restores a hit's carries, part B too: the zone at the resume)
+    def begin(u, rid, start, total, noc, **kw):
+        got = orig_begin(u, rid, start, total, noc, **kw)
+        if start > 0:
+            be.carry_restored(u, "B", start, list(range(20, 40)))
+        return got
+
+    be.begin = begin
+    pp = pp_lane(be)
+    t = toks(34, n)
+    assert pp.prebind(1, "a", h, n, tokens=t) == h and pp._rsize[1] == ("a", LANE) and be.req[1].size == LANE
+    _serve_img(pp, 1, "a", t, [(h + 10, h + 90)], start=h)
+    assert pp.stats["prebind_lost_image"] == 1 and pp.stats.get("prebind_used", 0) == 0
+    assert p.runtime.calls and all(c["size"] == CH for c in p.runtime.calls) and all(sz == CH for _, sz in V.seen)
 
 
 def test_lane_warm_and_park(env):
