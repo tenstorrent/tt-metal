@@ -91,7 +91,7 @@ FORCE_INLINE bool drain() {
 constexpr uint32_t most_slots_to_send = [] {
     uint32_t most = 1;
     for (size_t ch = 0; ch < NUM_SENDER_CHANNELS; ch++) {
-        if (enable_deadlock_avoidance && sender_channel_is_traffic_injection_channel_all_[ch]) {
+        if (enable_deadlock_avoidance && sender_channel_is_traffic_injection_channel[ch]) {
             most = BUBBLE_FLOW_CONTROL_INJECTION_SENDER_CHANNEL_MIN_FREE_SLOTS;
         }
     }
