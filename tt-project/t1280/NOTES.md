@@ -190,13 +190,18 @@ clip (LCM small pass, Euler full pass) is not rendered: it would need a code cha
 
 1. Wait on `bash tt-project/t1280/vbwait1280.sh <epoch>` (exit 0: all 40 clips scored, or the three list jobs
    ended: rc files `state/runs/4673/vb-s-ex4.rc`, `state/runs/4673/post-ex2.rc`, `state/runs/4667/vb8p3.rc`, or
-   the 2 h progress mark of o379). Only the mark passed: `progress:` note and `ttp obligation progress o379` with
-   the probe's line, wait again with the mark moved by 110 minutes.
+   the 2 h progress mark of o379). Only the mark passed (the probe without an argument exits 1):
+   `bash tt-project/t1280/mark1280.sh` sends the `progress:` note, records `ttp obligation progress o379` with
+   the probe's line and prints the next mark's epoch (110 minutes on); wait again on that epoch, light wake.
+   Run 4673's hand-off (19:00 PST 12-03) waits this way with the mark at 20:40 PST (epoch 1796359200); its
+   message already has both scenes' rows (ex4 MISS, ex2 MISS) and says it is interim in the VBench rows only.
 2. All scored or lists ended: `fasth3-cpu python_env/bin/python -I tt-project/t1280/ks1280.py table`, then `page`
    (E11 is read from the logs under `euler/rows/vb/`); read the E11 lines of both scenes in `TABLE-EULER.txt`.
    E11 cannot turn a MISS into a pass: the verdicts stand.
 3. The pair's VBench row: write `web-8plus3/rows/vbench.txt` (LCM | Euler per cell and model, a miss reported) from
    the VB lines under `web-8plus3/rows/vb/`, then `k8p3.py table` and `page` through `fasth3-cpu`.
 4. Final hand-off: `state/runs/<run>/mkresult.py` of run 4673 is the template (copy it to the new run folder):
-   first 12 lines PAIR-V, PAIR-K, PAIR-H, PAIR-C, PAIR-N; then V, S, F, D, T, B (with the VBench rows), W, N, J, P, X.
+   first 12 lines PAIR-V, PAIR-K, the arm S key line V, PAIR-H, PAIR-C, PAIR-N; then V, S, F, D, T, B (with the
+   VBench rows), W, N, J, P, X. Its first line says it is the task's final result (coordinator, 18:50 PST 12-03);
+   drop the 'interim' line and the 'Only the VBench rows are open' words, set status done, no retry_when.
    `tp-commit` NOTES.md; `tp-commit --check` clean; `ttp obligation receipt o379`.
