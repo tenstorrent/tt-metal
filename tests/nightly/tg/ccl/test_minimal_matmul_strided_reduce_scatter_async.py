@@ -924,10 +924,11 @@ def test_minimal_matmul_strided_reduce_scatter_moved_buffers_on_cache_hit(
     mesh_device, cluster_axis, mm_window_blocks, rows, topology
 ):
     """Program-cache hits of the fused op (with the addcmul and a caller-owned RS output) whose tensors and counter
-    arrays sit at new addresses with new contents. A hit rewrites only the bindings and counter slots that changed since
-    the last call, so the calls move everything (A -> B), move it back (B -> A, where a stale record would skip the
-    rewrite), move one tensor at a time, and finally run on reallocated tensors. Each output must match torch and, byte
-    for byte, a fresh-cache run of the same inputs. Every call runs one program merged over the ring's devices.
+    arrays sit at new addresses with new contents. A hit rewrites every tensor address and the counter slots that
+    changed since the last call, so the calls move everything (A -> B), move it back (B -> A, where a stale counter
+    record would skip the rewrite), move one tensor at a time, and finally run on reallocated tensors. Each output must
+    match torch and, byte for byte, a fresh-cache run of the same inputs. Every call runs one program merged over the
+    ring's devices.
     rows_free: an explicit worker count keeps the rows out of the key, so sets D and E (640 rows) hit the entry built
     at 512 rows, alternating with A (D -> A -> E -> D), and the reallocated set has 640 rows.
     fixed_rows: dispatch retargets the recorded slots in place, so the hits then go on around a trace capture + replay
