@@ -77,6 +77,9 @@ FAST_SUBLAYERS = os.environ.get("MAGI2_FAST_SUBLAYERS", "1") != "0"
 # 0.143 / 0.225)
 PRESK_CORES = int(os.environ.get("MAGI2_A42_SKCORES", "29"))
 FUSED_QK = os.environ.get("MAGI2_FUSED_QK", "0") == "1"  # fused q / k norm + RoPE: fewer ops, not lossless
+# a55: the CFG pair's input rows as one row-major upload tilized on device, its output untilized on device before the
+# host read (PreviewSequencePair.rows / to_host): less host work at the step's ends, bit-identical
+PAIR_IO = {"on": os.environ.get("MAGI2_PAIR_IO", "0") == "1"}
 # Ring attention program config "<q chunk>,<k chunk>[,<min_blocked_pack_tiles>[,<worker grid width>]]" (a34; unset:
 # 128,256, op default pack (0 = default), full width). Lossless: online-softmax order only. Pass A/B name for the same
 # config: sdpa_q<q>k<k>[p<pack>][w<width>].
@@ -2767,10 +2770,21 @@ class PreviewSequencePair:
         self.n = first.n + second.n
 
     def rows(self, xs: list[torch.Tensor]) -> ttnn.Tensor:
+        if PAIR_IO["on"]:
+            # a55: both sequences' rows in device order on the host, one row-major fp32 upload, tilized on device
+            # (instead of two host-tilized uploads and a device concat); the same values bit for bit
+            sp = self.layout.sp
+            parts = [s.pad(x.float()).view(sp, r, -1) for s, x, r in zip(self.seqs, xs, self.local)]
+            host = torch.cat(parts, dim=1).reshape(1, 1, sp * sum(self.local), -1).contiguous()
+            rm = tensor.from_torch(host, device=self.layout.mesh_device, dtype=ttnn.float32,
+                                   layout=ttnn.ROW_MAJOR_LAYOUT, mesh_axes=[None, None, self.layout.sp_axis, None])
+            return ttnn.to_layout(rm, ttnn.TILE_LAYOUT)
         return ttnn.concat([s.rows(x) for s, x in zip(self.seqs, xs)], dim=2)
 
     def to_host(self, x: ttnn.Tensor) -> list[torch.Tensor]:
         sp, (r0, r1) = self.layout.sp, self.local
+        if PAIR_IO["on"]:  # a55: untilize on device, the host reads row-major
+            x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
         t = self.layout.rows_to_torch(x).float().view(sp, r0 + r1, -1)
         return [t[:, :r0].reshape(sp * r0, -1)[: self.seqs[0].n], t[:, r0:].reshape(sp * r1, -1)[: self.seqs[1].n]]
 

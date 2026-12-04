@@ -78,11 +78,23 @@ def test_step_phases(mesh_device):
         res["sum_ms"] = round(sum(v for k, v in res.items() if k != "block_ms"), 2)
         return res
 
+    from models.tt_dit.models.transformers.magi2 import transformer_magi2 as tm
+
     first = step()
-    steps = [round(step(), 4) for _ in range(3)]
-    ph = [phases() for _ in range(3)]
-    steps += [round(step(), 4) for _ in range(2)]
-    out = {"first_s": first, "step_s": steps, "phases": ph}
+    out = {"first_s": first}
+    ref = None
+    for tag, on in (("off", False), ("on", True), ("off2", False), ("on2", True)):
+        tm.PAIR_IO["on"] = on
+        step()  # warm (on: new programs)
+        res = model.forward_cfg(pair, pair_rows, tv, ta, 500.0)
+        if ref is None:
+            ref = res
+        diff = [float((a - b).abs().max()) for o1, o2 in zip(ref, res) for a, b in zip(o1, o2)]
+        steps = [round(step(), 4) for _ in range(3)]
+        ph = [phases() for _ in range(2)]
+        out[tag] = {"step_s": steps, "max_diff_vs_off": diff, "phases": ph}
+        logger.info(f"A55 {tag} {json.dumps(out[tag])}")
+    tm.PAIR_IO["on"] = False
     logger.info(f"A55 STEP PHASES {json.dumps(out)}")
     out_dir = os.environ.get("MAGI2_OUTPUT", "magi2_output")
     os.makedirs(out_dir, exist_ok=True)
