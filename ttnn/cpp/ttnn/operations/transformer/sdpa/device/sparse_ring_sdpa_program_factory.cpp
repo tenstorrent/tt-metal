@@ -330,7 +330,8 @@ BalanceConfig make_balance_config(const SparseRingSDPAParams& args, const Sparse
     if (!core.has_value() || c.units >= (1u << 15) || c.q_blocks > sparse_balance::kMaxUnitsPerHead ||
         max_q > sparse_balance::kMaxCoreUnits || c.cost_words * sizeof(uint32_t) + 63 > plan_page_bytes ||
         split.max_bins() > sparse_balance::kMaxBins ||
-        sparse_balance::local_scratch_bytes(c.q_blocks, split.max_bins()) > sparse_balance::kMaxLocalScratchBytes) {
+        (sparse_balance::local_scratch_bytes(c.q_blocks, split.max_bins()) > sparse_balance::kMaxLocalScratchBytes &&
+         !sparse_ring_balance_l1())) {
         log_info(
             tt::LogOp,
             "SparseRingSDPA balance off: core {} units {} q_blocks {} max_q {} cost_words {} bins {}",
@@ -343,10 +344,13 @@ BalanceConfig make_balance_config(const SparseRingSDPAParams& args, const Sparse
         return c;
     }
     constexpr uint32_t kMaxScratchBytes = 512 * 1024;  // the balance core's L1 holds the cost pages and the plan
+    // a66: the kernel's LocalScratch after the layout in L1 when it exceeds the local-memory budget (64-byte aligned)
+    const uint32_t local_bytes = sparse_balance::local_scratch_bytes(c.q_blocks, split.max_bins());
+    const uint32_t l1_local = local_bytes > sparse_balance::kMaxLocalScratchBytes ? (local_bytes + 63) / 64 * 64 + 64 : 0;
     const auto scratch = [&](uint32_t devices) {
         return sparse_balance::Scratch(devices, c.cores, c.cost_words, c.q_blocks, c.swappable, c.units).words *
                    sizeof(uint32_t) +
-               64;
+               64 + l1_local;
     };
     c.core = *core;
     c.on = scratch(1) <= kMaxScratchBytes;

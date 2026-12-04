@@ -1417,7 +1417,7 @@ def _refiner_state():
 
     saved = [(d, dict(d)) for d in (rm.RF, rr.IO, lm.MM_BIG_CFG, lm.MMRS, om.GATHER_BUFFERS, om.SIDE_CFG)]
     env = {k: os.environ.get(k) for k in ("MAGI2_RF_TIMING", "TT_SPARSE_RING_KV_CHAINS", "TT_SPARSE_RING_GQA_SHARE",
-                                         "TT_SPARSE_RING_SIDE_REMOTE")}
+                                         "TT_SPARSE_RING_SIDE_REMOTE", "TT_SPARSE_RING_BALANCE_L1")}
 
     def restore():
         for d, v in saved:
@@ -1468,6 +1468,7 @@ def _refiner_switch(cfg: str, model=None) -> None:
     rm.RF["gexp"] = "gexp" in toks  # a66: compact gate + gate multiply with the per-head broadcast in its reader
     rm.RF["swfuse"] = "swfuse" in toks  # a66: up/gate linear + swiglu7 in one minimal_matmul
     rm.RF["srem"] = "srem" in toks  # a66: cross-device load balancing with side queries
+    rm.RF["bal"] = "bal" in toks  # a66: load balancing with the balance scratch in L1 (on at full size)
     from models.tt_dit.models.transformers.magi2 import ops_magi2 as om
 
     om.GATHER_BUFFERS["own"] = "sharedbuf" not in toks
@@ -1709,6 +1710,7 @@ def test_refiner_attn_bench(mesh_device):
         os.environ["TT_SPARSE_RING_KV_CHAINS"] = var.get("ch", "1")  # a45 op switch (keyed in the program hash)
         os.environ["TT_SPARSE_RING_GQA_SHARE"] = var.get("sh", "0")  # a51: GQA K/V sharing (with kvh < h)
         os.environ["TT_SPARSE_RING_SIDE_REMOTE"] = var.get("srem", "0")  # a66: cross-device balancing with side
+        os.environ["TT_SPARSE_RING_BALANCE_L1"] = var.get("bal", "0")  # a66: balancing on at full size
         try:
             routing = rows.upload(mesh_device, h, lay.sp_axis)
             pc, comp, off = sdpa_setup(mesh_device, q_chunk=bs, k_chunk=kc, reserve="column", worker=(gx, gy))

@@ -138,11 +138,15 @@ RF["swfuse"] = os.environ.get("MAGI2_RF_SWFUSE", _d) == "1"
 # the sequence shards at the ends of the T axis have 3-4 neighbour slices of work instead of 5: per-call device times
 # 30 / 37 / 43-46 ms, so every layer waits ~7 ms for the busiest shard). Opt-in until measured.
 RF["srem"] = os.environ.get("MAGI2_RF_SREM", "0") == "1"
+# a66 "bal": sparse_ring_sdpa's load balancing at all at full size (it was off: 513 Q blocks per head overflow the
+# balance kernel's local-memory scratch; TT_SPARSE_RING_BALANCE_L1 puts it in L1). Opt-in until measured.
+RF["bal"] = os.environ.get("MAGI2_RF_BAL", "0") == "1"
 
 
 def _set_chains() -> None:
     os.environ["TT_SPARSE_RING_KV_CHAINS"] = "0" if RF["nochain"] else "1"
     os.environ["TT_SPARSE_RING_SIDE_REMOTE"] = "1" if RF.get("srem") else "0"
+    os.environ["TT_SPARSE_RING_BALANCE_L1"] = "1" if RF.get("bal") else "0"
     os.environ["TT_SPARSE_RING_GQA_SHARE"] = "1" if RF.get("share") and RF.get("gqa") else "0"
 
 

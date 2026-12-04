@@ -41,6 +41,14 @@ inline bool sparse_ring_side_remote() {
     return e != nullptr && e[0] == '1';
 }
 
+// a66: load balancing also when the balance kernel's local scratch exceeds its 8 KB local-memory budget (the refiner
+// at full size: 513 Q blocks per head need ~4.6 KB > 3 KB): the scratch then lives in the balance core's L1 (slower
+// uncached loads, once per call). TT_SPARSE_RING_BALANCE_L1=1, default off; keyed in the program hash.
+inline bool sparse_ring_balance_l1() {
+    const char* e = std::getenv("TT_SPARSE_RING_BALANCE_L1");
+    return e != nullptr && e[0] == '1';
+}
+
 namespace detail {
 
 struct SparseRingSDPADescriptorAdapterOperation {
