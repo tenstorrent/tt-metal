@@ -798,6 +798,18 @@ Result conv2d_DRAM(
         kernel_size[1],
         stride[0],
         stride[1]);
+    // With folding left on auto, a conv whose stride equals its kernel folds
+    // only at input sizes that divide by the stride, so it is rejected here
+    // for every size instead of only at those.
+    const bool auto_folds_at_some_sizes = !conv_config.enable_kernel_stride_folding.has_value() &&
+                                          stride == kernel_size && (stride[0] > 1 || stride[1] > 1) &&
+                                          dilation[0] == 1 && dilation[1] == 1;
+    TT_FATAL(
+        !fixed_slices || !auto_folds_at_some_sizes,
+        "Conv2D fixed 2D DRAM slices need enable_kernel_stride_folding=False for a conv whose stride equals its "
+        "kernel ({}x{})",
+        kernel_size[0],
+        kernel_size[1]);
     const auto unfolded_stride = stride;
 
     // Fold the input tensor if required - this may update mm_conv after folding
