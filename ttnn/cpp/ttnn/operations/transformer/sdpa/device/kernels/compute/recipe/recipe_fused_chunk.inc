@@ -53,6 +53,8 @@ static SDPA_FUSED_CHUNK_ATTR void sdpa_fused_chunk(
     constexpr bool tail = Sq_chunk_t % H != 0;
     constexpr uint32_t G = Sq_chunk_t / H + (tail ? 1 : 0);
     constexpr uint32_t dst_size = compute_kernel_lib::DEST_AUTO_LIMIT;
+    // A group's QK and PV subblocks fill at most the DEST (the host caps the widths: recipe_subblock_width_cap).
+    static_assert(H * sbw <= dst_size && H * pv_w <= dst_size, "fused chunk subblocks must fit the DEST");
     constexpr uint32_t neg_unit_cb = kFusedNegUnitCb;
     constexpr uint32_t lsum_cb = kRefMaxChunkSumCb;  // tile-shaped sums of a redone group
     constexpr uint32_t psum_cb = kFusedSumCb;
@@ -685,9 +687,10 @@ static SDPA_FUSED_CHUNK_ATTR void sdpa_fused_chunk(
             configure_single_tile_pack(cur.sum);
             pack_tile<true>(0, cur.sum, r);
             tile_regs_release();
-            // O = O * c + PV, two head-dim tiles at a time
-            for (uint32_t j = 0; j < vDHt; j += 2) {
-                const bool pair = j + 1 < vDHt;
+            // O = O * c + PV holds O tiles, as many PV tiles and the correction: two head-dim tiles per pass on the
+            // 16-bit DEST, one on a 32-bit DEST (a namespace-scope constant: the lambda captures nothing new).
+            for (uint32_t j = 0; j < vDHt; j += compute_kernel_lib::DEST_AUTO_LIMIT >= 5 ? 2 : 1) {
+                const bool pair = compute_kernel_lib::DEST_AUTO_LIMIT >= 5 && j + 1 < vDHt;
                 tile_regs_acquire();
                 set_srca(out_cb);
                 copy_init(out_cb);

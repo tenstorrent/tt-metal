@@ -122,12 +122,23 @@ bool recipe_fused_cb(const CBDescriptor& cb) {
 
 uint32_t recipe_subblock_width(uint32_t tiles) { return tiles % 4 == 0 ? 4 : tiles % 2 == 0 ? 2 : 1; }
 
+uint32_t recipe_subblock_width_cap(const PrecisionPolicy& policy) {
+    // A subblock spans the group's rows: one for the FP32-state recipes, a row pair for the BF16-state ones.
+    return recipe_dest_tiles(policy) / (policy.fp32_destination ? 1 : 2);
+}
+
 uint32_t recipe_qk_subblock_width(uint32_t k_tiles, const PrecisionPolicy& policy) {
     // Two-wide subblocks cost STANDARD 15-24% at K chunks of 2 mod 4 tiles (BH Galaxy ring MLA, Q160/K192 and K320 vs
     // K256: each subblock carries a fixed DEST handoff and pack setup), so STANDARD runs four-wide subblocks there and
     // ends each row with one two-wide subblock. FAST keeps the dividing width: four-wide ragged rows made it slower
     // (WH dense D64 S4096 1.40 -> 1.48 ms, H3 BFP8 13.45 -> 13.98 ms, with the blocking picking those K chunks).
-    return policy.selection.recipe == Recipe::B && k_tiles > 4 && k_tiles % 4 == 2 ? 4 : recipe_subblock_width(k_tiles);
+    const uint32_t width =
+        policy.selection.recipe == Recipe::B && k_tiles > 4 && k_tiles % 4 == 2 ? 4 : recipe_subblock_width(k_tiles);
+    return std::min(width, recipe_subblock_width_cap(policy));
+}
+
+uint32_t recipe_pv_subblock_width(uint32_t vd_tiles, const PrecisionPolicy& policy) {
+    return std::min(recipe_subblock_width(vd_tiles), recipe_subblock_width_cap(policy));
 }
 
 std::optional<KernelBuildOptLevel> recipe_opt_level(KernelBuildOptLevel level) {
@@ -267,7 +278,7 @@ ProgramDescriptor recipe_compute_program(
     add_cb(16, (fp32 ? 2 : 4) * vd, q_bytes, q_format);
     ComputeConfigDescriptor compute_config{
         .math_fidelity = policy.pv_fidelity,
-        .fp32_dest_acc_en = fp32,
+        .fp32_dest_acc_en = recipe_fp32_dest(policy),
         .dst_full_sync_en = false,
         .math_approx_mode = true};
     if (fp32) {
@@ -313,7 +324,7 @@ ProgramDescriptor recipe_compute_program(
              {"recipe_k_primary_rows", 0},
              {"recipe_k_joint_rows", 0},
              {"recipe_qk_w", recipe_qk_subblock_width(k_tiles, policy)},
-             {"recipe_pv_w", recipe_subblock_width(vd)},
+             {"recipe_pv_w", recipe_pv_subblock_width(vd, policy)},
              {"recipe_pv_fold", policy.pv_fold_tiles}},
         .defines =
             {{"EXP_APPROX_MODE", "1"},
