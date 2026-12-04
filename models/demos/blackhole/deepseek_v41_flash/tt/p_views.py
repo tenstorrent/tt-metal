@@ -103,6 +103,15 @@ def rebuild_trace_on() -> bool:
     return os.environ.get("PONE_STORE_REBUILD_TRACE", "0") == "1"
 
 
+def rebuild_capture_on() -> bool:
+    """PONE_STORE_REBUILD_CAPTURE (default 1): lever 1's pieces are captured as traces. 0: the same pieces run EAGERLY on the same
+    persistent tables (identical ops a piece; what a replay would do): the simulated Galaxy (mock) cannot capture a trace
+    (g0m_rbtime_trace 03:28Z: segfault in the capture), so its runs build every program this way."""
+    import os
+
+    return os.environ.get("PONE_STORE_REBUILD_CAPTURE", "1") == "1"
+
+
 def rebuild_pieces(largest: int) -> list:
     """PONE_STORE_REBUILD_PIECES (rows, ascending; default "8192,<largest>"): the staging sizes rebuild_all chooses from (one program
     set each, warmed)."""
@@ -648,10 +657,11 @@ class KVCache:
         ttnn.copy_host_to_device_tensor(st._host(runs_table([]), dims=(None, None)), tr["runs"])
         self._tr = tr
         self._tr_body()  # (eager: every program of the piece built; SKIP ids, no runs: nothing written to the views)
-        tid = ttnn.begin_trace_capture(st.md, cq_id=0)
-        self._tr_body()
-        ttnn.end_trace_capture(st.md, tid, cq_id=0)
-        tr["tid"] = tid
+        if rebuild_capture_on():
+            tid = ttnn.begin_trace_capture(st.md, cq_id=0)
+            self._tr_body()
+            ttnn.end_trace_capture(st.md, tid, cq_id=0)
+            tr["tid"] = tid
 
     def _tr_body(self):
         from models.demos.blackhole.deepseek_v41_flash.tt.p_store import copy_runs
@@ -674,33 +684,43 @@ class KVCache:
 
         ttnn, st, tr = self.ttnn, self.store, self._tr
         b = st._bound()
-        R, P = int(st.rows), tr["P"]
-        todo = []
+        P = tr["P"]
+        ids_all, runs_all = self._plan_pieces(h, start, P, b.row)
+        pieces = 0
+        for per, runs in zip(ids_all, runs_all):
+            ttnn.copy_host_to_device_tensor(st._host_rep(per.reshape(1, -1)), tr["ids"])
+            ttnn.copy_host_to_device_tensor(st._host_rep(runs_table(runs, RUNS_MAX)), tr["runs"])
+            if "tid" in tr:
+                ttnn.execute_trace(st.md, tr["tid"], cq_id=0, blocking=False)
+            else:  # (PONE_STORE_REBUILD_CAPTURE=0: the piece's ops eagerly, on the same tables)
+                self._tr_body()
+            pieces += 1
+            yield pieces
+
+    def _plan_pieces(self, h, start, P, mrow):
+        """every piece of a traced rebuild at once (vectorized; option 1, coordinator 12-04): the sources' entries [start / r, h / r)
+        concatenated in source order and cut every P rows (<= 4 sources: never RUNS_MAX runs a piece) -> (ids [pieces, P] int32, SKIP
+        past the last entry; runs a piece [(k, mrow P + offset, e0, n)]): the same pieces as the eager packing"""
+        st = self.store
+        segs, off = [], 0
         for k, L in enumerate(sorted(self.buf)):
             r = SRC_RATIO[L]
             E, s = int(h) // r, int(start) // r
             assert E <= self.E[L] and s * r == int(start), (L, h, start, self.E[L])
             if E > s:
-                todo.append([k, s, E, view_rows(st._pages, L, E, E)])
-        pieces = 0
-        while todo:
-            per = torch.full((P,), SKIP, dtype=torch.long)
-            runs, used = [], 0
-            while todo and used < P and len(runs) < RUNS_MAX:
-                k, e0, E, rows = todo[0]
-                n = min(E - e0, P - used)
-                per[used : used + n] = rows[e0 : e0 + n]
-                runs.append((k, b.row * P + used, e0, n))
-                used += n
-                if e0 + n == E:
-                    todo.pop(0)
-                else:
-                    todo[0][1] = e0 + n
-            ttnn.copy_host_to_device_tensor(st._host(mesh_rows_ids(per, R, b.row), dims=(0, None)), tr["ids"])
-            ttnn.copy_host_to_device_tensor(st._host(runs_table(runs), dims=(None, None)), tr["runs"])
-            ttnn.execute_trace(st.md, tr["tid"], cq_id=0, blocking=False)
-            pieces += 1
-            yield pieces
+                segs.append((k, s, off, E - s, view_rows(st._pages, L, E, E)[s:E]))
+                off += E - s
+        if not off:
+            return torch.empty(0, P, dtype=torch.int32), []
+        n_p = -(-off // P)
+        ids = torch.full((n_p * P,), SKIP, dtype=torch.int32)
+        ids[:off] = torch.cat([g[4] for g in segs]).to(torch.int32)
+        runs_all = [[] for _ in range(n_p)]
+        for k, s, o, n, _ in segs:  # (source k's entries at flat offsets [o, o + n): a run in every piece it touches)
+            for p_ in range(o // P, (o + n - 1) // P + 1):
+                a, z = max(o, p_ * P), min(o + n, (p_ + 1) * P)
+                runs_all[p_].append((k, int(mrow) * P + a - p_ * P, s + a - o, z - a))
+        return ids.reshape(n_p, P), runs_all
 
     def free_trace(self):
         if self._tr is None:
@@ -1224,14 +1244,13 @@ class BlockKeyCache:
                 )
                 z = torch.zeros(self.sp, K * (P // self.sp), dtype=torch.long)
                 ttnn.copy_host_to_device_tensor(st._host(z, dims=(0, None)), tr["sel"])
-                outs = self._tr_body(
-                    tr
-                )  # (eager: every program built; SKIP pages / pages ids: nothing written to the caches)
-                st._free(outs, keep=())
-                tid = ttnn.begin_trace_capture(st.md, cq_id=0)
-                tr["keep"] = self._tr_body(tr)
-                ttnn.end_trace_capture(st.md, tid, cq_id=0)
-                tr["tid"] = tid
+                # (eager: every program built; SKIP pages / page ids: nothing written to the caches)
+                st._free(self._tr_body(tr), keep=())
+                if rebuild_capture_on():
+                    tid = ttnn.begin_trace_capture(st.md, cq_id=0)
+                    tr["keep"] = self._tr_body(tr)
+                    ttnn.end_trace_capture(st.md, tid, cq_id=0)
+                    tr["tid"] = tid
                 self._trs[Ls] = tr
 
     def _tr_body(self, tr):
@@ -1281,14 +1300,44 @@ class BlockKeyCache:
             if sk not in self._sel_host:
                 self._sel_host[sk] = self._sel_multi(r, P, K, mrow)
             ttnn.copy_host_to_device_tensor(st._host(self._sel_host[sk], dims=(0, None)), tr["sel"])
-            for c0 in range(s, E, P):
-                ttnn.copy_host_to_device_tensor(
-                    st._host(self._pids_host(Ls, u, c0, P, mrow), dims=(0, None)), tr["pids"]
-                )
-                ttnn.copy_host_to_device_tensor(st._host(self._cid_host(Ls, c0, P), dims=(None, None)), tr["cid"])
-                ttnn.execute_trace(st.md, tr["tid"], cq_id=0, blocking=False)
+            pids_all, cid_all = self._plan_key_pieces(Ls, u, s, E, P)
+            for pids, cid in zip(pids_all, cid_all):
+                ttnn.copy_host_to_device_tensor(st._host_rep(pids.reshape(1, -1)), tr["pids"])
+                ttnn.copy_host_to_device_tensor(st._host_rep(cid.reshape(1, -1)), tr["cid"])
+                if "tid" in tr:
+                    ttnn.execute_trace(st.md, tr["tid"], cq_id=0, blocking=False)
+                else:  # (PONE_STORE_REBUILD_CAPTURE=0: the piece's ops eagerly; their outputs freed)
+                    st._free(self._tr_body(tr), keep=())
                 pieces += 1
                 yield pieces
+
+    def _plan_key_pieces(self, Ls, u, s, E, P):
+        """every group piece of a traced rebuild at once (vectorized; option 1): -> (pids [pieces, K npg] int32: the slab pages of local
+        user u's slots of each piece (the same on every mesh row: only the user's row's result is selected), SKIP past its slots;
+        cid [pieces, HDR + 2 K n_out] int32: copy_multi's tables) = _pids_host / _cid_host of every piece"""
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_store import HDR
+
+        st = self.store
+        cols, R, K = int(st.cols), int(st.rows), len(Ls)
+        NL = int(st.owners[Ls[0]].k_cache.shape[2])
+        nt = P // cols // 32
+        n_out = P // R // 32 * TILES_W
+        c0 = torch.arange(int(s), int(E), int(P))
+        t0 = (int(u) * NL + c0 // cols) // 32
+        ntv = torch.clamp(NL // 32 - (c0 // cols) // 32, min=0, max=nt)
+        tr_ = torch.arange(nt)
+        pv = ((t0[:, None] + tr_[None, :])[:, :, None] * TILES_W + torch.arange(TILES_W)[None, None, :]).reshape(
+            len(c0), -1
+        )
+        pv = torch.where(
+            (tr_[None, :, None] < ntv[:, None, None]).expand(-1, -1, TILES_W).reshape(len(c0), -1), pv, SKIP
+        )
+        pids = pv.repeat(1, K).to(torch.int32)
+        dst = (c0 // R)[:, None] // 32 * TILES_W + torch.arange(n_out)[None, :]
+        dst = torch.where(dst < self.crows[Ls[0]] // 32 * TILES_W, dst, SKIP)
+        sids = torch.arange(K * n_out).expand(len(c0), -1)
+        cid = torch.cat([torch.zeros(len(c0), HDR, dtype=torch.long), sids, dst.repeat(1, K)], dim=1).to(torch.int32)
+        return pids, cid
 
     def free_trace(self):
         st = self.store

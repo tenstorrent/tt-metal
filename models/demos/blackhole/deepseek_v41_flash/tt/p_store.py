@@ -622,6 +622,18 @@ class PagedPStore(Store):
             mesh_mapper=ttnn.ShardTensor2dMesh(self.md, dims=dims, mesh_shape=(self.rows, self.cols)),
         )
 
+    def _host_rep(self, ids):
+        """the same ids on every chip (a host tensor replicated to the mesh): lever 1's per-piece tables, where only the user's mesh
+        row's result is ever copied (the other rows' gathers read valid rows of their own pool / slabs and are dropped)
+        """
+        ttnn = self.ttnn
+        return ttnn.from_torch(
+            ids.to(torch.int32),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(self.md),
+        )
+
     def _upload(self, ids, dims):
         ttnn = self.ttnn
         return ttnn.to_device(self._host(ids, dims), self.md, memory_config=ttnn.DRAM_MEMORY_CONFIG)

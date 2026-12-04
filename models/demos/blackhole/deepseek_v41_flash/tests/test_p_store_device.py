@@ -110,6 +110,10 @@ def _params():
         p["l1_small_size"] = int(os.environ["PSTORE_L1_SMALL"])
     if TRACE:  # (the stand-in for rel7's traces)
         p["trace_region_size"] = max(int(p.get("trace_region_size", 0) or 0), 16 << 20)
+    if (
+        os.environ.get("PONE_STORE_REBUILD_TRACE", "0") == "1"
+    ):  # (lever 1's captured rebuild pieces; the specs reserve no region)
+        p["trace_region_size"] = max(int(p.get("trace_region_size", 0) or 0), 64 << 20)
     if TRACED_LAT:  # (a P chunk's trace: P.21 used 400 MiB a device)
         p["trace_region_size"] = max(
             int(p.get("trace_region_size", 0) or 0), int(os.environ.get("PSTORE_TRACE_REGION", str(400 << 20)))
@@ -554,6 +558,11 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     from models.demos.deepseek_v41_flash_d_p.tt.model import TtDS41Model
     from models.demos.deepseek_v41_flash_d_p.tt.runners.adapter import model_path
     from models.demos.deepseek_v41_flash_d_p.tt.settings import settings
+
+    if (
+        MODE == "mock" and RTRACE
+    ):  # (the simulated Galaxy cannot capture a trace: lever 1's pieces run eagerly on their tables)
+        monkeypatch.setenv("PONE_STORE_REBUILD_CAPTURE", "0")
 
     os.makedirs(OUT, exist_ok=True)
     res = dict(id=ID, layers=LAYERS, chunk=CHUNK, ntok=NTOK, maxseq=MAXSEQ, user=USER, U=U, ring=RING, mode=MODE)
@@ -1839,6 +1848,10 @@ def test_p_store_rebuild_time(mesh_device, device_params, monkeypatch):
     from models.demos.deepseek_v41_flash_d_p.tt.common import SP_AXIS, TP_AXIS
 
     monkeypatch.setenv("PONE_STORE_REBUILD_BATCH", "1")
+    if (
+        MODE == "mock"
+    ):  # (the simulated Galaxy cannot capture a trace: lever 1's pieces run eagerly on their tables there)
+        monkeypatch.setenv("PONE_STORE_REBUILD_CAPTURE", "0")
     pccl.configure()
     pccl.setup(mesh_device)
     maxseq = max(RB_HS) + CHUNK

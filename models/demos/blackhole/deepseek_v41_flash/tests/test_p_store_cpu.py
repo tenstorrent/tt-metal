@@ -2105,9 +2105,10 @@ def test_rebuild_sel_precomputed(fk, monkeypatch, h):
             assert torch.equal(a[L][k], bb[L][k]), (L, k)
 
 
+@pytest.mark.parametrize("capture", ["1", "0"])
 @pytest.mark.parametrize("piece", [512, 2048])
 @pytest.mark.parametrize("h,start", [(3072, 0), (6144 + 512, 0), (6144 + 512, 2048)])
-def test_kv_rebuild_trace_equal_eager(fk, monkeypatch, h, start, piece):
+def test_kv_rebuild_trace_equal_eager(fk, monkeypatch, h, start, capture, piece):
     """lever 1 (PONE_STORE_REBUILD_TRACE=1): KVCache.warm_rebuild_trace captures ONE piece (gather_raw -> mesh gather into a persistent
     output -> copy_runs with the device runs table); rebuild_all then replays it a piece (two h2d into the persistent tables + one
     replay; no eager device op, nothing allocated) and leaves every view EXACTLY as the eager rebuild_all (entries [start / r, h / r);
@@ -2119,6 +2120,9 @@ def test_kv_rebuild_trace_equal_eager(fk, monkeypatch, h, start, piece):
     monkeypatch.setenv("DS41_STORE", "paged")
     monkeypatch.setenv("PONE_STORE_REBUILD_BATCH", "1")
     monkeypatch.setenv("PONE_STORE_REBUILD_TRACE_PIECE", str(piece))
+    monkeypatch.setenv(
+        "PONE_STORE_REBUILD_CAPTURE", capture
+    )  # (0: the same pieces eagerly on the tables, the mock's mode)
     _fake_views(fk, monkeypatch)
     monkeypatch.setattr(PS, "copy_runs", _fake_copy_runs(fk))
     tst, rec = _trace_emu(fk, monkeypatch)
@@ -2146,7 +2150,8 @@ def test_kv_rebuild_trace_equal_eager(fk, monkeypatch, h, start, piece):
         kvc.warm_rebuild_all()
         if on == "1":
             kvc.warm_rebuild_trace()
-            assert kvc._tr["P"] == piece and len(tst["traces"][kvc._tr["tid"]]) == 3
+            assert kvc._tr["P"] == piece
+            assert (len(tst["traces"][kvc._tr["tid"]]) == 3) if capture == "1" else ("tid" not in kvc._tr)
             assert kvc.trace_bytes_per_chip() > 0
         st.attach_kv_cache(kvc)
         store_api.install(st)
@@ -2172,14 +2177,17 @@ def test_kv_rebuild_trace_equal_eager(fk, monkeypatch, h, start, piece):
         pieces = sf["rebuild_kv_pieces"] if not start else n
         if on == "1":
             reps = len(tst["replays"]) - n_rep
-            assert reps == sf["rebuild_kv_pieces"] + (n or 0), (reps, sf)
+            npc = sf["rebuild_kv_pieces"] + (n or 0)
+            assert reps == (npc if capture == "1" else 0), (reps, sf)
             kinds = [c[0] for c in fk.calls]
-            assert kinds.count("h2d") == 2 * reps and "copy_runs" not in kinds, kinds  # (only replays move rows)
+            assert (
+                kinds.count("h2d") == 2 * npc and "copy_runs" not in kinds
+            ), kinds  # (only the pieces' tables + replays)
         got[on] = ({L: {k: v.clone() for k, v in kvc.view(L).d.items()} for L in (2, 8, 14, 20)}, pieces)
         if on == "1":
-            tid = kvc._tr["tid"]
+            tid = kvc._tr.get("tid")
             kvc.free()
-            assert tid not in tst["traces"]
+            assert tid is None or tid not in tst["traces"]
         store_api.install(None)
     for L in (2, 8, 14, 20):
         for k in got["0"][0][L]:
@@ -2199,9 +2207,10 @@ def _into(fk, g):
     return go
 
 
+@pytest.mark.parametrize("capture", ["1", "0"])
 @pytest.mark.parametrize("cap", [None, "2048"])
 @pytest.mark.parametrize("h,start", [(3072, 0), (6144 + 512, 0), (6144 + 512, 2048)])
-def test_block_key_rebuild_trace_equal_eager(fk, monkeypatch, h, start, cap):
+def test_block_key_rebuild_trace_equal_eager(fk, monkeypatch, h, start, capture, cap):
     """lever 1 (PONE_STORE_REBUILD_TRACE=1): BlockKeyCache.warm_rebuild_trace captures ONE group piece per owner group (K gathers of
     the slab pages -> TP / SP gathers into persistent outputs -> bf16 typecast, untilize, embedding with the persistent sel table,
     bfp8 typecast (outputs kept) -> copy_multi with the persistent cid table); rebuild_all then uploads a group's sel once and replays a
@@ -2215,6 +2224,7 @@ def test_block_key_rebuild_trace_equal_eager(fk, monkeypatch, h, start, cap):
     monkeypatch.setenv("PONE_STORE_KEYS", "bf16")
     monkeypatch.setenv("PONE_STORE_REBUILD_BATCH", "1")
     monkeypatch.setenv("PONE_STORE_REBUILD_KEY_PIECES", "1024,2048")
+    monkeypatch.setenv("PONE_STORE_REBUILD_CAPTURE", capture)
     if cap is None:
         monkeypatch.delenv("PONE_STORE_REBUILD_KEY_CAP", raising=False)
     else:
@@ -2242,7 +2252,8 @@ def test_block_key_rebuild_trace_equal_eager(fk, monkeypatch, h, start, cap):
             kb.warm_rebuild_trace()
             groups = sorted(kb._trs)
             assert groups == ([(2, 8, 14), (20,)] if cap is None else [(2, 8), (14,), (20,)]), groups
-            assert all(len(tr["keep"]) == 6 for tr in kb._trs.values()) and kb.trace_bytes_per_chip() > 0
+            nkeep = 6 if capture == "1" else 0
+            assert all(len(tr["keep"]) == nkeep for tr in kb._trs.values()) and kb.trace_bytes_per_chip() > 0
         st.attach_key_block(kb)
         store_api.install(st)
         st.bind(b, None, 0, 8 * S)
@@ -2270,14 +2281,14 @@ def test_block_key_rebuild_trace_equal_eager(fk, monkeypatch, h, start, cap):
         assert set(fk.live) == live
         if on == "1":
             reps = len(tst["replays"]) - n_rep
-            assert reps == sf["rebuild_key_pieces"] + n, (reps, sf, n)
-            nsel = len(kb._trs) * (
-                2 if start else 1
-            )  # (a group's sel once a rebuild_all; twice here when start: bind + direct)
-            assert sum(1 for c in fk.calls if c[0] == "h2d") == 2 * reps + nsel, fk.calls
+            npc = sf["rebuild_key_pieces"] + n
+            assert reps == (npc if capture == "1" else 0), (reps, sf, n)
+            # (a group's sel once a rebuild_all; twice here when start: bind + direct)
+            nsel = len(kb._trs) * (2 if start else 1)
+            assert sum(1 for c in fk.calls if c[0] == "h2d") == 2 * npc + nsel, fk.calls
         got[on] = {L: {k: v.clone() for k, v in kb.view(L).d.items()} for L in kb.buf}
         if on == "1":
-            tids = [tr["tid"] for tr in kb._trs.values()]
+            tids = [tr["tid"] for tr in kb._trs.values() if "tid" in tr]
             kb.free()
             assert not any(t in tst["traces"] for t in tids)
         store_api.install(None)
@@ -2288,6 +2299,58 @@ def test_block_key_rebuild_trace_equal_eager(fk, monkeypatch, h, start, cap):
             a, bb = got["0"][L][k].reshape(-1, 128), got["1"][L][k].reshape(-1, 128)
             rows = row[q == k[0]]
             assert torch.equal(a[rows], bb[rows]), (L, k)
+
+
+@pytest.mark.parametrize("h,start", [(3072, 0), (6144 + 512, 0), (6144 + 512, 2048), (8192, 6144)])
+def test_rebuild_piece_plans_vectorized(fk, monkeypatch, h, start):
+    """option 1 (coordinator 12-04): the traced rebuild's tables of every piece built at once == the per-piece builders: KV ids / runs ==
+    the eager packing loop (pieces of P rows, the sources in order), key pids / cid == _pids_host (the user's row) / _cid_host of each
+    piece"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+
+    monkeypatch.setenv("DS41_STORE", "paged")
+    _fake_views(fk, monkeypatch)
+    U, b, S, P = 2, 5, 1024, 512
+    d = _dmodel(fk, U, True, max_ctx=8192, head_pos=1024)
+    st = PS.PagedPStore(d, chunk_sizes=(S,))
+    kvc, kb = PV.KVCache(st), PV.BlockKeyCache(st, S, 8192)
+    st.bind(b, None, 0, 8 * S)
+    ids, runs = kvc._plan_pieces(h, start, P, b // U)
+    ref_ids, ref_runs, todo = [], [], []  # (the eager packing loop)
+    for k, L in enumerate(sorted(kvc.buf)):
+        r = PS.SRC_RATIO[L]
+        E, s0 = h // r, start // r
+        if E > s0:
+            todo.append([k, s0, E, PV.view_rows(st._pages, L, E, E)])
+    while todo:
+        per = torch.full((P,), PS.SKIP, dtype=torch.long)
+        rr, used = [], 0
+        while todo and used < P:
+            k, e0, E, rows = todo[0]
+            n = min(E - e0, P - used)
+            per[used : used + n] = rows[e0 : e0 + n]
+            rr.append((k, (b // U) * P + used, e0, n))
+            used += n
+            if e0 + n == E:
+                todo.pop(0)
+            else:
+                todo[0][1] = e0 + n
+        ref_ids.append(per)
+        ref_runs.append(rr)
+    assert len(ids) == len(ref_ids) and runs == ref_runs, (runs, ref_runs)
+    assert all(torch.equal(a.long(), bb) for a, bb in zip(ids, ref_ids))
+    for r_, Ls in kb._by_ratio():
+        Ls = tuple(Ls)
+        Pk, E, s0, u = 1024, h // r_, start // r_, b % U
+        s0 = s0 // kb._start_unit(r_) * kb._start_unit(r_)
+        pids, cid = kb._plan_key_pieces(Ls, u, s0, E, Pk)
+        c0s = list(range(s0, E, Pk))
+        assert len(pids) == len(cid) == len(c0s)
+        for i, c0 in enumerate(c0s):
+            assert torch.equal(pids[i].long(), kb._pids_host(Ls, u, c0, Pk, b // U)[b // U]), (r_, c0)
+            assert torch.equal(cid[i], kb._cid_host(Ls, c0, Pk).reshape(-1)), (r_, c0)
+    st.finish()
 
 
 def test_deferred_rebuild_steps(fk, monkeypatch):
