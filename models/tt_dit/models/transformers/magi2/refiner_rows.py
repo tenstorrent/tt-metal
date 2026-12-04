@@ -182,6 +182,28 @@ def _kcat(w: ttnn.Tensor, m: int) -> ttnn.Tensor:
     return out
 
 
+# a51 "mmbig" (MAGI2_RF_MMBIG=1): the refiner's row-split linear shapes (16,384 rows per device at 10 s) in a46's
+# MM_BIG table with its swept preview blocking (minimal_matmul 12x10, blocks 8/8/8, subblock 2x2): same fidelity and
+# fp32 accumulation, K blocking may differ. (K tiles, N tiles): qkv, proj, up_gate, down, and their K-concat forms.
+_MMBIG_SHAPES = [(128, 192), (128, 128), (128, 688), (344, 128), (384, 192), (384, 128), (384, 688), (1032, 128)]
+
+
+def set_mm_big(on: bool) -> None:
+    from . import layers_magi2 as lm
+
+    for k, n in _MMBIG_SHAPES:
+        for w in ("DataType.BFLOAT16", "DataType.BFLOAT8_B"):
+            key = (k, n, "DataType.BFLOAT16", w, "DataType.BFLOAT16")
+            if on:
+                lm.MM_BIG_CFG[key] = ("mm", 12, 10, 8, 8, 8, 2, 2)
+            else:
+                lm.MM_BIG_CFG.pop(key, None)
+
+
+if os.environ.get("MAGI2_RF_MMBIG", "0") == "1":
+    set_mm_big(True)
+
+
 def _linear(rw: RowWeights, x: ttnn.Tensor, w: ttnn.Tensor, masks, *, minimal: bool) -> ttnn.Tensor:
     """x @ w, bf16 out. Several modalities: one matmul over the K-concatenated masked input [m_0 x | m_1 x | m_2 x]
     and the stacked weights (MagiLinear's KCAT: each row's sum holds only its modality's products, the others exact
