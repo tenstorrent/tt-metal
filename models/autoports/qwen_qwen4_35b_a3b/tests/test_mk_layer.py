@@ -334,6 +334,7 @@ def run(args):
                                 v = ttnn.to_torch(ttnn.get_device_tensors(buf)[0]).float()
                                 print(f"   {nm}: nan {int(v.isnan().sum())} max|v| {float(v.nan_to_num().abs().max()):.4g} "
                                       f"row0[:4] {v.reshape(-1)[:4].tolist()}", flush=True)  # fmt: skip
+                            del buf, v  # buf would keep h.obuf (L1) alive into the next case -> static CB clash
                             xb = ttnn.to_torch(ttnn.get_device_tensors(h.xbuf)[0]).float().reshape(-1, h.xbuf.shape[-1])
                             xref = rep(gold["attn_gr.x"]) @ lw.w_in[0].float()
                             print(f"   {fmt('qkv_proj (xbuf)', metrics(xb[:B, : xref.shape[1]], xref))}", flush=True)
