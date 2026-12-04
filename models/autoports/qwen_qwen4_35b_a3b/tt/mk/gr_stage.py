@@ -242,6 +242,10 @@ class _Glue(Stage):
                 rects += [a[0], a[1], c[0], c[1], n, int(a[0] <= px)]  # 1: NCRISC / NOC 1 (west), 0: BRISC (east)
             return [s, int(s == 0), lx, ly] + nocs + rects
 
+        def rt2(chip, core):  # the calls that only read args 0, 1 (TRISC, the BRISC landing copies)
+            s = rank[tuple(core)]
+            return [s, int(s == 0)]
+
         cb = rd.cbs
         land = b.state["x"]["land"].buffer_address()
         common = dict(NG=lay.NG, T=lay.T, RB=lay.RB, TRB=b.tr, B=b.batch, NQ=lay.NQ, NRECT=len(b.readers.rects),
@@ -256,30 +260,30 @@ class _Glue(Stage):
                      HW_A=cb["R"], HW_B=cb["R"], HW_OUT=cb["PT"])  # fmt: skip
             c.update(FEED_KIND=0, VAL_SEM_BR=f["val_br"])
             return [Call("gr", "nc", "gr_norm_nc", c, rt=rt), Call("gr", "br", "gr_feed_br", c, rt=rt),
-                    Call("gr", "tr", "gr_norm_tr", c, rt=rt)]  # fmt: skip
+                    Call("gr", "tr", "gr_norm_tr", c, rt=rt2)]  # fmt: skip
         if self.kind == "mid":
             f = rd.feeds["h"]
             c = dict(common, CB_DIN=cb["DIN"], CB_C=cb["C"], CB_HB=cb["HB"], CB_MM=cb["MM"], ND=rd.nd, NH=rd.nh,
                      INJECT=int(rd.inject), SEM_D=rd.sem_d, TGT_D=rd.tgt_d, D_LAND=rd.dland.buffer_address(),
                      SEM_F=f["sem"], TGT_F=f["tgt"], VAL_SEM=f["val"], VAL_SEM_BR=f["val_br"],
                      EPOCH=f["feed"].epoch, FEED_KIND=1)  # fmt: skip
-            return [Call("gr", "br", "gr_mid_br", c, rt=rt), Call("gr", "br", "gr_feed_br", c, rt=rt),
+            return [Call("gr", "br", "gr_mid_br", c, rt=rt2), Call("gr", "br", "gr_feed_br", c, rt=rt),
                     Call("gr", "nc", "gr_mid_nc", c, rt=rt),
-                    Call("gr", "tr", "gr_mid_tr", c, rt=rt)]  # fmt: skip
+                    Call("gr", "tr", "gr_mid_tr", c, rt=rt2)]  # fmt: skip
         if self.kind == "x":
             f = rd.feeds["x"]
             c = dict(common, CB_UIN=cb["UIN"], CB_NF=cb["NF"], CB_XB=cb["XB"], SEM_U=rd.sem_u, TGT_U=rd.tgt_u,
                      U_LAND=rd.uland.buffer_address(), SEM_F=f["sem"], TGT_F=f["tgt"], VAL_SEM=f["val"],
                      VAL_SEM_BR=f["val_br"], EPOCH=f["feed"].epoch, FEED_KIND=2)  # fmt: skip
-            return [Call("gr", "br", "gr_x_br", c, rt=rt), Call("gr", "br", "gr_feed_br", c, rt=rt),
+            return [Call("gr", "br", "gr_x_br", c, rt=rt2), Call("gr", "br", "gr_feed_br", c, rt=rt),
                     Call("gr", "nc", "gr_x_nc", c, rt=rt),
-                    Call("gr", "tr", "gr_x_tr", c, rt=rt)]  # fmt: skip
+                    Call("gr", "tr", "gr_x_tr", c, rt=rt2)]  # fmt: skip
         wr = self.rd.write
         if callable(wr["tgt"]):
             wr["tgt"] = wr["tgt"]()
         c = dict(common, CB_R=cb["R"], CB_YIN=cb["YIN"], CB_C=cb["C"], Y_MODE=wr["mode"], Y_ADDR=wr["addr"],
                  SEM_Y=wr["sem"], TGT_Y=wr["tgt"])  # fmt: skip
-        return [Call("gr", "br", "gr_write_br", c, rt=rt), Call("gr", "tr", "gr_write_tr", c, rt=rt)]
+        return [Call("gr", "br", "gr_write_br", c, rt=rt2), Call("gr", "tr", "gr_write_tr", c, rt=rt2)]
 
     def tensors(self):
         rd = self.rd
