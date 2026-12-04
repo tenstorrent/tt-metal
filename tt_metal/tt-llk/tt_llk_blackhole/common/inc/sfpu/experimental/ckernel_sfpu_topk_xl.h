@@ -2521,7 +2521,7 @@ inline void _topk_xl_local_sort_generic_(const std::uint32_t dst_index, const bo
     constexpr detail::EarlyExit early_exit = early_exit_K64 ? detail::EarlyExit::Yes : detail::EarlyExit::No;
     constexpr int row_scale_factor         = K / 512;
     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
-    const std::uint32_t tile_offset = dst_index << DstTileSizeLog2[DstTileShape::Tile32x32];
+    const std::uint32_t tile_offset = dst_index << DstTileSizeLog2[to_underlying(DstTileShape::Tile32x32)];
 
     [[maybe_unused]] const bool dir = detail::local_sort_head<K, use_loadmacro, early_exit>(tile_offset, ascending);
     if constexpr (early_exit_K64)
@@ -2616,7 +2616,7 @@ inline void _topk_xl_merge_(const std::uint32_t dst_index)
     constexpr int row_scale_factor                = (K == 512) ? 1 : (K == 1024) ? 2 : 4;
     constexpr int distance                        = fused ? (64 * num_tiles_per_sequence) : (128 * num_tiles_per_sequence);
     [[maybe_unused]] constexpr int indices_offset = 64 * num_tiles_per_sequence;
-    const std::uint32_t tile_offset               = dst_index << DstTileSizeLog2[DstTileShape::Tile32x32];
+    const std::uint32_t tile_offset               = dst_index << DstTileSizeLog2[to_underlying(DstTileShape::Tile32x32)];
 
     // The fused macro merge (K >= 1024) runs the software-pipelined step group: 12 issue slots instead of 15 plus a
     // pad NOP, because the slots the scheduled stores occupy carry the next group's loads. It programs its own MOP
@@ -2734,7 +2734,7 @@ inline void _topk_xl_rebuild_(const std::uint32_t dst_index, const bool ascendin
     static_assert(K == 512 || K == 1024 || K == 2048, "K must be 512, 1024, or 2048");
     bool dir                             = ascending;
     constexpr int num_tiles_per_sequence = K == 512 ? 1 : K == 1024 ? 1 : 2;
-    const std::uint32_t tile_offset      = dst_index << DstTileSizeLog2[DstTileShape::Tile32x32];
+    const std::uint32_t tile_offset      = dst_index << DstTileSizeLog2[to_underlying(DstTileShape::Tile32x32)];
     constexpr int row_scale_factor       = K == 512 ? 1 : K == 1024 ? 2 : 4;
     constexpr int n_iters_column_pairs   = row_scale_factor * 2;
     // The fused K >= 1024 rebuild runs step groups on the fused macro setup that `_topk_xl_init_<K, true>` or a fused local
@@ -2867,7 +2867,7 @@ inline void _topk_xl_rebuild_columns_(const std::uint32_t dst_index, const bool 
     // The sort's alternate stores advance dest through ADDR_MOD_6 by two faces (+32).
     detail::set_dst_addr_mode<ADDR_MOD_6, TWO_FACE_INC>();
     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
-    const std::uint32_t tile_offset = dst_index << DstTileSizeLog2[DstTileShape::Tile32x32];
+    const std::uint32_t tile_offset = dst_index << DstTileSizeLog2[to_underlying(DstTileShape::Tile32x32)];
     for (int col = 0; col < 2; col++)
     {
         canonical_big_block_with_replay<2>(ascending);
