@@ -1101,7 +1101,7 @@ def test_moe_r2_step_time(mesh_device):
         res[f"{name}_busiest_over_mean"] = [round(min(ratios), 3), round(sum(ratios) / len(ratios), 3), round(max(ratios), 3)]
         logger.info(f"R2 AB {name}: busiest / mean device pairs per MoE call min / mean / max {res[f'{name}_busiest_over_mean']}")
     tmod.R2["debug"] = False
-    if os.environ.get("MAGI2_R2_AB_LP", "0") == "1":  # the low-precision configuration: lp_off / lp_r2 alternated
+    if os.environ.get("MAGI2_R2_AB_LP", "1") == "1":  # the low-precision configuration: lp_off / lp_r2 alternated
         model.set_low_precision(**model.low_precision_env())
         tmod.R2["on"] = False
         for m in model.moes():
