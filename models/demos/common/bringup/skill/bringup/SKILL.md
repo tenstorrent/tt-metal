@@ -428,6 +428,10 @@ an op request's approval and the op-gen launch (section 5), and evidence that th
 needing a shared file, a wider allowed path, a framework fix, a rerun, a retry after a stop) you decide, do, log in
 supervision.md, and report in one line.
 
+Order the queue by expected value (owner, 2026-12-04: "put more promising stuff earlier"): the pick or investigation
+with the largest expected saving a chunk on the owner's cases runs first; re-sort whenever a report adds items. The
+ladder and the pages come after the last pick that could change them.
+
 Weigh the cost before starting a pick (owner, 2026-12-04, DeepSeek-V4.1: "I can't waste hours for 0.2 ms" after a
 region-switch pick took ~1.5 agent-hours for -0.18 ms median wall; "1-2 ms is cool"). A pick costs ~1.5-3 agent-hours
 plus its A/B. Starting one whose expected saving is under ~1 ms a chunk on a case the owner measures needs the owner's
