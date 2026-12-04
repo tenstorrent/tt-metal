@@ -58,15 +58,31 @@ constexpr uint32_t IN_TILE_R4_STAGES =
 constexpr uint32_t CROSS_TILE_R4_STAGES = (LOG2_N / 2u) - IN_TILE_R4_STAGES;
 constexpr bool HAS_R2_CLEANUP = (LOG2_N & 1u) == 1u;
 
-// Each in-tile r4 stage: 256 butterflies (1024 elems / 4) × NUM_TILES tiles.
-// Each cross-tile r4 stage: NUM_TILES/4 quad-tile butterflies.
+// COUNTING MODEL (mirrors spl_compute.cpp's pattern):
+// Each "butterfly iteration" in this compute loop processes exactly ONE
+// tile's worth of elements via SFPU vectorization — so a single call does
+// 256 r4 element-butterflies in parallel (the 1024-elem tile holds 4
+// stride-S lanes of 256 butterflies each, packed as X0..X3 CBs).
+//
+// In-tile r4 stages: NUM_TILES tiles × IN_TILE_R4_STAGES stages
+//                    each stage processes 1 tile per call (same as r2).
+//   X0..X3 each hold 256 ELEMENTS in a 1024-slot tile.  The SFPU
+//   element-wise ops execute over the full 1024 slots; the upper 768
+//   are computed-and-discarded (reader doesn't gather them).  A
+//   follow-up can batch 4 tiles into one call for 100% SFPU utilization;
+//   first commit prioritizes simplicity of the reader scatter pattern.
+//   This means the EFFECTIVE per-stage SFPU utilization for in-tile r4
+//   is ~25%, vs r2's 50% (EVEN/ODD each hold 512 elements).  The win
+//   comes from halved stage count, not from per-stage SFPU efficiency.
+//
+// Cross-tile r4 stages: at S=1024 (full tile), one r4 butterfly spans
+// 4 tiles.  For NUM_TILES=4 there's 1 such butterfly per stage.
+//   Count: CROSS_TILE_R4_STAGES * (NUM_TILES / 4).
+//   Here X0..X3 are each a full tile's worth of data (100% SFPU use).
 constexpr uint32_t BUTTERFLIES_PER_ROW =
-    IN_TILE_R4_STAGES * NUM_TILES * 256u
+    IN_TILE_R4_STAGES * NUM_TILES
     + CROSS_TILE_R4_STAGES * (NUM_TILES / 4u);
-// R2 cleanup butterflies (if any): N/2 radix-2 butterflies, one per pair.
-// These are handled with a DIFFERENT code path (use the existing r2 primitive).
-// For now we leave them to a follow-up commit and gate N_logical=4096
-// (LOG2_N=12 even) as the only supported length.
+// R2 cleanup (LOG2_N odd): N/2 radix-2 butterflies.  Deferred to follow-up.
 
 enum : uint32_t { OP_ADD = 0, OP_SUB = 1, OP_MUL = 2 };
 
@@ -153,12 +169,16 @@ void kernel_main() {
 
     static_assert(
         !HAS_R2_CLEANUP,
-        "spl_r4_compute: HAS_R2_CLEANUP branch (odd LOG2_N) not yet implemented; "
-        "gate the factory to even LOG2_N for now.");
+        "spl_r4_compute: HAS_R2_CLEANUP branch (odd LOG2_N, e.g. N=8192) "
+        "not yet implemented; gate the factory to even LOG2_N for now.");
     static_assert(
-        CROSS_TILE_R4_STAGES == 0u,
-        "spl_r4_compute: cross-tile r4 stages not yet implemented; "
-        "first commit covers in-tile only.  Factory must keep cross-tile as r2.");
+        LOG2_N == 12u,
+        "spl_r4_compute first commit: only N=4096 (LOG2_N=12) is wired up.  "
+        "Factory must gate on this.");
+    // Cross-tile r4 stages use the SAME butterfly code as in-tile stages;
+    // the reader just DMAs full tiles from different positions into X0..X3
+    // rather than scattering a within-tile stride.  No kernel-side branch
+    // needed, so no static_assert on CROSS_TILE_R4_STAGES.
 
     compute_kernel_hw_startup(dfb::x0_r, dfb::y_out_r);
     copy_init(dfb::x0_r);

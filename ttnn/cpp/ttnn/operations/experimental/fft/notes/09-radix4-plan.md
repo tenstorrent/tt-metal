@@ -156,6 +156,37 @@ cleanup at the end. Not a concern for current targets.
 - 2e-2 (cross-tile): 1-2 more cycles
 - Total: ~1 day of WH iteration if nothing surprises us.
 
+## Revised cost analysis (after deep-dive during Phase 2e implementation)
+
+Original estimate: **1.3x speedup from halved stage count**.
+
+Upon closer inspection of the per-tile model (where each compute call
+processes one tile's data via SFPU vectorization):
+
+| Metric                      | r2 (current)     | r4 per-tile       |
+|-----------------------------|------------------|-------------------|
+| In-tile element-butterflies | 20,480           | 5,120             |
+| In-tile compute calls       | 40  (10 st × 4 tiles) | 20 (5 st × 4 tiles) |
+| SFPU work per element-bfly  | 3 ops (1 cmul + 2 add/sub) | 12 ops (4 cmul + 8 add/sub) |
+| **Total SFPU ops**          | **61,440**       | **61,440**  (identical) |
+| Per-tile SFPU utilization   | 50% (EVEN/ODD half-filled) | 25% (X0..X3 quarter-filled) |
+| DMA stage-call overhead     | 40 iters         | 20 iters (halved)  |
+
+**Insight**: the halved stage count halves DMA + reader<->compute sync
+only.  SFPU work is identical.  So the realistic speedup is bounded by
+how much of r2's runtime is DMA/sync vs SFPU.
+
+A 4-tile batched version (one r4 call processes ALL 4 tiles at once)
+would get 100% SFPU util and cut call count to 5 (in-tile) + 1
+(cross-tile) = 6 per batch row — a 7x reduction in dispatch overhead
+vs r2's 44.
+
+**Revised strategy**:
+  - Phase 2e-1a: land per-tile r4 for N=4096 first (simpler reader).
+  - Measure vs r2.
+  - If gain < 1.2x: either batch 4 tiles (much more complex reader) OR
+    revert and pursue SFPU microopts on r2 instead.
+
 ## Open questions before coding
 
 1. Does the `DataflowBuffer` CB count budget allow ~24 CBs? Need to check
