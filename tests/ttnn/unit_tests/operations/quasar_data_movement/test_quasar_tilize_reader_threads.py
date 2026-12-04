@@ -7,18 +7,31 @@ Edge-path coverage for `ttnn.tilize` on Quasar (interleaved input, default multi
 
 WHAT IT COVERS
 --------------
-On Quasar this program spreads the row reads of a block (one block = one row of tiles across the tensor width)
-over 1, 2 or 4 data-movement cores, each waiting on its own NoC transaction ID, and writes each finished block
-with one barrier. The reader count is the smallest of three limits: what the blocks held in flight leave of L1,
-how many blocks a core has to read, and 2 when the input is in DRAM. The cases walk the limits:
+On Quasar this program can share the row reads of a block (one block = one row of tiles across the tensor
+width) between two data-movement cores, each waiting on its own NoC transaction ID, and can write each finished
+block with one barrier instead of tile by tile.
 
-  - 1, 2, 3, 4 and 8 blocks per core, which ask for 1, 2, 2, 4 and 4 readers from L1 and 1, 2, 2, 2 and 2 from
-    DRAM;
+A second reader is added when a core holds 4 or more blocks, the block is small enough for the place the input
+lives in (64 KB from L1, 2 tiles from DRAM), and two blocks fit in L1 (no case reaches the L1 limit). The writer
+takes one barrier per block from 8 tiles per block, and into L1 from 2 tiles when there are two readers. A block
+that gets one reader and the tile-by-tile writer runs the kernels of the other architectures. The cases walk
+these choices:
+
+  - 1, 2, 3, 4 and 8 blocks per core, which get 1, 1, 1, 2 and 2 readers from L1; from DRAM only the 8-block
+    case, whose blocks are 2 tiles wide, gets 2;
   - a last core that holds 3 blocks while the other cores hold 4;
-  - rows wide enough that L1 allows only 2 readers, or only 1, however many blocks there are;
-  - float32 and int32, whose tiles are twice the size of bfloat16 tiles.
+  - L1 blocks of 32 KB and 64 KB, which get two readers, and of 80 KB, which gets one and the one-barrier
+    writer; 1-tile blocks, which get two readers and keep the tile-by-tile writer;
+  - DRAM blocks of 64 KB to 1 MB, which get one reader and the one-barrier writer;
+  - float32 and int32, whose tiles are twice the size of bfloat16 tiles, and 8 blocks per core of two float32
+    tiles from DRAM, which get two readers and the tile-by-tile writer;
+  - input and output in different memories, which the reader count and the writer choice read separately.
 
-The block-count and data-type cases run with the tensors in DRAM and in L1, so both reader limits are reached.
+Together the cases run all four kernel pairings: the other architectures' kernels, one Quasar reader with the
+one-barrier writer, and two readers with either writer. The tests only check the data; which kernels a case
+compiles can be read from the JIT cache of a run.
+
+The block-count and data-type cases run with the tensors in DRAM and in L1.
 
 Tensor heights follow the device grid, so every case gives each core the stated number of blocks on the
 2-cluster CI grid (TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2") and on a full grid alike.
@@ -54,7 +67,9 @@ def _random_input(shape, dtype):
     return torch.randn(shape).to(torch.bfloat16)
 
 
-def _run_tilize(device, blocks_per_core, last_core_blocks, width_tiles, dtype, memory_config):
+def _run_tilize(
+    device, blocks_per_core, last_core_blocks, width_tiles, dtype, memory_config, output_memory_config=None
+):
     """Tilize a tensor `width_tiles` wide whose blocks split as `blocks_per_core` on every core but the last."""
     grid = device.compute_with_storage_grid_size()
     num_cores = grid.x * grid.y
@@ -65,7 +80,7 @@ def _run_tilize(device, blocks_per_core, last_core_blocks, width_tiles, dtype, m
     x = _random_input(shape, dtype)
     tt_in = ttnn.from_torch(x, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=memory_config)
 
-    out = ttnn.tilize(tt_in, memory_config=memory_config)
+    out = ttnn.tilize(tt_in, memory_config=output_memory_config or memory_config)
 
     assert out.layout == ttnn.TILE_LAYOUT
     got = ttnn.to_torch(out)
@@ -100,12 +115,42 @@ def test_quasar_tilize_blocks_per_core(device, blocks_per_core, last_core_blocks
 @pytest.mark.parametrize(
     "width_tiles",
     [
-        pytest.param(256, id="256_tile_rows_two_readers_fit"),
-        pytest.param(512, id="512_tile_rows_one_reader_fits"),
+        pytest.param(32, id="64_kb_blocks_one_reader"),
+        pytest.param(64, id="128_kb_blocks_one_reader"),
+        pytest.param(256, id="512_kb_blocks_one_reader"),
+        pytest.param(512, id="1_mb_blocks_one_reader"),
     ],
 )
 def test_quasar_tilize_wide_rows(device, width_tiles):
     _run_tilize(device, 4, 4, width_tiles, ttnn.bfloat16, ttnn.DRAM_MEMORY_CONFIG)
+
+
+@pytest.mark.parametrize(
+    "blocks_per_core, width_tiles",
+    [
+        pytest.param(8, 1, id="1_tile_blocks_two_readers"),
+        pytest.param(4, 16, id="32_kb_blocks_two_readers"),
+        pytest.param(4, 32, id="64_kb_blocks_two_readers"),
+        pytest.param(4, 40, id="80_kb_blocks_one_reader"),
+    ],
+)
+def test_quasar_tilize_l1_block_sizes(device, blocks_per_core, width_tiles):
+    _run_tilize(device, blocks_per_core, blocks_per_core, width_tiles, ttnn.bfloat16, L1_INTERLEAVED)
+
+
+@pytest.mark.parametrize(
+    "memory_config, output_memory_config",
+    [
+        pytest.param(ttnn.DRAM_MEMORY_CONFIG, L1_INTERLEAVED, id="dram_to_l1"),
+        pytest.param(L1_INTERLEAVED, ttnn.DRAM_MEMORY_CONFIG, id="l1_to_dram"),
+    ],
+)
+def test_quasar_tilize_mixed_placement(device, memory_config, output_memory_config):
+    _run_tilize(device, 4, 4, 2, ttnn.bfloat16, memory_config, output_memory_config)
+
+
+def test_quasar_tilize_two_tile_float32_blocks(device):
+    _run_tilize(device, 8, 8, 2, ttnn.float32, ttnn.DRAM_MEMORY_CONFIG)
 
 
 @pytest.mark.parametrize("dtype", [ttnn.float32, ttnn.int32], ids=["float32", "int32"])
