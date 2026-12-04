@@ -244,8 +244,12 @@ def test_check_zone_cut_ignores_the_alignment(env):
 # ---- the capability -----------------------------------------------------------------------------------------------------------------------------------------------------
 
 
-def _caps(env):
+def _caps(env, plugin_aligns=True):
     env.setenv("DSV41_PONE_FABRIC", "0")  # (no ttnn on the CPU host)
+    if plugin_aligns is not None:
+        # (the installed vllm_tt_plugin decides "align" (_plugin_aligns): the rel7 image's plugin has no get_tt_prefill_zone_align, rel8's
+        #  70dac9c has it [M .45 12-04]; the capability tests pin the plugin side, test_capability_left_out_for_an_old_plugin covers both)
+        env.setattr(PD, "_plugin_aligns", lambda: bool(plugin_aligns))
     return PD.plugin_capabilities(512, PD.PCapacity(step_tokens=C, sizes=SIZES_A))
 
 
@@ -273,9 +277,9 @@ def test_capability_left_out_for_an_old_plugin(env):
     pkg.config = old
     env.setitem(sys.modules, "vllm_tt_plugin", pkg)
     env.setitem(sys.modules, "vllm_tt_plugin.config", old)
-    assert "align" not in _caps(env)["prefill_zone_cut"]
+    assert "align" not in _caps(env, plugin_aligns=None)["prefill_zone_cut"]
     old.get_tt_prefill_zone_align = lambda cfg: True
-    assert _caps(env)["prefill_zone_cut"]["align"] == 1
+    assert _caps(env, plugin_aligns=None)["prefill_zone_cut"]["align"] == 1
 
 
 def test_capability(env):
