@@ -198,6 +198,8 @@ constexpr bool reconfig_output(ReduceDataFormatReconfigMode mode) {
 constexpr bool waits_per_tile(ReduceInputPolicy p) { return p == ReduceInputPolicy::WaitAndPopPerTile; }
 constexpr bool waits_bulk(ReduceInputPolicy p) { return p == ReduceInputPolicy::BulkWaitBulkPop; }
 constexpr bool waits_upfront(ReduceInputPolicy p) { return p == ReduceInputPolicy::WaitUpfrontNoPop; }
+// Like WaitUpfrontNoPop, but waits tile by tile (cumulatively) so the fold overlaps the producer. REDUCE_ROW only.
+constexpr bool waits_cumulative(ReduceInputPolicy p) { return p == ReduceInputPolicy::WaitCumulativeNoPop; }
 constexpr bool no_wait(ReduceInputPolicy p) { return p == ReduceInputPolicy::NoWaitNoPop; }
 constexpr bool should_pop(ReduceInputPolicy p) {
     return p == ReduceInputPolicy::WaitAndPopPerTile || p == ReduceInputPolicy::BulkWaitBulkPop;
@@ -590,6 +592,9 @@ ALWI void reduce(
                             detail::sfpu_copy_and_fold<reduce_type, reduce_format>(
                                 input_dfb_id, wt, dst_idx, sfpu_work_dst, is_first_tile);
                         } else {
+                            if constexpr (waits_cumulative(input_policy)) {
+                                input_dfb.wait_front(static_cast<uint16_t>(index_offset + wt + 1));
+                            }
                             detail::sfpu_copy_and_fold<reduce_type, reduce_format>(
                                 input_dfb_id, wt + index_offset, dst_idx, sfpu_work_dst, is_first_tile);
                         }
@@ -603,6 +608,9 @@ ALWI void reduce(
                         reduce_tile<reduce_type, reduce_dim>(
                             input_dfb_id, scaler_dfb_id, wt, 0, dst_idx);
                     } else {  // PreloadedPolicy or PersistentPolicy: indexed access
+                        if constexpr (waits_cumulative(input_policy)) {
+                            input_dfb.wait_front(static_cast<uint16_t>(index_offset + wt + 1));
+                        }
                         reduce_tile<reduce_type, reduce_dim>(
                             input_dfb_id, scaler_dfb_id, wt + index_offset, 0, dst_idx);
                     }

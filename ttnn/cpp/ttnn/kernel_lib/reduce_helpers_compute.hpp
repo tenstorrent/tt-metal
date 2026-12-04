@@ -113,7 +113,7 @@ enum class ReduceDataFormatReconfigMode { NONE, INPUT, OUTPUT, INPUT_AND_OUTPUT 
  * Output synchronization is independent of the input policy: each output tile is
  * reserved and pushed individually.
  */
-enum class ReduceInputPolicy { WaitAndPopPerTile, BulkWaitBulkPop, WaitUpfrontNoPop, NoWaitNoPop };
+enum class ReduceInputPolicy { WaitAndPopPerTile, BulkWaitBulkPop, WaitUpfrontNoPop, NoWaitNoPop, WaitCumulativeNoPop };
 
 // =============================================================================
 // Configuration Types
