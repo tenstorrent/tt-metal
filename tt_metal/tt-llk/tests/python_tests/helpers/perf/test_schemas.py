@@ -424,7 +424,7 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_math_matmul": "perf_math_matmul"},
     },
     "perf_mul_reduce_scalar": {
-        "version": 3,
+        "version": 1,
         "columns": [
             "dest_acc",
             "formats.input_A",
