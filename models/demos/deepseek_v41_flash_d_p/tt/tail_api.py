@@ -14,6 +14,11 @@ nothing runs, bit-identical to before):
     proj_rows(layer, p, start)       TtCompressor.__call__ of KV source ``layer``: the chunk's [kv | gate] projection
                                      [1, 1, S/SP, 2 hd] fp32 (the SP row's natural block, replicated over TP), before
                                      its pooling
+    begin_chunk(start, chunk, last)  TtDS41Model.begin_chunk (the chunk's HOST half: eager, and before a traced chunk's
+                                     replay), before any of the chunk's device work: a sink in trace mode (pone trace B,
+                                     PONE_TAIL_TRACE=1) writes its per-chunk device data and does its bookkeeping here, so
+                                     the two in-chunk hooks are device-only and position-independent. A sink without it:
+                                     nothing is called.
 
 A sink never frees, keeps or aliases ``h`` / ``p``: it copies what it needs into its own load-time buffers before it
 returns. The first token reads the last layer's output, which the caller keeps (the runtime's keep_last_out).
@@ -45,3 +50,9 @@ def proj_rows(layer, p, start: int) -> None:
     s = _sink
     if s is not None and layer is not None:
         s.proj_rows(layer, p, start)
+
+
+def begin_chunk(start: int, chunk: int, last) -> None:
+    s = _sink
+    if s is not None and hasattr(s, "begin_chunk"):
+        s.begin_chunk(start, chunk, last)
