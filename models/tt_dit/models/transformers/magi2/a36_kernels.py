@@ -348,7 +348,7 @@ def embed_rows(v, a, text, m0, m1, m2, noisy, keep, e_t, e_0) -> ttnn.Tensor:
         grid = device.compute_with_storage_grid_size()
         total = (rows // TILE) * ct
         _, cores = _plan(total, grid)
-        wd = _work_defines(total, grid) + ([("QK_RMAJ", "1"), ("QK_RTM", str(rtm))] if rmaj else [])
+        wd = _work_defines(total, grid)
         f = lambda i, n: _cb(cores, i, n, ttnn.float32, F32_TILE)  # noqa: E731
         cbs = [f(EM_IN, 6), f(EM_MB, 8), f(EM_RV, 6), f(EM_RAW, 4), _cb(cores, EM_OUT, 2, ttnn.bfloat16, BF16_TILE)]
         reader_ct = [EM_IN, EM_MB, EM_RV, EM_RAW, ct]
