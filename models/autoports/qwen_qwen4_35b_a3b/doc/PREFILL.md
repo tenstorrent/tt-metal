@@ -44,10 +44,26 @@ The served config holds ONE copy of every weight (1M-context budget 32.4 of 34.2
 layouts (experts: tt/mk/experts.py bank layout; dense: tt/mk/matvec.py reader layout).
 
 ## Precision
-As decode: dense bf8, experts bf8, GR bf16 (HiFi4), router bf16 (HiFi4, fp32 logits); bf8 matmuls HiFi2 (v0).
+As decode: dense bf8, experts bf8, GR bf16, router bf16 (fp32 logits); every matmul HiFi4 with fp32 accumulation.
+HiFi2 on the bf8 matmuls biases the gain low (layer 0, S 1024: moe.y gain 0.993 HiFi2 vs 1.0002 HiFi4, gdn.y 0.994 vs
+0.997), so HiFi4 (as decode). Router on fp32 x instead of bf16 x: no change (topk set match 0.929 vs 0.930 at layer 0;
+the ~7% route-set flips come from the upstream bf8 noise in x, PRECISION.md). The weight format is a parameter of the
+experts kernel (bf8 / bf16).
 
 ## Measured
-(pending)
+Correctness (tests/test_prefill_layer.py, golden stream_in per layer, S 1024; HiFi4): stream_out pcc 0.99998 (L0),
+0.999994 (L1, PLE), 0.999997 (L3, QSA torch); router logits pcc 0.99998.
+Whole model on decode_P200_T8 (tests/test_prefill_state.py, one chunk) vs cache_after_prefill: GDN rec state pcc
+0.99994 (L0) falling to ~0.99 by L20 (worst 0.971, L34); QSA k / v 0.98 at L39; PLE ctx exact, PLE conv 0.99997;
+last-token logits KL 0.305, top-1 miss. The CPU fp32 reference with bf8-emulated weights (precision_study
+dense8_exp8_gr16) on the same prompt gives the same per-layer profile (L21 0.989 vs 0.987 device, L34 0.975 vs 0.971)
+and last-token KL 0.496: the device prefill is at the precision bound of the weight formats.
+
+Speed v0 (all ttnn, MoE as a per-expert matmul loop), 4096 tokens, 40 layers: 29.2 s (FPU util 0.0007); profile:
+MoE 26.9 s, PLE 0.28 (host n-gram path), QSA 0.18, GR 0.17, GDN 0.10, CCL 0.09, inject 0.07.
+
+Routed-experts kernel (kernels/prefill/pf_xp*, reads the decode Experts bank layout): random weights / routes, S 1024,
+pcc 0.999999, gain 1.0001 on every chip.
 
 ## Op table (op, time, floor, why not fused)
 (pending)
