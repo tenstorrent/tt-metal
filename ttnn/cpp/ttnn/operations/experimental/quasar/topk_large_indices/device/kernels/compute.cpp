@@ -19,15 +19,15 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/transpose_dest.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 #include "topk_large_indices_compute_body_mode.hpp"
 #include "topk_large_indices_metadata.hpp"
-#include "topk_large_indices_runtime_args.hpp"
 
 namespace {
 
 // The input's rows span two or more chunks; a program of one-chunk rows compiles neither the split nor the short init.
-constexpr bool multi_chunk_rows = get_compile_time_arg_val(8) != 0;
+constexpr bool multi_chunk_rows = get_arg(args::multi_chunk_rows) != 0;
 
 using ComputeBodyMode = ttnn::operations::experimental::quasar::topk_large_indices::program::ComputeBodyMode;
 // Shared host/device constant (topk_large_indices_compute_body_mode.hpp), re-declared locally so the kernel
@@ -43,8 +43,8 @@ constexpr uint32_t tiles_per_sequence = (K + TILE_R_DIM * TILE_C_DIM - 1) / (TIL
 // UNPACK's share of a row: feed every chunk once, plus the next row's first chunk when MATH will prefetch it.
 template <uint32_t K>
 FORCE_INLINE void feed_row(
-    CircularBuffer& input, uint32_t num_chunks, uint32_t tail_elements, bool first_prefetched, bool prefetch_next) {
-    const uint32_t input_cb = input.get_cb_id();
+    DataflowBuffer& input, uint32_t num_chunks, uint32_t tail_elements, bool first_prefetched, bool prefetch_next) {
+    const uint32_t input_cb = input.get_id();
     for (uint32_t chunk = first_prefetched ? 1 : 0; chunk < num_chunks; ++chunk) {
         input.wait_front(tiles_per_sequence<K>);
         if (chunk == (first_prefetched ? 1 : 0)) {
@@ -71,8 +71,8 @@ FORCE_INLINE void feed_row(
 
 template <uint32_t K>
 FORCE_INLINE void math_row(
-    CircularBuffer& input, uint32_t num_chunks, uint32_t tail_elements, bool first_prefetched, bool prefetch_next) {
-    const uint32_t input_cb = input.get_cb_id();
+    DataflowBuffer& input, uint32_t num_chunks, uint32_t tail_elements, bool first_prefetched, bool prefetch_next) {
+    const uint32_t input_cb = input.get_id();
     topk_xl_split_sfpu_init_once();
     if (first_prefetched) {
         // PACK may take the SFPU over only after this init.
@@ -109,14 +109,14 @@ FORCE_INLINE void sfpu_row(uint32_t num_chunks, bool first_prefetched) {
 
 // UNPACK's share of one 32-chunk segment of a long K' 2048 row.
 template <uint32_t K>
-FORCE_INLINE void feed_segment(CircularBuffer& input, uint32_t seg_chunks, uint32_t seg_tail) {
+FORCE_INLINE void feed_segment(DataflowBuffer& input, uint32_t seg_chunks, uint32_t seg_tail) {
     // A segment is fed exactly like a row that neither inherits a prefetched first chunk nor leaves one.
     feed_row<K>(input, seg_chunks, seg_tail, false, false);
 }
 
 template <uint32_t K>
-FORCE_INLINE void math_segment(CircularBuffer& input, uint32_t seg_chunks, uint32_t seg_tail) {
-    const uint32_t input_cb = input.get_cb_id();
+FORCE_INLINE void math_segment(DataflowBuffer& input, uint32_t seg_chunks, uint32_t seg_tail) {
+    const uint32_t input_cb = input.get_id();
     topk_xl_split_sfpu_init_once();
     topk_xl_split_math_row<K>(seg_chunks, [&](uint32_t chunk, uint32_t tile) {
         if (chunk == 0) {
@@ -147,11 +147,11 @@ FORCE_INLINE void sfpu_segment(uint32_t seg_chunks, bool later, uint32_t block, 
 
 // MATH hands Dst over and PACK spills the unfused accumulator to L1, so the next segment can use all eight tiles.
 template <uint32_t K>
-FORCE_INLINE void spill_accumulator(CircularBuffer& acc, uint32_t segment) {
+FORCE_INLINE void spill_accumulator(DataflowBuffer& acc, uint32_t segment) {
     topk_xl_split_release_accumulator();
     constexpr uint32_t accumulator_tiles = 2 * tiles_per_sequence<K>;
     constexpr uint32_t accumulator_slot = 0;
-    const uint32_t acc_cb = acc.get_cb_id();
+    const uint32_t acc_cb = acc.get_id();
     topk_xl_split_hold_accumulator([&] {
         // Segment 1 finds the packer in its untilize mode, a later segment in pack_tile mode with the MOP the pack
         // thread's SFPU work reprogrammed.
@@ -190,8 +190,8 @@ FORCE_INLINE void begin_thread_split() {
 // FullCopyInit: the first chunk after a configuration of the unpacker and math unit runs the full copy init; later
 // chunks find that intact and set up only the copy.
 template <uint32_t K, bool FullCopyInit = true>
-FORCE_INLINE void copy_chunk(CircularBuffer& input, uint32_t dst, uint32_t active_elements) {
-    const uint32_t input_cb = input.get_cb_id();
+FORCE_INLINE void copy_chunk(DataflowBuffer& input, uint32_t dst, uint32_t active_elements) {
+    const uint32_t input_cb = input.get_id();
 
     input.wait_front(tiles_per_sequence<K>);
     if constexpr (FullCopyInit || !multi_chunk_rows) {
@@ -204,7 +204,7 @@ FORCE_INLINE void copy_chunk(CircularBuffer& input, uint32_t dst, uint32_t activ
 }
 
 template <uint32_t K>
-FORCE_INLINE void sort_classic_chunk(CircularBuffer& input, uint32_t dst, uint32_t active_elements, bool ascending) {
+FORCE_INLINE void sort_classic_chunk(DataflowBuffer& input, uint32_t dst, uint32_t active_elements, bool ascending) {
     copy_chunk<K>(input, dst, active_elements);
 
     topk_xl_add_lsb_indices_init();
@@ -222,7 +222,7 @@ FORCE_INLINE void sort_classic_chunk(CircularBuffer& input, uint32_t dst, uint32
 // (copy_chunk) over the short one.
 template <uint32_t K, bool FullInit>
 FORCE_INLINE void sort_fused_chunk(
-    CircularBuffer& input, uint32_t dst, uint32_t active_elements, bool ascending, uint32_t local_chunk_id) {
+    DataflowBuffer& input, uint32_t dst, uint32_t active_elements, bool ascending, uint32_t local_chunk_id) {
     copy_chunk<K, FullInit>(input, dst, active_elements);
 
     topk_xl_add_lsb_indices_init();
@@ -236,7 +236,7 @@ FORCE_INLINE void sort_fused_chunk(
 }
 
 template <uint32_t K>
-FORCE_INLINE void reduce_classic_row(CircularBuffer& input, uint32_t num_chunks, uint32_t tail_elements) {
+FORCE_INLINE void reduce_classic_row(DataflowBuffer& input, uint32_t num_chunks, uint32_t tail_elements) {
     constexpr uint32_t survivor_slot = 0;
     constexpr uint32_t incoming_slot = 2 * tiles_per_sequence<K>;
 
@@ -265,7 +265,7 @@ FORCE_INLINE void reduce_classic_row(CircularBuffer& input, uint32_t num_chunks,
 // argument would build the whole body twice for nothing.
 template <uint32_t K>
 FORCE_INLINE void reduce_fused_row(
-    CircularBuffer& input,
+    DataflowBuffer& input,
     uint32_t first_chunk,
     uint32_t num_chunks,
     uint32_t tail_elements,
@@ -302,7 +302,7 @@ FORCE_INLINE void reduce_fused_row(
 
 template <uint32_t K>
 FORCE_INLINE void reduce_segmented_row(
-    CircularBuffer& input,
+    DataflowBuffer& input,
     uint32_t first_chunk,
     uint32_t num_chunks,
     uint32_t tail_elements,
@@ -371,11 +371,11 @@ FORCE_INLINE void reduce_segmented_row(
 
 // The partner's unfused survivor lands as raw 32-bit words (values and indices) and merges into ours.
 template <uint32_t K>
-FORCE_INLINE void merge_landed_survivor(CircularBuffer& landing, uint32_t input_cb) {
+FORCE_INLINE void merge_landed_survivor(DataflowBuffer& landing, uint32_t input_cb) {
     constexpr uint32_t survivor_tiles = 2 * tiles_per_sequence<K>;
     // The receiver always merges into slot zero and always ends descending: it writes the row itself.
     constexpr uint32_t survivor_slot = 0;
-    const uint32_t landing_cb = landing.get_cb_id();
+    const uint32_t landing_cb = landing.get_id();
     const uint32_t incoming_slot = survivor_slot + survivor_tiles;
 
     landing.wait_front(survivor_tiles);
@@ -398,12 +398,12 @@ FORCE_INLINE void merge_landed_survivor(CircularBuffer& landing, uint32_t input_
 // values only, which returned tied keys of a split row in a different order (#63408). Only a row of at most 32
 // chunks has unique stamps; the receiver then decodes the joined survivor once.
 template <uint32_t K>
-FORCE_INLINE void merge_landed_fused_survivor(CircularBuffer& landing, uint32_t input_cb) {
+FORCE_INLINE void merge_landed_fused_survivor(DataflowBuffer& landing, uint32_t input_cb) {
     constexpr uint32_t survivor_tiles = 2 * tiles_per_sequence<K>;
     constexpr uint32_t survivor_slot = 0;
     // A fused survivor is one sequence, so its merge operand sits one sequence away.
     constexpr uint32_t incoming_slot = survivor_slot + tiles_per_sequence<K>;
-    const uint32_t landing_cb = landing.get_cb_id();
+    const uint32_t landing_cb = landing.get_id();
 
     // The hand-off is sized for an unfused survivor; a fused one fills only its first sequence.
     landing.wait_front(survivor_tiles);
@@ -436,7 +436,7 @@ FORCE_INLINE void materialize_index_rank_order(uint32_t dst, uint32_t indices_cb
 // The fused stamp carries the chunk id in five bits, so this body is only valid within one segment.
 template <uint32_t K>
 FORCE_INLINE void reduce_split_row(
-    CircularBuffer& input,
+    DataflowBuffer& input,
     uint32_t indices_cb,
     uint32_t num_chunks,
     uint32_t tail_elements,
@@ -457,7 +457,7 @@ FORCE_INLINE void reduce_split_row(
 // its merge with the segment.
 template <uint32_t K>
 FORCE_INLINE void reduce_split_segmented_row(
-    CircularBuffer& input,
+    DataflowBuffer& input,
     uint32_t acc_cb,
     uint32_t indices_cb,
     uint32_t row_first_chunk,
@@ -473,9 +473,9 @@ FORCE_INLINE void reduce_split_segmented_row(
     // A one-chunk later segment is the only one that cannot run across the threads -- 33 and 65 chunk rows
     // return wrong results if it does.
     constexpr uint32_t min_split_later_chunks = 2;
-    const uint32_t input_cb = input.get_cb_id();
+    const uint32_t input_cb = input.get_id();
     const uint32_t end_chunk_total = row_first_chunk + num_chunks;
-    CircularBuffer acc(acc_cb);
+    DataflowBuffer acc(acc_cb);
     // Segments follow the row's 32-chunk blocks. The split body stamps chunks segment-locally and decodes with
     // the block base, so a segment must start on a block boundary -- kernel_main only sends a half here when its
     // first chunk is one.
@@ -555,26 +555,34 @@ FORCE_INLINE void settle_next_program(uint32_t input_cb) {
 }  // namespace
 
 void kernel_main() {
-    const uint32_t num_rows = get_arg_val<uint32_t>(topk_core_args::compute_num_rows);
-    constexpr bool row_split = get_named_compile_time_arg_val("row_split") != 0;
-    constexpr bool split_whole_rows = get_named_compile_time_arg_val("split_whole_rows") != 0;
-    constexpr bool long_rows = get_named_compile_time_arg_val("long_rows") != 0;
-    const bool has_split = row_split && get_arg_val<uint32_t>(topk_core_args::compute_has_split) != 0;
-    const bool second_half = row_split && get_arg_val<uint32_t>(topk_core_args::compute_second_half) != 0;
+    const uint32_t num_rows = get_arg(args::num_rows);
+    constexpr bool row_split = ROW_SPLIT;
+    constexpr bool split_whole_rows = get_arg(args::split_whole_rows) != 0;
+    constexpr bool long_rows = get_arg(args::long_rows) != 0;
+#if ROW_SPLIT
+    const bool has_split = get_arg(args::has_split) != 0;
+    const bool second_half = get_arg(args::second_half) != 0;
+#else
+    constexpr bool has_split = false;
+    constexpr bool second_half = false;
+#endif
     const bool sends_survivor = has_split && second_half;
     const bool receives_survivor = has_split && !second_half;
-    const uint32_t search_len = get_common_arg_val<uint32_t>(topk_common_args::compute_search_length);
+    const uint32_t search_len = get_arg(args::search_length);
 
-    constexpr uint32_t input_cb = get_compile_time_arg_val(0);
-    constexpr uint32_t indices_cb = get_compile_time_arg_val(1);
-    constexpr uint32_t K = get_compile_time_arg_val(2);
-    constexpr auto body_mode = static_cast<ComputeBodyMode>(get_compile_time_arg_val(3));
-    constexpr bool valid_length_from_metadata = get_compile_time_arg_val(4) != 0;
-    constexpr uint32_t meta_cb = get_compile_time_arg_val(5);
-    constexpr uint32_t landing_cb = get_compile_time_arg_val(6);
-    constexpr uint32_t send_cb = get_compile_time_arg_val(7);
-    constexpr uint32_t acc_cb = get_compile_time_arg_val(9);
-    constexpr bool has_acc_cb = get_compile_time_arg_val(10) != 0;
+    constexpr uint32_t input_cb = dfb::input;
+    constexpr uint32_t indices_cb = dfb::indices;
+    constexpr uint32_t K = get_arg(args::llk_k);
+    constexpr auto body_mode = static_cast<ComputeBodyMode>(get_arg(args::body_mode));
+    constexpr bool valid_length_from_metadata = get_arg(args::valid_length_from_metadata) != 0;
+    constexpr bool has_acc_cb = get_arg(args::has_acc) != 0;
+    // The metadata mailbox, the row-split hand-off and the K' 2048 accumulator are bound only by the programs that use
+    // them; an unbound one keeps id 0 and no handle is built for it.
+    constexpr uint32_t meta_cb =
+        valid_length_from_metadata ? static_cast<uint32_t>(*dfb::get_token_if_present<"meta">()) : 0;
+    constexpr uint32_t landing_cb = row_split ? static_cast<uint32_t>(*dfb::get_token_if_present<"landing">()) : 0;
+    constexpr uint32_t send_cb = row_split ? static_cast<uint32_t>(*dfb::get_token_if_present<"send">()) : 0;
+    constexpr uint32_t acc_cb = has_acc_cb ? static_cast<uint32_t>(*dfb::get_token_if_present<"acc">()) : 0;
 
     static_assert(K == 512 || K == 1024 || K == 2048, "K must be 512, 1024, or 2048");
     static_assert(
@@ -596,7 +604,7 @@ void kernel_main() {
     uint32_t split_first_chunk;
     if constexpr (valid_length_from_metadata) {
         // The reader already clipped the rows and the split half against the metadata length.
-        CircularBuffer meta_cb_obj(meta_cb);
+        DataflowBuffer meta_cb_obj(meta_cb);
         meta_cb_obj.wait_front(1);
         num_chunks = mailbox_word(meta_cb, topk_metadata_num_chunks_word);
         tail_elements = mailbox_word(meta_cb, topk_metadata_tail_elements_word);
@@ -630,10 +638,8 @@ void kernel_main() {
         split_first_chunk = split.first_chunk;
     }
 
-    CircularBuffer input(input_cb);
-    CircularBuffer indices(indices_cb);
-    CircularBuffer landing(landing_cb);
-    CircularBuffer send(send_cb);
+    DataflowBuffer input(dfb::input);
+    DataflowBuffer indices(dfb::indices);
 
     // The physical width decides which split body a program needs, so only that one is built. A shorter
     // valid_length can still drop the row below a segment at runtime; the segmented body handles that as a
@@ -742,6 +748,7 @@ void kernel_main() {
         }
 
         if (row_receives) {
+            DataflowBuffer landing(landing_cb);
             if (fused_join) {
                 merge_landed_fused_survivor<K>(landing, input_cb);
             } else {
@@ -754,6 +761,7 @@ void kernel_main() {
             tile_regs_wait();
 
             // Raw tile pack so the partner can unpack the survivor straight back into DST.
+            DataflowBuffer send(send_cb);
             send.reserve_back(survivor_tiles);
             pack_untilize_uninit(send_cb);
             pack_reconfig_data_format(send_cb);

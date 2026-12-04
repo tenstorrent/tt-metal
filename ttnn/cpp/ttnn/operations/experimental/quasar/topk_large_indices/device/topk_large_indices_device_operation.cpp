@@ -183,14 +183,12 @@ ttsl::hash::hash_t TopkLargeIndicesDeviceOperation::compute_program_hash(
         return tensor.has_value() ? std::optional<tt::tt_metal::TensorSpec>{tensor->tensor_spec()} : std::nullopt;
     };
     return tt::tt_metal::operation::hash_operation<TopkLargeIndicesDeviceOperation>(
-        // Metadata presence changes the reader/compute binaries (extra CBs + accessor args + the on-device
+        // Metadata presence changes the reader/compute binaries (extra DFBs and tensor bindings + the on-device
         // derivation) and the offset is baked in as a compile arg, so both must be hashed. The per-chunk
         // VALUE never enters the key -- that is what lets one captured program serve every chunk.
         metadata_spec(tensor_args.valid_length_tensor),
-        // Still required even though the reader no longer carries a valid_end flag: the accessor compile
-        // args are built from this tensor's buffer (the input is the placeholder when absent), so presence
-        // still changes the binary. The VALUE stays dynamic -- and so now does the bound's on/off, read from
-        // the common arg -- so one captured program serves partial and full chunks.
+        // Presence binds the tensor and compiles the cap into the reader. The VALUE stays dynamic, so one
+        // captured program serves partial and full chunks.
         metadata_spec(tensor_args.valid_end_tensor),
         attrs.valid_length_offset,
         attrs.k,

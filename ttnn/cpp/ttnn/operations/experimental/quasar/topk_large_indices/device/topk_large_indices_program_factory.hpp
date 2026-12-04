@@ -7,8 +7,9 @@
 #include "kernels/topk_large_indices_compute_body_mode.hpp"
 #include "topk_large_indices_device_operation_types.hpp"
 #include "ttnn/device_operation.hpp"
+#include "ttnn/metal_v2_artifacts.hpp"
 
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 #include <optional>
 #include <vector>
@@ -37,16 +38,15 @@ std::vector<CoreRowAssignment> derive_core_row_assignments(
     const CoreRangeSet& core_grid, uint32_t num_rows, uint32_t num_chunks, bool row_split);
 
 struct TopkLargeIndicesProgramFactory {
-    static tt::tt_metal::ProgramDescriptor create_descriptor(
+    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
         const operation_attributes_t& operation_attributes,
         const tensor_args_t& tensor_args,
         tensor_return_value_t& tensor_return_value);
 
     // Cache-hit refresh. The hash leaves out the row count, the last-dim width and valid_length (one program serves
-    // every shape in a hashed class), so beyond the buffer addresses this re-applies the search length and row
-    // stride, and re-derives the per-core row assignment when the row count or chunk count moved. Patched in place.
-    static void override_runtime_arguments(
-        tt::tt_metal::Program& program,
+    // every shape in a hashed class), so beyond the tensors this re-applies the search length and row width and
+    // re-derives the per-core row assignment.
+    static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
         const operation_attributes_t& operation_attributes,
         const tensor_args_t& tensor_args,
         tensor_return_value_t& tensor_return_value,
