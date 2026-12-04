@@ -16,7 +16,9 @@ block, zeros, weights below fp32's normal range). The device mask is checked aga
 `test_quick` sweeps tau and k on small shapes with in-place request changes, also on a narrower sort,
 `test_production` runs the production rows, `test_traced_replay` checks a captured trace against eager calls across
 in-place changes of tau, k and the real block counts with no new program cache entry, `test_units_per_core` gives
-every core several units, and `test_timing` (opt-in, BLOCK_SELECT_TIMING=<jsonl path>) times the program alone.
+every core several units, `test_earlier_capture` replays a trace captured before the first request was written,
+`test_weights_layout` gives the op row-major weights, and `test_timing` (opt-in, BLOCK_SELECT_TIMING=<jsonl path>)
+times the program alone.
 
 Run (Galaxy): pytest models/tt_dit/tests/models/minimax_h3/test_block_select.py -k 4x8 -s --tb=short --timeout=1800
 """
@@ -563,6 +565,50 @@ def test_traced_replay(mesh_device, sp_axis, tp_axis, rows, block, reset_seeds):
         ttnn.release_trace(mesh_device, trace_id)
         ttnn.deallocate(mask)
     ttnn.deallocate(device_weights)
+
+
+@RING_4X8
+def test_earlier_capture(mesh_device, sp_axis, tp_axis, reset_seeds):
+    """The request and selector buffers exist from construction: the replay of a trace captured before the first
+    update() writes to its capture-time addresses and must leave them, and so the next mask, as they are."""
+    runner = _Runner(mesh_device, sp_axis, tp_axis, 1184, 64)
+    geo = runner.geo
+    request = geo.full_request(tau=0.9)
+    weights = _reference_weights(geo, seed=0)
+    device_weights = runner.upload(weights)
+    select = runner.select(TOP_P)
+    x = from_torch(torch.randn(1, 1, 64, 64), device=mesh_device)
+    ttnn.deallocate(ttnn.add(ttnn.multiply(x, x), x))
+    trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    y = ttnn.add(ttnn.multiply(x, x), x)
+    ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+    select.update(request)
+    first = runner.run(select, device_weights)
+    runner.check(first, weights, request, "before the replay")
+    ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
+    assert torch.equal(runner.run(select, device_weights), first), "the replay of an earlier capture changed the mask"
+    ttnn.release_trace(mesh_device, trace_id)
+    for t in (x, y, device_weights):
+        ttnn.deallocate(t)
+
+
+@RING_4X8
+def test_weights_layout(mesh_device, sp_axis, tp_axis, expect_error, reset_seeds):
+    """Row-major weights are refused: the reader fetches tile pages, so it would read their rows as tiles."""
+    runner = _Runner(mesh_device, sp_axis, tp_axis, 512, 64)
+    geo = runner.geo
+    select = runner.select(TOP_P)
+    select.update(geo.full_request(tau=0.9))
+    weights = from_torch(
+        _reference_weights(geo, seed=0),
+        device=mesh_device,
+        dtype=ttnn.float32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        mesh_axes=[sp_axis, tp_axis, None, None],
+    )
+    with expect_error(ValueError, "tile-layout"):
+        select(weights)
+    ttnn.deallocate(weights)
 
 
 @RING_4X8

@@ -21,7 +21,8 @@ Blocks tied with the threshold are all kept. With ``block_size`` 128 a kept bloc
 limited to the real ones. Padding rows and columns of the mask are zero. fp32 weights below 2**-126 compare as zero.
 
 ``update`` writes a request (``tau`` or ``k``, the real blocks per shard) into buffers whose shapes depend only on the
-constructor arguments, in place, so one program and one captured trace serve every request.
+constructor arguments and that are allocated at construction, in place, so one program and one captured trace serve
+every request.
 
 The sort holds the ``k_max`` largest weights of a row; by default every block, which top-p needs for a row whose
 weights are nearly equal. With a smaller ``k_max`` the top-p row total is the fp32 sum in column order, and a row
@@ -114,14 +115,24 @@ class BlockSelect:
         self.capped = mode == TOP_P and self.kt * TILE < n_blocks
         self.n_selectors = 2 + self.factor + self.sp_factor
 
-        self._request: ttnn.Tensor | None = None
-        self._selectors: ttnn.Tensor | None = None
+        # Allocated here, before any trace can be captured: a replay writes to its capture-time addresses, and a
+        # buffer allocated after the capture can land on them.
+        self._request_spec = dict(
+            device=mesh_device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_axes=[sp_axis, None, None, None]
+        )
+        self._selectors_spec = dict(
+            device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_axes=[None, None, None, None]
+        )
+        words = torch.zeros(self.sp_factor, 1, 1, REQUEST_WORDS, dtype=torch.int32)
+        self._request = from_torch(words, **self._request_spec)
+        self._selectors = from_torch(torch.zeros(1, 1, self.n_selectors * TILE, TILE), **self._selectors_spec)
+        self._has_request = False
         self._program: ttnn.MeshProgramDescriptor | None = None
 
     # ------------------------------------------------------------------ per-request buffers
 
     def update(self, request: SelectRequest) -> None:
-        """Write one request into the persistent buffers, in place once they exist."""
+        """Write one request into the persistent buffers, in place."""
         S, F = self.sp_factor, self.factor
         key = [int(n) for n in request.key_blocks]
         query = key if request.query_blocks is None else [int(n) for n in request.query_blocks]
@@ -154,21 +165,10 @@ class BlockSelect:
                 selectors[2 + F + s] = selectors[2 + tile % F]
                 selectors[2 + F + s, :, real_columns:] = 0.0
 
-        self._store("_request", words, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, [self.sp_axis, None, None, None])
-        self._store(
-            "_selectors",
-            selectors.reshape(1, 1, self.n_selectors * TILE, TILE),
-            ttnn.bfloat16,
-            ttnn.TILE_LAYOUT,
-            [None, None, None, None],
-        )
-
-    def _store(self, name: str, x: torch.Tensor, dtype, layout, mesh_axes: list) -> None:
-        kwargs = dict(device=self.mesh_device, dtype=dtype, layout=layout, mesh_axes=mesh_axes)
-        if getattr(self, name) is None:
-            setattr(self, name, from_torch(x, **kwargs))
-        else:
-            ttnn.copy_host_to_device_tensor(from_torch(x, on_host=True, **kwargs), getattr(self, name))
+        selectors = selectors.reshape(1, 1, self.n_selectors * TILE, TILE)
+        ttnn.copy_host_to_device_tensor(from_torch(words, on_host=True, **self._request_spec), self._request)
+        ttnn.copy_host_to_device_tensor(from_torch(selectors, on_host=True, **self._selectors_spec), self._selectors)
+        self._has_request = True
 
     # ------------------------------------------------------------------ program
 
@@ -269,7 +269,15 @@ class BlockSelect:
         caller owns and deallocates it."""
         H, S = self.num_heads, self.sp_factor
         assert tuple(weights.shape) == (1, H, self.nb_pad, S * self.nb_pad), (weights.shape, self.nb_pad)
-        assert weights.dtype == ttnn.float32 and self._request is not None, "fp32 weights, after update()"
+        assert weights.dtype == ttnn.float32 and self._has_request, "fp32 weights, after update()"
+        # The reader fetches 4096 B tile pages by tile index: any other layout or memory gives a wrong mask.
+        memory = weights.memory_config()
+        if (
+            weights.layout != ttnn.TILE_LAYOUT
+            or memory.buffer_type != ttnn.BufferType.DRAM
+            or memory.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED
+        ):
+            raise ValueError(f"weights must be a tile-layout tensor in interleaved DRAM: {weights.layout}, {memory}")
         mask = ttnn.allocate_tensor_on_device(
             ttnn.Shape([1, H, self.nb_pad64, S * self.nb_pad64]),
             ttnn.uint32,
