@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Pinned versions and SHA256 checksums for the Nydus tool chain used in CI.
+# Sourced by .github/scripts/nydus/install.sh. Single place to bump versions.
+#
+# Checksums were copied from each project's published release checksum file
+# (*.sha256sum / SHA256SUMS) and re-verified against the downloaded assets.
+# Only linux/amd64 is pinned: every runner that uses this is amd64.
+#
+# shellcheck disable=SC2034  # variables are consumed by the sourcing script
+
+# https://github.com/dragonflyoss/nydus/releases/tag/v2.4.6
+# nydus-static: nydusify, nydus-image, nydusd, nydusctl, nydus-overlayfs
+NYDUS_VERSION="v2.4.6"
+NYDUS_SHA256="0647336102a9fb50490100a0bd1a6fd1ea31e063108333f3109d1881b64b08a4"
+
+# https://github.com/containerd/nydus-snapshotter/releases/tag/v0.16.1
+# containerd-nydus-grpc (the proxy snapshotter plugin)
+NYDUS_SNAPSHOTTER_VERSION="v0.16.1"
+NYDUS_SNAPSHOTTER_SHA256="6e8925642d90896b4dacd903b812548631f6f3dd12495b77bb16bffe533a8f82"
+
+# https://github.com/containerd/containerd/releases/tag/v2.4.3 (static build)
+CONTAINERD_VERSION="2.4.3"
+CONTAINERD_SHA256="3c04696609939393e9943924009ce39177bdf0718d742b35796cb2b42adcbf05"
+
+# https://github.com/opencontainers/runc/releases/tag/v1.5.3
+# (the runc version containerd v2.4.3 is tested against: script/setup/runc-version)
+RUNC_VERSION="v1.5.3"
+RUNC_SHA256="50dcc0b257d724fe07f3852c2dda52340223f038227c7572644eec870741223e"
+
+# https://github.com/containerd/nerdctl/releases/tag/v2.4.2 (minimal: nerdctl only)
+NERDCTL_VERSION="2.4.2"
+NERDCTL_SHA256="41a66995888043c0ba05f8061574eaba1b9e06b9b21c2a238215179df2728d3f"
