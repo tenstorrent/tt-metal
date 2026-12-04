@@ -71,7 +71,8 @@ def load_tokenizer(source: str):
 @dataclass(frozen=True)
 class K3Image:
     pixels: np.ndarray
-    """Resized and padded RGB image, uint8 [height, width, 3]; height and width are multiples of 28. encode
+    """Resized and padded RGB image, uint8 [height, width, 3], alpha already composited; height and width are
+    multiples of 28. encode
     normalizes it and cuts it into patches straight into the device inputs (`TT_MoonViT_Vision_Model.prepare_image`)."""
     grid_h: int
     """Image-token rows: height / 28 (14x14 patches merged 2x2)."""
@@ -164,14 +165,15 @@ class KimiK3Media:
         """Resize and pad one image on the CPU as HF's processor does, bit for bit (`tt/image_prep.py:resize_array`).
         encode does the rest of HF's processing (normalize, patchify), so the item stays uint8 and pickles small.
 
-        media: non-empty uint8 RGB [height, width, 3], any size: the largest grid HF's resize makes (67,320
-        patches) fits the device's 67,584 rows.
+        media: non-empty uint8 RGB [height, width, 3] or RGBA [height, width, 4], any size: the largest grid HF's
+        resize makes (67,320 patches) fits the device's 67,584 rows. RGBA is composited onto HF's chessboard after
+        the resize, as HF does for an image with alpha; `resize_array` names the modes whose result differs when
+        they are converted to an array before a resize.
         """
         if kind not in self.placeholder_token_ids:
             raise ValueError(f"Kimi-K3 does not accept {kind}")
-        # TODO(#66023): Kimi-K3's reference handles non-RGB images (alpha onto a chessboard, after the resize), which
-        # an RGB array can't reproduce. Either the service does it, or this interface takes alpha or the original image.
-        pixels = resize_array(media, self.config)  # raises for anything but a non-empty uint8 RGB array
+        # TODO(#66023): the service still converts every image to RGB; it has to pass RGBA for an image with alpha.
+        pixels = resize_array(media, self.config)  # raises for anything but a non-empty uint8 RGB or RGBA array
         fh, fw = (k * self.config.patch_size for k in self.config.merge_kernel_size)
         height, width = media.shape[:2]
         return K3Image(pixels, pixels.shape[0] // fh, pixels.shape[1] // fw, width, height)
