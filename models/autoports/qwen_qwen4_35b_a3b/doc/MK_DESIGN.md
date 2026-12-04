@@ -826,6 +826,19 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   Cuts: GR x_local W_down from RB >= 8 (x_land 8192 -> 2048 wide, -96 KB; weight cache v6 keyed (NG, HV, XL)), PLE
   glue weights from DRAM (-48 KB), PLE gate debug off (-4 KB), head TRISC lists in a static CB (-24.6 KB).
   B = 32: the NG 32 glue leaves 7 free cores; QsaMk also takes the reader rectangles' idle cores (up to 23).
+- DRAM floors at B = 8 / 32 (tools/roofline.py decode_bytes, 512 GB/s per chip). Expert union = distinct routed
+  experts per layer over B tokens; real routes: B random positions of prefill_S4096's moe.topk_ids (one text, so
+  correlated: a lower bound for B different users), mean over 40 layers x 200 draws; uniform random for comparison:
+
+  | B  | union real (uniform) | MB per chip 4K / 32K (real union) | floor ms 4K / 32K | uniform-union floor 4K / 32K |
+  |----|----------------------|-----------------------------------|-------------------|------------------------------|
+  | 1  | 8 (8)                | 1004.9 / 1009.5                   | 1.963 / 1.972     | same                         |
+  | 8  | 44.8 (57.4)          | 2496.6 / 2533.3                   | 4.876 / 4.948     | 5.700 / 5.772                |
+  | 32 | 102.0 (163.3)        | 5305.6 / 5452.4                   | 10.363 / 10.649   | 14.365 / 14.652              |
+
+  At B = 32 experts are 3.4 GB of the 5.3, GDN state 0.5, KV reads 0.67. The stack's B = 8 timing (8.99 ms/step, 40
+  layers without the head, t49) runs every row on the SAME token (union 8): compare it with B = 1's experts + B = 8's
+  state, not with this table.
 - B=1 restructure, results (expected -> measured, phase deltas at 4K | 32K from the --phases marks; 2026-12-04):
   - D1 histogram reducers (8 cores, owner pulls coarse + threshold block): round 1 expected -3 | -12, measured
     -2.4 | -9.5; but the owner's two dependent pulls added +6.5 | +6.5 to round 2 (not expected), net +5 | -1:
