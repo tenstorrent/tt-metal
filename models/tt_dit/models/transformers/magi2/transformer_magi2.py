@@ -46,6 +46,8 @@ from .layers_magi2 import (
     padded_len,
     rope_head_perm,
     sdpa_auto_chunks,
+    sdpa_auto_chunks_extra,
+    sdpa_single_chunk,
     sdpa_setup,
     select_rows,
     split_heads,
@@ -62,6 +64,7 @@ from .mhc_mix import mhc_mix
 from .mhc_stats import (PendingStats, coef_consts, coef_res_consts, hres_consts, mhc_coef, mhc_fincoef, mhc_hres,
                         mhc_post_stats, mhc_stats)  # fmt: skip
 from .ops_magi2 import MHCSinkhorn, ring_attention_with_sink, sink_tensor
+from . import router_fpu as rfpu
 from .router_kernel import router_logits as router_kernel_logits
 from . import expert_kernel
 
@@ -83,6 +86,13 @@ FUSED_QK = os.environ.get("MAGI2_FUSED_QK", "0") == "1"  # fused q / k norm + Ro
 # Default "auto" (a34, job 252346: q chunk and grid width from the local rows, k 512; CFG step -0.8 % test size,
 # -4.4 % full size; more accurate vs fp32 at 58k tokens). MAGI2_SDPA= (empty) for the old 128,256.
 SDPA_CHUNKS = os.environ.get("MAGI2_SDPA", "auto")
+# a59: with auto, the ring SDPA also runs on the reserved CCL row's cores the all-gather leaves free (116 instead of 108
+# workers on the 12 x 10 grid: q chunk 192, 2 per core, busiest core 12 Q tiles instead of 14). Default on: -55 to -60 ms
+# per full-size step at 160 W (255166); MAGI2_SDPA_EXTRA=0 for the 108-core config.
+SDPA_EXTRA = os.environ.get("MAGI2_SDPA_EXTRA", "1") == "1"
+# a59, with MAGI2_SDPA_EXTRA: K chunk of the one-Q-chunk-per-core config (e.g. 384: q384 / k384 at full size, -3 % op
+# time but RMSE/std 2.5 % vs fp32 on the structured preview sink test, over its 2 % bar; 0, default: q192 / k512)
+SDPA_EXTRA_SINGLE_K = int(os.environ.get("MAGI2_SDPA_EXTRA_K1", "0"))
 QK_BATCHED = os.environ.get("MAGI2_QK_BATCHED", "1") != "0"  # one-modality q / k norm on the head-split [1, H, R, D]
 # MoE layer output: merge linear + shared + modality shared expert partial sums added before one all-reduce (a
 # different summation order of the same bf16 partials); MAGI2_MOE_SUM_AR=0: three all-reduces, then the adds.
@@ -392,6 +402,7 @@ class PreviewAttention(Module):
         self.sdpa_auto = SDPA_CHUNKS.startswith("auto")
         self.sdpa_auto_k = int(SDPA_CHUNKS.split(",")[1]) if self.sdpa_auto and "," in SDPA_CHUNKS else 512
         self._sdpa_configs = {}  # local rows -> (program config, ccl offset)
+        self.sdpa_extra = SDPA_EXTRA  # a59: auto mode also on the CCL row's free cores (reset _sdpa_configs to toggle)
         sdpa_env = [] if self.sdpa_auto else [int(v) for v in SDPA_CHUNKS.split(",") if v]
         if sdpa_env:
             q_chunk, k_chunk = sdpa_env[0], sdpa_env[1]
@@ -555,9 +566,20 @@ class PreviewAttention(Module):
         if rows not in self._sdpa_configs:
             dev = self.layout.mesh_device
             g = dev.compute_with_storage_grid_size()
-            q_chunk, width = sdpa_auto_chunks(rows, heads, g.x, g.y - 1, self.sdpa_auto_k)
-            pc, _, offset = sdpa_setup(dev, q_chunk=q_chunk, k_chunk=self.sdpa_auto_k, reserve="row",
-                                       worker=(width, g.y - 1) if width else None)  # fmt: skip
+            ccl = getattr(self, "ring_ccl", None) or self.layout.ccl_manager
+            ccl_cores = 2 * ccl.num_links
+            extra = max(g.x - ccl_cores, 0) if self.sdpa_extra else 0
+            q_chunk, width, use_extra = sdpa_auto_chunks_extra(rows, heads, g.x, g.y - 1, self.sdpa_auto_k, extra)
+            k_chunk = self.sdpa_auto_k
+            if use_extra and SDPA_EXTRA_SINGLE_K:  # one Q chunk per core where it does not add busiest-core work
+                cores = g.x * (g.y - 1) + extra
+                per_core = math.ceil(heads * math.ceil(rows / 32 / (q_chunk // 32)) / cores)
+                qt = sdpa_single_chunk(rows, heads, cores, per_core * (q_chunk // 32))
+                if qt:
+                    q_chunk, k_chunk = qt * 32, SDPA_EXTRA_SINGLE_K
+            pc, _, offset = sdpa_setup(dev, q_chunk=q_chunk, k_chunk=k_chunk, reserve="row",
+                                       worker=(width, g.y - 1) if width else None, extra=use_extra,
+                                       ccl_cores=ccl_cores)  # fmt: skip
             self._sdpa_configs[rows] = (pc, offset)
         return self._sdpa_configs[rows]
 
@@ -1555,6 +1577,8 @@ class CoreMultiHeadMoE(Module):
         `router_lanes` accumulator lanes, held in L1 when `router_l1` (else DRAM, or if L1 is too full).
         Low-precision configuration (`router_matmul`): three bf16 matmuls over the gate split into bf16 parts (lossy:
         ttnn.matmul accumulates below fp32; top-6 agreement with fp64 0.9976, sub-agent a2)."""
+        if rfpu.FPU["on"] and not self.router_matmul:  # a60: exact-lane matrix-unit route (router_fpu.py)
+            return rfpu.router_logits_fpu(x_heads, self.gate.data)
         if self.router_matmul:
             h, d, e = x_heads.shape[1], self.d, self.num_experts
             parts = self._const("gate_parts", lambda: self._split_bf16(ttnn.reshape(self.gate.data, [1, h, d, e])))
@@ -1655,7 +1679,11 @@ class CoreMultiHeadMoE(Module):
         h, s = x_heads.shape[1], x_heads.shape[2]
         bias = ttnn.reshape(self.expert_bias.data, [1, h, 1, self.num_experts])
         scores = sb = None
-        if a36k.A36["rte"] and self.router_kernel and not self.router_matmul:
+        rfpu.maybe_compare(self, x_heads)
+        if rfpu.FPU["on"] and rfpu.FPU["kernel"] and rfpu.FPU["epi"] and not self.router_matmul:
+            # a60: logits on the matrix unit, sigmoid and the bias add in the kernel's epilogue
+            scores, sb = rfpu.router_logits_fk(x_heads, self.gate.data, bias)
+        if scores is None and a36k.A36["rte"] and self.router_kernel and not self.router_matmul and not rfpu.FPU["on"]:
             # a36: sigmoid and the bias add in the router kernel's epilogue (router2 / router4), checked bitwise
             mode = 4 if a36k.A36["router4"] and self._router4_balanced(x_heads) else True if a36k.A36["router2"] else None
             if mode is not None:
@@ -3157,6 +3185,12 @@ class Magi2PreviewTransformer(Module):
         outs = self._run(pair, x, text_rows, t, pair.segments)
         return [self._split(s, o) for s, o in zip(pair.seqs, outs)]
 
+    def forward_cfg_device(self, pair: PreviewSequencePair, text_rows: ttnn.Tensor, x: ttnn.Tensor,
+                           t: float) -> ttnn.Tensor:  # fmt: skip
+        """a57 (MAGI2_DEVICE_LATENTS): forward_cfg on device input rows x (pair layout, fp32 [1, 1, r0 + r1, 64]: each
+        sequence's noisy rows, zeros elsewhere) -> the PostAdapter output rows on device (same layout), no host IO."""
+        return self._run(pair, x, text_rows, t, pair.segments, host=False)
+
     @staticmethod
     def pair_text_rows(rows: list[ttnn.Tensor]) -> ttnn.Tensor:
         return ttnn.concat(rows, dim=2)
@@ -3198,7 +3232,7 @@ class Magi2PreviewTransformer(Module):
         time_rows = ttnn.add(ttnn.multiply(seq.noisy_mask, e_t), ttnn.multiply(seq.masks[2], e_0))
         return to_bf16(ttnn.add(ttnn.multiply(h, self.keep_cols), time_rows))
 
-    def _run(self, seq, x: ttnn.Tensor, text_rows: ttnn.Tensor, t: float, logical_n):
+    def _run(self, seq, x: ttnn.Tensor, text_rows: ttnn.Tensor, t: float, logical_n, host: bool = True):
         """PreAdapter + time channels, the 40 layers and the PostAdapter on device rows x; `seq` a PreviewSequence
         or PreviewSequencePair (its masks, RoPE and to_host)."""
         h = self.embed(seq, x, text_rows, t)
@@ -3212,7 +3246,9 @@ class Magi2PreviewTransformer(Module):
             if s is None:
                 s = self.block(h, seq.rope, seq.masks, logical_n)
             t1 = time.perf_counter()
-            out = seq.to_host(self.post_adapter(s, seq.masks))
+            out = self.post_adapter(s, seq.masks)
+            if host:
+                out = seq.to_host(out)
             t2 = time.perf_counter()
             # Speculative MoE capacities: if an expert overflowed, run again with host-read loads (exact).
             ok = CoreMultiHeadMoE.finish_speculative(moes)

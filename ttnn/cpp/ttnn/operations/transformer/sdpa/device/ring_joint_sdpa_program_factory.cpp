@@ -23,6 +23,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <optional>
 #include <cmath>
@@ -1419,11 +1420,37 @@ RingJointQWorkPlan build_q_work_plan(
     return plan;
 }
 
-std::vector<CoreCoord> sdpa_physical_cores(MeshDevice* device, CoreCoord grid_size) {
+// program_config.sub_core_grids (ring joint SDPA): worker cores past the compute_with_storage_grid_size rectangle, in
+// row-major order (cores inside the rectangle are ignored). Lets the op use the cores of the CCL row that the fused
+// all-gather does not take. Empty when unset.
+template <typename ProgramConfig>
+std::vector<CoreCoord> ring_joint_extra_worker_cores(
+    const std::optional<ProgramConfig>& program_config, CoreCoord grid_size) {
+    std::vector<CoreCoord> extra;
+    if (!program_config.has_value() || !program_config->sub_core_grids.has_value()) {
+        return extra;
+    }
+    for (const auto& c : tt::tt_metal::corerange_to_cores(*program_config->sub_core_grids, std::nullopt, true)) {
+        if (c.x >= grid_size.x || c.y >= grid_size.y) {
+            extra.push_back(c);
+        }
+    }
+    return extra;
+}
+
+// Logical core of worker index i: the compute_with_storage_grid_size rectangle row-major, then the extra cores.
+CoreCoord ring_joint_worker_core(uint32_t i, CoreCoord grid_size, const std::vector<CoreCoord>& extra_cores) {
+    const uint32_t rect = grid_size.x * grid_size.y;
+    return i < rect ? CoreCoord{i % grid_size.x, i / grid_size.x} : extra_cores.at(i - rect);
+}
+
+std::vector<CoreCoord> sdpa_physical_cores(
+    MeshDevice* device, CoreCoord grid_size, const std::vector<CoreCoord>& extra_cores = {}) {
     std::vector<CoreCoord> cores;
-    cores.reserve(grid_size.x * grid_size.y);
-    for (uint32_t i = 0; i < grid_size.x * grid_size.y; ++i) {
-        cores.push_back(device->worker_core_from_logical_core(CoreCoord{i % grid_size.x, i / grid_size.x}));
+    const uint32_t n = grid_size.x * grid_size.y + static_cast<uint32_t>(extra_cores.size());
+    cores.reserve(n);
+    for (uint32_t i = 0; i < n; ++i) {
+        cores.push_back(device->worker_core_from_logical_core(ring_joint_worker_core(i, grid_size, extra_cores)));
     }
     return cores;
 }
@@ -1780,8 +1807,14 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
             : true;
 
     auto core_grid = CoreRange({0, 0}, {grid_size.x - 1, grid_size.y - 1});
+    // Extra worker cores past the rectangle (program_config.sub_core_grids, e.g. the CCL row's cores the all-gather
+    // leaves free): core index grid.x * grid.y + j is extra_cores[j]. Static head-chain path only.
+    const std::vector<CoreCoord> extra_cores = ring_joint_extra_worker_cores(args.program_config, grid_size);
     CoreRangeSet core_grid_set(core_grid);
-    uint32_t num_cores = grid_size.x * grid_size.y;
+    for (const auto& c : extra_cores) {
+        core_grid_set = core_grid_set.merge(CoreRangeSet(CoreRange(c, c)));
+    }
+    uint32_t num_cores = grid_size.x * grid_size.y + static_cast<uint32_t>(extra_cores.size());
 
     // Init fused op signaler — descriptor-pattern equivalent of
     // RingSDPAFusedOpSignaler::init_fused_op. The signaler stores the receiver-cores
@@ -2481,6 +2514,14 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     defines["DHT_GRANULARITY"] = std::to_string(dht_granularity);
     defines["REDUCE_GRANULARITY"] = std::to_string(reduce_granularity);
     defines["EXP_APPROX_MODE"] = std::to_string(exp_approx_mode);
+    // Diagnostics only (compute_streaming.hpp): phase ablation bits and the device-profiler zones of the K step.
+    // Not part of the program hash: clear the program cache when changing them within a process.
+    if (const char* ablate = std::getenv("TT_SDPA_RING_ABLATE"); ablate != nullptr && *ablate != '\0') {
+        defines["SDPA_RING_ABLATE"] = std::to_string(std::strtoul(ablate, nullptr, 0));
+    }
+    if (const char* zones = std::getenv("TT_SDPA_RING_ZONES"); zones != nullptr && (zones[0] == '1' || zones[0] == '2')) {
+        defines["SDPA_RING_ZONES"] = std::string(1, zones[0]);  // 1: all K-step zones, 2: the K step and its phases
+    }
     if (args.program_config.has_value() && args.program_config->matmul_math_fidelity.has_value()) {
         TT_FATAL(use_streaming_compute, "matmul_math_fidelity needs the streaming compute path (fp32_dest_acc_en=false)");
         defines["SDPA_MATMUL_FIDELITY"] =
@@ -2670,8 +2711,17 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
 
     // Per-core Q work split and the per-head store-and-forward chains (build_q_work_plan). The reader's multicast
     // flag is compile-time, so dynamic_local_n keeps the chains unicast at every length it serves.
-    const std::vector<CoreCoord> physical_cores = sdpa_physical_cores(device, grid_size);
-    const HeadMcastPolicy head_mcast_policy = dynamic_local_n ? HeadMcastPolicy::Never : HeadMcastPolicy::IfEligible;
+    // Extra worker cores: only the static per-head store-and-forward chain path, whose chains follow the core index
+    // order; the row-wide multicast families, the K split and the cache-hit patch paths assume the rectangle.
+    TT_FATAL(
+        extra_cores.empty() || (use_head_chain && build_kv_chains && ksplit_count == 1 && !dynamic_local_n &&
+                                !has_sliding_window && !kv_pad_rotation_enabled && !args.has_indexed_kv_cache() &&
+                                !gqa_grouped_kv && !k_uses_batch_chain && !seg_accum),
+        "program_config.sub_core_grids (extra ring joint worker cores) needs the static MHA head-chain path: B == 1, "
+        "no sliding window, K split, segmented accumulation, dynamic length, KV-pad rotation, indexed KV cache or GQA");
+    const std::vector<CoreCoord> physical_cores = sdpa_physical_cores(device, grid_size, extra_cores);
+    const HeadMcastPolicy head_mcast_policy =
+        (dynamic_local_n || !extra_cores.empty()) ? HeadMcastPolicy::Never : HeadMcastPolicy::IfEligible;
     const uint32_t total_q_chunks = B * NH * num_q_chunks;
     RingJointQWorkPlan q_work_plan;
     if (ksplit_count > 1) {
@@ -3416,7 +3466,7 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
 
     // Set reader rt args
     for (uint32_t i = 0; i < num_cores; ++i) {
-        CoreCoord core = {i % grid_size.x, i / grid_size.x};
+        CoreCoord core = ring_joint_worker_core(i, grid_size, extra_cores);
 
         // Prefer the computed even distribution above for chain construction
         const auto& work = core_work.at(i);

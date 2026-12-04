@@ -305,11 +305,22 @@ def test_ring_attention_sink(mesh_device, tokens, inputs):
     # MAGI2_SDPA "<q>,<k>[,<pack>[,<width>]]" (the model's switch): test that config instead of 256 / 512
     grid = mesh_device.compute_with_storage_grid_size()
     env = os.environ.get("MAGI2_SDPA", "")
+    # a59 MAGI2_SDPA_EXTRA=1 (with auto): also the CCL row's cores the all-gather leaves free
+    extra = (grid.x - 2 * NUM_LINKS) if env.startswith("auto") and os.environ.get("MAGI2_SDPA_EXTRA", "1") == "1" else 0
     if env.startswith("auto"):  # what the model's auto mode picks for these rows
         from models.tt_dit.models.transformers.magi2.layers_magi2 import sdpa_auto_chunks
 
         k_auto = int(env.split(",")[1]) if "," in env else 512
-        q_auto, w_auto = sdpa_auto_chunks(padded // sp, heads // tp, grid.x, grid.y - 1, k_auto)
+        q_auto, w_auto = sdpa_auto_chunks(padded // sp, heads // tp, grid.x, grid.y - 1, k_auto, extra=extra)
+        k1 = int(os.environ.get("MAGI2_SDPA_EXTRA_K1", "0"))  # the model's one-Q-chunk-per-core choice
+        if extra and k1:
+            from models.tt_dit.models.transformers.magi2.layers_magi2 import sdpa_single_chunk
+
+            cores, t = grid.x * (grid.y - 1) + extra, padded // sp // 32
+            busiest = -(-(heads // tp) * -(-t // (q_auto // 32)) // cores) * (q_auto // 32)
+            qt = sdpa_single_chunk(padded // sp, heads // tp, cores, busiest)
+            if qt:
+                q_auto, k_auto = qt * 32, k1
         env = f"{q_auto},{k_auto},0,{w_auto or 0}"
     sdpa_env = [int(x) for x in env.split(",") if x]
     qc, kc = (sdpa_env[0], sdpa_env[1]) if sdpa_env else (256, 512)
@@ -317,7 +328,11 @@ def test_ring_attention_sink(mesh_device, tokens, inputs):
     program_config, compute, ccl_manager, offset = _sdpa_setup(mesh_device, qc, kc, "row", "hifi2", worker)
     if len(sdpa_env) > 2 and sdpa_env[2]:
         program_config.min_blocked_pack_tiles = sdpa_env[2]
-    logger.info(f"ring attention sink test: q {qc} k {kc}, worker {worker or 'full'}")
+    if extra:
+        program_config.sub_core_grids = ttnn.CoreRangeSet(
+            {ttnn.CoreRange(ttnn.CoreCoord(2 * NUM_LINKS, grid.y - 1), ttnn.CoreCoord(grid.x - 1, grid.y - 1))}
+        )
+    logger.info(f"ring attention sink test: q {qc} k {kc}, worker {worker or 'full'}, extra cores {extra}")
     run = lambda s, cfg=compute: tensor.to_torch(
         ops.ring_attention_with_sink(
             tq, tk, tv, s, ccl_manager=ccl_manager, sp_axis=SP_AXIS, logical_n=tokens, scale=scale,
