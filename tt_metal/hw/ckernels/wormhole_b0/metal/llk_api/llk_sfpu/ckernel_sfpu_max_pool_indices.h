@@ -100,7 +100,7 @@ inline void _calculate_max_pool_with_indices_(
             TT_SFPLOAD(p_sfpu::LREG7, instr_mod_index, ADDR_MOD_3, indices_tile_offset + 12 + col_offset);
 
             // sort 4 rows
-            lltt::replay(0, max_pool_net9_len);
+            TTI_REPLAY(0, max_pool_net9_len, 0, 0);
 
             // data
             TT_SFPLOAD(p_sfpu::LREG1, InstrModLoadStore::DEFAULT, ADDR_MOD_3, values_tile_offset + 16 + col_offset);
@@ -134,7 +134,7 @@ inline void _calculate_max_pool_with_indices_(
         TT_SFPLOAD(p_sfpu::LREG7, instr_mod_index, ADDR_MOD_3, indices_tile_offset + 6);
 
         // sort 4 rows
-        lltt::replay(0, max_pool_net9_len);
+        TTI_REPLAY(0, max_pool_net9_len, 0, 0);
 
         // data
         TT_SFPLOAD(p_sfpu::LREG1, InstrModLoadStore::DEFAULT, ADDR_MOD_3, values_tile_offset + 8);   // even cols
@@ -166,7 +166,7 @@ inline void _calculate_max_pool_with_indices_(
         TT_SFPLOAD(p_sfpu::LREG7, instr_mod_index, ADDR_MOD_3, indices_tile_offset + face_offset + 6);
 
         // sort 4 rows
-        lltt::replay(0, max_pool_net9_len);
+        TTI_REPLAY(0, max_pool_net9_len, 0, 0);
 
         // data
         TT_SFPLOAD(
@@ -251,7 +251,7 @@ inline void _calculate_max_pool_with_indices_generic_(
     TT_SFPLOAD(p_sfpu::LREG5, instr_mod_index, ADDR_MOD_3, even_idx + 4);
     TT_SFPLOAD(p_sfpu::LREG6, instr_mod_index, ADDR_MOD_3, even_idx + 8);
     TT_SFPLOAD(p_sfpu::LREG7, instr_mod_index, ADDR_MOD_3, even_idx + 12);
-    lltt::replay(max_pool_fold3_start, max_pool_fold3_len);
+    TTI_REPLAY(max_pool_fold3_start, max_pool_fold3_len, 0, 0);
 
     // Even rows 8-31: 3 pairs at a time behind the running max
     for (std::uint32_t row_offset = 16; row_offset < dst_tile_size; row_offset += 12) {
@@ -261,7 +261,7 @@ inline void _calculate_max_pool_with_indices_generic_(
         TT_SFPLOAD(p_sfpu::LREG5, instr_mod_index, ADDR_MOD_3, even_idx + row_offset + 0);
         TT_SFPLOAD(p_sfpu::LREG6, instr_mod_index, ADDR_MOD_3, even_idx + row_offset + 4);
         TT_SFPLOAD(p_sfpu::LREG7, instr_mod_index, ADDR_MOD_3, even_idx + row_offset + 8);
-        lltt::replay(max_pool_fold3_start, max_pool_fold3_len);
+        TTI_REPLAY(max_pool_fold3_start, max_pool_fold3_len, 0, 0);
     }
 
     // Odd rows 0-5: 3 pairs -> running max in LREG3/LREG7
@@ -271,7 +271,7 @@ inline void _calculate_max_pool_with_indices_generic_(
     TT_SFPLOAD(p_sfpu::LREG7, instr_mod_index, ADDR_MOD_3, odd_idx + 0);
     TT_SFPLOAD(p_sfpu::LREG5, instr_mod_index, ADDR_MOD_3, odd_idx + 4);
     TT_SFPLOAD(p_sfpu::LREG6, instr_mod_index, ADDR_MOD_3, odd_idx + 8);
-    lltt::replay(max_pool_odd_fold_start, max_pool_odd_fold_len);
+    TTI_REPLAY(max_pool_odd_fold_start, max_pool_odd_fold_len, 0, 0);
 
     // Odd rows 6-29: 2 pairs at a time behind the running max
     for (std::uint32_t row_offset = 12; row_offset < dst_tile_size - 4; row_offset += 8) {
@@ -279,7 +279,7 @@ inline void _calculate_max_pool_with_indices_generic_(
         TT_SFPLOAD(p_sfpu::LREG2, InstrModLoadStore::DEFAULT, ADDR_MOD_3, odd_val + row_offset + 4);
         TT_SFPLOAD(p_sfpu::LREG5, instr_mod_index, ADDR_MOD_3, odd_idx + row_offset + 0);
         TT_SFPLOAD(p_sfpu::LREG6, instr_mod_index, ADDR_MOD_3, odd_idx + row_offset + 4);
-        lltt::replay(max_pool_odd_fold_start, max_pool_odd_fold_len);
+        TTI_REPLAY(max_pool_odd_fold_start, max_pool_odd_fold_len, 0, 0);
     }
 
     // Odd rows 30-31
@@ -288,7 +288,7 @@ inline void _calculate_max_pool_with_indices_generic_(
     TTI_SFPSWAP(0, p_sfpu::LREG3, p_sfpu::LREG1, p_sfpswap::ALL_ROWS_MAX);
 
     // Fold the 4 lane-rows: LREG0/LREG4 (even) and LREG3/LREG7 (odd) lane-rows 0/1 hold Max(R0-31) of face 0 / 1
-    lltt::replay(max_pool_lane_fold_start, max_pool_lane_fold_len);
+    TTI_REPLAY(max_pool_lane_fold_start, max_pool_lane_fold_len, 0, 0);
 
     if constexpr (accumulate) {
         const std::uint32_t even_val_accum = values_accum_tile_offset + even_column_offset;
@@ -348,7 +348,7 @@ inline void init_max_pool_with_indices() {
 
     if constexpr (layout == ckernel::DataLayout::ROW_MAJOR) {
         // Program replay buffer for row major layout
-        lltt::record(0, max_pool_row_major_record_len);
+        TTI_REPLAY(0, max_pool_row_major_record_len, 0, 1);
 
         TTI_SFPSWAP(0, p_sfpu::LREG0, p_sfpu::LREG1, p_sfpswap::ALL_ROWS_MAX);
         TTI_SFPSWAP(0, p_sfpu::LREG2, p_sfpu::LREG3, p_sfpswap::ALL_ROWS_MAX);
@@ -366,7 +366,7 @@ inline void init_max_pool_with_indices() {
         TTI_SFPSWAP(0, p_sfpu::LREG3, p_sfpu::LREG2, p_sfpswap::ALL_ROWS_MAX);
     } else {
         // Program replay buffer for tiled layout (original)
-        lltt::record(0, max_pool_net9_len);
+        TTI_REPLAY(0, max_pool_net9_len, 0, 1);
 
         // Values have been loaded such that 4 rows of Dest occupy the 4 lanes of each LREG
         // To sort those 4 rows, we transpose the SFPU LREGs to put elements of 4 rows of each column into separate

@@ -5,9 +5,17 @@
 #pragma once
 
 #include <map>
+#include <string>
 #include <vector>
 
+#include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
+
 #include "fabric_graph_types.hpp"
+#include "tt_metal/fabric/inter_domain_mesh.hpp"
+
+namespace tt {
+class Cluster;
+}  // namespace tt
 
 namespace tt::tt_fabric {
 class ControlPlane;
@@ -22,5 +30,43 @@ std::vector<Port> ports_from_mesh_graph(const MeshGraph& mesh_graph, const std::
 // Same ports with each (node, direction) given the control plane's live plane count. MeshGraph
 // doesn't count express Z channels, and live planes can be trimmed.
 std::vector<Port> with_live_planes(const std::vector<Port>& ports, const ControlPlane& control_plane);
+
+struct UnusedLink {
+    FabricNodeId node{MeshId{0}, 0};
+    chan_id_t chan = 0;
+    uint64_t peer_asic = 0;
+    chan_id_t peer_chan = 0;
+    bool peer_in_domain = false;
+    bool trained = true;
+};
+
+std::vector<UnusedLink> unused_links(
+    const ControlPlane& control_plane, const tt::Cluster& cluster, const std::string& fsd_path = "");
+
+std::vector<PerimeterPort> perimeter_ports(
+    const std::vector<UnusedLink>& links,
+    const std::vector<Port>& ports,
+    const MeshGraph& mesh_graph,
+    Topology topology);
+
+std::vector<Port> ports_from_perimeter(const std::vector<PerimeterPort>& perimeter);
+
+// A port the control plane does not know, and its eth channel.
+struct ChannelPort {
+    Port port;
+    chan_id_t eth_chan = 0;
+};
+
+// Both ends of each of the domain's VC2-only links, each on a direction free of `ports`, never Z.
+std::vector<ChannelPort> ports_from_domain_links(
+    const std::vector<DomainLink>& links, const std::vector<Port>& ports, const MeshGraph& mesh_graph);
+
+// Stops when a chip has more routing planes toward one domain neighbour than another: VC2 needs a router on every plane
+// in each of its directions (a plane-count mismatch is the routing-plane-mismatch feature's).
+void check_vc2_planes(const std::vector<Port>& ports, const InterDomainMesh& domain);
+
+// Each port on one of the domain's edges, by its direction in the domain: where VC2 forwards.
+std::map<std::pair<FabricNodeId, RoutingDirection>, RoutingDirection> vc2_directions(
+    const std::vector<Port>& ports, const InterDomainMesh& domain);
 
 }  // namespace tt::tt_fabric::graph
