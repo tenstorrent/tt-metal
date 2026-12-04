@@ -1552,7 +1552,17 @@ def test_eltwise_unary_sfpu_compare_zero_bit_patterns(
 
 # Both ends of the int32 range, both signs and zero, in two's complement. INT32_MIN is the
 # word where a sign-magnitude reading (-0) and a compare that subtracts its operands go wrong.
-_COMPARE_ZERO_INT32_VALUES = [-(2**31), -(2**31) + 1, -5, -1, 0, 1, 5, 2**31 - 2, 2**31 - 1]
+_COMPARE_ZERO_INT32_VALUES = [
+    -(2**31),
+    -(2**31) + 1,
+    -5,
+    -1,
+    0,
+    1,
+    5,
+    2**31 - 2,
+    2**31 - 1,
+]
 
 _COMPARE_ZERO_INT32_GOLDEN = {
     MathOperation.EqualZero: lambda x: x == 0,
@@ -1574,7 +1584,8 @@ def test_eltwise_unary_sfpu_compare_zero_int32_range_ends(
     dest_acc: DestAccumulation,
 ):
     """Each Int32 comparison-to-zero op, exactly, on two's-complement words that include
-    both ends of the range. The values repeat over every lane, so neighbouring rows differ."""
+    both ends of the range. The values repeat over every lane, so neighbouring rows differ.
+    """
     formats = InputOutputFormat(DataFormat.Int32, DataFormat.Int32)
     input_dimensions = [64, 64]
     num_elements = input_dimensions[0] * input_dimensions[1]
