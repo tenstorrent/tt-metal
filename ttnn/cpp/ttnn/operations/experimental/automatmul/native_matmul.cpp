@@ -398,10 +398,13 @@ Tensor matmul(
     if (shape.rank() < 2) {
         refuse("input must be [..., M, K]");
     }
+    uint32_t lead = 1;
     for (size_t i = 0; i + 2 < shape.rank(); ++i) {
-        if (shape[i] != 1) {
-            refuse("leading dims must be 1; fold them into M");
-        }
+        lead *= shape[i];
+    }
+    if (lead != layout->batch) {  // (NAT round 3: a batched weight takes one input batch per matrix)
+        refuse(layout->batch > 1 ? "input batch must equal the batched weight's " + std::to_string(layout->batch)
+                                 : std::string("leading dims must be 1; fold them into M"));
     }
     if (shape[-1] != layout->K) {
         refuse("input K = " + std::to_string(shape[-1]) + " does not match weight K = " + std::to_string(layout->K));
