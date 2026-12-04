@@ -1,0 +1,4 @@
+A1 job=650 status=failed exit=6 rc=1 box=blx04: clips kept:  (not rendered; missing pin-cpu-both-s44 ) 09:59 PST
+A2 job=651 status=failed exit=6 rc=1 box=blx04: clips kept:  (not rendered; missing pin-cpu-both-s44 ) 10:01 PST
+saves missing: E no, blocks 0 of 50, clip missing 10:01 PST
+chain done fail=1: jobs started 2; blocks on disk 0 of 50 10:01 PST
