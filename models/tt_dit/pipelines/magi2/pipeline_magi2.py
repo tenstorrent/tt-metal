@@ -150,6 +150,118 @@ def flow_unipc_scheduler(shift: float):
     )
 
 
+def unipc_linear_coefficients(num_inference_steps: int, shift: float) -> list[list[float]]:
+    """a57: the flow UniPC step (flow_unipc_scheduler + set_flow_timesteps) is linear in its tensors, with
+    coefficients that depend only on the schedule. Runs the same scheduler on coefficient vectors (float64, one basis
+    entry for the initial sample and one per step's model output) and returns, per step i, the coefficients
+    (a, b, c, d) with  x_{i+1} = a * x_i + b * m_i + c * x_{i-1} + d * m_{i-1}  (x the sample passed to step i, m the
+    model output; c = d = 0 at step 0). Checked exact to 1e-9 relative."""
+    sched = flow_unipc_scheduler(shift)
+    set_flow_timesteps(sched, num_inference_steps, shift)
+    nb = num_inference_steps + 1
+    x = torch.zeros(1, nb, dtype=torch.float64)
+    x[0, 0] = 1.0
+    x_last = m_last = None
+    out = []
+    for i, t in enumerate(sched.timesteps):
+        m = torch.zeros(1, nb, dtype=torch.float64)
+        m[0, i + 1] = 1.0
+        new = sched.step(m, t, x, return_dict=False)[0].to(torch.float64).reshape(-1, 1)
+        vecs = [x, m] + ([x_last, m_last] if x_last is not None else [])
+        a = torch.stack([v.reshape(-1) for v in vecs], 1)
+        coef = torch.linalg.lstsq(a, new).solution
+        resid = float((a @ coef - new).abs().max())
+        assert resid <= 1e-9 * max(1.0, float(new.abs().max())), (i, resid)
+        c = [float(v) for v in coef.reshape(-1)] + [0.0] * (4 - len(vecs))
+        out.append(c)
+        x_last, m_last, x = x, m, new.reshape(1, -1)
+    return out
+
+
+class DeviceDenoiseState:
+    """a57 (MAGI2_DEVICE_LATENTS=1): the preview's denoising state on device. The video + audio latents as one
+    replicated fp32 [1, 1, P, 64] tensor in the first CFG sequence's row order (video tokens raster, then audio; zeros
+    on the text / pad rows and on video columns 48-63), P the first sequence's padded length. Per step: the input rows
+    of each sequence by a local mesh_partition over SP (no upload), the PostAdapter output's two sequences all-gathered
+    over SP into the same row order, the CFG combine (per-row guidance) and the UniPC update (unipc_linear_coefficients)
+    in fp32 on device. Only the final latents are read back."""
+
+    def __init__(self, model, pair: PreviewSequencePair, latent: torch.Tensor, audio: torch.Tensor,
+                 video_guidance: float, audio_guidance: float, coefs: list[list[float]]):  # fmt: skip
+        lay = model.layout
+        self.model, self.pair, self.lay, self.coefs = model, pair, lay, coefs
+        s0, s1 = pair.seqs
+        self.nv, self.na, self.z = s0.n_video, s0.n_audio, latent.shape[1]
+        self.p0, self.p1 = s0.padded, s1.padded
+        self.r0, self.r1 = pair.local
+        self.c = model.pre_adapter.channels[0]
+        assert self.c == model.post_adapter.out_dim == 64, (self.c, model.post_adapter.out_dim)
+        host = torch.zeros(self.p0, self.c)
+        host[: self.nv, : self.z] = latent[0].permute(1, 2, 3, 0).reshape(-1, self.z)
+        host[self.nv : self.nv + self.na, : audio.shape[-1]] = audio[0]
+        self.x = lay.replicated(host.view(1, 1, self.p0, self.c))
+        g = torch.zeros(1, 1, self.p0, self.c)
+        g[..., : self.nv, :] = video_guidance
+        g[..., self.nv :, :] = audio_guidance
+        self.g = lay.replicated(g)
+        self.pad = lay.replicated(torch.zeros(1, 1, abs(self.p1 - self.p0), self.c)) if self.p1 != self.p0 else None
+        self.x_last = self.m_last = None
+
+    def _resize(self, x: ttnn.Tensor, p_from: int, p_to: int) -> ttnn.Tensor:
+        if p_to == p_from:
+            return x
+        if p_to < p_from:
+            return ttnn.slice(x, [0, 0, 0, 0], [1, 1, p_to, self.c])
+        return ttnn.concat([x, self.pad], dim=2)
+
+    def step(self, i: int, text_rows: ttnn.Tensor, t: float) -> None:
+        lay, sp_axis = self.lay, self.lay.sp_axis
+        x1 = self._resize(self.x, self.p0, self.p1)
+        parts = [ttnn.mesh_partition(self.x, 2, cluster_axis=sp_axis), ttnn.mesh_partition(x1, 2, cluster_axis=sp_axis)]
+        rows = ttnn.concat(parts, dim=2)
+        for p in parts:
+            ttnn.deallocate(p)
+        if x1 is not self.x:
+            ttnn.deallocate(x1)
+        out = self.model.forward_cfg_device(self.pair, text_rows, rows, t)
+        ttnn.deallocate(rows)
+        from ...models.transformers.magi2 import layers_magi2 as lm
+
+        o = [ttnn.slice(out, [0, 0, 0, 0], [1, 1, self.r0, self.c]),
+             ttnn.slice(out, [0, 0, self.r0, 0], [1, 1, self.r0 + self.r1, self.c])]  # fmt: skip
+        ttnn.deallocate(out)
+        cond = lm.all_gather(lay.ccl_manager, o[0], dim=2, mesh_axis=sp_axis)
+        unc_full = lm.all_gather(lay.ccl_manager, o[1], dim=2, mesh_axis=sp_axis)
+        for p in o:
+            ttnn.deallocate(p)
+        unc = self._resize(unc_full, self.p1, self.p0)
+        # host: v = vu + g * (vc - vu), fp32
+        diff = ttnn.subtract(cond, unc, dtype=ttnn.float32)
+        m = ttnn.add(unc, ttnn.multiply(diff, self.g, dtype=ttnn.float32), dtype=ttnn.float32)
+        for tt in {id(cond): cond, id(unc): unc, id(unc_full): unc_full, id(diff): diff}.values():
+            ttnn.deallocate(tt)
+        a, b, c, d = self.coefs[i]
+        new = ttnn.add(ttnn.multiply(self.x, a, dtype=ttnn.float32), ttnn.multiply(m, b, dtype=ttnn.float32),
+                       dtype=ttnn.float32)  # fmt: skip
+        if self.x_last is not None and (c != 0.0 or d != 0.0):
+            new = ttnn.add(new, ttnn.multiply(self.x_last, c, dtype=ttnn.float32), dtype=ttnn.float32)
+            new = ttnn.add(new, ttnn.multiply(self.m_last, d, dtype=ttnn.float32), dtype=ttnn.float32)
+        for tt in (self.x_last, self.m_last):
+            if tt is not None:
+                ttnn.deallocate(tt)
+        self.x_last, self.m_last, self.x = self.x, m, new
+
+    def result(self, latent_shape) -> tuple[torch.Tensor, torch.Tensor]:
+        host = ttnn.to_torch(ttnn.get_device_tensors(self.x)[0]).float().reshape(self.p0, self.c)
+        t_len, h, w = latent_shape
+        v = host[: self.nv, : self.z].reshape(t_len, h, w, self.z).permute(3, 0, 1, 2).unsqueeze(0).contiguous()
+        a = host[self.nv : self.nv + self.na].unsqueeze(0).contiguous()
+        for tt in (self.x, self.x_last, self.m_last, self.g, self.pad):
+            if tt is not None:
+                ttnn.deallocate(tt)
+        return v, a
+
+
 class Magi2Pipeline:
     def __init__(self, mesh_device: ttnn.MeshDevice, checkpoint_dir: str, *, config: Magi2Config | None = None,
                  sp_axis: int = 1, tp_axis: int = 0, num_links: int = 2, text_encoder_dir: str | None = None):  # fmt: skip
@@ -305,7 +417,24 @@ class Magi2Pipeline:
         v_sched, a_sched = flow_unipc_scheduler(c.shift), flow_unipc_scheduler(c.shift)
         set_flow_timesteps(v_sched, num_inference_steps, c.shift)
         set_flow_timesteps(a_sched, num_inference_steps, c.shift)
+        # a57 MAGI2_DEVICE_LATENTS=1: latents, CFG combine and UniPC update on device (CFG in one pass, untraced)
+        on_device = self.batch_cfg and not model.trace and os.environ.get("MAGI2_DEVICE_LATENTS", "0") == "1"
+        self.step_times = []
         t0 = time.time()
+        if on_device:
+            state = DeviceDenoiseState(model, pair, latent, audio, c.video_guidance, c.audio_guidance,
+                                       unipc_linear_coefficients(num_inference_steps, c.shift))  # fmt: skip
+            for i, t in enumerate(v_sched.timesteps):
+                state.step(i, pair_rows, float(t))
+                if DIAG or os.environ.get("MAGI2_STEP_SYNC", "0") == "1":
+                    ttnn.synchronize_device(self.mesh_device)
+                self.step_times.append(time.time() - t0)
+                logger.info(f"step {i + 1}/{num_inference_steps} t={int(t)}: {(time.time() - t0) / (i + 1):.1f} s/step (device latents)")
+            latent, audio = state.result((t_len, h, w))
+            self.step_times.append(time.time() - t0)
+            self.timings["preview_denoise_s"] = time.time() - t0
+            self.timings["preview_s_per_step"] = self.timings["preview_denoise_s"] / num_inference_steps
+            return latent, audio
         for i, t in enumerate(v_sched.timesteps):
             tv = latent[0].permute(1, 2, 3, 0).reshape(-1, c.z_dim)
             ta = audio[0]
@@ -334,6 +463,7 @@ class Magi2Pipeline:
                     _tm.NAN_WATCH["on"] = False
                     _tm.NAN_WATCH["items"] = []
                     _tm.CANARY["on"] = False
+            self.step_times.append(time.time() - t0)
             logger.info(f"step {i + 1}/{num_inference_steps} t={int(t)}: {(time.time() - t0) / (i + 1):.1f} s/step")
         model.release_trace()
         self.timings["preview_denoise_s"] = time.time() - t0

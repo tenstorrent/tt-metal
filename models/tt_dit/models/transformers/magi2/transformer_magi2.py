@@ -3028,6 +3028,12 @@ class Magi2PreviewTransformer(Module):
         outs = self._run(pair, x, text_rows, t, pair.segments)
         return [self._split(s, o) for s, o in zip(pair.seqs, outs)]
 
+    def forward_cfg_device(self, pair: PreviewSequencePair, text_rows: ttnn.Tensor, x: ttnn.Tensor,
+                           t: float) -> ttnn.Tensor:  # fmt: skip
+        """a57 (MAGI2_DEVICE_LATENTS): forward_cfg on device input rows x (pair layout, fp32 [1, 1, r0 + r1, 64]: each
+        sequence's noisy rows, zeros elsewhere) -> the PostAdapter output rows on device (same layout), no host IO."""
+        return self._run(pair, x, text_rows, t, pair.segments, host=False)
+
     @staticmethod
     def pair_text_rows(rows: list[ttnn.Tensor]) -> ttnn.Tensor:
         return ttnn.concat(rows, dim=2)
@@ -3069,7 +3075,7 @@ class Magi2PreviewTransformer(Module):
         time_rows = ttnn.add(ttnn.multiply(seq.noisy_mask, e_t), ttnn.multiply(seq.masks[2], e_0))
         return to_bf16(ttnn.add(ttnn.multiply(h, self.keep_cols), time_rows))
 
-    def _run(self, seq, x: ttnn.Tensor, text_rows: ttnn.Tensor, t: float, logical_n):
+    def _run(self, seq, x: ttnn.Tensor, text_rows: ttnn.Tensor, t: float, logical_n, host: bool = True):
         """PreAdapter + time channels, the 40 layers and the PostAdapter on device rows x; `seq` a PreviewSequence
         or PreviewSequencePair (its masks, RoPE and to_host)."""
         h = self.embed(seq, x, text_rows, t)
@@ -3083,7 +3089,9 @@ class Magi2PreviewTransformer(Module):
             if s is None:
                 s = self.block(h, seq.rope, seq.masks, logical_n)
             t1 = time.perf_counter()
-            out = seq.to_host(self.post_adapter(s, seq.masks))
+            out = self.post_adapter(s, seq.masks)
+            if host:
+                out = seq.to_host(out)
             t2 = time.perf_counter()
             # Speculative MoE capacities: if an expert overflowed, run again with host-read loads (exact).
             ok = CoreMultiHeadMoE.finish_speculative(moes)
