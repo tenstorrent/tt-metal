@@ -260,14 +260,21 @@ set(HW_JIT_API_HEADERS
     inc/hostdev/fabric_edm_packet_header.hpp
     inc/hostdev/fabric_routing_path_interface.h
     inc/internal/hw_thread.h
+    inc/internal/profiler/capture_hold_back.hpp
     inc/internal/profiler/event_metadata.hpp
     inc/internal/profiler/fabric_event_profiler.hpp
     inc/internal/profiler/kernel_profiler_streaming.hpp
+    inc/internal/profiler/noc_counters.hpp
     inc/internal/profiler/noc_debugging_metadata.hpp
     inc/internal/profiler/noc_debugging_profiler.hpp
     inc/internal/profiler/noc_event_profiler.hpp
     inc/internal/profiler/perf_counters.hpp
+    inc/internal/profiler/riscv_pmc.hpp
+    inc/internal/profiler/router_counters.hpp
     inc/internal/profiler/synchronization_event_profiler.hpp
+    inc/internal/profiler/tile_counter_markers.hpp
+    inc/internal/profiler/tile_counters.hpp
+    inc/internal/profiler/ts_data_marker.hpp
     inc/internal/atomic_rwptr.h
     inc/internal/bit_utils.h
     inc/internal/circular_buffer_interface.h
@@ -276,6 +283,7 @@ set(HW_JIT_API_HEADERS
     inc/internal/prefetcher_pipe_init.h
     inc/internal/prefetcher_pipe_dram_sender.h
     inc/internal/cross_node_dfb_interface.h
+    inc/internal/crt1.h
     inc/internal/firmware_common.h
     inc/internal/llk_metadata.h
     inc/internal/mod_div_lib.h

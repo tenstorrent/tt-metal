@@ -41,8 +41,7 @@ def _compute_kernel_config(device):
         # HiFi4 with fp32 accumulation miscomputes isolated elements on Wormhole (the op warns); HiFi3 there.
         math_fidelity=ttnn.MathFidelity.HiFi3 if arch == ttnn.device.Arch.WORMHOLE_B0 else ttnn.MathFidelity.HiFi4,
         math_approx_mode=False,
-        # A 32-bit DST over K chunks longer than 2 tiles hangs on Quasar (#62102), apart from the pipes.
-        fp32_dest_acc_en=arch != ttnn.device.Arch.QUASAR,
+        fp32_dest_acc_en=True,
         packer_l1_acc=True,
     )
 
