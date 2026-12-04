@@ -44,7 +44,7 @@ LANE_WRITE = """if constexpr (C::OUT_MODE == 2) {  // MoE: packed rows into the 
             while ((own = *s) == 0) {
                 invalidate_l1_cache();
             }
-            for (uint32_t c = 0; c < 8; ++c) {
+            for (uint32_t c = grp; c < 8; c += groups) {  // this group's reduced tiles (xp_io: each group writes its own)
                 const uint32_t n = 8 * bank + c;
                 const uint32_t r = n % C::S;
                 const uint32_t h = r / C::QT;
@@ -100,6 +100,8 @@ def _sub(text: str, pattern: str, repl, what: str, count: int = 1, last: bool = 
 
 def xpm_io_source(experts_text: str) -> str:
     """the xpm_io function text (NCRISC section) derived from experts.hpp's xp_io"""
+    if "no hop through group 0" not in experts_text:
+        raise RuntimeError("moe_xp_gen: LANE_WRITE assumes xp_io's per-group output write (c = grp; c += groups)")
     m = re.search(r"^template <class C>\nFORCE_INLINE void xp_io\(\) \{\n", experts_text, flags=re.M)
     if not m:
         raise RuntimeError("moe_xp_gen: xp_io not found in experts.hpp")
