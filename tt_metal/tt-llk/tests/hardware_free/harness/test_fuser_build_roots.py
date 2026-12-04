@@ -50,8 +50,9 @@ def lay_out(tmp_path, name, *, linked):
     return links / "llk", links / "build"
 
 
-def build_one(monkeypatch, checkout, build):
-    """Compile one fused kernel part under these roots; returns the cache key and the preprocessed text."""
+def build_one(monkeypatch, checkout, build, *, resolved_includes=False):
+    """Compile one fused kernel part under these roots; returns the cache key and the preprocessed text.
+    With ``resolved_includes`` the headers are reached through the resolved checkout path, as a tool that resolves symlinks would."""
     for state in CLASS_STATE:
         monkeypatch.setattr(TestConfig, state, getattr(TestConfig, state, None))
     monkeypatch.setattr(TestConfig, "ARTEFACTS_DIR", build)
@@ -72,8 +73,9 @@ def build_one(monkeypatch, checkout, build):
     config.test_source_path = "sources/fused.cpp"
     config._kernel_sources = {"unpack": KERNEL}
 
+    include_root = checkout.resolve() if resolved_includes else checkout
     options, _, _ = config._compose_compile_options(
-        [f"-I{checkout / 'tests'}", f"-I{checkout / 'tests/helpers'}"]
+        [f"-I{include_root / 'tests'}", f"-I{include_root / 'tests/helpers'}"]
     )
     compiles = []
 
@@ -90,7 +92,16 @@ def build_one(monkeypatch, checkout, build):
     maps = [token for token in argv if token.startswith("-fmacro-prefix-map=")]
     assert maps, "the profiler build carries no prefix maps"
     text = subprocess.run(
-        ["g++", "-E", "-P", "-x", "c++", "-", f"-I{checkout / 'tests/helpers'}", *maps],
+        [
+            "g++",
+            "-E",
+            "-P",
+            "-x",
+            "c++",
+            "-",
+            f"-I{include_root / 'tests/helpers'}",
+            *maps,
+        ],
         input=cached_source,
         capture_output=True,
         text=True,
@@ -127,3 +138,17 @@ def test_cache_key_and_file_macros_ignore_build_and_checkout_roots(
     assert len(spelled) == 2, results
     for path in spelled:
         assert not path.startswith("/"), f"a root leaked into __FILE__: {path}"
+
+
+def test_resolved_include_paths_match_the_given_spelling(monkeypatch, tmp_path):
+    """Headers reached through the resolved -I path in the symlinked layouts give the same key and a root-free __FILE__."""
+    checkout, build = lay_out(tmp_path / "real", "a", linked=False)
+    base_key, _ = build_one(monkeypatch, checkout, build)
+    shutil.rmtree(build / "fused-kernels")
+    for name in ("a", "b-longer-root"):
+        checkout, build = lay_out(tmp_path / f"linked-{name}", name, linked=True)
+        assert checkout.resolve() != checkout
+        key, text = build_one(monkeypatch, checkout, build, resolved_includes=True)
+        assert key == base_key, (name, text)
+        for path in re.findall(r'(?:kernel|header)_file = "([^"]*)"', text):
+            assert not path.startswith("/"), f"a root leaked into __FILE__: {path}"
