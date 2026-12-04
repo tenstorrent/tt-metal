@@ -20,6 +20,14 @@ REPO=/home/ubuntu/bringup/tt-metal
 for i in $(seq 1 60); do
   if [ -e $REPO/.git/index.lock ]; then sleep 1; else break; fi
 done
+# SNAPSHOT=1: run from a frozen export of the model folder at HEAD (immune to other agents' staged / stashed edits):
+# cwd = snapshot root and PYTHONPATH first, so `python -m models.autoports...` and relative paths resolve there.
+if [ "${SNAPSHOT:-0}" = 1 ]; then
+  REV=$(git -C $REPO rev-parse --short HEAD); SNAP=/home/ubuntu/bringup/snapshots/$REV
+  if [ ! -d $SNAP/models ]; then mkdir -p $SNAP.tmp && git -C $REPO archive HEAD models/autoports/qwen_qwen4_35b_a3b | tar -x -C $SNAP.tmp \
+    && touch $SNAP.tmp/models/__init__.py $SNAP.tmp/models/autoports/__init__.py && mv $SNAP.tmp $SNAP; fi
+  export PYTHONPATH=$SNAP:$PYTHONPATH; cd $SNAP; echo "[devjob] snapshot $SNAP" >&2
+fi
 START=$(date -u +%FT%TZ); COMMIT=$(git -C /home/ubuntu/bringup/tt-metal rev-parse --short HEAD)
 echo "[devjob] start $NAME $START log=$LOG" >&2
 export TT_METAL_TRACE_ALLOC_TRACKING=${TT_METAL_TRACE_ALLOC_TRACKING:-1}
