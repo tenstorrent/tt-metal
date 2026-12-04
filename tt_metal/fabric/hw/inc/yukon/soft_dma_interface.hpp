@@ -24,22 +24,24 @@ namespace tt::tt_fabric::yukon {
 //   cpl_wr / cpl_rd : the mock bumps cpl_wr on posting a completion; the router bumps cpl_rd when it consumes one.
 // A submit is refused while (wr - cpl_rd) == kDmaQueueDepth, i.e. every slot is either unexecuted or holds an
 // unconsumed completion, so neither the ring slot nor the cpl_error slot can be overwritten early.
-struct SoftDmaQueue {
+struct alignas(8) SoftDmaQueue {
     volatile uint32_t wr;
     volatile uint32_t rd;
     FWWriteDMADescriptor ring[kDmaQueueDepth];
     volatile uint32_t cpl_wr;
     volatile uint32_t cpl_rd;
-    uint8_t cpl_error[kDmaQueueDepth];
+    volatile uint8_t cpl_error[kDmaQueueDepth];  // volatile: payload guarded by cpl_wr/cpl_rd, must not be reordered
 };
 
-struct SoftDmaShared {
+struct alignas(8) SoftDmaShared {
     SoftDmaQueue q[kNumDmaQueues];
     // Test hook: report an error on the Nth completion overall (1-based, counted across all queues by the mock).
     // 0 = never.
     volatile uint32_t inject_error_on_seq;
 };
 
+static_assert(sizeof(SoftDmaQueue) % 8 == 0, "queues must stay 8-byte aligned in SoftDmaShared");
+static_assert((kDmaQueueDepth & (kDmaQueueDepth - 1)) == 0, "free-running counters need a power-of-two depth");
 static_assert(sizeof(FWWriteDMADescriptor) % sizeof(uint64_t) == 0, "descriptor copy assumes whole 8-byte words");
 constexpr uint32_t kDescWords = sizeof(FWWriteDMADescriptor) / sizeof(uint64_t);
 
