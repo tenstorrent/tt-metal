@@ -28,6 +28,13 @@ void FillPadDeviceOperation::validate_on_program_cache_miss(
     const auto& input_tensor = tensor_args.input;
     TT_FATAL(input_tensor.layout() == TILE_LAYOUT, "FillPad should only be used for tile layout");
     TT_FATAL(detail::data_type_to_size.contains(input_tensor.dtype()), "Unsupported datatype {}", input_tensor.dtype());
+    // Quasar cannot run this op on INT32. The compute kernel chooses between the data and the fill value with
+    // where_tile, and the Quasar where LLK supports floating-point data only. Reject INT32 with a clear message
+    // instead of wrong output.
+    const auto* device = input_tensor.device();
+    TT_FATAL(
+        !(device != nullptr && device->arch() == tt::ARCH::QUASAR && input_tensor.dtype() == DataType::INT32),
+        "FillPad does not support INT32 on Quasar (the Quasar where LLK supports floating-point data only).");
 }
 
 tt::tt_metal::TensorSpec FillPadDeviceOperation::compute_output_specs(
