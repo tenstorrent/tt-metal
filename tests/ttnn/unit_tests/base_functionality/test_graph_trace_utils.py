@@ -573,3 +573,37 @@ def test_peak_l1_memory_usage_pairs_a_counted_buffer_with_its_deallocate():
     ]
 
     assert ttnn.graph.extract_peak_L1_memory_usage(trace) == 2048
+
+
+def test_peak_l1_memory_usage_releases_each_device_of_a_mesh_buffer():
+    """A per-core L1 tensor on a 2-device mesh records both devices' allocations and both frees on
+    one buffer node. The second free must release the second device's bytes."""
+    trace = [
+        _l1_buffer(0, 1024),
+        {"counter": 1, "node_type": "buffer_allocate", "params": {"type": "L1", "size": "1024"}, "connections": [0]},
+        {"counter": 2, "node_type": "buffer_allocate", "params": {"type": "L1", "size": "1024"}, "connections": [0]},
+        {"counter": 3, "node_type": "buffer_deallocate", "params": {}, "connections": [0]},
+        {"counter": 4, "node_type": "buffer_deallocate", "params": {}, "connections": [0]},
+        _l1_buffer(5, 2048),
+        {"counter": 6, "node_type": "buffer_allocate", "params": {"type": "L1", "size": "2048"}, "connections": [5]},
+    ]
+
+    # 2048 while both devices hold the tensor, then 2048 for the next allocation. Leaving the second
+    # device's 1024 in the total would report 3072.
+    assert ttnn.graph.extract_peak_L1_memory_usage(trace) == 2048
+
+
+def test_peak_l1_memory_usage_ignores_a_free_of_a_buffer_counted_once():
+    """A buffer created before the capture is counted once by the leading scan, but a mesh buffer
+    frees once per device. The extra free must not subtract bytes that were never counted."""
+    trace = [
+        {"counter": 0, "node_type": "function_start", "params": {"name": "ttnn.relu"}, "connections": []},
+        _l1_buffer(1, 4096),
+        {"counter": 2, "node_type": "buffer_deallocate", "params": {}, "connections": [1]},
+        {"counter": 3, "node_type": "buffer_deallocate", "params": {}, "connections": [1]},
+        {"counter": 4, "node_type": "function_end", "params": {"name": "ttnn.relu"}, "connections": []},
+        _l1_buffer(5, 8192),
+        {"counter": 6, "node_type": "buffer_allocate", "params": {"type": "L1", "size": "8192"}, "connections": [5]},
+    ]
+
+    assert ttnn.graph.extract_peak_L1_memory_usage(trace) == 8192
