@@ -272,14 +272,11 @@ def heavyweight_golden_applies(
     input_A_tile_dimensions,
     input_B_tile_dimensions,
 ):
-    """Whether the heavyweight golden models this parametrization.
+    """Whether this parametrization is one the heavyweight golden covers.
 
-    A single 32x32 tile each way, no transpose, no MX, no 2x register format.
-    That is the slice compared against hardware, narrower than ``_MODELLED_ON``
-    which only claims the pipeline is modelled. Anything outside stays on the
-    existing golden. The comparison was run by hand, and the one CI job
-    selecting ``quasar`` compiles without running, so this records a past
-    measurement rather than something CI keeps honest.
+    One 32x32 tile each way, no transpose, no MX, no 2x register format. That
+    slice is the one compared against hardware by hand, and no CI job rechecks
+    it.
     """
     return (
         rt_dim == ct_dim == kt_dim == 1
