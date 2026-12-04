@@ -19,24 +19,19 @@ The transports:
 tt-run's own transport logic (the `--transport` resolution, the launch line, the rank environment) is unit-tested in
 tt-run's `test_ttrun.py` (`TestRoceTransport`).
 
-`check_roce_falls_back_to_tcp.sh` runs `tt-run --transport roce` on a host without RDMA (the CPU-only lane): each
-rank's tt-run-rank reports E101, and tt-run warns and runs the job again over TCP, where it must pass.
-
 ## Running them
 
-One host (`-np 3` for layer 1; the rank binding gives layer 2 its two ranks):
+One script runs every case, on this host alone or one rank per host:
 ```
-mpirun --oversubscribe -np 3 --mca pml ob1 --mca btl self,tcp ./build/test/tt_metal/multihost/mpi_transport_raw_tests
-tt-run --transport tcp --rank-binding tests/tt_metal/distributed/config/dual_bh_galaxy_rank_binding.yaml \
-  --mpi-args "--oversubscribe" ./build/test/tt_metal/multihost/mpi_transport_distributed_context_tests
+./tests/scripts/multihost/run_mpi_transport_tests.sh                       # this host: tcp, ucx (shared memory), roce
+./tests/scripts/multihost/run_mpi_transport_tests.sh --hosts host1,host2   # across hosts: tcp, roce
 ```
-Across hosts, one rank per host, tcp and roce: `tests/scripts/multihost/run_mpi_transport_multihost_tests.sh --hosts
-host1,host2` (`--dry-run` prints the commands). roce runs over RDMA when every host has an ACTIVE port with its verbs
-device (`/dev/infiniband`), and `tt_metal_roce` must stay on RoCE. Otherwise the roce cases check the fallback: the raw
-job under tt-run-rank must stop with each such host's E101, and tt-run must warn and pass over TCP. They never skip; a
-host the check cannot reach fails the run. With an Open MPI without the UCX PML, only tt-run's fallback to TCP is
-checked (the raw roce case cannot load the PML). roce needs an Open MPI with the UCX PML: the installed one, or
-`TT_RUN_ROCE_HOME=<dir>` naming a separate install (`ompi-ucx/`, `ucx/`), which tt-run also takes as its `--roce-home`.
+`--dry-run` prints each case's command. roce runs over RDMA when every host has an ACTIVE port with its verbs device
+(`/dev/infiniband`), and `tt_metal_roce` must stay on RoCE. Otherwise the roce cases check the fallback: the raw job
+under tt-run-rank must stop with each such host's E101, and tt-run must warn and pass over TCP. They never skip; a host
+the check cannot reach fails the run. With an Open MPI without the UCX PML, only tt-run's fallback to TCP is checked
+(the raw roce case cannot load the PML). roce takes the installed Open MPI, or `TT_RUN_ROCE_HOME=<dir>` naming a separate
+install (`ompi-ucx/`, `ucx/`), which tt-run also takes as its `--roce-home`. Only rank 0 writes a gtest report.
 
-In CI, the fabric CPU-only lane's `mpi-transport` group (`run_fabric_cpu_only_unit_tests.sh`) runs tcp and ucx on one
-host (it has no RDMA); the SC4 lane's "SC4 MPI transport tests" entry runs the multi-host script.
+In CI, the fabric CPU-only lane's `mpi-transport` group (`run_fabric_cpu_only_unit_tests.sh`) runs it on one host
+(no RDMA: the roce cases check the fallback); the SC4 lane's "SC4 MPI transport tests" entry runs it across hosts.

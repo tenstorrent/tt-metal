@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# MPI transport, multi-host: does data arrive between hosts over each transport? The cases, one command each below:
-#   raw_mpi_tcp     mpirun (pml ob1, btl self,tcp) runs mpi_transport_raw_tests, one rank per host
-#   tt_metal_tcp    tt-run --transport tcp runs mpi_transport_distributed_context_tests on the first two hosts
+# MPI transport: does data arrive between ranks over each transport? On this host alone, or one rank per host with
+# --hosts. The cases, one command each below:
+#   raw_mpi_tcp     mpirun (pml ob1, btl self,tcp) runs mpi_transport_raw_tests
+#   raw_mpi_ucx     one host only: mpirun (pml ucx, UCX_TLS=sm,self), the UCX path without RDMA
+#   tt_metal_tcp    tt-run --transport tcp runs mpi_transport_distributed_context_tests (two ranks)
 #   raw_mpi_roce    mpirun (pml ucx, UCX_TLS=rc,self: only RDMA can carry it) runs mpi_transport_raw_tests
 #   tt_metal_roce   tt-run --transport roce runs mpi_transport_distributed_context_tests, and must stay on RoCE
 # The roce cases are never skipped. When a host has no RDMA port they check the fallback instead: under tt-run-rank the
@@ -10,10 +12,10 @@
 # The tests are gtest binaries: every rank checks every byte it receives (tests/tt_metal/multihost/mpi_transport).
 #
 # Run it from the repository root:
-#   ./tests/scripts/multihost/run_mpi_transport_multihost_tests.sh --hosts host1,host2[,...] [--dry-run]
-# Needs: the repository and its build at the same path on every host; passwordless ssh between them
+#   ./tests/scripts/multihost/run_mpi_transport_tests.sh [--hosts host1,host2[,...]] [--dry-run]
+# Across hosts it needs the repository and its build at the same path on every host, and passwordless ssh between them
 # (MPI_TRANSPORT_REMOTE_USER=user reaches another account), or MPI_TRANSPORT_REMOTE=srun inside a Slurm allocation, for
-# the RDMA check; tt-run (MPI_TRANSPORT_TTRUN, else tt-run on PATH, else the ttnn module); TT_RUN_ROCE_HOME for a
+# the RDMA check. tt-run: MPI_TRANSPORT_TTRUN, else tt-run on PATH, else the ttnn module. TT_RUN_ROCE_HOME names a
 # separate UCX-capable Open MPI (as tt-run's --roce-home). --dry-run prints each case's command and runs nothing.
 set -uo pipefail
 
@@ -23,13 +25,13 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --hosts) HOSTS="$2"; shift 2;;
     --dry-run) DRY_RUN=1; shift;;
-    -h|--help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
+    -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
     *) echo "unknown argument: $1 (try --help)"; exit 2;;
   esac
 done
 HOST_LIST=$(tr ',' ' ' <<<"$HOSTS")
 NUM_HOSTS=$(wc -w <<<"$HOST_LIST")
-[ "$NUM_HOSTS" -ge 2 ] || { echo "::error::--hosts needs at least two hosts (got: '$HOSTS')"; exit 2; }
+[ "$NUM_HOSTS" -ne 1 ] || { echo "::error::--hosts needs at least two hosts (none: this host alone)"; exit 2; }
 TESTS="$(pwd)/build/test/tt_metal/multihost"
 [ "$DRY_RUN" -eq 1 ] || [ -x "$TESTS/mpi_transport_raw_tests" ] \
   || { echo "::error::no $TESTS/mpi_transport_raw_tests (build the tests; run from the repository root)"; exit 2; }
@@ -48,19 +50,27 @@ fi
 if [ -n "${MPI_TRANSPORT_TTRUN:-}" ]; then read -r -a TTRUN <<<"$MPI_TRANSPORT_TTRUN"
 elif command -v tt-run >/dev/null 2>&1; then TTRUN=(tt-run)
 else TTRUN=(python3 -m ttnn.distributed.ttrun); fi
+ROOT=""; [ "$(id -u)" -ne 0 ] || ROOT="--allow-run-as-root"
 
 ######################################
-# Placement: the raw tests put one rank on every host; tt-run's two ranks go on the first two hosts through a rankfile
-# (relative to the repository root, as tt-run hands it to PRRTE).
+# Placement. One host: three raw ranks here, tt-run's two ranks here. Across hosts: one raw rank per host, tt-run's two
+# ranks on the first two hosts through a rankfile (relative to the repository root, as tt-run hands it to PRRTE).
 ######################################
-SLOTS=$(for h in $HOST_LIST; do printf '%s:1,' "$h"; done); SLOTS=${SLOTS%,}
-mkdir -p generated/mpi_transport
-RANKFILE="generated/mpi_transport/rankfile_$$"
-r=0; for h in $(cut -d' ' -f1-2 <<<"$HOST_LIST"); do echo "rank $r=$h slot=0"; r=$((r + 1)); done >"$RANKFILE"
 WORK=$(mktemp -d)
-trap 'rm -rf "$RANKFILE" "$WORK"; rmdir generated/mpi_transport 2>/dev/null' EXIT
+if [ "$NUM_HOSTS" -eq 0 ]; then
+  NP=3 SLOTS="$(hostname):3"
+  trap 'rm -rf "$WORK"' EXIT
+  TTRUN_MPI_ARGS="$ROOT --oversubscribe --tag-output"
+else
+  NP=$NUM_HOSTS SLOTS=$(for h in $HOST_LIST; do printf '%s:1,' "$h"; done); SLOTS=${SLOTS%,}
+  mkdir -p generated/mpi_transport
+  RANKFILE="generated/mpi_transport/rankfile_$$"
+  r=0; for h in $(cut -d' ' -f1-2 <<<"$HOST_LIST"); do echo "rank $r=$h slot=0"; r=$((r + 1)); done >"$RANKFILE"
+  trap 'rm -rf "$RANKFILE" "$WORK"; rmdir generated/mpi_transport 2>/dev/null' EXIT
+  TTRUN_MPI_ARGS="$ROOT --rankfile $RANKFILE --oversubscribe --tag-output"  # the rankfile sets the binding
+fi
+RAW_ARGS=($ROOT --oversubscribe --host "$SLOTS" -np "$NP" --bind-to none --tag-output)
 BINDING=tests/tt_metal/distributed/config/dual_bh_galaxy_rank_binding.yaml
-TTRUN_MPI_ARGS="--rankfile $RANKFILE --oversubscribe --tag-output"  # the rankfile sets the binding
 # tcp's interface: the site's (OMPI_MCA_btl_tcp_if_*) when it chose one, else everything but docker0 and lo
 TCP_IFACE=(); env | grep -q '^OMPI_MCA_btl_tcp_if_' || TCP_IFACE=(--mca btl_tcp_if_exclude docker0,lo)
 
@@ -74,8 +84,9 @@ hosts_without_rdma() {
     for u in /dev/infiniband/uverbs*; do [ -e "$u" ] && [ "$(cat "/sys/class/infiniband_verbs/${u##*/}/ibdev" 2>/dev/null)" = "$d" ] && exit 0; done
   done; exit 3'
   local h rc missing=""
-  for h in $HOST_LIST; do
-    if [ "${MPI_TRANSPORT_REMOTE:-ssh}" = srun ]; then srun --overlap -N1 -n1 -w "$h" bash -c "$check" 2>/dev/null
+  for h in ${HOST_LIST:-$(hostname)}; do
+    if [ "$NUM_HOSTS" -eq 0 ]; then bash -c "$check"
+    elif [ "${MPI_TRANSPORT_REMOTE:-ssh}" = srun ]; then srun --overlap -N1 -n1 -w "$h" bash -c "$check" 2>/dev/null
     else ssh "${opts[@]}" "${MPI_TRANSPORT_REMOTE_USER:+$MPI_TRANSPORT_REMOTE_USER@}$h" "$check"; fi
     rc=$?
     case $rc in 0) ;; 3) missing="$missing $h" ;; *) echo "cannot reach $h to check for RDMA (exit $rc)"; return 1 ;; esac
@@ -107,13 +118,18 @@ run_case() {
   else fail "$name ($why)"; tail -40 "$WORK/$name.log" | sed 's/^/    /'; fi
 }
 
-echo "=== hosts: $HOSTS  mpirun: $MPIRUN  tt-run: ${TTRUN[*]}"
+echo "=== hosts: ${HOSTS:-$(hostname) (this host alone)}  mpirun: $MPIRUN  tt-run: ${TTRUN[*]}"
 
 ######################################
-# tcp: the ob1 PML over the TCP BTL
+# tcp: the ob1 PML over the TCP BTL; ucx on one host: the UCX PML over shared memory
 ######################################
-run_case raw_mpi_tcp "$MPIRUN" --mca pml ob1 --mca btl self,tcp "${TCP_IFACE[@]}" \
-  --host "$SLOTS" -np "$NUM_HOSTS" --bind-to none --tag-output "$TESTS/mpi_transport_raw_tests"
+run_case raw_mpi_tcp "$MPIRUN" --mca pml ob1 --mca btl self,tcp "${TCP_IFACE[@]}" "${RAW_ARGS[@]}" \
+  "$TESTS/mpi_transport_raw_tests"
+
+if [ "$NUM_HOSTS" -eq 0 ]; then
+  run_case raw_mpi_ucx "$MPIRUN" --mca pml ucx --mca pml_ucx_tls any --mca pml_ucx_devices any -x UCX_TLS=sm,self \
+    "${RAW_ARGS[@]}" "$TESTS/mpi_transport_raw_tests"
+fi
 
 run_case tt_metal_tcp "${TTRUN[@]}" --transport tcp --rank-binding "$BINDING" --mpi-args "$TTRUN_MPI_ARGS" \
   "$TESTS/mpi_transport_distributed_context_tests"
@@ -136,7 +152,7 @@ elif [ "$ROCE_PML_OK" -eq 0 ]; then
     --rank-binding "$BINDING" --mpi-args "$TTRUN_MPI_ARGS" "$TESTS/mpi_transport_distributed_context_tests"
 elif [ -z "$NO_RDMA" ]; then
   run_case raw_mpi_roce env LD_LIBRARY_PATH="$ROCE_LD" "$ROCE_MPIRUN" --mca pml ucx -x UCX_TLS=rc,self -x LD_LIBRARY_PATH \
-    --host "$SLOTS" -np "$NUM_HOSTS" --bind-to none --tag-output "$TESTS/mpi_transport_raw_tests"
+    "${RAW_ARGS[@]}" "$TESTS/mpi_transport_raw_tests"
 
   # a job tt-run ran again over TCP passed without RoCE: that is a failure here
   run_case tt_metal_roce --reject "runs over TCP instead" "${TTRUN[@]}" --transport roce --rank-binding "$BINDING" \
@@ -144,7 +160,7 @@ elif [ -z "$NO_RDMA" ]; then
 else
   echo "  roce: no ACTIVE RDMA port on $NO_RDMA: checking that the RoCE launches stop there and tt-run falls back to TCP"
   run_case raw_mpi_roce_stops --fails --require "E101 ROCE_NO_RDMA_PORT" env LD_LIBRARY_PATH="$ROCE_LD" "$ROCE_MPIRUN" \
-    --mca pml ucx -x UCX_TLS=rc,self -x LD_LIBRARY_PATH --host "$SLOTS" -np "$NUM_HOSTS" --bind-to none --tag-output \
+    --mca pml ucx -x UCX_TLS=rc,self -x LD_LIBRARY_PATH "${RAW_ARGS[@]}" \
     "$(pwd)/build/tools/scaleout/tt-run-rank" -- "$TESTS/mpi_transport_raw_tests"
 
   run_case tt_metal_roce_falls_back --require "runs over TCP instead.*E101" "${TTRUN[@]}" --transport roce \
@@ -152,6 +168,6 @@ else
 fi
 
 if [ "$DRY_RUN" -eq 1 ]; then echo "=== dry run: nothing was run"
-elif [ "$FAILS" -eq 0 ]; then echo "=== MPI transport multihost: all cases passed"
-else echo "::error::=== MPI transport multihost: $FAILS case(s) failed"; fi
+elif [ "$FAILS" -eq 0 ]; then echo "=== MPI transport: all cases passed"
+else echo "::error::=== MPI transport: $FAILS case(s) failed"; fi
 exit "$FAILS"

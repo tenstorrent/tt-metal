@@ -1266,18 +1266,9 @@ fi # teardown-sanity-ttmetal
 ######################################
 if run_group "mpi-transport"; then
 
-# tt-run's Open MPI: the install mpirun-ulfm resolves into, else the mpirun on PATH (as get_mpi_launcher finds it)
-MPIRUN=mpirun; command -v mpirun-ulfm >/dev/null && MPIRUN="$(dirname "$(readlink -f "$(command -v mpirun-ulfm)")")/mpirun"
-MPI_TRANSPORT_TESTS=./build/test/tt_metal/multihost
-
-# layer 1, tcp: the ob1 PML over the TCP BTL
-TT_FABRIC_TEST_TIMEOUT=60s run_test "$MPIRUN" --allow-run-as-root --oversubscribe -np 3 --mca pml ob1 --mca btl self,tcp "$MPI_TRANSPORT_TESTS/mpi_transport_raw_tests"
-# layer 1, ucx: the UCX PML over shared memory (the UCX path without RDMA)
-TT_FABRIC_TEST_TIMEOUT=60s run_test "$MPIRUN" --allow-run-as-root --oversubscribe -np 3 --mca pml ucx --mca pml_ucx_tls any --mca pml_ucx_devices any -x UCX_TLS=sm,self "$MPI_TRANSPORT_TESTS/mpi_transport_raw_tests"
-# layer 2, tcp: two ranks of tt-metal's DistributedContext (no device opened)
-# --transport roce without RDMA: each rank reports E101, tt-run warns and runs the job again over TCP
-TT_FABRIC_TEST_TIMEOUT=90s run_test bash tests/tt_metal/multihost/mpi_transport/check_roce_falls_back_to_tcp.sh
-TT_FABRIC_TEST_TIMEOUT=120s run_test tt-run --transport tcp --rank-binding tests/tt_metal/distributed/config/dual_bh_galaxy_rank_binding.yaml --mpi-args "--allow-run-as-root --oversubscribe" "$MPI_TRANSPORT_TESTS/mpi_transport_distributed_context_tests"
+# This host alone: raw MPI over tcp and ucx (shared memory), tt-run over tcp, and roce, which on this lane (no RDMA)
+# checks that each rank reports E101 and tt-run falls back to TCP
+TT_FABRIC_TEST_TIMEOUT=300s run_test bash tests/scripts/multihost/run_mpi_transport_tests.sh
 
 fi # mpi-transport
 

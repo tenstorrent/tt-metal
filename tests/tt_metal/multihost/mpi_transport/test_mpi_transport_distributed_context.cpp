@@ -13,7 +13,6 @@
 
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include "tests/tt_metal/multihost/common/multihost_test_tools.hpp"
-#include "gtest_rank_output.hpp"
 
 namespace {
 
@@ -102,7 +101,9 @@ TEST(MpiTransportDistributedContext, AllReduceSumsTheRanks) {
 // Not multihost_main: that one skips every test when the MPI build has no ULFM, and these need none.
 int main(int argc, char** argv) {
     DistributedContext::create(argc, argv);
-    mpi_transport::set_rank_gtest_output(*DistributedContext::get_current_world()->rank());
+    if (*DistributedContext::get_current_world()->rank() != 0) {  // one report per job, rank 0's: all ranks agree
+        GTEST_FLAG_SET(output, "");
+    }
     ::testing::InitGoogleTest(&argc, argv);
     const int rc = RUN_ALL_TESTS();
     return multihost::common::all_reduce_value(rc, ReduceOp::MAX, DistributedContext::get_current_world());
