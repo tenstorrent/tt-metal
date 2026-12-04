@@ -85,7 +85,9 @@ def test_c_non_aligned_affine(device, layout, affine, affine_dtype, affine_layou
 
 
 @pytest.mark.parametrize("layout", [TILE, RM], ids=["tile", "rm"])
-@pytest.mark.parametrize("dtype", [BF16, F32], ids=["bf16", "fp32"])
+@pytest.mark.parametrize(
+    "dtype", [pytest.param(BF16, id="bf16"), pytest.param(F32, id="fp32", marks=pytest.mark.merge_gate)]
+)
 def test_hw_and_c_non_aligned(device, layout, dtype):
     """Both edges partial: the last tile row's pad rows are k-filled, the pad columns masked."""
     torch.manual_seed(0)

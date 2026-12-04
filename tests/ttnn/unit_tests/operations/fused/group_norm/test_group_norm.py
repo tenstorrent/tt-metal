@@ -89,7 +89,7 @@ def _run_and_check(device, shape, num_groups, *, layout, affine="gamma_beta", ep
 SHAPES = [
     pytest.param((1, 1, 32, 32), 1, id="single_tile"),
     pytest.param((1, 1, 64, 128), 4, id="multi_tile_cg32"),
-    pytest.param((1, 1, 256, 320), 32, id="cg10_two_spans"),
+    pytest.param((1, 1, 256, 320), 32, id="cg10_two_spans", marks=pytest.mark.merge_gate),
     pytest.param((1, 1, 64, 160), 8, id="cg20_one_span"),
     pytest.param((2, 1, 128, 192), 8, id="multi_batch_cg24"),
     pytest.param((1, 1, 128, 448), 8, id="nonsquare_cg56"),
@@ -111,7 +111,7 @@ def test_groupnorm_shapes(device, shape, num_groups, layout):
 @pytest.mark.parametrize(
     "shape, num_groups",
     [
-        pytest.param((1, 1, 256, 320), 32, id="cg10"),
+        pytest.param((1, 1, 256, 320), 32, id="cg10", marks=pytest.mark.merge_gate),
         pytest.param((2, 1, 128, 192), 8, id="multi_batch_cg24"),
     ],
 )

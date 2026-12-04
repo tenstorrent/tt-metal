@@ -101,7 +101,7 @@ def _affine(device, C, layout=RM):
         # SDXL VAE decoder norm_out shape (DRAM interleaved, num_out_blocks tuning on the native op).
         pytest.param((1, 1, 4096, 256), 32, False, id="vae_dram"),
         # SDXL UNet resnet norm (block sharded input, memory_config=input's own).
-        pytest.param((1, 1, 1024, 640), 32, True, id="unet_block_sharded"),
+        pytest.param((1, 1, 1024, 640), 32, True, id="unet_block_sharded", marks=pytest.mark.merge_gate),
     ],
 )
 def test_native_call_matches_new_call(device, shape, num_groups, sharded):
