@@ -511,3 +511,54 @@ amortized.  Matches the design-doc estimate of ~540 cycles per output tile.
   so the unscramble loop can iterate over multiple output tiles.
 - 2D rfft (rfft of rows + full FFT of cols) for cryo-EM 4096² — tracked
   separately.
+
+---
+
+## Phase 2c-2 — LANDED (commit `79ff753a44c`)
+
+Widens the scope to `N_logical ∈ {4096, 8192}` by generalizing the
+SFPU unscramble loop to `HALF_TILES ∈ {1, 2}`.
+
+### Measured on WH (B=16, fp32, 100 iters)
+
+| N    | torch.fft.rfft (CPU) | ttnn complex FFT | **ttnn rfft (2c-2)** | **speedup** |
+|------|----------------------|------------------|----------------------|-------------|
+| 4096 | 65.5 us  (1.00 ns/pt)  | 1501.7 us (22.91 ns/pt) | **831.1 us (12.68 ns/pt)**  | **1.81×** |
+| 8192 | 206.9 us (1.58 ns/pt)  | 3114.6 us (23.76 ns/pt) | **1739.6 us (13.27 ns/pt)** | **1.79×** |
+
+At N=4096, bit-identical to Phase 2c-1 (`rel_err=1.809e-07`) — proves
+the `(1) → (HALF_TILES=1)` change is a no-op on the single-tile path.
+At N=8192, `rel_err=1.745e-07` — essentially the same noise floor
+as 4096, confirming the per-tile SFPU math composes cleanly.
+
+### Scaling
+
+Only +4.7% ns/pt going from N=4096 to N=8192 at the rfft; +3.7% on the
+complex-SPL baseline.  HALF_TILES=2 pays the SFPU unscramble cost twice
+without any observable writer↔compute serialization penalty — no
+double-buffering of Z_K/Z_MK needed.
+
+### What landed
+
+1. `566af00d5ca` — generalized compute kernel helpers (`sfpu_binop_push_at`,
+   `sfpu_binop_pack_at`, `cmul_at`, `combine_and_scale_pack_at`), scope
+   relaxed in factory + test.  **(This commit was correct for 4096 but
+   produced garbage at 8192 — see next.)**
+2. `79ff753a44c` — the real fix: flip Z_K/Z_MK/UNSCR/OUTER_TW CBs from
+   "1 entry × HALF_TILES tiles" to "HALF_TILES entries × 1 tile each".
+   Metal 2.0 → LLK bridge counts tiles (not entries) for reserve/wait/
+   push/pop, and DMA-driven CBs happened to work at HALF_TILES=1 because
+   only slot 0 was ever accessed.  At HALF_TILES=2, tile 1 was written
+   to L1 by DMA/pack but never `push_back`'d to LLK's tile counter,
+   leaving it in "written-but-not-visible" limbo and corrupting the
+   downstream consumer.  Lesson: for any CB whose consumer uses
+   `copy_tile(..., tile_idx > 0, ...)` or whose producer uses
+   `pack_tile(..., tile_idx > 0, ...)`, size it as N single-tile entries,
+   not 1 multi-tile entry.
+
+### What's NOT in Phase 2c-2
+
+- N_logical ≥ 16384 (HALF_TILES ≥ 4) — tracked as Phase 2c-3.
+  The compute primitives are already generic; main remaining question
+  is whether writer↔compute need double-buffering at that scale.
+- 2D rfft for cryo-EM 4096² — tracked separately.
