@@ -7,15 +7,17 @@ Edge-path coverage for `ttnn.reshape` of a TILE-layout tensor on Quasar when the
 
 WHAT IT COVERS
 --------------
-On Quasar this program runs three reader/writer pairs on every core and deals the core's output tiles to them in
-contiguous chunks, the first pairs taking one tile more when the count does not divide by three. A pair whose
-chunk is empty exits at once. The cases walk the deal, counted in output tiles per core:
+On Quasar this program runs up to three reader/writer pairs on every core: one for each output tile of the
+busiest core, three at most. It deals a core's output tiles to the pairs in contiguous chunks, the first pairs
+taking one tile more when the count does not divide evenly. A pair whose chunk is empty exits at once. The cases
+walk the pair count and the deal, counted in output tiles per core:
 
-  - 1: one pair works, two exit empty;
-  - 2: two pairs work, one exits empty;
-  - 3: one tile for each pair;
-  - 4 and 7: uneven chunks (2, 1, 1 and 3, 2, 2);
-  - half of the cores hold 2 tiles and the other half 1, so both empty-pair cases meet in one program.
+  - 1: a single pair, the program Wormhole and Blackhole run;
+  - 2: two pairs, one tile each;
+  - 3: three pairs, one tile each;
+  - 4 and 7: three pairs with uneven chunks (2, 1, 1 and 3, 2, 2);
+  - half of the cores hold 2 tiles and the other half 1: two pairs, and on the cores with 1 tile the second
+    pair exits empty.
 
 Further cases use the 32-bit data types and keep the tensors in L1.
 
@@ -81,8 +83,8 @@ def _run_reshape(device, input_tile_rows, output_tiles_times_two_per_core, dtype
 @pytest.mark.parametrize(
     "input_tile_rows, output_tiles_times_two_per_core",
     [
-        pytest.param(2, 2, id="1_tile_per_core_two_pairs_empty"),
-        pytest.param(2, 4, id="2_tiles_per_core_one_pair_empty"),
+        pytest.param(2, 2, id="1_tile_per_core_single_pair"),
+        pytest.param(2, 4, id="2_tiles_per_core_two_pairs"),
         pytest.param(2, 6, id="3_tiles_per_core_one_each"),
         pytest.param(2, 8, id="4_tiles_per_core_uneven_chunks"),
         pytest.param(2, 14, id="7_tiles_per_core_uneven_chunks"),
@@ -97,7 +99,7 @@ def test_quasar_reshape_tiled_tiles_per_core(device, input_tile_rows, output_til
 @pytest.mark.parametrize(
     "input_tile_rows, output_tiles_times_two_per_core",
     [
-        pytest.param(2, 4, id="2_tiles_per_core_one_pair_empty"),
+        pytest.param(2, 4, id="2_tiles_per_core_two_pairs"),
         pytest.param(2, 14, id="7_tiles_per_core_uneven_chunks"),
     ],
 )
@@ -108,7 +110,7 @@ def test_quasar_reshape_tiled_32bit(device, input_tile_rows, output_tiles_times_
 @pytest.mark.parametrize(
     "input_tile_rows, output_tiles_times_two_per_core",
     [
-        pytest.param(2, 2, id="1_tile_per_core_two_pairs_empty"),
+        pytest.param(2, 2, id="1_tile_per_core_single_pair"),
         pytest.param(2, 14, id="7_tiles_per_core_uneven_chunks"),
     ],
 )
