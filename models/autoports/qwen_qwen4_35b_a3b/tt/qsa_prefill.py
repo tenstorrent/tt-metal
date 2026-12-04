@@ -68,12 +68,14 @@ def rup(a, b):
 # ------------------------------------------------------------------------------------------------------- module
 class QsaPrefill:
     def __init__(self, mesh, state, layers=QSA_LAYERS, host_w: dict | None = None, cache_dir: str = DEFAULT_CACHE,
-                 q_chunk: int = 2048, debug: bool = False, score_kernel: bool = True):  # fmt: skip
+                 q_chunk: int = 2048, debug: bool = False, score_kernel: bool = True,
+                 mask_tiles: bool = True):  # fmt: skip
         """host_w: {L: host_weights dict} (default: from the checkpoint via the cache files)"""
         self.mesh, self.state = mesh, state
         self.ndev = int(mesh.get_num_devices())
         self.q_chunk = q_chunk
         self.score_kernel = score_kernel
+        self.mask_tiles = mask_tiles
         self.debug = debug
         self.dbg = {}
         g = mesh.compute_with_storage_grid_size()
@@ -230,6 +232,21 @@ class QsaPrefill:
             cbs=cbs,
         )
         ttnn.generic_op([iq, kc, btd, scores], prog)
+
+    def _select_tiles(self, scores, mask, dbg, p0, nvalid, nrows, Tp, gmax, qc, kc):
+        """selection + the additive mask as bf16 TILES (qsa_pf_selt.cpp)"""
+        nr = 2 * len(self.cores)
+        assert gmax < 65536 and gmax % 32 == 0
+        scr = rup(2 * gmax * 4 + 65536 + 2048 + 32 * gmax // 8 + 8 * 2048 + 2048, 64)
+        assert 2 * scr < 1200 * 1024, f"select scratch {scr} B per RISC"
+        sca = scores.buffer_address() if scores is not None else 0
+
+        def args(i, risc):
+            return [sca, gmax * 4, mask.buffer_address(), dbg.buffer_address() if dbg is not None else 0, p0, nvalid,
+                    nrows, Tp, 2 * i + risc, nr, risc * scr, gmax, qc, kc]  # fmt: skip
+
+        io = ([scores] if scores is not None else []) + ([dbg] if dbg is not None else []) + [mask]
+        ttnn.generic_op(io, self._dm_program("qsa_pf_selt.cpp", args, scr))
 
     # -------------------------------------------------------------------------------------------- plan
     def _plan(self, slot, pos0, S):
@@ -406,15 +423,19 @@ class QsaPrefill:
                 ssum = ttnn.mul(ttnn.add(ttnn.add(ttnn.add(hs[0], hs[1]), hs[2]), hs[3]), 1.0 / math.sqrt(R.IXD))
                 scores = ttnn.to_layout(ssum, ttnn.ROW_MAJOR_LAYOUT)
             self._mark("indexer scores")
-            mask = self._zeros((1, 1, n, Tp), BF16, ttnn.ROW_MAJOR_LAYOUT)
             seld = self._zeros((1, 1, n, 16), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT) if dbg is not None else None
-            self._select(scores, mask, seld, pos0 + c0, max(0, min(n, S - c0)), n, Tp, Gp)
+            qc, kc_ = 128 if n % 128 == 0 else 32, 128
+            if self.mask_tiles:
+                mask = ttnn.empty([1, 1, n, Tp], BF16, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
+                self._select_tiles(scores, mask, seld, pos0 + c0, max(0, min(n, S - c0)), n, Tp, Gp, qc, kc_)
+            else:
+                mask = self._zeros((1, 1, n, Tp), BF16, ttnn.ROW_MAJOR_LAYOUT)
+                self._select(scores, mask, seld, pos0 + c0, max(0, min(n, S - c0)), n, Tp, Gp)
+                mask = ttnn.to_layout(mask, ttnn.TILE_LAYOUT)
             if dbg is not None:
                 dbg.setdefault("sel", []).append(seld)
                 dbg.setdefault("scores", []).append(scores)
-            mask = ttnn.to_layout(mask, ttnn.TILE_LAYOUT)
             self._mark("select + mask")
-            qc, kc_ = 128 if n % 128 == 0 else 32, 128
             nq, nk = n // qc, Tp // kc_
             bm = torch.zeros(1, 1, nq, nk, dtype=torch.int32)
             for i in range(nq):

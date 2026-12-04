@@ -247,7 +247,7 @@ def run_rand(ttnn, mesh, args):
     hw = random_host_weights(0)
     w = R.Weights(hw["q_norm"], hw["k_norm"], hw["iq_norm"], hw["ik_norm"])
     st = DeviceState(mesh, B=1, max_ctx=S, layers=[3], qsa_weights={3: w})
-    qp = QsaPrefill(mesh, st, layers=[3], host_w={3: hw}, debug=True)
+    qp = QsaPrefill(mesh, st, layers=[3], host_w={3: hw}, debug=True, mask_tiles=args.rand_mask_tiles)
     g = torch.Generator().manual_seed(1)
     x = torch.randn(S, 2048, generator=g)
     p0 = 0
@@ -304,22 +304,29 @@ def run_time(ttnn, mesh, args):
         hw = random_host_weights(0)
         w = R.Weights(hw["q_norm"], hw["k_norm"], hw["iq_norm"], hw["ik_norm"])
         st = DeviceState(mesh, B=1, max_ctx=S, layers=[3], qsa_weights={3: w})
-        qp = QsaPrefill(mesh, st, layers=[3], host_w={3: hw})
         g = torch.Generator().manual_seed(1)
         x = torch.randn(1, 1, S, 2048, generator=g)
         xd = ttnn.to_device(ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
                                             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)), mesh)  # fmt: skip
-        for it in range(2):
-            qp.prof = {} if it == 1 else None
-            ttnn.synchronize_device(mesh)
-            t0 = time.time()
-            qp(3, xd, slot=0, pos0=0, S=S)
-            ttnn.synchronize_device(mesh)
-            dt = time.time() - t0
-        print(f"S={S}: {dt * 1e3:.1f} ms per QSA layer (2nd run)")
-        for k, v in (qp.prof or {}).items():
-            print(f"   {k:28s} {v * 1e3:9.2f} ms")
-        del qp, st
+        variants = [("ttnn scores + RM mask", dict(score_kernel=False, mask_tiles=False)),
+                    ("score kernel + RM mask", dict(score_kernel=True, mask_tiles=False)),
+                    ("score kernel + tile mask", dict(score_kernel=True, mask_tiles=True))]  # fmt: skip
+        if S > 8192:
+            variants = variants[1:]
+        for name, kw in variants:
+            qp = QsaPrefill(mesh, st, layers=[3], host_w={3: hw}, **kw)
+            for it in range(2):
+                qp.prof = {} if it == 1 else None
+                ttnn.synchronize_device(mesh)
+                t0 = time.time()
+                qp(3, xd, slot=0, pos0=0, S=S)
+                ttnn.synchronize_device(mesh)
+                dt = time.time() - t0
+            print(f"S={S} [{name}]: {dt * 1e3:.1f} ms per QSA layer (2nd run, synchronized sections)")
+            for k, v in (qp.prof or {}).items():
+                print(f"   {k:28s} {v * 1e3:9.2f} ms")
+            del qp
+        del st
 
 
 def main():
@@ -329,6 +336,7 @@ def main():
     ap.add_argument("--chunked", action="store_true")
     ap.add_argument("--time", type=int, nargs="*", default=[])
     ap.add_argument("--rand", type=int, nargs="*", default=[], help="random case: chunk lengths (slot 0)")
+    ap.add_argument("--rand-mask-tiles", type=int, default=0, help="random case on the tile-mask path (default: RM)")
     args = ap.parse_args()
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh, open_mesh
 
@@ -336,13 +344,22 @@ def main():
     import ttnn
 
     ok = True
+    import traceback
+
+    def part(fn):
+        try:
+            return fn(ttnn, mesh, args)
+        except Exception:
+            traceback.print_exc()
+            return False
+
     try:
-        if args.golden or args.chunked:
-            ok &= run_golden(ttnn, mesh, args)
         if args.rand:
-            ok &= run_rand(ttnn, mesh, args)
+            ok &= part(run_rand)
         if args.time:
-            run_time(ttnn, mesh, args)
+            part(run_time)
+        if args.golden or args.chunked:
+            ok &= part(run_golden)
     finally:
         close_mesh(mesh)
     print("PASS" if ok else "FAIL")
