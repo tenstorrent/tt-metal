@@ -489,7 +489,11 @@ def test_matmul(
                 # reads these images and the StimuliConfig writes the same bytes
                 # verbatim, so the two sides cannot drift apart.
                 stimuli_A, stimuli_B = generate_golden.pack_stimuli(
-                    [stimuli_A, stimuli_B], formats.input_format
+                    [stimuli_A, stimuli_B],
+                    # Named per operand. heavyweight_golden_applies only
+                    # admits matching formats today, so one would do, but
+                    # this stays right if that clause ever widens.
+                    [formats.input_format, formats.input_format_B],
                 )
                 golden_tensor = generate_golden.run(
                     [stimuli_A, stimuli_B],

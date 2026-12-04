@@ -163,8 +163,6 @@ def test_eltwise_binary_reuse_dest_quasar(
     perf_report=None,
 ):
 
-    use_mx = formats.input_format.is_mx_format() or formats.output_format.is_mx_format()
-
     tile_rows, tile_cols = tile_dimensions
     face_r_dim, num_faces_r_dim, num_faces_c_dim = get_tile_params(
         [tile_rows, tile_cols]
@@ -219,6 +217,9 @@ def test_eltwise_binary_reuse_dest_quasar(
     src_B_t = src_B_tilized.flatten()
 
     # No MX pre-quantization: one packer for both, so pre-quantizing rounds twice.
+    # What the StimuliConfig below writes to L1: the tensors, unless the golden
+    # has already packed them.
+    stimuli_A, stimuli_B = src_A_t, src_B_t
 
     golden_dest = []
     # Bound either way, so a run mode that reaches the comparison without a
@@ -230,8 +231,17 @@ def test_eltwise_binary_reuse_dest_quasar(
         generate_golden = get_golden(
             Op.EltwiseBinaryReuseDest, QUASAR, mathop, math_fidelity, reuse_dest_type
         )
-        golden_tensor = generate_golden.run(
+        # Packed once and shared, as the eltwise and matmul tests do: the
+        # golden reads these images and the StimuliConfig writes the same
+        # bytes verbatim, so the two sides cannot disagree about the lattice.
+        stimuli_A, stimuli_B = generate_golden.pack_stimuli(
             [src_A_t, src_B_t],
+            formats.input_format,
+            num_faces=num_faces,
+            face_r_dim=face_r_dim,
+        )
+        golden_tensor = generate_golden.run(
+            [stimuli_A, stimuli_B],
             formats.input_format,
             formats.output_format,
             # A Float32 input does not name its own register family, so the
@@ -284,9 +294,9 @@ def test_eltwise_binary_reuse_dest_quasar(
             LOOP_FACTOR(loop_factor),
         ],
         "variant_stimuli": StimuliConfig(
-            src_A_t,
+            stimuli_A,
             formats.input_format,
-            src_B_t,
+            stimuli_B,
             formats.input_format,
             formats.output_format,
             tile_count_A=tile_cnt_input,
