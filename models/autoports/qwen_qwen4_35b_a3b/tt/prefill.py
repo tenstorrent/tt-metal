@@ -64,6 +64,7 @@ class Opts:
         self.dense_fid = "hifi2"  # bf8 dense / experts
         self.router_fid = "hifi4"
         self.moe_chunk = 8192  # tokens per MoE sub-pass (bounds the gathered rows)
+        self.router_fp32_x = False  # router matmul on fp32 x (else bf16 x)
         self.topology = ttnn.Topology.Linear
         for k, v in kw.items():
             assert hasattr(self, k), k
@@ -356,7 +357,8 @@ class Prefill:
         Sl = x.shape[-2]
         Sp = Sl * NCHIP
         x16 = ttnn.typecast(x, ttnn.bfloat16)
-        logits = ttnn.matmul(x16, w["router"], dtype=ttnn.float32, compute_kernel_config=cfg[self.o.router_fid],
+        xr = x if self.o.router_fp32_x else x16  # fp32 activations: fewer near-tie route flips than bf16 x
+        logits = ttnn.matmul(xr, w["router"], dtype=ttnn.float32, compute_kernel_config=cfg[self.o.router_fid],
                              memory_config=DRAM)  # fmt: skip
         lg = rows_of(logits, S)
         ttnn.deallocate(logits)

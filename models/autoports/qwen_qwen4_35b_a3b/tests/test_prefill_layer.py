@@ -73,6 +73,7 @@ def main():
     ap.add_argument("--out", default="")
     ap.add_argument("--dense-fid", default="hifi2")
     ap.add_argument("--gr-fid", default="hifi4")
+    ap.add_argument("--router-fp32", action="store_true")
     a = ap.parse_args()
     idx = json.load(open(os.path.join(GOLD, "index.json")))
     sub = idx["positions_subset"]
@@ -91,7 +92,13 @@ def main():
 
                 st = DeviceState(mesh, B=1, max_ctx=max(4096, a.S), layers=[L])
                 qsa = QsaPrefill(mesh, st, layers=[L])
-            pf = PF.Prefill(mesh, layers=[L], head=False, qsa=qsa, opts=PF.Opts(dense_fid=a.dense_fid, gr_fid=a.gr_fid))
+            pf = PF.Prefill(
+                mesh,
+                layers=[L],
+                head=False,
+                qsa=qsa,
+                opts=PF.Opts(dense_fid=a.dense_fid, gr_fid=a.gr_fid, router_fp32_x=a.router_fp32),
+            )
             load_s = time.time() - t0
             rec = {}
             carry, _ = pf.run(
