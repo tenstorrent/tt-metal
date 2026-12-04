@@ -96,7 +96,8 @@ def test_vae_decode_time(mesh_device):
         for r in range(reps):
             pipe.vae.stats = {}
             frames = pipe.decode_video(latent)
-            run = {"decode_s": pipe.timings["vae_decode_s"], "post_s": pipe.timings["vae_post_s"], **pipe.vae.stats}
+            run = {"decode_s": pipe.timings["vae_decode_s"], "post_s": pipe.timings["vae_post_s"], **pipe.vae.stats,
+                   **{k: pipe.timings[k] for k in ("vae_dispatch_s", "vae_device_done_s") if k in pipe.timings}}  # fmt: skip
             logger.info(f"VAE decode [{name}] {r}: {json.dumps(run)}, frames {frames.shape}")
             runs.append(run)
         res = {"env": env, "first": runs[0], "warm": runs[1:], "frame_mean": float(frames.mean())}
