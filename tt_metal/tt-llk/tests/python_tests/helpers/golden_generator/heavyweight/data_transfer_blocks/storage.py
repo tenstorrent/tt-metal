@@ -401,8 +401,10 @@ def truncate_to_l1_lattice(
     """Quantize toward zero onto `l1_format`'s lattice, or None if unmodelled.
 
     For a packer that truncates where the codec would round, leaving the codec
-    no rounding to do. Spacing only, so range is the codec's call, and for
-    Fp8_e4m3 that means overflow to NaN above 464 rather than saturation.
+    no rounding to do. Spacing only, so it never clamps, but moving toward zero
+    still lands every Fp8_e4m3 datum in (448, 480) on 448. Range is the codec's
+    call from 480 up, the first lattice point past the maximum, where it
+    overflows to NaN rather than saturating.
     Returns None for the MX family and the block floats, which go through
     :func:`round_to_block_lattice`.
     """

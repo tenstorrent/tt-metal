@@ -157,9 +157,10 @@ def test_the_l1_lattice_truncates_onto_a_value_the_format_holds(
     """Truncation moves toward zero and lands on the format's grid.
 
     The grid is read off the bits, not by truncating twice, which a rule that
-    keeps one bit too many would survive. Spacing only, so an out-of-range
-    input comes back out of range, pinned by
-    :func:`test_the_e4m3_codec_overflows_rather_than_saturating`.
+    keeps one bit too many would survive. Spacing only, so it never clamps,
+    but moving toward zero can still pull an out-of-range datum back onto the
+    maximum. :func:`test_the_l1_lattice_hands_e4m3_range_to_the_codec_only_above_the_next_step`
+    pins where that stops.
     """
     keep = L1_MANTISSA_BITS[l1_format]
     values = _distribution(distribution)
@@ -536,6 +537,9 @@ def test_the_output_flush_leaves_integers_alone():
 #: nearest sends everything up to 448 + 16 back down to 448.
 E4M3_MAX_FINITE = 448.0
 E4M3_OVERFLOW_ABOVE = 464.0
+#: The first lattice point past the maximum. Truncation toward zero cannot
+#: reach past it, so below it no datum stays out of range.
+E4M3_NEXT_LATTICE_STEP = 480.0
 
 
 def test_the_e4m3_codec_overflows_rather_than_saturating():
@@ -564,11 +568,24 @@ def test_the_e4m3_codec_overflows_rather_than_saturating():
     assert torch.isnan(out[3])
 
 
-def test_the_l1_lattice_leaves_the_e4m3_range_to_the_codec():
-    """Truncation is spacing only. It hands the codec a value the format cannot
-    hold and lets the codec decide. Named to match its partner above so the
-    split is findable from either side."""
-    values = torch.tensor([1e30, -1e30])
+def test_the_l1_lattice_hands_e4m3_range_to_the_codec_only_above_the_next_step():
+    """Truncation is spacing only, but spacing still decides range below 480.
+
+    Everything in (448, 480) truncates onto 448, so on a truncating packer the
+    codec sees it already in range and never overflows. From 480 up the value
+    survives and the codec decides. Named to match its partner above so the
+    split is findable from either side.
+    """
+    below = torch.tensor([E4M3_MAX_FINITE + 0.25, 470.0, -470.0])
+    out = truncate_to_l1_lattice(below, DataFormat.Fp8_e4m3)
+    assert out is not None
+    assert torch.all(out.abs() == E4M3_MAX_FINITE), (
+        f"a datum between {E4M3_MAX_FINITE} and {E4M3_NEXT_LATTICE_STEP} no "
+        f"longer truncates onto the maximum, so the range split described "
+        f"here and in storage.py is stale"
+    )
+
+    values = torch.tensor([E4M3_NEXT_LATTICE_STEP, 1e30, -1e30])
     out = truncate_to_l1_lattice(values, DataFormat.Fp8_e4m3)
     assert out is not None
     assert torch.all(out.abs() > E4M3_MAX_FINITE), (
