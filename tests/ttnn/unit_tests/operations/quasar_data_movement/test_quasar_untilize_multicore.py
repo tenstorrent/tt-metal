@@ -7,14 +7,16 @@ Edge-path coverage for `ttnn.untilize` on Quasar (interleaved input, default mul
 
 WHAT IT COVERS
 --------------
-On Quasar this program reads up to 32 tiles per barrier and lets four data-movement cores write the rows of
-each block (one block = one row of tiles across the tensor width). The cases walk the paths where the
-batching and the split of blocks over cores and writers can go wrong:
+On Quasar this program reads up to 32 tiles per barrier (one block = one row of tiles across the tensor width).
+When the busiest core holds 4 or more blocks, four data-movement cores write the rows of each block; below
+that a single core writes them, as on Wormhole and Blackhole. The cases walk the paths where the batching, the
+writer rule and the split of blocks over cores and writers can go wrong:
 
   - blocks wider than one batch. A batch has to end at the block boundary, so a 33-tile block is read as
-    32 + 1, a 37-tile block as 32 + 5 and a 64-tile block as 32 + 32;
-  - a last core that receives fewer blocks than the others;
-  - a single block per core;
+    32 + 1, a 37-tile block as 32 + 5 and a 64-tile block as 32 + 32. The 37-tile block runs with one writer
+    and with four;
+  - 1, 2 and 3 blocks per core, which keep one writer, and 4, which takes four;
+  - a last core that receives 3 blocks while the others hold 4, so four writers serve a core below the rule;
   - float32 and int32, whose tiles are twice the size of bfloat16 tiles;
   - input and output in L1 instead of DRAM.
 
@@ -74,6 +76,7 @@ def _run_untilize(device, blocks_per_core, last_core_blocks, width_tiles, dtype,
 
 # (blocks on every core but the last, blocks on the last core, block width in tiles)
 _ONE_BLOCK_PER_CORE = (1, 1, 2)
+_THREE_BLOCKS_PER_CORE = (3, 3, 4)
 _UNEVEN_SPLIT = (4, 3, 4)
 _SHORT_LAST_BATCH = (2, 2, 37)
 
@@ -82,11 +85,13 @@ _SHORT_LAST_BATCH = (2, 2, 37)
     "blocks_per_core, last_core_blocks, width_tiles",
     [
         pytest.param(*_ONE_BLOCK_PER_CORE, id="one_block_per_core"),
+        pytest.param(*_THREE_BLOCKS_PER_CORE, id="three_blocks_per_core_one_writer"),
         pytest.param(*_UNEVEN_SPLIT, id="last_core_one_block_short"),
         pytest.param(4, 4, 16, id="16_tile_blocks"),
         pytest.param(2, 2, 32, id="32_tile_blocks_one_full_batch"),
         pytest.param(2, 2, 33, id="33_tile_blocks_batch_plus_one"),
         pytest.param(*_SHORT_LAST_BATCH, id="37_tile_blocks_short_last_batch"),
+        pytest.param(4, 4, 37, id="37_tile_blocks_four_writers"),
         pytest.param(2, 2, 64, id="64_tile_blocks_two_full_batches"),
     ],
 )
@@ -109,6 +114,7 @@ def test_quasar_untilize_multicore_32bit(device, blocks_per_core, last_core_bloc
 @pytest.mark.parametrize(
     "blocks_per_core, last_core_blocks, width_tiles",
     [
+        pytest.param(*_ONE_BLOCK_PER_CORE, id="one_block_per_core"),
         pytest.param(*_UNEVEN_SPLIT, id="last_core_one_block_short"),
         pytest.param(4, 4, 16, id="16_tile_blocks"),
     ],

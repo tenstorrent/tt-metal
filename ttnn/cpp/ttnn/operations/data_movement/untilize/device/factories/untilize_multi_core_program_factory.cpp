@@ -269,9 +269,15 @@ ttnn::device_operation::ProgramArtifacts UntilizeMultiCoreProgramFactory::create
     // the rows of a block are dealt over four DM harts that all consume every block (ALL pattern). A cluster has
     // eight DM harts (QUASAR_DM_CORES_PER_NODE) of which the firmware keeps two, so with the reader this is five
     // of the six a program can use; the sixth stays free so a kernel can be added without re-planning the DM
-    // budget. WH/BH keep the single-hart writer, and so does runtime rows, whose writer derives its row range on
+    // budget. Every DM kernel a program launches delays the start of all of them, and the writer's work grows
+    // with the blocks a core holds, not with their width, so the writer is threaded only from
+    // min_blocks_per_core_for_writer_threads blocks up; below that the later start costs more than the threads
+    // save. WH/BH keep the single-hart writer, and so does runtime rows, whose writer derives its row range on
     // device and has no threaded form.
-    const bool threaded_writer = device->arch() == tt::ARCH::QUASAR && !runtime_rows;
+    constexpr uint32_t min_blocks_per_core_for_writer_threads = 4;
+    const uint32_t blocks_on_busiest_core = std::max(num_input_blocks_per_full_core, num_input_blocks_per_cliff_core);
+    const bool threaded_writer = device->arch() == tt::ARCH::QUASAR && !runtime_rows &&
+                                 blocks_on_busiest_core >= min_blocks_per_core_for_writer_threads;
     const uint32_t writer_threads = threaded_writer ? 4 : 1;
     KernelSpec writer_spec{
         .unique_id = WRITER,
