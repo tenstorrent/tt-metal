@@ -102,7 +102,8 @@ SDPA_EXTRA_SINGLE_K = int(os.environ.get("MAGI2_SDPA_EXTRA_K1", "0"))
 # keep the online softmax (terms below exp(c - 88) of the bound underflow, as terms below the row max do today).
 SDPA_FIXMAX = {
     "on": os.environ.get("MAGI2_SDPA_FIXMAX", "1") == "1",  # default on since session 23 (MAGI2_SDPA_FIXMAX=0: online)
-    "limit": float(os.environ.get("MAGI2_SDPA_FIXMAX_LIMIT", "60")),
+    # 50 since session 23: layer 37 (c 54.4) was further from the CPU reference on audio rows with fixmax (257257)
+    "limit": float(os.environ.get("MAGI2_SDPA_FIXMAX_LIMIT", "50")),
 }
 
 
