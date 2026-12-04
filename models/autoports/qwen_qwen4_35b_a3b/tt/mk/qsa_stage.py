@@ -370,6 +370,72 @@ class XL1:
         return int(self.buf.buffer_address()) if hasattr(self.buf, "buffer_address") else int(self.buf)
 
 
+# debug timestamp marks (kernels/stages/qsa_dm.hpp ts_mark / qsa_compute.hpp tts)
+BR_MARKS = [
+    "start",
+    "prologue cmd",
+    "prologue done",
+    "barrier1",
+    "score issued",
+    "top-k done",
+    "barrier2",
+    "gathers",
+    "own:h1 in",
+    "own:h2 in",
+    "own:h3 in",
+    "own:tie reports",
+    "own:sel in",
+]
+NC_MARKS = [
+    "start",
+    "zeroed",
+    "prologue",
+    "barrier1",
+    "score",
+    "barrier2",
+    "partials sent",
+    "combine",
+    "pro1:ix inputs",
+    "pro1:qi packed",
+    "pro2:start",
+    "pro2:done",
+    "comb:partials in",
+    "comb:out packed",
+]
+
+
+TR_MARKS = ["pix done", "score done", "prest done", "att m", "att l", "att O", "comb 1/l", "comb out"]
+
+
+def phase_report(ts, B, us=None):
+    """per phase: the latest core's arrival, relative to the earliest BRISC start (last loop of the timed program).
+    ts: the "ts" tensor (QsaStage.alloc(debug_ts=True); QsaMk builds with the marks when its tensors carry it), one
+    chip, as torch. us: the step's measured time (calibrates ticks); None: AICLK 1.35 GHz."""
+    a = ts.reshape(64, 64).to(torch.int64) & 0xFFFFFFFF
+    br, nc = a[:, : len(BR_MARKS)], a[:, 32 : 32 + len(NC_MARKS)]
+    t0 = br[:, 0][br[:, 0] > 0].min()
+    rel = lambda v: [(int(x) - int(t0)) for x in v]  # noqa: E731
+    end = max(int(nc[:B, 7].max()), int(br[:, 7].max())) - int(t0)
+    if us is None:
+        us = end / 1350.0
+    scale = us / end if end > 0 else 0  # us per tick (calibrated: the step spans start .. last combine)
+    out = []
+    tr = a[:, 48 : 48 + len(TR_MARKS)]
+    for name, col in (
+        [(f"br:{n}", br[:, i]) for i, n in enumerate(BR_MARKS)]
+        + [(f"nc:{n}", nc[:, i]) for i, n in enumerate(NC_MARKS)]
+        + [(f"tr:{n}", tr[:, i]) for i, n in enumerate(TR_MARKS)]
+    ):
+        v = [x for x in rel(col) if x >= 0 and x < 50 * end]
+        if v:
+            out.append(f"{name} {max(v) * scale:.1f}")
+    print(f"   phases (us, latest core; {end} ticks = {us:.1f} us): " + ", ".join(out))
+    for c in [int(v) for v in os.environ.get("QSA_PERCORE", "").split(",") if v]:  # per-core marks (debug)
+        row = [f"br{i} {(int(br[c, i]) - int(t0)) * scale:.1f}" for i in range(len(BR_MARKS))]
+        row += [f"nc{i} {(int(nc[c, i]) - int(t0)) * scale:.1f}" for i in range(len(NC_MARKS))]
+        print(f"   core {c}: " + ", ".join(row))
+
+
 def _make_qsa_mk():
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import Call, Stage
 
@@ -446,6 +512,8 @@ def _make_qsa_mk():
             lines.append("#define QSA_ONE_STEP 1")
             if "sel" in self.t:  # the selection dump (tests): QsaStage.alloc(debug_sel=True)
                 lines.append("#define QSA_DEBUG_SEL 1")
+            if "ts" in self.t:  # phase timestamps (QsaStage.alloc(debug_ts=True); read back: phase_report)
+                lines.append("#define QSA_DEBUG_TS 1")
             text = "\n".join(lines) + "\n"
             import hashlib
 
@@ -479,7 +547,8 @@ def _make_qsa_mk():
             NC = len(self.cores)
             xys = [tuple(b.noc_xy(c)) for c in self.cores]
             base = [NC, b.batch, xa, addr("kv"), addr("kc"), addr("tail"), addr("bt"), addr("pos"), addr("rope"),
-                    addr("cst"), oa, self.max_blocks * 4, 1, addr("sel") if "sel" in t else 0, xs, xtr, xw[0], xw[1], os_, otr, osem, 0] + mc_rects(
+                    addr("cst"), oa, self.max_blocks * 4, 1, addr("sel") if "sel" in t else 0, xs, xtr, xw[0], xw[1], os_, otr, osem,
+                    addr("ts") if "ts" in t else 0] + mc_rects(
                     xys)  # fmt: skip
             xy = pack_xy(xys)
             idx = {c: i for i, c in enumerate(self.cores)}

@@ -20,7 +20,6 @@ budget).
 """
 
 import argparse
-import os
 import sys
 import time
 
@@ -175,6 +174,8 @@ def layer_cfg_runner(ttnn, mesh, st, t, w, args, B, num_blocks, max_blocks, max_
     w_out = [torch.randn(1024, 2048, generator=gen) / 1024**0.5 for _ in range(nd)]
     x0 = torch.zeros(B, 2048)
     xt = x_tensor(mesh, x0, tr)
+    if args.phases and "ts" not in t:  # QSA phase marks in the layer configuration (one step, AICLK-scaled)
+        t["ts"] = st._put([torch.zeros(64, 64, dtype=torch.int32)] * st.ndev, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
     K = args.x_split  # x tiles split over QSA cores 0..K-1 (XL1 ncores): 1/K of the lockstep x L1
     tpc = R.XW // 32 // K
     xbuf = b.l1_sharded(cores[:K], [tr, R.XW // K], "fp32", tile_rows=tr)
@@ -203,6 +204,10 @@ def layer_cfg_runner(ttnn, mesh, st, t, w, args, B, num_blocks, max_blocks, max_
                             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
         ttnn.copy_host_to_device_tensor(h, xt)
         prog.run()
+        if args.phases:
+            from models.autoports.qwen_qwen4_35b_a3b.tt.mk.qsa_stage import phase_report
+
+            phase_report(st.read(t, "ts")[0], B)
         xs = ttnn.to_torch(ttnn.get_device_tensors(xbuf)[0]).float().reshape(K, tr, R.XW // K)  # shard k: cols k
         xq = xs.permute(1, 0, 2).reshape(tr, R.XW)[:B]
         _, ipcc, _, _ = metrics(xq, mv_in.reference(xin, 0)[:, : R.XW])
@@ -370,71 +375,12 @@ def time_case(ttnn, mesh, st_cls, B, ctx, loops, phases=False, grid=(8, 8)):
           f"-> {fl / us:.2f} of floor")  # fmt: skip
     print(f"   multicast rectangles {[hex(v) for v in st.last_mc]}")
     if phases:
+        from models.autoports.qwen_qwen4_35b_a3b.tt.mk.qsa_stage import phase_report
+
         phase_report(st.read(t, "ts")[0], B, us)
     for v in t.values():
         ttnn.deallocate(v)
     return us, fl
-
-
-BR_MARKS = [
-    "start",
-    "prologue cmd",
-    "prologue done",
-    "barrier1",
-    "score issued",
-    "top-k done",
-    "barrier2",
-    "gathers",
-    "own:h1 in",
-    "own:h2 in",
-    "own:h3 in",
-    "own:tie reports",
-    "own:sel in",
-]
-NC_MARKS = [
-    "start",
-    "zeroed",
-    "prologue",
-    "barrier1",
-    "score",
-    "barrier2",
-    "partials sent",
-    "combine",
-    "pro1:ix inputs",
-    "pro1:qi packed",
-    "pro2:start",
-    "pro2:done",
-    "comb:partials in",
-    "comb:out packed",
-]
-
-
-TR_MARKS = ["pix done", "score done", "prest done", "att m", "att l", "att O", "comb 1/l", "comb out"]
-
-
-def phase_report(ts, B, us):
-    """per phase: the latest core's arrival, relative to the earliest BRISC start (last loop of the timed program)"""
-    a = ts.reshape(64, 64).to(torch.int64) & 0xFFFFFFFF
-    br, nc = a[:, : len(BR_MARKS)], a[:, 32 : 32 + len(NC_MARKS)]
-    t0 = br[:, 0][br[:, 0] > 0].min()
-    rel = lambda v: [(int(x) - int(t0)) for x in v]  # noqa: E731
-    end = max(int(nc[:B, 7].max()), int(br[:, 7].max())) - int(t0)
-    scale = us / end if end > 0 else 0  # us per tick (calibrated: the step spans start .. last combine)
-    out = []
-    tr = a[:, 48 : 48 + len(TR_MARKS)]
-    for name, col in (
-        [(f"br:{n}", br[:, i]) for i, n in enumerate(BR_MARKS)]
-        + [(f"nc:{n}", nc[:, i]) for i, n in enumerate(NC_MARKS)]
-        + [(f"tr:{n}", tr[:, i]) for i, n in enumerate(TR_MARKS)]
-    ):
-        v = [x for x in rel(col) if x >= 0 and x < 50 * end]
-        if v:
-            out.append(f"{name} {max(v) * scale:.1f}")
-    print(f"   phases (us, latest core; {end} ticks = {us:.1f} us): " + ", ".join(out))
-    for c in [int(v) for v in os.environ.get("QSA_PERCORE", "").split(",") if v]:  # per-core marks (debug)
-        row = [f"br{i} {(int(br[c, i]) - int(t0)) * scale:.1f}" for i in range(len(BR_MARKS))]
-        row += [f"nc{i} {(int(nc[c, i]) - int(t0)) * scale:.1f}" for i in range(len(NC_MARKS))]
-        print(f"   core {c}: " + ", ".join(row))
 
 
 def main():
