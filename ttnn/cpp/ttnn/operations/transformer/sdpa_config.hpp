@@ -33,6 +33,10 @@ struct SDPAProgramConfig {
     // narrowest pack, in tiles, that goes out as one block rather than tile by tile. Unset keeps the architecture
     // default, 8 on Wormhole and 2 on Blackhole.
     std::optional<uint32_t> min_blocked_pack_tiles;
+    // Ring joint streaming compute only: K-step schedule. 0 the default; 1 each in-place softmax column block runs
+    // after the matmul block it would precede (hides the row-max round trips); 2 also lags each row's max reduce by
+    // one matmul block. Same tiles and per-tile order: bit-identical output.
+    uint32_t streaming_reorder = 0;
 };
 
 // Paired geometry for an HMA-shared paged K/V cache (chunked prefill SDPA and

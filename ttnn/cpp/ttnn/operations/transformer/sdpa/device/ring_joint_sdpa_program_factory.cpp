@@ -2525,8 +2525,14 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     if (const char* g = std::getenv("TT_SDPA_RING_P1_GROUP"); g != nullptr && g[0] == '1') {
         defines["SDPA_RING_P1_GROUP"] = "1";
     }
-    if (const char* r = std::getenv("TT_SDPA_RING_REORDER"); r != nullptr && (r[0] == '1' || r[0] == '2')) {
-        defines["SDPA_RING_REORDER"] = std::string(1, r[0]);
+    // K-step schedule (SDPAProgramConfig::streaming_reorder; the env TT_SDPA_RING_REORDER overrides it for A/B runs).
+    uint32_t streaming_reorder = args.program_config.has_value() ? args.program_config->streaming_reorder : 0;
+    if (const char* r = std::getenv("TT_SDPA_RING_REORDER"); r != nullptr && r[0] >= '0' && r[0] <= '2') {
+        streaming_reorder = r[0] - '0';
+    }
+    TT_FATAL(streaming_reorder <= 2, "streaming_reorder must be 0, 1 or 2, got {}", streaming_reorder);
+    if (streaming_reorder > 0 && use_streaming_compute) {
+        defines["SDPA_RING_REORDER"] = std::to_string(streaming_reorder);
     }
     if (const char* ra = std::getenv("TT_SDPA_RING_READER_ABLATE"); ra != nullptr && *ra != '\0') {
         defines["SDPA_RING_READER_ABLATE"] = std::to_string(std::strtoul(ra, nullptr, 0));
