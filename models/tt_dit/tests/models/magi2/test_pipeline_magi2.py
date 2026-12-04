@@ -1650,6 +1650,71 @@ HEAD_DIM_T = 128
 
 @MESH_R
 @pytest.mark.timeout(1500)
+def test_refiner_mm_sweep(mesh_device):
+    """a51: minimal_matmul blockings for the row-split refiner linears (16,384 rows per device at 10 s, random bf16
+    inputs and weights, HiFi4 fp32 accumulation): ms per call of the current path and each candidate, PCC vs the
+    current path. MAGI2_MM_SHAPES 'K:N;...' (default qkv, proj, up_gate, down)."""
+    import math
+
+    from models.tt_dit.models.transformers.magi2 import layers_magi2 as lm
+
+    rows = int(os.environ.get("MAGI2_MM_ROWS", "16384"))
+    spec = os.environ.get("MAGI2_MM_SHAPES", "4096:6144;4096:4096;4096:22016;11008:4096")
+    shapes = [tuple(int(v) for v in s.split(":")) for s in spec.split(";") if s]
+    lay = Magi2Pipeline(mesh_device, _ckpt()).layout
+    compute = lm.hifi4(mesh_device)
+    g = mesh_device.compute_with_storage_grid_size()
+    grids = sorted({(g.x, g.y), (12, 10), (11, 10)} & {(x, y) for x in range(1, g.x + 1) for y in range(1, g.y + 1)})
+    cands = [(gx, gy, mb, kb, nb, sh, sw) for gx, gy in grids for mb, kb, nb, sh, sw in
+             [(8, 8, 8, 2, 2), (16, 8, 8, 4, 2), (8, 8, 16, 2, 4), (16, 8, 16, 2, 4), (16, 16, 8, 4, 2),
+              (8, 16, 8, 2, 2), (16, 4, 16, 2, 4), (8, 4, 8, 2, 2), (16, 8, 4, 4, 1), (4, 8, 16, 1, 4)]]  # fmt: skip
+    gen = torch.Generator().manual_seed(SEED)
+    reps = 4
+    results = []
+    for k, n in shapes:
+        x = lay.replicated(torch.randn(1, 1, rows, k, generator=gen), dtype=ttnn.bfloat16)
+        w = lay.replicated(torch.randn(1, 1, k, n, generator=gen) / math.sqrt(k), dtype=ttnn.bfloat16)
+
+        def timed(fn):
+            y = fn()
+            ttnn.synchronize_device(mesh_device)
+            t0 = time.time()
+            for _ in range(reps):
+                ttnn.deallocate(y)
+                y = fn()
+            ttnn.synchronize_device(mesh_device)
+            return (time.time() - t0) / reps * 1000, y
+
+        host = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[0]).float().flatten()  # noqa: E731
+        cur_ms, ref = timed(lambda: lm.matmul(x, w, compute=compute, dtype=ttnn.bfloat16))
+        ref_h = host(ref)
+        ttnn.deallocate(ref)
+        res = {"k": k, "n": n, "current_ms": round(cur_ms, 2), "cands": []}
+        for c in cands:
+            gx, gy, mb, kb, nb, sh, sw = c
+            try:
+                mc = ttnn.MinimalMatmulConfig(M_block_size=mb, K_block_size=kb, N_block_size=nb, subblock_h=sh,
+                                              subblock_w=sw, compute_with_storage_grid_size=ttnn.CoreCoord(gx, gy))  # fmt: skip
+                ms, y = timed(lambda: ttnn.experimental.minimal_matmul(input_tensor=x, weight_tensor=w, config=mc,
+                                                                       compute_kernel_config=compute,
+                                                                       dtype=ttnn.bfloat16))  # fmt: skip
+                yh = host(y)
+                ttnn.deallocate(y)
+                a, b = yh.double() - yh.double().mean(), ref_h.double() - ref_h.double().mean()
+                res["cands"].append([list(c), round(ms, 2), round(float((a @ b) / (a.norm() * b.norm())), 6)])
+            except Exception as e:  # noqa: BLE001
+                res["cands"].append([list(c), None, f"{type(e).__name__}: {str(e)[:80]}"])
+        best = min((r for r in res["cands"] if r[1] is not None), key=lambda r: r[1], default=None)
+        res["best"] = best
+        logger.info(f"MM SWEEP refiner {json.dumps(res)}")
+        results.append(res)
+        ttnn.deallocate(x)
+        ttnn.deallocate(w)
+    logger.info(f"MM SWEEP refiner SUMMARY {json.dumps([(r['k'], r['n'], r['current_ms'], r['best']) for r in results])}")
+
+
+@MESH_R
+@pytest.mark.timeout(1500)
 def test_refiner_op_times(mesh_device):
     """Without tracy (a45 diagnosis): one warm refiner layer (single-modality layer 2 of a 3-layer model, cond
     sequence) at MAGI2_SECONDS (default 10 s), every ttnn op synchronized and timed on the host, summed per op name;
