@@ -331,6 +331,15 @@ BalanceConfig make_balance_config(const SparseRingSDPAParams& args, const Sparse
         max_q > sparse_balance::kMaxCoreUnits || c.cost_words * sizeof(uint32_t) + 63 > plan_page_bytes ||
         split.max_bins() > sparse_balance::kMaxBins ||
         sparse_balance::local_scratch_bytes(c.q_blocks, split.max_bins()) > sparse_balance::kMaxLocalScratchBytes) {
+        log_info(
+            tt::LogOp,
+            "SparseRingSDPA balance off: core {} units {} q_blocks {} max_q {} cost_words {} bins {}",
+            core.has_value(),
+            c.units,
+            c.q_blocks,
+            max_q,
+            c.cost_words,
+            split.max_bins());
         return c;
     }
     constexpr uint32_t kMaxScratchBytes = 512 * 1024;  // the balance core's L1 holds the cost pages and the plan
@@ -354,6 +363,22 @@ BalanceConfig make_balance_config(const SparseRingSDPAParams& args, const Sparse
                !args.all_gather_operation_attributes.full_mesh &&
                tt::tt_fabric::is_1d_fabric_config(tt::tt_fabric::GetFabricConfig()) &&
                scratch(args.ring_size) <= kMaxScratchBytes && same_dram_banks_on_every_device(mesh);
+    // a66: why cross-device balancing is on or off (once per program build)
+    log_info(
+        tt::LogOp,
+        "SparseRingSDPA balance: on {} remote {} (same_noc {} side {} side_remote {} ring {} full_mesh {} fabric_1d {} "
+        "scratch {} / {} same_banks {})",
+        c.on,
+        c.remote,
+        same_noc,
+        tensor_args.side_q.has_value(),
+        sparse_ring_side_remote(),
+        args.ring_size,
+        args.all_gather_operation_attributes.full_mesh,
+        tt::tt_fabric::is_1d_fabric_config(tt::tt_fabric::GetFabricConfig()),
+        c.on ? scratch(args.ring_size) : 0u,
+        kMaxScratchBytes,
+        c.on && same_dram_banks_on_every_device(mesh));
     c.devices = c.remote ? static_cast<uint32_t>(args.ring_size) : 1u;
     c.scratch_bytes = scratch(c.devices);
     return c;
