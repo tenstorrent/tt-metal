@@ -99,10 +99,11 @@ def check_caches(ttnn, qp, st, slot, raw_xw, pos_end, w, label):
     return ok
 
 
-def oracle_rows(raw_xw_c, w, rows, pos_base=0):
+def oracle_rows(raw_xw_c, w, rows, pos_base=0, use_sel=None):
     """fp32 oracle (qsa_ref math) of query rows `rows` (positions pos_base + row) of chip c from the device's raw
     projections raw_xw_c [T, 3200] (all tokens 0 .. T-1): -> attention (pre-gate) [len(rows), 4, 256], selection
-    sets, oracle scores"""
+    sets, oracle scores. use_sel: per row a group set (sparse rows) to attend instead of the oracle's own selection
+    (the attention math checked apart from near-threshold selection flips)"""
     from models.autoports.qwen_qwen4_35b_a3b.tt.qsa_prefill import C_END, C_IK, C_IQ, C_K, C_V
 
     xr = raw_xw_c
@@ -116,7 +117,10 @@ def oracle_rows(raw_xw_c, w, rows, pos_base=0):
         cg = (p + 1) // 4
         sc = (qi @ uc.kc[:cg].T).relu().sum(0) / math.sqrt(R.IXD) if cg else torch.zeros(0)
         sel = R.select_groups(sc, cg)
-        toks = (sel[:, None] * 4 + torch.arange(4)).flatten()
+        ssel = sel
+        if use_sel is not None and use_sel[len(out)] is not None and cg > R.TOPK_G:
+            ssel = torch.tensor(sorted(use_sel[len(out)]), dtype=torch.long)
+        toks = (ssel[:, None] * 4 + torch.arange(4)).flatten()
         toks = torch.cat([toks, torch.arange(cg * 4, p + 1)]).sort().values
         kk, vv = uc.kv[toks, :256], uc.kv[toks, 256:]
         att = torch.softmax((q @ kk.T) * R.SCALE, dim=-1)
@@ -342,7 +346,7 @@ def run_rand(ttnn, mesh, args):
     worst_p, worst_r, n_sel, n_self, n_eq, bad = 1.0, 0.0, 0, 0, 0, 0
     for p0, rows, dsel, att in checks:
         for c in range(4):
-            o, sels, scs = oracle_rows(raw[c], w, rows, p0)
+            o, sels, scs = oracle_rows(raw[c], w, rows, p0, use_sel=[d[2] for d in dsel])
             worst_p = min(worst_p, pcc(att[c], o))
             worst_r = max(worst_r, ((att[c] - o).norm() / o.norm()).item())
             if c:
@@ -361,9 +365,15 @@ def run_rand(ttnn, mesh, args):
                     bad += 1
     print(f"rand {chunks}{' (tie case)' if args.tie else ''}: sampled rows attention pcc (worst chip/chunk) {worst_p:.6f}, rel err {worst_r:.2e}; selection rows {n_sel}: "
           f"exact vs own scores {n_self}, == oracle {n_eq}, unexplained flips {bad}")  # fmt: skip
-    # tie case: x periodic -> every query averages near-identical value rows, the output barely varies across rows
-    # and pcc measures bf16 noise only; there the bound is on the relative error (bf16 q / k / v: ~0.4 %)
-    ok &= (worst_r < 1e-2 if args.tie else worst_p > 0.999) and n_self == n_sel and bad == 0
+    # attention vs the oracle over the DEVICE's selection (flips are checked separately above). Tie case: x periodic
+    # -> the output barely varies across rows and pcc measures bf16 noise only; there the bound is the plain case's
+    # relative error x 2 (same arithmetic), recorded in run_rand.plain_rel
+    if args.tie:
+        ok &= worst_r < 2 * getattr(run_rand, "plain_rel", 0.0)
+    else:
+        run_rand.plain_rel = worst_r
+        ok &= worst_p > 0.999
+    ok &= n_self == n_sel and bad == 0
     ok &= check_caches(ttnn, qp, st.qsa[3], 0, raw, S, w, "rand")
     return ok
 
