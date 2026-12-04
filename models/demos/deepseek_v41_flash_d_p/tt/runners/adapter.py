@@ -196,6 +196,10 @@ class _HostBook:
             for a in ("rtail_end", "snap_cap"):
                 self._before[(i, a)] = getattr(c, a, None)
             self._tails.append(i)
+            if getattr(c, "pin", None) is not None:
+                c._pin_direct = (
+                    False  # (PONE_P_TRACE_PIN: set by a direct pin copy during the capture -> not replayable)
+                )
         self._vbefore = {}
         for src, cc in getattr(st, "compress", {}).items():
             for a in ("ckv", "index_k"):
@@ -224,6 +228,14 @@ class _HostBook:
                 pass
         self._wrapped = []
         st = self._st
+        direct = sorted(i for i in self._tails if getattr(st.window[i], "_pin_direct", False))
+        if (
+            direct and os.environ.get("PONE_P_TRACE_PIN", "0") == "1"
+        ):  # (a pin copied at host offsets during the capture)
+            self.ok, self.why = (
+                False,
+                f"layers {direct[:4]}: the pin copied by a direct path (host offsets) during the capture",
+            )
         for (i, a), v0 in self._before.items():
             v = getattr(st.window[i], a, None)
             if v != v0:
@@ -282,8 +294,13 @@ class _HostBook:
             booked
         ):  # (trace B: a partial chunk's end-dependent ring / pin bookkeeping at this replay's end)
             st.window[i].book_own_write(int(start), int(end))
+        pin_ind = os.environ.get("PONE_P_TRACE_PIN", "0") == "1"
         for i, rn, name, args in self.calls:
             if i in booked and name in ("plan", "_after_ring_write"):
+                continue
+            if (
+                pin_ind and rn == "pin"
+            ):  # (PONE_P_TRACE_PIN: the pin's bookkeeping at THIS pin position, below; never shifted)
                 continue
             c = st.window[i]
             obj = getattr(c, rn) if rn else c
@@ -292,6 +309,11 @@ class _HostBook:
                 if k < len(a) and a[k] is not None:
                     a[k] = int(a[k]) + d
             getattr(obj, name)(*a)
+        if pin_ind:
+            for i in self._layers:
+                c = st.window.get(i) if hasattr(st, "window") else None
+                if i not in booked and c is not None and getattr(c, "pin", None) is not None:
+                    c.book_pin_write(int(start), int(end))
         for (i, a), v in self.assign.items():
             if self.partial and a == "snap_cap" and v is not None:
                 st.window[i].book_snapshot(int(end))  # (trace B: the cap and the missing rows follow this replay's end)

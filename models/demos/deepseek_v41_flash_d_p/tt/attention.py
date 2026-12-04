@@ -1129,7 +1129,11 @@ class TtWindowCache:
             lo, hi = self._ring_span(start, end)
             self._before_ring_write(start)
             self.ring.put(kv_rm, lo - start, lo, hi - lo, end, None)
-            self._pin_put(kv_rm, 0, start, g.chunk, end, None)
+            if self._pin_ind_ready(start, end, False):  # (PONE_P_TRACE_PIN: the pin's copies indirect, tt/pin_ind.py)
+                self._pin_plan(start, g.chunk, end, None)
+                self._pin_copy_ind(kv_rm, False)
+            else:
+                self._pin_put(kv_rm, 0, start, g.chunk, end, None)
             self._after_ring_write(end)
             return
         idx = self.tables.srv_row(k)
@@ -1177,6 +1181,7 @@ class TtWindowCache:
             pin = self.pin is not None and max(start, self.pin_at - WINDOW, 0) < min(
                 start + g.n * q_rows, self.pin_at, -(-int(end) // 32) * 32
             )
+        pin_ind = self._pin_ind_ready(start, end, True)  # (PONE_P_TRACE_PIN: the pin's copies indirect, tt/pin_ind.py)
         for q in range(g.n):
             a, b = max(lo - start, q * q_rows), min(hi - start, (q + 1) * q_rows)
             if a < b:
@@ -1184,8 +1189,12 @@ class TtWindowCache:
                     pieces += self.ring.plan(a - q * q_rows, start + a, b - a, end, q)
                 else:
                     self.ring.put(own_rm, a - q * q_rows, start + a, b - a, end, q)
-            if pin:
+            if pin_ind:
+                self._pin_plan(start + q * q_rows, q_rows, end, q)  # (host bookkeeping only, _pin_put's plan call)
+            elif pin:
                 self._pin_put(own_rm, 0, start + q * q_rows, q_rows, end, q)
+        if pin_ind:
+            self._pin_copy_ind(own_rm, True)
         self._after_ring_write(end)
         return pieces if defer else None
 
@@ -1237,7 +1246,49 @@ class TtWindowCache:
         a = max(p0, self.pin_at - WINDOW, 0)
         b = min(p0 + n, self.pin_at, -(-int(valid) // 32) * 32)
         if a < b:
+            self._pin_direct = True  # (pone perf-trace, PONE_P_TRACE_PIN: a capture that copies the pin at host offsets is not replayable)
             self.pin.put(src, row0 + a - p0, a, b - a, valid, owner)
+
+    # ---- pone perf-trace (post-rel8 item 2): the pin's copies indirect (tt/pin_ind.py, PONE_P_TRACE_PIN=1; default off)
+    def _pin_ind_ready(self, start: int, end: int, owned: bool) -> bool:
+        """the chunk writes the pin and the host half wrote this chunk's pin table (its pieces == this cache's own): copy indirectly"""
+        from . import pin_ind
+
+        if not pin_ind.on() or self.pin is None or not pin_ind.writes(start, end, self.pin_at, self.geo.chunk):
+            return False
+        g = self.geo
+        tab = pin_ind.PinTable._BY.get(id(self.mesh))
+        if tab is None or tab.cur is None:
+            return False
+        base = pin_ind.OWN_BASE if owned else pin_ind.REP_BASE
+        want = pin_ind.flat(pin_ind.pieces(start, end, self.pin_at, g.q_rows, g.n, owned))
+        return tab.cur[base : base + 3 * pin_ind.PIECES] == want
+
+    def _pin_plan(self, p0: int, n: int, valid: int, owner: int | None) -> None:
+        """_pin_put's host bookkeeping (the pin's plan call), no device work"""
+        a = max(p0, self.pin_at - WINDOW, 0)
+        b = min(p0 + n, self.pin_at, -(-int(valid) // 32) * 32)
+        if a < b:
+            self.pin.plan(a - p0, a, b - a, valid, owner)
+
+    def _pin_copy_ind(self, src: ttnn.Tensor, owned: bool) -> None:
+        from . import pin_ind
+
+        pin_ind.PinTable._BY[id(self.mesh)].copy(src, self.pin.t, pin_ind.OWN_BASE if owned else pin_ind.REP_BASE)
+        self._pin_kind = "own" if owned else "rep"
+
+    def book_pin_write(self, start: int, end: int) -> None:
+        """the pin's host bookkeeping of a chunk [start, end) written by the indirect path (``_pin_kind``), at THIS pin position, no
+        device work (runners/adapter._HostBook.apply after a replay under PONE_P_TRACE_PIN: the capture's pin calls are not shifted)
+        """
+        g = self.geo
+        if self.pin is None:
+            return
+        if getattr(self, "_pin_kind", "own") == "rep":
+            self._pin_plan(int(start), g.chunk, end, None)
+        else:
+            for q in range(g.n):
+                self._pin_plan(int(start) + q * g.q_rows, g.q_rows, end, q)
 
     def _carry_ring(self, start: int) -> "WindowRing":
         """The ring a carry ending at ``start`` is read from: the pin for the pulled-back start when the ring does not
