@@ -8,23 +8,31 @@
 // copies new request headers from the inbound slots into staging (freeing each slot at once), then expands staged
 // requests into DMA descriptors and submits them to the destination node's queue under backpressure.
 //
-// Routing and backpressure: descriptors for fabric node n go to DMA queue
-// routes.queue_of_node[n]. A descriptor is submitted only if the in-flight tracker has room on that queue (its own
-// depth, plus the shared common pool when enabled) and the backend accepts it. Otherwise the request is parked for this step and the router moves on to other staged requests
-// (a reorder event). A refused descriptor is kept in the staging entry and retried first next time.
+// Staging: one entry per inbound slot, indexed worker * slots_per_worker + slot. Workers fill their slots in order,
+// so the router tracks each worker's next slot itself and reads it only once that slot's staging entry is free. A
+// worker whose requests are parked therefore stops only its own intake, never another worker's. An entry is freed
+// when every destination of its request has been sent.
 //
-// Ordering: a staged request advances only if no earlier staged request from the same worker still has unsent
-// descriptors for any destination queue it targets (one queue per destination node). Each queue is FIFO, so this
-// keeps every worker's requests to a given node in issue order (and an atomic behind earlier writes) while letting
-// requests to other nodes, or from other workers, overtake a parked one.
+// Destinations: each destination of a request is an independent stream. Descriptors for fabric node n go to DMA
+// queue routes.queue_of_node[n]; a descriptor is submitted only if the in-flight tracker has room on that queue (its
+// own depth, plus the shared common pool when enabled) and the backend accepts it. Otherwise only that destination is
+// parked for this step; the request's other destinations, and other requests, keep going. A refused descriptor is
+// not stored: the expander rebuilds the same descriptor on the next attempt (peek_for / advance_for).
+//
+// Ordering: the descriptors of request R for destination queue q may submit only if no earlier-arrived staged
+// request from the same source core (src_noc_x, src_noc_y) still owes q a descriptor. A core may feed several inbound
+// channels (one per sender DM), so the key is the core, not the channel. Each queue is FIFO, so this keeps a core's
+// requests to a given node in arrival order (and an atomic behind that core's earlier writes) while requests from
+// other cores, or to other nodes, may overtake a parked one.
 //
 // Fail-stop: on any error the router reports once through Status, then never reads inbound slots or submits again,
-// and step() returns false.
+// and step() returns false. A config with more inbound slots than MaxInboundSlots fails at construction (BadConfig).
 //
 // Policies are template parameters so the core runs on host with fakes:
 //   Backend: bool try_submit(uint8_t queue, const FWWriteDMADescriptor&);
 //            bool poll_completion(uint8_t queue, bool& error)
 //   Inbound: bool peek(uint8_t worker, const volatile YukonPacketHeader*& hdr); void release(uint8_t worker)
+//            (peek exposes the worker's next slot in fill order; the router derives the slot index itself)
 //   Credits: void decrement(uint8_t worker, uint8_t txn_id)
 //   Status:  void fail(RouterStatus, uint8_t queue, uint8_t dest, uint8_t worker, uint8_t txn, uint32_t detail)
 //
@@ -44,9 +52,12 @@ namespace tt::tt_fabric::yukon {
 // Reported as queue/dest when an error is not tied to one destination (e.g. header validation).
 constexpr uint8_t kNoQueue = 0xFF;
 
-template <class Backend, class Inbound, class Credits, class Status, uint32_t MaxStaged = 32>
+// Default compile-time bound on num_workers * slots_per_worker (one staging entry per inbound slot).
+constexpr uint32_t kDefaultMaxInboundSlots = 64;
+
+template <class Backend, class Inbound, class Credits, class Status, uint32_t MaxInboundSlots = kDefaultMaxInboundSlots>
 class RouterCore {
-    static_assert(MaxStaged > 0 && MaxStaged <= 255, "staging indices are uint8_t");
+    static_assert(MaxInboundSlots > 0 && MaxInboundSlots <= 0xFFFF, "staging indices are uint16_t");
 
 public:
     RouterCore(
@@ -67,7 +78,12 @@ public:
         credits_(credits),
         status_(status),
         tracker_(config.common_queue_enabled),
-        max_chunk_bytes_(config.max_chunk_bytes != 0 ? config.max_chunk_bytes : kMaxChunkBytes) {}
+        max_chunk_bytes_(config.max_chunk_bytes != 0 ? config.max_chunk_bytes : kMaxChunkBytes) {
+        const uint32_t inbound_slots = static_cast<uint32_t>(config.num_workers) * config.slots_per_worker;
+        if (inbound_slots > MaxInboundSlots || (config.num_workers != 0 && config.slots_per_worker == 0)) {
+            fail(RouterStatus::BadConfig, kNoQueue, kNoQueue, kNoQueue, kNoQueue, inbound_slots);
+        }
+    }
 
     // Staging entries hold the expanders' header pointers, so the core must not move.
     RouterCore(const RouterCore&) = delete;
@@ -89,22 +105,19 @@ private:
     struct StagedEntry {
         // Raw storage for the copied header (it has no usable constructor); the expander points into it.
         alignas(16) unsigned char header_storage[sizeof(YukonPacketHeader)];
-        RequestExpander expander;
+        RequestExpander expander;  // per-destination cursors and pending destinations
         uint8_t worker;
-        uint32_t seq;         // arrival order
-        uint8_t unsent_mask;  // DMA queues still owed at least one descriptor
-        bool counted;         // op consumes a transaction id (owes a credit per destination)
-        // A descriptor produced by the expander but refused by tracker or backend, retried before calling next().
-        bool has_pending;
-        FWWriteDMADescriptor pending;
-        uint8_t pending_dest;
-        bool pending_last;
+        bool counted;  // op consumes a transaction id (owes a credit per destination)
 
         const YukonPacketHeader& header() const { return *reinterpret_cast<const YukonPacketHeader*>(header_storage); }
     };
 
     static bool consumes_txn_id(NocSendType type) {
         return type == NOC_UNICAST_WRITE || type == NOC_FUSED_UNICAST_ATOMIC_INC || type == NOC_UNICAST_SCATTER_WRITE;
+    }
+
+    static bool same_core(const YukonPacketHeader& a, const YukonPacketHeader& b) {
+        return a.src_noc_x == b.src_noc_x && a.src_noc_y == b.src_noc_y;
     }
 
     void fail(RouterStatus s, uint8_t queue, uint8_t dest, uint8_t worker, uint8_t txn, uint32_t detail) {
@@ -139,29 +152,33 @@ private:
         return true;
     }
 
-    // (2) Copy at most one header per worker into staging, round-robin, releasing each slot right after the copy.
+    // (2) Copy at most one header per worker into its slot's staging entry, round-robin, releasing the inbound slot
+    // right after the copy. A worker whose next slot's staging entry is still occupied is skipped.
     void intake() {
         const uint8_t num_workers = config_.num_workers;
-        for (uint8_t i = 0; i < num_workers && num_staged_ < MaxStaged; i++) {
+        const uint8_t slots_per_worker = config_.slots_per_worker;
+        for (uint8_t i = 0; i < num_workers; i++) {
             const uint8_t worker = static_cast<uint8_t>((rr_next_ + i) % num_workers);
+            const uint32_t index = static_cast<uint32_t>(worker) * slots_per_worker + next_slot_[worker];
+            if (occupied_[index]) {
+                continue;
+            }
             const volatile YukonPacketHeader* hdr = nullptr;
             if (!inbound_.peek(worker, hdr)) {
                 continue;
             }
-            stage(worker, hdr);
+            stage(static_cast<uint16_t>(index), worker, hdr);
             inbound_.release(worker);
+            const uint8_t next = static_cast<uint8_t>(next_slot_[worker] + 1);
+            next_slot_[worker] = next == slots_per_worker ? 0 : next;
         }
         if (num_workers != 0) {
             rr_next_ = static_cast<uint8_t>((rr_next_ + 1) % num_workers);
         }
     }
 
-    void stage(uint8_t worker, const volatile YukonPacketHeader* src) {
-        uint8_t slot = 0;
-        while (in_use_[slot]) {
-            slot++;
-        }
-        StagedEntry& e = entries_[slot];
+    void stage(uint16_t index, uint8_t worker, const volatile YukonPacketHeader* src) {
+        StagedEntry& e = entries_[index];
         const volatile unsigned char* from = reinterpret_cast<const volatile unsigned char*>(src);
         for (uint32_t b = 0; b < sizeof(YukonPacketHeader); b++) {
             e.header_storage[b] = from[b];
@@ -169,79 +186,77 @@ private:
         const YukonPacketHeader& h = e.header();
         e.expander.reset(&h, config_.routes, max_chunk_bytes_);
         e.worker = worker;
-        e.seq = next_seq_++;
-        e.unsent_mask = e.expander.queue_mask();
         e.counted = consumes_txn_id(h.noc_send_type);
-        e.has_pending = false;
-        in_use_[slot] = true;
-        order_[num_staged_++] = slot;
+        occupied_[index] = true;
+        order_[num_staged_++] = index;
     }
 
-    // True if an earlier staged request from the same worker still owes descriptors to a module `e` targets.
-    bool blocked_by_earlier(const StagedEntry& e) const {
-        for (uint32_t i = 0; i < num_staged_; i++) {
-            const StagedEntry& other = entries_[order_[i]];
-            // Wrap-safe "other arrived before e": at most MaxStaged sequence numbers are live at once.
-            const bool earlier = static_cast<int32_t>(other.seq - e.seq) < 0;
-            if (earlier && other.worker == e.worker && (other.unsent_mask & e.unsent_mask) != 0) {
-                return true;
+    // Queues that `order_[order_index]` may not submit to yet: those an earlier-arrived staged request from the same
+    // source core still owes.
+    uint8_t held_queues(uint32_t order_index) const {
+        const YukonPacketHeader& h = entries_[order_[order_index]].header();
+        uint8_t held = 0;
+        for (uint32_t i = 0; i < order_index; i++) {
+            const StagedEntry& earlier = entries_[order_[i]];
+            if (same_core(earlier.header(), h)) {
+                held = static_cast<uint8_t>(held | earlier.expander.pending_queues());
             }
         }
-        return false;
+        return held;
     }
 
-    // (3) Advance staged requests in arrival order; a request that hits backpressure is parked for this step.
+    // (3) Advance staged requests in arrival order; each destination that hits backpressure is parked for this step.
     bool advance_staged() {
         uint32_t i = 0;
         while (i < num_staged_) {
-            const uint8_t slot = order_[i];
-            StagedEntry& e = entries_[slot];
-            if (!blocked_by_earlier(e)) {
-                bool exhausted = false;
-                if (!advance(e, exhausted)) {
-                    return false;
-                }
-                if (exhausted) {
-                    free_entry(i);
-                    continue;  // order_[i] now holds the next request
-                }
+            StagedEntry& e = entries_[order_[i]];
+            if (!advance(e, held_queues(i))) {
+                return false;
+            }
+            if (e.expander.pending_nodes() == 0) {
+                free_entry(i);
+                continue;  // order_[i] now holds the next request
             }
             i++;
         }
         return true;
     }
 
-    // Submits descriptors of `e` until it is exhausted or backpressured. Returns false on a fail-stop.
-    bool advance(StagedEntry& e, bool& exhausted) {
+    // Submits descriptors of each destination of `e` not in `held`, until that destination is finished or
+    // backpressured. Returns false on a fail-stop.
+    bool advance(StagedEntry& e, uint8_t held) {
         const YukonPacketHeader& h = e.header();
-        for (;;) {
-            if (!e.has_pending) {
-                RouterStatus err = RouterStatus::Ok;
-                if (!e.expander.next(
-                        table_, cluster_of_noc_, decode_, e.pending, e.pending_dest, e.pending_last, err)) {
-                    if (err != RouterStatus::Ok) {
-                        fail(err, kNoQueue, kNoQueue, e.worker, h.transaction_id, h.peer_mask);
-                        return false;
-                    }
-                    exhausted = true;
-                    return true;
-                }
-                e.has_pending = true;
-            }
-            const uint8_t queue = e.pending_dest;
-            if (!tracker_.can_push(queue) || !backend_.try_submit(queue, e.pending)) {
-                return true;  // parked: keep the pending descriptor for the next attempt
-            }
-            tracker_.push(queue, {e.worker, h.transaction_id, e.pending_last, e.counted});
-            if (e.pending_last) {
-                e.unsent_mask = static_cast<uint8_t>(e.unsent_mask & ~(1u << queue));
-            }
-            e.has_pending = false;
+        if (e.expander.status() != RouterStatus::Ok) {
+            fail(e.expander.status(), kNoQueue, kNoQueue, e.worker, h.transaction_id, h.peer_mask);
+            return false;
         }
+        for (uint32_t m = e.expander.pending_nodes(); m != 0; m &= m - 1) {
+            const uint8_t node = static_cast<uint8_t>(__builtin_ctz(m));
+            const uint8_t queue = config_.routes.queue_of_node[node];
+            if ((held >> queue) & 1u) {
+                continue;
+            }
+            bool last = false;
+            while (!last && tracker_.can_push(queue)) {
+                FWWriteDMADescriptor d{};
+                uint8_t dest_queue = 0;
+                RouterStatus err = RouterStatus::Ok;
+                if (!e.expander.peek_for(node, table_, cluster_of_noc_, decode_, d, dest_queue, last, err)) {
+                    fail(err, kNoQueue, kNoQueue, e.worker, h.transaction_id, h.peer_mask);
+                    return false;
+                }
+                if (!backend_.try_submit(dest_queue, d)) {
+                    break;  // parked: the same descriptor is rebuilt next attempt
+                }
+                tracker_.push(dest_queue, {e.worker, h.transaction_id, last, e.counted});
+                e.expander.advance_for(node);
+            }
+        }
+        return true;
     }
 
     void free_entry(uint32_t order_index) {
-        in_use_[order_[order_index]] = false;
+        occupied_[order_[order_index]] = false;
         for (uint32_t j = order_index + 1; j < num_staged_; j++) {
             order_[j - 1] = order_[j];
         }
@@ -259,11 +274,11 @@ private:
     InflightTracker tracker_;
     uint32_t max_chunk_bytes_;
 
-    std::array<StagedEntry, MaxStaged> entries_{};
-    std::array<bool, MaxStaged> in_use_{};
-    std::array<uint8_t, MaxStaged> order_{};  // staged slots in arrival order, first num_staged_ valid
+    std::array<StagedEntry, MaxInboundSlots> entries_{};  // indexed worker * slots_per_worker + slot
+    std::array<bool, MaxInboundSlots> occupied_{};
+    std::array<uint16_t, MaxInboundSlots> order_{};     // occupied entries in arrival order, first num_staged_ valid
+    std::array<uint8_t, MaxInboundSlots> next_slot_{};  // per worker: next inbound slot to read (fill order)
     uint32_t num_staged_ = 0;
-    uint32_t next_seq_ = 0;
     uint8_t rr_next_ = 0;
     bool halted_ = false;
 };

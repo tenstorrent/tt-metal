@@ -4,10 +4,13 @@
 
 #pragma once
 
-// Expands one staged YukonPacketHeader into an ordered stream of DMA descriptors: destination fabric nodes in ascending
-// bit order (the local node is skipped), each destination's chunks in order. The position lives in a small copyable
-// ExpansionCursor so the router can stop between descriptors under backpressure and resume exactly where it left
-// off. Compiled for both the device kernel and host gtests, so this header uses no std::optional, heap or device intrinsics.
+// Expands one staged YukonPacketHeader into one independent stream of DMA descriptors per remote destination fabric
+// node (the local node is skipped): that destination's write chunks in order, then its fused atomic last. Streams
+// advance independently, so a saturated destination never holds back the request's other destinations. Each stream's
+// position is a small DestCursor inside the expander, which is a plain copyable value. peek_for() builds a stream's
+// next descriptor without consuming it and advance_for() consumes it, so the router can retry a refused descriptor
+// (it is rebuilt identically) without storing it. Compiled for both the device kernel and host gtests, so this header
+// uses no std::optional, heap or device intrinsics.
 
 #include <array>
 #include <cstdint>
@@ -21,18 +24,21 @@ namespace tt::tt_fabric::yukon {
 // Decodes a 64-bit arch-encoded NoC address from a header into (x, y, l1). Supplied by the caller.
 using NocAddrDecode = void (*)(uint64_t noc_addr, uint8_t& x, uint8_t& y, uint32_t& l1);
 
-// Resumable position. dest_bit is a fabric node id; kMaxFabricNodes means exhausted. `chunk` indexes the
-// destination's write chunks (after splitting); sub_op is 1 once the fused atomic of the current destination is next, otherwise 0.
-struct ExpansionCursor {
-    uint8_t dest_bit;
+// Resumable position within one destination's stream. `chunk` indexes the destination's write chunks (after
+// splitting); sub_op is 1 once the destination's fused atomic is next, otherwise 0.
+struct DestCursor {
     uint8_t chunk;
     uint8_t sub_op;
 };
 
+// Pending destinations are tracked per DMA queue as a uint8_t mask.
+static_assert(kNumDmaQueues <= 8, "pending_queues() is a uint8_t mask");
+
 class RequestExpander {
 public:
-    // Snapshots nothing but the header pointer; the header must stay staged until the stream is exhausted.
-    // Validation errors found here (mask, opcode, scatter shape) are reported by the first next() call.
+    // Snapshots nothing but the header pointer; the header must stay staged until every stream is exhausted.
+    // Validation errors (mask, route table, opcode, scatter shape) are reported by status() and by every
+    // peek_for()/next_for(); an invalid request has no pending destinations.
     void reset(
         const volatile YukonPacketHeader* header,
         const NodeRouteTable& routes,
@@ -41,14 +47,30 @@ public:
         routes_ = &routes;
         max_chunk_bytes_ = max_chunk_bytes;
         status_ = validate();
-        cursor_ = {static_cast<uint8_t>(kMaxFabricNodes), 0, 0};
+        cursors_ = {};
+        pending_nodes_ = 0;
+        pending_queues_ = 0;
         if (status_ == RouterStatus::Ok) {
-            cursor_.dest_bit = next_dest_from(0);
+            pending_nodes_ = remote_mask();
+            for (uint32_t m = pending_nodes_; m != 0; m &= m - 1) {
+                pending_queues_ = static_cast<uint8_t>(pending_queues_ | (1u << queue_of(__builtin_ctz(m))));
+            }
         }
     }
 
-    // Emits the next descriptor. Returns false when exhausted (err == Ok) or on error (err != Ok).
-    bool next(
+    RouterStatus status() const { return status_; }
+
+    // Remote destination nodes whose stream still has descriptors.
+    uint32_t pending_nodes() const { return pending_nodes_; }
+
+    // DMA queues of pending_nodes(). Valid nodes have distinct queues (enforced by validation), so a queue bit is
+    // owed exactly until that node's last descriptor is consumed.
+    uint8_t pending_queues() const { return pending_queues_; }
+
+    // Builds the next descriptor of `node`'s stream without consuming it. Returns false when that stream is exhausted
+    // or was never targeted (err == Ok), or on an error (err != Ok; translation errors also latch status()).
+    bool peek_for(
+        uint8_t node,
         const AddressTable& table,
         ClusterOfNoc cluster_of_noc,
         NocAddrDecode decode,
@@ -57,11 +79,11 @@ public:
         bool& last_for_dest,
         RouterStatus& err) {
         err = status_;
-        if (status_ != RouterStatus::Ok || cursor_.dest_bit >= kMaxFabricNodes) {
+        if (status_ != RouterStatus::Ok || node >= kMaxFabricNodes || !((pending_nodes_ >> node) & 1u)) {
             return false;
         }
-        const uint8_t node = cursor_.dest_bit;
-        const uint8_t dest = routes_->queue_of_node[node];
+        const DestCursor& cursor = cursors_[queue_of(node)];
+        const uint8_t dest = queue_of(node);
         const uint8_t dest_module = routes_->module_of_node[node];
         const uint8_t local_module = routes_->module_of_node[routes_->local_node];
         const NocSendType type = header_->noc_send_type;
@@ -77,7 +99,7 @@ public:
         uint64_t noc_addr;
         uint8_t x, y;
         uint32_t l1;
-        if (cursor_.sub_op == 1) {
+        if (cursor.sub_op == 1) {
             // Fused atomic: the destination's final descriptor.
             noc_addr = header_->command_fields.unicast_seminc_fused.semaphore_noc_address;
             fill_data_in_desc(d, header_->command_fields.unicast_seminc_fused.val);
@@ -97,8 +119,8 @@ public:
             ok = translate(table, cluster_of_noc, dest_module, x, y, l1, false, d.dest_addr);
             last = true;
         } else {
-            // Payload write chunk: locate chunk `cursor_.chunk` within the segment list.
-            uint32_t remaining_chunks = cursor_.chunk;
+            // Payload write chunk: locate chunk `cursor.chunk` within the segment list.
+            uint32_t remaining_chunks = cursor.chunk;
             uint32_t src_offset = 0;
             uint32_t seg_index = 0;
             uint32_t seg_len = segment_length(0);
@@ -129,10 +151,12 @@ public:
                      header_->src_l1_address + src_offset,
                      false,
                      d.src_addr);
-            last = !fused && cursor_.chunk + 1 == num_writes;
+            last = !fused && cursor.chunk + 1u == num_writes;
         }
         if (!ok) {
             status_ = RouterStatus::BadPeerMask;
+            pending_nodes_ = 0;
+            pending_queues_ = 0;
             err = status_;
             return false;
         }
@@ -140,21 +164,42 @@ public:
         dest_queue = dest;
         last_for_dest = last;
         out = d;
-        advance(num_writes, fused);
         return true;
     }
 
-    // Bitmask of DMA queues the remote destinations use (the router's per-worker ordering hazard set). Each valid
-    // node has its own queue, so a queue bit is owed until that node's last descriptor is submitted.
-    uint8_t queue_mask() const {
-        uint8_t q = 0;
-        if (status_ != RouterStatus::Ok) {
-            return q;
+    // Consumes the descriptor the last successful peek_for(node) built. No-op for a node that is not pending.
+    void advance_for(uint8_t node) {
+        if (node >= kMaxFabricNodes || !((pending_nodes_ >> node) & 1u)) {
+            return;
         }
-        for (uint32_t m = remote_mask(); m != 0; m &= m - 1) {
-            q = static_cast<uint8_t>(q | (1u << routes_->queue_of_node[__builtin_ctz(m)]));
+        const uint8_t queue = queue_of(node);
+        DestCursor& cursor = cursors_[queue];
+        const bool fused = header_->noc_send_type == NOC_FUSED_UNICAST_ATOMIC_INC;
+        if (cursor.sub_op == 0 && static_cast<uint32_t>(cursor.chunk) + 1 < write_chunk_count()) {
+            cursor.chunk++;
+        } else if (fused && cursor.sub_op == 0) {
+            cursor.sub_op = 1;
+        } else {
+            pending_nodes_ &= ~(1u << node);
+            pending_queues_ = static_cast<uint8_t>(pending_queues_ & ~(1u << queue));
         }
-        return q;
+    }
+
+    // peek_for() followed, on success, by advance_for().
+    bool next_for(
+        uint8_t node,
+        const AddressTable& table,
+        ClusterOfNoc cluster_of_noc,
+        NocAddrDecode decode,
+        FWWriteDMADescriptor& out,
+        uint8_t& dest_queue,
+        bool& last_for_dest,
+        RouterStatus& err) {
+        if (!peek_for(node, table, cluster_of_noc, decode, out, dest_queue, last_for_dest, err)) {
+            return false;
+        }
+        advance_for(node);
+        return true;
     }
 
     // Remote destinations only: the local node's bit is skipped.
@@ -172,6 +217,8 @@ public:
 private:
     // Node bits to send to: the peer mask without the local node.
     uint32_t remote_mask() const { return remote_node_mask(header_->peer_mask, routes_->local_node); }
+
+    uint8_t queue_of(uint32_t node) const { return routes_->queue_of_node[node]; }
 
     // Atomic and inline ops carry a 32-bit value in the low half of src_addr and transfer 4 bytes.
     static void fill_data_in_desc(FWWriteDMADescriptor& d, uint32_t value) {
@@ -233,8 +280,8 @@ private:
         if (routes_->local_node >= kMaxFabricNodes) {
             return RouterStatus::BadPeerMask;
         }
-        // One DMA queue per destination device: valid nodes must not share a queue, or per-queue ordering bookkeeping
-        // (unsent_mask) would clear a queue while another node's descriptors on it are still owed.
+        // One DMA queue per destination device: valid nodes must not share a queue, or the per-queue cursors and
+        // pending_queues() would conflate two nodes and clear a queue while another node's descriptors on it are owed.
         uint32_t queues_seen = 0;
         for (uint32_t m = routes_->valid_node_mask; m != 0; m &= m - 1) {
             const uint32_t q = routes_->queue_of_node[__builtin_ctz(m)];
@@ -279,31 +326,15 @@ private:
         }
     }
 
-    // First remote peer-mask bit at or above `from`, or kMaxFabricNodes if none.
-    uint8_t next_dest_from(uint32_t from) const {
-        for (uint32_t b = from; b < kMaxFabricNodes; b++) {
-            if ((remote_mask() >> b) & 1u) {
-                return static_cast<uint8_t>(b);
-            }
-        }
-        return static_cast<uint8_t>(kMaxFabricNodes);
-    }
-
-    void advance(uint32_t num_writes, bool fused) {
-        if (cursor_.sub_op == 0 && static_cast<uint32_t>(cursor_.chunk) + 1 < num_writes) {
-            cursor_.chunk++;
-        } else if (fused && cursor_.sub_op == 0) {
-            cursor_.sub_op = 1;
-        } else {
-            cursor_ = {next_dest_from(static_cast<uint32_t>(cursor_.dest_bit) + 1), 0, 0};
-        }
-    }
-
     const volatile YukonPacketHeader* header_ = nullptr;
     const NodeRouteTable* routes_ = nullptr;
     uint32_t max_chunk_bytes_ = kMaxChunkBytes;
     RouterStatus status_ = RouterStatus::Ok;
-    ExpansionCursor cursor_{static_cast<uint8_t>(kMaxFabricNodes), 0, 0};
+    uint32_t pending_nodes_ = 0;
+    uint8_t pending_queues_ = 0;
+    // Indexed by the destination's DMA queue: valid nodes map 1:1 to distinct queues, so this holds one cursor per
+    // possible destination at a quarter of the cost of one per fabric node.
+    std::array<DestCursor, kNumDmaQueues> cursors_{};
 };
 
 }  // namespace tt::tt_fabric::yukon

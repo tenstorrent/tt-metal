@@ -84,6 +84,7 @@ enum class RouterStatus : uint32_t {
     SpuriousCompletion = 3,
     BadOpcode = 4,
     ScatterTooManyChunks = 5,
+    BadConfig = 6,  // RouterConfig exceeds the compiled router limits (e.g. inbound slots > MaxInboundSlots)
 };
 
 struct ErrorStatusBlock {
