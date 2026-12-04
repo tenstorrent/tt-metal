@@ -1247,6 +1247,114 @@ def test_eltwise_kernels(mesh_device):
         assert r["value_equal"], (name, r)  # bitwise too except possibly the sign of zeros on padding rows
 
 
+def _router_stats(got: torch.Tensor, ref: torch.Tensor, scale: torch.Tensor, bias: torch.Tensor,
+                  ref_idx: torch.Tensor) -> tuple[dict, torch.Tensor]:  # fmt: skip
+    """Logits [h, n, E] vs fp64: max / mean error relative to sum |x g|, max error in fp32 ulps of the logit, and
+    the fraction of (head, token) whose top-6 set (sigmoid + bias, fp64 on the host) differs from fp64's."""
+    err = (got - ref).abs()
+    ulp = torch.ldexp(torch.ones_like(ref), torch.frexp(ref.float())[1].to(torch.int32) - 24).double()
+    idx = torch.topk(torch.sigmoid(got) + bias.double(), k=6, dim=-1).indices
+    return dict(max_rel=(err / scale).max().item(), mean_rel=(err / scale).mean().item(),
+                max_ulp=(err / ulp).max().item(), mean_ulp=(err / ulp).mean().item(),
+                top6_changed=1.0 - _agreement(idx, ref_idx)), idx  # fmt: skip
+
+
+@GALAXY
+@pytest.mark.timeout(900)
+def test_router_fpu(mesh_device):
+    """a60: router logits on the matrix unit (router_fpu.py: block-fixed-point bf16 pieces, LoFi, fp32 dest) vs the
+    exact SFPU kernel, both against fp64, at MAGI2_FPU_ROWS rows per device (default 7232, the preview's full size).
+    Also: x pieces sum back to x exactly and stay in their windows; one piece pair alone matches fp64 of the same pieces
+    (lane exactness). Logs errors, top-6 changes vs fp64 and times; asserts nothing."""
+    import time
+
+    from models.tt_dit.models.transformers.magi2 import router_fpu as rf
+
+    layout = _layout(mesh_device)
+    gen = torch.Generator().manual_seed(61)
+    moe = tm.CoreMultiHeadMoE(layout)
+    h, d, e = moe.num_heads, moe.d, moe.num_experts
+    rows_dev = int(os.environ.get("MAGI2_FPU_ROWS", "7232"))
+    rows = rows_dev * layout.sp
+    gate = torch.randn(h, d, e, generator=gen) / 16 * torch.exp(torch.randn(h, d, 1, generator=gen) * 0.5)
+    bias = torch.randn(h, 1, e, generator=gen) * 0.01
+    moe.gate.load_torch_tensor(gate)
+    moe.expert_bias.load_torch_tensor(bias)
+    x = _structured_hidden(rows, h * d, gen).view(rows, h, d).permute(1, 0, 2)
+    x = x * torch.exp(torch.randn(1, rows, 1, generator=gen))  # row scales
+    x[:, :, 7] *= 20.0  # an outlier channel
+    x = x.bfloat16()  # [h, rows, d]
+    axes = [None, TP_AXIS, SP_AXIS, None]
+    x_dev = tensor.from_torch(x.view(1, h, rows, d), device=mesh_device, dtype=ttnn.bfloat16, mesh_axes=axes)
+    ref = torch.einsum("hsd,hde->hse", x.double(), gate.double())
+    scale = torch.einsum("hsd,hde->hse", x.double().abs(), gate.double().abs())
+    ref_idx = torch.topk(torch.sigmoid(ref) + bias.double(), k=6, dim=-1).indices
+    back = lambda t: tensor.to_torch(t, mesh_axes=axes)[0].double()  # noqa: E731
+    res = {}
+
+    def timed(fn, reps=10):
+        fn()
+        ttnn.synchronize_device(mesh_device)
+        t0 = time.time()
+        for _ in range(reps):
+            fn()
+        ttnn.synchronize_device(mesh_device)
+        return round((time.time() - t0) * 1000 / reps, 3)
+
+    kern = back(moe.router_logits(x_dev))
+    res["kernel"], kidx = _router_stats(kern, ref, scale, bias, ref_idx)
+    res["kernel"]["ms"] = timed(lambda: moe.router_logits(x_dev))
+    logger.info(f"ROUTER FPU kernel: {res['kernel']}")
+
+    # x pieces: exact sum, windows (per row P = 2^floor(log2 max |x|))
+    for wx in (7, 5):
+        n = 4 if wx == 7 else 6
+        pcs = [back(p) for p in rf.split_x(x_dev, wx, n, fp32=True)]
+        xd = x.double()
+        _, ex = torch.frexp(xd.abs().amax(-1, keepdim=True))
+        p = torch.ldexp(torch.ones_like(xd[..., :1]), ex - 1)
+        win, grid_ok, bf_ok = [], True, True
+        for i, q in enumerate(pcs):
+            g_i = p * 2.0 ** (2 - wx - wx * i)
+            win.append((q.abs() / g_i).max().item())
+            grid_ok &= bool(torch.equal(torch.round(q / g_i), q / g_i))
+            bf_ok &= bool(torch.equal(q.float().bfloat16().double(), q))
+        resid = (xd - sum(pcs)).abs() / p
+        res[f"split_wx{wx}"] = dict(windows=[round(w, 3) for w in win], limit=2 ** (wx - 1), on_grid=grid_ok,
+                                    bf16_exact=bf_ok, max_resid_rel_rowmax=resid.max().item())  # fmt: skip
+        logger.info(f"ROUTER FPU split wx={wx}: {res[f'split_wx{wx}']}")
+
+    # one pair alone (lane exactness): x piece 0 @ gate piece 0 vs fp64 of the same pieces
+    for wx, wg, group in ((7, 5, 8), (5, 7, 8), (7, 5, 32)):
+        xp = rf.split_x(x_dev, wx, 1)[0]
+        gp = rf.split_gate_host(gate, wg, 1, group)[0]
+        gd = tensor.from_torch(gp.float().unsqueeze(0), device=mesh_device, dtype=ttnn.bfloat16,
+                               mesh_axes=[None, TP_AXIS, None, None])  # fmt: skip
+        got = back(ttnn.matmul(xp, gd, dtype=ttnn.float32, compute_kernel_config=rf._lofi(mesh_device)))
+        xph = back(xp)
+        r64 = torch.einsum("hsd,hde->hse", xph, gp)
+        s64 = torch.einsum("hsd,hde->hse", xph.abs(), gp.abs())
+        er = (got - r64).abs() / s64.clamp(min=1e-30)
+        res[f"pair00_wx{wx}_wg{wg}_g{group}"] = dict(max_rel=er.max().item(), mean_rel=er.mean().item())
+        logger.info(f"ROUTER FPU pair (0,0) wx={wx} wg={wg} group={group}: {res[f'pair00_wx{wx}_wg{wg}_g{group}']}")
+
+    variants = [(7, 5, 26, 8), (7, 5, 22, 8), (7, 5, 30, 8), (7, 5, 26, 16), (7, 5, 26, 256), (5, 7, 26, 8)]
+    for wx, wg, depth, group in variants:
+        name = f"fpu_wx{wx}_wg{wg}_d{depth}_g{group}"
+        try:
+            got = back(rf.router_logits_fpu(x_dev, moe.gate.data, wx, wg, depth, group))
+        except Exception as err:  # noqa: BLE001 - log and go on
+            logger.info(f"ROUTER FPU {name}: failed {err}")
+            continue
+        st, idx = _router_stats(got, ref, scale, bias, ref_idx)
+        st["pairs"] = len(rf.pairs(wx, wg, depth))
+        st["top6_vs_kernel_changed"] = 1.0 - _agreement(idx, kidx)
+        st["ms"] = timed(lambda: rf.router_logits_fpu(x_dev, moe.gate.data, wx, wg, depth, group))
+        res[name] = st
+        logger.info(f"ROUTER FPU {name}: {st}")
+    logger.info(f"ROUTER FPU results: {res}")
+
+
 def _round_mantissa(t: torch.Tensor, bits: int) -> torch.Tensor:
     """t rounded to `bits` significant bits (implicit bit included)."""
     m, e = torch.frexp(t.double())

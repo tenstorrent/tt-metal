@@ -1,0 +1,128 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""a60: MAGI-2 router logits x . g (x bf16 [1, H, R, d], gate fp32 [H, d, E]) on the matrix unit at fp32 accuracy.
+
+Why plain split-bf16 matmuls are not fp32 (test_moe_router_matmul_precision, error ~1.5e-4 of sum |x g|): the matrix
+unit sums each lane of 8 consecutive k (MVMUL lanes k 0-7, 8-15) after aligning every product to the lane's largest
+exponent sum and keeps only 10 fractional bits of it (Wormhole ISA doc, MatrixUnitArithmetic); only the lane sums'
+adds into the fp32 dest round at 23 bits. LoFi multiplies 5 bits of SrcA (in1) by 7 bits of SrcB (in0).
+
+Block fixed point makes every lane exact: x is split into bf16 pieces on per-row grids of `wx` bits (|piece| <=
+2^(wx-1) grid steps), the gate into pieces on per-(k group, expert) grids of `wg` bits, wx + wg <= 12, wx <= 7, wg <= 5.
+A product of pieces is then a multiple of Gx * Gg and the lane's largest exponent sum is at most log2(Gx Gg) + wx + wg
+- 2 <= log2(Gx Gg) + 10, so no product loses a bit in its lane. The logits are the sum over piece pairs (i, j) with
+wx i + wg j <= depth (smaller pairs are below fp32's resolution), all in one LoFi matmul over the pairs' K blocks with
+fp32 dest accumulation: only the fp32 summation order differs from the reference.
+
+x pieces on device: P = 2^floor(log2 max_k |x|) per row (exponent bits of the row max), K_0 = 1.5 * 2^23 * G_0 with
+G_0 = P * 2^(2 - wx); piece_i = (r_i + K_i) - K_i rounds r_i to the grid G_i = G_0 * 2^(-wx i) (fp32 adds), r_{i+1} =
+r_i - piece_i exactly. Gate pieces once on the host (float64, exact)."""
+
+from __future__ import annotations
+
+import os
+
+import torch
+
+import ttnn
+
+FPU = {
+    "on": os.environ.get("MAGI2_ROUTER_FPU", "0") == "1",
+    "wx": int(os.environ.get("MAGI2_ROUTER_FPU_WX", "7")),
+    "wg": int(os.environ.get("MAGI2_ROUTER_FPU_WG", "5")),
+    "depth": int(os.environ.get("MAGI2_ROUTER_FPU_DEPTH", "26")),
+    "group": int(os.environ.get("MAGI2_ROUTER_FPU_GROUP", "8")),
+}
+
+_GATE: dict = {}  # (id(gate), wx, wg, depth, group) -> (gate, pieces-concat tensor)
+
+
+def pairs(wx: int, wg: int, depth: int) -> list[tuple[int, int]]:
+    return [(i, j) for i in range(depth // wx + 1) for j in range(depth // wg + 1) if wx * i + wg * j <= depth]
+
+
+def split_gate_host(g: torch.Tensor, wg: int, n: int, group: int) -> list[torch.Tensor]:
+    """g [H, d, E] -> n float64 pieces (each exactly bf16) on per-(head, k group, expert) grids of wg bits."""
+    h, d, e = g.shape
+    r = g.double().reshape(h, d // group, group, e)
+    m = r.abs().amax(2, keepdim=True)
+    _, ex = torch.frexp(m)  # m = f * 2^ex, f in [0.5, 1): P = 2^(ex - 1)
+    p = torch.where(m > 0, torch.ldexp(torch.ones_like(m), ex - 1), torch.zeros_like(m))
+    pieces = []
+    for j in range(n):
+        gj = p * 2.0 ** (2 - wg - wg * j)
+        safe = torch.where(gj > 0, gj, torch.ones_like(gj))
+        q = torch.where(gj > 0, torch.round(r / safe) * safe, torch.zeros_like(r))
+        pieces.append(q.reshape(h, d, e))
+        r = r - q
+    return pieces
+
+
+def gate_cat(gate: ttnn.Tensor, wx: int, wg: int, depth: int, group: int) -> ttnn.Tensor:
+    """The gate pieces stacked along K in pair order: [1, H, P * d, E] bf16 (per device; made once per gate tensor)."""
+    key = (id(gate), wx, wg, depth, group)
+    hit = _GATE.get(key)
+    if hit is not None and hit[0] is gate:
+        return hit[1]
+    mesh = gate.device()
+    prs = pairs(wx, wg, depth)
+    n = max(j for _, j in prs) + 1
+    parts = []
+    for t in ttnn.get_device_tensors(gate):
+        g = ttnn.to_torch(t).float()
+        g = g.reshape(-1, g.shape[-2], g.shape[-1])
+        pc = split_gate_host(g, wg, n, group)
+        for q in pc:
+            assert torch.equal(q.bfloat16().double(), q), "gate piece not exact in bf16"
+        parts.append(torch.cat([pc[j] for _, j in prs], dim=1).unsqueeze(0).bfloat16())  # [1, H, P d, E]
+    full = torch.cat(parts, dim=0)
+    gc = ttnn.from_torch(full, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
+                         memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0))  # fmt: skip
+    _GATE[key] = (gate, gc)
+    return gc
+
+
+def split_x(x_heads: ttnn.Tensor, wx: int, n: int, fp32: bool = False) -> list[ttnn.Tensor]:
+    """x [1, H, R, d] bf16 -> n bf16 pieces on per-row grids of wx bits (fp32=True: fp32 pieces, for checks)."""
+    xf = ttnn.typecast(x_heads, ttnn.float32)
+    m = ttnn.max(ttnn.abs(xf), dim=-1, keepdim=True)  # [1, H, R, 1]
+    bits = ttnn.bitwise_and(ttnn.bitcast(m, ttnn.int32), 0x7F800000)
+    p = ttnn.bitcast(bits, ttnn.float32)  # 2^floor(log2 m) (0 for zero rows)
+    k = ttnn.multiply(p, 1.5 * 2.0 ** (25 - wx))
+    r, out = xf, []
+    for i in range(n):
+        if i:
+            k = ttnn.multiply(k, 2.0 ** (-wx))
+        q = ttnn.subtract(ttnn.add(r, k), k)
+        if i + 1 < n:
+            r = ttnn.subtract(r, q)
+        out.append(q if fp32 else ttnn.typecast(q, ttnn.bfloat16))
+    return out
+
+
+_CFG: dict = {}
+
+
+def _lofi(device):
+    key = id(device)
+    if key not in _CFG:
+        _CFG[key] = ttnn.init_device_compute_kernel_config(
+            device.arch(), math_fidelity=ttnn.MathFidelity.LoFi, math_approx_mode=False, fp32_dest_acc_en=True,
+            packer_l1_acc=True)  # fmt: skip
+    return _CFG[key]
+
+
+def router_logits_fpu(x_heads: ttnn.Tensor, gate: ttnn.Tensor, wx: int | None = None, wg: int | None = None,
+                      depth: int | None = None, group: int | None = None) -> ttnn.Tensor:  # fmt: skip
+    """x_heads [1, H, R, d] bf16, gate [H, d, E] fp32 -> logits [1, H, R, E] fp32 (see the module docstring)."""
+    wx, wg = wx or FPU["wx"], wg or FPU["wg"]
+    depth, group = depth or FPU["depth"], group or FPU["group"]
+    assert wx + wg <= 12 and max(wx, wg) <= 7, (wx, wg)  # (wx, wg) = (7, 5) if in0 is SrcB as documented
+    prs = pairs(wx, wg, depth)
+    gc = gate_cat(gate, wx, wg, depth, group)
+    xp = split_x(x_heads, wx, max(i for i, _ in prs) + 1)
+    xs = ttnn.concat([xp[i] for i, _ in prs], dim=-1)
+    out = ttnn.matmul(xs, gc, dtype=ttnn.float32, compute_kernel_config=_lofi(x_heads.device()))
+    return out
