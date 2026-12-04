@@ -88,6 +88,22 @@ def _round_up(value: int, multiple: int) -> int:
     return -(-value // multiple) * multiple
 
 
+def _require_bf16_tiles(name: str, x: ttnn.Tensor, shape: tuple[int, ...]) -> None:
+    """Raise unless ``x`` is what the reduce reader fetches: bf16 tiles of ``shape`` in interleaved DRAM."""
+    memory = x.memory_config()
+    if (
+        tuple(x.shape) != shape
+        or x.dtype != ttnn.bfloat16
+        or x.layout != ttnn.TILE_LAYOUT
+        or memory.buffer_type != ttnn.BufferType.DRAM
+        or memory.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED
+    ):
+        raise ValueError(
+            f"{name} must be a bf16 tile-layout tensor of shape {shape} in interleaved DRAM, got {tuple(x.shape)}, "
+            f"{x.dtype}, {x.layout}, {memory}"
+        )
+
+
 @dataclass(frozen=True)
 class RoutingRequest:
     """One request's routing geometry, per shard ``[S, nb_pad]`` in the padded block numbering.
@@ -807,9 +823,14 @@ class BlockTopKRouting:
         the next call. Replays of a captured trace reuse the buffers of its calls (the same one every replay when the
         capture holds one call): the start barrier of ``_gather`` keeps a peer's shard of a later call out of a buffer
         until every device has reached that call, so whatever a device runs between two calls reads one call's
-        ``reduced_k``. Neither tensor is the caller's to deallocate."""
+        ``reduced_k``. Neither tensor is the caller's to deallocate.
+
+        ``q`` and ``k`` are bf16 tiles ``[1, H, rows, D]`` in interleaved DRAM. The reader fetches 2048 B tile pages by
+        tile index, K with the page geometry of Q, so anything else (bf8, row-major, L1, another shape) would be
+        reduced as other bytes with no error: it raises ``ValueError`` here instead."""
         assert self.reduce_mode != "mean64", "mean64 pools inside the routing program"
-        assert tuple(q.shape) == (1, self.num_heads, self.rows, self.head_dim), (q.shape, self.rows)
+        for name, x in (("q", q), ("k", k)):
+            _require_bf16_tiles(name, x, (1, self.num_heads, self.rows, self.head_dim))
         reduced_q, reduced_k = self._reduced
         self._run_reduce(q, k, None, reduced_q, reduced_k)
         return reduced_q, self._gather(reduced_k)
@@ -834,7 +855,7 @@ class BlockTopKRouting:
         shard i + 1, sent only after its call i).
 
         In mean16 and fold16 (``v`` and ``coarse`` unused) the call ends after the reduce and its transport:
-        ``reduced_q`` and ``reduced_k`` of ``reduce``, and ``block_counts``."""
+        ``reduced_q`` and ``reduced_k`` of ``reduce``, which checks ``q`` and ``k``, and ``block_counts``."""
         if self.reduce_mode != "mean64":
             reduced_q, reduced_k = self.reduce(q, k)
             return {"reduced_q": reduced_q, "reduced_k": reduced_k, "block_counts": self.block_counts.value}

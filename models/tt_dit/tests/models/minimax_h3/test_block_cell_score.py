@@ -22,6 +22,8 @@ The `norm` cases run the same checks on larger tokens (scores of tens of nats): 
 engine grows with ``|q| |k|``, so only exact matmuls keep check 1 there.
 `test_reference_raises`: with a growth limit of half a nat the row references are raised all through the K pass and
 the weights still meet checks 1 to 4.
+`test_refusals`: a growth limit past what fp32 holds raises at construction, and reduced Q or K that are not bf16
+tiles of the expected shape raise at the call, instead of weights that are inf or read from other bytes.
 Every number is logged as one `RESULT {json}` line.
 
 Run (Galaxy): pytest models/tt_dit/tests/models/minimax_h3/test_block_cell_score.py -k "4x8 and quick" -s --tb=short
@@ -40,7 +42,15 @@ from loguru import logger
 
 import ttnn
 
-from ....layers.block_cell_score import BLOCK_CELLS, CELL, GROWTH_LIMIT, TILE, BlockCellScore, score_scale
+from ....layers.block_cell_score import (
+    BLOCK_CELLS,
+    CELL,
+    GROWTH_LIMIT,
+    MAX_GROWTH_LIMIT,
+    TILE,
+    BlockCellScore,
+    score_scale,
+)
 from ....layers.block_scoring_reference import (
     DBA,
     SUBBLOCK,
@@ -600,3 +610,55 @@ def test_reference_raises(mesh_device, sp_axis, tp_axis, mode, rows, kind, fidel
     logger.info(f"RESULT-RAISE {json.dumps(record)}")
     assert not problems, problems
     assert record["changed_fraction"] > 0, "the low growth limit changed no bit: no reference was raised"
+
+
+@RING_4X8
+@pytest.mark.parametrize("mode", [SUBBLOCK, DBA])
+def test_refusals(mesh_device, sp_axis, tp_axis, mode, expect_error, reset_seeds):
+    """What the layer refuses instead of returning wrong weights.
+
+    A growth limit beyond MAX_GROWTH_LIMIT (or not positive, or NaN) raises at construction: with a limit of 100 nats
+    an exponential passed exp(88.7), the end of fp32, before any reference was raised, and the weights came back inf
+    (10,752 entries on one test input). The largest limit that is taken still meets checks 1 to 4.
+
+    Reduced Q or K that are not bf16 tiles of the expected shape in interleaved DRAM raise at the call: the reader
+    fetches 2048 B bf16 tile pages, so a bf8 K used to be read as other bytes (millions of non-finite weights)."""
+    rows = 512
+
+    def build(**kwargs) -> BlockCellScore:
+        return BlockCellScore(
+            mesh_device=mesh_device, sp_axis=sp_axis, num_heads=HEADS, head_dim=HEAD_DIM, rows=rows, mode=mode, **kwargs
+        )
+
+    for limit in (100.0, 88.0, MAX_GROWTH_LIMIT * (1 + 1e-6), 0.0, -1.0, math.inf, math.nan):
+        with expect_error(ValueError, "growth_limit must be in"):
+            build(growth_limit=limit)
+    assert 0.0 < GROWTH_LIMIT < MAX_GROWTH_LIMIT < math.log(torch.finfo(torch.float32).max)
+
+    case = _Case(mesh_device, sp_axis, tp_axis, mode, rows, "peaky", seed=0)
+    score = build(growth_limit=MAX_GROWTH_LIMIT)
+    score.update(case.full, traced=False)
+    ref = case.reference
+    k_host = ref.k_red.reshape(case.tp, HEADS, case.shards * ref.pc_pad, -1).float()
+
+    def other(x: torch.Tensor, **spec) -> ttnn.Tensor:
+        axes = [tp_axis, None, None, None]
+        return from_torch(x, device=mesh_device, mesh_axes=axes, **{"dtype": ttnn.bfloat16, **spec})
+
+    others = {
+        "bfloat8_b": other(k_host, dtype=ttnn.bfloat8_b),
+        "row-major": other(k_host, layout=ttnn.ROW_MAJOR_LAYOUT),
+        "another shape": other(k_host[:, :, : (case.shards - 1) * ref.pc_pad]),
+    }
+    for label, wrong in others.items():
+        with expect_error(ValueError, "reduced k must be a bf16 tile-layout tensor"):
+            score(case.q, wrong)
+        with expect_error(ValueError, "reduced q must be a bf16 tile-layout tensor"):
+            score(wrong, case.k)
+        logger.info(f"[{mode}] reduced K and Q as {label} refused")
+
+    record = {"mode": mode, "rows": rows, "growth_limit": MAX_GROWTH_LIMIT}
+    record["full"] = case.compare(case.to_host(score(case.q, case.k)), 0, 1.0)
+    logger.info(f"RESULT-REFUSALS {json.dumps(record)}")
+    problems = _violations(record["full"], "the largest growth limit", 1.0)
+    assert not problems, problems

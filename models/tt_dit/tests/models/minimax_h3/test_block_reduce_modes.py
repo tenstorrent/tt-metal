@@ -23,8 +23,11 @@ reads the gathered K of the current one (the start barrier of `BlockTopKRouting.
 `test_mean16_bound`: mean16 on cells built against the matrix engine's rounding (`_built_cells`, `WORST_CELL`): every
 element stays within MEAN_BOUND, the limit for any input.
 
+`test_inputs_refused`: a Q or K that is not bf16 tiles of the shard's shape raises at both entry points of the reduce
+modes instead of being reduced as other bytes.
+
 Run (Galaxy): pytest models/tt_dit/tests/models/minimax_h3/test_block_reduce_modes.py -k "4x8 and quick" -s --tb=short
-(the other two by name: -k test_one_call_capture, -k test_mean16_bound).
+(the others by name: -k test_one_call_capture, -k test_mean16_bound, -k test_inputs_refused).
 """
 
 from __future__ import annotations
@@ -573,3 +576,56 @@ def test_mean16_bound(mesh_device, sp_axis, tp_axis, num_links, topology, reset_
         _check(case, "q", q_red, ref, label, MEAN_BOUND)
         _check(case, "k", k_red, ref, label, MEAN_BOUND)
         _check_gathered(case, gathered, k_red, label)
+
+
+@RING_4X8
+@pytest.mark.parametrize("mode", ["mean16", "fold16"])
+def test_inputs_refused(mesh_device, sp_axis, tp_axis, num_links, topology, mode, expect_error, reset_seeds):
+    """`reduce` and the call of a reduce mode raise on a Q or K that is not bf16 tiles ``[1, H, rows, D]`` in
+    interleaved DRAM. The reader fetches 2048 B tile pages, K with the page geometry of Q, so a bf8 K (1088 B tiles)
+    used to be reduced with no error: 0.1 % of the reduced K within one bf16 step of its reference, infinities and
+    NaN among the rest. After the refused calls the valid one still meets the reference."""
+    rows = 512
+    case = _Case(mesh_device, sp_axis, tp_axis, rows, mode, seed=0)
+    ccl_manager = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
+    routing = BlockTopKRouting(
+        mesh_device=mesh_device,
+        ccl_manager=ccl_manager,
+        sp_axis=sp_axis,
+        num_heads=HEADS,
+        head_dim=HEAD_DIM,
+        rows=rows,
+        k_max=1,
+        reduce=mode,
+    )
+    full = case.counts(case.sp * rows)
+    routing.update(_request(full), traced=False)
+    q, k = case.device
+
+    def other(x: torch.Tensor, **spec) -> ttnn.Tensor:
+        axes = [sp_axis, tp_axis, None, None]
+        return from_torch(x.float(), device=mesh_device, mesh_axes=axes, **{"dtype": ttnn.bfloat16, **spec})
+
+    others = {
+        "bfloat8_b": other(case.k, dtype=ttnn.bfloat8_b),
+        "row-major": other(case.k, layout=ttnn.ROW_MAJOR_LAYOUT),
+        "another shape": other(case.k[:, :, : rows - 32]),
+    }
+    for label, wrong in others.items():
+        with expect_error(ValueError, "k must be a bf16 tile-layout tensor"):
+            routing.reduce(q, wrong)
+        with expect_error(ValueError, "k must be a bf16 tile-layout tensor"):
+            routing(q, wrong)
+        with expect_error(ValueError, "q must be a bf16 tile-layout tensor"):
+            routing.reduce(wrong, k)
+        logger.info(f"[{mode}] K and Q as {label} refused")
+
+    out = routing(q, k)
+    ttnn.synchronize_device(mesh_device)
+    ref = case.reference(full)
+    q_red, k_red, gathered = (
+        case.grid(case.read(t)) for t in (out["reduced_q"], routing._reduced[1], out["reduced_k"])
+    )
+    _check(case, "q", q_red, ref, "after the refused calls")
+    _check(case, "k", k_red, ref, "after the refused calls")
+    _check_gathered(case, gathered, k_red, "after the refused calls")

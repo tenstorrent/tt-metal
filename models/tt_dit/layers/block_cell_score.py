@@ -35,6 +35,18 @@ and the weights carry only the 11-bit read of the summed terms (about 1e-3). The
 and, where 8 planes of a core's Q rows do not fit L1 with its sums, several passes over K. It is the default for
 ``subblock`` at HiFi4. ``dba`` keeps the plain matmuls unless asked: its Q rows are 8 times larger, so the exact
 program is many times slower than the plain one.
+
+Inputs. The reader fetches 2048 B bf16 tile pages by tile index, so ``q`` and ``k`` must be bf16 tensors in tile
+layout in interleaved DRAM, of the shapes above: a call with anything else (bf8, row-major, L1) raises ``ValueError``
+instead of reading other bytes as bf16 tiles.
+
+Construct before any trace is captured. The constant tiles and ``weights`` are allocated by the constructor (the pad
+rows and columns of ``weights`` are written only there) and the request buffer by the first ``update``. A captured
+trace writes, at every replay, to the addresses its capture used, and a buffer allocated after that capture can lie
+on them: one replay of the earlier trace then changes the constants and the weights on every device, and the next
+call returns wrong weights with no error. So the instance is constructed, and ``update`` called once, before the first
+trace is captured on its mesh device (or after every earlier trace was released). Nothing here can check it;
+``BlockCellPrepass`` does at its construction.
 """
 
 from __future__ import annotations
@@ -68,6 +80,10 @@ N_FIXED_CONSTS = 2
 L1_CB_BUDGET = 1_300_000
 # exp(GROWTH_LIMIT) bounds every exponential of a row against its reference; past it the reference is raised.
 GROWTH_LIMIT = 32 * math.log(2.0)
+# The largest growth limit the constructor takes, in nats. fp32 ends at exp(88.7): an exponential beyond it is inf
+# before any reference is raised, and the weights of its row are inf or NaN. A row's sums add up to S * cells_pad
+# exponentials (9 nats more at 13696 rows), so the limit stays 24 nats under the end.
+MAX_GROWTH_LIMIT = 64.0
 CB_Q, CB_K, CB_CONST, CB_BIAS, CB_META, CB_META_W, CB_P, CB_E, CB_REF = range(9)
 CB_FLAG, CB_REF_NEW, CB_ALPHA, CB_STAT, CB_FAC, CB_F, CB_EF, CB_W, CB_PART, CB_Z = range(9, 19)
 
@@ -80,6 +96,22 @@ def _round_up(value: int, multiple: int) -> int:
     return -(-value // multiple) * multiple
 
 
+def _require_bf16_tiles(name: str, x: ttnn.Tensor, shape: tuple[int, ...]) -> None:
+    """Raise unless ``x`` is what the reader fetches: bf16 tiles of ``shape`` in interleaved DRAM."""
+    memory = x.memory_config()
+    if (
+        tuple(x.shape) != shape
+        or x.dtype != ttnn.bfloat16
+        or x.layout != ttnn.TILE_LAYOUT
+        or memory.buffer_type != ttnn.BufferType.DRAM
+        or memory.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED
+    ):
+        raise ValueError(
+            f"{name} must be a bf16 tile-layout tensor of shape {shape} in interleaved DRAM, got {tuple(x.shape)}, "
+            f"{x.dtype}, {x.layout}, {memory}"
+        )
+
+
 def score_scale(mode: str, head_dim: int) -> float:
     """What multiplies a cell score before the exponential."""
     return 1.0 / math.sqrt(head_dim) if mode == SUBBLOCK else 1.0 / (2 * CELL * math.sqrt(head_dim))
@@ -88,8 +120,11 @@ def score_scale(mode: str, head_dim: int) -> float:
 class BlockCellScore:
     """Block weights for one shape (mode, local heads, head dim, local rows, SP factor). ``math_fidelity`` is the
     score matmul's; the selector matmuls that sum cells into blocks run at HiFi4. ``growth_limit`` (nats) is how far a
-    scaled score may pass its row's reference before the reference is raised. ``exact_matmuls``: one product per
-    lane in every matmul (HiFi4 only); ``None`` picks it for ``subblock`` at HiFi4."""
+    scaled score may pass its row's reference before the reference is raised, in (0, MAX_GROWTH_LIMIT]: the
+    constructor raises ``ValueError`` on any other value. ``exact_matmuls``: one product per lane in every matmul
+    (HiFi4 only); ``None`` picks it for ``subblock`` at HiFi4.
+
+    Construct it, and call ``update`` once, before any trace is captured on ``mesh_device`` (module docstring)."""
 
     def __init__(
         self,
@@ -106,6 +141,12 @@ class BlockCellScore:
     ) -> None:
         assert mode in BLOCK_CELLS, mode
         assert rows % CELL == 0 and head_dim % TILE == 0, (rows, head_dim)
+        # Before any buffer is allocated. A NaN fails the comparison too.
+        if not 0.0 < growth_limit <= MAX_GROWTH_LIMIT:
+            raise ValueError(
+                f"growth_limit must be in (0, {MAX_GROWTH_LIMIT}] nats, got {growth_limit}: a row's exponentials "
+                "reach exp(growth_limit) before its reference is raised, and fp32 ends at exp(88.7)"
+            )
         self.mesh_device = mesh_device
         self.sp_axis = sp_axis
         self.sp_factor = tuple(mesh_device.shape)[sp_axis]
@@ -317,11 +358,12 @@ class BlockCellScore:
     # ------------------------------------------------------------------ forward
 
     def __call__(self, q: ttnn.Tensor, k: ttnn.Tensor) -> ttnn.Tensor:
-        """``weights`` for reduced ``q [1, H, pc_pad, C]`` and gathered reduced ``k [1, H, S * pc_pad, C]``. The
-        returned tensor is this instance's persistent buffer."""
+        """``weights`` for reduced ``q [1, H, pc_pad, C]`` and gathered reduced ``k [1, H, S * pc_pad, C]``, both bf16
+        tiles in interleaved DRAM (``ValueError`` otherwise). The returned tensor is this instance's persistent
+        buffer."""
         H, S = self.num_heads, self.sp_factor
-        assert tuple(q.shape) == (1, H, self.cells_pad, self.cell_dim), (q.shape, self.cells_pad, self.cell_dim)
-        assert tuple(k.shape) == (1, H, S * self.cells_pad, self.cell_dim), k.shape
+        _require_bf16_tiles("reduced q", q, (1, H, self.cells_pad, self.cell_dim))
+        _require_bf16_tiles("reduced k", k, (1, H, S * self.cells_pad, self.cell_dim))
         counts = self.cell_counts.value
         assert counts is not None, "update() sets the real cell counts first"
         if self._program is None:
