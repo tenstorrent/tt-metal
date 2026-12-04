@@ -33,7 +33,10 @@ TTFT_DOC = Path(os.environ.get("ERGO_TTFT_DOC", "/mnt/weka/model-cache/scratch/e
 
 PCC_GATE = 0.99
 MESH_SHAPE = (4, 8)
-DEVICE_PARAMS = {"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING}
+# The runner's fabric mode: 1d_ring on torus galaxies, 1d on a galaxy without wraparound links.
+RING_FABRIC = os.environ.get("PREFILL_FABRIC_MODE", "1d_ring") == "1d_ring"
+DEVICE_PARAMS = {"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING if RING_FABRIC else ttnn.FabricConfig.FABRIC_1D}
+TOPOLOGY = ttnn.Topology.Ring if RING_FABRIC else ttnn.Topology.Linear
 CHUNK_SIZE = PREFILL_CHUNK_TOKENS
 
 
@@ -82,7 +85,7 @@ class Prefill:
         self.n_chunks = -(-n_tokens // chunk_size)
         # The sliding ring SDPA's two-halo gather buffer must stay shorter than the cache.
         self.max_seq_len = (self.n_chunks + 2) * chunk_size
-        self.ccl = CCLManager(mesh_device, num_links=get_default_num_links(mesh_device), topology=ttnn.Topology.Ring)
+        self.ccl = CCLManager(mesh_device, num_links=get_default_num_links(mesh_device), topology=TOPOLOGY)
         self.rope = build_indexed_rope(
             mesh_device,
             head_dim=config.head_dim,
