@@ -8,7 +8,8 @@ Select it with
     --speculative-config '{"method": "custom_class", "model": "vllm_tt_plugin.model_owned_drafter",
                            "num_speculative_tokens": 7}'
     --max-num-seqs 1 --no-async-scheduling   additional_config tt.worker_l1_size = 1461120 - 48 KB
-and the target's plain BFP4 decode experts (GPT_OSS_RELEASE_DEFAULTS=0: the DFlash verify pass reads that layout).
+It runs with the release accuracy settings on (the QuietBox 2 default) or off: the DFlash verify pass reads both
+layouts of the decode experts (tt/dflash/verify.py).
 
 One round of the runner (draft, verify, context: one trace) answers one step of the contract:
 
