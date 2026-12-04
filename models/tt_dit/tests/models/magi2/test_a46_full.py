@@ -335,6 +335,9 @@ def test_rowsplit_ab(mesh_device):
     pipe.load_transformer(os.environ.get("MAGI2_DIT_CACHE"))
     model = pipe.transformer
     model.speculate, model.trace = False, False
+    if os.environ.get("MAGI2_RS_LP") == "1":  # every arm in the low-precision configuration
+        model.set_low_precision(**model.low_precision_env())
+        model.prepare_expert_weights()
     defaults = {"colsplit": dict(tm.COLSPLIT), "sk": tm.PRESK_CORES, "router4": a36k.A36["router4"]}
     inputs = {}
     sp = model.layout.sp
