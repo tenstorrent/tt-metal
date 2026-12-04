@@ -197,7 +197,11 @@ void kernel_main() {
                 const uint32_t q_flat = balance ? sparse_balance::unit_of(unit_table[1 + pos]) : pos;
                 const bool exported = balance_remote && sparse_balance::is_imported(unit_table[1 + pos]);
                 n_exported += exported ? 1u : 0u;
-                const auto decoded_q = decompose_global_q_index(q_flat, num_q_chunks, NH, use_zigzag_balancing);
+                // a51: GQA sharing's (kv head, Q block, q head) unit order (gqa_share > 1)
+                constexpr uint32_t kGqaShare = get_named_compile_time_arg_val("gqa_share");
+                const auto decoded_q =
+                    kGqaShare > 1 ? decompose_global_q_index_gqa(q_flat, num_q_chunks, NH, kGqaShare)
+                                  : decompose_global_q_index(q_flat, num_q_chunks, NH, use_zigzag_balancing);
                 write_block_row_grouped_trid<output_has_no_padding>(
                     noc,
                     exported ? export_generator : out_generator,

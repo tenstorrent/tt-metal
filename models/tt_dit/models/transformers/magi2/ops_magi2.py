@@ -329,8 +329,11 @@ class RefinerWindowLayout:
     pieces), so heads x blocks_per_shard must divide evenly over the worker cores."""
 
     def __init__(self, geometry: RefinerWindowGeometry, sp: int, blocks_per_shard: int | None = None,
-                 block: int = SPARSE_BLOCK):  # fmt: skip
-        """`block`: tokens per sparse block (the op's block_size and Q chunk; a45: 128 = one block per window)."""
+                 block: int = SPARSE_BLOCK, spread_tail: bool = False, spread_parts: int = 1):  # fmt: skip
+        """`block`: tokens per sparse block (the op's block_size and Q chunk; a45: 128 = one block per window).
+        `spread_parts` (a51): with spread_tail, the shard is seen as that many equal parts (the row-split layout's TP
+        quarters) and text block i goes to part i % parts at the same offset in every part (`tail_local`: the text
+        blocks' block offsets within a part), so every device holds its text rows at the same local rows."""
         self.geometry, self.sp, self.block = geometry, sp, block
         g = geometry
         B = block
@@ -357,6 +360,40 @@ class RefinerWindowLayout:
         for j in range(n_tail_blocks):
             start[tail0 + j] = g.n_video + j * B
             count[tail0 + j] = min(B, g.n_tail - j * B)
+        self.spread_tail = spread_tail
+        self.spread_parts = spread_parts if spread_tail else 1
+        self.tail_local = None  # a51: text block offsets within a part (spread_parts > 1), else None
+        if spread_tail and n_tail_blocks > 0 and spread_parts > 1 and self.bps % spread_parts == 0:
+            s_last = tail0 // self.bps
+            lo, hi = s_last * self.bps, (s_last + 1) * self.bps
+            k, m = n_tail_blocks, self.bps // spread_parts
+            slots = math.ceil(k / spread_parts)
+            local = [(2 * j + 1) * m // (2 * slots) for j in range(slots)]
+            target_of = [lo + (i % spread_parts) * m + local[i // spread_parts] for i in range(k)]
+            if tail0 + k <= hi and slots <= m:
+                tails = list(range(tail0, tail0 + k))
+                tgt = dict(zip(target_of, tails))
+                others = iter(b for b in range(lo, hi) if b < tail0 or b >= tail0 + k)
+                perm = torch.arange(sp * self.bps)
+                perm[lo:hi] = torch.tensor([tgt[p] if p in tgt else next(others) for p in range(lo, hi)])
+                start, count, window_of_block = start[perm], count[perm], window_of_block[perm]
+                self.tail_local = sorted({local[i // spread_parts] for i in range(k)})
+        if spread_tail and n_tail_blocks > 0 and self.tail_local is None:
+            # a45 (e4d4ddf3): a tail (text) Q block attends every key, ~40x a window block's work, and sparse_ring_sdpa
+            # deals a core consecutive Q blocks: the tail blocks, consecutive at the end of the last shard, land on one
+            # core per head (the uncond pass's 7 text blocks made its attention ~2x the cond pass's). Spread them
+            # evenly over their shard's slots (a reordering of rows: the same attention).
+            s_last = tail0 // self.bps
+            lo, hi = s_last * self.bps, (s_last + 1) * self.bps
+            tails = list(range(tail0, tail0 + n_tail_blocks))
+            if tails[-1] < hi:
+                n, k = hi - lo, len(tails)
+                targets = {lo + (i * n) // k + n // (2 * k) for i in range(k)}
+                others = iter(b for b in range(lo, hi) if b < tail0 or b >= tail0 + k)
+                ti = iter(tails)
+                perm = torch.arange(sp * self.bps)
+                perm[lo:hi] = torch.tensor([next(ti) if p in targets else next(others) for p in range(lo, hi)])
+                start, count, window_of_block = start[perm], count[perm], window_of_block[perm]
         self.block_count = count
 
         # Row r (global, shard-major) -> refiner token index, -1 for pad rows.
@@ -370,8 +407,7 @@ class RefinerWindowLayout:
         for w in range(g.n_windows):
             adj_w[w, g.neighbours(w)] = True
         real = count > 0
-        is_tail = torch.zeros_like(real)
-        is_tail[tail0 : tail0 + n_tail_blocks] = True
+        is_tail = (window_of_block < 0) & real  # the text blocks, wherever they sit
         is_video = window_of_block >= 0
         adj = torch.zeros(sp * self.bps, sp * self.bps, dtype=torch.bool)
         wv = window_of_block[is_video]
@@ -458,11 +494,12 @@ def refiner_window_attention(
     program_config: ttnn.SDPAProgramConfig,
     compute_kernel_config: ttnn.DeviceComputeKernelConfig,
     ccl_core_grid_offset: tuple[int, int],
+    gqa: bool = False,
 ) -> ttnn.Tensor:
-    """q [1, Hq, rows, D], k / v [1, Hkv, rows, D] in `RefinerWindowLayout` rows. KV heads are repeated to Hq
-    (sparse_ring_sdpa needs equal head counts)."""
+    """q [1, Hq, rows, D], k / v [1, Hkv, rows, D] in `RefinerWindowLayout` rows. KV heads are repeated to Hq, or
+    with `gqa` (a51) passed as they are (sparse_ring_sdpa GQA, needs TT_SPARSE_RING_KV_CHAINS=0)."""
     group = q.shape[1] // k.shape[1]
-    if group > 1:
+    if group > 1 and not gqa:
         k = ttnn.repeat_interleave(k, group, dim=1)
         v = ttnn.repeat_interleave(v, group, dim=1)
     mesh_device = q.device()

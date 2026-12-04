@@ -45,7 +45,9 @@ def rs_axes(layout) -> list:
 
 # "rm": host <-> device transfers of the row-split inputs / outputs in row-major layout, tilized / untilized on device
 # (the host tilize of [P, C] over 32 devices is slow); data movement only
-IO = {"rm": os.environ.get("MAGI2_RF_RMIO", "1") == "1"}
+IO = {"rm": os.environ.get("MAGI2_RF_RMIO", "1") == "1",
+      # a51: RowSeq.upload_video / download_video, default on (254737: 11.91 -> 11.54 s per CFG pass, bit-identical)
+      "vio": os.environ.get("MAGI2_RF_VIO", "1") == "1"}  # fmt: skip
 
 
 def rs_upload(layout, host: torch.Tensor, dtype=ttnn.float32) -> ttnn.Tensor:
@@ -97,6 +99,51 @@ class RowSeq:
         out[seq.row_token] = flat[seq.real_rows]
         return out
 
+    # a51 "vio": the video tokens' host <-> device path with one precomputed gather each way (raster video token <->
+    # position in the [tp, sp * rq] host order of the row-split tensor): the same values as upload / download plus
+    # the video_order reorders, without the intermediate [n, C] / [P, C] copies and the host permute.
+    def _vio_maps(self):
+        if getattr(self, "_vio", None) is None:
+            seq = self.seq
+            lay = seq.layout
+            sp, tp, p = lay.sp, lay.tp, seq.rows.padded_len
+            rq = p // (sp * tp)
+            row = torch.arange(p)
+            s, rem = row // (tp * rq), row % (tp * rq)
+            t, q = rem // rq, rem % rq
+            host_pos = t * (sp * rq) + s * rq + q  # row r -> its index in the [tp, sp * rq] host order
+            is_vid = seq.row_token < seq.n_video
+            rows_v = seq.real_rows[is_vid]  # device rows holding video tokens
+            tok_v = seq.row_token[is_vid]  # their refiner token index
+            raster = seq.video_order[tok_v]  # their raster video index
+            pos = host_pos[rows_v]
+            dl = torch.empty(seq.n_video, dtype=torch.int64)
+            dl[raster] = pos
+            self._vio = (pos, raster, dl, p)
+        return self._vio
+
+    def upload_video(self, video_tokens: torch.Tensor, channels: int) -> ttnn.Tensor:
+        """video_tokens [n_video, c <= channels] raster order -> row-split fp32 device rows [.., channels]."""
+        pos, raster, _, p = self._vio_maps()
+        lay = self.seq.layout
+        host = torch.zeros(p, channels, dtype=torch.float32)
+        host[pos, : video_tokens.shape[-1]] = video_tokens.float()[raster]
+        x = host.view(lay.tp, 1, p // lay.tp, channels)
+        if IO["rm"]:
+            t = tensor.from_torch(x, device=lay.mesh_device, dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                                  mesh_axes=rs_axes(lay))  # fmt: skip
+            return ttnn.to_layout(t, ttnn.TILE_LAYOUT)
+        return tensor.from_torch(x, device=lay.mesh_device, dtype=ttnn.float32, mesh_axes=rs_axes(lay))
+
+    def download_video(self, t: ttnn.Tensor, c: int) -> torch.Tensor:
+        """row-split device rows -> [n_video, c] fp32 in raster order."""
+        _, _, dl, p = self._vio_maps()
+        lay = self.seq.layout
+        if IO["rm"] and t.layout == ttnn.TILE_LAYOUT:
+            t = ttnn.to_layout(t, ttnn.ROW_MAJOR_LAYOUT)
+        y = tensor.to_torch(t, mesh_axes=rs_axes(lay))  # [tp, 1, sp * rq, C]
+        return y.reshape(p, y.shape[-1])[dl, :c].float()
+
 
 def all_to_all(layout, x: ttnn.Tensor, *, in_dim: int, out_dim: int) -> ttnn.Tensor:
     """Over the TP axis: x split in tp chunks along `out_dim`, chunk u to device u, the received chunks concatenated
@@ -118,20 +165,22 @@ def _gather(layout, w: ttnn.Tensor, dim: int) -> ttnn.Tensor:
     return layout.ccl_manager.all_gather(w4, dim=dim, mesh_axis=layout.tp_axis, use_hyperparams=False)
 
 
-def _col_full(layout, w: ttnn.Tensor, m: int, seg_local: list[int], seg_keep: list[int]) -> ttnn.Tensor:
+def _col_full(layout, w: ttnn.Tensor, m: int, seg_local: list[int], seg_keep: list[int],
+              rank_major: bool = False) -> ttnn.Tensor:  # fmt: skip
     """Col-parallel shards [in, M * local_out] (local_out = segments side by side, each zero-padded) -> [1, 1, in,
     M * out] with each segment's TP parts concatenated in rank order (keeping seg_keep columns of each local
-    segment), on device (all-gather, slices, concat: exact copies)."""
+    segment), on device (all-gather, slices, concat: exact copies). `rank_major` (a51): rank t's segments side by side,
+    then rank t + 1's (the TP shards' own column order)."""
     g = _gather(layout, w, 3)  # [1, 1, in, tp * M * local_out]
     k, local = g.shape[2], sum(seg_local)
     pieces = []
     for mi in range(m):
-        off = 0
-        for width, keep in zip(seg_local, seg_keep):
-            for t in range(layout.tp):
-                c0 = (t * m + mi) * local + off
-                pieces.append(ttnn.slice(g, [0, 0, 0, c0], [1, 1, k, c0 + keep]))
-            off += width
+        offs = [sum(seg_local[:i]) for i in range(len(seg_local))]
+        order = ([(t, i) for t in range(layout.tp) for i in range(len(seg_local))] if rank_major
+                 else [(t, i) for i in range(len(seg_local)) for t in range(layout.tp)])  # fmt: skip
+        for t, i in order:
+            c0 = (t * m + mi) * local + offs[i]
+            pieces.append(ttnn.slice(g, [0, 0, 0, c0], [1, 1, k, c0 + seg_keep[i]]))
     out = ttnn.concat(pieces, dim=3)
     for p in pieces:
         ttnn.deallocate(p)
@@ -143,13 +192,17 @@ class RowWeights:
     """One RefinerLayer's weights for the row-split layout: replicated bf16 [1, 1, K, N] made on device from the TP
     shards (fp32 norms reused as they are)."""
 
-    def __init__(self, layer):
+    def __init__(self, layer, qkv_rank_major: bool = False):
         att, mlp = layer.attention, layer.mlp
         lay = att.layout
         self.m = att.num_modality
         hq, hkv = att.hq, att.hkv
         q_l, kv_l = hq * HEAD_DIM, hkv * HEAD_DIM
-        self.qkv = _col_full(lay, att.linear_qkv.weight.data, self.m, [q_l, kv_l, kv_l], [q_l, kv_l, kv_l])
+        # a51 "qkva2a": qkv columns in TP-rank order ([q_t | k_t | v_t] per rank t) so one all-to-all hands each
+        # device its heads' q / k / v
+        self.qkv_rank_major = qkv_rank_major
+        self.qkv = _col_full(lay, att.linear_qkv.weight.data, self.m, [q_l, kv_l, kv_l], [q_l, kv_l, kv_l],
+                             rank_major=qkv_rank_major)  # fmt: skip
         gl = att.linear_g.local_out  # 32: hq real gate columns per rank, zero padding after (kept: tile-aligned)
         self.g = _col_full(lay, att.linear_g.weight.data, self.m, [gl], [gl])
         self.proj = _gather(lay, att.linear_proj.weight.data, 2)
@@ -182,15 +235,71 @@ def _kcat(w: ttnn.Tensor, m: int) -> ttnn.Tensor:
     return out
 
 
-def _linear(rw: RowWeights, x: ttnn.Tensor, w: ttnn.Tensor, masks, *, minimal: bool) -> ttnn.Tensor:
+# a51 "mmbig" (MAGI2_RF_MMBIG=1): the refiner's row-split linear shapes (16,384 rows per device at 10 s) in a46's
+# MM_BIG table as minimal_matmul on 12x10 with the blockings of the sweep test_refiner_mm_sweep (254689, TDP off,
+# outputs equal to the current path): qkv 8.81 -> 7.63 ms, proj 7.43 -> 4.91, up_gate 38.77 -> 32.68, down 22.47 ->
+# 15.48. Same fidelity and fp32 accumulation, K blocking may differ. (K tiles, N tiles) -> (M, K, N block, subblock
+# h, w), with the multi-modality layers' K-concat forms.
+_B16 = (16, 8, 4, 4, 1)
+_B8 = (8, 8, 8, 2, 2)
+_MMBIG_SHAPES = {(128, 192): _B16, (128, 128): _B16, (128, 688): _B8, (344, 128): _B16,
+                 (384, 192): _B16, (384, 128): _B16, (384, 688): _B8, (1032, 128): _B16}  # fmt: skip
+
+
+def set_mm_big(on: bool) -> None:
+    from . import layers_magi2 as lm
+
+    for (k, n), blk in _MMBIG_SHAPES.items():
+        for w in ("DataType.BFLOAT16", "DataType.BFLOAT8_B"):
+            key = (k, n, "DataType.BFLOAT16", w, "DataType.BFLOAT16")
+            if on:
+                lm.MM_BIG_CFG[key] = ("mm", 12, 10, *blk)
+            else:
+                lm.MM_BIG_CFG.pop(key, None)
+
+
+# default on with MAGI2_REFINER_FAST (254686: CFG pass 12.80 -> 11.95 s on a functional node, velocity PCC 0.99999)
+if os.environ.get("MAGI2_RF_MMBIG", os.environ.get("MAGI2_REFINER_FAST", "1")) == "1":
+    set_mm_big(True)
+
+
+def _linear(rw: RowWeights, x: ttnn.Tensor, w: ttnn.Tensor, masks, *, minimal: bool, text_rows=None) -> ttnn.Tensor:
     """x @ w, bf16 out. Several modalities: one matmul over the K-concatenated masked input [m_0 x | m_1 x | m_2 x]
     and the stacked weights (MagiLinear's KCAT: each row's sum holds only its modality's products, the others exact
-    zeros; rounded once), no fp32 [R, M * N] intermediate (the per-modality select needed ~10 GB at 16k rows)."""
+    zeros; rounded once), no fp32 [R, M * N] intermediate (the per-modality select needed ~10 GB at 16k rows).
+    `text_rows` (a51 mmsplit): local row ranges holding every non-video row of every device: x @ W_video on all rows,
+    the K-concatenated product on those ranges only."""
     if rw.m == 1:
         return matmul_rf(x, w, compute=rw.compute, dtype=ttnn.bfloat16, minimal=minimal)
     from .eltwise_kernel import mask_kcat
 
-    xc = mask_kcat(x, list(masks)[: rw.m])
+    mk = list(masks)[: rw.m]
+    if text_rows:
+        w0s = rw.__dict__.setdefault("_w0", {})
+        if id(w) not in w0s:
+            k = x.shape[-1]
+            w0s[id(w)] = ttnn.slice(w, [0, 0, 0, 0], [1, 1, k, w.shape[-1]])  # the video modality's block
+        y = matmul_rf(x, w0s[id(w)], compute=rw.compute, dtype=ttnn.bfloat16, minimal=minimal)
+        r, n = x.shape[2], w.shape[-1]
+        pieces, prev = [], 0
+        for a, b in text_rows:
+            xs = ttnn.slice(x, [0, 0, a, 0], [1, 1, b, x.shape[-1]])
+            ms = [ttnn.slice(m, [0, 0, a, 0], [1, 1, b, m.shape[-1]]) for m in mk]
+            xc = mask_kcat(xs, ms)
+            ys = matmul_rf(xc, w, compute=rw.compute, dtype=ttnn.bfloat16, minimal=minimal)
+            for t in [xs, xc] + ms:
+                ttnn.deallocate(t)
+            if a > prev:
+                pieces.append(ttnn.slice(y, [0, 0, prev, 0], [1, 1, a, n]))
+            pieces.append(ys)
+            prev = b
+        if prev < r:
+            pieces.append(ttnn.slice(y, [0, 0, prev, 0], [1, 1, r, n]))
+        out = ttnn.concat(pieces, dim=2)
+        for t in pieces + [y]:
+            ttnn.deallocate(t)
+        return out
+    xc = mask_kcat(x, mk)
     y = matmul_rf(xc, w, compute=rw.compute, dtype=ttnn.bfloat16, minimal=minimal)
     ttnn.deallocate(xc)
     return y
@@ -202,22 +311,38 @@ def layer_forward_rows(layer, x: ttnn.Tensor, seq, rseq: RowSeq, rf: dict) -> tt
 
     att, mlp = layer.attention, layer.mlp
     lay = att.layout
+    qkva2a = bool(rf.get("qkva2a"))
     rw = getattr(layer, "_rows_w", None)
-    if rw is None:
-        rw = layer._rows_w = RowWeights(layer)
+    if rw is None or rw.qkv_rank_major != qkva2a:
+        layer._rows_w = None
+        rw = layer._rows_w = RowWeights(layer, qkv_rank_major=qkva2a)
     mm = bool(rf.get("mm"))
     masks = rseq.masks
+    # a51 mmsplit: the local rows of the text blocks (the same on every device), multi-modality layers only
+    tl = getattr(seq.rows, "tail_local", None)
+    trows = None
+    if rf.get("mmsplit") and rw.m > 1 and tl:
+        bsz = seq.rows.block
+        assert x.shape[2] == seq.rows.bps // lay.tp * bsz, (x.shape, seq.rows.bps, bsz)
+        trows = [(b * bsz, (b + 1) * bsz) for b in tl]
     # attention
     xn = rm.norm_bf16(att.pre_norm, x, masks)
-    g = _linear(rw, xn, rw.g, masks, minimal=False)
-    qkv = _linear(rw, xn, rw.qkv, masks, minimal=mm)
+    g = _linear(rw, xn, rw.g, masks, minimal=False, text_rows=trows)
+    qkv = _linear(rw, xn, rw.qkv, masks, minimal=mm, text_rows=trows)
     ttnn.deallocate(xn)
-    q_r, k_r, v_r = ttnn.experimental.nlp_create_qkv_heads(qkv, num_heads=rw.heads, num_kv_heads=rw.kv_heads,
-                                                           transpose_k_heads=False)  # fmt: skip
-    ttnn.deallocate(qkv)
-    q_h, k_h, v_h = (all_to_all(lay, t, in_dim=2, out_dim=1) for t in (q_r, k_r, v_r))
-    for t in (q_r, k_r, v_r):
-        ttnn.deallocate(t)
+    if qkva2a:  # a51: one all-to-all of [R, 6144] (rank-major columns), then this device's heads
+        qkv_h = all_to_all(lay, qkv, in_dim=2, out_dim=3)
+        ttnn.deallocate(qkv)
+        q_h, k_h, v_h = ttnn.experimental.nlp_create_qkv_heads(qkv_h, num_heads=att.hq, num_kv_heads=att.hkv,
+                                                               transpose_k_heads=False)  # fmt: skip
+        ttnn.deallocate(qkv_h)
+    else:
+        q_r, k_r, v_r = ttnn.experimental.nlp_create_qkv_heads(qkv, num_heads=rw.heads, num_kv_heads=rw.kv_heads,
+                                                               transpose_k_heads=False)  # fmt: skip
+        ttnn.deallocate(qkv)
+        q_h, k_h, v_h = (all_to_all(lay, t, in_dim=2, out_dim=1) for t in (q_r, k_r, v_r))
+        for t in (q_r, k_r, v_r):
+            ttnn.deallocate(t)
     att_out = att.attend_heads(q_h, k_h, v_h, seq.rope, seq.masks, seq.routing, seq.rows.padded_len)
     o_r = all_to_all(lay, att_out, in_dim=1, out_dim=2)
     ttnn.deallocate(att_out)
@@ -228,7 +353,7 @@ def layer_forward_rows(layer, x: ttnn.Tensor, seq, rseq: RowSeq, rf: dict) -> tt
     gated = att.gate_out(out, gate)
     ttnn.deallocate(out)
     ttnn.deallocate(gate)
-    a = _linear(rw, gated, rw.proj, masks, minimal=mm)
+    a = _linear(rw, gated, rw.proj, masks, minimal=mm, text_rows=trows)
     ttnn.deallocate(gated)
     if x.dtype == ttnn.bfloat16:  # layer 0: bf16 + bf16 stays bf16 in torch
         h = to_f32(to_bf16(ttnn.add(to_f32(x), to_f32(a))))
@@ -237,11 +362,11 @@ def layer_forward_rows(layer, x: ttnn.Tensor, seq, rseq: RowSeq, rf: dict) -> tt
     ttnn.deallocate(a)
     # MLP
     xn = rm.norm_bf16(mlp.pre_norm, h, masks)
-    u = _linear(rw, xn, rw.up_gate, masks, minimal=mm)
+    u = _linear(rw, xn, rw.up_gate, masks, minimal=mm, text_rows=trows)
     ttnn.deallocate(xn)
     s = swiglu7_halves(u)
     ttnn.deallocate(u)
-    d = _linear(rw, s, rw.down, masks, minimal=mm)
+    d = _linear(rw, s, rw.down, masks, minimal=mm, text_rows=trows)
     ttnn.deallocate(s)
     out = rm.residual_add(h, d)
     ttnn.deallocate(d)
@@ -272,9 +397,12 @@ def model_forward_rows(model, seq, text_rows: ttnn.Tensor, video_tokens: torch.T
 
     mark("start")
     nv = seq.n_video
-    x = torch.zeros(seq.n, model.pre_adapter.channels[0])
-    x[:nv, : video_tokens.shape[-1]] = video_tokens.float()[seq.video_order]
-    xd = rseq.upload(x)
+    if IO["vio"]:
+        xd = rseq.upload_video(video_tokens, model.pre_adapter.channels[0])
+    else:
+        x = torch.zeros(seq.n, model.pre_adapter.channels[0])
+        x[:nv, : video_tokens.shape[-1]] = video_tokens.float()[seq.video_order]
+        xd = rseq.upload(x)
     mark("upload")
     v = model.pre_adapter.video_embedder(xd, dtype=ttnn.float32)
     h = to_bf16(ttnn.add(ttnn.multiply(v, rseq.masks[0]), rseq.text[key]))
@@ -284,10 +412,14 @@ def model_forward_rows(model, seq, text_rows: ttnn.Tensor, video_tokens: torch.T
     mark("layers")
     y = model.post_adapter(h, rseq.masks)
     mark("post_adapter")
-    out = rseq.download(y)
-    mark("download")
-    video = torch.empty(nv, 48)
-    video[seq.video_order] = out[:nv, :48]
+    if IO["vio"]:
+        video = rseq.download_video(y, 48)
+        mark("download")
+    else:
+        out = rseq.download(y)
+        mark("download")
+        video = torch.empty(nv, 48)
+        video[seq.video_order] = out[:nv, :48]
     mark("host_reorder")
     if timing:
         from loguru import logger

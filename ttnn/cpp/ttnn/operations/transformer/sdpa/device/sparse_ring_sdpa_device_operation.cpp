@@ -135,10 +135,10 @@ void SparseRingSDPADeviceOperation::validate_on_program_cache_miss(
 
     const uint32_t block_size = args.block_size;
     TT_FATAL(
-        block_size == kSupportedBlockSize,
-        "SparseRingSDPA: block_size must be {} (only {} is supported for now), got {}",
+        block_size == kSupportedBlockSize || block_size == 2 * kSupportedBlockSize,
+        "SparseRingSDPA: block_size must be {} or {} (a51: 128 = one 8x4x4 window per Q block), got {}",
         kSupportedBlockSize,
-        kSupportedBlockSize,
+        2 * kSupportedBlockSize,
         block_size);
     TT_FATAL(
         args.get_q_chunk_size() == block_size,
@@ -273,15 +273,28 @@ void SparseRingSDPADeviceOperation::validate_on_program_cache_miss(
         args.logical_n,
         N_global);
 
-    // MHA only: a K/V chain must stream one piece schedule on every member, and GQA / shared-K chains span query
-    // heads whose masks differ.
-    TT_FATAL(
-        NQH == NKH && NKH == NVH,
-        "SparseRingSDPA supports MHA only (NQH == NKH == NVH); GQA and shared-K heads are not supported. Got NQH: {}, "
-        "NKH: {}, NVH: {}",
-        NQH,
-        NKH,
-        NVH);
+    // MHA, or (a51) GQA without K/V chains: a K/V chain must stream one piece schedule on every member, and GQA /
+    // shared-K chains span query heads whose masks differ. Without chains every core reads its own pieces, and the
+    // reader already addresses K / V head nq / (NQH / NKH) (q head i uses kv head i / group, repeat_interleave's
+    // order). One local K head would take the shared-K chain: not allowed here.
+    const bool gqa = NQH != NKH;
+    if (gqa) {
+        TT_FATAL(
+            !sparse_ring_kv_chains_enabled() && NKH == NVH && NKH > 1 && NQH % NKH == 0 &&
+                !tensor_args.pooled_route(),
+            "SparseRingSDPA GQA needs TT_SPARSE_RING_KV_CHAINS=0, NKH == NVH > 1, NQH % NKH == 0 and no pooled route. "
+            "Got NQH: {}, NKH: {}, NVH: {}",
+            NQH,
+            NKH,
+            NVH);
+    } else {
+        TT_FATAL(
+            NKH == NVH,
+            "SparseRingSDPA supports MHA (NQH == NKH == NVH) or GQA without chains. Got NQH: {}, NKH: {}, NVH: {}",
+            NQH,
+            NKH,
+            NVH);
+    }
 
     const auto& mask = tensor_args.block_mask;
     TT_FATAL(
@@ -464,7 +477,8 @@ ttsl::hash::hash_t SparseRingSDPADeviceOperation::compute_program_hash(
         tensor_args.pooled_v.has_value(),
         tensor_args.block_counts.has_value(),
         tensor_args.logical_n_tensor.has_value(),
-        sparse_ring_kv_chains_enabled());
+        sparse_ring_kv_chains_enabled(),
+        sparse_ring_gqa_share(tensor_args.input_q.logical_shape()[1], tensor_args.gathered_k.logical_shape()[1]));
 }
 
 tt::tt_metal::operation::OpPerformanceModelGeneral<Tensors> SparseRingSDPADeviceOperation::create_op_performance_model(

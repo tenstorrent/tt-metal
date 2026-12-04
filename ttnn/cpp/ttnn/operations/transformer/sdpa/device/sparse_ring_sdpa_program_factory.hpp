@@ -22,6 +22,16 @@ inline bool sparse_ring_kv_chains_enabled() {
     return !(e != nullptr && e[0] == '0');
 }
 
+// a51: GQA K/V sharing (TT_SPARSE_RING_GQA_SHARE=1, default off; keyed in the program hash). With GQA (NQH > NKH,
+// chains off) the units are ordered (kv head, Q block, q head of the group) instead of (q head, Q block), so a core's
+// consecutive units are the group's q heads on the same Q blocks: the reader streams each kept K/V piece once for all
+// of them (a segment = one kv head) instead of once per q head. Load balancing is off with it.
+inline uint32_t sparse_ring_gqa_share(uint32_t nqh, uint32_t nkh) {
+    const char* e = std::getenv("TT_SPARSE_RING_GQA_SHARE");
+    const bool on = e != nullptr && e[0] == '1';
+    return (on && nkh > 0 && nqh > nkh && nqh % nkh == 0 && !sparse_ring_kv_chains_enabled()) ? nqh / nkh : 1u;
+}
+
 namespace detail {
 
 struct SparseRingSDPADescriptorAdapterOperation {

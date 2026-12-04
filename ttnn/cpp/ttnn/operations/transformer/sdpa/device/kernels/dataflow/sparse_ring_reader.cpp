@@ -351,6 +351,11 @@ void kernel_main() {
     }();
 
     constexpr uint32_t q_heads_per_k = NH / NHK;
+    // a51: GQA K/V sharing: units in (kv head, Q block, q head) order, segments by kv head (one stream per piece for
+    // the group's q heads). 1 = off (segments by q head).
+    constexpr uint32_t kGqaShare = get_named_compile_time_arg_val("gqa_share");
+    static_assert(kGqaShare == 1 || (kGqaShare == q_heads_per_k && !enable_kv_chains && !balance), "GQA sharing");
+    static_assert(kGqaShare == 1 || !use_zigzag_balancing, "GQA sharing without zigzag");
 
     // Throttle Q DRAM reads so many readers don't saturate the NoC outstanding-read budget.
     constexpr uint32_t q_barrier_threshold = get_barrier_read_threshold<q_tile_bytes, num_q_readers>();
@@ -555,7 +560,9 @@ void kernel_main() {
             uint32_t res_imported = 0;
             for (uint32_t i = 0; i < n_res; ++i) {
                 const auto d =
-                    decompose_global_q_index(unit_at(pass_q_start + i), num_q_chunks, NH, use_zigzag_balancing);
+                    kGqaShare > 1
+                        ? decompose_global_q_index_gqa(unit_at(pass_q_start + i), num_q_chunks, NH, kGqaShare)
+                        : decompose_global_q_index(unit_at(pass_q_start + i), num_q_chunks, NH, use_zigzag_balancing);
                 res_nb[i] = d.nb;
                 res_nq[i] = d.nq;
                 res_qc[i] = d.q_chunk;
@@ -667,7 +674,7 @@ void kernel_main() {
                     u[w] = 0;
                 }
                 const bool member = head_cfg.participates && res_nq[i0] == head_cfg.head;
-                while (i1 < n_res && res_nq[i1] == res_nq[i0]) {
+                while (i1 < n_res && res_nq[i1] / kGqaShare == res_nq[i0] / kGqaShare) {
                     read_shard_slice(i1);
                     uint32_t words[kBlockWords];
                     row_block_bits(words);
@@ -979,7 +986,7 @@ void kernel_main() {
                         }
                         for (uint32_t i0 = 0; i0 < n_res;) {
                             uint32_t i1 = i0;
-                            while (i1 < n_res && res_nq[i1] == res_nq[i0]) {
+                            while (i1 < n_res && res_nq[i1] / kGqaShare == res_nq[i0] / kGqaShare) {
                                 ++i1;
                             }
                             const bool union_kept = ((seg_union(i0)[k >> 5] >> (k & 31)) & 1u) != 0;
