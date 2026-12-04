@@ -27,6 +27,8 @@ class GroupedQueryAttention(AbstractModuleBase):
     ``use_composite_sdpa`` selects ``scaled_dot_product_attention_composite`` for the
     forward without a KV cache; it also accepts non-broadcast masks such as ``(B, 1, S, S)``.
     The KV-cache forward picks the fused SDPA for a ``[1, 1, S, S]`` mask and the composite otherwise.
+    ``use_cp`` runs the forward without a KV cache through ``ring_attention_sdpa`` over the context-parallel axis;
+    the KV-cache forward is unchanged.
     """
 
     def __init__(
@@ -40,6 +42,7 @@ class GroupedQueryAttention(AbstractModuleBase):
         tp_strategy: TPStrategy = TPStrategy.NONE,
         out_proj_init: Optional[Callable] = None,
         use_composite_sdpa: bool = False,
+        use_cp: bool = False,
     ) -> None:
         super().__init__()
 
@@ -55,11 +58,12 @@ class GroupedQueryAttention(AbstractModuleBase):
         self.embedding_size = embedding_size
         self.dropout_prob = dropout
         self.rope_params = rope_params
-        self.sdpa_op = (
-            ttml.ops.attention.scaled_dot_product_attention_composite
-            if use_composite_sdpa
-            else ttml.ops.attention.scaled_dot_product_attention
-        )
+        if use_cp:
+            self.sdpa_op = ttml.ops.distributed.ring_attention_sdpa
+        elif use_composite_sdpa:
+            self.sdpa_op = ttml.ops.attention.scaled_dot_product_attention_composite
+        else:
+            self.sdpa_op = ttml.ops.attention.scaled_dot_product_attention
 
         head_dim = embedding_size // num_heads
         # Fused Q+K+V: on one device the rows are [Q | K | V]. Under TP, device d takes a contiguous
