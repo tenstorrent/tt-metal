@@ -1025,6 +1025,10 @@ def generate_reduced_input_dimensions(
     ]
 
 
+# Input sizes the WH/BH and Quasar datacopy sweeps both run, so their rows pair.
+DATACOPY_SHARED_INPUT_DIMENSIONS = [[64, 64], [32, 256], [128, 256]]
+
+
 # Dest sections a dest-depth sweep refills: 4 and 8 blocks walk both Half-sync banks several times.
 DEST_DEPTH_BLOCK_COUNTS = (4, 8)
 

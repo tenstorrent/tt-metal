@@ -3277,7 +3277,9 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
 
     // Mask-mode sparsity (the sparse matmul): the in0 sender and the in1 sender/writer read the mask
     // page and skip the batches it zeroes, and the in0 receivers and compute loop num_batch_compute
-    // times. Their batch loops scan in0_B outer batches of batchB groups each.
+    // times. Their batch loops scan in0_B outer batches of batchB groups each. In indexed mode
+    // (num_active > 0) the "mask" is the group id list instead: the in0 sender reads nothing, the in1
+    // sender/writer reads the ids only to check them, and every kernel loops num_active times.
     const bool use_sparsity = sparsity.has_value();
     if (use_sparsity) {
         TT_FATAL(
@@ -3985,7 +3987,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
                 {"batchB", use_sparsity ? sparsity->batchB : 0u},
                 {"bcast_A", use_sparsity ? static_cast<uint32_t>(sparsity->bcast_A) : 1u},
                 {"get_batch_from_reader", use_sparsity ? static_cast<uint32_t>(sparsity->get_batch_from_reader) : 0u},
-                {"num_active", 0u},
+                {"num_active", use_sparsity ? sparsity->num_active : 0u},
             };
             if (use_sparsity) {
                 cta.insert({"sparsity_pagesize", mask_aligned_page_size});
@@ -4122,7 +4124,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
                     {"out_subblock_tile_count", out_subblock_w * out_subblock_h},
                     {"MtNt", M * N},
                     {"compact_output", use_sparsity ? static_cast<uint32_t>(sparsity->compact_output) : 0u},
-                    {"num_active", 0u},
+                    {"num_active", use_sparsity ? sparsity->num_active : 0u},
                 },
             .hw_config = in1_sender_hw_config,
         };

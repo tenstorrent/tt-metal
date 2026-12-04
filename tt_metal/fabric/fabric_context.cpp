@@ -307,6 +307,10 @@ bool FabricContext::need_deadlock_avoidance_support(
         return true;
     }
     if (topology_ == Topology::Torus) {
+        // Express meshes returned above, so a Z port here is an inter-mesh link or inter-domain cable: on no ring.
+        if (direction == eth_chan_directions::Z) {
+            return false;
+        }
         const auto fabric_type = get_fabric_type(fabric_config_, is_ubb_galaxy_);
         // if we are not torused along a dimension, we dont need deadlock avoidance for that direction
         const bool is_north_south =
