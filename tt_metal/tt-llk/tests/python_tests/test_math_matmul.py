@@ -41,6 +41,7 @@ from helpers.param_config import (
     DEST_SYNC_TILE_LIMITS,
     flat_axes,
     input_output_formats,
+    max_dest_tiles,
     parametrize,
 )
 from helpers.stimuli_config import StimuliConfig
@@ -53,6 +54,8 @@ from helpers.test_variant_parameters import (
     IN_TILE_DIMS,
     LOOP_FACTOR,
     MATH_FIDELITY,
+    MATMUL_K_LOOP,
+    MATMUL_K_STREAM,
     MATMUL_ROW_MOP,
     NUM_BLOCKS,
     NUM_FACES,
@@ -196,13 +199,38 @@ def odd_reuse_matmul_configs():
     ]
 
 
-def _rows(fidelity_throttles, configs, row_mop=False):
-    """(math_fidelity, *MATMUL_CONFIG_AXES, throttle, row_mop) rows, one per config and (fidelity, throttle)."""
+# The K stream changes nothing in math: the fidelity only sets how fast math takes the tiles.
+K_STREAM_FIDELITY_THROTTLE = ((MathFidelity.LoFi, 0), (MathFidelity.HiFi4, 0))
+
+
+def _rows(fidelity_throttles, configs, row_mop=False, k_stream=False):
+    """(math_fidelity, *MATMUL_CONFIG_AXES, throttle, row_mop, k_stream) rows, one per config and (fidelity, throttle)."""
     return (
-        (fidelity, *matmul_config_columns(config), throttle, row_mop)
+        (fidelity, *matmul_config_columns(config), throttle, row_mop, k_stream)
         for config in configs
         for fidelity, throttle in fidelity_throttles
     )
+
+
+def k_stream_unpack_representatives():
+    """One full-tile config per distinct set of inputs the unpack thread can see.
+
+    The K stream changes only how unpack steps through the operands, which depends on the input
+    format (tile size), the block shape and the transpose. Dest mode, output format and dst_index
+    reach math and pack only.
+    """
+    representatives = {}
+    for config in MATMUL_COMBINATIONS:
+        tile_dims = config.tile_dimensions
+        unpack_key = (
+            config.formats.input_format,
+            tile_dims.ct_dim,
+            tile_dims.rt_dim,
+            tile_dims.kt_dim,
+            config.face_layout_config.unpack_transpose_faces,
+        )
+        representatives.setdefault(unpack_key, config)
+    return list(representatives.values())
 
 
 def _all_fidelities(throttles):
@@ -230,6 +258,20 @@ ALL_TEST_PARAMS = list(
         _rows(ODD_REUSE_FIDELITY_THROTTLE, odd_reuse_matmul_configs()),
         # Blackhole row MOP at throttle 0 over the full sweep, bit-exact vs the per-tile MOP.
         _rows(_all_fidelities([0]), MATMUL_COMBINATIONS, row_mop=True),
+        # Blackhole K stream with the row MOP over the full sweep, bit-exact vs one unpack per K step
+        # and the per-tile MOP. LoFi and HiFi4: math takes the tiles at its fastest and its slowest.
+        _rows(
+            K_STREAM_FIDELITY_THROTTLE,
+            MATMUL_COMBINATIONS,
+            row_mop=True,
+            k_stream=True,
+        ),
+        # Blackhole K stream feeding the per-tile MOP.
+        _rows(
+            K_STREAM_FIDELITY_THROTTLE,
+            k_stream_unpack_representatives(),
+            k_stream=True,
+        ),
     )
 )
 
@@ -237,7 +279,7 @@ ALL_TEST_PARAMS = list(
 @pytest.mark.nightly
 @parametrize(
     **flat_axes(
-        ("math_fidelity", *MATMUL_CONFIG_AXES, "throttle", "row_mop"),
+        ("math_fidelity", *MATMUL_CONFIG_AXES, "throttle", "row_mop", "k_stream"),
         ALL_TEST_PARAMS,
     )
 )
@@ -255,9 +297,10 @@ def test_math_matmul(
     unpack_transpose_faces,
     throttle,
     row_mop,
+    k_stream,
 ):
-    if row_mop and get_chip_architecture() == ChipArchitecture.WORMHOLE:
-        pytest.skip("The row MOP is Blackhole only")
+    if (row_mop or k_stream) and get_chip_architecture() == ChipArchitecture.WORMHOLE:
+        pytest.skip("The row MOP and the K stream are Blackhole only")
     matmul_config = matmul_config_from_axes(
         formats,
         dest_acc,
@@ -270,7 +313,7 @@ def test_math_matmul(
         kt_dim,
         unpack_transpose_faces,
     )
-    run_math_matmul(math_fidelity, matmul_config, throttle, row_mop)
+    run_math_matmul(math_fidelity, matmul_config, throttle, row_mop, k_stream)
 
 
 @pytest.mark.parametrize(
@@ -281,7 +324,131 @@ def test_math_matmul_tiny_tile_high_throttle(
     matmul_config,
     throttle,
 ):
-    run_math_matmul(math_fidelity, matmul_config, throttle, False)
+    run_math_matmul(math_fidelity, matmul_config, throttle, False, False)
+
+
+# (rt_dim, ct_dim, kt_dim): K loops longer than the dest-fill sweep's, in both reuse directions and with one and
+# with several reuse rows per K step. Shared with the perf module.
+K_STEPS_LONG_SHAPES = (
+    (1, 1, 32),
+    (1, 2, 16),
+    (1, 8, 8),
+    (2, 1, 16),
+    (8, 1, 8),
+    (2, 4, 8),
+    (4, 2, 8),
+)
+
+# (rt_dim, ct_dim, kt_dim, in1_k_pad): in1 with more tile columns in L1 than the block multiplies, as a block that
+# is one of several across the output width has. Its K steps are then further apart than its columns.
+K_STEPS_PADDED_SHAPES = (
+    (1, 1, 4, 1),
+    (1, 2, 3, 3),
+    (1, 4, 4, 1),
+    (2, 2, 2, 1),
+    (2, 4, 3, 2),
+    (2, 1, 4, 1),
+    (4, 1, 2, 3),
+    (3, 2, 2, 1),
+)
+
+# (row_mop, k_stream): one unpack per K step into the per-tile MOP is the reference the others must match bit for bit.
+K_STEPS_MODES = ((False, False), (True, False), (False, True), (True, True))
+
+# (row_mop, k_stream) modes that also run split: the block's last K step in a K stream call of its own whose address
+# steps differ from the calls around it, so that every call rewrites them behind a stream that may still be running.
+# A block that is one whole stream call only ever finds the steps it left.
+K_STEPS_SPLIT_MODES = tuple(mode for mode in K_STEPS_MODES if mode[1])
+
+K_STEPS_AXIS_NAMES = (
+    "math_fidelity",
+    "rt_dim",
+    "ct_dim",
+    "kt_dim",
+    "in1_k_pad",
+    "row_mop",
+    "k_stream",
+    "k_stream_split",
+)
+
+
+def k_steps_rows(shapes, fidelities):
+    """K_STEPS_AXIS_NAMES rows of (rt_dim, ct_dim, kt_dim[, in1_k_pad]) shapes: every K_STEPS_MODES mode, then the split ones."""
+    return [
+        (
+            fidelity,
+            *shape[:3],
+            shape[3] if len(shape) > 3 else 0,
+            row_mop,
+            k_stream,
+            split,
+        )
+        for shape in shapes
+        for fidelity in fidelities
+        for split, modes in ((False, K_STEPS_MODES), (True, K_STEPS_SPLIT_MODES))
+        for row_mop, k_stream in modes
+    ]
+
+
+def k_steps_matmul_config(rt_dim, ct_dim, kt_dim):
+    """Float16_b in and out through a 32-bit dest: a 16-bit dest rounds at every K step, and over a
+    long K loop that drifts past the golden's tolerance whichever way the block is unpacked.
+    """
+    fmt = next(
+        f
+        for f in MATMUL_FORMATS
+        if f.input_format == DataFormat.Float16_b
+        and f.output_format == DataFormat.Float16_b
+    )
+    half_dest_tiles = max_dest_tiles(True, DestSync.Half)
+    return MatmulConfig(
+        tile_dimensions=generate_tile_dims(
+            (
+                [rt_dim * TILE_DIM, kt_dim * TILE_DIM],
+                [kt_dim * TILE_DIM, ct_dim * TILE_DIM],
+            )
+        ),
+        face_layout_config=generate_face_layout_config_sweep(math_matmul=True)[0],
+        formats=fmt,
+        stochastic_rnd=StochasticRounding.No,
+        dst_index=0,
+        dest_sync=(
+            DestSync.Half if rt_dim * ct_dim <= half_dest_tiles else DestSync.Full
+        ),
+        dest_acc=DestAccumulation.Yes,
+    )
+
+
+@parametrize(
+    **flat_axes(
+        K_STEPS_AXIS_NAMES,
+        k_steps_rows(
+            K_STEPS_LONG_SHAPES + K_STEPS_PADDED_SHAPES,
+            [fidelity for fidelity, _ in K_STREAM_FIDELITY_THROTTLE],
+        ),
+    )
+)
+def test_math_matmul_k_steps(
+    math_fidelity,
+    rt_dim,
+    ct_dim,
+    kt_dim,
+    in1_k_pad,
+    row_mop,
+    k_stream,
+    k_stream_split,
+):
+    if (row_mop or k_stream) and get_chip_architecture() == ChipArchitecture.WORMHOLE:
+        pytest.skip("The row MOP and the K stream are Blackhole only")
+    run_math_matmul(
+        math_fidelity,
+        k_steps_matmul_config(rt_dim, ct_dim, kt_dim),
+        0,
+        row_mop,
+        k_stream,
+        in1_k_pad,
+        k_stream_split,
+    )
 
 
 def run_math_matmul(
@@ -289,6 +456,9 @@ def run_math_matmul(
     matmul_config,
     throttle,
     row_mop,
+    k_stream,
+    in1_k_pad=0,
+    k_stream_split=False,
 ):
     formats = matmul_config.formats
     in0_dimensions = matmul_config.tile_dimensions.in0_dimensions
@@ -317,15 +487,22 @@ def run_math_matmul(
         ),
     )
 
-    in1 = generate_face_matmul_data(
+    # in1 as it lies in L1: in1_k_pad more tile columns than the block multiplies
+    in1_l1_dimensions = [
+        in1_dimensions[0],
+        in1_dimensions[1] + in1_k_pad * TILE_DIM,
+    ]
+    in1_l1 = generate_face_matmul_data(
         num_faces=num_faces_in1,
         stimuli_format=formats.input_format,
-        input_dimensions=in1_dimensions,  # This will generate the right number of tiles
+        input_dimensions=in1_l1_dimensions,  # This will generate the right number of tiles
         is_matrix_A=False,  # matrix B (In1/SrcA) uses f0,f2 for 2-face mode
     )
+    in1 = in1_l1[:, : in1_dimensions[1]]
 
     in1_golden = in1
     if transpose == Transpose.Yes:
+        assert in1_k_pad == 0, "the transpose golden takes in1 as it lies in L1"
         t_matrix = get_golden_generator(TransposeGolden)
 
         in1_golden = t_matrix.transpose_faces_multi_tile(
@@ -360,13 +537,15 @@ def run_math_matmul(
         in0, dimensions=in0_dimensions, stimuli_format=formats.input_format
     )
     tilized_in1 = tilize_block(
-        in1, dimensions=in1_dimensions, stimuli_format=formats.input_format
+        in1_l1, dimensions=in1_l1_dimensions, stimuli_format=formats.input_format
     )
     tilized_in0_l1_view = convert_to_l1_view(
         tilized_in0, in0_dimensions, tile_dimensions=[in0_tile_r_dim, in0_tile_c_dim]
     )
     tilized_in1_l1_view = convert_to_l1_view(
-        tilized_in1, in1_dimensions, tile_dimensions=[in1_tile_r_dim, in1_tile_c_dim]
+        tilized_in1,
+        in1_l1_dimensions,
+        tile_dimensions=[in1_tile_r_dim, in1_tile_c_dim],
     )
 
     # Matmul sweep shapes deliberately fit one destination section. Repeat the
@@ -397,7 +576,7 @@ def run_math_matmul(
         )
     num_blocks = 1 if dest_straddles_half else 4
 
-    def make_config(mop_per_row):
+    def make_config(mop_per_row, unpack_k_stream):
         return TestConfig(
             "sources/math_matmul_test.cpp",
             formats,
@@ -406,6 +585,8 @@ def run_math_matmul(
                 MATH_FIDELITY(math_fidelity),
                 THROTTLE_LEVEL(throttle),
                 MATMUL_ROW_MOP(mop_per_row),
+                MATMUL_K_STREAM(unpack_k_stream),
+                MATMUL_K_LOOP(in1_k_pad, unpack_k_stream and k_stream_split),
                 DEST_SYNC(matmul_config.dest_sync),
                 PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
             ],
@@ -443,29 +624,31 @@ def run_math_matmul(
                 formats.input_format,
                 formats.output_format,
                 tile_count_A=matmul_config.tile_dimensions.tile_cnt_in0,
-                tile_count_B=matmul_config.tile_dimensions.tile_cnt_in1,
+                tile_count_B=matmul_config.tile_dimensions.tile_cnt_in1
+                + in1_k_pad * matmul_config.tile_dimensions.kt_dim,
                 tile_count_res=matmul_config.tile_dimensions.tile_cnt * num_blocks,
             ),
             dest_acc=matmul_config.dest_acc,
         )
 
-    configuration = make_config(row_mop)
-    if row_mop:
-        # The row MOP must match the per-tile MOP bit for bit; the golden tolerance alone would
-        # pass a result missing fidelity phases. Build both first: compile-producer skips at run().
-        per_tile = make_config(False)
+    configuration = make_config(row_mop, k_stream)
+    if row_mop or k_stream:
+        # The row MOP and the K stream must match the per-tile MOP fed one K step per unpack bit
+        # for bit; the golden tolerance alone would pass a result missing fidelity phases or a tile
+        # read one address off. Build both first: compile-producer skips at run().
+        per_tile = make_config(False, False)
         configuration.prepare()
         per_tile.prepare()
     res_from_L1 = configuration.run().result
 
     res_tensor = torch.tensor(res_from_L1, dtype=torch_format)
-    if row_mop:
+    if row_mop or k_stream:
         per_tile_tensor = torch.tensor(per_tile.run().result, dtype=torch_format)
         bits = torch.int32 if torch_format == torch.float32 else torch.int16
         n_diff = int((res_tensor.view(bits) != per_tile_tensor.view(bits)).sum())
         assert (
             n_diff == 0
-        ), f"Row MOP differs from the per-tile MOP in {n_diff} elements"
+        ), f"row_mop={row_mop}, k_stream={k_stream} differs from the per-tile MOP fed per K step in {n_diff} elements"
 
     # Convert golden tensor to L1 memory view for comparison
     golden_tensor = convert_to_l1_view(

@@ -133,6 +133,7 @@ DB_SCHEMA = [
     Column("is_reduce_to_one", "bool", True, "configuration"),
     Column("iterations", "int64", True, "configuration"),
     Column("k_dimm", "int64", True, "configuration"),
+    Column("k_stream", "bool", True, "configuration"),
     Column("l1_acc", "string", True, "configuration"),
     Column("math_fidelity", "string", True, "configuration"),
     Column("math_transpose_faces", "string", True, "configuration"),

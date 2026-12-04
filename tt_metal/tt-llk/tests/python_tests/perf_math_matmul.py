@@ -12,6 +12,7 @@ from helpers.llk_params import (
     DEST_ACC_MODES,
     DestAccumulation,
     DestSync,
+    MathFidelity,
     StochasticRounding,
 )
 from helpers.matmul_sweep import (
@@ -32,6 +33,7 @@ from helpers.param_config import (
     max_dest_tiles,
     parametrize,
 )
+from helpers.perf.blaze import compile_only
 from helpers.perf.core import ALL_PERF_RUN_TYPES, PerfConfig
 from helpers.stimuli_config import StimuliConfig
 from helpers.test_variant_parameters import (
@@ -41,6 +43,8 @@ from helpers.test_variant_parameters import (
     IN_TILE_DIMS,
     LOOP_FACTOR,
     MATH_FIDELITY,
+    MATMUL_K_LOOP,
+    MATMUL_K_STREAM,
     MATMUL_ROW_MOP,
     NUM_BLOCKS,
     NUM_FACES,
@@ -50,6 +54,12 @@ from helpers.test_variant_parameters import (
     TILE_COUNT,
     UNPACK_TRANS_FACES,
     UNPACK_TRANS_WITHIN_FACE,
+)
+from test_math_matmul import (
+    K_STEPS_LONG_SHAPES,
+    K_STEPS_MODES,
+    K_STREAM_FIDELITY_THROTTLE,
+    k_steps_matmul_config,
 )
 
 MATMUL_FORMATS = input_output_formats(
@@ -183,13 +193,24 @@ def _perf_config_columns(config):
     )
 
 
-def _rows(fidelities, configs, throttle, num_blocks, row_mop):
-    """(math_fidelity, *PERF_MATMUL_CONFIG_AXES, throttle, num_blocks, row_mop) rows."""
+def _rows(fidelities, configs, throttle, num_blocks, row_mop, k_stream=False):
+    """(math_fidelity, *PERF_MATMUL_CONFIG_AXES, throttle, num_blocks, row_mop, k_stream) rows."""
     return (
-        (fidelity, *_perf_config_columns(config), throttle, num_blocks, row_mop)
+        (
+            fidelity,
+            *_perf_config_columns(config),
+            throttle,
+            num_blocks,
+            row_mop,
+            k_stream,
+        )
         for config in configs
         for fidelity in fidelities
     )
+
+
+# Fidelities of the K stream rows, as in the functional sweep.
+K_STREAM_FIDELITIES = [fidelity for fidelity, _ in K_STREAM_FIDELITY_THROTTLE]
 
 
 ALL_TEST_PARAMS = list(
@@ -208,6 +229,9 @@ ALL_TEST_PARAMS = list(
         ),
         # Blackhole row MOP at throttle 0: A/B against the first slice's throttle-0 per-tile rows.
         _rows(ALL_MATH_FIDELITIES, MATMUL_COMBINATIONS, 0, 1, True),
+        # Blackhole K stream with the row MOP: A/B against the row MOP rows above. LoFi only: the K
+        # stream changes the unpack side alone, and at higher fidelities math sets the pace.
+        _rows([MathFidelity.LoFi], MATMUL_COMBINATIONS, 0, 1, True, True),
     )
 )
 
@@ -221,6 +245,7 @@ ALL_TEST_PARAMS = list(
             "throttle",
             "num_blocks",
             "row_mop",
+            "k_stream",
         ),
         ALL_TEST_PARAMS,
     )
@@ -239,6 +264,7 @@ def test_perf_math_matmul(
     throttle,
     num_blocks,
     row_mop,
+    k_stream,
     perf_report,
 ):
     """
@@ -251,8 +277,6 @@ def test_perf_math_matmul(
     dest-handoff slice repeats dest_index=0 grids (NUM_BLOCKS=4, KT=1,
     throttle=0).
     """
-    if row_mop and get_chip_architecture() == ChipArchitecture.WORMHOLE:
-        pytest.skip("The row MOP is Blackhole only")
     matmul_config = matmul_config_from_axes(
         formats,
         dest_acc,
@@ -265,6 +289,67 @@ def test_perf_math_matmul(
         kt_dim,
         unpack_transpose_faces,
     )
+    run_perf_math_matmul(
+        perf_report,
+        math_fidelity,
+        matmul_config,
+        throttle,
+        num_blocks,
+        row_mop,
+        k_stream,
+    )
+
+
+# test_math_matmul_k_steps without its padded in1 shapes: the K stream issues the same instructions
+# whatever in1's K stride is, so they would measure the long shapes' numbers again.
+K_STEPS_PERF_ROWS = [
+    (fidelity, rt_dim, ct_dim, kt_dim, row_mop, k_stream)
+    for rt_dim, ct_dim, kt_dim in K_STEPS_LONG_SHAPES
+    for fidelity in K_STREAM_FIDELITIES
+    for row_mop, k_stream in K_STEPS_MODES
+]
+
+
+@pytest.mark.perf
+@parametrize(
+    **flat_axes(
+        ("math_fidelity", "rt_dim", "ct_dim", "kt_dim", "row_mop", "k_stream"),
+        K_STEPS_PERF_ROWS,
+    )
+)
+def test_perf_math_matmul_k_steps(
+    math_fidelity,
+    rt_dim,
+    ct_dim,
+    kt_dim,
+    row_mop,
+    k_stream,
+    perf_report,
+):
+    """K loops longer than test_perf_math_matmul's KT of 4, where a block is mostly K steps."""
+    run_perf_math_matmul(
+        perf_report,
+        math_fidelity,
+        k_steps_matmul_config(rt_dim, ct_dim, kt_dim),
+        0,
+        1,
+        row_mop,
+        k_stream,
+    )
+
+
+def run_perf_math_matmul(
+    perf_report,
+    math_fidelity,
+    matmul_config,
+    throttle,
+    num_blocks,
+    row_mop,
+    k_stream,
+):
+    if (row_mop or k_stream) and get_chip_architecture() == ChipArchitecture.WORMHOLE:
+        pytest.skip("The row MOP and the K stream are Blackhole only")
+    formats = matmul_config.formats
     in0_dimensions = matmul_config.tile_dimensions.in0_dimensions
     in1_dimensions = matmul_config.tile_dimensions.in1_dimensions
     transpose = matmul_config.face_layout_config.unpack_transpose_faces
@@ -290,6 +375,8 @@ def test_perf_math_matmul(
             DEST_SYNC(matmul_config.dest_sync),
             THROTTLE_LEVEL(throttle),
             MATMUL_ROW_MOP(row_mop),
+            MATMUL_K_STREAM(k_stream),
+            compile_only(MATMUL_K_LOOP()),
         ],
         runtimes=[
             DEST_INDEX(matmul_config.dst_index),

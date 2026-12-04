@@ -61,7 +61,7 @@
   "perf_generalized_moe_gate": 512.0,
   "perf_fused": 0.0,
   "perf_hadamard": 26.7,
-  "perf_math_matmul": 484.4,
+  "perf_math_matmul": 517.5,
   "perf_matmul": 115.4,
   "perf_matmul_custom": 29.0,
   "perf_matmul_custom_compressed": 421.0,

@@ -204,6 +204,12 @@ ALWI void matmul_tiles(
  * _llk_math_matmul_init_). Full 32x32 in0/in1 tiles only; every matmul_block / matmul_block_k after this init must
  * pass the same row_mop, ct_dim and rt_dim.
  *
+ * Template parameter k_stream (default false; Blackhole only, a build error elsewhere): program the unpacker for
+ * matmul_block_k<row_mop, k_stream>, which unpacks a block's K steps as one instruction stream instead of one
+ * unpack call per K step (see _llk_unpack_AB_matmul_k_stream_). The tiles reach the math thread in the same order,
+ * so results are bit-identical. Whole in0/in1 tiles only (no partial faces); after this init only
+ * matmul_block_k<row_mop, k_stream> with the same ct_dim and rt_dim may run, not matmul_block.
+ *
  * Return value: None
  *
  * | Argument  | Description                                                | Type     | Valid Range                                                                                    | Required |
@@ -216,7 +222,7 @@ ALWI void matmul_tiles(
  * | kt_dim    | The inner dimension.                                       | uint32_t | Must be equal to block A column dimension                                                      | False    |
  */
 // clang-format on
-template <bool row_mop = false>
+template <bool row_mop = false, bool k_stream = false>
 ALWI void matmul_block_init(
     std::uint32_t in0_cb_id,
     std::uint32_t in1_cb_id,
@@ -228,7 +234,7 @@ ALWI void matmul_block_init(
     LLK_SAN_FUNCTION();
 #ifndef ARCH_QUASAR
     state_configure(in1_cb_id, in0_cb_id, call_line);
-    UNPACK((llk_unpack_AB_matmul_init(in0_cb_id, in1_cb_id, transpose, ct_dim, rt_dim, kt_dim)));
+    UNPACK((llk_unpack_AB_matmul_init<k_stream>(in0_cb_id, in1_cb_id, transpose, ct_dim, rt_dim, kt_dim)));
     MATH((llk_math_matmul_init<MATH_FIDELITY, MM_THROTTLE, row_mop>(in0_cb_id, in1_cb_id, transpose, ct_dim, rt_dim)));
 #ifdef ARCH_BLACKHOLE
     // Dynamic throttling is only available on Blackhole architecture
@@ -236,6 +242,7 @@ ALWI void matmul_block_init(
 #endif
 #else
     static_assert(!row_mop, "The matmul row MOP is only implemented for Blackhole");
+    static_assert(!k_stream, "The matmul K stream is only implemented for Blackhole");
     UNPACK((llk_unpack_AB_matmul_init(in0_cb_id, in1_cb_id, transpose, ct_dim, rt_dim, kt_dim)));
     MATH((llk_math_matmul_init<MATH_FIDELITY>(in0_cb_id, in1_cb_id, ct_dim, rt_dim)));
 #endif
@@ -318,6 +325,10 @@ ALWI void matmul_block(
  *
  * Template parameter row_mop: as at matmul_block_init (default false).
  *
+ * Template parameter k_stream: as at matmul_block_init (default false). The unpacker then takes the k_steps in0/in1
+ * sets as one instruction stream that steps the tile addresses itself, where the loop above hands it every step
+ * with a handshake and address writes of its own.
+ *
  * Return value: None
  *
  * | Argument       | Description                                                             | Type     | Valid Range                                    | Required |
@@ -335,7 +346,7 @@ ALWI void matmul_block(
  * | in1_k_stride   | The tile stride between consecutive inner-dimension rows of block B.    | uint32_t | Any                                            | True     |
  */
 // clang-format on
-template <bool row_mop = false>
+template <bool row_mop = false, bool k_stream = false>
 ALWI void matmul_block_k(
     std::uint32_t in0_cb_id,
     std::uint32_t in1_cb_id,
@@ -352,19 +363,38 @@ ALWI void matmul_block_k(
 #ifndef ARCH_QUASAR
     LLK_SAN_FUNCTION();
     state_configure(in1_cb_id, in0_cb_id, call_line);
+#ifdef ARCH_BLACKHOLE
+    UNPACK(({
+        if constexpr (k_stream) {
+            llk_unpack_AB_matmul_k_stream(
+                in0_cb_id, in1_cb_id, in0_tile_index, in1_tile_index, ct_dim, rt_dim, kt_dim, k_steps, in1_k_stride);
+        } else {
+            for (std::uint32_t k = 0; k < k_steps; k++) {
+                llk_unpack_AB_matmul(
+                    in0_cb_id,
+                    in1_cb_id,
+                    in0_tile_index + k,
+                    in1_tile_index + k * in1_k_stride,
+                    ct_dim,
+                    rt_dim,
+                    kt_dim);
+            }
+        }
+    }));
+    // Dynamic throttling is only available on Blackhole architecture
+    MATH((matmul_block_math_dynamic_throttle<row_mop>(in0_cb_id, in1_cb_id, idst, transpose, ct_dim, rt_dim, k_steps)));
+#else
+    static_assert(!k_stream, "The matmul K stream is only implemented for Blackhole");
     UNPACK(({
         for (std::uint32_t k = 0; k < k_steps; k++) {
             llk_unpack_AB_matmul(
                 in0_cb_id, in1_cb_id, in0_tile_index + k, in1_tile_index + k * in1_k_stride, ct_dim, rt_dim, kt_dim);
         }
     }));
-#ifdef ARCH_BLACKHOLE
-    // Dynamic throttling is only available on Blackhole architecture
-    MATH((matmul_block_math_dynamic_throttle<row_mop>(in0_cb_id, in1_cb_id, idst, transpose, ct_dim, rt_dim, k_steps)));
-#else
     MATH((llk_math_matmul<MATH_FIDELITY, MM_THROTTLE, row_mop>(idst, ct_dim, rt_dim, k_steps)));
 #endif
 #else
+    static_assert(!k_stream, "The matmul K stream is only implemented for Blackhole");
     // Quasar's block matmul has no K steps: the matmul_block loop
     for (std::uint32_t k = 0; k < k_steps; k++) {
         matmul_block<row_mop>(

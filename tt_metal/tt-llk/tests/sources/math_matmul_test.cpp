@@ -21,6 +21,7 @@ std::uint32_t math_sync_tile_dst_index = 0;
 
 #ifdef LLK_TRISC_UNPACK
 
+#include "llk_lib_unpack_wrappers.h"
 #include "llk_unpack_AB_matmul.h"
 #include "llk_unpack_common.h"
 
@@ -65,7 +66,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             num_faces_A, // in0
             TILE_SIZE_UNPACK_B,
             TILE_SIZE_UNPACK_A);
-        _llk_unpack_AB_matmul_init_<>(
+        _llk_unpack_AB_matmul_init_<0 /*kernel_broadcast_a*/, 0 /*kernel_broadcast_b*/, MATMUL_K_STREAM>(
             UNPACK_TRANSPOSE_FACES,
             CT_DIM,
             RT_DIM,
@@ -95,20 +96,60 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (int block = 0; block < NUM_BLOCKS; ++block)
                 {
-                    for (std::uint32_t j = 0; j < KT_DIM; j++)
+                    // in1 is KT_DIM rows of in1_k_stride tiles in L1, of which the block multiplies the first CT_DIM
+                    const std::uint32_t in1_k_stride = CT_DIM + MATMUL_IN1_K_PAD;
+                    if constexpr (MATMUL_K_STREAM)
                     {
-                        _llk_unpack_AB_matmul_<>(
+                        // K stream: the block's KT_DIM K steps in one call, or all but the last with MATMUL_K_STREAM_SPLIT
+                        const std::uint32_t first_k_steps = MATMUL_K_STREAM_SPLIT ? KT_DIM - 1 : KT_DIM;
+                        _llk_unpack_AB_matmul_k_stream_wrapper_<MATMUL_K_STREAM>(
                             L1_ADDRESS(buffer_A[0]),
                             L1_ADDRESS(buffer_B[0]),
-                            j,
-                            j * CT_DIM,
+                            0 /*tile_index_a*/,
+                            0 /*tile_index_b*/,
                             TILE_SIZE_UNPACK_B,
                             TILE_SIZE_UNPACK_A,
-                            PARTIAL_FACE_B,
-                            PARTIAL_FACE_A,
                             CT_DIM,
                             RT_DIM,
-                            KT_DIM);
+                            KT_DIM,
+                            first_k_steps,
+                            in1_k_stride);
+                        if constexpr (MATMUL_K_STREAM_SPLIT)
+                        {
+                            // The last K step in a call of its own. A call of one K step never steps to a next one,
+                            // so the other in1 K stride it is given leaves its tiles the same, but not its address
+                            // steps: this call and the next block's first each rewrite them behind a running stream.
+                            _llk_unpack_AB_matmul_k_stream_wrapper_<MATMUL_K_STREAM>(
+                                L1_ADDRESS(buffer_A[0]),
+                                L1_ADDRESS(buffer_B[0]),
+                                first_k_steps /*tile_index_a*/,
+                                first_k_steps * in1_k_stride /*tile_index_b*/,
+                                TILE_SIZE_UNPACK_B,
+                                TILE_SIZE_UNPACK_A,
+                                CT_DIM,
+                                RT_DIM,
+                                KT_DIM,
+                                1 /*k_steps*/,
+                                in1_k_stride + 1);
+                        }
+                    }
+                    else
+                    {
+                        for (std::uint32_t j = 0; j < KT_DIM; j++)
+                        {
+                            _llk_unpack_AB_matmul_<>(
+                                L1_ADDRESS(buffer_A[0]),
+                                L1_ADDRESS(buffer_B[0]),
+                                j,
+                                j * in1_k_stride,
+                                TILE_SIZE_UNPACK_B,
+                                TILE_SIZE_UNPACK_A,
+                                PARTIAL_FACE_B,
+                                PARTIAL_FACE_A,
+                                CT_DIM,
+                                RT_DIM,
+                                KT_DIM);
+                        }
                     }
                 }
             }

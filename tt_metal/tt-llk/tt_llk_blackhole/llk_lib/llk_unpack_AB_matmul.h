@@ -18,6 +18,40 @@
 using namespace ckernel;
 using namespace ckernel::unpacker;
 
+// The ct_dim / rt_dim the K stream MOP was built for by _llk_unpack_AB_matmul_init_, which every
+// _llk_unpack_AB_matmul_k_stream_ must pass; 0 after an init that built the per-step MOP, which
+// _llk_unpack_AB_matmul_ requires.
+// Only written through LLK_ASSERT_BLOCK and read inside LLK_ASSERT (see llk_assert_fp32_dest_acc_en).
+#ifdef ENABLE_LLK_ASSERT
+inline std::uint32_t llk_assert_matmul_k_stream_ct_dim = 0;
+inline std::uint32_t llk_assert_matmul_k_stream_rt_dim = 0;
+#else
+extern std::uint32_t llk_assert_matmul_k_stream_ct_dim;
+extern std::uint32_t llk_assert_matmul_k_stream_rt_dim;
+#endif
+
+namespace ckernel::unpacker
+{
+// The L1 address steps of a matmul K stream, in unpacker address units (16-byte words).
+struct matmul_k_stream_steps_t
+{
+    std::uint32_t stream_tile; // streamed operand: to its next tile of a reuse row
+    std::uint32_t reuse;       // reused operand: to its next reuse row, or to its next K step when a K step is one reuse row
+    std::uint32_t stream_k;    // streamed operand: its first tile of a reuse row, to the next K step
+    std::uint32_t reuse_k;     // reused operand: its first reuse row, to the next K step
+
+    constexpr bool operator==(const matmul_k_stream_steps_t& other) const
+    {
+        return stream_tile == other.stream_tile && reuse == other.reuse && stream_k == other.stream_k && reuse_k == other.reuse_k;
+    }
+};
+
+// The steps the last _llk_unpack_AB_matmul_k_stream_ left in SCRATCH_SEC0 / SCRATCH_SEC1 and GPRs TMP2 / TMP3, which the
+// next call reuses when its own are the same. A stream_tile of 0 is no steps: _llk_unpack_AB_matmul_init_ sets that,
+// as the op that ran in between may have rewritten those registers.
+static matmul_k_stream_steps_t matmul_k_stream_steps = {0, 0, 0, 0};
+} // namespace ckernel::unpacker
+
 /**
  * @brief Set the SrcA address step used to stream matmul in1 columns.
  *
@@ -314,6 +348,92 @@ inline void _llk_unpack_AB_matmul_mop_config_(
 }
 
 /**
+ * @brief Program the unpacker MOP and replay buffer of the matmul K stream for one reuse direction.
+ *
+ * One MOP run is one K step: per reuse row it unpacks the reused operand's tile and then the streamed operand's
+ * tiles, the same tiles in the same order as one @ref _llk_unpack_AB_matmul_ call. Every L1 address is stepped by
+ * the instruction stream itself, so the RISC-V only issues one MOP per K step:
+ *   - the streamed operand's base restarts from GPR TMP0 at each reuse row and takes SCRATCH_SEC0 per tile;
+ *   - the reused operand's base takes SCRATCH_SEC1 per reuse row;
+ *   - the K step's last tile adds the K steps to TMP0 (TMP2) and, where a K step has several reuse rows, to the
+ *     reused operand's base (TMP1 += TMP3, written back).
+ * Where a K step is one reuse row, SCRATCH_SEC1 is the reused operand's K step and TMP1 / TMP3 are not used.
+ *
+ * @tparam REUSE_A: True when in0 (SrcB) is reused along a row and in1 (SrcA) streamed, false for the opposite.
+ * @param t_dim: Reuse rows per K step.
+ * @param rut_dim: Streamed tiles per reuse row.
+ */
+template <bool REUSE_A>
+inline void _llk_unpack_AB_matmul_k_stream_mop_config_(const std::uint32_t t_dim, const std::uint32_t rut_dim)
+{
+    // in0/inA - loaded to SrcB (unpacker 1)
+    // in1/inB - loaded to SrcA (unpacker 0)
+    constexpr std::uint32_t stream_src  = REUSE_A ? SrcA : SrcB;
+    constexpr std::uint32_t reuse_src   = REUSE_A ? SrcB : SrcA;
+    constexpr std::uint32_t stream_base = REUSE_A ? THCON_SEC0_REG3_Base_address_ADDR32 : THCON_SEC1_REG3_Base_address_ADDR32;
+    constexpr std::uint32_t reuse_base  = REUSE_A ? THCON_SEC1_REG3_Base_address_ADDR32 : THCON_SEC0_REG3_Base_address_ADDR32;
+
+    constexpr std::uint32_t scratch_stream_tile = 0; // SCRATCH_SEC0
+    constexpr std::uint32_t scratch_reuse       = 1; // SCRATCH_SEC1
+
+    // Replay buffer: [reuse row start][streamed tile][last streamed tile of the K step]
+    const bool one_reuse_row            = t_dim == 1;
+    const std::uint32_t row_start_len   = one_reuse_row ? 4 : 3;
+    constexpr std::uint32_t tile_len    = 3;
+    const std::uint32_t k_end_len       = one_reuse_row ? 2 : 6;
+    const std::uint32_t tile_start      = row_start_len;
+    const std::uint32_t k_end_start     = tile_start + tile_len;
+    const std::uint32_t replay_buf_len  = k_end_start + k_end_len;
+    constexpr std::uint32_t replay_base = 0;
+
+    load_replay_buf(
+        replay_base,
+        replay_buf_len,
+        [one_reuse_row]
+        {
+            // Reuse row start. A CFGSHIFTMASK or WRCFG must not be directly followed by an instruction that reads the
+            // word it writes. The streamed base is read two instructions after this WRCFG. The reused base is read a
+            // reuse row after its CFGSHIFTMASK, and at least two instructions (a NOP and this WRCFG) after the WRCFG
+            // that sets it for a K step: the one at a K end below, or the one the execute issues before the first MOP.
+            if (one_reuse_row)
+            {
+                // TMP0 took the previous K step's ADDDMAREG, which WRCFG must not read before it completes
+                TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::THCON);
+            }
+            TTI_WRCFG(p_gpr_unpack::TMP0, p_cfg::WRCFG_32b, stream_base);
+            TTI_UNPACR_COMMON(reuse_src, 0b00000000 /*AddrMode*/, 1 /*SetDatValid*/);
+            TTI_CFGSHIFTMASK(1 /*MaskMode*/, 0b011 /*AluMode: add*/, 32 - 1 /*MaskWidth*/, 0 /*RotateAmt*/, scratch_reuse, reuse_base);
+
+            // Streamed tile; the NOP keeps the next unpack off the base the CFGSHIFTMASK is still writing
+            TTI_UNPACR_COMMON(stream_src, 0b00000000 /*AddrMode*/, 1 /*SetDatValid*/);
+            TTI_CFGSHIFTMASK(1 /*MaskMode*/, 0b011 /*AluMode: add*/, 32 - 1 /*MaskWidth*/, 0 /*RotateAmt*/, scratch_stream_tile, stream_base);
+            TTI_NOP;
+
+            // Last streamed tile of the K step, then both operands to the next K step
+            TTI_UNPACR_COMMON(stream_src, 0b00000000 /*AddrMode*/, 1 /*SetDatValid*/);
+            TTI_ADDDMAREG(0 /*OpBisConst*/, p_gpr_unpack::TMP0, p_gpr_unpack::TMP0, p_gpr_unpack::TMP2);
+            if (!one_reuse_row)
+            {
+                TTI_ADDDMAREG(0 /*OpBisConst*/, p_gpr_unpack::TMP1, p_gpr_unpack::TMP1, p_gpr_unpack::TMP3);
+                // Both sums must be in their GPRs before this WRCFG and the next reuse row's read them
+                TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::THCON);
+                TTI_WRCFG(p_gpr_unpack::TMP1, p_cfg::WRCFG_32b, reuse_base);
+                TTI_NOP;
+            }
+        });
+
+    const std::uint32_t k_end = TT_OP_REPLAY(replay_base + k_end_start, k_end_len, 0, 0);
+
+    // Outer loop: the reuse rows of a K step. Inner loop: the streamed tiles of a reuse row.
+    ckernel_template tmp(t_dim, rut_dim, TT_OP_REPLAY(replay_base + tile_start, tile_len, 0, 0));
+    tmp.set_start_op(TT_OP_REPLAY(replay_base, row_start_len, 0, 0));
+    // A reuse row's last tile needs no step: the next reuse row restarts the streamed base from TMP0
+    tmp.set_last_inner_loop_instr(one_reuse_row ? k_end : TT_OP_UNPACR_COMMON(stream_src, 0b00000000 /*AddrMode*/, 1 /*SetDatValid*/));
+    tmp.set_last_outer_loop_instr(k_end);
+    tmp.program();
+}
+
+/**
  * @brief Initialize the unpacker for a matmul (A x B) operation.
  *
  * Re-enables within-face transpose if needed, programs per-unpacker datum counts (full-tile or
@@ -322,6 +442,8 @@ inline void _llk_unpack_AB_matmul_mop_config_(
  *
  * @tparam kernel_broadcast_a: Tile count to wrap operand A around for kernel broadcast (0 = disabled).
  * @tparam kernel_broadcast_b: Tile count to wrap operand B around for kernel broadcast (0 = disabled).
+ * @tparam K_STREAM: Program the MOP of @ref _llk_unpack_AB_matmul_k_stream_ instead of the one @ref
+ *         _llk_unpack_AB_matmul_ runs. Whole tiles only (no partial faces) and no kernel broadcast.
  * @param transpose: Nonzero to enable within-face (16x16) transpose for SrcA.
  * @param ct_dim: Number of column tiles in the output block.
  * @param rt_dim: Number of row tiles in the output block.
@@ -333,10 +455,10 @@ inline void _llk_unpack_AB_matmul_mop_config_(
  * @param unpA_partial_face: Whether operand A is unpacked face-by-face (partial faces).
  * @param unpB_partial_face: Whether operand B is unpacked face-by-face (partial faces).
  * @note Call @ref _llk_unpack_AB_matmul_uninit_ to restore the modified datum-count state.
- * @ref _llk_unpack_AB_matmul_ is the matching execute call.
+ * @ref _llk_unpack_AB_matmul_ is the matching execute call, @ref _llk_unpack_AB_matmul_k_stream_ with K_STREAM.
  * @ref _llk_math_matmul_init_ is the matching init on the math thread (consumes SrcA/SrcB).
  */
-template <std::uint32_t kernel_broadcast_a = 0, std::uint32_t kernel_broadcast_b = 0>
+template <std::uint32_t kernel_broadcast_a = 0, std::uint32_t kernel_broadcast_b = 0, bool K_STREAM = false>
 __attribute__((always_inline)) inline void _llk_unpack_AB_matmul_init_(
     const std::uint32_t transpose       = 0,
     const std::uint32_t ct_dim          = 1,
@@ -390,7 +512,28 @@ __attribute__((always_inline)) inline void _llk_unpack_AB_matmul_init_(
 
     TT_SETDMAREG(0, LOWER_HALFWORD(kt_dim), 0, LO_16(p_gpr_unpack::KT_DIM)); // store kt_dim to gpr for scaling tile size
 
-    _llk_unpack_AB_matmul_mop_config_<kernel_broadcast_a, kernel_broadcast_b>(ct_dim, rt_dim, unpA_partial_face, unpB_partial_face);
+    if constexpr (K_STREAM)
+    {
+        static_assert(kernel_broadcast_a == 0 && kernel_broadcast_b == 0, "The matmul K stream does not support kernel broadcast");
+        LLK_ASSERT(!unpA_partial_face && !unpB_partial_face, "The matmul K stream unpacks whole tiles, not partial faces");
+        LLK_ASSERT_BLOCK(llk_assert_matmul_k_stream_ct_dim = ct_dim);
+        LLK_ASSERT_BLOCK(llk_assert_matmul_k_stream_rt_dim = rt_dim);
+        if (ct_dim >= rt_dim)
+        {
+            _llk_unpack_AB_matmul_k_stream_mop_config_<true /*REUSE_A*/>(rt_dim, ct_dim);
+        }
+        else
+        {
+            _llk_unpack_AB_matmul_k_stream_mop_config_<false /*REUSE_A*/>(ct_dim, rt_dim);
+        }
+        unpacker::matmul_k_stream_steps = {0, 0, 0, 0};
+    }
+    else
+    {
+        LLK_ASSERT_BLOCK(llk_assert_matmul_k_stream_ct_dim = 0);
+        LLK_ASSERT_BLOCK(llk_assert_matmul_k_stream_rt_dim = 0);
+        _llk_unpack_AB_matmul_mop_config_<kernel_broadcast_a, kernel_broadcast_b>(ct_dim, rt_dim, unpA_partial_face, unpB_partial_face);
+    }
 }
 
 /**
@@ -445,6 +588,9 @@ inline void _llk_unpack_AB_matmul_(
 {
     // In0/InA -> srcB (supports partial face)
     // In1/InB -> srcA
+
+    LLK_ASSERT(
+        llk_assert_matmul_k_stream_ct_dim == 0, "matmul: the init recorded the K stream MOP, which _llk_unpack_AB_matmul_k_stream_ runs, not this function");
 
     volatile std::uint32_t *cfg = get_cfg_pointer(); // get pointer to registers for current state ID
 
@@ -574,4 +720,130 @@ inline void _llk_unpack_AB_matmul_(
         // Switch unpacker config context
         switch_config_context(unp_cfg_context);
     }
+}
+
+/**
+ * @brief Unpack the operand tiles of k_steps consecutive K steps of a matmul (A x B) block as one instruction stream.
+ *
+ * Gives SrcA / SrcB the same tiles in the same order as
+ *
+ *   for (k = 0; k < k_steps; k++)
+ *       _llk_unpack_AB_matmul_(base_address_a, base_address_b, tile_index_a + k, tile_index_b + k * in1_k_stride, ...);
+ *
+ * which is the K loop of a block whose in0 is row-major with kt_dim tiles per row and whose in1 is row-major with
+ * in1_k_stride tiles per row. The loop above hands every K step to the unpacker with its own RISC-V handshake and
+ * address writes; here the MOP recorded by the init steps all addresses itself (see @ref
+ * _llk_unpack_AB_matmul_k_stream_mop_config_), and the RISC-V issues one MOP per K step behind one handshake.
+ *
+ * @param base_address_a: L1 base address of operand A's tile buffer.
+ * @param base_address_b: L1 base address of operand B's tile buffer.
+ * @param tile_index_a: Index of the first K step's tile in operand A.
+ * @param tile_index_b: Index of the first K step's tile in operand B.
+ * @param tile_size_a: Size of one operand A tile, in unpacker address units (16-byte words).
+ * @param tile_size_b: Size of one operand B tile, in the same units.
+ * @param ct_dim: Number of column tiles in the output block.
+ * @param rt_dim: Number of row tiles in the output block.
+ * @param kt_dim: Tiles per row of operand A, i.e. its tile stride from one output row to the next.
+ * @param k_steps: Number of K steps to unpack, 1 or more.
+ * @param in1_k_stride: Tiles per row of operand B, i.e. its tile stride from one K step to the next.
+ * @note Call @ref _llk_unpack_AB_matmul_init_ with K_STREAM and the same ct_dim / rt_dim before this function, and
+ *       again after any other op: this function leaves SCRATCH_SEC0 / SCRATCH_SEC1 and GPRs TMP2 / TMP3 holding its
+ *       address steps and relies on finding them there.
+ * @note The in1 column stride of @ref _llk_unpack_AB_matmul_set_in1_column_stride_ does not apply: in1 columns are
+ *       tile_size_b apart.
+ * @ref _llk_math_matmul_ on the math thread consumes the SrcA/SrcB tiles unpacked here, in one call with the same
+ *      k_steps or in k_steps calls.
+ */
+inline void _llk_unpack_AB_matmul_k_stream_(
+    const std::uint32_t base_address_a,
+    const std::uint32_t base_address_b,
+    const std::uint32_t tile_index_a,
+    const std::uint32_t tile_index_b,
+    const std::uint32_t tile_size_a,
+    const std::uint32_t tile_size_b,
+    const std::uint32_t ct_dim,
+    const std::uint32_t rt_dim,
+    const std::uint32_t kt_dim,
+    const std::uint32_t k_steps,
+    const std::uint32_t in1_k_stride)
+{
+    // In0/InA -> srcB
+    // In1/InB -> srcA
+
+    LLK_ASSERT(ct_dim >= 1 && rt_dim >= 1 && k_steps >= 1, "matmul K stream: ct_dim, rt_dim and k_steps must be at least 1");
+    LLK_ASSERT(
+        ct_dim == llk_assert_matmul_k_stream_ct_dim && rt_dim == llk_assert_matmul_k_stream_rt_dim,
+        "matmul K stream: ct_dim / rt_dim must match an init with K_STREAM, which set the MOP's loop counts");
+
+    const bool reuse_a        = ct_dim >= rt_dim;
+    const std::uint32_t t_dim = reuse_a ? rt_dim : ct_dim;
+
+    const std::uint32_t address_a    = base_address_a + tile_size_a * tile_index_a;
+    const std::uint32_t address_b    = base_address_b + tile_size_b * tile_index_b;
+    const std::uint32_t in0_row_step = tile_size_a * kt_dim;       // in0, same K step: to the next output row
+    const std::uint32_t in1_k_step   = tile_size_b * in1_k_stride; // in1, same column: to the next K step
+
+    LLK_ASSERT(is_valid_L1_address(address_a), "matmul K stream: operand A's first tile is outside L1");
+    LLK_ASSERT(is_valid_L1_address(address_b), "matmul K stream: operand B's first tile is outside L1");
+    LLK_ASSERT(
+        is_valid_L1_address(address_a + (rt_dim - 1) * in0_row_step + (k_steps - 1) * tile_size_a), "matmul K stream: operand A's last tile is outside L1");
+    LLK_ASSERT(
+        is_valid_L1_address(address_b + (k_steps - 1) * in1_k_step + (ct_dim - 1) * tile_size_b), "matmul K stream: operand B's last tile is outside L1");
+
+    const std::uint32_t stream_address  = reuse_a ? address_b : address_a;
+    const std::uint32_t reuse_address   = reuse_a ? address_a : address_b;
+    const std::uint32_t reuse_base      = reuse_a ? THCON_SEC1_REG3_Base_address_ADDR32 : THCON_SEC0_REG3_Base_address_ADDR32;
+    const std::uint32_t reuse_k_step    = reuse_a ? tile_size_a : in1_k_step;
+    const matmul_k_stream_steps_t steps = {
+        .stream_tile = reuse_a ? tile_size_b : in0_row_step,
+        .reuse       = (t_dim == 1) ? reuse_k_step : (reuse_a ? in0_row_step : tile_size_b),
+        .stream_k    = reuse_a ? in1_k_step : tile_size_a,
+        .reuse_k     = reuse_k_step,
+    };
+
+    // As any unpack op, behind at most one earlier one. Unlike theirs, every write below is a Tensix instruction, so
+    // it takes effect in order behind that one and needs no free configuration context.
+    wait_for_next_context(2);
+    semaphore_post(semaphore::UNPACK_SYNC);
+
+    // The stream's UNPACRs read the context 0 base addresses, whichever context the earlier op left selected
+    reset_config_context();
+
+    if (!(steps == unpacker::matmul_k_stream_steps))
+    {
+        TT_SETDMAREG(0, LOWER_HALFWORD(steps.stream_tile), 0, LO_16(p_gpr_unpack::TMP0));
+        TT_SETDMAREG(0, UPPER_HALFWORD(steps.stream_tile), 0, HI_16(p_gpr_unpack::TMP0));
+        TT_SETDMAREG(0, LOWER_HALFWORD(steps.reuse), 0, LO_16(p_gpr_unpack::TMP1));
+        TT_SETDMAREG(0, UPPER_HALFWORD(steps.reuse), 0, HI_16(p_gpr_unpack::TMP1));
+        TT_SETDMAREG(0, LOWER_HALFWORD(steps.stream_k), 0, LO_16(p_gpr_unpack::TMP2));
+        TT_SETDMAREG(0, UPPER_HALFWORD(steps.stream_k), 0, HI_16(p_gpr_unpack::TMP2));
+        TT_SETDMAREG(0, LOWER_HALFWORD(steps.reuse_k), 0, LO_16(p_gpr_unpack::TMP3));
+        TT_SETDMAREG(0, UPPER_HALFWORD(steps.reuse_k), 0, HI_16(p_gpr_unpack::TMP3));
+        // WRCFG must not read a GPR before the SETDMAREGs that write it have completed
+        TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::THCON);
+        TTI_WRCFG(p_gpr_unpack::TMP0, p_cfg::WRCFG_32b, SCRATCH_SEC0_val_ADDR32);
+        TTI_WRCFG(p_gpr_unpack::TMP1, p_cfg::WRCFG_32b, SCRATCH_SEC1_val_ADDR32);
+        unpacker::matmul_k_stream_steps = steps;
+    }
+
+    // TMP0: the streamed operand's first tile of a reuse row. TMP1: the reused operand's first reuse row.
+    TT_SETDMAREG(0, LOWER_HALFWORD(stream_address), 0, LO_16(p_gpr_unpack::TMP0));
+    TT_SETDMAREG(0, UPPER_HALFWORD(stream_address), 0, HI_16(p_gpr_unpack::TMP0));
+    TT_SETDMAREG(0, LOWER_HALFWORD(reuse_address), 0, LO_16(p_gpr_unpack::TMP1));
+    TT_SETDMAREG(0, UPPER_HALFWORD(reuse_address), 0, HI_16(p_gpr_unpack::TMP1));
+    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::THCON);
+    TT_WRCFG(p_gpr_unpack::TMP1, p_cfg::WRCFG_32b, reuse_base);
+    TTI_NOP; // with the reuse row start's WRCFG, two instructions before the first unpack reads the reused base
+
+    for (std::uint32_t k = 0; k < k_steps; k++)
+    {
+        TTI_MOP(1 /*mop_type*/, 0 /*loop_count*/, 0 /*zmask_lo16_or_loop_count*/);
+    }
+
+    // T6::SEMGET for context release
+    t6_semaphore_get(semaphore::UNPACK_SYNC);
+
+    // Leave context 1 selected: the next op writes its addresses with RISC-V stores, which must not land on the
+    // context 0 base addresses this stream may still be stepping
+    switch_config_context(unp_cfg_context);
 }

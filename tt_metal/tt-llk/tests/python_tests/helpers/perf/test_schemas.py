@@ -818,7 +818,7 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_hadamard": "perf_hadamard"},
     },
     "perf_math_matmul": {
-        "version": 6,
+        "version": 7,
         "columns": [
             "c_dimm",
             "dest_acc",
@@ -838,6 +838,7 @@ PERF_TEST_SCHEMAS = {
             "input_num_blocks",
             "input_num_tiles_in_block",
             "k_dimm",
+            "k_stream",
             "loop_factor",
             "marker",
             "math_fidelity",
