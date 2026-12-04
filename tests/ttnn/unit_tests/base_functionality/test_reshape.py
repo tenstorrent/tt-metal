@@ -1474,3 +1474,41 @@ def test_reshape_host_tile_pad_value(op_name, dtype, pad_value):
     assert list(output.padded_shape) == [1, 1, 32, 128]
     assert_exact(ttnn.to_torch(input_tensor).reshape(1, 1, 16, 128), ttnn.to_torch(output))
     assert (output.to_torch_with_padded_shape()[..., 16:, :] == pad_value).all()
+
+
+def _sharded_memory_config(memory_layout, grid_size):
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid_size[0] - 1, grid_size[1] - 1))})
+    if memory_layout is None:
+        return ttnn.MemoryConfig(ttnn.BufferType.L1, ttnn.NdShardSpec(ttnn.Shape([1, 32, 32]), grid))
+    shard_spec = ttnn.ShardSpec(grid, [32, 32], ttnn.ShardOrientation.ROW_MAJOR)
+    return ttnn.MemoryConfig(memory_layout, ttnn.BufferType.L1, shard_spec)
+
+
+# (memory layout or None for ND, input shape, core grid, new shape): each new shape moves values between tiles.
+_SHARDED_READBACKS = {
+    "height": (ttnn.TensorMemoryLayout.HEIGHT_SHARDED, (64, 32), (2, 1), (32, 64)),
+    "width": (ttnn.TensorMemoryLayout.WIDTH_SHARDED, (32, 64), (2, 1), (64, 32)),
+    "block": (ttnn.TensorMemoryLayout.BLOCK_SHARDED, (64, 64), (2, 2), (32, 128)),
+    "nd": (None, (2, 32, 64), (2, 2), (2, 64, 32)),
+}
+
+
+@pytest.mark.parametrize("op_name", list(_HOST_RESHAPE_OPS))
+@pytest.mark.parametrize("readback", list(_SHARDED_READBACKS))
+def test_reshape_host_tile_sharded_readback(device, op_name, readback):
+    """A host tensor read back from a sharded device tensor keeps its shard spec, sized for its own shape. A host
+    reshape that re-tiles it lays the result out for the new shape, so the result goes back to the device as is."""
+    memory_layout, shape, grid_size, new_shape = _SHARDED_READBACKS[readback]
+    memory_config = _sharded_memory_config(memory_layout, grid_size)
+    torch_input = torch.randn(shape, dtype=torch.bfloat16)
+    host_input = ttnn.from_device(
+        ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config)
+    )
+    assert host_input.memory_config().is_sharded()
+
+    output = _HOST_RESHAPE_OPS[op_name](host_input, new_shape)
+
+    assert list(output.shape) == list(new_shape)
+    assert output.memory_config().is_sharded()
+    assert_exact(torch_input.reshape(new_shape), ttnn.to_torch(output))
+    assert_exact(torch_input.reshape(new_shape), ttnn.to_torch(ttnn.to_device(output, device)))
