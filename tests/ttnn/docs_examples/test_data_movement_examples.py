@@ -201,6 +201,27 @@ def test_tilize(device):
     logger.debug(f"Tilized Tensor Layout: {tilized_tensor.layout}")  # Layout.TILE
 
 
+def test_interleaved_to_sharded_partial(device):
+    # Create an interleaved tensor of 128 rows, and a tensor to write its slices back into
+    input_tensor = ttnn.rand((1, 1, 128, 64), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    output_tensor = ttnn.zeros((1, 1, 128, 64), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+
+    for slice_index in range(2):
+        # Height-shard slice slice_index of 2, 64 of the 128 rows, in L1 over a 2x1 core grid, 32 rows per core
+        sharded_slice = ttnn.interleaved_to_sharded_partial(
+            input_tensor,
+            ttnn.CoreCoord(2, 1),
+            [32, 64],
+            2,
+            slice_index,
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            ttnn.ShardOrientation.ROW_MAJOR,
+        )
+        # Write the slice back into the same rows of output_tensor
+        ttnn.sharded_to_interleaved_partial(sharded_slice, output_tensor, 2, slice_index)
+    logger.debug(f"Sharded Slice Shape: {sharded_slice.shape}")  # Shape([1, 1, 64, 64])
+
+
 def test_tilize_with_val_padding(device):
     # Create a tensor to tilize with value padding
     input_tensor = ttnn.rand((1, 1, 64, 32), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
@@ -304,6 +325,27 @@ def test_untilize_with_unpadding(device):
     # Untilize the tensor and keep its first 32 columns; output_tensor_end holds inclusive end indices
     untilized_tensor = ttnn.untilize_with_unpadding(tilized_tensor, output_tensor_end=(0, 0, 63, 31))
     logger.debug(f"Untilized Tensor with Unpadding Shape: {untilized_tensor.shape}")  # Shape([1, 1, 64, 32])
+
+
+def test_sharded_to_interleaved(device):
+    # Create a tensor height-sharded in L1 over 4 cores, 32 rows per core
+    shard_spec = ttnn.ShardSpec(
+        ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 0))}),
+        [32, 64],
+        ttnn.ShardOrientation.ROW_MAJOR,
+    )
+    sharded_memory_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec)
+    sharded_tensor = ttnn.from_torch(
+        torch.rand((1, 1, 128, 64)),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=sharded_memory_config,
+    )
+
+    # Copy it into an interleaved tensor in DRAM
+    interleaved_tensor = ttnn.sharded_to_interleaved(sharded_tensor, ttnn.DRAM_MEMORY_CONFIG)
+    logger.debug(f"Interleaved Tensor Shape: {interleaved_tensor.shape}")  # Shape([1, 1, 128, 64])
 
 
 def test_indexed_fill(device):
@@ -449,3 +491,16 @@ def test_narrow(device):
     input_tensor = ttnn.rand((32, 16, 16, 4), dtype=ttnn.bfloat16, device=device)
     narrowed_tensor = ttnn.narrow(input_tensor, 0, 0, 12)
     logger.debug("Narrowed Tensor Shape:", narrowed_tensor.shape)
+
+
+def test_squeeze(device):
+    # Create a tensor with two dimensions of size 1
+    input_tensor = ttnn.rand((1, 1, 32, 64), dtype=ttnn.bfloat16, device=device)
+
+    # Remove every dimension of size 1
+    squeezed_tensor = ttnn.squeeze(input_tensor)
+    logger.debug(f"Squeezed Tensor Shape: {squeezed_tensor.shape}")  # Shape([32, 64])
+
+    # Remove only dimension 0
+    squeezed_tensor = ttnn.squeeze(input_tensor, 0)
+    logger.debug(f"Squeezed Tensor Shape: {squeezed_tensor.shape}")  # Shape([1, 32, 64])
