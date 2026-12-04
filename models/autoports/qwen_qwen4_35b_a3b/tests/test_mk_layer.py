@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import math
 import os
 import sys
 
@@ -168,6 +169,8 @@ def run(args):
 
                     def acc(k, mtr):
                         w = worst.setdefault(k, [0.0, 1.0, 0.0])
+                        if any(math.isnan(v) for v in mtr):  # NaN fails (max / min would skip it)
+                            w[:] = [float("inf"), float("-inf"), float("inf")]
                         w[0], w[1], w[2] = max(w[0], mtr[0]), min(w[1], mtr[1]), max(w[2], abs(mtr[2] - 1))
                         return mtr
 
@@ -199,8 +202,13 @@ def run(args):
                         times.append(stage_times(h))
                         print(f"{tag} t={t}: {fmt('stream_out', mo)} | top8 agree {agree[-1]:.3f} | chips differ "
                               f"{dm:.3g}", flush=True)  # fmt: skip
-                        if dm > 0:
+                        if not dm == 0:
                             ok = False
+                        if qsa and os.environ.get("QMK_LAYER_DBG"):
+                            for nm, buf in (("qsa x", h.xbuf), ("qsa out", h.obuf)):
+                                v = ttnn.to_torch(ttnn.get_device_tensors(buf)[0]).float()
+                                print(f"   {nm}: nan {int(v.isnan().sum())} max|v| {float(v.nan_to_num().abs().max()):.4g} "
+                                      f"row0[:4] {v.reshape(-1)[:4].tolist()}", flush=True)  # fmt: skip
                     if st is not None:
                         for c in range(4):
                             _, S_d = st.gdn.read_state(st.rec_t, st.s_t, B, dev=c)

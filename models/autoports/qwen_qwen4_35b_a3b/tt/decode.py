@@ -29,10 +29,12 @@ from models.autoports.qwen_qwen4_35b_a3b.tt.mk.layer import (
     PRODUCER,
     GdnLayerState,
     build_gdn_layer,
+    build_ple_program,
     build_qsa_layer,
     free_cores,
 )
-from models.autoports.qwen_qwen4_35b_a3b.tt.weight_cache import load_layer
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ple_stage import PleTable
+from models.autoports.qwen_qwen4_35b_a3b.tt.weight_cache import PLE_LAYER, load_layer
 
 
 def glue_cores(mesh, B: int, tiny: bool = False):
@@ -50,6 +52,8 @@ class DecodeStack:
         self.layers, self.handles, self.weights = list(layers), {}, {}
         self.load_s = self.build_s = 0.0
         self.tid = None
+        self.programs = []  # in run order (layer 1: PLE, then the layer)
+        self.ple_table = None
         for L in self.layers:
             t0 = time.time()
             lw = load_layer(mesh, cache_dir, L, batch=B)
@@ -61,9 +65,17 @@ class DecodeStack:
                                         max_blocks=state.max_blocks, max_pos=state.max_pos, probe=probe, tiny=tiny,
                                         moe_ids=moe_ids, l1_pool=self.pools["qsa"])  # fmt: skip
                 else:
+                    if L == PLE_LAYER:  # layer 1: the PLE program first
+                        if self.ple_table is None:
+                            self.ple_table = PleTable(mesh)
+                        ple = dict(table=self.ple_table, state=state.decode, w=lw.weights.ple)
+                        hp = build_ple_program(mesh, B, self.stream, ple, probe=probe, tiny=tiny, l1_pool={})
+                        state.apply_ple(hp.ple)
+                        self.programs.append(hp.prog)
                     gst = GdnLayerState(GdnStage(mesh, W.params), *state.gdn[L])
                     h = build_gdn_layer(mesh, W, B, self.stream, gst, probe=probe, tiny=tiny, moe_ids=moe_ids,
                                         l1_pool=self.pools["gdn"])  # fmt: skip
+            self.programs.append(h.prog)
             self.handles[L], self.weights[L] = h, lw
             self.load_s += t1 - t0
             self.build_s += time.time() - t1
@@ -72,8 +84,8 @@ class DecodeStack:
 
     def run(self):
         """every layer program once (host dispatch, no sync)"""
-        for L in self.layers:
-            self.handles[L].prog.run()
+        for p in self.programs:
+            p.run()
 
     def capture(self):
         """capture the layer programs as one trace (the programs must have run once: compiled, cached)"""
