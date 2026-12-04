@@ -194,37 +194,9 @@ def _wide_config(x: ttnn.Tensor, w: ttnn.Tensor, dtype):
     )  # fmt: skip
 
 
-def _minimal_matmul(x: ttnn.Tensor, w: ttnn.Tensor, *, compute, dtype) -> ttnn.Tensor | None:
-    """a45 (refiner, many rows per device): tt_dit's minimal_matmul with its blocking table / heuristic on the 11x10
-    Galaxy grid; same fidelity and fp32 accumulation (only the blocking changes). None where it does not apply."""
-    from ....utils.matmul import get_matmul_config, get_matmul_core_grid
-
+def matmul(x: ttnn.Tensor, w: ttnn.Tensor, *, compute, dtype, bias: ttnn.Tensor | None = None) -> ttnn.Tensor:
+    """x @ w (+ bias) with the `MM` blockings where they apply, else ttnn's auto config (same math either way)."""
     xs, ws = list(x.padded_shape), list(w.padded_shape)
-    if any(d != 1 for d in xs[:-2]) or any(d != 1 for d in ws[:-2]) or ws[-1] // TILE <= 4:
-        return None
-    key = ("minimal", tuple(xs), tuple(ws), x.dtype, w.dtype, dtype)
-    if key in _MM_BAD:
-        return None
-    try:
-        grid = get_matmul_core_grid(x.device())
-        cfg = get_matmul_config(xs[-2], xs[-1], ws[-1], grid, use_heuristic=True)
-        return ttnn.experimental.minimal_matmul(input_tensor=x, weight_tensor=w, config=cfg,
-                                                compute_kernel_config=compute, dtype=dtype)  # fmt: skip
-    except Exception as e:  # noqa: BLE001 - any rejection: the other paths for this shape from then on
-        _MM_BAD.add(key)
-        logger.warning(f"minimal_matmul rejected for {key}: {type(e).__name__}: {e}")
-        return None
-
-
-def matmul(x: ttnn.Tensor, w: ttnn.Tensor, *, compute, dtype, bias: ttnn.Tensor | None = None,
-           minimal: bool = False) -> ttnn.Tensor:  # fmt: skip
-    """x @ w (+ bias) with the `MM` blockings where they apply, else ttnn's auto config (same math either way).
-    `minimal` (refiner only, a45): tt_dit's minimal_matmul first (`_minimal_matmul`)."""
-    xs, ws = list(x.padded_shape), list(w.padded_shape)
-    if minimal and bias is None and x.layout == ttnn.TILE_LAYOUT and not x.memory_config().is_sharded():
-        y = _minimal_matmul(x, w, compute=compute, dtype=dtype)
-        if y is not None:
-            return y
     n_t = ws[-1] // TILE
     w_flat = all(d == 1 for d in ws[:-2])
     # bf8 weights (low-precision configuration only) take the MM blockings with MM_BF8 (MAGI2_LP_MM, default on since
@@ -771,13 +743,13 @@ class MagiLinear(Module):
                     _eltwise_failed("mask_kcat", e)
             if xc is None:
                 xc = ttnn.concat([ttnn.multiply(x, mb) for mb in masks.bf16], dim=-1)
-            y = matmul(xc, self._kcat_weight() if weight is None else weight, compute=self.compute, dtype=dtype,
-                       minimal=self._minimal())  # fmt: skip
+            y = matmul_rf(xc, self._kcat_weight() if weight is None else weight, compute=self.compute, dtype=dtype,
+                          minimal=self._minimal())  # fmt: skip
             ttnn.deallocate(xc)
             return y
-        y = matmul(x, self.weight.data if weight is None else weight,
-                   bias=self.bias.data if self.bias is not None else None, minimal=self._minimal(),
-                   compute=self.compute, dtype=dtype if self.num_modality == 1 else ttnn.float32)  # fmt: skip
+        y = matmul_rf(x, self.weight.data if weight is None else weight,
+                      bias=self.bias.data if self.bias is not None else None, minimal=self._minimal(),
+                      compute=self.compute, dtype=dtype if self.num_modality == 1 else ttnn.float32)  # fmt: skip
         if self.num_modality == 1:
             return y
         n = self.local_out
@@ -1019,3 +991,35 @@ def sdpa_auto_chunks(rows: int, heads: int, grid_x: int, grid_y: int, k_chunk: i
 
 def padded_len(n: int, sp: int) -> int:
     return math.ceil(n / (TILE * sp)) * TILE * sp
+
+
+def _minimal_matmul(x: ttnn.Tensor, w: ttnn.Tensor, *, compute, dtype) -> ttnn.Tensor | None:
+    """a45 (refiner, many rows per device): tt_dit's minimal_matmul with its blocking table / heuristic on the 11x10
+    Galaxy grid; same fidelity and fp32 accumulation (only the blocking changes). None where it does not apply."""
+    from ....utils.matmul import get_matmul_config, get_matmul_core_grid
+
+    xs, ws = list(x.padded_shape), list(w.padded_shape)
+    if any(d != 1 for d in xs[:-2]) or any(d != 1 for d in ws[:-2]) or ws[-1] // TILE <= 4:
+        return None
+    key = ("minimal", tuple(xs), tuple(ws), x.dtype, w.dtype, dtype)
+    if key in _MM_BAD:
+        return None
+    try:
+        grid = get_matmul_core_grid(x.device())
+        cfg = get_matmul_config(xs[-2], xs[-1], ws[-1], grid, use_heuristic=True)
+        return ttnn.experimental.minimal_matmul(input_tensor=x, weight_tensor=w, config=cfg,
+                                                compute_kernel_config=compute, dtype=dtype)  # fmt: skip
+    except Exception as e:  # noqa: BLE001 - any rejection: the other paths for this shape from then on
+        _MM_BAD.add(key)
+        logger.warning(f"minimal_matmul rejected for {key}: {type(e).__name__}: {e}")
+        return None
+
+
+def matmul_rf(x: ttnn.Tensor, w: ttnn.Tensor, *, compute, dtype, bias: ttnn.Tensor | None = None,
+              minimal: bool = False) -> ttnn.Tensor:  # fmt: skip
+    """`matmul`, with `minimal` (refiner only, a45) tt_dit's minimal_matmul first (`_minimal_matmul`)."""
+    if minimal and bias is None and x.layout == ttnn.TILE_LAYOUT and not x.memory_config().is_sharded():
+        y = _minimal_matmul(x, w, compute=compute, dtype=dtype)
+        if y is not None:
+            return y
+    return matmul(x, w, compute=compute, dtype=dtype, bias=bias)

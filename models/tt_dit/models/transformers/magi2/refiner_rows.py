@@ -29,7 +29,7 @@ import torch
 import ttnn
 
 from ....utils import tensor
-from .layers_magi2 import matmul, swiglu7_halves, to_bf16, to_f32
+from .layers_magi2 import matmul_rf, swiglu7_halves, to_bf16, to_f32
 
 HEAD_DIM = 128
 
@@ -187,11 +187,11 @@ def _linear(rw: RowWeights, x: ttnn.Tensor, w: ttnn.Tensor, masks, *, minimal: b
     and the stacked weights (MagiLinear's KCAT: each row's sum holds only its modality's products, the others exact
     zeros; rounded once), no fp32 [R, M * N] intermediate (the per-modality select needed ~10 GB at 16k rows)."""
     if rw.m == 1:
-        return matmul(x, w, compute=rw.compute, dtype=ttnn.bfloat16, minimal=minimal)
+        return matmul_rf(x, w, compute=rw.compute, dtype=ttnn.bfloat16, minimal=minimal)
     from .eltwise_kernel import mask_kcat
 
     xc = mask_kcat(x, list(masks)[: rw.m])
-    y = matmul(xc, w, compute=rw.compute, dtype=ttnn.bfloat16, minimal=minimal)
+    y = matmul_rf(xc, w, compute=rw.compute, dtype=ttnn.bfloat16, minimal=minimal)
     ttnn.deallocate(xc)
     return y
 
