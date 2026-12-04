@@ -27,6 +27,9 @@ The runner resets before each step and handles failures the same way as the week
 non-deterministic chips gets a clock x VDD sweep (its vf_sweep fallback, all failing chips forced together), and a
 hang is triaged and reported (throttled rerun where the step has one), not swept.
 
+Environment:
+    DRAM_TEST_EDC_CHECK=1                   Read the GDDR EDC counters after the DRAM tests (default: on; 0 to skip)
+
 Optional:
     --output <logdir>                       Directory where the log file is written
                                             (default: current directory)
@@ -114,6 +117,10 @@ if [ -n "$MGD" ]; then
 	TT_MESH_GRAPH_DESC_PATH="$MGD"
 	export TT_MESH_GRAPH_DESC_PATH
 fi
+# The DRAM tests read every GDDR's EDC counters after the last test and fail on an uncorrectable error flag
+# (DRAM_TEST_EDC_CHECK). On by default here; the caller can export DRAM_TEST_EDC_CHECK=0 to skip the read.
+: "${DRAM_TEST_EDC_CHECK:=1}"
+export DRAM_TEST_EDC_CHECK
 
 # The DIDT runner checks that the tt-metal Python package imports
 if ! $PYTHON -c 'import pytest' > /dev/null 2>&1
