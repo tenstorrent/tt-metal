@@ -235,6 +235,16 @@ Status: matvec / broadcast / experts stages built on it (tt/mk/matvec.py, tt/mk/
     48 cores 46.4 (expected ~38), 64 cores (48 + rectangle idle cores, MkBuilder.rect_idle_cores) 37.0 (expected
     ~22), 64 + in_perm 32.9 us. Per-core ends spread 22 -> 37 us at one item per core: state DMA (4.2 MB read, 4.2 MB
     written) shares DRAM with the in_proj / out_proj weight streams. Layer change sent to integration.
+  - State reads pipelined per key-tile group (trid 4 + mi, compute waits (mi + 1) NV pages): expected -1 us
+    (state load hidden behind W1); measured standalone B 8 30.6 -> 29.7, B 1 11.1 -> 10.9; builder B 8 perm 32.8
+    (no change: the in-layer GDN is DRAM-contention bound, not load-latency bound).
+  - Delta planes folded into VEC2 (planes 0-7, 9-11, 26-30 after mid; pass 2 no longer unpacks a DELTA tile per key
+    tile): expected -0.5..1 us; measured standalone B 1 10.9 -> 9.9, B 8 29.7 -> 31.2 (single runs; B 8 run-to-run
+    noise is +-1.5), builder B 8 32.8 -> 32.4 us. All PASS.
+  - Inactive rows (GdnMk pos_t: int32 [1, 32] positions, -1 keeps the row's state and conv record; the writer skips
+    the write-back): e1ead859242, test_mk_gdn_builder --inactive.
+  - OPEN, B 1 in the builder: GDN writers end 10.3..17.9 us after the in_proj end (floor 2.2 us DRAM): per-core spread,
+    not per-item compute (standalone 9.9 us).
 
 ## Gated-residual stages (tt/mk/gr_stage.py, kernels/stages/gr.hpp + gr_sfpu.hpp; owner: GDN/GR stages)
 v2 (flat glue + gathered feeds). API (frozen; layer.py, head_stage.py, the PLE / layer tests use it):
