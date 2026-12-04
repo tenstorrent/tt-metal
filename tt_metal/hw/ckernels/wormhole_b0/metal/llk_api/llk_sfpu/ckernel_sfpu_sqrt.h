@@ -91,13 +91,8 @@ sfpi_inline sfpi::vFloat _calculate_sqrt_body_(const sfpi::vFloat x) {
             v_else { y = sfpi::as<sfpi::vFloat>(infinity_minus_x_bits); }
             v_endif;
         } else {
-            // The same refinement with every sign folded into the SFPMAD that consumes it, so
-            // no operand is negated or copied first.
-            // SFPMAD rounds to nearest-even and is sign-symmetric, so y*xy, c - P2 and y*xy - 1
-            // are the exact negations of the paper's -y*xy, P2 + c and 1 + (-y)*xy, c*(c - P2)
-            // is the same product as (-c)*(P2 + c), and -0.5 is a power-of-two scale: every
-            // intermediate is bit-identical to the unfolded form. The edge guards' operands
-            // (infinity, |x|, NaN) are built mid-chain, where they fill the MAD latency shadows.
+            // Signs are folded into the consuming SFPMADs (sign-symmetric, round-to-nearest-even),
+            // so every intermediate is bit-identical to the paper's form with no negate or copy.
             sfpi::vFloat infinity = sfpi::sFloat16b(std::numeric_limits<float>::infinity());
             sfpi::vInt infinity_bits = sfpi::as<sfpi::vInt>(infinity);
             sfpi::vFloat c = y * xy;
@@ -113,19 +108,13 @@ sfpi_inline sfpi::vFloat _calculate_sqrt_body_(const sfpi::vFloat x) {
             xy = x * y;
             sfpi::vFloat xyy_minus_one = y * xy - 1.0f;
             sfpi::vFloat negative_half_xy = xy * negative_half;
-            // If x == inf, we need to skip to avoid y = inf - inf = nan; y will already be inf.
-            // Keep this as `<`, not `!=`: it skips positive NaN, which would otherwise run the
-            // step and come back sign-flipped (a bf16 pack then makes that -inf). -NaN runs the
-            // step (SFPABS keeps its sign bit) and the clamp below rewrites it.
-            // Testing |x| rather than x lets -0 run the step too, which maps +/-0 to 0. -inf
-            // skips it (|x| == inf); it and every other negative are rewritten by the clamp.
+            // Skip x == inf (inf - inf = nan) and +NaN (would come back sign-flipped); `<` on |x|
+            // lets -0 run the step, and -inf/negatives are rewritten by the clamp.
             sfpi::vInt guard_bits = FAST_APPROX ? sfpi::as<sfpi::vInt>(x) : magnitude_bits;
             v_if(guard_bits < infinity_bits) { y = xyy_minus_one * negative_half_xy + xy; }
             v_endif;
             if constexpr (!FAST_APPROX) {
-                // SFPMAD drops the sign of a zero result, so sqrt(-0) = -0 needs x's sign back;
-                // y is non-negative for every x the clamp doesn't rewrite. The clamp then tests
-                // y, not x, so x is dead and SFPSETSGN overwrites it in place (no copy).
+                // SFPMAD drops a zero result's sign, so restore x's sign for sqrt(-0) = -0.
                 y = sfpi::copysgn(y, x);
                 // `y < 0.0F` is a sign-bit test, so it claims -0.0 as well.
                 v_if(y < 0.0F && magnitude_bits != 0) { y = nan; }

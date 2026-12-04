@@ -674,9 +674,8 @@ def test_sqrt_family_negative_zero_regression(
     )
 
 
-# Exact edge results the main sweep checks only loosely (it treats any NaN as equal and runs
-# finite ramps). Every negative other than -0 must give the canonical NaN the kernel loads,
-# whatever its payload or sign; +inf and +/-0 map to themselves.
+# Exact edge results: every negative other than -0 gives the canonical NaN; +inf and +/-0 map
+# to themselves.
 _SQRT_EDGE_PROBES = (
     # (input bits, expected output bits); None means any NaN.
     (0xFFC00001, 0x7FC00000),  # -qNaN with payload
