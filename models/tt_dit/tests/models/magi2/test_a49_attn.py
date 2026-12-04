@@ -65,6 +65,7 @@ def block_stats(qw: torch.Tensor, k: torch.Tensor, sink: torch.Tensor, scale: fl
     acc = {f"{bq}x{bk}": {"skip": [0.0] * len(eps), "maxdrop": [0.0] * len(eps), "meandrop": [0.0] * len(eps),
                           "density": [0.0] * len(deltas)} for bq, bk in pairs}  # fmt: skip
     sink_share = 0.0
+    maps = {"max": [], "mean": [], "sink": []}  # per head: [nqb64, nkb64] worst-row / mean-row mass at 64 x 64
     for h in range(h_n):
         s = qw[h].float() @ k[h].float().T
         s.mul_(scale)
@@ -75,6 +76,7 @@ def block_stats(qw: torch.Tensor, k: torch.Tensor, sink: torch.Tensor, scale: fl
         denom = s.sum(-1, keepdim=True) + sk
         s.div_(denom)
         sink_share += float((sk / denom).mean()) / h_n
+        maps["sink"].append((sk / denom).view(-1).half())
         # 64-key blocks per device (shard padded to a multiple of 64)
         r64 = 64 * math.ceil(r / 64)
         p = torch.nn.functional.pad(s.view(q_n, sp, r), (0, r64 - r))
@@ -91,6 +93,13 @@ def block_stats(qw: torch.Tensor, k: torch.Tensor, sink: torch.Tensor, scale: fl
             nqb = q_n // bq
             mr = mrow.view(nqb, bq, -1)
             mq = mr.amax(1)  # [nqb, nkb]: worst row
+            if (bq, bk) == (64, 64):  # all K blocks (invalid ones zero), for offline mask studies
+                full = torch.zeros(nqb, sp * nb)
+                full[:, vk] = mq
+                maps["max"].append(full.half())
+                full = torch.zeros(nqb, sp * nb)
+                full[:, vk] = mr.mean(1)
+                maps["mean"].append(full.half())
             a = acc[f"{bq}x{bk}"]
             for i, e in enumerate(eps):
                 skip = mq < e
@@ -108,7 +117,7 @@ def block_stats(qw: torch.Tensor, k: torch.Tensor, sink: torch.Tensor, scale: fl
                 need = first.amax(1) + 1
                 a["density"][i] += float(need.float().mean()) / nkb / h_n
             del mrow, mr, mq, order, cum
-    out = {"sink_share": sink_share}
+    out = {"sink_share": sink_share, "_maps": {k: torch.stack(v) for k, v in maps.items() if v}}
     for key, a in acc.items():
         out[key] = {
             "skip": {str(e): round(v, 5) for e, v in zip(eps, a["skip"])},
@@ -146,6 +155,8 @@ def test_attn_sparsity_full(mesh_device):
     os.makedirs(out_dir, exist_ok=True)
     jl = os.path.join(out_dir, "attn_sparsity.jsonl")
     open(jl, "w").close()
+    map_dir = os.path.join(out_dir, "attn_maps")
+    os.makedirs(map_dir, exist_ok=True)
 
     pipe = Magi2Pipeline(mesh_device, _ckpt(), text_encoder_dir=os.environ.get("MAGI2_TEXT_ENCODER"))
     text, null_text = pipe.encode_prompts([PROMPT, NEGATIVE_PROMPT])
@@ -179,6 +190,22 @@ def test_attn_sparsity_full(mesh_device):
             sk = tensor.to_torch(sink, mesh_axes=[None, lay.tp_axis, None, None]).float().flatten() * kw["scale"]
             t1 = time.time()
             rec = block_stats(qw, kh, sk, kw["scale"], kw["logical_n"], sp, win)
+            maps = rec.pop("_maps")
+            # pooled (mean) q of the sampled 64-row blocks and pooled k of every device-aligned 64-key block, for
+            # offline proxy-mask studies (Sol-Attn style); padding keys excluded from the means
+            hn, d_ = kh.shape[0], kh.shape[-1]
+            r64 = 64 * math.ceil(r / 64)
+            kv = (torch.arange(sp * r) < kw["logical_n"]).float().view(sp, r)
+            kp = torch.nn.functional.pad(kh.float().view(hn, sp, r, d_) * kv[None, :, :, None], (0, 0, 0, r64 - r))
+            cnt = torch.nn.functional.pad(kv, (0, r64 - r)).view(sp, r64 // 64, 64).sum(-1).clamp_min(1)
+            maps["pooled_k"] = (kp.view(hn, sp, r64 // 64, 64, d_).sum(3) / cnt[None, :, :, None]).half()
+            maps["pooled_q"] = qw.float().view(hn, -1, 64, d_).mean(2).half()
+            maps["meta"] = {"step": state["step"], "layer": layer, "seq": seq, "rows": r, "win": win, "win_off": off,
+                            "sp": sp, "logical_n": kw["logical_n"], "scale": kw["scale"], "sink": sk}  # fmt: skip
+            try:
+                torch.save(maps, os.path.join(map_dir, f"s{state['step']}_l{layer}_{'cu'[seq]}.pt"))
+            except Exception as e:  # noqa: BLE001 - stats still logged
+                logger.warning(f"map save failed: {e}")
             rec.update(step=state["step"], layer=layer, seq=seq, rows=r, win_off=off, logical_n=kw["logical_n"],
                        secs=[round(t1 - t0, 2), round(time.time() - t1, 2)])  # fmt: skip
             logger.info(f"SPARSITY {json.dumps(rec)}")
