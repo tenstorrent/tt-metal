@@ -12,8 +12,10 @@ benchmark asset pack (``H3BENCH_ASSETS``) and the checkpoint's tokenizer / proce
 
 ``LOGGED_LAYOUTS`` are the same 12 requests as the BH 4x8 pipeline logged them (2026-12-02, main of 2026-11-30); they
 are the fallback when the assets are absent and the reference the regeneration is checked against. A request the
-current pipeline refuses (``campaign_request_rejection``) is not measured; its logged layout stays as a historical record.
-REF2VA-M is one: its two videos carry soundtracks, which the reference limits count as audio since #67999 (4 > 3).
+current pipeline refuses (``campaign_request_rejection``) is not measured. REF2VA-M's two videos carry soundtracks, which
+the reference limits count as audio since #67999 (4 > 3), so its case loads the second video without one
+(``video_audio=[True, False]``); its logged layouts, with both soundtracks, are kept as a historical record
+(``HISTORICAL_LAYOUTS``).
 """
 
 from __future__ import annotations
@@ -33,7 +35,7 @@ from .test_pdd_bench_samples_minimax_h3 import FRAMES, HEIGHT, WIDTH, _reference
 BENCH_SECONDS = (5, 10, 15)
 
 # (benchmark case, seconds) -> (prefix segments, target video grid), as the pipeline packed them on BH 4x8 (main of
-# 2026-11-30). The REF2VA-M entries are historical: the current pipeline rejects that request (see the module docstring).
+# 2026-11-30). The REF2VA-M entries are historical (both video soundtracks; see the module docstring).
 LOGGED_LAYOUTS: dict[tuple[str, int], tuple[tuple[int, ...], tuple[int, int, int]]] = {
     ("REF2VA-L", 5): ((6, 1010, 17, 1010, 6, 1010, 16, 1008, 162, 12096, 574), (37, 24, 42)),
     ("REF2VA-L", 10): ((6, 1010, 17, 1010, 6, 1010, 16, 1008, 162, 12096, 970), (72, 24, 42)),
@@ -48,6 +50,12 @@ LOGGED_LAYOUTS: dict[tuple[str, int], tuple[tuple[int, ...], tuple[int, int, int
     ("SIZE-V", 10): ((17, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 113, 640, 57456, 810), (72, 24, 42)),
     ("SIZE-V", 15): ((17, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 113, 640, 57456, 1206), (107, 24, 42)),
 }  # fmt: skip
+
+
+# Cases whose logged layout no longer describes the request the case table builds, and why.
+HISTORICAL_LAYOUTS = {
+    "REF2VA-M": "logged with both video soundtracks (main of 2026-11-30); the case now sets video_audio=[True, False]",
+}
 
 
 @lru_cache(maxsize=None)
