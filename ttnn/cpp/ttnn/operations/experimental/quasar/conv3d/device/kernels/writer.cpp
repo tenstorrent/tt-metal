@@ -4,10 +4,13 @@
 
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/endpoints.h"
+#include "api/dataflow/noc.h"
 #include "api/tile_constants.h"
-#include <ttnn/operations/pool/device/kernels/experimental_device_api.hpp>
 #include "api/dataflow/noc_semaphore.h"
-#include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
+#include "experimental/kernel_args.h"
+#include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args_metal2.hpp"
 
 template <
     uint32_t tile_bytes,
@@ -34,53 +37,53 @@ FORCE_INLINE void read_weight_block(
     noc.async_read_barrier();
 }
 
+// The id of an optional DFB, or `unbound` when the program does not bind it. A pointer test on the
+// token itself fails -Werror both ways (the address is never null / a null `this`), so it is done here.
+template <typename Token>
+constexpr uint32_t dfb_id_or(const Token* token, uint32_t unbound) {
+    return token != nullptr ? static_cast<uint32_t>(*token) : unbound;
+}
+
 void kernel_main() {
-    constexpr uint32_t cb_matmul_result_rm = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_weight_tiled = get_compile_time_arg_val(1);
-    constexpr uint32_t cb_bias_tiled = get_compile_time_arg_val(2);
-    constexpr uint32_t cb_matmul_interm_tiled = get_compile_time_arg_val(3);
-    constexpr uint32_t cb_reduction_tiled = get_compile_time_arg_val(4);
-    constexpr uint32_t cb_worker_ack_back = get_compile_time_arg_val(5);
-    constexpr uint32_t N = get_compile_time_arg_val(6);
-    constexpr uint32_t T_out = get_compile_time_arg_val(7);
-    constexpr uint32_t H_out = get_compile_time_arg_val(8);
-    constexpr uint32_t W_out = get_compile_time_arg_val(9);
-    constexpr uint32_t T_block_size = get_compile_time_arg_val(10);
-    constexpr uint32_t H_block_size = get_compile_time_arg_val(11);
-    constexpr uint32_t W_block_size = get_compile_time_arg_val(12);
-    constexpr uint32_t C_out_num_blocks = get_compile_time_arg_val(13);
-    constexpr uint32_t matmul_M_t = get_compile_time_arg_val(14);
-    constexpr uint32_t matmul_K_t = get_compile_time_arg_val(15);
-    constexpr uint32_t matmul_N_t = get_compile_time_arg_val(16);
-    constexpr uint32_t num_patches_tile_padded = get_compile_time_arg_val(17);
-    constexpr uint32_t C_out_block_bytes = get_compile_time_arg_val(19);
-    constexpr bool use_bias = get_compile_time_arg_val(20) == 1;
-    constexpr uint32_t semaphore_id = get_compile_time_arg_val(21);
-    constexpr bool enable_streaming_output = get_compile_time_arg_val(22) == 1;
+    constexpr uint32_t N = get_arg(args::N);
+    constexpr uint32_t T_out = get_arg(args::T_out);
+    constexpr uint32_t H_out = get_arg(args::H_out);
+    constexpr uint32_t W_out = get_arg(args::W_out);
+    constexpr uint32_t T_block_size = get_arg(args::T_block_size);
+    constexpr uint32_t H_block_size = get_arg(args::H_block_size);
+    constexpr uint32_t W_block_size = get_arg(args::W_block_size);
+    constexpr uint32_t C_out_num_blocks = get_arg(args::C_out_num_blocks);
+    constexpr uint32_t matmul_M_t = get_arg(args::matmul_M_t);
+    constexpr uint32_t matmul_K_t = get_arg(args::matmul_K_t);
+    constexpr uint32_t matmul_N_t = get_arg(args::matmul_N_t);
+    constexpr uint32_t tile_bytes = get_arg(args::tile_bytes);
+    constexpr uint32_t partials_tile_bytes = get_arg(args::partials_tile_bytes);
+    constexpr uint32_t C_out_block_bytes = get_arg(args::C_out_block_bytes);
+    constexpr bool use_bias = get_arg(args::use_bias) == 1;
+    constexpr bool enable_streaming_output = get_arg(args::enable_streaming_output) == 1;
     // Padded-output mode
     // 0 == compact (page index unchanged).
-    constexpr uint32_t output_pad_h = get_compile_time_arg_val(23);
-    constexpr uint32_t output_pad_w = get_compile_time_arg_val(24);
-    constexpr uint32_t cb_weight_lo_tiled = get_compile_time_arg_val(25);
-    constexpr bool operand_split = get_compile_time_arg_val(26) == 1;
+    constexpr uint32_t output_pad_h = get_arg(args::output_pad_h);
+    constexpr uint32_t output_pad_w = get_arg(args::output_pad_w);
+    constexpr bool operand_split = get_arg(args::operand_split) == 1;
 
-    uint32_t argidx = 0;
-    const uint32_t out_addr = get_arg_val<uint32_t>(argidx++);
-    const uint32_t weight_addr = get_arg_val<uint32_t>(argidx++);
-    const uint32_t bias_addr = get_arg_val<uint32_t>(argidx++);
-    const uint32_t weight_lo_addr = get_arg_val<uint32_t>(argidx++);
-    const uint32_t c_in_block_start = get_arg_val<uint32_t>(argidx++);
-    const uint32_t c_in_block_end = get_arg_val<uint32_t>(argidx++);
-    const uint32_t c_out_block_start = get_arg_val<uint32_t>(argidx++);
-    const uint32_t c_out_block_end = get_arg_val<uint32_t>(argidx++);
-    const uint32_t t_out_start = get_arg_val<uint32_t>(argidx++);
-    const uint32_t t_out_end = get_arg_val<uint32_t>(argidx++);
-    const uint32_t h_out_start = get_arg_val<uint32_t>(argidx++);
-    const uint32_t h_out_end = get_arg_val<uint32_t>(argidx++);
-    const uint32_t w_out_start = get_arg_val<uint32_t>(argidx++);
-    const uint32_t w_out_end = get_arg_val<uint32_t>(argidx++);
-    const uint32_t is_reducer = get_arg_val<uint32_t>(argidx++);
-    const uint32_t num_workers = get_arg_val<uint32_t>(argidx++);
+    const uint32_t c_in_block_start = get_arg(args::c_in_block_start);
+    const uint32_t c_in_block_end = get_arg(args::c_in_block_end);
+    const uint32_t c_out_block_start = get_arg(args::c_out_block_start);
+    const uint32_t c_out_block_end = get_arg(args::c_out_block_end);
+    const uint32_t t_out_start = get_arg(args::t_out_start);
+    const uint32_t t_out_end = get_arg(args::t_out_end);
+    const uint32_t h_out_start = get_arg(args::h_out_start);
+    const uint32_t h_out_end = get_arg(args::h_out_end);
+    const uint32_t w_out_start = get_arg(args::w_out_start);
+    const uint32_t w_out_end = get_arg(args::w_out_end);
+    const uint32_t is_reducer = get_arg(args::is_reducer);
+    const uint32_t num_workers = get_arg(args::num_workers);
+    // Reducer and worker coordinates are meaningful only when num_workers > 0.
+    const uint32_t reducer_core_x = get_arg(args::reducer_core_x);
+    const uint32_t reducer_core_y = get_arg(args::reducer_core_y);
+    const auto worker_core_xs = get_arg(args::worker_core_xs);
+    const auto worker_core_ys = get_arg(args::worker_core_ys);
 
     // Idle row tails have weight landing storage, but are excluded from the sender's ACK count.
     // Return before constructing pipes: an idle core must not reset a live multicast semaphore.
@@ -88,43 +91,22 @@ void kernel_main() {
         return;
     }
 
+    // The reduction DFBs are bound only with more than one C_in block; their id is 32 otherwise, and only
+    // code paths that never run see it.
+    constexpr uint32_t cb_reduction_tiled = dfb_id_or(dfb::get_token_if_present<"reduction">(), 32);
+    constexpr uint32_t cb_partials_ready = dfb_id_or(dfb::get_token_if_present<"partials_ready">(), 32);
+    constexpr uint32_t cb_worker_ack_back = dfb_id_or(dfb::get_token_if_present<"worker_ack">(), 32);
+
     Noc noc;
-    experimental::CB cb_out(cb_matmul_result_rm);
-    experimental::CB cb_weight(cb_weight_tiled);
-    experimental::CB cb_weight_lo(operand_split ? cb_weight_lo_tiled : cb_weight_tiled);
-    experimental::CB cb_bias(cb_bias_tiled);
-    experimental::CB cb_interm(cb_matmul_interm_tiled);
-    experimental::CB cb_reduction(cb_reduction_tiled);
-    experimental::CB cb_ack(cb_worker_ack_back);
-    Semaphore<> sem(semaphore_id);
-    constexpr auto out_args = TensorAccessorArgs<27>();
-    constexpr auto weight_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
-    constexpr auto bias_args = TensorAccessorArgs<weight_args.next_compile_time_args_offset()>();
-    constexpr auto weight_lo_args = TensorAccessorArgs<bias_args.next_compile_time_args_offset()>();
-    constexpr auto weight_mcast = dataflow_kernel_lib::McastArgs<
-        get_named_compile_time_arg_val("weights_mcast_ct_offset"),
-        get_named_compile_time_arg_val("weights_mcast_rt_offset")>();
+    DataflowBuffer cb_out(dfb::result_rm);
+    DataflowBuffer cb_weight(dfb::weight_tiled);
+    Semaphore<> sem(sem::reduction);
+    constexpr auto weight_mcast = MCAST_ARGS(weights_mcast);
     auto weight_sender = weight_mcast.optional_sender(noc);
     auto weight_receiver = weight_mcast.optional_receiver(noc);
 
-    // Reducer coordinates and worker core coordinates are only present when num_workers > 0
-    uint32_t reducer_core_x = 0, reducer_core_y = 0;
-    tt_l1_ptr uint32_t* worker_core_xs = nullptr;
-    tt_l1_ptr uint32_t* worker_core_ys = nullptr;
-    if (num_workers > 0) {
-        reducer_core_x = get_arg_val<uint32_t>(argidx++);
-        reducer_core_y = get_arg_val<uint32_t>(argidx++);
-        worker_core_xs = (tt_l1_ptr uint32_t*)(get_arg_addr(argidx));
-        argidx += num_workers;
-        worker_core_ys = (tt_l1_ptr uint32_t*)(get_arg_addr(argidx));
-    }
-
-    constexpr uint32_t tile_bytes = get_tile_size(cb_weight_tiled);
-    constexpr uint32_t partials_tile_bytes = get_tile_size(cb_matmul_interm_tiled);
-    const auto out_writer = TensorAccessor(out_args, out_addr);
-    const auto weight_reader = TensorAccessor(weight_args, weight_addr);
-    const auto bias_reader = TensorAccessor(bias_args, bias_addr);
-    const auto weight_lo_reader = TensorAccessor(weight_lo_args, weight_lo_addr);
+    const auto out_writer = TensorAccessor(tensor::output);
+    const auto weight_reader = TensorAccessor(tensor::weight);
 
     constexpr uint32_t output_tiles = matmul_M_t * matmul_N_t;
     constexpr uint32_t weight_tiles = matmul_K_t * matmul_N_t;
@@ -159,6 +141,8 @@ void kernel_main() {
                     read_weight_block<tile_bytes, matmul_K_t, matmul_N_t, C_out_t>(
                         noc, weight_reader, cb_weight, c_in_offset_t, c_out_offset_t);
                     if constexpr (operand_split) {
+                        DataflowBuffer cb_weight_lo(*dfb::get_token_if_present<"weight_lo_tiled">());
+                        const auto weight_lo_reader = TensorAccessor(*tensor::get_token_if_present<"weight_lo">());
                         cb_weight_lo.reserve_back(weight_tiles);
                         read_weight_block<tile_bytes, matmul_K_t, matmul_N_t, C_out_t>(
                             noc, weight_lo_reader, cb_weight_lo, c_in_offset_t, c_out_offset_t);
@@ -169,6 +153,8 @@ void kernel_main() {
 
                 if constexpr (use_bias) {
                     if (is_reducer) {
+                        DataflowBuffer cb_bias(*dfb::get_token_if_present<"bias_tiled">());
+                        const auto bias_reader = TensorAccessor(*tensor::get_token_if_present<"bias">());
                         cb_bias.reserve_back(matmul_N_t);
                         uint32_t bias_write_offset = 0;
                         for (uint32_t i = c_out_offset_t; i < c_out_offset_t + matmul_N_t; i++) {
@@ -194,7 +180,8 @@ void kernel_main() {
                             if (!is_reducer) {
                                 // I'm a worker.
                                 // Wait for compute to finish.
-                                cb_reduction.wait_front(output_tiles);
+                                DataflowBuffer partials_ready(cb_partials_ready);
+                                partials_ready.wait_front(output_tiles);
 
                                 // Reset our semaphore.
                                 sem.set(0);
@@ -206,9 +193,10 @@ void kernel_main() {
                                 sem.wait(1);
 
                                 // Handshake with compute so it can continue.
-                                cb_reduction.pop_front(output_tiles);
-                                cb_ack.reserve_back(1);
-                                cb_ack.push_back(1);
+                                partials_ready.pop_front(output_tiles);
+                                DataflowBuffer worker_ack(cb_worker_ack_back);
+                                worker_ack.reserve_back(1);
+                                worker_ack.push_back(1);
                             } else {
                                 // I'm a reducer.
                                 if (num_workers > 0) {
@@ -218,7 +206,11 @@ void kernel_main() {
                                     // Reset our semaphore.
                                     sem.set(0);
 
-                                    const uint32_t worker_output_read_ptr = cb_interm.get_read_ptr();
+                                    // partials_ready aliases interm and is never consumed on a reducer, so its read
+                                    // pointer is interm's base: where every worker's compute keeps its partials.
+                                    const uint32_t worker_output_read_ptr =
+                                        DataflowBuffer(cb_partials_ready).get_read_ptr();
+                                    DataflowBuffer cb_reduction(cb_reduction_tiled);
                                     for (uint32_t worker_idx = 0; worker_idx < num_workers; worker_idx++) {
                                         // Read data from worker into reduction buffer.
                                         cb_reduction.reserve_back(output_tiles);
