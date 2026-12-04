@@ -278,7 +278,8 @@ struct Heap {
 
 // C: B, TR, NT (top-k cores), NTILE (chip logit tiles), M (merge cores), LTB (logit tile bytes), IN_SEM, SCR, NR
 // (scanning RISCs: 2 = BRISC + NCRISC, 5 = + the three TRISC threads), RT.
-// runtime args at RT: rank, lbuf, flags, inbox, tl (TRISC heaps / lists / ready words, L1), then M x (noc x, y).
+// runtime args at RT: rank, lbuf, flags, inbox, 0 (was tl: the TRISC heaps / lists / ready words are the CB_TL
+// region now), then M x (noc x, y).
 // RISC R (0 BRISC, 1 NCRISC, 2 + k TRISC thread k) owns users u = R, R + NR, ..; a TRISC has no NoC: it heapsorts
 // its lists into tl and sets its ready word, BRISC sends them. The flags are cleared by BRISC once every scanning
 // RISC is done (ready words; NCRISC's too), then the ready words are reset (all for the next launch).
@@ -401,7 +402,11 @@ FORCE_INLINE void hd_topk() {
     [[maybe_unused]] const uint32_t rank = get_arg_val<uint32_t>(C::RT + 0);
     [[maybe_unused]] const uint32_t lbuf = get_arg_val<uint32_t>(C::RT + 1);
     [[maybe_unused]] const uint32_t flags = get_arg_val<uint32_t>(C::RT + 2);
-    [[maybe_unused]] const uint32_t tl = get_arg_val<uint32_t>(C::RT + 4);
+    // tl: the CB_TL region (NR 5; static CB, base in bytes on every RISC); the runtime arg RT + 4 is unused (0)
+    [[maybe_unused]] const uint32_t tl =
+        NR == 5 ? (get_local_cb_interface(C::CB_TL).fifo_limit - get_local_cb_interface(C::CB_TL).fifo_size)
+                      << cb_addr_shift
+                : 0;
     [[maybe_unused]] volatile uint32_t* ready = reinterpret_cast<volatile uint32_t*>(tl + hd::TL_READY);
     [[maybe_unused]] uint32_t t_first = 0;
 #if defined(COMPILE_FOR_TRISC)
