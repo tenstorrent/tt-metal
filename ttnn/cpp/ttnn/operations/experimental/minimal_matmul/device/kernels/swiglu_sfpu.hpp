@@ -66,7 +66,9 @@ inline void calculate_minimal_matmul_swiglu(const uint gate_tile_idx, const uint
             v_endif;
             v_if(u < -7.0f) { u = -7.0f; }
             v_endif;
-            result = (g * _sfpu_sigmoid_<true>(g * 1.702f)) * (u + 1.0f);
+            // the bf16 output rounded to nearest even here (as swiglu7's typecast), not by the packer
+            result = sfpi::convert<sfpi::vFloat16b>((g * _sfpu_sigmoid_<true>(g * 1.702f)) * (u + 1.0f),
+                                                    sfpi::RoundMode::Nearest);
         } else if constexpr (is_fp32_dest_acc_en) {
             result = up * (gate * _sfpu_sigmoid_<true>(gate));
         } else if constexpr (block_float_output) {

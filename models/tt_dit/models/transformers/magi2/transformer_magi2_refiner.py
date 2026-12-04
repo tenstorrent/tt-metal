@@ -128,8 +128,9 @@ RF["mmsplit"] = os.environ.get("MAGI2_RF_MMSPLIT", _d) == "1"
 RF["side"] = os.environ.get("MAGI2_RF_SIDE", _d) == "1"
 # a66 "gexp": row-split layout, the gate linear on the 32 real gate columns and the gate multiply broadcasting them per
 # head in its reader (a36 gate_mul_g), instead of a [R, 128] gate linear + [R, 4096] fp32 expand matmul + gate_mul
-# (bit-identical, self-checked on first use)
-RF["gexp"] = os.environ.get("MAGI2_RF_GEXP", _d) == "1"
+# (bit-identical, self-checked on first use). Off: no gain (255578: gate path 3.03 -> 3.01 ms per layer; the
+# gate_mul_g kernel takes as long as the expand matmul + gate_mul)
+RF["gexp"] = os.environ.get("MAGI2_RF_GEXP", "0") == "1"
 # a66 "swfuse": row-split single-modality layers, up/gate linear + swiglu7 as one minimal_matmul (refiner_rows
 # _up_gate_swiglu; checked against the two-op path on first use)
 RF["swfuse"] = os.environ.get("MAGI2_RF_SWFUSE", _d) == "1"
