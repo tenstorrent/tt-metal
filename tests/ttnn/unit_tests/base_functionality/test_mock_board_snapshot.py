@@ -49,6 +49,8 @@ def _open_qb2_mock(tmp_path, snapshot):
     cache = tmp_path / "cache"
     cache.mkdir()
     env = dict(os.environ, TT_METAL_MOCK_CLUSTER_DESC_PATH=str(descriptor), TT_METAL_CACHE=str(cache))
+    # The board run's device filter would hide chips of the 4-chip mock.
+    env.pop("TT_VISIBLE_DEVICES", None)
     result = subprocess.run(
         [sys.executable, "-c", OPEN_1X4], cwd=REPO, env=env, capture_output=True, text=True, timeout=600
     )
