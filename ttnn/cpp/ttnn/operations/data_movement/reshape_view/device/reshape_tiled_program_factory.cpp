@@ -4,6 +4,7 @@
 
 #include "ttnn/operations/data_movement/reshape_view/device/reshape_tiled_program_factory.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <numeric>
 #include <string>
@@ -384,10 +385,18 @@ ttnn::device_operation::ProgramArtifacts ReshapeViewTiledProgramFactory::create_
     // One reader/writer hart pair runs at its instruction issue rate on this map-driven copy, and the input
     // tiles a page needs are not a fixed stride, so Quasar runs independent pairs per cluster over disjoint page
     // ranges rather than one multi-threaded pair. Three pairs fill the six DM harts a program can use (eight per
-    // cluster, two kept by the firmware). Each pair owns its rings and syncs them explicitly, which needs
-    // implicit sync off. WH/BH keep the single pair. A pair whose page range is empty exits at once.
-    const bool split_pairs = device->arch() == tt::ARCH::QUASAR;
-    const uint32_t num_pairs = split_pairs ? 3 : 1;
+    // cluster, two kept by the firmware). Every DM kernel a program launches delays the start of all of them, so a
+    // pair is added only when the busiest core has a page for it and at least min_map_entries_per_pair copy
+    // segments of work for it; a page's cost follows its segment count, which max_map_entries bounds. Pairs own
+    // their rings and sync them explicitly, which needs implicit sync off. WH/BH keep the single pair, and so does
+    // a Quasar program too small for a second one. On a core with fewer pages than pairs, a pair whose page range
+    // is empty exits at once.
+    constexpr uint32_t min_map_entries_per_pair = 32;
+    const uint32_t pages_on_busiest_core = std::max(num_tiles_per_core_group_1, num_tiles_per_core_group_2);
+    const uint32_t pairs_with_work = std::min<uint64_t>(
+        pages_on_busiest_core, uint64_t{pages_on_busiest_core} * max_map_entries / min_map_entries_per_pair);
+    const uint32_t num_pairs = device->arch() == tt::ARCH::QUASAR ? std::clamp(pairs_with_work, 1u, 3u) : 1;
+    const bool split_pairs = num_pairs > 1;
     const TensorParamName INPUT_T{"input"};
     const TensorParamName MAPPING_T{"map"};  // the op-owned page-mapping tensor
     const TensorParamName OUTPUT_T{"output"};
