@@ -14,6 +14,7 @@ The residual stream (GrStream) is persistent L1 on the glue cores and shared by 
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
 import torch
@@ -313,13 +314,18 @@ def build_gdn_layer(mesh, lw: GdnLayerWeights, B: int, stream: GrStream, st: Gdn
     # pos_t (int32 [1, 32], DeviceState.shared_pos): slots at -1 keep their GDN state (idle slots)
     # the MoE router's cores reserved first (as guest roles on GDN cores the router's output is wrong: moe y inf,
     # 30ba63c6a5b; reported to the builder)
-    rcores = free_cores(b, [PRODUCER] + lanes)[:n_router]
+    guest = bool(os.environ.get("QMK_GUEST_ROUTER"))  # debug: the router as guest roles on GDN cores
+    rcores = [] if guest else free_cores(b, [PRODUCER] + lanes)[:n_router]
     avail = free_cores(b, [PRODUCER] + lanes + rcores) + b.rect_idle_cores([PRODUCER] + lanes + rcores)
     if gdn_cores is not None:
         avail = avail[:gdn_cores]
     h.gdn = b.add(GdnMk(st.gdn, avail, rec_t=st.rec_t, s_t=st.s_t, in_buf=in_buf, in_core=PRODUCER, in_key="gdn_in",
                         in_target=o_in.targets[PRODUCER], out_buf=out_buf, out_core=PRODUCER, out_key="gdn_out",
                         in_perm=True, pos_t=pos_t))  # fmt: skip
+    if guest:
+        rcores = [c for c in h.gdn.cores if c != PRODUCER][:n_router]
+        for c in rcores:
+            b.guest_of[f"prod_{c[0]}_{c[1]}"] = h.gdn.role_name
 
     xo = b.add(XFeed("o", PRODUCER, 1024, buf=out_buf, in_key="gdn_out", in_target=h.gdn.out_target))
     h.in_buf, h.out_buf = in_buf, out_buf
