@@ -235,11 +235,15 @@ def ring_rows(conv_state: torch.Tensor, pos: int) -> torch.Tensor:
 
 
 def add_ple(b, table: PleTable, state, producer, cores, workers, stream, w: PleWeights, *, wdtype: str = "bf8",
-            glue: str = "sfpu") -> Ple:  # fmt: skip
+            glue: str = "sfpu", ring_tiles: int | None = None) -> Ple:  # fmt: skip
     """ids + lookup (cores) -> all-gather -> key / value projections -> glue -> r (stream) += PLE out.
     glue "sfpu" (default): on the compute engine of the r cores (workers unused; ple_sfpu.hpp); "dm": the integer
-    fixed-point glue on the data movers of the 32 workers (ple.hpp ple_glue)."""
+    fixed-point glue on the data movers of the 32 workers (ple.hpp ple_glue).
+    ring_tiles: request a deeper weight ring (the builder's ("ring", wdtype) CB on the readers, shrunk to fit L1 at
+    build): the readers stream key / value weights while the x path (ids, rows, all-gather) runs (default off)."""
     pl = Ple()
+    if ring_tiles:
+        b.cb(("ring", wdtype), b.readers.cores, wdtype, ring_tiles)
     pl.glue = glue
     pl.table, pl.state, pl.producer, pl.stream = table, state, tuple(producer), stream
     pl.cores = [tuple(c) for c in cores]

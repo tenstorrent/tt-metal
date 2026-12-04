@@ -104,6 +104,7 @@ def main():
         "gated by the PLE (add_gr_read wait=): x vs golden attn_gr.x, r vs golden stream_mid",
     )
     p.add_argument("--sigf", type=int, nargs="+", default=[1], help="silu sigmoid: 0 fp32-accurate, 1 fast (bf16 exp)")
+    p.add_argument("--ring", type=int, nargs="+", default=[0], help="add_ple ring_tiles cases (0: off)")
     p.add_argument("--both", action="store_true", help="each B standalone, then with the attention GR (one mesh open)")
     args = p.parse_args()
     ck = Checkpoint()
@@ -129,17 +130,17 @@ def main():
         print(f"table upload: {[round(s, 1) for s in table.upload_s]} s per slot, total {time.time() - t0:.0f} s",
               flush=True)  # fmt: skip
         cases = [(B, g, f, ty) for B in args.B for g in ([False, True] if args.both else [args.gr]) for f in args.sigf
-                 for ty in args.tiny]  # fmt: skip
-        for B, with_gr, sigf, tiny in cases:
+                 for ty in args.tiny for rg in args.ring]  # fmt: skip
+        for B, with_gr, sigf, tiny, ring in cases:
             b = MkBuilder(mesh, batch=B, probe=True, tiny=bool(tiny))
             lanes = [tuple(l) for l in DEFAULT_LANES]
             workers = worker_cores(b, [PRODUCER] + lanes)
             stream = GrStream(mesh, B, workers[: Layout(B).NG])
             state = HS.DecodeState(mesh)
             pl = PS.add_ple(b, table, state, PRODUCER, workers[args.nw : args.nw + args.ncores], workers[: args.nw],
-                            stream, w, wdtype=args.wdtype, glue=args.glue)  # fmt: skip
+                            stream, w, wdtype=args.wdtype, glue=args.glue, ring_tiles=ring or None)  # fmt: skip
             pl.sigf = sigf
-            print(f"--- B={B} gr={with_gr} sigf={sigf} tiny={tiny} (TR {b.tr})", flush=True)
+            print(f"--- B={B} gr={with_gr} sigf={sigf} tiny={tiny} ring={ring} (TR {b.tr})", flush=True)
             pl.sub = int(not with_gr)  # glue sub-step marks (slots 20-22; the GR stages use 24-31)
             if with_gr:
                 ybuf = b.l1_sharded(stream.cores, [1, 64 * 16 * B], "u32")
@@ -154,6 +155,7 @@ def main():
                 del pl, b, stream, state
                 gc.collect()
                 continue
+            print(f"B={B} weight ring {getattr(b, 'ring_fit', None)}", flush=True)
             PS.set_ring(pl, [PS.ring_rows(cache["ple.conv_state"], 200)] * B, pos=200)
             worst = dict(out_pcc=1.0, out_gain=0.0, gate=0.0, val=1.0, key=1.0)
             for t in range(args.steps):
