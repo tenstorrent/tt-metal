@@ -1796,7 +1796,9 @@ class INPUT_DIMENSIONS(RuntimeParameter):
 
 
 @dataclass
-class LOOP_FACTOR(RuntimeParameter):
+class LOOP_FACTOR(TemplateParameter, RuntimeParameter):
+    """Passed in ``templates`` it is a constexpr; in ``runtimes`` a RuntimeParams field."""
+
     loop_factor: int = 1
 
     def convert_to_cpp(self) -> str:
@@ -1804,6 +1806,32 @@ class LOOP_FACTOR(RuntimeParameter):
 
     def convert_to_struct_fields(self) -> tuple[str, str]:
         return f"std::uint32_t LOOP_FACTOR;", "I"
+
+
+@dataclass
+class MATMUL_RING_TILES(RuntimeParameter):
+    """Tiles each matmul L1 buffer (A, B, result) holds; the kernel's running tile index wraps there."""
+
+    ring_tiles_a: int
+    ring_tiles_b: int
+    ring_tiles_res: int
+
+    def convert_to_cpp(self) -> str:
+        return "\n".join(
+            [
+                f"constexpr std::uint32_t RING_TILES_A = {self.ring_tiles_a};",
+                f"constexpr std::uint32_t RING_TILES_B = {self.ring_tiles_b};",
+                f"constexpr std::uint32_t RING_TILES_RES = {self.ring_tiles_res};",
+            ]
+        )
+
+    def convert_to_struct_fields(self) -> tuple[str, str]:
+        lines = [
+            "std::uint32_t RING_TILES_A;",
+            "std::uint32_t RING_TILES_B;",
+            "std::uint32_t RING_TILES_RES;",
+        ]
+        return "\n".join(lines), "III"
 
 
 @dataclass
