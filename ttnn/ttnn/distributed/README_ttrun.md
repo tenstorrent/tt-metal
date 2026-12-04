@@ -269,6 +269,9 @@ oversubscribed CPU-only runs, the rankfile names only each rank's index on its h
 leaving the ranks unbound. A `--bind-to` in `--mpi-args` replaces tt-run's choice, and `--oversubscribe` turns the
 binding off. Slots are hwloc logical core indexes (`lstopo -l`), the numbering Open MPI rankfiles use.
 
+The Phase 1 cache key includes the CPUs tt-run may use on the launching host, so a run with a different CPU set there
+writes a new rankfile. If the CPUs a job may use change on another host, pass `--force-rediscovery`.
+
 - `--rank-cpu-exclude 1,2` leaves the listed CPUs and the rest of their cores out of every rank's share on every
   host, for example cores a storage client keeps busy. It applies when the rankfile binds the ranks. Takes a Linux
   CPU list (`1,2`, `0-3`). It is an error together with `--rank-cpu-binding none` or
