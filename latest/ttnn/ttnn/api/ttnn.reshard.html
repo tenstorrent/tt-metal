@@ -377,29 +377,95 @@
 </h1>
 <span class="target" id="id1"></span><dl class="py function">
 <dt class="sig sig-object py" id="ttnn.reshard">
-<span class="sig-prename descclassname"><span class="pre">ttnn.</span></span><span class="sig-name descname"><span class="pre">reshard</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">→</span> <span class="sig-return-typehint"><span class="pre">None</span></span></span><a class="headerlink" href="#ttnn.reshard" title="Permalink to this definition"></a>
+<span class="sig-prename descclassname"><span class="pre">ttnn.</span></span><span class="sig-name descname"><span class="pre">reshard</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">input_tensor</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">output_memory_config</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.MemoryConfig</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">output_tensor</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">→</span> <span class="sig-return-typehint"><span class="pre">ttnn.Tensor</span></span></span><a class="headerlink" href="#ttnn.reshard" title="Permalink to this definition"></a>
 </dt>
 <dd>
-<p>Converts a tensor from one sharded layout to another sharded layout</p>
-<p>:param * <code class="xref py py-attr docutils literal notranslate"><span class="pre">input_tensor</span></code>: input tensor
-:type * <code class="xref py py-attr docutils literal notranslate"><span class="pre">input_tensor</span></code>: ttnn.Tensor
-:param * <code class="xref py py-attr docutils literal notranslate"><span class="pre">output_memory_config</span></code>: Memory config with shard spec of output tensor
-:type * <code class="xref py py-attr docutils literal notranslate"><span class="pre">output_memory_config</span></code>: MemoryConfig</p>
+<p>Copies the sharded tensor <cite>input_tensor</cite> into the sharded memory configuration <cite>output_memory_config</cite>, which
+can change the shard shape, the core grid, the memory layout and the buffer type. The output has the input’s
+shape, dtype, layout and values.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span>
+</dt>
+<dd class="field-odd">
+<ul class="simple">
+<li><p><span class="tt-api-param-name"><strong>input_tensor</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">the sharded input tensor, on device, see Memory Support. A TILE input must have 32x32 tiles.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>output_memory_config</strong> (<em>ttnn.MemoryConfig</em>)</span><span class="tt-api-param-desc">sharded memory configuration of the output, see Memory Support. Its shards must cover the input’s shape: HEIGHT_SHARDED shards span the full width, WIDTH_SHARDED shards span the full height, and the grid has a core for each shard (for BLOCK_SHARDED with ROW_MAJOR orientation, one rectangle of cores with a row for each row of shards and a column for each column of shards). For a TILE tensor, the shard height and width must be multiples of 32. For a ROW_MAJOR WIDTH_SHARDED or BLOCK_SHARDED tensor, the input and output shard widths in bytes must be multiples of 16.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>output_tensor</strong> (<em>ttnn.Tensor</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">Tensor to write the output into, on the input’s device. It must have the input’s shape, dtype and layout, and a memory configuration that meets the requirements for <cite>output_memory_config</cite>. The output has that memory configuration. Defaults to <cite>None</cite>.</span></p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span>
+</dt>
+<dd class="field-even">
+<p><span class="tt-api-param-name"><em>ttnn.Tensor</em></span><span class="tt-api-param-desc">the resharded tensor, with the memory configuration of <cite>output_tensor</cite> when one is given, otherwise <cite>output_memory_config</cite>.</span></p>
+</dd>
+</dl>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>Supported dtypes and layouts:</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd">
+<th class="head"><p>Dtypes</p></th>
+<th class="head"><p>Layouts</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even">
+<td><p>BFLOAT16, FLOAT32, INT32, UINT32, UINT16, UINT8</p></td>
+<td><p>TILE, ROW_MAJOR</p></td>
+</tr>
+<tr class="row-odd">
+<td><p>BFLOAT8_B, BFLOAT4_B</p></td>
+<td><p>TILE</p></td>
+</tr>
+</tbody>
+</table>
+<p>On Blackhole, the input can also be an <code class="docutils literal notranslate"><span class="pre">FP8_E4M3</span></code> tensor in ROW_MAJOR layout.</p>
+</div>
+<dl class="simple">
+<dt>Memory Support:</dt>
+<dd>
+<ul class="simple">
+<li><p>Input: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED in L1; HEIGHT_SHARDED and WIDTH_SHARDED in DRAM</p></li>
+<li><p>Output: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED in L1; HEIGHT_SHARDED and WIDTH_SHARDED in DRAM</p></li>
+<li><p>ROW_MAJOR: any memory layouts in L1; when either is in DRAM, this page documents HEIGHT_SHARDED input and output</p></li>
+</ul>
+</dd>
+</dl>
 <div class="admonition-example admonition">
 <p class="admonition-title">Example</p>
-<div class="doctest highlight-default notranslate">
-<div class="highlight"><pre><span></span><span class="gp">&gt;&gt;&gt; </span><span class="n">sharded_memory_config_dict</span> <span class="o">=</span> <span class="nb">dict</span><span class="p">(</span>
-<span class="go">    core_grid=ttnn.CoreRangeSet(</span>
-<span class="go">        {</span>
-<span class="go">            ttnn.CoreRange(</span>
-<span class="go">                ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 1)</span>
-<span class="go">            ),</span>
-<span class="go">        }</span>
-<span class="go">    ),</span>
-<span class="go">    strategy=ttnn.ShardStrategy.BLOCK,</span>
-<span class="go">),</span>
-<span class="gp">&gt;&gt;&gt; </span><span class="n">shard_memory_config</span> <span class="o">=</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">create_sharded_memory_config</span><span class="p">(</span><span class="n">input_shape</span><span class="p">,</span> <span class="o">**</span><span class="n">input_sharded_memory_config_args</span><span class="p">)</span>
-<span class="gp">&gt;&gt;&gt; </span><span class="n">sharded_tensor</span> <span class="o">=</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">reshard</span><span class="p">(</span><span class="n">tensor</span><span class="p">,</span> <span class="n">shard_memory_config</span><span class="p">)</span>
+<div class="highlight-python notranslate">
+<div class="highlight"><pre><span></span><span class="c1"># Create a tensor height-sharded in L1 over 4 cores, 32 rows per core</span>
+<span class="n">height_sharded</span> <span class="o">=</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">MemoryConfig</span><span class="p">(</span>
+    <span class="n">ttnn</span><span class="o">.</span><span class="n">TensorMemoryLayout</span><span class="o">.</span><span class="n">HEIGHT_SHARDED</span><span class="p">,</span>
+    <span class="n">ttnn</span><span class="o">.</span><span class="n">BufferType</span><span class="o">.</span><span class="n">L1</span><span class="p">,</span>
+    <span class="n">ttnn</span><span class="o">.</span><span class="n">ShardSpec</span><span class="p">(</span>
+        <span class="n">ttnn</span><span class="o">.</span><span class="n">CoreRangeSet</span><span class="p">({</span><span class="n">ttnn</span><span class="o">.</span><span class="n">CoreRange</span><span class="p">(</span><span class="n">ttnn</span><span class="o">.</span><span class="n">CoreCoord</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="mi">0</span><span class="p">),</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">CoreCoord</span><span class="p">(</span><span class="mi">3</span><span class="p">,</span> <span class="mi">0</span><span class="p">))}),</span>
+        <span class="p">[</span><span class="mi">32</span><span class="p">,</span> <span class="mi">64</span><span class="p">],</span>
+        <span class="n">ttnn</span><span class="o">.</span><span class="n">ShardOrientation</span><span class="o">.</span><span class="n">ROW_MAJOR</span><span class="p">,</span>
+    <span class="p">),</span>
+<span class="p">)</span>
+<span class="n">input_tensor</span> <span class="o">=</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">from_torch</span><span class="p">(</span>
+    <span class="n">torch</span><span class="o">.</span><span class="n">rand</span><span class="p">((</span><span class="mi">1</span><span class="p">,</span> <span class="mi">1</span><span class="p">,</span> <span class="mi">128</span><span class="p">,</span> <span class="mi">64</span><span class="p">)),</span>
+    <span class="n">dtype</span><span class="o">=</span><span class="n">ttnn</span><span class="o">.</span><span class="n">bfloat16</span><span class="p">,</span>
+    <span class="n">layout</span><span class="o">=</span><span class="n">ttnn</span><span class="o">.</span><span class="n">TILE_LAYOUT</span><span class="p">,</span>
+    <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">,</span>
+    <span class="n">memory_config</span><span class="o">=</span><span class="n">height_sharded</span><span class="p">,</span>
+<span class="p">)</span>
+
+<span class="c1"># Reshard it into 64x32 blocks on a 2x2 core grid</span>
+<span class="n">block_sharded</span> <span class="o">=</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">MemoryConfig</span><span class="p">(</span>
+    <span class="n">ttnn</span><span class="o">.</span><span class="n">TensorMemoryLayout</span><span class="o">.</span><span class="n">BLOCK_SHARDED</span><span class="p">,</span>
+    <span class="n">ttnn</span><span class="o">.</span><span class="n">BufferType</span><span class="o">.</span><span class="n">L1</span><span class="p">,</span>
+    <span class="n">ttnn</span><span class="o">.</span><span class="n">ShardSpec</span><span class="p">(</span>
+        <span class="n">ttnn</span><span class="o">.</span><span class="n">CoreRangeSet</span><span class="p">({</span><span class="n">ttnn</span><span class="o">.</span><span class="n">CoreRange</span><span class="p">(</span><span class="n">ttnn</span><span class="o">.</span><span class="n">CoreCoord</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="mi">0</span><span class="p">),</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">CoreCoord</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">1</span><span class="p">))}),</span>
+        <span class="p">[</span><span class="mi">64</span><span class="p">,</span> <span class="mi">32</span><span class="p">],</span>
+        <span class="n">ttnn</span><span class="o">.</span><span class="n">ShardOrientation</span><span class="o">.</span><span class="n">ROW_MAJOR</span><span class="p">,</span>
+    <span class="p">),</span>
+<span class="p">)</span>
+<span class="n">output_tensor</span> <span class="o">=</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">reshard</span><span class="p">(</span><span class="n">input_tensor</span><span class="p">,</span> <span class="n">block_sharded</span><span class="p">)</span>
+<span class="n">logger</span><span class="o">.</span><span class="n">debug</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Shard Shape: </span><span class="si">{</span><span class="n">output_tensor</span><span class="o">.</span><span class="n">memory_config</span><span class="p">()</span><span class="o">.</span><span class="n">shard_spec</span><span class="o">.</span><span class="n">shape</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>  <span class="c1"># [64, 32]</span>
+<span class="n">logger</span><span class="o">.</span><span class="n">debug</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Resharded Tensor Shape: </span><span class="si">{</span><span class="n">output_tensor</span><span class="o">.</span><span class="n">shape</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>  <span class="c1"># Shape([1, 1, 128, 64])</span>
 </pre></div>
 </div>
 </div>
