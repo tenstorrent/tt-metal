@@ -94,6 +94,11 @@ def test_ring_sdpa_fixmax(mesh_device):
         variants = [("off", pc, sink, None), (f"fix{c_tight:g}", sdpa_with_fixed_max(pc, c_tight), sink_fixed(c_tight), "0")]
         variants += [(f"il{c:g}", sdpa_with_fixed_max(pc, c), sink_fixed(c), "1")
                      for c in [c_tight + 0.125] + [x for x in loose if x > c_tight + 0.125]]  # fmt: skip
+        # Larger K blocks with the fixed offset (A71_KCHUNKS, rows): fewer K steps and bf16 O accumulations.
+        for kc in [int(x) for x in os.environ.get("A71_KCHUNKS", "").split(",") if x]:
+            pck = sdpa_setup(mesh_device, q_chunk=qa, k_chunk=kc, reserve="row", worker=(wa, g.y - 1) if wa else None,
+                             extra=True, ccl_cores=2 * NUM_LINKS)[0]  # fmt: skip
+            variants.append((f"fix_k{kc}", sdpa_with_fixed_max(pck, c_tight), sink_fixed(c_tight), "0"))
         entry = {"c_tight": c_tight, "max_score_bound": round(qn * kn * scale, 3)}
         first = {}
         for rnd in range(rounds):
