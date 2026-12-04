@@ -1844,18 +1844,30 @@ def test_refiner_mm_sweep(mesh_device):
     spec = os.environ.get("MAGI2_MM_SHAPES", "4096:6144;4096:4096;4096:22016;11008:4096")
     shapes = [tuple(int(v) for v in s.split(":")) for s in spec.split(";") if s]
     lay = Magi2Pipeline(mesh_device, _ckpt()).layout
-    compute = lm.hifi4(mesh_device)
+    # a64 MAGI2_MM_LP=1: the refiner's low-precision linears (bfloat8_b weights, LoFi, fp32 accumulation)
+    lp = os.environ.get("MAGI2_MM_LP") == "1"
+    compute = (ttnn.init_device_compute_kernel_config(mesh_device.arch(), math_fidelity=ttnn.MathFidelity.LoFi,
+                                                      math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=True)
+               if lp else lm.hifi4(mesh_device))  # fmt: skip
+    wdt = ttnn.bfloat8_b if lp else ttnn.bfloat16
+    if lp:
+        from models.tt_dit.models.transformers.magi2 import refiner_rows as rr_
+
+        rr_.set_mm_big(True)  # "current" = the refiner's path (MM_BIG minimal_matmul blockings)
     g = mesh_device.compute_with_storage_grid_size()
     grids = sorted({(g.x, g.y), (12, 10), (11, 10)} & {(x, y) for x in range(1, g.x + 1) for y in range(1, g.y + 1)})
-    cands = [(gx, gy, mb, kb, nb, sh, sw) for gx, gy in grids for mb, kb, nb, sh, sw in
-             [(8, 8, 8, 2, 2), (16, 8, 8, 4, 2), (8, 8, 16, 2, 4), (16, 8, 16, 2, 4), (16, 16, 8, 4, 2),
-              (8, 16, 8, 2, 2), (16, 4, 16, 2, 4), (8, 4, 8, 2, 2), (16, 8, 4, 4, 1), (4, 8, 16, 1, 4)]]  # fmt: skip
+    blocks = [(8, 8, 8, 2, 2), (16, 8, 8, 4, 2), (8, 8, 16, 2, 4), (16, 8, 16, 2, 4), (16, 16, 8, 4, 2),
+              (8, 16, 8, 2, 2), (16, 4, 16, 2, 4), (8, 4, 8, 2, 2), (16, 8, 4, 4, 1), (4, 8, 16, 1, 4)]  # fmt: skip
+    if lp:  # larger K / N blocks (bf8 weights: half the L1 per weight block)
+        blocks += [(8, 16, 16, 2, 4), (16, 16, 16, 4, 1), (8, 32, 8, 2, 2), (16, 32, 8, 4, 2), (8, 32, 16, 2, 4),
+                   (4, 16, 16, 1, 4), (16, 16, 4, 4, 1), (32, 8, 8, 4, 2)]  # fmt: skip
+    cands = [(gx, gy, *b) for gx, gy in grids for b in blocks]
     gen = torch.Generator().manual_seed(SEED)
     reps = 4
     results = []
     for k, n in shapes:
         x = lay.replicated(torch.randn(1, 1, rows, k, generator=gen), dtype=ttnn.bfloat16)
-        w = lay.replicated(torch.randn(1, 1, k, n, generator=gen) / math.sqrt(k), dtype=ttnn.bfloat16)
+        w = lay.replicated(torch.randn(1, 1, k, n, generator=gen) / math.sqrt(k), dtype=wdt)
 
         def timed(fn):
             y = fn()
