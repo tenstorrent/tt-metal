@@ -21,7 +21,7 @@ Earlier runs:
 - 4x4, runs 1-3 (`README.md`, `run2/`, `run3/` here). Run 3 passed everything: the op's 4x4 test 13 + 13 + 22 and the
   layer's 24 4x4 cases with the fused stem.
 
-What changed since run 3 (commits `3fc93c1d5af` and `a54882512d5`), and why this run:
+What changed since run 3 (commits `3fc93c1d5af` and `a54882512d5`, then main merged in at `0bfe1564f47`), and why this run:
 - **The op's exchange buffers are now circular buffers.** The send entries and landing zones were an L1 tensor the op
   allocated per call; they are now the program's first circular buffers, at the same L1 address on every core of
   every chip, written by the neighbouring chips over the fabric. This changes how data lands across chips, so it must
@@ -69,7 +69,7 @@ git submodule update --init --recursive
 [ -d python_env ] || ./create_venv.sh
 source python_env/bin/activate
 git rev-parse --short HEAD                       # record this: the SHA you tested
-git merge-base --is-ancestor a54882512d5 HEAD && echo HAS_RUN4_CHANGES   # must print HAS_RUN4_CHANGES
+git merge-base --is-ancestor bbb362d9def HEAD && echo HAS_RUN4_CHANGES   # must print HAS_RUN4_CHANGES (op branch with main merged)
 python3 -c "import ttnn; assert not hasattr(ttnn.experimental, 'indexer_fused_scratch_tensor'); print('NEW_OP_LOADED')"
 rm -rf /tmp/glm_5_3_mla_ref_cache /tmp/kimi_k3_1_mla_ref_cache
 rm -rf galaxy_logs && mkdir -p galaxy_logs
