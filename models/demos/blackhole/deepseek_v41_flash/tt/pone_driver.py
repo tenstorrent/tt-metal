@@ -700,6 +700,14 @@ class PPrefill:
         """a piece that computed nothing (it would end inside an image span): vLLM's next piece starts at ``reported``, P resumes where it is"""
         self.lc.bump(user, reported)
 
+    def rebuild_tick(self):
+        """pone wire hunk (store lever 4): called after each of D's decode replays (generator decode_forward): the next pieces of the bound
+        request's deferred rebuild (PONE_WIRE_DEFER_REBUILD=1, PoneBackend.rebuild_step); no-op without one.
+        -> True while pieces remain"""
+        b = getattr(self.backend, "inner", self.backend)
+        f = getattr(b, "rebuild_step", None)
+        return bool(f()) if f is not None else False
+
     def _check_zone_cut(self, u, rid, st, e, total):
         """a non-final piece that crosses the split cut (a plugin without ``prefill_zone_cut``, or a lost start re-planned from below the cut): the zone
         takes two P chunks (still exact: p_tail.zone_flag); counted and logged (``zone_cut_missed``), never fatal"""

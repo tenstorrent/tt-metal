@@ -1352,6 +1352,96 @@ def test_resume_at_h_keeps_the_start_and_zone_flag_needs_part_b(env, monkeypatch
     assert be.first([1], False)[1][0] == 1000 + n % 997
 
 
+def _deferring_store(st, pieces):
+    """store lever 4 (36985561a19) on the fake: bind(defer_rebuild=True) at h > 0 plans ``pieces`` pieces; rebuild_step(n) runs up to n
+    (-> True while some remain); chunk() / finish() drain the rest first; abort() drops the plan. Records every bind's kwargs."""
+    st.binds, st.ran, st.drained = [], 0, []
+    st.plan = 0
+    bind0, chunk0, finish0 = st.bind, st.chunk, st.finish
+
+    def bind(user, row, write_from, total, in_zone=False, tag=None, defer_rebuild=False):
+        st.binds.append(dict(write_from=int(write_from), defer_rebuild=bool(defer_rebuild)))
+        b = bind0(user, row, write_from, total, in_zone, tag)
+        if int(write_from) > 0:
+            if defer_rebuild:
+                st.plan = pieces
+            else:
+                st.ran += pieces
+        return b
+
+    def rebuild_step(n=1):
+        k = min(int(n), st.plan)
+        st.plan -= k
+        st.ran += k
+        return st.plan > 0
+
+    def drain(where):
+        if st.plan:
+            st.drained.append((where, st.plan))
+            st.ran += st.plan
+            st.plan = 0
+
+    def abort():
+        st.plan = 0
+        st.log.append(("abort", st.binding.user))
+        return finish0()
+
+    st.bind, st.rebuild_step, st.rebuild_pending, st.abort = bind, rebuild_step, lambda: st.plan > 0, abort
+    st.chunk = lambda lo, hi, S: (drain("chunk"), chunk0(lo, hi, S))[1]
+    st.finish = lambda: (drain("finish"), finish0())[1]
+    return st
+
+
+def test_deferred_rebuild_steps_between_decode_replays(env, monkeypatch, expect_error):
+    """store lever 4 under PONE_WIRE_DEFER_REBUILD=1: a resume's bind (h > 0) passes defer_rebuild=True; PPrefill.rebuild_tick (after each of
+    D's decode replays) enqueues PONE_WIRE_REBUILD_K pieces until none remain, then is a no-op; pieces still left at P's first chunk are
+    drained by the store's chunk(); an abort drops the plan through store.abort(); a cold bind (h 0) and the flag off never defer.
+    check_env refuses the flag without lever 1 (REBUILD_TRACE + REBUILD_BATCH) and Phase B."""
+    monkeypatch.setenv("PONE_WIRE_RESUME", "1")
+    monkeypatch.setenv("PONE_WIRE_DEFER_REBUILD", "1")
+    n, h = 3 * CH + 3000, 2 * CH  # (suffix CH + 3000 > 2668: the request's first chunk is outside the zone)
+    ft, m, p, st, tl, be = mk()
+    _deferring_store(st, pieces=5)
+    pp = pp_of(be)
+    t = toks(11, n)
+    # (1) bind defers; ticks step 2 a time until done, then no-ops; the chunk finds nothing left
+    assert be.begin(1, "a", h, n, False) == h
+    assert st.binds[-1] == dict(write_from=h, defer_rebuild=True) and be.rebuild_pending() and st.ran == 0
+    assert [pp.rebuild_tick() for _ in range(4)] == [True, True, False, False]
+    assert st.ran == 5 and be.stats["rebuild_ticks"] == 3 and be.stats["rebuild_deferred"] == 1
+    be.chunk(1, t, h, h + CH, CH, False, None, False)
+    assert st.drained == []
+    be.drop(1)
+    # (2) one tick, then the chunk: the store drains the remaining 3 before P reads the views
+    monkeypatch.setenv("PONE_WIRE_REBUILD_K", "2")
+    assert be.begin(1, "b", h, n, False) == h and pp.rebuild_tick() is True
+    be.chunk(1, t, h, h + CH, CH, False, None, False)
+    assert st.drained == [("chunk", 3)] and st.ran == 10 and not be.rebuild_pending()
+    be.drop(1)
+    # (3) an abort with pieces pending: store.abort() drops the plan (nothing drained, nothing run)
+    assert be.begin(1, "c", h, n, False) == h and be.rebuild_pending()
+    be.drop(1)
+    assert st.log[-2:] == [("abort", 1), ("finish", 1)] and not be.rebuild_pending()
+    assert st.ran == 10 and st.drained == [("chunk", 3)]
+    # (4) a cold bind never defers; nor the flag off
+    be.begin(1, "d", 0, n, False)
+    assert st.binds[-1] == dict(write_from=0, defer_rebuild=False) and not be.rebuild_pending()
+    be.drop(1)
+    monkeypatch.setenv("PONE_WIRE_DEFER_REBUILD", "0")
+    assert be.begin(1, "e", h, n, False) == h
+    assert st.binds[-1] == dict(write_from=h, defer_rebuild=False) and st.ran == 15 and pp.rebuild_tick() is False
+    be.drop(1)
+    # (5) check_env: lever 4 needs lever 1 + Phase B
+    env_ok = {"DSV41_PONE": "1", "DSV41_ROPE_SHARD": "0", "PONE_WIRE_RESUME": "1", "PONE_STORE_REBUILD_TRACE": "1"}
+    PW.compose_env(env_ok, log=lambda s: None)
+    env_ok["PONE_WIRE_DEFER_REBUILD"] = "1"
+    # (REBUILD_BATCH: composed in Phase B)
+    assert env_ok.get("PONE_STORE_REBUILD_BATCH") == "1" and PW.check_env(env_ok)
+    for drop in ("PONE_STORE_REBUILD_TRACE", "PONE_STORE_REBUILD_BATCH", "PONE_WIRE_RESUME"):
+        with expect_error(ValueError, "PONE_WIRE_DEFER_REBUILD=1 needs"):
+            PW.check_env({**env_ok, drop: "0"})
+
+
 def test_phase_b_composition_and_resume_ok_from_the_store(env, monkeypatch, expect_error):
     """PONE_WIRE_RESUME=1 composes Phase B (store views, store keys, the store's resume switch, switch halos, tail's resumed zone);
     resume_ok also asks the store (both views attached); without PONE_STORE_IDS_DATA the composition is refused"""

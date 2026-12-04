@@ -431,6 +431,15 @@ def check_env(environ=None, layers=None):
         )
     if env.get("PONE_WIRE_RESUME") == "1" and env.get("PONE_STORE_IDS_DATA") != "1":
         bad.append("PONE_WIRE_RESUME=1 (Phase B) needs PONE_STORE_IDS_DATA=1 (the store's trace-ready ids)")
+    if env.get("PONE_WIRE_DEFER_REBUILD", "0") == "1" and not (
+        env.get("PONE_WIRE_RESUME") == "1"
+        and env.get("PONE_STORE_REBUILD_TRACE") == "1"
+        and env.get("PONE_STORE_REBUILD_BATCH") == "1"
+    ):
+        # (store's lever 4: bind(defer_rebuild=True) replays lever 1's captured pieces; the store raises at bind otherwise)
+        bad.append(
+            "PONE_WIRE_DEFER_REBUILD=1 needs PONE_WIRE_RESUME=1 + PONE_STORE_REBUILD_TRACE=1 + PONE_STORE_REBUILD_BATCH=1 (store lever 4 on lever 1)"
+        )
     if env.get("PONE_STORE_CARRY_SRC") == "ring":
         bad.append(
             "PONE_STORE_CARRY_SRC=ring builds programs per cap pattern on the request path, after rel7's captures (F-S10)"
@@ -658,13 +667,18 @@ class PoneBackend:
             sp.update(rid=rid, start=h, total=total, chunks=[], n_chunks=0)
             st0 = {k: v for k, v in getattr(self.store, "stats", {}).items() if str(k).startswith("host_ms_bind")}
         t_b = time.perf_counter()
+        defer = h > 0 and os.environ.get("PONE_WIRE_DEFER_REBUILD", "0") == "1"
         try:
-            self._bind_store(u, h, total, rid)
+            self._bind_store(u, h, total, rid, defer=defer)
         except BaseException:
             self.free_slots.insert(0, slot)
             raise
+        if defer:
+            self.stats["rebuild_deferred"] = self.stats.get("rebuild_deferred", 0) + int(self.rebuild_pending())
         if sp is not None:
             sp["bind_ms"] = round(1e3 * (time.perf_counter() - t_b), 2)
+            if defer:
+                sp["rebuild_deferred"] = self.rebuild_pending()
             st1 = getattr(self.store, "stats", {})
             sp["bind_store"] = {
                 k: round(float(st1.get(k, 0.0)) - float(st0.get(k, 0.0)), 2)
@@ -1099,14 +1113,43 @@ class PoneBackend:
         self.log(f"pone wire: parked user {u} (request {r.rid}) at {r.pos} of {r.total} ({mode})")
         return None
 
-    def _bind_store(self, u, h, total, rid):
+    def _bind_store(self, u, h, total, rid, defer=False):
         """the store's binding of user u's request (store fa884eed7fc): tag = the request id on EVERY bind (its first and each unpark / resume),
-        so its switch halos load only for the same request; a store without tags (Phase A fakes) is bound as before"""
+        so its switch halos load only for the same request; a store without tags (Phase A fakes) is bound as before. ``defer`` (a resume at
+        h > 0 under PONE_WIRE_DEFER_REBUILD=1, store lever 4 36985561a19): the rebuild at h is only planned; rebuild_step enqueues it a piece
+        at a time between D's replays and the store's first chunk() drains what is left"""
         import inspect
 
-        if "tag" in inspect.signature(self.store.bind).parameters:
-            return self.store.bind(u, None, int(h), int(total), True, tag=rid)
-        return self.store.bind(u, None, int(h), int(total), True)
+        params = inspect.signature(self.store.bind).parameters
+        kw = {"tag": rid} if "tag" in params else {}
+        if defer and int(h) > 0 and "defer_rebuild" in params:
+            kw["defer_rebuild"] = True
+        return self.store.bind(u, None, int(h), int(total), True, **kw)
+
+    def rebuild_pending(self):
+        """a deferred rebuild (bind(defer_rebuild=True)) still has pieces to enqueue"""
+        f = getattr(self.store, "rebuild_pending", None)
+        return bool(f()) if f is not None else False
+
+    def rebuild_step(self, k=None):
+        """store lever 4: enqueue up to ``k`` (PONE_WIRE_REBUILD_K, default 2) more pieces of the bound request's deferred rebuild; called
+        between D's decode replays (PPrefill.rebuild_tick). -> True while pieces remain. No-op without a pending rebuild."""
+        if not self.rebuild_pending():
+            return False
+        k = int(os.environ.get("PONE_WIRE_REBUILD_K", "2")) if k is None else int(k)
+        t0 = time.perf_counter()
+        more = bool(self.store.rebuild_step(k))
+        self.stats["rebuild_ticks"] = self.stats.get("rebuild_ticks", 0) + 1
+        dt = 1e3 * (time.perf_counter() - t0)
+        self.stats["host_ms_rebuild_ticks"] = self.stats.get("host_ms_rebuild_ticks", 0.0) + dt
+        b = getattr(self.store, "binding", None)
+        if b is not None:
+            sp = self._sp(b.user)
+            if sp is not None:
+                sp["rebuild_ticks"] = sp.get("rebuild_ticks", 0) + 1
+                if not more:
+                    sp["rebuild_done_in_ticks"] = True
+        return more
 
     def _part_a(self):
         """the layers with a window carry at a chunk end outside the zone (p_apc.part_layers "A", the built ones; every built layer without
@@ -1232,7 +1275,8 @@ class PoneBackend:
             if r.tail_bound and self.tail is not None:
                 self.tail.unbind()
             if self.store.binding is not None and self.store.binding.user == u:
-                self.store.finish()
+                # (store: an aborted request's last chunk is not committed to the views (VIEW_PREFIX) and a deferred rebuild's plan goes)
+                (getattr(self.store, "abort", None) or self.store.finish)()
         finally:
             self.p.runtime.keep_last_out = False
             self._drop_last_out()
@@ -1657,6 +1701,21 @@ def build_backend(m, vision_install=None, log=print):
         kb.warm_rebuild()
         if PV.rebuild_batch_on():  # (the owners of a ratio rebuilt together: every group x piece size)
             kb.warm_rebuild_all()
+        if PV.rebuild_batch_on() and PV.rebuild_trace_on():
+            # (store lever 1 07acaeda25c: the rebuild at bind as replays of captured fixed-shape pieces; captured here, after warm_rebuild_all
+            # and before rel7's first capture; lever 4 (PONE_WIRE_DEFER_REBUILD) replays them a piece at a time between D's replays)
+            def ag_sp(t, out):
+                return PCCL.all_gather(t, 2, SP_AXIS, out=out)
+
+            def ag_tp(t, out):
+                return PCCL.all_gather(t, 2, TP_AXIS, out=out)
+
+            kvc.set_broadcast_out(ag_sp)
+            kvc.warm_rebuild_trace()
+            kb.set_gathers_out(ag_tp, ag_sp)
+            kb.warm_rebuild_trace()
+            mib_kv, mib_k = kvc.trace_bytes_per_chip() / 2**20, kb.trace_bytes_per_chip() / 2**20
+            log(f"pone wire: store rebuild traces captured (lever 1): KV {mib_kv:.1f} MiB, keys {mib_k:.1f} MiB a chip")
         store.attach_key_block(kb)
         if os.environ.get("PONE_STORE_SWITCH_HALO", "0") == "1":
             # (exact user switches: per-user bf16 halos of every carried layer, B x NL x 128 KiB a chip; store's device-test recipe)

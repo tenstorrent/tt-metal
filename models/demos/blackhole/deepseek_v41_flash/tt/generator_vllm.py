@@ -1938,6 +1938,9 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
                 p = self.slots.physical(i)
                 self.spec_has[p] = False
                 self.spec_last[p] = int(out[i, 0]) if out.dim() == 2 and out.dtype in (torch.int32, torch.int64) else -1
+        # pone (store lever 4): a deferred rebuild's next pieces between D's replays (no-op without one)
+        if getattr(self, "pp", None) is not None:
+            self.pp.rebuild_tick()
         return out
 
     def _decode_forward_impl(
