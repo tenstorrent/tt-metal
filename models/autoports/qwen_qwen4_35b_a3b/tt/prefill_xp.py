@@ -157,7 +157,7 @@ class PfCombine:
 
         kd = lambda src, cfg, defs=(): ttnn.KernelDescriptor(  # noqa: E731
             kernel_source=os.path.join(KDIR, src), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=self.crs, compile_time_args=[], runtime_args=rt, defines=list(defs), config=cfg)  # fmt: skip
+            core_ranges=self.crs, compile_time_args=[], runtime_args=rt, defines=list(defs) + [("PFC_CG", str(self.CG))], config=cfg)  # fmt: skip
         dm = lambda p, noc: ttnn.DataMovementConfigDescriptor(processor=p, noc=noc)
         cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
                                           fp32_dest_acc_en=True)  # fmt: skip
