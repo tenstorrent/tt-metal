@@ -492,16 +492,16 @@ def test_matmul(
                 # Packed once and shared, as the eltwise test does: the golden
                 # reads these images and the StimuliConfig writes the same bytes
                 # verbatim, so the two sides cannot drift apart.
+                # One list for both calls, so the pack and the decode cannot
+                # disagree about an operand. heavyweight_golden_applies admits
+                # only matching formats today, but this survives it widening.
+                operand_formats = [formats.input_format, formats.input_format_B]
                 stimuli_A, stimuli_B = generate_golden.pack_stimuli(
-                    [stimuli_A, stimuli_B],
-                    # Named per operand. heavyweight_golden_applies only
-                    # admits matching formats today, so one would do, but
-                    # this stays right if that clause ever widens.
-                    [formats.input_format, formats.input_format_B],
+                    [stimuli_A, stimuli_B], operand_formats
                 )
                 golden_tensor = generate_golden.run(
                     [stimuli_A, stimuli_B],
-                    formats.input_format,
+                    operand_formats,
                     formats.output_format,
                     dest_acc=dest_acc == DestAccumulation.Yes,
                 )
