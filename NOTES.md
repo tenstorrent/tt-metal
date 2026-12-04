@@ -26,11 +26,14 @@ Obligation o488: milestone `fix-landed` due 23:45 PST 12-03 (receipt after the l
     Job exit 0 only when both passed; 6 = the tree's test or the driver failed; 7 = the clock or a signal.
 
 ## Next step
-1. `cat tt-project/t1290/chain1290-fin.results`; read `out/fin/` as above. Expected crc32: v1tm025-fresh-1 and
-   v1tm025-back-1 442beac0, v1t-swapped-1 e771c80c; `old_in_table` and `old_in_evicts` false.
-   A failed job: quote its last 20 log lines and first error line; there is no job left (cap 4).
-2. Rows: `fasth3-cpu python_env/bin/python tt-project/t1290/rows1290.py <label>/<clip> <label>/<clip> ...`.
-3. Land only after job 583 passed: `git switch ttp/t1290-fix-a-transformer-swapped-into-the-h3-pi-land` (must still
-   be origin/ltx-rt + 1), `ttp push --detach`, then `ttp note "landed: ..."`,
-   `ttp obligation receipt o488 ... --milestone fix-landed`, the note to sulphur, `ttp push --own --detach` for the
-   task branch, remove the large .yuv files under /home/smarton/fasth3/data/t1290/out.
+The landing is model-free: `tt-project/t1290/land1290.sh` (detached as `land1290`, log and rc in the run folder of
+run 4697, `tt-project/state/runs/4697/land1290.{log,rc}`) waits for chain1290-fin, reads the gate from job 583's
+records (`land1290.sh gate` prints the verdict) and, only when it is met and origin/ltx-rt is still 68ead95632ea,
+pushes d929be7e91de with `ttp push`, writes the landed note, o488's fix-landed receipt, the note to sulphur,
+`tt-project/t1290/rows-fin.txt` (PSNR/PCC rows) and publishes this branch. `tt-project/t1290/landed.sha` holds the
+landed commit. Its exit codes are in its header; anything but 0 leaves the landing to a model run.
+1. Read `land1290.log`. Exit 0: check `landed.sha` against origin/ltx-rt, read `rows-fin.txt`, write the hand-off
+   (the SW- lines), file o488's final receipt, remove the large .yuv files under /home/smarton/fasth3/data/t1290/out.
+2. Exit 3 (gate not met): quote job 583's last 20 log lines and first error line; there is no job left (cap 4).
+3. Exit 7 (ltx-rt moved): a rebased head had no blx04 run; the user's rule forbids the push without one.
+4. The worktree is on the -land branch from the push until the script switches back; switch back before any commit.
