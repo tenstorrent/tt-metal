@@ -180,13 +180,6 @@ bool was_mpi_finalized() noexcept {
 
 #define MPI_CHECK(call) mpi_check((call), #call)
 
-// Teardown plan P16: a per-call deadline for the collectives that wait on a peer. 0 (the default) keeps the
-// unbounded wait, so a legitimately long or slow-but-arriving collective is left alone; a positive value bounds a
-// collective that hangs because a specific rank never arrived.
-// TODO(teardown P30): with the default 0 here and no --timeout from tt-run, a hung collective never ends and R2
-// holds only when someone opts in. Decide the owner of the default: a non-zero value here sized for the longest
-// legitimate collective, or tt-run setting TT_METAL_OPERATION_TIMEOUT_SECONDS per rank from the job's shape.
-// Row: test_context_py.py / test_context_cpp.py::test_hang_without_any_timeout.
 // The singleton's private Open MPI session directory (see init_env) and the job's world size, kept at file scope so
 // the abort paths (MPIContext::abort, std::terminate) can clean up and decide whether there is anybody to abort for.
 static std::string g_singleton_session_dir;
@@ -376,19 +369,6 @@ static void sweep_stale_singleton_dirs(const std::filesystem::path& base) {
     }
 }
 
-// TODO(teardown, timeout centralisation): read this through rtoptions (get_timeout_duration_for_operations) like
-// dispatch and the topology mapper do, so SetOperationTimeout at runtime reaches the context too; same for the init
-// timeout below (a new rtoptions entry). The env var stays the input.
-static double operation_timeout_seconds() {
-    const char* v = std::getenv("TT_METAL_OPERATION_TIMEOUT_SECONDS");
-    if (v == nullptr || *v == '\0') {
-        return 0.0;
-    }
-    char* end = nullptr;
-    const double s = std::strtod(v, &end);
-    return (end != v && s > 0.0) ? s : 0.0;
-}
-
 // Teardown plan P10: a deadline for MPI_Init itself. MPI_Init is a cross-rank wire-up — a rank blocks in it until
 // every peer also calls MPI_Init — and it is not a DistributedContext collective, so the operation timeout cannot
 // reach it: a peer that never starts (a dead rank, or a start-up skew past any sane bound) would hang the job at
@@ -500,12 +480,44 @@ static std::string failed_peers(MPI_Comm comm) {
 //  - SIGTERM (the job is stopping, see distributed_termination.cpp): the wait throws at once, no clock involved, and
 //    the caller unwinds and closes its devices. A point-to-point request is cancelled; a collective's cannot be
 //    (MPI forbids it) and is left to the process exit.
-//  - TT_METAL_OPERATION_TIMEOUT_SECONDS (P16, off by default): the call cannot finish because a peer is wedged or
-//    gone, and every other rank is still waiting on it, so this rank stops the whole job (the other ranks get
-//    SIGTERM and close) and throws; MPI_Abort when the launcher cannot be asked.
+//  - A caller-supplied deadline: report the rank's failure to its wrapper and throw.
+static void check_wait_interrupted(
+    MPI_Comm comm,
+    const char* what,
+    OperationTimeout timeout,
+    std::chrono::steady_clock::time_point start,
+    MPI_Request* cancellable = nullptr) {
+    const bool stopping = DistributedContext::is_terminating();
+    const bool peer_exited = DistributedContext::peer_exited();
+    if (!stopping && !peer_exited && (!timeout || std::chrono::steady_clock::now() - start < *timeout)) {
+        return;
+    }
+    if (cancellable != nullptr) {
+        MPI_Cancel(cancellable);
+        MPI_Request_free(cancellable);
+    }
+    if (stopping) {
+        int rank = 0;
+        MPI_Comm_rank(comm, &rank);
+        throw std::runtime_error(
+            "[MPIContext] rank " + std::to_string(rank) + ": " + what + " abandoned, the job is stopping");
+    }
+    if (peer_exited) {
+        throw peer_exit_error(comm, what);
+    }
+    const std::string reason =
+        fmt::format("{} did not complete within {} s (a peer is wedged or gone)", what, timeout->count());
+    DistributedContext::fail_rank(1, reason);
+    throw std::runtime_error("[MPIContext] " + reason);
+}
+
 static void wait_or_abort(
-    MPI_Comm comm, MPI_Request& req, const char* what, bool point_to_point = false, MPI_Status* status = nullptr) {
-    const double timeout = operation_timeout_seconds();  // 0: no deadline, the wait is still a poll for the flag below
+    MPI_Comm comm,
+    MPI_Request& req,
+    const char* what,
+    OperationTimeout timeout,
+    bool point_to_point = false,
+    MPI_Status* status = nullptr) {
     const auto start = std::chrono::steady_clock::now();
     int pause_us = 20;
     for (;;) {
@@ -525,35 +537,7 @@ static void wait_or_abort(
         if (rc == MPI_SUCCESS && flag != 0) {  // a failed test may set the flag too: not a completion
             return;
         }
-        if (DistributedContext::is_terminating()) {
-            int rank = 0;
-            MPI_Comm_rank(comm, &rank);
-            if (point_to_point) {
-                MPI_Cancel(&req);
-                MPI_Request_free(&req);
-            }
-            throw std::runtime_error(
-                "[MPIContext] rank " + std::to_string(rank) + ": " + what + " abandoned, the job is stopping");
-        }
-        if (DistributedContext::peer_exited()) {
-            if (point_to_point) {
-                MPI_Cancel(&req);
-                MPI_Request_free(&req);
-            }
-            throw peer_exit_error(comm, what);
-        }
-        const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-        if (timeout > 0.0 && elapsed >= timeout) {
-            if (point_to_point) {
-                MPI_Cancel(&req);
-                MPI_Request_free(&req);
-            }
-            const std::string reason = std::string(what) +
-                                       " did not complete within TT_METAL_OPERATION_TIMEOUT_SECONDS=" +
-                                       std::to_string(static_cast<int>(timeout)) + " s (a peer is wedged or gone)";
-            DistributedContext::fail_rank(1, reason);  // this rank fails; its wrapper ends the job
-            TT_THROW("MPIContext: {} timed out after {} s (a peer did not arrive)", what, timeout);
-        }
+        check_wait_interrupted(comm, what, timeout, start, point_to_point ? &req : nullptr);
         poll_pause(start, pause_us);
     }
 }
@@ -579,9 +563,9 @@ const std::string& MPIDistributedException::error_string() const noexcept { retu
 
 /* -------------------------- MPIRequest ---------------------------------- */
 
-Status MPIRequest::wait() {
+Status MPIRequest::wait(OperationTimeout timeout) {
     MPI_Status status{};
-    wait_or_abort(MPI_COMM_WORLD, req_, "wait", /*point_to_point=*/true, &status);
+    wait_or_abort(MPI_COMM_WORLD, req_, "wait", timeout, /*point_to_point=*/true, &status);
     done_ = true;
 
     int count = 0;
@@ -939,33 +923,33 @@ MPIContext::MPIContext(MPI_Comm comm, MPI_Group group) : comm_(comm), group_(gro
 Rank MPIContext::rank() const { return Rank(rank_); }
 Size MPIContext::size() const { return Size(size_); }
 bool MPIContext::supports_fault_tolerance() const { return OMPI_HAS_ULFM; }
-void MPIContext::barrier() const {
+void MPIContext::barrier(OperationTimeout timeout) const {
     MPI_Request req{};
     MPI_CHECK(MPI_Ibarrier(comm_, &req));
-    wait_or_abort(comm_, req, "barrier");
+    wait_or_abort(comm_, req, "barrier", timeout);
 }
 
 /* ---- point‑to‑point ---------------------------------------------------- */
 
-void MPIContext::send(ttsl::Span<std::byte> buf, Rank dest, Tag tag) const {
+void MPIContext::send(ttsl::Span<std::byte> buf, Rank dest, Tag tag, OperationTimeout timeout) const {
     check_size_fits_int(buf.size());
     MPI_Request req{};
     MPI_CHECK(MPI_Isend(buf.data(), static_cast<int>(buf.size()), MPI_CHAR, *dest, *tag, comm_, &req));
-    wait_or_abort(comm_, req, "send");
+    wait_or_abort(comm_, req, "send", timeout, /*point_to_point=*/true);
 }
 
-void MPIContext::ssend(ttsl::Span<std::byte> buf, Rank dest, Tag tag) const {
+void MPIContext::ssend(ttsl::Span<std::byte> buf, Rank dest, Tag tag, OperationTimeout timeout) const {
     check_size_fits_int(buf.size());
     MPI_Request req{};
     MPI_CHECK(MPI_Issend(buf.data(), static_cast<int>(buf.size()), MPI_CHAR, *dest, *tag, comm_, &req));
-    wait_or_abort(comm_, req, "ssend", /*point_to_point=*/true);
+    wait_or_abort(comm_, req, "ssend", timeout, /*point_to_point=*/true);
 }
 
-void MPIContext::recv(ttsl::Span<std::byte> buf, Rank src, Tag tag) const {
+void MPIContext::recv(ttsl::Span<std::byte> buf, Rank src, Tag tag, OperationTimeout timeout) const {
     check_size_fits_int(buf.size());
     MPI_Request req{};
     MPI_CHECK(MPI_Irecv(buf.data(), static_cast<int>(buf.size()), MPI_CHAR, *src, *tag, comm_, &req));
-    wait_or_abort(comm_, req, "recv");
+    wait_or_abort(comm_, req, "recv", timeout, /*point_to_point=*/true);
 }
 
 RequestPtr MPIContext::isend(ttsl::Span<std::byte> buf, Rank dest, Tag tag) const {
@@ -985,15 +969,19 @@ RequestPtr MPIContext::irecv(ttsl::Span<std::byte> buf, Rank src, Tag tag) const
 
 /* ---- collectives ------------------------------------------------------- */
 
-void MPIContext::broadcast(ttsl::Span<std::byte> buf, Rank root) const {
+void MPIContext::broadcast(ttsl::Span<std::byte> buf, Rank root, OperationTimeout timeout) const {
     check_size_fits_int(buf.size());
     MPI_Request req{};
     MPI_CHECK(MPI_Ibcast(buf.data(), static_cast<int>(buf.size()), MPI_CHAR, *root, comm_, &req));
-    wait_or_abort(comm_, req, "broadcast");
+    wait_or_abort(comm_, req, "broadcast", timeout);
 }
 
 void MPIContext::all_reduce(
-    ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, ReduceOp op, DType dtype) const {
+    ttsl::Span<std::byte> send_buf,
+    ttsl::Span<std::byte> recv_buf,
+    ReduceOp op,
+    DType dtype,
+    OperationTimeout timeout) const {
     check_size_fits_int(send_buf.size());
 
     TT_FATAL(
@@ -1016,11 +1004,16 @@ void MPIContext::all_reduce(
 
     MPI_Request req{};
     MPI_CHECK(MPI_Iallreduce(send_ptr, recv_buf.data(), count, dtype_to_mpi(dtype), reduce_to_mpi(op), comm_, &req));
-    wait_or_abort(comm_, req, "all_reduce");
+    wait_or_abort(comm_, req, "all_reduce", timeout);
 }
 
 void MPIContext::reduce(
-    ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, ReduceOp op, DType dtype, Rank root) const {
+    ttsl::Span<std::byte> send_buf,
+    ttsl::Span<std::byte> recv_buf,
+    ReduceOp op,
+    DType dtype,
+    Rank root,
+    OperationTimeout timeout) const {
     const int elem_sz = static_cast<int>(dtype_size(dtype));
     TT_FATAL(
         send_buf.size() % elem_sz == 0,
@@ -1045,10 +1038,11 @@ void MPIContext::reduce(
     MPI_Request req{};
     MPI_CHECK(
         MPI_Ireduce(send_ptr, recv_buf.data(), count, dtype_to_mpi(dtype), reduce_to_mpi(op), *root, comm_, &req));
-    wait_or_abort(comm_, req, "reduce");
+    wait_or_abort(comm_, req, "reduce", timeout);
 }
 
-void MPIContext::gather(ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, Rank root) const {
+void MPIContext::gather(
+    ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, Rank root, OperationTimeout timeout) const {
     const int send_count = static_cast<int>(send_buf.size());
     check_size_fits_int(send_count);
 
@@ -1062,10 +1056,11 @@ void MPIContext::gather(ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> re
     MPI_Request req{};
     MPI_CHECK(
         MPI_Igather(send_buf.data(), send_count, MPI_CHAR, recv_buf.data(), send_count, MPI_CHAR, *root, comm_, &req));
-    wait_or_abort(comm_, req, "gather");
+    wait_or_abort(comm_, req, "gather", timeout);
 }
 
-void MPIContext::scatter(ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, Rank root) const {
+void MPIContext::scatter(
+    ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, Rank root, OperationTimeout timeout) const {
     const int recv_count = static_cast<int>(recv_buf.size());
     check_size_fits_int(recv_count);
 
@@ -1078,10 +1073,11 @@ void MPIContext::scatter(ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> r
     MPI_Request req{};
     MPI_CHECK(
         MPI_Iscatter(send_buf.data(), recv_count, MPI_CHAR, recv_buf.data(), recv_count, MPI_CHAR, *root, comm_, &req));
-    wait_or_abort(comm_, req, "scatter");
+    wait_or_abort(comm_, req, "scatter", timeout);
 }
 
-void MPIContext::all_gather(ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf) const {
+void MPIContext::all_gather(
+    ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, OperationTimeout timeout) const {
     const int send_count = static_cast<int>(send_buf.size());
     check_size_fits_int(send_count);
 
@@ -1098,10 +1094,11 @@ void MPIContext::all_gather(ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte
 
     MPI_Request req{};
     MPI_CHECK(MPI_Iallgather(send_ptr, send_count, MPI_CHAR, recv_buf.data(), send_count, MPI_CHAR, comm_, &req));
-    wait_or_abort(comm_, req, "all_gather");
+    wait_or_abort(comm_, req, "all_gather", timeout);
 }
 
-void MPIContext::all_to_all(ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf) const {
+void MPIContext::all_to_all(
+    ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, OperationTimeout timeout) const {
     const int world = *size();
 
     TT_FATAL(
@@ -1122,11 +1119,15 @@ void MPIContext::all_to_all(ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte
 
     MPI_Request req{};
     MPI_CHECK(MPI_Ialltoall(send_buf.data(), block, MPI_CHAR, recv_buf.data(), block, MPI_CHAR, comm_, &req));
-    wait_or_abort(comm_, req, "all_to_all");
+    wait_or_abort(comm_, req, "all_to_all", timeout);
 }
 
 void MPIContext::reduce_scatter(
-    ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, ReduceOp op, DType dtype) const {
+    ttsl::Span<std::byte> send_buf,
+    ttsl::Span<std::byte> recv_buf,
+    ReduceOp op,
+    DType dtype,
+    OperationTimeout timeout) const {
     const int world = *size();
     const int elem_sz = static_cast<int>(dtype_size(dtype));
 
@@ -1164,10 +1165,15 @@ void MPIContext::reduce_scatter(
         reduce_to_mpi(op),    // operation (SUM, MAX, …)
         comm_,                // communicator
         &req));
-    wait_or_abort(comm_, req, "reduce_scatter");
+    wait_or_abort(comm_, req, "reduce_scatter", timeout);
 }
 
-void MPIContext::scan(ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, ReduceOp op, DType dtype) const {
+void MPIContext::scan(
+    ttsl::Span<std::byte> send_buf,
+    ttsl::Span<std::byte> recv_buf,
+    ReduceOp op,
+    DType dtype,
+    OperationTimeout timeout) const {
     TT_FATAL(
         send_buf.size() == recv_buf.size(), "scan: send size {} != recv size {}", send_buf.size(), recv_buf.size());
 
@@ -1185,15 +1191,15 @@ void MPIContext::scan(ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv
 
     MPI_Request req{};
     MPI_CHECK(MPI_Iscan(send_ptr, recv_buf.data(), count, dtype_to_mpi(dtype), reduce_to_mpi(op), comm_, &req));
-    wait_or_abort(comm_, req, "scan");
+    wait_or_abort(comm_, req, "scan", timeout);
 }
 /* ---- communicator management ------------------------------------------ */
 
-ContextPtr MPIContext::duplicate() const {
+ContextPtr MPIContext::duplicate(OperationTimeout timeout) const {
     MPI_Comm dup = MPI_COMM_NULL;
     MPI_Request req{};
     MPI_CHECK(MPI_Comm_idup(comm_, &dup, &req));
-    wait_or_abort(comm_, req, "duplicate");
+    wait_or_abort(comm_, req, "duplicate", timeout);
     return std::make_shared<MPIContext>(dup);
 }
 
@@ -1210,10 +1216,18 @@ struct BlockingCallState {
 };
 }  // namespace
 
-static int run_leaveable(MPI_Comm comm, const char* what, const std::function<int(MPI_Comm&)>& call, MPI_Comm& out) {
+static int run_leaveable(
+    MPI_Comm comm,
+    const char* what,
+    OperationTimeout timeout,
+    const std::function<int(MPI_Comm&)>& call,
+    MPI_Comm& out) {
     int thread_level = MPI_THREAD_SINGLE;
     MPI_Query_thread(&thread_level);
     if (thread_level < MPI_THREAD_MULTIPLE) {
+        if (timeout) {
+            TT_THROW("MPIContext: a timeout for {} requires MPI_THREAD_MULTIPLE", what);
+        }
         return call(out);  // no second thread may call MPI: the plain blocking call, as before
     }
     auto state = std::make_shared<BlockingCallState>();
@@ -1221,7 +1235,6 @@ static int run_leaveable(MPI_Comm comm, const char* what, const std::function<in
         state->rc = call(state->out);
         state->done.store(true, std::memory_order_release);
     }).detach();
-    const double timeout = operation_timeout_seconds();
     const auto start = std::chrono::steady_clock::now();
     int pause_us = 20;
     for (;;) {
@@ -1238,28 +1251,12 @@ static int run_leaveable(MPI_Comm comm, const char* what, const std::function<in
                 return state->rc;
             }  // else: the signal is here, leave as a stopped rank (or with the peer's exit) below
         }
-        if (DistributedContext::is_terminating()) {
-            int rank = 0;
-            MPI_Comm_rank(comm, &rank);
-            throw std::runtime_error(
-                "[MPIContext] rank " + std::to_string(rank) + ": " + what + " abandoned, the job is stopping");
-        }
-        if (DistributedContext::peer_exited()) {
-            throw peer_exit_error(comm, what);
-        }
-        const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-        if (timeout > 0.0 && elapsed >= timeout) {
-            const std::string reason = std::string(what) +
-                                       " did not complete within TT_METAL_OPERATION_TIMEOUT_SECONDS=" +
-                                       std::to_string(static_cast<int>(timeout)) + " s (a peer is wedged or gone)";
-            DistributedContext::fail_rank(1, reason);  // this rank fails; its wrapper ends the job
-            TT_THROW("MPIContext: {} timed out after {} s (a peer did not arrive)", what, timeout);
-        }
+        check_wait_interrupted(comm, what, timeout, start);
         poll_pause(start, pause_us);
     }
 }
 
-ContextPtr MPIContext::split(Color color, Key key) const {
+ContextPtr MPIContext::split(Color color, Key key, OperationTimeout timeout) const {
     MPI_Comm split_comm = MPI_COMM_NULL;
     if (*color == SPLIT_COLOR_UNDEFINED) {
         color = Color(MPI_UNDEFINED);
@@ -1269,12 +1266,16 @@ ContextPtr MPIContext::split(Color color, Key key) const {
     const int k = *key;
     mpi_check(
         run_leaveable(
-            comm_, "split", [comm, c, k](MPI_Comm& out) { return MPI_Comm_split(comm, c, k, &out); }, split_comm),
+            comm_,
+            "split",
+            timeout,
+            [comm, c, k](MPI_Comm& out) { return MPI_Comm_split(comm, c, k, &out); },
+            split_comm),
         "MPI_Comm_split");
     return std::make_shared<MPIContext>(split_comm);
 }
 
-ContextPtr MPIContext::create_sub_context(ttsl::Span<int> ranks) const {
+ContextPtr MPIContext::create_sub_context(ttsl::Span<int> ranks, OperationTimeout timeout) const {
     MPI_Group sub_grp = MPI_GROUP_NULL;
     MPI_Comm sub_comm = MPI_COMM_NULL;
 
@@ -1284,6 +1285,7 @@ ContextPtr MPIContext::create_sub_context(ttsl::Span<int> ranks) const {
     if (run_leaveable(
             comm_,
             "create_sub_context",
+            timeout,
             [comm, grp](MPI_Comm& out) { return MPI_Comm_create_group(comm, grp, 0 /*tag*/, &out); },
             sub_comm) != MPI_SUCCESS) {
         // sub_comm is not valid, we are not in the group
@@ -1383,7 +1385,7 @@ bool MPIContext::is_revoked() {
 #endif
 }
 
-std::size_t MPIContext::snoop_incoming_msg_size(Rank source, Tag tag) const {
+std::size_t MPIContext::snoop_incoming_msg_size(Rank source, Tag tag, OperationTimeout timeout) const {
     int size_bytes = 0;
     MPI_Status status;
     // A polled probe, for the same reason as wait_or_abort: a blocking MPI_Probe never returns on a signal.
@@ -1392,10 +1394,7 @@ std::size_t MPIContext::snoop_incoming_msg_size(Rank source, Tag tag) const {
     for (int found = 0; found == 0;) {
         MPI_CHECK(MPI_Iprobe(*source, *tag, comm_, &found, &status));
         if (found == 0) {
-            if (DistributedContext::is_terminating()) {
-                throw std::runtime_error(
-                    "[MPIContext] rank " + std::to_string(rank_) + ": probe abandoned, the job is stopping");
-            }
+            check_wait_interrupted(comm_, "probe", timeout, start);
             poll_pause(start, pause_us);
         }
     }

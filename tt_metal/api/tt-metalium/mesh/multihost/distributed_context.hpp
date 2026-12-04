@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <exception>
 #include <memory>
 #include <optional>
@@ -148,12 +149,15 @@ struct Status {
     int count = 0;
 };
 
+/// Per-call limit for a blocking context operation. std::nullopt waits indefinitely, with signal and peer-exit checks.
+using OperationTimeout = std::optional<std::chrono::duration<double>>;
+
 class Request {
 public:
     virtual ~Request() = default;
 
-    /// Block until the operation completes, then return its Status.
-    [[nodiscard]] virtual Status wait() = 0;
+    /// Wait for completion, a peer exit, SIGTERM, or the supplied timeout, then return the Status on success.
+    [[nodiscard]] virtual Status wait(OperationTimeout timeout = std::nullopt) = 0;
 
     /// Poll for completion. If done, return Status; otherwise return std::nullopt.
     [[nodiscard]] virtual std::optional<Status> test() = 0;
@@ -235,14 +239,17 @@ public:
     [[nodiscard]] virtual Rank local_to_world_rank(SubcontextId subcontext_id, Rank local_rank) const;
 
     //--- Synchronization ----------------------------------------------------
-    virtual void barrier() const = 0;
+    virtual void barrier(OperationTimeout timeout = std::nullopt) const = 0;
 
     //--- Point-to-point (blocking) -----------------------------------------
-    virtual void send(ttsl::Span<std::byte> buffer, Rank dest, Tag tag) const = 0;
+    virtual void send(
+        ttsl::Span<std::byte> buffer, Rank dest, Tag tag, OperationTimeout timeout = std::nullopt) const = 0;
 
-    virtual void ssend(ttsl::Span<std::byte> buffer, Rank dest, Tag tag) const = 0;
+    virtual void ssend(
+        ttsl::Span<std::byte> buffer, Rank dest, Tag tag, OperationTimeout timeout = std::nullopt) const = 0;
 
-    virtual void recv(ttsl::Span<std::byte> buffer, Rank source, Tag tag) const = 0;
+    virtual void recv(
+        ttsl::Span<std::byte> buffer, Rank source, Tag tag, OperationTimeout timeout = std::nullopt) const = 0;
 
     //--- Point-to-point (non-blocking) -------------------------------------
     [[nodiscard]] virtual RequestPtr isend(ttsl::Span<std::byte> buffer, Rank dest, Tag tag) const = 0;
@@ -250,55 +257,92 @@ public:
     [[nodiscard]] virtual RequestPtr irecv(ttsl::Span<std::byte> buffer, Rank source, Tag tag) const = 0;
 
     //--- Collective operations ---------------------------------------------
-    virtual void broadcast(ttsl::Span<std::byte> buffer, Rank root) const = 0;
+    virtual void broadcast(ttsl::Span<std::byte> buffer, Rank root, OperationTimeout timeout = std::nullopt) const = 0;
 
-    virtual void gather(ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, Rank root) const = 0;
+    virtual void gather(
+        ttsl::Span<std::byte> send_buf,
+        ttsl::Span<std::byte> recv_buf,
+        Rank root,
+        OperationTimeout timeout = std::nullopt) const = 0;
 
-    virtual void scatter(ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, Rank root) const = 0;
+    virtual void scatter(
+        ttsl::Span<std::byte> send_buf,
+        ttsl::Span<std::byte> recv_buf,
+        Rank root,
+        OperationTimeout timeout = std::nullopt) const = 0;
 
-    virtual void all_gather(ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf) const = 0;
+    virtual void all_gather(
+        ttsl::Span<std::byte> send_buf,
+        ttsl::Span<std::byte> recv_buf,
+        OperationTimeout timeout = std::nullopt) const = 0;
 
-    virtual void all_to_all(ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf) const = 0;
+    virtual void all_to_all(
+        ttsl::Span<std::byte> send_buf,
+        ttsl::Span<std::byte> recv_buf,
+        OperationTimeout timeout = std::nullopt) const = 0;
 
     /// --- Reduce functions ------------------------------------------------
     virtual void all_reduce(
-        ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, ReduceOp op, DType dtype) const = 0;
+        ttsl::Span<std::byte> send_buf,
+        ttsl::Span<std::byte> recv_buf,
+        ReduceOp op,
+        DType dtype,
+        OperationTimeout timeout = std::nullopt) const = 0;
 
     virtual void reduce(
-        ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, ReduceOp op, DType dtype, Rank root) const = 0;
+        ttsl::Span<std::byte> send_buf,
+        ttsl::Span<std::byte> recv_buf,
+        ReduceOp op,
+        DType dtype,
+        Rank root,
+        OperationTimeout timeout = std::nullopt) const = 0;
 
     virtual void reduce_scatter(
-        ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, ReduceOp op, DType dtype) const = 0;
+        ttsl::Span<std::byte> send_buf,
+        ttsl::Span<std::byte> recv_buf,
+        ReduceOp op,
+        DType dtype,
+        OperationTimeout timeout = std::nullopt) const = 0;
 
     virtual void scan(
-        ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, ReduceOp op, DType dtype) const = 0;
+        ttsl::Span<std::byte> send_buf,
+        ttsl::Span<std::byte> recv_buf,
+        ReduceOp op,
+        DType dtype,
+        OperationTimeout timeout = std::nullopt) const = 0;
 
     // --- Reduce functions with type deduction -------------------------------
     template <class T>
         requires is_supported_dtype_v<T>
-    void all_reduce(ttsl::Span<T> send_buf, ttsl::Span<T> recv_buf, ReduceOp op) const {
-        all_reduce(as_writable_bytes(send_buf), as_writable_bytes(recv_buf), op, dtype_of_v<T>);
+    void all_reduce(
+        ttsl::Span<T> send_buf, ttsl::Span<T> recv_buf, ReduceOp op, OperationTimeout timeout = std::nullopt) const {
+        all_reduce(as_writable_bytes(send_buf), as_writable_bytes(recv_buf), op, dtype_of_v<T>, timeout);
     }
     template <class T>
         requires is_supported_dtype_v<T>
-    void reduce(ttsl::Span<T> send_buf, ttsl::Span<T> recv_buf, ReduceOp op, Rank root) const {
-        reduce(as_writable_bytes(send_buf), as_writable_bytes(recv_buf), op, dtype_of_v<T>, root);
+    void reduce(
+        ttsl::Span<T> send_buf, ttsl::Span<T> recv_buf, ReduceOp op, Rank root, OperationTimeout timeout = std::nullopt)
+        const {
+        reduce(as_writable_bytes(send_buf), as_writable_bytes(recv_buf), op, dtype_of_v<T>, root, timeout);
     }
     template <class T>
         requires is_supported_dtype_v<T>
-    void scan(ttsl::Span<T> send_buf, ttsl::Span<T> recv_buf, ReduceOp op) const {
-        scan(as_writable_bytes(send_buf), as_writable_bytes(recv_buf), op, dtype_of_v<T>);
+    void scan(
+        ttsl::Span<T> send_buf, ttsl::Span<T> recv_buf, ReduceOp op, OperationTimeout timeout = std::nullopt) const {
+        scan(as_writable_bytes(send_buf), as_writable_bytes(recv_buf), op, dtype_of_v<T>, timeout);
     }
     template <class T>
         requires is_supported_dtype_v<T>
-    void reduce_scatter(ttsl::Span<T> send_buf, ttsl::Span<T> recv_buf, ReduceOp op) const {
-        reduce_scatter(as_writable_bytes(send_buf), as_writable_bytes(recv_buf), op, dtype_of_v<T>);
+    void reduce_scatter(
+        ttsl::Span<T> send_buf, ttsl::Span<T> recv_buf, ReduceOp op, OperationTimeout timeout = std::nullopt) const {
+        reduce_scatter(as_writable_bytes(send_buf), as_writable_bytes(recv_buf), op, dtype_of_v<T>, timeout);
     }
 
     //--- Communicator management -------------------------------------------
-    [[nodiscard]] virtual ContextPtr duplicate() const = 0;
-    [[nodiscard]] virtual ContextPtr split(Color color, Key key) const = 0;
-    [[nodiscard]] virtual ContextPtr create_sub_context(ttsl::Span<int> ranks) const = 0;
+    [[nodiscard]] virtual ContextPtr duplicate(OperationTimeout timeout = std::nullopt) const = 0;
+    [[nodiscard]] virtual ContextPtr split(Color color, Key key, OperationTimeout timeout = std::nullopt) const = 0;
+    [[nodiscard]] virtual ContextPtr create_sub_context(
+        ttsl::Span<int> ranks, OperationTimeout timeout = std::nullopt) const = 0;
     virtual void translate_ranks_to_other_ctx(
         ttsl::Span<int> ranks, const ContextPtr& other_ctx, ttsl::Span<int> translated_ranks) const = 0;
     //--- Error handling -----------------------------------------------------
@@ -309,7 +353,8 @@ public:
 
     //--- Message snooping -----------------------------------------------
     // Probe for an incoming message from 'source' with 'tag'. Return the size of the message in bytes
-    virtual std::size_t snoop_incoming_msg_size(Rank source, Tag tag) const = 0;
+    virtual std::size_t snoop_incoming_msg_size(
+        Rank source, Tag tag, OperationTimeout timeout = std::nullopt) const = 0;
 
     virtual ~DistributedContext() = default;
 

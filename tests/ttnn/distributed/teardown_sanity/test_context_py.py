@@ -123,24 +123,22 @@ def test_use_before_init():
 
 def test_barrier_timeout():
     """P16, the per-collective timeout: rank 1 never joins the barrier, so rank 0 would wait forever. With
-    TT_METAL_OPERATION_TIMEOUT_SECONDS set, the barrier gives up at the deadline and tears the whole job down (both
+    a four-second timeout argument, the barrier gives up at the deadline and tears the whole job down (both
     ranks end, nothing left), rather than one rank raising while the peer keeps waiting. Ends well before the hang
     deadline, which proves the operation timeout fired, not the harness kill."""
-    r = run_case(
-        "barrier_skip", {"PROBE_COLL": "barrier_skip", "TT_METAL_OPERATION_TIMEOUT_SECONDS": "4"}, DEADLINE_END
-    )
+    r = run_case("barrier_skip", {"PROBE_COLL": "barrier_skip", "PROBE_OPERATION_TIMEOUT_S": "4"}, DEADLINE_END)
     ended(r)
-    nonzero(r)
+    rc_contains(r, 0, "barrier did not complete within 4 s")
+    stopped_by(r, 0, "barrier did not complete within 4 s", 1)
     clean(r)
 
 
 def test_send_timeout():
-    """P16 on send: a send nobody receives gives up at TT_METAL_OPERATION_TIMEOUT_SECONDS and the job is torn down."""
-    r = run_case(
-        "send_no_recv", {"PROBE_COLL": "send_no_recv", "TT_METAL_OPERATION_TIMEOUT_SECONDS": "4"}, DEADLINE_END
-    )
+    """P16 on send: a send nobody receives gives up at its per-call timeout and the job is torn down."""
+    r = run_case("send_no_recv", {"PROBE_COLL": "send_no_recv", "PROBE_OPERATION_TIMEOUT_S": "4"}, DEADLINE_END)
     ended(r)
-    nonzero(r)
+    rc_contains(r, 1, "send did not complete within 4 s")
+    stopped_by(r, 1, "send did not complete within 4 s", 1)
     clean(r)
 
 
@@ -255,22 +253,22 @@ def test_allgather_timeout():
     not a local raise that leaves the peers waiting."""
     r = run_case(
         "allgather_missing_peer",
-        {"PROBE_COLL": "allgather_skip", "TT_METAL_OPERATION_TIMEOUT_SECONDS": "4"},
+        {"PROBE_COLL": "allgather_skip", "PROBE_OPERATION_TIMEOUT_S": "4"},
         DEADLINE_END,
     )
     ended(r)
-    nonzero(r)
+    rc_contains(r, 0, "all_gather did not complete within 4 s")
+    stopped_by(r, 0, "all_gather did not complete within 4 s", 1)
     clean(r)
 
 
 def test_recv_timeout():
     """P16 on recv: rank 0 waits in recv for a peer that never sends; the per-call timeout cancels it at the deadline
     and tears the job down."""
-    r = run_case(
-        "recv_without_send", {"PROBE_COLL": "recv_no_send", "TT_METAL_OPERATION_TIMEOUT_SECONDS": "4"}, DEADLINE_END
-    )
+    r = run_case("recv_without_send", {"PROBE_COLL": "recv_no_send", "PROBE_OPERATION_TIMEOUT_S": "4"}, DEADLINE_END)
     ended(r)
-    nonzero(r)
+    rc_contains(r, 0, "recv did not complete within 4 s")
+    stopped_by(r, 0, "recv did not complete within 4 s", 1)
     clean(r)
 
 
@@ -280,7 +278,7 @@ def test_slow_collective_ok():
     would tear this down, so this gate guards against that."""
     r = run_case(
         "slow_collective_ok",
-        {"PROBE_COLL": "barrier_slow", "PROBE_SLOW_S": "2", "TT_METAL_OPERATION_TIMEOUT_SECONDS": "5"},
+        {"PROBE_COLL": "barrier_slow", "PROBE_SLOW_S": "2", "PROBE_OPERATION_TIMEOUT_S": "5"},
         DEADLINE_END,
     )
     ended(r)
@@ -476,10 +474,10 @@ def test_early_exit0_hangs_peer():
     rank 0's barrier expires and aborts the job, which releases rank 1's fence too. The fence itself is not bounded:
     a rank cannot tell a peer that is still working (compiling kernels, dumping a profile) from one that is stuck,
     and bounding it aborted real jobs whose ranks finish at different times (the streaming profiler torus test).
-    Without a timeout both wait forever (P30, test_hang_without_any_timeout)."""
+    With the default unbounded wait, the job needs an external stop."""
     r = run_case(
         "exit0_after_open",
-        {"PROBE_SCENARIO": "exit0", "PROBE_PHASE": "after_open", "TT_METAL_OPERATION_TIMEOUT_SECONDS": "4"},
+        {"PROBE_SCENARIO": "exit0", "PROBE_PHASE": "after_open", "PROBE_OPERATION_TIMEOUT_S": "4"},
         DEADLINE_HANG,
     )
     ended(r)
@@ -562,16 +560,16 @@ def test_stuck_rank_is_forced(how):
     clean(r)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="P30: with no timeout set anywhere a hung collective never ends; policy: a default for TT_METAL_OPERATION_TIMEOUT_SECONDS, or tt-run setting it per rank",
-)
-def test_hang_without_any_timeout():
-    """Rank 1 skips the barrier and nobody set a timeout: not the operation timeout, not PRRTE's --timeout. R2 says
-    the job ends by itself; today both defaults are off, so it does not."""
-    assert not os.environ.get("TT_METAL_OPERATION_TIMEOUT_SECONDS"), "this row needs the operation timeout unset"
-    r = run_case("hang_no_timeout", {"PROBE_COLL": "barrier_skip"}, DEADLINE_HANG)
+def test_default_wait_ignores_operation_timeout_env():
+    """A barrier with no timeout argument waits for a late peer despite the Metal runtime timeout."""
+    r = run_case(
+        "py_barrier_no_timeout",
+        {"PROBE_COLL": "barrier_slow", "PROBE_SLOW_S": "2", "TT_METAL_OPERATION_TIMEOUT_SECONDS": "0.2"},
+        DEADLINE_END,
+    )
     ended(r)
+    assert r.exit == 0, str(r)
+    rank_saw(r, 0, "coll_barrier_rc=SUCCESS")
     clean(r)
 
 
@@ -660,13 +658,20 @@ def test_peer_exit_notify_survivors_recover():
     on the shrunken world; it exits 0. Nothing is stopped or forced."""
     r = run_case(
         "py_peer_exit_recover",
-        {"PROBE_SCENARIO": "exit1", "PROBE_PHASE": "after_open", "PROBE_COLL": "recover", "PROBE_ON_ERROR": "continue"},
+        {
+            "PROBE_SCENARIO": "exit1",
+            "PROBE_PHASE": "after_open",
+            "PROBE_COLL": "recover",
+            "PROBE_ON_ERROR": "continue",
+            "PROBE_OPERATION_TIMEOUT_S": "5",
+        },
         DEADLINE_END,
         cmd=legacy_cmd(ttrun_extra=("--on-peer-exit", "notify")),
     )
     ended(r)
     assert "the job goes on" in r.log, r.log[-3000:]
     rc_contains(r, 0, "PeerExitError")
+    assert "did not complete within 5 s" not in r.log, r.log[-3000:]
     rank_saw(r, 0, "recover_size=1 rank=0")
     rank_saw(r, 0, "coll_barrier_after_shrink_rc=SUCCESS")
     reached(r, 0, "main_exit")

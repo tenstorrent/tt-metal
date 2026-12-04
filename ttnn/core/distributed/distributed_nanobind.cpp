@@ -1339,23 +1339,31 @@ void py_module(nb::module_& mod) {
                 >>> size_int = int(size)
         )doc");
 
+    const auto operation_timeout = [](std::optional<double> seconds) -> OperationTimeout {
+        if (seconds) {
+            return std::chrono::duration<double>(*seconds);
+        }
+        return std::nullopt;
+    };
+
     // Synchronize all processes
     mod.def(
         "barrier",
-        []() {
+        [operation_timeout](std::optional<double> timeout_seconds) {
             if (!DistributedContext::is_initialized()) {
                 throw std::runtime_error("Distributed context not initialized. Call init_distributed_context() first.");
             }
             nb::gil_scoped_release release;
-            DistributedContext::get_current_world()->barrier();
+            DistributedContext::get_current_world()->barrier(operation_timeout(timeout_seconds));
         },
+        nb::arg("timeout_seconds") = nb::none(),
         R"doc(
             Synchronize all processes.
 
-            This function blocks until all processes have reached this point.
+            Pass timeout_seconds to bound the wait. The default (None) waits indefinitely.
 
             Raises:
-                RuntimeError: If the distributed context has not been initialized.
+                RuntimeError: If the context is uninitialized, the job is stopping, or the deadline expires.
 
             Example:
                 >>> import ttnn
@@ -1367,7 +1375,7 @@ void py_module(nb::module_& mod) {
     // Allgather a single int from every rank; returns list[int] of length num_ranks.
     mod.def(
         "allgather_int",
-        [](int value) -> std::vector<int> {
+        [operation_timeout](int value, std::optional<double> timeout_seconds) -> std::vector<int> {
             if (!DistributedContext::is_initialized()) {
                 throw std::runtime_error("Distributed context not initialized. Call init_distributed_context() first.");
             }
@@ -1377,15 +1385,17 @@ void py_module(nb::module_& mod) {
             ctx->all_gather(
                 ttsl::Span<std::byte>(reinterpret_cast<std::byte*>(&value), sizeof(int)),
                 ttsl::Span<std::byte>(
-                    reinterpret_cast<std::byte*>(recv_buf.data()), static_cast<std::size_t>(num_ranks) * sizeof(int)));
+                    reinterpret_cast<std::byte*>(recv_buf.data()), static_cast<std::size_t>(num_ranks) * sizeof(int)),
+                operation_timeout(timeout_seconds));
             return recv_buf;
         },
         nb::arg("value"),
+        nb::arg("timeout_seconds") = nb::none(),
         R"doc(
             Allgather a single integer value from all processes.
 
             Returns a list of length ``num_ranks`` where element ``i`` is the value
-            contributed by rank ``i``.
+            contributed by rank ``i``. Pass timeout_seconds to bound the wait.
 
             Raises:
                 RuntimeError: If the distributed context has not been initialized.
@@ -1394,7 +1404,7 @@ void py_module(nb::module_& mod) {
     // Blocking point-to-point: send raw bytes to dest rank.
     mod.def(
         "send_bytes",
-        [](const nb::bytes& data, int dest, int tag) {
+        [operation_timeout](const nb::bytes& data, int dest, int tag, std::optional<double> timeout_seconds) {
             if (!DistributedContext::is_initialized()) {
                 throw std::runtime_error("Distributed context not initialized. Call init_distributed_context() first.");
             }
@@ -1404,12 +1414,13 @@ void py_module(nb::module_& mod) {
             const auto size = data.size();
             {
                 nb::gil_scoped_release release;
-                ctx->send(ttsl::Span<std::byte>(ptr, size), Rank(dest), Tag(tag));
+                ctx->send(ttsl::Span<std::byte>(ptr, size), Rank(dest), Tag(tag), operation_timeout(timeout_seconds));
             }
         },
         nb::arg("data"),
         nb::arg("dest"),
         nb::arg("tag") = 0,
+        nb::arg("timeout_seconds") = nb::none(),
         R"doc(
             Blocking MPI send of raw bytes to rank ``dest``.
 
@@ -1417,6 +1428,7 @@ void py_module(nb::module_& mod) {
                 data (bytes): The bytes to send.
                 dest (int): Destination rank.
                 tag (int): Message tag (default 0).
+                timeout_seconds (float, optional): Maximum wait in seconds (default None).
 
             Raises:
                 RuntimeError: If the distributed context has not been initialized.
@@ -1424,25 +1436,26 @@ void py_module(nb::module_& mod) {
 
     mod.def(
         "split",
-        [](int color, int key) -> int {
+        [operation_timeout](int color, int key, std::optional<double> timeout_seconds) -> int {
             if (!DistributedContext::is_initialized()) {
                 throw std::runtime_error("Distributed context not initialized. Call init_distributed_context() first.");
             }
             const auto& ctx = DistributedContext::get_current_world();
             nb::gil_scoped_release release;
-            return *ctx->split(Color(color), Key(key))->size();
+            return *ctx->split(Color(color), Key(key), operation_timeout(timeout_seconds))->size();
         },
         nb::arg("color"),
         nb::arg("key"),
+        nb::arg("timeout_seconds") = nb::none(),
         R"doc(
             Split the world into sub-contexts by ``color`` (a blocking collective: every rank must call it) and
-            return the size of the sub-context this rank joined. The sub-context is discarded.
+            return the size of the sub-context this rank joined. Pass timeout_seconds to bound the wait.
         )doc");
 
     // Blocking point-to-point: receive ``size`` bytes from source rank; returns bytes.
     mod.def(
         "recv_bytes",
-        [](std::size_t size, int source, int tag) -> nb::bytes {
+        [operation_timeout](std::size_t size, int source, int tag, std::optional<double> timeout_seconds) -> nb::bytes {
             if (!DistributedContext::is_initialized()) {
                 throw std::runtime_error("Distributed context not initialized. Call init_distributed_context() first.");
             }
@@ -1453,13 +1466,15 @@ void py_module(nb::module_& mod) {
                 ctx->recv(
                     ttsl::Span<std::byte>(reinterpret_cast<std::byte*>(buf.data()), buf.size()),
                     Rank(source),
-                    Tag(tag));
+                    Tag(tag),
+                    operation_timeout(timeout_seconds));
             }
             return nb::bytes(buf.data(), buf.size());
         },
         nb::arg("size"),
         nb::arg("source"),
         nb::arg("tag") = 0,
+        nb::arg("timeout_seconds") = nb::none(),
         R"doc(
             Blocking MPI receive of ``size`` bytes from rank ``source``; returns the bytes.
 
@@ -1467,6 +1482,7 @@ void py_module(nb::module_& mod) {
                 size (int): Number of bytes to receive.
                 source (int): Source rank.
                 tag (int): Message tag (default 0).
+                timeout_seconds (float, optional): Maximum wait in seconds (default None).
 
             Returns:
                 bytes: The received data.

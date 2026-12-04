@@ -44,23 +44,25 @@ def test_clean():
 
 
 @pytest.mark.parametrize(
-    "coll, victim",
-    [("barrier_slow", 0), ("recv_no_send", 1), ("split_slow", 0)],
+    "coll, victim, waiting_rank",
+    [("barrier_slow", 0, 1), ("recv_no_send", 1, 0), ("split_slow", 0, 1)],
     ids=["in_barrier", "in_recv", "in_split"],
 )
-def test_sigterm_in_a_wait(coll, victim):
-    """SIGTERM lands on rank 1 while it waits inside a collective (a barrier its peer joins late, a receive nobody
-    sends, a communicator split its peer joins late): the C handler sets the flag, the polled wait throws, the
-    uncaught exception reaches std::terminate, which leaves through teardown(SIGTERM) with 143. Its wrapper saw no
-    stop, so it reports "exited with code 143" and stops the job; rank 0 tears down on the stop."""
-    env = {"PROBE_COLL": coll, "PROBE_VICTIM": str(victim), "PROBE_SLOW_S": "8"}
+def test_sigterm_in_a_wait(coll, victim, waiting_rank):
+    """SIGTERM interrupts a pending barrier, receive, or split before its per-call deadline."""
     r = run_case(
-        f"cpp_sigterm_{coll}", env, DEADLINE_END, rank_signal=(1, signal.SIGTERM, 1.5), signal_on_marker="coll_ready"
+        f"cpp_sigterm_{coll}",
+        {"PROBE_COLL": coll, "PROBE_VICTIM": str(victim), "PROBE_SLOW_S": "8", "PROBE_OPERATION_TIMEOUT_S": "5"},
+        DEADLINE_END,
+        rank_signal=(waiting_rank, signal.SIGTERM, 1.5),
+        signal_on_marker="coll_ready",
     )
+    fault_delivered(r)
     ended(r)
-    stopped_by(r, 1, "exited with code 143", 143)
-    tore_down(r, ranks=(1,), reason="SIGTERM")
-    tore_down(r, ranks=(0,), reason="SIGTERM")
+    stopped_by(r, waiting_rank, "exited with code 143", 143)
+    tore_down(r, ranks=(waiting_rank, 1 - waiting_rank), reason="SIGTERM")
+    rc_contains(r, waiting_rank, "abandoned, the job is stopping")
+    assert "did not complete within 5 s" not in r.log, r.log[-3000:]
     clean(r)
 
 
@@ -242,13 +244,20 @@ def test_peer_exit_notify_survivors_recover():
     world; it exits 0. The job goes on, nothing is stopped or forced."""
     r = run_case(
         "cpp_peer_exit_recover",
-        {"PROBE_SCENARIO": "exit1", "PROBE_PHASE": "after_open", "PROBE_COLL": "recover", "PROBE_ON_ERROR": "continue"},
+        {
+            "PROBE_SCENARIO": "exit1",
+            "PROBE_PHASE": "after_open",
+            "PROBE_COLL": "recover",
+            "PROBE_ON_ERROR": "continue",
+            "PROBE_OPERATION_TIMEOUT_S": "5",
+        },
         DEADLINE_END,
         cmd=legacy_cmd(ttrun_extra=("--on-peer-exit", "notify")),
     )
     ended(r)
     assert "the job goes on" in r.log, r.log[-3000:]
     rc_contains(r, 0, "PeerExitError")
+    assert "did not complete within 5 s" not in r.log, r.log[-3000:]
     rank_saw(r, 0, "recover_size=1 rank=0")
     rank_saw(r, 0, "coll_barrier_after_shrink_rc=SUCCESS")
     reached(r, 0, "main_exit")
@@ -279,15 +288,28 @@ def test_exit0_with_peer_in_own_code_is_forced_at_the_clock():
 
 
 @pytest.mark.parametrize(
-    "coll, what", [("barrier_skip", "barrier"), ("recv_no_send", "recv"), ("allgather_skip", "all_gather")]
+    "coll, what, waiting_rank",
+    [
+        ("barrier_skip", "barrier", 0),
+        ("send_no_recv", "send", 1),
+        ("recv_no_send", "recv", 0),
+        ("irecv_no_send", "wait", 0),
+        ("allgather_skip", "all_gather", 0),
+        ("split_slow", "split", 0),
+    ],
 )
-def test_operation_timeout_fails_the_rank(coll, what):
-    """Rank 1 never joins; TT_METAL_OPERATION_TIMEOUT_SECONDS=4: rank 0's wait gives up, the rank fails on its own
-    ("did not complete within ... 4 s") and leaves through teardown; the job stops with 1 naming rank 0."""
-    r = run_case(f"cpp_timeout_{coll}", {"PROBE_COLL": coll, "TT_METAL_OPERATION_TIMEOUT_SECONDS": "4"}, DEADLINE_END)
+def test_operation_timeout_fails_the_rank(coll, what, waiting_rank):
+    """An explicit four-second timeout raises at the pending call and reports the failing rank."""
+    r = run_case(
+        f"cpp_timeout_{coll}",
+        {"PROBE_COLL": coll, "PROBE_OPERATION_TIMEOUT_S": "4", "PROBE_SLOW_S": "8"},
+        DEADLINE_END,
+    )
     ended(r)
-    stopped_by(r, 0, f"{what} did not complete within TT_METAL_OPERATION_TIMEOUT_SECONDS=4 s", 1)
-    tore_down(r, ranks=(0,), reason="did not complete within")
+    reason = f"{what} did not complete within 4 s"
+    rc_contains(r, waiting_rank, reason)
+    stopped_by(r, waiting_rank, reason, 1)
+    tore_down(r, ranks=(waiting_rank,), reason=reason)
     clean(r)
 
 
@@ -295,7 +317,7 @@ def test_slow_collective_is_not_a_timeout():
     """Rank 1 joins the barrier 2 s late under a 5 s timeout: nothing fails, exit 0."""
     r = run_case(
         "cpp_slow_collective_ok",
-        {"PROBE_COLL": "barrier_slow", "PROBE_SLOW_S": "2", "TT_METAL_OPERATION_TIMEOUT_SECONDS": "5"},
+        {"PROBE_COLL": "barrier_slow", "PROBE_SLOW_S": "2", "PROBE_OPERATION_TIMEOUT_S": "5"},
         DEADLINE_END,
     )
     ended(r)
@@ -303,16 +325,17 @@ def test_slow_collective_is_not_a_timeout():
     clean(r)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="P30: with no timeout set anywhere a hung collective never ends; policy: a default for "
-    "TT_METAL_OPERATION_TIMEOUT_SECONDS in the context, or tt-run setting it per rank",
-)
-def test_hang_without_any_timeout():
-    """Rank 1 skips the barrier and no clock is set: rank 0 waits until the row's deadline (the policy row)."""
-    r = run_case("cpp_hang_no_timeout", {"PROBE_COLL": "barrier_skip"}, DEADLINE_HANG)
+def test_default_wait_ignores_operation_timeout_env():
+    """A barrier with no timeout argument waits for a late peer despite the Metal runtime timeout."""
+    r = run_case(
+        "cpp_barrier_no_timeout",
+        {"PROBE_COLL": "barrier_slow", "PROBE_SLOW_S": "2", "TT_METAL_OPERATION_TIMEOUT_SECONDS": "0.2"},
+        DEADLINE_END,
+    )
     ended(r)
+    assert r.exit == 0, str(r)
+    rank_saw(r, 0, "coll_barrier_rc=SUCCESS")
+    clean(r)
 
 
 def test_init_timeout_ends_a_late_rank():
@@ -334,7 +357,7 @@ def test_early_exit0_peer_times_out():
     0's barrier gives up and fails the rank; the job ends 1 naming rank 0."""
     r = run_case(
         "cpp_exit0_early",
-        {"PROBE_SCENARIO": "exit0", "PROBE_PHASE": "after_open", "TT_METAL_OPERATION_TIMEOUT_SECONDS": "4"},
+        {"PROBE_SCENARIO": "exit0", "PROBE_PHASE": "after_open", "PROBE_OPERATION_TIMEOUT_S": "4"},
         DEADLINE_END,
     )
     ended(r)

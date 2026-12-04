@@ -24,7 +24,7 @@ wrapper. Under tt-run a second Ctrl-C forces the job at once.
 ## What a rank does (`distributed_termination.cpp`, `mpi_distributed_context.cpp`)
 
 - When it fails (`DistributedContext::fail_rank`, called by `std::terminate`, `on_exit` with a non-zero status, a wait
-  past `TT_METAL_OPERATION_TIMEOUT_SECONDS`, and from Python by a mesh close with an exception in flight or the
+  past its per-call deadline, and from Python by a mesh close with an exception in flight or the
   excepthook) it marks itself terminating and writes one `failed <code> <reason>` line to its wrapper
   (`TT_RUN_RANK_FD`); every later wait throws. The wrapper prints the `[rank R] <reason> (on HOST, pid P); stopping
   the job (exit CODE)` line tt-run reads, and sends the SIGTERM.
@@ -48,6 +48,11 @@ wrapper. Under tt-run a second Ctrl-C forces the job at once.
 - Every MPI wait is polled (`MPI_I*` + `MPI_Test`, a 0.2 ms spin then sleeps up to 1 ms) and throws on the flag, so a
   rank inside a collective leaves it at once. `split` and `create_sub_context`, which have no non-blocking form, run on a
   helper thread and are polled the same way.
+- A blocking context operation accepts an optional timeout. For example, C++ callers can use
+  `ctx.barrier(std::chrono::seconds{5})` and Python callers can use `ttnn.distributed_context_barrier(timeout_seconds=5)`.
+  Omitting the argument waits indefinitely. While a call is pending, SIGTERM and peer exit take precedence over the
+  deadline. On expiry, the call reports a rank failure and throws. The Metal runtime's
+  `TT_METAL_OPERATION_TIMEOUT_SECONDS` does not set a context deadline.
 - On the launcher's SIGTERM the rank exits 143 (`leave_job`), without `MPI_Finalize`. A SIGTERM that did not come
   through the wrapper (`kill`, `scancel` of one task) is reported as this rank's failure first, so the wrapper stops the
   job for it. A rank that exits 0 finalizes normally and starts nothing.

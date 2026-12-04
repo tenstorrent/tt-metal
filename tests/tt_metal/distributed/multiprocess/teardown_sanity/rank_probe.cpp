@@ -175,7 +175,10 @@ void timed(const std::string& label, const std::function<void()>& fn) {
 
 void collectives(const DistributedContext& ctx) {
     const int rank = g_rank;
-    auto barrier = [&] { ctx.barrier(); };
+    const std::string seconds = env("PROBE_OPERATION_TIMEOUT_S", "");
+    const OperationTimeout timeout =
+        seconds.empty() ? OperationTimeout{} : std::chrono::duration<double>(std::stod(seconds));
+    auto barrier = [&] { ctx.barrier(timeout); };
     if (SCENARIO == "ignore_sigterm" && is_victim()) {
         mark("stuck: sleeping 600 s with SIGTERM ignored");
         sleep_s(600);
@@ -184,8 +187,8 @@ void collectives(const DistributedContext& ctx) {
         timed("coll_barrier", barrier);
     } else if (COLL == "barrier_skip") {
         if (is_victim()) {
-            mark("coll_skip: victim skips the barrier, sleeps 3 s");
-            sleep_s(3);
+            mark("coll_skip: victim skips the barrier, sleeps 10 s");
+            sleep_s(10);
         } else {
             timed("coll_barrier", barrier);
         }
@@ -211,23 +214,28 @@ void collectives(const DistributedContext& ctx) {
             sleep_s(0.5);
             std::vector<std::byte> buf(16);
             timed("coll_recv_16B_from_" + std::to_string(VICTIM), [&] {
-                ctx.recv(ttsl::Span<std::byte>(buf.data(), buf.size()), Rank{VICTIM}, Tag{7});
+                ctx.recv(ttsl::Span<std::byte>(buf.data(), buf.size()), Rank{VICTIM}, Tag{7}, timeout);
             });
         }
     } else if (COLL == "send_no_recv") {
         if (is_victim()) {
             std::vector<std::byte> buf(1000000, std::byte{'x'});
             timed("coll_send_1MB_to_0", [&] {
-                ctx.send(ttsl::Span<std::byte>(buf.data(), buf.size()), Rank{0}, Tag{7});
+                ctx.send(ttsl::Span<std::byte>(buf.data(), buf.size()), Rank{0}, Tag{7}, timeout);
             });
         } else {
-            timed("coll_barrier", barrier);
+            timed("coll_barrier", [&] { ctx.barrier(); });
         }
-    } else if (COLL == "recv_no_send") {
+    } else if (COLL == "recv_no_send" || COLL == "irecv_no_send") {
         if (rank == 0) {
             std::vector<std::byte> buf(16);
             timed("coll_recv_16B_from_" + std::to_string(VICTIM), [&] {
-                ctx.recv(ttsl::Span<std::byte>(buf.data(), buf.size()), Rank{VICTIM}, Tag{7});
+                const auto bytes = ttsl::Span<std::byte>(buf.data(), buf.size());
+                if (COLL == "irecv_no_send") {
+                    (void)ctx.irecv(bytes, Rank{VICTIM}, Tag{7})->wait(timeout);
+                } else {
+                    ctx.recv(bytes, Rank{VICTIM}, Tag{7}, timeout);
+                }
             });
         } else if (is_victim()) {
             mark("coll_recv_no_send: victim never sends, waits 10 s, goes to close");
@@ -243,7 +251,8 @@ void collectives(const DistributedContext& ctx) {
             timed("coll_allgather_int", [&] {
                 ctx.all_gather(
                     ttsl::Span<std::byte>(reinterpret_cast<std::byte*>(&mine), sizeof mine),
-                    ttsl::Span<std::byte>(reinterpret_cast<std::byte*>(all.data()), all.size() * sizeof(int)));
+                    ttsl::Span<std::byte>(reinterpret_cast<std::byte*>(all.data()), all.size() * sizeof(int)),
+                    timeout);
             });
         }
     } else if (COLL == "recover") {
@@ -271,7 +280,7 @@ void collectives(const DistributedContext& ctx) {
             mark("coll_slow: victim joins the split " + std::to_string(slow) + " s late");
             sleep_s(slow);
         }
-        timed("coll_split", [&] { (void)ctx.split(Color{0}, Key{rank}); });
+        timed("coll_split", [&] { (void)ctx.split(Color{0}, Key{rank}, timeout); });
     }
 }
 }  // namespace

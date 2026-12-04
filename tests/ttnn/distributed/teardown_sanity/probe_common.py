@@ -241,6 +241,12 @@ def run(mesh: bool) -> None:
     # The fault and the collectives run inside try/finally so the mesh is closed on every way out, the failing rank's
     # included and a SIGTERM's: ttnn turns SIGTERM into SystemExit (P28), and the finally is what a real rank program's
     # `with` block does.
+    timeout_seconds = env("PROBE_OPERATION_TIMEOUT_S", "")
+    timeout = float(timeout_seconds) if timeout_seconds else None
+
+    def barrier():
+        ttnn.distributed_context_barrier(timeout_seconds=timeout)
+
     try:
         maybe_fault("after_open")
         _touch("coll_ready")  # past open; the parent can now signal while the ranks enter the deadlocking collective
@@ -248,16 +254,19 @@ def run(mesh: bool) -> None:
             mark("stuck: sleeping 600 s with SIGTERM ignored")
             time.sleep(600)
         if COLL == "barrier":
-            timed("coll_barrier", ttnn.distributed_context_barrier)
+            timed("coll_barrier", barrier)
         elif COLL == "barrier_skip":
             if is_victim():
-                mark("coll_skip: victim skips the barrier, sleeps 3 s")
-                time.sleep(3)
+                mark("coll_skip: victim skips the barrier, sleeps 10 s")
+                time.sleep(10)
             else:
-                timed("coll_barrier", ttnn.distributed_context_barrier)
+                timed("coll_barrier", barrier)
         elif COLL == "send_no_recv":
             if is_victim():
-                timed("coll_send_1MB_to_0", lambda: ttnn.distributed_context_send_bytes(b"x" * 1_000_000, 0, 7))
+                timed(
+                    "coll_send_1MB_to_0",
+                    lambda: ttnn.distributed_context_send_bytes(b"x" * 1_000_000, 0, 7, timeout_seconds=timeout),
+                )
             else:
                 timed("coll_barrier", ttnn.distributed_context_barrier)
         elif COLL == "recv_dead_peer":
@@ -266,14 +275,17 @@ def run(mesh: bool) -> None:
                 os.kill(os.getpid(), signal.SIGKILL)
             elif RANK == 0:
                 time.sleep(0.5)
-                timed(f"coll_recv_16B_from_{VICTIM}", lambda: ttnn.distributed_context_recv_bytes(16, VICTIM, 7))
+                timed(
+                    f"coll_recv_16B_from_{VICTIM}",
+                    lambda: ttnn.distributed_context_recv_bytes(16, VICTIM, 7, timeout_seconds=timeout),
+                )
         elif COLL == "barrier_dead_peer":
             if is_victim():
                 mark("victim acting: sigkill before the peers' barrier")
                 os.kill(os.getpid(), signal.SIGKILL)
             else:
                 time.sleep(0.5)
-                timed("coll_barrier", ttnn.distributed_context_barrier)
+                timed("coll_barrier", barrier)
         elif COLL == "recv_bad_rank":
             if RANK == 0:
                 timed("coll_recv_8B_from_rank5_nonexistent", lambda: ttnn.distributed_context_recv_bytes(8, 5, 7))
@@ -283,7 +295,7 @@ def run(mesh: bool) -> None:
             if RANK == 0:
                 timed("coll_recv_8B_from_rank5_nonexistent", lambda: ttnn.distributed_context_recv_bytes(8, 5, 7))
             else:
-                timed("coll_barrier", ttnn.distributed_context_barrier)
+                timed("coll_barrier", barrier)
         elif COLL == "split_peer_raises":
             # the victim raises while every other rank is inside a communicator split (MPI_Comm_split, a blocking
             # collective with no non-blocking form): the split must still be left on the stop
@@ -291,29 +303,34 @@ def run(mesh: bool) -> None:
                 time.sleep(1)
                 mark("victim acting: raise while the peers are in split")
                 raise RuntimeError("injected failure while the peers are in split")
-            timed("coll_split", lambda: ttnn.distributed_context_split(0, RANK))
+            timed("coll_split", lambda: ttnn.distributed_context_split(0, RANK, timeout_seconds=timeout))
         elif COLL == "allgather_skip":
             if is_victim():
                 mark("coll_skip: victim skips the all_gather, sleeps 30 s")
                 time.sleep(30)
             else:
-                timed("coll_allgather_int", lambda: ttnn.distributed_context_allgather_int(RANK))
+                timed(
+                    "coll_allgather_int", lambda: ttnn.distributed_context_allgather_int(RANK, timeout_seconds=timeout)
+                )
         elif COLL == "barrier_slow":
             if is_victim():
                 slow = float(env("PROBE_SLOW_S", "4"))
                 mark(f"coll_slow: victim joins the barrier {slow} s late (a legitimately slow peer, not a hang)")
                 time.sleep(slow)
-            timed("coll_barrier", ttnn.distributed_context_barrier)
+            timed("coll_barrier", barrier)
         elif COLL == "recv_no_send":
             if RANK == 0:
-                timed(f"coll_recv_16B_from_{VICTIM}", lambda: ttnn.distributed_context_recv_bytes(16, VICTIM, 7))
+                timed(
+                    f"coll_recv_16B_from_{VICTIM}",
+                    lambda: ttnn.distributed_context_recv_bytes(16, VICTIM, 7, timeout_seconds=timeout),
+                )
             elif is_victim():
                 mark("coll_recv_no_send: victim never sends, goes to close")
         elif COLL == "recover":
             # the survivors of a peer's exit in notify mode: the barrier raises PeerExitError, the survivors shrink
             # the world to themselves (revoke_and_shrink, a collective) and the next barrier works on it
             if not is_victim():
-                timed("coll_barrier", ttnn.distributed_context_barrier)
+                timed("coll_barrier", barrier)
                 timed("coll_revoke_and_shrink", ttnn.distributed_context_revoke_and_shrink)
                 mark(
                     f"recover_size={int(ttnn.distributed_context_get_size())} rank={int(ttnn.distributed_context_get_rank())}"
