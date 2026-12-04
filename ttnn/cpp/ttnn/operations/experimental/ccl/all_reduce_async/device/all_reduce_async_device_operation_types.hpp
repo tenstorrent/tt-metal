@@ -71,8 +71,8 @@ struct AllReduceAsyncParams {
         one_shot(one_shot) {}
 
     // Add attributes method for reflection
-    // This lists every field. The program-cache key uses attribute_names below, which leaves out the semaphore on
-    // purpose.
+    // This lists every field except mesh_device. The program-cache key uses attribute_names below, which leaves out
+    // the semaphore on purpose.
     auto attributes() const {
         using ttsl::reflection::Attribute;
         constexpr std::size_t kNumAttributes = 12;
