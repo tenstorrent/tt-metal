@@ -1442,6 +1442,34 @@ def test_deferred_rebuild_steps_between_decode_replays(env, monkeypatch, expect_
             PW.check_env({**env_ok, drop: "0"})
 
 
+def test_gated_compositions_flip_with_one_line(env, monkeypatch):
+    """c3: PONE_STORE_REBUILD_SEL composed ON in Phase B; the device-gated items (PW.GATES: store lever 1's REBUILD_TRACE, DSV41_PONE_TRACE_B)
+    stay off until their line flips; flipped, REBUILD_TRACE joins Phase B only and trace B composes its flags in perf-trace's order; an
+    explicit environment value wins either way"""
+    base = {"DSV41_PONE": "1", "DSV41_ROPE_SHARD": "0", "PONE_WIRE_RESUME": "1"}
+    e = dict(base)
+    PW.compose_env(e, log=lambda s: None)
+    assert e["PONE_STORE_REBUILD_SEL"] == "1" and "PONE_STORE_REBUILD_TRACE" not in e
+    assert "DSV41_PONE_TRACE_B" not in e and "PONE_P_TRACE_B" not in e and "PONE_TAIL_TRACE" not in e
+    assert PW.check_env(e)
+    monkeypatch.setitem(PW.GATES, "PONE_STORE_REBUILD_TRACE", True)
+    monkeypatch.setitem(PW.GATES, "DSV41_PONE_TRACE_B", True)
+    e = dict(base)
+    PW.compose_env(e, log=lambda s: None)
+    assert (e["PONE_STORE_REBUILD_TRACE"], e["DSV41_PONE_TRACE_B"]) == ("1", "1")
+    names = [n for n, _, _ in PW.composed_flags(e)]
+    tb = ["PONE_P_TRACE_B", "PONE_P_TRACE_ZONE_IX", "PONE_P_TRACE_END_MASK", "PONE_P_TRACE_RING_CARRY", "PONE_TAIL_TRACE"]
+    assert [n for n in names if n in tb] == tb  # (perf-trace's order, state/pone_trace_to_wire.md 02:30Z)
+    assert names.index("PONE_STORE_REBUILD_TRACE") > names.index("PONE_STORE_REBUILD_BATCH")  # (lever 1 needs REBUILD_BATCH)
+    assert PW.check_env(dict(e, PONE_WIRE_DEFER_REBUILD="1"))  # (lever 4 is allowed once lever 1 is composed)
+    a = {"DSV41_PONE": "1", "DSV41_ROPE_SHARD": "0"}  # (Phase A: no rebuild at bind, so no REBUILD_SEL / REBUILD_TRACE)
+    PW.compose_env(a, log=lambda s: None)
+    assert "PONE_STORE_REBUILD_TRACE" not in a and "PONE_STORE_REBUILD_SEL" not in a and a["DSV41_PONE_TRACE_B"] == "1"
+    x = dict(base, PONE_STORE_REBUILD_TRACE="0", DSV41_PONE_TRACE_B="0")  # (explicit off wins over a flipped gate)
+    PW.compose_env(x, log=lambda s: None)
+    assert x["PONE_STORE_REBUILD_TRACE"] == "0" and "PONE_P_TRACE_B" not in x
+
+
 def test_phase_b_composition_and_resume_ok_from_the_store(env, monkeypatch, expect_error):
     """PONE_WIRE_RESUME=1 composes Phase B (store views, store keys, the store's resume switch, switch halos, tail's resumed zone);
     resume_ok also asks the store (both views attached); without PONE_STORE_IDS_DATA the composition is refused"""

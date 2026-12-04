@@ -61,6 +61,21 @@ def enabled():
     return os.environ.get("DSV41_PONE", "0") == "1"
 
 
+# Device-gated compositions (c3, coordinator 12-04): each item is composed ON by flipping its ONE line here once its device check passes; an
+# explicit value in the environment always wins. Order of the composed rows stays flag-driven (composed_flags).
+GATES = {
+    "PONE_STORE_REBUILD_TRACE": False,  # (store lever 1: ON after store's g1_rebuild_trace exactness on .45)
+    "DSV41_PONE_TRACE_B": False,  # (trace B: ON after perf-trace's tb1 rerun (partial-zone rings) + tail's cl_ab2)
+}
+
+
+def gate_on(name, environ=None) -> bool:
+    """a device-gated item: the environment's explicit value, else its GATES line"""
+    env = os.environ if environ is None else environ
+    v = env.get(name)
+    return (v == "1") if v is not None else bool(GATES.get(name, False))
+
+
 def composed_flags(environ=None):
     """[(name, value, why)] the flags DSV41_PONE=1 turns on (Phase A). Values that depend on other settings are resolved here."""
     env = os.environ if environ is None else environ
@@ -196,6 +211,11 @@ def composed_flags(environ=None):
                 "Phase B: the views' rebuild at a bind at h packed into shared pieces (store 626c0ca78fa / eecd176d709, g1_rbatch1: KV 12.91 -> 2.62 ms host at h 6144)",
             ),
             (
+                "PONE_STORE_REBUILD_SEL",
+                "1",
+                "Phase B: rebuild_all's sel tables precomputed at warm (store c464f390d36; [M .45] 512k bind 319 -> 166 ms; exact by construction)",
+            ),
+            (
                 "PONE_STORE_SWITCH_HALO",
                 "1",
                 "Phase B: exact user switches, per-user bf16 switch halos (store g1_switch4)",
@@ -231,7 +251,16 @@ def composed_flags(environ=None):
                 "traced == eager, 0 mismatches; g4b_b8_44g [M .44]: the eager 2nd piece cost 314 ms of host enqueue)",
             ),
         ]
-    if env.get("DSV41_PONE_TRACE_B", "0") == "1":
+        if gate_on("PONE_STORE_REBUILD_TRACE", env):
+            out.append(
+                (
+                    "PONE_STORE_REBUILD_TRACE",
+                    "1",
+                    "Phase B (gated): the rebuild at bind replays captured fixed-shape pieces (store lever 1 07acaeda25c; boot captures in build_backend)",
+                )
+            )
+    if gate_on("DSV41_PONE_TRACE_B", env):
+        out.append(("DSV41_PONE_TRACE_B", "1", "trace B (gated): the zone / final chunks replay too (the rows below)"))
         # trace B (perf-trace audit_trace §13-15 + tail): the zone / final chunks replay too; DEFAULT OFF until the composition's device checks
         # (perf-trace tb1 / tb2; tail t_ab / c_ab passed). The order is perf-trace's (state/pone_trace_to_wire.md 02:30Z).
         out += [
