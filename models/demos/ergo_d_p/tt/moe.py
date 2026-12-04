@@ -9,11 +9,12 @@ selection only, top-8, the selected scores normalized and scaled by ``sqrt(8)``;
 all of it with ``n_groups=1`` and sentinel-marks the pad rows of a chunk. Dispatch, combine and the weighted
 reduce are the DeepSeek expert-parallel modules GPT-OSS prefill composes (EP=32, 8 experts per chip, one
 dispatch group per mesh column). All local experts run in one ``unified_routed_expert_moe`` launch, bounded by
-each expert's real token count on device: its ReLU-GLU activation ``relu(gate) * up`` with the up weights passed
-as the gate weights is ``relu(x @ up)^2``. Each expert's output RMSNorm then runs in place on its real rows, all
-local experts in one ``routed_expert_rms_norm`` launch; it has to sit between the expert and the weighted sum, so it
-cannot fold into the down projection.
+each expert's real token count on device: its ungated ReLU^2 activation reads only the up and down weights and
+computes ``relu(x @ up)^2``, with no gate projection. Each expert's output RMSNorm then runs in place on its real rows,
+all local experts in one ``routed_expert_rms_norm`` launch; it has to sit between the expert and the weighted sum, so
+it cannot fold into the down projection.
 """
+
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tt.mla.utils import rotated_chip_real_token_counts
@@ -252,12 +253,12 @@ class ErgoMoE:
             offsets,
             counts,
             self.global_expert_idx,
-            self.up,
+            [],
             self.up,
             self.down,
             max_dispatched_tokens_per_expert=self.max_tokens,
             compute_kernel_config=self.expert_compute,
-            activation=ttnn.RoutedExpertActivation.ReluGlu,
+            activation=ttnn.RoutedExpertActivation.ReluSquared,
         )
         return ttnn.experimental.deepseek_prefill.routed_expert_rms_norm(
             out,
