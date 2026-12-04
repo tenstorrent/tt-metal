@@ -12,6 +12,7 @@
 
 #include "fabric/fabric_edm_packet_header.hpp"
 #include "fabric/hw/inc/yukon/router_types.hpp"
+#include "fabric/hw/inc/yukon/address_patcher.hpp"
 
 namespace tt::tt_fabric {
 namespace {
@@ -113,6 +114,64 @@ TEST(RouterTypes, StatusBlockAndStatusEnum) {
     EXPECT_EQ(static_cast<uint32_t>(yukon::RouterStatus::Ok), 0u);
     EXPECT_EQ(static_cast<uint32_t>(yukon::RouterStatus::ScatterTooManyChunks), 5u);
     EXPECT_EQ(sizeof(yukon::ErrorStatusBlock), 16u);
+}
+
+// Test-local cluster policy: cluster = column group (noc_x / 4).
+uint8_t TestClusterOfNoc(uint8_t noc_x, uint8_t /*noc_y*/) { return noc_x / 4; }
+uint8_t BadClusterOfNoc(uint8_t /*noc_x*/, uint8_t /*noc_y*/) { return yukon::kMaxClustersPerModule; }
+
+yukon::AddressTable MakeTable() {
+    yukon::AddressTable t{};
+    for (uint32_t m = 0; m < yukon::kMaxModules; m++) {
+        for (uint32_t c = 0; c < yukon::kMaxClustersPerModule; c++) {
+            t.base[m][c] = (uint64_t(m + 1) << 40) | (uint64_t(c + 1) << 32);
+        }
+    }
+    t.atomics_offset = 0x1000'0000ull;
+    t.valid_module_mask = 0b0000'1111;
+    return t;
+}
+
+TEST(AddressPatcher, DestUsesClusterBase) {
+    const auto t = MakeTable();
+    uint64_t out = 0;
+    // noc_x=5 -> cluster 1; module 2.
+    ASSERT_TRUE(yukon::translate(t, TestClusterOfNoc, 2, 5, 3, 0x1234, false, out));
+    EXPECT_EQ(out, t.base[2][1] + yukon::core_offset(5, 3) + 0x1234);
+    EXPECT_EQ(yukon::core_offset(5, 3), ((uint64_t(3) << 8) | 5) * (4ull << 20));
+}
+
+TEST(AddressPatcher, AtomicAddsOffset) {
+    const auto t = MakeTable();
+    uint64_t w = 0, a = 0;
+    ASSERT_TRUE(yukon::translate(t, TestClusterOfNoc, 1, 9, 2, 0x40, false, w));
+    ASSERT_TRUE(yukon::translate(t, TestClusterOfNoc, 1, 9, 2, 0x40, true, a));
+    EXPECT_EQ(a - w, t.atomics_offset);
+}
+
+TEST(AddressPatcher, InvalidModuleRejected) {
+    const auto t = MakeTable();
+    uint64_t out = 0xDEAD;
+    EXPECT_FALSE(yukon::translate(t, TestClusterOfNoc, 4, 1, 1, 0, false, out));
+    EXPECT_FALSE(yukon::translate(t, TestClusterOfNoc, 200, 1, 1, 0, false, out));
+    EXPECT_EQ(out, 0xDEADu);
+}
+
+TEST(AddressPatcher, OutOfRangeClusterRejected) {
+    const auto t = MakeTable();
+    uint64_t out = 0xDEAD;
+    EXPECT_FALSE(yukon::translate(t, BadClusterOfNoc, 0, 1, 1, 0, false, out));
+    EXPECT_EQ(out, 0xDEADu);
+}
+
+TEST(AddressPatcher, SrcUsesLocalModule) {
+    const auto t = MakeTable();
+    const uint8_t local = 3;
+    uint64_t src = 0, dst = 0;
+    ASSERT_TRUE(yukon::translate(t, TestClusterOfNoc, local, 1, 1, 0x80, false, src));
+    ASSERT_TRUE(yukon::translate(t, TestClusterOfNoc, 0, 1, 1, 0x80, false, dst));
+    EXPECT_EQ(src, t.base[local][0] + yukon::core_offset(1, 1) + 0x80);
+    EXPECT_NE(src, dst);
 }
 
 }  // namespace
