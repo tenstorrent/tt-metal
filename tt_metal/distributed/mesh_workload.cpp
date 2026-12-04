@@ -1225,23 +1225,16 @@ void compile(distributed::MeshDevice& mesh_device, distributed::MeshWorkload& wo
     }
     // Slow dispatch launches each program on its own (slow_dispatch::LaunchProgramAsync), compiling and laying it out
     // on the first device it runs on and reusing that on the others. Do the same on the first local device.
-    std::vector<std::pair<IDevice*, Program*>> local_programs;
     for (auto& [device_range, program] : workload.get_programs()) {
         for (const auto& coord : device_range) {
             if (mesh_device.is_local(coord)) {
-                local_programs.emplace_back(mesh_device.impl().get_device(coord), &program);
+                mesh_device.enqueue_to_thread_pool(
+                    [device = mesh_device.impl().get_device(coord), program = &program]() {
+                        slow_dispatch::PrepareProgram(*device, *program);
+                    });
                 break;
             }
         }
-    }
-    if (local_programs.size() == 1) {
-        slow_dispatch::PrepareProgram(*local_programs.front().first, *local_programs.front().second);
-        return;
-    }
-    // In parallel, as the launch compiles them (SDMeshCommandQueue::enqueue_mesh_workload): a heterogeneous workload
-    // has a program per device, and compiling them one after another leaves most of the host idle.
-    for (const auto& [device, program] : local_programs) {
-        mesh_device.enqueue_to_thread_pool([device, program]() { slow_dispatch::PrepareProgram(*device, *program); });
     }
     mesh_device.wait_for_thread_pool();
 }
