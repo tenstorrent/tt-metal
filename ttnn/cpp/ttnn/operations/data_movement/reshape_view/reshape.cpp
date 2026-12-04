@@ -354,20 +354,13 @@ ttnn::Tensor PerformView(
     // Only view-style callers (ttnn.view and ttnn.reshape's view paths) ask for this: reshape_tiled's 3D view must
     // keep the tight padded shape it asks for, since the reshape program it feeds assumes tight tiles.
     const auto& input_logical_shape = tensor.logical_shape();
-    if (keep_input_tiles && tensor.layout() == ttnn::TILE_LAYOUT && input_logical_shape.rank() >= 2 &&
-        logical_shape[-1] == input_logical_shape[-1] && logical_shape[-2] == input_logical_shape[-2]) {
+    if (keep_input_tiles && detail::is_padded_past_next_tile(tensor) && logical_shape[-1] == input_logical_shape[-1] &&
+        logical_shape[-2] == input_logical_shape[-2]) {
         const auto& input_padded_shape = tensor.padded_shape();
-        const auto& tile = tensor.tensor_spec().tile();
-        const auto round_up = [](uint32_t value, uint32_t multiple) {
-            return (value + multiple - 1) / multiple * multiple;
-        };
-        if (input_padded_shape[-2] != round_up(input_logical_shape[-2], tile.get_height()) ||
-            input_padded_shape[-1] != round_up(input_logical_shape[-1], tile.get_width())) {
-            ttsl::SmallVector<uint32_t> view_padded_shape(logical_shape.cbegin(), logical_shape.cend());
-            view_padded_shape[view_padded_shape.size() - 2] = input_padded_shape[-2];
-            view_padded_shape[view_padded_shape.size() - 1] = input_padded_shape[-1];
-            return ttnn::experimental::view(tensor, logical_shape, ttnn::Shape(view_padded_shape));
-        }
+        ttsl::SmallVector<uint32_t> view_padded_shape(logical_shape.cbegin(), logical_shape.cend());
+        view_padded_shape[view_padded_shape.size() - 2] = input_padded_shape[-2];
+        view_padded_shape[view_padded_shape.size() - 1] = input_padded_shape[-1];
+        return ttnn::experimental::view(tensor, logical_shape, ttnn::Shape(view_padded_shape));
     }
     if (tensor.layout() == ttnn::TILE_LAYOUT &&
         (logical_shape[-1] % tile_first_dim != 0 || logical_shape[-2] % tile_second_dim != 0)) {
@@ -790,6 +783,29 @@ ttnn::Tensor reshape_dispatch(
                 tensor.layout() == ttnn::TILE_LAYOUT);
         }
         return ttnn::to_memory_config(interleaved_result, output_mem_config);
+    }
+
+    // A TILE tensor padded past the next tile multiple holds padding between the values of consecutive slices. A view
+    // reads it in place only when the last two dims don't change (PerformView keeps the input's tiles then), and the
+    // reshape programs read tight tiles, so any other reshape first copies the input into tight tiles.
+    if ((shape_last_dim != tensor_shape_last_dim || shape_second_last_dim != tensor_shape_second_last_dim) &&
+        is_padded_past_next_tile(tensor)) {
+        const auto tight_tensor = ttnn::to_layout(
+            ttnn::to_layout(tensor, ttnn::ROW_MAJOR_LAYOUT, std::nullopt, std::nullopt, sub_core_grid),
+            ttnn::TILE_LAYOUT,
+            tensor.dtype(),
+            std::nullopt,
+            sub_core_grid);
+        return reshape_dispatch(
+            tight_tensor,
+            logical_input_shape,
+            padded_input_shape,
+            memory_config,
+            pad_value,
+            reshape_map_mode,
+            sub_core_grid,
+            skip_padding_fill,
+            impl);
     }
 
     // A metadata-only view keeps the input's buffer, so it only needs matching sharded-ness and

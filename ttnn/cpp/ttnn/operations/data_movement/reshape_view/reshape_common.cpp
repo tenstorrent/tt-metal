@@ -8,6 +8,7 @@
 #include <algorithm>
 
 #include <tt_stl/assert.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include "tt_stl/small_vector.hpp"
 
 namespace ttnn::operations::data_movement::detail {
@@ -62,6 +63,17 @@ tt::tt_metal::Shape infer_dims_for_reshape(const ttnn::Tensor& tensor, ttsl::Spa
     }
 
     return tt::tt_metal::Shape(std::move(new_shape));
+}
+
+bool is_padded_past_next_tile(const ttnn::Tensor& tensor) {
+    const auto& logical_shape = tensor.logical_shape();
+    if (tensor.layout() != ttnn::TILE_LAYOUT || logical_shape.rank() < 2) {
+        return false;
+    }
+    const auto& padded_shape = tensor.padded_shape();
+    const auto& tile = tensor.tensor_spec().tile();
+    return padded_shape[-2] != tt::round_up(logical_shape[-2], tile.get_height()) ||
+           padded_shape[-1] != tt::round_up(logical_shape[-1], tile.get_width());
 }
 
 }  // namespace ttnn::operations::data_movement::detail
