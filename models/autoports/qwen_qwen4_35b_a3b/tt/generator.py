@@ -173,7 +173,7 @@ class Qwen4Generator:
         self.ple = self.ds.ple_handle.ple
         t2 = time.time()
         xp = None
-        if os.environ.get("QWEN4_PREFILL_XP_FROM_DECODE", "0") == "1":  # prefill experts = the decode bank tensors
+        if os.environ.get("QWEN4_PREFILL_XP_FROM_DECODE", "1") == "1":  # prefill experts = the decode bank tensors
             xp = {}
             for L, h in self.ds.handles.items():
                 it = h.weights.man["items"]["moe_xp"]

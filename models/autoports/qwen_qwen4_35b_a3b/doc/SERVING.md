@@ -367,6 +367,6 @@ rows (0.54 at 32 slots) + reserve 1.5 + prefill-only weights (9.0 with its own v
 decode expert banks, `QWEN4_PREFILL_XP_FROM_DECODE=1`). KV + GDN blocks: 10.88 KB per token.
 | prefill experts | slots | KV pool tokens | max context of one request |
 |---|---|---|---|
-| own copy (now) | 1 / 32 | 405,504 / 358,400 | 405K / 358K (1M does not fit) |
-| shared with decode | 1 / 32 | 1,186,816 / 1,138,688 | 1,048,576 fits; batch at 1M context: 1 |
+| own copy (QWEN4_PREFILL_XP_FROM_DECODE=0) | 1 / 32 | 405,504 / 358,400 | 405K / 358K (1M does not fit) |
+| shared with decode (default; pf8 verified) | 1 / 32 | 1,186,816 / 1,138,688 | 1,048,576 fits; batch at 1M context: 1 |
 Batch cap at long context = pool / context (e.g. 32K context: 34 users with own experts, 34+ -> 32 with shared).
