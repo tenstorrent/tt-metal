@@ -208,3 +208,6 @@ clip (LCM small pass, Euler full pass) is not rendered: it would need a code cha
 - Run 4685 (light wake, 19:57 PST 12-03): probe says ex4 20 of 20, ex2 8 of 8, the pair 11 of 12 scored; lists ended 2
   of 3. Open: `v1te-ex4s-10-f8-2p-s42` (scoring on blx04 since about 19:46 PST, a pair clip takes about 38-41 min there).
   Progress mark sent; next mark epoch 1796363163 (21:46 PST). Wait: `vbwait1280.sh 1796363163`. Steps 2-4 above unchanged.
+- Run 4689 (light wake, 20:23 PST 12-03): the probe without an argument exits 0: ex4 20 of 20, ex2 8 of 8, the pair 12 of
+  12 scored; lists ended 3 of 3. The wait is over. Handed off `waiting`, retry_after_s 0, wake_tier standard: the next
+  run does steps 2-4 above (tables, pages, the pair's VBench row, the final hand-off). Nothing else changed.
