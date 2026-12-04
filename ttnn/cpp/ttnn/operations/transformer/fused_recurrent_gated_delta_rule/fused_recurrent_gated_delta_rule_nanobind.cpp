@@ -93,9 +93,13 @@ void bind_fused_recurrent_gated_delta_rule(nb::module_& mod) {
         nb::arg("grid_size"),
         nb::arg("num_tokens") = 1,
         nb::arg("program_config") = nb::none(),
-        R"doc(The geometry ttnn.transformer.fused_recurrent_gated_delta_rule uses for a call of these shapes on a
-        compute grid of `grid_size` (device.compute_with_storage_grid_size()), with the program config's rules
-        checked. Host only: no device is touched.
+        R"doc(How ttnn.transformer.fused_recurrent_gated_delta_rule places a call of these shapes on a compute grid
+        of `grid_size` (device.compute_with_storage_grid_size()), with the program config's rules checked. Host
+        only: no device is touched.
+
+        This is the placement alone; the op has more limits. It runs a call only when units_per_core is 1 in the
+        result (this build runs one unit per core) and T is at most 32. When output_tensor shares q's or k's buffer
+        it runs whole heads, which is num_slices=1 here.
 
         Keyword Args:
             batch_size (int): B.
