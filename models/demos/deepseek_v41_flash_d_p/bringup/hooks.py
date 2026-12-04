@@ -1147,7 +1147,8 @@ def batch_call_settings(env=None) -> tuple:
     # moe_block_v2_adapter._own_rows, read per MoE call, refreshed like POS_DYNAMIC; one block serves both values);
     # PACKED_GLUE_BATCH (GP.2: index_keys.batched / packed_glued._glued_write, read per call, refreshed like POS_DYNAMIC);
     # PACKED_SNAPSHOT_SEND (SN.1: tt/snapshot_send.mode, read per snapshot send, refreshed like POS_DYNAMIC);
-    # PACKED_REGION_PREP (RS.1: tt/gather_hide.Hide / tt/owned_gather, read per chunk / send, refreshed likewise)
+    # PACKED_REGION_PREP (RS.1: tt/gather_hide.Hide / tt/owned_gather, read per chunk / send, refreshed likewise);
+    # GATHER_ENGINE_HOST (GE.2: tt/single_gather.py, read per single chunk, refreshed likewise)
     return (
         "PREFILL_END",
         "PACKED",
@@ -1175,6 +1176,7 @@ def batch_call_settings(env=None) -> tuple:
         "PACKED_GLUE_BATCH",
         "PACKED_SNAPSHOT_SEND",
         "PACKED_REGION_PREP",
+        "GATHER_ENGINE_HOST",
     ) + (() if skip == "replay128" else ("DECODER_SKIP",))
 
 
@@ -1199,6 +1201,7 @@ def batch_call_apply(model) -> None:
         _settings.snap["PACKED_GLUE_BATCH"] = _settings._read("PACKED_GLUE_BATCH")  # GP.2: likewise
         _settings.snap["PACKED_SNAPSHOT_SEND"] = _settings._read("PACKED_SNAPSHOT_SEND")  # SN.1: likewise
         _settings.snap["PACKED_REGION_PREP"] = _settings._read("PACKED_REGION_PREP")  # RS.1: likewise
+        _settings.snap["GATHER_ENGINE_HOST"] = _settings._read("GATHER_ENGINE_HOST")  # GE.2: likewise
     # (CU.1: the WA.3 / QB.1 held-model copy uploads, woa_ensure / wqb_ensure, went with WOA_BANK=off and
     # WQB_BANK_COPIES=both)
     want = _settings.get("DECODER_SKIP")

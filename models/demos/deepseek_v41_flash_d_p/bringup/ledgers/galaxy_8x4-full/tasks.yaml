@@ -3583,6 +3583,42 @@ tasks:
       Switch in tt/settings.py, today''s behaviour the default until accepted, read per call (hooks batch_call_settings / batch_call_apply). Iterate on the resident runner; run only the tests you add and
       the model-level checks. Walls are noisy: judge by the device profile and by many alternated walls (ABBA) where the change is host-side. Report results/GE.2_report.md: before / after per packing and
       position, steady and resumed, the device time of the changed step, the A/B.'
+- id: EG.1
+  title: 'OWNER 2026-12-04: the gather engine as one mesh program (DS41-225 pattern, as mhc_post feed and the MoE head): host cost now, design, and whether a cheap engine pays at shorter histories (investigation;
+    report)'
+  step: perf
+  role: fix
+  precheck: false
+  device: true
+  ab_mode: none
+  deps:
+  - GE.2
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/EG.1_report.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/tests/perf
+  gate:
+    cmd: scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/selftest/test_fork_scope.py
+    metrics: {}
+  brief:
+    prior_work: 'results/GE.2_report.md (What is left: 32 per-chip engine programs, launch 0.118 ms vs one-program signal 0.043; 7 regions + 3 drains); known_issues DS41-225 (mhc_post feed 336 -> 110 us
+      host a call as one program: chip id from routing_l1_info_t::my_device_id, a common-arg table of peers / links / channels, the channel patched before build_from_args; mhc_post_feed_common.hpp); ttnn/ttnn/bringup/ds41/moe_block
+      (moe_head README: one program for the mesh; CHANGELOG); GE.1 (the engine below 393,216: host cost too high); GS.1; results/PF.1_report.md, GP.1, KT.1, RS.1 (the packed path at short histories is host-bound,
+      the regions cost on the 11 x 10 sub-device)'
+    details: 'OWNER 2026-12-04: the gather engine (tt/gather_engine.py, ttnn.bringup.ds41.gather_engine) is built as 32 per-chip programs with 9 cores of runtime args each; its launch costs 0.118 ms vs
+      a one-program signal''s 0.043, ~2.4 ms host a chunk at 1M on the single path. This bring-up already made fabric ops chip-independent (DS41-225 mhc_post feed; the MoE head and tail). INVESTIGATE (report,
+      probes under tests/perf fine, no model or kernel change): (1) the engine''s per-chip differences and how each becomes chip-independent (routing-table chip id, common-arg tables), which kernels change
+      (engine_home / engine_port), effort in agent hours from the comparable DS41-225 / MoE work; (2) the expected host cost a chunk after the change, per call kind; (3) THE BIG QUESTION: with a cheap engine,
+      does it pay where it is off today: the single path below 917,504 and the packed path below 393,216 (GE.1: host cost too high), possibly replacing gather-hide regions there (GP.1 / RS.1: regions cost
+      on the 11 x 10 sub-device, the early layers are host-bound; PK.2 exposure 0.5-1.8 ms a chunk). Measure on the resident runner what you can (engine on vs off at 131k / 262k / 524k, single and 4x2k
+      / 8x1k, the device-side gain and today''s host cost) and estimate the rest. (4) SURVEY the other ds41 fabric ops for the same pattern (OWNER 2026-12-04: other places where we could leverage this idea):
+      every op whose program is built per mesh coordinate or whose per-chip runtime args make the programs differ - candidates from a grep: chunk_program (the owned sends: ~0.15 ms native host a send, ~12
+      a chunk = ~1.9-2.1 ms host in the host-bound early layers, RS.1), layer_send, high_bw_all_gather, fabric_reduce_scatter, indexer_score (ring), update_padded_kv_cache, rotary_embedding_indexed, embedding,
+      the moe_block programs not yet one-program. For each: is it one program for the mesh today, its host launch cost a call (measure on the held model) x calls a chunk, whether it runs in a host-bound
+      span (layers 0-2 at short histories, the 8x1k chunk), and the expected host / wall saving as one program. Report results/EG.1_report.md: the engine design, the expected saving per chunk per case,
+      effort, risk, a recommendation (implement or not), and the survey table ranked by expected wall saving a chunk with a recommendation per op. Rules for any later change: native C++, at most 110 cores
+      matmul at once, serving never rebuilds, bytes identical.'
 - id: GE.3
   title: 'OWNER 2026-12-04 perf: PF.1 again on GE.2: a one-segment (whole-mesh) packed chunk sends its history through the single gather engine instead of the serial engram-wait prefetch (h >= the engine
     threshold)'
@@ -3598,7 +3634,7 @@ tasks:
     change:
       PACKED_WHOLE_MESH_GATHER: engine
   deps:
-  - GE.2
+  - EG.1
   paths:
   - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
   - models/demos/deepseek_v41_flash_d_p/bringup/REMOVED.md

@@ -185,6 +185,7 @@ class Engine:
         # GZ.1: the device ready word (GE.1's cursor semaphore): the same signal program on its address
         self.rplan = ttnn.bringup.ds41.gather_engine_plan(1, self.R_mesh, self.C, sc, [], [self.sem_addr[1]])
         self.gen, self.tag, self.np = 0, 0, 0
+        self._stage = None  # (GE.2: write_table_staged's host buffer, made on first use)
         self.launches = 0  # (diagnostic, tests)
 
     # ------------------------------------------------------------------ the table
@@ -258,6 +259,49 @@ class Engine:
         )
         ttnn.copy_host_to_device_tensor(host, self.table)
         self.np = len(pieces)
+        self.tag = self.tag % 255 + 1
+        _host("table", t0)
+
+    def _staged_table(self):
+        """GE.2 (GATHER_ENGINE_HOST=v2): the table's mesh host tensor, made once: every chip's shard is the SAME host
+        bytes (one shard repeated, as tt/engram.py's staging), written in place through a uint32 view."""
+        st = self._stage
+        if st is None:
+            import numpy as np
+            import torch
+
+            one = ttnn.from_torch(
+                torch.zeros(1, 1, MAXP + PROGP, TW, dtype=torch.int64), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
+            )
+            host = ttnn.from_host_shards([one] * self.n, self.mesh.shape)
+            dist = host.host_buffer()
+            views = [
+                torch.from_dlpack(dist.get_shard(ttnn.MeshCoordinate(r, c)))
+                for r in range(self.R_mesh)
+                for c in range(self.C)
+            ]
+            words = []
+            for v in views:  # (one view a distinct host buffer: every chip's shard shares one in practice)
+                if all(v.data_ptr() != w[0].data_ptr() for w in words):
+                    words.append((v, v.numpy().view(np.uint32).reshape(MAXP + PROGP, TW)))
+            st = self._stage = (host, [w for _, w in words], views)
+        return st
+
+    def write_table_staged(self, pieces: list) -> None:
+        """GE.2 (GATHER_ENGINE_HOST=v2): ``write_table``'s bytes (the pieces, every other row and every progress page
+        zero) written into the staged host buffer in place and copied to the device in one call (it releases the GIL
+        and has copied the bytes into the command queue when it returns, so the buffer is reused next chunk); no torch
+        rows and no from_torch a chunk."""
+        t0 = time.perf_counter()
+        n = len(pieces)
+        assert n <= min(MAXP, 255), n
+        host, words, _ = self._staged_table()
+        for w in words:
+            if n:
+                w[:n] = pieces
+            w[n:] = 0
+        ttnn.copy_host_to_device_tensor(host, self.table)
+        self.np = n
         self.tag = self.tag % 255 + 1
         _host("table", t0)
 

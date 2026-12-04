@@ -1132,6 +1132,19 @@ TABLE = {
         "the estimated walk is not used up by the phases launched before it (fewer regions: less host time). Measured "
         "(8192, 1M): 1.0 +0.95 ms wall (7 regions), 1.6 -0.36 ms (5 regions: source 14 drained 0.55 ms at L14)",
     ),
+    "GATHER_ENGINE_HOST": Setting(
+        "v2",
+        ("v2", "v1"),
+        "GE.2 (OWNER 2026-12-04 perf), read per single chunk (CALL-TIME: a held model takes the run's value through "
+        "hooks.batch_call_apply): the host work of a single chunk's gather engine (tt/single_gather.py, "
+        "SINGLE_GATHER_ENGINE=on, the single path at >= SINGLE_GATHER_ENGINE_MIN_HIST). v1 = GS.1's: the table built "
+        "from torch rows and replicated per chunk, the first source packed (full grid) before the first region, every "
+        "region's host calls with per-call imports and stamp logs. v2 = the table's bytes written in place into one host "
+        "buffer every chip's shard shares (made once: tt/gather_engine.Engine.write_table_staged) and copied in one "
+        "call, the region path without per-call imports / logs (SingleEngine._phase_v2; the stamped diagnostic path "
+        "stays v1's). The same table bytes, launches (sub-device load, engine region, packs, STOP, clear, drains), "
+        "programs and gathers either way",
+    ),
     "SINGLE_GATHER_ENGINE_MIN_HIST": Setting(
         917504,
         None,

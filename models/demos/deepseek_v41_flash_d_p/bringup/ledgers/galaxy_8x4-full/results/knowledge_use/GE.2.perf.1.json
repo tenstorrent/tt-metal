@@ -1,0 +1,89 @@
+{
+ "used": [
+  {
+   "id": "DS41-442",
+   "how": "predicted and then measured, with a GIL-held spin probe, that the engine's host work at the layer-1 engram wait overlaps the worker: +1 ms in begin or +1.4 ms over the region launches left the 1M wall flat. So GE.2 was judged on host ms + ABBA walls, and the uniform-engine rework was not built for a wall gain",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-440",
+   "how": "kept the compute-only stall group in every v2 region (set per region: the stall group resets on each sub-device load, sub_device_manager_tracker.cpp:109)",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-225",
+   "how": "named as the pattern for the remaining lever (the engine as one mesh program: chip from the routing table, a common-arg peer / link table, the channel patched before build_from_args); not built here",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-147",
+   "how": "explained the region launch's 0.118 ms vs the signal's 0.043 ms: 32 per-chip engine programs a launch",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-481",
+   "how": "measured the served entry (runtime.prefill_chunk over slot 0) instead of a private-state ladder loop",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "K-83",
+   "how": "did not read the history_gather section's device ms (0.06-1.08 ms on both sides) as a change; compared device totals and walls",
+   "traced": null,
+   "cited": true
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "the size of the single path's gather-engine host work on the served entry (2.4-2.8 ms a chunk at 917k-1M, not PF.1's 5.5 ms on the packed 1x8k path) and whether it reaches the wall (now DS41-496)",
+  "how to write a small replicated table into a mesh host tensor in place (one shard repeated with from_host_shards, a dlpack uint8 view seen as uint32), as tt/engram.py does for bfp8 rows"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "nothing padded or inflated: the same table bytes, launches and gathers on both sides (0 of 21 layers differ, equal table rows on chips 0 / 31)"
+  },
+  {
+   "id": "OV-114",
+   "answer": "n/a",
+   "evidence": "packed chunks are unchanged (gather_hide.Hide still calls Engine.write_table; the switch is read only in SingleEngine). This step's report is single-path only; the orchestrator's A/B carries the packed ladder with 8x1k"
+  },
+  {
+   "id": "OV-115",
+   "answer": "done",
+   "evidence": "results/GE.2_report.md reports steady AND resumed (global_write_start = start + 128) at 917504 and 1024000 for both sides"
+  }
+ ],
+ "cited_only": [
+  "DS41-359",
+  "DS41-496"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "GE.2",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-04T16:57:55",
+  "head": "5dd23c2a8c1",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/hooks.py",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/GE.2.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/GE.2_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/GE.2.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_ge2_host.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/gather_engine.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/single_gather.py"
+  ]
+ }
+}

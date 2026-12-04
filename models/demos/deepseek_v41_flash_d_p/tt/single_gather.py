@@ -36,6 +36,10 @@ Data movement only: the same records (``history_gather._pack``: a function of ea
 (owner q at q R + [0, h), the high_bw_all_gather's fixed slots) as off; the region's compute ops on 110 cores are
 row-local (the packed path's phases, GE.1: 0 layer outputs differ). Single requests stay bit-identical.
 
+GATHER_ENGINE_HOST=v2 (GE.2): the same table bytes written in place into one staged host buffer (every chip's shard
+shares it) and copied in one call; the region path without per-call imports or logs (``_phase_v2``). The same launches
+in the same order as v1, so the same programs and gathers.
+
 Per-chunk values (rule 20): the table (host-built at the chunk's start from runtime data: the buffers, h, slots) and
 every launch's values are runtime args of GE.1's one program a plan; which phases launch the engine is a host
 decision (est) on runtime data; both region and plain phase programs are warmed at startup
@@ -56,6 +60,15 @@ LAST_PLAN: dict = {}  # (diagnostic) the last engine chunk's plan
 _LOC: dict = {}  # (id(mesh), R, k) -> (mesh, HistoryBuffer): the k-th source's record buffer (the walk reads it)
 _ACTIVE: list = [None]  # the running chunk's SingleEngine (None: off / no engine this chunk)
 _FORCE: list = [None]  # (warm-up) "all": every phase a region (est off, MIN_HIST 0); False: the engine off
+
+
+_STALL: list = []  # (GE.2: the compute sub-device's stall group, built once)
+
+
+def host_v2() -> bool:
+    """GATHER_ENGINE_HOST=v2 (GE.2, call-time, read per single chunk): the engine's host work cut (the table staged
+    in place, the region's host calls without per-call imports / logs); v1 = GS.1's."""
+    return settings.get("GATHER_ENGINE_HOST") == "v2"
 
 
 def at() -> str:
@@ -96,6 +109,19 @@ class force:
     def __exit__(self, *exc):
         _FORCE[0] = self.prev
         return False
+
+
+def _nonmm_on_mm_grid():
+    """tt/cores.nonmm_on_mm_grid (bound once: GE.2's region path imports nothing a call)."""
+    f = _NONMM[0]
+    if f is None:
+        from .cores import nonmm_on_mm_grid as f
+
+        _NONMM[0] = f
+    return f()
+
+
+_NONMM: list = [None]
 
 
 def _as_sends(fn):
@@ -152,7 +178,11 @@ class SingleEngine:
             self.slot[s], self.bit[s], self.end[s] = k, bit, len(pieces)
             self.plans[s] = (ckv, buf, loc, h)
         assert len(pieces) <= gather_engine.NSLOT and 1 + len(pieces) <= 32, len(pieces)
-        eng.write_table(pieces)
+        self.v2 = host_v2()
+        if self.v2:  # GE.2: the same bytes, staged in place and copied in one call
+            eng.write_table_staged(pieces)
+        else:
+            eng.write_table(pieces)
         self.ready = 1  # (bit 0: always; 1 + k: source k packed)
         self.packs = list(self.srcs)  # (reader order: not packed yet)
         self.drained: set = set()
@@ -218,6 +248,8 @@ class SingleEngine:
         """``steps`` (fn(previous result) each; no fabric op, every op inside the compute grid) as a region beside
         the engine's walk; returns the last step's result. ``host`` (``idle``): a host wait run inside the region after
         the steps and the packs, before the STOP word (the engine walks while the device idles for the host)."""
+        if self.v2 and history_gather.TRACE is None:
+            return self._phase_v2(steps, host)
         from .cores import nonmm_on_mm_grid
         from .gather_hide import LOG, stamps
 
@@ -267,6 +299,49 @@ class SingleEngine:
             t_clear = time.perf_counter()
             mesh.clear_loaded_sub_device_manager()  # (joins both sub-devices)
             gather_engine._host("clear", t_clear)
+            STATS["regions"] += 1
+
+    def _phase_v2(self, steps: list, host=None):
+        """GE.2 (GATHER_ENGINE_HOST=v2): ``phase`` with the same launches in the same order (sub-device load + the
+        compute stall group, the engine's region launch, the steps, the packs, the host wait, STOP, the clear) and
+        less host work around them: no per-call imports, no stamp log (the stamped path, history_gather.TRACE, takes
+        ``phase``), the stall group's id list built once."""
+        packs = self.packs[:2]
+        if not self.live() or (self.skip and not packs and self._sim_left() <= 0.0):
+            out = None
+            for step in steps:
+                out = step(out)
+            if host is not None:
+                for s in packs:
+                    self._pack(s)
+                host()
+            STATS["skipped"] += 1
+            return out
+        self._sim_take(self.cover)
+        mesh, eng = self.mesh, self.eng
+        if not _STALL:
+            _STALL.append([ttnn.SubDeviceId(0)])
+        t0 = time.perf_counter()
+        mesh.load_sub_device_manager(self.split.mgr)
+        if self.stall:  # (GE.1, DS41-440: a host write inside the region waits for the compute sub-device only)
+            mesh.set_sub_device_stall_group(_STALL[0])
+        gather_engine._host("load", t0)
+        try:
+            gen = _as_sends(lambda: eng.region(self.ready))
+            out = None
+            with _nonmm_on_mm_grid():
+                for step in steps:
+                    out = step(out)
+                for s in packs:  # (the next sources' packs: the engine walks beside them; their bits next launch)
+                    self._pack(s)
+                if host is not None:  # (the device idles for the host here)
+                    host()
+                _as_sends(lambda: eng.signal(gather_engine.ST_STOP, gen))
+            return out
+        finally:
+            t1 = time.perf_counter()
+            mesh.clear_loaded_sub_device_manager()  # (joins both sub-devices)
+            gather_engine._host("clear", t1)
             STATS["regions"] += 1
 
     # ------------------------------------------------------------------ deadlines

@@ -893,3 +893,48 @@
 - OV-122: test_packed_fast_tier's budget is now wall - bench.compile_s (packed_fast_tier_serving_s); DS41-488 updated.
 - Re-run: results/RS.1_report.md "Re-run" (~4 min on the held model); the accuracy side:
   `python -m models.demos.common.bringup.orchestrator measure --task RS.1 --part test`.
+
+## GE.2 (perf, OWNER 2026-12-04): the single path's gather-engine host work (GATHER_ENGINE_HOST v1 / v2)
+
+- Expected saving a chunk, written before the change (perf_guide s2/s3), from a v1 profile on the held model
+  (tests/perf/test_ge2_host.py, served single entry, 1024000 steady, 8192 chunk): the engine's host calls are ~2.4 ms a
+  chunk here, not PF.1's 5.5 (that was the packed 1x8k path): begin 0.59 (table 0.32, first pack 0.20), 7 regions
+  1.50 (engine launch 0.118 a call: 32 per-chip programs; signal 0.043; sub-device load 0.026, clear 0.027), 3 drains
+  0.33. The host finishes enqueueing ~39 ms before the device (cProfile: model.sync 39 ms), so only host work where the
+  device waits lands on the wall: the layer-1 engram window (begin + the idle region, while the engram worker runs and
+  contends for the GIL, DS41-442) and the first layers after it.
+  - v2 cuts (Python, host only; the same pieces, slots, ready bits, launches and bytes): the table staged in place in
+    one reused host buffer (no torch rows, no from_torch a chunk; the copy releases the GIL), the per-source piece words
+    cached per plan and only h patched, begin's per-source lookups cached, region / drain Python trimmed.
+  - Expected: host -0.4..-0.7 ms a chunk (of ~2.4); wall -0.2..-0.6 ms at 917k-1M, inside the wall noise (judged by
+    host breakdown and ABBA walls); device 0. The launches themselves (engine 32 per-chip programs, ~80 % of the region
+    cost) stay: cutting them needs the engine as one mesh program (kernel rework), not in this step.
+- Needs the full 21-layer load: the question is where the engine's host calls fall against the device across layers
+  0-20 at 917k-1M on the serving entry. One load on the resident runner served the profile, the sensitivity probe and
+  the A/B (no extra device open).
+- Built: `GATHER_ENGINE_HOST` (v2 default / v1), call-time (hooks.batch_call_settings + batch_call_apply, read per
+  single chunk in SingleEngine.__init__).
+  - tt/gather_engine.py: `Engine.write_table_staged`. One host buffer is shared by every chip's shard (from_host_shards
+    of one tensor repeated; a uint32 numpy view over its dlpack bytes, made once). The chunk's pieces are written in
+    place, every other row zeroed, then one copy_host_to_device_tensor (it copies into the CQ before returning).
+  - tt/single_gather.py: `SingleEngine._phase_v2`, the same calls in the same order as `phase`, without per-call
+    imports or the stamp log. TRACE runs take v1's `phase`, so the stamped probes are unchanged.
+- Measured (results/GE.2_report.md, tests/perf/test_ge2_host.py):
+  - 0 of 21 layers differ, table piece rows equal (chips 0 / 31), 0 builds.
+  - Table 0.27-0.92 -> 0.14-0.19 ms. Engine host 2.5-4.4 -> 2.3-2.7 ms a chunk.
+  - Walls median +0.26..+1.70 ms better, p90 much tighter. v2 lower in only 10-14 of 20 pairs: noise level.
+- Decisions:
+  - Not built: the engine as one mesh program, the only lever left on the engine's host time (DS41-496: 32 per-chip
+    programs, 0.118 ms a launch, 10 launches a chunk; about -0.7 ms host). The sensitivity probe shows the wall
+    ignores +1..1.4 ms of host in these spots at 1M. A <1 ms host-only win is the owner's call (skill rule), and it
+    means fabric kernel rework with hang risk on the Galaxy.
+  - The first pack stays before the first region. Moving it inside needs a dyn launch plus a ready_bits launch (+1
+    launch) for no wall effect: the device idles at the engram wait anyway.
+- Per-chunk values (rule 20): no new ones. The table's words are the same runtime data (buffers, h, slots) written
+  through a different host path, in one host-to-device copy a chunk, as before. Both switch values use the same
+  programs (0 builds after warm-up on both sides), so adapter.compile needs no extra warm-up.
+- Gotchas: a dlpack view of a mesh host tensor's shard is uint8 bytes. View it as uint32 with numpy
+  (`.numpy().view(np.uint32)`).
+- Re-run: results/GE.2_report.md "Re-run"; the accuracy side:
+  `python -m models.demos.common.bringup.orchestrator measure --task GE.2 --part test`.
+- Gate: `measure --task GE.2 --part test` rc 0 (no_rebuild, skip_positions); `gate GE.2 --check` PASS (131 metrics).
