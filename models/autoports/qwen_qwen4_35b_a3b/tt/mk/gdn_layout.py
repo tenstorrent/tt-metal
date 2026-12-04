@@ -88,6 +88,41 @@ def scatter_table() -> torch.Tensor:
     return offs[0::2] | (offs[1::2] << 16)
 
 
+# in_proj column permutation for the scatter-free reader (IN_PERM = 1): within each 128-column segment (q, k of each
+# k-head; v, z of each v-head) chunk j (16 columns) holds VEC row (plane pair base + 2 (j / 4), lane row j % 4) in word
+# order, so the reader DMAs fp32 row chunks of 64 B straight into the VEC tile (gdn.hpp)
+SEG_BASE = {"q": 0, "k": 4, "v": 12, "z": 16}  # VEC planes (gdn_common.hpp VQ, VK, VV, VGO)
+
+
+def segment_perm(kind: str) -> torch.Tensor:
+    """[128]: position 16 j + w of the permuted segment holds original value perm[16 j + w]."""
+    base = SEG_BASE[kind]
+    idx = key_idx(base) if kind in ("q", "k") else val_idx(base)
+    inv = {int(o): r for r, o in enumerate(idx)}
+    out = []
+    for j in range(8):
+        for w in range(16):
+            out.append(inv[plane_off(base + 2 * (j // 4) + (w & 1), 8 * (j % 4) + (w >> 1))])
+    return torch.tensor(out)
+
+
+def in_proj_perm() -> torch.Tensor:
+    """[3088] column permutation of the per-chip in_proj output (q 512 | k 512 | v 1024 | z 1024 | a 8 | b 8): new
+    column i = old column perm[i] (apply as w_in[:, perm] / x[:, perm]); a | b unchanged."""
+    perm = torch.arange(R.WIDTH)
+    for kind, c0, n in (("q", 0, 4), ("k", 512, 4), ("v", 1024, 8), ("z", 2048, 8)):
+        sp = segment_perm(kind)
+        for m in range(n):
+            perm[c0 + 128 * m : c0 + 128 * (m + 1)] = c0 + 128 * m + sp
+    return perm
+
+
+def vec_dst_word(seg: int, j: int) -> int:
+    """VEC word of chunk j of segment seg (0 q, 1 k, 2 v, 3 z) in the permuted layout (gdn.hpp gdn::perm_dst)."""
+    base = (0, 4, 12, 16)[seg]
+    return plane_off(base + 2 * (j // 4), 8 * (j % 4))
+
+
 def head_constants(conv_w, A_log, dt_bias, norm_w) -> torch.Tensor:
     """-> [8, 2048 + 256] fp32 words: per head the 2 constant tiles (planes 64..127 of DST, local planes 0..63), then
     the reader's scatter table (int bits)."""

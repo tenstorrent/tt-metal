@@ -61,14 +61,15 @@ class GdnStage:
     """One chip's GDN decode stage (one GDN layer's constants). params: per chip dict from gdn_ref.chip_slice (a list,
     one per mesh device, or one dict for a 1-device mesh)."""
 
-    def __init__(self, device, params, *, cores: list | None = None, in_fp32: bool = False):
+    def __init__(self, device, params, *, cores: list | None = None, in_fp32: bool = False, in_perm: bool = False):
         self.device = device
         self.n_dev = device.get_num_devices() if hasattr(device, "get_num_devices") else 1
         plist = params if isinstance(params, (list, tuple)) else [params]
         assert len(plist) == self.n_dev, (len(plist), self.n_dev)
         hc = torch.stack([head_constants(**p) for p in plist])  # [n_dev, 8, 2304]
         self.hc = self._upload(hc, FP32, ttnn.ROW_MAJOR_LAYOUT, ttnn.DRAM_MEMORY_CONFIG)
-        self.in_fp32 = in_fp32
+        self.in_fp32 = in_fp32 or in_perm  # in_perm: x columns permuted by gdn_layout.in_proj_perm (fp32 x)
+        self.in_perm = in_perm
         if cores is None:
             g = device.compute_with_storage_grid_size()
             cores = [ttnn.CoreCoord(x, y) for y in range(g.y) for x in range(g.x)]
@@ -179,7 +180,7 @@ class GdnStage:
         ct = [CB[k] for k in ("VEC", "CONV", "HC", "S", "VEC2", "DELTA", "ST", "ON", "SCR")]
         ct += [int(self.in_fp32), int(in_dram), int(out_dram), f32_bits(self.scale), f32_bits(self.eps),
                f32_bits(1.0 / D), int(reps), sp, min(in_tr, 32), min(out_tr, 32), CB["RECW"], CB["PSUM"], CB["PIN"],
-               XSEM]  # fmt: skip
+               XSEM, int(self.in_perm)]  # fmt: skip
         addrs = [x.buffer_address(), rec_t.buffer_address(), self.hc.buffer_address(), s_t.buffer_address(),
                  out.buffer_address()]  # fmt: skip
         rt = ttnn.RuntimeArgs()
@@ -275,18 +276,21 @@ class GdnMk(Stage):
     cores: the worker cores to use (outside the reader rectangles and other roles); the stage takes the largest
     multiple of 8 * SPLIT of them it can use (SPLIT by B as in GdnStage unless given). rec_t / s_t: from
     gdn.make_state (persistent, updated in place each launch). Needs DST full sync on its role: the builder must honour
-    b.state["dst_full_sync"] (a set of role names) when it makes the role's compute config."""
+    b.state["dst_full_sync"] (a set of role names) when it makes the role's compute config. in_perm: the input tiles
+    are fp32 with the in_proj columns permuted by gdn_layout.in_proj_perm() (w_in[:, perm], Matvec out_dtype "fp32"):
+    the readers DMA them straight into the compact VEC tile (no scalar scatter, ~4 µs less at B = 1)."""
 
     name = "gdn"
     headers = ("stages/gdn.hpp", "stages/gdn_mk.hpp")
 
     def __init__(self, gdn: GdnStage, cores, *, rec_t, s_t, in_buf, in_core, in_key, in_target: int, out_buf, out_core,
-                 out_key, split: int | None = None, role: str = "gdn"):  # fmt: skip
+                 out_key, split: int | None = None, role: str = "gdn", in_perm: bool = False):  # fmt: skip
         self.gdn, self.rec_t, self.s_t = gdn, rec_t, s_t
         self.cores_avail = [tuple(int(v) for v in c) for c in cores]
         self.in_buf, self.in_core, self.in_key, self.in_target = in_buf, tuple(in_core), in_key, int(in_target)
         self.out_buf, self.out_core, self.out_key = out_buf, tuple(out_core), out_key
         self.split_req, self.role_name = split, role
+        self.in_perm = in_perm
 
     def setup(self, b):
         B = b.batch
@@ -337,7 +341,8 @@ class GdnMk(Stage):
         cb = self.cb
         consts = dict(CB_VEC=cb["VEC"], CB_CONV=cb["CONV"], CB_HC=cb["HC"], CB_S=cb["S"], CB_VEC2=cb["VEC2"],
                       CB_DELTA=cb["DELTA"], CB_ST=cb["ST"], CB_ON=cb["ON"], CB_SCR=cb["SCR"], CB_RECW=cb["RECW"],
-                      CB_PSUM=cb["PSUM"], CB_PIN=cb["PIN"], XSEM=self.xsem, IN_FP32=0, IN_DRAM=0, OUT_DRAM=0,
+                      CB_PSUM=cb["PSUM"], CB_PIN=cb["PIN"], XSEM=self.xsem, IN_FP32=int(self.in_perm), IN_PERM=int(self.in_perm),
+                      IN_DRAM=0, OUT_DRAM=0,
                       IN_MODE=1, OUT_MODE=1, IN_TR=b.tr, OUT_TR=b.tr, SPLIT=self.sp, SCALE_BITS=f32_bits(g.scale),
                       EPS_BITS=f32_bits(g.eps), INV_V_BITS=f32_bits(1.0 / D), WAIT_SEM=self.wait_sem,
                       SIGNAL_SEM=self.sig_sem, CB_TS=0)  # fmt: skip

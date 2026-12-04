@@ -162,14 +162,23 @@ FORCE_INLINE void gdn_reader(const GdnRt& a) {
         // in_proj row b: per segment 4 tiles x 2 face rows (64-B aligned chunks; chunk v / 16 holds values v), then
         // a | b (tile 96, columns 0..15) as chunk 32
         const uint32_t sub = row_off(C::IN_TR, E, b, 0) & 63;  // the row inside its 64-B chunk (same for all chunks)
+        // IN_PERM (fp32 input, in_proj columns permuted by gdn_layout.in_proj_perm): chunk j of segment sg is VEC row
+        // (plane pair base + 2 (j / 4), lane row j % 4) in word order -> DMA'd straight into the VEC tile (no scatter)
+        constexpr uint32_t SEG_PLANE[4] = {VQ, VK, VV, VGO};
+        static_assert(!C::IN_PERM || E == 4, "GDN IN_PERM needs fp32 input rows");
+        uint32_t vec_l1 = 0;
+        if constexpr (C::IN_PERM) {
+            cb_reserve_back(C::CB_VEC, 1);
+            vec_l1 = get_write_ptr(C::CB_VEC);
+        }
         for (uint32_t sg = 0; sg < 4; sg++) {
             for (uint32_t t = 0; t < 4; t++) {
                 const uint32_t page = seg_col[sg] / 32 + t;
                 for (uint32_t hf = 0; hf < 2; hf++) {
-                    noc_async_read(
-                        in_noc(page, row_off(C::IN_TR, E, b, hf) & ~63u),
-                        scr + ((sg * 4 + t) * 2 + hf) * 64,
-                        64);  // fmt: skip
+                    const uint32_t jc = t * 2 + hf;
+                    const uint32_t dst = C::IN_PERM ? vec_l1 + 4 * plane_off(SEG_PLANE[sg] + 2 * (jc / 4), 8 * (jc % 4))
+                                                    : scr + ((sg * 4 + t) * 2 + hf) * 64;
+                    noc_async_read(in_noc(page, row_off(C::IN_TR, E, b, hf) & ~63u), dst, 64);
                 }
             }
         }
@@ -181,11 +190,13 @@ FORCE_INLINE void gdn_reader(const GdnRt& a) {
             cb_push_back(C::CB_HC, 2);
             pushed_hc = true;
         }
-        cb_reserve_back(C::CB_VEC, 1);
-        const uint32_t vec_l1 = get_write_ptr(C::CB_VEC);
+        if constexpr (!C::IN_PERM) {
+            cb_reserve_back(C::CB_VEC, 1);
+            vec_l1 = get_write_ptr(C::CB_VEC);
+        }
         uint32_t* vec = reinterpret_cast<uint32_t*>(vec_l1);
         const uint32_t* src = reinterpret_cast<const uint32_t*>(scr + sub);
-        if constexpr (!(GDN_ABL & 4)) {
+        if constexpr (!(GDN_ABL & 4) && !C::IN_PERM) {
             if constexpr (E == 2) {
                 for (uint32_t c = 0; c < 32; c++) {  // chunk c: 16 bf16 values = 8 words
 #pragma GCC unroll 8
