@@ -148,6 +148,39 @@ def frames_uint8(y_BTHWC: torch.Tensor, out: torch.Tensor, patch_size: int = 2) 
     out.copy_(x.to(torch.uint8))
 
 
+def device_u8_enabled() -> bool:
+    """MAGI2_VAE_DEVICE_U8=1: the decoder output turned into uint8 on device (frames_uint8_device), only uint8 read."""
+    return os.environ.get("MAGI2_VAE_DEVICE_U8", "0") == "1"
+
+
+def frames_uint8_device(y_tt: ttnn.Tensor) -> ttnn.Tensor:
+    """frames_uint8's arithmetic on device, before the unpatchify: bf16 ROW_MAJOR (any shape) -> uint8 ROW_MAJOR.
+
+    Bit-identical to the host's floor(fl(fl(y * 0.5 + 0.5).clamp(0, 1) * 255)): for a bf16 y, y * 0.5 + 0.5 is exact
+    in fp32 whenever it matters and fl(u * 255) never rounds up onto an integer (u * 255 = 255 (2^s + M) / 2^(s+1) is
+    at least 2^-(s+1) away from one, more than half an fp32 ulp, for every bf16 y = M / 2^s whose u is exact), so the
+    host result is floor(127.5 y + 127.5) clamped to [0, 255]. On device 127.5 y is exact in fp32 (8 x 8 bit
+    significands) and + 127.5 is exact when y >= 2^-16 in magnitude (smaller y give 127 whatever the rounding); floor
+    and clamp then leave integers 0..255, which the typecast converts exactly. Checked over all finite bf16 values by
+    test_vae_magi2.py::test_frames_uint8_device_exhaustive."""
+    x = ttnn.to_layout(y_tt, ttnn.TILE_LAYOUT)
+    x = ttnn.typecast(x, ttnn.float32)
+    x = ttnn.multiply(x, 127.5)
+    x = ttnn.add(x, 127.5)
+    x = ttnn.floor(x)
+    x = ttnn.clamp(x, 0.0, 255.0)
+    x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
+    return ttnn.typecast(x, ttnn.uint8)
+
+
+def shard_frames_into(shard: torch.Tensor, out: torch.Tensor, r0: int, c0: int, rows: int, cols: int, c: int, p: int):
+    """One device's uint8 shard (1, T, h_s, w_s * c p p) -> its pixels of `out` (T, H, W, c): unpatchified, the
+    (rows, cols) valid shard pixels written at latent-grid offset (r0, c0) (frames_uint8's channel order)."""
+    t, hs = shard.shape[1], shard.shape[2]
+    x = shard[0].view(t, hs, -1, c, p, p)[:, :rows, :cols].permute(0, 1, 5, 2, 4, 3)
+    out[:, r0 * p : (r0 + rows) * p, c0 * p : (c0 + cols) * p].view(t, rows, p, cols, p, c).copy_(x)
+
+
 class TurboVAEDConv3d(LTXCausalConv3d):
     """`TurboVAEDCausalConv3d` (is_causal=False): (k_t - 1) / 2 replicated edge frames on each side, zero H/W pad."""
 
@@ -603,6 +636,11 @@ class TurboVAEDDecoder(Module):
         t_lo, t_hi = keep if keep is not None else (0, t)
         y_tt = ttnn.slice(y_tt, [0, t_lo, 0, 0, 0], [b, t_hi, h, w, c])
         y_tt = ttnn.reshape(y_tt, (b, t_hi - t_lo, h, w * c))
+        u8 = device_u8_enabled()
+        if u8:
+            bf16_out = y_tt
+            y_tt = frames_uint8_device(y_tt)
+            ttnn.deallocate(bf16_out)
         mesh_coords = list(y_tt.tensor_topology().mesh_coords())
         if os.environ.get("MAGI2_VAE_CQ2_READ", "0") == "1":
             # read on command queue 1 (mesh opened with num_command_queues=2) once CQ0 has produced the output, so
@@ -626,5 +664,30 @@ class TurboVAEDDecoder(Module):
             y = y.view(y.shape[0], y.shape[1], y.shape[2], -1, c)
             return y[:, :, :logical_h, :logical_w]
 
+        def finish_into(out: torch.Tensor, pool=None) -> None:
+            """MAGI2_VAE_DEVICE_U8: waits for the uint8 read and writes each device's shard straight into `out`
+            (T, H, W, out_channels) uint8, unpatchified (the shards' copies on `pool` when given)."""
+            ttnn.event_synchronize(event)
+            shards = ttnn.get_device_tensors(host)
+            shape = list(shards[0].shape)
+            trim = tuple(slice(0, d) for d in shape)
+            hs, ws = shape[2], shape[3] // c
+            ha, wa = pc.height_parallel.mesh_axis, pc.width_parallel.mesh_axis
+            jobs = []
+            for coord, s in zip(mesh_coords, shards):
+                r0, c0 = int(coord[ha]) * hs, int(coord[wa]) * ws
+                rows, cols = min(hs, logical_h - r0), min(ws, logical_w - c0)
+                if rows > 0 and cols > 0:
+                    jobs.append((tensor._to_torch_zero_copy(s)[trim], out, r0, c0, rows, cols, self.out_channels, p))
+            if pool is None:
+                for j in jobs:
+                    shard_frames_into(*j)
+            else:
+                for f in [pool.submit(shard_frames_into, *j) for j in jobs]:
+                    f.result()
+
+        p = self.patch_size
+        finish.u8 = u8
+        finish.into = finish_into
         finish.device_output = y_tt  # freed with `finish`, on the caller's thread, after the read
         return finish

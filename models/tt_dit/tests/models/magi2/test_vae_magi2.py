@@ -267,6 +267,52 @@ def test_turbo_vaed_decoder(mesh_device, latent_t_h_w, is_first_chunk):
     )
 
 
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params"), [pytest.param((4, 8), {"l1_small_size": 32768}, id="4x8")], indirect=True
+)
+@pytest.mark.timeout(300)
+def test_frames_uint8_device_exhaustive(mesh_device):
+    """MAGI2_VAE_DEVICE_U8: frames_uint8_device on every finite bf16 value (and both zeros, subnormals) against the
+    host conversion frames_uint8 uses ((y * 0.5 + 0.5).clamp(0, 1) * 255 in fp32, truncated): bit-identical on each
+    of the decoder's 32 chips (input replicated). The conversion is elementwise, so this covers any decoder output.
+    Then shard_frames_into (unpatchify of a uint8 shard) against frames_uint8 on a random raw output."""
+    from models.tt_dit.models.vae.vae_turbo_magi2 import frames_uint8, frames_uint8_device, shard_frames_into
+
+    bits = torch.arange(65536, dtype=torch.int32).to(torch.int16)
+    y = bits.view(torch.bfloat16)
+    y = y[y.isfinite()]
+    n = y.numel()
+    shape = (1, 2, 136, 240)  # (B, T, h, w * 12) as start_async reshapes the decoder output, 65280 values
+    flat = torch.zeros(math.prod(shape), dtype=torch.bfloat16)
+    flat[:n] = y
+    x = flat.view(shape)
+    expected = x.float().mul(0.5).add(0.5).clamp(0, 1).mul(255).to(torch.uint8)
+
+    x_tt = ttnn.from_torch(x, device=mesh_device, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16)
+    out_tt = frames_uint8_device(x_tt)
+    outs = ttnn.to_torch(out_tt, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))
+    assert outs.dtype == torch.uint8 and outs.shape[0] == mesh_device.get_num_devices(), (outs.dtype, outs.shape)
+    for d in range(outs.shape[0]):
+        out = outs[d].reshape(-1)[:n]
+        bad = (out != expected.view(-1)[:n]).nonzero().flatten()
+        if bad.numel():
+            idx = bad[:16]
+            logger.error(f"chip {d}: mismatch at {bad.numel()} of {n}: y {y[idx].tolist()} device {out[idx].tolist()} "
+                         f"host {expected.view(-1)[idx].tolist()}")  # fmt: skip
+        assert bad.numel() == 0
+    logger.info(f"frames_uint8_device identical to the host on all {n} finite bf16 values, {outs.shape[0]} chips")
+
+    gen = torch.Generator().manual_seed(5)
+    raw = (torch.randn(1, 3, 6, 5, 12, generator=gen) * 0.7).to(torch.bfloat16)
+    ref = torch.empty(3, 12, 10, 3, dtype=torch.uint8)
+    frames_uint8(raw, ref, 2)
+    shard = raw.float().mul(0.5).add(0.5).clamp(0, 1).mul(255).to(torch.uint8).reshape(1, 3, 6, 60)
+    got = torch.zeros_like(ref)
+    shard_frames_into(shard[:, :, :3], got, 0, 0, 3, 5, 3, 2)  # two row shards, as two devices
+    shard_frames_into(shard[:, :, 3:], got, 3, 0, 3, 5, 3, 2)
+    assert torch.equal(got, ref)
+
+
 # ---------------------------------------------------------------- Stable Audio Open (Oobleck) decoder
 
 

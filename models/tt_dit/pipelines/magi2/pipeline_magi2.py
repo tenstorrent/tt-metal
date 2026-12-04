@@ -470,6 +470,9 @@ class Magi2Pipeline:
             finishes = []
 
             def post(finish, out):
+                if getattr(finish, "u8", False):  # MAGI2_VAE_DEVICE_U8: uint8 shards, copied into place
+                    finish.into(out, frame_pool)
+                    return
                 y = finish()
                 if frame_pool is None:
                     frames_uint8(y, out, p)
