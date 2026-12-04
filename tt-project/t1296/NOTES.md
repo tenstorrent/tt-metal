@@ -27,3 +27,34 @@ Read this file alone after a compact. Times are PST. No device job, no broker su
 ## State
 - 22:46 PST 12-03: folders made, rule written. Next: the runner `tt-project/t1296/ref1296.py`, the conditioning,
   the one timing run (one transformer block at 158 frames), then `FEASIBILITY.txt`.
+
+## State at 23:35 PST 12-03 (run 4710)
+
+- Tools, all in this folder: `ref1296.py` (runner: stages text / probe / run; torch's attention called on 2 heads at a
+  time, since all 56 at once need 569 GB at 158 frames; saved forwards and block checkpoints, so a relaunch resumes;
+  latent compare against job 574's stages after each forward; device-style export `cpu.mp4`), `ref1296.sh` (one stage
+  through fasth3-cpu, memory floor, 36 h deadline, a progress note every 100 min), `chain1296.sh <probe|a|b|c> [threads]`,
+  `feas1296.py` (sizes of the three forms from probe.json and text.json: writes
+  `/home/smarton/fasth3/private/lx-ref-dark/cpu/FEASIBILITY.txt` and `/home/smarton/fasth3/data/t1296/decision.json`;
+  exit 0 a form fits, 3 none fits, 4 the timing run needs a read: `decision-guard.txt` says why),
+  `auto1296.sh <probe rc>` (waits for the timing run, runs feas1296.py, then the chosen form's chain),
+  `post1296.py` / `post1296.sh` (the read: TABLE-CPU.txt, table-cpu.json, index.html in the cpu folder; the chain runs it
+  at its end, and in form a also after the 158-frame clip).
+- Jobs of run 4710 (`ttp detach`, CPU only): `probe1296` (text stage + the one timing run at 158 frames, started
+  23:14 PST) and `auto1296` (waits for it, decides, runs the form). Log and rc files: `tt-project/state/runs/4710/`.
+- Outputs: `/home/smarton/fasth3/data/t1296/ref/ex4-<frames>-s44/` (run.log, status.txt, progress.jsonl, start.json,
+  latent-fwd<k>.json, record.json, cpu.mp4, lossless.yuv, DONE), `/home/smarton/fasth3/data/t1296/chain-start`,
+  `notes.log`, `post.log`.
+- Decision rule in feas1296.py: the largest of a, b, c whose projection is at most 36 h and 220 GB; 8 threads (inside
+  CPUs 16-23) only when 4 does not fit that form or 8 saves a quarter of the wall. Form c's latent row is written when
+  forward 1 of any form ends. Projection: block = linear parts + 28 groups of 2 heads; forward = 50 blocks; decode
+  3.3 min per latent frame (39.9 min for 12 on record).
+- Facts: fp32 runs sit at 128-129 GB resident after load; the text stage peaks at 187 GB; the order of message id 3033
+  (task 1297) changes nothing here (coordinator, 23:15 PST).
+- Next wake (when `auto1296` has ended): read `decision.json`, FEASIBILITY.txt, `auto1296.log`. Exit 0: the form ran:
+  read TABLE-CPU.txt (if missing: `tt-project/harness/bin/fasth3-cpu tt-project/t1296/post1296.sh`), look at the
+  frames in index.html, write the `sources:` and `model card:` lines and the hand-off (CR-V, CR-F, CR-R, CR-L, CR-P,
+  CR-X first). Exit 3: no form fits: hand off done with the three sizes, cpu-run and read unrunnable. Exit 4 or 5: read
+  `decision-guard.txt` or the probe's log, fix, relaunch (delete nothing but my own decision files). Exit 75: memory
+  floor: relaunch `ttp detach auto1296 ...` (it resumes). Exit 76: the 36 h deadline: report what is on disk (latent
+  rows), never restart past the cap.

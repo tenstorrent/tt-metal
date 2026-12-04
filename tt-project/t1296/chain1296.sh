@@ -24,6 +24,11 @@ MORE=""; [ "$FORM" = c ] && MORE="--stop-after-forward 1"
 if [ $rc -ne 0 ]; then note "progress: task #1296 CPU reference: the 158-frame run ended with exit $rc at $(now)"; exit $rc; fi
 note "progress: task #1296 CPU reference: 158-frame stage done at $(now): $(head -c 300 "$B/ref/ex4-158-s44/status.txt")"
 if [ "$FORM" = a ]; then
+  # the read of the 158-frame clip, before the control clip starts
+  "$ROOT/tt-project/harness/bin/fasth3-cpu" "$D/post1296.sh" > "$B/post-158.log" 2>&1
+  note "progress: task #1296 CPU reference, the 158-frame clip read at $(now): $(grep -m1 "^By the rule" "$C/TABLE-CPU.txt" | head -c 300)"
+fi
+if [ "$FORM" = a ]; then
   # the control clip starts only if, at the 158-frame clip's measured pace, it ends inside the cap
   SPENT=$(( $(date +%s) - START ))
   RATIO=$(awk '/^ratio_124_to_158/ { print $2 }' "$C/FEASIBILITY.txt")
