@@ -52,6 +52,7 @@ def siglip_patch_embeddings(
     pixel_values,
     *,
     parameters,
+    pos_embed=None,
 ):
     batch_size, img_h, img_w, img_c = pixel_values.shape  # permuted input NHWC
     patch_size = 14
@@ -76,6 +77,10 @@ def siglip_patch_embeddings(
 
     patch_embedding_output = ttnn.to_layout(patch_embedding_output, layout=ttnn.ROW_MAJOR_LAYOUT)
     patch_embedding_output = ttnn.reshape(patch_embedding_output, (batch_size, patch_count_all, -1))
+
+    # Add positional embeddings if provided
+    if pos_embed is not None:
+        patch_embedding_output = ttnn.add(patch_embedding_output, pos_embed)
 
     return patch_embedding_output
 
@@ -551,6 +556,41 @@ def dinov2_encoder(torch_model, ttnn_device, num_output_layers=None):
         return embeddings_output
 
     return model_forward
+
+
+def get_siglip_params(torch_model):
+    """Extract all parameters from SigLIP model including positional embeddings."""
+    state_dict = torch_model.state_dict()
+    return {
+        "patch_embeddings": {
+            "projection": {
+                "weight": state_dict["patch_embed.proj.weight"],
+                "bias": state_dict["patch_embed.proj.bias"],
+            }
+        },
+        "pos_embed": state_dict.get("pos_embed", None),
+        "encoder": {
+            f"layer{i}": {
+                "attention": [
+                    state_dict[f"blocks.{i}.norm1.weight"],
+                    state_dict[f"blocks.{i}.norm1.bias"],
+                    state_dict[f"blocks.{i}.attn.qkv.bias"],
+                    state_dict[f"blocks.{i}.attn.qkv.weight"].T,
+                    state_dict[f"blocks.{i}.attn.proj.bias"],
+                    state_dict[f"blocks.{i}.attn.proj.weight"].T,
+                ],
+                "mlp": [
+                    state_dict[f"blocks.{i}.norm2.weight"],
+                    state_dict[f"blocks.{i}.norm2.bias"],
+                    state_dict[f"blocks.{i}.mlp.fc1.bias"],
+                    state_dict[f"blocks.{i}.mlp.fc1.weight"].T,
+                    state_dict[f"blocks.{i}.mlp.fc2.bias"],
+                    state_dict[f"blocks.{i}.mlp.fc2.weight"].T,
+                ],
+            }
+            for i in range(len(torch_model.blocks))
+        },
+    }
 
 
 def custom_preprocessor_siglip(torch_model, name):
