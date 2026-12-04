@@ -956,6 +956,52 @@ def test_busy_slot_hands_the_request_back_to_retry_later(env, monkeypatch, expec
     assert pp.lc.state(3) == PD.FREE
 
 
+def test_park_through_the_apc_for_an_image_holder(env, monkeypatch, expect_error):
+    """rr integration (coordinator 12-04, apc e3554cfdba6): ApcBackend registers itself (set_apc); an image request holding the one P slot
+    (the switch halos cannot carry it) parks through apc.park(user), called while its request is still bound (P's carry at c in its
+    window), and unparks through apc.unpark(user) after the store's bind at c with the request bound again (the record's carry -> put_carry
+    + carry_restored(rows=)); a text holder still parks through the switch halos; an APC refusal makes the new request's begin a PBusy"""
+    monkeypatch.setenv("PONE_WIRE_RESUME", "1")
+    ft, m, p, st, tl, be = mk()
+    st.resume_ok = lambda: True
+    st.switch_halos = type("H", (), {"held": {}})()
+    p.seed_history = lambda *a, **k: None
+    p.carry_restored = lambda *a, **k: None
+    calls = []
+
+    class Apc:
+        refuse = None
+
+        def park(self, u):
+            calls.append(("park", u, u in be.req, be.req[u].pos if u in be.req else None))
+            return self.refuse
+
+        def unpark(self, u):
+            calls.append(("unpark", u, u in be.req, st.binding.user if st.binding is not None else None, st.binding.write_from))
+            return be.req[u].pos
+
+    apc = Apc()
+    be.set_apc(apc)
+    pp = pp_of(be)
+    nA, nB = 3 * CH + 700, 2 * CH + 300
+    tA, tB = toks(1, nA), toks(2, nB)
+    pp.run([(1, tA, 0, CH)], {1: nA}, {1: False}, {1: "A"}, None, False)
+    be.req[1].img = True  # (an image request: no switch-halo park)
+    pp.run([(2, tB, 0, CH)], {2: nB}, {2: False}, {2: "B"}, None, False)
+    assert calls == [("park", 1, True, CH)] and be.parked[1].park_mode == "apc" and be.stats["parks_apc"] == 1
+    pp.run([(1, tA, CH, 2 * CH)], {1: nA}, {1: False}, {1: "A"}, None, False)  # (unparks A through the APC, parks B through the halos)
+    assert calls[1] == ("unpark", 1, True, 1, CH) and be.parked[2].park_mode == "halo" and be.stats["parks_halo"] == 1
+    assert be.req[1].pos == 2 * CH
+    # an APC refusal: no holder can park -> PBusy for the newcomer
+    pp.abort(2)
+    apc.refuse = "nocommit"
+    with expect_error(PD.PBusy, "APC park refused: nocommit"):
+        be.begin(3, "C", 0, nB, False)
+    assert 1 in be.req and be.req[1].pos == 2 * CH  # (A untouched)
+    pp.abort(1)
+    assert be.free_slots == [0] and be.parked == {}
+
+
 def test_park_unpark_round_robin_on_one_slot(env, monkeypatch, expect_error):
     """coordinator 12-03 ~17:45Z (sched's Phase B: rr, quantum, MAX_PARTIAL 0, one P slot): B's begin parks the partial A at its chunk end c
     (A's part-A window carries at c through the store = rel7's rings + the switch halos, the store's binding finished, the tail's empty

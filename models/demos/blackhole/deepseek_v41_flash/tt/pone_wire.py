@@ -467,6 +467,7 @@ class _Req:
         "carry_b",
         "eager_left",
         "img",
+        "park_mode",
     )
 
     def __init__(self, rid, slot, total, nocommit, start=0):
@@ -485,6 +486,7 @@ class _Req:
         # img: an image chunk ran (never parked))
         self.eager_left = int(os.environ.get("PONE_WIRE_RESUME_EAGER_CHUNKS", "2")) if int(start) > 0 else 0
         self.img = False
+        self.park_mode = None  # ("halo": wire's switch halos; "apc": a halo record through ApcBackend.park)
 
 
 class PoneBackend:
@@ -543,6 +545,7 @@ class PoneBackend:
         self.last = {}
         self._payload = payload
         self._inp = None  # (the persistent P input: _input)
+        self._apc = None  # (ApcBackend, via set_apc: rr parks through the APC where the switch halos cannot)
         self.engram = (os.environ.get("PONE_WIRE_ENGRAM", "1") == "1") if engram is None else bool(engram)
         rows, cols = (int(v) for v in tuple(self.md.shape))
         self.chips = rows * cols
@@ -909,26 +912,38 @@ class PoneBackend:
             self.free_slots.sort()
 
     # ---- park / unpark (coordinator 12-03 ~17:45Z: rr with MAX_PARTIAL 0 on one P slot) ------------------------------------------------------
-    def can_park(self, u):
-        """-> None when user u's request can give up its P slot at its position, else why not: a partial text request (no tail zone bound,
-        no image chunk), not final, Phase B with the store's switch halos attached (the exact carry at the park point)"""
+    def set_apc(self, apc_backend):
+        """ApcBackend calls it at construction (apc e3554cfdba6): parks of requests the switch halos cannot carry (image requests, no halos)
+        go through ``apc_backend.park`` (a halo record at c) / ``unpark``"""
+        self._apc = apc_backend
+
+    def _park_mode(self, u):
+        """-> (mode, why): how user u's request can give up its P slot at its position: "halo" (a partial text request with the store's switch
+        halos: the exact bf16 carry), "apc" (ApcBackend.park: a halo record at c; it may still refuse at park time: nocommit, not a 512 end,
+        no slot), or (None, why not). Common: not final, no tail zone bound, the tail holding no taps / prev_cs, Phase B (resume_ok)."""
         r = self.req.get(int(u))
         if r is None:
-            return "no request"
+            return None, "no request"
         if r.pos >= r.total or int(u) in self.done:
-            return "final"
+            return None, "final"
         if r.zone_lo is not None:
-            return "inside the tail zone"
+            return None, "inside the tail zone"
         tr = getattr(self.tail, "req", None) if r.tail_bound else None
         if tr is not None and (tr.get("tap_chunks") or tr.get("cs")):
-            return "the tail holds taps / prev_cs of this request"
-        if r.img:
-            return "an image request (its VisionP state is not parked)"
+            return None, "the tail holds taps / prev_cs of this request"
         if not self.resume_ok():
-            return "not Phase B (resume_ok False)"
-        if getattr(self.store, "switch_halos", None) is None:
-            return "no switch halos (PONE_STORE_SWITCH_HALO)"
-        return None
+            return None, "not Phase B (resume_ok False)"
+        if not r.img and getattr(self.store, "switch_halos", None) is not None:
+            return "halo", None
+        if self._apc is not None and hasattr(self._apc, "park"):
+            return "apc", None
+        if r.img:
+            return None, "an image request and no APC park (set_apc)"
+        return None, "no switch halos (PONE_STORE_SWITCH_HALO) and no APC park"
+
+    def can_park(self, u):
+        """-> None when user u's request can give up its P slot at its position, else why not (``_park_mode``)"""
+        return self._park_mode(u)[1]
 
     def _free_a_slot(self, u, rid):
         """a P slot for user u's request: a free one, else the slot of a partial request parked first (one at most; the oldest binding)"""
@@ -938,8 +953,9 @@ class PoneBackend:
         for v in sorted(self.req, key=lambda b: self.req[b].t0):
             why[v] = self.can_park(v)
             if why[v] is None:
-                self.park(v)
-                return
+                why[v] = self.park(v, refusable=True)  # (None: parked; else the APC's reason, the next holder is tried)
+                if why[v] is None:
+                    return
         busy = {b: (r.rid, why.get(b)) for b, r in self.req.items()}
         from models.demos.blackhole.deepseek_v41_flash.tt.pone_driver import PBusy
 
@@ -948,18 +964,28 @@ class PoneBackend:
             f"pone wire: no free P slot for request {rid} (user {u}): {self.slots} P slot(s), busy (rid, why not parked) {busy}"
         )
 
-    def park(self, u):
-        """user u's partial request gives up its P slot at its position c (a chunk end): its window carries at c through the store
-        (put_carry(s): rel7's rings + the switch halos, exact bf16), the store's binding finished, the slot freed. Nothing on the device is
-        lost: the store holds [0, c) (pool, key slabs), the halos hold the window; ``_unpark`` binds it again at c."""
+    def park(self, u, refusable=False):
+        """user u's partial request gives up its P slot at its position c (a chunk end). "halo": its window carries at c through the store
+        (put_carry(s): rel7's rings + the switch halos, exact bf16). "apc": ApcBackend.park records P's carry at c as a halo record (BEFORE
+        the slot goes: P's window still holds it). Then the store's binding finishes and the slot is freed. Nothing on the device is lost:
+        the store holds [0, c) (pool, key slabs); ``_unpark`` binds it again at c. -> None (parked), or with ``refusable`` the APC's reason
+        (nothing changed)."""
         u = int(u)
-        why = self.can_park(u)
-        if why is not None:
+        mode, why = self._park_mode(u)
+        if mode is None:
             raise RuntimeError(f"pone wire: user {u} cannot park: {why}")
-        r = self.req.pop(u)
         t0 = time.perf_counter()
+        if mode == "apc":
+            why = self._apc.park(u)
+            if why is not None:
+                if refusable:
+                    return f"APC park refused: {why}"
+                raise RuntimeError(f"pone wire: user {u} cannot park through the APC: {why}")
+        r = self.req.pop(u)
+        r.park_mode = mode
         try:
-            self.carries(u, r, n=r.pos, layers=self._part_a())
+            if mode == "halo":
+                self.carries(u, r, n=r.pos, layers=self._part_a())
             self.store.finish()
             if r.tail_bound:  # (nothing tapped yet (can_park): the binding goes, the next chunk binds the tail again)
                 self.tail.req = None
@@ -973,8 +999,10 @@ class PoneBackend:
         self.parked[u] = r
         self._sp_add(u, "park_ms", t0)
         self.stats["parks"] = self.stats.get("parks", 0) + 1
+        self.stats[f"parks_{mode}"] = self.stats.get(f"parks_{mode}", 0) + 1
         self.stats["host_ms_park"] = self.stats.get("host_ms_park", 0.0) + 1e3 * (time.perf_counter() - t0)
-        self.log(f"pone wire: parked user {u} (request {r.rid}) at {r.pos} of {r.total}")
+        self.log(f"pone wire: parked user {u} (request {r.rid}) at {r.pos} of {r.total} ({mode})")
+        return None
 
     def _bind_store(self, u, h, total, rid):
         """the store's binding of user u's request (store fa884eed7fc): tag = the request id on EVERY bind (its first and each unpark / resume),
@@ -1018,7 +1046,10 @@ class PoneBackend:
         self.last_slot[u] = slot
         try:
             self.p.seed_history(slot, tokens, r.pos)
-            self.p.carry_restored(self.store, slot, "A", r.pos, self._part_a())
+            if r.park_mode == "apc":  # (the record's carry -> put_carry (rel7's rings) + carry_restored(rows=): ApcBackend.unpark)
+                self._apc.unpark(u)
+            else:
+                self.p.carry_restored(self.store, slot, "A", r.pos, self._part_a())
         except BaseException:
             self.drop(u)
             raise
