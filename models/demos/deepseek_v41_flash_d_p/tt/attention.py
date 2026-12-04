@@ -564,6 +564,38 @@ def _ring_pieces_ind(mesh, g, pieces):
     return None if iv is None else [tuple(iv[3 * j : 3 * j + 3]) for j in range(chunk_scalars.RING_PIECES)]
 
 
+def ring_rep_trace_on() -> bool:
+    """pone trace B, the 1024 lane (tail 12-04, post-rel8 item 4; PONE_P_TRACE_RING_REP=1, default off until its device check): below
+    128 query rows a chip (the window's replicated "bf16" format, the 1024 lane on 32 chips) a partial chunk's ring write
+    (TtWindowCache.write: ring rows by the chunk's end) as page copies whose offsets are P's words "ring_rep@<rows>", and _window_rows'
+    pad mask by the device threshold (chunk_scalars.valid_rows_f32 under END_MASK); book_own_write then models that write, so the
+    chunk's host book is replayable at another end (the capture's ring rows and mask no longer baked)"""
+    return os.environ.get("PONE_P_TRACE_RING_REP", "0") == "1"
+
+
+RING_REP_WORDS = 6  # (the replicated write's ring pieces: at most two (the wrap) x (source row, ring row, rows))
+
+
+def _ring_rep_ind(mesh, rows: int, pieces):
+    """the replicated ring write's pieces [(source row, ring row, rows)] (WindowRing.plan of TtWindowCache.write's span) as kern's Ind
+    values of P's words "ring_rep@<rows>" (chunk_scalars.ring_rep), two pieces (the second (0, 0, 0) when there is no wrap: a page
+    copy of 0 pages moves nothing), or None (direct: off, no chunk context, the words do not hold these pieces, or no room left)
+    """
+    from . import chunk_scalars
+
+    vals = [int(v) for p in pieces for v in p]
+    if len(vals) > RING_REP_WORDS:
+        return None
+    vals += [0] * (RING_REP_WORDS - len(vals))
+    try:
+        iv = chunk_scalars.indirect_values(
+            mesh, f"ring_rep@{int(rows)}", lambda c, r=int(rows): chunk_scalars.ring_rep(c, r), vals
+        )
+    except ValueError:  # (P's named words full: the write stays direct, its book refused: the chunk runs eager)
+        return None
+    return None if iv is None else [tuple(iv[3 * j : 3 * j + 3]) for j in range(RING_REP_WORDS // 3)]
+
+
 def _capturing() -> bool:
     from .p_trace_set import capturing
 
@@ -733,8 +765,12 @@ class WindowRing:
         """src [1, 1, R, 512] bf16 ROW_MAJOR (every chip the same op, not consumed): its rows [row0, row0 + n) are
         positions [p0, p0 + n) (32-aligned), valid below ``valid`` (zeros past it) -> ring rows p mod 192 (one or two
         pieces: the wrap), held by ``owner``."""
+        self.copy(src, self.plan(row0, p0, n, valid, owner))
+
+    def copy(self, src: ttnn.Tensor, pieces) -> None:
+        """``put``'s device half: the pieces [(source row, ring row, rows)] of ``plan`` copied (slice + slice_write)"""
         rows = int(src.shape[-2])
-        for r, slot, take in self.plan(row0, p0, n, valid, owner):
+        for r, slot, take in pieces:
             whole = r == 0 and take == rows  # (a full-range slice returns src's own buffer, K-1)
             piece = (
                 src
@@ -748,6 +784,14 @@ class WindowRing:
             )
             if not whole:
                 dealloc(piece)
+
+    def copy_ind(self, src: ttnn.Tensor, pieces) -> None:
+        """PONE_P_TRACE_RING_REP: the pieces as page copies whose (source row, ring row, rows) are kern's Ind values (one page a row of
+        512 bf16 on both sides: ROW_MAJOR interleaved); a piece of 0 rows moves nothing"""
+        from .page_copy import page_copy
+
+        for r, slot, take in pieces:
+            page_copy(src, self.t, r, slot, take)
 
     # pone F-S10: (rows, width, grid) whose put() slices are built (process-wide; every layer's ring shares them)
     _WARMED = set()
@@ -909,6 +953,9 @@ class TtWindowCache:
         # whole: the next chunk's carry is their last 128 rows (one slice instead of the cache read). Dropped by any
         # other write (another start, a host load) and by free().
         self._tail = None
+        # (PONE_P_TRACE_RING_REP: how the last chunk wrote the ring: "ind" / "direct" by write()'s replicated path, None by write_own;
+        #  and _window_rows' pad mask: "ind" (device threshold), "host" (a host float), "none" (a whole chunk, no mask))
+        self.rep_write, self.rep_mask = None, None
         # pone D5 (TRACE_SAFE=on): the kept tail's last 128 rows, copied at the chunk's end into this persistent buffer
         # (allocated here, before rel7's first capture) so no chunk allocation outlives the chunk and the next chunk's
         # carry is still one copy, not a cache gather
@@ -1128,7 +1175,17 @@ class TtWindowCache:
         if self.ring is not None:  # WINDOW_KV_KEEP=ring | none (P.32): the chunk's last 192 rows, every chip
             lo, hi = self._ring_span(start, end)
             self._before_ring_write(start)
-            self.ring.put(kv_rm, lo - start, lo, hi - lo, end, None)
+            if ring_rep_trace_on():  # (the 1024 lane's trace B: the ring rows by P's words; book_own_write models it)
+                pieces = self.ring.plan(lo - start, lo, hi - lo, end, None)
+                ind = _ring_rep_ind(self.mesh, g.chunk, pieces)
+                if ind is not None:
+                    self.ring.copy_ind(kv_rm, ind)
+                else:
+                    self.ring.copy(kv_rm, pieces)
+                self.rep_write = "ind" if ind is not None else "direct"
+            else:
+                self.ring.put(kv_rm, lo - start, lo, hi - lo, end, None)
+                self.rep_write = "direct"
             self._pin_put(kv_rm, 0, start, g.chunk, end, None)
             self._after_ring_write(end)
             return
@@ -1170,6 +1227,7 @@ class TtWindowCache:
         assert own_rm.shape[-2] == g.q_rows, (own_rm.shape, g.q_rows)
         lo, hi = self._ring_span(start, end)
         self._before_ring_write(start)
+        self.rep_write = None  # (an own-rows write: book_own_write's per-chip branch)
         q_rows = g.q_rows
         pieces = []
         pin = True
@@ -1197,6 +1255,26 @@ class TtWindowCache:
         g = self.geo
         lo, hi = self._ring_span(start, end)
         calls = []
+        if ring_rep_trace_on() and getattr(self, "rep_write", None) is not None:
+            # (PONE_P_TRACE_RING_REP: this cache writes through write()'s replicated path (a cache always writes by one method): its
+            #  bookkeeping, as write() / _pin_put make it. Called at a capture's end (_HostBook._check_partial: the attributes are the
+            #  captured chunk's) and at each replay (apply: only the bookkeeping counts, the attributes may be a later chunk's))
+            args = (lo - start, lo, hi - lo, end, None)
+            self.ring.plan(*args)
+            calls.append(("ring", args))
+            if self.pin is not None:  # (as _pin_put(kv_rm, 0, start, chunk, end, None) makes it)
+                pa = max(start, self.pin_at - WINDOW, 0)
+                pb = min(start + g.chunk, self.pin_at, -(-int(end) // 32) * 32)
+                if pa < pb:
+                    args = (pa - start, pa, pb - pa, end, None)
+                    self.pin.plan(*args)
+                    calls.append(("pin", args))
+            if (
+                not self.rep_book_ok()
+            ):  # (the chunk's ring rows or mask were direct values: never equal to the capture's calls)
+                calls.append(("rep_direct", (getattr(self, "rep_write", None), getattr(self, "rep_mask", None))))
+            self._after_ring_write(end)
+            return calls
         for q in range(g.n):
             a, b = max(lo - start, q * g.q_rows), min(hi - start, (q + 1) * g.q_rows)
             if a < b:
@@ -1213,6 +1291,17 @@ class TtWindowCache:
                     calls.append(("pin", args))
         self._after_ring_write(end)
         return calls
+
+    def rep_book_ok(self) -> bool:
+        """PONE_P_TRACE_RING_REP: the last write was write()'s replicated one with its ring rows by P's words (rep_write "ind") and its
+        pad mask by the device threshold or none (rep_mask "ind" / "none", set by _window_rows). Otherwise book_own_write adds a
+        ("rep_direct", ..) call no capture records, so a capture of such a chunk is refused (its rows / mask were baked).
+        """
+        return (
+            ring_rep_trace_on()
+            and getattr(self, "rep_write", None) == "ind"
+            and getattr(self, "rep_mask", None) in ("ind", "none")
+        )
 
     def carry_ids_at(self, start: int) -> torch.Tensor:
         """trace B step 3: the carry ids F-S10's fixed read takes for a chunk at ``start`` (ring_carry_ids of the ring the carry comes
@@ -2036,10 +2125,19 @@ class TtWindowAttention:
             full = nxt
         if self.fold and end - start == g.chunk:  # GLUE_FOLD=on (P.19): no pad rows, the mask would multiply by 1
             masked = full
+            cache.rep_mask = "none"
         else:
+            vt = None
+            if (
+                ring_rep_trace_on()
+            ):  # (the 1024 lane's trace B: the threshold as device data, as mask_chip; None: the host float)
+                from . import chunk_scalars
+
+                vt = chunk_scalars.valid_rows_f32(self.mesh, 1, end - start)
+            cache.rep_mask = "ind" if vt is not None else "host"
             keep = ttnn.lt(  # (FIX.36: capped, rule 18)
                 self.tables.iota,
-                float(end - start),
+                float(end - start) if vt is None else vt,
                 dtype=ttnn.bfloat16,
                 memory_config=DRAM,
                 sub_core_grids=sub_cores(full),

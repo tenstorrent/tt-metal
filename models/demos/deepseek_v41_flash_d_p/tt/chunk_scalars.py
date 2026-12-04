@@ -194,6 +194,13 @@ def ring_pieces(ctx: dict, q_rows: int, n: int) -> list:
     return vals + [0] * (3 * RING_PIECES - len(vals))
 
 
+def ring_rep(ctx: dict, rows: int) -> list:
+    """the replicated window write's ring pieces (TtWindowCache.write below 128 query rows a chip: every chip the chunk's last ring span
+    from the gathered [rows, 512] rows) = ring_pieces with one "chip" of all ``rows``: at most two pieces (the wrap), flattened, padded
+    to 6 (attention._ring_rep_ind, PONE_P_TRACE_RING_REP)"""
+    return ring_pieces(ctx, int(rows), 1)[:6]
+
+
 def snap_codes(ctx: dict, q_rows: int, kv_block: int = 64, owned: bool = True) -> list:
     """SnapshotSend's dynamic values (rrp, cp) of a FULL continued chunk whose ring holds its last 128 rows (every block
     of the snapshot written by this chunk, owner = the chip whose rows they are): blocks k0 = 0, 32, 64, 96 at positions
