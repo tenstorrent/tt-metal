@@ -44,13 +44,14 @@ struct Entry {
 // (M, th, tile width, in L1, out L1, in sharded, out sharded, activation, output dtype, plan, the preallocated output's
 // shape / dtype / tile ("" when allocated by the call): FIX-5; input dtype (NAT))
 using Key = std::tuple<uint32_t, uint32_t, uint32_t, bool, bool, bool, bool, std::string, uint8_t, std::string, std::string,
-                       uint8_t>;
+                       uint8_t, bool>;  // (+ a fused bias, NAT)
 struct Last {
     std::shared_ptr<const Entry> e;
     uint32_t M = 0, th = 32;
     cost::CostEpi epi;
     std::string mlp_mode;  // set by mlp() on the gate / up weight
     std::vector<std::string> io;  // set by matmul_io() after the call
+    bool bias_fused = false;      // NAT: the call's bias was added in the kernels
 };
 
 }  // namespace ttnn::experimental::automatmul::native_detail
@@ -216,10 +217,15 @@ std::vector<prim::Automatmul2DChunk> chunks_of(const cost::PlanC& p) {
 
 Tensor launch(
     const Entry& e, const Tensor& a, const Tensor& w, const std::shared_ptr<const prim::WeightLayout>& layout,
-    const std::optional<std::string>& activation, prim::Dt odt, const tt::tt_metal::MemoryConfig& omc,
+    const std::optional<std::string>& activation_in, prim::Dt odt, const tt::tt_metal::MemoryConfig& omc,
     const std::optional<Tensor>& output, const std::string& kernel_dir, bool arg_tables, uint32_t th,
-    const std::optional<std::string>& force) {
+    const std::optional<std::string>& force, const std::optional<Tensor>& bias_in) {
     const auto bt = omc.buffer_type();
+    // NAT: BANDS / GATHER fuse a bias (before the activation); any other mode runs without both and the caller adds
+    // them after (matmul_io)
+    const bool fuse = bias_in.has_value() && (e.l1s ? e.l1s_choice.gather : e.call.plan.mode == "BANDS");
+    const std::optional<Tensor> bias = fuse ? bias_in : std::nullopt;
+    const std::optional<std::string> activation = (bias_in.has_value() && !fuse) ? std::nullopt : activation_in;
     if (e.l1s) {
         const auto& c = e.l1s_choice;
         if (c.gather) {
@@ -227,7 +233,7 @@ Tensor launch(
             g.bands = bands_cfg(c.P, c.cs, c.ks, th, c.variant);
             g.s_force = c.s_force;
             return automatmul_gather(a, w, layout, g, activation, odt, omc, e.cb_room, kernel_dir, output,
-                                     arg_tables);
+                                     arg_tables, bias);
         }
         if (c.native2d && c.interleaved) {
             // NAT: the 2D program on the tensors as they are: the sharded input read through the tt in0 sender's
@@ -308,7 +314,7 @@ Tensor launch(
     const auto& p = e.call.plan;
     if (p.mode == "BANDS") {
         return automatmul_bands(a, w, layout, bands_cfg(p.P, p.cs, p.ks, p.tile_h, *p.variant), activation, odt,
-                                bt, e.cb_room, kernel_dir, output, arg_tables);
+                                bt, e.cb_room, kernel_dir, output, arg_tables, bias);
     }
     if (p.mode == "2D") {
         return automatmul_2d(a, w, layout, chunks_of(p), activation, odt, bt, e.cb_room, kernel_dir, output, arg_tables);
@@ -358,7 +364,8 @@ Tensor matmul(
     const std::optional<Tensor>& output,
     const std::optional<std::string>& force,
     const std::string& kernel_dir,
-    bool arg_tables) {
+    bool arg_tables,
+    const std::optional<Tensor>& bias) {
     const auto& shape = a.logical_shape();
     auto refuse = [](const std::string& m) { throw std::invalid_argument("automatmul: " + m); };
     if (shape.rank() < 2) {
@@ -425,8 +432,9 @@ Tensor matmul(
     epi.act = prim::hw::act_variant(prim::hw::act_key(activation), odt);
     epi.odt = odt;
     epi.idt = idt;
+    epi.bias = bias.has_value();
     const Key key{M, th, tile.get_width(), in_l1, out_l1, in_sh, out_sh, activation.value_or(""), uint8_t(odt),
-                  force.value_or(""), out_sig, uint8_t(idt)};
+                  force.value_or(""), out_sig, uint8_t(idt), bias.has_value()};
     auto& cache = cache_of(*layout);
     std::shared_ptr<const Entry> e;
     {
@@ -453,8 +461,19 @@ Tensor matmul(
         e = it->second;
         cache.last = Last{e, M, th, epi, {}};  // (an L1S fallback's inner call records itself after this)
     }
+    // NAT: the call, and whether its bias was fused (recorded on the weight's last call for matmul_io)
+    auto launch_rec = [&](const Entry& en) {
+        Tensor y = launch(en, a, w, layout, activation, odt, omc, output, kernel_dir, arg_tables, th, force, bias);
+        if (bias.has_value()) {
+            std::lock_guard<std::mutex> lock(cache.mu);
+            if (cache.last) {
+                cache.last->bias_fused = en.l1s ? en.l1s_choice.gather : en.call.plan.mode == "BANDS";
+            }
+        }
+        return y;
+    };
     try {
-        return launch(*e, a, w, layout, activation, odt, omc, output, kernel_dir, arg_tables, th, force);
+        return launch_rec(*e);
     } catch (const std::exception& ex) {
         if (std::string(ex.what()).find("ircular buffer") == std::string::npos) {
             throw;
@@ -470,7 +489,7 @@ Tensor matmul(
                 plan_entry(a, *layout, epi, M, th, in_l1, out_l1, in_sh, out_sh, output.has_value(), force));
             cache.last = Last{e, M, th, epi, {}};
         }
-        return launch(*e, a, w, layout, activation, odt, omc, output, kernel_dir, arg_tables, th, force);
+        return launch_rec(*e);
     }
 }
 
@@ -533,6 +552,12 @@ Tensor mlp(
     return y;
 }
 
+bool last_bias_fused(const prim::WeightLayout& w) {
+    auto& cache = cache_of(w);
+    std::lock_guard<std::mutex> lock(cache.mu);
+    return cache.last && cache.last->bias_fused;
+}
+
 void set_last_io(const prim::WeightLayout& w, const std::vector<std::string>& io) {
     auto& cache = cache_of(w);
     std::lock_guard<std::mutex> lock(cache.mu);
@@ -571,6 +596,7 @@ std::optional<CallInfo> last_info(const prim::WeightLayout& w) {
     epi.act = L->epi.act;
     epi.odt = L->epi.odt;
     epi.idt = L->epi.idt;
+    epi.bias = L->epi.bias;
     auto bands = [&](const prim::AutomatmulBandsProgramConfig& c) {
         ci.P = c.P;
         ci.cs = c.cs;

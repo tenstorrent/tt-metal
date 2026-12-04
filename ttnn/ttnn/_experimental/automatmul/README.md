@@ -33,14 +33,16 @@ y = amm.linear(x, w, bias=b, dtype=ttnn.bfloat8_b, memory_config=mc,            
 
 | | native | converted (one op) |
 |---|---|---|
-| activation `a` | `[..., M, K]` bf16 TILE 32x32 (8/16x32 at M <= 32), DRAM / L1 interleaved, L1 width / height / block sharded (any grid, COL_MAJOR width, uneven last shard); leading dims folded into M as a view | bf8 / bf4 / fp32 (typecast), ROW_MAJOR (tilize), 16x32 tiles above M = 32 (retile), DRAM sharded / L1 block COL_MAJOR / ND sharded (to interleaved), `transpose_a` |
+| activation `a` | `[..., M, K]` bf16 / bf8 / bf4 / fp32 TILE 32x32 (bf16 also 8/16x32 at M <= 32), DRAM / L1 interleaved, L1 width / height / block sharded at any M (any grid, ROW_MAJOR or COL_MAJOR, uneven last shard); leading dims folded into M as a view | bf8 / bf4 / fp32 in tiny tiles (typecast), ROW_MAJOR (tilize), 16x32 tiles above M = 32 (retile), DRAM sharded / ND sharded (to interleaved), `transpose_a` |
 | weight | `prepare_weight` (torch `[K, N]`, `K % 32 == 0`, any N; bf16 / bf8 / bf4), or a ttnn DRAM WIDTH_SHARDED (8 banks, the last shard may be partial) / DRAM interleaved (`ceil(N/32) % 8 == 0`) weight read in place | anything else through `prepare_weight(device, w)` once (host): `transpose_b=True`, L1, other N, row-major, fp32 |
-| output | bf16 / fp32, tiles of the input's height, DRAM (default) / L1 interleaved, L1 sharded with a spec or `L1_WIDTH_SHARDED_MEMORY_CONFIG`; a preallocated output of that spec | bf8 / bf4 (typecast), DRAM sharded, L1 block COL_MAJOR (to_memory_config), a preallocated output of another dtype / placement / layout (copy), `untilize_out` |
+| output | bf16 / fp32 / bf8 / bf4 (block-float in 32x32 tiles), tiles of the input's height, DRAM (default) / L1 interleaved, L1 sharded with a spec (ROW_MAJOR or COL_MAJOR) or `L1_WIDTH_SHARDED_MEMORY_CONFIG`; a preallocated output of that spec | bf8 / bf4 in tiny tiles or with a bias (typecast), DRAM sharded (to_memory_config), a preallocated output of another dtype / placement / layout (copy), `untilize_out` |
 | epilogue | fused activation (`activation=` or `program_config.fused_activation`; see "Fused activation"), SwiGLU on a paired weight | `bias` (`ttnn.add` after the matmul, the activation after it: `act(a W + b)`) |
 | arguments | `compute_kernel_config` (fidelity of a plain weight; fp32 accumulation always), `program_config` / `core_grid` (accepted, ignored but for `fused_activation` / `untilize_out`), `output_tile` = the output's tile, trace, program cache, any mesh shape | |
 | devices | one Blackhole die, or a mesh of them (same program on every die; weights replicated or split per device) | |
 
-`dtype=None` gives the input's dtype, as `ttnn.matmul` (bf16 in, bf16 out; bf8 in, bf8 out).
+`dtype=None` gives the input's dtype, as `ttnn.matmul` (bf16 in, bf16 out; bf8 in, bf8 out, packed by the kernels).
+NAT (2026-12-04): what tt-metal's own matmul takes natively, cell by cell, and automatmul's status for each:
+`SUPPORT_MATRIX.md` "tt-metal (main 21a3626) native support"; DESIGN.md §2.24.
 
 **Not supported** (refused with `ValueError`, each message names the fix where there is one):
 
@@ -264,11 +266,12 @@ Two ways to run, chosen per call by the same cost models:
 | mode | how | strong when | weak when |
 |---|---|---|---|
 | **GATHER** (BANDS on the shards) | BANDS' activation senders read contiguous runs straight out of the input shards (one read per tile row and shard), up to four senders. At decode the K split is also considered for strips of at most 2 tiles. | No conversion: decode and small M (every decode point and 17 of 20 mid-M Qwen points faster than tuned tt-metal). | BANDS' limits: narrow N at M >= 128 has only 8-20 strips. |
-| **convert + interleaved planner** | The input is converted to interleaved L1, the interleaved planner's choice (2D or ROWS) runs, the output is converted back to the requested shards. | Where 2D / ROWS beat BANDS by more than the conversions (shared_fused M=128: 12.8 vs 21.0 us). | Two conversions (`conversion_us`: 1.4 us each plus the bytes at ~400 GB/s). |
+| **2D on the shards** (NAT, 2026-12-04) | The 2D program reads the sharded input through the tt in0 sender's TensorAccessor (each page from its shard core) and its writers write the output's shards (or an interleaved output) through theirs. | Prefill and mid M: no conversion at any M. | Senders whose rows share one shard share its core's NoC port (priced: `in0_shard_cap`), e.g. a width-sharded input read by many grid rows. |
+| convert + interleaved planner (fallback) | The input is converted to interleaved L1, the interleaved planner's choice runs, the output is converted back. | Only where no 2D configuration fits. | Two conversions. |
 
-The planner estimates GATHER as BANDS and the second as the interleaved plan plus `conversion_us`, and takes the
-cheaper. Above M = 256 (`BANDS_MAX_M`) GATHER is not priced unless forced (`plan="gather"`, `"BANDS"` or a band
-count), as in the interleaved planner: the conversion route runs. The kernels write sharded outputs in L1 only; a DRAM-sharded `memory_config` or `output_tensor` is written DRAM
+The planner prices GATHER (BANDS) against the native 2D plan and takes the cheaper; the conversion route runs only
+where no 2D plan fits. Above M = 256 (`BANDS_MAX_M`) GATHER is not priced unless forced (`plan="gather"`, `"BANDS"` or a
+band count), as in the interleaved planner: the 2D program runs on the shards. The kernels write sharded outputs in L1 only; a DRAM-sharded `memory_config` or `output_tensor` is written DRAM
 interleaved and converted (IO, 2026-12-01; refused on both routes from 2026-11-27 to then).
 
 **L1 room.** With L1 inputs or outputs, the planners budget their circular buffers to the L1 the caller's tensors

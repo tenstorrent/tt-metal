@@ -7,8 +7,9 @@
 //   native:    passed to matmul() as it is (the kernels read / write it in place), or
 //   converted: one ttnn op turns it into what matmul() reads (before) or what the caller asked for (after), or
 //   refused:   std::invalid_argument (Python ValueError) before anything runs.
-// matmul() itself is unchanged: its call cache, planner and programs see only native configurations. The conversions
-// a call ran are recorded in last_info()["io"].
+// matmul() sees only native configurations. The conversions a call ran are recorded in last_info()["io"]. NAT
+// (2026-12-04): bf8 / bf4 / fp32 activations and bf8 / bf4 outputs (32x32 tiles), L1 block COL_MAJOR and L1-sharded
+// tensors at any M are native (no op here; DESIGN.md §2.24).
 
 #include "native_matmul.hpp"
 
@@ -299,7 +300,22 @@ Tensor io_impl(
     // the kernels pack every float dtype from the fp32 Dst (NAT, IO-1) in 32x32 tiles; block-float outputs in tiny
     // tiles, or with a bias added after the call (rounded once, after the add), are packed bf16 and converted
     const bool bfp_out = out_dt == DataType::BFLOAT8_B || out_dt == DataType::BFLOAT4_B;
-    const DataType core_dt = (bfp_out && (th != 32 || bias.has_value())) ? DataType::BFLOAT16 : out_dt;
+    // NAT: a bias the kernels can fuse (BANDS / GATHER, when the planner picks them): one bf16 tile row [N] in 32x32
+    // tiles, interleaved, an interleaved output; matmul() reports whether it fused it (else: added after, below)
+    bool bias_try = false;
+    if (bias.has_value()) {
+        const auto& bs = bias->logical_shape();
+        uint64_t lead = 1;
+        for (size_t i = 0; i + 1 < bs.rank(); ++i) {
+            lead *= bs[i];
+        }
+        const auto bt = bias->tensor_spec().tile();
+        bias_try = th == 32 && !pair && lead == 1 && bs[-1] == (pair ? layout->n_half : layout->N) &&
+                   bias->layout() == Layout::TILE && bt.get_height() == 32 && bt.get_width() == 32 &&
+                   bias->dtype() == DataType::BFLOAT16 && !sharded(bias->memory_config()) && !sharded(want_mc) &&
+                   bias->is_allocated() && bias->storage_type() == StorageType::DEVICE;
+    }
+    const DataType core_dt = (bfp_out && (th != 32 || (bias.has_value() && !bias_try))) ? DataType::BFLOAT16 : out_dt;
     const bool dt_native = out_dt == core_dt;
     // (with a bias the matmul writes interleaved: the add then runs on interleaved operands, and a sharded result is
     // made by one to_memory_config after it)
@@ -330,7 +346,7 @@ Tensor io_impl(
         out_inplace = !bias.has_value() && output->layout() == Layout::TILE && output->dtype() == core_dt &&
                       ot.get_height() == th && ot.get_width() == 32 && mc_native && out_dt == output->dtype();
     }
-    const bool post = bias.has_value() || !dt_native || !mc_native || (output.has_value() && !out_inplace);
+    const bool post0 = !dt_native || !mc_native || (output.has_value() && !out_inplace);
     // matmul()'s own output: the requested placement where it writes that natively, else interleaved in the requested
     // buffer type (DRAM for a DRAM-sharded request)
     const MemoryConfig core_mc = mc_native ? want_mc : interleaved(want_mc.buffer_type());
@@ -350,10 +366,12 @@ Tensor io_impl(
         }())
                         : *output;
     }
-    const auto core_act = bias.has_value() ? std::nullopt : activation;  // act(x W + b): the activation after the bias
+    // act(x W + b): the activation after the bias (a bias matmul() may fuse goes with it; it drops both if it cannot)
+    const auto core_act = (bias.has_value() && !bias_try) ? std::nullopt : activation;
     std::optional<Tensor> yc;
     try {
-        yc = matmul(a, w, layout, core_act, dt_of(core_dt), core_mc, core_out, force, kernel_dir, arg_tables);
+        yc = matmul(a, w, layout, core_act, dt_of(core_dt), core_mc, core_out, force, kernel_dir, arg_tables,
+                    bias_try ? bias : std::nullopt);
     } catch (const std::invalid_argument&) {
         if (th == 32 || !allow_tiny || force.has_value()) {
             throw;
@@ -376,6 +394,9 @@ Tensor io_impl(
         return r;
     }
     Tensor y = *yc;
+    // NAT: the bias still to add (none when the kernels fused it)
+    const bool bias_after = bias.has_value() && !(bias_try && last_bias_fused(*layout));
+    const bool post = post0 || bias_after;
     if (out_inplace) {
         for (auto& t : temps) {
             t.deallocate(true);
@@ -396,7 +417,7 @@ Tensor io_impl(
         set_last_io(*layout, io);
         return y;
     }
-    if (bias.has_value()) {
+    if (bias_after) {
         std::vector<operations::unary::EltwiseUnaryWithParam> acts;
         if (activation.has_value()) {
             acts.push_back(unary_of(*activation));

@@ -81,6 +81,8 @@ struct Epilogue {
     std::optional<ActKey> act;
     Dt odt = Dt::BF16;  // the output's dtype (packed from the fp32 Dst)
     Dt idt = Dt::BF16;  // the activation's dtype (unpacked to SrcB as it is)
+    // NAT: a fused bias (one bf16 tile row [N], added to the fp32 result before the activation; BANDS / GATHER)
+    bool bias = false;
     bool fp32_out() const { return odt == Dt::FP32; }
 };
 
@@ -92,6 +94,8 @@ struct CallIo {
     bool in_sharded = false, out_sharded = false;  // NAT: L1-sharded tensors addressed through their TensorAccessor
     uint32_t a_addr = 0, w_addr = 0, out_addr = 0;
     std::vector<uint32_t> a_accessor_ct, out_accessor_ct;  // TensorAccessorArgs(...).get_compile_time_args()
+    uint32_t bias_addr = 0;                                 // NAT: the fused bias (io index 3)
+    std::vector<uint32_t> bias_accessor_ct;
     std::optional<uint32_t> cb_room;                       // L1 left for CBs (None: the full budgets)
     std::string kernel_dir;                                // where automatmul's kernels live
 };

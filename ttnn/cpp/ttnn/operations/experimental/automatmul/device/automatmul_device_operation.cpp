@@ -225,7 +225,7 @@ uint64_t native_launch_hash(const NativeLaunch& L, const AutomatmulInputs& t) {
         }
     }
     for (uint64_t v : {uint64_t(L.cb_room.value_or(0)), uint64_t(L.cb_room.has_value()), uint64_t(L.epi.odt),
-                       uint64_t(L.epi.idt), uint64_t(L.arg_tables)}) {
+                       uint64_t(L.epi.idt), uint64_t(L.epi.bias), uint64_t(L.arg_tables)}) {
         combine(h, v);
     }
     if (L.epi.act.has_value()) {
@@ -264,9 +264,10 @@ Tensor automatmul_native_launch(
     const Tensor& output,
     const ttnn::experimental::prim::automatmul::NativeLaunch& launch,
     const std::optional<Tensor>& w2,
-    const std::optional<Tensor>& hidden) {
+    const std::optional<Tensor>& hidden,
+    const std::optional<Tensor>& bias) {
     using Op = ttnn::experimental::prim::automatmul::AutomatmulDeviceOperation;
-    Op::tensor_args_t args{a, w, output, w2, hidden};
+    Op::tensor_args_t args{a, w, output, w2, hidden, bias};
     Op::operation_attributes_t attrs{
         .spec = nullptr,
         .mesh_spec = nullptr,

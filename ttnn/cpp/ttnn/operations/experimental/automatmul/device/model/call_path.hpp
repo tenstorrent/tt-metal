@@ -13,6 +13,7 @@
 #include <string>
 
 #include "planner.hpp"
+#include "../amm_hw.hpp"
 
 namespace tt::tt_metal::distributed {
 class MeshDevice;
@@ -57,7 +58,23 @@ L1sChoice l1s_choice(
     const WeightLayout& w, const CostEpi& epi, std::optional<uint32_t> cb_room, uint32_t M, uint32_t th, bool in_l1,
     bool out_l1, bool in_sharded, bool out_sharded, bool force_2d, const std::optional<std::string>& force = std::nullopt,
     const std::map<std::string, uint32_t>& ov = {}, bool gather_asked = false, uint32_t in_mh = 0, uint32_t in_kw = 0);
-double conversion_us(double in_bytes, double out_bytes);
+// a ttnn conversion op's traced time (one per non-zero byte count): fixed + bytes at the measured rate [M] (_l1s)
+inline constexpr double CONV_FIXED_US = 1.4, CONV_GBPS = 400.0;
+inline double conversion_us(double in_bytes, double out_bytes) {
+    double s = 0;
+    for (double b : {in_bytes, out_bytes}) {
+        if (b) {
+            s += CONV_FIXED_US + b / (CONV_GBPS * 1e3);
+        }
+    }
+    return s;
+}
+// NAT: a bias added after the call (modes without the fused bias: 2D / 1D / ROWS): one eltwise op over the output,
+// priced as a conversion of its bytes read and written [A: the add runs at the conversion rate]
+inline double bias_add_us(uint32_t M, uint32_t out_N, Dt odt) {
+    const double ob = double(hw::dt_tile_bytes(odt, 32)) / 1024.0;
+    return conversion_us(2.0 * double(M) * double(out_N) * ob, 0.0);
+}
 
 // _mlp.mlp_price: (fused us or nullopt, split us, the fused plan's choice)
 struct MlpChoice {

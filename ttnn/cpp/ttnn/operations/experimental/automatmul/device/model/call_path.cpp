@@ -41,7 +41,6 @@ namespace ttnn::experimental::prim::automatmul::cost {
 
 namespace {
 constexpr uint32_t L1_BUDGET5 = 1400 * 1024, L1_CB_BUDGET_2D = 1400 * 1024;
-constexpr double CONV_FIXED_US = 1.4, CONV_GBPS = 400.0;
 constexpr double CH_GBPS = 63.4;  // _cost_bands.C.CH_GBPS
 constexpr uint32_t ACT_AHEAD = 2;
 constexpr std::array<double, 6> ROOM_SPLITS{0.2, 0.25, 0.3, 0.35, 0.4, 0.5};
@@ -74,7 +73,8 @@ CallPlan plan_call(
     CallPlan r{pl.plan(M, th, force, in_l1, out_l1).first, false};
     // (the half-tile view reads / writes the top or bottom 16 rows of a 32-row tile as contiguous bytes: bf16 / fp32
     // only; a block-float tile keeps its exponents apart from its mantissas)
-    const bool half_ok = epi.idt == Dt::BF16 && (epi.odt == Dt::BF16 || epi.odt == Dt::FP32);
+    // (a fused bias needs 32-row tiles: its bias CB holds 32-row bf16 tiles)
+    const bool half_ok = epi.idt == Dt::BF16 && (epi.odt == Dt::BF16 || epi.odt == Dt::FP32) && !epi.bias;
     if (std::holds_alternative<std::monostate>(force) && th == 32 && M <= 16 && half_ok) {
         CostEpi e16 = epi;
         e16.half32 = true;
@@ -87,15 +87,6 @@ CallPlan plan_call(
     return r;
 }
 
-double conversion_us(double in_bytes, double out_bytes) {
-    double s = 0;
-    for (double b : {in_bytes, out_bytes}) {
-        if (b) {
-            s += CONV_FIXED_US + b / (CONV_GBPS * 1e3);
-        }
-    }
-    return s;
-}
 
 L1sChoice l1s_choice(
     const WeightLayout& w, const CostEpi& epi, std::optional<uint32_t> cb_room, uint32_t M, uint32_t th, bool in_l1,
@@ -138,6 +129,9 @@ L1sChoice l1s_choice(
         if (!force.has_value() && ov.empty() && M > 32) {
             // NAT: the native 2D plan against GATHER; the conversion route only where no 2D plan fits
             if (auto pn = native2d()) {
+                if (epi.bias) {  // NAT: the 2D plan adds a bias after the call
+                    pn->t_us += bias_add_us(M, hw::is_pair(epi.act) ? w.n_half : w.N, epi.odt);
+                }
                 if (!p || pn->t_us < p->t_us) {
                     out.interleaved = pn;
                     out.native2d = true;

@@ -28,6 +28,9 @@
 // AMM_OUT_PAIR (define; the SwiGLU epilogue): the compute packed one output tile per gate / up pair, so this core's
 //   output is m_r x w / 2 tiles at output column c0 / 2 (Nt_out is the output's width); the K-split partials keep w.
 // The output tile size is cb_out's (bf16 or fp32 output).
+// AMM_BIAS (define, = cb_bias; NAT 2026-12-04): a fused bias. Runtime arg 34 is the bias tensor's address, its
+//   TensorAccessor args follow the K-split args; an output core (has_out == 1) reads its w bias tiles (output columns
+//   c0 .. c0 + w - 1, through AMM_OCOL) into cb_bias before the stream; the compute adds them after all of K.
 // AMM_OUT_WVC (define; DRAM output written on NoC1): pages of banks 4-7 (NoC1 doors at x = 9) go on static VC 3, banks
 //   0-3 (x = 0) on NOC_UNICAST_WRITE_VC (1), as amm_out_r1.h: a door row's two NoC1 doors share its westbound links,
 //   and on one VC a page blocked at one door holds the other door's pages behind it (wormhole; DESIGN.md 2.18 N15,
@@ -108,6 +111,21 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* credit = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(credit_addr);
     const uint32_t ring = get_write_ptr(cb_in0);
     const uint32_t nchunk = (nb + G - 1) / G;
+#ifdef AMM_BIAS
+    if (has_out == 1) {  // the bias tiles of this core's output columns, before the stream (the compute needs them last)
+        constexpr uint32_t cb_bias = AMM_BIAS;
+        constexpr auto bias_args = TensorAccessorArgs<out_args.next_compile_time_args_offset() + 3>();
+        const auto s_bias = TensorAccessor(bias_args, get_arg_val<uint32_t>(34));
+        const uint32_t btb = get_tile_size(cb_bias);
+        cb_reserve_back(cb_bias, w);
+        const uint32_t l1b = get_write_ptr(cb_bias);
+        for (uint32_t n = 0; n < w; ++n) {
+            noc_async_read_page(AMM_OCOL(c0 + n), s_bias, l1b + n * btb);
+        }
+        noc_async_read_barrier();
+        cb_push_back(cb_bias, w);
+    }
+#endif
 
     if constexpr (act_skip) {
         cb_reserve_back(cb_in0, nb * blk);

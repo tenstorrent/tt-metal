@@ -198,6 +198,7 @@ std::optional<Plan> build(const WeightLayout& w, const CostEpi& epi, const Build
     e.act = epi.act;
     e.odt = epi.odt;
     e.idt = epi.idt;
+    e.bias = epi.bias;
     const auto sh_ = bands::shape5(w, e, a.M, a.P, a.th, a.cs, a.ks, a.l1b_kb, a.cb_room);
     if (!sh_) {
         return std::nullopt;

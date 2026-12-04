@@ -12,6 +12,7 @@
 #include <stdexcept>
 
 #include "../amm_hw.hpp"
+#include "call_path.hpp"
 #include "../bands/bands_geometry.hpp"
 #include "../rows/rows_program.hpp"
 
@@ -151,6 +152,7 @@ std::optional<PlanC> Planner::rows(uint32_t M, bool in_l1, bool out_l1) {
     e.act = epi_.act;
     e.odt = epi_.odt;
     e.idt = epi_.idt;
+    e.bias = epi_.bias;
     const auto sh = rows::shape(w_, e, M, cb_room_);
     if (!sh) {
         return std::nullopt;
@@ -190,6 +192,12 @@ std::vector<PlanC> Planner::plan_others(uint32_t M, std::optional<uint32_t> th, 
         auto pr = rows(M, in_l1, out_l1);
         if (pr) {
             out.push_back(*pr);
+        }
+    }
+    if (epi_.bias) {  // NAT: these modes add a bias after the call (BANDS / GATHER fuse it)
+        const uint32_t out_N = hw::is_pair(epi_.act) ? w_.n_half : w_.N;
+        for (auto& p : out) {
+            p.t_us += bias_add_us(M, out_N, epi_.odt);
         }
     }
     return out;
@@ -252,6 +260,7 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     e.act = epi_.act;
     e.odt = epi_.odt;
     e.idt = epi_.idt;
+    e.bias = epi_.bias;
     if (!fnone || M <= BANDS_MAX_M) {
         const auto G = w_.live();
         for (uint32_t P = 1; P <= w_.gy; ++P) {

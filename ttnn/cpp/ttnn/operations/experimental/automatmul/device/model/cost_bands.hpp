@@ -57,6 +57,7 @@ struct CostEpi {
     Dt odt = Dt::BF16;  // output dtype (bytes: hw::out_scale / out_tile_bytes)
     Dt idt = Dt::BF16;  // activation dtype (bytes: hw::in_scale / dt_tile_bytes)
     bool half32 = false;
+    bool bias = false;  // NAT: a fused bias (BANDS / GATHER native; other modes add it after: bias_add_us)
     bool fp32_out() const { return odt == Dt::FP32; }
 };
 

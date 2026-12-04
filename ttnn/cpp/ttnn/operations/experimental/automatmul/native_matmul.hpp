@@ -36,15 +36,20 @@ Tensor matmul(
     const std::optional<Tensor>& output,
     const std::optional<std::string>& force,
     const std::string& kernel_dir,
-    bool arg_tables = true);
+    bool arg_tables = true,
+    const std::optional<Tensor>& bias = std::nullopt);
+// NAT: whether the weight's last matmul() fused its bias (BANDS / GATHER: added in the kernels before the activation).
+// false: the call ran without the bias and without the activation; the caller adds both after (matmul_io).
+bool last_bias_fused(const ttnn::experimental::prim::automatmul::WeightLayout& w);
 
 // The public matmul entry (ttnn.experimental.automatmul_matmul; IO, 2026-12-01): every input / output configuration
 // is served by matmul() as it is (native), converted by one ttnn op to what matmul() reads or to what the caller asked
 // for (converted), or refused with std::invalid_argument (SUPPORT_MATRIX.md, DESIGN.md §2.22).
-//   a: [..., M, K], any float dtype (bf16 native; bf8 / bf4 / fp32 typecast to bf16), TILE (8/16/32 x 32 tiles) or
-//      ROW_MAJOR (tilized), DRAM / L1 interleaved or L1 sharded (native), DRAM sharded (made interleaved); leading dims
+//   a: [..., M, K], bf16 / bf8 / bf4 / fp32 (native in 32x32 tiles; NAT), TILE (8/16/32 x 32 tiles) or ROW_MAJOR
+//      (tilized), DRAM / L1 interleaved or L1 sharded at any M (native), DRAM sharded (made interleaved); leading dims
 //      against one weight are folded into M as a view (no copy).
-//   dtype: the output dtype; nullopt = the input's dtype (as ttnn.matmul). bf16 / fp32 native, bf8 / bf4 converted.
+//   dtype: the output dtype; nullopt = the input's dtype (as ttnn.matmul). All four packed by the kernels (32x32
+//      tiles); block-float in tiny tiles or with a bias: bf16, then typecast.
 //   memory_config / output: as matmul(); DRAM-sharded or L1 shard specs the writers do not address are converted from
 //      an interleaved result; a preallocated output of another dtype / placement / layout is filled by a copy.
 //   bias: added after the matmul (ttnn::add, the activation applied after it: act(a W + b), as ttnn.linear).

@@ -52,7 +52,12 @@ void kernel_main() {
     constexpr bool IS_DRAM = IN_MODE == 1;
     constexpr auto in_args = TensorAccessorArgs<22>();
     constexpr auto out_args = TensorAccessorArgs<in_args.next_compile_time_args_offset()>();
+#ifdef AMM_BIAS
+    constexpr auto bias_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();  // (NAT)
+    constexpr uint32_t IN_TAB = bias_args.next_compile_time_args_offset();
+#else
     constexpr uint32_t IN_TAB = out_args.next_compile_time_args_offset();
+#endif
     constexpr uint32_t OUT_TAB = IN_TAB + INS;
 
     const uint32_t role = get_arg_val<uint32_t>(0);
@@ -83,6 +88,20 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* credit = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(credit_addr);
     const uint32_t ring = get_write_ptr(cb_in0);
     const uint32_t nchunk = (nb + G - 1) / G;
+#ifdef AMM_BIAS
+    if (has_out == 1) {  // NAT: the bias tiles of this core's output columns (as astream_out.cpp)
+        constexpr uint32_t cb_bias = AMM_BIAS;
+        const auto s_bias = TensorAccessor(bias_args, get_arg_val<uint32_t>(34));
+        const uint32_t btb = get_tile_size(cb_bias);
+        cb_reserve_back(cb_bias, w);
+        const uint32_t l1b = get_write_ptr(cb_bias);
+        for (uint32_t n = 0; n < w; ++n) {
+            noc_async_read_page(AMM_OCOL(c0 + n), s_bias, l1b + n * btb);
+        }
+        noc_async_read_barrier();
+        cb_push_back(cb_bias, w);
+    }
+#endif
 
     // a run of n K tiles of tile row `row` starting at tile column k, inside one shard (sharded input)
     auto read_run = [&](uint32_t row, uint32_t k, uint32_t n, uint32_t l1) {

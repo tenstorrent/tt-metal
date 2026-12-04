@@ -14,6 +14,83 @@ configurations (DESIGN.md §2.22 IO). "Model rows" counts the static-weight call
 QB2 demo on main; 2026-12-01, about 124 rows, +-2). Tests are in `tests/ttnn/unit_tests/operations/matmul/`.
 
 
+## tt-metal (main 21a3626) native support, cell by cell, and automatmul's status (NAT, 2026-12-04)
+
+Source: `ttnn/cpp/ttnn/operations/matmul/` at 21a3626 (validation `matmul_device_operation.cpp` = DO, `matmul.cpp` = MM,
+`config/matmul_program_config.cpp` = PC, factories F2D / F1D / FRO (reuse) / FDS (DRAM-sharded) / FBH (batched
+height-sharded DRAM) / FMC (multicore)); file:line citations in `qwen38-mm-bw/fp_model/NAT_HANDOVER.md` §2. "tt native":
+some program factory reads / writes the tensor as given (the configs that do are named); "tt refused": every path fails
+(validation TT_FATAL, or a program-build failure); "tt converts": ttnn.matmul / linear itself runs another ttnn op.
+automatmul: **native** (its kernels read / write it as given), **converted** (one ttnn op around the call:
+`w.last_info["io"]`), **refused** (ValueError). The DRAM-sharded rows were run on hardware (QB2 p04t01,
+`fp_model/nat/dram_shard_probe.py`, results `fp_model/nat/results/dram_probe*`).
+
+### Activation (in0)
+
+| cell | tt-metal | automatmul |
+|---|---|---|
+| DRAM / L1 interleaved | native (every config) | **native** |
+| L1 width-sharded, ROW_MAJOR | native (1D in0-mcast, 1D gather, DRAMSharded) | **native**: GATHER (M <= 256) or the 2D program reading the shards (any M; NAT) |
+| L1 height-sharded, ROW_MAJOR | native (1D in1-mcast, 2D one column, reuse, batched-HS) | **native** (GATHER / 2D) |
+| L1 block-sharded, ROW_MAJOR | native (2D, reuse) | **native** (GATHER / 2D) |
+| L1 block-sharded, COL_MAJOR | native (2D with transpose_mcast; the default config picks it) | **native** (NAT: shard rows along x) |
+| L1 width / height-sharded, COL_MAJOR | refused by 1D / DS (ROW_MAJOR only); reuse: orientation must match the weight's | **native** (GATHER / 2D; beyond tt) |
+| L1 sharded, a shard spec ttnn's matmul does not take (ND spec, more shards than cores) | refused with a program_config; program_config None: ttnn moves it to DRAM itself (MM:288-305) | converted (to_memory_config; as tt's own default path) |
+| DRAM width / height-sharded | refused: every factory binds a sharded in0 as an L1 buffer (2D / 1D / reuse: "not L1-resident", dfb.cpp:63; DRAMSharded: LocalTensorAccessor static assert at kernel build) [M] | converted (to DRAM interleaved; beyond tt) |
+| DRAM block-sharded | creatable only on the 1 x 8 bank row (2-D DRAM grids fail at allocation, buffer.cpp:266 [M]); matmul refused as DRAM width-sharded [M] | converted (as DRAM width-sharded) |
+| bf16 | native | **native** |
+| bf8_b, bf4_b | native (bf4: tile height >= 4) | **native** in 32x32 tiles (NAT); tiny tiles: typecast to bf16 |
+| fp32 | native (unpacked as tf32) | **native** (NAT, unpacked as tf32) |
+| fp8_e4m3, mxfp8 / 6 / 4, mxint8 / 4 / 2 | accepted by validation (is_floating_point); not measured | refused |
+| int / uint | refused | refused |
+| ROW_MAJOR layout | refused ("Inputs to matmul must be tilized") | converted (to_layout; beyond tt) |
+| tiles 32x32 | native | **native** |
+| tiles 16x32 / 8x32 | native in reuse; 2D / 1D only when the weight is not block-float below 16 rows; DS refuses < 16 rows | native at M <= 32 (BANDS tiny-tile plans); 16x32 above: converted (to 32x32); 8x32 above: refused |
+| tile width != 32 | refused | refused |
+| leading dims (batch) against one weight | native (fuse_batch) | **native** (folded into M as a view) |
+| transpose_a | native in 1D / 2D / reuse (tile-transpose flag); MC / DS / BHS: ttnn transposes first | converted (ttnn.transpose) |
+
+### Weight (in1)
+
+| cell | tt-metal | automatmul |
+|---|---|---|
+| DRAM interleaved, any N | native | native when ceil(N / 32) % 8 == 0; else refused (prepare_weight converts once at load) |
+| DRAM width-sharded (8 banks) | native (DS, 2D with IN1_DRAM_WIDTH_SHARDED, 1D gather) | **native** (incl. the uneven last shard) |
+| DRAM height-sharded (batched) / ND DRAM | native (2D batched, BHS / 2D) | refused |
+| L1 interleaved / L1 width / height / block-sharded | native (various) | refused (prepare_weight converts once) |
+| bf16 / bf8_b / bf4_b | native | **native** |
+| fp32 weight | native | refused (prepare_weight converts once) |
+| transpose_b | native in 1D / 2D / reuse | prepare_weight(transpose_b=True) once, then native |
+| batched weight [B, K, N], B > 1 | native (reuse, MC, 2D non-fused-batch, BHS) | refused |
+
+### Output
+
+| cell | tt-metal | automatmul |
+|---|---|---|
+| DRAM / L1 interleaved | native | **native** |
+| L1 width-sharded | native (1D in0, DS, reuse) | **native** (GATHER / 2D) |
+| L1 height-sharded | native (1D in1, reuse) | **native** |
+| L1 block-sharded ROW_MAJOR / COL_MAJOR | native (2D; COL_MAJOR iff transpose_mcast) | **native** (NAT) |
+| DRAM-sharded (any) | refused (the output buffer is bound as L1 [M]) | converted (written DRAM interleaved, then to_memory_config; beyond tt) |
+| bf16 / fp32 | native | **native** |
+| bf8_b / bf4_b | native | **native** in 32x32 tiles (NAT); tiny tiles: packed bf16, typecast |
+| dtype=None | the input's dtype | the input's dtype |
+| ROW_MAJOR (untilize_out) | native in 1D only, ttnn.matmul only (linear hard-codes False) | converted (to_layout) |
+| output_tensor of the call's own spec | native | **native** |
+| output_tensor of another spec | refused (must match dtype / memory config) | converted (copy into it; beyond tt) |
+
+### Epilogue and arguments
+
+| cell | tt-metal | automatmul |
+|---|---|---|
+| bias [N] / [1, N] / [M, N] | fused (FUSE_BIAS) in 2D / 1D / reuse / DS / BHS; ttnn adds it separately (ttnn::add) for MC, a batched or narrower bias, and with program_config None and a non-DRAM output (MM:164-248) | converted (ttnn::add after the call) |
+| fused activation: relu, gelu, gelu_tanh, tanh, silu, relu6, sigmoid, hardsigmoid, hardtanh | fused (program_config.fused_activation, 2D / 1D / DS / BHS); `activation=` runs ttnn::unary_chain after, unless core_grid (MM:399-406) | **native** (fused in the pack) |
+| fused activation: selu, softplus | fused | refused |
+| SwiGLU pair | not a matmul option | native (automatmul only) |
+| compute_kernel_config | honoured | fidelity honoured; fp32 accumulation always; the rest planner's |
+| program_config / core_grid | honoured | accepted, ignored (planned) except fused_activation / untilize_out |
+| global_cb / sub_device_id (prefetcher) | native (1D gather / prefetcher) | refused |
+
 ## Validation
 
 * QB2 (TTOP qb2-120-p04t03, branch tcheda/automatmul-io built in tree on main 21a3626, 2026-12-02; job run-20261202T031839-309a80): test_automatmul_io 421 passed; raw 110 / 1 skipped; l1s 81 / 2 skipped; epi 118; act 127; act_fast 241; 1d 82; l1room 11; mlp 17; test_automatmul 170 / 2 skipped (incl. the uneven DRAM-sharded weight cases). 1378 passed, 0 failed. (io / raw / l1s / epi / act ran on 1ed7b27f108's build; the later files on 55d44071a1e's, which adds only the uneven-shard wrap.)
@@ -56,21 +133,21 @@ tuning, except batched second operands, the prefetcher (global_cb / sub_device_i
 |---|---|---|---|---|---|---|---|
 | DRAM interleaved | **native** | read in place | BANDS / 1D / 2D / ROWS (priced) | - | native | 71 | `test_automatmul_io.py::test_io_placement[*-dram_i-*]` |
 | L1 interleaved | **native** | read in place | BANDS / 1D / 2D / ROWS (priced) | - | native | 13 | `test_automatmul_io.py::test_io_placement[*-l1_i-*]` |
-| L1 width-sharded (row-major grid) | **native** | GATHER reads the shards (M <= 256, priced against the conversion route); above: the planner's conversion route (to L1 interleaved, then back) | L1S_GATHER, or 2D / 1D / ROWS via the conversion route | - | native | 27 | `test_automatmul_io.py::test_io_placement[*-l1_ws-*]` |
-| L1 width-sharded, odd core count, uneven last shard | **native** | as L1 width-sharded | L1S_GATHER / conversion route | - | native | - | `test_automatmul_io.py::test_io_placement[*-l1_ws_odd-*]` |
-| L1 width-sharded, COL_MAJOR orientation | **native** | as L1 width-sharded (cores taken column-major) | L1S_GATHER / conversion route | - | native | - | `test_automatmul_io.py::test_io_placement[*-l1_ws_cm-*]` |
-| L1 width-sharded, non-rectangular core set | **native** | as L1 width-sharded (ranges in order) | L1S_GATHER / conversion route | - | native | - | `test_automatmul_io.py::test_io_placement[*-l1_ws_nonrect-*]` |
-| L1 height-sharded | **native** | as L1 width-sharded | L1S_GATHER / conversion route | - | native | 2 | `test_automatmul_io.py::test_io_placement[*-l1_hs-*]` |
-| L1 block-sharded, ROW_MAJOR | **native** | as L1 width-sharded (bounding box of the grid) | L1S_GATHER / conversion route | - | native | - | `test_automatmul_io.py::test_io_placement[*-l1_bs-*]` |
-| L1 block-sharded, COL_MAJOR | **converted** | to_memory_config -> L1 interleaved (DRAM if L1 is full) | BANDS / 1D / 2D / ROWS | QB2 M=32 2560x4096: +1.83; QB2 M=32 4096x2048: +2.32; QB2 M=512 2560x4096: +7.83; QB2 M=128 2048x3072: -2.8; GLX M=32 2560x4096: +1.72; GLX M=32 4096x2048: +2.31; GLX M=512 2560x4096: +8.59; GLX M=128 2048x3072: +2.69 | refused (TT_FATAL) | - | `test_automatmul_io.py::test_io_placement[*-l1_bs_cm-*]` |
-| L1 sharded with a spec the gather does not address (ND shard spec, more shards than cores) | **converted** | to_memory_config -> L1 interleaved | BANDS / 1D / 2D / ROWS | QB2 M=32 2560x4096: +1.83; QB2 M=32 4096x2048: +2.32; QB2 M=512 2560x4096: +7.83; QB2 M=128 2048x3072: -2.8; GLX M=32 2560x4096: +1.72; GLX M=32 4096x2048: +2.31; GLX M=512 2560x4096: +8.59; GLX M=128 2048x3072: +2.69 | refused (TT_FATAL) | - | `test_automatmul_io.py::test_io_placement[*-l1_bs_cm-*] (same path)` |
+| L1 width-sharded (row-major grid) | **native** | GATHER reads the shards (M <= 256) or the 2D program reads them through the tt in0 sender's TensorAccessor (any M, NAT), priced against each other; no conversion route | L1S_GATHER / 2D | - | native | 27 | `test_automatmul_io.py::test_io_placement[*-l1_ws-*]` |
+| L1 width-sharded, odd core count, uneven last shard | **native** | as L1 width-sharded | L1S_GATHER / 2D | - | native | - | `test_automatmul_io.py::test_io_placement[*-l1_ws_odd-*]` |
+| L1 width-sharded, COL_MAJOR orientation | **native** | as L1 width-sharded (cores taken column-major) | L1S_GATHER / 2D | - | native | - | `test_automatmul_io.py::test_io_placement[*-l1_ws_cm-*]` |
+| L1 width-sharded, non-rectangular core set | **native** | as L1 width-sharded (ranges in order) | L1S_GATHER / 2D | - | native | - | `test_automatmul_io.py::test_io_placement[*-l1_ws_nonrect-*]` |
+| L1 height-sharded | **native** | as L1 width-sharded | L1S_GATHER / 2D | - | native | 2 | `test_automatmul_io.py::test_io_placement[*-l1_hs-*]` |
+| L1 block-sharded, ROW_MAJOR | **native** | as L1 width-sharded (bounding box of the grid) | L1S_GATHER / 2D | - | native | - | `test_automatmul_io.py::test_io_placement[*-l1_bs-*]` |
+| L1 block-sharded, COL_MAJOR | **native** | as L1 block-sharded; the shard rows run along x (tt-metal's transpose_mcast layout; NAT) | L1S_GATHER / 2D | - (IO: converted, QB2 M=32 2560x4096 +1.83 .. M=512 +7.83) | refused (TT_FATAL) | - | `test_automatmul_io.py::test_io_placement[*-l1_bs_cm-*]`, `::test_io_sharded_native_prefill` |
+| L1 sharded with a spec neither GATHER nor the 2D accessors take (ND shard spec, more shards than cores) | **converted** | to_memory_config -> L1 interleaved | BANDS / 1D / 2D / ROWS | (as IO) | refused (TT_FATAL) | - | `test_automatmul_io.py` (ND spec: no test) |
 | DRAM width-sharded | **converted** | to_memory_config -> DRAM interleaved | BANDS / 1D / 2D / ROWS | QB2 M=32 2560x4096: +4.6; QB2 M=32 4096x2048: +5.62; QB2 M=512 2560x4096: +12.1; QB2 M=128 2048x3072: +6.41; GLX M=32 2560x4096: +4.37; GLX M=32 4096x2048: +5.91; GLX M=512 2560x4096: +15.0; GLX M=128 2048x3072: +7.28 | refused (ValueError) | - | `test_automatmul_io.py::test_io_placement[*-dram_ws-*]` |
 | DRAM height-sharded | **converted** | to_memory_config -> DRAM interleaved | BANDS / 1D / 2D / ROWS | QB2 M=32 2560x4096: +4.6; QB2 M=32 4096x2048: +5.62; QB2 M=512 2560x4096: +12.1; QB2 M=128 2048x3072: +6.41; GLX M=32 2560x4096: +4.37; GLX M=32 4096x2048: +5.91; GLX M=512 2560x4096: +15.0; GLX M=128 2048x3072: +7.28 | refused (ValueError) | - | `test_automatmul_io.py::test_io_placement[*-dram_hs-*]` |
 | DRAM block-sharded | **refused** | ttnn cannot create it ("We don't support DRAM block sharding") | - | - | refused | - | `-` |
 | bfloat16 | **native** | read in place | any | - | native | 103 | `test_automatmul_io.py::test_io_dtypes[*-bf16-*]` |
-| bfloat8_b | **converted** | typecast -> bfloat16 (same values: bf8 converts exactly) | any | QB2 M=32 2560x4096: +4.73; QB2 M=32 4096x2048: +10.69; QB2 M=512 2560x4096: +13.31; QB2 M=128 2048x3072: +11.11; GLX M=32 2560x4096: +4.67; GLX M=32 4096x2048: +9.66; GLX M=512 2560x4096: +12.97; GLX M=128 2048x3072: +12.31 | refused (ValueError) | 17 | `test_automatmul_io.py::test_io_dtypes[*-bf8-*]` |
-| bfloat4_b | **converted** | typecast -> bfloat16 (exact) | any | QB2 M=32 2560x4096: +4.73; QB2 M=32 4096x2048: +10.69; QB2 M=512 2560x4096: +13.31; QB2 M=128 2048x3072: +11.11; GLX M=32 2560x4096: +4.67; GLX M=32 4096x2048: +9.66; GLX M=512 2560x4096: +12.97; GLX M=128 2048x3072: +12.31 | refused (ValueError) | - | `test_automatmul_io.py::test_io_dtypes[*-bf4-*]` |
-| float32 | **converted** | typecast -> bfloat16 (rounds the mantissa to 8 bits; tt-metal's fp32 in0 unpacks as tf32) | any | QB2 M=32 2560x4096: +4.9; QB2 M=32 4096x2048: +11.69; QB2 M=512 2560x4096: +22.61; QB2 M=128 2048x3072: +13.51; GLX M=32 2560x4096: +4.87; GLX M=32 4096x2048: +10.9; GLX M=512 2560x4096: +20.26; GLX M=128 2048x3072: +15.15 | refused (ValueError) | 4 | `test_automatmul_io.py::test_io_dtypes[*-fp32-*]` |
+| bfloat8_b | **native** | unpacked as given (in0 CB Bfp8_b, 32x32 tiles; NAT); tiny tiles: typecast to bf16 | any | - (IO: typecast, QB2 M=32 +4.7 .. +10.7, M=512 +13.3) | refused (ValueError) | 17 | `test_automatmul_io.py::test_io_dtypes[*-bf8-*]` |
+| bfloat4_b | **native** | unpacked as given (Bfp4_b, 32x32 tiles; NAT); tiny tiles: typecast | any | - (IO: typecast, as bf8) | refused (ValueError) | - | `test_automatmul_io.py::test_io_dtypes[*-bf4-*]` |
+| float32 | **native** | unpacked as given (Float32 CB; SrcB holds tf32, as tt-metal's fp32 in0; NAT); tiny tiles: typecast | any | - (IO: typecast, QB2 M=32 +4.9 .. M=512 +22.6) | refused (ValueError) | 4 | `test_automatmul_io.py::test_io_dtypes[*-fp32-*]` |
 | int / uint dtypes | **refused** | ValueError: input dtype must be bfloat16, bfloat8_b, bfloat4_b or float32 | - | - | refused | - | `test_automatmul_io.py::test_io_refusals` |
 | TILE | **native** | read in place | any | - | native | 124 | `test_automatmul_io.py::test_io_placement` |
 | ROW_MAJOR | **converted** | to_layout -> TILE (sharded: to interleaved first) | any | QB2 M=32 2560x4096: +15.87; QB2 M=32 4096x2048: +16.49; QB2 M=512 2560x4096: +47.9; QB2 M=128 2048x3072: +27.72; GLX M=32 2560x4096: +15.72; GLX M=32 4096x2048: +16.28; GLX M=512 2560x4096: +48.94; GLX M=128 2048x3072: +28.2 | refused (ValueError) | - | `test_automatmul_io.py::test_io_row_major_input` |
@@ -109,24 +186,24 @@ tuning, except batched second operands, the prefetcher (global_cb / sub_device_i
 |---|---|---|---|---|---|---|---|
 | DRAM interleaved (default) | **native** | written in place | any | - | native | 71 | `test_automatmul_io.py::test_io_placement[*-dram_i-*]` |
 | L1 interleaved | **native** | written in place | any | - | native | 16 | `test_automatmul_io.py::test_io_placement[*-l1_i-*]` |
-| L1 width-sharded, explicit spec | **native** | each core writes its tiles into the shards (GATHER); conversion route: to_memory_config | L1S_GATHER / conversion route | - | native | 23 | `test_automatmul_io.py::test_io_placement[*-l1_ws-*]` |
-| ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG (no spec) | **native** | tt-metal's DRAM-sharded matmul output layout (ceil(Nt / C) tiles per core) | L1S_GATHER / conversion route | - | native | 5 | `test_automatmul_io.py::test_io_placement[*-l1_ws_nospec-*]` |
-| L1 width-sharded, odd grid, uneven last shard | **native** | as width-sharded | L1S_GATHER / conversion route | - | native | - | `test_automatmul_io.py::test_io_placement[*-l1_ws_odd-*]` |
-| L1 height-sharded, explicit spec | **native** | as width-sharded | L1S_GATHER / conversion route | - | native | 2 | `test_automatmul_io.py::test_io_placement[*-l1_hs-*]` |
-| L1 block-sharded ROW_MAJOR, explicit spec | **native** | as width-sharded | L1S_GATHER / conversion route | - | native | - | `test_automatmul_io.py::test_io_placement[*-l1_bs-*]` |
-| L1 block-sharded COL_MAJOR (or a spec the writers do not address) | **converted** | written L1 interleaved, then to_memory_config | any | QB2 M=32 2560x4096: +3.32; QB2 M=32 4096x2048: +2.33; QB2 M=512 2560x4096: +16.3; QB2 M=128 2048x3072: +5.81; GLX M=32 2560x4096: +3.34; GLX M=32 4096x2048: +2.49; GLX M=512 2560x4096: +18.17; GLX M=128 2048x3072: +3.31 | refused (TT_FATAL) | - | `test_automatmul_io.py::test_io_placement[*-l1_bs_cm-*]` |
+| L1 width-sharded, explicit spec | **native** | each core writes its tiles into the shards (GATHER); conversion route: to_memory_config | L1S_GATHER / 2D (the writers' TensorAccessor) | - | native | 23 | `test_automatmul_io.py::test_io_placement[*-l1_ws-*]` |
+| ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG (no spec) | **native** | tt-metal's DRAM-sharded matmul output layout (ceil(Nt / C) tiles per core) | L1S_GATHER / 2D (the writers' TensorAccessor) | - | native | 5 | `test_automatmul_io.py::test_io_placement[*-l1_ws_nospec-*]` |
+| L1 width-sharded, odd grid, uneven last shard | **native** | as width-sharded | L1S_GATHER / 2D (the writers' TensorAccessor) | - | native | - | `test_automatmul_io.py::test_io_placement[*-l1_ws_odd-*]` |
+| L1 height-sharded, explicit spec | **native** | as width-sharded | L1S_GATHER / 2D (the writers' TensorAccessor) | - | native | 2 | `test_automatmul_io.py::test_io_placement[*-l1_hs-*]` |
+| L1 block-sharded ROW_MAJOR, explicit spec | **native** | as width-sharded | L1S_GATHER / 2D (the writers' TensorAccessor) | - | native | - | `test_automatmul_io.py::test_io_placement[*-l1_bs-*]` |
+| L1 block-sharded COL_MAJOR | **native** | written in place (GATHER's shard tables / the 2D writers' TensorAccessor; NAT) | L1S_GATHER / 2D | - (IO: converted, QB2 M=32 +3.3, M=512 +16.3) | refused (TT_FATAL) | - | `test_automatmul_io.py::test_io_placement[*-l1_bs_cm-*]` |
 | L1 height / block-sharded without a shard spec | **refused** | ValueError: needs a shard spec (only width-sharded is derived) | - | - | refused (TT_FATAL) | - | `test_automatmul_io.py::test_io_refusals` |
 | DRAM width / height-sharded | **converted** | written DRAM interleaved, then to_memory_config | any | QB2 M=32 2560x4096: +3.87; QB2 M=32 4096x2048: +2.64; QB2 M=512 2560x4096: +42.52; QB2 M=128 2048x3072: +8.6; GLX M=32 2560x4096: +3.85; GLX M=32 4096x2048: +2.83; GLX M=512 2560x4096: +43.17; GLX M=128 2048x3072: +9.56 | refused (ValueError) | - | `test_automatmul_io.py::test_io_placement[*-dram_ws-*]` |
 | DRAM block-sharded | **refused** | ValueError (ttnn does not support DRAM block sharding) | - | - | refused | - | `-` |
 | bfloat16 | **native** | packed by the kernels | any | - | native | 90 | `test_automatmul_io.py::test_io_dtypes[*-bf16-*]` |
 | float32 | **native** | the fp32 accumulator packed as is | any | QB2 M=32 2560x4096: +1.18; QB2 M=32 4096x2048: +0.28; QB2 M=512 2560x4096: +13.42; QB2 M=128 2048x3072: -0.2; GLX M=32 2560x4096: +1.08; GLX M=32 4096x2048: +0.31; GLX M=512 2560x4096: +12.48; GLX M=128 2048x3072: +0.51 | native | 3 | `test_automatmul_io.py::test_io_dtypes[*-fp32-*]` |
-| bfloat8_b | **converted** | bf16 from the kernels, then typecast (sharded / DRAM-sharded: to_memory_config with the dtype) | any | QB2 M=32 2560x4096: +2.49; QB2 M=32 4096x2048: +1.66; QB2 M=512 2560x4096: +15.28; QB2 M=128 2048x3072: +4.29; GLX M=32 2560x4096: +2.12; GLX M=32 4096x2048: +1.64; GLX M=512 2560x4096: +16.13; GLX M=128 2048x3072: +4.84 | refused (ValueError) | 31 | `test_automatmul_io.py::test_io_dtypes[*-bf8-*]` |
-| bfloat4_b | **converted** | as bfloat8_b | any | QB2 M=32 2560x4096: +2.46; QB2 M=32 4096x2048: +1.64; QB2 M=512 2560x4096: +12.66; QB2 M=128 2048x3072: +4.03; GLX M=32 2560x4096: +2.36; GLX M=32 4096x2048: +1.65; GLX M=512 2560x4096: +13.87; GLX M=128 2048x3072: +3.81 | refused (ValueError) | - | `test_automatmul_io.py::test_io_dtypes[*-bf4-*]` |
-| dtype=None | **native** | the input's dtype, as ttnn.matmul (bf16 in -> bf16; bf8 in -> bf8, converted) | any | - | bf16 always | 40 | `test_automatmul_io.py::test_io_dtypes[*-None-*]` |
+| bfloat8_b | **native** | packed from the fp32 Dst by the kernels (cb_out Bfp8_b, 32x32 tiles; NAT); tiny tiles, or with a bias (added after the call): packed bf16, then typecast | any | - (IO: typecast, QB2 M=32 +1.7 .. +2.5, M=512 +15.3) | refused (ValueError) | 31 | `test_automatmul_io.py::test_io_dtypes[*-bf8-*]` |
+| bfloat4_b | **native** | as bfloat8_b (Bfp4_b) | any | - (IO: typecast, as bf8) | refused (ValueError) | - | `test_automatmul_io.py::test_io_dtypes[*-bf4-*]` |
+| dtype=None | **native** | the input's dtype, as ttnn.matmul (bf16 in -> bf16; bf8 in -> bf8 packed by the kernels) | any | - | bf16 always | 40 | `test_automatmul_io.py::test_io_dtypes[*-None-*]` |
 | ROW_MAJOR (program_config.untilize_out) | **converted** | to_layout after the call (Python) | any | see 'Costs' | ignored (no argument) | 2 | `-` |
 | output_tile | **native** | the input's tile height x 32; any other output_tile refused (ValueError) | any | - | no argument | 7 | `test_automatmul_io.py::test_io_refusals` |
 | output_tensor = the default output's spec | **native** | written in place | any | - | native | - | `test_automatmul_io.py::test_io_output_tensor[native]` |
-| output_tensor of another dtype / placement / layout | **converted** | computed, then copy into it | any | QB2 M=32 2560x4096: +2.47; QB2 M=32 4096x2048: +1.9; QB2 M=512 2560x4096: +15.75; QB2 M=128 2048x3072: +4.28; GLX M=32 2560x4096: +2.44; GLX M=32 4096x2048: +1.96; GLX M=512 2560x4096: +16.15; GLX M=128 2048x3072: +4.08 | refused (ValueError) | - | `test_automatmul_io.py::test_io_output_tensor` |
+| output_tensor of another dtype / placement / layout (bf8 / bf4 of the default placement: native, written in place) | **converted** | computed, then copy into it | any | QB2 M=32 2560x4096: +2.47; QB2 M=32 4096x2048: +1.9; QB2 M=512 2560x4096: +15.75; QB2 M=128 2048x3072: +4.28; GLX M=32 2560x4096: +2.44; GLX M=32 4096x2048: +1.96; GLX M=512 2560x4096: +16.15; GLX M=128 2048x3072: +4.08 | refused (ValueError) | - | `test_automatmul_io.py::test_io_output_tensor` |
 
 ### Arguments
 
@@ -157,42 +234,46 @@ tuning, except batched second operands, the prefetcher (global_cb / sub_device_i
 | all_gather_matmul / matmul_reduce_scatter: x [1, 1, S, K'] bf16 TILE 32x32, S % 32 == 0 | **native** | x not DRAM interleaved is copied to DRAM (FIX-1) | FusedAG / FusedRS / split | - | native | 10 | `test_automatmul_ccl.py` |
 | collectives: bf8 / fp32 x, batched x, S % 32 != 0, output memory_config / dtype / bias args, a mesh other than (1, 4), Galaxy | **refused** | ValueError / RuntimeError; GCL owns these entry points | - | - | refused | 10 | `test_automatmul_ccl.py` |
 
-#### Serving mode by placement, M = 32 (1024 x 1024 bf8 HiFi2; +conv: converted by matmul_io, +route: the planner's L1S conversion route)
+#### Serving mode by placement, M = 32 (1024 x 1024 bf8 HiFi2; +conv: converted by matmul_io; NAT tree 7384e842ffa, QB2 qb2-120-p04t03, 2026-12-04)
 
 | in0 \ out | dram_i | l1_i | l1_ws | l1_ws_nospec | l1_ws_odd | l1_hs | l1_bs | l1_bs_cm | dram_ws | dram_hs |
 |---|---|---|---|---|---|---|---|---|---|---|
-| dram_i | BANDS | BANDS | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | BANDS +conv | BANDS +conv | BANDS +conv |
-| l1_i | BANDS | BANDS | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | BANDS +conv | BANDS +conv | BANDS +conv |
-| l1_ws | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv |
-| l1_ws_odd | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv |
-| l1_ws_cm | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv |
-| l1_ws_nonrect | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv |
-| l1_hs | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv |
-| l1_bs | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv |
-| l1_bs_cm | BANDS +conv | BANDS +conv | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv | BANDS +conv | BANDS +conv | BANDS +conv |
-| dram_ws | BANDS +conv | BANDS +conv | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv | BANDS +conv | BANDS +conv | BANDS +conv |
-| dram_hs | BANDS +conv | BANDS +conv | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv | BANDS +conv | BANDS +conv | BANDS +conv |
+| dram_i | BANDS | BANDS | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | BANDS +conv | BANDS +conv |
+| l1_i | BANDS | BANDS | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | BANDS +conv | BANDS +conv |
+| l1_ws | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER +conv | L1S_GATHER +conv |
+| l1_ws_odd | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER +conv | L1S_GATHER +conv |
+| l1_ws_cm | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER +conv | L1S_GATHER +conv |
+| l1_ws_nonrect | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER +conv | L1S_GATHER +conv |
+| l1_hs | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER +conv | L1S_GATHER +conv |
+| l1_bs | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER +conv | L1S_GATHER +conv |
+| l1_bs_cm | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER +conv | L1S_GATHER +conv |
+| dram_ws | BANDS +conv | BANDS +conv | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv | BANDS +conv | BANDS +conv |
+| dram_hs | BANDS +conv | BANDS +conv | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv | BANDS +conv | BANDS +conv |
 
-#### Serving mode by placement, M = 256 (1024 x 1024 bf8 HiFi2; +conv: converted by matmul_io, +route: the planner's L1S conversion route)
+#### Serving mode by placement, M = 256 (1024 x 1024 bf8 HiFi2; +conv: converted by matmul_io; NAT tree 7384e842ffa, QB2 qb2-120-p04t03, 2026-12-04)
 
 | in0 \ out | dram_i | l1_i | l1_ws | l1_ws_nospec | l1_ws_odd | l1_hs | l1_bs | l1_bs_cm | dram_ws | dram_hs |
 |---|---|---|---|---|---|---|---|---|---|---|
-| dram_i | 2D | 2D | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | 2D +conv | 2D +conv | 2D +conv |
-| l1_i | 2D | 2D | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | 2D +conv | 2D +conv | 2D +conv |
-| l1_ws | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv |
-| l1_ws_odd | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv |
-| l1_ws_cm | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv |
-| l1_ws_nonrect | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv |
-| l1_hs | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv |
-| l1_bs | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv |
-| l1_bs_cm | 2D +conv | 2D +conv | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv | 2D +conv | 2D +conv | 2D +conv |
-| dram_ws | 2D +conv | 2D +conv | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv | 2D +conv | 2D +conv | 2D +conv |
-| dram_hs | 2D +conv | 2D +conv | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv | 2D +conv | 2D +conv | 2D +conv |
+| dram_i | 2D | 2D | 2D | 2D | 2D | 2D | 2D | 2D | 2D +conv | 2D +conv |
+| l1_i | 2D | 2D | 2D | 2D | 2D | 2D | 2D | 2D | 2D +conv | 2D +conv |
+| l1_ws | 2D | 2D | 2D | 2D | 2D | 2D | 2D | 2D | 2D +conv | 2D +conv |
+| l1_ws_odd | 2D | 2D | 2D | 2D | 2D | 2D | 2D | 2D | 2D +conv | 2D +conv |
+| l1_ws_cm | 2D | 2D | 2D | 2D | 2D | 2D | 2D | 2D | 2D +conv | 2D +conv |
+| l1_ws_nonrect | 2D | 2D | 2D | 2D | 2D | 2D | 2D | 2D | 2D +conv | 2D +conv |
+| l1_hs | 2D | 2D | 2D | 2D | 2D | 2D | 2D | 2D | 2D +conv | 2D +conv |
+| l1_bs | 2D | 2D | 2D | 2D | 2D | 2D | 2D | 2D | 2D +conv | 2D +conv |
+| l1_bs_cm | 2D | 2D | 2D | 2D | 2D | 2D | 2D | 2D | 2D +conv | 2D +conv |
+| dram_ws | 2D +conv | 2D +conv | 2D +conv | 2D +conv | 2D +conv | 2D +conv | 2D +conv | 2D +conv | 2D +conv | 2D +conv |
+| dram_hs | 2D +conv | 2D +conv | 2D +conv | 2D +conv | 2D +conv | 2D +conv | 2D +conv | 2D +conv | 2D +conv | 2D +conv |
+
+Above M = 256 an L1-sharded input / output runs the 2D program on the tensors as they are (32 cells of `test_io_sharded_native_prefill`, M = 512 / 1024: all 2D, no conversion).
 
 
 ## Costs
 
-Traced device time per call (one call captured, 50 replays, us), bf8 HiFi2 weight. QB2: TTOP qb2-120-p04t03 die 0 (job run-20261202T061242-525a4b); GLX: a BH Galaxy chip (TTOP bh-glx-120-d06u02 chip 0); 2026-12-02. ttnn.linear: the same input / output configuration, program_config None, the plain ttnn weight (DRAM interleaved), HiFi2 fp32 accumulation; an error there is a configuration ttnn.linear itself refuses.
+IO's conversion costs (2026-12-02, before NAT). The cells NAT made native (bf8 / bf4 / fp32 in, bf8 / bf4 out, L1 block
+COL_MAJOR in / out, L1-sharded above M = 256) no longer pay them; their timings against tt-metal's best configuration
+are in "NAT: automatmul vs tt-metal" below. Traced device time per call (one call captured, 50 replays, us), bf8 HiFi2 weight. QB2: TTOP qb2-120-p04t03 die 0 (job run-20261202T061242-525a4b); GLX: a BH Galaxy chip (TTOP bh-glx-120-d06u02 chip 0); 2026-12-02. ttnn.linear: the same input / output configuration, program_config None, the plain ttnn weight (DRAM interleaved), HiFi2 fp32 accumulation; an error there is a configuration ttnn.linear itself refuses.
 
 | cell | M x K x N | QB2 automatmul | QB2 conversion | QB2 ttnn.linear | GLX automatmul | GLX conversion | GLX ttnn.linear |
 |---|---|---|---|---|---|---|---|

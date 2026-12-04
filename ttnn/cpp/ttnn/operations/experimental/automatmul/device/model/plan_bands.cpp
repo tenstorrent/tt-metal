@@ -25,6 +25,7 @@ Epilogue epilogue(const CostEpi& e) {
     x.act = e.act;
     x.odt = e.odt;
     x.idt = e.idt;
+    x.bias = e.bias;
     return x;
 }
 }  // namespace

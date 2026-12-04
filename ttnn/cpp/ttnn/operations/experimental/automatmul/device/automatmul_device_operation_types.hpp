@@ -116,6 +116,7 @@ struct AutomatmulInputs {
     const Tensor& output;
     std::optional<Tensor> w2;      // the fused MLP's down weight
     std::optional<Tensor> hidden;  // the fused MLP's hidden activation (L1, allocated per call by automatmul_mlp)
+    std::optional<Tensor> bias;    // NAT: a fused bias (io index 3, after the output)
 };
 
 }  // namespace ttnn::experimental::prim::automatmul

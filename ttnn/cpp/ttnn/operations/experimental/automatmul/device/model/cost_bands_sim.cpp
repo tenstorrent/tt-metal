@@ -1080,8 +1080,10 @@ std::tuple<double, double, Detail> Sim::run() {
         double t = comp_end.at(m);
         const uint32_t ntile = m_r * wd;
         double cy;
-        if (!spill) {
+        if (!spill && !epi.bias) {
             cy = ntile * C::C_PACK_BF16 + C::C_PACK_BF16_PASS;
+        } else if (!spill) {  // NAT bias: Dst -> fp32 partials (one accumulating pack each), then the copy-out with the bias
+            cy = ntile * (C::C_PACK_ACC + C::C_COPY + C::C_BIAS_UNPACK) + C::C_COPY_PASS;
         } else {
             if (ks > 1) {
                 double mx = t;
@@ -1093,7 +1095,7 @@ std::tuple<double, double, Detail> Sim::run() {
                 }
                 t = mx + us(double(ks - 1) * ntile * C::C_COPY_ACC);
             }
-            cy = ntile * C::C_COPY + C::C_COPY_PASS;
+            cy = ntile * (C::C_COPY + (epi.bias ? C::C_BIAS_UNPACK : 0.0)) + C::C_COPY_PASS;
         }
         t += us(cy + hw::act_tail_cycles(epi.act, ntile, pl.M, th));
         busy += cy;
@@ -1301,7 +1303,11 @@ double lower_bound(const WeightLayout& w, const CostEpi& epi, const Plan& pl) {
         busy += cyc;
         const auto bi = pl.member_of.at(m).second;
         if (!(ks > 1 && bi > 0)) {
-            busy += m_r * wd * (spill ? C::C_COPY : C::C_PACK_BF16) + (spill ? C::C_COPY_PASS : C::C_PACK_BF16_PASS);
+            if (epi.bias) {  // NAT (as the output stage above)
+                busy += m_r * wd * ((spill ? 0.0 : C::C_PACK_ACC) + C::C_COPY + C::C_BIAS_UNPACK) + C::C_COPY_PASS;
+            } else {
+                busy += m_r * wd * (spill ? C::C_COPY : C::C_PACK_BF16) + (spill ? C::C_COPY_PASS : C::C_PACK_BF16_PASS);
+            }
         }
     }
     const uint32_t Ga = pl.Ga, nchunk = pl.nchunk, act_tb = pl.act_tb;

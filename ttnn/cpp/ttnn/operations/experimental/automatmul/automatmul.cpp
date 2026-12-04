@@ -112,7 +112,8 @@ Tensor automatmul_bands(
     std::optional<uint32_t> cb_room,
     const std::string& kernel_dir,
     const std::optional<Tensor>& output,
-    bool arg_tables) {
+    bool arg_tables,
+    const std::optional<Tensor>& bias) {
     namespace prim = ttnn::experimental::prim::automatmul;
     prim::NativeLaunch L;
     L.config = config;
@@ -120,6 +121,7 @@ Tensor automatmul_bands(
     L.weight_hash = layout->content_hash();
     L.epi.odt = odt;
     L.epi.idt = dt_of(a.dtype());
+    L.epi.bias = bias.has_value();
     L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), odt);
     L.cb_room = cb_room;
     L.kernel_dir = kernel_dir;
@@ -127,7 +129,7 @@ Tensor automatmul_bands(
     Tensor out = output.has_value()
                      ? *output
                      : ttnn::create_device_tensor(bands_output_spec(a, *layout, L.epi, config.tile_h, out_buffer), a.device());
-    return ttnn::prim::automatmul_native_launch(a, w, out, L);
+    return ttnn::prim::automatmul_native_launch(a, w, out, L, std::nullopt, std::nullopt, bias);
 }
 
 Tensor automatmul_2d(
@@ -272,7 +274,8 @@ Tensor automatmul_gather(
     std::optional<uint32_t> cb_room,
     const std::string& kernel_dir,
     const std::optional<Tensor>& output,
-    bool arg_tables) {
+    bool arg_tables,
+    const std::optional<Tensor>& bias) {
     namespace prim = ttnn::experimental::prim::automatmul;
     prim::NativeLaunch L;
     L.config = config;
@@ -280,6 +283,7 @@ Tensor automatmul_gather(
     L.weight_hash = layout->content_hash();
     L.epi.odt = odt;
     L.epi.idt = dt_of(a.dtype());
+    L.epi.bias = bias.has_value();
     L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), odt);
     L.cb_room = cb_room;
     L.kernel_dir = kernel_dir;
@@ -304,7 +308,7 @@ Tensor automatmul_gather(
         }
         return ttnn::create_device_tensor(spec, a.device());
     }();
-    return ttnn::prim::automatmul_native_launch(a, w, out, L);
+    return ttnn::prim::automatmul_native_launch(a, w, out, L, std::nullopt, std::nullopt, bias);
 }
 
 std::optional<Tensor> Handle::run(

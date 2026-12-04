@@ -4793,6 +4793,77 @@ What does not run on a Galaxy, with the reason: a fused reduce-scatter on a line
 models' Galaxy block widths (bank pairs, GCL-4); any collective under a 2D fabric config (1D API, GCL-6); a calibrated
 clock under caps other than 75 W without `calibrate_clock` (GLX-8). Nothing cheap was left to fix there.
 
+### 2.24 Native I/O: what tt-metal's matmul takes, served as given (NAT, 2026-12-04)
+
+Requirement (user, for the next release): native support for anything tt-metal's matmul supports, not slower than
+tt-metal; a reshard, typecast or other ttnn op around the call, for a configuration tt-metal's matmul takes directly, is
+not acceptable. Branch `tcheda/automatmul-nat` (on `tcheda/automatmul-io` 081aa926688 + `tcheda/automatmul` b87056f45f0).
+Handover `qwen38-mm-bw/fp_model/NAT_HANDOVER.md`; scripts and data `qwen38-mm-bw/fp_model/nat/`.
+
+**What tt-metal main 21a3626 takes natively** (read from `ttnn/cpp/ttnn/operations/matmul/`, citations in
+NAT_HANDOVER §2; table cell by cell in SUPPORT_MATRIX.md "tt-metal (main 21a3626) native support"):
+- in0: DRAM / L1 interleaved; L1 width (1D in0, DS, gather), height (1D in1, 2D one column, reuse), block (2D, reuse;
+  COL_MAJOR with transpose_mcast) sharded; bf16 / bf8 / bf4 / fp32 (and, by validation only, fp8 / mx formats);
+  tiny tiles in reuse (2D / 1D: not below 16 rows with a block-float weight); transpose_a in 1D / 2D / reuse.
+- **DRAM-sharded in0 and outputs are refused** [M] (QB2 p04t01, `fp_model/nat/dram_shard_probe.py`): 2D, 1D and the
+  default config bind a sharded in0 / output as an L1 buffer and fail at program build ("not L1-resident",
+  `dfb.cpp:63`); the DRAMSharded config fails to compile (LocalTensorAccessor's static assert: "requires an
+  L1-resident tensor"), so the suspected silent corruption does not happen. A DRAM BLOCK_SHARDED tensor exists only on
+  the 1 x 8 bank row (a 2-D DRAM grid fails at allocation, `buffer.cpp:266` core.y == 0); matmul refuses it like a
+  DRAM width-sharded one. So automatmul's conversion of DRAM-sharded tensors serves configurations beyond tt-metal's.
+- in1: DRAM interleaved (any N), DRAM width-sharded, DRAM height-sharded / ND (batched), L1 sharded; transpose_b;
+  batched B (reuse, MC, 2D, BHS). Output: interleaved, L1 width / height / block (both orientations); any float dtype.
+- bias fused in 2D / 1D / reuse / DS / BHS; activations relu, gelu, gelu_tanh, tanh, silu, relu6, sigmoid,
+  hardsigmoid, hardtanh, selu, softplus (program_config.fused_activation); untilize_out in 1D (matmul only).
+
+**Decisions.**
+- **Dtypes are a CB format, not a conversion.** `Dt` (bf16 / fp32 / bf8 / bf4) replaces `fp32_out` (`Epilogue` /
+  `CostEpi`: `odt`, `idt`). Every program's in0 CB takes the activation's format and tile size (`hw::dt_tile_bytes`:
+  bf16 th 64, fp32 th 128, bf8 th 34, bf4 th 18 bytes), cb_out the output's; the unpacker and packer convert (the
+  weight was already unpacked from bf8 / bf4 this way; fp32 in0 lands in SrcB as tf32, as tt-metal's). No kernel
+  changed: the readers / writers take tile sizes from their CBs and page strides from the tensors (bf8 / bf4 / fp32
+  32x32 tiles are 64 B aligned). Not native (converted as before): block-float in 8/16-row tiles (544 / 272 B pages
+  are not 64 B aligned and the tiny-tile plans are bf16), and a block-float output with a bias (the bias is added
+  after the call, so the output is rounded once, after the add). The 16-row half-tile view (`half32`) needs bf16 in and
+  bf16 / fp32 out (a block-float tile keeps its exponents apart from its mantissas, so a half tile is not contiguous).
+  bf8 / bf4 outputs take the fast activation forms as bf16 does (coarser than bf16); fp32 keeps the exact forms.
+- **Pricing.** Activation bytes per page `atb` (2D / 1D cfg and CandKw; BANDS / ROWS geometry act_tb; ROWS page): the
+  DRAM / NoC bytes, the in0 CB budgets, the multicast bytes, the in0 page's flits and the in1 request's channel share
+  scale with it; the per-page issue cost (C_PG_L1, C_ISS0_PG) does not (one request per tile whatever its size).
+  Output bytes through `out_scale` (bf8 17 / 32, bf4 9 / 32 of a bf16 tile). bf16 / fp32 prices are bit-identical to
+  before (parity).
+- **L1 block-sharded COL_MAJOR** is the transpose_mcast layout: shard (r, q) on grid core (x0 + r, y0 + q)
+  (`shard_geom`); GATHER and the 2D accessors read / write it in place.
+- **L1-sharded tensors at any M: the 2D program on the tensors as they are** (no conversion route). The tt in0 sender
+  reads in0 through a TensorAccessor built from the input buffer (sharded args address each page's shard core); the 2D
+  writers write through the output's. automatmul's own in0 sender walks interleaved banks, so a sharded input plans
+  only tt-sender candidates (`CandKw::tt_only`); BANDS (non-gather), ROWS and 1D refuse sharded io (their readers /
+  writers walk banks). The planner prices this 2D plan against GATHER (`l1s_choice`: `native2d`); the conversion route
+  remains only where no 2D configuration fits (none found in the tests).
+  Mechanism priced (`in0_shard_cap`): the senders whose pcm rows lie in one shard (ceil(in_mh / pcm), at most nby) read
+  the same K block from one core at the same time, so their responses share that core's NoC port at LINK_B_CLK B / clk;
+  a K block spanning ceil(ibw / in_kw) shard columns spreads over that many cores. Assumed [A]: the sharded
+  TensorAccessor's page address costs no more issue cycles than the interleaved one (C_PG_L1 per page); writes into
+  output shards priced as L1-interleaved writes (destination sharing not priced). Both to be measured (§4 NAT-8).
+- **DRAM-sharded stays converted** (tt-metal refuses it, above).
+- **IO-6 closed: a test bug, not the op.** test_automatmul_ccl / _glxmesh / _act / _epi / _act_fast cache prepared
+  weights in module dicts keyed by `id(device)`. The device / mesh_device fixtures are function-scoped, so within one
+  pytest process a later test's device can be allocated at a closed device's address: the same id() returned the
+  closed device's weight (freed buffers), and matmul_reduce_scatter segfaulted on it after 25 ccl cases (per-case
+  processes never reuse an id; the guard tree's 49 / 49 in one process was the allocator's luck). Fix: an autouse
+  fixture clears the caches before the device closes (AMM_IO6_LOG records id reuse).
+
+**Validation** [M] (NAT tree 7384e842ffa unless marked):
+- QB2 (TTOP qb2-120-p04t03, 2026-12-04): test_automatmul_io 453 passed (incl. every dtype pair native in 32x32 tiles:
+  PCC >= 0.984 bf4, the bf16 cells 0.99996; 32 new sharded prefill cells, M = 512 / 1024, all 2D with no conversion);
+  test_automatmul_l1s 81 passed / 2 skipped. BH Galaxy chip (TTOP bh-glx-120-d06u02 chip 0): io 453, l1s 81 / 2.
+  Full suite, ccl and Galaxy suite: NAT_HANDOVER.md.
+- Parity (sandbox): programs 1340 identical (0 failing), call path 1434 same (QB2 grid; incl. 420 dtype signatures and
+  the native2d route), Galaxy grid / cost: NAT_HANDOVER.md.
+
+**Against tt-metal** (fp_model/nat/cmp, ABBA, P and 10-call, stamped AICLK; tt's best program config on the same I/O):
+SUPPORT_MATRIX.md "NAT: automatmul vs tt-metal" and NAT_HANDOVER §4.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -4913,7 +4984,8 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
 | Merging kernel-group rectangles (fewer kernel ranges) to cut the replay boundary | ~2.0 k cycles per rectangle per replay: 0.15 us per call in the 10-call contract, nothing in a model's trace unless the dispatcher is the bottleneck; 1D rows' in-replay dispatch (8.2 us) is below every rows plan's period | §2.18 TRC | Not built |
 
 ## 4. Open questions and known gaps
-- **IO-1: native bf8 / bf4 output.** 31 surveyed rows ask a bf8 output; matmul_io packs bf16 and typecasts (one more
+- **IO-1: native bf8 / bf4 output.** CLOSED (NAT, §2.24): packed from Dst in 32x32 tiles; tiny tiles / with a bias still
+  converted (NAT-5). Original note: 31 surveyed rows ask a bf8 output; matmul_io packs bf16 and typecasts (one more
   op; cost in SUPPORT_MATRIX.md "Costs"). Native: the output CB in Bfp8_b and the writers' page size from
   `tile_size(Bfp8_b, th x 32)` (1088 B at 32 rows; 544 / 272 B at 16 / 8 rows are not 64 B multiples, so DRAM pages
   are padded: the BANDS / ROWS / GATHER writers' contiguous multi-tile writes must step by the aligned page), and
@@ -4922,17 +4994,44 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
 - **IO-2: fused bias.** 7 rows (gpt-oss). matmul_io adds it after the call (`ttnn.add`, plus the activation).
   Native: a bias row CB added to Dst before the epilogue (BANDS: after all of K; 2D / 1D: last K block, as tt-metal's
   `FUSE_BIAS`), priced as one more unpack per output tile.
-- **IO-3: bf8 activations unpacked directly.** 17 rows feed bf8 activations; matmul_io typecasts them to bf16 first,
+- **IO-3: bf8 activations unpacked directly.** CLOSED (NAT, §2.24): bf8 / bf4 / fp32 unpacked as given (32x32 tiles).
+  Original note: 17 rows feed bf8 activations; matmul_io typecasts them to bf16 first,
   which doubles the activation bytes the kernels then read. Native: in0 CBs in Bfp8_b (the activation senders move
   1088 B tiles; the multicast chunking is in bytes) and the cost models' activation bytes from the input dtype.
 - **IO-4: tiny-tile retile.** ttnn's device untilize returns wrong data for 8x32 and 32x16 tiles (main 21a3626,
   `fp_model/io/dbg_tiles.py` on a BH Galaxy chip, 2026-12-01: to_torch of the tensor is right, to_layout(ROW_MAJOR)
   of it is not; 16x32 is exact). So 8x32 inputs above M = 32 (or without an 8-row plan) and 32x16 inputs are refused,
   not converted. Fix in ttnn (untilize for 8-row / 16-wide tiles), then let matmul_io retile them.
-- **IO-6: test_automatmul_ccl segfaults in one pytest process** (QB2, 2026-12-02): 25 cases pass, then a segfault
+- **IO-6: test_automatmul_ccl segfaults in one pytest process** CLOSED (NAT, §2.24): id(device)-keyed test weight caches
+  returned a closed device's weight; caches now live as long as the test's device. Original note: (QB2, 2026-12-02): 25 cases pass, then a segfault
   inside `matmul_reduce_scatter` at op=down-S=1024-priced; one process per case is 49 / 49. Not compared yet with the
   base tree in one process (no such run exists; the release ran ccl per case). Probe: the same single-process run on
   origin/tcheda/automatmul (GCL).
+- **NAT-1: fused bias (IO-2) is still an add after the call.** tt-metal fuses it (2D / 1D / reuse / DS). Design: the
+  bias as a 4th io tensor (AutomatmulInputs, io_addresses, the arg tables' common io slots: amm_args.h already takes an
+  io index per fixup); a bias CB of the core's output columns filled by the output RISC at kernel start (BANDS / GATHER /
+  ROWS: astream_out / l1s_astream; 2D / 1D: the tt copies' FUSE_BIAS reads exist, after the K loop); compute: the final
+  pass from the fp32 partials (SPILL 0 first packs Dst to them) as `add_tiles_bcast_rows(part, bias)` into Dst, then the
+  activation and the pack (tt-metal's order; K split: band 0's copy-out only); priced as one more unpack (2 tiles),
+  eltwise add and pack per output tile, plus the bias tiles' read. Not done: the arg-table / io-slot plumbing and four
+  compute paths need their own hardware validation.
+- **NAT-2: transpose_a / transpose_b.** tt-metal reads the transposed operand natively in 1D / 2D / reuse (tile index
+  swap + a tile transpose in compute). automatmul transposes a with ttnn.transpose per call and needs
+  prepare_weight(transpose_b=True) for b.
+- **NAT-3: batched weights [B, K, N]** (tt-metal: reuse / MC / 2D / BHS): refused. A batched mode is a new program.
+- **NAT-4: weights read in place beyond DRAM width-sharded / interleaved with ceil(N/32) % 8 == 0**: other N (IO-5),
+  L1-resident and DRAM height-sharded / ND weights (tt-metal native) need prepare_weight.
+- **NAT-5: block-float I/O in tiny tiles** (bf8 / bf4 in 8/16x32 tiles; 544 / 272 B pages are not 64 B aligned, the
+  writers' bank strides assume aligned tiles) and 8x32 tiles above M = 32 (IO-4).
+- **NAT-6: selu / softplus fused activations; fp8_e4m3 / mx formats** (tt-metal's validation accepts them; untested
+  there): refused.
+- **NAT-7: untilize_out** (tt-metal: 1D, ttnn.matmul only) and the prefetcher (global_cb / sub_device_id) still
+  converted / refused.
+- **NAT-8: [A] terms of the native 2D route on shards**: the sharded TensorAccessor's issue cost per page (priced as an
+  interleaved page) and the destination sharing of writes into output shards (priced as L1-interleaved writes).
+  Probe: zone timing of the tt in0 sender on a width-sharded vs an L1-interleaved input at equal pages, and of the
+  writers into width-sharded vs interleaved L1 outputs.
+
 - **IO-5: in-place reads of any interleaved weight.** A DRAM-interleaved weight with ceil(N/32) % 8 != 0 (Qwen3.8 GDN
   N = 4120, the 62080-column head; 6 rows) and `[N, K]` weights for transpose_b (DeepSeek, 9 rows) need
   `prepare_weight` (host). The 1D mode already reads an interleaved weight tile by tile through its accessor

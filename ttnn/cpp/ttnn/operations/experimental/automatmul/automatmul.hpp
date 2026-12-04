@@ -85,7 +85,8 @@ Tensor automatmul_bands(
     std::optional<uint32_t> cb_room,
     const std::string& kernel_dir,
     const std::optional<Tensor>& output = std::nullopt,
-    bool arg_tables = true);
+    bool arg_tables = true,
+    const std::optional<Tensor>& bias = std::nullopt);  // NAT: a fused bias (io 3)
 
 // A 2D multicast call: its chunks (consecutive programs, one output) built by the C++ factory.
 Tensor automatmul_2d(
@@ -128,7 +129,8 @@ Tensor automatmul_gather(
     std::optional<uint32_t> cb_room,
     const std::string& kernel_dir,
     const std::optional<Tensor>& output = std::nullopt,
-    bool arg_tables = true);
+    bool arg_tables = true,
+    const std::optional<Tensor>& bias = std::nullopt);  // NAT: a fused bias (io 3)
 
 // A 1D call built by the C++ factory.
 Tensor automatmul_1d(

@@ -409,16 +409,18 @@ def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activatio
            sub_device_id=None):
     """y = act(a @ W + bias): ttnn.matmul / ttnn.linear's arguments, planned and run by automatmul (no tuning).
 
-    a: ttnn tensor [..., M, K] on w's device. Native: bfloat16, TILE (32x32 tiles, or 8/16-row tiles for M <= 32),
-       DRAM or L1 interleaved, or L1 width/height/block sharded. Converted by one ttnn op first: bfloat8_b / bfloat4_b
-       / float32 (typecast to bf16), ROW_MAJOR (tilized), DRAM sharded or a shard spec the kernels do not read
-       (made interleaved), other tiles. Leading dims against the one weight are folded into M (a view, no copy).
+    a: ttnn tensor [..., M, K] on w's device. Native: bfloat16 / bfloat8_b / bfloat4_b / float32 in TILE 32x32 (bf16
+       also 8/16-row tiles for M <= 32), DRAM or L1 interleaved, or L1 width/height/block sharded (ROW_MAJOR or
+       COL_MAJOR) at any M. Converted by one ttnn op first: block-float / fp32 in tiny tiles (typecast), ROW_MAJOR
+       (tilized), DRAM sharded or an ND shard spec (made interleaved; tt-metal's matmul refuses those), other tiles.
+       Leading dims against the one weight are folded into M (a view, no copy).
     w: AutoMatmulWeight from prepare_weight, or a plain ttnn weight [1, 1, K, N] / [K, N] read in place (TILE 32x32,
        bf16 / bf8 / bf4, DRAM WIDTH_SHARDED or DRAM interleaved with ceil(N / 32) % 8 == 0). Any other weight
        (transposed, L1, other N, batched) is refused with the prepare_weight call that converts it once.
-    memory_config: output placement (default DRAM interleaved). L1 interleaved / L1 sharded native; DRAM sharded and L1
-       shard specs the writers do not address are converted from an interleaved result.
-    dtype: output dtype; None = a's dtype, as ttnn.matmul. bfloat16 / float32 native, bfloat8_b / bfloat4_b converted.
+    memory_config: output placement (default DRAM interleaved). L1 interleaved / L1 sharded native; DRAM sharded and
+       ND shard specs are converted from an interleaved result.
+    dtype: output dtype; None = a's dtype, as ttnn.matmul. bfloat16 / float32 / bfloat8_b / bfloat4_b packed by the
+       kernels (block-float in 32x32 tiles; tiny tiles or with a bias: typecast after).
     output_tensor / optional_output_tensor: a preallocated output (written in place when it is the default output's
        spec, else filled by a copy).
     activation: None, "relu", "silu", "gelu" ("gelu_approx" fast), "gelu_tanh", "tanh", "sigmoid", "relu6",

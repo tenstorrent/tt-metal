@@ -286,7 +286,9 @@ def test_io_k_not_multiple_of_32(device):
 @pytest.mark.parametrize("activation", [None, "silu", "gelu"])
 @pytest.mark.parametrize("M", [32, 256])
 def test_io_bias(device, bshape, activation, M):
-    """bias is added after the matmul (ttnn::add), the activation after the bias: act(a W + b), as ttnn.linear."""
+    """act(a W + b), as ttnn.linear. NAT: a row bias ([N], [1, N], [1, 1, 1, N], bf16) is fused by BANDS / GATHER (added
+    to the fp32 result in the kernels, before the activation); a full [M, N] bias, or a plan of another mode (2D / 1D /
+    ROWS), adds it after the call (ttnn::add, the activation as its post-op)."""
     w_t, w = weight(device, K0, N0)
     a, a_q = act(device, (1, 1, M, K0))
     torch.manual_seed(5)
@@ -296,8 +298,27 @@ def test_io_bias(device, bshape, activation, M):
     y = amm.linear(a, w, bias=b, activation=activation)
     f = {None: lambda x: x, "silu": torch.nn.functional.silu, "gelu": torch.nn.functional.gelu}[activation]
     ref = f(a_q @ w_t + ttnn.to_torch(b).float().reshape(shp))
-    assert any(s.startswith("bias:") for s in w.last_info["io"])
+    fused = bshape != "1x1xMxN" and w.last_info["mode"] in ("BANDS", "L1S_GATHER")
+    assert any(s.startswith("bias:") for s in w.last_info["io"]) == (not fused), (w.last_info["mode"], w.last_info["io"])
+    if bshape != "1x1xMxN" and M == 32:
+        assert fused, w.last_info  # decode: BANDS, the fused bias
     check(f"bias:{bshape}:{activation}:M{M}", w, y, ref, shape=[1, 1, M, N0])
+
+
+@pytest.mark.parametrize("plan, M", [("P1c1k1", 1), ("P1c1k1", 32), ("P1c1k1", 96), ("P2c1k1", 96), ("P1c1k2", 32),
+                                     ("P1c1k2", 96), ("gather", 32), ("gather", 96)])
+def test_io_bias_fused_paths(device, plan, M):
+    """NAT: the fused bias on the BANDS output paths: Dst (P1, no spill), several bands, the K split (band 0's
+    copy-out) and the GATHER program (L1 width-sharded input), with silu after it."""
+    w_t, w = weight(device, K0, N0)
+    mc = in_mc("l1_ws", M, K0) if plan == "gather" else None
+    a, a_q = act(device, (1, 1, M, K0), mc=mc)
+    torch.manual_seed(6)
+    b = ttnn.from_torch(torch.randn(N0), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    y = amm.linear(a, w, bias=b, activation="silu", plan=plan)
+    assert w.last_info["io"] == [], w.last_info["io"]
+    ref = torch.nn.functional.silu(a_q @ w_t + ttnn.to_torch(b).float().reshape(1, 1, 1, N0))
+    check(f"bias_fused:{plan}:M{M}", w, y, ref, shape=[1, 1, M, N0])
 
 
 @pytest.mark.parametrize("odt, omc", [("bf8", "dram_i"), ("fp32", "dram_i"), ("bf16", "l1_ws"), ("bf8", "l1_ws")])
