@@ -137,11 +137,11 @@ class _Glue(Stage):
         def rt(chip, core):
             return [rank[core]] + a + wxy + rxy
 
-        c = dict(B=b.batch, TR=b.tr, RB=lay.RB, T=lay.T, KT=pl.kt, NW=len(pl.workers), H_INV=f32_bits(1.0 / 2048),
+        c = dict(B=b.batch, TR=b.tr, RB=lay.RB, T=lay.T, NG=lay.NG, KT=pl.kt, NW=len(pl.workers), H_INV=f32_bits(1.0 / 2048),
                  EPS=f32_bits(1e-6), K_SEM=pl.k_sem, K_TARGET=pl.k_out.targets[pl.workers[0]], V_SEM=pl.v_sem,
                  V_TARGET=pl.v_out.targets[pl.workers[0]], AGG_SEM=pl.agg_sem,
-                 RES_SEM=pl.res_sem_g, SCR=pl.gscr)  # fmt: skip
-        return [Call("pg", "br", "ple_glue", c, rt=rt, ct=ct), Call("pg", "nc", "ple_glue", c, rt=rt, ct=ct)]
+                 RES_SEM=pl.res_sem_g, SCR=pl.gscr, DONE_SEM=pl.done_sem)  # fmt: skip
+        return [Call(r, k, "ple_glue", c, rt=rt, ct=ct) for r in pl.roles for k in ("br", "nc")]
 
 
 class Ple:
@@ -225,7 +225,22 @@ def add_ple(b, table: PleTable, state, producer, cores, workers, stream, w: PleW
                            in_target=b.sem_add("pl_e", pl.producer, 1)))  # fmt: skip
     # key / value projections straight to the glue workers (worker w: key tiles [w KT, w KT + KT), value tiles of
     # the same columns of its branch)
-    b.role("pg", pl.workers)
+    # glue workers that are r cores run on the "gr" role (created here as add_gr_read would: PLE comes first in layer 1)
+    sc = {tuple(c) for c in stream.cores}
+    if any(c in sc for c in pl.workers) and "gr" not in b.roles:
+        b.role("gr", [tuple(c) for c in stream.cores])
+        b.state.setdefault("dst_full_sync", set()).add("gr")
+    pl.roles = []
+    if any(c in sc for c in pl.workers):
+        pl.roles.append("gr")
+    own = [c for c in pl.workers if c not in sc]
+    if own:
+        b.role("pg", own)
+        pl.roles.append("pg")
+    # r final -> +1 per glue RISC on every r core (the layer-1 attention GR read waits for DONE_TARGET:
+    # add_gr_read(..., wait=(pl.done_key, pl.done_target)))
+    pl.done_key, pl.done_target = "ple_done", 2 * NW
+    pl.done_sem = b.sem(pl.done_key, [tuple(c) for c in stream.cores])
     pl.kbuf = b.l1_sharded(pl.workers, [tr, pl.kt * 32], "fp32", tile_rows=tr)
     pl.vbuf = b.l1_sharded(pl.workers, [tr, pl.kt * 32], "fp32", tile_rows=tr)
     pl.k_out = OutL1(list(pl.workers), pl.kbuf, "pl_k")

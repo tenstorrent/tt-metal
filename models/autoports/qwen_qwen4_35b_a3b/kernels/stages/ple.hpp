@@ -277,7 +277,8 @@ FORCE_INLINE int32_t mulq(int32_t a, int32_t b, uint32_t sh) {
 }  // namespace ple
 
 // C: B, TR, RB (r rows), T (r column tiles per branch per r core), KT (key tiles per worker), NW, H_INV (1/2048 bits),
-// EPS (bits), K_SEM, K_TARGET, V_SEM, V_TARGET, AGG_SEM, RES_SEM, SCR, CT (state, conv ring), RT, MARK.
+// EPS (bits), K_SEM, K_TARGET, V_SEM, V_TARGET, AGG_SEM, RES_SEM, SCR, DONE_SEM (on the r cores), NG, CT (state,
+// conv ring), RT, MARK.
 // runtime args at RT: rank, kbuf, vbuf, wtab (per worker int32: wkq[KT 32] (Q28), cw[KT 32] (F24), taps[KT 32][4]
 // (Q32: |w| < 1/2), sigmoid table [2049] (Q31, saturated)), state, ring (int32 F24 [32 x 9, 8192]), r address, inbox
 // (records of 4 int64: user slot lu = u / WPB: [lu][own 2 WPB | branch-0 2 WPB]), res ([32 users][4 branches] x 16 B: s
@@ -524,6 +525,9 @@ FORCE_INLINE void ple_glue() {
         noc_async_write(reinterpret_cast<uint32_t>(gvn), ring.get_noc_addr(u * 9 + s0, off), CH * 4);
     }
     noc_async_write_barrier();
+    for (uint32_t s = 0; s < C::NG; ++s) {  // this RISC's part of r is final: + 1 on every r core's DONE_SEM
+        qmk::sem_inc(get_arg_val<uint32_t>(RXY + 2 * s), get_arg_val<uint32_t>(RXY + 2 * s + 1), C::DONE_SEM);
+    }
     lap(5);
     if (rank == 0) {
         volatile uint32_t* pw = dbg + 128 + 16 * R;

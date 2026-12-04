@@ -18,13 +18,13 @@ import torch
 
 import ttnn
 from models.autoports.qwen_qwen4_35b_a3b.reference.weights import Checkpoint
-from models.autoports.qwen_qwen4_35b_a3b.tests.test_mk_gr import worker_cores
+from models.autoports.qwen_qwen4_35b_a3b.tests.test_mk_gr import set_y, worker_cores, x_landed
 from models.autoports.qwen_qwen4_35b_a3b.tests.test_mk_head import pcc, stage_times
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk import head_stage as HS
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk import ple_stage as PS
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import MkBuilder
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.far_stage import DEFAULT_LANES
-from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gr_stage import GrStream, Layout
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gr_stage import GrStream, GrWeights, Layout, add_gr_read, add_gr_write
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh, open_mesh
 
 GOLD = "/home/ubuntu/bringup/ref/goldens/decode_P200_T8"
@@ -50,6 +50,12 @@ def main():
     p.add_argument("--ncores", type=int, default=4)
     p.add_argument("--nw", type=int, default=32)
     p.add_argument("--steps", type=int, default=8)
+    p.add_argument(
+        "--gr",
+        action="store_true",
+        help="+ layer 1's attention GR read / write in the same program, "
+        "gated by the PLE (add_gr_read wait=): x vs golden attn_gr.x, r vs golden stream_mid",
+    )
     args = p.parse_args()
     ck = Checkpoint()
     gold = torch.load(f"{GOLD}/layer_01.pt")
@@ -81,6 +87,11 @@ def main():
             state = HS.DecodeState(mesh)
             pl = PS.add_ple(b, table, state, PRODUCER, workers[args.nw : args.nw + args.ncores], workers[: args.nw],
                             stream, w, wdtype=args.wdtype)  # fmt: skip
+            if args.gr:
+                ybuf = b.l1_sharded(stream.cores, [1, 64 * 16 * B], "u32")
+                wg = GrWeights.from_checkpoint(ck, "layers.1.attn_hyper_connection.")
+                rd = add_gr_read(b, "attn", stream, wg, wait=(pl.done_key, pl.done_target))
+                add_gr_write(b, rd, y=ybuf)
             prog = b.build()
             PS.set_ring(pl, [PS.ring_rows(cache["ple.conv_state"], 200)] * B)
             worst = dict(out_pcc=1.0, out_gain=0.0, gate=0.0, val=1.0, key=1.0)
@@ -90,6 +101,8 @@ def main():
                 state.set(rows)
                 r_in = gold["stream_in"][t]
                 stream.set(r_in.expand(B, -1))
+                if args.gr:
+                    set_y(mesh, ybuf, gold["gdn.y"][t].expand(B, -1), stream.lay.NG)
                 prog.run()
                 ttnn.synchronize_device(mesh)
                 g_rows = gold["ple.ngram_rows"][t]
@@ -102,6 +115,16 @@ def main():
                     if not torch.equal(e, gold["ple.emb"][t].expand(B, -1)):
                         print(f"  FAIL t{t} chip {c} emb: max|err| {float((e - gold['ple.emb'][t]).abs().max())}")
                         ok = False
+                if args.gr:
+                    xd, _ = x_landed(b, B)
+                    px = min(pcc(xd[u], gold["attn_gr.x"][t]) for u in range(B))
+                    mids = [stream.get(c) for c in range(4)]
+                    pm = min(pcc(mids[0][u], gold["stream_mid"][t]) for u in range(B))
+                    same = all(torch.equal(mids[0], m) for m in mids[1:])
+                    print(f"B={B} t={t} (PLE + attn GR): x pcc {px:.6f}; stream_mid pcc {pm:.6f}; chips equal {same}",
+                          flush=True)  # fmt: skip
+                    ok &= px > 0.999 and pm > 0.999 and same
+                    continue
                 key, val = PS.read_kv(pl, B, 0)
                 outs = []
                 for c in range(4):
