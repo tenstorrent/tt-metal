@@ -31,6 +31,7 @@
 #include <tt-logger/tt-logger.hpp>
 #include <tt-umd/device_events/device_event_reader.hpp>
 #include <tt-umd/tt_device/tt_device.hpp>
+#include <tt_stl/assert.hpp>
 
 #include "device_fixture.hpp"
 #include "distributed/mesh_device_impl.hpp"
@@ -169,9 +170,8 @@ protected:
         return word;
     }
 
-    // A message with no flags and address 0 clears the word for its x/y.
     void clear_slot(const CoreCoord& xy) const {
-        const uint32_t clear = arc_pmm_message(xy.x, xy.y, 0, 0);
+        const uint32_t clear = arc_pmm_clear_message(xy.x, xy.y);
         MetalContext::instance().get_cluster().write_reg(&clear, arc_, arc_pmm_message_addr);
     }
 
@@ -237,6 +237,17 @@ protected:
     // Writes a record into s's L1, runs the send kernel on s with a message announcing it and carrying msg_xy, and
     // returns the message.
     uint32_t send(const Sender& s, const CoreCoord& msg_xy) {
+        TT_FATAL(
+            arc_pmm_record_addr_fits(record_addr(s)),
+            "{}: record at 0x{:x} does not fit a PMM message",
+            s.name,
+            record_addr(s));
+        TT_FATAL(
+            msg_xy.x <= arc_pmm_message_coord_mask && msg_xy.y <= arc_pmm_message_coord_mask,
+            "{}: ({}, {}) does not fit a PMM message",
+            s.name,
+            msg_xy.x,
+            msg_xy.y);
         const CoreCoord t = translated(s);
         const std::vector<uint32_t> record = record_words(s, msg_xy);
         MetalContext::instance().get_cluster().write_core(
@@ -244,7 +255,7 @@ protected:
             record.size() * sizeof(uint32_t),
             tt_cxy_pair(chip_, t.x, t.y),
             s.read_addr + (record_addr(s) - s.local_addr));
-        const uint32_t message = arc_pmm_message(msg_xy.x, msg_xy.y, arc_pmm_flag0, record_addr(s));
+        const uint32_t message = arc_pmm_record_message(msg_xy.x, msg_xy.y, record_addr(s));
         run_kernel(
             s,
             pmm_send_kernel,

@@ -238,11 +238,8 @@ inline __attribute__((always_inline)) void send_pmm_message(tt_l1_ptr l1_ecc_hal
     // The PMM picks the mailbox word from the NOC0 x/y in the message, whichever NOC carries it. These are the core's
     // physical coordinates, NOC0's NOC_NODE_ID; my_x and my_y are translated.
     const uint32_t node_id = NOC_CMD_BUF_READ_REG(0, 0, NOC_NODE_ID);
-    slot->pmm_message = arc_pmm_message(
-        node_id & NOC_NODE_ID_MASK,
-        (node_id >> NOC_ADDR_NODE_ID_BITS) & NOC_NODE_ID_MASK,
-        arc_pmm_flag0,
-        MEM_L1_ECC_HALT_BASE);
+    slot->pmm_message = arc_pmm_record_message(
+        node_id & NOC_NODE_ID_MASK, (node_id >> NOC_ADDR_NODE_ID_BITS) & NOC_NODE_ID_MASK, MEM_L1_ECC_HALT_BASE);
     // Read back and fence so the record and message stores reach L1 before the NoC reads them.
     (void)slot->pmm_message;
     asm volatile("fence" ::: "memory");

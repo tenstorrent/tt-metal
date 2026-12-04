@@ -339,7 +339,7 @@ TEST_F(L1EccHaltTest, WatchdogHaltIsReleasedOnReopen) {
     const uint32_t y = noc0.y;
     // The core's PMM mailbox word keeps the last message until an ARC reset, across processes. Clearing it first
     // means a match below comes from this run.
-    const uint32_t pmm_clear = arc_pmm_message(x, y, 0, 0);
+    const uint32_t pmm_clear = arc_pmm_clear_message(x, y);
     ctx.get_cluster().write_reg(&pmm_clear, arc, arc_pmm_message_addr);
 
     // Created before the halt, since a reader sees only the events that arrive after it. Null when KMD or ARC firmware
@@ -386,7 +386,7 @@ TEST_F(L1EccHaltTest, WatchdogHaltIsReleasedOnReopen) {
     uint32_t pmm_word = 0;
     ctx.get_cluster().read_reg(&pmm_word, arc, arc_pmm_mailbox_addr + sizeof(uint32_t) * (arc_pmm_grid_x * y + x));
     const uint32_t pmm_sent =
-        arc_pmm_message(x, y, arc_pmm_flag0, static_cast<uint32_t>(halt_record_addr())) & arc_pmm_mailbox_mask;
+        arc_pmm_record_message(x, y, static_cast<uint32_t>(halt_record_addr())) & arc_pmm_mailbox_mask;
     const uint32_t magic = record_.view().magic();
     const bool arc_forwarded = pmm_word == 0 && magic == 0;
     EXPECT_TRUE(arc_forwarded || (pmm_word == pmm_sent && magic == tile_event_record_magic))
