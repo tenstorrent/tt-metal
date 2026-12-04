@@ -46,6 +46,10 @@ STATUS: item=served B1 smoke PASS on the real backend (152 tok/s/user, TTFT 1.70
 - ~23:05Z B=8 40-layer stack: identical inputs on 8 rows give different expert choices from t0 L23 on, rows split
   by index mod 3: a batch-variance defect (same prompt, different slot -> different trajectory). Tie gate at B=8
   FAILS until fixed; bisect per stage in progress; a permanent identical-rows bitwise check is being added.
+- ~23:55Z long-prompt path defect at B=1 (gen_e2e_b1, f33f20b767e): P3000 first token after prefill wrong (283 vs
+  golden 86170), 0/8 continuation tokens match; P2600 falls into a repeat. Earlier today device prefill P3000 had
+  top-1 correct, so a regression in prefill or the prefill->decode hand-off. Served B1 smoke text was weak for the
+  same reason. gpqa10 held until fixed; bisect in progress. Also at B=32 (layer-0 test): MoE rows 16-31 wrong.
 
 ## Denied actions (recorded, not retried)
 - `git commit --no-verify` (to stop pre-commit stashes wiping other agents' edits): denied as undermining oversight.
