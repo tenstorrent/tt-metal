@@ -141,6 +141,27 @@ set(TEST_CCL_MULTI_CQ_MULTI_DEVICE_SOURCES multi_thread/test_ccl_multi_cq_multi_
 
 set(UNIT_TESTS_TTNN_EMITC_SOURCES emitc/test_sanity.cpp)
 
+# The replay half of the command-list ladder. It is built as a library that does not link TTNN.
+set(COMMAND_LIST_LADDER_REPLAY_SOURCES
+    command_list_ladder/seam.cpp
+    command_list_ladder/replay_metal.cpp
+    command_list_ladder/replay_ttnn.cpp
+)
+
+set(UNIT_TESTS_TTNN_COMMAND_LIST_LADDER_SOURCES
+    command_list_ladder/metal_programs.cpp
+    command_list_ladder/record_metal.cpp
+    command_list_ladder/test_ladder.cpp
+    command_list_ladder/ttnn_list.cpp
+    command_list_ladder/ladder_copy_op.cpp
+    command_list_ladder/record_ttnn.cpp
+    command_list_ladder/test_ladder_ttnn.cpp
+    command_list_ladder/resnet50_cpp.cpp
+    command_list_ladder/test_resnet50_port.cpp
+    command_list_ladder/record_resnet.cpp
+    command_list_ladder/test_ladder_resnet.cpp
+)
+
 set(UNIT_TESTS_TTNN_MOCK_ALLOCATOR_SOURCES
     test_query_op_constraints_mock_device.cpp
     test_matmul_model_mock_device.cpp

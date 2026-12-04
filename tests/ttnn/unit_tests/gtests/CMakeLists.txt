@@ -225,5 +225,26 @@ add_executable(unit_tests_ttnn_mock_allocator)
 target_sources(unit_tests_ttnn_mock_allocator PRIVATE ${UNIT_TESTS_TTNN_MOCK_ALLOCATOR_SOURCES})
 setup_ttnn_test_target(unit_tests_ttnn_mock_allocator)
 
+# unit_tests_ttnn_command_list_ladder
+
+# The replay half of the ladder. It links Metalium and gtest but not TTNN, and reuses no TTNN precompiled header, so
+# it cannot come to depend on anything a serialised command list would not carry.
+add_library(command_list_ladder_replay STATIC)
+target_sources(command_list_ladder_replay PRIVATE ${COMMAND_LIST_LADDER_REPLAY_SOURCES})
+target_link_libraries(command_list_ladder_replay PUBLIC test_common_libs)
+
+add_executable(unit_tests_ttnn_command_list_ladder)
+target_sources(unit_tests_ttnn_command_list_ladder PRIVATE ${UNIT_TESTS_TTNN_COMMAND_LIST_LADDER_SOURCES})
+setup_ttnn_test_target(unit_tests_ttnn_command_list_ladder)
+target_link_libraries(unit_tests_ttnn_command_list_ladder PRIVATE command_list_ladder_replay)
+# The record halves of the Metal rungs use Metalium only: keep the TTNN headers of the precompiled header out of them.
+set_source_files_properties(
+    command_list_ladder/metal_programs.cpp
+    command_list_ladder/record_metal.cpp
+    PROPERTIES
+        SKIP_PRECOMPILE_HEADERS
+            ON
+)
+
 add_subdirectory(multiprocess)
 add_subdirectory(udm)
