@@ -781,6 +781,20 @@ class PPrefill:
         self.stats["prebinds"] = self.stats.get("prebinds", 0) + 1
         return h
 
+    def preunpark(self, rid):
+        """pone wire hunk (rr switch pre-bind, coordinator 12-04 ~06:40Z): a PARKED request's next P step bound one decode step early: the
+        backend's preunpark (P's slot, parking the holder if it must, and the store bound at c with its rebuild deferred: the pieces run
+        between D's replays). -> c or None (declined: rid not a parked request of this driver, DEFER off, no slot)."""
+        u = self.lc.user_of(rid)
+        b = getattr(self.backend, "inner", self.backend)
+        if u is None or u not in (getattr(b, "parked", None) or {}) or not hasattr(b, "preunpark"):
+            self.stats["preunpark_declined"] = self.stats.get("preunpark_declined", 0) + 1
+            return None
+        c = b.preunpark(u)
+        k = "preunparks" if c is not None else "preunpark_declined"
+        self.stats[k] = self.stats.get(k, 0) + 1
+        return c
+
     def prebound_user(self, rid):
         """pone wire hunk (pre-bind): the user a request is pre-bound on (no piece yet), else None"""
         return next((u for u, r in self._prebound.items() if r == rid), None) if rid is not None else None
@@ -930,6 +944,8 @@ def prebind_hook(gen, rid, user, hit, total):
     pp = getattr(gen, "pp", None)
     if pp is None:
         return None
+    if pp.lc.user_of(rid) is not None:  # (a live request of P: rr's next pick, parked -> the switch pre-bind)
+        return pp.preunpark(rid)
     u = int(user)
     if u < 0:
         a = getattr(getattr(pp, "backend", None), "apc", None)
