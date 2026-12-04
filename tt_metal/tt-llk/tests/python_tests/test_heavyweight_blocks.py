@@ -7,7 +7,7 @@ No kernel, no device. Two things here rot without failing, so each gets a test
 rather than a convention.
 
 * A warning blaming the wrong file. A hard-coded ``stacklevel`` raises nothing
-  when it is wrong. This package had six such constants and they disagreed.
+  when it is wrong, so only a test catches it.
 * A step builder reaching a block by a name built from a string, which fails
   at run time on one path only.
 """
@@ -106,10 +106,8 @@ def _stochastic_rounding():
 def test_warning_blames_the_caller(trigger):
     """A warning points outside the blocks, at whoever asked for the transfer.
 
-    Before ``caller_stacklevel``, the stochastic-rounding warning blamed
-    ``data_transfer_blocks.py`` instead of the operation, because its
-    ``stacklevel`` was one short. Its neighbour in the same function, at the
-    same depth, used a different number, so one of the two had to be wrong.
+    A ``stacklevel`` one short blames the golden's own file, which tells the
+    reader nothing about the call that triggered it.
     """
     for origin in _origins(trigger):
         assert not origin.startswith(HEAVYWEIGHT_ROOT), (
