@@ -205,6 +205,9 @@ FORCE_INLINE uint32_t b_of(float f) { return __builtin_bit_cast(uint32_t, f); }
 // the sorted 32 per user -> the user's merge core inbox slot (u / M) NT + rank, + 1 on its HD_IN semaphore.
 namespace hd {
 constexpr uint32_t MAXU = 16;  // users per RISC (B <= 32)
+// scratch CB layout (SCR_BYTES = 16 KB): top-k lists per RISC [0, 4096) / [4096, 8192), merge encoding at 8192,
+// sampler state row + token slot at 9216
+constexpr uint32_t SCR_RISC = 4096, SCR_ENC = 8192, SCR_SAMPLE = 9216;
 struct Heap {
     uint32_t key[KC];
     uint16_t id[KC];
@@ -271,7 +274,7 @@ FORCE_INLINE void hd_topk() {
     const uint32_t flags = get_arg_val<uint32_t>(C::RT + 2);
     const uint32_t inbox = get_arg_val<uint32_t>(C::RT + 3);
     const uint32_t nslots = (C::NTILE - rank + C::NT - 1) / C::NT;
-    const uint32_t scr = get_write_ptr(C::SCR) + R * 2 * hd::KC * 4;
+    const uint32_t scr = get_write_ptr(C::SCR) + R * hd::SCR_RISC;  // NU lists of 256 B
     hd::Heap h[NU > 0 ? NU : 1];
     for (uint32_t j = 0; j < NU; ++j) {
         h[j].n = 0;
@@ -344,17 +347,20 @@ FORCE_INLINE void hd_topk() {
             k[b] = kk;
             id[b] = ii;
         }
-        noc_async_writes_flushed();  // the previous user's list left the scratch
-        volatile uint32_t* o = reinterpret_cast<volatile uint32_t*>(scr);
+        const uint32_t lsrc = scr + j * 2 * hd::KC * 4;
+        volatile uint32_t* o = reinterpret_cast<volatile uint32_t*>(lsrc);
         for (uint32_t a = 0; a < hd::KC; ++a) {
             o[a] = a < n ? k[a] : 0u;
             o[hd::KC + a] = a < n ? id[a] : 0xFFFFu;
         }
         const uint32_t m = u % C::M, slot = (u / C::M) * C::NT + rank;
         const uint32_t mx = get_arg_val<uint32_t>(C::RT + 4 + 2 * m), my = get_arg_val<uint32_t>(C::RT + 5 + 2 * m);
-        noc_async_write(scr, get_noc_addr(mx, my, inbox + slot * 2 * hd::KC * 4), 2 * hd::KC * 4);
-        noc_async_write_barrier();
-        qmk::sem_inc(mx, my, C::IN_SEM);
+        noc_async_write(lsrc, get_noc_addr(mx, my, inbox + slot * 2 * hd::KC * 4), 2 * hd::KC * 4);
+    }
+    noc_async_write_barrier();  // all lists landed: now the semaphores
+    for (uint32_t j = 0; j < NU; ++j) {
+        const uint32_t m = (2 * j + R) % C::M;
+        qmk::sem_inc(get_arg_val<uint32_t>(C::RT + 4 + 2 * m), get_arg_val<uint32_t>(C::RT + 5 + 2 * m), C::IN_SEM);
     }
     hd::stamp(100 + 4 * R, t_first);
     hd::stamp(101 + 4 * R, c_scan);
@@ -382,24 +388,34 @@ FORCE_INLINE void hd_merge() {
     qmk::sem_wait_ge(C::IN_SEM, SLOTS * nu);
     invalidate_l1_cache();
     hd::stamp(108, hd::now());
-    const uint32_t enc = get_write_ptr(C::SCR) + 4 * 2 * hd::KC * 4;  // 192 bf16 (12 runs of 16), after the top-k lists
-    hd::TopK t;
+    const uint32_t enc = get_write_ptr(C::SCR) + hd::SCR_ENC;  // 192 bf16 (12 runs of 16)
+    uint32_t hk[SLOTS], hi[SLOTS], hp[SLOTS];
     for (uint32_t j = 0; j < nu; ++j) {
         const uint32_t u = m + j * C::M;
         noc_async_writes_flushed();
-        t.init();
+        // K-way merge of the sorted lists: the 32 best heads in order (2 loads per taken candidate)
         const uint32_t* in = reinterpret_cast<const uint32_t*>(inbox) + j * SLOTS * SLOT_W;
-        for (uint32_t s = 0; s < SLOTS; ++s) {  // each slot list is sorted: stop at the first one below the threshold
-            for (uint32_t i = 0; i < hd::KC; ++i) {
-                if (!t.push(in[s * SLOT_W + i], in[s * SLOT_W + hd::KC + i])) {
-                    break;
-                }
-            }
+        for (uint32_t s = 0; s < SLOTS; ++s) {
+            hk[s] = in[s * SLOT_W];
+            hi[s] = in[s * SLOT_W + hd::KC];
+            hp[s] = 0;
         }
-        t.finish();
         volatile uint16_t* e = reinterpret_cast<volatile uint16_t*>(enc);
         for (uint32_t i = 0; i < hd::KC; ++i) {
-            const uint32_t k = t.key[i], id = t.id[i];
+            uint32_t bs = 0;
+            for (uint32_t s = 1; s < SLOTS; ++s) {
+                if (hd::better(hk[s], hi[s], hk[bs], hi[bs])) {
+                    bs = s;
+                }
+            }
+            const uint32_t k = hk[bs], id = hi[bs];
+            if (++hp[bs] < hd::KC) {
+                hk[bs] = in[bs * SLOT_W + hp[bs]];
+                hi[bs] = in[bs * SLOT_W + hd::KC + hp[bs]];
+            } else {
+                hk[bs] = 0;
+                hi[bs] = 0xFFFFFFFFu;
+            }
             e[6 * i + 0] = hd::byte_to_bf16(k & 0xFF);
             e[6 * i + 1] = hd::byte_to_bf16((k >> 8) & 0xFF);
             e[6 * i + 2] = hd::byte_to_bf16((k >> 16) & 0xFF);
@@ -439,7 +455,7 @@ FORCE_INLINE void hd_sample() {
     const auto st = TensorAccessor(sargs, get_arg_val<uint32_t>(C::RT + 2), hd::S_WORDS * 4);
     const uint32_t nu = (C::B - m + C::M - 1) / C::M;
     // scratch: state row (64 B), token slot (16 B)
-    const uint32_t st_a = (get_write_ptr(C::SCR) + 2048 + 63) & ~63u;  // after the top-k lists and the merge's
+    const uint32_t st_a = (get_write_ptr(C::SCR) + hd::SCR_SAMPLE + 63) & ~63u;
     volatile uint32_t* srow = reinterpret_cast<volatile uint32_t*>(st_a);
     const uint32_t tok_a = st_a + 64;
     volatile uint32_t* tokw = reinterpret_cast<volatile uint32_t*>(tok_a);
@@ -452,28 +468,6 @@ FORCE_INLINE void hd_sample() {
         const uint32_t u = m + j * C::M;
         noc_async_writes_flushed();  // the previous user's state row and staging left the scratch
         noc_async_read_page(u, st, st_a);
-        // ---- the 4 x 32 candidates of user u -> top 32, sorted (key desc, id asc)
-        t.init();
-        for (uint32_t c = 0; c < 4; ++c) {
-            for (uint32_t i = 0; i < hd::KC; ++i) {
-                uint32_t v[6];
-                for (uint32_t q = 0; q < 6; ++q) {
-                    const uint32_t col = 512 * c + 6 * i + q;
-                    const uint32_t n = col >> 5, f = (col >> 4) & 1;
-                    uint32_t off;
-                    if constexpr (C::BROWS <= 16) {
-                        off = n * 64 * C::BROWS + f * C::BROWS * 32 + u * 32 + (col & 15) * 2;
-                    } else {
-                        off = n * 2048 + ((u >> 4) * 2 + f) * 512 + (u & 15) * 32 + (col & 15) * 2;
-                    }
-                    v[q] = hd::bf16_to_byte(*reinterpret_cast<const uint16_t*>(abuf + off));
-                }
-                if (!t.push(v[0] | (v[1] << 8) | (v[2] << 16) | (v[3] << 24), c * C::VCHIP + (v[4] | (v[5] << 8)))) {
-                    break;  // the chip's list is sorted
-                }
-            }
-        }
-        t.finish();
         // ---- state
         noc_async_read_barrier();
         invalidate_l1_cache();
@@ -485,6 +479,44 @@ FORCE_INLINE void hd_sample() {
         const bool greedy = (temp & 0x7FFFFFFFu) == 0 || (temp & 0x80000000u);
         if (greedy) {
             kk = 1;
+        }
+        // ---- the kk best of the 4 chips' sorted lists (4-way merge, (key desc, id asc)): kk + 3 decodes
+        auto dec = [&](uint32_t c, uint32_t i, uint32_t& k, uint32_t& id) {
+            uint32_t v[6];
+            for (uint32_t q = 0; q < 6; ++q) {
+                const uint32_t col = 512 * c + 6 * i + q;
+                const uint32_t n = col >> 5, f = (col >> 4) & 1;
+                uint32_t off;
+                if constexpr (C::BROWS <= 16) {
+                    off = n * 64 * C::BROWS + f * C::BROWS * 32 + u * 32 + (col & 15) * 2;
+                } else {
+                    off = n * 2048 + ((u >> 4) * 2 + f) * 512 + (u & 15) * 32 + (col & 15) * 2;
+                }
+                v[q] = hd::bf16_to_byte(*reinterpret_cast<const uint16_t*>(abuf + off));
+            }
+            k = v[0] | (v[1] << 8) | (v[2] << 16) | (v[3] << 24);
+            id = c * C::VCHIP + (v[4] | (v[5] << 8));
+        };
+        uint32_t hk[4], hi[4], hp[4];
+        for (uint32_t c = 0; c < 4; ++c) {
+            dec(c, 0, hk[c], hi[c]);
+            hp[c] = 0;
+        }
+        for (uint32_t r = 0; r < kk; ++r) {
+            uint32_t bc = 0;
+            for (uint32_t c = 1; c < 4; ++c) {
+                if (hd::better(hk[c], hi[c], hk[bc], hi[bc])) {
+                    bc = c;
+                }
+            }
+            t.key[r] = hk[bc];
+            t.id[r] = hi[bc];
+            if (++hp[bc] < hd::KC) {
+                dec(bc, hp[bc], hk[bc], hi[bc]);
+            } else {
+                hk[bc] = 0;
+                hi[bc] = 0xFFFFFFFFu;
+            }
         }
         uint32_t tok = t.id[0], nkeep = 1, draw = 0;
         if (!greedy) {
