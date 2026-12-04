@@ -158,7 +158,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 // The two generic unpack_A seed copies publish paired SrcA and zero-SrcB valids per face.
                 _perf_unpack_stream_set_valid<true /* set_a */, true /* set_b */, PERF_RUN_TYPE>(2 * num_faces);
-                _perf_unpack_set_valid(ckernel::SrcB);
+                _perf_unpack_set_valid(ckernel::p_srcs::SrcB);
                 _perf_unpack_stream_set_valid<true /* set_a */, false /* set_b */, PERF_RUN_TYPE>(2 * NUM_TILES * num_faces);
             }
         }
@@ -235,7 +235,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 _perf_math_stream_clear_valid<true /* clear_a */, true /* clear_b */, PERF_RUN_TYPE>(2 * num_faces);
                 _perf_math_stream_clear_valid<true /* clear_a */, false /* clear_b */, PERF_RUN_TYPE>(2 * NUM_TILES * num_faces);
-                _perf_math_clear_valid(ckernel::SrcB);
+                _perf_math_clear_valid(ckernel::p_srcs::SrcB);
             }
         }
         else

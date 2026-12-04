@@ -4,6 +4,7 @@
 
 #include <fmt/base.h>
 #include <numeric>
+#include <optional>
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 
@@ -19,6 +20,10 @@
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
+#include <tt-metalium/experimental/pinned_memory.hpp>
+#include <tt-metalium/experimental/sockets/d2h_socket.hpp>
+#include <tt-metalium/experimental/sockets/h2d_socket.hpp>
 #include "tt_metal/distributed/mesh_device_impl.hpp"
 #include "tt_metal/distributed/dummy_mesh_command_queue.hpp"
 
@@ -254,6 +259,112 @@ TEST_F(BigMeshDualRankTest2x4, SubmeshCreationMultipleSubmeshes) {
         ASSERT_NE(submesh, nullptr);
         EXPECT_EQ(submesh->shape(), MeshShape(2, 2));
     }
+}
+
+// Host sockets in caller-reserved L1 on a mesh two ranks share: every rank constructs each socket, only the rank owning
+// its chip sets up the host side, and the other keeps the addresses and refuses host I/O.
+TEST_F(BigMeshDualRankTest2x4, HostSocketsInCallerL1OnEveryRank) {
+    // Host sockets pin host memory to their chip's own PCIe link, which a T3000's Ethernet-connected chips lack. Only
+    // the owning rank can tell, and every H2D construction below is collective, so the ranks first agree on the chips.
+    const auto& context = mesh_device_->impl().coowner_context();
+    ASSERT_NE(context, nullptr) << "both ranks must share the mesh";
+    const auto& cluster = MetalContext::instance().get_cluster();
+    const bool can_pin = experimental::GetMemoryPinningParameters(*mesh_device_).can_map_to_noc;
+    std::vector<MeshCoordinate> coords;
+    std::vector<uint32_t> owned_pcie_chip;
+    for (const auto& coord : MeshCoordinateRange(mesh_device_->shape())) {
+        bool pcie_chip = false;
+        if (can_pin && mesh_device_->impl().is_local(coord)) {
+            const auto chip = mesh_device_->impl().get_device(coord)->id();
+            pcie_chip = cluster.get_associated_mmio_device(chip) == chip;
+        }
+        coords.push_back(coord);
+        owned_pcie_chip.push_back(pcie_chip ? 1 : 0);
+    }
+    std::vector<uint32_t> pcie_chip(owned_pcie_chip.size());
+    context->all_reduce(
+        ttsl::Span<uint32_t>(owned_pcie_chip), ttsl::Span<uint32_t>(pcie_chip), multihost::ReduceOp::MAX);
+    std::vector<MeshCoordinate> endpoint_coords;
+    for (size_t i = 0; i < coords.size(); ++i) {
+        if (pcie_chip[i] != 0) {
+            endpoint_coords.push_back(coords[i]);
+        }
+    }
+    if (endpoint_coords.empty()) {
+        GTEST_SKIP() << "No chip of the mesh can pin host memory to its own PCIe link";
+    }
+
+    const CoreCoord core{0, 0};
+    const uint32_t fifo_size = 1024;
+    const uint32_t page_size = 256;
+    const uint32_t h2d_offset =
+        D2HSocket::required_config_buffer_size(MetalContext::instance().hal().get_alignment(HalMemType::L1));
+    const uint32_t size = h2d_offset + H2DSocket::required_l1_size(*mesh_device_, fifo_size, H2DMode::HOST_PUSH);
+    std::optional<MeshCoordinate> first_local;
+    for (const auto& coord : coords) {
+        if (mesh_device_->impl().is_local(coord)) {
+            first_local = coord;
+            break;
+        }
+    }
+    ASSERT_TRUE(first_local.has_value());
+    std::vector<uint32_t> page(page_size / sizeof(uint32_t), 0);
+
+    int remote_endpoints = 0;
+    // Lockstep, then per core where the allocator allows it (TT_METAL_ALLOCATOR_MODE_HYBRID=1): a per-core buffer has
+    // no mesh-wide address, so a rank that does not drive the endpoint's chip must take a shard on its own chips.
+    const bool hybrid = MetalContext::instance().rtoptions().get_allocator_mode_hybrid();
+    for (const bool per_core : {false, true}) {
+        if (per_core && !hybrid) {
+            continue;
+        }
+        // One one-core buffer on every chip, allocated but never written: the D2H config buffer at offset 0, the H2D
+        // socket after it.
+        BufferShardingArgs sharding_args(
+            ShardSpecBuffer(CoreRangeSet(core), {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1}),
+            TensorMemoryLayout::HEIGHT_SHARDED);
+        experimental::per_core_allocation::set_per_core_allocation(sharding_args, per_core);
+        const DeviceLocalBufferConfig local_config{
+            .page_size = size,
+            .buffer_type = BufferType::L1,
+            .sharding_args = sharding_args,
+            .bottom_up = false,
+        };
+        const auto l1 = MeshBuffer::create(ReplicatedBufferConfig{.size = size}, local_config, mesh_device_.get());
+
+        for (const auto& coord : endpoint_coords) {
+            const MeshCoreCoord endpoint{coord, core};
+            const bool owner = mesh_device_->impl().is_local(coord);
+            remote_endpoints += owner ? 0 : 1;
+            const char* mode = per_core ? " per core" : " lockstep";
+
+            // A failed construction is recorded, not thrown: the H2D constructor's shared-mesh check is collective, so
+            // a rank leaving the loop early would leave the other waiting in it.
+            std::optional<D2HSocket> d2h;
+            EXPECT_NO_THROW(d2h.emplace(
+                *mesh_device_, endpoint, fifo_size, *l1, /*l1_offset=*/0, D2HSocket::ProcessScope::InProcess))
+                << "at " << coord << mode;
+            std::optional<H2DSocket> h2d;
+            EXPECT_NO_THROW(h2d.emplace(*mesh_device_, endpoint, fifo_size, *l1, h2d_offset, H2DMode::HOST_PUSH))
+                << "at " << coord << mode;
+            if (!d2h || !h2d) {
+                continue;
+            }
+            // The endpoint chip's shard on its owner, the first local chip's elsewhere.
+            const DeviceAddr shard = experimental::per_core_allocation::get_shard_base_address(
+                *l1->get_device_buffer(owner ? coord : *first_local), core);
+            EXPECT_EQ(d2h->get_config_buffer_address(), shard) << "at " << coord << mode;
+            EXPECT_EQ(h2d->get_config_buffer_address(), shard + h2d_offset) << "at " << coord << mode;
+            d2h->set_page_size(page_size);
+            h2d->set_page_size(page_size);
+            if (!owner) {
+                EXPECT_ANY_THROW(d2h->pages_available());
+                EXPECT_ANY_THROW(h2d->write(page.data(), 1));
+            }
+        }
+    }
+    // The non-owning construction is the point of this test, so the chips kept above must include one the peer owns.
+    EXPECT_GT(remote_endpoints, 0);
 }
 
 TEST(UnitMeshesDualRankTest2x4, UnitMeshesCreation) {
