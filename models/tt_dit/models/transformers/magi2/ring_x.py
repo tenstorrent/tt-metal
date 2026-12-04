@@ -54,7 +54,10 @@ SEND = {"k": int(os.environ.get("MAGI2_RING_SEND_K", "4")),  # sender: pages per
         # a70 s22: sender cores per link and direction (each its own fabric connection; one core moved ~12 GB/s).
         # Untested: ring_rs's equivalent (MAGI2_R2_RS_WORKERS=2) hung (256903), likely one worker connection per link
         # and direction without the fabric mux; keep 1
-        "workers": int(os.environ.get("MAGI2_R2_RING_WORKERS", "1"))}
+        "workers": int(os.environ.get("MAGI2_R2_RING_WORKERS", "1")),
+        # a70 s22 split: the sender core's other RISC reads the pages (ring_x_read.cpp) while the sender writes them
+        # to the fabric; the gate moves to its own core (one expert core fewer)
+        "split": int(os.environ.get("MAGI2_R2_RING_SPLIT", "0"))}
 ROW_BYTES = 512  # one bf16 row of d = 256
 SLOTS = 64  # ring2 local slots per head
 
@@ -156,7 +159,7 @@ def routed_experts_ring(layout, x_heads: ttnn.Tensor, xri: ttnn.Tensor, info: tt
     c = expert_kernel.cfg()
     if RING["wauto"] >= 0:
         c = {**c, "wauto": RING["wauto"]}
-    key = ("r2ring", id(mesh), SEND["k"], SEND["workers"], RING["fast"], RING["late"], RING["hopg"], groups, n, d, y_rows, pr, hl, info.shape[-1],
+    key = ("r2ring", id(mesh), SEND["k"], SEND["workers"], SEND["split"], RING["fast"], RING["late"], RING["hopg"], groups, n, d, y_rows, pr, hl, info.shape[-1],
            tuple(sorted((k, v) for k, v in c.items())), expert_kernel._layouts(io))  # fmt: skip
     hit = _PROGS.get(key)
     if hit is None:
@@ -171,6 +174,8 @@ def routed_experts_ring(layout, x_heads: ttnn.Tensor, xri: ttnn.Tensor, info: tt
         sender.common_runtime_args = [addr[0], addr[5], *sender.common_runtime_args[2:4], addr[7]]
         gk = prog.kernels[4]
         gk.common_runtime_args = [addr[7], *gk.common_runtime_args[1:]]
+        if SEND["split"]:
+            prog.kernels[5].common_runtime_args = [addr[0], addr[5]]
     RING["calls"] += 1
     out = ttnn.generic_op(io, mesh_prog)
     ttnn.deallocate(x_local)
@@ -189,12 +194,13 @@ def _build(layout, io, groups, n, d, hl, r_rows, pr, gate, c):
     gx, gy = grid.x, grid.y
     lw = links * SEND["workers"]  # sender shares per direction
     nsend = 2 * lw
-    ncores = gx * gy - nsend  # expert cores: ids x * gy + y below this (the senders are the last ids)
+    split = int(bool(SEND["split"]))  # split: the gate (last core) on its own, the senders just below it
+    ncores = gx * gy - nsend - split  # expert cores: ids x * gy + y below this (senders / gate are the last ids)
     expert_cores = ttnn.CoreRangeSet([
         ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 2, gy - 1)),
-        ttnn.CoreRange(ttnn.CoreCoord(gx - 1, 0), ttnn.CoreCoord(gx - 1, gy - nsend - 1)),
+        ttnn.CoreRange(ttnn.CoreCoord(gx - 1, 0), ttnn.CoreCoord(gx - 1, gy - nsend - split - 1)),
     ])  # fmt: skip
-    senders = [ttnn.CoreCoord(gx - 1, gy - nsend + i) for i in range(nsend)]
+    senders = [ttnn.CoreCoord(gx - 1, gy - nsend - split + i) for i in range(nsend)]
     send_cores = ttnn.CoreRangeSet([ttnn.CoreRange(senders[0], senders[-1])])
     gate_cores = ttnn.CoreRangeSet([ttnn.CoreRange(gate, gate)])
     all_cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))])
@@ -281,21 +287,26 @@ def _build(layout, io, groups, n, d, hl, r_rows, pr, gate, c):
         for j in range(cols):
             coord = ttnn.MeshCoordinate(i, j)
             r = coord[sp_axis]
-            send_rt = ttnn.RuntimeArgs()
+            send_rt, read_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
             for k, core in enumerate(senders):
                 fwd = k % 2 == 0
                 items = _sender_items(r, s_ring, fwd)
                 send_rt[core.x][core.y] = [k // 2, len(items) // 4, *items]
+                read_rt[core.x][core.y] = [k // 2, len(items) // 4, *items]
             kernels = [
                 kd("reader_experts.cpp", expert_cores, reader_ct, [0] * 8, ttnn.ReaderConfigDescriptor(), defs=defines),
                 kd("writer_experts.cpp", expert_cores, writer_ct, [0] * 6, ttnn.WriterConfigDescriptor(),
                    defs=defines),
                 kd("compute_experts.cpp", expert_cores, compute_ct, [], compute_cfg, defs=defines),
                 kd("ring_x_send.cpp", send_cores, send_ct, [0, 0, gate_noc.x, gate_noc.y, 0],
-                   ttnn.WriterConfigDescriptor(), rt=send_rt, defs=[("RDIAG", "0"), ("SEND_K", str(SEND["k"]))]),
+                   ttnn.WriterConfigDescriptor(), rt=send_rt,
+                   defs=[("RDIAG", "0"), ("SEND_K", str(SEND["k"])), ("SEND_SPLIT", str(split))]),
                 kd("ring_gate.cpp", gate_cores, gate_ct, [0, r, *corners, gate_noc.x, gate_noc.y],
                    ttnn.ReaderConfigDescriptor(), defs=[("RDIAG", "0")]),
             ]  # fmt: skip
+            if split:
+                kernels.append(kd("ring_x_read.cpp", send_cores, send_ct, [0, 0], ttnn.ReaderConfigDescriptor(),
+                                  rt=read_rt, defs=[("RDIAG", "0"), ("SEND_K", str(SEND["k"]))]))
             prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=semaphores, cbs=cbs)
             src = mesh.get_fabric_node_id(coord)
             for k, core in enumerate(senders):

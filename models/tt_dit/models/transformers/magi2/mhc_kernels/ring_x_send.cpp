@@ -95,6 +95,48 @@ void kernel_main() {
     fabric.open_finish();
     auto& link = fabric.has_forward_connection() ? fabric.get_forward_connection() : fabric.get_backward_connection();
 
+#ifndef SEND_SPLIT
+#define SEND_SPLIT 0
+#endif
+#if SEND_SPLIT
+    // a70 split sender: the core's other RISC (ring_x_read.cpp) reads the pages into CB 0 in the same batches
+    // (the reserve_back above only checked for free space: nothing pushed)
+    const uint32_t cb_lim = get_local_cb_interface(cb_send).fifo_limit, cb_size = get_local_cb_interface(cb_send).fifo_size;
+    (void)buf;
+    for (uint32_t i = 0; i < n_items; ++i) {
+        const uint32_t t = it_t[i];
+        const uint32_t q0 = it_kind[i] == 2 ? PAGES / 2 : 0;
+        const uint32_t q1 = it_kind[i] == 1 ? PAGES / 2 : PAGES;
+        const uint32_t first = q0 + ((l + L - (q0 % L)) % L);
+        const uint32_t n = first < q1 ? (q1 - first + L - 1) / L : 0;
+        uint32_t hslot = 0;
+        for (uint32_t j0 = 0; j0 < n; j0 += K) {
+            const uint32_t nb = n - j0 < K ? n - j0 : K;
+            cbs.wait_front(nb);
+            const uint32_t src0 = cbs.get_read_ptr();
+            for (uint32_t b = 0; b < nb; ++b) {
+                const uint32_t q = first + (j0 + b) * L;
+                const uint32_t h = q / QS, qq = q - h * QS;
+                uint32_t src = src0 + b * PAGE_BYTES;
+                if (src >= cb_lim) {
+                    src -= cb_size;
+                }
+                const uint64_t dst = tt::tt_fabric::linear::addrgen_detail::get_noc_address(xa, h * NP + t * QS + qq, 0);
+                fabric_unicast_noc_unicast_write(&link, hdr_of(hslot), src, PAGE_BYTES,
+                                                 tt::tt_fabric::NocUnicastCommandHeader{dst}, 1);
+                hslot = hslot + 1 == 2 * K ? 0 : hslot + 1;
+            }
+            noc.async_writes_flushed();  // the batch left L1 (and its headers are free again)
+            cbs.pop_front(nb);
+        }
+        const uint64_t slot_noc = safe_get_noc_addr(gate_x, gate_y, slot_base + 4 * (t * L + l), 0);
+        fabric_unicast_noc_unicast_atomic_inc(&link, hdr, tt::tt_fabric::NocUnicastAtomicIncCommandHeader{slot_noc, 1},
+                                              1);
+        noc.async_writes_flushed();
+    }
+    fabric.close();
+    return;
+#endif
     for (uint32_t i = 0; i < n_items; ++i) {
         const uint32_t t = it_t[i];
         const bool own = it_own[i] != 0;

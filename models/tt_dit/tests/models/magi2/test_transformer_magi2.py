@@ -397,26 +397,27 @@ def test_moe_r2(mesh_device):
         fast0 = ring_x.RING["fast"]
         late0 = ring_x.RING["late"]
         hopg0 = ring_x.RING["hopg"]
-        for rep in range(9):
+        for rep in range(11):
             ring_x.RING["fast"] = 0 if rep < 2 else 3  # a70: then the per-hop deals without a search
             ring_x.RING["late"] = 4 if rep >= 4 else 0  # then small experts whole in the last hop
             if rep >= 5:
                 ring_x.RING["fast"] = 0
             # a70 s22: hop groups {0}, {1, 2}, {3 .. 7} (with / without late), {0}, {1 .. 7}, per hop
-            ring_x.RING["hopg"] = {6: 10, 7: 10, 8: 2}.get(rep, 0xFE)
+            ring_x.RING["hopg"] = {6: 10, 7: 10, 8: 2, 9: 42}.get(rep, 0xFE)
+            ring_x.SEND["split"] = int(rep >= 9)  # a70 s22: reads on the sender core's other RISC
             if rep == 7:
                 ring_x.RING["late"] = 0
             calls = ring_x.RING["calls"]
             out_ring = tok.to_host(moe(tok.to_device(x), tok.masks))
             assert ring_x.RING["calls"] > calls, "ring_x path not engaged"
-            logger.info(f"a70 ring_x call {rep} (hopg {ring_x.RING['hopg']}, late {ring_x.RING['late']}): max |ring - r2| {float((out_ring - out_r2).abs().max())}, "
+            logger.info(f"a70 ring_x call {rep} (hopg {ring_x.RING['hopg']}, late {ring_x.RING['late']}, split {ring_x.SEND['split']}): max |ring - r2| {float((out_ring - out_r2).abs().max())}, "
                         f"bitwise equal {torch.equal(out_ring, out_r2)}")  # fmt: skip
             fails = getattr(ring_x, "TEST_FAILS", [])
             if not torch.equal(out_ring, out_r2):
                 fails.append(f"ring_x call {rep} not bit-identical to ring2")
             ring_x.TEST_FAILS = fails
         ring_x.RING["fast"], ring_x.RING["late"], ring_x.RING["hopg"] = fast0, late0, hopg0
-        ring_x.SEND["workers"] = 1
+        ring_x.SEND["workers"], ring_x.SEND["split"] = 1, 0
         # a70: combine + reduce-scatter as one ring program (ring_rs), without / with ring_x: another bf16 rounding
         # order of the SP sum (fp32 W @ Y + sum, one rounding per step), at the bars and PCC >= 0.9999 vs ring2
         from models.tt_dit.models.transformers.magi2 import ring_rs

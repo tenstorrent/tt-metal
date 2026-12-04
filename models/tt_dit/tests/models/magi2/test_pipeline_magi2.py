@@ -1116,6 +1116,7 @@ def test_moe_r2_step_time(mesh_device):
         rxmod.SEND["workers"] = int(_mn.group(1)) if _mn else 1
         _mq = _re.search(r"ring\w*?q(\d+)", name)  # a70: "...q<k>" = ring_x sender pages per bank (default 4)
         rxmod.SEND["k"] = int(_mq.group(1)) if _mq else 4
+        rxmod.SEND["split"] = int(bool(_re.search(r"ring\w*?v", name)))  # a70: "...v" = split x sender
         # a70: "...rs" = ring2's combine + reduce-scatter as one ring program (ring_rs)
         from models.tt_dit.models.transformers.magi2 import ring_rs as rsmod
 
