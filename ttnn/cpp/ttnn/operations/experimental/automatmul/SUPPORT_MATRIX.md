@@ -13,7 +13,6 @@ configurations (DESIGN.md §2.22 IO). "Model rows" counts the static-weight call
 (tt_transformers incl. Galaxy, Llama 70B / Qwen3-32B Galaxy, DeepSeek V3, gpt-oss, the Qwen3.8-27B automatmul port and
 QB2 demo on main; 2026-12-01, about 124 rows, +-2). Tests are in `tests/ttnn/unit_tests/operations/matmul/`.
 
-
 ## tt-metal (main 21a3626) native support, cell by cell, and automatmul's status (NAT, 2026-12-04)
 
 Source: `ttnn/cpp/ttnn/operations/matmul/` at 21a3626 (validation `matmul_device_operation.cpp` = DO, `matmul.cpp` = MM,
@@ -54,13 +53,13 @@ automatmul: **native** (its kernels read / write it as given), **converted** (on
 
 | cell | tt-metal | automatmul |
 |---|---|---|
-| DRAM interleaved, any N | native | native when ceil(N / 32) % 8 == 0; else refused (prepare_weight converts once at load) |
+| DRAM interleaved, any N | native | **native**: ceil(N / 32) % 8 == 0 through strips (BANDS / GATHER / 2D / 1D); any other N tile by tile through the TensorAccessor (1D / 2D; NAT round 2) |
 | DRAM width-sharded (8 banks) | native (DS, 2D with IN1_DRAM_WIDTH_SHARDED, 1D gather) | **native** (incl. the uneven last shard) |
 | DRAM height-sharded (batched) / ND DRAM | native (2D batched, BHS / 2D) | refused |
 | L1 interleaved / L1 width / height / block-sharded | native (various) | refused (prepare_weight converts once) |
 | bf16 / bf8_b / bf4_b | native | **native** |
 | fp32 weight | native | refused (prepare_weight converts once) |
-| transpose_b | native in 1D / 2D / reuse | prepare_weight(transpose_b=True) once, then native |
+| transpose_b | native in 1D / 2D / reuse | **native** on a DRAM-interleaved [N, K] weight: read in place tile by tile, tile indices swapped, each tile transposed in the unpacker (1D / 2D; NAT round 2); a prepare_weight(transpose_b=True) copy reads as strips |
 | batched weight [B, K, N], B > 1 | native (reuse, MC, 2D non-fused-batch, BHS) | refused |
 
 ### Output
@@ -83,7 +82,7 @@ automatmul: **native** (its kernels read / write it as given), **converted** (on
 
 | cell | tt-metal | automatmul |
 |---|---|---|
-| bias [N] / [1, N] / [M, N] | fused (FUSE_BIAS) in 2D / 1D / reuse / DS / BHS; ttnn adds it separately (ttnn::add) for MC, a batched or narrower bias, and with program_config None and a non-DRAM output (MM:164-248) | row bias (bf16, interleaved, interleaved output): **native** (fused) in BANDS / GATHER / 2D / 1D, weights in place or prepared (NAT); ROWS, a full [M, N] bias, a sharded bias / output: converted (ttnn::add after the call) |
+| bias [N] / [1, N] / [M, N] | fused (FUSE_BIAS) in 2D / 1D / reuse / DS / BHS; ttnn adds it separately (ttnn::add) for MC, a batched or narrower bias, and with program_config None and a non-DRAM output (MM:164-248) | row bias: **native** (fused) in BANDS / GATHER / 2D / 1D, any float dtype (bf16 / bf8 / bf4 / fp32), interleaved or sharded, any output placement, weights prepared, in place or tile by tile (NAT); ROWS, SwiGLU, a full [M, N] bias: converted (ttnn::add after the call) |
 | fused activation: relu, gelu, gelu_tanh, tanh, silu, relu6, sigmoid, hardsigmoid, hardtanh | fused (program_config.fused_activation, 2D / 1D / DS / BHS); `activation=` runs ttnn::unary_chain after, unless core_grid (MM:399-406) | **native** (fused in the pack) |
 | fused activation: selu, softplus | fused | refused |
 | SwiGLU pair | not a matmul option | native (automatmul only) |
@@ -93,36 +92,31 @@ automatmul: **native** (its kernels read / write it as given), **converted** (on
 
 ## Validation
 
-* NAT (2026-12-04; details NAT_HANDOVER §3): QB2 qb2-120-p04t03, binaries 4a28a418c4c: io 466 / 1 failed (a 1D test case below 1D's M range, fixed in the test), l1s 81 / 2 skipped, raw 110 / 1, epi 118, act 127, act_fast 241, 1d 82, l1room 11, mlp 17, test_automatmul 170 / 2: 1423 passed; ccl in one process 49 / 49, one process per case 49 / 49. BH Galaxy bh-glx-120-d09u02 chip 0: the same files 1424 passed / 0 failed (1 deselected, GLX-11); glxmesh in one process 142 / 142. After the in-place fused bias (8a333705693): io 472 / 472 on both. Device-free parity green (programs 1340, call path 1434 on both grids, cost 25663).
-* QB2 (TTOP qb2-120-p04t03, branch tcheda/automatmul-io built in tree on main 21a3626, 2026-12-02; job run-20261202T031839-309a80): test_automatmul_io 421 passed; raw 110 / 1 skipped; l1s 81 / 2 skipped; epi 118; act 127; act_fast 241; 1d 82; l1room 11; mlp 17; test_automatmul 170 / 2 skipped (incl. the uneven DRAM-sharded weight cases). 1378 passed, 0 failed. (io / raw / l1s / epi / act ran on 1ed7b27f108's build; the later files on 55d44071a1e's, which adds only the uneven-shard wrap.)
-* QB2 test_automatmul_ccl, one process per case (the release protocol; job run-20261202T061242-525a4b, qb2-120-p04t03, reset first): 49 / 49 passed. In one pytest process (job run-20261202T031839-309a80): 25 passed, then a segfault inside matmul_reduce_scatter at test_matmul_reduce_scatter[op=down-S=1024-priced]; open (IO_HANDOVER.md).
-* BH Galaxy chip (TTOP bh-glx-120-d08u14 / d06u02 chip 0, 2026-12-01/02): io 421; l1s 81 / 2 skipped; raw 110 / 1; epi 118; act 127; act_fast 241; 1d 82; l1room 11; mlp 17; test_automatmul 163 / 2 skipped / 1 deselected (GLX-11). 1371 passed, 0 failed.
-* test_automatmul_kargs (device-free, TTOP sandbox, this branch): AMM_KARGS_QUICK=1 7 passed (51 min); full sweep 7 passed (90 min, --timeout=14400: with --timeout=3600 its module planning fixture timed out on the loaded sandbox, 7 errors, all 'Timeout >3600 s', none an assertion).
+* QB2 single-die suite incl. test_automatmul_guard (one pytest process per file, reset first) (qb2-120-p04t03, tree 75bf58e1c54): io 502 passed; l1s 81 passed, 2 skipped; raw 110 passed, 1 skipped; epi 118 passed; act 127 passed; act_fast 241 passed; 1d 82 passed; l1room 11 passed; mlp 17 passed; test_automatmul 170 passed, 2 skipped; guard 22 passed
+* QB2 test_automatmul_ccl in one process (qb2-120-p04t03, tree 75bf58e1c54): ccl 49 passed
+* QB2 test_automatmul_ccl one process per case (round 1) (qb2-120-p03t08, tree 22e6a087e08): ccl 49 / 49 cases passed, one process each
+* BH Galaxy chip 0 single-chip suite incl. test_automatmul_guard (bh-glx-120-d09u02, tree 75bf58e1c54): io 502 passed; l1s 81 passed, 2 skipped; raw 110 passed, 1 skipped; epi 118 passed; act 127 passed; act_fast 241 passed; 1d 82 passed; l1room 11 passed; mlp 17 passed; test_automatmul 169 passed, 2 skipped, 1 deselected; guard 22 passed
+* BH Galaxy test_automatmul_glxmesh in one process (bh-glx-120-d09u02, tree 75bf58e1c54): glxmesh 142 passed
+* QB2 the tile-by-tile weight / bias / transpose_b tests after the page-map pricing (-k subset) (qb2-120-p04t01, tree 2733e66d1db): io 99 passed, 403 deselected; raw 3 passed, 108 deselected
+* BH Galaxy the same subset on the final pricing (bh-glx-120-d09u02, tree 45b9eb39408): io 37 passed, 465 deselected; raw 3 passed, 108 deselected
 
 ## NAT: automatmul vs tt-metal on the same I/O (2026-12-04)
 
-CMP protocol (ABBA processes, sustained 10-call and P, stamped AICLK; harness `qwen38-mm-bw/fp_model/nat/cmp/`): tt-metal
-main 21a3626's best program config over every family on the same input / weight / output placement and dtypes, against
-automatmul on the model's weight in place and on prepare_weight strips. Ratio = amm / tt (sustained us); per-cell numbers
-in `qwen38-mm-bw/fp_model/NAT_HANDOVER.md` §4. Tree 7384e842ffa; QB2 qb2-120-p04t03 die 0, BH Galaxy bh-glx-120-d06u02
-chip 0.
+CMP protocol (ABBA processes, sustained 10-call and P, stamped AICLK; harness `qwen38-mm-bw/fp_model/nat/cmp/`): tt-metal main 21a3626's best program config over every family on the same input / weight / output placement and dtypes, against automatmul on the model's weight in place and on prepare_weight strips. Ratio = amm / tt (sustained us); generated from the CMP data by `fp_model/nat/make_support_matrix.py` (per-cell numbers: `qwen38-mm-bw/fp_model/NAT_HANDOVER.md` §4). QB2 qb2-120-p04t03 die 0, BH Galaxy bh-glx-120-d06u02 / d09u02 chip 0; trees 7384e842ffa (I/O cells), 8a333705693 (bias), ed7b0c420f2 / 75bf58e1c54 / 2733e66d1db / 45b9eb39408 (tile-by-tile weights, decode re-check).
 
 | family (cells per machine) | QB2 in place: geomean (range) | QB2 best amm | GLX in place | GLX best amm |
 |---|---|---|---|---|
-| dtype pairs bf16 / bf8 / bf4 / fp32 in x out, decode M 32, DRAM io (14) | 0.874 (0.77-0.97) | 0.796 | 0.829 (0.76-0.91) | 0.751 |
+| dtype pairs bf16 / bf8 / bf4 / fp32 in x out, decode M 32, DRAM io (14) | 0.874 (0.77-0.98) | 0.796 | 0.830 (0.76-0.92) | 0.751 |
 | the same, prefill M 1024 (14) | 0.903 (0.87-0.95) | 0.888 | 0.912 (0.88-0.96) | 0.906 |
 | L1 block-sharded in and out, ROW_MAJOR / COL_MAJOR, M 256 / 1024 (4) | 0.500 (0.33-0.66) | 0.492 | 0.476 (0.31-0.64) | 0.466 |
-| L1 width-sharded in and out, M 512 (1; M 1024: tt-metal refuses every config) | 0.425 | 0.365 | 0.412 | 0.341 |
-| Llama 70B Galaxy shapes, decode bf8 and prefill (6) | 0.917 (0.83-1.15) | 0.775 | 0.902 (0.80-1.15) | 0.763 |
-| all (39) | 0.826 | 0.769 | 0.807 | 0.751 |
+| L1 width-sharded in and out (1) | 0.425 (0.42-0.42) | 0.365 | 0.412 (0.41-0.41) | 0.341 |
+| Llama 70B Galaxy shapes, decode bf8 and prefill (6) | 0.918 (0.83-1.15) | 0.776 | 0.898 (0.80-1.15) | 0.759 |
+| plain interleaved weights read tile by tile (ceil(N/32) % 8 != 0) (4) | 0.959 (0.88-1.01) | 0.836 | 0.967 (0.92-1.00) | 0.840 |
+| [N, K] weights with transpose_b, read in place (3) | 1.013 (0.90-1.18) | 0.820 | 1.046 (0.94-1.18) | 0.835 |
+| fused bias (ttnn.linear bias=[N]) (3) | 0.811 (0.79-0.83) | 0.807 | 0.780 (0.74-0.80) | 0.779 |
+| all (49) | 0.846 | 0.780 | 0.830 | 0.764 |
 
-Bias (ttnn.linear, [N] bf16 bias, K 2880 N 4096, fused on both sides; tree 8a333705693): M 32 0.82 (QB2) / 0.80 (GLX),
-M 1024 0.83 / 0.80, M 32 with silu 0.79 / 0.74, in place and on strips alike.
-
-No cell where tt-metal's best beats automatmul's best. One cell slower in place on both machines: **l70_qkv** (M 32, K 2048,
-N 1280, bf8 in / out, DRAM-interleaved weight): 13.24 us vs tt-metal's 1D 11.52 (1.15x); on strips 8.06 (0.70x). The
-in-place read of 5 tile columns per bank runs 64 % slower than priced (9.22 us), so the planner keeps BANDS (§ DESIGN
-2.24; in-place DRAM request pricing is ISR's area).
+Cells where tt-metal's best beats automatmul (in place or strips): GLX l70_qkv (M 32, K 2048, N 1280): in place 13.26 / strips 8.06 us vs tt 11.53 (1d_in0 g12x4 ibw8 pcn1); GLX trb_m32 (M 32, K 7168, N 1536): in place 33.01 / strips 26.42 us vs tt 31.79 (ds r3 ci56 ibw16 acc1); GLX trb_n2k_m32 (M 32, K 2048, N 7168): in place 52.17 / strips 33.85 us vs tt 44.26 (ds r3 ci64 ibw4 acc1); QB2 l70_qkv (M 32, K 2048, N 1280): in place 13.24 / strips 8.04 us vs tt 11.55 (1d_in0 g11x4 ibw8 pcn1); QB2 trb_n2k_m32 (M 32, K 2048, N 7168): in place 49.59 / strips 33.82 us vs tt 42.10 (ds r2 ci64 ibw4 acc1). l70_qkv in place: the in-place read of 5 tile columns per bank runs 64 % slower than priced (DESIGN §4 NAT-9; ISR's reader fixes it). trb_m32 / trb_n2k_m32 in place: tt-metal's best there is DRAMSharded on its own re-laid-out [K, N] copy of the weight; against tt-metal on the same [N, K] weight automatmul is 0.85-0.89 (trb_m32) and 0.97 (QB2) / 1.04 (GLX) (trb_n2k_m32: the [N, K] matmul_block path, NAT-11), and its own re-layout (strips) 0.76-0.84.
 
 ## What the models use, and what changed (ranked by model rows)
 
@@ -134,11 +128,11 @@ in-place read of 5 tile columns per bank runs 64 % slower than priced (9.22 us),
 | leading dims > 1 against one weight ([1, S/c, c, K], fuse_batch) | ~18 (+2 sharded) | refused | native (view) |
 | input dtype bfloat8_b | ~17 | refused | NAT: native (unpacked as given, 32x32 tiles) |
 | dtype=None with a bf8 / fp32 input (ttnn: output = input dtype) | ~2 | bf16 out | input's dtype |
-| transpose_b ([N, K] DRAM interleaved weights) | 9 | refused | prepare_weight(transpose_b=True) once, then linear(transpose_b=True) |
-| bias (fused in ttnn.linear) | 7 | refused | NAT: fused in BANDS / GATHER / 2D / 1D; ROWS: converted (add after, activation after the add) |
+| transpose_b ([N, K] DRAM interleaved weights) | 9 | refused | NAT: read in place (1D / 2D, tile transpose in the unpacker); prepare_weight(transpose_b=True) still serves strips |
+| bias (fused in ttnn.linear) | 7 | refused | NAT: fused in BANDS / GATHER / 2D / 1D (any float dtype, sharded bias or output); ROWS: converted (add after) |
 | core_grid argument | ~6 | refused | accepted, ignored |
 | DRAM width-sharded weight with a partial last shard (Llama-70B BH W1W3: 3584 as 8 x 480) | 2 | TT_FATAL | native (in place; ValueError naming prepare_weight where the cut leaves 3 strip widths) |
-| DRAM interleaved weight with ceil(N/32) % 8 != 0 | 6 | refused in matmul | refused in matmul; prepare_weight converts once |
+| DRAM interleaved weight with ceil(N/32) % 8 != 0 | 6 | refused in matmul | NAT: read in place tile by tile (1D / 2D) |
 | input dtype float32 | 4 | refused | NAT: native (unpacked as tf32, as tt-metal) |
 | untilize_out (row-major output) | 2 | ignored | converted (to_layout), but those rows also use global_cb (refused) |
 | batched weight (per head / per expert) | ~14 | refused | refused (ttnn.matmul's) |
@@ -149,9 +143,7 @@ Every static-weight configuration the surveyed models pass to ttnn.linear / ttnn
 tuning, except batched second operands, the prefetcher (global_cb / sub_device_id) and the fused collectives.
 `test_io_model_calls` replays 12 of them through `amm.linear` with ttnn.linear's arguments.
 
-
 ## The matrix
-
 
 ### Activation (in0)
 
@@ -199,9 +191,9 @@ tuning, except batched second operands, the prefetcher (global_cb / sub_device_i
 | ttnn DRAM WIDTH_SHARDED (8 banks, equal shards; the DRAMSharded weight) | **native** | read in place (one request per K row of a strip) | any | - | native | 37 | `test_automatmul_io.py::test_io_weight_kinds[dram_ws]` |
 | ttnn DRAM WIDTH_SHARDED with a partial last shard (Llama-70B BH: 3584 as 8 x 480) | **native** | read in place: rows Wb tiles apart in every bank, the last bank's strips cut at the last column; a shape whose cut leaves strips of three widths is refused (ValueError naming prepare_weight, which converts it) | any | - | refused (TT_FATAL) | 2 | `test_automatmul.py::test_automatmul_uneven_dram_sharded_weight` |
 | ttnn DRAM interleaved, ceil(N/32) % 8 == 0 | **native** | read in place (bank-major column permutation undone by the writers) | any | - | native | 83 | `test_automatmul_io.py::test_io_weight_kinds[dram_i_n256]` |
-| ttnn DRAM interleaved, ceil(N/32) % 8 != 0 | **refused** | matmul: ValueError naming prepare_weight(device, w); prepare_weight converts once via the host (no hidden copy: DESIGN 2.22) | - | - | refused (same) | 6 | `test_automatmul_io.py::test_io_weight_kinds[dram_i_n1100]` |
+| ttnn DRAM interleaved, ceil(N/32) % 8 != 0 | **native** | read in place tile by tile through its TensorAccessor (NAT round 2: tt-metal's own read; natural column order) | 1D (M <= 512, also one row tile) / 2D (priced) | - | refused (same) | 6 | `test_automatmul_io.py::test_io_weight_tiles`, `::test_io_weight_kinds[dram_i_n1100]` |
 | ttnn weight in L1, ROW_MAJOR, float32, DRAM height-sharded, other tiles | **refused** | matmul: ValueError naming prepare_weight; prepare_weight converts once via the host | - | - | refused (prepare_weight refused too) | - | `test_automatmul_io.py::test_io_weight_kinds` |
-| transpose_b=True ([N, K] weight) | **converted** | prepare_weight(device, w, transpose_b=True) once (host), then linear(..., transpose_b=True); a plain [N, K] ttnn weight is refused with that call | any | see 'Costs' | refused (no argument) | 9 | `test_automatmul_io.py::test_io_transpose_b` |
+| transpose_b=True ([N, K] weight) | **native** | a plain DRAM-interleaved [N, K] ttnn weight is read in place (NAT round 2: tile indices swapped, each tile transposed in the unpacker); prepare_weight(device, w, transpose_b=True) makes a strip copy (BANDS) | 1D / 2D (in place); any (prepared) | see 'Costs' | refused (no argument) | 9 | `test_automatmul_io.py::test_io_transpose_b`, `::test_io_weight_tiles` |
 | batched weight [1, B, K, N], B > 1 (per head / per expert) | **refused** | ValueError: a batched second operand is ttnn.matmul's | - | - | refused | 14 | `test_automatmul_io.py::test_io_batched_weight_refused` |
 | bfloat16 / bfloat8_b / bfloat4_b | **native** | stored as given | any | - | native | 124 | `test_automatmul.py::test_automatmul_precisions` |
 | N not a multiple of 32 (1000, 2880) | **native** | columns padded to whole tiles at prepare | any | - | native | 6 | `test_automatmul_io.py::test_io_unaligned_mn` |
@@ -237,7 +229,7 @@ tuning, except batched second operands, the prefetcher (global_cb / sub_device_i
 |---|---|---|---|---|---|---|---|
 | activation= / program_config.fused_activation: relu, silu, gelu, gelu_tanh, tanh, sigmoid, relu6, hardsigmoid, hardtanh | **native** | fused in the pack (SFPU form H / packer ReLU) | any | - | native (activation=; program_config not accepted) | 13 | `test_automatmul_act.py; test_automatmul_io.py::test_io_program_config` |
 | SwiGLU on a paired weight | **native** | fused pair fold | any | - | native | 2 | `test_automatmul_epi.py` |
-| bias ([N], [1, N], [1, 1, 1, N], full [.., M, N]) | **native** (row bias: BANDS / GATHER / 2D / 1D) / converted | a row bias (bf16, 32x32 tiles, interleaved; interleaved output) is added to the fp32 result in the kernels before the activation when the planner picks BANDS / GATHER / 2D / 1D (NAT); otherwise (ROWS, a full [M, N] bias, sharded bias or output) ttnn.add after the matmul with the activation as its post-op | BANDS / GATHER / 2D / 1D fused; ROWS: + add | fused: no conversion (CMP vs tt-metal's fused bias, NAT section above: 0.74-0.83). The add after (ROWS, full bias; IO's traced numbers): QB2 M=32 2560x4096 +3.52, M=512 +21.8; GLX M=32 +3.57, M=512 +22.85 | refused (no argument) | 7 | `test_automatmul_io.py::test_io_bias`, `::test_io_bias_fused_paths`, `::test_io_bias_inplace` |
+| bias ([N], [1, N], [1, 1, 1, N], full [.., M, N]) | **native** (row bias) / converted (full bias, ROWS) | a row bias (any float dtype, 32x32 tiles, interleaved or sharded; any output placement) is added to the fp32 result in the kernels before the activation (BANDS / GATHER / 2D / 1D, NAT); a full [M, N] bias or a ROWS plan: ttnn.add after the matmul with the activation as its post-op | BANDS / GATHER / 2D / 1D fused; ROWS: + add | fused: no conversion (CMP vs tt-metal's fused bias, NAT section above: 0.74-0.83). The add after (ROWS, full bias; IO's traced numbers): QB2 M=32 2560x4096 +3.52, M=512 +21.8; GLX M=32 +3.57, M=512 +22.85 | refused (no argument) | 7 | `test_automatmul_io.py::test_io_bias`, `::test_io_bias_fused_paths`, `::test_io_bias_inplace`, `::test_io_bias_kinds` |
 | bias with activation='swiglu' | **refused** | ValueError | - | - | refused | - | `test_automatmul_io.py::test_io_refusals` |
 | compute_kernel_config (math_fidelity, fp32_dest_acc_en, packer_l1_acc, math_approx_mode) | **native** | fidelity: a plain weight's (a prepared weight's must match); fp32 accumulation always; the rest are the planner's choice | any | - | refused (TypeError: no argument) | 110 | `test_automatmul_io.py::test_io_compute_kernel_config` |
 | program_config (1D / 2D / DRAMSharded / ...), core_grid | **native** | accepted and ignored except fused_activation and untilize_out (automatmul plans the grid) | any | - | refused (TypeError: no argument) | 84 | `test_automatmul_io.py::test_io_program_config` |
@@ -260,7 +252,7 @@ tuning, except batched second operands, the prefetcher (global_cb / sub_device_i
 | all_gather_matmul / matmul_reduce_scatter: x [1, 1, S, K'] bf16 TILE 32x32, S % 32 == 0 | **native** | x not DRAM interleaved is copied to DRAM (FIX-1) | FusedAG / FusedRS / split | - | native | 10 | `test_automatmul_ccl.py` |
 | collectives: bf8 / fp32 x, batched x, S % 32 != 0, output memory_config / dtype / bias args, a mesh other than (1, 4), Galaxy | **refused** | ValueError / RuntimeError; GCL owns these entry points | - | - | refused | 10 | `test_automatmul_ccl.py` |
 
-#### Serving mode by placement, M = 32 (1024 x 1024 bf8 HiFi2; +conv: converted by matmul_io; NAT tree 7384e842ffa, QB2 qb2-120-p04t03, 2026-12-04)
+#### Serving mode by placement, M = 32 (1024 x 1024 bf8 HiFi2; +conv: converted by matmul_io; NAT tree 8a333705693, QB2 qb2-120-p04t03, 2026-12-04)
 
 | in0 \ out | dram_i | l1_i | l1_ws | l1_ws_nospec | l1_ws_odd | l1_hs | l1_bs | l1_bs_cm | dram_ws | dram_hs |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -276,7 +268,7 @@ tuning, except batched second operands, the prefetcher (global_cb / sub_device_i
 | dram_ws | BANDS +conv | BANDS +conv | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv | BANDS +conv | BANDS +conv |
 | dram_hs | BANDS +conv | BANDS +conv | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv | L1S_GATHER +conv | BANDS +conv | BANDS +conv |
 
-#### Serving mode by placement, M = 256 (1024 x 1024 bf8 HiFi2; +conv: converted by matmul_io; NAT tree 7384e842ffa, QB2 qb2-120-p04t03, 2026-12-04)
+#### Serving mode by placement, M = 256 (1024 x 1024 bf8 HiFi2; +conv: converted by matmul_io; NAT tree 8a333705693, QB2 qb2-120-p04t03, 2026-12-04)
 
 | in0 \ out | dram_i | l1_i | l1_ws | l1_ws_nospec | l1_ws_odd | l1_hs | l1_bs | l1_bs_cm | dram_ws | dram_hs |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -293,7 +285,6 @@ tuning, except batched second operands, the prefetcher (global_cb / sub_device_i
 | dram_hs | 2D +conv | 2D +conv | 2D +conv | 2D +conv | 2D +conv | 2D +conv | 2D +conv | 2D +conv | 2D +conv | 2D +conv |
 
 Above M = 256 an L1-sharded input / output runs the 2D program on the tensors as they are (32 cells of `test_io_sharded_native_prefill`, M = 512 / 1024: all 2D, no conversion).
-
 
 ## Costs
 
@@ -407,7 +398,7 @@ The conversion ops alone (traced, us):
 |---|---|
 | batched second operand `[1, B, K, N]`, B > 1; a runtime activation as in1 (attention bmm) | automatmul runs one static `[K, N]` weight; per-head / per-expert batches are ttnn.matmul's |
 | global_cb, sub_device_id | the programs use the whole worker grid; the prefetcher's ring is another program shape |
-| a plain ttnn weight not readable in place (transpose_b, L1, row-major, fp32, height-sharded, interleaved with ceil(N/32) % 8 != 0) | no hidden weight copy (DESIGN §2.2 / §2.22): `prepare_weight(device, w)` converts it once, the message says so |
+| a plain ttnn weight not readable in place (L1, row-major, fp32, height-sharded / ND, another tile) | no hidden weight copy (DESIGN §2.2 / §2.22): `prepare_weight(device, w)` converts it once, the message says so |
 | K % 32 != 0 | the strip layout is whole K tiles |
 | 8x32-tile inputs above M = 32 (or without an 8-row plan); tile width != 32 | ttnn's device untilize returns wrong data for 8x32 / 32x16 tiles (measured, DESIGN §4 IO-4), so no retile |
 | integer dtypes; rank-1 inputs | not a float matmul |
@@ -415,7 +406,7 @@ The conversion ops alone (traced, us):
 | DRAM block-sharded output | ttnn has no DRAM block sharding |
 | output_tile other than the input's tile height x 32 | the kernels pack the input's tile height |
 | bias with activation="swiglu" | the bias would have to precede the pair fold |
-| a preallocated output whose shape is not `[..., M, N]` | |
+| a preallocated output whose shape is not `[..., M, N]` |  |
 
 ## Collective entry points (owned by the GCL agent)
 
@@ -426,10 +417,9 @@ Galaxy w2 all-gather input), batch-folded x `[1, S/c, c, K']`, an output memory_
 (bf8), fused SwiGLU on all-gather (Qwen3.8 fuse_swiglu: present), a persistent / preallocated output buffer, the
 Galaxy's 8-wide rings, and minimal_matmul-style `[1, 1, S, K]` with S not a multiple of 32.
 
-
 ## Not yet a drop-in for ttnn.matmul / ttnn.linear (product gaps, most-hit first)
 
-1. **A weight step ttnn.linear does not have** (every call site (~124 static-weight rows)). ttnn.linear takes the model's ttnn weight as it is. automatmul reads two layouts in place (DRAM WIDTH_SHARDED, DRAM interleaved with ceil(N/32) % 8 == 0); every other weight needs prepare_weight once (a host round trip: seconds for a large weight, single device only for a device tensor). 6 surveyed rows have N tiles % 8 != 0 (Qwen3.8 GDN in-proj N = 4120, the 62080 vocab head) and 9 store [N, K] for transpose_b (DeepSeek). Fix: read any interleaved weight in place through the 1D mode's tile-by-tile accessor read (it exists for N % 256 == 0 weights), and do the [N, K] reorder on device.
+1. **A weight step ttnn.linear does not have** (every call site (~124 static-weight rows)). ttnn.linear takes the model's ttnn weight as it is. automatmul reads DRAM WIDTH_SHARDED and every DRAM-interleaved weight in place (strips when ceil(N/32) % 8 == 0, tile by tile otherwise and for [N, K] with transpose_b: NAT round 2); L1, row-major, fp32, height-sharded / ND and batched weights still need prepare_weight once (a host round trip), or are refused (batched).
 2. **Blackhole only** (every Wormhole row (Llama 70B Galaxy WH default, T3K paths)). The kernels, cost models and clock contour are Blackhole's. A model that runs on both architectures keeps ttnn.linear on Wormhole.
 3. **First-call planning latency per call signature** (every prefill path with variable sequence length). The first call of each (M, tile height, input / output placement, activation, output dtype) plans and builds its programs: 0.1-0.4 s plus the kernels' JIT compile, against ttnn.linear's program-config lookup. A prefill with many chunk lengths pays it per new M; warm-up before trace capture covers it, as with any op. Conversion ops add their own first-call compile.
 4. **Converted cells cost one extra op** (bf8 output 31 rows, bf8 input 17, bias 7, fp32 input 4). The most used converted cells run a typecast or add around the matmul. Measured on a BH Galaxy chip (traced, us over the native call): bf8 output +1.6 to +2.1 at M = 32 and +16 at M = 512 (2560 x 4096); bf8 input +4.6 / +9.7 at M = 32 (2560 x 4096 / 4096 x 2048) and +13 at M = 512; bias +2.6 to +3.5 at M = 32 and +23 at M = 512; fp32 input +4.8 to +20. Every converted call is still faster than ttnn.linear without a program config there (e.g. bf8 in + bias + bf8 out at M = 512: 120 vs 126 us; at M = 32: 39 vs 58), but against a tuned ttnn program the prefill conversions eat most of the margin. Native support removes them: packing bf8 from Dst in every writer path (DESIGN 4 IO-1), a bias tile added in the epilogue (IO-2), and unpacking bf8 activations directly (IO-3).
@@ -437,7 +427,7 @@ Galaxy's 8-wide rings, and minimal_matmul-style `[1, 1, S, K]` with S not a mult
 6. **Different numerics from compute_kernel_config** (~49 rows ask fp32_dest_acc_en=False). automatmul always accumulates in fp32 and chooses its own SFPU forms (math_approx_mode is not honoured). Results are more accurate than the request, but tests that compare against a ttnn.linear golden output bit for bit, or with tolerances tuned to its rounding, see differences.
 7. **Prefetcher, global circular buffers and sub-devices** (~10 rows with global_cb + sub_device_id (WH Galaxy default), 2 with sub_device_id only). Refused: the programs use the whole worker grid, and the prefetcher's ring (gather_in0, receiver-core shards, PF-bank weights) is another program shape. A model on the prefetcher path keeps ttnn.matmul there.
 8. **Fused collective matmuls** (~10 rows (all_gather_matmul / minimal_matmul variants, matmul_reduce_scatter, llama_rs_matmul)). They carry the largest prefill FLOPs in Llama Galaxy, Qwen3.8 and the 27B ports. automatmul's fused all-gather / reduce-scatter run on QB2's (1, 4) ring only, bf16 TILE 32x32 x [1, 1, S, K'], their own weight preparation, no output memory_config / dtype / bias arguments, and refuse a Galaxy (owned by the GCL agent).
-9. **Mesh semantics of the host conversions** (Qwen3.8 TP4 (N = 4120 / 62080), DeepSeek TP8 transpose_b). In-place weights work on any mesh (one SPMD program; per-device shards as ttnn.ShardTensorToMesh). prepare_weight's conversion of a device tensor (other N, transpose_b, L1) is single-device: on a mesh the torch weight with mesh_shard_dim is needed.
+9. **Mesh semantics of the host conversions** (Qwen3.8 TP4 (N = 4120 / 62080), DeepSeek TP8 transpose_b). In-place weights work on any mesh (one SPMD program; per-device shards as ttnn.ShardTensorToMesh). prepare_weight's conversion of a device tensor (L1, fp32; other N and transpose_b are now read in place) is single-device: on a mesh the torch weight with mesh_shard_dim is needed.
 10. **program_config and core_grid are ignored** (~84 rows pass a program config, ~6 a core_grid). Apart from fused_activation and untilize_out, automatmul plans its own grid: a model that restricted the grid (to leave cores to a concurrent op) or relied on num_workers_per_dram_bank / hop_cores gets the whole grid. The output still lands in the requested memory config.
 11. **Error types and messages** (rare cells). Argument refusals are ValueError with the fix named; a few deep builder checks are still RuntimeError (TT_FATAL), for example a forced plan that cannot run. ttnn raises RuntimeError for most of the same cases.
 12. **Documentation and discoverability** (every bring-up). automatmul is ttnn.experimental.automatmul with its own README / SUPPORT_MATRIX, not in the ttnn docs site; ttnn.linear does not dispatch to it, so each call site is edited (amm.linear has ttnn.linear's signature).
