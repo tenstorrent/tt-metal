@@ -1,0 +1,18 @@
+STEP 4 (written by hand at 22:00 PST 12-03, after the verdict; nothing above was changed).
+By the rule the verdict is SLIDE, so no code read for a step was owed. This read cannot tell the adapter past its workflow's length (124 frames) from our device path.
+What qualifies the slide (numbers only, no verdict drawn from them):
+- Seed 45 is not ordered by length: 124 frames 91.6, 141 frames 117.4, 158 frames 79.5. So at 124 and 141 frames the level moves with the noise draw as much as with the length,
+  and seed 44's 88.9 at 141 frames may be that draw's scene, not the middle of a fall. Both seeds are low at 158 frames (78.7 and 79.5), as are main's clip and the pin clip (79.8).
+- Highlights and colour of the same five frames, added after the result and not part of RULE-BRACKET.txt (tt-project/t1292/hi1292.py, out/cmp/hi1292.json):
+  95th-percentile luma / mean chroma distance: a44 193.8 / 17.2, m44 187.4 / 15.2, a45 187.2 / 14.8, m45 190.4 / 18.3 (124 and 141 frames);
+  l44 168.0 / 9.9, l45 157.6 / 11.6, pin 170.8 / 10.2 (158 frames). The two low clips at 124 and 141 frames (m44, a45) keep the highlights and colour of the clips that hold;
+  the three 158-frame clips have lower highlights and about a third less colour.
+- A model's look at the contact sheets (no person looked): the reference job composes a new scene per noise draw. a44 and m45 show a bright shop front with the lit sign;
+  m44 and a45 show normally lit frames of darker things (plant shelves, no bright sign); l44, l45 and pin look dim with a grey cast.
+- Order: seed 45's three clips ran 2nd to 4th of one model load in job 582 (158, then 124, then 141 frames); every other clip was the first of its load. Order is not separated from seed.
+Code pre-read, done before the clips (both trees): the one bound between 141 and 158 frames is length_classes.py:22, LENGTH_CLASSES short up to 6144 rows per device
+  (124 frames 4914 rows, 141 frames 5544, 158 frames 6174). It is used only by agmm_config.py (ltx-rt :292, main :252) when the matmul pins are on, and by
+  attention_minimax_h3.py (ltx-rt :300 and :956, main :272 and :815) when dynamic length is on. Neither is on for a44, m44, l44, a45, m45 or l45, and the pin clip ran with the pins unset.
+  Candidate on the default path: none. Not read: the VAE decode's chunking by frame count, the Sol attention path, the row capacity of the attention matmul.
+Part A bears on this: main and ltx-rt set like main (Sol attention off, hifi2 matmuls, no pins) give the same dim 158-frame clip bit for bit, and ltx-rt as it is reads 78.7.
+  So ltx-rt's own switches are not what dims the 158-frame clip. A CPU reference with the authors' code at 124 and 158 frames would tell the adapter from the device path; none is on record.

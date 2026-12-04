@@ -1,5 +1,26 @@
 # Task 1292 notes (one file; newest state first)
 
+## Final state at 22:05 PST 12-03 (run 4703, hand-off 'done')
+
+- Both jobs ended with exit 0: job A = blx04 job 574 (20:33 to 20:57 PST), job B = blx04 job 582 (21:03 to 21:53 PST; the
+  task-1290 gate refused 5 submits before it). 2 of 2 jobs used, 5.4 of 20 box-minutes. No further device job.
+- Part A (out/cmp/stages.txt, VERDICT-A): PASS. ltx-rt 51a4e808fa4c set like main with MINIMAX_H3_AGMM_MODE unset is
+  bit-equal to main's job 563 at forward 1 (relative L2 0.00000, PCC 1.000000; job 562 with balanced pins: 0.01083 /
+  0.999941), at forwards 2 to 4 and after the decode (same sha256 of the latents and of the lossless clip; clip mean
+  luma 80.2 on both, job 562 read 79.7). The balanced pins were what parted the two. Text embeddings saved on job A's
+  side only (main's and job 562's saves raised): no partner to compare.
+- Part B (TABLE-BRACKET.txt, the `bracket:` line): by RULE-BRACKET.txt SLIDE at seed 44: 124 frames 110.2, 141 frames
+  88.9, 158 frames 78.7. Seed 45, numbers only: 124 frames 91.6, 141 frames 117.4, 158 frames 79.5 (not ordered by
+  length; its three clips ran 2nd to 4th of one load).
+- Added after the result (not part of the rule): `hi1292.py` (highlights and colour of the same five frames,
+  out/cmp/hi1292.json) and `STEP4.txt` (the step-4 text the table takes in). The 158-frame clips have lower highlights
+  (95th-percentile luma 158 to 171 against 187 to 194) and less colour (9.9 to 11.6 against 14.8 to 18.3); the two low
+  clips at 124 and 141 frames keep both. A model looked at the contact sheets; no person did.
+- Step 4: slide branch, so this read cannot tell the adapter past its workflow's length from our device path. Candidate
+  on the default path: none (see the pre-read below). A CPU reference with the authors' code at 124 and 158 frames
+  would tell them apart; none is on record, and this task files no device follow-up (its stop condition).
+- To regenerate the table and page: `tt-project/harness/bin/fasth3-cpu bash tt-project/t1292/post1292.sh`.
+
 ## State at 20:40 PST 12-03 (run 4687, hand-off 'waiting')
 
 - The chain runs detached: `ttp detach chain1292 --idle-ok "waits on the blx04 broker"`, pid 3574715, log
