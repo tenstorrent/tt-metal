@@ -205,12 +205,8 @@ private:
     // The send side of more live links than the domain has planes: a live perimeter router whose plane has no domain
     // router (an aux router) takes, on its relay sender, what a same-side router owning a plane splits off to it (by
     // destination chip, in the kernel). Owners and aux routers pair in plane order; an aux router already taking a
-    // relay takes no split. Not with VC1: VC0 has no relay sender then (as for a relay, #67139), so an aux router
-    // carries only what is for its own chip.
+    // relay takes no split. With VC1, its senders split too: both VCs onto the aux router's relay sender (VC0).
     void add_splits() {
-        if (std::any_of(g_.vcs.begin(), g_.vcs.end(), [](const Vc& vc) { return vc.id == 1; })) {
-            return;
-        }
         auto plane_has_domain_router = [&](RouterIndex r) {
             const auto& p = g_.routers[r].port;
             for (RouterIndex o : on_chip_plane_[{p.node, p.plane}]) {
