@@ -211,7 +211,8 @@ def set_mm_big(on: bool) -> None:
                 lm.MM_BIG_CFG.pop(key, None)
 
 
-if os.environ.get("MAGI2_RF_MMBIG", "0") == "1":
+# default on with MAGI2_REFINER_FAST (254686: CFG pass 12.80 -> 11.95 s on a functional node, velocity PCC 0.99999)
+if os.environ.get("MAGI2_RF_MMBIG", os.environ.get("MAGI2_REFINER_FAST", "1")) == "1":
     set_mm_big(True)
 
 
