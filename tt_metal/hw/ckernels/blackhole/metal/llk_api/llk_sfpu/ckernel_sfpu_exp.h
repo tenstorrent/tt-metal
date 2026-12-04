@@ -603,7 +603,7 @@ inline void _sfpu_exp_fp32_accurate_tti_(const std::uint32_t exp_base_scale_fact
         TTI_SFP_STOCH_RND(
             sfpi::SFPSTOCHRND_RND_NEAREST,
             0,
-            p_sfpu::LREG0,
+            p_sfpu::LCONST_0,
             p_sfpu::LREG3,
             p_sfpu::LREG3,
             sfpi::SFPSTOCHRND_MOD1_FP32_TO_SMAG16);
