@@ -18,6 +18,7 @@ time); the stream and the device state are the only data carried between program
 
 from __future__ import annotations
 
+import os
 import time
 
 import torch
@@ -49,6 +50,16 @@ def glue_cores(mesh, B: int, tiny: bool = False):
     return free_cores(probe, [PRODUCER] + [tuple(c) for c in DEFAULT_LANES])[: Layout(B).NG]
 
 
+class _NoPool(dict):
+    """pools stand-in: every lookup / assignment is None (use_l1_pool(None): no sharing)"""
+
+    def __getitem__(self, k):
+        return None
+
+    def __setitem__(self, k, v):
+        pass
+
+
 class DecodeStack:
     def __init__(self, mesh, B: int, state, *, cache_dir: str, layers=range(40), tiny: bool = False, probe=False,
                  moe_ids=None, verbose=True, head: bool = False, gdn_pos: bool | None = None):  # fmt: skip
@@ -60,6 +71,8 @@ class DecodeStack:
             raise ValueError("gdn_pos needs the state's shared position tensor (a QSA layer in DeviceState(layers=))")
         self.stream = GrStream(mesh, B, glue_cores(mesh, B, tiny))
         self.pools = {"gdn": {}, "qsa": {}}
+        if os.environ.get("QMK_NO_POOL"):  # debug: no L1 sharing between layer programs (each its own scratch)
+            self.pools = _NoPool()
         self.layers, self.handles, self.weights = list(layers), {}, {}
         self.load_s = self.build_s = 0.0
         self.tid = None
