@@ -89,12 +89,17 @@ def test_ring_sdpa_fixmax(mesh_device):
             outs.append(torch.softmax(s, dim=-1)[:, :tokens] @ vh)
         expected = torch.stack(outs).unsqueeze(0)
         del s, outs
-        variants = [("off", pc, sink)] + [(f"fix{c:g}", sdpa_with_fixed_max(pc, c), sink_fixed(c))
-                                          for c in [c_tight] + [x for x in loose if x > c_tight]]  # fmt: skip
+        # fix: P@V after the Q@K^T phase (TT_SDPA_FIXMAX_IL=0); il: interleaved. The env var is not in the program
+        # hash, so the interleaved variants use c + 1/8 (another program); loose c values interleaved.
+        variants = [("off", pc, sink, None), (f"fix{c_tight:g}", sdpa_with_fixed_max(pc, c_tight), sink_fixed(c_tight), "0")]
+        variants += [(f"il{c:g}", sdpa_with_fixed_max(pc, c), sink_fixed(c), "1")
+                     for c in [c_tight + 0.125] + [x for x in loose if x > c_tight + 0.125]]  # fmt: skip
         entry = {"c_tight": c_tight, "max_score_bound": round(qn * kn * scale, 3)}
         first = {}
         for rnd in range(rounds):
-            for name, cfg, snk in variants if rnd % 2 == 0 else [variants[0]] + variants[1:][::-1]:
+            for name, cfg, snk, il in variants if rnd % 2 == 0 else [variants[0]] + variants[1:][::-1]:
+                if il is not None:
+                    os.environ["TT_SDPA_FIXMAX_IL"] = il
 
                 def call():
                     return ops.ring_attention_with_sink(q, k, v, snk, ccl_manager=ccl, sp_axis=SP_AXIS,

@@ -520,6 +520,12 @@ constexpr uint32_t kSdpaFixedMaxBits = SDPA_FIXED_MAX;
 constexpr bool kSdpaFixedMax = false;
 constexpr uint32_t kSdpaFixedMaxBits = 0;
 #endif
+// P@V row groups interleaved into phase 1 (see fx_pv_group in sdpa_inner_loop_step).
+#ifdef SDPA_FIXED_MAX_IL
+constexpr bool kSdpaFixedMaxInterleave = kSdpaFixedMax;
+#else
+constexpr bool kSdpaFixedMaxInterleave = false;
+#endif
 
 // Rebase the approximate exp (exp_packthread_tile_init<true, scale, None>: i = A * scale * x + (B - C)) by -c:
 // LREG13 = (B - C) - A * c, so the pack-thread exp computes exp(scale * x - c).
@@ -1221,6 +1227,69 @@ static void sdpa_inner_loop_step(
         CircularBuffer(save_max_cb).reserve_back(Sq_chunk_t);
     }
 
+    // Fixed-offset P@V of one row group: P@V into the output row group at the write pointer, then (not the first K
+    // chunk) the previous output and row sums L1-accumulated onto it (correction factor exactly 1), then push /
+    // normalize. Runs in phase 2, or with SDPA_FIXED_MAX_IL interleaved into phase 1 one row group behind the
+    // Q@K^T rows, so the pack thread's exp work overlaps P@V matmuls (not on the normalizing K chunk: its SFPU work
+    // on the math thread must not interleave with the pack thread's exp).
+    // The streaming height when it divides the Q chunk, else the solver's (which always does; never taller).
+    constexpr uint32_t fx_qktv_h_streaming =
+        ttnn::transformer::sdpa::streaming_qktv_h(qktv_subblock_h, qktv_subblock_w, dst_size, Sq_chunk_t);
+    constexpr uint32_t fx_qktv_h = Sq_chunk_t % fx_qktv_h_streaming == 0 ? fx_qktv_h_streaming : qktv_subblock_h;
+    constexpr uint32_t fx_groups = Sq_chunk_t / fx_qktv_h;
+    const uint32_t fx_out_cb = (save_out_cb != INVALID_CB) ? save_out_cb : cur.out;
+    uint32_t fx_next_group = 0;
+    [[maybe_unused]] const bool fx_interleave = kSdpaFixedMaxInterleave && !is_last_iter;
+    // Generic lambda: instantiated only where called (fixed_max branches), not for every SDPA config.
+    [[maybe_unused]] auto fx_pv_group = [&](auto g) {
+        static_assert(Sq_chunk_t % fx_qktv_h == 0, "fixed-max P@V: whole row groups");
+        static_assert(vDHt % qktv_subblock_w == 0, "vDHt must be evenly divisible by qktv_subblock_w");
+        constexpr uint32_t v_num_subblocks = vDHt / qktv_subblock_w;
+        CircularBuffer(cb_qkt_im).wait_front((g + 1) * fx_qktv_h * KT_stride);
+        sdpa_pv_mm_setup(cb_qkt_im, cb_v_in, false, qktv_subblock_w, fx_qktv_h, KT_stride);
+        configure_row_pack_width(fx_out_cb, qktv_subblock_w);
+        uint32_t v_index_offset = 0;
+        for (uint32_t v_subblock = 0; v_subblock < v_num_subblocks; ++v_subblock) {
+            blocked_matmul_and_pack<false, vDHt, vDHt>(
+                cb_qkt_im,
+                cb_v_in,
+                fx_out_cb,
+                g * fx_qktv_h * KT_stride,
+                v_index_offset,
+                0,  // the previous row groups are pushed: this group is at the write pointer
+                v_subblock * qktv_subblock_w,
+                qktv_subblock_w,
+                fx_qktv_h,
+                active_Sk,
+                KT_stride,
+                /*skip_pack_configure=*/true);
+            v_index_offset += qktv_subblock_w;
+        }
+        if (!is_first_iter) {
+            PACK((llk_pack_reconfig_l1_acc(1)));
+            sdpa_fixed_max_salad_add<fx_qktv_h, vDHt, dst_size>(prev.out, prev.sum, fx_out_cb, cur.sum, g, 0);
+            PACK((llk_pack_reconfig_l1_acc(0)));
+            CircularBuffer(prev.out).pop_front(fx_qktv_h * vDHt);
+        }
+        CircularBuffer(cur.sum).push_back(fx_qktv_h);
+        CircularBuffer(fx_out_cb).push_back(fx_qktv_h * vDHt);
+        if (is_last_iter) {
+            normalize_row_streaming<
+                profiling_enabled,
+                vDHt,
+                dst_size,
+                cb_col_identity,
+                cb_recip_scratch,
+                cb_normalized_out,
+                scale_fp32,
+                use_attention_sink,
+                cb_attention_sink>(cur.sum, fx_out_cb, fx_qktv_h, cur.max, g * fx_qktv_h);
+        }
+    };
+    if constexpr (fixed_max) {
+        CircularBuffer(fx_out_cb).reserve_back(Sq_chunk_t * vDHt);
+    }
+
     // ========== PHASE 1: Q@KT directly into cb_qkt_im ==========
     // All matmul output goes to cb_qkt_im at absolute offsets via pack_tile<true>.
     // cb_push_back_hold_wr_ptr makes each row visible to UNPACK without advancing wr_ptr.
@@ -1386,6 +1455,17 @@ static void sdpa_inner_loop_step(
             }
             if (!stamp) {
                 cb_push_back_hold_wr_ptr(cb_qkt_im, row_tiles);
+            }
+            if constexpr (kSdpaFixedMaxInterleave) {
+                if (fx_interleave) {
+                    const uint32_t rows_done = (q_subblock + 1) * qkt_subblock_h;
+                    while (fx_next_group < fx_groups && (fx_next_group + 2) * fx_qktv_h <= rows_done) {
+                        if (fx_next_group == 0) {
+                            CircularBuffer(cb_v_in).wait_front(Sk_chunk_t * v_cb_physical_width_t);
+                        }
+                        fx_pv_group(fx_next_group++);
+                    }
+                }
             }
         } else {
 
@@ -1580,65 +1660,15 @@ static void sdpa_inner_loop_step(
     // Lightweight ring mask tiles are permanently fronted — no pop needed.
 
     if constexpr (fixed_max) {
-        // ========== PHASE 2 (fixed offset): P@V per row group + previous state added ==========
-        // Every P row is final and pushed. Each row group: P@V into out_cb, then (not the first K chunk) the
-        // previous output and row sums L1-accumulated onto it (correction factor exactly 1), then push / normalize.
-        // The streaming height when it divides the Q chunk, else the solver's (which always does; never taller).
-        constexpr uint32_t qktv_h_streaming =
-            ttnn::transformer::sdpa::streaming_qktv_h(qktv_subblock_h, qktv_subblock_w, dst_size, Sq_chunk_t);
-        constexpr uint32_t qktv_h = Sq_chunk_t % qktv_h_streaming == 0 ? qktv_h_streaming : qktv_subblock_h;
-        static_assert(Sq_chunk_t % qktv_h == 0, "fixed-max phase 2: whole row groups");
-        static_assert(vDHt % qktv_subblock_w == 0, "vDHt must be evenly divisible by qktv_subblock_w");
-        constexpr uint32_t qktv_groups = Sq_chunk_t / qktv_h;
-        constexpr uint32_t qktv_v_num_subblocks = vDHt / qktv_subblock_w;
-        const uint32_t out_cb = (save_out_cb != INVALID_CB) ? save_out_cb : cur.out;
-        CircularBuffer(out_cb).reserve_back(Sq_chunk_t * vDHt);
-        CircularBuffer(cb_v_in).wait_front(Sk_chunk_t * v_cb_physical_width_t);
-        uint32_t qktv_in0_index_offset = 0;
-        for (uint32_t g = 0; g < qktv_groups; ++g) {
-            CircularBuffer(cb_qkt_im).wait_front((g + 1) * qktv_h * KT_stride);
-            {
-                sdpa_pv_mm_setup(cb_qkt_im, cb_v_in, false, qktv_subblock_w, qktv_h, KT_stride);
-                configure_row_pack_width(out_cb, qktv_subblock_w);
-                uint32_t v_index_offset = 0;
-                for (uint32_t v_subblock = 0; v_subblock < qktv_v_num_subblocks; ++v_subblock) {
-                    blocked_matmul_and_pack<false, vDHt, vDHt>(
-                        cb_qkt_im,
-                        cb_v_in,
-                        out_cb,
-                        qktv_in0_index_offset,
-                        v_index_offset,
-                        0,  // the previous row groups are pushed: this group is at the write pointer
-                        v_subblock * qktv_subblock_w,
-                        qktv_subblock_w,
-                        qktv_h,
-                        active_Sk,
-                        KT_stride,
-                        /*skip_pack_configure=*/true);
-                    v_index_offset += qktv_subblock_w;
-                }
+        // ========== PHASE 2 (fixed offset): the row groups phase 1 did not run (fx_pv_group) ==========
+        {
+            MaybeDeviceZoneScopedN(kSdpaRingCoarseZones, "a59-ph2");
+            if (fx_next_group == 0) {
+                CircularBuffer(cb_v_in).wait_front(Sk_chunk_t * v_cb_physical_width_t);
             }
-            if (!is_first_iter) {
-                PACK((llk_pack_reconfig_l1_acc(1)));
-                sdpa_fixed_max_salad_add<qktv_h, vDHt, dst_size>(prev.out, prev.sum, out_cb, cur.sum, g, 0);
-                PACK((llk_pack_reconfig_l1_acc(0)));
-                CircularBuffer(prev.out).pop_front(qktv_h * vDHt);
+            while (fx_next_group < fx_groups) {
+                fx_pv_group(fx_next_group++);
             }
-            CircularBuffer(cur.sum).push_back(qktv_h);
-            CircularBuffer(out_cb).push_back(qktv_h * vDHt);
-            if (is_last_iter) {
-                normalize_row_streaming<
-                    profiling_enabled,
-                    vDHt,
-                    dst_size,
-                    cb_col_identity,
-                    cb_recip_scratch,
-                    cb_normalized_out,
-                    scale_fp32,
-                    use_attention_sink,
-                    cb_attention_sink>(cur.sum, out_cb, qktv_h, cur.max, g * qktv_h);
-            }
-            qktv_in0_index_offset += qktv_h * KT_stride;
         }
         if constexpr (use_attention_sink) {
             if (is_last_iter) {
