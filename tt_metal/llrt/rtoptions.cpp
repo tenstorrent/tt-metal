@@ -132,7 +132,6 @@ enum class EnvVarID {
     TT_METAL_DRAM_BACKED_CQ,                            // Store command queues in device DRAM
     TT_METAL_SIMULATOR_DIRECT_TENSOR_WRITES,            // Simulator tensor preload bypasses FD CQ copies
     TT_METAL_SIMULATOR_SERVE_OVER_SOCKETS,              // Serve simulated chips over sockets
-    TT_METAL_SIMULATOR_MULTI_AERISC,                    // Keep 2-ERISC mode on the simulator (off by default)
     TT_METAL_SIMULATOR_DRAM_UNCAPPED,                   // Quasar emulator: address all the DRAM the descriptor declares
     TT_METAL_QUASAR_NOC_API_VERSION,                    // Quasar NOC API version
     TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES,  // Override Blackhole DRAM programmable cores
@@ -456,16 +455,12 @@ RunTimeOptions::RunTimeOptions() : system_kernel_dir("/usr/share/tenstorrent/ker
     // Mock devices mirror real silicon of the same architecture: leave the 2-erisc default (and any
     // TT_METAL_DISABLE_MULTI_AERISC override) intact so that HAL construction and kernel compilation match
     // what a real device would produce. Architecture gating still happens downstream (only Blackhole's HAL
-    // acts on the flag). The simulator and emule backends cannot model dual-erisc, so force it off for them, unless
-    // TT_METAL_SIMULATOR_MULTI_AERISC opts the simulator in (ttsim runs the fabric routers' 2-ERISC mode once they
-    // leave the TX queue keepalive alone). ttsim exits on any access to the ECC registers, so the L1 ECC halt is
-    // forced off too.
+    // acts on the flag). The simulator runs silicon's 2-erisc mode too; emule cannot model it, so it is forced off
+    // there. ttsim exits on any access to the ECC registers, so the L1 ECC halt is forced off for both.
     if (this->runtime_target_device_ == tt::TargetDevice::Simulator ||
         this->runtime_target_device_ == tt::TargetDevice::Emule) {
-        if (this->runtime_target_device_ == tt::TargetDevice::Simulator && this->simulator_multi_aerisc) {
-            log_info(tt::LogMetal, "Keeping multi-erisc mode on the simulator (TT_METAL_SIMULATOR_MULTI_AERISC)");
-        } else {
-            log_info(tt::LogMetal, "Disabling multi-erisc mode with simulator/emule target device");
+        if (this->runtime_target_device_ == tt::TargetDevice::Emule) {
+            log_info(tt::LogMetal, "Disabling multi-erisc mode with emule target device");
             this->enable_2_erisc_mode = false;
         }
         this->disable_l1_ecc_halt = true;
@@ -1110,15 +1105,6 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // Usage: export TT_METAL_SIMULATOR_SERVE_OVER_SOCKETS=1
         case EnvVarID::TT_METAL_SIMULATOR_SERVE_OVER_SOCKETS:
             this->simulator_serve_over_sockets = is_env_enabled(value);
-            break;
-
-        // TT_METAL_SIMULATOR_MULTI_AERISC
-        // Keep 2-ERISC mode (the fabric routers' configuration on Blackhole silicon) on the simulator instead of
-        // forcing 1-ERISC. TT_METAL_DISABLE_MULTI_AERISC still turns it off.
-        // Default: false (the simulator runs 1-ERISC)
-        // Usage: export TT_METAL_SIMULATOR_MULTI_AERISC=1
-        case EnvVarID::TT_METAL_SIMULATOR_MULTI_AERISC:
-            this->simulator_multi_aerisc = is_env_enabled(value);
             break;
 
         // TT_METAL_SIMULATOR_DRAM_UNCAPPED

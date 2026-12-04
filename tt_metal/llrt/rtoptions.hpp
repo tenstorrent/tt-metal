@@ -464,7 +464,6 @@ class RunTimeOptions {
     // Serve simulation devices over sockets for a debug tool to attach; enable with
     // TT_METAL_SIMULATOR_SERVE_OVER_SOCKETS=1.
     bool simulator_serve_over_sockets = false;
-    bool simulator_multi_aerisc = false;  // TT_METAL_SIMULATOR_MULTI_AERISC: keep 2-ERISC mode on the simulator
 
     // Use the DRAM size the soc descriptor declares on the emulator models that back less
     // (TT_METAL_SIMULATOR_DRAM_UNCAPPED=1).
