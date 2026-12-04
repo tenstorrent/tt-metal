@@ -111,6 +111,8 @@ RF["spread"] = os.environ.get("MAGI2_RF_SPREAD", _d) == "1"
 # a51 "share": with gqa, the op streams each kept K/V piece once for the 4 q heads of its kv head
 # (TT_SPARSE_RING_GQA_SHARE=1: units in (kv head, Q block, q head) order; load balancing off)
 RF["share"] = os.environ.get("MAGI2_RF_SHARE", "0") == "1"
+# a51 "qkva2a": row-split layout, one all-to-all of the qkv projection (rank-major weight columns) instead of three
+RF["qkva2a"] = os.environ.get("MAGI2_RF_QKVA2A", "0") == "1"
 
 
 def _set_chains() -> None:

@@ -1381,6 +1381,7 @@ def _refiner_switch(cfg: str, model=None) -> None:
     rm.RF["bs"] = 128 if "bs128" in toks else 64
     rm.RF["spread"] = "spread" in toks
     rm.RF["share"] = "share" in toks
+    rm.RF["qkva2a"] = "qkva2a" in toks
     from models.tt_dit.models.transformers.magi2 import ops_magi2 as om
 
     om.GATHER_BUFFERS["own"] = "sharedbuf" not in toks

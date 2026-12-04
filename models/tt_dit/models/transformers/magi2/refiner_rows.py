@@ -118,20 +118,22 @@ def _gather(layout, w: ttnn.Tensor, dim: int) -> ttnn.Tensor:
     return layout.ccl_manager.all_gather(w4, dim=dim, mesh_axis=layout.tp_axis, use_hyperparams=False)
 
 
-def _col_full(layout, w: ttnn.Tensor, m: int, seg_local: list[int], seg_keep: list[int]) -> ttnn.Tensor:
+def _col_full(layout, w: ttnn.Tensor, m: int, seg_local: list[int], seg_keep: list[int],
+              rank_major: bool = False) -> ttnn.Tensor:  # fmt: skip
     """Col-parallel shards [in, M * local_out] (local_out = segments side by side, each zero-padded) -> [1, 1, in,
     M * out] with each segment's TP parts concatenated in rank order (keeping seg_keep columns of each local
-    segment), on device (all-gather, slices, concat: exact copies)."""
+    segment), on device (all-gather, slices, concat: exact copies). `rank_major` (a51): rank t's segments side by side,
+    then rank t + 1's (the TP shards' own column order)."""
     g = _gather(layout, w, 3)  # [1, 1, in, tp * M * local_out]
     k, local = g.shape[2], sum(seg_local)
     pieces = []
     for mi in range(m):
-        off = 0
-        for width, keep in zip(seg_local, seg_keep):
-            for t in range(layout.tp):
-                c0 = (t * m + mi) * local + off
-                pieces.append(ttnn.slice(g, [0, 0, 0, c0], [1, 1, k, c0 + keep]))
-            off += width
+        offs = [sum(seg_local[:i]) for i in range(len(seg_local))]
+        order = ([(t, i) for t in range(layout.tp) for i in range(len(seg_local))] if rank_major
+                 else [(t, i) for i in range(len(seg_local)) for t in range(layout.tp)])  # fmt: skip
+        for t, i in order:
+            c0 = (t * m + mi) * local + offs[i]
+            pieces.append(ttnn.slice(g, [0, 0, 0, c0], [1, 1, k, c0 + seg_keep[i]]))
     out = ttnn.concat(pieces, dim=3)
     for p in pieces:
         ttnn.deallocate(p)
@@ -143,13 +145,17 @@ class RowWeights:
     """One RefinerLayer's weights for the row-split layout: replicated bf16 [1, 1, K, N] made on device from the TP
     shards (fp32 norms reused as they are)."""
 
-    def __init__(self, layer):
+    def __init__(self, layer, qkv_rank_major: bool = False):
         att, mlp = layer.attention, layer.mlp
         lay = att.layout
         self.m = att.num_modality
         hq, hkv = att.hq, att.hkv
         q_l, kv_l = hq * HEAD_DIM, hkv * HEAD_DIM
-        self.qkv = _col_full(lay, att.linear_qkv.weight.data, self.m, [q_l, kv_l, kv_l], [q_l, kv_l, kv_l])
+        # a51 "qkva2a": qkv columns in TP-rank order ([q_t | k_t | v_t] per rank t) so one all-to-all hands each
+        # device its heads' q / k / v
+        self.qkv_rank_major = qkv_rank_major
+        self.qkv = _col_full(lay, att.linear_qkv.weight.data, self.m, [q_l, kv_l, kv_l], [q_l, kv_l, kv_l],
+                             rank_major=qkv_rank_major)  # fmt: skip
         gl = att.linear_g.local_out  # 32: hq real gate columns per rank, zero padding after (kept: tile-aligned)
         self.g = _col_full(lay, att.linear_g.weight.data, self.m, [gl], [gl])
         self.proj = _gather(lay, att.linear_proj.weight.data, 2)
@@ -224,9 +230,11 @@ def layer_forward_rows(layer, x: ttnn.Tensor, seq, rseq: RowSeq, rf: dict) -> tt
 
     att, mlp = layer.attention, layer.mlp
     lay = att.layout
+    qkva2a = bool(rf.get("qkva2a"))
     rw = getattr(layer, "_rows_w", None)
-    if rw is None:
-        rw = layer._rows_w = RowWeights(layer)
+    if rw is None or rw.qkv_rank_major != qkva2a:
+        layer._rows_w = None
+        rw = layer._rows_w = RowWeights(layer, qkv_rank_major=qkva2a)
     mm = bool(rf.get("mm"))
     masks = rseq.masks
     # attention
@@ -234,12 +242,19 @@ def layer_forward_rows(layer, x: ttnn.Tensor, seq, rseq: RowSeq, rf: dict) -> tt
     g = _linear(rw, xn, rw.g, masks, minimal=False)
     qkv = _linear(rw, xn, rw.qkv, masks, minimal=mm)
     ttnn.deallocate(xn)
-    q_r, k_r, v_r = ttnn.experimental.nlp_create_qkv_heads(qkv, num_heads=rw.heads, num_kv_heads=rw.kv_heads,
-                                                           transpose_k_heads=False)  # fmt: skip
-    ttnn.deallocate(qkv)
-    q_h, k_h, v_h = (all_to_all(lay, t, in_dim=2, out_dim=1) for t in (q_r, k_r, v_r))
-    for t in (q_r, k_r, v_r):
-        ttnn.deallocate(t)
+    if qkva2a:  # a51: one all-to-all of [R, 6144] (rank-major columns), then this device's heads
+        qkv_h = all_to_all(lay, qkv, in_dim=2, out_dim=3)
+        ttnn.deallocate(qkv)
+        q_h, k_h, v_h = ttnn.experimental.nlp_create_qkv_heads(qkv_h, num_heads=att.hq, num_kv_heads=att.hkv,
+                                                               transpose_k_heads=False)  # fmt: skip
+        ttnn.deallocate(qkv_h)
+    else:
+        q_r, k_r, v_r = ttnn.experimental.nlp_create_qkv_heads(qkv, num_heads=rw.heads, num_kv_heads=rw.kv_heads,
+                                                               transpose_k_heads=False)  # fmt: skip
+        ttnn.deallocate(qkv)
+        q_h, k_h, v_h = (all_to_all(lay, t, in_dim=2, out_dim=1) for t in (q_r, k_r, v_r))
+        for t in (q_r, k_r, v_r):
+            ttnn.deallocate(t)
     att_out = att.attend_heads(q_h, k_h, v_h, seq.rope, seq.masks, seq.routing, seq.rows.padded_len)
     o_r = all_to_all(lay, att_out, in_dim=1, out_dim=2)
     ttnn.deallocate(att_out)
