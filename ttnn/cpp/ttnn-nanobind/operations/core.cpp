@@ -411,7 +411,7 @@ void py_module(nb::module_& mod) {
         nb::arg("cq_id") = nb::none(),
         nb::call_guard<nb::gil_scoped_release>(),
         R"doc(
-        Copies host buffers into page-aligned regions of an interleaved device tensor, per device.
+        Copies host buffers into page-aligned regions of an interleaved device tensor, per device. Fast dispatch only.
 
         Each write's bytes go, as they are, to one device's part of the mesh tensor at ``byte_offset``. Offset and size
         must be whole pages (for the ROW_MAJOR tensors it is tested with, one row), the region must fit inside that
