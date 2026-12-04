@@ -428,6 +428,8 @@ class MkBuilder:
                     kernel_ranges=sum(len(k.core_ranges.ranges()) for k in kernels),
                     cbs=len(cbs), cb_ranges=sum(len(c.core_ranges.ranges()) for c in cbs),
                     sems=len(sems), cores=len(all_cores))  # fmt: skip
+                if os.environ.get("QMK_DISPATCH_STATS"):
+                    print(f"QMK_DISPATCH_STATS {self.dispatch_stats}", flush=True)
             progs.append(ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs))
         mpd = ttnn.MeshProgramDescriptor()
         for chip, p in enumerate(progs):
