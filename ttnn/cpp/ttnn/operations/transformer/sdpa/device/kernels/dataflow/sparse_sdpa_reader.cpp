@@ -17,6 +17,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include <ttnn/operations/pool/device/kernels/experimental_device_api.hpp>
 #include "sparse_sdpa_gather.hpp"  // dual-NoC trid-ring gather helper (shared with the writer)
+#include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
 
 constexpr uint32_t sentinel = sparse_sdpa::INDEX_SENTINEL;
 constexpr uint16_t neg_inf_bf16 = 0xFF80u;
@@ -92,7 +93,6 @@ constexpr uint32_t cb_kreq = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg
 constexpr uint32_t cb_kack = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::CB_KACK);
 constexpr uint32_t stage_pages = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::STAGE_PAGES);
 constexpr bool staging = stage_pages > 0;
-constexpr uint32_t stage_slot_bytes = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::STAGE_SLOT_BYTES);
 constexpr uint32_t stage_num_cores = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::STAGE_NUM_CORES);
 constexpr uint32_t cb_stage = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::CB_STAGE);
 constexpr uint32_t stage_num_banks = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::STAGE_NUM_BANKS);
@@ -120,7 +120,7 @@ constexpr uint32_t latent_row_bytes = latent_width;
 constexpr uint32_t scale_blocks = sparse_sdpa::scale_block_count(latent_width);
 constexpr uint32_t idx_row_bytes = topk * idx_elem_bytes;  // one index row
 constexpr uint32_t stage_run = sparse_sdpa::kv_stage::run_rows(block_cyclic, bc_chunk_local, stage_num_banks);
-using Stage = sparse_sdpa::KvStage<stage_num_cores, stage_slot_bytes, stage_num_banks, stage_run>;
+using Stage = sparse_sdpa::KvStage<stage_num_cores, packed_row_bytes, stage_num_banks, stage_run>;
 
 // KV staging (kv_stage, sparse_sdpa_common.hpp): post samples, take core 0's plan, copy, wait for LIVE. Tokens
 // [first_tok, end_tok) are this core's. Once per op, so built for size (cold): the kernel config buffer holds every
@@ -142,15 +142,14 @@ __attribute__((cold, noinline)) void stage_kv(
     using Plan = sparse_sdpa::BlockPlan<
         samplers,
         sample_slot,
-        ks::cap_blocks(stage_pages, stage_slot_bytes, stage_num_cores, stage_run, stage_align)>;
+        ks::cap_blocks(stage_pages, packed_row_bytes, stage_num_cores, stage_run, stage_align)>;
     const uint32_t core = get_arg_val<uint32_t>(sparse_sdpa::split_rt_arg::STAGE_CORE_INDEX);
     const uint32_t nblocks = ks::blocks_of(get_common_arg_val<uint32_t>(sparse_sdpa::reader_common_arg::KV_ROWS));
     const uint32_t meta = experimental::CB(cb_stage).get_write_ptr();
     const uint32_t list_l1 = meta + ks::list_offset(stage_num_cores, stage_align);
     volatile tt_l1_ptr ks::BlockId* list = reinterpret_cast<volatile tt_l1_ptr ks::BlockId*>(list_l1);
     stage.slots = meta + ks::meta_bytes(stage_num_cores, stage_align);
-    const uint32_t xy_l1 = get_common_arg_addr(stage_xy_arg);
-    Stage::init_coords(reinterpret_cast<const ks::Xy*>(xy_l1));
+    Stage::init_coords(reinterpret_cast<const ks::Xy*>(get_common_arg_addr(stage_xy_arg)));
     const uint64_t core0 = sparse_sdpa::noc_addr_at(Stage::coord[0], 0);
     if (core % sparse_sdpa::tuning::SAMPLER_STRIDE == 0) {
         const uint32_t scratch = meta + ks::scratch_offset(stage_num_cores, stage_align);
@@ -182,19 +181,10 @@ __attribute__((cold, noinline)) void stage_kv(
     const uint32_t staged = stage_mcast.observe_signal() - 1;
     if (staged > 0) {  // nothing staged skips the copy and its handshake
         Stage::build_table(list, staged, nblocks);
-        sparse_sdpa::stage_copy_runs<
-            block_cyclic,
-            bc_chunk_local,
-            bc_sp,
-            bc_shard_stride_gap,
-            bc_slab_stride_gap,
-            stage_num_cores>(stage, kv, kv_page_offset, list, staged, core, 0);
+        sparse_sdpa::stage_copy_runs<block_cyclic, bc_chunk_local, bc_sp, bc_shard_stride_gap, bc_slab_stride_gap>(
+            stage, kv, kv_page_offset, list, staged, core, 0);
         // The writer read the count before it posted: LIVE (on the same flag) cannot reach it first.
         sparse_sdpa::wait_sem_at_least(get_semaphore(ks::WRITER_SEMAPHORE_ID), 1);
-        // For the writer, which builds its coordinates after LIVE.
-        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta + ks::scratch_offset(stage_num_cores, stage_align)) =
-            xy_l1;
-        dataflow_kernel_lib::l1_stores_landed(meta + ks::scratch_offset(stage_num_cores, stage_align));
         sparse_sdpa::inc_remote_sem(core0, ks::STAGED_SEMAPHORE_ID);
         if (core == 0) {
             sparse_sdpa::wait_sem_at_least(get_semaphore(ks::STAGED_SEMAPHORE_ID), stage_num_cores);
@@ -249,43 +239,19 @@ struct KGather {
                  .scale_dst_l1 = scale_write_ptr});
         }
 
-        if constexpr (staging) {  // with nothing staged every pick reads DRAM
-            sparse_sdpa::trid_ring_gather_staged<
-                block_cyclic,
-                bc_chunk_local,
-                bc_sp,
-                bc_shard_stride_gap,
-                bc_slab_stride_gap,
-                sparse_sdpa::tuning::SCALED_K_TRID_RING,
-                scale_blocks,
-                fused_dequant,
-                packed_row_bytes,
-                latent_row_bytes>(
-                kv,
-                stage,
-                k_write_ptr,
-                idx_ptr,
-                slab_base,
-                split,
-                rows,
-                kv_page_offset,
-                // Expands the scales of the rows that landed while the writer handles its own half. The two RISCs
-                // write disjoint rows of the same scale broadcast tiles.
-                scale_write_ptr);
-        } else {
-            sparse_sdpa::trid_ring_gather<
-                block_cyclic,
-                bc_chunk_local,
-                bc_sp,
-                bc_shard_stride_gap,
-                bc_slab_stride_gap,
-                sparse_sdpa::tuning::SCALED_K_TRID_RING>(
-                noc, kv, k_write_ptr, idx_ptr, slab_base, split, rows, packed_row_bytes, kv_page_offset);
-            // Expand the scale rows from the reader's gathered half while the writer handles its
-            // own half. The two RISCs write disjoint rows of the same scale broadcast tiles.
-            sparse_sdpa::scatter_packed_scales<scale_blocks, fused_dequant>(
-                k_write_ptr, scale_write_ptr, split, rows, packed_row_bytes, latent_row_bytes);
-        }
+        // Expands the scales of the rows that landed while the writer handles its own half. The two RISCs write
+        // disjoint rows of the same scale broadcast tiles. With nothing staged every pick reads DRAM.
+        sparse_sdpa::gather_scaled_rows<
+            staging,
+            block_cyclic,
+            bc_chunk_local,
+            bc_sp,
+            bc_shard_stride_gap,
+            bc_slab_stride_gap,
+            fused_dequant,
+            packed_row_bytes,
+            latent_row_bytes>(
+            noc, kv, stage, k_write_ptr, idx_ptr, slab_base, split, rows, kv_page_offset, scale_write_ptr);
         if (!solo) {
             kack_cb.wait_front(1);
             kack_cb.pop_front(1);

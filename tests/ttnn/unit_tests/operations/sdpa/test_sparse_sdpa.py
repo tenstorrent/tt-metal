@@ -9,8 +9,6 @@ query-subblocking / sparsity, plus the perf-only test) lives in the nightly suit
 tests/ttnn/nightly/unit_tests/operations/sdpa/test_sparse_sdpa.py
 """
 
-import os
-
 import pytest
 import torch
 
@@ -21,6 +19,9 @@ from tests.ttnn.unit_tests.operations.sdpa.sparse_sdpa_test_utils import (
     make_attention_sink_inputs,
     make_inputs,
     golden,
+    nd_sharded_dram_config,
+    run_counting_cbs,
+    unstaged_kv,
     to_dev,
     run_op,
     pcc,
@@ -109,12 +110,12 @@ def split_k_ran(device, tt_q, tt_kv, tt_idx, kv_format, kc, v_dim=V_DIM):
     kv = unstaged_kv(device, tt_kv) if kv_format == SCALED_FP8_KV else tt_kv  # no staging CB
 
     def num_cbs(q, idx):
-        ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NO_DISPATCH)
-        try:
-            ttnn.transformer.sparse_sdpa(q, kv, idx, v_dim, kv_format=kv_format, scale=k_dim**-0.5, k_chunk_size=kc)
-        finally:
-            graph = ttnn.graph.end_graph_capture()
-        return sum(node["node_type"] == "circular_buffer_allocate" for node in graph)
+        return run_counting_cbs(
+            lambda: ttnn.transformer.sparse_sdpa(
+                q, kv, idx, v_dim, kv_format=kv_format, scale=k_dim**-0.5, k_chunk_size=kc
+            ),
+            ttnn.graph.RunMode.NO_DISPATCH,
+        )[1]
 
     return num_cbs(tt_q, tt_idx) > num_cbs(whole_q, whole_idx)
 
@@ -542,30 +543,12 @@ def test_sparse_sdpa_indexed_addr_change_on_hit(device):
 
 
 # ---- indexed KV cache that is ND-sharded across DRAM banks (each batch slot is one shard). ----
-def _nd_sharded_dram_config(device, rows_per_shard, width=K_DIM):
-    num_banks = device.dram_grid_size().x
-    cores = [ttnn.CoreRange(ttnn.CoreCoord(b, 0), ttnn.CoreCoord(b, 0)) for b in range(num_banks)]
-    spec = ttnn.NdShardSpec(
-        shard_shape=[1, 1, rows_per_shard, width],
-        grid=ttnn.CoreRangeSet(cores),
-        orientation=ttnn.ShardOrientation.ROW_MAJOR,
-        shard_distribution_strategy=ttnn.ShardDistributionStrategy.ROUND_ROBIN_1D,
-    )
-    return ttnn.MemoryConfig(buffer_type=ttnn.BufferType.DRAM, nd_shard_spec=spec)
-
-
-def unstaged_kv(device, tt_kv):
-    """The same cache ND-sharded in DRAM: the op stages only interleaved kv, so this copy reads every pick from DRAM
-    (the unstaged reference)."""
-    return ttnn.to_memory_config(tt_kv, _nd_sharded_dram_config(device, tt_kv.shape[-2], tt_kv.shape[-1]))
-
-
 @run_for_blackhole()
 def test_sparse_sdpa_indexed_nd_sharded_kv(device):
     H, S, T, TOPK, kc, B = 32, 64, 256, 64, 32, 2
     device.clear_program_cache()
     q, kv_full, indices = _indexed_inputs(H, S, T, TOPK, B)
-    nd_cfg = _nd_sharded_dram_config(device, rows_per_shard=T)  # each [1,1,T,K_DIM] slot is one shard
+    nd_cfg = nd_sharded_dram_config(device, rows_per_shard=T, width=K_DIM)  # each [1,1,T,K_DIM] slot is one shard
     tt_q = bf16_dev(q, device)
     tt_kv = ttnn.from_torch(
         kv_full.to(torch.bfloat16),
@@ -589,7 +572,7 @@ def test_sparse_sdpa_scaled_fp8_indexed_nd_sharded_kv(device):
     H, S, T, TOPK, kc, B = 32, 32, 128, 64, 32, 2
     q, _, indices = make_inputs(H, S, T, TOPK, K_DIM, lambda s: TOPK, seed=51)
     tt_packed, reconstructed = make_scaled_kv_cache(device, B, T, seed=52)
-    tt_packed = ttnn.to_memory_config(tt_packed, _nd_sharded_dram_config(device, T, tt_packed.shape[-1]))
+    tt_packed = ttnn.to_memory_config(tt_packed, nd_sharded_dram_config(device, T, tt_packed.shape[-1]))
     tt_q = bf16_dev(q, device)
     tt_idx = idx_dev(indices, device)
 
@@ -609,7 +592,7 @@ def test_sparse_sdpa_scaled_fp8_indexed_nd_sharded_kv(device):
 def test_sparse_sdpa_nd_sharded_kv_len_change(device):
     H, S, TOPK, kc = 32, 64, 64, 32
     device.clear_program_cache()
-    nd_cfg = _nd_sharded_dram_config(device, rows_per_shard=128)  # FIXED shard shape, independent of T
+    nd_cfg = nd_sharded_dram_config(device, rows_per_shard=128, width=K_DIM)  # FIXED shard shape, independent of T
     for T in (256, 512):  # multiples of 128; same shard spec, different T (different shard count)
         q, kv, indices = make_inputs(H, S, T, TOPK, K_DIM, lambda s: TOPK)
         tt_q = bf16_dev(q, device)
@@ -1081,12 +1064,7 @@ def test_sparse_sdpa_staged_kv_exact(device, T, TOPK, nv_id, grid):
     }[grid]
 
     def run(kv):
-        ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
-        try:
-            out = ttnn.to_torch(scaled_sdpa(tt_q, kv, tt_idx, kc, **kwargs))
-        finally:
-            graph = ttnn.graph.end_graph_capture()
-        return out, sum(node["node_type"] == "circular_buffer_allocate" for node in graph)
+        return run_counting_cbs(lambda: ttnn.to_torch(scaled_sdpa(tt_q, kv, tt_idx, kc, **kwargs)))
 
     staged, staged_cbs = run(tt_packed)
     unstaged, unstaged_cbs = run(unstaged_kv(device, tt_packed))

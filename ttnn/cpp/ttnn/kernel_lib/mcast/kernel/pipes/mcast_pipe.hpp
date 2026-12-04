@@ -114,6 +114,8 @@ private:
         const RectangleRuntimeArguments& rectangle, bool loopback, uint32_t mcast_dests, uint32_t value = VALID);
     template <SourceL1Guard SOURCE_GUARD>
     FORCE_INLINE void fence_(bool loopback);
+    // After a round: a rotating Flag sender clears its flag, a fixed one holds `value` for its observers.
+    FORCE_INLINE void settle_own_flag_(uint32_t value);
     FORCE_INLINE void local_copy_(uint32_t src_l1, uint32_t dst_l1, uint32_t size);
 
     Noc noc_;

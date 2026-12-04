@@ -11,7 +11,6 @@
 #include <type_traits>
 #include "api/tile_constants.h"
 #include "ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/sparse_sdpa_common.hpp"
-#include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
 
 #include "block_cyclic_remap.hpp"  // tt::block_cyclic::logical_to_physical_page (invP remap, rows)
 
@@ -198,6 +197,8 @@ FORCE_INLINE void trid_ring_gather(
 // (i / NumBanks) % RUN, the same L1 address on every core.
 template <uint32_t NumCores, uint32_t SlotBytes, uint32_t NumBanks, uint32_t Run>
 struct KvStage {
+    static constexpr uint32_t NUM_CORES = NumCores;
+    static constexpr uint32_t NUM_BANKS = NumBanks;
     static constexpr uint32_t RUN = Run;
     static constexpr uint32_t GROUP = NumBanks * RUN;
     static constexpr uint32_t SLOT_BYTES = SlotBytes;
@@ -206,7 +207,7 @@ struct KvStage {
     // Logical block -> staged block, NOT_STAGED for blocks in DRAM, in the RISC's local memory (zeroed at launch; built
     // per call by build_table). Lookups wrap at MAX_BLOCKS: the last entry, past every cache block, catches sentinels.
     static inline uint8_t table[kv_stage::MAX_BLOCKS];
-    static inline uint32_t coord[NumCores > 0 ? NumCores : 1];  // NOC_TARG_ADDR_COORDINATE value of each core
+    static inline uint32_t coord[NumCores];  // NOC_TARG_ADDR_COORDINATE value of each core
 
     // xy: each core's NoC coordinates (kv_stage::pack_xy), in core order.
     static FORCE_INLINE void init_coords(const kv_stage::Xy* xy) {
@@ -280,7 +281,6 @@ template <
     uint32_t ShardStrideGap,
     uint32_t SlabStrideGap,
     uint32_t RingDepth,
-    uint32_t ScaleBlocks,
     bool FusedDequant,
     uint32_t PackedRowBytes,
     uint32_t LatentRowBytes,
@@ -297,6 +297,7 @@ FORCE_INLINE void trid_ring_gather_staged(
     uint32_t page_offset,
     uint32_t scale_tiles_l1) {
     constexpr uint32_t k_row_bytes = PackedRowBytes;
+    constexpr uint32_t ScaleBlocks = scale_block_count(LatentRowBytes);
     static_assert(noc_mode == DM_DEDICATED_NOC, "reads are counted in noc_reads_num_issued (dedicated NoC mode)");
     constexpr uint32_t D = RingDepth;
     static_assert(
@@ -345,6 +346,51 @@ FORCE_INLINE void trid_ring_gather_staged(
     }
     noc_async_read_set_trid(0);
     noc_reads_num_issued[noc_index] += cnt;  // for the standard barriers
+}
+
+// Scaled KV: rows [lo, hi) of the picks from `base` into dst_l1, their scales expanded into the scale broadcast tiles
+// at scale_tiles_l1. Staging: picks in staged blocks come from L1 (with nothing staged every pick reads DRAM). The
+// reader and the writer gather disjoint rows of the same destination and scale tiles.
+template <
+    bool Staging,
+    bool BlockCyclic,
+    uint32_t ChunkLocal,
+    uint32_t Sp,
+    uint32_t ShardStrideGap,
+    uint32_t SlabStrideGap,
+    bool FusedDequant,
+    uint32_t PackedRowBytes,
+    uint32_t LatentRowBytes,
+    typename Stage,
+    typename Accessor>
+FORCE_INLINE void gather_scaled_rows(
+    Noc& noc,
+    const Accessor& kv,
+    const Stage& stage,
+    uint32_t dst_l1,
+    volatile tt_l1_ptr uint32_t* idx_ptr,
+    uint32_t base,
+    uint32_t lo,
+    uint32_t hi,
+    uint32_t page_offset,
+    uint32_t scale_tiles_l1) {
+    if constexpr (Staging) {
+        trid_ring_gather_staged<
+            BlockCyclic,
+            ChunkLocal,
+            Sp,
+            ShardStrideGap,
+            SlabStrideGap,
+            tuning::SCALED_K_TRID_RING,
+            FusedDequant,
+            PackedRowBytes,
+            LatentRowBytes>(kv, stage, dst_l1, idx_ptr, base, lo, hi, page_offset, scale_tiles_l1);
+    } else {
+        trid_ring_gather<BlockCyclic, ChunkLocal, Sp, ShardStrideGap, SlabStrideGap, tuning::SCALED_K_TRID_RING>(
+            noc, kv, dst_l1, idx_ptr, base, lo, hi, PackedRowBytes, page_offset);
+        scatter_packed_scales<scale_block_count(LatentRowBytes), FusedDequant>(
+            dst_l1, scale_tiles_l1, lo, hi, PackedRowBytes, LatentRowBytes);
+    }
 }
 
 inline __attribute__((noinline)) void wait_sem_at_least(uint32_t sem_l1, uint32_t target) {
@@ -468,7 +514,6 @@ template <
     uint32_t Sp,
     uint32_t ShardStrideGap,
     uint32_t SlabStrideGap,
-    uint32_t NumCores,
     typename Stage,
     typename Accessor>
 FORCE_INLINE void stage_copy_runs(
@@ -480,7 +525,7 @@ FORCE_INLINE void stage_copy_runs(
     uint32_t core,
     uint32_t parity) {
     constexpr uint32_t RUN = Stage::RUN, GROUP = Stage::GROUP, RUN_BYTES = RUN * Stage::SLOT_BYTES;
-    constexpr uint32_t NumBanks = GROUP / RUN;
+    constexpr uint32_t NumCores = Stage::NUM_CORES, NumBanks = Stage::NUM_BANKS;
     const uint32_t runs = staged * kv_stage::BLOCK / RUN;
     for (uint32_t lu = parity; lu * NumCores + core < runs; lu += kv_stage::COPY_RISCS) {
         const uint32_t u = lu * NumCores + core;

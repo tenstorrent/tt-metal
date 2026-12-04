@@ -182,11 +182,14 @@ class K31RealData:
         return load_tensors(self.checkpoint, {"w": key})["w"]
 
 
+# Per model variant: its captured layers' loader and their names.
+REAL_DATA = {"glm_5_3": (RealData, REAL_DATA_LAYERS), "kimi_k3_1": (K31RealData, K31_REAL_DATA_LAYERS)}
+
+
 def real_data_for(variant_name: str, layer_name: str):
     """The real-data layer `layer_name` of a gate case's model."""
-    if variant_name == "kimi_k3_1":
-        return K31RealData(K31_REAL_DATA_LAYERS[layer_name])
-    return RealData(REAL_DATA_LAYERS[layer_name])
+    loader, layers = REAL_DATA[variant_name]
+    return loader(layers[layer_name])
 
 
 @dataclass(frozen=True)
@@ -557,6 +560,6 @@ def real_data_params():
     return [
         pytest.param(*p.values, layer, data, id=f"{p.id}-{layer}-{data}")
         for p in gate_params()
-        for layer in (K31_REAL_DATA_LAYERS if GATE_CASES[p.values[3]][0] == "kimi_k3_1" else REAL_DATA_LAYERS)
+        for layer in REAL_DATA[GATE_CASES[p.values[3]][0]][1]
         for data in depths
     ]

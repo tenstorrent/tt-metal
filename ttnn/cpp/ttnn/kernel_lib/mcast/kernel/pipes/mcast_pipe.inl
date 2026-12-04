@@ -101,11 +101,7 @@ FORCE_INLINE void SenderPipeImpl<
     // guards apply. Wait for ACKED completion only when we wrote a local destination.
     // The Counter atomic barrier also covers the self-targeted increment above.
     fence_<SOURCE_GUARD>(loopback_ && src_l1 != dst_l1);
-    if constexpr (ROTATING_SENDER && DATA_READY_SIGNAL == DataReadySignal::Flag) {
-        data_ready_.set(INVALID);
-    } else if constexpr (DATA_READY_SIGNAL == DataReadySignal::Flag) {
-        data_ready_.set(value);  // this core's own flag, for observe_signal()
-    }
+    settle_own_flag_(value);
 }
 
 template <
@@ -209,11 +205,7 @@ FORCE_INLINE void SenderPipeImpl<
     }
     // The Counter atomic barrier also covers the self-targeted increment above.
     fence_<SOURCE_GUARD>(false);
-    if constexpr (ROTATING_SENDER && DATA_READY_SIGNAL == DataReadySignal::Flag) {
-        data_ready_.set(INVALID);
-    } else if constexpr (DATA_READY_SIGNAL == DataReadySignal::Flag) {
-        data_ready_.set(value);  // this core's own flag, for observe_signal()
-    }
+    settle_own_flag_(value);
 }
 
 template <
@@ -297,6 +289,31 @@ FORCE_INLINE void SenderPipeImpl<
             data_ready_.template set_multicast<NocOptions::DEFAULT>(
                 noc_, r.sx, r.sy, r.ex, r.ey, mcast_dests, /*linked=*/false);
         }
+    }
+}
+
+template <
+    uint8_t NOC_ID,
+    typename DataReadyBinding,
+    bool PRE_HANDSHAKE,
+    typename ConsumerReadyBinding,
+    DataReadySignal DATA_READY_SIGNAL,
+    bool ROTATING_SENDER,
+    SenderMcastMode SENDER_MCAST_MODE,
+    uint32_t MAX_RECTS>
+FORCE_INLINE void SenderPipeImpl<
+    NOC_ID,
+    DataReadyBinding,
+    PRE_HANDSHAKE,
+    ConsumerReadyBinding,
+    DATA_READY_SIGNAL,
+    ROTATING_SENDER,
+    SENDER_MCAST_MODE,
+    MAX_RECTS>::settle_own_flag_(uint32_t value) {
+    if constexpr (ROTATING_SENDER && DATA_READY_SIGNAL == DataReadySignal::Flag) {
+        data_ready_.set(INVALID);
+    } else if constexpr (DATA_READY_SIGNAL == DataReadySignal::Flag) {
+        data_ready_.set(value);  // this core's own flag, for observe_signal()
     }
 }
 

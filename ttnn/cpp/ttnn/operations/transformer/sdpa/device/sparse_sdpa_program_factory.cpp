@@ -387,7 +387,6 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     // KV staging (kv_stage): staged rows sit in slots of the kv page stride (DRAM-aligned, like the source).
     const std::vector<uint32_t> stage_ct = {
         stage_pages,
-        packed_page_bytes,
         num_cores,
         cb_stage,
         static_cast<uint32_t>(device->allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM)),
@@ -605,8 +604,7 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     reader_desc.common_runtime_args.insert(reader_desc.common_runtime_args.end(), reader_crt.begin(), reader_crt.end());
     writer_desc.common_runtime_args.insert(writer_desc.common_runtime_args.end(), writer_crt.begin(), writer_crt.end());
     if (stage_pages > 0) {
-        // The reader gets the staging cores' NoC coordinates (kv_stage::pack_xy), in core order, after the accessor
-        // args (the writer reads them there).
+        // The staging cores' NoC coordinates (kv_stage::pack_xy), in core order, after each kernel's accessor args.
         namespace ks = ::sparse_sdpa::kv_stage;
         std::vector<uint32_t> xy_words(ks::xy_words(num_cores), 0);
         for (uint32_t i = 0; i < num_cores; ++i) {
@@ -617,7 +615,9 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
                 ks::COORD_BITS);
             xy_words[i / ks::XY_PER_WORD] |= ks::xy_in_word(i, xy.x, xy.y);
         }
-        reader_desc.common_runtime_args.insert(reader_desc.common_runtime_args.end(), xy_words.begin(), xy_words.end());
+        for (auto* kernel : {&reader_desc, &writer_desc}) {
+            kernel->common_runtime_args.insert(kernel->common_runtime_args.end(), xy_words.begin(), xy_words.end());
+        }
     }
 
     // ---- per-core work: whole tokens, or split-K (token, chunk) unit ranges ----

@@ -19,7 +19,13 @@ import torch
 
 import ttnn
 from models.common.utility_functions import run_for_blackhole
-from tests.ttnn.unit_tests.operations.sdpa.sparse_sdpa_test_utils import make_inputs, golden, pcc
+from tests.ttnn.unit_tests.operations.sdpa.sparse_sdpa_test_utils import (
+    make_inputs,
+    golden,
+    pcc,
+    run_counting_cbs,
+    unstaged_kv,
+)
 
 K_DIM = 576  # head dim (q/kv width)
 V_DIM = 512  # V width / output width (op arg)
@@ -147,9 +153,8 @@ def test_sparse_sdpa_block_cyclic_staging_exact(mesh_device):
     mesh_device.clear_program_cache()  # both runs build their program: the CB count tells them apart
 
     def run(kv):
-        ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
-        try:
-            out = ttnn.transformer.sparse_sdpa(
+        out, cbs = run_counting_cbs(
+            lambda: ttnn.transformer.sparse_sdpa(
                 tt_q,
                 kv,
                 tt_idx,
@@ -160,27 +165,11 @@ def test_sparse_sdpa_block_cyclic_staging_exact(mesh_device):
                 block_cyclic_sp_axis=0,
                 block_cyclic_chunk_local=chunk_local,
             )
-        finally:
-            graph = ttnn.graph.end_graph_capture()
-        cbs = sum(node["node_type"] == "circular_buffer_allocate" for node in graph)
-        return (
-            ttnn.to_torch(
-                out, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, dims=(2, 1), mesh_shape=mesh_shape)
-            ),
-            cbs,
         )
+        composer = ttnn.ConcatMesh2dToTensor(mesh_device, dims=(2, 1), mesh_shape=mesh_shape)
+        return ttnn.to_torch(out, mesh_composer=composer), cbs
 
     # The op stages only interleaved kv: an ND-sharded copy of the cache reads every pick from DRAM (the reference).
-    num_banks = mesh_device.dram_grid_size().x
-    nd_spec = ttnn.NdShardSpec(
-        shard_shape=[1, 1, T, tt_kv.shape[-1]],
-        grid=ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(b, 0), ttnn.CoreCoord(b, 0)) for b in range(num_banks)]),
-        orientation=ttnn.ShardOrientation.ROW_MAJOR,
-        shard_distribution_strategy=ttnn.ShardDistributionStrategy.ROUND_ROBIN_1D,
-    )
-    tt_kv_unstaged = ttnn.to_memory_config(
-        tt_kv, ttnn.MemoryConfig(buffer_type=ttnn.BufferType.DRAM, nd_shard_spec=nd_spec)
-    )
-    (staged, staged_cbs), (unstaged, unstaged_cbs) = run(tt_kv), run(tt_kv_unstaged)
+    (staged, staged_cbs), (unstaged, unstaged_cbs) = run(tt_kv), run(unstaged_kv(mesh_device, tt_kv))
     assert staged_cbs == unstaged_cbs + mesh_device.get_num_devices(), "staging must take the free L1 on every chip"
     assert torch.equal(staged, unstaged), f"staging changed the output (sp={sp})"

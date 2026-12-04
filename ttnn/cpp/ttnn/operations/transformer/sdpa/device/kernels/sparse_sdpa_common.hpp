@@ -8,9 +8,19 @@
 
 #include "sparse_sdpa_tuning.hpp"
 
+// div_up: the kernel API's on device, tt-metalium's on the host.
+#if defined(KERNEL_BUILD) || defined(FW_BUILD)
+#include "api/alignment.h"
+#else
+#include <tt-metalium/utils/math.hpp>
+#endif
+
 // Host/device constants shared by the sparse-SDPA factory and JIT kernels. Keep this header free of host-only and
 // kernel-only dependencies so both compilation paths use the same protocol and packed-cache geometry.
 namespace sparse_sdpa {
+#if !(defined(KERNEL_BUILD) || defined(FW_BUILD))
+using tt::div_up;
+#endif
 
 // Uniform dispatch values precede tensor-accessor metadata in each kernel's common arguments.
 namespace reader_common_arg {
@@ -137,9 +147,6 @@ constexpr uint32_t run_rows(bool block_cyclic, uint32_t chunk_local, uint32_t nu
     }
     return r;
 }
-constexpr uint32_t align_up(uint32_t n, uint32_t a) {  // allow-redefined-helper: header shared by host and kernels
-    return (n + a - 1) / a * a;
-}
 // L1 and DRAM alignment: hal::get_l1_alignment() / hal::get_dram_alignment() on the host, compile-time args in the
 // kernels. Sample slots and the list are NoC writes; the staged rows after the metadata are DRAM read destinations.
 struct Alignment {
@@ -161,13 +168,10 @@ constexpr bool supported(bool block_cyclic, uint32_t chunk_local, uint32_t num_b
 // Front of the staging CB: a sample slot per sampler and a scratch one (a uint32_t count, then that many BlockIds;
 // written by sample_picks, read by BlockPlan::plan), then the staged block list; the staged rows follow.
 constexpr uint32_t sample_slot_bytes(Alignment a) {
-    return align_up(sizeof(uint32_t) + tuning::SAMPLES * sizeof(BlockId), a.l1);
+    return div_up(sizeof(uint32_t) + tuning::SAMPLES * sizeof(BlockId), a.l1) * a.l1;
 }
-constexpr uint32_t sampling_cores(uint32_t num_cores) {
-    return (num_cores + tuning::SAMPLER_STRIDE - 1) / tuning::SAMPLER_STRIDE;
-}
-// A sampler builds its slot in the scratch slot; after sampling it holds the L1 address of the reader's coordinate
-// table (its common args), for the writer.
+constexpr uint32_t sampling_cores(uint32_t num_cores) { return div_up(num_cores, tuning::SAMPLER_STRIDE); }
+// A sampler builds its slot in the scratch slot.
 constexpr uint32_t scratch_offset(uint32_t num_cores, Alignment a) {
     return sampling_cores(num_cores) * sample_slot_bytes(a);
 }
@@ -175,18 +179,18 @@ constexpr uint32_t list_offset(uint32_t num_cores, Alignment a) {
     return scratch_offset(num_cores, a) + sample_slot_bytes(a);
 }
 constexpr uint32_t meta_bytes(uint32_t num_cores, Alignment a) {
-    return align_up(list_offset(num_cores, a) + MAX_STAGED_BLOCKS * sizeof(BlockId), a.dram);
+    return div_up(list_offset(num_cores, a) + MAX_STAGED_BLOCKS * sizeof(BlockId), a.dram) * a.dram;
 }
 // Bytes core 0 broadcasts for a list of `staged` blocks.
 constexpr uint32_t list_bytes(uint32_t staged, uint32_t l1_align) {
-    return align_up(staged * sizeof(BlockId), l1_align);
+    return div_up(staged * sizeof(BlockId), l1_align) * l1_align;
 }
 // Staging rows per core that a CB of `pages` slots holds after the metadata, whole runs only.
 constexpr uint32_t core_rows(uint32_t pages, uint32_t slot_bytes, uint32_t num_cores, uint32_t run, Alignment a) {
     if (pages == 0 || slot_bytes == 0 || run == 0) {
         return 0;
     }
-    const uint32_t meta_pages = (meta_bytes(num_cores, a) + slot_bytes - 1) / slot_bytes;
+    const uint32_t meta_pages = div_up(meta_bytes(num_cores, a), slot_bytes);
     return pages > meta_pages ? (pages - meta_pages) / run * run : 0;
 }
 // Whole blocks of a cache of kv_rows rows (0 when it has too many to stage: the partial last block and the sentinel
@@ -196,8 +200,8 @@ constexpr uint32_t cap_blocks(uint32_t pages, uint32_t slot_bytes, uint32_t num_
     const uint32_t b = core_rows(pages, slot_bytes, num_cores, run, a) * num_cores / BLOCK;
     return b < MAX_STAGED_BLOCKS ? b : MAX_STAGED_BLOCKS;
 }
-// The staging cores' NoC coordinates in the reader's common runtime args: one Xy (x | y << COORD_BITS) per core,
-// XY_PER_WORD per word, in core order.
+// The staging cores' NoC coordinates in the reader's and the writer's common runtime args: one Xy (x | y << COORD_BITS)
+// per core, XY_PER_WORD per word, in core order.
 constexpr uint32_t COORD_BITS = 8;
 constexpr uint32_t COORD_MASK = (1u << COORD_BITS) - 1;
 using Xy = uint16_t;
@@ -205,7 +209,7 @@ constexpr uint32_t XY_PER_WORD = sizeof(uint32_t) / sizeof(Xy);
 constexpr Xy pack_xy(uint32_t x, uint32_t y) { return static_cast<Xy>(x | (y << COORD_BITS)); }
 constexpr uint32_t xy_x(Xy xy) { return xy & COORD_MASK; }
 constexpr uint32_t xy_y(Xy xy) { return xy >> COORD_BITS; }
-constexpr uint32_t xy_words(uint32_t num_cores) { return (num_cores + XY_PER_WORD - 1) / XY_PER_WORD; }
+constexpr uint32_t xy_words(uint32_t num_cores) { return div_up(num_cores, XY_PER_WORD); }
 // Core i's packed coordinates, shifted to its place in word i / XY_PER_WORD.
 constexpr uint32_t xy_in_word(uint32_t i, uint32_t x, uint32_t y) {
     return static_cast<uint32_t>(pack_xy(x, y)) << (sizeof(Xy) * 8 * (i % XY_PER_WORD));
@@ -254,7 +258,6 @@ enum : uint32_t {
     SPLIT_K,
     FUSED_DEQUANT,       // scaled KV without sink: compute fuses tilize x scale (FP16 scale tiles)
     STAGE_PAGES,         // KV staging CB pages per core, metadata included (0: no staging; see kv_stage)
-    STAGE_SLOT_BYTES,    // L1 stride of the staging slots
     STAGE_NUM_CORES,     // cores holding staged rows (all of the op's cores)
     CB_STAGE,            // the staging slots
     STAGE_NUM_BANKS,     // kv's DRAM banks (its pages are dealt round-robin over them)
@@ -303,7 +306,6 @@ enum : uint32_t {
     FUSED_DEQUANT,
     Q_ELEM_BYTES,
     STAGE_PAGES,
-    STAGE_SLOT_BYTES,
     STAGE_NUM_CORES,
     CB_STAGE,
     STAGE_NUM_BANKS,
