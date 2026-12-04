@@ -1,0 +1,15 @@
+Not pushed. The fix (commit 323246dd7e5e) stays on this task's local branch and waits for the user's own answer to ask 2970. The 0.07 line used below is option A's line; the user has not accepted it yet. By task 1278's 0.05 line the saved decodes still miss by 0.011 (leaves) and 0.007 (grid).
+
+Numbers, lossless frames 0-68, against the float join. Saved decodes joined by the final code: fade frame (phase 3) leaves +0.061, grid +0.057; 17-frame step leaves -0.006, grid -0.015. Lines A1 and A2 hold. Device clip, blx04 job 551 on the same head, same request and noise as job 366 (its latent rows equal job 366's byte for byte): fade frame leaves +0.038, grid +0.044; 17-frame step leaves +0.003, grid -0.070. Lines B1 and B2 hold. Before the fix job 366's frames read +0.267 and +0.305 at the fade frame.
+
+The look, read by an AI (Claude) from stills; no person has looked yet and nobody watched the videos. Read: the 18 colour sheets (frames 15-23 and 49-57, three places, this clip beside job 366's clip and the float join) and the 12 step and zoom sheets (frame minus the one before, times 32).
+
+Join at frame 17. Step sheets: at frame 20, where the old join moved every one-level pixel at once, job 366's row is a visibly denser field of dots in the leaves and in the grid patch; this clip's row at frame 20 looks like the float join's. At frames 17 and 18 all three rows show the same leaf and letter outlines: that is the 17-frame step, which the float join has too. Colour crops: the three columns look the same in every frame; no seam, pop or step.
+
+Join at frame 51. Step sheets: at frame 54 job 366's row is denser in the leaves, and in the grid patch it shows a block of one-level moves in a flat area; this clip's row shows neither and looks like the float join's. Sign text: the three rows are alike, job 366's slightly denser at frame 54. Colour crops: the three columns look the same in every frame; no seam, pop or step.
+
+Threshold pattern. In the 4x zoom sheets the fade frames of this clip show single one-level dots spread evenly, as the float join's do. No lattice, no repeating tile and no grain stands out. So the look does not fail: this clip shows no seam, pop, step or fixed pattern at a join that job 366's clip does not show.
+
+Given for information, not pass lines. Text window, lossless: fade frame +0.016, 17-frame step +0.007. Served export (x264) of the device clip against the float join's export: the fade frame reads lower than before the fix (leaves -0.033 against +0.089, grid -0.082 against +0.198), but the 17-frame step reads higher than before (leaves +0.093 against +0.000, grid +0.140 against +0.085, text +0.216 against +0.125). The export of the saved decodes did not show this in the leaves (-0.002) and showed +0.072 in the grid. The detail and luma rows at frames 0, 8, 24 and 120 equal job 366's to 0.02.
+
+Not done: no push, no VBench. The sound path is not touched by this change. The float join covers frames 0-68 only, so the joins after frame 68 have no number and no stills here: they are in the videos on this page for a person to look at.

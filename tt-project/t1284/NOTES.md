@@ -46,8 +46,17 @@ The one notes file of this task. Read it alone after a compact. Times PST.
   not yet accepted by the user; nothing is pushed. New sha256 b221b0865a17f43de9f454e9b1061079c7d019e52bf87086ccab1edd339718d0.
   The text as written at 17:20 is kept at /home/smarton/fasth3/data/t1284/RULE-JOIN.as-written-1720.txt.
 - Step 3: pair gate passed 17:30:47, blx04 job 551 submitted 17:31:50 (clip.1), behind jobs 549 and 550.
-- Step 4 (look, page): tooling t1284/look1284.py (python_env python, -I), run after join1284.py device.
-- Step 5 (new): no push. Hand off numbers and page.
+- Step 3: DONE 18:05. Job 551 completed, exit 0, 157 s on the box (2.6 of the 20 box-minutes; 1 of 2 jobs).
+  Latent rows equal job 366's byte for byte (rows-latents.txt). rows-device.txt: leaves phase 3 +0.038, R17 +0.003;
+  grid +0.044, R17 -0.070; text +0.016. B1 and B2 PASS. Export rows (not a line): R17 leaves +0.093, grid +0.140
+  over the float join's export (before the fix +0.000 / +0.085); phase 3 lower than before.
+- Step 4 (look, page): DONE 18:11. All 30 reading sheets read by an AI (18 colour, 12 step and zoom): no seam, pop,
+  step or fixed pattern in this clip that job 366's lacks; at frames 20 and 54 job 366's step rows are denser, this
+  clip's look like the float join's. t1284/verdict.txt written; page rebuilt 18:10 with it ('What was read').
+  The addendum in RULE-JOIN.txt is labelled 17:36; the file's mtime is 17:32:29 PST. Both before job 551 ran.
+- Step 5 (new): no push. Handed off with numbers and page; result.json no_push set. Head 323246dd7e5e stays local.
+- Cleanup DONE 18:12: data/t1284/{try,tree-323246dd7e5e,jit,dit_cache} deleted; blx04 change 7246 closed.
+  Kept as evidence: data/t1284/{out,frames,L,look,export,cases.json,*.log,RULE-JOIN.as-written-1720.txt}.
 - Post step (detached as post1284, log/rc in run folder 4664): t1284/post1284.sh waits for t1284/clip.done, then
   cmp of the latent rows (rows-latents.txt), join1284.py device (rows-device.*; log data/t1284/device.log), posts
   the 'join:' note, runs look1284.py (log data/t1284/look.log). t1284/post.done: 0 = read and page made; 3 = no
