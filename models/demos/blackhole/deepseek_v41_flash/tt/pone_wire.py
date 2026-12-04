@@ -1672,7 +1672,11 @@ def wrap_apc(m, inner, sizes, log=print):
         return inner
     from models.demos.blackhole.deepseek_v41_flash.tt.p_apc import ApcBackend
 
-    pa.build()
+    # (apc e7ee25608df, PONE_APC_CONTIG_ROWS: the one restore staging is sized for the store's load batch, which attach_load_batch sets
+    # later in build_backend: the same value here (PONE_WIRE_LOAD_NL, else every built layer))
+    rt = getattr(getattr(inner, "p", None), "runtime", None)
+    nl = int(os.environ.get("PONE_WIRE_LOAD_NL", str(len(rt.layer_ids)))) if rt is not None else None
+    pa.build(contig_nl=nl)
     return ApcBackend(inner, pa, sizes=sizes, log=log)
 
 
