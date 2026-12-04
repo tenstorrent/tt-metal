@@ -169,7 +169,7 @@ RingWorkMasks build_ring_work_masks(
     // same ring-id sequence, so use a no-op callback.
     auto noop_sync = [](uint32_t, uint32_t) {};
     // a73 "need" (sparse_ring_shard_need): this shard's source-shard bitmask; ring iteration 0 (local) always stays.
-    const auto need = sparse_ring_shard_need();
+    const auto need = ttnn::prim::sparse_ring_shard_need();
     const uint32_t own = ring_write_plan.transport_rank;
     const uint32_t need_mask = need.size() == ring_size ? need[own] : 0xFFFFFFFFu;
 
