@@ -43,10 +43,10 @@ void bind_permute(nb::module_& mod) {
                  - TILE, ROW_MAJOR
                * - UINT8
                  - ROW_MAJOR
-               * - BFLOAT8_B
+               * - BFLOAT8_B, BFLOAT4_B
                  - TILE
 
-            ``BFLOAT8_B`` is supported for interleaved tensors of rank 4 or less.
+            ``BFLOAT8_B`` and ``BFLOAT4_B`` are supported for interleaved and sharded tensors of rank 4 or less.
 
             On Quasar, the input can also be an MX tensor (one of ``ttnn.MX_DTYPES``) in TILE layout. MX tensors are
             supported for any rank. Swapping N and C of a rank-4 tensor, and the identity permutation, run natively.
