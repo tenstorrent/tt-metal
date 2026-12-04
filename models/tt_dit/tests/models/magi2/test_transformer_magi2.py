@@ -72,7 +72,7 @@ ATTN_PCC, ATTN_RMSE = FLOOR_PCC, FLOOR_RMSE  # lowered (stage 1b, measured bf16 
 PREVIEW_VIDEO, PREVIEW_AUDIO, PREVIEW_TEXT = (8, 16, 28), 250, 98
 # The stage 1b "quick" refiner geometry (25 blocks, 1,600 rows per device): smaller shapes put fewer rows per device
 # than sparse_ring_sdpa's K chunk, which stage 1b never ran.
-REFINER_LATENT, REFINER_TAIL = (16, 16, 24), 100
+REFINER_LATENT, REFINER_TAIL = (16, 16, 24), int(os.environ.get("MAGI2_REFINER_TAIL", 100))
 
 
 def _layout(mesh_device) -> MeshLayout:
@@ -2560,6 +2560,39 @@ def test_refiner_layer(mesh_device, layer_idx):
     out = tok.to_host(layer(tok.to_device(x, in_dtype), tok.rope, tok.masks, tok.routing, tok.rows.padded_len))
     check(f"refiner_layer_update[{layer_idx}]", out - x.float(), expected - x.float(), pcc=ATTN_PCC, rmse=ATTN_RMSE,
           asserted=False, tokens=tok.n)  # fmt: skip
+    # a45: MAGI2_RF_CFGS ('+'-joined RF tokens per configuration, ':'-separated): the same layer in each a45
+    # configuration vs the same reference (logged, then asserted at the same bar), next to the default path above
+    cfgs = [c for c in os.environ.get("MAGI2_RF_CFGS", "").split(":") if c]
+    failed = []
+    for cfg in cfgs:
+        toks = set(cfg.split("+"))
+        tr.RF.update(on="rf" in toks or "rows" in toks, rows="rows" in toks, addss="addss" in toks,
+                     nochain="nochain" in toks, grid=(10, 10) if "grid10x10" in toks else None,
+                     kc=next((int(t[2:]) for t in toks if t.startswith("kc") and t[2:].isdigit()), 0))  # fmt: skip
+        kc = tr.RF["kc"] or tok.k_chunk
+        for a in [layer.attention]:
+            a.program_config, _, a.ccl_offset = tr.sdpa_setup(layout.mesh_device, q_chunk=tr.SPARSE_BLOCK, k_chunk=kc,
+                                                              reserve="column", worker=tr.RF["grid"] or tok.worker)  # fmt: skip
+        if tr.RF["rows"]:
+            from models.tt_dit.models.transformers.magi2 import refiner_rows as rr
+
+            seq = SimpleNamespace(layout=layout, n_video=tok.geometry.n_video, n_text=tok.n - tok.geometry.n_video,
+                                  rows=tok.rows, real=tok.real, row_token=tok.rows.token_of_row[tok.real],
+                                  real_rows=torch.nonzero(tok.real).squeeze(1), n=tok.n, to_rows=tok.to_rows,
+                                  rope=tok.rope, masks=tok.masks, routing=tok.routing)  # fmt: skip
+            rseq = rr.RowSeq(seq)
+            y = rr.layer_forward_rows(layer, rseq.upload(x.float(), in_dtype), seq, rseq, tr.RF)
+            out_c = rseq.download(y)
+        else:
+            out_c = tok.to_host(layer(tok.to_device(x, in_dtype), tok.rope, tok.masks, tok.routing,
+                                      tok.rows.padded_len))  # fmt: skip
+        if not check(f"refiner_layer[{layer_idx}] {cfg}", out_c, expected, pcc=ATTN_PCC, rmse=ATTN_RMSE,
+                     asserted=False, tokens=tok.n):  # fmt: skip
+            failed.append(cfg)
+        check(f"refiner_layer[{layer_idx}] {cfg} vs the default path", out_c, out, pcc=0.999, rmse=0.05,
+              asserted=False)  # fmt: skip
+    tr.RF.update(on=False, rows=False, addss=False, nochain=False, kc=0, grid=None)
+    assert not failed, failed
     check(f"refiner_layer[{layer_idx}]", out, expected, pcc=ATTN_PCC, rmse=ATTN_RMSE, tokens=tok.n, lowered=True)
     logger.info(f"refiner layer {layer_idx}: {tok.rows.rows_per_shard} rows per device, k chunk {tok.k_chunk}")
 

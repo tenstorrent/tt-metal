@@ -384,6 +384,29 @@ def test_refiner_window_attention(mesh_device, latent, n_tail, blocks_per_shard,
     tq, tk, tv = (tensor.from_torch(layout.to_rows(t), device=mesh_device, mesh_axes=axes) for t in (q, k, v))
     routing = layout.upload(mesh_device, hq, SP_AXIS)
 
+    # a45: MAGI2_ATTN_KCS="512,256" also checks those K chunks (first, at the same bar; the default K chunk last); the
+    # op's head-group chains follow TT_SPARSE_RING_KV_CHAINS
+    kcs = [int(s) for s in re.split(r"[,:]", os.environ.get("MAGI2_ATTN_KCS", "")) if s.strip()]
+    if kcs:
+        gen_w = torch.Generator().manual_seed(6)
+        nw = geometry.n_windows
+        edges = {0, nw - 1, geometry.grid[2] - 1, nw // 2, nw - geometry.grid[2]}
+        wins = sorted(edges | set(torch.randint(0, nw, (min(48, nw),), generator=gen_w).tolist()))
+        rows_k, expected_k = ref.refiner_window_attention(q, k, v, geometry, wins, True, scale)
+        failed = []
+        for kc in kcs:
+            pc, cp, ccl_k, off_k = _sdpa_setup(mesh_device, ops.SPARSE_BLOCK, kc, "column", "hifi2", worker)
+            out_k = layout.from_rows(tensor.to_torch(ops.refiner_window_attention(
+                tq, tk, tv, routing, ccl_manager=ccl_k, sp_axis=SP_AXIS, logical_n=layout.padded_len,
+                program_config=pc, compute_kernel_config=cp, ccl_core_grid_offset=off_k), mesh_axes=axes).float())  # fmt: skip
+            try:
+                _check(f"refiner_window_attention[{name},kc{kc}]", out_k[:, rows_k], expected_k, pcc=ATTN_PCC,
+                       rmse=ATTN_RMSE, asserted=asserted, windows=len(wins), sp=sp, lowered=True)  # fmt: skip
+                _check(f"refiner_window_attention[{name},kc{kc}] at the bf16 bar", out_k[:, rows_k], expected_k,
+                       pcc=BF16_PCC, rmse=BF16_RMSE, asserted=False)  # fmt: skip
+            except AssertionError as e:
+                failed.append(f"kc{kc}: {e}")
+        assert not failed, failed
     program_config, compute, ccl_manager, offset = _sdpa_setup(
         mesh_device, ops.SPARSE_BLOCK, vsa_k_chunk_size(layout.rows_per_shard), "column", "hifi2", worker
     )

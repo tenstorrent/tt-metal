@@ -39,6 +39,7 @@ from .layers_magi2 import (
     sdpa_setup,
     split_heads,
     swiglu7,
+    swiglu7_halves,
     to_bf16,
     to_f32,
 )
@@ -53,6 +54,86 @@ NUM_LAYERS = 30
 BLOCK_SIZES, RADIUS = (8, 4, 4), (2, 2, 2)
 HEADS_PER_CALL = 4  # q heads per sparse_ring_sdpa call (RefinerAttention default); the routing is uploaded for that many
 WORKER_GRID = (8, 8)  # stage 1c: heads x blocks per shard must split evenly over the SDPA worker cores
+
+# a45 (stage 4): the refiner layer with fewer, fused ops, same math (lossless). MAGI2_RF=1 turns it on (default off
+# until measured); toggled by tests (same-job A/B). Parts:
+#  - pre-norms on the fp32 residual as row_sumsq + norm_apply generic_ops (exact fp32 SFPU sums; the ttnn rms chain
+#    of ~8 ops over [R, 4096] fp32 otherwise)
+#  - q / k / v head split by nlp_create_qkv_heads (GQA), q / k norm + RoPE as the preview's a36 qk_norm_rope (k
+#    repeated to the q heads first: per-row ops, the same values), head merge by nlp_concat_heads
+#  - the output gate as a36 gate_mul, swiglu7 as a36 swiglu7 (the preview's kernels, fp32 SFPU, bf16 out)
+#  - row-parallel linears through MeshLayout.linear_all_reduce (MMRS when MAGI2_MMRS=1)
+#  - "hpc": q heads per sparse_ring_sdpa call (MAGI2_RF_HPC, default 4 = two calls as before; 8 = one call)
+#  - "mm": the refiner's linears as tt_dit's minimal_matmul (layers_magi2._minimal_matmul; MAGI2_RF_MM=1)
+RF = {"on": os.environ.get("MAGI2_RF", "0") == "1", "hpc": int(os.environ.get("MAGI2_RF_HPC", "4")),
+      "mm": os.environ.get("MAGI2_RF_MM", "0") == "1"}  # fmt: skip
+
+
+RF["addss"] = os.environ.get("MAGI2_RF_ADDSS", "0") == "1"
+# a45 "nochain": sparse_ring_sdpa without its head-group K/V chains (TT_SPARSE_RING_KV_CHAINS=0, read by the op on
+# every call and keyed in its program hash): with chains every Q pass streams every live K/V piece of every shard,
+# which at full size (64 Q passes per core) is ~all of the attention time
+RF["nochain"] = os.environ.get("MAGI2_RF_NOCHAIN", "0") == "1"
+# a45 "kc": the window attention's K chunk (0: vsa_k_chunk_size of the rows, 1024 at full size; smaller ones need the
+# op's 256-piece limit and fit more Q blocks per pass)
+RF["kc"] = int(os.environ.get("MAGI2_RF_KC", "0"))
+# a45 "grid": the window attention's worker grid (MAGI2_RF_GRID=10x10; default WORKER_GRID 8x8). With K chunk 256
+# 10x10 is 18 % faster (34.5 vs 42.2 ms per call, bit-identical; 11x10 39 ms)
+_g = os.environ.get("MAGI2_RF_GRID", "")
+RF["grid"] = tuple(int(v) for v in _g.split("x")) if _g else None
+# The accepted bundle (a45, default on; MAGI2_REFINER_FAST=0 for the stage-2 path): row-split layout, fused residual
+# add + sumsq, attention without K/V chains at K chunk 256 on a 10x10 worker grid (the individual MAGI2_RF_* switches
+# still override when set). Full size (514k tokens, 160 W, 254253): 214.3 -> 14.9 s per CFG pass.
+if os.environ.get("MAGI2_REFINER_FAST", "1") == "1":
+    RF.update(on=True, rows=os.environ.get("MAGI2_RF_ROWS", "1") == "1",
+              addss=os.environ.get("MAGI2_RF_ADDSS", "1") == "1", nochain=os.environ.get("MAGI2_RF_NOCHAIN", "1") == "1",
+              kc=int(os.environ.get("MAGI2_RF_KC", "256")), grid=RF["grid"] or (10, 10))  # fmt: skip
+
+
+def _set_chains() -> None:
+    os.environ["TT_SPARSE_RING_KV_CHAINS"] = "0" if RF["nochain"] else "1"
+
+
+# a45 "rows": the row-split layout (refiner_rows.py: rows over TP too, full weights, all-to-all around attention)
+RF["rows"] = os.environ.get("MAGI2_RF_ROWS", "0") == "1"
+# a45 "addss": id(h) -> (h, ss) of the residual add that made h (rf_kernels.add_sumsq), read by the next norm_bf16 of
+# h; at most one entry
+_SS: dict = {}
+
+
+def residual_add(x: ttnn.Tensor, d: ttnn.Tensor) -> ttnn.Tensor:
+    """x (fp32) + d (bf16) in fp32; with RF "addss" as rf_kernels.add_sumsq (the sum and the next norm's row sums of
+    squares in one pass, self-checked bitwise against add + row_sumsq once per shape)."""
+    from . import a36_kernels as a36k
+
+    if RF["addss"] and a36k.A36.get("rf_addss", True) and x.dtype == ttnn.float32 and d.dtype == ttnn.bfloat16:
+        from .rf_kernels import add_sumsq
+        from .router_kernel import row_sumsq
+
+        def ref():
+            h = ttnn.add(x, to_f32(d))
+            return h, row_sumsq(h)
+
+        got = a36k.checked("rf_addss", tuple(x.padded_shape), lambda: add_sumsq(x, d), ref)
+        if got is not None:
+            _SS.clear()
+            _SS[id(got[0])] = got
+            return got[0]
+    return ttnn.add(to_f32(x), to_f32(d))
+
+
+def norm_bf16(norm: MultiModalityRMSNorm, x: ttnn.Tensor, masks) -> ttnn.Tensor:
+    """bf16(norm(x, masks)) for x [1, 1, R, C] fp32 or bf16 (a45): row_sumsq + norm_apply with the in-kernel
+    (ss / C + eps) and rsqrt (MultiModalityRMSNorm.exact's arithmetic, on fp32 inputs too)."""
+    from .eltwise_kernel import norm_apply
+    from .router_kernel import row_sumsq
+
+    mk = list(masks)[: norm.num_modality] if norm.num_modality > 1 else None
+    hit = _SS.pop(id(x), None)
+    ss = hit[1] if hit is not None and hit[0] is x else row_sumsq(x)
+    out = norm_apply(x, ss, norm._weight_bcast(), mk, dtype=ttnn.bfloat16, ss=(1.0 / x.shape[-1], norm.eps))
+    ttnn.deallocate(ss)
+    return out
 
 
 class RefinerAttention(Module):
@@ -70,6 +151,8 @@ class RefinerAttention(Module):
                                      segments=[Q_HEADS * HEAD_DIM, KV_HEADS * HEAD_DIM, KV_HEADS * HEAD_DIM])  # fmt: skip
         self.linear_g = MagiLinear(HIDDEN, Q_HEADS, layout=layout, mode="col", num_modality=num_modality)
         self.linear_proj = MagiLinear(Q_HEADS * HEAD_DIM, HIDDEN, layout=layout, mode="row", num_modality=num_modality)
+        for lin in (self.linear_qkv, self.linear_g, self.linear_proj):
+            lin.mm_opts = RF
         self.q_norm = MultiModalityRMSNorm(HEAD_DIM, num_modality=num_modality, mesh_device=dev)
         self.k_norm = MultiModalityRMSNorm(HEAD_DIM, num_modality=num_modality, mesh_device=dev)
         expand = head_gate_expand(self.linear_g.local_out, HEAD_DIM, layout)
@@ -81,6 +164,8 @@ class RefinerAttention(Module):
 
     def forward(self, x, rope: PartialRope, masks, routing: dict, logical_n: int) -> ttnn.Tensor:
         """x [1, 1, R, 4096] (fp32 or bf16 residual) -> [1, 1, R, 4096] bf16."""
+        if RF["on"]:
+            return self.forward_fast(x, rope, masks, routing, logical_n)
         m = masks if self.num_modality > 1 else None
         x = to_bf16(self.pre_norm(x, m))
         g = self.linear_g(x, m)
@@ -93,6 +178,7 @@ class RefinerAttention(Module):
         q = to_bf16(rope(self.q_norm(q, m)))
         k = to_bf16(rope(self.k_norm(k, m)))
         hc, group = self.heads_per_call, self.hq // self.hkv
+        _set_chains()
         outs = []
         for a in range(0, self.hq, hc):
             qa = ttnn.slice(q, [0, a, 0, 0], [1, a + hc, r, HEAD_DIM]) if hc < self.hq else q
@@ -108,6 +194,90 @@ class RefinerAttention(Module):
         out = to_bf16(ttnn.multiply(to_f32(merge_heads(out)), ttnn.sigmoid(gate)))
         return to_bf16(self.layout.all_reduce(self.linear_proj(out, m)))
 
+    def forward_fast(self, x, rope: PartialRope, masks, routing: dict, logical_n: int) -> ttnn.Tensor:
+        """`forward` with fewer ops (a45, RF): same dtypes and fp32 arithmetic."""
+        from . import a36_kernels as a36k
+
+        m = masks if self.num_modality > 1 else None
+        xn = norm_bf16(self.pre_norm, x, masks)
+        g = self.linear_g(xn, m)
+        qkv = self.linear_qkv(xn, m)
+        ttnn.deallocate(xn)
+        group = self.hq // self.hkv
+        q_h, k_h, v_h = ttnn.experimental.nlp_create_qkv_heads(qkv, num_heads=self.hq, num_kv_heads=self.hkv,
+                                                               transpose_k_heads=False)  # fmt: skip
+        ttnn.deallocate(qkv)
+        att = self.attend_heads(q_h, k_h, v_h, rope, masks, routing, logical_n)
+        out = ttnn.experimental.nlp_concat_heads(att)
+        ttnn.deallocate(att)
+        gate = ttnn.matmul(g, self.gate_expand, dtype=ttnn.float32, compute_kernel_config=self.compute)
+        ttnn.deallocate(g)
+        gated = self.gate_out(out, gate)
+        ttnn.deallocate(out)
+        ttnn.deallocate(gate)
+        return to_bf16(self.layout.linear_all_reduce(self.linear_proj, gated, m))
+
+    def attend_heads(self, q_h, k_h, v_h, rope: PartialRope, masks, routing: dict, logical_n: int) -> ttnn.Tensor:
+        """q_h [1, hq, R, D], k_h / v_h [1, hkv, R, D] bf16 (raw projections, SP rows) -> attention [1, hq, R, D]
+        bf16: kv heads repeated to the q heads, q / k norm + RoPE (a36 qk_norm_rope where it applies), window SDPA."""
+        from . import a36_kernels as a36k
+
+        m = masks if self.num_modality > 1 else None
+        group = self.hq // self.hkv
+        k_r = ttnn.repeat_interleave(k_h, group, dim=1) if group > 1 else k_h
+        v = ttnn.repeat_interleave(v_h, group, dim=1) if group > 1 else v_h
+        if group > 1:
+            ttnn.deallocate(k_h)
+            ttnn.deallocate(v_h)
+        q = k = None
+        if (a36k.A36.get("rf_qk", True) and m is None and self.q_norm.eps == self.k_norm.eps
+                and getattr(rope, "half", 0) % 16 == 0):  # fmt: skip
+            wq, wk = self.q_norm._weight_bcast(), self.k_norm._weight_bcast()
+            ref = lambda: (rope.apply(self.q_norm.exact(q_h, None), dtype=ttnn.bfloat16),  # noqa: E731
+                           rope.apply(self.k_norm.exact(k_r, None), dtype=ttnn.bfloat16))  # fmt: skip
+            got = a36k.checked("rf_qk", tuple(q_h.padded_shape), lambda: a36k.qk_norm_rope(
+                q_h, k_r, wq, wk, rope.cos, rope.sin_s, eps=self.q_norm.eps, half=rope.half), ref)  # fmt: skip
+            if got is not None:
+                q, k = got
+        if q is None:
+            q = rope.apply(self.q_norm.exact(q_h, m), dtype=ttnn.bfloat16)
+            k = rope.apply(self.k_norm.exact(k_r, m), dtype=ttnn.bfloat16)
+        ttnn.deallocate(q_h)
+        ttnn.deallocate(k_r)
+        r = q.shape[2]
+        hc = max(1, min(RF["hpc"], self.hq))
+        if "_by_heads" in routing:
+            by = routing["_by_heads"]
+            if hc not in by:
+                by[hc] = routing["_upload"](hc)
+            routing = by[hc]
+        _set_chains()
+        outs = []
+        for a in range(0, self.hq, hc):
+            sl = (lambda t: ttnn.slice(t, [0, a, 0, 0], [1, a + hc, r, HEAD_DIM])) if hc < self.hq else (lambda t: t)
+            outs.append(refiner_window_attention(
+                sl(q), sl(k), sl(v), routing, ccl_manager=self.layout.ccl_manager, sp_axis=self.layout.sp_axis,
+                logical_n=logical_n, program_config=self.program_config, compute_kernel_config=self.sdpa_compute,
+                ccl_core_grid_offset=self.ccl_offset,
+            ))  # fmt: skip
+        if RF.get("syncattn"):  # diagnosis: a device sync after the attention calls (cross-device buffer hazards)
+            ttnn.synchronize_device(self.layout.mesh_device)
+        for t in (q, k, v):
+            ttnn.deallocate(t)
+        return outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=1)
+
+    @staticmethod
+    def gate_out(out: ttnn.Tensor, gate: ttnn.Tensor) -> ttnn.Tensor:
+        """bf16(out * sigmoid(gate)) (out bf16, gate fp32), a36 gate_mul where it applies."""
+        from . import a36_kernels as a36k
+
+        sigmoid = ttnn.UnaryWithParam(ttnn.UnaryOpType.SIGMOID)
+        ref = lambda: ttnn.multiply(to_f32(out), gate, input_tensor_b_activations=[sigmoid], dtype=ttnn.bfloat16)  # noqa: E731
+        got = None
+        if a36k.A36.get("rf_gate", True) and a36k._ok(out, ttnn.bfloat16) and a36k._ok(gate, ttnn.float32):
+            got = a36k.checked("rf_gate", tuple(out.padded_shape), lambda: a36k.gate_mul(out, gate), ref)
+        return got if got is not None else ref()
+
 
 class RefinerMLP(Module):
     """swiglu7 MLP, intermediate 10920 (2730 per device, zero-padded to 2752)."""
@@ -119,10 +289,18 @@ class RefinerMLP(Module):
         self.up_gate_proj = MagiLinear(HIDDEN, 2 * INTERMEDIATE, layout=layout, mode="col", num_modality=num_modality,
                                        segments=[INTERMEDIATE] * 2, out_perm=deinterleave_perm(2 * INTERMEDIATE))  # fmt: skip
         self.down_proj = MagiLinear(INTERMEDIATE, HIDDEN, layout=layout, mode="row", num_modality=num_modality)
+        self.up_gate_proj.mm_opts = self.down_proj.mm_opts = RF
 
     def forward(self, x, masks) -> ttnn.Tensor:
         """-> [1, 1, R, 4096] fp32 holding bf16 values (the reference's down_proj(..).to(float32))."""
         m = masks if self.num_modality > 1 else None
+        if RF["on"]:
+            xn = norm_bf16(self.pre_norm, x, masks)
+            h = self.up_gate_proj(xn, m)
+            ttnn.deallocate(xn)
+            s = swiglu7_halves(h)
+            ttnn.deallocate(h)
+            return to_bf16(self.layout.linear_all_reduce(self.down_proj, s, m))  # bf16: RefinerLayer widens it
         x = to_bf16(self.pre_norm(x, m))
         h = self.up_gate_proj(x, m)
         half = h.shape[-1] // 2
@@ -144,6 +322,17 @@ class RefinerLayer(Module):
     def forward(self, x, rope, masks, routing, logical_n) -> ttnn.Tensor:
         """x [1, 1, R, 4096] bf16 (layer 0 input) or fp32 -> fp32."""
         attn = self.attention(x, rope, masks, routing, logical_n)
+        if RF["on"]:
+            if x.dtype == ttnn.bfloat16:  # layer 0: bf16 + bf16 stays bf16 in torch
+                h = to_f32(to_bf16(ttnn.add(to_f32(x), to_f32(attn))))
+            else:
+                h = residual_add(x, attn)
+            ttnn.deallocate(attn)
+            d = self.mlp(h, masks)
+            out = residual_add(h, d)
+            ttnn.deallocate(d)
+            ttnn.deallocate(h)
+            return out
         h = ttnn.add(to_f32(x), to_f32(attn))
         if x.dtype == ttnn.bfloat16:  # bf16 + bf16 stays bf16 in torch
             h = to_f32(to_bf16(h))
@@ -191,6 +380,9 @@ class RefinerSequence:
         row_modality[self.real] = modality[self.row_token]
         self.masks = modality_masks(row_modality, layout, extras=False)  # the preview's fused paths not validated here
         self.routing = self.rows.upload(layout.mesh_device, HEADS_PER_CALL, layout.sp_axis)
+        # a45: routings for other head counts per call, uploaded on first use (refiner_routing)
+        self.routing["_by_heads"] = {HEADS_PER_CALL: dict(self.routing)}
+        self.routing["_upload"] = lambda h: self.rows.upload(layout.mesh_device, h, layout.sp_axis)
         from ..minimax_h3.attention_minimax_h3 import vsa_k_chunk_size
 
         self.k_chunk = vsa_k_chunk_size(self.rows.rows_per_shard)
@@ -230,19 +422,52 @@ class Magi2RefinerTransformer(Module):
         self.k_chunk = k_chunk
         self.rope_bands = None  # the checkpoint's pre_adapter.rope.bands, for RefinerSequence
 
+    @staticmethod
+    def low_precision_env() -> dict:
+        """MAGI2_RLP_FIDELITY (HiFi2 default / LoFi / HiFi4), MAGI2_RLP_SDPA (attention fidelity, default HiFi2),
+        MAGI2_RLP_BF8 (bf8 weights, default 1)."""
+        f = lambda name, d: getattr(ttnn.MathFidelity, os.environ.get(name, d))  # noqa: E731
+        return {"fidelity": f("MAGI2_RLP_FIDELITY", "HiFi2"), "sdpa_fidelity": f("MAGI2_RLP_SDPA", "HiFi2"),
+                "bf8_weights": os.environ.get("MAGI2_RLP_BF8", "1") == "1"}  # fmt: skip
+
+    def set_low_precision(self, *, fidelity=ttnn.MathFidelity.HiFi2, sdpa_fidelity=ttnn.MathFidelity.HiFi2,
+                          bf8_weights: bool = True) -> None:  # fmt: skip
+        """The refiner's lossy configuration (a45; the pipeline applies it with MAGI2_LOW_PRECISION=1): the layers'
+        linears at `fidelity` (fp32 accumulation kept) with bfloat8_b weights, the window attention at
+        `sdpa_fidelity`. Norms, RoPE, residual (fp32) and the adapters stay as they are. Row-split weights are made
+        again from the new ones."""
+        dev = self.layout.mesh_device
+        mk = lambda fid, acc=True: ttnn.init_device_compute_kernel_config(  # noqa: E731
+            dev.arch(), math_fidelity=fid, math_approx_mode=False, fp32_dest_acc_en=acc, packer_l1_acc=acc)
+        cfg, sdpa_cfg = mk(fidelity), mk(sdpa_fidelity, False)
+        for layer in self.layers:
+            att, mlp = layer.attention, layer.mlp
+            for lin in (att.linear_qkv, att.linear_g, att.linear_proj, mlp.up_gate_proj, mlp.down_proj):
+                lin.compute = cfg
+                if bf8_weights and lin.weight.dtype == ttnn.bfloat16:
+                    w = ttnn.typecast(lin.weight.data, ttnn.bfloat8_b)
+                    lin.weight.dtype = ttnn.bfloat8_b
+                    lin.weight.data = w
+            att.sdpa_compute = sdpa_cfg
+            layer.__dict__.pop("_rows_w", None)
+        self.low_precision = {"fidelity": str(fidelity), "sdpa_fidelity": str(sdpa_fidelity),
+                              "bf8_weights": bf8_weights}  # fmt: skip
+        logger.info(f"refiner DiT low-precision configuration: {self.low_precision}")
+
     def sequence(self, video_thw: tuple[int, int, int], n_text: int) -> RefinerSequence:
         return RefinerSequence(self.layout, video_thw, n_text, rope_bands=self.rope_bands)
 
     def _set_k_chunk(self, k_chunk: int) -> None:
         """The SDPA K chunk follows the rows per device (`vsa_k_chunk_size`)."""
-        if k_chunk == self.k_chunk:
+        grid = RF["grid"] or WORKER_GRID
+        if k_chunk == self.k_chunk and grid == getattr(self, "_grid", WORKER_GRID):
             return
         for layer in self.layers:
             attn = layer.attention
-            attn.program_config, attn.sdpa_compute, attn.ccl_offset = sdpa_setup(
-                self.layout.mesh_device, q_chunk=SPARSE_BLOCK, k_chunk=k_chunk, reserve="column", worker=WORKER_GRID
+            attn.program_config, _, attn.ccl_offset = sdpa_setup(  # sdpa_compute kept (low precision may set it)
+                self.layout.mesh_device, q_chunk=SPARSE_BLOCK, k_chunk=k_chunk, reserve="column", worker=grid
             )
-        self.k_chunk = k_chunk
+        self.k_chunk, self._grid = k_chunk, grid
 
     def _groups(self) -> list[tuple[str, Module]]:
         groups = [("pre_adapter.", self.pre_adapter), ("post_adapter.", self.post_adapter)]
@@ -297,11 +522,19 @@ class Magi2RefinerTransformer(Module):
         x = torch.zeros(seq.n, self.pre_adapter.channels[2])
         x[seq.n_video :, : text_feat.shape[-1]] = text_feat.float()
         out = self.pre_adapter.text_embedder(seq.to_device(x), dtype=ttnn.float32)
-        return ttnn.multiply(out, seq.masks[2])
+        rows = ttnn.multiply(out, seq.masks[2])
+        if not hasattr(seq, "_text_feat"):
+            seq._text_feat = {}
+        seq._text_feat[id(rows)] = text_feat  # a45 row-split layout: its text rows are made from the features
+        return rows
 
     def forward(self, seq: RefinerSequence, text_rows: ttnn.Tensor, video_tokens: torch.Tensor) -> torch.Tensor:
         """video_tokens [T*H*W, 48] host fp32 in raster (t, h, w) order -> velocity [T*H*W, 48] fp32 on host."""
-        self._set_k_chunk(seq.k_chunk)
+        self._set_k_chunk(RF["kc"] or seq.k_chunk)
+        if RF["rows"]:
+            from .refiner_rows import model_forward_rows
+
+            return model_forward_rows(self, seq, text_rows, video_tokens, RF)
         nv = seq.n_video
         x = torch.zeros(seq.n, self.pre_adapter.channels[0])
         x[:nv, : video_tokens.shape[-1]] = video_tokens.float()[seq.video_order]

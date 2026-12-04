@@ -278,7 +278,11 @@ COLSPLIT = {"on": os.environ.get("MAGI2_COLSPLIT", "0") == "1",
             # finish): 0 never, 1 when 2 chunks still fill most cores (the CFG pass' rows), 2 always
             "direct": int(os.environ.get("MAGI2_COLSPLIT_DIRECT", "0")),
             # on in traced passes only (Magi2PreviewTransformer._block_traced), whatever "on" is
-            "traced": os.environ.get("MAGI2_COLSPLIT_TRACED", "0") == "1"}  # fmt: skip
+            "traced": os.environ.get("MAGI2_COLSPLIT_TRACED", "0") == "1",
+            # a46: on (whatever "on" says) for >= min_rows rows per device: at the 10 s clip (14,496 rows) the
+            # column split saves the mHC bytes (job 254109: CFG step 2.991 -> 2.843 s, PCC 0.9995); at the 1 s test
+            # size its collectives cost more (a27 / a31). MAGI2_COLSPLIT_ROWS=0: off.
+            "min_rows": int(os.environ.get("MAGI2_COLSPLIT_ROWS", "4096"))}  # fmt: skip
 COLSPLIT_DEFAULTS = dict(COLSPLIT)
 ROPE_DIMS = 96
 MM_LAYERS = (0, 1, 38, 39)
@@ -2560,7 +2564,8 @@ class PreviewBlock(Module):
 
     def forward(self, s, rope, masks, logical_n):
         layers = list(self.layers)
-        if COLSPLIT["on"] and layers and all(layer.colsplit_ok() for layer in layers):
+        big = 0 < COLSPLIT.get("min_rows", 0) <= s.padded_shape[-2]
+        if (COLSPLIT["on"] or big) and layers and all(layer.colsplit_ok() for layer in layers):
             lay = layers[0].layout
             try:
                 x = lay.cols_local(s, MHC_STREAMS)
@@ -2569,6 +2574,7 @@ class PreviewBlock(Module):
                 return lay.cols_full(x, MHC_STREAMS)
             except Exception as e:  # noqa: BLE001 - any rejection: the replicated residual from then on (rerun)
                 COLSPLIT["on"] = False
+                COLSPLIT["min_rows"] = 0
                 lay.rs_only = False
                 for layer in layers:
                     layer._stats = None
@@ -2648,6 +2654,9 @@ class PreviewSequencePair:
         self.segments = [(0, r0, first.n), (r0, r0 + r1, second.n)]
         cat = lambda a, b: ttnn.concat([a, b], dim=2)  # noqa: E731  (per device: its rows of each)
         self.masks = ModalityMasks(cat(a, b) for a, b in zip(first.masks, second.masks))
+        t0, t1 = getattr(first.masks, "tail", None), getattr(second.masks, "tail", None)
+        if t0 and t1:  # a46 (MODSPLIT): each sequence's tail row-tiles, the second's after the first's rows
+            self.masks.tail = [t0[0], (r0 // 32 + t1[0][0], r0 // 32 + t1[0][1])]
         if getattr(first.masks, "onehot", None) is not None and getattr(second.masks, "onehot", None) is not None:
             self.masks.onehot = cat(first.masks.onehot, second.masks.onehot)
         if getattr(first.masks, "bf16", None) is not None and getattr(second.masks, "bf16", None) is not None:

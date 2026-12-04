@@ -89,6 +89,10 @@ _NARROW_L1 = 640 << 10  # CB budget per core of a narrow config
 # configs). Lossless path only (bf16 weights). Opt-in (MAGI2_MMRS=1): with the expert kernel it is slower untraced
 # (0.555 -> 0.604 s per CFG pass) and only ~7 ms faster traced (job 251288); tests at the bars with it on.
 MMRS = {"on": os.environ.get("MAGI2_MMRS", "0") == "1"}
+# a46: multi-modality linears with the video weight on every row and the K-concatenated matmul only on the tail
+# row-tiles that hold audio / text rows (MagiLinear._modsplit), for >= min_rows rows. MAGI2_MODSPLIT=1 (opt-in until
+# measured).
+MODSPLIT = {"on": os.environ.get("MAGI2_MODSPLIT", "1") != "0", "min_rows": 4096}
 # The all-gathers of the TP all-reduce and of the MoE rows with tt_dit's row-count hyperparameters (more workers per
 # link, chunked syncs) instead of the op defaults: no gain (job 251199) with the old reduce-scatter; with
 # ttnn.reduce_scatter (CCL_OPS rs) on by default (a38): TP all-reduce 235 -> 218 us traced at 1888 rows (shared host),
@@ -194,11 +198,69 @@ def _wide_config(x: ttnn.Tensor, w: ttnn.Tensor, dtype):
     )  # fmt: skip
 
 
+# a46: blockings for the full-size row counts (>= MM_BIG["min_rows"] rows per device, e.g. 14,496 at the 10 s clip),
+# where the "wide" config's per-core output no longer fits L1 and ttnn's auto config ran (27-60 % of peak). Per
+# (K tiles, N tiles, in dtype, out dtype) from the full-size sweep (test_a46_full.py::test_mm_sweep_full, job ids in
+# the entries): ("mm", grid x, grid y, M block, K block, N block, subblock h, subblock w) = minimal_matmul, or
+# ("mc2d", out_block_h, in0_block_w) = the 2D multicast with output blocks. Same fidelity / fp32 accumulation; the K
+# blocking (accumulation order) may differ. MAGI2_MM_BIG=0: off.
+MM_BIG = {"on": os.environ.get("MAGI2_MM_BIG", "1") != "0", "min_rows": 4096}
+_BF = ("DataType.BFLOAT16",) * 3
+MM_BIG_CFG: dict[tuple, tuple] = {  # job 254109 (b04u08, 160 W): ms current -> chosen, 14,496 rows
+    (288, 128, *_BF): ("mm", 12, 10, 8, 8, 8, 2, 2),  # dense up_gate K-concat 22.2 -> 8.0
+    (96, 128, *_BF): ("mm", 12, 10, 8, 8, 8, 2, 2),  # dense up_gate, video rows (MODSPLIT): not swept
+    (288, 1, *_BF): ("mm", 12, 10, 8, 8, 1, 1, 1),  # dense linear_g K-concat 1.20 -> 0.92
+    (96, 1, *_BF): ("mm", 12, 10, 16, 8, 1, 4, 1),  # linear_g 0.44 -> 0.38
+    (96, 72, *_BF): ("mm", 12, 10, 8, 8, 8, 2, 2),  # MoE-layer qkv 1.76 -> 1.70
+    (72, 96, *_BF): ("mm", 12, 10, 8, 8, 8, 2, 2),  # dense proj K-concat 1.83 -> 1.72
+    (192, 96, *_BF): ("mm", 12, 10, 8, 8, 8, 2, 2),  # dense down K-concat 4.20 -> 3.98
+    (96, 24, *_BF): ("mm", 12, 10, 16, 8, 4, 1, 4),  # MoE split 0.98 -> 0.69
+    (96, 20, *_BF): ("mm", 12, 10, 8, 8, 8, 2, 2),  # shared fc1 0.95 -> 0.50
+    (288, 20, *_BF): ("mm", 12, 10, 8, 8, 8, 2, 2),  # modality fc1 K-concat 2.60 -> 1.23
+    (64, 96, *_BF): ("mm", 12, 10, 8, 8, 8, 2, 2),  # MoE output K-concat 1.76 -> 1.63
+    (384, 2, *(("DataType.FLOAT32",) * 3)): ("mm", 12, 10, 8, 8, 2, 2, 2),  # post-adapter fp32 2.99 -> 2.30
+}
+
+
+def _big_matmul(x: ttnn.Tensor, w: ttnn.Tensor, compute, dtype):
+    xs, ws = list(x.padded_shape), list(w.padded_shape)
+    if any(d != 1 for d in xs[:-2]) or xs[-2] < MM_BIG["min_rows"]:
+        return None
+    k, n, m = xs[-1] // TILE, ws[-1] // TILE, xs[-2] // TILE
+    cfg = MM_BIG_CFG.get((k, n, str(x.dtype), str(w.dtype), str(dtype)))
+    if cfg is None:
+        return None
+    if cfg[0] == "mm":
+        _, gx, gy, mb, kb, nb, sh, sw = cfg
+        mc = ttnn.MinimalMatmulConfig(M_block_size=mb, K_block_size=kb, N_block_size=nb, subblock_h=sh, subblock_w=sw,
+                                      compute_with_storage_grid_size=ttnn.CoreCoord(gx, gy))  # fmt: skip
+        return ttnn.experimental.minimal_matmul(input_tensor=x, weight_tensor=w, config=mc, compute_kernel_config=compute,
+                                                dtype=dtype)  # fmt: skip
+    _, obh, kb = cfg
+    g = x.device().compute_with_storage_grid_size()
+    pm, pn = -(-m // g.y), -(-n // g.x)
+    sw = next(s for s in (4, 2, 1) if pn % s == 0)
+    pc = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+        compute_with_storage_grid_size=ttnn.CoreCoord(g.x, g.y), in0_block_w=kb, out_subblock_h=1, out_subblock_w=sw,
+        out_block_h=obh, out_block_w=pn, per_core_M=pm, per_core_N=pn, transpose_mcast=False, fused_activation=None)  # fmt: skip
+    return ttnn.matmul(x, w, program_config=pc, dtype=dtype, compute_kernel_config=compute)
+
+
 def matmul(x: ttnn.Tensor, w: ttnn.Tensor, *, compute, dtype, bias: ttnn.Tensor | None = None) -> ttnn.Tensor:
     """x @ w (+ bias) with the `MM` blockings where they apply, else ttnn's auto config (same math either way)."""
     xs, ws = list(x.padded_shape), list(w.padded_shape)
     n_t = ws[-1] // TILE
     w_flat = all(d == 1 for d in ws[:-2])
+    if MM_BIG["on"] and MM_BIG_CFG and bias is None and w_flat and x.layout == ttnn.TILE_LAYOUT:
+        key = ("big", tuple(xs), tuple(ws), x.dtype, w.dtype, dtype)
+        if key not in _MM_BAD:
+            try:
+                y = _big_matmul(x, w, compute, dtype)
+                if y is not None:
+                    return y
+            except Exception as e:  # noqa: BLE001 - any rejection: the other configs for this shape from then on
+                _MM_BAD.add(key)
+                logger.warning(f"big matmul config rejected for {key}: {e}")
     # bf8 weights (low-precision configuration only) take the MM blockings with MM_BF8 (MAGI2_LP_MM, default on since
     # 252564: one-step PCC vs lossless as without; the 0.983 cond audio of 250192 came from a noisy lossless reference)
     if (bias is None and w_flat and (w.dtype != ttnn.bfloat8_b or MM_BF8["on"]) and x.layout == ttnn.TILE_LAYOUT
@@ -370,6 +432,7 @@ class ModalityMasks(list):
 
     onehot: ttnn.Tensor | None = None
     bf16: list[ttnn.Tensor] | None = None  # the same masks in bf16 (MagiLinear's K-concatenated inputs)
+    tail: list[tuple[int, int]] | None = None  # a46: row-tile ranges with modality != 0 rows on some device
 
 
 def modality_masks(modality_of_row: torch.Tensor, layout: MeshLayout, num_modality: int = 3,
@@ -379,6 +442,13 @@ def modality_masks(modality_of_row: torch.Tensor, layout: MeshLayout, num_modali
     (`ModalityMasks.bf16`), which switch on the fused multi-modality norms and linears."""
     host = [(modality_of_row == m).float().view(1, 1, -1, 1) for m in range(num_modality)]
     masks = ModalityMasks(layout.rows(h, dtype=ttnn.float32) for h in host)
+    # a46: local row-tiles [a, b) that hold a row of modality != 0 (or padding) on some SP device (MODSPLIT)
+    sp = getattr(layout, "sp", 1)
+    if modality_of_row.shape[0] % (sp * TILE) == 0:
+        local = modality_of_row.shape[0] // sp
+        other = (modality_of_row.view(sp, local) != 0).any(dim=0).nonzero()
+        if len(other):
+            masks.tail = [(int(other.min()) // TILE, local // TILE)]
     if not extras:
         return masks
     masks.bf16 = [layout.rows(h, dtype=ttnn.bfloat16) for h in host]
@@ -719,6 +789,43 @@ class MagiLinear(Module):
         assert self.num_modality == 1, "operands: several modalities need the K-concatenated layout"
         return x, self.weight.data
 
+    def _w0(self) -> ttnn.Tensor:
+        """The modality-0 (video) block of the weight, [in, n] per device (a copy, made once)."""
+        w = self.weight.data
+        hit = getattr(self, "_w0c", None)
+        if hit is None or hit[0] is not w:
+            n = w.shape[-1] // self.num_modality
+            hit = self._w0c = (w, ttnn.slice(w, [0, 0], [w.shape[0], n]))
+        return hit[1]
+
+    def _modsplit(self, x: ttnn.Tensor, masks, dtype) -> ttnn.Tensor:
+        """a46 (MODSPLIT): y = x @ W_video on every row, then the tail row-tiles (`masks.tail`: the local row-tile
+        ranges holding audio / text rows on some device, at the end of each sequence's rows) again by the K-concat
+        matmul and written over y's rows in place. Video rows: the same products, another K blocking."""
+        from .eltwise_kernel import mask_kcat, patch_rows
+
+        tail = masks.tail
+        assert 1 <= len(tail) <= 2
+        y = matmul(x, self._w0(), compute=self.compute, dtype=dtype)
+        cache = masks.__dict__.setdefault("_tail_masks", {})
+        key = (tuple(tail), self.num_modality)
+        if key not in cache:
+            ms = [ttnn.concat([ttnn.slice(m, [0, 0, a * TILE, 0], [1, 1, b * TILE, m.shape[-1]]) for a, b in tail], dim=2)
+                  if len(tail) > 1 else ttnn.slice(m, [0, 0, tail[0][0] * TILE, 0], [1, 1, tail[0][1] * TILE, m.shape[-1]])
+                  for m in list(masks)[: self.num_modality]]  # fmt: skip
+            cache[key] = ms
+        xs = [ttnn.slice(x, [0, 0, a * TILE, 0], [1, 1, b * TILE, x.shape[-1]]) for a, b in tail]
+        xt = ttnn.concat(xs, dim=2) if len(xs) > 1 else xs[0]
+        xc = mask_kcat(xt, cache[key])
+        yt = matmul(xc, self._kcat_weight(), compute=self.compute, dtype=dtype)
+        for t in (*xs, xt, xc) if len(xs) > 1 else (xt, xc):
+            ttnn.deallocate(t)
+        n0 = tail[0][1] - tail[0][0]
+        d1 = tail[1][0] if len(tail) > 1 else 0
+        patch_rows(y, yt, n0, tail[0][0], d1)
+        ttnn.deallocate(yt)
+        return y
+
     def forward(self, x: ttnn.Tensor, masks: list[ttnn.Tensor] | None = None, *, dtype=ttnn.bfloat16,
                 weight: ttnn.Tensor | None = None) -> ttnn.Tensor:  # fmt: skip
         """x [1, 1, R, in(_local)] -> [1, 1, R, local_out]. With several modalities each row keeps its own (fp32).
@@ -726,6 +833,13 @@ class MagiLinear(Module):
         uses_kcat: y = [m_0 x | m_1 x | m_2 x] @ [W_0; W_1; W_2] with the bf16 row masks m: each row's sum holds
         only its modality's products (the rest are exact zeros), rounded once to `dtype` as before."""
         if self.uses_kcat(masks):
+            if (MODSPLIT["on"] and weight is None and getattr(masks, "tail", None)
+                    and x.padded_shape[-2] >= MODSPLIT["min_rows"] and _eltwise_ok(x)):  # fmt: skip
+                try:
+                    return self._modsplit(x, masks, dtype)
+                except Exception as e:  # noqa: BLE001 - any rejection: the K-concat on every row from then on
+                    MODSPLIT["on"] = False
+                    logger.warning(f"modality split linear failed, K-concat on all rows: {type(e).__name__}: {e}")
             xc = None
             if _eltwise_ok(x) and len(masks) >= self.num_modality:
                 try:
@@ -736,12 +850,13 @@ class MagiLinear(Module):
                     _eltwise_failed("mask_kcat", e)
             if xc is None:
                 xc = ttnn.concat([ttnn.multiply(x, mb) for mb in masks.bf16], dim=-1)
-            y = matmul(xc, self._kcat_weight() if weight is None else weight, compute=self.compute, dtype=dtype)
+            y = matmul_rf(xc, self._kcat_weight() if weight is None else weight, compute=self.compute, dtype=dtype,
+                          minimal=_minimal_of(self))  # fmt: skip
             ttnn.deallocate(xc)
             return y
-        y = matmul(x, self.weight.data if weight is None else weight,
-                   bias=self.bias.data if self.bias is not None else None,
-                   compute=self.compute, dtype=dtype if self.num_modality == 1 else ttnn.float32)  # fmt: skip
+        y = matmul_rf(x, self.weight.data if weight is None else weight,
+                      bias=self.bias.data if self.bias is not None else None, minimal=_minimal_of(self),
+                      compute=self.compute, dtype=dtype if self.num_modality == 1 else ttnn.float32)  # fmt: skip
         if self.num_modality == 1:
             return y
         n = self.local_out
@@ -983,3 +1098,42 @@ def sdpa_auto_chunks(rows: int, heads: int, grid_x: int, grid_y: int, k_chunk: i
 
 def padded_len(n: int, sp: int) -> int:
     return math.ceil(n / (TILE * sp)) * TILE * sp
+
+
+def _minimal_matmul(x: ttnn.Tensor, w: ttnn.Tensor, *, compute, dtype) -> ttnn.Tensor | None:
+    """a45 (refiner, many rows per device): tt_dit's minimal_matmul with its blocking table / heuristic on the 11x10
+    Galaxy grid; same fidelity and fp32 accumulation (only the blocking changes). None where it does not apply."""
+    from ....utils.matmul import get_matmul_config, get_matmul_core_grid
+
+    xs, ws = list(x.padded_shape), list(w.padded_shape)
+    if any(d != 1 for d in xs[:-2]) or any(d != 1 for d in ws[:-2]) or ws[-1] // TILE <= 4:
+        return None
+    key = ("minimal", tuple(xs), tuple(ws), x.dtype, w.dtype, dtype)
+    if key in _MM_BAD:
+        return None
+    try:
+        grid = get_matmul_core_grid(x.device())
+        cfg = get_matmul_config(xs[-2], xs[-1], ws[-1], grid, use_heuristic=True)
+        return ttnn.experimental.minimal_matmul(input_tensor=x, weight_tensor=w, config=cfg,
+                                                compute_kernel_config=compute, dtype=dtype)  # fmt: skip
+    except Exception as e:  # noqa: BLE001 - any rejection: the other paths for this shape from then on
+        _MM_BAD.add(key)
+        logger.warning(f"minimal_matmul rejected for {key}: {type(e).__name__}: {e}")
+        return None
+
+
+def matmul_rf(x: ttnn.Tensor, w: ttnn.Tensor, *, compute, dtype, bias: ttnn.Tensor | None = None,
+              minimal: bool = False) -> ttnn.Tensor:  # fmt: skip
+    """`matmul`, with `minimal` (refiner only, a45) tt_dit's minimal_matmul first (`_minimal_matmul`)."""
+    if minimal and bias is None and x.layout == ttnn.TILE_LAYOUT and not x.memory_config().is_sharded():
+        y = _minimal_matmul(x, w, compute=compute, dtype=dtype)
+        if y is not None:
+            return y
+    return matmul(x, w, compute=compute, dtype=dtype, bias=bias)
+
+
+def _minimal_of(lin) -> bool:
+    """a45: `lin.mm_opts` ({"mm": bool}, set by the refiner on its linears) asks for minimal_matmul blockings; the
+    preview's linears have none."""
+    opts = getattr(lin, "mm_opts", None)
+    return bool(opts and opts.get("mm"))
