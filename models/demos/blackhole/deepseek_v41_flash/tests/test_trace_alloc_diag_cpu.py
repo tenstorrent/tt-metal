@@ -109,7 +109,7 @@ def test_exempt_store_registry_nogc(fake, capsys, monkeypatch):
     D, T, calls = fake
     monkeypatch.setenv("DSV41_TRACE_ALLOC_NOGC", "1")
     monkeypatch.setenv("DSV41_TRACE_ALLOC_EXEMPT", "store")
-    _registry(monkeypatch, {"MeshTraceId(149)": [{"uid": 102, "addr": 4096, "bytes": 1310720}]})
+    _registry(monkeypatch, {"7": [{"uid": 102, "addr": 4096, "bytes": 1310720}]})
     D.install()
     assert T.verify_before_replay(None, 7) is None
     out = capsys.readouterr().out
@@ -125,7 +125,7 @@ def test_exempt_all_or_no_uid(fake, capsys, monkeypatch):
     D, T, calls = fake
     monkeypatch.setenv("DSV41_TRACE_ALLOC_NOGC", "1")
     monkeypatch.setenv("DSV41_TRACE_ALLOC_EXEMPT", "store")
-    _registry(monkeypatch, {"MeshTraceId(149)": [{"uid": 101}, {"uid": 102}]})
+    _registry(monkeypatch, {"7": [{"uid": 101}, {"uid": 102}]})
     D.install()
     assert T.verify_before_replay(None, 7) is None
     out = capsys.readouterr().out
@@ -133,7 +133,7 @@ def test_exempt_all_or_no_uid(fake, capsys, monkeypatch):
         "TRACE-ALLOC-EXEMPT trace 7: 2 store rebuild-trace kept buffer(s)" in out
         and "TRACE-ALLOC-DIAG trace 7" not in out
     )
-    _registry(monkeypatch, {"MeshTraceId(149)": [{"addr": 4096, "bytes": 64}]})  # (no uid: nothing exempt, said once)
+    _registry(monkeypatch, {"7": [{"addr": 4096, "bytes": 64}]})  # (no uid: nothing exempt, said once)
     D._SEEN.clear()
     assert T.verify_before_replay(None, 7) is None
     out = capsys.readouterr().out
@@ -154,7 +154,7 @@ def test_exempt_default_path(fake, capsys, monkeypatch):
     """the default (gc + raise) path: the raised message's exempt buffer is dropped, the rest logged as before"""
     D, T, calls = fake
     monkeypatch.setenv("DSV41_TRACE_ALLOC_EXEMPT", "store")
-    _registry(monkeypatch, {"MeshTraceId(149)": [{"uid": 102}]})
+    _registry(monkeypatch, {"7": [{"uid": 102}]})
     D.install()
     T.verify_before_replay(None, 7)
     out = capsys.readouterr().out
@@ -165,3 +165,15 @@ def test_exempt_default_path(fake, capsys, monkeypatch):
         "x1 program_cache: GenericOpDeviceOperation program_kind=0" in out
         and "ttnn.allocate_tensor_on_device" not in out
     )
+
+
+def test_exempt_only_at_store_traces(fake, capsys, monkeypatch):
+    """store's rule: a registry buffer flagged at a trace that is NOT a store rebuild trace still counts"""
+    D, T, calls = fake
+    monkeypatch.setenv("DSV41_TRACE_ALLOC_NOGC", "1")
+    monkeypatch.setenv("DSV41_TRACE_ALLOC_EXEMPT", "store")
+    _registry(monkeypatch, {"MeshTraceId(149)": [{"uid": 102}]})  # (trace 7 is not a store trace)
+    D.install()
+    assert T.verify_before_replay(None, 7) is None
+    out = capsys.readouterr().out
+    assert "TRACE-ALLOC-EXEMPT" not in out and "TRACE-ALLOC-DIAG trace 7: 2 buffers alive before replay" in out

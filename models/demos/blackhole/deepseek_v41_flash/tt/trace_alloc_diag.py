@@ -27,7 +27,8 @@ _EXEMPT_SAID = [False]
 
 
 def store_kept_uids():
-    """-> the buffer ids of store's rebuild-trace kept buffers (p_views.rebuild_trace_kept(): {trace: [entry with "uid", ...]}); empty without it"""
+    """-> (the buffer ids of store's rebuild-trace kept buffers, the store traces' keys) from p_views.rebuild_trace_kept() ({"MeshTraceId(N)": [entry with
+    "uid", ...]}, live store rebuild traces only); empty without it"""
     try:
         from models.demos.blackhole.deepseek_v41_flash.tt import p_views
 
@@ -44,11 +45,15 @@ def store_kept_uids():
     if n and not uids and not _EXEMPT_SAID[0]:
         _EXEMPT_SAID[0] = True
         print(f"TRACE-ALLOC-EXEMPT: store's registry has {n} entries but no 'uid': nothing is exempt", flush=True)
-    return uids
+    return uids, {str(k) for k in (reg or {})}
 
 
-def _exempt(trace_id, ids, uids):
-    """log the exempt ids once per (trace, set); -> the ids that still count"""
+def _exempt(trace_id, ids, reg):
+    """(store 12-04: a block is exempt iff the trace it is flagged at is a store rebuild trace in the registry AND its buffer is a registry entry)
+    log the exempt ids once per (trace, set); -> the ids that still count"""
+    uids, traces = reg
+    if str(trace_id) not in traces:
+        return list(ids)
     ex = tuple(sorted(int(b) for b in ids if int(b) in uids))
     if ex:
         k = ("exempt", trace_id if isinstance(trace_id, int) else str(trace_id), ex)
@@ -58,7 +63,7 @@ def _exempt(trace_id, ids, uids):
                 f"TRACE-ALLOC-EXEMPT trace {trace_id}: {len(ex)} store rebuild-trace kept buffer(s) (registry), not counted",
                 flush=True,
             )
-    return [b for b in ids if int(b) not in uids]
+    return [b for b in ids if int(b) not in ex]
 
 
 def install():
@@ -119,11 +124,12 @@ def install():
             if "still alive before trace replay" not in msg:
                 raise
             ids = tuple(sorted(re.findall(r"^Buffer (\d+)", msg, re.M)))
-            uids = store_kept_uids() if exempt else set()
-            if uids:
-                ids = tuple(sorted(str(b) for b in _exempt(trace_id, [int(b) for b in ids], uids)))
-                if not ids:
-                    return None
+            reg = store_kept_uids() if exempt else (set(), set())
+            n0 = len(ids)
+            ids = tuple(sorted(str(b) for b in _exempt(trace_id, [int(b) for b in ids], reg)))
+            uids = set(reg[0]) if len(ids) < n0 else set()  # (only this trace's exempt buffers are skipped below)
+            if not ids:
+                return None
             key = (trace_id if isinstance(trace_id, int) else id(trace_id), ids)
             if key in _SEEN:
                 return None
