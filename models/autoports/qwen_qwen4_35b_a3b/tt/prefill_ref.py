@@ -24,3 +24,16 @@ def model():
     from models.autoports.qwen_qwen4_35b_a3b.reference import model as M
 
     return M
+
+
+def stats(a, b):
+    """pcc, relative error, gain = <a, b> / <b, b> of device a vs reference b (finite entries)"""
+    import torch
+
+    a, b = a.double().flatten(), b.double().flatten()
+    m = torch.isfinite(a) & torch.isfinite(b)
+    a, b = a[m], b[m]
+    pcc = torch.corrcoef(torch.stack([a, b]))[0, 1].item() if a.numel() > 1 else 1.0
+    rel = ((a - b).norm() / b.norm().clamp_min(1e-30)).item()
+    gain = ((a * b).sum() / (b * b).sum().clamp_min(1e-30)).item()
+    return dict(pcc=pcc, rel=rel, gain=gain)

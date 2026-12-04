@@ -23,20 +23,11 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 import ttnn  # noqa: E402
 from models.autoports.qwen_qwen4_35b_a3b.tt import prefill as PF  # noqa: E402
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh, open_mesh  # noqa: E402
+from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_ref import stats  # noqa: E402
 
 GOLD = "/home/ubuntu/bringup/ref/goldens/prefill_S4096"
 BARS = {"stream_out": 0.9999, "stream_mid": 0.9999, "attn_gr.x": 0.999, "mlp_gr.x": 0.999, "gdn.y": 0.999,
         "qsa.y": 0.999, "moe.y": 0.99}  # fmt: skip
-
-
-def stats(a, b):
-    a, b = a.double().flatten(), b.double().flatten()
-    m = torch.isfinite(a) & torch.isfinite(b)
-    a, b = a[m], b[m]
-    pcc = torch.corrcoef(torch.stack([a, b]))[0, 1].item() if a.numel() > 1 else 1.0
-    rel = ((a - b).norm() / b.norm().clamp_min(1e-30)).item()
-    gain = ((a * b).sum() / (b * b).sum().clamp_min(1e-30)).item()
-    return dict(pcc=pcc, rel=rel, gain=gain)
 
 
 def compare(L, rec, g, S, sub):
