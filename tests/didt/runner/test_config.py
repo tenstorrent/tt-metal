@@ -96,10 +96,11 @@ def test_install_is_weekly():
 def test_install_noc_integrity_steps():
     for config in (WEEKLY, CONFIGS / "install.json"):
         steps = load(config).steps
-        # last, so a NOC hang (slow dispatch, not swept here) cannot cost the DIDT screens their time
+        # first: a NOC fault stops its step within a minute, so the verdict comes before the Tensix workloads and a
+        # hang in those workloads (slow dispatch, not swept here) can no longer hide a NOC fault
         n = len(NOC_INTEGRITY_KEYS)
-        assert [s.key for s in steps[-n:]] == NOC_INTEGRITY_KEYS
-        for s in steps[-n:]:
+        assert [s.key for s in steps[:n]] == NOC_INTEGRITY_KEYS
+        for s in steps[:n]:
             src = NOC_INTEGRITY_CASES[s.key]
             assert s.ids == [f"tests/didt/test_noc_integrity.py::test_noc_integrity[blackhole-galaxy-{src}]"]
             assert (s.runner, s.check, s.env) == ("pytest", "nd_report", {"TT_METAL_SLOW_DISPATCH_MODE": "1"})
@@ -115,6 +116,7 @@ def test_weekly_steps_and_fallbacks():
     c = load(WEEKLY)
     keys = [s.key for s in c.steps]
     assert keys == [
+        *NOC_INTEGRITY_KEYS,  # first: a NOC fault reports within a minute, before the Tensix workloads
         "nd:minimal",
         "nd:ff1",
         "nd:lm-head",
@@ -123,20 +125,19 @@ def test_weekly_steps_and_fallbacks():
         "nd:sdxl-conv-vae-upsample-512",
         "nd:mcast-ack",
         "maxutil:all-devices",
-        *NOC_INTEGRITY_KEYS,
     ]
     for s in c.steps:
         if s.runner == "pytest" and s.key not in NOC_INTEGRITY_KEYS:
             assert ("galaxy" in s.ids[0] or "-all]" in s.ids[0]) and not s.pin_id and not s.chip_id
             assert [(f.name, f.kind) for f in s.fallbacks] == [("throttle", "env"), ("vf_sweep", "vf_sweep")]
-    throttle, sweep = c.steps[0].fallbacks
+    by_key = {s.key: s for s in c.steps}
+    throttle, sweep = by_key["nd:minimal"].fallbacks
     assert throttle.env == {"TT_MM_THROTTLE_PERF": "5"} and throttle.on == ("HANG",)
     assert sweep.freqs == (800, 1000, 1200, 1350) and sweep.margin and sweep.sweep_iterations is None
     assert (sweep.force, sweep.budget_s, sweep.timeout) == ("failing", 14400, None)
-    assert c.steps[3].env == {
+    assert by_key["nd:duty-cycle-bursty-5"].env == {
         "TT_MESH_GRAPH_DESC_PATH": "tt_metal/fabric/mesh_graph_descriptors/single_bh_galaxy_mesh_graph_descriptor.textproto"
     }
-    by_key = {s.key: s for s in c.steps}
     ack = by_key["nd:mcast-ack"]
     assert (ack.runner, ack.env, ack.timeout) == ("each_chip", {"MATMUL_ITERS": "10"}, 1800)
     (fb,) = ack.fallbacks
