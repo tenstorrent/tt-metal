@@ -71,6 +71,7 @@ def main():
         help="+ layer 1's attention GR read / write in the same program, "
         "gated by the PLE (add_gr_read wait=): x vs golden attn_gr.x, r vs golden stream_mid",
     )
+    p.add_argument("--both", action="store_true", help="each B standalone, then with the attention GR (one mesh open)")
     args = p.parse_args()
     ck = Checkpoint()
     gold = torch.load(f"{GOLD}/layer_01.pt")
@@ -94,7 +95,8 @@ def main():
         table = PS.PleTable(mesh)
         print(f"table upload: {[round(s, 1) for s in table.upload_s]} s per slot, total {time.time() - t0:.0f} s",
               flush=True)  # fmt: skip
-        for B in args.B:
+        cases = [(B, g) for B in args.B for g in ([False, True] if args.both else [args.gr])]
+        for B, with_gr in cases:
             b = MkBuilder(mesh, batch=B, probe=True)
             lanes = [tuple(l) for l in DEFAULT_LANES]
             workers = worker_cores(b, [PRODUCER] + lanes)
@@ -102,8 +104,8 @@ def main():
             state = HS.DecodeState(mesh)
             pl = PS.add_ple(b, table, state, PRODUCER, workers[args.nw : args.nw + args.ncores], workers[: args.nw],
                             stream, w, wdtype=args.wdtype, glue=args.glue)  # fmt: skip
-            pl.sub = int(not args.gr)  # glue sub-step marks (slots 20-22; the GR stages use 24-31)
-            if args.gr:
+            pl.sub = int(not with_gr)  # glue sub-step marks (slots 20-22; the GR stages use 24-31)
+            if with_gr:
                 ybuf = b.l1_sharded(stream.cores, [1, 64 * 16 * B], "u32")
                 wg = GrWeights.from_checkpoint(ck, "layers.1.attn_hyper_connection.")
                 rd = add_gr_read(b, "attn", stream, wg, wait=(pl.done_key, pl.done_target))
@@ -117,7 +119,7 @@ def main():
                 state.set(rows)
                 r_in = gold["stream_in"][t]
                 stream.set(r_in.expand(B, -1))
-                if args.gr:
+                if with_gr:
                     set_y(mesh, ybuf, gold["gdn.y"][t].expand(B, -1), stream.lay.NG)
                 prog.run()
                 ttnn.synchronize_device(mesh)
@@ -131,7 +133,7 @@ def main():
                     if not torch.equal(e, gold["ple.emb"][t].expand(B, -1)):
                         print(f"  FAIL t{t} chip {c} emb: max|err| {float((e - gold['ple.emb'][t]).abs().max())}")
                         ok = False
-                if args.gr:
+                if with_gr:
                     xd, _ = x_landed(b, B)
                     px = min(pcc(xd[u], gold["attn_gr.x"][t]) for u in range(B))
                     mids = [stream.get(c) for c in range(4)]
