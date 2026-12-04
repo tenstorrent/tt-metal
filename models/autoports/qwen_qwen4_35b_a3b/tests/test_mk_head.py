@@ -1,0 +1,246 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""The decode head as ONE fused program per chip (tt/mk/head_stage.py): final mixer -> LM head (vocab-split, bf8) ->
+per-chip top-32 -> candidate exchange (fabric) -> sampling -> next-step input (state row, r <- embed[token] x 4).
+vs the fp32 goldens (decode_P200_T8 final.pt; input r = layer_39 stream_out of decode step t, user u <- step u % 8):
+  logits: pcc / top-1 / top-32 overlap vs the golden logits; candidates == top-32 of the device's own logits per chip,
+  bitwise equal on all chips; T = 0: token == argmax of the device logits on every chip; state update; r == embedding.
+  --stat N: T = 1, top_k 20, top_p 0.95, N launches x B users with distinct seeds on one fixed input: empirical
+  distribution vs the rule applied to the device logits in float64 (chi-square), determinism (same seed -> same token),
+  batch invariance (B = 1 vs user 0 of the batch).
+  tools/devjob.sh head 1800 python models/autoports/qwen_qwen4_35b_a3b/tests/test_mk_head.py --B 1 8 --stat 200
+"""
+
+import argparse
+import math
+import sys
+import time
+
+import torch
+
+import ttnn
+from models.autoports.qwen_qwen4_35b_a3b.reference.weights import Checkpoint
+from models.autoports.qwen_qwen4_35b_a3b.tests.test_mk_gr import worker_cores
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk import head_stage as HS
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import MkBuilder
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.far_stage import DEFAULT_LANES
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gr_stage import GrStream, GrWeights
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh, open_mesh
+
+GOLD = "/home/ubuntu/bringup/ref/goldens/decode_P200_T8"
+PRODUCER = (4, 4)
+AICLK = 1350.0
+
+
+def pcc(a, b):
+    a, b = a.double().flatten(), b.double().flatten()
+    a, b = a - a.mean(), b - b.mean()
+    return float((a @ b) / (a.norm() * b.norm()))
+
+
+def stage_times(prog):
+    """per stage: end (max over chips / cores of its marks) in µs from the earliest kernel start (words 96 / 97)"""
+    ms = prog.marks()
+    t0 = None
+    for m in ms.values():
+        for v in m.values():
+            for w in (96, 97):
+                if int(v[w]) > 0:
+                    t0 = int(v[w]) if t0 is None else min(t0, int(v[w]))
+    out = []
+    for s in prog.b.stages:
+        ends = [int(v[o + s.index]) for m in ms.values() for v in m.values() for o in (0, 32, 64)
+                if int(v[o + s.index]) > 0]  # fmt: skip
+        if ends:
+            out.append((s.name, ((max(ends) - t0) & 0xFFFFFFFF) / AICLK))
+    return out
+
+
+def build(mesh, B, ck, emb_t, lm, mixer, wdtype):
+    b = MkBuilder(mesh, batch=B, probe=True)
+    lanes = [tuple(l) for l in DEFAULT_LANES]
+    workers = worker_cores(b, [PRODUCER] + lanes)
+    stream = GrStream(mesh, B, workers[:16])
+    state = HS.DecodeState(mesh)
+    hd = HS.add_head(b, stream, mixer, lm, PRODUCER, workers[16:], state, emb_t, wdtype=wdtype)
+    t = time.time()
+    prog = b.build()
+    print(f"B={B}: {len(workers) - 16} hd cores, M={hd.m}, build {time.time() - t:.1f}s, ring {getattr(b, 'ring_fit', None)}",
+          flush=True)  # fmt: skip
+    return prog, hd, stream, state
+
+
+def check_greedy(prog, hd, stream, state, B, gold, l39, embed):
+    ok = True
+    steps = [u % 8 for u in range(B)]
+    r = torch.stack([l39[t] for t in steps])
+    ids = gold["token_ids"]
+    rows = HS.DecodeState.rows([ids[200 + t] for t in steps], [200 + t for t in steps],
+                               [(ids[198 + t], ids[199 + t]) for t in steps], [1234 + u for u in range(B)],
+                               [0.0] * B, [32] * B, [1.0] * B)  # fmt: skip
+    stream.set(r)
+    state.set(rows)
+    prog.run()
+    ttnn.synchronize_device(hd.stream.mesh)
+    logits = torch.cat([HS.read_logits(hd, B, c) for c in range(HS.NCHIP)], 1)  # [B, VOCAB]
+    for u in range(B):
+        t = steps[u]
+        g = gold["logits"][t + 1]
+        d = logits[u]
+        top_g = set(torch.topk(g, 32).indices.tolist())
+        top_d = set(torch.topk(d, 32).indices.tolist())
+        print(f"  u{u} step {t}: logits pcc {pcc(d, g):.6f} max|err| {float((d - g).abs().max()):.4f} top1 dev "
+              f"{int(d.argmax())} gold {int(g.argmax())} next_token {int(gold['next_token'][t])} top32 overlap "
+              f"{len(top_g & top_d)}/32", flush=True)  # fmt: skip
+        if pcc(d, g) < 0.999:
+            ok = False
+    # candidates: per chip == the top-32 of the chip's own logits slice; identical on every chip
+    keys0, ids0 = HS.read_candidates(hd, B, 0)
+    for c in range(1, HS.NCHIP):
+        k, i = HS.read_candidates(hd, B, c)
+        if not (torch.equal(k, keys0) and torch.equal(i, ids0)):
+            print(f"  FAIL candidates differ between chip 0 and chip {c}")
+            ok = False
+    for u in range(B):
+        for c in range(HS.NCHIP):
+            sl = logits[u, c * HS.VCHIP : (c + 1) * HS.VCHIP]
+            ref = set((torch.topk(sl, 32).indices + c * HS.VCHIP).tolist())
+            got = set(ids0[u, c].tolist())
+            vals = HS.f32_of_bits(HS.bits_of(keys0[u, c]))
+            vref = logits[u, ids0[u, c]]
+            if got != ref or not torch.equal(vals, vref):
+                print(f"  FAIL u{u} chip {c}: candidates vs own logits top-32: {len(got & ref)}/32, values equal "
+                      f"{torch.equal(vals, vref)}")  # fmt: skip
+                ok = False
+    # sampled tokens / state / r on every chip
+    for c in range(HS.NCHIP):
+        st = state.get(c)
+        rr = stream.get(c)
+        for u in range(B):
+            t = steps[u]
+            tok = int(st[u, HS.S_LAST])
+            am = int(logits[u].argmax())
+            exp_state = [tok, 201 + t, int(ids[199 + t]), int(ids[200 + t])]
+            got_state = [int(st[u, HS.S_TOK]), int(st[u, HS.S_POS]), int(st[u, HS.S_CTX0]), int(st[u, HS.S_CTX1])]
+            er = embed[tok].to(torch.bfloat16).float().repeat(4)
+            if tok != am or got_state != exp_state or not torch.equal(rr[u], er):
+                print(f"  FAIL chip {c} u{u}: token {tok} argmax {am}; state {got_state} vs {exp_state}; r == embed "
+                      f"{torch.equal(rr[u], er)}")  # fmt: skip
+                ok = False
+    toks = [int(v) for v in state.get(0)[:B, HS.S_LAST]]
+    print(f"  T=0 tokens {toks}; golden argmax {[int(gold['logits'][t + 1].argmax()) for t in steps]}", flush=True)
+    return ok, logits
+
+
+def run_seeds(prog, stream, state, B, r0, base_rows, seeds, mesh):
+    rows = base_rows.clone()
+    for u in range(B):
+        sd = int(seeds[u])
+        rows[u, HS.S_SEED_LO], rows[u, HS.S_SEED_HI] = sd & 0xFFFFFFFF, sd >> 32
+    stream.set(r0.expand(B, -1))
+    state.set(rows)
+    prog.run()
+    return [int(v) for v in state.get(0)[:B, HS.S_LAST]], state
+
+
+def stat_rows(B, gold):
+    ids = gold["token_ids"]
+    return HS.DecodeState.rows([ids[200]] * B, [200] * B, [(ids[198], ids[199])] * B, [0] * B, [1.0] * B, [20] * B,
+                               [0.95] * B)  # fmt: skip
+
+
+def chi2_sf(x, k):
+    """upper tail of chi-square(k) (Wilson-Hilferty)"""
+    z = ((x / k) ** (1 / 3) - (1 - 2 / (9 * k))) / math.sqrt(2 / (9 * k))
+    return 0.5 * math.erfc(z / math.sqrt(2))
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--B", type=int, nargs="+", default=[1, 8])
+    p.add_argument("--stat", type=int, default=0, help="launches for the T=1 distribution check (at the largest B)")
+    p.add_argument("--wdtype", default="bf8")
+    p.add_argument("--reps", type=int, default=5)
+    args = p.parse_args()
+    ck = Checkpoint()
+    gold = torch.load(f"{GOLD}/final.pt")
+    l39 = torch.load(f"{GOLD}/layer_39.pt")["stream_out"]
+    mixer = GrWeights.from_checkpoint(ck, "hyper_connection_mixer.", inject=False)
+    lm = ck.get("lm_head.weight")
+    embed = ck.text("embed_tokens.weight")
+    # host check of the reference transcription
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gr_stage import gr_reference
+
+    _, _, x, _ = gr_reference(l39[:1], mixer)
+    print("host ref: logits pcc vs golden", pcc(x @ lm.T, gold["logits"][1]), flush=True)
+    mesh = open_mesh()
+    ok = True
+    seed_tok = {}
+    try:
+        emb_t = HS.embedding_tensor(mesh, embed)
+        for B in args.B:
+            prog, hd, stream, state = build(mesh, B, ck, emb_t, lm, mixer, args.wdtype)
+            g_ok, logits = check_greedy(prog, hd, stream, state, B, gold, l39, embed)
+            print(f"B={B} greedy checks: {'PASS' if g_ok else 'FAIL'}", flush=True)
+            ok &= g_ok
+            # stage times (the last of a few launches)
+            for _ in range(args.reps):
+                prog.run()
+            ttnn.synchronize_device(mesh)
+            print(f"B={B} stage ends (µs):", " ".join(f"{n} {t:.1f}" for n, t in stage_times(prog)), flush=True)
+            t0 = time.time()
+            for _ in range(20):
+                prog.run()
+            ttnn.synchronize_device(mesh)
+            print(f"B={B} host loop: {(time.time() - t0) / 20 * 1e6:.0f} µs/launch", flush=True)
+            # T = 1 sampling: fixed input (step 0), seeds
+            base = stat_rows(B, gold)
+            seeds = [(1 << 40) + 977 * u for u in range(B)]
+            toks, _ = run_seeds(prog, stream, state, B, l39[0:1], base, seeds, mesh)
+            toks2, _ = run_seeds(prog, stream, state, B, l39[0:1], base, seeds, mesh)
+            print(f"B={B} T=1 tokens {toks}; repeat equal {toks == toks2}", flush=True)
+            ok &= toks == toks2
+            seed_tok[B] = toks
+            if args.stat and B == max(args.B):
+                ref = HS.sample_probs(logits_fixed(prog, hd, stream, state, B, l39, base), 1.0, 20, 0.95)
+                cnt = torch.zeros(HS.VOCAB, dtype=torch.float64)
+                for n in range(args.stat):
+                    sd = [(n * B + u) * 2654435761 + 12345 for u in range(B)]
+                    tk, _ = run_seeds(prog, stream, state, B, l39[0:1], base, sd, mesh)
+                    for v in tk:
+                        cnt[v] += 1
+                N = cnt.sum()
+                support = ref > 0
+                outside = float(cnt[~support].sum())
+                e = ref[support] * N
+                chi = float(((cnt[support] - e) ** 2 / e).sum())
+                kdf = int(support.sum()) - 1
+                pval = chi2_sf(chi, kdf)
+                tv = float((cnt / N - ref).abs().sum() / 2)
+                print(f"B={B} T=1 top_k 20 top_p 0.95: {int(N)} samples over {int(support.sum())} tokens; outside "
+                      f"support {outside:.0f}; chi2 {chi:.1f} (df {kdf}) p {pval:.3f}; TV {tv:.4f}", flush=True)  # fmt: skip
+                top = torch.topk(ref, int(support.sum()))
+                print("   ref / emp:", " ".join(f"{int(i)}:{float(v):.3f}/{float(cnt[i] / N):.3f}"
+                                               for v, i in zip(top.values, top.indices)))  # fmt: skip
+                ok &= outside == 0 and pval > 1e-3
+            del prog, hd
+    finally:
+        close_mesh(mesh)
+    if len(seed_tok) > 1:
+        bs = sorted(seed_tok)
+        inv = all(seed_tok[b][0] == seed_tok[bs[0]][0] for b in bs)
+        print(f"batch invariance (user 0, same seed, T=1) over B {bs}: {inv}")
+        ok &= inv
+    print("ALL PASS" if ok else "SOME CHECKS FAILED")
+    sys.exit(0 if ok else 1)
+
+
+def logits_fixed(prog, hd, stream, state, B, l39, base):
+    stream.set(l39[0:1].expand(B, -1))
+    state.set(base)
+    prog.run()
+    return torch.cat([HS.read_logits(hd, B, c) for c in range(HS.NCHIP)], 1)[0]
+
+
+if __name__ == "__main__":
+    main()

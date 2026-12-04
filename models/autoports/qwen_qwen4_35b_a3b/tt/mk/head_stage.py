@@ -1,0 +1,280 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""Decode head as ONE fused program per chip (doc/MK_DESIGN.md "Decode head"; kernels/stages/head.hpp):
+
+  final mixer (GR read, no inject) -> x [B, 2048] -> LM head (vocab-split: chip c rows [62080 c, 62080 (c + 1)), bf8,
+  fp32 logits to the "hd" cores) -> per-core top-32 (2 RISCs x half the tiles) -> per-user merge (merge core u % M)
+  -> candidate exchange -> sampling (identical on every chip) -> next-step input: state row (token, position, n-gram
+  context) and r <- embed[token] repeated over the 4 branches (r = the GrStream the next layer-0 program reads).
+
+Candidate exchange = the fabric all-reduce stage used as an all-gather: chip c's merged candidates (per user 32 x
+(key 4 bytes, local id 2 bytes), each byte a bf16 integer 0..255) are the x [B, 512] of a FarMatvec whose weight on
+chip c is the placement matrix W_c[j, 512 c + j] = 1 (bf8: 0 / 1 exact, HiFi4: bf16 x exact), so chip c's partial
+holds its candidates in columns 512 c .. 512 c + 191 and zeros elsewhere; the all-reduce (fp32 sum of one value and
+three zeros, RNE to bf16) is exact and bitwise identical on every chip. Cost: a 1 MB matvec + one [B, 2048] all-reduce,
+no new fabric code.
+
+Decode state (DRAM [32, 16] u32 row-major, page = one user's row, replicated; the head program reads and writes it,
+the PLE stage reads TOK / CTX, attention reads POS): STATE_* below.
+Sampling (per user, depends only on the user's own row: batch-invariant): k = min(top_k, 32) (top_k 0 -> 32);
+temperature 0 (or negative) -> greedy (largest logit, ties -> lower id); else p_i ~ 2^((l_i - l_0) / T log2 e) in Q31
+fixed point (a 257-entry 2^-x table + linear interpolation, rel. err ~1e-5), top-p keeps the prefix whose preceding
+mass < top_p (vLLM / HF rule), u = 24-bit counter-based hash of (seed 64 bit, position): token = first i with cumulative
+mass > u * kept mass.
+"""
+
+from __future__ import annotations
+
+import struct
+
+import torch
+
+import ttnn
+
+from .builder import TILE, Call, Stage
+from .far_stage import ArOut, FabricAllReduceStage, FarMatvec
+from .gr_stage import GrWeights, _SplitOutMatvec, add_gr_read
+from .matvec import OutL1, XFeed
+
+VOCAB, VCHIP, NCHIP, H = 248320, 62080, 4, 2048
+KC = 32
+EOS = 248044
+STATE_WORDS = 16
+S_TOK, S_POS, S_CTX0, S_CTX1, S_SEED_LO, S_SEED_HI, S_TEMP, S_TOPK, S_TOPP, S_LAST, S_NKEEP, S_RNG = range(12)
+SCR_BYTES = 16384
+
+
+def f32_bits(x: float) -> int:
+    return struct.unpack("<I", struct.pack("<f", float(x)))[0]
+
+
+def key_of(bits: torch.Tensor) -> torch.Tensor:
+    """fp32 bit patterns (int64) -> order-preserving uint32 keys (as int64)"""
+    bits = bits & 0xFFFFFFFF
+    return torch.where(bits >= 0x80000000, (~bits) & 0xFFFFFFFF, bits | 0x80000000)
+
+
+def bits_of(key: torch.Tensor) -> torch.Tensor:
+    return torch.where(key >= 0x80000000, key ^ 0x80000000, (~key) & 0xFFFFFFFF)
+
+
+def f32_of_bits(bits: torch.Tensor) -> torch.Tensor:
+    b = bits.to(torch.int64)
+    b = torch.where(b >= 0x80000000, b - (1 << 32), b).to(torch.int32)
+    return b.view(torch.float32)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+class DecodeState:
+    """per-user decode state rows [32, STATE_WORDS] u32 in DRAM (replicated; every chip updates its copy identically)"""
+
+    def __init__(self, mesh):
+        self.mesh = mesh
+        self.t = ttnn.from_torch(torch.zeros(32, STATE_WORDS, dtype=torch.int32), dtype=ttnn.uint32,
+                                 layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                                 mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
+
+    @staticmethod
+    def rows(tok, pos, ctx, seed, temp, top_k, top_p) -> torch.Tensor:
+        """one row per user (lists / tensors of length B): tok = the input token of the next step, pos its position,
+        ctx = the 2 tokens before it (EOS-initialised), seed 64 bit"""
+        B = len(tok)
+        s = torch.zeros(32, STATE_WORDS, dtype=torch.int64)
+        for u in range(B):
+            s[u, S_TOK], s[u, S_POS] = int(tok[u]), int(pos[u])
+            s[u, S_CTX0], s[u, S_CTX1] = int(ctx[u][0]), int(ctx[u][1])
+            sd = int(seed[u]) & ((1 << 64) - 1)
+            s[u, S_SEED_LO], s[u, S_SEED_HI] = sd & 0xFFFFFFFF, sd >> 32
+            s[u, S_TEMP], s[u, S_TOPK], s[u, S_TOPP] = f32_bits(temp[u]), int(top_k[u]), f32_bits(top_p[u])
+        return s
+
+    def set(self, rows: torch.Tensor):
+        r = rows.to(torch.int64)
+        r = torch.where(r >= 0x80000000, r - (1 << 32), r).to(torch.int32)
+        h = ttnn.from_torch(r, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))  # fmt: skip
+        ttnn.copy_host_to_device_tensor(h, self.t)
+
+    def get(self, chip: int = 0) -> torch.Tensor:
+        return ttnn.to_torch(ttnn.get_device_tensors(self.t)[chip]).to(torch.int64) & 0xFFFFFFFF
+
+
+def embedding_tensor(mesh, embed: torch.Tensor):
+    """embed_tokens [VOCAB, 2048] -> bf16 row-major DRAM, page = one row (4 KB), replicated"""
+    return ttnn.from_torch(embed.to(torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
+                           memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+class _TopkMerge(Stage):
+    headers = ("stages/head.hpp",)
+
+    def __init__(self, hd):
+        self.hd, self.name = hd, "hd_topk"
+
+    def calls(self, b):
+        hd = self.hd
+        mxy = [v for c in hd.merge for v in b.noc_xy(c)]
+        rank = {c: i for i, c in enumerate(hd.cores)}
+        lb, ib, cb = hd.lbuf.buffer_address(), hd.inbox.buffer_address(), hd.cbuf.buffer_address()
+        px, py = b.noc_xy(hd.producer)
+
+        def rt_t(chip, core):
+            r = rank[core]
+            n0, n1 = hd.ranges[r]
+            return [r, n0, n1 - n0, lb, ib] + mxy
+
+        def rt_m(chip, core):
+            return [rank[core], ib, cb, px, py]
+
+        tc = dict(B=b.batch, TR=b.tr, NT=hd.nt, M=hd.m, LTB=b.tr * TILE * 4, L_SEM=hd.l_sem,
+                  L_TARGET=hd.l_out.targets[hd.cores[0]], IN_SEM=hd.in_sem, SCR=hd.scr)  # fmt: skip
+        mc = dict(B=b.batch, TR=b.tr, NT=hd.nt, M=hd.m, IN_SEM=hd.in_sem, C_SEM=hd.c_sem, SCR=hd.scr)
+        return [Call("hd", "br", "hd_topk", tc, rt=rt_t), Call("hd", "nc", "hd_topk", tc, rt=rt_t),
+                Call("hd", "br", "hd_merge", mc, rt=rt_m)]  # fmt: skip
+
+
+class _Sample(Stage):
+    headers = ("stages/head.hpp",)
+
+    def __init__(self, hd):
+        self.hd, self.name = hd, "hd_sample"
+
+    def tensors(self):
+        return [self.hd.state.t, self.hd.emb, self.hd.abuf]
+
+    def calls(self, b):
+        hd = self.hd
+        rank = {c: i for i, c in enumerate(hd.cores)}
+        rxy = [v for c in hd.stream.cores for v in b.noc_xy(c)]
+        st, emb = hd.state.t, hd.emb
+        args = [hd.abuf.buffer_address(), st.buffer_address(), emb.buffer_address(), hd.stream.r.buffer_address()]
+
+        def rt(chip, core):
+            return [rank[core]] + args + rxy
+
+        ct = list(ttnn.TensorAccessorArgs(st).get_compile_time_args()) + list(
+            ttnn.TensorAccessorArgs(emb).get_compile_time_args()
+        )
+        c = dict(B=b.batch, BROWS=hd.ar.geom.brows, M=hd.m, VCHIP=VCHIP, RES_SEM=hd.res_sem,
+                 RES_TARGET=hd.ar.out.targets[hd.merge[0]], SCR=hd.scr, NG=len(hd.stream.cores), T=4,
+                 EMB_PB=H * 2)  # fmt: skip
+        return [Call("hd", "nc", "hd_sample", c, rt=rt, ct=ct)]
+
+
+class Head:
+    """handle of the head stages in one program (built by add_head)"""
+
+
+def placement_weights() -> list:
+    """W_c [512, 2048]: column j of chip c's candidate row -> output column 512 c + j"""
+    out = []
+    for c in range(NCHIP):
+        w = torch.zeros(512, 2048)
+        w[torch.arange(512), 512 * c + torch.arange(512)] = 1.0
+        out.append(w)
+    return out
+
+
+def add_head(b, stream, mixer: GrWeights, lm_head: torch.Tensor, producer, cores, state: DecodeState, emb,
+             *, wdtype: str = "bf8", m: int | None = None, gr_wdtype: str = "bf16") -> Head:  # fmt: skip
+    """mixer -> LM head -> top-k -> exchange -> sample -> next input. cores: the "hd" cores (disjoint from the stream's
+    glue cores, the producer and the all-reduce lanes); lm_head: HF [VOCAB, 2048]"""
+    hd = Head()
+    hd.stream, hd.producer, hd.state, hd.emb = stream, tuple(producer), state, emb
+    hd.cores = [tuple(c) for c in cores]
+    hd.nt = len(hd.cores)
+    hd.m = m or min(b.batch, hd.nt, 16)
+    hd.merge = hd.cores[: hd.m]
+    tr = b.tr
+    hd.rd = add_gr_read(b, "mix", stream, mixer, producer, wdtype=gr_wdtype)
+    # LM head: chip c's vocab slice, output tiles split over the hd cores
+    nt_v = VCHIP // TILE
+    hd.ranges = [(r * nt_v // hd.nt, (r + 1) * nt_v // hd.nt) for r in range(hd.nt)]
+    wmax = max(n1 - n0 for n0, n1 in hd.ranges)
+    b.role("hd", hd.cores)
+    hd.lbuf = b.l1_sharded(hd.cores, [tr, wmax * TILE], "fp32", tile_rows=tr)
+    hd.l_out = OutL1(list(hd.cores), hd.lbuf, "hd_l")
+    ws = [lm_head[c * VCHIP : (c + 1) * VCHIP].float().T.contiguous() for c in range(NCHIP)]
+    hd.lm = b.add(_SplitOutMatvec("lm_head", ws, hd.rd.xfeed, wdtype=wdtype, out_dtype="fp32", out=hd.l_out,
+                                  ranges=hd.ranges))  # fmt: skip
+    del ws
+    hd.l_sem = b.sem("hd_l", hd.cores)
+    hd.in_sem = b.sem("hd_in", hd.cores)
+    hd.res_sem = b.sem("hd_res", hd.cores)
+    hd.scr = b.cb("hd_scr", hd.cores, "u32", 1, page_bytes=SCR_BYTES)
+    nu = -(-b.batch // hd.m)
+    hd.inbox = b.l1_sharded(hd.cores, [1, nu * hd.nt * 2 * 2 * KC], "u32")
+    hd.cbuf = b.l1_sharded([hd.producer], [tr, 512], "bf16", tile_rows=tr)
+    hd.c_sem = b.sem("hd_c", [hd.producer])
+    b.add(_TopkMerge(hd))
+    xc = b.add(XFeed("hd_cand", hd.producer, 512, buf=hd.cbuf, in_key="hd_c",
+                     in_target=b.sem_add("hd_c", hd.producer, hd.m)))  # fmt: skip
+    brows = b.batch if b.batch <= 16 else 32
+    vbytes = 2048 if brows >= 32 else 64 * brows
+    hd.abuf = b.l1_sharded(hd.cores, [1, 64 * vbytes // 4], "u32")
+    hd.ar = FabricAllReduceStage("hd_ar", ArOut(list(hd.merge), hd.abuf, "hd_res"))
+    hd.xchg = b.add(FarMatvec("hd_xchg", placement_weights(), xc, hd.ar, wdtype="bf8", fidelity="hifi4"))
+    b.add(hd.ar)
+    b.add(_Sample(hd))
+    return hd
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# host readback helpers
+def read_logits(hd, B: int, chip: int) -> torch.Tensor:
+    """chip's logits slice [B, VCHIP] from the hd cores' L1 buffers"""
+    t = ttnn.to_torch(ttnn.get_device_tensors(hd.lbuf)[chip]).float()  # [nt * TR, wmax * 32] tile layout undone
+    rows = t.shape[0] // hd.nt
+    out = torch.zeros(B, VCHIP)
+    for r, (n0, n1) in enumerate(hd.ranges):
+        out[:, n0 * TILE : n1 * TILE] = t[r * rows : r * rows + B, : (n1 - n0) * TILE]
+    return out
+
+
+def read_candidates(hd, B: int, chip: int = 0):
+    """decode the exchanged candidates on `chip`: keys [B, 4, 32] (int64), global ids [B, 4, 32]"""
+    w = ttnn.to_torch(ttnn.get_device_tensors(hd.abuf)[chip]).to(torch.int64) & 0xFFFFFFFF
+    raw = w[0].to(torch.int32).contiguous()
+    shard = raw.view(torch.int16).to(torch.int64) & 0xFFFF  # bf16 bits in the packed layout
+    brows = hd.ar.geom.brows
+    out = torch.zeros(B, 2048, dtype=torch.int64)
+    for n in range(64):
+        if brows <= 16:
+            v = shard[n * 32 * brows : (n + 1) * 32 * brows].reshape(2, brows, 16)
+            out[:, n * 32 : n * 32 + 16] = v[0, :B]
+            out[:, n * 32 + 16 : n * 32 + 32] = v[1, :B]
+        else:
+            v = shard[n * 1024 : (n + 1) * 1024].reshape(4, 16, 16)
+            full = torch.cat([torch.cat([v[0], v[1]], 1), torch.cat([v[2], v[3]], 1)], 0)
+            out[:, n * 32 : n * 32 + 32] = full[:B]
+    byte = bf16_to_byte(out)
+    keys = torch.zeros(B, NCHIP, KC, dtype=torch.int64)
+    ids = torch.zeros(B, NCHIP, KC, dtype=torch.int64)
+    for c in range(NCHIP):
+        e = byte[:, 512 * c : 512 * c + 6 * KC].reshape(B, KC, 6)
+        keys[:, c] = e[..., 0] | (e[..., 1] << 8) | (e[..., 2] << 16) | (e[..., 3] << 24)
+        ids[:, c] = c * VCHIP + (e[..., 4] | (e[..., 5] << 8))
+    return keys, ids
+
+
+def bf16_to_byte(b: torch.Tensor) -> torch.Tensor:
+    f = (b.to(torch.int32) << 16).view(torch.float32)
+    return f.round().to(torch.int64)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# reference sampler (the same rule in float64, for tests)
+def sample_probs(logits: torch.Tensor, temp: float, top_k: int, top_p: float) -> torch.Tensor:
+    """distribution over the vocabulary of the device rule: top_k (<= 32) -> softmax(l / T) -> top_p prefix"""
+    k = top_k if 0 < top_k <= KC else KC
+    v, i = torch.topk(logits.double(), k)
+    p = torch.softmax(v / temp, -1)
+    before = torch.cumsum(p, -1) - p
+    keep = before < top_p
+    keep[0] = True
+    p = torch.where(keep, p, torch.zeros_like(p))
+    p = p / p.sum()
+    out = torch.zeros(logits.shape[-1], dtype=torch.float64)
+    out[i] = p
+    return out

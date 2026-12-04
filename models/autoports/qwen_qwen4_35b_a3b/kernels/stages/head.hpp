@@ -1,0 +1,396 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// qmk stage "head" (tt/mk/head_stage.py; contract: doc/MK_DESIGN.md "Decode head"): per-chip top-k of the LM-head
+// logits, merge, the candidate exchange (an all-reduce used as an all-gather, see head_stage.py), sampling, and the
+// next step's input (embedding row -> residual stream r, decode state update). Data-movement RISCs only.
+//
+//   hd_topk   (BRISC + NCRISC of every "hd" core): the logits tiles [n0, n0 + ntiles) of this chip ([TR, 32] fp32,
+//             written by the LM-head matvec) -> per user the top-32 of this RISC's half of the tiles (sortable u32
+//             keys, ties -> lower vocab id) -> the user's merge core inbox slot, + 1 on its HD_IN semaphore
+//   hd_merge  (BRISC of merge core m): users u = m, m + M, ..: top-32 of the 2 * NT slots -> encoded as 6 byte-valued
+//             bf16 per candidate (key bytes 0-3, local id bytes 0-1: integers 0..255 are exact in bf16 and through
+//             the bf16 matvec / fp32 all-reduce) into row u of the candidate x buffer [TR, 512] on the producer, then
+//             + 1 on the producer's HD_C semaphore
+//   hd_sample (NCRISC of merge core m): after the exchange (the packed all-reduce result: 4 chips x 32 candidates
+//             per user, identical bits on every chip): per user top-k (k <= 32), temperature, top-p, a counter-based
+//             RNG (seed, position) -> token; state row update; embedding row (bf16 DRAM) -> fp32 into r (4 branches)
+#pragma once
+
+#include <cstdint>
+
+#if defined(COMPILE_FOR_BRISC) || defined(COMPILE_FOR_NCRISC)
+namespace hd {
+
+constexpr uint32_t KC = 32;  // candidates per list
+
+// decode state row (u32 words per user; tt/mk/head_stage.py STATE_* must match)
+constexpr uint32_t S_TOK = 0, S_POS = 1, S_CTX0 = 2, S_CTX1 = 3, S_SEED_LO = 4, S_SEED_HI = 5, S_TEMP = 6, S_TOPK = 7,
+                   S_TOPP = 8, S_LAST = 9, S_NKEEP = 10, S_RNG = 11, S_WORDS = 16;
+
+FORCE_INLINE uint32_t key_of(uint32_t bits) { return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u); }
+FORCE_INLINE uint32_t bits_of(uint32_t key) { return (key & 0x80000000u) ? (key ^ 0x80000000u) : ~key; }
+FORCE_INLINE bool better(uint32_t k, uint32_t i, uint32_t k2, uint32_t i2) { return k > k2 || (k == k2 && i < i2); }
+
+// a top-KC set (unsorted) in L1 scratch: key[KC] then id[KC]
+struct TopK {
+    volatile uint32_t* key;
+    volatile uint32_t* id;
+    uint32_t n, minv, mini, minid;
+    FORCE_INLINE void init(uint32_t scratch) {
+        key = reinterpret_cast<volatile uint32_t*>(scratch);
+        id = key + KC;
+        n = 0;
+        minv = 0;
+        mini = 0;
+        minid = 0;
+    }
+    FORCE_INLINE void refresh() {
+        uint32_t m = 0;
+        for (uint32_t j = 1; j < KC; ++j) {
+            if (better(key[m], id[m], key[j], id[j])) {
+                m = j;
+            }
+        }
+        mini = m;
+        minv = key[m];
+        minid = id[m];
+    }
+    FORCE_INLINE void push(uint32_t k, uint32_t i) {
+        if (n < KC) {
+            key[n] = k;
+            id[n] = i;
+            if (++n == KC) {
+                refresh();
+            }
+            return;
+        }
+        if (!better(k, i, minv, minid)) {
+            return;
+        }
+        key[mini] = k;
+        id[mini] = i;
+        refresh();
+    }
+};
+
+// bf16 bits <-> small integers 0..255 (exact)
+FORCE_INLINE uint32_t byte_to_bf16(uint32_t v) {
+    if (v == 0) {
+        return 0;
+    }
+    const uint32_t e = 31 - __builtin_clz(v);
+    return ((127 + e) << 7) | ((v << (7 - e)) & 0x7F);
+}
+FORCE_INLINE uint32_t bf16_to_byte(uint32_t b) {
+    b &= 0xFFFF;
+    if (b == 0) {
+        return 0;
+    }
+    const int32_t e = static_cast<int32_t>((b >> 7) & 0xFF) - 127;
+    const uint32_t m = (b & 0x7F) | 0x80;
+    return e >= 7 ? (m << (e - 7)) : (m >> (7 - e));
+}
+
+FORCE_INLINE uint32_t fmix32(uint32_t h) {
+    h ^= h >> 16;
+    h *= 0x85EBCA6Bu;
+    h ^= h >> 13;
+    h *= 0xC2B2AE35u;
+    h ^= h >> 16;
+    return h;
+}
+// counter-based uniform 24-bit draw of (seed, position): depends on nothing else (batch-invariant, reproducible)
+FORCE_INLINE uint32_t rng24(uint32_t seed_lo, uint32_t seed_hi, uint32_t pos) {
+    uint32_t h = fmix32(pos * 0x9E3779B9u + 0x7F4A7C15u);
+    h = fmix32(h ^ seed_hi ^ 0x632BE5ABu);
+    h = fmix32(h ^ seed_lo);
+    return h >> 8;
+}
+
+FORCE_INLINE float f_of(uint32_t b) { return __builtin_bit_cast(float, b); }
+FORCE_INLINE uint32_t b_of(float f) { return __builtin_bit_cast(uint32_t, f); }
+
+}  // namespace hd
+
+// ---------------------------------------------------------------------------------------------------------------------
+// C: B, TR, NT (hd cores), M (merge cores), LTB (logit tile bytes), L_SEM, L_TARGET, IN_SEM, SCR (scratch CB), RT.
+// runtime args at RT: rank, n0 (first vocab tile of this core, chip-local), ntiles, lbuf, inbox, then M x (noc x, y)
+template <class C>
+FORCE_INLINE void hd_topk() {
+    const uint32_t rank = get_arg_val<uint32_t>(C::RT + 0);
+    const uint32_t n0 = get_arg_val<uint32_t>(C::RT + 1);
+    const uint32_t ntiles = get_arg_val<uint32_t>(C::RT + 2);
+    const uint32_t lbuf = get_arg_val<uint32_t>(C::RT + 3);
+    const uint32_t inbox = get_arg_val<uint32_t>(C::RT + 4);
+#if defined(COMPILE_FOR_BRISC)
+    constexpr uint32_t R = 0;
+#else
+    constexpr uint32_t R = 1;
+#endif
+    // this RISC's half of the tiles
+    const uint32_t half = (ntiles + 1) / 2;
+    const uint32_t t0 = R == 0 ? 0 : half, t1 = R == 0 ? half : ntiles;
+    const uint32_t scr = get_write_ptr(C::SCR) + R * 2 * hd::KC * 4;
+    qmk::sem_wait_ge(C::L_SEM, C::L_TARGET);
+    invalidate_l1_cache();
+    hd::TopK t;
+    for (uint32_t u = 0; u < C::B; ++u) {
+        noc_async_writes_flushed();  // the previous user's list left the scratch
+        t.init(scr);
+        const uint32_t row = ((u >> 4) * 2) * 256 + (u & 15) * 16;  // face (u / 16) * 2, row u % 16 (words)
+        for (uint32_t i = t0; i < t1; ++i) {
+            const uint32_t base = (n0 + i) * 32;
+            for (uint32_t f = 0; f < 2; ++f) {
+                const uint32_t* p = reinterpret_cast<const uint32_t*>(lbuf + i * C::LTB + (row + f * 256) * 4);
+                const uint32_t b0 = base + f * 16;
+                for (uint32_t c = 0; c < 16; ++c) {
+                    const uint32_t k = hd::key_of(p[c]);
+                    if (k >= t.minv) {
+                        t.push(k, b0 + c);
+                    }
+                }
+            }
+        }
+        const uint32_t m = u % C::M, slot = ((u / C::M) * C::NT + rank) * 2 + R;
+        const uint32_t mx = get_arg_val<uint32_t>(C::RT + 5 + 2 * m), my = get_arg_val<uint32_t>(C::RT + 6 + 2 * m);
+        noc_async_write(scr, get_noc_addr(mx, my, inbox + slot * 2 * hd::KC * 4), 2 * hd::KC * 4);
+        noc_async_write_barrier();
+        qmk::sem_inc(mx, my, C::IN_SEM);
+    }
+    noc_async_write_barrier();
+    qmk::mark(C::MARK);
+}
+
+// C: B, TR, NT, M, IN_SEM, C_SEM (producer), SCR, RT. runtime args at RT: m (merge index; >= M: idle), inbox, cbuf
+// (candidate x buffer on the producer), producer noc x, y
+#if defined(COMPILE_FOR_BRISC)
+template <class C>
+FORCE_INLINE void hd_merge() {
+    const uint32_t m = get_arg_val<uint32_t>(C::RT + 0);
+    if (m >= C::M) {
+        return;
+    }
+    const uint32_t inbox = get_arg_val<uint32_t>(C::RT + 1);
+    const uint32_t cbuf = get_arg_val<uint32_t>(C::RT + 2);
+    const uint32_t px = get_arg_val<uint32_t>(C::RT + 3), py = get_arg_val<uint32_t>(C::RT + 4);
+    const uint32_t nu = (C::B - m + C::M - 1) / C::M;  // users of this merge core
+    constexpr uint32_t SLOTS = 2 * C::NT, SLOT_W = 2 * hd::KC;
+    constexpr uint32_t XTB = C::TR * 32 * 2;  // [TR, 32] bf16 tile bytes
+    qmk::sem_wait_ge(C::IN_SEM, SLOTS * nu);
+    invalidate_l1_cache();
+    const uint32_t scr = get_write_ptr(C::SCR);
+    const uint32_t enc = scr + 2 * hd::KC * 4;  // 192 bf16 (12 runs of 16)
+    hd::TopK t;
+    for (uint32_t j = 0; j < nu; ++j) {
+        const uint32_t u = m + j * C::M;
+        noc_async_writes_flushed();
+        t.init(scr);
+        const volatile uint32_t* in = reinterpret_cast<const volatile uint32_t*>(inbox) + j * SLOTS * SLOT_W;
+        for (uint32_t s = 0; s < SLOTS; ++s) {
+            for (uint32_t i = 0; i < hd::KC; ++i) {
+                const uint32_t k = in[s * SLOT_W + i];
+                if (k >= t.minv) {
+                    t.push(k, in[s * SLOT_W + hd::KC + i]);
+                }
+            }
+        }
+        volatile uint16_t* e = reinterpret_cast<volatile uint16_t*>(enc);
+        for (uint32_t i = 0; i < hd::KC; ++i) {
+            const uint32_t k = t.key[i], id = t.id[i];
+            e[6 * i + 0] = hd::byte_to_bf16(k & 0xFF);
+            e[6 * i + 1] = hd::byte_to_bf16((k >> 8) & 0xFF);
+            e[6 * i + 2] = hd::byte_to_bf16((k >> 16) & 0xFF);
+            e[6 * i + 3] = hd::byte_to_bf16(k >> 24);
+            e[6 * i + 4] = hd::byte_to_bf16(id & 0xFF);
+            e[6 * i + 5] = hd::byte_to_bf16((id >> 8) & 0xFF);
+        }
+        // row u of the [TR, 512] tile buffer: run r (columns 16 r .. 16 r + 15) -> tile r / 2, face (u/16)*2 + r%2
+        for (uint32_t r = 0; r < 12; ++r) {
+            const uint32_t face = (u >> 4) * 2 + (r & 1);
+            const uint32_t dst = cbuf + (r >> 1) * XTB + (face * 256 + (u & 15) * 16) * 2;
+            noc_async_write(enc + r * 32, get_noc_addr(px, py, dst), 32);
+        }
+        noc_async_write_barrier();
+    }
+    qmk::sem_inc(px, py, C::C_SEM);
+    noc_async_write_barrier();
+    qmk::mark(C::MARK);
+}
+#endif
+
+// C: B, BROWS (all-reduce packed rows: B <= 16 ? B : 32), M, VCHIP, RES_SEM, RES_TARGET, SCR, NG (16 r cores), T (4),
+// EMB_PB (embedding page bytes, 4096), CT (state accessor, then embedding accessor), RT.
+// runtime args at RT: m, abuf (packed all-reduce result), state address, embedding address, r address, then NG x
+// (noc x, y) of the r cores
+#if defined(COMPILE_FOR_NCRISC)
+template <class C>
+FORCE_INLINE void hd_sample() {
+    const uint32_t m = get_arg_val<uint32_t>(C::RT + 0);
+    if (m >= C::M) {
+        return;
+    }
+    const uint32_t abuf = get_arg_val<uint32_t>(C::RT + 1);
+    const uint32_t raddr = get_arg_val<uint32_t>(C::RT + 4);
+    constexpr auto sargs = TensorAccessorArgs<C::CT>();
+    const auto st = TensorAccessor(sargs, get_arg_val<uint32_t>(C::RT + 2), hd::S_WORDS * 4);
+    constexpr auto eargs = TensorAccessorArgs<sargs.next_compile_time_args_offset()>();
+    const auto emb = TensorAccessor(eargs, get_arg_val<uint32_t>(C::RT + 3), C::EMB_PB);
+    const uint32_t nu = (C::B - m + C::M - 1) / C::M;
+    constexpr uint32_t NCAND = 4 * hd::KC;
+    // scratch: cand keys [128], ids [128], order [32], probs u32 [32], exp table [257], state row [16], emb row (4 KB),
+    // fp32 staging (8 KB)
+    const uint32_t scr = get_write_ptr(C::SCR);
+    volatile uint32_t* ckey = reinterpret_cast<volatile uint32_t*>(scr);
+    volatile uint32_t* cid = ckey + NCAND;
+    volatile uint32_t* ord = cid + NCAND;
+    volatile uint32_t* prob = ord + hd::KC;
+    volatile uint32_t* tab = prob + hd::KC;
+    const uint32_t st_l1 = scr + (2 * NCAND + 2 * hd::KC + 260) * 4;  // 64-byte aligned below
+    const uint32_t st_a = (st_l1 + 63) & ~63u;
+    volatile uint32_t* srow = reinterpret_cast<volatile uint32_t*>(st_a);
+    const uint32_t erow = st_a + 64;
+    const uint32_t stage = erow + C::EMB_PB;
+    // 2^-(k/256) in Q31, k = 0..256
+    tab[0] = 0x80000000u;
+    for (uint32_t k = 1; k <= 256; ++k) {
+        tab[k] = static_cast<uint32_t>((static_cast<uint64_t>(tab[k - 1]) * 2141676973ull) >> 31);
+    }
+    qmk::sem_wait_ge(C::RES_SEM, C::RES_TARGET);
+    invalidate_l1_cache();
+    for (uint32_t j = 0; j < nu; ++j) {
+        const uint32_t u = m + j * C::M;
+        noc_async_writes_flushed();  // the previous user's state row and staging left the scratch
+        // ---- the 4 x 32 candidates of user u
+        for (uint32_t c = 0; c < 4; ++c) {
+            for (uint32_t i = 0; i < hd::KC; ++i) {
+                uint32_t v[6];
+                for (uint32_t q = 0; q < 6; ++q) {
+                    const uint32_t col = 512 * c + 6 * i + q;
+                    const uint32_t n = col >> 5, f = (col >> 4) & 1;
+                    uint32_t off;
+                    if constexpr (C::BROWS <= 16) {
+                        off = n * 64 * C::BROWS + f * C::BROWS * 32 + u * 32 + (col & 15) * 2;
+                    } else {
+                        off = n * 2048 + ((u >> 4) * 2 + f) * 512 + (u & 15) * 32 + (col & 15) * 2;
+                    }
+                    v[q] = hd::bf16_to_byte(*reinterpret_cast<volatile uint16_t*>(abuf + off));
+                }
+                ckey[c * hd::KC + i] = v[0] | (v[1] << 8) | (v[2] << 16) | (v[3] << 24);
+                cid[c * hd::KC + i] = c * C::VCHIP + (v[4] | (v[5] << 8));
+            }
+        }
+        // ---- state
+        noc_async_read_page(u, st, st_a);
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        const uint32_t temp = srow[hd::S_TEMP];
+        uint32_t kk = srow[hd::S_TOPK];
+        if (kk == 0 || kk > hd::KC) {
+            kk = hd::KC;
+        }
+        const bool greedy = (temp & 0x7FFFFFFFu) == 0 || (temp & 0x80000000u);
+        if (greedy) {
+            kk = 1;
+        }
+        // ---- top kk sorted (key desc, id asc): selection over the 128 candidates (selected ones get key 0)
+        for (uint32_t r = 0; r < kk; ++r) {
+            uint32_t bi = 0;
+            for (uint32_t i = 1; i < NCAND; ++i) {
+                if (hd::better(ckey[i], cid[i], ckey[bi], cid[bi])) {
+                    bi = i;
+                }
+            }
+            ord[r] = bi;
+            prob[r] = ckey[bi];  // keep the key here for now
+            ckey[bi] = 0;
+        }
+        uint32_t tok = cid[ord[0]], nkeep = 1, draw = 0;
+        if (!greedy) {
+            // p_i = 2^-((l0 - l_i) / T * log2 e) in Q31, fixed point
+            const float l0 = hd::f_of(hd::bits_of(prob[0]));
+            const float sc = 1.4426950408889634f / hd::f_of(temp);
+            uint64_t tot = 0;
+            for (uint32_t r = 0; r < kk; ++r) {
+                const float d = (l0 - hd::f_of(hd::bits_of(prob[r]))) * sc;
+                uint32_t p = 0;
+                if (d < 40.0f) {
+                    const uint32_t q = static_cast<uint32_t>(d * 65536.0f);
+                    const uint32_t n = q >> 16, k = (q >> 8) & 0xFF, lo = q & 0xFF;
+                    const uint32_t a = tab[k], b2 = tab[k + 1];
+                    const uint32_t v = a - static_cast<uint32_t>((static_cast<uint64_t>(a - b2) * lo) >> 8);
+                    p = n >= 32 ? 0 : (v >> n);
+                }
+                prob[r] = p;
+                tot += p;
+            }
+            // top-p: keep r while the mass before it < top_p * total
+            const float tp = hd::f_of(srow[hd::S_TOPP]);
+            nkeep = kk;
+            if (tp < 1.0f) {
+                const uint64_t lim = static_cast<uint64_t>(static_cast<uint32_t>(tp * 16777216.0f)) * tot;
+                uint64_t before = 0;
+                for (uint32_t r = 0; r < kk; ++r) {
+                    if ((before << 24) >= lim && r > 0) {
+                        nkeep = r;
+                        break;
+                    }
+                    before += prob[r];
+                }
+            }
+            uint64_t kept = 0;
+            for (uint32_t r = 0; r < nkeep; ++r) {
+                kept += prob[r];
+            }
+            draw = hd::rng24(srow[hd::S_SEED_LO], srow[hd::S_SEED_HI], srow[hd::S_POS]);
+            const uint64_t target = (static_cast<uint64_t>(draw) * kept) >> 24;
+            uint64_t cum = 0;
+            uint32_t pick = nkeep - 1;
+            for (uint32_t r = 0; r < nkeep; ++r) {
+                cum += prob[r];
+                if (cum > target) {
+                    pick = r;
+                    break;
+                }
+            }
+            tok = cid[ord[pick]];
+        }
+        // ---- state update: ctx <- (ctx1, tok_in), tok_in <- tok, pos + 1
+        srow[hd::S_CTX0] = srow[hd::S_CTX1];
+        srow[hd::S_CTX1] = srow[hd::S_TOK];
+        srow[hd::S_TOK] = tok;
+        srow[hd::S_POS] = srow[hd::S_POS] + 1;
+        srow[hd::S_LAST] = tok;
+        srow[hd::S_NKEEP] = nkeep;
+        srow[hd::S_RNG] = draw;
+        noc_async_write_page(u, st, st_a);
+        // ---- embedding row -> fp32 staging laid out per (r core s, tile t, half f): 16 floats each
+        noc_async_read_page(tok, emb, erow);
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        const volatile uint16_t* er = reinterpret_cast<const volatile uint16_t*>(erow);
+        volatile uint32_t* sg = reinterpret_cast<volatile uint32_t*>(stage);
+        for (uint32_t i = 0; i < 2048; ++i) {
+            sg[i] = static_cast<uint32_t>(er[i]) << 16;  // column i = (s T + t) 32 + 16 f + e: staging order
+        }
+        const uint32_t frow = (u & 15) * 64;
+        for (uint32_t s = 0; s < C::NG; ++s) {
+            const uint32_t x = get_arg_val<uint32_t>(C::RT + 5 + 2 * s), y = get_arg_val<uint32_t>(C::RT + 6 + 2 * s);
+            for (uint32_t b = 0; b < 4; ++b) {
+                for (uint32_t t2 = 0; t2 < C::T; ++t2) {
+                    const uint32_t src = stage + ((s * C::T + t2) * 32) * 4;
+                    const uint32_t tile = raddr + (b * C::T + t2) * 4096;
+                    for (uint32_t f = 0; f < 2; ++f) {
+                        const uint32_t face = (u >> 4) * 2 + f;
+                        noc_async_write(src + f * 64, get_noc_addr(x, y, tile + face * 1024 + frow), 64);
+                    }
+                }
+            }
+        }
+    }
+    noc_async_write_barrier();
+    qmk::mark(C::MARK);
+}
+#endif
+#endif
