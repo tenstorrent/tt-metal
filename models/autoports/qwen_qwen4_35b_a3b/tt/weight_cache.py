@@ -14,9 +14,14 @@ its layout changes the fingerprint of this cache (stale -> StaleCache) instead o
 
     # once (device job, tools/devjob.sh): python -m models.autoports.qwen_qwen4_35b_a3b.tt.weight_cache build [--layers 0-39]
     lw = load_layer(mesh, out_dir, L, batch=B)             # uploads the layer's weights (dict name -> mesh tensor)
+    for lw in load_layers(mesh, out_dir, range(40), batch=B):   # same, reading the next layer's files ahead
+        ...
+    lw.weights.layer_weights()  # tt/mk/layer.py Gdn/QsaLayerWeights with placeholder matrices (hc_norm, GDN constants,
+                                # QSA norms are real); or lw.weights.gr("attn"), .moe, .gdn_in ... piecewise
     with lw.inject():                                      # stages pick their weight tensors from lw by stage name
-        ... build the layer exactly as the tests do, but with the placeholder weights of lw.weights ...
-    lw.weights.gr("attn")  -> GrWeights, lw.weights.moe -> MoeWeights, lw.weights.gdn_in / gdn_out / gdn_params ...
+        h = build_gdn_layer(mesh, lw.weights.layer_weights(), B, stream, st)     # unchanged layer.py code
+    (the head: lw = load_layer(mesh, out_dir, "head", batch=B): lw["emb"] (the embedding tensor head_stage expects),
+     lw.inject() for the "mix" GR read and "lm_head" (weights.gr("mix"), weights.lm_head placeholder))
 
 Stage names (the `name` of the Matvec / Experts as the stages build them): GR "attn" / "mlp" / "mix" ->
 "{gr}_down", "{gr}_up"; MoE add_moe(name="moe") -> "moe_router", "moe_xp"; GDN "in_proj", "out_proj"; QSA "qkv_proj",
