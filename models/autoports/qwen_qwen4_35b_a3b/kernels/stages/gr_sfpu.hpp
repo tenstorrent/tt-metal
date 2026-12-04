@@ -2,12 +2,15 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// GR glue: row reductions / broadcasts of [32, 32] fp32 tiles in DST with the SFPU (exact fp32; no FPU / matmul).
-// DST plane p (32 per tile), lane t <-> face p / 8, row ((p % 8) / 2) * 4 + t / 8, column 2 (t % 8) + p % 2 (the
-// face-major tile image; gdn_common.hpp plane_off). A row's 16 columns of one face are planes 2k, 2k + 1, lanes
-// 8 (row % 4) .. + 7; faces 0 | 1 hold rows 0..15 (columns 0..15 | 16..31), faces 2 | 3 rows 16..31.
-// "Packed" row tile (4 per-row values): value v of row r sits on every lane of its row in face (2 (r / 16) + v / 2),
-// plane parity v % 2.
+// GR glue SFPU functions on the FLAT layout (exact fp32 in DST; no FPU). doc/MK_DESIGN.md "Gated-residual stages".
+//
+// Flat layout of a glue core's data (RB = batch rows rounded up to a power of 2): chunk j (a [32]-column tile of
+// the core, j = b T + t) = 32 RB values: [face 0: rows 0 .. RB-1 x 16 columns][face 1: rows 0 .. RB-1 x 16 columns]
+// (= a tiny [RB, 32] tile), chunks back to back from DST tile 0 on. A 16-value row m (= m-th run of 16 values) sits
+// in plane pair q = m / 4 (planes 2q: even columns, 2q + 1: odd), lane group g = m % 4 (lanes 8g .. 8g + 7, lane
+// 8g + c / 2 holds column c). Branch b = planes [TP b, TP (b + 1)), TP = T RB; within a branch, plane pair q' holds
+// batch rows beta = (4 q' + g) % RB. Per (branch, batch row) "S vectors" (norm scales, c): vector v = b KC + k
+// (KC = max(1, RB / 4)), lane group g <-> beta = 4 k + g (RB >= 4); RB = 2: groups (beta 0, 1, 0, 1); RB = 1: all.
 #pragma once
 
 #ifdef TRISC_MATH
@@ -17,7 +20,7 @@ namespace ckernel::sfpu {
 
 sfpi_inline sfpi::vFloat gr_ror(sfpi::vFloat v) { return sfpi::vFloat(sfpi::subvec_shflror1(v)); }
 
-// sum over the 8 lanes of each row group, broadcast to all 8
+// sum over the 8 lanes of each lane group, broadcast to all 8
 sfpi_inline sfpi::vFloat gr_rowsum8(sfpi::vFloat v) {
     v = v + gr_ror(v);
     v = v + gr_ror(gr_ror(v));
@@ -26,57 +29,197 @@ sfpi_inline sfpi::vFloat gr_rowsum8(sfpi::vFloat v) {
     return v;
 }
 
-// slot PS <- packed row sums of slots 0..3 (value b = full row sum of slot b)
-template <int PS>
-inline void gr_rowsum4() {
+// 4 x 4 transpose of (vector, lane group): out_i group j = in_j group i
+sfpi_inline void gr_transp(sfpi::vFloat& a, sfpi::vFloat& b, sfpi::vFloat& c, sfpi::vFloat& d) {
+    sfpi::vFloat e = 0.0f, f = 0.0f, g = 0.0f, h = 0.0f;
+    sfpi::subvec_transp(a, b, c, d, e, f, g, h);
+}
+
+// per-lane-group values of a 4-group vector -> the S-vector pattern of RB: RB = 1: group 0 everywhere; RB = 2:
+// (g0, g1, g0, g1); RB >= 4: unchanged
+template <int RB>
+sfpi_inline sfpi::vFloat gr_bcast_groups(sfpi::vFloat v) {
+    if constexpr (RB >= 4) {
+        return v;
+    } else {
+        sfpi::vFloat a = v, b = 0.0f, c = 0.0f, d = 0.0f;
+        gr_transp(a, b, c, d);  // a = (g0, 0, 0, 0), b = (g1, 0, 0, 0)
+        if constexpr (RB == 2) {
+            sfpi::vFloat a2 = a, b2 = b;
+            gr_transp(a, b, a2, b2);
+        } else {
+            sfpi::vFloat a1 = a, a2 = a, a3 = a;
+            gr_transp(a, a1, a2, a3);
+        }
+        return a;
+    }
+}
+
+// lane-group sums of the batch rows of RB < 4 (RB = 1: all 4 groups; RB = 2: g0 + g2, g1 + g3), in the S pattern
+template <int RB>
+sfpi_inline sfpi::vFloat gr_fold(sfpi::vFloat v) {
+    if constexpr (RB >= 4) {
+        return v;
+    } else {
+        sfpi::vFloat a = v, b = 0.0f, c = 0.0f, d = 0.0f;
+        gr_transp(a, b, c, d);  // a .. d = (g0 | g1 | g2 | g3, 0, 0, 0)
+        if constexpr (RB == 2) {
+            sfpi::vFloat e = a + c, f = b + d;
+            sfpi::vFloat e2 = e, f2 = f;
+            gr_transp(e, f, e2, f2);
+            return e;
+        } else {
+            sfpi::vFloat s = (a + b) + (c + d);
+            sfpi::vFloat s1 = s, s2 = s, s3 = s;
+            gr_transp(s, s1, s2, s3);
+            return s;
+        }
+    }
+}
+
+template <int RB>
+constexpr int gr_kc() {
+    return RB >= 4 ? RB / 4 : 1;
+}
+
+// norm partials: slots [0, NQ) = r (flat), slot M = lane masks (plane k: 1 on lane-in-group k). Out: slot PS planes
+// [0, NP) = the packed per-(branch, batch row) sums of r^2 (vector v = b KC + k -> lane-in-group v % 8 of plane v / 8)
+template <int RB, int T, int M, int PS>
+inline void gr2_partials() {
+    constexpr int TP = T * RB, KC = gr_kc<RB>(), V = 4 * KC, NP = (V + 7) / 8;
 #pragma GCC unroll 2
-    for (int fp = 0; fp < 2; fp++) {
+    for (int j = 0; j < NP; j++) {
+        sfpi::dst_reg[PS * 32 + j] = 0.0f;
+    }
 #pragma GCC unroll 4
-        for (int k = 0; k < 4; k++) {
+    for (int b = 0; b < 4; b++) {
 #pragma GCC unroll 4
-            for (int b = 0; b < 4; b++) {
-                const int base = b * 32 + fp * 16 + 2 * k;
-                const sfpi::vFloat a0 = sfpi::dst_reg[base], a1 = sfpi::dst_reg[base + 1];
-                const sfpi::vFloat a8 = sfpi::dst_reg[base + 8], a9 = sfpi::dst_reg[base + 9];
-                const sfpi::vFloat v = (a0 + a1) + (a8 + a9);
-                sfpi::dst_reg[PS * 32 + fp * 16 + 2 * k + (b & 1) + (b >> 1) * 8] = gr_rowsum8(v);
+        for (int k = 0; k < KC; k++) {
+            sfpi::vFloat acc = 0.0f;
+#pragma GCC unroll 16
+            for (int q = k; q < TP / 2; q += KC) {
+                const sfpi::vFloat x0 = sfpi::dst_reg[TP * b + 2 * q];
+                const sfpi::vFloat x1 = sfpi::dst_reg[TP * b + 2 * q + 1];
+                acc = acc + (x0 * x0 + x1 * x1);
             }
+            acc = gr_rowsum8(acc);
+            const int v = b * KC + k;
+            const sfpi::vFloat m = sfpi::dst_reg[M * 32 + v % 8];
+            const sfpi::vFloat cur = sfpi::dst_reg[PS * 32 + v / 8];
+            sfpi::dst_reg[PS * 32 + v / 8] = cur + acc * m;
         }
     }
 }
 
-// slot Y <- value V of packed slot X on every column
-template <int X, int Y, int V>
-inline void gr_unpack_value() {
+// norm total: slots from 0 = the inbox (core s: planes 2 s, 2 s + 1 = its packed partials), slot M = masks. Out: slot
+// PS planes [0, V) = S vectors of (sum over the NG cores, fixed order) * INV_H + EPS (the rsqrt follows)
+template <int RB, int NG, int M, int PS, uint32_t INV_H_BITS, uint32_t EPS_BITS>
+inline void gr2_total() {
+    constexpr int KC = gr_kc<RB>(), V = 4 * KC, NP = (V + 7) / 8;
+    const float inv_h = __builtin_bit_cast(float, INV_H_BITS);
+    const float eps = __builtin_bit_cast(float, EPS_BITS);
 #pragma GCC unroll 2
-    for (int fp = 0; fp < 2; fp++) {
-#pragma GCC unroll 4
-        for (int k = 0; k < 4; k++) {
-            const sfpi::vFloat v = sfpi::dst_reg[X * 32 + fp * 16 + 2 * k + (V & 1) + (V >> 1) * 8];
-            const int o = Y * 32 + fp * 16 + 2 * k;
-            sfpi::dst_reg[o] = v;
-            sfpi::dst_reg[o + 1] = v;
-            sfpi::dst_reg[o + 8] = v;
-            sfpi::dst_reg[o + 9] = v;
+    for (int j = 0; j < NP; j++) {
+        sfpi::vFloat t = sfpi::dst_reg[j];
+#pragma GCC unroll 32
+        for (int s = 1; s < NG; s++) {
+            const sfpi::vFloat u = sfpi::dst_reg[2 * s + j];
+            t = t + u;
+        }
+        sfpi::dst_reg[PS * 32 + 16 + j] = t;
+    }
+#pragma GCC unroll 16
+    for (int v = 0; v < V; v++) {
+        const sfpi::vFloat t = sfpi::dst_reg[PS * 32 + 16 + v / 8];
+        const sfpi::vFloat m = sfpi::dst_reg[M * 32 + v % 8];
+        sfpi::vFloat sv = gr_fold<RB>(gr_rowsum8(t * m));
+        sfpi::dst_reg[PS * 32 + v] = sv * inv_h + eps;
+    }
+}
+
+// n = r * w * S: slot 0 = r tile Q, slot 1 = w tile Q, slot 2 = S vectors (planes v). Out: slot 0
+template <int RB, int T, int Q>
+inline void gr2_apply() {
+    constexpr int TP = T * RB, KC = gr_kc<RB>();
+#pragma GCC unroll 32
+    for (int p = 0; p < 32; p++) {
+        const int g = 32 * Q + p;
+        if (g < 4 * TP) {
+            const int b = g / TP, q = (g - TP * b) / 2, v = b * KC + q % KC;
+            const sfpi::vFloat r = sfpi::dst_reg[p];
+            const sfpi::vFloat w = sfpi::dst_reg[32 + p];
+            const sfpi::vFloat s = sfpi::dst_reg[64 + v];
+            sfpi::dst_reg[p] = r * w * s;
         }
     }
 }
 
-// slot Y <- column COL (0..15) of slot X on every column; slot M: lane mask (1 where t % 8 == COL / 2, any plane)
-template <int X, int Y, int COL, int M>
-inline void gr_col_bcast() {
-#pragma GCC unroll 2
-    for (int fp = 0; fp < 2; fp++) {
+// c = 2 sigmoid(inj / 4) from d chunk 8 (flat, planes from 8 RB on; inj column b at lane-in-group b / 2, plane
+// parity b % 2), as S vectors (one per branch and batch-row class) in slot PS planes [0, V). Slot M = masks.
+// Needs sigmoid_tile_init (the reciprocal's constant).
+template <int RB, int M, int PS>
+inline void gr2_c() {
+    constexpr int KC = gr_kc<RB>();
+    constexpr int Q0 = 4 * RB;  // plane pair of chunk 8's first row: m = 16 RB
 #pragma GCC unroll 4
-        for (int k = 0; k < 4; k++) {
-            const int p = fp * 16 + 2 * k;
-            const sfpi::vFloat xv = sfpi::dst_reg[X * 32 + p + (COL & 1)], mv = sfpi::dst_reg[M * 32 + p];
-            const sfpi::vFloat v = gr_rowsum8(xv * mv);
-            const int o = Y * 32 + p;
-            sfpi::dst_reg[o] = v;
-            sfpi::dst_reg[o + 1] = v;
-            sfpi::dst_reg[o + 8] = v;
-            sfpi::dst_reg[o + 9] = v;
+    for (int b = 0; b < 4; b++) {
+#pragma GCC unroll 4
+        for (int k = 0; k < KC; k++) {
+            const sfpi::vFloat x = sfpi::dst_reg[2 * (Q0 + k) + b % 2];
+            const sfpi::vFloat m = sfpi::dst_reg[M * 32 + b / 2];
+            sfpi::vFloat v = gr_rowsum8(x * m) * 0.25f;
+            v = _sfpu_sigmoid_<true>(v);
+            v = v + v;
+            sfpi::dst_reg[PS * 32 + b * KC + k] = gr_bcast_groups<RB>(v);
+        }
+    }
+}
+
+// h = silu(d / 4) on planes [0, NPL) in place. Needs sigmoid_tile_init.
+template <int NPL>
+inline void gr2_h() {
+#pragma GCC unroll 1
+    for (int p = 0; p < NPL; p++) {
+        const sfpi::vFloat x = sfpi::dst_reg[0] * 0.25f;
+        sfpi::dst_reg[0] = x * _sfpu_sigmoid_<true>(x);
+        sfpi::dst_reg++;
+    }
+}
+
+// x = 1/4 sum_b sigmoid(u_b) n_b: slots [0, NQ) = u (flat), [NQ, 2 NQ) = n (flat). Out: planes [0, TP) (in place).
+// Needs sigmoid_tile_init.
+template <int RB, int T, int NQ>
+inline void gr2_x() {
+    constexpr int TP = T * RB, NO = NQ * 32;
+#pragma GCC unroll 1
+    for (int p = 0; p < TP; p++) {
+        const sfpi::vFloat u0 = sfpi::dst_reg[0];
+        const sfpi::vFloat n0 = sfpi::dst_reg[NO];
+        sfpi::vFloat acc = _sfpu_sigmoid_<true>(u0) * n0;
+#pragma GCC unroll 3
+        for (int b = 1; b < 4; b++) {
+            const sfpi::vFloat u = sfpi::dst_reg[TP * b];
+            const sfpi::vFloat n = sfpi::dst_reg[NO + TP * b];
+            acc = acc + _sfpu_sigmoid_<true>(u) * n;
+        }
+        sfpi::dst_reg[0] = acc * 0.25f;
+        sfpi::dst_reg++;
+    }
+}
+
+// r_b += c_b * y: slots [0, NQ) = r (flat), slot NQ = y (planes [0, TP), flat), slot NQ + 1 = c S vectors
+template <int RB, int T, int NQ>
+inline void gr2_write() {
+    constexpr int TP = T * RB, KC = gr_kc<RB>();
+#pragma GCC unroll 4
+    for (int b = 0; b < 4; b++) {
+#pragma GCC unroll 32
+        for (int p = 0; p < TP; p++) {
+            const int v = b * KC + (p / 2) % KC;
+            const sfpi::vFloat r = sfpi::dst_reg[TP * b + p];
+            const sfpi::vFloat c = sfpi::dst_reg[(NQ + 1) * 32 + v];
+            const sfpi::vFloat y = sfpi::dst_reg[NQ * 32 + p];
+            sfpi::dst_reg[TP * b + p] = r + c * y;
         }
     }
 }
