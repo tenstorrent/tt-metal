@@ -80,9 +80,20 @@ no_push: notes, drivers and measurement only. Base H3 + LightX2V reference adapt
 - Done markers (`chain1306b.done`): 0 saves in, 1 saves missing, 5 the job did not start, 12/13 submit or input,
   99 device fault. If it ends 12 with no job run: nothing was consumed; hand off `waiting` on the hold, do not bypass.
 
+## Device job in (run 4770, light wake, 14:50 PST 12-04)
+
+- blx04 job 675 (the third and last): submitted 14:39 PST (sulphur's hold had lifted), ended 14:41 PST, completed,
+  exit 0. `chain1306b.done` 0; E.npy and 50 of 50 block files on disk, save errors 0.
+- Bit-equal check (post1306.json): state after forward 1 equals job 643's arm cpu-both; 20 of 20 stage arrays
+  byte-equal, clip bytes equal. So the saves did not change the render.
+- Notes sent by the chain (run 4758's progress.md): `LINE:` at 14:39 PST, the job-end line at 14:41 PST, the
+  device-only rows (not a comparison) at 14:45 PST. Table: `/home/smarton/fasth3/data/t1306/post/DEVICE-ONLY.txt`.
+- CPU chain `cpu1306` (run 4751): alive, still waits for auto1296's end (auto1296's log line at 14:20 PST: 158
+  frames, clip written; it still runs). Item 1 below is done; items 2-4 are left, at standard tier.
+
 ## Next step
 
-1. When run folder 4758's `chain1306b.rc` is there: read `chain1306b.results`, `chain1306b.done`,
+1. (done, see above) When run folder 4758's `chain1306b.rc` is there: read `chain1306b.results`, `chain1306b.done`,
    `/home/smarton/fasth3/data/t1306/post/post1306.json`, `note.txt`, `DEVICE-ONLY.txt` and
    `blocks/dev/meta-job<id>.json`; check the `LINE:` note went out within 5 minutes of the submit; report the
    bit-equal check against job 643 (state after forward 1); send the device-only rows in a `ttp note` marked as not
