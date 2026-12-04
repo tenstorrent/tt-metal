@@ -518,9 +518,9 @@ def test_virtual_columns_and_dram_grid(helper_warnings):
         g = _find_expected_dram_grid(*args)
         return (g.x, g.y)
 
-    # Ht = 3: rows of 1 virtual row per y; Ht % rows == 0 picks y = 3; with 2 batches only y = 1 keeps groups even.
+    # One batch: Ht = 3 tiles, so y = 3. Two batches of 48 rows pad to 2 tiles each, so Ht = 4 and y = 4.
     assert grid(8, 8, 1280, 32, 96, 1) == (8, 3)
-    assert grid(8, 8, 1280, 32, 96, 2) == (8, 1)
+    assert grid(8, 8, 1280, 32, 96, 2) == (8, 4)
     assert grid(8, 8, 1280, 32, 1024, 1) == (8, 8)
 
 
