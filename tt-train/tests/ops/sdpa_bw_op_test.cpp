@@ -1773,10 +1773,13 @@ TEST_F(SDPABackwardTest, FP32Precision_HighScoreMagnitudeAndFp32Output) {
         const auto got_dv = core::to_xtensor(v->get_grad());
         autograd::ctx().reset_graph();
 
-        // Under large score offset, check output and dV/dQ/dK stay finite and close to FP64 reference.
+        // Under large score offset, check output and dV/dQ/dK are non-trivial and close to FP64 reference.
+        EXPECT_FALSE(xt::allclose(xt::zeros<float>(ref_dv.shape()), ref_dv, 1e-1F, 1e-1F));
+        EXPECT_FALSE(xt::allclose(xt::zeros<float>(ref_dq.shape()), ref_dq, 2e-1F, 1e-1F));
+        EXPECT_FALSE(xt::allclose(xt::zeros<float>(ref_dk.shape()), ref_dk, 2e-1F, 1e-1F));
         EXPECT_TRUE(xt::allclose(got_out, ref_out, 5e-2F, 5e-2F));
         EXPECT_TRUE(xt::allclose(got_dv, ref_dv, 1e-1F, 1e-1F));
-        EXPECT_TRUE(xt::allclose(got_dq, ref_dq, 5e-1F, 2e-1F));
-        EXPECT_TRUE(xt::allclose(got_dk, ref_dk, 5e-1F, 2e-1F));
+        EXPECT_TRUE(xt::allclose(got_dq, ref_dq, 2e-1F, 1e-1F));
+        EXPECT_TRUE(xt::allclose(got_dk, ref_dk, 2e-1F, 1e-1F));
     }
 }

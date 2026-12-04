@@ -216,8 +216,9 @@ std::pair<xt::xarray<float>, xt::xarray<float>> sdpa_grouped_naive_with_intermed
     xt::xarray<float> Out = xt::xarray<float>::from_shape({B, std::size_t(1), S, qD});
     std::fill(Out.begin(), Out.end(), 0.0F);
 
-    // Intermediates: (B, q_heads, S, 1) - logsumexp per head per sequence position
-    xt::xarray<float> Intermediates = xt::xarray<float>::from_shape({B, q_heads, S, std::size_t(1)});
+    // Intermediates: (B, q_heads, S, 32) - logsumexp replicated across all 32 columns
+    constexpr std::size_t kIntermediateWidth = 32U;
+    xt::xarray<float> Intermediates = xt::xarray<float>::from_shape({B, q_heads, S, kIntermediateWidth});
     std::fill(Intermediates.begin(), Intermediates.end(), 0.0F);
 
     auto group_of_head = [&](std::size_t h) -> std::size_t {
