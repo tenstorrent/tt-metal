@@ -40,6 +40,7 @@ def main():
     ap.add_argument("--reps", type=int, default=1)
     ap.add_argument("--out", default="")
     ap.add_argument("--qsa", default="device", choices=["torch", "device"])
+    ap.add_argument("--ple", default="host", choices=["host", "dev"], help="n-gram lookup: host memmap or device table")
     a = ap.parse_args()
     base = json.load(open(os.path.join(GOLD, "index.json")))["token_ids"]
     n = a.ctx + a.len
@@ -56,7 +57,21 @@ def main():
             qls = [L for L in range(a.layers) if L in PF.QSA_LAYERS]
             st = DeviceState(mesh, B=1, max_ctx=n + 128, layers=qls)
             qsa = QsaPrefill(mesh, st, layers=qls) if qls else None
-        pf = PF.Prefill(mesh, layers=range(a.layers), head=a.layers == 40, qsa=qsa)
+        ple_dev = None
+        if a.ple == "dev" and a.layers > PF.PLE_LAYER:
+            from models.autoports.qwen_qwen4_35b_a3b.reference.weights import Checkpoint
+            from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_ple import CompactPleTable
+            from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_ref import model
+
+            M = model()
+            cfg = M.Cfg()
+            ck = Checkpoint()
+            lw = ck.layer(PF.PLE_LAYER)
+            eos = torch.full((2,), cfg.eos, dtype=torch.long)
+            rows = torch.cat([M.ngram_ids(cfg, ids, eos, lw), M.ngram_ids(cfg, ids[a.ctx :], eos, lw)])
+            ple_dev = CompactPleTable(mesh, ck.ngram_table(), rows)
+        res["ple"] = a.ple
+        pf = PF.Prefill(mesh, layers=range(a.layers), head=a.layers == 40, qsa=qsa, ple_dev=ple_dev)
         res["load_s"] = time.time() - t0
         for rep in range(a.reps + 1):  # rep 0 compiles
             carry = None

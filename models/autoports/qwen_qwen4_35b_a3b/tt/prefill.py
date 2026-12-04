@@ -182,9 +182,10 @@ class TorchQsa:
 
 # ----------------------------------------------------------------------------------------------------- the model
 class Prefill:
-    def __init__(self, mesh, layers=range(NLAYERS), root=PW.ROOT, qsa=None, opts: Opts | None = None,head=True, ple_table=None):  # fmt: skip
+    def __init__(self, mesh, layers=range(NLAYERS), root=PW.ROOT, qsa=None, opts: Opts | None = None,head=True, ple_table=None, ple_dev=None):  # fmt: skip
         """qsa: QsaPrefill-like callable (L, x, slot=, pos0=, S=) or None -> TorchQsa. ple_table: host NgramTable
-        (reference) or None (loaded on first use)."""
+        (reference) or None (loaded on first use). ple_dev: device n-gram table (served: the decode stage's
+        tt/mk/ple_stage.PleTable, one copy; tests: CompactPleTable) -> the lookup runs on device."""
         self.mesh = mesh
         self.layers = list(layers)
         self.o = opts or Opts()
@@ -212,6 +213,7 @@ class Prefill:
         self.zero_start = up_rep(mesh, torch.zeros(1, dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
         self._small_dev()
         self.ple_table = ple_table
+        self.ple_dev = ple_dev
         self.emb = None
         if head:
             emb = torch.load(f"{root}/head/embed.pt")
@@ -507,13 +509,17 @@ class Prefill:
         ctx = carry.ple_ctx if carry.ple_ctx is not None else torch.full((2,), self.cfg.eos, dtype=torch.long)
         rows = M.ngram_ids(self.cfg, ids, ctx, sm)  # [S, 16]
         carry.ple_ctx = torch.cat([ctx, ids.long()])[-2:].clone()
-        if self.ple_table is None:
-            from models.autoports.qwen_qwen4_35b_a3b.reference.weights import Checkpoint
+        if self.ple_dev is not None:
+            e16 = self.ple_emb_dev(rows, S, Sp)
+            emb = None
+        else:
+            if self.ple_table is None:
+                from models.autoports.qwen_qwen4_35b_a3b.reference.weights import Checkpoint
 
-            self.ple_table = Checkpoint().ngram_table()
-        emb = torch.zeros(Sp, H)
-        emb[:S] = self.ple_table.lookup(rows).flatten(-2)
-        e16 = up_shard(self.mesh, emb.reshape(NCHIP, 1, Sl, H), ttnn.bfloat16)
+                self.ple_table = Checkpoint().ngram_table()
+            emb = torch.zeros(Sp, H)
+            emb[:S] = self.ple_table.lookup(rows).flatten(-2)
+            e16 = up_shard(self.mesh, emb.reshape(NCHIP, 1, Sl, H), ttnn.bfloat16)
         f = cfg[self.o.dense_fid]
         key = ttnn.matmul(e16, self.w[PLE_LAYER]["ple_key"], dtype=ttnn.float32, compute_kernel_config=f)
         val = ttnn.matmul(e16, self.w[PLE_LAYER]["ple_val"], dtype=ttnn.float32, compute_kernel_config=f)
@@ -539,14 +545,22 @@ class Prefill:
             gvns.append(gvn)
         gvn = ttnn.concat(gvns, dim=3)  # [1,1,Sl,8192] fp32
         # dilated causal conv (k 4, dilation 3) over time: needs the 9 rows before each chip's block (host v0)
+        # only 9-row windows come to the host: each chip's last 9 rows (the next chip's predecessors) and the rows
+        # S-9 .. S-1 (the carry for the next chunk)
         hist0 = carry.ple_conv.t() if carry.ple_conv is not None else torch.zeros(9, 4 * H)
-        loc = [x.float().reshape(-1, 4 * H) for x in chips(gvn)]
-        allr = torch.cat([hist0] + [lr for lr in loc])[: 9 + S]
-        carry.ple_conv = allr[-9:].t().contiguous().clone()
-        hists = []
-        for c in range(NCHIP):
-            st = c * Sl  # global row of this chip's first token; its 9 predecessors are allr[st : st + 9]
-            hists.append(torch.cat([torch.cat([hist0] + loc)[st : st + 9]]))
+        tails = chips(ttnn.slice(gvn, [0, 0, Sl - 9, 0], [1, 1, Sl, 4 * H]))
+        hists = [hist0] + [tails[c - 1].float().reshape(9, 4 * H) for c in range(1, NCHIP)]
+        g0 = max(0, S - 9)
+        win = []
+        for c in range(g0 // Sl, (S - 1) // Sl + 1):
+            a, b = max(g0, c * Sl) - c * Sl, min(S, (c + 1) * Sl) - c * Sl
+            if b - a == 9 and b == Sl:
+                win.append(tails[c].float().reshape(9, 4 * H))
+            else:
+                t_ = ttnn.slice(gvn, [0, 0, a, 0], [1, 1, b, 4 * H])
+                win.append(ttnn.to_torch(ttnn.get_device_tensors(t_)[c]).float().reshape(b - a, 4 * H))
+                ttnn.deallocate(t_)
+        carry.ple_conv = torch.cat([hist0] + win)[-9:].t().contiguous().clone()
         hist_t = up_shard(self.mesh, torch.stack(hists).reshape(NCHIP, 1, 9, 4 * H), ttnn.float32)
         X = ttnn.to_layout(ttnn.concat([hist_t, gvn], dim=2), ttnn.ROW_MAJOR_LAYOUT)  # [1,1,9+Sl,8192]
         cw = sm["ple.conv1d.weight"].float().reshape(4 * H, 4)
@@ -562,10 +576,42 @@ class Prefill:
             out.append(ttnn.add(r[b], ob, memory_config=DRAM))
             ttnn.deallocate(r[b])
         if rec is not None:
-            rec["ngram_rows"], rec["emb"] = rows, emb[:S]
+            rec["ngram_rows"], rec["emb"] = rows, (emb[:S] if emb is not None else rows_of(e16, S))
             rec["gate"] = torch.cat([rows_of(g_, S)[:, :1] for g_ in gates], 1)
             rec["value"] = rows_of(val, S)
         return out
+
+    def ple_emb_dev(self, rows, S, Sp):
+        """n-gram rows [S, 16] -> token-split e16 [1, 1, Sl, 2048] bf16 from the device table sharded by head (chip c
+        holds heads 4c .. 4c + 3): per chip 4 lookups of all Sp tokens -> [Sp, 512], all-gather -> [4 Sp, 512] (row
+        c' Sp + t = head block c' of token t), then a per-chip row selection (embedding with chip-dependent indices)
+        puts this chip's tokens in head order: [4 Sl, 512] row-major = [Sl, 2048]."""
+        tab = self.ple_dev
+        Sl = Sp // NCHIP
+        hpc = len(tab.slots)
+        es = []
+        for j in range(hpc):
+            idx = torch.zeros(NCHIP, 1, Sp, dtype=torch.int32)
+            for c in range(NCHIP):
+                h = hpc * c + j
+                idx[c, 0, :S] = tab.local(h, rows[:, h]).to(torch.int32)
+            it = up_shard(self.mesh, idx, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+            es.append(ttnn.embedding(it, tab.table2d(j), layout=ttnn.TILE_LAYOUT, memory_config=DRAM))  # [1,Sp,128]
+            ttnn.deallocate(it)
+        e = ttnn.reshape(ttnn.concat(es, dim=-1), (1, 1, Sp, hpc * 128))
+        for t_ in es:
+            ttnn.deallocate(t_)
+        eg = self.gather(e)  # [1, 1, NCHIP * Sp, 512]
+        ttnn.deallocate(e)
+        egr = ttnn.to_layout(ttnn.reshape(eg, (NCHIP * Sp, hpc * 128)), ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.deallocate(eg)
+        i_, k_ = torch.arange(Sl).view(Sl, 1), torch.arange(NCHIP).view(1, NCHIP)
+        sel = torch.stack([(k_ * Sp + c * Sl + i_).reshape(-1) for c in range(NCHIP)]).to(torch.int32)
+        st = up_shard(self.mesh, sel.reshape(NCHIP, 1, NCHIP * Sl), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+        o = ttnn.embedding(st, egr, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=DRAM)  # [1, 4 Sl, 512] RM
+        ttnn.deallocate(st)
+        ttnn.deallocate(egr)
+        return ttnn.to_layout(ttnn.reshape(o, (1, 1, Sl, NCHIP * hpc * 128)), ttnn.TILE_LAYOUT, memory_config=DRAM)
 
     def _M(self):
         if not hasattr(self, "_Mmod"):
