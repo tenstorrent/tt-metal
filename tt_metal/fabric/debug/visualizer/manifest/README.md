@@ -32,11 +32,12 @@ opened (its local chips) also list their routers. The top level blocks are descr
 
 | Block        | What it holds                                                                                                             |
 | ------------ | ------------------------------------------------------------------------------------------------------------------------- |
+| `vocabulary` | Every value each label can hold, such as every channel status                                                             |
+| `field_categories` | Each field's category, such as `lifecycle` or `flow_control`, by the fields it's in and its name                    |
+| `field_sets` | Each distinct fields block once. Routers, channels and edges name theirs by id, since most share the same fields          |
 | `run`        | This process and build: host name, MPI rank, world size, when the file was written, and the commit                        |
 | `fabric`     | The fabric settings the run asked for (`config`), and what fabric derived from them: topology, routing mode, packet header type, packet sizes |
 | `arch`       | What the architecture fixes on every router core: its L1 range, L1 areas such as telemetry and the routing table, and core registers |
-| `vocabulary` | Every value each label can hold, such as every channel status                                                             |
-| `field_sets` | Each distinct fields block once. Routers, channels and edges name theirs by id, since most share the same fields          |
 | `meshes`     | Each mesh's shape, its chips, and each local chip's routers: their links, channels, credits, fields and L1 regions        |
 
 State on a router core is described by where its bytes are and the C++ type they hold, named by the type registry.
@@ -47,8 +48,6 @@ example, a sender channel's `conn_info` field is one struct:
 
 ```json
 "conn_info": {
-  "category": "control_info",
-  "kind": "l1",
   "address": 98528,
   "num_elements": 1,
   "element_size": 64,
@@ -67,8 +66,6 @@ under `read_mask`, the bits the router reads, and holds a `type`:
 
 ```json
 "free_slots": {
-  "category": "flow_control",
-  "kind": "stream_reg",
   "stream_id": 15,
   "address": 4290048256,
   "role": "sender_free_slots",
@@ -82,9 +79,8 @@ under `read_mask`, the bits the router reads, and holds a `type`:
 A type name is the C++ type's name without its namespaces, as the build spells it. The manifest doesn't describe a
 type's members: decode gets the type back from its name and reads the bytes into it.
 
-[docs/FORMAT.md](docs/FORMAT.md) describes every block and key, and has a glossary of the terms used here.
-[`fabric_manifest_schema.json`](fabric_manifest_schema.json) is the file's JSON Schema. Readers depend on its shapes and
-on `manifest_version`.
+[docs/FORMAT.md](docs/FORMAT.md) describes every block and key, and has a glossary of the terms used here. Readers
+depend on its shapes and on `manifest_version`.
 
 ## Using it
 
@@ -112,112 +108,105 @@ file.
 
 ## How it's built
 
-Most of what the manifest records exists only while the fabric program is being built: the router builder objects are
-destroyed once the program compiles. So the manifest is built in two phases. During the build, each router's facts are
-collected and kept. At write time, those are combined with what the rest of the system knows and written out.
+Most of what the manifest records exists only while fabric builds: the builder objects are destroyed once each chip's
+fabric program compiles. So each local chip is described whole at build time, straight from its live builders, and kept.
+At write time, the rest is described from what outlives the build, and the whole manifest is written out:
 
-```mermaid
-flowchart LR
-    registry["Type registry<br/>fabric_manifest_type_registry.hpp"]
-
-    subgraph build["During the fabric build (per chip)"]
-        builders["Router builders<br/>fabric_router_builder.hpp<br/>compute_mesh_router_builder.cpp<br/>fabric_builder.cpp"]
-        fields["Field tables<br/>fabric_manifest_fields.hpp"]
-        router_pass["Router pass<br/>fabric_manifest_router_pass.cpp"]
-        published["PublishedChips<br/>(held by FabricBuilderContext)"]
-        builders -- "kernel inputs, builder state" --> router_pass
-        fields --> router_pass
-        router_pass -- "a Chip of Routers" --> published
-    end
-
-    subgraph write["At write time (per rank)"]
-        describe["Describe<br/>fabric_manifest_describe.cpp<br/>run, fabric, arch"]
-        topology["Topology pass<br/>fabric_manifest_topology_pass.cpp<br/>meshes, chips, links"]
-        facts["ManifestFacts<br/>fabric_manifest_model.hpp"]
-        writer["Writer<br/>fabric_manifest.cpp"]
-        json[("fabric_manifest_rank_*.json")]
-        describe --> facts
-        topology --> facts
-        facts --> writer --> json
-    end
-
-    published --> topology
-    sources["ControlPlane, cluster, HAL,<br/>FabricContext, MPI"] --> describe
-    sources --> topology
-    registry -. "names every type a region or register holds" .-> fields
-    registry -.-> router_pass
-    registry -.-> describe
+```
+builders ──► describe local chips ──► PublishedChips ──► describe manifest ──► ManifestFacts ──► JSON
+              (build time)                                (write time)
 ```
 
-### The parts
+Each model block is made by one `describe_*` function that returns it whole, and the call tree follows the model. A
+function may name any router, but writes only the block it returns.
 
-**Type registry** ([docs/TYPE_REGISTRY.md](docs/TYPE_REGISTRY.md)).
+```
+ BUILD TIME   per local chip, after create_kernels, while the builders exist
+ ─────────────────────────────────────────────────────────────────────────────
+ builder hooks: each router records its KernelInputs; the chip records its router connections
 
-The list of every type decode reads out of captured bytes, from L1 or a stream register, and the one name each goes by.
-An L1 region or stream register can only be made for a registered type, so the manifest can't name a type decode doesn't
-have. Configuration values the kernel is given, such as its direction, aren't captured bytes, so their enums aren't
-registered: the manifest writes the value and its enumerator's name.
+ FabricBuilder::publish_manifest_chip
+ └── describe_local_chip -> LocalChip                     fabric_manifest_describe_chip
+     ├── describe_router -> Router, per router            fabric_manifest_describe_router
+     │     its builder, its kernel inputs (through the source tables), ControlPlane, the cluster
+     ├── check_router_keys_unique
+     ├── describe_sibling_producers                       what needs all of the chip's routers
+     └── describe_local_sync
+ ──► PublishedChips: the finished chip, kept in FabricBuilderContext past the build
 
-**Builder hooks** ([docs/BUILDER_HOOKS.md](docs/BUILDER_HOOKS.md)).
+ WRITE TIME   per rank, write_fabric_manifest, after launch and before router sync
+ ─────────────────────────────────────────────────────────────────────────────
+ describe_manifest -> ManifestFacts                       fabric_manifest_describe
+ ├── describe_run, describe_fabric, describe_arch
+ └── describe_meshes -> describe_mesh -> describe_chip    fabric_manifest_describe_topology
+       place and ids from ControlPlane; a local chip's local part from PublishedChips
+ ──► make_manifest_json -> fabric_manifest_rank_<r>_of_<n>.json   fabric_manifest
+```
 
-The few places fabric's builders hand facts to the manifest: each router records what it passed to `CreateKernel`, each
-router builder answers `collect_manifest_router`, and each chip's `FabricBuilder` publishes its routers to
-`PublishedChips`, which outlives the builders.
+Every stage fills or reads one model, `ManifestFacts` ([docs/MODEL.md](docs/MODEL.md)). Both times read the same
+`FabricManifestContext` beyond the builders: ControlPlane, the cluster, `FabricContext` and `FabricBuilderContext`.
 
-**Field tables** ([docs/FIELD_TABLES.md](docs/FIELD_TABLES.md), generated reference in
-[docs/FIELDS.md](docs/FIELDS.md)).
+### The files
 
-Most of what a router records is a value the kernel was fed: an L1 address, a stream id, a flag. Each such field is one
-table entry saying which argument feeds it and what it holds: an L1 region's type, a stream register and its type, or a
-number, flag or enum. Every argument and define fed to the kernel must be read by a table or the router pass, or listed
-with a reason.
+| File | Holds |
+| --- | --- |
+| `fabric_manifest_model.hpp` | The model, `ManifestFacts` down to `Field` |
+| `fabric_manifest_describe_chip.{hpp,cpp}` | `describe_local_chip`, sibling producers, local sync, `PublishedChips`. Fabric includes it |
+| `fabric_manifest_describe_router.{hpp,cpp}` | `describe_router` and its parts, including filling fields from the source tables |
+| `fabric_manifest_fields.hpp` | The source tables, and the lists that account for every kernel input |
+| `fabric_manifest_kernel_inputs.{hpp,cpp}` | `RouterArgs`: a router's kernel inputs, read by name |
+| `fabric_manifest_describe.{hpp,cpp}` | `FabricManifestContext`, `describe_manifest`, `describe_run`, `describe_fabric`, `describe_arch` |
+| `fabric_manifest_describe_topology.cpp` | `describe_meshes` down to `describe_chip` |
+| `fabric_manifest.{hpp,cpp}` | `write_fabric_manifest`, and the writer and reader: `make_manifest_json`, `parse_manifest_json` |
+| `fabric_manifest_serialize.hpp` | The walker that writes and reads most blocks |
+| `fabric_manifest_validate.{hpp,cpp}` | `validate_manifest`: the rules the manifest keeps |
+| `fabric_manifest_names.hpp`, `fabric_manifest_paths.{hpp,cpp}` | Keys and paths: `M0`, `C7`, `E0`, `M0/C7/E0` |
+| `fabric_manifest_type_registry.hpp` | The types the manifest may name, and the name each goes by |
+| `fabric_manifest_regions.hpp` | Walks every L1 region and stream register the manifest names, with its JSON path |
 
-**Router pass** ([docs/ROUTER_PASS.md](docs/ROUTER_PASS.md)).
+### The docs
 
-Runs per router during the build. It reads the field tables, turning each entry into a region, a stream register's
-address from the HAL, or a value, and computes the facts that need logic: the router's shape, each channel's status and
-who services it, its ring buffers, credits, and the edges to its sibling routers.
+Read [docs/MODEL.md](docs/MODEL.md) first: every other doc says how part of it is filled, written or named.
 
-**Topology pass** ([docs/TOPOLOGY_PASS.md](docs/TOPOLOGY_PASS.md)).
-
-Runs at write time. It lays out every mesh and chip, decides which chips are local, and resolves each published router's
-Ethernet channels into the routers they name: its key, its peer on the other end of the link, whether the link wraps or
-the peer chip is on another MPI rank, and its sibling producers.
-
-**Describe** ([docs/DESCRIBE.md](docs/DESCRIBE.md)).
-
-Runs at write time. It describes the blocks stated once per manifest: the run, the fabric settings and the run's packet
-header type, the architecture's L1 areas and core registers, and each local mesh's credit transport.
-
-**Writer** ([docs/WRITER.md](docs/WRITER.md)).
-
-Turns `ManifestFacts` into the JSON. The writer is the one place that decides key names and shape. It writes each region
-and register as it is, with its type's name; it computes nothing.
-
-**Reader** ([docs/READER.md](docs/READER.md)).
-
-Reads the JSON back into `ManifestFacts`, beside the writer, for the stages that read the manifest in C++. It's strict:
-a key it doesn't read, or one it reads that's missing, fails, named by its JSON pointer.
+| Doc | Covers |
+| --- | --- |
+| **The model** | |
+| [docs/MODEL.md](docs/MODEL.md) | `ManifestFacts`: its tree, which stage fills each block, references, and the rules `validate_manifest` keeps |
+| **Build time** | |
+| [docs/BUILDER_HOOKS.md](docs/BUILDER_HOOKS.md) | Fabric's side: what fabric records, when each hook runs, the accessors the manifest reads, the footprint |
+| [docs/LOCAL_CHIP.md](docs/LOCAL_CHIP.md) | `describe_local_chip`: the chip from its routers, sibling producers, local sync, `PublishedChips` |
+| [docs/DESCRIBE_ROUTER.md](docs/DESCRIBE_ROUTER.md) | One router, whole: where each member comes from, and the checks |
+| [docs/FIELD_TABLES.md](docs/FIELD_TABLES.md) | How a value the kernel is fed becomes a field, and how every kernel input is accounted for |
+| **Write time** | |
+| [docs/DESCRIBE.md](docs/DESCRIBE.md) | `write_fabric_manifest` and `describe_manifest`: the run id, the run, fabric, arch, meshes and chips, and the file |
+| [docs/SERDE.md](docs/SERDE.md) | The model to JSON and back: the walker, where meaning goes, the hand-written envelope, fields layouts, strict reading |
+| **Reference** | |
+| [docs/FORMAT.md](docs/FORMAT.md) | Every block and key of the JSON, and a glossary |
+| [docs/FIELDS.md](docs/FIELDS.md) | Every field, generated from the source tables |
+| [docs/TYPE_REGISTRY.md](docs/TYPE_REGISTRY.md) | Every type the manifest may name, and the name each goes by |
 
 ## How it stays correct
 
 The manifest is only useful if it matches what ran. A few checks keep it that way, and each fails loudly rather than
 writing a wrong manifest:
 
-- **Every kernel input is accounted for.** Every named compile-time argument and define fed to a router kernel is read
-by a field table or the router pass, or listed as left out with a reason. A new argument fails fabric init until it
+- **Every kernel input is accounted for.** Every compile-time argument and define fed to a router kernel is read
+by a source table or `describe_router`, or listed as left out with a reason. A new argument fails fabric init until it
 is.
 - **Every type the manifest names is one decode can read.** Regions and stream registers are made only for registered
 types, so naming any other type fails the build. The registry also checks at compile time that every name is
 distinct, that each type can be rebuilt from its bytes, that every packet header type fabric can pick is registered,
 and that a stream register's type fits in its word, with an enum's every value under its role's read mask.
-- **Every stream register is where the stream assignment put it.** The router pass checks each stream register field's
+- **Every stream register is where the stream assignment put it.** `describe_router` checks each stream register field's
 stream id against the builder's `StreamAssignment` for the field's role, so a register the kernel reads elsewhere fails
 fabric init.
 - **A chip publishes every router its builder initialized**, so a manifest never silently misses a router.
-- **The writer and reader agree on every key.** Each manifest fixture reads the manifest back and writes it again, in
-both fields layouts, and the two must match. The reader is strict, so a key either side has that the other doesn't
-fails even when its value is a default.
+- **No two routers on a chip share a key**, so every router has its own path.
+- **The manifest keeps its own rules.** `validate_manifest` checks that references resolve, per-ERISC and
+per-VC lists line up and derived values follow their definitions, on every fixture's manifest and on every manifest the reader reads.
+- **Serde round trips.** Each manifest fixture reads the manifest back and writes it again, in both fields layouts, and
+the two must match. The reader is strict, so a key either side has that the other doesn't fails even when its value is
+a default.
 - **The file is all or nothing.** It's written to a temporary name and renamed into place, and a failure fails fabric
 init.
 
@@ -228,36 +217,42 @@ fails, naming what to update:
 
 | Change | What fails | What to edit |
 | --- | --- | --- |
-| New named compile-time argument | The router pass: "... is fed to the router, but neither a field table nor the router pass reads it" | A field table entry in `fabric_manifest_fields.hpp`, or an entry with a reason in `k_unrecorded_args` |
-| New define | The router pass: "the define ... is fed to the router, but the router pass does not read it" | Read it in the router pass and list it in `k_router_pass_defines`, or add it to `k_unrecorded_defines` with a reason |
-| Removed argument | `RouterArgs`: "... reads ..., but ERISC<n> wasn't given it" | Delete its table entry. An unrecorded entry for it is not detected; delete it by hand |
-| Router pass code reads a new argument | `RouterArgs`: "... reads ..., which no field table reads and k_router_pass_args does not list" | Add it to `k_router_pass_args` |
+| New compile-time argument or define | `describe_router`: "the router's kernel inputs don't match what the manifest reads", listing "... the manifest doesn't read it" | A member and its source table entry in `fabric_manifest_fields.hpp` or a read in `describe_router`, or an entry with a reason in `k_unrecorded_compile_time_args` or `k_unrecorded_defines` |
+| A new per-channel, per-VC or per-edge argument `describe_router` reads itself | The same, for the channels, VCs or edges the router doesn't have | Add it to `k_describe_router_indexed_args` (`fabric_manifest_padding.cpp`) so the padding past the router's own is claimed |
+| An argument fed only in some configs | `RouterArgs`: "... reads ..., which the builder feeds only when ... is on" | The entry's `emitted_when` |
+| Removed argument | `RouterArgs`: "... reads ..., but ERISC<n> wasn't given it" | Delete its table entry or the read. An unrecorded entry for it is not detected; delete it by hand |
+| New runtime argument word | `describe_router`: "the router was given ... runtime arguments on ERISC<n>, ... more than the kernel reads" | Its line in `parse_runtime_args` (`fabric_manifest_runtime_args.cpp`), then a `RuntimeArg` field or an entry in `k_unrecorded_runtime_args` |
+| `describe_router` code reads an argument listed as unrecorded | `describe_router`: "... the manifest reads it, so take it off the unrecorded lists" | Take it off `k_unrecorded_compile_time_args` or `k_unrecorded_defines` |
 | A new type in L1 or a stream register | The build: "The manifest names only registered types" | Add it to `RegisteredTypes` in `fabric_manifest_type_registry.hpp` |
-| A stream register moved to another role's stream, or a new role in a field table | The router pass: "field ... is fed stream id ..., but the stream assignment gives its role ... stream id ...", or "no field table describes a ... stream register" | The field's role in `fabric_manifest_fields.hpp`, or `get_assigned_stream_id` in the router pass |
+| A stream register moved to another role's stream, or a new role in a source table | `describe_router`: "field ... is fed stream id ..., but the stream assignment gives its role ... stream id ...", or "no source table describes a ... stream register" | The entry's role in `fabric_manifest_fields.hpp`, or `get_assigned_stream_id` in `describe_router` |
 | A new packet header template | The build: "A packet header type fabric can pick isn't in PacketHeaderTypes" | `PacketHeaderTypes` in `fabric_manifest_type_registry.hpp` |
 | A registered template whose argument equals its default | The build: "A registered type's name lost a template argument that equals its default" | A `manifest_type_name` specialization next to the existing two |
 | Two registered types with one name in different namespaces | The build: "Two registered types have the same name without their namespaces" | A `manifest_type_name` specialization for one of them |
-| New field category, field kind, Z port role, channel status or scratch role | The schema check, on the name in `vocabulary` | Its list in `fabric_manifest_schema.json` |
-| New label key (a key whose value is one of a fixed set of names) | Nothing | A list in `k_vocabulary_lists` (`fabric_manifest_model.hpp`), and the same name in the schema's `vocabulary` |
-| New computed fact | `WriterParserRoundTrip`, once the writer writes it: "... has keys this reader doesn't read" | The model, the router pass or topology pass, the writer, the reader, the tests, the schema, and that pass's doc |
-| A change to the JSON's shape | The schema check, and `WriterParserRoundTrip` | `fabric_manifest_schema.json`, `parse_manifest_json` and [docs/FORMAT.md](docs/FORMAT.md) |
-| A field table or unrecorded list change | `ManifestDocs.UpToDate` | Regenerate [docs/FIELDS.md](docs/FIELDS.md) ([docs/FIELD_TABLES.md](docs/FIELD_TABLES.md) says how) |
+| New label key (a key whose value is one of a fixed set of names) | Nothing | A list in `k_vocabulary_lists` (`fabric_manifest_model.hpp`) |
+| New computed fact | Nothing; the build, if no walker rule covers the member's type | The model member, and the `describe_*` that returns its block: `describe_router` for a router, `describe_local_chip` for a chip's local part, `describe_chip`, `describe_mesh` or `describe_manifest`'s others for the rest ([docs/MODEL.md](docs/MODEL.md), "Who fills each block"). The walker writes and reads it. Then [docs/FORMAT.md](docs/FORMAT.md) and that stage's doc |
+| A change to the JSON's shape | Nothing; the build, if no walker rule covers a new type | The model's types, or a wrapper type with its `ManifestSerializer` for a new shape ([docs/SERDE.md](docs/SERDE.md), "Where meaning goes"), and [docs/FORMAT.md](docs/FORMAT.md) |
+| A source table or unrecorded list change | `ManifestDocs.UpToDate` | Regenerate [docs/FIELDS.md](docs/FIELDS.md) ([docs/FIELD_TABLES.md](docs/FIELD_TABLES.md) says how) |
 
 ## Testing
 
 - `tests/scripts/run_fabric_manifest_tests.sh` runs everything that needs no fabric hardware: the device-free unit
-tests, the manifest fixtures on several mock clusters (1D and 2D, Wormhole and Blackhole, one mesh split across two
+tests (`fabric_manifest_unit_tests`), the manifest fixtures on several mock clusters (1D and 2D, Wormhole and Blackhole, one mesh split across two
 ranks, torus galaxies, the tensix mux, VC2, channel trimming's capture and profile, and four Blackhole galaxies as
-express meshes on four ranks), the schema check on every manifest they write, and the rank check on each run's
-manifests.
-- The manifest fixtures (`Manifest*Fixture` in `fabric_unit_tests`) are named outside hardware CI's fabric filters, so
-CI runs them only on mock clusters. On hardware they run by name, for example
-`fabric_unit_tests --gtest_filter='Manifest2DFixture.*'`.
-- `tests/tt_metal/tt_fabric/fabric_manifest/check_manifest_schema.py` checks any manifest against the schema. It needs
-  `jsonschema`:
-  ```bash
-  python3 tests/tt_metal/tt_fabric/fabric_manifest/check_manifest_schema.py generated/fabric
-  ```
+express meshes on four ranks), and the rank check on each run's manifests.
+- The tests are laid out under `tests/tt_metal/tt_fabric/fabric_manifest/`: `unit/` holds the device-free tests, built
+as `fabric_manifest_unit_tests`; `device/` holds the manifest fixtures, in `fabric_unit_tests`; and `support/` holds
+what both use: the hand-built facts, and the device-free checks, which the unit tests run on those facts and every
+fixture runs on what it wrote.
+- Each manifest fixture runs every check as its own test, named by the check, e.g. `Manifest2DFixture.Checks/RouterLink`.
+A new device-free check goes in `device_free_manifest_checks` (`support/manifest_checks.cpp`), and a new live check in
+`k_live_checks` (`device/test_manifest_fixtures.cpp`); every fixture then runs it.
+- The tests check the manifest, not fabric. A live check compares what the manifest says with its source: ControlPlane,
+the HAL, the builder or the run options. A rule the manifest sets for itself, such as a reference resolving, goes in
+`validate_manifest` (`fabric_manifest_validate.hpp`), which the `Valid` check runs on every fixture's manifest and
+`ManifestValidators.*` runs on the hand-built facts. A rule about how fabric behaves, such as two routers on a link
+naming each other, is fabric's to test.
+- The manifest fixtures (`Manifest*Fixture`) are named outside hardware CI's fabric filters, so CI runs them only on
+mock clusters. On hardware they run by name, for example `fabric_unit_tests --gtest_filter='Manifest2DFixture.*'`.
 - `tests/tt_metal/tt_fabric/fabric_manifest/check_manifest_ranks.py` checks that one run's per-rank manifests fit
 together: every chip is local in exactly one rank, and a router whose peer is on another rank's chip names a router
 that rank wrote, which names it back:

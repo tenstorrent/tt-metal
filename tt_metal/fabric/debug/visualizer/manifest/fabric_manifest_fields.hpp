@@ -10,14 +10,20 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
+#include <string>
 #include <string_view>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
 
 #include <enchantum/enchantum.hpp>
+#include <fmt/format.h>
+#include <reflect>
 #include <hostdevcommon/fabric_common.h>
+#include <tt_stl/assert.hpp>
 #include <tt_stl/type_name.hpp>
 
 #include "tt_metal/fabric/erisc_datamover_builder.hpp"
@@ -44,117 +50,65 @@ enum class ArgIndex : uint8_t {
     VC_AND_EDGE,
 };
 
-// The channel or edge a per-channel or per-edge field is read for. Zero for router and ERISC fields.
+// One part of the router that indexed arguments are fed for, a VC, channel or edge, as the numbers that fill an
+// argument's {}: its ArgIndex picks which (format_arg_name). describe_router makes one per part
+// (RouterFieldIndices) and reads the part's arguments at it; the builder's feeds at any other are padding. Zero where
+// the part has no such number, and for router and ERISC fields.
 struct FieldIndex {
+    // A channel's index over this router's own channel counts, as most per-channel tables are indexed.
     uint32_t compact = 0;
+    // A sender channel's index over the fabric's maximum counts, as the free-slots stream table is indexed.
     uint32_t fabric_position = 0;
     uint32_t vc = 0;
-    // A sender channel's index within its VC.
+    // A channel's index within its VC.
     uint32_t channel = 0;
+    // An edge's number, from 1.
     uint32_t edge = 0;
-    // The edge's rank among the router's edges, VC0's before VC1's, which its teardown semaphore is indexed by.
-    uint32_t teardown = 0;
 };
 
-// When the builder emits a named argument.
-enum class Emitted : uint8_t {
-    ALWAYS,
-    // Only when 2D routing is on. On 1D the field is left out.
-    FABRIC_2D,
-    // Only with the channel trimming capture on (ENABLE_CHANNEL_TRIMMING_RESOURCE_USAGE_CAPTURE).
-    CHANNEL_TRIMMING_CAPTURE,
-    // Only with deadlock avoidance on (ENABLE_DEADLOCK_AVOIDANCE): VC0 runs bubble flow control.
-    DEADLOCK_AVOIDANCE,
-};
-
-// A named compile-time argument, e.g. "EDM_STATUS_PTR_ADDR", or "SENDER_CH_{}_IS_INJECTION" for each channel.
-struct NamedArg {
+// A compile-time argument, e.g. "EDM_STATUS_PTR_ADDR", or "SENDER_CH_{}_IS_INJECTION" for each channel.
+struct CompileTimeArg {
     template <std::size_t N>
-    constexpr NamedArg(const char (&name)[N], ArgIndex index = ArgIndex::NONE, Emitted emitted = Emitted::ALWAYS) :
-        name(name, N - 1), index(index), emitted(emitted) {}
+    constexpr CompileTimeArg(
+        const char (&name)[N],
+        ArgIndex index = ArgIndex::NONE,
+        std::optional<std::string_view> emitted_when = std::nullopt) :
+        name(name, N - 1), index(index), emitted_when(emitted_when) {}
     std::string_view name;
     ArgIndex index;
-    Emitted emitted;
+    // The compile-time argument whose nonzero value makes the builder emit this one, e.g. "IS_2D_FABRIC". Null: the
+    // builder always emits it.
+    std::optional<std::string_view> emitted_when;
 };
 
-// A per-channel or per-edge builder member the router or the producer gets as a runtime argument. Runtime arguments
-// are positional, so the field reads the member get_runtime_args pushes.
-struct BuilderMember {
-    uint32_t (*read)(const FabricEriscDatamoverBuilder& builder, const FieldIndex& index);
+// A runtime argument, by the label parse_runtime_args gives its value, e.g. "SENDER_CH_{}_CONNECTION_SEMAPHORE_ID"
+// for each channel, or "VC{}_DOWNSTREAM_EDGE_{}_BUFFER_BASE" for each edge (fabric_manifest_runtime_args.hpp).
+// Explicit, so a bare name as a field's source is a CompileTimeArg.
+struct RuntimeArg {
+    template <std::size_t N>
+    constexpr explicit RuntimeArg(const char (&name)[N], ArgIndex index = ArgIndex::NONE) :
+        name(name, N - 1), index(index) {}
+    std::string_view name;
+    ArgIndex index;
 };
 
 // What the kernel is fed that holds a field: the address, the stream id or the value.
-using Source = std::variant<NamedArg, BuilderMember>;
+using Source = std::variant<CompileTimeArg, RuntimeArg>;
 
-// An L1 region before the router pass knows its address. A field table entry holds one, and the router pass makes it a
-// content::L1 at the address the kernel is fed.
-struct L1Field {
-    uint32_t num_elements = 1;
-    uint32_t element_size = 0;
-    std::string_view type;
-};
-
-// Registers an L1 field of `num_elements` Ts, `element_size` bytes apart.
-template <typename T>
-constexpr L1Field register_l1_field(uint32_t num_elements = 1, uint32_t element_size = sizeof(T)) {
-    return {.num_elements = num_elements, .element_size = element_size, .type = get_manifest_type_name<T>()};
-}
-
-// A stream register before the router pass knows its stream id. The router pass checks the id against the stream
-// assignment for `role`, and turns it and the role's register into the register's address.
-struct StreamRegField {
-    // For a sender channel's free slots, the role on VC0 and VC1; the router pass resolves VC2's pinned role.
-    StreamRegisterRole role;
-    std::string_view type;
-};
-
-// Registers a stream register whose value, under its role's read mask, is a T. An enum's every value must fit under
-// the mask, or the router could never read it.
-template <typename T>
-constexpr StreamRegField register_stream_field(StreamRegisterRole role) {
-    static_assert(sizeof(T) <= sizeof(uint32_t), "A stream register holds one word, so its value fits in a uint32_t");
-    if constexpr (std::is_enum_v<T>) {
-        const uint32_t read_mask = get_stream_register_read_mask(role);
-        for (const T value : enchantum::values<T>) {
-            if ((static_cast<uint32_t>(value) & ~read_mask) != 0) {
-                throw "A stream register's enum has a value outside the bits its role's read mask keeps";
-            }
-        }
+// `arg`'s name (a CompileTimeArg's name or a RuntimeArg's label) for the part at `index`: each {} filled with the
+// number its ArgIndex names. For example SENDER_CH_{}_IS_INJECTION (COMPACT) at compact 3 is SENDER_CH_3_IS_INJECTION.
+template <typename Arg>
+std::string format_arg_name(const Arg& arg, const FieldIndex& index) {
+    const auto fill = [&](auto... numbers) { return fmt::format(fmt::runtime(arg.name), numbers...); };
+    switch (arg.index) {
+        case ArgIndex::NONE: return std::string(arg.name);
+        case ArgIndex::COMPACT: return fill(index.compact);
+        case ArgIndex::VC: return fill(index.vc);
+        case ArgIndex::FABRIC_POSITION: return fill(index.fabric_position);
+        case ArgIndex::VC_AND_EDGE: return fill(index.vc, index.edge);
     }
-    return {.role = role, .type = get_manifest_type_name<T>()};
+    TT_THROW("Fabric manifest: argument {} has an unknown index {}", arg.name, static_cast<int>(arg.index));
 }
-
-// A configuration enum's value before the router pass reads it. The router pass names the value with `name_value` and
-// makes it a content::Enum.
-struct EnumField {
-    // The enum's name.
-    std::string_view type;
-    // The enumerator `value` names, or nullopt when it names none.
-    std::optional<std::string_view> (*name_value)(uint32_t value) = nullptr;
-};
-
-template <typename E>
-    requires std::is_enum_v<E>
-constexpr EnumField enum_of() {
-    return {
-        .type = ttsl::short_type_name<E>,
-        .name_value = [](uint32_t value) -> std::optional<std::string_view> {
-            using Underlying = std::underlying_type_t<E>;
-            if (!std::in_range<Underlying>(value)) {
-                return std::nullopt;
-            }
-            const auto enumerator = enchantum::cast<E>(static_cast<Underlying>(value));
-            if (!enumerator.has_value()) {
-                return std::nullopt;
-            }
-            return enchantum::to_string(*enumerator);
-        },
-    };
-}
-
-// What a table entry holds: a content (fabric_manifest_model.hpp) before the router pass reads its argument. An L1
-// region has no address yet, a stream register no stream id, and an enum no value.
-using FieldContent = std::variant<L1Field, StreamRegField, content::Number, content::Flag, EnumField>;
 
 // A member every entry sets: it has no default, so an entry that leaves it out does not compile.
 template <typename T>
@@ -165,599 +119,685 @@ struct Required {
     T value;
 };
 
-struct RouterField {
-    // The field's key in the manifest.
-    Required<std::string_view> key;
+// ============ Source tables ============
+//
+// A typed fields struct (DownstreamEdgeFields, ...) holds what each ERISC is fed for one router, channel or edge, one
+// member per input. Its source table, SourceTable<Fields>::sources, has one MemberSource per member, in declaration
+// order, saying which input fills it; sources_match_members checks the two agree when the table is compiled. The member
+// is the JSON key, and its type says what the input holds:
+//
+//   std::optional<L1At<T>>         an L1 address, of Ts; null at address 0, a buffer the builder didn't allocate
+//   std::optional<StreamReg<T>>    a stream id, whose register holds a T; null at k_unused_stream_id
+//   uint32_t                       a number
+//   bool                           a flag, 0 or 1
+//   an enum                        a configuration enum's value, which must name an enumerator
+//   std::optional<any of the last three>   the same, for an input fed only in some configs
+//                                          (CompileTimeArg::emitted_when): null when it isn't fed
+
+// Where one member of a typed fields struct comes from, and what it is.
+struct MemberSource {
+    // The member's name, and so its JSON key.
+    Required<std::string_view> member;
     Source source;
     Required<FieldCategory> category;
-    Required<FieldContent> content;
-    Required<std::string_view> description;
-    // The key of the field in the same table whose value, on the same ERISC, says whether the kernel writes this L1
-    // field's region: it's active when that value is nonzero. Null: the kernel writes it whenever it's allocated.
-    std::optional<std::string_view> written_when;
+    // A StreamReg member's role: the stream assignment checks its stream id, and the role gives its read mask.
+    std::optional<StreamRegisterRole> role;
+    // An L1At member's number of elements.
+    uint32_t num_elements = 1;
+    // For an L1At member, the member of the same struct whose value, on the same ERISC, says whether the kernel writes
+    // the region: it's active when that value is nonzero. Null: the kernel writes it whenever it's allocated.
+    std::optional<std::string_view> active_when;
 };
 
-inline constexpr auto k_router_fields = [] {
-    using enum FieldCategory;
-    return std::array{
-        // Lifecycle
-        RouterField{
-            .key = "edm_status",
-            .source = "EDM_STATUS_PTR_ADDR",
-            .category = LIFECYCLE,
-            .content = register_l1_field<EDMStatus>(),
-            .description = "How far the router has come through startup and teardown.",
-        },
-        RouterField{
-            .key = "termination_signal",
-            .source = "TERMINATION_SIGNAL_ADDR",
-            .category = LIFECYCLE,
-            .content = register_l1_field<TerminationSignal>(),
-            .description = "Where the router is told to stop.",
-        },
-        RouterField{
-            .key = "local_sync",
-            .source = "EDM_LOCAL_SYNC_PTR_ADDR",
-            .category = LIFECYCLE,
-            .content = register_l1_field<uint32_t>(),
-            .description = "The count the chip's routers sync through at startup: the others notify the master "
-                           "router, which then notifies them all.",
-        },
-        RouterField{
-            .key = "local_tensix_sync",
-            .source = "EDM_LOCAL_TENSIX_SYNC_PTR_ADDR",
-            .category = LIFECYCLE,
-            .content = register_l1_field<uint32_t>(),
-            .description = "The count the router waits on until its downstream tensix connections are ready.",
-        },
-        RouterField{
-            .key = "handshake",
-            .source = "HANDSHAKE_ADDR",
-            .category = LIFECYCLE,
-            .content = register_l1_field<erisc::datamover::handshake::handshake_info_t>(),
-            .description = "The Ethernet handshake scratch. Each end of the link writes its scratch into the first "
-                           "16 bytes of the other's.",
-        },
-        RouterField{
-            .key = "handshake_sender",
-            .source = "IS_HANDSHAKE_SENDER",
-            .category = LIFECYCLE,
-            .content = content::Flag{},
-            .description = "Whether this end writes first: the sender repeats its write until the reply lands in its "
-                           "own scratch, and the receiver waits for the sender's write and then replies once. The two "
-                           "ends of a link differ.",
-        },
-        RouterField{
-            .key = "erisc_sync",
-            .source = "MULTI_RISC_TEARDOWN_SYNC_STREAM_ID",
-            .category = LIFECYCLE,
-            .content = register_stream_field<uint32_t>(ScratchRole::MULTI_RISC_TEARDOWN_SYNC),
-            .description = "The register the router's ERISCs sync through at startup and teardown, led by ERISC0. "
-                           "Unused when the router runs one ERISC.",
-        },
-        RouterField{
-            .key = "retrain_sync",
-            .source = "ETH_RETRAIN_LINK_SYNC_STREAM_ID",
-            .category = LIFECYCLE,
-            .content = register_stream_field<CoordinatedEriscContextSwitchState>(ScratchRole::ETH_RETRAIN_LINK_SYNC),
-            .description = "The register the router's ERISCs sync through to retrain the link, led by the ERISC that "
-                           "context switches.",
-        },
+// What one set of a source table's fields belongs to. It decides how the table's arguments are indexed: the router's
+// take no index, a channel's `ArgIndex::COMPACT` arguments are indexed by that kind of channel, and an edge's by the
+// edge. Its lower_enum_name is the fields' key in the manifest's field_categories.
+enum class FieldsOwner : uint8_t { ROUTER, SENDER_CHANNEL, RECEIVER_CHANNEL, DOWNSTREAM_EDGE };
 
-        // Flow control
-        RouterField{
-            .key = "notify_worker_src",
-            .source = "NOTIFY_WORKER_OF_READ_COUNTER_UPDATE_SRC_ADDR",
-            .category = FLOW_CONTROL,
-            .content = register_l1_field<uint32_t>(),
-            .description = "Where the router stages the source of the inline write that updates a producer's read "
-                           "counter. Allocated only on Blackhole.",
-        },
+// A typed fields struct's source table:
+//   - `static constexpr FieldsOwner owner`: what the fields belong to.
+//   - `static constexpr std::string_view fields_path`: where each owner's fields sit in the manifest, below the chip.
+//   - `static constexpr std::array<MemberSource, N> sources`: one per member.
+// A table is also listed in SourcedFieldsTypes, below the tables, which every walk over all tables reads.
+template <typename Fields>
+struct SourceTable;
 
-        // Kernel parameters. Under DEBUG_PRINT_ENABLED the kernel ignores the context switch interval and the
-        // handshake context switch timeout, and uses its own.
-        RouterField{
-            .key = "my_direction",
-            .source = "MY_DIRECTION",
-            .category = KERNEL_PARAMS,
-            .content = enum_of<eth_chan_directions>(),
-            .description = "The direction the router faces, which the kernel picks its downstream channels and "
-                           "free-slot registers by. The router's key uses ControlPlane's direction.",
-        },
-        RouterField{
-            .key = "wait_for_host_signal",
-            .source = "WAIT_FOR_HOST_SIGNAL",
-            .category = KERNEL_PARAMS,
-            .content = content::Flag{},
-            .description = "Whether the router takes part in the chip's startup sync through local_sync. Without it, "
-                           "the kernel ignores its local sync arguments.",
-        },
-        RouterField{
-            .key = "idle_context_switching",
-            .source = "IDLE_CONTEXT_SWITCHING",
-            .category = KERNEL_PARAMS,
-            .content = content::Flag{},
-            .description = "Whether the router context switches only once idle, rather than every interval.",
-        },
-        RouterField{
-            .key = "context_switch_interval",
-            .source = "SWITCH_INTERVAL",
-            .category = KERNEL_PARAMS,
-            .content = content::Number{},
-            .description = "How many main loop iterations go by between context switches to base firmware; with "
-                           "idle_context_switching, how many in a row without progress.",
-        },
-        RouterField{
-            .key = "handshake_context_switch_timeout",
-            .source = "DEFAULT_HANDSHAKE_CONTEXT_SWITCH_TIMEOUT",
-            .category = KERNEL_PARAMS,
-            .content = content::Number{},
-            .description = "How many writes the handshake sender makes before it gives base firmware a turn to "
-                           "route, and then starts counting again.",
-        },
-        RouterField{
-            .key = "txq_spin_wait_completion_ack",
-            .source = "ETH_TXQ_SPIN_WAIT_RECEIVER_SEND_COMPLETION_ACK",
-            .category = KERNEL_PARAMS,
-            .content = content::Flag{},
-            .description = "The same, for a receiver's completion ack.",
-        },
-        RouterField{
-            .key = "txq_accept_ahead",
-            .source = "DEFAULT_NUM_ETH_TXQ_DATA_PACKET_ACCEPT_AHEAD",
-            .category = KERNEL_PARAMS,
-            .content = content::Number{},
-            .description = "How many packets each Ethernet TX queue accepts before the earlier ones are sent. "
-                           "Written to both queues' ETH_TXQ_DATA_PACKET_ACCEPT_AHEAD register at startup.",
-        },
-        RouterField{
-            .key = "txq_seq_update_timeout",
-            .source = "ETH_TXQ_SEQ_UPDATE_TIMEOUT",
-            .category = KERNEL_PARAMS,
-            .content = content::Number{},
-            .description = "The Ethernet TX queues' keepalive period while the router runs, in cycles: how long an "
-                           "idle queue waits before it sends its paired RX queue's acknowledgements.",
-        },
-        RouterField{
-            .key = "risc_cpu_data_cache",
-            .source = "ENABLE_RISC_CPU_DATA_CACHE",
-            .category = KERNEL_PARAMS,
-            .content = content::Flag{},
-            .description = "Whether the kernel treats the RISC's data cache as on, and so invalidates it before "
-                           "reading what other cores write to its L1.",
-        },
-        RouterField{
-            .key = "vc0_bubble_flow_control",
-            .source = "ENABLE_DEADLOCK_AVOIDANCE",
-            .category = KERNEL_PARAMS,
-            .content = content::Flag{},
-            .description = "Whether VC0 runs bubble flow control for deadlock avoidance, which adds first-level acks: "
-                           "VC0 senders then also get credits back when the peer receives a packet (acked).",
-        },
-        RouterField{
-            .key = "injection_min_free_slots",
-            .source =
-                NamedArg{
-                    "BUBBLE_FLOW_CONTROL_INJECTION_SENDER_CHANNEL_MIN_FREE_SLOTS",
-                    ArgIndex::NONE,
-                    Emitted::DEADLOCK_AVOIDANCE},
-            .category = FLOW_CONTROL,
-            .content = content::Number{},
-            .description = "With bubble flow control, the free slots an injection channel needs in the peer's VC0 "
-                           "receiver before it sends.",
-        },
-        RouterField{
-            .key = "speedy_vc0",
-            .source = "ENABLE_SPEEDY_VC0",
-            .category = KERNEL_PARAMS,
-            .content = content::Flag{},
-            .description = "Whether the builder made VC0 a speedy router: a worker-only VC0 whose receiver only "
-                           "delivers to this chip, with no bubble flow control or first-level acks. The kernel doesn't "
-                           "act on this flag: the builder applies the choice by setting VC0's receiver "
-                           "forwarding_disabled and turning vc0_bubble_flow_control off.",
-        },
+// A source table's rows (SourceTable<Fields>::sources), for code that takes any table's.
+using SourceTableRows = std::span<const MemberSource>;
 
-        // Diagnostics
-        RouterField{
-            .key = "perf_telemetry",
-            .source = "PERF_TELEMETRY_BUFFER_ADDR",
-            .category = DIAGNOSTICS,
-            .content = register_l1_field<std::byte>(
-                static_cast<uint32_t>(FabricEriscDatamoverConfig::perf_telemetry_buffer_size), 1),
-            .description = "Where the router records its bandwidth telemetry, when bandwidth telemetry is on. "
-                           "Allocated only then, except on Blackhole, which always allocates it.",
-            .written_when = "perf_telemetry_mode",
-        },
-        RouterField{
-            .key = "code_profiling",
-            .source = "CODE_PROFILING_BUFFER_ADDR",
-            .category = DIAGNOSTICS,
-            .content = register_l1_field<CodeProfilingTimerResult>(get_max_code_profiling_timer_types()),
-            .description = "Where the router accumulates each code profiling timer's cycles and captures, one result "
-                           "per timer type. Allocated only with code profiling on.",
-            .written_when = "code_profiling_timers",
-        },
-        RouterField{
-            .key = "channel_trimming_capture_enabled",
-            .source = "ENABLE_CHANNEL_TRIMMING_RESOURCE_USAGE_CAPTURE",
-            .category = DIAGNOSTICS,
-            .content = content::Flag{},
-            .description = "Whether the router records which of its channels carry traffic, for a later run to trim "
-                           "the unused ones.",
-        },
-        RouterField{
-            .key = "channel_trimming_capture",
-            .source =
-                NamedArg{"RESOURCE_USAGE_CAPTURE_OUTPUT_L1_ADDRESS", ArgIndex::NONE, Emitted::CHANNEL_TRIMMING_CAPTURE},
-            .category = DIAGNOSTICS,
-            .content = register_l1_field<ChannelTrimmingOverrides>(),
-            .description = "Where it records them: the packet sizes each sender channel saw, and which sender and "
-                           "receiver channels carried traffic.",
-            .written_when = "channel_trimming_capture_enabled",
-        },
+// What a typed fields member holds, with a gated member's optional taken off. UNSUPPORTED for a type the generic fill
+// doesn't fill: sources_match_members rejects it.
+enum class MemberKind : uint8_t { L1, STREAM_REG, NUMBER, FLAG, ENUM, UNSUPPORTED };
 
-        // What differs between a router's ERISCs by design: each one's role, its handshake, and its context switching.
-        RouterField{
-            .key = "local_handshake_master",
-            .source = "IS_LOCAL_HANDSHAKE_MASTER",
-            .category = LIFECYCLE,
-            .content = content::Flag{},
-            .description = "Whether this ERISC leads the chip's startup sync (the chip's local_sync). The kernel reads "
-                           "it only with wait_for_host_signal.",
-        },
-        RouterField{
-            .key = "handshake_enabled",
-            .source = "ENABLE_ETHERNET_HANDSHAKE",
-            .category = KERNEL_PARAMS,
-            .content = content::Flag{},
-            .description = "Whether this ERISC runs the Ethernet handshake with the peer at startup.",
-        },
-        RouterField{
-            .key = "context_switch_enabled",
-            .source = "ENABLE_CONTEXT_SWITCH",
-            .category = KERNEL_PARAMS,
-            .content = content::Flag{},
-            .description = "Whether this ERISC hands control back to base firmware.",
-        },
-        RouterField{
-            .key = "opens_vc0_downstream_connections",
-            .source = "OPEN_DOWNSTREAM_VC0_CONNECTIONS",
-            .category = LIFECYCLE,
-            .content = content::Flag{},
-            .description = "Whether this ERISC opens the router's VC0 connections to its downstream routers at "
-                           "startup: set when it runs receiver 0's step.",
-        },
-        RouterField{
-            .key = "opens_vc1_downstream_connections",
-            .source = "OPEN_DOWNSTREAM_VC1_CONNECTIONS",
-            .category = LIFECYCLE,
-            .content = content::Flag{},
-            .description = "Whether this ERISC opens the router's VC1 connections to its downstream routers at "
-                           "startup: set when it runs receiver 0's step on a router that crosses VC0 traffic over to "
-                           "VC1, or receiver 1's step on a router that services VC1. The kernel reads it only on a "
-                           "router with VC1 senders (ACTUAL_VC1_SENDER_CHANNELS > 0).",
-        },
-        RouterField{
-            .key = "teardown_check_iterations",
-            .source = "ITERATIONS_BETWEEN_CTX_SWITCH_AND_TEARDOWN_CHECKS",
-            .category = KERNEL_PARAMS,
-            .content = content::Number{},
-            .description = "How many passes over its channel steps the main loop makes between its checks for "
-                           "termination and context switching.",
-        },
-        RouterField{
-            .key = "telemetry_stats_mask",
-            .source = "FABRIC_TELEMETRY_STATS_MASK",
-            .category = KERNEL_PARAMS,
-            .content = content::Number{},
-            .description = "The FabricTelemetryStatistic bits this ERISC collects; 0 when its telemetry is off.",
-        },
-        RouterField{
-            .key = "telemetry_enabled",
-            .source = "ENABLE_FABRIC_TELEMETRY",
-            .category = DIAGNOSTICS,
-            .content = content::Flag{},
-            .description = "Whether this ERISC collects fabric telemetry. telemetry_stats_mask says which statistics.",
-        },
-        RouterField{
-            .key = "perf_telemetry_mode",
-            .source = "PERF_TELEMETRY_MODE",
-            .category = DIAGNOSTICS,
-            .content = content::Number{},
-            .description = "The kernel's PerfTelemetryRecorderType: 0 for none, 1 for low-resolution bandwidth. The "
-                           "enum is device-side only, so the value is written as a number.",
-        },
-        RouterField{
-            .key = "code_profiling_timers",
-            .source = "CODE_PROFILING_ENABLED_TIMERS",
-            .category = DIAGNOSTICS,
-            .content = content::Number{},
-            .description = "The CodeProfilingTimerType bits the kernel times; 0 when code profiling is off.",
-        },
-        RouterField{
-            .key = "sender_txq",
-            .source = "SENDER_TXQ_ID",
-            .category = KERNEL_PARAMS,
-            .content = content::Number{},
-            .description = "The Ethernet TX queue the router sends packets on.",
-        },
-        RouterField{
-            .key = "receiver_txq",
-            .source = "RECEIVER_TXQ_ID",
-            .category = KERNEL_PARAMS,
-            .content = content::Number{},
-            .description = "The Ethernet TX queue the router sends credits back on: 1 in 2-ERISC mode, otherwise the "
-                           "sender's.",
-        },
-        RouterField{
-            .key = "intermesh_router",
-            .source = "IS_INTERMESH_ROUTER",
-            .category = KERNEL_PARAMS,
-            .content = content::Flag{},
-            .description = "Whether the router's link goes to another mesh.",
-        },
-        RouterField{
-            .key = "intermesh_edge",
-            .source = "IS_INTERMESH_ROUTER_ON_EDGE",
-            .category = KERNEL_PARAMS,
-            .content = content::Flag{},
-            .description = "Whether the router's channel is one of the chip's inter-mesh-facing channels "
-                           "(ControlPlane::get_intermesh_facing_eth_chans).",
-        },
-        RouterField{
-            .key = "intramesh_edge",
-            .source = "IS_INTRAMESH_ROUTER_ON_EDGE",
-            .category = KERNEL_PARAMS,
-            .content = content::Flag{},
-            .description = "Whether the router is an intra-mesh router on a chip with inter-mesh links, which checks "
-                           "each packet for an inter-mesh exit.",
-        },
-        RouterField{
-            .key = "vc0_downstream_edm_size",
-            .source = "VC0_DOWNSTREAM_EDM_SIZE",
-            .category = KERNEL_PARAMS,
-            .content = content::Number{},
-            .description = "The number of entries in the router's VC0 downstream array: one past the highest compact "
-                           "entry the builder connected on VC0, and at least 1, so an entry below it can have no "
-                           "sibling behind it. The router forwards on VC0 only to entries below it (the router's "
-                           "live_downstreams).",
-        },
-        RouterField{
-            .key = "vc1_downstream_edm_size",
-            .source = "VC1_DOWNSTREAM_EDM_SIZE",
-            .category = KERNEL_PARAMS,
-            .content = content::Number{},
-            .description = "The same for VC1; 0 when the router has no VC1 receiver. Only VC0 and VC1 forward to "
-                           "sibling routers, so the kernel has no other VC's size.",
-        },
-        RouterField{
-            .key = "mesh_x_size",
-            .source = NamedArg{"MESH_X_SIZE", ArgIndex::NONE, Emitted::FABRIC_2D},
-            .category = KERNEL_PARAMS,
-            .content = content::Number{},
-            .description = "The mesh's columns, which bound the router's 2D route table.",
-        },
-        RouterField{
-            .key = "mesh_y_size",
-            .source = NamedArg{"MESH_Y_SIZE", ArgIndex::NONE, Emitted::FABRIC_2D},
-            .category = KERNEL_PARAMS,
-            .content = content::Number{},
-            .description = "The mesh's rows, which bound the router's 2D route table.",
-        },
-    };
-}();
+template <typename Member>
+consteval MemberKind member_kind() {
+    if constexpr (ttsl::is_specialization_v<Member, std::optional>) {
+        using Value = typename Member::value_type;
+        if constexpr (is_l1_at_v<Value>) {
+            return MemberKind::L1;
+        } else if constexpr (is_stream_reg_v<Value>) {
+            return MemberKind::STREAM_REG;
+        } else if constexpr (ttsl::is_specialization_v<Value, std::optional>) {
+            return MemberKind::UNSUPPORTED;
+        } else {
+            return member_kind<Value>();
+        }
+    } else if constexpr (std::is_same_v<Member, bool>) {
+        return MemberKind::FLAG;
+    } else if constexpr (std::is_same_v<Member, uint32_t>) {
+        return MemberKind::NUMBER;
+    } else if constexpr (std::is_enum_v<Member>) {
+        return MemberKind::ENUM;
+    } else {
+        return MemberKind::UNSUPPORTED;
+    }
+}
 
-inline constexpr auto k_sender_channel_fields = [] {
-    using enum FieldCategory;
-    return std::array{
-        RouterField{
-            .key = "is_injection_channel",
-            .source = NamedArg{"SENDER_CH_{}_IS_INJECTION", ArgIndex::COMPACT},
-            .category = FLOW_CONTROL,
-            .content = content::Flag{},
-            .description = "Whether the channel injects traffic into the fabric. With deadlock avoidance on, an "
-                           "injection channel uses bubble flow control.",
-        },
-        RouterField{
-            .key = "free_slots",
-            .source = NamedArg{"SENDER_CHANNEL_{}_FREE_SLOTS_STREAM_ID", ArgIndex::FABRIC_POSITION},
-            .category = FLOW_CONTROL,
-            .content = register_stream_field<uint32_t>(StreamRole::SENDER_FREE_SLOTS),
-            .description = "The channel's slots not holding a packet waiting to be sent: the producer takes one per "
-                           "packet it writes, and the router returns it as soon as it sends the packet over Ethernet. "
-                           "The producer gets its credit back later: at the peer receiver's first-level ack, or when "
-                           "the packet's completion group there completes (the peer receiver's "
-                           "completion_group_size).",
-        },
-        RouterField{
-            .key = "producer_credit_return_noc",
-            .source = NamedArg{"SENDER_CH_{}_ACK_NOC_ID", ArgIndex::COMPACT},
-            .category = FLOW_CONTROL,
-            .content = content::Number{},
-            .description = "The NoC the router returns the producer's credits on.",
-        },
-        RouterField{
-            .key = "producer_credit_return_cmd_buf",
-            .source = NamedArg{"SENDER_CH_{}_ACK_CMD_BUF_ID", ArgIndex::COMPACT},
-            .category = FLOW_CONTROL,
-            .content = enum_of<FabricEriscDatamoverConfig::NocCmdBuf>(),
-            .description = "The NoC command buffer it returns them through.",
-        },
-        RouterField{
-            .key = "connection",
-            .source = BuilderMember{[](const FabricEriscDatamoverBuilder& builder, const FieldIndex& index) {
-                return static_cast<uint32_t>(builder.sender_channels_connection_semaphore_id[index.compact]);
-            }},
-            .category = CONTROL_INFO,
-            .content = register_l1_field<connection_interface::ConnectionValue>(),
-            .description = "The state of the producer's connection: the producer writes open and close requested, and "
-                           "the router writes unused once it has torn the connection down. In the router's runtime "
-                           "args.",
-        },
-        RouterField{
-            .key = "conn_info",
-            .source = NamedArg{"LOCAL_SENDER_CH_{}_CONN_INFO_ADDR", ArgIndex::COMPACT},
-            .category = CONTROL_INFO,
-            .content = register_l1_field<EDMChannelWorkerLocationInfo>(),
-            .description = "Where the producer writes where it is, and the router its read counter.",
-        },
-        RouterField{
-            .key = "buffer_index_sem",
-            // What the builder gives the router to reset at startup (get_runtime_args): set only on the channels it
-            // treats as worker channels. A sibling router's adapter never keeps a cursor, so the others are 0, which
-            // leaves the field null.
-            .source = BuilderMember{[](const FabricEriscDatamoverBuilder& builder, const FieldIndex& index) {
-                return static_cast<uint32_t>(
-                    builder.downstream_vcs_sender_channel_buffer_index_semaphore_id[index.compact]);
-            }},
-            .category = CONTROL_INFO,
-            .content = register_l1_field<SenderChannelProducerCursor>(),
-            .description = "Where the worker channel's producer keeps its write cursor across connections, for the "
-                           "next producer to pick up. In the producer's runtime args, from the channel's connection "
-                           "spec, and the router's, which zeroes it at startup. Null on the other channels, whose "
-                           "producer keeps none.",
-        },
-        RouterField{
-            .key = "static_connection",
-            .source = NamedArg{"SENDER_CH_{}_WAIT_STATIC_CONNECTION", ArgIndex::COMPACT},
-            .category = CONTROL_INFO,
-            .content = content::Flag{},
-            .description = "Whether a sibling router connects to the channel once, at startup: before its main loop, "
-                           "each ERISC that runs the channel waits for that connection. The builder gives an ERISC "
-                           "that doesn't run it 0.",
-        },
-        RouterField{
-            .key = "live_check_skip",
-            .source = NamedArg{"SENDER_CH_{}_LIVE_CHECK_SKIP", ArgIndex::COMPACT},
-            .category = CONTROL_INFO,
-            .content = content::Flag{},
-            .description = "Whether the router skips the connection liveness check on the channel: it has a static "
-                           "peer, or the builder forces the skip.",
-        },
-    };
-}();
+// The type of Fields' member at Index.
+template <typename Fields, std::size_t Index>
+using fields_member_t = std::remove_cvref_t<decltype(reflect::get<Index>(std::declval<Fields&>()))>;
 
-inline constexpr auto k_receiver_channel_fields = [] {
-    using enum FieldCategory;
-    return std::array{
-        RouterField{
-            .key = "forwarding_disabled",
-            .source = NamedArg{"DISABLE_RX_CH{}_FORWARDING", ArgIndex::VC},
-            .category = KERNEL_PARAMS,
-            .content = content::Flag{},
-            .description = "Whether the receiver forwards nothing to sibling routers: it only delivers to this chip. "},
-        RouterField{
-            .key = "intermesh_ingress",
-            .source = NamedArg{"IS_RECEIVER_CHANNEL_{}_INTERMESH_INGRESS", ArgIndex::COMPACT, Emitted::FABRIC_2D},
-            .category = KERNEL_PARAMS,
-            .content = content::Flag{},
-            .description = "Whether the receiver's packets arrive from another mesh: the kernel re-encodes their "
-                           "route from this mesh's route table before deciding where they go.",
-        },
-        // A NoC is a number, not an enum: NOC's RISCV_*_default aliases share its values, so they have no unique name.
-        RouterField{
-            .key = "forward_noc",
-            .source = NamedArg{"RX_CH_{}_FWD_NOC_ID", ArgIndex::COMPACT},
-            .category = KERNEL_PARAMS,
-            .content = content::Number{},
-            .description = "The NoC the receiver forwards packets to sibling routers on.",
-        },
-        RouterField{
-            .key = "forward_data_cmd_buf",
-            .source = NamedArg{"RX_CH_{}_FWD_DATA_CMD_BUF_ID", ArgIndex::COMPACT},
-            .category = KERNEL_PARAMS,
-            .content = enum_of<FabricEriscDatamoverConfig::NocCmdBuf>(),
-            .description = "The NoC command buffer it writes each forwarded packet through.",
-        },
-        RouterField{
-            .key = "forward_sync_cmd_buf",
-            .source = NamedArg{"RX_CH_{}_FWD_SYNC_CMD_BUF_ID", ArgIndex::COMPACT},
-            .category = KERNEL_PARAMS,
-            .content = enum_of<FabricEriscDatamoverConfig::NocCmdBuf>(),
-            .description = "The NoC command buffer it sends the credit increment that announces a forwarded packet "
-                           "through.",
-        },
-        RouterField{
-            .key = "local_write_noc",
-            .source = NamedArg{"RX_CH_{}_LOCAL_WRITE_NOC_ID", ArgIndex::COMPACT},
-            .category = KERNEL_PARAMS,
-            .content = content::Number{},
-            .description = "The NoC the receiver delivers packets to the local chip on.",
-        },
-        RouterField{
-            .key = "local_write_cmd_buf",
-            .source = NamedArg{"RX_CH_{}_LOCAL_WRITE_CMD_BUF_ID", ArgIndex::COMPACT},
-            .category = KERNEL_PARAMS,
-            .content = enum_of<FabricEriscDatamoverConfig::NocCmdBuf>(),
-            .description = "The NoC command buffer it delivers them through.",
-        },
-        RouterField{
-            .key = "pkts_sent",
-            .source = NamedArg{"TO_RECEIVER_{}_PKTS_SENT_ID", ArgIndex::COMPACT},
-            .category = FLOW_CONTROL,
-            .content = register_stream_field<uint32_t>(StreamRole::RECEIVER_PKTS_SENT),
-            .description = "The packets the peer's sender has sent the channel that the receiver has not taken yet: "
-                           "the peer adds one per packet it sends over Ethernet, and the receiver takes one when it "
-                           "acks the packet with first-level ack, or else once it has issued the packet's forward or "
-                           "local write. The peer's sender gets the slot back later, through the credit counters: at "
-                           "the ack, or when the slot's completion group completes (completion_group_size).",
-        },
-        // Transaction IDs
-        RouterField{
-            .key = "completion_group_size",
-            .source = NamedArg{"RX_CH_{}_COMPLETION_GROUP_SIZE", ArgIndex::COMPACT},
-            .category = FLOW_CONTROL,
-            .content = content::Number{},
-            .description = "How many slots the receiver returns credits for (to the upstream sender) at once. It "
-                           "returns a group's credits once no NoC command with the group's transaction ID is in "
-                           "flight.",
-        },
-        RouterField{
-            .key = "num_trids",
-            .source = NamedArg{"RX_CH_{}_NUM_TRIDS", ArgIndex::COMPACT},
-            .category = KERNEL_PARAMS,
-            .content = content::Number{},
-            .description = "# of NoC transaction IDs that a receiver channel uses. Each completion group uses an id, "
-                           "and if more groups exist than ids, trids are shared across groups.",
-        },
-        RouterField{
-            .key = "trid_start",
-            .source = NamedArg{"RX_CH_{}_TRID_START", ArgIndex::COMPACT},
-            .category = KERNEL_PARAMS,
-            .content = content::Number{},
-            .description = "The channel's first transaction ID. The range of trids used for this channel is "
-                           "[trid_start, trid_start + num_trids).",
-        },
-    };
-}();
+// The name a member's value is read as: an L1At's or StreamReg's T's registered name, or an enum's name. Empty for a
+// number or flag.
+template <typename Member>
+constexpr std::string_view member_value_type_name() {
+    if constexpr (ttsl::is_specialization_v<Member, std::optional>) {
+        return member_value_type_name<typename Member::value_type>();
+    } else if constexpr (is_l1_at_v<Member> || is_stream_reg_v<Member>) {
+        return get_manifest_type_name<typename Member::value_type>();
+    } else if constexpr (std::is_enum_v<Member>) {
+        return ttsl::short_type_name<Member>;
+    } else {
+        return {};
+    }
+}
 
-inline constexpr auto k_downstream_edge_fields = [] {
-    using enum FieldCategory;
-    return std::array{
-        RouterField{
-            .key = "free_slots",
-            .source = NamedArg{"VC{}_FREE_SLOTS_FROM_DOWNSTREAM_EDGE_{}_STREAM_ID", ArgIndex::VC_AND_EDGE},
-            .category = FLOW_CONTROL,
-            .content = register_stream_field<uint32_t>(StreamRole::DOWNSTREAM_FREE_SLOTS),
-            .description = "The router's view of the free slots in the sender channel the edge lands on: the router "
-                           "takes one per packet it forwards, and the sibling returns it once its peer receiver acks "
-                           "the packet with first-level ack, or else once the packet's completion group there "
-                           "completes (that receiver's completion_group_size).",
-        },
-        RouterField{
-            .key = "teardown_sem",
-            // get_runtime_args pushes -1 for a semaphore the builder has not set.
-            .source = BuilderMember{[](const FabricEriscDatamoverBuilder& builder, const FieldIndex& index) {
-                const auto& ids = builder.receiver_channels_downstream_teardown_semaphore_id;
-                return static_cast<uint32_t>(index.teardown < ids.size() ? ids[index.teardown].value_or(-1) : -1);
-            }},
-            .category = CONTROL_INFO,
-            .content = register_l1_field<uint32_t>(),
-            .description = "Where the sibling acks the router closing the edge's connection at teardown. In the "
-                           "router's runtime args.",
-        },
-    };
-}();
+// Whether the builder feeds `source` only in some configs.
+constexpr bool is_gated(const Source& source) {
+    const auto* arg = std::get_if<CompileTimeArg>(&source);
+    return arg != nullptr && arg->emitted_when.has_value();
+}
+
+// Whether every enumerator of a stream register's value type fits under its role's read mask: otherwise the router
+// could never read some value.
+template <typename T>
+constexpr bool stream_values_fit_mask(const StreamRegisterRole& role) {
+    static_assert(sizeof(T) <= sizeof(uint32_t), "A stream register holds one word, so its value fits in a uint32_t");
+    if constexpr (std::is_enum_v<T>) {
+        const uint32_t read_mask = get_stream_register_read_mask(role);
+        for (const T value : enchantum::values<T>) {
+            if ((static_cast<uint32_t>(value) & ~read_mask) != 0) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Validates that `candidate_source` is a valid source for a member of type `Member`.
+template <typename Member>
+constexpr bool source_fits_member(
+    const MemberSource& candidate_source, SourceTableRows source_table, std::span<const MemberKind> kinds) {
+    // Get the type of the member. If its unsupported, its not valid.
+    constexpr MemberKind kind = member_kind<Member>();
+    if constexpr (kind == MemberKind::UNSUPPORTED) {
+        return false;
+    } else {
+        constexpr bool is_region = kind == MemberKind::L1 || kind == MemberKind::STREAM_REG;
+        // A region member is optional for an unallocated buffer; any other is optional only when it has a gate.
+        if (!is_region && ttsl::is_specialization_v<Member, std::optional> != is_gated(candidate_source.source)) {
+            return false;
+        }
+
+        // A gate is one compile-time argument for the whole router, so it names no channel or edge.
+        if (const auto* arg = std::get_if<CompileTimeArg>(&candidate_source.source);
+            arg != nullptr && arg->emitted_when.has_value() &&
+            (arg->emitted_when->empty() || arg->emitted_when->find("{}") != std::string_view::npos)) {
+            return false;
+        }
+
+        // Role is only used for stream registers.
+        if (candidate_source.role.has_value() != (kind == MemberKind::STREAM_REG)) {
+            return false;
+        }
+
+        // The read mask of a stream register represents the bits of the register that are used to store the value. If
+        // any of the values that type T could take, where T is the type that the register holds, don't fit within the
+        // read mask, then the router could never read some value properly.
+        if constexpr (kind == MemberKind::STREAM_REG) {
+            if (!stream_values_fit_mask<typename Member::value_type::value_type>(*candidate_source.role)) {
+                return false;
+            }
+        }
+
+        // Num elements must be greater than 0. For L1 regions, num_elements can be any positive integer. Else,
+        // num_elements must be 1.
+        if (!(candidate_source.num_elements > 0 && (kind == MemberKind::L1 || candidate_source.num_elements == 1))) {
+            return false;
+        }
+
+        if (candidate_source.active_when.has_value()) {
+            // active_when only used for l1 regions
+            if (kind != MemberKind::L1) {
+                return false;
+            }
+
+            // Find the gate in the source table. If it's not found, it's not valid.
+            const auto gate = std::ranges::find_if(source_table, [&](const MemberSource& other) {
+                return other.member.value == *candidate_source.active_when;
+            });
+            if (gate == source_table.end()) {
+                return false;
+            }
+
+            // The gate must be a number or flag.
+            const MemberKind gate_kind = kinds[std::distance(source_table.begin(), gate)];
+            if (gate_kind != MemberKind::NUMBER && gate_kind != MemberKind::FLAG) {
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
+// Whether Fields' source table has one entry per member, in declaration order and named as the member, each able to
+// fill its member's type.
+template <typename Fields>
+consteval bool sources_match_members() {
+    // Validate that the # of members in the`Fields` struct = the # of entries in the source table
+    constexpr std::size_t num_members = reflect::size<Fields>();
+    if (SourceTable<Fields>::sources.size() != num_members) {
+        return false;
+    }
+
+    return []<std::size_t... Index>(std::index_sequence<Index...>) {
+        // Get the MemberKind of every member in `Fields`
+        constexpr std::array<MemberKind, num_members> kinds{member_kind<fields_member_t<Fields, Index>>()...};
+        const auto& sources = SourceTable<Fields>::sources;
+        // True when:
+        // 1. The source table's entry at `Index` has the same name as the struct member at `Index`
+        // 2. The source table's entry at `Index` is a valid input source for the struct member at `Index`
+        return (
+            (sources[Index].member.value == reflect::member_name<Index, Fields>() &&
+             source_fits_member<fields_member_t<Fields, Index>>(sources[Index], sources, kinds)) &&
+            ...);
+    }(std::make_index_sequence<num_members>{});
+}
+
+// Calls f(source, std::type_identity<Member>{}) for each member of Fields, with its source table entry, in order.
+template <typename Fields, typename F>
+constexpr void for_each_sourced_member(F&& f) {
+    [&]<std::size_t... Index>(std::index_sequence<Index...>) {
+        (f(SourceTable<Fields>::sources[Index], std::type_identity<fields_member_t<Fields, Index>>{}), ...);
+    }(std::make_index_sequence<reflect::size<Fields>()>{});
+}
+
+template <>
+struct SourceTable<RouterFields> {
+    static constexpr FieldsOwner owner = FieldsOwner::ROUTER;
+    static constexpr std::string_view fields_path = "routers.<key>.fields";
+    static constexpr auto sources = [] {
+        using enum FieldCategory;
+        return std::to_array<MemberSource>({
+            // Lifecycle
+            {
+                .member = "edm_status",
+                .source = "EDM_STATUS_PTR_ADDR",
+                .category = LIFECYCLE,
+            },
+            {
+                .member = "termination_signal",
+                .source = "TERMINATION_SIGNAL_ADDR",
+                .category = LIFECYCLE,
+            },
+            {
+                .member = "local_sync",
+                .source = "EDM_LOCAL_SYNC_PTR_ADDR",
+                .category = LIFECYCLE,
+            },
+            {
+                .member = "local_tensix_sync",
+                .source = "EDM_LOCAL_TENSIX_SYNC_PTR_ADDR",
+                .category = LIFECYCLE,
+            },
+            {
+                .member = "handshake",
+                .source = "HANDSHAKE_ADDR",
+                .category = LIFECYCLE,
+            },
+            {
+                .member = "handshake_sender",
+                .source = "IS_HANDSHAKE_SENDER",
+                .category = LIFECYCLE,
+            },
+            {
+                .member = "erisc_sync",
+                .source = "MULTI_RISC_TEARDOWN_SYNC_STREAM_ID",
+                .category = LIFECYCLE,
+                .role = ScratchRole::MULTI_RISC_TEARDOWN_SYNC,
+            },
+            {
+                .member = "retrain_sync",
+                .source = "ETH_RETRAIN_LINK_SYNC_STREAM_ID",
+                .category = LIFECYCLE,
+                .role = ScratchRole::ETH_RETRAIN_LINK_SYNC,
+            },
+
+            // Flow control
+            {
+                .member = "notify_worker_src",
+                .source = "NOTIFY_WORKER_OF_READ_COUNTER_UPDATE_SRC_ADDR",
+                .category = FLOW_CONTROL,
+            },
+
+            // Kernel parameters. Under DEBUG_PRINT_ENABLED the kernel ignores the context switch interval and the
+            // handshake context switch timeout, and uses its own.
+            {
+                .member = "my_direction",
+                .source = "MY_DIRECTION",
+                .category = KERNEL_PARAMS,
+            },
+            {
+                .member = "wait_for_host_signal",
+                .source = "WAIT_FOR_HOST_SIGNAL",
+                .category = KERNEL_PARAMS,
+            },
+            {
+                .member = "idle_context_switching",
+                .source = "IDLE_CONTEXT_SWITCHING",
+                .category = KERNEL_PARAMS,
+            },
+            {
+                .member = "context_switch_interval",
+                .source = "SWITCH_INTERVAL",
+                .category = KERNEL_PARAMS,
+            },
+            {
+                .member = "handshake_context_switch_timeout",
+                .source = "DEFAULT_HANDSHAKE_CONTEXT_SWITCH_TIMEOUT",
+                .category = KERNEL_PARAMS,
+            },
+            {
+                .member = "txq_spin_wait_completion_ack",
+                .source = "ETH_TXQ_SPIN_WAIT_RECEIVER_SEND_COMPLETION_ACK",
+                .category = KERNEL_PARAMS,
+            },
+            {
+                .member = "txq_accept_ahead",
+                .source = "DEFAULT_NUM_ETH_TXQ_DATA_PACKET_ACCEPT_AHEAD",
+                .category = KERNEL_PARAMS,
+            },
+            {
+                .member = "txq_seq_update_timeout",
+                .source = "ETH_TXQ_SEQ_UPDATE_TIMEOUT",
+                .category = KERNEL_PARAMS,
+            },
+            {
+                .member = "risc_cpu_data_cache",
+                .source = "ENABLE_RISC_CPU_DATA_CACHE",
+                .category = KERNEL_PARAMS,
+            },
+            {
+                .member = "vc0_bubble_flow_control",
+                .source = "ENABLE_DEADLOCK_AVOIDANCE",
+                .category = KERNEL_PARAMS,
+            },
+            {
+                .member = "injection_min_free_slots",
+                .source =
+                    CompileTimeArg{
+                        "BUBBLE_FLOW_CONTROL_INJECTION_SENDER_CHANNEL_MIN_FREE_SLOTS",
+                        ArgIndex::NONE,
+                        "ENABLE_DEADLOCK_AVOIDANCE"},
+                .category = FLOW_CONTROL,
+            },
+            {
+                .member = "speedy_vc0",
+                .source = "ENABLE_SPEEDY_VC0",
+                .category = KERNEL_PARAMS,
+            },
+            {
+                .member = "forward_noc_vc",
+                .source = "EDM_NOC_VC_FORWARD",
+                .category = KERNEL_PARAMS,
+            },
+            {
+                .member = "local_write_noc_vc",
+                .source = "EDM_NOC_VC_LOCAL_WRITE",
+                .category = KERNEL_PARAMS,
+            },
+            {
+                .member = "all_paths_use_same_noc",
+                .source = "FORCE_ALL_PATHS_TO_USE_SAME_NOC",
+                .category = KERNEL_PARAMS,
+            },
+
+            // Diagnostics
+            {
+                .member = "perf_telemetry",
+                .source = "PERF_TELEMETRY_BUFFER_ADDR",
+                .category = DIAGNOSTICS,
+                .num_elements = static_cast<uint32_t>(FabricEriscDatamoverConfig::perf_telemetry_buffer_size),
+                .active_when = "perf_telemetry_mode",
+            },
+            {
+                .member = "code_profiling",
+                .source = "CODE_PROFILING_BUFFER_ADDR",
+                .category = DIAGNOSTICS,
+                .num_elements = get_max_code_profiling_timer_types(),
+                .active_when = "code_profiling_timers",
+            },
+            {
+                .member = "channel_trimming_capture_enabled",
+                .source = "ENABLE_CHANNEL_TRIMMING_RESOURCE_USAGE_CAPTURE",
+                .category = DIAGNOSTICS,
+            },
+            {
+                .member = "channel_trimming_capture",
+                .source =
+                    CompileTimeArg{
+                        "RESOURCE_USAGE_CAPTURE_OUTPUT_L1_ADDRESS",
+                        ArgIndex::NONE,
+                        "ENABLE_CHANNEL_TRIMMING_RESOURCE_USAGE_CAPTURE"},
+                .category = DIAGNOSTICS,
+                .active_when = "channel_trimming_capture_enabled",
+            },
+
+            // What differs between a router's ERISCs by design: each one's role, its handshake, and its context
+            // switching.
+            {
+                .member = "local_handshake_master",
+                .source = "IS_LOCAL_HANDSHAKE_MASTER",
+                .category = LIFECYCLE,
+            },
+            {
+                .member = "handshake_enabled",
+                .source = "ENABLE_ETHERNET_HANDSHAKE",
+                .category = KERNEL_PARAMS,
+            },
+            {
+                .member = "context_switch_enabled",
+                .source = "ENABLE_CONTEXT_SWITCH",
+                .category = KERNEL_PARAMS,
+            },
+            {
+                .member = "opens_vc0_downstream_connections",
+                .source = "OPEN_DOWNSTREAM_VC0_CONNECTIONS",
+                .category = LIFECYCLE,
+            },
+            {
+                .member = "opens_vc1_downstream_connections",
+                .source = "OPEN_DOWNSTREAM_VC1_CONNECTIONS",
+                .category = LIFECYCLE,
+            },
+            {
+                .member = "teardown_check_iterations",
+                .source = "ITERATIONS_BETWEEN_CTX_SWITCH_AND_TEARDOWN_CHECKS",
+                .category = KERNEL_PARAMS,
+            },
+            {
+                .member = "telemetry_stats_mask",
+                .source = "FABRIC_TELEMETRY_STATS_MASK",
+                .category = KERNEL_PARAMS,
+            },
+            {
+                .member = "telemetry_enabled",
+                .source = "ENABLE_FABRIC_TELEMETRY",
+                .category = DIAGNOSTICS,
+            },
+            {
+                .member = "perf_telemetry_mode",
+                .source = "PERF_TELEMETRY_MODE",
+                .category = DIAGNOSTICS,
+            },
+            {
+                .member = "code_profiling_timers",
+                .source = "CODE_PROFILING_ENABLED_TIMERS",
+                .category = DIAGNOSTICS,
+            },
+            {
+                .member = "sender_txq",
+                .source = "SENDER_TXQ_ID",
+                .category = KERNEL_PARAMS,
+            },
+            {
+                .member = "receiver_txq",
+                .source = "RECEIVER_TXQ_ID",
+                .category = KERNEL_PARAMS,
+            },
+            {
+                .member = "intermesh_router",
+                .source = "IS_INTERMESH_ROUTER",
+                .category = KERNEL_PARAMS,
+            },
+            {
+                .member = "intermesh_edge",
+                .source = "IS_INTERMESH_ROUTER_ON_EDGE",
+                .category = KERNEL_PARAMS,
+            },
+            {
+                .member = "intramesh_edge",
+                .source = "IS_INTRAMESH_ROUTER_ON_EDGE",
+                .category = KERNEL_PARAMS,
+            },
+            {
+                .member = "vc0_downstream_edm_size",
+                .source = "VC0_DOWNSTREAM_EDM_SIZE",
+                .category = KERNEL_PARAMS,
+            },
+            {
+                .member = "vc1_downstream_edm_size",
+                .source = "VC1_DOWNSTREAM_EDM_SIZE",
+                .category = KERNEL_PARAMS,
+            },
+            {
+                .member = "mesh_x_size",
+                .source = CompileTimeArg{"MESH_X_SIZE", ArgIndex::NONE, "IS_2D_FABRIC"},
+                .category = KERNEL_PARAMS,
+            },
+            {
+                .member = "mesh_y_size",
+                .source = CompileTimeArg{"MESH_Y_SIZE", ArgIndex::NONE, "IS_2D_FABRIC"},
+                .category = KERNEL_PARAMS,
+            },
+        });
+    }();
+};
+static_assert(sources_match_members<RouterFields>());
+
+template <>
+struct SourceTable<SenderChannelFields> {
+    static constexpr FieldsOwner owner = FieldsOwner::SENDER_CHANNEL;
+    static constexpr std::string_view fields_path = "routers.<key>.channels.senders.vc<v>.ch<c>.fields";
+    static constexpr auto sources = [] {
+        using enum FieldCategory;
+        return std::to_array<MemberSource>({
+            {
+                .member = "first_level_ack",
+                .source = CompileTimeArg{"ENABLE_FIRST_LEVEL_ACK_VC{}", ArgIndex::VC},
+                .category = FLOW_CONTROL,
+            },
+            {
+                .member = "is_injection_channel",
+                .source = CompileTimeArg{"SENDER_CH_{}_IS_INJECTION", ArgIndex::COMPACT},
+                .category = FLOW_CONTROL,
+            },
+            {
+                .member = "free_slots",
+                .source = CompileTimeArg{"SENDER_CHANNEL_{}_FREE_SLOTS_STREAM_ID", ArgIndex::FABRIC_POSITION},
+                .category = FLOW_CONTROL,
+                .role = StreamRole::SENDER_FREE_SLOTS,
+            },
+            {
+                .member = "producer_credit_return_noc",
+                .source = CompileTimeArg{"SENDER_CH_{}_ACK_NOC_ID", ArgIndex::COMPACT},
+                .category = FLOW_CONTROL,
+            },
+            {
+                .member = "producer_credit_return_cmd_buf",
+                .source = CompileTimeArg{"SENDER_CH_{}_ACK_CMD_BUF_ID", ArgIndex::COMPACT},
+                .category = FLOW_CONTROL,
+            },
+            {
+                .member = "connection",
+                .source = RuntimeArg{"SENDER_CH_{}_CONNECTION_SEMAPHORE_ID", ArgIndex::COMPACT},
+                .category = CONTROL_INFO,
+            },
+            {
+                .member = "conn_info",
+                .source = CompileTimeArg{"LOCAL_SENDER_CH_{}_CONN_INFO_ADDR", ArgIndex::COMPACT},
+                .category = CONTROL_INFO,
+            },
+            {
+                .member = "buffer_index_sem",
+                // What the builder gives the router to reset at startup (get_runtime_args): set only on the channels
+                // it treats as worker channels. A sibling router's adapter never keeps a cursor, so the others are 0,
+                // which leaves the member null.
+                .source = RuntimeArg{"SENDER_CH_{}_BUFFER_INDEX_SEMAPHORE_ID", ArgIndex::COMPACT},
+                .category = CONTROL_INFO,
+            },
+            {
+                .member = "static_connection",
+                .source = CompileTimeArg{"SENDER_CH_{}_WAIT_STATIC_CONNECTION", ArgIndex::COMPACT},
+                .category = CONTROL_INFO,
+            },
+            {
+                .member = "live_check_skip",
+                .source = CompileTimeArg{"SENDER_CH_{}_LIVE_CHECK_SKIP", ArgIndex::COMPACT},
+                .category = CONTROL_INFO,
+            },
+        });
+    }();
+};
+static_assert(sources_match_members<SenderChannelFields>());
+
+template <>
+struct SourceTable<ReceiverChannelFields> {
+    static constexpr FieldsOwner owner = FieldsOwner::RECEIVER_CHANNEL;
+    static constexpr std::string_view fields_path = "routers.<key>.channels.receivers.vc<v>.ch<c>.fields";
+    static constexpr auto sources = [] {
+        using enum FieldCategory;
+        return std::to_array<MemberSource>({
+            {
+                .member = "forwarding_disabled",
+                .source = CompileTimeArg{"DISABLE_RX_CH{}_FORWARDING", ArgIndex::VC},
+                .category = KERNEL_PARAMS,
+            },
+            {
+                .member = "intermesh_ingress",
+                .source = CompileTimeArg{"IS_RECEIVER_CHANNEL_{}_INTERMESH_INGRESS", ArgIndex::COMPACT, "IS_2D_FABRIC"},
+                .category = KERNEL_PARAMS,
+            },
+            // A NoC is a number, not an enum: NOC's RISCV_*_default aliases share its values, so they have no unique
+            // name.
+            {
+                .member = "forward_noc",
+                .source = CompileTimeArg{"RX_CH_{}_FWD_NOC_ID", ArgIndex::COMPACT},
+                .category = KERNEL_PARAMS,
+            },
+            {
+                .member = "forward_data_cmd_buf",
+                .source = CompileTimeArg{"RX_CH_{}_FWD_DATA_CMD_BUF_ID", ArgIndex::COMPACT},
+                .category = KERNEL_PARAMS,
+            },
+            {
+                .member = "forward_sync_cmd_buf",
+                .source = CompileTimeArg{"RX_CH_{}_FWD_SYNC_CMD_BUF_ID", ArgIndex::COMPACT},
+                .category = KERNEL_PARAMS,
+            },
+            // Fed once per VC, the receiver channel being the VC's (DOWNSTREAM_SENDER_NUM_BUFFERS_ARRAY).
+            {
+                .member = "downstream_sender_num_slots",
+                .source = CompileTimeArg{"VC{}_DOWNSTREAM_SENDER_NUM_BUFFERS", ArgIndex::VC},
+                .category = FLOW_CONTROL,
+            },
+            {
+                .member = "local_write_noc",
+                .source = CompileTimeArg{"RX_CH_{}_LOCAL_WRITE_NOC_ID", ArgIndex::COMPACT},
+                .category = KERNEL_PARAMS,
+            },
+            {
+                .member = "local_write_cmd_buf",
+                .source = CompileTimeArg{"RX_CH_{}_LOCAL_WRITE_CMD_BUF_ID", ArgIndex::COMPACT},
+                .category = KERNEL_PARAMS,
+            },
+            {
+                .member = "pkts_sent",
+                .source = CompileTimeArg{"TO_RECEIVER_{}_PKTS_SENT_ID", ArgIndex::COMPACT},
+                .category = FLOW_CONTROL,
+                .role = StreamRole::RECEIVER_PKTS_SENT,
+            },
+            // Transaction IDs
+            {
+                .member = "completion_group_size",
+                .source = CompileTimeArg{"RX_CH_{}_COMPLETION_GROUP_SIZE", ArgIndex::COMPACT},
+                .category = FLOW_CONTROL,
+            },
+            {
+                .member = "num_trids",
+                .source = CompileTimeArg{"RX_CH_{}_NUM_TRIDS", ArgIndex::COMPACT},
+                .category = KERNEL_PARAMS,
+            },
+            {
+                .member = "trid_start",
+                .source = CompileTimeArg{"RX_CH_{}_TRID_START", ArgIndex::COMPACT},
+                .category = KERNEL_PARAMS,
+            },
+        });
+    }();
+};
+static_assert(sources_match_members<ReceiverChannelFields>());
+
+template <>
+struct SourceTable<DownstreamEdgeFields> {
+    static constexpr FieldsOwner owner = FieldsOwner::DOWNSTREAM_EDGE;
+    static constexpr std::string_view fields_path = "routers.<key>.intra_chip_downstream_edges.vc<v>.edge<n>.fields";
+    static constexpr auto sources = [] {
+        using enum FieldCategory;
+        return std::to_array<MemberSource>({
+            {
+                .member = "free_slots",
+                .source = CompileTimeArg{"VC{}_FREE_SLOTS_FROM_DOWNSTREAM_EDGE_{}_STREAM_ID", ArgIndex::VC_AND_EDGE},
+                .category = FLOW_CONTROL,
+                .role = StreamRole::DOWNSTREAM_FREE_SLOTS,
+            },
+            {
+                .member = "teardown_sem",
+                // get_runtime_args pushes -1 for a semaphore the builder has not set.
+                .source = RuntimeArg{"VC{}_DOWNSTREAM_EDGE_{}_TEARDOWN_SEMAPHORE_ID", ArgIndex::VC_AND_EDGE},
+                .category = CONTROL_INFO,
+            },
+            // The downstream wiring: where the landing channel is, which the router forwards into and opens its
+            // connection to. Each word should be the landing channel's own (validate_manifest checks it).
+            {
+                .member = "landing_ring_buffer_base",
+                .source = RuntimeArg{"VC{}_DOWNSTREAM_EDGE_{}_BUFFER_BASE", ArgIndex::VC_AND_EDGE},
+                .category = CONTROL_INFO,
+            },
+            {
+                .member = "landing_noc_x",
+                .source = RuntimeArg{"VC{}_DOWNSTREAM_EDGE_{}_NOC_X", ArgIndex::VC_AND_EDGE},
+                .category = CONTROL_INFO,
+            },
+            {
+                .member = "landing_noc_y",
+                .source = RuntimeArg{"VC{}_DOWNSTREAM_EDGE_{}_NOC_Y", ArgIndex::VC_AND_EDGE},
+                .category = CONTROL_INFO,
+            },
+            {
+                .member = "landing_connection",
+                .source = RuntimeArg{"VC{}_DOWNSTREAM_EDGE_{}_REGISTRATION_ADDR", ArgIndex::VC_AND_EDGE},
+                .category = CONTROL_INFO,
+            },
+            {
+                .member = "landing_conn_info",
+                .source = RuntimeArg{"VC{}_DOWNSTREAM_EDGE_{}_LOCATION_INFO_ADDR", ArgIndex::VC_AND_EDGE},
+                .category = CONTROL_INFO,
+            },
+        });
+    }();
+};
+static_assert(sources_match_members<DownstreamEdgeFields>());
 
 // The number of {} an argument index fills.
 constexpr size_t num_placeholders(ArgIndex index) {
@@ -779,87 +819,72 @@ constexpr size_t count_placeholders(std::string_view name) {
     return count;
 }
 
-// Validate fields from a particular table. An argument's name has as many {} as its index fills, and only a table
-// that is per channel or per edge has indexed arguments or builder members.
-constexpr bool sources_name_channels(const auto& fields, bool per_channel) {
-    for (const auto& field : fields) {
-        if (const auto* arg = std::get_if<NamedArg>(&field.source)) {
-            const size_t placeholders = count_placeholders(arg->name);
-            if (placeholders != num_placeholders(arg->index) || (placeholders > 0) != per_channel) {
-                return false;
-            }
-        } else if (!per_channel) {
+// Whether a table's sources agree with how its owner indexes them: an argument's name has as many {} as its index
+// fills; only a channel's or edge's table has indexed arguments or runtime arguments; a COMPACT index is a channel's;
+// and a runtime argument is a sender channel's, by COMPACT index, or an edge's, by VC_AND_EDGE, since those are the
+// parts parse_runtime_args labels values by.
+constexpr bool sources_match_indexing(SourceTableRows sources, FieldsOwner owner) {
+    const bool is_indexed = owner != FieldsOwner::ROUTER;
+    const bool is_channel = owner == FieldsOwner::SENDER_CHANNEL || owner == FieldsOwner::RECEIVER_CHANNEL;
+    for (const MemberSource& source : sources) {
+        const bool valid = std::visit(
+            [&]<typename Arg>(const Arg& arg) {
+                const size_t placeholders = count_placeholders(arg.name);
+                constexpr bool is_runtime_arg = std::is_same_v<Arg, RuntimeArg>;
+                const bool is_compact = arg.index == ArgIndex::COMPACT;
+                const bool is_runtime_part =
+                    (is_compact && owner == FieldsOwner::SENDER_CHANNEL) ||
+                    (arg.index == ArgIndex::VC_AND_EDGE && owner == FieldsOwner::DOWNSTREAM_EDGE);
+                return placeholders == num_placeholders(arg.index) && (placeholders > 0) == is_indexed &&
+                       (!is_compact || is_channel) && (!is_runtime_arg || is_runtime_part);
+            },
+            source.source);
+        if (!valid) {
             return false;
         }
     }
     return true;
 }
-static_assert(sources_name_channels(k_router_fields, false));
-static_assert(sources_name_channels(k_sender_channel_fields, true));
-static_assert(sources_name_channels(k_receiver_channel_fields, true));
-static_assert(sources_name_channels(k_downstream_edge_fields, true));
 
-// Only an L1 field has a written_when gate, and the gate is the key of a flag or number field in the same table.
-constexpr bool gates_name_flag_or_number_fields(const auto& fields) {
-    for (const auto& field : fields) {
-        if (!field.written_when.has_value()) {
-            continue;
-        }
-        if (!std::holds_alternative<L1Field>(field.content.value)) {
-            return false;
-        }
-        const auto gate = std::ranges::find_if(
-            fields, [&](const RouterField& other) { return other.key.value == *field.written_when; });
-        if (gate == std::ranges::end(fields) || (!std::holds_alternative<content::Flag>(gate->content.value) &&
-                                                 !std::holds_alternative<content::Number>(gate->content.value))) {
-            return false;
-        }
-    }
-    return true;
-}
-static_assert(gates_name_flag_or_number_fields(k_router_fields));
-static_assert(gates_name_flag_or_number_fields(k_sender_channel_fields));
-static_assert(gates_name_flag_or_number_fields(k_receiver_channel_fields));
-static_assert(gates_name_flag_or_number_fields(k_downstream_edge_fields));
+// Every typed fields struct that has a source table. A new table is added here, and code that covers every table
+// (for_each_source_table) picks it up.
+using SourcedFieldsTypes = std::tuple<RouterFields, SenderChannelFields, ReceiverChannelFields, DownstreamEdgeFields>;
 
-// Dummy function only used to make a compiler error when a RouterFieldKey's key isn't in k_router_fields. It isn't
-// constexpr, so calling it in a constant expression fails the build, and the error names it.
-void router_field_key_is_not_in_k_router_fields();
-
-// The key of a field in k_router_fields, checked when it's made: one the table doesn't have, such as a misspelling,
-// fails the build. Code that reads a router's fields by key names the key with this. Implicit, so a call passes the
-// key as a string literal. Example: find_erisc_field(fields, 0, "telemetry_stats_mask").
-class RouterFieldKey {
-public:
-    consteval RouterFieldKey(const char* key) : key_(key) {  // NOLINT(google-explicit-constructor)
-        if (std::ranges::find(k_router_fields, key_, [](const RouterField& field) { return field.key.value; }) ==
-            std::ranges::end(k_router_fields)) {
-            router_field_key_is_not_in_k_router_fields();
-        }
-    }
-
-    constexpr std::string_view get() const { return key_; }
-
-private:
-    std::string_view key_;
-};
-
-// The field `key` among ERISC `erisc`'s router fields, or null when the builder didn't emit it there or the router
-// has no such ERISC.
-inline const Field* find_erisc_field(const FieldsByErisc& fields_by_erisc, uint32_t erisc, RouterFieldKey key) {
-    if (erisc >= fields_by_erisc.size()) {
-        return nullptr;
-    }
-    const std::vector<Field>& fields = fields_by_erisc[erisc];
-    const auto field = std::ranges::find(fields, key.get(), &Field::key);
-    return field == fields.end() ? nullptr : &*field;
+// Calls visit(std::type_identity<Fields>{}) for each Fields in SourcedFieldsTypes, in order. Its table is
+// SourceTable<Fields>.
+template <typename Visitor>
+constexpr void for_each_source_table(Visitor&& visit) {
+    [&]<typename... Fields>(std::type_identity<std::tuple<Fields...>>) {
+        (visit(std::type_identity<Fields>{}), ...);
+    }(std::type_identity<SourcedFieldsTypes>{});
 }
 
-// Every named argument and define the router kernel is fed is read by a field table above or by the router pass, or
-// is listed as unrecorded with a reason; otherwise the router pass throws (check_kernel_inputs_accounted). Arguments
-// are matched by family, so "SENDER_CH_{}_IS_INJECTION" covers every channel's; defines are matched exactly.
+constexpr bool all_source_tables_match_indexing() {
+    bool valid = true;
+    for_each_source_table([&]<typename Fields>(std::type_identity<Fields>) {
+        valid = valid && sources_match_indexing(SourceTable<Fields>::sources, SourceTable<Fields>::owner);
+    });
+    return valid;
+}
+static_assert(all_source_tables_match_indexing());
 
-// Where the index at `pos` ends, or `pos` when no index starts there.
+// Whether each FieldsOwner has exactly one table in SourcedFieldsTypes. FieldsOwner's values are 0, 1, ...
+constexpr bool each_owner_has_one_table() {
+    std::array<uint32_t, enchantum::count<FieldsOwner>> tables_per_owner{};
+    for_each_source_table([&]<typename Fields>(std::type_identity<Fields>) {
+        ++tables_per_owner[static_cast<std::size_t>(SourceTable<Fields>::owner)];
+    });
+    return std::ranges::all_of(tables_per_owner, [](uint32_t count) { return count == 1; });
+}
+static_assert(each_owner_has_one_table());
+
+// Every compile-time argument and define the router kernel is fed is read while describing the router, by a source
+// table above or by describe_router's own code, or is listed as unrecorded with a reason; otherwise describe_router
+// throws (RouterArgs::fail_on_unclaimed). An unrecorded argument is listed by pattern, where only {} stands for an
+// index, so "TO_SENDER_{}_PKTS_ACKED_ID" covers every channel's and "VC2_RECEIVER_FREE_SLOTS_STREAM_ID" covers only
+// itself; defines are matched exactly.
+
+// Where the index at `pos` ends (a {} or a run of digits), or `pos` when no index starts there.
 constexpr size_t skip_index(std::string_view name, size_t pos) {
     if (name.substr(pos, 2) == "{}") {
         return pos + 2;
@@ -870,55 +895,33 @@ constexpr size_t skip_index(std::string_view name, size_t pos) {
     return pos;
 }
 
-// Whether two argument names are the same but for their indices: a run of digits or a {} matches any other.
-constexpr bool same_arg_family(std::string_view a, std::string_view b) {
+// Whether argument `name` fits `pattern`: each {} in the pattern matches an index in the name (a run of digits, or a
+// {} when the name is itself a pattern), and every other character, digits included, matches only itself.
+constexpr bool matches_arg_pattern(std::string_view pattern, std::string_view name) {
     size_t i = 0;
     size_t j = 0;
-    while (i < a.size() && j < b.size()) {
-        const size_t next_i = skip_index(a, i);
-        const size_t next_j = skip_index(b, j);
-        if ((next_i != i) != (next_j != j)) {
-            return false;
-        }
-        if (next_i != i) {
-            i = next_i;
-            j = next_j;
-        } else if (a[i++] != b[j++]) {
+    while (i < pattern.size()) {
+        if (pattern.substr(i, 2) == "{}") {
+            const size_t index_end = skip_index(name, j);
+            if (index_end == j) {
+                return false;
+            }
+            i += 2;
+            j = index_end;
+        } else if (j < name.size() && pattern[i] == name[j]) {
+            ++i;
+            ++j;
+        } else {
             return false;
         }
     }
-    return i == a.size() && j == b.size();
+    return j == name.size();
 }
 
-// The named arguments the router pass reads outside the field tables, to work out facts.
-inline constexpr auto k_router_pass_args = std::to_array<std::string_view>({
-    "NUM_ACTIVE_ERISCS",
-    "ACTUAL_VC{}_SENDER_CHANNELS",
-    "TO_SENDER_REMOTE_ACK_COUNTERS_BASE_ADDR",
-    "TO_SENDER_REMOTE_COMPLETION_COUNTERS_BASE_ADDR",
-    "LOCAL_RECEIVER_ACK_COUNTERS_BASE_ADDR",
-    "LOCAL_RECEIVER_COMPLETION_COUNTERS_BASE_ADDR",
-    "IS_2D_FABRIC",
-    "ENABLE_CHANNEL_TRIMMING_RESOURCE_USAGE_CAPTURE",
-    "FABRIC_TENSIX_EXTENSION_MUX_MODE",
-    "CHANNEL_BUFFER_SIZE",
-    "VC{}_FABRIC_POSITION_START",
-    "IS_SENDER_CHANNEL_{}_SERVICED",
-    "IS_RECEIVER_CHANNEL_{}_SERVICED",
-    "SENDER_CH_{}_IS_WORKER_CHANNEL",
-    "ENABLE_FIRST_LEVEL_ACK_VC{}",
-    "DISABLE_RX_CH{}_FORWARDING",
-    "VC2_CROSSOVER_TO_VC1",
-    "NUM_DOWNSTREAM_SENDERS_VC{}",
-    "VC{}_USES_COUNTER_CREDITS",
-});
-
-// The defines the router pass reads.
-inline constexpr auto k_router_pass_defines = std::to_array<std::string_view>({
-    "FABRIC_2D_VC1_SERVICED",
-    "FABRIC_2D_VC2_SERVICED",
-    "FABRIC_2D_VC0_CROSSOVER_TO_VC1",
-});
+// Whether two argument patterns share a name, as the check below needs of a table's pattern and an unrecorded one.
+constexpr bool arg_patterns_overlap(std::string_view a, std::string_view b) {
+    return matches_arg_pattern(a, b) || matches_arg_pattern(b, a);
+}
 
 // A kernel input the manifest leaves out, and why.
 struct Unrecorded {
@@ -930,7 +933,7 @@ inline constexpr std::string_view k_not_yet_described = "Not yet described.";
 inline constexpr std::string_view k_not_read_by_router = "Not read by the router.";
 inline constexpr std::string_view k_erisc_role_unused =
     "Not read by the router: an ERISC's roles come from the channels it services (is_sender_role and is_receiver_role "
-    "in router_common.hpp), which each channel's serviced_by shows.";
+    "in router_common.hpp), which each channel's serviced_by_eriscs shows.";
 inline constexpr std::string_view k_stream_credits_unused =
     "A stream register for the channel's credits, which the router doesn't read: it takes every VC's credits through "
     "L1 counters (the router's credit_counters).";
@@ -941,7 +944,7 @@ inline constexpr std::string_view k_link_sync =
     "The streaming profiler's link sync, fed on Blackhole when the profiler is on "
     "(link_sync::add_router_compile_args). Not yet described.";
 
-inline constexpr auto k_unrecorded_args = std::to_array<Unrecorded>({
+inline constexpr auto k_unrecorded_compile_time_args = std::to_array<Unrecorded>({
     // Recorded elsewhere
     {"LOCAL_HANDSHAKE_MASTER_ETH_CHAN", "The local sync master's Ethernet channel, from KernelCreationContext."},
     {"NUM_LOCAL_EDMS", "The chip's local_sync num_routers, from KernelCreationContext."},
@@ -949,12 +952,21 @@ inline constexpr auto k_unrecorded_args = std::to_array<Unrecorded>({
     {"MY_ERISC_ID", "The ERISC's index in the router's eriscs, which the manifest lists in RISC order."},
     {"NUM_RECEIVER_CHANNELS",
      "The router's receiver count. The manifest lists the receivers from the builder's VC shape."},
-    {"VC{}_WORKER_CONNECTION_SEMAPHORE_ADDR",
-     "The worker channel's connection semaphore, fed for VC0 and VC2 only. The same L1 word as the sender's connection "
+    {"DOWNSTREAM_VC{}_SENDER_POSITIONS",
+     "Each downstream edge's landing channel as a fabric position (the VC's flat base plus the landing channel), 4 "
+     "bits per edge slot; a slot with no edge holds a filler the router never forwards to. Each edge records its "
+     "landing channel."},
+    {"SENDER_CH_{}_WORKER_CONNECTION_SEMAPHORE_ADDR",
+     "A worker channel's connection semaphore, 0 on any other channel. The same L1 word as the sender's connection "
      "field, which reads it from the router's runtime args."},
+    {"LOCAL_ALLOC_NUM_ENTRIES",
+     "The number of channel allocation entries. Each channel records its own entry's slots as its ring buffer, and "
+     "the entries no channel uses are claimed through the sender positions that point at them."},
+    {"REMOTE_ALLOC_NUM_ENTRIES",
+     "The number of the link peer's receiver allocation entries, one per receiver channel. Each receiver channel "
+     "records the peer's at its index as its peer_receiver_slots."},
 
     // The same on every router
-    {"MAX_NUM_SENDER_CHANNELS", "builder_config::num_max_sender_channels."},
     {"MAX_NUM_RECEIVER_CHANNELS", "builder_config::num_max_receiver_channels."},
     {"MAX_NUM_VCS", "builder_config::MAX_NUM_VCS."},
 
@@ -981,11 +993,7 @@ inline constexpr auto k_unrecorded_args = std::to_array<Unrecorded>({
 
     // Not yet described
     {"MY_ETH_CHANNEL", k_not_yet_described},
-    {"NUM_SENDER_CHANNELS", k_not_yet_described},
     {"NUM_DS_OR_LOCAL_TENSIX_CONNECTIONS", k_not_yet_described},
-    {"EDM_NOC_VC", k_not_yet_described},
-    {"FORCE_ALL_PATHS_TO_USE_SAME_NOC", k_not_yet_described},
-    {"UDM_MODE", k_not_yet_described},
     {"LOCAL_RELAY_NUM_BUFFERS", k_not_yet_described},
     {"TENSIX_RELAY_LOCAL_FREE_SLOTS_STREAM_ID", k_not_yet_described},
 
@@ -1009,39 +1017,61 @@ inline constexpr auto k_unrecorded_defines = std::to_array<Unrecorded>({
     {"FORCE_WATCHER_OFF", "CreateEthernetKernel adds it when watcher is disabled on Ethernet cores."},
 });
 
-constexpr bool table_reads(const auto& fields, std::string_view name) {
-    return std::ranges::any_of(fields, [&](const RouterField& field) {
-        const auto* arg = std::get_if<NamedArg>(&field.source);
-        return arg != nullptr && same_arg_family(arg->name, name);
-    });
-}
+inline constexpr std::string_view k_udm_relay =
+    "The UDM relay connection (walk_router_relay_block). Not yet described.";
 
-// Whether a field table or the router pass reads the named argument `name`.
-constexpr bool manifest_reads_arg(std::string_view name) {
-    return table_reads(k_router_fields, name) || table_reads(k_sender_channel_fields, name) ||
-           table_reads(k_receiver_channel_fields, name) || table_reads(k_downstream_edge_fields, name) ||
-           std::ranges::any_of(k_router_pass_args, [&](std::string_view arg) { return same_arg_family(arg, name); });
+// The runtime argument words the manifest leaves out, by the label parse_runtime_args gives them, and why.
+inline constexpr auto k_unrecorded_runtime_args = std::to_array<Unrecorded>({
+    {"RELAY_PRESENT",
+     "Whether the UDM router has a relay connection; the relay's words follow only when it does "
+     "(walk_router_relay_block). Not yet described."},
+    {"RELAY_BUFFER_BASE", k_udm_relay},
+    {"RELAY_NOC_X", k_udm_relay},
+    {"RELAY_NOC_Y", k_udm_relay},
+    {"RELAY_REGISTRATION_ADDR", k_udm_relay},
+    {"RELAY_LOCATION_INFO_ADDR", k_udm_relay},
+    {"RELAY_FREE_SLOTS_STREAM_ID", k_udm_relay},
+    {"RELAY_TEARDOWN_WORD", k_udm_relay},
+});
+
+// Whether a source table reads a `SourceArg` (CompileTimeArg or RuntimeArg) whose name `match`es.
+template <typename SourceArg>
+constexpr bool any_table_arg_pattern(const auto& match) {
+    const auto table_has = [&](const auto& fields) {
+        return std::ranges::any_of(fields, [&](const auto& field) {
+            const auto* arg = std::get_if<SourceArg>(&field.source);
+            return arg != nullptr && match(arg->name);
+        });
+    };
+    bool found = false;
+    for_each_source_table(
+        [&]<typename Fields>(std::type_identity<Fields>) { found = found || table_has(SourceTable<Fields>::sources); });
+    return found;
 }
 
 constexpr bool is_unrecorded_arg(std::string_view name) {
     return std::ranges::any_of(
-        k_unrecorded_args, [&](const Unrecorded& arg) { return same_arg_family(arg.name, name); });
+        k_unrecorded_compile_time_args, [&](const Unrecorded& arg) { return matches_arg_pattern(arg.name, name); });
 }
 
-constexpr bool manifest_reads_define(std::string_view name) {
-    return std::ranges::find(k_router_pass_defines, name) != k_router_pass_defines.end();
+constexpr bool is_unrecorded_runtime_arg(std::string_view label) {
+    return std::ranges::any_of(
+        k_unrecorded_runtime_args, [&](const Unrecorded& arg) { return matches_arg_pattern(arg.name, label); });
 }
 
 constexpr bool is_unrecorded_define(std::string_view name) {
     return std::ranges::find(k_unrecorded_defines, name, &Unrecorded::name) != k_unrecorded_defines.end();
 }
 
-// An input the manifest reads cannot also be listed as unrecorded.
-static_assert(std::ranges::none_of(k_unrecorded_args, [](const Unrecorded& arg) {
-    return manifest_reads_arg(arg.name);
+// An argument or runtime argument a source table reads cannot also be listed as unrecorded.
+// RouterArgs::fail_on_unclaimed checks the same for what describe_router's own code reads.
+static_assert(std::ranges::none_of(k_unrecorded_compile_time_args, [](const Unrecorded& arg) {
+    return any_table_arg_pattern<CompileTimeArg>(
+        [&](std::string_view pattern) { return arg_patterns_overlap(pattern, arg.name); });
 }));
-static_assert(std::ranges::none_of(k_unrecorded_defines, [](const Unrecorded& define) {
-    return manifest_reads_define(define.name);
+static_assert(std::ranges::none_of(k_unrecorded_runtime_args, [](const Unrecorded& arg) {
+    return any_table_arg_pattern<RuntimeArg>(
+        [&](std::string_view pattern) { return arg_patterns_overlap(pattern, arg.name); });
 }));
 
 }  // namespace tt::tt_fabric::manifest

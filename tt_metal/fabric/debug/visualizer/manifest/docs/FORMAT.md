@@ -1,8 +1,8 @@
 # Manifest format
 
 This is the reference for the manifest's JSON: every block and key, the shapes that repeat throughout, and the terms
-the rest of the docs use. [`fabric_manifest_schema.json`](../fabric_manifest_schema.json) is the formal JSON Schema,
-and readers depend on it and on `manifest_version`. The other docs say how each value is worked out.
+the rest of the docs use. Readers depend on it and on `manifest_version`. The other docs say how each value is worked
+out.
 
 ## Glossary
 
@@ -37,6 +37,7 @@ and readers depend on it and on `manifest_version`. The other docs say how each 
 | Active | Whether anything writes an L1 region on this run. An inactive region is allocated, but its bytes are whatever the L1 held |
 | Type name | A registered C++ type's name, such as `EDMStatus`, which decode maps back to the type ([TYPE_REGISTRY.md](TYPE_REGISTRY.md)) |
 | Field | One value a router's kernel was fed, keyed by name ([FIELD_TABLES.md](FIELD_TABLES.md)) |
+| Envelope | The keys before the facts, `manifest_version`, `file_kind`, `vocabulary`, `field_categories` and `field_sets`, which say how to read the facts that follow (Overview) |
 | Field set | One distinct fields block, which every router, channel or edge with those same fields names by its id, such as `F0` |
 | Tensix mux | A tensix core that carries VC0 traffic for a router's non-worker sender channels, in mux mode |
 | Channel trimming | A profile that turns off channels a workload doesn't use |
@@ -50,27 +51,31 @@ and readers depend on it and on `manifest_version`. The other docs say how each 
 {
   "manifest_version": 1,
   "file_kind": "fabric_manifest",
-  "run":        { run_id, mpi_rank, world_size, subcontext?: { id, rank, size }, host_name, written_at,
+  "vocabulary": { <list name>: [ <name>, ... ] },
+  "field_categories": { router | sender_channel | receiver_channel | downstream_edge: { <member>: <category> } },
+  "field_sets": { "F<n>": { erisc<r>: { ... } } },
+  "run":        { run_id, mpi_rank, world_size, subcontext: { id, rank, size } | null, host_name, written_at,
                   build: { git_sha, git_sha_short, version, build_type, git_dirty } },
   "fabric":     { config: { ... }, topology, is_2d_routing, packet_header, ... },
-  "arch":       { name, l1: { address, size_bytes }, l1_areas: { ... }, heartbeat_protocol: { ... }, core_registers: [ ... ], fabric_telemetry_version, noc_address: { local_bits, node_id_bits } },
-  "vocabulary": { <list name>: [ <name>, ... ] },
-  "field_sets": { "F<n>": { erisc<r>: { ... } } },
+  "arch":       { name, l1: { address, size_bytes }, l1_areas: { ... }, heartbeat_protocol: { ... }, core_registers: { ... }, fabric_telemetry_version, noc_address: { local_bits, node_id_bits } },
   "meshes": {
     "M<mesh>": {
       shape, torus, express_routing, express_axis, credit_transport,
       "chips": {
         "C<chip>": {
-          mesh_coord, host_rank, physical_chip_id, asic_id, is_local, z_port_role, local_sync,
-          "routers": {
-            "<key>": {
-              identity, link, shape, credit_counters,
-              channels: { senders: { vc<v>: { ch<c>: { ..., fields: "F<n>" } } }, receivers: { ... } },
-              intra_chip_downstream_edges: { vc<v>: { edge<n>: { ..., fields: "F<n>" } } },
-              live_downstreams: { vc0: [ <direction>, ... ], vc1: [ ... ] } | null,
-              fields: "F<n>", eriscs: { erisc<r>: { ... } }, leftover_l1
+          mesh_coord, host_rank,
+          "local": {
+            physical_chip_id, asic_id, z_port_role, local_sync,
+            "routers": {
+              "<key>": {
+                placement, link, shape, credit_counters,
+                channels: { senders: { vc<v>: { ch<c>: { ..., fields: "F<n>" } } }, receivers: { ... } },
+                intra_chip_downstream_edges: { vc<v>: { edge<n>: { ..., fields: "F<n>" } } },
+                live_downstreams: { vc0: [ <direction>, ... ], vc1: [ ... ] } | null,
+                fields: "F<n>", eriscs: { erisc<r>: { ... } }, leftover_l1
+              }
             }
-          }
+          } | null
         }
       }
     }
@@ -78,8 +83,27 @@ and readers depend on it and on `manifest_version`. The other docs say how each 
 }
 ```
 
-`manifest_version` is `1`, and changes when readers can't take the shape as it is. `file_kind` is always
-`"fabric_manifest"`, naming which of the visualizer's files this is. The file is written compactly, on one line.
+The file has two parts: the envelope, then the facts.
+
+The **envelope** is the keys before the facts. They say how to read the file, not what the run was:
+
+- `manifest_version` is `1`, and changes when readers can't take the shape as it is.
+- `file_kind` is always `"fabric_manifest"`, naming which of the visualizer's files this is.
+- `vocabulary` lists every name each label key can hold, so a reader knows them without a copy of the C++ enums.
+- `field_categories` gives each field's category, by the fields it's in (`router`, `sender_channel`,
+  `receiver_channel`, `downstream_edge`) and then by its name. A field's category is the same wherever it's written,
+  so it's written once here rather than in every fields block.
+- `field_sets` holds each distinct fields block once, which the facts name by id. It's a way of writing the facts more
+  compactly, not more facts: a file without it, with every block written in full (the per-router layout), says the
+  same thing.
+
+The build fixes the first four; `field_sets` follows the fields the facts hold. A reader checks `file_kind` and
+`manifest_version` before anything else, and swaps each `field_sets` id back for its block before reading the facts.
+
+The **facts** are the rest, `run`, `fabric`, `arch` and `meshes`: what this run was and the fabric it built. They're
+the manifest model's `ManifestFacts`, one key per member in its order ([MODEL.md](MODEL.md)).
+
+The file is written compactly, on one line.
 
 ## Shapes that repeat
 
@@ -150,26 +174,75 @@ builder gave its compile-time arguments. ERISCs can differ, and nothing in the m
 routers, channels and edges have the same fields as many others, so each distinct block is written once, in
 `field_sets`, and a router's, channel's or edge's `fields` is the id of its block there.
 
-**Field**: `{ category, kind, ... }`, keyed by the field's name within an ERISC's fields. `category` is `lifecycle`,
-`kernel_params`, `flow_control`, `control_info` or `diagnostics`.
-
-| `kind` | Keys besides `category` and `kind` |
-| --- | --- |
-| `l1` | An L1 region's keys |
-| `stream_reg` | A stream register's keys |
-| `number` | `value`, an integer |
-| `flag` | `value`, a boolean |
-| `enum` | `value`, an integer, and `value_name`, its enumerator's name in lower case |
-
-A field is `null` when the builder didn't allocate what it describes (it fed the kernel address 0, or the unused stream
-id). A field the builder doesn't emit in this configuration, such as a 2D-only field on 1D, is left out.
-[FIELDS.md](FIELDS.md) lists every field.
+**Field**: one member of an ERISC's fields, keyed by its name. Each ERISC's entry has every member of its source table
+([FIELD_TABLES.md](FIELD_TABLES.md)), in table order, each holding its value directly: an L1 region's keys, a stream
+register's keys, a number, a boolean, or an enumerator's name in lower case. A field is `null` when the builder didn't
+allocate what it describes (it fed the kernel address 0, or the unused stream id), or doesn't feed it in this
+configuration, such as a 2D-only field on 1D. [FIELDS.md](FIELDS.md) lists every field.
 
 **Paths.** Wherever the manifest refers to a router, or to something in one, it writes a path:
 
-- `link.peer`, `local_sync.master` and a sibling `producer` are router paths, such as `M0/C1/W1`.
+- `link.peer`, `local_sync.master` and a sibling `producer`'s `router` are router paths, such as `M0/C1/W1`.
 - A downstream edge's `downstream_channel` is a channel's path, such as `M0/C0/S1/channels/senders/vc0/ch1`.
-- A counter-backed credit names its array by its path in the router, such as `credit_counters/to_sender_ack`.
+
+## vocabulary
+
+Every name each label can hold, so a reader knows all of a label's values without the C++ enums. Each list is named for
+what the label is:
+
+| List | Holds the names of |
+| --- | --- |
+| `arch` | `arch.name` |
+| `fabric_config`, `reliability_mode`, `tensix_config`, `udm_mode`, `fabric_manager_mode` | `fabric.config`'s settings |
+| `fabric_topology` | `fabric.topology` |
+| `credit_backing` | A mesh's `credit_transport` |
+| `z_port_role` | A chip's `z_port_role` |
+| `edge_capability` | A link's `edge_capability` |
+| `field_category` | A category in `field_categories` |
+| `channel_status` | A channel's `status` |
+| `erisc_processor` | An ERISC's `processor` |
+| `kernel_opt_level` | An ERISC's `opt_level` |
+| `intermesh_vc_mode` | `fabric.intermesh_vc.mode` |
+| `multi_sample_role` | A region's or stream register's `multi_sampled` |
+| `eth_chan_direction` | A router's `my_direction` field |
+| `noc_cmd_buf` | A channel's NoC command buffer fields, such as `forward_data_cmd_buf` |
+
+## field_categories
+
+Each field's category, the group it belongs to: what it's for, so a reader can group a router's fields. Keyed by the
+fields it's in, then by the field's name, with every field of each:
+
+```json
+"field_categories": {
+  "router": { "edm_status": "lifecycle", "termination_signal": "lifecycle", ..., "my_direction": "kernel_params" },
+  "sender_channel": { "is_injection_channel": "flow_control", "free_slots": "flow_control", ... },
+  "receiver_channel": { ... },
+  "downstream_edge": { "free_slots": "flow_control", "teardown_sem": "control_info",
+                       "landing_ring_buffer_base": "control_info", ... }
+}
+```
+
+The categories are the `field_category` list in `vocabulary`; [FIELD_TABLES.md](FIELD_TABLES.md) says what each is for.
+
+## field_sets
+
+Each distinct fields block, keyed `F<n>` in the order the writer first wrote it. Every `fields` in `meshes` is one of
+these ids, and every block here is named by at least one. To read a router's, channel's or edge's fields, look its
+`fields` id up here.
+
+```json
+"field_sets": {
+  "F0": { "erisc0": { "is_injection_channel": false, "free_slots": { "stream_id": 22, ... },
+                      "producer_credit_return_cmd_buf": "wr_reg_cmd_buf",
+                      "conn_info": { "address": 98528, "num_elements": 1, "element_size": 64, ... }, ... },
+          "erisc1": { ... } },
+  "F1": { "erisc0": { "free_slots": { "stream_id": 7, "address": 4290016420, "role": "downstream_free_slots", ... },
+                      "teardown_sem": { "address": 99680, "num_elements": 1, "element_size": 4, ... },
+                      "landing_ring_buffer_base": 167936, "landing_noc_x": 25, "landing_noc_y": 16,
+                      "landing_connection": 98304, "landing_conn_info": 98368 } },
+  ...
+}
+```
 
 ## run
 
@@ -177,7 +250,7 @@ id). A field the builder doesn't emit in this configuration, such as a 2D-only f
 | --- | --- |
 | `run_id` | The fabric run: the UTC time and 8 hex digits, such as `20261105T221500Z-1a2b3c4d`. Every rank of the fabric has the same one, and it names the folder the manifest is in |
 | `mpi_rank`, `world_size` | This process's MPI rank in the whole job, and the job's number of processes |
-| `subcontext` | Only when tt-run splits the job into sub-contexts (`-M`, or a rank bindings mapping), each its own fabric: `id`, and this process's `rank` within the sub-context and its `size`. Mesh and chip names are per sub-context, so files are joined within one sub-context |
+| `subcontext` | Null unless tt-run splits the job into sub-contexts (`-M`, or a rank bindings mapping), each its own fabric: `id`, and this process's `rank` within the sub-context and its `size`. Mesh and chip names are per sub-context, so files are joined within one sub-context |
 | `host_name` | The host this process runs on: the cluster id UMD stamps on the cluster descriptor, which is `TT_METAL_CLUSTER_ID` when set and otherwise the OS hostname |
 | `written_at` | When the manifest was written, in UTC, as ISO 8601 |
 | `build.git_sha` | The commit tt-metal was built from. Empty outside a git checkout or `git archive` export |
@@ -197,8 +270,8 @@ id). A field the builder doesn't emit in this configuration, such as a 2D-only f
 | `packet_header` | The type name of the packet header the run's routers use, such as `HybridMeshPacketHeaderT<36>`. Each ring buffer slot starts with one |
 | `packet_header_size_bytes` | The bytes the header takes in a slot: the type's size, plus `UDMControlFields` in UDM mode, so the payload starts this far into the slot |
 | `max_payload_size_bytes`, `channel_buffer_size_bytes` | Payload and channel buffer sizes |
-| `routing_2d_route_buffer_size` | 2D routing only: the packet header's route buffer size |
-| `routing_1d_extension_words` | 1D routing only: the packet header's extension words |
+| `routing_2d_route_buffer_size` | 2D routing: the packet header's route buffer size. Null in 1D |
+| `routing_1d_extension_words` | 1D routing: the packet header's extension words. Null in 2D |
 | `multi_txq` | Whether senders and receivers transmit on separate Ethernet TX queues |
 | `host_clears` | What fabric init zeroes in every router's L1 before launch: `[{ address, size_bytes }]`, each the bytes it writes at that address |
 | `intermesh_vc` | `{ mode, requires_vc1, requires_vc2, intermesh_vc_disabled }`: the inter-mesh VC mode (`intermesh_vc_mode`), which decides whether routers have VC1 and VC2 senders |
@@ -213,46 +286,9 @@ id). A field the builder doesn't emit in this configuration, such as a 2D-only f
 | `l1` | The whole L1 of the Ethernet core a router runs on: `size_bytes` bytes from `address`. Every L1 region the manifest names lies inside it |
 | `l1_areas` | L1 regions the architecture fixes on every router core, one per `ArchArea` keyed by its name in lower case, in the enum's order: `heartbeat` (multi-sampled as `loop_heartbeat`), `fabric_telemetry` (multi-sampled as `fabric_telemetry`), `routing_table`, `eth_fw_mailbox`, and base firmware's link status words `base_fw_port_status`, `base_fw_train_status`, `base_fw_retrain_count`, `base_fw_rx_link_up` and `base_fw_postcode`. An area the architecture doesn't have is null. Every router core writes each area, so each is `active` |
 | `heartbeat_protocol` | How the router kernel writes its heartbeat word (`l1_areas.heartbeat`): `{ magic, magic_mask, period_iters }`, the word being `magic \| iteration count`, written every `period_iters` main-loop iterations |
-| `core_registers` | An array, in read order: `soft_reset` (with `reset_masks`, each physical ERISC's reset bit), `wall_clock_low` and `wall_clock_high`, each with its `name`, `address` and `type`. Reading the low wall clock word latches the high word. The model's `k_core_registers` holds this order, which the writer and the reader follow |
+| `core_registers` | Each register keyed by its name, in read order: `soft_reset: { address, reset_masks }`, `reset_masks` holding each physical ERISC's reset bit, then `wall_clock_low: { address }` and `wall_clock_high: { address }`. Every core register is a 32-bit word. Reading the low wall clock word latches the high word |
 | `fabric_telemetry_version` | `FABRIC_TELEMETRY_VERSION`: which layout of `FabricTelemetry` the `fabric_telemetry` area holds |
 | `noc_address` | How a NOC address splits into a core's NOC coordinates and an address on it, the inverse of `NOC_XY_ADDR`: `{ local_bits, node_id_bits }`. `y` is at bit `local_bits + node_id_bits`, `x` at bit `local_bits`, and the address on the core takes the low `local_bits`. Wormhole and Blackhole both have `{ 36, 6 }` |
-
-## vocabulary
-
-Every name each label can hold, so a reader knows all of a label's values without the C++ enums. Each list is named for
-what the label is:
-
-| List | Holds the names of |
-| --- | --- |
-| `arch` | `arch.name` |
-| `fabric_config`, `reliability_mode`, `tensix_config`, `udm_mode`, `fabric_manager_mode` | `fabric.config`'s settings |
-| `fabric_topology` | `fabric.topology` |
-| `credit_backing` | A mesh's `credit_transport` |
-| `z_port_role` | A chip's `z_port_role` |
-| `edge_capability` | A link's `edge_capability` |
-| `credit_counter_indexed_by` | A credit counter array's `indexed_by` |
-| `field_category`, `field_kind` | A field's `category` and `kind` |
-| `channel_status` | A channel's `status` |
-| `erisc_processor` | An ERISC's `processor` |
-| `kernel_opt_level` | An ERISC's `opt_level` |
-| `intermesh_vc_mode` | `fabric.intermesh_vc.mode` |
-| `multi_sample_role` | A region's or stream register's `multi_sampled` |
-
-An `enum` field isn't a label: it writes its enumerator's name next to its value (`value_name`), so it has no list here.
-
-## field_sets
-
-Each distinct fields block, keyed `F<n>` in the order the writer first wrote it. Every `fields` in `meshes` is one of
-these ids, and every block here is named by at least one. To read a router's, channel's or edge's fields, look its
-`fields` id up here.
-
-```json
-"field_sets": {
-  "F0": { "erisc0": { "conn_info": { "category": "control_info", "kind": "l1", ... }, ... }, "erisc1": { ... } },
-  "F1": { "erisc0": { "free_slots": { "category": "flow_control", "kind": "stream_reg", ... }, ... } },
-  ...
-}
-```
 
 ## meshes
 
@@ -263,10 +299,10 @@ these ids, and every block here is named by at least one. To read a router's, ch
 | Key | Value |
 | --- | --- |
 | `shape` | The mesh's extent in each dimension |
-| `torus` | 2D meshes only: `{ y, x }`, whether each axis wraps |
+| `torus` | `{ y, x }`, whether each axis wraps, as the mesh graph connects the mesh. |
 | `express_routing` | Whether the mesh has express routing |
 | `express_axis` | The axis the express links run along, `"y"` or `"x"`: the router's `FABRIC_EXPRESS_AXIS`. `null` when `express_routing` is false |
-| `credit_transport` | Meshes on this host only: for each VC some router has senders on, `vc<v>: { backing }`. `backing` is `stream_register` or `l1_counter` |
+| `credit_transport` | For each VC some router has senders on, in VC order, `vc<v>: { backing }`. `backing` is `stream_register` or `l1_counter`. Null on a mesh on another host |
 | `chips` | Every chip in the mesh, by chip id |
 
 ### Chip
@@ -277,30 +313,36 @@ these ids, and every block here is named by at least one. To read a router's, ch
 | --- | --- |
 | `mesh_coord` | The chip's coordinates in its mesh |
 | `host_rank` | Which host rank of its mesh owns the chip, local or remote. A mesh can be split across hosts (its `host_topology`), each host rank owning part of its chips. Null when the mesh graph doesn't say |
-| `physical_chip_id` | This process's id for the chip. Null for a remote chip |
-| `asic_id` | The chip's hardware id, as a hex string since it exceeds what JSON numbers represent exactly. Null for a remote chip |
-| `is_local` | Whether this process opened the chip |
-| `z_port_role` | Local chips only: the chip's role on the Z axis, or `none` |
-| `local_sync` | Local chips only: `master` (the router that leads the chip's startup sync), `num_routers`, and `router_channels_mask` (bit N set for the router on Ethernet channel N). Null when the chip has no routers |
-| `routers` | Local chips only: the chip's routers, by key |
+| `local` | What only the rank that drives the chip knows, below. Null for a remote chip, which its own rank's manifest describes |
 
-[TOPOLOGY_PASS.md](TOPOLOGY_PASS.md) covers how chips and their routers are resolved.
-
-### Router
-
-`routers.<key>`.
+`chips.C<chip>.local`. A local chip that built no routers has one too, with no routers.
 
 | Key | Value |
 | --- | --- |
-| `identity` | `eth_chan`, `logical_core` and `virtual_core`. The router's mesh and chip are in its path, and its direction and routing plane in its key |
+| `physical_chip_id` | This process's id for the chip |
+| `asic_id` | The chip's hardware id, as `0x` and 16 hex digits, since it exceeds what JSON numbers represent exactly |
+| `z_port_role` | The chip's role on the Z axis, or `none` |
+| `local_sync` | `master` (the router that leads the chip's startup sync), `num_routers`, and `router_channels_mask` (bit N set for the router on Ethernet channel N). Null when the chip has no routers |
+| `routers` | The chip's routers, by key |
+
+[DESCRIBE.md](DESCRIBE.md) covers how each chip is placed, and [LOCAL_CHIP.md](LOCAL_CHIP.md) how a local chip's
+routers are described.
+
+### Router
+
+`local.routers.<key>`.
+
+| Key | Value |
+| --- | --- |
+| `placement` | Where the router runs: `eth_chan`, and that channel's `logical_core` and `virtual_core`, each `{"x": x, "y": y}`. The router's mesh and chip are in its path, and its direction and routing plane in its key |
 | `link` | `edge_capability`, `peer` (a router path, or null when the link reaches no active router), `cross_host` (true when the peer chip belongs to another MPI rank, which may run on the same host), `wrap` and `dispatch_link` |
-| `shape` | `num_vcs`, `senders_per_vc`, `receivers_per_vc`, `num_active_eriscs`, `channel_trimming_overrides_applied` and `has_tensix_extension` (the router's tensix mux carries its VC0 senders other than the worker channel) |
-| `credit_counters` | The four L1 credit counter arrays, `to_sender_ack`, `to_sender_completion`, `receiver_ack` and `receiver_completion`, each an L1 region plus `indexed_by`: `own_sender_channel` for the `to_sender` arrays, `peer_sender_channel` for the `receiver` arrays. Each element is one sender channel's, by its compact index |
-| `channels` | `senders` and `receivers`, each keyed `vc<v>` then `ch<c>`. VCs with no channels of that kind are left out |
-| `intra_chip_downstream_edges` | Keyed `vc<v>` then `edge<n>`. VCs with no edges are left out |
+| `shape` | `num_active_eriscs`, `channel_trimming_overrides_applied` and `has_tensix_extension` (the router's tensix mux carries its VC0 senders other than the worker channel) |
+| `credit_counters` | The four L1 credit counter arrays, `to_sender_ack`, `to_sender_completion`, `receiver_ack` and `receiver_completion`, each an L1 region. Each element is one sender channel's, by its compact index: this router's for the `to_sender` arrays, the peer's for the `receiver` arrays |
+| `channels` | `senders` and `receivers`, each keyed `vc<v>` then `ch<c>`. Every VC the router has is there, `{}` for one with no channels of that kind |
+| `intra_chip_downstream_edges` | Keyed `vc<v>` then `edge<n>`. Every VC the router has is there, `{}` for one with no edges |
 | `live_downstreams` | Null in 1D. In 2D, `vc0` and `vc1`: the router's live directions on each, such as `["west"]`, in enum order (`east`, `west`, `north`, `south`, `z`). A VC whose downstream array is empty (its `vc<v>_downstream_edm_size` field is 0) has `[]`. "Live downstreams" below says how they relate to the edges |
 | `fields` | The id of the router's fields in `field_sets` |
-| `eriscs` | Keyed `erisc<r>`, in RISC order: each with its `processor`, `physical_erisc` and `opt_level` (the level its kernel was compiled at, `o3` or `os`) |
+| `eriscs` | Keyed `erisc<r>`, in ERISC id order: each with its `processor`, `physical_erisc` and `opt_level` (the level its kernel was compiled at, `o3` or `os`) |
 | `leftover_l1` | The L1 from the end of what the router places to the end of the L1 the router may load into, as `byte`, or null when there is none |
 
 ### Channels
@@ -310,7 +352,7 @@ Both kinds of channel have:
 | Key | Value |
 | --- | --- |
 | `status` | `active`, or why no ERISC runs it: `vc_not_serviced`, `mux` or `trimmed` |
-| `serviced_by` | The ERISCs that run it, as `erisc<r>` |
+| `serviced_by_eriscs` | The ids of the ERISCs that run it, such as `[0, 1]` |
 | `ring_buffer` | Its packet slots, one element per slot (`element_size` is the slot size), typed as the run's packet header: each slot starts with one, and the payload after it is untyped. Null when it has none |
 | `fields` | The id of its fields in `field_sets` |
 
@@ -318,16 +360,16 @@ A sender channel also has:
 
 | Key | Value |
 | --- | --- |
-| `producer` | What feeds it: `"worker"`, `"tensix_mux"`, a sibling router's path, or null |
-| `credits` | Keyed by ERISC: `completed`, and on VC0, on an ERISC whose `vc0_bubble_flow_control` is set, `acked`. Each is `{ array, index }` into the router's credit counters, where the router takes every VC's credits |
+| `producer` | What feeds it: `"worker"`, `"tensix_mux"`, `{"kind": "sibling_router", "router": <router path>}`, or null |
 
 A receiver channel also has:
 
 | Key | Value |
 | --- | --- |
-| `forwards_on` | Keyed by ERISC: the VC whose downstream edges that ERISC gives the step, as `vc<v>`, or null when that ERISC doesn't run the step or forwards to no sibling |
+| `forwards_on_vc` | Keyed `erisc<r>`: the VC whose downstream edges that ERISC gives the step, as its number, or null when that ERISC doesn't run the step or forwards to no sibling |
+| `peer_receiver_slots` | Keyed `erisc<r>`: `{ base_address, num_slots }`, the slots of the link peer's receiver channel at the same index, as that ERISC is told them. Numbers, not a region: the slots are in the peer's L1 |
 
-[ROUTER_PASS.md](ROUTER_PASS.md) covers how each is worked out.
+[DESCRIBE_ROUTER.md](DESCRIBE_ROUTER.md) covers how each is worked out.
 
 ### Downstream edges
 
@@ -335,7 +377,7 @@ A receiver channel also has:
 | --- | --- |
 | `downstream_channel` | The path of the sibling's sender channel the edge lands on |
 | `through_tensix_mux` | Whether the edge lands at the sibling's tensix mux rather than the sibling itself |
-| `fields` | The id of the edge's fields in `field_sets`: its free-slots stream and teardown semaphore |
+| `fields` | The id of the edge's fields in `field_sets`: its free-slots stream (`free_slots`), its teardown semaphore (`teardown_sem`), and where the router is told the landing channel is (`landing_ring_buffer_base`, `landing_noc_x`, `landing_noc_y`, `landing_connection`, `landing_conn_info`: plain numbers, since the addresses are in the landing router's L1) |
 
 `edge<n>` is the kernel's `EDGE_<n>`.
 
@@ -364,28 +406,22 @@ One router from a Blackhole 2D mock manifest, trimmed and indented:
 
 ```json
 "E1": {
-  "identity": { "eth_chan": 5, "logical_core": [0, 5], "virtual_core": [25, 25] },
+  "placement": { "eth_chan": 5, "logical_core": { "x": 0, "y": 5 }, "virtual_core": { "x": 25, "y": 25 } },
   "link": { "edge_capability": "intramesh_cardinal", "peer": "M0/C1/W1", "cross_host": false, "wrap": false,
             "dispatch_link": false },
-  "shape": { "num_vcs": 1, "senders_per_vc": [4, 0, 0], "receivers_per_vc": [1, 0, 0], "num_active_eriscs": 2,
-             "channel_trimming_overrides_applied": false, "has_tensix_extension": false },
+  "shape": { "num_active_eriscs": 2, "channel_trimming_overrides_applied": false, "has_tensix_extension": false },
   "credit_counters": {
-    "to_sender_ack": { "address": 88960, "num_elements": 12, "element_size": 4, "type": "unsigned int",
-                       "indexed_by": "own_sender_channel" },
+    "to_sender_ack": { "address": 88960, "num_elements": 12, "element_size": 4, "type": "unsigned int", ... },
     ...
   },
   "channels": {
     "senders": { "vc0": { "ch0": {
-      "status": "active", "serviced_by": ["erisc0"], "producer": "worker",
+      "status": "active", "serviced_by_eriscs": [0], "producer": "worker",
       "ring_buffer": { "address": 90912, "num_elements": 17, "element_size": 4448, "type": "HybridMeshPacketHeaderT<36>" },
-      "credits": {
-        "erisc0": { "completed": { "array": "credit_counters/to_sender_completion", "index": 0 } },
-        "erisc1": { "completed": { "array": "credit_counters/to_sender_completion", "index": 0 } }
-      },
       "fields": "F0"
     }, ... } },
     "receivers": { "vc0": { "ch0": {
-      "status": "active", "serviced_by": ["erisc1"], "forwards_on": { "erisc0": null, "erisc1": "vc0" }, ...
+      "status": "active", "serviced_by_eriscs": [1], "forwards_on_vc": { "erisc0": null, "erisc1": 0 }, ...
     } } }
   },
   "intra_chip_downstream_edges": { "vc0": { "edge3": {
@@ -404,14 +440,12 @@ And two of the blocks it names, from the same manifest's `field_sets`:
 
 ```json
 "F2": {
-  "erisc0": { "free_slots": { "category": "flow_control", "kind": "stream_reg", "stream_id": 7,
-                              "address": 4290016420, "role": "sender_free_slots", "read_mask": 2047,
+  "erisc0": { "free_slots": { "stream_id": 7, "address": 4290016420, "role": "sender_free_slots", "read_mask": 2047,
                               "type": "unsigned int", "multi_sampled": null, "active": true }, ... },
   "erisc1": { ... }
 },
 "F3": {
-  "erisc0": { "local_handshake_master": { "category": "lifecycle", "kind": "flag", "value": false },
-              "vc0_bubble_flow_control": { "category": "kernel_params", "kind": "flag", "value": false }, ... },
+  "erisc0": { "local_handshake_master": false, "vc0_bubble_flow_control": false, ... },
   "erisc1": { ... }
 }
 ```

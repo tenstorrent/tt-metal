@@ -46,7 +46,7 @@ def find_chip_owners(manifests):
         for mesh_key, mesh in manifest["meshes"].items():
             for chip_key, chip in mesh["chips"].items():
                 ranks = owners.setdefault(f"{mesh_key}/{chip_key}", [])
-                if chip["is_local"]:
+                if chip["local"] is not None:
                     ranks.append(rank)
     return owners
 
@@ -88,7 +88,8 @@ def check_host_ranks(paths, manifests, owners):
 
 def find_router(manifest, router_path):
     mesh_key, chip_key, router_key = router_path.split("/")
-    return manifest["meshes"][mesh_key]["chips"][chip_key].get("routers", {}).get(router_key)
+    local = manifest["meshes"][mesh_key]["chips"][chip_key]["local"]
+    return None if local is None else local["routers"].get(router_key)
 
 
 def check_cross_rank_links(paths, manifests, owners):
@@ -96,7 +97,9 @@ def check_cross_rank_links(paths, manifests, owners):
     for rank, (path, manifest) in enumerate(zip(paths, manifests)):
         for mesh_key, mesh in manifest["meshes"].items():
             for chip_key, chip in mesh["chips"].items():
-                for router_key, router in chip.get("routers", {}).items():
+                if chip["local"] is None:
+                    continue
+                for router_key, router in chip["local"]["routers"].items():
                     router_path = f"{mesh_key}/{chip_key}/{router_key}"
                     link = router["link"]
                     peer_path = link["peer"]

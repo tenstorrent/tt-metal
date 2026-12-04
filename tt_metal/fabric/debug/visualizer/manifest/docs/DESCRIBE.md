@@ -1,18 +1,52 @@
 # Describe
 
-`fabric_manifest_describe.cpp` describes the blocks a manifest states once, rather than per router: the run, the
-fabric settings and the architecture. It also describes each mesh's credit transport for the topology pass. Each
-`describe_*` is a short read of something process-wide at write time, with no joining to do, so they share one file.
+Describe fills the manifest at write time, when `write_fabric_manifest` runs after the routers are launched
+([BUILDER_HOOKS.md](BUILDER_HOOKS.md)). By then the builders are gone, but each local chip's routers were described whole at build time and kept in `PublishedChips`
+([LOCAL_CHIP.md](LOCAL_CHIP.md)). What's left needs every chip or the whole run. `describe_manifest`
+(`fabric_manifest_describe.hpp`) returns the whole `ManifestFacts` from these functions, each returning its block whole:
+
+```
+describe_manifest(FabricManifestContext, run_id) -> ManifestFacts      fabric_manifest_describe.cpp
+├── describe_run
+├── describe_fabric
+├── describe_arch
+└── describe_meshes                                                     fabric_manifest_describe_topology.cpp
+    └── describe_mesh -> Mesh
+        ├── describe_mesh_torus, describe_express_axis
+        ├── describe_credit_transport
+        └── describe_chip -> Chip
+```
 
 | Function | Fills | Reads |
 | --- | --- | --- |
-| `describe_run(control_plane, run_id)` | `run` | The run id the writer agreed on, the MPI context, the physical system descriptor, the clock, the build's version header |
-| `describe_fabric(control_plane)` | `fabric` | ControlPlane, FabricContext, the Metal environment |
-| `describe_arch(hal)` | `arch` | The HAL (including its NOC address layout), UMD, and fabric's heartbeat constants |
-| `describe_credit_transport(builder_context, mesh_id)` | A mesh's `credit_transport` | The builder context's credit transport plan for the mesh |
+| `describe_run` | `run` | The run id, the MPI context, the physical system descriptor, the clock, the build's version header |
+| `describe_fabric` | `fabric` | ControlPlane, `FabricContext`, `FabricBuilderContext`, the Metal environment |
+| `describe_arch` | `arch` | The HAL (including its NOC address layout), UMD, and fabric's heartbeat constants |
+| `describe_meshes`, `describe_mesh` | `meshes`, each `Mesh` | The mesh graph, ControlPlane, the builder context's credit transport plan |
+| `describe_chip` | Each `Chip` | ControlPlane for its place and ids; `PublishedChips` for a local chip's local part |
 
-Like the topology pass, describe reads each fact from the object that already knows it, and works out nothing fabric
-has already decided.
+Each takes `FabricManifestContext` (ControlPlane, the cluster, `FabricContext` and `FabricBuilderContext`), the same
+context the build-time steps take, and reads each fact from the object that already knows it, through that object's
+own accessor. It works out nothing fabric has already decided, so it can't drift from what fabric did.
+
+## Writing a manifest
+
+`write_fabric_manifest` (`fabric_manifest.hpp`) is what fabric init calls. It:
+
+1. **Agrees on the run id.** Rank 0 makes it, the UTC time and 8 random hex digits, and broadcasts it over the
+current world, which is this fabric's ranks (a job tt-run splits into sub-contexts has a fabric, and so a run, per
+sub-context). Every rank of the fabric must call `write_fabric_manifest`.
+2. **Names the file** by this rank's place in the whole job, in the run's folder:
+`<logs_dir>/generated/fabric_debug/runs/<run_id>/fabric_manifest_rank_<rank + 1>_of_<world_size>.json` (the path
+helpers are in `common/fabric_visualizer_files.hpp`).
+3. **Describes the facts.** `get_fabric_manifest_context` gets the context, and fails unless fabric's routers have been
+built. `describe_manifest` describes `ManifestFacts` from it and the run id.
+4. **Makes the JSON** with `make_manifest_json` ([SERDE.md](SERDE.md)).
+5. **Writes the file** compactly, under a temporary name, `<path>.tmp.<pid>`, then renames it into place, so a reader
+never sees a partial file. On a failure it removes the temporary file.
+
+Any failure is rethrown as `Failed to write fabric manifest <path> (unset TT_METAL_FABRIC_GENERATE_MANIFEST to skip)`,
+followed by the message starting with `Fabric manifest:` that says what went wrong.
 
 ## Run
 
@@ -20,7 +54,7 @@ has already decided.
 
 | Key | From |
 | --- | --- |
-| `run_id` | `write_fabric_manifest`: rank 0 makes it and broadcasts it ([WRITER.md](WRITER.md)) |
+| `run_id` | `write_fabric_manifest`: rank 0 makes it and broadcasts it (above) |
 | `mpi_rank`, `world_size` | `DistributedContext::get_world_context()`: this process and how many there are in the whole job, not just its sub-context |
 | `subcontext` | `get_current_world()` when tt-run split the job (`subcontext_id()` has a value): the sub-context's id, and this process's rank in it and its size |
 | `host_name` | `PhysicalSystemDescriptor::my_host_name()`: the name discovery gave this host, the cluster descriptor's cluster id. On a mock cluster without one, it's the mock descriptor's file name |
@@ -71,8 +105,8 @@ The rest of `fabric` is what FabricContext derived from the settings:
 **L1** (`arch.l1`): the HAL's `BASE` area on an active Ethernet core, its address and size. On Wormhole that stops 32
 bytes short of the core's 256 KB, which UMD keeps for its L1 barrier.
 
-**L1 areas** (`arch.l1_areas`). The model's `ArchArea` enum names every area, and `ArchAreas` holds one optional
-region per enumerator. `describe_arch_area(hal, area)` describes each in a `switch` with no `default`, so a new
+**L1 areas** (`arch.l1_areas`). The model's `ArchArea` enum names every area, and `ArchAreas` (a `ByEnum<ArchArea, ...>`)
+holds one optional region per enumerator. `describe_arch_area(hal, area)` describes each in a `switch` with no `default`, so a new
 enumerator fails the build until it has a case; the writer, the reader and `for_each_arch_area`
 (`fabric_manifest_regions.hpp`) loop over the enum, so they need no edit. Each area is an L1 region, registered with
 the type it holds and its location from the HAL or fabric (TYPE_REGISTRY.md's "Where regions are registered"):
@@ -110,39 +144,66 @@ No region the builder allocates is marked.
 **Arch areas are always written.** An arch area is one whose place the architecture fixes *and* that every router core
 writes: the heartbeat word (the router kernel, and base firmware on Blackhole), the telemetry area (the router's
 prologue, `init_telemetry_block`, zeroes it and writes its static info whatever its telemetry options), the routing
-table (the host), and the base firmware words. So an arch area is always `active`, and the reader refuses one that
-isn't. A region only some routers write is described on the router instead, where `active` can say so
-([ROUTER_PASS.md](ROUTER_PASS.md)).
+table (the host), and the base firmware words. So an arch area is always `active`. A region only some routers write is described on the router instead, where `active` can say so
+([DESCRIBE_ROUTER.md](DESCRIBE_ROUTER.md)).
 
 `arch` doesn't describe stream registers. Each stream register the manifest names carries its own address, from the
-HAL, and read mask, from its role ([ROUTER_PASS.md](ROUTER_PASS.md)).
+HAL, and read mask, from its role ([DESCRIBE_ROUTER.md](DESCRIBE_ROUTER.md)).
 
-**Core registers** (`arch.core_registers`): `soft_reset`, `wall_clock_low` and `wall_clock_high`, each a `uint32_t` at
-its HAL address, written with its name, address and type. The array keeps the read order: reading the low word latches
-the high word. `soft_reset.reset_masks` is UMD's reset bit for each of the HAL's physical ERISCs on the Ethernet core,
+**Core registers** (`arch.core_registers`): `soft_reset`, `wall_clock_low` and `wall_clock_high`, each a 32-bit word at
+its HAL address. `CoreRegisters` declares them in read order, which the JSON keeps: reading the low word latches the
+high word. `soft_reset.reset_masks` is UMD's reset bit for each of the HAL's physical ERISCs on the Ethernet core,
 one on Wormhole and two on Blackhole, whether or not the ERISC mode runs a processor on it. A router's ERISCs say which
-physical ERISC each runs on ([ROUTER_PASS.md](ROUTER_PASS.md)).
+physical ERISC each runs on ([DESCRIBE_ROUTER.md](DESCRIBE_ROUTER.md)).
 
-## Credit transport
+## Meshes
 
-Each mesh on this host gets a `credit_transport`: for each VC some router in the fabric has senders on, how the
-senders' credits travel. The topology pass calls `describe_credit_transport` for the mesh
-([TOPOLOGY_PASS.md](TOPOLOGY_PASS.md)).
+`describe_meshes` describes every mesh in the mesh graph, in mesh id order, whether or not this rank has chips in it:
 
-`backing` is `l1_counter` when the VC's credits travel in L1 counters, and `stream_register` otherwise. It's the
-builder's own decision: the credit transport plan the builder context made for the mesh (`CreditTransportPlan`), which
-has one flag per VC (`vc0_uses_counters`, `vc1_uses_counters`, `vc2_uses_counters`).
+| Member | From |
+| --- | --- |
+| The meshes | `mesh_graph.get_all_mesh_ids()`, sorted |
+| `shape` | `mesh_graph.get_mesh_shape()` |
+| `torus` | `describe_mesh_torus`, from `mesh_graph.get_intra_mesh_connectivity()`: the mesh graph connects each mesh from its own fabric type, and gives the corner chip (0, 0) an N edge only when the mesh wraps rows and a W edge only when it wraps columns |
+| `express_routing` | `control_plane.express_routing_enabled()` |
+| `express_axis` | `control_plane.ring_for_direction(mesh_id, RoutingDirection::Z)->axis_dim`, where 0 is Y and 1 is X, on a mesh with express routing: the same read `FabricContext` makes for `FABRIC_EXPRESS_AXIS` |
+| `credit_transport` | Meshes on this host only (`get_local_mesh_id_bindings()`), below; null on another host's |
+| `chips` | `mesh_graph.get_chip_ids()`, in order, each described by `describe_chip` |
 
-The router takes every VC's credits through L1 counters (`router_sender.hpp` `static_assert`s it), so with this router
-every VC with senders is `l1_counter`, and a sender channel's credits point into the counter arrays
-([ROUTER_PASS.md](ROUTER_PASS.md)).
+**Credit transport.** For each VC some router in the fabric has senders on (the builder context's
+`get_max_sender_channels_per_vc()`), how the senders' credits travel (`describe_credit_transport`). `backing` is
+`l1_counter` when they travel in L1 counters, and `stream_register` otherwise. It's the builder's own decision: the
+credit transport plan the builder context made for the mesh (`CreditTransportPlan`), one flag per VC. The router takes
+every VC's credits through L1 counters (`router_sender.hpp` `static_assert`s it), so every VC with senders is
+`l1_counter`, and a sender channel's credits point into the counter arrays ([DESCRIBE_ROUTER.md](DESCRIBE_ROUTER.md)).
 
-## Adding a fact stated once
+## Chips
 
-1. Add it to the block's model type (`RunInfo`, `FabricInfo`, `FabricSettings` or `Arch` in
-   `fabric_manifest_model.hpp`).
+Every chip in the mesh graph is described, local or not, so a reader can draw the whole fabric and see where each
+host's part ends:
+
+| Member | From |
+| --- | --- |
+| `chip_id` | Its chip id in the mesh |
+| `mesh_coord` | `mesh_graph.chip_to_coordinate()` |
+| `host_rank` | `mesh_graph.get_host_rank_for_chip()`: the host rank of its mesh that owns it, for local and remote chips alike |
+| `local.physical_chip_id` | `control_plane.try_get_physical_chip_id_from_fabric_node_id()`: a chip this process opened has one, which makes it local |
+| `local.asic_id` | `control_plane.get_asic_id_from_fabric_node_id()` |
+| `local.z_port_role`, `local.local_sync`, `local.routers` | The chip's published `LocalChip` (`PublishedChips::get`) |
+
+- **A local chip** starts from the `LocalChip` its `FabricBuilder` published, and gets its place and ids. A local chip
+that built no routers published nothing, and gets an empty `LocalChip`: no routers, and `local_sync` null.
+- **A remote chip** belongs to another process. This rank knows only its place in the mesh and the host rank that owns
+it, so its `local` is null. Its own rank's manifest describes it in full. In a mesh split across
+hosts, the remote chips are the other host ranks' share.
+
+## Adding a fact
+
+1. Add the member to the model ([MODEL.md](MODEL.md)): `RunInfo`, `FabricInfo`, `FabricSettings` or `Arch` for a fact
+stated once, `Mesh` for a mesh fact, `Chip` for a chip's place, `LocalChip` for a local chip's ids.
 2. Read it in the block's `describe_*` here, from the object that already knows it. If it's an L1 area, register it
-   with its type ([TYPE_REGISTRY.md](TYPE_REGISTRY.md)).
-3. Write it in the writer (`fabric_manifest.cpp`), and add it to `fabric_manifest_schema.json` and
-   [FORMAT.md](FORMAT.md).
-4. Describe it in this doc.
+with its type ([TYPE_REGISTRY.md](TYPE_REGISTRY.md)). A fact about what a chip built goes in `describe_local_chip`
+instead ([LOCAL_CHIP.md](LOCAL_CHIP.md)), and one about a router in `describe_router`
+([DESCRIBE_ROUTER.md](DESCRIBE_ROUTER.md)).
+3. Write and read it ([SERDE.md](SERDE.md)), and add its key to [FORMAT.md](FORMAT.md).
+4. Describe it here.

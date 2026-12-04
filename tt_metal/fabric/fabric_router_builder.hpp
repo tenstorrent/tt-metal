@@ -10,14 +10,14 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
-#include <tt-metalium/kernel_types.hpp>                                 // DataMovementProcessor, KernelBuildOptLevel
-#include <tt-metalium/experimental/fabric/mesh_graph.hpp>               // RoutingDirection
-#include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>         // Topology
-#include <hostdevcommon/fabric_common.h>                                // chan_id_t
-#include "tt_metal/fabric/builder/fabric_master_router_selection.hpp"   // MasterRouterCandidate
-#include "tt_metal/fabric/builder/protected_domain_effect.hpp"          // ChipRoutingFacts
+#include <tt-metalium/workload/legacy/kernel_types.hpp>                // DataMovementProcessor, KernelBuildOptLevel
+#include <tt-metalium/experimental/fabric/mesh_graph.hpp>              // RoutingDirection
+#include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>        // Topology
+#include <hostdevcommon/fabric_common.h>                               // chan_id_t
+#include "tt_metal/fabric/builder/fabric_master_router_selection.hpp"  // MasterRouterCandidate
+#include "tt_metal/fabric/builder/protected_domain_effect.hpp"         // ChipRoutingFacts
 #include "tt_metal/fabric/builder/router_channel_layouts.hpp"
-#include <tt-umd/types/core_coordinates.hpp>                        // CoreType
+#include <tt-umd/types/core_coordinates.hpp>  // CoreType
 
 namespace tt::tt_metal {
 class IDevice;
@@ -30,6 +30,7 @@ class FabricContext;
 class ConnectionRegistry;
 
 namespace manifest {
+struct FabricManifestContext;
 struct Router;
 }  // namespace manifest
 
@@ -189,10 +190,11 @@ public:
     virtual std::optional<RouterChannelLayout> get_channel_layout() const { return std::nullopt; }
 
     /**
-     * Collect this router's manifest facts before the builder is destroyed.
+     * Describe this router for the manifest, whole, before the builder is destroyed.
      * Call only after create_kernel(), when connection wiring and per-RISC compile-time arguments are final.
      */
-    virtual manifest::Router collect_manifest_router(const ChipRoutingFacts& chip_facts) const = 0;
+    virtual manifest::Router describe_for_manifest(
+        const ChipRoutingFacts& chip_facts, const manifest::FabricManifestContext& manifest_context) const = 0;
 
 protected:
     // Protected constructor - only derived classes can construct

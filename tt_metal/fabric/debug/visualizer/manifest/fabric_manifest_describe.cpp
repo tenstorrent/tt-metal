@@ -4,10 +4,9 @@
 
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_describe.hpp"
 
+#include <algorithm>
 #include <array>
-#include <chrono>
 #include <cstdint>
-#include <ctime>
 #include <limits>
 #include <optional>
 #include <string>
@@ -15,7 +14,8 @@
 #include <type_traits>
 #include <vector>
 
-#include <tt-metalium/distributed_context.hpp>
+#include <enchantum/enchantum.hpp>
+#include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include <tt-metalium/experimental/fabric/control_plane.hpp>
 #include <tt-metalium/experimental/fabric/physical_system_descriptor.hpp>
 #include <tt_stl/assert.hpp>
@@ -23,11 +23,11 @@
 
 #include "impl/context/metal_context.hpp"
 #include "impl/context/metal_env_accessor.hpp"
-#include "tt_metal/fabric/builder/fabric_stream_assignment.hpp"
 #include "tt_metal/fabric/fabric_builder_context.hpp"
 #include "tt_metal/fabric/fabric_context.hpp"
 #include "tt_metal/fabric/packet_header_types.hpp"
-#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_build_identity.hpp"
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_build_identity.hpp"
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_time.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
 #include "tt_metal/llrt/hal.hpp"
 
@@ -38,16 +38,6 @@ namespace {
 using tt::tt_metal::FWMailboxMsg;
 using tt::tt_metal::HalL1MemAddrType;
 using tt::tt_metal::HalProgrammableCoreType;
-
-// The time now in UTC, as ISO 8601.
-std::string get_utc_now_iso8601() {
-    const std::time_t now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
-    std::tm utc{};
-    gmtime_r(&now, &utc);
-    char buffer[32];
-    std::strftime(buffer, sizeof(buffer), "%Y-%m-%dT%H:%M:%SZ", &utc);
-    return buffer;
-}
 
 // The most routing planes fabric opens per link, or nullopt when it opens all the available ones.
 std::optional<uint8_t> get_num_routing_planes() {
@@ -90,6 +80,12 @@ content::L1 describe_hal_l1_area(const tt::tt_metal::Hal& hal, HalL1MemAddrType 
     return register_l1_region<T>(get_hal_l1_address(hal, area_id), area_size / sizeof(T));
 }
 
+// `region`, marked for capture to read in every round as well as in its full read.
+content::L1 mark_multi_sampled(content::L1 region, MultiSampleRole role) {
+    region.multi_sampled = role;
+    return region;
+}
+
 // A base firmware word, whose address the HAL keeps among its Ethernet firmware mailbox values; null when it is 0.
 std::optional<content::L1> describe_base_fw_word(const tt::tt_metal::Hal& hal, tt::tt_metal::FWMailboxMsg word) {
     const uint32_t address = hal.get_eth_fw_mailbox_val(word);
@@ -100,26 +96,66 @@ std::optional<content::L1> describe_base_fw_word(const tt::tt_metal::Hal& hal, t
 }
 
 // The kernel picks its heartbeat word's address by architecture: Blackhole's, or else Wormhole's.
-Heartbeat describe_heartbeat(tt::ARCH arch) {
-    return Heartbeat{
-        .word = register_l1_region<uint32_t>(
-            arch == tt::ARCH::BLACKHOLE ? FABRIC_KERNEL_HEARTBEAT_ADDR_BLACKHOLE
-                                        : FABRIC_KERNEL_HEARTBEAT_ADDR_WORMHOLE),
+content::L1 describe_heartbeat_word(tt::ARCH arch) {
+    return register_l1_region<uint32_t>(
+        arch == tt::ARCH::BLACKHOLE ? FABRIC_KERNEL_HEARTBEAT_ADDR_BLACKHOLE : FABRIC_KERNEL_HEARTBEAT_ADDR_WORMHOLE);
+}
+
+// How the kernel writes its heartbeat word, from fabric's heartbeat constants.
+HeartbeatProtocol describe_heartbeat_protocol() {
+    return HeartbeatProtocol{
         .magic = FABRIC_KERNEL_HEARTBEAT_MAGIC,
         .magic_mask = FABRIC_KERNEL_HEARTBEAT_MAGIC_MASK,
         .period_iters = FABRIC_KERNEL_HEARTBEAT_PERIOD_ITERS,
     };
 }
 
+// The region `area` is on every router core of the HAL's architecture, or null when the architecture doesn't have it.
+std::optional<content::L1> describe_arch_area(const tt::tt_metal::Hal& hal, ArchArea area) {
+    switch (area) {
+        // The word moves every period_iters passes of the router's loop, stuck or not.
+        case ArchArea::HEARTBEAT:
+            return mark_multi_sampled(describe_heartbeat_word(hal.get_arch()), MultiSampleRole::LOOP_HEARTBEAT);
+        // Multi-sampled whole: every ERISC's heartbeats and router state, and the bandwidth counts, whatever each
+        // ERISC's telemetry options say it writes.
+        case ArchArea::FABRIC_TELEMETRY:
+            return mark_multi_sampled(
+                describe_hal_l1_area<FabricTelemetry>(hal, HalL1MemAddrType::FABRIC_TELEMETRY),
+                MultiSampleRole::FABRIC_TELEMETRY);
+        case ArchArea::ROUTING_TABLE:
+            return describe_hal_l1_area<routing_l1_info_t>(hal, HalL1MemAddrType::ROUTING_TABLE);
+        case ArchArea::ETH_FW_MAILBOX:
+            if (!hal.get_supports_eth_fw_mailbox()) {
+                return std::nullopt;
+            }
+            return describe_hal_l1_area<uint32_t>(hal, HalL1MemAddrType::ETH_FW_MAILBOX);
+        case ArchArea::BASE_FW_PORT_STATUS: return describe_base_fw_word(hal, FWMailboxMsg::PORT_STATUS);
+        case ArchArea::BASE_FW_TRAIN_STATUS: return describe_base_fw_word(hal, FWMailboxMsg::TRAIN_STATUS);
+        case ArchArea::BASE_FW_RETRAIN_COUNT: return describe_base_fw_word(hal, FWMailboxMsg::RETRAIN_COUNT);
+        case ArchArea::BASE_FW_RX_LINK_UP: return describe_base_fw_word(hal, FWMailboxMsg::RX_LINK_UP);
+        case ArchArea::BASE_FW_POSTCODE: return describe_base_fw_word(hal, FWMailboxMsg::POSTCODE);
+    }
+    TT_THROW("Fabric manifest: unknown arch area {}", static_cast<int>(area));
+}
+
+// Every ArchArea's region on the HAL's architecture.
+ArchAreas describe_arch_areas(const tt::tt_metal::Hal& hal) {
+    ArchAreas areas;
+    for (const ArchArea area : enchantum::values<ArchArea>) {
+        areas.get(area) = describe_arch_area(hal, area);
+    }
+    return areas;
+}
+
 CoreRegisters describe_core_registers(const tt::tt_metal::Hal& hal) {
     const auto arch = hal.get_arch();
     CoreRegisters out{
-        .soft_reset = hal.get_risc_soft_reset_addr(),
-        .wall_clock_low = hal.get_wall_clock_low_addr(),
-        .wall_clock_high = hal.get_wall_clock_high_addr(),
+        .soft_reset = {.address = hal.get_risc_soft_reset_addr()},
+        .wall_clock_low = {.address = hal.get_wall_clock_low_addr()},
+        .wall_clock_high = {.address = hal.get_wall_clock_high_addr()},
     };
     TT_FATAL(
-        out.soft_reset != 0 && out.wall_clock_low != 0 && out.wall_clock_high != 0,
+        out.soft_reset.address != 0 && out.wall_clock_low.address != 0 && out.wall_clock_high.address != 0,
         "Fabric manifest: the HAL gives no soft reset or wall clock address on {}",
         lower_enum_name(arch));
     const auto umd_arch = tt::umd::ArchitectureImplementation::create(arch);
@@ -132,19 +168,19 @@ CoreRegisters describe_core_registers(const tt::tt_metal::Hal& hal) {
         num_eriscs,
         lower_enum_name(arch),
         k_eriscs.size());
-    out.reset_masks.reserve(num_eriscs);
+    out.soft_reset.reset_masks.reserve(num_eriscs);
     for (uint32_t erisc = 0; erisc < num_eriscs; ++erisc) {
-        out.reset_masks.push_back(umd_arch->get_soft_reset_reg_value(k_eriscs[erisc]));
+        out.soft_reset.reset_masks.push_back(umd_arch->get_soft_reset_reg_value(k_eriscs[erisc]));
     }
     return out;
 }
 
 // The registered name of the packet header type the run's routers use: the one the routing mode and its template
 // argument pick.
-std::string_view describe_packet_header(const FabricContext& fabric_context) {
+std::string describe_packet_header(const FabricContext& fabric_context) {
     return visit_packet_header_type(
         fabric_context.get_packet_header_config(),
-        []<typename Header>(std::type_identity<Header>) { return get_manifest_type_name<Header>(); });
+        []<typename Header>(std::type_identity<Header>) { return std::string(get_manifest_type_name<Header>()); });
 }
 
 // What fabric init zeroes in every router's L1 before launch.
@@ -170,7 +206,17 @@ IntermeshVc describe_intermesh_vc(const FabricBuilderContext& builder_context) {
 
 }  // namespace
 
-RunInfo describe_run(const ControlPlane& control_plane, const std::string& run_id) {
+FabricManifestContext get_fabric_manifest_context(const FabricContext& fabric_context) {
+    TT_FATAL(fabric_context.has_builder_context(), "Fabric manifest: the fabric routers have not been built");
+    return {
+        .control_plane = fabric_context.get_control_plane(),
+        .cluster = fabric_context.get_cluster(),
+        .fabric_context = fabric_context,
+        .builder_context = fabric_context.get_builder_context(),
+    };
+}
+
+RunInfo describe_run(const FabricManifestContext& manifest_context, const std::string& run_id) {
     using tt_metal::distributed::multihost::DistributedContext;
     // The whole job's communicator, not the current world: tt-run can split a job into sub-contexts, and each
     // sub-context's ranks start again from 0.
@@ -189,14 +235,15 @@ RunInfo describe_run(const ControlPlane& control_plane, const std::string& run_i
         .mpi_rank = static_cast<uint32_t>(*world->rank()),
         .world_size = static_cast<uint32_t>(*world->size()),
         .subcontext = subcontext,
-        .host_name = control_plane.get_physical_system_descriptor().my_host_name(),
-        .written_at = get_utc_now_iso8601(),
-        .build = get_build_identity(),
+        .host_name = manifest_context.control_plane.get_physical_system_descriptor().my_host_name(),
+        .written_at = visualizer::get_utc_now_iso8601(),
+        .build = visualizer::get_build_identity(),
     };
 }
 
-FabricInfo describe_fabric(const ControlPlane& control_plane) {
-    const auto& fabric_context = control_plane.get_fabric_context();
+FabricInfo describe_fabric(const FabricManifestContext& manifest_context) {
+    const auto& control_plane = manifest_context.control_plane;
+    const auto& fabric_context = manifest_context.fabric_context;
     const bool is_2d_routing = fabric_context.is_2D_routing_enabled();
     return FabricInfo{
         .config =
@@ -219,50 +266,35 @@ FabricInfo describe_fabric(const ControlPlane& control_plane) {
             is_2d_routing ? std::optional(fabric_context.get_2d_pkt_hdr_route_buffer_size()) : std::nullopt,
         .routing_1d_extension_words =
             is_2d_routing ? std::nullopt : std::optional(fabric_context.get_1d_pkt_hdr_extension_words()),
-        .multi_txq = fabric_context.get_builder_context().get_fabric_router_config().multi_txq_enabled(),
-        .host_clears = describe_host_clears(fabric_context.get_builder_context()),
-        .intermesh_vc = describe_intermesh_vc(fabric_context.get_builder_context()),
+        .multi_txq = manifest_context.builder_context.get_fabric_router_config().multi_txq_enabled(),
+        .host_clears = describe_host_clears(manifest_context.builder_context),
+        .intermesh_vc = describe_intermesh_vc(manifest_context.builder_context),
     };
 }
 
-std::vector<VcCreditTransport> describe_credit_transport(const FabricBuilderContext& builder_context, MeshId mesh_id) {
-    const auto& plan = builder_context.get_stream_assignment(mesh_id).plan();
-    static_assert(builder_config::MAX_NUM_VCS == 3, "CreditTransportPlan has one bool per VC");
-    const std::array<bool, builder_config::MAX_NUM_VCS> vc_uses_counters = {
-        plan.vc0_uses_counters, plan.vc1_uses_counters, plan.vc2_uses_counters};
-    std::vector<VcCreditTransport> transport;
-    for (uint32_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
-        if (builder_context.get_max_sender_channels_per_vc()[vc] == 0) {
-            continue;
-        }
-        transport.push_back(VcCreditTransport{
-            .vc = vc,
-            .backing = vc_uses_counters[vc] ? CreditBacking::L1_COUNTER : CreditBacking::STREAM_REGISTER,
-        });
-    }
-    return transport;
-}
-
-Arch describe_arch(const tt::tt_metal::Hal& hal) {
+Arch describe_arch(const FabricManifestContext& manifest_context) {
+    const tt::tt_metal::Hal& hal = manifest_context.fabric_context.get_hal();
     return Arch{
-        .arch = hal.get_arch(),
+        .name = hal.get_arch(),
         .l1 = describe_eth_core_l1(hal),
-        .areas =
-            ArchAreas{
-                .heartbeat = describe_heartbeat(hal.get_arch()),
-                .fabric_telemetry = describe_hal_l1_area<FabricTelemetry>(hal, HalL1MemAddrType::FABRIC_TELEMETRY),
-                .routing_table = describe_hal_l1_area<routing_l1_info_t>(hal, HalL1MemAddrType::ROUTING_TABLE),
-                .eth_fw_mailbox = hal.get_supports_eth_fw_mailbox() ? std::optional(describe_hal_l1_area<uint32_t>(
-                                                                          hal, HalL1MemAddrType::ETH_FW_MAILBOX))
-                                                                    : std::nullopt,
-                .base_fw_port_status = describe_base_fw_word(hal, FWMailboxMsg::PORT_STATUS),
-                .base_fw_train_status = describe_base_fw_word(hal, FWMailboxMsg::TRAIN_STATUS),
-                .base_fw_retrain_count = describe_base_fw_word(hal, FWMailboxMsg::RETRAIN_COUNT),
-                .base_fw_rx_link_up = describe_base_fw_word(hal, FWMailboxMsg::RX_LINK_UP),
-                .base_fw_postcode = describe_base_fw_word(hal, FWMailboxMsg::POSTCODE),
-            },
+        .l1_areas = describe_arch_areas(hal),
+        .heartbeat_protocol = describe_heartbeat_protocol(),
         .core_registers = describe_core_registers(hal),
         .fabric_telemetry_version = FABRIC_TELEMETRY_VERSION,
+        .noc_address =
+            {
+                .local_bits = hal.get_noc_addr_local_bits(),
+                .node_id_bits = hal.get_noc_addr_node_id_bits(),
+            },
+    };
+}
+
+ManifestFacts describe_manifest(const FabricManifestContext& manifest_context, const std::string& run_id) {
+    return ManifestFacts{
+        .run = describe_run(manifest_context, run_id),
+        .fabric = describe_fabric(manifest_context),
+        .arch = describe_arch(manifest_context),
+        .meshes = describe_meshes(manifest_context),
     };
 }
 
