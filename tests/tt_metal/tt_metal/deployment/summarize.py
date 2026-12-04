@@ -25,7 +25,7 @@ KV_RE = re.compile(r"(\w+)=(\S+)")
 BDF_RE = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]")
 PCIE_RE = re.compile(r"(All MMIO Devices|Device) (Reading|Writing) Host/")
 COLS = [("dev", 4), ("bdf", 12), ("tray", 4), ("asic", 4), ("ETH", 12), ("DRAM", 14),
-        ("ACT", 8), ("RET", 8), ("EDC", 12), ("PCIe", 10), ("DIDT", 44), ("LINK", 14)]
+        ("ACT", 8), ("RET", 8), ("EDC", 12), ("PCIe", 10), ("DIDT", 44), ("LINK", 14), ("AER", 14)]
 
 
 def load_json(path):
@@ -312,6 +312,38 @@ def parse_link(lines):
     return cells, dict(per)
 
 
+def parse_aer(lines):
+    """Per-bdf AER growth from 'PCIE_AER <bdf> cor=.. nonfatal=.. fatal=.. rp=.. rp_cor=..' lines (first vs last
+    sample). Warning only: the cell says which counter grew; nothing here is a verdict."""
+    per = defaultdict(list)
+    klog = []
+    for _, t in lines:
+        i = t.find("PCIE_AER ")
+        if i >= 0:
+            parts = t[i:].split()
+            if len(parts) > 2 and BDF_RE.fullmatch(parts[1]):
+                per[parts[1]].append(dict(KV_RE.findall(" ".join(parts[2:]))))
+            continue
+        i = t.find("PCIE_KLOG ")
+        if i >= 0:
+            kv = dict(KV_RE.findall(t[i:]))
+            klog.append(kv.get("aer_lines"))
+    cells, raw = {}, {}
+    for bdf, ents in per.items():
+        first, last = ents[0], ents[-1]
+        grew = []
+        for k in ("cor", "nonfatal", "fatal", "rp_cor", "rp_nonfatal", "rp_fatal"):
+            try:
+                d = int(last.get(k, 0)) - int(first.get(k, 0))
+            except ValueError:
+                continue
+            if d > 0:
+                grew.append(f"{k}+{d}")
+        cells[bdf] = " ".join(grew) if grew else "ok"
+        raw[bdf] = ents
+    return cells, raw, klog
+
+
 def fmt_cores(cores, limit=3):
     """Compact core list: '(x,y)(x,y)+N'."""
     cores = cores or []
@@ -379,7 +411,8 @@ def summarize(out_dir):
     edc, edc_raw = parse_edc(lines)
     pcie, minids = parse_pcie(lines)
     link, link_raw = parse_link(lines)
-    for src in (eth_cells, dram, act, ret, edc, link, didt_cells):  # chips seen only in a sub-source
+    aer, aer_raw, klog = parse_aer(lines)
+    for src in (eth_cells, dram, act, ret, edc, link, aer, didt_cells):  # chips seen only in a sub-source
         for bdf in src:
             if BDF_RE.fullmatch(str(bdf)) and bdf not in chips:
                 chips[bdf] = {"dev": NA, "bdf": bdf, "tray": NA, "asic": NA}
@@ -396,7 +429,8 @@ def summarize(out_dir):
         row["PCIe"] = ("min(" + ",".join(sorted(minids[dev])) + ")") if dev in minids else ("ok" if pcie else NA)
         row["DIDT"] = didt_cells.get(bdf, "ok" if st else NA)
         row["LINK"] = link.get(bdf, NA)
-        row["edc_raw"], row["link_raw"] = edc_raw.get(bdf), link_raw.get(bdf)
+        row["AER"] = aer.get(bdf, NA)
+        row["edc_raw"], row["link_raw"], row["aer_raw"] = edc_raw.get(bdf), link_raw.get(bdf), aer_raw.get(bdf)
         rows.append(row)
     rows.sort(key=lambda r: (not str(r["dev"]).isdigit(), int(r["dev"]) if str(r["dev"]).isdigit() else 0, r["bdf"]))
     before = load_json(os.path.join(out_dir, "tt-smi-before.json")) or {}
@@ -409,7 +443,12 @@ def summarize(out_dir):
                 "iterations": run.get("number_of_iterations") or NA, "chips": len(rows),
                 "pcie": pcie, "didt_steps": didt_steps, "didt_status_json": didt_meta.get("status_json"),
                 "act_files": act_meta["files"], "act_unassigned_hits": act_meta["unassigned_hits"],
-                "retention_files": ret_meta["files"]})
+                "retention_files": ret_meta["files"], "kernel_log_aer_lines": klog})
+    run["warnings"] = [{"subsystem": "AER", "dev": r["dev"], "bdf": r["bdf"], "tray": r["tray"], "asic": r["asic"],
+                        "signature": r["AER"]} for r in rows if r["AER"] not in (NA, "ok")]
+    if klog and klog[-1] not in (None, "unreadable") and klog[0] not in (None, "unreadable") and int(klog[-1]) > int(klog[0]):
+        run["warnings"].append({"subsystem": "AER", "dev": NA, "bdf": NA, "tray": NA, "asic": NA,
+                                "signature": f"kernel log AER lines {klog[0]} -> {klog[-1]}"})
     run["failures"] = collect_failures(rows, steps, run)
     counts = OrderedDict()
     for f in run["failures"]:
@@ -508,6 +547,12 @@ def render(summary):
             out.append(f"  {sub:<5} {where}: {f['signature']}")
         if len(fl) > 8:
             out.append(f"  {sub:<5} ... +{len(fl) - 8} more chips (all rows in the table below and in summary.json)")
+    out.append("Warnings (not a verdict):" + ("" if run.get("warnings") else " none"))
+    for w in run.get("warnings", [])[:16]:
+        where = f"dev {w['dev']} {w['bdf']} tray {w['tray']} asic {w['asic']}" if w["bdf"] != NA else "run level"
+        out.append(f"  {w['subsystem']:<5} {where}: {w['signature']}")
+    if len(run.get("warnings", [])) > 16:
+        out.append(f"  ... +{len(run['warnings']) - 16} more (table below, summary.json)")
     names = [c[0] for c in COLS]
     widths = [min(mx, max(len(n), max((len(str(r[n])) for r in summary["chips"]), default=0))) for n, mx in COLS]
     fmt = lambda vals: " | ".join((str(v)[:w - 1] + "~" if len(str(v)) > w else str(v)).ljust(w) for v, w in zip(vals, widths))
