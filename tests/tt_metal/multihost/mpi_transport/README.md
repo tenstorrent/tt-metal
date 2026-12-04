@@ -35,3 +35,9 @@ Open MPI, or `TT_RUN_ROCE_HOME=<dir>` naming a separate install (`ompi-ucx/`, `u
 
 In CI, the fabric CPU-only lane's `mpi-transport` group (`run_fabric_cpu_only_unit_tests.sh`) runs it on one host
 (tcp and ucx; it has no RDMA); the SC4 lane's "SC4 MPI transport tests" entry runs it across hosts, roce required.
+
+TM Fabric also runs `mpi_transport_raw_tests` with two local processes on a RoCE-capable runner when the GitHub
+Actions configuration variable `TM_FABRIC_ROCE_RUNNER` contains its runner label. The runner must expose a usable
+Ethernet RDMA port to the job container. The job pins UCX to active Ethernet RDMA ports and sets `UCX_TLS=rc,self`.
+Traffic between processes must go through reliable-connected verbs. A missing port or failed transfer fails this
+job. An unset label skips this job. The multi-host test above verifies transfer between physical hosts.
