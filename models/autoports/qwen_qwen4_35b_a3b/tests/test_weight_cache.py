@@ -56,6 +56,29 @@ def check_inject(mesh, lw, ck, L, batch, rpb):
         ok = mv.wt is lw.tensors[n]
         print(f"  inject {n}: stage.wt is the cached tensor: {ok}; nc {mv.nc} tiles_r[0] {mv.tiles_r[0]}")
         bad += 0 if ok else 1
+    # experts (meta weights) and the GR reads (add_gr_read on placeholder weights)
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.experts import Experts
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gr_stage import GrStream, Layout, add_gr_read
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.moe_stage import MoeTopkFeed
+
+    ctx = WC._Ctx("inject", items={n: (t, lw.man["items"][n]) for n, t in lw.tensors.items()}, batch=batch)
+    b = MkBuilder(mesh, batch=batch, rpb=rpb)
+    xf = b.add(XFeed("x", WC.PRODUCER, 2048))
+    tk = b.add(MoeTopkFeed("tk", (3, 0)))
+    mw = lw.weights.moe
+    with WC._patched(ctx):
+        xp = b.add(Experts("moe_xp", mw.gu, mw.dn, xf, tk, wdtype=prec["experts"], out=OutL1([WC.PRODUCER], 0, "cap")))
+    ok = xp.wt is lw.tensors["moe_xp"]
+    print(f"  inject experts: wt is cached: {ok}; E {xp.E}, table {tuple(xp.table.shape)}")
+    bad += 0 if ok else 1
+    for g in ("attn", "mlp"):
+        b = MkBuilder(mesh, batch=batch, rpb=rpb)
+        stream = GrStream(mesh, batch, WC._free_cores(b, Layout(batch).NG))
+        with WC._patched(ctx):
+            rd = add_gr_read(b, g, stream, lw.weights.gr(g), wdtype=prec["gr"])
+        ok = rd.mv_down.wt is lw.tensors[g + "_down"] and rd.mv_up.wt is lw.tensors[g + "_up"]
+        print(f"  inject GR {g}: down / up are cached tensors: {ok}")
+        bad += 0 if ok else 1
     return bad
 
 
