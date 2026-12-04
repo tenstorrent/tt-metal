@@ -337,6 +337,9 @@ def test_eltwise_binary_reuse_dest_quasar(
         chain=generate_golden.last_chain,
         dest=torch.cat(golden_dest) if golden_dest else None,
         dest_format=generate_golden.last_dest_format,
+        # The same budget the assert above gates on, so the report explains the
+        # comparison that ran rather than the tolerance it replaced.
+        max_ulp=max_ulp,
     )
 
 

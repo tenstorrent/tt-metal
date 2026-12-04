@@ -285,8 +285,12 @@ def test_minus_zero_comes_out_as_plus_zero():
 def test_dest_storage_is_torch_s_cast_plus_the_flush(dest_format, distribution):
     """With ties left to IEEE, the only thing the model adds is the flush.
 
-    So the reference is torch's own cast with the subnormals zeroed, written
-    here rather than imported, and any extra narrowing shows up as a mismatch.
+    Two halves with different standing. The rounding is checked against torch's
+    own cast, which is an authority this package does not control, so a
+    hand-rolled narrowing creeping in fails here. The flush is restated rather
+    than referenced, because the thing it models is hardware behaviour and
+    there is no library that reproduces it. That half pins the threshold at the
+    target's smallest normal and nothing more.
     """
     values = _distribution(distribution)
     target = format_dict[dest_format]

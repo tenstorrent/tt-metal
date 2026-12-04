@@ -17,6 +17,7 @@ from helpers.golden_generator.heavyweight.mismatch import describe_mismatch
 from helpers.utils import (
     MXFP_COMPARE_PARAMS,
     mxfp_block_aware_compare,
+    passed_test,
     pcc_threshold,
 )
 
@@ -189,3 +190,67 @@ def test_the_report_quotes_the_pcc_gate_that_actually_ran(output_format):
     actual[0] = 2.0
     report = describe_mismatch(golden, actual, output_format=output_format)
     assert f"threshold {pcc_threshold(output_format)}" in report
+
+
+def _three_ulp_out(count=20, scale=0.001):
+    """Lanes a step budget fails and the tolerance it replaces passes.
+
+    Small magnitudes, where one representable step is ~1e-5 against an atol of
+    0.05, so the two gates reach opposite verdicts on the same tensors.
+    """
+    golden = (torch.randn(N, generator=torch.Generator().manual_seed(1)) * scale).to(
+        torch.bfloat16
+    )
+    actual = golden.clone()
+    actual.view(torch.int16)[:count] += 3
+    return golden, actual
+
+
+def test_a_step_budget_report_counts_the_lanes_the_budget_failed():
+    """Without the budget the report described the tolerance instead, and said
+    zero datums failed on a run that failed."""
+    golden, actual = _three_ulp_out()
+    assert not passed_test(
+        golden.clone(), actual.clone(), DataFormat.Float16_b, max_ulp=1
+    )
+    report = describe_mismatch(
+        golden, actual, output_format=DataFormat.Float16_b, max_ulp=1
+    )
+    assert "20 are more than 1 representable step" in report
+    # Naming them as skipped is the point. Quoting a number for either is not.
+    assert "atol=" not in report and "threshold" not in report
+
+
+def test_a_step_budget_report_names_no_gate_that_did_not_run():
+    """`max_ulp` skips the tolerance check and PCC in passed_test, so a report
+    quoting either sends someone to a gate that never ran."""
+    golden, actual = _three_ulp_out()
+    report = describe_mismatch(
+        golden, actual, output_format=DataFormat.Float16_b, max_ulp=1
+    )
+    assert "replaces the tolerance and PCC gates" in report
+    assert "rtol=" not in report and "threshold" not in report
+
+
+def test_without_a_budget_the_report_is_unchanged():
+    """The budget is opt-in, so the tolerance wording has to survive its absence."""
+    golden, actual = _three_ulp_out()
+    report = describe_mismatch(golden, actual, output_format=DataFormat.Float16_b)
+    assert "atol=0.05" in report and "rtol=0.05" in report
+    assert "representable step" not in report
+
+
+@pytest.mark.parametrize("iterations", [1, 2, 4])
+def test_the_report_compounds_the_gate_over_l1_to_l1_iterations(iterations):
+    """Bfp8_b's gate is pow(0.99, n). Quoting the uncompounded 0.99 after an
+    iterated run overstates the bar the comparator actually applied."""
+    golden = torch.ones(N, dtype=torch.bfloat16)
+    actual = golden.clone()
+    actual[0] = 2.0
+    report = describe_mismatch(
+        golden,
+        actual,
+        output_format=DataFormat.Bfp8_b,
+        L1_to_L1_iterations=iterations,
+    )
+    assert f"threshold {pcc_threshold(DataFormat.Bfp8_b, iterations)}" in report

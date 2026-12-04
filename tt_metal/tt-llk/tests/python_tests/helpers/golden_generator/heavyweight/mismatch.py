@@ -14,6 +14,7 @@ import torch
 from helpers.format_config import DataFormat
 from helpers.llk_params import format_dict
 from helpers.tile_constants import MAX_TILE_ELEMENTS
+from helpers.ulp import ulp_elementwise_valid
 from helpers.utils import (
     MXFP_COMPARE_PARAMS,
     calculate_pcc,
@@ -56,6 +57,10 @@ def describe_mismatch(
     dest: Optional[torch.Tensor] = None,
     dest_format: Optional[DataFormat] = None,
     worst: int = 8,
+    max_ulp: Optional[int] = None,
+    near_zero_atol: Optional[float] = None,
+    flush_subnormals: Optional[bool] = None,
+    L1_to_L1_iterations: int = 1,
 ) -> str:
     """Rank a golden-vs-device disagreement by lattice steps.
 
@@ -63,6 +68,11 @@ def describe_mismatch(
     back to absolute error and claims no tolerance. `dest` is the golden's
     pre-pack Dest and `dest_format` the format it was held in, needed for the
     flush-to-zero line since the floor differs by ~2^112 between fp16 and bf16.
+
+    Pass the same `max_ulp`, `near_zero_atol`, `flush_subnormals` and
+    `L1_to_L1_iterations` given to :func:`passed_test`. A step budget replaces
+    the tolerance and PCC gates there, so a report that did not know about one
+    would rank by a tolerance that never ran and name a gate that was skipped.
     """
     g = golden.flatten().float()
     a = actual.flatten().float()
@@ -81,8 +91,29 @@ def describe_mismatch(
     magnitude = torch.nan_to_num(
         torch.maximum(g.abs(), a.abs()), nan=0.0, posinf=0.0, neginf=0.0
     )
-    lattice = lattice_step(magnitude, output_format)
-    if lattice:
+    # passed_test's own gate rather than a second copy of the rule, so the
+    # report can only ever describe the comparison that ran.
+    ulp = None
+    if max_ulp is not None and output_format is not None:
+        gate_dtype = format_dict[output_format]
+        valid, distance, _ = ulp_elementwise_valid(
+            g.to(gate_dtype),
+            a.to(gate_dtype),
+            max_ulp,
+            near_zero_atol=near_zero_atol,
+            flush_subnormals=flush_subnormals,
+        )
+        ulp = (~valid, distance)
+
+    lattice = None if ulp else lattice_step(magnitude, output_format)
+    if ulp:
+        # An unmeasurable lane reads -1, which would sort last. A failing one
+        # is the most interesting row in the table, so it sorts first instead.
+        steps = ulp[1].to(torch.float32)
+        steps = torch.where(
+            (ulp[1] < 0) & ulp[0], torch.full_like(steps, float("inf")), steps
+        )
+    elif lattice:
         # Step 0 means magnitude 0. Dividing would give NaN, which sorts first.
         steps = err.clone()
         nonzero = lattice[0] > 0
@@ -93,7 +124,20 @@ def describe_mismatch(
 
     lines = [f"GOLDEN MISMATCH  {context}".rstrip()]
     # Differing is not failing, so say which datums break the test. Most pass.
-    if lattice:
+    if ulp:
+        over = ulp[0]
+        lines.append(
+            f"  {int(differ.sum())} / {g.numel()} datums differ, of which "
+            f"{int(over.sum())} are more than {max_ulp} representable "
+            f"{'step' if max_ulp == 1 else 'steps'} from the golden. Those are "
+            f"the failures, the rest differ but pass"
+        )
+        lines.append(
+            f"  A step budget replaces the tolerance and PCC gates, so neither "
+            f"ran and neither is shown. Steps are counted in "
+            f"{format_dict[output_format]}"
+        )
+    elif lattice:
         max_steps = lattice[1]
         over = steps > max_steps
         lines.append(
@@ -115,7 +159,8 @@ def describe_mismatch(
                 f"{int(over.sum())} are outside atol={tolerance.atol} "
                 f"rtol={tolerance.rtol}. Those are the failures, the rest "
                 f"differ but pass"
-                f"   PCC {pcc:.9f} (threshold {pcc_threshold(output_format)})"
+                f"   PCC {pcc:.9f} (threshold "
+                f"{pcc_threshold(output_format, L1_to_L1_iterations)})"
             )
             lines.append(
                 f"  No lattice model for this output format, so the ranking "
@@ -143,14 +188,16 @@ def describe_mismatch(
             f"  golden dest ignored: {dest.numel()} datums against {g.numel()} compared"
         )
     # Without a lattice model `steps` is just `err`, so leave the column out.
-    lines.append(
-        "  worst datums, by lattice steps:"
-        if lattice
-        else "  worst datums, by absolute error:"
-    )
+    if ulp:
+        ranked_by = "  worst datums, by representable steps:"
+    elif lattice:
+        ranked_by = "  worst datums, by lattice steps:"
+    else:
+        ranked_by = "  worst datums, by absolute error:"
+    lines.append(ranked_by)
     lines.append(
         f"    {'index':>8} {'tile':>5} {'golden':>14} {'device':>14} {'abs err':>12}"
-        + (f" {'steps':>8}" if lattice else "")
+        + (f" {'steps':>8}" if lattice or ulp else "")
         + (f" {'golden dest':>14}" if d is not None else "")
     )
     for i in order.tolist():
@@ -159,7 +206,12 @@ def describe_mismatch(
         lines.append(
             f"    {i:>8} {i // datums_per_tile:>5} "
             f"{g[i].item():>14.7g} {a[i].item():>14.7g} {err[i].item():>12.6g}"
-            + (f" {steps[i].item():>8.2f}" if lattice else "")
+            + (
+                # An unmeasurable lane has no step count to print.
+                f" {'-' if steps[i].isinf() else int(steps[i].item()):>8}"
+                if ulp
+                else f" {steps[i].item():>8.2f}" if lattice else ""
+            )
             + (f" {d[i].item():>14.7g}" if d is not None else "")
         )
 
