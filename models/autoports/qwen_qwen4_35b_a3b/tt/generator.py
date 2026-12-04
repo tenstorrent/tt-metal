@@ -44,6 +44,19 @@ MULTI_KERNEL = os.path.join(MF, "kernels", "gen", "page_copy.cpp")
 COPY_SCR = 1024 + 8 * 4096  # per RISC (qsa_pf_copy.cpp: table page + NBUF x UNIT_MAX)
 QSA_LAYERS = tuple(range(3, 40, 4))
 PF_BUCKETS = os.environ.get("QWEN4_PREFILL_BUCKETS", "1") == "1"  # 0: exact chunk lengths (bisect only; compiles per S)
+
+
+def _pf_opts():
+    """QWEN4_PREFILL_OPTS="route_dev=0,xp_rm=0": prefill Opts overrides (bisecting); ints / bools / strings"""
+    out = {}
+    for kv in filter(None, os.environ.get("QWEN4_PREFILL_OPTS", "").split(",")):
+        k, v = kv.split("=")
+        out[k] = int(v) if v.lstrip("-").isdigit() else v
+        if out[k] in (0, 1) and k not in ("xp_mb", "moe_chunk"):
+            out[k] = bool(out[k])
+    return out
+
+
 PLE_LAYER = 1
 NOUT = 4  # decode output ring (async: step N's tokens survive step N + 1's submit)
 
@@ -303,7 +316,7 @@ class Qwen4Generator:
                 assert getattr(lm, a, None) is not None, ("lm_head", a)
             dense.setdefault(39, {})["lm_head"] = lm
         self.pf = self.PF.Prefill(self.mesh, qsa=QsaPrefill(self.mesh, st), ple_dev=PleTableView(self.ds.ple_table),
-                                  xp_banks=xp, dense_src=dense, opts=self.PF.Opts(xp=xp_mode),
+                                  xp_banks=xp, dense_src=dense, opts=self.PF.Opts(xp=xp_mode, **_pf_opts()),
                                   buckets=GC.PREFILL_BUCKETS if PF_BUCKETS else None)  # fmt: skip
         t3 = time.time()
         self.dram_gb["prefill"] = _dram_gb(self.mesh)
