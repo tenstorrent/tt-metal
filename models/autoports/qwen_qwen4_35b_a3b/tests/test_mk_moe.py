@@ -199,6 +199,12 @@ def timing(b, prog, m, sink, mhz):
         t_xp = max(mk(c, "nc", m.experts) for c in rd)
         t_sk = mk(sink.core, "nc", sink)
         us = lambda a, z: (z - a) / mhz  # noqa: E731
+        if os.environ.get("QMK_MOE_DBG"):
+            c0, r0 = m.workers[0]
+            dbg = [us(t_mv, int(rows[c0][{"br": 0, "nc": 32}[r0] + i])) for i in (20, 21, 22)]
+            print(f"  chip{chip}: t0 {t0} x {us(t0, t_x):.1f} mv {us(t0, t_mv):.1f} sel {us(t0, t_sel):.1f} "
+                  f"(worker0 after mv: landed {dbg[0]:.1f} top8 {dbg[1]:.1f} sig {dbg[2]:.1f}) topk {us(t0, t_tk):.1f} "
+                  f"stream {us(t0, t_st):.1f} xp {us(t0, t_xp):.1f} sink {us(t0, t_sk):.1f}", flush=True)  # fmt: skip
         out.append(dict(x=us(t0, t_x), router=us(t_x, t_mv), select=us(t_mv, t_sel), topk=us(t_sel, t_tk),
                         stream=us(t_tk, t_st), experts=us(t_tk, t_xp), ar=us(t_xp, t_sk), total=us(t0, t_sk),
                         x_to_out=us(t_x, t_sk)))  # fmt: skip

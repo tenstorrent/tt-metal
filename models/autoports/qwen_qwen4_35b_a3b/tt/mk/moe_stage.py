@@ -19,6 +19,7 @@ at word 256, sg fp32 [B] at word 512; then semaphore "topk_epoch" = epoch. Every
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
 import torch
@@ -154,7 +155,8 @@ class RouterSelect(Stage):
         out = []
         for w, (core, risc) in enumerate(self.workers):
             consts = dict(LG_SEM=self.lg_sem, LG_TARGET=self.mv.out.targets[core], TR=tr,
-                          LTB=tile_bytes("fp32", tr), BATCH=b.batch, STEP=len(self.workers), DONE_SEM=self.done_sem)  # fmt: skip
+                          LTB=tile_bytes("fp32", tr), BATCH=b.batch, STEP=len(self.workers), DONE_SEM=self.done_sem,
+                          DBG=int(os.environ.get("QMK_MOE_DBG", "0")))  # fmt: skip
             rt = [self.lbuf.buffer_address(), self.tbuf.buffer_address(), w, *lead]
             out.append(Call(self.roles[core], risc, "moe_route", consts, rt=lambda chip, c, rt=rt: rt))
         return out

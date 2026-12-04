@@ -21,7 +21,7 @@ f32_word(uint32_t r, uint32_t c, uint32_t tr) {  // word of element (r, c) of an
 }
 }  // namespace qmk_moe
 
-// C: LG_SEM, LG_TARGET, TR, LTB (fp32 [TR, 32] tile bytes), BATCH, STEP, DONE_SEM.
+// C: LG_SEM, LG_TARGET, TR, LTB (fp32 [TR, 32] tile bytes), BATCH, STEP, DONE_SEM, DBG (probe marks 20-22).
 // runtime args at RT: LBUF address, TBUF address, first row, leader noc x, leader noc y
 template <class C>
 FORCE_INLINE void moe_route() {
@@ -31,6 +31,9 @@ FORCE_INLINE void moe_route() {
     const uint32_t lx = get_arg_val<uint32_t>(C::RT + 3), ly = get_arg_val<uint32_t>(C::RT + 4);
     qmk::sem_wait_ge(C::LG_SEM, C::LG_TARGET);
     invalidate_l1_cache();
+    if constexpr (C::DBG) {
+        qmk::mark(20);  // logits landed
+    }
     volatile tt_l1_ptr uint32_t* lg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(lbuf);
     volatile tt_l1_ptr uint32_t* tb = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tbuf);
     constexpr uint32_t TW = C::LTB / 4;
@@ -38,11 +41,17 @@ FORCE_INLINE void moe_route() {
         uint32_t ids[qmk_moe::TOPK], wts[qmk_moe::TOPK];
         const uint32_t o0 = qmk_moe::f32_word(r, 0, C::TR), o1 = qmk_moe::f32_word(r, 16, C::TR);
         qmk_moe::topk8([&](uint32_t i) { return lg[(i >> 5) * TW + ((i & 16) ? o1 : o0) + (i & 15)]; }, 256, ids, wts);
+        if constexpr (C::DBG) {
+            qmk::mark(21);  // top-8 + weights of the row
+        }
         for (uint32_t k = 0; k < qmk_moe::TOPK; ++k) {
             tb[r * qmk_moe::TOPK + k] = ids[k];
             tb[256 + r * qmk_moe::TOPK + k] = wts[k];
         }
         tb[512 + r] = qmk_moe::sigmoid_bits(lg[8 * TW + o0]);
+        if constexpr (C::DBG) {
+            qmk::mark(22);  // sigmoid
+        }
         noc_async_write(tbuf + 32 * r, get_noc_addr(lx, ly, tbuf + 32 * r), 32);
         noc_async_write(tbuf + 1024 + 32 * r, get_noc_addr(lx, ly, tbuf + 1024 + 32 * r), 32);
         noc_async_write(tbuf + 2048 + 4 * r, get_noc_addr(lx, ly, tbuf + 2048 + 4 * r), 4);
