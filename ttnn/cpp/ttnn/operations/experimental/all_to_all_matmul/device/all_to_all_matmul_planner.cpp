@@ -4,6 +4,7 @@
 #include "all_to_all_matmul_planner.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -192,6 +193,15 @@ struct SlotEntry {
     int32_t piece = -1;
 };
 
+// A split antipode's heads alternate between the two directions per link.
+uint32_t send_dir(const ChipRoute& ch, uint32_t j, uint32_t t, uint32_t num_links) {
+    const auto d = static_cast<uint32_t>(ch.route[t]);
+    if (static_cast<int32_t>(t) != ch.anti) {
+        return d;
+    }
+    return ((j / num_links) + (j % num_links)) % 2 == 0 ? d : 1 - d;
+}
+
 using SendKey = std::tuple<MeshCoordinate, uint32_t, uint32_t>;  // (coord, d, l)
 using Entry = std::pair<uint32_t, uint32_t>;                     // (j, t)
 using ChipCore = std::pair<MeshCoordinate, CoreCoord>;
@@ -214,7 +224,8 @@ void plan_sends(
         for (uint32_t d : {kFwd, kBwd}) {
             std::vector<uint32_t> dests;
             for (uint32_t t = 0; t < G; ++t) {
-                if (ch.route[t] >= 0 && static_cast<uint32_t>(ch.route[t]) == d) {
+                if (ch.route[t] >= 0 &&
+                    (static_cast<uint32_t>(ch.route[t]) == d || static_cast<int32_t>(t) == ch.anti)) {
                     dests.push_back(t);
                 }
             }
@@ -233,7 +244,9 @@ void plan_sends(
                     const size_t r1 = std::min(heads.size(), r0 + run);
                     for (uint32_t t : dests) {
                         for (size_t i = r0; i < r1; ++i) {
-                            ents.emplace_back(heads[i], t);
+                            if (send_dir(ch, heads[i], t, L) == d) {
+                                ents.emplace_back(heads[i], t);
+                            }
                         }
                     }
                 }
@@ -446,9 +459,9 @@ Plan build_plan(const MeshTopology& topo, const PlanInputs& in) {
         const uint32_t q = ch.p;
         const uint32_t j = h % Hl;
         const MeshCoordinate& src = ch.grp[h / Hl];
-        const int32_t dir = topo.chips.at(src).route[q];
-        TT_FATAL(dir >= 0, "all_to_all_matmul: no route to chip position {}", q);
-        const auto& port_sends = sends.at(SendKey{src, static_cast<uint32_t>(dir), j % L});
+        TT_FATAL(topo.chips.at(src).route[q] >= 0, "all_to_all_matmul: no route to chip position {}", q);
+        const uint32_t dir = send_dir(topo.chips.at(src), j, q, L);
+        const auto& port_sends = sends.at(SendKey{src, dir, j % L});
         const auto it = std::find(port_sends.begin(), port_sends.end(), Entry{j, q});
         TT_FATAL(it != port_sends.end(), "all_to_all_matmul: head {} is not sent to chip position {}", h, q);
         count = port_sends.size();
@@ -777,6 +790,9 @@ Plan build_plan(const MeshTopology& topo, const PlanInputs& in) {
                 for (const auto& dc : dest_coords) {
                     PortDest pd;
                     pd.coord = dc;
+                    if (ch.anti >= 0 && dc == ch.grp[ch.anti] && d != static_cast<uint32_t>(ch.route[ch.anti])) {
+                        pd.via = pw.peer;
+                    }
                     const auto it = std::find(data_coords.begin(), data_coords.end(), dc);
                     if (it != data_coords.end()) {
                         pd.ready_index = static_cast<uint32_t>(it - data_coords.begin());
@@ -907,6 +923,31 @@ const MeshTopology& mesh_topology(MeshDevice* mesh_device, uint32_t cluster_axis
                 ch.route[t] = static_cast<int32_t>(*d);
             }
             topo.chips.emplace(coord, std::move(ch));
+        }
+        // A straight ring of 4 (each 2-hop way to the antipode continues in its first hop's direction; not a snake
+        // on a 2D mesh): split the antipode over both directions. A2AMM_ANTI_SPLIT=0 turns it off.
+        const char* split_env = std::getenv("A2AMM_ANTI_SPLIT");
+        if (ring && G == 4 && (split_env == nullptr || split_env[0] != '0')) {
+            auto dir = [&](const MeshCoordinate& a, const MeshCoordinate& b) {
+                return tt::tt_fabric::get_eth_forwarding_direction(
+                    *mesh_device, mesh_device->get_fabric_node_id(a), mesh_device->get_fabric_node_id(b));
+            };
+            bool straight = true;
+            for (uint32_t p = 0; p < G && straight; ++p) {
+                const ChipRoute& ch = topo.chips.at(grp[p]);
+                const MeshCoordinate& anti = grp[(p + 2) % G];
+                for (const MeshCoordinate& nbr : {ch.next, ch.prev}) {
+                    const auto first = dir(grp[p], nbr);
+                    straight = straight && first.has_value() && first == dir(nbr, anti);
+                }
+            }
+            if (straight) {
+                for (uint32_t p = 0; p < G; ++p) {
+                    topo.chips.at(grp[p]).anti = static_cast<int32_t>((p + 2) % G);
+                }
+            }
+            log_debug(
+                tt::LogOp, "all_to_all_matmul: straight ring {}: antipode split {}", straight, straight ? "on" : "off");
         }
     }
 

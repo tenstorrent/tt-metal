@@ -212,7 +212,8 @@ enum : uint32_t { HAS_CONN, N_DEST, HDRS_PER_DEST, ROPE_WAIT, DESTS_BASE };
 }  // namespace port_sender_rt
 // ROPE_X / ROPE_Y: the destination chip's rope arrival counter core (virtual).
 namespace port_sender_dest {
-enum : uint32_t { CHIP_ID, MESH_ID, READY_ADDR, ROPE_X, ROPE_Y, COUNT };  // READY_ADDR 0: no data to that chip
+// VIA: 0, or 1 + the chip id of the neighbour a split antipode's route goes through
+enum : uint32_t { CHIP_ID, MESH_ID, READY_ADDR, ROPE_X, ROPE_Y, VIA, COUNT };  // READY_ADDR 0: no data to that chip
 }  // namespace port_sender_dest
 // Rope word: global head h | destination index << DEST_SHIFT, grouped by destination (one arrival increment per group).
 namespace port_sender_rope {
