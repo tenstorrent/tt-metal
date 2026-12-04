@@ -126,13 +126,18 @@ def _sweep(mesh_device, model, run_pass):
     return results
 
 
+model_masks: list = []  # the pair's masks (for the tailreal state)
+
+
 def _a52_switches(model):
     from models.tt_dit.models.transformers.magi2 import layers_magi2 as lm
     from models.tt_dit.models.transformers.magi2 import transformer_magi2 as tm
 
     sw = _switches(model)
     sw["a52remap"] = (lambda on: lm.A52.update(remap=on), lambda: dict(lm.A52))
-    sw["moeksplit"] = (lambda on: tm.MOE_KSPLIT.update(on=on), lambda: dict(tm.MOE_KSPLIT))
+    sw["tailreal"] = (lambda on: lm.A52.update(tailreal=on), lambda: [lm.A52["tailreal"], lm.tail_of(model_masks[0])
+                                                                     if model_masks else None])  # fmt: skip
+    sw["moeksplit"] =(lambda on: tm.MOE_KSPLIT.update(on=on), lambda: dict(tm.MOE_KSPLIT))
     sw["gqkv"] = (lambda on: tm.GQKV.update(on=on, mono=True), lambda: dict(tm.GQKV))
     from models.tt_dit.models.transformers.magi2 import a36_kernels as a36k
 
@@ -147,7 +152,7 @@ def _a52_switches(model):
     return sw
 
 
-_DEFAULT_OFF = ("sdpalofi", "lpexactnorm", "xrmag4", "gqkv")
+_DEFAULT_OFF = ("sdpalofi", "lpexactnorm", "xrmag4", "gqkv", "tailreal")
 
 
 @MESH
@@ -164,6 +169,7 @@ def test_a52_full(mesh_device):
     model = pipe.transformer
     model.speculate, model.trace = False, False
     pair, pair_rows, tv, ta = _full_inputs(pipe, model, seconds)
+    model_masks[:] = [pair.masks]
 
     def step():
         t0 = time.time()

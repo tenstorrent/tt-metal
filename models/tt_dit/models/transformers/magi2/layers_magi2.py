@@ -97,7 +97,9 @@ MODSPLIT = {"on": os.environ.get("MAGI2_MODSPLIT", "1") != "0", "min_rows": 4096
 # (mask_kcat with a row remap) instead of 2 slices + a concat + mask_kcat (data movement only, bit-identical).
 # "tune": exact-shape blockings (MM_TUNE, filled from the a52 sweep) before MM_BIG. MAGI2_A52_REMAP=0 /
 # MAGI2_A52_TUNE=0: off.
-A52 = {"remap": os.environ.get("MAGI2_A52_REMAP", "1") != "0", "tune": os.environ.get("MAGI2_A52_TUNE", "1") != "0"}
+A52 = {"remap": os.environ.get("MAGI2_A52_REMAP", "1") != "0", "tune": os.environ.get("MAGI2_A52_TUNE", "1") != "0",
+       # tail = the row-tiles holding audio / text rows only, not the padding after them (tail_of); opt-in
+       "tailreal": os.environ.get("MAGI2_A52_TAILREAL", "0") == "1"}
 # a46: the low-precision configuration's fused pre-norms only below this many rows per device; above it the exact
 # norms (norm_apply), which lets the column-split residual run in LP too (job 254290, full size: LP CFG step 2.317 ->
 # 2.141 s, PCC 0.9995 vs the fused norms). MAGI2_LP_NORM_ROWS=0: fused at every size (as before).
@@ -265,7 +267,7 @@ def _big_matmul(x: ttnn.Tensor, w: ttnn.Tensor, compute, dtype):
     cfg = MM_TUNE.get((m, k, n, *dts)) if tune and MM_TUNE else None
     if cfg is None:
         if xs[-2] < MM_BIG["min_rows"]:
-            if not tune or xs[-2] < 1024:
+            if not tune or xs[-2] < 512:
                 return None
             cfg = MM_TAIL_A52.get((k, n, *dts[:1], "DataType.BFLOAT16", *dts[2:])) if dts[1] in (
                 "DataType.BFLOAT16", "DataType.BFLOAT8_B") else None
@@ -511,6 +513,14 @@ class ModalityMasks(list):
     onehot: ttnn.Tensor | None = None
     bf16: list[ttnn.Tensor] | None = None  # the same masks in bf16 (MagiLinear's K-concatenated inputs)
     tail: list[tuple[int, int]] | None = None  # a46: row-tile ranges with modality != 0 rows on some device
+    tail_real: list[tuple[int, int]] | None = None  # a52: ... with audio / text rows (padding rows excluded)
+
+
+def tail_of(masks) -> list[tuple[int, int]] | None:
+    """The MODSPLIT tail row-tile ranges: audio / text rows only with A52["tailreal"] (the padding rows then take the
+    video weight's product instead of zeros; they are never read back), else every row-tile with modality != 0."""
+    t = getattr(masks, "tail_real", None) if A52["tailreal"] else None
+    return t if t else getattr(masks, "tail", None)
 
 
 def modality_masks(modality_of_row: torch.Tensor, layout: MeshLayout, num_modality: int = 3,
@@ -527,6 +537,10 @@ def modality_masks(modality_of_row: torch.Tensor, layout: MeshLayout, num_modali
         other = (modality_of_row.view(sp, local) != 0).any(dim=0).nonzero()
         if len(other):
             masks.tail = [(int(other.min()) // TILE, local // TILE)]
+        # a52: the row-tiles with audio / text rows only (not the padding rows after them)
+        real = (modality_of_row.view(sp, local) > 0).any(dim=0).nonzero()
+        if len(real):
+            masks.tail_real = [(int(real.min()) // TILE, int(real.max()) // TILE + 1)]
     if not extras:
         return masks
     masks.bf16 = [layout.rows(h, dtype=ttnn.bfloat16) for h in host]
@@ -883,7 +897,7 @@ class MagiLinear(Module):
         matmul and written over y's rows in place. Video rows: the same products, another K blocking."""
         from .eltwise_kernel import mask_kcat, patch_rows
 
-        tail = masks.tail
+        tail = tail_of(masks)
         assert 1 <= len(tail) <= 2
         y = matmul(x, self._w0(), compute=self.compute, dtype=dtype)
         n0 = tail[0][1] - tail[0][0]
@@ -925,7 +939,7 @@ class MagiLinear(Module):
         uses_kcat: y = [m_0 x | m_1 x | m_2 x] @ [W_0; W_1; W_2] with the bf16 row masks m: each row's sum holds
         only its modality's products (the rest are exact zeros), rounded once to `dtype` as before."""
         if self.uses_kcat(masks):
-            if (MODSPLIT["on"] and weight is None and getattr(masks, "tail", None)
+            if (MODSPLIT["on"] and weight is None and tail_of(masks)
                     and x.padded_shape[-2] >= MODSPLIT["min_rows"] and _eltwise_ok(x)):  # fmt: skip
                 try:
                     return self._modsplit(x, masks, dtype)

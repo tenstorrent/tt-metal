@@ -1911,7 +1911,7 @@ class MultiHeadMoELayer(Module):
 
                 x1 = self._swiglu(self.shared_expert_fc1(norm))
                 x2 = self._swiglu(self.modality_specific_shared_expert_fc1(norm, masks))
-                tail = getattr(masks, "tail", None)
+                tail = lm.tail_of(masks)
                 if (MOE_KSPLIT["on"] and tail and 1 <= len(tail) <= 2 and not lm.MMRS["on"]
                         and x2.padded_shape[-2] >= MOE_KSPLIT["min_rows"]):  # fmt: skip
                     try:
@@ -2828,6 +2828,9 @@ class PreviewSequencePair:
         t0, t1 = getattr(first.masks, "tail", None), getattr(second.masks, "tail", None)
         if t0 and t1:  # a46 (MODSPLIT): each sequence's tail row-tiles, the second's after the first's rows
             self.masks.tail = [t0[0], (r0 // 32 + t1[0][0], r0 // 32 + t1[0][1])]
+        t0, t1 = getattr(first.masks, "tail_real", None), getattr(second.masks, "tail_real", None)
+        if t0 and t1:  # a52 (A52 tailreal): the audio / text row-tiles only
+            self.masks.tail_real = [t0[0], (r0 // 32 + t1[0][0], r0 // 32 + t1[0][1])]
         if getattr(first.masks, "onehot", None) is not None and getattr(second.masks, "onehot", None) is not None:
             self.masks.onehot = cat(first.masks.onehot, second.masks.onehot)
         if getattr(first.masks, "bf16", None) is not None and getattr(second.masks, "bf16", None) is not None:
