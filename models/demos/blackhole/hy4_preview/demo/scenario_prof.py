@@ -352,3 +352,36 @@ def rows4(ctx, L=None, reps=None, seed=81):
 
 
 SCENARIOS.update({"rows4": rows4})
+
+
+def ladder(ctx, rounds=32):
+    """hang bisect (hy4opt e2e perf scenario hung twice with the flags on, in a prefill that follows decode rounds): per flag configuration the perf ladder (1-row prefill, release, 4-row prefill, decode rounds) at DEMO_LAD_L (default 8192,16384), flags toggled per call in ONE (warm) boot.
+    DEMO_LAD_CFG 'name:FLAG=v,...;...'."""
+    keys = ["HY4_OPT_MERGE", "HY4_OPT_TILESCALE", "HY4_OPT_RS", "HY4_PF_SKIPHEAD", "TP32PF_PADSPREAD", "TP32PF_SPLITMT", "TP32PF_K2_SPREAD"]
+    sizes = [int(x) for x in os.environ.get("DEMO_LAD_L", "8192,16384").split(",")]
+    cfgs = [c.split(":", 1) for c in os.environ.get("DEMO_LAD_CFG", "ctl:").split(";")]
+    eng = ctx.eng
+    S.set_pfx(ctx, False)
+    for name, flags in cfgs:
+        for k in keys:
+            os.environ.pop(k, None)
+        for kv in [x for x in flags.split(",") if x]:
+            k, v = kv.split("=")
+            os.environ[k] = v
+        for L in sizes:
+            S.release_all(eng)
+            print(f"DEMO_LAD start {name} L={L} 1row", flush=True)
+            f, _, dt, _ = S.prefill(ctx, {0: S.prompt(11, L)})
+            eng.release(0)
+            print(f"DEMO_LAD done {name} L={L} 1row {dt:.1f}s; start 4rows", flush=True)
+            f, _, dt4, _ = S.prefill(ctx, {r: S.prompt(12 + r, L) for r in range(4)})
+            print(f"DEMO_LAD done {name} L={L} 4rows {dt4:.1f}s; start decode", flush=True)
+            st, ms, acc = S.decode(ctx, f, rounds)
+            print(f"DEMO_LAD done {name} L={L} decode {sum(ms)/len(ms):.1f} ms/round", flush=True)
+    for k in keys:
+        os.environ.pop(k, None)
+    S.release_all(eng)
+    ctx.gate("ladder", "done", True, str(len(cfgs)))
+
+
+SCENARIOS.update({"ladder": ladder})
