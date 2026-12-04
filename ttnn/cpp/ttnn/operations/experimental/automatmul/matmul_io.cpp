@@ -234,6 +234,13 @@ Tensor io_impl(
     }
     // bf16 / fp32 / bf8 / bf4 activations are unpacked by the kernels as given (NAT, IO-3) in 32x32 tiles; the
     // tiny-tile decode plans read bf16 only
+    if ((a.dtype() == DataType::BFLOAT8_B || a.dtype() == DataType::BFLOAT4_B) && a.tensor_spec().tile().get_height() != 32) {
+        // NAT round 3: ttnn::typecast of a block-float tensor in 16x32 / 8x32 tiles returns wrong data on Blackhole
+        // (BH Galaxy chip: PCC 0.02 / NaN against torch), so this conversion is refused rather than run (DESIGN NAT-5)
+        refuse(std::string("a ") + dt_name(a.dtype()) + " activation in " +
+               std::to_string(a.tensor_spec().tile().get_height()) +
+               "x32 tiles is not supported (its typecast to bfloat16 returns wrong data); pass 32x32 tiles or bfloat16");
+    }
     if (a.dtype() != DataType::BFLOAT16 && a.tensor_spec().tile().get_height() != 32) {
         a = keep(ttnn::typecast(a, DataType::BFLOAT16));
         io.push_back(std::string("in0: ") + dt_name(a_dt0) + " in " + std::to_string(a.tensor_spec().tile().get_height()) +

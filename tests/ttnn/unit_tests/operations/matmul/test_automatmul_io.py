@@ -608,6 +608,17 @@ def test_io_weight_tiles(device, N, trb, M):
         check(f"weight_tiles:N{N}:trb{int(trb)}:M{M}:{plan}", w, y, ref, shape=[1, 1, M, N])
 
 
+@pytest.mark.parametrize("dt", [ttnn.bfloat8_b, ttnn.bfloat4_b])
+@pytest.mark.parametrize("th", [16, 8])
+def test_io_bfp_tiny_tiles_refused(device, dt, th):
+    """NAT round 3: block-float activations in 16x32 / 8x32 tiles are refused (ttnn's typecast of them to bf16 returned
+    wrong data on Blackhole, so the old conversion silently gave wrong results; DESIGN NAT-5)."""
+    w_t, w = weight(device, K0, N0)
+    a, _ = act(device, (1, 1, th, K0), dtype=dt, tile=ttnn.Tile((th, 32)))
+    with pytest.raises(ValueError, match="tiles is not supported"):
+        amm.matmul(a, w)
+
+
 @pytest.mark.parametrize("B, M, K, N, trb", [(16, 32, 128, 512, False), (16, 32, 512, 128, False),
                                            (4, 32, 1024, 2048, False), (8, 128, 256, 384, False),
                                            (16, 32, 128, 512, True)])
