@@ -119,7 +119,7 @@ SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 # Auto-detect Python version from Ubuntu version if not explicitly provided
 RUN DETECTED_PYTHON_VERSION="${PYTHON_VERSION}"; \
     if [ -z "${DETECTED_PYTHON_VERSION}" ]; then \
-    if [ "${UBUNTU_VERSION}" = "24.04" ]; then \
+    if [ "${UBUNTU_VERSION}" = "24.04" ] || [ "${UBUNTU_VERSION}" = "26.04" ]; then \
     DETECTED_PYTHON_VERSION="3.12"; \
     else \
     DETECTED_PYTHON_VERSION="3.10"; \

@@ -134,7 +134,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Auto-detect Python version from Ubuntu version if not explicitly provided
 RUN DETECTED_PYTHON_VERSION="${PYTHON_VERSION}"; \
     if [ -z "${DETECTED_PYTHON_VERSION}" ]; then \
-    if [ "${UBUNTU_VERSION}" = "24.04" ]; then \
+    if [ "${UBUNTU_VERSION}" = "24.04" ] || [ "${UBUNTU_VERSION}" = "26.04" ]; then \
     DETECTED_PYTHON_VERSION="3.12"; \
     else \
     DETECTED_PYTHON_VERSION="3.10"; \
@@ -336,11 +336,11 @@ RUN chmod +x /usr/local/bin/entrypoint.sh
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 
 # gdb is kept as RUN --mount (not converted to COPY --link) because the source is
-# chosen conditionally on UBUNTU_VERSION (tool image on 22.04, apt gdb on 24.04),
+# chosen conditionally on UBUNTU_VERSION (tool image on 22.04, apt gdb on 24.04 and later),
 # which a single COPY --link cannot express. gdb is a small binary, so its
 # contribution to registry cache bloat is low; the venv layers are the offenders.
 RUN --mount=from=gdb-layer,source=/install,target=/gdb-staging \
-    if [ "$UBUNTU_VERSION" != "24.04" ]; then \
+    if [ "$UBUNTU_VERSION" = "22.04" ]; then \
         cp -a /gdb-staging/* /usr/local/; \
     else \
         apt-get update && apt-get install -y --no-install-recommends gdb && \
