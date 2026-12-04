@@ -27,9 +27,10 @@ using namespace ckernel::unpacker;
 // with the increments held in unpack GPRs, and the sequence is issued from the unpack thread per tile instead of
 // from a MOP (the replay buffer cannot hold Blackhole's 32-instruction layout with 3-instruction steps).
 //
-// SrcB layout differs from Blackhole: each in0 tile is unpacked by one UNPACR of 2 * face_r_dim * 16 datums, so its
-// two faces land at SrcB rows [0, face_r_dim) and [face_r_dim, 2 * face_r_dim) (Blackhole: rows 0 and 16). The
-// Wormhole math (_llk_math_sdpa_custom_mm_) steps SrcB by face_r_dim to match.
+// SrcB layout: an 8-row in0 tile is unpacked by one UNPACR of 2 * 8 * 16 datums, so its two faces land at SrcB rows
+// [0, 8) and [8, 16) (Blackhole: rows 0 and 16), and the math steps SrcB by 8. A shorter tile (face_r_dim 1, 2 or 4)
+// goes face by face (as the Wormhole matmul unpacks partial faces): face 1 at SrcB row 16, the math stepping by 16
+// -- a face_r_dim step would point MVMUL at an SrcB row that is not a multiple of 8.
 
 namespace custom_mm_wh
 {
@@ -38,6 +39,15 @@ constexpr std::uint32_t GPR_ADDR_B  = p_gpr_unpack::TMP1;   // running SrcB (in0
 constexpr std::uint32_t GPR_BLOCK_A = 40;                   // in1 step between output columns (free unpack GPR)
 constexpr std::uint32_t GPR_INNER_A = 52;                   // in1 step to the next k-tile (free unpack GPR)
 constexpr std::uint32_t GPR_STEP_B  = p_gpr_unpack::TMP_LO; // in0 step to the next k-tile
+
+// in0 unpacked face by face (face_r_dim below 8), set by the init.
+inline bool b_face_split = false;
+
+// SrcB rows from in0's first face to its second, for the math's address mods.
+constexpr std::uint32_t srcb_face_step(const std::uint32_t face_r_dim)
+{
+    return face_r_dim < 8 ? 16 : face_r_dim;
+}
 
 inline void set_gpr32(const std::uint32_t gpr, const std::uint32_t value)
 {
@@ -81,7 +91,8 @@ inline void _llk_unpack_AB_custom_mm_init_(
 
     // One UNPACR per tile on both sides: all of in1, both faces of in0.
     const std::uint32_t unpA_x_end = unpA_num_faces * FACE_R_DIM * FACE_C_DIM - 1;
-    const std::uint32_t unpB_x_end = 2 * unpB_face_r_dim * FACE_C_DIM - 1;
+    custom_mm_wh::b_face_split     = unpB_face_r_dim < 8;
+    const std::uint32_t unpB_x_end = (custom_mm_wh::b_face_split ? 1 : 2) * unpB_face_r_dim * FACE_C_DIM - 1;
     TT_SETADCXX(p_setadc::UNP_A, unpA_x_end, 0x0);
     TT_SETADCXX(p_setadc::UNP_B, unpB_x_end, 0x0);
 
@@ -130,7 +141,17 @@ inline void _llk_unpack_AB_custom_mm_run_(
             TTI_UNPACR_COMMON(SrcA, 0b00000000, 1); // in1 tile, set dvalid
             if (ct == 0)
             {
-                TTI_UNPACR_COMMON(SrcB, 0b00000000, 1); // in0 tile (both faces), set dvalid
+                if (b_face_split)
+                {
+                    // face 0 to SrcB row 0, face 1 to row 16 (the Z counters step a face in L1 and in SrcB)
+                    TTI_UNPACR_COMMON(SrcB, 0b00010001, 0);
+                    TTI_UNPACR_COMMON(SrcB, 0b00010001, 1);            // set dvalid
+                    TTI_SETADCZW(p_setadc::UNP_B, 0, 0, 0, 0, 0b0101); // ch0_z = ch1_z = 0
+                }
+                else
+                {
+                    TTI_UNPACR_COMMON(SrcB, 0b00000000, 1); // in0 tile (both faces), set dvalid
+                }
                 bump_base<THCON_SEC1_REG3_Base_address_ADDR32>(GPR_ADDR_B, GPR_STEP_B);
             }
             bump_base<THCON_SEC0_REG3_Base_address_ADDR32>(GPR_ADDR_A, ct + 1 == ct_dim ? GPR_INNER_A : GPR_BLOCK_A);

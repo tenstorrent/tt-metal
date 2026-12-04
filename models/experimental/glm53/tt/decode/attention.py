@@ -439,7 +439,9 @@ class GLM53MLADecode:
         # the absorb on an 8 x 8 grid (bf8: 23 vs 35 us on the default grid; the value matmul is fastest on its default)
         self.absorb_grid = ttnn.CoreGrid(y=8, x=8) if ABSORB_BF8 else None
         self.w_o = load("attn.w_o", lambda: a("o_proj.weight").t(), dtype=W_DT("O"), shard_dim=0)  # [H*vd, D]
-        self.o_mm = DecodeLinear(ctx, self.w_o, ckc=ctx.hifi2, free_src=True)  # bf8 weight: HiFi2 is exact for it
+        # HiFi2 is exact for a bf8 weight, LoFi for a bf4 one (GLM_ATTN_O_FIDELITY overrides)
+        o_fid = os.environ.get("GLM_ATTN_O_FIDELITY", "lofi" if self.w_o.dtype == ttnn.bfloat4_b else "hifi2")
+        self.o_mm = DecodeLinear(ctx, self.w_o, ckc=getattr(ctx, o_fid), free_src=True)
 
         # ---- caches (replicated: every chip attends the same latent rows) ----
         self.kv_cache = ctx.upload(torch.zeros(1, 1, max_seq, kvl + rope), ttnn.bfloat16, RM)

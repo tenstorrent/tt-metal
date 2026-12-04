@@ -44,8 +44,11 @@ FUSED_KEEP_SPARSE = os.environ.get("GLM_PP_FUSED_KEEP_SPARSE", "0") not in ("0",
 if FUSED_EXPERTS:
     # bf4 weights: LoFi matches HiFi4 here (same PCC) and is ~20 us / layer faster on the op's matmul_tiles path
     os.environ.setdefault("TT_FUSED_EXPERTS_FIDELITY", "lofi")
+# GLM_FE_RM_INPUT=1: the decode row reaches fused_experts ROW_MAJOR (1 x 32 tiles, custom_mm on Wormhole too); 0: a
+# TILE row (32-row tiles, matmul_tiles).
+FUSED_RM_INPUT = os.environ.get("GLM_FE_RM_INPUT", "1") not in ("0", "", "false")
 FUSED_RANK_ON_DEVICE = os.environ.get("GLM_PP_FUSED_RANK", "op") == "op"  # else: ids from ttnn.topk (fp32)
-FUSED_K_SHARDS = 2  # gate/up K pieces per column shard (see FusedExperts)
+FUSED_K_SHARDS = 6  # gate/up K pieces per column shard (see FusedExperts): 8 x 6 = 48 shards an expert at TP8, 4 a bank
 FUSED_EXPERT_CHUNK = 32  # experts per gate/up interleave pass at build time (bounds the transient copy)
 # GLM_FUSED_SHARED=1: the shared expert inside fused_experts (Wormhole's serial path runs it as one more expert at
 # weight 1), from a bfloat4_b copy in the routed experts' layout: ~45-49 us per MoE layer faster, but bf4 storage of
@@ -281,8 +284,11 @@ class GLM53MoE:
         scores, choice = self._route_scores(x, decode=True)  # fp32 [1, 1, 32, 320]
         row = lambda t: ttnn.slice(t, (0, 0, 0, 0), (1, 1, n, E))
         weights = ttnn.typecast(row(scores), ttnn.bfloat16)
-        # a TILE row (a ROW_MAJOR row, which the op computes in 1 x 32 tiles, gives NaNs on Wormhole)
         x0 = ttnn.slice(x, (0, 0, 0, 0), (1, 1, n, D))
+        if n == 1 and FUSED_RM_INPUT:
+            # one ROW_MAJOR row: the op computes it in 1 x 32 tiles with custom_mm (no 32-row tiles to broadcast or
+            # multiply)
+            x0 = ttnn.to_layout(x0, ttnn.ROW_MAJOR_LAYOUT, memory_config=DRAM)
         kw = {}
         if FUSED_RANK_ON_DEVICE:
             # The op ranks a bf16 row; the correction bias (~7 .. 15, spread ~0.1) would leave ~0.06 resolution, so

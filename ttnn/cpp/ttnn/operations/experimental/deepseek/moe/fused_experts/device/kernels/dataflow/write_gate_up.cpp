@@ -18,6 +18,10 @@
 #ifndef FE_SHARED_SPLIT
 #define FE_SHARED_SPLIT 1u
 #endif
+// The serial path's gate_up K-split (see the program factory's kspl): 1 = off.
+#ifndef FE_KSPLIT
+#define FE_KSPLIT 1u
+#endif
 // The routed gate_up's K-split (see the program factory's routed_split): 1 = off.
 #ifndef FE_ROUTED_SPLIT
 #define FE_ROUTED_SPLIT 1u
@@ -684,6 +688,58 @@ void kernel_main() {
 #endif
 #endif  // FE_GROUP_EXPERTS > 1
         } else {
+#if FE_KSPLIT > 1
+            // The gate_up K-split: core p + s * num_producers (s >= 1) sends its K-part partial of every expert's
+            // [gate | up] (cb_mm, fp32) into producer p's FE_CB_KPART -- two slots of the FE_KSPLIT - 1 parts, expert e
+            // in slot e % 2, part s at position s - 1 -- once the producer has opened that slot (FE_SEM_KFREE, one
+            // bump per expert), and counts it in on the producer's FE_SEM_KPART.
+            constexpr uint32_t kKParts = FE_KSPLIT - 1u;
+            constexpr uint32_t kKPartTiles = 2u * swiglu_tiles;
+            constexpr uint32_t kKArg = kAggArg + 4;
+            const uint32_t kpart = core_index / num_producers;
+            CircularBuffer cb_kpart(FE_CB_KPART);
+            const auto& kpart_if = get_local_cb_interface(FE_CB_KPART);
+            const uint32_t kpart_base = kpart_if.fifo_limit - kpart_if.fifo_size;
+            const uint32_t kpart_tile_bytes = get_tile_size(FE_CB_MM);
+            if (core_index < FE_KSPLIT * num_producers && kpart > 0u) {
+                const uint32_t prod_x = get_arg_val<uint32_t>(kKArg);
+                const uint32_t prod_y = get_arg_val<uint32_t>(kKArg + 1);
+                CircularBuffer cb_mm(FE_CB_MM);
+                auto* free_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(FE_SEM_KFREE));
+                for (uint32_t e = 0; e < num_active; ++e) {
+                    cb_mm.wait_front(kKPartTiles);
+                    noc_semaphore_wait_min(free_sem, e + 1u);
+                    noc.async_write(
+                        cb_mm,
+                        UnicastEndpoint{},
+                        kKPartTiles * kpart_tile_bytes,
+                        {.offset_bytes = 0},
+                        {.noc_x = prod_x,
+                         .noc_y = prod_y,
+                         .addr = kpart_base + ((e % 2u) * kKParts + kpart - 1u) * kKPartTiles * kpart_tile_bytes});
+                    noc.async_write_barrier();
+                    cb_mm.pop_front(kKPartTiles);
+                    noc_semaphore_inc(get_noc_addr(prod_x, prod_y, get_semaphore(FE_SEM_KPART)), 1);
+                }
+                noc_async_atomic_barrier();
+            }
+            // Producer: open expert e's slot (free once the compute has added expert e - 2's) to its helpers.
+            auto kpart_open = [&]() {
+                cb_kpart.reserve_back(kKParts * kKPartTiles);
+                for (uint32_t q = 0; q < kKParts; ++q) {
+                    noc_semaphore_inc(
+                        get_noc_addr(
+                            get_arg_val<uint32_t>(kKArg + 2u * q),
+                            get_arg_val<uint32_t>(kKArg + 2u * q + 1u),
+                            get_semaphore(FE_SEM_KFREE)),
+                        1);
+                }
+            };
+            auto* kpart_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(FE_SEM_KPART));
+            if (swiglu_core) {
+                kpart_open();
+            }
+#endif
             if (swiglu_core) {
                 for (uint32_t blk = 0; blk < kNumBlocks; ++blk) {
                     const uint32_t first_expert = blk * experts_block;
@@ -692,6 +748,17 @@ void kernel_main() {
                     const uint32_t slot_base = act_slot_base + (blk % act_slots) * block_act_tiles * act_tile_bytes;
 
                     for (uint32_t j = 0; j < block_experts; ++j) {
+#if FE_KSPLIT > 1
+                        {
+                            DeviceZoneScopedN("FE_W_KPART_WAIT");
+                            const uint32_t e = first_expert + j;
+                            noc_semaphore_wait_min(kpart_sem, (e + 1u) * kKParts);
+                            cb_kpart.push_back(kKParts * kKPartTiles);
+                            if (e + 1u < num_active) {
+                                kpart_open();
+                            }
+                        }
+#endif
                         cb_out.wait_front(swiglu_tiles);
                         const uint32_t hub_addr = slot_base + (j * i_tiles + swiglu_col_start) * act_tile_bytes;
                         noc.async_write(

@@ -6,23 +6,24 @@
 
 #include <cstdint>
 #include "api/compute/common.h"
-// Blackhole-only, like the LLKs below: the layout enum the templates take on every thread.
-#if defined(ARCH_BLACKHOLE)
+// Blackhole and Wormhole (the Wormhole port: no split accumulators, [32, 32] in1 only): the layout enum the templates
+// take on every thread.
+#if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE)
 #include "experimental/llk_custom_mm_common.h"
 #endif
-// Blackhole-only: the custom_mm LLKs live only in the Blackhole llk_api / llk_lib trees.
-#if defined(TRISC_MATH) && defined(ARCH_BLACKHOLE)
+// The custom_mm LLKs live in the Blackhole and Wormhole llk_api / llk_lib trees.
+#if defined(TRISC_MATH) && (defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE))
 #include "experimental/llk_math_custom_mm_api.h"
 #endif
-#if defined(TRISC_UNPACK) && defined(ARCH_BLACKHOLE)
+#if defined(TRISC_UNPACK) && (defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE))
 #include "experimental/llk_unpack_AB_custom_mm_api.h"
 #endif
-#if defined(TRISC_PACK) && defined(ARCH_BLACKHOLE)
+#if defined(TRISC_PACK) && (defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE))
 #include "experimental/llk_pack_custom_mm.h"
 #endif
 namespace ckernel {
 
-#if defined(ARCH_BLACKHOLE)
+#if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE)
 
 // clang-format off
 /**
@@ -263,6 +264,6 @@ ALWI void custom_mm_block_uninit(const std::uint32_t out_cb_id) {
     PACK((_llk_pack_custom_mm_uninit_<layout>(pack_src_format[get_output_id(out_cb_id)])));
 }
 
-#endif  // ARCH_BLACKHOLE
+#endif  // ARCH_BLACKHOLE || ARCH_WORMHOLE
 
 }  // namespace ckernel

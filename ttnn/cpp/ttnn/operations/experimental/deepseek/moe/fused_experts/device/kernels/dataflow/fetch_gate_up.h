@@ -189,6 +189,54 @@ inline void fetch_weight_one(
     noc_async_read_set_trid(0, noc.get_noc_id());
 }
 
+// FE_KSPLIT: K-part `part` (of `parts`) of hit `i`'s [K, cols] gate_up slice of column shard `shard_id` -- its rows
+// [part * K / parts, (part + 1) * K / parts), one contiguous byte range of the row-major slice (spanning K-shards as
+// fetch_weight_one's pieces do) -- issued into L1 at `dst` with transaction id `trid`; the caller waits on the id and
+// pushes the reserve it sits at the front of (the rest of the reserve is never read).
+template <typename WeightArgs>
+inline void issue_weight_part(
+    const Noc& noc,
+    uint32_t cb_bcast_id,
+    uint32_t dst,
+    uint32_t trid,
+    uint32_t i,
+    uint32_t slice_tiles,
+    uint32_t tile_bytes,
+    uint32_t shard_id,
+    const WeightArgs& weight_args,
+    uint32_t ct_w_addr_base,
+    uint32_t k_shards,
+    uint32_t col_shards,
+    uint32_t part,
+    uint32_t parts) {
+    CircularBuffer cb_bcast(cb_bcast_id);
+    CoreLocalMem<volatile uint32_t> ids(cb_bcast.get_write_ptr());
+#if defined(FE_PERSISTENT)
+    const uint32_t w_addr = ids[ct_w_addr_base + i];
+#else
+    const uint32_t w_addr = FE_WEIGHT_ADDR(ct_w_addr_base + ids[i]);
+#endif
+    const auto w = TensorAccessor(weight_args, w_addr);
+    ShardView w_shard(w);
+    const uint32_t part_bytes = slice_tiles / parts * tile_bytes;
+    const uint32_t k_shard_bytes = slice_tiles / k_shards * tile_bytes;
+    const uint32_t first = part * part_bytes;
+    for (uint32_t b = first; b < first + part_bytes;) {
+        const uint32_t k_shard = b / k_shard_bytes;
+        const uint32_t offset = b % k_shard_bytes;
+        const uint32_t len =
+            k_shard_bytes - offset < first + part_bytes - b ? k_shard_bytes - offset : first + part_bytes - b;
+        noc.async_read<NocOptions::TXN_ID>(
+            w_shard,
+            CoreLocalMem<uint32_t>(dst),
+            len,
+            {.shard_id = k_shard * col_shards + shard_id, .offset_bytes = offset},
+            {.offset_bytes = b - first},
+            {.trid = trid});
+        b += len;
+    }
+}
+
 // Issues the reads of shards [first_shard, first_shard + n) of hit `i`'s weight (whole-K, one slice per reserve:
 // reserve_tiles >= slice_tiles) into n consecutive reserves of cb_weights, without waiting for them, if that room
 // is free right now; returns whether it did. The caller lands them later: noc.async_read_barrier(), then
@@ -578,6 +626,10 @@ constexpr uint32_t kSharedExpertCtArgs = 9;
 // The shared gate_up's K-split (see the program factory's shared_split): 1 = off.
 #ifndef FE_SHARED_SPLIT
 #define FE_SHARED_SPLIT 1u
+#endif
+// The serial path's gate_up K-split (see the program factory's kspl): 1 = off.
+#ifndef FE_KSPLIT
+#define FE_KSPLIT 1u
 #endif
 // The routed gate_up's K-split (see the program factory's routed_split): 1 = off.
 #ifndef FE_ROUTED_SPLIT
@@ -1256,7 +1308,52 @@ inline void run_reader_loop(
         // compute consumes the previous expert's -- overlapping data movement with computation.
         {
             DeviceZoneScopedN("FE_PHASE1_GATE_UP");
+#if FE_KSPLIT > 1
+            // K-split: core p + s * num_producers multiplies K-part s of producer p's slice (part 0: the producer).
+            if (core_index < FE_KSPLIT * num_producers) {
+                // Two experts' parts in flight: expert j + 1's is issued (one reserve past the unpushed j's, wrapped)
+                // before j's is waited on by its transaction id.
+                constexpr uint32_t kPartTrid[2] = {1u, 2u};
+                CircularBuffer cb_w(cb_weights_id);
+                const auto& w_if = get_local_cb_interface(cb_weights_id);
+                const uint32_t reserve_bytes = gate_up_reserve_tiles * gate_up_tile_bytes;
+                auto issue = [&](uint32_t j, uint32_t dst) {
+                    issue_weight_part(
+                        noc,
+                        cb_bcast_id,
+                        dst,
+                        kPartTrid[j % 2u],
+                        first_expert + j,
+                        gate_up_slice_tiles,
+                        gate_up_tile_bytes,
+                        core_index % num_producers,
+                        gate_up_args,
+                        ct_gu_addr_base,
+                        gate_up_k_shards,
+                        gate_up_col_shards,
+                        core_index / num_producers,
+                        FE_KSPLIT);
+                };
+                cb_w.reserve_back(gate_up_reserve_tiles);
+                issue(0, cb_w.get_write_ptr());
+                for (uint32_t j = 0; j < block_experts; ++j) {
+                    if (j + 1u < block_experts) {
+                        cb_w.reserve_back(2u * gate_up_reserve_tiles);
+                        uint32_t next = cb_w.get_write_ptr() + reserve_bytes;
+                        if (next >= w_if.fifo_limit) {
+                            next -= w_if.fifo_size;
+                        }
+                        issue(j + 1u, next);
+                    }
+                    noc.async_read_barrier<NocOptions::TXN_ID>({.trid = kPartTrid[j % 2u]});
+                    cb_w.push_back(gate_up_reserve_tiles);
+                }
+                noc_async_read_set_trid(0, noc.get_noc_id());
+            }
+            if (false) {
+#else
             if (swiglu_core) {
+#endif
                 for (uint32_t j = 0; j < block_experts; ++j) {
                     fetch_weight_one(
                         noc,
