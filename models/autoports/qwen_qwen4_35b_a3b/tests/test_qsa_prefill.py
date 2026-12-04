@@ -350,8 +350,9 @@ def run_rand(ttnn, mesh, args):
             o_own = oracle_rows(raw[c], w, rows, p0)[0]
             worst_own = min(getattr(run_rand, "worst_own", 1.0), pcc(att[c], o_own))
             run_rand.worst_own = worst_own
-            if c == 0:
-                for ri, r in enumerate(rows):
+            for ri, r in enumerate(rows):
+                if pcc(att[c][ri], o[ri]) < 0.9999:
+                    print(f"    chip {c}", end="")
                     print(f"    chunk at {p0} row {r}: pcc vs oracle (device sel) {pcc(att[c][ri], o[ri]):.5f}, "
                           f"(own sel) {pcc(att[c][ri], o_own[ri]):.5f}, sparse {dsel[ri][0]}")  # fmt: skip
             worst_p = min(worst_p, pcc(att[c], o))

@@ -59,8 +59,10 @@ def host_weights(L: int, ckpt=None, cache_dir: str = DEFAULT_CACHE) -> dict:
 def random_host_weights(seed: int = 0) -> dict:
     g = torch.Generator().manual_seed(seed)
     r = lambda *s, sc=1.0: (torch.randn(*s, generator=g) * sc)  # noqa: E731
+    proj = r(NCHIP, 2048, C_END, sc=2048**-0.5)
+    proj[1:, :, C_IQ:] = proj[0, :, C_IQ:]  # the indexer is replicated (as in the checkpoint): one selection per call
     return dict(
-        proj=r(NCHIP, 2048, C_END, sc=2048**-0.5).bfloat16(),
+        proj=proj.bfloat16(),
         o=r(NCHIP, 1024, 2048, sc=1024**-0.5).bfloat16(),
         q_norm=r(256, sc=0.3),
         k_norm=r(256, sc=0.3),
