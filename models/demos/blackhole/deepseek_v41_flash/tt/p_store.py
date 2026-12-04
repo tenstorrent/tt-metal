@@ -352,10 +352,11 @@ def copy_offs(dst, src, ids_hdr, n, base=0, n_cores=64, g=8, row_b=512, src_stri
     return ttnn.generic_op([ids_hdr, src, dst], prog)
 
 
-def copy_multi(dsts, src, ids, W, base=0, n_cores=64, g=8, row_b=1024):
+def copy_multi(dsts, src, ids, W, base=0, n_cores=64, g=8, row_b=1024, sbase=None):
     """dsts[i // W][ids[HDR + N + i] + base] = src[ids[HDR + i]] for i < N = len(dsts) x W (paged_kernels/row_copy_multi.cpp: bytes as
     they are; every row's source and destination are device data). ``dsts``: K tensors of ONE geometry (P's window rings; pad with
     any of them: the padded blocks' ids SKIP). ids uint32 [1, HDR + 2N] per device; one program per (K, W, cores, geometries).
+    ``sbase`` (rebuild lever 3): a uint32 [1, 16] device table; every source row is offset by its word 0 (a value per device).
     """
     import ttnn
     from models.demos.blackhole.deepseek_v41_flash.tt.paged_ops import KDIR, _acc
@@ -369,13 +370,14 @@ def copy_multi(dsts, src, ids, W, base=0, n_cores=64, g=8, row_b=1024):
     n_cores = max(1, min(int(n_cores), N))
     cores = [ttnn.CoreCoord(i % 8, i // 8) for i in range(n_cores)]
     core_set = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
-    total = (((HDR + 2 * N) * 4 + 63) // 64) * 64 + g * int(row_b)
+    total = (((HDR + 2 * N) * 4 + 63) // 64) * 64 + (64 if sbase is not None else 0) + g * int(row_b)
     cb = ttnn.CBDescriptor(
         total_size=total,
         core_ranges=core_set,
         format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.int32, page_size=total)],
     )
     ct = [N, n_cores, 0, int(row_b), g, HDR, W, K] + _acc(ids) + _acc(src) + _acc(d0)
+    ct += [int(sbase is not None)] + _acc(sbase if sbase is not None else ids)  # (SBASE_DEV + its accessor)
     rt = ttnn.RuntimeArgs()
     for i, c in enumerate(cores):
         rt[c.x][c.y] = [i]
@@ -386,12 +388,13 @@ def copy_multi(dsts, src, ids, W, base=0, n_cores=64, g=8, row_b=1024):
         compile_time_args=ct,
         runtime_args=rt,
         common_runtime_args=[ids.buffer_address(), src.buffer_address(), int(base)]
-        + [t.buffer_address() for t in dsts],
+        + [t.buffer_address() for t in dsts]
+        + ([sbase.buffer_address()] if sbase is not None else []),
         config=ttnn.ReaderConfigDescriptor(),
     )
     prog = ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[cb])
     prog.custom_program_hash = (0x9B5 << 40) | (hash(tuple(ct)) & ((1 << 40) - 1))
-    io, seen = [ids, src], set()
+    io, seen = [ids, src] + ([sbase] if sbase is not None else []), set()
     for t in dsts:  # (each destination once; the last io tensor is generic_op's output)
         if t.buffer_address() not in seen:
             seen.add(t.buffer_address())

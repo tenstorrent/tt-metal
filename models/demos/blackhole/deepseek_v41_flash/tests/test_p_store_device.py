@@ -1883,7 +1883,10 @@ def test_p_store_rebuild_time(mesh_device, device_params, monkeypatch):
 
     sync()
     res = dict(chunk=CHUNK, maxseq=maxseq, hs=RB_HS, user=USER, setup_s=round(time.time() - t0, 1), by_h={})
-    res["flags"] = {k: os.environ.get(k, "0") for k in ("PONE_STORE_REBUILD_SEL", "PONE_STORE_REBUILD_TRACE")}
+    res["flags"] = {
+        k: os.environ.get(k, "0")
+        for k in ("PONE_STORE_REBUILD_SEL", "PONE_STORE_REBUILD_TRACE", "PONE_STORE_REBUILD_KEYS_LOCALSEL")
+    }
     if RTRACE:
         res["trace_mib_per_chip"] = dict(
             kv=round(kv.trace_bytes_per_chip() / 2**20, 2), keys=round(kb.trace_bytes_per_chip() / 2**20, 2)

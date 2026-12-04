@@ -2207,15 +2207,18 @@ def _into(fk, g):
     return go
 
 
+@pytest.mark.parametrize("loc", ["0", "1"])
 @pytest.mark.parametrize("capture", ["1", "0"])
 @pytest.mark.parametrize("cap", [None, "2048"])
 @pytest.mark.parametrize("h,start", [(3072, 0), (6144 + 512, 0), (6144 + 512, 2048)])
-def test_block_key_rebuild_trace_equal_eager(fk, monkeypatch, h, start, capture, cap):
+def test_block_key_rebuild_trace_equal_eager(fk, monkeypatch, h, start, capture, cap, loc):
     """lever 1 (PONE_STORE_REBUILD_TRACE=1): BlockKeyCache.warm_rebuild_trace captures ONE group piece per owner group (K gathers of
     the slab pages -> TP / SP gathers into persistent outputs -> bf16 typecast, untilize, embedding with the persistent sel table,
     bfp8 typecast (outputs kept) -> copy_multi with the persistent cid table); rebuild_all then uploads a group's sel once and replays a
     piece with its pids + cid (no eager piece, nothing allocated): every owner's rows of entries [start / r, h / r) EXACTLY as the eager
-    rebuild_all; free releases the traces"""
+    rebuild_all; free releases the traces. loc=1 (lever 3, PONE_STORE_REBUILD_KEYS_LOCALSEL): the select + bfp8 typecast on each mesh
+    row's K P entries BEFORE the SP gather (constant sel, a group's source base table once a bind instead of its sel): the same rows
+    """
     from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
     from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
     from models.demos.deepseek_v41_flash_d_p.tt import store_api
@@ -2225,6 +2228,7 @@ def test_block_key_rebuild_trace_equal_eager(fk, monkeypatch, h, start, capture,
     monkeypatch.setenv("PONE_STORE_REBUILD_BATCH", "1")
     monkeypatch.setenv("PONE_STORE_REBUILD_KEY_PIECES", "1024,2048")
     monkeypatch.setenv("PONE_STORE_REBUILD_CAPTURE", capture)
+    monkeypatch.setenv("PONE_STORE_REBUILD_KEYS_LOCALSEL", loc)
     if cap is None:
         monkeypatch.delenv("PONE_STORE_REBUILD_KEY_CAP", raising=False)
     else:
@@ -2254,6 +2258,9 @@ def test_block_key_rebuild_trace_equal_eager(fk, monkeypatch, h, start, capture,
             assert groups == ([(2, 8, 14), (20,)] if cap is None else [(2, 8), (14,), (20,)]), groups
             nkeep = 6 if capture == "1" else 0
             assert all(len(tr["keep"]) == nkeep for tr in kb._trs.values()) and kb.trace_bytes_per_chip() > 0
+            assert all(("sbase" in tr) == (loc == "1") and tr["loc"] == (loc == "1") for tr in kb._trs.values())
+            for tr in kb._trs.values():  # (lever 3: the sel spans every SP row's block of the K P local entries)
+                assert int(tr["sel"].shape[-1]) == tr["K"] * tr["P"] // (1 if loc == "1" else ROWS)
         st.attach_key_block(kb)
         store_api.install(st)
         st.bind(b, None, 0, 8 * S)
@@ -3084,8 +3091,8 @@ def test_bind_rebuild_failure_unbinds(fk, monkeypatch):
 def _fake_copy_multi(fk):
     from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
 
-    def copy_multi(dsts, src, ids, W, base=0, n_cores=64, g=8, row_b=1024):
-        _need(src, ids, *dsts)
+    def copy_multi(dsts, src, ids, W, base=0, n_cores=64, g=8, row_b=1024, sbase=None):
+        _need(src, ids, *dsts, *([sbase] if sbase is not None else []))
         K, W = len(dsts), int(W)
         N = K * W
         assert int(ids.shape[-1]) == PS.HDR + 2 * N
@@ -3095,6 +3102,8 @@ def _fake_copy_multi(fk):
         for key in src.d:
             w = ids.d[key].reshape(-1).long()
             sids, dids = w[PS.HDR : PS.HDR + N], w[PS.HDR + N : PS.HDR + 2 * N]
+            if sbase is not None:  # (lever 3: this chip's source base, word 0)
+                sids = sids + int(sbase.d[key].reshape(-1)[0])
             S_ = _pages(src.d[key]) if tiles else src.d[key].reshape(-1, src.d[key].shape[-1])
             for k, t in enumerate(dsts):
                 dk_, sk = dids[k * W : (k + 1) * W], sids[k * W : (k + 1) * W]

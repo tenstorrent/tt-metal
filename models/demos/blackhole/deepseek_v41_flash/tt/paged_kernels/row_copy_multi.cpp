@@ -12,6 +12,12 @@
 //   common runtime args: [ids, src, base, dst_0 .. dst_{K-1}] (addresses: an unused k repeats dst_0's, its rows SKIP)
 // Rows i with i % NCORES == core go to core ``core`` (runtime arg 0), G rows in flight. Everything that changes per
 // call (the rows) is device data; the destinations' addresses are runtime args (eager: a bind, outside the traces).
+// SBASE_DEV (compile-time, after the accessors; pone rebuild lever 3, PONE_STORE_REBUILD_KEYS_LOCALSEL=1): every source
+// row offset by a PER-DEVICE base read from a device table (src[sids[i] + sbase]): a captured key piece copies block
+// (user's mesh row, own row) of the SP-gathered tiles with ONE replicated ids table a piece and the base set once a
+// bind:
+//   common runtime args: [ids, src, base, dst_0 .. dst_{K-1}, sbase]
+//   sbase  uint32 ROW_MAJOR [1, 16] (one page of 64 B): word 0 = this device's source row offset
 
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
@@ -30,7 +36,11 @@ void kernel_main() {
     constexpr auto ids_args = TensorAccessorArgs<8>();
     constexpr auto src_args = TensorAccessorArgs<ids_args.next_compile_time_args_offset()>();
     constexpr auto dst_args = TensorAccessorArgs<src_args.next_compile_time_args_offset()>();
+    constexpr uint32_t SBASE_DEV = get_compile_time_arg_val(dst_args.next_compile_time_args_offset());
+    constexpr auto sb_args = TensorAccessorArgs<dst_args.next_compile_time_args_offset() + 1>();
     constexpr uint32_t IDS_B = (((H + 2 * N) * 4 + 63) / 64) * 64;
+    constexpr uint32_t SB_B = SBASE_DEV ? 64 : 0;  // (the sbase page in the CB after the ids)
+    constexpr uint32_t OFF = IDS_B + SB_B;         // (the rows in flight)
 
     const uint32_t core = get_arg_val<uint32_t>(0);
     const uint32_t a_ids = get_common_arg_val<uint32_t>(0), a_src = get_common_arg_val<uint32_t>(1),
@@ -46,7 +56,15 @@ void kernel_main() {
     const uint32_t l1 = cb.get_write_ptr();
     volatile tt_l1_ptr uint32_t* words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1);
     noc.async_read(ids_acc, cb, (H + 2 * N) * 4, {.page_id = 0, .offset_bytes = 0}, {.offset_bytes = 0});
+    uint32_t sbase = 0;
+    if constexpr (SBASE_DEV) {
+        const auto sb_acc = TensorAccessor(sb_args, get_common_arg_val<uint32_t>(3 + K), 64);
+        noc.async_read(sb_acc, cb, 64, {.page_id = 0, .offset_bytes = 0}, {.offset_bytes = IDS_B});
+    }
     noc.async_read_barrier();
+    if constexpr (SBASE_DEV) {
+        sbase = words[IDS_B / 4];
+    }
     volatile tt_l1_ptr uint32_t* sids = words + H;
     volatile tt_l1_ptr uint32_t* dids = words + H + N;
     for (uint32_t i0 = core; i0 < N; i0 += NCORES * G) {
@@ -54,7 +72,11 @@ void kernel_main() {
             const uint32_t i = i0 + g * NCORES;
             if (i < N && dids[i] != 0xFFFFFFFFu) {
                 noc.async_read(
-                    src_acc, cb, ROW_B, {.page_id = sids[i], .offset_bytes = 0}, {.offset_bytes = IDS_B + g * ROW_B});
+                    src_acc,
+                    cb,
+                    ROW_B,
+                    {.page_id = sids[i] + sbase, .offset_bytes = 0},
+                    {.offset_bytes = OFF + g * ROW_B});
             }
         }
         noc.async_read_barrier();
@@ -66,7 +88,7 @@ void kernel_main() {
                     cb,
                     dst_acc,
                     ROW_B,
-                    {.offset_bytes = IDS_B + g * ROW_B},
+                    {.offset_bytes = OFF + g * ROW_B},
                     {.page_id = dids[i] + base, .offset_bytes = 0});
             }
         }

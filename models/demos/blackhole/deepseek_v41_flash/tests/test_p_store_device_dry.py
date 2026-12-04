@@ -731,6 +731,18 @@ ARMS = [
         ),
         id="view-kblock-rebuild-rbatch-trace",
     ),
+    # (lever 3, coordinator 12-04 'option 1': the traced key pieces select before the SP gather)
+    pytest.param(
+        dict(
+            _VK,
+            PSTORE_REBUILD="1",
+            PONE_STORE_REBUILD_BATCH="1",
+            PONE_STORE_REBUILD_SEL="1",
+            PONE_STORE_REBUILD_TRACE="1",
+            PONE_STORE_REBUILD_KEYS_LOCALSEL="1",
+        ),
+        id="view-kblock-rebuild-rbatch-trace-loc",
+    ),
     # (step 0, coordinator 12-04: rebuild_all's sel tables precomputed at warm_rebuild_all)
     pytest.param(
         dict(_VK, PSTORE_REBUILD="1", PONE_STORE_REBUILD_BATCH="1", PONE_STORE_REBUILD_SEL="1"),
@@ -995,7 +1007,7 @@ def test_production_bind_at_h_without_gathers_refused(dk, monkeypatch):
 
 
 # ==================================================================================================== the rebuild timing test (coordinator 12-04)
-@pytest.mark.parametrize("trace", ["0", "1"])
+@pytest.mark.parametrize("trace", ["0", "1", "loc"])
 def test_p_store_rebuild_time_dry(dk, monkeypatch, tmp_path, trace):
     """test_p_store_rebuild_time (P not loaded) runs through on the fake device: every h, both kinds' rebuild_all (reps), the bind at h,
     both op-timer passes (host; a sync around every op), its JSON; the wrapped ops are unwrapped afterwards"""
@@ -1006,7 +1018,9 @@ def test_p_store_rebuild_time_dry(dk, monkeypatch, tmp_path, trace):
         PSTORE_MODE="device", PSTORE_OUT=str(tmp_path), PSTORE_RB_HS="2048,4096", PSTORE_CHUNK="1024", PSTORE_REPS="3"
     )
     env["PONE_STORE_REBUILD_SEL"] = "1"  # (step 0: the G1 timing runs with it)
-    env["PONE_STORE_REBUILD_TRACE"] = trace
+    env["PONE_STORE_REBUILD_TRACE"] = "1" if trace == "loc" else trace
+    env["PONE_STORE_REBUILD_KEYS_LOCALSEL"] = "1" if trace == "loc" else "0"  # (lever 3)
+    trace = env["PONE_STORE_REBUILD_TRACE"]
     for k, v in env.items():
         monkeypatch.setenv(k, v)
     mod = _load(monkeypatch, "rbtime")
