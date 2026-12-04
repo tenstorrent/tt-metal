@@ -372,7 +372,8 @@ class PreviewAttention(Module):
         self.sdpa_auto = SDPA_CHUNKS.startswith("auto")
         self.sdpa_auto_k = int(SDPA_CHUNKS.split(",")[1]) if self.sdpa_auto and "," in SDPA_CHUNKS else 512
         self._sdpa_configs = {}  # local rows -> (program config, ccl offset)
-        self.sdpa_extra = SDPA_EXTRA  # a59: auto mode also on the CCL row's free cores (reset _sdpa_configs to toggle)        sdpa_env =[] if self.sdpa_auto else [int(v) for v in SDPA_CHUNKS.split(",") if v]
+        self.sdpa_extra = SDPA_EXTRA  # a59: auto mode also on the CCL row's free cores (reset _sdpa_configs to toggle)
+        sdpa_env = [] if self.sdpa_auto else [int(v) for v in SDPA_CHUNKS.split(",") if v]
         if sdpa_env:
             q_chunk, k_chunk = sdpa_env[0], sdpa_env[1]
         g = dev.compute_with_storage_grid_size()

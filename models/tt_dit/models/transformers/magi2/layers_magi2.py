@@ -1164,11 +1164,6 @@ def head_gate_expand(heads: int, head_dim: int, layout: MeshLayout) -> ttnn.Tens
 SDPA_CCL_CORES = 4  # 2 links x 2 directions (CCLManager num_links 2)
 
 
-def sdpa_extra_cores(grid, ccl_cores: int = SDPA_CCL_CORES) -> int:
-    """Number of extra ring SDPA worker cores on the reserved row ("row" reserve, full width)."""
-    return max(grid.x - ccl_cores, 0)
-
-
 def sdpa_setup(mesh_device, *, q_chunk: int, k_chunk: int, reserve: str, worker=None, extra: bool = False,
                ccl_cores: int = SDPA_CCL_CORES):  # fmt: skip
     """SDPA program config with one row ("row") or column ("column") of cores left for the ring's collectives, as the
@@ -1240,7 +1235,8 @@ def sdpa_auto_chunks_extra(rows: int, heads: int, grid_x: int, grid_y: int, k_ch
 def sdpa_single_chunk(rows: int, heads: int, cores: int, busiest_tiles: int, max_q_tiles: int = 12) -> int | None:
     """Q chunk tiles that give every core at most one Q chunk (K / V then stream once per ring step instead of once
     per Q chunk, and Q and the running state stay in L1), if one of at least 8 and at most max_q_tiles tiles keeps the
-    busiest core's Q tiles <= busiest_tiles; else None. a59: q384 / k384 on 116 cores at full size, 7.0 vs 7.2 ms."""
+    busiest core's Q tiles <= busiest_tiles; else None. a59: q384 / k384 on 116 cores at full size, 7.0 vs 7.2 ms, but
+    RMSE/std 2.5 % vs fp32 on the structured preview sink test (bar 2 %): opt-in only (MAGI2_SDPA_EXTRA_K1)."""
     t = math.ceil(rows / TILE)
     for qt in range(8, max_q_tiles + 1):
         if heads * math.ceil(t / qt) <= cores and qt <= busiest_tiles:
