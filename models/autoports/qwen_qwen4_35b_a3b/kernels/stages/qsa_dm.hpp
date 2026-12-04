@@ -65,7 +65,8 @@ struct DmArgs {
     uint32_t osrc;               // NoC of the core receiving out tiles [o_tr, 32] bf16 (32 tiles at out_addr, L1)
     uint32_t o_tr, o_sem;        // ... then semaphore o_sem on that core += 1 from every owner core u < B
     uint32_t ts_addr;            // debug: per-core phase timestamps of the last loop -> DRAM [NC, 64] u32 (0 = off)
-    uint32_t mc;  // the NC cores are exactly this NoC rectangle (x0 | y0 << 8 | x1 << 16 | y1 << 24): multicast; 0 = no
+    uint32_t mc[2];  // the NC cores are exactly these 1-2 NoC rectangles (x0 | y0 << 8 | x1 << 16 | y1 << 24; 0 =
+                     // none): multicast; mc[0] == 0: unicast
 };
 
 FORCE_INLINE DmArgs read_args(uint32_t a0) {
@@ -93,8 +94,9 @@ FORCE_INLINE DmArgs read_args(uint32_t a0) {
     a.o_tr = get_arg_val<uint32_t>(a0 + 20);
     a.o_sem = get_arg_val<uint32_t>(a0 + 21);
     a.ts_addr = get_arg_val<uint32_t>(a0 + 22);
-    a.mc = get_arg_val<uint32_t>(a0 + 23);
-    a.xy_arg0 = a0 + 24;
+    a.mc[0] = get_arg_val<uint32_t>(a0 + 23);
+    a.mc[1] = get_arg_val<uint32_t>(a0 + 24);
+    a.xy_arg0 = a0 + 25;
     return a;
 }
 
@@ -169,13 +171,31 @@ struct Ctx {
         }
         return get_noc_addr(a.xsrc >> 16, a.xsrc & 0xFFFF, a.x_addr + j * a.x_tr * 128 + row_off_tr(u, h, a.x_tr, 4));
     }
-    // multicast address of addr on every core of the stage (a.mc != 0)
-    uint64_t mcast(uint32_t addr) const {
-        const uint32_t x0 = a.mc & 0xFF, y0 = (a.mc >> 8) & 0xFF, x1 = (a.mc >> 16) & 0xFF, y1 = a.mc >> 24;
-        if (noc_index == 0) {
-            return get_noc_multicast_addr(x0, y0, x1, y1, addr);
+    // multicast to every core of the stage (a.mc[0] != 0), rectangle by rectangle: a write of [src, src + size) to
+    // addr (self included), or (sem) a semaphore set from src to addr (self excluded)
+    __attribute__((noinline)) void mcast_all(uint32_t src, uint32_t addr, uint32_t size, bool sem) const {
+        const uint32_t me_xy = (get_arg_val<uint32_t>(a.xy_arg0 + a.me / 3) >> (10 * (a.me % 3))) & 0x3FF;
+        const uint32_t mx = me_xy >> 5, my = me_xy & 31;
+        for (uint32_t i = 0; i < 2; ++i) {
+            const uint32_t m = a.mc[i];
+            if (m == 0) {
+                continue;
+            }
+            const uint32_t x0 = m & 0xFF, y0 = (m >> 8) & 0xFF, x1 = (m >> 16) & 0xFF, y1 = m >> 24;
+            const uint32_t n = (x1 - x0 + 1) * (y1 - y0 + 1);
+            const bool in = mx >= x0 && mx <= x1 && my >= y0 && my <= y1;
+            const uint64_t dst = noc_index == 0 ? get_noc_multicast_addr(x0, y0, x1, y1, addr)
+                                                : get_noc_multicast_addr(x1, y1, x0, y0, addr);
+            if (sem) {
+                if (n > (in ? 1u : 0u)) {
+                    noc_semaphore_set_multicast(src, dst, in ? n - 1 : n);
+                }
+            } else if (in) {
+                noc_async_write_multicast_loopback_src(src, dst, size, n);
+            } else {
+                noc_async_write_multicast(src, dst, size, n);
+            }
         }
-        return get_noc_multicast_addr(x1, y1, x0, y0, addr);
     }
     void load_plan(uint32_t slot, uint32_t plan_off) {
         rd(posa.get_noc_addr(0), scr + slot, 128);
@@ -277,9 +297,9 @@ __attribute__((noinline)) void push_cmd(uint32_t op, uint32_t a0, uint32_t a1 = 
 FORCE_INLINE void global_barrier(const Ctx& x, uint32_t k) {
     if (x.a.me == 0) {
         sem_wait_ge(SEM_BAR, k * (x.a.NC - 1));
-        if (x.a.mc != 0) {  // release = the barrier count, multicast
+        if (x.a.mc[0] != 0) {  // release = the barrier count, multicast
             w32(x.scr + SCR_MISC + 192)[0] = k;
-            noc_semaphore_set_multicast(x.scr + SCR_MISC + 192, x.mcast(get_semaphore(SEM_REL)), x.a.NC - 1);
+            x.mcast_all(x.scr + SCR_MISC + 192, get_semaphore(SEM_REL), 4, true);
             noc_async_write_barrier();
         } else {
             for (uint32_t c = 1; c < x.a.NC; ++c) {
@@ -400,9 +420,8 @@ FORCE_INLINE void br_coordinate(Ctx& x, uint32_t u) {
         msg[1] = a1;
         msg[2] = fin;
         msg[3] = r + 1;
-        if (x.a.mc != 0) {  // every core's mailbox slot (u, r): one multicast
-            noc_async_write_multicast_loopback_src(
-                x.scr + SCR_MSG, x.mcast(x.scr + SCR_MBOX + (u * 4 + r) * 16), 16, x.a.NC);
+        if (x.a.mc[0] != 0) {  // every core's mailbox slot (u, r): one multicast per rectangle
+            x.mcast_all(x.scr + SCR_MSG, x.scr + SCR_MBOX + (u * 4 + r) * 16, 16, false);
         } else {
             for (uint32_t k = 0; k < nc; ++k) {
                 wr(x.scr + SCR_MSG, x.core(first + k, x.scr + SCR_MBOX + (u * 4 + r) * 16), 16);
@@ -493,9 +512,17 @@ FORCE_INLINE void br_attend(Ctx& x) {
         // filler row for invalid rows: the current token (valid, finite)
         const uint32_t fpage = bt_of(u, pos / BLOCK_TOK) * PAGES_PER_BLOCK + (pos % BLOCK_TOK) / 4;
         const uint64_t frow = x.kv.get_noc_addr(fpage, (pos % 4) * ROW);
+        // all chunks of the partial in flight at once (CB_KVRM holds CHMAX chunks; chunk j: transaction id 1 + j),
+        // each pushed as soon as its reads land
+        ocb_reserve_back(CB_KVRM, 16 * nch);
+        const uint32_t kvb = cb_base(CB_KVRM), kvo = get_write_ptr(CB_KVRM) - kvb;
+        if (masked) {
+            ocb_reserve_back(CB_MASK, 1);
+            rd(x.cst.get_noc_addr(C_MASKV + vlast), get_write_ptr(CB_MASK), T32);
+        }
         for (uint32_t kk = k0; kk < k1; ++kk) {
-            ocb_reserve_back(CB_KVRM, 16);
-            const uint32_t w = get_write_ptr(CB_KVRM);
+            noc_async_read_set_trid(1 + kk - k0);
+            const uint32_t w = kvb + (kvo + (kk - k0) * 16 * T16) % (16 * CHMAX * T16);
             uint32_t v = 32;
             if (up.sparse && kk < 64) {
                 volatile tt_l1_ptr uint32_t* sl = w32(x.scr + SCR_SELL);
@@ -525,14 +552,15 @@ FORCE_INLINE void br_attend(Ctx& x) {
                     }
                 }
             }
-            noc_async_read_barrier();
+        }
+        noc_async_read_set_trid(0);
+        for (uint32_t j = 0; j < nch; ++j) {
+            noc_async_read_barrier_with_trid(1 + j);
             ocb_push_back(CB_KVRM, 16);
-            if (kk + 1 == k1 && masked) {
-                ocb_reserve_back(CB_MASK, 1);
-                rd(x.cst.get_noc_addr(C_MASKV + vlast), get_write_ptr(CB_MASK), T32);
-                noc_async_read_barrier();
-                ocb_push_back(CB_MASK, 1);
-            }
+        }
+        if (masked) {
+            noc_async_read_barrier();
+            ocb_push_back(CB_MASK, 1);
         }
         k = up.ch0 + k1;
     }
@@ -717,6 +745,10 @@ FORCE_INLINE void nc_pro1(Ctx& x, uint32_t u) {
     ocb_push_back(CB_XIX, 4);
     ocb_push_back(CB_ROPE, 4);
     ocb_push_back(CB_WIX, 4);
+    // the per-step zeroing (mailbox, histogram, the owner's histograms) behind the input reads
+    x.zero_fill(x.scr + SCR_MBOX, MB_BYTES);
+    x.zero_fill(x.scr + SCR_HIST, (2048 + 64) * 4);
+    x.zero_fill(x.kvb + KV_OWN, OWN_WORDS * 4);
     if (comp) {
         ocb_push_back(CB_XCM, 4);
         ocb_push_back(CB_WKC, 4);
@@ -752,6 +784,7 @@ FORCE_INLINE void nc_pro1(Ctx& x, uint32_t u) {
     }
     ocb_wait_front(CB_QI, 4);
     noc_async_write_barrier();
+    noc_async_read_barrier();
     ts_mark(x, 1, 9);
 }
 
@@ -1084,9 +1117,8 @@ FORCE_INLINE void qsa_ncrisc(const DmArgs& args) {
         const bool own = x.a.me < p.B && p.u[x.a.me].active;
         const uint32_t u2 = p.p2_user(x.a.me);  // the user whose prologue part 2 runs here (or B)
         const bool p2 = u2 < p.B;
-        // per-step zeroing: this core's mailbox and histogram; the owner's histograms (the stacks: init_stacks)
-        x.zero_fill(x.scr + SCR_MBOX, MB_BYTES);
-        x.zero_fill(x.scr + SCR_HIST, (2048 + 64) * 4);
+        // per-step zeroing: this core's mailbox and histogram (the owner: in nc_pro1, behind its input reads, with its
+        // histograms; the stacks: init_stacks)
         const uint32_t nst = own ? (p.nparts(x.a.me) + 7) / 8 : 0;
         if (own) {
             // the stacks are pushed at full capacity (every loop starts at the CB base)
@@ -1094,10 +1126,12 @@ FORCE_INLINE void qsa_ncrisc(const DmArgs& args) {
             ocb_reserve_back(CB_LST, MAXSTACK);
             ocb_reserve_back(CB_OST, 8 * MAXSTACK);
             ocb_reserve_back(CB_W01, 1);
-            x.zero_fill(x.kvb + KV_OWN, OWN_WORDS * 4);
             rd(x.cst.get_noc_addr(C_W01), get_write_ptr(CB_W01), T32);
+        } else {
+            x.zero_fill(x.scr + SCR_MBOX, MB_BYTES);
+            x.zero_fill(x.scr + SCR_HIST, (2048 + 64) * 4);
+            noc_async_read_barrier();
         }
-        noc_async_read_barrier();
         if (x.a.xw_target != 0) {  // builder mode: x produced in this program (core 0 holds the producer's signal)
             if (x.a.me == 0) {
                 sem_wait_ge(x.a.xw_sem, x.a.xw_target);
@@ -1115,16 +1149,17 @@ FORCE_INLINE void qsa_ncrisc(const DmArgs& args) {
         }
         ts_mark(x, 1, 1);
         if (own) {
+            nc_pro1(x, x.a.me);  // returns with the zero fills and W01 landed
             ocb_push_back(CB_W01, 1);
-            nc_pro1(x, x.a.me);
             init_stacks(x, nst);
         }
         if (p2 && p.hlp) {
             nc_in2(x, u2, true);
         }
-        if (p2 && !p.any_sparse) {
-            nc_pro2(x, u2);
-        } else if (own) {
+        if (!p.any_sparse) {
+            if (p2) {
+                nc_pro2(x, u2);
+            }
             noc_async_read_barrier();  // dense: the stacks initialized before the attention partials arrive
         }
         ts_mark(x, 1, 2);

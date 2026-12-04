@@ -94,7 +94,7 @@ CB_GROUPS = [
     [("WIX", FP32, 4096, 4)],
     [("MX", FP32, 4096, 1)],  # read by the TRISC (no pop) and the NCRISC (pop): one page, so both stay at the base
     [("WKC", FP32, 4096, 4), ("MASK", FP32, 4096, 2)],
-    [("QK16", BF16, 2048, 8), ("KVRM", BF16, 2048, 32)],
+    [("QK16", BF16, 2048, 8), ("KVRM", BF16, 2048, 16 * CHMAX)],
     [("V16", BF16, 2048, 8), ("OUT", BF16, 2048, 8)],
     [("KC16", BF16, 2048, 4), ("L", FP32, 4096, 1)],
     [("CMD", U32, 16, 8)],
@@ -130,14 +130,25 @@ def pack_xy(xys):
     return out
 
 
-def mc_rect(xys):
-    """the multicast rectangle word of the stage's cores (qsa_dm.hpp DmArgs::mc) if they are exactly a NoC rectangle,
-    else 0 (unicast)"""
-    xs, ys = [x for x, _ in xys], [y for _, y in xys]
-    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
-    if len(set(xys)) != len(xys) or (x1 - x0 + 1) * (y1 - y0 + 1) != len(xys) or len(xys) < 2:
-        return 0
-    return x0 | y0 << 8 | x1 << 16 | y1 << 24
+def mc_rects(xys):
+    """the multicast rectangle words of the stage's cores (qsa_dm.hpp DmArgs::mc, x0 | y0 << 8 | x1 << 16 | y1 << 24)
+    if they are exactly 1 or 2 NoC rectangles (column runs over the same rows; e.g. an 8 x 8 grid around Blackhole's
+    non-Tensix columns), else [0, 0] (unicast)"""
+    pts = set(xys)
+    if len(pts) != len(xys) or len(xys) < 2:
+        return [0, 0]
+    xs = sorted({x for x, _ in xys})
+    ys = sorted({y for _, y in xys})
+    runs = [[xs[0]]]
+    for x in xs[1:]:
+        if x == runs[-1][-1] + 1:
+            runs[-1].append(x)
+        else:
+            runs.append([x])
+    if len(runs) > 2 or ys != list(range(ys[0], ys[-1] + 1)) or len(pts) != len(xs) * len(ys):
+        return [0, 0]
+    out = [r[0] | ys[0] << 8 | r[-1] << 16 | ys[-1] << 24 for r in runs]
+    return out + [0] * (2 - len(out))
 
 
 def f32_bits(v: float) -> int:
@@ -244,7 +255,7 @@ class QsaStage:
         base = [self.NC, self.B, addr("x"), addr("kv"), addr("kc"), addr("tail"), addr("bt"), addr("pos"),
                 addr("rope"), addr("cst"), addr("out"), self.max_blocks * 4, loops,
                 addr("sel") if "sel" in t else 0, 0, 32, 0, 0, 0, 32, 0,
-                addr("ts") if "ts" in t else 0, mc_rect(xys) if self.mcast else 0]  # fmt: skip
+                addr("ts") if "ts" in t else 0] + (mc_rects(xys) if self.mcast else [0, 0])  # fmt: skip
         rt = ttnn.RuntimeArgs()
         for i, c in enumerate(self.cores):
             rt[c.x][c.y] = [i] + base + xy
@@ -423,8 +434,8 @@ def _make_qsa_mk():
             NC = len(self.cores)
             xys = [tuple(b.noc_xy(c)) for c in self.cores]
             base = [NC, b.batch, xa, addr("kv"), addr("kc"), addr("tail"), addr("bt"), addr("pos"), addr("rope"),
-                    addr("cst"), oa, self.max_blocks * 4, 1, 0, xs, xtr, xw[0], xw[1], os_, otr, osem, 0,
-                    mc_rect(xys)]  # fmt: skip
+                    addr("cst"), oa, self.max_blocks * 4, 1, 0, xs, xtr, xw[0], xw[1], os_, otr, osem, 0] + mc_rects(
+                    xys)  # fmt: skip
             xy = pack_xy(xys)
             idx = {c: i for i, c in enumerate(self.cores)}
             rt = lambda chip, core: [idx[core]] + base + xy  # noqa: E731
