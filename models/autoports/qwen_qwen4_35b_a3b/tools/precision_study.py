@@ -17,6 +17,34 @@ from models.autoports.qwen_qwen4_35b_a3b.reference.golden import golden_text_ids
 from models.autoports.qwen_qwen4_35b_a3b.reference.weights import Checkpoint
 from models.autoports.qwen_qwen4_35b_a3b.tools.blockfloat import quant_linear_weight
 
+FINE = ["gr", "gdn_qkvz", "gdn_ab", "gdn_out", "qsa", "indexer", "shared", "expert", "ple", "head"]
+
+
+def fine_class(k):
+    if "hyper_connection" in k and ("input_mix" in k or "block_inject" in k):
+        return "gr"
+    if k.startswith("mlp.experts."):
+        return "expert"
+    if k.startswith("mlp.shared_expert"):
+        return "shared"
+    if k in ("linear_attn.in_proj_qkv.weight", "linear_attn.in_proj_z.weight"):
+        return "gdn_qkvz"
+    if k in ("linear_attn.in_proj_a.weight", "linear_attn.in_proj_b.weight"):
+        return "gdn_ab"
+    if k == "linear_attn.out_proj.weight":
+        return "gdn_out"
+    if k.startswith("self_attn.indexer.") and k.endswith("_proj.weight"):
+        return "indexer"
+    if k.startswith("self_attn.") and k.endswith("_proj.weight"):
+        return "qsa"
+    if k.startswith("ple.") and k.endswith("_proj.weight"):
+        return "ple"
+    return None
+
+
+for _c in FINE:
+    globals().setdefault("_ONLY", {})[f"only_{_c}"] = _c
+
 VARIANTS = {
     "dense8_exp8_gr16": dict(dense="bf8", expert="bf8", gr="bf16", head="bf8"),
     "dense8_exp8_gr8": dict(dense="bf8", expert="bf8", gr="bf8", head="bf8"),
@@ -43,9 +71,15 @@ def quant_layer(W, v):
     out = {}
     for k, t in W.items():
         c = wclass(k)
+        if "only" in v:
+            c = "x" if fine_class(k) == v["only"] else None
+            v = dict(v, x=v["fmt"])
         if c is None or v[c] in ("bf16", "fp32"):
             out[k] = t
-        elif c == "expert":
+        elif str(v.get(c, "")).startswith("noise"):
+            g = torch.Generator().manual_seed(0)
+            out[k] = t * (1 + float(v[c][5:]) * torch.randn(t.shape, generator=g))
+        elif t.dim() == 3:
             out[k] = torch.stack([quant_linear_weight(t[e], v[c]) for e in range(t.shape[0])])
         else:
             out[k] = quant_linear_weight(t, v[c])
@@ -58,6 +92,16 @@ def kl_stats(ref_logits, logits):
     kl = (lp.exp() * (lp - lq)).sum(-1)
     top1 = (ref_logits.argmax(-1) == logits.argmax(-1)).float()
     return dict(kl_mean=kl.mean().item(), kl_p95=torch.quantile(kl, 0.95).item(), top1=top1.mean().item())
+
+
+for _n, _c in _ONLY.items():
+    VARIANTS[_n] = dict(only=_c, fmt="bf8", head="bf8" if _c == "head" else "fp32")
+
+
+VARIANTS["noise_shared_2e-3"] = dict(only="shared", fmt="noise2e-3", head="fp32")
+VARIANTS["noise_shared_2e-5"] = dict(only="shared", fmt="noise2e-5", head="fp32")
+VARIANTS["noise_shared_0"] = dict(only="shared", fmt="noise0", head="fp32")
+VARIANTS["same"] = dict(only="none", fmt="bf16", head="fp32")
 
 
 def main():
@@ -88,7 +132,7 @@ def main():
     ref = head.logits(streams["fp32"])
     for n in names[1:]:
         hw = head.lm_head
-        head.lm_head = quant_linear_weight(lm, VARIANTS[n]["head"])
+        head.lm_head = quant_linear_weight(lm, VARIANTS[n]["head"]) if VARIANTS[n]["head"] != "fp32" else lm
         lg = head.logits(streams[n])
         head.lm_head = hw
         res[n] = kl_stats(ref[16:], lg[16:])
