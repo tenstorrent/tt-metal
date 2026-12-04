@@ -98,6 +98,13 @@ def spans(prog, T, B, aiclk_mhz=1350.0):
     us = lambda t: (t - in_end) / aiclk_mhz  # noqa: E731
     print(f"SPAN B={B}: from in_proj end: GDN writers done {us(min(g_end)):.1f}..{us(max(g_end)):.1f} us, out_proj "
           f"done {us(out_end):.1f} us (GDN floor {floor_us(B)['dram_us']:.2f} us DRAM)", flush=True)  # fmt: skip
+    ph = []  # the first item's phases per GDN core (gdn.hpp builder-probe marks), min..max over the cores
+    for nm, risc, i in (("in", "br", 104), ("scat", "br", 105), ("st", "br", 106), ("W1", "tr", 108), ("W25", "tr", 109),
+                        ("W6", "tr", 110), ("wr", "nc", 112)):  # fmt: skip
+        v = [int(m[c][prog.mark_word(risc, i)]) for c in st.cores]
+        v = [us(t) for t in v if t and abs(t - in_end) < 1 << 28]
+        ph.append(f"{nm} {min(v):.1f}..{max(v):.1f}" if v else f"{nm} -")
+    print(f"PHASES B={B} (us from the in_proj end, first item, over GDN cores): {', '.join(ph)}", flush=True)
 
 
 def run(args):

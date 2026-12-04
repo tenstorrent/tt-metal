@@ -34,6 +34,25 @@
 #define GDN_STAMP_DM(i) (reinterpret_cast<volatile uint32_t*>(get_write_ptr(C::CB_TS)))[(i)] = GDN_CLK()
 #define GDN_STAMP_PK(i) \
     PACK(((reinterpret_cast<volatile uint32_t*>(get_local_cb_interface(C::CB_TS).fifo_wr_ptr << 4))[(i)] = GDN_CLK()))
+#elif defined(QMK_PROBE_ADDR)
+// builder probe: the first item's phases as qmk marks 104-106 (reader: input in, scatter, state issued), 108-110
+// (compute: W1, W2..W5, W6 done), 112 (writer: first row written)
+#define GDN_STAMP_DM(i)             \
+    {                               \
+        const uint32_t gi_ = (i);   \
+        if (gi_ >= 1 && gi_ <= 3) { \
+            qmk::mark(103 + gi_);   \
+        } else if (gi_ == 65) {     \
+            qmk::mark(112);         \
+        }                           \
+    }
+#define GDN_STAMP_PK(i)               \
+    {                                 \
+        const uint32_t gi_ = (i);     \
+        if (gi_ >= 33 && gi_ <= 35) { \
+            qmk::mark(75 + gi_);      \
+        }                             \
+    }
 #else
 #define GDN_STAMP_DM(i)
 #define GDN_STAMP_PK(i)
