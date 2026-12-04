@@ -220,6 +220,7 @@ class SparsePreviewAttention:
         self.sp = tuple(mesh_device.shape)[sp_axis]
         self.reuse = int(kv.get("reuse", "1"))  # a mask made at one call serves this many calls of the same key
         self.kv8 = kv.get("kv", "bf16") == "bf8"  # K / V (and the pooled ones) in bfloat8_b, q bf16
+        self.reuse_kv = kv.get("reusekv", "0") == "1"  # with reuse: the pooled K / V are reused with the mask
         self._geo: dict = {}
         self._masks: dict = {}  # key -> [mask, keep, calls since made]
         self.last_density = None
@@ -278,10 +279,14 @@ class SparsePreviewAttention:
         hifi = _hifi4(self.mesh_device)
         mm = lambda a, b, dt=ttnn.bfloat16: ttnn.matmul(a, b, dtype=dt, compute_kernel_config=hifi)  # noqa: E731
         cached = self._masks.get((key, rows)) if key is not None and self.reuse > 1 else None
+        pv_all = None
         if cached is not None and cached[2] < self.reuse:
             mask, keep = cached[0], cached[1]
             cached[2] += 1
-            pk_all = gather(mm(geo["avg"], k, k.dtype)) if self.pooled else None
+            if self.reuse_kv:  # pooled K / V of the call that made the mask, too
+                pk_all, pv_all = cached[3], cached[4]
+            else:
+                pk_all = gather(mm(geo["avg"], k, k.dtype)) if self.pooled else None
         else:
             pq, pk = mm(geo["avg"], q), mm(geo["avg"], k, k.dtype)  # [1, H, nb_pad, D]; pooled K / V in K's dtype
             pk_all = gather(pk)  # [1, H, sp * nb_pad, D]
@@ -291,11 +296,15 @@ class SparsePreviewAttention:
             thr = ttnn.subtract(ttnn.max(ttnn.add(s, geo["kbias"]), dim=-1, keepdim=True), self.tau / scale)
             keep = ttnn.ge(ttnn.add(s, geo["bias"]), thr)
             mask = ttnn.to_layout(ttnn.typecast(keep, ttnn.uint32), ttnn.ROW_MAJOR_LAYOUT)
+            if self.pooled:
+                pv_all = gather(mm(geo["avg"], v, v.dtype))
             if key is not None and self.reuse > 1:
-                self._masks[(key, rows)] = [mask, keep, 1]
+                self._masks[(key, rows)] = [mask, keep, 1, pk_all, pv_all]
         kw = {}
         if self.pooled:
-            kw = {"pooled_k": pk_all, "pooled_v": gather(mm(geo["avg"], v, v.dtype))}
+            if pv_all is None:
+                pv_all = gather(mm(geo["avg"], v, v.dtype))
+            kw = {"pooled_k": pk_all, "pooled_v": pv_all}
         ag_k = ccl_manager.get_ag_ping_pong_buffer(k.shape, 2, self.sp_axis, dtype=k.dtype)
         ag_v = ccl_manager.get_ag_ping_pong_buffer(v.shape, 2, self.sp_axis, dtype=v.dtype)
         grid = self.mesh_device.compute_with_storage_grid_size()
