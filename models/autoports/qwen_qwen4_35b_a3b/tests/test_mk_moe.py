@@ -150,7 +150,7 @@ def compare(dev: dict, ref: dict) -> dict:
 # ---------------------------------------------------------------------------------------------------------------------
 # device
 # ---------------------------------------------------------------------------------------------------------------------
-def build(mesh, mw, B, *, ids_stored=None, wdtype="bf8", probe=True, n_router=8):
+def build(mesh, mw, B, *, ids_stored=None, wdtype="bf8", probe=True, n_router=None):
     import ttnn
     from models.autoports.qwen_qwen4_35b_a3b.tests.test_mk_matvec import x_tensor
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import MkBuilder
@@ -170,7 +170,7 @@ def build(mesh, mw, B, *, ids_stored=None, wdtype="bf8", probe=True, n_router=8)
         ArOut([SINK], res, sem_key="moe_res"),
         ids_stored=ids_stored,
         xp_wdtype=wdtype,
-        router_cores=ROUTER_CORES[:n_router],
+        router_cores=ROUTER_CORES[:n_router] if n_router else None,
     )
     sink = b.add(FarSink("sink", m.ar, SINK))
     prog = b.build()
@@ -235,7 +235,7 @@ def gold(layer):
     return d.get("decode", d)
 
 
-def run(mesh, layer, batches, *, wdtype, mhz, iters, n_router=8):
+def run(mesh, layer, batches, *, wdtype, mhz, iters, n_router=None):
     import ttnn
     from models.autoports.qwen_qwen4_35b_a3b.reference.weights import Checkpoint
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.moe_stage import MoeWeights
@@ -295,7 +295,7 @@ def run(mesh, layer, batches, *, wdtype, mhz, iters, n_router=8):
         rb = m.router.dram_bytes
         nu = statistics.median(p["n_union"] for p in per)
         xb = nu * 96 * 8 * tb
-        summary = dict(layer=layer, B=B, wdtype=wdtype, n_router=n_router, parts=m.select.P, router_bytes=rb, router_floor_us=rb / 512e3,
+        summary = dict(layer=layer, B=B, wdtype=wdtype, n_router=len(m.cores), parts=m.select.P, router_bytes=rb, router_floor_us=rb / 512e3,
                        xp_bytes_median=xb, xp_floor_us=xb / 512e3,
                        us={k: statistics.median(p["us"][k] for p in per) for k in per[0]["us"]},
                        xp_stream_gbps=statistics.median(p["n_union"] * 96 * 8 * tb / p["us"]["stream"] / 1e3
@@ -320,7 +320,9 @@ def main():
     ap.add_argument("--iters", type=int, default=3)
     ap.add_argument("--mhz", type=float, default=1350.0)
     ap.add_argument("--json", default=None)
-    ap.add_argument("--n-router", type=int, default=8, help="router cores (2 workers each)")
+    ap.add_argument(
+        "--n-router", type=int, default=None, help="router cores (2 workers each; default 8 / 16 for B > 8)"
+    )
     a = ap.parse_args()
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh, open_mesh
 

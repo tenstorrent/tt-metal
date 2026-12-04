@@ -257,13 +257,15 @@ class Moe:
 
 
 def add_moe(b: MkBuilder, mw: MoeWeights, xfeed: XFeed, ar_out: ArOut, *, name: str = "moe",
-            router_cores=DEFAULT_ROUTER_CORES, n_router: int | None = None, xp_wdtype: str = "bf8",
+            router_cores=None, n_router: int | None = None, xp_wdtype: str = "bf8",
             router_wdtype: str = "bf16", router_fidelity: str = "hifi4", ids_stored=None, sched: str = "auto",
             parts: int | None = None,
             **xp_kw) -> Moe:  # fmt: skip
     """router matvec -> selection -> top-k feed -> experts (+ shared) -> all-reduce into ar_out"""
     m = Moe()
     B, tr = b.batch, b.tr
+    if router_cores is None:  # 8 cores (16 workers) up to B = 8, else 16 (32 workers: one row each at B = 32)
+        router_cores = DEFAULT_ROUTER_CORES if B <= 8 else ROUTER_CORES
     R = n_router or len(router_cores)
     cores = [tuple(c) for c in router_cores[:R]]
     workers = [(c, r) for c in cores for r in ("nc", "br")]
