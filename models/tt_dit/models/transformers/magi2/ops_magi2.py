@@ -330,7 +330,7 @@ class RefinerWindowLayout:
 
     def __init__(self, geometry: RefinerWindowGeometry, sp: int, blocks_per_shard: int | None = None,
                  block: int = SPARSE_BLOCK, spread_tail: bool = False, spread_parts: int = 1,
-                 side: bool = False):  # fmt: skip
+                 side: bool = False, balance_shards: bool = False):  # fmt: skip
         """`block`: tokens per sparse block (the op's block_size and Q chunk; a45: 128 = one block per window).
         `spread_parts` (a51): with spread_tail, the shard is seen as that many equal parts (the row-split layout's TP
         quarters) and text block i goes to part i % parts at the same offset in every part (`tail_local`: the text
@@ -395,6 +395,9 @@ class RefinerWindowLayout:
                 perm = torch.arange(sp * self.bps)
                 perm[lo:hi] = torch.tensor([next(ti) if p in targets else next(others) for p in range(lo, hi)])
                 start, count, window_of_block = start[perm], count[perm], window_of_block[perm]
+        self.balance_shards = bool(balance_shards) and sp > 1
+        if self.balance_shards:
+            start, count, window_of_block = self._balance_shards(g, sp, start, count, window_of_block)
         self.block_count = count
 
         # Row r (global, shard-major) -> refiner token index, -1 for pad rows.
@@ -450,6 +453,51 @@ class RefinerWindowLayout:
                 self.mask[s, 0, self.bps + j] = own
         self.counts = torch.zeros(1, 1, 1, sp * self.nb_pad, dtype=torch.int32)
         self.counts[0, 0, 0, col_of_block] = count.to(torch.int32)
+
+    def _balance_shards(self, g, sp: int, start, count, window_of_block):
+        """a66 "sbal": the sequence shards hold the windows of one T slice each, and a window's attention work is its
+        neighbour count (radius 2 over 8 T slices: 3 slices at the ends, 5 inside), so the end shards do ~60 % of an
+        inner shard's work and every layer waits for the busiest one. Swap runs of one window row (consecutive video
+        blocks, the same count both ways: rows per shard unchanged) from the busiest shard with the lightest one's
+        lightest rows while that lowers the larger of the two; text and pad blocks stay. A reordering of rows: the
+        same attention."""
+        bps = self.bps
+        nwin = g.n_windows
+        wwork = torch.tensor([float(len(g.neighbours(w))) for w in range(nwin)])
+        bw = torch.where(window_of_block >= 0, wwork[window_of_block.clamp(min=0)], torch.zeros(1))
+        run = int(g.grid[2])  # one row of windows (blocks; one block per window at block 128)
+        n_runs = bps // run
+        moved = torch.zeros(sp, n_runs, dtype=torch.bool)
+
+        def runs_of(s):  # (local run index, work) of the shard's all-video, unmoved runs
+            out = []
+            for r in range(n_runs):
+                a = s * bps + r * run
+                if not moved[s, r] and bool((window_of_block[a : a + run] >= 0).all()):
+                    out.append((r, float(bw[a : a + run].sum())))
+            return out
+
+        for _ in range(sp * n_runs):
+            W = bw.view(sp, bps).sum(1)
+            hi, lo = int(W.argmax()), int(W.argmin())
+            gap = float(W[hi] - W[lo])
+            rh, rl = runs_of(hi), runs_of(lo)
+            if not rh or not rl or gap <= 0:
+                break
+            ah = max(rh, key=lambda t: t[1])
+            al = min(rl, key=lambda t: t[1])
+            delta = ah[1] - al[1]
+            if delta <= 0 or delta >= gap:
+                break
+            a, b = hi * bps + ah[0] * run, lo * bps + al[0] * run
+            for t in (start, count, window_of_block, bw):
+                tmp = t[a : a + run].clone()
+                t[a : a + run] = t[b : b + run]
+                t[b : b + run] = tmp
+            moved[hi, ah[0]] = moved[lo, al[0]] = True
+        W = bw.view(sp, bps).sum(1)
+        self.shard_work = [round(float(w) / float(W.mean()), 3) for w in W]
+        return start, count, window_of_block
 
     def to_rows(self, x: torch.Tensor) -> torch.Tensor:
         """[H, S, D] in refiner token order -> [sp, H, rows_per_shard, D] device rows (zeros at pad rows)."""

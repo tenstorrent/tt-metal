@@ -1469,6 +1469,7 @@ def _refiner_switch(cfg: str, model=None) -> None:
     rm.RF["swfuse"] = "swfuse" in toks  # a66: up/gate linear + swiglu7 in one minimal_matmul
     rm.RF["srem"] = "srem" in toks  # a66: cross-device load balancing with side queries
     rm.RF["bal"] = "bal" in toks  # a66: load balancing with the balance scratch in L1 (on at full size)
+    rm.RF["sbal"] = "sbal" in toks  # a66: window rows swapped between shards for equal attention work
     from models.tt_dit.models.transformers.magi2 import ops_magi2 as om
 
     om.GATHER_BUFFERS["own"] = "sharedbuf" not in toks
@@ -1591,8 +1592,9 @@ def test_refiner_ab(mesh_device):
         # a51: the block size and the text spread fix the row layout: new sequences
         want_parts = pipe.layout.tp if (rm_.RF["spread"] and rm_.RF.get("mmsplit")) else 1
         if (seqs[0].rows.block, seqs[0].rows.spread_tail, seqs[0].rows.spread_parts,
-                getattr(seqs[0].rows, "side", False)) != (
-                rm_.RF["bs"], rm_.RF["spread"], want_parts, bool(rm_.RF.get("side"))):  # fmt: skip
+                getattr(seqs[0].rows, "side", False), getattr(seqs[0].rows, "balance_shards", False)) != (
+                rm_.RF["bs"], rm_.RF["spread"], want_parts, bool(rm_.RF.get("side")),
+                bool(rm_.RF.get("sbal"))):  # fmt: skip
             seqs = [model.sequence(thw, n) for n in TEXT_TOKENS]
             rows = [model.prepare_text(s, x) for s, x in zip(seqs, texts)]
         beat.update(t=time.time(), what=f"{cfg} switch")
@@ -1703,7 +1705,9 @@ def test_refiner_attn_bench(mesh_device):
         side_on = var.get("side") == "1"
         rows = RefinerWindowLayout(g, lay.sp, blocks_per_shard=bm * math.ceil(natural / bm), block=bs,
                                    spread_tail=var.get("sp") == "1", spread_parts=int(var.get("spp", 1)),
-                                   side=side_on)  # fmt: skip
+                                   side=side_on, balance_shards=var.get("sbal") == "1")  # fmt: skip
+        if getattr(rows, "shard_work", None):
+            logger.info(f"ATTN BENCH sbal shard work (relative): {rows.shard_work}")
         kc = int(var.get("kc", 0)) or max(SPARSE_BLOCK, math.ceil(rows.rows_per_shard / 64 / 64) * 64)
         qbp = int(var["qbp"]) if "qbp" in var else None
         tag = ",".join(f"{a}={b}" for a, b in var.items())

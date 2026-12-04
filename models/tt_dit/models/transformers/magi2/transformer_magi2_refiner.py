@@ -141,6 +141,10 @@ RF["srem"] = os.environ.get("MAGI2_RF_SREM", "0") == "1"
 # a66 "bal": sparse_ring_sdpa's load balancing at all at full size (it was off: 513 Q blocks per head overflow the
 # balance kernel's local-memory scratch; TT_SPARSE_RING_BALANCE_L1 puts it in L1). Opt-in until measured.
 RF["bal"] = os.environ.get("MAGI2_RF_BAL", "0") == "1"
+# a66 "sbal": window rows swapped between sequence shards so each shard has the same attention work
+# (RefinerWindowLayout._balance_shards; a reordering of rows). Fixed when a RefinerSequence is made. Opt-in until
+# measured.
+RF["sbal"] = os.environ.get("MAGI2_RF_SBAL", "0") == "1"
 
 
 def _set_chains() -> None:
@@ -453,7 +457,8 @@ class RefinerSequence:
         self.rows = RefinerWindowLayout(g, layout.sp, blocks_per_shard=8 * math.ceil(natural / 8), block=bs,
                                         spread_tail=RF["spread"],
                                         spread_parts=layout.tp if RF.get("mmsplit") else 1,
-                                        side=RF.get("side", False))  # fmt: skip
+                                        side=RF.get("side", False),
+                                        balance_shards=RF.get("sbal", False))  # fmt: skip
         self.n_video, self.n = g.n_video, g.n_tokens
         self.video_order = g.video_order()  # refiner token i (< n_video) -> raster (t, h, w) video index
         tor = self.rows.token_of_row
