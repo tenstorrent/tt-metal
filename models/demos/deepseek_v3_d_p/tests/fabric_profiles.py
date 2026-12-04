@@ -24,8 +24,13 @@ from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import (
 
 def moe_fabric_payload(model_config):
     """The payload for a mesh running TtMoe: room for the routed expert / combine overlap on Blackhole, the
-    model's own FABRIC_PAYLOAD_SIZE everywhere else. See init_helpers.moe_fabric_payload_size."""
-    return moe_fabric_payload_size(model_config)
+    model's own FABRIC_PAYLOAD_SIZE everywhere else (init_helpers.moe_fabric_payload_size) - or, for a model whose MoE
+    block splits its rows (GLM-5.3), the split row's payload the runner opens with (moe_impl.moe_block_fabric_payload_size).
+    """
+    from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload_size, moe_block_split_rows
+
+    payload = moe_fabric_payload_size(model_config)
+    return moe_block_fabric_payload_size(model_config, payload) if moe_block_split_rows(model_config) else payload
 
 
 # Each model opens the fabric at its production packet size; other variants at the arch maximum.
