@@ -14,6 +14,10 @@
 inline void dbg_read_dest_acc_row(int row_addr, uint32_t* rd_data) {
     ckernel::dbg_get_array_row(ckernel::dbg_array_id::DEST, row_addr, rd_data);
 }
+// tt-llk's harness includes this header without device_print.h when printing is off.
+#ifndef DEVICE_PRINT_FORCE_NOINLINE
+#define DEVICE_PRINT_FORCE_NOINLINE
+#endif
 #endif
 #include "tensix_types.h"
 
@@ -48,8 +52,9 @@ inline void dprint_array_with_data_type(uint32_t data_format, uint32_t* data) {
 }
 
 #ifndef ARCH_QUASAR  // references Bfp*/Lf8/UInt32 formats absent from the Quasar DataFormat enum
-// Dprints data format as string given an uint
-inline void dprint_data_format(uint8_t data_format) {
+// Dprints data format as string given an uint. The dprint_tensix*.h dumpers are DEVICE_PRINT_FORCE_NOINLINE: one copy
+// per kernel instead of one per caller.
+DEVICE_PRINT_FORCE_NOINLINE inline void dprint_data_format(uint8_t data_format) {
     switch (data_format) {
         case (uint8_t)DataFormat::Float32: DPRINT("Float32"); break;
         case (uint8_t)DataFormat::Float16: DPRINT("Float16"); break;
@@ -324,9 +329,18 @@ inline void dprint_tensix_dest_row(DataFormat data_format, uint32_t row) {
 // that rendezvous, so keeping pack off DEST is the caller's responsibility, and the acquire-to-commit
 // window is what provides it: math owns DEST there and pack is still waiting on it. Called outside
 // that window, this races an in-flight pack.
+// With unpack-to-dest there is no rendezvous: math's tile_regs_acquire waits for unpack's tile_regs_commit, so math
+// would never reach its half. Math instead waits on the RISC until unpack has posted the section (UNPACK_MATH), which
+// unpack does only after its DEST writes have drained.
 inline void dprint_tensix_dest_reg(DataFormat data_format, int tile_id = 0) {
-    UNPACK(ckernel::dbg_thread_halt<ckernel::UnpackThreadId>());
-    MATH(ckernel::dbg_thread_halt<ckernel::MathThreadId>());
+    if constexpr (UnpackToDestEn) {
+        // The sync retires the previous section's UNPACK_MATH get, so a nonzero count is this section's post.
+        MATH(ckernel::tensix_sync());
+        MATH(_llk_sync_spin_until_posted_(semaphore::UNPACK_MATH));
+    } else {
+        UNPACK(ckernel::dbg_thread_halt<ckernel::ThreadId::UnpackThreadId>());
+        MATH(ckernel::dbg_thread_halt<ckernel::ThreadId::MathThreadId>());
+    }
     MATH({
         // Reading DEST at the wrong element width yields plausible-looking garbage rather than an
         // obvious failure, so refuse formats this path has not been validated against. Note the
@@ -355,7 +369,7 @@ inline void dprint_tensix_dest_reg(DataFormat data_format, int tile_id = 0) {
         } else {
             // Program Math's section for MMIO DEST reads. configure_dest_access issues RMWCIB config writes,
             // so wait for the config unit before the first read.
-            ckernel::configure_dest_access<ckernel::MathThreadId>(read_format, /*enable_swizzle=*/true);
+            ckernel::configure_dest_access<ckernel::ThreadId::MathThreadId>(read_format, /*enable_swizzle=*/true);
             ckernel::wait_cfg_idle();
 
             DPRINT("Tile ID = {}\n", tile_id);
@@ -364,7 +378,9 @@ inline void dprint_tensix_dest_reg(DataFormat data_format, int tile_id = 0) {
             }
         }
     })
-    MATH(ckernel::dbg_thread_unhalt<ckernel::MathThreadId>());
+    if constexpr (!UnpackToDestEn) {
+        MATH(ckernel::dbg_thread_unhalt<ckernel::ThreadId::MathThreadId>());
+    }
 }
 #else
 // Print the contents of tile with index tile_id within the destination register
