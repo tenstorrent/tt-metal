@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "ttnn/operations/data_movement/indexed_fill/device/indexed_fill_device_operation.hpp"
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include "ttnn/device_operation.hpp"
 #include "ttnn/operations/data_movement/indexed_fill/device/indexed_fill_program_factory.hpp"
 #include "ttnn/operations/data_movement/indexed_fill/device/indexed_fill_utils.hpp"
@@ -44,6 +44,12 @@ void IndexedFillDeviceOperation::validate_on_program_cache_miss(
         "indexed_fill: input_a layout must be ROW_MAJOR or TILE, got {}",
         input_tensor_a.layout());
     TT_FATAL(input_tensor_b.layout() == input_tensor_a.layout(), "Inputs must be same layout");
+    // The kernels copy input_b's pages into the output as they are, so its dtype must be input_a's.
+    TT_FATAL(
+        input_tensor_b.dtype() == input_tensor_a.dtype(),
+        "indexed_fill: input_a and input_b must have the same dtype, got {} and {}",
+        input_tensor_a.dtype(),
+        input_tensor_b.dtype());
 
     // Rank-4 is required: compute_geometry and the shard-local kernel use hardcoded
     // padded_shape()[1] / [2] indexing that assumes [B, H, W, D] layout.
@@ -99,12 +105,19 @@ void IndexedFillDeviceOperation::validate_on_program_cache_miss(
             static_cast<uint32_t>(input_tensor_b_shape[args.dim]),
             batch_ids.padded_shape()[-1]);
     }
+    // The reader stages only the first row of batch_id, so any rows after it would be ignored.
+    TT_FATAL(
+        batch_ids.logical_volume() == batch_ids.logical_shape()[-1],
+        "indexed_fill: batch_id must hold its indices in its last dim, with every other dim of size 1; got shape {}",
+        batch_ids.logical_shape());
     TT_FATAL(batch_ids.layout() == Layout::ROW_MAJOR, "Batch IDs must be ROW MAJOR");
     TT_FATAL(
         batch_ids.dtype() == DataType::UINT32 || batch_ids.dtype() == DataType::INT32,
         "indexed_fill: batch_id must be UINT32 or INT32, got {}",
         batch_ids.dtype());
     TT_FATAL(input_tensor_a.storage_type() == StorageType::DEVICE, "Operands to Index Fill need to be on device!");
+    TT_FATAL(input_tensor_b.storage_type() == StorageType::DEVICE, "indexed_fill: input_b must be on device!");
+    TT_FATAL(batch_ids.storage_type() == StorageType::DEVICE, "indexed_fill: batch_id must be on device!");
     TT_FATAL(input_tensor_a.is_allocated(), "Operands to Index Fill need to be allocated in buffers on device!");
 
     auto require_interleaved_if_not_sharded = [](bool is_sharded, TensorMemoryLayout layout, const char* name) {
@@ -203,6 +216,9 @@ IndexedFillDeviceOperation::tensor_return_value_t indexed_fill(
     const Tensor& input_tensor_b,
     const tt::tt_metal::MemoryConfig& output_mem_config,
     int64_t dim) {
+    // get_indexed_fill_worker_grid dereferences input_tensor_a.device(), which is null for a host
+    // tensor, and it runs before launch() calls validate_on_program_cache_miss.
+    TT_FATAL(input_tensor_a.storage_type() == StorageType::DEVICE, "indexed_fill: input_a must be on device!");
     auto worker_grid = ttnn::operations::data_movement::indexed_fill::get_indexed_fill_worker_grid(
         input_tensor_a, input_tensor_b, batch_id, std::optional<tt::tt_metal::MemoryConfig>(output_mem_config));
 

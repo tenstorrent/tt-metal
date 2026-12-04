@@ -20,8 +20,11 @@
 namespace tt::tt_fabric {
 
 // Reuse the capture data structure for import overrides so export and import are consistent.
-using ChannelTrimmingOverrides =
-    FabricDatapathUsageL1Results<true, builder_config::MAX_NUM_VCS, builder_config::num_max_sender_channels>;
+// Sized by the routers' MAX_NUM_SENDER_CHANNELS without a forwarding VC2 (trimming isn't supported with one).
+using ChannelTrimmingOverrides = FabricDatapathUsageL1Results<
+    true,
+    builder_config::MAX_NUM_VCS,
+    builder_config::num_max_sender_channels_without_vc2_forwarding>;
 static_assert(
     builder_config::num_max_sender_channels <= sizeof(uint16_t) * 8,
     "Channel trimming sender masks must cover every flattened sender channel");
