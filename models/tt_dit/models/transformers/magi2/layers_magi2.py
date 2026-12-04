@@ -1159,9 +1159,21 @@ def head_gate_expand(heads: int, head_dim: int, layout: MeshLayout) -> ttnn.Tens
     return layout.replicated(e.view(1, 1, heads, heads * head_dim), dtype=ttnn.bfloat16)
 
 
-def sdpa_setup(mesh_device, *, q_chunk: int, k_chunk: int, reserve: str, worker=None):
+# a59: ring SDPA also on the reserved row's cores the ring all-gather leaves free (2 per link from the row's start):
+# 12 x 9 + 8 = 116 workers instead of 108 on a 12 x 10 grid (MAGI2_SDPA_EXTRA=1; program_config.sub_core_grids).
+SDPA_CCL_CORES = 4  # 2 links x 2 directions (CCLManager num_links 2)
+
+
+def sdpa_extra_cores(grid, ccl_cores: int = SDPA_CCL_CORES) -> int:
+    """Number of extra ring SDPA worker cores on the reserved row ("row" reserve, full width)."""
+    return max(grid.x - ccl_cores, 0)
+
+
+def sdpa_setup(mesh_device, *, q_chunk: int, k_chunk: int, reserve: str, worker=None, extra: bool = False,
+               ccl_cores: int = SDPA_CCL_CORES):  # fmt: skip
     """SDPA program config with one row ("row") or column ("column") of cores left for the ring's collectives, as the
-    stage 1b op tests ran them (HiFi2, fp32_dest_acc off: streaming compute)."""
+    stage 1b op tests ran them (HiFi2, fp32_dest_acc off: streaming compute). extra (row reserve, full width): the
+    reserved row's cores past the all-gather's also run SDPA (sub_core_grids)."""
     grid = mesh_device.compute_with_storage_grid_size()
     if reserve == "row":
         worker, offset = worker or (grid.x, grid.y - 1), (0, grid.y - 1)
@@ -1173,13 +1185,19 @@ def sdpa_setup(mesh_device, *, q_chunk: int, k_chunk: int, reserve: str, worker=
         k_chunk_size=k_chunk,
         exp_approx_mode=False,
     )
+    if extra:
+        assert reserve == "row" and worker == (grid.x, grid.y - 1), "extra SDPA cores need the full-width row reserve"
+        program_config.sub_core_grids = ttnn.CoreRangeSet(
+            {ttnn.CoreRange(ttnn.CoreCoord(ccl_cores, grid.y - 1), ttnn.CoreCoord(grid.x - 1, grid.y - 1))}
+        )
     compute = ttnn.init_device_compute_kernel_config(
         mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=False
     )
     return program_config, compute, offset
 
 
-def sdpa_auto_chunks(rows: int, heads: int, grid_x: int, grid_y: int, k_chunk: int = 512) -> tuple[int, int | None]:
+def sdpa_auto_chunks(rows: int, heads: int, grid_x: int, grid_y: int, k_chunk: int = 512,
+                     extra: int = 0) -> tuple[int, int | None]:  # fmt: skip
     """Ring SDPA Q chunk (rows) and worker grid width (None: full width) for `rows` local Q rows and `heads` local
     heads on a grid_x x grid_y worker grid (a34, measured at 160 W, 4x8 Galaxy). Cost: the busiest core's work,
     (Q chunks per core) x (chunk tiles + 1/3), full width; or, with one head per grid row (the worker grid as wide as
@@ -1188,15 +1206,16 @@ def sdpa_auto_chunks(rows: int, heads: int, grid_x: int, grid_y: int, k_chunk: i
     Q chunks up to 8 tiles with 512-row K chunks (12 / 13 tiles do not fit L1), 14 with smaller K chunks.
     Test size (29 tiles), k 512: 96 rows, 10 wide: 340 vs 381 us (128 / 256, full width).
     Full size (226 tiles), k 512: 224 rows, 2 chunks per core: 7.54 vs 9.63 ms.
-    K chunk 512 rather than 256: also closer to the fp32 reference at full size (sink test PCC 0.99988 vs 0.99975)."""
+    K chunk 512 rather than 256: also closer to the fp32 reference at full size (sink test PCC 0.99988 vs 0.99975).
+    extra: worker cores past the grid (sdpa_setup extra, full width only)."""
     max_q_tiles = 8 if k_chunk >= 512 else 14
     t = math.ceil(rows / TILE)
-    cores = grid_x * grid_y
+    cores = grid_x * grid_y + extra
     options = []
     for qt in range(1, max_q_tiles + 1):
         per_head = math.ceil(t / qt)
         options.append((math.ceil(heads * per_head / cores) * (qt + 1 / 3), -qt, None))
-        if qt >= 2 and per_head <= grid_x and heads <= grid_y:
+        if not extra and qt >= 2 and per_head <= grid_x and heads <= grid_y:
             options.append((qt + 1 / 3 - 1, -qt, per_head))
     _, neg_qt, width = min(options, key=lambda o: (o[0], o[1]))
     return -neg_qt * TILE, width

@@ -63,12 +63,19 @@ def test_ring_sdpa_variants(mesh_device):
     g = mesh_device.compute_with_storage_grid_size()
     reps = int(os.environ.get("A59_REPS", "10"))
     rows = torch.randperm(tokens, generator=gen)[:1024].sort().values
-    k_chunk = int(os.environ.get("A59_K", "512"))
-    qa, wa = sdpa_auto_chunks(padded // sp, heads // tp, g.x, g.y - 1, k_chunk)
-    qa = int(os.environ.get("A59_Q", qa))
-    pc, compute, off = sdpa_setup(mesh_device, q_chunk=qa, k_chunk=k_chunk, reserve="row",
-                                  worker=(wa, g.y - 1) if wa else None)  # fmt: skip
-    logger.info(f"a59 ring SDPA: tokens {tokens}, grid {g.x}x{g.y}, q {qa} k {k_chunk} w {wa}, reps {reps}")
+    def make_config():
+        """The model's auto config; per variant A59_EXTRA=1 (extra CCL-row cores), A59_Q / A59_K overrides."""
+        k_chunk = int(os.environ.get("A59_K", "512"))
+        extra = (g.x - 2 * NUM_LINKS) if os.environ.get("A59_EXTRA", "0") == "1" else 0
+        qa, wa = sdpa_auto_chunks(padded // sp, heads // tp, g.x, g.y - 1, k_chunk, extra=extra)
+        qa = int(os.environ.get("A59_Q", qa))
+        pc, compute, off = sdpa_setup(mesh_device, q_chunk=qa, k_chunk=k_chunk, reserve="row",
+                                      worker=(wa, g.y - 1) if wa else None, extra=bool(extra),
+                                      ccl_cores=2 * NUM_LINKS)  # fmt: skip
+        return pc, compute, off, f"q{qa} k{k_chunk} w{wa} extra{extra}"
+
+    pc, compute, off, desc = make_config()
+    logger.info(f"a59 ring SDPA: tokens {tokens}, grid {g.x}x{g.y}, {desc}, reps {reps}")
 
     def call():
         return ops.ring_attention_with_sink(q, k, v, sink, ccl_manager=ccl, sp_axis=SP_AXIS, logical_n=tokens,
@@ -91,6 +98,7 @@ def test_ring_sdpa_variants(mesh_device):
         old = {key: os.environ.get(key) for key in env}
         os.environ.update(env)
         mesh_device.clear_program_cache()
+        pc, compute, off, desc = make_config()
         try:
             y = call()
             ttnn.synchronize_device(mesh_device)
@@ -103,7 +111,7 @@ def test_ring_sdpa_variants(mesh_device):
                 times.append((time.perf_counter() - t0) * 1000)
             out = tensor.to_torch(y, mesh_axes=axes).float()[:, :heads, rows]
             ttnn.deallocate(y)
-            entry = {"ms_mean": round(sum(times) / len(times), 3), "ms_min": round(min(times), 3)}
+            entry = {"config": desc, "ms_mean": round(sum(times) / len(times), 3), "ms_min": round(min(times), 3)}
             if first is None:
                 first = out
             else:
