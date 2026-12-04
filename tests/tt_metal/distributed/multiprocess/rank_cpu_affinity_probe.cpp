@@ -47,6 +47,7 @@ int main() {
     CPU_ZERO(&ran_on);
     bool threads_inherit = true;
     std::vector<std::thread> threads;
+    threads.reserve(kThreads);
     for (int i = 0; i < kThreads; ++i) {
         threads.emplace_back([&] {
             cpu_set_t allowed;
