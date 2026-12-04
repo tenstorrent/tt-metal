@@ -180,7 +180,8 @@ def _run_matmul_test(
     loop_factor=1,
 ):
     """Run matmul_test.cpp functionally, or for perf when ``is_perf`` is true.
-    Perf (``LOOP_FACTOR > 1``) uses the PERF_ADDRESS ring, so stimuli stop at PERF_RING_TILES.
+    Perf (``LOOP_FACTOR > 1``) reads real buffers while the K walk fits PERF_RING_TILES (A) and 3 * PERF_RING_TILES (B),
+    otherwise the PERF_ADDRESS ring, so stimuli stop at PERF_RING_TILES.
     """
     input_A_dimensions = [rt_dim * TILE_DIM, kt_dim * TILE_DIM]
     input_B_dimensions = [kt_dim * TILE_DIM, ct_dim * TILE_DIM]
@@ -189,6 +190,12 @@ def _run_matmul_test(
     if is_perf:
         if perf_report is None:
             raise ValueError("perf_report must be provided when is_perf=True")
+        # A block whose A and B tiles fit the ring areas gets real buffers (as the kernel's use_real); a larger one
+        # restarts at tile 0 of the ring.
+        perf_real = (
+            matmul_dims.rt_dim * matmul_dims.kt_dim <= PERF_RING_TILES
+            and matmul_dims.kt_dim * matmul_dims.ct_dim <= 3 * PERF_RING_TILES
+        )
         ring_tiles = min(
             matmul_dims.rt_dim * matmul_dims.ct_dim * matmul_dims.kt_dim,
             PERF_RING_TILES,
@@ -208,8 +215,16 @@ def _run_matmul_test(
                     None,
                     formats.input_format,
                     formats.output_format,
-                    tile_count_A=ring_tiles,
-                    tile_count_B=ring_tiles,
+                    tile_count_A=(
+                        max(matmul_dims.rt_dim * matmul_dims.kt_dim, ring_tiles)
+                        if perf_real
+                        else ring_tiles
+                    ),
+                    tile_count_B=(
+                        max(matmul_dims.kt_dim * matmul_dims.ct_dim, ring_tiles)
+                        if perf_real
+                        else ring_tiles
+                    ),
                     tile_count_res=matmul_dims.output_tile_cnt,
                 ),
                 loop_factor,

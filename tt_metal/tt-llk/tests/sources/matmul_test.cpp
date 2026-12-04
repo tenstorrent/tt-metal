@@ -25,10 +25,12 @@ std::uint32_t math_sync_tile_dst_index = 0;
 #include "llk_unpack_AB_matmul.h"
 #include "llk_unpack_common.h"
 
+// Out of line on purpose: inlined into run_kernel, the ring paths change its register allocation and slow the real-buffer
+// loop below by 1-2% on short blocks (every point of the perf gate that regressed that way is back within noise).
 // ANY_PARTIAL_FACE=false passes literal false so the compiler drops the partial-face paths of _llk_unpack_AB_matmul_;
 // runtime flags there cost about 10 cycles per K step on short blocks.
 template <bool ANY_PARTIAL_FACE, bool PERF_RING>
-inline void unpack_tile_loop(
+__attribute__((noinline)) void unpack_tile_loop(
     std::uint32_t loop_factor,
     int num_blocks,
     std::uint32_t addr_a,
@@ -136,10 +138,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
             const bool perf_ring       = LOOP_FACTOR > 1;
             // Short K walks the ring like the real buffers (j, j * ct_dim); only a block that would leave the ring
             // areas restarts every K step at tile 0 (fixed address costs ~2% on short blocks).
-            const bool tile0_ring      = perf_ring && !(RT_DIM * KT_DIM <= 4 * PERF_RING_TILES && KT_DIM * CT_DIM <= 3 * PERF_RING_TILES);
-            const std::uint32_t addr_a = perf_ring ? PERF_ADDRESS(PERF_INPUT_A, 0) : L1_ADDRESS(buffer_A[0]);
-            const std::uint32_t addr_b = perf_ring ? PERF_ADDRESS(PERF_INPUT_B, 0) : L1_ADDRESS(buffer_B[0]);
-            if (perf_ring)
+            // A block whose K walk stays inside the perf stimuli (test_matmul.py allocates them: RT * KT <= PERF_RING_TILES A
+            // tiles, KT * CT <= 3 * PERF_RING_TILES B tiles) reads the real buffers, as the baseline does.
+            const std::uint32_t ring_tiles = std::min<std::uint32_t>(RT_DIM * CT_DIM * KT_DIM, PERF_RING_TILES);
+            const std::uint32_t stim_a     = RT_DIM * KT_DIM <= PERF_RING_TILES ? std::max<std::uint32_t>(RT_DIM * KT_DIM, ring_tiles) : ring_tiles;
+            const std::uint32_t stim_b     = KT_DIM * CT_DIM <= 3 * PERF_RING_TILES ? std::max<std::uint32_t>(KT_DIM * CT_DIM, ring_tiles) : ring_tiles;
+            const bool use_real            = !perf_ring || (RT_DIM * KT_DIM <= stim_a && KT_DIM * CT_DIM <= stim_b);
+            const bool tile0_ring          = !use_real && !(RT_DIM * KT_DIM <= 4 * PERF_RING_TILES && KT_DIM * CT_DIM <= 3 * PERF_RING_TILES);
+            const std::uint32_t addr_a     = use_real ? L1_ADDRESS(buffer_A[0]) : PERF_ADDRESS(PERF_INPUT_A, 0);
+            const std::uint32_t addr_b     = use_real ? L1_ADDRESS(buffer_B[0]) : PERF_ADDRESS(PERF_INPUT_B, 0);
+            if (!use_real)
             {
                 LLK_ASSERT((RT_DIM - 1) * KT_DIM < 4 * PERF_RING_TILES && CT_DIM - 1 < 3 * PERF_RING_TILES, "unpack walk leaves the PERF_ADDRESS ring area");
             }
@@ -148,8 +156,31 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 LLK_ASSERT(is_valid_L1_address(L1_ADDRESS(buffer_A[RT_DIM * KT_DIM - 1])), "unpack A real-buffer top address is outside L1");
                 LLK_ASSERT(is_valid_L1_address(L1_ADDRESS(buffer_B[KT_DIM * CT_DIM - 1])), "unpack B real-buffer top address is outside L1");
             }
-            // perf_ring, PARTIAL_FACE_* select literal-argument loops: runtime selects cost cycles per K step.
-            if (PARTIAL_FACE_A || PARTIAL_FACE_B)
+            if (use_real)
+            {
+                for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
+                {
+                    for (int block = 0; block < NUM_BLOCKS; ++block)
+                    {
+                        for (std::uint32_t j = 0; j < KT_DIM; j++)
+                        {
+                            _llk_unpack_AB_matmul_<>(
+                                L1_ADDRESS(buffer_A[0]),
+                                L1_ADDRESS(buffer_B[0]),
+                                j,
+                                j * CT_DIM,
+                                TILE_SIZE_UNPACK_B,
+                                TILE_SIZE_UNPACK_A,
+                                PARTIAL_FACE_B,
+                                PARTIAL_FACE_A,
+                                CT_DIM,
+                                RT_DIM,
+                                KT_DIM);
+                        }
+                    }
+                }
+            }
+            else if (PARTIAL_FACE_A || PARTIAL_FACE_B)
             {
                 if (tile0_ring)
                 {
@@ -394,9 +425,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 LLK_ASSERT(
                     is_valid_L1_address(L1_ADDRESS(buffer_Res[NUM_BLOCKS * NUM_TILES_IN_BLOCK - 1])), "pack result real-buffer top address is outside L1");
             }
-            // Perf packs into the result buffer at its real address (it holds min(output tiles, PERF_RING_TILES) tiles),
-            // advancing block to block like the dense output of a real matmul and wrapping at the end.
+            // Perf packs into the result buffer at its real address and tile stride (the baseline's), advancing block to
+            // block through all output tiles; the wrap below only guards a block that would pass the end.
             const std::uint32_t res_base   = perf_ring ? L1_ADDRESS(buffer_Res[0]) : 0;
+            const std::uint32_t res_step   = L1_ADDRESS(buffer_Res[1]) - L1_ADDRESS(buffer_Res[0]);
             const std::uint32_t ring_tiles = NUM_BLOCKS * NUM_TILES_IN_BLOCK;
             // One block at dest index 0 is every perf_matmul point: literal tile indices.
             if (perf_ring && DST_INDEX == 0 && NUM_BLOCKS == 1)
@@ -408,7 +440,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     for (std::uint32_t tile = 0; tile < NUM_TILES_IN_BLOCK; ++tile)
                     {
                         _llk_pack_<dest_sync, is_fp32_dest_acc_en, ckernel::PackMode::Default>(tile, ring_addr);
-                        ring_addr += TILE_SIZE_PACK;
+                        ring_addr += res_step;
                     }
                     _llk_pack_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
                 }
@@ -432,7 +464,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         {
                             const std::uint32_t addr = perf_ring ? ring_addr : L1_ADDRESS(buffer_Res[block * NUM_TILES_IN_BLOCK + tile]);
                             _llk_pack_<dest_sync, is_fp32_dest_acc_en, ckernel::PackMode::Default>(DST_INDEX + tile, addr);
-                            ring_addr += TILE_SIZE_PACK;
+                            ring_addr += res_step;
                         }
                         _llk_pack_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
                     }
