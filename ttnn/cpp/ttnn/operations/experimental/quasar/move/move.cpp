@@ -91,7 +91,7 @@ static bool input_will_be_freed(const Tensor& input_tensor) {
 }
 
 inline Tensor move_impl(const Tensor& input_tensor, const std::optional<MemoryConfig>& mem_config) {
-    TT_ASSERT(input_tensor.is_allocated(), "Expected input tensor to be allocated");
+    TT_FATAL(input_tensor.is_allocated(), "Expected input tensor to be allocated");
 
     tt::tt_metal::TensorSpec output_tensor_spec = input_tensor.tensor_spec();
     if (mem_config) {
@@ -121,7 +121,7 @@ inline Tensor move_impl(const Tensor& input_tensor, const std::optional<MemoryCo
     auto ghost_input_tensor = create_ghost_tensor(input_tensor);
     const_cast<Tensor&>(input_tensor).deallocate(/* force = */ false);
     if (input_tensor.is_allocated()) {
-        // TODO: Should this throw error?
+        // Shared input: deallocate left it in place, so the move is a no-op.
         return input_tensor;
     }
 
@@ -202,7 +202,7 @@ inline Tensor move_impl(const Tensor& input_tensor, const std::optional<MemoryCo
 }
 
 inline Tensor move_sharded(const Tensor& input_tensor, const std::optional<MemoryConfig>& mem_config) {
-    TT_ASSERT(input_tensor.is_allocated(), "Expected input tensor to be allocated");
+    TT_FATAL(input_tensor.is_allocated(), "Expected input tensor to be allocated");
     TT_FATAL(input_tensor.memory_config().is_sharded(), "Expected input tensor to be sharded");
 
     // Construct a ghost tensor so we can pass an deallocated tensor through the TTNN infrastructure.
