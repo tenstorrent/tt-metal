@@ -91,7 +91,13 @@ def test_pone_argdiff(mesh_device, device_params):
                             wc.load_ring_device(start, lambda ring_t: None)
                 else:
                     model.steady_state(start)
-                begin_chunk(model, tokens, start, last=last_arg)
+                if (
+                    start in ends
+                ):  # (the chunk's real end -> P's begin_chunk ``valid``: the chunk scalars' ctx end, as the served
+                    #  adapter passes it; without it every partial chunk's Ind forms saw end = start + chunk and fell back to host values)
+                    model.begin_chunk(tokens, start, last=last_arg, valid=int(ends[start]) - int(start))
+                else:
+                    begin_chunk(model, tokens, start, last=last_arg)
                 if hasattr(model, "wait_engram"):
                     model.wait_engram()
                 rec.phase, rec.on = "fwd", rnd == 1
