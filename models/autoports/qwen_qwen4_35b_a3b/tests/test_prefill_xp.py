@@ -171,7 +171,18 @@ def main():
             res[f"combr_chip{c}"] = st
             print(f"rm scatter+combine chip {c}: pcc {st['pcc']:.6f} rel {st['rel']:.2e} gain {st['gain']:.5f}")
             ok &= st["pcc"] > 0.9999 and abs(st["gain"] - 1) < 2e-3
-        for t in (xg, dst_t, wt_t, ysh_t, slabs, out, tab_t, slr, out2):
+        # item lists from a DRAM table (fixed runtime args, traceable) == runtime-arg items, bitwise
+        xpd = PfExperts(mesh, wt, mb=a.mb, fid=a.fid, items_dram=True)
+        items = xpd.items_buffer()
+        slr2 = ttnn.empty([1, 1, 8 * Sp + 32, H], ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG)
+        xpd.run(xg, plan, y=slr2, dst=tab_t, rm=True, items=items)
+        out3 = combr.run(slr2, ysh_t)
+        same = all(torch.equal(ttnn.to_torch(t).reshape(Sp, H), od2[c])
+                   for c, t in enumerate(ttnn.get_device_tensors(out3)))  # fmt: skip
+        res["items_dram_equal"] = same
+        print(f"items from DRAM == items in runtime args: {same}")
+        ok &= same
+        for t in (xg, dst_t, wt_t, ysh_t, slabs, out, tab_t, slr, out2, slr2, out3, items):
             ttnn.deallocate(t)
         for S in a.time_S:
             Sp = S

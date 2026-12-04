@@ -18,10 +18,19 @@
 using namespace pfxp;
 
 void kernel_main() {
+#if defined(PFXP_ITEMS_DRAM)
+    cb_wait_front(CB_IT, 1);
+    const uint32_t n_items = read_tile_value(CB_IT, 0, 0);
+#else
     const uint32_t n_items = get_arg_val<uint32_t>(4);
+#endif
     compute_kernel_hw_startup<SrcOrder::Reverse>(CB_X, CB_W, CB_ACT);
     for (uint32_t it = 0; it < n_items; it++) {
+#if defined(PFXP_ITEMS_DRAM)
+        const uint32_t mb = read_tile_value(CB_IT, 0, 1 + 3 * it + 2);
+#else
         const uint32_t mb = get_arg_val<uint32_t>(ARG_ITEMS + 3 * it + 2);
+#endif
         // GU + swiglu
         cb_wait_front(CB_W, KT * 8);
         cb_reserve_back(CB_ACT, MB * 4);
@@ -108,4 +117,7 @@ void kernel_main() {
         cb_pop_front(CB_DW, 4 * NT);
         cb_pop_front(CB_ACT, MB * 4);
     }
+#if defined(PFXP_ITEMS_DRAM)
+    cb_pop_front(CB_IT, 1);
+#endif
 }

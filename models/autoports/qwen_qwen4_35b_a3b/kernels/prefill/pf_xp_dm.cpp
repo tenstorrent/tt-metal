@@ -32,11 +32,30 @@ void kernel_main() {
     const uint32_t w_base = get_arg_val<uint32_t>(1);
     const uint32_t y_addr = get_arg_val<uint32_t>(2);
     const uint32_t dst_addr = get_arg_val<uint32_t>(3);
+#if defined(PFXP_ITEMS_DRAM)
+#if defined(PFXP_READER)
+    constexpr uint32_t cb_it = CB_IT;
+#else
+    constexpr uint32_t cb_it = CB_ITW;
+#endif
+    cb_reserve_back(cb_it, 1);
+    const uint32_t itl = get_write_ptr(cb_it);
+    noc_async_read(page(get_arg_val<uint32_t>(4), IW * 4, get_arg_val<uint32_t>(5)), itl, IW * 4);
+    noc_async_read_barrier();
+#if defined(PFXP_READER)
+    cb_push_back(CB_IT, 1);  // compute reads the list too (stays valid: compute pops it at the end)
+#endif
+    volatile tt_l1_ptr uint32_t* itv = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(itl);
+    const uint32_t n_items = itv[0];
+#define PFXP_ITEM(i) itv[1 + (i)]
+#else
     const uint32_t n_items = get_arg_val<uint32_t>(4);
+#define PFXP_ITEM(i) get_arg_val<uint32_t>(ARG_ITEMS + (i))
+#endif
     for (uint32_t it = 0; it < n_items; it++) {
-        const uint32_t slot = get_arg_val<uint32_t>(ARG_ITEMS + 3 * it);
-        const uint32_t rt0 = get_arg_val<uint32_t>(ARG_ITEMS + 3 * it + 1);
-        const uint32_t mb = get_arg_val<uint32_t>(ARG_ITEMS + 3 * it + 2);
+        const uint32_t slot = PFXP_ITEM(3 * it);
+        const uint32_t rt0 = PFXP_ITEM(3 * it + 1);
+        const uint32_t mb = PFXP_ITEM(3 * it + 2);
 #if defined(PFXP_READER)
         const uint32_t eb = w_base + slot * 96 * W_TB;  // this expert's block in every bank
         // GU: bank b = j + 4h: gate col j (tiles 0..31) / up col j (32..63) over K tiles 32h.. -> L1 [k][n]

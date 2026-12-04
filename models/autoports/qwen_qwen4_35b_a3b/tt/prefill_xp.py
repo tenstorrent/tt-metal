@@ -43,8 +43,12 @@ def bank_tensor(mesh, gus, dns, wdtype="bf8"):
 
 
 class PfExperts:
-    def __init__(self, mesh, wt, *, slot=None, mb: int = 12, fid: str = "hifi4", wdtype: str = "bf8"):
+    IW = (1 + 3 * MAX_ITEMS + 15) // 16 * 16  # item-table words per core (items_dram)
+
+    def __init__(self, mesh, wt, *, slot=None, mb: int = 12, fid: str = "hifi4", wdtype: str = "bf8",items_dram: bool = False):  # fmt: skip
+        """items_dram: the per-core item lists come from a DRAM table (fixed runtime args: traceable)"""
         self.mesh, self.wt, self.mb, self.fid = mesh, wt, mb, fid
+        self.items_dram = items_dram
         self.wfmt, self.wtb = WDT[wdtype]
         self.slot = slot or (lambda e: e)
         g = mesh.compute_with_storage_grid_size()
@@ -74,7 +78,32 @@ class PfExperts:
             heapq.heappush(heap, (c + 3.0 + it[2], i))
         return per
 
-    def run(self, xg, plan, y=None, wt=None, dst=None, rm=False):
+    def item_table(self, per):
+        """per-core item lists -> host int32 [ncores, IW]: [n, (slot, rt0, mb) ...]"""
+        t = torch.zeros(len(self.cores), self.IW, dtype=torch.int32)
+        for i, its in enumerate(per):
+            t[i, 0] = len(its)
+            if its:
+                t[i, 1 : 1 + 3 * len(its)] = torch.tensor([v for it in its for v in it], dtype=torch.int32)
+        return t
+
+    def items_buffer(self):
+        """a persistent item-table tensor (write it with run(..., items=buf): copied in place)"""
+        return ttnn.from_torch(torch.zeros(len(self.cores), self.IW, dtype=torch.int32), dtype=ttnn.uint32,
+                               layout=ttnn.ROW_MAJOR_LAYOUT, device=self.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                               mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))  # fmt: skip
+
+    def write_items(self, plan, items):
+        """host side of a traced call: the plan's item table copied into the persistent tensor `items`"""
+        per = self.items(plan)
+        if max(len(p) for p in per) > MAX_ITEMS:
+            raise ValueError(f"pf_xp: {max(len(p) for p in per)} items on a core > {MAX_ITEMS} (raise mb)")
+        self.last_items = per
+        h = ttnn.from_torch(self.item_table(per), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))  # fmt: skip
+        ttnn.copy_host_to_device_tensor(h, items)
+
+    def run(self, xg, plan, y=None, wt=None, dst=None, rm=False, items=None):
         """dst: None -> y [Rp, 2048] in sorted-row order; else a uint32 ROW_MAJOR table of destination rows (pages of
         32 words; rm: 64 words = rows + routing-weight bits): y = the token-major slabs [8 Sp + 32, 2048] (scatter
         writer; fp32 TILE, or rm: weighted bf16 ROW_MAJOR)"""
@@ -83,8 +112,15 @@ class PfExperts:
         if y is None:
             assert dst is None
             y = ttnn.empty([1, 1, npad, H], ttnn.float32, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
-        per = self.items(plan)
-        self.last_items = per
+        if self.items_dram:
+            if plan is not None:  # eager: write the table now (traced: write_items before the replay, plan None)
+                if items is None:
+                    items = self.items_buffer()
+                self.write_items(plan, items)
+            per = None
+        else:
+            per = self.items(plan)
+            self.last_items = per
         base = [
             xg.buffer_address(),
             wt.buffer_address(),
@@ -92,11 +128,15 @@ class PfExperts:
             dst.buffer_address() if dst is not None else 0,
         ]
         rt = ttnn.RuntimeArgs()
-        if max(len(p) for p in per) > MAX_ITEMS:
-            raise ValueError(f"pf_xp: {max(len(p) for p in per)} items on a core > {MAX_ITEMS} (raise mb)")
-        for c, its in zip(self.cores, per):
-            # fixed arg count (the program cache keys on it): pad to MAX_ITEMS items
-            rt[c.x][c.y] = base + [len(its)] + [v for it in its for v in it] + [0] * (3 * (MAX_ITEMS - len(its)))
+        if self.items_dram:
+            for i, c in enumerate(self.cores):
+                rt[c.x][c.y] = base + [items.buffer_address(), i]
+        else:
+            if max(len(p) for p in per) > MAX_ITEMS:
+                raise ValueError(f"pf_xp: {max(len(p) for p in per)} items on a core > {MAX_ITEMS} (raise mb)")
+            for c, its in zip(self.cores, per):
+                # fixed arg count (the program cache keys on it): pad to MAX_ITEMS items
+                rt[c.x][c.y] = base + [len(its)] + [v for it in its for v in it] + [0] * (3 * (MAX_ITEMS - len(its)))
         MB = self.mb
 
         def cb(idx, fmt, page, n):
@@ -108,6 +148,8 @@ class PfExperts:
         assert not rm or dst is not None
         cbs = [cb(0, ttnn.bfloat16, 2048, 64), cb(1, self.wfmt, self.wtb, 512), cb(3, ttnn.bfloat16, 2048, MB * 4),
                cb(4, self.wfmt, self.wtb, 256), cb(6, ttnn.uint32, 256, 1)]  # fmt: skip
+        if self.items_dram:
+            cbs += [cb(2, ttnn.uint32, self.IW * 4, 1), cb(8, ttnn.uint32, self.IW * 4, 1)]
         if rm:
             cbs += [cb(5, ttnn.bfloat16, 2048, 8), cb(7, ttnn.float32, 4096, MB)]
         else:
@@ -116,6 +158,7 @@ class PfExperts:
             [("PFXP_MB", str(MB)), ("PFXP_WTB", str(self.wtb))]
             + ([("PFXP_SCATTER", "1")] if dst is not None else [])
             + ([("PFXP_RMOUT", "1")] if rm else [])
+            + ([("PFXP_ITEMS_DRAM", "1"), ("PFXP_IW", str(self.IW))] if self.items_dram else [])
         )
         kd = lambda src, cfg, extra=(): ttnn.KernelDescriptor(  # noqa: E731
             kernel_source=inline_source(os.path.join(KDIR, src)), source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
@@ -136,7 +179,8 @@ class PfExperts:
             semaphores=[],
             cbs=cbs,
         )  # fmt: skip
-        ttnn.generic_op([xg, wt] + ([dst] if dst is not None else []) + [y], prog)
+        ttnn.generic_op([xg, wt] + ([dst] if dst is not None else []) + ([items] if self.items_dram else []) + [y],
+                        prog)  # fmt: skip
         return y
 
 
