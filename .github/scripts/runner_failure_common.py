@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -29,6 +30,15 @@ ACTIVE_JOB_STATUSES = {"queued", "in_progress", "waiting", "pending", "requested
 NON_FAILED_CONCLUSIONS = {"success", "skipped", "cancelled"}
 LOG_SCAN_CHUNK_SIZE = 4 * 1024 * 1024
 LOG_SCAN_OVERLAP = 16 * 1024
+# GitHub returns HTTP 502 when it cannot build a response in about 10 s. A 100-job
+# page of a large model-test run takes 4-10 s, so it sometimes misses; 50 jobs take 2-3 s.
+JOBS_PAGE_SIZE = 50
+# Waits between attempts of a GitHub API call that failed with a transient error.
+GH_API_RETRY_DELAYS_SECONDS = (5, 15)
+GH_API_TRANSIENT_ERROR_RE = re.compile(
+    r"HTTP 5\d\d|stream error|connection reset|unexpected EOF|i/o timeout|TLS handshake timeout",
+    re.IGNORECASE,
+)
 
 OSC_SEQUENCE_RE = re.compile(r"\x1b\].*?\x1b\\")
 CSI_SEQUENCE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -365,25 +375,42 @@ def gh_env() -> dict[str, str]:
 
 
 def gh_api_json(endpoint: str, *, paginate: bool = False, timeout: int = 120) -> Any:
+    """Call gh api and parse the JSON response.
+
+    Transient failures (HTTP 5xx, dropped connections) are retried after each delay in
+    GH_API_RETRY_DELAYS_SECONDS. Other failures, and a transient failure on the last
+    attempt, raise RuntimeError.
+    """
     cmd = ["gh", "api", "--method", "GET"]
     if paginate:
         cmd.extend(["--paginate", "--slurp"])
     cmd.append(endpoint)
 
-    result = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        check=False,
-        env=gh_env(),
-    )
-    if result.returncode != 0:
+    delays = GH_API_RETRY_DELAYS_SECONDS
+    for attempt in range(len(delays) + 1):
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+            env=gh_env(),
+        )
+        if result.returncode == 0:
+            return json.loads(result.stdout or "{}")
+
         details = " ".join((result.stderr or result.stdout or "unknown gh api error").split())
+        if attempt < len(delays) and GH_API_TRANSIENT_ERROR_RE.search(details):
+            print(
+                f"gh api attempt {attempt + 1} failed for {endpoint}: {details}; retrying in {delays[attempt]}s.",
+                file=sys.stderr,
+            )
+            time.sleep(delays[attempt])
+            continue
         raise RuntimeError(f"gh api failed for {endpoint}: {details}")
-    return json.loads(result.stdout or "{}")
+    raise AssertionError("unreachable")
 
 
 def paginated_items(response: Any, key: str) -> list[dict[str, Any]]:
@@ -411,7 +438,7 @@ def workflow_runs_endpoint(workflow: WorkflowTarget, since: datetime) -> str:
 
 
 def workflow_run_jobs_endpoint(owner_repo: str, run_id: str) -> str:
-    query = urlencode({"filter": "all", "per_page": "100"})
+    query = urlencode({"filter": "all", "per_page": str(JOBS_PAGE_SIZE)})
     return f"repos/{owner_repo}/actions/runs/{run_id}/jobs?{query}"
 
 
@@ -463,6 +490,7 @@ def list_recent_jobs(workflows: list[WorkflowTarget], since: datetime, gh_timeou
     for workflow in workflows:
         kept_count = 0
         filtered_count = 0
+        skipped_runs = 0
         runs_response = gh_api_json(
             workflow_runs_endpoint(workflow, since),
             paginate=True,
@@ -476,11 +504,21 @@ def list_recent_jobs(workflows: list[WorkflowTarget], since: datetime, gh_timeou
             if not run_id:
                 continue
 
-            jobs_response = gh_api_json(
-                workflow_run_jobs_endpoint(workflow.owner_repo, run_id),
-                paginate=True,
-                timeout=gh_timeout,
-            )
+            try:
+                jobs_response = gh_api_json(
+                    workflow_run_jobs_endpoint(workflow.owner_repo, run_id),
+                    paginate=True,
+                    timeout=gh_timeout,
+                )
+            except (RuntimeError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
+                # Skip this run rather than abort the scan. Its jobs are not marked as
+                # checked, so a later scan picks them up while they are in the window.
+                skipped_runs += 1
+                print(
+                    f"::warning title=Runner failure scan skipped a run::"
+                    f"Could not list jobs of run {run_id} ({workflow.name}): {exc}"
+                )
+                continue
             for job in paginated_items(jobs_response, "jobs"):
                 job_id = str(job.get("id") or "")
                 if not job_id:
@@ -508,6 +546,8 @@ def list_recent_jobs(workflows: list[WorkflowTarget], since: datetime, gh_timeou
                 )
 
         print(f"Kept {kept_count} job(s) for {workflow.name}; " f"filtered out {filtered_count} job(s).")
+        if skipped_runs:
+            print(f"Skipped {skipped_runs} run(s) for {workflow.name} whose jobs could not be listed.")
 
     return sorted(
         recent_jobs,
