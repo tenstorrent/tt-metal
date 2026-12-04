@@ -246,6 +246,8 @@ class TestConfig:
     # --check-variant-collapse: hash every variant, build nothing, and keep the ids the
     # current test produced so the plugin can compare them across its compile group.
     HASH_ONLY: ClassVar[bool] = False
+    # The SFPI header flag as every variant id spells it (sfpi_include_flag()).
+    SFPI_INCLUDE_ID: ClassVar[str] = "-Isfpi/include"
     HASHED_VARIANT_IDS: ClassVar[list[str]] = []
     # The current test's runtime() axes, set per test by the plugin; empty when it has none.
     CURRENT_RUNTIME_AXES: ClassVar[tuple[str, ...]] = ()
@@ -1047,11 +1049,12 @@ class TestConfig:
     def sfpi_include_flag() -> str:
         """``-I`` of the SFPI headers, relative to the compile directory for the in-tree toolchain.
 
-        The in-tree spelling stays as it is because the flag is hashed into
-        every variant id.
+        A variant id is hashed with ``SFPI_INCLUDE_ID`` in its place wherever the
+        toolchain is, so a consumer finds a producer's ELFs with another
+        toolchain root, or with none.
         """
         if TestConfig.SFPI_ROOT == toolchain.in_tree_sfpi_root(TestConfig.LLK_ROOT):
-            return "-Isfpi/include"
+            return TestConfig.SFPI_INCLUDE_ID
         return f"-I{TestConfig.SFPI_ROOT}/include"
 
     @staticmethod
@@ -1066,7 +1069,8 @@ class TestConfig:
         """Once per session, on the controller: check the SFPI release, and report one that
         differs from the ``LLK_HOME`` pin or from the release the consumed ELFs were built with.
         """
-        if not Path(TestConfig.GXX).is_file():
+        # A hash-only session compiles nothing and keeps the tree it inspects, sfpi.version included.
+        if TestConfig.HASH_ONLY or not Path(TestConfig.GXX).is_file():
             return
         try:
             toolchain.usable_sfpi_version(TestConfig.SFPI_ROOT)
@@ -1584,6 +1588,13 @@ class TestConfig:
         header_prepend, header_append = TestConfig._extra_header_include_flag_lists(
             header_tokens
         )
+        # Where the toolchain is installed differs between hosts and is not what it is (sfpi.version records
+        # that), so the id takes one spelling for its headers: the in-tree one, which keeps those ids.
+        sfpi_flag = TestConfig.sfpi_include_flag()
+        header_tokens = [
+            TestConfig.SFPI_INCLUDE_ID if token == sfpi_flag else token
+            for token in header_tokens
+        ]
         src_include_prepend, src_include_append = self._extra_src_include_flag_lists()
         search_dirs = [
             "<<headers>>",
