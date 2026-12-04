@@ -40,10 +40,10 @@ def row_pcc(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return (a * b).sum(-1) / (a.norm(dim=-1) * b.norm(dim=-1) + 1e-30)
 
 
-def load_slot(dump_dirs: list[str], slot: int, hidden_size: int) -> torch.Tensor:
-    """[n_exported_layers, L, hidden] fp32 from the slot's chunk files (.npy full or .npz partial-host), in position order."""
+def load_stage_slot(stage_dirs: list[str], slot: int, hidden_size: int) -> torch.Tensor:
+    """[n_stage_layers, L, hidden] fp32 for one stage's dump dir(s) (.npy full or .npz partial-host)."""
     npy_parts = []
-    for d in dump_dirs:
+    for d in stage_dirs:
         for f in glob.glob(os.path.join(d, f"s{slot}_*_*.npy")):
             m = re.match(rf"s{slot}_(\d+)_(\d+)\.npy", os.path.basename(f))
             npy_parts.append((int(m.group(1)), int(m.group(2)), f))
@@ -58,14 +58,14 @@ def load_slot(dump_dirs: list[str], slot: int, hidden_size: int) -> torch.Tensor
         u16 = np.concatenate(arrs, axis=1)
         return torch.from_numpy(u16.astype(np.int32) << 16).view(torch.float32)
 
-    # Partial-host .npz dumps: merge across all dump_dirs by (positions, hidden_cols).
+    # Partial-host .npz dumps: merge across all hosts of this stage by (positions, hidden_cols).
     npz_by_range: dict[tuple[int, int], list[str]] = {}
-    for d in dump_dirs:
+    for d in stage_dirs:
         for f in glob.glob(os.path.join(d, f"s{slot}_*_*.npz")):
             m = re.match(rf"s{slot}_(\d+)_(\d+)\.npz", os.path.basename(f))
             key = (int(m.group(1)), int(m.group(2)))
             npz_by_range.setdefault(key, []).append(f)
-    assert npz_by_range, f"no dumped chunks (.npy or .npz) for slot {slot} in {dump_dirs}"
+    assert npz_by_range, f"no dumped chunks (.npy or .npz) for slot {slot} in {stage_dirs}"
     pos = 0
     arrs = []
     for (s, e), files in sorted(npz_by_range.items()):
@@ -90,6 +90,27 @@ def load_slot(dump_dirs: list[str], slot: int, hidden_size: int) -> torch.Tensor
     return torch.from_numpy(u16.astype(np.int32) << 16).view(torch.float32)
 
 
+def load_slot(dump_dirs: list[str], slot: int) -> tuple[list[int], torch.Tensor]:
+    """Load and merge exported layers across pipeline stages (grouping hosts that share the same stage layers)."""
+    by_layers: dict[tuple[int, ...], tuple[int, list[str]]] = {}
+    for d in dump_dirs:
+        meta = json.load(open(os.path.join(d, "layers.json")))
+        key = tuple(int(x) for x in meta["layers"])
+        hidden = int(meta["hidden_size"])
+        if key in by_layers:
+            assert by_layers[key][0] == hidden, f"hidden_size mismatch for layers {key}"
+            by_layers[key][1].append(d)
+        else:
+            by_layers[key] = (hidden, [d])
+    all_layers: list[int] = []
+    tensors: list[torch.Tensor] = []
+    for layer_ids, (hidden, stage_dirs) in sorted(by_layers.items()):
+        all_layers.extend(layer_ids)
+        tensors.append(load_stage_slot(stage_dirs, slot, hidden))
+    assert len(set(all_layers)) == len(all_layers), f"duplicate exported layer IDs across stages: {all_layers}"
+    return all_layers, torch.cat(tensors, dim=0)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dump-dir", required=True)
@@ -102,9 +123,7 @@ def main() -> None:
     a = ap.parse_args()
 
     dump_dirs = [d for d in a.dump_dir.split(",") if d]
-    meta = json.load(open(os.path.join(dump_dirs[0], "layers.json")))
-    exported = meta["layers"]
-    hidden_size = int(meta["hidden_size"])
+    exported = sorted({int(x) for d in dump_dirs for x in json.load(open(os.path.join(d, "layers.json")))["layers"]})
     slots = {int(k): v for k, v in json.load(open(a.prompts)).items()}
     with safe_open(os.path.join(a.golden, "drafter-incoai-GLM-5.3-DFlash2", "model.safetensors"), "pt") as f:
         w = f.get_tensor("fc.weight").float()  # [hidden, n_targets * hidden]
@@ -121,7 +140,7 @@ def main() -> None:
         g = torch.load(os.path.join(a.golden, "traces", f"{name}.pt"), map_location="cpu", weights_only=False)
         gold = g["reduced_hidden"].float()
         assert list(g["target_layer_ids"]) == targets
-        taps = load_slot(dump_dirs, slot, hidden_size)
+        exported, taps = load_slot(dump_dirs, slot)
         n = min(taps.shape[1], gold.shape[0])
         assert taps.shape[1] == gold.shape[0], f"{name}: {taps.shape[1]} device rows vs {gold.shape[0]} golden"
         res = {"rows": n}
