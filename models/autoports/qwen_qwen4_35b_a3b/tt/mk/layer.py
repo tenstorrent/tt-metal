@@ -247,7 +247,8 @@ def build_gdn_layer(mesh, lw: GdnLayerWeights, B: int, stream: GrStream, st: Gdn
     o_in = OutL1([PRODUCER], in_buf, "gdn_in")
     h.mv_in = b.add(Matvec("in_proj", lw.w_in, rd_a.xfeed, wdtype=wdtype, out_dtype=in_dt, out=o_in,
                            fidelity=PROJ_FID))  # fmt: skip
-    avail = free_cores(b, [PRODUCER] + lanes)
+    # GDN also takes the reader rectangles' idle cores (no role yet: B 8 GDN 53.7 -> 37.0 us, one item per core)
+    avail = free_cores(b, [PRODUCER] + lanes) + b.rect_idle_cores([PRODUCER] + lanes)
     if gdn_cores is not None:
         avail = avail[:gdn_cores]
     h.gdn = b.add(GdnMk(st.gdn, avail, rec_t=st.rec_t, s_t=st.s_t, in_buf=in_buf, in_core=PRODUCER, in_key="gdn_in",
