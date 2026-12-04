@@ -267,8 +267,8 @@ inline void _llk_unpack_A_mop_config_(
  * @param unpack_src_format: Source data format of the operand in L1.
  * @param unpack_dst_format: Destination data format the operand is converted to.
  * @note Asserted unsupported: COL broadcast on tiles other than 32x32; transpose_of_faces on faces
- *       shorter than 16 rows or on 2-face tiles; within-face transpose on faces shorter than 16 rows or
- *       with unpack to dest (any tile); ROW broadcast with unpack to dest on 32x16;
+ *       shorter than 16 rows or on 2-face tiles; within-face transpose without broadcast on faces shorter
+ *       than 16 rows or with unpack to dest (any tile); ROW broadcast with unpack to dest on 32x16;
  *       ROW broadcast with acc_to_dest on 32x16.
  * @note Call @ref _llk_unpack_A_uninit_ as the matching teardown; it is currently a no-op
  *       because unpacker X counters are reprogrammed by init.

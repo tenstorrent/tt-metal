@@ -11,6 +11,8 @@ from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.format_config import DataFormat, FormatConfig
 from helpers.golden_generators import (
     ELEMENTS_PER_TILE,
+    FACE_DIM,
+    TILE_DIM,
     TILE_DIMENSIONS,
     BroadcastGolden,
     DataCopyGolden,
@@ -749,10 +751,10 @@ def test_unpack_A_targeted_tensor_shape_coverage(
     ), "Assert against golden failed"
 
 
-# Face transpose with Float32 unpack to dest: the path the compute API's transpose_init uses for
-# 32-bit data. 16x16 is a single face, so there it is an identity copy that only checks the assert.
-# Shared with perf_unpack_A.py.
-UNPACK_A_TRANSPOSE_OF_FACES_SWEEP = dict(tile_dimensions=[[16, 16], [32, 32]])
+# Face transpose with Float32 unpack to dest (the compute API transpose_init path). Shared with perf_unpack_A.py.
+UNPACK_A_TRANSPOSE_OF_FACES_SWEEP = dict(
+    tile_dimensions=[[FACE_DIM, FACE_DIM], [TILE_DIM, TILE_DIM]]
+)
 
 
 def _run_unpack_A_transpose_of_faces_unpack_to_dest(
@@ -770,7 +772,7 @@ def _run_unpack_A_transpose_of_faces_unpack_to_dest(
 
     formats = input_output_formats([DataFormat.Float32], same=True)[0]
     tile_shape = construct_tile_shape(tile_dimensions)
-    num_faces = tile_shape.num_faces_r_dim * tile_shape.num_faces_c_dim
+    num_faces = tile_shape.total_num_faces()
     dest_acc = DestAccumulation.Yes
 
     src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
