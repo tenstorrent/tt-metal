@@ -133,21 +133,39 @@ template <class Seg, class Mark = NoMark>
 inline void topk8(Seg seg, uint32_t nseg, uint32_t* ids, uint32_t* wts, Mark mark = Mark()) {
     uint32_t key[TOPK] = {0, 0, 0, 0, 0, 0, 0, 0};  // every real key is > 0: the first 8 always enter
     uint32_t thr = 0;
+    auto insert = [&](uint32_t k, uint32_t id) {
+        if (k > thr) {  // equal to the 8th: the earlier (lower) id stays
+            uint32_t q = TOPK - 1;
+            while (q > 0 && key[q - 1] < k) {  // strictly smaller ones move down (equal ones stay ahead)
+                key[q] = key[q - 1];
+                ids[q] = ids[q - 1];
+                --q;
+            }
+            key[q] = k;
+            ids[q] = id;
+            thr = key[TOPK - 1];
+        }
+    };
     for (uint32_t s = 0; s < nseg; ++s) {
         const uint32_t* p = seg(s);
-#pragma GCC unroll 4
-        for (uint32_t c = 0; c < 16; ++c) {
-            const uint32_t k = okey(p[c]);
-            if (k > thr) {  // equal to the 8th: the earlier (lower) id stays
-                uint32_t q = TOPK - 1;
-                while (q > 0 && key[q - 1] < k) {  // strictly smaller ones move down (equal ones stay ahead)
-                    key[q] = key[q - 1];
-                    ids[q] = ids[q - 1];
-                    --q;
-                }
-                key[q] = k;
-                ids[q] = 16 * s + c;
-                thr = key[TOPK - 1];
+        for (uint32_t c = 0; c < 16; c += 8) {
+            // 8 loads issued back to back (the L1 load latency of the data-movement RISCs dominates a 1-by-1 loop),
+            // one compare against the 8th for the group, element by element only when one of them enters
+            const uint32_t k0 = okey(p[c]), k1 = okey(p[c + 1]), k2 = okey(p[c + 2]), k3 = okey(p[c + 3]);
+            const uint32_t k4 = okey(p[c + 4]), k5 = okey(p[c + 5]), k6 = okey(p[c + 6]), k7 = okey(p[c + 7]);
+            const uint32_t m01 = k0 > k1 ? k0 : k1, m23 = k2 > k3 ? k2 : k3;
+            const uint32_t m45 = k4 > k5 ? k4 : k5, m67 = k6 > k7 ? k6 : k7;
+            const uint32_t m03 = m01 > m23 ? m01 : m23, m47 = m45 > m67 ? m45 : m67;
+            if ((m03 > m47 ? m03 : m47) > thr) {
+                const uint32_t id = 16 * s + c;
+                insert(k0, id);
+                insert(k1, id + 1);
+                insert(k2, id + 2);
+                insert(k3, id + 3);
+                insert(k4, id + 4);
+                insert(k5, id + 5);
+                insert(k6, id + 6);
+                insert(k7, id + 7);
             }
         }
     }
