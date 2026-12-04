@@ -804,6 +804,37 @@ TEST(FabricGraphRouterInputs, MeshHasNoRingEntries) {
     EXPECT_EQ(legacy_slot(cg, "m0.c0.S.p0", 0, 0), nullptr);
 }
 
+TEST(FabricGraphValidation, MultiMeshTorusVc1RingsNeedBubbleFlowControl) {
+    // #68432: inter-mesh traffic lands on VC1 and rides the destination mesh's wraps on VC1.
+    const WiringOptions options{.topology = Topology::Torus, .vc_config = IntermeshVCConfig::full_mesh()};
+    const auto [ports, g, rules] = lower(
+        metal_path("tests/tt_metal/tt_fabric/custom_mesh_descriptors/"
+                   "single_galaxy_per_mesh_torus_yx_mesh_graph_descriptor.textproto"),
+        options);
+    // VC1 closes a ring: every member forwards VC1 straight on from the member before it
+    size_t vc1_rings = 0;
+    for (const auto& ring : g.rings) {
+        if (ring.vc != 1) {
+            continue;
+        }
+        ++vc1_rings;
+        for (RouterIndex member : ring.members) {
+            const auto facing = *g.routers[member].port.direction;
+            const auto straight = std::ranges::any_of(g.channels_of(member, ChannelKind::Sender), [&](ChannelIndex c) {
+                const auto& ch = g.channels[c];
+                return ch.vc == 1 && ch.from && **ch.from == get_opposite_direction(facing);
+            });
+            EXPECT_TRUE(straight) << ring.id << " member " << g.routers[member].id;
+        }
+    }
+    EXPECT_GT(vc1_rings, 0u);
+    // and the turns and landings entering those rings are guarded
+    auto cg = lower_to_channels(g, Topology::Torus);
+    mark_ring_entries(cg, options, kNoRingQueries);
+    const auto problems = bubble_flow_control_problems(cg.logical, cg.enters_ring, [](uint32_t vc) { return vc == 1; });
+    EXPECT_TRUE(problems.empty()) << problems.size() << " problems, first: " << (problems.empty() ? "" : problems[0]);
+}
+
 // fake live eth channels: direction d, plane p on chip c is channel 4 * d + p
 const LiveEthChannels kFakeLive = [](const FabricNodeId&, RoutingDirection d) {
     std::vector<chan_id_t> chans;
