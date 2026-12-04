@@ -23,20 +23,15 @@ namespace {
 // it at the Python entry, without changing ttnn::view for the ops that call it internally.
 void check_tile_padding(const ttnn::Tensor& tensor, const ttnn::Shape& shape) {
     const auto& logical = tensor.logical_shape();
-    if (tensor.layout() != ttnn::TILE_LAYOUT || logical.rank() < 2 || shape.rank() < 2 || shape[-2] == logical[-2]) {
+    if (logical.rank() < 2 || shape.rank() < 2 || shape[-2] == logical[-2]) {
         return;
     }
-    const auto& padded = tensor.padded_shape();
-    const auto tile = tensor.tensor_spec().tile();
-    const auto round_up = [](uint32_t value, uint32_t multiple) {
-        return (value + multiple - 1) / multiple * multiple;
-    };
     TT_FATAL(
-        padded[-2] == round_up(logical[-2], tile.get_height()) && padded[-1] == round_up(logical[-1], tile.get_width()),
+        !operations::data_movement::detail::is_padded_past_next_tile(tensor),
         "view can't change the second-to-last dimension of a TILE tensor padded past the next tile multiple, but "
         "shape {} padded to {} would become {}",
         logical,
-        padded,
+        tensor.padded_shape(),
         shape);
 }
 
