@@ -130,7 +130,7 @@ def block_stats(qw: torch.Tensor, k: torch.Tensor, sink: torch.Tensor, scale: fl
 
 def _plan() -> dict:
     """MAGI2_SPARSITY_PLAN "step:seqs:layer_stride,..." (seqs: c, u or cu; steps 0-based of the 100-step schedule)."""
-    spec = os.environ.get("MAGI2_SPARSITY_PLAN", "20:c:2,50:cu:1,80:c:2")
+    spec = os.environ.get("MAGI2_SPARSITY_PLAN", "20:c:4,50:cu:2")
     plan = {}
     for item in spec.split(","):
         step, seqs, stride = item.split(":")
@@ -226,6 +226,14 @@ def test_attn_sparsity_full(mesh_device):
         if state["on"]:
             logger.info(f"step {state['step']}: {state['call']} ring calls")
         if state["step"] >= last:
+            state["on"] = False
+            if os.environ.get("MAGI2_A49_AB", "1") == "1":  # the sparse A/B on this step's real inputs
+                try:
+                    ab = _sparse_ab(model, orig_fwd, args, kwargs, state["step"])
+                    with open(os.path.join(out_dir, "sparse_real_ab.json"), "w") as f:
+                        json.dump(ab, f, indent=1, default=str)
+                except Exception as e:  # noqa: BLE001 - the sparsity summary still gets written
+                    logger.warning(f"SPARSE AB failed: {type(e).__name__}: {e}")
             raise _Stop()
         return out
 
@@ -268,13 +276,10 @@ def test_sparse_real_ab(mesh_device):
     MAGI2_AB_STEP (default 50); there one CFG step runs lossless, then low precision with the dense ring, then low
     precision with each MAGI2_A49_SPARSE entry ("tag=spec;...", ops_magi2.SparsePreviewAttention), each twice (the
     second timed, untraced); outputs (video / audio, cond / uncond) PCC vs LP dense and vs lossless; mask densities."""
-    from models.tt_dit.models.transformers.magi2.ops_magi2 import SparsePreviewAttention
     from models.tt_dit.models.transformers.magi2.transformer_magi2 import Magi2PreviewTransformer
 
     seconds = float(os.environ.get("MAGI2_SECONDS", FULL_SECONDS))
     ab_step = int(os.environ.get("MAGI2_AB_STEP", "50"))
-    specs = [item.split("=", 1) for item in os.environ.get("MAGI2_A49_SPARSE", "t4=tau:4;t6=tau:6;t8=tau:8").split(";")
-             if "=" in item]  # fmt: skip
     out_dir = os.environ.get("MAGI2_OUTPUT", "magi2_output")
     os.makedirs(out_dir, exist_ok=True)
     pipe = Magi2Pipeline(mesh_device, _ckpt(), text_encoder_dir=os.environ.get("MAGI2_TEXT_ENCODER"))
@@ -285,12 +290,41 @@ def test_sparse_real_ab(mesh_device):
         cache = None
     pipe.load_transformer(cache)
     model = pipe.transformer
-    attns = [layer.attention for layer in model.block.layers]
-    lay = model.layout
-    helpers = {tag: SparsePreviewAttention(spec, mesh_device, lay.sp_axis, lay.tp_axis) for tag, spec in specs}
     orig_fwd = model.forward_cfg
     state = {"step": -1}
-    res = {"step": ab_step, "specs": dict(specs)}
+    res = {}
+
+    def fwd(*args, **kwargs):
+        state["step"] += 1
+        if state["step"] < ab_step:
+            return orig_fwd(*args, **kwargs)
+        res.update(_sparse_ab(model, orig_fwd, args, kwargs, ab_step))
+        raise _Stop()
+
+    model.forward_cfg = fwd
+    try:
+        pipe.sample(text, null_text, seconds=seconds, width=WIDTH, height=HEIGHT, num_inference_steps=100, seed=SEED)
+    except _Stop:
+        pass
+    finally:
+        model.forward_cfg = orig_fwd
+    logger.info(f"SPARSE AB SUMMARY {json.dumps(res, default=str)}")
+    with open(os.path.join(out_dir, "sparse_real_ab.json"), "w") as f:
+        json.dump(res, f, indent=1, default=str)
+
+
+def _sparse_ab(model, orig_fwd, args, kwargs, step: int) -> dict:
+    """One CFG step (forward_cfg args) lossless, LP dense, LP with each MAGI2_A49_SPARSE helper, LP dense again;
+    leaves the model in LP."""
+    from models.tt_dit.models.transformers.magi2.ops_magi2 import SparsePreviewAttention
+
+    specs = [item.split("=", 1) for item in os.environ.get("MAGI2_A49_SPARSE", "t4=tau:4;t6=tau:6;t8=tau:8").split(";")
+             if "=" in item]  # fmt: skip
+    lay = model.layout
+    mesh_device = lay.mesh_device
+    attns = [layer.attention for layer in model.block.layers]
+    helpers = {tag: SparsePreviewAttention(spec, mesh_device, lay.sp_axis, lay.tp_axis) for tag, spec in specs}
+    res = {"step": step, "specs": dict(specs)}
 
     def run(args, kwargs):
         orig_fwd(*args, **kwargs)
@@ -300,10 +334,7 @@ def test_sparse_real_ab(mesh_device):
         ttnn.synchronize_device(mesh_device)
         return time.time() - t0, [t.clone().float() for o in out for t in o]
 
-    def fwd(*args, **kwargs):
-        state["step"] += 1
-        if state["step"] < ab_step:
-            return orig_fwd(*args, **kwargs)
+    if True:
         t_ll, ref_ll = run(args, kwargs)
         res["lossless_s"] = round(t_ll, 4)
         model.set_low_precision(**model.low_precision_env())
@@ -328,18 +359,8 @@ def test_sparse_real_ab(mesh_device):
             logger.info(f"SPARSE AB {tag}: {json.dumps(res[tag], default=str)}")
         t_lp2, _ = run(args, kwargs)
         res["lp_dense_end_s"] = round(t_lp2, 4)
-        raise _Stop()
-
-    model.forward_cfg = fwd
-    try:
-        pipe.sample(text, null_text, seconds=seconds, width=WIDTH, height=HEIGHT, num_inference_steps=100, seed=SEED)
-    except _Stop:
-        pass
-    finally:
-        model.forward_cfg = orig_fwd
     logger.info(f"SPARSE AB SUMMARY {json.dumps(res, default=str)}")
-    with open(os.path.join(out_dir, "sparse_real_ab.json"), "w") as f:
-        json.dump(res, f, indent=1, default=str)
+    return res
 
 
 def _frame_of_block(g_blocks: torch.Tensor, r: int, sp: int, nb: int, frame_tokens: int, n_video: int) -> torch.Tensor:
@@ -354,7 +375,7 @@ def test_mask_study():
     oracle top-rho (by the mean-row block mass), Sol-style proxy top-rho (pooled q . pooled k), and static temporal
     windows (video Q blocks keep K blocks within +-T latent frames plus every non-video block; non-video Q blocks keep
     all). Dropped mass: mean row (mean map) and an upper bound of the worst row (sum of worst-row masses)."""
-    map_dir = os.environ.get("MAGI2_MAP_DIR")
+    map_dir = os.environ.get("MAGI2_MAP_DIR", os.path.join(os.environ.get("MAGI2_OUTPUT", "magi2_output"), "attn_maps"))
     if not map_dir or not os.path.isdir(map_dir):
         pytest.skip("set MAGI2_MAP_DIR")
     frame_tokens = int(os.environ.get("MAGI2_FRAME_TOKENS", "1024"))
