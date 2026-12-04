@@ -2,6 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import math
 import re
 
 import pytest
@@ -160,3 +161,60 @@ def test_move_docstring_blackhole_inputs(dtype, layout, buffer_type, device):
         sharded = _sharded_memory_config("HEIGHT_SHARDED")
         for free in (None, "part", "all"):
             _move_and_check(x, dtype, layout, sharded, free, sharded, device, read)
+
+
+_TILE_BYTES = 32 * 32 * 2  # a BFLOAT16 tile, a multiple of every buffer alignment
+
+
+@pytest.mark.parametrize("buffer_type", docstring_interleaved_buffer_type_params(ttnn.move))
+def test_move_docstring_largest_overlapping_share(buffer_type, device):
+    """An overlapping move within one interleaved buffer type at the largest core share the ttnn.move docstring's L1
+    rule allows: a share that fills the L1 above the allocator's base for a DRAM tensor, and the L1 between the
+    allocator's base and the input for an L1 tensor. Every core of the compute grid gets the same number of BFLOAT16
+    tiles, and a 16-byte row freed next to the input makes the output overlap it."""
+    check_readable(buffer_type)
+    grid = device.compute_with_storage_grid_size()
+    num_cores = grid.x * grid.y
+    base = ttnn.get_allocator_base_address(device, ttnn.BufferType.L1)
+    l1_view = ttnn.get_memory_view(device, ttnn.BufferType.L1)
+    l1_top = base + l1_view.total_bytes_per_bank
+    memory_config = interleaved_memory_config(buffer_type)
+    row = ttnn.from_torch(
+        torch.ones((1, 8), dtype=torch.bfloat16),
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=memory_config,
+    )
+
+    def free_l1(tiles_per_core):
+        """The L1 a core's share can take. L1 tensors are allocated from the top down, so an L1 input sits below the
+        row, and its tiles spread over the L1 banks."""
+        if buffer_type == ttnn.BufferType.DRAM:
+            return l1_top - base
+        input_bank_bytes = math.ceil(tiles_per_core * num_cores / l1_view.num_banks) * _TILE_BYTES
+        return row.buffer_address() - input_bank_bytes - base
+
+    tiles_per_core = max(
+        k for k in range(1, l1_view.total_bytes_per_bank // _TILE_BYTES + 1) if k * _TILE_BYTES <= free_l1(k)
+    )
+    share = tiles_per_core * _TILE_BYTES
+    x = torch.randn((num_cores, 32, 32 * tiles_per_core), dtype=torch.bfloat16)
+    input_tensor = ttnn.from_torch(
+        x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config
+    )
+    ttnn.deallocate(row)
+    input_address = input_tensor.buffer_address()
+    if buffer_type == ttnn.BufferType.DRAM:
+        assert base + share <= l1_top < base + share + _TILE_BYTES
+    else:
+        assert base + share <= input_address
+
+    output = ttnn.move(input_tensor)
+
+    assert not input_tensor.is_allocated()
+    # The output takes the row's place, so it overlaps the input: below it in DRAM and above it in L1.
+    if buffer_type == ttnn.BufferType.DRAM:
+        assert output.buffer_address() < input_address
+    else:
+        assert input_address < output.buffer_address() < input_address + share
+    assert_exact(x, ttnn.to_torch(output))
