@@ -28,7 +28,7 @@ Read this file alone after a compact. Times are PST. No device job, no broker su
 - 22:46 PST 12-03: folders made, rule written. Next: the runner `tt-project/t1296/ref1296.py`, the conditioning,
   the one timing run (one transformer block at 158 frames), then `FEASIBILITY.txt`.
 
-## State at 23:35 PST 12-03 (run 4710)
+## State at 23:21 PST 12-03 (run 4710)
 
 - Tools, all in this folder: `ref1296.py` (runner: stages text / probe / run; torch's attention called on 2 heads at a
   time, since all 56 at once need 569 GB at 158 frames; saved forwards and block checkpoints, so a relaunch resumes;
