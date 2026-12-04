@@ -1,13 +1,14 @@
-# sfpi release 8.4.0
+# sfpi trial 8.5.0-ttinsn-61502
+
+		#######################################
+		###   NOT A RELEASE, DO NOT DEPLOY  ###
+		#######################################
 
 sfpi_repo='https://github.com/tenstorrent/sfpi'
-sfpi_version='8.4.0'
-sfpi_base=''
-sfpi_build='1129'
+sfpi_version='8.5.0-ttinsn-61502'
+sfpi_base='8.5.0'
+sfpi_build='1140'
 sfpi_hashtype='sha256'
-sfpi_aarch64_debian_txz_hash='68fa1ed2c3ef21ebf11d5e2c8146513df5028f737d5ba9c3e39a68f7209e85b5'
-sfpi_aarch64_debian_deb_hash='91a0313428ab79041cc5d5871638479fef3231dd50fa0a1faf8580c1b4e6ad6f'
-sfpi_x86_64_debian_txz_hash='deb11c3fa4b09345fd284fc52479a5f537885211f57dc4c28f4dc5512f65ae47'
-sfpi_x86_64_debian_deb_hash='25fba8dc69ea11e02a3531cefe8d1097315457a440ef8bed971086188ac3fc02'
-sfpi_x86_64_fedora_txz_hash='442cbebc73f95aee4a12dbabc190a04dd526f8902d0b20f23b190eee442d22e8'
-sfpi_x86_64_fedora_rpm_hash='5a49ee5bc17150e759fb5aa5611fdf054f02a8634da85cdac2a4e54bf8476f28'
+sfpi_x86_64_debian_txz_hash='156906f62428d612486afd803e4df3cd5685b32283878b9784b25e027e331627'
+sfpi_x86_64_debian_deb_hash='051181c3819f46403602ce5f630a3e8715d00f9372f7785b2d72ef3ad4d4609a'
+sfpi_x86_64_fedora_rpm_hash='69f33d5ef3a0982a1992356ec4cb5826fa13dbe0f0f8719ad4cf6691f2a2e5cb'
