@@ -126,9 +126,27 @@ def moe_block_enabled(model=None, moe_impl: Optional[str] = None) -> bool:
     return moe_impl_of(model, moe_impl) == BLOCK
 
 
+FABRIC_DEFAULT_PAYLOAD = 4352  # the fabric's default packet payload (4 x 1088 B)
+
+
+def moe_block_split_rows() -> int:
+    """MOE_BLOCK_SPLIT_ROWS: the block does not raise the meshes' fabric payload to a whole row; the dispatch and the
+    combine send a row above the payload as the fewest packets that fit, on its one route (the combine's trailer with
+    the last). 1: half a row's payload (GLM-5.3: 6208 B, 2 packets a row); 3: the fabric's default payload (4352 B, a
+    GLM-5.3 row in 3 packets). Off (0) by default. Perf (GLM-5.3 4x4 [RING,RING] 10240, traced): the combine 1378 us
+    whole rows | ~1400 at 2 packets | ~1470 at 3; moe_head +80 / +258 and moe_tail +17 / +63 at 6208 / 4352 B."""
+    v = os.environ.get("MOE_BLOCK_SPLIT_ROWS", "0")
+    return {"1": 1, "3": 3}.get(v, 0)
+
+
 def moe_block_fabric_payload(emb_dim: int) -> int:
-    """Fabric payload bytes the block's combine needs: one row (emb_dim bf16) plus its trailer, 64-B aligned."""
-    return (2 * emb_dim + 32 + 63) // 64 * 64
+    """Fabric payload bytes the block's combine needs: one row (emb_dim bf16) plus its trailer, 64-B aligned - or half
+    a row plus the trailer with MOE_BLOCK_SPLIT_ROWS=1 (the fabric's default with 3), and never below one fp32 tile (the
+    head's router logits packets)."""
+    if moe_block_split_rows() == 3:
+        return FABRIC_DEFAULT_PAYLOAD
+    row_bytes = emb_dim if moe_block_split_rows() else 2 * emb_dim
+    return max(4096, (row_bytes + 32 + 63) // 64 * 64)
 
 
 def moe_block_fabric_payload_size(model_cfg, fabric_payload: int, moe_impl: Optional[str] = None) -> int:
@@ -138,6 +156,8 @@ def moe_block_fabric_payload_size(model_cfg, fabric_payload: int, moe_impl: Opti
         return fabric_payload
     cfg = model_config_of(model_cfg)
     width = getattr(cfg, "ROUTED_EXPERT_HIDDEN_SIZE", None) or cfg.EMB_SIZE
+    if moe_block_split_rows():  # (not TtMoe's whole-token raise of the payload: the model's own and half a row)
+        fabric_payload = cfg.FABRIC_PAYLOAD_SIZE
     return max(fabric_payload, moe_block_fabric_payload(width))
 
 
