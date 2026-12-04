@@ -83,26 +83,49 @@ ttnn::device_operation::ProgramArtifacts TilizeMultiCoreDefaultProgramFactory::c
     const KernelSpecName COMPUTE_CLIFF{"compute_cliff"};
 
     // ---- Dataflow buffers (local staging) ----
-    // On Quasar the tile_height * num_pages_in_row stick reads of every tile-row block are spread over up to four
-    // reader harts, each filling whole blocks (BLOCKED pattern, one block per thread in flight), and the writer
-    // flushes once per block instead of per tile. Each thread's block is reserved in the input ring, so threads are
-    // added only while the input ring plus the one-block output ring fit half of the L1 the allocator leaves free:
-    // a wide row gets fewer threads rather than more L1. A thread beyond the blocks a core holds has nothing to
-    // read and still costs its start-up, so the count is also capped by the blocks per core. Reads of a DRAM input
-    // are bounded by the DRAM links, not by the harts that issue them, and past two threads the extra requests only
-    // queue on those links, so a DRAM input gets at most two. Thread counts stay at 1, 2 or 4, the ones the block
-    // dealing is validated for. WH/BH keep one hart each and the one-block ring.
-    const bool quasar_dm = device->arch() == tt::ARCH::QUASAR;
+    // On Quasar the tile_height * num_pages_in_row stick reads of every tile-row block can be shared by two reader
+    // harts, each filling whole blocks (BLOCKED pattern, one block per thread in flight, each thread on its own NoC
+    // transaction ID), and the writer can take one barrier per block instead of one flush per tile. Whether either
+    // pays depends on the work per core, on the block, and on where the tensors live.
+    //
+    // Second reader: every DM kernel a program launches delays the start of all of them, so a second reader pays
+    // only when a core holds min_blocks_per_core_for_second_reader blocks or more. Each reader keeps one block of
+    // reads in flight, and the reads of all clusters share the NoC and, for a DRAM input, the DRAM links. Once
+    // those are busy a second block in flight only delays the block the compute kernel is waiting for, so a wide
+    // block keeps one reader, and a DRAM input does so from a smaller block on. With two readers the compute
+    // kernel is the limit, and a third or fourth reader adds only its start-up. Each reader's block is reserved in
+    // the input ring, which stays within half of the L1 the allocator leaves free.
+    //
+    // Batched writer: its barrier waits for the write acknowledgements, a short wait for an L1 output and a round
+    // trip over a DRAM link otherwise, while the per-tile writer only waits for each tile to leave L1. One barrier
+    // per block therefore pays from 8 tiles per block, and into L1 already from 2 when the block does not have
+    // to wait for a single reader.
+    //
+    // A block that gets one reader and the per-tile writer runs the kernels WH/BH run, which keep one hart each
+    // and the one-block ring. One reader with the batched writer still runs the Quasar reader, with one thread.
+    const bool quasar = device->arch() == tt::ARCH::QUASAR;
     const uint32_t block_bytes = ntiles_per_block * input_single_tile_size;
     uint32_t reader_threads = 1;
-    if (quasar_dm) {
+    bool batched_writer = false;
+    if (quasar) {
+        constexpr uint32_t min_blocks_per_core_for_second_reader = 4;
+        constexpr uint32_t max_block_bytes_for_second_reader = 64 * 1024;
+        constexpr uint32_t max_block_tiles_for_second_reader_from_dram = 2;
+        const bool input_in_dram = a.memory_config().buffer_type() == BufferType::DRAM;
+        const bool output_in_dram = output.memory_config().buffer_type() == BufferType::DRAM;
+        const bool block_allows_second_reader = input_in_dram
+                                                    ? ntiles_per_block <= max_block_tiles_for_second_reader_from_dram
+                                                    : block_bytes <= max_block_bytes_for_second_reader;
+        // Two input blocks in flight and the one-block output ring.
         const uint32_t ring_budget = ttnn::operations::data_movement::get_static_l1_space(a) / 2;
-        const uint32_t blocks_in_budget = ring_budget / block_bytes;
-        const uint32_t threads_in_budget = blocks_in_budget >= 5 ? 4 : (blocks_in_budget >= 3 ? 2 : 1);
-        const uint32_t threads_with_work = nblocks_per_core >= 4 ? 4 : (nblocks_per_core >= 2 ? 2 : 1);
-        const uint32_t threads_for_source = a.memory_config().buffer_type() == BufferType::DRAM ? 2 : 4;
-        reader_threads = std::min({threads_in_budget, threads_with_work, threads_for_source});
+        const bool l1_allows_second_reader = ring_budget / block_bytes >= 3;
+        if (nblocks_per_core >= min_blocks_per_core_for_second_reader && block_allows_second_reader &&
+            l1_allows_second_reader) {
+            reader_threads = 2;
+        }
+        batched_writer = ntiles_per_block >= ((output_in_dram || reader_threads == 1) ? 8u : 2u);
     }
+    const bool quasar_reader = reader_threads > 1 || batched_writer;
     DataflowBufferSpec input_dfb{
         .unique_id = INPUT_DFB,
         .entry_size = input_single_tile_size,
@@ -110,8 +133,8 @@ ttnn::device_operation::ProgramArtifacts TilizeMultiCoreDefaultProgramFactory::c
         .data_format_metadata = input_data_format,
         .tile_format_metadata = operation_attributes.tile,
     };
-    // The batched writer on Quasar lays a batch out by stepping one address from the ring's read pointer, so the
-    // output ring must stay a whole number of batches; it is one block, and the batch is one block.
+    // The batched writer lays a batch out by stepping one address from the ring's read pointer, so the output ring
+    // must stay a whole number of batches; it is one block, and the batch is one block.
     DataflowBufferSpec output_dfb{
         .unique_id = OUTPUT_DFB,
         .entry_size = output_single_tile_size,
@@ -125,18 +148,18 @@ ttnn::device_operation::ProgramArtifacts TilizeMultiCoreDefaultProgramFactory::c
 
     KernelSpec reader{
         .unique_id = READER,
-        .source = quasar_dm ? "ttnn/cpp/ttnn/operations/data_movement/tilize/device/kernels/dataflow/"
-                           "reader_unary_stick_layout_split_rows_multicore_threads.cpp"
-                         : "ttnn/cpp/ttnn/operations/data_movement/tilize/device/kernels/dataflow/"
-                           "reader_unary_stick_layout_split_rows_multicore.cpp",
+        .source = quasar_reader ? "ttnn/cpp/ttnn/operations/data_movement/tilize/device/kernels/dataflow/"
+                                    "reader_unary_stick_layout_split_rows_multicore_threads.cpp"
+                                  : "ttnn/cpp/ttnn/operations/data_movement/tilize/device/kernels/dataflow/"
+                                    "reader_unary_stick_layout_split_rows_multicore.cpp",
         .num_threads = reader_threads,
         .dfb_bindings =
-            {quasar_dm ? BlockedProducerOf(INPUT_DFB, "in", ntiles_per_block)
-                    : DFBBinding{
-                          .dfb_spec_name = INPUT_DFB,
-                          .accessor_name = "in",
-                          .endpoint_type = DFBEndpointType::PRODUCER,
-                      }},
+            {quasar_reader ? BlockedProducerOf(INPUT_DFB, "in", ntiles_per_block)
+                             : DFBBinding{
+                                   .dfb_spec_name = INPUT_DFB,
+                                   .accessor_name = "in",
+                                   .endpoint_type = DFBEndpointType::PRODUCER,
+                               }},
         .tensor_bindings = {TensorBinding{
             .tensor_parameter_name = INPUT,
             .accessor_name = "src",
@@ -153,10 +176,10 @@ ttnn::device_operation::ProgramArtifacts TilizeMultiCoreDefaultProgramFactory::c
 
     KernelSpec writer{
         .unique_id = WRITER,
-        .source = quasar_dm ? "ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/dataflow/"
-                              "writer_unary_interleaved_start_id_batched.cpp"
-                            : "ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/dataflow/"
-                              "writer_unary_interleaved_start_id_metal2.cpp",
+        .source = batched_writer ? "ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/dataflow/"
+                                   "writer_unary_interleaved_start_id_batched.cpp"
+                                 : "ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/dataflow/"
+                                   "writer_unary_interleaved_start_id_metal2.cpp",
         .dfb_bindings = {DFBBinding{
             .dfb_spec_name = OUTPUT_DFB,
             .accessor_name = "out",
@@ -166,8 +189,8 @@ ttnn::device_operation::ProgramArtifacts TilizeMultiCoreDefaultProgramFactory::c
             .tensor_parameter_name = OUTPUT,
             .accessor_name = "dst",
         }},
-        .compile_time_args = quasar_dm ? KernelSpec::CompileTimeArgs{{"pages_per_batch", ntiles_per_block}}
-                                       : KernelSpec::CompileTimeArgs{},
+        .compile_time_args = batched_writer ? KernelSpec::CompileTimeArgs{{"pages_per_batch", ntiles_per_block}}
+                                            : KernelSpec::CompileTimeArgs{},
         .runtime_arg_schema = {.runtime_arg_names = {"num_pages", "start_id"}},
         .hw_config = ttnn::create_writer_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
     };
