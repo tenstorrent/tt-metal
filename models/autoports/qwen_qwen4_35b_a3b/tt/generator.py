@@ -64,6 +64,15 @@ def qsa_norm_weights(cache_dir: str) -> dict:
     return out
 
 
+def _alloc_bytes(mesh) -> tuple:
+    """device bytes allocated per chip (DRAM, L1, L1_SMALL)"""
+    out = []
+    for bt in (ttnn.BufferType.DRAM, ttnn.BufferType.L1, ttnn.BufferType.L1_SMALL):
+        v = ttnn.get_memory_view(mesh, bt)
+        out.append(int(v.num_banks) * int(v.total_bytes_allocated_per_bank))
+    return tuple(out)
+
+
 def _dram_gb(mesh) -> float:
     v = ttnn.get_memory_view(mesh, ttnn.BufferType.DRAM)
     return round(v.num_banks * v.total_bytes_allocated_per_bank / 1e9, 3)
@@ -318,6 +327,7 @@ class Qwen4Generator:
         ttnn.synchronize_device(self.mesh)
         self.ds.capture()
         ttnn.synchronize_device(self.mesh)
+        self.alloc_base = _alloc_bytes(self.mesh)  # after the bucket warm-up + capture: the steady level
         self._reset_slot_rows_after_warmup()
         logger.info(f"Qwen4 decode trace captured (B={self.B}) in {time.time() - t0:.1f}s")
 
@@ -428,7 +438,28 @@ class Qwen4Generator:
                 self.timing["restore_s"] = self.timing.get("restore_s", 0.0) + time.time() - t0
         for a in admits:  # the PLE ring rows live in the decode stack's L1: after the restore
             self._admit(*a)
+        self._after_prefill()
         return out
+
+    def _after_prefill(self):
+        """(1) leak check: device memory allocated after a prefill equals the level after the bucket warm-up (every
+        prefill program and its CCL semaphores exist from the warm-up on; per-call tensors are freed) -- any growth
+        fails. (2) INTERIM (REPORT choices; drop once the QSA prefill is fixed-shape): re-capture the decode trace, so
+        it is recorded against the allocations as they are now (QSA prefill can still compile programs per position
+        after the warm-up). Capture records commands and executes nothing (tests/test_generator_e2e.py --recapture)."""
+        if self.ds is None or self.ds.tid is None:
+            return
+        ttnn.synchronize_device(self.mesh)
+        now = _alloc_bytes(self.mesh)
+        base = getattr(self, "alloc_base", None)
+        if base is not None and any(n > b for n, b in zip(now, base)):
+            raise RuntimeError(f"device memory grew across a prefill (DRAM, L1, L1_SMALL bytes): {base} -> {now}")
+        if os.environ.get("QWEN4_RECAPTURE_AFTER_PREFILL", "1") == "1":
+            t0 = time.time()
+            self.ds.capture()
+            ttnn.synchronize_device(self.mesh)
+            self.timing["recaptures"] = self.timing.get("recaptures", 0) + 1
+            self.timing["recapture_s"] = self.timing.get("recapture_s", 0.0) + time.time() - t0
 
     def _prefill_rows(self, tokens, starts, ends, page_table, slots, groups, ckpt_pos, sampling, intermediate, out,
                       admits):  # fmt: skip
