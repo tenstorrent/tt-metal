@@ -6,8 +6,9 @@ ttnn.group_norm's compatibility with the previous (native) group_norm API.
 
   * every native argument is accepted; the ones the op no longer needs are ignored, so a call written against the
     native API returns bit-identical results to the same call without them, and each warns once per process.
-  * inplace=None (the default) runs in place exactly where the native default (True) succeeded: a sharded input
-    without output_tensor.
+  * inplace=None (the Python default) runs in place exactly where the native default (True) succeeded: a sharded
+    input without output_tensor. The C++ default (std::nullopt) stays out of place, as native's was, and warns once
+    on a sharded input that it will change.
   * the native helpers the op no longer needs are still there and return what they returned before.
 """
 
@@ -393,6 +394,86 @@ def test_default_sharded_with_output_tensor_writes_output(device):
     assert torch.equal(ttnn.to_torch(tt_x), before)
     reference = ttnn.group_norm(tt_x, 32, epsilon=EPS, inplace=False)
     assert torch.equal(ttnn.to_torch(out), ttnn.to_torch(reference))
+
+
+# --- C++ inplace default -----------------------------------------------------------------------------------------
+
+group_norm_cpp = ttnn._ttnn.operations.normalization._group_norm_cpp
+
+INPLACE_DEFAULT_WARNING = "inplace was not given for a sharded input"
+
+
+@pytest.mark.parametrize("layout", [RM, TILE], ids=["rm", "tile"])
+def test_cpp_default_sharded_out_of_place_and_warns(device, layout, capfd):
+    """ttnn::group_norm's std::nullopt ran out of place natively; it still does, and warns once that it will change."""
+    torch.manual_seed(0)
+    shape = (1, 1, 256, 640)
+    x = torch.randn(shape).to(torch.bfloat16)
+    mem = block_shard_memory_config(shape, (4, 4), layout=layout, dtype=BF16, device=device)
+    tt_x = create_ttnn_input_tensor(x, device, dtype=BF16, layout=layout, memory_config=mem)
+    gamma, beta = _affine(device, shape[-1])
+    before = ttnn.to_torch(tt_x)
+    reset_deprecation_warnings()
+    capfd.readouterr()
+
+    out = group_norm_cpp(tt_x, 32, weight=gamma, bias=beta, epsilon=EPS)
+    group_norm_cpp(tt_x, 32, weight=gamma, bias=beta, epsilon=EPS)
+
+    captured = capfd.readouterr()
+    assert (captured.out + captured.err).count(INPLACE_DEFAULT_WARNING) == 1, captured.out + captured.err
+    assert out.buffer_address() != tt_x.buffer_address()
+    assert out.memory_config() == mem
+    assert torch.equal(ttnn.to_torch(tt_x), before)
+    reference = ttnn.group_norm(tt_x, 32, weight=gamma, bias=beta, epsilon=EPS, inplace=False)
+    assert torch.equal(ttnn.to_torch(out), ttnn.to_torch(reference))
+
+
+@pytest.mark.parametrize("inplace", [True, False], ids=["inplace_true", "inplace_false"])
+def test_cpp_explicit_inplace_sharded_no_warning(device, inplace, capfd):
+    torch.manual_seed(0)
+    shape = (1, 1, 256, 640)
+    x = torch.randn(shape).to(torch.bfloat16)
+    mem = block_shard_memory_config(shape, (4, 4), layout=RM, dtype=BF16, device=device)
+    tt_x = create_ttnn_input_tensor(x, device, dtype=BF16, layout=RM, memory_config=mem)
+    address = tt_x.buffer_address()
+    reset_deprecation_warnings()
+    capfd.readouterr()
+
+    out = group_norm_cpp(tt_x, 32, epsilon=EPS, inplace=inplace)
+
+    captured = capfd.readouterr()
+    assert INPLACE_DEFAULT_WARNING not in captured.out + captured.err
+    assert (out.buffer_address() == address) == inplace
+
+
+def test_cpp_default_interleaved_no_warning(device, capfd):
+    """Out of place is also the preferred default for an interleaved input, so nothing will change and nothing warns."""
+    torch.manual_seed(0)
+    shape = (1, 1, 256, 640)
+    tt_x = create_ttnn_input_tensor(torch.randn(shape).to(torch.bfloat16), device, dtype=BF16, layout=TILE)
+    reset_deprecation_warnings()
+    capfd.readouterr()
+
+    out = group_norm_cpp(tt_x, 32, epsilon=EPS)
+
+    captured = capfd.readouterr()
+    assert INPLACE_DEFAULT_WARNING not in captured.out + captured.err
+    assert out.buffer_address() != tt_x.buffer_address()
+
+
+def test_python_default_sharded_no_warning(device, capfd):
+    torch.manual_seed(0)
+    shape = (1, 1, 256, 640)
+    x = torch.randn(shape).to(torch.bfloat16)
+    mem = block_shard_memory_config(shape, (4, 4), layout=RM, dtype=BF16, device=device)
+    tt_x = create_ttnn_input_tensor(x, device, dtype=BF16, layout=RM, memory_config=mem)
+    reset_deprecation_warnings()
+    capfd.readouterr()
+
+    ttnn.group_norm(tt_x, 32, epsilon=EPS)
+
+    captured = capfd.readouterr()
+    assert INPLACE_DEFAULT_WARNING not in captured.out + captured.err
 
 
 # --- restored helpers ---------------------------------------------------------------------------------------------
