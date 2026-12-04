@@ -113,13 +113,26 @@ def use_l1_pool(b: MkBuilder, pool: dict | None, extra=None):
         return
     orig = b.l1_sharded
     n = [0]
+    # pool["__shared__"] (optional): one dict for every program kind; tensors > 4 KB per shard (per-step scratch, never
+    # state that persists across steps) go there, keyed by signature + occurrence in this program, so programs of
+    # different kinds share them too (they run one after another)
+    shared = pool.get("__shared__")
+    occ: dict = {}
 
     def l1_sharded(cores, shard_shape, dtype, tile_rows=None, layout=None):
-        key = (n[0], tuple(tuple(int(v) for v in c) for c in cores), tuple(shard_shape), dtype, tile_rows, str(layout))
+        sig = (tuple(tuple(int(v) for v in c) for c in cores), tuple(shard_shape), dtype, tile_rows, str(layout))
+        nbytes = {"bf16": 2, "bf8": 1}.get(dtype, 4)
+        for v in shard_shape:
+            nbytes *= int(v)
+        if shared is not None and nbytes > 4096:
+            occ[sig] = occ.get(sig, -1) + 1
+            dpool, key = shared, (occ[sig],) + sig
+        else:
+            dpool, key = pool, (n[0],) + sig
         n[0] += 1
-        t = pool.get(key)
+        t = dpool.get(key)
         if t is None:
-            t = pool[key] = orig(cores, shard_shape, dtype, tile_rows=tile_rows, layout=layout)
+            t = dpool[key] = orig(cores, shard_shape, dtype, tile_rows=tile_rows, layout=layout)
         else:
             b.extra_tensors.append(t)
         return t

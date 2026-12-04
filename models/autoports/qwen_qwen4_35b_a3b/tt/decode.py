@@ -70,6 +70,7 @@ class DecodeStack:
         if self.gdn_pos and getattr(state, "shared_pos", None) is None:
             raise ValueError("gdn_pos needs the state's shared position tensor (a QSA layer in DeviceState(layers=))")
         self.stream = GrStream(mesh, B, glue_cores(mesh, B, tiny))
+        self.shared_pool = {}
         self.pools = {"gdn": {}, "qsa": {}}
         if os.environ.get("QMK_NO_POOL"):  # debug: no L1 sharing between layer programs (each its own scratch)
             self.pools = _NoPool()
@@ -101,6 +102,9 @@ class DecodeStack:
         # pass 2 of build_programs shows each program only the L1 tensors of the programs built before it, but the pools
         # of later program kinds (QSA, head) were allocated lower in pass 1: every program also sees every pool
         fns = [lambda ex, f=f: f(lambda: ex() + self._pool_tensors()) for f in fns]
+        if not isinstance(self.pools, _NoPool) and not os.environ.get("QMK_KIND_POOLS"):
+            for pool in self.pools.values():  # large scratch shared by every program kind (use_l1_pool)
+                pool["__shared__"] = self.shared_pool
         hs = build_programs(fns)
         self.keys = keys  # (kind, L) per program, in run order
         if os.environ.get("QMK_L1_MAP"):
@@ -134,7 +138,8 @@ class DecodeStack:
         """the pooled L1 tensors of every program kind"""
         if isinstance(self.pools, _NoPool):
             return []
-        return [t for pool in self.pools.values() for t in pool.values()]
+        out = [t for pool in self.pools.values() for k, t in pool.items() if k != "__shared__"]
+        return out + list(self.shared_pool.values())
 
     def _build(self, L, l1_extra, ple=False):
         mesh, B, state, tiny, probe = self.mesh, self.B, self.state, self.tiny, self.probe
