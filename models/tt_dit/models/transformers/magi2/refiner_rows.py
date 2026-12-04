@@ -46,7 +46,8 @@ def rs_axes(layout) -> list:
 # "rm": host <-> device transfers of the row-split inputs / outputs in row-major layout, tilized / untilized on device
 # (the host tilize of [P, C] over 32 devices is slow); data movement only
 IO = {"rm": os.environ.get("MAGI2_RF_RMIO", "1") == "1",
-      "vio": os.environ.get("MAGI2_RF_VIO", "0") == "1"}  # a51: RowSeq.upload_video / download_video  # fmt: skip
+      # a51: RowSeq.upload_video / download_video, default on (254737: 11.91 -> 11.54 s per CFG pass, bit-identical)
+      "vio": os.environ.get("MAGI2_RF_VIO", "1") == "1"}  # fmt: skip
 
 
 def rs_upload(layout, host: torch.Tensor, dtype=ttnn.float32) -> ttnn.Tensor:
