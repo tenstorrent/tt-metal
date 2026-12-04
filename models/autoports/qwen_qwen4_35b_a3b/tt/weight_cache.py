@@ -52,9 +52,14 @@ import ttnn
 MF = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPO = os.path.abspath(os.path.join(MF, "..", "..", ".."))
 DEFAULT_ROOT = "/home/ubuntu/bringup/cache"
-CAPTURE_VERSION = 5  # bump when this file's capture recipe changes
+CAPTURE_VERSION = 6  # bump when this file's capture recipe changes
 NLAYERS = 40
-VARIANTS = (8, 16, 32)  # batch buckets whose GR layouts are captured: (NG, HV) = (16, 1), (32, 1), (32, 2)
+VARIANTS = (
+    1,
+    8,
+    16,
+    32,
+)  # batch buckets whose GR layouts are captured: (NG, HV, XL) = (16, 1, 0), (16, 1, 1), (32, 1, 1), (32, 2, 1)
 QSA_LAYERS = tuple(range(3, 40, 4))
 PLE_LAYER = 1
 PRODUCER = (4, 4)
@@ -179,9 +184,10 @@ def layout_probe(mesh, rpb: int = 3) -> dict:
         capture_matvec(ctx, mesh, rpb, "p_bf16", r(2048, 257), "bf16")
         capture_matvec(ctx, mesh, rpb, "p_odd", [r(1024, 2048) for _ in range(4)], "bf8")
         w = GrWeights(r(8192), r(256, 8192), r(8192, 256), r(4, 8192))
-        for bt in (8, 16):
+        for bt in (1, 8, 16):
             capture_gr(ctx, mesh, rpb, "pg", w, "bf16", bt)
-            ctx.records[f"pg_up.ng{bt}"] = ctx.records.pop("pg_up")
+            ctx.records[f"pg_up.b{bt}"] = ctx.records.pop("pg_up")
+            ctx.records[f"pg_down.b{bt}"] = ctx.records.pop("pg_down")
         for ks in (2, 8):
             capture_experts(ctx, mesh, rpb, f"pe{ks}", [r(3, 2048, 256) for _ in range(4)],
                             [r(3, 128, 2048) for _ in range(4)], "bf8", ks=ks)  # fmt: skip
@@ -347,8 +353,8 @@ def _check_item(ctx, stage, it, mc):
                              f"(precision / stage parameters differ from the cache)")  # fmt: skip
     if it.get("ng") is not None and ctx.batch is not None:
         key = _layout_key(ctx.b.batch)
-        if key != (it["ng"], it.get("hv") or 1):
-            raise StaleCache(f"stage '{stage.name}': cached for (NG, HV) = ({it['ng']}, {it.get('hv') or 1}) (batch "
+        if key != _item_key(it):
+            raise StaleCache(f"stage '{stage.name}': cached for (NG, HV, XL) = {_item_key(it)} (batch "
                              f"{ctx.batch}), the builder has batch {ctx.b.batch} {key}")  # fmt: skip
     if mc is not None and it.get("mc") is not None and _mc_json(mc) != it["mc"]:
         raise StaleCache(f"stage '{stage.name}': memory config {_mc_json(mc)} != cached {it['mc']}")
@@ -405,35 +411,43 @@ def capture_gr(ctx, mesh, rpb, name, w, wdtype, batch):
 
 
 def _layout_key(batch: int) -> tuple:
-    """(NG, HV) of the GR layout at a batch: the variants of the GR weights"""
-    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gr_stage import Layout
+    """(NG, HV, XL) of the GR layout at a batch: the variants of the GR weights (XL: x_local W_down, gr_x_local)"""
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gr_stage import Layout, gr_x_local
 
     lay = Layout(batch)
-    return lay.NG, lay.HV
+    return lay.NG, lay.HV, int(gr_x_local(lay))
+
+
+def _item_key(it) -> tuple:
+    hv = it.get("hv") or 1
+    return it["ng"], hv, it.get("xl", int(hv != 1))
 
 
 def _vsuffix(batch: int) -> str:
-    ng, hv = _layout_key(batch)
-    return f"ng{ng}" + (f"h{hv}" if hv != 1 else "")
+    ng, hv, xl = _layout_key(batch)
+    return f"ng{ng}" + (f"h{hv}" if hv != 1 else "") + ("x" if xl and hv == 1 else "")
 
 
 def _parse_var(var: str):
     """ "ng16" -> (16, 1), "ng32h2" -> (32, 2), other -> (None, None)"""
-    m = re.fullmatch(r"ng(\d+)(?:h(\d+))?", var)
-    return (int(m.group(1)), int(m.group(2) or 1)) if m else (None, None)
+    m = re.fullmatch(r"ng(\d+)(?:h(\d+))?(x)?", var)
+    if not m:
+        return None, None, None
+    hv = int(m.group(2) or 1)
+    return int(m.group(1)), hv, int(hv != 1 or bool(m.group(3)))
 
 
 def _gr_order(variants):
     """two-halves (HV 2) layouts first: their W_down variant is renamed away before the HV 1 W_down (shared by the HV 1
     layouts) is captured"""
-    return sorted(variants, key=lambda bt: -_layout_key(bt)[1])
+    return sorted(variants, key=lambda bt: -int(_layout_key(bt)[1] != 1 or _layout_key(bt)[2]))
 
 
 def _gr_rename(ctx, nm: str, bt: int):
     """W_up per (NG, HV); W_down (| W_inj) is shared by the HV 1 layouts (identical blobs), its own variant at HV 2"""
     v = _vsuffix(bt)
     ctx.records[f"{nm}_up.{v}"] = ctx.records.pop(f"{nm}_up")
-    if _layout_key(bt)[1] != 1:
+    if _layout_key(bt)[1] != 1 or _layout_key(bt)[2]:
         ctx.records[f"{nm}_down.{v}"] = ctx.records.pop(f"{nm}_down")
 
 
@@ -538,7 +552,7 @@ def _dump_records(ctx, mesh, ldir, only_after=None) -> dict:
         it = dict(files=files, rep=bool(rep), dtype=str(shards[0].dtype).split(".")[-1],
                   shape=list(shards[0].shape), layout=str(shards[0].layout).split(".")[-1], sig=sig,
                   mc=_mc_json(r["mc"]) if r["mc"] is not None and r["mc"].shard_spec is not None else None,
-                  ng=_parse_var(var)[0], hv=_parse_var(var)[1],
+                  ng=_parse_var(var)[0], hv=_parse_var(var)[1], xl=_parse_var(var)[2],
                   bytes=sum(os.path.getsize(os.path.join(ldir, f)) for f in files))  # fmt: skip
         items[name] = it
     return items
@@ -707,16 +721,16 @@ def _load_host(ldir, it, pool=None):
 
 
 def _plan(out_dir, L, batch):
-    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gr_stage import Layout
+    pass
 
     lname = L if isinstance(L, str) else f"layer_{L:02d}"
     ldir = os.path.join(out_dir, lname)
     man = json.load(open(os.path.join(ldir, "manifest.json")))
-    key = (Layout(batch).NG, Layout(batch).HV)
+    key = _layout_key(batch)
     want = {}
     # shared items first, then this layout's variants (an HV 2 W_down variant replaces the shared W_down)
     for name, it in sorted(man["items"].items(), key=lambda kv: kv[1]["ng"] is not None):
-        if it["ng"] is not None and (it["ng"], it.get("hv") or 1) != key:
+        if it["ng"] is not None and _item_key(it) != key:
             continue
         want[name.split(".ng")[0]] = (name, it)
     return ldir, man, want

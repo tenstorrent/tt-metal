@@ -86,6 +86,13 @@ def _mat_to_stream(m: torch.Tensor) -> torch.Tensor:
     return t.reshape(-1)
 
 
+def gr_x_local(lay) -> bool:
+    """the default W_down form of a (replicated) GR layout: x_local (x_land 2048 wide, 4 K-group partials) at HV 2 and
+    from RB >= QMK_GR_XL_RB (8: B 5..16; x_land 8192 wide at TR 8 was 128 KB of the stack's lockstep L1). The weight
+    cache keys its W_down variants on it (weight_cache._layout_key)"""
+    return lay.HV == 2 or lay.RB >= int(os.environ.get("QMK_GR_XL_RB", 8))
+
+
 class Layout:
     """the flat layout of a batch: HV halves (2 if B > 16) of RB rows, NG cores x T tiles per branch, NQ pages per core
     and half (half v: pages v NQ .. v NQ + NQ - 1, rows 16 v ..)"""
@@ -416,9 +423,9 @@ def add_gr_read(b, name: str, stream: GrStream, w: GrWeights, *, wdtype: str = "
     assert not rd.sh or tr == lay.RB * lay.HV, f"branch-sharded GR needs tiny tiles (tile rows {tr}, glue {lay.RB})"
     # x_local W_down (matvec kgroups = 4, x_local): every reader computes one K group (2048 columns of n) and finds it
     # at x landing tile 0 -> x_land 2048 wide instead of 8192 (TR 32: 128 KB, not 512); the 4 partials are summed in
-    # gr_mid. Default for B > 16 (TR 32); QMK_GR_XL = 0 / 1 overrides (needs RB >= 2)
+    # gr_mid. Default: gr_x_local (HV 2, RB >= 8); QMK_GR_XL = 0 / 1 overrides (needs RB >= 2)
     xl_env = os.environ.get("QMK_GR_XL")
-    rd.xl = (HV == 2 and not rd.sh) if xl_env is None else (xl_env == "1")
+    rd.xl = (gr_x_local(lay) and not rd.sh) if xl_env is None else (xl_env == "1")
     assert not (rd.xl and rd.sh), "x_local is for the replicated GR (sharded: W_down has K 2048)"
     assert not rd.xl or RB >= 2, "GR x_local needs RB >= 2"
     rd.dg = 4 if rd.xl else 1
