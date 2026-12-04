@@ -240,8 +240,10 @@ def pftracy(ctx, rows_list=None, seed=51):
     def dump(seg):
         ttnn.ReadDeviceProfiler(md)
         fs = glob.glob(
+            "/home/container_app_user/tt-metal/generated/profiler/.logs/cpp_device_perf_report.csv"
+        ) + glob.glob(
             "/home/container_app_user/tt-metal/generated/profiler/**/cpp_device_perf_report.csv", recursive=True
-        )
+        )  # (** skips the hidden .logs dir: the explicit .logs path is the hy4prof profiler path fix)
         if not fs:
             print("DEMO_PROF no csv found after", seg, flush=True)
             return
@@ -285,21 +287,37 @@ SCENARIOS.update({"pflayer": pflayer, "pftracy": pftracy})
 
 def lgsweep(ctx, L=None, seed=71):
     """one cold prefill of an L-token prompt (row 0, pool path) per flag configuration IN THE SAME BOOT (flags are read per call): logits of the last prompt token compared with the first (no-flag) run.
-    DEMO_LGL=<tokens> (default 16384), DEMO_LGCFG = ';'-separated configs 'name:FLAG=1,FLAG=1' (default: every hy4opt flag alone and all)."""
-    import torch
+    DEMO_LGL=<tokens> (default 16384), DEMO_LGCFG = ';'-separated configs 'name:FLAG=1,FLAG=1' (default: every hy4opt flag alone and all).
+    """
 
     L = L or int(os.environ.get("DEMO_LGL", "16384"))
     cfgs = os.environ.get("DEMO_LGCFG")
     if cfgs:
         cfgs = [c.split(":", 1) for c in cfgs.split(";")]
     else:
-        allf = ["HY4_OPT_MERGE", "HY4_OPT_TILESCALE", "HY4_OPT_RS", "HY4_PF_SKIPHEAD", "TP32PF_PADSPREAD", "TP32PF_SPLITMT", "TP32PF_K2_SPREAD"]
+        allf = [
+            "HY4_OPT_MERGE",
+            "HY4_OPT_TILESCALE",
+            "HY4_OPT_RS",
+            "HY4_PF_SKIPHEAD",
+            "TP32PF_PADSPREAD",
+            "TP32PF_SPLITMT",
+            "TP32PF_K2_SPREAD",
+        ]
         cfgs = [["ctl", ""], ["ctl2", ""]] + [[f.lower(), f"{f}={'8' if f.endswith('SPLITMT') else '1'}"] for f in allf]
         cfgs.append(["all", ",".join(f"{f}={'8' if f.endswith('SPLITMT') else '1'}" for f in allf)])
     eng = ctx.eng
     S.set_pfx(ctx, False)
     pr = {0: S.prompt(seed, L)}
-    keys = ["HY4_OPT_MERGE", "HY4_OPT_TILESCALE", "HY4_OPT_RS", "HY4_PF_SKIPHEAD", "TP32PF_PADSPREAD", "TP32PF_SPLITMT", "TP32PF_K2_SPREAD"]
+    keys = [
+        "HY4_OPT_MERGE",
+        "HY4_OPT_TILESCALE",
+        "HY4_OPT_RS",
+        "HY4_PF_SKIPHEAD",
+        "TP32PF_PADSPREAD",
+        "TP32PF_SPLITMT",
+        "TP32PF_K2_SPREAD",
+    ]
     base = None
     for name, flags in cfgs:
         for k in keys:
@@ -328,7 +346,15 @@ def rows4(ctx, L=None, reps=None, seed=81):
 
     L = L or int(os.environ.get("DEMO_R4_L", "4096"))
     reps = reps or int(os.environ.get("DEMO_R4_REPS", "3"))
-    keys = ["HY4_OPT_MERGE", "HY4_OPT_TILESCALE", "HY4_OPT_RS", "HY4_PF_SKIPHEAD", "TP32PF_PADSPREAD", "TP32PF_SPLITMT", "TP32PF_K2_SPREAD"]
+    keys = [
+        "HY4_OPT_MERGE",
+        "HY4_OPT_TILESCALE",
+        "HY4_OPT_RS",
+        "HY4_PF_SKIPHEAD",
+        "TP32PF_PADSPREAD",
+        "TP32PF_SPLITMT",
+        "TP32PF_K2_SPREAD",
+    ]
     cfgs = [c.split(":", 1) for c in os.environ.get("DEMO_R4_CFG", "ctl:").split(";")]
     eng = ctx.eng
     S.set_pfx(ctx, False)
@@ -357,7 +383,15 @@ SCENARIOS.update({"rows4": rows4})
 def ladder(ctx, rounds=32):
     """hang bisect (hy4opt e2e perf scenario hung twice with the flags on, in a prefill that follows decode rounds): per flag configuration the perf ladder (1-row prefill, release, 4-row prefill, decode rounds) at DEMO_LAD_L (default 8192,16384), flags toggled per call in ONE (warm) boot.
     DEMO_LAD_CFG 'name:FLAG=v,...;...'."""
-    keys = ["HY4_OPT_MERGE", "HY4_OPT_TILESCALE", "HY4_OPT_RS", "HY4_PF_SKIPHEAD", "TP32PF_PADSPREAD", "TP32PF_SPLITMT", "TP32PF_K2_SPREAD"]
+    keys = [
+        "HY4_OPT_MERGE",
+        "HY4_OPT_TILESCALE",
+        "HY4_OPT_RS",
+        "HY4_PF_SKIPHEAD",
+        "TP32PF_PADSPREAD",
+        "TP32PF_SPLITMT",
+        "TP32PF_K2_SPREAD",
+    ]
     sizes = [int(x) for x in os.environ.get("DEMO_LAD_L", "8192,16384").split(",")]
     cfgs = [c.split(":", 1) for c in os.environ.get("DEMO_LAD_CFG", "ctl:").split(";")]
     eng = ctx.eng
