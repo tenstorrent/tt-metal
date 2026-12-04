@@ -42,7 +42,7 @@ tt::tt_metal::ProgramDescriptor receive_program_factory(
     // program!
     tt::tt_metal::ProgramDescriptor desc;
 
-    tt::DataFormat inter_dataformat = tt::tt_metal::datatype_to_dataformat_converter(intermediate_tensor.dtype());
+    tt::DataFormat output_dataformat = tt::tt_metal::datatype_to_dataformat_converter(output_tensor.dtype());
 
     // CB for packet headers
     constexpr auto packet_header_cb_id = tt::CBIndex::c_0;
@@ -66,21 +66,24 @@ tt::tt_metal::ProgramDescriptor receive_program_factory(
         .core_ranges = all_cores,
         .format_descriptors = {{tt::tt_metal::CBFormatDescriptor{
             .buffer_index = static_cast<uint8_t>(packet_cb_id),
-            .data_format = inter_dataformat,
+            .data_format = output_dataformat,
             .page_size = packet_size_bytes,
         }}},
     });
 
     // CB for sender reader->writer kernels
     constexpr auto receiver_cb_id = tt::CBIndex::c_2;
+    // DRAM transfers need the L1 side aligned like the DRAM side, so a CB slot is padded to the larger alignment.
+    const uint32_t cb_slot_alignment = std::max(l1_alignment, tt::tt_metal::hal::get_dram_alignment());
+    const uint32_t cb_page_size_bytes = tt::round_up(output_page_size_bytes, cb_slot_alignment);
     const uint32_t cb_num_pages = 3 * num_pages_per_packet;
     desc.cbs.push_back(tt::tt_metal::CBDescriptor{
-        .total_size = cb_num_pages * output_page_size_bytes,
+        .total_size = cb_num_pages * cb_page_size_bytes,
         .core_ranges = all_cores,
         .format_descriptors = {{tt::tt_metal::CBFormatDescriptor{
             .buffer_index = static_cast<uint8_t>(receiver_cb_id),
-            .data_format = inter_dataformat,
-            .page_size = output_page_size_bytes,
+            .data_format = output_dataformat,
+            .page_size = cb_page_size_bytes,
         }}},
     });
 

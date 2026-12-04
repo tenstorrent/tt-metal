@@ -8,8 +8,8 @@ binary_ng with MX (OCP microscaling) tensors on Quasar's native factory, checked
 The unpacker decodes MX to Float16_b, the kernel computes in bfloat16, and the packer encodes MX. The oracle takes the
 same steps from the bytes that the device holds (binary_ng_mx_test_utils.py): the reference decoder of
 mx_reference_codec.py, the kernel's bfloat16 model, and the reference encoder. It never reads an MX value through the
-ttnn MX codec. Each case first asserts that the native factory ran its op (the op bound kernels_qsr/ sources only),
-and then compares the output with the oracle: 0 differing elements.
+ttnn MX codec. Each case compares the output with the oracle: 0 differing elements. On Quasar the native factory is
+the only factory of the default path (the Metal 2.0 factory is fenced), so an op that returns ran native.
 
 - test_add_mx_in_mx_out, test_add_bf16_in_mx_out, test_add_mx_in_bf16_out: every MX dtype through the unpacker and
   the packer, on the FPU kernel (add), in DRAM.
@@ -46,7 +46,6 @@ from tests.ttnn.nightly.unit_tests.operations.experimental.quasar.binary_ng_quas
     _fpu_aligned_sum,
     _sfpu_multiply_bf16,
     _sfpu_square_bf16,
-    bound_kernel_sources,
 )
 from tt_py_test_utils_common.utility_functions import is_quasar
 
@@ -76,9 +75,7 @@ def test_add_mx_in_mx_out(device, dtype, shape):
     torch.manual_seed(0)
     ta, a = _mx_input(device, torch.randn(shape, dtype=torch.float32), dtype)
     tb, b = _mx_input(device, torch.randn(shape, dtype=torch.float32), dtype)
-    before = bound_kernel_sources()
     tc = ttnn.experimental.quasar.add(ta, tb)
-    mx.assert_native(before, "add")
 
     assert tc.dtype == dtype, f"output dtype {tc.dtype}, expected {dtype}"
     wrong = mx.mx_output_wrong(tc, _fpu_add_bf16(a, b))
@@ -93,9 +90,7 @@ def test_add_bf16_in_mx_out(device, dtype, shape):
     torch.manual_seed(0)
     ta, a = _bf16_input(device, torch.randn(shape, dtype=torch.bfloat16))
     tb, b = _bf16_input(device, torch.randn(shape, dtype=torch.bfloat16))
-    before = bound_kernel_sources()
     tc = ttnn.experimental.quasar.add(ta, tb, dtype=dtype)
-    mx.assert_native(before, "add")
 
     assert tc.dtype == dtype, f"output dtype {tc.dtype}, expected {dtype}"
     wrong = mx.mx_output_wrong(tc, _fpu_add_bf16(a, b))
@@ -109,9 +104,7 @@ def test_add_mx_in_bf16_out(device, dtype, shape):
     torch.manual_seed(0)
     ta, a = _mx_input(device, torch.randn(shape, dtype=torch.float32), dtype)
     tb, b = _mx_input(device, torch.randn(shape, dtype=torch.float32), dtype)
-    before = bound_kernel_sources()
     tc = ttnn.experimental.quasar.add(ta, tb, dtype=ttnn.bfloat16)
-    mx.assert_native(before, "add")
 
     assert tc.dtype == ttnn.bfloat16, f"output dtype {tc.dtype}, expected bfloat16"
     wrong = mx.bf16_output_wrong(tc, _fpu_add_bf16(a, b))
@@ -130,9 +123,7 @@ def test_multiply_mx_sfpu(device, direction):
     else:
         ta, a = _bf16_input(device, torch.randn(_SWEEP_SHAPE, dtype=torch.bfloat16))
         tb, b = _bf16_input(device, torch.randn(_SWEEP_SHAPE, dtype=torch.bfloat16))
-    before = bound_kernel_sources()
     tc = ttnn.experimental.quasar.multiply(ta, tb, dtype=ttnn.mxint8)
-    mx.assert_native(before, "multiply")
 
     assert tc.dtype == ttnn.mxint8, f"output dtype {tc.dtype}, expected mxint8"
     wrong = mx.mx_output_wrong(tc, _sfpu_multiply_bf16(a, b))
@@ -193,9 +184,7 @@ def test_add_mx_placement(device, dtype, placement):
     torch.manual_seed(0)
     ta, a = _mx_input(device, torch.randn(shape, dtype=torch.float32), dtype, _MEMORY[a_mem](device))
     tb, b = _mx_input(device, torch.randn(shape, dtype=torch.float32), dtype, _MEMORY[b_mem](device))
-    before = bound_kernel_sources()
     tc = ttnn.experimental.quasar.add(ta, tb, memory_config=_MEMORY[out_mem](device))
-    mx.assert_native(before, f"add at {placement}")
 
     assert tc.dtype == dtype, f"output dtype {tc.dtype}, expected {dtype}"
     wrong = mx.mx_output_wrong(tc, _fpu_add_bf16(a, b))
@@ -210,9 +199,7 @@ def test_add_mx_outer_broadcast(device):
     torch.manual_seed(0)
     ta, a = _mx_input(device, torch.randn((2, 2, 2 * 32, 2 * 32), dtype=torch.float32), ttnn.mxint8)
     tb, b = _mx_input(device, torch.randn((1, 2, 2 * 32, 2 * 32), dtype=torch.float32), ttnn.mxint8)
-    before = bound_kernel_sources()
     tc = ttnn.experimental.quasar.add(ta, tb)
-    mx.assert_native(before, "add with an outer broadcast")
 
     assert tc.dtype == ttnn.mxint8 and tuple(tc.shape) == tuple(ta.shape), f"output {tc.dtype} {tuple(tc.shape)}"
     wrong = mx.mx_output_wrong(tc, _fpu_add_bf16(a, b.expand(a.shape)))
@@ -231,9 +218,7 @@ def test_add_mx_subtile_broadcast(device, b_shape, operand):
     tb, b = _mx_input(device, torch.randn(b_shape, dtype=torch.float32), ttnn.mxint8)
     if operand == "a":
         ta, tb, a, b = tb, ta, b, a
-    before = bound_kernel_sources()
     tc = ttnn.experimental.quasar.add(ta, tb)
-    mx.assert_native(before, "add with a subtile broadcast")
 
     assert tc.dtype == ttnn.mxint8 and tuple(tc.shape) == full_shape, f"output {tc.dtype} {tuple(tc.shape)}"
     wrong = mx.mx_output_wrong(tc, _fpu_add_bf16(a.expand(full_shape), b.expand(full_shape)))
@@ -250,9 +235,7 @@ def test_add_mx_with_bf16_operand(device, mx_operand, out_dtype):
     tm, m = _mx_input(device, torch.randn(shape, dtype=torch.float32), ttnn.mxint8)
     tb, b16 = _bf16_input(device, torch.randn(shape, dtype=torch.bfloat16))
     ta, tb2, a, b = (tm, tb, m, b16) if mx_operand == "a" else (tb, tm, b16, m)
-    before = bound_kernel_sources()
     tc = ttnn.experimental.quasar.add(ta, tb2, **({} if out_dtype is None else {"dtype": out_dtype}))
-    mx.assert_native(before, "add of an MX and a bf16 operand")
 
     expected_dtype = out_dtype if out_dtype is not None else (ttnn.mxint8 if mx_operand == "a" else ttnn.bfloat16)
     assert tc.dtype == expected_dtype, f"output dtype {tc.dtype}, expected {expected_dtype}"
@@ -287,10 +270,8 @@ def test_mx_program_cache(device, sequence):
             tb, b = _mx_input(device, y, in_dtype)
         what = f"add {step} ({in_dtype} to {out_dtype})"
         entries = device.num_program_cache_entries()
-        before = bound_kernel_sources()
         tc = ttnn.experimental.quasar.add(ta, tb, dtype=out_dtype)
         assert device.num_program_cache_entries() == entries + 1, f"{what} did not build its own program"
-        mx.assert_native(before, what)
 
         assert tc.dtype == out_dtype, f"{what}: output dtype {tc.dtype}"
         golden = _fpu_add_bf16(a, b)
@@ -337,9 +318,7 @@ def test_mx_partial_tiles(device, case):
     torch.manual_seed(0)
     ta, a = _partial_input(device, torch.randn(_PARTIAL_SHAPE, dtype=torch.float32), in_dtype)
     tb, b = _partial_input(device, torch.randn(_PARTIAL_SHAPE, dtype=torch.float32), in_dtype)
-    before = bound_kernel_sources()
     tc = op(ta, tb, dtype=ttnn.mxint8)
-    mx.assert_native(before, case)
 
     assert tc.dtype == ttnn.mxint8 and tuple(tc.shape) == _PARTIAL_SHAPE, f"output {tc.dtype} {tuple(tc.shape)}"
     h, w = _PARTIAL_SHAPE
@@ -479,9 +458,7 @@ def test_mx_special_codes(device, codes):
         ta, a = _bf16_input(device, x)
         tb, b = _bf16_input(device, torch.zeros_like(x))
         out_dtype = dtype
-    before = bound_kernel_sources()
     tc = ttnn.experimental.quasar.add(ta, tb, dtype=out_dtype)
-    mx.assert_native(before, f"add on {codes}")
 
     golden = _fpu_add_bf16(a, b)
     if direction == "in":
@@ -535,14 +512,10 @@ _NO_FACTORY = "is not supported for a"
 def test_mx_gate_refuses(device, expect_error, refusal):
     control, refused = _GATE_CASES[refusal]
     torch.manual_seed(0)
-    before = bound_kernel_sources()
     control(device)
-    mx.assert_native(before, f"{refusal}: the control")
 
-    before = bound_kernel_sources()
     with expect_error(RuntimeError, _NO_FACTORY):
         refused(device)
-    mx.assert_not_native(before, refusal)
 
 
 # The kernel's bfloat16 result for each op: the FPU add rounds twice, the SFPU multiply truncates.
@@ -629,9 +602,7 @@ def test_mx_classes_run_native(device, case):
     if scalar is not None:
         held = torch.float32 if a_dtype == ttnn.float32 else torch.bfloat16
         tb, b = scalar, torch.full(_SHAPES[1], scalar, dtype=held)
-    before = bound_kernel_sources()
     tc = getattr(ttnn.experimental.quasar, op)(ta, tb, dtype=out_dtype, **activations)
-    mx.assert_native(before, case)
 
     assert tc.dtype == out_dtype
     golden = _mx_class_model(op, a, b, a_dtype, out_dtype, activations)
@@ -703,9 +674,7 @@ def test_mx_fp32_in_special_codes(device, codes):
     cfg = dict(dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     ta, tb = ttnn.from_torch(x, **cfg), ttnn.from_torch(torch.zeros_like(x), **cfg)
     a = ttnn.to_torch(ta).float()
-    before = bound_kernel_sources()
     tc = ttnn.experimental.quasar.add(ta, tb, dtype=dtype)
-    mx.assert_native(before, f"add on fp32 {codes}")
 
     got, want = mx.device_bytes(tc), mx.encode(a, dtype)
     wrong = mx.wrong_elements(mx.decode(got, dtype, shape), mx.decode(want, dtype, shape))

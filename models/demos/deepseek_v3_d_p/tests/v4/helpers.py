@@ -11,7 +11,7 @@ from loguru import logger
 import ttnn
 from models.common.utility_functions import comp_pcc
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params, torus_xy_device_params
-from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import assert_bit_identical
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
 from models.demos.deepseek_v3_d_p.tt.runners.input_prep import prepare_prefill_input_tensor
 
 # How far below its model's floor a CSA layer is graded: with production top-k, bf16 can swap
@@ -122,4 +122,4 @@ def assert_same_on_device(label, first, again):
     for c in range(len(again_outs)):
         taps = [(f"layer {i}", first_layers[i][c], again_layers[i][c]) for i in range(len(again_layers))]
         for name, a, b in [*taps, ("output", first_outs[c], again_outs[c])]:
-            assert_bit_identical(a, b, name=f"[{label}] chunk {c} {name}")
+            assert_equal(a, b, name=f"[{label}] chunk {c} {name}", bitwise=True)

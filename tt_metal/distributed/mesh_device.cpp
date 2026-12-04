@@ -1285,7 +1285,6 @@ bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
         // handled by PersistentL1Arena::Seal's liveness token instead.
         sub_device_manager_tracker_.reset();
         scoped_devices_.reset();
-        parent_mesh_.reset();
         is_internal_state_initialized = false;
         if (distributed_context_) {
             distributed_context_.reset();
@@ -1298,6 +1297,8 @@ bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
         if (metal_env().get_cluster().get_target_device_type() != tt::TargetDevice::Mock) {
             experimental::PinnedMemoryCache::instance().release_for_device(*pimpl_wrapper);
         }
+        // Last: dropping it can destroy the parent, whose MetalContext owns this mesh's devices.
+        parent_mesh_.reset();
     }
 
     // TODO: This assumes only one MeshDevice per MetalEnv.

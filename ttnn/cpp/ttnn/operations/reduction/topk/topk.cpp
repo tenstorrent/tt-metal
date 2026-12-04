@@ -6,6 +6,7 @@
 #include "ttnn/operations/reduction/reduce_op_validation.hpp"
 
 #include "tt-metalium/utils/work_split.hpp"
+#include <tt-metalium/experimental/tensor_prefetcher.hpp>
 #include "tt_stl/assert.hpp"
 #include "ttnn/operations/data_movement/clone/clone.hpp"
 #include "ttnn/operations/data_movement/copy/copy.hpp"
@@ -122,9 +123,10 @@ std::vector<Tensor> post_topk_transform_tensor(
     // OP requires K to be tile-aligned (multiples of 32), but user wants exact K
     // If we had to round up K for op, trim the result down to the requested K value
     if (adjusted_k != k && result[0].logical_shape()[-1] != k) {
-        // The kernels write whole tiles of adjusted_k columns, so for a 4D last-dim call the requested k is a
-        // logical width change on the same buffer; the other cases still go through slice.
-        if (orig_rank == 4 && is_dim_last_idx) {
+        // The kernels write whole tiles of adjusted_k columns, so for a last-dim call of rank 2 to 4 the requested
+        // k is a logical width change on the same buffer (ranks 2 and 3 were only unsqueezed to 4D, and are
+        // squeezed back below); the other cases still go through slice.
+        if (orig_rank >= 2 && orig_rank <= 4 && is_dim_last_idx) {
             for (auto& tensor : result) {
                 auto logical_shape = tensor.logical_shape();
                 logical_shape[3] = k;
@@ -436,7 +438,8 @@ std::vector<Tensor> topk(
     const std::optional<CoreRangeSet>& sub_core_grids,
     const std::optional<Tensor>& indices_tensor,
     std::optional<std::tuple<Tensor&, Tensor&>> preallocated_output_tensors,
-    const bool stable) {
+    const bool stable,
+    std::optional<uint32_t> prefetcher_signal_id) {
     // Store original shape for final output validation
     const ttnn::Shape& original_lshape = input_tensor.logical_shape();
 
@@ -478,6 +481,32 @@ std::vector<Tensor> topk(
     ttnn::Shape desired_final_shape = original_lshape;
     if (rank != 0) {
         desired_final_shape[adjusted_dim] = k;
+    }
+
+    // prefetcher_signal_id: the device op's single output writer raises the signal once the indices have landed,
+    // so the returned indices must be exactly what it wrote. Reject, before anything runs, every call that would
+    // produce them some other way (no device op for rank 0, zero volume or k == 0) or rewrite them after it (the
+    // transpose back for a non-last dim, the reshape back for rank 1 or above 4). The multi-row and large-k
+    // route cases are rejected where they are decided, below.
+    std::optional<uint32_t> prefetcher_signal_addr;
+    if (prefetcher_signal_id.has_value()) {
+        TT_FATAL(
+            rank >= 2 && rank <= 4,
+            "TopK prefetcher_signal_id needs an input of rank 2 to 4, whose indices the device op writes in place; got "
+            "rank {}",
+            rank);
+        TT_FATAL(
+            is_dim_last_idx,
+            "TopK prefetcher_signal_id needs dim to be the last dimension (a transpose would rewrite the indices after "
+            "the signal); got dim={} for rank {}",
+            dim,
+            rank);
+        TT_FATAL(
+            k != 0 && input_tensor.logical_volume() != 0,
+            "TopK prefetcher_signal_id needs k > 0 and a non-empty input: otherwise no topk kernel runs to raise the "
+            "signal");
+        prefetcher_signal_addr = tt::tt_metal::experimental::GetTensorPrefetcherSignalAddress(
+            *input_tensor.device(), prefetcher_signal_id.value());
     }
 
     if (preallocated_output_tensors.has_value()) {
@@ -637,6 +666,12 @@ std::vector<Tensor> topk(
             preallocated_output_tensors.has_value(),
             sub_core_grids.has_value(),
             memory_config)) {
+        TT_FATAL(
+            !prefetcher_signal_addr.has_value(),
+            "TopK prefetcher_signal_id is not supported for an input that takes the large-k route onto "
+            "topk_large_indices (k={}, reduced width {}): several ops write its indices",
+            k,
+            transformed_tensor.padded_shape()[-1]);
         const uint32_t k_rounded =
             operations::reduction::topk::CMAKE_UNIQUE_NAMESPACE::large_k_route_k_multiple *
             tt::div_up(k, operations::reduction::topk::CMAKE_UNIQUE_NAMESPACE::large_k_route_k_multiple);
@@ -739,7 +774,14 @@ std::vector<Tensor> topk(
         used_sub_core_grids,
         padded_indices_tensor,
         output_tensors,
-        k);
+        k,
+        prefetcher_signal_addr);
+    // With a signal, the indices the device op wrote stay allocated until the check below, so no buffer that
+    // post-processing allocates can take their address.
+    std::optional<Tensor> signaled_indices;
+    if (prefetcher_signal_addr.has_value()) {
+        signaled_indices = output_index_tensor;
+    }
 
     // Package results into vector format expected by post-processing
     std::vector<Tensor> output_tensor_vec;
@@ -764,6 +806,17 @@ std::vector<Tensor> topk(
             adjusted_k,
             original_lshape,
             input_memory_config);
+
+    // The signal promises the returned indices: the checks above keep post-processing to views of the buffer the
+    // device op wrote. A view (the reshape back to rank 2 or 3) is a new Buffer object at the same address, so
+    // compare where the indices live rather than which Buffer holds them.
+    if (signaled_indices.has_value()) {
+        const auto* returned = post_transform_output_tensors[1].buffer();
+        const auto* signaled = signaled_indices->buffer();
+        TT_FATAL(
+            returned->address() == signaled->address() && returned->buffer_type() == signaled->buffer_type(),
+            "TopK prefetcher_signal_id: post-processing rewrote the indices after the device op signaled");
+    }
 
     // Check if padding or dtype conversion changed buffer address
     if (preallocated_output_tensors.has_value()) {

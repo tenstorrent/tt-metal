@@ -1361,6 +1361,28 @@ const BlockBufferSet& buffer_set_for_core(const BlockPlan& plan, const tt::tt_me
     return in_cliffrow ? plan.cliffrow : plan.full;
 }
 
+void validate_sub_core_grids_not_empty(const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids) {
+    TT_FATAL(
+        !sub_core_grids.has_value() || sub_core_grids->num_cores() > 0,
+        "sub_core_grids must contain at least one core");
+}
+
+void validate_default_tile(const ttnn::Tensor& tensor, std::string_view op_name, std::string_view tensor_label) {
+    if (tensor.layout() != tt::tt_metal::Layout::TILE) {
+        return;
+    }
+    const auto tile_shape = tensor.tensor_spec().tile().get_tile_shape();
+    TT_FATAL(
+        tile_shape[0] == tt::constants::TILE_HEIGHT && tile_shape[1] == tt::constants::TILE_WIDTH,
+        "{} supports only {}x{} tiles, but {} has a {}x{} tile",
+        op_name,
+        tt::constants::TILE_HEIGHT,
+        tt::constants::TILE_WIDTH,
+        tensor_label,
+        tile_shape[0],
+        tile_shape[1]);
+}
+
 bool codegen_supported_on_arch(const ttnn::Tensor& input) {
     const auto* device = input.device();
     if (device == nullptr) {

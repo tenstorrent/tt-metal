@@ -325,6 +325,12 @@ ttnn::Tensor transpose_impl(
     const auto& input_shape = input_tensor.logical_shape();
     uint32_t normalized_dim1 = input_shape.get_normalized_index(dim1);
     uint32_t normalized_dim2 = input_shape.get_normalized_index(dim2);
+    // Only a transpose that moves data needs a 32x32 tile: swapping a dim with itself, or two size-1 dims, returns the
+    // input. Checked before any typecast or the rank > 4 route runs.
+    if (normalized_dim1 != normalized_dim2 &&
+        !(input_tensor.padded_shape()[normalized_dim1] == 1 && input_tensor.padded_shape()[normalized_dim2] == 1)) {
+        validate_default_tile(input_tensor, "ttnn.transpose");
+    }
 
     Tensor input_unsqueezed = input_tensor;
     const uint32_t initial_rank = input_shape.rank();
