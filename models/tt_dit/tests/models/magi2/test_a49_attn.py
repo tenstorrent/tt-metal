@@ -561,9 +561,10 @@ def test_sdpa_limits_full(mesh_device):
                                memory_config=ttnn.DRAM_MEMORY_CONFIG,
                                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))  # fmt: skip
     hl = heads // tp
-    for kc in [int(x) for x in os.environ.get("MAGI2_SPARSE_KC", "512").split(",")]:
-        for wg in [tuple(int(a) for a in x.split("x")) for x in os.environ.get("MAGI2_SPARSE_GRID", "11x10").split(",")]:
-            for dens in [float(x) for x in os.environ.get("MAGI2_SPARSE_DENS", "1.0,0.5,0.25,0.125").split(",")]:
+    lst = lambda name, d: os.environ.get(name, d).replace("/", ",").split(",")  # noqa: E731  ("/": sbatch --export)
+    for kc in [int(x) for x in lst("MAGI2_SPARSE_KC", "512")]:
+        for wg in [tuple(int(a) for a in x.split("x")) for x in lst("MAGI2_SPARSE_GRID", "11x10")]:
+            for dens in [float(x) for x in lst("MAGI2_SPARSE_DENS", "1.0,0.5,0.25,0.125")]:
                 name = f"sparse_b{block}_k{kc}_g{wg[0]}x{wg[1]}_d{dens}"
                 mg = torch.Generator().manual_seed(11)
                 mask = torch.zeros(sp, 1, nb_pad, sp * nb_pad, dtype=torch.int32)
