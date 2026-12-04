@@ -11,7 +11,10 @@
 #include "ckernel_ops.h"
 #include "ckernel_sfpu.h"
 #include "cmath_common.h"
+#include "hal/cfg.h"
+#include "hal/sync.h"
 #include "llk_math_common.h"
+#include "llk_math_eltwise_sfpu_common.h"
 #include "llk_math_eltwise_unary_datacopy.h"
 #include "llk_sfpu_types.h"
 #include "sfpu/ckernel_sfpu_welfords.h"
@@ -22,28 +25,28 @@ inline void welfords_sfpu_configure_mop();
 template <DstSync Dst>
 inline void _llk_math_welfords_sfpu_start_(const std::uint32_t dst_index)
 {
-    math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
+    hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
 
-    TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::MATH);
+    hal::sync::wait::stall<hal::sync::StallTarget::Sfpu, hal::sync::StallCondition::MathIdle>();
 }
 
 inline void _llk_math_welfords_sfpu_done_()
 {
-    math::clear_dst_reg_addr();
+    hal_lib::clear_dst_reg_addr();
 
-    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU);
+    hal::sync::wait::stall<hal::sync::StallTarget::Config, hal::sync::StallCondition::SfpuIdle>();
 }
 
 inline void _llk_math_welfords_sfpu_inc_dst_face_addr_()
 {
-    math::inc_dst_addr<8>();
-    math::inc_dst_addr<8>();
+    hal_lib::inc_dst_addr_8();
+    hal_lib::inc_dst_addr_8();
 }
 
 inline void _llk_math_welfords_sfpu_init_()
 {
     sfpu::_init_sfpu_config_reg();
-    math::reset_counters(p_setrwc::SET_ABD_F);
+    hal_lib::reset_counters_abd_f();
     _program_welfords_replay_buffer_();
 }
 
@@ -56,7 +59,7 @@ inline void _llk_math_welfords_sfpu_init_()
 inline void _llk_math_two_pass_sfpu_init_()
 {
     sfpu::_init_sfpu_config_reg();
-    math::reset_counters(p_setrwc::SET_ABD_F);
+    hal_lib::reset_counters_abd_f();
 }
 
 /**
@@ -71,8 +74,8 @@ inline void _llk_math_welfords_sfpu_reinit_(const std::uint32_t num_faces, const
     eltwise_unary_configure_addrmod<DataCopyType::A2D>(dst_format);
     eltwise_unary_configure_mop<DataCopyType::A2D, is_fp32_dest_acc_en>(
         p_mova2d::MOV_8_ROWS, 16, ckernel::tensor_shape_from_num_faces(ckernel::MAX_FACE_R_DIM, num_faces), dst_format);
-    TTI_SETC16(CLR_DVALID_SrcA_Disable_ADDR32, 0);
-    math::reset_counters(p_setrwc::SET_ABD_F);
+    hal_lib::enable_src_dvalid_clear();
+    hal_lib::reset_counters_abd_f();
 }
 
 inline void _llk_math_welfords_sfpu_uninit_()
