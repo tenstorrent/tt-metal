@@ -467,7 +467,10 @@ def main():
 
         mesh = open_mesh("torus")
     else:
-        mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 1))
+        from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import KERNEL_CONFIG_KB, worker_l1_size
+
+        # the decode programs' kernel config window (tt/mk/mesh.py, 96 KB): the stage's text is sized for it
+        mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 1), worker_l1_size=worker_l1_size(KERNEL_CONFIG_KB))
     ok = True
     try:
         if not args.time_only:
