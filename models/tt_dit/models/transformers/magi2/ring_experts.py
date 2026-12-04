@@ -54,7 +54,12 @@ from .expert_kernel import (
 )
 from .mhc_mix import KERNEL_DIR
 
-RING = {"on": os.environ.get("MAGI2_RING_EXPERTS", "0") == "1", "calls": 0}
+# min_rows: rows per device below which the gathered path runs: each hop re-reads the weights of every expert with
+# rows in that shard, so the ring pays up to S times the weight reads when experts get few rows per shard (512 rows
+# per device: 4.43 vs 1.77 ms per MoE call, job 254651); at 10 s (14,496 rows) a hop's rows per expert (~340) are
+# about one unit (mt 12 row tiles), as many weight reads as the gathered path's units
+RING = {"on": os.environ.get("MAGI2_RING_EXPERTS", "0") == "1", "calls": 0,
+        "min_rows": int(os.environ.get("MAGI2_RING_MIN_ROWS", "8192"))}
 CB_RSCR = 10
 READY_SEM = 0
 ROW_BYTES = 512  # one bf16 row of d = 256

@@ -1588,6 +1588,8 @@ class CoreMultiHeadMoE(Module):
                 and self._use_expk() and self.lp_expk_fidelity is None and not NAN_WATCH["on"]):  # fmt: skip
             return None
         r_loc = x_heads.shape[2]
+        if r_loc < ring_experts.RING["min_rows"]:  # (small shapes: the gathered path, see ring_experts.RING)
+            return None
         wl = self._local_weights(to_bf16(weights))
         if wl is None:
             return None

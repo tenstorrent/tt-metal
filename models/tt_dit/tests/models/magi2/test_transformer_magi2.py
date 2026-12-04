@@ -611,6 +611,7 @@ def test_ring_experts(mesh_device):
 
     from models.tt_dit.models.transformers.magi2 import ring_experts
 
+    ring_experts.RING["min_rows"] = 0  # every size here (the model's default: from 8,192 rows per device)
     layout = _layout(mesh_device)
     core = tm.CoreMultiHeadMoE(layout)
     h, e, d, inter, hl = core.num_heads, core.num_experts, core.d, core.inter, core.local_heads
