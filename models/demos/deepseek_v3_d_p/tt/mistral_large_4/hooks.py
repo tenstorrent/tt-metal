@@ -342,6 +342,7 @@ def _new_module(mesh, spec, layer: int, step: str, **cache):
         from models.demos.deepseek_v3_d_p.tt.mistral_large_4.settings import settings
 
         if settings.get("MOE_IMPL") == "block":
+            from models.demos.deepseek_v3_d_p.reference.mistral_large_4.weights import checkpoint_id
             from models.demos.deepseek_v3_d_p.tt.mistral_large_4 import moe_block
 
             if step != "experts":
@@ -352,6 +353,7 @@ def _new_module(mesh, spec, layer: int, step: str, **cache):
                 layer,
                 lambda i, keys: _layer_weights(spec, i, keys),
                 experts_cache_dir(spec, layer),
+                checkpoint_id(spec.hf_dir),
             )
     if step in ("mlp", "shared_expert"):
         from models.demos.deepseek_v3_d_p.tt.mistral_large_4.mlp import TtMlp
@@ -367,14 +369,20 @@ def _new_module(mesh, spec, layer: int, step: str, **cache):
     if step == "experts":
         import torch
 
-        from models.demos.deepseek_v3_d_p.reference.mistral_large_4.weights import checkpoint, dequant, expert_store
+        from models.demos.deepseek_v3_d_p.reference.mistral_large_4.weights import (
+            checkpoint,
+            checkpoint_id,
+            dequant,
+            expert_store,
+        )
         from models.demos.deepseek_v3_d_p.tt.mistral_large_4.experts import TtExperts, cache_complete
         from models.demos.deepseek_v3_d_p.tt.mistral_large_4.layout import SP_AXIS
 
         cfg = Config(spec.hf_dir)
         cache_dir = experts_cache_dir(spec, layer)
+        ckpt_id = checkpoint_id(spec.hf_dir)
         weight = None
-        if not cache_complete(cache_dir):
+        if not cache_complete(cache_dir, ckpt_id):
             le = expert_store(checkpoint(spec.hf_dir), cfg.n_experts).get(layer)
             weight = lambda e, m: dequant(le.w[(e, m)], le.s[(e, m)], torch.bfloat16)  # noqa: E731  (exact in bf16)
         return TtExperts(
@@ -384,6 +392,7 @@ def _new_module(mesh, spec, layer: int, step: str, **cache):
             top_k=cfg.top_k,
             rows_per_chip=_seq(spec)[1] // mesh.shape[SP_AXIS],
             cache_dir=cache_dir,
+            checkpoint_id=ckpt_id,
         )
     raise NotImplementedError(f"no device module for {step}")
 

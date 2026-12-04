@@ -19,6 +19,7 @@ import torch
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tt.mistral_large_4.layout import SP_AXIS
+from models.demos.deepseek_v3_d_p.tt.mistral_large_4.experts import cache_complete
 from models.demos.deepseek_v3_d_p.tt.mistral_large_4.settings import settings
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import TtMoEBlockFfn
 
@@ -64,8 +65,8 @@ class _Adapter:
 class TtMoEBlockLayer(TtMoEBlockFfn):
     """One ML4 MoE layer on the MoE block. cache_dir: the layer's complete routed-expert cache (experts.py)."""
 
-    def __init__(self, mesh, cfg, layer: int, layer_weights, cache_dir):
-        assert cache_dir is not None and (Path(cache_dir) / "done").is_file(), (
+    def __init__(self, mesh, cfg, layer: int, layer_weights, cache_dir, checkpoint_id=None):
+        assert cache_complete(cache_dir, checkpoint_id), (
             f"MOE_IMPL=block reads layer {layer}'s routed experts from a complete expert cache, not {cache_dir}: "
             "write it with MOE_IMPL=ttnn first"
         )

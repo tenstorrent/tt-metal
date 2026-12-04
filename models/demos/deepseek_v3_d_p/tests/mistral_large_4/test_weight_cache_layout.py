@@ -5,6 +5,8 @@
 
 from pathlib import Path
 
+import pytest
+
 from models.demos.deepseek_v3_d_p.tt.mistral_large_4.experts import cache_complete
 from models.demos.deepseek_v3_d_p.tt.mistral_large_4.hooks import experts_cache_dir
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4 import (
@@ -50,3 +52,12 @@ def test_complete_only_with_marker(tmp_path):
     assert not cache_complete(tmp_path)
     (tmp_path / "done").touch()
     assert cache_complete(tmp_path)
+    assert cache_complete(tmp_path, "a")  # (an empty marker predates the checkpoint id)
+
+
+def test_complete_checks_checkpoint(tmp_path):
+    (tmp_path / "done").write_text("a")
+    assert cache_complete(tmp_path, "a")
+    assert cache_complete(tmp_path)
+    with pytest.raises(ValueError, match="written from checkpoint a, not b"):
+        cache_complete(tmp_path, "b")

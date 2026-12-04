@@ -65,6 +65,7 @@ def _forward(x, wa, wb, sync):
     return x
 
 
+@pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4")
 def test_rs_trace_race(mesh_device, monkeypatch):
     mesh = mesh_device
     op = os.environ.get("ML4_RS_OP", "stock")

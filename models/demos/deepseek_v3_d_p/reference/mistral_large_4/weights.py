@@ -106,11 +106,13 @@ class Checkpoint:
 
     def _pread(self, fname: str, buf: memoryview, offset: int) -> None:
         """Fill buf from the file at offset (stops at end of file)."""
-        flags = os.O_RDONLY | (os.O_DIRECT if self._direct else 0)
+        direct = self._direct  # this descriptor's mode; self._direct only picks the mode of later opens
         try:
-            fd = os.open(self.path / fname, flags)
+            fd = os.open(self.path / fname, os.O_RDONLY | (os.O_DIRECT if direct else 0))
         except OSError:
-            self._direct = False
+            if not direct:
+                raise
+            self._direct = direct = False
             fd = os.open(self.path / fname, os.O_RDONLY)
         try:
             done = 0
@@ -118,9 +120,9 @@ class Checkpoint:
                 try:
                     n = os.preadv(fd, [buf[done:]], offset + done)
                 except OSError:  # a filesystem without O_DIRECT: buffered from here on
-                    if not self._direct:
+                    if not direct:
                         raise
-                    self._direct = False
+                    self._direct = direct = False
                     os.close(fd)
                     fd = os.open(self.path / fname, os.O_RDONLY)
                     continue
@@ -293,6 +295,20 @@ def expert_store(ckpt: Checkpoint, num_experts: int) -> ExpertStore:
 
 
 _CKPTS: dict[str, Checkpoint] = {}
+
+
+def checkpoint_id(path) -> str:
+    """A short id of the checkpoint at ``path``: sha256 of its config, its index and every shard's size."""
+    import hashlib
+
+    path = Path(path)
+    h = hashlib.sha256()
+    for name in ("params.json", "config.json", "consolidated.safetensors.index.json"):
+        if (path / name).is_file():
+            h.update(name.encode() + b"\0" + (path / name).read_bytes())
+    for shard in sorted(path.glob("*.safetensors")):
+        h.update(f"{shard.name}\0{shard.stat().st_size}\0".encode())
+    return h.hexdigest()[:16]
 
 
 def checkpoint(path) -> Checkpoint:

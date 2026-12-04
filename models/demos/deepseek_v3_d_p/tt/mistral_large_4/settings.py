@@ -282,14 +282,6 @@ TABLE = {
         "unified_routed_expert_moe (each expert on its own token count) or a per-expert loop over the whole 5120-row "
         "region of every expert (not trace-safe)",
     ),
-    "SERVE_CONTEXT": Setting(
-        "default",
-        ("default", "long"),
-        "slot geometry. default: the runner's (2 slots x 56320); long: one slot of 1044480 tokens "
-        "(max_position_embeddings in whole chunks), SEQ_BUFFERS=shared, SSMAX_TABLE=shared_log, ATTN_KV_ROWS=extent, "
-        "a 128 MB trace region and 4352-byte fabric packets (PREFILL_* / ML4_FABRIC_PAYLOAD / switches set by the "
-        "caller win)",
-    ),
     "SEQ_BUFFERS": Setting(
         "per_layer",
         ("per_layer", "shared"),

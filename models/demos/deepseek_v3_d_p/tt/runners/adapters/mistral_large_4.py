@@ -16,9 +16,13 @@ from models.demos.common.prefill.adapter import KvCaches, PrefillModelAdapter
 from models.demos.deepseek_v3_d_p.tt.mistral_large_4 import fabric
 
 CHECKPOINT_DIR = "/mnt/models/mistralai/Mistral-Large-4-1T-A52B"
-# most cache tokens (slots x max_seq) one Galaxy holds next to the weights: one slot of 1044480 (204 chunks) with
-# SERVE_CONTEXT=long
+# most cache tokens (slots x max_seq) one Galaxy allocates next to the weights: one slot of 1044480 (204 chunks).
+# Long contexts need the LONG_CONTEXT switches; the longest prompt run so far is 522240 (655360 ran out of DRAM).
 MAX_CACHE_TOKENS = 1044480
+LONG_CONTEXT = (
+    "MISTRAL_LARGE_4_SEQ_BUFFERS=shared, MISTRAL_LARGE_4_SSMAX_TABLE=shared_log, "
+    "PREFILL_TRACE_REGION_SIZE=134217728 and ML4_FABRIC_PAYLOAD=4352"
+)
 
 
 def hf_model_dir(adapter: PrefillModelAdapter) -> str:
@@ -184,7 +188,7 @@ def _check_params(params):
     if int(params.max_seq_len) * int(params.num_users) > MAX_CACHE_TOKENS:
         raise ValueError(
             f"{params.num_users} slots x {params.max_seq_len} tokens: one Galaxy holds {MAX_CACHE_TOKENS} cache tokens "
-            "(MISTRAL_LARGE_4_SERVE_CONTEXT=long serves one slot of that)"
+            f"(a long context also needs {LONG_CONTEXT})"
         )
     if tuple(params.mesh_shape) != (8, 4) or (params.sp_axis, params.tp_axis) != (0, 1):
         raise ValueError(f"mistral_large_4 runs on an [8, 4] mesh (SP axis 0, TP axis 1), got {params.mesh_shape}")
