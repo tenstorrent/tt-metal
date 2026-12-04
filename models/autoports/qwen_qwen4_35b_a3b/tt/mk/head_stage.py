@@ -175,7 +175,7 @@ class _TopkMerge(Stage):
         hd = self.hd
         mxy = [v for c in hd.merge for v in b.noc_xy(c)]
         rank = {c: i for i, c in enumerate(hd.tk)}
-        mrank = {c: i for i, c in enumerate(hd.cores)}
+        mrank = {c: i for i, c in enumerate(hd.mcores)}
         lb, ib, cb = hd.lbuf.buffer_address(), hd.inbox.buffer_address(), hd.cbuf.buffer_address()
         px, py = b.noc_xy(hd.producer)
 
@@ -192,7 +192,7 @@ class _TopkMerge(Stage):
         mc = dict(B=b.batch, TR=b.tr, NT=hd.nt, M=hd.m, IN_SEM=hd.in_sem, C_SEM=hd.c_sem, SCR=hd.scr)
         roles = ["hd"] + (["gr"] if hd.topk_on_glue else [])
         cl = [Call(r, k, "hd_topk", tc, rt=rt_t) for r in roles for k in ("br", "nc")]
-        return cl + [Call("hd", "br", "hd_merge", mc, rt=rt_m)]
+        return cl + [Call(r, "br", "hd_merge", mc, rt=rt_m) for r in hd.mroles]
 
 
 class _Sample(Stage):
@@ -206,7 +206,7 @@ class _Sample(Stage):
 
     def calls(self, b):
         hd = self.hd
-        rank = {c: i for i, c in enumerate(hd.cores)}
+        rank = {c: i for i, c in enumerate(hd.mcores)}
         rxy = [v for c in hd.stream.cores for v in b.noc_xy(c)]
         st = hd.state.t
         args = [hd.abuf.buffer_address(), st.buffer_address(), hd.tslot.buffer_address()]
@@ -218,7 +218,7 @@ class _Sample(Stage):
         c = dict(B=b.batch, BROWS=hd.ar.geom.brows, M=hd.m, VCHIP=VCHIP, RES_SEM=hd.res_sem,
                  RES_TARGET=hd.ar.out.targets[hd.merge[0]], SCR=hd.scr, NG=hd.stream.lay.NG,
                  EMB_SEM=hd.emb_sem)  # fmt: skip
-        return [Call("hd", "nc", "hd_sample", c, rt=rt, ct=ct)]
+        return [Call(r, "nc", "hd_sample", c, rt=rt, ct=ct) for r in hd.mroles]
 
 
 class _Embed(Stage):
@@ -273,8 +273,11 @@ def add_head(b, stream, mixer: GrWeights, lm_head: torch.Tensor, producer, cores
     hd.topk_on_glue = topk_on_glue
     hd.tk = ([tuple(c) for c in stream.cores] if topk_on_glue else []) + hd.cores  # top-k cores (rank order)
     hd.nt = len(hd.tk)
-    hd.m = m or min(b.batch, len(hd.cores), 16)
-    hd.merge = hd.cores[: hd.m]
+    # merge / sampler cores: the hd cores, then (topk_on_glue) the glue cores: M = min(B, 16) -> one user per core
+    hd.mcores = hd.cores + ([tuple(c) for c in stream.cores] if topk_on_glue else [])
+    hd.m = m or min(b.batch, len(hd.mcores), 16)
+    hd.merge = hd.mcores[: hd.m]
+    hd.mroles = ["hd"] + (["gr"] if any(c in hd.merge for c in map(tuple, stream.cores)) else [])
     tr = b.tr
     hd.rd = add_gr_read(b, "mix", stream, mixer, wdtype=gr_wdtype)
     # LM head: chip c's vocab slice; output tile n -> top-k core n % NT, slot n // NT (+ its ready flag)
@@ -290,13 +293,13 @@ def add_head(b, stream, mixer: GrWeights, lm_head: torch.Tensor, producer, cores
                              flags=hd.flags))  # fmt: skip
     del ws
     hd.l_sem = b.sem("hd_l", hd.tk)
-    hd.in_sem = b.sem("hd_in", hd.cores)
-    hd.res_sem = b.sem("hd_res", hd.cores)
+    hd.in_sem = b.sem("hd_in", hd.mcores)
+    hd.res_sem = b.sem("hd_res", hd.mcores)
     hd.scr = b.cb(
         "hd_scr", list(dict.fromkeys(hd.tk + [tuple(c) for c in stream.cores])), "u32", 1, page_bytes=SCR_BYTES
     )
     nu = -(-b.batch // hd.m)
-    hd.inbox = b.l1_sharded(hd.cores, [1, nu * hd.nt * 2 * KC], "u32")
+    hd.inbox = b.l1_sharded(hd.mcores, [1, nu * hd.nt * 2 * KC], "u32")
     hd.cbuf = b.l1_sharded([hd.producer], [tr, 512], "bf16", tile_rows=tr)
     hd.c_sem = b.sem("hd_c", [hd.producer])
     b.add(_TopkMerge(hd))
@@ -304,7 +307,7 @@ def add_head(b, stream, mixer: GrWeights, lm_head: torch.Tensor, producer, cores
                      in_target=b.sem_add("hd_c", hd.producer, hd.m)))  # fmt: skip
     brows = b.batch if b.batch <= 16 else 32
     vbytes = 2048 if brows >= 32 else 64 * brows
-    hd.abuf = b.l1_sharded(hd.cores, [1, 64 * vbytes // 4], "u32")
+    hd.abuf = b.l1_sharded(hd.mcores, [1, 64 * vbytes // 4], "u32")
     hd.ar = FabricAllReduceStage("hd_ar", ArOut(list(hd.merge), hd.abuf, "hd_res"))
     hd.xchg = b.add(FarMatvec("hd_xchg", placement_weights(), xc, hd.ar, wdtype="bf8", fidelity="hifi4"))
     b.add(hd.ar)
