@@ -31,6 +31,10 @@ struct OpsResult {
     // Device tensors the ops read and made themselves, such as a constant uploaded from the host. From the recorded
     // run, the manifest's persistent state.
     NamedTensors persistent;
+    // Device tensors the ops made that are still alive when they return and that the manifest leaves out. From the
+    // recorded run they go into the recording's owners only, so ScrubRestore overwrites them and restores nothing.
+    // Only the negative controls use it.
+    NamedTensors unlisted;
 };
 
 // When the reference runs: the same ops, run normally, which give each case its expected outputs.
@@ -42,7 +46,12 @@ enum class Cache {
 };
 
 // Records `ops` over `inputs` and returns the recording: the list, a manifest of `inputs` and of what the recorded
-// run returned, three cases, and the tensors behind the manifest as owners.
+// run returned, three cases, and as owners the tensors behind the manifest, the recorded run's unlisted tensors and
+// `keep_alive`.
+//
+// `keep_alive` is for the device tensors the caller holds across the record scope that are not `inputs` and that the
+// recorded run does not return: with them the owners are every tensor of the record half that is alive when the
+// record scope closes, whether or not the manifest lists it.
 //
 // `inputs` are allocated BFLOAT16 device tensors, which `ops` reads; `ops` is called once inside the record scope
 // and once per case outside it, and must do the same thing each time. Tensors `ops` drops are freed when it returns,
@@ -51,7 +60,8 @@ Recording record_ops(
     tt::tt_metal::distributed::MeshDevice& device,
     const NamedTensors& inputs,
     const std::function<OpsResult()>& ops,
-    Cache cache = Cache::Cold);
+    Cache cache = Cache::Cold,
+    const std::vector<ttnn::Tensor>& keep_alive = {});
 
 // Adds a device tensor to a recording's manifest and owners. For tensors beyond those record_ops() lists, which must
 // be allocated before record_ops() is called if the replay half is to use them.
@@ -79,9 +89,18 @@ Recording record_T3(tt::tt_metal::distributed::MeshDevice& device, Cache cache);
 // fourth outputs take the addresses of the first and second.
 Recording record_T4(tt::tt_metal::distributed::MeshDevice& device);
 
-// T5a: ttnn::scale_mask_softmax with a mask uploaded from the host inside the record scope. The mask is the
-// persistent slot "mask".
-Recording record_T5a(tt::tt_metal::distributed::MeshDevice& device);
+// What record_T5a does with its mask once the softmax has been recorded.
+enum class Mask {
+    // It is the persistent slot "mask".
+    Listed,
+    // The manifest leaves it out and only the owners hold it.
+    Unlisted,
+    // It is deallocated inside the record scope, so nothing holds it and nothing lists it.
+    Freed,
+};
+// T5a: ttnn::scale_mask_softmax with a mask uploaded from the host inside the record scope. Unlisted and Freed are
+// controls: the list reads a tensor the manifest does not bring back, which a replay after ScrubRestore must show.
+Recording record_T5a(tt::tt_metal::distributed::MeshDevice& device, Mask mask_fate = Mask::Listed);
 // T5b: single-core row-major ttnn::pad, whose factory allocates an L1 tensor holding the pad value. Only the list
 // keeps that tensor alive, and the manifest cannot list it.
 Recording record_T5b(tt::tt_metal::distributed::MeshDevice& device);

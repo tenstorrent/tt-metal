@@ -15,6 +15,10 @@ namespace command_list_ladder {
 // every output with a sentinel, replays and compares every output.
 void replay_refill(ReplaySession& session);
 
+// The control of a rung under ScrubRestore, for a recording whose manifest leaves out a tensor the list reads: one
+// replay of case 0 at the recorded addresses, which must write its outputs and must not match.
+void replay_unlisted(ReplaySession& session);
+
 // T1 probe: one replay at the recorded addresses, then patches "input", which throws if the list has no such
 // parameter.
 void replay_T1_native_bind(ReplaySession& session);

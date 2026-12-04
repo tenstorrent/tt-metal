@@ -49,6 +49,27 @@ void replay_refill(ReplaySession& session) {
     }
 }
 
+void replay_unlisted(ReplaySession& session) {
+    ASSERT_GE(session.cases.size(), 1u);
+    const Case& test_case = session.cases[0];
+    ASSERT_FALSE(test_case.expected.empty());
+    for (const auto& [name, expected] : test_case.expected) {
+        session.write(session.slot(name), Bytes(expected.size(), kSentinel));
+    }
+    for (const auto& [name, bytes] : test_case.inputs) {
+        session.write(session.slot(name), bytes);
+    }
+    session.enqueue();
+    for (const auto& [name, expected] : test_case.expected) {
+        const Bytes actual = session.read(session.slot(name));
+        EXPECT_FALSE(bit_exact(expected, actual))
+            << "output '" << name << "' is right although nothing restored the unlisted tensor the list reads";
+        // A replay that did not run would also leave something other than the expected output.
+        EXPECT_FALSE(bit_exact(Bytes(expected.size(), kSentinel), actual))
+            << "the replay did not write output '" << name << "'";
+    }
+}
+
 void replay_T1_native_bind(ReplaySession& session) {
     ASSERT_GE(session.cases.size(), 1u);
     replay_case(session, 0);

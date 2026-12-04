@@ -95,8 +95,8 @@ struct Recording {
     std::unique_ptr<ReplayList> list;
     Manifest manifest;
     std::vector<Case> cases;
-    // The record half's device allocations: the tensors behind the manifest. Opaque here; a transport keeps them or
-    // destroys them.
+    // The record half's device allocations: every device tensor it still held when its record scope closed, whether
+    // or not the manifest lists it. Opaque here; a transport keeps them or destroys them.
     std::vector<std::shared_ptr<void>> owners;
 };
 
@@ -106,12 +106,18 @@ enum class Transport {
     InProcess,
     // Everything but the device and the list is destroyed, so the manifest's addresses are free memory.
     Teardown,
-    // Teardown, then the memory that Recording::owners held is overwritten and only the manifest's persistent state is
-    // written back. This shows that the persistent state that is listed is needed and is restored correctly. It does
-    // not show that the list is complete: memory the record half freed before cross_seam() is never overwritten, and
-    // neither is anything the list itself keeps allocated (op-owned tensors, see test_ladder_ttnn.cpp). On the TTNN
-    // and ResNet rungs the owners are the manifest's own tensors, so nothing unlisted is overwritten there at all. A
-    // pass under ScrubRestore is therefore not a statement that the manifest is enough for a replay from disk.
+    // Teardown, then the record half's memory is overwritten and only the manifest's persistent state is written back.
+    // Two things are overwritten. The memory that Recording::owners held, which includes tensors the manifest does
+    // not list (weights a rung prepared and its piece is believed not to read). And the memory of every buffer the
+    // allocation log below saw allocated since the fixture opened the device and that is free by now: intermediates,
+    // host uploads an op freed, weights dropped before recording. A logged buffer whose address range meets one that
+    // is still allocated is left alone.
+    //
+    // So a pass shows that the listed persistent state is restored correctly and that the list reads nothing else
+    // that the record half allocated and that is overwritten here. It does not show that the manifest is complete:
+    // nothing the list itself keeps allocated is overwritten (op-owned tensors, see test_ladder_ttnn.cpp), nor is
+    // free memory the log did not cover. A pass under ScrubRestore is therefore not a statement that the manifest is
+    // enough for a replay from disk.
     ScrubRestore,
     // The list and manifest are saved, destroyed and loaded back. Skipped until the light Metal API can do that.
     Disk,
@@ -156,6 +162,13 @@ struct ReplaySession {
 
 // The one place a recording becomes a replay session.
 ReplaySession cross_seam(Recording recording, Transport transport);
+
+// The allocation log: every device buffer allocated on the calling thread between start and stop, with where it was.
+// The fixture starts it once the device is open, so it holds what the record half allocated, including what it freed
+// again. Transport::ScrubRestore reads it in cross_seam(); the other transports ignore it. It is process state and not
+// part of the Recording: no record half has to fill it in, and none can leave an allocation out.
+void start_allocation_log();
+void stop_allocation_log();
 
 // Helpers of the record half. The session's write() and read() are these on the list's command queue. The hazard
 // rungs of the replay half (M3 bystander, M8) also call slot_of(), on tensors they allocate straight from the device.

@@ -62,6 +62,31 @@ TEST_P(CommandListLadder, T5a_HostUploadWhileRecording) {
     replay_refill(session);
 }
 
+// The control for T5a under ScrubRestore: without the mask in manifest.persistent, the replay must go wrong.
+TEST_P(CommandListLadder, T5a_UnlistedMaskIsScrubbed) {
+    if (GetParam() != Transport::ScrubRestore) {
+        GTEST_SKIP() << "Only ScrubRestore overwrites what the manifest does not list";
+    }
+    ReplaySession session = cross_seam(record_T5a(*mesh_device_, Mask::Unlisted), GetParam());
+    ASSERT_TRUE(session.manifest.persistent.empty());
+    replay_unlisted(session);
+}
+
+// The control for the sweep of ScrubRestore: the mask is freed inside the record scope, so no owner holds it, and the
+// replay must still go wrong. Under Teardown the same recording replays right, off the stale bytes.
+TEST_P(CommandListLadder, T5a_FreedMaskIsSwept) {
+    if (GetParam() == Transport::InProcess) {
+        GTEST_SKIP() << "Teardown and ScrubRestore are the two sides of this control";
+    }
+    ReplaySession session = cross_seam(record_T5a(*mesh_device_, Mask::Freed), GetParam());
+    ASSERT_TRUE(session.manifest.persistent.empty());
+    if (GetParam() == Transport::Teardown) {
+        replay_refill(session);
+    } else {
+        replay_unlisted(session);
+    }
+}
+
 // This passes under ScrubRestore only because the list keeps the pad-value tensor allocated, so the transport never
 // overwrites it. See the disabled test below.
 TEST_P(CommandListLadder, T5b_OpOwnedState) {

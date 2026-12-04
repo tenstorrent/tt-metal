@@ -18,8 +18,8 @@
 // op that could not be recorded.
 //
 // What a pass means. Bit-exact replay under each transport. Not that the manifest is enough to replay the list from
-// disk: the lists keep op-owned device state that no manifest lists, and ScrubRestore overwrites only the listed
-// weights (seam.hpp, Transport).
+// disk: the lists keep op-owned device state that no manifest lists, and ScrubRestore overwrites only what the record
+// half allocated and no longer holds (seam.hpp, Transport).
 //
 // Hangs. Each test sets an operation timeout unless one is already set. The timeout is a runtime option of the
 // MetalEnv, not of the device, so it stays set for later tests for as long as they share that MetalEnv; the tests in
@@ -36,7 +36,8 @@
 //
 // Cost on an n150 with the kernels already compiled: T7 to T16 (layer 1) were measured at 1 to 5 s a test. The
 // later layers and the model body ran and passed, but were not timed; they prepare more weights on the host first.
-// ScrubRestore adds a read, an overwrite and a write of the weights the piece reads, about 100 MB for the model body.
+// ScrubRestore adds a read and a write of the weights the piece reads, about 100 MB for the model body, and an
+// overwrite of every distinct buffer the rung allocated and freed. That cost has not been timed per test.
 
 #include <gtest/gtest.h>
 
@@ -110,6 +111,16 @@ protected:
         replay_refill(session);
     }
 
+    // T8's control: the fully connected layer recorded with its bias left out of the manifest.
+    void unlisted_bias(OpSet ops) {
+        if (GetParam() != Transport::ScrubRestore) {
+            GTEST_SKIP() << "Only ScrubRestore overwrites what the manifest does not list";
+        }
+        ReplaySession session = cross_seam(record_T8_linear(*mesh_device_, ops, /*list_bias=*/false), GetParam());
+        ASSERT_EQ(session.manifest.persistent.size(), 1u);
+        replay_unlisted(session);
+    }
+
     // T18: records the model between an ingress and an egress, crosses the seam, replays and patches.
     std::function<void()> patched_io(OpSet ops, Extent extent) {
         return [this, ops, extent] {
@@ -151,6 +162,10 @@ TEST_P(CommandListLadderResnet, T8_Linear_Stable) {
 TEST_P(CommandListLadderResnet, T8_Linear_Quasar) {
     refill([&] { return record_T8_linear(*mesh_device_, OpSet::Quasar); });
 }
+
+// The control for T8 under ScrubRestore: without the bias in manifest.persistent, the replay must go wrong.
+TEST_P(CommandListLadderResnet, T8_LinearUnlistedBiasIsScrubbed_Stable) { unlisted_bias(OpSet::Stable); }
+TEST_P(CommandListLadderResnet, T8_LinearUnlistedBiasIsScrubbed_Quasar) { unlisted_bias(OpSet::Quasar); }
 
 TEST_P(CommandListLadderResnet, T9_Conv1x1Stride1_Stable) {
     refill([&] { return record_T9_conv_1x1(*mesh_device_, OpSet::Stable); });

@@ -76,13 +76,20 @@ void add_output(Recording& recording, const std::string& name, const ttnn::Tenso
 }
 
 Recording record_ops(
-    distributed::MeshDevice& device, const NamedTensors& inputs, const std::function<OpsResult()>& ops, Cache cache) {
+    distributed::MeshDevice& device,
+    const NamedTensors& inputs,
+    const std::function<OpsResult()>& ops,
+    Cache cache,
+    const std::vector<ttnn::Tensor>& keep_alive) {
     // TTNN ops run on the calling thread's command queue, which is queue 0 unless something changed it.
     auto& cq = device.mesh_command_queue(0);
 
     Recording recording;
     for (const auto& [name, tensor] : inputs) {
         add_input(recording, name, tensor);
+    }
+    for (const ttnn::Tensor& tensor : keep_alive) {
+        keep(recording, tensor);
     }
 
     recording.cases.resize(kNumCases);
@@ -125,6 +132,9 @@ Recording record_ops(
         }
         for (const auto& [name, tensor] : recorded.persistent) {
             recording.manifest.persistent.push_back(slot_of(name, tensor));
+            keep(recording, tensor);
+        }
+        for (const auto& [name, tensor] : recorded.unlisted) {
             keep(recording, tensor);
         }
         recording.list = make_ttnn_list(builder.build(ttnn::QueueId{0}));
@@ -225,7 +235,7 @@ Recording record_T4(distributed::MeshDevice& device) {
     });
 }
 
-Recording record_T5a(distributed::MeshDevice& device) {
+Recording record_T5a(distributed::MeshDevice& device, Mask mask_fate) {
     const ttnn::Tensor input = allocate(device, bfloat16_spec(Shape{1, 1, 64, 64}, Layout::TILE));
     const TensorSpec mask_spec = bfloat16_spec(Shape{1, 1, 32, 64}, Layout::TILE);
     std::vector<float> mask_values(mask_spec.logical_shape().volume());
@@ -234,9 +244,15 @@ Recording record_T5a(distributed::MeshDevice& device) {
     }
     return record_ops(device, {{"input", input}}, [&]() -> OpsResult {
         // Host work that happens once, at record time: replay does not repeat the upload, only reads what it left.
-        const ttnn::Tensor mask = ttnn::Tensor::from_vector(mask_values, mask_spec, &device);
+        ttnn::Tensor mask = ttnn::Tensor::from_vector(mask_values, mask_spec, &device);
         ttnn::Tensor output = ttnn::scale_mask_softmax(input, 0.5f, mask);
-        return {.outputs = {{"output", output}}, .persistent = {{"mask", mask}}};
+        switch (mask_fate) {
+            case Mask::Listed: return {.outputs = {{"output", output}}, .persistent = {{"mask", mask}}};
+            // T5a's controls: the list reads a tensor the manifest leaves out.
+            case Mask::Unlisted: return {.outputs = {{"output", output}}, .unlisted = {{"mask", mask}}};
+            case Mask::Freed: mask.deallocate(/*force=*/true); break;
+        }
+        return {.outputs = {{"output", output}}};
     });
 }
 
