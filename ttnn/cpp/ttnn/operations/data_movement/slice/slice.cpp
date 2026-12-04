@@ -226,8 +226,9 @@ ttnn::Tensor slice(
         }
         TT_FATAL(
             modified_ends[i] <= input_shape[i],
-            "Ends {} must be less than or equal to the shape of the tensor {}",
+            "Ends {} at dim {} must be less than or equal to the shape of the tensor {}",
             modified_ends[i],
+            i,
             input_shape[i]);
     }
 

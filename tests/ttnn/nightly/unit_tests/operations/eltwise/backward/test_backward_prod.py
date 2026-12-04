@@ -94,13 +94,13 @@ def test_bw_prod_default_both(input_shapes, device):
 @pytest.mark.parametrize(
     "input_shapes",
     (
-        torch.Size([1, 1, 50, 100]),
+        torch.Size([2, 3, 50, 100]),
         torch.Size([1, 1, 32, 100]),
     ),
 )
 @pytest.mark.parametrize(
     "dim",
-    [2, 3, -2, -1],
+    [0, 1, 2, 3, -1, -2, -3, -4],
 )
 def test_bw_prod_non_tile_aligned(input_shapes, dim, device):
     torch.manual_seed(0)
@@ -108,14 +108,17 @@ def test_bw_prod_non_tile_aligned(input_shapes, dim, device):
     grad_shape = list(input_shapes)
     grad_shape[dim] = 1
     grad_data = torch.randn(grad_shape, dtype=torch.bfloat16)
-    grad_full = torch.zeros(input_shapes, dtype=torch.bfloat16)
-    if dim in (3, -1):
-        grad_full[:, :, :, :1] = grad_data
-    else:
-        grad_full[:, :, :1, :] = grad_data
 
     input_tensor = ttnn.from_torch(in_data.detach(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
-    grad_tensor = ttnn.from_torch(grad_full, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    if dim in (0, 1, -4, -3):
+        grad_tensor = ttnn.from_torch(grad_data, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    else:
+        grad_full = torch.zeros(input_shapes, dtype=torch.bfloat16)
+        if dim in (3, -1):
+            grad_full[:, :, :, :1] = grad_data
+        else:
+            grad_full[:, :, :1, :] = grad_data
+        grad_tensor = ttnn.from_torch(grad_full, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
 
     pyt_y = torch.prod(in_data, dim=dim, keepdim=True)
     in_data.retain_grad()
