@@ -251,7 +251,6 @@ UNPACKER_MAP = {
             NO_TRANSPOSE,
             NO_UNPACK_TO_DEST,
             _reduce_col_only,
-            require_src_a_tiles((32, 32)),
         ],
     ),
 }
@@ -333,11 +332,6 @@ FPU_MAP = {
             ),
             reject(
                 lambda s, a, b: a.data_format.is_integer()
-                and a.tile_shape.tile_dims != (32, 32),
-                "Quasar integer Reduce requires 32x32 tiles",
-            ),
-            reject(
-                lambda s, a, b: a.data_format.is_integer()
                 and s.math_fidelity != MathFidelity.LoFi,
                 "Quasar integer Reduce requires LoFi fidelity",
             ),
@@ -366,7 +360,21 @@ FPU_MAP = {
             NO_REUSE_DEST,
             NO_BROADCAST_ACC_TO_DEST,
             NO_UNPACK_TO_DEST,
-            require_src_a_tiles((32, 32)),
+            require_src_a_tiles(
+                (32, 32),
+                (16, 16),
+                (32, 16),
+                (16, 32),
+                (8, 32),
+                (4, 32),
+                (2, 32),
+                (1, 32),
+            ),
+            reject(
+                lambda s, a, b: a.tile_shape.tile_dims != (32, 32)
+                and s.broadcast_type == BroadcastType.Column,
+                "Quasar unary COL broadcast requires 32x32 tiles",
+            ),
             forced_unpackers("UnaryBroadcastUnpacker"),
         ],
     ),
@@ -497,6 +505,11 @@ UNARY_SFPU_OPS = {
     MathOperation.Asinh,
     MathOperation.Acosh,
     MathOperation.Atanh,
+    MathOperation.Log1p,
+    MathOperation.Lrelu,
+    MathOperation.QuickGelu,
+    MathOperation.GeluTanh,
+    MathOperation.GeluDerivative,
 }
 
 BINARY_SFPU_OPS = {
@@ -524,6 +537,8 @@ BINARY_SFPU_OPS = {
     MathOperation.SfpuLgammaStirlingFp32,
     MathOperation.SfpuRsubInt32,
     MathOperation.SfpuDivInt32,
+    MathOperation.SfpuGegluTanh,
+    MathOperation.SfpuMoeGateSqrtSoftplusAddBias,
     MathOperation.SfpuDivInt32Floor,
     MathOperation.SfpuIntSumAdd,
     MathOperation.SfpuClampedSiluGlu,

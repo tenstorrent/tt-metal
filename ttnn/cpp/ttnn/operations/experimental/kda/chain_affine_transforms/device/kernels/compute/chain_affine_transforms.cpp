@@ -12,6 +12,7 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
+#include "ttnn/cpp/ttnn/operations/experimental/kda/device/kernels/compute/chronology_receive.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/kda/device/kernels/compute/copy_exact.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/kda/device/kernels/compute/matmul_subblock.hpp"
 
@@ -138,7 +139,7 @@ TT_KERNEL void compute() {
 
     // Seed both views of the state, the matmul's (state) and the exact one the add reads (state_exact), with one exact
     // FP32 copy of the initial state.
-    kda::copy_exact<state_tiles>(initial_exact, state, state_exact);
+    kda::copy_exact<state_tiles, dfb::initial_exact, dfb::state, dfb::state_exact>(initial_exact, state, state_exact);
     for (uint32_t step = 0; step < steps; ++step) {
         state.wait_front(state_tiles);
         e.wait_front(e_tiles);

@@ -8,8 +8,8 @@
 
 Orchestrates: tt-smi snapshot validation, direct FW-telemetry-table reads,
 reset stability loop, tt-metal deployment-test gtest invocation, the kmd_triage
-first-step tools, and — where the host has the package — the QSFP tests and
-the sys-triage bundle.
+first-step tools, the tt-triage ETH status read, the QSFP tests and the
+sys-triage bundle where the host has the package, and the ERISC debug dump.
  Emits a single JSON pass/fail report.
 
 This file holds the CLI and the order the phases run in. What each tier runs is
@@ -38,9 +38,13 @@ if _SUITE_DIR not in sys.path:
 
 from diag.common import default_tt_metal_path, log, print_phase_line, print_phase_summary  # noqa: E402
 from diag.device_tests import run_tests  # noqa: E402
+from diag.erisc_debug import DEFAULT_ERISC_ELF_DIR, run_erisc_debug  # noqa: E402
+from diag.eth_status import run_eth_status  # noqa: E402
+from diag.eth_summary import SUMMARY_FILE, render_eth_summary  # noqa: E402
 from diag.model import FAIL, PASS, SKIP, WARN, Check, Phase  # noqa: E402
 from diag.qsfp import QSFP_TOOL_BIN, run_qsfp_tests  # noqa: E402
 from diag.resets import fold_post_reset_snapshots, reset_loop, run_post_test_reset  # noqa: E402
+from diag.retest import run_retest  # noqa: E402
 from diag.snapshot import (  # noqa: E402
     DEFAULT_TT_SMI_PROVISIONED,
     collect_fru_info,
@@ -51,17 +55,17 @@ from diag.snapshot import (  # noqa: E402
 from diag.snapshot_checks import validate_snapshot  # noqa: E402
 from diag.sys_triage import SYS_TRIAGE_BIN, run_sys_triage  # noqa: E402
 from diag.triage import TRIAGE_DIR_ENV, TRIAGE_SUBDIR, default_triage_dir, run_triage  # noqa: E402
-from tiers import TIERS  # noqa: E402
+from tiers import DEPRECATED_TIER_ALIASES, TIERS  # noqa: E402
 
 
 def build_diag_arg_parser() -> argparse.ArgumentParser:
     """Build the diag CLI parser. Exposed so callers (e.g. run_health_check's
     subprocess wrapper) can introspect the accepted flags and stay in sync."""
     ap = argparse.ArgumentParser(description="SYS-4365 diag tool")
-    ap.add_argument("--tier", choices=list(TIERS), required=True)
+    ap.add_argument("--tier", choices=[*TIERS, *DEPRECATED_TIER_ALIASES], required=True)
     ap.add_argument("--dry-run", action="store_true", help="Print intended subprocess calls; skip destructive steps.")
-    ap.add_argument("--skip-reset", action="store_true", help="Skip phase 3 (reset loop) entirely.")
-    ap.add_argument("--skip-tests", action="store_true", help="Skip phase 4 (gtest deployment binary) entirely.")
+    ap.add_argument("--skip-reset", action="store_true", help="Skip every reset, and so the retest.")
+    ap.add_argument("--skip-tests", action="store_true", help="Skip the tests and the retest.")
     ap.add_argument(
         "--skip-triage",
         action="store_true",
@@ -80,6 +84,11 @@ def build_diag_arg_parser() -> argparse.ArgumentParser:
             "Let triage FAILs gate the run. Off by default: triage FAILs are held at WARN so a "
             "tool still bedding in cannot ticket the fleet. Findings are recorded either way."
         ),
+    )
+    ap.add_argument(
+        "--skip-eth-status",
+        action="store_true",
+        help="Skip the ETH status read (two tt-triage check_eth_status reads) entirely.",
     )
     ap.add_argument(
         "--skip-qsfp-tests",
@@ -127,6 +136,20 @@ def build_diag_arg_parser() -> argparse.ArgumentParser:
         help=(
             "BMC password for sys-triage. Default: $BMC_PASSWORD, which is preferred: a flag value is "
             "visible in the process list. Passed on to sys-triage through its environment, never argv."
+        ),
+    )
+    ap.add_argument(
+        "--skip-erisc-debug",
+        action="store_true",
+        help="Skip the ERISC debug dump entirely.",
+    )
+    ap.add_argument(
+        "--erisc-elf-dir",
+        type=Path,
+        default=DEFAULT_ERISC_ELF_DIR,
+        help=(
+            "ETH FW release ELFs (eth_init-vX.Y.Z.elf) for the ERISC debug dump. Default: %(default)s. "
+            "A chip whose ELF is not there is not inspected, and the phase names the ELF it needs."
         ),
     )
     ap.add_argument(
@@ -205,6 +228,23 @@ def _print_overall(report: dict) -> None:
             print(f"    {phase_name:14} {status}{note}")
 
 
+def _print_eth_summary(report: dict, output: Path, logs_dir: Path) -> None:
+    """The ETH link summary, printed last and kept beside the logs. Rendered after
+    the report is written, so a fault here costs the summary and nothing else."""
+    summary_path = logs_dir / SUMMARY_FILE
+    try:
+        text = render_eth_summary(report, report_path=output, summary_path=summary_path)
+    except Exception as e:
+        log(f"could not render the ETH link summary: {e!r}")
+        return
+    try:
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        summary_path.write_text(text)
+    except OSError as e:
+        log(f"could not write {summary_path}: {e!r}")
+    print("\n" + text, end="", flush=True)
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Pipeline
 # ─────────────────────────────────────────────────────────────────────────────
@@ -217,6 +257,7 @@ def run_diag(
     skip_reset: bool = False,
     skip_tests: bool = False,
     skip_triage: bool = False,
+    skip_eth_status: bool = False,
     skip_qsfp_tests: bool = False,
     input_snapshot: Path | None = None,
     tt_smi_path: str | None = None,
@@ -231,16 +272,22 @@ def run_diag(
     bmc_ip: str | None = None,
     bmc_user: str | None = None,
     bmc_password: str | None = None,
+    skip_erisc_debug: bool = False,
+    erisc_elf_dir: Path = DEFAULT_ERISC_ELF_DIR,
     output: Path = Path("diag_report.json"),
     snapshot_out: Path = Path("/tmp/diag_snapshot.json"),
 ) -> tuple[int, dict]:
-    """Run the full pipeline (snapshot → resets → gtests → triage → QSFP tests → sys-triage).
+    """Run the full pipeline (snapshot → resets → gtests → retest → triage → ETH status → QSFP tests → sys-triage
+    → ERISC debug).
 
     Programmatic entry point equivalent to the CLI: writes the JSON report to
     *output* (gtest logs to ``<output_dir>/logs/``) and returns
     ``(exit_code, report_dict)``. ``exit_code`` is ``1`` on FAIL, else ``0`` —
     identical to the process exit code produced by ``main()``.
     """
+    if tier in DEPRECATED_TIER_ALIASES:
+        log(f"WARNING: tier '{tier}' is deprecated, running '{DEPRECATED_TIER_ALIASES[tier]}' instead")
+        tier = DEPRECATED_TIER_ALIASES[tier]
     if tier not in TIERS:
         raise ValueError(f"unknown tier {tier!r}; expected one of: {', '.join(TIERS)}")
     plan = TIERS[tier]
@@ -326,9 +373,44 @@ def run_diag(
     elif not plan.tests:
         test_phase.add(Check(name="tests", status=SKIP, details=f"no tests for tier '{tier}'", ip="other"))
     else:
-        _guarded(test_phase, "tests", FAIL, lambda: run_tests(tt_metal_path, plan.tests, test_phase, dry_run, logs_dir))
+        _guarded(
+            test_phase,
+            "tests",
+            FAIL,
+            lambda: run_tests(tt_metal_path, plan.tests, test_phase, dry_run, logs_dir, skip_reset=skip_reset),
+        )
     # tests phase prints its own per-test lines as they run — no inline summary.
     _finish(report, test_phase, t0, summary=False)
+
+    # Phase 3b: retest (test -> reset -> test) for boot-dependent faults.
+    if plan.retest:
+        retest_phase = Phase(name="retest")
+        t0 = time.time()
+        if skip_tests or skip_reset:
+            retest_phase.add(
+                Check(name="retest", status=SKIP, details="--skip-tests" if skip_tests else "--skip-reset", ip="other")
+            )
+        else:
+
+            def _retest() -> None:
+                snap_phases = run_retest(
+                    tt_smi_path,
+                    tt_metal_path,
+                    plan.retest,
+                    plan.retest_reset,
+                    test_phase,
+                    retest_phase,
+                    dry_run,
+                    logs_dir,
+                    snap_out_for_resets,
+                    boots=dict(plan.retest_boots),
+                )
+                # In round order: normalize_health_report() judges the run on the last.
+                for snap_phase in snap_phases:
+                    report["phases"][snap_phase.name] = asdict(snap_phase)
+
+            _guarded(retest_phase, "retest", FAIL, _retest)
+        _finish(report, retest_phase, t0, summary=False, all_skip_stays_skip=True)
 
     # Phase 4: post-test reset. Its job is to hand phase 5 a freshly reset unit
     # and to guarantee the triage probes, which open every chip read-write,
@@ -358,7 +440,30 @@ def run_diag(
         )
     _finish(report, triage_phase, t0, summary=True)
 
-    # Phase 6: the QSFP tests, when the host has the package. Last,
+    # Phase 6: the ETH status read. After the post-test reset and the triage
+    # tools for the reason they sit there: it opens every chip, so it must not
+    # overlap the tests. It reads the links as found and never resets, so on a
+    # tier with no resets the state it reads is the one the unit was left in.
+    # Unlike the triage and QSFP phases it gates: it is the flash tier's verdict.
+    eth_phase = Phase(name="eth_status")
+    t0 = time.time()
+    if skip_eth_status:
+        eth_phase.add(Check(name="eth_status_read", status=SKIP, details="--skip-eth-status", ip="other"))
+    elif not plan.eth_status:
+        eth_phase.add(
+            Check(name="eth_status_read", status=SKIP, details=f"no ETH status read for tier '{tier}'", ip="other")
+        )
+    else:
+        # A crash here is lost coverage, not a hardware finding.
+        _guarded(
+            eth_phase,
+            "eth_status_read",
+            WARN,
+            lambda: run_eth_status(tt_metal_path, eth_phase, dry_run, logs_dir),
+        )
+    _finish(report, eth_phase, t0, summary=True, all_skip_stays_skip=True)
+
+    # Phase 7: the QSFP tests, when the host has the package. Last,
     # and after the post-test reset for the same two reasons the triage phase
     # sits there: it opens every chip, so it must not overlap the tests, and the
     # tool has no SIGBUS handler, so a concurrent reset would kill it outright
@@ -393,7 +498,7 @@ def run_diag(
         )
     _finish(report, qsfp_phase, t0, summary=True, all_skip_stays_skip=True)
 
-    # Phase 7: the sys-triage bundle, when the host has the package. After the
+    # Phase 8: the sys-triage bundle, when the host has the package. After the
     # QSFP tests for the same reason they follow triage: it opens every chip
     # (tt-smi -s, tt-fw-terminal, the reset-unit scratch reads), so nothing may
     # run beside it. Forensics for a person rather than findings, so it never
@@ -423,6 +528,26 @@ def run_diag(
         )
     _finish(report, sys_triage_phase, t0, summary=True, all_skip_stays_skip=True)
 
+    # Phase 9: the ERISC debug dump. Last, because it opens every chip and
+    # because what it records is the state everything above left, failed tests
+    # included. It reads and never halts the cores. Forensics, so it never votes.
+    erisc_phase = Phase(name="erisc_debug", gates=False)
+    t0 = time.time()
+    if skip_erisc_debug:
+        erisc_phase.add(Check(name="erisc_debug", status=SKIP, details="--skip-erisc-debug", ip="other"))
+    elif not plan.erisc_debug:
+        erisc_phase.add(
+            Check(name="erisc_debug", status=SKIP, details=f"no ERISC debug dump for tier '{tier}'", ip="other")
+        )
+    else:
+        _guarded(
+            erisc_phase,
+            "erisc_debug",
+            SKIP,
+            lambda: run_erisc_debug(tt_metal_path, erisc_phase, dry_run, logs_dir, erisc_elf_dir),
+        )
+    _finish(report, erisc_phase, t0, summary=True, all_skip_stays_skip=True)
+
     ended = datetime.now(timezone.utc)
     report["ended_utc"] = ended.isoformat()
     report["total_duration_s"] = (ended - started).total_seconds()
@@ -445,6 +570,9 @@ def run_diag(
     log(f"wrote report: {output} (overall={report['overall_status']})")
 
     _print_overall(report)
+    # A dry run reads nothing, so there is nothing to summarise.
+    if plan.eth_summary and not dry_run:
+        _print_eth_summary(report, output, logs_dir)
     return (0 if report["overall_status"] != FAIL else 1), report
 
 
@@ -456,6 +584,7 @@ def main() -> int:
         skip_reset=args.skip_reset,
         skip_tests=args.skip_tests,
         skip_triage=args.skip_triage,
+        skip_eth_status=args.skip_eth_status,
         skip_qsfp_tests=args.skip_qsfp_tests,
         input_snapshot=args.input_snapshot,
         tt_smi_path=args.tt_smi_path,
@@ -470,6 +599,8 @@ def main() -> int:
         bmc_ip=args.bmc_ip,
         bmc_user=args.bmc_user,
         bmc_password=args.bmc_password,
+        skip_erisc_debug=args.skip_erisc_debug,
+        erisc_elf_dir=args.erisc_elf_dir,
         output=args.output,
         snapshot_out=args.snapshot_out,
     )

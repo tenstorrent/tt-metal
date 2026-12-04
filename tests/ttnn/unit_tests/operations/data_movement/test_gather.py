@@ -17,7 +17,12 @@ from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
     docstring_interleaved_buffer_type_params,
     interleaved_memory_config,
 )
-from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import assert_exact, full_range_input
+from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import (
+    assert_exact,
+    block_shards,
+    contiguous_1d_shards,
+    full_range_input,
+)
 
 TILE_HEIGHT = 32
 
@@ -74,6 +79,7 @@ def test_gather_general(input_shape, index_shape, dim, device):
         ([64, 128, 256], [64, 128, 128], -1),
         ([1, 2048, 1, 64], [1, 2048, 1, 32], -1),
         ([1, 1, 1, 1], [1, 1, 1, 1], -1),
+        ([64], [32], 0),
     ],
 )
 def test_gather_preallocated_output(input_shape, index_shape, dim, device):
@@ -95,6 +101,33 @@ def test_gather_preallocated_output(input_shape, index_shape, dim, device):
     assert ttnn_output.shape == index.shape
 
     assert_allclose(torch_gather, ttnn.to_torch(ttnn_output))
+
+
+@pytest.mark.parametrize(
+    "input_shape, index_shape, dim",
+    [
+        ([64], [32], 0),
+        ([64], [32], -1),
+        ([128], [64], 0),
+        ([1000], [500], 0),
+    ],
+)
+def test_gather_rank1(input_shape, index_shape, dim, device):
+    torch.manual_seed(0)
+
+    torch_dtype = torch.bfloat16
+    input = torch.randn(input_shape, dtype=torch_dtype)
+    index = torch.randint(0, input_shape[dim], index_shape, dtype=torch.int64)
+
+    torch_gather = torch.gather(input, dim, index)
+
+    ttnn_input = ttnn.from_torch(input, ttnn.bfloat16, layout=ttnn.Layout.TILE, device=device)
+    ttnn_index = ttnn.from_torch(index, ttnn.uint16, layout=ttnn.Layout.TILE, device=device)
+
+    ttnn_gather = ttnn.gather(ttnn_input, dim, index=ttnn_index)
+
+    assert ttnn_gather.shape == index.shape
+    assert_allclose(torch_gather, ttnn.to_torch(ttnn_gather))
 
 
 @pytest.mark.parametrize(
@@ -328,12 +361,12 @@ def test_gather_codegen(device, input_shape, index_shape, dim):
 
 
 def test_gather_codegen_streaming(device):
-    # An input row the per-core L1 budget can only just hold streams as ONE block whose depth is the
+    # An input row the per-core SRAM budget can only just hold streams as ONE block whose depth is the
     # row itself; a wider row splits into two half-depth blocks and fits under any budget. So the
     # witness row is the budget in tile pages net of the index and output pages sharing it, and it
-    # has to come from the device -- Wormhole's L1 is 36 pages smaller than Blackhole's, and a row
+    # has to come from the device: Wormhole's SRAM is 36 pages smaller than Blackhole's, and a row
     # hardcoded for one is not brimful on the other. Wt_index then sizes the interleaved plan's
-    # max(4, Wt_index)-deep output CB past the same budget, so selection reaches streaming.
+    # max(4, Wt_index)-deep output DFB past the same budget, so selection reaches streaming.
     torch.manual_seed(42)
     budget = ttnn.get_memory_view(device, ttnn.BufferType.L1).total_bytes_per_bank
     wt_input = (budget - 2 * _TILE_BYTES) // _TILE_BYTES
@@ -349,8 +382,8 @@ def test_gather_codegen_streaming(device):
 def test_pc_gather_codegen(device, input_shape, index_shape, dim):
     torch.manual_seed(42)
     num_iters = 3
-    # A distinct allocation per iteration: the cached program has to rebind its Buffer*s rather than
-    # replay the first dispatch's addresses.
+    # A distinct allocation per iteration: the cached program has to refresh its tensor bindings rather
+    # than replay the first dispatch's addresses.
     tensors = [_codegen_tensors(device, input_shape, index_shape, dim) for _ in range(num_iters)]
     goldens = [ttnn.to_torch(_force_native(xt, dim, it)) for xt, it in tensors]
 
@@ -366,15 +399,15 @@ def test_pc_gather_codegen(device, input_shape, index_shape, dim):
             assert device.cache_entries_counter.total == base_count, "program cache entries differ on same configs"
 
 
-# The codegen path picks its factory, and the streaming factory its block depth, off the LIVE L1
+# The codegen path picks its factory, and the streaming factory its block depth, off the LIVE SRAM
 # frontier (gather_usable_l1), and compute_program_hash keys on the resulting plan. In eager mode a
 # frontier that drops below what a cached plan was built against is caught on enqueue by
-# Program::validate_circular_buffer_region. A capture can re-decide nothing: it refuses to compile a
+# ProgramImpl::validate_dataflow_buffer_region. A capture can re-decide nothing: it refuses to compile a
 # program that is not already cached. So what a capture does depends entirely on whether the frontier
 # it captures under is the one the warm-up cached a plan for, which is what this test pins down. It
 # does not assert which factory served the call.
 #
-# The mirror-image question -- a replay writing over L1 allocated after the capture -- is a framework
+# The mirror-image question (a replay writing over SRAM allocated after the capture) is a framework
 # property, not a gather one: it reproduces on the native prim too, and belongs to the documented
 # "Unsafe allocations" contract, with TT_METAL_TRACE_ALLOC_TRACKING as its detector and coverage in
 # tests/ttnn/unit_tests/base_functionality/test_single_device_trace.py. Testing it here would
@@ -382,9 +415,9 @@ def test_pc_gather_codegen(device, input_shape, index_shape, dim):
 # tech_reports/AdvancedPerformanceOptimizationsForModels/TraceCorrestness.md.
 _TRACE_DEVICE_PARAMS = {"trace_region_size": 4 * 1024 * 1024}
 
-# Mirrors kGatherWriteBatchTiles in gather_common.hpp, which fixes the row-buffered output CB's floor
-# depth (gather_output_cb_tiles). Hardcoded because the kernels take it as a compile-time constant and
-# nothing exposes it to Python.
+# Mirrors kGatherWriteBatchTiles in gather_codegen_program_factory.hpp, which fixes the row-buffered output
+# DFB's floor depth (gather_output_dfb_tiles). Hardcoded because the kernels take it as a compile-time
+# constant and nothing exposes it to Python.
 _GATHER_WRITE_BATCH_TILES = 4
 
 
@@ -412,13 +445,13 @@ def _capturing(device):
 
 
 def _interleaved_plan_bytes(wt_input, wt_index):
-    """The row-buffered footprint gather_interleaved_fits_l1() weighs against the L1 budget: Wt_input
-    input pages, one index page and gather_output_cb_tiles(Wt_index) output pages."""
+    """The row-buffered footprint gather_interleaved_fits_l1() weighs against the SRAM budget: Wt_input
+    input pages, one index page and gather_output_dfb_tiles(Wt_index) output pages."""
     return (wt_input + 1 + max(_GATHER_WRITE_BATCH_TILES, wt_index)) * _TILE_BYTES
 
 
 def _trace_row_width(device):
-    """An input row whose row-buffered CB plan needs about half a clear L1 frontier.
+    """An input row whose row-buffered DFB plan needs about half a clear SRAM frontier.
 
     Halving the frontier then has to push select_program_factory() off that plan onto streaming, with
     both sides of the flip far enough from the boundary that per-bank alignment padding cannot decide
@@ -464,9 +497,9 @@ def _pin_l1_headroom(device, plan_bytes, headroom_divisor):
 
 
 def _trace_case(device):
-    """Device tensors, the CB footprint their row-buffered plan needs, and a second host input to swap
+    """Device tensors, the DFB footprint their row-buffered plan needs, and a second host input to swap
     in after capture. Wt_index of 1 keeps selection on the row-buffered factory rather than the tiled
-    one, so that footprint is the whole CB region.
+    one, so that footprint is the whole DFB region.
 
     The index is all zeros, so the expected result is column 0 of whatever input is resident. That
     keeps both goldens on the host: running a device op between the capture and the replay would
@@ -660,6 +693,27 @@ def test_gather_rank_mismatch(input_shape, index_shape, device, expect_error):
         ttnn.gather(ttnn_input, -1, index=ttnn_index)
 
 
+@pytest.mark.parametrize("operand", ["input", "index", "output"])
+@pytest.mark.parametrize("tile", [[16, 32], [32, 16]], ids=["16x32", "32x16"])
+@pytest.mark.parametrize("dim", [-1, -2])
+def test_gather_rejects_non_32x32_tile(device, operand, tile, dim, expect_error):
+    input = torch.randn([2, 1, 64, 128], dtype=torch.bfloat16)
+    index = torch.randint(0, input.shape[dim], [2, 1, 64, 128], dtype=torch.int32)
+
+    def tile_for(name):
+        return ttnn.Tile(tile) if operand == name else ttnn.Tile([32, 32])
+
+    ttnn_input = ttnn.from_torch(input, ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, tile=tile_for("input"), device=device)
+    ttnn_index = ttnn.from_torch(index, ttnn.uint32, layout=ttnn.TILE_LAYOUT, tile=tile_for("index"), device=device)
+    ttnn_output = None
+    if operand == "output":
+        ttnn_output = ttnn.from_torch(
+            torch.zeros_like(input), ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, tile=ttnn.Tile(tile), device=device
+        )
+    with expect_error(RuntimeError, f"has a {tile[0]}x{tile[1]} tile"):
+        ttnn.gather(ttnn_input, dim, index=ttnn_index, out=ttnn_output)
+
+
 def test_gather_rejects_row_major_out_for_tile_input(device, expect_error):
     torch.manual_seed(0)
     input = torch.randn(1, 1, 32, 64, dtype=torch.bfloat16)
@@ -755,3 +809,69 @@ def test_gather_docstring_supported_index_inputs(index_dtype, layout, device):
     output = ttnn.gather(input_tensor, -1, index=index_tensor)
 
     assert_exact(torch.gather(ttnn.to_torch(input_tensor), -1, index), ttnn.to_torch(output))
+
+
+def test_gather_rm_nd_sharded_subaligned_input_rows(device):
+    # [1, 1, 32, 4] ND shards: 8-byte shard rows, not a multiple of the 16-byte L1 alignment, which the sharded reads
+    # cannot split. gather moves such an input to interleaved memory first.
+    x = ((torch.arange(32 * 64) % 97 - 48) / 8).reshape(1, 1, 32, 64).to(torch.bfloat16)
+    spec = ttnn.NdShardSpec(
+        ttnn.Shape([1, 1, 32, 4]),
+        ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 1))}),
+        ttnn.ShardOrientation.ROW_MAJOR,
+        ttnn.ShardDistributionStrategy.CONTIGUOUS_1D,
+    )
+    t = ttnn.from_torch(
+        x, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.MemoryConfig(ttnn.BufferType.L1, spec)
+    )
+    index = torch.randint(0, 64, (1, 1, 32, 64), generator=torch.Generator().manual_seed(0), dtype=torch.int32)
+    i = ttnn.from_torch(
+        index, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+
+    output = ttnn.gather(t, -1, index=i)
+
+    assert_equal(torch.gather(x, -1, index.long()), ttnn.to_torch(output))
+
+
+# ROW_MAJOR block shards one row high on two or more shard columns: gather moves them to interleaved memory (#67023).
+@pytest.mark.parametrize("shard_cols", [2, 4])
+@pytest.mark.parametrize("rows", [2, 3, 4])
+@pytest.mark.parametrize("shard_h", [1, 2], ids=["one_row_shard", "two_row_shard"])
+def test_gather_rm_from_block_shard_rows(device, shard_h, rows, shard_cols):
+    torch.manual_seed(0)
+    in_rows = rows * shard_h
+    width = 16 * shard_cols
+    x = full_range_input([1, 1, in_rows, width], ttnn.bfloat16)
+    index = torch.randint(0, width, (1, 1, in_rows, width), dtype=torch.int64)
+    t = ttnn.from_torch(
+        x,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=block_shards((shard_h, 16), rows, shard_cols),
+    )
+    i = ttnn.from_torch(index, ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+
+    output = ttnn.gather(t, -1, index=i, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    assert_exact(torch.gather(x, -1, index), ttnn.to_torch(output))
+
+
+def test_gather_rm_from_folded_nd_shard_rows(device):
+    # [1, 1, 1, 16] ND shards of 64-wide rows fold the same way as a one-row BLOCK shard.
+    torch.manual_seed(0)
+    x = full_range_input([1, 1, 16, 64], ttnn.bfloat16)
+    index = torch.randint(0, 64, (1, 1, 16, 64), dtype=torch.int64)
+    t = ttnn.from_torch(
+        x,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=contiguous_1d_shards([1, 1, 1, 16], num_cores=4),
+    )
+    i = ttnn.from_torch(index, ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+
+    output = ttnn.gather(t, -1, index=i, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    assert_exact(torch.gather(x, -1, index), ttnn.to_torch(output))

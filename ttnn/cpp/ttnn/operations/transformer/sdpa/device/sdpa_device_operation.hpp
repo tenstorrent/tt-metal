@@ -10,9 +10,9 @@
 #include "ttnn/operations/core/core.hpp"
 #include <optional>
 #include <variant>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/program.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/program.hpp>
 #include "ttnn/operation.hpp"
 
 namespace ttnn::prim {

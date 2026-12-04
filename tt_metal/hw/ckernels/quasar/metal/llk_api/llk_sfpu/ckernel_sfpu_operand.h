@@ -7,7 +7,9 @@
 #include <type_traits>
 #include <utility>
 
+#include "ckernel_defs.h"
 #include "sfpi.h"
+#include "ckernel_sfpu_ops.h"
 #include "sfpu_reg.h"
 
 namespace ckernel::sfpu {
@@ -28,7 +30,67 @@ sfpi_inline auto sfpu_operand_access(int index) {
     }
 }
 
+// MATH::single_instruction: apply() is one SFPU instruction. False when the math policy does not declare it.
+template <typename MATH, typename = void>
+inline constexpr bool is_single_instruction_math = false;
+template <typename MATH>
+inline constexpr bool is_single_instruction_math<MATH, std::void_t<decltype(MATH::single_instruction)>> =
+    MATH::single_instruction;
+
+template <typename FUNCTION>
+struct function_arity;
+template <typename RESULT, typename... ARGS>
+struct function_arity<RESULT (*)(ARGS...)> : std::integral_constant<int, sizeof...(ARGS)> {};
+
 }  // namespace detail
+
+/** @brief SFPI vector type a register @p LAYOUT loads into and stores from. */
+template <sfpi::DataLayout LAYOUT>
+using layout_value_t =
+    std::conditional_t<LAYOUT == sfpi::DataLayout::I32 || LAYOUT == sfpi::DataLayout::SM32, sfpi::vInt, sfpi::vFloat>;
+
+/**
+ * @brief SFPLOAD/SFPSTORE layout of SrcS for tiles unpacked from L1 in a format. MX formats exist only in L1 and
+ *        unpack to Float16_b; a format with no SrcS layout is a compile error.
+ *
+ * @tparam L1_FMT: Format of the tiles in L1, values = <Float16/Float16_b/Float32/Int32/MX formats>
+ */
+template <DataFormat L1_FMT>
+constexpr sfpi::DataLayout srcs_layout() {
+    if constexpr (L1_FMT == DataFormat::Int32) {
+        return sfpi::DataLayout::I32;
+    } else if constexpr (L1_FMT == DataFormat::Float32) {
+        return sfpi::DataLayout::F32;
+    } else if constexpr (L1_FMT == DataFormat::Float16) {
+        return sfpi::DataLayout::F16a;
+    } else {
+        static_assert(
+            L1_FMT == DataFormat::Float16_b || is_mx_format(L1_FMT),
+            "SrcS layouts exist for Float16, Float16_b, Float32, Int32 and the MX formats");
+        return sfpi::DataLayout::F16b;
+    }
+}
+
+/**
+ * @brief The math policy of an op tag on a register layout, as math_for<OP, LAYOUT>::type. Specialized once per
+ *        op, next to its math (ckernel_sfpu_<op>.h), for Dest and SrcS alike.
+ *
+ * @tparam OP: Op tag (ckernel::op).
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format of the tiles. I32 is two's-complement Int32, SM32 sign-magnitude Int32.
+ */
+template <typename OP, sfpi::DataLayout LAYOUT>
+struct math_for;
+template <typename OP, sfpi::DataLayout LAYOUT>
+using math_for_t = typename math_for<OP, LAYOUT>::type;
+
+/** @brief True when the math of @p OP on @p LAYOUT computes on the vector type LAYOUT loads into. */
+template <typename OP, sfpi::DataLayout LAYOUT>
+inline constexpr bool op_takes_layout =
+    std::is_same_v<typename math_for_t<OP, LAYOUT>::value_type, layout_value_t<LAYOUT>>;
+
+/** @brief Number of inputs of a math policy: the arguments MATH::apply takes. */
+template <typename MATH>
+inline constexpr int math_arity = detail::function_arity<decltype(&MATH::apply)>::value;
 
 /**
  * @brief Load/store policy between a register LAYOUT and a VALUE vector type.
@@ -38,7 +100,6 @@ sfpi_inline auto sfpu_operand_access(int index) {
 template <sfpi::DataLayout LAYOUT, typename VALUE, int STORE_ADDR_MODE = sfpi::SFPSTORE_ADDR_MODE_NOINC>
 struct SfpiFormat {
     using value_type = VALUE;
-    static constexpr sfpi::DataLayout layout = LAYOUT;
 
     template <SfpuReg REG>
     sfpi_inline static value_type load(int index) {
@@ -79,40 +140,57 @@ private:
 };
 
 /**
- * @brief output[d] = MATH::apply(input[d]) for d < ITERATIONS, on Dest or SrcS operands.
+ * @brief output[d] = MATH::apply(inputs[d]...) for d < ITERATIONS, for any number of inputs. Each operand names its
+ *        own register file, Dest or SrcS.
  *
- * @tparam MATH: Math policy with a static apply().
+ * @tparam MATH: Math policy with a static apply() taking one argument per input.
+ * @tparam ITERATIONS: Number of SFPI steps to walk.
+ * @param output: Operand the results are stored to.
+ * @param inputs: One operand per MATH::apply argument, in argument order.
  */
-template <typename MATH, int ITERATIONS, typename Input, typename Output>
-sfpi_inline void calculate_unary_operands(const Input& input, const Output& output) {
-    static_assert(ITERATIONS > 0, "A unary SFPU op requires at least one SFPI access");
+template <typename MATH, int ITERATIONS, typename Output, typename... Inputs>
+sfpi_inline void calculate_operands(const Output& output, const Inputs&... inputs) {
+    static_assert(ITERATIONS > 0, "An SFPU op requires at least one SFPI access");
+    static_assert(sizeof...(Inputs) == math_arity<MATH>, "MATH::apply takes one argument per input operand");
     static_assert(
-        std::is_same_v<decltype(MATH::apply(std::declval<typename Input::value_type>())), typename Output::value_type>,
-        "MATH::apply must map the input operand's value type to the output operand's value type");
+        std::is_same_v<
+            decltype(MATH::apply(std::declval<typename Inputs::value_type>()...)),
+            typename Output::value_type>,
+        "MATH::apply must map the input operands' value types to the output operand's value type");
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        output.store(d, MATH::apply(input.load(d)));
+        output.store(d, MATH::apply(inputs.load(d)...));
     }
 }
 
 /**
- * @brief output[d] = MATH::apply(input0[d], input1[d]) for d < ITERATIONS, on Dest or SrcS operands.
- *
- * @tparam MATH: Math policy with a static apply().
+ * @brief Two rows per call, issued as load x4, op x2, store x2, so the second row's op fills the op -> store stall.
+ *        Bit-identical to two @ref calculate_operands calls. MATH must be one instruction and the output store
+ *        must not increment.
  */
-template <typename MATH, int ITERATIONS, typename Input0, typename Input1, typename Output>
-sfpi_inline void calculate_binary_operands(const Input0& input0, const Input1& input1, const Output& output) {
-    static_assert(ITERATIONS > 0, "A binary SFPU op requires at least one SFPI access");
+template <typename MATH, typename Input0, typename Input1, typename Output>
+sfpi_inline void calculate_binary_operands_two_rows(
+    const Input0& a_input0,
+    const Input1& a_input1,
+    const Output& a_output,
+    const Input0& b_input0,
+    const Input1& b_input1,
+    const Output& b_output) {
+    static_assert(detail::is_single_instruction_math<MATH>, "two rows together need a single-instruction MATH");
     static_assert(
         std::is_same_v<
             decltype(MATH::apply(
                 std::declval<typename Input0::value_type>(), std::declval<typename Input1::value_type>())),
             typename Output::value_type>,
         "MATH::apply must map the input operands' value types to the output operand's value type");
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        output.store(d, MATH::apply(input0.load(d), input1.load(d)));
-    }
+    const typename Input0::value_type a_in0 = a_input0.load(0);
+    const typename Input1::value_type a_in1 = a_input1.load(0);
+    const typename Input0::value_type b_in0 = b_input0.load(0);
+    const typename Input1::value_type b_in1 = b_input1.load(0);
+    const typename Output::value_type a_res = MATH::apply(a_in0, a_in1);
+    const typename Output::value_type b_res = MATH::apply(b_in0, b_in1);
+    a_output.store(0, a_res);
+    b_output.store(0, b_res);
 }
 
 }  // namespace ckernel::sfpu

@@ -37,6 +37,7 @@ OP = ttnn.transformer.fused_recurrent_gated_delta_rule
 K = V = 128  # head dimensions of every served configuration
 BATCHES = (1, 2, 4, 8)
 TOKENS = (1, 4, 8, 12)  # decode, and speculative verify with 3, 7 and 11 draft tokens
+MAX_TOKENS = 32  # the most tokens one call takes
 P150_CORES = 110  # the compute grid the case matrix is sized for; larger grids re-check at run time
 
 # The sanity job that runs the unit_tests directory has simulator SKUs (roughly 100x slower than silicon, and their
@@ -261,13 +262,15 @@ def golden_cases():
 
 def _head_commit():
     """The short hash of HEAD, with "-dirty" appended when the working tree has uncommitted changes, so the JSON records
-    which code produced the digests (a regeneration run is usually made before the commit that carries it)."""
+    which code produced the digests (a regeneration run is usually made before the commit that carries it). The goldens
+    file is left out of the check: the run rewrites it after each case, which would mark every later case dirty."""
     try:
         run = lambda *args: subprocess.run(
             ["git", *args], cwd=GOLDENS_PATH.parent, capture_output=True, text=True, check=True
         ).stdout.strip()
         head = run("rev-parse", "--short=11", "HEAD")
-        return head + ("-dirty" if run("status", "--porcelain") else "")
+        dirty = run("status", "--porcelain", "--", ":/", f":(exclude){GOLDENS_PATH.name}")
+        return head + ("-dirty" if dirty else "")
     except Exception:
         return "unknown"
 

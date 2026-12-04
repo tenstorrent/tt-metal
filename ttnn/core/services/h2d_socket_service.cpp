@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "ttnn/services/h2d_socket_service.hpp"
+#include "ttnn/core.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -17,25 +18,25 @@
 #include <tt_stl/assert.hpp>
 #include <tt_stl/reflection.hpp>
 
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/circular_buffer_config.hpp>
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/pinned_memory.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/host_buffer.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/memory/buffer/host_buffer.hpp>
 #include <internal/l1_ecc_halt.hpp>
 #include <internal/service/service_core_manager.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/memory_pin.hpp>
-#include <tt-metalium/mesh_buffer.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/memory/utils/memory_pin.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-umd/driver_atomics.hpp>
 
 #include "socket_service_common.hpp"
@@ -342,6 +343,7 @@ volatile uint32_t* completion_word(void* base, uint32_t offset) {
 //   [13] completion_pcie_addr_hi          (uint32, high 32 bits of PCIe offset)
 //   [14] completion_src_l1_addr           (uint32, local service-core L1 scratch)
 Program build_persistent_h2d_program(
+    distributed::MeshDevice& mesh_device,
     const Buffer& device_buffer,
     const CoreCoord& recv_core,
     uint32_t socket_config_buffer_address,
@@ -352,7 +354,7 @@ Program build_persistent_h2d_program(
     const H2DWorkerSyncArgs& worker_sync,
     const MetadataArgs& metadata,
     const CompletionArgs& completion) {
-    auto program = CreateProgram();
+    auto program = CreateProgram(mesh_device);
 
     constexpr tt::CBIndex data_cb_index = tt::CBIndex::c_0;
     constexpr tt::CBIndex metadata_cb_index = tt::CBIndex::c_1;
@@ -472,7 +474,17 @@ H2DStreamService::H2DStreamService(const std::shared_ptr<distributed::MeshDevice
 
     // Each device may resolve a different free service core; record it per coord.
     auto& svc = tt::tt_metal::internal::service_core_manager(*mesh_device_);
-    const auto& coords = topology.mesh_coords();
+    // A mesh that several hosts share: each host serves only the chips it owns (get_device would TT_FATAL on a
+    // remote coordinate). Every host builds its own service over its own coordinates; the producer attached to
+    // that host pushes those chips' shards.
+    std::vector<distributed::MeshCoordinate> local_coords;
+    for (const auto& coord : topology.mesh_coords()) {
+        if (mesh_device_->is_local(coord)) {
+            local_coords.push_back(coord);
+        }
+    }
+    TT_FATAL(!local_coords.empty(), "H2DStreamService: this host owns no chip of the mesh");
+    const auto& coords = local_coords;
     for (const auto& coord : coords) {
         auto* d = tt::tt_metal::internal::get_device(*mesh_device_, coord);
         auto claimable = svc.get_claimable_cores(d);
@@ -628,7 +640,7 @@ H2DStreamService::H2DStreamService(const std::shared_ptr<distributed::MeshDevice
             .bottom_up = std::nullopt,
             .sub_device_id = std::nullopt,
         };
-        distributed::MeshBufferConfig mesh_config = distributed::ReplicatedBufferConfig{
+        distributed::ReplicatedBufferConfig mesh_config{
             .size = aligned_shard_size * static_cast<DeviceAddr>(num_workers_),
         };
 
@@ -730,6 +742,7 @@ H2DStreamService::H2DStreamService(const std::shared_ptr<distributed::MeshDevice
         }
 
         auto program = build_persistent_h2d_program(
+            *mesh_device_,
             *dbuf,
             core.core_coord,
             s->get_config_buffer_address(),
@@ -744,7 +757,7 @@ H2DStreamService::H2DStreamService(const std::shared_ptr<distributed::MeshDevice
         ++completion_index;
     }
 
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), *workload_, /*blocking=*/false);
+    EnqueueMeshWorkload(ttnn::core::current_mesh_command_queue(*mesh_device_), *workload_, /*blocking=*/false);
     start_host_push_workers();
 }
 
@@ -826,7 +839,7 @@ H2DStreamService::~H2DStreamService() {
         signal_termination();
 
         if (mesh_device_) {
-            distributed::Finish(mesh_device_->mesh_command_queue());
+            distributed::Finish(ttnn::core::current_mesh_command_queue(*mesh_device_));
         }
 
         // Wait for each kernel to actually return (RUN_MSG_DONE), not just for
@@ -1145,6 +1158,10 @@ DeviceAddr H2DStreamService::get_data_ready_sem_addr() const {
         data_ready_sem_.has_value(),
         "H2DStreamService::get_data_ready_sem_addr: worker-sync was not configured (Config::worker_cores unset).");
     return data_ready_sem_->address();
+}
+
+bool H2DStreamService::has_coord(const distributed::MeshCoordinate& coord) const {
+    return service_cores_.contains(coord);
 }
 
 DeviceAddr H2DStreamService::get_consumed_counter_addr(const distributed::MeshCoordinate& coord) const {
