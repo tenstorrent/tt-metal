@@ -1463,6 +1463,7 @@ def _refiner_switch(cfg: str, model=None) -> None:
     rm.RF["qkva2a"] = "qkva2a" in toks
     rm.RF["kv8"] = "kv8" in toks  # a51 (low precision): K / V of the attention in bfloat8_b
     rm.RF["mmsplit"] = "mmsplit" in toks  # a51: multi-modality linears split (sequences rebuilt by test_refiner_ab)
+    rm.RF["side"] = "side" in toks  # a63: text queries as split-key side queries (sequences rebuilt by test_refiner_ab)
     from models.tt_dit.models.transformers.magi2 import ops_magi2 as om
 
     om.GATHER_BUFFERS["own"] = "sharedbuf" not in toks
@@ -1583,8 +1584,9 @@ def test_refiner_ab(mesh_device):
         _refiner_switch(cfg, model)
         # a51: the block size and the text spread fix the row layout: new sequences
         want_parts = pipe.layout.tp if (rm_.RF["spread"] and rm_.RF.get("mmsplit")) else 1
-        if (seqs[0].rows.block, seqs[0].rows.spread_tail, seqs[0].rows.spread_parts) != (
-                rm_.RF["bs"], rm_.RF["spread"], want_parts):  # fmt: skip
+        if (seqs[0].rows.block, seqs[0].rows.spread_tail, seqs[0].rows.spread_parts,
+                getattr(seqs[0].rows, "side", False)) != (
+                rm_.RF["bs"], rm_.RF["spread"], want_parts, bool(rm_.RF.get("side"))):  # fmt: skip
             seqs = [model.sequence(thw, n) for n in TEXT_TOKENS]
             rows = [model.prepare_text(s, x) for s, x in zip(seqs, texts)]
         beat.update(t=time.time(), what=f"{cfg} switch")
@@ -1652,21 +1654,49 @@ def test_refiner_attn_bench(mesh_device):
             spec = open(vf).read().strip() or spec
             break
     variants = [dict(kv.split("=") for kv in v.split(",")) for v in spec.split(";") if v.strip()]
-    gen = torch.Generator().manual_seed(SEED)
     H = 8
-    # a51: k / v from 2 kv heads repeated x4 (the refiner's GQA): MHA variants take the repeated heads, GQA variants
-    # (kvh=2) the kv heads themselves, so every variant computes the same attention
-    q_t = torch.randn(H, g.n_tokens, HEAD_DIM_T, generator=gen)
-    k_kv, v_kv = (torch.randn(2, g.n_tokens, HEAD_DIM_T, generator=gen) for _ in range(2))
-    k_t, v_t = (t.repeat_interleave(H // 2, dim=0) for t in (k_kv, v_kv))
+    data: dict = {}
+
+    def inputs(tx: int):
+        # a51: k / v from 2 kv heads repeated x4 (the refiner's GQA): MHA variants take the repeated heads, GQA
+        # variants (kvh=2) the kv heads themselves, so every variant computes the same attention. a63: per text
+        # length (tx: 18 cond, 429 uncond)
+        if tx not in data:
+            gx_ = RefinerWindowGeometry(tuple(thw), BLOCK_SIZES, RADIUS, tx)
+            gen = torch.Generator().manual_seed(SEED)
+            q_ = torch.randn(H, gx_.n_tokens, HEAD_DIM_T, generator=gen)
+            k_, v_ = (torch.randn(2, gx_.n_tokens, HEAD_DIM_T, generator=gen) for _ in range(2))
+            data[tx] = (gx_, q_, k_, v_, *(t.repeat_interleave(H // 2, dim=0) for t in (k_, v_)))
+        return data[tx]
+
     ccl = lay.ccl_manager
-    ref, results = None, []
+    refs, results = {}, []
+    cpu: dict = {}
+
+    def text_ref(tx: int) -> torch.Tensor:
+        # a63: the text queries' attention over every key (fp64 on CPU, bf16 inputs as uploaded): [H, tx, D]
+        if tx not in cpu:
+            g_, q_, k_, v_ = inputs(tx)[:4]
+            qt = q_[:, g_.n_video:].bfloat16().double()
+            kk, vv = k_.bfloat16().double(), v_.bfloat16().double()
+            outs = []
+            for hq in range(H):
+                sc = (qt[hq] @ kk[hq // (H // 2)].T) * HEAD_DIM_T**-0.5
+                outs.append(torch.softmax(sc, dim=-1) @ vv[hq // (H // 2)])
+            cpu[tx] = torch.stack(outs)
+        return cpu[tx]
     for var in variants:
+        tx = int(var.get("tx", TEXT_TOKENS[0]))
+        g, q_t, k_kv, v_kv, k_t, v_t = inputs(tx)
         h, gx, gy = int(var.get("h", 4)), int(var.get("gx", 8)), int(var.get("gy", 8))
         bm = int(var.get("bm", 8))
         bs = int(var.get("bs", SPARSE_BLOCK))  # a45: block size (Q chunk); 128 = one block per window
         natural = RefinerWindowLayout(g, lay.sp, block=bs).bps
-        rows = RefinerWindowLayout(g, lay.sp, blocks_per_shard=bm * math.ceil(natural / bm), block=bs)
+        # a63: sp (text spread, spp parts as with mmsplit), side (text queries as split-key side queries)
+        side_on = var.get("side") == "1"
+        rows = RefinerWindowLayout(g, lay.sp, blocks_per_shard=bm * math.ceil(natural / bm), block=bs,
+                                   spread_tail=var.get("sp") == "1", spread_parts=int(var.get("spp", 1)),
+                                   side=side_on)  # fmt: skip
         kc = int(var.get("kc", 0)) or max(SPARSE_BLOCK, math.ceil(rows.rows_per_shard / 64 / 64) * 64)
         qbp = int(var["qbp"]) if "qbp" in var else None
         tag = ",".join(f"{a}={b}" for a, b in var.items())
@@ -1699,26 +1729,54 @@ def test_refiner_attn_bench(mesh_device):
                       use_column_major_ccl=True, block_counts=routing["block_counts"], block_size=bs)  # fmt: skip
             if qbp is not None:
                 kw["q_blocks_per_pass"] = qbp
-            call = lambda: ttnn.transformer.sparse_ring_sdpa(dev[0], dev[1], dev[2], routing["block_mask"], **kw)  # noqa: E731
-            out = call()
+            if side_on:
+                from models.tt_dit.models.transformers.magi2 import ops_magi2 as om
+
+                def call():
+                    skw = om.side_inputs(dev[0], routing["side"], ccl, lay.sp_axis)
+                    o = ttnn.transformer.sparse_ring_sdpa(dev[0], dev[1], dev[2], routing["block_mask"], **kw, **skw)
+                    ttnn.deallocate(skw["side_q"])
+                    return o, om.side_merge(skw["side_out"], skw["side_stats"], ccl, lay.sp_axis,
+                                            HEAD_DIM_T ** -0.5)  # fmt: skip
+
+            else:
+                call = lambda: (ttnn.transformer.sparse_ring_sdpa(dev[0], dev[1], dev[2], routing["block_mask"],  # noqa: E731
+                                                                  **kw), None)  # fmt: skip
+            out, merged = call()
             ttnn.synchronize_device(mesh_device)
             times = []
             for _ in range(3):
                 t0 = time.time()
-                o2 = call()
+                o2, m2 = call()
                 ttnn.synchronize_device(mesh_device)
                 times.append(time.time() - t0)
                 ttnn.deallocate(o2)
+                if m2 is not None:
+                    ttnn.deallocate(m2)
             y = tensor.to_torch(out, mesh_axes=[lay.sp_axis, None, None, None]).float()  # [sp, h, rps, D]
+            if merged is not None:  # a63: the merged text rows into the text shard's rows (side_write's job)
+                mt = ttnn.to_torch(ttnn.get_device_tensors(merged)[0]).float()[0]  # [h, Ts, D]
+                sd = routing["side"]
+                for j, b in enumerate(sd["local"]):
+                    y[sd["shard"], :, b * bs:(b + 1) * bs] = mt[:, j * bs:(j + 1) * bs]
+                ttnn.deallocate(merged)
             y = rows.from_rows(y)  # [h, n, D]
             res = {"variant": tag, "kc": kc, "bps": rows.bps, "ms": [round(1000 * t, 1) for t in times]}
+            ref = refs.get(tx)
             if ref is None:
-                ref = y
+                refs[tx] = y
             else:
                 hh = min(ref.shape[0], y.shape[0])
                 a, b = y[:hh].double().flatten(), ref[:hh].double().flatten()
                 ac, bc = a - a.mean(), b - b.mean()
                 res["pcc"] = round(float((ac @ bc) / (ac.norm() * bc.norm())), 6)
+            # a63: the text rows (every key) vs a CPU reference: PCC and RMSE / std
+            yt = y[:h, g.n_video:].double()
+            ct = text_ref(tx)[:h]
+            a, b = yt.flatten(), ct.flatten()
+            ac, bc = a - a.mean(), b - b.mean()
+            res["pcct_cpu"] = round(float((ac @ bc) / (ac.norm() * bc.norm())), 6)
+            res["rmse_t"] = round(float((a - b).pow(2).mean().sqrt() / b.std()), 5)
             for t in dev + [out]:
                 ttnn.deallocate(t)
         except Exception as e:  # noqa: BLE001

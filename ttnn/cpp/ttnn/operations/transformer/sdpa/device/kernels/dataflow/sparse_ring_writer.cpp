@@ -134,6 +134,19 @@ void kernel_main() {
     // Swapped-in units' outputs go to the export buffer, laid out as the output, from where they go home.
     const auto export_generator = PaddedAddrGenerator(
         TensorAccessor(out_args, balance_remote ? get_arg_val<uint32_t>(balance_base) : 0u), output_tile_logical);
+    // a63: side blocks (chunks >= side_first) write their partial output to side_out and their (max, sum) tiles to
+    // side_stats ([1, NH, side rows, 64]: two tiles per row of tiles), both laid out as the output (interleaved DRAM).
+    constexpr bool side_on = get_named_compile_time_arg_val("side_on") == 1;
+    constexpr uint32_t side_first = get_named_compile_time_arg_val("side_first");
+    constexpr uint32_t side_Nt = get_named_compile_time_arg_val("side_Nt");
+    constexpr uint32_t cb_side_stats = get_named_compile_time_arg_val("cb_side_stats");
+    const uint32_t side_base = balance_base + (balance_remote ? 3u : 0u);
+    const auto side_out_generator = PaddedAddrGenerator(
+        TensorAccessor(out_args, side_on ? get_arg_val<uint32_t>(side_base) : 0u),
+        TensorTileShape(B, NH, side_Nt, vDHt));
+    const auto side_stats_generator = PaddedAddrGenerator(
+        TensorAccessor(out_args, side_on ? get_arg_val<uint32_t>(side_base + 1) : 0u),
+        TensorTileShape(B, NH, side_Nt, 2));
 
     {
         // Zero the identity tile first: generate_bcast_col_scalar writes column 0 only, and the compute step
@@ -202,6 +215,28 @@ void kernel_main() {
                 const auto decoded_q =
                     kGqaShare > 1 ? decompose_global_q_index_gqa(q_flat, num_q_chunks, NH, kGqaShare)
                                   : decompose_global_q_index(q_flat, num_q_chunks, NH, use_zigzag_balancing);
+                if (side_on && decoded_q.q_chunk >= side_first) {
+                    const uint32_t qc = decoded_q.q_chunk - side_first;
+                    write_block_row_grouped_trid<false>(
+                        noc,
+                        side_out_generator,
+                        q_chunk_out_slice(qc, decoded_q.nb, decoded_q.nq, Sq_chunk_t, vDHt),
+                        /*end_seq_tile=*/side_Nt,
+                        cb_out,
+                        tile_bytes,
+                        out_subblock_h,
+                        /*flush_trid=*/0);
+                    write_block_row_grouped_trid<false>(
+                        noc,
+                        side_stats_generator,
+                        q_chunk_out_slice(qc, decoded_q.nb, decoded_q.nq, Sq_chunk_t, 2),
+                        /*end_seq_tile=*/side_Nt,
+                        cb_side_stats,
+                        get_tile_size(cb_side_stats),
+                        Sq_chunk_t,
+                        /*flush_trid=*/0);
+                    continue;
+                }
                 write_block_row_grouped_trid<output_has_no_padding>(
                     noc,
                     exported ? export_generator : out_generator,
