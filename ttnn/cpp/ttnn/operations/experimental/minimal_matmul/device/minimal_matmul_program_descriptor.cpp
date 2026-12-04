@@ -883,7 +883,12 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
                                (dfb == DFB_IN2 && use_bias) ||
                                ((dfb == DFB_TERNARY_A || dfb == DFB_TERNARY_B) && use_fused_ternary);
             if (bound && format == tt::DataFormat::Float32) {
-                compute_unpack_modes.emplace(dfb, tt::tt_metal::UnpackMode::UnpackToSrc);
+                // a66 swiglu7: the K partial sums are copied into DST exactly (fp32) before the last K block's
+                // products accumulate on them, instead of the tf32 SrcA add (which rounds them to 10 mantissa bits)
+                compute_unpack_modes.emplace(
+                    dfb,
+                    (swiglu7 && dfb == DFB_INTERMEDIATE) ? tt::tt_metal::UnpackMode::UnpackToDest
+                                                         : tt::tt_metal::UnpackMode::UnpackToSrc);
             }
         }
     }
