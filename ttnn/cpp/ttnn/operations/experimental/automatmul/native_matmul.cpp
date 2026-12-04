@@ -469,7 +469,7 @@ Tensor mlp(
         if (out_l1) {
             const uint32_t Mt = (M + th - 1) / th;
             const uint32_t banks = a.device()->allocator()->get_num_banks(tt::tt_metal::BufferType::L1);
-            out_pb = (Mt * layout_dn->Nt + banks - 1) / banks * prim::hw::out_tile_bytes(th, false);
+            out_pb = (Mt * layout_dn->Nt + banks - 1) / banks * prim::hw::out_tile_bytes(th, prim::Dt::BF16);
         }
         const auto room = cost::call_cb_room(cost::cb_room_from_allocator(a.device(), out_pb));
         const auto c = cost::mlp_price(*layout_gu, *layout_dn, M, th, in_l1, out_l1, room);
