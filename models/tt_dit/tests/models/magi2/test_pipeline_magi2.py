@@ -1762,7 +1762,10 @@ def test_refiner_attn_bench(mesh_device):
                     if var.get("nomerge") == "1" and fixed_m:
                         return o, None
                     m = om.side_merge(skw["side_out"], skw["side_stats"], ccl, lay.sp_axis, HEAD_DIM_T ** -0.5)
-                    lap("merge", t0)
+                    t0 = lap("merge", t0)
+                    if var.get("wh") == "1":  # the merged rows written on device (side_write_heads)
+                        om.side_write_heads(o, m, routing["side"], lay.sp_axis)
+                        lap("write", t0)
                     if var.get("nomerge") == "1":
                         fixed_m["m"] = m
                     return o, m
@@ -1787,7 +1790,7 @@ def test_refiner_attn_bench(mesh_device):
                 if m2 is not None:
                     ttnn.deallocate(m2)
             y = tensor.to_torch(out, mesh_axes=[lay.sp_axis, None, None, None]).float()  # [sp, h, rps, D]
-            if merged is not None:  # a63: the merged text rows into the text shard's rows (side_write's job)
+            if merged is not None and var.get("wh") != "1":  # a63: the merged text rows into the text shard's rows
                 mt = ttnn.to_torch(ttnn.get_device_tensors(merged)[0]).float()[0]  # [h, Ts, D]
                 sd = routing["side"]
                 for j, b in enumerate(sd["local"]):

@@ -568,7 +568,34 @@ def refiner_window_attention(
         return out
     ttnn.deallocate(side_kw["side_q"])
     scale = program_config_scale(q)
-    return out, side_merge(side_kw["side_out"], side_kw["side_stats"], ccl_manager, sp_axis, scale)
+    merged = side_merge(side_kw["side_out"], side_kw["side_stats"], ccl_manager, sp_axis, scale)
+    if SIDE_CFG["heads"]:
+        side_write_heads(out, merged, side, sp_axis)
+        ttnn.deallocate(merged)
+        return out
+    return out, merged
+
+
+def side_write_heads(out: ttnn.Tensor, merged: ttnn.Tensor, side: dict, sp_axis: int) -> None:
+    """a63: the merged text rows (merged [1, H, Ts, D]) into the attention output out [1, H, R, D] at the text blocks,
+    in place, on the text shard's devices only: one paged_fill_cache into the [H * R / B, 1, B, D] view of out (block
+    h * R / B + b is block b of head h), input = merged as [1, 1, H * Ts, D] (block h * n + j), page table entry
+    h * R / B + local block of text block j."""
+    B = side["block"]
+    H, r, d = out.shape[1], out.shape[2], out.shape[3]
+    n = len(side["local"])
+    dev = out.device()
+    key = ("heads", H, r)
+    if key not in side:
+        shape = tuple(dev.shape)
+        coords = {ttnn.MeshCoordinate(i, c) for i in range(shape[0]) for c in range(shape[1])
+                  if (i, c)[sp_axis] == side["shard"]}  # fmt: skip
+        pt = torch.tensor([[h * (r // B) + b for h in range(H) for b in side["local"]]], dtype=torch.int32)
+        side[key] = (_replicated(pt, dev, ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT), coords)
+    pt, coords = side[key]
+    cache = ttnn.view(out, ttnn.Shape([H * (r // B), 1, B, d]))
+    src = ttnn.view(merged, ttnn.Shape([1, 1, H * n * B, d]))
+    ttnn.experimental.paged_fill_cache(cache, src, pt, batch_idx=0, mesh_coords=coords)
 
 
 def program_config_scale(q: ttnn.Tensor) -> float:
@@ -579,7 +606,10 @@ def program_config_scale(q: ttnn.Tensor) -> float:
 # a63: side-query buffers per (device, shape): side_out / side_stats are written by the op, then gathered.
 _SIDE_POOL: dict = {}
 # a63: the side gathers by ttnn.all_gather (own semaphores and output) or the CCL manager's async op
-SIDE_CFG = {"ag": os.environ.get("MAGI2_RF_SIDE_AG", "1") == "1"}
+# "heads": the merged rows written into the head-split attention output by refiner_window_attention itself (one
+# paged_fill_cache, no TP gather), else returned for side_write after the heads are concatenated
+SIDE_CFG = {"ag": os.environ.get("MAGI2_RF_SIDE_AG", "0") == "1",
+            "heads": os.environ.get("MAGI2_RF_SIDE_HEADS", "1") == "1"}  # fmt: skip
 
 
 def _side_gather(ccl_manager, x: ttnn.Tensor, dim: int, axis: int) -> ttnn.Tensor:
