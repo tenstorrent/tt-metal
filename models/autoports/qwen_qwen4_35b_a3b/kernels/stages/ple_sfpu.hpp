@@ -234,7 +234,8 @@ inline void plg_part() {
 #pragma GCC unroll 8
     for (int j = 0; j < MP; j++) {
         if constexpr (ACC) {
-            sfpi::dst_reg[192 + j] = sfpi::dst_reg[160 + j];
+            const sfpi::vFloat a = sfpi::dst_reg[160 + j];
+            sfpi::dst_reg[192 + j] = a;
         } else {
             sfpi::dst_reg[192 + j] = 0.0f;
         }
