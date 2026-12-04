@@ -150,7 +150,7 @@ def run(args):
                         st = None
                     else:
                         st = GdnLayerState.from_cache(mesh, lw.params, cache, B)
-                        ple = None
+                        ple = hp = None
                         if "ple.conv_state" in cache:  # layer 1: PLE first
                             if table is None:
                                 table = PS.PleTable(mesh)
@@ -234,7 +234,7 @@ def run(args):
                           "; ".join(f"{n} {v:.1f}" for n, v in end.items()), flush=True)  # fmt: skip
                     report.append(dict(layer=L, gold=gname, B=B, ok=good, worst=worst, top8_agree=min(agree),
                                        total_us=tot, stage_end_us=end, stage_delta_us=med))  # fmt: skip
-                    del h, st, stream
+                    h = st = stream = hp = ple = None  # free the L1 of this B (incl. the PLE program)
                     if qsa:
                         del qst, qt
                     gc.collect()
