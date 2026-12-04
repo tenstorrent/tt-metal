@@ -51,6 +51,17 @@ def _layer_of(name: str) -> int:
     return int(m.group(1))
 
 
+def qsa_norm_weights(cache_dir: str) -> dict:
+    """{QSA layer: qsa_ref.Weights} from the weight cache's small.pt (keys q_norm / k_norm / iq_norm / ik_norm)"""
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk import qsa_ref as R
+
+    out = {}
+    for L in QSA_LAYERS:
+        q = torch.load(os.path.join(cache_dir, f"layer_{L:02d}", "small.pt"))["qsa"]
+        out[L] = R.Weights(q["q_norm"], q["k_norm"], q["iq_norm"], q["ik_norm"])
+    return out
+
+
 class PageCopier:
     """list-driven DRAM page copy between two interleaved tensors on every chip (kernels/prefill/qsa_pf_copy.cpp, the
     QSA prefill's copy kernel, used as is). Tables are uploaded once per distinct entry list (cached by key)."""
@@ -156,7 +167,7 @@ class Qwen4Generator:
         self.tidx_qsa = {int(e[2]): L for L, e in attn}
         self.gdn_qsa = {L: self.tidx_qsa[int(e[2])] for L, e in enumerate(per_layer_specs) if is_mamba(e)}
         st = DeviceState(self.mesh, B=self.B, max_ctx=self.max_seq_len, num_blocks=GC.DEV_PER_VB * nvb,
-                         cache_dir=self.cache_dir)  # fmt: skip
+                         qsa_weights=qsa_norm_weights(self.cache_dir))  # fmt: skip
         st.bt.zero_()
         st.set_block_table(st.bt)
         st.set_positions([-1] * 32)

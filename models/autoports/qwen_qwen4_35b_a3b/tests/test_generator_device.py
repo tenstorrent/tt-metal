@@ -17,7 +17,7 @@ import torch
 import ttnn
 from models.autoports.qwen_qwen4_35b_a3b.tt import gen_core as GC
 from models.autoports.qwen_qwen4_35b_a3b.tt.device_state import QSA_LAYERS, DeviceState
-from models.autoports.qwen_qwen4_35b_a3b.tt.generator import PageCopier, Qwen4Generator
+from models.autoports.qwen_qwen4_35b_a3b.tt.generator import PageCopier, Qwen4Generator, qsa_norm_weights
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk import gdn_ref as GR
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh, open_mesh
 from models.autoports.qwen_qwen4_35b_a3b.tt.weight_cache import default_dir
@@ -29,7 +29,9 @@ def main():
     mesh = open_mesh()
     fails = []
     try:
-        st = DeviceState(mesh, B=B, max_ctx=4096, num_blocks=GC.DEV_PER_VB * NVB, cache_dir=default_dir("v1"))
+        st = DeviceState(
+            mesh, B=B, max_ctx=4096, num_blocks=GC.DEV_PER_VB * NVB, qsa_weights=qsa_norm_weights(default_dir("v1"))
+        )
         g = Qwen4Generator.__new__(Qwen4Generator)
         g.mesh, g.B, g.state = mesh, B, st
         g.copier = PageCopier(mesh)
