@@ -14,6 +14,7 @@
 #include "llk_unpack_AB_matmul_main.h"
 #endif
 #endif
+PACK_MATMUL_API(3)
 
 // defines the default throttle level for no-mop matmul kernels (default 0)
 #ifndef MM_THROTTLE

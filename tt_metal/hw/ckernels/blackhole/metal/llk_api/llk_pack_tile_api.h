@@ -22,40 +22,7 @@
  */
 inline void llk_pack_dummy([[maybe_unused]] const std::uint32_t pack_output) {}
 
-// Unified cores, shared by the CB-id API below and the LLKOperand API (experimental/). They take
-// already-resolved scalar formats/geometry + the runtime write address; the per-source prologue
-// (resolving these from a CB id, or from an MemDescriptor) lives in the callers.
-template <
-    PackMode pack_mode = PackMode::Default,
-    bool zero_output = false,
-    bool skip_addrmod_config = false,
-    bool skip_packer_strides = false>
-inline void llk_pack_init_impl(
-    const std::uint32_t pack_src_reg_format,
-    const std::uint32_t face_r_dim,
-    const std::uint32_t tile_c_dim,
-    const std::uint32_t num_faces,
-    const std::uint32_t num_tiles,
-    const bool is_input_8bit_format) {
-    // Blackhole's MOP does not take the format at all; set_packer_strides is its only consumer here and
-    // reconfig_packer_data_format re-derives that, so a format reconfig between init and execute is legal
-    // and must not read as drift.
-    SAN_HOOK(init<OperationPack>(
-        StateDiscard<std::uint32_t>(pack_src_reg_format),
-        StateVal<Operand<Exu::Pack>::FaceHeight>(face_r_dim),
-        StateVal<Operand<Exu::Pack>::TileWidth>(tile_c_dim),
-        StateVal<Operand<Exu::Pack>::NumFaces>(num_faces),
-        StateDiscard<bool>(is_input_8bit_format),
-        StateVal<OperationPack::NumTiles>(num_tiles)));
-
-    _llk_pack_init_<pack_mode, zero_output, skip_addrmod_config, skip_packer_strides>(
-        pack_src_reg_format, face_r_dim, tile_c_dim, num_faces, num_tiles, is_input_8bit_format);
-}
-
-template <bool is_fp32_dest_acc_en, PackMode pack_mode = PackMode::Default>
-inline void llk_pack_impl(std::uint32_t tile_index, std::uint32_t pack_tile_addr) {
-    _llk_pack_<DST_SYNC_MODE, is_fp32_dest_acc_en, pack_mode>(tile_index, pack_tile_addr);
-}
+#include "llk_pack_block_tile.h"
 
 template <
     PackMode pack_mode = PackMode::Default,
@@ -155,6 +122,8 @@ inline void llk_matmul_pack(
         std::uint32_t pack_tile_addr =
             get_output_tile_address<out_of_order_output, pack_mode>(output_id, output_tile_index);
 
-        _llk_pack_<DST_SYNC_MODE, is_fp32_dest_acc_en, pack_mode>(tile_index, pack_tile_addr);
+        llk_pack_tile_of_output<is_fp32_dest_acc_en, pack_mode, true, LLK_SIZE_MODE>(tile_index, pack_tile_addr, output_id);
     }
 }
+
+#include "llk_pack_block.h"
