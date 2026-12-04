@@ -316,7 +316,8 @@ class Qwen4Generator:
             self.ds.park_l1()
         try:
             ids = torch.zeros(self.prefill_chunk, dtype=torch.int64)
-            self.pf.run(ids, carry=self.PF.Carry(), slot=0, chunk=self.prefill_chunk, logits=True)
+            carry, _ = self.pf.run(ids, carry=self.PF.Carry(), slot=0, chunk=self.prefill_chunk, logits=True)
+            carry.release()
             ttnn.synchronize_device(self.mesh)
         finally:
             if park:
@@ -462,6 +463,7 @@ class Qwen4Generator:
                 self._gdn_xfer(layers, slot, wb, to_block=True)
                 if PLE_LAYER in layers:
                     self._keep_ple(wb, carry)
+            carry.release()  # the carry's device GDN tensors: the state now lives in the slot rows / blocks
             if final:
                 admits.append((slot, e, ids, carry))
                 if sampling is not None:
