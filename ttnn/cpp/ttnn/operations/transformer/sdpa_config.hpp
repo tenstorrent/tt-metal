@@ -35,8 +35,8 @@ struct SDPAProgramConfig {
     std::optional<uint32_t> min_blocked_pack_tiles;
     // Ring joint streaming compute only (ignored elsewhere): run each Q row group's softmax @ V and SALAD correction
     // inside the Q@K^T phase, right after the next row group's Q@K^T and max reduce, so the matmul-bound P@V overlaps
-    // the softmax's pack-thread work. Same operations in the same order per row (bit-identical); needs the Q@K^T and
-    // P@V row groups to match (e.g. even Q chunks), otherwise ignored.
+    // the softmax's pack-thread work. Same operations per row (one row group's P@V accumulates in a different order);
+    // needs the Q@K^T and P@V row groups to match (e.g. even Q chunks), otherwise ignored.
     bool interleave_pv = false;
 };
 

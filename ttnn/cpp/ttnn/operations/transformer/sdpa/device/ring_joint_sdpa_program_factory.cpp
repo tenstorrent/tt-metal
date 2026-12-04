@@ -2519,8 +2519,8 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     if (const char* ablate = std::getenv("TT_SDPA_RING_ABLATE"); ablate != nullptr && *ablate != '\0') {
         defines["SDPA_RING_ABLATE"] = std::to_string(std::strtoul(ablate, nullptr, 0));
     }
-    if (const char* zones = std::getenv("TT_SDPA_RING_ZONES"); zones != nullptr && zones[0] == '1') {
-        defines["SDPA_RING_ZONES"] = "1";
+    if (const char* zones = std::getenv("TT_SDPA_RING_ZONES"); zones != nullptr && (zones[0] == '1' || zones[0] == '2')) {
+        defines["SDPA_RING_ZONES"] = std::string(1, zones[0]);  // 1: all K-step zones, 2: the K step and its phases
     }
     if (args.program_config.has_value() && args.program_config->interleave_pv && use_streaming_compute) {
         defines["SDPA_RING_PV_INTERLEAVE"] = "1";

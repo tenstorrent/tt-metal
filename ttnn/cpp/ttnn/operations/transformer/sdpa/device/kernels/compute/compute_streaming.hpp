@@ -55,9 +55,11 @@ ALWI bool should_use_blocked_pack_width(uint32_t pack_width) { return pack_width
 #endif
 constexpr uint32_t kSdpaAblate = SDPA_RING_ABLATE;
 #ifdef SDPA_RING_ZONES
-constexpr bool kSdpaRingZones = true;
+constexpr bool kSdpaRingZones = SDPA_RING_ZONES == 1;      // all zones of the K step
+constexpr bool kSdpaRingCoarseZones = SDPA_RING_ZONES >= 1;  // K step, its two phases
 #else
 constexpr bool kSdpaRingZones = false;
+constexpr bool kSdpaRingCoarseZones = false;
 #endif
 // SDPAProgramConfig::interleave_pv (ring joint): P@V of each row group inside Phase 1 (sdpa_inner_loop_step).
 #ifdef SDPA_RING_PV_INTERLEAVE
@@ -1029,7 +1031,8 @@ static void sdpa_inner_loop_step(
 
     // P@V interleave (ring joint, SDPA_RING_PV_INTERLEAVE): row group r's P@V and SALAD run in Phase 1, right after
     // row group r + 1's Q@K^T and max reduce, so the FPU-bound P@V overlaps the pack thread's softmax work of the
-    // next rows instead of running as a separate phase. Same operations per row in the same order: bit-identical.
+    // next rows instead of running as a separate phase. Same operations per row; only which row group's P@V is
+    // split over column blocks (L1-accumulated) changes: the last instead of the first (accumulation order).
     // Rows' sum / output pushes wait until the K step ends; the last K step of the last ring iteration (row
     // normalization) keeps the two-phase path.
     constexpr uint32_t il_h =
@@ -1104,6 +1107,8 @@ static void sdpa_inner_loop_step(
     // ========== PHASE 1: Q@KT directly into cb_qkt_im ==========
     // All matmul output goes to cb_qkt_im at absolute offsets via pack_tile<true>.
     // cb_push_back_hold_wr_ptr makes each row visible to UNPACK without advancing wr_ptr.
+    {
+    MaybeDeviceZoneScopedN(kSdpaRingCoarseZones, "P1");
     CircularBuffer(cb_kt_in).wait_front(DHt * KT_stride);
 
     for (uint32_t q_subblock = 0; q_subblock < q_num_subblocks; q_subblock++) {
@@ -1326,6 +1331,7 @@ static void sdpa_inner_loop_step(
         q_index_offset += qkt_subblock_h * in0_block_w;
         q_wait_tiles += q_subblock_num_tiles;
     }
+    }  // P1 zone
 
     // In-place latent-V reads K^T again in Phase 2, so defer the K^T pop until after the
     // softmax@V matmul (handled where the materialized-V pop would normally fire).
@@ -1349,7 +1355,7 @@ static void sdpa_inner_loop_step(
     // ========== P@V interleave: drain the last row group, then push all rows ==========
     if constexpr (il_ct) {
         if (interleave_pv) {
-            MaybeDeviceZoneScopedN(profiling_enabled, "IL drain");
+            MaybeDeviceZoneScopedN(kSdpaRingCoarseZones, "P2");
             const uint32_t r = q_num_subblocks - 1;
             if (!il_v_ready) {
                 CircularBuffer(il_out_cb).reserve_back(Sq_chunk_t * vDHt);
@@ -1416,6 +1422,7 @@ static void sdpa_inner_loop_step(
     // After Phase 1: all rows are pushed (via hold_wr_ptr) in cb_qkt_im.
     // Rows 0..N-2 are softmax'd in-place; row N-1 has raw matmul output.
     {
+        MaybeDeviceZoneScopedN(kSdpaRingCoarseZones, "P2");
         constexpr uint32_t qktv_h =
             ttnn::transformer::sdpa::streaming_qktv_h(qktv_subblock_h, qktv_subblock_w, dst_size, Sq_chunk_t);
         constexpr uint32_t qktv_remainder_h = Sq_chunk_t % qktv_h;
@@ -2836,7 +2843,7 @@ void sdpa_ring_v2(
                 packed_mask = plan.mask;
             }
 
-            MaybeDeviceZoneScopedN(kSdpaRingZones, "KSTEP");
+            MaybeDeviceZoneScopedN(kSdpaRingCoarseZones, "KSTEP");
             sdpa_inner_loop_step<
                 kSdpaRingZones,  // profiling_enabled
                 Sq_chunk_t,
