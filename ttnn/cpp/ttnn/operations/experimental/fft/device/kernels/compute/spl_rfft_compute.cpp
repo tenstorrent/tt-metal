@@ -177,9 +177,14 @@ void kernel_main() {
     // W·D scratch lives in tw_odd_r/i (base SPL, empty after butterfly loop).
 
     // ── Wait on lifetime-persistent CBs ONCE (preloaded by reader/writer) ──
+    // NOTE: OUTER_TW_R/I are single-entry CBs whose ONE entry holds
+    // NUM_TILES tiles worth of data (entry_size = NUM_TILES * kTileBytesFp32).
+    // The writer does reserve_back(1) ... push_back(1) after DMAing all
+    // NUM_TILES tiles into that one entry.  So compute must wait_front(1)
+    // — not wait_front(NUM_TILES) which would deadlock forever.
     cb_const_half.wait_front(1);
-    cb_outer_tw_r.wait_front(NUM_TILES);
-    cb_outer_tw_i.wait_front(NUM_TILES);
+    cb_outer_tw_r.wait_front(1);
+    cb_outer_tw_i.wait_front(1);
 
     for (uint32_t row = 0; row < batch_per_core; ++row) {
         // ─────────────────────────────────────────────────────────────
