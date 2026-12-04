@@ -5,9 +5,9 @@
 """a58 ring2 MoE block: routed experts balanced over each SP ring, lossless.
 
 Every SP device s holds the expert weights of its own group (global experts 32 s ...) and of the previous device's
-group (s - 1 mod SP). Per call, each group's routed (token, expert) pairs are split at a token tile: tokens before
-the cut run on the owner, tokens from it on the next device (the helper), the cuts chosen so the busiest device's
-pairs are fewest (ring flow, mhc_kernels/r2_common.hpp). The same experts compute the same rows; only which device
+group (s - 1 mod SP). Per call, a ring flow over the groups' routed pairs (mhc_kernels/r2_common.hpp) says how many
+pairs of each group should run on the next device (the helper); the group's largest experts that fit that share move
+there whole (each expert's weights still read by one device only). The same experts compute the same rows; only which device
 computes a pair changes (and so the bf16 order of the reduce-scatter's sums).
 
 The routing goes around as a compact table instead of the dense per-device weights: per row and head the top-k

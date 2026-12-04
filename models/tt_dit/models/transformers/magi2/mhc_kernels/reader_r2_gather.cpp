@@ -91,76 +91,53 @@ void kernel_main() {
         x[q] = 0;
     }
 #endif
-    // pairs of group q in token tiles >= t, summed over the heads (t < T)
-    volatile tt_l1_ptr uint32_t* lt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr_l1);
-    const auto suffix = [&](uint32_t q, uint32_t t) -> uint32_t {
-        const uint32_t c = r2::chunk_of(t);
-        for (uint32_t hh = 0; hh < IX_HL; ++hh) {
-            noc.async_read(ltab_acc, CoreLocalMem<uint32_t>(scr_l1 + hh * ROW), 64,
-                           {.page_id = hh * IX_T + t, .offset_bytes = r2::GRP0 * 4}, {});  // fmt: skip
-        }
-        noc.async_read_barrier();
-        invalidate_l1_cache();
+    // Whole experts move: of group q, the experts in decreasing pair count (ties: lower index first) that still fit
+    // in x[q] go to the helper. Only this device's own and previous groups are needed (local slots j < 32 / >= 32).
+    uint32_t tot[G2];
+    for (uint32_t g = 0; g < G2; ++g) {
+        const uint32_t hh = g / r2::SLOTS, j = g % r2::SLOTS;
         uint32_t s = 0;
-        for (uint32_t hh = 0; hh < IX_HL; ++hh) {
-            for (uint32_t cc = c; cc < IX_P; ++cc) {
-                s += cntv[(hh * IX_P + cc) * r2::ROW_WORDS + r2::GRP0 + q];
+        for (uint32_t c = 0; c < IX_P; ++c) {
+            s += cntv[(hh * IX_P + c) * r2::ROW_WORDS + j];
+        }
+        tot[g] = s;
+    }
+    uint8_t moved[G2];
+    for (uint32_t half = 0; half < 2; ++half) {  // 0: own group (moved away), 1: previous group (moved here)
+        const uint32_t budget = x[half == 0 ? own : prev];
+        uint32_t used = 0;
+        uint8_t done[IX_HL * 32];
+        for (uint32_t i = 0; i < IX_HL * 32; ++i) {
+            done[i] = 0;
+            moved[(i / 32) * r2::SLOTS + half * 32 + i % 32] = 0;
+        }
+        for (uint32_t it = 0; it < IX_HL * 32 && used < budget; ++it) {
+            uint32_t best = 0xFFFFFFFFu, bc = 0;
+            for (uint32_t i = 0; i < IX_HL * 32; ++i) {
+                const uint32_t c = tot[(i / 32) * r2::SLOTS + half * 32 + i % 32];
+                if (!done[i] && c > 0 && (best == 0xFFFFFFFFu || c > bc)) {
+                    best = i;
+                    bc = c;
+                }
             }
-            s -= lt[hh * r2::ROW_WORDS + q];
-        }
-        return s;
-    };
-    // cut: the smallest tile t with suffix(t) <= x[q] (suffix(T) = 0)
-    const auto cut_of = [&](uint32_t q) -> uint32_t {
-        if (x[q] == 0) {
-            return IX_T;
-        }
-        uint32_t lo = 0, hi = IX_T;
-        while (lo < hi) {
-            const uint32_t mid = (lo + hi) / 2;
-            if (suffix(q, mid) <= x[q]) {
-                hi = mid;
-            } else {
-                lo = mid + 1;
+            if (best == 0xFFFFFFFFu) {
+                break;
             }
-        }
-        return lo;
-    };
-    const uint32_t cut_own = cut_of(own), cut_prev = cut_of(prev);
-
-    // ltab rows at the cut tiles: entries of each slot before the cut, per head (rows hh of scr; prev at HL + hh)
-    for (uint32_t hh = 0; hh < IX_HL; ++hh) {
-        if (cut_own < IX_T) {
-            noc.async_read(ltab_acc, CoreLocalMem<uint32_t>(scr_l1 + hh * ROW), 256, {.page_id = hh * IX_T + cut_own}, {});
-        }
-        if (cut_prev < IX_T) {
-            noc.async_read(ltab_acc, CoreLocalMem<uint32_t>(scr_l1 + (IX_HL + hh) * ROW), 256,
-                           {.page_id = hh * IX_T + cut_prev}, {});  // fmt: skip
+            done[best] = 1;
+            if (used + bc <= budget) {
+                used += bc;
+                moved[(best / 32) * r2::SLOTS + half * 32 + best % 32] = 1;
+            }
         }
     }
-    noc.async_read_barrier();
-    invalidate_l1_cache();
-    // range of slot j of head hh: entries [e0, e1) of each chunk c; returns (skip before the range, count)
+    // entries of slot j of head hh in chunk c that run here: all (own not moved, previous group moved) or none
     const auto take = [&](uint32_t hh, uint32_t j, uint32_t c, uint32_t* e0, uint32_t* e1) {
-        const uint32_t k = cntv[(hh * IX_P + c) * r2::ROW_WORDS + j];
-        const uint32_t cut = j < 32 ? cut_own : cut_prev;
-        const uint32_t a = r2::chunk_t0(c), b = a + r2::chunk_nt(c);
-        uint32_t m;  // entries of the chunk before the cut
-        if (cut >= b) {
-            m = k;
-        } else if (cut <= a) {
-            m = 0;
-        } else {
-            m = lt[((j < 32 ? 0 : IX_HL) + hh) * r2::ROW_WORDS + j];
-        }
-        if (j < 32) {
-            *e0 = 0;
-            *e1 = m;
-        } else {
-            *e0 = m;
-            *e1 = k;
-        }
+        const uint32_t g = hh * r2::SLOTS + j;
+        const bool here = j < 32 ? !moved[g] : moved[g];
+        *e0 = 0;
+        *e1 = here ? cntv[(hh * IX_P + c) * r2::ROW_WORDS + j] : 0;
     };
+    const uint32_t cut_own = x[own], cut_prev = x[prev];  // (info: the flow's shares, diagnostics)
 
     if (me == R2_UNIT_CORES) {  // info
         volatile tt_l1_ptr uint32_t* info = run;

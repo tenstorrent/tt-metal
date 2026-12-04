@@ -4,7 +4,7 @@
 
 // a58 ring2 combine, reader (compute_combine_dense.cpp, writer_mhc_mix.cpp): reader_combine_dense.cpp's W @ Y per
 // 32-token tile, with the routed pairs from the compact routing (r2_common.hpp): token i's slots in top-k order, the
-// pairs this device computed (own group before cut_own, previous group from cut_prev); y row = base[g] + rank - skip[g]
+// pairs of the experts this device ran (info counts > 0: own group not moved, previous group moved); y row = base[g] + rank - skip[g]
 // (rank: the token's position in its expert's full token list, from the scan's chunk counts and tile prefixes).
 
 #include <cstdint>
@@ -100,7 +100,6 @@ void kernel_main() {
     }
     noc.async_read_barrier();
     invalidate_l1_cache();
-    const uint32_t cut_own = info[r2::I_CUTS + 0], cut_prev = info[r2::I_CUTS + 1];
     const uint32_t own = info[r2::I_CUTS + 3], prev = info[r2::I_CUTS + 4];
     for (uint32_t k = 0; k < count; ++k) {
         const uint32_t tt = start + k, b = k & 1;
@@ -123,7 +122,6 @@ void kernel_main() {
         for (uint32_t j = 0; j < r2::SLOTS; ++j) {
             rank[j] = pre[j] + ltrow[j];
         }
-        const bool own_in = t < cut_own, prev_in = t >= cut_prev;
         uint32_t npairs = 0;
         for (uint32_t i = 0; i < 32; ++i) {
             const uint32_t base = (i >> 4) * 512 + (i & 15) * 16;
@@ -136,17 +134,15 @@ void kernel_main() {
                 const uint32_t id = r2::bf16_int(ids[base + q]);
                 const uint32_t grp = id >> 5;
                 uint32_t j;
-                bool in;
                 if (grp == own) {
                     j = id & 31;
-                    in = own_in;
                 } else if (grp == prev) {
                     j = 32 + (id & 31);
-                    in = prev_in;
                 } else {
                     continue;
                 }
                 const uint32_t g = h * r2::SLOTS + j;
+                const bool in = info[r2::I_COUNTS + g] > 0;  // expert g runs on this device (whole experts move)
                 const uint32_t r = info[r2::I_BASE + g] + rank[j] - info[r2::I_SKIP + g];
                 rank[j] = rank[j] + 1;
                 if (in && n < MAX_SLOTS && r < TABLE_ROWS) {
