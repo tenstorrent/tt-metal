@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 """Device routing (prefill.route_dev: ttnn.topk on the fp32 router logits) == host routing (route_host: torch.topk
-on the read-back logits): same top-8 sets per token, the selected logits bitwise, weights within 1e-6; plus the
+on the read-back logits): same top-8 sets per token (rows with an injected exact tie at the 8th place may take either
+tied expert), the selected logits bitwise, weights within 1e-6; plus the
 time of each path (readback + host top-k vs device top-k + small readback) per layer.
 
   SNAPSHOT=1 tools/devjob.sh pf_route 600 python models/autoports/qwen_qwen4_35b_a3b/tests/test_prefill_route.py
@@ -43,7 +44,9 @@ def main():
             idv, wdv = PF.route_dev(t, S)
             vh = lg[:S].gather(1, ih)
             vd = lg[:S].gather(1, idv)
-            same_set = torch.equal(ih.sort(1).values, idv.sort(1).values)
+            # rows with an injected exact tie may pick either tied expert at the 8th place; elsewhere the sets match
+            same_set = torch.equal(ih[S // 4 :].sort(1).values, idv[S // 4 :].sort(1).values)
+            swaps = int((ih.sort(1).values != idv.sort(1).values).any(1).sum())
             same_val = torch.equal(vh, vd)  # sorted descending in both: equal values position by position
             wdiff = (wh - wdv).abs().max().item()
             ok &= same_set and same_val and wdiff < 1e-6
