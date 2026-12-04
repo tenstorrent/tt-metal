@@ -1,7 +1,8 @@
 # Fabric visualizer tests
 
-The tests for the fabric visualizer's components: `common` (code the components share) and `manifest` (the file that
-describes a run's fabric). Each component has two kinds of tests:
+The tests for the fabric visualizer's components: `common` (code the components share), `manifest` (the file that
+describes a run's fabric) and `capture` (reading a run's router cores into a capture). Each component has two kinds of
+tests:
 
 - **Unit tests** need no device. Each component builds its own unit test binary.
 - **Device tests** bring up fabric and check what the components produce. All components share one set of device
@@ -22,6 +23,9 @@ fabric_visualizer/
     support/                   what the manifest's unit and device tests share
     device/                    the manifest's checks for the device fixtures
     check_manifest_ranks.py    checks that one run's per-rank manifests fit together
+  capture/
+    unit/                      capture's unit tests
+    device/                    capture's checks for the device fixtures
 ```
 
 ## Unit tests
@@ -30,6 +34,7 @@ fabric_visualizer/
 |---|---|---|
 | `fabric_visualizer_common_unit_tests` | `common/unit/` | The serializer's generic rules, TypeScript emitter, and enum/kind spellings. Links no `tt_metal`. |
 | `fabric_manifest_unit_tests` | `manifest/unit/`, `manifest/support/` | The manifest's model, writer, reader, and validators, on hand-built facts. |
+| `fabric_capture_unit_tests` | `capture/unit/` | Matching a plan to the chips, the capture's files, and its record. |
 
 ## Device tests
 
@@ -86,8 +91,8 @@ To run one suite on hardware, run the binary with a filter:
 `tests/tt_metal/tt_fabric/sources.cmake`.
 
 **A device check.** Write a function that takes the `FixtureManifest` a fixture read, and add it to the component's
-check list. For the manifest, that's `k_live_checks` in `manifest/device/manifest_live_checks.cpp`. Every fixture
-then runs it.
+check list: `k_live_checks` in `manifest/device/manifest_live_checks.cpp` for the manifest, and `k_capture_checks`
+in `capture/device/capture_live_checks.cpp` for capture. Every fixture then runs it.
 
 **A mock cluster configuration.** Add a `run_mock` line (one rank) or a `run_ranks` line (several ranks, under tt-run)
 to stage 2 of the run script.
