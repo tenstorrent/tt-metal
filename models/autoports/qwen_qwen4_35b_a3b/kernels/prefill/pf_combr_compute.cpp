@@ -20,6 +20,9 @@ void kernel_main() {
     const uint32_t nu = get_arg_val<uint32_t>(5);
     compute_kernel_hw_startup(CB_RM, CB_T);
     for (uint32_t u = 0; u < nu; u++) {
+        // the previous unit left srcA configured for CB_SH (fp32, unpack to dest); tilize_init does not reconfigure
+        // the unpacker's data format, so a core's second unit tilized bf16 rows as fp32 (garbage)
+        reconfig_data_format_srca(CB_RM);
         tilize_init(CB_RM, CG, CB_T);
         for (uint32_t k = 0; k < K; k++) {
             cb_wait_front(CB_RM, CG);
