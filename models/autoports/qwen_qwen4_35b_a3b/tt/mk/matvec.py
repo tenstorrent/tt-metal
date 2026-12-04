@@ -197,7 +197,7 @@ class Matvec(Stage):
         self.w1 = w if not isinstance(w, (list, tuple)) else None
         self.wdtype, self.out_dtype = wdtype, out_dtype
         self.out = out if out is not None else OutDram()
-        self.fid = fidelity or DEFAULT_FID[wdtype]
+        self.fid = os.environ.get("QMK_MV_FID") or fidelity or DEFAULT_FID[wdtype]  # env: experiments only
         self.nc_req = nc
         self.layout = layout
 
