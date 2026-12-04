@@ -4882,7 +4882,8 @@ NAT_HANDOVER §2; table cell by cell in SUPPORT_MATRIX.md "tt-metal (main 21a362
   each id reuse); (2) the op: a CollectiveWeight records its mesh's id at preparation and all_gather_matmul /
   matmul_reduce_scatter take the mesh from the input after checking the id (`live_mesh`): a weight kept past its mesh
   is a ValueError, not a dangling MeshDevice. Acceptance in one process: QB2 ccl 49 / 49 (5 id reuses), Galaxy glxmesh
-  142 / 142 (30 id reuses), NAT_HANDOVER §3.
+  142 / 142 (30 id reuses) with the test fix (4a28a418c4c); with the op guard too (95df15f6cdf): QB2 ccl 49 / 49,
+  Galaxy bh-glx-120-d09u02 glxmesh 142 / 142 (20 id reuses), NAT_HANDOVER §3.
 
 **Validation** [M] (NAT tree 7384e842ffa unless marked):
 - QB2 (TTOP qb2-120-p04t03, 2026-12-04): test_automatmul_io 453 passed (incl. every dtype pair native in 32x32 tiles:
