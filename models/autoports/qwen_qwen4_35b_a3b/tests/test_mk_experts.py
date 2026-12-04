@@ -108,7 +108,21 @@ def speed(mesh, B, skew, rpb=3, **kw):
 if __name__ == "__main__":
     m = open_mesh(trace_region_size=1 << 20)
     try:
-        if sys.argv[1:2] == ["speed"]:
+        if sys.argv[1:2] == ["fidcmp"]:  # the same routes / weights at each fidelity: bitwise vs HiFi4, error vs fp32
+            for B in (1, 32):
+                res = {}
+                for fid in ("hifi4", "hifi3", "hifi2", "lofi"):
+                    b, x, ids, wts, xp, n = build(m, B, skew=2.0 if B > 1 else 1.0, rpb=4, tiny=True, fidelity=fid)
+                    b.build().run()
+                    y, ref = xp.result(0, B).float(), xp.reference(x, ids, wts, 0).float()
+                    res[fid] = y
+                    d = (y - ref).abs()
+                    print(f"FIDCMP B={B} {fid}: vs fp32 max|err|/max {d.max().item() / ref.abs().max().item():.5f} rel rms"
+                          f" {(d.pow(2).mean() / ref.pow(2).mean()).sqrt().item():.6f}; vs hifi4 identical"
+                          f" {torch.equal(y, res['hifi4'])} max|diff| {(y - res['hifi4']).abs().max().item():.3e}",
+                          flush=True)  # fmt: skip
+                    gc.collect()
+        elif sys.argv[1:2] == ["speed"]:
             variants = [tuple(int(v) for v in x.split(":")) for x in os.environ.get("QMK_XV", "2:4,8:4,8:1").split(",")]
             cases = {"1": (1, 1.0), "32": (32, 2.0), "32u": (32, 1.0)}
             for B, skew in [cases[c] for c in os.environ.get("QMK_XB", "1,32,32u").split(",")]:
