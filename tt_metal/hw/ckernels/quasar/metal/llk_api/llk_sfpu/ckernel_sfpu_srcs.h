@@ -61,16 +61,6 @@ struct SrcsLayout {
                                                                                : p_sfpu::sfpmem::FP16B;
 };
 
-namespace detail {
-
-// SrcS format the packer reads for Op: Op::OutLayout's, or Op::Layout's for an op type that declares no OutLayout.
-template <typename Op, typename = void>
-inline constexpr DataFormat srcs_out_format = Op::Layout::format;
-template <typename Op>
-inline constexpr DataFormat srcs_out_format<Op, std::void_t<typename Op::OutLayout>> = Op::OutLayout::format;
-
-}  // namespace detail
-
 /** @brief CRTP base of a SrcS op: unpack L1_INPUTS (1/2) inputs from L1 into SrcS, run the op, pack to L1. */
 template <typename Op, int L1_INPUTS>
 struct SfpuSrcsOpBase {

@@ -33,14 +33,14 @@ namespace ckernel::sfpu {
 
 template <typename Op>
 inline void SfpuSrcsOpCommon<Op>::pack(const std::uint32_t l1_addr_16B, const DataFormat l1_format) {
-    llk_sfpu_srcs_set_l1<trisc::BFD_ID_PACK1>(detail::srcs_out_format<Op>, l1_addr_16B, l1_format);
+    llk_sfpu_srcs_set_l1<trisc::BFD_ID_PACK1>(Op::OutLayout::format, l1_addr_16B, l1_format);
 }
 
 // Op::init_op() runs after the SFPU init so its state (e.g. the LoadMacro replay) is not reset.
 template <typename Op>
 inline void SfpuSrcsOpBase<Op, 1>::init() {
     _llk_unpack_configure_unary_<p_unpacr::UNP_S>(Op::Layout::format);
-    _llk_pack_hw_configure_<p_pacr::PACK1, false>(detail::srcs_out_format<Op>, ReluConfig::none());
+    _llk_pack_hw_configure_<p_pacr::PACK1, false>(Op::OutLayout::format, ReluConfig::none());
     _llk_unpack_srcs_config_for_tile_<1 /*INSTRN_COUNT*/>(Op::Layout::is_32bit);
     _llk_pack_srcs_config_for_tile_<1 /*INSTRN_COUNT*/>(Op::Layout::is_32bit);
     _llk_math_eltwise_sfpu_init_();
@@ -85,7 +85,7 @@ inline void SfpuSrcsOpBase<Op, 1>::run(const std::uint32_t num_tiles, const Para
 template <typename Op>
 inline void SfpuSrcsOpBase<Op, 2>::init() {
     _llk_unpack_configure_unary_<p_unpacr::UNP_S>(Op::Layout::format);
-    _llk_pack_hw_configure_<p_pacr::PACK1, false>(detail::srcs_out_format<Op>, ReluConfig::none());
+    _llk_pack_hw_configure_<p_pacr::PACK1, false>(Op::OutLayout::format, ReluConfig::none());
     _llk_unpack_srcs_config_<1 /*INSTRN_COUNT*/, 1 /*INSTRN_LOOP_COUNT*/>();
     _llk_unpack_srcs_binary_mop_config_(trisc::BFD_ID_UNP2_SLICE0, trisc::BFD_ID_UNP2_SLICE1);
     _llk_pack_srcs_config_for_tile_<1 /*INSTRN_COUNT*/>(Op::Layout::is_32bit);

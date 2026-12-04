@@ -94,12 +94,6 @@ struct math_arity_of : math_arity_deduced<MATH> {};
 template <typename MATH>
 struct math_arity_of<MATH, true> : std::integral_constant<int, MATH::arity> {};
 
-// True when MATH::setup(params...) is a valid call.
-template <typename AlwaysVoid, typename MATH, typename... Params>
-inline constexpr bool can_setup = false;
-template <typename MATH, typename... Params>
-inline constexpr bool can_setup<std::void_t<decltype(MATH::setup(std::declval<Params>()...))>, MATH, Params...> = true;
-
 // MATH::init_op(): programs the constants apply() reads. False when the math policy has none.
 template <typename MATH, typename = void>
 inline constexpr bool has_init_op = false;
@@ -211,7 +205,6 @@ inline constexpr int math_arity = detail::math_arity_of<MATH>::value;
 template <typename MATH, typename... Params>
 sfpi_inline auto math_setup(const Params... params) {
     if constexpr (detail::has_setup<MATH>) {
-        static_assert(detail::can_setup<void, MATH, Params...>, "MATH::setup() does not take these run-time values");
         return MATH::setup(params...);
     } else {
         static_assert(sizeof...(Params) == 0, "run-time values reach a math policy through its setup()");

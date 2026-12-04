@@ -103,19 +103,10 @@ template <
     sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_sfpu_logaddexp2(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
-    constexpr std::uint32_t dst_tile_size_sfpi = 32;
+    // Logaddexp's loop with the base-2 math.
     using Math = Logaddexp2Math<is_fp32_dest_acc_en>;
-    using Input = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-    // ADDR_MOD_6 (set by logaddexp's init) advances the destination on the store,
-    // in place of a separate dst_reg++.
-    using Output = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat, ADDR_MOD_6>>;
-    const Input in0{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)};
-    const Input in1{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)};
-    const Output out{static_cast<int>(dst_index_out * dst_tile_size_sfpi)};
-    const auto setup = math_setup<Math>();
-    for (int d = 0; d < ITERATIONS; d++) {
-        calculate_operands<Math, 1 /*ITERATIONS*/>(setup, out, in0, in1);
-    }
+    calculate_sfpu_logaddexp<APPROXIMATION_MODE, is_fp32_dest_acc_en, ITERATIONS, LAYOUT, Math>(
+        dst_index_in0, dst_index_in1, dst_index_out);
 }
 
 // Identical to logaddexp's init, and for the same reason: the log1p correction reads its

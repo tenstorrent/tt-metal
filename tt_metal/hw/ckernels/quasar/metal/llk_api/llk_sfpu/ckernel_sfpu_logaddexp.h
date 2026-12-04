@@ -142,11 +142,11 @@ template <
     bool APPROXIMATION_MODE,
     bool is_fp32_dest_acc_en,
     int ITERATIONS = 8,
-    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default,
+    typename Math = LogaddexpMath<is_fp32_dest_acc_en>>
 inline void calculate_sfpu_logaddexp(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     constexpr std::uint32_t dst_tile_size_sfpi = 32;
-    using Math = LogaddexpMath<is_fp32_dest_acc_en>;
     using Input = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
     // ADDR_MOD_6 (calculate_sfpu_logaddexp_init) advances the destination on the store,
     // in place of a separate dst_reg++.
