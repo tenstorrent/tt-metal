@@ -227,19 +227,38 @@ def port_corrected(counts: dict[str, dict[str, int]], chips: list[str], port: Pa
 
 
 def kernel_events(lines) -> dict[str, list[int]]:
-    """``{bdf: [corrected, uncorrected]}`` from kernel log lines: native 'PCIe Bus Error' lines, and firmware-first
-    records ('device_id: <bdf>' with the record's 'event severity:'; those hosts leave the sysfs counters at 0)."""
+    """``{bdf: [corrected, uncorrected]}`` from kernel log lines: native 'PCIe Bus Error' lines, firmware-first
+    records ('device_id: <bdf>' with the record's 'event severity:'; those hosts leave the sysfs counters at 0), and the
+    APEI 'AER: aer_status:' lines the kernel re-prints for them. An APEI line is the event of the record before it when
+    that record named its bdf (counted once); 'aer_uncor_severity:' makes the bdf's last APEI-only event uncorrected."""
     ev: dict[str, list[int]] = {}
     sev: dict[str, str] = {}
+    ghes: dict[str, int] = {}  # device_id lines of the current record, each used up by one APEI line
+    apei: set[str] = set()  # bdfs whose newest event came from an APEI line alone
     for ln in lines:
         if "[Hardware Error]" in ln:
             tag = m.group(1) if (m := re.search(r"\{(\d+)\}\[Hardware Error\]", ln)) else ""
             if m := re.search(r"event severity: (\w+)", ln):
                 sev[tag] = m.group(1).lower()
+                ghes = {}  # a new record: an APEI line after it is not an earlier record's
             elif m := re.search(r"device_id: " + BDF.pattern, ln):
                 ev.setdefault(m.group(1), [0, 0])[sev.get(tag, "corrected") not in ("corrected", "info")] += 1
+                ghes[m.group(1)] = ghes.get(m.group(1), 0) + 1
         elif "PCIe Bus Error" in ln and (m := BDF.search(ln)):
             ev.setdefault(m.group(1), [0, 0])["Uncorrect" in ln] += 1
+        elif ("AER: aer_status:" in ln or "AER: aer_uncor_severity:" in ln) and (m := BDF.search(ln)):
+            bdf = m.group(1)
+            if "aer_uncor_severity" in ln:
+                if bdf in apei and ev[bdf][0]:
+                    ev[bdf][0] -= 1
+                    ev[bdf][1] += 1
+                apei.discard(bdf)
+            elif ghes.get(bdf):  # already counted from its GHES record
+                ghes[bdf] -= 1
+                apei.discard(bdf)
+            else:
+                ev.setdefault(bdf, [0, 0])[0] += 1
+                apei.add(bdf)
     return ev
 
 

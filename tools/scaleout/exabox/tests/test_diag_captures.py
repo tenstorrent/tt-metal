@@ -915,6 +915,29 @@ class TestAerRate(unittest.TestCase):
         ]
         self.assertEqual(aer.kernel_events(lines), {"0000:00:01.1": [1, 0], "0000:81:00.0": [1, 1]})
 
+    def test_kernel_events_apei_lines(self):
+        def apei(bdf, what="aer_status: 0x00000001, aer_mask: 0x00000000"):
+            return f"tenstorrent {bdf}: AER: {what}"
+
+        def ghes(tag, bdf, severity):
+            return [
+                f"{{{tag}}}[Hardware Error]: event severity: {severity}",
+                f"{{{tag}}}[Hardware Error]:   device_id: {bdf}",
+            ]
+
+        a, b = "0000:c5:00.0", "0000:06:00.0"
+        # APEI lines alone count one each; aer_uncor_severity makes the one before it uncorrected
+        self.assertEqual(
+            aer.kernel_events([apei(a)] * 3 + [apei(b), apei(b, "aer_uncor_severity: 0x00062011")]),
+            {a: [3, 0], b: [0, 1]},
+        )
+        # a GHES record and the APEI line it prints count once; the next record resets the pairing
+        lines = [*ghes(1, a, "corrected"), apei(a), *ghes(2, b, "corrected"), apei(b), apei(b)]
+        self.assertEqual(aer.kernel_events(lines), {a: [1, 0], b: [2, 0]})
+        # an APEI-only event, then a GHES-counted uncorrectable one: the severity line is the second's
+        lines = [apei(a), *ghes(1, a, "recoverable"), apei(a), apei(a, "aer_uncor_severity: 0x00062011")]
+        self.assertEqual(aer.kernel_events(lines), {a: [1, 1]})
+
     def test_a_count_that_went_down_restarted_and_counts_whole(self):
         before = {"0000:81:00.0": {"chip nonfatal TOTAL_ERR_NONFATAL": 5, "chip correctable TOTAL_ERR_COR": 10}}
         after = {"0000:81:00.0": {"chip nonfatal TOTAL_ERR_NONFATAL": 2, "chip correctable TOTAL_ERR_COR": 3}}
