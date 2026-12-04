@@ -385,10 +385,12 @@ In1Shape in1_shape(int64_t pcn, int64_t n, int64_t Nt, int64_t ibw, int64_t w_tb
         r.nreq_max = ibw * pcn;
         r.occ = double(b * n) / 8.0;
         r.rsz = double(w_tb);
-        if (il_cfg && il_cfg->il) {
+        if (il_cfg && il_cfg->il && il_cfg->trb) {
             // NAT: every slice reads the same K block at once: the busiest bank's bytes per block from the page map
-            // (row-major [K, N]: page k Nt + n; [N, K]: page n Kt + k, which puts a K block of ibw < 8 rows into ibw
-            // banks when Kt % 8 == 0)
+            // ([N, K]: page n Kt + k puts a K block of ibw < 8 rows into ibw banks when Kt % 8 == 0). Row-major [K, N]
+            // (page k Nt + n) spreads a block within a tile per bank and row: the even spread above, as before (the
+            // exact count moved the 62080-column head's pick from 97 to 47 cores at a 0.1 % price difference, 5 %
+            // slower measured: DESIGN NAT-12)
             std::array<int64_t, 8> cnt{};
             for (int64_t c = 0; c < Nt; ++c) {
                 for (int64_t k = 0; k < ibw; ++k) {

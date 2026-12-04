@@ -4989,9 +4989,10 @@ NAT_HANDOVER §2; table cell by cell in SUPPORT_MATRIX.md "tt-metal (main 21a362
   its w_interleaved path, 2D without IN1_STRIPS); [N, K]: the tile strides swapped (stride along N = Kt, along K = 1,
   next K block = ibw, a column block starting at n0 Kt) and each tile transposed in the unpacker (AMM_IN1_TR:
   matmul_block's transpose argument; the row loop has no transpose, so no AMM_FAST_MM and no remainder subblock).
-  Priced (C++ only): cost1d's w_interleaved read as before; cost2d's in1 read as one-tile requests spread evenly over
-  the 8 banks (il_segments: exact when ceil(N / 32) % 8 == 0, balanced within a tile per K row otherwise), no
-  read-ahead. No BANDS / ROWS / GATHER / half-tile plans for such a weight; the L1S route goes native 2D at any M.
+  Priced (C++ only): one request per tile (cost1d's w_interleaved read, cost2d's in1 read with no read-ahead), each
+  bank's load per K block taken from the page map, since every sender reads the same K block at once: [K, N] page
+  k Nt + n spreads a block over the banks, but [N, K] page n Kt + k puts a block of ibw < 8 K rows into ibw banks when
+  Kt % 8 == 0 (the Galaxy CMP's trb_n2k_m32 at 1D ibw 4 ran 67.0 us against 43.4 priced with an even spread). No BANDS / ROWS / GATHER / half-tile plans for such a weight; the L1S route goes native 2D at any M.
 - **1D at one row tile: only for a weight read tile by tile.** Tried as a priced decode candidate for every weight
   (MT_MIN 1 in C++ and _pyref: 7 of 1434 parity signatures moved to 1D, all within 1 % of BANDS) and measured (NAT-8):
   at M 32 1D ran 0-1.8 us slower than BANDS in 3 of 4 shapes, and the two prices sit inside the BANDS model's own
@@ -5221,6 +5222,13 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
 - **NAT-11: the [N, K] compute path's cycles.** AMM_IN1_TR runs matmul_block (no row loop) with the unpacker's tile
   transpose; cost1d / cost2d price it with the row loop's pair cycles. Measured 2D M 1024 +10 % over price. Measure
   matmul_block's cycles with the transpose (as pair_cycles') and price them for trb.
+
+- **NAT-12: 1D's core count for a tile-by-tile read is a near tie the model does not resolve.** The 62080-column head
+  (M 32, K 5120, il) priced 867.8 us at 97 cores and 867.0 at 47 (0.1 % apart: the 1D tie rule then prefers fewer
+  slices); measured 878.8 vs 925.7 on the same Galaxy chip (5 %). More cores issue the tile requests in parallel; the
+  per-core request term (nreq_max x C_REQ_IN1) is not the binding one in either price. Measure the issue rate per
+  core for one-tile requests at 40-100 cores and price it; until then cost1d keeps the even bank spread for [K, N]
+  (which picked 97 cores) and uses the page-map bank loads only for [N, K].
 
 - **IO-5: in-place reads of any interleaved weight.** CLOSED (NAT round 2, §2.24): a DRAM-interleaved weight with
   ceil(N/32) % 8 != 0 (Qwen3.8 GDN N = 4120 / 4160, the 62080-column head) and a plain [N, K] weight with transpose_b
