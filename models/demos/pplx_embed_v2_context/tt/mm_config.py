@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Prefill matmul configuration helper.
+"""Prefill matmul configuration helper (owner: dense role).
 
     from models.demos.pplx_embed_v2_context.tt.mm_config import prefill_linear_kwargs
     y = ttnn.linear(x, w, **prefill_linear_kwargs(device, M, K, N, w_dtype=w.dtype, act_dtype=x.dtype,
@@ -17,6 +17,7 @@ in0_block_w and output block chosen to fit L1 (the ttnn default fixes in0_block_
 from __future__ import annotations
 
 import math
+import os
 
 import ttnn
 from models.demos.pplx_embed_v2_context.tt import mm_nn, mm_row
@@ -202,10 +203,11 @@ def prefill_linear_kwargs(
     )
 
 
-# Static CB bytes per core a minimal_matmul may take. The residual stream lives in L1 (tt/decoder_layer.py,
-# ~280 KB/core at 16384 rows) while the projections run, so large blocks (e.g. the (8,16,8) GDN-z blocks, 1.33 MB of
-# CBs) would clash with it. Blocks are shrunk (K first) until they fit.
-MM_CB_BUDGET = 1100 * 1024
+#: static CB bytes per core a minimal_matmul may take. The residual stream lives in L1 (tt/decoder_layer.py,
+# ~280 KB/core at 16384 rows) while the projections run; the (8,16,8) GDN-z blocks needed 1.33 MB of CBs and clashed
+# with it. Blocks are shrunk (K first) until they fit. PPLX_MM_CB_BUDGET_KB=0 disables the cap.
+MM_O_OLD = os.environ.get("PPLX_MM_O_OLD", "0") == "1"
+MM_CB_BUDGET = int(os.environ.get("PPLX_MM_CB_BUDGET_KB", "1100")) * 1024
 _TB = {"BFLOAT16": 2048, "FLOAT32": 4096, "BFLOAT8_B": 1088, "BFLOAT4_B": 576}
 
 
@@ -229,11 +231,11 @@ def minimal_block_config(device, M: int, K: int, N: int, dtypes=None, fidelity=N
     if blocks is None:
         return None
     mb, kb, nb, sh, sw = blocks
-    if dtypes is None:  # callers without dtypes get the conservative bf16 estimate
+    if dtypes is None:  # lead: callers without dtypes (attention._linear) get the conservative bf16 estimate
         dtypes = (ttnn.bfloat16, ttnn.bfloat16, ttnn.bfloat16, True)
-    while minimal_cb_bytes(mb, kb, nb, *dtypes) > MM_CB_BUDGET and kb > 1:
+    while MM_CB_BUDGET > 0 and dtypes is not None and minimal_cb_bytes(mb, kb, nb, *dtypes) > MM_CB_BUDGET and kb > 1:
         kb //= 2
-    while minimal_cb_bytes(mb, kb, nb, *dtypes) > MM_CB_BUDGET and nb > sw:
+    while MM_CB_BUDGET > 0 and dtypes is not None and minimal_cb_bytes(mb, kb, nb, *dtypes) > MM_CB_BUDGET and nb > sw:
         nb //= 2
     return ttnn.MinimalMatmulConfig(
         M_block_size=mb, K_block_size=kb, N_block_size=nb, subblock_h=sh, subblock_w=sw,
@@ -242,22 +244,26 @@ def minimal_block_config(device, M: int, K: int, N: int, dtypes=None, fidelity=N
 
 
 def _minimal_block_config(device, M: int, K: int, N: int, lofi: bool = False):
-    """Tuned ttnn.experimental.minimal_matmul blocks for the model's projection shapes (bf8 weights), or None when
-    the 2D-mcast ttnn.linear config is better."""
+    """Tuned ttnn.experimental.minimal_matmul blocks for the model's projection shapes, or None when the 2D-mcast
+    ttnn.linear config is better: gdn_qkv 1.366 -> 1.215, gdn_z 0.504 -> 0.455, gdn_out 0.364 -> 0.337,
+    attn_qkv 0.756 -> 0.656, attn_gate 0.510 -> 0.457, attn_o 0.363 -> 0.339 (similar or better at 65536)."""
     nt = math.ceil(N / TILE)
     if lofi and K < 2 * N and M > 4096:
-        # LoFi: the FPU is no longer the limit; N >= 4096: M16K8N4 4x1; N < 4096: ttnn.linear + 2D config wins
+        # LoFi: the FPU is no longer the
+        # limit; N >= 4096: M16K8N4 4x1 (gdn_qkv 1.202 -> 1.155 ms); N < 4096: ttnn.linear + 2D config wins
+        # (gdn_z 0.445 -> 0.427 ms, bfp8 output 0.338 -> 0.299).
         if nt < 128:
             return None
         blocks = (16, 8, 4, 4, 1)
     elif K >= 2 * N:
-        # at LoFi and M > 4096 (the attention o-proj, K 2048 N 1024, bfp8 x) M8K8N8 2x2 beats M4K8N4 1x4
-        blocks = (8, 8, 8, 2, 2) if lofi and M > 4096 else (4, 8, 4, 1, 4)
-    elif nt >= 128 and lofi and M <= 4096:
-        # small batches (GDN qkv, N 6144, LoFi): the 2D ttnn.linear config wins
+        # integrator: at LoFi and M > 4096 (only the attention o-proj, K 2048 N 1024, bfp8 x) M8K8N8 2x2 beats
+        # M4K8N4 1x4; env PPLX_MM_O_OLD=1 reverts
+        blocks = (8, 8, 8, 2, 2) if lofi and M > 4096 and not MM_O_OLD else (4, 8, 4, 1, 4)
+    elif mm_row.SMALLM and nt >= 128 and lofi and M <= 4096:
+        # (perf512 B=8, gdn qkv N 6144 LoFi): M=4096 M4K8N16 2x2 0.319 -> 2D linear 0.267 ms
         return None
-    elif nt >= 128 and M <= 4096:
-        # small batches (GDN qkv, N 6144, HiFi2): M2K8N8 1x4
+    elif mm_row.SMALLM and nt >= 128 and M <= 4096:
+        # (gdn qkv N 6144 HiFi2, layers 0/2): M=4096 M4K8N16 2x2 0.362 -> M2K8N8 1x4 0.327 ms
         blocks = (2, 8, 8, 1, 4)
     elif nt >= 128:  # N >= 4096
         blocks = (4, 8, 16, 2, 2) if M <= 4096 else (8, 16, 4, 2, 2)
@@ -277,7 +283,6 @@ def prefill_matmul(
 ):
     """x [1, 1, M, K] @ w [1, 1, K, N] (both TILE, DRAM interleaved) with the measured-best op per shape:
       N < 4 tiles      -> ttnn.linear default (1D)                               e.g. GDN ba
-      narrow N         -> mm_nn.nn_matmul (<= 4 output tiles per grid column)     GDN out projection
       tuned table hit  -> ttnn.experimental.minimal_matmul + minimal_block_config  (all projections at M > 4096,
                           K >= 2N and N >= 4096 at every M)
       otherwise        -> ttnn.linear + prefill_program_config                    (N 2048-3072 at M <= 4096)
@@ -291,10 +296,9 @@ def prefill_matmul(
         if fused_activation is not None:
             raise ValueError("fused_activation is not supported for N < 128")
         return y
-    if fused_activation is None and mm_nn.use_nn(x.device(), M, K, N, x.dtype, w.dtype, fp32_acc, out_dtype):
-        # narrow-N generic_op matmul (tt/mm_nn.py): the GDN out projection (K = 2048)
-        return mm_nn.nn_matmul(x, w, out_dtype=out_dtype, fidelity=fidelity, fp32_acc=fp32_acc,
-                               memory_config=memory_config)
+    if fused_activation is None and mm_nn.use_nn(x.device(), M, K, N, x.dtype, w.dtype, fp32_acc, out_dtype, site="out"):
+        # narrow-N generic_op matmul (tt/mm_nn.py, PPLX_MM_NN) -- in practice the GDN out projection K=2048
+        return mm_nn.nn_matmul(x, w, out_dtype=out_dtype, fidelity=fidelity, fp32_acc=fp32_acc, memory_config=memory_config)
     if fused_activation is None and memory_config is None and mm_row.use_row(x.device(), M, K, N, x.dtype, w.dtype,
                                                                              fp32_acc, fidelity=fidelity):
         # row-owning generic_op matmul (tt/mm_row.py) for the K=1024 projections at >= 4 rows/core

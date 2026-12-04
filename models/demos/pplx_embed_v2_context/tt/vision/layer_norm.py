@@ -9,7 +9,7 @@ Contract
   math  : (x - mean) / sqrt(var + eps) * weight + bias over the last dim; weight / bias stored fp32
           TILE [1, 1, 1, dim]. VisionPrecisionConfig.layer_norm_impl:
           "composite" (default): two-pass from ttnn.mean row means, rel err ~1e-7 vs fp64 on the real
-              residual streams;
+              residual streams (P2 probe_ln2);
           "ttnn": ttnn.layer_norm, rel err 1.9e-3 to 3.1e-3 on the same inputs (above bf16 rounding).
 """
 

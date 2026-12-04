@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Writer of key_mask the packed tile of unit u = b * St + j goes to every query tile
+// Writer of key_mask (attn role, -PPLX): the packed tile of unit u = b * St + j goes to every query tile
 // row i of mask [B, 1, S, S]: page (b * St + i) * St + j.
 // Compile-time args: St, TensorAccessorArgs(mask)
 // Runtime args: mask_addr, count, start

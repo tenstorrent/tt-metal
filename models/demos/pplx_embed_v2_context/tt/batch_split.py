@@ -1,34 +1,50 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Text batches above MAX_ROWS packed rows (batch x padded length) run as sub-batches of at most MAX_ROWS rows.
+""" text batches above MAX_ROWS packed rows (batch x padded length) run as sub-batches of <= MAX_ROWS rows.
 
-The fast paths of the text stack are sized for up to 16384 rows (residual stream in L1, fused add + RMSNorm
-prologues, L1 buffers, matmul blocks); past that the forward falls back to slower DRAM paths. Documents are
-independent, so a batch of B rows padded to S is split into the fewest equal-sized groups of contiguous rows with
-g * S_pad <= MAX_ROWS; each group runs the unchanged forward and the outputs are concatenated on device along the
-batch axis in the original row order (one forward, one trace).
+Every fast path of the text stack is sized for <= 16,384 rows (residual stream in L1, fused add+RMSNorm prologues,
+L1 buffers and matmul blocks); past that the forward falls back to slower DRAM paths (: 1024x16 44.8 ms but
+1024x32 129.5 ms). Documents are independent, so a batch of B rows padded to S is split into the fewest equal-ish
+groups of CONTIGUOUS rows with g * S_pad <= MAX_ROWS; each group runs the unchanged forward, and the outputs are
+concatenated on device along the batch axis in the original row order (one forward, one trace).
 
-Host side (prepare): only the features are sliced per group (rows; the sequence and chunk dimensions are kept, so
-every group of a shape has the same group shapes and trace key) and each group goes through the model's plain
-prepare. The split runs after the per-row precise routing, so only fast rows are split and twin batches are
-unchanged. Rows padded to more than MAX_SEQ tokens are never split (the 16384-row fast path covers rows up to 2048
-tokens). No model math on host.
+Host side (prepare, untimed): only the features are sliced per group (rows; the sequence and chunk dimensions are
+kept as they are, so both alternating bench sets of a shape get identical group shapes and share one trace shape
+key); each group goes through the model's plain prepare. The hook sits AFTER the per-row precise routing: only the
+fast rows of a batch are split. Rows longer
+than max_seq tokens are never split. No model math on host.
 
-The split inputs are a linked pair (head group, rest), so the model's trace helpers (_walk_inputs / _rebuild, which
+The split inputs are a linked pair (head group, rest) so the model's trace helpers (_walk_inputs / _rebuild, which
 recurse into dataclass fields) pin and replay every group's tensors unchanged.
+
+PPLX_BSPLIT=0 disables it; PPLX_BSPLIT_ROWS overrides the row budget (read per call, for same-process A/B).
 """
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
 import torch
 
 import ttnn
 
-MAX_ROWS = 16384
-MAX_SEQ = 2048
+DEFAULT_ROWS = 16384
+
+
+def enabled() -> bool:
+    return os.environ.get("PPLX_BSPLIT", "1") != "0"
+
+
+def max_rows() -> int:
+    return int(os.environ.get("PPLX_BSPLIT_ROWS", str(DEFAULT_ROWS)))
+
+
+# Longest padded row that is split. Rows above 2048 tokens stay unsplit: 3x8000 (robust,) unsplit 547.7 ms
+# vs split [2, 1] 892.0 ms; the 16k-row fast path is measured only up to 2048.
+def max_seq() -> int:
+    return int(os.environ.get("PPLX_BSPLIT_MAX_S", "2048"))
 
 
 @dataclass
@@ -60,8 +76,8 @@ def plan_groups(batch: int, seq_len: int, budget: int | None = None) -> list[int
     (text_model.spad_for(g, seq_len) * g) must fit the budget; groups are as equal as possible."""
     from models.demos.pplx_embed_v2_context.tt.text_model import spad_for
 
-    budget = budget or MAX_ROWS
-    if batch <= 1 or batch * spad_for(batch, seq_len) <= budget or spad_for(1, seq_len) > MAX_SEQ:
+    budget = budget or max_rows()
+    if batch <= 1 or batch * spad_for(batch, seq_len) <= budget or spad_for(1, seq_len) > max_seq():
         return None
     for k in range(2, batch + 1):
         base, extra = divmod(batch, k)
@@ -86,7 +102,7 @@ def _rows(features: dict, lo: int, hi: int) -> dict:
 
 def split_prepare(model, features: dict, task: str):
     """BatchSplitInputs for a text batch above the row budget, else None (the caller prepares it unsplit)."""
-    if task == "image":
+    if not enabled() or task == "image":
         return None
     batch, seq_len = features["input_ids"].shape
     sizes = plan_groups(int(batch), int(seq_len))

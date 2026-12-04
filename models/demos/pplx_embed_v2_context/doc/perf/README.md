@@ -39,7 +39,7 @@ precise one described at the end of this section.
   tokens are ill-conditioned (a small error anywhere flips their final state), so on them every cut above adds up.
   Spans of 17 tokens or more hold a cosine of at least 0.9956 on the fast policy; a multi-chunk document set with
   chunks of 1-5 tokens fell to 0.953. Rows with short spans therefore run on a precise twin of the model
-  (`tt/precise.py`): the same code imported a second time with `tt/policy.py` set to the precise policy, which gives an
+  (`tt/precise.py`): the same code imported a second time with the precise environment (`precise_env`), which gives an
   fp32 residual, bf16 weights and activations, HiFi4 everywhere, fp32 gate/up accumulation, exact-softmax matmul
   attention (all rows of the batch in one batched matmul per query block) with unfused projections, the GDN through `chunk_gated_delta_rule` with a separate conv, and unfused add +
   RMSNorm. On that set the cosine rises to 0.998. The twin is built on first use and shares nothing with the fast

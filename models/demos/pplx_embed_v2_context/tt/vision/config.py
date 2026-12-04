@@ -138,7 +138,7 @@ class VisionPrecisionConfig:
 
     Why the defaults are this precise: block 0 has attention logits up to |s| = 479027 (head 5) and
     2e4-5e4 in 9 of its 12 heads (dog_512), so q / k need close to fp32 accuracy or the softmax picks
-    other keys. Matmul facts (measured): ttnn.matmul truncates float32 operands toward zero to ~10
+    other keys. Matmul facts (P2 probes): ttnn.matmul truncates float32 operands toward zero to ~10
     mantissa bits (1 + 0.97 * 2^-7 -> 1.0068; a positive self-dot comes out 1.04e-3 low), device
     fp32 -> bf16 typecasts round to nearest even, and even bf16-exact operands give 3.1e-4 relative
     output error (any K). Splitting an fp32 operand into bf16 parts (RNE) and summing the partial
@@ -151,7 +151,7 @@ class VisionPrecisionConfig:
     Attention: exact softmax from fp32-accumulating matmuls per image and query block (the text
     stack's `_attention_matmul` scheme); attn_score_budget_bytes caps one fp32 score block.
 
-    Tower-output PCC vs HF fp32 (measured, P2 precision sweep):
+    Tower-output PCC vs HF fp32 (measured, P2 work_log "precision sweep"):
       max_pixels / cat_640x480 / ocr_248x76 / dog_512
       all bf16 operands, ttnn LN        0.995531 / 0.999217 / 0.999298 / 0.999650
       fp32 attn + fp32 weights          0.998571 / 0.999006 / 0.998048 / 0.999559

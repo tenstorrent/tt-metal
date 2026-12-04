@@ -250,7 +250,7 @@ def test_half_step_rope_matches_hf(embedder, pplx_device):
     rows[:, :n] = (pos[:, 0] * 2).round().to(torch.int32)
     idx = ttnn.from_torch(rows, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=pplx_device)
     cos, sin = embedder.model.rope(idx)
-    if cos.shape[-1] != hf_cos.shape[-1]:  # head_dim-wide permuted tables (fused attention path) -> HF layout
+    if cos.shape[-1] != hf_cos.shape[-1]:  #: head_dim-wide permuted tables (attn fast path) -> HF layout
         from models.demos.pplx_embed_v2_context.tt.rope import narrow_cos_sin
 
         cos, sin = narrow_cos_sin(cos, sin, hf_cos.shape[-1])

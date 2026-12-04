@@ -13,11 +13,12 @@ A query is pooled as one span [0, n) per row, so all three tasks use the same sp
 
 Device contract (packed rows: row b*S_pad + t is token t of sequence b, see text_model.py)
   pool(hidden [1, 1, B*S_pad, H] fp32, PoolPlan) -> [1, B, C_pad, H] fp32 span means
-      span sums = sum_k mask_k @ hidden_k over token blocks k (mask 0/1 bfloat16, exact; fp32 hidden,
-      HiFi4 with fp32 accumulation); then x inv_len (fp32 elementwise, 0 for empty spans like HF's
+      span sums = sum_k mask_k @ hidden_k over token blocks k (mask 0/1 bfloat16, exact), with hidden
+      split into two bfloat16 parts (hi + lo, ~16 mantissa bits) because the matmul truncates fp32
+      operands to ~10 bits; then x inv_len (fp32 elementwise, 0 for empty spans like HF's
       clamp_min(1) division of a zero sum).
-  project(x [..., M, H] fp32) -> [..., M, D] fp32: x @ W^T with fp32 operands (one 2D matmul over all
-      rows on the full grid), HiFi4, fp32 accumulation.
+  project(x [..., M, H] fp32) -> [..., M, D] fp32: x @ W^T with W in 3 bfloat16 parts and x split in
+      3 parts (the 6 leading products, ~fp32 operands), fp32 accumulation; HF keeps W fp32.
   quantize(x) -> round(tanh(x) * 127) clamped to [-128, 127] (fp32 integer values).
   normalize(x) -> x / max(||x||_2, 1e-12) (F.normalize); the squared norm is summed from 2 bfloat16
       parts of x*x (hi + lo, exact for the integer squares of int8 vectors).
@@ -34,8 +35,18 @@ import ttnn
 from models.common.lazy_weight import LazyWeight
 from models.common.lightweightmodule import LightweightModule
 from models.demos.pplx_embed_v2_context.tt.config import TILE, round_up
-from models.demos.pplx_embed_v2_context.tt.vision.linear import add_into
+from models.demos.pplx_embed_v2_context.tt.vision.linear import add_into, split_bf16
 from models.demos.pplx_embed_v2_context.tt.weights import linear_weight
+
+PROJ_PARTS = 3  # bfloat16 parts of the projection weight and of its fp32 input (HEAD_FAST=False)
+POOL_PARTS = 2  # bfloat16 parts of the hidden state entering the span-sum matmul (HEAD_FAST=False)
+# HEAD_FAST (dense, -PPLX iter 1): one matmul with the fp32 operands as they are (pool: bf16 0/1 mask x fp32
+# hidden; project: fp32 x @ fp32 W), HiFi4 fp32 acc, instead of the bf16-split products.
+# dense_head.py (, real weight, random hidden): 32x2048 head 9.83 -> 2.01 ms, 8x512 1.75 -> 0.80 ms;
+# vs torch fp32 proj cos min 0.9999999 -> 0.9999997, int8 cos min 0.9999898 -> 0.9999637.
+import os  # noqa: E402
+
+HEAD_FAST = os.environ.get("PPLX_HEAD_FAST", "1") == "1"  #: env A/B switch
 
 
 def _ckc() -> ttnn.WormholeComputeKernelConfig:
@@ -87,8 +98,8 @@ def build_pool_plan(device, spans: torch.Tensor, s_pad: int, token_block: int | 
 
 
 def _pool_program_config(mask: ttnn.Tensor, part: ttnn.Tensor):
-    """Batched span-sum matmul [1, B, C_pad, n] x [1, B, n, W] with one output row block (all W) per core when
-    B * C_pad / 32 fits the grid; None (ttnn default) otherwise."""
+    """ (minimal edit,: batched span-sum matmul [1, B, C_pad, n] x [1, B, n, W] with one output row
+    block (all W) per core when B * C_pad / 32 fits the grid; None (ttnn default) otherwise."""
     g = mask.device().compute_with_storage_grid_size()
     mt = math.prod(tuple(mask.padded_shape)[:-1]) // TILE
     kt, nt = mask.padded_shape[-1] // TILE, part.padded_shape[-1] // TILE
@@ -104,7 +115,7 @@ def _pool_program_config(mask: ttnn.Tensor, part: ttnn.Tensor):
 
 @dataclass
 class EmbeddingHeadConfig:
-    weights: tuple[LazyWeight, ...]  # contextual_projection.weight [D, H] as fp32 [1, 1, H, D]
+    weights: tuple[LazyWeight, ...]  # contextual_projection.weight [D, H] as PROJ_PARTS bf16 parts [1, 1, H, D]
     hidden_size: int
     embedding_dim: int
 
@@ -120,8 +131,15 @@ class EmbeddingHead(LightweightModule):
     def from_weight(cls, weight: torch.Tensor, device, cache_dir=None) -> "EmbeddingHead":
         """weight: contextual_projection.weight [embedding_dim, hidden] (fp32, no bias)."""
         w = weight.float()
-        part = linear_weight(w, device, ttnn.float32, cache_dir, "contextual_projection.fp32")
-        return cls(EmbeddingHeadConfig((part,), hidden_size=w.shape[1], embedding_dim=w.shape[0]))
+        if HEAD_FAST:
+            part = linear_weight(w, device, ttnn.float32, cache_dir, "contextual_projection.fp32")
+            return cls(EmbeddingHeadConfig((part,), hidden_size=w.shape[1], embedding_dim=w.shape[0]))
+        parts, r = [], w
+        for i in range(PROJ_PARTS):
+            p = r.to(torch.bfloat16).float()
+            parts.append(linear_weight(p, device, ttnn.bfloat16, cache_dir, f"contextual_projection.bf16x3.{i}"))
+            r = r - p
+        return cls(EmbeddingHeadConfig(tuple(parts), hidden_size=w.shape[1], embedding_dim=w.shape[0]))
 
     def load_device_weights(self) -> None:
         if self.weights is None:
@@ -131,14 +149,30 @@ class EmbeddingHead(LightweightModule):
     def project(self, x: ttnn.Tensor) -> ttnn.Tensor:
         """fp32 x [..., M, H] -> x @ W^T [..., M, D] fp32 (input not freed)."""
         self.load_device_weights()
-        shape = tuple(x.shape)
-        rows = math.prod(shape[:-1])
-        g = x.device().compute_with_storage_grid_size()
-        y = ttnn.matmul(
-            ttnn.reshape(x, (1, 1, rows, shape[-1])), self.weights[0], compute_kernel_config=self.ckc,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG, dtype=ttnn.float32, core_grid=ttnn.CoreGrid(y=g.y, x=g.x),
-        )
-        return ttnn.reshape(y, (*shape[:-1], y.shape[-1]))
+        if HEAD_FAST:
+            # (minimal edit,: one 2D matmul over all rows on the full grid instead of the batched
+            # [1, B, M, H] matmul
+            shape = tuple(x.shape)
+            rows = math.prod(shape[:-1])
+            g = x.device().compute_with_storage_grid_size()
+            y = ttnn.matmul(
+                ttnn.reshape(x, (1, 1, rows, shape[-1])), self.weights[0], compute_kernel_config=self.ckc,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG, dtype=ttnn.float32, core_grid=ttnn.CoreGrid(y=g.y, x=g.x),
+            )
+            return ttnn.reshape(y, (*shape[:-1], y.shape[-1]))
+        xs = split_bf16(x, PROJ_PARTS)
+        y = None
+        for i, xp in enumerate(xs):
+            for j, wp in enumerate(self.weights):
+                if i + j >= PROJ_PARTS:
+                    continue
+                part = ttnn.matmul(
+                    xp, wp, compute_kernel_config=self.ckc, memory_config=ttnn.DRAM_MEMORY_CONFIG, dtype=ttnn.float32
+                )
+                y = part if y is None else add_into(y, part)
+        for xp in xs:
+            ttnn.deallocate(xp)
+        return y
 
     # ---- span pooling --------------------------------------------------------------------------
     def pool(self, hidden: ttnn.Tensor, plan: PoolPlan) -> ttnn.Tensor:
@@ -148,15 +182,18 @@ class EmbeddingHead(LightweightModule):
         acc = None
         for (a, n), mask in zip(plan.blocks, plan.masks):
             hk = h4 if n == plan.s_pad else ttnn.slice(h4, (0, 0, a, 0), (1, plan.batch, a + n, width))
-            s = ttnn.matmul(
-                mask,
-                hk,
-                compute_kernel_config=self.ckc,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                dtype=ttnn.float32,
-                program_config=_pool_program_config(mask, hk),
-            )
-            acc = s if acc is None else add_into(acc, s)
+            for part in [hk] if HEAD_FAST else split_bf16(hk, POOL_PARTS):
+                s = ttnn.matmul(
+                    mask,
+                    part,
+                    compute_kernel_config=self.ckc,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    dtype=ttnn.float32,
+                    program_config=_pool_program_config(mask, part),
+                )
+                if part is not hk:
+                    ttnn.deallocate(part)
+                acc = s if acc is None else add_into(acc, s)
             if hk is not h4:
                 ttnn.deallocate(hk)
         out = ttnn.multiply(acc, plan.inv_len, memory_config=ttnn.DRAM_MEMORY_CONFIG)

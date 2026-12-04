@@ -127,6 +127,16 @@ void kernel_main() {
         "reader_chunk_gdn_scan (fused receiver): compile-time arg layout drifted from "
         "chunk_gdn_fused_program_factory.cpp");
     // The producer's slot addressing assumes one tile size across the seven hand-off CBs (all fp32).
+#if defined(GDN_HO16)
+    // (PPLX_REC_HO16): v_beta stays fp32 (the srcA operand); the six srcB operands (T_inv, nkd, q_decay, intra,
+    // k_dec_t, dl) are bf16 -- every slot address uses the CB's own tile size.
+    static_assert(
+        get_dataformat(cb_vbeta) == DataFormat::Float32 && get_dataformat(cb_Tinv) == DataFormat::Float16_b &&
+            get_dataformat(cb_nkd) == DataFormat::Float16_b && get_dataformat(cb_qdecay) == DataFormat::Float16_b &&
+            get_dataformat(cb_intra) == DataFormat::Float16_b && get_dataformat(cb_kdec_t) == DataFormat::Float16_b &&
+            get_dataformat(cb_dl) == DataFormat::Float16_b,
+        "GDN_HO16: v_beta fp32, the other hand-off CBs bf16");
+#else
     static_assert(
         get_dataformat(cb_vbeta) == DataFormat::Float32 && get_dataformat(cb_Tinv) == DataFormat::Float32 &&
             get_dataformat(cb_nkd) == DataFormat::Float32 && get_dataformat(cb_qdecay) == DataFormat::Float32 &&
@@ -138,6 +148,7 @@ void kernel_main() {
             get_tile_size(cb_qdecay) == get_tile_size(cb_vbeta) && get_tile_size(cb_intra) == get_tile_size(cb_vbeta) &&
             get_tile_size(cb_kdec_t) == get_tile_size(cb_vbeta) && get_tile_size(cb_dl) == get_tile_size(cb_vbeta),
         "hand-off CBs must share one tile size");
+#endif
     static_assert(
         NBUF >= 1 && SEM_VALID + NBUF <= gdn_handoff::kMaxSemaphores,
         "valid[slot] semaphore ids exceed the program's semaphore cap");
@@ -269,11 +280,19 @@ void kernel_main() {
         eye.reserve_back(1);
         noc.async_write_zeros(eye, eye.get_tile_size());
         noc.write_zeros_l1_barrier();
+#if defined(GDN_HO16) && defined(GDN_FUSED_RECEIVER)
+        // bf16 identity (the receiver's srcB operands are all bf16 under GDN_HO16)
+        CoreLocalMem<volatile uint16_t> p(eye.get_write_ptr());
+        for (uint32_t r = 0; r < 32; r++) {
+            p[(r < 16) ? r * 17 : 768 + (r - 16) * 17] = 0x3F80u;
+        }
+#else
         CoreLocalMem<volatile uint32_t> p(eye.get_write_ptr());
         for (uint32_t r = 0; r < 32; r++) {
             p[(r < 16) ? r * 17 : 768 + (r - 16) * 17] =
                 0x3F800000u;  // 1.0f at (r, r): faces 0 and 3 carry the diagonal
         }
+#endif
         asm volatile("fence");
         eye.push_back(1);
     }
@@ -517,7 +536,7 @@ void kernel_main() {
     }
     // Initial state, after the first credits are out and, if asked, after a hold that keeps this read out of the
     // kickoff burst of chunk 0's input reads (the state is needed one prep item from now).
-    // runtime arg 12 = 1 -> zero initial state, formed by the scan compute itself (no s0 read)
+    // (pplx port): runtime arg 12 = 1 -> zero initial state, formed by the scan compute itself (no s0 read)
     const bool zero_s0 = get_arg_val<uint32_t>(fused_rt::kReceiverHeadOffsetArg + 1) != 0;
     if (kickoff_wait_cycles != 0 && !zero_s0) {
         riscv_wait(kickoff_wait_cycles);
@@ -567,12 +586,12 @@ void kernel_main() {
         {
             const uint32_t slot = c % NBUF;
             ASSERT(CircularBuffer(cb_vbeta).get_write_ptr() == wbase_vbeta + ((c * cv) % VB_RING) * tb);
-            ASSERT(CircularBuffer(cb_nkd).get_write_ptr() == wbase_nkd + slot * ck * tb);
-            ASSERT(CircularBuffer(cb_qdecay).get_write_ptr() == wbase_qdecay + slot * ck * tb);
-            ASSERT(CircularBuffer(cb_intra).get_write_ptr() == wbase_intra + slot * cc * tb);
-            ASSERT(CircularBuffer(cb_kdec_t).get_write_ptr() == wbase_kdec_t + slot * kc * tb);
-            ASSERT(CircularBuffer(cb_dl).get_write_ptr() == wbase_dl + slot * 1 * tb);
-            ASSERT(CircularBuffer(cb_Tinv).get_write_ptr() == wbase_Tinv + slot * cc * tb);
+            ASSERT(CircularBuffer(cb_nkd).get_write_ptr() == wbase_nkd + slot * ck * get_tile_size(cb_nkd));
+            ASSERT(CircularBuffer(cb_qdecay).get_write_ptr() == wbase_qdecay + slot * ck * get_tile_size(cb_qdecay));
+            ASSERT(CircularBuffer(cb_intra).get_write_ptr() == wbase_intra + slot * cc * get_tile_size(cb_intra));
+            ASSERT(CircularBuffer(cb_kdec_t).get_write_ptr() == wbase_kdec_t + slot * kc * get_tile_size(cb_kdec_t));
+            ASSERT(CircularBuffer(cb_dl).get_write_ptr() == wbase_dl + slot * 1 * get_tile_size(cb_dl));
+            ASSERT(CircularBuffer(cb_Tinv).get_write_ptr() == wbase_Tinv + slot * cc * get_tile_size(cb_Tinv));
         }
 #endif
         // The chunk's seven blocks are in our CBs; make them visible to compute.

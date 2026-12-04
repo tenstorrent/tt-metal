@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Reader of the fused QKV post-processing: per tile row r (32 tokens) of the packed
+// Reader of the fused QKV post-processing (attn role, -PPLX): per tile row r (32 tokens) of the packed
 // qkv [1, 1, N, (NQ + 2 NKV) * Dt * 32] it pushes cos (Dt tiles), signed sin (Dt), then the Dt tiles of every
 // q and k head (cb_x, in head order) and of every v head (cb_v). Once at start: the reduce scaler tile and
 // the replicated gamma rows of q_norm / k_norm (Dt fp32 tiles each). Scaler/gamma handling as in

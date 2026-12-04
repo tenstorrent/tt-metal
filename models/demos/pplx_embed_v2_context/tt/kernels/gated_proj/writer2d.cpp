@@ -20,6 +20,7 @@ void kernel_main() {
     constexpr uint32_t Nt = get_compile_time_arg_val(0);
     constexpr uint32_t St = get_compile_time_arg_val(1);
     constexpr auto y_args = TensorAccessorArgs<2>();
+    constexpr uint32_t COL0 = get_compile_time_arg_val(y_args.next_compile_time_args_offset());  // G2D_10
 
     Noc noc;
     CircularBuffer cb_y(tt::CBIndex::c_16);
@@ -28,7 +29,7 @@ void kernel_main() {
     for (uint32_t r = 0; r < nrows; ++r) {
         cb_y.wait_front(St);
         for (uint32_t c = 0; c < St; ++c) {
-            noc.async_write(cb_y, y, yb, {.offset_bytes = c * yb}, {.page_id = (row0 + r) * Nt + slice * St + c});
+            noc.async_write(cb_y, y, yb, {.offset_bytes = c * yb}, {.page_id = (row0 + r) * Nt + COL0 + slice * St + c});
         }
         noc.async_writes_flushed();
         cb_y.pop_front(St);

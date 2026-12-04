@@ -8,7 +8,7 @@ Contract
   output: [1, 1, N, 768] TILE `out_dtype` (default: residual dtype, float32). Row-wise.
   gelu  : the tanh form (`gelu_pytorch_tanh`), 0.5 x (1 + tanh(sqrt(2/pi) (x + 0.044715 x^3))),
           composed from fp32 elementwise ops (ttnn.gelu's accurate mode is the erf form, 4.7e-4 off
-          the tanh form; its fast mode is 2.3e-2 off).
+          the tanh form; its fast mode is 2.3e-2 off; P2 probe_ops).
 """
 
 from __future__ import annotations

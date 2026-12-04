@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-// calculate_silu<false> (bf16-grade SiLU) as hand-issued SFPU instructions, two rows interleaved so each dependent op
-// has the other row's op in its latency slot. Same ops on the same values as calculate_silu<false>.
+// the conv2 SILUT=2 SiLU (conv2_compute.cpp silu_tti_face, CONV2_SILUT=2 resolved) for other kernels:
+// calculate_silu<false> (bf16-grade) as hand-issued instruction words, two rows interleaved, bit-identical.
 // Needs Prgm0 = 2, Prgm1 = 1/ln2 (silu_init / sigmoid_init<false>) and Prgm2 = EXP_21F_C2 set before the call.
 // Use: SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, true, silu_tti_face2, tile, VectorMode::RC) on the SFPU thread.
 #pragma once
@@ -22,13 +22,14 @@ inline void silu_tti_face2() {
         TTI_SFPLOADI(1, 0, 0x42fe);
         TTI_SFPMAD(6, 13, 0, 0, 1);  // P = -x / ln2 + 127
         TTI_SFPMAD(7, 13, 1, 1, 1);
-        // upper clamp 254 (not 255) keeps E = 1 + exp(-x) finite, so t = E * P - 2 is never NaN and the Newton step
-        // runs unconditionally; for xlog2 in [254, 255] both clamps give P = arecip(E >= 2^126) = 0
+        // v2: upper clamp 254 instead of 255 keeps E = 1 + exp(-x) finite (<= ~2^128), so t = E * P - 2 is never NaN
+        // and the guard v_if (t < 0) is always true: the Newton step runs unconditionally (no SFPGT / SFPENCC) with
+        // its -0.0 addend as -L9 (NEGATE_VC). For xlog2 in [254, 255] both forms give P = arecip(E >= 2^126) = 0.
         TTI_SFPLOADI(5, 0, 0x437e);  // 254
         TTI_SFPLOADI(3, 0, 0x437e);
         TTI_SFPSWAP(0, 0, 9, 1);  // P = max(P, 0)
         TTI_SFPSWAP(0, 1, 9, 1);
-        TTI_SFPSWAP(0, 5, 0, 1);  // P = min(P, 254)
+        TTI_SFPSWAP(0, 5, 0, 1);  // P = min(P, 255)
         TTI_SFPSWAP(0, 3, 1, 1);
         TTI_SFPEXEXP(0, 0, 5, 0);
         TTI_SFPEXEXP(0, 1, 3, 0);

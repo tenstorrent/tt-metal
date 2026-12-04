@@ -1,13 +1,12 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 //
-// 2D column-group row-owning matmul (tt/mm_col.py), compute. For each of this core's np weight panels
+// 2D column-group row-owning matmul (, tt/mm_col.py), compute. For each of this core's np weight panels
 // (Kt x pw, c_1) and each block of rt of its nrows resident x rows (c_0, Kt tiles per row): one full-K DST accumulation
 // of rt x pw tiles (matmul_block_k, as tt/kernels/mm_row/compute.cpp), then either pack (plain) or silu(gate) * up on
 // the PACK thread for every gate/up tile pair (swiglu, minimal_matmul's swiglu_sfpu.hpp) and pack the pw / 2 results.
 // Row passes of R rows (the x CB holds R rows): all np panels per pass, then the pass's x rows are popped.
-// CTAs: Kt, pw, swiglu, bfo (block-float output: the cheap sigmoid), rt, R, XMC (x multicast along grid rows).
-// RTAs: nrows, np
+// CTAs: Kt, pw, swiglu, bfo (block-float output: the cheap sigmoid), rt, R, XMC.  RTAs: nrows, np
 #include <cstdint>
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/matmul.h"

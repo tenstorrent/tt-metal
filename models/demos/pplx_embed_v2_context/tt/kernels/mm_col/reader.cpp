@@ -1,25 +1,22 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 //
-// 2D column-group row-owning matmul (tt/mm_col.py), reader / weight multicast (RISCV_0, NOC_0).
+// 2D column-group row-owning matmul (, tt/mm_col.py), reader / weight multicast (RISCV_0, NOC_0).
 // Core (cx, cy) owns the `nrows` tile rows of grid row cy (all of K, resident in the in0 CB) and the weight panels
 // [p0, p0 + np) of grid column cx (a panel = Kt x pw tiles of w, row-major in the CB). The column's sender (cx, 0)
 // reads each panel from DRAM and multicasts it to the same CB slot of the other gy - 1 cores of its column
 // (non-loopback multicast over the column rectangle; ready / valid semaphore handshake per column, as mm_row).
 // Global panel g < P1 comes from w (Nt tiles wide), g >= P1 from w2 (Nt2 wide; DUAL), else w2 = w.
 // Row passes: the rows go in passes of R (the x CB holds R rows); every pass re-streams all np panels.
-// x rows (XMC, grid rows wider than one core): the row's x sender (0, cy) reads each tile row once (DRAM or L1) and
-// multicasts it to the same x CB offset of the other gx - 1 cores of the grid row. Per pass the receivers first free
-// their x CB (their compute popped the previous pass) and count themselves on the x sender (semaphore 2); then each
-// row needs only a count (semaphore 3 = rows valid so far, multicast after each row, monotonic over passes).
-// XS > 1: the row's x rows are owned round-robin by its first XS cores (row rr -> core rr % XS), each reading its own
-// rows (prefetching its next one) and multicasting them; every core grants every owner per pass (semaphore 2 on the
-// owner), data valid = owner o's row count (semaphore 3 + o). XS = 1: the single x sender above.
-// A one-core grid row reads its own rows.
-// CTAs: Kt, Nt, Nt2, P1, pw, ncol, SLOTS, nrowc, R, XS, TensorAccessorArgs(x), (w), (w2)
+// x rows (XMC): the row's x sender (0, cy) reads each tile row once (DRAM or L1) and multicasts it to the same x CB
+// offset of the other gx - 1 cores of the grid row. Per pass the receivers first free their x CB (their compute popped
+// the previous pass) and count themselves on the x sender (semaphore 2); then each row needs only a count (semaphore 3
+// = rows valid so far, multicast after each row, monotonic over passes). XMC = 0: every core reads its own rows (12x
+// replicated reads: slow,). negative: every core of the row sending its share of the rows with
+// per-row flags was slower.
+// CTAs: Kt, Nt, Nt2, P1, pw, ncol, SLOTS, nrowc, XMC, DBG, R, XS, TensorAccessorArgs(x), (w), (w2)
 // RTAs: x_addr, w_addr, w2_addr, row0, nrows, is_sender, mc_x0, mc_y0, mc_x1, mc_y1, snd_x, snd_y, p0, np,
-//       is_xsender, xmc_x0, xmc_y0, xmc_x1, xmc_y1, xsnd_x, xsnd_y, then with XS > 1: xme (x-owner index or XS),
-//       XS x (owner x, y)
+//       is_xsender, xmc_x0, xmc_y0, xmc_x1, xmc_y1, xsnd_x, xsnd_y, xme, XS x (owner x, y)
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -56,10 +53,15 @@ void kernel_main() {
     constexpr uint32_t ncol = get_compile_time_arg_val(5);
     constexpr uint32_t SLOTS = get_compile_time_arg_val(6);
     constexpr uint32_t nrowc = get_compile_time_arg_val(7);
-    constexpr bool XMC = nrowc > 1;
-    constexpr uint32_t R = get_compile_time_arg_val(8);
-    constexpr uint32_t XS = get_compile_time_arg_val(9);
-    constexpr auto x_args = TensorAccessorArgs<10>();
+    constexpr bool XMC = get_compile_time_arg_val(8) != 0 && nrowc > 1;
+    constexpr uint32_t DBG = get_compile_time_arg_val(9);  // probe only: bit0 skip panel DRAM reads, bit1 skip panel
+                                                           // multicast data, bit2 skip x reads, bit3 skip x mcast data
+    constexpr uint32_t R = get_compile_time_arg_val(10);
+    // XS > 1 = the row's x rows are owned round-robin by its first XS cores (row rr -> core rr % XS), each
+    // reading (prefetching its next row) and multicasting its own rows; every core grants every owner per pass
+    // (semaphore 2 on the owner), data valid = owner o's row count (semaphore 3 + o). XS = 1: the single x sender.
+    constexpr uint32_t XS = get_compile_time_arg_val(11);
+    constexpr auto x_args = TensorAccessorArgs<12>();
     constexpr auto w_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto w2_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
     constexpr uint32_t PT = Kt * pw;
@@ -114,14 +116,15 @@ void kernel_main() {
         }
         auto issue_row = [&](uint32_t r) {
             const uint32_t a = xbase + r * Kt * xb;
-            for (uint32_t k = 0; k < Kt; ++k) {
+            for (uint32_t k = 0; k < ((DBG & 4) ? 0 : Kt); ++k) {
                 noc_async_read(xa.get_noc_addr((row0 + rb + r) * Kt + k), a + k * xb, xb);
             }
         };
         if constexpr (XMC && XS > 1) {
             const uint32_t xme = get_arg_val<uint32_t>(21);
+            uint32_t mine = rq;  // this core's first own row of the pass
             if (xme < XS) {
-                const uint32_t mine = (xme + XS - (rb % XS)) % XS;  // this core's first own row of the pass
+                mine = (xme + XS - (rb % XS)) % XS;
                 if (mine < rq) {
                     issue_row(mine);
                 }
@@ -139,8 +142,10 @@ void kernel_main() {
                     }
                     const uint32_t a = xbase + r * Kt * xb;
                     const uint32_t cnt_addr = get_semaphore(3 + o);
-                    noc_async_write_multicast(a, get_noc_multicast_addr(xmc_x0, xmc_y0, xmc_x1, xmc_y1, a), Kt * xb,
-                                              nrowc - 1, true);
+                    if constexpr (!(DBG & 8)) {
+                        noc_async_write_multicast(a, get_noc_multicast_addr(xmc_x0, xmc_y0, xmc_x1, xmc_y1, a),
+                                                  Kt * xb, nrowc - 1, true);
+                    }
                     *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cnt_addr) = idx;
                     noc_semaphore_set_multicast(cnt_addr,
                                                 get_noc_multicast_addr(xmc_x0, xmc_y0, xmc_x1, xmc_y1, cnt_addr),
@@ -162,8 +167,10 @@ void kernel_main() {
                         issue_row(r + 1);  // overlaps the multicast of row r
                     }
                     const uint32_t a = xbase + r * Kt * xb;
-                    noc_async_write_multicast(a, get_noc_multicast_addr(xmc_x0, xmc_y0, xmc_x1, xmc_y1, a), Kt * xb,
-                                              nrowc - 1);
+                    if constexpr (!(DBG & 8)) {
+                        noc_async_write_multicast(a, get_noc_multicast_addr(xmc_x0, xmc_y0, xmc_x1, xmc_y1, a),
+                                                  Kt * xb, nrowc - 1);
+                    }
                     noc_async_writes_flushed();  // the count word below is re-written per row
                     *xcount = rb + r + 1;
                     noc_semaphore_set_multicast(xcount_addr,
@@ -222,7 +229,7 @@ void kernel_main() {
                     read_rows(q);
                 }
                 const uint32_t g = p0 + p;
-                for (uint32_t k = 0; k < Kt; ++k) {
+                for (uint32_t k = 0; k < ((DBG & 1) ? 0 : Kt); ++k) {
                     for (uint32_t c = 0; c < pw; ++c) {
                         noc_async_read(wsrc(k, g, c), wp + (k * pw + c) * wb, wb);
                     }
@@ -231,8 +238,10 @@ void kernel_main() {
                 if constexpr (ncol > 1) {
                     noc_semaphore_wait(ready, ncol - 1);
                     noc_semaphore_set(ready, 0);
-                    noc_async_write_multicast(wp, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, wp), PT * wb,
-                                              ncol - 1);
+                    if constexpr (!(DBG & 2)) {
+                        noc_async_write_multicast(wp, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, wp), PT * wb,
+                                                  ncol - 1);
+                    }
                     *valid = 1;
                     noc_semaphore_set_multicast(valid_addr,
                                                 get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, valid_addr),

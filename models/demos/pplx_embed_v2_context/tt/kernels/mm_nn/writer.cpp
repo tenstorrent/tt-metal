@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 //
-// Narrow-N matmul (tt/mm_nn.py), writer (RISCV_1, NOC_1): tile (row r, col c) -> y[(r0 + r) * Nt + n0 + c].
-// CTAs: Nt, TensorAccessorArgs(y).  RTAs: y_addr, r0, nr, n0, nc
+// Narrow-N matmul (, tt/mm_nn.py), writer (RISCV_1, NOC_1): tile (row r, col c) -> y[(r0 + r) * Nt + n0 + c].
+// CTAs: Nt, TensorAccessorArgs(y). RTAs: y_addr, r0, nr, n0, nc
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"

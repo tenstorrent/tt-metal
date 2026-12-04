@@ -50,6 +50,19 @@ void kernel_main() {
     constexpr auto x_args = TensorAccessorArgs<5>();
     constexpr auto w_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto a_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
+    // WAG: the weight slice all-gathered by its group (G members, each reads k rows [k0, k1) and multicasts them
+    // to the members left / right of it; RTAs after the base ones: k0, k1, nl, l x0 y0 x1 y1, nr, r x0 y0 x1 y1).
+    // Semaphores 2 (ready) and 3 (landed) count G - 1 increments each; all end at 0.
+    constexpr uint32_t WAG = get_compile_time_arg_val(a_args.next_compile_time_args_offset());
+    // G2D_10: first output column (tiles) of this kernel group's slices (uneven slices on all grid rows)
+    constexpr uint32_t COL0 = get_compile_time_arg_val(a_args.next_compile_time_args_offset() + 1);
+    // SDPA_STACK: AHM = attn rows per batch in tiles (0 = attn is [M, Nt] row-major). attn is head-major
+    // [B, Nt / AHD, AHM * 32, AHD * 32] (the stacked-GQA SDPA output without concat heads): tile (row, col) at page
+    // ((b * NH + head) * AHM + s_t) * AHD + d_t with b = row / AHM, s_t = row % AHM, head = col / AHD, d_t = col % AHD.
+    constexpr uint32_t AHM = get_compile_time_arg_val(a_args.next_compile_time_args_offset() + 2);
+    constexpr uint32_t AHD_ = get_compile_time_arg_val(a_args.next_compile_time_args_offset() + 3);
+    constexpr uint32_t AHD = AHD_ ? AHD_ : 1;
+    constexpr uint32_t AHM1 = AHM ? AHM : 1;
     constexpr uint32_t WT = Kt * St;
 
     Noc noc;
@@ -74,10 +87,54 @@ void kernel_main() {
     // (1) the slice's weight, resident
     cb_w.reserve_back(WT);
     const uint32_t wp = cb_w.get_write_ptr();
-    if (is_ws) {
+    if constexpr (WAG > 0) {
+        const uint32_t k0 = get_arg_val<uint32_t>(a++);
+        const uint32_t k1 = get_arg_val<uint32_t>(a++);
+        const uint32_t nl = get_arg_val<uint32_t>(a++);
+        const uint32_t lx0 = get_arg_val<uint32_t>(a++);
+        const uint32_t ly0 = get_arg_val<uint32_t>(a++);
+        const uint32_t lx1 = get_arg_val<uint32_t>(a++);
+        const uint32_t ly1 = get_arg_val<uint32_t>(a++);
+        const uint32_t nr = get_arg_val<uint32_t>(a++);
+        const uint32_t rx0 = get_arg_val<uint32_t>(a++);
+        const uint32_t ry0 = get_arg_val<uint32_t>(a++);
+        const uint32_t rx1 = get_arg_val<uint32_t>(a++);
+        const uint32_t ry1 = get_arg_val<uint32_t>(a++);
+        if (nl) {
+            noc_semaphore_inc_multicast(get_noc_multicast_addr(lx0, ly0, lx1, ly1, wready_addr), 1, nl);
+        }
+        if (nr) {
+            noc_semaphore_inc_multicast(get_noc_multicast_addr(rx0, ry0, rx1, ry1, wready_addr), 1, nr);
+        }
+        for (uint32_t k = k0; k < k1; ++k) {
+            for (uint32_t c = 0; c < St; ++c) {
+                noc_async_read(wa.get_noc_addr(k * Nt + COL0 + slice * St + c), wp + (k * St + c) * wb, wb);
+            }
+        }
+        noc_async_read_barrier();
+        noc_semaphore_wait(wready, WAG - 1);  // every member has started (its W region is ours to write)
+        const uint32_t off = wp + k0 * St * wb;
+        const uint32_t bytes = (k1 - k0) * St * wb;
+        if (nl && bytes) {
+            noc_async_write_multicast(off, get_noc_multicast_addr(lx0, ly0, lx1, ly1, off), bytes, nl);
+        }
+        if (nr && bytes) {
+            noc_async_write_multicast(off, get_noc_multicast_addr(rx0, ry0, rx1, ry1, off), bytes, nr);
+        }
+        noc_async_write_barrier();  // landed (acked) before the atomic increments, which are not ordered after writes
+        if (nl) {
+            noc_semaphore_inc_multicast(get_noc_multicast_addr(lx0, ly0, lx1, ly1, wvalid_addr), 1, nl);
+        }
+        if (nr) {
+            noc_semaphore_inc_multicast(get_noc_multicast_addr(rx0, ry0, rx1, ry1, wvalid_addr), 1, nr);
+        }
+        noc_semaphore_wait(wvalid, WAG - 1);
+        noc_semaphore_set(wready, 0);
+        noc_semaphore_set(wvalid, 0);
+    } else if (is_ws) {
         for (uint32_t k = 0; k < Kt; ++k) {
             for (uint32_t c = 0; c < St; ++c) {
-                noc_async_read(wa.get_noc_addr(k * Nt + slice * St + c), wp + (k * St + c) * wb, wb);
+                noc_async_read(wa.get_noc_addr(k * Nt + COL0 + slice * St + c), wp + (k * St + c) * wb, wb);
             }
         }
         noc_async_read_barrier();
@@ -104,7 +161,12 @@ void kernel_main() {
         cb_x.reserve_back(Kt);
         cb_a.reserve_back(St);
         for (uint32_t c = 0; c < St; ++c) {
-            noc.async_read(aa, cb_a, ab, {.page_id = row * Nt + slice * St + c}, {.offset_bytes = c * ab});
+            uint32_t page = row * Nt + COL0 + slice * St + c;
+            if constexpr (AHM > 0) {
+                const uint32_t col = COL0 + slice * St + c;
+                page = (((row / AHM1) * (Nt / AHD) + col / AHD) * AHM1 + row % AHM1) * AHD + col % AHD;
+            }
+            noc.async_read(aa, cb_a, ab, {.page_id = page}, {.offset_bytes = c * ab});
         }
         const uint32_t xp = cb_x.get_write_ptr();
         if (is_xs) {

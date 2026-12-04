@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Writer of the fused QKV post-processing: per tile row r, the Dt tiles of each q head
+// Writer of the fused QKV post-processing (attn role, -PPLX): per tile row r, the Dt tiles of each q head
 // to q [1, NQ, N, D], each k head to k [1, NKV, N, D], each v head to v [1, NKV, N, D] (head-major pages
 // h * Rt * Dt + r * Dt + j, Rt = N / 32), in the compute kernel's order.
 // Rs > 0: batched output [B, H, S, D] with S = Rs * 32 rows per batch: page ((b * H + h) * Rs + rr) * Dt + j

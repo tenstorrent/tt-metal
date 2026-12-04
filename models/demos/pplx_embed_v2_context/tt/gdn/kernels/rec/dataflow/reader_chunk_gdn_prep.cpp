@@ -118,6 +118,50 @@ void kernel_main() {
     constexpr uint32_t cv = Ct * Vt;
 
     Noc noc;
+#if defined(GDN_DECAY_PRE)
+    // the gates' dec tensor [B, T, 4 tile columns] fp32 (page (b * Tt + rt) * 4 + j: decay, decay_exp,
+    // decayfac, dl; heads in columns 0..HV-1) replaces g: head column -> column 0 of decay / decay_exp / decayfac[0] /
+    // decayfac[1] (= dl), and decay as a row (row 0) into scr1 (decay_row). Chunk 32 only.
+    static_assert(Ct == 1, "GDN_DECAY_PRE: chunk 32 only");
+    constexpr auto d_a = TensorAccessorArgs<b_a.next_compile_time_args_offset() + 2>();
+    const auto d_acc = TensorAccessor(d_a, get_arg_val<uint32_t>(20), 4096);
+    constexpr uint32_t cb_decay = 9, cb_dexp = 10, cb_dfac = 11, cb_drow = 28;
+    const uint32_t Tt = T / 32;
+    auto issue_dec = [&](uint32_t hc) {
+        const uint32_t page = ((hc / NC) / HV * Tt + hc % NC) * 4;
+        CircularBuffer d0(cb_decay), d1(cb_dexp), d2(cb_dfac), dr(cb_drow);
+        d0.reserve_back(1);
+        d1.reserve_back(1);
+        d2.reserve_back(2);
+        dr.reserve_back(1);
+        noc.async_read(d_acc, d0, 4096, {.page_id = page}, {.offset_bytes = 0});
+        noc.async_read(d_acc, d1, 4096, {.page_id = page + 1}, {.offset_bytes = 0});
+        noc.async_read(d_acc, d2, 4096, {.page_id = page + 2}, {.offset_bytes = 0});
+        noc.async_read(d_acc, d2, 4096, {.page_id = page + 3}, {.offset_bytes = 4096});
+    };
+    auto settle_dec = [&](uint32_t hc) __attribute__((noinline)) {
+        const uint32_t j = ((hc / NC) % HV) % 32;
+        const uint32_t col_j = (j >> 4) * 256 + (j & 15);
+        invalidate_l1_cache();
+        const uint32_t pages[4] = {CircularBuffer(cb_decay).get_write_ptr(), CircularBuffer(cb_dexp).get_write_ptr(),
+                                   CircularBuffer(cb_dfac).get_write_ptr(), CircularBuffer(cb_dfac).get_write_ptr() + 4096};
+        volatile tt_l1_ptr uint32_t* row = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(CircularBuffer(cb_drow).get_write_ptr());
+        for (uint32_t pg = 0; pg < 4; pg++) {
+            volatile tt_l1_ptr uint32_t* w = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(pages[pg]);
+            uint32_t col[32];
+            for (uint32_t i = 0; i < 32; i++) {
+                col[i] = w[col_j + (i >> 4) * 512 + (i & 15) * 16];
+            }
+            for (uint32_t i = 0; i < 32; i++) {
+                w[(i >> 4) * 512 + (i & 15) * 16] = col[i];
+                if (pg == 0) {
+                    row[(i >> 4) * 256 + (i & 15)] = col[i];  // row 0, column i
+                }
+            }
+        }
+        asm volatile("fence");
+    };
+#endif
 
     // Reserve `n` tiles of a CB and post their reads; no barrier, no push. The caller ends a flight with
     // `noc.async_read_barrier()` and pushes every CB it reserved.
@@ -177,6 +221,15 @@ void kernel_main() {
     // token-major [B, T, HV] tensors: the tile holding the head's column, settled into column 0 after the barrier.
     // The three per-item lambdas run at the kickoff and in the loop: out of line, one copy each (the prep program's
     // binaries sit close to the kernel-config budget in watcher builds).
+    // (GDN_ILV): items are numbered by the receivers' logical step; the data is the physical chunk's
+    auto phys = [&](uint32_t hc) {
+#if defined(GDN_ILV)
+        const uint32_t t = hc % NC;
+        return hc - t + (t % GDN_ILV) * (NC / GDN_ILV) + t / GDN_ILV;
+#else
+        return hc;
+#endif
+    };
     auto issue_item = [&](uint32_t hc) __attribute__((noinline)) {
         if constexpr (QK_FLAT) {
             issue_qk_flat(q_acc, cb_q, hc);
@@ -190,18 +243,33 @@ void kernel_main() {
         } else {
             issue(v_acc, cb_v, hc * cv, cv, tb_io);
         }
+#if defined(GDN_DECAY_PRE)
+        issue_dec(hc);
+#else
         gdn_gate::issue(noc, g_acc, cb_g, hc / NC, hc % NC, Ct, g_src, tb_f);
+#endif
         gdn_gate::issue(noc, b_acc, cb_beta, hc / NC, hc % NC, Ct, b_src, tb_f);
     };
     auto settle_item = [&](uint32_t hc) __attribute__((noinline)) {
+#if defined(GDN_DECAY_PRE)
+        settle_dec(hc);
+#else
         gdn_gate::settle(cb_g, hc / NC, hc % NC, Ct, g_src, tb_f);
+#endif
         gdn_gate::settle(cb_beta, hc / NC, hc % NC, Ct, b_src, tb_f);
     };
     auto publish_item = [&]() __attribute__((noinline)) {
         publish(cb_q, ck);
         publish(cb_k, ck);
         publish(cb_v, cv);
+#if defined(GDN_DECAY_PRE)
+        publish(cb_decay, 1);
+        publish(cb_dexp, 1);
+        publish(cb_dfac, 2);
+        publish(cb_drow, 1);
+#else
         publish(cb_g, Ct);
+#endif
         publish(cb_beta, Ct);
     };
 
@@ -280,13 +348,13 @@ void kernel_main() {
     {
         DeviceZoneScopedN("rd_kick");
         if (wi_count > 0) {
-            issue_item(hc0);
+            issue_item(phys(hc0));
         }
         fill_constants();
         noc.async_read_barrier();
     }
     if (wi_count > 0) {
-        settle_item(hc0);
+        settle_item(phys(hc0));
         publish_item();
     }
     publish_constants();
@@ -295,10 +363,10 @@ void kernel_main() {
         const uint32_t hc = item_wi(i);
         {
             DeviceZoneScopedN("rd_item");
-            issue_item(hc);
+            issue_item(phys(hc));
             noc.async_read_barrier();
         }
-        settle_item(hc);
+        settle_item(phys(hc));
         publish_item();
     }
 }

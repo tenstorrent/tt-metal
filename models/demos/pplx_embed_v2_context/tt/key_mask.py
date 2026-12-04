@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Key-padding mask [B, 1, S, S] (bfp4) from TextInputs.key_bias [B, 1, 1, S] fp32, one ttnn.generic_op.
-Replaces ttnn.add(zeros [1, 1, S, S] bf16, key_bias) (reads a bf16 zero tile per
+"""Key-padding mask [B, 1, S, S] (bfp4) from TextInputs.key_bias [B, 1, 1, S] fp32, one ttnn.generic_op
+(attn role, -PPLX). Replaces ttnn.add(zeros [1, 1, S, S] bf16, key_bias) (reads a bf16 zero tile per
 output tile). Unit u = b * St + j: the reader row-broadcasts key_bias tile (b, j) into a bf16 tile, compute packs
 it once to bfp4, the writer stores it to all St query tile rows. Trace-safe (no host writes).
 Kernels: tt/kernels/key_mask/.

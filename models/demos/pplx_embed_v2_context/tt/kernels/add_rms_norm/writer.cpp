@@ -33,7 +33,7 @@ FORCE_INLINE void write_row(
     }
 }
 
-// y into this core's own L1 slice of the (core-local layout) residual buffer, slot i * Wt + j
+// dense-5: y into this core's own L1 slice of the (core-local layout) residual buffer, slot i * Wt + j
 FORCE_INLINE void write_row_local(
     CircularBuffer& cb, uint32_t base, uint32_t tile_bytes, uint32_t first_slot, uint32_t Wt, uint32_t blk) {
     for (uint32_t j0 = 0; j0 < Wt; j0 += blk) {
@@ -60,9 +60,9 @@ void kernel_main() {
     constexpr auto y_args = TensorAccessorArgs<4>();
     constexpr auto n_args = TensorAccessorArgs<y_args.next_compile_time_args_offset()>();
     constexpr bool y_local = get_compile_time_arg_val(n_args.next_compile_time_args_offset()) != 0;
-    // gamma_w: the writer loads gamma (row-major fp32 replica page g_page, RTA 5, accessor g_args): it is idle until
-    // compute's first y tiles, so the load and local replication (~9 us of NOC self-copies) overlap the reader's first
-    // row.
+    // dense-5: gamma_w = the WRITER loads gamma (row-major fp32 replica page g_page, RTA 5, accessor g_args): it is idle
+    // until compute's first y tiles, so the load + local replication (~9 us of NOC self-copies) overlaps the reader's
+    // first row. Same CB bytes as the reader's gamma_rows path (bit-identical).
     constexpr bool gamma_w = get_compile_time_arg_val(n_args.next_compile_time_args_offset() + 1) != 0;
     constexpr auto g_args = TensorAccessorArgs<n_args.next_compile_time_args_offset() + 2>();
 

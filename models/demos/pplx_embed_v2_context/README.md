@@ -66,9 +66,9 @@ traced output checked equal to the eager output). This model traces its own forw
 
 | ISL 512 | perf.py avg latency | tok/s (B x 512) | Target tok/s (latency) | Fraction of target | Bring-up, same script and device |
 |---|---|---|---|---|---|
-| B8 | 11.35 ms | 360,817 | 389,000 (10.52 ms) | 0.93 | 221.4 ms |
-| B16 | 20.71 ms | 395,577 | 380,000 (21.58 ms) | **1.04** (above target) | 434.1 ms |
-| B32 | 39.30 ms | 416,949 | 378,000 (43.30 ms) | **1.10** (above target) | 1036.5 ms |
+| B8 | 10.48 ms | 390,983 | 389,000 (10.52 ms) | **1.01** (above target) | 221.4 ms |
+| B16 | 19.68 ms | 416,363 | 380,000 (21.58 ms) | **1.10** (above target) | 434.1 ms |
+| B32 | 37.97 ms | 431,486 | 378,000 (43.30 ms) | **1.14** (above target) | 1036.5 ms |
 
 perf.py feeds random token ids, exactly 512 tokens per row, and counts B x 512 tokens, so its tok/s is higher than the
 real-text document bench below for the same shape.
@@ -180,7 +180,6 @@ reference/hf_reference.py   HF fp32 CPU reference with per-layer hooks (reused b
 reference/hf_vision_reference.py  HF fp32 vision-tower reference (per-block captures, test images)
 reference/hf_e2e_reference.py     HF encode / encode_queries / encode_images reference + e2e cases
 tt/model.py                 full model: image merge, half-step 3D MRoPE, stack, head (doc/full_model)
-tt/policy.py                fast / precise numerical policy flag read by the modules at import
 tt/precise.py               short-span routing and the precise twin (a second import of the package)
 tt/pooling.py               span pooling, contextual projection, int8 quantization, L2 normalize
 tt/vision/                  vision tower: input prep, patch / pos embed, 2D rotary, LayerNorm,

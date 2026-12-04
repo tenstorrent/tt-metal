@@ -3,21 +3,23 @@
 """2D column-group row-owning matmul, one ttnn.generic_op. Kernels: tt/kernels/mm_col/.
 
     y = col_matmul(x, w, out_dtype=ttnn.bfloat8_b, fidelity="lofi", fp32_acc=False, swiglu=True)
-    qkv, z = col_matmul(x, w, w2=w_z, ...)                                   # DUAL: x read once, two outputs
+    qkv, z = col_matmul(x, w, w2=w_z,...) # DUAL: x read once, two outputs
 
-At up to ~4.5k rows (B8 at 512 tokens) minimal_matmul runs the K = 1024 projections well below the FPU peak (store and
-forward chains, synchronous output writes); with the operands resident in L1 the FPU runs near peak. Here core (cx, cy)
-of the gx x gy grid owns the tile rows of grid row cy (all of K, each row read once into L1 by one of the row's first XS
-cores and multicast along the row) and the weight panels (Kt x pw tiles) of grid column cx; the column's top core reads
-each panel from DRAM once and multicasts it down the column. Every output tile is one full-K DST accumulation (no
-partials), packed straight to the output by a separate writer RISC. x rows of a core (ceil(Mt / gy) x Kt tiles) must fit
-L1; more rows go in up to MAX_PASSES row passes (each re-streams the weight panels). x / w / y DRAM or L1 interleaved,
-TILE. Used for the MLP SwiGLU gate/up projection and the GDN qkv + z (DUAL) projection.
+Why: at M = 4096 rows (perf512 B=8) minimal_matmul runs the dense K=1024 projections at 41-47 % of the LoFi peak
+(swiglu 195 us vs 92 floor): ~1/3 lost in-core (2x2-grid probe: 63 %) and ~1/6 to its store-and-forward chains and
+synchronous output writes at the full grid (. The FPU itself reaches 98 % with operands resident
+in L1 (matmul_ceiling,. Here x is resident and the weight comes as full-K panels multicast per column:
+core (cx, cy) of the gx x gy grid owns the tile rows of grid row cy (all of K, read once into L1) and the panels
+(Kt x pw tiles) of grid column cx; the column's top core reads each panel from DRAM once and multicasts it down the
+column (gy - 1 destinations). Every output tile is one full-K DST accumulation (no partials), packed straight to the
+output by a separate writer RISC. x rows of a core (ceil(Mt / gy) x Kt tiles) must fit L1: K = 1024 at <= ~4.6k rows.
+x / w / y DRAM or L1 interleaved, TILE. More rows than fit go in row passes (each pass re-streams the weight panels).
 """
 
 from __future__ import annotations
 
 import math
+import os
 from pathlib import Path
 
 import ttnn
@@ -30,15 +32,28 @@ _FID = {"lofi": ttnn.MathFidelity.LoFi, "hifi2": ttnn.MathFidelity.HiFi2, "hifi3
 _FID_ENUM = {ttnn.MathFidelity.LoFi: "lofi", ttnn.MathFidelity.HiFi2: "hifi2", ttnn.MathFidelity.HiFi3: "hifi3",
              ttnn.MathFidelity.HiFi4: "hifi4"}
 
-CB_BUDGET = 800 * 1024  # static CB bytes per core (the L1 residual stream shares L1)
-MIN_ROWS = 4  # tile rows per grid row (below: too little work per core)
-SLOTS = 2  # weight panel slots per core
-OUT_DEPTH = 16  # output CB tiles
-MAX_PASSES = 2  # row passes (each re-streams the weights)
-XS = 4  # x row owners (DRAM readers + multicasters) per grid row, round-robin over rows
+# routing switch: PPLX_MM_COL=0 disables; per-site PPLX_MM_COL_SITES
+# (comma list of swiglu, gdn) restricts it
+ENABLED = os.environ.get("PPLX_MM_COL", "1") == "1"
+SITES = set(os.environ.get("PPLX_MM_COL_SITES", "swiglu,gdn").split(","))
+CB_BUDGET = int(os.environ.get("PPLX_MM_COL_CB_KB", "800")) * 1024  # static CB bytes per core (L1 resid/d/n share L1)
+MIN_ROWS = int(os.environ.get("PPLX_MM_COL_MIN_ROWS", "4"))  # tile rows per grid row (below: too little per core)
+SLOTS = int(os.environ.get("PPLX_MM_COL_SLOTS", "2"))
+PW = int(os.environ.get("PPLX_MM_COL_PW", "0"))  # force the panel width (probes)
+OUT_DEPTH = int(os.environ.get("PPLX_MM_COL_OUT_DEPTH", "16"))  # output CB tiles
+# x rows read once per grid row by its first core and multicast along it (0: every core reads its own rows, slow;
+# negative: spreading the sends over the row's cores, slower,: swiglu 197 vs 154 us)
+XMC = int(os.environ.get("PPLX_MM_COL_XMC", "1"))
+# x rows owned round-robin by the first XS cores of the grid row (1 = the single x sender, the shipped path)
+XS = int(os.environ.get("PPLX_MM_COL_XS", "4"))  # default 4: swiglu 4096 154 -> 139 us, DUAL 207 -> 190, 8192 291 -> 266 / 389 -> 346; stress 
+
+DBG = 0  # probe only: reader / writer DBG bits (see the kernels)
+GRID = None  # (gx, gy) override for stress probes (sub-grid)
 
 
 def _grid(device):
+    if GRID is not None:
+        return ttnn.CoreCoord(*GRID)
     return device.compute_with_storage_grid_size()
 
 
@@ -67,6 +82,9 @@ def _split(total: int, parts: int, i: int) -> tuple[int, int]:
     return i * base + min(i, extra), base + (1 if i < extra else 0)
 
 
+MAX_PASSES = int(os.environ.get("PPLX_MM_COL_MAX_PASSES", "2"))  # row passes (each re-streams the weights)
+
+
 def plan(device, M, K, N, N2, x_dtype, w_dtype, fp32_acc, swiglu, out_dtype=ttnn.bfloat8_b):
     """(pw, rt, R, cb_bytes) or None; R = rows per pass (the x CB holds R rows)."""
     g = _grid(device)
@@ -76,7 +94,8 @@ def plan(device, M, K, N, N2, x_dtype, w_dtype, fp32_acc, swiglu, out_dtype=ttnn
     rows = math.ceil(Mt / g.y)
     max_dst = 4 if fp32_acc else 8
     best = None
-    for pw in (4, 2, 8, 1):
+    cands = [PW] if PW else [4, 2, 8, 1]
+    for pw in cands:
         if pw > max_dst or Nt % pw or Nt2 % pw or (swiglu and pw % 2):
             continue
         P = (Nt + Nt2) // pw
@@ -89,7 +108,11 @@ def plan(device, M, K, N, N2, x_dtype, w_dtype, fp32_acc, swiglu, out_dtype=ttnn
         if npass > MAX_PASSES:
             continue
         if pw == 1 and npass > 1:
-            continue  # pw = 1 with more than one row pass hangs
+            # HANG: pw = 1 with more than one row pass hangs at the first call (,
+            #,,: 2-7 passes, bf8/bf16, DRAM/L1 out, K 1024/3584); pw = 1 in
+            # one pass and pw = 2 in 4 passes are fine. The 1.0 plan picked it for
+            # GDN DUAL at M 12192-13440 (12x10) -> excluded (those M now fall back to the stock path).
+            continue
         R = math.ceil(rows / npass)
         rt = max(1, min(max_dst // pw, R))
         cb = R * Kt * _tb(x_dtype) + fixed
@@ -99,7 +122,9 @@ def plan(device, M, K, N, N2, x_dtype, w_dtype, fp32_acc, swiglu, out_dtype=ttnn
     return best[1] if best else None
 
 
-def use_col(device, M, K, N, x_dtype, w_dtype, fp32_acc, swiglu=False, N2=0, out_dtype=ttnn.bfloat8_b):
+def use_col(device, M, K, N, x_dtype, w_dtype, fp32_acc, swiglu=False, site="swiglu", N2=0, out_dtype=ttnn.bfloat8_b):
+    if not ENABLED or site not in SITES:
+        return False
     return plan(device, M, K, N, N2, x_dtype, w_dtype, fp32_acc, swiglu, out_dtype) is not None
 
 
@@ -135,7 +160,7 @@ def col_matmul(x, w, *, out_dtype=ttnn.bfloat8_b, fidelity="lofi", fp32_acc=Fals
         y2 = ttnn.allocate_tensor_on_device(ttnn.Shape(out_shape2), out_dtype, ttnn.TILE_LAYOUT, device, mem)
     w2_ = w2 if dual else w
     y2_ = y2 if dual else y
-    xs = max(1, min(XS, g.x))
+    xs = max(1, min(XS, g.x)) if (XMC and g.x > 1) else 1
     rd_rt, wr_rt, cp_rt = [], [], []
     for cx in range(g.x):
         p0, np_ = _split(P, g.x, cx)
@@ -148,24 +173,25 @@ def col_matmul(x, w, *, out_dtype=ttnn.bfloat8_b, fidelity="lofi", fp32_acc=Fals
             rd_rt.append(((cx, cy), [x.buffer_address(), w.buffer_address(), w2_.buffer_address(), r0, nr,
                                      int(cy == 0), top.x, top.y, bot.x, bot.y, top.x, top.y, p0, np_,
                                      int(cx == 0), lft.x, lft.y, rgt.x, rgt.y, lft.x, lft.y]
-                           + ([min(cx, xs)] + [v for o in range(xs) for v in _xy(device, o, cy)] if xs > 1 else [])))
+                           + ([cx if cx < xs else xs] + [v for o in range(xs) for v in _xy(device, o, cy)]
+                              if xs > 1 else [])))
             wr_rt.append(((cx, cy), [y.buffer_address(), y2_.buffer_address(), r0, nr, p0, np_]))
             cp_rt.append(((cx, cy), [nr, np_]))
     kernels = [
         ttnn.KernelDescriptor(kernel_source=str(KDIR / "reader.cpp"),
                               source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=cores,
                               compile_time_args=[Kt, Nt, Nt2 if dual else Nt, P1 if dual else P, pw, g.y, SLOTS,
-                                                 g.x, R, xs, *_acc(x), *_acc(w), *_acc(w2_)],
+                                                 g.x, XMC, DBG, R, xs, *_acc(x), *_acc(w), *_acc(w2_)],
                               runtime_args=rd_rt, config=ttnn.ReaderConfigDescriptor()),
         ttnn.KernelDescriptor(kernel_source=str(KDIR / "writer.cpp"),
                               source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=cores,
-                              compile_time_args=[Nto, Nt2 if dual else Nto, P1 if dual else P, pwo, R,
+                              compile_time_args=[Nto, Nt2 if dual else Nto, P1 if dual else P, pwo, DBG, R,
                                                  *_acc(y), *_acc(y2_)],
                               runtime_args=wr_rt, config=ttnn.WriterConfigDescriptor()),
         ttnn.KernelDescriptor(kernel_source=str(KDIR / "compute.cpp"),
                               source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=cores,
                               compile_time_args=[Kt, pw, int(swiglu), int(out_dtype in (ttnn.bfloat8_b, ttnn.bfloat4_b)),
-                                                 rt, R, int(g.x > 1)],
+                                                 rt, R, int(XMC != 0 and g.x > 1)],
                               runtime_args=cp_rt,
                               config=ttnn.ComputeConfigDescriptor(math_fidelity=_FID[fidelity],
                                                                   fp32_dest_acc_en=fp32_acc)),

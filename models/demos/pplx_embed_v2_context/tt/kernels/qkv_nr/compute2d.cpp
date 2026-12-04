@@ -7,7 +7,7 @@
 // the resident [Kt][Dt] column), then for a q/k head the epilogue of tt/kernels/qkv_nr/compute.cpp (RMSNorm with
 // zero-centred gamma + rotate-half RoPE, same op order, so the result is bit-identical to the 1D kernel); v heads are
 // packed straight to the out CB. cos / sin arrive per row (Dt tiles each) and are popped on every core.
-// CTAs: Kt, pw, Dt, inv_w (fp32 bits), eps (fp32 bits), MMF. RTAs: nrows, epi
+// CTAs: Kt, pw, Dt, inv_w (fp32 bits), eps (fp32 bits), MMF, FMA. RTAs: nrows, epi
 
 #include <cstdint>
 
@@ -41,14 +41,19 @@ ALWI void mm_k(uint32_t in0, uint32_t in1, uint32_t c0, uint32_t ct, uint32_t kt
     MATH((llk_math_matmul<MMF, MM_THROTTLE, true>(0, ct, 1, kt)));
 }
 
+#include "q2_prof.hpp"
+
 void kernel_main() {
+    Q2INIT();
     constexpr uint32_t Kt = get_compile_time_arg_val(0);
     constexpr uint32_t pw = get_compile_time_arg_val(1);
     constexpr uint32_t Dt = get_compile_time_arg_val(2);
     constexpr uint32_t inv_w = get_compile_time_arg_val(3);
     constexpr uint32_t eps = get_compile_time_arg_val(4);
+    constexpr bool FMA = get_compile_time_arg_val(6) != 0;
     constexpr uint32_t blk = 4;  // fp32 DST half
     constexpr uint32_t half = Dt / 2;
+    constexpr bool NOMM = get_compile_time_arg_val(8) != 0;  // probe only: skip the matmul (pack DST as is)
     const uint32_t nrows = get_arg_val<uint32_t>(0);
     const bool epi = get_arg_val<uint32_t>(1) != 0;
 
@@ -82,16 +87,22 @@ void kernel_main() {
         cb_g.wait_front(Dt);
     }
 
+    Q2S(q2_tot);
     for (uint32_t r = 0; r < nrows; ++r) {
+        Q2S(q2_a);
         cb_in0.wait_front(Kt);
+        Q2A(0, q2_a);
         if (epi) {
             cb_x.reserve_back(Dt);
         }
+        Q2S(q2_m);
         for (uint32_t hp = 0; hp < Dt / pw; ++hp) {
             reconfig_data_format(in1, in0);
             mm_init(in0, in1, pw, Kt);
             tile_regs_acquire();
-            mm_k(in0, in1, hp * pw, pw, Kt, Dt);
+            if constexpr (!NOMM) {
+                mm_k(in0, in1, hp * pw, pw, Kt, Dt);
+            }
             tile_regs_commit();
             if (epi) {
                 pack_reconfig_data_format(x_cb);
@@ -112,13 +123,17 @@ void kernel_main() {
             }
         }
         cb_in0.pop_front(Kt);
+        Q2A(1, q2_m);
+        Q2S(q2_c);
         cb_cos.wait_front(Dt);
         cb_sin.wait_front(Dt);
+        Q2A(2, q2_c);
         if (!epi) {
             cb_cos.pop_front(Dt);
             cb_sin.pop_front(Dt);
             continue;
         }
+        Q2S(q2_e);
         cb_x.push_back(Dt);
         cb_x.wait_front(Dt);
         // x^2 (fp32)
@@ -193,26 +208,56 @@ void kernel_main() {
         for (uint32_t t0 = 0; t0 < Dt; t0 += blk) {
             cb_o.reserve_back(blk);
             tile_regs_acquire();
-            reconfig_data_format(y_cb, cos_cb);
-            mul_init(y_cb, cos_cb);
-            for (uint32_t d = 0; d < blk; ++d) {
-                mul_tiles(y_cb, cos_cb, t0 + d, t0 + d, d);
+            if constexpr (FMA) {
+                reconfig_data_format(y_cb, cos_cb);
+                mul_init(y_cb, cos_cb);
+                for (uint32_t d = 0; d < blk; ++d) {
+                    mul_tiles(y_cb, cos_cb, t0 + d, t0 + d, d);
+                }
+                reconfig_data_format(y_cb, sin_cb);
+                mul_init(y_cb, sin_cb);
+                for (uint32_t d = 0; d < blk; ++d) {
+                    mul_tiles(y_cb, sin_cb, (t0 + d + half) % Dt, t0 + d, d);
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t d = 0; d < blk; ++d) {
+                    pack_tile(d, o_cb);
+                }
+                tile_regs_release();
+            } else {
+                for (uint32_t d2 = 0; d2 < blk; d2 += 2) {
+                    reconfig_data_format(y_cb, cos_cb);
+                    mul_init(y_cb, cos_cb);
+                    for (uint32_t d = 0; d < 2; ++d) {
+                        mul_tiles(y_cb, cos_cb, t0 + d2 + d, t0 + d2 + d, 2 * d);
+                    }
+                    reconfig_data_format(y_cb, sin_cb);
+                    mul_init(y_cb, sin_cb);
+                    for (uint32_t d = 0; d < 2; ++d) {
+                        mul_tiles(y_cb, sin_cb, (t0 + d2 + d + half) % Dt, t0 + d2 + d, 2 * d + 1);
+                    }
+                    add_binary_tile_init();
+                    for (uint32_t d = 0; d < 2; ++d) {
+                        add_binary_tile(2 * d, 2 * d + 1, 2 * d);
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    pack_tile(0, o_cb);
+                    pack_tile(2, o_cb);
+                    tile_regs_release();
+                    if (d2 + 2 < blk) {
+                        tile_regs_acquire();
+                    }
+                }
             }
-            reconfig_data_format(y_cb, sin_cb);
-            mul_init(y_cb, sin_cb);
-            for (uint32_t d = 0; d < blk; ++d) {
-                mul_tiles(y_cb, sin_cb, (t0 + d + half) % Dt, t0 + d, d);
-            }
-            tile_regs_commit();
-            tile_regs_wait();
-            for (uint32_t d = 0; d < blk; ++d) {
-                pack_tile(d, o_cb);
-            }
-            tile_regs_release();
             cb_o.push_back(blk);
         }
         cb_y.pop_front(Dt);
         cb_cos.pop_front(Dt);
         cb_sin.pop_front(Dt);
+        Q2A(3, q2_e);
     }
+    Q2A(6, q2_tot);
+    Q2DUMP();
 }

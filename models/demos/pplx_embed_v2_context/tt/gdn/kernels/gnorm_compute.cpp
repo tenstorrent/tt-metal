@@ -1,14 +1,14 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-// pplx GDN fused gated norm, compute (Vt <= 4 tiles per item, one dest acquire per pass):
-//   sq  = o * o                                   -> cb_sq (fp32)
-//   inv = rsqrt(sq @ (1/V) + eps)                 -> cb_inv (fp32, every column = the row's value)
-//   s   = silu(z)                                 -> cb_s (fp32)
-//   out = ((o * inv) * w) * s                     dest-reuse multiplies (Blackhole), no fp32 round trip of o*inv
+// pplx GDN fused gated norm, compute, per work item (Vt tiles of one head, 32 tokens):
+//   out = o * rsqrt(mean_V(o^2) + eps) * w * silu(z)
+// mean_V through a matmul with a 1/V tile (every column of the result holds the row mean), so the inverse rms
+// tile is row-constant and multiplies each o tile elementwise.
 #include <cstdint>
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/eltwise_binary.h"
+#include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
@@ -16,20 +16,18 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/compute_kernel_hw_startup.h"
-#include "api/compute/experimental/eltwise_mul_scalar.h"
-#include "conv2_silut.hpp"
 
 void kernel_main() {
     constexpr uint32_t Vt = get_compile_time_arg_val(0);
     constexpr uint32_t eps_bits = get_compile_time_arg_val(1);
     const uint32_t wi_count = get_arg_val<uint32_t>(0);
-    constexpr uint32_t cb_o = 0, cb_z = 1, cb_w = 2, cb_c = 3, cb_sq = 4, cb_inv = 5, cb_s = 6;
+    constexpr uint32_t cb_o = 0, cb_z = 1, cb_w = 2, cb_c = 3, cb_sq = 4, cb_inv = 5, cb_gz = 6, cb_t = 7;
     constexpr uint32_t cb_out = 16;
-    static_assert(Vt <= 4, "one fp32 dest half per pass");
 
     compute_kernel_hw_startup(cb_o, cb_o, cb_out);
     cb_wait_front(cb_w, Vt);
     cb_wait_front(cb_c, 1);
+
     for (uint32_t i = 0; i < wi_count; i++) {
         cb_wait_front(cb_o, Vt);
         cb_wait_front(cb_z, Vt);
@@ -39,41 +37,15 @@ void kernel_main() {
         reconfig_data_format(cb_o, cb_o);
         pack_reconfig_data_format(cb_sq);
         mul_init(cb_o, cb_o, false);
-        tile_regs_acquire();
         for (uint32_t vt = 0; vt < Vt; vt++) {
-            mul_tiles(cb_o, cb_o, vt, vt, vt);
+            tile_regs_acquire();
+            mul_tiles(cb_o, cb_o, vt, vt, 0);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(0, cb_sq, vt);
+            tile_regs_release();
         }
-        tile_regs_commit();
-        tile_regs_wait();
-        for (uint32_t vt = 0; vt < Vt; vt++) {
-            pack_tile(vt, cb_sq);
-        }
-        tile_regs_release();
         cb_push_back(cb_sq, Vt);
-
-        // s = silu(z)  (independent of sq: overlaps its pack)
-        cb_reserve_back(cb_s, Vt);
-        reconfig_data_format_srca(cb_z);
-        pack_reconfig_data_format(cb_s);
-        copy_init(cb_z);
-        tile_regs_acquire();
-        for (uint32_t vt = 0; vt < Vt; vt++) {
-            copy_tile(cb_z, vt, vt);
-        }
-        silu_tile_init();
-        MATH((sfpi::vConstFloatPrgm2 = ckernel::sfpu::EXP_21F_C2));
-        for (uint32_t vt = 0; vt < Vt; vt++) {
-            // bf16-grade SiLU (z is bfp8 / bf16 anyway), two rows interleaved (conv2_silut.hpp)
-            MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, true, silu_tti_face2, vt, VectorMode::RC)));
-        }
-        tile_regs_commit();
-        tile_regs_wait();
-        for (uint32_t vt = 0; vt < Vt; vt++) {
-            pack_tile(vt, cb_s);
-        }
-        tile_regs_release();
-        cb_push_back(cb_s, Vt);
-        cb_pop_front(cb_z, Vt);
 
         // inv = rsqrt(sq @ (1/V) + eps)
         cb_wait_front(cb_sq, Vt);
@@ -96,36 +68,64 @@ void kernel_main() {
         cb_push_back(cb_inv, 1);
         cb_pop_front(cb_sq, Vt);
 
-        // out = ((o * inv) * w) * s
+        // gz = silu(z) * w
+        cb_reserve_back(cb_gz, Vt);
+        pack_reconfig_data_format(cb_gz);
+        for (uint32_t vt = 0; vt < Vt; vt++) {
+            tile_regs_acquire();
+            reconfig_data_format_srca(cb_z);
+            copy_init(cb_z);
+            copy_tile(cb_z, vt, 0);
+            silu_tile_init();
+            silu_tile(0);
+            reconfig_data_format_srca(cb_w);
+            copy_init(cb_w);
+            copy_tile(cb_w, vt, 1);
+            mul_binary_tile_init();
+            mul_binary_tile(0, 1, 0);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(0, cb_gz, vt);
+            tile_regs_release();
+        }
+        cb_push_back(cb_gz, Vt);
+        cb_pop_front(cb_z, Vt);
+
+        // t = o * inv  (inv is row-constant)
         cb_wait_front(cb_inv, 1);
-        cb_wait_front(cb_s, Vt);
-        cb_reserve_back(cb_out, Vt);
+        cb_reserve_back(cb_t, Vt);
         reconfig_data_format(cb_o, cb_inv);
-        pack_reconfig_data_format(cb_out);
+        pack_reconfig_data_format(cb_t);
         mul_init(cb_o, cb_inv, false);
-        tile_regs_acquire();
         for (uint32_t vt = 0; vt < Vt; vt++) {
-            mul_tiles(cb_o, cb_inv, vt, 0, vt);
+            tile_regs_acquire();
+            mul_tiles(cb_o, cb_inv, vt, 0, 0);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(0, cb_t, vt);
+            tile_regs_release();
         }
-        reconfig_data_format(cb_w, cb_w);
-        deepseek_binary_dest_reuse_tiles_init(cb_w);
-        for (uint32_t vt = 0; vt < Vt; vt++) {
-            deepseek_binary_dest_reuse_tiles<true>(cb_w, vt, vt);
-        }
-        reconfig_data_format(cb_s, cb_s);
-        deepseek_binary_dest_reuse_tiles_init(cb_s);
-        for (uint32_t vt = 0; vt < Vt; vt++) {
-            deepseek_binary_dest_reuse_tiles<true>(cb_s, vt, vt);
-        }
-        tile_regs_commit();
-        tile_regs_wait();
-        for (uint32_t vt = 0; vt < Vt; vt++) {
-            pack_tile(vt, cb_out);
-        }
-        tile_regs_release();
-        cb_push_back(cb_out, Vt);
+        cb_push_back(cb_t, Vt);
         cb_pop_front(cb_o, Vt);
         cb_pop_front(cb_inv, 1);
-        cb_pop_front(cb_s, Vt);
+
+        // out = t * gz
+        cb_wait_front(cb_t, Vt);
+        cb_wait_front(cb_gz, Vt);
+        cb_reserve_back(cb_out, Vt);
+        reconfig_data_format(cb_t, cb_gz);
+        pack_reconfig_data_format(cb_out);
+        mul_init(cb_t, cb_gz, false);
+        for (uint32_t vt = 0; vt < Vt; vt++) {
+            tile_regs_acquire();
+            mul_tiles(cb_t, cb_gz, vt, vt, 0);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(0, cb_out, vt);
+            tile_regs_release();
+        }
+        cb_push_back(cb_out, Vt);
+        cb_pop_front(cb_t, Vt);
+        cb_pop_front(cb_gz, Vt);
     }
 }

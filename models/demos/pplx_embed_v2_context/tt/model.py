@@ -45,7 +45,6 @@ import torch
 import ttnn
 from models.common.lazy_weight import LazyWeight
 from models.common.lightweightmodule import LightweightModule
-from models.demos.pplx_embed_v2_context.tt import attention, mlp
 from models.demos.pplx_embed_v2_context.tt.config import TILE, PrecisionConfig, TextConfig
 from models.demos.pplx_embed_v2_context.tt.pooling import EmbeddingHead, PoolPlan, build_pool_plan
 from models.demos.pplx_embed_v2_context.tt.rope import (
@@ -67,6 +66,12 @@ from models.demos.pplx_embed_v2_context.tt.weights import load_text_config, load
 TASKS = ("query", "document", "image")
 # Metal trace for text forwards. PPLX_TRACE=0 disables it (eager forward, e.g. for per-op profiling).
 TRACE_DEFAULT = os.environ.get("PPLX_TRACE", "1") != "0"
+# split / twin batches run inside ONE trace of this model (fast rows + twin rows + concat); 0 = the twin runs
+# eagerly beside the fast trace
+TWIN_TRACE = os.environ.get("PPLX_TWIN_TRACE", "1") == "1"
+
+
+HP_SDPA = os.environ.get("PPLX_HP_SDPA", "1") == "1"  # SDPA HiFi2 on short-span batches (tt/attention.py)
 
 
 def _walk_inputs(obj, prefix=""):
@@ -87,8 +92,9 @@ def _walk_inputs(obj, prefix=""):
             tensors += t2
             sig += s2
         elif isinstance(v, torch.Tensor):
-            # host tensors (chunk_mask) by content: torch hashes tensors by id, so a caller preparing fresh features
-            # per call would never match a captured trace.
+            #: host tensors (chunk_mask) by CONTENT; torch hashes tensors by id, so any
+            # caller preparing fresh features per call (every real use; queries' torch.ones chunk_mask) never matched a
+            # trace and paid eager + capture on every call (robust q:8x512 'traces 2' after 2 reps).
             sig.append((path, "H", tuple(v.shape), str(v.dtype), hash(v.detach().cpu().contiguous().numpy().tobytes())))
         else:
             try:
@@ -158,8 +164,8 @@ def half_step_rope(cfg: TextConfig, device, max_positions: int) -> RotaryEmbeddi
             ),
             rotary_dim=cfg.rotary_dim,
             max_positions=rows,
-            # head_dim-wide permuted cos / signed sin built once per forward for the fused attention path
-            # (tt/rope.py widen_cos_sin, tt/qk_norm_rope.py).
+            # attn (minimal edit, owner lead): head_dim-wide permuted cos / signed sin built once per
+            # forward for the fused attention path (tt/rope.py widen_cos_sin, tt/qk_norm_rope.py).
             wide_head_dim=cfg.head_dim,
         )
     )
@@ -222,8 +228,8 @@ class ModelInputs:
     chunk_mask: torch.Tensor  # [B, C] bool, host: which pooled rows are returned
     vision: VisionInputs | None = None
     merge: tuple[MergePiece, ...] | None = None
-    precise: bool = False  # prepared on the precise twin (a chunk span shorter than PRECISE_SPAN tokens)
-    hp_down: bool = False  # a chunk span shorter than precise.HP_DOWN_SPAN tokens: bf16 down in mlp.DOWN_BF16_LAYERS
+    precise: bool = False  # run on the precise twin (tt/precise.py: a chunk span < PRECISE_SPAN tokens)
+    hp_down: bool = False  # a chunk span < HP_DOWN_SPAN tokens -> bf16 down_proj in MLP_DOWN_BF16_LAYERS
 
     def deallocate(self) -> None:
         self.text.deallocate()
@@ -234,18 +240,21 @@ class ModelInputs:
 
 @dataclass
 class SplitInputs:
-    """A batch split by rows: `fast` rows on the fast model, `precise` rows on the precise twin
-    (tt/precise.py precise_rows). Output row k is input row order[k]; to_torch maps them back."""
+    """ a batch split by rows (tt/precise.py precise_rows): `fast` rows on the fast model, `precise` rows
+    (shorter than PRECISE_V2_ROW tokens) on the precise twin with the bring-up GDN, `precise_v2` rows (longer) on the
+    precise twin with the v2 GDN. Any part may be None. Outputs concatenate in that order: output row k is input row
+    order[k]; to_torch maps them back."""
 
     task: str
     fast: ModelInputs | None
     precise: ModelInputs | None
+    precise_v2: ModelInputs | None
     order: tuple[int, ...]
     chunk_mask: torch.Tensor  # [B, C] of the original batch
     vision = None
 
     def parts(self):
-        return [(r, x) for r, x in (("fast", self.fast), ("twin", self.precise)) if x is not None]
+        return [(r, x) for r, x in (("fast", self.fast), ("twin", self.precise), ("twinv2", self.precise_v2)) if x is not None]
 
     def deallocate(self) -> None:
         for _, x in self.parts():
@@ -266,8 +275,8 @@ class PplxContextualModelTT(LightweightModule):
         self.use_trace = TRACE_DEFAULT
         self._traces: dict = {}
         self._untraceable: set = set()
-        self._twin = None  # precise twin for short-span batches (tt/precise.py), built on first use
-        self.is_precise_twin = False  # set on the twin itself, which never routes again
+        self._twin = None  #: precise twin for short-span batches (tt/precise.py)
+        self.is_precise_twin = False  # set on the twin itself (it never routes again)
 
     def precise_twin(self):
         if self._twin is None:
@@ -339,8 +348,8 @@ class PplxContextualModelTT(LightweightModule):
         `prepare_images(images)` (task "image") returns."""
         if task not in TASKS:
             raise ValueError(f"unsupported task {task}")
-        if task != "image" and not self.is_precise_twin:  # short rows go to the precise twin
-            from models.demos.pplx_embed_v2_context.tt.precise import precise_rows, sub_features
+        if task != "image" and not self.is_precise_twin:  # short spans -> the precise twin (decided on span lengths only)
+            from models.demos.pplx_embed_v2_context.tt.precise import PRECISE_V2_ROW, precise_env, precise_rows, sub_features
 
             m_ = features["attention_mask"].long()
             if task == "query":
@@ -348,18 +357,25 @@ class PplxContextualModelTT(LightweightModule):
                 cm_ = torch.ones(m_.shape[0], 1, dtype=torch.bool)
             else:
                 sp_, cm_ = features["chunk_token_spans"].long(), features["chunk_mask"].bool()
-            rows_p = precise_rows(sp_, cm_, m_)
+            rows_p = precise_rows(sp_, cm_, m_)  # per row ( was per batch)
             if rows_p:
                 twin = self.precise_twin()
-                if len(rows_p) == m_.shape[0]:
-                    inputs = twin.prepare(sub_features(features, rows_p), task)
-                    inputs.precise = True
-                    return inputs
-                rows_f = [b for b in range(m_.shape[0]) if b not in set(rows_p)]
-                pin = twin.prepare(sub_features(features, rows_p), task)
-                fin = self.prepare(sub_features(features, rows_f), task)  # no short row left: the plain fast path
-                return SplitInputs(task, fin, pin, tuple(rows_f + rows_p), cm_.clone())
-        if task != "image" and not self.is_precise_twin:  # fast rows only: > 16384 rows -> row groups
+                sel = set(rows_p)
+                lens = m_.sum(-1).tolist()
+                rows_f = [b for b in range(m_.shape[0]) if b not in sel]
+                rows_s = [b for b in rows_p if PRECISE_V2_ROW <= 0 or lens[b] < PRECISE_V2_ROW]
+                rows_l = [b for b in rows_p if not (PRECISE_V2_ROW <= 0 or lens[b] < PRECISE_V2_ROW)]
+                parts = []
+                for rows, on_twin in ((rows_f, False), (rows_s, True), (rows_l, True)):
+                    if not rows:
+                        parts.append(None)
+                    elif on_twin:
+                        with precise_env():
+                            parts.append(twin.prepare(sub_features(features, rows), task))
+                    else:  # no short-span row left: the plain fast path
+                        parts.append(self.prepare(sub_features(features, rows), task))
+                return SplitInputs(task, *parts, tuple(rows_f + rows_s + rows_l), cm_.clone())
+        if task != "image" and not self.is_precise_twin:  # fast rows only, > 16384 rows -> row groups (tt/batch_split.py)
             from models.demos.pplx_embed_v2_context.tt.batch_split import split_prepare
 
             if (bs := split_prepare(self, features, task)) is not None:
@@ -402,7 +418,7 @@ class PplxContextualModelTT(LightweightModule):
         elif bool((input_ids == self.image_token_id).any()):
             raise ValueError("image tokens in a text input")
         hp_down = False
-        if task != "image":
+        if task != "image":  # span length only (tt/precise.py needs_hp_down)
             from models.demos.pplx_embed_v2_context.tt.precise import needs_hp_down
 
             hp_down = needs_hp_down(spans, chunk_mask)
@@ -425,7 +441,8 @@ class PplxContextualModelTT(LightweightModule):
         """Rows of embeds [1, 1, N, H] replaced by image feature rows per the merge plan (exact copy)."""
         width = embeds.shape[-1]
         e = ttnn.to_layout(embeds, ttnn.ROW_MAJOR_LAYOUT)
-        # image rows in the text stream's dtype (concat needs one dtype)
+        #: image rows in the text stream's dtype (residual bf16 vs the vision output dtype: concat needs one
+        # dtype; 'All Tensors should have same dtypes' in tests/pcc/test_model.py::test_model_images,)
         img = image if image.dtype == embeds.dtype else ttnn.typecast(image, embeds.dtype)
         v = ttnn.to_layout(img, ttnn.ROW_MAJOR_LAYOUT)
         if img is not image:
@@ -467,7 +484,7 @@ class PplxContextualModelTT(LightweightModule):
         pin_tensors, _ = _walk_inputs(pin_inputs)
         tid = ttnn.begin_trace_capture(self.device, cq_id=0)
         try:
-            out = self._impl(pin_inputs, normalize, return_projected)
+            out = self._impl(pin_inputs, normalize, return_projected)  # split / twin routes trace too
         except Exception:
             ttnn.end_trace_capture(self.device, tid, cq_id=0)
             ttnn.release_trace(self.device, tid)
@@ -488,23 +505,27 @@ class PplxContextualModelTT(LightweightModule):
         host-side fields of ModelInputs) runs eagerly (compile + lazily created constants) and then captures a
         trace on persistent copies of its inputs; later calls with that signature copy their inputs into those
         buffers on device, replay the trace and return fresh copies of its outputs (nothing is reused across
-        calls: every replay recomputes everything from the copied inputs). Split, twin and row-group batches (see
-        prepare) run inside one trace of this model: fast rows, twin rows, row groups and the concats."""
-        # "fast" | "split" (fast rows + twin rows) | "twin" (all rows precise) | "bsplit" (fast row groups)
-        route = self._route(inputs)
-        if route in ("split", "twin") and not self.use_trace:
+        calls: every replay recomputes everything from the copied inputs)."""
+        route = self._route(inputs)  # "fast" | "split" (fast rows + twin rows) | "twin" (all rows precise)
+        if route in ("split", "twin") and not (self.use_trace and TWIN_TRACE):
             if route == "split":
                 return self._forward_split(inputs, normalize, return_projected)
             return self._run_twin(inputs, normalize, return_projected)
         if not self.use_trace or inputs.task == "image" or inputs.vision is not None:
-            return self._impl(inputs, normalize, return_projected)
+            return self._impl(inputs, normalize, return_projected)  # _impl (= _forward_impl for "fast")
         tensors, sig = _walk_inputs(inputs)
         key = (sig, normalize, return_projected)
-        # The route is part of the shape key, so capturing a split / twin trace releases every plain fast
+        # the route is part of the shape key, so capturing a split / twin trace releases every plain fast
         # trace (and vice versa): the twin's lazily allocated tensors (weights, per-shape constants) are created in the
         # eager first call of that signature and must not sit in a live trace's freed intermediates.
         shape_key = tuple(x for x in sig if len(x) > 2 and x[1] == "T") + ((("route", route),) if route != "fast" else ())
         tr = self._traces.get(key)
+        if tr is None and self._traces and os.environ.get("PPLX_TRACE_DEBUG") == "1":  # why a new key?
+            for k in self._traces:
+                diff = ([(repr(a)[:150], repr(b)[:150]) for a, b in zip(k[0], sig) if not (a is b or repr(a) == repr(b))]
+                        if len(k[0]) == len(sig) else [("len", len(k[0]), len(sig))])
+                print(f"[pplx-trace-debug] hash eq {hash(k[0]) == hash(sig)}", flush=True)
+                print(f"[pplx-trace-debug] route {route} new key vs old: {len(diff)} diffs: {repr(diff[:3])[:400]}", flush=True)
         if tr is None:
             out = self._impl(inputs, normalize, return_projected)
             if key not in self._untraceable:
@@ -528,7 +549,7 @@ class PplxContextualModelTT(LightweightModule):
         return outs if return_projected else outs[0]
 
     def _route(self, inputs) -> str:
-        if getattr(inputs, "is_batch_split", False):
+        if getattr(inputs, "is_batch_split", False):  # row groups of <= 16384 rows (tt/batch_split.py)
             return "bsplit"
         if isinstance(inputs, SplitInputs):
             return "split"
@@ -536,21 +557,30 @@ class PplxContextualModelTT(LightweightModule):
             return "twin"
         return "fast"
 
+    def _twin_impl(self, inputs, normalize: bool, return_projected: bool, v2: bool = False):
+        """The twin's forward body (no trace logic of its own), under the precise env; traceable inside our trace.
+        v2: the twin's GDN runs the v2 path (gdn_impl() is read per call) at the twin's precise GDN settings."""
+        from models.demos.pplx_embed_v2_context.tt.precise import precise_env
+
+        twin = self.precise_twin()
+        with precise_env({"PPLX_GDN_IMPL": "v2"} if v2 else None):
+            return twin._forward_impl(inputs, normalize, return_projected)
+
     def _impl(self, inputs, normalize: bool, return_projected: bool):
-        """Forward body of every route (what the trace captures)."""
+        """ forward body for every route (what the trace captures)."""
         route = self._route(inputs)
         if route == "fast":
             return self._forward_impl(inputs, normalize, return_projected)
         if route == "twin":
-            return self.precise_twin()._forward_impl(inputs, normalize, return_projected)
+            return self._twin_impl(inputs, normalize, return_projected)
         if route == "bsplit":
             from models.demos.pplx_embed_v2_context.tt.batch_split import forward_groups
 
             return forward_groups(self, inputs, normalize, return_projected)
         out = None
         for r, x in inputs.parts():
-            o = (self._impl(x, normalize, return_projected) if r == "fast"  # the fast part may be row groups
-                 else self.precise_twin()._forward_impl(x, normalize, return_projected))
+            o = (self._impl(x, normalize, return_projected) if r == "fast"  # _impl (fast part may be bsplit)
+                 else self._twin_impl(x, normalize, return_projected, v2=(r == "twinv2")))
             out = o if out is None else self._concat_outs(out, o, return_projected)
         return out
 
@@ -569,12 +599,14 @@ class PplxContextualModelTT(LightweightModule):
             ttnn.deallocate(y)
         return tuple(outs) if return_projected else outs[0]
 
-    def _run_twin(self, inputs, normalize: bool, return_projected: bool):
-        """The precise twin runs eagerly (used with traces off), and the first time it sees an input shape the
+    def _run_twin(self, inputs, normalize: bool, return_projected: bool, v2: bool = False):
+        """ the precise twin runs EAGERLY (no twin traces), and the first time it sees an input shape the
         fast model's traces are released first: the twin allocates persistent tensors lazily (weights on first use,
         per-shape constants), and a tensor allocated after a fast-model capture could sit in that trace's freed
         intermediates and be overwritten by its next replay (see _capture). Re-capturing the fast trace afterwards is
         safe: the twin's tensors then exist before the capture."""
+        from models.demos.pplx_embed_v2_context.tt.precise import precise_env
+
         twin = self.precise_twin()
         twin.use_trace = False
         _, sig = _walk_inputs(inputs)
@@ -583,13 +615,14 @@ class PplxContextualModelTT(LightweightModule):
         if shape_key not in seen:
             self.release_traces()
             seen.add(shape_key)
-        return twin(inputs, normalize=normalize, return_projected=return_projected)
+        with precise_env({"PPLX_GDN_IMPL": "v2"} if v2 else None):
+            return twin(inputs, normalize=normalize, return_projected=return_projected)
 
     def _forward_split(self, inputs: "SplitInputs", normalize: bool, return_projected: bool):
         out = None
         for r, x in inputs.parts():
             o = (self.forward(x, normalize=normalize, return_projected=return_projected) if r == "fast"
-                 else self._run_twin(x, normalize, return_projected))
+                 else self._run_twin(x, normalize, return_projected, v2=(r == "twinv2")))
             out = o if out is None else self._concat_outs(out, o, return_projected)
         return out
 
@@ -605,16 +638,21 @@ class PplxContextualModelTT(LightweightModule):
             h0 = self.merge_image_features(embeds, image, inputs.merge)
             ttnn.deallocate(embeds)
             ttnn.deallocate(image)
-        # text rows with k * arange positions take the precomputed-table rope (TextModel.with_rope)
+        # (iter 2): text rows with k * arange positions take the precomputed-table rope (TextModel.with_rope)
         self.text_model.build_arange_rope(self.rope)
         roped = self.text_model.with_rope(text, self.rope)
         cos, sin = roped.cos, roped.sin
-        # short-span batches: bf16 down copy and HiFi2 SDPA, baked into the trace (hp_down is in its key)
-        mlp.DOWN_HP[0] = attention.SDPA_HP[0] = bool(getattr(inputs, "hp_down", False))
+        from models.demos.pplx_embed_v2_context.tt import mlp as _mlp  # short-span bf16 down (per trace key)
+
+        from models.demos.pplx_embed_v2_context.tt import attention as _attn
+
+        _mlp.DOWN_HP[0] = bool(getattr(inputs, "hp_down", False))
+        _attn.SDPA_HP[0] = _mlp.DOWN_HP[0] and HP_SDPA  # short-span batches keep SDPA HiFi2
         try:
             hidden = self.text_model(roped, hidden_states=h0)
         finally:
-            mlp.DOWN_HP[0] = attention.SDPA_HP[0] = False
+            _mlp.DOWN_HP[0] = False
+            _attn.SDPA_HP[0] = False
         ttnn.deallocate(cos)
         ttnn.deallocate(sin)
         if h0 is not None:

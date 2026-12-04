@@ -75,9 +75,9 @@ void kernel_main() {
     constexpr uint32_t NV = get_compile_time_arg_val(6);          // receivers per head
     constexpr uint32_t CB_CREDIT = get_compile_time_arg_val(7);   // union-declared CB holding the credit words
     constexpr uint32_t CREDIT_OFF = get_compile_time_arg_val(8);  // byte offset of credit[0] in that CB
-    constexpr bool UNICAST = get_compile_time_arg_val(9) != 0;    // NV unicast writes instead of multicasts
+    constexpr bool UNICAST = get_compile_time_arg_val(9) != 0;    // A/B: NV unicast writes instead of multicasts
     constexpr bool POSTED =
-        get_compile_time_arg_val(10) != 0;  // (unicast only): posted data, ordered VALID, no barrier
+        get_compile_time_arg_val(10) != 0;  // A/B (unicast only): posted data, ordered VALID, no barrier
     // The protocol tag is the LAST compile-time arg: a trailing-arg drift against the factory fails here.
     static_assert(
         kernel_compile_time_args.size() == 12 && kernel_compile_time_args.back() == gdn_handoff::kHandoffTag,
@@ -87,6 +87,16 @@ void kernel_main() {
     static_assert(NV >= 1 && Vt % NV == 0, "NV receivers must tile the full V width");
     constexpr uint32_t Vtl = Vt / NV;  // per-receiver V-slice width (tiles)
     // The slot addressing assumes one tile size across the seven hand-off CBs (all fp32).
+#if defined(GDN_HO16)
+    // (PPLX_REC_HO16): v_beta stays fp32 (the srcA operand); the six srcB operands (T_inv, nkd, q_decay, intra,
+    // k_dec_t, dl) are bf16 -- every slot address uses the CB's own tile size.
+    static_assert(
+        get_dataformat(cb_vbeta) == DataFormat::Float32 && get_dataformat(cb_Tinv) == DataFormat::Float16_b &&
+            get_dataformat(cb_nkd) == DataFormat::Float16_b && get_dataformat(cb_qdecay) == DataFormat::Float16_b &&
+            get_dataformat(cb_intra) == DataFormat::Float16_b && get_dataformat(cb_kdec_t) == DataFormat::Float16_b &&
+            get_dataformat(cb_dl) == DataFormat::Float16_b,
+        "GDN_HO16: v_beta fp32, the other hand-off CBs bf16");
+#else
     static_assert(
         get_dataformat(cb_vbeta) == DataFormat::Float32 && get_dataformat(cb_Tinv) == DataFormat::Float32 &&
             get_dataformat(cb_nkd) == DataFormat::Float32 && get_dataformat(cb_qdecay) == DataFormat::Float32 &&
@@ -98,6 +108,7 @@ void kernel_main() {
             get_tile_size(cb_qdecay) == get_tile_size(cb_vbeta) && get_tile_size(cb_intra) == get_tile_size(cb_vbeta) &&
             get_tile_size(cb_kdec_t) == get_tile_size(cb_vbeta) && get_tile_size(cb_dl) == get_tile_size(cb_vbeta),
         "hand-off CBs must share one tile size");
+#endif
     // One VALID semaphore per slot, none colliding with the init semaphore, all within the program's cap.
     static_assert(
         NBUF >= 1 && SEM_VALID + NBUF <= gdn_handoff::kMaxSemaphores,
@@ -211,19 +222,19 @@ void kernel_main() {
     const uint32_t base_dl = CircularBuffer(cb_dl).get_read_ptr();
 
     MulticastEndpoint mcast_dst;
-    auto send_unicast = [&](uint32_t src_addr, uint32_t v, uint32_t n, uint32_t dst_addr) {
+    auto send_unicast = [&](uint32_t src_addr, uint32_t v, uint32_t n, uint32_t dst_addr, uint32_t tbx) {
         if constexpr (POSTED) {
             noc.async_write<NocOptions::POSTED>(
                 CoreLocalMem<uint32_t>(src_addr),
                 ucast_dst,
-                n * tb,
+                n * tbx,
                 {},
                 {.noc_x = rx[v], .noc_y = ry[v], .addr = dst_addr});
         } else {
             noc.async_write(
                 CoreLocalMem<uint32_t>(src_addr),
                 ucast_dst,
-                n * tb,
+                n * tbx,
                 {},
                 {.noc_x = rx[v], .noc_y = ry[v], .addr = dst_addr});
         }
@@ -233,14 +244,14 @@ void kernel_main() {
         const uint32_t addr = CircularBuffer(cb_id).get_read_ptr();
         if constexpr (UNICAST) {
             for (uint32_t v = 0; v < NV; v++) {
-                send_unicast(addr, v, n, dst_addr);
+                send_unicast(addr, v, n, dst_addr, get_tile_size(cb_id));
             }
             return;
         }
         noc.async_write_multicast(
             CoreLocalMem<uint32_t>(addr),
             mcast_dst,
-            n * tb,
+            n * get_tile_size(cb_id),
             NV,
             {},
             {.noc_x_start = mx0, .noc_y_start = my0, .noc_x_end = mx1, .noc_y_end = my1, .addr = dst_addr},
@@ -249,7 +260,7 @@ void kernel_main() {
     // One UNLINKED write of `n` tiles to a single receiver (1x1 rectangle: orientation-neutral).
     auto send_slice = [&](uint32_t src_addr, uint32_t v, uint32_t n, uint32_t dst_addr) {
         if constexpr (UNICAST) {
-            send_unicast(src_addr, v, n, dst_addr);
+            send_unicast(src_addr, v, n, dst_addr, tb);
             return;
         }
         noc.async_write_multicast(
@@ -291,12 +302,12 @@ void kernel_main() {
         {
             const uint32_t kslot = n % NBUF;
             ASSERT(CircularBuffer(cb_vbeta).get_read_ptr() == base_vbeta + kslot * cv * tb);
-            ASSERT(CircularBuffer(cb_Tinv).get_read_ptr() == base_Tinv + kslot * cc * tb);
-            ASSERT(CircularBuffer(cb_nkd).get_read_ptr() == base_kd + kslot * ck * tb);
-            ASSERT(CircularBuffer(cb_intra).get_read_ptr() == base_intra + kslot * cc * tb);
-            ASSERT(CircularBuffer(cb_qdecay).get_read_ptr() == base_qdecay + kslot * ck * tb);
-            ASSERT(CircularBuffer(cb_kdec_t).get_read_ptr() == base_kdec_t + kslot * kc * tb);
-            ASSERT(CircularBuffer(cb_dl).get_read_ptr() == base_dl + kslot * 1 * tb);
+            ASSERT(CircularBuffer(cb_Tinv).get_read_ptr() == base_Tinv + kslot * cc * get_tile_size(cb_Tinv));
+            ASSERT(CircularBuffer(cb_nkd).get_read_ptr() == base_kd + kslot * ck * get_tile_size(cb_nkd));
+            ASSERT(CircularBuffer(cb_intra).get_read_ptr() == base_intra + kslot * cc * get_tile_size(cb_intra));
+            ASSERT(CircularBuffer(cb_qdecay).get_read_ptr() == base_qdecay + kslot * ck * get_tile_size(cb_qdecay));
+            ASSERT(CircularBuffer(cb_kdec_t).get_read_ptr() == base_kdec_t + kslot * kc * get_tile_size(cb_kdec_t));
+            ASSERT(CircularBuffer(cb_dl).get_read_ptr() == base_dl + kslot * 1 * get_tile_size(cb_dl));
         }
 #endif
         const CoreLocalMem<volatile uint32_t> credit_word = credit + (h * NBUF + slot);
@@ -343,12 +354,16 @@ void kernel_main() {
                 }
             }
             // The six shared tensors, linked, into the rectangle.
-            send_shared(cb_Tinv, cc, base_Tinv + slot * cc * tb);
-            send_shared(cb_nkd, ck, base_kd + slot * ck * tb);
-            send_shared(cb_intra, cc, base_intra + slot * cc * tb);
-            send_shared(cb_qdecay, ck, base_qdecay + slot * ck * tb);
-            send_shared(cb_kdec_t, kc, base_kdec_t + slot * kc * tb);
-            send_shared(cb_dl, 1, base_dl + slot * 1 * tb);
+            send_shared(cb_Tinv, cc, base_Tinv + slot * cc * get_tile_size(cb_Tinv));
+#if !defined(GDN_DBG_SKIP_XFER)  // pplx TIMING PROBE ONLY (wrong numerics): skip 12 of the 19 hand-off tiles
+            send_shared(cb_nkd, ck, base_kd + slot * ck * get_tile_size(cb_nkd));
+#endif
+            send_shared(cb_intra, cc, base_intra + slot * cc * get_tile_size(cb_intra));
+#if !defined(GDN_DBG_SKIP_XFER)
+            send_shared(cb_qdecay, ck, base_qdecay + slot * ck * get_tile_size(cb_qdecay));
+            send_shared(cb_kdec_t, kc, base_kdec_t + slot * kc * get_tile_size(cb_kdec_t));
+#endif
+            send_shared(cb_dl, 1, base_dl + slot * 1 * get_tile_size(cb_dl));
 #ifdef GDN_HANDOFF_CHECKS
             // C8: the chunk index as the LAST data write of the item, into every receiver's canary word for this
             // slot; the receiver asserts it after VALID (a witness of data-before-flag, I4, and of the slot being

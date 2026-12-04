@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Fused QKV post-processing: per tile row (32 tokens):
+// Fused QKV post-processing (attn role, -PPLX), per tile row (32 tokens):
 //   q/k head h:  n = x * rsqrt(mean(x^2) + eps) * gamma        (zero-centered gamma = 1 + w, fp32, rows replicated)
 //                out[t] = n[t] * cos[t] + n[(t + Dt/2) % Dt] * sin_signed[t]     (t = tile of the head, 0..Dt-1)
 //   v head:      copy (re-packed in the v output format, e.g. bfp8)
@@ -31,6 +31,7 @@ void kernel_main() {
     constexpr uint32_t NKV = get_compile_time_arg_val(2);
     constexpr uint32_t inv_w = get_compile_time_arg_val(3);
     constexpr uint32_t eps = get_compile_time_arg_val(4);
+    constexpr uint32_t dbg = get_compile_time_arg_val(5);  // 0 normal; 1 out = y; 2 out = x * rstd; 3 out = x
     constexpr uint32_t blk = 4;  // fp32 DST half
     constexpr uint32_t half = Dt / 2;
     const uint32_t num_units = get_arg_val<uint32_t>(0);
@@ -134,13 +135,23 @@ void kernel_main() {
                 tile_regs_acquire();
                 reconfig_data_format(x_cb, rstd_cb);
                 mul_bcast_cols_init(x_cb, rstd_cb);
-                for (uint32_t d = 0; d < blk; ++d) {
-                    mul_tiles_bcast_cols(x_cb, rstd_cb, j0 + d, 0, d);
-                }
-                reconfig_data_format_srcb(g_cb);
-                mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(g_cb);
-                for (uint32_t d = 0; d < blk; ++d) {
-                    mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(g_cb, j0 + d, d);
+                if constexpr (dbg == 3) {
+                    reconfig_data_format_srca(x_cb);
+                    copy_init(x_cb);
+                    for (uint32_t d = 0; d < blk; ++d) {
+                        copy_tile(x_cb, j0 + d, d);
+                    }
+                } else {
+                    for (uint32_t d = 0; d < blk; ++d) {
+                        mul_tiles_bcast_cols(x_cb, rstd_cb, j0 + d, 0, d);
+                    }
+                    if constexpr (dbg != 2) {
+                        reconfig_data_format_srcb(g_cb);
+                        mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(g_cb);
+                        for (uint32_t d = 0; d < blk; ++d) {
+                            mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(g_cb, j0 + d, d);
+                        }
+                    }
                 }
                 tile_regs_commit();
                 tile_regs_wait();
@@ -159,6 +170,12 @@ void kernel_main() {
             for (uint32_t t0 = 0; t0 < Dt; t0 += 2) {
                 cb_o.reserve_back(2);
                 tile_regs_acquire();
+                if constexpr (dbg != 0) {
+                    reconfig_data_format_srca(y_cb);
+                    copy_init(y_cb);
+                    copy_tile(y_cb, t0, 0);
+                    copy_tile(y_cb, t0 + 1, 2);
+                } else {
                 reconfig_data_format(y_cb, cos_cb);
                 mul_init(y_cb, cos_cb);
                 for (uint32_t d = 0; d < 2; ++d) {
@@ -174,6 +191,7 @@ void kernel_main() {
                 add_binary_tile_init();
                 for (uint32_t d = 0; d < 2; ++d) {
                     add_binary_tile(2 * d, 2 * d + 1, 2 * d);
+                }
                 }
                 tile_regs_commit();
                 tile_regs_wait();

@@ -121,7 +121,9 @@ void kernel_main() {
             WAIT(cb_q, Ct * Kt);
             WAIT(cb_k, Ct * Kt);
             WAIT(cb_v, Ct * Vt);
+#if !defined(GDN_DECAY_PRE)
             WAIT(cb_g, Ct);
+#endif
             WAIT(cb_beta, Ct);
         }
 #endif

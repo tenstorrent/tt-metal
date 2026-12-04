@@ -12,6 +12,7 @@ Contract
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
 import torch
@@ -20,12 +21,13 @@ import ttnn
 from models.common.lazy_weight import LazyWeight
 from models.common.lightweightmodule import LightweightModule
 from models.demos.pplx_embed_v2_context.tt.config import PrecisionConfig
-from models.demos.pplx_embed_v2_context.tt.policy import pick
 from models.demos.pplx_embed_v2_context.tt.weights import norm_weight
 
 
-# add_forward fuses the residual add and the norm into one generic_op; the precise policy uses ttnn.add + ttnn.rms_norm.
-FUSED_ADD_NORM = pick(True, False)
+def _fused_dtypes(a, b) -> bool:
+    """The fused add+norm takes b in a's dtype, or (, decoder_layer.GDN_OUT_BF8) a bfp8 b on a bf16 a: the reader
+    and the add read b with its own tile size and CB format."""
+    return a.dtype == b.dtype or (a.dtype == ttnn.bfloat16 and b.dtype == ttnn.bfloat8_b)
 
 
 @dataclass
@@ -35,6 +37,11 @@ class RMSNormConfig:
     eps: float
     precision: PrecisionConfig
     gamma_src: torch.Tensor | None = None  # fp32 [dim] gamma (zero-centering folded) for the fused add+norm
+
+
+# dense: fused residual add + RMSNorm generic_op (tt/fused_norm.py) for add_forward. Traced, M=16384 bf16
+#: ttnn.add + ttnn.rms_norm 0.442 ms -> 0.367 ms.
+FUSED_ADD_NORM = os.environ.get("PPLX_FUSED_ADD_NORM", "1") == "1"  # 0: ttnn.add + ttnn.rms_norm (A/B)
 
 
 class RMSNorm(LightweightModule):
@@ -72,7 +79,7 @@ class RMSNorm(LightweightModule):
             self.weight = self.config.weight.get_device_weight()
 
     def forward(self, x: ttnn.Tensor, out_dtype: ttnn.DataType | None = None, memory_config=None) -> ttnn.Tensor:
-        # memory_config (default DRAM) lets the decoder place the normed activations in L1.
+        #: memory_config (default DRAM) lets the decoder place the normed activations in L1.
         self.load_device_weights()
         y = ttnn.rms_norm(
             x,
@@ -88,24 +95,37 @@ class RMSNorm(LightweightModule):
         return y
 
     def _gamma_rows(self):
-        """Per-core row-major gamma replicas for the fused add+norm reader, cached."""
+        """dense-5: per-core row-major gamma replicas for the fused add+norm reader (fused_norm.GAMMA_ROWS), cached."""
         from models.demos.pplx_embed_v2_context.tt import fused_norm
 
-        if self.config.gamma_src is None:
+        if not fused_norm.GAMMA_ROWS or self.config.gamma_src is None:
             return None
         if getattr(self, "_grows", None) is None:
             self._grows = fused_norm.make_gamma_rows(self.config.gamma_src, self.gamma_fused.device())
         return self._grows
 
+    def gamma_rows_for_prologue(self):
+        """dense-5: bf16 row-major per-core replicas [cores, dim] of the host-rounded prologue gamma (mm_row GROW0 8)."""
+        self.load_device_weights()
+        if getattr(self, "_grows_pro", None) is None:
+            dev = self.weight.device()
+            g = dev.compute_with_storage_grid_size()
+            src = self.config.gamma_src.float().bfloat16()
+            self._grows_pro = ttnn.from_torch(src.reshape(1, -1).expand(g.x * g.y, -1).contiguous(),
+                                              dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev,
+                                              memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        return self._grows_pro
+
     def gamma_for_prologue(self, dtype=ttnn.float32):
-        """gamma [1, 1, 32, dim] (fp32 or bf16) for row_matmul's add+norm prologue (cached)."""
+        """ gamma [1, 1, 32, dim] (fp32 or bf16) for row_matmul's add+norm prologue (cached)."""
         self.load_device_weights()
         cache = self.__dict__.setdefault("_gamma_pro", {})
         if dtype not in cache:
             from models.demos.pplx_embed_v2_context.tt import fused_norm
 
             if dtype == ttnn.bfloat16:
-                # host round-to-nearest (a device typecast of the fp32 gamma biases the prologue's rows by ~+0.3 %)
+                # host round-to-nearest (a device typecast of the fp32 gamma biased the prologue's rows by ~+0.3 %,
+                # a probe script)
                 src = self.config.gamma_src.float()
                 g = ttnn.from_torch(src.reshape(1, 1, 1, -1).expand(1, 1, 32, src.shape[-1]).contiguous().bfloat16(),
                                     dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.weight.device(),
@@ -121,8 +141,8 @@ class RMSNorm(LightweightModule):
 
     def add_forward(
         self, a: ttnn.Tensor, b: ttnn.Tensor, out_dtype: ttnn.DataType | None = None, y_inplace: bool = False,
-        y_memory_config=None, n_memory_config=None,  # n_memory_config: where n goes (default DRAM)
-        a_local: bool = False, y_local: bool = False,  # core-local residual (tt/fused_norm.py local_tensor)
+        y_memory_config=None, n_memory_config=None,  # iter 2 (minimal edit): where n goes (default DRAM)
+        a_local: bool = False, y_local: bool = False,  # dense-5: core-local residual (tt/fused_norm.py local_tensor)
     ):
         """(y, n) = (a + b, rms_norm(a + b)); y in a's dtype (into a's buffer when y_inplace, else in
         y_memory_config, default a's), n in out_dtype in DRAM. Fused generic_op when possible."""
@@ -134,7 +154,7 @@ class RMSNorm(LightweightModule):
         if a_local or y_local:
             from models.demos.pplx_embed_v2_context.tt import fused_norm
 
-            if self.gamma_fused is None or a.dtype != b.dtype:
+            if self.gamma_fused is None or not _fused_dtypes(a, b):
                 raise RuntimeError("core-local residual needs the fused add+norm")
             return fused_norm.add_rms_norm(
                 a, b, self.gamma_fused, eps=self.config.eps, norm_dtype=out_dtype or a.dtype,
@@ -143,7 +163,7 @@ class RMSNorm(LightweightModule):
             )
         if (
             self.gamma_fused is not None
-            and a.dtype == b.dtype
+            and _fused_dtypes(a, b)
             and a.layout == ttnn.TILE_LAYOUT
             and b.layout == ttnn.TILE_LAYOUT
             and tuple(a.padded_shape) == tuple(b.padded_shape)

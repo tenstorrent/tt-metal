@@ -5,14 +5,13 @@
 // Reader for [y = a + b,] n = rms_norm(y): each tile row of a (and b) in blocks of blk tiles, plus the
 // reduce scaler tile (1.0 in row 0 of each face; the 1/W scale is applied in DST).
 //
-// Adapted from models/experimental/chronos_forecast/ops/add_rms_norm: also reads the
+// Adapted from models/experimental/chronos_forecast/ops/add_rms_norm (dense role, -PPLX): also reads the
 // gamma row (Wt tiles, rows replicated) once.
 // Compile-time args: Wt, blk, fuse_add, rblk, TensorAccessorArgs(a), TensorAccessorArgs(b), TensorAccessorArgs(gamma),
 //                    gamma_row0 (fp32 gamma with equal rows: read row 0 only, replicate in L1),
-//                    a_local (a is a core-local residual: this core's rows live in its own L1 slice of the
-//                    L1-interleaved buffer, tile (local row i, col j) at a_addr + (i * Wt + j) * tile bytes),
-//                    gamma_in_writer (gamma is read by the writer kernel)
-// Runtime args: a_addr, b_addr, num_rows, start_row, gamma_addr, gamma_page
+//                    a_local (dense-5: a is a CORE-LOCAL residual: this core's rows live in its own L1 slice of the
+//                    L1-interleaved buffer, tile (local row i, col j) at a_addr + (i * Wt + j) * tile bytes)
+// Runtime args: a_addr, b_addr, num_rows, start_row, gamma_addr
 
 #include <stdint.h>
 
@@ -38,9 +37,12 @@ void kernel_main() {
     constexpr auto g_args = TensorAccessorArgs<b_args.next_compile_time_args_offset()>();
     constexpr bool gamma_row0 = get_compile_time_arg_val(g_args.next_compile_time_args_offset()) != 0;
     constexpr bool a_local = get_compile_time_arg_val(g_args.next_compile_time_args_offset() + 1) != 0;
-    // gamma_in_writer: gamma comes as row-major fp32 replicas [copies, W]; the writer kernel loads this core's
-    // replica (it is idle until compute's first y tiles), so the reader skips the gamma load.
-    constexpr bool gamma_in_writer = get_compile_time_arg_val(g_args.next_compile_time_args_offset() + 2) != 0;
+    // dense-5: gamma = row-major fp32 replicas [copies, W] (one 4*W-byte page per copy); this core reads page
+    // gamma_page (RTA 5) into the staging CB c_5 in ONE read, then scatters it into row 0 of faces 0 / 1 of each tile
+    // and replicates as in gamma_row0. (gamma_row0 had all cores read the same 64 B pieces of one [32, W] tensor:
+    // 11-39 us of a ~50 us op at 1 row/core, device profile.)
+    constexpr bool gamma_rows = get_compile_time_arg_val(g_args.next_compile_time_args_offset() + 2) == 1;
+    constexpr bool gamma_in_writer = get_compile_time_arg_val(g_args.next_compile_time_args_offset() + 2) == 2;
     constexpr uint32_t gamma_cb_id = tt::CBIndex::c_3;
 
     constexpr uint32_t a_cb_id = tt::CBIndex::c_0;
@@ -74,11 +76,40 @@ void kernel_main() {
     const auto g = TensorAccessor(g_args, gamma_addr);
     if constexpr (!gamma_in_writer) {
     cb_gamma.reserve_back(Wt);
-    if constexpr (gamma_row0) {
-        // gamma is [32, W] fp32 with all 32 rows equal. Reading all Wt full tiles on every core makes the op
-        // DRAM-bound at small row counts, so read only row 0 of faces 0 / 1 of each tile (2 x 64 B: the W values)
-        // and replicate it locally (L1 -> L1 NOC copies): rows [0, r) -> [r, 2r) within faces 0 / 1 for
-        // r = 1, 2, 4, 8, then faces 0 / 1 -> 2 / 3. The CB holds the same bytes as the full read.
+    if constexpr (gamma_rows) {
+        constexpr uint32_t ROW = 64;
+        constexpr uint32_t FACE = 1024;
+        const uint32_t gamma_page = get_arg_val<uint32_t>(5);
+        CircularBuffer cb_stage(tt::CBIndex::c_5);
+        const uint32_t stage = cb_stage.get_write_ptr();
+        const uint32_t gbase = cb_gamma.get_write_ptr();
+        noc_async_read(g.get_noc_addr(gamma_page), stage, Wt * 2 * ROW);
+        noc_async_read_barrier();
+        for (uint32_t j = 0; j < Wt; ++j) {
+            const uint32_t dst = gbase + j * g_tile_bytes;
+            noc_async_read(get_noc_addr(stage + j * 2 * ROW), dst, ROW);
+            noc_async_read(get_noc_addr(stage + j * 2 * ROW + ROW), dst + FACE, ROW);
+        }
+        noc_async_read_barrier();
+        for (uint32_t r = 1; r < 16; r <<= 1) {
+            for (uint32_t j = 0; j < Wt; ++j) {
+                const uint32_t t = gbase + j * g_tile_bytes;
+                noc_async_read(get_noc_addr(t), t + r * ROW, r * ROW);
+                noc_async_read(get_noc_addr(t + FACE), t + FACE + r * ROW, r * ROW);
+            }
+            noc_async_read_barrier();
+        }
+        for (uint32_t j = 0; j < Wt; ++j) {
+            const uint32_t t = gbase + j * g_tile_bytes;
+            noc_async_read(get_noc_addr(t), t + 2 * FACE, 2 * FACE);
+        }
+        noc_async_read_barrier();
+    } else if constexpr (gamma_row0) {
+        // gamma is [32, W] fp32 with all 32 rows equal. Every core reading all Wt full tiles from DRAM
+        // (128 KB per core at W=1024, ~15 MB per call over 120 cores) made this op DRAM-bound at small row counts.
+        // Read only row 0 of faces 0 / 1 of each tile (2 x 64 B: the W values) and replicate it locally (L1 -> L1
+        // NOC copies): rows [0, r) -> [r, 2r) within faces 0 / 1 for r = 1, 2, 4, 8, then faces 0 / 1 -> 2 / 3.
+        // Same bytes in the CB as the full read (bit-identical results).
         constexpr uint32_t ROW = 64;     // one fp32 face row: 16 x 4 B
         constexpr uint32_t FACE = 1024;  // one fp32 face: 16 x 16 x 4 B
         const uint32_t gbase = cb_gamma.get_write_ptr();
@@ -121,7 +152,7 @@ void kernel_main() {
             for (uint32_t d = 0; d < rblk; ++d) {
                 const uint32_t page = row * Wt + j0 + d;
                 if constexpr (a_local) {
-                    // own L1 (a NOC self-read: no mesh links), slot (row - start_row) * Wt + j
+                    // dense-5: own L1 (a NOC self-read: no mesh links), slot (row - start_row) * Wt + j
                     const uint32_t slot = (row - start_row) * Wt + j0 + d;
                     noc_async_read(
                         get_noc_addr(a_addr + slot * a_tile_bytes), cb_a.get_write_ptr() + d * a_tile_bytes, a_tile_bytes);

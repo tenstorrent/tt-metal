@@ -1,30 +1,41 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-// pplx GDN conv2, reader for a bfp8_b input (cb_act tiles are bfp8_b; units are (head block, row tile), three ranges). A bfp8_b tile is 64 B of shared exponents (face f row rr at byte f*16 + rr: one per 16-element face row)
-// followed by 4 faces x 256 B of mantissas (row rr at 64 + f*256 + rr*16). A row shift keeps every row's exponent, so
-// the shifted tile x[t - d] is exact:
-//   mantissas: per column tile and side (left faces 0/2, right 1/3) a strip M of 48 rows x 16 B: rows 13..15 = history
-//              (rows 29..31 of tile r - 1 or zeros), rows 16..47 = tile r. Shifted tile d, face f = side + 2h is strip
-//              rows (16 - d + 16h) .. +15: one 256 B, 16 B aligned local NoC copy.
-//   exponents: the same layout as 12 words E (bytes 12..15 = history word, 16..47 = tile r) built in software; the
-//              shifted face's 16 exponent bytes start at byte 16 - d + 16h (not 16 B aligned: NoC can't): 4 words each
-//              by funnel shifts.
+// pplx GDN conv2, reader. Work unit u = hb * R + r: head block hb (Dt = 4 column tiles = one 128-wide q, k or v head),
+// row tile r. A core owns three unit ranges (its slices of the q, k and v units, each head-block-major), so it walks down a head block
+// and carries the 3 history rows from unit to unit in L1.
+//
+// Per unit it pushes Dt * 4 tiles to cb_act: act[i * 4 + d] = x[t - d] for column tile i (rows t of tile r), d = 0..3.
+//   d = 0: the input tile itself (one whole-tile DRAM read into the xin ring, prefetched one unit ahead on the other
+//          NoC, then one local copy).
+//   d > 0: built from STRIPS. Per column tile and side (left / right 16 columns) a strip is 35 rows x 16 bf16 (32 B per
+//          row): rows 0..2 = history (rows 29..31 of tile r - 1, or zeros at a sequence start), rows 3..34 = tile r. A
+//          tile's face 0 / 2 = left rows 0-15 / 16-31, face 1 / 3 = right rows. So shifted tile d has face f at strip
+//          (f & 1) rows (3 - d) + (f >> 1) * 16 .. +15: one 512 B local NoC copy per face.
+// History at a unit whose predecessor is not the previous unit of this core (range start): faces 2-3 of x(r - 1) are
+// read from DRAM (1024 B, aligned) into a staging slot and rows 13..15 are copied from there.
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/dataflow_buffer.h"
 
+#ifndef CONV2_CREP
+#define CONV2_CREP 1  // copies of the 3 constant tiles to spread over (conv2.py CONV2_STAGGER)
+#endif
+
 void kernel_main() {
-    constexpr uint32_t R = get_compile_time_arg_val(0);
-    constexpr uint32_t Wt = get_compile_time_arg_val(1);
-    constexpr uint32_t mt = get_compile_time_arg_val(2);
-    constexpr auto x_args = TensorAccessorArgs<3>();
+    constexpr uint32_t R = get_compile_time_arg_val(0);   // row tiles in total
+    constexpr uint32_t Wt = get_compile_time_arg_val(1);  // input width in tiles (page pitch)
+    constexpr uint32_t c0 = get_compile_time_arg_val(2);  // first conv column tile of the input
+    constexpr uint32_t mt = get_compile_time_arg_val(3);  // row tiles per sequence (history resets at r % mt == 0)
+    constexpr uint32_t MODE = get_compile_time_arg_val(4);  // debug: bit0 skip the d>0 tap copies, bit1 skip strips
+    constexpr auto x_args = TensorAccessorArgs<5>();
     constexpr auto w_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto c_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
-    constexpr uint32_t Dt = 4, T = 4, TB = 2048, XB = 1088, EB = 64, FB = 256, RB = 16;
-    constexpr uint32_t MSTRIP = 48 * RB;  // 768
+    constexpr uint32_t Dt = 4, T = 4, TB = 2048, FB = 512, RB = 32;  // col tiles / unit, taps, tile/face/row bytes
+    constexpr uint32_t STRIP = 1152;                                  // 35 rows * 32 B = 1120, padded
     const uint32_t x_addr = get_arg_val<uint32_t>(0);
     const uint32_t w_addr = get_arg_val<uint32_t>(1);
     const uint32_t c_addr = get_arg_val<uint32_t>(2);
+    // three unit ranges (the core's slices of the q, k and v head blocks), walked as one sequence j = 0 .. u_count
     const uint32_t s0 = get_arg_val<uint32_t>(3), n0 = get_arg_val<uint32_t>(4);
     const uint32_t s1 = get_arg_val<uint32_t>(5), n1 = get_arg_val<uint32_t>(6);
     const uint32_t s2 = get_arg_val<uint32_t>(7), n2 = get_arg_val<uint32_t>(8);
@@ -32,58 +43,57 @@ void kernel_main() {
     auto unit_of = [&](uint32_t j) { return j < n0 ? s0 + j : (j < n0 + n1 ? s1 + (j - n0) : s2 + (j - n0 - n1)); };
     auto range_start = [&](uint32_t j) { return j == 0 || j == n0 || j == n0 + n1; };
     constexpr uint32_t cb_act = 0, cb_w = 1, cb_c = 2, cb_scr = 3;
-    const auto x_acc = TensorAccessor(x_args, x_addr, XB);
+    const auto x_acc = TensorAccessor(x_args, x_addr, TB);
     const auto w_acc = TensorAccessor(w_args, w_addr, TB);
     const auto c_acc = TensorAccessor(c_args, c_addr, TB);
     DataflowBuffer act(cb_act), wbuf(cb_w), cbuf(cb_c), scr(cb_scr);
-    const uint8_t noc = noc_index;
+    // One NoC, two transaction ids: the DRAM prefetch of the next unit (TRID_D) stays in flight while the local strip
+    // copies of this unit (TRID_L) are waited for.
+    const uint8_t noc_l = noc_index, noc_d = noc_index;
     constexpr uint32_t TRID_D = 1, TRID_L = 2;
 
-    // scratch: xin ring 2 x Dt tiles | mantissa strips 2 parities x Dt x 2 sides | exponent words (same) | staging
-    // 2 x Dt tiles (whole previous tile, range starts only) | zeros 64
+    // scratch layout (cb_scr is never pushed): xin ring 2 x Dt tiles | strips 2 parities x Dt x 2 sides | staging
+    // 2 x Dt x 1024 | zeros 128
     const uint32_t base = (scr.get_write_ptr() + 63) & ~63u;
     const uint32_t xin0 = base;
-    const uint32_t mstr0 = xin0 + 2 * Dt * XB;
-    const uint32_t estr0 = mstr0 + 2 * Dt * 2 * MSTRIP;
-    const uint32_t stage0 = estr0 + 2 * Dt * 2 * 48;
-    const uint32_t zeros = stage0 + 2 * Dt * XB;
+    const uint32_t strips0 = xin0 + 2 * Dt * TB;
+    const uint32_t stage0 = strips0 + 2 * Dt * 2 * STRIP;
+    const uint32_t zeros = stage0 + 2 * Dt * 1024;
     {
         volatile tt_l1_ptr uint32_t* z = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(zeros);
-        for (uint32_t i = 0; i < 16; i++) {
+        for (uint32_t i = 0; i < 32; i++) {
             z[i] = 0;
         }
     }
-    // The 256 B local face copies (strip fill: 16 per unit, shifted taps: 48 per unit) dominate the reader: they go
-    // through the stateful one-packet read (coordinates + size set once, then only src / dst per copy).
-    auto copy256 = [&](uint32_t src, uint32_t dst) { noc_async_read_one_packet_with_state(src, dst, 0, noc); };
-    auto set256 = [&]() { noc_async_read_one_packet_set_state(get_noc_addr(xin0, noc), FB, 0, noc); };
-    auto mstrip = [&](uint32_t p, uint32_t i, uint32_t side) { return mstr0 + ((p * Dt + i) * 2 + side) * MSTRIP; };
-    auto estrip = [&](uint32_t p, uint32_t i, uint32_t side) {
-        return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(estr0 + ((p * Dt + i) * 2 + side) * 48);
-    };
+    auto strip = [&](uint32_t p, uint32_t i, uint32_t side) { return strips0 + ((p * Dt + i) * 2 + side) * STRIP; };
 
+    // constants: c tiles (q: 128 = 1/scale^2, k: 1)
     cbuf.reserve_back(3);
     noc_async_read_set_trid(TRID_D);
     {
         const uint32_t dst = cbuf.get_write_ptr();
-        noc_async_read(c_acc.get_noc_addr(0, 0, noc), dst, TB, noc);
-        noc_async_read(c_acc.get_noc_addr(1, 0, noc), dst + TB, TB, noc);
-        noc_async_read(c_acc.get_noc_addr(2, 0, noc), dst + 2 * TB, TB, noc);  // identity
+        const uint32_t c0 = 3 * (((uint32_t)my_x[noc_d] * 5u + (uint32_t)my_y[noc_d]) % CONV2_CREP);  // own copy
+        noc_async_read(c_acc.get_noc_addr(c0 + 0, 0, noc_d), dst, TB, noc_d);
+        noc_async_read(c_acc.get_noc_addr(c0 + 1, 0, noc_d), dst + TB, TB, noc_d);
+        noc_async_read(c_acc.get_noc_addr(c0 + 2, 0, noc_d), dst + 2 * TB, TB, noc_d);  // I (GRAM)
         noc_async_read_barrier_with_trid(TRID_D);
     }
     cbuf.push_back(3);
 
+    // DRAM prefetch of unit u into ring slot s: the Dt input tiles, and (when its history must come from DRAM) faces
+    // 2-3 of the previous row tile into staging slot s.
     auto needs_dram_hist = [&](uint32_t u, bool first) { return first && (u % R) % mt != 0; };
     auto prefetch = [&](uint32_t u, uint32_t s, bool first) {
         const uint32_t hb = u / R, r = u % R;
-        const uint32_t col = hb * Dt;
+        const uint32_t col = c0 + hb * Dt;
         noc_async_read_set_trid(TRID_D);
         for (uint32_t i = 0; i < Dt; i++) {
-            noc_async_read(x_acc.get_noc_addr(r * Wt + col + i, 0, noc), xin0 + (s * Dt + i) * XB, XB, noc);
+            noc_async_read(x_acc.get_noc_addr(r * Wt + col + i, 0, noc_d), xin0 + (s * Dt + i) * TB, TB, noc_d);
         }
         if (needs_dram_hist(u, first)) {
             for (uint32_t i = 0; i < Dt; i++) {
-                noc_async_read(x_acc.get_noc_addr((r - 1) * Wt + col + i, 0, noc), stage0 + (s * Dt + i) * XB, XB, noc);
+                noc_async_read(
+                    x_acc.get_noc_addr((r - 1) * Wt + col + i, 2 * FB, noc_d), stage0 + (s * Dt + i) * 1024, 1024, noc_d);
             }
         }
     };
@@ -98,21 +108,23 @@ void kernel_main() {
         const uint32_t hb = u / R, r = u % R;
         const uint32_t s = j & 1;
         if (hb != loaded_hb) {
+            // diagonal tap tiles of this head block: w page (col tile) * 4 + d -> cb_w[d * Dt + i]
             wbuf.reserve_back(T * Dt);
             noc_async_read_set_trid(TRID_L);
             const uint32_t dst = wbuf.get_write_ptr();
             for (uint32_t i = 0; i < Dt; i++) {
                 for (uint32_t d = 0; d < T; d++) {
-                    noc_async_read(w_acc.get_noc_addr((hb * Dt + i) * T + d), dst + (d * Dt + i) * TB, TB, noc);
+                    noc_async_read(w_acc.get_noc_addr((hb * Dt + i) * T + d), dst + (d * Dt + i) * TB, TB, noc_l);
                 }
             }
             noc_async_read_barrier_with_trid(TRID_L);
             wbuf.push_back(T * Dt);
             loaded_hb = hb;
         }
-        noc_async_read_barrier_with_trid(TRID_D);
+        noc_async_read_barrier_with_trid(TRID_D);  // unit u's tiles (and staging) have landed
         if (j + 1 < u_count) {
             const uint32_t un = unit_of(j + 1);
+            // the next unit continues this one's strip iff same range, same head block (then it is the next row tile)
             prefetch(un, s ^ 1, range_start(j + 1) || (un / R) != hb);
         }
         const bool seq_start = (r % mt) == 0;
@@ -120,67 +132,44 @@ void kernel_main() {
         act.reserve_back(Dt * T);
         noc_async_read_set_trid(TRID_L);
         const uint32_t abase = act.get_write_ptr();
-        set256();
         for (uint32_t i = 0; i < Dt; i++) {
-            const uint32_t xin = xin0 + (s * Dt + i) * XB;
-            for (uint32_t side = 0; side < 2; side++) {
-                const uint32_t m = mstrip(parity, i, side);
-                copy256(xin + EB + side * FB, m + 16 * RB);        // rows 16..31
-                copy256(xin + EB + (2 + side) * FB, m + 32 * RB);  // rows 32..47
+            const uint32_t xin = xin0 + (s * Dt + i) * TB;
+            const uint32_t sl = strip(parity, i, 0), sr = strip(parity, i, 1);
+            // d = 0 tile
+            noc_async_read(get_noc_addr(xin, noc_l), abase + (i * T) * TB, TB, noc_l);
+            if constexpr (MODE & 2) {
+                continue;
             }
-        }
-        for (uint32_t i = 0; i < Dt; i++) {
-            const uint32_t xin = xin0 + (s * Dt + i) * XB;
-            noc_async_read(get_noc_addr(xin, noc), abase + (i * T) * XB, XB, noc);  // d = 0
-            const uint32_t st = stage0 + (s * Dt + i) * XB;
-            for (uint32_t side = 0; side < 2; side++) {
-                const uint32_t m = mstrip(parity, i, side);
-                const uint32_t hsrc = seq_start ? zeros
-                                      : from_dram ? st + EB + (2 + side) * FB + 13 * RB
-                                                  : mstrip(parity ^ 1, i, side) + 45 * RB;
-                noc_async_read(get_noc_addr(hsrc, noc), m + 13 * RB, 3 * RB, noc);  // history rows 13..15
+            // strip rows 3..34
+            noc_async_read(get_noc_addr(xin, noc_l), sl + 3 * RB, FB, noc_l);
+            noc_async_read(get_noc_addr(xin + 2 * FB, noc_l), sl + 19 * RB, FB, noc_l);
+            noc_async_read(get_noc_addr(xin + FB, noc_l), sr + 3 * RB, FB, noc_l);
+            noc_async_read(get_noc_addr(xin + 3 * FB, noc_l), sr + 19 * RB, FB, noc_l);
+            // strip rows 0..2 (history)
+            uint32_t hl, hr;
+            if (seq_start) {
+                hl = hr = zeros;
+            } else if (from_dram) {
+                const uint32_t st = stage0 + (s * Dt + i) * 1024;
+                hl = st + 13 * RB;       // face 2 rows 13..15
+                hr = st + FB + 13 * RB;  // face 3 rows 13..15
+            } else {
+                hl = strip(parity ^ 1, i, 0) + 32 * RB;
+                hr = strip(parity ^ 1, i, 1) + 32 * RB;
             }
-        }
-        // exponents in software while the copies fly (xin / staging landed at the TRID_D barrier). Only word 11 (rows
-        // 28..31 of the right half) is kept in L1: the next unit's history word.
-        for (uint32_t i = 0; i < Dt; i++) {
-            volatile tt_l1_ptr uint32_t* xe = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(xin0 + (s * Dt + i) * XB);
-            volatile tt_l1_ptr uint32_t* se = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stage0 + (s * Dt + i) * XB);
-            volatile tt_l1_ptr uint32_t* out0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(abase + (i * T) * XB);
-#pragma GCC unroll 2
-            for (uint32_t side = 0; side < 2; side++) {
-                volatile tt_l1_ptr uint32_t* E = estrip(parity, i, side);
-                const uint32_t e3 = seq_start ? 0u : (from_dram ? se[(2 + side) * 4 + 3] : estrip(parity ^ 1, i, side)[11]);
-                const uint32_t e4 = xe[side * 4], e5 = xe[side * 4 + 1], e6 = xe[side * 4 + 2], e7 = xe[side * 4 + 3];
-                const uint32_t e8 = xe[(2 + side) * 4], e9 = xe[(2 + side) * 4 + 1], e10 = xe[(2 + side) * 4 + 2],
-                               e11 = xe[(2 + side) * 4 + 3];
-                E[11] = e11;
-#pragma GCC unroll 3
-                for (uint32_t d = 1; d < T; d++) {
-                    volatile tt_l1_ptr uint32_t* out = out0 + d * (XB / 4);
-                    const uint32_t sh = (4 - d) * 8, sl = 32 - sh;  // byte offset 16 - d + 16h -> word 3 + 4h, shift 4 - d
-                    out[side * 4 + 0] = (e3 >> sh) | (e4 << sl);
-                    out[side * 4 + 1] = (e4 >> sh) | (e5 << sl);
-                    out[side * 4 + 2] = (e5 >> sh) | (e6 << sl);
-                    out[side * 4 + 3] = (e6 >> sh) | (e7 << sl);
-                    out[(2 + side) * 4 + 0] = (e7 >> sh) | (e8 << sl);
-                    out[(2 + side) * 4 + 1] = (e8 >> sh) | (e9 << sl);
-                    out[(2 + side) * 4 + 2] = (e9 >> sh) | (e10 << sl);
-                    out[(2 + side) * 4 + 3] = (e10 >> sh) | (e11 << sl);
-                }
-            }
+            noc_async_read(get_noc_addr(hl, noc_l), sl, 3 * RB, noc_l);
+            noc_async_read(get_noc_addr(hr, noc_l), sr, 3 * RB, noc_l);
         }
         noc_async_read_barrier_with_trid(TRID_L);
-        set256();
-        for (uint32_t i = 0; i < Dt; i++) {
-            for (uint32_t side = 0; side < 2; side++) {
-                const uint32_t m = mstrip(parity, i, side);
-                for (uint32_t d = 1; d < T; d++) {
-                    const uint32_t dst = abase + (i * T + d) * XB + EB;
-                    for (uint32_t h = 0; h < 2; h++) {
-                        copy256(m + (16 - d + 16 * h) * RB, dst + (side + 2 * h) * FB);
-                    }
-                }
+        for (uint32_t i = 0; i < ((MODE & 1) ? 0 : Dt); i++) {
+            const uint32_t sl = strip(parity, i, 0), sr = strip(parity, i, 1);
+            for (uint32_t d = 1; d < T; d++) {
+                const uint32_t dst = abase + (i * T + d) * TB;
+                const uint32_t o = (3 - d) * RB;
+                noc_async_read(get_noc_addr(sl + o, noc_l), dst, FB, noc_l);
+                noc_async_read(get_noc_addr(sr + o, noc_l), dst + FB, FB, noc_l);
+                noc_async_read(get_noc_addr(sl + o + 16 * RB, noc_l), dst + 2 * FB, FB, noc_l);
+                noc_async_read(get_noc_addr(sr + o + 16 * RB, noc_l), dst + 3 * FB, FB, noc_l);
             }
         }
         noc_async_read_barrier_with_trid(TRID_L);

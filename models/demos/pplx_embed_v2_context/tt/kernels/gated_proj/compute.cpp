@@ -2,10 +2,11 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// gated = attn * sigmoid(x @ w_gate) in one program compute. The matmul is the row-owning design (tt/kernels/mm_row/compute.cpp): per full-K weight panel (Kt x pw) and owned row one K-loop in
+// gated = attn * sigmoid(x @ w_gate) in one program (attn role, -PPLX), compute. The matmul is the matmul role's
+// row-owning design (tt/kernels/mm_row/compute.cpp): per full-K weight panel (Kt x pw) and owned row one K-loop in
 // DST (fp32). Then the panel's pw attn tiles are copied into DST slots pw..2pw-1 and the PACK thread runs
 // gate_mul_tile (SFPU, overlapping the math thread's next row, as mm_row's SwiGLU) and packs the pw gated tiles.
-// CTAs: Kt, pw, n_panels, MMF (matmul fidelity), ACCURATE, RMAX (attn CB cycles RMAX * pw pages), FO, Nt, Nt2, pw2. RTAs: nrows
+// CTAs: Kt, pw, n_panels, MMF (matmul fidelity), ACCURATE, RMAX (attn CB cycles RMAX * pw pages), DBG. RTAs: nrows
 
 #include <cstdint>
 
@@ -60,15 +61,20 @@ void kernel_main() {
     constexpr uint32_t n_panels = get_compile_time_arg_val(2);
     constexpr bool ACCURATE = get_compile_time_arg_val(4) != 0;
     constexpr uint32_t RMAX = get_compile_time_arg_val(5);
+    constexpr uint32_t DBG = get_compile_time_arg_val(6);  // probe only: 1 no matmul, 2 no attn copy / SFPU
     // FO = 1: o projection fused: gated tiles are packed (out of order) into the resident cb 3 (RMAX x Nt), then
     // y = gated @ w_o over Nt2 / pw2 panels of Kt2 (= Nt) x pw2 weight tiles, pw2 output tiles per row into cb 17.
-    constexpr uint32_t FO = get_compile_time_arg_val(6);
-    constexpr uint32_t Nt = get_compile_time_arg_val(7);
-    constexpr uint32_t Nt2 = get_compile_time_arg_val(8);
-    constexpr uint32_t pw2 = get_compile_time_arg_val(9);
+    constexpr uint32_t FO = get_compile_time_arg_val(7);
+    constexpr uint32_t Nt = get_compile_time_arg_val(8);
+    constexpr uint32_t Nt2 = get_compile_time_arg_val(9);
+    constexpr uint32_t pw2 = get_compile_time_arg_val(10);
     constexpr uint32_t g_cb = tt::CBIndex::c_3, o_cb = tt::CBIndex::c_17;
     constexpr uint32_t PT = Kt * pw;
     const uint32_t nrows = get_arg_val<uint32_t>(0);
+    // UNITS (FO = 0 only): the core owns (row, panel) units from (row 0, panel p_first) to (row nrows-1, p_last)
+    const uint32_t p_first = get_arg_val<uint32_t>(1);
+    const uint32_t p_last = get_arg_val<uint32_t>(2);
+    uint32_t x_waited = 0;
     constexpr uint32_t in0 = tt::CBIndex::c_0, in1 = tt::CBIndex::c_1, a_cb = tt::CBIndex::c_2, out = tt::CBIndex::c_16;
     CircularBuffer cb_x(in0);
     CircularBuffer cb_w(in1);
@@ -86,24 +92,31 @@ void kernel_main() {
         if (nrows > 0) {
             cb_a.wait_front(RMAX * pw);
         }
-        for (uint32_t r = 0; r < nrows; ++r) {
-            if (p == 0) {
-                cb_x.wait_front((r + 1) * Kt);  // x rows arrive one at a time; all resident after panel 0
+        const uint32_t rb = (nrows == 0 || p >= p_first) ? 0 : 1;
+        const uint32_t re = (nrows == 0 || p <= p_last) ? nrows : nrows - 1;
+        for (uint32_t r = rb; r < re; ++r) {
+            if (r + 1 > x_waited) {
+                x_waited = r + 1;
+                cb_x.wait_front(x_waited * Kt);  // x rows arrive one at a time; all resident after panel 0
             }
             reconfig_data_format(in1, in0);
             UNPACK((llk_unpack_AB_matmul_init(in0, in1, 0, pw, 1, Kt)));
             MATH((llk_math_matmul_init<MMF, MM_THROTTLE, true>(in0, in1, 0, pw, 1)));
             tile_regs_acquire();
-            UNPACK(({
-                for (uint32_t k = 0; k < Kt; k++) {
-                    llk_unpack_AB_matmul(in0, in1, r * Kt + k, k * pw, pw, 1, Kt);
+            if constexpr (!(DBG & 1)) {
+                UNPACK(({
+                    for (uint32_t k = 0; k < Kt; k++) {
+                        llk_unpack_AB_matmul(in0, in1, r * Kt + k, k * pw, pw, 1, Kt);
+                    }
+                }));
+                MATH((llk_math_matmul<MMF, MM_THROTTLE, true>(0, pw, 1, Kt)));
+            }
+            if constexpr (!(DBG & 2)) {
+                reconfig_data_format_srca(a_cb);
+                copy_init(a_cb);
+                for (uint32_t c = 0; c < pw; ++c) {
+                    copy_tile(a_cb, r * pw + c, pw + c);
                 }
-            }));
-            MATH((llk_math_matmul<MMF, MM_THROTTLE, true>(0, pw, 1, Kt)));
-            reconfig_data_format_srca(a_cb);
-            copy_init(a_cb);
-            for (uint32_t c = 0; c < pw; ++c) {
-                copy_tile(a_cb, r * pw + c, pw + c);
             }
             tile_regs_commit();
             if constexpr (!FO) {
@@ -112,8 +125,10 @@ void kernel_main() {
             PACK(TTI_SEMWAIT(
                 p_stall::STALL_TDMA | p_stall::STALL_CFG, semaphore::t6_sem(semaphore::MATH_PACK), p_stall::STALL_ON_ZERO));
             PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
-            for (uint32_t c = 0; c < pw; ++c) {
-                PACK((gate_mul_tile<ACCURATE>(c, pw + c, c)));
+            if constexpr (!(DBG & 2)) {
+                for (uint32_t c = 0; c < pw; ++c) {
+                    PACK((gate_mul_tile<ACCURATE>(c, pw + c, c)));
+                }
             }
             PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
             if constexpr (FO) {
@@ -148,12 +163,14 @@ void kernel_main() {
                 UNPACK((llk_unpack_AB_matmul_init(g_cb, in1, 0, pw2, 1, Nt)));
                 MATH((llk_math_matmul_init<MMF, MM_THROTTLE, true>(g_cb, in1, 0, pw2, 1)));
                 tile_regs_acquire();
-                UNPACK(({
-                    for (uint32_t k = 0; k < Nt; k++) {
-                        llk_unpack_AB_matmul(g_cb, in1, r * Nt + k, k * pw2, pw2, 1, Nt);
-                    }
-                }));
-                MATH((llk_math_matmul<MMF, MM_THROTTLE, true>(0, pw2, 1, Nt)));
+                if constexpr (!(DBG & 1)) {
+                    UNPACK(({
+                        for (uint32_t k = 0; k < Nt; k++) {
+                            llk_unpack_AB_matmul(g_cb, in1, r * Nt + k, k * pw2, pw2, 1, Nt);
+                        }
+                    }));
+                    MATH((llk_math_matmul<MMF, MM_THROTTLE, true>(0, pw2, 1, Nt)));
+                }
                 tile_regs_commit();
                 cb_o.reserve_back(pw2);
                 tile_regs_wait();

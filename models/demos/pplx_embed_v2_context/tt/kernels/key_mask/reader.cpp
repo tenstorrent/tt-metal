@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Reader of key_mask for unit u = b * St + j it reads key_bias tile (b, j) (fp32
+// Reader of key_mask (attn role, -PPLX): for unit u = b * St + j it reads key_bias tile (b, j) (fp32
 // [B, 1, 1, S] TILE: row 0 holds the bias) and builds a bf16 tile whose 32 rows all equal that row (faces 0/2
 // take face 0's row 0, faces 1/3 face 1's row 0; bf16 = upper half of the fp32 word: exact for 0 and -1e9).
 // Compile-time args: TensorAccessorArgs(key_bias)

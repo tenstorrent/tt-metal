@@ -17,6 +17,9 @@ void kernel_main() {
     constexpr auto g_args = TensorAccessorArgs<be_args.next_compile_time_args_offset()>();
     constexpr auto xm_args = TensorAccessorArgs<g_args.next_compile_time_args_offset()>();
     constexpr auto m_args = TensorAccessorArgs<xm_args.next_compile_time_args_offset()>();
+    // AB: the beta tile holds b in columns 16..31 (faces 1, 3): written face-swapped (0<->1, 2<->3) so beta's columns
+    // 0..15 get it (fp32 tile: 4 faces of 1 KB)
+    constexpr uint32_t AB = get_compile_time_arg_val(m_args.next_compile_time_args_offset());
     const uint32_t be_addr = get_arg_val<uint32_t>(0);
     const uint32_t g_addr = get_arg_val<uint32_t>(1);
     const uint32_t xm_addr = get_arg_val<uint32_t>(2);
@@ -30,21 +33,35 @@ void kernel_main() {
     const auto m_acc = TensorAccessor(m_args, m_addr);
     Noc noc;
     DataflowBuffer be(cb_be), g(cb_g), xm(cb_xm), ms(cb_ms);
+#if defined(GATES_DECAY)
+    // [decay, decay_exp, decayfac, dl] per row tile -> dec [N, 4 tile columns] fp32, page r * 4 + j
+    constexpr auto dec_args = TensorAccessorArgs<m_args.next_compile_time_args_offset() + 1>();
+    const auto dec_acc = TensorAccessor(dec_args, get_arg_val<uint32_t>(6));
+    DataflowBuffer dec(21);
+#endif
     if constexpr (INPLACE) {
         ms.reserve_back(1);  // private scratch for the mask tile (never pushed)
     }
     for (uint32_t i = 0; i < r_count; i++) {
         const uint32_t r = r_start + i;
         be.wait_front(1);
-        // the beta tile holds b in columns 16..31 (faces 1, 3): written face-swapped (0<->1, 2<->3) so beta's columns
-        // 0..15 get it (fp32 tile: 4 faces of 1 KB)
-        const uint32_t src = be.get_read_ptr();
-        constexpr uint32_t FB = 1024;
-        for (uint32_t f = 0; f < 4; f++) {
-            noc_async_write(src + (f ^ 1) * FB, be_acc.get_noc_addr(r, f * FB), FB);
+        if constexpr (AB) {
+            const uint32_t src = be.get_read_ptr();
+            constexpr uint32_t FB = 1024;
+            for (uint32_t f = 0; f < 4; f++) {
+                noc_async_write(src + (f ^ 1) * FB, be_acc.get_noc_addr(r, f * FB), FB);
+            }
+        } else {
+            noc.async_write(be, be_acc, be.get_entry_size(), {.offset_bytes = 0}, {.page_id = r});
         }
         g.wait_front(1);
         noc.async_write(g, g_acc, g.get_entry_size(), {.offset_bytes = 0}, {.page_id = r});
+#if defined(GATES_DECAY)
+        dec.wait_front(4);
+        for (uint32_t j = 0; j < 4; j++) {
+            noc.async_write(dec, dec_acc, dec.get_entry_size(), {.offset_bytes = j * dec.get_entry_size()}, {.page_id = r * 4 + j});
+        }
+#endif
         if constexpr (HAS_MASK) {
             bool write = true;
             if constexpr (INPLACE) {
@@ -71,6 +88,9 @@ void kernel_main() {
         noc.async_write_barrier();
         be.pop_front(1);
         g.pop_front(1);
+#if defined(GATES_DECAY)
+        dec.pop_front(4);
+#endif
         if constexpr (HAS_MASK) {
             xm.pop_front(Kt);
         }

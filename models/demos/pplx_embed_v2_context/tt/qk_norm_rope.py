@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Fused QKV post-processing for the gated attention one ttnn.generic_op:
+"""Fused QKV post-processing for the gated attention (attn role, -PPLX), one ttnn.generic_op:
 
     q, k, v = qk_norm_rope(qkv, cos, sin_signed, gamma_q, gamma_k, num_heads=8, num_kv_heads=2, eps=...)
 
@@ -73,6 +73,7 @@ def qk_norm_rope(
     q_dtype=ttnn.bfloat16,
     k_dtype=ttnn.bfloat16,
     v_dtype=ttnn.bfloat16,
+    dbg: int = 0,
     rows_per_batch: int | None = None,
     fidelity: str = "hifi4",
     split: str = "units",
@@ -99,8 +100,8 @@ def qk_norm_rope(
 
     q, k, v = alloc(num_heads, q_dtype), alloc(num_kv_heads, k_dtype), alloc(num_kv_heads, v_dtype)
 
-    # work = flat units u = row * HPR + head (HPR = nq + 2 nkv). "units": balanced over all cores (512 tile rows on
-    # 120 cores = 5 vs 4.27 rows per core with whole rows); "rows": whole tile rows per core.
+    # (attn): work = flat units u = row * HPR + head (HPR = nq + 2 nkv). "units": balanced over all cores
+    # (512 tile rows on 120 cores = 5 vs 4.27 rows per core before); "rows": whole tile rows per core ( split).
     hpr = num_heads + 2 * num_kv_heads
     if split == "units":
         cores, work = _split_rows(device, rt * hpr)
@@ -153,7 +154,7 @@ def qk_norm_rope(
         kernel_source=str(KERNEL_DIR / "compute.cpp"),
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
         core_ranges=cores,
-        compile_time_args=[dt, num_heads, num_kv_heads, _f32_bits(1.0 / d), _f32_bits(eps)],
+        compile_time_args=[dt, num_heads, num_kv_heads, _f32_bits(1.0 / d), _f32_bits(eps), dbg],
         runtime_args=[((c.x, c.y), [cnt, start]) for c, cnt, start in work],
         config=ttnn.ComputeConfigDescriptor(
             math_fidelity={"hifi4": ttnn.MathFidelity.HiFi4, "hifi2": ttnn.MathFidelity.HiFi2, "lofi": ttnn.MathFidelity.LoFi}[

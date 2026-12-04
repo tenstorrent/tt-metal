@@ -26,7 +26,7 @@ void kernel_main() {
     const uint32_t c_addr = get_arg_val<uint32_t>(3);
     const uint32_t wi_start = get_arg_val<uint32_t>(4);
     const uint32_t wi_count = get_arg_val<uint32_t>(5);
-    const uint32_t rep = get_arg_val<uint32_t>(6);  // this core's copy of w / 1/V
+    const uint32_t rep = get_arg_val<uint32_t>(6);  // GNORM_STAGGER: this core's copy of w / 1/V
 
     constexpr uint32_t cb_o = 0, cb_z = 1, cb_w = 2, cb_c = 3;
     const auto o_acc = TensorAccessor(o_args, o_addr);

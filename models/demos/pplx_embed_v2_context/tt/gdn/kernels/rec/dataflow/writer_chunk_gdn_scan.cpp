@@ -48,7 +48,12 @@ void kernel_main() {
             cbout.wait_front(cv);
         }
         DeviceZoneScopedN("ow_write");
-        const uint32_t row_base = (h * NC + c) * Ct * Vt_full;
+#if defined(GDN_ILV)
+        const uint32_t pc = (c % GDN_ILV) * (NC / GDN_ILV) + c / GDN_ILV;  // logical step -> physical chunk
+#else
+        const uint32_t pc = c;
+#endif
+        const uint32_t row_base = (h * NC + pc) * Ct * Vt_full;
         auto src = use<CircularBuffer::AddrSelector::READ_PTR>(cbout);
         for (uint32_t r = 0; r < Ct; r++) {
             const uint32_t dst = row_base + r * Vt_full + vb * Vt;

@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 //
-// Narrow-N matmul (tt/mm_nn.py), reader (RISCV_0, NOC_0). Core (cx, cy) owns output tile columns [n0, n0 + nc) (grid
-// column cx) and tile rows [r0, r0 + nr) (grid row cy). One RISC issuing tile-sized reads tops out at ~13 GB/s, so both
-// operands are read by several owners that multicast what they read:
+// Narrow-N matmul (, tt/mm_nn.py), reader (RISCV_0, NOC_0). Core (cx, cy) owns output tile columns
+// [n0, n0 + nc) (grid column cx) and tile rows [r0, r0 + nr) (grid row cy). One tile-sized-read RISC tops out at
+// ~13 GB/s, so both operands are read by several owners that multicast what they read:
 //
 // Weights: W[:, n0:n0+nc] (Kt x nc tiles) stay RESIDENT in c_1. K-block j (kb x nc tiles) is owned by column core
 // (cx, j % SW): it reads the block (prefetching its next owned block while this one is multicast) and multicasts it
@@ -14,9 +14,10 @@
 // it along the grid row. Credits: each other row core adds 1 to the owner's semaphore 1 once the chunk's slot is free
 // (reserved); the owner waits for (nrowc - 1) * (k + 1), k = c / S (exact: a core can only credit the owner's next
 // chunk c + S after it received c). Data valid: owner s's chunk count (semaphore 2 + SW + s).
-// No row passes and no slot ring for the weights.
-// CTAs: Kt, Nt, kb, ncol (gy), nrowc (gx), S, SW, TensorAccessorArgs(x), (w)
-// RTAs: x_addr, w_addr, r0, nr, n0, nc, wme (weight-owner index or SW), wmc_x0, wmc_y0, wmc_x1, wmc_y1,
+// No row passes and no slot ring for the weights ( mm_col with pw = 1 and > 1 row pass hung).
+// CTAs: Kt, Nt, kb, ncol (gy), nrowc (gx), DBG (probe: bit0 skip x DRAM reads, bit1 skip x multicast data), S, SW,
+//       TensorAccessorArgs(x), (w)
+// RTAs: x_addr, w_addr, r0, nr, n0, nc, wme (weight-owner index or SW), wmc_x0, wmc_y0, wmc_x1, wmc_y1, -, -,
 //       xme (x-owner index or S), xmc_x0, xmc_y0, xmc_x1, xmc_y1, then S x (x owner x, y), then SW x (w owner x, y)
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
@@ -35,23 +36,25 @@ void kernel_main() {
     const uint32_t wmc_y0 = get_arg_val<uint32_t>(8);
     const uint32_t wmc_x1 = get_arg_val<uint32_t>(9);
     const uint32_t wmc_y1 = get_arg_val<uint32_t>(10);
-    const uint32_t xme = get_arg_val<uint32_t>(11);
-    const uint32_t xmc_x0 = get_arg_val<uint32_t>(12);
-    const uint32_t xmc_y0 = get_arg_val<uint32_t>(13);
-    const uint32_t xmc_x1 = get_arg_val<uint32_t>(14);
-    const uint32_t xmc_y1 = get_arg_val<uint32_t>(15);
+    const uint32_t xme = get_arg_val<uint32_t>(13);
+    const uint32_t xmc_x0 = get_arg_val<uint32_t>(14);
+    const uint32_t xmc_y0 = get_arg_val<uint32_t>(15);
+    const uint32_t xmc_x1 = get_arg_val<uint32_t>(16);
+    const uint32_t xmc_y1 = get_arg_val<uint32_t>(17);
     constexpr uint32_t Kt = get_compile_time_arg_val(0);
     constexpr uint32_t Nt = get_compile_time_arg_val(1);
     constexpr uint32_t kb = get_compile_time_arg_val(2);
     constexpr uint32_t ncol = get_compile_time_arg_val(3);
     constexpr uint32_t nrowc = get_compile_time_arg_val(4);
-    constexpr uint32_t S = get_compile_time_arg_val(5);
-    constexpr uint32_t SW = get_compile_time_arg_val(6);
-    constexpr auto x_args = TensorAccessorArgs<7>();
+    constexpr uint32_t DBG = get_compile_time_arg_val(5);
+    constexpr uint32_t S = get_compile_time_arg_val(6);
+    constexpr uint32_t SW = get_compile_time_arg_val(7);
+    constexpr uint32_t RT = get_compile_time_arg_val(8);  // 2: chunks ordered by row pair (row 2p, 2p+1 per K-block)
+    constexpr auto x_args = TensorAccessorArgs<9>();
     constexpr auto w_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr uint32_t nk = Kt / kb;
-    constexpr uint32_t XA = 16;          // first x-owner coordinate RTA
-    constexpr uint32_t WA = 16 + 2 * S;  // first w-owner coordinate RTA
+    constexpr uint32_t XA = 18;           // first x-owner coordinate RTA
+    constexpr uint32_t WA = 18 + 2 * S;  // first w-owner coordinate RTA
     if (nr == 0 || nc == 0) {
         return;  // host guarantees nr > 0 and nc > 0 on every core (each core is counted by its owners)
     }
@@ -83,9 +86,23 @@ void kernel_main() {
             }
         }
     };
+    const uint32_t npair = RT == 2 ? nr / 2 : 0;
+    // chunk index -> (row, K-block): RT 2 pairs first (pair p: (2p, 0), (2p+1, 0), (2p, 1), ...), then the odd row
+    auto rowof = [&](uint32_t cc, uint32_t& jj) -> uint32_t {
+        if (cc < npair * 2 * nk) {
+            const uint32_t p = cc / (2 * nk), rem = cc - p * 2 * nk;
+            jj = rem >> 1;
+            return 2 * p + (rem & 1);
+        }
+        const uint32_t t = cc - npair * 2 * nk;
+        const uint32_t rr = npair * 2 + t / nk;
+        jj = t - (rr - npair * 2) * nk;
+        return rr;
+    };
     auto issue_x = [&](uint32_t cc, uint32_t dst) {
-        const uint32_t rr = cc / nk, jj = cc - rr * nk;
-        for (uint32_t k = 0; k < kb; ++k) {
+        uint32_t jj;
+        const uint32_t rr = rowof(cc, jj);
+        for (uint32_t k = 0; k < ((DBG & 1) ? 0 : kb); ++k) {
             noc_async_read(xa.get_noc_addr((r0 + rr) * Kt + jj * kb + k), dst + k * xb, xb);
         }
     };
@@ -109,10 +126,11 @@ void kernel_main() {
         issue_x(xme, cb_x.get_write_ptr() + xme * kb * xb);
     }
 
-    uint32_t c = 0;
-    for (uint32_t r = 0; r < nr; ++r) {
-        for (uint32_t j = 0; j < nk; ++j) {
-            if (r == 0) {  // weight block j
+    for (uint32_t c = 0; c < total; ++c) {
+        uint32_t j;
+        const uint32_t r = rowof(c, j);
+        {
+            if (r == 0) {  // weight block j (row 0's chunks come in K-block order)
                 const uint32_t ow = j % SW;
                 if (ow == wme) {
                     noc_async_read_barrier();  // block j (and any prefetched x) landed
@@ -155,8 +173,10 @@ void kernel_main() {
                 }
                 if constexpr (nrowc > 1) {
                     noc_semaphore_wait_min(xfree, (nrowc - 1) * (k + 1));
-                    noc_async_write_multicast(xp, get_noc_multicast_addr(xmc_x0, xmc_y0, xmc_x1, xmc_y1, xp), kb * xb,
-                                              nrowc - 1, true);
+                    if constexpr (!(DBG & 2)) {
+                        noc_async_write_multicast(xp, get_noc_multicast_addr(xmc_x0, xmc_y0, xmc_x1, xmc_y1, xp),
+                                                  kb * xb, nrowc - 1, true);
+                    }
                     *xcnt = k + 1;
                     noc_semaphore_set_multicast(
                         xcnt_addr, get_noc_multicast_addr(xmc_x0, xmc_y0, xmc_x1, xmc_y1, xcnt_addr), nrowc - 1);
@@ -171,7 +191,6 @@ void kernel_main() {
                                        k + 1);
             }
             cb_x.push_back(kb);
-            ++c;
         }
     }
     noc_async_write_barrier();

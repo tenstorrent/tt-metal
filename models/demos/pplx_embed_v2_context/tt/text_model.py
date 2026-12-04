@@ -16,13 +16,14 @@ Host boundary (`prepare_inputs`, `to_torch`) vs device forward (`forward`):
       token_chunk (default PrecisionConfig.token_chunk = 16384): GDN recurrence step / MLP row block
       for long sequences; exact (state and conv history carried), bounds DRAM to the chunk.
       attention_mask must be right-padded (1...1 0...0 per row), as the tokenizer produces.
-  forward(inputs) -> [1, 1, B*S_pad, hidden] TILE, residual dtype (bfloat16). Every op runs on device;
+  forward(inputs) -> [1, 1, B*S_pad, hidden] TILE, residual dtype (float32). Every op runs on device;
       RoPE cos/sin are gathered on device from position_ids.
   to_torch(out, inputs) -> torch [B, L, hidden] float32 (rows past each sequence's length are padding).
 """
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, replace
 
 import torch
@@ -33,7 +34,6 @@ from models.demos.pplx_embed_v2_context.tt.config import TILE, PrecisionConfig, 
 from models.demos.pplx_embed_v2_context.tt import decoder_layer as _dl
 from models.demos.pplx_embed_v2_context.tt.decoder_layer import DecoderLayer
 from models.demos.pplx_embed_v2_context.tt.embedding import Embedding
-from models.demos.pplx_embed_v2_context.tt.policy import pick
 from models.demos.pplx_embed_v2_context.tt.rms_norm import RMSNorm
 from models.demos.pplx_embed_v2_context.tt.rope import RotaryEmbedding
 from models.demos.pplx_embed_v2_context.tt.weights import require, substate
@@ -59,12 +59,11 @@ class TextInputs:
     # [B, 1, 1, S_pad] fp32 TILE: 0 on valid keys, -1e9 on each row's key padding (matmul attention);
     # None when no row is padded.
     key_bias: ttnn.Tensor | None = None
-    # [B, 1, S, S] key-padding mask (or the bias-channel key tiles) for the batched attention core, built once per
-    # forward by TextModel.forward (from key_bias, on device) and shared by the attention layers; None = layers
-    # build it.
+    # attn: [B, 1, S, S] key-padding mask for the batched attention core, built once per forward by
+    # TextModel.forward (from key_bias, on device) and shared by the attention layers; None = layers build it.
     attn_key_mask: ttnn.Tensor | None = None
-    # k > 0 when every row's valid table rows are k * arange(len) (one mRoPE axis): cos/sin are then a slice of a
-    # per-model wide table repeated per row (TextModel.with_rope) instead of gather + widen per forward.
+    # (iter 2): k > 0 when every row's valid table rows are k * arange(len) (one mRoPE axis): cos/sin are then
+    # a slice of a per-model wide table repeated per row (TextModel.with_rope) instead of gather + widen per forward.
     pos_step: int = 0
 
     def deallocate(self) -> None:
@@ -104,28 +103,35 @@ def window_boundaries(seq_lens, s_pad: int) -> list[int]:
     return cu
 
 
-# S_pad alignment for the batched (key-mask) SDPA core, which needs S_pad % 128 (<= 512) or % 256 (<= 2048) and
-# B * S_pad <= 16384 (attention.py _auto_chunks); other S_pad take the windowed core (~1.2 ms/layer slower at
-# 8x2048). Rows are aligned when the extra rows cost less than the windowed core does: maximum extra-row fraction
-# per S_pad range (S_pad <= 512, <= 1024, <= 2048).
-SPAD_ALIGN_MAX_GROW = (0.04, 0.07, 0.09)
+# (iter 2): S_pad alignment for the batched (key-mask) SDPA core, which needs S_pad % 128 (<= 512) or
+# % 256 (<= 2048) and B * S_pad <= 16384 (attention.py _auto_chunks); other S_pad take the windowed core
+# (+~1.2 ms/layer at 8x2048). PPLX_SPAD_ALIGN: "0" = round_up(L, 32) only; "force" = align whenever the batched
+# core then fits; "auto" = align when the extra rows cost less than the windowed core does (see spad_for).
+SPAD_ALIGN = os.environ.get("PPLX_SPAD_ALIGN", "auto")
+# auto: max extra-row fraction per S_pad range. Measured aligned/unaligned forward time (lead_spad.py,,
+# /): 2016->2048 0.910, 1984->2048 (+3.2 % rows) 0.895, 1888->2048 (+8.5 %) 0.993,
+# 1824->2048 (+12.3 %) 1.011 | 992->1024 0.950, 960->1024 (+6.7 %) 0.831, 928->1024 (+10 %) 1.064 | 480->512 (+6.7 %) 1.019
+SPAD_ALIGN_MAX_GROW = tuple(
+    float(x) for x in os.environ.get("PPLX_SPAD_ALIGN_MAX_GROW", "0.04,0.07,0.09").split(",")
+)  # (S_pad <= 512, <= 1024, <= 2048)
 
-# Rows up to this many positions take the precomputed-table rope.
-ROPE_ARANGE_MAX = 8192
-# Dtype of the fused add+norm output that feeds every token mixer (block float: the mixers' projections read it
-# more than once).
-MIXER_X_DTYPE = pick(ttnn.bfloat8_b, ttnn.bfloat16)
+
+ATTN_X_BF8 = os.environ.get("PPLX_ATTN_X_DTYPE", "bf8") == "bf8"
+GDN_X_BF8 = os.environ.get("PPLX_GDN_X_DTYPE", "bf8")  # gdn-pre bf8 (default) | bf8l4 | bf16 (revert); same-die 32x512 55.004 -> 54.690 ms
+# rows up to this many positions take the precomputed-table rope (PPLX_ROPE_ARANGE=0 disables; 0 positions = off)
+ROPE_ARANGE_MAX = int(os.environ.get("PPLX_ROPE_ARANGE", "8192"))
+EMBED_L1 = os.environ.get("PPLX_EMBED_L1", "1") == "1"
 
 
 def spad_for(batch: int, seq_len: int, pad_multiple: int = TILE) -> int:
     s = round_up(seq_len, pad_multiple)
-    if batch <= 1 or s > 2048:
+    if SPAD_ALIGN == "0" or batch <= 1 or s > 2048:
         return s
     s2 = round_up(s, 128 if s <= 512 else 256)
     if s2 == s or batch * s2 > 16384:
         return s
     grow = SPAD_ALIGN_MAX_GROW[0 if s <= 512 else (1 if s <= 1024 else 2)]
-    if (s2 - s) / s <= grow:
+    if SPAD_ALIGN == "force" or (s2 - s) / s <= grow:
         return s2
     return s
 
@@ -160,7 +166,7 @@ def build_text_inputs(
     pos[:, :, :seq_len] = position_ids.to(torch.int32)
     for b, ln in enumerate(lens):
         pos[:, b, ln:] = 0
-    # When the three mRoPE axes are identical (all text) only one axis row is uploaded ([1, N]); the
+    #: when the three mRoPE axes are identical (all text) only one axis row is uploaded ([1, N]); the
     # RotaryEmbedding then gathers once instead of three gathers + per-channel axis select + sum (same values:
     # every channel reads the same position). Images (differing axes) keep [3, N].
     axes = 1 if bool((pos[0] == pos[1]).all() and (pos[0] == pos[2]).all()) else 3
@@ -183,8 +189,9 @@ def build_text_inputs(
 
     mask_dev = None
     # HF apply_mask_to_padding_states masks when some row is shorter than seq_len; our packed layout also pads every
-    # row from seq_len up to s_pad, so the mask is needed whenever any row is shorter than s_pad (otherwise the
-    # packed GDN conv carries the padded rows into the next row's history).
+    # row from seq_len up to s_pad, so the mask is needed whenever any row is shorter than s_pad ( fix:
+    # equal-length rows, e.g. 4x128 at 121 tokens, left rows [121, 128) unmasked and the packed GDN conv carried them
+    # into the next row's history: gate FAIL proj min 0.917, lead_long.py).
     if batch > 1 and any(ln < s_pad for ln in lens):
         m = torch.zeros(batch, s_pad)
         for b, ln in enumerate(lens):
@@ -235,7 +242,7 @@ class TextModel(LightweightModule):
         self.norm = norm
         self.precision = precision
         self.device = device
-        self._arange_tabs = {}  # (id(rope), k) -> (cos, sin) tables, see build_arange_rope
+        self._arange_tabs = {}  #: (id(rope), k) -> (cos, sin) tables, see build_arange_rope
         self._arange_none = set()
 
     @classmethod
@@ -307,7 +314,7 @@ class TextModel(LightweightModule):
     def with_rope(self, inputs: TextInputs, rope=None) -> TextInputs:
         """Return inputs with cos/sin gathered on device from position_ids (needed by attention layers); rope = the
         RotaryEmbedding to use (default self.rope; the full model passes its half-step rope).
-        When inputs.pos_step = k > 0 (every row's valid positions index table rows k * arange),
+         (iter 2): when inputs.pos_step = k > 0 (every row's valid positions index table rows k * arange),
         cos/sin are the first S_pad rows of a per-rope table (rope applied once to k * arange(M)) repeated per row:
         same values on every valid row (padded rows differ; they are masked everywhere)."""
         if inputs.cos is not None:
@@ -319,7 +326,8 @@ class TextModel(LightweightModule):
             d = tab[0].shape[-1]
             out = []
             for t in tab:
-                # the table is persistent: never hand it out or free it (a full-length slice can return t itself)
+                # the table is persistent: never hand it out or free it (a full-length slice can return t itself:
+                # 1x8192 crashed with 'Input Tensor is not allocated' on the next call,)
                 full = inputs.s_pad == t.shape[-2]
                 head = t if full else ttnn.slice(t, (0, 0, 0, 0), (1, 1, inputs.s_pad, d))
                 if inputs.batch_size > 1:
@@ -350,6 +358,20 @@ class TextModel(LightweightModule):
             self._arange_tabs[(id(rope), k)] = rope(idx_dev)
             ttnn.deallocate(idx_dev)
 
+    def _mixer_x_dtype(self, layer_idx: int):
+        """dtype of the fused add+norm output that feeds layer layer_idx's token mixer. (iter 2): attention
+        layers take it in bfp8 (PPLX_ATTN_X_DTYPE=bf8, default; their q/k/v + gate projections read it twice); GDN
+        layers keep bf16 (their ba+gates generic_op reads bf16)."""
+        if ATTN_X_BF8 and self.layers[layer_idx].layer_type != "linear_attention":
+            return ttnn.bfloat8_b
+        # gdn-pre (minimal edit,: GDN layers' mixer input in bfp8 (the gates kernel reads
+        # bfp8 now): PPLX_GDN_X_DTYPE=bf8 (all fused-norm GDN layers) | bf8l4 (layers >= 4) | bf16
+        if self.layers[layer_idx].layer_type == "linear_attention" and (
+            GDN_X_BF8 == "bf8" or (GDN_X_BF8 == "bf8l4" and layer_idx >= 4)
+        ):
+            return ttnn.bfloat8_b
+        return self.precision.activation_dtype
+
     def forward(self, inputs: TextInputs, hidden_states: ttnn.Tensor | None = None) -> ttnn.Tensor:
         """inputs from prepare_inputs. hidden_states: optional [1, 1, N, hidden] input embeddings
         (residual dtype) replacing the token embedding (for the later multimodal merge)."""
@@ -357,7 +379,8 @@ class TextModel(LightweightModule):
         p = self.precision
         self.build_arange_rope()
         call = self.with_rope(inputs)
-        # one key-padding mask per forward for all attention layers (built on device from key_bias; freed below)
+        # attn (minimal edit): one key-padding mask per forward for all attention layers (built on device
+        # from key_bias inside the forward; freed below)
         own_mask = None
         if call.attn_key_mask is None:
             mixer = next((l.mixer for l in self.layers if hasattr(l.mixer, "shared_key_mask")), None)
@@ -367,13 +390,17 @@ class TextModel(LightweightModule):
         if hidden_states is not None:
             h = hidden_states
         else:
-            # the token embedding writes straight into the L1 residual stream when layer 0 would keep it there
-            # (saves its DRAM write and the reads of layer 0's input norm and first residual add)
-            mc = self.layers[0].residual_memory_config_for(call.batch_size * call.s_pad, call.s_pad, self.device)
+            # (iter 2): the token embedding writes straight into the L1 residual stream when layer 0 would
+            # keep it there (saves its DRAM write and the reads of layer 0's input norm and first residual add)
+            mc = (
+                self.layers[0].residual_memory_config_for(call.batch_size * call.s_pad, call.s_pad, self.device)
+                if EMBED_L1
+                else None
+            )
             h = self.embedding(call.input_ids, out_dtype=p.residual_dtype, memory_config=mc)
-        # each layer's last residual add is fused with the next layer's input_norm (or the final norm)
+        # dense: each layer's last residual add is fused with the next layer's input_norm (or the final norm)
         # when the layer runs its fused add+norm path (decoder_layer next_norm / x; tt/fused_norm.py).
-        # Core-local residual between the fused add+norm programs (decoder_layer RESID_LOCAL) when the whole
+        # dense-5: core-local residual between the fused add+norm programs (decoder_layer RESID_LOCAL) when the whole
         # forward runs that chain: no external embeddings, residual in L1, one row block, rows <= RESID_LOCAL_MAX_M
         # (below every row_matmul prologue threshold: those read the residual in its interleaved layout).
         rows = h.shape[-2] if len(h.shape) >= 2 else 0
@@ -395,7 +422,7 @@ class TextModel(LightweightModule):
                 free_input=(i > 0 or hidden_states is None),
                 x=x,
                 next_norm=self.norm if last else self.layers[i + 1].input_norm,
-                next_dtype=None if last else MIXER_X_DTYPE,
+                next_dtype=None if last else self._mixer_x_dtype(i + 1),
             )
             h, x = res if isinstance(res, tuple) else (res, None)
         if x is None:
@@ -403,7 +430,7 @@ class TextModel(LightweightModule):
         out = x if x is not None else self.norm(h)
         ttnn.deallocate(h)
         _dl.local_begin(False)
-        if own_mask is not None:
+        if own_mask is not None:  # attn
             ttnn.deallocate(own_mask)
         if call.cos is not inputs.cos:
             ttnn.deallocate(call.cos)

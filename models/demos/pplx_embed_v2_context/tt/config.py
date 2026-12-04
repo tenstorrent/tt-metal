@@ -10,11 +10,11 @@ dtypes and compute-kernel fidelity the functional modules run with.
 
 from __future__ import annotations
 
+import os
+
 from dataclasses import dataclass, field
 
 import ttnn
-
-from models.demos.pplx_embed_v2_context.tt.policy import pick
 
 TILE = 32
 
@@ -141,44 +141,59 @@ def _ckc(fidelity, packer_l1_acc: bool = False) -> ttnn.WormholeComputeKernelCon
 
 @dataclass
 class PrecisionConfig:
-    """Dtypes and fidelity of the text path.
+    """Dtypes and fidelity of the functional text path.
 
     residual_dtype: dtype of the residual stream between layers (and of the final output).
     activation_dtype: dtype of the activations fed to the projection matmuls.
-    weight_dtype: dtype of the projection weights (block float; HiFi2 projections, LoFi for the GDN and
-        attention projections).
-    q/k/v entering SDPA and the GDN kernel are bfloat16 or block float (both kernels only accept those).
-    The defaults are the fast policy; tt/policy.py selects the precise one (fp32 residual, bf16 weights, HiFi4,
-    matmul attention) used for short spans.
+    weight_dtype: dtype of the projection weights.
+    q/k/v entering SDPA and the GDN kernel are always bfloat16 (both kernels only accept bf16 inputs).
 
-    attention_impl: "fast" = the fused attention path (rows above 8192 positions use the matmul core), "matmul" =
-    exact-softmax attention from fp32-accumulating matmuls per query block with unfused projections.
+    sdpa_q_chunk / sdpa_k_chunk: SDPA keeps its running output and softmax statistics in bfloat16
+    between K chunks (sdpa_program_factory.cpp: im_df = Float16_b), so its error grows with the
+    number of K chunks. Measured on layer 1 at 8192 tokens (kernel output vs exact attention on the
+    same bf16 q/k/v): q128/k128 rel 1.21e-2, q64/k64 1.76e-2, q128/k256 8.0e-3, q32/k512 5.4e-3;
+    q64/k512 and k >= 1024 exceed L1 at head_dim 256. Hence q32/k512 when attention_impl = "sdpa".
 
-    sdpa_fidelity: fidelity of the exact-softmax matmul attention used for rows above 8192 positions
-    (GatedAttention._attention_matmul). SDPA keeps its running output and softmax statistics in bfloat16
-    between K chunks, so its error grows with the number of K chunks (rel 1.26e-1 at 262144 keys on random
-    inputs); the matmul path reduces every sum over keys in fp32 (1.7e-3 at 32768).
+    attention_impl: "matmul" (default) = exact-softmax attention from fp32-accumulating matmuls per
+    query block (GatedAttention._attention_matmul); "sdpa" = the SDPA kernel. On random inputs vs exact
+    attention (probe_attn): SDPA q32/k512 rel 1.5e-2 at 32768 keys and 1.26e-1 at 262144; the matmul
+    path 1.7e-3 at 32768. Stack at 65536 (gdn_chunk 32): PCC 0.985064 -> 0.994856 (P1b work_log).
     attn_score_budget_bytes: DRAM cap of one fp32 score block (sets the query block size).
 
     gdn_chunk: chunk_gated_delta_rule chunk size. 64 (default) halves the kernel's position-growing
-    error on slowly decaying heads; it runs the rank-4 path with q/k L2-normalized by ttnn.rms_norm.
-    32 runs the flat path with the in-kernel norm.
+    error on slowly decaying heads (P1a probe); it runs the rank-4 path with q/k L2-normalized by
+    ttnn.rms_norm. 32 runs the flat path with the in-kernel norm. Stack at 65536: 0.985064 -> 0.987207;
+    with matmul attention 0.997854.
     """
 
-    residual_dtype: ttnn.DataType = pick(ttnn.bfloat16, ttnn.float32)
+    residual_dtype: ttnn.DataType = field(  # (lead): bf16 residual stream (was float32); env PPLX_RESID_DTYPE for A/B
+        default_factory=lambda: ttnn.float32 if os.environ.get("PPLX_RESID_DTYPE", "bf16") == "fp32" else ttnn.bfloat16
+    )
     activation_dtype: ttnn.DataType = ttnn.bfloat16
-    # Block-float projection weights; packer_l1_acc on for the projection matmuls (fp32 partials accumulate
-    # in L1 across K blocks instead of reloading through dest).
-    weight_dtype: ttnn.DataType = pick(ttnn.bfloat8_b, ttnn.bfloat16)
+    # (lead): BFP8 projection weights + HiFi2 (LoFi measured: gate mean cos 0.9975, too much of the budget); packer_l1_acc on for the
+    # projection matmuls (fp32 partials accumulate in L1 across K blocks instead of reloading through dest).
+    # integrator: env PPLX_WEIGHT_DTYPE=bf16 (accuracy experiment only; default bf8 unchanged)
+    weight_dtype: ttnn.DataType = field(
+        default_factory=lambda: ttnn.bfloat16 if os.environ.get("PPLX_WEIGHT_DTYPE", "bf8") == "bf16" else ttnn.bfloat8_b
+    )
     norm_weight_dtype: ttnn.DataType = ttnn.float32
-    matmul_fidelity: ttnn.MathFidelity = pick(ttnn.MathFidelity.LoFi, ttnn.MathFidelity.HiFi4)
+    #: projection fidelity LoFi (GDN + attention projections; MLP keeps HiFi2 via MLP_FIDELITY): vs
+    # +1.0 % score_if_full, worst mean cos 0.99816 -> 0.99798. env PPLX_MM_FID for A/B probes
+    matmul_fidelity: ttnn.MathFidelity = field(
+        default_factory=lambda: {"lofi": ttnn.MathFidelity.LoFi, "hifi2": ttnn.MathFidelity.HiFi2,
+                                 "hifi3": ttnn.MathFidelity.HiFi3, "hifi4": ttnn.MathFidelity.HiFi4}[
+            os.environ.get("PPLX_MM_FID", "lofi")]
+    )
     sdpa_fidelity: ttnn.MathFidelity = ttnn.MathFidelity.HiFi4
     elementwise_fidelity: ttnn.MathFidelity = ttnn.MathFidelity.HiFi4
+    sdpa_q_chunk: int = 32
+    sdpa_k_chunk: int = 512
     # Long-context token chunking (TextModel.prepare_inputs default): GDN recurrence steps of this many
     # tokens (state + conv history carried) and MLP blocks of this many rows. Exact (see README).
     token_chunk: int | None = 16384
     gdn_chunk: int = 64
-    attention_impl: str = pick("fast", "matmul")
+    attention_impl: str = field(  # attn: tt/attention.py FastGatedAttention (rows > 8192 -> matmul core); env A/B 
+        default_factory=lambda: os.environ.get("PPLX_ATTN_IMPL", "fast"))
     attn_score_budget_bytes: int = 2 * 1024**3
     matmul_ckc: ttnn.WormholeComputeKernelConfig = field(init=False)
     sdpa_ckc: ttnn.WormholeComputeKernelConfig = field(init=False)

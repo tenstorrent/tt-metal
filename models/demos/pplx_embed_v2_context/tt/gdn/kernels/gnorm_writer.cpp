@@ -10,7 +10,8 @@ void kernel_main() {
     constexpr uint32_t Vt = get_compile_time_arg_val(0);
     constexpr uint32_t H = get_compile_time_arg_val(1);
     constexpr uint32_t Mt = get_compile_time_arg_val(2);
-    constexpr auto out_args = TensorAccessorArgs<3>();
+    constexpr uint32_t FLUSH_ONLY = get_compile_time_arg_val(3);
+    constexpr auto out_args = TensorAccessorArgs<4>();
     const uint32_t out_addr = get_arg_val<uint32_t>(0);
     const uint32_t wi_start = get_arg_val<uint32_t>(1);
     const uint32_t wi_count = get_arg_val<uint32_t>(2);
@@ -30,7 +31,11 @@ void kernel_main() {
         for (uint32_t vt = 0; vt < Vt; vt++) {
             noc.async_write(out, out_acc, tb, {.offset_bytes = vt * tb}, {.page_id = base + vt});
         }
-        noc.async_write_barrier();
+        if constexpr (FLUSH_ONLY) {
+            noc.async_writes_flushed();  // data has left L1: the slots can be reused; completion checked once at the end
+        } else {
+            noc.async_write_barrier();
+        }
         out.pop_front(Vt);
     }
     noc.async_write_barrier();

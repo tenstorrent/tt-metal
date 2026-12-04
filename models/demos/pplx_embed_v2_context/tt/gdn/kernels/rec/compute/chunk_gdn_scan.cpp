@@ -60,7 +60,7 @@ void kernel_main() {
     constexpr uint32_t Kt = get_compile_time_arg_val(1);
     constexpr uint32_t Vt = get_compile_time_arg_val(2);
     const uint32_t NC = get_arg_val<uint32_t>(0);
-    // Hard state reset for row folding. RC = chunks per ORIGINAL row (0 = off): chunk c > 0 with c % RC == 0
+    // hard state reset for row folding. RC = chunks per ORIGINAL row (0 = off): chunk c > 0 with c % RC == 0
     // starts a row folded behind another one, so the state entering it is replaced by exact zeros (the previous row's
     // state, padding included, cannot reach it; the old g reset G_RESET = -20 only scaled it by ~2e-9).
     const uint32_t RC = get_arg_val<uint32_t>(1);
@@ -68,12 +68,68 @@ void kernel_main() {
     const uint32_t Z0 = get_arg_val<uint32_t>(2);
 
 #ifdef GDN_O_BF16
-    compute_kernel_hw_startup(cb_nkd, cb_vbeta, cb_S);  // packer starts fp32; st_o switches to the o format and back
+#if defined(GDN_ILV)
+    compute_kernel_hw_startup(cb_nkd, cb_vbeta, cb_s2);  // ILV allocates no cb_S on receivers (fp32 either way)
+#else
+    compute_kernel_hw_startup(cb_nkd, cb_vbeta, cb_S);  // packer starts fp32; st_o switches to bf16 o and back
+#endif
 #else
     compute_kernel_hw_startup(cb_nkd, cb_vbeta, cb_out);
 #endif
 
     WAIT(cb_eye, 1);  // the reader's identity tile (never popped)
+#if defined(GDN_HO16)
+    // (PPLX_REC_HO16): every srcB operand of the step (nkd, eye, T_inv, q_decay, intra, dl, k_dec_t) is bf16 and
+    // every srcA operand (S, v_beta, diff, v_new) fp32: one unpacker format config serves the whole kernel (the step
+    // skips per-call reconfigs).
+    reconfig_data_format(cb_vbeta, cb_nkd);  // srcA <- fp32, srcB <- bf16
+#endif
+
+#if defined(GDN_ILV)
+    // (PPLX_REC_ILV): GDN_ILV independent chains interleaved. Logical step t is physical chunk
+    // (t % IL) * (NC / IL) + t / IL; the chains start at original-row boundaries, so with the exact row reset (RC) they
+    // share nothing. Consecutive steps belong to different chains, so no block waits on the pack of the block just
+    // before it (the receiver step is latency-bound:. States live in ONE FIFO cb_s2 of IL + 1 states:
+    // its front is always the state of the chain whose turn it is (round robin). A zero-state step (a chain's first
+    // chunk, or a row start) skips the S terms (scan_step zs) and drops the chain's carried state first. Needs Z0.
+    {
+        constexpr uint32_t IL = GDN_ILV;
+        constexpr uint32_t kvs = Kt * Vt;
+        const uint32_t NCI = NC / IL;
+#if defined(GDN_ILV_FUSE)
+        static_assert(IL == 2, "GDN_ILV_FUSE: ILV = 2");
+        // steps (t, t + 1) = chains 0 and 1 at the same in-row position: one fused step. Both reset together.
+        for (uint32_t t = 0; t < NC; t += 2) {
+            const uint32_t phys = t / 2;
+            const bool zs = (t < IL) || (RC != 0 && (phys % RC) == 0);
+            if (zs && t >= IL) {
+                WAIT(cb_s2, 2 * kvs);
+                POP(cb_s2, 2 * kvs);
+            }
+            DeviceZoneScopedN("scan_step2");
+            scan_step2<Ct, Kt, Vt>(CBS, cb_s2, cb_s2, (t + 2 >= NC) ? cb_final : cb_s2, zs);
+        }
+        WAIT(cb_s2, kvs);  // chain 0's last state
+        POP(cb_s2, kvs);
+        return;
+#endif
+        for (uint32_t t = 0; t < NC; t++) {
+            const uint32_t phys = (t % IL) * NCI + t / IL;
+            const bool zs = (t < IL) || (RC != 0 && (phys % RC) == 0);
+            if (zs && t >= IL) {
+                WAIT(cb_s2, kvs);
+                POP(cb_s2, kvs);
+            }
+            DeviceZoneScopedN("scan_step");
+            scan_step<Ct, Kt, Vt>(CBS, cb_s2, (t == NC - 1) ? cb_final : cb_s2, zs);
+        }
+        for (uint32_t x = 1; x < IL; x++) {  // the other chains' last states
+            WAIT(cb_s2, kvs);
+            POP(cb_s2, kvs);
+        }
+        return;
+    }
+#endif
 
     for (uint32_t c = 0; c < NC; c++) {
         // State uses three single-producer CBs:

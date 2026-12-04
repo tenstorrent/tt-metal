@@ -1,21 +1,24 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 //
-// Row-owning matmul, compute: for each full-K weight panel (Kt x pw) and each owned row, one matmul_block_k<row_mop>
-// over all of K into DST (no partial sums, no L1 accumulation, no copy pass), then the epilogue and one pack straight
-// into the output CB.
+// Row-owning matmul (-PPLX matmul role), compute: for each full-K weight panel (Kt x pw) and each owned row,
+// one matmul_block_k<row_mop> over all of K into DST (no partial sums, no L1 accumulation, no copy pass), then the
+// epilogue and one pack straight into the output CB.
 // SWIGLU: the panel's columns are gate/up tile pairs (minimal_matmul's fuse_swiglu weight layout); silu(gate) * up runs
 // on the PACK thread's half of DST (minimal_matmul's matmul_blocks_swiglu technique, its swiglu_sfpu.hpp), so the SFPU
 // overlaps the math thread's next row.
 // Rows go through DST in groups of rt (rt x pw <= the DST half); a short last group re-inits the matmul.
-// CTAs: Kt, pw, n_panels, swiglu, block_float_out, rt, NORM, inv_w (fp32 bits), eps (fp32 bits), norm fidelity, MASK
-// RTAs: nrows
-// NORM (residual add + RMSNorm in the prologue): x is not read from DRAM. For each owned row the reader streams h (the
-// residual) and d (the delta) in; here y = h + d (FPU, rounded once to bf16 = the residual dtype) goes to the writer
-// (y is written back into the residual) and to a one-row y CB; y^2 (FPU) -> sq CB; rstd = rsqrt(sum(y^2) / K + eps)
-// (reduce + SFPU); x = y * rstd * gamma is packed straight into the resident x CB. The norm's FPU multiplies run at
-// their own fidelity (NFID) while the matmul keeps the kernel's MATH_FIDELITY: the LLK calls below are the compute
-// API's, with the fidelity made explicit.
+// Partial rows (load balance): in EVERY panel, extra row j (x row nrows + j in the CB) covers panel columns [c0_j, c1_j)
+// (so every core does the same work per panel: the weight multicast runs in lockstep).
+// CTAs: Kt, pw, n_panels, swiglu, block_float_out, rt, NORM, inv_w (fp32 bits), eps (fp32 bits), norm fidelity,
+// NDBG, SQF, MASK, RTREE.
+// RTAs: nrows, n_ex, c0_0, c1_0, c0_1, c1_1
+// NORM (-PPLX matmul: residual add + RMSNorm in the prologue): x is not read from DRAM. For each owned row the
+// writer streams h (the residual) and d (the delta) in; here y = h + d (FPU, rounded once to bf16 = the residual
+// dtype) goes to the writer (y is written back into the residual) and to a one-row y CB; y^2 (SFPU) -> sq CB; rstd =
+// rsqrt(sum(y^2) / K + eps) (reduce + SFPU); x = y * rstd * gamma is packed straight into the resident x CB. The
+// norm's FPU multiplies run at their own fidelity (NFID template, HiFi4 by default) while the matmul keeps the
+// kernel's MATH_FIDELITY (LoFi): the LLK calls below are the compute API's, with the fidelity made explicit.
 #include <cstdint>
 
 #include "api/compute/compute_kernel_api.h"
@@ -93,15 +96,28 @@ void kernel_main() {
     constexpr uint32_t inv_w = get_compile_time_arg_val(7);
     constexpr uint32_t eps = get_compile_time_arg_val(8);
     constexpr MathFidelity NFID = static_cast<MathFidelity>(get_compile_time_arg_val(9));
+    // NDBG (probe): bit0 hoist the phase-1 inits out of the block loop, bit1 skip the gamma multiply (timing only),
+    // bit2 skip the reduce (timing only), bit4 skip all of phase 3's math (pack DST garbage; timing only), bit6 skip phase 1's add + square, bit7 skip the square
+    constexpr uint32_t NDBG = get_compile_time_arg_val(10);
+    // SQF: 1 = y^2 on the FPU from the y row CB (phase 2), 0 = v1: y^2 on the SFPU from DST in phase 1
+    constexpr bool SQF = get_compile_time_arg_val(11) != 0;
     // MASK: rstd *= token mask (per row 0/1, column 0 of c_6, one tile per owned row): padded rows of x become exact
     // zeros (the GDN conv relies on zero qkv rows between packed sequences)
-    constexpr bool MASK = get_compile_time_arg_val(10) != 0;
-    // sum(y^2) in bf16 DEST: each tile's row sum goes through its own DST slot and is accumulated in fp32 in L1 by the
-    // packer (c_28), then copied back to DST for eps + rsqrt: no bf16 accumulation chain
-    constexpr bool RL1 = !DST_ACCUM_MODE;
+    constexpr bool MASK = get_compile_time_arg_val(12) != 0;
+    // RTREE (, bf16 DEST only): sum(y^2) accumulated in RS separate DST tiles (tile j -> slot j % RS) + an SFPU add
+    // tree, instead of one Kt-long accumulation chain in bf16 DST (rstd row gain error std 2.5 %, bias +1.7 % ->
+    // e2e 8x2048 mean cos -7e-4, /)
+    // RTREE = 2 (RL1): each tile's row sum in its own DST slot, accumulated in fp32 in L1 by the packer (c_28, packer
+    // L1 accumulation), then copied back to DST for eps + rsqrt: no bf16 accumulation chain at all
+    constexpr bool RTREE = get_compile_time_arg_val(13) == 1 && !DST_ACCUM_MODE;
+    constexpr bool RL1 = get_compile_time_arg_val(13) == 2 && !DST_ACCUM_MODE;
+    constexpr uint32_t RS = RTREE ? (Kt >= 8 ? 8 : (Kt >= 4 ? 4 : (Kt >= 2 ? 2 : 1))) : 1;
     constexpr uint32_t pwo = swiglu ? pw / 2 : pw;
     constexpr uint32_t PT = Kt * pw;
     const uint32_t nrows = get_arg_val<uint32_t>(0);
+    const uint32_t n_ex = get_arg_val<uint32_t>(1);
+    const uint32_t ex_c0[2] = {get_arg_val<uint32_t>(2), get_arg_val<uint32_t>(4)};
+    const uint32_t ex_c1[2] = {get_arg_val<uint32_t>(3), get_arg_val<uint32_t>(5)};
 
     constexpr uint32_t in0 = tt::CBIndex::c_0, in1 = tt::CBIndex::c_1, out = tt::CBIndex::c_16;
     CircularBuffer cb_x(in0);
@@ -112,12 +128,14 @@ void kernel_main() {
         constexpr uint32_t a_cb = tt::CBIndex::c_2, b_cb = tt::CBIndex::c_3, scaler_cb = tt::CBIndex::c_4,
                            gamma_cb = tt::CBIndex::c_5, yo_cb = tt::CBIndex::c_17, yr_cb = tt::CBIndex::c_24,
                            sq_cb = tt::CBIndex::c_25, rstd_cb = tt::CBIndex::c_26;
+        constexpr uint32_t blk = DST_ACCUM_MODE ? 2 : 4;  // y and y^2 blocks share the DST half
         CircularBuffer cb_a(a_cb), cb_b(b_cb), cb_scaler(scaler_cb), cb_gamma(gamma_cb), cb_yo(yo_cb), cb_yr(yr_cb),
             cb_sq(sq_cb), cb_rstd(rstd_cb);
         compute_kernel_hw_startup(a_cb, b_cb, yr_cb);
         cb_scaler.wait_front(1);
         cb_gamma.wait_front(Kt);
         for (uint32_t r = 0; r < nrows; ++r) {
+          if constexpr (SQF) {
             // y = h + d (FPU, 8 tiles per DST half) -> writer (yo) + row CB (yr); both bf16
             constexpr uint32_t b1 = DST_ACCUM_MODE ? 4 : 8;
             reconfig_data_format(a_cb, b_cb);
@@ -164,6 +182,52 @@ void kernel_main() {
                 tile_regs_release();
                 cb_sq.push_back(b1);
             }
+          } else {
+            // y = h + d (FPU) -> writer + row CB; y^2 (SFPU, from DST) -> sq (yo / yr / sq: all bf16, one pack format)
+            reconfig_data_format(a_cb, b_cb);
+            pack_reconfig_data_format(yo_cb);
+            if constexpr (NDBG & 1) {
+                add_init(a_cb, b_cb);
+                mul_binary_tile_init();
+            }
+            for (uint32_t j0 = 0; j0 < Kt; j0 += blk) {
+                cb_a.wait_front(blk);
+                cb_b.wait_front(blk);
+                cb_yo.reserve_back(blk);
+                cb_yr.reserve_back(blk);
+                cb_sq.reserve_back(blk);
+                tile_regs_acquire();
+                if constexpr (!(NDBG & 1)) {
+                    add_init(a_cb, b_cb);
+                }
+                for (uint32_t d = 0; d < ((NDBG & 64) ? 0 : blk); ++d) {
+                    add_tiles(a_cb, b_cb, d, d, d);
+                }
+                if constexpr (!(NDBG & 1)) {
+                    mul_binary_tile_init();
+                }
+                for (uint32_t d = 0; d < ((NDBG & 192) ? 0 : blk); ++d) {
+                    mul_binary_tile(d, d, blk + d);
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t d = 0; d < blk; ++d) {
+                    pack_tile(d, yo_cb);
+                }
+                for (uint32_t d = 0; d < blk; ++d) {
+                    pack_tile(d, yr_cb);
+                }
+                for (uint32_t d = 0; d < blk; ++d) {
+                    pack_tile(blk + d, sq_cb);
+                }
+                tile_regs_release();
+                cb_a.pop_front(blk);
+                cb_b.pop_front(blk);
+                cb_yo.push_back(blk);
+                cb_yr.push_back(blk);
+                cb_sq.push_back(blk);
+            }
+          }
             // rstd = rsqrt(sum(y^2) / K + eps), column 0
             cb_sq.wait_front(Kt);
             reconfig_data_format(scaler_cb, sq_cb);  // REDUCE_ROW: scaler -> SrcA
@@ -200,12 +264,20 @@ void kernel_main() {
                 copy_tile(acc_cb, 0, 0);
                 cb_acc.pop_front(1);
             } else {
-                nf::reduce_row_init<NFID>(sq_cb, scaler_cb, rstd_cb);
-                tile_regs_acquire();
-                for (uint32_t j = 0; j < Kt; ++j) {
-                    nf::reduce_row_tile<NFID>(sq_cb, scaler_cb, j, 0);
+            nf::reduce_row_init<NFID>(sq_cb, scaler_cb, rstd_cb);
+            tile_regs_acquire();
+            for (uint32_t j = 0; j < ((NDBG & 4) ? 1 : Kt); ++j) {
+                nf::reduce_row_tile<NFID>(sq_cb, scaler_cb, j, RTREE ? (j % RS) : 0);
+            }
+            reduce_uninit();
+            if constexpr (RTREE && RS > 1) {
+                add_binary_tile_init();
+                for (uint32_t st = 1; st < RS; st *= 2) {
+                    for (uint32_t i = 0; i < RS; i += 2 * st) {
+                        add_binary_tile(i, i + st, i);
+                    }
                 }
-                reduce_uninit();
+            }
             }
             binop_with_scalar_tile_init();
             mul_unary_tile(0, inv_w);
@@ -244,19 +316,23 @@ void kernel_main() {
             cb_rs.wait_front(1);
             cb_yr.wait_front(Kt);
             pack_reconfig_data_format(in0);
-            constexpr uint32_t b3 = DST_ACCUM_MODE ? 4 : 8;
+            constexpr uint32_t b3 = SQF ? (DST_ACCUM_MODE ? 4 : 8) : blk;
             for (uint32_t j0 = 0; j0 < Kt; j0 += b3) {
                 cb_x.reserve_back(b3);
                 tile_regs_acquire();
+                if constexpr (!(NDBG & 16)) {
                 reconfig_data_format(yr_cb, rs_cb);
                 nf::mul_bcast_cols_init<NFID>(yr_cb, rs_cb);
                 for (uint32_t d = 0; d < b3; ++d) {
                     nf::mul_bcast_cols<NFID>(yr_cb, rs_cb, j0 + d, 0, d);
                 }
+                if constexpr (!(NDBG & 2)) {
                 reconfig_data_format_srca(gamma_cb);
                 nf::mul_dest_srcb_init<NFID>(gamma_cb);
                 for (uint32_t d = 0; d < b3; ++d) {
                     nf::mul_dest_srcb<NFID>(gamma_cb, j0 + d, d);
+                }
+                }
                 }
                 tile_regs_commit();
                 tile_regs_wait();
@@ -279,9 +355,9 @@ void kernel_main() {
     if constexpr (swiglu) {
         PACK((minimal_matmul_swiglu_tile_init()));
     }
-    auto do_rows = [&](uint32_t r, uint32_t h, uint32_t ct) {
+    auto do_rows = [&](uint32_t r, uint32_t h, uint32_t c0, uint32_t ct) {
         tile_regs_acquire();
-        matmul_block_k<true>(in0, in1, r * Kt, 0, 0, false, ct, h, Kt, Kt, pw);
+        matmul_block_k<true>(in0, in1, r * Kt, c0, 0, false, ct, h, Kt, Kt, pw);
         tile_regs_commit();
         if constexpr (swiglu) {
             PACK(TTI_SEMWAIT(
@@ -293,7 +369,7 @@ void kernel_main() {
                 PACK((minimal_matmul_swiglu_tile<bfo>(i, i + 1, i)));
             }
             PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
-            // one tile per reservation
+            // one tile per reservation: partial rows push 1-2 tiles, so multi-tile reservations could straddle the CB end
             for (uint32_t i = 0; i < h; ++i) {
                 for (uint32_t w = 0; w < ct; w += 2) {
                     cb_y.reserve_back(1);
@@ -321,10 +397,19 @@ void kernel_main() {
             if (h != rt) {
                 matmul_block_init<true>(in0, in1, false, pw, h, Kt);
             }
-            do_rows(r, h, pw);
+            do_rows(r, h, 0, pw);
             if (h != rt) {
                 matmul_block_init<true>(in0, in1, false, pw, rt, Kt);
             }
+        }
+        for (uint32_t j = 0; j < n_ex; ++j) {
+            const uint32_t ct = ex_c1[j] - ex_c0[j];
+            cb_x.wait_front((nrows + j + 1) * Kt);
+            matmul_block_init<true>(in0, in1, false, ct, 1, Kt);
+            do_rows(nrows + j, 1, ex_c0[j], ct);
+        }
+        if (n_ex > 0) {
+            matmul_block_init<true>(in0, in1, false, pw, rt, Kt);
         }
         cb_w.pop_front(PT);
     }

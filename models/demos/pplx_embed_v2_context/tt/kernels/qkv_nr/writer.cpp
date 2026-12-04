@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// qkv projection + qk_norm_rope fused, writer (RISCV_1, NOC_1), in the compute order:
+// qkv projection + qk_norm_rope fused (attn role, -PPLX), writer (RISCV_1, NOC_1), in the compute order:
 // per head h (q heads, k heads, v heads): q/k heads -> per owned row Dt tiles; v heads -> per half panel (pw tiles)
 // per owned row. Output pages as tt/kernels/qk_norm_rope/writer.cpp: Rs > 0 batched [B, H, S, D] (S = Rs tiles),
 // Rs = 0 packed [1, H, N, D] (Rt rows).

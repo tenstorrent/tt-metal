@@ -78,8 +78,8 @@ class RotaryEmbeddingConfig:
     axis_masks: LazyWeight
     rotary_dim: int
     max_positions: int
-    # When set, forward returns head_dim-wide cos / signed sin in the permuted channel order
-    # (widen_cos_sin(..., signed_sin=True)), built once per forward for all attention layers.
+    # attn: when set, forward returns head_dim-wide cos / signed sin in the permuted channel order
+    # (widen_cos_sin(..., signed_sin=True)), built once per forward for all FastGatedAttention layers.
     wide_head_dim: int | None = None
 
 
@@ -132,8 +132,8 @@ class RotaryEmbedding(LightweightModule):
     def _gather(self, position_ids: ttnn.Tensor, table: ttnn.Tensor) -> ttnn.Tensor:
         n = position_ids.shape[-1]
         if position_ids.shape[0] == 1:
-            # one axis row = all three axes identical (text_model.build_text_inputs), so every channel reads the
-            # same position: one gather, no axis select / sum
+            #: one axis row = all three axes identical (text_model.build_text_inputs), so every
+            # channel reads the same position: one gather, no axis select / sum
             out = ttnn.embedding(position_ids, table, layout=ttnn.TILE_LAYOUT)  # [1, N, rd]
             return ttnn.reshape(out, (1, 1, n, self.config.rotary_dim))
         per_axis = ttnn.embedding(position_ids, table, layout=ttnn.TILE_LAYOUT)  # [3, N, rd]
@@ -213,8 +213,9 @@ def widen_cos_sin(
     n, rd = cos.shape[-2], cos.shape[-1]
     half, mid = rd // 2, head_dim // 2
     gap = mid - half
-    # The pass-through fill comes from ttnn.pad (device op) instead of ttnn.full tensors: ttnn.full writes from
-    # host for small N, which breaks metal trace capture.
+    # (minimal edit,: the pass-through fill comes from ttnn.pad (device op) instead of
+    # ttnn.full ones / zeros tensors: ttnn.full wrote from host for small N, which broke the metal trace capture for
+    # those shapes.
     pad = [(0, 0), (0, 0), (0, 0), (0, gap)]
     out = []
     for t, fill, neg in ((cos, 1.0, False), (sin, 0.0, signed_sin)):

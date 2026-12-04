@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// key_mask compute: bf16 tile -> DST -> packed in the mask format (bfp4).
+// key_mask compute (attn role, -PPLX): bf16 tile -> DST -> packed in the mask format (bfp4).
 // Runtime args: count
 
 #include <cstdint>

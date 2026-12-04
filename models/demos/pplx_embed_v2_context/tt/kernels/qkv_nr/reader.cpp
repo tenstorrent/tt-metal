@@ -2,13 +2,13 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// qkv projection + qk_norm_rope fused, reader / weight multicast (RISCV_0, NOC_0).
-// Weight streaming as in the row-owning matmul (tt/kernels/mm_row/reader.cpp):
+// qkv projection + qk_norm_rope fused (attn role, -PPLX), reader / weight multicast (RISCV_0, NOC_0).
+// Weight streaming copied from the matmul role's row-owning matmul (tt/kernels/mm_row/reader.cpp, e74fb1fe65a):
 // every core owns `nrows` whole tile rows of x ([M, K], all K resident in L1); w [K, N] is streamed as full-K column
 // panels (Kt x pw tiles) that the sender core reads once and multicasts to all cores.
 // Added: the reduce scaler tile, the q/k norm gammas (Dt fp32 tiles each) and the owned rows' cos / signed sin tiles
 // (resident, Dt per row) for the norm + RoPE epilogue.
-// CTAs: Kt, Nt, pw, n_panels, num_cores, Dt, TensorAccessorArgs x, w, cos, sin, gq, gk, GROW0, WREAD
+// CTAs: Kt, Nt, pw, n_panels, num_cores, Dt, TensorAccessorArgs x, w, cos, sin, gq, gk
 // RTAs: x, w, cos, sin, gq, gk addrs, row0, nrows, is_sender, sender_x, sender_y, mc_x0, mc_y0, mc_x1, mc_y1
 
 #include <stdint.h>
@@ -52,12 +52,16 @@ void kernel_main() {
     // fp32 gammas [32, D] with equal rows -> read row 0 of faces 0 / 1 and replicate locally (no 2 x Dt full
     // tiles per core from DRAM; bit-identical)
     constexpr bool GROW0 = get_compile_time_arg_val(gk_args.next_compile_time_args_offset()) != 0;
-    // WREAD (sender only): the WRITER (NCRISC, NOC1) reads the weight panels from DRAM into the CB slots while this
-    // reader multicasts on NOC0. Handshake on the sender's local semaphores 2 (go: panels < go may be written) and
-    // 3 (landed: panels < landed are in L1). Weight CB of 3 panels. Every receiver credits panel p + 1 (slot free,
-    // sems 4 / 6 on the sender by panel parity, monotonic) BEFORE it waits for panel p (sem 5 = panels multicast,
-    // monotonic), so the sender never waits a full round trip between panels.
-    constexpr bool WREAD = get_compile_time_arg_val(gk_args.next_compile_time_args_offset() + 1) != 0;
+    constexpr bool PREFETCH = get_compile_time_arg_val(gk_args.next_compile_time_args_offset() + 1) != 0;
+    // WREAD (sender only): the WRITER (NCRISC, NOC1) reads the weight panels from DRAM into the CB slots while
+    // this reader multicasts on NOC0 (the DRAM read and the multicast shared NOC0: PREFETCH gave nothing). Handshake on
+    // the sender's local semaphores 2 (go: panels < go may be written) and 3 (landed: panels < landed are in L1).
+    // Weight CB of 3 panels. Same bytes, same slots, same compute (bit-identical).
+    constexpr bool WREAD = get_compile_time_arg_val(gk_args.next_compile_time_args_offset() + 2) != 0;
+    // QC (with WREAD only): single-sender CREDIT handshake -- every receiver credits panel p + 1 (slot free,
+    // sem 4 on the sender, monotonic) BEFORE it waits for panel p (sem 5 = panels multicast, monotonic), so the sender
+    // never waits a full round trip between panels ( ready for p + 1 only after valid p arrived)
+    constexpr bool QC = WREAD && get_compile_time_arg_val(gk_args.next_compile_time_args_offset() + 3) != 0;
     constexpr uint32_t PT = Kt * pw;
 
     Noc noc;
@@ -107,29 +111,64 @@ void kernel_main() {
         noc.async_read_barrier();
         cb_x.push_back(Kt);
     }
-    // credits counted per panel parity (sems 4 even / 6 odd): a receiver credits p + 1 before it has received p, so
-    // one summed counter could reach (N - 1)(p + 1) with a fast receiver one ahead and a slow one still holding slot p;
-    // per parity no receiver can be ahead of the panel the sender waits for
-    auto qc_cred = [&](uint32_t q) {
-        return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(WREAD ? 4 + 2 * (q & 1) : 0));
+    // PREFETCH (sender only): the DRAM read of panel p+1 is issued right after panel p's multicast, into the
+    // other weight slot (the CB holds exactly 2 panels), so the read overlaps the multicast instead of following it
+    // (B=8: ~24 panels x (DRAM read + multicast) serial was the op's fixed cost). Same bytes, same slots.
+    const uint32_t slot0 = cb_w.get_write_ptr();
+    auto read_panel = [&](uint32_t p, uint32_t dst) {
+        for (uint32_t k = 0; k < Kt; ++k) {
+            for (uint32_t c = 0; c < pw; ++c) {
+                noc_async_read(wa.get_noc_addr(k * Nt + p * pw + c), dst + (k * pw + c) * wb, wb);
+            }
+        }
     };
-    volatile tt_l1_ptr uint32_t* qc_got = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(WREAD ? 5 : 1));
-    auto qc_sender = [&](uint32_t q) { return get_noc_addr(sender_x, sender_y, get_semaphore(WREAD ? 4 + 2 * (q & 1) : 0)); };
-    if constexpr (WREAD && num_cores > 1) {
+    if (PREFETCH && is_sender && n_panels > 0) {
+        cb_w.reserve_back(PT);
+        read_panel(0, slot0);
+    }
+    // credits counted per panel parity (sems 4 even / 6 odd): a receiver credits p + 1 before it has received p, so
+    // ONE summed counter could reach (N - 1)(p + 1) with a fast receiver one ahead and a slow one still holding slot p
+    //; per parity no receiver can be ahead of the panel the sender waits for
+    auto qc_cred = [&](uint32_t q) {
+        return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(QC ? 4 + 2 * (q & 1) : 0));
+    };
+    volatile tt_l1_ptr uint32_t* qc_got = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(QC ? 5 : 1));
+    auto qc_sender = [&](uint32_t q) { return get_noc_addr(sender_x, sender_y, get_semaphore(QC ? 4 + 2 * (q & 1) : 0)); };
+    if constexpr (QC && num_cores > 1) {
         if (!is_sender && n_panels > 0) {
             cb_w.reserve_back(PT);
             noc_semaphore_inc(qc_sender(0), 1);  // credit panel 0
         }
     }
     for (uint32_t p = 0; p < n_panels; ++p) {
-        cb_w.reserve_back(PT);
+        if (!(PREFETCH && is_sender)) {
+            cb_w.reserve_back(PT);
+        }
         const uint32_t wp = cb_w.get_write_ptr();
-        if (WREAD && is_sender) {
+        if (PREFETCH && is_sender) {
+            noc_async_read_barrier();  // panel p (issued in the previous iteration / before the loop) has landed
+            if constexpr (num_cores > 1) {
+                noc_semaphore_wait(ready, num_cores - 1);
+                noc_semaphore_set(ready, 0);
+                noc_async_write_multicast(
+                    wp, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, wp), PT * wb, num_cores - 1);
+                *valid = 1;
+                noc_semaphore_set_multicast(
+                    valid_addr, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, valid_addr), num_cores - 1);
+            }
+            if (p + 1 < n_panels) {
+                cb_w.reserve_back(2 * PT);  // both slots free: the compute here has consumed panel p - 1
+                read_panel(p + 1, wp == slot0 ? slot0 + PT * wb : slot0);
+            }
+            if constexpr (num_cores > 1) {
+                noc_async_writes_flushed();  // panel p's multicast has left this slot before the compute may pop it
+            }
+        } else if (WREAD && is_sender) {
             const uint32_t q = p + 1 < n_panels ? 2 : 1;
             cb_w.reserve_back(q * PT);  // slots p (and p + 1) free
             noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), p + q);
             noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3)), p + 1);
-            if constexpr (num_cores > 1) {
+            if constexpr (QC && num_cores > 1) {
                 noc_semaphore_wait_min(qc_cred(p), (num_cores - 1) * (p / 2 + 1));
                 noc_async_write_multicast(
                     wp, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, wp), PT * wb, num_cores - 1);
@@ -137,6 +176,15 @@ void kernel_main() {
                 noc_semaphore_set_multicast(get_semaphore(5),
                                             get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, get_semaphore(5)),
                                             num_cores - 1);
+                noc_async_writes_flushed();
+            } else if constexpr (num_cores > 1) {
+                noc_semaphore_wait(ready, num_cores - 1);
+                noc_semaphore_set(ready, 0);
+                noc_async_write_multicast(
+                    wp, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, wp), PT * wb, num_cores - 1);
+                *valid = 1;
+                noc_semaphore_set_multicast(
+                    valid_addr, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, valid_addr), num_cores - 1);
                 noc_async_writes_flushed();
             }
         } else if (is_sender) {
@@ -156,7 +204,7 @@ void kernel_main() {
                     valid_addr, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, valid_addr), num_cores - 1);
                 noc_async_writes_flushed();
             }
-        } else if constexpr (WREAD) {
+        } else if constexpr (QC) {
             if (p + 1 < n_panels) {
                 cb_w.reserve_back(2 * PT);  // slot p + 1 free: credit it before waiting for panel p
                 noc_semaphore_inc(qc_sender(p + 1), 1);
@@ -220,7 +268,7 @@ void kernel_main() {
             }
         }
     }
-    if constexpr (WREAD) {  // every credit / panel of this launch was counted by the last waits
+    if constexpr (QC) {  // every credit / panel of this launch was counted by the last waits
         noc_semaphore_set(qc_cred(0), 0);
         noc_semaphore_set(qc_cred(1), 0);
         noc_semaphore_set(qc_got, 0);

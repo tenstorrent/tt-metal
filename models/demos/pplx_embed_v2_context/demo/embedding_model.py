@@ -21,6 +21,7 @@ Everything from token embedding to the quantized (and normalized) vectors runs o
 
 from __future__ import annotations
 
+import os
 import time
 from typing import Any, Literal
 
@@ -32,9 +33,18 @@ import ttnn
 from models.demos.pplx_embed_v2_context.tt.config import HF_MODEL_ID, HF_REVISION
 from models.demos.pplx_embed_v2_context.tt.model import PplxContextualModelTT
 
-# ttnn.open_device kwargs for this model. The text forward runs as a metal trace (tt/model.py); its command
-# buffers live in the trace region.
+# ttnn.open_device kwargs the bench (/bench.py) and the tools open the device with. The text forward runs as a
+# metal trace (tt/model.py); its command buffers live in the trace region.
 DEVICE_PARAMS = {"trace_region_size": 256 * 1024 * 1024}
+# outside gdn's files): kernel-config ring. Every program's binaries / rt args / CB configs
+# are staged in a per-core ring between the KERNEL_CONFIG base and the allocator's L1 base (69 KB default on BH). The
+# GDN rec program's config does not fit next to conv2's, so dispatch waited ~12 us before each rec (
+#). worker_l1_size = (L1 end - KERNEL_CONFIG base) - ring: 1530944 = ttnn.device.
+# get_max_worker_l1_unreserved_size() on the BH base build. Ring 101 KB (32 KB less allocatable L1 per core):
+# B8 -50 us, B16 -0.08 ms. PPLX_RING_KB=69 reverts.
+_RING_KB = int(os.environ.get("PPLX_RING_KB", "101"))
+if _RING_KB > 69:
+    DEVICE_PARAMS["worker_l1_size"] = (1530944 - _RING_KB * 1024) // 64 * 64
 
 
 class HFInputPrep:
