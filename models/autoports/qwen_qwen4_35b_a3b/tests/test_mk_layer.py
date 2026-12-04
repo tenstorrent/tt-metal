@@ -275,7 +275,7 @@ def run(args):
                         stream.set(xin)
                         if not qsa and gpos is not None:
                             pv = torch.full((1, 32), -1, dtype=torch.int32)
-                            pv[0, 0] = P + t
+                            pv[0, 0] = json.load(open(f"{gdir}/index.json"))["P"] + t
                             ttnn.copy_host_to_device_tensor(
                                 ttnn.from_torch(pv, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT,
                                                 mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)), gpos)  # fmt: skip
