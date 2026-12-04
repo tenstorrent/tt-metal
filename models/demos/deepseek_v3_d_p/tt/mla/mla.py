@@ -30,7 +30,7 @@ from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import (
 )
 from models.demos.deepseek_v3_d_p.tt.mla.utils import block_norm_program_config, l1_if_fits, llama4_scale_host
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import get_sp_mesh_composer
-from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl, resolve_per_axis_topology
+from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl, per_axis_topology, resolve_per_axis_topology
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
     MlaKvCache,
     MlaKvCacheFormat,
@@ -84,7 +84,9 @@ class ttMLA:
         """Early-Q sparse layers on a TP group of 4 on Blackhole run the early-Q stem and wkv_b2 as
         ttnn.experimental.all_to_all_matmul (a 4-chip group over 2 fabric links); every other layer runs the TTNN chain.
         Those layers load wkv_b2 replicated (every head on every chip, no TP shard): the converse call applies it to
-        this chip's tokens for every head before the exchange."""
+        this chip's tokens for every head before the exchange. DRAM: one full copy a chip instead of the TP shard, net
+        +3/4 of the full bfloat8_b weight per layer: +6.4 MiB for GLM-5.3 (64 x 512 x 256), +4.8 MiB for Kimi K3.1
+        (96 x 512 x 128)."""
         return is_blackhole and tp_factor == 4 and ttMLA.replicates_wkv_b1(config, tp_factor, has_indexer)
 
     @staticmethod
@@ -768,10 +770,14 @@ class ttMLA:
                     self.ccl_num_links,
                 )
         logger.info(f"Loaded {len(weights)} weights in MLA layer {layer_idx} (kv_only={kv_only})")
-        # Fixed per layer: the fused all_to_all_matmul sites or the TTNN chain (uses_all_to_all_matmul).
+        # Fixed per layer: the fused all_to_all_matmul sites or the TTNN chain (uses_all_to_all_matmul). The op runs
+        # Ring only over a wrap link and Linear only without one, so it takes the fabric's TP-axis topology: the
+        # caller's `topology` (tp_ccl_topology) can be Linear on an axis the fabric wraps, which the op refuses.
         self._use_a2amm = not kv_only and ttMLA.uses_all_to_all_matmul(
             config, self.tp_factor, self._has_indexer, self._is_blackhole
         )
+        if self._use_a2amm:
+            self._a2amm_topology = per_axis_topology(mesh_device=mesh_device)[self.tp_axis]
         if self._merge_qkv_a:
             self.qkv_a_proj_weight = self._concat_qkv_a_weight()
 
@@ -1992,7 +1998,7 @@ class ttMLA:
             op_args, call_only = dict(in_dim=2, out_dim=1), {}
         op_args.update(
             cluster_axis=self.tp_axis,
-            topology=self.tp_ccl_topology,
+            topology=self._a2amm_topology,
             num_links=self.ccl_num_links,
             memory_config=mm["memory_config"],
             compute_kernel_config=self._compute_descriptor(
